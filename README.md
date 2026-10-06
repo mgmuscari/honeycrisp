@@ -13,6 +13,8 @@ homebrew firmware in `rom/palimpsest.s` that is assembled at startup by the
 built-in 65C816 assembler. A real 128 KB or 256 KB ROM dump can be passed
 with `--rom`.
 
+![Palimpsest monitor](docs/monitor.png) ![Super hi-res demo](docs/shr-demo.png)
+
 ## Run
 
 ```sh
