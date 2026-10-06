@@ -29,7 +29,12 @@ pub fn normalize_rom(mut rom: Vec<u8>) -> Vec<u8> {
 pub fn two_img_data(f: &[u8]) -> Result<Option<(std::ops::Range<usize>, bool)>, String> {
     if f.len() < 64 || &f[..4] != b"2IMG" { return Ok(None); }
     let le = |o: usize| u32::from_le_bytes([f[o], f[o + 1], f[o + 2], f[o + 3]]) as usize;
-    let (format, off, len) = (le(0x0C), le(0x18), le(0x1C));
+    let (format, off, mut len) = (le(0x0C), le(0x18), le(0x1C));
+    // Some writers leave the data length 0 for ProDOS images; the block
+    // count at $14 gives the size then (else: everything after the header).
+    if len == 0 {
+        len = if format == 1 && le(0x14) > 0 { le(0x14) * 512 } else { f.len().saturating_sub(off) };
+    }
     if format == 2 { return Err("2IMG nibble images are not supported".into()); }
     if off + len > f.len() { return Err("2IMG header points past the end of the file".into()); }
     Ok(Some((off..off + len, format == 1)))
@@ -143,6 +148,11 @@ mod tests {
         f.resize(64 + 819_200 + 7, 0);
         assert_eq!(two_img_data(&f).unwrap(), Some((64..64 + 819_200, true)));
         assert_eq!(two_img_data(&[0u8; 100]).unwrap(), None);
+        // Data length 0 with a block count (as some tools write it).
+        let mut g = f.clone();
+        g[0x1C..0x20].copy_from_slice(&0u32.to_le_bytes());
+        g[0x14..0x18].copy_from_slice(&1600u32.to_le_bytes());
+        assert_eq!(two_img_data(&g).unwrap(), Some((64..64 + 819_200, true)));
         let mut m = Machine::new(rom_with(&[0xDB]), 2);
         m.insert_disk(0, &f, "x.2mg").unwrap();
         assert!(m.sys.iwm.drives35[0].disk.is_some());
