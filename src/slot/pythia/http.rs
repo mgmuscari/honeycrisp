@@ -31,6 +31,8 @@ struct Job {
     dma: bool,
     /// Per-program notes for the system prompt.
     notes: String,
+    /// Bearer key for a hosted API (never logged).
+    api_key: String,
     prompt: String,
     context: String,
     agent: bool,
@@ -73,6 +75,7 @@ pub struct Http {
     /// Offer peek/poke (poke = DMA; the card still needs switch + grant).
     dma: bool,
     notes: String,
+    api_key: String,
     /// The display mode of the next frame, kept with it once stored.
     next_mode: u8,
     /// Work for the network thread.
@@ -121,6 +124,7 @@ impl Http {
             line_mode: false,
             dma: false,
             notes: String::new(),
+            api_key: String::new(),
             next_mode: 0,
             jobs,
             results,
@@ -158,6 +162,12 @@ impl Http {
         self
     }
 
+    /// A bearer key for a hosted OpenAI-compatible API (OpenRouter, say).
+    pub fn with_api_key(mut self, key: impl Into<String>) -> Self {
+        self.api_key = key.into();
+        self
+    }
+
     /// Notes for the program being operated (keys, menus, hints), added to
     /// the system prompt: what makes the generic agent fit one program.
     pub fn with_notes(mut self, notes: impl Into<String>) -> Self {
@@ -188,7 +198,7 @@ impl Http {
         self.cancel = Arc::new(AtomicBool::new(false));
         let prompt = String::from_utf8_lossy(&std::mem::take(&mut self.prompt)).into_owned();
         let context = String::from_utf8_lossy(&std::mem::take(&mut self.context)).into_owned();
-        let _ = self.jobs.send(Job { model: self.model.clone(), max_tokens: self.max_tokens, max_steps: self.max_steps, listing: self.listing, line_mode: self.line_mode || self.listing, dma: self.dma, notes: self.notes.clone(), prompt, context, agent, cancel: self.cancel.clone() });
+        let _ = self.jobs.send(Job { model: self.model.clone(), max_tokens: self.max_tokens, max_steps: self.max_steps, listing: self.listing, line_mode: self.line_mode || self.listing, dma: self.dma, notes: self.notes.clone(), api_key: self.api_key.clone(), prompt, context, agent, cancel: self.cancel.clone() });
     }
 }
 
@@ -343,7 +353,7 @@ fn chat(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>) -> Result<(), Str
     want_fresh(sh, &job.cancel);
     let user = if job.context.is_empty() { job.prompt.clone() } else { format!("{}\n{}", job.context, job.prompt) };
     let body = request_body(&job.model, job.max_tokens, None, &user, latest(sh).as_ref(), None);
-    stream(url, &body, &job.cancel, &mut |c, _r| { let _ = tx.send(Event::Tokens { text: to_ascii(c), last: false }); })?;
+    stream(url, &job.api_key, &body, &job.cancel, &mut |c, _r| { let _ = tx.send(Event::Tokens { text: to_ascii(c), last: false }); })?;
     if !job.cancel.load(Ordering::Relaxed) {
         let _ = tx.send(Event::Tokens { text: Vec::new(), last: true });
     }
@@ -676,7 +686,7 @@ and what did not, and the current situation. Plain text, no preamble.";
     let user = format!("Goal: {}\n\nEarlier summary and new steps:\n{old}", job.prompt);
     let body = request_body(&job.model, job.max_tokens, Some(SYSTEM), &user, None, None);
     let (mut content, mut reasoning) = (String::new(), String::new());
-    stream(url, &body, &job.cancel, &mut |c, r| { content.push_str(c); reasoning.push_str(r); })?;
+    stream(url, &job.api_key, &body, &job.cancel, &mut |c, r| { content.push_str(c); reasoning.push_str(r); })?;
     if content.trim().is_empty() { return Err("empty summary".into()); }
     Ok(content.trim().chars().take(2000).collect())
 }
@@ -757,7 +767,7 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiv
         let system = system_prompt(job);
         let body = request_body(&job.model, job.max_tokens, Some(&system), &user, frame.as_ref(), Some(&action_schema_for(job.dma, job.line_mode)));
         let (mut content, mut reasoning) = (String::new(), String::new());
-        stream(url, &body, &job.cancel, &mut |c, r| { content.push_str(c); reasoning.push_str(r); })?;
+        stream(url, &job.api_key, &body, &job.cancel, &mut |c, r| { content.push_str(c); reasoning.push_str(r); })?;
         if job.cancel.load(Ordering::Relaxed) { return Ok(()); }
         let reply = answer_text(&content, &reasoning).to_string();
         if reply.trim().is_empty() {
@@ -913,26 +923,61 @@ fn to_ascii(s: &str) -> Vec<u8> {
 /// streamed delta. A plain chat model sends only `content`; a reasoning
 /// model also sends `reasoning_content`, which the agent loop records but
 /// never acts on.
-fn stream(url: &str, body: &str, cancel: &AtomicBool, on_delta: &mut dyn FnMut(&str, &str)) -> Result<(), String> {
-    let rest = url.strip_prefix("http://").ok_or("only http:// URLs are supported")?;
+/// (https?, host, port, path to /chat/completions) from an API base URL.
+fn split_url(url: &str) -> Result<(bool, String, u16, String), String> {
+    let (tls, rest) = if let Some(r) = url.strip_prefix("https://") { (true, r) }
+        else if let Some(r) = url.strip_prefix("http://") { (false, r) }
+        else { return Err(format!("unsupported URL {url:?}: use http:// or https://")) };
     let (hostport, base) = rest.split_once('/').map_or((rest, ""), |(h, p)| (h, p));
-    let host = hostport.split(':').next().unwrap_or(hostport);
-    let addr = if hostport.contains(':') { hostport.to_string() } else { format!("{hostport}:80") };
-    let mut sock = TcpStream::connect(&addr).map_err(|e| format!("connect {addr}: {e}"))?;
-    sock.set_read_timeout(Some(Duration::from_secs(300))).ok();
+    let (host, port) = match hostport.split_once(':') {
+        Some((h, p)) => (h, p.parse().map_err(|_| format!("bad port in {url:?}"))?),
+        None => (hostport, if tls { 443 } else { 80 }),
+    };
     let path = format!("/{}/chat/completions", base.trim_matches('/')).replace("//", "/");
-    write!(
-        sock,
-        "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nAccept: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    )
-    .map_err(|e| e.to_string())?;
+    Ok((tls, host.to_string(), port, path))
+}
+
+/// The HTTP request head; the bearer key only when there is one.
+fn request_head(path: &str, host: &str, len: usize, key: &str) -> String {
+    let auth = if key.is_empty() { String::new() } else { format!("Authorization: Bearer {key}\r\n") };
+    format!("POST {path} HTTP/1.1\r\nHost: {host}\r\n{auth}Content-Type: application/json\r\n\
+Accept: text/event-stream\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n")
+}
+
+trait Conn: Read + Write + Send {}
+impl<T: Read + Write + Send> Conn for T {}
+
+/// TCP, or TLS over it (rustls, Mozilla's roots) for https.
+fn connect(tls: bool, host: &str, port: u16) -> Result<Box<dyn Conn>, String> {
+    let sock = TcpStream::connect((host, port)).map_err(|e| format!("connect {host}:{port}: {e}"))?;
+    sock.set_read_timeout(Some(Duration::from_secs(300))).ok();
+    if !tls { return Ok(Box::new(sock)); }
+    let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions().map_err(|e| e.to_string())?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let name = rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|e| format!("{host}: {e}"))?;
+    let conn = rustls::ClientConnection::new(Arc::new(config), name).map_err(|e| e.to_string())?;
+    Ok(Box::new(rustls::StreamOwned::new(conn, sock)))
+}
+
+fn stream(url: &str, key: &str, body: &str, cancel: &AtomicBool, on_delta: &mut dyn FnMut(&str, &str)) -> Result<(), String> {
+    let (tls, host, port, path) = split_url(url)?;
+    let mut sock = connect(tls, &host, port)?;
+    sock.write_all(request_head(&path, &host, body.len(), key).as_bytes()).map_err(|e| e.to_string())?;
+    sock.write_all(body.as_bytes()).map_err(|e| e.to_string())?;
+    sock.flush().map_err(|e| e.to_string())?;
 
     let mut r = BufReader::new(sock);
     let mut line = String::new();
     r.read_line(&mut line).map_err(|e| e.to_string())?;
     if !line.split_whitespace().nth(1).is_some_and(|c| c == "200") {
-        return Err(format!("HTTP status: {}", line.trim()));
+        // The server's explanation is in the body; keep a little of it.
+        let mut rest = String::new();
+        let _ = r.by_ref().take(4096).read_to_string(&mut rest);
+        let why = rest.split("\r\n\r\n").nth(1).unwrap_or("").trim().chars().take(300).collect::<String>();
+        return Err(format!("HTTP status: {} {why}", line.trim()));
     }
     let mut chunked = false;
     loop {
@@ -996,9 +1041,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_request_head_carries_the_key_only_when_there_is_one() {
+        let h = request_head("/v1/chat/completions", "openrouter.ai", 42, "sk-secret");
+        assert!(h.starts_with("POST /v1/chat/completions HTTP/1.1\r\nHost: openrouter.ai\r\n"));
+        assert!(h.contains("Authorization: Bearer sk-secret\r\n"));
+        assert!(h.ends_with("Content-Length: 42\r\nConnection: close\r\n\r\n"));
+        assert!(!request_head("/x", "h", 1, "").contains("Authorization"));
+    }
+
+    #[test]
+    fn urls_split_into_scheme_host_port_and_path() {
+        assert_eq!(split_url("https://openrouter.ai/api/v1").unwrap(), (true, "openrouter.ai".into(), 443, "/api/v1/chat/completions".into()));
+        assert_eq!(split_url("http://100.1.2.3:1234/v1").unwrap(), (false, "100.1.2.3".into(), 1234, "/v1/chat/completions".into()));
+        assert!(split_url("ftp://x").is_err());
+    }
+
+    #[test]
     fn the_system_prompt_is_one_core_plus_what_this_run_offers() {
         let job = |listing, line_mode, dma, notes: &str| Job {
-            model: "m".into(), max_tokens: 1, max_steps: 1, listing, line_mode, dma, notes: notes.into(),
+            model: "m".into(), max_tokens: 1, max_steps: 1, listing, line_mode, dma, notes: notes.into(), api_key: String::new(),
             prompt: String::new(), context: String::new(), agent: true, cancel: Arc::default(),
         };
         let plain = system_prompt(&job(false, true, false, ""));
