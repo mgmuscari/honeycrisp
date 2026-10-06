@@ -156,9 +156,26 @@ pub fn declare_driver_memory(m: &mut Machine, slot: u8) {
 }
 
 /// Write a request frame into page 0 and ring the doorbell.
-pub fn request(m: &mut Machine, slot: u8, o: u8, payload: &[u8]) {
-    let dev = 0xC080 + 0x10 * slot as u32;
+/// This driver runs between frames, not in the guest, so a frame can end
+/// inside firmware that has INTCXROM on or internal ROM latched at $C800.
+/// Take the window for our own accesses and give the guest's mapping back.
+fn with_window<R>(m: &mut Machine, slot: u8, f: impl FnOnce(&mut Machine) -> R) -> R {
+    let (cx, c8) = (m.sys.mem.map.intcxrom, m.sys.mem.c8_owner);
+    m.sys.mem.map.intcxrom = false;
     m.sys.read(0xC000 + 0x100 * slot as u32); // claim the $C800 window
+    let r = f(m);
+    m.sys.read(0xC800 + 0x7FF); // $CFFF: release
+    m.sys.mem.map.intcxrom = cx;
+    m.sys.mem.c8_owner = c8;
+    r
+}
+
+pub fn request(m: &mut Machine, slot: u8, o: u8, payload: &[u8]) {
+    with_window(m, slot, |m| write_request(m, slot, o, payload))
+}
+
+fn write_request(m: &mut Machine, slot: u8, o: u8, payload: &[u8]) {
+    let dev = 0xC080 + 0x10 * slot as u32;
     m.sys.write(dev + 3, 0); // page 0
     let mut f = vec![1, 0, o, HEADER_VERSION << 4, payload.len() as u8, (payload.len() >> 8) as u8];
     f.extend(crc16(payload).to_le_bytes());
@@ -167,7 +184,6 @@ pub fn request(m: &mut Machine, slot: u8, o: u8, payload: &[u8]) {
         m.sys.write(0xC800 + i as u32, *b);
     }
     m.sys.write(dev + 2, o);
-    m.sys.read(0xC800 + 0x7FF); // $CFFF: release for Palimpsest/Applesoft $C800 ROM
 }
 
 /// Progress of the agent loop.
@@ -204,22 +220,16 @@ pub fn pump(m: &mut Machine, slot: u8) -> Step {
     if cause & 0x07 == 0 {
         return Step::Idle;
     }
-    // This driver runs between frames, not in the guest, so the frame can
-    // end inside firmware that has INTCXROM on or internal ROM latched at
-    // $C800. Take the window for our accesses and give the guest's back.
-    let (cx, c8) = (m.sys.mem.map.intcxrom, m.sys.mem.c8_owner);
-    m.sys.mem.map.intcxrom = false;
-    m.sys.read(0xC000 + 0x100 * slot as u32);
-    m.sys.write(dev + 3, 1); // page 1
-    // The frame header carries the full 16-bit sequence number; the SEQ
-    // register is only its low byte and wraps after 255 frames.
-    let seq = m.sys.read(0xC800) as u16 | (m.sys.read(0xC801) as u16) << 8;
-    let (fop, flags) = (m.sys.read(0xC802), m.sys.read(0xC803));
-    let len = m.sys.read(0xC804) as u32 | (m.sys.read(0xC805) as u32) << 8;
-    let payload: Vec<u8> = (0..len).map(|i| m.sys.read(0xC800 + HEADER as u32 + i)).collect();
-    m.sys.read(0xC800 + 0x7FF);
-    m.sys.mem.map.intcxrom = cx;
-    m.sys.mem.c8_owner = c8;
+    let (seq, fop, flags, payload) = with_window(m, slot, |m| {
+        m.sys.write(dev + 3, 1); // page 1
+        // The frame header carries the full 16-bit sequence number; the SEQ
+        // register is only its low byte and wraps after 255 frames.
+        let seq = m.sys.read(0xC800) as u16 | (m.sys.read(0xC801) as u16) << 8;
+        let (fop, flags) = (m.sys.read(0xC802), m.sys.read(0xC803));
+        let len = m.sys.read(0xC804) as u32 | (m.sys.read(0xC805) as u32) << 8;
+        let payload: Vec<u8> = (0..len).map(|i| m.sys.read(0xC800 + HEADER as u32 + i)).collect();
+        (seq, fop, flags, payload)
+    });
     // Never ack what we could not read: a lost proposal hangs the agent.
     if seq as u8 != m.sys.read(dev + 6) || !matches!(fop, op::TOKENS | op::PROPOSE | op::ERROR) {
         eprintln!("[pythia] unreadable frame: seq {seq:04X} op {fop:02X}; retrying");
@@ -258,7 +268,11 @@ pub fn pump(m: &mut Machine, slot: u8) -> Step {
             request(m, slot, op::RESULT, &[seq as u8, (seq >> 8) as u8, verdict, value]);
             step
         }
-        op::ERROR => Step::Failed(String::from_utf8_lossy(&payload).into_owned()),
+        op::ERROR => Step::Failed(match payload.split_first() {
+            Some((&crate::slot::pythia::error::BACKEND, msg)) => String::from_utf8_lossy(msg).into_owned(),
+            Some((code, _)) => format!("card error {code}"),
+            None => "card error".into(),
+        }),
         _ => Step::Idle,
     }
 }
@@ -445,10 +459,14 @@ mod tests {
             m.run_frame();
             // The frame can end inside a firmware routine that has INTCXROM
             // on (STA $C007 ... STA $C006): $Cn00/$C800 are internal ROM.
-            m.sys.write(0x00_C007, 0);
-            if let Step::Typed(_) = pump(&mut m, 4) { typed += 1; }
-            m.sys.write(0x00_C006, 0);
-            if let Step::Typed(_) = pump(&mut m, 4) { typed += 1; }
+            for sw in [0x00_C007, 0x00_C006] {
+                m.sys.write(sw, 0);
+                match pump(&mut m, 4) {
+                    Step::Typed(_) => typed += 1,
+                    Step::Failed(e) => panic!("{e}"),
+                    _ => {}
+                }
+            }
         }
         assert_eq!(typed, keys.len(), "{}", m.sys.slots[4].as_ref().unwrap().debug_state());
         assert!(screen(&m).lines().any(|l| l.trim() == "2"), "{}", screen(&m));
