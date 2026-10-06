@@ -33,6 +33,8 @@ struct Job {
     notes: String,
     /// Bearer key for a hosted API (never logged).
     api_key: String,
+    /// Reasoning effort to request ("" = model default).
+    reasoning: String,
     prompt: String,
     context: String,
     agent: bool,
@@ -76,6 +78,7 @@ pub struct Http {
     dma: bool,
     notes: String,
     api_key: String,
+    reasoning: String,
     /// The display mode of the next frame, kept with it once stored.
     next_mode: u8,
     /// Work for the network thread.
@@ -125,6 +128,7 @@ impl Http {
             dma: false,
             notes: String::new(),
             api_key: String::new(),
+            reasoning: String::new(),
             next_mode: 0,
             jobs,
             results,
@@ -168,6 +172,13 @@ impl Http {
         self
     }
 
+    /// How hard the model should think per step: "low", "medium", "high"
+    /// (OpenRouter's reasoning effort).
+    pub fn with_reasoning(mut self, effort: impl Into<String>) -> Self {
+        self.reasoning = effort.into();
+        self
+    }
+
     /// Notes for the program being operated (keys, menus, hints), added to
     /// the system prompt: what makes the generic agent fit one program.
     pub fn with_notes(mut self, notes: impl Into<String>) -> Self {
@@ -198,7 +209,7 @@ impl Http {
         self.cancel = Arc::new(AtomicBool::new(false));
         let prompt = String::from_utf8_lossy(&std::mem::take(&mut self.prompt)).into_owned();
         let context = String::from_utf8_lossy(&std::mem::take(&mut self.context)).into_owned();
-        let _ = self.jobs.send(Job { model: self.model.clone(), max_tokens: self.max_tokens, max_steps: self.max_steps, listing: self.listing, line_mode: self.line_mode || self.listing, dma: self.dma, notes: self.notes.clone(), api_key: self.api_key.clone(), prompt, context, agent, cancel: self.cancel.clone() });
+        let _ = self.jobs.send(Job { model: self.model.clone(), max_tokens: self.max_tokens, max_steps: self.max_steps, listing: self.listing, line_mode: self.line_mode || self.listing, dma: self.dma, notes: self.notes.clone(), api_key: self.api_key.clone(), reasoning: self.reasoning.clone(), prompt, context, agent, cancel: self.cancel.clone() });
     }
 }
 
@@ -825,7 +836,7 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiv
         user.push_str(&format!("HISTORY (your earlier actions and their results; the screen may have changed since):\n{}",
             if history.is_empty() { "(none)".into() } else { history.render() }));
         let system = system_prompt(job);
-        let body = request_body(&job.model, job.max_tokens, Some(&system), &user, frame.as_ref(), Some(&action_schema_for(job.dma, job.line_mode)));
+        let body = add_reasoning(request_body(&job.model, job.max_tokens, Some(&system), &user, frame.as_ref(), Some(&action_schema_for(job.dma, job.line_mode))), &job.reasoning);
         let (mut content, mut reasoning) = (String::new(), String::new());
         stream(url, &job.api_key, &body, &job.cancel, &mut |c, r| { content.push_str(c); reasoning.push_str(r); })?;
         if job.cancel.load(Ordering::Relaxed) { return Ok(()); }
@@ -984,6 +995,15 @@ fn to_ascii(s: &str) -> Vec<u8> {
 /// streamed delta. A plain chat model sends only `content`; a reasoning
 /// model also sends `reasoning_content`, which the agent loop records but
 /// never acts on.
+/// OpenRouter's reasoning control ({"reasoning":{"effort":...}}); other
+/// servers ignore it. Empty = leave the model's default.
+fn add_reasoning(body: String, effort: &str) -> String {
+    if effort.is_empty() { return body; }
+    let mut v: serde_json::Value = serde_json::from_str(&body).expect("own JSON");
+    v["reasoning"] = serde_json::json!({ "effort": effort });
+    v.to_string()
+}
+
 /// (https?, host, port, path to /chat/completions) from an API base URL.
 fn split_url(url: &str) -> Result<(bool, String, u16, String), String> {
     let (tls, rest) = if let Some(r) = url.strip_prefix("https://") { (true, r) }
@@ -1102,6 +1122,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_reasoning_effort_is_sent_when_set() {
+        let body = request_body("m", 1, None, "u", None, None);
+        let v: serde_json::Value = serde_json::from_str(&add_reasoning(body.clone(), "high")).unwrap();
+        assert_eq!(v["reasoning"]["effort"], "high");
+        assert_eq!(add_reasoning(body.clone(), ""), body, "unset: unchanged");
+    }
+
+    #[test]
     fn the_reply_is_four_flat_fields_with_no_unions() {
         // Some providers mis-decode anyOf: the thought said "press RETURN",
         // the action came out done "x" (first variant or last, either way).
@@ -1192,7 +1220,7 @@ mod tests {
     #[test]
     fn the_system_prompt_is_one_core_plus_what_this_run_offers() {
         let job = |listing, line_mode, dma, notes: &str| Job {
-            model: "m".into(), max_tokens: 1, max_steps: 1, listing, line_mode, dma, notes: notes.into(), api_key: String::new(),
+            model: "m".into(), max_tokens: 1, max_steps: 1, listing, line_mode, dma, notes: notes.into(), api_key: String::new(), reasoning: String::new(),
             prompt: String::new(), context: String::new(), agent: true, cancel: Arc::default(),
         };
         let plain = system_prompt(&job(false, true, false, ""));
