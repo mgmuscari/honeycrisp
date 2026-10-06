@@ -257,12 +257,13 @@ fn key_names() -> Vec<String> {
 
 /// History line telling the model its last reply couldn't be used.
 fn retry_note(err: &str) -> String {
-    format!("- your last reply was invalid ({err}); reply with one valid action")
+    format!("your last reply was invalid ({err}); reply with one valid action")
 }
 
 /// The agent's reply, enforced by the server's constrained decoding. `thought`
 /// comes first so the model reasons briefly before it commits to an action
 /// (structured output suppresses free-form thinking on some models).
+#[cfg(test)]
 fn action_schema(dma: bool) -> serde_json::Value {
     action_schema_for(dma, false)
 }
@@ -278,6 +279,7 @@ fn action_schema_for(dma: bool, line_mode: bool) -> serde_json::Value {
         "answer": { "type": "string", "maxLength": 600 },
     });
     if line_mode {
+        props["seconds"] = serde_json::json!({ "type": "integer", "minimum": 1, "maximum": 30 });
         props["lines"] = serde_json::json!({ "type": "array", "items": { "type": "string", "maxLength": 239 }, "maxItems": 60 });
     }
     if dma {
@@ -326,7 +328,7 @@ fn chat(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>) -> Result<(), Str
 /// Line-oriented typing and waiting, appended in line mode.
 const LINE_NOTES: &str = "\n\nTo type, use {\"action\":\"type\",\"lines\":[\"first line\",\"second line\"]}: \
 each line is entered with RETURN. Use {\"action\":\"key\",\"key\":\"...\"} for a single key without RETURN. \
-To let the machine run (loading, an animation), use {\"action\":\"wait\"} (2 seconds).";
+To let the machine run (loading, an animation), use {\"action\":\"wait\",\"seconds\":10} (1-30 s).";
 
 /// Applesoft facts the model gets wrong, appended in Applesoft mode.
 const APPLESOFT_NOTES: &str = "\n\nApplesoft BASIC notes: \
@@ -359,8 +361,8 @@ enum Step {
     Peek(u32, u16),
     /// Write bytes at an address by DMA (needs the switch and the grant).
     Poke(u32, Vec<u8>),
-    /// Let the machine run ~2 s, then look again.
-    Wait,
+    /// Let the machine run this many seconds (1-30), then look again.
+    Wait(u64),
     Done(String),
 }
 
@@ -379,6 +381,7 @@ fn parse_bytes(b: &str) -> Result<Vec<u8>, String> {
 
 /// The first {...} in the model's reply, as an action. Prose around it is
 /// tolerated; anything outside the vocabulary is an error.
+#[cfg(test)]
 fn parse_step(content: &str) -> Result<Step, String> {
     parse(content, false)
 }
@@ -430,7 +433,7 @@ fn parse(content: &str, line_mode: bool) -> Result<Step, String> {
         }
         Some("type") => Ok(Step::Keys(typed(v["text"].as_str().unwrap_or("")))),
         Some("done") => Ok(Step::Done(v["answer"].as_str().unwrap_or("").to_string())),
-        Some("wait") => Ok(Step::Wait),
+        Some("wait") => Ok(Step::Wait(v["seconds"].as_u64().unwrap_or(2).clamp(1, 30))),
         Some("peek") => {
             let len = v["len"].as_u64().filter(|&n| (1..=240).contains(&n)).ok_or("peek len must be 1-240")?;
             Ok(Step::Peek(parse_addr(v["addr"].as_str().unwrap_or(""))?, len as u16))
@@ -448,12 +451,6 @@ fn key_name(k: u8) -> String {
 /// by escaping twice) is RETURN.
 fn typed(t: &str) -> Vec<u8> {
     to_ascii(&t.replace("\\n", "\n")).iter().map(|&c| if c == b'\n' { 0x0D } else { c }).collect()
-}
-
-/// A step's thought, shortened, as a history-line prefix.
-fn gist(thought: &str) -> String {
-    let g: String = thought.trim().chars().take(160).collect();
-    if g.is_empty() { g } else { format!("{g} -> ") }
 }
 
 fn hex(d: &[u8]) -> String {
@@ -544,6 +541,21 @@ fn screen_char(b: u8) -> char {
     if (0x20..0x7F).contains(&c) { c as char } else { ' ' }
 }
 
+/// Fold aged-out history into the running summary: a plain call to the
+/// same model, no image, no schema.
+fn summarize(url: &str, job: &Job, old: &str) -> Result<String, String> {
+    const SYSTEM: &str = "You keep the notes of an agent operating an Apple IIgs. \
+Rewrite the earlier summary plus the new steps into one concise summary (at most 200 words) \
+of what matters for the goal: what has been learned (places, items, facts, errors), what worked \
+and what did not, and the current situation. Plain text, no preamble.";
+    let user = format!("Goal: {}\n\nEarlier summary and new steps:\n{old}", job.prompt);
+    let body = request_body(&job.model, job.max_tokens, Some(SYSTEM), &user, None, None);
+    let (mut content, mut reasoning) = (String::new(), String::new());
+    stream(url, &body, &job.cancel, &mut |c, r| { content.push_str(c); reasoning.push_str(r); })?;
+    if content.trim().is_empty() { return Err("empty summary".into()); }
+    Ok(content.trim().chars().take(2000).collect())
+}
+
 /// Consecutive stuck-key rewinds before the failure is kept in the history.
 const REWINDS: u32 = 3;
 
@@ -552,7 +564,7 @@ const REWINDS: u32 = 3;
 /// the card's deny set and the driver's allowlist decide.
 fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiver<(u8, u8, Vec<u8>)>) -> Result<(), String> {
     use crate::agent_panel::Kind::*;
-    let mut history: Vec<String> = Vec::new();
+    let mut history = super::history::History::default();
     let mut rewinds = 0;
     // The error visible on the text screen this step, and how many `done`s
     // in a row were turned back over one.
@@ -580,8 +592,12 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiv
                 Text screen (as text; hidden while hi-res graphics show):\n{}\n",
                 if p.trim().is_empty() { "(none)" } else { p.trim_end() }, text.trim_end())
         } else { String::new() };
+        if history.needs_compaction() {
+            note(sh, Info, "compacting history into a summary");
+            history.compact(|old| summarize(url, job, old));
+        }
         let user = format!("{past}Goal: {}\n{program}Actions so far:\n{}", job.prompt,
-            if history.is_empty() { "(none)".into() } else { history.join("\n") });
+            if history.is_empty() { "(none)".into() } else { history.render() });
         want_fresh(sh, &job.cancel); // a fresh look, after the last action settled
         let mut system = AGENT_SYSTEM.to_string();
         if job.line_mode { system.push_str(LINE_NOTES); }
@@ -595,7 +611,7 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiv
         if reply.trim().is_empty() {
             // The whole budget went to thinking. Ask again, not give up.
             note(sh, Problem, format!("no answer within max_tokens {}; asking again", job.max_tokens));
-            history.push(format!("- (your last turn ran out of tokens while thinking without answering; decide sooner: think briefly, then give one action)"));
+            history.note("(your last turn ran out of tokens while thinking without answering; decide sooner: think briefly, then give one action)");
             continue;
         }
         // Record the model's reasoning for this step (untrusted; history only):
@@ -613,7 +629,7 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiv
             Err(e) => {
                 // One bad reply shouldn't end the run: tell the model and go on.
                 note(sh, Problem, format!("invalid reply: {e}"));
-                history.push(retry_note(&e));
+                history.note(retry_note(&e));
                 continue;
             }
         };
@@ -621,7 +637,7 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiv
             Step::Keys(k) => format!("type \"{}\"", typed_text(k)),
             Step::Done(a) => format!("done: {a}"),
             Step::Peek(a, n) => format!("peek ${a:06X} {n}"),
-            Step::Wait => "wait".into(),
+            Step::Wait(n) => format!("wait {n} s"),
             Step::Poke(a, d) => format!("poke ${a:06X} {}", hex(d)),
         });
         match step {
@@ -631,15 +647,15 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiv
                 if let Some(err) = error_line.as_ref().filter(|_| turned_back < 2) {
                     turned_back += 1;
                     note(sh, Problem, format!("not done: the text screen shows {err}"));
-                    history.push(format!("- reported done, but not done: the text screen shows \"{err}\". Fix the program, RUN it, and check again."));
+                    history.note(format!("reported done, but not done: the text screen shows \"{err}\". Fix the program, RUN it, and check again."));
                     continue;
                 }
                 let _ = tx.send(Event::Tokens { text: to_ascii(&answer), last: true });
                 return Ok(());
             }
-            Step::Wait => {
-                std::thread::sleep(Duration::from_secs(2));
-                history.push(format!("- {}waited 2 s", gist(&thought)));
+            Step::Wait(n) => {
+                std::thread::sleep(Duration::from_secs(n));
+                history.push(&thought, format!("waited {n} s"));
             }
             Step::Peek(addr, len) => {
                 turned_back = 0;
@@ -648,7 +664,7 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiv
                     Err(e) => format!("peek ${addr:06X} {len}: {e}"),
                 };
                 note(sh, Info, line.clone());
-                history.push(format!("- {}{line}", gist(&thought)));
+                history.push(&thought, line);
             }
             Step::Poke(addr, data) => {
                 turned_back = 0;
@@ -665,7 +681,7 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiv
                     }
                 };
                 note(sh, Info, line.clone());
-                history.push(format!("- {}{line}", gist(&thought)));
+                history.push(&thought, line);
             }
             Step::Keys(keys) => {
                 turned_back = 0;
@@ -695,7 +711,7 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiv
                     continue;
                 }
                 rewinds = 0;
-                history.push(format!("- {}typed \"{}\": {outcome}", gist(&thought), typed_text(&keys)));
+                history.push(&thought, format!("typed \"{}\": {outcome}", typed_text(&keys)));
             }
         }
     }
@@ -859,7 +875,10 @@ mod tests {
         assert_eq!(s["properties"]["lines"]["type"], "array");
         assert!(action_schema_for(false, false)["properties"].get("lines").is_none());
         assert_eq!(s["properties"]["action"]["enum"], serde_json::json!(["key", "type", "wait", "done"]));
-        assert_eq!(parse(r#"{"action":"wait"}"#, true), Ok(Step::Wait));
+        assert_eq!(parse(r#"{"action":"wait"}"#, true), Ok(Step::Wait(2)));
+        assert_eq!(parse(r#"{"action":"wait","seconds":20}"#, true), Ok(Step::Wait(20)));
+        assert_eq!(parse(r#"{"action":"wait","seconds":500}"#, true), Ok(Step::Wait(30)));
+        assert_eq!(s["properties"]["seconds"]["maximum"], 30);
     }
 
     #[test]
@@ -946,7 +965,7 @@ mod tests {
     #[test]
     fn an_invalid_reply_is_fed_back_not_fatal() {
         assert_eq!(retry_note("unknown key \"RUN\""),
-            "- your last reply was invalid (unknown key \"RUN\"); reply with one valid action");
+            "your last reply was invalid (unknown key \"RUN\"); reply with one valid action");
     }
 
     #[test]
