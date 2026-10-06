@@ -812,31 +812,8 @@ reset:  sei
     assert!(a.contains(&AuditEntry::Refused { action: Action::ToolboxCall { call: 0x0306, params: vec![] } }));
 }
 
-/// Criteria 2/3 with the card actually selected: Control Panel slot 4 =
-/// "Your Card" (forced in the ROM's RAM copy of the slot settings,
-/// $E1:02E4, until the battery-RAM checksum is known), so the ROM's own
-/// routine sets $C02D bit 4 and the boot scan sees $C400.
-fn boots_with_card_selected(rom: &str) {
-    let Some(mut m) = gsos(rom, Pythia::new(4)) else { return };
-    for _ in 0..9000 {
-        m.sys.mem.slow[0x1_02E4] = 1;
-        m.run_frame();
-    }
-    assert_ne!(m.sys.mem.slotromsel & 0x10, 0, "slot 4 never selected: test is vacuous");
-    assert!(!m.sys.irq_line());
-    let white = finder_menu_bar(&m);
-    assert!(white > 400, "menu bar not drawn ({white} white pixels)");
-}
-
-#[test]
-fn c3_rom01_boots_gsos_with_card_selected() {
-    boots_with_card_selected("roms/rom01.bin");
-}
-
-#[test]
-fn c3_rom03_boots_gsos_with_card_selected() {
-    boots_with_card_selected("roms/rom03.bin");
-}
+// Criteria 2/3 with the card selected through battery RAM live in
+// tests/real_rom.rs (`*_with_card_selected`).
 
 /// Criterion 9: the vision tap gets every finished frame, pixel-identical
 /// to System::fb, and costs no bus accesses.

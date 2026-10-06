@@ -45,6 +45,20 @@ impl Default for Rtc {
 }
 
 impl Rtc {
+    /// Rewrite the battery-RAM checksum the ROM validates at boot ($FC-$FD,
+    /// and its complement-ish copy $FE-$FF = checksum ^ $AAAA), so a test can
+    /// change a Control Panel setting the way the Control Panel would.
+    /// NOT-FROM-SCHEMATIC: derived by Ground from ROM 01 and ROM 03's own
+    /// default images; c = rol16(c) + word(i, i+1) for i = $FA down to $00.
+    pub fn fix_checksum(&mut self) {
+        let mut c: u16 = 0;
+        for i in (0..=0xFA).rev() {
+            c = c.rotate_left(1).wrapping_add(u16::from_le_bytes([self.bram[i], self.bram[i + 1]]));
+        }
+        self.bram[0xFC..0xFE].copy_from_slice(&c.to_le_bytes());
+        self.bram[0xFE..].copy_from_slice(&(c ^ 0xAAAA).to_le_bytes());
+    }
+
     pub fn seconds(&self) -> u32 {
         self.secs
     }
@@ -191,5 +205,19 @@ mod tests {
         xfer(&mut r, Some(0b0_1_0011_01));
         xfer(&mut r, Some(0x55));
         assert_eq!(r.bram[3], 0);
+    }
+
+    /// ROM 01's own default battery RAM, as it wrote it on first boot
+    /// (checksum $2413 at $FC, $8EB9 at $FE).
+    const ROM01_DEFAULT: &str = "0000000100000D060201010001000000000007060201010000000F06060005060100000000000001000000000302020200000000000000000800010203040506070A000102030405060708090A0B0C0D0E0FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF1324B98E";
+
+    #[test]
+    fn checksum_reproduces_what_rom01_wrote() {
+        let mut r = Rtc::default();
+        for i in 0..256 { r.bram[i] = u8::from_str_radix(&ROM01_DEFAULT[2 * i..2 * i + 2], 16).unwrap(); }
+        let want = r.bram;
+        r.bram[0xFC..].fill(0);
+        r.fix_checksum();
+        assert_eq!(r.bram, want);
     }
 }

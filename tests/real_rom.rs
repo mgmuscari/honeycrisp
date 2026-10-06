@@ -19,6 +19,18 @@ fn load(rom: &str, disk: &str) -> Option<Machine> {
     Some(m)
 }
 
+/// As `load`, but with Control Panel slot 4 = "Your Card" in battery RAM
+/// (valid checksum), so the ROM itself selects the Pythia card: $C02D=$90.
+/// The first boot lets the ROM write its own defaults, which differ by ROM.
+fn load_card_selected(rom: &str, disk: &str) -> Option<Machine> {
+    let mut m = load(rom, disk)?;
+    for _ in 0..60 { m.run_frame(); }
+    m.sys.rtc.bram[0x24] = 1;
+    m.sys.rtc.fix_checksum();
+    m.reset();
+    Some(m)
+}
+
 fn text_screen(m: &Machine) -> String {
     (0..24)
         .map(|r| {
@@ -45,7 +57,11 @@ fn type_keys(m: &mut Machine, s: &str) {
 }
 
 fn diagnostic_passes(rom: &str) {
-    let Some(mut m) = load(rom, "roms/diag30.po") else { return };
+    let Some(m) = load(rom, "roms/diag30.po") else { return };
+    diagnostic_passes_on(m);
+}
+
+fn diagnostic_passes_on(mut m: Machine) -> Machine {
     for _ in 0..1800 { m.run_frame(); }
     assert!(text_screen(&m).contains("Main Menu"), "{}", text_screen(&m));
     type_keys(&mut m, "a\r");
@@ -63,6 +79,7 @@ fn diagnostic_passes(rom: &str) {
         }
     }
     assert!(seen, "{}", text_screen(&m));
+    m
 }
 
 #[test]
@@ -87,7 +104,11 @@ fn rom03_boots_gsos_to_finder() {
 }
 
 fn gsos_reaches_finder(rom: &str) {
-    let Some(mut m) = load(rom, "roms/gsos604_System.Disk.po") else { return };
+    let Some(m) = load(rom, "roms/gsos604_System.Disk.po") else { return };
+    reaches_finder(m);
+}
+
+fn reaches_finder(mut m: Machine) -> Machine {
     for _ in 0..9000 { m.run_frame(); }
     assert_eq!(m.sys.video.newvideo & 0x80, 0x80, "super hi-res on");
     // The Finder's menu bar: a mostly white strip near the top of the screen.
@@ -95,6 +116,30 @@ fn gsos_reaches_finder(rom: &str) {
     let row = &m.sys.fb[y * iigs::video::FB_W..(y + 1) * iigs::video::FB_W];
     let white = row.iter().filter(|&&p| p == 0xFFFFFF).count();
     assert!(white > 400, "menu bar not drawn ({white} white pixels)");
+    m
+}
+
+#[test]
+fn rom01_diagnostic_passes_with_card_selected() {
+    let Some(m) = load_card_selected("roms/rom01.bin", "roms/diag30.po") else { return };
+    let m = diagnostic_passes_on(m);
+    assert_eq!(m.sys.mem.slotromsel & 0x10, 0x10, "slot 4 card not selected: test is vacuous");
+}
+
+#[test]
+fn rom01_boots_gsos_to_finder_with_card_selected() {
+    let Some(m) = load_card_selected("roms/rom01.bin", "roms/gsos604_System.Disk.po") else { return };
+    let m = reaches_finder(m);
+    assert_eq!(m.sys.mem.slotromsel, 0x90, "slot 4 card not selected: test is vacuous");
+    assert!(!m.sys.irq_line());
+}
+
+#[test]
+fn rom03_boots_gsos_to_finder_with_card_selected() {
+    let Some(m) = load_card_selected("roms/rom03.bin", "roms/gsos604_System.Disk.po") else { return };
+    let m = reaches_finder(m);
+    assert_eq!(m.sys.mem.slotromsel & 0x10, 0x10, "slot 4 card not selected: test is vacuous");
+    assert!(!m.sys.irq_line());
 }
 
 #[test]
