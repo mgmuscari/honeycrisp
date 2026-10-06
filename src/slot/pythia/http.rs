@@ -318,18 +318,21 @@ fn action_schema_for(dma: bool, line_mode: bool) -> serde_json::Value {
         let required: Vec<String> = props.as_object().unwrap().keys().cloned().collect();
         json!({ "type": "object", "properties": props, "required": required, "additionalProperties": false })
     };
-    let mut kinds = vec![variant("key", json!({ "key": { "type": "string", "enum": key_names() } }))];
+    // `done` first: a decoder that falls through lands on a harmless kind.
+    let mut kinds = vec![
+        variant("done", json!({ "answer": { "type": "string", "maxLength": 600 } })),
+        variant("key", json!({ "key": { "type": "string", "enum": key_names() } })),
+    ];
     kinds.push(if line_mode {
         variant("type", json!({ "lines": { "type": "array", "items": { "type": "string", "maxLength": 239 }, "maxItems": 60 } }))
     } else {
         variant("type", json!({ "text": { "type": "string", "maxLength": 2000 } }))
     });
-    if line_mode { kinds.push(variant("wait", json!({ "seconds": { "type": "integer", "minimum": 1, "maximum": 30 } }))); }
     if dma {
         kinds.push(variant("peek", json!({ "addr": { "type": "string", "maxLength": 10 }, "len": { "type": "integer", "minimum": 1, "maximum": 240 } })));
         kinds.push(variant("poke", json!({ "addr": { "type": "string", "maxLength": 10 }, "bytes": { "type": "string", "maxLength": 720 } })));
     }
-    kinds.push(variant("done", json!({ "answer": { "type": "string", "maxLength": 600 } })));
+    if line_mode { kinds.push(variant("wait", json!({ "seconds": { "type": "integer", "minimum": 1, "maximum": 30 } }))); }
     json!({
         "type": "object",
         "properties": {
@@ -404,10 +407,23 @@ The lines are only what to type: commands, never descriptions.\n\
 even while a program runs; the I/O page $C000-$CFFF cannot be poked. \
 Text page 1 is $0400-$07FF (screen codes A0-DF are normal text), hi-res page 1 $2000-$3FFF.\n");
     }
-    p.push_str("- {\"do\":\"done\",\"answer\":\"...\"} when the goal is visibly reached.\n\n\
+    p.push_str("- {\"do\":\"done\",\"answer\":\"...\"} ends the session for good: only when the goal is fully \
+and visibly reached; the answer says in a sentence what was achieved.\n\n\
 Rules: one action per turn. Describe only what is actually on the screen, not what you expect from \
 knowing the program. A command typed at a prompt runs only after RETURN. If the screen did not change \
 after your action, the machine may still be busy: wait rather than repeat it.");
+    // Persistence, with an honest account of what the card can reach.
+    p.push_str("\n\nDo not stop until the goal is reached: done ends the session for good, and nothing \
+resumes it. ");
+    p.push_str(if job.dma {
+        "Your only reach into the machine is the keyboard and memory (peek and poke): "
+    } else {
+        "Your only reach into the machine is the keyboard. "
+    });
+    p.push_str("you cannot reset or restart the machine, power it off, use the mouse, or change disks. \
+When stuck, change approach rather than repeat: re-read the screen and text page, press ESC or RETURN \
+to dismiss a prompt or menu, wait if the machine is busy, try a different command");
+    p.push_str(if job.listing { ", or press CTRL-C to stop a running BASIC program." } else { "." });
     if job.listing { p.push_str("\n\n"); p.push_str(APPLESOFT_NOTES); }
     if !job.notes.trim().is_empty() {
         p.push_str("\n\nNotes for this program:\n");
@@ -516,7 +532,16 @@ fn parse(content: &str, line_mode: bool) -> Result<Step, String> {
             let keys = typed(v["text"].as_str().unwrap_or(""));
             if keys.is_empty() { Err(NOTHING_TO_TYPE.into()) } else { Ok(Step::Keys(keys)) }
         }
-        Some("done") => Ok(Step::Done(v["answer"].as_str().unwrap_or("").to_string())),
+        Some("done") => {
+            // A real answer says something; "x" or "Placeholder" is a decoder
+            // falling through, not the model finishing.
+            let a = v["answer"].as_str().unwrap_or("").trim();
+            if a.split_whitespace().count() < 2 || a.eq_ignore_ascii_case("placeholder") {
+                return Err(format!("done with answer {a:?}: done ends the session for good; \
+if the goal is reached, say in a sentence what was achieved, otherwise choose another action"));
+            }
+            Ok(Step::Done(a.to_string()))
+        }
         Some("wait") => Ok(Step::Wait(v["seconds"].as_u64().unwrap_or(2).clamp(1, 30))),
         Some("peek") => {
             let len = v["len"].as_u64().filter(|&n| (1..=240).contains(&n)).ok_or("peek len must be 1-240")?;
@@ -1074,6 +1099,21 @@ mod tests {
     }
 
     #[test]
+    fn a_done_that_says_nothing_is_an_invalid_reply() {
+        // A provider's decoder fell through to the last variant: the thought
+        // said "examine the oak", the action said done "x".
+        let p = |a: &str| parse(&format!(r#"{{"screen":"s","thought":"t","action":{{"do":"done","answer":{a}}}}}"#), true);
+        assert!(p(r#""x""#).is_err());
+        assert!(p(r#""Placeholder""#).is_err());
+        assert!(p(r#""""#).is_err());
+        assert_eq!(p(r#""Reached the village and met the innkeeper.""#), Ok(Step::Done("Reached the village and met the innkeeper.".into())));
+        let s = action_schema_for(false, true);
+        let kinds: Vec<String> = s["properties"]["action"]["anyOf"].as_array().unwrap().iter()
+            .map(|v| v["properties"]["do"]["enum"][0].as_str().unwrap().to_string()).collect();
+        assert_ne!(kinds.last().map(String::as_str), Some("done"), "done is not the fall-through option");
+    }
+
+    #[test]
     fn the_action_is_a_union_so_each_kind_carries_only_its_own_fields() {
         // A flat object with every field required let the model put its
         // screen description in `lines` and type it.
@@ -1123,7 +1163,7 @@ mod tests {
         assert_eq!(p(r#"{"screen":"s","thought":"t","action":{"do":"type","lines":["EXAMINE TREE"]}}"#), Ok(Step::Keys(b"EXAMINE TREE\r".to_vec())));
         assert_eq!(p(r#"{"screen":"s","thought":"t","action":{"do":"key","key":"RETURN"}}"#), Ok(Step::Keys(vec![0x0D])));
         assert_eq!(p(r#"{"screen":"s","thought":"t","action":{"do":"wait","seconds":12}}"#), Ok(Step::Wait(12)));
-        assert_eq!(p(r#"{"screen":"s","thought":"t","action":{"do":"done","answer":"OK"}}"#), Ok(Step::Done("OK".into())));
+        assert_eq!(p(r#"{"screen":"s","thought":"t","action":{"do":"done","answer":"All done."}}"#), Ok(Step::Done("All done.".into())));
         assert_eq!(parse(r#"{"screen":"s","thought":"t","action":{"do":"peek","addr":"$0400","len":2}}"#, true), Ok(Step::Peek(0x400, 2)));
         assert_eq!(p(r#"{"action":"type","lines":["LOOK"]}"#), Ok(Step::Keys(b"LOOK\r".to_vec())), "flat still accepted");
     }
@@ -1179,6 +1219,11 @@ mod tests {
         assert!(!plain.contains("MACHINE STATE") && !plain.contains("Applesoft") && !plain.contains("peek"));
         let game = system_prompt(&job(false, true, false, "Infocom parser."));
         assert!(game.ends_with("Notes for this program:\nInfocom parser."));
+        // Persist, with an accurate account of its reach.
+        assert!(plain.contains("Do not stop until the goal is reached"));
+        assert!(plain.contains("cannot reset or restart the machine"));
+        assert!(plain.contains("Your only reach into the machine is the keyboard."));
+        assert!(system_prompt(&job(false, true, true, "")).contains("Your only reach into the machine is the keyboard and memory"));
         let basic = system_prompt(&job(true, true, true, ""));
         assert!(basic.contains("MACHINE STATE") && basic.contains("Applesoft BASIC notes") && basic.contains("peek"));
     }
@@ -1285,7 +1330,7 @@ mod tests {
         assert_eq!(parse_step(r#"{"action":"key","key":"I"}"#), Ok(Step::Keys(vec![b'I'])));
         assert_eq!(parse_step(r#"Pressing return. {"action":"key","key":"return"}"#), Ok(Step::Keys(vec![0x0D])));
         assert_eq!(parse_step(r#"{"action":"type","text":"I\n"}"#), Ok(Step::Keys(vec![b'I', 0x0D])));
-        assert_eq!(parse_step(r#"{"action":"done","answer":"ok"}"#), Ok(Step::Done("ok".into())));
+        assert_eq!(parse_step(r#"{"action":"done","answer":"it is ok"}"#), Ok(Step::Done("it is ok".into())));
         assert!(parse_step(r#"{"action":"run","code":"..."}"#).is_err(), "outside the vocabulary");
         assert!(parse_step("no json").is_err());
     }

@@ -1251,7 +1251,7 @@ fn a_stuck_key_rewinds_the_step_and_asks_again() {
         r#"{"action":"key","key":"I"}"#.into(),
         r#"{"action":"type","text":"QRS"}"#.into(),
         r#"{"action":"key","key":"RETURN"}"#.into(),
-        r#"{"action":"done","answer":"OK"}"#.into(),
+        r#"{"action":"done","answer":"All done."}"#.into(),
     ]);
     let mut m = palimpsest_agent(&url, "vlm");
     ask(&mut m.sys, op::PROMPT, b"show system information");
@@ -1261,7 +1261,7 @@ fn a_stuck_key_rewinds_the_step_and_asks_again() {
         if k == b'R' && stuck_once { stuck_once = false; (3, 4) } else { (0, 0) }
     });
     assert_eq!(typed, vec![b'I', b'Q', 0x0D], "S was sent after R stuck");
-    assert_eq!(answer, "OK");
+    assert_eq!(answer, "All done.");
     let bodies: Vec<String> = got.try_iter().map(|v| v["messages"].to_string()).collect();
     assert_eq!(bodies.len(), 4);
     assert!(bodies[2].contains(r#"typed \"I\": executed"#) && !bodies[2].contains(r#"typed \"Q"#),
@@ -1281,7 +1281,7 @@ fn the_agent_sees_the_basic_program_and_steps_in_its_history() {
     };
     let (url, got) = scripted_server(vec![
         r#"{"thought":"start a program","action":"type","text":"10 HGR\n"}"#.into(),
-        r#"{"action":"done","answer":"OK"}"#.into(),
+        r#"{"action":"done","answer":"All done."}"#.into(),
     ]);
     let mut m = Machine::new(iigs::machine::normalize_rom(rom), 2);
     boot_rom01_to_applesoft(&mut m);
@@ -1329,7 +1329,7 @@ fn the_agent_is_told_of_errors_hidden_behind_graphics() {
         r#"{"thought":"t","action":"type","text":"10 HGR2\n20 HCLS\nRUN\n"}"#.into(),
         r#"{"action":"done","answer":"looks fine"}"#.into(),
         r#"{"thought":"t","action":"type","text":"20 GOTO 20\nRUN\n"}"#.into(),
-        r#"{"action":"done","answer":"OK"}"#.into(),
+        r#"{"action":"done","answer":"All done."}"#.into(),
     ]);
     let mut m = Machine::new(iigs::machine::normalize_rom(rom), 2);
     boot_rom01_to_applesoft(&mut m);
@@ -1350,7 +1350,7 @@ fn the_agent_is_told_of_errors_hidden_behind_graphics() {
         }
     };
     let bodies: Vec<String> = got.try_iter().map(|v| v["messages"].to_string()).collect();
-    assert_eq!(answer, "OK", "done over a visible error was turned back: {}", bodies.get(1).map(|b| b.split("data:image").next().unwrap_or("")).unwrap_or(""));
+    assert_eq!(answer, "All done.", "done over a visible error was turned back: {}", bodies.get(1).map(|b| b.split("data:image").next().unwrap_or("")).unwrap_or(""));
     assert!(bodies[1].contains("SYNTAX ERROR IN 20"), "error shown though HGR2 hides it: {:.1500}", bodies[1]);
     assert!(bodies[1].contains("Applesoft: stopped at the ] prompt"), "{:.1500}", bodies[1]);
     assert!(bodies[2].contains("not done"), "the turned-back done is in the history: {:.1500}", bodies[2]);
@@ -1373,7 +1373,7 @@ fn with_dma_the_agent_pokes_memory_and_sees_refusals() {
         r#"{"thought":"t","action":"poke","addr":"$0400","bytes":"C8 C9"}"#.into(),
         r#"{"thought":"t","action":"poke","addr":"$C030","bytes":"00"}"#.into(),
         r#"{"thought":"t","action":"peek","addr":"$0400","len":2}"#.into(),
-        r#"{"action":"done","answer":"OK"}"#.into(),
+        r#"{"action":"done","answer":"All done."}"#.into(),
     ]);
     let mut m = Machine::new(iigs::machine::normalize_rom(rom), 2);
     boot_rom01_to_applesoft(&mut m);
@@ -1410,7 +1410,7 @@ fn keyboard_turn(prep: impl FnOnce(&mut Machine)) -> Option<Vec<String>> {
     use iigs::pythia_host::{boot_rom01_to_applesoft, grant_input, pump, release_input, request, use_hardware_keyboard, Step};
     use iigs::slot::pythia::{http::Http, op, Pythia};
     let rom = std::fs::read("roms/rom01.bin").ok()?;
-    let (url, got) = scripted_server(vec![r#"{"screen":"s","thought":"t","action":"done","answer":"OK"}"#.into()]);
+    let (url, got) = scripted_server(vec![r#"{"screen":"s","thought":"t","action":"done","answer":"All done."}"#.into()]);
     let mut m = Machine::new(iigs::machine::normalize_rom(rom), 2);
     boot_rom01_to_applesoft(&mut m);
     release_input(&mut m);
@@ -1466,13 +1466,13 @@ fn an_empty_answer_is_retried_with_a_note() {
     use std::time::Duration;
     let (url, got) = scripted_server(vec![
         "".into(),
-        r#"{"action":"done","answer":"OK"}"#.into(),
+        r#"{"action":"done","answer":"All done."}"#.into(),
     ]);
     let mut m = palimpsest_agent(&url, "vlm");
     ask(&mut m.sys, op::PROMPT, b"show system information");
     ask(&mut m.sys, op::AGENT, b"");
     let (answer, _) = run_agent(&mut m, Duration::from_secs(30));
-    assert_eq!(answer, "OK");
+    assert_eq!(answer, "All done.");
     let second = got.try_iter().nth(1).expect("asked again")["messages"].to_string();
     assert!(second.contains("decide sooner"), "{second:.600}");
 }
