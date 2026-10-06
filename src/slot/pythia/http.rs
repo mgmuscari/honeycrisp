@@ -26,6 +26,7 @@ pub const SETTLE_FRAMES: u64 = 20;
 
 struct Job {
     model: String,
+    max_tokens: u32,
     prompt: String,
     agent: bool,
     cancel: Arc<AtomicBool>,
@@ -42,6 +43,7 @@ struct Shared {
 
 pub struct Http {
     model: String,
+    max_tokens: u32,
     prompt: Vec<u8>,
     /// Work for the network thread.
     jobs: Sender<Job>,
@@ -81,6 +83,7 @@ impl Http {
         });
         Http {
             model: model.to_string(),
+            max_tokens: MAX_TOKENS,
             prompt: Vec::new(),
             jobs,
             results,
@@ -97,11 +100,18 @@ impl Http {
         self
     }
 
+    /// Token budget per request. A reasoning model spends it on thinking
+    /// first; too small and `content` comes back empty.
+    pub fn with_max_tokens(mut self, n: u32) -> Self {
+        self.max_tokens = n;
+        self
+    }
+
     fn start(&mut self, agent: bool) {
         self.cancel.store(true, Ordering::Relaxed);
         self.cancel = Arc::new(AtomicBool::new(false));
         let prompt = String::from_utf8_lossy(&std::mem::take(&mut self.prompt)).into_owned();
-        let _ = self.jobs.send(Job { model: self.model.clone(), prompt, agent, cancel: self.cancel.clone() });
+        let _ = self.jobs.send(Job { model: self.model.clone(), max_tokens: self.max_tokens, prompt, agent, cancel: self.cancel.clone() });
     }
 }
 
@@ -136,7 +146,7 @@ impl Backend for Http {
 /// A chat request body: optional system text, user text, and the frame
 /// as a PNG image_url part when there is one. Built on the worker thread,
 /// since PNG-encoding a frame takes milliseconds.
-fn request_body(model: &str, system: Option<&str>, user: &str, frame: Option<&Frame>) -> String {
+fn request_body(model: &str, max_tokens: u32, system: Option<&str>, user: &str, frame: Option<&Frame>) -> String {
     let content = match frame {
         None => serde_json::json!(user),
         Some((px, w, h)) => serde_json::json!([
@@ -147,7 +157,7 @@ fn request_body(model: &str, system: Option<&str>, user: &str, frame: Option<&Fr
     let mut messages = vec![];
     if let Some(sys) = system { messages.push(serde_json::json!({ "role": "system", "content": sys })); }
     messages.push(serde_json::json!({ "role": "user", "content": content }));
-    serde_json::json!({ "model": model, "messages": messages, "max_tokens": MAX_TOKENS, "stream": true }).to_string()
+    serde_json::json!({ "model": model, "messages": messages, "max_tokens": max_tokens, "stream": true }).to_string()
 }
 
 fn latest(sh: &Shared) -> Option<Frame> {
@@ -157,7 +167,7 @@ fn latest(sh: &Shared) -> Option<Frame> {
 
 /// GENERATE: stream the answer back as TOKENS.
 fn chat(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>) -> Result<(), String> {
-    let body = request_body(&job.model, None, &job.prompt, latest(sh).as_ref());
+    let body = request_body(&job.model, job.max_tokens, None, &job.prompt, latest(sh).as_ref());
     stream(url, &body, &job.cancel, &mut |t| { let _ = tx.send(Event::Tokens { text: to_ascii(t), last: false }); })?;
     if !job.cancel.load(Ordering::Relaxed) {
         let _ = tx.send(Event::Tokens { text: Vec::new(), last: true });
@@ -166,6 +176,7 @@ fn chat(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>) -> Result<(), Str
 }
 
 const AGENT_SYSTEM: &str = "You operate an Apple IIgs through its keyboard and can see its screen. \
+A command typed at a prompt runs only when you press RETURN. \
 Reply with exactly one JSON object and nothing else: \
 {\"action\":\"key\",\"key\":\"<one character, or RETURN, ESC, SPACE>\"} to press a key, \
 {\"action\":\"type\",\"text\":\"...\"} to type text, or \
@@ -214,10 +225,13 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiv
     for _ in 0..MAX_STEPS {
         let user = format!("Goal: {}\nActions so far:\n{}", job.prompt,
             if history.is_empty() { "(none)".into() } else { history.join("\n") });
-        let body = request_body(&job.model, Some(AGENT_SYSTEM), &user, latest(sh).as_ref());
+        let body = request_body(&job.model, job.max_tokens, Some(AGENT_SYSTEM), &user, latest(sh).as_ref());
         let mut content = String::new();
         stream(url, &body, &job.cancel, &mut |t| content.push_str(t))?;
         if job.cancel.load(Ordering::Relaxed) { return Ok(()); }
+        if content.trim().is_empty() {
+            return Err(format!("empty answer: max_tokens {} spent on reasoning?", job.max_tokens));
+        }
         match parse_step(&content)? {
             Step::Done(answer) => {
                 let _ = tx.send(Event::Tokens { text: to_ascii(&answer), last: true });

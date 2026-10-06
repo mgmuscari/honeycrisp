@@ -1119,7 +1119,7 @@ fn run_agent(m: &mut Machine, limit: std::time::Duration) -> (String, Vec<u8>) {
                 };
                 ask(s, op::RESULT, &[hdr[0], hdr[1], verdict, value]);
             }
-            o => panic!("card frame op {o:02X}: {payload:?}"),
+            o => panic!("card frame op {o:02X}: {}", String::from_utf8_lossy(&payload)),
         }
     }
     (String::from_utf8_lossy(&answer).into_owned(), typed)
@@ -1131,7 +1131,9 @@ fn palimpsest_agent(url: &str, model: &str) -> Machine {
     use iigs::cpu::Bus;
     use iigs::rom::{KEYQ_BUF, KEYQ_HEAD, KEYQ_LEN};
     use iigs::slot::pythia::http::Http;
-    let card = Pythia::with_backend(4, Box::new(Http::new(url, model).with_vision()))
+    let max_tokens = std::env::var("PYTHIA_MAX_TOKENS").ok().and_then(|v| v.parse().ok())
+        .unwrap_or(iigs::slot::pythia::http::MAX_TOKENS);
+    let card = Pythia::with_backend(4, Box::new(Http::new(url, model).with_vision().with_max_tokens(max_tokens)))
         .with_protected(&[(KEYQ_HEAD, KEYQ_BUF + KEYQ_LEN - 1)]);
     let mut m = Machine::new(iigs::rom::image().unwrap(), 2);
     m.sys.insert_card(4, Box::new(card));
@@ -1184,6 +1186,8 @@ fn c11_agent_loop_types_through_the_driver_queue() {
 
 /// Criterion 11 against the model host: goal "show system information" on the
 /// Palimpsest monitor; the agent types I + Return; the screen shows RAM:.
+/// PYTHIA_MAX_TOKENS raises the per-step budget (default 2000 came back
+/// empty from qwen3.8-flash-next: all of it went to reasoning).
 #[test]
 #[ignore = "needs the LM Studio VLM on the model host"]
 fn c11_agent_loop_live_shows_system_information() {
@@ -1193,9 +1197,19 @@ fn c11_agent_loop_live_shows_system_information() {
     let url = std::env::var("PYTHIA_URL").unwrap_or_else(|_| "http://localhost:1234/v1".into());
     let model = std::env::var("PYTHIA_MODEL").unwrap_or_else(|_| "qwen3.8-flash-next@q3_k_xl".into());
     let mut m = palimpsest_agent(&url, &model);
-    ask(&mut m.sys, op::PROMPT, b"Show the system information on this computer's monitor program. Type ? for help if you need it.");
+    // Scroll the boot banner (which already shows RAM:) off the screen with
+    // the monitor's help, so the answer isn't visible until the agent acts.
+    {
+        use iigs::cpu::Bus;
+        use iigs::rom::{KEYQ_BUF, KEYQ_TAIL};
+        for (i, k) in b"?\r?\r?\r".iter().enumerate() { m.sys.write(KEYQ_BUF as u32 + i as u32, *k); }
+        m.sys.write(KEYQ_TAIL as u32, 6);
+        for _ in 0..60 { m.run_frame(); }
+    }
+    assert_eq!(ram_lines(&m), 0, "banner still on screen");
+    ask(&mut m.sys, op::PROMPT, b"Show the system information.");
     ask(&mut m.sys, op::AGENT, b"");
     let (answer, typed) = run_agent(&mut m, Duration::from_secs(300));
     eprintln!("typed {:?}, answer {answer:?}", String::from_utf8_lossy(&typed));
-    assert!(ram_lines(&m) >= 2, "no system information shown");
+    assert!(ram_lines(&m) >= 1, "no system information shown");
 }

@@ -590,7 +590,10 @@ impl Pythia {
                     }
                     Frame { op: op::PROPOSE, flags: 0, payload: a.encode(), action: Some(a) }
                 }
-                Event::Error(_) => Frame { op: op::ERROR, flags: 0, payload: vec![error::BACKEND], action: None },
+                Event::Error(msg) => {
+                    let payload = [&[error::BACKEND][..], &msg].concat();
+                    Frame { op: op::ERROR, flags: 0, payload, action: None }
+                }
                 Event::Dma { addr, data } => { self.request_dma(addr, data); continue }
             };
             self.outbox.push_back(f);
@@ -958,5 +961,22 @@ mod tests {
         p.devsel(reg::KILL, Some(KILL_KEY), 0);
         p.video_frame(&[1, 0], 2, 1);
         assert_eq!(*seen.lock().unwrap(), vec![(0xABCDEF, 2, 1)]);
+    }
+
+    #[test]
+    fn backend_errors_carry_their_message_after_the_code() {
+        let mut s = System::new(vec![0xEE; 0x2_0000], 2);
+        s.reset();
+        let echo = Echo::scripted([Event::Error(b"no JSON action".to_vec())]);
+        s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(echo))));
+        s.write(0x00_C02D, 0x10);
+        s.write(0x00_C0C4, 0xFF);
+        s.slots[4].as_mut().unwrap().tick(0);
+        s.read(0x00_C400);
+        s.write(0x00_C0C3, 1);
+        let f: Vec<u8> = (0..HEADER as u32 + 15).map(|i| s.read(0x00_C800 + i)).collect();
+        assert_eq!((f[2], f[4]), (op::ERROR, 15));
+        assert_eq!(f[HEADER], error::BACKEND);
+        assert_eq!(&f[HEADER + 1..], b"no JSON action");
     }
 }
