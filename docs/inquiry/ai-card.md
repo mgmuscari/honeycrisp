@@ -183,7 +183,8 @@ driver executes it only if policy allows, and returns the result. Policy
   deny set), `CAP_INPUT` (typing into the monitor or BASIC is code) and
   `CAP_TOOLBOX`. Their grant prompts say so plainly. **Honest limit:** once any
   code-equivalent capability is granted, software containment is over; what
-  still holds is the card's DMA policy and the physical DMA switch.
+  still holds is the card's DMA policy, the physical DMA switch, and the
+  grants-close-at-first-proposal latch (no new capability can be acquired).
 - **`SOFT_SWITCH` is an enumerated allowlist of display switches**, not a
   range: never ADB `$C026`, disk `$C031`, RTC/border `$C033`/`$C034`,
   interrupt enables, or memory-map switches.
@@ -199,6 +200,13 @@ driver executes it only if policy allows, and returns the result. Policy
   - the driver's own memory and its injected-key queue (with its pointers)
   - (Found by the interlocutor: a mediated `SOFT_SWITCH` could read the CAPS
     challenge and write the response, so the agent could grant itself DMA.)
+- **Grants close when the agent starts** (triad: Ground reproduced a planted
+  routine at `$0300`, reached via a RAM vector, that read the challenge and
+  granted DMA). The card accepts capability grants only before the first
+  `PROPOSE` since /RST, then latches them closed; only /RST reopens them (a
+  CONTROL soft reset does not). You grant at session start, before the agent
+  exists, so code the agent plants later can never grant anything, whatever
+  else it has been given.
 - **No grants while the agent is active.** The card refuses CAPS arm/grant,
   `RESULT` and `AUDIT_READ` doorbells while a proposal is outstanding or agent
   mode is running. The challenge value never reaches the backend.
