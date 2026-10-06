@@ -166,6 +166,25 @@ pub fn enqueue_key(m: &mut Machine, key: u8) {
 
 /// Select the card in slot 4 and grant CAP_INPUT with the agent paused
 /// (before any proposal). Returns the granted CAPS byte.
+/// Throw the card's physical DMA switch off then on (the arming edge;
+/// only counts inside the trust window, i.e. before the first proposal).
+pub fn arm_dma(m: &mut Machine, slot: u8) {
+    if let Some(c) = m.sys.slots[slot as usize].as_mut() {
+        c.set_dma_switch(false);
+        c.set_dma_switch(true);
+    }
+}
+
+/// Grant `caps` through the challenge handshake; returns CAPS read back.
+pub fn grant(m: &mut Machine, slot: u8, caps: u8) -> u8 {
+    let dev = 0xC080 + 0x10 * slot as u32;
+    m.sys.write(0xC02D, m.sys.mem.slotromsel | 1 << slot);
+    let challenge = m.sys.read(dev + 7);
+    m.sys.write(dev + 8, challenge ^ 0xFF);
+    m.sys.write(dev + 8, caps);
+    m.sys.read(dev + 8)
+}
+
 pub fn grant_input(m: &mut Machine, slot: u8) -> u8 {
     let dev = 0xC080 + 0x10 * slot as u32;
     m.sys.write(0xC02D, m.sys.mem.slotromsel | 1 << slot);

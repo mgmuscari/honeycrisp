@@ -1357,6 +1357,52 @@ fn the_agent_is_told_of_errors_hidden_behind_graphics() {
     assert!(bodies[3].contains("Applesoft: running (line 20)"), "{:.1500}", bodies[3]);
 }
 
+/// --agent-dma: the switch thrown, DMA granted; poke lands in memory and
+/// is read back; a poke into the I/O page is refused by the card and the
+/// model is told it did not take.
+#[test]
+fn with_dma_the_agent_pokes_memory_and_sees_refusals() {
+    let _serial = serial();
+    use iigs::pythia_host::{arm_dma, boot_rom01_to_applesoft, declare_driver_memory, grant, pump, request, Step};
+    use iigs::slot::pythia::{http::Http, op, Pythia, CAP_DMA, CAP_INPUT};
+    let Ok(rom) = std::fs::read("roms/rom01.bin") else {
+        eprintln!("skipped: needs roms/rom01.bin");
+        return;
+    };
+    let (url, got) = scripted_server(vec![
+        r#"{"thought":"t","action":"poke","addr":"$0400","bytes":"C8 C9"}"#.into(),
+        r#"{"thought":"t","action":"poke","addr":"$C030","bytes":"00"}"#.into(),
+        r#"{"thought":"t","action":"peek","addr":"$0400","len":2}"#.into(),
+        r#"{"action":"done","answer":"OK"}"#.into(),
+    ]);
+    let mut m = Machine::new(iigs::machine::normalize_rom(rom), 2);
+    boot_rom01_to_applesoft(&mut m);
+    let http = Http::new(&url, "vlm").with_vision().with_dma();
+    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http))));
+    arm_dma(&mut m, 4);
+    assert_eq!(grant(&mut m, 4, CAP_INPUT | CAP_DMA), CAP_INPUT | CAP_DMA);
+    declare_driver_memory(&mut m, 4);
+    request(&mut m, 4, op::PROMPT, b"poke");
+    request(&mut m, 4, op::AGENT, b"");
+    let t = std::time::Instant::now();
+    loop {
+        assert!(t.elapsed().as_secs() < 30, "agent never finished");
+        m.run_frame();
+        match pump(&mut m, 4) {
+            Step::Done(_) => break,
+            Step::Failed(e) => panic!("{e}"),
+            _ => {}
+        }
+    }
+    use iigs::cpu::Bus;
+    assert_eq!((m.sys.read(0x0400), m.sys.read(0x0401)), (0xC8, 0xC9), "DMA wrote the text page");
+    let bodies: Vec<String> = got.try_iter().map(|v| v["messages"].to_string()).collect();
+    assert!(bodies[0].contains("direct memory access"), "peek/poke explained");
+    assert!(bodies[3].contains("poke $000400 C8 C9: memory now holds it"), "{:.2000}", bodies[3]);
+    assert!(bodies[3].contains("poke $00C030 00: did NOT take"), "{:.2000}", bodies[3]);
+    assert!(bodies[3].contains("peek $000400 2: C8 C9"), "{:.2000}", bodies[3]);
+}
+
 /// A step that spends its whole budget thinking (empty answer) is retried
 /// with a note, not the end of the run.
 #[test]

@@ -26,6 +26,7 @@ struct Job {
     max_tokens: u32,
     max_steps: usize,
     listing: bool,
+    dma: bool,
     prompt: String,
     context: String,
     agent: bool,
@@ -61,6 +62,8 @@ pub struct Http {
     max_steps: usize,
     /// List the Applesoft program into each agent step's prompt.
     listing: bool,
+    /// Offer peek/poke (poke = DMA; the card still needs switch + grant).
+    dma: bool,
     /// Work for the network thread.
     jobs: Sender<Job>,
     /// Driver verdicts on proposals, for the agent loop.
@@ -104,6 +107,7 @@ impl Http {
             context: Vec::new(),
             max_steps: MAX_STEPS,
             listing: false,
+            dma: false,
             jobs,
             results,
             shared,
@@ -133,6 +137,13 @@ impl Http {
         self
     }
 
+    /// Offer the model peek (mediated READ_MEM) and poke (DMA write) actions.
+    /// The card still decides: no switch edge or no CAP_DMA, no write.
+    pub fn with_dma(mut self) -> Self {
+        self.dma = true;
+        self
+    }
+
     /// The agent's running log (thoughts, actions, problems) for a UI.
     pub fn log(&self) -> crate::agent_panel::AgentLog {
         self.shared.log.clone()
@@ -149,7 +160,7 @@ impl Http {
         self.cancel = Arc::new(AtomicBool::new(false));
         let prompt = String::from_utf8_lossy(&std::mem::take(&mut self.prompt)).into_owned();
         let context = String::from_utf8_lossy(&std::mem::take(&mut self.context)).into_owned();
-        let _ = self.jobs.send(Job { model: self.model.clone(), max_tokens: self.max_tokens, max_steps: self.max_steps, listing: self.listing, prompt, context, agent, cancel: self.cancel.clone() });
+        let _ = self.jobs.send(Job { model: self.model.clone(), max_tokens: self.max_tokens, max_steps: self.max_steps, listing: self.listing, dma: self.dma, prompt, context, agent, cancel: self.cancel.clone() });
     }
 }
 
@@ -236,16 +247,23 @@ fn retry_note(err: &str) -> String {
 /// The agent's reply, enforced by the server's constrained decoding. `thought`
 /// comes first so the model reasons briefly before it commits to an action
 /// (structured output suppresses free-form thinking on some models).
-fn action_schema() -> serde_json::Value {
+fn action_schema(dma: bool) -> serde_json::Value {
+    let actions: Vec<&str> = if dma { vec!["key", "type", "peek", "poke", "done"] } else { vec!["key", "type", "done"] };
+    let mut props = serde_json::json!({
+        "thought": { "type": "string", "maxLength": 400 },
+        "action": { "type": "string", "enum": actions },
+        "key": { "type": "string", "enum": key_names() },
+        "text": { "type": "string", "maxLength": 2000 },
+        "answer": { "type": "string", "maxLength": 600 },
+    });
+    if dma {
+        props["addr"] = serde_json::json!({ "type": "string", "maxLength": 10 });
+        props["len"] = serde_json::json!({ "type": "integer", "minimum": 1, "maximum": 240 });
+        props["bytes"] = serde_json::json!({ "type": "string", "maxLength": 720 });
+    }
     serde_json::json!({
         "type": "object",
-        "properties": {
-            "thought": { "type": "string", "maxLength": 400 },
-            "action": { "type": "string", "enum": ["key", "type", "done"] },
-            "key": { "type": "string", "enum": key_names() },
-            "text": { "type": "string", "maxLength": 2000 },
-            "answer": { "type": "string", "maxLength": 600 },
-        },
+        "properties": props,
         "required": ["thought", "action"],
         "additionalProperties": false,
     })
@@ -308,7 +326,24 @@ what to do next, then the action: \
 #[derive(Debug, PartialEq)]
 enum Step {
     Keys(Vec<u8>),
+    /// Read `len` bytes at a 24-bit address (mediated READ_MEM).
+    Peek(u32, u16),
+    /// Write bytes at an address by DMA (needs the switch and the grant).
+    Poke(u32, Vec<u8>),
     Done(String),
+}
+
+/// "$0400", "0x0400", "0400", "E1:2000", "$E1/2000" → 24-bit address.
+fn parse_addr(a: &str) -> Result<u32, String> {
+    let h: String = a.trim().trim_start_matches('$').trim_start_matches("0x").chars().filter(|c| !matches!(c, ':' | '/')).collect();
+    u32::from_str_radix(&h, 16).ok().filter(|&v| v <= 0xFF_FFFF).ok_or_else(|| format!("bad address {a:?}: use hex like $0400"))
+}
+
+/// "FF 7f,00" → bytes.
+fn parse_bytes(b: &str) -> Result<Vec<u8>, String> {
+    let v: Result<Vec<u8>, _> = b.split(|c: char| c == ' ' || c == ',').filter(|t| !t.is_empty())
+        .map(|t| u8::from_str_radix(t.trim_start_matches('$'), 16)).collect();
+    v.ok().filter(|v| !v.is_empty() && v.len() <= 240).ok_or_else(|| format!("bad bytes {b:?}: use hex like \"A0 C1 FF\" (1-240 bytes)"))
 }
 
 /// The first {...} in the model's reply, as an action. Prose around it is
@@ -341,6 +376,11 @@ fn parse_step(content: &str) -> Result<Step, String> {
         Some("type") => Ok(Step::Keys(to_ascii(&v["text"].as_str().unwrap_or("").replace("\\n", "\n")).iter()
             .map(|&c| if c == b'\n' { 0x0D } else { c }).collect())),
         Some("done") => Ok(Step::Done(v["answer"].as_str().unwrap_or("").to_string())),
+        Some("peek") => {
+            let len = v["len"].as_u64().filter(|&n| (1..=240).contains(&n)).ok_or("peek len must be 1-240")?;
+            Ok(Step::Peek(parse_addr(v["addr"].as_str().unwrap_or(""))?, len as u16))
+        }
+        Some("poke") => Ok(Step::Poke(parse_addr(v["addr"].as_str().unwrap_or(""))?, parse_bytes(v["bytes"].as_str().unwrap_or(""))?)),
         _ => Err(format!("unknown action in {v}")),
     }
 }
@@ -348,6 +388,24 @@ fn parse_step(content: &str) -> Result<Step, String> {
 fn key_name(k: u8) -> String {
     match k { 0x0D => "RETURN".into(), 0x03 => "CTRL-C".into(), 0x1B => "ESC".into(), b' ' => "SPACE".into(), c => (c as char).to_string() }
 }
+
+/// A step's thought, shortened, as a history-line prefix.
+fn gist(thought: &str) -> String {
+    let g: String = thought.trim().chars().take(160).collect();
+    if g.is_empty() { g } else { format!("{g} -> ") }
+}
+
+fn hex(d: &[u8]) -> String {
+    d.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" ")
+}
+
+/// Peek/poke, appended when DMA is offered.
+const DMA_NOTES: &str = "\n\nYou also have direct memory access: \
+{\"thought\":\"...\",\"action\":\"peek\",\"addr\":\"$0400\",\"len\":40} reads up to 240 bytes (hex address; E1:2000 for other banks); \
+{\"thought\":\"...\",\"action\":\"poke\",\"addr\":\"$2000\",\"bytes\":\"FF 7F 00\"} writes up to 240 bytes in bank 0 by DMA, \
+which works even while a program runs. The I/O page $C000-$CFFF cannot be poked (use BASIC POKE for soft switches). \
+Text page 1 is $0400-$07FF (screen codes: A0-DF normal text), hi-res page 1 $2000-$3FFF, page 2 $4000-$5FFF. \
+Each result is in your history.";
 
 /// Keys as the model would write them in a `type` action.
 fn typed_text(keys: &[u8]) -> String {
@@ -464,8 +522,10 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiv
         let user = format!("{past}Goal: {}\n{program}Actions so far:\n{}", job.prompt,
             if history.is_empty() { "(none)".into() } else { history.join("\n") });
         want_fresh(sh, &job.cancel); // a fresh look, after the last action settled
-        let system = if job.listing { format!("{AGENT_SYSTEM}{APPLESOFT_NOTES}") } else { AGENT_SYSTEM.to_string() };
-        let body = request_body(&job.model, job.max_tokens, Some(&system), &user, latest(sh).as_ref(), Some(&action_schema()));
+        let mut system = AGENT_SYSTEM.to_string();
+        if job.listing { system.push_str(APPLESOFT_NOTES); }
+        if job.dma { system.push_str(DMA_NOTES); }
+        let body = request_body(&job.model, job.max_tokens, Some(&system), &user, latest(sh).as_ref(), Some(&action_schema(job.dma)));
         let (mut content, mut reasoning) = (String::new(), String::new());
         stream(url, &body, &job.cancel, &mut |c, r| { content.push_str(c); reasoning.push_str(r); })?;
         if job.cancel.load(Ordering::Relaxed) { return Ok(()); }
@@ -498,6 +558,8 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiv
         note(sh, Action, match &step {
             Step::Keys(k) => format!("type \"{}\"", typed_text(k)),
             Step::Done(a) => format!("done: {a}"),
+            Step::Peek(a, n) => format!("peek ${a:06X} {n}"),
+            Step::Poke(a, d) => format!("poke ${a:06X} {}", hex(d)),
         });
         match step {
             Step::Done(answer) => {
@@ -511,6 +573,32 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiv
                 }
                 let _ = tx.send(Event::Tokens { text: to_ascii(&answer), last: true });
                 return Ok(());
+            }
+            Step::Peek(addr, len) => {
+                turned_back = 0;
+                let line = match read_mem(tx, results, addr, len) {
+                    Ok(d) => format!("peek ${addr:06X} {len}: {}", hex(&d)),
+                    Err(e) => format!("peek ${addr:06X} {len}: {e}"),
+                };
+                note(sh, Info, line.clone());
+                history.push(format!("- {}{line}", gist(&thought)));
+            }
+            Step::Poke(addr, data) => {
+                turned_back = 0;
+                let line = if addr > 0xFFFF {
+                    format!("poke ${addr:06X}: not done: DMA reaches bank 0 only ($0000-$FFFF)")
+                } else {
+                    let _ = tx.send(Event::Dma { addr: addr as u16, data: data.clone() });
+                    std::thread::sleep(Duration::from_millis(100)); // a few frames for the bus
+                    let now = read_mem(tx, results, addr, data.len() as u16).unwrap_or_default();
+                    if now == data {
+                        format!("poke ${addr:06X} {}: memory now holds it", hex(&data))
+                    } else {
+                        format!("poke ${addr:06X} {}: did NOT take; memory holds {} (the card refuses DMA into $C000-$CFFF)", hex(&data), hex(&now))
+                    }
+                };
+                note(sh, Info, line.clone());
+                history.push(format!("- {}{line}", gist(&thought)));
             }
             Step::Keys(keys) => {
                 turned_back = 0;
@@ -540,9 +628,7 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiv
                     continue;
                 }
                 rewinds = 0;
-                let gist: String = thought.chars().take(160).collect();
-                let thought = if gist.is_empty() { String::new() } else { format!("{} -> ", gist.trim()) };
-                history.push(format!("- {thought}typed \"{}\": {outcome}", typed_text(&keys)));
+                history.push(format!("- {}typed \"{}\": {outcome}", gist(&thought), typed_text(&keys)));
             }
         }
     }
@@ -666,10 +752,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn peek_and_poke_parse_hex_addresses_and_bytes() {
+        assert_eq!(parse_step(r#"{"action":"peek","addr":"$0400","len":8}"#), Ok(Step::Peek(0x0400, 8)));
+        assert_eq!(parse_step(r#"{"action":"peek","addr":"E1:2000","len":4}"#), Ok(Step::Peek(0xE1_2000, 4)));
+        assert_eq!(parse_step(r#"{"action":"poke","addr":"0x2000","bytes":"FF 7f,00"}"#), Ok(Step::Poke(0x2000, vec![0xFF, 0x7F, 0])));
+        assert!(parse_step(r#"{"action":"poke","addr":"2000","bytes":"GG"}"#).is_err());
+        assert!(parse_step(r#"{"action":"peek","addr":"2000","len":0}"#).is_err());
+    }
+
+    #[test]
+    fn peek_and_poke_are_offered_only_with_dma() {
+        let actions = |s: serde_json::Value| s["properties"]["action"]["enum"].clone();
+        assert_eq!(actions(action_schema(false)), serde_json::json!(["key", "type", "done"]));
+        assert_eq!(actions(action_schema(true)), serde_json::json!(["key", "type", "peek", "poke", "done"]));
+    }
+
+    #[test]
     fn free_text_fields_are_capped_so_a_rambling_thought_cannot_eat_the_budget() {
         // A thought that ran to 12k chars hit max_tokens mid-string: invalid
         // JSON. LM Studio enforces maxLength in the grammar (checked live).
-        let s = action_schema();
+        let s = action_schema(false);
         assert_eq!(s["properties"]["thought"]["maxLength"], 400);
         assert_eq!(s["properties"]["answer"]["maxLength"], 600);
         assert_eq!(s["properties"]["text"]["maxLength"], 2000);
@@ -695,7 +797,7 @@ mod tests {
 
     #[test]
     fn agent_requests_use_a_strict_json_schema_with_thought_first() {
-        let body: serde_json::Value = serde_json::from_str(&request_body("m", 100, Some("sys"), "u", None, Some(&action_schema()))).unwrap();
+        let body: serde_json::Value = serde_json::from_str(&request_body("m", 100, Some("sys"), "u", None, Some(&action_schema(false)))).unwrap();
         let rf = &body["response_format"];
         assert_eq!(rf["type"], "json_schema");
         assert_eq!(rf["json_schema"]["strict"], true);
@@ -719,7 +821,7 @@ mod tests {
 
     #[test]
     fn the_schema_only_admits_real_keys() {
-        let schema = action_schema();
+        let schema = action_schema(false);
         let keys: Vec<&str> = schema["properties"]["key"]["enum"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
         for k in ["A", "z", "5", " ", "RETURN", "ESC", "SPACE", "CTRL-C", "LEFT", "RIGHT"] {
             assert!(keys.contains(&k), "{k} missing");

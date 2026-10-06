@@ -27,6 +27,8 @@ const USAGE: &str = "usage: iigs [--rom FILE] [--disk FILE] [--disk2 FILE] [--ra
                     (implies --pythia; Http backend via PYTHIA_URL/_MODEL/
                     _MAX_TOKENS; CAP_INPUT granted at start = code-equivalent)
   --agent-steps N   agent step cap (default 40)
+  --agent-dma       throw the card's DMA switch and grant DMA: the agent
+                    gets peek/poke (memory only; never $C000-$CFFF)
 
 Keys: F12 = Reset, Cmd = Open-Apple, Option = Option.
 F11 = joystick mode: arrows move the stick, Open-Apple/Option are buttons 0/1.
@@ -45,10 +47,12 @@ struct Args {
     pythia: bool,
     agent: Option<String>,
     agent_steps: usize,
+    /// Throw the DMA switch and grant DMA: the agent may peek and poke.
+    agent_dma: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
-    let mut a = Args { rom: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None, writeback: false, joystick: false, pythia: false, agent: None, agent_steps: 40 };
+    let mut a = Args { rom: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None, writeback: false, joystick: false, pythia: false, agent: None, agent_steps: 40, agent_dma: false };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         let mut val = || it.next().ok_or(format!("{arg} needs a value"));
@@ -65,6 +69,7 @@ fn parse_args() -> Result<Args, String> {
             "--joystick" => a.joystick = true,
             "--pythia" => a.pythia = true,
             "--agent" => { a.agent = Some(val()?); a.pythia = true; }
+            "--agent-dma" => a.agent_dma = true,
             "--agent-steps" => a.agent_steps = val()?.parse().map_err(|e| format!("--agent-steps: {e}"))?,
             "-h" | "--help" => return Err(USAGE.into()),
             _ => return Err(format!("unknown argument {arg}\n{USAGE}")),
@@ -336,12 +341,21 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
         let url = url.trim_end_matches("/chat/completions").to_string();
         let model = std::env::var("PYTHIA_MODEL").unwrap_or_else(|_| "qwen3.6-35b-a3b-ud-mlx".into());
         let max_tokens = std::env::var("PYTHIA_MAX_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(4000);
-        let backend = iigs::slot::pythia::http::Http::new(&url, &model).with_vision().with_applesoft_listing().with_max_tokens(max_tokens).with_max_steps(args.agent_steps);
+        let mut backend = iigs::slot::pythia::http::Http::new(&url, &model).with_vision().with_applesoft_listing().with_max_tokens(max_tokens).with_max_steps(args.agent_steps);
+        if args.agent_dma { backend = backend.with_dma(); }
         agent_log = Some(backend.log());
         panel.push(iigs::agent_panel::Kind::Info, &format!("goal: {goal}"), win_h);
         m.sys.insert_card(4, Box::new(iigs::slot::pythia::Pythia::with_backend(4, Box::new(backend))));
         eprintln!("[pythia] CAP_INPUT granted (code-equivalent: the agent can type anything); model {model} at {url}");
-        host::grant_input(m, 4);
+        if args.agent_dma {
+            // The physical arm edge and the grant, both inside the trust window.
+            host::arm_dma(m, 4);
+            let caps = host::grant(m, 4, iigs::slot::pythia::CAP_INPUT | iigs::slot::pythia::CAP_DMA);
+            eprintln!("[pythia] DMA switch on, CAP_DMA granted (caps {caps:02X}): the agent may poke any bank-0 memory outside $C000-$CFFF");
+            panel.push(iigs::agent_panel::Kind::Info, "DMA on: the agent can peek and poke memory", win_h);
+        } else {
+            host::grant_input(m, 4);
+        }
         host::declare_driver_memory(m, 4);
         host::request(m, 4, iigs::slot::pythia::op::PROMPT, goal.as_bytes());
         host::request(m, 4, iigs::slot::pythia::op::AGENT, b"");
