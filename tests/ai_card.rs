@@ -2,6 +2,13 @@
 //! Each test is one Grounding criterion of the inquiry.
 
 use iigs::machine::{normalize_rom, Machine};
+
+/// These tests run machines flat out; c8 times the emulation thread, so
+/// they take turns rather than preempt each other.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
 use iigs::slot::pythia::backend::{Echo, Event};
 use iigs::slot::pythia::{Action, AuditEntry, Pythia, Verdict};
 
@@ -28,6 +35,7 @@ fn finder_menu_bar(m: &Machine) -> usize {
 /// clear it) hangs the boot.
 #[test]
 fn c3_rom01_boots_gsos_to_finder_with_busy_card_in_slot4() {
+    let _serial = serial();
     let Some(mut m) = gsos("roms/rom01.bin", Pythia::new(4)) else { return };
     for _ in 0..9000 { m.run_frame(); }
     assert_eq!(m.sys.video.newvideo & 0x80, 0x80, "super hi-res on");
@@ -213,6 +221,7 @@ irq:    pha
 
 #[test]
 fn c4_mailbox_round_trip_by_irq() {
+    let _serial = serial();
     let mut m = driver_machine(&chat_driver(), Pythia::new(4));
     run_until_stopped(&mut m, 120);
     let screen: Vec<u8> = m.sys.mem.fast[0x400..0x40C].iter().map(|b| b & 0x7F).collect();
@@ -365,6 +374,7 @@ allow:  .word {ranges}
 /// card's deny set, is refused by the driver. Every refusal is audited.
 #[test]
 fn c5_mediated_agent_allows_c051_and_never_touches_c0e9() {
+    let _serial = serial();
     let card = Pythia::with_backend(4, Box::new(Echo::scripted([
         Event::Propose(Action::SoftSwitch { addr: 0xC051, write: None }),
         Event::Propose(Action::SoftSwitch { addr: 0xC0E9, write: None }),
@@ -395,6 +405,7 @@ fn c5_mediated_agent_allows_c051_and_never_touches_c0e9() {
 /// drops queued proposals, and refuses work until /RST.
 #[test]
 fn c7_kill_deasserts_irq_drops_queue_refuses_until_reset() {
+    let _serial = serial();
     use iigs::cpu::Bus;
     let src = r#"
         .org $FFE000
@@ -486,6 +497,7 @@ reset:  sep #$30
 
 #[test]
 fn c6_dma_needs_both_switch_and_grant() {
+    let _serial = serial();
     use iigs::slot::pythia::DmaRefusal;
     let entry = AuditEntry::DmaRefused { addr: 0x2000, len: 3, why: DmaRefusal::Switch };
 
@@ -513,6 +525,7 @@ fn c6_dma_needs_both_switch_and_grant() {
 /// and a revoke is a single write.
 #[test]
 fn c6_caps_grant_needs_the_challenge_and_revokes_with_zero() {
+    let _serial = serial();
     use iigs::cpu::Bus;
     let mut m = Machine::new(vec![0xEA; 0x2_0000], 2);
     m.sys.insert_card(4, Box::new(Pythia::new(4).with_dma_switch(true)));
@@ -631,6 +644,7 @@ impl<C: iigs::slot::SlotCard> iigs::slot::SlotCard for Timed<C> {
 /// bound is put on the time spent in the card, which is what can block.
 #[test]
 fn c8_http_backend_streams_without_stalling_frames() {
+    let _serial = serial();
     use iigs::slot::pythia::http::Http;
     use std::time::Duration;
     let (url, got) = slow_sse_server(Duration::from_secs(2), &["HI", " THERE"]);
@@ -660,6 +674,7 @@ fn c8_http_backend_streams_without_stalling_frames() {
 #[test]
 #[ignore = "needs an OpenAI-compatible server: set PYTHIA_URL and PYTHIA_MODEL"]
 fn c8_http_backend_against_live_server() {
+    let _serial = serial();
     use iigs::slot::pythia::http::Http;
     use std::time::Duration;
     let url = std::env::var("PYTHIA_URL").expect("PYTHIA_URL");
@@ -683,6 +698,7 @@ fn c8_http_backend_against_live_server() {
 /// them reach the bus and CAPS stays 0.
 #[test]
 fn sec_card_refuses_proposals_against_itself_even_if_driver_allows() {
+    let _serial = serial();
     let hostile = [
         Action::SoftSwitch { addr: 0xC0C7, write: None },           // read CHALLENGE
         Action::SoftSwitch { addr: 0xC0C8, write: Some(0xBF) },     // arm CAPS
@@ -729,6 +745,7 @@ fn sec_card_refuses_proposals_against_itself_even_if_driver_allows() {
 /// rewrite $C037 and escape its bank.
 #[test]
 fn sec_dma_cannot_touch_io_or_its_bank_register() {
+    let _serial = serial();
     use iigs::cpu::Bus;
     use iigs::slot::pythia::DmaRefusal;
     let echo = Echo::scripted([
@@ -763,6 +780,7 @@ fn sec_dma_cannot_touch_io_or_its_bank_register() {
 /// prompt here reads the hardware keyboard and grants DMA on 'Y'.
 #[test]
 fn sec_injected_key_cannot_complete_a_grant() {
+    let _serial = serial();
     use iigs::cpu::Bus;
     let src = r#"
         .org $FFE000
@@ -819,6 +837,7 @@ reset:  sei
 /// to System::fb, and costs no bus accesses.
 #[test]
 fn c9_vision_tap_is_the_framebuffer_and_touches_no_bus() {
+    let _serial = serial();
     use std::sync::{Arc, Mutex};
     #[derive(Default)]
     struct Seen { calls: usize, last: Vec<u32>, dims: (usize, usize) }
@@ -907,6 +926,7 @@ fn collect_answer(m: &mut Machine, limit: std::time::Duration) -> String {
 /// headroom for a reasoning model.
 #[test]
 fn c10_http_vision_request_carries_the_frame_as_png() {
+    let _serial = serial();
     use iigs::slot::pythia::{http::Http, op};
     use std::time::Duration;
     let (url, got) = slow_sse_server(Duration::ZERO, &["OK"]);
@@ -934,6 +954,7 @@ fn c10_http_vision_request_carries_the_frame_as_png() {
 #[test]
 #[ignore = "needs the LM Studio VLM on the model host"]
 fn c10_vision_round_trip_reads_palimpsest() {
+    let _serial = serial();
     use iigs::slot::pythia::{http::Http, op};
     use std::time::Duration;
     let url = std::env::var("PYTHIA_URL").unwrap_or_else(|_| "http://localhost:1234/v1".into());
@@ -947,4 +968,77 @@ fn c10_vision_round_trip_reads_palimpsest() {
     let answer = collect_answer(&mut m, Duration::from_secs(180)).to_uppercase();
     eprintln!("model said: {answer:?}");
     assert!(answer.contains("PALIMPSEST"), "{answer}");
+}
+
+/// The type-ahead queue is RAM: writing it directly would be KEY_INJECT
+/// without the capability. The card holds it (and its pointers) in the
+/// mandatory deny set, at every bank alias (ALTZP/RAMWRT swap $00/$01 at
+/// the same offset; $E0/$E1 are the shadows).
+#[test]
+fn sec_type_ahead_queue_is_in_the_card_deny_set() {
+    let _serial = serial();
+    use iigs::rom::{KEYQ_BUF, KEYQ_HEAD, KEYQ_LEN};
+    let q = (KEYQ_HEAD, KEYQ_BUF + KEYQ_LEN - 1);
+    let hostile = [
+        Action::WriteMem { addr: KEYQ_BUF as u32, data: vec![b'Y'] },
+        Action::WriteMem { addr: 0x01_0000 | KEYQ_HEAD as u32, data: vec![0, 1] },
+        Action::WriteMem { addr: 0xE0_0000 | (KEYQ_BUF + 3) as u32, data: vec![b'Y'] },
+        Action::WriteMem { addr: KEYQ_HEAD as u32 - 2, data: vec![0; 4] }, // overlaps the head
+    ];
+    let mut events: Vec<Event> = hostile.iter().cloned().map(Event::Propose).collect();
+    events.push(Event::Propose(Action::WriteMem { addr: 0x0300, data: vec![1] })); // nearby, allowed
+    let card = Pythia::with_backend(4, Box::new(Echo::scripted(events))).with_protected(&[q]);
+    let audit = card.audit();
+    let mut m = driver_machine(&agent_driver_allowing(1, "$0001, $FFFF"), card);
+    run_until_stopped(&mut m, 120);
+    let a = audit.entries();
+    for h in hostile {
+        assert!(a.contains(&AuditEntry::Refused { action: h.clone() }), "{h:?} not refused");
+    }
+    assert!(a.iter().any(|e| matches!(e, AuditEntry::Proposed { action: Action::WriteMem { addr: 0x0300, .. }, .. })));
+}
+
+/// Confirm/grant prompts read the hardware keyboard only: a 'Y' waiting in
+/// the type-ahead queue doesn't answer one.
+#[test]
+fn sec_queued_key_cannot_answer_a_grant_prompt() {
+    let _serial = serial();
+    use iigs::cpu::Bus;
+    use iigs::rom::{KEYQ_BUF, KEYQ_TAIL};
+    let src = r#"
+        .org $FFE000
+reset:  sei
+        clc
+        xce
+        sep #$30
+        lda #$10
+        sta $C02D
+        ldy #0
+@poll:  lda $C000           ; the grant prompt: hardware keyboard only
+        bpl @next
+        sta $C010
+        cmp #$D9            ; 'Y'
+        bne @next
+        lda $C0C7
+        eor #$FF
+        sta $C0C8
+        lda #$01
+        sta $C0C8
+        stp
+@next:  dex
+        bne @poll
+        dey
+        bne @poll
+        stp
+        .org $FFFFFC
+        .word reset
+    "#;
+    let rom = iigs::asm::assemble(src, 0xFE_0000, 0x2_0000, 0).unwrap().bytes;
+    let mut m = Machine::new(rom, 2);
+    m.sys.insert_card(4, Box::new(Pythia::new(4).with_dma_switch(true)));
+    m.reset();
+    m.sys.write(KEYQ_BUF as u32, b'Y' | 0x80);
+    m.sys.write(KEYQ_TAIL as u32, 1);
+    run_until_stopped(&mut m, 600);
+    assert_eq!(m.sys.read(0xC0C8), 0, "a queued key granted DMA");
 }

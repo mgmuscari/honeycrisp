@@ -289,6 +289,8 @@ pub struct Pythia {
     killed: bool,
     /// The physical switch in series with the /DMA and RDY drivers.
     dma_switch: bool,
+    /// Driver memory: see `with_protected`.
+    protected: Vec<(u16, u16)>,
     caps: u8,
     caps_armed: bool,
     challenge: u8,
@@ -363,6 +365,7 @@ impl Pythia {
             outstanding: Vec::new(),
             killed: false,
             dma_switch: false,
+            protected: Vec::new(),
             caps: 0,
             caps_armed: false,
             challenge: 0,
@@ -376,6 +379,17 @@ impl Pythia {
             seq: 0,
             link: true,
         }
+    }
+
+    /// Driver memory the agent may never read or write (its allowlist, its
+    /// type-ahead queue): inclusive bank-0 offset ranges, denied at the same
+    /// offset in banks $00/$01/$E0/$E1, since ALTZP/RAMWRT/RAMRD move bank-0
+    /// accesses to $01 and $E0/$E1 shadow them. Joins the mandatory deny set.
+    /// (Emulator: given at construction. Hardware: the driver would hand
+    /// these over at init, with the agent paused; not specified yet.)
+    pub fn with_protected(mut self, ranges: &[(u16, u16)]) -> Self {
+        self.protected.extend_from_slice(ranges);
+        self
     }
 
     /// Fix the per-boot CAPS challenge sequence (tests, reproducible runs).
@@ -409,7 +423,18 @@ impl Pythia {
             Action::ToolboxCall { .. } => CAP_TOOLBOX,
             _ => 0,
         };
-        !mandatory_denied(a) && self.caps & cap == cap
+        !mandatory_denied(a) && !self.hits_protected(a) && self.caps & cap == cap
+    }
+
+    fn hits_protected(&self, a: &Action) -> bool {
+        let (addr, len) = match a {
+            Action::ReadMem { addr, len } => (*addr, *len as usize),
+            Action::WriteMem { addr, data } => (*addr, data.len()),
+            _ => return false,
+        };
+        if !matches!(addr >> 16, 0x00 | 0x01 | 0xE0 | 0xE1) { return false; }
+        let (lo, end) = ((addr & 0xFFFF) as usize, (addr & 0xFFFF) as usize + len);
+        self.protected.iter().any(|&(p, q)| lo <= q as usize && end > p as usize)
     }
 
     /// Grants only happen with the agent paused: while any proposal is
