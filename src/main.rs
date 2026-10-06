@@ -3,6 +3,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use iigs::machine::Machine;
+
+mod capture;
 use iigs::video::{FB_H, FB_W};
 use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Scale, Window, WindowOptions};
 
@@ -19,7 +21,11 @@ const USAGE: &str = "usage: iigs [--rom FILE] [--disk FILE] [--disk2 FILE] [--ra
   --writeback       save disk changes back to the image files on exit
                     (default: images are never modified)
 
-Keys: F12 = Reset (Ctrl-Cmd-Reset), Cmd = Open-Apple, Option = Option.";
+  --joystick        start in joystick mode (F11 toggles)
+
+Keys: F12 = Reset, Cmd = Open-Apple, Option = Option.
+F11 = joystick mode: arrows move the stick, Open-Apple/Option are buttons 0/1.
+Control+Command = capture/release the mouse (raw relative movement).";
 
 struct Args {
     rom: Option<String>,
@@ -30,10 +36,11 @@ struct Args {
     type_delay: u32,
     screenshot: Option<String>,
     writeback: bool,
+    joystick: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
-    let mut a = Args { rom: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None, writeback: false };
+    let mut a = Args { rom: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None, writeback: false, joystick: false };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         let mut val = || it.next().ok_or(format!("{arg} needs a value"));
@@ -47,6 +54,7 @@ fn parse_args() -> Result<Args, String> {
             "--screenshot" => a.screenshot = Some(val()?),
             "--type-delay" => a.type_delay = val()?.parse().map_err(|e| format!("--type-delay: {e}"))?,
             "--writeback" => a.writeback = true,
+            "--joystick" => a.joystick = true,
             "-h" | "--help" => return Err(USAGE.into()),
             _ => return Err(format!("unknown argument {arg}\n{USAGE}")),
         }
@@ -246,6 +254,10 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
     let _stream = start_audio(audio_q.clone());
     let mut typist = Typist { queue: args.typed.bytes().collect(), wait: args.type_delay };
     let mut screen = vec![0u32; FB_W * FB_H * 2];
+    let mut joystick = args.joystick;
+    let mut capture = capture::Capture::default();
+    let mut chord_was_down = false;
+    let mut title = String::new();
     while window.is_open() {
         let shift = window.is_key_down(Key::LeftShift) || window.is_key_down(Key::RightShift);
         let ctrl = window.is_key_down(Key::LeftCtrl) || window.is_key_down(Key::RightCtrl);
@@ -255,9 +267,24 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
         use iigs::adb::modkey::*;
         m.sys.adb.modifiers = (shift as u8) * SHIFT | (ctrl as u8) * CONTROL | (caps as u8) * CAPS
             | (cmd as u8) * COMMAND | (opt as u8) * OPTION;
+        // Control+Command (no letter, so nothing reaches the guest)
+        // toggles mouse capture.
+        let chord = ctrl && cmd;
+        if chord && !chord_was_down && !capture.toggle() {
+            eprintln!("mouse capture is only available on macOS");
+        }
+        chord_was_down = chord;
+        let arrows = [Key::Left, Key::Right, Key::Up, Key::Down];
         for k in window.get_keys_pressed(KeyRepeat::Yes) {
             if k == Key::F12 {
                 m.reset();
+                continue;
+            }
+            if k == Key::F11 {
+                joystick = !joystick;
+                continue;
+            }
+            if joystick && arrows.contains(&k) {
                 continue;
             }
             let c = ascii_for(k, shift || caps, ctrl).or_else(|| shifted_symbol(k, shift));
@@ -268,13 +295,41 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
         }
         m.sys.adb.keys_down = window.get_keys().iter().filter(|k| ascii_for(**k, false, false).is_some()
             || shifted_symbol(**k, false).is_some()).count() as u32;
-        // Absolute pointer: map the host pointer to a framebuffer pixel
-        // (the frame is stretched to the window) and steer the guest there.
-        if let Some((x, y)) = window.get_mouse_pos(MouseMode::Clamp) {
+        // Joystick mode: arrows deflect paddles 0/1 fully; centred at rest.
+        // The fire buttons are Open-Apple/Option, wired to $C061/$C062.
+        if joystick {
+            let axis = |neg: Key, pos: Key| match (window.is_key_down(neg), window.is_key_down(pos)) {
+                (true, false) => 0u8,
+                (false, true) => 255,
+                _ => 128,
+            };
+            m.sys.paddles[0] = axis(Key::Left, Key::Right);
+            m.sys.paddles[1] = axis(Key::Up, Key::Down);
+        } else {
+            m.sys.paddles[0] = 128;
+            m.sys.paddles[1] = 128;
+        }
+        let new_title = format!("Apple IIgs{}{}",
+            if joystick { "  [joystick: arrows, F11 off]" } else { "" },
+            if capture.active() { "  [mouse captured: Ctrl+Cmd releases]" } else { "" });
+        if new_title != title {
+            window.set_title(&new_title);
+            title = new_title;
+        }
+        let button = window.get_mouse_down(MouseButton::Left);
+        if capture.active() {
+            // Raw relative movement: 1 point = 1 pixel across, half a line down.
+            let (dx, dy) = capture.take_delta(1.0, 0.5);
+            if dx != 0 || dy != 0 || button != m.sys.adb.mouse_button() {
+                m.sys.adb.mouse_move(dx, dy, button);
+            }
+            window.set_cursor_visibility(false);
+        } else if let Some((x, y)) = window.get_mouse_pos(MouseMode::Clamp) {
+            // Absolute pointer: map the host pointer to a framebuffer pixel
+            // (the frame is stretched to the window) and steer the guest there.
             let (ww, wh) = window.get_size();
             let fx = (x * FB_W as f32 / ww.max(1) as f32) as i32;
             let fy = (y * FB_H as f32 / wh.max(1) as f32) as i32;
-            let button = window.get_mouse_down(MouseButton::Left);
             m.mouse_to(fx, fy, button);
             let inside = window.get_mouse_pos(MouseMode::Discard).is_some();
             window.set_cursor_visibility(!(inside && m.guest_pointer().is_some()));

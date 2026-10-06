@@ -11,6 +11,16 @@
 /// [DS] ES5503: each oscillator slot takes 8 clocks.
 const TICKS_PER_SLOT: u64 = 8 * crate::timing::TICKS_PER_7M;
 pub const OUT_RATE: u32 = 44_100;
+
+/// [SCH] Sheet 8 summing node ahead of the volume stage (UM12): the Mega II
+/// SPKR line through SR1 = 470K, the filtered DOC through SR53 = 10K, SR45 =
+/// 10K to ground. A source's weight at the node is proportional to 1/R, so
+/// the 5 V TTL click lands at (10K/470K) * 5 V / (DOC voice swing) of a
+/// full-volume DOC voice. NOT-FROM-SCHEMATIC: DOC voice swing taken as 5 Vpp.
+pub const SPEAKER_WEIGHT: f32 = (10.0 / 470.0) * (5.0 / 5.0);
+/// [SCH] SC2 = 22 uF couples the node into UM12; with ~10K behind it the DC
+/// decays with tau = 0.22 s (a 0.7 Hz high-pass).
+const COUPLING_TAU_S: f32 = 10_000.0 * 22e-6;
 const TICKS_PER_OUT: f64 = crate::timing::TICKS_PER_SECOND as f64 / OUT_RATE as f64;
 
 #[derive(Clone, Copy, Default)]
@@ -38,6 +48,8 @@ pub struct Sound {
     out_ticks: f64,
     level: f32,
     speaker: f32,
+    hp_in: f32,
+    hp_out: f32,
     pub samples: Vec<f32>,
 }
 
@@ -54,6 +66,8 @@ impl Default for Sound {
             out_ticks: 0.0,
             level: 0.0,
             speaker: 0.0,
+            hp_in: 0.0,
+            hp_out: 0.0,
             samples: Vec::new(),
         }
     }
@@ -174,8 +188,7 @@ impl Sound {
             .filter(|o| o.ctrl & 1 == 0)
             .map(|o| (o.data as i32 - 128) * o.vol as i32)
             .sum();
-        let master = (self.ctl & 0x0F) as f32 / 15.0;
-        (s as f32 / (128.0 * 255.0 * 4.0)) * master
+        s as f32 / (128.0 * 255.0 * 4.0)
     }
 
     /// Run the DOC for `ticks` 14M ticks, appending host-rate samples.
@@ -192,8 +205,15 @@ impl Sound {
         self.out_ticks += ticks as f64;
         while self.out_ticks >= TICKS_PER_OUT {
             self.out_ticks -= TICKS_PER_OUT;
+            // Summing node -> SC2 coupling cap -> UM12 volume (the GLU's
+            // VC0-3 ladder), which scales clicks and DOC alike.
+            let node = self.level + self.speaker * SPEAKER_WEIGHT;
+            let a = COUPLING_TAU_S / (COUPLING_TAU_S + 1.0 / OUT_RATE as f32);
+            self.hp_out = a * (self.hp_out + node - self.hp_in);
+            self.hp_in = node;
+            let master = (self.ctl & 0x0F) as f32 / 15.0;
             if self.samples.len() < OUT_RATE as usize {
-                self.samples.push(self.level + self.speaker);
+                self.samples.push(self.hp_out * master);
             }
         }
     }
@@ -262,6 +282,30 @@ mod tests {
         s.write_reg(0xA1, 0x02); // one-shot
         for _ in 0..256 { s.clock_osc(1); }
         assert_eq!(s.osc[1].ctrl & 1, 1);
+    }
+
+    #[test]
+    fn speaker_click_sits_under_the_doc_by_the_resistor_ratio() {
+        let mut s = Sound::default();
+        s.ctl = 0x0F;
+        s.advance(14_318_180 / 10);
+        s.samples.clear();
+        s.toggle_speaker();
+        s.advance(1000);
+        let click = s.samples.iter().fold(0f32, |m, x| m.max(x.abs()));
+        // A full-volume DOC voice swings 0.25; the click lands 10/470 of
+        // that per unit of its own swing (0.25 -> 0.5 step).
+        assert!(click > 0.004 && click < 0.012, "{click}");
+    }
+
+    #[test]
+    fn coupling_cap_removes_the_speaker_dc() {
+        let mut s = Sound::default();
+        s.ctl = 0x0F;
+        s.toggle_speaker();
+        s.advance(14_318_180); // one second, speaker held high
+        let tail = *s.samples.last().unwrap();
+        assert!(tail.abs() < 0.0005, "DC should have decayed: {tail}");
     }
 
     #[test]
