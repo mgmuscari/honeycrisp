@@ -1,0 +1,975 @@
+//! OpenAI-compatible streaming backend: POST {url}/chat/completions with
+//! `"stream": true`, server-sent events back. Plain HTTP/1.1 over std's
+//! TcpStream (a local llama.cpp / Ollama on the tailnet; no TLS, no new
+//! dependencies). All network I/O happens on a worker thread; `poll` only
+//! drains a channel, so the emulation thread never waits on the network.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use super::backend::{Backend, Event, Request};
+
+/// Room for a reasoning model's thinking before the answer.
+pub const MAX_TOKENS: u32 = 2000;
+
+/// A display frame: pixels 0x00RRGGBB, width, height.
+type Frame = (Vec<u32>, usize, usize);
+
+/// Default agent-loop step cap (configurable via with_max_steps).
+pub const MAX_STEPS: usize = 8;
+struct Job {
+    model: String,
+    max_tokens: u32,
+    max_steps: usize,
+    listing: bool,
+    dma: bool,
+    prompt: String,
+    context: String,
+    agent: bool,
+    cancel: Arc<AtomicBool>,
+}
+
+/// What the network thread shares with the emulation thread.
+#[derive(Clone)]
+struct Shared {
+    vision: Arc<AtomicBool>,
+    /// The latest delivered frame.
+    latest: Arc<Mutex<Option<Frame>>>,
+    /// Set by the worker when it needs a fresh frame; the card delivers one
+    /// and clears it. The whole point of the pull: false means no copy.
+    want: Arc<AtomicBool>,
+    /// What the agent thinks and does, for the window's side panel.
+    log: crate::agent_panel::AgentLog,
+}
+
+/// Print an agent event, and log it for the side panel.
+fn note(sh: &Shared, kind: crate::agent_panel::Kind, text: impl Into<String>) {
+    let text = text.into();
+    eprintln!("[pythia] {text}");
+    sh.log.lock().unwrap().push_back((kind, text));
+}
+
+pub struct Http {
+    model: String,
+    max_tokens: u32,
+    prompt: Vec<u8>,
+    /// History context from the card, prepended to the next prompt.
+    context: Vec<u8>,
+    max_steps: usize,
+    /// List the Applesoft program into each agent step's prompt.
+    listing: bool,
+    /// Offer peek/poke (poke = DMA; the card still needs switch + grant).
+    dma: bool,
+    /// Work for the network thread.
+    jobs: Sender<Job>,
+    /// Driver verdicts on proposals, for the agent loop.
+    results: Sender<(u8, u8, Vec<u8>)>,
+    shared: Shared,
+    rx: Receiver<Event>,
+    /// Cancel flag of the stream in flight.
+    cancel: Arc<AtomicBool>,
+}
+
+impl Http {
+    /// `url` is the API base, e.g. `http://localhost:8080/v1`.
+    pub fn new(url: &str, model: &str) -> Self {
+        let (tx, rx) = channel();
+        let (jobs, job_rx) = channel::<Job>();
+        let (results, result_rx) = channel::<(u8, u8, Vec<u8>)>();
+        let url = url.trim_end_matches('/').to_string();
+        let shared = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default() };
+        let worker_shared = shared.clone();
+        // One long-lived worker: GENERATE on the emulation thread is just a
+        // channel send (spawning a thread there can be preempted for >1 ms).
+        std::thread::spawn(move || {
+            for job in job_rx {
+                let r = if job.agent {
+                    while result_rx.try_recv().is_ok() {}
+                    agent(&url, &job, &worker_shared, &tx, &result_rx)
+                } else {
+                    chat(&url, &job, &worker_shared, &tx)
+                };
+                if let Err(e) = r {
+                    if !job.cancel.load(Ordering::Relaxed) {
+                        let _ = tx.send(Event::Error(e.into_bytes()));
+                    }
+                }
+            }
+        });
+        Http {
+            model: model.to_string(),
+            max_tokens: MAX_TOKENS,
+            prompt: Vec::new(),
+            context: Vec::new(),
+            max_steps: MAX_STEPS,
+            listing: false,
+            dma: false,
+            jobs,
+            results,
+            shared,
+            rx,
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Send the latest display frame with each request (a vision model).
+    /// Needed for agent mode, which looks before every action.
+    pub fn with_vision(self) -> Self {
+        self.shared.vision.store(true, Ordering::Relaxed);
+        self
+    }
+
+    /// Token budget per request. A reasoning model spends it on thinking
+    /// first; too small and `content` comes back empty.
+    pub fn with_max_tokens(mut self, n: u32) -> Self {
+        self.max_tokens = n;
+        self
+    }
+
+    /// Read the Applesoft program (READ_MEM, through the card and driver)
+    /// before each agent step and show the model its listing.
+    pub fn with_applesoft_listing(mut self) -> Self {
+        self.listing = true;
+        self
+    }
+
+    /// Offer the model peek (mediated READ_MEM) and poke (DMA write) actions.
+    /// The card still decides: no switch edge or no CAP_DMA, no write.
+    pub fn with_dma(mut self) -> Self {
+        self.dma = true;
+        self
+    }
+
+    /// The agent's running log (thoughts, actions, problems) for a UI.
+    pub fn log(&self) -> crate::agent_panel::AgentLog {
+        self.shared.log.clone()
+    }
+
+    /// Cap on agent-loop steps before it gives up.
+    pub fn with_max_steps(mut self, n: usize) -> Self {
+        self.max_steps = n;
+        self
+    }
+
+    fn start(&mut self, agent: bool) {
+        self.cancel.store(true, Ordering::Relaxed);
+        self.cancel = Arc::new(AtomicBool::new(false));
+        let prompt = String::from_utf8_lossy(&std::mem::take(&mut self.prompt)).into_owned();
+        let context = String::from_utf8_lossy(&std::mem::take(&mut self.context)).into_owned();
+        let _ = self.jobs.send(Job { model: self.model.clone(), max_tokens: self.max_tokens, max_steps: self.max_steps, listing: self.listing, dma: self.dma, prompt, context, agent, cancel: self.cancel.clone() });
+    }
+}
+
+impl Backend for Http {
+    fn submit(&mut self, req: Request) {
+        match req {
+            Request::Prompt(t) => self.prompt.extend(t),
+            Request::Generate => self.start(false),
+            Request::Agent => self.start(true),
+            Request::Cancel => self.cancel.store(true, Ordering::Relaxed),
+            Request::Result { verdict, value, data, .. } => { let _ = self.results.send((verdict, value, data)); }
+            Request::History(c) => self.context = c,
+        }
+    }
+
+    fn poll(&mut self) -> Option<Event> {
+        self.rx.try_recv().ok()
+    }
+
+    fn wants_frame(&self) -> bool {
+        self.shared.vision.load(Ordering::Relaxed) && self.shared.want.load(Ordering::Relaxed)
+    }
+
+    fn frame(&mut self, px: &[u32], w: usize, h: usize) {
+        // A memcpy under an uncontended lock; PNG work happens on the worker.
+        if let Ok(mut f) = self.shared.latest.try_lock() {
+            match &mut *f {
+                Some((buf, fw, fh)) if buf.len() == px.len() => { buf.copy_from_slice(px); (*fw, *fh) = (w, h); }
+                f => *f = Some((px.to_vec(), w, h)),
+            }
+        }
+        self.shared.want.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Ask the card for a fresh frame and wait for it (the emulation thread
+/// delivers one on its next frame wrap). No-op without vision.
+fn want_fresh(sh: &Shared, cancel: &AtomicBool) {
+    if !sh.vision.load(Ordering::Relaxed) { return; }
+    sh.want.store(true, Ordering::Relaxed);
+    let t = std::time::Instant::now();
+    while sh.want.load(Ordering::Relaxed) && !cancel.load(Ordering::Relaxed) && t.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// A chat request body: optional system text, user text, and the frame
+/// as a PNG image_url part when there is one. Built on the worker thread,
+/// since PNG-encoding a frame takes milliseconds.
+fn request_body(model: &str, max_tokens: u32, system: Option<&str>, user: &str, frame: Option<&Frame>, schema: Option<&serde_json::Value>) -> String {
+    let content = match frame {
+        None => serde_json::json!(user),
+        Some((px, w, h)) => {
+            let img = frame_png(px, *w, *h);
+            // PYTHIA_FRAME_DUMP=path: save exactly what the model is shown.
+            if let Ok(path) = std::env::var("PYTHIA_FRAME_DUMP") { let _ = std::fs::write(path, &img); }
+            serde_json::json!([
+                { "type": "text", "text": user },
+                { "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{}", base64(&img)) } },
+            ])
+        }
+    };
+    let mut messages = vec![];
+    if let Some(sys) = system { messages.push(serde_json::json!({ "role": "system", "content": sys })); }
+    messages.push(serde_json::json!({ "role": "user", "content": content }));
+    let mut body = serde_json::json!({ "model": model, "messages": messages, "max_tokens": max_tokens, "stream": true });
+    if let Some(schema) = schema {
+        body["response_format"] = serde_json::json!({
+            "type": "json_schema",
+            "json_schema": { "name": "agent_action", "strict": true, "schema": schema },
+        });
+    }
+    body.to_string()
+}
+
+/// Every key the agent may press: each printable ASCII character, plus the
+/// named keys. The schema's enum, so a word can't be sent as a "key".
+fn key_names() -> Vec<String> {
+    let mut v: Vec<String> = (0x20u8..0x7F).map(|c| (c as char).to_string()).collect();
+    v.extend(["RETURN", "ESC", "SPACE", "CTRL-C", "LEFT", "RIGHT"].map(String::from));
+    v
+}
+
+/// History line telling the model its last reply couldn't be used.
+fn retry_note(err: &str) -> String {
+    format!("- your last reply was invalid ({err}); reply with one valid action")
+}
+
+/// The agent's reply, enforced by the server's constrained decoding. `thought`
+/// comes first so the model reasons briefly before it commits to an action
+/// (structured output suppresses free-form thinking on some models).
+fn action_schema(dma: bool) -> serde_json::Value {
+    action_schema_for(dma, false)
+}
+
+fn action_schema_for(dma: bool, line_mode: bool) -> serde_json::Value {
+    let mut actions: Vec<&str> = if dma { vec!["key", "type", "peek", "poke", "done"] } else { vec!["key", "type", "done"] };
+    if line_mode { actions.insert(actions.len() - 1, "wait"); }
+    let mut props = serde_json::json!({
+        "thought": { "type": "string", "maxLength": 400 },
+        "action": { "type": "string", "enum": actions },
+        "key": { "type": "string", "enum": key_names() },
+        "text": { "type": "string", "maxLength": 2000 },
+        "answer": { "type": "string", "maxLength": 600 },
+    });
+    if line_mode {
+        props["lines"] = serde_json::json!({ "type": "array", "items": { "type": "string", "maxLength": 239 }, "maxItems": 60 });
+    }
+    if dma {
+        props["addr"] = serde_json::json!({ "type": "string", "maxLength": 10 });
+        props["len"] = serde_json::json!({ "type": "integer", "minimum": 1, "maximum": 240 });
+        props["bytes"] = serde_json::json!({ "type": "string", "maxLength": 720 });
+    }
+    serde_json::json!({
+        "type": "object",
+        "properties": props,
+        "required": ["thought", "action"],
+        "additionalProperties": false,
+    })
+}
+
+/// The reply text: `content`, or, when the server routed the constrained
+/// answer into `reasoning_content` (LM Studio does for some models), that.
+fn answer_text<'a>(content: &'a str, reasoning: &'a str) -> &'a str {
+    if content.trim().is_empty() { reasoning } else { content }
+}
+
+/// The `thought` field of a structured reply, if any.
+fn thought_of(reply: &str) -> Option<String> {
+    let a = reply.find('{')?;
+    let v: serde_json::Value = serde_json::Deserializer::from_str(&reply[a..]).into_iter().next()?.ok()?;
+    v["thought"].as_str().map(str::to_string)
+}
+
+fn latest(sh: &Shared) -> Option<Frame> {
+    if !sh.vision.load(Ordering::Relaxed) { return None; }
+    sh.latest.lock().ok()?.clone()
+}
+
+/// GENERATE: stream the answer back as TOKENS.
+fn chat(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>) -> Result<(), String> {
+    want_fresh(sh, &job.cancel);
+    let user = if job.context.is_empty() { job.prompt.clone() } else { format!("{}\n{}", job.context, job.prompt) };
+    let body = request_body(&job.model, job.max_tokens, None, &user, latest(sh).as_ref(), None);
+    stream(url, &body, &job.cancel, &mut |c, _r| { let _ = tx.send(Event::Tokens { text: to_ascii(c), last: false }); })?;
+    if !job.cancel.load(Ordering::Relaxed) {
+        let _ = tx.send(Event::Tokens { text: Vec::new(), last: true });
+    }
+    Ok(())
+}
+
+/// Applesoft facts the model gets wrong, appended in Applesoft mode.
+const APPLESOFT_NOTES: &str = "\n\nApplesoft BASIC notes: \
+To delete line N, type just N then RETURN (there is no DELETE command). \
+To change a line, retype the whole line with the same number. NEW erases the program. \
+To type, use {\"action\":\"type\",\"lines\":[\"10 HGR\",\"20 GOTO 10\",\"RUN\"]}: each line is entered with RETURN. \
+To let a running program run (e.g. to watch an animation), use {\"action\":\"wait\"} (2 seconds). \
+There is no LINE, CIRCLE, ELSE, WHILE or END IF. IF ... THEN applies to the rest of the line. \
+Hi-res: HGR (280x160 with 4 text lines below) or HGR2 (full 280x192, no text). \
+HCOLOR=0 to 7 (3 = white, 0/4 = black). HPLOT X,Y draws a point; HPLOT X1,Y1 TO X2,Y2 draws a line; \
+X must be 0-279 and Y 0-159 (HGR) or 0-191 (HGR2), else ?ILLEGAL QUANTITY ERROR. \
+Arrays over 10 elements need DIM, e.g. DIM X(8),Y(8). Variable names: only the first 2 characters count. \
+CTRL-C stops a running program; TEXT returns to the text screen.";
+
+const AGENT_SYSTEM: &str = "You operate an Apple IIgs through its keyboard and can see its screen. \
+A command typed at a prompt runs only when you press RETURN. \
+When given \"Program in memory\", that is the BASIC program as LIST would show it: \
+trust it over what you remember typing. When given \"Text screen\", that is read from memory and exact: \
+trust it over your reading of the image for any text; use the image for graphics. \
+Reply with one JSON object: first a short \"thought\" about what you see and \
+what to do next, then the action: \
+{\"thought\":\"...\",\"action\":\"key\",\"key\":\"<one character, or RETURN, ESC, SPACE, CTRL-C>\"} to press a key \
+(CTRL-C stops a running BASIC program), \
+{\"thought\":\"...\",\"action\":\"type\",\"text\":\"...\"} to type text (use \\n for RETURN), or \
+{\"thought\":\"...\",\"action\":\"done\",\"answer\":\"...\"} when the goal is reached.";
+
+/// One model decision.
+#[derive(Debug, PartialEq)]
+enum Step {
+    Keys(Vec<u8>),
+    /// Read `len` bytes at a 24-bit address (mediated READ_MEM).
+    Peek(u32, u16),
+    /// Write bytes at an address by DMA (needs the switch and the grant).
+    Poke(u32, Vec<u8>),
+    /// Let the machine run ~2 s, then look again.
+    Wait,
+    Done(String),
+}
+
+/// "$0400", "0x0400", "0400", "E1:2000", "$E1/2000" → 24-bit address.
+fn parse_addr(a: &str) -> Result<u32, String> {
+    let h: String = a.trim().trim_start_matches('$').trim_start_matches("0x").chars().filter(|c| !matches!(c, ':' | '/')).collect();
+    u32::from_str_radix(&h, 16).ok().filter(|&v| v <= 0xFF_FFFF).ok_or_else(|| format!("bad address {a:?}: use hex like $0400"))
+}
+
+/// "FF 7f,00" → bytes.
+fn parse_bytes(b: &str) -> Result<Vec<u8>, String> {
+    let v: Result<Vec<u8>, _> = b.split(|c: char| c == ' ' || c == ',').filter(|t| !t.is_empty())
+        .map(|t| u8::from_str_radix(t.trim_start_matches('$'), 16)).collect();
+    v.ok().filter(|v| !v.is_empty() && v.len() <= 240).ok_or_else(|| format!("bad bytes {b:?}: use hex like \"A0 C1 FF\" (1-240 bytes)"))
+}
+
+/// The first {...} in the model's reply, as an action. Prose around it is
+/// tolerated; anything outside the vocabulary is an error.
+fn parse_step(content: &str) -> Result<Step, String> {
+    parse(content, false)
+}
+
+/// `line_mode` (Applesoft): `lines` are each typed with RETURN, a `text`
+/// gets a final RETURN if it lacks one, and a key name typed as text is
+/// that key. Raw mode types exactly what it is given.
+fn parse(content: &str, line_mode: bool) -> Result<Step, String> {
+    // Take the first complete JSON object; models sometimes follow it with a
+    // second action or prose, which is ignored (one action per step).
+    let Some(a) = content.find('{') else { return Err(format!("no JSON action in {content:?}")) };
+    let v: serde_json::Value = serde_json::Deserializer::from_str(&content[a..])
+        .into_iter::<serde_json::Value>()
+        .next()
+        .ok_or_else(|| format!("no JSON action in {content:?}"))?
+        .map_err(|e| format!("bad action JSON: {e}"))?;
+    let key = |k: &str| -> Result<u8, String> {
+        match k.to_ascii_uppercase().as_str() {
+            "RETURN" | "ENTER" => Ok(0x0D),
+            "ESC" | "ESCAPE" => Ok(0x1B),
+            "SPACE" => Ok(b' '),
+            "CTRL-C" | "CTRL+C" | "^C" => Ok(0x03),
+            "LEFT" => Ok(0x08),
+            "RIGHT" => Ok(0x15),
+            _ if k.len() == 1 && k.is_ascii() => Ok(k.as_bytes()[0]),
+            _ => Err(format!("unknown key {k:?}")),
+        }
+    };
+    match v["action"].as_str() {
+        Some("key") => Ok(Step::Keys(vec![key(v["key"].as_str().unwrap_or(""))?])),
+        // A newline is RETURN; so is a literal backslash-n, which models
+        // sometimes produce by escaping twice.
+        Some("type") if line_mode => {
+            if let Some(lines) = v["lines"].as_array() {
+                let mut keys = Vec::new();
+                for l in lines {
+                    keys.extend(to_ascii(l.as_str().unwrap_or("").trim_end_matches(['\n', '\r'])));
+                    keys.push(0x0D);
+                }
+                return Ok(Step::Keys(keys));
+            }
+            let t = v["text"].as_str().unwrap_or("");
+            if t.trim().len() > 1 {
+                if let Ok(k) = key(t.trim()) { return Ok(Step::Keys(vec![k])); }
+            }
+            let mut keys = typed(t);
+            if keys.last() != Some(&0x0D) { keys.push(0x0D); }
+            Ok(Step::Keys(keys))
+        }
+        Some("type") => Ok(Step::Keys(typed(v["text"].as_str().unwrap_or("")))),
+        Some("done") => Ok(Step::Done(v["answer"].as_str().unwrap_or("").to_string())),
+        Some("wait") => Ok(Step::Wait),
+        Some("peek") => {
+            let len = v["len"].as_u64().filter(|&n| (1..=240).contains(&n)).ok_or("peek len must be 1-240")?;
+            Ok(Step::Peek(parse_addr(v["addr"].as_str().unwrap_or(""))?, len as u16))
+        }
+        Some("poke") => Ok(Step::Poke(parse_addr(v["addr"].as_str().unwrap_or(""))?, parse_bytes(v["bytes"].as_str().unwrap_or(""))?)),
+        _ => Err(format!("unknown action in {v}")),
+    }
+}
+
+fn key_name(k: u8) -> String {
+    match k { 0x0D => "RETURN".into(), 0x03 => "CTRL-C".into(), 0x1B => "ESC".into(), b' ' => "SPACE".into(), c => (c as char).to_string() }
+}
+
+/// Text as keys: newline (or a literal backslash-n, which models produce
+/// by escaping twice) is RETURN.
+fn typed(t: &str) -> Vec<u8> {
+    to_ascii(&t.replace("\\n", "\n")).iter().map(|&c| if c == b'\n' { 0x0D } else { c }).collect()
+}
+
+/// A step's thought, shortened, as a history-line prefix.
+fn gist(thought: &str) -> String {
+    let g: String = thought.trim().chars().take(160).collect();
+    if g.is_empty() { g } else { format!("{g} -> ") }
+}
+
+fn hex(d: &[u8]) -> String {
+    d.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" ")
+}
+
+/// Peek/poke, appended when DMA is offered.
+const DMA_NOTES: &str = "\n\nYou also have direct memory access: \
+{\"thought\":\"...\",\"action\":\"peek\",\"addr\":\"$0400\",\"len\":40} reads up to 240 bytes (hex address; E1:2000 for other banks); \
+{\"thought\":\"...\",\"action\":\"poke\",\"addr\":\"$2000\",\"bytes\":\"FF 7F 00\"} writes up to 240 bytes in bank 0 by DMA, \
+which works even while a program runs. The I/O page $C000-$CFFF cannot be poked (use BASIC POKE for soft switches). \
+Text page 1 is $0400-$07FF (screen codes: A0-DF normal text), hi-res page 1 $2000-$3FFF, page 2 $4000-$5FFF. \
+Each result is in your history.";
+
+/// Keys as the model would write them in a `type` action.
+fn typed_text(keys: &[u8]) -> String {
+    keys.iter().map(|&k| match k {
+        0x0D => "\\n".to_string(),
+        b'"' => "\\\"".to_string(),
+        0x20..=0x7E => (k as char).to_string(),
+        _ => format!("<{}>", key_name(k)),
+    }).collect()
+}
+
+/// READ_MEM through the card and the driver; the bytes it returned.
+fn read_mem(tx: &Sender<Event>, results: &Receiver<(u8, u8, Vec<u8>)>, addr: u32, len: u16) -> Result<Vec<u8>, String> {
+    let _ = tx.send(Event::Propose(crate::slot::pythia::Action::ReadMem { addr, len }));
+    let (verdict, why, data) = results.recv_timeout(Duration::from_secs(60))
+        .map_err(|_| "no verdict from the driver".to_string())?;
+    if verdict != 0 { return Err(format!("READ_MEM {addr:06X} refused (verdict {verdict}, reason {why})")); }
+    Ok(data)
+}
+
+/// The Applesoft program in memory, listed (empty if there is none).
+fn applesoft_program(tx: &Sender<Event>, results: &Receiver<(u8, u8, Vec<u8>)>) -> Result<String, String> {
+    use crate::slot::pythia::applesoft::{list, TXTTAB};
+    let p = read_mem(tx, results, TXTTAB, 4)?;
+    if p.len() < 4 { return Ok(String::new()); }
+    let (start, end) = (u16::from_le_bytes([p[0], p[1]]), u16::from_le_bytes([p[2], p[3]]));
+    if end <= start || end - start > 0x4000 { return Ok(String::new()); }
+    let mut mem = Vec::new();
+    while mem.len() < (end - start) as usize {
+        let at = start as u32 + mem.len() as u32;
+        let chunk = read_mem(tx, results, at, ((end - start) as usize - mem.len()).min(200) as u16)?;
+        if chunk.is_empty() { break; }
+        mem.extend(chunk);
+    }
+    Ok(list(&mem, start))
+}
+
+/// Applesoft's run state (CURLIN $75/$76: high byte $FF = direct mode) and
+/// text page 1 as text: it holds error messages even while HGR hides it.
+fn applesoft_state(tx: &Sender<Event>, results: &Receiver<(u8, u8, Vec<u8>)>) -> Result<(String, String), String> {
+    let c = read_mem(tx, results, 0x75, 2)?;
+    let waiting = read_mem(tx, results, crate::pythia_host::WAITING as u32, 1)?.first() == Some(&0xFF);
+    let cv = read_mem(tx, results, 0x25, 1)?.first().copied().unwrap_or(0) as usize; // cursor row
+    let mut page = Vec::new();
+    while page.len() < 0x400 {
+        page.extend(read_mem(tx, results, 0x400 + page.len() as u32, (0x400 - page.len()).min(200) as u16)?);
+    }
+    let rows: Vec<String> = (0..24).map(|r| {
+        let a = crate::video::text_addr(false, r) - 0x400;
+        page[a..a + 40].iter().map(|&b| screen_char(b)).collect::<String>().trim_end().to_string()
+    }).collect();
+    // Drop leading/trailing blank rows; keep the rest in place.
+    let first = rows.iter().position(|r| !r.is_empty()).unwrap_or(rows.len());
+    let last = rows.iter().rposition(|r| !r.is_empty()).map_or(0, |i| i + 1);
+    // CURLIN keeps the last line run until the next direct-mode line is
+    // read, so "at the prompt" comes from the hook's waiting flag plus a
+    // ] at the start of the cursor's row.
+    let prompt = rows.get(cv).is_some_and(|r| r.starts_with(']'));
+    let state = match (waiting, c.as_slice()) {
+        (true, _) if prompt => "stopped at the ] prompt (no program running)".to_string(),
+        (true, [lo, hi]) => format!("running line {}, waiting for keyboard input (GET/INPUT)", u16::from_le_bytes([*lo, *hi])),
+        (false, [lo, hi]) if *hi != 0xFF => format!("running (line {})", u16::from_le_bytes([*lo, *hi])),
+        _ => "busy".to_string(),
+    };
+    Ok((state, rows.get(first..last).map(|r| r.join("\n")).unwrap_or_default()))
+}
+
+/// An Apple II text-screen byte as the ASCII character it shows.
+fn screen_char(b: u8) -> char {
+    let c = match b {
+        0x00..=0x7F => { let c = b & 0x3F; if c < 0x20 { c + 0x40 } else { c } } // inverse/flash
+        0x80..=0x9F => b - 0x40,
+        _ => b & 0x7F,
+    };
+    if (0x20..0x7F).contains(&c) { c as char } else { ' ' }
+}
+
+/// Consecutive stuck-key rewinds before the failure is kept in the history.
+const REWINDS: u32 = 3;
+
+/// AGENT: look, decide one action, propose it, wait for the driver's
+/// verdict, let the screen settle, repeat. The model only ever *proposes*:
+/// the card's deny set and the driver's allowlist decide.
+fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiver<(u8, u8, Vec<u8>)>) -> Result<(), String> {
+    use crate::agent_panel::Kind::*;
+    let mut history: Vec<String> = Vec::new();
+    let mut rewinds = 0;
+    // The error visible on the text screen this step, and how many `done`s
+    // in a row were turned back over one.
+    let mut error_line: Option<String> = None;
+    let mut turned_back = 0;
+    for _ in 0..job.max_steps {
+        let past = if job.context.is_empty() { String::new() } else { format!("Earlier:\n{}\n", job.context) };
+        let program = if job.listing {
+            let p = applesoft_program(tx, results)?;
+            // Let what was just typed take effect: a program that stops
+            // within ~2 s (an error, say) is reported stopped, not running.
+            let mut st = applesoft_state(tx, results)?;
+            for _ in 0..8 {
+                if !st.0.starts_with("running") { break; }
+                std::thread::sleep(Duration::from_millis(250));
+                st = applesoft_state(tx, results)?;
+            }
+            let (state, text) = st;
+            // An error counts only once the program has stopped: one left on
+            // screen under a running program is stale.
+            error_line = if state.starts_with("running") { None } else {
+                text.lines().rev().find(|l| l.contains("ERROR")).map(|l| l.trim().to_string())
+            };
+            format!("Program in memory (LIST):\n{}\nApplesoft: {state}\n\
+                Text screen (as text; hidden while hi-res graphics show):\n{}\n",
+                if p.trim().is_empty() { "(none)" } else { p.trim_end() }, text.trim_end())
+        } else { String::new() };
+        let user = format!("{past}Goal: {}\n{program}Actions so far:\n{}", job.prompt,
+            if history.is_empty() { "(none)".into() } else { history.join("\n") });
+        want_fresh(sh, &job.cancel); // a fresh look, after the last action settled
+        let mut system = AGENT_SYSTEM.to_string();
+        if job.listing { system.push_str(APPLESOFT_NOTES); }
+        if job.dma { system.push_str(DMA_NOTES); }
+        let body = request_body(&job.model, job.max_tokens, Some(&system), &user, latest(sh).as_ref(), Some(&action_schema_for(job.dma, job.listing)));
+        let (mut content, mut reasoning) = (String::new(), String::new());
+        stream(url, &body, &job.cancel, &mut |c, r| { content.push_str(c); reasoning.push_str(r); })?;
+        if job.cancel.load(Ordering::Relaxed) { return Ok(()); }
+        let reply = answer_text(&content, &reasoning).to_string();
+        if reply.trim().is_empty() {
+            // The whole budget went to thinking. Ask again, not give up.
+            note(sh, Problem, format!("no answer within max_tokens {}; asking again", job.max_tokens));
+            history.push(format!("- (your last turn ran out of tokens while thinking without answering; decide sooner: think briefly, then give one action)"));
+            continue;
+        }
+        // Record the model's reasoning for this step (untrusted; history only):
+        // its free-form thinking if any, else the schema's `thought` field.
+        let reason = if !content.trim().is_empty() && !reasoning.trim().is_empty() {
+            reasoning
+        } else {
+            thought_of(&reply).unwrap_or_else(|| reply.clone())
+        };
+        let thought = thought_of(&reply).unwrap_or_default();
+        note(sh, Thought, if thought.trim().is_empty() { reason.trim().to_string() } else { thought.trim().to_string() });
+        let _ = tx.send(Event::Reasoning(to_ascii(reason.trim())));
+        let step = match parse(&reply, job.listing) {
+            Ok(step) => step,
+            Err(e) => {
+                // One bad reply shouldn't end the run: tell the model and go on.
+                note(sh, Problem, format!("invalid reply: {e}"));
+                history.push(retry_note(&e));
+                continue;
+            }
+        };
+        note(sh, Action, match &step {
+            Step::Keys(k) => format!("type \"{}\"", typed_text(k)),
+            Step::Done(a) => format!("done: {a}"),
+            Step::Peek(a, n) => format!("peek ${a:06X} {n}"),
+            Step::Wait => "wait".into(),
+            Step::Poke(a, d) => format!("poke ${a:06X} {}", hex(d)),
+        });
+        match step {
+            Step::Done(answer) => {
+                // Not done while the screen shows an error, unless the model
+                // insists (twice in a row).
+                if let Some(err) = error_line.as_ref().filter(|_| turned_back < 2) {
+                    turned_back += 1;
+                    note(sh, Problem, format!("not done: the text screen shows {err}"));
+                    history.push(format!("- reported done, but not done: the text screen shows \"{err}\". Fix the program, RUN it, and check again."));
+                    continue;
+                }
+                let _ = tx.send(Event::Tokens { text: to_ascii(&answer), last: true });
+                return Ok(());
+            }
+            Step::Wait => {
+                std::thread::sleep(Duration::from_secs(2));
+                history.push(format!("- {}waited 2 s", gist(&thought)));
+            }
+            Step::Peek(addr, len) => {
+                turned_back = 0;
+                let line = match read_mem(tx, results, addr, len) {
+                    Ok(d) => format!("peek ${addr:06X} {len}: {}", hex(&d)),
+                    Err(e) => format!("peek ${addr:06X} {len}: {e}"),
+                };
+                note(sh, Info, line.clone());
+                history.push(format!("- {}{line}", gist(&thought)));
+            }
+            Step::Poke(addr, data) => {
+                turned_back = 0;
+                let line = if addr > 0xFFFF {
+                    format!("poke ${addr:06X}: not done: DMA reaches bank 0 only ($0000-$FFFF)")
+                } else {
+                    let _ = tx.send(Event::Dma { addr: addr as u16, data: data.clone() });
+                    std::thread::sleep(Duration::from_millis(100)); // a few frames for the bus
+                    let now = read_mem(tx, results, addr, data.len() as u16).unwrap_or_default();
+                    if now == data {
+                        format!("poke ${addr:06X} {}: memory now holds it", hex(&data))
+                    } else {
+                        format!("poke ${addr:06X} {}: did NOT take; memory holds {} (the card refuses DMA into $C000-$CFFF)", hex(&data), hex(&now))
+                    }
+                };
+                note(sh, Info, line.clone());
+                history.push(format!("- {}{line}", gist(&thought)));
+            }
+            Step::Keys(keys) => {
+                turned_back = 0;
+                let mut outcome = "executed".to_string();
+                let mut sent = Vec::new();
+                let mut stuck = false;
+                for &k in &keys {
+                    let _ = tx.send(Event::Propose(crate::slot::pythia::Action::KeyInject(k)));
+                    let (verdict, why, _) = results.recv_timeout(Duration::from_secs(60))
+                        .map_err(|_| "no verdict from the driver".to_string())?;
+                    if verdict == 0 { sent.push(k); continue; }
+                    let v = match verdict { 1 => "denied", 2 => "declined by the user", _ => "failed" };
+                    note(sh, Problem, format!("{v}: key {} (reason {why})", key_name(k)));
+                    stuck = verdict == 3 && why == 4;
+                    outcome = format!("{v} at key {}{}", key_name(k), if stuck {
+                        " (input not being read: a program is probably running; press CTRL-C to stop it)"
+                    } else { "" });
+                    if stuck { break; } // the rest of the burst would land wrong
+                }
+                // Nothing read the key even after the driver's hold: rewind
+                // this step and ask again with a fresh look. After REWINDS in
+                // a row, keep the failure so the model can see it (and break
+                // a running program).
+                if stuck && rewinds < REWINDS {
+                    rewinds += 1;
+                    note(sh, Problem, format!("rewind {rewinds}/{REWINDS}: a key wasn't read; asking again"));
+                    continue;
+                }
+                rewinds = 0;
+                history.push(format!("- {}typed \"{}\": {outcome}", gist(&thought), typed_text(&keys)));
+            }
+        }
+    }
+    let _ = tx.send(Event::Tokens { text: b"STEP LIMIT".to_vec(), last: true });
+    Ok(())
+}
+
+/// The frame as the display shows it: each scanline twice (4:3 aspect).
+fn frame_png(px: &[u32], w: usize, h: usize) -> Vec<u8> {
+    let doubled: Vec<u32> = px.chunks(w).flat_map(|row| row.iter().chain(row.iter()).copied().collect::<Vec<_>>()).collect();
+    png(&doubled, w, 2 * h)
+}
+
+fn png(px: &[u32], w: usize, h: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut enc = png::Encoder::new(&mut out, w as u32, h as u32);
+    enc.set_color(png::ColorType::Rgb);
+    enc.set_depth(png::BitDepth::Eight);
+    let rgb: Vec<u8> = px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]).collect();
+    let mut wr = enc.write_header().expect("png header");
+    wr.write_image_data(&rgb).expect("png data");
+    drop(wr);
+    out
+}
+
+fn base64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::with_capacity(data.len().div_ceil(3) * 4);
+    for c in data.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            s.push(if i <= c.len() { T[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+        }
+    }
+    s
+}
+
+/// The IIgs text screen is 7-bit: keep ASCII, turn anything else into '?'.
+fn to_ascii(s: &str) -> Vec<u8> {
+    s.chars().map(|c| if c.is_ascii() { c as u8 } else { b'?' }).collect()
+}
+
+/// POST `body`, calling `on_delta(content, reasoning_content)` with each
+/// streamed delta. A plain chat model sends only `content`; a reasoning
+/// model also sends `reasoning_content`, which the agent loop records but
+/// never acts on.
+fn stream(url: &str, body: &str, cancel: &AtomicBool, on_delta: &mut dyn FnMut(&str, &str)) -> Result<(), String> {
+    let rest = url.strip_prefix("http://").ok_or("only http:// URLs are supported")?;
+    let (hostport, base) = rest.split_once('/').map_or((rest, ""), |(h, p)| (h, p));
+    let host = hostport.split(':').next().unwrap_or(hostport);
+    let addr = if hostport.contains(':') { hostport.to_string() } else { format!("{hostport}:80") };
+    let mut sock = TcpStream::connect(&addr).map_err(|e| format!("connect {addr}: {e}"))?;
+    sock.set_read_timeout(Some(Duration::from_secs(300))).ok();
+    let path = format!("/{}/chat/completions", base.trim_matches('/')).replace("//", "/");
+    write!(
+        sock,
+        "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nAccept: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .map_err(|e| e.to_string())?;
+
+    let mut r = BufReader::new(sock);
+    let mut line = String::new();
+    r.read_line(&mut line).map_err(|e| e.to_string())?;
+    if !line.split_whitespace().nth(1).is_some_and(|c| c == "200") {
+        return Err(format!("HTTP status: {}", line.trim()));
+    }
+    let mut chunked = false;
+    loop {
+        line.clear();
+        r.read_line(&mut line).map_err(|e| e.to_string())?;
+        let h = line.trim();
+        if h.is_empty() { break; }
+        if h.to_ascii_lowercase().starts_with("transfer-encoding:") && h.to_ascii_lowercase().contains("chunked") {
+            chunked = true;
+        }
+    }
+    let body: Box<dyn BufRead> = if chunked { Box::new(BufReader::new(Chunked { inner: r, left: 0, done: false })) } else { Box::new(r) };
+    for l in body.lines() {
+        if cancel.load(Ordering::Relaxed) { return Ok(()); }
+        let l = l.map_err(|e| e.to_string())?;
+        let Some(data) = l.strip_prefix("data:").map(str::trim) else { continue };
+        if data == "[DONE]" { break; }
+        let v: serde_json::Value = serde_json::from_str(data).map_err(|e| format!("bad SSE JSON: {e}"))?;
+        let d = &v["choices"][0]["delta"];
+        let (c, r) = (d["content"].as_str().unwrap_or(""), d["reasoning_content"].as_str().unwrap_or(""));
+        if !c.is_empty() || !r.is_empty() { on_delta(c, r); }
+    }
+    Ok(())
+}
+
+/// HTTP/1.1 chunked transfer decoding.
+struct Chunked<R: BufRead> {
+    inner: R,
+    left: usize,
+    done: bool,
+}
+
+impl<R: BufRead> Read for Chunked<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.done { return Ok(0); }
+        if self.left == 0 {
+            let mut size = String::new();
+            self.inner.read_line(&mut size)?;
+            if size.trim().is_empty() {
+                // CRLF closing the previous chunk.
+                size.clear();
+                self.inner.read_line(&mut size)?;
+            }
+            let hex = size.trim().split(';').next().unwrap_or("");
+            self.left = usize::from_str_radix(hex, 16)
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "bad chunk size"))?;
+            if self.left == 0 {
+                self.done = true;
+                return Ok(0);
+            }
+        }
+        let want = buf.len().min(self.left);
+        let n = self.inner.read(&mut buf[..want])?;
+        self.left -= n;
+        Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_model_sees_the_frame_at_display_aspect_with_scanlines_doubled() {
+        // One framebuffer row per scanline; sent as-is the picture is half
+        // height (a square drawn in hi-res arrives as a flat rectangle).
+        let (w, h) = (4, 2);
+        let px = vec![0xFF0000, 0, 0, 0, 0, 0, 0, 0x0000FF];
+        let img = frame_png(&px, w, h);
+        let dims = (u32::from_be_bytes(img[16..20].try_into().unwrap()), u32::from_be_bytes(img[20..24].try_into().unwrap()));
+        assert_eq!(dims, (4, 4));
+        let mut r = png::Decoder::new(std::io::Cursor::new(img)).read_info().unwrap();
+        let mut buf = vec![0; r.output_buffer_size().unwrap()];
+        r.next_frame(&mut buf).unwrap();
+        assert_eq!(&buf[0..3], &[0xFF, 0, 0]);
+        assert_eq!(&buf[12..15], &[0xFF, 0, 0], "row 0 doubled");
+        assert_eq!(&buf[45..48], &[0, 0, 0xFF], "last row doubled");
+    }
+
+    #[test]
+    fn in_line_mode_every_typed_line_ends_with_return() {
+        let p = |c: &str| parse(c, true);
+        assert_eq!(p(r#"{"action":"type","lines":["10 HGR","20 GOTO 10","RUN"]}"#),
+            Ok(Step::Keys(b"10 HGR\r20 GOTO 10\rRUN\r".to_vec())));
+        assert_eq!(p(r#"{"action":"type","text":"RUN"}"#), Ok(Step::Keys(b"RUN\r".to_vec())), "a missing final RETURN is added");
+        assert_eq!(p(r#"{"action":"type","text":"LIST\n"}"#), Ok(Step::Keys(b"LIST\r".to_vec())), "not doubled");
+        assert_eq!(p(r#"{"action":"type","text":"CTRL-C"}"#), Ok(Step::Keys(vec![0x03])), "a key name is the key");
+        assert_eq!(p(r#"{"action":"type","text":"RETURN"}"#), Ok(Step::Keys(vec![0x0D])));
+        assert_eq!(parse(r#"{"action":"type","text":"Y"}"#, false), Ok(Step::Keys(b"Y".to_vec())), "raw mode types exactly");
+    }
+
+    #[test]
+    fn line_mode_schema_offers_lines() {
+        let s = action_schema_for(false, true);
+        assert_eq!(s["properties"]["lines"]["type"], "array");
+        assert!(action_schema_for(false, false)["properties"].get("lines").is_none());
+        assert_eq!(s["properties"]["action"]["enum"], serde_json::json!(["key", "type", "wait", "done"]));
+        assert_eq!(parse(r#"{"action":"wait"}"#, true), Ok(Step::Wait));
+    }
+
+    #[test]
+    fn peek_and_poke_parse_hex_addresses_and_bytes() {
+        assert_eq!(parse_step(r#"{"action":"peek","addr":"$0400","len":8}"#), Ok(Step::Peek(0x0400, 8)));
+        assert_eq!(parse_step(r#"{"action":"peek","addr":"E1:2000","len":4}"#), Ok(Step::Peek(0xE1_2000, 4)));
+        assert_eq!(parse_step(r#"{"action":"poke","addr":"0x2000","bytes":"FF 7f,00"}"#), Ok(Step::Poke(0x2000, vec![0xFF, 0x7F, 0])));
+        assert!(parse_step(r#"{"action":"poke","addr":"2000","bytes":"GG"}"#).is_err());
+        assert!(parse_step(r#"{"action":"peek","addr":"2000","len":0}"#).is_err());
+    }
+
+    #[test]
+    fn peek_and_poke_are_offered_only_with_dma() {
+        let actions = |s: serde_json::Value| s["properties"]["action"]["enum"].clone();
+        assert_eq!(actions(action_schema(false)), serde_json::json!(["key", "type", "done"]));
+        assert_eq!(actions(action_schema(true)), serde_json::json!(["key", "type", "peek", "poke", "done"]));
+    }
+
+    #[test]
+    fn free_text_fields_are_capped_so_a_rambling_thought_cannot_eat_the_budget() {
+        // A thought that ran to 12k chars hit max_tokens mid-string: invalid
+        // JSON. LM Studio enforces maxLength in the grammar (checked live).
+        let s = action_schema(false);
+        assert_eq!(s["properties"]["thought"]["maxLength"], 400);
+        assert_eq!(s["properties"]["answer"]["maxLength"], 600);
+        assert_eq!(s["properties"]["text"]["maxLength"], 2000);
+    }
+
+    #[test]
+    fn chunked_decoding_joins_chunks() {
+        let raw = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        let mut s = String::new();
+        Chunked { inner: &raw[..], left: 0, done: false }.read_to_string(&mut s).unwrap();
+        assert_eq!(s, "hello world");
+    }
+
+    #[test]
+    fn agent_actions_parse_from_model_replies() {
+        assert_eq!(parse_step(r#"{"action":"key","key":"I"}"#), Ok(Step::Keys(vec![b'I'])));
+        assert_eq!(parse_step(r#"Pressing return. {"action":"key","key":"return"}"#), Ok(Step::Keys(vec![0x0D])));
+        assert_eq!(parse_step(r#"{"action":"type","text":"I\n"}"#), Ok(Step::Keys(vec![b'I', 0x0D])));
+        assert_eq!(parse_step(r#"{"action":"done","answer":"ok"}"#), Ok(Step::Done("ok".into())));
+        assert!(parse_step(r#"{"action":"run","code":"..."}"#).is_err(), "outside the vocabulary");
+        assert!(parse_step("no json").is_err());
+    }
+
+    #[test]
+    fn agent_requests_use_a_strict_json_schema_with_thought_first() {
+        let body: serde_json::Value = serde_json::from_str(&request_body("m", 100, Some("sys"), "u", None, Some(&action_schema(false)))).unwrap();
+        let rf = &body["response_format"];
+        assert_eq!(rf["type"], "json_schema");
+        assert_eq!(rf["json_schema"]["strict"], true);
+        let schema = &rf["json_schema"]["schema"];
+        assert_eq!(schema["required"], serde_json::json!(["thought", "action"]));
+        let keys: Vec<&String> = schema["properties"].as_object().unwrap().keys().collect();
+        assert_eq!(keys.first().map(|k| k.as_str()), Some("thought"), "thought is generated before the action");
+        // Plain GENERATE stays unconstrained.
+        let plain: serde_json::Value = serde_json::from_str(&request_body("m", 100, None, "u", None, None)).unwrap();
+        assert!(plain.get("response_format").is_none());
+    }
+
+    #[test]
+    fn structured_answer_may_arrive_in_reasoning_content() {
+        // LM Studio routes constrained output for some models into reasoning_content.
+        assert_eq!(answer_text("", r#"{"thought":"t","action":"key","key":"I"}"#), r#"{"thought":"t","action":"key","key":"I"}"#);
+        assert_eq!(answer_text("{}", "thinking"), "{}");
+        assert_eq!(parse_step(r#"{"thought":"press I","action":"key","key":"I"}"#), Ok(Step::Keys(vec![b'I'])));
+        assert_eq!(thought_of(r#"{"thought":"press I","action":"key","key":"I"}"#).as_deref(), Some("press I"));
+    }
+
+    #[test]
+    fn the_schema_only_admits_real_keys() {
+        let schema = action_schema(false);
+        let keys: Vec<&str> = schema["properties"]["key"]["enum"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+        for k in ["A", "z", "5", " ", "RETURN", "ESC", "SPACE", "CTRL-C", "LEFT", "RIGHT"] {
+            assert!(keys.contains(&k), "{k} missing");
+        }
+        assert!(!keys.contains(&"RUN"), "a word is not a key");
+        for k in &keys {
+            assert!(parse_step(&format!(r#"{{"thought":"t","action":"key","key":{}}}"#, serde_json::json!(k))).is_ok(), "{k} must parse");
+        }
+    }
+
+    #[test]
+    fn an_invalid_reply_is_fed_back_not_fatal() {
+        assert_eq!(retry_note("unknown key \"RUN\""),
+            "- your last reply was invalid (unknown key \"RUN\"); reply with one valid action");
+    }
+
+    #[test]
+    fn literal_backslash_n_in_typed_text_is_return() {
+        assert_eq!(parse_step(r#"{"thought":"t","action":"type","text":"GR\\n"}"#), Ok(Step::Keys(b"GR\r".to_vec())));
+    }
+
+    #[test]
+    fn first_json_object_wins_over_trailing_text() {
+        // Models sometimes add a second action or prose after the object.
+        assert_eq!(parse_step(r#"{"action":"key","key":"I"} {"action":"key","key":"J"}"#), Ok(Step::Keys(vec![b'I'])));
+        assert_eq!(parse_step("{\"action\":\"type\",\"text\":\"RUN\\n\"}\nThat runs it."), Ok(Step::Keys(b"RUN\r".to_vec())));
+    }
+
+    #[test]
+    fn base64_matches_rfc4648_vectors() {
+        for (i, o) in [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foobar", "Zm9vYmFy")] {
+            assert_eq!(base64(i.as_bytes()), o);
+        }
+    }
+
+    #[test]
+    fn non_ascii_becomes_question_marks() {
+        assert_eq!(to_ascii("caf\u{e9} ok"), b"caf? ok");
+    }
+
+    #[test]
+    fn unreachable_server_is_an_error_event_not_a_hang() {
+        let mut h = Http::new("http://127.0.0.1:1/v1", "m");
+        h.submit(Request::Generate);
+        let t = std::time::Instant::now();
+        loop {
+            if let Some(e) = h.poll() {
+                assert!(matches!(e, Event::Error(_)), "{e:?}");
+                break;
+            }
+            assert!(t.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}

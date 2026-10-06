@@ -6,6 +6,16 @@ use crate::asm::assemble;
 
 pub const SOURCE: &str = include_str!("../rom/palimpsest.s");
 
+/// Software type-ahead queue, the driver-owned input path for agent
+/// KEY_INJECT (the analog of a GS/OS driver's PostEvent). KEYIN drains it
+/// before polling the keyboard; it never touches $C000/$C010. A 16-byte
+/// ring at `KEYQ_BUF` in bank 0; consumer owns `KEYQ_HEAD`, producer
+/// `KEYQ_TAIL`; empty when equal.
+pub const KEYQ_HEAD: u16 = 0x03B0;
+pub const KEYQ_TAIL: u16 = 0x03B1;
+pub const KEYQ_BUF: u16 = 0x03B2;
+pub const KEYQ_LEN: u16 = 16;
+
 /// Assemble Palimpsest into a 128 KB image for banks $FE-$FF.
 pub fn image() -> Result<Vec<u8>, String> {
     assemble(SOURCE, 0xFE_0000, 0x2_0000, 0xFF)
@@ -177,5 +187,32 @@ mod tests {
         type_line(&mut m, "P");
         run(&mut m, 240);
         assert!(shows(&m, "BOOTED FROM SLOT 6 99"), "{:#?}", screen(&m));
+    }
+
+    #[test]
+    fn keyq_symbols_match_the_source() {
+        let img = assemble(SOURCE, 0xFE_0000, 0x2_0000, 0xFF).unwrap();
+        assert_eq!(img.symbols["kqhead"], KEYQ_HEAD as u32);
+        assert_eq!(img.symbols["kqtail"], KEYQ_TAIL as u32);
+        assert_eq!(img.symbols["kqbuf"], KEYQ_BUF as u32);
+    }
+
+    #[test]
+    fn keyin_drains_the_type_ahead_queue_without_the_keyboard_strobe() {
+        use crate::cpu::Bus;
+        let mut m = boot();
+        run(&mut m, 120);
+        let ram_lines = |m: &Machine| screen(m).iter().filter(|l| l.starts_with("RAM:")).count();
+        assert_eq!(ram_lines(&m), 1);
+        for (i, k) in [b'I', 0x0D].into_iter().enumerate() {
+            m.sys.write((KEYQ_BUF + i as u16) as u32, k);
+        }
+        m.sys.write(KEYQ_TAIL as u32, 2);
+        for _ in 0..30 {
+            m.run_frame();
+            assert_eq!(m.sys.adb.kbd & 0x80, 0, "keyboard strobe set");
+        }
+        assert_eq!(ram_lines(&m), 2, "{:#?}", screen(&m));
+        assert_eq!(m.sys.mem.fast[KEYQ_HEAD as usize], 2, "queue drained");
     }
 }

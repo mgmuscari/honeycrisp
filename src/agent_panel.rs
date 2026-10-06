@@ -1,0 +1,199 @@
+//! The agent's log beside the screen: thoughts, actions, verdicts, with
+//! scrollback and a scrollbar. Drawn into the window buffer with the
+//! character generator's glyphs (7×8 cells, doubled vertically like the
+//! guest's own text).
+
+use crate::video::Font;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
+/// What a log entry is; it picks the colour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind { Thought, Action, Problem, End, Info }
+
+/// Entries the agent thread appends and the window drains.
+pub type AgentLog = Arc<Mutex<VecDeque<(Kind, String)>>>;
+
+pub const CELL_W: usize = 7;
+pub const CELL_H: usize = 16;
+pub const BAR_W: usize = 10;
+const MAX_LINES: usize = 5000;
+
+pub struct Panel {
+    lines: Vec<(Kind, String)>,
+    cols: usize,
+    /// Index of the top visible line.
+    top: usize,
+    /// Stuck to the newest line until the user scrolls up.
+    follow: bool,
+}
+
+impl Panel {
+    pub fn new(width: usize) -> Self {
+        Panel { lines: Vec::new(), cols: ((width - BAR_W - 6) / CELL_W).max(10), top: 0, follow: true }
+    }
+
+    pub fn rows(height: usize) -> usize { (height - 4) / CELL_H }
+
+    /// Add an entry, word-wrapped; a blank line separates entries.
+    pub fn push(&mut self, kind: Kind, text: &str, height: usize) {
+        let prefix = match kind { Kind::Thought => "", Kind::Action => "> ", Kind::Problem => "! ", Kind::End => "= ", Kind::Info => "" };
+        for (i, para) in format!("{prefix}{text}").lines().enumerate() {
+            let indent = if i == 0 { "" } else { "  " };
+            for l in wrap(&format!("{indent}{para}"), self.cols) { self.lines.push((kind, l)); }
+        }
+        self.lines.push((kind, String::new()));
+        if self.lines.len() > MAX_LINES {
+            let cut = self.lines.len() - MAX_LINES;
+            self.lines.drain(..cut);
+            self.top = self.top.saturating_sub(cut);
+        }
+        if self.follow { self.top = self.max_top(height); }
+    }
+
+    fn max_top(&self, height: usize) -> usize { self.lines.len().saturating_sub(Self::rows(height)) }
+
+    /// Wheel or drag: move by `lines` (negative = up, into history).
+    pub fn scroll(&mut self, lines: isize, height: usize) {
+        let max = self.max_top(height);
+        self.top = (self.top as isize + lines).clamp(0, max as isize) as usize;
+        self.follow = self.top == max;
+    }
+
+    /// Scrollbar thumb as (y, h) in panel pixels.
+    pub fn thumb(&self, height: usize) -> (usize, usize) {
+        let total = self.lines.len().max(1);
+        let rows = Self::rows(height).min(total);
+        let h = (height * rows / total).max(12).min(height);
+        let max = self.max_top(height);
+        let y = if max == 0 { 0 } else { (height - h) * self.top / max };
+        (y, h)
+    }
+
+    /// A click or drag on the scrollbar at panel-y `y`: centre the thumb there.
+    pub fn drag_to(&mut self, y: usize, height: usize) {
+        let (_, h) = self.thumb(height);
+        let max = self.max_top(height);
+        let span = height.saturating_sub(h).max(1);
+        let top = (y.saturating_sub(h / 2) * max + span / 2) / span;
+        self.top = top.min(max);
+        self.follow = self.top == max;
+    }
+
+    pub fn visible(&self, height: usize) -> &[(Kind, String)] {
+        let end = (self.top + Self::rows(height)).min(self.lines.len());
+        &self.lines[self.top..end]
+    }
+
+    /// Draw into `buf` (row stride `stride`) at x0, as `width`×`height`.
+    pub fn draw(&self, buf: &mut [u32], stride: usize, x0: usize, width: usize, height: usize, font: &Font) {
+        const BG: u32 = 0x101418;
+        for y in 0..height {
+            buf[y * stride + x0..y * stride + x0 + width].fill(BG);
+            buf[y * stride + x0] = 0x3A4048; // divider
+        }
+        for (r, (kind, line)) in self.visible(height).iter().enumerate() {
+            let fg = match kind {
+                Kind::Thought => 0x9AA4B0,
+                Kind::Action => 0x6EE07A,
+                Kind::Problem => 0xFF7A6E,
+                Kind::End => 0xFFD25E,
+                Kind::Info => 0x6EB4FF,
+            };
+            for (c, ch) in line.bytes().enumerate() {
+                for gy in 0..8 {
+                    let bits = font.row(ch, gy);
+                    for gx in 0..CELL_W {
+                        if bits & (0x40 >> gx) != 0 {
+                            let x = x0 + 4 + c * CELL_W + gx;
+                            let y = 2 + r * CELL_H + gy * 2;
+                            buf[y * stride + x] = fg;
+                            buf[(y + 1) * stride + x] = fg;
+                        }
+                    }
+                }
+            }
+        }
+        let bx = x0 + width - BAR_W;
+        let (ty, th) = self.thumb(height);
+        for y in 0..height {
+            let c = if (ty..ty + th).contains(&y) { 0x6A7380 } else { 0x23282E };
+            buf[y * stride + bx + 2..y * stride + bx + BAR_W - 2].fill(c);
+        }
+    }
+
+    /// Is panel-x `x` on the scrollbar?
+    pub fn on_bar(&self, x: usize, width: usize) -> bool { x + BAR_W >= width }
+}
+
+/// Greedy word wrap to `cols`, breaking long words; ASCII only.
+fn wrap(text: &str, cols: usize) -> Vec<String> {
+    let text: String = text.chars().map(|c| if c.is_ascii() && !c.is_ascii_control() { c } else { '?' }).collect();
+    let mut out = vec![];
+    let mut line = String::new();
+    for word in text.split(' ') {
+        let mut word = word.to_string();
+        while word.len() > cols {
+            if !line.is_empty() { out.push(std::mem::take(&mut line)); }
+            out.push(word[..cols].to_string());
+            word = word[cols..].to_string();
+        }
+        if !line.is_empty() && line.len() + 1 + word.len() > cols {
+            out.push(std::mem::take(&mut line));
+        }
+        if !line.is_empty() { line.push(' '); }
+        line.push_str(&word);
+    }
+    out.push(line);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const H: usize = 4 + 10 * CELL_H; // ten rows
+
+    #[test]
+    fn wraps_words_and_breaks_long_ones() {
+        assert_eq!(wrap("the quick brown fox", 10), ["the quick", "brown fox"]);
+        assert_eq!(wrap("abcdefghijkl", 5), ["abcde", "fghij", "kl"]);
+    }
+
+    #[test]
+    fn follows_the_newest_line_until_scrolled_up() {
+        let mut p = Panel::new(300);
+        for i in 0..30 { p.push(Kind::Action, &format!("step {i}"), H); }
+        assert_eq!(p.visible(H).last().unwrap().1, "", "entry separator at the bottom");
+        assert!(p.visible(H).iter().any(|(_, l)| l == "> step 29"));
+        p.scroll(-5, H);
+        p.push(Kind::Action, "step 30", H);
+        assert!(!p.visible(H).iter().any(|(_, l)| l == "> step 30"), "scrolled up: the view stays put");
+        p.scroll(1000, H);
+        p.push(Kind::Action, "step 31", H);
+        assert!(p.visible(H).iter().any(|(_, l)| l == "> step 31"), "back at the bottom: follows again");
+    }
+
+    #[test]
+    fn the_thumb_tracks_the_view_and_dragging_moves_it() {
+        let mut p = Panel::new(300);
+        for i in 0..50 { p.push(Kind::Thought, &format!("t{i}"), H); }
+        let (y, h) = p.thumb(H);
+        assert_eq!(y + h, H, "at the bottom");
+        p.drag_to(0, H);
+        assert_eq!(p.thumb(H).0, 0);
+        assert_eq!(p.visible(H)[0].1, "t0");
+        p.drag_to(H, H);
+        assert_eq!(p.thumb(H).0 + p.thumb(H).1, H);
+    }
+
+    #[test]
+    fn draws_text_and_a_scrollbar() {
+        let mut p = Panel::new(300);
+        p.push(Kind::Problem, "HI", H);
+        let mut buf = vec![0u32; 300 * H];
+        p.draw(&mut buf, 300, 0, 300, H, &Font::load());
+        assert!(buf.iter().any(|&c| c == 0xFF7A6E), "problem text drawn in its colour");
+        assert!(buf.iter().any(|&c| c == 0x6A7380), "thumb drawn");
+    }
+}

@@ -1,0 +1,1651 @@
+//! Pythia: an inference + agent card (docs/inquiry/ai-card.md).
+//!
+//! Registers at $C080+n*16 (n = slot), per §2 of the inquiry:
+//!
+//! | reg | read | write |
+//! |---|---|---|
+//! | 0 STATUS  | b7 event pending · b6 response ready · b5 busy · b4 proposal waiting · b3 error · b2 link up · b1 DMA live · b0 killed | — |
+//! | 1 CONTROL | current value | b7 IRQ enable (0 at reset) · b6 soft reset · b0 ack (clear all CAUSE) |
+//! | 2 DOORBELL | last opcode | opcode |
+//! | 3 PAGE    | page | 2K mailbox page at $C800-$CFFE |
+//! | 4 CAUSE   | cause bits | write-1-to-clear (reg 5 reserved, reads 0) |
+//! | 6 SEQ     | low byte of the last response's seq | — |
+//! | 7 CHALLENGE | per-boot nonce for the CAPS grant | — |
+//! | 8 CAPS    | granted capabilities (b0 DMA) | grant: CHALLENGE^$FF, then the bits; any other first byte (e.g. 0) revokes all |
+//! | 9 KILL    | — | $A5: drop everything, release /IRQ, refuse all work until /RST |
+//! | E VERSION | version | — |
+//! | F ID      | 'P' | — |
+//!
+//! Reserved: registers 5, A-D and CONTROL b1-b5 read 0 and ignore writes;
+//! drivers write 0 to them, so a later version can assign them.
+//!
+//! /IRQ = CONTROL.b7 and any CAUSE bit. STATUS.b7 shows a pending event
+//! whether or not IRQs are enabled, so a polled driver works too.
+//!
+//! Mailbox: 16K, eight 2K pages. One frame format both ways, at offset 0 of
+//! its page: `{seq u16, op u8, flags u8, len u16, crc16}` (little-endian)
+//! then `len` payload bytes; crc is CRC-16/CCITT (poly $1021, init $FFFF)
+//! over the payload. Requests go in page 0, announced by writing their op
+//! to DOORBELL. Card frames appear in page 1, one at a time: the next is
+//! posted only once the driver has cleared the CAUSE bit of the last.
+
+use std::collections::VecDeque;
+
+use crate::slot::SlotCard;
+
+pub mod applesoft;
+pub mod backend;
+pub mod http;
+use backend::{Backend, Echo, Event, Request};
+
+pub const VERSION: u8 = 1;
+/// CAPS bits. Each is off until the IIgs grants it.
+pub const CAP_DMA: u8 = 0x01;
+/// KEY_INJECT and MOUSE_TO.
+pub const CAP_INPUT: u8 = 0x02;
+pub const CAP_TOOLBOX: u8 = 0x04;
+/// WRITE_MEM outside display memory. Code-equivalent: any RAM can hold a
+/// 65816 routine, so this is as total as CAP_INPUT/CAP_TOOLBOX.
+pub const CAP_MEMORY: u8 = 0x08;
+const CAP_ALL: u8 = CAP_DMA | CAP_INPUT | CAP_TOOLBOX | CAP_MEMORY;
+
+/// Display memory a WRITE_MEM may reach with no capability: text/lores
+/// ($0400-$0BFF) and hires/SHR ($2000-$9FFF) in the Mega II banks $E0/$E1.
+/// These are physical addresses the soft switches can't alias, and nothing
+/// executes from them.
+fn is_display_mem(addr: u32, len: usize) -> bool {
+    let bank = addr >> 16;
+    if bank != 0xE0 && bank != 0xE1 || len == 0 { return false; }
+    let (a, end) = ((addr & 0xFFFF) as usize, (addr & 0xFFFF) as usize + len);
+    end <= 0x1_0000 && ((a >= 0x0400 && end <= 0x0C00) || (a >= 0x2000 && end <= 0xA000))
+}
+
+/// SOFT_SWITCH is an enumerated allowlist of display switches, not a range:
+/// video modes, 80-column/altchar, and the text colour. Never ADB, disk,
+/// RTC, interrupt-enable or memory-map registers (those change state the
+/// agent must not touch and can't be undone by a display check).
+fn is_display_switch(addr: u16) -> bool {
+    matches!(addr,
+        0xC050..=0xC057   // text/graphics, mix, page2, hires toggles
+        | 0xC05E | 0xC05F // AN3 (double hi-res)
+        | 0xC00C..=0xC00F // 80VID, ALTCHAR
+        | 0xC021          // monochrome
+        | 0xC022)         // text/background colour
+}
+
+/// Does `[addr, addr+len)` (16-bit, any bank) touch $C000-$CFFF, or wrap?
+fn hits_c_space(addr: u16, len: usize) -> bool {
+    let end = addr as usize + len;
+    len == 0 || end > 0x1_0000 || (addr as usize) < 0xD000 && end > 0xC000
+}
+
+/// The mandatory deny set, enforced by the card's own firmware on every
+/// proposal before the driver sees it; no allowlist can loosen it.
+/// The card can't see the IIgs memory map, so it is conservative: in the
+/// I/O banks ($00/$01/$E0/$E1) all of $C000-$CFFF is out (the card's own
+/// registers, $Cn00 and $C800 space, every soft switch outside SOFT_SWITCH,
+/// and I/O reads, which have side effects), as is any range that crosses a
+/// bank. SOFT_SWITCH may name only $C011-$C07F outside the memory-map,
+/// slot-select, DMA-bank and keyboard switches, and never $C080-$C0FF
+/// (language card and every slot's /DEVSEL, the card's own included).
+/// Also the ROM's RAM shadows of $C02D ($E1:0138/0139, $E1:02E0-02E7,
+/// $E1:0318: the ROM reloads $C02D from them).
+fn mandatory_denied(a: &Action) -> bool {
+    let io_bank = |b: u32| matches!(b, 0x00 | 0x01 | 0xE0 | 0xE1);
+    let mem = |addr: u32, len: usize| {
+        let bank = addr >> 16;
+        let a16 = addr as u16;
+        let shadows = bank == 0xE1 && [(0x0138, 0x0139), (0x02E0, 0x02E7), (0x0318, 0x0318)]
+            .iter().any(|&(lo, hi)| (a16 as usize) <= hi && a16 as usize + len > lo);
+        let wraps = len == 0 || a16 as usize + len > 0x1_0000;
+        let rom = bank >= 0xFC; // ROM banks: never writable
+        wraps || rom || shadows || io_bank(bank) && hits_c_space(a16, len)
+    };
+    match a {
+        Action::ReadMem { addr, len } => mem(*addr, *len as usize),
+        Action::WriteMem { addr, data } => mem(*addr, data.len()),
+        Action::SoftSwitch { addr, .. } => !is_display_switch(*addr),
+        Action::KeyInject(_) | Action::MouseTo { .. } | Action::ToolboxCall { .. } => false,
+    }
+}
+/// Why the card refused a proposal: the `value` of the denied verdict it
+/// sends the backend.
+pub mod refusal {
+    pub const NO_CAPABILITY: u8 = 1;
+    pub const DENY_SET: u8 = 2;
+    pub const PROTECTED: u8 = 3;
+}
+
+/// The only value KILL acts on, so a stray write can't fire it.
+pub const KILL_KEY: u8 = 0xA5;
+pub const MAILBOX: usize = 16 * 1024;
+pub const PAGE: usize = 0x800;
+
+pub mod reg {
+    pub const STATUS: u8 = 0;
+    pub const CONTROL: u8 = 1;
+    pub const DOORBELL: u8 = 2;
+    pub const PAGE: u8 = 3;
+    pub const CAUSE: u8 = 4;
+    pub const SEQ: u8 = 6;
+    pub const CHALLENGE: u8 = 7;
+    pub const CAPS: u8 = 8;
+    pub const KILL: u8 = 9;
+    pub const VERSION: u8 = 0xE;
+    pub const ID: u8 = 0xF;
+}
+
+pub mod status {
+    pub const PENDING: u8 = 0x80;
+    pub const RESPONSE: u8 = 0x40;
+    pub const BUSY: u8 = 0x20;
+    pub const PROPOSAL: u8 = 0x10;
+    pub const ERROR: u8 = 0x08;
+    pub const LINK: u8 = 0x04;
+    pub const DMA_LIVE: u8 = 0x02;
+    pub const KILLED: u8 = 0x01;
+}
+
+pub mod control {
+    pub const IRQ_ENABLE: u8 = 0x80;
+    pub const SOFT_RESET: u8 = 0x40;
+    pub const ACK: u8 = 0x01;
+}
+
+/// CAUSE bits: why the card wants attention.
+pub mod cause {
+    pub const RESPONSE: u8 = 0x01;
+    pub const PROPOSAL: u8 = 0x02;
+    pub const ERROR: u8 = 0x04;
+    pub const LINK: u8 = 0x08;
+}
+
+/// Mailbox ops. IIgs -> card below $80, card -> IIgs from $80.
+pub mod op {
+    pub const PROMPT: u8 = 0x01;
+    pub const GENERATE: u8 = 0x02;
+    pub const CANCEL: u8 = 0x03;
+    pub const RESULT: u8 = 0x04;
+    pub const AUDIT_READ: u8 = 0x05;
+    /// Start an agent loop; the goal is the pending PROMPT text.
+    pub const AGENT: u8 = 0x06;
+    /// Copy the reasoning history into a response frame.
+    pub const HISTORY_READ: u8 = 0x07;
+    /// Empty the reasoning history (clears a KILL quarantine too).
+    pub const CLEAR: u8 = 0x08;
+    /// Release a KILL quarantine: the history may feed prompts again. The
+    /// driver rings this only after a hardware-$C000 confirm.
+    pub const KEEP: u8 = 0x09;
+    /// Driver declares its protected regions and writable data buffers.
+    /// Accepted only before the grant latch closes.
+    pub const DECLARE: u8 = 0x0A;
+    pub const TOKENS: u8 = 0x81;
+    pub const PROPOSE: u8 = 0x82;
+    pub const ERROR: u8 = 0x83;
+    pub const AUDIT: u8 = 0x84;
+    pub const HISTORY: u8 = 0x85;
+}
+
+/// Mailbox frame header: flags byte is `version << 4 | flags`. A later
+/// version can change the layout; the card rejects any other version.
+pub const HEADER_VERSION: u8 = 1;
+/// Frame flags (low nibble of the flags byte). b0 = last chunk of a response.
+pub const LAST: u8 = 0x01;
+pub const HEADER: usize = 8;
+/// Largest payload in one 2K page.
+pub const MAX_PAYLOAD: usize = PAGE - 1 - HEADER;
+
+/// ERROR frame payload codes.
+pub mod error {
+    pub const CRC: u8 = 1;
+    pub const OP_MISMATCH: u8 = 2;
+    pub const UNKNOWN_OP: u8 = 3;
+    pub const TOO_LONG: u8 = 4;
+    pub const BACKEND: u8 = 5;
+    /// RESULT for a seq that isn't an outstanding proposal.
+    pub const NO_SUCH_PROPOSAL: u8 = 6;
+    /// Refused while a proposal is outstanding.
+    pub const AGENT_BUSY: u8 = 7;
+    /// Request header carried an unsupported header version.
+    pub const BAD_VERSION: u8 = 8;
+    /// DECLARE arrived after the grant latch closed.
+    pub const LATCHED: u8 = 9;
+}
+
+/// The closed action vocabulary of agent mode. There is no "run code".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Action {
+    ReadMem { addr: u32, len: u16 },
+    WriteMem { addr: u32, data: Vec<u8> },
+    /// Touch a soft switch: read it (`None`) or write `Some(value)`.
+    SoftSwitch { addr: u16, write: Option<u8> },
+    KeyInject(u8),
+    /// `call` is the toolbox call number (function << 8 | tool set).
+    ToolboxCall { call: u16, params: Vec<u8> },
+    /// Move the pointer to (x, y) in display pixels, button state.
+    MouseTo { x: u16, y: u16, button: bool },
+}
+
+impl Action {
+    /// PROPOSE payload: kind byte, then the fields little-endian.
+    /// 1 READ_MEM addr24 len16 · 2 WRITE_MEM addr24 len16 data ·
+    /// 3 SOFT_SWITCH addr16 rw(0 read, 1 write) value · 4 KEY_INJECT key ·
+    /// 5 TOOLBOX_CALL call16 params · 6 MOUSE_TO x16 y16 button
+    pub fn encode(&self) -> Vec<u8> {
+        let a24 = |a: u32| [a as u8, (a >> 8) as u8, (a >> 16) as u8];
+        match self {
+            Action::ReadMem { addr, len } => [&[1][..], &a24(*addr), &len.to_le_bytes()].concat(),
+            Action::WriteMem { addr, data } => {
+                [&[2][..], &a24(*addr), &(data.len() as u16).to_le_bytes(), data].concat()
+            }
+            Action::SoftSwitch { addr, write } => {
+                let [lo, hi] = addr.to_le_bytes();
+                vec![3, lo, hi, write.is_some() as u8, write.unwrap_or(0)]
+            }
+            Action::KeyInject(k) => vec![4, *k],
+            Action::ToolboxCall { call, params } => [&[5][..], &call.to_le_bytes(), params].concat(),
+            Action::MouseTo { x, y, button } => {
+                [&[6][..], &x.to_le_bytes(), &y.to_le_bytes(), &[*button as u8]].concat()
+            }
+        }
+    }
+}
+
+/// The driver's answer to a proposal (RESULT payload byte 2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Executed,
+    Denied,
+    /// "Ask me" and the user said no.
+    Declined,
+    Other(u8),
+}
+
+impl From<u8> for Verdict {
+    fn from(v: u8) -> Self {
+        match v { 0 => Verdict::Executed, 1 => Verdict::Denied, 2 => Verdict::Declined, x => Verdict::Other(x) }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AuditEntry {
+    Proposed { seq: u16, action: Action },
+    Verdict { seq: u16, verdict: Verdict, value: u8 },
+    Killed,
+    /// The card itself refused to post a proposal (mandatory deny set or a
+    /// capability not granted); the driver never saw it.
+    Refused { action: Action },
+    /// A capability grant was attempted after the window latched shut (at
+    /// the first proposal since /RST): only planted code tries this.
+    GrantRefused,
+    /// A DECLARE arrived after the latch closed.
+    DeclareRefused,
+    /// A KEEP (un-quarantine) arrived after the latch closed.
+    KeepRefused,
+    /// DMA performed (16-bit address: the card can't see the bank).
+    Dma { addr: u16, len: u16 },
+    DmaRefused { addr: u16, len: u16, why: DmaRefusal },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DmaRefusal {
+    /// The physical switch is off.
+    Switch,
+    /// No session grant in CAPS.
+    Grant,
+    /// Target outside what DMA may ever touch ($C000-$CFFF, bank wrap).
+    Policy,
+}
+
+/// The card's audit ring as the host sees it. The card appends; holders of
+/// this handle (the host bridge, tests) can only read. Nothing the backend
+/// sends can reach it except through the card's own bookkeeping.
+#[derive(Clone, Default)]
+pub struct AuditLog(std::sync::Arc<std::sync::Mutex<Vec<AuditEntry>>>);
+
+impl AuditLog {
+    pub fn entries(&self) -> Vec<AuditEntry> {
+        self.0.lock().unwrap().clone()
+    }
+
+    fn push(&self, e: AuditEntry) {
+        self.0.lock().unwrap().push(e);
+    }
+}
+
+/// A seed from OS randomness (std's per-instance randomized hasher keys).
+fn os_seed() -> u32 {
+    use std::hash::{BuildHasher, Hasher};
+    std::collections::hash_map::RandomState::new().build_hasher().finish() as u32 | 1
+}
+
+/// The agent's reasoning scratch space: one record per step, model-written
+/// and therefore untrusted. It may seed the next prompt but never touches
+/// capabilities, policy or DMA. Card-owned: no bus cycle writes it; the bus
+/// can only copy it out (HISTORY_READ). Survives KILL and /RST; KILL
+/// quarantines it (kept for forensics, excluded from prompts until KEEP or
+/// CLEAR); emptied by CLEAR.
+#[derive(Default)]
+struct Step {
+    goal: Vec<u8>,
+    reasoning: Vec<u8>,
+    action: Vec<u8>,
+    verdict: u8,
+    value: u8,
+    frame_hash: u32,
+}
+
+impl Step {
+    /// One line for the prompt: "<action> -> <verdict>: <reasoning>".
+    fn render(&self) -> Vec<u8> {
+        let verb = match Verdict::from(self.verdict) {
+            Verdict::Executed => "executed", Verdict::Denied => "denied",
+            Verdict::Declined => "declined", Verdict::Other(_) => "failed",
+        };
+        let mut v = format!("- {:02X?} {verb}: ", self.action).into_bytes();
+        v.extend(&self.reasoning);
+        v
+    }
+
+    /// Fixed-size audit-style record for HISTORY_READ:
+    /// [action kind, verdict, value, frame_hash u32 LE, reasoning_len u16 LE, reasoning...].
+    fn encode(&self) -> Vec<u8> {
+        let kind = self.action.first().copied().unwrap_or(0);
+        let rlen = self.reasoning.len().min(64);
+        let mut v = vec![kind, self.verdict, self.value];
+        v.extend(self.frame_hash.to_le_bytes());
+        v.extend((rlen as u16).to_le_bytes());
+        v.extend(&self.reasoning[..rlen]);
+        v
+    }
+
+    fn bytes(&self) -> usize {
+        self.goal.len() + self.reasoning.len() + self.action.len() + 16
+    }
+}
+
+struct History {
+    budget: usize,
+    digest: Vec<u8>,
+    steps: VecDeque<Step>,
+    quarantined: bool,
+}
+
+impl History {
+    fn new(budget: usize) -> Self {
+        History { budget, digest: Vec::new(), steps: VecDeque::new(), quarantined: false }
+    }
+
+    fn used(&self) -> usize {
+        self.digest.len() + self.steps.iter().map(Step::bytes).sum::<usize>()
+    }
+
+    /// Append a step; fold the oldest into the running digest while over budget.
+    fn append(&mut self, step: Step) {
+        self.steps.push_back(step);
+        while self.used() > self.budget && !self.steps.is_empty() {
+            let old = self.steps.pop_front().unwrap();
+            self.digest.extend(old.render());
+            self.digest.push(b'\n');
+            // Keep the digest itself bounded.
+            if self.digest.len() > self.budget / 2 {
+                let cut = self.digest.len() - self.budget / 2;
+                self.digest.drain(..cut);
+            }
+        }
+    }
+
+    /// Prompt context: digest + the last `n` steps. Empty while quarantined.
+    fn prompt_context(&self, n: usize) -> Vec<u8> {
+        if self.quarantined { return Vec::new(); }
+        let mut v = self.digest.clone();
+        for step in self.steps.iter().skip(self.steps.len().saturating_sub(n)) {
+            v.extend(step.render());
+            v.push(b'\n');
+        }
+        v
+    }
+
+    /// Newest-first fixed records for HISTORY_READ, as many as fit.
+    fn records(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        for step in self.steps.iter().rev() {
+            let r = step.encode();
+            if out.len() + r.len() > MAX_PAYLOAD { break; }
+            out.extend(r);
+        }
+        out
+    }
+
+    fn clear(&mut self) {
+        self.digest.clear();
+        self.steps.clear();
+        self.quarantined = false;
+    }
+}
+
+/// CRC-16/CCITT-FALSE.
+pub fn crc16(data: &[u8]) -> u16 {
+    let mut crc = 0xFFFFu16;
+    for &b in data {
+        crc ^= (b as u16) << 8;
+        for _ in 0..8 {
+            crc = if crc & 0x8000 != 0 { crc << 1 ^ 0x1021 } else { crc << 1 };
+        }
+    }
+    crc
+}
+
+/// A frame waiting to go into page 1.
+struct Frame {
+    op: u8,
+    flags: u8,
+    payload: Vec<u8>,
+    /// For PROPOSE: the action, audited when the frame gets its seq.
+    action: Option<Action>,
+}
+
+pub struct Pythia {
+    rom: Vec<u8>,
+    backend: Box<dyn Backend>,
+    outbox: VecDeque<Frame>,
+    busy: bool,
+    audit: AuditLog,
+    /// Seqs of proposals posted and not yet answered.
+    outstanding: Vec<u16>,
+    /// KILL latched: only /RST clears it.
+    killed: bool,
+    /// The physical switch in series with the /DMA and RDY drivers.
+    dma_switch: bool,
+    /// An off->on edge happened since /RST, before the first proposal: the
+    /// one key IIgs code can't forge (it can't flip a switch).
+    dma_armed: bool,
+    /// Capability grants are still accepted (closed at the first proposal
+    /// since /RST; only /RST reopens, not a soft reset).
+    grants_open: bool,
+    /// The agent's reasoning history (survives KILL and /RST).
+    history: History,
+    /// Steps awaiting their RESULT, keyed by proposal seq.
+    pending: Vec<(u16, Step)>,
+    /// Reasoning the backend sent for the next proposal.
+    pending_reasoning: Vec<u8>,
+    /// The current goal (the last PROMPT text).
+    goal: Vec<u8>,
+    /// Hash of the most recently delivered display frame.
+    last_frame_hash: u32,
+    /// Recent steps carried verbatim in a prompt (older ones fold to digest).
+    history_n: usize,
+    /// Driver memory: see `with_protected`.
+    protected: Vec<(u16, u16)>,
+    /// Driver-declared data buffers the agent may write without CAP_MEMORY.
+    writable: Vec<(u16, u16)>,
+    caps: u8,
+    caps_armed: bool,
+    challenge: u8,
+    rng: u32,
+    dma_queue: VecDeque<crate::slot::DmaRequest>,
+    mailbox: Vec<u8>,
+    control: u8,
+    cause: u8,
+    page: u8,
+    doorbell: u8,
+    seq: u16,
+    link: bool,
+}
+
+/// Slot ROM. Every byte the ROMs and GS/OS read at startup is chosen
+/// (Ground: $Cn00/01/05/FB on both ROMs, $Cn0B/0C on ROM 01):
+/// $Cn01 = $60, never the $20 of a ProDOS block device; $Cn05 = $00, not
+/// $03 or $38 (Pascal 1.1); $Cn07 = $00; $Cn0B/$Cn0C = $00, so ROM 01 never
+/// takes it for Pascal generic firmware; $CnFB = $00 (not the mouse's $D6).
+/// The boot scan skips the card. An entry table at $Cn10 gives page offsets
+/// of identify, init (IRQs off, soft reset) and poll (A = STATUS), each
+/// returning carry clear; "PYTHIA" and the version sit at $Cn20.
+fn slot_rom(slot: u8) -> Vec<u8> {
+    let src = format!(r#"
+        .org ${base:04X}
+        sec             ; $Cn00: PR#n / IN#n land here and go straight back
+        rts             ; $Cn01 = $60
+        .byte 0, 0, 0   ; $Cn02-$Cn04
+        .byte 0         ; $Cn05
+        .byte 0, 0      ; $Cn06-$Cn07
+        .res 4, 0       ; $Cn08-$Cn0B
+        .byte 0         ; $Cn0C
+        .org ${base:04X}+$10
+        .byte <identify, <init, <poll
+        .org ${base:04X}+$20
+        .byte "PYTHIA", 0, {ver}
+identify:
+        lda #'P'
+        clc
+        rts
+init:
+        lda #$40
+        sta ${dev:04X}+1
+        clc
+        rts
+poll:
+        lda ${dev:04X}
+        clc
+        rts
+        .org ${base:04X}+$FB
+        .byte 0         ; $CnFB
+    "#, base = 0xC000 + 0x100 * slot as u32, dev = 0xC080 + 16 * slot as u32, ver = VERSION);
+    crate::asm::assemble(&src, 0xC000 + 0x100 * slot as u32, 0x100, 0)
+        .unwrap_or_else(|e| panic!("Pythia slot ROM: {e:?}"))
+        .bytes
+}
+
+impl Pythia {
+    /// A card in `slot` with the deterministic Echo backend.
+    pub fn new(slot: u8) -> Self {
+        Self::with_backend(slot, Box::new(Echo::new()))
+    }
+
+    pub fn with_backend(slot: u8, backend: Box<dyn Backend>) -> Self {
+        assert!((1..=7).contains(&slot), "slot 1-7");
+        Pythia {
+            rom: slot_rom(slot),
+            backend,
+            outbox: VecDeque::new(),
+            busy: false,
+            audit: AuditLog::default(),
+            outstanding: Vec::new(),
+            killed: false,
+            dma_switch: false,
+            dma_armed: false,
+            grants_open: true,
+            history: History::new(8 * 1024),
+            pending: Vec::new(),
+            pending_reasoning: Vec::new(),
+            goal: Vec::new(),
+            last_frame_hash: 0,
+            history_n: 4,
+            protected: Vec::new(),
+            writable: Vec::new(),
+            caps: 0,
+            caps_armed: false,
+            challenge: 0,
+            rng: os_seed(),
+            dma_queue: VecDeque::new(),
+            mailbox: vec![0; MAILBOX],
+            control: 0,
+            cause: 0,
+            page: 0,
+            doorbell: 0,
+            seq: 0,
+            link: true,
+        }
+    }
+
+    /// Driver memory the agent may never read or write (its allowlist, its
+    /// type-ahead queue): inclusive bank-0 offset ranges, denied at the same
+    /// offset in banks $00/$01/$E0/$E1, since ALTZP/RAMWRT/RAMRD move bank-0
+    /// accesses to $01 and $E0/$E1 shadow them. Joins the mandatory deny set.
+    /// (Emulator: given at construction. Hardware: the driver would hand
+    /// these over at init, with the agent paused; not specified yet.)
+    pub fn with_protected(mut self, ranges: &[(u16, u16)]) -> Self {
+        for &(lo, hi) in ranges { self.declare_region(true, lo, hi); }
+        self
+    }
+
+    /// Byte budget for the reasoning history ring before older steps fold
+    /// into a digest.
+    pub fn with_history_budget(mut self, bytes: usize) -> Self {
+        self.history = History::new(bytes);
+        self
+    }
+
+    /// Data buffers (inclusive bank-0 offset ranges) the driver vouches for:
+    /// the agent may WRITE_MEM there without CAP_MEMORY. Nothing executes
+    /// from them, by the driver's promise.
+    pub fn with_writable(mut self, ranges: &[(u16, u16)]) -> Self {
+        for &(lo, hi) in ranges { self.declare_region(false, lo, hi); }
+        self
+    }
+
+    /// Add one driver-declared region (bank-0 offsets, enforced at every
+    /// alias). `protect` regions are read/write-denied; the rest are
+    /// writable data buffers. Declarations only add. The DECLARE doorbell
+    /// and the constructors share this; the latch gate lives on the op.
+    fn declare_region(&mut self, protect: bool, lo: u16, hi: u16) {
+        if protect { self.protected.push((lo, hi)); } else { self.writable.push((lo, hi)); }
+    }
+
+    /// Fix the per-boot CAPS challenge sequence (tests, reproducible runs).
+    /// The default is OS randomness, unpredictable to the backend.
+    pub fn with_seed(mut self, seed: u32) -> Self {
+        self.rng = seed | 1;
+        self.new_challenge();
+        self
+    }
+
+    /// Initial position of the physical DMA switch. Being on is not enough
+    /// to DMA: an off->on edge must follow the latest /RST (set_dma_switch).
+    pub fn with_dma_switch(mut self, on: bool) -> Self {
+        self.dma_switch = on;
+        self
+    }
+
+    /// Throw the physical switch (host/UI only). An off->on edge after /RST
+    /// and before the first proposal arms DMA; off disarms at once.
+    fn set_switch(&mut self, on: bool) {
+        if on && !self.dma_switch && self.trust_window_open() {
+            self.dma_armed = true;
+        }
+        if !on {
+            self.dma_armed = false;
+        }
+        self.dma_switch = on;
+    }
+
+    fn dma_live(&self) -> bool {
+        self.dma_switch && self.dma_armed && self.caps & CAP_DMA != 0 && !self.killed
+    }
+
+    fn new_challenge(&mut self) {
+        // xorshift32: unpredictable enough that a constant written by stray
+        // software doesn't grant; secrecy isn't the point (the IIgs reads it).
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 17;
+        self.rng ^= self.rng << 5;
+        self.challenge = self.rng as u8;
+    }
+
+    /// The trust window: open from /RST until the first posted proposal,
+    /// then closed until the next /RST. Every op that *widens* trust — CAPS
+    /// arm/grant, the DMA physical arm edge, DECLARE, KEEP — goes through
+    /// this one predicate, so "what can widen trust, and when" is a single
+    /// rule. Ops that narrow trust (revoke, CLEAR, KILL) are not gated.
+    fn trust_window_open(&self) -> bool {
+        self.grants_open && self.outstanding.is_empty() && !self.killed
+    }
+
+    /// Card-side gate on a proposal: why the card refuses it, if it does —
+    /// the mandatory deny set, then the capability its kind needs.
+    fn refusal(&self, a: &Action) -> Option<u8> {
+        if mandatory_denied(a) { return Some(refusal::DENY_SET); }
+        if self.hits_protected(a) { return Some(refusal::PROTECTED); }
+        let cap = match a {
+            Action::KeyInject(_) | Action::MouseTo { .. } => CAP_INPUT,
+            Action::ToolboxCall { .. } => CAP_TOOLBOX,
+            Action::WriteMem { addr, data } => {
+                if is_display_mem(*addr, data.len()) || self.is_declared(*addr, data.len()) { 0 } else { CAP_MEMORY }
+            }
+            _ => 0,
+        };
+        (self.caps & cap != cap).then_some(refusal::NO_CAPABILITY)
+    }
+
+    /// A driver-declared data buffer (handed over at grant time) the agent
+    /// may write without CAP_MEMORY. Bank-0 offsets, same bank aliasing as
+    /// `protected`.
+    fn is_declared(&self, addr: u32, len: usize) -> bool {
+        if !matches!(addr >> 16, 0x00 | 0x01 | 0xE0 | 0xE1) { return false; }
+        let (lo, end) = ((addr & 0xFFFF) as usize, (addr & 0xFFFF) as usize + len);
+        self.writable.iter().any(|&(p, q)| lo >= p as usize && end <= q as usize + 1)
+    }
+
+    fn hits_protected(&self, a: &Action) -> bool {
+        let (addr, len) = match a {
+            Action::ReadMem { addr, len } => (*addr, *len as usize),
+            Action::WriteMem { addr, data } => (*addr, data.len()),
+            _ => return false,
+        };
+        if !matches!(addr >> 16, 0x00 | 0x01 | 0xE0 | 0xE1) { return false; }
+        let (lo, end) = ((addr & 0xFFFF) as usize, (addr & 0xFFFF) as usize + len);
+        self.protected.iter().any(|&(p, q)| lo <= q as usize && end > p as usize)
+    }
+
+    /// Grants only happen with the agent paused: while any proposal is
+    /// outstanding, CAPS writes can revoke but never arm or grant.
+    fn write_caps(&mut self, v: u8) {
+        // A closed trust window still allows revoke (any non-arm value).
+        if !self.trust_window_open() {
+            if v == self.challenge ^ 0xFF {
+                self.audit.push(AuditEntry::GrantRefused);
+            } else {
+                self.caps = 0;
+                self.dma_queue.clear();
+            }
+            self.caps_armed = false;
+            return;
+        }
+        if self.caps_armed {
+            self.caps_armed = false;
+            self.caps = v & CAP_ALL;
+        } else if v == self.challenge ^ 0xFF {
+            self.caps_armed = true;
+        } else {
+            self.caps = 0;
+            self.dma_queue.clear();
+        }
+    }
+
+    /// Firmware side of a DMA request: refuse and audit unless both keys
+    /// are present. (The switch is sensed here and, independently, gates
+    /// the bus drivers in `dma()`.)
+    fn request_dma(&mut self, addr: u16, data: Vec<u8>) {
+        let len = data.len() as u16;
+        let why = if !self.dma_switch || !self.dma_armed {
+            Some(DmaRefusal::Switch)
+        } else if self.caps & CAP_DMA == 0 {
+            Some(DmaRefusal::Grant)
+        } else {
+            None
+        };
+        let why = if hits_c_space(addr, data.len()) { Some(DmaRefusal::Policy) } else { why };
+        if let Some(why) = why {
+            return self.audit.push(AuditEntry::DmaRefused { addr, len, why });
+        }
+        self.audit.push(AuditEntry::Dma { addr, len });
+        for (i, d) in data.into_iter().enumerate() {
+            self.dma_queue.push_back(crate::slot::DmaRequest { addr: addr.wrapping_add(i as u16), data: d });
+        }
+    }
+
+    /// A read-only handle on the audit log.
+    pub fn audit(&self) -> AuditLog {
+        self.audit.clone()
+    }
+
+    fn status(&self) -> u8 {
+        let mut s = 0;
+        if self.cause != 0 { s |= status::PENDING; }
+        if self.cause & cause::RESPONSE != 0 { s |= status::RESPONSE; }
+        if self.cause & cause::PROPOSAL != 0 { s |= status::PROPOSAL; }
+        if self.cause & cause::ERROR != 0 { s |= status::ERROR; }
+        if self.link { s |= status::LINK; }
+        if self.busy { s |= status::BUSY; }
+        if self.dma_live() { s |= status::DMA_LIVE; }
+        if self.killed { s |= status::KILLED; }
+        s
+    }
+
+    fn error(&mut self, code: u8) {
+        self.outbox.push_back(Frame { op: op::ERROR, flags: 0, payload: vec![code], action: None });
+    }
+
+    fn kill(&mut self) {
+        if self.killed { return; }
+        self.killed = true;
+        self.cause = 0;
+        self.busy = false;
+        self.outbox.clear();
+        self.outstanding.clear();
+        self.pending.clear();
+        self.caps = 0;
+        self.dma_queue.clear();
+        self.history.quarantined = true; // kept for forensics, out of prompts
+        self.backend.submit(Request::Cancel);
+        self.audit.push(AuditEntry::Killed);
+    }
+
+    /// DOORBELL: decode the request frame in page 0 and act on it.
+    fn doorbell(&mut self, rang: u8) {
+        if self.killed { return; }
+        let h = &self.mailbox[..HEADER];
+        let (frame_op, flags, len) = (h[2], h[3], u16::from_le_bytes([h[4], h[5]]) as usize);
+        let crc = u16::from_le_bytes([h[6], h[7]]);
+        if flags >> 4 != HEADER_VERSION { return self.error(error::BAD_VERSION); }
+        if frame_op != rang { return self.error(error::OP_MISMATCH); }
+        if len > MAX_PAYLOAD { return self.error(error::TOO_LONG); }
+        let payload = self.mailbox[HEADER..HEADER + len].to_vec();
+        if crc16(&payload) != crc { return self.error(error::CRC); }
+        match rang {
+            op::PROMPT => { self.goal = payload.clone(); self.backend.submit(Request::Prompt(payload)) }
+            op::GENERATE => {
+                self.busy = true;
+                let ctx = self.history.prompt_context(self.history_n);
+                self.backend.submit(Request::History(ctx));
+                self.backend.submit(Request::Generate);
+            }
+            op::AGENT => {
+                self.busy = true;
+                let ctx = self.history.prompt_context(self.history_n);
+                self.backend.submit(Request::History(ctx));
+                self.backend.submit(Request::Agent);
+            }
+            op::CANCEL => { self.busy = false; self.backend.submit(Request::Cancel) }
+            op::RESULT if payload.len() >= 4 => {
+                let seq = u16::from_le_bytes([payload[0], payload[1]]);
+                let Some(i) = self.outstanding.iter().position(|&s| s == seq) else {
+                    return self.error(error::NO_SUCH_PROPOSAL);
+                };
+                self.outstanding.remove(i);
+                let (verdict, value) = (payload[2], payload[3]);
+                if let Some(j) = self.pending.iter().position(|(s, _)| *s == seq) {
+                    let (_, mut step) = self.pending.remove(j);
+                    step.verdict = verdict;
+                    step.value = value;
+                    self.history.append(step);
+                }
+                self.audit.push(AuditEntry::Verdict { seq, verdict: verdict.into(), value });
+                self.backend.submit(Request::Result { seq, verdict, value, data: payload[4..].to_vec() });
+            }
+            op::AUDIT_READ if !self.outstanding.is_empty() => self.error(error::AGENT_BUSY),
+            op::AUDIT_READ => {
+                let payload = self.audit_records();
+                self.outbox.push_back(Frame { op: op::AUDIT, flags: LAST, payload, action: None });
+            }
+            op::HISTORY_READ if !self.outstanding.is_empty() => self.error(error::AGENT_BUSY),
+            op::HISTORY_READ => {
+                // Copy the store into a frame; it is never mapped into $C800,
+                // so a later bus write to the page can't reach it.
+                let payload = self.history.records();
+                self.outbox.push_back(Frame { op: op::HISTORY, flags: LAST, payload, action: None });
+            }
+            op::CLEAR if !self.outstanding.is_empty() => self.error(error::AGENT_BUSY),
+            op::CLEAR => self.history.clear(),
+            op::KEEP if !self.trust_window_open() => {
+                self.audit.push(AuditEntry::KeepRefused);
+                self.error(error::LATCHED);
+            }
+            op::KEEP => self.history.quarantined = false,
+            op::DECLARE if !self.trust_window_open() => {
+                self.audit.push(AuditEntry::DeclareRefused);
+                self.error(error::LATCHED);
+            }
+            op::DECLARE => {
+                // Records: [kind(0=protect,1=writable), lo u16 LE, hi u16 LE].
+                for r in payload.chunks(5).filter(|r| r.len() == 5) {
+                    let (lo, hi) = (u16::from_le_bytes([r[1], r[2]]), u16::from_le_bytes([r[3], r[4]]));
+                    self.declare_region(r[0] == 0, lo, hi);
+                }
+            }
+            _ => self.error(error::UNKNOWN_OP),
+        }
+    }
+
+    /// AUDIT payload: the newest entries that fit, oldest first, 4 bytes
+    /// each: [kind, seq lo, seq hi, detail]. Kind 1 proposed (detail =
+    /// action kind), 2 verdict (detail = verdict byte).
+    fn audit_records(&self) -> Vec<u8> {
+        let entries = self.audit.entries();
+        let keep = entries.len().min(MAX_PAYLOAD / 4);
+        entries[entries.len() - keep..].iter().flat_map(|e| {
+            let (kind, seq, detail) = match e {
+                AuditEntry::Proposed { seq, action } => (1, *seq, action.encode()[0]),
+                AuditEntry::Verdict { seq, verdict, .. } => (2, *seq, match verdict {
+                    Verdict::Executed => 0, Verdict::Denied => 1, Verdict::Declined => 2, Verdict::Other(x) => *x,
+                }),
+                AuditEntry::Killed => (3, 0, 0),
+                AuditEntry::Refused { action } => (6, 0, action.encode()[0]),
+                AuditEntry::GrantRefused => (7, 0, 0),
+                AuditEntry::DeclareRefused => (8, 0, 0),
+                AuditEntry::KeepRefused => (9, 0, 0),
+                AuditEntry::Dma { addr, .. } => (4, *addr, 0),
+                AuditEntry::DmaRefused { addr, why, .. } => (5, *addr, *why as u8),
+            };
+            [kind, seq as u8, (seq >> 8) as u8, detail]
+        }).collect()
+    }
+
+    /// Move backend events into the outbox, and the next frame into page 1
+    /// once the driver has taken the last one.
+    fn pump(&mut self) {
+        if self.killed {
+            while self.backend.poll().is_some() {} // refused, not queued
+            return;
+        }
+        while let Some(ev) = self.backend.poll() {
+            let f = match ev {
+                Event::Tokens { text, last } => {
+                    if last { self.busy = false; }
+                    Frame { op: op::TOKENS, flags: if last { LAST } else { 0 }, payload: text, action: None }
+                }
+                Event::Reasoning(r) => { self.pending_reasoning = r; continue }
+                Event::Propose(a) => {
+                    if let Some(why) = self.refusal(&a) {
+                        self.audit.push(AuditEntry::Refused { action: a });
+                        // Tell the backend, so it learns of the refusal instead
+                        // of waiting out its timeout. Verdict 1 = denied.
+                        self.backend.submit(Request::Result { seq: 0, verdict: 1, value: why, data: vec![] });
+                        continue;
+                    }
+                    Frame { op: op::PROPOSE, flags: 0, payload: a.encode(), action: Some(a) }
+                }
+                Event::Error(msg) => {
+                    let payload = [&[error::BACKEND][..], &msg].concat();
+                    Frame { op: op::ERROR, flags: 0, payload, action: None }
+                }
+                Event::Dma { addr, data } => { self.request_dma(addr, data); continue }
+            };
+            self.outbox.push_back(f);
+        }
+        let page1_busy = self.cause & (cause::RESPONSE | cause::PROPOSAL | cause::ERROR) != 0;
+        if page1_busy { return; }
+        let Some(mut f) = self.outbox.pop_front() else { return };
+        f.payload.truncate(MAX_PAYLOAD);
+        self.seq = self.seq.wrapping_add(1);
+        let p = &mut self.mailbox[PAGE..2 * PAGE];
+        p[0..2].copy_from_slice(&self.seq.to_le_bytes());
+        p[2] = f.op;
+        p[3] = HEADER_VERSION << 4 | f.flags & 0x0F;
+        p[4..6].copy_from_slice(&(f.payload.len() as u16).to_le_bytes());
+        p[6..8].copy_from_slice(&crc16(&f.payload).to_le_bytes());
+        p[HEADER..HEADER + f.payload.len()].copy_from_slice(&f.payload);
+        if let Some(action) = f.action {
+            self.grants_open = false;
+            self.outstanding.push(self.seq);
+            self.pending.push((self.seq, Step {
+                goal: self.goal.clone(),
+                reasoning: std::mem::take(&mut self.pending_reasoning),
+                action: action.encode(),
+                frame_hash: self.last_frame_hash,
+                ..Default::default()
+            }));
+            self.audit.push(AuditEntry::Proposed { seq: self.seq, action });
+        }
+        self.cause |= match f.op {
+            op::PROPOSE => cause::PROPOSAL,
+            op::ERROR => cause::ERROR,
+            _ => cause::RESPONSE,
+        };
+    }
+
+    fn soft_reset(&mut self) {
+        self.caps = 0;
+        self.caps_armed = false;
+        self.dma_queue.clear();
+        self.outbox.clear();
+        self.outstanding.clear();
+        self.busy = false;
+        self.control = 0;
+        self.page = 0;
+        self.doorbell = 0;
+        // The host link comes up with the card: that's an event a driver
+        // will want to hear about, so it is pending from the start.
+        self.cause = if self.link && !self.killed { cause::LINK } else { 0 };
+    }
+}
+
+impl SlotCard for Pythia {
+    fn devsel(&mut self, r: u8, write: Option<u8>, _now: u64) -> u8 {
+        match (r, write) {
+            (reg::STATUS, None) => self.status(),
+            (reg::CONTROL, None) => self.control,
+            (reg::CONTROL, Some(v)) => {
+                if v & control::SOFT_RESET != 0 {
+                    // IRQ stays disabled: enable it with a separate write.
+                    self.soft_reset();
+                    return 0;
+                }
+                if v & control::ACK != 0 { self.cause = 0; }
+                self.control = v & control::IRQ_ENABLE;
+                0
+            }
+            (reg::DOORBELL, None) => self.doorbell,
+            (reg::DOORBELL, Some(v)) => { self.doorbell = v; self.doorbell(v); 0 }
+            (reg::PAGE, None) => self.page,
+            (reg::PAGE, Some(v)) => { self.page = v & 7; 0 }
+            (reg::CAUSE, None) => self.cause,
+            (reg::CAUSE, Some(v)) => { self.cause &= !v; 0 }
+            (reg::SEQ, None) => self.seq as u8,
+            (reg::KILL, Some(KILL_KEY)) => { self.kill(); 0 }
+            (reg::CHALLENGE, None) => self.challenge,
+            (reg::CAPS, None) => self.caps,
+            (reg::CAPS, Some(v)) => { if !self.killed { self.write_caps(v) } 0 }
+            (reg::ID, None) => b'P',
+            (reg::VERSION, None) => VERSION,
+            _ => 0,
+        }
+    }
+
+    fn iosel(&mut self, off: u8, _write: Option<u8>, _now: u64) -> u8 {
+        self.rom[off as usize]
+    }
+
+    fn iostrobe(&mut self, off: u16, write: Option<u8>, _now: u64) -> u8 {
+        if off >= 0x7FF { return 0; } // $CFFF: the release strobe, not mailbox
+        let i = self.page as usize * PAGE + off as usize;
+        if let Some(v) = write { self.mailbox[i] = v; }
+        self.mailbox[i]
+    }
+
+    fn tick(&mut self, _now: u64) {
+        self.pump();
+    }
+
+    fn debug_state(&self) -> String {
+        format!("seq={} outstanding={:?} pending={} outbox={} cause={:02X} busy={} killed={} caps={:02X}",
+            self.seq, self.outstanding, self.pending.len(), self.outbox.len(), self.cause, self.busy, self.killed, self.caps)
+    }
+
+    fn wants_frame(&self) -> bool {
+        !self.killed && self.backend.wants_frame()
+    }
+
+    fn video_frame(&mut self, px: &[u32], w: usize, h: usize) {
+        if self.killed { return; }
+        // FNV-1a over the pixels: a cheap reference for the history record.
+        let mut hash = 0x811C_9DC5u32;
+        for p in px {
+            hash = (hash ^ (p ^ p >> 8 ^ p >> 16)).wrapping_mul(0x0100_0193);
+        }
+        self.last_frame_hash = hash;
+        self.backend.frame(px, w, h);
+    }
+
+    fn irq(&self) -> bool {
+        !self.killed && self.control & control::IRQ_ENABLE != 0 && self.cause != 0
+    }
+
+    fn dma(&mut self) -> Option<crate::slot::DmaRequest> {
+        // The switch is in series with the drivers: nothing gets past it.
+        if !self.dma_live() { return None; }
+        self.dma_queue.pop_front()
+    }
+
+    fn reset(&mut self) {
+        self.killed = false;
+        self.caps = 0;
+        self.caps_armed = false;
+        self.dma_queue.clear();
+        self.dma_armed = false;   // physical arm doesn't survive /RST
+        self.grants_open = true;  // only /RST reopens the grant window
+        self.new_challenge();
+        self.soft_reset();
+    }
+
+    fn set_dma_switch(&mut self, on: bool) {
+        self.set_switch(on);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cpu::Bus;
+    use crate::system::System;
+    use backend::{Echo, Event};
+
+    fn sys() -> System {
+        let mut s = System::new(vec![0xEE; 0x2_0000], 2);
+        s.reset();
+        s.insert_card(4, Box::new(Pythia::new(4)));
+        s.write(0x00_C02D, 0x10);
+        s
+    }
+
+    #[test]
+    fn slot_rom_identifies_and_is_not_bootable() {
+        let mut s = sys();
+        let rom: Vec<u8> = (0..0x100).map(|i| s.read(0x00_C400 + i)).collect();
+        let block_device = rom[1] == 0x20 && rom[3] == 0x00 && rom[5] == 0x03;
+        assert!(!block_device, "ProDOS boot signature");
+        assert_eq!(&rom[0x20..0x26], b"PYTHIA");
+        assert_eq!(rom[0x27], VERSION);
+    }
+
+    #[test]
+    fn slot_rom_bytes_the_firmware_reads_are_pinned() {
+        // Ground: both ROMs read $Cn00/01/05/FB at startup; ROM 01 also
+        // $Cn0B/0C (Pascal 1.1 ID). Each value here is deliberate.
+        let rom = slot_rom(4);
+        assert_eq!(rom[0x00], 0x38, "SEC: PR#n/IN#n return at once");
+        assert_eq!(rom[0x01], 0x60, "RTS; not $20 (ProDOS block device)");
+        assert_eq!(rom[0x05], 0x00, "not $03 (block device) nor $38 (Pascal 1.1)");
+        assert_eq!(rom[0x07], 0x00, "not $3C/$18 (Disk II, Pascal)");
+        assert_eq!(rom[0x0B], 0x00, "not $01: never claim Pascal generic firmware");
+        assert_eq!(rom[0x0C], 0x00, "no Pascal device class");
+        assert_eq!(rom[0xFB], 0x00, "not $D6 (mouse) or a SmartPort ID");
+    }
+
+    #[test]
+    fn id_registers_are_stateless() {
+        // A stray read (debugger, slot scan) must not desync identification.
+        let mut s = sys();
+        for _ in 0..3 {
+            assert_eq!(s.read(0x00_C0CF), b'P');
+            assert_eq!(s.read(0x00_C0CE), VERSION);
+        }
+    }
+
+    #[test]
+    fn irq_enable_is_zero_after_reset_even_with_an_event_pending() {
+        let mut s = sys();
+        assert_eq!(s.read(0x00_C0C0) & status::PENDING, status::PENDING, "link-up event");
+        assert_eq!(s.read(0x00_C0C1) & control::IRQ_ENABLE, 0);
+        assert!(!s.irq_line(), "card must not pull /IRQ before a driver enables it");
+        s.write(0x00_C0C1, control::IRQ_ENABLE);
+        assert!(s.irq_line());
+        s.write(0x00_C0C4, cause::LINK);
+        assert!(!s.irq_line(), "write-1-to-clear");
+        s.write(0x00_C0C1, control::IRQ_ENABLE | control::SOFT_RESET);
+        s.reset();
+        assert!(!s.irq_line(), "/RST clears the enable");
+    }
+
+    #[test]
+    fn page_register_maps_mailbox_into_c800() {
+        let mut s = sys();
+        s.read(0x00_C400);
+        s.write(0x00_C0C3, 2);
+        s.write(0x00_C800, 0xAB);
+        s.write(0x00_C0C3, 0);
+        assert_eq!(s.read(0x00_C800), 0x00);
+        s.write(0x00_C0C3, 2);
+        assert_eq!(s.read(0x00_C800), 0xAB);
+    }
+
+    /// Write a request frame into page 0 from Rust and ring the doorbell.
+    fn request(s: &mut System, op: u8, payload: &[u8], crc: u16) {
+        s.read(0x00_C400);
+        s.write(0x00_C0C3, 0);
+        let mut f = vec![1, 0, op, HEADER_VERSION << 4, payload.len() as u8, (payload.len() >> 8) as u8];
+        f.extend(crc.to_le_bytes());
+        f.extend(payload);
+        for (i, b) in f.iter().enumerate() { s.write(0x00_C800 + i as u32, *b); }
+        s.write(0x00_C0C2, op);
+    }
+
+    fn page1(s: &mut System) -> Vec<u8> {
+        s.read(0x00_C400);
+        s.write(0x00_C0C3, 1);
+        (0..HEADER as u32 + 4).map(|i| s.read(0x00_C800 + i)).collect()
+    }
+
+    #[test]
+    fn request_header_version_is_checked() {
+        let mut s = sys();
+        s.write(0x00_C0C4, 0xFF);
+        s.read(0x00_C400);
+        s.write(0x00_C0C3, 0);
+        // flags byte with version nibble 0 (not HEADER_VERSION).
+        let payload = b"HI";
+        let mut f = vec![1, 0, op::PROMPT, 0x00, payload.len() as u8, 0];
+        f.extend(crc16(payload).to_le_bytes());
+        f.extend(payload);
+        for (i, b) in f.iter().enumerate() { s.write(0x00_C800 + i as u32, *b); }
+        s.write(0x00_C0C2, op::PROMPT);
+        s.slots[4].as_mut().unwrap().tick(0);
+        let r = page1(&mut s);
+        assert_eq!((r[2], r[HEADER]), (op::ERROR, error::BAD_VERSION));
+        // A card frame carries the current header version in the flags nibble.
+        assert_eq!(r[3] >> 4, HEADER_VERSION);
+    }
+
+    #[test]
+    fn crc16_is_ccitt_false() {
+        assert_eq!(crc16(b"123456789"), 0x29B1);
+        assert_eq!(crc16(b""), 0xFFFF);
+    }
+
+    #[test]
+    fn bad_crc_and_op_mismatch_post_error_frames() {
+        let mut s = sys();
+        s.write(0x00_C0C4, 0xFF);
+        request(&mut s, op::PROMPT, b"HI", crc16(b"HI") ^ 1);
+        s.slots[4].as_mut().unwrap().tick(0);
+        assert_eq!(s.read(0x00_C0C4), cause::ERROR);
+        assert_eq!(s.read(0x00_C0C0) & status::ERROR, status::ERROR);
+        let f = page1(&mut s);
+        assert_eq!((f[2], f[4], f[HEADER]), (op::ERROR, 1, error::CRC));
+        s.write(0x00_C0C4, cause::ERROR);
+        request(&mut s, op::PROMPT, b"HI", crc16(b"HI"));
+        s.write(0x00_C0C2, op::GENERATE);
+        s.slots[4].as_mut().unwrap().tick(0);
+        let f = page1(&mut s);
+        assert_eq!((f[0], f[2], f[HEADER]), (2, op::ERROR, error::OP_MISMATCH), "second frame, seq 2");
+    }
+
+    #[test]
+    fn generate_streams_tokens_into_page1_one_frame_per_ack() {
+        let mut s = sys();
+        s.write(0x00_C0C4, 0xFF);
+        request(&mut s, op::PROMPT, b"A B", crc16(b"A B"));
+        request(&mut s, op::GENERATE, b"", 0xFFFF);
+        assert_eq!(s.read(0x00_C0C0) & status::BUSY, status::BUSY);
+        s.slots[4].as_mut().unwrap().tick(0);
+        let f = page1(&mut s);
+        assert_eq!((f[2], f[3], f[4], f[HEADER], f[HEADER + 1]), (op::TOKENS, HEADER_VERSION << 4, 2, b'A', b' '));
+        s.slots[4].as_mut().unwrap().tick(0);
+        assert_eq!(page1(&mut s)[HEADER], b'A', "next frame waits for the ack");
+        s.write(0x00_C0C4, cause::RESPONSE);
+        s.slots[4].as_mut().unwrap().tick(0);
+        let f = page1(&mut s);
+        assert_eq!((f[3], f[HEADER], s.read(0x00_C0C6)), (HEADER_VERSION << 4 | LAST, b'B', 2));
+        assert_eq!(s.read(0x00_C0C0) & status::BUSY, 0);
+    }
+
+    /// Records what the card tells the backend, behind a shared handle.
+    struct Recorder {
+        out: std::collections::VecDeque<Event>,
+        seen: std::sync::Arc<std::sync::Mutex<Vec<Request>>>,
+    }
+    impl Backend for Recorder {
+        fn submit(&mut self, r: Request) { self.seen.lock().unwrap().push(r); }
+        fn poll(&mut self) -> Option<Event> { self.out.pop_front() }
+    }
+
+    #[test]
+    fn a_refused_proposal_still_gets_a_denied_verdict_with_its_reason() {
+        // The backend waits for a verdict on every proposal; a silent refusal
+        // used to hang the agent for its whole timeout.
+        let mut s = System::new(vec![0xEE; 0x2_0000], 2);
+        s.reset();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let rec = Recorder { out: [Event::Propose(Action::KeyInject(b'A'))].into(), seen: seen.clone() };
+        s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(rec))));
+        s.slots[4].as_mut().unwrap().tick(0); // no CAP_INPUT granted
+        let got = seen.lock().unwrap().clone();
+        assert!(got.iter().any(|r| matches!(r, Request::Result { verdict: 1, value: refusal::NO_CAPABILITY, .. })), "{got:?}");
+    }
+
+    #[test]
+    fn a_read_mem_result_carries_the_bytes_back_to_the_backend() {
+        let mut s = System::new(vec![0xEE; 0x2_0000], 2);
+        s.reset();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let rec = Recorder { out: [Event::Propose(Action::ReadMem { addr: 0x67, len: 4 })].into(), seen: seen.clone() };
+        s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(rec))));
+        s.write(0x00_C02D, 0x10);
+        s.slots[4].as_mut().unwrap().tick(0);
+        assert_eq!(page1(&mut s)[2], op::PROPOSE);
+        s.write(0x00_C0C4, cause::PROPOSAL);
+        let r = [1, 0, 0, 0, 0x01, 0x08, 0x20, 0x08];
+        request(&mut s, op::RESULT, &r, crc16(&r));
+        let got = seen.lock().unwrap().clone();
+        assert!(got.iter().any(|r| matches!(r, Request::Result { verdict: 0, data, .. } if data == &[0x01, 0x08, 0x20, 0x08])), "{got:?}");
+    }
+
+    #[test]
+    fn audit_read_returns_proposals_and_verdicts() {
+        let mut s = System::new(vec![0xEE; 0x2_0000], 2);
+        s.reset();
+        let echo = Echo::scripted([Event::Propose(Action::SoftSwitch { addr: 0xC051, write: None })]);
+        s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(echo))));
+        s.write(0x00_C02D, 0x10);
+        s.write(0x00_C0C4, 0xFF);
+        s.slots[4].as_mut().unwrap().tick(0);
+        assert_eq!(s.read(0x00_C0C0) & status::PROPOSAL, status::PROPOSAL);
+        let f = page1(&mut s);
+        assert_eq!((f[0], f[2], f[HEADER], f[HEADER + 1]), (1, op::PROPOSE, 3, 0x51));
+        request(&mut s, op::RESULT, &[1, 0, 1, 0], crc16(&[1, 0, 1, 0]));
+        s.write(0x00_C0C4, cause::PROPOSAL);
+        request(&mut s, op::RESULT, &[1, 0, 0, 0], crc16(&[1, 0, 0, 0]));
+        s.slots[4].as_mut().unwrap().tick(0);
+        assert_eq!(page1(&mut s)[HEADER], error::NO_SUCH_PROPOSAL, "answered twice");
+        s.write(0x00_C0C4, cause::ERROR);
+        request(&mut s, op::AUDIT_READ, &[], 0xFFFF);
+        s.slots[4].as_mut().unwrap().tick(0);
+        let f = page1(&mut s);
+        assert_eq!(f[2], op::AUDIT);
+        // [kind, seq lo, seq hi, detail]: 1 proposed (detail = action kind), 2 verdict.
+        assert_eq!(&f[4..6], &[8, 0]);
+        assert_eq!(&f[HEADER..HEADER + 4], &[1, 1, 0, 3]);
+    }
+
+    #[test]
+    fn action_vocabulary_encodes_mouse_to_and_has_no_screen_capture() {
+        // docs/inquiry/ai-card.md §4: perception is the video output, so the
+        // closed set has MOUSE_TO (display pixels) and no SCREEN_CAPTURE.
+        let a = Action::MouseTo { x: 0x0123, y: 0x0045, button: true };
+        assert_eq!(a.encode(), vec![6, 0x23, 0x01, 0x45, 0x00, 1]);
+    }
+
+    fn grant(s: &mut System) -> u8 {
+        let c = s.read(0x00_C0C7);
+        s.write(0x00_C0C8, c ^ 0xFF);
+        s.write(0x00_C0C8, CAP_DMA);
+        s.read(0x00_C0C8)
+    }
+
+    /// The host-only DMA switch, through the SlotCard trait (never a bus
+    /// path). Arms DMA only on an off->on edge after /RST, before the first
+    /// proposal.
+    fn arm_switch(s: &mut System) {
+        s.slots[4].as_mut().unwrap().set_dma_switch(false);
+        s.slots[4].as_mut().unwrap().set_dma_switch(true);
+    }
+
+    #[test]
+    fn declare_regions_enforced_at_every_alias_protect_wins() {
+        let mut p = Pythia::new(4);
+        p.declare_region(true, 0x0300, 0x030F);   // protect driver code
+        p.declare_region(false, 0x8000, 0x80FF);  // writable data buffer
+        p.declare_region(false, 0x0300, 0x030F);  // overlapping writable: protect wins
+        let w = |a: u32| Action::WriteMem { addr: a, data: vec![0] };
+        for bank in [0x00u32, 0x01, 0xE0, 0xE1] {
+            assert!(!p.refusal(&w(bank << 16 | 0x0300)).is_none(), "protected at bank {bank:02X}");
+        }
+        // Declared writable: no CAP_MEMORY needed.
+        assert!(p.refusal(&w(0x00_8000)).is_none());
+        assert!(p.refusal(&w(0x01_80FF)).is_none());
+        // Outside both still needs CAP_MEMORY.
+        assert!(!p.refusal(&w(0x00_4000)).is_none());
+    }
+
+    #[test]
+    fn declare_doorbell_gated_by_the_grant_latch() {
+        let mut s = System::new(vec![0xEE; 0x2_0000], 2);
+        s.reset();
+        let echo = Echo::scripted([
+            Event::Propose(Action::SoftSwitch { addr: 0xC051, write: None }),
+            Event::Propose(Action::WriteMem { addr: 0x00_0300, data: vec![0x60] }),
+        ]);
+        let card = Pythia::with_backend(4, Box::new(echo));
+        let audit = card.audit();
+        s.insert_card(4, Box::new(card));
+        s.write(0x00_C02D, 0x10);
+        s.write(0x00_C0C4, 0xFF);
+        // DECLARE $0300-$030F protected, before any proposal: accepted.
+        let dec = [0u8, 0x00, 0x03, 0x0F, 0x03];
+        request(&mut s, op::DECLARE, &dec, crc16(&dec));
+        s.slots[4].as_mut().unwrap().tick(0); // posts the SoftSwitch proposal (latches)
+        s.write(0x00_C0C4, cause::PROPOSAL);
+        request(&mut s, op::RESULT, &[1, 0, 0, 0], crc16(&[1, 0, 0, 0]));
+        s.slots[4].as_mut().unwrap().tick(0); // the WriteMem $0300 proposal
+        assert!(audit.entries().contains(
+            &AuditEntry::Refused { action: Action::WriteMem { addr: 0x00_0300, data: vec![0x60] } }),
+            "before-latch DECLARE was enforced");
+        // DECLARE after the latch: refused and audited, regions unchanged.
+        let dec2 = [1u8, 0x00, 0x90, 0xFF, 0x90];
+        request(&mut s, op::DECLARE, &dec2, crc16(&dec2));
+        s.slots[4].as_mut().unwrap().tick(0);
+        let f = page1(&mut s);
+        assert_eq!((f[2], f[HEADER]), (op::ERROR, error::LATCHED));
+        assert!(audit.entries().contains(&AuditEntry::DeclareRefused));
+    }
+
+    #[test]
+    fn write_mem_confined_to_display_memory_until_cap_memory() {
+        let mut p = Pythia::new(4);
+        let w = |a: u32, n: usize| Action::WriteMem { addr: a, data: vec![0; n] };
+        // Display memory in E0/E1: text/lores $0400-$0BFF, hires/SHR $2000-$9FFF.
+        assert!(p.refusal(&w(0xE1_0400, 1)).is_none());
+        assert!(p.refusal(&w(0xE0_07FF, 1)).is_none());
+        assert!(p.refusal(&w(0xE1_2000, 0x200)).is_none());
+        assert!(p.refusal(&w(0xE1_9FFF, 1)).is_none());
+        // Not display memory, and no CAP_MEMORY: refused.
+        assert!(!p.refusal(&w(0x00_0300, 1)).is_none(), "bank-0 RAM (code can live here)");
+        assert!(!p.refusal(&w(0xE1_D000, 1)).is_none(), "language-card RAM");
+        assert!(!p.refusal(&w(0xE1_0C00, 1)).is_none(), "just past the text page");
+        assert!(!p.refusal(&w(0xE1_1FFF_u32, 2)).is_none(), "straddles into hires");
+        assert!(!p.refusal(&w(0xFE_0000, 1)).is_none(), "ROM");
+        // Reading RAM is not code execution: allowed without a capability.
+        assert!(p.refusal(&Action::ReadMem { addr: 0x00_0300, len: 2 }).is_none());
+        assert!(!p.refusal(&Action::ReadMem { addr: 0x00_C0E8, len: 1 }).is_none(), "I/O read has side effects");
+        // CAP_MEMORY lifts the default to all RAM outside the deny set, but
+        // never ROM.
+        p.caps |= CAP_MEMORY;
+        assert!(p.refusal(&w(0x00_0300, 1)).is_none());
+        assert!(p.refusal(&w(0xE1_D000, 1)).is_none());
+        assert!(!p.refusal(&w(0xFE_0000, 1)).is_none(), "ROM is never writable");
+        assert!(!p.refusal(&w(0x00_C0E9, 1)).is_none(), "I/O never, even with CAP_MEMORY");
+    }
+
+    #[test]
+    fn soft_switch_is_an_enumerated_display_set() {
+        let p = Pythia::new(4);
+        let ss = |a: u16| Action::SoftSwitch { addr: a, write: None };
+        let wss = |a: u16| Action::SoftSwitch { addr: a, write: Some(0) };
+        for a in [0xC050u16, 0xC051, 0xC054, 0xC057, 0xC05E, 0xC05F, 0xC00C, 0xC00F, 0xC021, 0xC022] {
+            assert!(p.refusal(&ss(a)).is_none(), "${a:04X} is a display switch");
+            assert!(p.refusal(&wss(a)).is_none(), "${a:04X} write");
+        }
+        for a in [0xC026u16, 0xC031, 0xC033, 0xC034, 0xC041, 0xC047, 0xC029, 0xC05A, 0xC000, 0xC010, 0xC08B] {
+            assert!(!p.refusal(&ss(a)).is_none(), "${a:04X} must not be a SOFT_SWITCH");
+        }
+    }
+
+    /// Drive one agent step from Rust: reasoning + proposal in, RESULT out.
+    /// Returns the proposal seq.
+    fn one_step(s: &mut System, reasoning: &[u8], action: Action, verdict: u8) {
+        s.write(0x00_C0C4, 0xFF);
+        s.slots[4].as_mut().unwrap().tick(0);
+        s.write(0x00_C0C4, cause::PROPOSAL);
+        let seq = s.read(0x00_C0C6);
+        request(s, op::RESULT, &[seq, 0, verdict, 0], crc16(&[seq, 0, verdict, 0]));
+        let _ = (reasoning, action);
+    }
+
+    /// A backend that records the history context the card hands it, so a
+    /// test can see what would seed the next prompt.
+    struct CtxSpy { out: std::collections::VecDeque<Event>, ctx: std::sync::Arc<std::sync::Mutex<Vec<u8>>> }
+    impl Backend for CtxSpy {
+        fn submit(&mut self, req: Request) {
+            if let Request::History(c) = req { *self.ctx.lock().unwrap() = c; }
+        }
+        fn poll(&mut self) -> Option<Event> { self.out.pop_front() }
+    }
+
+    fn history_card(events: Vec<Event>) -> (System, std::sync::Arc<std::sync::Mutex<Vec<u8>>>) {
+        let ctx = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let spy = CtxSpy { out: events.into(), ctx: ctx.clone() };
+        let mut s = System::new(vec![0xEE; 0x2_0000], 2);
+        s.reset();
+        s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(spy))));
+        s.write(0x00_C02D, 0x10);
+        (s, ctx)
+    }
+
+    /// The context the card would seed the next prompt with (empty while
+    /// quarantined): ring GENERATE and read what the backend received.
+    fn prompt_ctx(s: &mut System, ctx: &std::sync::Mutex<Vec<u8>>) -> Vec<u8> {
+        request(s, op::GENERATE, &[], 0xFFFF);
+        ctx.lock().unwrap().clone()
+    }
+
+    fn read_history(s: &mut System) -> Vec<u8> {
+        s.write(0x00_C0C4, 0xFF);
+        request(s, op::HISTORY_READ, &[], 0xFFFF);
+        s.slots[4].as_mut().unwrap().tick(0);
+        s.read(0x00_C400);
+        s.write(0x00_C0C3, 1);
+        assert_eq!(s.read(0x00_C802), op::HISTORY);
+        let len = s.read(0x00_C804) as u32 | (s.read(0x00_C805) as u32) << 8;
+        (0..len).map(|i| s.read(0x00_C800 + HEADER as u32 + i)).collect()
+    }
+
+    #[test]
+    fn history_records_a_step_and_history_read_copies_it_out() {
+        let (mut s, _ctx) = history_card(vec![
+            Event::Reasoning(b"text mode is on".to_vec()),
+            Event::Propose(Action::SoftSwitch { addr: 0xC051, write: None }),
+        ]);
+        one_step(&mut s, b"text mode is on", Action::SoftSwitch { addr: 0xC051, write: None }, 0);
+        let rec = read_history(&mut s);
+        // [kind=3 (SOFT_SWITCH), verdict=0, value=0, hash u32, rlen u16, reasoning]
+        assert_eq!((rec[0], rec[1]), (3, 0));
+        let rlen = u16::from_le_bytes([rec[7], rec[8]]) as usize;
+        assert_eq!(&rec[9..9 + rlen], b"text mode is on");
+        // A bus write into the page HISTORY_READ filled must not touch the store.
+        s.read(0x00_C400);
+        s.write(0x00_C0C3, 1);
+        for i in 0..64 { s.write(0x00_C800 + HEADER as u32 + i, 0xFF); }
+        s.read(0x00_CFFF);
+        s.write(0x00_C0C4, cause::RESPONSE);
+        let again = read_history(&mut s);
+        assert_eq!(again, rec, "the store is copied out, never mapped");
+    }
+
+    #[test]
+    fn kill_quarantines_history_then_keep_or_clear_releases_it() {
+        let (mut s, ctx) = history_card(vec![
+            Event::Reasoning(b"typed I".to_vec()),
+            Event::Propose(Action::SoftSwitch { addr: 0xC051, write: None }),
+        ]);
+        one_step(&mut s, b"typed I", Action::SoftSwitch { addr: 0xC051, write: None }, 0);
+        assert!(!prompt_ctx(&mut s, &ctx).is_empty(), "history feeds the prompt");
+        s.write(0x00_C0C9, KILL_KEY);
+        s.reset(); // /RST clears the kill but history persists, still quarantined
+        s.write(0x00_C02D, 0x10);
+        assert!(prompt_ctx(&mut s, &ctx).is_empty(), "KILL quarantines it across /RST");
+        assert!(!read_history(&mut s).is_empty(), "still readable for forensics");
+        // The driver rings KEEP after a hardware-$C000 confirm.
+        request(&mut s, op::KEEP, &[], crc16(&[]));
+        s.slots[4].as_mut().unwrap().tick(0);
+        assert!(!prompt_ctx(&mut s, &ctx).is_empty(), "KEEP releases it back into the prompt");
+    }
+
+    #[test]
+    fn keep_is_gated_by_the_trust_window() {
+        let mut s = System::new(vec![0xEE; 0x2_0000], 2);
+        s.reset();
+        let echo = Echo::scripted([Event::Propose(Action::SoftSwitch { addr: 0xC051, write: None })]);
+        let card = Pythia::with_backend(4, Box::new(echo));
+        let audit = card.audit();
+        s.insert_card(4, Box::new(card));
+        s.write(0x00_C02D, 0x10);
+        s.write(0x00_C0C4, 0xFF);
+        // Before any proposal the trust window is open: KEEP is honoured.
+        request(&mut s, op::KEEP, &[], crc16(&[]));
+        s.slots[4].as_mut().unwrap().tick(0);
+        assert!(!audit.entries().contains(&AuditEntry::KeepRefused));
+        // The first proposal closes the window.
+        s.slots[4].as_mut().unwrap().tick(0);
+        s.write(0x00_C0C4, cause::PROPOSAL);
+        request(&mut s, op::RESULT, &[1, 0, 0, 0], crc16(&[1, 0, 0, 0]));
+        // KEEP now widens trust after the latch: refused and audited.
+        request(&mut s, op::KEEP, &[], crc16(&[]));
+        s.slots[4].as_mut().unwrap().tick(0);
+        let f = page1(&mut s);
+        assert_eq!((f[2], f[HEADER]), (op::ERROR, error::LATCHED));
+        assert!(audit.entries().contains(&AuditEntry::KeepRefused));
+    }
+
+    #[test]
+    fn caps_grant_latches_closed_at_the_first_proposal() {
+        let mut s = System::new(vec![0xEE; 0x2_0000], 2);
+        s.reset();
+        let echo = Echo::scripted([
+            Event::Propose(Action::SoftSwitch { addr: 0xC051, write: None }),
+            Event::Propose(Action::SoftSwitch { addr: 0xC052, write: None }),
+        ]);
+        let card = Pythia::with_backend(4, Box::new(echo));
+        let audit = card.audit();
+        s.insert_card(4, Box::new(card));
+        s.write(0x00_C02D, 0x10);
+        s.write(0x00_C0C4, 0xFF);
+        // Grant works before any proposal.
+        assert_eq!(grant(&mut s), CAP_DMA);
+        s.write(0x00_C0C8, 0x00); // revoke, still open
+        // First proposal posts and latches grants closed.
+        s.slots[4].as_mut().unwrap().tick(0);
+        s.write(0x00_C0C4, cause::PROPOSAL);
+        // Answer it: grants stay closed even though nothing is outstanding now.
+        request(&mut s, op::RESULT, &[1, 0, 0, 0], crc16(&[1, 0, 0, 0]));
+        // Nothing is outstanding now, so this is the latch, not the mid-action rule.
+        assert_eq!(grant(&mut s), 0, "grant after the first proposal");
+        assert!(audit.entries().contains(&AuditEntry::GrantRefused));
+    }
+
+    #[test]
+    fn dma_needs_a_physical_arm_after_each_reset() {
+        let mut s = System::new(vec![0xEE; 0x2_0000], 2);
+        s.reset();
+        // Constructed with the switch already on: not an arm.
+        s.insert_card(4, Box::new(Pythia::new(4).with_dma_switch(true)));
+        s.write(0x00_C02D, 0x10);
+        assert_eq!(grant(&mut s), CAP_DMA);
+        assert_eq!(s.read(0x00_C0C0) & status::DMA_LIVE, 0, "on across /RST is not armed");
+        // off->on edge after /RST arms it.
+        arm_switch(&mut s);
+        assert_eq!(s.read(0x00_C0C0) & status::DMA_LIVE, status::DMA_LIVE);
+        // A /RST disarms; the switch stays on, but DMA is dead until re-armed.
+        s.reset();
+        s.write(0x00_C02D, 0x10);
+        assert_eq!(grant(&mut s), CAP_DMA);
+        assert_eq!(s.read(0x00_C0C0) & status::DMA_LIVE, 0, "/RST disarmed");
+        arm_switch(&mut s);
+        assert_eq!(s.read(0x00_C0C0) & status::DMA_LIVE, status::DMA_LIVE);
+    }
+
+    #[test]
+    fn no_grant_and_no_audit_read_while_a_proposal_is_outstanding() {
+        let mut s = System::new(vec![0xEE; 0x2_0000], 2);
+        s.reset();
+        let echo = Echo::scripted([Event::Propose(Action::SoftSwitch { addr: 0xC051, write: None })]);
+        s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(echo)).with_dma_switch(true)));
+        s.write(0x00_C02D, 0x10);
+        s.write(0x00_C0C4, 0xFF);
+        s.slots[4].as_mut().unwrap().tick(0);
+        assert_eq!(grant(&mut s), 0, "granted while the agent was mid-action");
+        s.write(0x00_C0C4, cause::PROPOSAL);
+        request(&mut s, op::AUDIT_READ, &[], 0xFFFF);
+        s.slots[4].as_mut().unwrap().tick(0);
+        assert_eq!(page1(&mut s)[HEADER], error::AGENT_BUSY);
+        s.write(0x00_C0C4, cause::ERROR);
+        request(&mut s, op::RESULT, &[1, 0, 0, 0], crc16(&[1, 0, 0, 0]));
+        // The proposal is answered, but the window latched shut at the first
+        // proposal: only /RST reopens it (the grant-latch test covers that).
+        assert_eq!(grant(&mut s), 0, "latched closed since the first proposal");
+    }
+
+    #[test]
+    fn control_soft_reset_revokes_grants_and_leaves_irq_disabled() {
+        let mut s = System::new(vec![0xEE; 0x2_0000], 2);
+        s.reset();
+        s.insert_card(4, Box::new(Pythia::new(4).with_dma_switch(true)));
+        s.write(0x00_C02D, 0x10);
+        assert_eq!(grant(&mut s), CAP_DMA);
+        s.write(0x00_C0C1, control::IRQ_ENABLE | control::SOFT_RESET);
+        assert_eq!(s.read(0x00_C0C8), 0, "grant survived soft reset");
+        assert_eq!(s.read(0x00_C0C1) & control::IRQ_ENABLE, 0);
+        assert!(!s.irq_line());
+    }
+
+    #[test]
+    fn default_challenge_is_unpredictable() {
+        // OS randomness unless a seed is given: two cards, 4 boots each.
+        let seq = || {
+            let mut s = System::new(vec![0xEE; 0x2_0000], 2);
+            s.insert_card(4, Box::new(Pythia::new(4)));
+            s.write(0x00_C02D, 0x10);
+            (0..4).map(|_| { let c = s.read(0x00_C0C7); s.reset(); c }).collect::<Vec<_>>()
+        };
+        assert_ne!(seq(), seq(), "same challenges twice: fixed default seed");
+    }
+
+    #[test]
+    fn challenge_sequence_is_reproducible_from_the_seed() {
+        let seq = |seed| {
+            let mut s = System::new(vec![0xEE; 0x2_0000], 2);
+            s.insert_card(4, Box::new(Pythia::new(4).with_seed(seed)));
+            s.write(0x00_C02D, 0x10);
+            let mut v = vec![];
+            for _ in 0..4 { v.push(s.read(0x00_C0C7)); s.reset(); }
+            v
+        };
+        assert_eq!(seq(7), seq(7));
+        assert_ne!(seq(7), seq(8));
+        let v = seq(7);
+        assert!(v.windows(2).any(|w| w[0] != w[1]), "challenge changes per reset: {v:?}");
+    }
+
+    #[test]
+    fn frames_reach_the_backend_until_killed() {
+        use std::sync::{Arc, Mutex};
+        struct Eye(Arc<Mutex<Vec<(u32, usize, usize)>>>);
+        impl Backend for Eye {
+            fn submit(&mut self, _: Request) {}
+            fn poll(&mut self) -> Option<Event> { None }
+            fn frame(&mut self, px: &[u32], w: usize, h: usize) { self.0.lock().unwrap().push((px[0], w, h)); }
+        }
+        let seen = Arc::new(Mutex::new(vec![]));
+        let mut p = Pythia::with_backend(4, Box::new(Eye(seen.clone())));
+        p.video_frame(&[0xABCDEF, 0], 2, 1);
+        p.devsel(reg::KILL, Some(KILL_KEY), 0);
+        p.video_frame(&[1, 0], 2, 1);
+        assert_eq!(*seen.lock().unwrap(), vec![(0xABCDEF, 2, 1)]);
+    }
+
+    #[test]
+    fn backend_errors_carry_their_message_after_the_code() {
+        let mut s = System::new(vec![0xEE; 0x2_0000], 2);
+        s.reset();
+        let echo = Echo::scripted([Event::Error(b"no JSON action".to_vec())]);
+        s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(echo))));
+        s.write(0x00_C02D, 0x10);
+        s.write(0x00_C0C4, 0xFF);
+        s.slots[4].as_mut().unwrap().tick(0);
+        s.read(0x00_C400);
+        s.write(0x00_C0C3, 1);
+        let f: Vec<u8> = (0..HEADER as u32 + 15).map(|i| s.read(0x00_C800 + i)).collect();
+        assert_eq!((f[2], f[4]), (op::ERROR, 15));
+        assert_eq!(f[HEADER], error::BACKEND);
+        assert_eq!(&f[HEADER + 1..], b"no JSON action");
+    }
+}

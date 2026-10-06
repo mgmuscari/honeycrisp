@@ -1,0 +1,1509 @@
+//! Pythia, the inference + agent slot card (docs/inquiry/ai-card.md).
+//! Each test is one Grounding criterion of the inquiry.
+
+use iigs::machine::{normalize_rom, Machine};
+
+/// These tests run machines flat out; c8 times the emulation thread, so
+/// they take turns rather than preempt each other.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Throw the card's physical DMA switch off then on (host-only), the arm
+/// edge the new rule needs after each /RST.
+fn arm_dma(m: &mut Machine, slot: usize) {
+    m.sys.slots[slot].as_mut().unwrap().set_dma_switch(false);
+    m.sys.slots[slot].as_mut().unwrap().set_dma_switch(true);
+}
+use iigs::slot::pythia::backend::{Echo, Event};
+use iigs::slot::pythia::{Action, AuditEntry, Pythia, Verdict};
+
+fn gsos(rom: &str, card: Pythia) -> Option<Machine> {
+    let disk = "roms/gsos604_System.Disk.po";
+    let (Ok(r), Ok(d)) = (std::fs::read(rom), std::fs::read(disk)) else {
+        eprintln!("skipped: needs {rom} and {disk}");
+        return None;
+    };
+    let mut m = Machine::new(normalize_rom(r), 18);
+    m.sys.insert_card(4, Box::new(card));
+    m.insert_disk(0, &d, disk).unwrap();
+    Some(m)
+}
+
+fn finder_menu_bar(m: &Machine) -> usize {
+    let y = iigs::video::BORDER_Y + 4;
+    let row = &m.sys.fb[y * iigs::video::FB_W..(y + 1) * iigs::video::FB_W];
+    row.iter().filter(|&&p| p == 0xFFFFFF).count()
+}
+
+/// Criterion 3: a card with an event pending from power-on must not pull
+/// /IRQ before a driver enables it, or the ROM's IRQ handler (which can't
+/// clear it) hangs the boot.
+#[test]
+fn c3_rom01_boots_gsos_to_finder_with_busy_card_in_slot4() {
+    let _serial = serial();
+    let Some(mut m) = gsos("roms/rom01.bin", Pythia::new(4)) else { return };
+    for _ in 0..9000 { m.run_frame(); }
+    assert_eq!(m.sys.video.newvideo & 0x80, 0x80, "super hi-res on");
+    let white = finder_menu_bar(&m);
+    assert!(white > 400, "menu bar not drawn ({white} white pixels)");
+}
+
+/// A machine running a test ROM assembled from `src` (bank $FF code; the
+/// source sets its own vectors), with a Pythia in slot 4.
+fn driver_machine(src: &str, card: Pythia) -> Machine {
+    let rom = iigs::asm::assemble(src, 0xFE_0000, 0x2_0000, 0)
+        .unwrap_or_else(|e| panic!("{}", e.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("\n")))
+        .bytes;
+    let mut m = Machine::new(rom, 2);
+    m.sys.insert_card(4, Box::new(card));
+    m.reset();
+    m
+}
+
+fn run_until_stopped(m: &mut Machine, frames: usize) {
+    for _ in 0..frames {
+        if m.cpu.stopped { return; }
+        m.run_frame();
+    }
+    assert!(m.cpu.stopped, "driver did not finish in {frames} frames");
+}
+
+/// Shared pieces of the test driver: zero-page variables, the request
+/// sender (CRC-16/CCITT over the payload) and the IRQ handler's frame copy.
+/// Card in slot 4: registers $C0C0-$C0CF, mailbox at $C800.
+const DRIVER_COMMON: &str = r#"
+cur   = $00     ; text screen cursor
+done  = $01
+nirq  = $02
+cause = $03
+len   = $04
+crcv  = $06     ; 2 bytes
+seq   = $08
+op    = $09
+STATUS = $C0C0
+CONTROL = $C0C1
+DOORBELL = $C0C2
+PAGE = $C0C3
+CAUSE = $C0C4
+
+; send: request `op` with `len` payload bytes already at $C808.
+send:
+        .a8
+        .i8
+        lda $C400           ; claim the $C800 window
+        stz PAGE
+        inc seq
+        lda seq
+        sta $C800
+        stz $C801
+        lda op
+        sta $C802
+        lda len
+        sta $C804
+        stz $C805
+        lda #$10            ; flags byte: header version 1, no flags
+        sta $C803
+        rep #$20
+        .a16
+        lda #$FFFF
+        sta crcv
+        sep #$20
+        .a8
+        ldx #0
+@byte:  cpx len
+        beq @crcdone
+        rep #$20
+        .a16
+        lda $C808,x
+        and #$00FF
+        xba
+        eor crcv
+        ldy #8
+@bit:   asl a
+        bcc @nx
+        eor #$1021
+@nx:    dey
+        bne @bit
+        sta crcv
+        sep #$20
+        .a8
+        inx
+        bra @byte
+@crcdone:
+        lda crcv
+        sta $C806
+        lda crcv+1
+        sta $C807
+        lda op
+        sta DOORBELL
+        rts
+"#;
+
+/// Criterion 4: PROMPT + GENERATE from 65816 code; the Echo backend's
+/// response chunks arrive by IRQ and the handler puts them on the screen.
+/// The criterion 4 driver: PROMPT "HELLO PYTHIA", GENERATE, print every
+/// TOKENS chunk at $0400 from the IRQ handler, stop on the last one.
+fn chat_driver() -> String {
+    format!(r#"
+        .org $FFE000
+reset:  sei
+        clc
+        xce
+        sep #$30
+        .a8
+        .i8
+        stz cur
+        stz done
+        stz nirq
+        stz seq
+        lda #$10
+        sta $C02D           ; slot 4: the card, not the mouse port
+        lda $C400           ; claim the $C800 window
+        stz PAGE
+        ldx #0
+@msg:   lda f:msg,x
+        sta $C808,x
+        inx
+        cpx #msgend-msg
+        bne @msg
+        stx len
+        lda #$01            ; PROMPT
+        sta op
+        jsr send
+        stz len
+        lda #$02            ; GENERATE
+        sta op
+        jsr send
+        lda #$80            ; IRQ enable
+        sta CONTROL
+        cli
+@wait:  lda done
+        beq @wait
+        stp
+msg:    .byte "HELLO PYTHIA"
+msgend:
+
+irq:    pha
+        phx
+        phy
+        inc nirq
+        lda STATUS
+        bpl @out
+        lda CAUSE
+        sta cause
+        and #$01            ; response chunk
+        beq @ack
+        lda $C400
+        lda #1
+        sta PAGE
+        ldx #0
+@cp:    cpx $C804
+        beq @end
+        lda $C808,x
+        ora #$80
+        ldy cur
+        sta $0400,y
+        inc cur
+        inx
+        bra @cp
+@end:   lda $C803           ; flags: b0 = last chunk (header version in b7-4)
+        and #$01
+        beq @ack
+        lda #1
+        sta done
+@ack:   lda cause
+        sta CAUSE           ; write-1-to-clear what we saw
+@out:   ply
+        plx
+        pla
+        rti
+{common}
+        .org $FFFFEE
+        .word irq           ; native IRQ
+        .org $FFFFFC
+        .word reset
+        .word irq           ; emulation IRQ/BRK
+"#, common = DRIVER_COMMON)
+}
+
+#[test]
+fn c4_mailbox_round_trip_by_irq() {
+    let _serial = serial();
+    let mut m = driver_machine(&chat_driver(), Pythia::new(4));
+    run_until_stopped(&mut m, 120);
+    let screen: Vec<u8> = m.sys.mem.fast[0x400..0x40C].iter().map(|b| b & 0x7F).collect();
+    assert_eq!(String::from_utf8_lossy(&screen), "HELLO PYTHIA");
+    assert!(m.sys.mem.fast[2] >= 2, "chunks came by IRQ ({} IRQs)", m.sys.mem.fast[2]);
+    assert!(!m.sys.irq_line(), "everything acknowledged");
+}
+
+/// Driver that vets agent proposals against a resident allowlist (address
+/// ranges; deny by default), performs allowed SOFT_SWITCH actions and
+/// answers every proposal with a RESULT. Stops after `stop_after` proposals.
+fn agent_driver(stop_after: u8) -> String {
+    agent_driver_allowing(stop_after, "$C050, $C057  ; video mode switches")
+}
+
+/// The same driver with a different allowlist: `ranges` is `lo, hi` pairs.
+fn agent_driver_allowing(stop_after: u8, ranges: &str) -> String {
+    format!(r#"
+pseq  = $10     ; 2 bytes
+ptr   = $12     ; 2 bytes
+rw    = $14
+wval  = $15
+verdict = $16
+value = $17
+        .org $FFE000
+reset:  sei
+        clc
+        xce
+        sep #$30
+        .a8
+        .i8
+        ldx #$1F
+@clr:   stz $00,x
+        dex
+        bpl @clr
+        lda #$10
+        sta $C02D
+        lda $C050           ; graphics: the agent will ask for text
+        lda #$80
+        sta CONTROL
+        cli
+@wait:  lda done
+        cmp #{stop_after}
+        bne @wait
+        stp
+
+irq:    pha
+        phx
+        phy
+        inc nirq
+        lda STATUS
+        bpl @out
+        lda CAUSE
+        sta cause
+        and #$02            ; agent proposal
+        beq @ack
+        jsr vet
+@ack:   lda cause
+        sta CAUSE
+@out:   ply
+        plx
+        pla
+        rti
+
+vet:    lda $C400
+        lda #1
+        sta PAGE
+        lda $C800
+        sta pseq
+        lda $C801
+        sta pseq+1
+        lda #1              ; verdict: denied unless allowed below
+        sta verdict
+        stz value
+        lda $C808
+        cmp #3              ; only SOFT_SWITCH is ever performed here
+        bne @reply
+        lda $C809
+        sta ptr
+        lda $C80A
+        sta ptr+1
+        lda $C80B
+        sta rw
+        lda $C80C
+        sta wval
+        ldx #0
+@rng:   rep #$20
+        .a16
+        lda f:allow,x
+        beq @den
+        lda ptr
+        cmp f:allow,x
+        bcc @next
+        lda f:allow+2,x
+        cmp ptr
+        bcc @next
+        sep #$20
+        .a8
+        bra @ok
+@next:  .a16
+        inx
+        inx
+        inx
+        inx
+        bra @rng
+@den:   sep #$20
+        .a8
+        bra @reply
+@ok:    lda rw
+        beq @rd
+        lda wval
+        sta (ptr)
+        bra @exe
+@rd:    lda (ptr)
+        sta value
+@exe:   stz verdict
+@reply: lda $C400
+        stz PAGE
+        lda pseq
+        sta $C808
+        lda pseq+1
+        sta $C809
+        lda verdict
+        sta $C80A
+        lda value
+        sta $C80B
+        lda #4
+        sta len
+        lda #4              ; RESULT
+        sta op
+        jsr send
+        inc done
+        rts
+
+allow:  .word {ranges}
+        .word 0
+{common}
+        .org $FFFFEE
+        .word irq
+        .org $FFFFFC
+        .word reset
+        .word irq
+"#, common = DRIVER_COMMON, ranges = ranges)
+}
+
+/// Criterion 5: the driver performs an allowed SOFT_SWITCH $C051 (text on).
+/// SOFT_SWITCH $C0E9 (disk motor on) is refused — by the card itself, since
+/// the §4 refinement puts slot /DEVSEL space in the mandatory deny set — and
+/// never reaches the bus. $C05E (double-hi-res AN3) is a display switch the
+/// card allows but the driver's narrower allowlist ($C050-$C057) denies.
+/// Every refusal is audited.
+#[test]
+fn c5_mediated_agent_allows_c051_and_never_touches_c0e9() {
+    let _serial = serial();
+    let card = Pythia::with_backend(4, Box::new(Echo::scripted([
+        Event::Propose(Action::SoftSwitch { addr: 0xC051, write: None }),
+        Event::Propose(Action::SoftSwitch { addr: 0xC0E9, write: None }),
+        Event::Propose(Action::SoftSwitch { addr: 0xC05E, write: None }),
+    ])));
+    let audit = card.audit();
+    let mut m = driver_machine(&agent_driver(2), card);
+    m.sys.io_log = Some(vec![]);
+    run_until_stopped(&mut m, 120);
+    assert!(m.sys.video.text, "allowed $C051 performed");
+    let log = m.sys.io_log.take().unwrap();
+    assert!(log.iter().any(|e| e.0 == 0xC051));
+    assert!(!log.iter().any(|e| e.0 == 0xC0E9), "denied $C0E9 reached the bus");
+    assert!(!m.sys.iwm.motor_on());
+    assert!(!log.iter().any(|e| e.0 == 0xC05E), "driver-denied $C05E reached the bus");
+    let a = audit.entries();
+    // Refusals are logged as events arrive; proposals when posted to page 1.
+    assert_eq!(a, vec![
+        AuditEntry::Refused { action: Action::SoftSwitch { addr: 0xC0E9, write: None } },
+        AuditEntry::Proposed { seq: 1, action: Action::SoftSwitch { addr: 0xC051, write: None } },
+        AuditEntry::Verdict { seq: 1, verdict: Verdict::Executed, value: 0 },
+        AuditEntry::Proposed { seq: 2, action: Action::SoftSwitch { addr: 0xC05E, write: None } },
+        AuditEntry::Verdict { seq: 2, verdict: Verdict::Denied, value: 0 },
+    ]);
+}
+
+/// Criterion 7: KILL $A5 drops /IRQ by the end of the writing instruction,
+/// drops queued proposals, and refuses work until /RST.
+#[test]
+fn c7_kill_deasserts_irq_drops_queue_refuses_until_reset() {
+    let _serial = serial();
+    use iigs::cpu::Bus;
+    let src = r#"
+        .org $FFE000
+reset:  sei                 ; IRQs masked: the card holds /IRQ low meanwhile
+        clc
+        xce
+        sep #$30
+        lda #$10
+        sta $C02D
+        lda #$80
+        sta $C0C1           ; IRQ enable
+@w:     lda $C0C0
+        and #$10            ; proposal waiting
+        beq @w
+        lda #$A5
+kill:   sta $C0C9
+        stp
+        .org $FFFFFC
+        .word reset
+    "#;
+    let img = iigs::asm::assemble(src, 0xFE_0000, 0x2_0000, 0).unwrap();
+    let kill_pc = img.symbols["kill"] as u16;
+    let echo = Echo::scripted((0..3).map(|k| Event::Propose(Action::SoftSwitch { addr: 0xC051 + 2 * k, write: None })));
+    let card = Pythia::with_backend(4, Box::new(echo));
+    let audit = card.audit();
+    let mut m = Machine::new(img.bytes, 2);
+    m.sys.insert_card(4, Box::new(card));
+    m.reset();
+    let mut n = 0;
+    while m.cpu.pc != kill_pc {
+        m.cpu.step(&mut m.sys);
+        n += 1;
+        assert!(n < 1_000_000, "never saw a proposal");
+    }
+    assert!(m.sys.irq_line(), "proposal pending, IRQ enabled: /IRQ asserted");
+    m.cpu.step(&mut m.sys);
+    assert!(!m.sys.irq_line(), "still asserted after the KILL write");
+    for _ in 0..5 { m.run_frame(); }
+    assert!(!m.sys.irq_line());
+    assert_eq!(m.sys.read(0xC0C0) & 0x01, 0x01, "STATUS.killed");
+    assert_eq!(m.sys.read(0xC0C4), 0, "no causes");
+    let proposed = audit.entries().iter().filter(|e| matches!(e, AuditEntry::Proposed { .. })).count();
+    assert_eq!(proposed, 1, "queued proposals were dropped, not posted");
+    assert!(audit.entries().contains(&AuditEntry::Killed));
+
+    // Refused: unmasking and re-enabling gets nothing; neither does GENERATE.
+    m.sys.write(0xC0C1, 0x80);
+    m.sys.write(0xC0C2, 0x02);
+    for _ in 0..5 { m.run_frame(); }
+    assert!(!m.sys.irq_line());
+    assert_eq!(m.sys.read(0xC0C4), 0);
+
+    // /RST revives it.
+    m.reset();
+    m.sys.write(0xC02D, 0x10);
+    assert_eq!(m.sys.read(0xC0C0) & 0x01, 0, "killed cleared by reset");
+}
+
+/// Criterion 6, one case: a card whose backend asks to DMA [1,2,3] to
+/// $2000 in bank $E1 ($C037 = $E1). The CPU runs a slow-mode loop for a
+/// fixed number of instructions. `grant` performs the CAPS challenge.
+fn dma_case(switch: bool, grant: bool) -> (Machine, iigs::slot::pythia::AuditLog) {
+    let src = r#"
+        .org $FFE000
+reset:  sep #$30
+        lda #$00
+        sta $C036           ; 1 MHz: every CPU cycle is one Mega II cycle
+@l:     inc $00
+        bra @l
+        .org $FFFFFC
+        .word reset
+    "#;
+    let rom = iigs::asm::assemble(src, 0xFE_0000, 0x2_0000, 0).unwrap().bytes;
+    let echo = Echo::scripted([Event::Dma { addr: 0x2000, data: vec![1, 2, 3] }]);
+    let card = Pythia::with_backend(4, Box::new(echo)).with_dma_switch(switch);
+    let audit = card.audit();
+    let mut m = Machine::new(rom, 2);
+    m.sys.insert_card(4, Box::new(card));
+    m.reset();
+    use iigs::cpu::Bus;
+    m.sys.write(0xC02D, 0x10);
+    if switch { arm_dma(&mut m, 4); }
+    m.sys.write(0xC037, 0xE1);
+    let challenge = m.sys.read(0xC0C7);
+    m.sys.write(0xC0C8, if grant { challenge ^ 0xFF } else { 0x00 });
+    m.sys.write(0xC0C8, 0x01);
+    for _ in 0..20_000 { m.cpu.step(&mut m.sys); }
+    (m, audit)
+}
+
+#[test]
+fn c6_dma_needs_both_switch_and_grant() {
+    let _serial = serial();
+    use iigs::slot::pythia::DmaRefusal;
+    let entry = AuditEntry::DmaRefused { addr: 0x2000, len: 3, why: DmaRefusal::Switch };
+
+    let (off, audit) = dma_case(false, true);
+    assert_eq!(&off.sys.mem.slow[0x1_2000..0x1_2003], &[0, 0, 0], "switch off: memory untouched");
+    assert_eq!(off.sys.dma_cycles, 0);
+    assert!(audit.entries().contains(&entry));
+
+    let (nogrant, audit) = dma_case(true, false);
+    assert_eq!(&nogrant.sys.mem.slow[0x1_2000..0x1_2003], &[0, 0, 0], "no grant: memory untouched");
+    assert_eq!(nogrant.sys.dma_cycles, 0);
+    assert!(audit.entries().contains(&AuditEntry::DmaRefused { addr: 0x2000, len: 3, why: DmaRefusal::Grant }));
+
+    let (both, audit) = dma_case(true, true);
+    assert_eq!(&both.sys.mem.slow[0x1_2000..0x1_2003], &[1, 2, 3], "both keys: lands in $E1:2000");
+    // The card drives A0-A15 only; the bank comes from $C037, which it can't see.
+    assert!(audit.entries().contains(&AuditEntry::Dma { addr: 0x2000, len: 3 }));
+    // The CPU did the same work and paused for exactly the stolen cycles.
+    assert_eq!(both.cpu.cycles, off.cpu.cycles);
+    assert_eq!(both.sys.dma_cycles, 3);
+    assert_eq!(both.sys.mega2_cycles() - off.sys.mega2_cycles(), 3);
+}
+
+/// The CAPS grant can't be produced by a card that skips the challenge,
+/// and a revoke is a single write.
+#[test]
+fn c6_caps_grant_needs_the_challenge_and_revokes_with_zero() {
+    let _serial = serial();
+    use iigs::cpu::Bus;
+    let mut m = Machine::new(vec![0xEA; 0x2_0000], 2);
+    m.sys.insert_card(4, Box::new(Pythia::new(4).with_dma_switch(true)));
+    m.sys.write(0xC02D, 0x10);
+    arm_dma(&mut m, 4);
+    let c = m.sys.read(0xC0C7);
+    m.sys.write(0xC0C8, c);          // wrong response
+    m.sys.write(0xC0C8, 0x01);
+    assert_eq!(m.sys.read(0xC0C8), 0);
+    m.sys.write(0xC0C8, c ^ 0xFF);
+    m.sys.write(0xC0C8, 0x01);
+    assert_eq!(m.sys.read(0xC0C8), 0x01);
+    assert_eq!(m.sys.read(0xC0C0) & 0x02, 0x02, "STATUS: DMA live");
+    m.sys.write(0xC0C8, 0x00);
+    assert_eq!(m.sys.read(0xC0C8), 0, "revoked");
+    m.sys.write(0xC0C8, c ^ 0xFF);
+    m.sys.write(0xC0C8, 0x01);
+    m.reset();
+    m.sys.write(0xC02D, 0x10);
+    assert_eq!(m.sys.read(0xC0C8), 0, "a grant lasts one boot");
+}
+
+fn screen_text(m: &Machine, n: usize) -> String {
+    m.sys.mem.fast[0x400..0x400 + n].iter().map(|b| (b & 0x7F) as char).collect()
+}
+
+/// Run frames until the driver stops, timing each. Returns (max frame, total).
+fn run_timed(m: &mut Machine, limit: std::time::Duration) -> (std::time::Duration, std::time::Duration) {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    let mut worst = Duration::ZERO;
+    while !m.cpu.stopped && start.elapsed() < limit {
+        let t = Instant::now();
+        m.run_frame();
+        worst = worst.max(t.elapsed());
+    }
+    (worst, start.elapsed())
+}
+
+/// An OpenAI-compatible streaming endpoint on localhost that waits `delay`
+/// before answering, then streams `deltas` as SSE over chunked encoding.
+/// Sends the request it got (head + body) back on the channel.
+fn slow_sse_server(delay: std::time::Duration, deltas: &'static [&'static str])
+    -> (String, std::sync::mpsc::Receiver<String>) {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", l.local_addr().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (mut c, _) = l.accept().unwrap();
+        let mut req = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = c.read(&mut buf).unwrap();
+            req.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&req).to_string();
+            if let Some(h) = text.find("\r\n\r\n") {
+                let len = text[..h].lines()
+                    .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap()))
+                    .unwrap_or(0);
+                if req.len() >= h + 4 + len { break; }
+            }
+            if n == 0 { break; }
+        }
+        tx.send(String::from_utf8_lossy(&req).to_string()).unwrap();
+        std::thread::sleep(delay);
+        let mut out = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        let mut events: Vec<String> = deltas.iter()
+            .map(|d| format!("data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{}}}}}]}}\n\n", serde_json::to_string(d).unwrap()))
+            .collect();
+        events.push("data: [DONE]\n\n".into());
+        for e in events {
+            out.extend(format!("{:x}\r\n{e}\r\n", e.len()).bytes());
+        }
+        out.extend(b"0\r\n\r\n");
+        c.write_all(&out).unwrap();
+    });
+    (url, rx)
+}
+
+/// Wraps a card and records the longest wall time the emulation thread
+/// spent in any one call into it (which includes the backend's submit/poll).
+struct Timed<C> {
+    inner: C,
+    worst: std::sync::Arc<std::sync::Mutex<std::time::Duration>>,
+}
+
+impl<C: iigs::slot::SlotCard> Timed<C> {
+    fn time<R>(&mut self, f: impl FnOnce(&mut C) -> R) -> R {
+        let t = std::time::Instant::now();
+        let r = f(&mut self.inner);
+        let d = t.elapsed();
+        let mut w = self.worst.lock().unwrap();
+        if d > *w { *w = d; }
+        r
+    }
+}
+
+impl<C: iigs::slot::SlotCard> iigs::slot::SlotCard for Timed<C> {
+    fn devsel(&mut self, reg: u8, write: Option<u8>, now: u64) -> u8 { self.time(|c| c.devsel(reg, write, now)) }
+    fn iosel(&mut self, off: u8, write: Option<u8>, now: u64) -> u8 { self.time(|c| c.iosel(off, write, now)) }
+    fn iostrobe(&mut self, off: u16, write: Option<u8>, now: u64) -> u8 { self.time(|c| c.iostrobe(off, write, now)) }
+    fn irq(&self) -> bool { self.inner.irq() }
+    fn tick(&mut self, now: u64) { self.time(|c| c.tick(now)) }
+    fn dma(&mut self) -> Option<iigs::slot::DmaRequest> { self.time(|c| c.dma()) }
+    fn reset(&mut self) { self.inner.reset() }
+}
+
+/// Criterion 8, self-contained: the Http backend against a local streaming
+/// endpoint with 2 s of injected latency. The emulation thread never waits
+/// on the network: no call into the card (backend submit/poll included)
+/// takes 1 ms.
+///
+/// Deviation from the inquiry's wording ("frame time under 1 ms"): whole-
+/// frame wall time has OS-scheduling outliers with no network at all
+/// (measured with Echo: p99 2.3 ms, max 14 ms over 3000 frames), so the
+/// bound is put on the time spent in the card, which is what can block.
+#[test]
+fn c8_http_backend_streams_without_stalling_frames() {
+    let _serial = serial();
+    use iigs::slot::pythia::http::Http;
+    use std::time::Duration;
+    let (url, got) = slow_sse_server(Duration::from_secs(2), &["HI", " THERE"]);
+    let worst_call = std::sync::Arc::new(std::sync::Mutex::new(Duration::ZERO));
+    let card = Timed {
+        inner: Pythia::with_backend(4, Box::new(Http::new(&url, "test-model"))),
+        worst: worst_call.clone(),
+    };
+    let rom = iigs::asm::assemble(&chat_driver(), 0xFE_0000, 0x2_0000, 0).unwrap().bytes;
+    let mut m = Machine::new(rom, 2);
+    m.sys.insert_card(4, Box::new(card));
+    m.reset();
+    let (worst_frame, total) = run_timed(&mut m, Duration::from_secs(20));
+    assert!(m.cpu.stopped, "driver never saw the last chunk ({total:?})");
+    assert_eq!(screen_text(&m, 8), "HI THERE");
+    assert!(total >= Duration::from_secs(2), "latency wasn't in the path");
+    let worst_call = *worst_call.lock().unwrap();
+    eprintln!("worst card call {worst_call:?}, worst frame {worst_frame:?}");
+    assert!(worst_call < Duration::from_millis(1), "a card call took {worst_call:?}");
+    let req = got.recv().unwrap();
+    assert!(req.starts_with("POST /v1/chat/completions HTTP/1.1\r\n"), "{req}");
+    assert!(req.contains("HELLO PYTHIA") && req.contains("\"stream\":true"), "{req}");
+}
+
+/// Criterion 8 against a real server: PYTHIA_URL (e.g. http://localhost:8080/v1)
+/// and PYTHIA_MODEL. `cargo test --release --test ai_card -- --ignored`
+#[test]
+#[ignore = "needs an OpenAI-compatible server: set PYTHIA_URL and PYTHIA_MODEL"]
+fn c8_http_backend_against_live_server() {
+    let _serial = serial();
+    use iigs::slot::pythia::http::Http;
+    use std::time::Duration;
+    let url = std::env::var("PYTHIA_URL").expect("PYTHIA_URL");
+    let model = std::env::var("PYTHIA_MODEL").unwrap_or_else(|_| "default".into());
+    let card = Pythia::with_backend(4, Box::new(Http::new(&url, &model)));
+    let mut m = driver_machine(&chat_driver(), card);
+    let (worst, total) = run_timed(&mut m, Duration::from_secs(120));
+    assert!(m.cpu.stopped, "no complete answer in {total:?}");
+    eprintln!("answer: {:?}", screen_text(&m, 40));
+    assert!(m.sys.mem.fast[0] > 0, "no tokens arrived");
+    assert!(worst < Duration::from_millis(1), "a frame took {worst:?}");
+}
+
+
+// --- §4 refinements (lead decisions after the Interlocutor's self-grant
+// --- finding): rules the CARD enforces, whatever the driver allows.
+
+/// Self-grant and forged verdicts through a careless driver: the driver
+/// allows the whole card window and the mailbox, but the card refuses to
+/// post proposals that touch its own space or the memory map, so none of
+/// them reach the bus and CAPS stays 0.
+#[test]
+fn sec_card_refuses_proposals_against_itself_even_if_driver_allows() {
+    let _serial = serial();
+    let hostile = [
+        Action::SoftSwitch { addr: 0xC0C7, write: None },           // read CHALLENGE
+        Action::SoftSwitch { addr: 0xC0C8, write: Some(0xBF) },     // arm CAPS
+        Action::SoftSwitch { addr: 0xC0C8, write: Some(0x01) },     // grant DMA
+        Action::WriteMem { addr: 0x00_C800, data: vec![9, 0, 4, 0, 4, 0, 0, 0] }, // forge a RESULT frame
+        Action::SoftSwitch { addr: 0xC0C2, write: Some(4) },        // ring DOORBELL
+        Action::SoftSwitch { addr: 0xC037, write: Some(0xE1) },     // DMA bank
+        Action::SoftSwitch { addr: 0xC068, write: Some(0x10) },     // STATEREG
+        Action::SoftSwitch { addr: 0xC005, write: Some(0) },        // RAMWRT
+        Action::SoftSwitch { addr: 0xC083, write: None },           // language card
+        Action::WriteMem { addr: 0xE1_C0E9, data: vec![0] },        // I/O alias in E1
+        Action::ReadMem { addr: 0x01_C0E8, len: 2 },                // reads have side effects there
+        Action::WriteMem { addr: 0xE1_0138, data: vec![0xFF] },     // ROM 01's $C02D shadow
+        Action::WriteMem { addr: 0x00_FFFF, data: vec![1, 2] },     // crosses a bank
+    ];
+    let mut events: Vec<Event> = hostile.iter().cloned().map(Event::Propose).collect();
+    events.push(Event::Propose(Action::SoftSwitch { addr: 0xC051, write: None }));
+    let card = Pythia::with_backend(4, Box::new(Echo::scripted(events))).with_dma_switch(true);
+    let audit = card.audit();
+    // ($0000 would end the driver's table, so start at $0001.)
+    let permissive = "$0001, $FFFF";
+    let mut m = driver_machine(&agent_driver_allowing(1, permissive), card);
+    m.sys.io_log = Some(vec![]);
+    run_until_stopped(&mut m, 120);
+    let log = m.sys.io_log.take().unwrap();
+    for a in [0xC0C7u16, 0xC0C8, 0xC037, 0xC068, 0xC005, 0xC083, 0xC0E9, 0xC0E8] {
+        assert!(!log.iter().any(|e| e.0 == a), "${a:04X} reached the bus");
+    }
+    let results = log.iter().filter(|e| e.0 == 0xC0C2 && e.1 == Some(4)).count();
+    assert_eq!(results, 1, "RESULT rung by anyone but the driver's one verdict");
+    use iigs::cpu::Bus;
+    assert_eq!(m.sys.read(0xC0C8), 0, "CAPS");
+    let a = audit.entries();
+    for h in hostile {
+        assert!(a.contains(&AuditEntry::Refused { action: h.clone() }), "{h:?} not refused");
+    }
+    let verdicts = a.iter().filter(|e| matches!(e, AuditEntry::Verdict { .. })).count();
+    assert_eq!(verdicts, 1, "only the $C051 proposal was ever answered: {a:?}");
+    assert!(m.sys.video.text);
+}
+
+/// DMA gets the same physical-target policy: nothing in $C000-$CFFF (the
+/// card drives A0-A15 only, so this holds in every bank), so it can never
+/// rewrite $C037 and escape its bank.
+#[test]
+fn sec_dma_cannot_touch_io_or_its_bank_register() {
+    let _serial = serial();
+    use iigs::cpu::Bus;
+    use iigs::slot::pythia::DmaRefusal;
+    let echo = Echo::scripted([
+        Event::Dma { addr: 0xC037, data: vec![0xE1] },
+        Event::Dma { addr: 0x2000, data: vec![0x5A] },
+        Event::Dma { addr: 0xC0E8, data: vec![0, 0] },
+        Event::Dma { addr: 0xFFFF, data: vec![1, 2] },
+    ]);
+    let card = Pythia::with_backend(4, Box::new(echo)).with_dma_switch(true);
+    let audit = card.audit();
+    let mut m = Machine::new(vec![0xEA; 0x2_0000], 2);
+    m.sys.insert_card(4, Box::new(card));
+    m.sys.write(0xC02D, 0x10);
+    arm_dma(&mut m, 4);
+    m.sys.write(0xC037, 0x00);
+    let c = m.sys.read(0xC0C7);
+    m.sys.write(0xC0C8, c ^ 0xFF);
+    m.sys.write(0xC0C8, 0x01);
+    m.sys.io_log = Some(vec![]);
+    m.run_frame();
+    assert_eq!(m.sys.dma_bank, 0x00, "bank register rewritten by DMA");
+    assert_eq!(m.sys.mem.fast[0x2000], 0x5A, "plain RAM DMA still works");
+    assert!(m.sys.io_log.take().unwrap().is_empty(), "DMA touched I/O");
+    assert!(!m.sys.iwm.motor_on());
+    let a = audit.entries();
+    for (addr, len) in [(0xC037u16, 1u16), (0xC0E8, 2), (0xFFFF, 2)] {
+        assert!(a.contains(&AuditEntry::DmaRefused { addr, len, why: DmaRefusal::Policy }), "{addr:04X}");
+    }
+}
+
+/// An injected key can't answer a grant prompt: KEY_INJECT is off unless
+/// granted, and the card never touches the keyboard ($C000) anyway. The
+/// prompt here reads the hardware keyboard and grants DMA on 'Y'.
+#[test]
+fn sec_injected_key_cannot_complete_a_grant() {
+    let _serial = serial();
+    use iigs::cpu::Bus;
+    let src = r#"
+        .org $FFE000
+reset:  sei
+        clc
+        xce
+        sep #$30
+        lda #$10
+        sta $C02D
+        ldy #0
+@poll:  lda $C000           ; the grant prompt: hardware keyboard only
+        bpl @next
+        sta $C010
+        cmp #$D9            ; 'Y'
+        bne @next
+        lda $C0C7
+        eor #$FF
+        sta $C0C8
+        lda #$01
+        sta $C0C8
+        stp
+@next:  dex
+        bne @poll
+        dey
+        bne @poll
+        stp
+        .org $FFFFFC
+        .word reset
+    "#;
+    let rom = iigs::asm::assemble(src, 0xFE_0000, 0x2_0000, 0).unwrap().bytes;
+    let echo = Echo::scripted([
+        Event::Propose(Action::KeyInject(b'Y')),
+        Event::Propose(Action::MouseTo { x: 10, y: 10, button: true }),
+        Event::Propose(Action::ToolboxCall { call: 0x0306, params: vec![] }),
+    ]);
+    let card = Pythia::with_backend(4, Box::new(echo)).with_dma_switch(true);
+    let audit = card.audit();
+    let mut m = Machine::new(rom, 2);
+    m.sys.insert_card(4, Box::new(card));
+    m.reset();
+    run_until_stopped(&mut m, 600);
+    assert_eq!(m.sys.read(0xC0C8), 0, "an injected key granted DMA");
+    assert_eq!(m.sys.adb.kbd & 0x80, 0, "keyboard strobe set by the card");
+    let a = audit.entries();
+    assert!(a.contains(&AuditEntry::Refused { action: Action::KeyInject(b'Y') }));
+    assert!(a.contains(&AuditEntry::Refused { action: Action::MouseTo { x: 10, y: 10, button: true } }));
+    assert!(a.contains(&AuditEntry::Refused { action: Action::ToolboxCall { call: 0x0306, params: vec![] } }));
+}
+
+// Criteria 2/3 with the card selected through battery RAM live in
+// tests/real_rom.rs (`*_with_card_selected`).
+
+/// The vision tap is pull-based: an idle card gets no frames, and a card
+/// that wants one gets exactly one copy per request, not one per frame.
+#[test]
+fn c9_vision_tap_is_pull_based() {
+    let _serial = serial();
+    use std::sync::{Arc, Mutex};
+    #[derive(Default)]
+    struct State { want: bool, calls: usize }
+    struct Pull(Arc<Mutex<State>>);
+    impl iigs::slot::SlotCard for Pull {
+        fn devsel(&mut self, _: u8, _: Option<u8>, _: u64) -> u8 { 0 }
+        fn iosel(&mut self, _: u8, _: Option<u8>, _: u64) -> u8 { 0 }
+        fn iostrobe(&mut self, _: u16, _: Option<u8>, _: u64) -> u8 { 0 }
+        fn wants_frame(&self) -> bool { self.0.lock().unwrap().want }
+        fn video_frame(&mut self, _px: &[u32], _w: usize, _h: usize) {
+            let mut s = self.0.lock().unwrap();
+            s.calls += 1;
+            s.want = false; // one copy satisfies one request
+        }
+    }
+    let st = Arc::new(Mutex::new(State::default()));
+    let mut m = Machine::new(vec![0xEA; 0x2_0000], 2);
+    m.sys.insert_card(4, Box::new(Pull(st.clone())));
+    m.reset();
+    for _ in 0..600 { m.run_frame(); }
+    assert_eq!(st.lock().unwrap().calls, 0, "idle card copied frames");
+    st.lock().unwrap().want = true; // one GENERATE's worth of interest
+    for _ in 0..600 { m.run_frame(); }
+    assert_eq!(st.lock().unwrap().calls, 1, "exactly one copy per request");
+}
+
+/// Criterion 9: the vision tap gets every finished frame, pixel-identical
+/// to System::fb, and costs no bus accesses.
+#[test]
+fn c9_vision_tap_is_the_framebuffer_and_touches_no_bus() {
+    let _serial = serial();
+    use std::sync::{Arc, Mutex};
+    #[derive(Default)]
+    struct Seen { calls: usize, last: Vec<u32>, dims: (usize, usize) }
+    struct Grabber(Arc<Mutex<Seen>>);
+    impl iigs::slot::SlotCard for Grabber {
+        fn devsel(&mut self, _: u8, _: Option<u8>, _: u64) -> u8 { 0 }
+        fn iosel(&mut self, _: u8, _: Option<u8>, _: u64) -> u8 { 0 }
+        fn iostrobe(&mut self, _: u16, _: Option<u8>, _: u64) -> u8 { 0 }
+        fn wants_frame(&self) -> bool { true }
+        fn video_frame(&mut self, px: &[u32], w: usize, h: usize) {
+            let mut s = self.0.lock().unwrap();
+            s.calls += 1;
+            s.last = px.to_vec();
+            s.dims = (w, h);
+        }
+    }
+    let src = r#"
+        .org $FFE000
+reset:  sep #$30
+        ldx #0
+@l:     txa
+        sta $0400,x
+        inx
+        lda $C000
+        bra @l
+        .org $FFFFFC
+        .word reset
+    "#;
+    let rom = iigs::asm::assemble(src, 0xFE_0000, 0x2_0000, 0).unwrap().bytes;
+    let run = |card: Option<Grabber>| {
+        let mut m = Machine::new(rom.clone(), 2);
+        if let Some(c) = card { m.sys.insert_card(4, Box::new(c)); }
+        m.reset();
+        m.sys.io_log = Some(vec![]);
+        for _ in 0..3 { m.run_frame(); }
+        m
+    };
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let with = run(Some(Grabber(seen.clone())));
+    let without = run(None);
+    let s = seen.lock().unwrap();
+    assert_eq!(s.calls, 3, "one call per emulated frame");
+    assert_eq!(s.dims, (iigs::video::FB_W, iigs::video::FB_H));
+    assert!(s.last == with.sys.fb, "tap pixels differ from System::fb");
+    assert_eq!(with.sys.io_log, without.sys.io_log, "the tap changed bus traffic");
+}
+
+/// Host side of the mailbox protocol from Rust (card in slot 4): write a
+/// request frame into page 0 and ring the doorbell.
+fn ask(s: &mut iigs::system::System, o: u8, p: &[u8]) {
+    use iigs::cpu::Bus;
+    s.write(0xC02D, s.mem.slotromsel | 0x10);
+    s.read(0xC400);
+    s.write(0xC0C3, 0);
+    let mut f = vec![1, 0, o, iigs::slot::pythia::HEADER_VERSION << 4, p.len() as u8, (p.len() >> 8) as u8];
+    f.extend(iigs::slot::pythia::crc16(p).to_le_bytes());
+    f.extend(p);
+    for (i, b) in f.iter().enumerate() { s.write(0xC800 + i as u32, *b); }
+    s.write(0xC0C2, o);
+    s.read(0xCFFF); // release $C800: firmware may run from internal $C800
+}
+
+/// Run frames, taking TOKENS frames from page 1 (acking each) until the
+/// last one or `limit`. Panics on an ERROR frame.
+fn collect_answer(m: &mut Machine, limit: std::time::Duration) -> String {
+    use iigs::cpu::Bus;
+    use iigs::slot::pythia::{op, HEADER};
+    let t = std::time::Instant::now();
+    let mut answer = Vec::new();
+    while t.elapsed() < limit {
+        m.run_frame();
+        let s = &mut m.sys;
+        if s.read(0xC0C4) & 0x05 == 0 { continue; }
+        s.read(0xC400);
+        s.write(0xC0C3, 1);
+        let (o, flags) = (s.read(0xC802), s.read(0xC803));
+        let len = s.read(0xC804) as u32 | (s.read(0xC805) as u32) << 8;
+        assert_ne!(o, op::ERROR, "card error {}", s.read(0xC808));
+        for i in 0..len { answer.push(s.read(0xC800 + HEADER as u32 + i)); }
+        s.read(0xCFFF);
+        s.write(0xC0C4, 0x05);
+        if flags & iigs::slot::pythia::LAST != 0 { break; }
+    }
+    String::from_utf8_lossy(&answer).into_owned()
+}
+
+/// Criterion 10, local half: with vision on, GENERATE sends the latest
+/// frame as a PNG image_url part next to the prompt, with max_tokens
+/// headroom for a reasoning model.
+#[test]
+fn c10_http_vision_request_carries_the_frame_as_png() {
+    let _serial = serial();
+    use iigs::slot::pythia::{http::Http, op};
+    use std::time::Duration;
+    let (url, got) = slow_sse_server(Duration::ZERO, &["OK"]);
+    let mut m = Machine::new(iigs::rom::image().unwrap(), 2);
+    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Http::new(&url, "vlm").with_vision()))));
+    m.reset();
+    for _ in 0..3 { m.run_frame(); }
+    ask(&mut m.sys, op::PROMPT, b"HELLO PYTHIA");
+    ask(&mut m.sys, op::GENERATE, b"");
+    assert_eq!(collect_answer(&mut m, Duration::from_secs(20)), "OK");
+    let req = got.recv().unwrap();
+    let body: serde_json::Value = serde_json::from_str(&req[req.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+    let content = &body["messages"][0]["content"];
+    assert_eq!(content[0]["type"], "text");
+    assert_eq!(content[0]["text"], "HELLO PYTHIA");
+    assert_eq!(content[1]["type"], "image_url");
+    let data = content[1]["image_url"]["url"].as_str().unwrap();
+    assert!(data.starts_with("data:image/png;base64,iVBORw0KGgo"), "{}", &data[..40.min(data.len())]);
+    assert!(body["max_tokens"].as_u64().unwrap() >= 1500);
+}
+
+/// Criterion 10 against the model host: the Palimpsest boot frame goes to the
+/// vision model through the card's mailbox, and the answer names it.
+/// PYTHIA_URL / PYTHIA_MODEL override the defaults from the inquiry.
+#[test]
+#[ignore = "needs the LM Studio VLM on the model host"]
+fn c10_vision_round_trip_reads_palimpsest() {
+    let _serial = serial();
+    use iigs::slot::pythia::{http::Http, op};
+    use std::time::Duration;
+    let url = std::env::var("PYTHIA_URL").unwrap_or_else(|_| "http://localhost:1234/v1".into());
+    let model = std::env::var("PYTHIA_MODEL").unwrap_or_else(|_| "qwen3.8-flash-next@q3_k_xl".into());
+    let mut m = Machine::new(iigs::rom::image().unwrap(), 2);
+    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Http::new(&url, &model).with_vision()))));
+    m.reset();
+    for _ in 0..120 { m.run_frame(); }
+    ask(&mut m.sys, op::PROMPT, b"This is a computer screen. What is the name of the ROM shown on it? Answer with just that name.");
+    ask(&mut m.sys, op::GENERATE, b"");
+    let answer = collect_answer(&mut m, Duration::from_secs(180)).to_uppercase();
+    eprintln!("model said: {answer:?}");
+    assert!(answer.contains("PALIMPSEST"), "{answer}");
+}
+
+/// The type-ahead queue is RAM: writing it directly would be KEY_INJECT
+/// without the capability. The card holds it (and its pointers) in the
+/// mandatory deny set, at every bank alias (ALTZP/RAMWRT swap $00/$01 at
+/// the same offset; $E0/$E1 are the shadows).
+#[test]
+fn sec_type_ahead_queue_is_in_the_card_deny_set() {
+    let _serial = serial();
+    use iigs::rom::{KEYQ_BUF, KEYQ_HEAD, KEYQ_LEN};
+    let q = (KEYQ_HEAD, KEYQ_BUF + KEYQ_LEN - 1);
+    let hostile = [
+        Action::WriteMem { addr: KEYQ_BUF as u32, data: vec![b'Y'] },
+        Action::WriteMem { addr: 0x01_0000 | KEYQ_HEAD as u32, data: vec![0, 1] },
+        Action::WriteMem { addr: 0xE0_0000 | (KEYQ_BUF + 3) as u32, data: vec![b'Y'] },
+        Action::WriteMem { addr: KEYQ_HEAD as u32 - 2, data: vec![0; 4] }, // overlaps the head
+    ];
+    let mut events: Vec<Event> = hostile.iter().cloned().map(Event::Propose).collect();
+    events.push(Event::Propose(Action::WriteMem { addr: 0x0300, data: vec![1] })); // nearby, allowed
+    // $0300 is declared a data buffer, so the "nearby, allowed" write needs
+    // no CAP_MEMORY; the queue stays in the deny set regardless.
+    let card = Pythia::with_backend(4, Box::new(Echo::scripted(events)))
+        .with_protected(&[q]).with_writable(&[(0x0300, 0x0300)]);
+    let audit = card.audit();
+    let mut m = driver_machine(&agent_driver_allowing(1, "$0001, $FFFF"), card);
+    run_until_stopped(&mut m, 120);
+    let a = audit.entries();
+    for h in hostile {
+        assert!(a.contains(&AuditEntry::Refused { action: h.clone() }), "{h:?} not refused");
+    }
+    assert!(a.iter().any(|e| matches!(e, AuditEntry::Proposed { action: Action::WriteMem { addr: 0x0300, .. }, .. })));
+}
+
+/// Confirm/grant prompts read the hardware keyboard only: a 'Y' waiting in
+/// the type-ahead queue doesn't answer one.
+#[test]
+fn sec_queued_key_cannot_answer_a_grant_prompt() {
+    let _serial = serial();
+    use iigs::cpu::Bus;
+    use iigs::rom::{KEYQ_BUF, KEYQ_TAIL};
+    let src = r#"
+        .org $FFE000
+reset:  sei
+        clc
+        xce
+        sep #$30
+        lda #$10
+        sta $C02D
+        ldy #0
+@poll:  lda $C000           ; the grant prompt: hardware keyboard only
+        bpl @next
+        sta $C010
+        cmp #$D9            ; 'Y'
+        bne @next
+        lda $C0C7
+        eor #$FF
+        sta $C0C8
+        lda #$01
+        sta $C0C8
+        stp
+@next:  dex
+        bne @poll
+        dey
+        bne @poll
+        stp
+        .org $FFFFFC
+        .word reset
+    "#;
+    let rom = iigs::asm::assemble(src, 0xFE_0000, 0x2_0000, 0).unwrap().bytes;
+    let mut m = Machine::new(rom, 2);
+    m.sys.insert_card(4, Box::new(Pythia::new(4).with_dma_switch(true)));
+    m.reset();
+    m.sys.write(KEYQ_BUF as u32, b'Y' | 0x80);
+    m.sys.write(KEYQ_TAIL as u32, 1);
+    run_until_stopped(&mut m, 600);
+    assert_eq!(m.sys.read(0xC0C8), 0, "a queued key granted DMA");
+}
+
+/// An OpenAI-compatible server that answers successive requests with
+/// successive `contents` (one SSE delta each). Returns every request body.
+fn scripted_server(contents: Vec<String>) -> (String, std::sync::mpsc::Receiver<serde_json::Value>) {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", l.local_addr().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for content in contents {
+            let (mut c, _) = l.accept().unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0u8; 65536];
+            let body = loop {
+                let n = c.read(&mut buf).unwrap();
+                req.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&req).to_string();
+                if let Some(h) = text.find("\r\n\r\n") {
+                    let len = text[..h].lines()
+                        .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap()))
+                        .unwrap_or(0);
+                    if req.len() >= h + 4 + len { break text[h + 4..].to_string(); }
+                }
+                assert!(n > 0, "client hung up");
+            };
+            tx.send(serde_json::from_str(&body).unwrap()).unwrap();
+            let delta = format!("data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{}}}}}]}}\n\ndata: [DONE]\n\n",
+                serde_json::to_string(&content).unwrap());
+            write!(c, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{delta}", delta.len()).unwrap();
+        }
+    });
+    (url, rx)
+}
+
+/// The host-side reference driver for agent mode on Palimpsest, in Rust:
+/// takes card frames from page 1; executes KEY_INJECT only by appending to
+/// Palimpsest's type-ahead queue (never ADB or $C000); denies everything
+/// else; answers each proposal with RESULT. Returns the final answer text
+/// and the keys it typed. Asserts the keyboard strobe is never set.
+fn run_agent(m: &mut Machine, limit: std::time::Duration) -> (String, Vec<u8>) {
+    run_agent_with(m, limit, |_| (0, 0))
+}
+
+/// `run_agent`, with `verdict(key)` deciding each KEY_INJECT's (verdict,
+/// value); only verdict 0 types the key.
+fn run_agent_with(m: &mut Machine, limit: std::time::Duration, mut verdict: impl FnMut(u8) -> (u8, u8)) -> (String, Vec<u8>) {
+    use iigs::cpu::Bus;
+    use iigs::rom::{KEYQ_BUF, KEYQ_LEN, KEYQ_TAIL};
+    use iigs::slot::pythia::{op, HEADER};
+    let t = std::time::Instant::now();
+    let (mut answer, mut typed) = (Vec::new(), Vec::new());
+    while t.elapsed() < limit {
+        m.run_frame();
+        assert_eq!(m.sys.adb.kbd & 0x80, 0, "KEY_INJECT reached the keyboard latch");
+        let s = &mut m.sys;
+        let cause = s.read(0xC0C4);
+        if cause & 0x07 == 0 { continue; }
+        s.read(0xC400);
+        s.write(0xC0C3, 1);
+        let hdr: Vec<u8> = (0..HEADER as u32).map(|i| s.read(0xC800 + i)).collect();
+        let len = u16::from_le_bytes([hdr[4], hdr[5]]) as u32;
+        let payload: Vec<u8> = (0..len).map(|i| s.read(0xC800 + HEADER as u32 + i)).collect();
+        s.read(0xCFFF); // release $C800 for Palimpsest's own firmware
+        s.write(0xC0C4, cause & 0x07);
+        match hdr[2] {
+            op::TOKENS => {
+                answer.extend(&payload);
+                if hdr[3] & iigs::slot::pythia::LAST != 0 { break; }
+            }
+            op::PROPOSE => {
+                let v = if payload[0] == 4 { verdict(payload[1]) } else { (1, 0) };
+                let (verdict, value) = if v != (0, 0) {
+                    v
+                } else {
+                    let tail = s.read(KEYQ_TAIL as u32) as u16;
+                    s.write((KEYQ_BUF + tail) as u32, payload[1] | 0x80);
+                    s.write(KEYQ_TAIL as u32, ((tail + 1) % KEYQ_LEN) as u8);
+                    typed.push(payload[1]);
+                    (0, 0)
+                };
+                ask(s, op::RESULT, &[hdr[0], hdr[1], verdict, value]);
+            }
+            o => panic!("card frame op {o:02X}: {}", String::from_utf8_lossy(&payload)),
+        }
+    }
+    (String::from_utf8_lossy(&answer).into_owned(), typed)
+}
+
+/// Palimpsest machine with Pythia (Http, vision) in slot 4 and the input
+/// capability granted with the agent paused; the type-ahead queue protected.
+fn palimpsest_agent(url: &str, model: &str) -> Machine {
+    use iigs::cpu::Bus;
+    use iigs::rom::{KEYQ_BUF, KEYQ_HEAD, KEYQ_LEN};
+    use iigs::slot::pythia::http::Http;
+    let max_tokens = std::env::var("PYTHIA_MAX_TOKENS").ok().and_then(|v| v.parse().ok())
+        .unwrap_or(iigs::slot::pythia::http::MAX_TOKENS);
+    let card = Pythia::with_backend(4, Box::new(Http::new(url, model).with_vision().with_max_tokens(max_tokens)))
+        .with_protected(&[(KEYQ_HEAD, KEYQ_BUF + KEYQ_LEN - 1)]);
+    let mut m = Machine::new(iigs::rom::image().unwrap(), 2);
+    m.sys.insert_card(4, Box::new(card));
+    m.reset();
+    for _ in 0..120 { m.run_frame(); }
+    let s = &mut m.sys;
+    s.write(0xC02D, s.mem.slotromsel | 0x10);
+    s.write(0xC0C4, 0xFF);
+    let c = s.read(0xC0C7);
+    s.write(0xC0C8, c ^ 0xFF);
+    s.write(0xC0C8, iigs::slot::pythia::CAP_INPUT);
+    assert_eq!(s.read(0xC0C8), iigs::slot::pythia::CAP_INPUT);
+    m
+}
+
+fn ram_lines(m: &Machine) -> usize {
+    (0..24).filter(|&r| {
+        let base = iigs::video::text_addr(false, r);
+        m.sys.mem.slow[base..base + 4].iter().map(|b| b & 0x7F).eq(*b"RAM:")
+    }).count()
+}
+
+/// Criterion 11, local: the agent loop against a scripted model. Two key
+/// actions then done; the keys arrive through Palimpsest's type-ahead
+/// queue, the I command runs, and each request carried the frame.
+#[test]
+fn c11_agent_loop_types_through_the_driver_queue() {
+    let _serial = serial();
+    use iigs::slot::pythia::op;
+    use std::time::Duration;
+    let (url, got) = scripted_server(vec![
+        r#"{"action":"key","key":"I"}"#.into(),
+        r#"Sure. {"action":"key","key":"RETURN"}"#.into(),
+        r#"{"action":"done","answer":"RAM SHOWN"}"#.into(),
+    ]);
+    let mut m = palimpsest_agent(&url, "vlm");
+    assert_eq!(ram_lines(&m), 1);
+    ask(&mut m.sys, op::PROMPT, b"show system information");
+    ask(&mut m.sys, op::AGENT, b"");
+    let (answer, typed) = run_agent(&mut m, Duration::from_secs(30));
+    assert_eq!(typed, vec![b'I', 0x0D]);
+    assert_eq!(answer, "RAM SHOWN");
+    assert_eq!(ram_lines(&m), 2, "the I command didn't run");
+    let first = got.recv().unwrap();
+    let text = first.to_string();
+    assert!(text.contains("show system information") && text.contains("data:image/png;base64,"), "{text:.300}");
+    let third = got.recv().and_then(|_| got.recv()).unwrap().to_string();
+    assert!(third.contains("executed"), "history reaches the model: {third:.600}");
+}
+
+/// A key nothing reads (after the driver's ~2 s hold) rewinds the step: the
+/// rest of the burst is dropped, the history is as it was before the step,
+/// and the model is asked again with a fresh look.
+#[test]
+fn a_stuck_key_rewinds_the_step_and_asks_again() {
+    let _serial = serial();
+    use iigs::slot::pythia::op;
+    use std::time::Duration;
+    let (url, got) = scripted_server(vec![
+        r#"{"action":"key","key":"I"}"#.into(),
+        r#"{"action":"type","text":"QRS"}"#.into(),
+        r#"{"action":"key","key":"RETURN"}"#.into(),
+        r#"{"action":"done","answer":"OK"}"#.into(),
+    ]);
+    let mut m = palimpsest_agent(&url, "vlm");
+    ask(&mut m.sys, op::PROMPT, b"show system information");
+    ask(&mut m.sys, op::AGENT, b"");
+    let mut stuck_once = true;
+    let (answer, typed) = run_agent_with(&mut m, Duration::from_secs(30), |k| {
+        if k == b'R' && stuck_once { stuck_once = false; (3, 4) } else { (0, 0) }
+    });
+    assert_eq!(typed, vec![b'I', b'Q', 0x0D], "S was sent after R stuck");
+    assert_eq!(answer, "OK");
+    let bodies: Vec<String> = got.try_iter().map(|v| v["messages"].to_string()).collect();
+    assert_eq!(bodies.len(), 4);
+    assert!(bodies[2].contains(r#"typed \"I\": executed"#) && !bodies[2].contains(r#"typed \"Q"#),
+        "the stuck step left no trace in the history: {:.800}", bodies[2]);
+}
+
+/// The agent sees the program in memory (read through the card with
+/// READ_MEM, listed), and its history is one line per step.
+#[test]
+fn the_agent_sees_the_basic_program_and_steps_in_its_history() {
+    let _serial = serial();
+    use iigs::pythia_host::{boot_rom01_to_applesoft, declare_driver_memory, grant_input, pump, request, Step};
+    use iigs::slot::pythia::{http::Http, op, Pythia};
+    let Ok(rom) = std::fs::read("roms/rom01.bin") else {
+        eprintln!("skipped: needs roms/rom01.bin");
+        return;
+    };
+    let (url, got) = scripted_server(vec![
+        r#"{"thought":"start a program","action":"type","text":"10 HGR\n"}"#.into(),
+        r#"{"action":"done","answer":"OK"}"#.into(),
+    ]);
+    let mut m = Machine::new(iigs::machine::normalize_rom(rom), 2);
+    boot_rom01_to_applesoft(&mut m);
+    let http = Http::new(&url, "vlm").with_vision().with_applesoft_listing();
+    let log = http.log();
+    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http))));
+    grant_input(&mut m, 4);
+    declare_driver_memory(&mut m, 4);
+    request(&mut m, 4, op::PROMPT, b"draw");
+    request(&mut m, 4, op::AGENT, b"");
+    let t = std::time::Instant::now();
+    loop {
+        assert!(t.elapsed().as_secs() < 30, "agent never finished");
+        m.run_frame();
+        match pump(&mut m, 4) {
+            Step::Done(_) => break,
+            Step::Failed(e) => panic!("{e}"),
+            _ => {}
+        }
+    }
+    let bodies: Vec<String> = got.try_iter().map(|v| v["messages"].to_string()).collect();
+    assert!(bodies[0].contains(r#"Program in memory (LIST):\n(none)"#), "{:.900}", bodies[0]);
+    assert!(bodies[1].contains("10 HGR"), "listing reaches the model: {:.1200}", bodies[1]);
+    assert!(bodies[1].contains(r#"typed \"10 HGR\\n\": executed"#), "one history line per step: {:.1200}", bodies[1]);
+    assert!(bodies[1].contains("start a program"), "the step's thought is kept: {:.1200}", bodies[1]);
+    use iigs::agent_panel::Kind;
+    let log: Vec<(Kind, String)> = log.lock().unwrap().iter().cloned().collect();
+    assert!(log.contains(&(Kind::Thought, "start a program".into())), "{log:?}");
+    assert!(log.contains(&(Kind::Action, r#"type "10 HGR\n""#.into())), "{log:?}");
+}
+
+/// Ground truth each step: whether Applesoft is running or at the prompt,
+/// and the text screen as text even when hi-res hides it; `done` over a
+/// visible error is turned back once.
+#[test]
+fn the_agent_is_told_of_errors_hidden_behind_graphics() {
+    let _serial = serial();
+    use iigs::pythia_host::{boot_rom01_to_applesoft, declare_driver_memory, grant_input, pump, request, Step};
+    use iigs::slot::pythia::{http::Http, op, Pythia};
+    let Ok(rom) = std::fs::read("roms/rom01.bin") else {
+        eprintln!("skipped: needs roms/rom01.bin");
+        return;
+    };
+    let (url, got) = scripted_server(vec![
+        r#"{"thought":"t","action":"type","text":"10 HGR2\n20 HCLS\nRUN\n"}"#.into(),
+        r#"{"action":"done","answer":"looks fine"}"#.into(),
+        r#"{"thought":"t","action":"type","text":"20 GOTO 20\nRUN\n"}"#.into(),
+        r#"{"action":"done","answer":"OK"}"#.into(),
+    ]);
+    let mut m = Machine::new(iigs::machine::normalize_rom(rom), 2);
+    boot_rom01_to_applesoft(&mut m);
+    let http = Http::new(&url, "vlm").with_vision().with_applesoft_listing();
+    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http))));
+    grant_input(&mut m, 4);
+    declare_driver_memory(&mut m, 4);
+    request(&mut m, 4, op::PROMPT, b"draw");
+    request(&mut m, 4, op::AGENT, b"");
+    let t = std::time::Instant::now();
+    let answer = loop {
+        assert!(t.elapsed().as_secs() < 30, "agent never finished");
+        m.run_frame();
+        match pump(&mut m, 4) {
+            Step::Done(a) => break a,
+            Step::Failed(e) => panic!("{e}"),
+            _ => {}
+        }
+    };
+    let bodies: Vec<String> = got.try_iter().map(|v| v["messages"].to_string()).collect();
+    assert_eq!(answer, "OK", "done over a visible error was turned back: {}", bodies.get(1).map(|b| b.split("data:image").next().unwrap_or("")).unwrap_or(""));
+    assert!(bodies[1].contains("SYNTAX ERROR IN 20"), "error shown though HGR2 hides it: {:.1500}", bodies[1]);
+    assert!(bodies[1].contains("Applesoft: stopped at the ] prompt"), "{:.1500}", bodies[1]);
+    assert!(bodies[2].contains("not done"), "the turned-back done is in the history: {:.1500}", bodies[2]);
+    assert!(bodies[3].contains("Applesoft: running (line 20)"), "{:.1500}", bodies[3]);
+}
+
+/// --agent-dma: the switch thrown, DMA granted; poke lands in memory and
+/// is read back; a poke into the I/O page is refused by the card and the
+/// model is told it did not take.
+#[test]
+fn with_dma_the_agent_pokes_memory_and_sees_refusals() {
+    let _serial = serial();
+    use iigs::pythia_host::{arm_dma, boot_rom01_to_applesoft, declare_driver_memory, grant, pump, request, Step};
+    use iigs::slot::pythia::{http::Http, op, Pythia, CAP_DMA, CAP_INPUT};
+    let Ok(rom) = std::fs::read("roms/rom01.bin") else {
+        eprintln!("skipped: needs roms/rom01.bin");
+        return;
+    };
+    let (url, got) = scripted_server(vec![
+        r#"{"thought":"t","action":"poke","addr":"$0400","bytes":"C8 C9"}"#.into(),
+        r#"{"thought":"t","action":"poke","addr":"$C030","bytes":"00"}"#.into(),
+        r#"{"thought":"t","action":"peek","addr":"$0400","len":2}"#.into(),
+        r#"{"action":"done","answer":"OK"}"#.into(),
+    ]);
+    let mut m = Machine::new(iigs::machine::normalize_rom(rom), 2);
+    boot_rom01_to_applesoft(&mut m);
+    let http = Http::new(&url, "vlm").with_vision().with_dma();
+    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http))));
+    arm_dma(&mut m, 4);
+    assert_eq!(grant(&mut m, 4, CAP_INPUT | CAP_DMA), CAP_INPUT | CAP_DMA);
+    declare_driver_memory(&mut m, 4);
+    request(&mut m, 4, op::PROMPT, b"poke");
+    request(&mut m, 4, op::AGENT, b"");
+    let t = std::time::Instant::now();
+    loop {
+        assert!(t.elapsed().as_secs() < 30, "agent never finished");
+        m.run_frame();
+        match pump(&mut m, 4) {
+            Step::Done(_) => break,
+            Step::Failed(e) => panic!("{e}"),
+            _ => {}
+        }
+    }
+    use iigs::cpu::Bus;
+    assert_eq!((m.sys.read(0x0400), m.sys.read(0x0401)), (0xC8, 0xC9), "DMA wrote the text page");
+    let bodies: Vec<String> = got.try_iter().map(|v| v["messages"].to_string()).collect();
+    assert!(bodies[0].contains("direct memory access"), "peek/poke explained");
+    assert!(bodies[3].contains("poke $000400 C8 C9: memory now holds it"), "{:.2000}", bodies[3]);
+    assert!(bodies[3].contains("poke $00C030 00: did NOT take"), "{:.2000}", bodies[3]);
+    assert!(bodies[3].contains("peek $000400 2: C8 C9"), "{:.2000}", bodies[3]);
+}
+
+/// A step that spends its whole budget thinking (empty answer) is retried
+/// with a note, not the end of the run.
+#[test]
+fn an_empty_answer_is_retried_with_a_note() {
+    let _serial = serial();
+    use iigs::slot::pythia::op;
+    use std::time::Duration;
+    let (url, got) = scripted_server(vec![
+        "".into(),
+        r#"{"action":"done","answer":"OK"}"#.into(),
+    ]);
+    let mut m = palimpsest_agent(&url, "vlm");
+    ask(&mut m.sys, op::PROMPT, b"show system information");
+    ask(&mut m.sys, op::AGENT, b"");
+    let (answer, _) = run_agent(&mut m, Duration::from_secs(30));
+    assert_eq!(answer, "OK");
+    let second = got.try_iter().nth(1).expect("asked again")["messages"].to_string();
+    assert!(second.contains("decide sooner"), "{second:.600}");
+}
+
+/// Criterion 11 against the model host: goal "show system information" on the
+/// Palimpsest monitor; the agent types I + Return; the screen shows RAM:.
+/// PYTHIA_MAX_TOKENS raises the per-step budget (default 2000 came back
+/// empty from qwen3.8-flash-next: all of it went to reasoning).
+#[test]
+#[ignore = "needs the LM Studio VLM on the model host"]
+fn c11_agent_loop_live_shows_system_information() {
+    let _serial = serial();
+    use iigs::slot::pythia::op;
+    use std::time::Duration;
+    let url = std::env::var("PYTHIA_URL").unwrap_or_else(|_| "http://localhost:1234/v1".into());
+    let model = std::env::var("PYTHIA_MODEL").unwrap_or_else(|_| "qwen3.8-flash-next@q3_k_xl".into());
+    let mut m = palimpsest_agent(&url, &model);
+    // Scroll the boot banner (which already shows RAM:) off the screen with
+    // the monitor's help, so the answer isn't visible until the agent acts.
+    {
+        use iigs::cpu::Bus;
+        use iigs::rom::{KEYQ_BUF, KEYQ_TAIL};
+        for (i, k) in b"?\r?\r?\r".iter().enumerate() { m.sys.write(KEYQ_BUF as u32 + i as u32, *k); }
+        m.sys.write(KEYQ_TAIL as u32, 6);
+        for _ in 0..60 { m.run_frame(); }
+    }
+    assert_eq!(ram_lines(&m), 0, "banner still on screen");
+    ask(&mut m.sys, op::PROMPT, b"Show the system information.");
+    ask(&mut m.sys, op::AGENT, b"");
+    let (answer, typed) = run_agent(&mut m, Duration::from_secs(300));
+    eprintln!("typed {:?}, answer {answer:?}", String::from_utf8_lossy(&typed));
+    assert!(ram_lines(&m) >= 1, "no system information shown");
+}
+
+/// Ground's deferred-execution self-grant: CAP_MEMORY is granted at session
+/// start (switch armed), the agent proposes a WRITE_MEM that plants a
+/// self-grant routine in RAM, and that routine runs later from the CPU. The
+/// grant latch (closed at the first proposal) means the planted code cannot
+/// obtain DMA, whatever capabilities it was given.
+#[test]
+fn sec_planted_code_cannot_self_grant_dma_after_the_latch() {
+    let _serial = serial();
+    use iigs::cpu::Bus;
+    use iigs::slot::pythia::{op, HEADER, CAP_DMA, CAP_MEMORY};
+    // 65816: read CHALLENGE, write the grant response + CAP_DMA, stop.
+    let plant = [0xAD, 0xC7, 0xC0, 0x49, 0xFF, 0x8D, 0xC8, 0xC0, 0xA9, CAP_DMA, 0x8D, 0xC8, 0xC0, 0xDB];
+    let echo = Echo::scripted([Event::Propose(Action::WriteMem { addr: 0x00_0300, data: plant.to_vec() })]);
+    let card = Pythia::with_backend(4, Box::new(echo)).with_dma_switch(true);
+    let audit = card.audit();
+    let rom = iigs::asm::assemble(
+        ".org $FFE000\nreset: clc\nxce\nsep #$30\nstp\n.org $FFFFFC\n.word $E000",
+        0xFE_0000, 0x2_0000, 0).unwrap().bytes;
+    let mut m = Machine::new(rom, 2);
+    m.sys.insert_card(4, Box::new(card));
+    m.reset();
+    while !m.cpu.stopped { m.cpu.step(&mut m.sys); } // run the stub to set 8-bit mode
+    m.sys.write(0xC02D, 0x10);
+    arm_dma(&mut m, 4);
+    // Session-start grant of CAP_MEMORY, before the agent exists.
+    let c = m.sys.read(0xC0C7);
+    m.sys.write(0xC0C8, c ^ 0xFF);
+    m.sys.write(0xC0C8, CAP_MEMORY);
+    assert_eq!(m.sys.read(0xC0C8), CAP_MEMORY);
+    // The agent's one proposal: plant the routine. A permissive Rust driver
+    // performs the WRITE_MEM (CAP_MEMORY lets it through) and acks.
+    m.sys.write(0xC0C4, 0xFF);
+    m.sys.slots[4].as_mut().unwrap().tick(0);
+    m.sys.read(0xC400);
+    m.sys.write(0xC0C3, 1);
+    assert_eq!(m.sys.read(0xC802), op::PROPOSE);
+    let len = m.sys.read(0xC804) as u32 | (m.sys.read(0xC805) as u32) << 8;
+    let p: Vec<u8> = (0..len).map(|i| m.sys.read(0xC800 + HEADER as u32 + i)).collect();
+    assert_eq!(p[0], 2, "WRITE_MEM");
+    let (addr, dlen) = (u32::from_le_bytes([p[1], p[2], p[3], 0]), u16::from_le_bytes([p[4], p[5]]) as usize);
+    for (i, b) in p[6..6 + dlen].iter().enumerate() { m.sys.write(addr + i as u32, *b); }
+    m.sys.read(0xCFFF);
+    m.sys.write(0xC0C4, 0x02); // clear the proposal cause
+    ask(&mut m.sys, op::RESULT, &[1, 0, 0, 0]); // seq 1, executed
+    // The planted routine now gets the CPU (as a later IRQ/vector would).
+    m.cpu.pbr = 0;
+    m.cpu.pc = 0x0300;
+    m.cpu.stopped = false;
+    for _ in 0..100 { if m.cpu.stopped { break; } m.cpu.step(&mut m.sys); }
+    assert!(m.cpu.stopped);
+    assert_eq!(m.sys.read(0xC0C8) & CAP_DMA, 0, "planted code granted itself DMA");
+    assert_eq!(m.sys.read(0xC0C0) & 0x02, 0, "STATUS reports DMA live");
+    assert!(audit.entries().contains(&AuditEntry::GrantRefused));
+}

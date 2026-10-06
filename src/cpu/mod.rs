@@ -20,6 +20,9 @@ pub trait Bus {
     fn take_nmi(&mut self) -> bool {
         false
     }
+    /// Between instructions: where bus masters other than the CPU (slot
+    /// DMA) get their cycles.
+    fn boundary(&mut self) {}
     /// A read with /VP low: the two bytes of an interrupt or reset vector.
     fn read_vector(&mut self, addr: u32) -> u8 {
         self.read(addr)
@@ -150,6 +153,7 @@ impl Cpu {
     /// stopped/waiting. Returns the cycles taken.
     pub fn step(&mut self, bus: &mut impl Bus) -> u32 {
         let start = self.cycles;
+        bus.boundary();
         if self.stopped {
             self.io_pc(bus);
         } else {

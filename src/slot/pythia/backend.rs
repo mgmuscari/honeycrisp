@@ -1,0 +1,123 @@
+//! The brain behind the mailbox. The card never blocks on it: requests go
+//! in with `submit`, events come out of `poll`, which returns at once.
+
+use std::collections::VecDeque;
+
+/// A request decoded from a mailbox frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Request {
+    /// Append text to the pending prompt.
+    Prompt(Vec<u8>),
+    Generate,
+    /// Pursue the pending prompt as a goal: look, propose actions, repeat.
+    Agent,
+    Cancel,
+    /// The driver's verdict on proposal `seq` (see `Verdict`), plus the value
+    /// read for a read action.
+    /// The driver's verdict; `data` carries what a READ_MEM read.
+    Result { seq: u16, verdict: u8, value: u8, data: Vec<u8> },
+    /// Prompt context the card hands the backend from its reasoning history
+    /// (digest + recent steps), to seed the next GENERATE/agent prompt.
+    History(Vec<u8>),
+}
+
+/// Something the card should tell the IIgs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    /// A response chunk; `last` ends the stream.
+    Tokens { text: Vec<u8>, last: bool },
+    /// The model's reasoning for the action it is about to propose. The card
+    /// records it in the history; it is never acted on.
+    Reasoning(Vec<u8>),
+    /// An agent action for the driver to vet and perform.
+    Propose(crate::slot::pythia::Action),
+    Error(Vec<u8>),
+    /// Write `data` at `addr` (bank from the IIgs DMA bank register) by bus
+    /// mastering. Only happens with the physical switch on and a session grant.
+    Dma { addr: u16, data: Vec<u8> },
+}
+
+pub trait Backend: Send {
+    fn submit(&mut self, req: Request);
+    fn poll(&mut self) -> Option<Event>;
+    /// True only when a request in flight needs a fresh frame. The card asks
+    /// this before copying anything, so idle frames cost nothing.
+    fn wants_frame(&self) -> bool { false }
+    /// Deliver a display frame (vision tap), 0x00RRGGBB, `w` x `h`. Called on
+    /// the emulation thread, only while `wants_frame` is true.
+    fn frame(&mut self, _px: &[u32], _w: usize, _h: usize) {}
+}
+
+/// Deterministic backend for tests: GENERATE streams the prompt back, one
+/// word (with its trailing space) per chunk. Scripted events go out first,
+/// before anything generated.
+#[derive(Default)]
+pub struct Echo {
+    prompt: Vec<u8>,
+    out: VecDeque<Event>,
+    pub results: Vec<Request>,
+}
+
+impl Echo {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Queue events as if the model had produced them (agent proposals).
+    pub fn scripted(events: impl IntoIterator<Item = Event>) -> Self {
+        Echo { out: events.into_iter().collect(), ..Self::default() }
+    }
+}
+
+impl Backend for Echo {
+    fn submit(&mut self, req: Request) {
+        match req {
+            Request::Prompt(t) => self.prompt.extend(t),
+            Request::Generate => {
+                let text = std::mem::take(&mut self.prompt);
+                let mut words: Vec<&[u8]> = text.split_inclusive(|&b| b == b' ').collect();
+                if words.is_empty() { words.push(&[]); }
+                let n = words.len();
+                for (i, w) in words.into_iter().enumerate() {
+                    self.out.push_back(Event::Tokens { text: w.to_vec(), last: i + 1 == n });
+                }
+            }
+            // No model behind Echo: the agent gives up at once.
+            Request::Agent => self.out.push_back(Event::Tokens { text: Vec::new(), last: true }),
+            Request::Cancel => self.out.retain(|e| !matches!(e, Event::Tokens { .. })),
+            r @ Request::Result { .. } => self.results.push(r),
+            Request::History(_) => {}
+        }
+    }
+
+    fn poll(&mut self) -> Option<Event> {
+        self.out.pop_front()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn echo_streams_the_prompt_word_by_word() {
+        let mut e = Echo::new();
+        e.submit(Request::Prompt(b"HELLO ".to_vec()));
+        e.submit(Request::Prompt(b"PYTHIA".to_vec()));
+        assert_eq!(e.poll(), None, "nothing until GENERATE");
+        e.submit(Request::Generate);
+        assert_eq!(e.poll(), Some(Event::Tokens { text: b"HELLO ".to_vec(), last: false }));
+        assert_eq!(e.poll(), Some(Event::Tokens { text: b"PYTHIA".to_vec(), last: true }));
+        assert_eq!(e.poll(), None);
+    }
+
+    #[test]
+    fn cancel_drops_unsent_tokens() {
+        let mut e = Echo::new();
+        e.submit(Request::Prompt(b"A B C".to_vec()));
+        e.submit(Request::Generate);
+        e.poll();
+        e.submit(Request::Cancel);
+        assert_eq!(e.poll(), None);
+    }
+}

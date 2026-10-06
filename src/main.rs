@@ -22,6 +22,13 @@ const USAGE: &str = "usage: iigs [--rom FILE] [--disk FILE] [--disk2 FILE] [--ra
                     (default: images are never modified)
 
   --joystick        start in joystick mode (F11 toggles)
+  --pythia          plug the Pythia AI card into slot 4
+  --agent GOAL      boot ROM 01 to Applesoft and let the agent pursue GOAL
+                    (implies --pythia; Http backend via PYTHIA_URL/_MODEL/
+                    _MAX_TOKENS; CAP_INPUT granted at start = code-equivalent)
+  --agent-steps N   agent step cap (default 40)
+  --agent-dma       throw the card's DMA switch and grant DMA: the agent
+                    gets peek/poke (memory only; never $C000-$CFFF)
 
 Keys: F12 = Reset, Cmd = Open-Apple, Option = Option.
 F11 = joystick mode: arrows move the stick, Open-Apple/Option are buttons 0/1.
@@ -37,10 +44,15 @@ struct Args {
     screenshot: Option<String>,
     writeback: bool,
     joystick: bool,
+    pythia: bool,
+    agent: Option<String>,
+    agent_steps: usize,
+    /// Throw the DMA switch and grant DMA: the agent may peek and poke.
+    agent_dma: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
-    let mut a = Args { rom: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None, writeback: false, joystick: false };
+    let mut a = Args { rom: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None, writeback: false, joystick: false, pythia: false, agent: None, agent_steps: 40, agent_dma: false };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         let mut val = || it.next().ok_or(format!("{arg} needs a value"));
@@ -55,6 +67,10 @@ fn parse_args() -> Result<Args, String> {
             "--type-delay" => a.type_delay = val()?.parse().map_err(|e| format!("--type-delay: {e}"))?,
             "--writeback" => a.writeback = true,
             "--joystick" => a.joystick = true,
+            "--pythia" => a.pythia = true,
+            "--agent" => { a.agent = Some(val()?); a.pythia = true; }
+            "--agent-dma" => a.agent_dma = true,
+            "--agent-steps" => a.agent_steps = val()?.parse().map_err(|e| format!("--agent-steps: {e}"))?,
             "-h" | "--help" => return Err(USAGE.into()),
             _ => return Err(format!("unknown argument {arg}\n{USAGE}")),
         }
@@ -91,6 +107,9 @@ fn build_machine(args: &Args) -> Result<Machine, String> {
         return Err(format!("ROM must be 128 KB or 256 KB, got {} bytes", rom.len()));
     }
     let mut m = Machine::new(iigs::machine::normalize_rom(rom), (args.ram_kb / 64).max(2));
+    if args.pythia && args.agent.is_none() {
+        m.sys.insert_card(4, Box::new(iigs::slot::pythia::Pythia::new(4)));
+    }
     for (i, d) in args.disks.iter().enumerate() {
         if let Some(p) = d {
             let img = std::fs::read(p).map_err(|e| format!("{p}: {e}"))?;
@@ -283,10 +302,14 @@ fn run_headless(m: &mut Machine, args: &Args, frames: u64) -> Result<(), String>
 }
 
 fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
+    // Agent mode: the agent's log in a panel to the right of the screen.
+    let panel_w = if args.agent.is_some() { 460 } else { 0 };
+    let win_w = FB_W + panel_w;
+    let win_h = FB_H * 2;
     let mut window = Window::new(
         "Apple IIgs",
-        FB_W,
-        FB_H * 2,
+        win_w,
+        win_h,
         WindowOptions { scale: Scale::X1, resize: true, ..WindowOptions::default() },
     )
     .map_err(|e| e.to_string())?;
@@ -299,11 +322,52 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
     }));
     let stream = start_audio(audio.clone());
     let mut typist = Typist { queue: args.typed.bytes().collect(), wait: args.type_delay };
-    let mut screen = vec![0u32; FB_W * FB_H * 2];
+    let mut screen = vec![0u32; win_w * win_h];
+    let font = iigs::video::Font::load();
+    let mut panel = iigs::agent_panel::Panel::new(panel_w.max(100));
+    let mut agent_log: Option<iigs::agent_panel::AgentLog> = None;
     let mut joystick = args.joystick;
     let mut capture = capture::Capture::default();
     let mut chord_was_down = false;
     let mut title = String::new();
+    // Agent demo: boot ROM 01 to Applesoft, plug in the Http-backed card,
+    // grant input (code-equivalent), and let the agent pursue the goal.
+    let mut agent_slot = None;
+    if let Some(goal) = &args.agent {
+        use iigs::pythia_host as host;
+        eprintln!("[pythia] booting ROM 01 to Applesoft...");
+        host::boot_rom01_to_applesoft(m);
+        let url = std::env::var("PYTHIA_URL").unwrap_or_else(|_| "http://localhost:1234/v1".into());
+        let url = url.trim_end_matches("/chat/completions").to_string();
+        let model = std::env::var("PYTHIA_MODEL").unwrap_or_else(|_| "qwen3.6-35b-a3b-ud-mlx".into());
+        let max_tokens = std::env::var("PYTHIA_MAX_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(4000);
+        let mut backend = iigs::slot::pythia::http::Http::new(&url, &model).with_vision().with_applesoft_listing().with_max_tokens(max_tokens).with_max_steps(args.agent_steps);
+        if args.agent_dma { backend = backend.with_dma(); }
+        agent_log = Some(backend.log());
+        panel.push(iigs::agent_panel::Kind::Info, &format!("goal: {goal}"), win_h);
+        m.sys.insert_card(4, Box::new(iigs::slot::pythia::Pythia::with_backend(4, Box::new(backend))));
+        eprintln!("[pythia] CAP_INPUT granted (code-equivalent: the agent can type anything); model {model} at {url}");
+        if args.agent_dma {
+            // The physical arm edge and the grant, both inside the trust window.
+            host::arm_dma(m, 4);
+            let caps = host::grant(m, 4, iigs::slot::pythia::CAP_INPUT | iigs::slot::pythia::CAP_DMA);
+            eprintln!("[pythia] DMA switch on, CAP_DMA granted (caps {caps:02X}): the agent may poke any bank-0 memory outside $C000-$CFFF");
+            panel.push(iigs::agent_panel::Kind::Info, "DMA on: the agent can peek and poke memory", win_h);
+        } else {
+            host::grant_input(m, 4);
+        }
+        host::declare_driver_memory(m, 4);
+        host::request(m, 4, iigs::slot::pythia::op::PROMPT, goal.as_bytes());
+        host::request(m, 4, iigs::slot::pythia::op::AGENT, b"");
+        agent_slot = Some(4u8);
+    }
+    // What the agent is doing, for the window title: keys typed so far, the
+    // last one, and how long since the model last acted (it thinks between).
+    let mut agent_keys = 0u32;
+    let mut agent_last: Option<u8> = None;
+    let mut agent_since = Instant::now();
+    // How the agent ended, for the title: "done: <answer>" or "failed: <why>".
+    let mut agent_end: Option<String> = None;
     while window.is_open() {
         let shift = window.is_key_down(Key::LeftShift) || window.is_key_down(Key::RightShift);
         let ctrl = window.is_key_down(Key::LeftCtrl) || window.is_key_down(Key::RightCtrl);
@@ -355,7 +419,20 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
             m.sys.paddles[0] = 128;
             m.sys.paddles[1] = 128;
         }
-        let new_title = format!("Apple IIgs{}{}",
+        let agent = if args.agent.is_none() {
+            String::new()
+        } else if let Some(end) = &agent_end {
+            let end: String = end.chars().take(80).collect();
+            format!("  [agent {end}  ·  {agent_keys} keys typed]")
+        } else {
+            let last = match agent_last {
+                Some(13) => "  last: Return".to_string(),
+                Some(k) => format!("  last: '{}'", (k & 0x7F) as char),
+                None => String::new(),
+            };
+            format!("  [agent: thinking {}s  ·  {agent_keys} keys typed{last}]", agent_since.elapsed().as_secs())
+        };
+        let new_title = format!("Apple IIgs{agent}{}{}",
             if joystick { "  [joystick: arrows, F11 off]" } else { "" },
             if capture.active() { "  [mouse captured: Ctrl+Cmd releases]" } else { "" });
         if new_title != title {
@@ -371,12 +448,22 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
             }
             window.set_cursor_visibility(false);
         } else if let Some((x, y)) = window.get_mouse_pos(MouseMode::Clamp) {
-            // Absolute pointer: map the host pointer to a framebuffer pixel
-            // (the frame is stretched to the window) and steer the guest there.
+            // Absolute pointer: map the host pointer to a buffer pixel (the
+            // buffer is stretched to the window) and steer the guest there,
+            // unless it is over the agent panel: wheel and scrollbar there.
             let (ww, wh) = window.get_size();
-            let fx = (x * FB_W as f32 / ww.max(1) as f32) as i32;
-            let fy = (y * FB_H as f32 / wh.max(1) as f32) as i32;
-            m.mouse_to(fx, fy, button);
+            let bx = (x * win_w as f32 / ww.max(1) as f32) as usize;
+            let by = (y * win_h as f32 / wh.max(1) as f32) as usize;
+            if bx >= FB_W && panel_w > 0 {
+                if let Some((_, dy)) = window.get_scroll_wheel() {
+                    panel.scroll(-(dy / 6.0).round() as isize, win_h);
+                }
+                if button && panel.on_bar(bx - FB_W, panel_w) {
+                    panel.drag_to(by.min(win_h - 1), win_h);
+                }
+            } else {
+                m.mouse_to(bx as i32, (by / 2) as i32, button);
+            }
             let inside = window.get_mouse_pos(MouseMode::Discard).is_some();
             window.set_cursor_visibility(!(inside && m.guest_pointer().is_some()));
         }
@@ -392,10 +479,44 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
             a.q.extend(m.sys.sound.samples.drain(..));
         }
         for (y, row) in m.sys.fb.chunks(FB_W).enumerate() {
-            screen[(2 * y) * FB_W..(2 * y + 1) * FB_W].copy_from_slice(row);
-            screen[(2 * y + 1) * FB_W..(2 * y + 2) * FB_W].copy_from_slice(row);
+            screen[(2 * y) * win_w..(2 * y) * win_w + FB_W].copy_from_slice(row);
+            screen[(2 * y + 1) * win_w..(2 * y + 1) * win_w + FB_W].copy_from_slice(row);
         }
-        window.update_with_buffer(&screen, FB_W, FB_H * 2).map_err(|e| e.to_string())?;
+        if let Some(slot) = agent_slot {
+            match iigs::pythia_host::pump(m, slot) {
+                iigs::pythia_host::Step::Done(a) => {
+                    eprintln!("[pythia] done: {a}");
+                    panel.push(iigs::agent_panel::Kind::End, &format!("done: {a}  (keyboard is yours)"), win_h);
+                    agent_slot = None;
+                    agent_end = Some(format!("done: {a}"));
+                    iigs::pythia_host::release_input(m);
+                }
+                iigs::pythia_host::Step::Failed(e) => {
+                    eprintln!("[pythia] error: {e}");
+                    panel.push(iigs::agent_panel::Kind::Problem, &format!("failed: {e}  (keyboard is yours)"), win_h);
+                    agent_slot = None;
+                    agent_end = Some(format!("failed: {e} (see terminal)"));
+                    iigs::pythia_host::release_input(m);
+                }
+                iigs::pythia_host::Step::Typed(k) => {
+                    agent_keys += 1;
+                    agent_last = Some(k);
+                    agent_since = Instant::now();
+                }
+                iigs::pythia_host::Step::Refused => {
+                    eprintln!("[pythia] a proposal was refused");
+                    panel.push(iigs::agent_panel::Kind::Problem, "a proposal was refused", win_h);
+                }
+                _ => {}
+            }
+        }
+        if panel_w > 0 {
+            if let Some(log) = &agent_log {
+                for (kind, text) in log.lock().unwrap().drain(..) { panel.push(kind, &text, win_h); }
+            }
+            panel.draw(&mut screen, win_w, FB_W, panel_w, win_h, &font);
+        }
+        window.update_with_buffer(&screen, win_w, win_h).map_err(|e| e.to_string())?;
     }
     drop(stream);
     if let (Some(path), Some(log)) = (doc_log, m.sys.sound.log.take()) {

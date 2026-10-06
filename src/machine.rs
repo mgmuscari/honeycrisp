@@ -44,12 +44,15 @@ pub struct Machine {
     pub cpu: Cpu,
     pub sys: System,
     mouse_button: bool,
+    /// Host-driver state: pumps a key proposal has been held against a full
+    /// input queue (see `pythia_host::pump`).
+    pub key_hold: u32,
 }
 
 impl Machine {
     /// `ram_banks` counts all fast RAM banks (2 = the stock 128 KB board).
     pub fn new(rom: Vec<u8>, ram_banks: usize) -> Self {
-        let mut m = Machine { cpu: Cpu::new(), sys: System::new(rom, ram_banks), mouse_button: false };
+        let mut m = Machine { cpu: Cpu::new(), sys: System::new(rom, ram_banks), mouse_button: false, key_hold: 0 };
         m.reset();
         m
     }

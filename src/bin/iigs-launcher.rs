@@ -30,6 +30,9 @@ struct Config {
     ram_kb: usize,
     joystick: bool,
     changes: Changes,
+    /// Some = agent mode: boot ROM 01 to Applesoft and pursue this goal.
+    #[serde(default)]
+    agent_goal: Option<String>,
 }
 
 impl Config {
@@ -41,6 +44,7 @@ impl Config {
             ram_kb: 1152,
             joystick: false,
             changes: Changes::PrivateCopy,
+            agent_goal: None,
         }
     }
 }
@@ -126,6 +130,9 @@ fn launch(cfg: &Config) -> Result<Child, String> {
     }
     if cfg.joystick {
         cmd.arg("--joystick");
+    }
+    if let Some(goal) = &cfg.agent_goal {
+        cmd.arg("--agent").arg(goal);
     }
     cmd.arg("--ram").arg(cfg.ram_kb.to_string());
     cmd.spawn().map_err(|e| format!("could not start {}: {e}", emulator_path().display()))
@@ -343,6 +350,19 @@ impl App {
             if ui.checkbox(&mut cfg.joystick, "Start in joystick mode (arrows = stick)").changed() {
                 changed = true;
             }
+            ui.end_row();
+
+            ui.label("Agent");
+            ui.vertical(|ui| {
+                let mut on = cfg.agent_goal.is_some();
+                if ui.checkbox(&mut on, "Pythia agent drives Applesoft (ROM 01)").changed() {
+                    cfg.agent_goal = on.then(|| cfg.agent_goal.take().unwrap_or_default());
+                    changed = true;
+                }
+                if let Some(goal) = &mut cfg.agent_goal {
+                    if ui.text_edit_singleline(goal).changed() { changed = true; }
+                }
+            });
             ui.end_row();
         });
 
