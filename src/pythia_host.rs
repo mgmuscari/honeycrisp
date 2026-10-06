@@ -251,6 +251,37 @@ mod tests {
         assert!(screen_has(&m, "PRINT 2+2") && screen(&m).lines().any(|l| l.trim() == "4"), "{}", screen(&m));
     }
 
+    /// Live: the Http agent drives Applesoft on ROM 01 to print 4.
+    /// PYTHIA_URL / PYTHIA_MODEL / PYTHIA_MAX_TOKENS as in the demo.
+    #[test]
+    #[ignore = "needs the LM Studio VLM on the model host"]
+    fn agent_prints_four_in_applesoft_live() {
+        use crate::slot::pythia::http::Http;
+        use crate::slot::pythia::{op, Pythia};
+        let Some(mut m) = rom01() else { return };
+        boot_rom01_to_applesoft(&mut m);
+        let url = std::env::var("PYTHIA_URL").unwrap_or_else(|_| "http://localhost:1234/v1".into());
+        let url = url.trim_end_matches("/chat/completions").to_string();
+        let model = std::env::var("PYTHIA_MODEL").unwrap_or_else(|_| "qwen3.8-flash-next@q3_k_xl".into());
+        let mt = std::env::var("PYTHIA_MAX_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(6000);
+        let backend = Http::new(&url, &model).with_vision().with_max_tokens(mt).with_max_steps(40);
+        m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(backend))));
+        grant_input(&mut m, 4);
+        declare_driver_memory(&mut m, 4);
+        request(&mut m, 4, op::PROMPT,
+            b"This is an Apple II Applesoft BASIC prompt (]). Make it display the number 4. \
+              Type a short BASIC statement one key at a time and end with RETURN.");
+        request(&mut m, 4, op::AGENT, b"");
+        let t = std::time::Instant::now();
+        while t.elapsed() < std::time::Duration::from_secs(180) {
+            m.run_frame();
+            if let Step::Done(a) = pump(&mut m, 4) { eprintln!("done: {a}"); break; }
+            if screen(&m).lines().any(|l| l.trim() == "4") { break; }
+        }
+        eprintln!("{}", screen(&m));
+        assert!(screen(&m).lines().any(|l| l.trim() == "4"), "{}", screen(&m));
+    }
+
     #[test]
     fn rom01_reaches_the_applesoft_prompt() {
         let Some(mut m) = rom01() else {
