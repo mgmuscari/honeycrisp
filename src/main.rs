@@ -13,7 +13,7 @@ const USAGE: &str = "usage: iigs [--rom FILE] [--disk FILE] [--disk2 FILE] [--ra
   --disk FILE       140 KB 5.25\" image (.dsk/.do DOS order, .po ProDOS order)
   --ram KB          fast RAM incl. the 128 KB on board (default 1152 = 1 MB card)
   --frames N        run headless for N frames, then exit
-  --type TEXT       keystrokes to inject (headless or windowed); \\n = Return, \\w = wait 10 s
+  --type TEXT       keystrokes to inject (headless or windowed); \\n = Return, \\w = wait 10 s, \\xHH = byte
   --type-delay N    frames to wait before typing (default 30)
   --screenshot OUT  write the final frame as PNG (headless)
 
@@ -40,7 +40,7 @@ fn parse_args() -> Result<Args, String> {
             "--disk2" => a.disks[1] = Some(val()?),
             "--ram" => a.ram_kb = val()?.parse().map_err(|e| format!("--ram: {e}"))?,
             "--frames" => a.frames = Some(val()?.parse().map_err(|e| format!("--frames: {e}"))?),
-            "--type" => a.typed = val()?.replace("\\n", "\r").replace("\\w", "\0"),
+            "--type" => a.typed = unescape(&val()?),
             "--screenshot" => a.screenshot = Some(val()?),
             "--type-delay" => a.type_delay = val()?.parse().map_err(|e| format!("--type-delay: {e}"))?,
             "-h" | "--help" => return Err(USAGE.into()),
@@ -48,6 +48,26 @@ fn parse_args() -> Result<Args, String> {
         }
     }
     Ok(a)
+}
+
+/// `\n` Return, `\w` wait 10 s (sent as NUL), `\xHH` any byte.
+fn unescape(s: &str) -> String {
+    let mut out = String::new();
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c != '\\' { out.push(c); continue; }
+        match it.next() {
+            Some('n') => out.push('\r'),
+            Some('w') => out.push('\0'),
+            Some('x') => {
+                let h: String = it.by_ref().take(2).collect();
+                out.push(u8::from_str_radix(&h, 16).unwrap_or(b'?') as char);
+            }
+            Some(o) => { out.push('\\'); out.push(o); }
+            None => out.push('\\'),
+        }
+    }
+    out
 }
 
 fn build_machine(args: &Args) -> Result<Machine, String> {
@@ -76,6 +96,9 @@ struct Typist {
 
 impl Typist {
     fn tick(&mut self, m: &mut Machine) {
+        if self.wait == 1 {
+            m.sys.adb.modifiers = 0; // release any held Control
+        }
         if self.wait > 0 {
             self.wait -= 1;
             return;
@@ -85,6 +108,10 @@ impl Typist {
             if c == 0 {
                 self.wait = 600;
                 return;
+            }
+            // Control characters are typed with Control held ($C025 bit 1).
+            if (1..0x1B).contains(&c) && c != b'\r' && c != b'\t' && c != 8 {
+                m.sys.adb.modifiers |= iigs::adb::modkey::CONTROL;
             }
             m.sys.adb.key_down(c);
             m.sys.adb.key_up();
