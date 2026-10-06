@@ -99,8 +99,13 @@ GS/OS doesn't need; ProDOS 8 mouse software would.
 card-enforced mandatory deny set, so the mediated path can never read
 CHALLENGE or write CAPS. Page 1 holds one card frame at a time (not a ring).
 ERROR frames carry `[code, message…]`. Op `AGENT` (`$06`) starts the agent
-loop with the pending PROMPT as the goal. A driver must touch `$CFFF` after
-using the mailbox: firmware running from internal `$C800` ROM otherwise
+loop with the pending PROMPT as the goal. Reasoning-history ops: `HISTORY_READ`
+(`$07`) copies the store into a `HISTORY` (`$85`) frame, `CLEAR` (`$08`) empties
+it, `KEEP` (`$09`) lifts a KILL quarantine (the driver rings it only after a
+hardware-`$C000` confirm). The flags byte is `header-version (1) << 4 | flags`;
+a request with any other version nibble gets a `BAD_VERSION` error. A driver
+must touch `$CFFF` after using the mailbox: firmware running from internal
+`$C800` ROM otherwise
 reads mailbox bytes.
 
 - **Slot ROM `$Cn00`:** identification bytes that do *not* match the ProDOS
