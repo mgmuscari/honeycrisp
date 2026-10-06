@@ -13,6 +13,7 @@ pub mod sound;
 pub mod scc;
 pub mod iwm;
 pub mod drive35;
+pub mod slot;
 pub mod system;
 pub mod machine;
 pub mod rom;

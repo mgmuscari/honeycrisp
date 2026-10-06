@@ -1,0 +1,165 @@
+//! The slot bus: seven peripheral slots on the Mega II side.
+//!
+//! [SCH] sheet 6: SLOTMAKER (UE11) decodes the Mega II's S0-S5 into /DEV1-7,
+//! /IOSEL1-7, /IOSTRB and the per-slot internal-vs-card selects; sheets 2/6:
+//! slot cycles run on the Mega II's 1 MHz clocks, so every card access is
+//! charged as a slow cycle.
+//!
+//! NOT-FROM-SCHEMATIC [GK, verify against ROM]: `$C02D` bit *n* = 1 hands
+//! slot *n*'s $C0n0, $Cn00 and $C800 spaces to the card; 0 keeps the
+//! built-in port. INTCXROM ($C007) forces internal ROM for $C100-$CFFF.
+//! The $C800 window follows the Apple II convention: it belongs to whichever
+//! slot's $Cn00 page was touched last, and an access to $CFFF releases it.
+
+/// A peripheral card. Each access method is one bus cycle of the matching
+/// select line; `write` is `Some(v)` on a write cycle, and the returned byte
+/// is what the card drives onto the data bus on a read cycle.
+pub trait SlotCard {
+    /// /DEVSEL: $C080+n*16 .. +15. `reg` is 0-15.
+    fn devsel(&mut self, reg: u8, write: Option<u8>, now: u64) -> u8;
+    /// /IOSEL: $Cn00-$CnFF. `off` is the low byte.
+    fn iosel(&mut self, off: u8, write: Option<u8>, now: u64) -> u8;
+    /// /IOSTROBE: $C800-$CFFF while this card owns the window. `off` is 0-$7FF.
+    fn iostrobe(&mut self, off: u16, write: Option<u8>, now: u64) -> u8;
+    /// /IRQ (open collector, wire-OR).
+    fn irq(&self) -> bool {
+        false
+    }
+    /// Called as emulated time advances (once per scanline).
+    fn tick(&mut self, _now: u64) {}
+    /// /RST.
+    fn reset(&mut self) {}
+}
+
+pub type Card = Box<dyn SlotCard + Send>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cpu::Bus;
+    use crate::system::{System, TICKS_SLOW};
+
+    /// A plain card: ROM page of `0x40 ^ off`, 2K of $C800 RAM, devsel reg 0
+    /// reads the reset count, a write to reg 1 sets /IRQ to bit 0.
+    #[derive(Default)]
+    struct Plain {
+        ram: Vec<u8>,
+        resets: u8,
+        irq: bool,
+    }
+
+    impl SlotCard for Plain {
+        fn devsel(&mut self, reg: u8, write: Option<u8>, _now: u64) -> u8 {
+            match (reg, write) {
+                (1, Some(v)) => { self.irq = v & 1 != 0; 0 }
+                (0, None) => self.resets,
+                _ => 0x5A,
+            }
+        }
+        fn iosel(&mut self, off: u8, _write: Option<u8>, _now: u64) -> u8 {
+            0x40 ^ off
+        }
+        fn iostrobe(&mut self, off: u16, write: Option<u8>, _now: u64) -> u8 {
+            if self.ram.is_empty() { self.ram = vec![0; 0x800]; }
+            if let Some(v) = write { self.ram[off as usize] = v; }
+            self.ram[off as usize]
+        }
+        fn irq(&self) -> bool {
+            self.irq
+        }
+        fn reset(&mut self) {
+            self.resets += 1;
+            self.irq = false;
+        }
+    }
+
+    /// Internal ROM filled with $EE so card bytes are distinguishable.
+    fn sys() -> System {
+        let mut s = System::new(vec![0xEE; 0x2_0000], 2);
+        s.reset();
+        s.insert_card(4, Box::new(Plain::default()));
+        s
+    }
+
+    #[test]
+    fn c02d_bit_selects_card_rom_page() {
+        let mut s = sys();
+        s.write(0x00_C02D, 0x00);
+        assert_eq!(s.read(0x00_C400), 0xEE, "bit 4 clear: internal ROM");
+        s.write(0x00_C02D, 0x10);
+        assert_eq!(s.read(0x00_C400), 0x40, "bit 4 set: card ROM");
+        assert_eq!(s.read(0xE0_C405), 0x45, "bank E0 sees the slots too");
+        assert_eq!(s.read(0x00_C500), 0xEE, "empty slot 5 stays internal");
+    }
+
+    #[test]
+    fn intcxrom_overrides_slot_select() {
+        let mut s = sys();
+        s.write(0x00_C02D, 0x10);
+        s.write(0x00_C007, 0);
+        assert_eq!(s.read(0x00_C400), 0xEE);
+        s.write(0x00_C006, 0);
+        assert_eq!(s.read(0x00_C400), 0x40);
+    }
+
+    #[test]
+    fn c800_window_selected_by_cn00_and_released_by_cfff() {
+        let mut s = sys();
+        s.write(0x00_C02D, 0x10);
+        assert_eq!(s.read(0x00_C800), 0xEE, "no owner yet");
+        s.write(0x00_C800, 0x77);
+        s.read(0x00_C4FF);
+        s.write(0x00_C800, 0x99);
+        assert_eq!(s.read(0x00_C800), 0x99, "card RAM after $C4xx access");
+        assert_eq!(s.read(0x00_CFFE), 0x00);
+        s.read(0x00_CFFF);
+        assert_eq!(s.read(0x00_C800), 0xEE, "$CFFF released the window");
+        s.read(0x00_C400);
+        assert_eq!(s.read(0x00_C800), 0x99, "reselected; the earlier write went nowhere");
+        s.read(0x00_C300);
+        assert_eq!(s.read(0x00_C800), 0xEE, "touching another slot's page moves the window");
+    }
+
+    #[test]
+    fn devsel_routes_c0c0_when_selected() {
+        let mut s = sys();
+        assert_eq!(s.read(0x00_C0C2), 0, "deselected: card not addressed");
+        s.write(0x00_C02D, 0x10);
+        assert_eq!(s.read(0x00_C0C2), 0x5A);
+        assert_eq!(s.read(0x00_C0D2), 0, "slot 5 empty");
+    }
+
+    #[test]
+    fn card_accesses_are_slow_cycles() {
+        let mut s = sys();
+        s.write(0x00_C02D, 0x10);
+        let t = s.ticks;
+        s.read(0x00_C400);
+        assert!(s.ticks - t >= TICKS_SLOW, "{}", s.ticks - t);
+    }
+
+    #[test]
+    fn card_irq_is_ored_into_the_line_and_reset_reaches_cards() {
+        let mut s = sys();
+        s.write(0x00_C02D, 0x10);
+        assert!(!s.irq_line());
+        s.write(0x00_C0C1, 1);
+        assert!(s.irq_line());
+        // /IRQ is wired to the slot whatever $C02D says.
+        s.write(0x00_C02D, 0x00);
+        assert!(s.irq_line());
+        s.reset();
+        assert!(!s.irq_line());
+        s.write(0x00_C02D, 0x10);
+        assert_eq!(s.read(0x00_C0C0), 2, "reset at insert and once more");
+    }
+
+    #[test]
+    fn idle_system_without_cards_decodes_as_before() {
+        let mut s = System::new(vec![0xEE; 0x2_0000], 2);
+        s.reset();
+        s.write(0x00_C02D, 0xFF);
+        assert_eq!(s.read(0x00_C400), 0xEE);
+        assert_eq!(s.read(0x00_C800), 0xEE);
+    }
+}

@@ -12,6 +12,7 @@ use crate::iwm::Iwm;
 use crate::mem::{Memory, Target};
 use crate::rtc::Rtc;
 use crate::scc::Scc;
+use crate::slot::Card;
 use crate::sound::Sound;
 use crate::video::{Renderer, VideoState, FB_H, FB_W};
 
@@ -50,7 +51,6 @@ pub struct System {
     vgc_ie: u8,
     vgc_flags: u8,
     rtc_ctl: u8,
-    pub slotromsel: u8,
     pdl_trigger: u64,
     pub paddles: [u8; 4],
     pub buttons: [bool; 4],
@@ -58,6 +58,8 @@ pub struct System {
     pub diskreg: u8,
     /// When Some, every I/O access is logged as (addr, written value or None, value read).
     pub io_log: Option<Vec<(u16, Option<u8>, u8)>>,
+    /// Peripheral cards, indexed by slot number (0 unused).
+    pub slots: [Option<Card>; 8],
 }
 
 impl System {
@@ -88,13 +90,33 @@ impl System {
             vgc_ie: 0,
             vgc_flags: 0,
             rtc_ctl: 0,
-            slotromsel: 0,
             pdl_trigger: 0,
             paddles: [128; 4],
             buttons: [false; 4],
             diskreg: 0,
             io_log: None,
+            slots: Default::default(),
         }
+    }
+
+    /// Plug `card` into slot `n` (1-7). The card sees power-on reset.
+    pub fn insert_card(&mut self, n: usize, mut card: Card) {
+        card.reset();
+        self.slots[n] = Some(card);
+        self.mem.slot_cards |= 1 << n;
+    }
+
+    /// Slot n for a $C090-$C0FF address, if its card is selected.
+    fn devsel_slot(&self, a: u16) -> Option<usize> {
+        let n = ((a >> 4) & 0x7) as u8;
+        (a >= 0xC090 && self.mem.card_selected(n)).then_some(n as usize)
+    }
+
+    /// One bus cycle to a card's /IOSEL or /IOSTROBE space.
+    fn slot_access(&mut self, n: u8, a: u16, write: Option<u8>) -> u8 {
+        let now = self.ticks;
+        let Some(card) = self.slots[n as usize].as_mut() else { return 0 };
+        if a < 0xC800 { card.iosel(a as u8, write, now) } else { card.iostrobe(a & 0x7FF, write, now) }
     }
 
     /// /RESET: soft switches back to power-up state; RAM survives.
@@ -110,6 +132,8 @@ impl System {
         self.vgc_ie = 0;
         self.vgc_flags = 0;
         self.iwm.reset();
+        self.mem.c8_owner = None;
+        for card in self.slots.iter_mut().flatten() { card.reset(); }
     }
 
     fn fast_mode(&self) -> bool {
@@ -168,6 +192,8 @@ impl System {
         self.iwm.advance(elapsed);
         self.adb.now = self.line_start;
         self.sync_scc();
+        let now = self.ticks;
+        for card in self.slots.iter_mut().flatten() { card.tick(now); }
         self.sound_ticks = self.line_start;
         // The clock chip's 1SEC pulse: advances the clock and sets the VGC
         // one-second interrupt flag (sheet 3).
@@ -211,6 +237,7 @@ impl System {
             || self.adb.irq()
             || self.sound.irq()
             || self.scc.irq()
+            || self.slots.iter().flatten().any(|c| c.irq())
     }
 
     /// Vertical / horizontal counters: v runs $FA-$1FF, line 0 = $100.
@@ -240,6 +267,10 @@ impl System {
     }
 
     pub fn io_read(&mut self, a: u16) -> u8 {
+        if let Some(n) = self.devsel_slot(a) {
+            let now = self.ticks;
+            return self.slots[n].as_mut().map_or(0, |c| c.devsel((a & 0xF) as u8, None, now));
+        }
         let kbd = self.adb.kbd & 0x7F;
         let m = &self.mem.map;
         let v = &self.video;
@@ -270,7 +301,7 @@ impl System {
             0xC026 => { self.adb.now = self.ticks; self.adb.read_data() }
             0xC027 => { self.adb.now = self.ticks; self.adb.status() }
             0xC029 => v.newvideo,
-            0xC02D => self.slotromsel,
+            0xC02D => self.mem.slotromsel,
             0xC02E => (self.counters().0 >> 1) as u8,
             0xC02F => { let (vc, h) = self.counters(); ((vc & 1) as u8) << 7 | h }
             0xC030 => { self.sound.toggle_speaker(); 0 }
@@ -311,6 +342,11 @@ impl System {
     }
 
     pub fn io_write(&mut self, a: u16, val: u8) {
+        if let Some(n) = self.devsel_slot(a) {
+            let now = self.ticks;
+            if let Some(c) = self.slots[n].as_mut() { c.devsel((a & 0xF) as u8, Some(val), now); }
+            return;
+        }
         let m = &mut self.mem.map;
         let on = a & 1 == 1;
         match a {
@@ -329,7 +365,7 @@ impl System {
             0xC026 => { self.adb.now = self.ticks; self.adb.write_data(val) }
             0xC027 => self.adb.write_status(val),
             0xC029 => self.video.newvideo = val,
-            0xC02D => self.slotromsel = val,
+            0xC02D => self.mem.slotromsel = val,
             0xC031 => {
                 self.diskreg = val;
                 self.iwm.sel35 = val & 0x40 != 0;
@@ -367,7 +403,10 @@ impl System {
 
 impl Bus for System {
     fn read(&mut self, addr: u32) -> u8 {
-        match self.mem.decode(addr, false) {
+        let t = self.mem.decode(addr, false);
+        self.mem.cx_touch(addr);
+        match t {
+            Target::Slot(n, a) => { self.charge(true); self.slot_access(n, a, None) }
             Target::Fast(o) => { self.charge(false); self.mem.fast[o as usize] }
             Target::Slow(o) => { self.charge(true); self.mem.slow[o as usize] }
             Target::Rom(o) => { self.charge(false); self.mem.rom[o as usize % self.mem.rom.len()] }
@@ -382,7 +421,10 @@ impl Bus for System {
     }
 
     fn write(&mut self, addr: u32, val: u8) {
-        match self.mem.decode(addr, true) {
+        let t = self.mem.decode(addr, true);
+        self.mem.cx_touch(addr);
+        match t {
+            Target::Slot(n, a) => { self.charge(true); self.slot_access(n, a, Some(val)); }
             Target::Fast(o) => {
                 self.mem.fast[o as usize] = val;
                 match self.mem.shadow_target(o) {

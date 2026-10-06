@@ -16,6 +16,9 @@ pub enum Target {
     Slow(u32),
     Rom(u32),
     Io(u16),
+    /// A card's $Cn00 page or (while it owns the window) $C800-$CFFF:
+    /// (slot, full address).
+    Slot(u8, u16),
     /// Write that goes nowhere (ROM, write-protected LC, missing RAM).
     None,
 }
@@ -50,6 +53,12 @@ pub struct Memory {
     /// First ROM bank ($FE for 128 KB, $FC for 256 KB).
     pub rom_base: u8,
     pub map: MapState,
+    /// $C02D SLTROMSEL: bit n set = slot n's card instead of the built-in port.
+    pub slotromsel: u8,
+    /// Bit n set = a card is plugged into slot n.
+    pub slot_cards: u8,
+    /// Slot whose card owns $C800-$CFFF (None: internal ROM).
+    pub c8_owner: Option<u8>,
 }
 
 impl Memory {
@@ -63,6 +72,9 @@ impl Memory {
             rom,
             rom_base,
             map: MapState { lc_bank2: true, ..Default::default() },
+            slotromsel: 0,
+            slot_cards: 0,
+            c8_owner: None,
         }
     }
 
@@ -97,6 +109,43 @@ impl Memory {
         aux as u32
     }
 
+    /// Does slot `n`'s card answer instead of the built-in port?
+    /// NOT-FROM-SCHEMATIC [GK]: slot 3 follows SLOTC3ROM, the rest $C02D.
+    pub fn card_selected(&self, n: u8) -> bool {
+        let sel = if n == 3 { self.map.slotc3rom } else { self.slotromsel & (1 << n) != 0 };
+        sel && self.slot_cards & (1 << n) != 0
+    }
+
+    /// $C100-$CFFF when the I/O window is mapped in.
+    fn cx_space(&self, a: u16, write: bool) -> Target {
+        let internal = if write { Target::None } else { self.sys_rom(a) };
+        if self.map.intcxrom { return internal; }
+        if a < 0xC800 {
+            let n = (a >> 8) as u8 & 7;
+            if self.card_selected(n) { return Target::Slot(n, a); }
+        } else if let Some(n) = self.c8_owner {
+            if self.card_selected(n) { return Target::Slot(n, a); }
+        }
+        internal
+    }
+
+    /// Bookkeeping for the $C800 window after a bus cycle to `addr`.
+    /// NOT-FROM-SCHEMATIC [GK]: any $Cn00 access hands the window to slot n
+    /// (card or built-in); $CFFF releases it.
+    pub fn cx_touch(&mut self, addr: u32) {
+        let bank = (addr >> 16) as u8;
+        let a = addr as u16;
+        if !matches!(bank, 0x00 | 0x01 | 0xE0 | 0xE1) || !self.io_enabled(bank) { return; }
+        match a {
+            0xC100..=0xC7FF => {
+                let n = (a >> 8) as u8 & 7;
+                self.c8_owner = (!self.map.intcxrom && self.card_selected(n)).then_some(n);
+            }
+            0xCFFF => self.c8_owner = None,
+            _ => {}
+        }
+    }
+
     pub fn decode(&self, addr: u32, write: bool) -> Target {
         let bank = (addr >> 16) as u8;
         let a = addr as u16;
@@ -109,9 +158,7 @@ impl Memory {
                 let phys = if bank == 0 { self.aux_bank(a, write) } else { (bank & 1) as u32 };
                 match a {
                     0xC000..=0xCFFF if self.io_enabled(bank) => {
-                        if a < 0xC100 { Target::Io(a) }
-                        else if write { Target::None }
-                        else { self.sys_rom(a) }
+                        if a < 0xC100 { Target::Io(a) } else { self.cx_space(a, write) }
                     }
                     0xD000..=0xFFFF if self.io_enabled(bank) => {
                         if write {
