@@ -397,7 +397,7 @@ Only what to type: commands, never descriptions.\n");
     }
     p.push_str("- do \"key\": input is one key: a character, or RETURN, ESC, SPACE, CTRL-C, LEFT, RIGHT.\n");
     if job.dma {
-        p.push_str("- do \"peek\": input is a hex address and a length, e.g. \"$0400 40\": reads up to 240 bytes \
+        p.push_str("- do \"peek\": input is a hex address and a hex length, e.g. \"$0400 28\" (40 bytes): reads up to $F0 bytes \
 (E1:2000 for other banks).\n\
 - do \"poke\": input is a hex address and hex bytes, e.g. \"$2000 FF 7F 00\": writes up to 240 bytes in bank 0 \
 by direct memory access, even while a program runs; the I/O page $C000-$CFFF cannot be poked. \
@@ -513,7 +513,8 @@ fn parse(content: &str, line_mode: bool) -> Result<Step, String> {
             "peek" | "poke" => {
                 let (addr, rest) = input.trim().split_once(char::is_whitespace).unwrap_or((input.trim(), ""));
                 f["addr"] = serde_json::json!(addr);
-                if d == "peek" { f["len"] = serde_json::json!(rest.trim().parse::<u64>().ok()); } else { f["bytes"] = serde_json::json!(rest.trim()); }
+                // The length is hex, like every number on this machine.
+                if d == "peek" { f["len"] = serde_json::json!(u64::from_str_radix(rest.trim().trim_start_matches('$'), 16).ok()); } else { f["bytes"] = serde_json::json!(rest.trim()); }
             }
             _ => {}
         }
@@ -584,7 +585,7 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
         },
         Some("wait") => Ok(Step::Wait(v["seconds"].as_u64().unwrap_or(2).clamp(1, 30))),
         Some("peek") => {
-            let len = v["len"].as_u64().filter(|&n| (1..=240).contains(&n)).ok_or("peek len must be 1-240")?;
+            let len = v["len"].as_u64().filter(|&n| (1..=240).contains(&n)).ok_or("peek length must be 1-F0 (hex)")?;
             Ok(Step::Peek(parse_addr(v["addr"].as_str().unwrap_or(""))?, len as u16))
         }
         Some("poke") => Ok(Step::Poke(parse_addr(v["addr"].as_str().unwrap_or(""))?, parse_bytes(v["bytes"].as_str().unwrap_or(""))?)),
@@ -1210,7 +1211,11 @@ mod tests {
         assert_eq!(p("wait", "a while"), Ok(Step::Wait(2)));
         assert_eq!(p("done", "Reached the village inn."), Ok(Step::Done("Reached the village inn.".into())));
         assert!(p("done", "x").is_err() && p("done", "Placeholder").is_err() && p("done", "").is_err());
-        assert_eq!(p("peek", "$0400 40"), Ok(Step::Peek(0x400, 40)));
+        // Lengths are hex, like every number on this machine ("60" = 96 bytes).
+        assert_eq!(p("peek", "$0400 40"), Ok(Step::Peek(0x400, 0x40)));
+        assert_eq!(p("peek", "$006040 60"), Ok(Step::Peek(0x6040, 0x60)));
+        assert_eq!(p("peek", "$2000 $F0"), Ok(Step::Peek(0x2000, 0xF0)));
+        assert!(p("peek", "$2000 100").is_err(), "over F0 (240)");
         assert_eq!(p("poke", "$2000 FF 7F 00"), Ok(Step::Poke(0x2000, vec![0xFF, 0x7F, 0])));
         assert!(p("teleport", "x").is_err());
         // Older shapes still parse (other servers, older replies).
