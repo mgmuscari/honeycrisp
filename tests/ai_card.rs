@@ -374,3 +374,65 @@ fn c5_mediated_agent_allows_c051_and_never_touches_c0e9() {
         AuditEntry::Verdict { seq: 2, verdict: Verdict::Denied, value: 0 },
     ]);
 }
+
+/// Criterion 7: KILL $A5 drops /IRQ by the end of the writing instruction,
+/// drops queued proposals, and refuses work until /RST.
+#[test]
+fn c7_kill_deasserts_irq_drops_queue_refuses_until_reset() {
+    use iigs::cpu::Bus;
+    let src = r#"
+        .org $FFE000
+reset:  sei                 ; IRQs masked: the card holds /IRQ low meanwhile
+        clc
+        xce
+        sep #$30
+        lda #$10
+        sta $C02D
+        lda #$80
+        sta $C0C1           ; IRQ enable
+@w:     lda $C0C0
+        and #$10            ; proposal waiting
+        beq @w
+        lda #$A5
+kill:   sta $C0C9
+        stp
+        .org $FFFFFC
+        .word reset
+    "#;
+    let img = iigs::asm::assemble(src, 0xFE_0000, 0x2_0000, 0).unwrap();
+    let kill_pc = img.symbols["kill"] as u16;
+    let echo = Echo::scripted((0..3).map(|k| Event::Propose(Action::KeyInject(b'1' + k))));
+    let card = Pythia::with_backend(4, Box::new(echo));
+    let audit = card.audit();
+    let mut m = Machine::new(img.bytes, 2);
+    m.sys.insert_card(4, Box::new(card));
+    m.reset();
+    let mut n = 0;
+    while m.cpu.pc != kill_pc {
+        m.cpu.step(&mut m.sys);
+        n += 1;
+        assert!(n < 1_000_000, "never saw a proposal");
+    }
+    assert!(m.sys.irq_line(), "proposal pending, IRQ enabled: /IRQ asserted");
+    m.cpu.step(&mut m.sys);
+    assert!(!m.sys.irq_line(), "still asserted after the KILL write");
+    for _ in 0..5 { m.run_frame(); }
+    assert!(!m.sys.irq_line());
+    assert_eq!(m.sys.read(0xC0C0) & 0x01, 0x01, "STATUS.killed");
+    assert_eq!(m.sys.read(0xC0C4), 0, "no causes");
+    let proposed = audit.entries().iter().filter(|e| matches!(e, AuditEntry::Proposed { .. })).count();
+    assert_eq!(proposed, 1, "queued proposals were dropped, not posted");
+    assert!(audit.entries().contains(&AuditEntry::Killed));
+
+    // Refused: unmasking and re-enabling gets nothing; neither does GENERATE.
+    m.sys.write(0xC0C1, 0x80);
+    m.sys.write(0xC0C2, 0x02);
+    for _ in 0..5 { m.run_frame(); }
+    assert!(!m.sys.irq_line());
+    assert_eq!(m.sys.read(0xC0C4), 0);
+
+    // /RST revives it.
+    m.reset();
+    m.sys.write(0xC02D, 0x10);
+    assert_eq!(m.sys.read(0xC0C0) & 0x01, 0, "killed cleared by reset");
+}

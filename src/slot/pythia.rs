@@ -10,6 +10,7 @@
 //! | 3 PAGE    | page | 2K mailbox page at $C800-$CFFE |
 //! | 4 CAUSE   | cause bits | write-1-to-clear (reg 5 reserved, reads 0) |
 //! | 6 SEQ     | low byte of the last response's seq | — |
+//! | 9 KILL    | — | $A5: drop everything, release /IRQ, refuse all work until /RST |
 //! | F ID      | 'P', then version, alternating | — |
 //!
 //! /IRQ = CONTROL.b7 and any CAUSE bit. STATUS.b7 shows a pending event
@@ -30,6 +31,8 @@ pub mod backend;
 use backend::{Backend, Echo, Event, Request};
 
 pub const VERSION: u8 = 1;
+/// The only value KILL acts on, so a stray write can't fire it.
+pub const KILL_KEY: u8 = 0xA5;
 pub const MAILBOX: usize = 16 * 1024;
 pub const PAGE: usize = 0x800;
 
@@ -40,6 +43,7 @@ pub mod reg {
     pub const PAGE: u8 = 3;
     pub const CAUSE: u8 = 4;
     pub const SEQ: u8 = 6;
+    pub const KILL: u8 = 9;
     pub const ID: u8 = 0xF;
 }
 
@@ -154,6 +158,7 @@ impl From<u8> for Verdict {
 pub enum AuditEntry {
     Proposed { seq: u16, action: Action },
     Verdict { seq: u16, verdict: Verdict, value: u8 },
+    Killed,
 }
 
 /// The card's audit ring as the host sees it. The card appends; holders of
@@ -201,6 +206,8 @@ pub struct Pythia {
     audit: AuditLog,
     /// Seqs of proposals posted and not yet answered.
     outstanding: Vec<u16>,
+    /// KILL latched: only /RST clears it.
+    killed: bool,
     mailbox: Vec<u8>,
     control: u8,
     cause: u8,
@@ -259,6 +266,7 @@ impl Pythia {
             busy: false,
             audit: AuditLog::default(),
             outstanding: Vec::new(),
+            killed: false,
             mailbox: vec![0; MAILBOX],
             control: 0,
             cause: 0,
@@ -283,6 +291,7 @@ impl Pythia {
         if self.cause & cause::ERROR != 0 { s |= status::ERROR; }
         if self.link { s |= status::LINK; }
         if self.busy { s |= status::BUSY; }
+        if self.killed { s |= status::KILLED; }
         s
     }
 
@@ -290,8 +299,20 @@ impl Pythia {
         self.outbox.push_back(Frame { op: op::ERROR, flags: 0, payload: vec![code], action: None });
     }
 
+    fn kill(&mut self) {
+        if self.killed { return; }
+        self.killed = true;
+        self.cause = 0;
+        self.busy = false;
+        self.outbox.clear();
+        self.outstanding.clear();
+        self.backend.submit(Request::Cancel);
+        self.audit.push(AuditEntry::Killed);
+    }
+
     /// DOORBELL: decode the request frame in page 0 and act on it.
     fn doorbell(&mut self, rang: u8) {
+        if self.killed { return; }
         let h = &self.mailbox[..HEADER];
         let (frame_op, len) = (h[2], u16::from_le_bytes([h[4], h[5]]) as usize);
         let crc = u16::from_le_bytes([h[6], h[7]]);
@@ -333,6 +354,7 @@ impl Pythia {
                 AuditEntry::Verdict { seq, verdict, .. } => (2, *seq, match verdict {
                     Verdict::Executed => 0, Verdict::Denied => 1, Verdict::Declined => 2, Verdict::Other(x) => *x,
                 }),
+                AuditEntry::Killed => (3, 0, 0),
             };
             [kind, seq as u8, (seq >> 8) as u8, detail]
         }).collect()
@@ -341,6 +363,10 @@ impl Pythia {
     /// Move backend events into the outbox, and the next frame into page 1
     /// once the driver has taken the last one.
     fn pump(&mut self) {
+        if self.killed {
+            while self.backend.poll().is_some() {} // refused, not queued
+            return;
+        }
         while let Some(ev) = self.backend.poll() {
             let f = match ev {
                 Event::Tokens { text, last } => {
@@ -385,7 +411,7 @@ impl Pythia {
         self.id_phase = false;
         // The host link comes up with the card: that's an event a driver
         // will want to hear about, so it is pending from the start.
-        self.cause = if self.link { cause::LINK } else { 0 };
+        self.cause = if self.link && !self.killed { cause::LINK } else { 0 };
     }
 }
 
@@ -408,6 +434,7 @@ impl SlotCard for Pythia {
             (reg::CAUSE, None) => self.cause,
             (reg::CAUSE, Some(v)) => { self.cause &= !v; 0 }
             (reg::SEQ, None) => self.seq as u8,
+            (reg::KILL, Some(KILL_KEY)) => { self.kill(); 0 }
             (reg::ID, None) => {
                 self.id_phase = !self.id_phase;
                 if self.id_phase { b'P' } else { VERSION }
@@ -432,10 +459,11 @@ impl SlotCard for Pythia {
     }
 
     fn irq(&self) -> bool {
-        self.control & control::IRQ_ENABLE != 0 && self.cause != 0
+        !self.killed && self.control & control::IRQ_ENABLE != 0 && self.cause != 0
     }
 
     fn reset(&mut self) {
+        self.killed = false;
         self.soft_reset();
     }
 }
