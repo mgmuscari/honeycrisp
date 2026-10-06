@@ -50,8 +50,11 @@ impl History {
     pub fn mark(&self) -> usize { self.entries.len() }
     pub fn truncate(&mut self, mark: usize) { self.entries.truncate(mark); }
 
-    fn line(e: &Entry) -> String {
-        let t = if e.thought.is_empty() { String::new() } else { format!("{} -> ", e.thought) };
+    fn line(e: &Entry) -> String { Self::line_with(e, true) }
+
+    /// A line without its thought: old thoughts describe old screens.
+    fn line_with(e: &Entry, thought: bool) -> String {
+        let t = if !thought || e.thought.is_empty() { String::new() } else { format!("{} -> ", e.thought) };
         let n = if e.count > 1 { format!(" (x{})", e.count) } else { String::new() };
         format!("- {t}{}{n}", e.act)
     }
@@ -62,7 +65,8 @@ impl History {
         if !self.summary.is_empty() {
             out.push_str(&format!("Story so far (summary of earlier steps):\n{}\n\nRecent steps:\n", self.summary.trim()));
         }
-        out.push_str(&self.entries.iter().map(Self::line).collect::<Vec<_>>().join("\n"));
+        let last = self.entries.len().saturating_sub(1);
+        out.push_str(&self.entries.iter().enumerate().map(|(i, e)| Self::line_with(e, i == last)).collect::<Vec<_>>().join("\n"));
         out
     }
 
@@ -90,12 +94,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_the_latest_step_keeps_its_thought() {
+        // Old thoughts describe old screens; kept, the model takes them
+        // for the present.
+        let mut h = History::default();
+        h.push("the screen shows a hilltop", "typed \"WEST\": executed");
+        h.push("the screen shows a beach", "typed \"LOOK\": executed");
+        assert_eq!(h.render(), "- typed \"WEST\": executed\n- the screen shows a beach -> typed \"LOOK\": executed");
+    }
+
+    #[test]
     fn repeated_acts_fold_into_one_line_with_the_latest_thought() {
         let mut h = History::default();
         for i in 0..21 { h.push(&format!("still booting {i}"), "waited 2 s"); }
         h.push("the game is up", "typed \"LOOK\": executed");
         h.push("again", "typed \"LOOK\": executed");
-        assert_eq!(h.render(), "- still booting 20 -> waited 2 s (x21)\n- again -> typed \"LOOK\": executed (x2)");
+        assert_eq!(h.render(), "- waited 2 s (x21)\n- again -> typed \"LOOK\": executed (x2)");
     }
 
     #[test]
@@ -110,7 +124,7 @@ mod tests {
     #[test]
     fn over_budget_the_old_part_becomes_a_summary_and_recent_steps_stay() {
         let mut h = History::default();
-        for i in 0..60 { h.push(&"x".repeat(100), format!("typed \"GO {i}\": executed")); }
+        for i in 0..60 { h.push("t", format!("typed \"GO {i} {}\": executed", "x".repeat(100))); }
         assert!(h.needs_compaction());
         let mut seen = String::new();
         h.compact(|old| { seen = old.to_string(); Ok("Went north fifty times.".into()) });
@@ -120,7 +134,7 @@ mod tests {
         assert!(r.contains("GO 50") && r.contains("GO 59") && !r.contains("GO 49"));
         assert!(!h.needs_compaction());
         // The next compaction folds the previous summary in.
-        for i in 60..120 { h.push(&"x".repeat(100), format!("typed \"GO {i}\": executed")); }
+        for i in 60..120 { h.push("t", format!("typed \"GO {i} {}\": executed", "x".repeat(100))); }
         let mut seen2 = String::new();
         h.compact(|old| { seen2 = old.to_string(); Ok("Went north a lot.".into()) });
         assert!(seen2.starts_with("Went north fifty times."));

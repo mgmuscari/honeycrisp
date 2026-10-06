@@ -197,13 +197,15 @@ impl Backend for Http {
 
     fn frame(&mut self, px: &[u32], w: usize, h: usize) {
         // A memcpy under an uncontended lock; PNG work happens on the worker.
+        // Busy lock: skip, and stay wanted, so the next frame is stored
+        // (clearing `want` here handed the model the previous screen).
         if let Ok(mut f) = self.shared.latest.try_lock() {
             match &mut *f {
                 Some((buf, fw, fh)) if buf.len() == px.len() => { buf.copy_from_slice(px); (*fw, *fh) = (w, h); }
                 f => *f = Some((px.to_vec(), w, h)),
             }
+            self.shared.want.store(false, Ordering::Relaxed);
         }
-        self.shared.want.store(false, Ordering::Relaxed);
     }
 }
 
@@ -272,6 +274,7 @@ fn action_schema_for(dma: bool, line_mode: bool) -> serde_json::Value {
     let mut actions: Vec<&str> = if dma { vec!["key", "type", "peek", "poke", "done"] } else { vec!["key", "type", "done"] };
     if line_mode { actions.insert(actions.len() - 1, "wait"); }
     let mut props = serde_json::json!({
+        "screen": { "type": "string", "maxLength": 400 },
         "thought": { "type": "string", "maxLength": 400 },
         "action": { "type": "string", "enum": actions },
         "key": { "type": "string", "enum": key_names() },
@@ -290,7 +293,7 @@ fn action_schema_for(dma: bool, line_mode: bool) -> serde_json::Value {
     serde_json::json!({
         "type": "object",
         "properties": props,
-        "required": ["thought", "action"],
+        "required": ["screen", "thought", "action"],
         "additionalProperties": false,
     })
 }
@@ -346,8 +349,9 @@ A command typed at a prompt runs only when you press RETURN. \
 When given \"Program in memory\", that is the BASIC program as LIST would show it: \
 trust it over what you remember typing. When given \"Text screen\", that is read from memory and exact: \
 trust it over your reading of the image for any text; use the image for graphics. \
-Reply with one JSON object: first a short \"thought\" about what you see and \
-what to do next, then the action: \
+The image is the screen NOW; your history describes the past, so never assume the screen \
+still shows what it showed before. Reply with one JSON object: first \"screen\", what this image \
+shows now (read it fresh), then a short \"thought\" about what to do next, then the action: \
 {\"thought\":\"...\",\"action\":\"key\",\"key\":\"<one character, or RETURN, ESC, SPACE, CTRL-C>\"} to press a key \
 (CTRL-C stops a running BASIC program), \
 {\"thought\":\"...\",\"action\":\"type\",\"text\":\"...\"} to type text (use \\n for RETURN), or \
@@ -543,15 +547,23 @@ fn screen_char(b: u8) -> char {
 
 /// Poll `next` (a frame hash) until it repeats `stable` times in a row or
 /// `max` polls pass; returns the polls used.
-fn settle_on(mut next: impl FnMut() -> Option<u64>, stable: usize, max: usize) -> usize {
-    let (mut last, mut same) = (None, 0);
+fn settle_on<T>(mut next: impl FnMut() -> Option<T>, same_as: impl Fn(&T, &T) -> bool, stable: usize, max: usize) -> usize {
+    let (mut last, mut same): (Option<T>, usize) = (None, 0);
     for n in 1..=max {
         let h = next();
-        if h.is_some() && h == last { same += 1 } else { same = 1 }
+        if matches!((&h, &last), (Some(a), Some(b)) if same_as(a, b)) { same += 1 } else { same = 1 }
         if same >= stable { return n; }
         last = h;
     }
     max
+}
+
+/// Pixels that may differ while the screen counts as unchanged: a flashing
+/// cursor (a 7x8 cell, ~56 px) must not read as "changed".
+const SAME_SCREEN_PX: usize = 400;
+
+fn same_screen(a: &Frame, b: &Frame) -> bool {
+    a.0.len() == b.0.len() && a.0.iter().zip(&b.0).filter(|(x, y)| x != y).count() <= SAME_SCREEN_PX
 }
 
 /// After an action: let the machine finish typing and answering before
@@ -560,23 +572,16 @@ fn settle(sh: &Shared, cancel: &Arc<AtomicBool>) {
     settle_on(|| {
         std::thread::sleep(Duration::from_millis(250));
         want_fresh(sh, cancel);
-        latest(sh).as_ref().map(frame_hash)
-    }, 4, 32);
-}
-
-fn frame_hash(f: &Frame) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    f.0.hash(&mut h);
-    h.finish()
+        latest(sh)
+    }, same_screen, 4, 32);
 }
 
 /// Whether the screen moved since the last step's look: ground truth for
 /// "still loading?" and "did that command do anything?", which the model
 /// can't judge from one image.
-fn screen_change(prev: Option<u64>, now: &Frame) -> Option<String> {
+fn screen_change(prev: Option<&Frame>, now: &Frame) -> Option<String> {
     let p = prev?;
-    Some(if p == frame_hash(now) {
+    Some(if same_screen(p, now) {
         "Screen: UNCHANGED since your last action (nothing new is shown).".into()
     } else {
         "Screen: changed since your last action.".into()
@@ -607,7 +612,7 @@ const REWINDS: u32 = 3;
 fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiver<(u8, u8, Vec<u8>)>) -> Result<(), String> {
     use crate::agent_panel::Kind::*;
     let mut history = super::history::History::default();
-    let mut last_hash: Option<u64> = None;
+    let mut last_frame: Option<Frame> = None;
     let mut rewinds = 0;
     // The error visible on the text screen this step, and how many `done`s
     // in a row were turned back over one.
@@ -644,8 +649,8 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiv
         if !history.is_empty() { settle(sh, &job.cancel); } // the last action has played out
         want_fresh(sh, &job.cancel); // a fresh look, after the last action settled
         let frame = latest(sh);
-        let change = frame.as_ref().and_then(|f| screen_change(last_hash, f)).map(|c| format!("{c}\n")).unwrap_or_default();
-        last_hash = frame.as_ref().map(frame_hash);
+        let change = frame.as_ref().and_then(|f| screen_change(last_frame.as_ref(), f)).map(|c| format!("{c}\n")).unwrap_or_default();
+        last_frame = frame.clone();
         let user = format!("{user}\n{change}");
         let mut system = AGENT_SYSTEM.to_string();
         if job.line_mode { system.push_str(LINE_NOTES); }
@@ -670,6 +675,9 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiv
             thought_of(&reply).unwrap_or_else(|| reply.clone())
         };
         let thought = thought_of(&reply).unwrap_or_default();
+        if let Some(seen) = serde_json::from_str::<serde_json::Value>(reply.trim()).ok().and_then(|v| v["screen"].as_str().map(str::to_string)) {
+            note(sh, Info, format!("sees: {seen}"));
+        }
         note(sh, Thought, if thought.trim().is_empty() { reason.trim().to_string() } else { thought.trim().to_string() });
         let _ = tx.send(Event::Reasoning(to_ascii(reason.trim())));
         let step = match parse(&reply, job.line_mode) {
@@ -889,15 +897,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_frame_that_could_not_be_stored_is_still_wanted() {
+        // Clearing `want` without storing the frame handed the model the
+        // previous screen as if it were new.
+        let mut h = Http::new("http://127.0.0.1:9/v1", "m").with_vision();
+        h.shared.want.store(true, Ordering::Relaxed);
+        let lock = h.shared.latest.clone();
+        let guard = lock.lock().unwrap();
+        h.frame(&[1, 2, 3], 3, 1);
+        assert!(h.shared.want.load(Ordering::Relaxed), "still wanted: nothing was stored");
+        drop(guard);
+        h.frame(&[1, 2, 3], 3, 1);
+        assert!(!h.shared.want.load(Ordering::Relaxed));
+        assert_eq!(h.shared.latest.lock().unwrap().as_ref().unwrap().0, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn the_model_describes_the_current_screen_first() {
+        let s = action_schema_for(false, true);
+        let keys: Vec<&String> = s["properties"].as_object().unwrap().keys().collect();
+        assert_eq!(keys[0], "screen", "described before the thought");
+        assert_eq!(s["required"], serde_json::json!(["screen", "thought", "action"]));
+    }
+
+    #[test]
     fn settling_waits_for_the_screen_to_hold_still() {
         // Typing echoes, then the game thinks (disk), then answers: look
         // only once the picture has held still for `stable` polls.
         let seq = [1u64, 2, 3, 3, 4, 5, 5, 5, 5, 9];
         let mut it = seq.iter().copied();
-        let polls = settle_on(|| it.next(), 3, 20);
+        let polls = settle_on(|| it.next(), |a, b| a == b, 3, 20);
         assert_eq!(polls, 8, "stopped once 5 was seen 3 polls running");
         let mut busy = (0u64..).map(Some);
-        assert_eq!(settle_on(|| busy.next().flatten(), 3, 20), 20, "an animation gives up at the cap");
+        assert_eq!(settle_on(|| busy.next().flatten(), |a, b| a == b, 3, 20), 20, "an animation gives up at the cap");
     }
 
     #[test]
@@ -905,8 +937,11 @@ mod tests {
         let a = (vec![1u32, 2, 3], 3, 1);
         let b = (vec![1u32, 2, 4], 3, 1);
         assert_eq!(screen_change(None, &a), None, "nothing to compare on the first look");
-        assert!(screen_change(Some(frame_hash(&a)), &a).unwrap().contains("UNCHANGED"));
-        assert!(screen_change(Some(frame_hash(&a)), &b).unwrap().contains("changed since"));
+        assert!(screen_change(Some(&a), &a).unwrap().contains("UNCHANGED"));
+        assert!(screen_change(Some(&a), &b).unwrap().contains("UNCHANGED"), "one pixel (a cursor) is not a change");
+        let big = (vec![0u32; 1000], 1000, 1);
+        let moved = (vec![1u32; 1000], 1000, 1);
+        assert!(screen_change(Some(&big), &moved).unwrap().contains("changed since"));
     }
 
     #[test]
@@ -995,15 +1030,15 @@ mod tests {
     }
 
     #[test]
-    fn agent_requests_use_a_strict_json_schema_with_thought_first() {
+    fn agent_requests_use_a_strict_json_schema_screen_then_thought_first() {
         let body: serde_json::Value = serde_json::from_str(&request_body("m", 100, Some("sys"), "u", None, Some(&action_schema(false)))).unwrap();
         let rf = &body["response_format"];
         assert_eq!(rf["type"], "json_schema");
         assert_eq!(rf["json_schema"]["strict"], true);
         let schema = &rf["json_schema"]["schema"];
-        assert_eq!(schema["required"], serde_json::json!(["thought", "action"]));
+        assert_eq!(schema["required"], serde_json::json!(["screen", "thought", "action"]));
         let keys: Vec<&String> = schema["properties"].as_object().unwrap().keys().collect();
-        assert_eq!(keys.first().map(|k| k.as_str()), Some("thought"), "thought is generated before the action");
+        assert_eq!(keys[..2], ["screen", "thought"], "the screen is read, then thought about, before the action");
         // Plain GENERATE stays unconstrained.
         let plain: serde_json::Value = serde_json::from_str(&request_body("m", 100, None, "u", None, None)).unwrap();
         assert!(plain.get("response_format").is_none());
