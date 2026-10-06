@@ -299,6 +299,33 @@ mod tests {
     }
 
     #[test]
+    fn a_long_typed_burst_arrives_whole() {
+        // The model types whole programs in one action: ~150 keys at once.
+        use crate::slot::pythia::backend::{Echo, Event};
+        use crate::slot::pythia::{Action, Pythia};
+        let Some(mut m) = rom01() else {
+            eprintln!("skipped: needs roms/rom01.bin");
+            return;
+        };
+        let prog = b"10 FOR I = 1 TO 3\r20 PRINT \"LINE \";I\r30 NEXT I\r40 PRINT \"THE END OF A RATHER LONG LINE OF TEXT\"\r50 REM PADDING PADDING PADDING PADDING\rLIST\r";
+        let events: Vec<Event> = prog.iter().map(|k| Event::Propose(Action::KeyInject(*k))).collect();
+        boot_rom01_to_applesoft(&mut m);
+        m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Echo::scripted(events)))));
+        grant_input(&mut m, 4);
+        declare_driver_memory(&mut m, 4);
+        request(&mut m, 4, op::PROMPT, b"type a program");
+        request(&mut m, 4, op::AGENT, b"");
+        let mut typed = 0;
+        for _ in 0..1200 {
+            m.run_frame();
+            if let Step::Typed(_) = pump(&mut m, 4) { typed += 1; }
+        }
+        assert_eq!(typed, prog.len(), "every proposed key answered");
+        assert!(screen_has(&m, "THE END OF A RATHER LONG LINE"), "{}", screen(&m));
+        assert!(screen_has(&m, "50 REM PADDING"), "LIST shows the last line: {}", screen(&m));
+    }
+
+    #[test]
     fn rom01_reaches_the_applesoft_prompt() {
         let Some(mut m) = rom01() else {
             eprintln!("skipped: needs roms/rom01.bin");

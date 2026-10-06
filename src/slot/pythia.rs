@@ -107,6 +107,14 @@ fn mandatory_denied(a: &Action) -> bool {
         Action::KeyInject(_) | Action::MouseTo { .. } | Action::ToolboxCall { .. } => false,
     }
 }
+/// Why the card refused a proposal: the `value` of the denied verdict it
+/// sends the backend.
+pub mod refusal {
+    pub const NO_CAPABILITY: u8 = 1;
+    pub const DENY_SET: u8 = 2;
+    pub const PROTECTED: u8 = 3;
+}
+
 /// The only value KILL acts on, so a stray write can't fire it.
 pub const KILL_KEY: u8 = 0xA5;
 pub const MAILBOX: usize = 16 * 1024;
@@ -655,7 +663,13 @@ impl Pythia {
     /// Card-side gate on a proposal: the mandatory deny set, and the
     /// capability its kind needs.
     fn may_propose(&self, a: &Action) -> bool {
-        if mandatory_denied(a) || self.hits_protected(a) { return false; }
+        self.refusal(a).is_none()
+    }
+
+    /// Why the card refuses a proposal, if it does (see `refusal`).
+    fn refusal(&self, a: &Action) -> Option<u8> {
+        if mandatory_denied(a) { return Some(refusal::DENY_SET); }
+        if self.hits_protected(a) { return Some(refusal::PROTECTED); }
         let cap = match a {
             Action::KeyInject(_) | Action::MouseTo { .. } => CAP_INPUT,
             Action::ToolboxCall { .. } => CAP_TOOLBOX,
@@ -664,7 +678,7 @@ impl Pythia {
             }
             _ => 0,
         };
-        self.caps & cap == cap
+        (self.caps & cap != cap).then_some(refusal::NO_CAPABILITY)
     }
 
     /// A driver-declared data buffer (handed over at grant time) the agent
@@ -886,8 +900,11 @@ impl Pythia {
                 }
                 Event::Reasoning(r) => { self.pending_reasoning = r; continue }
                 Event::Propose(a) => {
-                    if !self.may_propose(&a) {
+                    if let Some(why) = self.refusal(&a) {
                         self.audit.push(AuditEntry::Refused { action: a });
+                        // Tell the backend, so it learns of the refusal instead
+                        // of waiting out its timeout. Verdict 1 = denied.
+                        self.backend.submit(Request::Result { seq: 0, verdict: 1, value: why });
                         continue;
                     }
                     Frame { op: op::PROPOSE, flags: 0, payload: a.encode(), action: Some(a) }
@@ -1189,6 +1206,30 @@ mod tests {
         let f = page1(&mut s);
         assert_eq!((f[3], f[HEADER], s.read(0x00_C0C6)), (HEADER_VERSION << 4 | LAST, b'B', 2));
         assert_eq!(s.read(0x00_C0C0) & status::BUSY, 0);
+    }
+
+    /// Records what the card tells the backend, behind a shared handle.
+    struct Recorder {
+        out: std::collections::VecDeque<Event>,
+        seen: std::sync::Arc<std::sync::Mutex<Vec<Request>>>,
+    }
+    impl Backend for Recorder {
+        fn submit(&mut self, r: Request) { self.seen.lock().unwrap().push(r); }
+        fn poll(&mut self) -> Option<Event> { self.out.pop_front() }
+    }
+
+    #[test]
+    fn a_refused_proposal_still_gets_a_denied_verdict_with_its_reason() {
+        // The backend waits for a verdict on every proposal; a silent refusal
+        // used to hang the agent for its whole timeout.
+        let mut s = System::new(vec![0xEE; 0x2_0000], 2);
+        s.reset();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let rec = Recorder { out: [Event::Propose(Action::KeyInject(b'A'))].into(), seen: seen.clone() };
+        s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(rec))));
+        s.slots[4].as_mut().unwrap().tick(0); // no CAP_INPUT granted
+        let got = seen.lock().unwrap().clone();
+        assert!(got.iter().any(|r| matches!(r, Request::Result { verdict: 1, value: refusal::NO_CAPABILITY, .. })), "{got:?}");
     }
 
     #[test]

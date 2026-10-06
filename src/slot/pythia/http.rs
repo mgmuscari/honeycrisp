@@ -280,7 +280,9 @@ fn parse_step(content: &str) -> Result<Step, String> {
     };
     match v["action"].as_str() {
         Some("key") => Ok(Step::Keys(vec![key(v["key"].as_str().unwrap_or(""))?])),
-        Some("type") => Ok(Step::Keys(to_ascii(v["text"].as_str().unwrap_or("")).iter()
+        // A newline is RETURN; so is a literal backslash-n, which models
+        // sometimes produce by escaping twice.
+        Some("type") => Ok(Step::Keys(to_ascii(&v["text"].as_str().unwrap_or("").replace("\\n", "\n")).iter()
             .map(|&c| if c == b'\n' { 0x0D } else { c }).collect())),
         Some("done") => Ok(Step::Done(v["answer"].as_str().unwrap_or("").to_string())),
         _ => Err(format!("unknown action in {v}")),
@@ -328,9 +330,10 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiv
             Step::Keys(keys) => {
                 for k in keys {
                     let _ = tx.send(Event::Propose(crate::slot::pythia::Action::KeyInject(k)));
-                    let (verdict, _) = results.recv_timeout(Duration::from_secs(60))
+                    let (verdict, why) = results.recv_timeout(Duration::from_secs(60))
                         .map_err(|_| "no verdict from the driver".to_string())?;
                     let v = match verdict { 0 => "executed", 1 => "denied", 2 => "declined by the user", _ => "failed" };
+                    if verdict != 0 { eprintln!("[pythia] {v}: key {} (reason {why})", key_name(k)); }
                     history.push(format!("- key {}: {v}", key_name(k)));
                 }
             }
@@ -495,6 +498,11 @@ mod tests {
         assert_eq!(answer_text("{}", "thinking"), "{}");
         assert_eq!(parse_step(r#"{"thought":"press I","action":"key","key":"I"}"#), Ok(Step::Keys(vec![b'I'])));
         assert_eq!(thought_of(r#"{"thought":"press I","action":"key","key":"I"}"#).as_deref(), Some("press I"));
+    }
+
+    #[test]
+    fn literal_backslash_n_in_typed_text_is_return() {
+        assert_eq!(parse_step(r#"{"thought":"t","action":"type","text":"GR\\n"}"#), Ok(Step::Keys(b"GR\r".to_vec())));
     }
 
     #[test]
