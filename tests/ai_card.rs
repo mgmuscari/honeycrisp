@@ -1132,6 +1132,12 @@ fn scripted_server(contents: Vec<String>) -> (String, std::sync::mpsc::Receiver<
 /// else; answers each proposal with RESULT. Returns the final answer text
 /// and the keys it typed. Asserts the keyboard strobe is never set.
 fn run_agent(m: &mut Machine, limit: std::time::Duration) -> (String, Vec<u8>) {
+    run_agent_with(m, limit, |_| (0, 0))
+}
+
+/// `run_agent`, with `verdict(key)` deciding each KEY_INJECT's (verdict,
+/// value); only verdict 0 types the key.
+fn run_agent_with(m: &mut Machine, limit: std::time::Duration, mut verdict: impl FnMut(u8) -> (u8, u8)) -> (String, Vec<u8>) {
     use iigs::cpu::Bus;
     use iigs::rom::{KEYQ_BUF, KEYQ_LEN, KEYQ_TAIL};
     use iigs::slot::pythia::{op, HEADER};
@@ -1156,14 +1162,15 @@ fn run_agent(m: &mut Machine, limit: std::time::Duration) -> (String, Vec<u8>) {
                 if hdr[3] & iigs::slot::pythia::LAST != 0 { break; }
             }
             op::PROPOSE => {
-                let (verdict, value) = if payload[0] == 4 {
+                let v = if payload[0] == 4 { verdict(payload[1]) } else { (1, 0) };
+                let (verdict, value) = if v != (0, 0) {
+                    v
+                } else {
                     let tail = s.read(KEYQ_TAIL as u32) as u16;
                     s.write((KEYQ_BUF + tail) as u32, payload[1] | 0x80);
                     s.write(KEYQ_TAIL as u32, ((tail + 1) % KEYQ_LEN) as u8);
                     typed.push(payload[1]);
                     (0, 0)
-                } else {
-                    (1, 0)
                 };
                 ask(s, op::RESULT, &[hdr[0], hdr[1], verdict, value]);
             }
@@ -1230,6 +1237,35 @@ fn c11_agent_loop_types_through_the_driver_queue() {
     assert!(text.contains("show system information") && text.contains("data:image/png;base64,"), "{text:.300}");
     let third = got.recv().and_then(|_| got.recv()).unwrap().to_string();
     assert!(third.contains("executed"), "history reaches the model: {third:.600}");
+}
+
+/// A key nothing reads (after the driver's ~2 s hold) rewinds the step: the
+/// rest of the burst is dropped, the history is as it was before the step,
+/// and the model is asked again with a fresh look.
+#[test]
+fn a_stuck_key_rewinds_the_step_and_asks_again() {
+    let _serial = serial();
+    use iigs::slot::pythia::op;
+    use std::time::Duration;
+    let (url, got) = scripted_server(vec![
+        r#"{"action":"key","key":"I"}"#.into(),
+        r#"{"action":"type","text":"QRS"}"#.into(),
+        r#"{"action":"key","key":"RETURN"}"#.into(),
+        r#"{"action":"done","answer":"OK"}"#.into(),
+    ]);
+    let mut m = palimpsest_agent(&url, "vlm");
+    ask(&mut m.sys, op::PROMPT, b"show system information");
+    ask(&mut m.sys, op::AGENT, b"");
+    let mut stuck_once = true;
+    let (answer, typed) = run_agent_with(&mut m, Duration::from_secs(30), |k| {
+        if k == b'R' && stuck_once { stuck_once = false; (3, 4) } else { (0, 0) }
+    });
+    assert_eq!(typed, vec![b'I', b'Q', 0x0D], "S was sent after R stuck");
+    assert_eq!(answer, "OK");
+    let bodies: Vec<String> = got.try_iter().map(|v| v["messages"].to_string()).collect();
+    assert_eq!(bodies.len(), 4);
+    assert!(bodies[2].contains("key I: executed") && !bodies[2].contains("key Q"),
+        "the stuck step left no trace in the history: {:.800}", bodies[2]);
 }
 
 /// Criterion 11 against the model host: goal "show system information" on the

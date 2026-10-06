@@ -310,11 +310,15 @@ fn key_name(k: u8) -> String {
     match k { 0x0D => "RETURN".into(), 0x03 => "CTRL-C".into(), 0x1B => "ESC".into(), b' ' => "SPACE".into(), c => (c as char).to_string() }
 }
 
+/// Consecutive stuck-key rewinds before the failure is kept in the history.
+const REWINDS: u32 = 3;
+
 /// AGENT: look, decide one action, propose it, wait for the driver's
 /// verdict, let the screen settle, repeat. The model only ever *proposes*:
 /// the card's deny set and the driver's allowlist decide.
 fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiver<(u8, u8)>) -> Result<(), String> {
     let mut history: Vec<String> = Vec::new();
+    let mut rewinds = 0;
     for _ in 0..job.max_steps {
         let past = if job.context.is_empty() { String::new() } else { format!("Earlier:\n{}\n", job.context) };
         let user = format!("{past}Goal: {}\nActions so far:\n{}", job.prompt,
@@ -353,16 +357,31 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiv
                 return Ok(());
             }
             Step::Keys(keys) => {
+                let mark = history.len();
+                let mut stuck = false;
                 for k in keys {
                     let _ = tx.send(Event::Propose(crate::slot::pythia::Action::KeyInject(k)));
                     let (verdict, why) = results.recv_timeout(Duration::from_secs(60))
                         .map_err(|_| "no verdict from the driver".to_string())?;
                     let v = match verdict { 0 => "executed", 1 => "denied", 2 => "declined by the user", _ => "failed" };
                     if verdict != 0 { eprintln!("[pythia] {v}: key {} (reason {why})", key_name(k)); }
-                    let hint = if verdict == 3 && why == 4 {
+                    stuck = verdict == 3 && why == 4;
+                    let hint = if stuck {
                         " (input not being read: a program is probably running; press CTRL-C to stop it)"
                     } else { "" };
                     history.push(format!("- key {}: {v}{hint}", key_name(k)));
+                    if stuck { break; } // the rest of the burst would land wrong
+                }
+                // Nothing read the key even after the driver's hold: rewind
+                // this step and ask again with a fresh look. After REWINDS in
+                // a row, keep the failure so the model can see it (and break
+                // a running program).
+                if stuck && rewinds < REWINDS {
+                    rewinds += 1;
+                    history.truncate(mark);
+                    eprintln!("[pythia] rewind {rewinds}/{REWINDS}: a key wasn't read; asking again");
+                } else {
+                    rewinds = 0;
                 }
             }
         }
