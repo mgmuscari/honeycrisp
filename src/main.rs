@@ -292,6 +292,8 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
     .map_err(|e| e.to_string())?;
     window.set_target_fps(60);
     let dump_path = std::env::var("IIGS_AUDIO_DUMP").ok();
+    let doc_log = std::env::var("IIGS_DOC_LOG").ok();
+    if doc_log.is_some() { m.sys.sound.log = Some(Vec::new()); }
     let audio = Arc::new(Mutex::new(AudioOut {
         q: VecDeque::new(), last: 0.0, primed: false, dump: dump_path.as_ref().map(|_| Vec::new()),
     }));
@@ -396,6 +398,11 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
         window.update_with_buffer(&screen, FB_W, FB_H * 2).map_err(|e| e.to_string())?;
     }
     drop(stream);
+    if let (Some(path), Some(log)) = (doc_log, m.sys.sound.log.take()) {
+        let text: String = log.iter().map(|(t, e)| format!("{:.4} {e}\n", *t as f64 / iigs::timing::TICKS_PER_SECOND as f64)).collect();
+        std::fs::write(&path, text).map_err(|e| e.to_string())?;
+        eprintln!("DOC log: {path} ({} events)", log.len());
+    }
     if let (Some(path), Some(d)) = (dump_path, audio.lock().unwrap().dump.take()) {
         write_wav(&path, &d)?;
         eprintln!("audio dump: {path} ({:.1} s)", d.len() as f32 / iigs::sound::OUT_RATE as f32);

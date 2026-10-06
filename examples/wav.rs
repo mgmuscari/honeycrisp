@@ -10,17 +10,24 @@ fn main() {
     m.insert_disk(0, &std::fs::read(&a[2]).unwrap(), &a[2]).unwrap();
     let frames: u64 = a[3].parse().unwrap();
     let mut all: Vec<f32> = vec![];
+    // KEYS typed from KEYS_AT frames on, one every 30 frames; \n = Return.
+    let mut keys: Vec<u8> = std::env::var("KEYS").unwrap_or_default().replace("\\n", "\r").bytes().rev().collect();
+    let keys_at: u64 = std::env::var("KEYS_AT").ok().map_or(6000, |v| v.parse().unwrap());
     let mut spk = 0u64;
     m.sys.io_log = Some(Vec::new());
     for f in 0..frames {
+        if f >= keys_at && f % 30 == 0 {
+            if let Some(k) = keys.pop() { m.sys.adb.key_down(k); m.sys.adb.key_up(); }
+        }
         m.run_frame();
         all.extend(m.sys.sound.samples.drain(..));
         spk += m.sys.io_log.as_mut().unwrap().drain(..).filter(|e| e.0 == 0xC030).count() as u64;
-        if f % 600 == 599 {
+        if f % 120 == 119 {
             let running: Vec<String> = m.sys.sound.osc.iter().enumerate()
                 .filter(|(_, o)| o.ctrl & 1 == 0)
                 .map(|(i, o)| format!("{i}:f{:04X}v{:02X}p{:02X}", o.freq, o.vol, o.ptr)).collect();
-            eprintln!("t={:>3}s spk_toggles={spk} doc_enabled={} running=[{}]", (f + 1) / 60, m.sys.sound.enabled, running.join(" "));
+            if running.is_empty() && spk == 0 { spk = 0; continue; }
+            eprintln!("t={:>5.1}s spk_toggles={spk} doc_enabled={} running=[{}]", (f + 1) as f32 / 60.0, m.sys.sound.enabled, running.join(" "));
             spk = 0;
         }
     }

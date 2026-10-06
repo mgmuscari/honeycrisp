@@ -51,6 +51,9 @@ pub struct Sound {
     hp_in: f32,
     hp_out: f32,
     pub samples: Vec<f32>,
+    /// When Some, DOC register traffic is logged: (sample clock, event).
+    pub log: Option<Vec<(u64, String)>>,
+    clock: u64,
 }
 
 impl Default for Sound {
@@ -69,6 +72,8 @@ impl Default for Sound {
             hp_in: 0.0,
             hp_out: 0.0,
             samples: Vec::new(),
+            log: None,
+            clock: 0,
         }
     }
 }
@@ -95,13 +100,15 @@ impl Sound {
             0xC0..=0xDF => o.size,
             0xE0 => {
                 // bit 7 low while an interrupt is pending; bits 5-1 = oscillator.
-                match self.osc.iter().position(|o| o.irq_pending) {
+                let v = match self.osc.iter().position(|o| o.irq_pending) {
                     Some(i) => {
                         self.osc[i].irq_pending = false;
                         0x41 | (i as u8) << 1
                     }
                     None => 0xC1,
-                }
+                };
+                if let Some(l) = self.log.as_mut() { l.push((self.clock, format!("R E0={v:02X}"))); }
+                v
             }
             0xE1 => self.enabled,
             _ => 0x80,
@@ -109,6 +116,7 @@ impl Sound {
     }
 
     pub fn write_reg(&mut self, r: u8, v: u8) {
+        if let Some(l) = self.log.as_mut() { l.push((self.clock, format!("W {r:02X}={v:02X}"))); }
         let n = (r & 0x1F) as usize;
         let o = &mut self.osc[n];
         match r {
@@ -162,6 +170,8 @@ impl Sound {
         o.acc = if wrapped { acc & ((table << shift) - 1) } else { acc };
         o.data = sample;
         if sample == 0 {
+            if let Some(l) = self.log.as_mut() { l.push((self.clock, format!("ZERO-HALT osc {n}"))); }
+            let o = &mut self.osc[n];
             o.ctrl |= 1;
             if o.ctrl & 0x08 != 0 { o.irq_pending = true; }
             return;
@@ -202,6 +212,7 @@ impl Sound {
             }
             self.level = self.mix();
         }
+        self.clock += ticks;
         self.out_ticks += ticks as f64;
         while self.out_ticks >= TICKS_PER_OUT {
             self.out_ticks -= TICKS_PER_OUT;
