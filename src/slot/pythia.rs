@@ -33,6 +33,7 @@ use std::collections::VecDeque;
 
 use crate::slot::SlotCard;
 
+pub mod applesoft;
 pub mod backend;
 pub mod http;
 use backend::{Backend, Echo, Event, Request};

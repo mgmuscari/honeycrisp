@@ -119,6 +119,17 @@ pub fn install_input_hook(m: &mut Machine) {
 /// pump per frame) before the driver decides nothing is reading input.
 pub const KEY_HOLD: u32 = 120;
 
+/// The Applesoft program in memory, listed; None if the pointers at
+/// TXTTAB/VARTAB don't describe one.
+pub fn program_listing(m: &mut Machine) -> Option<String> {
+    use crate::slot::pythia::applesoft::{list, TXTTAB, VARTAB};
+    let ptr = |m: &mut Machine, a: u32| m.sys.read(a) as u16 | (m.sys.read(a + 1) as u16) << 8;
+    let (start, end) = (ptr(m, TXTTAB), ptr(m, VARTAB));
+    if end < start || end - start > 0xB000 { return None; }
+    let mem: Vec<u8> = (start..end).map(|a| m.sys.read(a as u32)).collect();
+    Some(list(&mem, start))
+}
+
 pub fn queue_full(m: &Machine) -> bool {
     let tail = m.sys.mem.fast[TAIL as usize];
     let head = m.sys.mem.fast[HEAD as usize];
@@ -509,6 +520,23 @@ mod tests {
         }
         assert_eq!(typed, keys.len());
         assert!(screen_has(&m, "THE QUICK BROWN FOX"), "{}", screen(&m));
+    }
+
+    #[test]
+    fn the_listing_matches_what_applesoft_tokenized() {
+        let Some(mut m) = rom01() else {
+            eprintln!("skipped: needs roms/rom01.bin");
+            return;
+        };
+        boot_rom01_to_applesoft(&mut m);
+        let src = b"10 HGR : HCOLOR= 3\r20 FOR I = 0 TO 99: HPLOT I,0 TO 279 - I,159: NEXT\r30 PRINT \"TO HGR\"\r";
+        for &k in src.iter() {
+            while queue_full(&m) { m.run_frame(); }
+            enqueue_key(&mut m, k);
+        }
+        for _ in 0..120 { m.run_frame(); }
+        assert_eq!(program_listing(&mut m).as_deref(), Some(
+            "10 HGR : HCOLOR= 3\n20 FOR I=0 TO 99: HPLOT I,0 TO 279-I,159: NEXT\n30 PRINT \"TO HGR\"\n"));
     }
 
     #[test]
