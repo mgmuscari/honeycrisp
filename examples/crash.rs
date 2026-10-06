@@ -25,6 +25,11 @@ fn main() {
             iigs::mem::Target::Slow(o) => m.sys.mem.slow[o as usize],
             _ => 0xEE,
         };
+        if op == 0 && pb < 0xFE && std::env::var("BRKSTOP").is_ok() {
+            println!("BRK at {pb:02X}:{pc:04X} after {i} instructions, frame {}", m.sys.frame);
+            for l in &ring { println!("{l}"); }
+            return;
+        }
         let line = format!("{pb:02X}:{pc:04X} {op:02X} A={:04X} X={:04X} Y={:04X} S={:04X} D={:04X} B={:02X} P={:02X} E={}",
             m.cpu.a, m.cpu.x, m.cpu.y, m.cpu.s, m.cpu.d, m.cpu.dbr, m.cpu.p, m.cpu.e as u8);
         m.cpu.step(&mut m.sys);

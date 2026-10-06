@@ -172,7 +172,7 @@ impl Memory {
     pub fn state_reg(&self) -> u8 {
         let m = &self.map;
         (m.altzp as u8) << 7 | (m.page2 as u8) << 6 | (m.ramrd as u8) << 5 | (m.ramwrt as u8) << 4
-            | (!m.lc_read_ram as u8) << 3 | (!m.lc_bank2 as u8) << 2 | (m.intcxrom as u8)
+            | (!m.lc_read_ram as u8) << 3 | (m.lc_bank2 as u8) << 2 | (m.intcxrom as u8)
     }
 
     pub fn set_state_reg(&mut self, v: u8) {
@@ -182,7 +182,7 @@ impl Memory {
         m.ramrd = v & 0x20 != 0;
         m.ramwrt = v & 0x10 != 0;
         m.lc_read_ram = v & 0x08 == 0;
-        m.lc_bank2 = v & 0x04 == 0;
+        m.lc_bank2 = v & 0x04 != 0;
         m.intcxrom = v & 0x01 != 0;
     }
 }
@@ -293,6 +293,17 @@ mod tests {
         m.map.shadow_all = true;
         m.map.shadow = 0;
         assert_eq!(m.shadow_target(0x3_2000), Some(0x1_2000));
+    }
+
+    #[test]
+    fn statereg_lcbnk2_bit_set_means_bank2() {
+        let mut m = mem();
+        m.set_state_reg(0x04);
+        assert!(m.map.lc_bank2);
+        m.set_state_reg(0x00);
+        assert!(!m.map.lc_bank2);
+        m.map.lc_bank2 = true;
+        assert_eq!(m.state_reg() & 0x04, 0x04);
     }
 
     #[test]
