@@ -248,7 +248,12 @@ fn retry_note(err: &str) -> String {
 /// comes first so the model reasons briefly before it commits to an action
 /// (structured output suppresses free-form thinking on some models).
 fn action_schema(dma: bool) -> serde_json::Value {
-    let actions: Vec<&str> = if dma { vec!["key", "type", "peek", "poke", "done"] } else { vec!["key", "type", "done"] };
+    action_schema_for(dma, false)
+}
+
+fn action_schema_for(dma: bool, line_mode: bool) -> serde_json::Value {
+    let mut actions: Vec<&str> = if dma { vec!["key", "type", "peek", "poke", "done"] } else { vec!["key", "type", "done"] };
+    if line_mode { actions.insert(actions.len() - 1, "wait"); }
     let mut props = serde_json::json!({
         "thought": { "type": "string", "maxLength": 400 },
         "action": { "type": "string", "enum": actions },
@@ -256,6 +261,9 @@ fn action_schema(dma: bool) -> serde_json::Value {
         "text": { "type": "string", "maxLength": 2000 },
         "answer": { "type": "string", "maxLength": 600 },
     });
+    if line_mode {
+        props["lines"] = serde_json::json!({ "type": "array", "items": { "type": "string", "maxLength": 239 }, "maxItems": 60 });
+    }
     if dma {
         props["addr"] = serde_json::json!({ "type": "string", "maxLength": 10 });
         props["len"] = serde_json::json!({ "type": "integer", "minimum": 1, "maximum": 240 });
@@ -303,7 +311,8 @@ fn chat(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>) -> Result<(), Str
 const APPLESOFT_NOTES: &str = "\n\nApplesoft BASIC notes: \
 To delete line N, type just N then RETURN (there is no DELETE command). \
 To change a line, retype the whole line with the same number. NEW erases the program. \
-Type each program line ending with RETURN (\\n); never run two lines together. \
+To type, use {\"action\":\"type\",\"lines\":[\"10 HGR\",\"20 GOTO 10\",\"RUN\"]}: each line is entered with RETURN. \
+To let a running program run (e.g. to watch an animation), use {\"action\":\"wait\"} (2 seconds). \
 There is no LINE, CIRCLE, ELSE, WHILE or END IF. IF ... THEN applies to the rest of the line. \
 Hi-res: HGR (280x160 with 4 text lines below) or HGR2 (full 280x192, no text). \
 HCOLOR=0 to 7 (3 = white, 0/4 = black). HPLOT X,Y draws a point; HPLOT X1,Y1 TO X2,Y2 draws a line; \
@@ -330,6 +339,8 @@ enum Step {
     Peek(u32, u16),
     /// Write bytes at an address by DMA (needs the switch and the grant).
     Poke(u32, Vec<u8>),
+    /// Let the machine run ~2 s, then look again.
+    Wait,
     Done(String),
 }
 
@@ -349,6 +360,13 @@ fn parse_bytes(b: &str) -> Result<Vec<u8>, String> {
 /// The first {...} in the model's reply, as an action. Prose around it is
 /// tolerated; anything outside the vocabulary is an error.
 fn parse_step(content: &str) -> Result<Step, String> {
+    parse(content, false)
+}
+
+/// `line_mode` (Applesoft): `lines` are each typed with RETURN, a `text`
+/// gets a final RETURN if it lacks one, and a key name typed as text is
+/// that key. Raw mode types exactly what it is given.
+fn parse(content: &str, line_mode: bool) -> Result<Step, String> {
     // Take the first complete JSON object; models sometimes follow it with a
     // second action or prose, which is ignored (one action per step).
     let Some(a) = content.find('{') else { return Err(format!("no JSON action in {content:?}")) };
@@ -373,9 +391,26 @@ fn parse_step(content: &str) -> Result<Step, String> {
         Some("key") => Ok(Step::Keys(vec![key(v["key"].as_str().unwrap_or(""))?])),
         // A newline is RETURN; so is a literal backslash-n, which models
         // sometimes produce by escaping twice.
-        Some("type") => Ok(Step::Keys(to_ascii(&v["text"].as_str().unwrap_or("").replace("\\n", "\n")).iter()
-            .map(|&c| if c == b'\n' { 0x0D } else { c }).collect())),
+        Some("type") if line_mode => {
+            if let Some(lines) = v["lines"].as_array() {
+                let mut keys = Vec::new();
+                for l in lines {
+                    keys.extend(to_ascii(l.as_str().unwrap_or("").trim_end_matches(['\n', '\r'])));
+                    keys.push(0x0D);
+                }
+                return Ok(Step::Keys(keys));
+            }
+            let t = v["text"].as_str().unwrap_or("");
+            if t.trim().len() > 1 {
+                if let Ok(k) = key(t.trim()) { return Ok(Step::Keys(vec![k])); }
+            }
+            let mut keys = typed(t);
+            if keys.last() != Some(&0x0D) { keys.push(0x0D); }
+            Ok(Step::Keys(keys))
+        }
+        Some("type") => Ok(Step::Keys(typed(v["text"].as_str().unwrap_or("")))),
         Some("done") => Ok(Step::Done(v["answer"].as_str().unwrap_or("").to_string())),
+        Some("wait") => Ok(Step::Wait),
         Some("peek") => {
             let len = v["len"].as_u64().filter(|&n| (1..=240).contains(&n)).ok_or("peek len must be 1-240")?;
             Ok(Step::Peek(parse_addr(v["addr"].as_str().unwrap_or(""))?, len as u16))
@@ -387,6 +422,12 @@ fn parse_step(content: &str) -> Result<Step, String> {
 
 fn key_name(k: u8) -> String {
     match k { 0x0D => "RETURN".into(), 0x03 => "CTRL-C".into(), 0x1B => "ESC".into(), b' ' => "SPACE".into(), c => (c as char).to_string() }
+}
+
+/// Text as keys: newline (or a literal backslash-n, which models produce
+/// by escaping twice) is RETURN.
+fn typed(t: &str) -> Vec<u8> {
+    to_ascii(&t.replace("\\n", "\n")).iter().map(|&c| if c == b'\n' { 0x0D } else { c }).collect()
 }
 
 /// A step's thought, shortened, as a history-line prefix.
@@ -525,7 +566,7 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiv
         let mut system = AGENT_SYSTEM.to_string();
         if job.listing { system.push_str(APPLESOFT_NOTES); }
         if job.dma { system.push_str(DMA_NOTES); }
-        let body = request_body(&job.model, job.max_tokens, Some(&system), &user, latest(sh).as_ref(), Some(&action_schema(job.dma)));
+        let body = request_body(&job.model, job.max_tokens, Some(&system), &user, latest(sh).as_ref(), Some(&action_schema_for(job.dma, job.listing)));
         let (mut content, mut reasoning) = (String::new(), String::new());
         stream(url, &body, &job.cancel, &mut |c, r| { content.push_str(c); reasoning.push_str(r); })?;
         if job.cancel.load(Ordering::Relaxed) { return Ok(()); }
@@ -546,7 +587,7 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiv
         let thought = thought_of(&reply).unwrap_or_default();
         note(sh, Thought, if thought.trim().is_empty() { reason.trim().to_string() } else { thought.trim().to_string() });
         let _ = tx.send(Event::Reasoning(to_ascii(reason.trim())));
-        let step = match parse_step(&reply) {
+        let step = match parse(&reply, job.listing) {
             Ok(step) => step,
             Err(e) => {
                 // One bad reply shouldn't end the run: tell the model and go on.
@@ -559,6 +600,7 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiv
             Step::Keys(k) => format!("type \"{}\"", typed_text(k)),
             Step::Done(a) => format!("done: {a}"),
             Step::Peek(a, n) => format!("peek ${a:06X} {n}"),
+            Step::Wait => "wait".into(),
             Step::Poke(a, d) => format!("poke ${a:06X} {}", hex(d)),
         });
         match step {
@@ -573,6 +615,10 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiv
                 }
                 let _ = tx.send(Event::Tokens { text: to_ascii(&answer), last: true });
                 return Ok(());
+            }
+            Step::Wait => {
+                std::thread::sleep(Duration::from_secs(2));
+                history.push(format!("- {}waited 2 s", gist(&thought)));
             }
             Step::Peek(addr, len) => {
                 turned_back = 0;
@@ -750,6 +796,27 @@ impl<R: BufRead> Read for Chunked<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn in_line_mode_every_typed_line_ends_with_return() {
+        let p = |c: &str| parse(c, true);
+        assert_eq!(p(r#"{"action":"type","lines":["10 HGR","20 GOTO 10","RUN"]}"#),
+            Ok(Step::Keys(b"10 HGR\r20 GOTO 10\rRUN\r".to_vec())));
+        assert_eq!(p(r#"{"action":"type","text":"RUN"}"#), Ok(Step::Keys(b"RUN\r".to_vec())), "a missing final RETURN is added");
+        assert_eq!(p(r#"{"action":"type","text":"LIST\n"}"#), Ok(Step::Keys(b"LIST\r".to_vec())), "not doubled");
+        assert_eq!(p(r#"{"action":"type","text":"CTRL-C"}"#), Ok(Step::Keys(vec![0x03])), "a key name is the key");
+        assert_eq!(p(r#"{"action":"type","text":"RETURN"}"#), Ok(Step::Keys(vec![0x0D])));
+        assert_eq!(parse(r#"{"action":"type","text":"Y"}"#, false), Ok(Step::Keys(b"Y".to_vec())), "raw mode types exactly");
+    }
+
+    #[test]
+    fn line_mode_schema_offers_lines() {
+        let s = action_schema_for(false, true);
+        assert_eq!(s["properties"]["lines"]["type"], "array");
+        assert!(action_schema_for(false, false)["properties"].get("lines").is_none());
+        assert_eq!(s["properties"]["action"]["enum"], serde_json::json!(["key", "type", "wait", "done"]));
+        assert_eq!(parse(r#"{"action":"wait"}"#, true), Ok(Step::Wait));
+    }
 
     #[test]
     fn peek_and_poke_parse_hex_addresses_and_bytes() {
