@@ -22,6 +22,11 @@ const USAGE: &str = "usage: iigs [--rom FILE] [--disk FILE] [--disk2 FILE] [--ra
                     (default: images are never modified)
 
   --joystick        start in joystick mode (F11 toggles)
+  --pythia          plug the Pythia AI card into slot 4
+  --agent GOAL      boot ROM 01 to Applesoft and let the agent pursue GOAL
+                    (implies --pythia; Http backend via PYTHIA_URL/_MODEL/
+                    _MAX_TOKENS; CAP_INPUT granted at start = code-equivalent)
+  --agent-steps N   agent step cap (default 40)
 
 Keys: F12 = Reset, Cmd = Open-Apple, Option = Option.
 F11 = joystick mode: arrows move the stick, Open-Apple/Option are buttons 0/1.
@@ -37,10 +42,13 @@ struct Args {
     screenshot: Option<String>,
     writeback: bool,
     joystick: bool,
+    pythia: bool,
+    agent: Option<String>,
+    agent_steps: usize,
 }
 
 fn parse_args() -> Result<Args, String> {
-    let mut a = Args { rom: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None, writeback: false, joystick: false };
+    let mut a = Args { rom: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None, writeback: false, joystick: false, pythia: false, agent: None, agent_steps: 40 };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         let mut val = || it.next().ok_or(format!("{arg} needs a value"));
@@ -55,6 +63,9 @@ fn parse_args() -> Result<Args, String> {
             "--type-delay" => a.type_delay = val()?.parse().map_err(|e| format!("--type-delay: {e}"))?,
             "--writeback" => a.writeback = true,
             "--joystick" => a.joystick = true,
+            "--pythia" => a.pythia = true,
+            "--agent" => { a.agent = Some(val()?); a.pythia = true; }
+            "--agent-steps" => a.agent_steps = val()?.parse().map_err(|e| format!("--agent-steps: {e}"))?,
             "-h" | "--help" => return Err(USAGE.into()),
             _ => return Err(format!("unknown argument {arg}\n{USAGE}")),
         }
@@ -91,6 +102,9 @@ fn build_machine(args: &Args) -> Result<Machine, String> {
         return Err(format!("ROM must be 128 KB or 256 KB, got {} bytes", rom.len()));
     }
     let mut m = Machine::new(iigs::machine::normalize_rom(rom), (args.ram_kb / 64).max(2));
+    if args.pythia && args.agent.is_none() {
+        m.sys.insert_card(4, Box::new(iigs::slot::pythia::Pythia::new(4)));
+    }
     for (i, d) in args.disks.iter().enumerate() {
         if let Some(p) = d {
             let img = std::fs::read(p).map_err(|e| format!("{p}: {e}"))?;
@@ -304,6 +318,26 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
     let mut capture = capture::Capture::default();
     let mut chord_was_down = false;
     let mut title = String::new();
+    // Agent demo: boot ROM 01 to Applesoft, plug in the Http-backed card,
+    // grant input (code-equivalent), and let the agent pursue the goal.
+    let mut agent_slot = None;
+    if let Some(goal) = &args.agent {
+        use iigs::pythia_host as host;
+        eprintln!("[pythia] booting ROM 01 to Applesoft...");
+        host::boot_rom01_to_applesoft(m);
+        let url = std::env::var("PYTHIA_URL").unwrap_or_else(|_| "http://localhost:1234/v1".into());
+        let url = url.trim_end_matches("/chat/completions").to_string();
+        let model = std::env::var("PYTHIA_MODEL").unwrap_or_else(|_| "qwen3.8-flash-next@q3_k_xl".into());
+        let max_tokens = std::env::var("PYTHIA_MAX_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(6000);
+        let backend = iigs::slot::pythia::http::Http::new(&url, &model).with_vision().with_max_tokens(max_tokens).with_max_steps(args.agent_steps);
+        m.sys.insert_card(4, Box::new(iigs::slot::pythia::Pythia::with_backend(4, Box::new(backend))));
+        eprintln!("[pythia] CAP_INPUT granted (code-equivalent: the agent can type anything); model {model} at {url}");
+        host::grant_input(m, 4);
+        host::declare_driver_memory(m, 4);
+        host::request(m, 4, iigs::slot::pythia::op::PROMPT, goal.as_bytes());
+        host::request(m, 4, iigs::slot::pythia::op::AGENT, b"");
+        agent_slot = Some(4u8);
+    }
     while window.is_open() {
         let shift = window.is_key_down(Key::LeftShift) || window.is_key_down(Key::RightShift);
         let ctrl = window.is_key_down(Key::LeftCtrl) || window.is_key_down(Key::RightCtrl);
@@ -394,6 +428,13 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
         for (y, row) in m.sys.fb.chunks(FB_W).enumerate() {
             screen[(2 * y) * FB_W..(2 * y + 1) * FB_W].copy_from_slice(row);
             screen[(2 * y + 1) * FB_W..(2 * y + 2) * FB_W].copy_from_slice(row);
+        }
+        if let Some(slot) = agent_slot {
+            match iigs::pythia_host::pump(m, slot) {
+                iigs::pythia_host::Step::Done(a) => { eprintln!("[pythia] done: {a}"); agent_slot = None; }
+                iigs::pythia_host::Step::Refused => eprintln!("[pythia] a proposal was refused"),
+                _ => {}
+            }
         }
         window.update_with_buffer(&screen, FB_W, FB_H * 2).map_err(|e| e.to_string())?;
     }

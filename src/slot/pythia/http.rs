@@ -19,11 +19,12 @@ pub const MAX_TOKENS: u32 = 2000;
 /// A display frame: pixels 0x00RRGGBB, width, height.
 type Frame = (Vec<u32>, usize, usize);
 
-/// Agent loop limits.
+/// Default agent-loop step cap (configurable via with_max_steps).
 pub const MAX_STEPS: usize = 8;
 struct Job {
     model: String,
     max_tokens: u32,
+    max_steps: usize,
     prompt: String,
     context: String,
     agent: bool,
@@ -47,6 +48,7 @@ pub struct Http {
     prompt: Vec<u8>,
     /// History context from the card, prepended to the next prompt.
     context: Vec<u8>,
+    max_steps: usize,
     /// Work for the network thread.
     jobs: Sender<Job>,
     /// Driver verdicts on proposals, for the agent loop.
@@ -88,6 +90,7 @@ impl Http {
             max_tokens: MAX_TOKENS,
             prompt: Vec::new(),
             context: Vec::new(),
+            max_steps: MAX_STEPS,
             jobs,
             results,
             shared,
@@ -110,12 +113,18 @@ impl Http {
         self
     }
 
+    /// Cap on agent-loop steps before it gives up.
+    pub fn with_max_steps(mut self, n: usize) -> Self {
+        self.max_steps = n;
+        self
+    }
+
     fn start(&mut self, agent: bool) {
         self.cancel.store(true, Ordering::Relaxed);
         self.cancel = Arc::new(AtomicBool::new(false));
         let prompt = String::from_utf8_lossy(&std::mem::take(&mut self.prompt)).into_owned();
         let context = String::from_utf8_lossy(&std::mem::take(&mut self.context)).into_owned();
-        let _ = self.jobs.send(Job { model: self.model.clone(), max_tokens: self.max_tokens, prompt, context, agent, cancel: self.cancel.clone() });
+        let _ = self.jobs.send(Job { model: self.model.clone(), max_tokens: self.max_tokens, max_steps: self.max_steps, prompt, context, agent, cancel: self.cancel.clone() });
     }
 }
 
@@ -243,7 +252,7 @@ fn key_name(k: u8) -> String {
 /// the card's deny set and the driver's allowlist decide.
 fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiver<(u8, u8)>) -> Result<(), String> {
     let mut history: Vec<String> = Vec::new();
-    for _ in 0..MAX_STEPS {
+    for _ in 0..job.max_steps {
         let past = if job.context.is_empty() { String::new() } else { format!("Earlier:\n{}\n", job.context) };
         let user = format!("{past}Goal: {}\nActions so far:\n{}", job.prompt,
             if history.is_empty() { "(none)".into() } else { history.join("\n") });
@@ -257,8 +266,11 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiv
         }
         // Record the model's reasoning for this step (untrusted; history only).
         let reason = if reasoning.trim().is_empty() { content.clone() } else { reasoning };
+        eprintln!("[pythia] think: {}", reason.trim());
         let _ = tx.send(Event::Reasoning(to_ascii(reason.trim())));
-        match parse_step(&content)? {
+        let step = parse_step(&content)?;
+        eprintln!("[pythia] act:   {step:?}");
+        match step {
             Step::Done(answer) => {
                 let _ = tx.send(Event::Tokens { text: to_ascii(&answer), last: true });
                 return Ok(());
