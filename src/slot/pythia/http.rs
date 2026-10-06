@@ -272,12 +272,16 @@ fn request_body(model: &str, max_tokens: u32, system: Option<&str>, user: &str, 
     if let Some(sys) = system { messages.push(serde_json::json!({ "role": "system", "content": sys })); }
     messages.push(serde_json::json!({ "role": "user", "content": content }));
     let mut body = serde_json::json!({ "model": model, "messages": messages, "max_tokens": max_tokens, "stream": true });
+    let dump = std::env::var("PYTHIA_REQUEST_DUMP").ok();
     if let Some(schema) = schema {
+        body["provider"] = serde_json::json!({ "require_parameters": true });
         body["response_format"] = serde_json::json!({
             "type": "json_schema",
             "json_schema": { "name": "agent_action", "strict": true, "schema": schema },
         });
     }
+    // PYTHIA_REQUEST_DUMP=path: save exactly what the model is sent.
+    if let Some(path) = dump { let _ = std::fs::write(path, body.to_string()); }
     body.to_string()
 }
 
@@ -792,6 +796,7 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiv
         stream(url, &job.api_key, &body, &job.cancel, &mut |c, r| { content.push_str(c); reasoning.push_str(r); })?;
         if job.cancel.load(Ordering::Relaxed) { return Ok(()); }
         let reply = answer_text(&content, &reasoning).to_string();
+        eprintln!("[pythia] raw: {}", reply.chars().take(600).collect::<String>().replace('\n', " "));
         if reply.trim().is_empty() {
             // The whole budget went to thinking. Ask again, not give up.
             note(sh, Problem, format!("no answer within max_tokens {}; asking again", job.max_tokens));
@@ -1131,6 +1136,11 @@ mod tests {
         assert_eq!(rf["json_schema"]["strict"], true);
         let plain: serde_json::Value = serde_json::from_str(&request_body("m", 100, None, "u", None, None)).unwrap();
         assert!(plain.get("response_format").is_none(), "plain GENERATE stays unconstrained");
+        // OpenRouter: only providers that enforce the schema. Some accept
+        // response_format but don't constrain, and the model invents a
+        // reply ("done: Placeholder"). LM Studio ignores the field.
+        assert_eq!(body["provider"]["require_parameters"], true);
+        assert!(plain.get("provider").is_none());
     }
 
     #[test]
