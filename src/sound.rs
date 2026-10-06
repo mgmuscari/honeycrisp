@@ -161,7 +161,10 @@ impl Sound {
         let res = o.size & 7;
         let table = 256u32 << size;
         let shift = (9 + res as i32 - size as i32).max(0) as u32;
-        let acc = (o.acc + o.freq as u32) & 0xFF_FFFF;
+        // [DS] 24-bit accumulator. Don't mask before testing for the wrap:
+        // at high resolutions the table address is the accumulator's top
+        // bits, and the wrap *is* the 24-bit overflow.
+        let acc = o.acc + o.freq as u32;
         let index = acc >> shift;
         let wrapped = index >= table;
         let base = ((o.ptr as u32) << 8) & !(table - 1) & 0xFFFF;
@@ -275,6 +278,28 @@ mod tests {
         assert_eq!(s.osc[0].ctrl & 1, 0, "free run keeps going");
         assert_eq!(s.read_reg(0xE0), 0x41);
         assert!(!s.irq());
+    }
+
+    #[test]
+    fn high_resolution_timer_oscillator_wraps_and_interrupts() {
+        // Marble Madness's music timer: osc 30, freq $9600, 256-byte table,
+        // resolution 7, free-running with IE. The address is the top 8 bits
+        // of the 24-bit accumulator, so it wraps when the accumulator
+        // overflows: every 2^24 / $9600 = 437 clocks.
+        let mut s = Sound::default();
+        for i in 0..256 { s.ram[i] = 0x80; }
+        s.write_reg(0x1E, 0x00);
+        s.write_reg(0x3E, 0x96);
+        s.write_reg(0x9E, 0x00);
+        s.write_reg(0xDE, 0x07);
+        s.write_reg(0xBE, 0x08);
+        for _ in 0..436 { s.clock_osc(30); }
+        assert!(!s.irq());
+        s.clock_osc(30);
+        s.clock_osc(30);
+        assert!(s.irq(), "timer wrap must interrupt");
+        assert_eq!(s.read_reg(0xE0), 0x41 | 30 << 1);
+        assert_eq!(s.osc[30].ctrl & 1, 0, "still running");
     }
 
     #[test]
