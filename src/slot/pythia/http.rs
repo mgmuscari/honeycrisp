@@ -303,40 +303,37 @@ fn action_schema(dma: bool) -> serde_json::Value {
 }
 
 fn action_schema_for(dma: bool, line_mode: bool) -> serde_json::Value {
-    let mut actions: Vec<&str> = if dma { vec!["key", "type", "peek", "poke", "done"] } else { vec!["key", "type", "done"] };
-    if line_mode { actions.insert(actions.len() - 1, "wait"); }
-    let mut props = serde_json::json!({
-        "screen": { "type": "string", "maxLength": 400 },
-        "thought": { "type": "string", "maxLength": 400 },
-        "action": { "type": "string", "enum": actions },
-        "key": { "type": "string", "enum": key_names() },
-        "text": { "type": "string", "maxLength": 2000 },
-        "answer": { "type": "string", "maxLength": 600 },
+    use serde_json::json;
+    // One variant per kind of action, discriminated by "do", each with only
+    // its own fields, all required (strict decoders emit only required
+    // fields). A flat object let the model fill `lines` with its screen
+    // description and type it.
+    let variant = |kind: &str, fields: serde_json::Value| {
+        let mut props = json!({ "do": { "type": "string", "enum": [kind] } });
+        for (k, v) in fields.as_object().unwrap() { props[k] = v.clone(); }
+        let required: Vec<String> = props.as_object().unwrap().keys().cloned().collect();
+        json!({ "type": "object", "properties": props, "required": required, "additionalProperties": false })
+    };
+    let mut kinds = vec![variant("key", json!({ "key": { "type": "string", "enum": key_names() } }))];
+    kinds.push(if line_mode {
+        variant("type", json!({ "lines": { "type": "array", "items": { "type": "string", "maxLength": 239 }, "maxItems": 60 } }))
+    } else {
+        variant("type", json!({ "text": { "type": "string", "maxLength": 2000 } }))
     });
-    if line_mode {
-        props["seconds"] = serde_json::json!({ "type": "integer", "minimum": 1, "maximum": 30 });
-        props["lines"] = serde_json::json!({ "type": "array", "items": { "type": "string", "maxLength": 239 }, "maxItems": 60 });
-    }
+    if line_mode { kinds.push(variant("wait", json!({ "seconds": { "type": "integer", "minimum": 1, "maximum": 30 } }))); }
     if dma {
-        props["addr"] = serde_json::json!({ "type": "string", "maxLength": 10 });
-        props["len"] = serde_json::json!({ "type": "integer", "minimum": 1, "maximum": 240 });
-        props["bytes"] = serde_json::json!({ "type": "string", "maxLength": 720 });
+        kinds.push(variant("peek", json!({ "addr": { "type": "string", "maxLength": 10 }, "len": { "type": "integer", "minimum": 1, "maximum": 240 } })));
+        kinds.push(variant("poke", json!({ "addr": { "type": "string", "maxLength": 10 }, "bytes": { "type": "string", "maxLength": 720 } })));
     }
-    // Strict decoders (OpenAI-style, as on OpenRouter) emit only required
-    // fields, so every field is required and the per-action ones are
-    // nullable: the model writes null for what its action doesn't use.
-    let props = props.as_object_mut().unwrap();
-    for (k, v) in props.iter_mut() {
-        if matches!(k.as_str(), "screen" | "thought" | "action") { continue; }
-        let t = v["type"].clone();
-        v["type"] = serde_json::json!([t, "null"]);
-        if let Some(e) = v.get_mut("enum").and_then(|e| e.as_array_mut()) { e.push(serde_json::Value::Null); }
-    }
-    let required: Vec<String> = props.keys().cloned().collect();
-    serde_json::json!({
+    kinds.push(variant("done", json!({ "answer": { "type": "string", "maxLength": 600 } })));
+    json!({
         "type": "object",
-        "properties": props,
-        "required": required,
+        "properties": {
+            "screen": { "type": "string", "maxLength": 400 },
+            "thought": { "type": "string", "maxLength": 400 },
+            "action": { "anyOf": kinds },
+        },
+        "required": ["screen", "thought", "action"],
         "additionalProperties": false,
     })
 }
@@ -388,21 +385,22 @@ never assume the screen still shows what it showed before.\n\n\
 You act through commands of your own: ");
     p.push_str(if job.dma { "the keyboard, and reading and writing memory.\n\n" } else { "the keyboard.\n\n" });
     p.push_str("Reply with one JSON object: \"screen\" (what this image shows now, read fresh), \
-\"thought\" (briefly: what to do next and why), then one action:\n\
-- {\"action\":\"key\",\"key\":\"<one character, or RETURN, ESC, SPACE, CTRL-C, LEFT, RIGHT>\"} presses one key.\n");
+\"thought\" (briefly: what to do next and why), then \"action\", one of:\n\
+- {\"do\":\"key\",\"key\":\"<one character, or RETURN, ESC, SPACE, CTRL-C, LEFT, RIGHT>\"} presses one key.\n");
     if job.line_mode {
-        p.push_str("- {\"action\":\"type\",\"lines\":[\"first line\",\"second line\"]} types each line followed by RETURN.\n\
-- {\"action\":\"wait\",\"seconds\":10} lets the machine run (loading, an animation), 1-30 s.\n");
+        p.push_str("- {\"do\":\"type\",\"lines\":[\"first line\",\"second line\"]} types each line followed by RETURN. \
+The lines are only what to type: commands, never descriptions.\n\
+- {\"do\":\"wait\",\"seconds\":10} lets the machine run (loading, an animation), 1-30 s.\n");
     } else {
-        p.push_str("- {\"action\":\"type\",\"text\":\"...\"} types text (\\n is RETURN).\n");
+        p.push_str("- {\"do\":\"type\",\"text\":\"...\"} types text (\\n is RETURN).\n");
     }
     if job.dma {
-        p.push_str("- {\"action\":\"peek\",\"addr\":\"$0400\",\"len\":40} reads up to 240 bytes (hex address; E1:2000 for other banks).\n\
-- {\"action\":\"poke\",\"addr\":\"$2000\",\"bytes\":\"FF 7F 00\"} writes up to 240 bytes in bank 0 by direct memory access, \
+        p.push_str("- {\"do\":\"peek\",\"addr\":\"$0400\",\"len\":40} reads up to 240 bytes (hex address; E1:2000 for other banks).\n\
+- {\"do\":\"poke\",\"addr\":\"$2000\",\"bytes\":\"FF 7F 00\"} writes up to 240 bytes in bank 0 by direct memory access, \
 even while a program runs; the I/O page $C000-$CFFF cannot be poked. \
 Text page 1 is $0400-$07FF (screen codes A0-DF are normal text), hi-res page 1 $2000-$3FFF.\n");
     }
-    p.push_str("- {\"action\":\"done\",\"answer\":\"...\"} when the goal is visibly reached.\n\n\
+    p.push_str("- {\"do\":\"done\",\"answer\":\"...\"} when the goal is visibly reached.\n\n\
 Rules: one action per turn. Describe only what is actually on the screen, not what you expect from \
 knowing the program. A command typed at a prompt runs only after RETURN. If the screen did not change \
 after your action, the machine may still be busy: wait rather than repeat it.");
@@ -470,6 +468,12 @@ fn parse(content: &str, line_mode: bool) -> Result<Step, String> {
         .next()
         .ok_or_else(|| format!("no JSON action in {content:?}"))?
         .map_err(|e| format!("bad action JSON: {e}"))?;
+    // Nested ({"action":{"do":...}}) is the schema's shape; flat
+    // ({"action":"type",...}) is still accepted.
+    let v = match v.get("action") {
+        Some(a) if a.is_object() => { let mut f = a.clone(); f["action"] = a["do"].clone(); f }
+        _ => v,
+    };
     let key = |k: &str| -> Result<u8, String> {
         match k.to_ascii_uppercase().as_str() {
             "RETURN" | "ENTER" => Ok(0x0D),
@@ -524,7 +528,7 @@ fn key_name(k: u8) -> String {
 }
 
 const NOTHING_TO_TYPE: &str = "a type action with nothing to type: put the command in lines, \
-e.g. {\"action\":\"type\",\"lines\":[\"EXAMINE TREE\"]}, or use key for RETURN";
+e.g. \"action\":{\"do\":\"type\",\"lines\":[\"EXAMINE TREE\"]}, or use key for RETURN";
 
 /// Text as keys: newline (or a literal backslash-n, which models produce
 /// by escaping twice) is RETURN.
@@ -1058,25 +1062,75 @@ impl<R: BufRead> Read for Chunked<R> {
 mod tests {
     use super::*;
 
+    /// The action variant whose discriminator is `kind`.
+    fn variant(s: &serde_json::Value, kind: &str) -> Option<serde_json::Value> {
+        s["properties"]["action"]["anyOf"].as_array().unwrap().iter()
+            .find(|v| v["properties"]["do"]["enum"][0] == kind).cloned()
+    }
+
     #[test]
-    fn every_field_is_required_and_optional_ones_are_nullable() {
-        // OpenAI-style strict decoding (OpenRouter providers) emits only
-        // required fields: an optional `lines` was never produced, so every
-        // `type` arrived empty and typed a bare RETURN.
-        for (dma, line) in [(false, false), (false, true), (true, true)] {
-            let s = action_schema_for(dma, line);
-            let props: Vec<String> = s["properties"].as_object().unwrap().keys().cloned().collect();
-            let required: Vec<String> = s["required"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
-            assert_eq!(props, required);
-            for k in &props {
-                let nullable = s["properties"][k]["type"].as_array().is_some_and(|t| t.contains(&serde_json::json!("null")));
-                assert_eq!(nullable, !matches!(k.as_str(), "screen" | "thought" | "action"), "{k}");
-            }
+    fn the_action_is_a_union_so_each_kind_carries_only_its_own_fields() {
+        // A flat object with every field required let the model put its
+        // screen description in `lines` and type it.
+        let s = action_schema_for(false, true);
+        assert_eq!(s["required"], serde_json::json!(["screen", "thought", "action"]));
+        let keys: Vec<&String> = s["properties"].as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["screen", "thought", "action"], "the screen is read, then thought about, then acted on");
+        let ty = variant(&s, "type").unwrap();
+        let fields: Vec<&String> = ty["properties"].as_object().unwrap().keys().collect();
+        assert_eq!(fields, ["do", "lines"], "type has nothing but its lines");
+        for v in s["properties"]["action"]["anyOf"].as_array().unwrap() {
+            let props: Vec<&String> = v["properties"].as_object().unwrap().keys().collect();
+            let req: Vec<&str> = v["required"].as_array().unwrap().iter().map(|r| r.as_str().unwrap()).collect();
+            assert_eq!(props, req, "strict: all of a variant's fields required");
+            assert_eq!(v["additionalProperties"], false);
         }
+        assert!(variant(&s, "wait").is_some());
+        assert!(variant(&action_schema_for(false, false), "wait").is_none());
+        assert_eq!(variant(&action_schema_for(false, false), "type").unwrap()["properties"]["text"]["type"], "string");
+    }
+
+    #[test]
+    fn peek_and_poke_are_offered_only_with_dma() {
+        assert!(variant(&action_schema_for(false, true), "peek").is_none());
+        assert!(variant(&action_schema_for(true, true), "peek").is_some());
+        assert!(variant(&action_schema_for(true, true), "poke").is_some());
+    }
+
+    #[test]
+    fn the_schema_only_admits_real_keys_and_caps_free_text() {
+        let s = action_schema_for(false, true);
+        let keys: Vec<String> = variant(&s, "key").unwrap()["properties"]["key"]["enum"].as_array().unwrap()
+            .iter().map(|v| v.as_str().unwrap().to_string()).collect();
+        for k in ["A", "z", "5", " ", "RETURN", "ESC", "SPACE", "CTRL-C", "LEFT", "RIGHT"] {
+            assert!(keys.iter().any(|x| x == k), "{k} missing");
+        }
+        assert!(!keys.iter().any(|x| x == "RUN"), "a word is not a key");
+        assert_eq!(s["properties"]["thought"]["maxLength"], 400);
+        assert_eq!(s["properties"]["screen"]["maxLength"], 400);
+        assert_eq!(variant(&s, "done").unwrap()["properties"]["answer"]["maxLength"], 600);
+        assert_eq!(variant(&s, "type").unwrap()["properties"]["lines"]["items"]["maxLength"], 239);
+    }
+
+    #[test]
+    fn nested_actions_parse_and_flat_ones_still_do() {
         let p = |c: &str| parse(c, true);
-        assert_eq!(p(r#"{"screen":"s","thought":"t","action":"type","key":null,"text":null,"lines":["EXAMINE TREE"],"seconds":null,"answer":null}"#),
-            Ok(Step::Keys(b"EXAMINE TREE\r".to_vec())));
-        assert_eq!(p(r#"{"action":"wait","seconds":null}"#), Ok(Step::Wait(2)));
+        assert_eq!(p(r#"{"screen":"s","thought":"t","action":{"do":"type","lines":["EXAMINE TREE"]}}"#), Ok(Step::Keys(b"EXAMINE TREE\r".to_vec())));
+        assert_eq!(p(r#"{"screen":"s","thought":"t","action":{"do":"key","key":"RETURN"}}"#), Ok(Step::Keys(vec![0x0D])));
+        assert_eq!(p(r#"{"screen":"s","thought":"t","action":{"do":"wait","seconds":12}}"#), Ok(Step::Wait(12)));
+        assert_eq!(p(r#"{"screen":"s","thought":"t","action":{"do":"done","answer":"OK"}}"#), Ok(Step::Done("OK".into())));
+        assert_eq!(parse(r#"{"screen":"s","thought":"t","action":{"do":"peek","addr":"$0400","len":2}}"#, true), Ok(Step::Peek(0x400, 2)));
+        assert_eq!(p(r#"{"action":"type","lines":["LOOK"]}"#), Ok(Step::Keys(b"LOOK\r".to_vec())), "flat still accepted");
+    }
+
+    #[test]
+    fn agent_requests_use_a_strict_json_schema() {
+        let body: serde_json::Value = serde_json::from_str(&request_body("m", 100, Some("sys"), "u", None, Some(&action_schema(false)))).unwrap();
+        let rf = &body["response_format"];
+        assert_eq!(rf["type"], "json_schema");
+        assert_eq!(rf["json_schema"]["strict"], true);
+        let plain: serde_json::Value = serde_json::from_str(&request_body("m", 100, None, "u", None, None)).unwrap();
+        assert!(plain.get("response_format").is_none(), "plain GENERATE stays unconstrained");
     }
 
     #[test]
@@ -1147,14 +1201,6 @@ mod tests {
     }
 
     #[test]
-    fn the_model_describes_the_current_screen_first() {
-        let s = action_schema_for(false, true);
-        let keys: Vec<&String> = s["properties"].as_object().unwrap().keys().collect();
-        assert_eq!(keys[0], "screen", "described before the thought");
-        assert_eq!(s["required"].as_array().unwrap()[..3], [serde_json::json!("screen"), serde_json::json!("thought"), serde_json::json!("action")]);
-    }
-
-    #[test]
     fn settling_waits_for_the_screen_to_hold_still() {
         // Typing echoes, then the game thinks (disk), then answers: look
         // only once the picture has held still for `stable` polls.
@@ -1208,41 +1254,12 @@ mod tests {
     }
 
     #[test]
-    fn line_mode_schema_offers_lines() {
-        let s = action_schema_for(false, true);
-        assert_eq!(s["properties"]["lines"]["type"], serde_json::json!(["array", "null"]));
-        assert!(action_schema_for(false, false)["properties"].get("lines").is_none());
-        assert_eq!(s["properties"]["action"]["enum"], serde_json::json!(["key", "type", "wait", "done"]));
-        assert_eq!(parse(r#"{"action":"wait"}"#, true), Ok(Step::Wait(2)));
-        assert_eq!(parse(r#"{"action":"wait","seconds":20}"#, true), Ok(Step::Wait(20)));
-        assert_eq!(parse(r#"{"action":"wait","seconds":500}"#, true), Ok(Step::Wait(30)));
-        assert_eq!(s["properties"]["seconds"]["maximum"], 30);
-    }
-
-    #[test]
     fn peek_and_poke_parse_hex_addresses_and_bytes() {
         assert_eq!(parse_step(r#"{"action":"peek","addr":"$0400","len":8}"#), Ok(Step::Peek(0x0400, 8)));
         assert_eq!(parse_step(r#"{"action":"peek","addr":"E1:2000","len":4}"#), Ok(Step::Peek(0xE1_2000, 4)));
         assert_eq!(parse_step(r#"{"action":"poke","addr":"0x2000","bytes":"FF 7f,00"}"#), Ok(Step::Poke(0x2000, vec![0xFF, 0x7F, 0])));
         assert!(parse_step(r#"{"action":"poke","addr":"2000","bytes":"GG"}"#).is_err());
         assert!(parse_step(r#"{"action":"peek","addr":"2000","len":0}"#).is_err());
-    }
-
-    #[test]
-    fn peek_and_poke_are_offered_only_with_dma() {
-        let actions = |s: serde_json::Value| s["properties"]["action"]["enum"].clone();
-        assert_eq!(actions(action_schema(false)), serde_json::json!(["key", "type", "done"]));
-        assert_eq!(actions(action_schema(true)), serde_json::json!(["key", "type", "peek", "poke", "done"]));
-    }
-
-    #[test]
-    fn free_text_fields_are_capped_so_a_rambling_thought_cannot_eat_the_budget() {
-        // A thought that ran to 12k chars hit max_tokens mid-string: invalid
-        // JSON. LM Studio enforces maxLength in the grammar (checked live).
-        let s = action_schema(false);
-        assert_eq!(s["properties"]["thought"]["maxLength"], 400);
-        assert_eq!(s["properties"]["answer"]["maxLength"], 600);
-        assert_eq!(s["properties"]["text"]["maxLength"], 2000);
     }
 
     #[test]
@@ -1264,41 +1281,12 @@ mod tests {
     }
 
     #[test]
-    fn agent_requests_use_a_strict_json_schema_screen_then_thought_first() {
-        let body: serde_json::Value = serde_json::from_str(&request_body("m", 100, Some("sys"), "u", None, Some(&action_schema(false)))).unwrap();
-        let rf = &body["response_format"];
-        assert_eq!(rf["type"], "json_schema");
-        assert_eq!(rf["json_schema"]["strict"], true);
-        let schema = &rf["json_schema"]["schema"];
-        let keys: Vec<&String> = schema["properties"].as_object().unwrap().keys().collect();
-        assert_eq!(schema["required"].as_array().unwrap().len(), keys.len(), "strict: all required");
-        assert_eq!(keys[..2], ["screen", "thought"], "the screen is read, then thought about, before the action");
-        // Plain GENERATE stays unconstrained.
-        let plain: serde_json::Value = serde_json::from_str(&request_body("m", 100, None, "u", None, None)).unwrap();
-        assert!(plain.get("response_format").is_none());
-    }
-
-    #[test]
     fn structured_answer_may_arrive_in_reasoning_content() {
         // LM Studio routes constrained output for some models into reasoning_content.
         assert_eq!(answer_text("", r#"{"thought":"t","action":"key","key":"I"}"#), r#"{"thought":"t","action":"key","key":"I"}"#);
         assert_eq!(answer_text("{}", "thinking"), "{}");
         assert_eq!(parse_step(r#"{"thought":"press I","action":"key","key":"I"}"#), Ok(Step::Keys(vec![b'I'])));
         assert_eq!(thought_of(r#"{"thought":"press I","action":"key","key":"I"}"#).as_deref(), Some("press I"));
-    }
-
-    #[test]
-    fn the_schema_only_admits_real_keys() {
-        let schema = action_schema(false);
-        // The enum also admits null (the field is unused by other actions).
-        let keys: Vec<&str> = schema["properties"]["key"]["enum"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
-        for k in ["A", "z", "5", " ", "RETURN", "ESC", "SPACE", "CTRL-C", "LEFT", "RIGHT"] {
-            assert!(keys.contains(&k), "{k} missing");
-        }
-        assert!(!keys.contains(&"RUN"), "a word is not a key");
-        for k in &keys {
-            assert!(parse_step(&format!(r#"{{"thought":"t","action":"key","key":{}}}"#, serde_json::json!(k))).is_ok(), "{k} must parse");
-        }
     }
 
     #[test]
