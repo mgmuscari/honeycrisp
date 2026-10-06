@@ -25,6 +25,7 @@ struct Job {
     model: String,
     max_tokens: u32,
     max_steps: usize,
+    listing: bool,
     prompt: String,
     context: String,
     agent: bool,
@@ -49,10 +50,12 @@ pub struct Http {
     /// History context from the card, prepended to the next prompt.
     context: Vec<u8>,
     max_steps: usize,
+    /// List the Applesoft program into each agent step's prompt.
+    listing: bool,
     /// Work for the network thread.
     jobs: Sender<Job>,
     /// Driver verdicts on proposals, for the agent loop.
-    results: Sender<(u8, u8)>,
+    results: Sender<(u8, u8, Vec<u8>)>,
     shared: Shared,
     rx: Receiver<Event>,
     /// Cancel flag of the stream in flight.
@@ -64,7 +67,7 @@ impl Http {
     pub fn new(url: &str, model: &str) -> Self {
         let (tx, rx) = channel();
         let (jobs, job_rx) = channel::<Job>();
-        let (results, result_rx) = channel::<(u8, u8)>();
+        let (results, result_rx) = channel::<(u8, u8, Vec<u8>)>();
         let url = url.trim_end_matches('/').to_string();
         let shared = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default() };
         let worker_shared = shared.clone();
@@ -91,6 +94,7 @@ impl Http {
             prompt: Vec::new(),
             context: Vec::new(),
             max_steps: MAX_STEPS,
+            listing: false,
             jobs,
             results,
             shared,
@@ -113,6 +117,13 @@ impl Http {
         self
     }
 
+    /// Read the Applesoft program (READ_MEM, through the card and driver)
+    /// before each agent step and show the model its listing.
+    pub fn with_applesoft_listing(mut self) -> Self {
+        self.listing = true;
+        self
+    }
+
     /// Cap on agent-loop steps before it gives up.
     pub fn with_max_steps(mut self, n: usize) -> Self {
         self.max_steps = n;
@@ -124,7 +135,7 @@ impl Http {
         self.cancel = Arc::new(AtomicBool::new(false));
         let prompt = String::from_utf8_lossy(&std::mem::take(&mut self.prompt)).into_owned();
         let context = String::from_utf8_lossy(&std::mem::take(&mut self.context)).into_owned();
-        let _ = self.jobs.send(Job { model: self.model.clone(), max_tokens: self.max_tokens, max_steps: self.max_steps, prompt, context, agent, cancel: self.cancel.clone() });
+        let _ = self.jobs.send(Job { model: self.model.clone(), max_tokens: self.max_tokens, max_steps: self.max_steps, listing: self.listing, prompt, context, agent, cancel: self.cancel.clone() });
     }
 }
 
@@ -135,7 +146,7 @@ impl Backend for Http {
             Request::Generate => self.start(false),
             Request::Agent => self.start(true),
             Request::Cancel => self.cancel.store(true, Ordering::Relaxed),
-            Request::Result { verdict, value, .. } => { let _ = self.results.send((verdict, value)); }
+            Request::Result { verdict, value, data, .. } => { let _ = self.results.send((verdict, value, data)); }
             Request::History(c) => self.context = c,
         }
     }
@@ -258,6 +269,8 @@ fn chat(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>) -> Result<(), Str
 
 const AGENT_SYSTEM: &str = "You operate an Apple IIgs through its keyboard and can see its screen. \
 A command typed at a prompt runs only when you press RETURN. \
+When given \"Program in memory\", that is the BASIC program as LIST would show it: \
+trust it over what you remember typing. \
 Reply with one JSON object: first a short \"thought\" about what you see and \
 what to do next, then the action: \
 {\"thought\":\"...\",\"action\":\"key\",\"key\":\"<one character, or RETURN, ESC, SPACE, CTRL-C>\"} to press a key \
@@ -310,18 +323,58 @@ fn key_name(k: u8) -> String {
     match k { 0x0D => "RETURN".into(), 0x03 => "CTRL-C".into(), 0x1B => "ESC".into(), b' ' => "SPACE".into(), c => (c as char).to_string() }
 }
 
+/// Keys as the model would write them in a `type` action.
+fn typed_text(keys: &[u8]) -> String {
+    keys.iter().map(|&k| match k {
+        0x0D => "\\n".to_string(),
+        b'"' => "\\\"".to_string(),
+        0x20..=0x7E => (k as char).to_string(),
+        _ => format!("<{}>", key_name(k)),
+    }).collect()
+}
+
+/// READ_MEM through the card and the driver; the bytes it returned.
+fn read_mem(tx: &Sender<Event>, results: &Receiver<(u8, u8, Vec<u8>)>, addr: u32, len: u16) -> Result<Vec<u8>, String> {
+    let _ = tx.send(Event::Propose(crate::slot::pythia::Action::ReadMem { addr, len }));
+    let (verdict, why, data) = results.recv_timeout(Duration::from_secs(60))
+        .map_err(|_| "no verdict from the driver".to_string())?;
+    if verdict != 0 { return Err(format!("READ_MEM {addr:06X} refused (verdict {verdict}, reason {why})")); }
+    Ok(data)
+}
+
+/// The Applesoft program in memory, listed (empty if there is none).
+fn applesoft_program(tx: &Sender<Event>, results: &Receiver<(u8, u8, Vec<u8>)>) -> Result<String, String> {
+    use crate::slot::pythia::applesoft::{list, TXTTAB};
+    let p = read_mem(tx, results, TXTTAB, 4)?;
+    if p.len() < 4 { return Ok(String::new()); }
+    let (start, end) = (u16::from_le_bytes([p[0], p[1]]), u16::from_le_bytes([p[2], p[3]]));
+    if end <= start || end - start > 0x4000 { return Ok(String::new()); }
+    let mut mem = Vec::new();
+    while mem.len() < (end - start) as usize {
+        let at = start as u32 + mem.len() as u32;
+        let chunk = read_mem(tx, results, at, ((end - start) as usize - mem.len()).min(200) as u16)?;
+        if chunk.is_empty() { break; }
+        mem.extend(chunk);
+    }
+    Ok(list(&mem, start))
+}
+
 /// Consecutive stuck-key rewinds before the failure is kept in the history.
 const REWINDS: u32 = 3;
 
 /// AGENT: look, decide one action, propose it, wait for the driver's
 /// verdict, let the screen settle, repeat. The model only ever *proposes*:
 /// the card's deny set and the driver's allowlist decide.
-fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiver<(u8, u8)>) -> Result<(), String> {
+fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiver<(u8, u8, Vec<u8>)>) -> Result<(), String> {
     let mut history: Vec<String> = Vec::new();
     let mut rewinds = 0;
     for _ in 0..job.max_steps {
         let past = if job.context.is_empty() { String::new() } else { format!("Earlier:\n{}\n", job.context) };
-        let user = format!("{past}Goal: {}\nActions so far:\n{}", job.prompt,
+        let program = if job.listing {
+            let p = applesoft_program(tx, results)?;
+            format!("Program in memory (LIST):\n{}\n", if p.trim().is_empty() { "(none)" } else { p.trim_end() })
+        } else { String::new() };
+        let user = format!("{past}Goal: {}\n{program}Actions so far:\n{}", job.prompt,
             if history.is_empty() { "(none)".into() } else { history.join("\n") });
         want_fresh(sh, &job.cancel); // a fresh look, after the last action settled
         let body = request_body(&job.model, job.max_tokens, Some(AGENT_SYSTEM), &user, latest(sh).as_ref(), Some(&action_schema()));
@@ -343,6 +396,7 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiv
             thought_of(&reply).unwrap_or_else(|| reply.clone())
         };
         eprintln!("[pythia] think: {}", reason.trim());
+        let thought = thought_of(&reply).unwrap_or_default();
         let _ = tx.send(Event::Reasoning(to_ascii(reason.trim())));
         let step = match parse_step(&reply) {
             Ok(step) => step,
@@ -360,19 +414,20 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiv
                 return Ok(());
             }
             Step::Keys(keys) => {
-                let mark = history.len();
+                let mut outcome = "executed".to_string();
+                let mut sent = Vec::new();
                 let mut stuck = false;
-                for k in keys {
+                for &k in &keys {
                     let _ = tx.send(Event::Propose(crate::slot::pythia::Action::KeyInject(k)));
-                    let (verdict, why) = results.recv_timeout(Duration::from_secs(60))
+                    let (verdict, why, _) = results.recv_timeout(Duration::from_secs(60))
                         .map_err(|_| "no verdict from the driver".to_string())?;
-                    let v = match verdict { 0 => "executed", 1 => "denied", 2 => "declined by the user", _ => "failed" };
-                    if verdict != 0 { eprintln!("[pythia] {v}: key {} (reason {why})", key_name(k)); }
+                    if verdict == 0 { sent.push(k); continue; }
+                    let v = match verdict { 1 => "denied", 2 => "declined by the user", _ => "failed" };
+                    eprintln!("[pythia] {v}: key {} (reason {why})", key_name(k));
                     stuck = verdict == 3 && why == 4;
-                    let hint = if stuck {
+                    outcome = format!("{v} at key {}{}", key_name(k), if stuck {
                         " (input not being read: a program is probably running; press CTRL-C to stop it)"
-                    } else { "" };
-                    history.push(format!("- key {}: {v}{hint}", key_name(k)));
+                    } else { "" });
                     if stuck { break; } // the rest of the burst would land wrong
                 }
                 // Nothing read the key even after the driver's hold: rewind
@@ -381,11 +436,13 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiv
                 // a running program).
                 if stuck && rewinds < REWINDS {
                     rewinds += 1;
-                    history.truncate(mark);
                     eprintln!("[pythia] rewind {rewinds}/{REWINDS}: a key wasn't read; asking again");
-                } else {
-                    rewinds = 0;
+                    continue;
                 }
+                rewinds = 0;
+                let gist: String = thought.chars().take(160).collect();
+                let thought = if gist.is_empty() { String::new() } else { format!("{} -> ", gist.trim()) };
+                history.push(format!("- {thought}typed \"{}\": {outcome}", typed_text(&keys)));
             }
         }
     }

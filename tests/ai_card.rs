@@ -1264,8 +1264,48 @@ fn a_stuck_key_rewinds_the_step_and_asks_again() {
     assert_eq!(answer, "OK");
     let bodies: Vec<String> = got.try_iter().map(|v| v["messages"].to_string()).collect();
     assert_eq!(bodies.len(), 4);
-    assert!(bodies[2].contains("key I: executed") && !bodies[2].contains("key Q"),
+    assert!(bodies[2].contains(r#"typed \"I\": executed"#) && !bodies[2].contains(r#"typed \"Q"#),
         "the stuck step left no trace in the history: {:.800}", bodies[2]);
+}
+
+/// The agent sees the program in memory (read through the card with
+/// READ_MEM, listed), and its history is one line per step.
+#[test]
+fn the_agent_sees_the_basic_program_and_steps_in_its_history() {
+    let _serial = serial();
+    use iigs::pythia_host::{boot_rom01_to_applesoft, declare_driver_memory, grant_input, pump, request, Step};
+    use iigs::slot::pythia::{http::Http, op, Pythia};
+    let Ok(rom) = std::fs::read("roms/rom01.bin") else {
+        eprintln!("skipped: needs roms/rom01.bin");
+        return;
+    };
+    let (url, got) = scripted_server(vec![
+        r#"{"thought":"start a program","action":"type","text":"10 HGR\n"}"#.into(),
+        r#"{"action":"done","answer":"OK"}"#.into(),
+    ]);
+    let mut m = Machine::new(iigs::machine::normalize_rom(rom), 2);
+    boot_rom01_to_applesoft(&mut m);
+    let http = Http::new(&url, "vlm").with_vision().with_applesoft_listing();
+    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http))));
+    grant_input(&mut m, 4);
+    declare_driver_memory(&mut m, 4);
+    request(&mut m, 4, op::PROMPT, b"draw");
+    request(&mut m, 4, op::AGENT, b"");
+    let t = std::time::Instant::now();
+    loop {
+        assert!(t.elapsed().as_secs() < 30, "agent never finished");
+        m.run_frame();
+        match pump(&mut m, 4) {
+            Step::Done(_) => break,
+            Step::Failed(e) => panic!("{e}"),
+            _ => {}
+        }
+    }
+    let bodies: Vec<String> = got.try_iter().map(|v| v["messages"].to_string()).collect();
+    assert!(bodies[0].contains(r#"Program in memory (LIST):\n(none)"#), "{:.900}", bodies[0]);
+    assert!(bodies[1].contains("10 HGR"), "listing reaches the model: {:.1200}", bodies[1]);
+    assert!(bodies[1].contains(r#"typed \"10 HGR\\n\": executed"#), "one history line per step: {:.1200}", bodies[1]);
+    assert!(bodies[1].contains("start a program"), "the step's thought is kept: {:.1200}", bodies[1]);
 }
 
 /// A step that spends its whole budget thinking (empty answer) is retried

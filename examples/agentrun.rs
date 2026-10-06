@@ -10,7 +10,7 @@ fn main() {
     let goal = std::env::args().nth(1).unwrap();
     let mut m = Machine::new(normalize_rom(std::fs::read("roms/rom01.bin").unwrap()), 18);
     boot_rom01_to_applesoft(&mut m);
-    let http = Http::new("http://localhost:1234/v1", "qwen3.6-35b-a3b-ud-mlx").with_vision().with_max_tokens(4000).with_max_steps(60);
+    let http = Http::new("http://localhost:1234/v1", "qwen3.6-35b-a3b-ud-mlx").with_vision().with_applesoft_listing().with_max_tokens(4000).with_max_steps(60);
     m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http))));
     grant_input(&mut m, 4);
     declare_driver_memory(&mut m, 4);
