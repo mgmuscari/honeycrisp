@@ -271,6 +271,8 @@ pub enum AuditEntry {
     GrantRefused,
     /// A DECLARE arrived after the latch closed.
     DeclareRefused,
+    /// A KEEP (un-quarantine) arrived after the latch closed.
+    KeepRefused,
     /// DMA performed (16-bit address: the card can't see the bank).
     Dma { addr: u16, len: u16 },
     DmaRefused { addr: u16, len: u16, why: DmaRefusal },
@@ -619,7 +621,7 @@ impl Pythia {
     /// Throw the physical switch (host/UI only). An off->on edge after /RST
     /// and before the first proposal arms DMA; off disarms at once.
     fn set_switch(&mut self, on: bool) {
-        if on && !self.dma_switch && self.grants_open && self.outstanding.is_empty() {
+        if on && !self.dma_switch && self.trust_window_open() {
             self.dma_armed = true;
         }
         if !on {
@@ -639,6 +641,15 @@ impl Pythia {
         self.rng ^= self.rng >> 17;
         self.rng ^= self.rng << 5;
         self.challenge = self.rng as u8;
+    }
+
+    /// The trust window: open from /RST until the first posted proposal,
+    /// then closed until the next /RST. Every op that *widens* trust — CAPS
+    /// arm/grant, the DMA physical arm edge, DECLARE, KEEP — goes through
+    /// this one predicate, so "what can widen trust, and when" is a single
+    /// rule. Ops that narrow trust (revoke, CLEAR, KILL) are not gated.
+    fn trust_window_open(&self) -> bool {
+        self.grants_open && self.outstanding.is_empty() && !self.killed
     }
 
     /// Card-side gate on a proposal: the mandatory deny set, and the
@@ -679,9 +690,8 @@ impl Pythia {
     /// Grants only happen with the agent paused: while any proposal is
     /// outstanding, CAPS writes can revoke but never arm or grant.
     fn write_caps(&mut self, v: u8) {
-        // Grants close at the first proposal since /RST and while one is in
-        // flight; a closed window still allows revoke (any non-arm value).
-        if !self.grants_open || !self.outstanding.is_empty() {
+        // A closed trust window still allows revoke (any non-arm value).
+        if !self.trust_window_open() {
             if v == self.challenge ^ 0xFF {
                 self.audit.push(AuditEntry::GrantRefused);
             } else {
@@ -817,8 +827,12 @@ impl Pythia {
             }
             op::CLEAR if !self.outstanding.is_empty() => self.error(error::AGENT_BUSY),
             op::CLEAR => self.history.clear(),
+            op::KEEP if !self.trust_window_open() => {
+                self.audit.push(AuditEntry::KeepRefused);
+                self.error(error::LATCHED);
+            }
             op::KEEP => self.history.quarantined = false,
-            op::DECLARE if !self.grants_open || !self.outstanding.is_empty() => {
+            op::DECLARE if !self.trust_window_open() => {
                 self.audit.push(AuditEntry::DeclareRefused);
                 self.error(error::LATCHED);
             }
@@ -849,6 +863,7 @@ impl Pythia {
                 AuditEntry::Refused { action } => (6, 0, action.encode()[0]),
                 AuditEntry::GrantRefused => (7, 0, 0),
                 AuditEntry::DeclareRefused => (8, 0, 0),
+                AuditEntry::KeepRefused => (9, 0, 0),
                 AuditEntry::Dma { addr, .. } => (4, *addr, 0),
                 AuditEntry::DmaRefused { addr, why, .. } => (5, *addr, *why as u8),
             };
@@ -1404,6 +1419,32 @@ mod tests {
         request(&mut s, op::KEEP, &[], crc16(&[]));
         s.slots[4].as_mut().unwrap().tick(0);
         assert!(!prompt_ctx(&mut s, &ctx).is_empty(), "KEEP releases it back into the prompt");
+    }
+
+    #[test]
+    fn keep_is_gated_by_the_trust_window() {
+        let mut s = System::new(vec![0xEE; 0x2_0000], 2);
+        s.reset();
+        let echo = Echo::scripted([Event::Propose(Action::SoftSwitch { addr: 0xC051, write: None })]);
+        let card = Pythia::with_backend(4, Box::new(echo));
+        let audit = card.audit();
+        s.insert_card(4, Box::new(card));
+        s.write(0x00_C02D, 0x10);
+        s.write(0x00_C0C4, 0xFF);
+        // Before any proposal the trust window is open: KEEP is honoured.
+        request(&mut s, op::KEEP, &[], crc16(&[]));
+        s.slots[4].as_mut().unwrap().tick(0);
+        assert!(!audit.entries().contains(&AuditEntry::KeepRefused));
+        // The first proposal closes the window.
+        s.slots[4].as_mut().unwrap().tick(0);
+        s.write(0x00_C0C4, cause::PROPOSAL);
+        request(&mut s, op::RESULT, &[1, 0, 0, 0], crc16(&[1, 0, 0, 0]));
+        // KEEP now widens trust after the latch: refused and audited.
+        request(&mut s, op::KEEP, &[], crc16(&[]));
+        s.slots[4].as_mut().unwrap().tick(0);
+        let f = page1(&mut s);
+        assert_eq!((f[2], f[HEADER]), (op::ERROR, error::LATCHED));
+        assert!(audit.entries().contains(&AuditEntry::KeepRefused));
     }
 
     #[test]
