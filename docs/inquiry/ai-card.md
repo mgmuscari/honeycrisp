@@ -143,8 +143,14 @@ working memory on the card, separate from the audit log:
   the model's next prompt, never the capability or policy path.
 - **Bounded:** a ring with compaction. Older steps fold into a running digest;
   the prompt carries the digest plus the last N steps.
-- **Lifetime:** survives KILL and /RST (so you can see what the agent was
-  thinking when stopped); cleared by an explicit `CLEAR` or a power cycle.
+- **Lifetime:** survives /RST and keeps feeding the prompt. **KILL quarantines
+  it** (triad): still readable for forensics, but left out of every prompt
+  until the user KEEPs or CLEARs it through a hardware-keyboard confirm. Without
+  this, KILL → reset → resume would replay whatever injected screen text caused
+  the misbehaviour; KILL has to stop the cause, not just the instance. Cleared by
+  `CLEAR` or a power cycle.
+- `HISTORY_READ` copies into a mailbox page (never maps the store); `CLEAR`
+  and `HISTORY_READ` are refused while a proposal is outstanding.
 - **Hardware:** QSPI PSRAM on the RP2350, 8 MB APS6404-class [candidate, DS to
   check].
 - The **audit log** stays the trusted record of what happened; the history is
