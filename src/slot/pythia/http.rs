@@ -174,7 +174,7 @@ fn want_fresh(sh: &Shared, cancel: &AtomicBool) {
 /// A chat request body: optional system text, user text, and the frame
 /// as a PNG image_url part when there is one. Built on the worker thread,
 /// since PNG-encoding a frame takes milliseconds.
-fn request_body(model: &str, max_tokens: u32, system: Option<&str>, user: &str, frame: Option<&Frame>) -> String {
+fn request_body(model: &str, max_tokens: u32, system: Option<&str>, user: &str, frame: Option<&Frame>, schema: Option<&serde_json::Value>) -> String {
     let content = match frame {
         None => serde_json::json!(user),
         Some((px, w, h)) => serde_json::json!([
@@ -185,7 +185,45 @@ fn request_body(model: &str, max_tokens: u32, system: Option<&str>, user: &str, 
     let mut messages = vec![];
     if let Some(sys) = system { messages.push(serde_json::json!({ "role": "system", "content": sys })); }
     messages.push(serde_json::json!({ "role": "user", "content": content }));
-    serde_json::json!({ "model": model, "messages": messages, "max_tokens": max_tokens, "stream": true }).to_string()
+    let mut body = serde_json::json!({ "model": model, "messages": messages, "max_tokens": max_tokens, "stream": true });
+    if let Some(schema) = schema {
+        body["response_format"] = serde_json::json!({
+            "type": "json_schema",
+            "json_schema": { "name": "agent_action", "strict": true, "schema": schema },
+        });
+    }
+    body.to_string()
+}
+
+/// The agent's reply, enforced by the server's constrained decoding. `thought`
+/// comes first so the model reasons briefly before it commits to an action
+/// (structured output suppresses free-form thinking on some models).
+fn action_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "thought": { "type": "string" },
+            "action": { "type": "string", "enum": ["key", "type", "done"] },
+            "key": { "type": "string" },
+            "text": { "type": "string" },
+            "answer": { "type": "string" },
+        },
+        "required": ["thought", "action"],
+        "additionalProperties": false,
+    })
+}
+
+/// The reply text: `content`, or, when the server routed the constrained
+/// answer into `reasoning_content` (LM Studio does for some models), that.
+fn answer_text<'a>(content: &'a str, reasoning: &'a str) -> &'a str {
+    if content.trim().is_empty() { reasoning } else { content }
+}
+
+/// The `thought` field of a structured reply, if any.
+fn thought_of(reply: &str) -> Option<String> {
+    let a = reply.find('{')?;
+    let v: serde_json::Value = serde_json::Deserializer::from_str(&reply[a..]).into_iter().next()?.ok()?;
+    v["thought"].as_str().map(str::to_string)
 }
 
 fn latest(sh: &Shared) -> Option<Frame> {
@@ -197,7 +235,7 @@ fn latest(sh: &Shared) -> Option<Frame> {
 fn chat(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>) -> Result<(), String> {
     want_fresh(sh, &job.cancel);
     let user = if job.context.is_empty() { job.prompt.clone() } else { format!("{}\n{}", job.context, job.prompt) };
-    let body = request_body(&job.model, job.max_tokens, None, &user, latest(sh).as_ref());
+    let body = request_body(&job.model, job.max_tokens, None, &user, latest(sh).as_ref(), None);
     stream(url, &body, &job.cancel, &mut |c, _r| { let _ = tx.send(Event::Tokens { text: to_ascii(c), last: false }); })?;
     if !job.cancel.load(Ordering::Relaxed) {
         let _ = tx.send(Event::Tokens { text: Vec::new(), last: true });
@@ -207,10 +245,11 @@ fn chat(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>) -> Result<(), Str
 
 const AGENT_SYSTEM: &str = "You operate an Apple IIgs through its keyboard and can see its screen. \
 A command typed at a prompt runs only when you press RETURN. \
-Reply with exactly one JSON object and nothing else: \
-{\"action\":\"key\",\"key\":\"<one character, or RETURN, ESC, SPACE>\"} to press a key, \
-{\"action\":\"type\",\"text\":\"...\"} to type text, or \
-{\"action\":\"done\",\"answer\":\"...\"} when the goal is reached.";
+Reply with one JSON object: first a short \"thought\" about what you see and \
+what to do next, then the action: \
+{\"thought\":\"...\",\"action\":\"key\",\"key\":\"<one character, or RETURN, ESC, SPACE>\"} to press a key, \
+{\"thought\":\"...\",\"action\":\"type\",\"text\":\"...\"} to type text (use \\n for RETURN), or \
+{\"thought\":\"...\",\"action\":\"done\",\"answer\":\"...\"} when the goal is reached.";
 
 /// One model decision.
 #[derive(Debug, PartialEq)]
@@ -222,9 +261,14 @@ enum Step {
 /// The first {...} in the model's reply, as an action. Prose around it is
 /// tolerated; anything outside the vocabulary is an error.
 fn parse_step(content: &str) -> Result<Step, String> {
-    let (a, b) = (content.find('{'), content.rfind('}'));
-    let (Some(a), Some(b)) = (a, b) else { return Err(format!("no JSON action in {content:?}")) };
-    let v: serde_json::Value = serde_json::from_str(&content[a..=b]).map_err(|e| format!("bad action JSON: {e}"))?;
+    // Take the first complete JSON object; models sometimes follow it with a
+    // second action or prose, which is ignored (one action per step).
+    let Some(a) = content.find('{') else { return Err(format!("no JSON action in {content:?}")) };
+    let v: serde_json::Value = serde_json::Deserializer::from_str(&content[a..])
+        .into_iter::<serde_json::Value>()
+        .next()
+        .ok_or_else(|| format!("no JSON action in {content:?}"))?
+        .map_err(|e| format!("bad action JSON: {e}"))?;
     let key = |k: &str| -> Result<u8, String> {
         match k.to_ascii_uppercase().as_str() {
             "RETURN" | "ENTER" => Ok(0x0D),
@@ -257,18 +301,24 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiv
         let user = format!("{past}Goal: {}\nActions so far:\n{}", job.prompt,
             if history.is_empty() { "(none)".into() } else { history.join("\n") });
         want_fresh(sh, &job.cancel); // a fresh look, after the last action settled
-        let body = request_body(&job.model, job.max_tokens, Some(AGENT_SYSTEM), &user, latest(sh).as_ref());
+        let body = request_body(&job.model, job.max_tokens, Some(AGENT_SYSTEM), &user, latest(sh).as_ref(), Some(&action_schema()));
         let (mut content, mut reasoning) = (String::new(), String::new());
         stream(url, &body, &job.cancel, &mut |c, r| { content.push_str(c); reasoning.push_str(r); })?;
         if job.cancel.load(Ordering::Relaxed) { return Ok(()); }
-        if content.trim().is_empty() {
+        let reply = answer_text(&content, &reasoning).to_string();
+        if reply.trim().is_empty() {
             return Err(format!("empty answer: max_tokens {} spent on reasoning?", job.max_tokens));
         }
-        // Record the model's reasoning for this step (untrusted; history only).
-        let reason = if reasoning.trim().is_empty() { content.clone() } else { reasoning };
+        // Record the model's reasoning for this step (untrusted; history only):
+        // its free-form thinking if any, else the schema's `thought` field.
+        let reason = if !content.trim().is_empty() && !reasoning.trim().is_empty() {
+            reasoning
+        } else {
+            thought_of(&reply).unwrap_or_else(|| reply.clone())
+        };
         eprintln!("[pythia] think: {}", reason.trim());
         let _ = tx.send(Event::Reasoning(to_ascii(reason.trim())));
-        let step = parse_step(&content)?;
+        let step = parse_step(&reply)?;
         eprintln!("[pythia] act:   {step:?}");
         match step {
             Step::Done(answer) => {
@@ -421,6 +471,37 @@ mod tests {
         assert_eq!(parse_step(r#"{"action":"done","answer":"ok"}"#), Ok(Step::Done("ok".into())));
         assert!(parse_step(r#"{"action":"run","code":"..."}"#).is_err(), "outside the vocabulary");
         assert!(parse_step("no json").is_err());
+    }
+
+    #[test]
+    fn agent_requests_use_a_strict_json_schema_with_thought_first() {
+        let body: serde_json::Value = serde_json::from_str(&request_body("m", 100, Some("sys"), "u", None, Some(&action_schema()))).unwrap();
+        let rf = &body["response_format"];
+        assert_eq!(rf["type"], "json_schema");
+        assert_eq!(rf["json_schema"]["strict"], true);
+        let schema = &rf["json_schema"]["schema"];
+        assert_eq!(schema["required"], serde_json::json!(["thought", "action"]));
+        let keys: Vec<&String> = schema["properties"].as_object().unwrap().keys().collect();
+        assert_eq!(keys.first().map(|k| k.as_str()), Some("thought"), "thought is generated before the action");
+        // Plain GENERATE stays unconstrained.
+        let plain: serde_json::Value = serde_json::from_str(&request_body("m", 100, None, "u", None, None)).unwrap();
+        assert!(plain.get("response_format").is_none());
+    }
+
+    #[test]
+    fn structured_answer_may_arrive_in_reasoning_content() {
+        // LM Studio routes constrained output for some models into reasoning_content.
+        assert_eq!(answer_text("", r#"{"thought":"t","action":"key","key":"I"}"#), r#"{"thought":"t","action":"key","key":"I"}"#);
+        assert_eq!(answer_text("{}", "thinking"), "{}");
+        assert_eq!(parse_step(r#"{"thought":"press I","action":"key","key":"I"}"#), Ok(Step::Keys(vec![b'I'])));
+        assert_eq!(thought_of(r#"{"thought":"press I","action":"key","key":"I"}"#).as_deref(), Some("press I"));
+    }
+
+    #[test]
+    fn first_json_object_wins_over_trailing_text() {
+        // Models sometimes add a second action or prose after the object.
+        assert_eq!(parse_step(r#"{"action":"key","key":"I"} {"action":"key","key":"J"}"#), Ok(Step::Keys(vec![b'I'])));
+        assert_eq!(parse_step("{\"action\":\"type\",\"text\":\"RUN\\n\"}\nThat runs it."), Ok(Step::Keys(b"RUN\r".to_vec())));
     }
 
     #[test]
