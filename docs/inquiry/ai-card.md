@@ -1,0 +1,275 @@
+# AI card: an inference + agent slot card for the IIgs
+
+**Status:** DRAFT · **Weight:** hard (bus authority, DMA, physical PCB) · **Test command:** `cargo test --release` (new: `cargo test --release --test ai_card`)
+
+Provenance tags as in `src/timing.rs`: **[SCH]** read off the 8-sheet schematic,
+**[DS]** datasheet, **[GK]** general IIgs knowledge, to be verified against the
+running ROM in the emulator before anything is built on it.
+
+## Situation
+
+- The emulator (`src/`) boots real ROM 01/03, GS/OS 6.0.4, games and Music
+  Studio. It has **no slot bus**: `Memory::decode` (`src/mem.rs:100`) sends every
+  `$C100-$CFFF` read to the internal ROM via `sys_rom()`. `$C02D` SLOTROMSEL is
+  stored (`src/system.rs:332`) but never consulted. `$C090-$C0FF` decodes only the
+  IWM at `$C0E0` (`src/system.rs:308`). `System::irq_line()` (`src/system.rs:208`)
+  ORs only internal sources. The CPU `Bus` trait (`src/cpu/mod.rs`) has no RDY or
+  DMA concept.
+- Maddy wants a physical slot card that does AI inference, is fully
+  interrupt-driven, can act on the machine (soft switches, memory), and grows an
+  **agent mode**. Decided: the inference backend is staged and swappable (tethered
+  host first, on-card SoM later), and agent authority is **"both, gated"**:
+  mediated by default, DMA bus-mastering only behind an explicit capability.
+- Building hardware first would mean debugging bus timing, firmware, driver and
+  protocol all at once on a 1987 machine. The emulator lets the protocol, slot
+  firmware and IIgs driver exist and be tested before a PCB does.
+
+### Ground facts from the schematic
+
+| Fact | Source |
+|---|---|
+| Slot connector pins: /IOSEL 1, A0-A15 2-17, R/W 18, /IOSTROBE ("IOSB") 20, RDY 21, /DMA 22, INT OUT 23, DMA OUT 24, +5C 25, GND 26, DMA IN 27, INT IN 28, /NMI 29, /IRQ 30, /RST 31, /INH 32, -12V 33, -5V 34, 7M 36, Q3 37, PHI1 38, M2SL 39, PHI0 40, /DEVSEL 41, D7-D0 42-49, +12V 50 | [SCH] sheet 7, J1 |
+| Pin 35 is unlabelled on the scan; on the IIgs it carries M2B0 | [GK] verify |
+| /IRQ and /INH are open-collector lines with 4.7K pull-ups (R112, R113) | [SCH] sheet 7 |
+| Slot 1's data path goes through a 74HCT245 (UF2) gated by the bus logic | [SCH] sheet 7 |
+| SLOTMAKER (UE11) decodes the Mega II's S0-S5 into /DEV1-7, /IOSEL1-7, /IOSTRB, and **/INTDEV1,2,5,6,7**: per-slot internal-vs-card selects | [SCH] sheet 6 |
+| Slot timing comes from the Mega II side (PH0/Q3/7M via SLOTMAKER's BPH0/BQ3/B7M): **slot accesses run at 1 MHz** | [SCH] sheets 2, 6 |
+| `$C02D` bit *n* = 1 selects the card in slot *n* (else the built-in port) | [GK] verify against ROM |
+| `$C037` is a DMA bank register for slot DMA | [GK] verify |
+
+## Hypothesis  <!-- Firstness -->
+
+**One protocol, three bodies.** A mailbox-and-doorbell register interface,
+specified once, implemented first as an emulated card, then as a physical card
+whose bus side is an RP2350 + level shifters and whose brain is a host (later an
+on-card SoM). The IIgs never knows which brain is behind the mailbox.
+
+```
+ IIgs CPU/driver ──slot bus── [bus interface] ── mailbox RAM ── [link MCU] ── backend
+                                 emulator: src/slot/aicard.rs   Echo | Http(local) | SoM
+```
+
+### 1. Emulator slot bus (prerequisite; useful beyond this card)
+
+New `src/slot.rs`:
+
+```rust
+pub trait SlotCard {
+    fn devsel(&mut self, reg: u8, write: Option<u8>, now: u64) -> u8;   // $C0n0-$C0nF
+    fn iosel(&mut self, off: u8, write: Option<u8>, now: u64) -> u8;    // $Cn00-$CnFF
+    fn iostrobe(&mut self, off: u16, write: Option<u8>, now: u64) -> u8; // $C800-$CFFF
+    fn irq(&self) -> bool { false }
+    fn tick(&mut self, now: u64) {}
+    fn dma(&mut self) -> Option<DmaRequest> { None }   // stage 3
+    fn reset(&mut self) {}
+}
+```
+
+- `System` gets `slots: [Option<Box<dyn SlotCard>>; 8]`.
+- In `io_read`/`io_write`, `$C090-$C0FF` routes to card *n* when `$C02D` bit *n* is
+  set (slot 6's IWM keeps `$C0E0` only while bit 6 is clear).
+- `Memory::decode` gains a `Target::Slot(n, off)` for `$Cn00` and
+  `$C800-$CFFF`. Rules: a card's `$C800` space becomes active after its `$Cn00`
+  access, and `$CFFF` deselects it.
+- Slot accesses are charged as slow (Mega II) cycles, like `Target::Io`.
+- `irq_line()` ORs `slot.irq()` for each card.
+- Cards run off the same tick plumbing as `sync_scc` (`src/system.rs`).
+
+### 2. The card: registers, firmware, mailbox
+
+**Default slot 4** (configurable). Its internal device is the mouse port, which
+GS/OS doesn't need; ProDOS 8 mouse software would.
+
+| `$C0n0+` | R | W |
+|---|---|---|
+| 0 STATUS | b7 IRQ pending · b6 response ready · b5 busy · b4 agent proposal waiting · b3 error · b2 link up · b1 DMA capability live · b0 killed | — |
+| 1 CONTROL | current value | b7 IRQ enable (**0 at reset**) · b6 soft reset · b0 ack IRQ |
+| 2 DOORBELL | last opcode | opcode: starts the command described by the request header in the mailbox |
+| 3 PAGE | page | select 2K mailbox page into `$C800-$CFFE` |
+| 4-5 CAUSE | IRQ cause bits | write-1-to-clear |
+| 6 SEQ | response sequence number | — |
+| 8 CAPS | granted capabilities | grant/revoke (challenge-response, see §4) |
+| 9 KILL | — | `$A5` kills: drop queue, deassert IRQ, refuse until reset |
+| F ID | `'A'` then version | — |
+
+- **Slot ROM `$Cn00`:** identification bytes that do *not* match the ProDOS
+  block-device signature, so the ROM's boot scan skips the card. Also a small
+  entry point table: identify, init, and a polled-I/O fallback.
+- **Mailbox:** 16K of card RAM seen as eight 2K pages at `$C800`. Page 0 is
+  the request ring and page 1 the response ring; the rest is bulk (prompt text,
+  screen captures). One header format serves both directions:
+  `{seq u16, op u8, flags u8, len u16, crc16}`.
+- **Ops:** `PROMPT` (append text), `GENERATE`, `CANCEL`, `TOKENS` (response
+  chunk), `PROPOSE` (agent action, card → IIgs), `RESULT` (IIgs → card),
+  `AUDIT_READ`.
+
+### 3. Interrupts and the IIgs driver
+
+- The card pulls /IRQ (pin 30, open-collector, wire-OR) for: response chunk
+  ready, agent proposal, error, link change.
+- The **driver** is written in 65816 and assembled by our own `src/asm.rs`. It
+  installs a handler through the system interrupt chain. Under GS/OS that is
+  an interrupt-source allocation in the driver's startup [GK verify the exact
+  call]; under ProDOS 8, `ALLOC_INTERRUPT` [GK].
+- The handler's job:
+  1. read STATUS; if not ours, return carry set (pass along)
+  2. read CAUSE and copy the response chunk to a ring in IIgs RAM
+  3. write ack, return carry clear
+- Target: under 200 cycles in the handler; heavy work happens later, in a
+  run-queue or heartbeat task.
+- **First front end:** a Classic Desk Accessory or NDA "Ask" window. It's
+  usable from any GS/OS app without a full app.
+
+### 4. Agent mode and gating
+
+**Action vocabulary (closed set):**
+- `READ_MEM`, `WRITE_MEM`
+- `SOFT_SWITCH` (address, read or write, value)
+- `KEY_INJECT`
+- `TOOLBOX_CALL` (tool set, call, params)
+- `SCREEN_CAPTURE`
+
+There is no "run arbitrary code."
+
+**Mediated (default):** the card proposes an action and raises an IRQ. The
+driver checks the action against a resident allowlist, which works by address
+range and kind:
+- denied by default: the IWM/disk range, `$C02D`, `$C035`/`$C036`, language
+  card switches, ROM, and the driver's own memory
+- the user can tighten it further
+
+Each action can be set to "ask me" (a confirm prompt), "allow silently", or
+"deny". The driver performs the action and returns the result. Every proposal
+and its verdict goes into the audit log on the card, which the host also
+receives.
+
+**DMA (gated) needs two independent keys:**
+1. **Hardware:** a physical switch on the card that gates the open-collector
+   drivers for /DMA and RDY. With it off, the card *cannot* take the bus,
+   whatever its firmware does.
+2. **Session grant:** the IIgs driver writes a per-boot challenge response
+   to CAPS after a user prompt. The card can't grant itself.
+
+With both keys present, the card requests DMA cycles. In the emulator this is
+`SlotCard::dma()`; `System` steals cycles between CPU instructions and charges
+them as slow cycles. Every DMA transaction is audit-logged too.
+
+**Kill:**
+- the KILL register
+- a key chord the driver watches (e.g. Control-Option-Esc while the card is
+  active)
+- the host-side kill
+- the physical DMA switch
+
+Any one of them stops the agent.
+
+### 5. Backends (Rust trait, shared by emulator and host bridge)
+
+`trait Backend { fn submit(&mut self, req: Request); fn poll(&mut self) -> Option<Event>; }`
+
+- **`Echo`:** deterministic, for tests.
+- **`Http`:** an OpenAI-compatible endpoint, such as llama.cpp or Ollama on
+  the model host, streaming tokens. A thread keeps network latency off the emulation
+  thread.
+- The physical card's link MCU speaks the same framed protocol over USB-CDC to
+  a small bridge daemon (stage 2), which is the same `Http` code.
+
+### 6. Physical card (staged)
+
+| Stage | Bus side | Brain | Link | Power |
+|---|---|---|---|---|
+| 0 | logic-analyzer capture of real slot timing on Maddy's IIgs | — | — | — |
+| 1 | RP2350: PIO state machines on PH0/Q3, 74LVC245-class level shifters, open-collector drivers for /IRQ, /DMA, RDY | host | USB-C (CDC) to a companion host bridged to the model host | slot +5V, about 150-250 mA [estimate] |
+| 2 | same | on-card SoM (Pi CM5 / Jetson-class) | USB/SPI between RP2350 and SoM | **external supply required:** a SoM draws 0.5-2 A at 5V, beyond any sane slot budget [estimate; IIgs PSU rating to verify from label] |
+
+Precedent for RP2040/2350 + PIO on the Apple II bus exists in hobby cards (to
+verify which ones before choosing pins). Slot accesses are 1 MHz (fact table),
+so the PIO has a whole PH0 phase (about 490 ns) to answer, roomy for 150 MHz PIO.
+
+## Consequences  <!-- Thirdness -->
+
+**Invariants:**
+- **IRQ enable is 0 after power-on and /RST.** A card asserting /IRQ before a
+  driver exists hangs boot, because the ROM IRQ handler can't clear it. This
+  is the first test.
+- The card **never drives the data bus outside its own /DEVSEL, /IOSEL and
+  /IOSTROBE cycles**, and releases `$C800` on `$CFFF`. Other cards' firmware
+  depends on that convention.
+- **No DMA without both keys, ever.** The physical switch is in series with the
+  drivers, not a firmware flag.
+- The allowlist and audit log live where the agent can't rewrite them: the
+  driver's memory is on the deny list, and the card's audit ring is
+  append-only from the agent's side.
+- An idle installed card changes nothing: all existing `real_rom` tests
+  (Diagnostic clean on ROM 01/03, GS/OS to Finder) still pass with it in slot 4.
+- The emulation thread never blocks on the network: backends are polled.
+
+**One-way doors:**
+1. **The register map and mailbox protocol.** Once the driver and firmware
+   ship, changing them strands software. Mitigations: an ID/version register,
+   a header with op and flags, and reserved bits.
+2. **The PCB bus-interface choice** (RP2350 + level shifters vs CPLD/FPGA).
+3. **The slot ROM ID bytes**, which decide how the ROM and GS/OS see the card.
+4. **The DMA authority model**, physical switch in particular. Retrofitting a
+   hardware gate is a respin.
+
+**What breaks elsewhere:** `Memory::decode` and `System::io_read/io_write` gain a
+slot path, and every `$C1xx-$CFxx` read now consults `$C02D` and INTCXROM. Mis-
+decoding breaks booting. Guard with the existing ROM and GS/OS tests.
+
+## Grounding  <!-- Secondness -->
+
+Each line is a RED test first, in `tests/ai_card.rs` unless noted.
+
+1. **Slot decode** (`src/slot.rs` unit tests): with `$C02D` bit 4 set, `$C400`
+   reads card ROM; with it clear, internal ROM. `$C800` goes active after a
+   `$C4xx` access and deselects on `$CFFF`.
+2. **No regression:** `cargo test --release --test real_rom` stays green with an
+   idle AI card in slot 4.
+3. **Reset-safe IRQ:** after reset, card events never assert IRQ until CONTROL
+   b7 is set; ROM 01 boots GS/OS to the Finder with the card present and busy.
+4. **Mailbox round trip (Echo backend):** a 65816 test program, assembled with
+   `iigs::asm`, sends PROMPT and GENERATE, takes response chunks in its IRQ
+   handler, and writes the echoed tokens to the text screen. The test reads
+   `$0400`.
+5. **Mediated agent:** an allowed `SOFT_SWITCH $C051` is executed by the driver
+   (text mode on). A denied `SOFT_SWITCH $C0E9` (disk motor) is refused, shows in
+   the audit log, and **never appears** in `io_log`.
+6. **DMA gating:** with the switch off, a DMA request never touches memory. With
+   the switch on but no grant: denied and logged. With both: a write to
+   `$E1:2000` lands, CPU progress pauses by exactly the stolen cycles, and the
+   timing tests in `machine::speed_tests` still pass when DMA is idle.
+7. **Kill:** KILL `$A5` deasserts IRQ within one instruction, drops queued
+   proposals, and refuses new ones until reset.
+8. **Http backend** (ignored by default, needs a server): streams tokens from an
+   OpenAI-compatible endpoint into the mailbox without stalling `run_frame`.
+   Assert frame time stays under 1 ms with a 2 s network latency injected.
+9. **Stage 0 hardware check, before any PCB:** capture /DEVSEL, PH0, Q3 and the
+   data bus on the real IIgs and confirm the slot access window is ≥ 400 ns.
+
+**Gates:** `cargo test --release`; `cargo build --release` with no warnings.
+
+**Falsifiers:**
+- Stage 0 finds a slot window too tight for PIO through level shifters. Then
+  the bus side moves to a CPLD/FPGA.
+- GS/OS can't host the driver's interrupt handler at the needed latency. Then
+  a Classic Desk Accessory polling at VBL becomes the fallback; it's slower,
+  but the protocol is unchanged.
+
+## Open
+
+- **[GK] items to verify in the emulator against the real ROM before freezing
+  the register map:**
+  - `$C02D` bit semantics
+  - `$C037` DMA bank register
+  - pin 35 M2B0
+  - the GS/OS interrupt-source call
+- **Slot choice:** slot 4 by default; revisit if Maddy uses mouse-port 8-bit
+  software.
+- **Front end:** CDA "Ask" first; a full GS/OS desktop app later.
+- **Model behavior** (prompting, tool schemas for agent mode) is out of scope here;
+  it belongs to the backend and gets its own inquiry once the bus exists.
+- **Out of scope:** the PCB layout itself, enclosure and bracket mechanics,
+  networking from the card directly (no TCP stack on the card in stage 1).
+- **Needs Maddy:** the card's name, which becomes the module name and the slot ROM
+  ID string.
