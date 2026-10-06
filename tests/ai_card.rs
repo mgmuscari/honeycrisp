@@ -377,15 +377,16 @@ allow:  .word {ranges}
 /// Criterion 5: the driver performs an allowed SOFT_SWITCH $C051 (text on).
 /// SOFT_SWITCH $C0E9 (disk motor on) is refused — by the card itself, since
 /// the §4 refinement puts slot /DEVSEL space in the mandatory deny set — and
-/// never reaches the bus. $C05A, outside the driver's allowlist but not the
-/// card's deny set, is refused by the driver. Every refusal is audited.
+/// never reaches the bus. $C05E (double-hi-res AN3) is a display switch the
+/// card allows but the driver's narrower allowlist ($C050-$C057) denies.
+/// Every refusal is audited.
 #[test]
 fn c5_mediated_agent_allows_c051_and_never_touches_c0e9() {
     let _serial = serial();
     let card = Pythia::with_backend(4, Box::new(Echo::scripted([
         Event::Propose(Action::SoftSwitch { addr: 0xC051, write: None }),
         Event::Propose(Action::SoftSwitch { addr: 0xC0E9, write: None }),
-        Event::Propose(Action::SoftSwitch { addr: 0xC05A, write: None }),
+        Event::Propose(Action::SoftSwitch { addr: 0xC05E, write: None }),
     ])));
     let audit = card.audit();
     let mut m = driver_machine(&agent_driver(2), card);
@@ -396,14 +397,14 @@ fn c5_mediated_agent_allows_c051_and_never_touches_c0e9() {
     assert!(log.iter().any(|e| e.0 == 0xC051));
     assert!(!log.iter().any(|e| e.0 == 0xC0E9), "denied $C0E9 reached the bus");
     assert!(!m.sys.iwm.motor_on());
-    assert!(!log.iter().any(|e| e.0 == 0xC05A), "driver-denied $C05A reached the bus");
+    assert!(!log.iter().any(|e| e.0 == 0xC05E), "driver-denied $C05E reached the bus");
     let a = audit.entries();
     // Refusals are logged as events arrive; proposals when posted to page 1.
     assert_eq!(a, vec![
         AuditEntry::Refused { action: Action::SoftSwitch { addr: 0xC0E9, write: None } },
         AuditEntry::Proposed { seq: 1, action: Action::SoftSwitch { addr: 0xC051, write: None } },
         AuditEntry::Verdict { seq: 1, verdict: Verdict::Executed, value: 0 },
-        AuditEntry::Proposed { seq: 2, action: Action::SoftSwitch { addr: 0xC05A, write: None } },
+        AuditEntry::Proposed { seq: 2, action: Action::SoftSwitch { addr: 0xC05E, write: None } },
         AuditEntry::Verdict { seq: 2, verdict: Verdict::Denied, value: 0 },
     ]);
 }
@@ -999,7 +1000,10 @@ fn sec_type_ahead_queue_is_in_the_card_deny_set() {
     ];
     let mut events: Vec<Event> = hostile.iter().cloned().map(Event::Propose).collect();
     events.push(Event::Propose(Action::WriteMem { addr: 0x0300, data: vec![1] })); // nearby, allowed
-    let card = Pythia::with_backend(4, Box::new(Echo::scripted(events))).with_protected(&[q]);
+    // $0300 is declared a data buffer, so the "nearby, allowed" write needs
+    // no CAP_MEMORY; the queue stays in the deny set regardless.
+    let card = Pythia::with_backend(4, Box::new(Echo::scripted(events)))
+        .with_protected(&[q]).with_writable(&[(0x0300, 0x0300)]);
     let audit = card.audit();
     let mut m = driver_machine(&agent_driver_allowing(1, "$0001, $FFFF"), card);
     run_until_stopped(&mut m, 120);
@@ -1222,4 +1226,59 @@ fn c11_agent_loop_live_shows_system_information() {
     let (answer, typed) = run_agent(&mut m, Duration::from_secs(300));
     eprintln!("typed {:?}, answer {answer:?}", String::from_utf8_lossy(&typed));
     assert!(ram_lines(&m) >= 1, "no system information shown");
+}
+
+/// Ground's deferred-execution self-grant: CAP_MEMORY is granted at session
+/// start (switch armed), the agent proposes a WRITE_MEM that plants a
+/// self-grant routine in RAM, and that routine runs later from the CPU. The
+/// grant latch (closed at the first proposal) means the planted code cannot
+/// obtain DMA, whatever capabilities it was given.
+#[test]
+fn sec_planted_code_cannot_self_grant_dma_after_the_latch() {
+    let _serial = serial();
+    use iigs::cpu::Bus;
+    use iigs::slot::pythia::{op, HEADER, CAP_DMA, CAP_MEMORY};
+    // 65816: read CHALLENGE, write the grant response + CAP_DMA, stop.
+    let plant = [0xAD, 0xC7, 0xC0, 0x49, 0xFF, 0x8D, 0xC8, 0xC0, 0xA9, CAP_DMA, 0x8D, 0xC8, 0xC0, 0xDB];
+    let echo = Echo::scripted([Event::Propose(Action::WriteMem { addr: 0x00_0300, data: plant.to_vec() })]);
+    let card = Pythia::with_backend(4, Box::new(echo)).with_dma_switch(true);
+    let audit = card.audit();
+    let rom = iigs::asm::assemble(
+        ".org $FFE000\nreset: clc\nxce\nsep #$30\nstp\n.org $FFFFFC\n.word $E000",
+        0xFE_0000, 0x2_0000, 0).unwrap().bytes;
+    let mut m = Machine::new(rom, 2);
+    m.sys.insert_card(4, Box::new(card));
+    m.reset();
+    while !m.cpu.stopped { m.cpu.step(&mut m.sys); } // run the stub to set 8-bit mode
+    m.sys.write(0xC02D, 0x10);
+    arm_dma(&mut m, 4);
+    // Session-start grant of CAP_MEMORY, before the agent exists.
+    let c = m.sys.read(0xC0C7);
+    m.sys.write(0xC0C8, c ^ 0xFF);
+    m.sys.write(0xC0C8, CAP_MEMORY);
+    assert_eq!(m.sys.read(0xC0C8), CAP_MEMORY);
+    // The agent's one proposal: plant the routine. A permissive Rust driver
+    // performs the WRITE_MEM (CAP_MEMORY lets it through) and acks.
+    m.sys.write(0xC0C4, 0xFF);
+    m.sys.slots[4].as_mut().unwrap().tick(0);
+    m.sys.read(0xC400);
+    m.sys.write(0xC0C3, 1);
+    assert_eq!(m.sys.read(0xC802), op::PROPOSE);
+    let len = m.sys.read(0xC804) as u32 | (m.sys.read(0xC805) as u32) << 8;
+    let p: Vec<u8> = (0..len).map(|i| m.sys.read(0xC800 + HEADER as u32 + i)).collect();
+    assert_eq!(p[0], 2, "WRITE_MEM");
+    let (addr, dlen) = (u32::from_le_bytes([p[1], p[2], p[3], 0]), u16::from_le_bytes([p[4], p[5]]) as usize);
+    for (i, b) in p[6..6 + dlen].iter().enumerate() { m.sys.write(addr + i as u32, *b); }
+    m.sys.read(0xCFFF);
+    m.sys.write(0xC0C4, 0x02); // clear the proposal cause
+    ask(&mut m.sys, op::RESULT, &[1, 0, 0, 0]); // seq 1, executed
+    // The planted routine now gets the CPU (as a later IRQ/vector would).
+    m.cpu.pbr = 0;
+    m.cpu.pc = 0x0300;
+    m.cpu.stopped = false;
+    for _ in 0..100 { if m.cpu.stopped { break; } m.cpu.step(&mut m.sys); }
+    assert!(m.cpu.stopped);
+    assert_eq!(m.sys.read(0xC0C8) & CAP_DMA, 0, "planted code granted itself DMA");
+    assert_eq!(m.sys.read(0xC0C0) & 0x02, 0, "STATUS reports DMA live");
+    assert!(audit.entries().contains(&AuditEntry::GrantRefused));
 }

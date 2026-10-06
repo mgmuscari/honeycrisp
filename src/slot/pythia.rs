@@ -43,7 +43,34 @@ pub const CAP_DMA: u8 = 0x01;
 /// KEY_INJECT and MOUSE_TO.
 pub const CAP_INPUT: u8 = 0x02;
 pub const CAP_TOOLBOX: u8 = 0x04;
-const CAP_ALL: u8 = CAP_DMA | CAP_INPUT | CAP_TOOLBOX;
+/// WRITE_MEM outside display memory. Code-equivalent: any RAM can hold a
+/// 65816 routine, so this is as total as CAP_INPUT/CAP_TOOLBOX.
+pub const CAP_MEMORY: u8 = 0x08;
+const CAP_ALL: u8 = CAP_DMA | CAP_INPUT | CAP_TOOLBOX | CAP_MEMORY;
+
+/// Display memory a WRITE_MEM may reach with no capability: text/lores
+/// ($0400-$0BFF) and hires/SHR ($2000-$9FFF) in the Mega II banks $E0/$E1.
+/// These are physical addresses the soft switches can't alias, and nothing
+/// executes from them.
+fn is_display_mem(addr: u32, len: usize) -> bool {
+    let bank = addr >> 16;
+    if bank != 0xE0 && bank != 0xE1 || len == 0 { return false; }
+    let (a, end) = ((addr & 0xFFFF) as usize, (addr & 0xFFFF) as usize + len);
+    end <= 0x1_0000 && ((a >= 0x0400 && end <= 0x0C00) || (a >= 0x2000 && end <= 0xA000))
+}
+
+/// SOFT_SWITCH is an enumerated allowlist of display switches, not a range:
+/// video modes, 80-column/altchar, and the text colour. Never ADB, disk,
+/// RTC, interrupt-enable or memory-map registers (those change state the
+/// agent must not touch and can't be undone by a display check).
+fn is_display_switch(addr: u16) -> bool {
+    matches!(addr,
+        0xC050..=0xC057   // text/graphics, mix, page2, hires toggles
+        | 0xC05E | 0xC05F // AN3 (double hi-res)
+        | 0xC00C..=0xC00F // 80VID, ALTCHAR
+        | 0xC021          // monochrome
+        | 0xC022)         // text/background colour
+}
 
 /// Does `[addr, addr+len)` (16-bit, any bank) touch $C000-$CFFF, or wrap?
 fn hits_c_space(addr: u16, len: usize) -> bool {
@@ -70,13 +97,13 @@ fn mandatory_denied(a: &Action) -> bool {
         let shadows = bank == 0xE1 && [(0x0138, 0x0139), (0x02E0, 0x02E7), (0x0318, 0x0318)]
             .iter().any(|&(lo, hi)| (a16 as usize) <= hi && a16 as usize + len > lo);
         let wraps = len == 0 || a16 as usize + len > 0x1_0000;
-        wraps || shadows || io_bank(bank) && hits_c_space(a16, len)
+        let rom = bank >= 0xFC; // ROM banks: never writable
+        wraps || rom || shadows || io_bank(bank) && hits_c_space(a16, len)
     };
     match a {
         Action::ReadMem { addr, len } => mem(*addr, *len as usize),
         Action::WriteMem { addr, data } => mem(*addr, data.len()),
-        Action::SoftSwitch { addr, .. } => !matches!(addr, 0xC011..=0xC07F)
-            || matches!(addr, 0xC02D | 0xC035 | 0xC036 | 0xC037 | 0xC068),
+        Action::SoftSwitch { addr, .. } => !is_display_switch(*addr),
         Action::KeyInject(_) | Action::MouseTo { .. } | Action::ToolboxCall { .. } => false,
     }
 }
@@ -302,6 +329,8 @@ pub struct Pythia {
     grants_open: bool,
     /// Driver memory: see `with_protected`.
     protected: Vec<(u16, u16)>,
+    /// Driver-declared data buffers the agent may write without CAP_MEMORY.
+    writable: Vec<(u16, u16)>,
     caps: u8,
     caps_armed: bool,
     challenge: u8,
@@ -379,6 +408,7 @@ impl Pythia {
             dma_armed: false,
             grants_open: true,
             protected: Vec::new(),
+            writable: Vec::new(),
             caps: 0,
             caps_armed: false,
             challenge: 0,
@@ -402,6 +432,14 @@ impl Pythia {
     /// these over at init, with the agent paused; not specified yet.)
     pub fn with_protected(mut self, ranges: &[(u16, u16)]) -> Self {
         self.protected.extend_from_slice(ranges);
+        self
+    }
+
+    /// Data buffers (inclusive bank-0 offset ranges) the driver vouches for:
+    /// the agent may WRITE_MEM there without CAP_MEMORY. Nothing executes
+    /// from them, by the driver's promise.
+    pub fn with_writable(mut self, ranges: &[(u16, u16)]) -> Self {
+        self.writable.extend_from_slice(ranges);
         self
     }
 
@@ -448,12 +486,25 @@ impl Pythia {
     /// Card-side gate on a proposal: the mandatory deny set, and the
     /// capability its kind needs.
     fn may_propose(&self, a: &Action) -> bool {
+        if mandatory_denied(a) || self.hits_protected(a) { return false; }
         let cap = match a {
             Action::KeyInject(_) | Action::MouseTo { .. } => CAP_INPUT,
             Action::ToolboxCall { .. } => CAP_TOOLBOX,
+            Action::WriteMem { addr, data } => {
+                if is_display_mem(*addr, data.len()) || self.is_declared(*addr, data.len()) { 0 } else { CAP_MEMORY }
+            }
             _ => 0,
         };
-        !mandatory_denied(a) && !self.hits_protected(a) && self.caps & cap == cap
+        self.caps & cap == cap
+    }
+
+    /// A driver-declared data buffer (handed over at grant time) the agent
+    /// may write without CAP_MEMORY. Bank-0 offsets, same bank aliasing as
+    /// `protected`.
+    fn is_declared(&self, addr: u32, len: usize) -> bool {
+        if !matches!(addr >> 16, 0x00 | 0x01 | 0xE0 | 0xE1) { return false; }
+        let (lo, end) = ((addr & 0xFFFF) as usize, (addr & 0xFFFF) as usize + len);
+        self.writable.iter().any(|&(p, q)| lo >= p as usize && end <= q as usize + 1)
     }
 
     fn hits_protected(&self, a: &Action) -> bool {
@@ -935,6 +986,47 @@ mod tests {
     fn arm_switch(s: &mut System) {
         s.slots[4].as_mut().unwrap().set_dma_switch(false);
         s.slots[4].as_mut().unwrap().set_dma_switch(true);
+    }
+
+    #[test]
+    fn write_mem_confined_to_display_memory_until_cap_memory() {
+        let mut p = Pythia::new(4);
+        let w = |a: u32, n: usize| Action::WriteMem { addr: a, data: vec![0; n] };
+        // Display memory in E0/E1: text/lores $0400-$0BFF, hires/SHR $2000-$9FFF.
+        assert!(p.may_propose(&w(0xE1_0400, 1)));
+        assert!(p.may_propose(&w(0xE0_07FF, 1)));
+        assert!(p.may_propose(&w(0xE1_2000, 0x200)));
+        assert!(p.may_propose(&w(0xE1_9FFF, 1)));
+        // Not display memory, and no CAP_MEMORY: refused.
+        assert!(!p.may_propose(&w(0x00_0300, 1)), "bank-0 RAM (code can live here)");
+        assert!(!p.may_propose(&w(0xE1_D000, 1)), "language-card RAM");
+        assert!(!p.may_propose(&w(0xE1_0C00, 1)), "just past the text page");
+        assert!(!p.may_propose(&w(0xE1_1FFF_u32, 2)), "straddles into hires");
+        assert!(!p.may_propose(&w(0xFE_0000, 1)), "ROM");
+        // Reading RAM is not code execution: allowed without a capability.
+        assert!(p.may_propose(&Action::ReadMem { addr: 0x00_0300, len: 2 }));
+        assert!(!p.may_propose(&Action::ReadMem { addr: 0x00_C0E8, len: 1 }), "I/O read has side effects");
+        // CAP_MEMORY lifts the default to all RAM outside the deny set, but
+        // never ROM.
+        p.caps |= CAP_MEMORY;
+        assert!(p.may_propose(&w(0x00_0300, 1)));
+        assert!(p.may_propose(&w(0xE1_D000, 1)));
+        assert!(!p.may_propose(&w(0xFE_0000, 1)), "ROM is never writable");
+        assert!(!p.may_propose(&w(0x00_C0E9, 1)), "I/O never, even with CAP_MEMORY");
+    }
+
+    #[test]
+    fn soft_switch_is_an_enumerated_display_set() {
+        let p = Pythia::new(4);
+        let ss = |a: u16| Action::SoftSwitch { addr: a, write: None };
+        let wss = |a: u16| Action::SoftSwitch { addr: a, write: Some(0) };
+        for a in [0xC050u16, 0xC051, 0xC054, 0xC057, 0xC05E, 0xC05F, 0xC00C, 0xC00F, 0xC021, 0xC022] {
+            assert!(p.may_propose(&ss(a)), "${a:04X} is a display switch");
+            assert!(p.may_propose(&wss(a)), "${a:04X} write");
+        }
+        for a in [0xC026u16, 0xC031, 0xC033, 0xC034, 0xC041, 0xC047, 0xC029, 0xC05A, 0xC000, 0xC010, 0xC08B] {
+            assert!(!p.may_propose(&ss(a)), "${a:04X} must not be a SOFT_SWITCH");
+        }
     }
 
     #[test]
