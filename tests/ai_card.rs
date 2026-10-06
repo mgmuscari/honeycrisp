@@ -896,6 +896,7 @@ fn ask(s: &mut iigs::system::System, o: u8, p: &[u8]) {
     f.extend(p);
     for (i, b) in f.iter().enumerate() { s.write(0xC800 + i as u32, *b); }
     s.write(0xC0C2, o);
+    s.read(0xCFFF); // release $C800: firmware may run from internal $C800
 }
 
 /// Run frames, taking TOKENS frames from page 1 (acking each) until the
@@ -915,6 +916,7 @@ fn collect_answer(m: &mut Machine, limit: std::time::Duration) -> String {
         let len = s.read(0xC804) as u32 | (s.read(0xC805) as u32) << 8;
         assert_ne!(o, op::ERROR, "card error {}", s.read(0xC808));
         for i in 0..len { answer.push(s.read(0xC800 + HEADER as u32 + i)); }
+        s.read(0xCFFF);
         s.write(0xC0C4, 0x05);
         if flags & 0x80 != 0 { break; }
     }
@@ -1041,4 +1043,159 @@ reset:  sei
     m.sys.write(KEYQ_TAIL as u32, 1);
     run_until_stopped(&mut m, 600);
     assert_eq!(m.sys.read(0xC0C8), 0, "a queued key granted DMA");
+}
+
+/// An OpenAI-compatible server that answers successive requests with
+/// successive `contents` (one SSE delta each). Returns every request body.
+fn scripted_server(contents: Vec<String>) -> (String, std::sync::mpsc::Receiver<serde_json::Value>) {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", l.local_addr().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for content in contents {
+            let (mut c, _) = l.accept().unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0u8; 65536];
+            let body = loop {
+                let n = c.read(&mut buf).unwrap();
+                req.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&req).to_string();
+                if let Some(h) = text.find("\r\n\r\n") {
+                    let len = text[..h].lines()
+                        .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap()))
+                        .unwrap_or(0);
+                    if req.len() >= h + 4 + len { break text[h + 4..].to_string(); }
+                }
+                assert!(n > 0, "client hung up");
+            };
+            tx.send(serde_json::from_str(&body).unwrap()).unwrap();
+            let delta = format!("data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{}}}}}]}}\n\ndata: [DONE]\n\n",
+                serde_json::to_string(&content).unwrap());
+            write!(c, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{delta}", delta.len()).unwrap();
+        }
+    });
+    (url, rx)
+}
+
+/// The host-side reference driver for agent mode on Palimpsest, in Rust:
+/// takes card frames from page 1; executes KEY_INJECT only by appending to
+/// Palimpsest's type-ahead queue (never ADB or $C000); denies everything
+/// else; answers each proposal with RESULT. Returns the final answer text
+/// and the keys it typed. Asserts the keyboard strobe is never set.
+fn run_agent(m: &mut Machine, limit: std::time::Duration) -> (String, Vec<u8>) {
+    use iigs::cpu::Bus;
+    use iigs::rom::{KEYQ_BUF, KEYQ_LEN, KEYQ_TAIL};
+    use iigs::slot::pythia::{op, HEADER};
+    let t = std::time::Instant::now();
+    let (mut answer, mut typed) = (Vec::new(), Vec::new());
+    while t.elapsed() < limit {
+        m.run_frame();
+        assert_eq!(m.sys.adb.kbd & 0x80, 0, "KEY_INJECT reached the keyboard latch");
+        let s = &mut m.sys;
+        let cause = s.read(0xC0C4);
+        if cause & 0x07 == 0 { continue; }
+        s.read(0xC400);
+        s.write(0xC0C3, 1);
+        let hdr: Vec<u8> = (0..HEADER as u32).map(|i| s.read(0xC800 + i)).collect();
+        let len = u16::from_le_bytes([hdr[4], hdr[5]]) as u32;
+        let payload: Vec<u8> = (0..len).map(|i| s.read(0xC800 + HEADER as u32 + i)).collect();
+        s.read(0xCFFF); // release $C800 for Palimpsest's own firmware
+        s.write(0xC0C4, cause & 0x07);
+        match hdr[2] {
+            op::TOKENS => {
+                answer.extend(&payload);
+                if hdr[3] & 0x80 != 0 { break; }
+            }
+            op::PROPOSE => {
+                let (verdict, value) = if payload[0] == 4 {
+                    let tail = s.read(KEYQ_TAIL as u32) as u16;
+                    s.write((KEYQ_BUF + tail) as u32, payload[1] | 0x80);
+                    s.write(KEYQ_TAIL as u32, ((tail + 1) % KEYQ_LEN) as u8);
+                    typed.push(payload[1]);
+                    (0, 0)
+                } else {
+                    (1, 0)
+                };
+                ask(s, op::RESULT, &[hdr[0], hdr[1], verdict, value]);
+            }
+            o => panic!("card frame op {o:02X}: {payload:?}"),
+        }
+    }
+    (String::from_utf8_lossy(&answer).into_owned(), typed)
+}
+
+/// Palimpsest machine with Pythia (Http, vision) in slot 4 and the input
+/// capability granted with the agent paused; the type-ahead queue protected.
+fn palimpsest_agent(url: &str, model: &str) -> Machine {
+    use iigs::cpu::Bus;
+    use iigs::rom::{KEYQ_BUF, KEYQ_HEAD, KEYQ_LEN};
+    use iigs::slot::pythia::http::Http;
+    let card = Pythia::with_backend(4, Box::new(Http::new(url, model).with_vision()))
+        .with_protected(&[(KEYQ_HEAD, KEYQ_BUF + KEYQ_LEN - 1)]);
+    let mut m = Machine::new(iigs::rom::image().unwrap(), 2);
+    m.sys.insert_card(4, Box::new(card));
+    m.reset();
+    for _ in 0..120 { m.run_frame(); }
+    let s = &mut m.sys;
+    s.write(0xC02D, s.mem.slotromsel | 0x10);
+    s.write(0xC0C4, 0xFF);
+    let c = s.read(0xC0C7);
+    s.write(0xC0C8, c ^ 0xFF);
+    s.write(0xC0C8, iigs::slot::pythia::CAP_INPUT);
+    assert_eq!(s.read(0xC0C8), iigs::slot::pythia::CAP_INPUT);
+    m
+}
+
+fn ram_lines(m: &Machine) -> usize {
+    (0..24).filter(|&r| {
+        let base = iigs::video::text_addr(false, r);
+        m.sys.mem.slow[base..base + 4].iter().map(|b| b & 0x7F).eq(*b"RAM:")
+    }).count()
+}
+
+/// Criterion 11, local: the agent loop against a scripted model. Two key
+/// actions then done; the keys arrive through Palimpsest's type-ahead
+/// queue, the I command runs, and each request carried the frame.
+#[test]
+fn c11_agent_loop_types_through_the_driver_queue() {
+    let _serial = serial();
+    use iigs::slot::pythia::op;
+    use std::time::Duration;
+    let (url, got) = scripted_server(vec![
+        r#"{"action":"key","key":"I"}"#.into(),
+        r#"Sure. {"action":"key","key":"RETURN"}"#.into(),
+        r#"{"action":"done","answer":"RAM SHOWN"}"#.into(),
+    ]);
+    let mut m = palimpsest_agent(&url, "vlm");
+    assert_eq!(ram_lines(&m), 1);
+    ask(&mut m.sys, op::PROMPT, b"show system information");
+    ask(&mut m.sys, op::AGENT, b"");
+    let (answer, typed) = run_agent(&mut m, Duration::from_secs(30));
+    assert_eq!(typed, vec![b'I', 0x0D]);
+    assert_eq!(answer, "RAM SHOWN");
+    assert_eq!(ram_lines(&m), 2, "the I command didn't run");
+    let first = got.recv().unwrap();
+    let text = first.to_string();
+    assert!(text.contains("show system information") && text.contains("data:image/png;base64,"), "{text:.300}");
+    let third = got.recv().and_then(|_| got.recv()).unwrap().to_string();
+    assert!(third.contains("executed"), "history reaches the model: {third:.600}");
+}
+
+/// Criterion 11 against the model host: goal "show system information" on the
+/// Palimpsest monitor; the agent types I + Return; the screen shows RAM:.
+#[test]
+#[ignore = "needs the LM Studio VLM on the model host"]
+fn c11_agent_loop_live_shows_system_information() {
+    let _serial = serial();
+    use iigs::slot::pythia::op;
+    use std::time::Duration;
+    let url = std::env::var("PYTHIA_URL").unwrap_or_else(|_| "http://localhost:1234/v1".into());
+    let model = std::env::var("PYTHIA_MODEL").unwrap_or_else(|_| "qwen3.8-flash-next@q3_k_xl".into());
+    let mut m = palimpsest_agent(&url, &model);
+    ask(&mut m.sys, op::PROMPT, b"Show the system information on this computer's monitor program. Type ? for help if you need it.");
+    ask(&mut m.sys, op::AGENT, b"");
+    let (answer, typed) = run_agent(&mut m, Duration::from_secs(300));
+    eprintln!("typed {:?}, answer {answer:?}", String::from_utf8_lossy(&typed));
+    assert!(ram_lines(&m) >= 2, "no system information shown");
 }

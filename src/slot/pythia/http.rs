@@ -6,9 +6,9 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::backend::{Backend, Event, Request};
@@ -19,11 +19,25 @@ pub const MAX_TOKENS: u32 = 2000;
 /// A display frame: pixels 0x00RRGGBB, width, height.
 type Frame = (Vec<u32>, usize, usize);
 
+/// Agent loop limits.
+pub const MAX_STEPS: usize = 8;
+/// Frames to let the screen settle after an action before looking again.
+pub const SETTLE_FRAMES: u64 = 20;
+
 struct Job {
     model: String,
     prompt: String,
-    frame: Option<Frame>,
+    agent: bool,
     cancel: Arc<AtomicBool>,
+}
+
+/// What the network thread shares with the emulation thread.
+#[derive(Clone)]
+struct Shared {
+    vision: Arc<AtomicBool>,
+    /// The latest frame and a count of frames seen.
+    latest: Arc<Mutex<Option<Frame>>>,
+    frames: Arc<AtomicU64>,
 }
 
 pub struct Http {
@@ -31,9 +45,9 @@ pub struct Http {
     prompt: Vec<u8>,
     /// Work for the network thread.
     jobs: Sender<Job>,
-    /// Vision: the latest frame, kept only when enabled.
-    vision: bool,
-    frame: Option<Frame>,
+    /// Driver verdicts on proposals, for the agent loop.
+    results: Sender<(u8, u8)>,
+    shared: Shared,
     rx: Receiver<Event>,
     /// Cancel flag of the stream in flight.
     cancel: Arc<AtomicBool>,
@@ -44,14 +58,22 @@ impl Http {
     pub fn new(url: &str, model: &str) -> Self {
         let (tx, rx) = channel();
         let (jobs, job_rx) = channel::<Job>();
+        let (results, result_rx) = channel::<(u8, u8)>();
         let url = url.trim_end_matches('/').to_string();
+        let shared = Shared { vision: Arc::default(), latest: Arc::default(), frames: Arc::default() };
+        let worker_shared = shared.clone();
         // One long-lived worker: GENERATE on the emulation thread is just a
         // channel send (spawning a thread there can be preempted for >1 ms).
         std::thread::spawn(move || {
             for job in job_rx {
-                let (body, cancel) = (request_body(&job), job.cancel);
-                if let Err(e) = stream(&url, &body, &tx, &cancel) {
-                    if !cancel.load(Ordering::Relaxed) {
+                let r = if job.agent {
+                    while result_rx.try_recv().is_ok() {}
+                    agent(&url, &job, &worker_shared, &tx, &result_rx)
+                } else {
+                    chat(&url, &job, &worker_shared, &tx)
+                };
+                if let Err(e) = r {
+                    if !job.cancel.load(Ordering::Relaxed) {
                         let _ = tx.send(Event::Error(e.into_bytes()));
                     }
                 }
@@ -61,29 +83,25 @@ impl Http {
             model: model.to_string(),
             prompt: Vec::new(),
             jobs,
-            vision: false,
-            frame: None,
+            results,
+            shared,
             rx,
             cancel: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    /// Send the latest display frame with each GENERATE (a vision model).
-    pub fn with_vision(mut self) -> Self {
-        self.vision = true;
+    /// Send the latest display frame with each request (a vision model).
+    /// Needed for agent mode, which looks before every action.
+    pub fn with_vision(self) -> Self {
+        self.shared.vision.store(true, Ordering::Relaxed);
         self
     }
 
-    fn generate(&mut self) {
+    fn start(&mut self, agent: bool) {
         self.cancel.store(true, Ordering::Relaxed);
         self.cancel = Arc::new(AtomicBool::new(false));
         let prompt = String::from_utf8_lossy(&std::mem::take(&mut self.prompt)).into_owned();
-        let _ = self.jobs.send(Job {
-            model: self.model.clone(),
-            prompt,
-            frame: self.frame.clone(),
-            cancel: self.cancel.clone(),
-        });
+        let _ = self.jobs.send(Job { model: self.model.clone(), prompt, agent, cancel: self.cancel.clone() });
     }
 }
 
@@ -91,10 +109,10 @@ impl Backend for Http {
     fn submit(&mut self, req: Request) {
         match req {
             Request::Prompt(t) => self.prompt.extend(t),
-            Request::Generate => self.generate(),
+            Request::Generate => self.start(false),
+            Request::Agent => self.start(true),
             Request::Cancel => self.cancel.store(true, Ordering::Relaxed),
-            // Agent mode needs a tool-calling protocol: out of scope here.
-            Request::Result { .. } => {}
+            Request::Result { verdict, value, .. } => { let _ = self.results.send((verdict, value)); }
         }
     }
 
@@ -103,31 +121,128 @@ impl Backend for Http {
     }
 
     fn frame(&mut self, px: &[u32], w: usize, h: usize) {
-        if !self.vision { return; }
-        match &mut self.frame {
-            Some((buf, fw, fh)) if buf.len() == px.len() => { buf.copy_from_slice(px); (*fw, *fh) = (w, h); }
-            f => *f = Some((px.to_vec(), w, h)),
+        if !self.shared.vision.load(Ordering::Relaxed) { return; }
+        // A memcpy under an uncontended lock; PNG work happens on the worker.
+        if let Ok(mut f) = self.shared.latest.try_lock() {
+            match &mut *f {
+                Some((buf, fw, fh)) if buf.len() == px.len() => { buf.copy_from_slice(px); (*fw, *fh) = (w, h); }
+                f => *f = Some((px.to_vec(), w, h)),
+            }
         }
+        self.shared.frames.fetch_add(1, Ordering::Relaxed);
     }
 }
 
-/// The chat request; on the worker thread, since PNG-encoding a frame
-/// takes milliseconds.
-fn request_body(job: &Job) -> String {
-    let content = match &job.frame {
-        None => serde_json::json!(job.prompt),
+/// A chat request body: optional system text, user text, and the frame
+/// as a PNG image_url part when there is one. Built on the worker thread,
+/// since PNG-encoding a frame takes milliseconds.
+fn request_body(model: &str, system: Option<&str>, user: &str, frame: Option<&Frame>) -> String {
+    let content = match frame {
+        None => serde_json::json!(user),
         Some((px, w, h)) => serde_json::json!([
-            { "type": "text", "text": job.prompt },
+            { "type": "text", "text": user },
             { "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{}", base64(&png(px, *w, *h))) } },
         ]),
     };
-    serde_json::json!({
-        "model": job.model,
-        "messages": [{ "role": "user", "content": content }],
-        "max_tokens": MAX_TOKENS,
-        "stream": true,
-    })
-    .to_string()
+    let mut messages = vec![];
+    if let Some(sys) = system { messages.push(serde_json::json!({ "role": "system", "content": sys })); }
+    messages.push(serde_json::json!({ "role": "user", "content": content }));
+    serde_json::json!({ "model": model, "messages": messages, "max_tokens": MAX_TOKENS, "stream": true }).to_string()
+}
+
+fn latest(sh: &Shared) -> Option<Frame> {
+    if !sh.vision.load(Ordering::Relaxed) { return None; }
+    sh.latest.lock().ok()?.clone()
+}
+
+/// GENERATE: stream the answer back as TOKENS.
+fn chat(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>) -> Result<(), String> {
+    let body = request_body(&job.model, None, &job.prompt, latest(sh).as_ref());
+    stream(url, &body, &job.cancel, &mut |t| { let _ = tx.send(Event::Tokens { text: to_ascii(t), last: false }); })?;
+    if !job.cancel.load(Ordering::Relaxed) {
+        let _ = tx.send(Event::Tokens { text: Vec::new(), last: true });
+    }
+    Ok(())
+}
+
+const AGENT_SYSTEM: &str = "You operate an Apple IIgs through its keyboard and can see its screen. \
+Reply with exactly one JSON object and nothing else: \
+{\"action\":\"key\",\"key\":\"<one character, or RETURN, ESC, SPACE>\"} to press a key, \
+{\"action\":\"type\",\"text\":\"...\"} to type text, or \
+{\"action\":\"done\",\"answer\":\"...\"} when the goal is reached.";
+
+/// One model decision.
+#[derive(Debug, PartialEq)]
+enum Step {
+    Keys(Vec<u8>),
+    Done(String),
+}
+
+/// The first {...} in the model's reply, as an action. Prose around it is
+/// tolerated; anything outside the vocabulary is an error.
+fn parse_step(content: &str) -> Result<Step, String> {
+    let (a, b) = (content.find('{'), content.rfind('}'));
+    let (Some(a), Some(b)) = (a, b) else { return Err(format!("no JSON action in {content:?}")) };
+    let v: serde_json::Value = serde_json::from_str(&content[a..=b]).map_err(|e| format!("bad action JSON: {e}"))?;
+    let key = |k: &str| -> Result<u8, String> {
+        match k.to_ascii_uppercase().as_str() {
+            "RETURN" | "ENTER" => Ok(0x0D),
+            "ESC" | "ESCAPE" => Ok(0x1B),
+            "SPACE" => Ok(b' '),
+            _ if k.len() == 1 && k.is_ascii() => Ok(k.as_bytes()[0]),
+            _ => Err(format!("unknown key {k:?}")),
+        }
+    };
+    match v["action"].as_str() {
+        Some("key") => Ok(Step::Keys(vec![key(v["key"].as_str().unwrap_or(""))?])),
+        Some("type") => Ok(Step::Keys(to_ascii(v["text"].as_str().unwrap_or("")).iter()
+            .map(|&c| if c == b'\n' { 0x0D } else { c }).collect())),
+        Some("done") => Ok(Step::Done(v["answer"].as_str().unwrap_or("").to_string())),
+        _ => Err(format!("unknown action in {v}")),
+    }
+}
+
+fn key_name(k: u8) -> String {
+    match k { 0x0D => "RETURN".into(), 0x1B => "ESC".into(), b' ' => "SPACE".into(), c => (c as char).to_string() }
+}
+
+/// AGENT: look, decide one action, propose it, wait for the driver's
+/// verdict, let the screen settle, repeat. The model only ever *proposes*:
+/// the card's deny set and the driver's allowlist decide.
+fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiver<(u8, u8)>) -> Result<(), String> {
+    let mut history: Vec<String> = Vec::new();
+    for _ in 0..MAX_STEPS {
+        let user = format!("Goal: {}\nActions so far:\n{}", job.prompt,
+            if history.is_empty() { "(none)".into() } else { history.join("\n") });
+        let body = request_body(&job.model, Some(AGENT_SYSTEM), &user, latest(sh).as_ref());
+        let mut content = String::new();
+        stream(url, &body, &job.cancel, &mut |t| content.push_str(t))?;
+        if job.cancel.load(Ordering::Relaxed) { return Ok(()); }
+        match parse_step(&content)? {
+            Step::Done(answer) => {
+                let _ = tx.send(Event::Tokens { text: to_ascii(&answer), last: true });
+                return Ok(());
+            }
+            Step::Keys(keys) => {
+                for k in keys {
+                    let _ = tx.send(Event::Propose(crate::slot::pythia::Action::KeyInject(k)));
+                    let (verdict, _) = results.recv_timeout(Duration::from_secs(60))
+                        .map_err(|_| "no verdict from the driver".to_string())?;
+                    let v = match verdict { 0 => "executed", 1 => "denied", 2 => "declined by the user", _ => "failed" };
+                    history.push(format!("- key {}: {v}", key_name(k)));
+                }
+            }
+        }
+        // Let the screen catch up before looking again.
+        let seen = sh.frames.load(Ordering::Relaxed);
+        let t = std::time::Instant::now();
+        while sh.vision.load(Ordering::Relaxed) && sh.frames.load(Ordering::Relaxed) < seen + SETTLE_FRAMES && t.elapsed() < Duration::from_secs(10) {
+            if job.cancel.load(Ordering::Relaxed) { return Ok(()); }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    let _ = tx.send(Event::Tokens { text: b"STEP LIMIT".to_vec(), last: true });
+    Ok(())
 }
 
 fn png(px: &[u32], w: usize, h: usize) -> Vec<u8> {
@@ -159,7 +274,9 @@ fn to_ascii(s: &str) -> Vec<u8> {
     s.chars().map(|c| if c.is_ascii() { c as u8 } else { b'?' }).collect()
 }
 
-fn stream(url: &str, body: &str, tx: &Sender<Event>, cancel: &AtomicBool) -> Result<(), String> {
+/// POST `body`, calling `on_delta` with each streamed piece of `content`
+/// (a reasoning model's `reasoning_content` is ignored).
+fn stream(url: &str, body: &str, cancel: &AtomicBool, on_delta: &mut dyn FnMut(&str)) -> Result<(), String> {
     let rest = url.strip_prefix("http://").ok_or("only http:// URLs are supported")?;
     let (hostport, base) = rest.split_once('/').map_or((rest, ""), |(h, p)| (h, p));
     let host = hostport.split(':').next().unwrap_or(hostport);
@@ -198,13 +315,8 @@ fn stream(url: &str, body: &str, tx: &Sender<Event>, cancel: &AtomicBool) -> Res
         if data == "[DONE]" { break; }
         let v: serde_json::Value = serde_json::from_str(data).map_err(|e| format!("bad SSE JSON: {e}"))?;
         if let Some(t) = v["choices"][0]["delta"]["content"].as_str() {
-            if !t.is_empty() {
-                let _ = tx.send(Event::Tokens { text: to_ascii(t), last: false });
-            }
+            if !t.is_empty() { on_delta(t); }
         }
-    }
-    if !cancel.load(Ordering::Relaxed) {
-        let _ = tx.send(Event::Tokens { text: Vec::new(), last: true });
     }
     Ok(())
 }
@@ -252,6 +364,16 @@ mod tests {
         let mut s = String::new();
         Chunked { inner: &raw[..], left: 0, done: false }.read_to_string(&mut s).unwrap();
         assert_eq!(s, "hello world");
+    }
+
+    #[test]
+    fn agent_actions_parse_from_model_replies() {
+        assert_eq!(parse_step(r#"{"action":"key","key":"I"}"#), Ok(Step::Keys(vec![b'I'])));
+        assert_eq!(parse_step(r#"Pressing return. {"action":"key","key":"return"}"#), Ok(Step::Keys(vec![0x0D])));
+        assert_eq!(parse_step(r#"{"action":"type","text":"I\n"}"#), Ok(Step::Keys(vec![b'I', 0x0D])));
+        assert_eq!(parse_step(r#"{"action":"done","answer":"ok"}"#), Ok(Step::Done("ok".into())));
+        assert!(parse_step(r#"{"action":"run","code":"..."}"#).is_err(), "outside the vocabulary");
+        assert!(parse_step("no json").is_err());
     }
 
     #[test]

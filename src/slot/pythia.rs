@@ -131,6 +131,8 @@ pub mod op {
     pub const CANCEL: u8 = 0x03;
     pub const RESULT: u8 = 0x04;
     pub const AUDIT_READ: u8 = 0x05;
+    /// Start an agent loop; the goal is the pending PROMPT text.
+    pub const AGENT: u8 = 0x06;
     pub const TOKENS: u8 = 0x81;
     pub const PROPOSE: u8 = 0x82;
     pub const ERROR: u8 = 0x83;
@@ -526,6 +528,7 @@ impl Pythia {
         match rang {
             op::PROMPT => self.backend.submit(Request::Prompt(payload)),
             op::GENERATE => { self.busy = true; self.backend.submit(Request::Generate) }
+            op::AGENT => { self.busy = true; self.backend.submit(Request::Agent) }
             op::CANCEL => { self.busy = false; self.backend.submit(Request::Cancel) }
             op::RESULT if payload.len() >= 4 => {
                 let seq = u16::from_le_bytes([payload[0], payload[1]]);

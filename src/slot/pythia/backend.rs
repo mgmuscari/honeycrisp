@@ -9,6 +9,8 @@ pub enum Request {
     /// Append text to the pending prompt.
     Prompt(Vec<u8>),
     Generate,
+    /// Pursue the pending prompt as a goal: look, propose actions, repeat.
+    Agent,
     Cancel,
     /// The driver's verdict on proposal `seq` (see `Verdict`), plus the value
     /// read for a read action.
@@ -70,6 +72,8 @@ impl Backend for Echo {
                     self.out.push_back(Event::Tokens { text: w.to_vec(), last: i + 1 == n });
                 }
             }
+            // No model behind Echo: the agent gives up at once.
+            Request::Agent => self.out.push_back(Event::Tokens { text: Vec::new(), last: true }),
             Request::Cancel => self.out.retain(|e| !matches!(e, Event::Tokens { .. })),
             r @ Request::Result { .. } => self.results.push(r),
         }
