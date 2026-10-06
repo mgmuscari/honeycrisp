@@ -338,6 +338,12 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
         host::request(m, 4, iigs::slot::pythia::op::AGENT, b"");
         agent_slot = Some(4u8);
     }
+    // What the agent is doing, for the window title: keys typed so far, the
+    // last one, and how long since the model last acted (it thinks between).
+    let mut agent_keys = 0u32;
+    let mut agent_last: Option<u8> = None;
+    let mut agent_since = Instant::now();
+    let mut agent_done = false;
     while window.is_open() {
         let shift = window.is_key_down(Key::LeftShift) || window.is_key_down(Key::RightShift);
         let ctrl = window.is_key_down(Key::LeftCtrl) || window.is_key_down(Key::RightCtrl);
@@ -389,7 +395,19 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
             m.sys.paddles[0] = 128;
             m.sys.paddles[1] = 128;
         }
-        let new_title = format!("Apple IIgs{}{}",
+        let agent = if args.agent.is_none() {
+            String::new()
+        } else if agent_done {
+            format!("  [agent: stopped, {agent_keys} keys typed; see terminal]")
+        } else {
+            let last = match agent_last {
+                Some(13) => "  last: Return".to_string(),
+                Some(k) => format!("  last: '{}'", (k & 0x7F) as char),
+                None => String::new(),
+            };
+            format!("  [agent: thinking {}s  ·  {agent_keys} keys typed{last}]", agent_since.elapsed().as_secs())
+        };
+        let new_title = format!("Apple IIgs{agent}{}{}",
             if joystick { "  [joystick: arrows, F11 off]" } else { "" },
             if capture.active() { "  [mouse captured: Ctrl+Cmd releases]" } else { "" });
         if new_title != title {
@@ -431,7 +449,21 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
         }
         if let Some(slot) = agent_slot {
             match iigs::pythia_host::pump(m, slot) {
-                iigs::pythia_host::Step::Done(a) => { eprintln!("[pythia] done: {a}"); agent_slot = None; }
+                iigs::pythia_host::Step::Done(a) => {
+                    eprintln!("[pythia] done: {a}");
+                    agent_slot = None;
+                    agent_done = true;
+                }
+                iigs::pythia_host::Step::Failed(e) => {
+                    eprintln!("[pythia] error: {e}");
+                    agent_slot = None;
+                    agent_done = true;
+                }
+                iigs::pythia_host::Step::Typed(k) => {
+                    agent_keys += 1;
+                    agent_last = Some(k);
+                    agent_since = Instant::now();
+                }
                 iigs::pythia_host::Step::Refused => eprintln!("[pythia] a proposal was refused"),
                 _ => {}
             }

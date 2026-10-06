@@ -74,6 +74,19 @@ pub fn boot_rom01_to_applesoft(m: &mut Machine) {
         m.run_frame();
     }
     install_input_hook(m);
+    // Applesoft's cold start doesn't clear the screen, so the startup scan's
+    // "Check startup device!" would stay above the prompt and mislead a model
+    // reading the display. Clear the 24 visible rows (not the screen holes the
+    // firmware keeps state in) and home the cursor, as HOME would.
+    for row in 0..24 {
+        let base = crate::video::text_addr(false, row) as u32;
+        for col in 0..40 {
+            m.sys.write(base + col, 0xA0);
+        }
+    }
+    for (zp, v) in [(0x24u32, 0u8), (0x25, 0), (0x28, 0x00), (0x29, 0x04)] {
+        m.sys.write(zp, v); // CH, CV, BASL, BASH
+    }
     m.cpu.pbr = 0;
     m.cpu.pc = 0xE003;
     m.cpu.stopped = false;
@@ -153,6 +166,8 @@ pub enum Step {
     Typed(u8),
     Refused,
     Done(String),
+    /// The card reported an error (e.g. the backend failed); the agent stops.
+    Failed(String),
 }
 
 /// Service one card frame if present: perform a KEY_INJECT by queuing the
@@ -187,6 +202,7 @@ pub fn pump(m: &mut Machine, slot: u8) -> Step {
             request(m, slot, op::RESULT, &[seq as u8, 0, verdict, 0]);
             step
         }
+        op::ERROR => Step::Failed(String::from_utf8_lossy(&payload).into_owned()),
         _ => Step::Idle,
     }
 }
@@ -289,7 +305,16 @@ mod tests {
             return;
         };
         boot_rom01_to_applesoft(&mut m);
-        assert!(screen(&m).contains(']'), "{}", screen(&m));
+        // A clean prompt the model can read: no startup-scan leftovers, and the
+        // ] at the top-left. Checked again later, since the machine keeps running.
+        for _ in 0..2 {
+            let scr = screen(&m);
+            assert!(!scr.contains("Check startup"), "{scr}");
+            let first = scr.lines().find(|l| !l.trim().is_empty());
+            assert!(first.is_some_and(|l| l.starts_with(']')), "{scr}");
+            assert!(scr.lines().take(2).any(|l| l.starts_with(']')), "prompt at the top: {scr}");
+            for _ in 0..600 { m.run_frame(); }
+        }
     }
 
     #[test]
