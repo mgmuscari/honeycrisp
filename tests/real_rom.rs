@@ -2,6 +2,9 @@
 //! that can't live in the repo (see README): `roms/rom01.bin`, `roms/rom03.bin`,
 //! `roms/diag30.po`, `roms/gsos604_System.Disk.po`. Each test skips with a
 //! note when its files are missing.
+//!
+//! Every machine here has an idle Pythia card in slot 4: an installed card
+//! that nobody talks to must change nothing (docs/inquiry/ai-card.md).
 
 use iigs::machine::{normalize_rom, Machine};
 
@@ -11,6 +14,7 @@ fn load(rom: &str, disk: &str) -> Option<Machine> {
         return None;
     };
     let mut m = Machine::new(normalize_rom(r), 18);
+    m.sys.insert_card(4, Box::new(iigs::slot::pythia::Pythia::new(4)));
     m.insert_disk(0, &d, disk).unwrap();
     Some(m)
 }

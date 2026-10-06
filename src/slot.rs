@@ -11,6 +11,8 @@
 //! The $C800 window follows the Apple II convention: it belongs to whichever
 //! slot's $Cn00 page was touched last, and an access to $CFFF releases it.
 
+pub mod pythia;
+
 /// A peripheral card. Each access method is one bus cycle of the matching
 /// select line; `write` is `Some(v)` on a write cycle, and the returned byte
 /// is what the card drives onto the data bus on a read cycle.
