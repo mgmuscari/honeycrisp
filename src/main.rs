@@ -27,6 +27,9 @@ const USAGE: &str = "usage: iigs [--rom FILE] [--disk FILE] [--disk2 FILE] [--ra
                     (implies --pythia; Http backend via PYTHIA_URL/_MODEL/
                     _MAX_TOKENS; CAP_INPUT granted at start = code-equivalent)
   --agent-steps N   agent step cap (default 40)
+  --agent-keyboard  boot the disk as usual; the agent types on the real (ADB)
+                    keyboard, so it can answer any prompt (for games and
+                    other disk software)
   --agent-dma       throw the card's DMA switch and grant DMA: the agent
                     gets peek/poke (memory only; never $C000-$CFFF)
 
@@ -49,10 +52,12 @@ struct Args {
     agent_steps: usize,
     /// Throw the DMA switch and grant DMA: the agent may peek and poke.
     agent_dma: bool,
+    /// Boot the disk normally; the agent types on the ADB keyboard.
+    agent_keyboard: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
-    let mut a = Args { rom: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None, writeback: false, joystick: false, pythia: false, agent: None, agent_steps: 40, agent_dma: false };
+    let mut a = Args { rom: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None, writeback: false, joystick: false, pythia: false, agent: None, agent_steps: 40, agent_dma: false, agent_keyboard: false };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         let mut val = || it.next().ok_or(format!("{arg} needs a value"));
@@ -70,6 +75,7 @@ fn parse_args() -> Result<Args, String> {
             "--pythia" => a.pythia = true,
             "--agent" => { a.agent = Some(val()?); a.pythia = true; }
             "--agent-dma" => a.agent_dma = true,
+            "--agent-keyboard" => a.agent_keyboard = true,
             "--agent-steps" => a.agent_steps = val()?.parse().map_err(|e| format!("--agent-steps: {e}"))?,
             "-h" | "--help" => return Err(USAGE.into()),
             _ => return Err(format!("unknown argument {arg}\n{USAGE}")),
@@ -335,13 +341,16 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
     let mut agent_slot = None;
     if let Some(goal) = &args.agent {
         use iigs::pythia_host as host;
-        eprintln!("[pythia] booting ROM 01 to Applesoft...");
-        host::boot_rom01_to_applesoft(m);
+        if !args.agent_keyboard {
+            eprintln!("[pythia] booting ROM 01 to Applesoft...");
+            host::boot_rom01_to_applesoft(m);
+        }
         let url = std::env::var("PYTHIA_URL").unwrap_or_else(|_| "http://localhost:1234/v1".into());
         let url = url.trim_end_matches("/chat/completions").to_string();
         let model = std::env::var("PYTHIA_MODEL").unwrap_or_else(|_| "qwen3.6-35b-a3b-ud-mlx".into());
         let max_tokens = std::env::var("PYTHIA_MAX_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(4000);
-        let mut backend = iigs::slot::pythia::http::Http::new(&url, &model).with_vision().with_applesoft_listing().with_max_tokens(max_tokens).with_max_steps(args.agent_steps);
+        let mut backend = iigs::slot::pythia::http::Http::new(&url, &model).with_vision().with_max_tokens(max_tokens).with_max_steps(args.agent_steps);
+        backend = if args.agent_keyboard { backend.with_line_mode() } else { backend.with_applesoft_listing() };
         if args.agent_dma { backend = backend.with_dma(); }
         agent_log = Some(backend.log());
         panel.push(iigs::agent_panel::Kind::Info, &format!("goal: {goal}"), win_h);
@@ -356,7 +365,12 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
         } else {
             host::grant_input(m, 4);
         }
-        host::declare_driver_memory(m, 4);
+        if args.agent_keyboard {
+            host::use_hardware_keyboard(m);
+            eprintln!("[pythia] agent keys go to the ADB keyboard: it can answer any prompt");
+        } else {
+            host::declare_driver_memory(m, 4);
+        }
         host::request(m, 4, iigs::slot::pythia::op::PROMPT, goal.as_bytes());
         host::request(m, 4, iigs::slot::pythia::op::AGENT, b"");
         agent_slot = Some(4u8);
@@ -468,6 +482,7 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
             window.set_cursor_visibility(!(inside && m.guest_pointer().is_some()));
         }
         typist.tick(m);
+        iigs::pythia_host::feed_keyboard(m);
         // Audio is the clock: run 0, 1 or 2 emulated frames this display
         // frame to keep the queue near two frames' worth of samples.
         let queued = audio.lock().unwrap().q.len();

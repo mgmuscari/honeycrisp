@@ -125,8 +125,12 @@ pub fn install_input_hook(m: &mut Machine) {
 /// Hand the keyboard back: point KSW at the ROM's routine again, so the
 /// next key read comes from the real keyboard, not the agent's queue.
 pub fn release_input(m: &mut Machine) {
-    m.sys.mem.fast[0x38] = m.sys.mem.fast[KSW_SAVED as usize];
-    m.sys.mem.fast[0x39] = m.sys.mem.fast[KSW_SAVED as usize + 1];
+    m.agent_keys = None;
+    // Only if our hook is installed: disk software owns KSW otherwise.
+    if m.sys.mem.fast[0x38] == HOOK as u8 && m.sys.mem.fast[0x39] == (HOOK >> 8) as u8 {
+        m.sys.mem.fast[0x38] = m.sys.mem.fast[KSW_SAVED as usize];
+        m.sys.mem.fast[0x39] = m.sys.mem.fast[KSW_SAVED as usize + 1];
+    }
 }
 
 /// Append one key to the hook's type-ahead queue (the driver-owned input
