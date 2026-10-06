@@ -29,13 +29,13 @@ running ROM in the emulator before anything is built on it.
 | Fact | Source |
 |---|---|
 | Slot connector pins: /IOSEL 1, A0-A15 2-17, R/W 18, /IOSTROBE ("IOSB") 20, RDY 21, /DMA 22, INT OUT 23, DMA OUT 24, +5C 25, GND 26, DMA IN 27, INT IN 28, /NMI 29, /IRQ 30, /RST 31, /INH 32, -12V 33, -5V 34, 7M 36, Q3 37, PHI1 38, M2SL 39, PHI0 40, /DEVSEL 41, D7-D0 42-49, +12V 50 | [SCH] sheet 7, J1 |
-| Pin 35 is unlabelled on the scan; on the IIgs it carries M2B0 | [GK] verify |
+| Pin 35 is **not** a general M2B0: M2B0 reaches slot 3 only (through R197, 75 Ω); pin 35 is CREF on slot 7 and NC on slots 1, 2, 4, 5, 6. Slot 7 also carries SYNC on pin 19 | [SCH] sheet 7 (Ground, triad) |
 | /IRQ and /INH are open-collector lines with 4.7K pull-ups (R112, R113) | [SCH] sheet 7 |
-| Slot 1's data path goes through a 74HCT245 (UF2) gated by the bus logic | [SCH] sheet 7 |
+| One 74HCT245 (UF2) buffers the shared slot data bus for all seven slots | [SCH] sheet 7 (Ground, triad) |
 | SLOTMAKER (UE11) decodes the Mega II's S0-S5 into /DEV1-7, /IOSEL1-7, /IOSTRB, and **/INTDEV1,2,5,6,7**: per-slot internal-vs-card selects | [SCH] sheet 6 |
 | Slot timing comes from the Mega II side (PH0/Q3/7M via SLOTMAKER's BPH0/BQ3/B7M): **slot accesses run at 1 MHz** | [SCH] sheets 2, 6 |
-| `$C02D` bit *n* = 1 selects the card in slot *n* (else the built-in port) | [GK] verify against ROM |
-| `$C037` is a DMA bank register for slot DMA | [GK] verify |
+| `$C02D` bit *n* = 1 selects the card in slot *n*. ROM 01 builds it at `FF:B715` from the slot settings (`$E1:02E1-7`, BRAM `$21-$27`); bits 0 and 3 are never set (slot 3 uses SLOTC3ROM). The ROM reloads it from a RAM shadow: `$E1:0138` on ROM 01, `$E1:0139` on ROM 03 | VERIFIED in the running ROM (Ground, triad) |
+| `$C037` is the slot DMA bank register: ROM and a GS/OS boot never touch it; Apple's SCSI.Manager sets it, increments it at bank crossings, and drops to 1 MHz around DMA | VERIFIED by usage (Ground, triad) |
 
 ## Hypothesis  <!-- Firstness -->
 
@@ -108,9 +108,10 @@ GS/OS doesn't need; ProDOS 8 mouse software would.
 - The card pulls /IRQ (pin 30, open-collector, wire-OR) for: response chunk
   ready, agent proposal, error, link change.
 - The **driver** is written in 65816 and assembled by our own `src/asm.rs`. It
-  installs a handler through the system interrupt chain. Under GS/OS that is
-  an interrupt-source allocation in the driver's startup [GK verify the exact
-  call]; under ProDOS 8, `ALLOC_INTERRUPT` [GK].
+  installs a handler through the system interrupt chain. Under GS/OS: `BindInt`
+  (`$2031`) with VRN `$17` (IRQ.OTHER), plus an ALLOC_INT handler as Apple
+  TN GS/OS #9 requires. Under ProDOS 8: MLI `$40`/`$41`. Handlers start with
+  `CLD`. (Verified against GS/OS Reference Vol. 1 and the TN by Ground.)
 - The handler's job:
   1. read STATUS; if not ours, return carry set (pass along)
   2. read CAUSE and copy the response chunk to a ring in IIgs RAM
@@ -158,7 +159,8 @@ driver executes it only if policy allows, and returns the result. Policy
   - `$C02D` and `$C037`
   - the memory-map switches: `$C000-$C00F` writes, `$C068`, `$C080-$C08F`,
     `$C035`, `$C036`
-  - the driver's own memory
+  - the ROM's RAM shadow of `$C02D` (`$E1:0138` ROM 01, `$E1:0139` ROM 03)
+  - the driver's own memory and its injected-key queue (with its pointers)
   - (Found by the interlocutor: a mediated `SOFT_SWITCH` could read the CAPS
     challenge and write the response, so the agent could grant itself DMA.)
 - **No grants while the agent is active.** The card refuses CAPS arm/grant,
@@ -181,8 +183,11 @@ driver executes it only if policy allows, and returns the result. Policy
 
 With both keys present, the card requests DMA cycles. DMA is the non-mediated
 path, but it is not unfiltered: the card's firmware applies the same
-physical-target policy and mandatory deny set to every DMA transaction. That
-includes never writing `$C037`, so DMA can't escape its bank confinement. In the emulator this is
+physical-target policy and mandatory deny set to every DMA transaction, and
+**DMA may never target `$C000-$CFFF` in any bank**: no I/O, no soft switches, no
+slot ROM, no `$C037`. DMA is memory-only. (Ground showed that without this, a
+granted DMA moved its own bank to `$E1` and started the disk motor: a DMA grant
+became total authority.) In the emulator this is
 `SlotCard::dma()`; `System` steals cycles between CPU instructions and charges
 them as slow cycles. Every DMA transaction is audit-logged too.
 
@@ -307,12 +312,7 @@ Each line is a RED test first, in `tests/ai_card.rs` unless noted.
 
 ## Open
 
-- **[GK] items to verify in the emulator against the real ROM before freezing
-  the register map:**
-  - `$C02D` bit semantics
-  - `$C037` DMA bank register
-  - pin 35 M2B0
-  - the GS/OS interrupt-source call
+- The four [GK] items were settled in triad (see the fact table and §3).
 - **Slot choice:** slot 4 by default; revisit if Maddy uses mouse-port 8-bit
   software.
 - **Front end:** CDA "Ask" first; a full GS/OS desktop app later.
