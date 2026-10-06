@@ -307,40 +307,23 @@ fn action_schema(dma: bool) -> serde_json::Value {
 }
 
 fn action_schema_for(dma: bool, line_mode: bool) -> serde_json::Value {
-    use serde_json::json;
-    // One variant per kind of action, discriminated by "do", each with only
-    // its own fields, all required (strict decoders emit only required
-    // fields). A flat object let the model fill `lines` with its screen
-    // description and type it.
-    let variant = |kind: &str, fields: serde_json::Value| {
-        let mut props = json!({ "do": { "type": "string", "enum": [kind] } });
-        for (k, v) in fields.as_object().unwrap() { props[k] = v.clone(); }
-        let required: Vec<String> = props.as_object().unwrap().keys().cloned().collect();
-        json!({ "type": "object", "properties": props, "required": required, "additionalProperties": false })
-    };
-    // `done` first: a decoder that falls through lands on a harmless kind.
-    let mut kinds = vec![
-        variant("done", json!({ "answer": { "type": "string", "maxLength": 600 } })),
-        variant("key", json!({ "key": { "type": "string", "enum": key_names() } })),
-    ];
-    kinds.push(if line_mode {
-        variant("type", json!({ "lines": { "type": "array", "items": { "type": "string", "maxLength": 239 }, "maxItems": 60 } }))
-    } else {
-        variant("type", json!({ "text": { "type": "string", "maxLength": 2000 } }))
-    });
-    if dma {
-        kinds.push(variant("peek", json!({ "addr": { "type": "string", "maxLength": 10 }, "len": { "type": "integer", "minimum": 1, "maximum": 240 } })));
-        kinds.push(variant("poke", json!({ "addr": { "type": "string", "maxLength": 10 }, "bytes": { "type": "string", "maxLength": 720 } })));
-    }
-    if line_mode { kinds.push(variant("wait", json!({ "seconds": { "type": "integer", "minimum": 1, "maximum": 30 } }))); }
-    json!({
+    // Four flat fields, all required, no unions: some providers mis-decode
+    // anyOf (the thought said "press RETURN", the action came out done "x"),
+    // and with many optional fields the model typed its screen description.
+    // `input` means one thing per `do` (see `parse`).
+    let mut kinds = vec!["type", "key"];
+    if dma { kinds.extend(["peek", "poke"]); }
+    if line_mode { kinds.push("wait"); }
+    kinds.push("done");
+    serde_json::json!({
         "type": "object",
         "properties": {
             "screen": { "type": "string", "maxLength": 400 },
             "thought": { "type": "string", "maxLength": 400 },
-            "action": { "anyOf": kinds },
+            "do": { "type": "string", "enum": kinds },
+            "input": { "type": "string", "maxLength": 2000 },
         },
-        "required": ["screen", "thought", "action"],
+        "required": ["screen", "thought", "do", "input"],
         "additionalProperties": false,
     })
 }
@@ -391,24 +374,27 @@ Trust it over what you remember typing.\n");
 never assume the screen still shows what it showed before.\n\n\
 You act through commands of your own: ");
     p.push_str(if job.dma { "the keyboard, and reading and writing memory.\n\n" } else { "the keyboard.\n\n" });
-    p.push_str("Reply with one JSON object: \"screen\" (what this image shows now, read fresh), \
-\"thought\" (briefly: what to do next and why), then \"action\", one of:\n\
-- {\"do\":\"key\",\"key\":\"<one character, or RETURN, ESC, SPACE, CTRL-C, LEFT, RIGHT>\"} presses one key.\n");
+    p.push_str("Reply with one JSON object of four fields: \"screen\" (what this image shows now, read fresh), \
+\"thought\" (briefly: what to do next and why), \"do\" (the kind of action), and \"input\" (its argument):\n");
     if job.line_mode {
-        p.push_str("- {\"do\":\"type\",\"lines\":[\"first line\",\"second line\"]} types each line followed by RETURN. \
-The lines are only what to type: commands, never descriptions.\n\
-- {\"do\":\"wait\",\"seconds\":10} lets the machine run (loading, an animation), 1-30 s.\n");
+        p.push_str("- do \"type\": input is what to type, one command per line; each line is entered with RETURN. \
+Only what to type: commands, never descriptions.\n");
     } else {
-        p.push_str("- {\"do\":\"type\",\"text\":\"...\"} types text (\\n is RETURN).\n");
+        p.push_str("- do \"type\": input is the text to type (a newline is RETURN).\n");
     }
+    p.push_str("- do \"key\": input is one key: a character, or RETURN, ESC, SPACE, CTRL-C, LEFT, RIGHT.\n");
     if job.dma {
-        p.push_str("- {\"do\":\"peek\",\"addr\":\"$0400\",\"len\":40} reads up to 240 bytes (hex address; E1:2000 for other banks).\n\
-- {\"do\":\"poke\",\"addr\":\"$2000\",\"bytes\":\"FF 7F 00\"} writes up to 240 bytes in bank 0 by direct memory access, \
-even while a program runs; the I/O page $C000-$CFFF cannot be poked. \
+        p.push_str("- do \"peek\": input is a hex address and a length, e.g. \"$0400 40\": reads up to 240 bytes \
+(E1:2000 for other banks).\n\
+- do \"poke\": input is a hex address and hex bytes, e.g. \"$2000 FF 7F 00\": writes up to 240 bytes in bank 0 \
+by direct memory access, even while a program runs; the I/O page $C000-$CFFF cannot be poked. \
 Text page 1 is $0400-$07FF (screen codes A0-DF are normal text), hi-res page 1 $2000-$3FFF.\n");
     }
-    p.push_str("- {\"do\":\"done\",\"answer\":\"...\"} ends the session for good: only when the goal is fully \
-and visibly reached; the answer says in a sentence what was achieved.\n\n\
+    if job.line_mode {
+        p.push_str("- do \"wait\": input is seconds to let the machine run (loading, an animation), 1-30.\n");
+    }
+    p.push_str("- do \"done\": input says in a sentence what was achieved. It ends the session for good: \
+only when the goal is fully and visibly reached.\n\n\
 Rules: one action per turn. Describe only what is actually on the screen, not what you expect from \
 knowing the program. A command typed at a prompt runs only after RETURN. If the screen did not change \
 after your action, the machine may still be busy: wait rather than repeat it.");
@@ -488,11 +474,32 @@ fn parse(content: &str, line_mode: bool) -> Result<Step, String> {
         .next()
         .ok_or_else(|| format!("no JSON action in {content:?}"))?
         .map_err(|e| format!("bad action JSON: {e}"))?;
-    // Nested ({"action":{"do":...}}) is the schema's shape; flat
-    // ({"action":"type",...}) is still accepted.
-    let v = match v.get("action") {
-        Some(a) if a.is_object() => { let mut f = a.clone(); f["action"] = a["do"].clone(); f }
-        _ => v,
+    // The schema's shape is {do, input}; older shapes ({"action":{"do":..}}
+    // and {"action":"type",...}) are still accepted.
+    let v = if let (Some(d), Some(input)) = (v["do"].as_str(), v["input"].as_str()) {
+        let mut f = serde_json::json!({ "action": d });
+        match d {
+            "type" if line_mode => {
+                let lines: Vec<&str> = if input.trim().is_empty() { vec![] } else { input.split('\n').collect() };
+                f["lines"] = serde_json::json!(lines);
+            }
+            "type" => f["text"] = serde_json::json!(input),
+            "key" => f["key"] = serde_json::json!(input.trim()),
+            "wait" => f["seconds"] = serde_json::json!(input.split(|c: char| !c.is_ascii_digit()).find(|t| !t.is_empty()).and_then(|t| t.parse::<u64>().ok())),
+            "done" => f["answer"] = serde_json::json!(input),
+            "peek" | "poke" => {
+                let (addr, rest) = input.trim().split_once(char::is_whitespace).unwrap_or((input.trim(), ""));
+                f["addr"] = serde_json::json!(addr);
+                if d == "peek" { f["len"] = serde_json::json!(rest.trim().parse::<u64>().ok()); } else { f["bytes"] = serde_json::json!(rest.trim()); }
+            }
+            _ => {}
+        }
+        f
+    } else {
+        match v.get("action") {
+            Some(a) if a.is_object() => { let mut f = a.clone(); f["action"] = a["do"].clone(); f }
+            _ => v,
+        }
     };
     let key = |k: &str| -> Result<u8, String> {
         match k.to_ascii_uppercase().as_str() {
@@ -514,8 +521,10 @@ fn parse(content: &str, line_mode: bool) -> Result<Step, String> {
             if let Some(lines) = v["lines"].as_array().filter(|l| !l.is_empty()) {
                 let mut keys = Vec::new();
                 for l in lines {
-                    keys.extend(to_ascii(l.as_str().unwrap_or("").trim_end_matches(['\n', '\r'])));
-                    keys.push(0x0D);
+                    for part in l.as_str().unwrap_or("").replace("\\n", "\n").split('\n') {
+                        keys.extend(to_ascii(part.trim_end_matches('\r')));
+                        keys.push(0x0D);
+                    }
                 }
                 return Ok(Step::Keys(keys));
             }
@@ -556,8 +565,8 @@ fn key_name(k: u8) -> String {
     match k { 0x0D => "RETURN".into(), 0x03 => "CTRL-C".into(), 0x1B => "ESC".into(), b' ' => "SPACE".into(), c => (c as char).to_string() }
 }
 
-const NOTHING_TO_TYPE: &str = "a type action with nothing to type: put the command in lines, \
-e.g. \"action\":{\"do\":\"type\",\"lines\":[\"EXAMINE TREE\"]}, or use key for RETURN";
+const NOTHING_TO_TYPE: &str = "a type action with nothing to type: put the command in input, \
+e.g. \"do\":\"type\",\"input\":\"EXAMINE TREE\", or use do \"key\" with input RETURN";
 
 /// Text as keys: newline (or a literal backslash-n, which models produce
 /// by escaping twice) is RETURN.
@@ -1092,69 +1101,42 @@ impl<R: BufRead> Read for Chunked<R> {
 mod tests {
     use super::*;
 
-    /// The action variant whose discriminator is `kind`.
-    fn variant(s: &serde_json::Value, kind: &str) -> Option<serde_json::Value> {
-        s["properties"]["action"]["anyOf"].as_array().unwrap().iter()
-            .find(|v| v["properties"]["do"]["enum"][0] == kind).cloned()
-    }
-
     #[test]
-    fn a_done_that_says_nothing_is_an_invalid_reply() {
-        // A provider's decoder fell through to the last variant: the thought
-        // said "examine the oak", the action said done "x".
-        let p = |a: &str| parse(&format!(r#"{{"screen":"s","thought":"t","action":{{"do":"done","answer":{a}}}}}"#), true);
-        assert!(p(r#""x""#).is_err());
-        assert!(p(r#""Placeholder""#).is_err());
-        assert!(p(r#""""#).is_err());
-        assert_eq!(p(r#""Reached the village and met the innkeeper.""#), Ok(Step::Done("Reached the village and met the innkeeper.".into())));
+    fn the_reply_is_four_flat_fields_with_no_unions() {
+        // Some providers mis-decode anyOf: the thought said "press RETURN",
+        // the action came out done "x" (first variant or last, either way).
         let s = action_schema_for(false, true);
-        let kinds: Vec<String> = s["properties"]["action"]["anyOf"].as_array().unwrap().iter()
-            .map(|v| v["properties"]["do"]["enum"][0].as_str().unwrap().to_string()).collect();
-        assert_ne!(kinds.last().map(String::as_str), Some("done"), "done is not the fall-through option");
-    }
-
-    #[test]
-    fn the_action_is_a_union_so_each_kind_carries_only_its_own_fields() {
-        // A flat object with every field required let the model put its
-        // screen description in `lines` and type it.
-        let s = action_schema_for(false, true);
-        assert_eq!(s["required"], serde_json::json!(["screen", "thought", "action"]));
         let keys: Vec<&String> = s["properties"].as_object().unwrap().keys().collect();
-        assert_eq!(keys, ["screen", "thought", "action"], "the screen is read, then thought about, then acted on");
-        let ty = variant(&s, "type").unwrap();
-        let fields: Vec<&String> = ty["properties"].as_object().unwrap().keys().collect();
-        assert_eq!(fields, ["do", "lines"], "type has nothing but its lines");
-        for v in s["properties"]["action"]["anyOf"].as_array().unwrap() {
-            let props: Vec<&String> = v["properties"].as_object().unwrap().keys().collect();
-            let req: Vec<&str> = v["required"].as_array().unwrap().iter().map(|r| r.as_str().unwrap()).collect();
-            assert_eq!(props, req, "strict: all of a variant's fields required");
-            assert_eq!(v["additionalProperties"], false);
-        }
-        assert!(variant(&s, "wait").is_some());
-        assert!(variant(&action_schema_for(false, false), "wait").is_none());
-        assert_eq!(variant(&action_schema_for(false, false), "type").unwrap()["properties"]["text"]["type"], "string");
-    }
-
-    #[test]
-    fn peek_and_poke_are_offered_only_with_dma() {
-        assert!(variant(&action_schema_for(false, true), "peek").is_none());
-        assert!(variant(&action_schema_for(true, true), "peek").is_some());
-        assert!(variant(&action_schema_for(true, true), "poke").is_some());
-    }
-
-    #[test]
-    fn the_schema_only_admits_real_keys_and_caps_free_text() {
-        let s = action_schema_for(false, true);
-        let keys: Vec<String> = variant(&s, "key").unwrap()["properties"]["key"]["enum"].as_array().unwrap()
-            .iter().map(|v| v.as_str().unwrap().to_string()).collect();
-        for k in ["A", "z", "5", " ", "RETURN", "ESC", "SPACE", "CTRL-C", "LEFT", "RIGHT"] {
-            assert!(keys.iter().any(|x| x == k), "{k} missing");
-        }
-        assert!(!keys.iter().any(|x| x == "RUN"), "a word is not a key");
-        assert_eq!(s["properties"]["thought"]["maxLength"], 400);
+        assert_eq!(keys, ["screen", "thought", "do", "input"], "read, think, choose, then the one payload");
+        assert_eq!(s["required"], serde_json::json!(["screen", "thought", "do", "input"]));
+        assert!(!s.to_string().contains("anyOf"));
+        assert_eq!(s["properties"]["do"]["enum"], serde_json::json!(["type", "key", "wait", "done"]));
+        assert_eq!(action_schema_for(false, false)["properties"]["do"]["enum"], serde_json::json!(["type", "key", "done"]));
+        assert_eq!(action_schema_for(true, true)["properties"]["do"]["enum"], serde_json::json!(["type", "key", "peek", "poke", "wait", "done"]));
         assert_eq!(s["properties"]["screen"]["maxLength"], 400);
-        assert_eq!(variant(&s, "done").unwrap()["properties"]["answer"]["maxLength"], 600);
-        assert_eq!(variant(&s, "type").unwrap()["properties"]["lines"]["items"]["maxLength"], 239);
+        assert_eq!(s["properties"]["thought"]["maxLength"], 400);
+        assert_eq!(s["properties"]["input"]["maxLength"], 2000);
+    }
+
+    #[test]
+    fn input_means_one_thing_per_kind() {
+        let p = |d: &str, i: &str| parse(&serde_json::json!({"screen":"s","thought":"t","do":d,"input":i}).to_string(), true);
+        assert_eq!(p("type", "EXAMINE TREE"), Ok(Step::Keys(b"EXAMINE TREE\r".to_vec())));
+        assert_eq!(p("type", "10 HGR\n20 GOTO 10\nRUN"), Ok(Step::Keys(b"10 HGR\r20 GOTO 10\rRUN\r".to_vec())), "one line per line");
+        assert!(p("type", "").is_err(), "nothing to type");
+        assert_eq!(p("key", "RETURN"), Ok(Step::Keys(vec![0x0D])));
+        assert_eq!(p("key", "y"), Ok(Step::Keys(vec![b'y'])));
+        assert!(p("key", "RUN").is_err(), "a word is not a key");
+        assert_eq!(p("wait", "12"), Ok(Step::Wait(12)));
+        assert_eq!(p("wait", "a while"), Ok(Step::Wait(2)));
+        assert_eq!(p("done", "Reached the village inn."), Ok(Step::Done("Reached the village inn.".into())));
+        assert!(p("done", "x").is_err() && p("done", "Placeholder").is_err() && p("done", "").is_err());
+        assert_eq!(p("peek", "$0400 40"), Ok(Step::Peek(0x400, 40)));
+        assert_eq!(p("poke", "$2000 FF 7F 00"), Ok(Step::Poke(0x2000, vec![0xFF, 0x7F, 0])));
+        assert!(p("teleport", "x").is_err());
+        // Older shapes still parse (other servers, older replies).
+        assert_eq!(parse(r#"{"action":{"do":"type","lines":["LOOK"]}}"#, true), Ok(Step::Keys(b"LOOK\r".to_vec())));
+        assert_eq!(parse(r#"{"action":"type","lines":["LOOK"]}"#, true), Ok(Step::Keys(b"LOOK\r".to_vec())));
     }
 
     #[test]
