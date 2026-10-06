@@ -253,6 +253,8 @@ impl System {
             self.frame += 1;
             self.frame_done = true;
             if self.frame % 15 == 0 { self.intflags |= 0x10; }
+            // Vision tap: the finished frame, as a grabber on the RGB port sees it.
+            for card in self.slots.iter_mut().flatten() { card.video_frame(&self.fb, FB_W, FB_H); }
 
         }
         // Scanline interrupt fires as the VGC starts a line whose SCB has bit 6.

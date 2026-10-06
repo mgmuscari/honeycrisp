@@ -13,11 +13,27 @@ use std::time::Duration;
 
 use super::backend::{Backend, Event, Request};
 
+/// Room for a reasoning model's thinking before the answer.
+pub const MAX_TOKENS: u32 = 2000;
+
+/// A display frame: pixels 0x00RRGGBB, width, height.
+type Frame = (Vec<u32>, usize, usize);
+
+struct Job {
+    model: String,
+    prompt: String,
+    frame: Option<Frame>,
+    cancel: Arc<AtomicBool>,
+}
+
 pub struct Http {
     model: String,
     prompt: Vec<u8>,
-    /// Jobs to the worker thread: (request body, cancel flag).
-    jobs: Sender<(String, Arc<AtomicBool>)>,
+    /// Work for the network thread.
+    jobs: Sender<Job>,
+    /// Vision: the latest frame, kept only when enabled.
+    vision: bool,
+    frame: Option<Frame>,
     rx: Receiver<Event>,
     /// Cancel flag of the stream in flight.
     cancel: Arc<AtomicBool>,
@@ -27,12 +43,13 @@ impl Http {
     /// `url` is the API base, e.g. `http://localhost:8080/v1`.
     pub fn new(url: &str, model: &str) -> Self {
         let (tx, rx) = channel();
-        let (jobs, job_rx) = channel::<(String, Arc<AtomicBool>)>();
+        let (jobs, job_rx) = channel::<Job>();
         let url = url.trim_end_matches('/').to_string();
         // One long-lived worker: GENERATE on the emulation thread is just a
         // channel send (spawning a thread there can be preempted for >1 ms).
         std::thread::spawn(move || {
-            for (body, cancel) in job_rx {
+            for job in job_rx {
+                let (body, cancel) = (request_body(&job), job.cancel);
                 if let Err(e) = stream(&url, &body, &tx, &cancel) {
                     if !cancel.load(Ordering::Relaxed) {
                         let _ = tx.send(Event::Error(e.into_bytes()));
@@ -44,22 +61,29 @@ impl Http {
             model: model.to_string(),
             prompt: Vec::new(),
             jobs,
+            vision: false,
+            frame: None,
             rx,
             cancel: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Send the latest display frame with each GENERATE (a vision model).
+    pub fn with_vision(mut self) -> Self {
+        self.vision = true;
+        self
     }
 
     fn generate(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
         self.cancel = Arc::new(AtomicBool::new(false));
         let prompt = String::from_utf8_lossy(&std::mem::take(&mut self.prompt)).into_owned();
-        let body = serde_json::json!({
-            "model": self.model,
-            "messages": [{ "role": "user", "content": prompt }],
-            "stream": true,
-        })
-        .to_string();
-        let _ = self.jobs.send((body, self.cancel.clone()));
+        let _ = self.jobs.send(Job {
+            model: self.model.clone(),
+            prompt,
+            frame: self.frame.clone(),
+            cancel: self.cancel.clone(),
+        });
     }
 }
 
@@ -77,6 +101,57 @@ impl Backend for Http {
     fn poll(&mut self) -> Option<Event> {
         self.rx.try_recv().ok()
     }
+
+    fn frame(&mut self, px: &[u32], w: usize, h: usize) {
+        if !self.vision { return; }
+        match &mut self.frame {
+            Some((buf, fw, fh)) if buf.len() == px.len() => { buf.copy_from_slice(px); (*fw, *fh) = (w, h); }
+            f => *f = Some((px.to_vec(), w, h)),
+        }
+    }
+}
+
+/// The chat request; on the worker thread, since PNG-encoding a frame
+/// takes milliseconds.
+fn request_body(job: &Job) -> String {
+    let content = match &job.frame {
+        None => serde_json::json!(job.prompt),
+        Some((px, w, h)) => serde_json::json!([
+            { "type": "text", "text": job.prompt },
+            { "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{}", base64(&png(px, *w, *h))) } },
+        ]),
+    };
+    serde_json::json!({
+        "model": job.model,
+        "messages": [{ "role": "user", "content": content }],
+        "max_tokens": MAX_TOKENS,
+        "stream": true,
+    })
+    .to_string()
+}
+
+fn png(px: &[u32], w: usize, h: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut enc = png::Encoder::new(&mut out, w as u32, h as u32);
+    enc.set_color(png::ColorType::Rgb);
+    enc.set_depth(png::BitDepth::Eight);
+    let rgb: Vec<u8> = px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]).collect();
+    let mut wr = enc.write_header().expect("png header");
+    wr.write_image_data(&rgb).expect("png data");
+    drop(wr);
+    out
+}
+
+fn base64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::with_capacity(data.len().div_ceil(3) * 4);
+    for c in data.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            s.push(if i <= c.len() { T[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+        }
+    }
+    s
 }
 
 /// The IIgs text screen is 7-bit: keep ASCII, turn anything else into '?'.
@@ -177,6 +252,13 @@ mod tests {
         let mut s = String::new();
         Chunked { inner: &raw[..], left: 0, done: false }.read_to_string(&mut s).unwrap();
         assert_eq!(s, "hello world");
+    }
+
+    #[test]
+    fn base64_matches_rfc4648_vectors() {
+        for (i, o) in [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foobar", "Zm9vYmFy")] {
+            assert_eq!(base64(i.as_bytes()), o);
+        }
     }
 
     #[test]

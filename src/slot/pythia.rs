@@ -637,6 +637,10 @@ impl SlotCard for Pythia {
         self.pump();
     }
 
+    fn video_frame(&mut self, px: &[u32], w: usize, h: usize) {
+        if !self.killed { self.backend.frame(px, w, h); }
+    }
+
     fn irq(&self) -> bool {
         !self.killed && self.control & control::IRQ_ENABLE != 0 && self.cause != 0
     }
@@ -867,5 +871,22 @@ mod tests {
         assert_ne!(seq(7), seq(8));
         let v = seq(7);
         assert!(v.windows(2).any(|w| w[0] != w[1]), "challenge changes per reset: {v:?}");
+    }
+
+    #[test]
+    fn frames_reach_the_backend_until_killed() {
+        use std::sync::{Arc, Mutex};
+        struct Eye(Arc<Mutex<Vec<(u32, usize, usize)>>>);
+        impl Backend for Eye {
+            fn submit(&mut self, _: Request) {}
+            fn poll(&mut self) -> Option<Event> { None }
+            fn frame(&mut self, px: &[u32], w: usize, h: usize) { self.0.lock().unwrap().push((px[0], w, h)); }
+        }
+        let seen = Arc::new(Mutex::new(vec![]));
+        let mut p = Pythia::with_backend(4, Box::new(Eye(seen.clone())));
+        p.video_frame(&[0xABCDEF, 0], 2, 1);
+        p.devsel(reg::KILL, Some(KILL_KEY), 0);
+        p.video_frame(&[1, 0], 2, 1);
+        assert_eq!(*seen.lock().unwrap(), vec![(0xABCDEF, 2, 1)]);
     }
 }

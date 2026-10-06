@@ -31,6 +31,9 @@ pub enum Event {
 pub trait Backend: Send {
     fn submit(&mut self, req: Request);
     fn poll(&mut self) -> Option<Event>;
+    /// The latest display frame (vision tap), 0x00RRGGBB, `w` x `h`. Called
+    /// on the emulation thread once per frame: keep it cheap.
+    fn frame(&mut self, _px: &[u32], _w: usize, _h: usize) {}
 }
 
 /// Deterministic backend for tests: GENERATE streams the prompt back, one

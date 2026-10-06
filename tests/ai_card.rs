@@ -837,3 +837,137 @@ fn c3_rom01_boots_gsos_with_card_selected() {
 fn c3_rom03_boots_gsos_with_card_selected() {
     boots_with_card_selected("roms/rom03.bin");
 }
+
+/// Criterion 9: the vision tap gets every finished frame, pixel-identical
+/// to System::fb, and costs no bus accesses.
+#[test]
+fn c9_vision_tap_is_the_framebuffer_and_touches_no_bus() {
+    use std::sync::{Arc, Mutex};
+    #[derive(Default)]
+    struct Seen { calls: usize, last: Vec<u32>, dims: (usize, usize) }
+    struct Grabber(Arc<Mutex<Seen>>);
+    impl iigs::slot::SlotCard for Grabber {
+        fn devsel(&mut self, _: u8, _: Option<u8>, _: u64) -> u8 { 0 }
+        fn iosel(&mut self, _: u8, _: Option<u8>, _: u64) -> u8 { 0 }
+        fn iostrobe(&mut self, _: u16, _: Option<u8>, _: u64) -> u8 { 0 }
+        fn video_frame(&mut self, px: &[u32], w: usize, h: usize) {
+            let mut s = self.0.lock().unwrap();
+            s.calls += 1;
+            s.last = px.to_vec();
+            s.dims = (w, h);
+        }
+    }
+    let src = r#"
+        .org $FFE000
+reset:  sep #$30
+        ldx #0
+@l:     txa
+        sta $0400,x
+        inx
+        lda $C000
+        bra @l
+        .org $FFFFFC
+        .word reset
+    "#;
+    let rom = iigs::asm::assemble(src, 0xFE_0000, 0x2_0000, 0).unwrap().bytes;
+    let run = |card: Option<Grabber>| {
+        let mut m = Machine::new(rom.clone(), 2);
+        if let Some(c) = card { m.sys.insert_card(4, Box::new(c)); }
+        m.reset();
+        m.sys.io_log = Some(vec![]);
+        for _ in 0..3 { m.run_frame(); }
+        m
+    };
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let with = run(Some(Grabber(seen.clone())));
+    let without = run(None);
+    let s = seen.lock().unwrap();
+    assert_eq!(s.calls, 3, "one call per emulated frame");
+    assert_eq!(s.dims, (iigs::video::FB_W, iigs::video::FB_H));
+    assert!(s.last == with.sys.fb, "tap pixels differ from System::fb");
+    assert_eq!(with.sys.io_log, without.sys.io_log, "the tap changed bus traffic");
+}
+
+/// Host side of the mailbox protocol from Rust (card in slot 4): write a
+/// request frame into page 0 and ring the doorbell.
+fn ask(s: &mut iigs::system::System, o: u8, p: &[u8]) {
+    use iigs::cpu::Bus;
+    s.write(0xC02D, s.mem.slotromsel | 0x10);
+    s.read(0xC400);
+    s.write(0xC0C3, 0);
+    let mut f = vec![1, 0, o, 0, p.len() as u8, (p.len() >> 8) as u8];
+    f.extend(iigs::slot::pythia::crc16(p).to_le_bytes());
+    f.extend(p);
+    for (i, b) in f.iter().enumerate() { s.write(0xC800 + i as u32, *b); }
+    s.write(0xC0C2, o);
+}
+
+/// Run frames, taking TOKENS frames from page 1 (acking each) until the
+/// last one or `limit`. Panics on an ERROR frame.
+fn collect_answer(m: &mut Machine, limit: std::time::Duration) -> String {
+    use iigs::cpu::Bus;
+    use iigs::slot::pythia::{op, HEADER};
+    let t = std::time::Instant::now();
+    let mut answer = Vec::new();
+    while t.elapsed() < limit {
+        m.run_frame();
+        let s = &mut m.sys;
+        if s.read(0xC0C4) & 0x05 == 0 { continue; }
+        s.read(0xC400);
+        s.write(0xC0C3, 1);
+        let (o, flags) = (s.read(0xC802), s.read(0xC803));
+        let len = s.read(0xC804) as u32 | (s.read(0xC805) as u32) << 8;
+        assert_ne!(o, op::ERROR, "card error {}", s.read(0xC808));
+        for i in 0..len { answer.push(s.read(0xC800 + HEADER as u32 + i)); }
+        s.write(0xC0C4, 0x05);
+        if flags & 0x80 != 0 { break; }
+    }
+    String::from_utf8_lossy(&answer).into_owned()
+}
+
+/// Criterion 10, local half: with vision on, GENERATE sends the latest
+/// frame as a PNG image_url part next to the prompt, with max_tokens
+/// headroom for a reasoning model.
+#[test]
+fn c10_http_vision_request_carries_the_frame_as_png() {
+    use iigs::slot::pythia::{http::Http, op};
+    use std::time::Duration;
+    let (url, got) = slow_sse_server(Duration::ZERO, &["OK"]);
+    let mut m = Machine::new(iigs::rom::image().unwrap(), 2);
+    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Http::new(&url, "vlm").with_vision()))));
+    m.reset();
+    for _ in 0..3 { m.run_frame(); }
+    ask(&mut m.sys, op::PROMPT, b"HELLO PYTHIA");
+    ask(&mut m.sys, op::GENERATE, b"");
+    assert_eq!(collect_answer(&mut m, Duration::from_secs(20)), "OK");
+    let req = got.recv().unwrap();
+    let body: serde_json::Value = serde_json::from_str(&req[req.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+    let content = &body["messages"][0]["content"];
+    assert_eq!(content[0]["type"], "text");
+    assert_eq!(content[0]["text"], "HELLO PYTHIA");
+    assert_eq!(content[1]["type"], "image_url");
+    let data = content[1]["image_url"]["url"].as_str().unwrap();
+    assert!(data.starts_with("data:image/png;base64,iVBORw0KGgo"), "{}", &data[..40.min(data.len())]);
+    assert!(body["max_tokens"].as_u64().unwrap() >= 1500);
+}
+
+/// Criterion 10 against the model host: the Palimpsest boot frame goes to the
+/// vision model through the card's mailbox, and the answer names it.
+/// PYTHIA_URL / PYTHIA_MODEL override the defaults from the inquiry.
+#[test]
+#[ignore = "needs the LM Studio VLM on the model host"]
+fn c10_vision_round_trip_reads_palimpsest() {
+    use iigs::slot::pythia::{http::Http, op};
+    use std::time::Duration;
+    let url = std::env::var("PYTHIA_URL").unwrap_or_else(|_| "http://localhost:1234/v1".into());
+    let model = std::env::var("PYTHIA_MODEL").unwrap_or_else(|_| "qwen3.8-flash-next@q3_k_xl".into());
+    let mut m = Machine::new(iigs::rom::image().unwrap(), 2);
+    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Http::new(&url, &model).with_vision()))));
+    m.reset();
+    for _ in 0..120 { m.run_frame(); }
+    ask(&mut m.sys, op::PROMPT, b"This is a computer screen. What is the name of the ROM shown on it? Answer with just that name.");
+    ask(&mut m.sys, op::GENERATE, b"");
+    let answer = collect_answer(&mut m, Duration::from_secs(180)).to_uppercase();
+    eprintln!("model said: {answer:?}");
+    assert!(answer.contains("PALIMPSEST"), "{answer}");
+}
