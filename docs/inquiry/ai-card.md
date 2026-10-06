@@ -141,17 +141,36 @@ the vocabulary below (a JSON tool call) → mediated execution → next frame.
 
 There is no "run arbitrary code."
 
-**Mediated (default):** the card proposes an action and raises an IRQ. The
-driver checks the action against a resident allowlist, which works by address
-range and kind:
-- denied by default: the IWM/disk range, `$C02D`, `$C035`/`$C036`, language
-  card switches, ROM, and the driver's own memory
-- the user can tighten it further
+**Mediated (default):** the card proposes an action and raises an IRQ; the
+driver executes it only if policy allows, and returns the result. Policy
+(revised in triad, 2026-10-06):
 
-Each action can be set to "ask me" (a confirm prompt), "allow silently", or
-"deny". The driver performs the action and returns the result. Every proposal
-and its verdict goes into the audit log on the card, which the host also
-receives.
+- **An allowlist over what is actually touched.** Every action is checked
+  against its decoded physical target: after STATEREG / RAMRD / RAMWRT / ALTZP /
+  language-card remapping, with `$C0xx` aliases in banks 00/01/E0/E1 folded, and
+  every byte of a multi-byte access. Never against the logical address the model
+  supplied.
+- **Reads of the I/O page are actions.** `READ_MEM` that decodes to I/O has side
+  effects and is denied unless allowed.
+- **A mandatory deny set** that no allowlist can lift, enforced by the *card*
+  on every proposal and every DMA transaction:
+  - the card's own `$C0n0-$C0nF`, `$Cn00` and `$C800-$CFFF` space
+  - `$C02D` and `$C037`
+  - the memory-map switches: `$C000-$C00F` writes, `$C068`, `$C080-$C08F`,
+    `$C035`, `$C036`
+  - the driver's own memory
+  - (Found by the interlocutor: a mediated `SOFT_SWITCH` could read the CAPS
+    challenge and write the response, so the agent could grant itself DMA.)
+- **No grants while the agent is active.** The card refuses CAPS arm/grant,
+  `RESULT` and `AUDIT_READ` doorbells while a proposal is outstanding or agent
+  mode is running. The challenge value never reaches the backend.
+- **Injected input can't confirm anything.** Confirm and grant prompts read the
+  hardware keyboard (`$C000`/`$C010`) directly. `KEY_INJECT` and `MOUSE_TO` go
+  through the driver's event path, so they can't satisfy them.
+  `KEY_INJECT` and `TOOLBOX_CALL` are off by default, each behind a capability.
+- Each allowed action can be set to "ask me", "allow silently" or "deny".
+  Every proposal and its verdict goes into the card's audit log, which the
+  agent can't write to; the host gets a copy too.
 
 **DMA (gated) needs two independent keys:**
 1. **Hardware:** a physical switch on the card that gates the open-collector
@@ -160,7 +179,10 @@ receives.
 2. **Session grant:** the IIgs driver writes a per-boot challenge response
    to CAPS after a user prompt. The card can't grant itself.
 
-With both keys present, the card requests DMA cycles. In the emulator this is
+With both keys present, the card requests DMA cycles. DMA is the non-mediated
+path, but it is not unfiltered: the card's firmware applies the same
+physical-target policy and mandatory deny set to every DMA transaction. That
+includes never writing `$C037`, so DMA can't escape its bank confinement. In the emulator this is
 `SlotCard::dma()`; `System` steals cycles between CPU instructions and charges
 them as slow cycles. Every DMA transaction is audit-logged too.
 
