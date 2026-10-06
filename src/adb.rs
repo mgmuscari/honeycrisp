@@ -7,6 +7,12 @@
 
 use std::collections::VecDeque;
 
+/// 14M ticks from a completed command to its reply appearing: the M50740
+/// polls the GLU and answers in a few hundred microseconds.
+/// NOT-FROM-SCHEMATIC: estimate; ROM 03's ADB send/receive routines rely on
+/// the reply arriving after `receive` has masked interrupts.
+pub const RESPONSE_TICKS: u64 = 4_300;
+
 pub mod modkey {
     pub const SHIFT: u8 = 0x01;
     pub const CONTROL: u8 = 0x02;
@@ -30,6 +36,9 @@ pub struct Adb {
     cmd: Vec<u8>,
     need: usize,
     reply: VecDeque<u8>,
+    /// Current time in 14M ticks, kept up to date by the system bus.
+    pub now: u64,
+    reply_at: u64,
     ram: Vec<u8>,
     modes: u8,
     config: [u8; 3],
@@ -106,7 +115,7 @@ impl Adb {
     pub fn status(&self) -> u8 {
         let mouse_full = !self.mouse.is_empty() || self.mouse_y_next.is_some();
         (mouse_full as u8) << 7
-            | (!self.reply.is_empty() as u8) << 5
+            | (self.reply_ready() as u8) << 5
             | (self.kbd >> 7) << 3
             | (self.mouse_y_next.is_some() as u8) << 1
             | (self.status_ie & 0x54)
@@ -121,8 +130,13 @@ impl Adb {
         (s & 0x80 != 0 && s & 0x40 != 0) || (s & 0x20 != 0 && s & 0x10 != 0) || (s & 0x08 != 0 && s & 0x04 != 0)
     }
 
+    fn reply_ready(&self) -> bool {
+        !self.reply.is_empty() && self.now >= self.reply_at
+    }
+
     /// $C026 read: next reply byte from the micro.
     pub fn read_data(&mut self) -> u8 {
+        if !self.reply_ready() { return 0; }
         self.reply.pop_front().unwrap_or(0)
     }
 
@@ -155,6 +169,7 @@ impl Adb {
             0x0B => self.config.to_vec(),
             op => command(op).1.to_vec(),
         };
+        if !reply.is_empty() { self.reply_at = self.now + RESPONSE_TICKS; }
         self.reply.extend(reply);
     }
 }
@@ -192,6 +207,8 @@ mod tests {
     fn commands_consume_args_and_reply() {
         let mut a = Adb::new();
         a.write_data(0x0D);
+        assert_eq!(a.status() & 0x20, 0, "the micro hasn't answered yet");
+        a.now += RESPONSE_TICKS;
         assert_eq!(a.status() & 0x20, 0x20);
         assert_eq!(a.read_data(), 0x05);
         a.write_data(0x08);
@@ -200,10 +217,12 @@ mod tests {
         a.write_data(0x09);
         a.write_data(0x10);
         a.write_data(0x00);
+        a.now += RESPONSE_TICKS;
         assert_eq!(a.read_data(), 0x99);
         a.write_data(0x04);
         a.write_data(0x03);
         a.write_data(0x0A);
+        a.now += RESPONSE_TICKS;
         assert_eq!(a.read_data(), 0x03);
     }
 
@@ -213,6 +232,8 @@ mod tests {
         a.write_status(0x10);
         assert!(!a.irq());
         a.write_data(0x0D);
+        assert!(!a.irq(), "no interrupt before the reply arrives");
+        a.now += RESPONSE_TICKS;
         assert!(a.irq());
         a.read_data();
         assert!(!a.irq());

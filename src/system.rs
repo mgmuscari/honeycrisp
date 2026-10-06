@@ -162,6 +162,7 @@ impl System {
         let elapsed = self.line_start - self.sound_ticks;
         self.sound.advance(elapsed);
         self.iwm.advance(elapsed);
+        self.adb.now = self.line_start;
         self.sync_scc();
         self.sound_ticks = self.line_start;
         self.line += 1;
@@ -260,8 +261,8 @@ impl System {
             0xC023 => Self::flag(self.vgc_pending()) | (self.vgc_flags & 0x60) | (self.vgc_ie & 0x06),
             0xC024 => self.adb.read_mouse(),
             0xC025 => self.adb.modifiers,
-            0xC026 => self.adb.read_data(),
-            0xC027 => self.adb.status(),
+            0xC026 => { self.adb.now = self.ticks; self.adb.read_data() }
+            0xC027 => { self.adb.now = self.ticks; self.adb.status() }
             0xC029 => v.newvideo,
             0xC02D => self.slotromsel,
             0xC02E => (self.counters().0 >> 1) as u8,
@@ -319,7 +320,7 @@ impl System {
             0xC021 => self.video.mono = val & 0x80 != 0,
             0xC022 => self.video.tbcolor = val,
             0xC023 => self.vgc_ie = val & 0x06,
-            0xC026 => self.adb.write_data(val),
+            0xC026 => { self.adb.now = self.ticks; self.adb.write_data(val) }
             0xC027 => self.adb.write_status(val),
             0xC029 => self.video.newvideo = val,
             0xC02D => self.slotromsel = val,

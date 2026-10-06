@@ -7,12 +7,18 @@ use crate::system::System;
 /// Put a ROM dump into bank order (lowest bank first, $FF last).
 ///
 /// The ROM's A16 is the FPI's ROMOE/A16 output (sheet 6), and the schematic
-/// doesn't say which level selects bank $FF, so dumps read off the chip turn
-/// up in either order. The bank that holds the 6502 reset vector is $FF.
+/// doesn't say which level selects bank $FF, so dumps read off a chip turn
+/// up with bank $FF first. The bank holding the 6502 reset vector is $FF;
+/// it is swapped into last place. This also makes `cat` of ROM 03's two
+/// chip dumps (FC-FD, then FF-FE) load correctly.
 pub fn normalize_rom(mut rom: Vec<u8>) -> Vec<u8> {
-    let vec_at = |r: &[u8], bank_end: usize| u16::from_le_bytes([r[bank_end - 4], r[bank_end - 3]]);
-    if rom.len() == 0x2_0000 && vec_at(&rom, 0x2_0000) == 0 && vec_at(&rom, 0x1_0000) >= 0xC000 {
-        rom.rotate_left(0x1_0000);
+    let banks = rom.len() / 0x1_0000;
+    let reset = |r: &[u8], b: usize| u16::from_le_bytes([r[b * 0x1_0000 + 0xFFFC], r[b * 0x1_0000 + 0xFFFD]]);
+    if banks >= 2 && reset(&rom, banks - 1) == 0 {
+        if let Some(ff) = (0..banks - 1).find(|&b| reset(&rom, b) >= 0xC000) {
+            let (a, b) = rom.split_at_mut((banks - 1) * 0x1_0000);
+            a[ff * 0x1_0000..(ff + 1) * 0x1_0000].swap_with_slice(b);
+        }
     }
     rom
 }
@@ -87,6 +93,14 @@ mod tests {
         let r = normalize_rom(swapped);
         assert_eq!((r[0x1_FFFC], r[0x1_FFFD]), (0x62, 0xFA));
         assert_eq!(r[0], 0xFE);
+        // ROM 03 as `cat FC-FD FF-FE`: banks FC, FD, FF, FE.
+        let mut r3 = vec![0u8; 0x4_0000];
+        r3[0x2_FFFC] = 0x62;
+        r3[0x2_FFFD] = 0xFA;
+        r3[0x3_0000] = 0xFE;
+        let r = normalize_rom(r3);
+        assert_eq!((r[0x3_FFFC], r[0x3_FFFD]), (0x62, 0xFA));
+        assert_eq!(r[0x2_0000], 0xFE);
         let ordered = rom_with(&[0xDB]);
         assert_eq!(normalize_rom(ordered.clone()), ordered);
     }

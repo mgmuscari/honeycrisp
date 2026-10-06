@@ -1,5 +1,5 @@
 //! Milestones against Apple's own firmware and software. These need files
-//! that can't live in the repo (see README): `roms/rom01.bin`,
+//! that can't live in the repo (see README): `roms/rom01.bin`, `roms/rom03.bin`,
 //! `roms/diag30.po`, `roms/gsos604_System.Disk.po`. Each test skips with a
 //! note when its files are missing.
 
@@ -40,9 +40,8 @@ fn type_keys(m: &mut Machine, s: &str) {
     }
 }
 
-#[test]
-fn rom01_boots_diagnostic_and_passes_automatic_tests() {
-    let Some(mut m) = load("roms/rom01.bin", "roms/diag30.po") else { return };
+fn diagnostic_passes(rom: &str) {
+    let Some(mut m) = load(rom, "roms/diag30.po") else { return };
     for _ in 0..1800 { m.run_frame(); }
     assert!(text_screen(&m).contains("Main Menu"), "{}", text_screen(&m));
     type_keys(&mut m, "a\r");
@@ -62,8 +61,27 @@ fn rom01_boots_diagnostic_and_passes_automatic_tests() {
 }
 
 #[test]
+fn rom01_boots_diagnostic_and_passes_automatic_tests() {
+    diagnostic_passes("roms/rom01.bin");
+}
+
+#[test]
+fn rom03_boots_diagnostic_and_passes_automatic_tests() {
+    diagnostic_passes("roms/rom03.bin");
+}
+
+#[test]
 fn rom01_boots_gsos_to_finder() {
-    let Some(mut m) = load("roms/rom01.bin", "roms/gsos604_System.Disk.po") else { return };
+    gsos_reaches_finder("roms/rom01.bin");
+}
+
+#[test]
+fn rom03_boots_gsos_to_finder() {
+    gsos_reaches_finder("roms/rom03.bin");
+}
+
+fn gsos_reaches_finder(rom: &str) {
+    let Some(mut m) = load(rom, "roms/gsos604_System.Disk.po") else { return };
     for _ in 0..9000 { m.run_frame(); }
     assert_eq!(m.sys.video.newvideo & 0x80, 0x80, "super hi-res on");
     // The Finder's menu bar: a mostly white strip near the top of the screen.

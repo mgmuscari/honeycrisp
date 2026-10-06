@@ -13,7 +13,18 @@ fn main() {
     let target = a.get(4).map_or(0, |s| u32::from_str_radix(s, 16).unwrap());
     let mut ring: VecDeque<String> = VecDeque::with_capacity(n);
     m.sys.io_log = Some(Vec::new());
-    for i in 0..400_000_000u64 {
+    let mut keys: Vec<u8> = std::env::var("KEYS").unwrap_or_default().replace("\\n", "\r").bytes().rev().collect();
+    let watch: Option<usize> = std::env::var("WATCH").ok().map(|v| usize::from_str_radix(&v, 16).unwrap());
+    let mut last_frame = 0;
+    for i in 0..4_000_000_000u64 {
+        if m.sys.frame != last_frame {
+            last_frame = m.sys.frame;
+            if last_frame >= 1800 && last_frame % 20 == 0 && m.sys.adb.kbd & 0x80 == 0 {
+                if let Some(k) = keys.pop() { m.sys.adb.key_down(k); m.sys.adb.key_up(); }
+            }
+        }
+        if m.sys.frame > 32000 { println!("no hit by frame 32000"); return; }
+        let before = watch.map(|w| m.sys.mem.fast[w]);
         let (pb, pc) = (m.cpu.pbr, m.cpu.pc);
         if ((pb as u32) << 16 | pc as u32) == target && i > 0 {
             println!("hit {target:06X} after {i} instructions, frame {}", m.sys.frame);
@@ -37,6 +48,14 @@ fn main() {
             Some(v) => format!("{ad:04X}<-{v:02X}"),
             None => format!("{ad:04X}->{r:02X}"),
         }).collect();
+        if let (Some(w), Some(b)) = (watch, before) {
+            if m.sys.mem.fast[w] != b && keys.is_empty() && last_frame > 1900 {
+                ring.push_back(format!("{line} {}", io.join(" ")));
+                println!("WATCH {w:06X}: {b:02X} -> {:02X} at frame {last_frame}", m.sys.mem.fast[w]);
+                for l in ring.iter().rev().take(n).collect::<Vec<_>>().into_iter().rev() { println!("{l}"); }
+                return;
+            }
+        }
         if (op == 0x54 || op == 0x44) && ring.back().is_some_and(|l| l.starts_with(&line[..10])) {
             continue; // one entry per block move
         }
