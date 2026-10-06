@@ -1,7 +1,181 @@
-//! The built-in boot ROM. A schematic carries no ROM contents, so this is a
-//! homebrew firmware written for this emulator (source in `rom/`).
+//! The built-in boot ROM. A schematic carries no ROM contents, so this is
+//! Palimpsest, a homebrew firmware written for this emulator
+//! (`rom/palimpsest.s`), assembled at startup by `crate::asm`.
 
-/// Assemble the homebrew ROM into a 128 KB image for banks $FE-$FF.
+use crate::asm::assemble;
+
+pub const SOURCE: &str = include_str!("../rom/palimpsest.s");
+
+/// Assemble Palimpsest into a 128 KB image for banks $FE-$FF.
 pub fn image() -> Result<Vec<u8>, String> {
-    Err("not yet built".into())
+    assemble(SOURCE, 0xFE_0000, 0x2_0000, 0xFF)
+        .map(|img| img.bytes)
+        .map_err(|errs| errs.iter().map(|e| format!("palimpsest.s:{e}")).collect::<Vec<_>>().join("\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::iwm::GCR62;
+    use crate::machine::Machine;
+
+    fn boot() -> Machine {
+        Machine::new(image().unwrap(), 18)
+    }
+
+    /// The 40-column text screen as 24 lines of ASCII.
+    pub fn screen(m: &Machine) -> Vec<String> {
+        (0..24)
+            .map(|r| {
+                let base = crate::video::text_addr(false, r);
+                m.sys.mem.slow[base..base + 40].iter().map(|&b| (b & 0x7F) as char).map(|c| {
+                    if (c as u8) < 0x20 { ((c as u8) + 0x40) as char } else { c }
+                }).collect()
+            })
+            .collect()
+    }
+
+    fn type_line(m: &mut Machine, s: &str) {
+        for c in s.bytes().chain([b'\r']) {
+            while m.sys.adb.kbd & 0x80 != 0 { m.run_frame(); }
+            m.sys.adb.key_down(c);
+            m.sys.adb.key_up();
+            m.run_frame();
+        }
+        for _ in 0..10 { m.run_frame(); }
+    }
+
+    fn run(m: &mut Machine, frames: usize) {
+        for _ in 0..frames { m.run_frame(); }
+    }
+
+    fn shows(m: &Machine, needle: &str) -> bool {
+        screen(m).iter().any(|l| l.contains(needle))
+    }
+
+    #[test]
+    fn assembles_with_vectors_in_place() {
+        let rom = image().unwrap();
+        let reset = u16::from_le_bytes([rom[0x1_FFFC], rom[0x1_FFFD]]);
+        assert_eq!(reset, 0xD000);
+        assert_eq!(rom[0x1_C601], 0x20, "Disk II signature byte");
+        assert_eq!(rom[0x1_FDED], 0x4C, "COUT entry is a JMP");
+    }
+
+    #[test]
+    fn inverse_gcr_table_matches_the_encoder() {
+        let rom = image().unwrap();
+        for (i, &n) in GCR62.iter().enumerate() {
+            assert_eq!(rom[0x1_C900 + n as usize], i as u8, "nibble {n:02X}");
+            assert_eq!(rom[0x1_C800 + i], n);
+        }
+    }
+
+    #[test]
+    fn boots_to_banner_and_monitor_prompt() {
+        let mut m = boot();
+        run(&mut m, 120);
+        let s = screen(&m);
+        assert!(shows(&m, "PALIMPSEST"), "{s:#?}");
+        assert!(shows(&m, "RAM:   1152K"), "{s:#?}");
+        assert!(shows(&m, "ADB:   FIRMWARE $05"), "{s:#?}");
+        assert!(s.iter().any(|l| l.starts_with("CLOCK: 20")), "{s:#?}");
+        assert!(s.iter().any(|l| l.starts_with('*')), "prompt: {s:#?}");
+    }
+
+    #[test]
+    fn monitor_deposits_examines_and_calls() {
+        let mut m = boot();
+        run(&mut m, 120);
+        // LDA #$C8 ; STA $0750 ; RTS  -> writes 'H' at the bottom-left text row
+        type_line(&mut m, "300:A9 C8 8D 50 07 60");
+        type_line(&mut m, "300.305");
+        assert!(shows(&m, "00/0300- A9 C8 8D 50 07 60"), "{:#?}", screen(&m));
+        type_line(&mut m, "300G");
+        assert_eq!(m.sys.mem.slow[0x750], 0xC8);
+        // 24-bit deposit into the Mega II bank.
+        type_line(&mut m, "E12000:5A");
+        assert_eq!(m.sys.mem.slow[0x1_2000], 0x5A);
+    }
+
+    #[test]
+    fn clock_reads_the_rtc() {
+        let mut m = boot();
+        run(&mut m, 120);
+        type_line(&mut m, "K");
+        let s = screen(&m);
+        let line = s.iter().rev().find(|l| l.starts_with("20")).expect("date line");
+        // YYYY-MM-DD HH:MM:SS
+        let b = line.as_bytes();
+        assert_eq!((b[4], b[7], b[10], b[13], b[16]), (b'-', b'-', b' ', b':', b':'), "{line}");
+    }
+
+    #[test]
+    fn shr_demo_turns_on_super_hires_and_key_exits() {
+        let mut m = boot();
+        run(&mut m, 120);
+        type_line(&mut m, "S");
+        run(&mut m, 30);
+        assert_eq!(m.sys.video.newvideo & 0x80, 0x80);
+        assert_eq!(m.sys.mem.slow[0x1_2000 + 10], 0x11, "second stripe");
+        m.sys.adb.key_down(b' ');
+        run(&mut m, 10);
+        assert_eq!(m.sys.video.newvideo & 0x80, 0);
+    }
+
+    #[test]
+    fn tone_runs_a_doc_oscillator() {
+        let mut m = boot();
+        run(&mut m, 120);
+        m.sys.sound.samples.clear(); // the host normally drains this each frame
+        m.sys.adb.key_down(b'T');
+        m.sys.adb.key_up();
+        run(&mut m, 3);
+        m.sys.adb.key_down(b'\r');
+        m.sys.adb.key_up();
+        run(&mut m, 4);
+        assert_eq!(m.sys.sound.osc[0].ctrl & 1, 0, "oscillator 0 running");
+        assert!(m.sys.sound.samples.iter().any(|&s| s.abs() > 0.01));
+        run(&mut m, 20);
+        assert_eq!(m.sys.sound.osc[0].ctrl & 1, 1, "halted again");
+    }
+
+    #[test]
+    fn boots_a_disk_through_the_iwm() {
+        // Boot sector: $0800 = 2 sectors; print a message with COUT, then
+        // show a byte loaded from the second sector, then hang.
+        let boot_src = r#"
+            .org $0800
+            .byte 2
+        start:
+            ldy #0
+        @l: lda msg,y
+            beq @done
+            jsr $FDED
+            iny
+            bne @l
+        @done:
+            lda $0900
+            jsr $FDDA
+        @hang: jmp @hang
+        msg: .byte "BOOTED FROM SLOT ", $B6, " ", 0
+        "#;
+        let sect = crate::asm::assemble(boot_src, 0x0800, 256, 0).unwrap();
+        let mut bytes = sect.bytes.clone();
+        // Make the message high-bit ASCII for COUT.
+        let msg_at = sect.symbols["msg"] as usize - 0x800;
+        for b in &mut bytes[msg_at..] {
+            if *b != 0 && *b < 0x80 { *b |= 0x80; }
+        }
+        let mut img = vec![0u8; 143360];
+        img[..256].copy_from_slice(&bytes);
+        // Sector 1 read by the boot ROM is *physical* sector 1 = DOS logical 7.
+        img[7 * 256] = 0x99;
+        let mut m = boot();
+        m.insert_disk(0, &img, "test.dsk").unwrap();
+        run(&mut m, 120);
+        type_line(&mut m, "P");
+        run(&mut m, 240);
+        assert!(shows(&m, "BOOTED FROM SLOT 6 99"), "{:#?}", screen(&m));
+    }
 }

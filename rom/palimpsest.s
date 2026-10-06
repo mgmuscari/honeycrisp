@@ -712,13 +712,13 @@ upcase: cmp #$E0
 ; carry clear + A = 0-15 when A is a hex digit
 hexval: cmp #'0'|$80
         bcc @no
-        cmp #'9'|$80+1
+        cmp #('9'|$80)+1
         bcc @dig
         cmp #'A'|$80
         bcc @no
-        cmp #'F'|$80+1
+        cmp #('F'|$80)+1
         bcs @no
-        sbc #'A'|$80-10-1
+        sbc #('A'|$80)-10-1
         clc
         rts
 @dig:   and #$0F
