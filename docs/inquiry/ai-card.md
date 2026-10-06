@@ -207,6 +207,13 @@ driver executes it only if policy allows, and returns the result. Policy
   CONTROL soft reset does not). You grant at session start, before the agent
   exists, so code the agent plants later can never grant anything, whatever
   else it has been given.
+- **DMA needs a physical arm per boot** (triad: RAM survives /RST, so code planted
+  in an earlier session could grant in the reopened window). The DMA switch must
+  be turned off→on *after* the latest /RST, before the first proposal; merely
+  being on is not enough. IIgs code cannot flip a switch, so no planted code ever
+  obtains DMA. Mediated capabilities need no physical arm: code able to grant
+  them is already code. In the emulator the switch is a host-only input, never
+  reachable from the bus.
 - **No grants while the agent is active.** The card refuses CAPS arm/grant,
   `RESULT` and `AUDIT_READ` doorbells while a proposal is outstanding or agent
   mode is running. The challenge value never reaches the backend.
