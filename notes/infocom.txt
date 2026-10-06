@@ -7,3 +7,8 @@ Infocom text adventure (Z-machine interpreter).
 - If the game asks a question ("Which do you mean...?"), answer it directly.
 - A [MORE] or "press a key" prompt waits for any key: press SPACE or RETURN.
 - SAVE and RESTORE use the disk; avoid them unless the goal asks.
+- Keep a map and a log in your notebook: each room, its exits, what is there, and what you
+  tried and what happened. Read it before acting; do not repeat a command that already failed
+  in the same place. When a place is exhausted, go somewhere you have not been.
+- Moving into a room prints its description: LOOK again only if you need it.
+- A menu bar (File: Save/Restore/Restart/Quit) may open; ESC closes it. Never choose Restart or Quit.
