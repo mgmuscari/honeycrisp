@@ -110,6 +110,9 @@ reads mailbox bytes.
   the request ring and page 1 the response ring; the rest is bulk (prompt text,
   screen captures). One header format serves both directions:
   `{seq u16, op u8, flags u8, len u16, crc16}`.
+- **`DECLARE`** (triad): the driver tells the card its protected regions and
+  writable data buffers, accepted only before the grant latch closes. Without
+  it, a physical card would protect no driver memory.
 - **Ops:** `PROMPT` (append text), `GENERATE`, `CANCEL`, `TOKENS` (response
   chunk), `PROPOSE` (agent action, card → IIgs), `RESULT` (IIgs → card),
   `AUDIT_READ`.
@@ -195,7 +198,9 @@ driver executes it only if policy allows, and returns the result. Policy
   `CAP_TOOLBOX`. Their grant prompts say so plainly. **Honest limit:** once any
   code-equivalent capability is granted, software containment is over; what
   still holds is the card's DMA policy, the physical DMA switch, and the
-  grants-close-at-first-proposal latch (no new capability can be acquired).
+  grants-close-at-first-proposal latch (no new capability can be acquired). Planted code
+  under `CAP_MEMORY` survives Ctrl-Reset and can re-grant non-DMA capabilities
+  in the next session's window, so code-equivalent trust lasts until power-off.
 - **`SOFT_SWITCH` is an enumerated allowlist of display switches**, not a
   range: never ADB `$C026`, disk `$C031`, RTC/border `$C033`/`$C034`,
   interrupt enables, or memory-map switches.
