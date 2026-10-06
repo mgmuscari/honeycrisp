@@ -9,3 +9,6 @@ pub mod adb;
 pub mod rtc;
 pub mod video;
 pub mod sound;
+pub mod scc;
+pub mod iwm;
+pub mod system;

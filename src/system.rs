@@ -1,0 +1,441 @@
+//! Everything on the far side of the 65C816's pins: FPI timing, the Mega II
+//! soft switches, and the chips hanging off the Mega II data bus.
+//!
+//! Timing is counted in 14M ticks (14.31818 MHz master clock, sheet 2).
+//! Fast-side cycles take 5 ticks (2.8 MHz); anything the FPI hands to the
+//! Mega II through M2SEL waits for the next 1 MHz edge and takes 14 ticks.
+//! A scanline is 64 short cycles + 1 stretched cycle = 912 ticks, 262 lines.
+
+use crate::adb::Adb;
+use crate::cpu::Bus;
+use crate::iwm::Iwm;
+use crate::mem::{Memory, Target};
+use crate::rtc::Rtc;
+use crate::scc::Scc;
+use crate::sound::Sound;
+use crate::video::{Renderer, VideoState, FB_H, FB_W};
+
+pub const TICKS_FAST: u64 = 5;
+pub const TICKS_SLOW: u64 = 14;
+pub const TICKS_LINE: u64 = 912;
+pub const LINES: usize = 262;
+pub const VBL_LINE: usize = 192;
+
+pub struct System {
+    pub mem: Memory,
+    pub video: VideoState,
+    renderer: Renderer,
+    pub fb: Vec<u32>,
+    pub adb: Adb,
+    pub rtc: Rtc,
+    pub sound: Sound,
+    pub scc: Scc,
+    pub iwm: Iwm,
+    pub ticks: u64,
+    line_start: u64,
+    sound_ticks: u64,
+    pub line: usize,
+    pub frame: u64,
+    pub frame_done: bool,
+    /// $C036 CYAREG.
+    pub cyareg: u8,
+    /// $C041 INTEN.
+    inten: u8,
+    /// $C046 interrupt flags (bit 4 quarter-second, bit 3 VBL).
+    intflags: u8,
+    /// $C023 VGC interrupt enables (bits 2,1) and flags (bits 6,5).
+    vgc_ie: u8,
+    vgc_flags: u8,
+    rtc_ctl: u8,
+    pub slotromsel: u8,
+    pdl_trigger: u64,
+    pub paddles: [u8; 4],
+    pub buttons: [bool; 4],
+    /// $C031: bit 7 head select, bit 6 3.5" drive enable.
+    pub diskreg: u8,
+}
+
+impl System {
+    pub fn new(rom: Vec<u8>, ram_banks: usize) -> Self {
+        System {
+            mem: Memory::new(ram_banks, rom),
+            video: VideoState::default(),
+            renderer: Renderer::default(),
+            fb: vec![0; FB_W * FB_H],
+            adb: Adb::new(),
+            rtc: Rtc::default(),
+            sound: Sound::default(),
+            scc: Scc::default(),
+            iwm: Iwm::default(),
+            ticks: 0,
+            line_start: 0,
+            sound_ticks: 0,
+            line: 0,
+            frame: 0,
+            frame_done: false,
+            cyareg: 0x80,
+            inten: 0,
+            intflags: 0,
+            vgc_ie: 0,
+            vgc_flags: 0,
+            rtc_ctl: 0,
+            slotromsel: 0,
+            pdl_trigger: 0,
+            paddles: [128; 4],
+            buttons: [false; 4],
+            diskreg: 0,
+        }
+    }
+
+    /// /RESET: soft switches back to power-up state; RAM survives.
+    pub fn reset(&mut self) {
+        let shadow = 0x08; // NOT-FROM-SCHEMATIC: SHR shadowing off at reset.
+        self.mem.map = Default::default();
+        self.mem.map.lc_bank2 = true;
+        self.mem.map.shadow = shadow;
+        self.video = VideoState::default();
+        self.cyareg = 0x80;
+        self.inten = 0;
+        self.intflags = 0;
+        self.vgc_ie = 0;
+        self.vgc_flags = 0;
+        self.iwm.reset();
+    }
+
+    fn fast_mode(&self) -> bool {
+        // Disk motor detect bits slow the machine while a slot 4-7 drive spins.
+        self.cyareg & 0x80 != 0 && !(self.iwm.motor_on() && self.cyareg & 0x04 != 0)
+    }
+
+    fn charge(&mut self, slow: bool) {
+        if slow || !self.fast_mode() {
+            self.ticks = self.ticks.next_multiple_of(TICKS_SLOW) + TICKS_SLOW;
+        } else {
+            self.ticks += TICKS_FAST;
+        }
+        while self.ticks >= self.line_start + TICKS_LINE {
+            self.end_line();
+        }
+    }
+
+    fn end_line(&mut self) {
+        self.renderer.line(&self.video, &self.mem.slow, self.line, self.frame, &mut self.fb);
+        self.line_start += TICKS_LINE;
+        let elapsed = self.line_start - self.sound_ticks;
+        self.sound.advance(elapsed);
+        self.iwm.advance(elapsed);
+        self.sound_ticks = self.line_start;
+        self.line += 1;
+        if self.line == VBL_LINE {
+            self.intflags |= 0x08;
+        }
+        if self.line == LINES {
+            self.line = 0;
+            self.frame += 1;
+            self.frame_done = true;
+            if self.frame % 15 == 0 { self.intflags |= 0x10; }
+            if self.frame % 60 == 0 { self.vgc_flags |= 0x40; }
+        }
+        // Scanline interrupt fires as the VGC starts a line whose SCB has bit 6.
+        if self.line < 200 && self.video.newvideo & 0x80 != 0
+            && self.mem.slow[0x1_9D00 + self.line] & 0x40 != 0 {
+            self.vgc_flags |= 0x20;
+        }
+    }
+
+    fn vgc_pending(&self) -> bool {
+        self.vgc_flags & (self.vgc_ie << 4) & 0x60 != 0
+    }
+
+    pub fn irq_line(&self) -> bool {
+        self.intflags & self.inten & 0x18 != 0
+            || self.vgc_pending()
+            || self.adb.irq()
+            || self.sound.irq()
+    }
+
+    /// Vertical / horizontal counters: v runs $FA-$1FF, line 0 = $100.
+    fn counters(&self) -> (u16, u8) {
+        let v = if self.line < 0x100 { 0x100 + self.line as u16 } else { 0xFA + (self.line - 0x100) as u16 };
+        let c = ((self.ticks - self.line_start) / TICKS_SLOW).min(64) as u8;
+        (v, if c == 0 { 0 } else { 0x3F + c })
+    }
+
+    fn flag(b: bool) -> u8 {
+        if b { 0x80 } else { 0 }
+    }
+
+    fn switch(&mut self, a: u16) {
+        let on = a & 1 == 1;
+        match a {
+            0xC050 | 0xC051 => self.video.text = on,
+            0xC052 | 0xC053 => self.video.mixed = on,
+            0xC054 | 0xC055 => { self.video.page2 = on; self.mem.map.page2 = on; }
+            0xC056 | 0xC057 => { self.video.hires = on; self.mem.map.hires = on; }
+            0xC05E | 0xC05F => self.video.dhires = !on,
+            0xC030 => self.sound.toggle_speaker(),
+            0xC070 => self.pdl_trigger = self.ticks,
+            0xC080..=0xC08F => {}
+            _ => {}
+        }
+    }
+
+    pub fn io_read(&mut self, a: u16) -> u8 {
+        let kbd = self.adb.kbd & 0x7F;
+        let m = &self.mem.map;
+        let v = &self.video;
+        match a {
+            0xC000..=0xC00F => self.adb.kbd,
+            0xC010 => self.adb.read_c010(),
+            0xC011 => Self::flag(m.lc_bank2) | kbd,
+            0xC012 => Self::flag(m.lc_read_ram) | kbd,
+            0xC013 => Self::flag(m.ramrd) | kbd,
+            0xC014 => Self::flag(m.ramwrt) | kbd,
+            0xC015 => Self::flag(m.intcxrom) | kbd,
+            0xC016 => Self::flag(m.altzp) | kbd,
+            0xC017 => Self::flag(m.slotc3rom) | kbd,
+            0xC018 => Self::flag(m.store80) | kbd,
+            // NOT-FROM-SCHEMATIC: on the IIgs bit 7 is high *during* VBL.
+            0xC019 => Self::flag(self.line >= VBL_LINE) | kbd,
+            0xC01A => Self::flag(v.text) | kbd,
+            0xC01B => Self::flag(v.mixed) | kbd,
+            0xC01C => Self::flag(v.page2) | kbd,
+            0xC01D => Self::flag(v.hires) | kbd,
+            0xC01E => Self::flag(v.altchar) | kbd,
+            0xC01F => Self::flag(v.col80) | kbd,
+            0xC021 => Self::flag(v.mono),
+            0xC022 => v.tbcolor,
+            0xC023 => Self::flag(self.vgc_pending()) | (self.vgc_flags & 0x60) | (self.vgc_ie & 0x06),
+            0xC024 => self.adb.read_mouse(),
+            0xC025 => self.adb.modifiers,
+            0xC026 => self.adb.read_data(),
+            0xC027 => self.adb.status(),
+            0xC029 => v.newvideo,
+            0xC02D => self.slotromsel,
+            0xC02E => (self.counters().0 >> 1) as u8,
+            0xC02F => { let (vc, h) = self.counters(); ((vc & 1) as u8) << 7 | h }
+            0xC030 => { self.sound.toggle_speaker(); 0 }
+            0xC031 => self.diskreg,
+            0xC033 => self.rtc.data,
+            0xC034 => (self.rtc_ctl & 0x60) | v.border,
+            0xC035 => m.shadow,
+            0xC036 => self.cyareg,
+            0xC038..=0xC03B => self.scc.read(a),
+            0xC03C => self.sound.ctl,
+            0xC03D => self.sound.read_data(),
+            0xC03E => self.sound.addr as u8,
+            0xC03F => (self.sound.addr >> 8) as u8,
+            0xC041 => self.inten,
+            0xC046 => {
+                Self::flag(self.buttons[0]) | (self.intflags & 0x18) | self.irq_line() as u8
+            }
+            0xC060 => Self::flag(self.buttons[3]),
+            0xC061 => Self::flag(self.buttons[0] || self.adb.modifiers & 0x80 != 0),
+            0xC062 => Self::flag(self.buttons[1] || self.adb.modifiers & 0x40 != 0),
+            0xC063 => Self::flag(!self.buttons[2]),
+            0xC064..=0xC067 => {
+                // 558 timer: ~11 us per paddle unit after $C070.
+                let elapsed = (self.ticks - self.pdl_trigger) / 14;
+                Self::flag(elapsed < self.paddles[(a & 3) as usize] as u64 * 11)
+            }
+            0xC068 => self.mem.state_reg(),
+            0xC080..=0xC08F => { self.mem.lc_access(a, false); 0 }
+            0xC0E0..=0xC0EF => self.iwm.access(a, None, self.ticks),
+            _ => { self.switch(a); 0 }
+        }
+    }
+
+    pub fn io_write(&mut self, a: u16, val: u8) {
+        let m = &mut self.mem.map;
+        let on = a & 1 == 1;
+        match a {
+            0xC000 | 0xC001 => { m.store80 = on; self.video.store80 = on; }
+            0xC002 | 0xC003 => m.ramrd = on,
+            0xC004 | 0xC005 => m.ramwrt = on,
+            0xC006 | 0xC007 => m.intcxrom = on,
+            0xC008 | 0xC009 => m.altzp = on,
+            0xC00A | 0xC00B => m.slotc3rom = on,
+            0xC00C | 0xC00D => self.video.col80 = on,
+            0xC00E | 0xC00F => self.video.altchar = on,
+            0xC010 => self.adb.clear_strobe(),
+            0xC021 => self.video.mono = val & 0x80 != 0,
+            0xC022 => self.video.tbcolor = val,
+            0xC023 => self.vgc_ie = val & 0x06,
+            0xC026 => self.adb.write_data(val),
+            0xC027 => self.adb.write_status(val),
+            0xC029 => self.video.newvideo = val,
+            0xC02D => self.slotromsel = val,
+            0xC031 => self.diskreg = val,
+            0xC032 => {
+                if val & 0x20 == 0 { self.vgc_flags &= !0x20; }
+                if val & 0x40 == 0 { self.vgc_flags &= !0x40; }
+            }
+            0xC033 => self.rtc.data = val,
+            0xC034 => {
+                self.video.border = val & 0x0F;
+                self.rtc_ctl = val & 0x60;
+                self.rtc.control(val);
+            }
+            0xC035 => m.shadow = val,
+            0xC036 => { self.cyareg = val; m.shadow_all = val & 0x10 != 0; }
+            0xC038..=0xC03B => self.scc.write(a, val),
+            0xC03C => self.sound.ctl = val,
+            0xC03D => self.sound.write_data(val),
+            0xC03E => self.sound.addr = (self.sound.addr & 0xFF00) | val as u16,
+            0xC03F => self.sound.addr = (self.sound.addr & 0x00FF) | (val as u16) << 8,
+            0xC041 => self.inten = val & 0x1F,
+            0xC047 => self.intflags &= !0x18,
+            0xC068 => {
+                self.mem.set_state_reg(val);
+                self.video.page2 = val & 0x40 != 0;
+            }
+            0xC080..=0xC08F => self.mem.lc_access(a, true),
+            0xC0E0..=0xC0EF => { self.iwm.access(a, Some(val), self.ticks); }
+            _ => self.switch(a),
+        }
+    }
+}
+
+impl Bus for System {
+    fn read(&mut self, addr: u32) -> u8 {
+        match self.mem.decode(addr, false) {
+            Target::Fast(o) => { self.charge(false); self.mem.fast[o as usize] }
+            Target::Slow(o) => { self.charge(true); self.mem.slow[o as usize] }
+            Target::Rom(o) => { self.charge(false); self.mem.rom[o as usize % self.mem.rom.len()] }
+            Target::Io(a) => { self.charge(true); self.io_read(a) }
+            Target::None => { self.charge(false); 0 }
+        }
+    }
+
+    fn write(&mut self, addr: u32, val: u8) {
+        match self.mem.decode(addr, true) {
+            Target::Fast(o) => {
+                self.mem.fast[o as usize] = val;
+                match self.mem.shadow_target(o) {
+                    Some(s) => { self.mem.slow[s as usize] = val; self.charge(true); }
+                    None => self.charge(false),
+                }
+            }
+            Target::Slow(o) => { self.mem.slow[o as usize] = val; self.charge(true); }
+            Target::Io(a) => { self.charge(true); self.io_write(a, val); }
+            Target::Rom(_) | Target::None => self.charge(false),
+        }
+    }
+
+    fn idle(&mut self, _addr: u32) {
+        self.charge(false);
+    }
+
+    fn irq(&self) -> bool {
+        self.irq_line()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sys() -> System {
+        let mut s = System::new(vec![0; 0x2_0000], 2);
+        s.reset();
+        s
+    }
+
+    #[test]
+    fn shadowed_write_reaches_mega2_and_costs_a_slow_cycle() {
+        let mut s = sys();
+        let t = s.ticks;
+        s.write(0x00_0400, 0xC1);
+        assert_eq!(s.mem.slow[0x400], 0xC1);
+        assert!(s.ticks - t >= TICKS_SLOW);
+        let t = s.ticks;
+        s.write(0x00_0300, 1);
+        assert_eq!(s.ticks - t, TICKS_FAST);
+    }
+
+    #[test]
+    fn slow_mode_makes_every_cycle_1mhz() {
+        let mut s = sys();
+        s.write(0x00_C036, 0x00);
+        let t = s.ticks;
+        s.read(0x00_0300);
+        assert_eq!(s.ticks - t, TICKS_SLOW);
+    }
+
+    #[test]
+    fn video_switches_and_status_reads() {
+        let mut s = sys();
+        s.read(0x00_C050);
+        s.read(0x00_C057);
+        assert!(!s.video.text && s.video.hires);
+        assert_eq!(s.read(0x00_C01A) & 0x80, 0);
+        assert_eq!(s.read(0x00_C01D) & 0x80, 0x80);
+        s.write(0x00_C00D, 0);
+        assert_eq!(s.read(0xE0_C01F) & 0x80, 0x80);
+        s.write(0x00_C029, 0xC1);
+        assert_eq!(s.video.newvideo, 0xC1);
+    }
+
+    #[test]
+    fn keyboard_through_c000_c010() {
+        let mut s = sys();
+        s.adb.key_down(b'Q');
+        assert_eq!(s.read(0x00_C000), 0xD1);
+        s.read(0x00_C010);
+        assert_eq!(s.read(0x00_C000), 0x51);
+    }
+
+    #[test]
+    fn vbl_interrupt_raises_irq_when_enabled_and_c047_clears() {
+        let mut s = sys();
+        s.write(0x00_C041, 0x08);
+        while s.line != VBL_LINE { s.idle(0); }
+        assert!(s.irq_line());
+        assert_eq!(s.read(0x00_C046) & 0x08, 0x08);
+        assert_eq!(s.read(0x00_C019) & 0x80, 0x80);
+        s.write(0x00_C047, 0);
+        assert!(!s.irq_line());
+    }
+
+    #[test]
+    fn frame_is_262_lines_of_912_ticks() {
+        let mut s = sys();
+        while !s.frame_done { s.idle(0); }
+        assert_eq!(s.line_start, 262 * 912);
+    }
+
+    #[test]
+    fn scanline_interrupt_from_scb_bit6() {
+        let mut s = sys();
+        s.write(0xE1_9D00 + 10, 0x40);
+        s.write(0x00_C029, 0xC1);
+        s.write(0x00_C023, 0x02);
+        while s.line != 10 { s.idle(0); }
+        assert!(s.irq_line());
+        assert_eq!(s.read(0x00_C023) & 0xA0, 0xA0);
+        s.write(0x00_C032, 0x00);
+        assert!(!s.irq_line());
+    }
+
+    #[test]
+    fn language_card_switches_via_bus() {
+        let mut s = sys();
+        s.read(0x00_C083);
+        s.read(0x00_C083);
+        s.write(0x00_D000, 0x42);
+        assert_eq!(s.read(0x00_D000), 0x42);
+        assert_eq!(s.read(0x00_C011) & 0x80, 0x80);
+        s.read(0x00_C082);
+        assert_eq!(s.read(0x00_D000), 0);
+    }
+
+    #[test]
+    fn sound_glu_reaches_wave_ram() {
+        let mut s = sys();
+        s.write(0x00_C03C, 0x60);
+        s.write(0x00_C03E, 0x00);
+        s.write(0x00_C03F, 0x10);
+        s.write(0x00_C03D, 0x5A);
+        assert_eq!(s.sound.ram[0x1000], 0x5A);
+    }
+}

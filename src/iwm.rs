@@ -1,0 +1,307 @@
+//! IWM (sheet 4, UE6) and a 5.25" drive on the J8 disk port.
+//!
+//! From the schematic: A0-A3 select one of 16 soft switches; PH0-3 step the
+//! head; EN1/EN2 pick the drive; RD/WDAT/WREQ carry the bit stream; SENSE is
+//! write-protect. NOT-FROM-SCHEMATIC: IWM register semantics (Q6/Q7 select
+//! data/status/handshake/mode) and the 6-and-2 GCR disk format.
+//!
+//! 3.5" drives (enabled through $C031 bit 6) are not modelled.
+
+/// 14M ticks per nibble at 4 us/bit: 32 us.
+const TICKS_PER_NIBBLE: u64 = 458;
+/// The IWM keeps the motor on for ~1 s after "off" unless mode bit 2 is set.
+const MOTOR_OFF_DELAY: u64 = 14_318_180;
+
+pub const GCR62: [u8; 64] = [
+    0x96, 0x97, 0x9A, 0x9B, 0x9D, 0x9E, 0x9F, 0xA6, 0xA7, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF, 0xB2, 0xB3,
+    0xB4, 0xB5, 0xB6, 0xB7, 0xB9, 0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF, 0xCB, 0xCD, 0xCE, 0xCF, 0xD3,
+    0xD6, 0xD7, 0xD9, 0xDA, 0xDB, 0xDC, 0xDD, 0xDE, 0xDF, 0xE5, 0xE6, 0xE7, 0xE9, 0xEA, 0xEB, 0xEC,
+    0xED, 0xEE, 0xEF, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7, 0xF9, 0xFA, 0xFB, 0xFC, 0xFD, 0xFE, 0xFF,
+];
+
+/// Physical sector -> image sector, per image sector order.
+const DOS_ORDER: [usize; 16] = [0, 7, 14, 6, 13, 5, 12, 4, 11, 3, 10, 2, 9, 1, 8, 15];
+const PRODOS_ORDER: [usize; 16] = [0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15];
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Order {
+    Dos,
+    ProDos,
+}
+
+pub struct Disk525 {
+    pub tracks: Vec<Vec<u8>>,
+    pub write_protect: bool,
+    pub volume: u8,
+}
+
+fn four_and_four(out: &mut Vec<u8>, b: u8) {
+    out.push((b >> 1) | 0xAA);
+    out.push(b | 0xAA);
+}
+
+/// Encode one 256-byte sector into the 343-nibble data field body.
+pub fn encode_62(data: &[u8]) -> Vec<u8> {
+    let swap = |b: u8| (b & 1) << 1 | (b >> 1) & 1;
+    let mut vals = Vec::with_capacity(342);
+    for k in 0..86 {
+        let mut v = swap(data[k]);
+        if k + 86 < 256 { v |= swap(data[k + 86]) << 2; }
+        if k + 172 < 256 { v |= swap(data[k + 172]) << 4; }
+        vals.push(v);
+    }
+    vals.extend(data.iter().map(|b| b >> 2));
+    let mut out = Vec::with_capacity(343);
+    let mut prev = 0;
+    for v in vals {
+        out.push(GCR62[(v ^ prev) as usize]);
+        prev = v;
+    }
+    out.push(GCR62[prev as usize]);
+    out
+}
+
+impl Disk525 {
+    pub fn from_image(img: &[u8], order: Order) -> Result<Self, String> {
+        if img.len() != 35 * 16 * 256 {
+            return Err(format!("5.25\" image must be 143360 bytes, got {}", img.len()));
+        }
+        let map = if order == Order::Dos { &DOS_ORDER } else { &PRODOS_ORDER };
+        let volume = 254;
+        let tracks = (0..35)
+            .map(|t| {
+                let mut tr = vec![0xFF; 48];
+                for p in 0..16 {
+                    tr.extend([0xD5, 0xAA, 0x96]);
+                    for b in [volume, t as u8, p as u8, volume ^ t as u8 ^ p as u8] {
+                        four_and_four(&mut tr, b);
+                    }
+                    tr.extend([0xDE, 0xAA, 0xEB]);
+                    tr.extend([0xFF; 6]);
+                    tr.extend([0xD5, 0xAA, 0xAD]);
+                    let off = (t * 16 + map[p]) * 256;
+                    tr.extend(encode_62(&img[off..off + 256]));
+                    tr.extend([0xDE, 0xAA, 0xEB]);
+                    tr.extend([0xFF; 27]);
+                }
+                tr
+            })
+            .collect();
+        Ok(Disk525 { tracks, write_protect: false, volume })
+    }
+}
+
+#[derive(Default)]
+pub struct Iwm {
+    pub disks: [Option<Disk525>; 2],
+    phases: u8,
+    /// Head position in half tracks.
+    pub half_track: [i32; 2],
+    motor: bool,
+    motor_off_at: Option<u64>,
+    drive2: bool,
+    q6: bool,
+    q7: bool,
+    mode: u8,
+    last_pos: Option<usize>,
+    write_pos: usize,
+    now: u64,
+}
+
+impl Iwm {
+    /// /RESET clears the IWM's switches; inserted disks stay put.
+    pub fn reset(&mut self) {
+        let disks = std::mem::take(&mut self.disks);
+        let heads = self.half_track;
+        *self = Iwm { disks, half_track: heads, ..Default::default() };
+    }
+
+    pub fn motor_on(&self) -> bool {
+        self.motor
+    }
+
+    pub fn advance(&mut self, ticks: u64) {
+        self.now += ticks;
+        if let Some(t) = self.motor_off_at {
+            if self.now >= t {
+                self.motor = false;
+                self.motor_off_at = None;
+            }
+        }
+    }
+
+    fn drive(&self) -> usize {
+        self.drive2 as usize
+    }
+
+    fn track_len(&self) -> Option<usize> {
+        let d = self.disks[self.drive()].as_ref()?;
+        let t = (self.half_track[self.drive()] / 2) as usize;
+        d.tracks.get(t).map(|t| t.len())
+    }
+
+    fn step(&mut self, phase: u8, on: bool) {
+        let bit = 1 << phase;
+        if on { self.phases |= bit } else { self.phases &= !bit }
+        if !on || !self.motor { return; }
+        let ht = &mut self.half_track[self.drive2 as usize];
+        let diff = (phase as i32 - *ht).rem_euclid(4);
+        if diff == 1 { *ht += 1 } else if diff == 3 { *ht -= 1 }
+        *ht = (*ht).clamp(0, 68);
+    }
+
+    fn read_nibble(&mut self, ticks: u64) -> u8 {
+        let Some(len) = self.track_len() else { return 0xFF };
+        let pos = ((ticks / TICKS_PER_NIBBLE) as usize) % len;
+        let d = self.disks[self.drive()].as_ref().unwrap();
+        let b = d.tracks[(self.half_track[self.drive()] / 2) as usize][pos];
+        if self.last_pos == Some(pos) {
+            return b & 0x7F;
+        }
+        self.last_pos = Some(pos);
+        b
+    }
+
+    fn write_nibble(&mut self, v: u8) {
+        let Some(len) = self.track_len() else { return };
+        let drive = self.drive();
+        let t = (self.half_track[drive] / 2) as usize;
+        let d = self.disks[drive].as_mut().unwrap();
+        if d.write_protect { return; }
+        d.tracks[t][self.write_pos % len] = v;
+        self.write_pos = (self.write_pos + 1) % len;
+    }
+
+    /// Access to $C0E0+n. `write` carries the value on a CPU write.
+    pub fn access(&mut self, a: u16, write: Option<u8>, ticks: u64) -> u8 {
+        let n = (a & 0xF) as u8;
+        let on = n & 1 == 1;
+        match n >> 1 {
+            0..=3 => self.step(n >> 1, on),
+            4 => {
+                if on {
+                    self.motor = true;
+                    self.motor_off_at = None;
+                } else if self.motor && self.mode & 0x04 == 0 {
+                    self.motor_off_at.get_or_insert(self.now + MOTOR_OFF_DELAY);
+                } else {
+                    self.motor = false;
+                }
+            }
+            5 => self.drive2 = on,
+            6 => self.q6 = on,
+            _ => {
+                if on && !self.q7 {
+                    self.write_pos = self.track_len().map_or(0, |l| ((ticks / TICKS_PER_NIBBLE) as usize) % l);
+                }
+                self.q7 = on;
+            }
+        }
+        if let Some(v) = write {
+            if self.q6 && self.q7 && on {
+                if self.motor { self.write_nibble(v) } else { self.mode = v & 0x1F }
+            }
+            return 0;
+        }
+        if on { return 0; } // only even addresses drive the data bus
+        match (self.q6, self.q7) {
+            (false, false) => if self.motor { self.read_nibble(ticks) } else { 0xFF },
+            (true, false) => {
+                let wp = self.disks[self.drive()].as_ref().is_none_or(|d| d.write_protect);
+                (wp as u8) << 7 | (self.motor as u8) << 5 | self.mode
+            }
+            (false, true) => 0xC0,
+            (true, true) => 0xFF,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Decoder written the way the boot PROM does it, to check the encoder.
+    fn decode_62(nibs: &[u8]) -> Option<Vec<u8>> {
+        let inv = |n: u8| GCR62.iter().position(|&g| g == n).map(|p| p as u8);
+        let mut a = 0u8;
+        let mut vals = Vec::new();
+        for &n in &nibs[..342] {
+            a ^= inv(n)?;
+            vals.push(a);
+        }
+        if inv(nibs[342])? != a { return None; }
+        let (aux, main) = vals.split_at(86);
+        Some((0..256).map(|i| {
+            let x = aux[i % 86] >> (2 * (i / 86));
+            main[i] << 2 | (x & 1) << 1 | (x >> 1) & 1
+        }).collect())
+    }
+
+    #[test]
+    fn gcr_table_is_the_valid_disk_byte_set() {
+        // Disk bytes: high bit set, two adjacent 1s, at most one 00 pair, not D5/AA.
+        let valid: Vec<u8> = (0x80..=0xFFu8)
+            .filter(|&b| {
+                let ones = (0..6).any(|i| (b >> i) & 3 == 3);
+                let zero_pairs = (0..7).filter(|i| (b >> i) & 3 == 0).count();
+                ones && zero_pairs <= 1 && b != 0xD5 && b != 0xAA
+            })
+            .collect();
+        assert_eq!(valid, GCR62.to_vec());
+    }
+
+    #[test]
+    fn six_and_two_roundtrip() {
+        let data: Vec<u8> = (0..256).map(|i| (i * 37 + 11) as u8).collect();
+        assert_eq!(decode_62(&encode_62(&data)).unwrap(), data);
+    }
+
+    #[test]
+    fn nibblized_track_has_sixteen_address_fields_in_order() {
+        let mut img = vec![0u8; 143360];
+        img[(3 * 16 + 7) * 256] = 0xA5; // DOS logical sector 7 of track 3 = physical 1
+        let d = Disk525::from_image(&img, Order::Dos).unwrap();
+        let t = &d.tracks[3];
+        let mut found = vec![];
+        for i in 0..t.len() - 14 {
+            if t[i..i + 3] == [0xD5, 0xAA, 0x96] {
+                let de = |j: usize| ((t[i + j] << 1) | 1) & t[i + j + 1];
+                assert_eq!(de(5), 3);
+                found.push(de(7));
+                if de(7) == 1 {
+                    let data = &t[i + 14 + 6 + 3..i + 14 + 6 + 3 + 343];
+                    assert_eq!(decode_62(data).unwrap()[0], 0xA5);
+                }
+            }
+        }
+        assert_eq!(found, (0..16).collect::<Vec<u8>>());
+    }
+
+    #[test]
+    fn stepping_phases_moves_the_head() {
+        let mut w = Iwm::default();
+        w.access(0xC0E9, None, 0);
+        for p in [1u16, 2, 3, 0] {
+            w.access(0xC0E0 + p * 2 + 1, None, 0);
+            w.access(0xC0E0 + p * 2, None, 0);
+        }
+        assert_eq!(w.half_track[0], 4, "two tracks in");
+        w.access(0xC0E7, None, 0); // phase 3: back one half track
+        assert_eq!(w.half_track[0], 3);
+    }
+
+    #[test]
+    fn data_register_yields_each_nibble_once_with_bit7() {
+        let img = vec![0u8; 143360];
+        let mut w = Iwm::default();
+        w.disks[0] = Some(Disk525::from_image(&img, Order::Dos).unwrap());
+        w.access(0xC0E9, None, 0);
+        w.access(0xC0EE, None, 0); // even address in read mode: consumes nibble 0
+        let a = w.access(0xC0EC, None, TICKS_PER_NIBBLE);
+        let b = w.access(0xC0EC, None, TICKS_PER_NIBBLE + 10);
+        assert_eq!(a, 0xFF);
+        assert_eq!(b, 0x7F, "same nibble again: not ready");
+        let c = w.access(0xC0EC, None, TICKS_PER_NIBBLE * 48);
+        assert_eq!(c, 0xD5);
+    }
+}
