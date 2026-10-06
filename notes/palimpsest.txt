@@ -1,0 +1,33 @@
+Palimpsest: this machine's homebrew ROM (no Applesoft, no ProDOS). It boots to a
+machine-language monitor with a "*" prompt. All numbers are hex.
+
+Monitor commands (type the line, then RETURN):
+- ADDR            show 8 bytes at ADDR (up to 6 hex digits: bank + address, e.g. 020000)
+- ADDR.END        dump a range
+- ADDR:B B B ...  deposit bytes starting at ADDR;  :B B ...  continues where the last deposit ended
+- ADDR G          call code at ADDR: in bank 0 it must return with RTS; in other banks (e.g. 020000 G) with RTL
+- ?  help    I  system info    K  clock    S  super hi-res demo    T  tone    P  boot slot 6 disk
+
+Calling convention: G starts your code in 6502 emulation mode (8-bit A/X/Y, stack in page 1).
+Switch to native mode yourself if you want it (CLC, XCE, REP/SEP), and switch back before RTS.
+
+ROM routines at their usual Apple II addresses (call with JSR from bank 0):
+- $FDED COUT   print the character in A (high bit set: $C1 is "A", $8D is RETURN)
+- $FD8E CROUT  print a RETURN
+- $FDDA PRBYTE print A as two hex digits
+- $FC58 HOME   clear the text screen
+- $FD0C RDKEY  wait for a key; returns it in A (high bit set)
+- $FD6A GETLN  read a line into $0200 (length in X), after printing the prompt char in $33
+- $FF69 MONITOR  re-enter the monitor
+
+Memory you may use:
+- Bank 0 $6000-$BFFF: free for code and data (JSR-able, sees the ROM routines).
+- Banks $02-$11: free RAM (64K each) for larger data; reach them with long addressing.
+- Text page 1 $0400-$07FF is the 40-column screen (row addresses are interleaved, as on any Apple II).
+- Hi-res page 1 $2000-$3FFF and super hi-res ($E1:2000-$E1:9FFF) are the graphics screens.
+Do not overwrite: zero page $20-$4B and $E0-$FD, $0200-$02FF (input line), $0300-$03FF
+(keyboard queue and vectors), and the stack page $0100-$01FF.
+
+There is no assembler: you write 65816 machine code as hex bytes. Check what you wrote by
+dumping it (ADDR.END) before running it with G. A crash usually lands in the monitor with
+"BRK AT ..."; if the machine hangs, nothing but the keyboard can reach it.
