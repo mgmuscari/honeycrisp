@@ -15,6 +15,9 @@ pub enum Request {
     /// The driver's verdict on proposal `seq` (see `Verdict`), plus the value
     /// read for a read action.
     Result { seq: u16, verdict: u8, value: u8 },
+    /// Prompt context the card hands the backend from its reasoning history
+    /// (digest + recent steps), to seed the next GENERATE/agent prompt.
+    History(Vec<u8>),
 }
 
 /// Something the card should tell the IIgs.
@@ -22,6 +25,9 @@ pub enum Request {
 pub enum Event {
     /// A response chunk; `last` ends the stream.
     Tokens { text: Vec<u8>, last: bool },
+    /// The model's reasoning for the action it is about to propose. The card
+    /// records it in the history; it is never acted on.
+    Reasoning(Vec<u8>),
     /// An agent action for the driver to vet and perform.
     Propose(crate::slot::pythia::Action),
     Error(Vec<u8>),
@@ -79,6 +85,7 @@ impl Backend for Echo {
             Request::Agent => self.out.push_back(Event::Tokens { text: Vec::new(), last: true }),
             Request::Cancel => self.out.retain(|e| !matches!(e, Event::Tokens { .. })),
             r @ Request::Result { .. } => self.results.push(r),
+            Request::History(_) => {}
         }
     }
 

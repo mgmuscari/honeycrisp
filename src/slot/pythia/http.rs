@@ -25,6 +25,7 @@ struct Job {
     model: String,
     max_tokens: u32,
     prompt: String,
+    context: String,
     agent: bool,
     cancel: Arc<AtomicBool>,
 }
@@ -44,6 +45,8 @@ pub struct Http {
     model: String,
     max_tokens: u32,
     prompt: Vec<u8>,
+    /// History context from the card, prepended to the next prompt.
+    context: Vec<u8>,
     /// Work for the network thread.
     jobs: Sender<Job>,
     /// Driver verdicts on proposals, for the agent loop.
@@ -84,6 +87,7 @@ impl Http {
             model: model.to_string(),
             max_tokens: MAX_TOKENS,
             prompt: Vec::new(),
+            context: Vec::new(),
             jobs,
             results,
             shared,
@@ -110,7 +114,8 @@ impl Http {
         self.cancel.store(true, Ordering::Relaxed);
         self.cancel = Arc::new(AtomicBool::new(false));
         let prompt = String::from_utf8_lossy(&std::mem::take(&mut self.prompt)).into_owned();
-        let _ = self.jobs.send(Job { model: self.model.clone(), max_tokens: self.max_tokens, prompt, agent, cancel: self.cancel.clone() });
+        let context = String::from_utf8_lossy(&std::mem::take(&mut self.context)).into_owned();
+        let _ = self.jobs.send(Job { model: self.model.clone(), max_tokens: self.max_tokens, prompt, context, agent, cancel: self.cancel.clone() });
     }
 }
 
@@ -122,6 +127,7 @@ impl Backend for Http {
             Request::Agent => self.start(true),
             Request::Cancel => self.cancel.store(true, Ordering::Relaxed),
             Request::Result { verdict, value, .. } => { let _ = self.results.send((verdict, value)); }
+            Request::History(c) => self.context = c,
         }
     }
 
@@ -181,8 +187,9 @@ fn latest(sh: &Shared) -> Option<Frame> {
 /// GENERATE: stream the answer back as TOKENS.
 fn chat(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>) -> Result<(), String> {
     want_fresh(sh, &job.cancel);
-    let body = request_body(&job.model, job.max_tokens, None, &job.prompt, latest(sh).as_ref());
-    stream(url, &body, &job.cancel, &mut |t| { let _ = tx.send(Event::Tokens { text: to_ascii(t), last: false }); })?;
+    let user = if job.context.is_empty() { job.prompt.clone() } else { format!("{}\n{}", job.context, job.prompt) };
+    let body = request_body(&job.model, job.max_tokens, None, &user, latest(sh).as_ref());
+    stream(url, &body, &job.cancel, &mut |c, _r| { let _ = tx.send(Event::Tokens { text: to_ascii(c), last: false }); })?;
     if !job.cancel.load(Ordering::Relaxed) {
         let _ = tx.send(Event::Tokens { text: Vec::new(), last: true });
     }
@@ -237,16 +244,20 @@ fn key_name(k: u8) -> String {
 fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiver<(u8, u8)>) -> Result<(), String> {
     let mut history: Vec<String> = Vec::new();
     for _ in 0..MAX_STEPS {
-        let user = format!("Goal: {}\nActions so far:\n{}", job.prompt,
+        let past = if job.context.is_empty() { String::new() } else { format!("Earlier:\n{}\n", job.context) };
+        let user = format!("{past}Goal: {}\nActions so far:\n{}", job.prompt,
             if history.is_empty() { "(none)".into() } else { history.join("\n") });
         want_fresh(sh, &job.cancel); // a fresh look, after the last action settled
         let body = request_body(&job.model, job.max_tokens, Some(AGENT_SYSTEM), &user, latest(sh).as_ref());
-        let mut content = String::new();
-        stream(url, &body, &job.cancel, &mut |t| content.push_str(t))?;
+        let (mut content, mut reasoning) = (String::new(), String::new());
+        stream(url, &body, &job.cancel, &mut |c, r| { content.push_str(c); reasoning.push_str(r); })?;
         if job.cancel.load(Ordering::Relaxed) { return Ok(()); }
         if content.trim().is_empty() {
             return Err(format!("empty answer: max_tokens {} spent on reasoning?", job.max_tokens));
         }
+        // Record the model's reasoning for this step (untrusted; history only).
+        let reason = if reasoning.trim().is_empty() { content.clone() } else { reasoning };
+        let _ = tx.send(Event::Reasoning(to_ascii(reason.trim())));
         match parse_step(&content)? {
             Step::Done(answer) => {
                 let _ = tx.send(Event::Tokens { text: to_ascii(&answer), last: true });
@@ -296,9 +307,11 @@ fn to_ascii(s: &str) -> Vec<u8> {
     s.chars().map(|c| if c.is_ascii() { c as u8 } else { b'?' }).collect()
 }
 
-/// POST `body`, calling `on_delta` with each streamed piece of `content`
-/// (a reasoning model's `reasoning_content` is ignored).
-fn stream(url: &str, body: &str, cancel: &AtomicBool, on_delta: &mut dyn FnMut(&str)) -> Result<(), String> {
+/// POST `body`, calling `on_delta(content, reasoning_content)` with each
+/// streamed delta. A plain chat model sends only `content`; a reasoning
+/// model also sends `reasoning_content`, which the agent loop records but
+/// never acts on.
+fn stream(url: &str, body: &str, cancel: &AtomicBool, on_delta: &mut dyn FnMut(&str, &str)) -> Result<(), String> {
     let rest = url.strip_prefix("http://").ok_or("only http:// URLs are supported")?;
     let (hostport, base) = rest.split_once('/').map_or((rest, ""), |(h, p)| (h, p));
     let host = hostport.split(':').next().unwrap_or(hostport);
@@ -336,9 +349,9 @@ fn stream(url: &str, body: &str, cancel: &AtomicBool, on_delta: &mut dyn FnMut(&
         let Some(data) = l.strip_prefix("data:").map(str::trim) else { continue };
         if data == "[DONE]" { break; }
         let v: serde_json::Value = serde_json::from_str(data).map_err(|e| format!("bad SSE JSON: {e}"))?;
-        if let Some(t) = v["choices"][0]["delta"]["content"].as_str() {
-            if !t.is_empty() { on_delta(t); }
-        }
+        let d = &v["choices"][0]["delta"];
+        let (c, r) = (d["content"].as_str().unwrap_or(""), d["reasoning_content"].as_str().unwrap_or(""));
+        if !c.is_empty() || !r.is_empty() { on_delta(c, r); }
     }
     Ok(())
 }

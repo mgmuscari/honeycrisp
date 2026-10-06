@@ -160,10 +160,18 @@ pub mod op {
     pub const AUDIT_READ: u8 = 0x05;
     /// Start an agent loop; the goal is the pending PROMPT text.
     pub const AGENT: u8 = 0x06;
+    /// Copy the reasoning history into a response frame.
+    pub const HISTORY_READ: u8 = 0x07;
+    /// Empty the reasoning history (clears a KILL quarantine too).
+    pub const CLEAR: u8 = 0x08;
+    /// Release a KILL quarantine: the history may feed prompts again. The
+    /// driver rings this only after a hardware-$C000 confirm.
+    pub const KEEP: u8 = 0x09;
     pub const TOKENS: u8 = 0x81;
     pub const PROPOSE: u8 = 0x82;
     pub const ERROR: u8 = 0x83;
     pub const AUDIT: u8 = 0x84;
+    pub const HISTORY: u8 = 0x85;
 }
 
 /// Mailbox frame header: flags byte is `version << 4 | flags`. A later
@@ -293,6 +301,111 @@ fn os_seed() -> u32 {
     std::collections::hash_map::RandomState::new().build_hasher().finish() as u32 | 1
 }
 
+/// The agent's reasoning scratch space: one record per step, model-written
+/// and therefore untrusted. It may seed the next prompt but never touches
+/// capabilities, policy or DMA. Card-owned: no bus cycle writes it; the bus
+/// can only copy it out (HISTORY_READ). Survives KILL and /RST; KILL
+/// quarantines it (kept for forensics, excluded from prompts until KEEP or
+/// CLEAR); emptied by CLEAR.
+#[derive(Default)]
+struct Step {
+    goal: Vec<u8>,
+    reasoning: Vec<u8>,
+    action: Vec<u8>,
+    verdict: u8,
+    value: u8,
+    frame_hash: u32,
+}
+
+impl Step {
+    /// One line for the prompt: "<action> -> <verdict>: <reasoning>".
+    fn render(&self) -> Vec<u8> {
+        let verb = match Verdict::from(self.verdict) {
+            Verdict::Executed => "executed", Verdict::Denied => "denied",
+            Verdict::Declined => "declined", Verdict::Other(_) => "failed",
+        };
+        let mut v = format!("- {:02X?} {verb}: ", self.action).into_bytes();
+        v.extend(&self.reasoning);
+        v
+    }
+
+    /// Fixed-size audit-style record for HISTORY_READ:
+    /// [action kind, verdict, value, frame_hash u32 LE, reasoning_len u16 LE, reasoning...].
+    fn encode(&self) -> Vec<u8> {
+        let kind = self.action.first().copied().unwrap_or(0);
+        let rlen = self.reasoning.len().min(64);
+        let mut v = vec![kind, self.verdict, self.value];
+        v.extend(self.frame_hash.to_le_bytes());
+        v.extend((rlen as u16).to_le_bytes());
+        v.extend(&self.reasoning[..rlen]);
+        v
+    }
+
+    fn bytes(&self) -> usize {
+        self.goal.len() + self.reasoning.len() + self.action.len() + 16
+    }
+}
+
+struct History {
+    budget: usize,
+    digest: Vec<u8>,
+    steps: VecDeque<Step>,
+    quarantined: bool,
+}
+
+impl History {
+    fn new(budget: usize) -> Self {
+        History { budget, digest: Vec::new(), steps: VecDeque::new(), quarantined: false }
+    }
+
+    fn used(&self) -> usize {
+        self.digest.len() + self.steps.iter().map(Step::bytes).sum::<usize>()
+    }
+
+    /// Append a step; fold the oldest into the running digest while over budget.
+    fn append(&mut self, step: Step) {
+        self.steps.push_back(step);
+        while self.used() > self.budget && !self.steps.is_empty() {
+            let old = self.steps.pop_front().unwrap();
+            self.digest.extend(old.render());
+            self.digest.push(b'\n');
+            // Keep the digest itself bounded.
+            if self.digest.len() > self.budget / 2 {
+                let cut = self.digest.len() - self.budget / 2;
+                self.digest.drain(..cut);
+            }
+        }
+    }
+
+    /// Prompt context: digest + the last `n` steps. Empty while quarantined.
+    fn prompt_context(&self, n: usize) -> Vec<u8> {
+        if self.quarantined { return Vec::new(); }
+        let mut v = self.digest.clone();
+        for step in self.steps.iter().skip(self.steps.len().saturating_sub(n)) {
+            v.extend(step.render());
+            v.push(b'\n');
+        }
+        v
+    }
+
+    /// Newest-first fixed records for HISTORY_READ, as many as fit.
+    fn records(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        for step in self.steps.iter().rev() {
+            let r = step.encode();
+            if out.len() + r.len() > MAX_PAYLOAD { break; }
+            out.extend(r);
+        }
+        out
+    }
+
+    fn clear(&mut self) {
+        self.digest.clear();
+        self.steps.clear();
+        self.quarantined = false;
+    }
+}
+
 /// CRC-16/CCITT-FALSE.
 pub fn crc16(data: &[u8]) -> u16 {
     let mut crc = 0xFFFFu16;
@@ -332,6 +445,18 @@ pub struct Pythia {
     /// Capability grants are still accepted (closed at the first proposal
     /// since /RST; only /RST reopens, not a soft reset).
     grants_open: bool,
+    /// The agent's reasoning history (survives KILL and /RST).
+    history: History,
+    /// Steps awaiting their RESULT, keyed by proposal seq.
+    pending: Vec<(u16, Step)>,
+    /// Reasoning the backend sent for the next proposal.
+    pending_reasoning: Vec<u8>,
+    /// The current goal (the last PROMPT text).
+    goal: Vec<u8>,
+    /// Hash of the most recently delivered display frame.
+    last_frame_hash: u32,
+    /// Recent steps carried verbatim in a prompt (older ones fold to digest).
+    history_n: usize,
     /// Driver memory: see `with_protected`.
     protected: Vec<(u16, u16)>,
     /// Driver-declared data buffers the agent may write without CAP_MEMORY.
@@ -412,6 +537,12 @@ impl Pythia {
             dma_switch: false,
             dma_armed: false,
             grants_open: true,
+            history: History::new(8 * 1024),
+            pending: Vec::new(),
+            pending_reasoning: Vec::new(),
+            goal: Vec::new(),
+            last_frame_hash: 0,
+            history_n: 4,
             protected: Vec::new(),
             writable: Vec::new(),
             caps: 0,
@@ -437,6 +568,13 @@ impl Pythia {
     /// these over at init, with the agent paused; not specified yet.)
     pub fn with_protected(mut self, ranges: &[(u16, u16)]) -> Self {
         self.protected.extend_from_slice(ranges);
+        self
+    }
+
+    /// Byte budget for the reasoning history ring before older steps fold
+    /// into a digest.
+    pub fn with_history_budget(mut self, bytes: usize) -> Self {
+        self.history = History::new(bytes);
         self
     }
 
@@ -600,8 +738,10 @@ impl Pythia {
         self.busy = false;
         self.outbox.clear();
         self.outstanding.clear();
+        self.pending.clear();
         self.caps = 0;
         self.dma_queue.clear();
+        self.history.quarantined = true; // kept for forensics, out of prompts
         self.backend.submit(Request::Cancel);
         self.audit.push(AuditEntry::Killed);
     }
@@ -618,9 +758,19 @@ impl Pythia {
         let payload = self.mailbox[HEADER..HEADER + len].to_vec();
         if crc16(&payload) != crc { return self.error(error::CRC); }
         match rang {
-            op::PROMPT => self.backend.submit(Request::Prompt(payload)),
-            op::GENERATE => { self.busy = true; self.backend.submit(Request::Generate) }
-            op::AGENT => { self.busy = true; self.backend.submit(Request::Agent) }
+            op::PROMPT => { self.goal = payload.clone(); self.backend.submit(Request::Prompt(payload)) }
+            op::GENERATE => {
+                self.busy = true;
+                let ctx = self.history.prompt_context(self.history_n);
+                self.backend.submit(Request::History(ctx));
+                self.backend.submit(Request::Generate);
+            }
+            op::AGENT => {
+                self.busy = true;
+                let ctx = self.history.prompt_context(self.history_n);
+                self.backend.submit(Request::History(ctx));
+                self.backend.submit(Request::Agent);
+            }
             op::CANCEL => { self.busy = false; self.backend.submit(Request::Cancel) }
             op::RESULT if payload.len() >= 4 => {
                 let seq = u16::from_le_bytes([payload[0], payload[1]]);
@@ -629,6 +779,12 @@ impl Pythia {
                 };
                 self.outstanding.remove(i);
                 let (verdict, value) = (payload[2], payload[3]);
+                if let Some(j) = self.pending.iter().position(|(s, _)| *s == seq) {
+                    let (_, mut step) = self.pending.remove(j);
+                    step.verdict = verdict;
+                    step.value = value;
+                    self.history.append(step);
+                }
                 self.audit.push(AuditEntry::Verdict { seq, verdict: verdict.into(), value });
                 self.backend.submit(Request::Result { seq, verdict, value });
             }
@@ -637,6 +793,16 @@ impl Pythia {
                 let payload = self.audit_records();
                 self.outbox.push_back(Frame { op: op::AUDIT, flags: LAST, payload, action: None });
             }
+            op::HISTORY_READ if !self.outstanding.is_empty() => self.error(error::AGENT_BUSY),
+            op::HISTORY_READ => {
+                // Copy the store into a frame; it is never mapped into $C800,
+                // so a later bus write to the page can't reach it.
+                let payload = self.history.records();
+                self.outbox.push_back(Frame { op: op::HISTORY, flags: LAST, payload, action: None });
+            }
+            op::CLEAR if !self.outstanding.is_empty() => self.error(error::AGENT_BUSY),
+            op::CLEAR => self.history.clear(),
+            op::KEEP => self.history.quarantined = false,
             _ => self.error(error::UNKNOWN_OP),
         }
     }
@@ -676,6 +842,7 @@ impl Pythia {
                     if last { self.busy = false; }
                     Frame { op: op::TOKENS, flags: if last { LAST } else { 0 }, payload: text, action: None }
                 }
+                Event::Reasoning(r) => { self.pending_reasoning = r; continue }
                 Event::Propose(a) => {
                     if !self.may_propose(&a) {
                         self.audit.push(AuditEntry::Refused { action: a });
@@ -706,6 +873,13 @@ impl Pythia {
         if let Some(action) = f.action {
             self.grants_open = false;
             self.outstanding.push(self.seq);
+            self.pending.push((self.seq, Step {
+                goal: self.goal.clone(),
+                reasoning: std::mem::take(&mut self.pending_reasoning),
+                action: action.encode(),
+                frame_hash: self.last_frame_hash,
+                ..Default::default()
+            }));
             self.audit.push(AuditEntry::Proposed { seq: self.seq, action });
         }
         self.cause |= match f.op {
@@ -783,7 +957,14 @@ impl SlotCard for Pythia {
     }
 
     fn video_frame(&mut self, px: &[u32], w: usize, h: usize) {
-        if !self.killed { self.backend.frame(px, w, h); }
+        if self.killed { return; }
+        // FNV-1a over the pixels: a cheap reference for the history record.
+        let mut hash = 0x811C_9DC5u32;
+        for p in px {
+            hash = (hash ^ (p ^ p >> 8 ^ p >> 16)).wrapping_mul(0x0100_0193);
+        }
+        self.last_frame_hash = hash;
+        self.backend.frame(px, w, h);
     }
 
     fn irq(&self) -> bool {
@@ -1057,6 +1238,96 @@ mod tests {
         for a in [0xC026u16, 0xC031, 0xC033, 0xC034, 0xC041, 0xC047, 0xC029, 0xC05A, 0xC000, 0xC010, 0xC08B] {
             assert!(!p.may_propose(&ss(a)), "${a:04X} must not be a SOFT_SWITCH");
         }
+    }
+
+    /// Drive one agent step from Rust: reasoning + proposal in, RESULT out.
+    /// Returns the proposal seq.
+    fn one_step(s: &mut System, reasoning: &[u8], action: Action, verdict: u8) {
+        s.write(0x00_C0C4, 0xFF);
+        s.slots[4].as_mut().unwrap().tick(0);
+        s.write(0x00_C0C4, cause::PROPOSAL);
+        let seq = s.read(0x00_C0C6);
+        request(s, op::RESULT, &[seq, 0, verdict, 0], crc16(&[seq, 0, verdict, 0]));
+        let _ = (reasoning, action);
+    }
+
+    /// A backend that records the history context the card hands it, so a
+    /// test can see what would seed the next prompt.
+    struct CtxSpy { out: std::collections::VecDeque<Event>, ctx: std::sync::Arc<std::sync::Mutex<Vec<u8>>> }
+    impl Backend for CtxSpy {
+        fn submit(&mut self, req: Request) {
+            if let Request::History(c) = req { *self.ctx.lock().unwrap() = c; }
+        }
+        fn poll(&mut self) -> Option<Event> { self.out.pop_front() }
+    }
+
+    fn history_card(events: Vec<Event>) -> (System, std::sync::Arc<std::sync::Mutex<Vec<u8>>>) {
+        let ctx = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let spy = CtxSpy { out: events.into(), ctx: ctx.clone() };
+        let mut s = System::new(vec![0xEE; 0x2_0000], 2);
+        s.reset();
+        s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(spy))));
+        s.write(0x00_C02D, 0x10);
+        (s, ctx)
+    }
+
+    /// The context the card would seed the next prompt with (empty while
+    /// quarantined): ring GENERATE and read what the backend received.
+    fn prompt_ctx(s: &mut System, ctx: &std::sync::Mutex<Vec<u8>>) -> Vec<u8> {
+        request(s, op::GENERATE, &[], 0xFFFF);
+        ctx.lock().unwrap().clone()
+    }
+
+    fn read_history(s: &mut System) -> Vec<u8> {
+        s.write(0x00_C0C4, 0xFF);
+        request(s, op::HISTORY_READ, &[], 0xFFFF);
+        s.slots[4].as_mut().unwrap().tick(0);
+        s.read(0x00_C400);
+        s.write(0x00_C0C3, 1);
+        assert_eq!(s.read(0x00_C802), op::HISTORY);
+        let len = s.read(0x00_C804) as u32 | (s.read(0x00_C805) as u32) << 8;
+        (0..len).map(|i| s.read(0x00_C800 + HEADER as u32 + i)).collect()
+    }
+
+    #[test]
+    fn history_records_a_step_and_history_read_copies_it_out() {
+        let (mut s, _ctx) = history_card(vec![
+            Event::Reasoning(b"text mode is on".to_vec()),
+            Event::Propose(Action::SoftSwitch { addr: 0xC051, write: None }),
+        ]);
+        one_step(&mut s, b"text mode is on", Action::SoftSwitch { addr: 0xC051, write: None }, 0);
+        let rec = read_history(&mut s);
+        // [kind=3 (SOFT_SWITCH), verdict=0, value=0, hash u32, rlen u16, reasoning]
+        assert_eq!((rec[0], rec[1]), (3, 0));
+        let rlen = u16::from_le_bytes([rec[7], rec[8]]) as usize;
+        assert_eq!(&rec[9..9 + rlen], b"text mode is on");
+        // A bus write into the page HISTORY_READ filled must not touch the store.
+        s.read(0x00_C400);
+        s.write(0x00_C0C3, 1);
+        for i in 0..64 { s.write(0x00_C800 + HEADER as u32 + i, 0xFF); }
+        s.read(0x00_CFFF);
+        s.write(0x00_C0C4, cause::RESPONSE);
+        let again = read_history(&mut s);
+        assert_eq!(again, rec, "the store is copied out, never mapped");
+    }
+
+    #[test]
+    fn kill_quarantines_history_then_keep_or_clear_releases_it() {
+        let (mut s, ctx) = history_card(vec![
+            Event::Reasoning(b"typed I".to_vec()),
+            Event::Propose(Action::SoftSwitch { addr: 0xC051, write: None }),
+        ]);
+        one_step(&mut s, b"typed I", Action::SoftSwitch { addr: 0xC051, write: None }, 0);
+        assert!(!prompt_ctx(&mut s, &ctx).is_empty(), "history feeds the prompt");
+        s.write(0x00_C0C9, KILL_KEY);
+        s.reset(); // /RST clears the kill but history persists, still quarantined
+        s.write(0x00_C02D, 0x10);
+        assert!(prompt_ctx(&mut s, &ctx).is_empty(), "KILL quarantines it across /RST");
+        assert!(!read_history(&mut s).is_empty(), "still readable for forensics");
+        // The driver rings KEEP after a hardware-$C000 confirm.
+        request(&mut s, op::KEEP, &[], crc16(&[]));
+        s.slots[4].as_mut().unwrap().tick(0);
+        assert!(!prompt_ctx(&mut s, &ctx).is_empty(), "KEEP releases it back into the prompt");
     }
 
     #[test]
