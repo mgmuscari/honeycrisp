@@ -330,7 +330,10 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiv
         if job.cancel.load(Ordering::Relaxed) { return Ok(()); }
         let reply = answer_text(&content, &reasoning).to_string();
         if reply.trim().is_empty() {
-            return Err(format!("empty answer: max_tokens {} spent on reasoning?", job.max_tokens));
+            // The whole budget went to thinking. Ask again, not give up.
+            eprintln!("[pythia] no answer within max_tokens {}; asking again", job.max_tokens);
+            history.push(format!("- (your last turn ran out of tokens while thinking without answering; decide sooner: think briefly, then give one action)"));
+            continue;
         }
         // Record the model's reasoning for this step (untrusted; history only):
         // its free-form thinking if any, else the schema's `thought` field.

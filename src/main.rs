@@ -328,7 +328,7 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
         let url = std::env::var("PYTHIA_URL").unwrap_or_else(|_| "http://localhost:1234/v1".into());
         let url = url.trim_end_matches("/chat/completions").to_string();
         let model = std::env::var("PYTHIA_MODEL").unwrap_or_else(|_| "qwen3.6-35b-a3b-ud-mlx".into());
-        let max_tokens = std::env::var("PYTHIA_MAX_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(16000);
+        let max_tokens = std::env::var("PYTHIA_MAX_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(4000);
         let backend = iigs::slot::pythia::http::Http::new(&url, &model).with_vision().with_max_tokens(max_tokens).with_max_steps(args.agent_steps);
         m.sys.insert_card(4, Box::new(iigs::slot::pythia::Pythia::with_backend(4, Box::new(backend))));
         eprintln!("[pythia] CAP_INPUT granted (code-equivalent: the agent can type anything); model {model} at {url}");

@@ -1268,6 +1268,26 @@ fn a_stuck_key_rewinds_the_step_and_asks_again() {
         "the stuck step left no trace in the history: {:.800}", bodies[2]);
 }
 
+/// A step that spends its whole budget thinking (empty answer) is retried
+/// with a note, not the end of the run.
+#[test]
+fn an_empty_answer_is_retried_with_a_note() {
+    let _serial = serial();
+    use iigs::slot::pythia::op;
+    use std::time::Duration;
+    let (url, got) = scripted_server(vec![
+        "".into(),
+        r#"{"action":"done","answer":"OK"}"#.into(),
+    ]);
+    let mut m = palimpsest_agent(&url, "vlm");
+    ask(&mut m.sys, op::PROMPT, b"show system information");
+    ask(&mut m.sys, op::AGENT, b"");
+    let (answer, _) = run_agent(&mut m, Duration::from_secs(30));
+    assert_eq!(answer, "OK");
+    let second = got.try_iter().nth(1).expect("asked again")["messages"].to_string();
+    assert!(second.contains("decide sooner"), "{second:.600}");
+}
+
 /// Criterion 11 against the model host: goal "show system information" on the
 /// Palimpsest monitor; the agent types I + Return; the screen shows RAM:.
 /// PYTHIA_MAX_TOKENS raises the per-step budget (default 2000 came back
