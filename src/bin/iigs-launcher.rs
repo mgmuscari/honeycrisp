@@ -21,6 +21,89 @@ enum Changes {
     Original,
 }
 
+/// How the agent's keys reach the machine.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
+enum AgentInput {
+    /// Boot ROM 01 to Applesoft; keys go through the driver's input queue,
+    /// and the agent sees the BASIC program and run state.
+    Applesoft,
+    /// Boot as configured; keys go to the ADB keyboard (any program).
+    Keyboard,
+}
+
+/// The Pythia agent for a machine. The API key itself is never stored:
+/// `key_var` names a line in ~/.tokens, read at launch.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+struct AgentSettings {
+    goal: String,
+    input: AgentInput,
+    dma: bool,
+    notes: Option<String>,
+    endpoint: String,
+    model: String,
+    key_var: String,
+    reasoning: String,
+    max_tokens: u32,
+    steps: usize,
+}
+
+impl AgentSettings {
+    fn new(goal: String) -> Self {
+        AgentSettings {
+            goal, input: AgentInput::Applesoft, dma: false, notes: None,
+            endpoint: LMSTUDIO.0.into(), model: LMSTUDIO.1.into(), key_var: String::new(),
+            reasoning: String::new(), max_tokens: 4000, steps: 40,
+        }
+    }
+}
+
+/// Endpoint presets: (URL, model, key variable in ~/.tokens).
+const LMSTUDIO: (&str, &str, &str) = ("http://localhost:1234/v1", "qwen3.6-35b-a3b-ud-mlx", "");
+const OPENROUTER: (&str, &str, &str) = ("https://openrouter.ai/api/v1", "deepseek/deepseek-v4.1-flash", "OPENROUTER_TOKEN");
+
+/// `VAR=value` (optionally `export`, optionally quoted) from a tokens file.
+fn token_from(file: &str, var: &str) -> Option<String> {
+    file.lines().find_map(|l| {
+        let l = l.trim().strip_prefix("export ").unwrap_or(l.trim());
+        let (k, v) = l.split_once('=')?;
+        (k.trim() == var).then(|| v.trim().trim_matches(|c| c == '"' || c == '\'').to_string())
+    })
+}
+
+/// The emulator flags and environment for an agent. The key goes only in
+/// the environment (never on the command line, which `ps` shows).
+fn agent_launch(a: &AgentSettings, tokens: &str) -> Result<(Vec<String>, Vec<(String, String)>), String> {
+    let mut args = vec!["--agent".to_string(), a.goal.clone(), "--agent-steps".into(), a.steps.to_string()];
+    if a.input == AgentInput::Keyboard { args.push("--agent-keyboard".into()); }
+    if a.dma { args.push("--agent-dma".into()); }
+    if let Some(n) = &a.notes { args.push("--agent-notes".into()); args.push(n.clone()); }
+    let mut env = vec![
+        ("PYTHIA_URL".to_string(), a.endpoint.clone()),
+        ("PYTHIA_MODEL".to_string(), a.model.clone()),
+        ("PYTHIA_MAX_TOKENS".to_string(), a.max_tokens.to_string()),
+    ];
+    if !a.reasoning.is_empty() { env.push(("PYTHIA_REASONING".into(), a.reasoning.clone())); }
+    if !a.key_var.is_empty() {
+        let key = token_from(tokens, &a.key_var).ok_or_else(|| format!("{} is not in ~/.tokens", a.key_var))?;
+        env.push(("PYTHIA_API_KEY".into(), key));
+    }
+    Ok((args, env))
+}
+
+fn tokens_file() -> String {
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    std::fs::read_to_string(home.join(".tokens")).unwrap_or_default()
+}
+
+/// Settings saved before the agent section existed: a bare goal.
+fn migrate(saved: &mut Saved) {
+    for c in &mut saved.configs {
+        if let Some(goal) = c.agent_goal.take() {
+            c.agent.get_or_insert_with(|| AgentSettings::new(goal));
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 struct Config {
     name: String,
@@ -30,9 +113,12 @@ struct Config {
     ram_kb: usize,
     joystick: bool,
     changes: Changes,
-    /// Some = agent mode: boot ROM 01 to Applesoft and pursue this goal.
-    #[serde(default)]
+    /// Older settings: the goal alone (see `migrate`).
+    #[serde(default, skip_serializing)]
     agent_goal: Option<String>,
+    /// Some = the Pythia agent runs on this machine.
+    #[serde(default)]
+    agent: Option<AgentSettings>,
 }
 
 impl Config {
@@ -45,6 +131,7 @@ impl Config {
             joystick: false,
             changes: Changes::PrivateCopy,
             agent_goal: None,
+            agent: None,
         }
     }
 }
@@ -131,8 +218,10 @@ fn launch(cfg: &Config) -> Result<Child, String> {
     if cfg.joystick {
         cmd.arg("--joystick");
     }
-    if let Some(goal) = &cfg.agent_goal {
-        cmd.arg("--agent").arg(goal);
+    if let Some(a) = &cfg.agent {
+        let (args, env) = agent_launch(a, &tokens_file())?;
+        cmd.args(args);
+        cmd.envs(env);
     }
     cmd.arg("--ram").arg(cfg.ram_kb.to_string());
     cmd.spawn().map_err(|e| format!("could not start {}: {e}", emulator_path().display()))
@@ -156,6 +245,8 @@ impl App {
             .ok()
             .and_then(|d| serde_json::from_slice(&d).ok())
             .unwrap_or_default();
+        let mut saved = saved;
+        migrate(&mut saved);
         let mut app = App { saved, running: vec![], status: String::new(), renaming: None };
         if app.saved.configs.is_empty() {
             app.saved.configs.push(Config::new("Palimpsest (built-in ROM)"));
@@ -354,14 +445,83 @@ impl App {
 
             ui.label("Agent");
             ui.vertical(|ui| {
-                let mut on = cfg.agent_goal.is_some();
-                if ui.checkbox(&mut on, "Pythia agent drives Applesoft (ROM 01)").changed() {
-                    cfg.agent_goal = on.then(|| cfg.agent_goal.take().unwrap_or_default());
+                let mut on = cfg.agent.is_some();
+                if ui.checkbox(&mut on, "Pythia agent").on_hover_text("An AI card in slot 4 operates this machine toward a goal.").changed() {
+                    cfg.agent = on.then(|| cfg.agent.take().unwrap_or_else(|| AgentSettings::new(String::new())));
                     changed = true;
                 }
-                if let Some(goal) = &mut cfg.agent_goal {
-                    if ui.text_edit_singleline(goal).changed() { changed = true; }
+                let Some(a) = &mut cfg.agent else { return };
+                ui.label("Goal");
+                if ui.add(egui::TextEdit::multiline(&mut a.goal).desired_rows(3).desired_width(420.0)).changed() { changed = true; }
+                ui.horizontal(|ui| {
+                    ui.label("Types into");
+                    if ui.radio_value(&mut a.input, AgentInput::Applesoft, "Applesoft (ROM 01)")
+                        .on_hover_text("Boots ROM 01 to Applesoft; the agent sees the BASIC program and run state.").changed() { changed = true; }
+                    if ui.radio_value(&mut a.input, AgentInput::Keyboard, "Keyboard (any program)")
+                        .on_hover_text("Boots as configured; the agent types on the real keyboard, so it can answer any prompt.").changed() { changed = true; }
+                });
+                if a.input == AgentInput::Applesoft && cfg.rom.is_none() {
+                    ui.colored_label(egui::Color32::from_rgb(220, 120, 60), "Applesoft needs a ROM 01 file chosen above.");
                 }
+                if ui.checkbox(&mut a.dma, "DMA: may read and write memory (never $C000-$CFFF)").changed() { changed = true; }
+                ui.horizontal(|ui| {
+                    ui.label("Notes");
+                    if ui.button("Choose...").on_hover_text("Knowledge for the program being operated (see notes/ in the repo).").clicked() {
+                        if let Some(p) = rfd::FileDialog::new().set_title("Notes for the agent").add_filter("Text", &["txt", "md"]).pick_file() {
+                            a.notes = Some(p.to_string_lossy().into_owned());
+                            changed = true;
+                        }
+                    }
+                    match a.notes.clone() {
+                        Some(n) => {
+                            ui.label(file_name(&n)).on_hover_text(&n);
+                            if ui.small_button("Clear").clicked() { a.notes = None; changed = true; }
+                        }
+                        None => { ui.weak("none"); }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Model server");
+                    for (label, (url, model, key)) in [("LM Studio (local)", LMSTUDIO), ("OpenRouter", OPENROUTER)] {
+                        if ui.small_button(label).clicked() {
+                            a.endpoint = url.into(); a.model = model.into(); a.key_var = key.into();
+                            changed = true;
+                        }
+                    }
+                });
+                egui::Grid::new("agent").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
+                    ui.label("Endpoint");
+                    if ui.add(egui::TextEdit::singleline(&mut a.endpoint).desired_width(300.0)).changed() { changed = true; }
+                    ui.end_row();
+                    ui.label("Model");
+                    if ui.add(egui::TextEdit::singleline(&mut a.model).desired_width(300.0)).changed() { changed = true; }
+                    ui.end_row();
+                    ui.label("API key");
+                    ui.horizontal(|ui| {
+                        if ui.add(egui::TextEdit::singleline(&mut a.key_var).desired_width(160.0).hint_text("none"))
+                            .on_hover_text("The NAME of a variable in ~/.tokens; the key itself is read at launch and never saved here.").changed() { changed = true; }
+                        if !a.key_var.is_empty() {
+                            if token_from(&tokens_file(), &a.key_var).is_some() { ui.weak("found in ~/.tokens"); }
+                            else { ui.colored_label(egui::Color32::from_rgb(220, 120, 60), "not in ~/.tokens"); }
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Reasoning");
+                    egui::ComboBox::from_id_salt("reasoning")
+                        .selected_text(if a.reasoning.is_empty() { "model default" } else { a.reasoning.as_str() })
+                        .show_ui(ui, |ui| {
+                            for (v, l) in [("", "model default"), ("low", "low"), ("medium", "medium"), ("high", "high")] {
+                                if ui.selectable_label(a.reasoning == v, l).clicked() { a.reasoning = v.into(); changed = true; }
+                            }
+                        });
+                    ui.end_row();
+                    ui.label("Max tokens / step");
+                    if ui.add(egui::DragValue::new(&mut a.max_tokens).range(500..=128000).speed(500)).changed() { changed = true; }
+                    ui.end_row();
+                    ui.label("Step limit");
+                    if ui.add(egui::DragValue::new(&mut a.steps).range(1..=5000).speed(10)).changed() { changed = true; }
+                    ui.end_row();
+                });
             });
             ui.end_row();
         });
@@ -434,7 +594,7 @@ impl eframe::App for App {
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([760.0, 470.0]).with_title("Apple IIgs Launcher"),
+        viewport: egui::ViewportBuilder::default().with_inner_size([820.0, 720.0]).with_title("Apple IIgs Launcher"),
         ..Default::default()
     };
     eframe::run_native("Apple IIgs Launcher", options, Box::new(|_cc| Ok(Box::new(App::load()))))
@@ -454,6 +614,51 @@ mod tests {
         let back: Saved = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(back.configs[0].disks[1].as_deref(), Some("/x/b.po"));
         assert_eq!(back.configs[0].changes, Changes::Original);
+    }
+
+    #[test]
+    fn tokens_are_read_from_key_value_lines() {
+        let f = "# keys\nexport OPENROUTER_TOKEN=\"sk-or-1\"\nOTHER=x\n";
+        assert_eq!(token_from(f, "OPENROUTER_TOKEN").as_deref(), Some("sk-or-1"));
+        assert_eq!(token_from(f, "OTHER").as_deref(), Some("x"));
+        assert_eq!(token_from(f, "MISSING"), None);
+    }
+
+    #[test]
+    fn agent_settings_become_flags_and_environment_with_the_key_only_in_the_environment() {
+        let a = AgentSettings {
+            goal: "write an OS".into(), input: AgentInput::Keyboard, dma: true,
+            notes: Some("/n/palimpsest.txt".into()), endpoint: "https://openrouter.ai/api/v1".into(),
+            model: "deepseek/deepseek-v4.1-flash".into(), key_var: "OPENROUTER_TOKEN".into(),
+            reasoning: "medium".into(), max_tokens: 32000, steps: 400,
+        };
+        let (args, env) = agent_launch(&a, "OPENROUTER_TOKEN=sk-or-secret\n").unwrap();
+        assert_eq!(args, ["--agent", "write an OS", "--agent-steps", "400", "--agent-keyboard", "--agent-dma", "--agent-notes", "/n/palimpsest.txt"]);
+        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("PYTHIA_URL"), Some("https://openrouter.ai/api/v1"));
+        assert_eq!(get("PYTHIA_MODEL"), Some("deepseek/deepseek-v4.1-flash"));
+        assert_eq!(get("PYTHIA_REASONING"), Some("medium"));
+        assert_eq!(get("PYTHIA_MAX_TOKENS"), Some("32000"));
+        assert_eq!(get("PYTHIA_API_KEY"), Some("sk-or-secret"));
+        assert!(!args.iter().any(|a| a.contains("secret")), "the key is never an argument");
+        // A named key that isn't in ~/.tokens is an error, not a silent no-key run.
+        assert!(agent_launch(&a, "").is_err());
+        // Applesoft, no DMA, local: no key, no reasoning.
+        let local = AgentSettings { input: AgentInput::Applesoft, dma: false, notes: None, key_var: String::new(), reasoning: String::new(), ..a };
+        let (args, env) = agent_launch(&local, "").unwrap();
+        assert!(!args.contains(&"--agent-keyboard".to_string()) && !args.contains(&"--agent-dma".to_string()));
+        assert!(!env.iter().any(|(n, _)| n == "PYTHIA_API_KEY" || n == "PYTHIA_REASONING"));
+    }
+
+    #[test]
+    fn an_old_goal_only_config_becomes_agent_settings() {
+        let old = r#"{"configs":[{"name":"a","rom":null,"disks":[null,null],"ram_kb":1152,"joystick":false,"changes":"Discard","agent_goal":"PRINT 4"}],"selected":0}"#;
+        let mut saved: Saved = serde_json::from_str(old).unwrap();
+        migrate(&mut saved);
+        let a = saved.configs[0].agent.as_ref().unwrap();
+        assert_eq!(a.goal, "PRINT 4");
+        assert_eq!(a.input, AgentInput::Applesoft);
+        assert!(saved.configs[0].agent_goal.is_none());
     }
 
     #[test]
