@@ -1,3 +1,274 @@
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use iigs::machine::Machine;
+use iigs::video::{FB_H, FB_W};
+use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Scale, Window, WindowOptions};
+
+const USAGE: &str = "usage: iigs [--rom FILE] [--disk FILE] [--disk2 FILE] [--ram KB]
+            [--frames N] [--type TEXT] [--screenshot OUT.png]
+
+  --rom FILE        128 KB or 256 KB IIgs ROM dump (default: built-in homebrew ROM)
+  --disk FILE       140 KB 5.25\" image (.dsk/.do DOS order, .po ProDOS order)
+  --ram KB          fast RAM incl. the 128 KB on board (default 1152 = 1 MB card)
+  --frames N        run headless for N frames, then exit
+  --type TEXT       keystrokes to inject (headless or windowed); \\n = Return
+  --screenshot OUT  write the final frame as PNG (headless)
+
+Keys: F12 = Reset (Ctrl-Cmd-Reset), Cmd = Open-Apple, Option = Option.";
+
+struct Args {
+    rom: Option<String>,
+    disks: [Option<String>; 2],
+    ram_kb: usize,
+    frames: Option<u64>,
+    typed: String,
+    screenshot: Option<String>,
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut a = Args { rom: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), screenshot: None };
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        let mut val = || it.next().ok_or(format!("{arg} needs a value"));
+        match arg.as_str() {
+            "--rom" => a.rom = Some(val()?),
+            "--disk" => a.disks[0] = Some(val()?),
+            "--disk2" => a.disks[1] = Some(val()?),
+            "--ram" => a.ram_kb = val()?.parse().map_err(|e| format!("--ram: {e}"))?,
+            "--frames" => a.frames = Some(val()?.parse().map_err(|e| format!("--frames: {e}"))?),
+            "--type" => a.typed = val()?.replace("\\n", "\r"),
+            "--screenshot" => a.screenshot = Some(val()?),
+            "-h" | "--help" => return Err(USAGE.into()),
+            _ => return Err(format!("unknown argument {arg}\n{USAGE}")),
+        }
+    }
+    Ok(a)
+}
+
+fn build_machine(args: &Args) -> Result<Machine, String> {
+    let rom = match &args.rom {
+        Some(p) => std::fs::read(p).map_err(|e| format!("{p}: {e}"))?,
+        None => iigs::rom::image().map_err(|e| format!("built-in ROM: {e}"))?,
+    };
+    if rom.len() != 0x2_0000 && rom.len() != 0x4_0000 {
+        return Err(format!("ROM must be 128 KB or 256 KB, got {} bytes", rom.len()));
+    }
+    let mut m = Machine::new(rom, (args.ram_kb / 64).max(2));
+    for (i, d) in args.disks.iter().enumerate() {
+        if let Some(p) = d {
+            let img = std::fs::read(p).map_err(|e| format!("{p}: {e}"))?;
+            m.insert_disk(i, &img, p)?;
+        }
+    }
+    Ok(m)
+}
+
+/// Feeds one injected keystroke every few frames so the guest sees each one.
+struct Typist {
+    queue: VecDeque<u8>,
+    wait: u32,
+}
+
+impl Typist {
+    fn tick(&mut self, m: &mut Machine) {
+        if self.wait > 0 {
+            self.wait -= 1;
+            return;
+        }
+        if m.sys.adb.kbd & 0x80 != 0 { return; }
+        if let Some(c) = self.queue.pop_front() {
+            m.sys.adb.key_down(c);
+            m.sys.adb.key_up();
+            self.wait = 2;
+        }
+    }
+}
+
+fn write_png(path: &str, fb: &[u32]) -> Result<(), String> {
+    let f = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(f), FB_W as u32, (FB_H * 2) as u32);
+    enc.set_color(png::ColorType::Rgb);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut w = enc.write_header().map_err(|e| e.to_string())?;
+    let mut data = Vec::with_capacity(FB_W * FB_H * 6);
+    for row in fb.chunks(FB_W) {
+        for _ in 0..2 {
+            for &p in row {
+                data.extend([(p >> 16) as u8, (p >> 8) as u8, p as u8]);
+            }
+        }
+    }
+    w.write_image_data(&data).map_err(|e| e.to_string())
+}
+
+fn ascii_for(key: Key, shift: bool, ctrl: bool) -> Option<u8> {
+    let letter = |c: u8| Some(if ctrl { c & 0x1F } else if shift { c } else { c.to_ascii_lowercase() });
+    Some(match key {
+        Key::Enter | Key::NumPadEnter => 0x0D,
+        Key::Escape => 0x1B,
+        Key::Backspace | Key::Delete => 0x7F,
+        Key::Tab => 0x09,
+        Key::Left => 0x08,
+        Key::Right => 0x15,
+        Key::Up => 0x0B,
+        Key::Down => 0x0A,
+        Key::A => return letter(b'A'), Key::B => return letter(b'B'), Key::C => return letter(b'C'),
+        Key::D => return letter(b'D'), Key::E => return letter(b'E'), Key::F => return letter(b'F'),
+        Key::G => return letter(b'G'), Key::H => return letter(b'H'), Key::I => return letter(b'I'),
+        Key::J => return letter(b'J'), Key::K => return letter(b'K'), Key::L => return letter(b'L'),
+        Key::M => return letter(b'M'), Key::N => return letter(b'N'), Key::O => return letter(b'O'),
+        Key::P => return letter(b'P'), Key::Q => return letter(b'Q'), Key::R => return letter(b'R'),
+        Key::S => return letter(b'S'), Key::T => return letter(b'T'), Key::U => return letter(b'U'),
+        Key::V => return letter(b'V'), Key::W => return letter(b'W'), Key::X => return letter(b'X'),
+        Key::Y => return letter(b'Y'), Key::Z => return letter(b'Z'),
+        _ => return None,
+    })
+}
+
+fn shifted_symbol(key: Key, shift: bool) -> Option<u8> {
+    let (plain, sh) = match key {
+        Key::Key0 => (b'0', b')'), Key::Key1 => (b'1', b'!'), Key::Key2 => (b'2', b'@'),
+        Key::Key3 => (b'3', b'#'), Key::Key4 => (b'4', b'$'), Key::Key5 => (b'5', b'%'),
+        Key::Key6 => (b'6', b'^'), Key::Key7 => (b'7', b'&'), Key::Key8 => (b'8', b'*'),
+        Key::Key9 => (b'9', b'('), Key::Space => (b' ', b' '), Key::Minus => (b'-', b'_'),
+        Key::Equal => (b'=', b'+'), Key::LeftBracket => (b'[', b'{'), Key::RightBracket => (b']', b'}'),
+        Key::Backslash => (b'\\', b'|'), Key::Semicolon => (b';', b':'), Key::Apostrophe => (b'\'', b'"'),
+        Key::Comma => (b',', b'<'), Key::Period => (b'.', b'>'), Key::Slash => (b'/', b'?'),
+        Key::Backquote => (b'`', b'~'),
+        _ => return None,
+    };
+    Some(if shift { sh } else { plain })
+}
+
+fn start_audio(queue: Arc<Mutex<VecDeque<f32>>>) -> Option<cpal::Stream> {
+    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    let dev = cpal::default_host().default_output_device()?;
+    let cfg = cpal::StreamConfig {
+        channels: 2,
+        sample_rate: iigs::sound::OUT_RATE,
+        buffer_size: cpal::BufferSize::Default,
+    };
+    let stream = dev
+        .build_output_stream(
+            cfg,
+            move |out: &mut [f32], _| {
+                let mut q = queue.lock().unwrap();
+                for frame in out.chunks_mut(2) {
+                    let s = q.pop_front().unwrap_or(0.0);
+                    frame.fill(s);
+                }
+            },
+            |e| eprintln!("audio: {e}"),
+            None,
+        )
+        .ok()?;
+    stream.play().ok()?;
+    Some(stream)
+}
+
+fn run_headless(m: &mut Machine, args: &Args, frames: u64) -> Result<(), String> {
+    let mut typist = Typist { queue: args.typed.bytes().collect(), wait: 30 };
+    let t0 = Instant::now();
+    for _ in 0..frames {
+        typist.tick(m);
+        m.run_frame();
+        m.sys.sound.samples.clear();
+    }
+    let secs = t0.elapsed().as_secs_f64();
+    eprintln!(
+        "{frames} frames in {secs:.2}s ({:.0}x real time), PC={:02X}:{:04X}{}",
+        frames as f64 / 60.0 / secs,
+        m.cpu.pbr,
+        m.cpu.pc,
+        if m.cpu.stopped { " (STP)" } else { "" }
+    );
+    let serial: Vec<u8> = m.sys.scc.a.tx.iter().chain(&m.sys.scc.b.tx).copied().collect();
+    if !serial.is_empty() {
+        eprintln!("serial out: {}", String::from_utf8_lossy(&serial));
+    }
+    if let Some(p) = &args.screenshot {
+        write_png(p, &m.sys.fb)?;
+        eprintln!("wrote {p}");
+    }
+    Ok(())
+}
+
+fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
+    let mut window = Window::new(
+        "Apple IIgs",
+        FB_W,
+        FB_H * 2,
+        WindowOptions { scale: Scale::X1, resize: true, ..WindowOptions::default() },
+    )
+    .map_err(|e| e.to_string())?;
+    window.set_target_fps(60);
+    let audio_q = Arc::new(Mutex::new(VecDeque::new()));
+    let _stream = start_audio(audio_q.clone());
+    let mut typist = Typist { queue: args.typed.bytes().collect(), wait: 30 };
+    let mut screen = vec![0u32; FB_W * FB_H * 2];
+    let mut last_mouse: Option<(f32, f32)> = None;
+    while window.is_open() {
+        let shift = window.is_key_down(Key::LeftShift) || window.is_key_down(Key::RightShift);
+        let ctrl = window.is_key_down(Key::LeftCtrl) || window.is_key_down(Key::RightCtrl);
+        let cmd = window.is_key_down(Key::LeftSuper) || window.is_key_down(Key::RightSuper);
+        let opt = window.is_key_down(Key::LeftAlt) || window.is_key_down(Key::RightAlt);
+        let caps = window.is_key_down(Key::CapsLock);
+        use iigs::adb::modkey::*;
+        m.sys.adb.modifiers = (shift as u8) * SHIFT | (ctrl as u8) * CONTROL | (caps as u8) * CAPS
+            | (cmd as u8) * COMMAND | (opt as u8) * OPTION;
+        for k in window.get_keys_pressed(KeyRepeat::Yes) {
+            if k == Key::F12 {
+                m.reset();
+                continue;
+            }
+            let c = ascii_for(k, shift || caps, ctrl).or_else(|| shifted_symbol(k, shift));
+            if let Some(c) = c {
+                m.sys.adb.key_down(c);
+                m.sys.adb.key_up();
+            }
+        }
+        m.sys.adb.keys_down = window.get_keys().iter().filter(|k| ascii_for(**k, false, false).is_some()
+            || shifted_symbol(**k, false).is_some()).count() as u32;
+        if let Some((x, y)) = window.get_mouse_pos(MouseMode::Discard) {
+            if let Some((lx, ly)) = last_mouse {
+                let (dx, dy) = ((x - lx) as i32, (y - ly) as i32 / 2);
+                let button = window.get_mouse_down(MouseButton::Left);
+                if dx != 0 || dy != 0 || button != m.sys.buttons[0] {
+                    m.sys.adb.mouse_move(dx, dy, button);
+                }
+                m.sys.buttons[0] = button;
+            }
+            last_mouse = Some((x, y));
+        }
+        typist.tick(m);
+        m.run_frame();
+        {
+            let mut q = audio_q.lock().unwrap();
+            q.extend(m.sys.sound.samples.drain(..));
+            let cap = iigs::sound::OUT_RATE as usize / 10;
+            while q.len() > cap { q.pop_front(); }
+        }
+        for (y, row) in m.sys.fb.chunks(FB_W).enumerate() {
+            screen[(2 * y) * FB_W..(2 * y + 1) * FB_W].copy_from_slice(row);
+            screen[(2 * y + 1) * FB_W..(2 * y + 2) * FB_W].copy_from_slice(row);
+        }
+        window.update_with_buffer(&screen, FB_W, FB_H * 2).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 fn main() {
-    println!("iigs: not yet wired");
+    let result = parse_args().and_then(|args| {
+        let mut m = build_machine(&args)?;
+        match args.frames {
+            Some(n) => run_headless(&mut m, &args, n),
+            None => run_window(&mut m, &args),
+        }
+    });
+    if let Err(e) = result {
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
 }
