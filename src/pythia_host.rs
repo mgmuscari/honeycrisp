@@ -147,6 +147,40 @@ pub fn program_listing(m: &mut Machine) -> Option<String> {
     Some(list(&mem, start))
 }
 
+/// Agent keys go to the ADB keyboard from now on (for disk software that
+/// reads the real keyboard). Code-equivalent like any input, and wider: the
+/// keys reach every prompt, including confirmations.
+pub fn use_hardware_keyboard(m: &mut Machine) {
+    m.agent_keys = Some(Default::default());
+}
+
+/// Hardware-keyboard mode: type the next agent key once the guest has
+/// taken the last one (strobe clear), two frames apart. Call once a frame.
+pub fn feed_keyboard(m: &mut Machine) {
+    let Some(q) = m.agent_keys.as_mut() else { return };
+    if m.agent_key_wait > 0 {
+        m.agent_key_wait -= 1;
+        if m.agent_key_wait == 0 { m.sys.adb.modifiers = 0; } // release Control
+        return;
+    }
+    if m.sys.adb.kbd & 0x80 != 0 { return; }
+    let Some(c) = q.pop_front() else { return };
+    if (1..0x1B).contains(&c) && !matches!(c, 0x0D | 0x09 | 0x08 | 0x15) {
+        m.sys.adb.modifiers |= crate::adb::modkey::CONTROL;
+    }
+    m.sys.adb.key_down(c);
+    m.sys.adb.key_up();
+    m.agent_key_wait = 2;
+}
+
+/// True when the agent's input path (KSW queue or keyboard feed) is full.
+fn input_full(m: &Machine) -> bool {
+    match &m.agent_keys {
+        Some(q) => q.len() >= QLEN as usize - 1,
+        None => queue_full(m),
+    }
+}
+
 pub fn queue_full(m: &Machine) -> bool {
     let tail = m.sys.mem.fast[TAIL as usize];
     let head = m.sys.mem.fast[HEAD as usize];
@@ -222,7 +256,7 @@ fn with_window<R>(m: &mut Machine, slot: u8, f: impl FnOnce(&mut Machine) -> R) 
 }
 
 pub fn request(m: &mut Machine, slot: u8, o: u8, payload: &[u8]) {
-    with_window(m, slot, |m| write_request(m, slot, o, payload))
+    with_card(m, slot, |m| with_window(m, slot, |m| write_request(m, slot, o, payload)))
 }
 
 fn write_request(m: &mut Machine, slot: u8, o: u8, payload: &[u8]) {
@@ -267,7 +301,21 @@ pub fn confirms(key: u8) -> bool {
 
 /// Service one card frame if present: perform a KEY_INJECT by queuing the
 /// key, answer the proposal, or collect the final answer. Call once a frame.
+/// The card is ours whatever the guest set in $C02D (a disk boot loads it
+/// from battery RAM): select it for the driver's accesses, then restore.
+fn with_card<R>(m: &mut Machine, slot: u8, f: impl FnOnce(&mut Machine) -> R) -> R {
+    let sel = m.sys.mem.slotromsel;
+    m.sys.mem.slotromsel |= 1 << slot;
+    let r = f(m);
+    m.sys.mem.slotromsel = sel;
+    r
+}
+
 pub fn pump(m: &mut Machine, slot: u8) -> Step {
+    with_card(m, slot, |m| pump_selected(m, slot))
+}
+
+fn pump_selected(m: &mut Machine, slot: u8) -> Step {
     let dev = 0xC080 + 0x10 * slot as u32;
     let cause = m.sys.read(dev + 4);
     if cause & 0x07 == 0 {
@@ -290,7 +338,7 @@ pub fn pump(m: &mut Machine, slot: u8) -> Step {
     }
     // Backpressure: a key that finds the queue full waits, unacked, for the
     // guest to drain it, and fails only if it doesn't within KEY_HOLD.
-    let held = fop == op::PROPOSE && matches!(payload.as_slice(), [4, k, ..] if *k != CTRL_C) && queue_full(m);
+    let held = fop == op::PROPOSE && matches!(payload.as_slice(), [4, k, ..] if *k != CTRL_C) && input_full(m);
     if !held {
         m.key_hold = 0;
     } else if m.key_hold < KEY_HOLD {
@@ -316,6 +364,14 @@ pub fn pump(m: &mut Machine, slot: u8) -> Step {
                 return if io { Step::Refused } else { Step::Read(addr, len) };
             }
             let (verdict, value, step) = match payload.as_slice() {
+                [4, k, ..] if m.agent_keys.is_some() && input_full(m) => {
+                    m.key_hold = 0;
+                    (3, NOT_READING_INPUT, Step::Busy(*k))
+                }
+                [4, k, ..] if m.agent_keys.is_some() => {
+                    m.agent_keys.as_mut().unwrap().push_back(*k);
+                    (0, 0, Step::Typed(*k))
+                }
                 [4, CTRL_C, ..] => {
                     // Break a running program: drop the type-ahead and put
                     // CTRL-C on the latch, where Applesoft looks for it.
@@ -631,6 +687,51 @@ mod tests {
         }
         for _ in 0..30 { m.run_frame(); }
         assert!(screen(&m).lines().any(|l| l.trim() == "42"), "{}", screen(&m));
+    }
+
+    #[test]
+    fn in_keyboard_mode_agent_keys_arrive_through_adb_paced() {
+        // Disk software reads the real keyboard, not a KSW hook: the agent
+        // types on ADB, one key at a time, held while the feed is full.
+        let keys = b"PRINT 6*7\r";
+        let Some(mut m) = scripted_agent(keys) else {
+            eprintln!("skipped: needs roms/rom01.bin");
+            return;
+        };
+        release_input(&mut m); // the ROM's own keyboard routine
+        use_hardware_keyboard(&mut m);
+        let mut typed = 0;
+        for _ in 0..600 {
+            m.run_frame();
+            feed_keyboard(&mut m);
+            for _ in 0..8 {
+                match pump(&mut m, 4) {
+                    Step::Typed(_) => typed += 1,
+                    Step::Idle | Step::Done(_) => {}
+                    s => panic!("{s:?} after {typed} keys"),
+                }
+            }
+        }
+        assert_eq!(typed, keys.len());
+        assert!(screen(&m).lines().any(|l| l.trim() == "42"), "{}", screen(&m));
+    }
+
+    #[test]
+    fn the_driver_reaches_its_card_even_when_the_guest_deselects_the_slot() {
+        // A disk boot sets $C02D from battery RAM; slot 4 may go internal.
+        let keys = b"PRINT 6*7\r";
+        let Some(mut m) = scripted_agent(keys) else {
+            eprintln!("skipped: needs roms/rom01.bin");
+            return;
+        };
+        m.sys.write(0x00_C02D, m.sys.mem.slotromsel & !0x10);
+        let mut typed = 0;
+        for _ in 0..300 {
+            m.run_frame();
+            if let Step::Typed(_) = pump(&mut m, 4) { typed += 1; }
+        }
+        assert_eq!(typed, keys.len());
+        assert_eq!(m.sys.mem.slotromsel & 0x10, 0, "the guest's choice is restored");
     }
 
     #[test]

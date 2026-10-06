@@ -26,6 +26,7 @@ struct Job {
     max_tokens: u32,
     max_steps: usize,
     listing: bool,
+    line_mode: bool,
     dma: bool,
     prompt: String,
     context: String,
@@ -62,6 +63,8 @@ pub struct Http {
     max_steps: usize,
     /// List the Applesoft program into each agent step's prompt.
     listing: bool,
+    /// `type` takes `lines` (each + RETURN); a `wait` action.
+    line_mode: bool,
     /// Offer peek/poke (poke = DMA; the card still needs switch + grant).
     dma: bool,
     /// Work for the network thread.
@@ -107,6 +110,7 @@ impl Http {
             context: Vec::new(),
             max_steps: MAX_STEPS,
             listing: false,
+            line_mode: false,
             dma: false,
             jobs,
             results,
@@ -137,6 +141,13 @@ impl Http {
         self
     }
 
+    /// Line-oriented input (a command line, an adventure game): `type`
+    /// takes `lines`, each entered with RETURN, and there is a `wait`.
+    pub fn with_line_mode(mut self) -> Self {
+        self.line_mode = true;
+        self
+    }
+
     /// Offer the model peek (mediated READ_MEM) and poke (DMA write) actions.
     /// The card still decides: no switch edge or no CAP_DMA, no write.
     pub fn with_dma(mut self) -> Self {
@@ -160,7 +171,7 @@ impl Http {
         self.cancel = Arc::new(AtomicBool::new(false));
         let prompt = String::from_utf8_lossy(&std::mem::take(&mut self.prompt)).into_owned();
         let context = String::from_utf8_lossy(&std::mem::take(&mut self.context)).into_owned();
-        let _ = self.jobs.send(Job { model: self.model.clone(), max_tokens: self.max_tokens, max_steps: self.max_steps, listing: self.listing, dma: self.dma, prompt, context, agent, cancel: self.cancel.clone() });
+        let _ = self.jobs.send(Job { model: self.model.clone(), max_tokens: self.max_tokens, max_steps: self.max_steps, listing: self.listing, line_mode: self.line_mode || self.listing, dma: self.dma, prompt, context, agent, cancel: self.cancel.clone() });
     }
 }
 
@@ -312,12 +323,15 @@ fn chat(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>) -> Result<(), Str
     Ok(())
 }
 
+/// Line-oriented typing and waiting, appended in line mode.
+const LINE_NOTES: &str = "\n\nTo type, use {\"action\":\"type\",\"lines\":[\"first line\",\"second line\"]}: \
+each line is entered with RETURN. Use {\"action\":\"key\",\"key\":\"...\"} for a single key without RETURN. \
+To let the machine run (loading, an animation), use {\"action\":\"wait\"} (2 seconds).";
+
 /// Applesoft facts the model gets wrong, appended in Applesoft mode.
 const APPLESOFT_NOTES: &str = "\n\nApplesoft BASIC notes: \
 To delete line N, type just N then RETURN (there is no DELETE command). \
 To change a line, retype the whole line with the same number. NEW erases the program. \
-To type, use {\"action\":\"type\",\"lines\":[\"10 HGR\",\"20 GOTO 10\",\"RUN\"]}: each line is entered with RETURN. \
-To let a running program run (e.g. to watch an animation), use {\"action\":\"wait\"} (2 seconds). \
 There is no LINE, CIRCLE, ELSE, WHILE or END IF. IF ... THEN applies to the rest of the line. \
 Hi-res: HGR (280x160 with 4 text lines below) or HGR2 (full 280x192, no text). \
 HCOLOR=0 to 7 (3 = white, 0/4 = black). HPLOT X,Y draws a point; HPLOT X1,Y1 TO X2,Y2 draws a line; \
@@ -570,9 +584,10 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiv
             if history.is_empty() { "(none)".into() } else { history.join("\n") });
         want_fresh(sh, &job.cancel); // a fresh look, after the last action settled
         let mut system = AGENT_SYSTEM.to_string();
+        if job.line_mode { system.push_str(LINE_NOTES); }
         if job.listing { system.push_str(APPLESOFT_NOTES); }
         if job.dma { system.push_str(DMA_NOTES); }
-        let body = request_body(&job.model, job.max_tokens, Some(&system), &user, latest(sh).as_ref(), Some(&action_schema_for(job.dma, job.listing)));
+        let body = request_body(&job.model, job.max_tokens, Some(&system), &user, latest(sh).as_ref(), Some(&action_schema_for(job.dma, job.line_mode)));
         let (mut content, mut reasoning) = (String::new(), String::new());
         stream(url, &body, &job.cancel, &mut |c, r| { content.push_str(c); reasoning.push_str(r); })?;
         if job.cancel.load(Ordering::Relaxed) { return Ok(()); }
@@ -593,7 +608,7 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiv
         let thought = thought_of(&reply).unwrap_or_default();
         note(sh, Thought, if thought.trim().is_empty() { reason.trim().to_string() } else { thought.trim().to_string() });
         let _ = tx.send(Event::Reasoning(to_ascii(reason.trim())));
-        let step = match parse(&reply, job.listing) {
+        let step = match parse(&reply, job.line_mode) {
             Ok(step) => step,
             Err(e) => {
                 // One bad reply shouldn't end the run: tell the model and go on.

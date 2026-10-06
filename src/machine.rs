@@ -47,12 +47,17 @@ pub struct Machine {
     /// Host-driver state: pumps a key proposal has been held against a full
     /// input queue (see `pythia_host::pump`).
     pub key_hold: u32,
+    /// Host-driver state: Some = agent keys go to the ADB keyboard (disk
+    /// software), paced by `pythia_host::feed_keyboard`; None = KSW queue.
+    pub agent_keys: Option<std::collections::VecDeque<u8>>,
+    /// Frames until the keyboard feed may type again.
+    pub agent_key_wait: u32,
 }
 
 impl Machine {
     /// `ram_banks` counts all fast RAM banks (2 = the stock 128 KB board).
     pub fn new(rom: Vec<u8>, ram_banks: usize) -> Self {
-        let mut m = Machine { cpu: Cpu::new(), sys: System::new(rom, ram_banks), mouse_button: false, key_hold: 0 };
+        let mut m = Machine { cpu: Cpu::new(), sys: System::new(rom, ram_banks), mouse_button: false, key_hold: 0, agent_keys: None, agent_key_wait: 0 };
         m.reset();
         m
     }
