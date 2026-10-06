@@ -1,4 +1,4 @@
-# AI card: an inference + agent slot card for the IIgs
+# Pythia: an inference + agent slot card for the IIgs
 
 **Status:** DRAFT · **Weight:** hard (bus authority, DMA, physical PCB) · **Test command:** `cargo test --release` (new: `cargo test --release --test ai_card`)
 
@@ -46,7 +46,7 @@ on-card SoM). The IIgs never knows which brain is behind the mailbox.
 
 ```
  IIgs CPU/driver ──slot bus── [bus interface] ── mailbox RAM ── [link MCU] ── backend
-                                 emulator: src/slot/aicard.rs   Echo | Http(local) | SoM
+                                 emulator: src/slot/pythia.rs   Echo | Http(local) | SoM
 ```
 
 ### 1. Emulator slot bus (prerequisite; useful beyond this card)
@@ -90,7 +90,7 @@ GS/OS doesn't need; ProDOS 8 mouse software would.
 | 6 SEQ | response sequence number | — |
 | 8 CAPS | granted capabilities | grant/revoke (challenge-response, see §4) |
 | 9 KILL | — | `$A5` kills: drop queue, deassert IRQ, refuse until reset |
-| F ID | `'A'` then version | — |
+| F ID | `'P'` then version | — |
 
 - **Slot ROM `$Cn00`:** identification bytes that do *not* match the ProDOS
   block-device signature, so the ROM's boot scan skips the card. Also a small
@@ -225,7 +225,7 @@ Each line is a RED test first, in `tests/ai_card.rs` unless noted.
    reads card ROM; with it clear, internal ROM. `$C800` goes active after a
    `$C4xx` access and deselects on `$CFFF`.
 2. **No regression:** `cargo test --release --test real_rom` stays green with an
-   idle AI card in slot 4.
+   idle Pythia card in slot 4.
 3. **Reset-safe IRQ:** after reset, card events never assert IRQ until CONTROL
    b7 is set; ROM 01 boots GS/OS to the Finder with the card present and busy.
 4. **Mailbox round trip (Echo backend):** a 65816 test program, assembled with
@@ -271,5 +271,4 @@ Each line is a RED test first, in `tests/ai_card.rs` unless noted.
   it belongs to the backend and gets its own inquiry once the bus exists.
 - **Out of scope:** the PCB layout itself, enclosure and bracket mechanics,
   networking from the card directly (no TCP stack on the card in stage 1).
-- **Needs Maddy:** the card's name, which becomes the module name and the slot ROM
-  ID string.
+- **Name:** Pythia (decided) — module `src/slot/pythia.rs`, slot ROM ID string `PYTHIA`.
