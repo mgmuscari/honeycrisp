@@ -1,0 +1,74 @@
+//! Milestones against Apple's own firmware and software. These need files
+//! that can't live in the repo (see README): `roms/rom01.bin`,
+//! `roms/diag30.po`, `roms/gsos604_System.Disk.po`. Each test skips with a
+//! note when its files are missing.
+
+use iigs::machine::{normalize_rom, Machine};
+
+fn load(rom: &str, disk: &str) -> Option<Machine> {
+    let (Ok(r), Ok(d)) = (std::fs::read(rom), std::fs::read(disk)) else {
+        eprintln!("skipped: needs {rom} and {disk}");
+        return None;
+    };
+    let mut m = Machine::new(normalize_rom(r), 18);
+    m.insert_disk(0, &d, disk).unwrap();
+    Some(m)
+}
+
+fn text_screen(m: &Machine) -> String {
+    (0..24)
+        .map(|r| {
+            let base = iigs::video::text_addr(false, r);
+            (0..80)
+                .map(|c| {
+                    // 80 columns: even columns from aux (E1), odd from main (E0).
+                    let b = m.sys.mem.slow[(c & 1 == 0) as usize * 0x1_0000 + base + c / 2] & 0x7F;
+                    if b < 0x20 { (b + 0x40) as char } else { b as char }
+                })
+                .collect::<String>()
+                + "\n"
+        })
+        .collect()
+}
+
+fn type_keys(m: &mut Machine, s: &str) {
+    for c in s.bytes() {
+        while m.sys.adb.kbd & 0x80 != 0 { m.run_frame(); }
+        m.sys.adb.key_down(c);
+        m.sys.adb.key_up();
+        for _ in 0..20 { m.run_frame(); }
+    }
+}
+
+#[test]
+fn rom01_boots_diagnostic_and_passes_automatic_tests() {
+    let Some(mut m) = load("roms/rom01.bin", "roms/diag30.po") else { return };
+    for _ in 0..1800 { m.run_frame(); }
+    assert!(text_screen(&m).contains("Main Menu"), "{}", text_screen(&m));
+    type_keys(&mut m, "a\r");
+    // RAM, speed/interrupts, clock RAM, serial internal and crystal tests
+    // run unattended, then the loopback-cable prompt appears.
+    let mut seen = false;
+    for _ in 0..12000 {
+        m.run_frame();
+        let t = text_screen(&m);
+        assert!(!t.contains("Failed"), "{t}");
+        if t.contains("LooPback") || t.contains("Loopback") {
+            seen = true;
+            break;
+        }
+    }
+    assert!(seen, "{}", text_screen(&m));
+}
+
+#[test]
+fn rom01_boots_gsos_to_finder() {
+    let Some(mut m) = load("roms/rom01.bin", "roms/gsos604_System.Disk.po") else { return };
+    for _ in 0..9000 { m.run_frame(); }
+    assert_eq!(m.sys.video.newvideo & 0x80, 0x80, "super hi-res on");
+    // The Finder's menu bar: a mostly white strip near the top of the screen.
+    let y = iigs::video::BORDER_Y + 4;
+    let row = &m.sys.fb[y * iigs::video::FB_W..(y + 1) * iigs::video::FB_W];
+    let white = row.iter().filter(|&&p| p == 0xFFFFFF).count();
+    assert!(white > 400, "menu bar not drawn ({white} white pixels)");
+}
