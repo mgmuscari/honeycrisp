@@ -14,10 +14,10 @@ use std::time::Duration;
 use super::backend::{Backend, Event, Request};
 
 pub struct Http {
-    url: String,
     model: String,
     prompt: Vec<u8>,
-    tx: Sender<Event>,
+    /// Jobs to the worker thread: (request body, cancel flag).
+    jobs: Sender<(String, Arc<AtomicBool>)>,
     rx: Receiver<Event>,
     /// Cancel flag of the stream in flight.
     cancel: Arc<AtomicBool>,
@@ -27,11 +27,23 @@ impl Http {
     /// `url` is the API base, e.g. `http://localhost:8080/v1`.
     pub fn new(url: &str, model: &str) -> Self {
         let (tx, rx) = channel();
+        let (jobs, job_rx) = channel::<(String, Arc<AtomicBool>)>();
+        let url = url.trim_end_matches('/').to_string();
+        // One long-lived worker: GENERATE on the emulation thread is just a
+        // channel send (spawning a thread there can be preempted for >1 ms).
+        std::thread::spawn(move || {
+            for (body, cancel) in job_rx {
+                if let Err(e) = stream(&url, &body, &tx, &cancel) {
+                    if !cancel.load(Ordering::Relaxed) {
+                        let _ = tx.send(Event::Error(e.into_bytes()));
+                    }
+                }
+            }
+        });
         Http {
-            url: url.trim_end_matches('/').to_string(),
             model: model.to_string(),
             prompt: Vec::new(),
-            tx,
+            jobs,
             rx,
             cancel: Arc::new(AtomicBool::new(false)),
         }
@@ -47,14 +59,7 @@ impl Http {
             "stream": true,
         })
         .to_string();
-        let (url, tx, cancel) = (self.url.clone(), self.tx.clone(), self.cancel.clone());
-        std::thread::spawn(move || {
-            if let Err(e) = stream(&url, &body, &tx, &cancel) {
-                if !cancel.load(Ordering::Relaxed) {
-                    let _ = tx.send(Event::Error(e.into_bytes()));
-                }
-            }
-        });
+        let _ = self.jobs.send((body, self.cancel.clone()));
     }
 }
 

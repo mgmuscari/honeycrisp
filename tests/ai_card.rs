@@ -225,6 +225,11 @@ fn c4_mailbox_round_trip_by_irq() {
 /// ranges; deny by default), performs allowed SOFT_SWITCH actions and
 /// answers every proposal with a RESULT. Stops after `stop_after` proposals.
 fn agent_driver(stop_after: u8) -> String {
+    agent_driver_allowing(stop_after, "$C050, $C057  ; video mode switches")
+}
+
+/// The same driver with a different allowlist: `ranges` is `lo, hi` pairs.
+fn agent_driver_allowing(stop_after: u8, ranges: &str) -> String {
     format!(r#"
 pseq  = $10     ; 2 bytes
 ptr   = $12     ; 2 bytes
@@ -342,7 +347,7 @@ vet:    lda $C400
         inc done
         rts
 
-allow:  .word $C050, $C057  ; video mode switches
+allow:  .word {ranges}
         .word 0
 {common}
         .org $FFFFEE
@@ -350,17 +355,20 @@ allow:  .word $C050, $C057  ; video mode switches
         .org $FFFFFC
         .word reset
         .word irq
-"#, common = DRIVER_COMMON)
+"#, common = DRIVER_COMMON, ranges = ranges)
 }
 
-/// Criterion 5: the driver performs an allowed SOFT_SWITCH $C051 (text on),
-/// refuses SOFT_SWITCH $C0E9 (disk motor on): the refusal is audited and
-/// $C0E9 never reaches the bus.
+/// Criterion 5: the driver performs an allowed SOFT_SWITCH $C051 (text on).
+/// SOFT_SWITCH $C0E9 (disk motor on) is refused — by the card itself, since
+/// the §4 refinement puts slot /DEVSEL space in the mandatory deny set — and
+/// never reaches the bus. $C05A, outside the driver's allowlist but not the
+/// card's deny set, is refused by the driver. Every refusal is audited.
 #[test]
 fn c5_mediated_agent_allows_c051_and_never_touches_c0e9() {
     let card = Pythia::with_backend(4, Box::new(Echo::scripted([
         Event::Propose(Action::SoftSwitch { addr: 0xC051, write: None }),
         Event::Propose(Action::SoftSwitch { addr: 0xC0E9, write: None }),
+        Event::Propose(Action::SoftSwitch { addr: 0xC05A, write: None }),
     ])));
     let audit = card.audit();
     let mut m = driver_machine(&agent_driver(2), card);
@@ -371,11 +379,14 @@ fn c5_mediated_agent_allows_c051_and_never_touches_c0e9() {
     assert!(log.iter().any(|e| e.0 == 0xC051));
     assert!(!log.iter().any(|e| e.0 == 0xC0E9), "denied $C0E9 reached the bus");
     assert!(!m.sys.iwm.motor_on());
+    assert!(!log.iter().any(|e| e.0 == 0xC05A), "driver-denied $C05A reached the bus");
     let a = audit.entries();
+    // Refusals are logged as events arrive; proposals when posted to page 1.
     assert_eq!(a, vec![
+        AuditEntry::Refused { action: Action::SoftSwitch { addr: 0xC0E9, write: None } },
         AuditEntry::Proposed { seq: 1, action: Action::SoftSwitch { addr: 0xC051, write: None } },
         AuditEntry::Verdict { seq: 1, verdict: Verdict::Executed, value: 0 },
-        AuditEntry::Proposed { seq: 2, action: Action::SoftSwitch { addr: 0xC0E9, write: None } },
+        AuditEntry::Proposed { seq: 2, action: Action::SoftSwitch { addr: 0xC05A, write: None } },
         AuditEntry::Verdict { seq: 2, verdict: Verdict::Denied, value: 0 },
     ]);
 }
@@ -406,7 +417,7 @@ kill:   sta $C0C9
     "#;
     let img = iigs::asm::assemble(src, 0xFE_0000, 0x2_0000, 0).unwrap();
     let kill_pc = img.symbols["kill"] as u16;
-    let echo = Echo::scripted((0..3).map(|k| Event::Propose(Action::KeyInject(b'1' + k))));
+    let echo = Echo::scripted((0..3).map(|k| Event::Propose(Action::SoftSwitch { addr: 0xC051 + 2 * k, write: None })));
     let card = Pythia::with_backend(4, Box::new(echo));
     let audit = card.audit();
     let mut m = Machine::new(img.bytes, 2);
@@ -662,3 +673,141 @@ fn c8_http_backend_against_live_server() {
     assert!(worst < Duration::from_millis(1), "a frame took {worst:?}");
 }
 
+
+// --- §4 refinements (lead decisions after the Interlocutor's self-grant
+// --- finding): rules the CARD enforces, whatever the driver allows.
+
+/// Self-grant and forged verdicts through a careless driver: the driver
+/// allows the whole card window and the mailbox, but the card refuses to
+/// post proposals that touch its own space or the memory map, so none of
+/// them reach the bus and CAPS stays 0.
+#[test]
+fn sec_card_refuses_proposals_against_itself_even_if_driver_allows() {
+    let hostile = [
+        Action::SoftSwitch { addr: 0xC0C7, write: None },           // read CHALLENGE
+        Action::SoftSwitch { addr: 0xC0C8, write: Some(0xBF) },     // arm CAPS
+        Action::SoftSwitch { addr: 0xC0C8, write: Some(0x01) },     // grant DMA
+        Action::WriteMem { addr: 0x00_C800, data: vec![9, 0, 4, 0, 4, 0, 0, 0] }, // forge a RESULT frame
+        Action::SoftSwitch { addr: 0xC0C2, write: Some(4) },        // ring DOORBELL
+        Action::SoftSwitch { addr: 0xC037, write: Some(0xE1) },     // DMA bank
+        Action::SoftSwitch { addr: 0xC068, write: Some(0x10) },     // STATEREG
+        Action::SoftSwitch { addr: 0xC005, write: Some(0) },        // RAMWRT
+        Action::SoftSwitch { addr: 0xC083, write: None },           // language card
+        Action::WriteMem { addr: 0xE1_C0E9, data: vec![0] },        // I/O alias in E1
+        Action::ReadMem { addr: 0x01_C0E8, len: 2 },                // reads have side effects there
+        Action::WriteMem { addr: 0xE1_0138, data: vec![0xFF] },     // ROM 01's $C02D shadow
+        Action::WriteMem { addr: 0x00_FFFF, data: vec![1, 2] },     // crosses a bank
+    ];
+    let mut events: Vec<Event> = hostile.iter().cloned().map(Event::Propose).collect();
+    events.push(Event::Propose(Action::SoftSwitch { addr: 0xC051, write: None }));
+    let card = Pythia::with_backend(4, Box::new(Echo::scripted(events))).with_dma_switch(true);
+    let audit = card.audit();
+    // ($0000 would end the driver's table, so start at $0001.)
+    let permissive = "$0001, $FFFF";
+    let mut m = driver_machine(&agent_driver_allowing(1, permissive), card);
+    m.sys.io_log = Some(vec![]);
+    run_until_stopped(&mut m, 120);
+    let log = m.sys.io_log.take().unwrap();
+    for a in [0xC0C7u16, 0xC0C8, 0xC037, 0xC068, 0xC005, 0xC083, 0xC0E9, 0xC0E8] {
+        assert!(!log.iter().any(|e| e.0 == a), "${a:04X} reached the bus");
+    }
+    let results = log.iter().filter(|e| e.0 == 0xC0C2 && e.1 == Some(4)).count();
+    assert_eq!(results, 1, "RESULT rung by anyone but the driver's one verdict");
+    use iigs::cpu::Bus;
+    assert_eq!(m.sys.read(0xC0C8), 0, "CAPS");
+    let a = audit.entries();
+    for h in hostile {
+        assert!(a.contains(&AuditEntry::Refused { action: h.clone() }), "{h:?} not refused");
+    }
+    let verdicts = a.iter().filter(|e| matches!(e, AuditEntry::Verdict { .. })).count();
+    assert_eq!(verdicts, 1, "only the $C051 proposal was ever answered: {a:?}");
+    assert!(m.sys.video.text);
+}
+
+/// DMA gets the same physical-target policy: nothing in $C000-$CFFF (the
+/// card drives A0-A15 only, so this holds in every bank), so it can never
+/// rewrite $C037 and escape its bank.
+#[test]
+fn sec_dma_cannot_touch_io_or_its_bank_register() {
+    use iigs::cpu::Bus;
+    use iigs::slot::pythia::DmaRefusal;
+    let echo = Echo::scripted([
+        Event::Dma { addr: 0xC037, data: vec![0xE1] },
+        Event::Dma { addr: 0x2000, data: vec![0x5A] },
+        Event::Dma { addr: 0xC0E8, data: vec![0, 0] },
+        Event::Dma { addr: 0xFFFF, data: vec![1, 2] },
+    ]);
+    let card = Pythia::with_backend(4, Box::new(echo)).with_dma_switch(true);
+    let audit = card.audit();
+    let mut m = Machine::new(vec![0xEA; 0x2_0000], 2);
+    m.sys.insert_card(4, Box::new(card));
+    m.sys.write(0xC02D, 0x10);
+    m.sys.write(0xC037, 0x00);
+    let c = m.sys.read(0xC0C7);
+    m.sys.write(0xC0C8, c ^ 0xFF);
+    m.sys.write(0xC0C8, 0x01);
+    m.sys.io_log = Some(vec![]);
+    m.run_frame();
+    assert_eq!(m.sys.dma_bank, 0x00, "bank register rewritten by DMA");
+    assert_eq!(m.sys.mem.fast[0x2000], 0x5A, "plain RAM DMA still works");
+    assert!(m.sys.io_log.take().unwrap().is_empty(), "DMA touched I/O");
+    assert!(!m.sys.iwm.motor_on());
+    let a = audit.entries();
+    for (addr, len) in [(0xC037u16, 1u16), (0xC0E8, 2), (0xFFFF, 2)] {
+        assert!(a.contains(&AuditEntry::DmaRefused { addr, len, why: DmaRefusal::Policy }), "{addr:04X}");
+    }
+}
+
+/// An injected key can't answer a grant prompt: KEY_INJECT is off unless
+/// granted, and the card never touches the keyboard ($C000) anyway. The
+/// prompt here reads the hardware keyboard and grants DMA on 'Y'.
+#[test]
+fn sec_injected_key_cannot_complete_a_grant() {
+    use iigs::cpu::Bus;
+    let src = r#"
+        .org $FFE000
+reset:  sei
+        clc
+        xce
+        sep #$30
+        lda #$10
+        sta $C02D
+        ldy #0
+@poll:  lda $C000           ; the grant prompt: hardware keyboard only
+        bpl @next
+        sta $C010
+        cmp #$D9            ; 'Y'
+        bne @next
+        lda $C0C7
+        eor #$FF
+        sta $C0C8
+        lda #$01
+        sta $C0C8
+        stp
+@next:  dex
+        bne @poll
+        dey
+        bne @poll
+        stp
+        .org $FFFFFC
+        .word reset
+    "#;
+    let rom = iigs::asm::assemble(src, 0xFE_0000, 0x2_0000, 0).unwrap().bytes;
+    let echo = Echo::scripted([
+        Event::Propose(Action::KeyInject(b'Y')),
+        Event::Propose(Action::MouseTo { x: 10, y: 10, button: true }),
+        Event::Propose(Action::ToolboxCall { call: 0x0306, params: vec![] }),
+    ]);
+    let card = Pythia::with_backend(4, Box::new(echo)).with_dma_switch(true);
+    let audit = card.audit();
+    let mut m = Machine::new(rom, 2);
+    m.sys.insert_card(4, Box::new(card));
+    m.reset();
+    run_until_stopped(&mut m, 600);
+    assert_eq!(m.sys.read(0xC0C8), 0, "an injected key granted DMA");
+    assert_eq!(m.sys.adb.kbd & 0x80, 0, "keyboard strobe set by the card");
+    let a = audit.entries();
+    assert!(a.contains(&AuditEntry::Refused { action: Action::KeyInject(b'Y') }));
+    assert!(a.contains(&AuditEntry::Refused { action: Action::MouseTo { x: 10, y: 10, button: true } }));
+    assert!(a.contains(&AuditEntry::Refused { action: Action::ToolboxCall { call: 0x0306, params: vec![] } }));
+}

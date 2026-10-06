@@ -133,6 +133,17 @@ mod tests {
         assert_eq!(s.read(0x00_C800), 0x99, "reselected; the earlier write went nowhere");
         s.read(0x00_C300);
         assert_eq!(s.read(0x00_C800), 0xEE, "touching another slot's page moves the window");
+        s.read(0x00_C400);
+        s.write(0x00_CFFF, 0);
+        assert_eq!(s.read(0x00_C800), 0xEE, "a write to $CFFF releases it too");
+        s.write(0x00_C02D, 0x00);
+        s.read(0x00_C400);
+        s.write(0x00_C02D, 0x10);
+        assert_eq!(s.read(0x00_C800), 0xEE, "deselected $C4xx access doesn't arm the card");
+        s.write(0x00_C006 + 1, 0);
+        s.read(0x00_C400);
+        s.write(0x00_C006, 0);
+        assert_eq!(s.read(0x00_C800), 0xEE, "INTCXROM $C4xx access doesn't arm the card");
     }
 
     #[test]

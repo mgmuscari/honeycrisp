@@ -13,7 +13,11 @@
 //! | 7 CHALLENGE | per-boot nonce for the CAPS grant | — |
 //! | 8 CAPS    | granted capabilities (b0 DMA) | grant: CHALLENGE^$FF, then the bits; any other first byte (e.g. 0) revokes all |
 //! | 9 KILL    | — | $A5: drop everything, release /IRQ, refuse all work until /RST |
-//! | F ID      | 'P', then version, alternating | — |
+//! | E VERSION | version | — |
+//! | F ID      | 'P' | — |
+//!
+//! Reserved: registers 5, A-D and CONTROL b1-b5 read 0 and ignore writes;
+//! drivers write 0 to them, so a later version can assign them.
 //!
 //! /IRQ = CONTROL.b7 and any CAUSE bit. STATUS.b7 shows a pending event
 //! whether or not IRQs are enabled, so a polled driver works too.
@@ -34,8 +38,48 @@ pub mod http;
 use backend::{Backend, Echo, Event, Request};
 
 pub const VERSION: u8 = 1;
-/// CAPS bits.
+/// CAPS bits. Each is off until the IIgs grants it.
 pub const CAP_DMA: u8 = 0x01;
+/// KEY_INJECT and MOUSE_TO.
+pub const CAP_INPUT: u8 = 0x02;
+pub const CAP_TOOLBOX: u8 = 0x04;
+const CAP_ALL: u8 = CAP_DMA | CAP_INPUT | CAP_TOOLBOX;
+
+/// Does `[addr, addr+len)` (16-bit, any bank) touch $C000-$CFFF, or wrap?
+fn hits_c_space(addr: u16, len: usize) -> bool {
+    let end = addr as usize + len;
+    len == 0 || end > 0x1_0000 || (addr as usize) < 0xD000 && end > 0xC000
+}
+
+/// The mandatory deny set, enforced by the card's own firmware on every
+/// proposal before the driver sees it; no allowlist can loosen it.
+/// The card can't see the IIgs memory map, so it is conservative: in the
+/// I/O banks ($00/$01/$E0/$E1) all of $C000-$CFFF is out (the card's own
+/// registers, $Cn00 and $C800 space, every soft switch outside SOFT_SWITCH,
+/// and I/O reads, which have side effects), as is any range that crosses a
+/// bank. SOFT_SWITCH may name only $C011-$C07F outside the memory-map,
+/// slot-select, DMA-bank and keyboard switches, and never $C080-$C0FF
+/// (language card and every slot's /DEVSEL, the card's own included).
+/// Also the ROM's RAM shadows of $C02D ($E1:0138/0139, $E1:02E0-02E7,
+/// $E1:0318: the ROM reloads $C02D from them).
+fn mandatory_denied(a: &Action) -> bool {
+    let io_bank = |b: u32| matches!(b, 0x00 | 0x01 | 0xE0 | 0xE1);
+    let mem = |addr: u32, len: usize| {
+        let bank = addr >> 16;
+        let a16 = addr as u16;
+        let shadows = bank == 0xE1 && [(0x0138, 0x0139), (0x02E0, 0x02E7), (0x0318, 0x0318)]
+            .iter().any(|&(lo, hi)| (a16 as usize) <= hi && a16 as usize + len > lo);
+        let wraps = len == 0 || a16 as usize + len > 0x1_0000;
+        wraps || shadows || io_bank(bank) && hits_c_space(a16, len)
+    };
+    match a {
+        Action::ReadMem { addr, len } => mem(*addr, *len as usize),
+        Action::WriteMem { addr, data } => mem(*addr, data.len()),
+        Action::SoftSwitch { addr, .. } => !matches!(addr, 0xC011..=0xC07F)
+            || matches!(addr, 0xC02D | 0xC035 | 0xC036 | 0xC037 | 0xC068),
+        Action::KeyInject(_) | Action::MouseTo { .. } | Action::ToolboxCall { .. } => false,
+    }
+}
 /// The only value KILL acts on, so a stray write can't fire it.
 pub const KILL_KEY: u8 = 0xA5;
 pub const MAILBOX: usize = 16 * 1024;
@@ -51,6 +95,7 @@ pub mod reg {
     pub const CHALLENGE: u8 = 7;
     pub const CAPS: u8 = 8;
     pub const KILL: u8 = 9;
+    pub const VERSION: u8 = 0xE;
     pub const ID: u8 = 0xF;
 }
 
@@ -107,6 +152,8 @@ pub mod error {
     pub const BACKEND: u8 = 5;
     /// RESULT for a seq that isn't an outstanding proposal.
     pub const NO_SUCH_PROPOSAL: u8 = 6;
+    /// Refused while a proposal is outstanding.
+    pub const AGENT_BUSY: u8 = 7;
 }
 
 /// The closed action vocabulary of agent mode. There is no "run code".
@@ -169,6 +216,9 @@ pub enum AuditEntry {
     Proposed { seq: u16, action: Action },
     Verdict { seq: u16, verdict: Verdict, value: u8 },
     Killed,
+    /// The card itself refused to post a proposal (mandatory deny set or a
+    /// capability not granted); the driver never saw it.
+    Refused { action: Action },
     /// DMA performed (16-bit address: the card can't see the bank).
     Dma { addr: u16, len: u16 },
     DmaRefused { addr: u16, len: u16, why: DmaRefusal },
@@ -180,6 +230,8 @@ pub enum DmaRefusal {
     Switch,
     /// No session grant in CAPS.
     Grant,
+    /// Target outside what DMA may ever touch ($C000-$CFFF, bank wrap).
+    Policy,
 }
 
 /// The card's audit ring as the host sees it. The card appends; holders of
@@ -242,7 +294,6 @@ pub struct Pythia {
     page: u8,
     doorbell: u8,
     seq: u16,
-    id_phase: bool,
     link: bool,
 }
 
@@ -299,10 +350,7 @@ impl Pythia {
             caps: 0,
             caps_armed: false,
             challenge: 0,
-            rng: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0x1234_5678, |d| d.subsec_nanos())
-                | 1,
+            rng: 0x2545_F491,
             dma_queue: VecDeque::new(),
             mailbox: vec![0; MAILBOX],
             control: 0,
@@ -310,9 +358,16 @@ impl Pythia {
             page: 0,
             doorbell: 0,
             seq: 0,
-            id_phase: false,
             link: true,
         }
+    }
+
+    /// Seed for the per-boot CAPS challenge sequence (default fixed, so
+    /// emulator runs are reproducible; secrecy isn't the point).
+    pub fn with_seed(mut self, seed: u32) -> Self {
+        self.rng = seed | 1;
+        self.new_challenge();
+        self
     }
 
     /// The physical DMA switch (off unless set).
@@ -330,10 +385,28 @@ impl Pythia {
         self.challenge = self.rng as u8;
     }
 
+    /// Card-side gate on a proposal: the mandatory deny set, and the
+    /// capability its kind needs.
+    fn may_propose(&self, a: &Action) -> bool {
+        let cap = match a {
+            Action::KeyInject(_) | Action::MouseTo { .. } => CAP_INPUT,
+            Action::ToolboxCall { .. } => CAP_TOOLBOX,
+            _ => 0,
+        };
+        !mandatory_denied(a) && self.caps & cap == cap
+    }
+
+    /// Grants only happen with the agent paused: while any proposal is
+    /// outstanding, CAPS writes can revoke but never arm or grant.
     fn write_caps(&mut self, v: u8) {
+        if !self.outstanding.is_empty() {
+            self.caps_armed = false;
+            if v != self.challenge ^ 0xFF { self.caps = 0; self.dma_queue.clear(); }
+            return;
+        }
         if self.caps_armed {
             self.caps_armed = false;
-            self.caps = v & CAP_DMA;
+            self.caps = v & CAP_ALL;
         } else if v == self.challenge ^ 0xFF {
             self.caps_armed = true;
         } else {
@@ -354,6 +427,7 @@ impl Pythia {
         } else {
             None
         };
+        let why = if hits_c_space(addr, data.len()) { Some(DmaRefusal::Policy) } else { why };
         if let Some(why) = why {
             return self.audit.push(AuditEntry::DmaRefused { addr, len, why });
         }
@@ -422,6 +496,7 @@ impl Pythia {
                 self.audit.push(AuditEntry::Verdict { seq, verdict: verdict.into(), value });
                 self.backend.submit(Request::Result { seq, verdict, value });
             }
+            op::AUDIT_READ if !self.outstanding.is_empty() => self.error(error::AGENT_BUSY),
             op::AUDIT_READ => {
                 let payload = self.audit_records();
                 self.outbox.push_back(Frame { op: op::AUDIT, flags: LAST, payload, action: None });
@@ -443,6 +518,7 @@ impl Pythia {
                     Verdict::Executed => 0, Verdict::Denied => 1, Verdict::Declined => 2, Verdict::Other(x) => *x,
                 }),
                 AuditEntry::Killed => (3, 0, 0),
+                AuditEntry::Refused { action } => (6, 0, action.encode()[0]),
                 AuditEntry::Dma { addr, .. } => (4, *addr, 0),
                 AuditEntry::DmaRefused { addr, why, .. } => (5, *addr, *why as u8),
             };
@@ -463,7 +539,13 @@ impl Pythia {
                     if last { self.busy = false; }
                     Frame { op: op::TOKENS, flags: if last { LAST } else { 0 }, payload: text, action: None }
                 }
-                Event::Propose(a) => Frame { op: op::PROPOSE, flags: 0, payload: a.encode(), action: Some(a) },
+                Event::Propose(a) => {
+                    if !self.may_propose(&a) {
+                        self.audit.push(AuditEntry::Refused { action: a });
+                        continue;
+                    }
+                    Frame { op: op::PROPOSE, flags: 0, payload: a.encode(), action: Some(a) }
+                }
                 Event::Error(_) => Frame { op: op::ERROR, flags: 0, payload: vec![error::BACKEND], action: None },
                 Event::Dma { addr, data } => { self.request_dma(addr, data); continue }
             };
@@ -493,13 +575,15 @@ impl Pythia {
     }
 
     fn soft_reset(&mut self) {
+        self.caps = 0;
+        self.caps_armed = false;
+        self.dma_queue.clear();
         self.outbox.clear();
         self.outstanding.clear();
         self.busy = false;
         self.control = 0;
         self.page = 0;
         self.doorbell = 0;
-        self.id_phase = false;
         // The host link comes up with the card: that's an event a driver
         // will want to hear about, so it is pending from the start.
         self.cause = if self.link && !self.killed { cause::LINK } else { 0 };
@@ -508,12 +592,15 @@ impl Pythia {
 
 impl SlotCard for Pythia {
     fn devsel(&mut self, r: u8, write: Option<u8>, _now: u64) -> u8 {
-        if r != reg::ID { self.id_phase = false; }
         match (r, write) {
             (reg::STATUS, None) => self.status(),
             (reg::CONTROL, None) => self.control,
             (reg::CONTROL, Some(v)) => {
-                if v & control::SOFT_RESET != 0 { self.soft_reset(); }
+                if v & control::SOFT_RESET != 0 {
+                    // IRQ stays disabled: enable it with a separate write.
+                    self.soft_reset();
+                    return 0;
+                }
                 if v & control::ACK != 0 { self.cause = 0; }
                 self.control = v & control::IRQ_ENABLE;
                 0
@@ -529,10 +616,8 @@ impl SlotCard for Pythia {
             (reg::CHALLENGE, None) => self.challenge,
             (reg::CAPS, None) => self.caps,
             (reg::CAPS, Some(v)) => { if !self.killed { self.write_caps(v) } 0 }
-            (reg::ID, None) => {
-                self.id_phase = !self.id_phase;
-                if self.id_phase { b'P' } else { VERSION }
-            }
+            (reg::ID, None) => b'P',
+            (reg::VERSION, None) => VERSION,
             _ => 0,
         }
     }
@@ -598,11 +683,13 @@ mod tests {
     }
 
     #[test]
-    fn id_register_reads_p_then_version() {
+    fn id_registers_are_stateless() {
+        // A stray read (debugger, slot scan) must not desync identification.
         let mut s = sys();
-        assert_eq!(s.read(0x00_C0CF), b'P');
-        assert_eq!(s.read(0x00_C0CF), VERSION);
-        assert_eq!(s.read(0x00_C0CF), b'P');
+        for _ in 0..3 {
+            assert_eq!(s.read(0x00_C0CF), b'P');
+            assert_eq!(s.read(0x00_C0CE), VERSION);
+        }
     }
 
     #[test]
@@ -696,14 +783,14 @@ mod tests {
     fn audit_read_returns_proposals_and_verdicts() {
         let mut s = System::new(vec![0xEE; 0x2_0000], 2);
         s.reset();
-        let echo = Echo::scripted([Event::Propose(Action::KeyInject(b'Y'))]);
+        let echo = Echo::scripted([Event::Propose(Action::SoftSwitch { addr: 0xC051, write: None })]);
         s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(echo))));
         s.write(0x00_C02D, 0x10);
         s.write(0x00_C0C4, 0xFF);
         s.slots[4].as_mut().unwrap().tick(0);
         assert_eq!(s.read(0x00_C0C0) & status::PROPOSAL, status::PROPOSAL);
         let f = page1(&mut s);
-        assert_eq!((f[0], f[2], f[HEADER], f[HEADER + 1]), (1, op::PROPOSE, 4, b'Y'));
+        assert_eq!((f[0], f[2], f[HEADER], f[HEADER + 1]), (1, op::PROPOSE, 3, 0x51));
         request(&mut s, op::RESULT, &[1, 0, 1, 0], crc16(&[1, 0, 1, 0]));
         s.write(0x00_C0C4, cause::PROPOSAL);
         request(&mut s, op::RESULT, &[1, 0, 0, 0], crc16(&[1, 0, 0, 0]));
@@ -716,7 +803,7 @@ mod tests {
         assert_eq!(f[2], op::AUDIT);
         // [kind, seq lo, seq hi, detail]: 1 proposed (detail = action kind), 2 verdict.
         assert_eq!(&f[4..6], &[8, 0]);
-        assert_eq!(&f[HEADER..HEADER + 4], &[1, 1, 0, 4]);
+        assert_eq!(&f[HEADER..HEADER + 4], &[1, 1, 0, 3]);
     }
 
     #[test]
@@ -725,5 +812,60 @@ mod tests {
         // closed set has MOUSE_TO (display pixels) and no SCREEN_CAPTURE.
         let a = Action::MouseTo { x: 0x0123, y: 0x0045, button: true };
         assert_eq!(a.encode(), vec![6, 0x23, 0x01, 0x45, 0x00, 1]);
+    }
+
+    fn grant(s: &mut System) -> u8 {
+        let c = s.read(0x00_C0C7);
+        s.write(0x00_C0C8, c ^ 0xFF);
+        s.write(0x00_C0C8, CAP_DMA);
+        s.read(0x00_C0C8)
+    }
+
+    #[test]
+    fn no_grant_and_no_audit_read_while_a_proposal_is_outstanding() {
+        let mut s = System::new(vec![0xEE; 0x2_0000], 2);
+        s.reset();
+        let echo = Echo::scripted([Event::Propose(Action::SoftSwitch { addr: 0xC051, write: None })]);
+        s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(echo)).with_dma_switch(true)));
+        s.write(0x00_C02D, 0x10);
+        s.write(0x00_C0C4, 0xFF);
+        s.slots[4].as_mut().unwrap().tick(0);
+        assert_eq!(grant(&mut s), 0, "granted while the agent was mid-action");
+        s.write(0x00_C0C4, cause::PROPOSAL);
+        request(&mut s, op::AUDIT_READ, &[], 0xFFFF);
+        s.slots[4].as_mut().unwrap().tick(0);
+        assert_eq!(page1(&mut s)[HEADER], error::AGENT_BUSY);
+        s.write(0x00_C0C4, cause::ERROR);
+        request(&mut s, op::RESULT, &[1, 0, 0, 0], crc16(&[1, 0, 0, 0]));
+        assert_eq!(grant(&mut s), CAP_DMA, "paused agent: grant works");
+    }
+
+    #[test]
+    fn control_soft_reset_revokes_grants_and_leaves_irq_disabled() {
+        let mut s = System::new(vec![0xEE; 0x2_0000], 2);
+        s.reset();
+        s.insert_card(4, Box::new(Pythia::new(4).with_dma_switch(true)));
+        s.write(0x00_C02D, 0x10);
+        assert_eq!(grant(&mut s), CAP_DMA);
+        s.write(0x00_C0C1, control::IRQ_ENABLE | control::SOFT_RESET);
+        assert_eq!(s.read(0x00_C0C8), 0, "grant survived soft reset");
+        assert_eq!(s.read(0x00_C0C1) & control::IRQ_ENABLE, 0);
+        assert!(!s.irq_line());
+    }
+
+    #[test]
+    fn challenge_sequence_is_reproducible_from_the_seed() {
+        let seq = |seed| {
+            let mut s = System::new(vec![0xEE; 0x2_0000], 2);
+            s.insert_card(4, Box::new(Pythia::new(4).with_seed(seed)));
+            s.write(0x00_C02D, 0x10);
+            let mut v = vec![];
+            for _ in 0..4 { v.push(s.read(0x00_C0C7)); s.reset(); }
+            v
+        };
+        assert_eq!(seq(7), seq(7));
+        assert_ne!(seq(7), seq(8));
+        let v = seq(7);
+        assert!(v.windows(2).any(|w| w[0] != w[1]), "challenge changes per reset: {v:?}");
     }
 }
