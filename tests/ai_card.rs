@@ -1313,6 +1313,50 @@ fn the_agent_sees_the_basic_program_and_steps_in_its_history() {
     assert!(log.contains(&(Kind::Action, r#"type "10 HGR\n""#.into())), "{log:?}");
 }
 
+/// Ground truth each step: whether Applesoft is running or at the prompt,
+/// and the text screen as text even when hi-res hides it; `done` over a
+/// visible error is turned back once.
+#[test]
+fn the_agent_is_told_of_errors_hidden_behind_graphics() {
+    let _serial = serial();
+    use iigs::pythia_host::{boot_rom01_to_applesoft, declare_driver_memory, grant_input, pump, request, Step};
+    use iigs::slot::pythia::{http::Http, op, Pythia};
+    let Ok(rom) = std::fs::read("roms/rom01.bin") else {
+        eprintln!("skipped: needs roms/rom01.bin");
+        return;
+    };
+    let (url, got) = scripted_server(vec![
+        r#"{"thought":"t","action":"type","text":"10 HGR2\n20 HCLS\nRUN\n"}"#.into(),
+        r#"{"action":"done","answer":"looks fine"}"#.into(),
+        r#"{"thought":"t","action":"type","text":"20 GOTO 20\nRUN\n"}"#.into(),
+        r#"{"action":"done","answer":"OK"}"#.into(),
+    ]);
+    let mut m = Machine::new(iigs::machine::normalize_rom(rom), 2);
+    boot_rom01_to_applesoft(&mut m);
+    let http = Http::new(&url, "vlm").with_vision().with_applesoft_listing();
+    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http))));
+    grant_input(&mut m, 4);
+    declare_driver_memory(&mut m, 4);
+    request(&mut m, 4, op::PROMPT, b"draw");
+    request(&mut m, 4, op::AGENT, b"");
+    let t = std::time::Instant::now();
+    let answer = loop {
+        assert!(t.elapsed().as_secs() < 30, "agent never finished");
+        m.run_frame();
+        match pump(&mut m, 4) {
+            Step::Done(a) => break a,
+            Step::Failed(e) => panic!("{e}"),
+            _ => {}
+        }
+    };
+    let bodies: Vec<String> = got.try_iter().map(|v| v["messages"].to_string()).collect();
+    assert_eq!(answer, "OK", "done over a visible error was turned back: {}", bodies.get(1).map(|b| b.split("data:image").next().unwrap_or("")).unwrap_or(""));
+    assert!(bodies[1].contains("SYNTAX ERROR IN 20"), "error shown though HGR2 hides it: {:.1500}", bodies[1]);
+    assert!(bodies[1].contains("Applesoft: stopped at the ] prompt"), "{:.1500}", bodies[1]);
+    assert!(bodies[2].contains("not done"), "the turned-back done is in the history: {:.1500}", bodies[2]);
+    assert!(bodies[3].contains("Applesoft: running (line 20)"), "{:.1500}", bodies[3]);
+}
+
 /// A step that spends its whole budget thinking (empty answer) is retried
 /// with a note, not the end of the run.
 #[test]

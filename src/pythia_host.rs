@@ -20,11 +20,12 @@ pub const HOOK: u16 = 0x0300; // the KSW input routine
 pub const HEAD: u16 = 0x0380; // queue read index
 pub const TAIL: u16 = 0x0381; // queue write index
 pub const QBUF: u16 = 0x0386; // 16-byte ring
+pub const WAITING: u16 = 0x0396; // $FF while the hook waits for a key (readable)
 pub const KSW_SAVED: u16 = 0x0384; // the ROM's KSW, restored by release_input
 pub const QLEN: u16 = 16;
 /// The whole of page 3 is the driver's: protect it from the agent.
 pub const DRIVER_LO: u16 = 0x0300;
-pub const DRIVER_HI: u16 = 0x03FF;
+pub const DRIVER_HI: u16 = 0x0395; // hook + queue; WAITING ($0396) stays readable
 
 /// KSW input hook (6502, Applesoft runs in emulation mode). It spins on the
 /// driver's queue and returns each key with its high bit set — never reading
@@ -39,8 +40,11 @@ tail = $0381
 xsave = $0382
 ksave = $0383
 buf  = $0386
+waiting = $0396         ; $FF while the guest waits here for a key
 hook:
     stx xsave
+    lda #$FF
+    sta waiting
 wait:
     lda head            ; the agent's queue first,
     cmp tail
@@ -58,6 +62,7 @@ fromq:
     and #$0F
     sta head
     ldx xsave
+    stz waiting
     lda ksave
 out:
     ora #$80

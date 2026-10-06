@@ -385,6 +385,46 @@ fn applesoft_program(tx: &Sender<Event>, results: &Receiver<(u8, u8, Vec<u8>)>) 
     Ok(list(&mem, start))
 }
 
+/// Applesoft's run state (CURLIN $75/$76: high byte $FF = direct mode) and
+/// text page 1 as text: it holds error messages even while HGR hides it.
+fn applesoft_state(tx: &Sender<Event>, results: &Receiver<(u8, u8, Vec<u8>)>) -> Result<(String, String), String> {
+    let c = read_mem(tx, results, 0x75, 2)?;
+    let waiting = read_mem(tx, results, crate::pythia_host::WAITING as u32, 1)?.first() == Some(&0xFF);
+    let cv = read_mem(tx, results, 0x25, 1)?.first().copied().unwrap_or(0) as usize; // cursor row
+    let mut page = Vec::new();
+    while page.len() < 0x400 {
+        page.extend(read_mem(tx, results, 0x400 + page.len() as u32, (0x400 - page.len()).min(200) as u16)?);
+    }
+    let rows: Vec<String> = (0..24).map(|r| {
+        let a = crate::video::text_addr(false, r) - 0x400;
+        page[a..a + 40].iter().map(|&b| screen_char(b)).collect::<String>().trim_end().to_string()
+    }).collect();
+    // Drop leading/trailing blank rows; keep the rest in place.
+    let first = rows.iter().position(|r| !r.is_empty()).unwrap_or(rows.len());
+    let last = rows.iter().rposition(|r| !r.is_empty()).map_or(0, |i| i + 1);
+    // CURLIN keeps the last line run until the next direct-mode line is
+    // read, so "at the prompt" comes from the hook's waiting flag plus a
+    // ] at the start of the cursor's row.
+    let prompt = rows.get(cv).is_some_and(|r| r.starts_with(']'));
+    let state = match (waiting, c.as_slice()) {
+        (true, _) if prompt => "stopped at the ] prompt (no program running)".to_string(),
+        (true, [lo, hi]) => format!("running line {}, waiting for keyboard input (GET/INPUT)", u16::from_le_bytes([*lo, *hi])),
+        (false, [lo, hi]) if *hi != 0xFF => format!("running (line {})", u16::from_le_bytes([*lo, *hi])),
+        _ => "busy".to_string(),
+    };
+    Ok((state, rows.get(first..last).map(|r| r.join("\n")).unwrap_or_default()))
+}
+
+/// An Apple II text-screen byte as the ASCII character it shows.
+fn screen_char(b: u8) -> char {
+    let c = match b {
+        0x00..=0x7F => { let c = b & 0x3F; if c < 0x20 { c + 0x40 } else { c } } // inverse/flash
+        0x80..=0x9F => b - 0x40,
+        _ => b & 0x7F,
+    };
+    if (0x20..0x7F).contains(&c) { c as char } else { ' ' }
+}
+
 /// Consecutive stuck-key rewinds before the failure is kept in the history.
 const REWINDS: u32 = 3;
 
@@ -395,11 +435,31 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiv
     use crate::agent_panel::Kind::*;
     let mut history: Vec<String> = Vec::new();
     let mut rewinds = 0;
+    // The error visible on the text screen this step, and how many `done`s
+    // in a row were turned back over one.
+    let mut error_line: Option<String> = None;
+    let mut turned_back = 0;
     for _ in 0..job.max_steps {
         let past = if job.context.is_empty() { String::new() } else { format!("Earlier:\n{}\n", job.context) };
         let program = if job.listing {
             let p = applesoft_program(tx, results)?;
-            format!("Program in memory (LIST):\n{}\n", if p.trim().is_empty() { "(none)" } else { p.trim_end() })
+            // Let what was just typed take effect: a program that stops
+            // within ~2 s (an error, say) is reported stopped, not running.
+            let mut st = applesoft_state(tx, results)?;
+            for _ in 0..8 {
+                if !st.0.starts_with("running") { break; }
+                std::thread::sleep(Duration::from_millis(250));
+                st = applesoft_state(tx, results)?;
+            }
+            let (state, text) = st;
+            // An error counts only once the program has stopped: one left on
+            // screen under a running program is stale.
+            error_line = if state.starts_with("running") { None } else {
+                text.lines().rev().find(|l| l.contains("ERROR")).map(|l| l.trim().to_string())
+            };
+            format!("Program in memory (LIST):\n{}\nApplesoft: {state}\n\
+                Text screen (as text; hidden while hi-res graphics show):\n{}\n",
+                if p.trim().is_empty() { "(none)" } else { p.trim_end() }, text.trim_end())
         } else { String::new() };
         let user = format!("{past}Goal: {}\n{program}Actions so far:\n{}", job.prompt,
             if history.is_empty() { "(none)".into() } else { history.join("\n") });
@@ -441,10 +501,19 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiv
         });
         match step {
             Step::Done(answer) => {
+                // Not done while the screen shows an error, unless the model
+                // insists (twice in a row).
+                if let Some(err) = error_line.as_ref().filter(|_| turned_back < 2) {
+                    turned_back += 1;
+                    note(sh, Problem, format!("not done: the text screen shows {err}"));
+                    history.push(format!("- reported done, but not done: the text screen shows \"{err}\". Fix the program, RUN it, and check again."));
+                    continue;
+                }
                 let _ = tx.send(Event::Tokens { text: to_ascii(&answer), last: true });
                 return Ok(());
             }
             Step::Keys(keys) => {
+                turned_back = 0;
                 let mut outcome = "executed".to_string();
                 let mut sent = Vec::new();
                 let mut stuck = false;
