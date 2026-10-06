@@ -4,6 +4,19 @@ use crate::cpu::Cpu;
 use crate::iwm::{Disk525, Order};
 use crate::system::System;
 
+/// Put a ROM dump into bank order (lowest bank first, $FF last).
+///
+/// The ROM's A16 is the FPI's ROMOE/A16 output (sheet 6), and the schematic
+/// doesn't say which level selects bank $FF, so dumps read off the chip turn
+/// up in either order. The bank that holds the 6502 reset vector is $FF.
+pub fn normalize_rom(mut rom: Vec<u8>) -> Vec<u8> {
+    let vec_at = |r: &[u8], bank_end: usize| u16::from_le_bytes([r[bank_end - 4], r[bank_end - 3]]);
+    if rom.len() == 0x2_0000 && vec_at(&rom, 0x2_0000) == 0 && vec_at(&rom, 0x1_0000) >= 0xC000 {
+        rom.rotate_left(0x1_0000);
+    }
+    rom
+}
+
 pub struct Machine {
     pub cpu: Cpu,
     pub sys: System,
@@ -49,6 +62,19 @@ mod tests {
         rom[0x1_FFFC] = 0x00;
         rom[0x1_FFFD] = 0xE0;
         rom
+    }
+
+    #[test]
+    fn rom_dumps_in_chip_order_are_put_in_bank_order() {
+        let mut swapped = vec![0u8; 0x2_0000];
+        swapped[0xFFFC] = 0x62;
+        swapped[0xFFFD] = 0xFA;
+        swapped[0x1_0000] = 0xFE;
+        let r = normalize_rom(swapped);
+        assert_eq!((r[0x1_FFFC], r[0x1_FFFD]), (0x62, 0xFA));
+        assert_eq!(r[0], 0xFE);
+        let ordered = rom_with(&[0xDB]);
+        assert_eq!(normalize_rom(ordered.clone()), ordered);
     }
 
     #[test]

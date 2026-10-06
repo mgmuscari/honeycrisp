@@ -55,7 +55,7 @@ fn build_machine(args: &Args) -> Result<Machine, String> {
     if rom.len() != 0x2_0000 && rom.len() != 0x4_0000 {
         return Err(format!("ROM must be 128 KB or 256 KB, got {} bytes", rom.len()));
     }
-    let mut m = Machine::new(rom, (args.ram_kb / 64).max(2));
+    let mut m = Machine::new(iigs::machine::normalize_rom(rom), (args.ram_kb / 64).max(2));
     for (i, d) in args.disks.iter().enumerate() {
         if let Some(p) = d {
             let img = std::fs::read(p).map_err(|e| format!("{p}: {e}"))?;
