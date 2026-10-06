@@ -174,6 +174,19 @@ driver executes it only if policy allows, and returns the result. Policy
   language-card remapping, with `$C0xx` aliases in banks 00/01/E0/E1 folded, and
   every byte of a multi-byte access. Never against the logical address the model
   supplied.
+- **Memory writes are confined by default** (triad: deferred execution).
+  Any write to ordinary RAM can plant 65816 code that runs later, when no
+  proposal is outstanding, and from the CPU side the card can't tell it apart
+  from the driver. So `WRITE_MEM` defaults to `$E0`/`$E1` display memory plus
+  data regions the driver declares at grant time.
+- **Code-equivalent capabilities:** `CAP_MEMORY` (writes to all RAM outside the
+  deny set), `CAP_INPUT` (typing into the monitor or BASIC is code) and
+  `CAP_TOOLBOX`. Their grant prompts say so plainly. **Honest limit:** once any
+  code-equivalent capability is granted, software containment is over; what
+  still holds is the card's DMA policy and the physical DMA switch.
+- **`SOFT_SWITCH` is an enumerated allowlist of display switches**, not a
+  range: never ADB `$C026`, disk `$C031`, RTC/border `$C033`/`$C034`,
+  interrupt enables, or memory-map switches.
 - **Reads of the I/O page are actions.** `READ_MEM` that decodes to I/O has side
   effects and is denied unless allowed.
 - **A mandatory deny set** that no allowlist can lift, enforced by the *card*
