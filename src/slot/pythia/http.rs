@@ -325,7 +325,7 @@ fn action_schema_for(dma: bool, line_mode: bool) -> serde_json::Value {
     let mut kinds = vec!["type", "key"];
     if dma { kinds.extend(["peek", "poke"]); }
     if line_mode { kinds.push("wait"); }
-    kinds.push("done");
+    kinds.extend(["note", "patch", "done"]);
     serde_json::json!({
         "type": "object",
         "properties": {
@@ -381,7 +381,8 @@ Trust it over your reading of the image for any text; use the image for graphics
         p.push_str("- MACHINE STATE: whether Applesoft is running, and the BASIC program in memory as LIST shows it. \
 Trust it over what you remember typing.\n");
     }
-    p.push_str("- HISTORY: your earlier actions and their results, oldest first. It is the past: \
+    p.push_str("- NOTEBOOK: notes you wrote yourself with do \"note\", kept across turns.\n\
+- HISTORY: your earlier actions and their results, oldest first. It is the past: \
 never assume the screen still shows what it showed before.\n\n\
 You act through commands of your own: ");
     p.push_str(if job.dma { "the keyboard, and reading and writing memory.\n\n" } else { "the keyboard.\n\n" });
@@ -404,6 +405,11 @@ Text page 1 is $0400-$07FF (screen codes A0-DF are normal text), hi-res page 1 $
     if job.line_mode {
         p.push_str("- do \"wait\": input is seconds to let the machine run (loading, an animation), 1-30.\n");
     }
+    p.push_str("- do \"note\": input is a note for your notebook (a plan, a memory layout, addresses, findings). \
+The notebook is shown to you every turn; your thoughts are not, so write down anything you will need later.\n\
+- do \"patch\": input is a unified diff that edits the notebook: one or more hunks, each starting with @@, \
+lines beginning with a space are unchanged context, \"-\" removes a line, \"+\" adds one; context and \
+removed lines must match the notebook exactly. A hunk with only \"+\" lines appends.\n");
     p.push_str("- do \"done\": input says in a sentence what was achieved. It ends the session for good: \
 only when the goal is fully and visibly reached.\n\n\
 Rules: one action per turn. Describe only what is actually on the screen, not what you expect from \
@@ -450,6 +456,10 @@ enum Step {
     Poke(u32, Vec<u8>),
     /// Let the machine run this many seconds (1-30), then look again.
     Wait(u64),
+    /// Write to the notebook, kept across turns.
+    Note(String),
+    /// Edit the notebook with unified-diff hunks.
+    Patch(String),
     Done(String),
 }
 
@@ -498,6 +508,7 @@ fn parse(content: &str, line_mode: bool) -> Result<Step, String> {
             "key" => f["key"] = serde_json::json!(input.trim()),
             "wait" => f["seconds"] = serde_json::json!(input.split(|c: char| !c.is_ascii_digit()).find(|t| !t.is_empty()).and_then(|t| t.parse::<u64>().ok())),
             "done" => f["answer"] = serde_json::json!(input),
+            "note" | "patch" => f["note"] = serde_json::json!(input),
             "peek" | "poke" => {
                 let (addr, rest) = input.trim().split_once(char::is_whitespace).unwrap_or((input.trim(), ""));
                 f["addr"] = serde_json::json!(addr);
@@ -562,6 +573,14 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
             }
             Ok(Step::Done(a.to_string()))
         }
+        Some("note") => match v["note"].as_str().map(str::trim).filter(|n| !n.is_empty()) {
+            Some(n) => Ok(Step::Note(n.to_string())),
+            None => Err("a note with nothing in it".into()),
+        },
+        Some("patch") => match v["note"].as_str().filter(|n| !n.trim().is_empty()) {
+            Some(d) => Ok(Step::Patch(d.to_string())),
+            None => Err("a patch with nothing in it".into()),
+        },
         Some("wait") => Ok(Step::Wait(v["seconds"].as_u64().unwrap_or(2).clamp(1, 30))),
         Some("peek") => {
             let len = v["len"].as_u64().filter(|&n| (1..=240).contains(&n)).ok_or("peek len must be 1-240")?;
@@ -772,6 +791,7 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiv
     use crate::agent_panel::Kind::*;
     let mut history = super::history::History::default();
     let mut last_frame: Option<Frame> = None;
+    let mut notebook = super::history::Notebook::default();
     let mut rewinds = 0;
     // The error visible on the text screen this step, and how many `done`s
     // in a row were turned back over one.
@@ -793,6 +813,8 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiv
         let mut user = String::new();
         if !job.context.is_empty() { user.push_str(&format!("EARLIER SESSIONS:\n{}\n\n", job.context)); }
         user.push_str(&format!("GOAL: {}\n\n", job.prompt));
+        let notes = notebook.render();
+        user.push_str(&format!("NOTEBOOK (your own notes, kept across turns):\n{}\n\n", if notes.is_empty() { "(empty)" } else { &notes }));
         if frame.is_some() {
             user.push_str(&format!("SCREEN (the attached image, as it is now):\nDisplay: {}\n", display_name(mode)));
             if let Some(c) = &change { user.push_str(&format!("{c}\n")); }
@@ -875,6 +897,8 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiv
             Step::Done(a) => format!("done: {a}"),
             Step::Peek(a, n) => format!("peek ${a:06X} {n}"),
             Step::Wait(n) => format!("wait {n} s"),
+            Step::Note(n) => format!("note: {n}"),
+            Step::Patch(d) => format!("patch notebook:\n{d}"),
             Step::Poke(a, d) => format!("poke ${a:06X} {}", hex(d)),
         });
         match step {
@@ -889,6 +913,19 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiv
                 }
                 let _ = tx.send(Event::Tokens { text: to_ascii(&answer), last: true });
                 return Ok(());
+            }
+            Step::Patch(d) => {
+                match notebook.patch(&d) {
+                    Ok(()) => history.push(&thought, "patched the notebook"),
+                    Err(e) => {
+                        note(sh, Problem, format!("patch failed: {e}"));
+                        history.push(&thought, format!("notebook patch failed: {e}"));
+                    }
+                }
+            }
+            Step::Note(n) => {
+                notebook.add(&n);
+                history.push(&thought, format!("noted: {}", n.chars().take(60).collect::<String>()));
             }
             Step::Wait(n) => {
                 std::thread::sleep(Duration::from_secs(n));
@@ -1122,6 +1159,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn note_is_an_action_in_every_mode() {
+        for (dma, line) in [(false, false), (false, true), (true, true)] {
+            let kinds = action_schema_for(dma, line)["properties"]["do"]["enum"].clone();
+            assert!(kinds.as_array().unwrap().contains(&serde_json::json!("note")));
+        }
+        let p = |d: &str, i: &str| parse(&serde_json::json!({"screen":"s","thought":"t","do":d,"input":i}).to_string(), true);
+        assert_eq!(p("note", "Code at $6000."), Ok(Step::Note("Code at $6000.".into())));
+        assert_eq!(p("patch", "@@\n-a\n+b"), Ok(Step::Patch("@@\n-a\n+b".into())));
+        assert!(action_schema_for(false, true)["properties"]["do"]["enum"].as_array().unwrap().contains(&serde_json::json!("patch")));
+        assert!(p("note", " ").is_err());
+    }
+
+    #[test]
     fn a_reasoning_effort_is_sent_when_set() {
         let body = request_body("m", 1, None, "u", None, None);
         let v: serde_json::Value = serde_json::from_str(&add_reasoning(body.clone(), "high")).unwrap();
@@ -1138,9 +1188,9 @@ mod tests {
         assert_eq!(keys, ["screen", "thought", "do", "input"], "read, think, choose, then the one payload");
         assert_eq!(s["required"], serde_json::json!(["screen", "thought", "do", "input"]));
         assert!(!s.to_string().contains("anyOf"));
-        assert_eq!(s["properties"]["do"]["enum"], serde_json::json!(["type", "key", "wait", "done"]));
-        assert_eq!(action_schema_for(false, false)["properties"]["do"]["enum"], serde_json::json!(["type", "key", "done"]));
-        assert_eq!(action_schema_for(true, true)["properties"]["do"]["enum"], serde_json::json!(["type", "key", "peek", "poke", "wait", "done"]));
+        assert_eq!(s["properties"]["do"]["enum"], serde_json::json!(["type", "key", "wait", "note", "patch", "done"]));
+        assert_eq!(action_schema_for(false, false)["properties"]["do"]["enum"], serde_json::json!(["type", "key", "note", "patch", "done"]));
+        assert_eq!(action_schema_for(true, true)["properties"]["do"]["enum"], serde_json::json!(["type", "key", "peek", "poke", "wait", "note", "patch", "done"]));
         assert_eq!(s["properties"]["screen"]["maxLength"], 400);
         assert_eq!(s["properties"]["thought"]["maxLength"], 400);
         assert_eq!(s["properties"]["input"]["maxLength"], 2000);

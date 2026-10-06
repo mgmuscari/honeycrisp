@@ -89,9 +89,103 @@ impl History {
     }
 }
 
+/// The notebook holds at most this many characters; oldest notes go first.
+pub const NOTEBOOK_MAX: usize = 3000;
+
+/// The agent's own notes (its plan, memory layout, findings), kept across
+/// turns: unlike a thought, the notebook is not dropped from the next
+/// prompt. One text document: `add` appends, `patch` edits it with
+/// unified-diff hunks.
+#[derive(Default)]
+pub struct Notebook {
+    lines: Vec<String>,
+}
+
+impl Notebook {
+    pub fn add(&mut self, note: &str) {
+        let note = note.trim();
+        if note.is_empty() { return; }
+        self.lines.extend(note.lines().map(|l| l.trim_end().to_string()));
+        self.bound();
+    }
+
+    /// Apply unified-diff hunks ("@@" headers; ' ' context, '-' remove,
+    /// '+' add). A hunk with no context or removals appends. All hunks
+    /// apply or none do.
+    pub fn patch(&mut self, diff: &str) -> Result<(), String> {
+        let mut hunks: Vec<Vec<&str>> = vec![];
+        for line in diff.lines() {
+            if line.starts_with("@@") { hunks.push(vec![]); continue; }
+            if line.starts_with("---") || line.starts_with("+++") { continue; }
+            if hunks.is_empty() { hunks.push(vec![]); }
+            hunks.last_mut().unwrap().push(line);
+        }
+        hunks.retain(|h| h.iter().any(|l| !l.trim().is_empty()));
+        if hunks.is_empty() { return Err("empty patch: give @@ hunks with ' ' context, '-' and '+' lines".into()); }
+        let mut lines = self.lines.clone();
+        for (n, h) in hunks.iter().enumerate() {
+            let (mut old, mut new) = (vec![], vec![]);
+            for l in h {
+                match l.chars().next() {
+                    Some('-') => old.push(l[1..].trim_end().to_string()),
+                    Some('+') => new.push(l[1..].trim_end().to_string()),
+                    Some(' ') => { old.push(l[1..].trim_end().to_string()); new.push(l[1..].trim_end().to_string()); }
+                    _ => { old.push(l.trim_end().to_string()); new.push(l.trim_end().to_string()); }
+                }
+            }
+            if old.is_empty() { lines.extend(new); continue; }
+            let at = (0..=lines.len().saturating_sub(old.len())).find(|&i| lines.get(i..i + old.len()) == Some(&old[..]))
+                .ok_or_else(|| {
+                    let missing = old.iter().find(|o| !lines.contains(o)).unwrap_or(&old[0]);
+                    format!("hunk {}: these lines are not in the notebook as written (first missing: {missing:?}); nothing was changed", n + 1)
+                })?;
+            lines.splice(at..at + old.len(), new);
+        }
+        self.lines = lines;
+        self.bound();
+        Ok(())
+    }
+
+    fn bound(&mut self) {
+        while self.render().len() > NOTEBOOK_MAX && self.lines.len() > 1 { self.lines.remove(0); }
+    }
+
+    pub fn render(&self) -> String { self.lines.join("\n") }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_notebook_takes_unified_diff_patches() {
+        let mut n = Notebook::default();
+        n.add("Layout:\ncode at $6000\nbuffers at $8000");
+        n.patch("@@ -1,3 +1,4 @@\n Layout:\n-code at $6000\n+code at $6000-$67FF\n+command table at $6800\n buffers at $8000").unwrap();
+        assert_eq!(n.render(), "Layout:\ncode at $6000-$67FF\ncommand table at $6800\nbuffers at $8000");
+        // Two hunks; a hunk with only additions appends.
+        n.patch("@@\n-buffers at $8000\n+buffers at $9000\n@@\n+TODO: clock command").unwrap();
+        assert!(n.render().ends_with("buffers at $9000\nTODO: clock command"));
+        // A hunk that doesn't match fails the whole patch and changes nothing.
+        let before = n.render();
+        let e = n.patch("@@\n-buffers at $9000\n+x\n@@\n-no such line\n+y").unwrap_err();
+        assert!(e.contains("no such line"), "{e}");
+        assert_eq!(n.render(), before);
+        assert!(n.patch("").is_err(), "an empty patch is an error");
+    }
+
+    #[test]
+    fn the_notebook_keeps_notes_across_turns_and_stays_bounded() {
+        let mut n = Notebook::default();
+        assert_eq!(n.render(), "");
+        n.add("Layout: code at $6000, buffers at $8000.");
+        n.add("Command table at $6800.");
+        assert_eq!(n.render(), "Layout: code at $6000, buffers at $8000.\nCommand table at $6800.");
+        for i in 0..200 { n.add(&format!("note {i} {}", "x".repeat(50))); }
+        assert!(n.render().len() <= NOTEBOOK_MAX);
+        assert!(n.render().contains("note 199"), "newest kept");
+        assert!(!n.render().contains("Layout"), "oldest trimmed first");
+    }
 
     #[test]
     fn only_the_latest_step_keeps_its_thought() {
