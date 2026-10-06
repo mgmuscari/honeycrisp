@@ -119,14 +119,15 @@ pub enum Action {
     KeyInject(u8),
     /// `call` is the toolbox call number (function << 8 | tool set).
     ToolboxCall { call: u16, params: Vec<u8> },
-    ScreenCapture,
+    /// Move the pointer to (x, y) in display pixels, button state.
+    MouseTo { x: u16, y: u16, button: bool },
 }
 
 impl Action {
     /// PROPOSE payload: kind byte, then the fields little-endian.
     /// 1 READ_MEM addr24 len16 · 2 WRITE_MEM addr24 len16 data ·
     /// 3 SOFT_SWITCH addr16 rw(0 read, 1 write) value · 4 KEY_INJECT key ·
-    /// 5 TOOLBOX_CALL call16 params · 6 SCREEN_CAPTURE
+    /// 5 TOOLBOX_CALL call16 params · 6 MOUSE_TO x16 y16 button
     pub fn encode(&self) -> Vec<u8> {
         let a24 = |a: u32| [a as u8, (a >> 8) as u8, (a >> 16) as u8];
         match self {
@@ -140,7 +141,9 @@ impl Action {
             }
             Action::KeyInject(k) => vec![4, *k],
             Action::ToolboxCall { call, params } => [&[5][..], &call.to_le_bytes(), params].concat(),
-            Action::ScreenCapture => vec![6],
+            Action::MouseTo { x, y, button } => {
+                [&[6][..], &x.to_le_bytes(), &y.to_le_bytes(), &[*button as u8]].concat()
+            }
         }
     }
 }
@@ -714,5 +717,13 @@ mod tests {
         // [kind, seq lo, seq hi, detail]: 1 proposed (detail = action kind), 2 verdict.
         assert_eq!(&f[4..6], &[8, 0]);
         assert_eq!(&f[HEADER..HEADER + 4], &[1, 1, 0, 4]);
+    }
+
+    #[test]
+    fn action_vocabulary_encodes_mouse_to_and_has_no_screen_capture() {
+        // docs/inquiry/ai-card.md §4: perception is the video output, so the
+        // closed set has MOUSE_TO (display pixels) and no SCREEN_CAPTURE.
+        let a = Action::MouseTo { x: 0x0123, y: 0x0045, button: true };
+        assert_eq!(a.encode(), vec![6, 0x23, 0x01, 0x45, 0x00, 1]);
     }
 }
