@@ -12,3 +12,4 @@ pub mod sound;
 pub mod scc;
 pub mod iwm;
 pub mod system;
+pub mod asm;
