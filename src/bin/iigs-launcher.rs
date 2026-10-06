@@ -196,8 +196,18 @@ fn private_copy(cfg: &Config, original: &str) -> Result<PathBuf, String> {
     Ok(dest)
 }
 
+/// Where a machine's output (the agent's log among it) goes.
+fn log_path(cfg: &Config) -> PathBuf {
+    support_dir().join("logs").join(format!("{}.log", safe_dir_name(&cfg.name)))
+}
+
 fn launch(cfg: &Config) -> Result<Child, String> {
     let mut cmd = Command::new(emulator_path());
+    let log = log_path(cfg);
+    if let Some(dir) = log.parent() { std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?; }
+    let out = std::fs::File::create(&log).map_err(|e| format!("{}: {e}", log.display()))?;
+    let err = out.try_clone().map_err(|e| e.to_string())?;
+    cmd.stdout(out).stderr(err);
     if let Some(rom) = &cfg.rom {
         cmd.arg("--rom").arg(rom);
     }
@@ -533,7 +543,7 @@ impl App {
                 let cfg = self.saved.configs[idx].clone();
                 match launch(&cfg) {
                     Ok(child) => {
-                        self.status = format!("started {}", cfg.name);
+                        self.status = format!("started {}  (log: {})", cfg.name, log_path(&cfg).display());
                         self.running.push(Running { name: cfg.name, child });
                     }
                     Err(e) => self.status = e,
@@ -659,6 +669,12 @@ mod tests {
         assert_eq!(a.goal, "PRINT 4");
         assert_eq!(a.input, AgentInput::Applesoft);
         assert!(saved.configs[0].agent_goal.is_none());
+    }
+
+    #[test]
+    fn each_machine_logs_to_its_own_file() {
+        let p = log_path(&Config::new("Beyond Zork / ROM 01"));
+        assert!(p.ends_with("logs/Beyond_Zork___ROM_01.log"), "{}", p.display());
     }
 
     #[test]

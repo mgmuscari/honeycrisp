@@ -333,7 +333,7 @@ fn action_schema_for(dma: bool, line_mode: bool) -> serde_json::Value {
             "screen": { "type": "string", "maxLength": 400 },
             "thought": { "type": "string", "maxLength": 400 },
             "do": { "type": "string", "enum": kinds },
-            "input": { "type": "string", "maxLength": 2000 },
+            "input": { "type": "array", "items": { "type": "string", "maxLength": 239 }, "maxItems": 60 },
         },
         "required": ["screen", "thought", "do", "input"],
         "additionalProperties": false,
@@ -388,9 +388,11 @@ never assume the screen still shows what it showed before.\n\n\
 You act through commands of your own: ");
     p.push_str(if job.dma { "the keyboard, and reading and writing memory.\n\n" } else { "the keyboard.\n\n" });
     p.push_str("Reply with one JSON object of four fields: \"screen\" (what this image shows now, read fresh), \
-\"thought\" (briefly: what to do next and why), \"do\" (the kind of action), and \"input\" (its argument):\n");
+\"thought\" (briefly: what to do next and why), \"do\" (the kind of action), and \"input\" (a list of strings: \
+its argument, one line per string):\n");
     if job.line_mode {
-        p.push_str("- do \"type\": input is what to type, one command per line; each line is entered with RETURN. \
+        p.push_str("- do \"type\": input is what to type, one command or program line per string, e.g. \
+[\"10 PRINT 1\",\"20 GOTO 10\",\"RUN\"]; each is entered with RETURN. Never join lines with | or ;. \
 Only what to type: commands, never descriptions.\n");
     } else {
         p.push_str("- do \"type\": input is the text to type (a newline is RETURN).\n");
@@ -487,7 +489,28 @@ fn parse_step(content: &str) -> Result<Step, String> {
 /// `line_mode` (Applesoft): `lines` are each typed with RETURN, a `text`
 /// gets a final RETURN if it lacks one, and a key name typed as text is
 /// that key. Raw mode types exactly what it is given.
+#[cfg(test)]
 fn parse(content: &str, line_mode: bool) -> Result<Step, String> {
+    parse_with(content, line_mode, false)
+}
+
+/// Applesoft has no use for "|": outside quotes it separates lines the
+/// model ran together ("10 PRINT 1 | 20 GOTO 10").
+fn split_pipes(line: &str) -> Vec<String> {
+    let (mut out, mut cur, mut quoted) = (vec![], String::new(), false);
+    for c in line.chars() {
+        match c {
+            '"' => { quoted = !quoted; cur.push(c) }
+            '|' if !quoted => out.push(std::mem::take(&mut cur).trim().to_string()),
+            _ => cur.push(c),
+        }
+    }
+    out.push(cur.trim().to_string());
+    out.retain(|l| !l.is_empty());
+    out
+}
+
+fn parse_with(content: &str, line_mode: bool, applesoft: bool) -> Result<Step, String> {
     // Take the first complete JSON object; models sometimes follow it with a
     // second action or prose, which is ignored (one action per step).
     let Some(a) = content.find('{') else { return Err(format!("no JSON action in {content:?}")) };
@@ -498,20 +521,30 @@ fn parse(content: &str, line_mode: bool) -> Result<Step, String> {
         .map_err(|e| format!("bad action JSON: {e}"))?;
     // The schema's shape is {do, input}; older shapes ({"action":{"do":..}}
     // and {"action":"type",...}) are still accepted.
-    let v = if let (Some(d), Some(input)) = (v["do"].as_str(), v["input"].as_str()) {
+    // `input` is a list of lines (a bare string is accepted too).
+    let input_lines: Option<Vec<String>> = match &v["input"] {
+        serde_json::Value::Array(a) => Some(a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()),
+        serde_json::Value::String(t) => Some(t.split('\n').map(str::to_string).collect()),
+        _ => None,
+    };
+    let v = if let (Some(d), Some(lines)) = (v["do"].as_str(), input_lines) {
+        let lines: Vec<String> = if applesoft { lines.iter().flat_map(|l| split_pipes(l)).collect() } else { lines };
+        let joined = lines.join("\n");
+        let input = joined.as_str();
         let mut f = serde_json::json!({ "action": d });
         match d {
             "type" if line_mode => {
-                let lines: Vec<&str> = if input.trim().is_empty() { vec![] } else { input.split('\n').collect() };
+                let lines: Vec<&String> = if input.trim().is_empty() { vec![] } else { lines.iter().collect() };
                 f["lines"] = serde_json::json!(lines);
             }
             "type" => f["text"] = serde_json::json!(input),
             "key" => f["key"] = serde_json::json!(input.trim()),
             "wait" => f["seconds"] = serde_json::json!(input.split(|c: char| !c.is_ascii_digit()).find(|t| !t.is_empty()).and_then(|t| t.parse::<u64>().ok())),
-            "done" => f["answer"] = serde_json::json!(input),
+            "done" => f["answer"] = serde_json::json!(lines.iter().map(|l| l.trim()).collect::<Vec<_>>().join(" ")),
             "note" | "patch" => f["note"] = serde_json::json!(input),
             "peek" | "poke" => {
-                let (addr, rest) = input.trim().split_once(char::is_whitespace).unwrap_or((input.trim(), ""));
+                let flat = lines.join(" ");
+                let (addr, rest) = flat.trim().split_once(char::is_whitespace).unwrap_or((flat.trim(), ""));
                 f["addr"] = serde_json::json!(addr);
                 // The length is hex, like every number on this machine.
                 if d == "peek" { f["len"] = serde_json::json!(u64::from_str_radix(rest.trim().trim_start_matches('$'), 16).ok()); } else { f["bytes"] = serde_json::json!(rest.trim()); }
@@ -885,7 +918,7 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiv
         }
         note(sh, Thought, if thought.trim().is_empty() { reason.trim().to_string() } else { thought.trim().to_string() });
         let _ = tx.send(Event::Reasoning(to_ascii(reason.trim())));
-        let step = match parse(&reply, job.line_mode) {
+        let step = match parse_with(&reply, job.line_mode, job.listing) {
             Ok(step) => step,
             Err(e) => {
                 // One bad reply shouldn't end the run: tell the model and go on.
@@ -1161,6 +1194,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn input_is_a_list_of_lines() {
+        // One string made the model invent a separator ("10 ... | 20 ...").
+        let s = action_schema_for(false, true);
+        assert_eq!(s["properties"]["input"]["type"], "array");
+        assert_eq!(s["properties"]["input"]["items"]["type"], "string");
+        let p = |d: &str, i: serde_json::Value| parse(&serde_json::json!({"screen":"s","thought":"t","do":d,"input":i}).to_string(), true);
+        assert_eq!(p("type", serde_json::json!(["10 PRINT 1", "RUN"])), Ok(Step::Keys(b"10 PRINT 1\rRUN\r".to_vec())));
+        assert_eq!(p("key", serde_json::json!(["RETURN"])), Ok(Step::Keys(vec![0x0D])));
+        assert_eq!(p("wait", serde_json::json!(["5"])), Ok(Step::Wait(5)));
+        assert_eq!(p("done", serde_json::json!(["It runs", "and draws."])), Ok(Step::Done("It runs and draws.".into())));
+        assert_eq!(p("note", serde_json::json!(["Layout:", "code at $6000"])), Ok(Step::Note("Layout:\ncode at $6000".into())));
+        assert!(p("type", serde_json::json!([])).is_err());
+    }
+
+    #[test]
+    fn in_applesoft_a_pipe_before_a_line_number_separates_lines() {
+        let job_line = |c: &str| parse_with(c, true, true);
+        let c = serde_json::json!({"screen":"s","thought":"t","do":"type","input":["10 PRINT 1 | 20 GOTO 10 | RUN"]}).to_string();
+        assert_eq!(job_line(&c), Ok(Step::Keys(b"10 PRINT 1\r20 GOTO 10\rRUN\r".to_vec())));
+        // Elsewhere a pipe is just a character.
+        assert_eq!(parse_with(&c, true, false), Ok(Step::Keys(b"10 PRINT 1 | 20 GOTO 10 | RUN\r".to_vec())));
+    }
+
+    #[test]
     fn note_is_an_action_in_every_mode() {
         for (dma, line) in [(false, false), (false, true), (true, true)] {
             let kinds = action_schema_for(dma, line)["properties"]["do"]["enum"].clone();
@@ -1195,7 +1252,7 @@ mod tests {
         assert_eq!(action_schema_for(true, true)["properties"]["do"]["enum"], serde_json::json!(["type", "key", "peek", "poke", "wait", "note", "patch", "done"]));
         assert_eq!(s["properties"]["screen"]["maxLength"], 400);
         assert_eq!(s["properties"]["thought"]["maxLength"], 400);
-        assert_eq!(s["properties"]["input"]["maxLength"], 2000);
+        assert_eq!(s["properties"]["input"]["items"]["maxLength"], 239, "a line, at Applesoft's own limit");
     }
 
     #[test]
