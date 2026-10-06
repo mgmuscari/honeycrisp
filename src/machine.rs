@@ -26,12 +26,13 @@ pub fn normalize_rom(mut rom: Vec<u8>) -> Vec<u8> {
 pub struct Machine {
     pub cpu: Cpu,
     pub sys: System,
+    mouse_button: bool,
 }
 
 impl Machine {
     /// `ram_banks` counts all fast RAM banks (2 = the stock 128 KB board).
     pub fn new(rom: Vec<u8>, ram_banks: usize) -> Self {
-        let mut m = Machine { cpu: Cpu::new(), sys: System::new(rom, ram_banks) };
+        let mut m = Machine { cpu: Cpu::new(), sys: System::new(rom, ram_banks), mouse_button: false };
         m.reset();
         m
     }
@@ -56,6 +57,38 @@ impl Machine {
             return Some(d.to_image());
         }
         self.sys.iwm.disks[drive].as_ref().map(|d| d.to_image())
+    }
+
+    /// Where the guest's mouse firmware has the pointer: the slot 4 mouse
+    /// screen holes ($047C/$057C X, $04FC/$05FC Y), which GS/OS keeps in
+    /// super hi-res pixels (0-639 x 0-199 in 640 mode). None outside SHR.
+    pub fn guest_pointer(&self) -> Option<(u16, u16)> {
+        if self.sys.video.newvideo & 0x80 == 0 { return None; }
+        let f = &self.sys.mem.fast;
+        Some((u16::from_le_bytes([f[0x047C], f[0x057C]]), u16::from_le_bytes([f[0x04FC], f[0x05FC]])))
+    }
+
+    /// Steer the guest pointer toward framebuffer position (`x`, `y`): send
+    /// the difference to where the guest has it, one ADB report at a time
+    /// so nothing overshoots. Outside super hi-res there is no known guest
+    /// position, so only the button is passed through.
+    pub fn mouse_to(&mut self, x: i32, y: i32, button: bool) {
+        use crate::video::{ACTIVE_H, ACTIVE_W, BORDER_X, BORDER_Y};
+        if !self.sys.adb.mouse_idle() { return; }
+        let pressed_changed = button != self.mouse_button;
+        self.mouse_button = button;
+        let Some((gx, gy)) = self.guest_pointer() else {
+            if pressed_changed { self.sys.adb.mouse_move(0, 0, button); }
+            return;
+        };
+        let ty = (y - BORDER_Y as i32).clamp(0, ACTIVE_H as i32 - 1);
+        let line = self.sys.mem.slow[0x1_9D00 + ty as usize];
+        let mut tx = (x - BORDER_X as i32).clamp(0, ACTIVE_W as i32 - 1);
+        if line & 0x80 == 0 { tx /= 2; } // 320 mode: pointer in 320-pixel units
+        let (dx, dy) = (tx - gx as i32, ty - gy as i32);
+        if dx != 0 || dy != 0 || pressed_changed {
+            self.sys.adb.mouse_move(dx, dy, button);
+        }
     }
 
     pub fn insert_disk(&mut self, drive: usize, image: &[u8], name: &str) -> Result<(), String> {

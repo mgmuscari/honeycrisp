@@ -90,6 +90,15 @@ impl Adb {
         self.kbd &= 0x7F;
     }
 
+    pub fn mouse_button(&self) -> bool {
+        self.mouse_button
+    }
+
+    /// No mouse report waiting for the guest to read.
+    pub fn mouse_idle(&self) -> bool {
+        self.mouse.is_empty() && self.mouse_y_next.is_none()
+    }
+
     fn mouse_byte(&self, d: i8) -> u8 {
         (d as u8 & 0x7F) | if self.mouse_button { 0 } else { 0x80 }
     }

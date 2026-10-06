@@ -286,7 +286,8 @@ impl System {
             0xC03F => (self.sound.addr >> 8) as u8,
             0xC041 => self.inten,
             0xC046 => {
-                Self::flag(self.buttons[0]) | (self.intflags & 0x18) | self.irq_line() as u8
+                // NOT-FROM-SCHEMATIC: bit 7 = ADB mouse button down.
+                Self::flag(self.adb.mouse_button()) | (self.intflags & 0x18) | self.irq_line() as u8
             }
             0xC060 => Self::flag(self.buttons[3]),
             0xC061 => Self::flag(self.buttons[0] || self.adb.modifiers & 0x80 != 0),

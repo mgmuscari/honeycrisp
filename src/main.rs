@@ -246,7 +246,6 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
     let _stream = start_audio(audio_q.clone());
     let mut typist = Typist { queue: args.typed.bytes().collect(), wait: args.type_delay };
     let mut screen = vec![0u32; FB_W * FB_H * 2];
-    let mut last_mouse: Option<(f32, f32)> = None;
     while window.is_open() {
         let shift = window.is_key_down(Key::LeftShift) || window.is_key_down(Key::RightShift);
         let ctrl = window.is_key_down(Key::LeftCtrl) || window.is_key_down(Key::RightCtrl);
@@ -269,16 +268,16 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
         }
         m.sys.adb.keys_down = window.get_keys().iter().filter(|k| ascii_for(**k, false, false).is_some()
             || shifted_symbol(**k, false).is_some()).count() as u32;
-        if let Some((x, y)) = window.get_mouse_pos(MouseMode::Discard) {
-            if let Some((lx, ly)) = last_mouse {
-                let (dx, dy) = ((x - lx) as i32, (y - ly) as i32 / 2);
-                let button = window.get_mouse_down(MouseButton::Left);
-                if dx != 0 || dy != 0 || button != m.sys.buttons[0] {
-                    m.sys.adb.mouse_move(dx, dy, button);
-                }
-                m.sys.buttons[0] = button;
-            }
-            last_mouse = Some((x, y));
+        // Absolute pointer: map the host pointer to a framebuffer pixel
+        // (the frame is stretched to the window) and steer the guest there.
+        if let Some((x, y)) = window.get_mouse_pos(MouseMode::Clamp) {
+            let (ww, wh) = window.get_size();
+            let fx = (x * FB_W as f32 / ww.max(1) as f32) as i32;
+            let fy = (y * FB_H as f32 / wh.max(1) as f32) as i32;
+            let button = window.get_mouse_down(MouseButton::Left);
+            m.mouse_to(fx, fy, button);
+            let inside = window.get_mouse_pos(MouseMode::Discard).is_some();
+            window.set_cursor_visibility(!(inside && m.guest_pointer().is_some()));
         }
         typist.tick(m);
         m.run_frame();

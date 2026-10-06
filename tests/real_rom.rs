@@ -92,3 +92,19 @@ fn gsos_reaches_finder(rom: &str) {
     let white = row.iter().filter(|&&p| p == 0xFFFFFF).count();
     assert!(white > 400, "menu bar not drawn ({white} white pixels)");
 }
+
+#[test]
+fn gsos_pointer_follows_absolute_host_position() {
+    let Some(mut m) = load("roms/rom01.bin", "roms/gsos604_System.Disk.po") else { return };
+    for _ in 0..8000 { m.run_frame(); }
+    let bx = iigs::video::BORDER_X as i32;
+    let by = iigs::video::BORDER_Y as i32;
+    // Framebuffer coordinates of super hi-res 640-mode pixels.
+    for (x, y) in [(400, 120), (5, 190), (639, 0), (320, 100)] {
+        for _ in 0..30 {
+            m.mouse_to(bx + x, by + y, false);
+            m.run_frame();
+        }
+        assert_eq!(m.guest_pointer(), Some((x as u16, y as u16)));
+    }
+}
