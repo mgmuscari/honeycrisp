@@ -38,6 +38,9 @@ pub trait SlotCard {
     fn video_frame(&mut self, _px: &[u32], _w: usize, _h: usize) {}
     /// Called as emulated time advances (once per scanline).
     fn tick(&mut self, _now: u64) {}
+    /// A physical control on the card the host/UI can throw (the DMA switch).
+    /// Not reachable from the bus; no register maps to it.
+    fn set_dma_switch(&mut self, _on: bool) {}
     /// /RST.
     fn reset(&mut self) {}
 }

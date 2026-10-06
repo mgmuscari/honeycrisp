@@ -9,6 +9,13 @@ static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 fn serial() -> std::sync::MutexGuard<'static, ()> {
     SERIAL.lock().unwrap_or_else(|e| e.into_inner())
 }
+
+/// Throw the card's physical DMA switch off then on (host-only), the arm
+/// edge the new rule needs after each /RST.
+fn arm_dma(m: &mut Machine, slot: usize) {
+    m.sys.slots[slot].as_mut().unwrap().set_dma_switch(false);
+    m.sys.slots[slot].as_mut().unwrap().set_dma_switch(true);
+}
 use iigs::slot::pythia::backend::{Echo, Event};
 use iigs::slot::pythia::{Action, AuditEntry, Pythia, Verdict};
 
@@ -487,6 +494,7 @@ reset:  sep #$30
     m.reset();
     use iigs::cpu::Bus;
     m.sys.write(0xC02D, 0x10);
+    if switch { arm_dma(&mut m, 4); }
     m.sys.write(0xC037, 0xE1);
     let challenge = m.sys.read(0xC0C7);
     m.sys.write(0xC0C8, if grant { challenge ^ 0xFF } else { 0x00 });
@@ -530,6 +538,7 @@ fn c6_caps_grant_needs_the_challenge_and_revokes_with_zero() {
     let mut m = Machine::new(vec![0xEA; 0x2_0000], 2);
     m.sys.insert_card(4, Box::new(Pythia::new(4).with_dma_switch(true)));
     m.sys.write(0xC02D, 0x10);
+    arm_dma(&mut m, 4);
     let c = m.sys.read(0xC0C7);
     m.sys.write(0xC0C8, c);          // wrong response
     m.sys.write(0xC0C8, 0x01);
@@ -759,6 +768,7 @@ fn sec_dma_cannot_touch_io_or_its_bank_register() {
     let mut m = Machine::new(vec![0xEA; 0x2_0000], 2);
     m.sys.insert_card(4, Box::new(card));
     m.sys.write(0xC02D, 0x10);
+    arm_dma(&mut m, 4);
     m.sys.write(0xC037, 0x00);
     let c = m.sys.read(0xC0C7);
     m.sys.write(0xC0C8, c ^ 0xFF);

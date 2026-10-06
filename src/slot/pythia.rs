@@ -221,6 +221,9 @@ pub enum AuditEntry {
     /// The card itself refused to post a proposal (mandatory deny set or a
     /// capability not granted); the driver never saw it.
     Refused { action: Action },
+    /// A capability grant was attempted after the window latched shut (at
+    /// the first proposal since /RST): only planted code tries this.
+    GrantRefused,
     /// DMA performed (16-bit address: the card can't see the bank).
     Dma { addr: u16, len: u16 },
     DmaRefused { addr: u16, len: u16, why: DmaRefusal },
@@ -291,6 +294,12 @@ pub struct Pythia {
     killed: bool,
     /// The physical switch in series with the /DMA and RDY drivers.
     dma_switch: bool,
+    /// An off->on edge happened since /RST, before the first proposal: the
+    /// one key IIgs code can't forge (it can't flip a switch).
+    dma_armed: bool,
+    /// Capability grants are still accepted (closed at the first proposal
+    /// since /RST; only /RST reopens, not a soft reset).
+    grants_open: bool,
     /// Driver memory: see `with_protected`.
     protected: Vec<(u16, u16)>,
     caps: u8,
@@ -367,6 +376,8 @@ impl Pythia {
             outstanding: Vec::new(),
             killed: false,
             dma_switch: false,
+            dma_armed: false,
+            grants_open: true,
             protected: Vec::new(),
             caps: 0,
             caps_armed: false,
@@ -402,10 +413,27 @@ impl Pythia {
         self
     }
 
-    /// The physical DMA switch (off unless set).
+    /// Initial position of the physical DMA switch. Being on is not enough
+    /// to DMA: an off->on edge must follow the latest /RST (set_dma_switch).
     pub fn with_dma_switch(mut self, on: bool) -> Self {
         self.dma_switch = on;
         self
+    }
+
+    /// Throw the physical switch (host/UI only). An off->on edge after /RST
+    /// and before the first proposal arms DMA; off disarms at once.
+    fn set_switch(&mut self, on: bool) {
+        if on && !self.dma_switch && self.grants_open && self.outstanding.is_empty() {
+            self.dma_armed = true;
+        }
+        if !on {
+            self.dma_armed = false;
+        }
+        self.dma_switch = on;
+    }
+
+    fn dma_live(&self) -> bool {
+        self.dma_switch && self.dma_armed && self.caps & CAP_DMA != 0 && !self.killed
     }
 
     fn new_challenge(&mut self) {
@@ -442,9 +470,16 @@ impl Pythia {
     /// Grants only happen with the agent paused: while any proposal is
     /// outstanding, CAPS writes can revoke but never arm or grant.
     fn write_caps(&mut self, v: u8) {
-        if !self.outstanding.is_empty() {
+        // Grants close at the first proposal since /RST and while one is in
+        // flight; a closed window still allows revoke (any non-arm value).
+        if !self.grants_open || !self.outstanding.is_empty() {
+            if v == self.challenge ^ 0xFF {
+                self.audit.push(AuditEntry::GrantRefused);
+            } else {
+                self.caps = 0;
+                self.dma_queue.clear();
+            }
             self.caps_armed = false;
-            if v != self.challenge ^ 0xFF { self.caps = 0; self.dma_queue.clear(); }
             return;
         }
         if self.caps_armed {
@@ -463,7 +498,7 @@ impl Pythia {
     /// the bus drivers in `dma()`.)
     fn request_dma(&mut self, addr: u16, data: Vec<u8>) {
         let len = data.len() as u16;
-        let why = if !self.dma_switch {
+        let why = if !self.dma_switch || !self.dma_armed {
             Some(DmaRefusal::Switch)
         } else if self.caps & CAP_DMA == 0 {
             Some(DmaRefusal::Grant)
@@ -493,7 +528,7 @@ impl Pythia {
         if self.cause & cause::ERROR != 0 { s |= status::ERROR; }
         if self.link { s |= status::LINK; }
         if self.busy { s |= status::BUSY; }
-        if self.dma_switch && self.caps & CAP_DMA != 0 { s |= status::DMA_LIVE; }
+        if self.dma_live() { s |= status::DMA_LIVE; }
         if self.killed { s |= status::KILLED; }
         s
     }
@@ -563,6 +598,7 @@ impl Pythia {
                 }),
                 AuditEntry::Killed => (3, 0, 0),
                 AuditEntry::Refused { action } => (6, 0, action.encode()[0]),
+                AuditEntry::GrantRefused => (7, 0, 0),
                 AuditEntry::Dma { addr, .. } => (4, *addr, 0),
                 AuditEntry::DmaRefused { addr, why, .. } => (5, *addr, *why as u8),
             };
@@ -611,6 +647,7 @@ impl Pythia {
         p[6..8].copy_from_slice(&crc16(&f.payload).to_le_bytes());
         p[HEADER..HEADER + f.payload.len()].copy_from_slice(&f.payload);
         if let Some(action) = f.action {
+            self.grants_open = false;
             self.outstanding.push(self.seq);
             self.audit.push(AuditEntry::Proposed { seq: self.seq, action });
         }
@@ -694,7 +731,7 @@ impl SlotCard for Pythia {
 
     fn dma(&mut self) -> Option<crate::slot::DmaRequest> {
         // The switch is in series with the drivers: nothing gets past it.
-        if !self.dma_switch || self.killed || self.caps & CAP_DMA == 0 { return None; }
+        if !self.dma_live() { return None; }
         self.dma_queue.pop_front()
     }
 
@@ -703,8 +740,14 @@ impl SlotCard for Pythia {
         self.caps = 0;
         self.caps_armed = false;
         self.dma_queue.clear();
+        self.dma_armed = false;   // physical arm doesn't survive /RST
+        self.grants_open = true;  // only /RST reopens the grant window
         self.new_challenge();
         self.soft_reset();
+    }
+
+    fn set_dma_switch(&mut self, on: bool) {
+        self.set_switch(on);
     }
 }
 
@@ -886,6 +929,61 @@ mod tests {
         s.read(0x00_C0C8)
     }
 
+    /// The host-only DMA switch, through the SlotCard trait (never a bus
+    /// path). Arms DMA only on an off->on edge after /RST, before the first
+    /// proposal.
+    fn arm_switch(s: &mut System) {
+        s.slots[4].as_mut().unwrap().set_dma_switch(false);
+        s.slots[4].as_mut().unwrap().set_dma_switch(true);
+    }
+
+    #[test]
+    fn caps_grant_latches_closed_at_the_first_proposal() {
+        let mut s = System::new(vec![0xEE; 0x2_0000], 2);
+        s.reset();
+        let echo = Echo::scripted([
+            Event::Propose(Action::SoftSwitch { addr: 0xC051, write: None }),
+            Event::Propose(Action::SoftSwitch { addr: 0xC052, write: None }),
+        ]);
+        let card = Pythia::with_backend(4, Box::new(echo));
+        let audit = card.audit();
+        s.insert_card(4, Box::new(card));
+        s.write(0x00_C02D, 0x10);
+        s.write(0x00_C0C4, 0xFF);
+        // Grant works before any proposal.
+        assert_eq!(grant(&mut s), CAP_DMA);
+        s.write(0x00_C0C8, 0x00); // revoke, still open
+        // First proposal posts and latches grants closed.
+        s.slots[4].as_mut().unwrap().tick(0);
+        s.write(0x00_C0C4, cause::PROPOSAL);
+        // Answer it: grants stay closed even though nothing is outstanding now.
+        request(&mut s, op::RESULT, &[1, 0, 0, 0], crc16(&[1, 0, 0, 0]));
+        // Nothing is outstanding now, so this is the latch, not the mid-action rule.
+        assert_eq!(grant(&mut s), 0, "grant after the first proposal");
+        assert!(audit.entries().contains(&AuditEntry::GrantRefused));
+    }
+
+    #[test]
+    fn dma_needs_a_physical_arm_after_each_reset() {
+        let mut s = System::new(vec![0xEE; 0x2_0000], 2);
+        s.reset();
+        // Constructed with the switch already on: not an arm.
+        s.insert_card(4, Box::new(Pythia::new(4).with_dma_switch(true)));
+        s.write(0x00_C02D, 0x10);
+        assert_eq!(grant(&mut s), CAP_DMA);
+        assert_eq!(s.read(0x00_C0C0) & status::DMA_LIVE, 0, "on across /RST is not armed");
+        // off->on edge after /RST arms it.
+        arm_switch(&mut s);
+        assert_eq!(s.read(0x00_C0C0) & status::DMA_LIVE, status::DMA_LIVE);
+        // A /RST disarms; the switch stays on, but DMA is dead until re-armed.
+        s.reset();
+        s.write(0x00_C02D, 0x10);
+        assert_eq!(grant(&mut s), CAP_DMA);
+        assert_eq!(s.read(0x00_C0C0) & status::DMA_LIVE, 0, "/RST disarmed");
+        arm_switch(&mut s);
+        assert_eq!(s.read(0x00_C0C0) & status::DMA_LIVE, status::DMA_LIVE);
+    }
+
     #[test]
     fn no_grant_and_no_audit_read_while_a_proposal_is_outstanding() {
         let mut s = System::new(vec![0xEE; 0x2_0000], 2);
@@ -902,7 +1000,9 @@ mod tests {
         assert_eq!(page1(&mut s)[HEADER], error::AGENT_BUSY);
         s.write(0x00_C0C4, cause::ERROR);
         request(&mut s, op::RESULT, &[1, 0, 0, 0], crc16(&[1, 0, 0, 0]));
-        assert_eq!(grant(&mut s), CAP_DMA, "paused agent: grant works");
+        // The proposal is answered, but the window latched shut at the first
+        // proposal: only /RST reopens it (the grant-latch test covers that).
+        assert_eq!(grant(&mut s), 0, "latched closed since the first proposal");
     }
 
     #[test]
