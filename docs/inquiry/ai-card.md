@@ -122,12 +122,22 @@ GS/OS doesn't need; ProDOS 8 mouse software would.
 
 ### 4. Agent mode and gating
 
+**Perception: vision over the display output** (decided by Maddy, 2026-10-06).
+The agent sees what the user sees: the card captures the *video output*, not
+video memory over the bus. On hardware that is an RGB frame grabber fed from the
+IIgs video port (J18, sheet 3: analog red, green, blue and sync) through a
+pass-through cable to the monitor; in the emulator, `SlotCard::video_frame()`
+receives each finished framebuffer (`System::fb`). Capture is passive: no bus
+cycles, no side effects, correct in every video mode including the border.
+The agent loop: frame + goal + recent actions → vision model → one action from
+the vocabulary below (a JSON tool call) → mediated execution → next frame.
+
 **Action vocabulary (closed set):**
 - `READ_MEM`, `WRITE_MEM`
 - `SOFT_SWITCH` (address, read or write, value)
 - `KEY_INJECT`
+- `MOUSE_TO` (x, y, button), in display pixels
 - `TOOLBOX_CALL` (tool set, call, params)
-- `SCREEN_CAPTURE`
 
 There is no "run arbitrary code."
 
@@ -168,9 +178,14 @@ Any one of them stops the agent.
 `trait Backend { fn submit(&mut self, req: Request); fn poll(&mut self) -> Option<Event>; }`
 
 - **`Echo`:** deterministic, for tests.
-- **`Http`:** an OpenAI-compatible endpoint, such as llama.cpp or Ollama on
-  the model host, streaming tokens. A thread keeps network latency off the emulation
-  thread.
+- **`Http`:** an OpenAI-compatible endpoint. Test target (Maddy): LM Studio on
+  the model host, `http://localhost:1234/v1/chat/completions`, model
+  `qwen3.8-flash-next@q3_k_xl` (vision-language, 262K context; alternate
+  `qwen/qwen3.8-27b`). Measured 2026-10-06: given an emulator frame, it read
+  the Palimpsest banner back almost exactly in 6.2 s. It is a reasoning model:
+  the answer arrives in `content`, the thinking in `reasoning_content`, so
+  `max_tokens` needs headroom. Frames are sent as base64 PNG `image_url` parts.
+  A thread keeps network latency off the emulation thread.
 - The physical card's link MCU speaks the same framed protocol over USB-CDC to
   a small bridge daemon (stage 2), which is the same `Http` code.
 
@@ -189,6 +204,10 @@ so the PIO has a whole PH0 phase (about 490 ns) to answer, roomy for 150 MHz PIO
 ## Consequences  <!-- Thirdness -->
 
 **Invariants:**
+- **Screen content is untrusted input.** The model reads whatever is on the
+  display, including text an attacker or a document put there (prompt
+  injection). So capabilities, the allowlist and the DMA keys are enforced
+  outside the model, and nothing the model outputs can widen them.
 - **IRQ enable is 0 after power-on and /RST.** A card asserting /IRQ before a
   driver exists hangs boot, because the ROM IRQ handler can't clear it. This
   is the first test.
@@ -244,7 +263,15 @@ Each line is a RED test first, in `tests/ai_card.rs` unless noted.
 8. **Http backend** (ignored by default, needs a server): streams tokens from an
    OpenAI-compatible endpoint into the mailbox without stalling `run_frame`.
    Assert frame time stays under 1 ms with a 2 s network latency injected.
-9. **Stage 0 hardware check, before any PCB:** capture /DEVSEL, PH0, Q3 and the
+9. **Vision tap:** `video_frame()` delivers the same pixels as `System::fb`, at
+   one call per emulated frame, and causes zero bus accesses (`io_log` unchanged).
+10. **Vision round trip** (ignored by default, needs the model host): the Http backend
+    sends the Palimpsest boot frame to `qwen3.8-flash-next@q3_k_xl` and the
+    reply contains `PALIMPSEST`.
+11. **Agent loop end to end** (ignored, needs the model host): with KEY_INJECT granted,
+    the goal "show system information" on the Palimpsest monitor leads the agent
+    to type `I` + Return; the screen then shows `RAM:`.
+12. **Stage 0 hardware check, before any PCB:** capture /DEVSEL, PH0, Q3 and the
    data bus on the real IIgs and confirm the slot access window is ≥ 400 ns.
 
 **Gates:** `cargo test --release`; `cargo build --release` with no warnings.
@@ -267,8 +294,13 @@ Each line is a RED test first, in `tests/ai_card.rs` unless noted.
 - **Slot choice:** slot 4 by default; revisit if Maddy uses mouse-port 8-bit
   software.
 - **Front end:** CDA "Ask" first; a full GS/OS desktop app later.
-- **Model behavior** (prompting, tool schemas for agent mode) is out of scope here;
-  it belongs to the backend and gets its own inquiry once the bus exists.
+- **Model behavior** (prompting, tool schemas for agent mode) beyond the
+  smoke tests above gets its own inquiry once the bus exists.
+- **Pointer input on hardware:** the emulator can steer the pointer through ADB
+  (`Machine::mouse_to`), but a physical card has no ADB access. Options: the
+  driver posts mouse events through the Event Manager, or an ADB tap on the card.
+- **Frame grabber hardware** (ADC speed, sync recovery for 15.7 kHz RGB) is a
+  stage 1b item; its own bench check joins stage 0.
 - **Out of scope:** the PCB layout itself, enclosure and bracket mechanics,
   networking from the card directly (no TCP stack on the card in stage 1).
 - **Name:** Pythia (decided) — module `src/slot/pythia.rs`, slot ROM ID string `PYTHIA`.
