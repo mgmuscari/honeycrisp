@@ -281,6 +281,18 @@ fn chat(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>) -> Result<(), Str
     Ok(())
 }
 
+/// Applesoft facts the model gets wrong, appended in Applesoft mode.
+const APPLESOFT_NOTES: &str = "\n\nApplesoft BASIC notes: \
+To delete line N, type just N then RETURN (there is no DELETE command). \
+To change a line, retype the whole line with the same number. NEW erases the program. \
+Type each program line ending with RETURN (\\n); never run two lines together. \
+There is no LINE, CIRCLE, ELSE, WHILE or END IF. IF ... THEN applies to the rest of the line. \
+Hi-res: HGR (280x160 with 4 text lines below) or HGR2 (full 280x192, no text). \
+HCOLOR=0 to 7 (3 = white, 0/4 = black). HPLOT X,Y draws a point; HPLOT X1,Y1 TO X2,Y2 draws a line; \
+X must be 0-279 and Y 0-159 (HGR) or 0-191 (HGR2), else ?ILLEGAL QUANTITY ERROR. \
+Arrays over 10 elements need DIM, e.g. DIM X(8),Y(8). Variable names: only the first 2 characters count. \
+CTRL-C stops a running program; TEXT returns to the text screen.";
+
 const AGENT_SYSTEM: &str = "You operate an Apple IIgs through its keyboard and can see its screen. \
 A command typed at a prompt runs only when you press RETURN. \
 When given \"Program in memory\", that is the BASIC program as LIST would show it: \
@@ -392,7 +404,8 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiv
         let user = format!("{past}Goal: {}\n{program}Actions so far:\n{}", job.prompt,
             if history.is_empty() { "(none)".into() } else { history.join("\n") });
         want_fresh(sh, &job.cancel); // a fresh look, after the last action settled
-        let body = request_body(&job.model, job.max_tokens, Some(AGENT_SYSTEM), &user, latest(sh).as_ref(), Some(&action_schema()));
+        let system = if job.listing { format!("{AGENT_SYSTEM}{APPLESOFT_NOTES}") } else { AGENT_SYSTEM.to_string() };
+        let body = request_body(&job.model, job.max_tokens, Some(&system), &user, latest(sh).as_ref(), Some(&action_schema()));
         let (mut content, mut reasoning) = (String::new(), String::new());
         stream(url, &body, &job.cancel, &mut |c, r| { content.push_str(c); reasoning.push_str(r); })?;
         if job.cancel.load(Ordering::Relaxed) { return Ok(()); }
