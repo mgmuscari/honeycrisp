@@ -4,7 +4,7 @@ use super::flag::*;
 use super::{Bus, Cpu, vector};
 
 /// Effective address plus the carry mask for the following byte:
-/// `0xFF_FFFF` linear 24-bit, `0xFFFF` wraps in bank 0, `0xFF` wraps in page.
+/// `0xFF_FFFF` linear 24-bit, `0xFFFF` wraps in bank 0.
 #[derive(Clone, Copy)]
 struct Ea {
     a: u32,
@@ -165,20 +165,19 @@ impl Cpu {
 
     // --- addressing ---------------------------------------------------------------
 
-    /// Direct-page address D+off+idx. Emulation mode with DL=0 keeps the 6502
-    /// zero-page wrap.
+    /// Direct-page address D+off+idx in bank 0. Emulation mode with DL=0 keeps
+    /// the 6502 zero-page wrap for the offset+index sum only; following bytes
+    /// (pointer high/bank) are plain 16-bit increments.
     #[inline(always)]
     fn dp_addr(&self, off: u8, idx: u16) -> Ea {
-        if self.e && self.d & 0xFF == 0 {
-            Ea {
-                a: (self.d | (off as u16).wrapping_add(idx) & 0xFF) as u32,
-                wrap: 0xFF,
-            }
+        let a = if self.e && self.d & 0xFF == 0 {
+            self.d | ((off as u16).wrapping_add(idx) & 0xFF)
         } else {
-            Ea {
-                a: self.d.wrapping_add(off as u16).wrapping_add(idx) as u32,
-                wrap: 0xFFFF,
-            }
+            self.d.wrapping_add(off as u16).wrapping_add(idx)
+        };
+        Ea {
+            a: a as u32,
+            wrap: 0xFFFF,
         }
     }
     /// Fetch the direct-page offset, plus the extra cycle when DL != 0.
@@ -239,7 +238,6 @@ impl Cpu {
             Am::DpIndL | Am::DpIndLY => {
                 let o = self.dp_off(b);
                 let p = self.dp_addr(o, 0);
-                let p = Ea { wrap: 0xFFFF, ..p };
                 let ptr = self.read_ptr16(b, p) as u32;
                 let bank = self.rd(b, p.inc().inc().a) as u32;
                 let i = if let Am::DpIndLY = am {
@@ -744,8 +742,9 @@ impl Cpu {
             }
             0xFC => {
                 let lo = self.fetch(b) as u16;
+                // Despite being 65816-only, this pushes with the page-1 wrap.
                 let r = self.pc;
-                self.push16_n(b, r);
+                self.push16(b, r);
                 let hi = self.fetch(b) as u16;
                 self.io_prev(b);
                 let a = (hi << 8 | lo).wrapping_add(self.x);
@@ -757,7 +756,6 @@ impl Cpu {
                         wrap: 0xFFFF,
                     },
                 );
-                self.fix_s();
             }
             0x22 => {
                 let t = self.fetch16(b);
