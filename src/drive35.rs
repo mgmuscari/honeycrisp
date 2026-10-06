@@ -164,6 +164,12 @@ impl Disk35 {
         self.dirty[idx] = true;
     }
 
+    /// The block image with every written track decoded back into it.
+    pub fn to_image(&mut self) -> Vec<u8> {
+        self.flush();
+        self.image.clone()
+    }
+
     /// Decode written tracks back into the block image.
     pub fn flush(&mut self) {
         for idx in 0..self.tracks.len() {

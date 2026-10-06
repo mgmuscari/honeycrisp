@@ -35,6 +35,24 @@ pub struct Disk525 {
     pub tracks: Vec<Vec<u8>>,
     pub write_protect: bool,
     pub volume: u8,
+    order: Order,
+}
+
+/// Inverse of `encode_62`: 343 data-field nibbles back to 256 bytes.
+pub fn decode_62(nibs: &[u8]) -> Option<Vec<u8>> {
+    let inv = |n: u8| GCR62.iter().position(|&g| g == n).map(|p| p as u8);
+    let mut a = 0u8;
+    let mut vals = Vec::with_capacity(342);
+    for &n in &nibs[..342] {
+        a ^= inv(n)?;
+        vals.push(a);
+    }
+    if inv(nibs[342])? != a { return None; }
+    let (aux, main) = vals.split_at(86);
+    Some((0..256).map(|i| {
+        let x = aux[i % 86] >> (2 * (i / 86));
+        main[i] << 2 | (x & 1) << 1 | (x >> 1) & 1
+    }).collect())
 }
 
 fn four_and_four(out: &mut Vec<u8>, b: u8) {
@@ -64,6 +82,36 @@ pub fn encode_62(data: &[u8]) -> Vec<u8> {
 }
 
 impl Disk525 {
+    /// Decode the nibble tracks back into a 140K image in the original order.
+    pub fn to_image(&self) -> Vec<u8> {
+        let map = if self.order == Order::Dos { &DOS_ORDER } else { &PRODOS_ORDER };
+        let mut img = vec![0u8; 35 * 16 * 256];
+        for (t, tr) in self.tracks.iter().enumerate() {
+            let len = tr.len();
+            let at = |i: usize| tr[i % len];
+            let mut sector = None;
+            for i in 0..len {
+                match (at(i), at(i + 1), at(i + 2)) {
+                    (0xD5, 0xAA, 0x96) => {
+                        let de = |j: usize| ((at(i + j) << 1) | 1) & at(i + j + 1);
+                        sector = Some(de(7) as usize);
+                    }
+                    (0xD5, 0xAA, 0xAD) => {
+                        if let Some(p) = sector.take().filter(|&p| p < 16) {
+                            let nib: Vec<u8> = (0..343).map(|k| at(i + 3 + k)).collect();
+                            if let Some(data) = decode_62(&nib) {
+                                let off = (t * 16 + map[p]) * 256;
+                                img[off..off + 256].copy_from_slice(&data);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        img
+    }
+
     pub fn from_image(img: &[u8], order: Order) -> Result<Self, String> {
         if img.len() != 35 * 16 * 256 {
             return Err(format!("5.25\" image must be 143360 bytes, got {}", img.len()));
@@ -89,7 +137,7 @@ impl Disk525 {
                 tr
             })
             .collect();
-        Ok(Disk525 { tracks, write_protect: false, volume })
+        Ok(Disk525 { tracks, write_protect: false, volume, order })
     }
 }
 
@@ -287,22 +335,6 @@ impl Iwm {
 mod tests {
     use super::*;
 
-    /// Decoder written the way the boot PROM does it, to check the encoder.
-    fn decode_62(nibs: &[u8]) -> Option<Vec<u8>> {
-        let inv = |n: u8| GCR62.iter().position(|&g| g == n).map(|p| p as u8);
-        let mut a = 0u8;
-        let mut vals = Vec::new();
-        for &n in &nibs[..342] {
-            a ^= inv(n)?;
-            vals.push(a);
-        }
-        if inv(nibs[342])? != a { return None; }
-        let (aux, main) = vals.split_at(86);
-        Some((0..256).map(|i| {
-            let x = aux[i % 86] >> (2 * (i / 86));
-            main[i] << 2 | (x & 1) << 1 | (x >> 1) & 1
-        }).collect())
-    }
 
     #[test]
     fn gcr_table_is_the_valid_disk_byte_set() {
@@ -342,6 +374,15 @@ mod tests {
             }
         }
         assert_eq!(found, (0..16).collect::<Vec<u8>>());
+    }
+
+    #[test]
+    fn image_roundtrips_through_nibbles_in_both_orders() {
+        let img: Vec<u8> = (0..143360).map(|i| (i * 7 + i / 256) as u8).collect();
+        for order in [Order::Dos, Order::ProDos] {
+            let d = Disk525::from_image(&img, order).unwrap();
+            assert!(d.to_image() == img, "{order:?}");
+        }
     }
 
     #[test]

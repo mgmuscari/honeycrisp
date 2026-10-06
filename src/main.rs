@@ -16,6 +16,8 @@ const USAGE: &str = "usage: iigs [--rom FILE] [--disk FILE] [--disk2 FILE] [--ra
   --type TEXT       keystrokes to inject (headless or windowed); \\n = Return, \\w = wait 10 s, \\xHH = byte
   --type-delay N    frames to wait before typing (default 30)
   --screenshot OUT  write the final frame as PNG (headless)
+  --writeback       save disk changes back to the image files on exit
+                    (default: images are never modified)
 
 Keys: F12 = Reset (Ctrl-Cmd-Reset), Cmd = Open-Apple, Option = Option.";
 
@@ -27,10 +29,11 @@ struct Args {
     typed: String,
     type_delay: u32,
     screenshot: Option<String>,
+    writeback: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
-    let mut a = Args { rom: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None };
+    let mut a = Args { rom: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None, writeback: false };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         let mut val = || it.next().ok_or(format!("{arg} needs a value"));
@@ -43,6 +46,7 @@ fn parse_args() -> Result<Args, String> {
             "--type" => a.typed = unescape(&val()?),
             "--screenshot" => a.screenshot = Some(val()?),
             "--type-delay" => a.type_delay = val()?.parse().map_err(|e| format!("--type-delay: {e}"))?,
+            "--writeback" => a.writeback = true,
             "-h" | "--help" => return Err(USAGE.into()),
             _ => return Err(format!("unknown argument {arg}\n{USAGE}")),
         }
@@ -293,13 +297,28 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
     Ok(())
 }
 
+/// Write each inserted disk back to its file, if it changed.
+fn write_back(m: &mut Machine, args: &Args) -> Result<(), String> {
+    for (i, path) in args.disks.iter().enumerate() {
+        let (Some(path), Some(img)) = (path, m.disk_image(i)) else { continue };
+        let old = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+        if old != img {
+            std::fs::write(path, &img).map_err(|e| format!("{path}: {e}"))?;
+            eprintln!("saved {path}");
+        }
+    }
+    Ok(())
+}
+
 fn main() {
     let result = parse_args().and_then(|args| {
         let mut m = build_machine(&args)?;
         match args.frames {
             Some(n) => run_headless(&mut m, &args, n),
             None => run_window(&mut m, &args),
-        }
+        }?;
+        if args.writeback { write_back(&mut m, &args)?; }
+        Ok(())
     });
     if let Err(e) = result {
         eprintln!("{e}");

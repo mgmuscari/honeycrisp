@@ -43,6 +43,15 @@ impl Machine {
         }
     }
 
+    /// Current contents of the disk in `drive` (3.5" drives first, then
+    /// 5.25"), decoded back to an image file's byte layout.
+    pub fn disk_image(&mut self, drive: usize) -> Option<Vec<u8>> {
+        if let Some(d) = self.sys.iwm.drives35[drive].disk.as_mut() {
+            return Some(d.to_image());
+        }
+        self.sys.iwm.disks[drive].as_ref().map(|d| d.to_image())
+    }
+
     pub fn insert_disk(&mut self, drive: usize, image: &[u8], name: &str) -> Result<(), String> {
         if image.len() == crate::drive35::BLOCKS_800K * 512 {
             let d = crate::drive35::Disk35::from_image(image)?;
