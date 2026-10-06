@@ -56,6 +56,12 @@ cnt2    = $FD
 
 inbuf   = $0200
 
+; software type-ahead queue (src/rom.rs KEYQ_*): the driver-owned input
+; path for agent KEY_INJECT. KEYIN drains it before the keyboard.
+kqhead  = $03B0         ; next to read (KEYIN owns it)
+kqtail  = $03B1         ; next to write (the producer owns it)
+kqbuf   = $03B2         ; 16-byte ring
+
 ; ---- I/O ----
 kbd     = $C000
 clr80store = $C000
@@ -323,6 +329,8 @@ reset:  sei
         sta txtpage1
         sta an3on
         lda #$00
+        sta kqhead          ; empty type-ahead queue
+        sta kqtail
         sta $C041           ; no Mega II interrupts
         sta $C023           ; no VGC interrupts
         jsr setvid
@@ -573,11 +581,24 @@ kswjmp: jmp (kswl)
 
 ; KEYIN: A = character under cursor on entry, restored before return
 keyin:  sta kya
-@w:     lda kbd
+@w:     lda kqhead          ; type-ahead first
+        cmp kqtail
+        bne @q
+        lda kbd
         bpl @w
         sta kyx
         bit kbdstrb
-        ldy ch
+        bra @got
+@q:     phx
+        tax
+        lda kqbuf,x
+        sta kyx
+        txa
+        inc a
+        and #$0F
+        sta kqhead
+        plx
+@got:   ldy ch
         lda kya
         sta (basl),y
         lda kyx
