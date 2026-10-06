@@ -71,7 +71,7 @@ impl System {
             adb: Adb::new(),
             rtc: Rtc::default(),
             sound: Sound::default(),
-            scc: Scc::default(),
+            scc: Scc::new(),
             iwm: Iwm::default(),
             ticks: 0,
             line_start: 0,
@@ -160,6 +160,7 @@ impl System {
         let elapsed = self.line_start - self.sound_ticks;
         self.sound.advance(elapsed);
         self.iwm.advance(elapsed);
+        self.scc.advance(elapsed);
         self.sound_ticks = self.line_start;
         self.line += 1;
         if self.line == VBL_LINE {
@@ -193,6 +194,7 @@ impl System {
             || self.vgc_pending()
             || self.adb.irq()
             || self.sound.irq()
+            || self.scc.irq()
     }
 
     /// Vertical / horizontal counters: v runs $FA-$1FF, line 0 = $100.
