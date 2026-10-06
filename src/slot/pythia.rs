@@ -660,13 +660,8 @@ impl Pythia {
         self.grants_open && self.outstanding.is_empty() && !self.killed
     }
 
-    /// Card-side gate on a proposal: the mandatory deny set, and the
-    /// capability its kind needs.
-    fn may_propose(&self, a: &Action) -> bool {
-        self.refusal(a).is_none()
-    }
-
-    /// Why the card refuses a proposal, if it does (see `refusal`).
+    /// Card-side gate on a proposal: why the card refuses it, if it does —
+    /// the mandatory deny set, then the capability its kind needs.
     fn refusal(&self, a: &Action) -> Option<u8> {
         if mandatory_denied(a) { return Some(refusal::DENY_SET); }
         if self.hits_protected(a) { return Some(refusal::PROTECTED); }
@@ -1295,13 +1290,13 @@ mod tests {
         p.declare_region(false, 0x0300, 0x030F);  // overlapping writable: protect wins
         let w = |a: u32| Action::WriteMem { addr: a, data: vec![0] };
         for bank in [0x00u32, 0x01, 0xE0, 0xE1] {
-            assert!(!p.may_propose(&w(bank << 16 | 0x0300)), "protected at bank {bank:02X}");
+            assert!(!p.refusal(&w(bank << 16 | 0x0300)).is_none(), "protected at bank {bank:02X}");
         }
         // Declared writable: no CAP_MEMORY needed.
-        assert!(p.may_propose(&w(0x00_8000)));
-        assert!(p.may_propose(&w(0x01_80FF)));
+        assert!(p.refusal(&w(0x00_8000)).is_none());
+        assert!(p.refusal(&w(0x01_80FF)).is_none());
         // Outside both still needs CAP_MEMORY.
-        assert!(!p.may_propose(&w(0x00_4000)));
+        assert!(!p.refusal(&w(0x00_4000)).is_none());
     }
 
     #[test]
@@ -1341,26 +1336,26 @@ mod tests {
         let mut p = Pythia::new(4);
         let w = |a: u32, n: usize| Action::WriteMem { addr: a, data: vec![0; n] };
         // Display memory in E0/E1: text/lores $0400-$0BFF, hires/SHR $2000-$9FFF.
-        assert!(p.may_propose(&w(0xE1_0400, 1)));
-        assert!(p.may_propose(&w(0xE0_07FF, 1)));
-        assert!(p.may_propose(&w(0xE1_2000, 0x200)));
-        assert!(p.may_propose(&w(0xE1_9FFF, 1)));
+        assert!(p.refusal(&w(0xE1_0400, 1)).is_none());
+        assert!(p.refusal(&w(0xE0_07FF, 1)).is_none());
+        assert!(p.refusal(&w(0xE1_2000, 0x200)).is_none());
+        assert!(p.refusal(&w(0xE1_9FFF, 1)).is_none());
         // Not display memory, and no CAP_MEMORY: refused.
-        assert!(!p.may_propose(&w(0x00_0300, 1)), "bank-0 RAM (code can live here)");
-        assert!(!p.may_propose(&w(0xE1_D000, 1)), "language-card RAM");
-        assert!(!p.may_propose(&w(0xE1_0C00, 1)), "just past the text page");
-        assert!(!p.may_propose(&w(0xE1_1FFF_u32, 2)), "straddles into hires");
-        assert!(!p.may_propose(&w(0xFE_0000, 1)), "ROM");
+        assert!(!p.refusal(&w(0x00_0300, 1)).is_none(), "bank-0 RAM (code can live here)");
+        assert!(!p.refusal(&w(0xE1_D000, 1)).is_none(), "language-card RAM");
+        assert!(!p.refusal(&w(0xE1_0C00, 1)).is_none(), "just past the text page");
+        assert!(!p.refusal(&w(0xE1_1FFF_u32, 2)).is_none(), "straddles into hires");
+        assert!(!p.refusal(&w(0xFE_0000, 1)).is_none(), "ROM");
         // Reading RAM is not code execution: allowed without a capability.
-        assert!(p.may_propose(&Action::ReadMem { addr: 0x00_0300, len: 2 }));
-        assert!(!p.may_propose(&Action::ReadMem { addr: 0x00_C0E8, len: 1 }), "I/O read has side effects");
+        assert!(p.refusal(&Action::ReadMem { addr: 0x00_0300, len: 2 }).is_none());
+        assert!(!p.refusal(&Action::ReadMem { addr: 0x00_C0E8, len: 1 }).is_none(), "I/O read has side effects");
         // CAP_MEMORY lifts the default to all RAM outside the deny set, but
         // never ROM.
         p.caps |= CAP_MEMORY;
-        assert!(p.may_propose(&w(0x00_0300, 1)));
-        assert!(p.may_propose(&w(0xE1_D000, 1)));
-        assert!(!p.may_propose(&w(0xFE_0000, 1)), "ROM is never writable");
-        assert!(!p.may_propose(&w(0x00_C0E9, 1)), "I/O never, even with CAP_MEMORY");
+        assert!(p.refusal(&w(0x00_0300, 1)).is_none());
+        assert!(p.refusal(&w(0xE1_D000, 1)).is_none());
+        assert!(!p.refusal(&w(0xFE_0000, 1)).is_none(), "ROM is never writable");
+        assert!(!p.refusal(&w(0x00_C0E9, 1)).is_none(), "I/O never, even with CAP_MEMORY");
     }
 
     #[test]
@@ -1369,11 +1364,11 @@ mod tests {
         let ss = |a: u16| Action::SoftSwitch { addr: a, write: None };
         let wss = |a: u16| Action::SoftSwitch { addr: a, write: Some(0) };
         for a in [0xC050u16, 0xC051, 0xC054, 0xC057, 0xC05E, 0xC05F, 0xC00C, 0xC00F, 0xC021, 0xC022] {
-            assert!(p.may_propose(&ss(a)), "${a:04X} is a display switch");
-            assert!(p.may_propose(&wss(a)), "${a:04X} write");
+            assert!(p.refusal(&ss(a)).is_none(), "${a:04X} is a display switch");
+            assert!(p.refusal(&wss(a)).is_none(), "${a:04X} write");
         }
         for a in [0xC026u16, 0xC031, 0xC033, 0xC034, 0xC041, 0xC047, 0xC029, 0xC05A, 0xC000, 0xC010, 0xC08B] {
-            assert!(!p.may_propose(&ss(a)), "${a:04X} must not be a SOFT_SWITCH");
+            assert!(!p.refusal(&ss(a)).is_none(), "${a:04X} must not be a SOFT_SWITCH");
         }
     }
 

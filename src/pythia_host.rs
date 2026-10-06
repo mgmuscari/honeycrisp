@@ -204,6 +204,11 @@ pub fn pump(m: &mut Machine, slot: u8) -> Step {
     if cause & 0x07 == 0 {
         return Step::Idle;
     }
+    // This driver runs between frames, not in the guest, so the frame can
+    // end inside firmware that has INTCXROM on or internal ROM latched at
+    // $C800. Take the window for our accesses and give the guest's back.
+    let (cx, c8) = (m.sys.mem.map.intcxrom, m.sys.mem.c8_owner);
+    m.sys.mem.map.intcxrom = false;
     m.sys.read(0xC000 + 0x100 * slot as u32);
     m.sys.write(dev + 3, 1); // page 1
     // The frame header carries the full 16-bit sequence number; the SEQ
@@ -213,6 +218,13 @@ pub fn pump(m: &mut Machine, slot: u8) -> Step {
     let len = m.sys.read(0xC804) as u32 | (m.sys.read(0xC805) as u32) << 8;
     let payload: Vec<u8> = (0..len).map(|i| m.sys.read(0xC800 + HEADER as u32 + i)).collect();
     m.sys.read(0xC800 + 0x7FF);
+    m.sys.mem.map.intcxrom = cx;
+    m.sys.mem.c8_owner = c8;
+    // Never ack what we could not read: a lost proposal hangs the agent.
+    if seq as u8 != m.sys.read(dev + 6) || !matches!(fop, op::TOKENS | op::PROPOSE | op::ERROR) {
+        eprintln!("[pythia] unreadable frame: seq {seq:04X} op {fop:02X}; retrying");
+        return Step::Idle;
+    }
     m.sys.write(dev + 4, cause & 0x07); // ack this frame
     match fop {
         op::TOKENS => {
@@ -419,6 +431,27 @@ mod tests {
         // The one key allowed onto the hardware latch must never confirm.
         assert!(!confirms(0x03));
         assert!(confirms(b'Y') && confirms(b'y'));
+    }
+
+    #[test]
+    fn a_frame_ending_with_intcxrom_on_loses_no_proposal() {
+        let keys = b"PRINT 1+1\r";
+        let Some(mut m) = scripted_agent(keys) else {
+            eprintln!("skipped: needs roms/rom01.bin");
+            return;
+        };
+        let mut typed = 0;
+        for _ in 0..600 {
+            m.run_frame();
+            // The frame can end inside a firmware routine that has INTCXROM
+            // on (STA $C007 ... STA $C006): $Cn00/$C800 are internal ROM.
+            m.sys.write(0x00_C007, 0);
+            if let Step::Typed(_) = pump(&mut m, 4) { typed += 1; }
+            m.sys.write(0x00_C006, 0);
+            if let Step::Typed(_) = pump(&mut m, 4) { typed += 1; }
+        }
+        assert_eq!(typed, keys.len(), "{}", m.sys.slots[4].as_ref().unwrap().debug_state());
+        assert!(screen(&m).lines().any(|l| l.trim() == "2"), "{}", screen(&m));
     }
 
     #[test]

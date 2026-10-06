@@ -19,6 +19,7 @@ fn main() {
     let t0 = Instant::now();
     let mut last = Instant::now();
     let mut typed = 0;
+    let mut recent: std::collections::VecDeque<String> = Default::default();
     m.sys.io_log = Some(Vec::new());
     loop {
         // CPU-side accesses to the card's registers (host accesses are
@@ -33,8 +34,13 @@ fn main() {
             }
         }
         std::thread::sleep(std::time::Duration::from_millis(16));
+        let cause_before = m.sys.slots[4].as_ref().unwrap().debug_state();
         let step = pump(&mut m, 4);
         m.sys.io_log.as_mut().unwrap().clear();
+        if step != Step::Idle || !cause_before.contains("cause=08") && !cause_before.contains("cause=00") {
+            recent.push_back(format!("{step:?} | before: {cause_before} | after: {}", m.sys.slots[4].as_ref().unwrap().debug_state()));
+            if recent.len() > 30 { recent.pop_front(); }
+        }
         match step {
             Step::Typed(_) => { typed += 1; last = Instant::now(); }
             Step::Idle => {}
@@ -44,6 +50,7 @@ fn main() {
             let st = m.sys.read(0xC0C0); let cause = m.sys.read(0xC0C4);
             let (h, t) = (m.sys.mem.fast[HEAD as usize], m.sys.mem.fast[TAIL as usize]);
             println!("{:.0}s STALL 20s after key {typed}: status={st:02X} cause={cause:02X} queue head={h} tail={t} PC={:02X}:{:04X}\n   card: {}", t0.elapsed().as_secs_f32(), m.cpu.pbr, m.cpu.pc, m.sys.slots[4].as_ref().unwrap().debug_state());
+            for r in &recent { println!("   {r}"); }
             last = Instant::now() - std::time::Duration::from_secs(21);
         }
         if t0.elapsed().as_secs() > 420 { println!("timeout; typed {typed}"); break; }
