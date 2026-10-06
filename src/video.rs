@@ -82,7 +82,7 @@ impl Font {
     }
 
     /// 7-pixel-wide row of a character cell, bit 6 = leftmost pixel.
-    fn row(&self, code: u8, row: usize) -> u8 {
+    pub fn row(&self, code: u8, row: usize) -> u8 {
         let c = (code & 0x7F).max(0x20);
         self.glyphs[(c - 0x20) as usize][row] << 1
     }

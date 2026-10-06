@@ -1286,6 +1286,7 @@ fn the_agent_sees_the_basic_program_and_steps_in_its_history() {
     let mut m = Machine::new(iigs::machine::normalize_rom(rom), 2);
     boot_rom01_to_applesoft(&mut m);
     let http = Http::new(&url, "vlm").with_vision().with_applesoft_listing();
+    let log = http.log();
     m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http))));
     grant_input(&mut m, 4);
     declare_driver_memory(&mut m, 4);
@@ -1306,6 +1307,10 @@ fn the_agent_sees_the_basic_program_and_steps_in_its_history() {
     assert!(bodies[1].contains("10 HGR"), "listing reaches the model: {:.1200}", bodies[1]);
     assert!(bodies[1].contains(r#"typed \"10 HGR\\n\": executed"#), "one history line per step: {:.1200}", bodies[1]);
     assert!(bodies[1].contains("start a program"), "the step's thought is kept: {:.1200}", bodies[1]);
+    use iigs::agent_panel::Kind;
+    let log: Vec<(Kind, String)> = log.lock().unwrap().iter().cloned().collect();
+    assert!(log.contains(&(Kind::Thought, "start a program".into())), "{log:?}");
+    assert!(log.contains(&(Kind::Action, r#"type "10 HGR\n""#.into())), "{log:?}");
 }
 
 /// A step that spends its whole budget thinking (empty answer) is retried

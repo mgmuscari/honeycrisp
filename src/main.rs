@@ -297,10 +297,14 @@ fn run_headless(m: &mut Machine, args: &Args, frames: u64) -> Result<(), String>
 }
 
 fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
+    // Agent mode: the agent's log in a panel to the right of the screen.
+    let panel_w = if args.agent.is_some() { 460 } else { 0 };
+    let win_w = FB_W + panel_w;
+    let win_h = FB_H * 2;
     let mut window = Window::new(
         "Apple IIgs",
-        FB_W,
-        FB_H * 2,
+        win_w,
+        win_h,
         WindowOptions { scale: Scale::X1, resize: true, ..WindowOptions::default() },
     )
     .map_err(|e| e.to_string())?;
@@ -313,7 +317,10 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
     }));
     let stream = start_audio(audio.clone());
     let mut typist = Typist { queue: args.typed.bytes().collect(), wait: args.type_delay };
-    let mut screen = vec![0u32; FB_W * FB_H * 2];
+    let mut screen = vec![0u32; win_w * win_h];
+    let font = iigs::video::Font::load();
+    let mut panel = iigs::agent_panel::Panel::new(panel_w.max(100));
+    let mut agent_log: Option<iigs::agent_panel::AgentLog> = None;
     let mut joystick = args.joystick;
     let mut capture = capture::Capture::default();
     let mut chord_was_down = false;
@@ -330,6 +337,8 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
         let model = std::env::var("PYTHIA_MODEL").unwrap_or_else(|_| "qwen3.6-35b-a3b-ud-mlx".into());
         let max_tokens = std::env::var("PYTHIA_MAX_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(4000);
         let backend = iigs::slot::pythia::http::Http::new(&url, &model).with_vision().with_applesoft_listing().with_max_tokens(max_tokens).with_max_steps(args.agent_steps);
+        agent_log = Some(backend.log());
+        panel.push(iigs::agent_panel::Kind::Info, &format!("goal: {goal}"), win_h);
         m.sys.insert_card(4, Box::new(iigs::slot::pythia::Pythia::with_backend(4, Box::new(backend))));
         eprintln!("[pythia] CAP_INPUT granted (code-equivalent: the agent can type anything); model {model} at {url}");
         host::grant_input(m, 4);
@@ -425,12 +434,22 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
             }
             window.set_cursor_visibility(false);
         } else if let Some((x, y)) = window.get_mouse_pos(MouseMode::Clamp) {
-            // Absolute pointer: map the host pointer to a framebuffer pixel
-            // (the frame is stretched to the window) and steer the guest there.
+            // Absolute pointer: map the host pointer to a buffer pixel (the
+            // buffer is stretched to the window) and steer the guest there,
+            // unless it is over the agent panel: wheel and scrollbar there.
             let (ww, wh) = window.get_size();
-            let fx = (x * FB_W as f32 / ww.max(1) as f32) as i32;
-            let fy = (y * FB_H as f32 / wh.max(1) as f32) as i32;
-            m.mouse_to(fx, fy, button);
+            let bx = (x * win_w as f32 / ww.max(1) as f32) as usize;
+            let by = (y * win_h as f32 / wh.max(1) as f32) as usize;
+            if bx >= FB_W && panel_w > 0 {
+                if let Some((_, dy)) = window.get_scroll_wheel() {
+                    panel.scroll(-(dy / 6.0).round() as isize, win_h);
+                }
+                if button && panel.on_bar(bx - FB_W, panel_w) {
+                    panel.drag_to(by.min(win_h - 1), win_h);
+                }
+            } else {
+                m.mouse_to(bx as i32, (by / 2) as i32, button);
+            }
             let inside = window.get_mouse_pos(MouseMode::Discard).is_some();
             window.set_cursor_visibility(!(inside && m.guest_pointer().is_some()));
         }
@@ -446,19 +465,21 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
             a.q.extend(m.sys.sound.samples.drain(..));
         }
         for (y, row) in m.sys.fb.chunks(FB_W).enumerate() {
-            screen[(2 * y) * FB_W..(2 * y + 1) * FB_W].copy_from_slice(row);
-            screen[(2 * y + 1) * FB_W..(2 * y + 2) * FB_W].copy_from_slice(row);
+            screen[(2 * y) * win_w..(2 * y) * win_w + FB_W].copy_from_slice(row);
+            screen[(2 * y + 1) * win_w..(2 * y + 1) * win_w + FB_W].copy_from_slice(row);
         }
         if let Some(slot) = agent_slot {
             match iigs::pythia_host::pump(m, slot) {
                 iigs::pythia_host::Step::Done(a) => {
                     eprintln!("[pythia] done: {a}");
+                    panel.push(iigs::agent_panel::Kind::End, &format!("done: {a}  (keyboard is yours)"), win_h);
                     agent_slot = None;
                     agent_end = Some(format!("done: {a}"));
                     iigs::pythia_host::release_input(m);
                 }
                 iigs::pythia_host::Step::Failed(e) => {
                     eprintln!("[pythia] error: {e}");
+                    panel.push(iigs::agent_panel::Kind::Problem, &format!("failed: {e}  (keyboard is yours)"), win_h);
                     agent_slot = None;
                     agent_end = Some(format!("failed: {e} (see terminal)"));
                     iigs::pythia_host::release_input(m);
@@ -468,11 +489,20 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
                     agent_last = Some(k);
                     agent_since = Instant::now();
                 }
-                iigs::pythia_host::Step::Refused => eprintln!("[pythia] a proposal was refused"),
+                iigs::pythia_host::Step::Refused => {
+                    eprintln!("[pythia] a proposal was refused");
+                    panel.push(iigs::agent_panel::Kind::Problem, "a proposal was refused", win_h);
+                }
                 _ => {}
             }
         }
-        window.update_with_buffer(&screen, FB_W, FB_H * 2).map_err(|e| e.to_string())?;
+        if panel_w > 0 {
+            if let Some(log) = &agent_log {
+                for (kind, text) in log.lock().unwrap().drain(..) { panel.push(kind, &text, win_h); }
+            }
+            panel.draw(&mut screen, win_w, FB_W, panel_w, win_h, &font);
+        }
+        window.update_with_buffer(&screen, win_w, win_h).map_err(|e| e.to_string())?;
     }
     drop(stream);
     if let (Some(path), Some(log)) = (doc_log, m.sys.sound.log.take()) {

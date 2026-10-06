@@ -41,6 +41,15 @@ struct Shared {
     /// Set by the worker when it needs a fresh frame; the card delivers one
     /// and clears it. The whole point of the pull: false means no copy.
     want: Arc<AtomicBool>,
+    /// What the agent thinks and does, for the window's side panel.
+    log: crate::agent_panel::AgentLog,
+}
+
+/// Print an agent event, and log it for the side panel.
+fn note(sh: &Shared, kind: crate::agent_panel::Kind, text: impl Into<String>) {
+    let text = text.into();
+    eprintln!("[pythia] {text}");
+    sh.log.lock().unwrap().push_back((kind, text));
 }
 
 pub struct Http {
@@ -69,7 +78,7 @@ impl Http {
         let (jobs, job_rx) = channel::<Job>();
         let (results, result_rx) = channel::<(u8, u8, Vec<u8>)>();
         let url = url.trim_end_matches('/').to_string();
-        let shared = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default() };
+        let shared = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default() };
         let worker_shared = shared.clone();
         // One long-lived worker: GENERATE on the emulation thread is just a
         // channel send (spawning a thread there can be preempted for >1 ms).
@@ -122,6 +131,11 @@ impl Http {
     pub fn with_applesoft_listing(mut self) -> Self {
         self.listing = true;
         self
+    }
+
+    /// The agent's running log (thoughts, actions, problems) for a UI.
+    pub fn log(&self) -> crate::agent_panel::AgentLog {
+        self.shared.log.clone()
     }
 
     /// Cap on agent-loop steps before it gives up.
@@ -366,6 +380,7 @@ const REWINDS: u32 = 3;
 /// verdict, let the screen settle, repeat. The model only ever *proposes*:
 /// the card's deny set and the driver's allowlist decide.
 fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiver<(u8, u8, Vec<u8>)>) -> Result<(), String> {
+    use crate::agent_panel::Kind::*;
     let mut history: Vec<String> = Vec::new();
     let mut rewinds = 0;
     for _ in 0..job.max_steps {
@@ -384,7 +399,7 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiv
         let reply = answer_text(&content, &reasoning).to_string();
         if reply.trim().is_empty() {
             // The whole budget went to thinking. Ask again, not give up.
-            eprintln!("[pythia] no answer within max_tokens {}; asking again", job.max_tokens);
+            note(sh, Problem, format!("no answer within max_tokens {}; asking again", job.max_tokens));
             history.push(format!("- (your last turn ran out of tokens while thinking without answering; decide sooner: think briefly, then give one action)"));
             continue;
         }
@@ -395,19 +410,22 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiv
         } else {
             thought_of(&reply).unwrap_or_else(|| reply.clone())
         };
-        eprintln!("[pythia] think: {}", reason.trim());
         let thought = thought_of(&reply).unwrap_or_default();
+        note(sh, Thought, if thought.trim().is_empty() { reason.trim().to_string() } else { thought.trim().to_string() });
         let _ = tx.send(Event::Reasoning(to_ascii(reason.trim())));
         let step = match parse_step(&reply) {
             Ok(step) => step,
             Err(e) => {
                 // One bad reply shouldn't end the run: tell the model and go on.
-                eprintln!("[pythia] invalid reply: {e}");
+                note(sh, Problem, format!("invalid reply: {e}"));
                 history.push(retry_note(&e));
                 continue;
             }
         };
-        eprintln!("[pythia] act:   {step:?}");
+        note(sh, Action, match &step {
+            Step::Keys(k) => format!("type \"{}\"", typed_text(k)),
+            Step::Done(a) => format!("done: {a}"),
+        });
         match step {
             Step::Done(answer) => {
                 let _ = tx.send(Event::Tokens { text: to_ascii(&answer), last: true });
@@ -423,7 +441,7 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiv
                         .map_err(|_| "no verdict from the driver".to_string())?;
                     if verdict == 0 { sent.push(k); continue; }
                     let v = match verdict { 1 => "denied", 2 => "declined by the user", _ => "failed" };
-                    eprintln!("[pythia] {v}: key {} (reason {why})", key_name(k));
+                    note(sh, Problem, format!("{v}: key {} (reason {why})", key_name(k)));
                     stuck = verdict == 3 && why == 4;
                     outcome = format!("{v} at key {}{}", key_name(k), if stuck {
                         " (input not being read: a program is probably running; press CTRL-C to stop it)"
@@ -436,7 +454,7 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiv
                 // a running program).
                 if stuck && rewinds < REWINDS {
                     rewinds += 1;
-                    eprintln!("[pythia] rewind {rewinds}/{REWINDS}: a key wasn't read; asking again");
+                    note(sh, Problem, format!("rewind {rewinds}/{REWINDS}: a key wasn't read; asking again"));
                     continue;
                 }
                 rewinds = 0;
