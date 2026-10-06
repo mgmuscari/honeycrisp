@@ -1403,6 +1403,60 @@ fn with_dma_the_agent_pokes_memory_and_sees_refusals() {
     assert!(bodies[3].contains("peek $000400 2: C8 C9"), "{:.2000}", bodies[3]);
 }
 
+/// One agent turn on ROM 01 at the Applesoft prompt in keyboard mode (no
+/// Applesoft extras); `prep` may change the machine first. Returns the
+/// request bodies the model received.
+fn keyboard_turn(prep: impl FnOnce(&mut Machine)) -> Option<Vec<String>> {
+    use iigs::pythia_host::{boot_rom01_to_applesoft, grant_input, pump, release_input, request, use_hardware_keyboard, Step};
+    use iigs::slot::pythia::{http::Http, op, Pythia};
+    let rom = std::fs::read("roms/rom01.bin").ok()?;
+    let (url, got) = scripted_server(vec![r#"{"screen":"s","thought":"t","action":"done","answer":"OK"}"#.into()]);
+    let mut m = Machine::new(iigs::machine::normalize_rom(rom), 2);
+    boot_rom01_to_applesoft(&mut m);
+    release_input(&mut m);
+    prep(&mut m);
+    let http = Http::new(&url, "vlm").with_vision().with_line_mode();
+    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http))));
+    grant_input(&mut m, 4);
+    use_hardware_keyboard(&mut m);
+    request(&mut m, 4, op::PROMPT, b"look");
+    request(&mut m, 4, op::AGENT, b"");
+    let t = std::time::Instant::now();
+    loop {
+        assert!(t.elapsed().as_secs() < 30, "agent never finished");
+        m.run_frame();
+        match pump(&mut m, 4) {
+            Step::Done(_) => break,
+            Step::Failed(e) => panic!("{e}"),
+            _ => {}
+        }
+    }
+    Some(got.try_iter().map(|v| v["messages"].to_string()).collect())
+}
+
+/// Each request shows the model exactly one screen, and the text page
+/// whenever the display shows text, read from memory.
+#[test]
+fn a_text_display_comes_with_its_text_page_and_one_screen() {
+    let _serial = serial();
+    let Some(bodies) = keyboard_turn(|_| {}) else { return eprintln!("skipped: needs roms/rom01.bin") };
+    for b in &bodies { assert_eq!(b.matches("data:image/png;base64,").count(), 1, "one screen per request"); }
+    assert!(bodies[0].contains("Display: 40-column text"), "{:.1500}", bodies[0]);
+    assert!(bodies[0].contains("TEXT PAGE (the exact characters on screen"), "{:.1500}", bodies[0]);
+    assert!(bodies[0].contains("you are presented with"), "the system prompt says what it is given");
+}
+
+/// Super hi-res (a desktop game): the text page is stale, so it is left out.
+#[test]
+fn super_hires_leaves_the_stale_text_page_out() {
+    let _serial = serial();
+    use iigs::cpu::Bus;
+    let Some(bodies) = keyboard_turn(|m| m.sys.write(0xC029, 0xC1)) else { return eprintln!("skipped: needs roms/rom01.bin") };
+    let user = bodies[0].split("GOAL:").nth(1).unwrap_or("").split("data:image").next().unwrap_or("").to_string();
+    assert!(bodies[0].contains("Display: super hi-res graphics"), "{user:.800}");
+    assert!(!bodies[0].contains("TEXT PAGE ("), "no text-page section: {user:.800}");
+}
+
 /// A step that spends its whole budget thinking (empty answer) is retried
 /// with a note, not the end of the run.
 #[test]

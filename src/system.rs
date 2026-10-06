@@ -118,6 +118,21 @@ impl System {
         (a >= 0xC090 && self.mem.card_selected(n)).then_some(n as usize)
     }
 
+    /// What the display shows now, as `slot::vmode` bits.
+    pub fn video_mode(&self) -> u8 {
+        use crate::slot::vmode::*;
+        let v = &self.video;
+        let mut m = 0;
+        if v.newvideo & 0x80 != 0 { return SHR; }
+        if v.text { m |= TEXT; }
+        if v.mixed { m |= MIXED; }
+        if v.col80 { m |= COL80; }
+        if v.page2 && !v.store80 { m |= PAGE2; }
+        if v.hires && !v.text { m |= HIRES; }
+        if v.dhires && v.col80 && !v.text { m |= DHIRES; }
+        m
+    }
+
     /// Give each card's pending DMA cycles the bus. Each is a Mega II cycle
     /// the CPU waits out.
     fn service_dma(&mut self) {
@@ -255,8 +270,12 @@ impl System {
             if self.frame % 15 == 0 { self.intflags |= 0x10; }
             // Vision tap (pull-based): copy the finished frame only to cards
             // that ask, so an idle card costs nothing on the hot path.
+            let mode = self.video_mode();
             for card in self.slots.iter_mut().flatten() {
-                if card.wants_frame() { card.video_frame(&self.fb, FB_W, FB_H); }
+                if card.wants_frame() {
+                    card.video_mode(mode);
+                    card.video_frame(&self.fb, FB_W, FB_H);
+                }
             }
 
         }

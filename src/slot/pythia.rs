@@ -1017,6 +1017,10 @@ impl SlotCard for Pythia {
         !self.killed && self.backend.wants_frame()
     }
 
+    fn video_mode(&mut self, mode: u8) {
+        if !self.killed { self.backend.video_mode(mode); }
+    }
+
     fn video_frame(&mut self, px: &[u32], w: usize, h: usize) {
         if self.killed { return; }
         // FNV-1a over the pixels: a cheap reference for the history record.

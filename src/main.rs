@@ -30,6 +30,8 @@ const USAGE: &str = "usage: iigs [--rom FILE] [--disk FILE] [--disk2 FILE] [--ra
   --agent-keyboard  boot the disk as usual; the agent types on the real (ADB)
                     keyboard, so it can answer any prompt (for games and
                     other disk software)
+  --agent-notes F   notes for the program being operated (keys, menus,
+                    hints), added to the agent's system prompt; see notes/
   --agent-dma       throw the card's DMA switch and grant DMA: the agent
                     gets peek/poke (memory only; never $C000-$CFFF)
 
@@ -54,10 +56,12 @@ struct Args {
     agent_dma: bool,
     /// Boot the disk normally; the agent types on the ADB keyboard.
     agent_keyboard: bool,
+    /// Per-program notes for the agent's system prompt.
+    agent_notes: Option<String>,
 }
 
 fn parse_args() -> Result<Args, String> {
-    let mut a = Args { rom: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None, writeback: false, joystick: false, pythia: false, agent: None, agent_steps: 40, agent_dma: false, agent_keyboard: false };
+    let mut a = Args { rom: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None, writeback: false, joystick: false, pythia: false, agent: None, agent_steps: 40, agent_dma: false, agent_keyboard: false, agent_notes: None };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         let mut val = || it.next().ok_or(format!("{arg} needs a value"));
@@ -76,6 +80,7 @@ fn parse_args() -> Result<Args, String> {
             "--agent" => { a.agent = Some(val()?); a.pythia = true; }
             "--agent-dma" => a.agent_dma = true,
             "--agent-keyboard" => a.agent_keyboard = true,
+            "--agent-notes" => a.agent_notes = Some(val()?),
             "--agent-steps" => a.agent_steps = val()?.parse().map_err(|e| format!("--agent-steps: {e}"))?,
             "-h" | "--help" => return Err(USAGE.into()),
             _ => return Err(format!("unknown argument {arg}\n{USAGE}")),
@@ -352,6 +357,10 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
         let mut backend = iigs::slot::pythia::http::Http::new(&url, &model).with_vision().with_max_tokens(max_tokens).with_max_steps(args.agent_steps);
         backend = if args.agent_keyboard { backend.with_line_mode() } else { backend.with_applesoft_listing() };
         if args.agent_dma { backend = backend.with_dma(); }
+        if let Some(path) = &args.agent_notes {
+            let notes = std::fs::read_to_string(path).map_err(|e| format!("--agent-notes {path}: {e}"))?;
+            backend = backend.with_notes(notes);
+        }
         agent_log = Some(backend.log());
         panel.push(iigs::agent_panel::Kind::Info, &format!("goal: {goal}"), win_h);
         m.sys.insert_card(4, Box::new(iigs::slot::pythia::Pythia::with_backend(4, Box::new(backend))));

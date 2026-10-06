@@ -46,6 +46,8 @@ pub trait Backend: Send {
     /// Deliver a display frame (vision tap), 0x00RRGGBB, `w` x `h`. Called on
     /// the emulation thread, only while `wants_frame` is true.
     fn frame(&mut self, _px: &[u32], _w: usize, _h: usize) {}
+    /// The display mode of the next frame (`slot::vmode` bits).
+    fn video_mode(&mut self, _mode: u8) {}
 }
 
 /// Deterministic backend for tests: GENERATE streams the prompt back, one

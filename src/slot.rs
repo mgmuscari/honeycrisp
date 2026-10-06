@@ -39,6 +39,8 @@ pub trait SlotCard {
     /// as `System::fb`, 0x00RRGGBB, `w` x `h`), delivered only when
     /// `wants_frame` is true. Passive, like a grabber on the RGB port.
     fn video_frame(&mut self, _px: &[u32], _w: usize, _h: usize) {}
+    /// What the display is showing (bits of `vmode`), sent with each frame.
+    fn video_mode(&mut self, _mode: u8) {}
     /// Called as emulated time advances (once per scanline).
     fn tick(&mut self, _now: u64) {}
     /// A physical control on the card the host/UI can throw (the DMA switch).
@@ -202,4 +204,15 @@ mod tests {
         assert_eq!(s.read(0x00_C400), 0xEE);
         assert_eq!(s.read(0x00_C800), 0xEE);
     }
+}
+
+/// Display-mode bits sent with each vision frame (`SlotCard::video_mode`).
+pub mod vmode {
+    pub const TEXT: u8 = 0x01;
+    pub const MIXED: u8 = 0x02;
+    pub const COL80: u8 = 0x04;
+    pub const PAGE2: u8 = 0x08;
+    pub const SHR: u8 = 0x10;
+    pub const DHIRES: u8 = 0x20;
+    pub const HIRES: u8 = 0x40;
 }

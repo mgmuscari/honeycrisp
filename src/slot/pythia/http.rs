@@ -4,6 +4,7 @@
 //! dependencies). All network I/O happens on a worker thread; `poll` only
 //! drains a channel, so the emulation thread never waits on the network.
 
+use crate::slot::vmode;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,6 +29,8 @@ struct Job {
     listing: bool,
     line_mode: bool,
     dma: bool,
+    /// Per-program notes for the system prompt.
+    notes: String,
     prompt: String,
     context: String,
     agent: bool,
@@ -45,6 +48,8 @@ struct Shared {
     want: Arc<AtomicBool>,
     /// What the agent thinks and does, for the window's side panel.
     log: crate::agent_panel::AgentLog,
+    /// The display mode of `latest` (`slot::vmode` bits).
+    mode: Arc<std::sync::atomic::AtomicU8>,
 }
 
 /// Print an agent event, and log it for the side panel.
@@ -67,6 +72,9 @@ pub struct Http {
     line_mode: bool,
     /// Offer peek/poke (poke = DMA; the card still needs switch + grant).
     dma: bool,
+    notes: String,
+    /// The display mode of the next frame, kept with it once stored.
+    next_mode: u8,
     /// Work for the network thread.
     jobs: Sender<Job>,
     /// Driver verdicts on proposals, for the agent loop.
@@ -84,7 +92,7 @@ impl Http {
         let (jobs, job_rx) = channel::<Job>();
         let (results, result_rx) = channel::<(u8, u8, Vec<u8>)>();
         let url = url.trim_end_matches('/').to_string();
-        let shared = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default() };
+        let shared = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default() };
         let worker_shared = shared.clone();
         // One long-lived worker: GENERATE on the emulation thread is just a
         // channel send (spawning a thread there can be preempted for >1 ms).
@@ -112,6 +120,8 @@ impl Http {
             listing: false,
             line_mode: false,
             dma: false,
+            notes: String::new(),
+            next_mode: 0,
             jobs,
             results,
             shared,
@@ -148,6 +158,13 @@ impl Http {
         self
     }
 
+    /// Notes for the program being operated (keys, menus, hints), added to
+    /// the system prompt: what makes the generic agent fit one program.
+    pub fn with_notes(mut self, notes: impl Into<String>) -> Self {
+        self.notes = notes.into();
+        self
+    }
+
     /// Offer the model peek (mediated READ_MEM) and poke (DMA write) actions.
     /// The card still decides: no switch edge or no CAP_DMA, no write.
     pub fn with_dma(mut self) -> Self {
@@ -171,7 +188,7 @@ impl Http {
         self.cancel = Arc::new(AtomicBool::new(false));
         let prompt = String::from_utf8_lossy(&std::mem::take(&mut self.prompt)).into_owned();
         let context = String::from_utf8_lossy(&std::mem::take(&mut self.context)).into_owned();
-        let _ = self.jobs.send(Job { model: self.model.clone(), max_tokens: self.max_tokens, max_steps: self.max_steps, listing: self.listing, line_mode: self.line_mode || self.listing, dma: self.dma, prompt, context, agent, cancel: self.cancel.clone() });
+        let _ = self.jobs.send(Job { model: self.model.clone(), max_tokens: self.max_tokens, max_steps: self.max_steps, listing: self.listing, line_mode: self.line_mode || self.listing, dma: self.dma, notes: self.notes.clone(), prompt, context, agent, cancel: self.cancel.clone() });
     }
 }
 
@@ -204,8 +221,13 @@ impl Backend for Http {
                 Some((buf, fw, fh)) if buf.len() == px.len() => { buf.copy_from_slice(px); (*fw, *fh) = (w, h); }
                 f => *f = Some((px.to_vec(), w, h)),
             }
+            self.shared.mode.store(self.next_mode, Ordering::Relaxed);
             self.shared.want.store(false, Ordering::Relaxed);
         }
+    }
+
+    fn video_mode(&mut self, mode: u8) {
+        self.next_mode = mode;
     }
 }
 
@@ -328,13 +350,51 @@ fn chat(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>) -> Result<(), Str
     Ok(())
 }
 
-/// Line-oriented typing and waiting, appended in line mode.
-const LINE_NOTES: &str = "\n\nTo type, use {\"action\":\"type\",\"lines\":[\"first line\",\"second line\"]}: \
-each line is entered with RETURN. Use {\"action\":\"key\",\"key\":\"...\"} for a single key without RETURN. \
-To let the machine run (loading, an animation), use {\"action\":\"wait\",\"seconds\":10} (1-30 s).";
+/// The system prompt, from what this run offers: the same core for any
+/// program; Applesoft, DMA and per-program notes added as given.
+fn system_prompt(job: &Job) -> String {
+    let mut p = String::from("You operate an Apple IIgs computer. Each turn you are presented with:\n\
+- SCREEN: one screenshot of the Apple IIgs display as it is now (the attached image), its display mode, \
+and whether it changed since your last action.\n\
+- TEXT PAGE: when the display shows text, the exact characters on the screen, read from memory. \
+Trust it over your reading of the image for any text; use the image for graphics.\n");
+    if job.listing {
+        p.push_str("- MACHINE STATE: whether Applesoft is running, and the BASIC program in memory as LIST shows it. \
+Trust it over what you remember typing.\n");
+    }
+    p.push_str("- HISTORY: your earlier actions and their results, oldest first. It is the past: \
+never assume the screen still shows what it showed before.\n\n\
+You act through commands of your own: ");
+    p.push_str(if job.dma { "the keyboard, and reading and writing memory.\n\n" } else { "the keyboard.\n\n" });
+    p.push_str("Reply with one JSON object: \"screen\" (what this image shows now, read fresh), \
+\"thought\" (briefly: what to do next and why), then one action:\n\
+- {\"action\":\"key\",\"key\":\"<one character, or RETURN, ESC, SPACE, CTRL-C, LEFT, RIGHT>\"} presses one key.\n");
+    if job.line_mode {
+        p.push_str("- {\"action\":\"type\",\"lines\":[\"first line\",\"second line\"]} types each line followed by RETURN.\n\
+- {\"action\":\"wait\",\"seconds\":10} lets the machine run (loading, an animation), 1-30 s.\n");
+    } else {
+        p.push_str("- {\"action\":\"type\",\"text\":\"...\"} types text (\\n is RETURN).\n");
+    }
+    if job.dma {
+        p.push_str("- {\"action\":\"peek\",\"addr\":\"$0400\",\"len\":40} reads up to 240 bytes (hex address; E1:2000 for other banks).\n\
+- {\"action\":\"poke\",\"addr\":\"$2000\",\"bytes\":\"FF 7F 00\"} writes up to 240 bytes in bank 0 by direct memory access, \
+even while a program runs; the I/O page $C000-$CFFF cannot be poked. \
+Text page 1 is $0400-$07FF (screen codes A0-DF are normal text), hi-res page 1 $2000-$3FFF.\n");
+    }
+    p.push_str("- {\"action\":\"done\",\"answer\":\"...\"} when the goal is visibly reached.\n\n\
+Rules: one action per turn. Describe only what is actually on the screen, not what you expect from \
+knowing the program. A command typed at a prompt runs only after RETURN. If the screen did not change \
+after your action, the machine may still be busy: wait rather than repeat it.");
+    if job.listing { p.push_str("\n\n"); p.push_str(APPLESOFT_NOTES); }
+    if !job.notes.trim().is_empty() {
+        p.push_str("\n\nNotes for this program:\n");
+        p.push_str(job.notes.trim());
+    }
+    p
+}
 
 /// Applesoft facts the model gets wrong, appended in Applesoft mode.
-const APPLESOFT_NOTES: &str = "\n\nApplesoft BASIC notes: \
+const APPLESOFT_NOTES: &str = "Applesoft BASIC notes: \
 To delete line N, type just N then RETURN (there is no DELETE command). \
 To change a line, retype the whole line with the same number. NEW erases the program. \
 There is no LINE, CIRCLE, ELSE, WHILE or END IF. IF ... THEN applies to the rest of the line. \
@@ -343,19 +403,6 @@ HCOLOR=0 to 7 (3 = white, 0/4 = black). HPLOT X,Y draws a point; HPLOT X1,Y1 TO 
 X must be 0-279 and Y 0-159 (HGR) or 0-191 (HGR2), else ?ILLEGAL QUANTITY ERROR. \
 Arrays over 10 elements need DIM, e.g. DIM X(8),Y(8). Variable names: only the first 2 characters count. \
 CTRL-C stops a running program; TEXT returns to the text screen.";
-
-const AGENT_SYSTEM: &str = "You operate an Apple IIgs through its keyboard and can see its screen. \
-A command typed at a prompt runs only when you press RETURN. \
-When given \"Program in memory\", that is the BASIC program as LIST would show it: \
-trust it over what you remember typing. When given \"Text screen\", that is read from memory and exact: \
-trust it over your reading of the image for any text; use the image for graphics. \
-The image is the screen NOW; your history describes the past, so never assume the screen \
-still shows what it showed before. Reply with one JSON object: first \"screen\", what this image \
-shows now (read it fresh), then a short \"thought\" about what to do next, then the action: \
-{\"thought\":\"...\",\"action\":\"key\",\"key\":\"<one character, or RETURN, ESC, SPACE, CTRL-C>\"} to press a key \
-(CTRL-C stops a running BASIC program), \
-{\"thought\":\"...\",\"action\":\"type\",\"text\":\"...\"} to type text (use \\n for RETURN), or \
-{\"thought\":\"...\",\"action\":\"done\",\"answer\":\"...\"} when the goal is reached.";
 
 /// One model decision.
 #[derive(Debug, PartialEq)]
@@ -461,14 +508,6 @@ fn hex(d: &[u8]) -> String {
     d.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" ")
 }
 
-/// Peek/poke, appended when DMA is offered.
-const DMA_NOTES: &str = "\n\nYou also have direct memory access: \
-{\"thought\":\"...\",\"action\":\"peek\",\"addr\":\"$0400\",\"len\":40} reads up to 240 bytes (hex address; E1:2000 for other banks); \
-{\"thought\":\"...\",\"action\":\"poke\",\"addr\":\"$2000\",\"bytes\":\"FF 7F 00\"} writes up to 240 bytes in bank 0 by DMA, \
-which works even while a program runs. The I/O page $C000-$CFFF cannot be poked (use BASIC POKE for soft switches). \
-Text page 1 is $0400-$07FF (screen codes: A0-DF normal text), hi-res page 1 $2000-$3FFF, page 2 $4000-$5FFF. \
-Each result is in your history.";
-
 /// Keys as the model would write them in a `type` action.
 fn typed_text(keys: &[u8]) -> String {
     keys.iter().map(|&k| match k {
@@ -507,32 +546,71 @@ fn applesoft_program(tx: &Sender<Event>, results: &Receiver<(u8, u8, Vec<u8>)>) 
 
 /// Applesoft's run state (CURLIN $75/$76: high byte $FF = direct mode) and
 /// text page 1 as text: it holds error messages even while HGR hides it.
-fn applesoft_state(tx: &Sender<Event>, results: &Receiver<(u8, u8, Vec<u8>)>) -> Result<(String, String), String> {
+fn applesoft_state(tx: &Sender<Event>, results: &Receiver<(u8, u8, Vec<u8>)>, rows: &[String]) -> Result<String, String> {
     let c = read_mem(tx, results, 0x75, 2)?;
     let waiting = read_mem(tx, results, crate::pythia_host::WAITING as u32, 1)?.first() == Some(&0xFF);
     let cv = read_mem(tx, results, 0x25, 1)?.first().copied().unwrap_or(0) as usize; // cursor row
-    let mut page = Vec::new();
-    while page.len() < 0x400 {
-        page.extend(read_mem(tx, results, 0x400 + page.len() as u32, (0x400 - page.len()).min(200) as u16)?);
-    }
-    let rows: Vec<String> = (0..24).map(|r| {
-        let a = crate::video::text_addr(false, r) - 0x400;
-        page[a..a + 40].iter().map(|&b| screen_char(b)).collect::<String>().trim_end().to_string()
-    }).collect();
-    // Drop leading/trailing blank rows; keep the rest in place.
-    let first = rows.iter().position(|r| !r.is_empty()).unwrap_or(rows.len());
-    let last = rows.iter().rposition(|r| !r.is_empty()).map_or(0, |i| i + 1);
     // CURLIN keeps the last line run until the next direct-mode line is
     // read, so "at the prompt" comes from the hook's waiting flag plus a
     // ] at the start of the cursor's row.
     let prompt = rows.get(cv).is_some_and(|r| r.starts_with(']'));
-    let state = match (waiting, c.as_slice()) {
+    Ok(match (waiting, c.as_slice()) {
         (true, _) if prompt => "stopped at the ] prompt (no program running)".to_string(),
         (true, [lo, hi]) => format!("running line {}, waiting for keyboard input (GET/INPUT)", u16::from_le_bytes([*lo, *hi])),
         (false, [lo, hi]) if *hi != 0xFF => format!("running (line {})", u16::from_le_bytes([*lo, *hi])),
         _ => "busy".to_string(),
+    })
+}
+
+/// The text page the display uses, as 24 rows (40 or 80 columns): from
+/// the video banks, aux ($E1) holding the even columns in 80-column mode.
+/// Page 2 only when text is on display: hidden messages print to page 1.
+fn read_text_page(tx: &Sender<Event>, results: &Receiver<(u8, u8, Vec<u8>)>, mode: u8) -> Result<Vec<String>, String> {
+    let page2 = mode & vmode::PAGE2 != 0 && mode & (vmode::TEXT | vmode::MIXED) != 0;
+    let base = if page2 { 0x800 } else { 0x400 };
+    let read = |bank: u32| -> Result<Vec<u8>, String> {
+        let mut page = Vec::new();
+        while page.len() < 0x400 {
+            page.extend(read_mem(tx, results, bank << 16 | (base + page.len()) as u32, (0x400 - page.len()).min(200) as u16)?);
+        }
+        Ok(page)
     };
-    Ok((state, rows.get(first..last).map(|r| r.join("\n")).unwrap_or_default()))
+    let main = read(0xE0)?;
+    let aux = if mode & vmode::COL80 != 0 { Some(read(0xE1)?) } else { None };
+    Ok(text_rows(&main, aux.as_deref(), page2))
+}
+
+/// Rows of a text page (`main`, plus `aux` in 80-column mode, where aux
+/// holds the even columns), trailing spaces trimmed.
+fn text_rows(main: &[u8], aux: Option<&[u8]>, page2: bool) -> Vec<String> {
+    let base = if page2 { 0x800 } else { 0x400 };
+    (0..24).map(|r| {
+        let a = crate::video::text_addr(page2, r) - base;
+        let row: String = match aux {
+            Some(aux) => (0..40).flat_map(|i| [screen_char(aux[a + i]), screen_char(main[a + i])]).collect(),
+            None => main[a..a + 40].iter().map(|&b| screen_char(b)).collect(),
+        };
+        row.trim_end().to_string()
+    }).collect()
+}
+
+/// Rows as a block: leading and trailing blank rows dropped, the rest kept.
+fn text_block(rows: &[String]) -> String {
+    let first = rows.iter().position(|r| !r.is_empty()).unwrap_or(rows.len());
+    let last = rows.iter().rposition(|r| !r.is_empty()).map_or(0, |i| i + 1);
+    rows.get(first..last).map(|r| r.join("\n")).unwrap_or_default()
+}
+
+/// The display mode in words.
+fn display_name(mode: u8) -> String {
+    if mode & vmode::SHR != 0 { return "super hi-res graphics".into(); }
+    let page = if mode & vmode::PAGE2 != 0 { " (page 2)" } else { "" };
+    if mode & vmode::TEXT != 0 {
+        return format!("{}-column text{page}", if mode & vmode::COL80 != 0 { 80 } else { 40 });
+    }
+    let g = if mode & vmode::DHIRES != 0 { "double hi-res graphics" } else if mode & vmode::HIRES != 0 { "hi-res graphics" } else { "lo-res graphics" };
+    let mixed = if mode & vmode::MIXED != 0 { " with 4 lines of text below" } else { "" };
+    format!("{g}{page}{mixed}")
 }
 
 /// An Apple II text-screen byte as the ASCII character it shows.
@@ -619,43 +697,64 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiv
     let mut error_line: Option<String> = None;
     let mut turned_back = 0;
     for _ in 0..job.max_steps {
-        let past = if job.context.is_empty() { String::new() } else { format!("Earlier:\n{}\n", job.context) };
-        let program = if job.listing {
-            let p = applesoft_program(tx, results)?;
-            // Let what was just typed take effect: a program that stops
-            // within ~2 s (an error, say) is reported stopped, not running.
-            let mut st = applesoft_state(tx, results)?;
-            for _ in 0..8 {
-                if !st.0.starts_with("running") { break; }
-                std::thread::sleep(Duration::from_millis(250));
-                st = applesoft_state(tx, results)?;
-            }
-            let (state, text) = st;
-            // An error counts only once the program has stopped: one left on
-            // screen under a running program is stale.
-            error_line = if state.starts_with("running") { None } else {
-                text.lines().rev().find(|l| l.contains("ERROR")).map(|l| l.trim().to_string())
-            };
-            format!("Program in memory (LIST):\n{}\nApplesoft: {state}\n\
-                Text screen (as text; hidden while hi-res graphics show):\n{}\n",
-                if p.trim().is_empty() { "(none)" } else { p.trim_end() }, text.trim_end())
-        } else { String::new() };
         if history.needs_compaction() {
             note(sh, Info, "compacting history into a summary");
             history.compact(|old| summarize(url, job, old));
         }
-        let user = format!("{past}Goal: {}\n{program}Actions so far:\n{}", job.prompt,
-            if history.is_empty() { "(none)".into() } else { history.render() });
+        // Settle, then one fresh look; everything below describes that moment.
         if !history.is_empty() { settle(sh, &job.cancel); } // the last action has played out
-        want_fresh(sh, &job.cancel); // a fresh look, after the last action settled
+        want_fresh(sh, &job.cancel);
         let frame = latest(sh);
-        let change = frame.as_ref().and_then(|f| screen_change(last_frame.as_ref(), f)).map(|c| format!("{c}\n")).unwrap_or_default();
+        let mode = sh.mode.load(Ordering::Relaxed);
+        let change = frame.as_ref().and_then(|f| screen_change(last_frame.as_ref(), f));
         last_frame = frame.clone();
-        let user = format!("{user}\n{change}");
-        let mut system = AGENT_SYSTEM.to_string();
-        if job.line_mode { system.push_str(LINE_NOTES); }
-        if job.listing { system.push_str(APPLESOFT_NOTES); }
-        if job.dma { system.push_str(DMA_NOTES); }
+
+        let mut user = String::new();
+        if !job.context.is_empty() { user.push_str(&format!("EARLIER SESSIONS:\n{}\n\n", job.context)); }
+        user.push_str(&format!("GOAL: {}\n\n", job.prompt));
+        if frame.is_some() {
+            user.push_str(&format!("SCREEN (the attached image, as it is now):\nDisplay: {}\n", display_name(mode)));
+            if let Some(c) = &change { user.push_str(&format!("{c}\n")); }
+            user.push('\n');
+        }
+        // The text page: shown text, or (Applesoft) where messages print
+        // behind graphics. Super hi-res leaves it stale, so it is left out.
+        let shown = mode & vmode::SHR == 0 && mode & (vmode::TEXT | vmode::MIXED) != 0;
+        // Unreadable (a driver that refuses READ_MEM): left out, not fatal.
+        let rows = if shown || (job.listing && mode & vmode::SHR == 0) { read_text_page(tx, results, mode).ok() } else { None };
+        if let Some(rows) = &rows {
+            let (label, body) = if mode & vmode::TEXT != 0 {
+                ("TEXT PAGE (the exact characters on screen, read from memory):", text_block(rows))
+            } else if mode & vmode::MIXED != 0 {
+                ("TEXT PAGE (the 4 text lines below the graphics, read from memory):", text_block(&rows[20..]))
+            } else {
+                ("TEXT PAGE (not displayed now: graphics cover it; messages still print here):", text_block(rows))
+            };
+            user.push_str(&format!("{label}\n{}\n\n", if body.is_empty() { "(blank)".into() } else { body }));
+        }
+        if job.listing {
+            let p = applesoft_program(tx, results)?;
+            // Let what was just typed take effect: a program that stops
+            // within ~2 s (an error, say) is reported stopped, not running.
+            let mut state = applesoft_state(tx, results, rows.as_deref().unwrap_or(&[]))?;
+            for _ in 0..8 {
+                if !state.starts_with("running") { break; }
+                std::thread::sleep(Duration::from_millis(250));
+                let rows = read_text_page(tx, results, mode)?;
+                state = applesoft_state(tx, results, &rows)?;
+            }
+            // An error counts only once the program has stopped: one left on
+            // screen under a running program is stale.
+            error_line = if state.starts_with("running") { None } else {
+                let rows = read_text_page(tx, results, mode)?;
+                rows.iter().rev().find(|l| l.contains("ERROR")).map(|l| l.trim().to_string())
+            };
+            user.push_str(&format!("MACHINE STATE:\nApplesoft: {state}\nProgram in memory (LIST):\n{}\n\n",
+                if p.trim().is_empty() { "(none)" } else { p.trim_end() }));
+        }
+        user.push_str(&format!("HISTORY (your earlier actions and their results; the screen may have changed since):\n{}",
+            if history.is_empty() { "(none)".into() } else { history.render() }));
+        let system = system_prompt(job);
         let body = request_body(&job.model, job.max_tokens, Some(&system), &user, frame.as_ref(), Some(&action_schema_for(job.dma, job.line_mode)));
         let (mut content, mut reasoning) = (String::new(), String::new());
         stream(url, &body, &job.cancel, &mut |c, r| { content.push_str(c); reasoning.push_str(r); })?;
@@ -895,6 +994,33 @@ impl<R: BufRead> Read for Chunked<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_system_prompt_is_one_core_plus_what_this_run_offers() {
+        let job = |listing, line_mode, dma, notes: &str| Job {
+            model: "m".into(), max_tokens: 1, max_steps: 1, listing, line_mode, dma, notes: notes.into(),
+            prompt: String::new(), context: String::new(), agent: true, cancel: Arc::default(),
+        };
+        let plain = system_prompt(&job(false, true, false, ""));
+        assert!(plain.starts_with("You operate an Apple IIgs computer. Each turn you are presented with:"));
+        assert!(plain.contains("SCREEN:") && plain.contains("TEXT PAGE:") && plain.contains("HISTORY:"));
+        assert!(!plain.contains("MACHINE STATE") && !plain.contains("Applesoft") && !plain.contains("peek"));
+        let game = system_prompt(&job(false, true, false, "Infocom parser."));
+        assert!(game.ends_with("Notes for this program:\nInfocom parser."));
+        let basic = system_prompt(&job(true, true, true, ""));
+        assert!(basic.contains("MACHINE STATE") && basic.contains("Applesoft BASIC notes") && basic.contains("peek"));
+    }
+
+    #[test]
+    fn eighty_columns_interleave_aux_even_and_main_odd() {
+        let (mut main, mut aux) = (vec![0xA0u8; 0x400], vec![0xA0u8; 0x400]);
+        aux[0] = 0xC8; main[0] = 0xC9; aux[1] = 0xA1 | 0x80; // "HI!" at row 0
+        assert_eq!(text_rows(&main, Some(&aux), false)[0], "HI!");
+        assert_eq!(text_rows(&main, None, false)[0], "I");
+        assert_eq!(display_name(vmode::TEXT | vmode::COL80), "80-column text");
+        assert_eq!(display_name(vmode::HIRES | vmode::MIXED), "hi-res graphics with 4 lines of text below");
+        assert_eq!(display_name(vmode::SHR | vmode::TEXT), "super hi-res graphics");
+    }
 
     #[test]
     fn a_frame_that_could_not_be_stored_is_still_wanted() {

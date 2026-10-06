@@ -1,0 +1,9 @@
+Infocom text adventure (Z-machine interpreter).
+- Commands are typed after the ">" prompt and run on RETURN: type one command per line.
+- Directions: NORTH SOUTH EAST WEST NE NW SE SW UP DOWN IN OUT (or N S E W NE NW SE SW U D).
+- Common verbs: LOOK (L), EXAMINE thing (X thing), TAKE thing, DROP thing, INVENTORY (I),
+  OPEN/CLOSE thing, PUT thing IN thing, READ thing, WAIT (Z), AGAIN (G), SCORE.
+- The newest output is at the bottom of the story text; earlier text scrolls up.
+- If the game asks a question ("Which do you mean...?"), answer it directly.
+- A [MORE] or "press a key" prompt waits for any key: press SPACE or RETURN.
+- SAVE and RESTORE use the disk; avoid them unless the goal asks.
