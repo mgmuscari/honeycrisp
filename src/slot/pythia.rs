@@ -250,6 +250,12 @@ impl AuditLog {
     }
 }
 
+/// A seed from OS randomness (std's per-instance randomized hasher keys).
+fn os_seed() -> u32 {
+    use std::hash::{BuildHasher, Hasher};
+    std::collections::hash_map::RandomState::new().build_hasher().finish() as u32 | 1
+}
+
 /// CRC-16/CCITT-FALSE.
 pub fn crc16(data: &[u8]) -> u16 {
     let mut crc = 0xFFFFu16;
@@ -297,20 +303,28 @@ pub struct Pythia {
     link: bool,
 }
 
-/// Slot ROM. Deliberately not a ProDOS block device ($Cn01/$03/$05 are not
-/// $20/$00/$03), so the boot scan skips the card. An entry table at $Cn10
-/// gives page offsets of identify, init (IRQs off, soft reset) and poll
-/// (A = STATUS), each returning carry clear.
+/// Slot ROM. Every byte the ROMs and GS/OS read at startup is chosen
+/// (Ground: $Cn00/01/05/FB on both ROMs, $Cn0B/0C on ROM 01):
+/// $Cn01 = $60, never the $20 of a ProDOS block device; $Cn05 = $00, not
+/// $03 or $38 (Pascal 1.1); $Cn07 = $00; $Cn0B/$Cn0C = $00, so ROM 01 never
+/// takes it for Pascal generic firmware; $CnFB = $00 (not the mouse's $D6).
+/// The boot scan skips the card. An entry table at $Cn10 gives page offsets
+/// of identify, init (IRQs off, soft reset) and poll (A = STATUS), each
+/// returning carry clear; "PYTHIA" and the version sit at $Cn20.
 fn slot_rom(slot: u8) -> Vec<u8> {
     let src = format!(r#"
         .org ${base:04X}
         sec             ; $Cn00: PR#n / IN#n land here and go straight back
-        rts             ; $Cn01 = $60, never the $20 of a block device
-        .byte 0, 0, 0, 0
-        .org ${base:04X}+8
-        .byte "PYTHIA", 0, {ver}
+        rts             ; $Cn01 = $60
+        .byte 0, 0, 0   ; $Cn02-$Cn04
+        .byte 0         ; $Cn05
+        .byte 0, 0      ; $Cn06-$Cn07
+        .res 4, 0       ; $Cn08-$Cn0B
+        .byte 0         ; $Cn0C
         .org ${base:04X}+$10
         .byte <identify, <init, <poll
+        .org ${base:04X}+$20
+        .byte "PYTHIA", 0, {ver}
 identify:
         lda #'P'
         clc
@@ -324,6 +338,8 @@ poll:
         lda ${dev:04X}
         clc
         rts
+        .org ${base:04X}+$FB
+        .byte 0         ; $CnFB
     "#, base = 0xC000 + 0x100 * slot as u32, dev = 0xC080 + 16 * slot as u32, ver = VERSION);
     crate::asm::assemble(&src, 0xC000 + 0x100 * slot as u32, 0x100, 0)
         .unwrap_or_else(|e| panic!("Pythia slot ROM: {e:?}"))
@@ -350,7 +366,7 @@ impl Pythia {
             caps: 0,
             caps_armed: false,
             challenge: 0,
-            rng: 0x2545_F491,
+            rng: os_seed(),
             dma_queue: VecDeque::new(),
             mailbox: vec![0; MAILBOX],
             control: 0,
@@ -362,8 +378,8 @@ impl Pythia {
         }
     }
 
-    /// Seed for the per-boot CAPS challenge sequence (default fixed, so
-    /// emulator runs are reproducible; secrecy isn't the point).
+    /// Fix the per-boot CAPS challenge sequence (tests, reproducible runs).
+    /// The default is OS randomness, unpredictable to the backend.
     pub fn with_seed(mut self, seed: u32) -> Self {
         self.rng = seed | 1;
         self.new_challenge();
@@ -682,8 +698,22 @@ mod tests {
         let rom: Vec<u8> = (0..0x100).map(|i| s.read(0x00_C400 + i)).collect();
         let block_device = rom[1] == 0x20 && rom[3] == 0x00 && rom[5] == 0x03;
         assert!(!block_device, "ProDOS boot signature");
-        assert_eq!(&rom[8..14], b"PYTHIA");
-        assert_eq!(rom[15], VERSION);
+        assert_eq!(&rom[0x20..0x26], b"PYTHIA");
+        assert_eq!(rom[0x27], VERSION);
+    }
+
+    #[test]
+    fn slot_rom_bytes_the_firmware_reads_are_pinned() {
+        // Ground: both ROMs read $Cn00/01/05/FB at startup; ROM 01 also
+        // $Cn0B/0C (Pascal 1.1 ID). Each value here is deliberate.
+        let rom = slot_rom(4);
+        assert_eq!(rom[0x00], 0x38, "SEC: PR#n/IN#n return at once");
+        assert_eq!(rom[0x01], 0x60, "RTS; not $20 (ProDOS block device)");
+        assert_eq!(rom[0x05], 0x00, "not $03 (block device) nor $38 (Pascal 1.1)");
+        assert_eq!(rom[0x07], 0x00, "not $3C/$18 (Disk II, Pascal)");
+        assert_eq!(rom[0x0B], 0x00, "not $01: never claim Pascal generic firmware");
+        assert_eq!(rom[0x0C], 0x00, "no Pascal device class");
+        assert_eq!(rom[0xFB], 0x00, "not $D6 (mouse) or a SmartPort ID");
     }
 
     #[test]
@@ -855,6 +885,18 @@ mod tests {
         assert_eq!(s.read(0x00_C0C8), 0, "grant survived soft reset");
         assert_eq!(s.read(0x00_C0C1) & control::IRQ_ENABLE, 0);
         assert!(!s.irq_line());
+    }
+
+    #[test]
+    fn default_challenge_is_unpredictable() {
+        // OS randomness unless a seed is given: two cards, 4 boots each.
+        let seq = || {
+            let mut s = System::new(vec![0xEE; 0x2_0000], 2);
+            s.insert_card(4, Box::new(Pythia::new(4)));
+            s.write(0x00_C02D, 0x10);
+            (0..4).map(|_| { let c = s.read(0x00_C0C7); s.reset(); c }).collect::<Vec<_>>()
+        };
+        assert_ne!(seq(), seq(), "same challenges twice: fixed default seed");
     }
 
     #[test]
