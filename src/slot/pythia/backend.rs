@@ -14,7 +14,8 @@ pub enum Request {
     Cancel,
     /// The driver's verdict on proposal `seq` (see `Verdict`), plus the value
     /// read for a read action.
-    Result { seq: u16, verdict: u8, value: u8 },
+    /// The driver's verdict; `data` carries what a READ_MEM read.
+    Result { seq: u16, verdict: u8, value: u8, data: Vec<u8> },
     /// Prompt context the card hands the backend from its reasoning history
     /// (digest + recent steps), to seed the next GENERATE/agent prompt.
     History(Vec<u8>),

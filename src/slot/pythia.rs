@@ -821,7 +821,7 @@ impl Pythia {
                     self.history.append(step);
                 }
                 self.audit.push(AuditEntry::Verdict { seq, verdict: verdict.into(), value });
-                self.backend.submit(Request::Result { seq, verdict, value });
+                self.backend.submit(Request::Result { seq, verdict, value, data: payload[4..].to_vec() });
             }
             op::AUDIT_READ if !self.outstanding.is_empty() => self.error(error::AGENT_BUSY),
             op::AUDIT_READ => {
@@ -900,7 +900,7 @@ impl Pythia {
                         self.audit.push(AuditEntry::Refused { action: a });
                         // Tell the backend, so it learns of the refusal instead
                         // of waiting out its timeout. Verdict 1 = denied.
-                        self.backend.submit(Request::Result { seq: 0, verdict: 1, value: why });
+                        self.backend.submit(Request::Result { seq: 0, verdict: 1, value: why, data: vec![] });
                         continue;
                     }
                     Frame { op: op::PROPOSE, flags: 0, payload: a.encode(), action: Some(a) }
@@ -1231,6 +1231,23 @@ mod tests {
         s.slots[4].as_mut().unwrap().tick(0); // no CAP_INPUT granted
         let got = seen.lock().unwrap().clone();
         assert!(got.iter().any(|r| matches!(r, Request::Result { verdict: 1, value: refusal::NO_CAPABILITY, .. })), "{got:?}");
+    }
+
+    #[test]
+    fn a_read_mem_result_carries_the_bytes_back_to_the_backend() {
+        let mut s = System::new(vec![0xEE; 0x2_0000], 2);
+        s.reset();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let rec = Recorder { out: [Event::Propose(Action::ReadMem { addr: 0x67, len: 4 })].into(), seen: seen.clone() };
+        s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(rec))));
+        s.write(0x00_C02D, 0x10);
+        s.slots[4].as_mut().unwrap().tick(0);
+        assert_eq!(page1(&mut s)[2], op::PROPOSE);
+        s.write(0x00_C0C4, cause::PROPOSAL);
+        let r = [1, 0, 0, 0, 0x01, 0x08, 0x20, 0x08];
+        request(&mut s, op::RESULT, &r, crc16(&r));
+        let got = seen.lock().unwrap().clone();
+        assert!(got.iter().any(|r| matches!(r, Request::Result { verdict: 0, data, .. } if data == &[0x01, 0x08, 0x20, 0x08])), "{got:?}");
     }
 
     #[test]

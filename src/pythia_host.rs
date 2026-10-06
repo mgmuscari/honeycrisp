@@ -13,7 +13,7 @@
 
 use crate::cpu::Bus;
 use crate::machine::Machine;
-use crate::slot::pythia::{crc16, op, CAP_INPUT, HEADER, HEADER_VERSION, LAST};
+use crate::slot::pythia::{crc16, op, CAP_INPUT, HEADER, HEADER_VERSION, LAST, MAX_PAYLOAD};
 
 /// Driver memory in bank 0 (page 3, which Applesoft doesn't use):
 pub const HOOK: u16 = 0x0300; // the KSW input routine
@@ -213,6 +213,8 @@ pub enum Step {
     /// A key the guest isn't reading (a program is running): answered as
     /// failed, so the agent learns instead of waiting.
     Busy(u8),
+    /// A READ_MEM was answered with `len` bytes from `addr`.
+    Read(u32, usize),
 }
 
 /// Why a key failed (the `value` of a failed verdict).
@@ -267,6 +269,16 @@ pub fn pump(m: &mut Machine, slot: u8) -> Step {
         }
         op::PROPOSE => {
             // This demo driver performs only KEY_INJECT (kind 4, key byte).
+            // READ_MEM (kind 1): plain memory only, as much as one RESULT holds.
+            if let [1, a0, a1, a2, l0, l1, ..] = payload.as_slice() {
+                let addr = u32::from_le_bytes([*a0, *a1, *a2, 0]);
+                let len = (u16::from_le_bytes([*l0, *l1]) as usize).min(MAX_PAYLOAD - 4);
+                let io = (0..len as u32).any(|i| (addr + i) & 0xF000 == 0xC000);
+                let mut r = vec![seq as u8, (seq >> 8) as u8, if io { 1 } else { 0 }, 0];
+                if !io { r.extend((0..len as u32).map(|i| m.sys.read((addr + i) & 0xFF_FFFF))); }
+                request(m, slot, op::RESULT, &r);
+                return if io { Step::Refused } else { Step::Read(addr, len) };
+            }
             let (verdict, value, step) = match payload.as_slice() {
                 [4, CTRL_C, ..] => {
                     // Break a running program: drop the type-ahead and put
@@ -537,6 +549,34 @@ mod tests {
         for _ in 0..120 { m.run_frame(); }
         assert_eq!(program_listing(&mut m).as_deref(), Some(
             "10 HGR : HCOLOR= 3\n20 FOR I=0 TO 99: HPLOT I,0 TO 279-I,159: NEXT\n30 PRINT \"TO HGR\"\n"));
+    }
+
+    #[test]
+    fn the_driver_answers_read_mem_with_the_bytes() {
+        use crate::slot::pythia::backend::{Backend, Event, Request};
+        use crate::slot::pythia::{Action, Pythia};
+        use std::sync::{Arc, Mutex};
+        struct Recorder(std::collections::VecDeque<Event>, Arc<Mutex<Vec<Request>>>);
+        impl Backend for Recorder {
+            fn submit(&mut self, r: Request) { self.1.lock().unwrap().push(r); }
+            fn poll(&mut self) -> Option<Event> { self.0.pop_front() }
+        }
+        let Some(mut m) = rom01() else {
+            eprintln!("skipped: needs roms/rom01.bin");
+            return;
+        };
+        boot_rom01_to_applesoft(&mut m);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let out = [Event::Propose(Action::ReadMem { addr: 0x67, len: 4 })].into();
+        m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Recorder(out, seen.clone())))));
+        m.sys.write(0xC02D, m.sys.mem.slotromsel | 0x10);
+        for _ in 0..10 {
+            m.run_frame();
+            pump(&mut m, 4);
+        }
+        let want: Vec<u8> = (0x67..0x6B).map(|a| m.sys.read(a)).collect();
+        let got = seen.lock().unwrap().clone();
+        assert!(got.iter().any(|r| matches!(r, Request::Result { verdict: 0, data, .. } if *data == want)), "{got:?}");
     }
 
     #[test]
