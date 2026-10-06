@@ -133,6 +133,23 @@ cycles, no side effects, correct in every video mode including the border.
 The agent loop: frame + goal + recent actions → vision model → one action from
 the vocabulary below (a JSON tool call) → mediated execution → next frame.
 
+**Scratch space: reasoning history** (Maddy, 2026-10-06). The agent keeps a
+working memory on the card, separate from the audit log:
+- One record per step: goal, frame reference (hash + thumbnail), the model's
+  reasoning text, proposed action, verdict, result.
+- **Card-side only.** The bus can read it (`HISTORY_READ`, paged through the
+  mailbox) but nothing on the bus can write it; only the card's agent loop
+  appends. It is model-written and so untrusted, like screen content: it feeds
+  the model's next prompt, never the capability or policy path.
+- **Bounded:** a ring with compaction. Older steps fold into a running digest;
+  the prompt carries the digest plus the last N steps.
+- **Lifetime:** survives KILL and /RST (so you can see what the agent was
+  thinking when stopped); cleared by an explicit `CLEAR` or a power cycle.
+- **Hardware:** QSPI PSRAM on the RP2350, 8 MB APS6404-class [candidate, DS to
+  check].
+- The **audit log** stays the trusted record of what happened; the history is
+  the model's own notes.
+
 **Action vocabulary (closed set):**
 - `READ_MEM`, `WRITE_MEM`
 - `SOFT_SWITCH` (address, read or write, value)
@@ -298,7 +315,11 @@ Each line is a RED test first, in `tests/ai_card.rs` unless noted.
 11. **Agent loop end to end** (ignored, needs the model host): with KEY_INJECT granted,
     the goal "show system information" on the Palimpsest monitor leads the agent
     to type `I` + Return; the screen then shows `RAM:`.
-12. **Stage 0 hardware check, before any PCB:** capture /DEVSEL, PH0, Q3 and the
+12. **Reasoning history:** each agent step appends one record; bus writes to
+    the history are impossible (no register or mailbox path reaches it); it
+    stays within its byte budget by compaction; it survives KILL and /RST and
+    is emptied by `CLEAR`; `HISTORY_READ` returns it through the mailbox.
+13. **Stage 0 hardware check, before any PCB:** capture /DEVSEL, PH0, Q3 and the
    data bus on the real IIgs and confirm the slot access window is ≥ 400 ns.
 
 **Gates:** `cargo test --release`; `cargo build --release` with no warnings.
