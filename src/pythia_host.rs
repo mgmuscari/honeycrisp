@@ -53,6 +53,10 @@ wait:
     sta head
     ldx xsave
     lda ksave
+    cmp #$03            ; CTRL-C also sat on the hardware latch (for
+    bne out             ; Applesoft's break check): clear its strobe now
+    bit $C010           ; that the break has consumed it
+out:
     ora #$80
     rts
 "#;
@@ -110,6 +114,13 @@ pub fn install_input_hook(m: &mut Machine) {
 
 /// Append one key to the hook's type-ahead queue (the driver-owned input
 /// path). Drops the key if the ring is full.
+/// True when the type-ahead ring has no free slot.
+pub fn queue_full(m: &Machine) -> bool {
+    let tail = m.sys.mem.fast[TAIL as usize];
+    let head = m.sys.mem.fast[HEAD as usize];
+    (tail + 1) % QLEN as u8 == head
+}
+
 pub fn enqueue_key(m: &mut Machine, key: u8) {
     let tail = m.sys.mem.fast[TAIL as usize];
     let head = m.sys.mem.fast[HEAD as usize];
@@ -168,6 +179,21 @@ pub enum Step {
     Done(String),
     /// The card reported an error (e.g. the backend failed); the agent stops.
     Failed(String),
+    /// A key the guest isn't reading (a program is running): answered as
+    /// failed, so the agent learns instead of waiting.
+    Busy(u8),
+}
+
+/// Why a key failed (the `value` of a failed verdict).
+pub const NOT_READING_INPUT: u8 = 4;
+/// CTRL-C: the one key the driver puts on the hardware keyboard latch,
+/// because Applesoft checks for a break there, never through KSW.
+pub const CTRL_C: u8 = 0x03;
+
+/// The confirm policy for hardware-keyboard prompts (grants, KEEP): only Y.
+/// CTRL-C, the one injected key that reaches the latch, can never confirm.
+pub fn confirms(key: u8) -> bool {
+    matches!(key & 0x7F, b'Y' | b'y')
 }
 
 /// Service one card frame if present: perform a KEY_INJECT by queuing the
@@ -180,6 +206,9 @@ pub fn pump(m: &mut Machine, slot: u8) -> Step {
     }
     m.sys.read(0xC000 + 0x100 * slot as u32);
     m.sys.write(dev + 3, 1); // page 1
+    // The frame header carries the full 16-bit sequence number; the SEQ
+    // register is only its low byte and wraps after 255 frames.
+    let seq = m.sys.read(0xC800) as u16 | (m.sys.read(0xC801) as u16) << 8;
     let (fop, flags) = (m.sys.read(0xC802), m.sys.read(0xC803));
     let len = m.sys.read(0xC804) as u32 | (m.sys.read(0xC805) as u32) << 8;
     let payload: Vec<u8> = (0..len).map(|i| m.sys.read(0xC800 + HEADER as u32 + i)).collect();
@@ -191,15 +220,30 @@ pub fn pump(m: &mut Machine, slot: u8) -> Step {
             if flags & LAST != 0 { Step::Done(answer) } else { Step::Idle }
         }
         op::PROPOSE => {
-            let seq = m.sys.read(dev + 6) as u16;
             // This demo driver performs only KEY_INJECT (kind 4, key byte).
-            let (verdict, step) = if payload.first() == Some(&4) && payload.len() >= 2 {
-                enqueue_key(m, payload[1]);
-                (0, Step::Typed(payload[1]))
-            } else {
-                (1, Step::Refused)
+            let (verdict, value, step) = match payload.as_slice() {
+                [4, CTRL_C, ..] => {
+                    // Break a running program: drop the type-ahead and put
+                    // CTRL-C on the latch, where Applesoft looks for it.
+                    let head = m.sys.mem.fast[TAIL as usize];
+                    m.sys.mem.fast[HEAD as usize] = head;
+                    // Applesoft sees the break on the latch, then reads the
+                    // key itself through KSW: so it goes in both places.
+                    enqueue_key(m, CTRL_C);
+                    m.sys.adb.key_down(CTRL_C);
+                    m.sys.adb.key_up();
+                    (0, 0, Step::Typed(CTRL_C))
+                }
+                // The queue is full: nothing is reading input. Say so
+                // instead of dropping the key or holding the agent forever.
+                [4, k, ..] if queue_full(m) => (3, NOT_READING_INPUT, Step::Busy(*k)),
+                [4, k, ..] => {
+                    enqueue_key(m, *k);
+                    (0, 0, Step::Typed(*k))
+                }
+                _ => (1, 0, Step::Refused),
             };
-            request(m, slot, op::RESULT, &[seq as u8, 0, verdict, 0]);
+            request(m, slot, op::RESULT, &[seq as u8, (seq >> 8) as u8, verdict, value]);
             step
         }
         op::ERROR => Step::Failed(String::from_utf8_lossy(&payload).into_owned()),
@@ -296,6 +340,117 @@ mod tests {
         }
         eprintln!("{}", screen(&m));
         assert!(screen(&m).lines().any(|l| l.trim() == "4"), "{}", screen(&m));
+    }
+
+    #[test]
+    fn keys_are_never_dropped_when_the_agent_types_faster_than_applesoft_reads() {
+        // Pump many proposals per frame: the queue fills while Applesoft is
+        // busy. Keys must wait (backpressure), never vanish.
+        use crate::slot::pythia::backend::{Echo, Event};
+        use crate::slot::pythia::{Action, Pythia};
+        let Some(mut m) = rom01() else {
+            eprintln!("skipped: needs roms/rom01.bin");
+            return;
+        };
+        let prog = b"10 PRINT \"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\"\r20 PRINT \"THE QUICK BROWN FOX JUMPS OVER\"\rLIST\r";
+        let events: Vec<Event> = prog.iter().map(|k| Event::Propose(Action::KeyInject(*k))).collect();
+        boot_rom01_to_applesoft(&mut m);
+        m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Echo::scripted(events)))));
+        grant_input(&mut m, 4);
+        declare_driver_memory(&mut m, 4);
+        request(&mut m, 4, op::PROMPT, b"type fast");
+        request(&mut m, 4, op::AGENT, b"");
+        for _ in 0..1500 {
+            m.run_frame();
+            for _ in 0..8 {
+                m.sys.slots[4].as_mut().unwrap().tick(0);
+                pump(&mut m, 4);
+            }
+        }
+        // Applesoft wraps at 40 columns, so check the screen with line breaks
+        // removed: every typed character must have arrived, in order.
+        let flat: String = screen(&m).lines().map(str::trim_end).collect();
+        assert!(flat.contains("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"), "{}", screen(&m));
+        assert!(flat.contains("THE QUICK BROWN FOX JUMPS OVER"), "{}", screen(&m));
+    }
+
+    /// The demo agent, scripted: boot, plug in a card that proposes `keys`.
+    fn scripted_agent(keys: &[u8]) -> Option<Machine> {
+        use crate::slot::pythia::backend::{Echo, Event};
+        use crate::slot::pythia::{Action, Pythia};
+        let mut m = rom01()?;
+        let events: Vec<Event> = keys.iter().map(|k| Event::Propose(Action::KeyInject(*k))).collect();
+        boot_rom01_to_applesoft(&mut m);
+        m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Echo::scripted(events)))));
+        grant_input(&mut m, 4);
+        declare_driver_memory(&mut m, 4);
+        request(&mut m, 4, op::PROMPT, b"scripted");
+        request(&mut m, 4, op::AGENT, b"");
+        Some(m)
+    }
+
+    #[test]
+    fn ctrl_c_breaks_a_running_program_and_stuck_keys_fail_instead_of_hanging() {
+        // An endless program never reads input. Keys typed meanwhile must be
+        // answered (as failed), not held forever; CTRL-C must stop it.
+        let mut keys = b"10 GOTO 10\rRUN\r".to_vec();
+        keys.extend(b"XYZXYZXYZXYZXYZXYZXYZXYZ"); // more than the queue holds
+        keys.push(0x03);
+        let Some(mut m) = scripted_agent(&keys) else {
+            eprintln!("skipped: needs roms/rom01.bin");
+            return;
+        };
+        let mut steps = vec![];
+        for _ in 0..1500 {
+            m.run_frame();
+            match pump(&mut m, 4) {
+                Step::Idle => {}
+                s => steps.push(s),
+            }
+        }
+        assert!(steps.iter().any(|s| matches!(s, Step::Busy(_))), "stuck keys answered as failed: {steps:?}");
+        assert!(screen_has(&m, "BREAK IN 10"), "CTRL-C stopped the program: {}", screen(&m));
+        assert_eq!(m.sys.adb.kbd & 0x80, 0, "the CTRL-C strobe was cleared, so the next RUN isn't broken at once");
+        assert!(m.sys.slots[4].as_ref().unwrap().debug_state().contains("outstanding=[]"), "nothing left hanging");
+    }
+
+    #[test]
+    fn ctrl_c_cannot_answer_a_hardware_confirm_prompt() {
+        // The one key allowed onto the hardware latch must never confirm.
+        assert!(!confirms(0x03));
+        assert!(confirms(b'Y') && confirms(b'y'));
+    }
+
+    #[test]
+    fn more_than_255_proposals_are_all_answered() {
+        // The card numbers frames with a 16-bit seq; answering by the 8-bit
+        // SEQ register wrapped at 256 and stranded proposal 256 forever.
+        use crate::slot::pythia::backend::{Echo, Event};
+        use crate::slot::pythia::{Action, Pythia};
+        let Some(mut m) = rom01() else {
+            eprintln!("skipped: needs roms/rom01.bin");
+            return;
+        };
+        let line = b"REM ABCDEFGHIJKLMNOPQRSTUVWXYZ\r"; // 31 keys
+        let keys: Vec<u8> = line.iter().copied().cycle().take(310).collect();
+        let events: Vec<Event> = keys.iter().map(|k| Event::Propose(Action::KeyInject(*k))).collect();
+        boot_rom01_to_applesoft(&mut m);
+        m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Echo::scripted(events)))));
+        grant_input(&mut m, 4);
+        declare_driver_memory(&mut m, 4);
+        request(&mut m, 4, op::PROMPT, b"type a lot");
+        request(&mut m, 4, op::AGENT, b"");
+        let mut typed = 0;
+        for _ in 0..3000 {
+            m.run_frame();
+            match pump(&mut m, 4) {
+                Step::Typed(_) => typed += 1,
+                Step::Failed(e) => panic!("failed after {typed} keys: {e}"),
+                _ => {}
+            }
+        }
+        assert_eq!(typed, keys.len());
+        assert!(m.sys.slots[4].as_ref().unwrap().debug_state().contains("outstanding=[]"));
     }
 
     #[test]

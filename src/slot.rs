@@ -46,6 +46,10 @@ pub trait SlotCard {
     fn set_dma_switch(&mut self, _on: bool) {}
     /// /RST.
     fn reset(&mut self) {}
+    /// One-line internal state for debugging tools (not bus-visible).
+    fn debug_state(&self) -> String {
+        String::new()
+    }
 }
 
 pub type Card = Box<dyn SlotCard + Send>;

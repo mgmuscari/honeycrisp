@@ -247,7 +247,8 @@ const AGENT_SYSTEM: &str = "You operate an Apple IIgs through its keyboard and c
 A command typed at a prompt runs only when you press RETURN. \
 Reply with one JSON object: first a short \"thought\" about what you see and \
 what to do next, then the action: \
-{\"thought\":\"...\",\"action\":\"key\",\"key\":\"<one character, or RETURN, ESC, SPACE>\"} to press a key, \
+{\"thought\":\"...\",\"action\":\"key\",\"key\":\"<one character, or RETURN, ESC, SPACE, CTRL-C>\"} to press a key \
+(CTRL-C stops a running BASIC program), \
 {\"thought\":\"...\",\"action\":\"type\",\"text\":\"...\"} to type text (use \\n for RETURN), or \
 {\"thought\":\"...\",\"action\":\"done\",\"answer\":\"...\"} when the goal is reached.";
 
@@ -274,6 +275,7 @@ fn parse_step(content: &str) -> Result<Step, String> {
             "RETURN" | "ENTER" => Ok(0x0D),
             "ESC" | "ESCAPE" => Ok(0x1B),
             "SPACE" => Ok(b' '),
+            "CTRL-C" | "CTRL+C" | "^C" => Ok(0x03),
             _ if k.len() == 1 && k.is_ascii() => Ok(k.as_bytes()[0]),
             _ => Err(format!("unknown key {k:?}")),
         }
@@ -290,7 +292,7 @@ fn parse_step(content: &str) -> Result<Step, String> {
 }
 
 fn key_name(k: u8) -> String {
-    match k { 0x0D => "RETURN".into(), 0x1B => "ESC".into(), b' ' => "SPACE".into(), c => (c as char).to_string() }
+    match k { 0x0D => "RETURN".into(), 0x03 => "CTRL-C".into(), 0x1B => "ESC".into(), b' ' => "SPACE".into(), c => (c as char).to_string() }
 }
 
 /// AGENT: look, decide one action, propose it, wait for the driver's
@@ -334,7 +336,10 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiv
                         .map_err(|_| "no verdict from the driver".to_string())?;
                     let v = match verdict { 0 => "executed", 1 => "denied", 2 => "declined by the user", _ => "failed" };
                     if verdict != 0 { eprintln!("[pythia] {v}: key {} (reason {why})", key_name(k)); }
-                    history.push(format!("- key {}: {v}", key_name(k)));
+                    let hint = if verdict == 3 && why == 4 {
+                        " (input not being read: a program is probably running; press CTRL-C to stop it)"
+                    } else { "" };
+                    history.push(format!("- key {}: {v}{hint}", key_name(k)));
                 }
             }
         }

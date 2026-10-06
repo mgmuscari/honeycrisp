@@ -1011,6 +1011,11 @@ impl SlotCard for Pythia {
         self.pump();
     }
 
+    fn debug_state(&self) -> String {
+        format!("seq={} outstanding={:?} pending={} outbox={} cause={:02X} busy={} killed={} caps={:02X}",
+            self.seq, self.outstanding, self.pending.len(), self.outbox.len(), self.cause, self.busy, self.killed, self.caps)
+    }
+
     fn wants_frame(&self) -> bool {
         !self.killed && self.backend.wants_frame()
     }
