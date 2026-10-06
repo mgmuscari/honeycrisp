@@ -240,11 +240,11 @@ fn action_schema() -> serde_json::Value {
     serde_json::json!({
         "type": "object",
         "properties": {
-            "thought": { "type": "string" },
+            "thought": { "type": "string", "maxLength": 400 },
             "action": { "type": "string", "enum": ["key", "type", "done"] },
             "key": { "type": "string", "enum": key_names() },
-            "text": { "type": "string" },
-            "answer": { "type": "string" },
+            "text": { "type": "string", "maxLength": 2000 },
+            "answer": { "type": "string", "maxLength": 600 },
         },
         "required": ["thought", "action"],
         "additionalProperties": false,
@@ -582,6 +582,16 @@ impl<R: BufRead> Read for Chunked<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn free_text_fields_are_capped_so_a_rambling_thought_cannot_eat_the_budget() {
+        // A thought that ran to 12k chars hit max_tokens mid-string: invalid
+        // JSON. LM Studio enforces maxLength in the grammar (checked live).
+        let s = action_schema();
+        assert_eq!(s["properties"]["thought"]["maxLength"], 400);
+        assert_eq!(s["properties"]["answer"]["maxLength"], 600);
+        assert_eq!(s["properties"]["text"]["maxLength"], 2000);
+    }
 
     #[test]
     fn chunked_decoding_joins_chunks() {
