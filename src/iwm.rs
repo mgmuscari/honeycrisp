@@ -7,12 +7,10 @@
 //!
 //! With $C031 bit 6 set the same lines drive 3.5" drives (`drive35`).
 
-use crate::drive35::{Drive35, TICKS_PER_NIBBLE_FAST};
+use crate::drive35::Drive35;
+use crate::timing::TICKS_PER_NIBBLE_FAST;
 
-/// 14M ticks per nibble at 4 us/bit: 32 us.
-const TICKS_PER_NIBBLE: u64 = 458;
-/// The IWM keeps the motor on for ~1 s after "off" unless mode bit 2 is set.
-const MOTOR_OFF_DELAY: u64 = 14_318_180;
+use crate::timing::{MOTOR_OFF_TICKS as MOTOR_OFF_DELAY, TICKS_PER_NIBBLE};
 
 pub const GCR62: [u8; 64] = [
     0x96, 0x97, 0x9A, 0x9B, 0x9D, 0x9E, 0x9F, 0xA6, 0xA7, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF, 0xB2, 0xB3,

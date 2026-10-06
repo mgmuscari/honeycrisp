@@ -110,15 +110,42 @@ a specific mistake, and several of the fixes came straight from the schematic:
   emulated seconds from that pulse, not host time (Clock RAM test).
 - **SCC clocks:** PCLK = CREF (3.58 MHz) and RTxC = 3.6864 MHz crystal
   (sheet 4), checked by the Serial Crystal test.
-- **FPI timing:** fast-RAM refresh and the Mega II sync setup are calibrated
-  to the Diagnostic's speed window ($19–$1A loops fast, $0E–$0F slow).
+- **FPI timing, derived rather than fitted:** a first version calibrated the
+  refresh rate to ROM 01's speed test, and it promptly failed ROM 03's. The
+  refresh now comes from the DRAM 64K×4 on sheet 1: its datasheet requires
+  256 refreshes per 4 ms. Both ROMs' speed loops (8 or 9 fast cycles plus one
+  Mega II read) must snap to 5 PH0 cycles, which only bounds the remaining
+  FPI internal, the M2SEL setup, to 3–11 ticks.
 - **3.5" SWITCHED register and STATEREG LCBNK2:** the polarity was settled by
   GS/OS's own behavior (error $2E and a BRK, respectively).
+
+## Timing provenance
+
+`src/timing.rs` holds every timing constant, each tagged **[SCH]** (read
+off the schematic), **[DS]** (part datasheet), or **[ASIC]** (inside an Apple
+custom chip, so not derivable; bounded where the software allows):
+
+| Quantity | Value | Source |
+|---|---|---|
+| Master clock | 28.636360 MHz → 14M | [SCH] OS1 into the VGC |
+| 7M, CREF, PH0 | 14M/2, /4, /14 | [SCH] Mega II pins 78, 79, 81 |
+| IWM bit cell | 28 FCLK = 3.91 µs | [SCH] FCLK = 7M, [ASIC] 28-clock cell |
+| DOC slot | 8 CLK at 7M | [SCH] 7M through the Sound GLU, [DS] ES5503 |
+| SCC clocks | PCLK = CREF, RTxC = 3.6864 MHz | [SCH] sheet 4 |
+| RTC second | 32.768 kHz crystal → 1SEC | [SCH] Y1, sheet 3 |
+| Paddle timeout | (pot + 100 Ω) × 0.022 µF | [SCH] R79–82, C24–27; [DS] NE558 t = RC |
+| DRAM refresh | 1 per 15.625 µs | [DS] 64K×4 DRAM: 256 cycles / 4 ms |
+| Fast cycle | 14M/5 | [ASIC] |
+| M2SEL setup | 5 ticks (bounded 3–11) | [ASIC], bounded by Diagnostic |
+| Line stretch | 65th cycle = 16 ticks | [SCH] STRETCH.L exists; [ASIC] length |
+| ADB reply | 300 µs (bounded few µs – 30 ms) | [SCH] M50740 on CREF, INT = VBL; [ASIC] firmware |
 
 ## Known gaps
 
 - No slot cards. Slot ROM space always reads the internal ROM.
-- ROM 03 (256 KB) has not been tried.
+- ROM 03 runs (Diagnostic clean, GS/OS to the Finder), but on this ROM 01
+  board model: the schematic's board has one 128K×8 ROM socket, so a real
+  ROM 03 never sat on it. Build it with `cat r3_FC-FD.bin r3_FF-FE.bin`.
 - The external serial loopback test needs a virtual cable (not provided).
 - MouseText glyphs render as a placeholder block; the font is a stand-in,
   because the real character generator is inside the Mega II.

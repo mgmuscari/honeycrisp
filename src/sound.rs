@@ -7,10 +7,11 @@
 //! oscillator modes, interrupt register. NOT-FROM-SCHEMATIC: the GLU
 //! registers $C03C-$C03F.
 
-/// 14M ticks per DOC oscillator slot (7.159 MHz / 8).
-const TICKS_PER_SLOT: u64 = 16;
+/// [SCH] The DOC is clocked by 7M through the Sound GLU (sheet 8);
+/// [DS] ES5503: each oscillator slot takes 8 clocks.
+const TICKS_PER_SLOT: u64 = 8 * crate::timing::TICKS_PER_7M;
 pub const OUT_RATE: u32 = 44_100;
-const TICKS_PER_OUT: f64 = 14_318_180.0 / OUT_RATE as f64;
+const TICKS_PER_OUT: f64 = crate::timing::TICKS_PER_SECOND as f64 / OUT_RATE as f64;
 
 #[derive(Clone, Copy, Default)]
 pub struct Osc {

@@ -7,11 +7,8 @@
 
 use std::collections::VecDeque;
 
-/// 14M ticks from a completed command to its reply appearing: the M50740
-/// polls the GLU and answers in a few hundred microseconds.
-/// NOT-FROM-SCHEMATIC: estimate; ROM 03's ADB send/receive routines rely on
-/// the reply arriving after `receive` has masked interrupts.
-pub const RESPONSE_TICKS: u64 = 4_300;
+/// See `timing::ADB_REPLY_TICKS` for what bounds this.
+pub const RESPONSE_TICKS: u64 = crate::timing::ADB_REPLY_TICKS;
 
 pub mod modkey {
     pub const SHIFT: u8 = 0x01;

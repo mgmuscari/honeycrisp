@@ -10,8 +10,6 @@ use crate::iwm::GCR62;
 
 pub const TRACKS: usize = 80;
 pub const BLOCKS_800K: usize = 1600;
-/// IWM fast mode: 2 us bit cells, 16 us per nibble.
-pub const TICKS_PER_NIBBLE_FAST: u64 = 229;
 
 pub fn sectors_on(track: usize) -> usize {
     12 - track / 16

@@ -3,6 +3,7 @@
 //! Behaviour of Apple's custom ASICs (FPI, Mega II, VGC, GLUs, IWM) that the
 //! schematic cannot express is marked `// NOT-FROM-SCHEMATIC:` where it appears.
 
+pub mod timing;
 pub mod cpu;
 pub mod mem;
 pub mod adb;

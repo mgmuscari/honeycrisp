@@ -48,7 +48,8 @@ fn diagnostic_passes(rom: &str) {
     // RAM, speed/interrupts, clock RAM, serial internal and crystal tests
     // run unattended, then the loopback-cable prompt appears.
     let mut seen = false;
-    for _ in 0..12000 {
+    // ROM 03 picks a per-byte walking-bit RAM test: ~24000 frames.
+    for _ in 0..32000 {
         m.run_frame();
         let t = text_screen(&m);
         assert!(!t.contains("Failed"), "{t}");
@@ -66,6 +67,7 @@ fn rom01_boots_diagnostic_and_passes_automatic_tests() {
 }
 
 #[test]
+#[cfg_attr(debug_assertions, ignore = "slow; run with --release")]
 fn rom03_boots_diagnostic_and_passes_automatic_tests() {
     diagnostic_passes("roms/rom03.bin");
 }

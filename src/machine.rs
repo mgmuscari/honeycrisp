@@ -177,6 +177,53 @@ mod speed_tests {
         results[results.len() / 2]
     }
 
+    /// ROM 03's own speed check ($FF:6AF1): the same measurement run from
+    /// ROM with long addressing, one more fast cycle per loop. Its pass
+    /// windows are $19-$1A fast and $0C-$0D slow.
+    fn measure_rom_loop(fast: bool) -> u16 {
+        let src = format!(r#"
+            .org $FFE000
+            clc
+            xce
+            sep #$30
+            lda #{speed}
+            sta $C036
+            ldx #0
+            lda f:$C02E
+        @w: cmp f:$C02E
+            beq @w
+            lda f:$C02E
+        @c: inx
+            cmp f:$C02E
+            beq @c
+            stp
+            .org $FFFFFC
+            .word $E000
+        "#, speed = if fast { "$80" } else { "$00" });
+        let rom = crate::asm::assemble(&src, 0xFE_0000, 0x2_0000, 0).unwrap().bytes;
+        let mut results = vec![];
+        for start in 0..20u64 {
+            let mut m = Machine::new(rom.clone(), 2);
+            for _ in 0..start * 7 { m.sys.idle(0); }
+            while !m.cpu.stopped { m.cpu.step(&mut m.sys); }
+            results.push(m.cpu.x & 0xFF);
+        }
+        results.sort();
+        results[results.len() / 2]
+    }
+
+    #[test]
+    fn rom03_speed_window_fast() {
+        let x = measure_rom_loop(true);
+        assert!((0x19..=0x1A).contains(&x), "fast count ${x:02X}");
+    }
+
+    #[test]
+    fn rom03_speed_window_slow() {
+        let x = measure_rom_loop(false);
+        assert!((0x0C..=0x0D).contains(&x), "slow count ${x:02X}");
+    }
+
     #[test]
     fn diagnostic_speed_window_fast() {
         let x = measure(true);

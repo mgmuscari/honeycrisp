@@ -15,12 +15,9 @@ use crate::scc::Scc;
 use crate::sound::Sound;
 use crate::video::{Renderer, VideoState, FB_H, FB_W};
 
-pub const TICKS_FAST: u64 = 5;
-pub const TICKS_SLOW: u64 = 14;
-pub const TICKS_LINE: u64 = 912;
-pub const LINES: usize = 262;
+pub use crate::timing::{LINES, REFRESH_TICKS, TICKS_FAST, TICKS_LINE, TICKS_SLOW};
+use crate::timing::{paddle_ticks, SYNC_SETUP, TICKS_PER_1SEC};
 pub const VBL_LINE: usize = 192;
-pub const REFRESH_TICKS: u64 = 35;
 
 pub struct System {
     pub mem: Memory,
@@ -35,6 +32,7 @@ pub struct System {
     pub ticks: u64,
     line_start: u64,
     scc_ticks: u64,
+    next_second: u64,
     /// Last cycle ended on a Mega II boundary (slow clock running).
     synced: bool,
     next_refresh: u64,
@@ -77,6 +75,7 @@ impl System {
             ticks: 0,
             line_start: 0,
             scc_ticks: 0,
+            next_second: TICKS_PER_1SEC,
             synced: false,
             next_refresh: 0,
             sound_ticks: 0,
@@ -129,16 +128,21 @@ impl System {
 
     /// Advance time by one CPU cycle.
     ///
-    /// Slow cycles run in step with the Mega II's 1 MHz PH0. Coming from the
-    /// fast clock, the FPI needs one fast cycle to decode M2SEL before it can
-    /// join the next 1 MHz cycle; back-to-back slow cycles cost exactly one
-    /// 1 MHz cycle. Fast cycles lose one cycle to DRAM refresh every
-    /// REFRESH_TICKS; a refresh due during a slow cycle is hidden by it.
-    /// NOT-FROM-SCHEMATIC: the refresh rate and setup time are calibrated
-    /// against the Apple IIgs Diagnostic 3.0 speed test.
+    /// The FPI has only 14M and STRETCH.L (sheet 1), not PH0, so it keeps
+    /// the 1 MHz phase itself: 14 ticks per cycle, the 65th stretched to 16.
+    /// Slow cycles run in step with that phase. Coming from the fast clock,
+    /// the FPI spends one fast cycle decoding M2SEL before it can join the
+    /// next 1 MHz cycle; back-to-back slow cycles cost exactly one 1 MHz
+    /// cycle. Fast cycles lose one cycle to DRAM refresh every REFRESH_TICKS
+    /// (datasheet minimum); a refresh due during a slow cycle is hidden.
+    ///
+    /// Checked, not fitted: the Diagnostic 3.0 speed loops (8 or 9 fast
+    /// cycles + 1 Mega II read) must snap to 5 Mega II cycles, which bounds
+    /// the setup to 3..=11 ticks. NOT-FROM-SCHEMATIC: the 14M/5 fast clock
+    /// and the one-fast-cycle setup are FPI internals.
     fn charge(&mut self, slow: bool) {
         if slow || !self.fast_mode() {
-            let start = if self.synced { self.ticks } else { self.ticks + TICKS_FAST };
+            let start = if self.synced { self.ticks } else { self.ticks + SYNC_SETUP };
             let b = self.next_boundary(start);
             self.ticks = self.next_boundary(b + 1);
             self.synced = true;
@@ -165,6 +169,13 @@ impl System {
         self.adb.now = self.line_start;
         self.sync_scc();
         self.sound_ticks = self.line_start;
+        // The clock chip's 1SEC pulse: advances the clock and sets the VGC
+        // one-second interrupt flag (sheet 3).
+        if self.line_start >= self.next_second {
+            self.next_second += TICKS_PER_1SEC;
+            self.rtc.tick();
+            self.vgc_flags |= 0x40;
+        }
         self.line += 1;
         if self.line == VBL_LINE {
             self.intflags |= 0x08;
@@ -174,12 +185,7 @@ impl System {
             self.frame += 1;
             self.frame_done = true;
             if self.frame % 15 == 0 { self.intflags |= 0x10; }
-            if self.frame % 60 == 0 {
-                // The clock chip's 1SEC pulse: advances the clock and sets
-                // the VGC one-second interrupt flag (sheet 3).
-                self.rtc.tick();
-                self.vgc_flags |= 0x40;
-            }
+
         }
         // Scanline interrupt fires as the VGC starts a line whose SCB has bit 6.
         if self.line < 200 && self.video.newvideo & 0x80 != 0
@@ -287,9 +293,8 @@ impl System {
             0xC062 => Self::flag(self.buttons[1] || self.adb.modifiers & 0x40 != 0),
             0xC063 => Self::flag(!self.buttons[2]),
             0xC064..=0xC067 => {
-                // 558 timer: ~11 us per paddle unit after $C070.
-                let elapsed = (self.ticks - self.pdl_trigger) / 14;
-                Self::flag(elapsed < self.paddles[(a & 3) as usize] as u64 * 11)
+                // NE558 one-shot started by $C070: t = (pot + 100 ohm) * 0.022 uF.
+                Self::flag(self.ticks - self.pdl_trigger < paddle_ticks(self.paddles[(a & 3) as usize]))
             }
             0xC068 => self.mem.state_reg(),
             // NOT-FROM-SCHEMATIC: $C071-$C07F read ROM: the interrupt entry

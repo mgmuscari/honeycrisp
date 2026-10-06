@@ -12,10 +12,7 @@
 
 use std::collections::VecDeque;
 
-/// 14M ticks per PCLK cycle.
-const TICKS_PER_PCLK: u64 = 4;
-/// 14M ticks per RTxC cycle: 14.318 / 3.6864.
-const TICKS_PER_RTXC: f64 = 14_318_180.0 / 3_686_400.0;
+use crate::timing::{TICKS_PER_CREF as TICKS_PER_PCLK, TICKS_PER_RTXC};
 
 // RR0 bits
 const RX_AVAIL: u8 = 0x01;
