@@ -82,15 +82,26 @@ GS/OS doesn't need; ProDOS 8 mouse software would.
 
 | `$C0n0+` | R | W |
 |---|---|---|
-| 0 STATUS | b7 IRQ pending · b6 response ready · b5 busy · b4 agent proposal waiting · b3 error · b2 link up · b1 DMA capability live · b0 killed | — |
-| 1 CONTROL | current value | b7 IRQ enable (**0 at reset**) · b6 soft reset · b0 ack IRQ |
-| 2 DOORBELL | last opcode | opcode: starts the command described by the request header in the mailbox |
+| 0 STATUS | b7 event pending (any CAUSE bit, whether or not IRQs are enabled, so a polled driver works) · b6 response ready · b5 busy · b4 agent proposal waiting · b3 error · b2 link up · b1 DMA live (switch on and granted) · b0 killed | — |
+| 1 CONTROL | current value | b7 IRQ enable (**0 at power-on, /RST and soft reset**; /IRQ = b7 and any CAUSE bit) · b6 soft reset (also revokes CAPS; enable with a separate write) · b0 ack: clear all CAUSE |
+| 2 DOORBELL | last opcode | opcode: starts the command described by the request header in mailbox page 0 |
 | 3 PAGE | page | select 2K mailbox page into `$C800-$CFFE` |
-| 4-5 CAUSE | IRQ cause bits | write-1-to-clear |
-| 6 SEQ | response sequence number | — |
-| 8 CAPS | granted capabilities | grant/revoke (challenge-response, see §4) |
-| 9 KILL | — | `$A5` kills: drop queue, deassert IRQ, refuse until reset |
-| F ID | `'P'` then version | — |
+| 4 CAUSE | b0 response · b1 proposal · b2 error · b3 link | write-1-to-clear; clearing b0-b2 frees page 1 for the next card frame |
+| 6 SEQ | low byte of the last card frame's seq | — |
+| 7 CHALLENGE | per-boot nonce (OS randomness) | — |
+| 8 CAPS | granted: b0 DMA · b1 INPUT (KEY_INJECT, MOUSE_TO) · b2 TOOLBOX | grant: CHALLENGE^`$FF`, then the bits; any other first byte revokes all. Refused (revoke only) while a proposal is outstanding |
+| 9 KILL | — | `$A5` kills: drop queue and DMA, revoke CAPS, deassert IRQ, refuse work; only /RST clears it (not soft reset) |
+| E VERSION | version | — |
+| F ID | `'P'` (stateless: a stray read can't desync it) | — |
+| 5, A-D | reserved: read 0, writes ignored; drivers write 0 | reserved |
+
+*As built (emulator, 2026-10-06).* The card's own `$C0n0-$C0nF` is in the
+card-enforced mandatory deny set, so the mediated path can never read
+CHALLENGE or write CAPS. Page 1 holds one card frame at a time (not a ring).
+ERROR frames carry `[code, message…]`. Op `AGENT` (`$06`) starts the agent
+loop with the pending PROMPT as the goal. A driver must touch `$CFFF` after
+using the mailbox: firmware running from internal `$C800` ROM otherwise
+reads mailbox bytes.
 
 - **Slot ROM `$Cn00`:** identification bytes that do *not* match the ProDOS
   block-device signature, so the ROM's boot scan skips the card. Also a small
