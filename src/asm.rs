@@ -915,7 +915,9 @@ impl<'p> Pass<'p> {
         } else if self.oob.is_none() {
             self.oob = Some(self.pc);
         }
-        self.pc = (self.pc + 1) & 0xFF_FFFF;
+        // Not masked: after the last byte of bank $FF, `*` reads $1000000
+        // (anything emitted there is outside every image anyway).
+        self.pc += 1;
     }
 
     fn emit_n(&mut self, v: i64, n: usize) {

@@ -121,7 +121,7 @@ fn run(ram: &mut Ram, line: &str, m16: bool, x16: bool) -> (Vec<u8>, usize, u16)
     let consumed = ram
         .reads
         .iter()
-        .filter(|&&a| a >= ORG && a < ORG + 16)
+        .filter(|&&a| (ORG..ORG + 16).contains(&a))
         .map(|&a| (a - ORG) as usize + 1)
         .max()
         .unwrap_or(0);
