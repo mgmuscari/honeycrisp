@@ -27,8 +27,9 @@ enum Reg {
 pub struct Rtc {
     pub data: u8,
     pub bram: [u8; 256],
-    /// Seconds offset from host clock, so writes to the clock stick.
-    offset: i64,
+    /// Seconds since 1904, set from the host at power-on and advanced by
+    /// `tick` once per emulated second (the chip's 1SEC output, sheet 3).
+    secs: u32,
     write_protect: bool,
     phase: Phase,
     /// Seconds latched when a read of byte 0 starts, so the 4 bytes agree.
@@ -37,14 +38,20 @@ pub struct Rtc {
 
 impl Default for Rtc {
     fn default() -> Self {
-        Rtc { data: 0, bram: [0; 256], offset: 0, write_protect: false, phase: Phase::Command, latched: 0 }
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+        let secs = (now + MAC_EPOCH_OFFSET) as u32;
+        Rtc { data: 0, bram: [0; 256], secs, write_protect: false, phase: Phase::Command, latched: 0 }
     }
 }
 
 impl Rtc {
     pub fn seconds(&self) -> u32 {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
-        (now + MAC_EPOCH_OFFSET + self.offset) as u32
+        self.secs
+    }
+
+    /// One pulse of the 1SEC output.
+    pub fn tick(&mut self) {
+        self.secs = self.secs.wrapping_add(1);
     }
 
     fn decode(cmd: u8) -> Option<Reg> {
@@ -62,6 +69,10 @@ impl Rtc {
 
     /// Write to $C034 control register.
     pub fn control(&mut self, v: u8) {
+        if v & 0x20 == 0 {
+            // Chip enable dropped: abandon any half-finished command.
+            self.phase = Phase::Command;
+        }
         if v & 0x80 == 0 { return; }
         let read = v & 0x40 != 0;
         self.phase = match self.phase {
@@ -93,9 +104,6 @@ impl Rtc {
                 Phase::Command
             }
         };
-        if v & 0x20 != 0 && !matches!(self.phase, Phase::Extended(_) | Phase::Data { .. }) {
-            self.phase = Phase::Command;
-        }
     }
 
     fn store(&mut self, reg: Reg, v: u8) {
@@ -104,10 +112,8 @@ impl Rtc {
             _ if self.write_protect => {}
             Reg::Bram(a) => self.bram[a as usize] = v,
             Reg::Seconds(n) => {
-                let mut s = self.seconds();
                 let sh = 8 * n as u32;
-                s = (s & !(0xFF << sh)) | (v as u32) << sh;
-                self.offset += s as i64 - self.seconds() as i64;
+                self.secs = (self.secs & !(0xFF << sh)) | (v as u32) << sh;
             }
             Reg::Test => {}
         }
@@ -120,8 +126,8 @@ mod tests {
 
     fn xfer(r: &mut Rtc, write: Option<u8>) -> u8 {
         match write {
-            Some(b) => { r.data = b; r.control(0xA0 & !0x20 | 0x80); }
-            None => r.control(0xC0),
+            Some(b) => { r.data = b; r.control(0xA0); }
+            None => r.control(0xE0),
         }
         r.data
     }
@@ -152,6 +158,29 @@ mod tests {
         }
         assert!((r.seconds() as i64 - s as i64).abs() <= 1);
         assert!(s > 3_850_000_000, "after 2026 in Mac epoch: {s}");
+    }
+
+    #[test]
+    fn clock_counts_ticks_and_rolls_over() {
+        let mut r = Rtc::default();
+        for n in 0..4u8 {
+            xfer(&mut r, Some(n << 2 | 1));
+            xfer(&mut r, Some(0xFF));
+        }
+        assert_eq!(r.seconds(), 0xFFFF_FFFF);
+        r.tick();
+        assert_eq!(r.seconds(), 0);
+    }
+
+    #[test]
+    fn deselect_resets_a_half_sent_command() {
+        let mut r = Rtc::default();
+        xfer(&mut r, Some(0x38)); // first byte of an extended write
+        r.control(0x06); // chip enable off
+        // A fresh standard BRAM write now works.
+        xfer(&mut r, Some(0b0_1_0011_01));
+        xfer(&mut r, Some(0x5A));
+        assert_eq!(r.bram[3], 0x5A);
     }
 
     #[test]

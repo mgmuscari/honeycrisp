@@ -170,7 +170,12 @@ impl System {
             self.frame += 1;
             self.frame_done = true;
             if self.frame % 15 == 0 { self.intflags |= 0x10; }
-            if self.frame % 60 == 0 { self.vgc_flags |= 0x40; }
+            if self.frame % 60 == 0 {
+                // The clock chip's 1SEC pulse: advances the clock and sets
+                // the VGC one-second interrupt flag (sheet 3).
+                self.rtc.tick();
+                self.vgc_flags |= 0x40;
+            }
         }
         // Scanline interrupt fires as the VGC starts a line whose SCB has bit 6.
         if self.line < 200 && self.video.newvideo & 0x80 != 0

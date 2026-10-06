@@ -926,19 +926,25 @@ adbversion:
 
 ; ---- clock chip ------------------------------------------------------
 ; one byte transfer: A = byte to send (write) or C set = read; result in A
+; control bits: 7 start, 6 read, 5 chip enable (low between transactions)
 rtc_send:
         sta clockdata
         lda clockctl
         and #$0F
-        ora #$80
+        ora #$A0
         sta clockctl
         rts
 rtc_recv:
         lda clockctl
         and #$0F
-        ora #$C0
+        ora #$E0
         sta clockctl
         lda clockdata
+        rts
+rtc_done:
+        lda clockctl
+        and #$0F
+        sta clockctl
         rts
 
 ; read the 32-bit seconds counter into num
@@ -951,6 +957,7 @@ rtc_seconds:
         jsr rtc_send
         jsr rtc_recv
         sta num,x
+        jsr rtc_done
         inx
         cpx #$04
         bne @b
