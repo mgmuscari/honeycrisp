@@ -1,0 +1,220 @@
+//! ADB GLU (sheet 5) seen through /KSEL1, /KSEL2 on the Mega II data bus,
+//! with the M50740 ADB microcontroller behind it.
+//!
+//! NOT-FROM-SCHEMATIC: register layout ($C000/$C010/$C024-$C027/$C061-62)
+//! and the ADB micro command protocol. The micro's firmware is mask ROM, so
+//! it is modelled at the command level, not as an M50740 core.
+
+use std::collections::VecDeque;
+
+pub mod modkey {
+    pub const SHIFT: u8 = 0x01;
+    pub const CONTROL: u8 = 0x02;
+    pub const CAPS: u8 = 0x04;
+    pub const REPEAT: u8 = 0x08;
+    pub const KEYPAD: u8 = 0x10;
+    pub const OPTION: u8 = 0x40;
+    pub const COMMAND: u8 = 0x80;
+}
+
+#[derive(Default)]
+pub struct Adb {
+    /// $C000: bit 7 = strobe.
+    pub kbd: u8,
+    pub keys_down: u32,
+    pub modifiers: u8,
+    status_ie: u8,
+    mouse: VecDeque<(i8, i8)>,
+    mouse_button: bool,
+    mouse_y_next: Option<i8>,
+    cmd: Vec<u8>,
+    need: usize,
+    reply: VecDeque<u8>,
+    ram: Vec<u8>,
+    modes: u8,
+    config: [u8; 3],
+}
+
+/// Bytes of arguments each ADB micro command takes, and its canned reply.
+fn command(op: u8) -> (usize, &'static [u8]) {
+    match op {
+        0x04 | 0x05 | 0x11 => (1, &[]),
+        0x06 => (3, &[]),
+        0x07 => (4, &[]),
+        0x08 => (2, &[]),
+        0x09 => (2, &[0]),
+        0x0A => (0, &[0]),
+        0x0B => (0, &[0, 0, 0]),
+        0x0C => (0, &[0]),
+        0x0D => (0, &[0x05]), // firmware version: ROM 01 era
+        0x0E | 0x0F => (0, &[0, 0]),
+        _ => (0, &[]),
+    }
+}
+
+impl Adb {
+    pub fn new() -> Self {
+        Adb { ram: vec![0; 0x100], config: [0, 0, 0], ..Default::default() }
+    }
+
+    /// Host keypress, already translated to Apple II ASCII.
+    pub fn key_down(&mut self, ascii: u8) {
+        self.kbd = ascii | 0x80;
+        self.keys_down += 1;
+    }
+
+    pub fn key_up(&mut self) {
+        self.keys_down = self.keys_down.saturating_sub(1);
+    }
+
+    pub fn mouse_move(&mut self, dx: i32, dy: i32, button: bool) {
+        self.mouse_button = button;
+        let c = |v: i32| v.clamp(-64, 63) as i8;
+        if self.mouse.len() < 8 {
+            self.mouse.push_back((c(dx), c(dy)));
+        }
+    }
+
+    pub fn read_c010(&mut self) -> u8 {
+        self.kbd &= 0x7F;
+        self.kbd | if self.keys_down > 0 { 0x80 } else { 0 }
+    }
+
+    pub fn clear_strobe(&mut self) {
+        self.kbd &= 0x7F;
+    }
+
+    fn mouse_byte(&self, d: i8) -> u8 {
+        (d as u8 & 0x7F) | if self.mouse_button { 0 } else { 0x80 }
+    }
+
+    /// $C024: X delta, then Y delta.
+    pub fn read_mouse(&mut self) -> u8 {
+        if let Some(y) = self.mouse_y_next.take() {
+            return self.mouse_byte(y);
+        }
+        match self.mouse.pop_front() {
+            Some((x, y)) => {
+                self.mouse_y_next = Some(y);
+                self.mouse_byte(x)
+            }
+            None => self.mouse_byte(0),
+        }
+    }
+
+    /// $C027 KMSTATUS.
+    pub fn status(&self) -> u8 {
+        let mouse_full = !self.mouse.is_empty() || self.mouse_y_next.is_some();
+        (mouse_full as u8) << 7
+            | (!self.reply.is_empty() as u8) << 5
+            | (self.kbd >> 7) << 3
+            | (self.mouse_y_next.is_some() as u8) << 1
+            | (self.status_ie & 0x54)
+    }
+
+    pub fn write_status(&mut self, v: u8) {
+        self.status_ie = v & 0x54;
+    }
+
+    pub fn irq(&self) -> bool {
+        let s = self.status();
+        (s & 0x80 != 0 && s & 0x40 != 0) || (s & 0x20 != 0 && s & 0x10 != 0) || (s & 0x08 != 0 && s & 0x04 != 0)
+    }
+
+    /// $C026 read: next reply byte from the micro.
+    pub fn read_data(&mut self) -> u8 {
+        self.reply.pop_front().unwrap_or(0)
+    }
+
+    /// $C026 write: command or argument byte to the micro.
+    pub fn write_data(&mut self, v: u8) {
+        if self.cmd.is_empty() {
+            let (n, _) = command(v);
+            self.cmd.push(v);
+            self.need = n;
+        } else {
+            self.cmd.push(v);
+            self.need -= 1;
+        }
+        if self.need == 0 {
+            self.execute();
+            self.cmd.clear();
+        }
+    }
+
+    fn execute(&mut self) {
+        let c = &self.cmd;
+        let reply: Vec<u8> = match c[0] {
+            0x01 | 0x03 => { self.reply.clear(); vec![] }
+            0x04 => { self.modes |= c[1]; vec![] }
+            0x05 => { self.modes &= !c[1]; vec![] }
+            0x06 => { self.config.copy_from_slice(&c[1..4]); vec![] }
+            0x08 => { self.ram[c[1] as usize] = c[2]; vec![] }
+            0x09 => vec![self.ram[c[1] as usize]],
+            0x0A => vec![self.modes],
+            0x0B => self.config.to_vec(),
+            op => command(op).1.to_vec(),
+        };
+        self.reply.extend(reply);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keypress_sets_strobe_and_c010_clears_it() {
+        let mut a = Adb::new();
+        a.key_down(b'A');
+        assert_eq!(a.kbd, 0xC1);
+        assert_eq!(a.status() & 0x08, 0x08);
+        assert_eq!(a.read_c010(), 0xC1, "any-key-down while held");
+        assert_eq!(a.kbd, 0x41);
+        a.key_up();
+        assert_eq!(a.read_c010(), 0x41);
+    }
+
+    #[test]
+    fn mouse_reads_x_then_y_with_button_in_bit7() {
+        let mut a = Adb::new();
+        a.mouse_move(3, -2, true);
+        assert_eq!(a.status() & 0x82, 0x80);
+        assert_eq!(a.read_mouse(), 0x03);
+        assert_eq!(a.status() & 0x02, 0x02, "Y pending");
+        assert_eq!(a.read_mouse(), 0x7E);
+        assert_eq!(a.status() & 0x80, 0);
+        a.mouse_move(100, 0, false);
+        assert_eq!(a.read_mouse(), 0x80 | 63);
+    }
+
+    #[test]
+    fn commands_consume_args_and_reply() {
+        let mut a = Adb::new();
+        a.write_data(0x0D);
+        assert_eq!(a.status() & 0x20, 0x20);
+        assert_eq!(a.read_data(), 0x05);
+        a.write_data(0x08);
+        a.write_data(0x10);
+        a.write_data(0x99);
+        a.write_data(0x09);
+        a.write_data(0x10);
+        a.write_data(0x00);
+        assert_eq!(a.read_data(), 0x99);
+        a.write_data(0x04);
+        a.write_data(0x03);
+        a.write_data(0x0A);
+        assert_eq!(a.read_data(), 0x03);
+    }
+
+    #[test]
+    fn data_interrupt_when_enabled() {
+        let mut a = Adb::new();
+        a.write_status(0x10);
+        assert!(!a.irq());
+        a.write_data(0x0D);
+        assert!(a.irq());
+        a.read_data();
+        assert!(!a.irq());
+    }
+}

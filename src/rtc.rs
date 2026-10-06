@@ -1,0 +1,166 @@
+//! Battery clock + 256-byte BRAM (sheet 3, driven by the VGC's CLKCS/DATA/CLK).
+//!
+//! NOT-FROM-SCHEMATIC: the $C033 data / $C034 control interface and the
+//! chip's serial command set (the same family as the Macintosh clock chip).
+//! $C034 bit 7 = start transfer (reads back 1 while busy, here always done),
+//! bit 6 = read, bit 5 = last byte of the transaction (chip deselects after).
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const MAC_EPOCH_OFFSET: i64 = 2_082_844_800; // 1904-01-01 -> 1970-01-01
+
+#[derive(PartialEq, Clone, Copy, Debug)]
+enum Phase {
+    Command,
+    Extended(u8),
+    Data { read: bool, reg: Reg },
+}
+
+#[derive(PartialEq, Clone, Copy, Debug)]
+enum Reg {
+    Seconds(u8),
+    Bram(u8),
+    Test,
+    WriteProtect,
+}
+
+pub struct Rtc {
+    pub data: u8,
+    pub bram: [u8; 256],
+    /// Seconds offset from host clock, so writes to the clock stick.
+    offset: i64,
+    write_protect: bool,
+    phase: Phase,
+    /// Seconds latched when a read of byte 0 starts, so the 4 bytes agree.
+    latched: u32,
+}
+
+impl Default for Rtc {
+    fn default() -> Self {
+        Rtc { data: 0, bram: [0; 256], offset: 0, write_protect: false, phase: Phase::Command, latched: 0 }
+    }
+}
+
+impl Rtc {
+    pub fn seconds(&self) -> u32 {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+        (now + MAC_EPOCH_OFFSET + self.offset) as u32
+    }
+
+    fn decode(cmd: u8) -> Option<Reg> {
+        if cmd & 0x03 != 0x01 { return None; }
+        let a = (cmd >> 2) & 0x1F;
+        Some(match a {
+            0b00000..=0b00011 => Reg::Seconds(a),
+            0b01100 => Reg::Test,
+            0b01101 => Reg::WriteProtect,
+            0b01000..=0b01011 => Reg::Bram(0x10 + (a & 3)),
+            0b10000..=0b11111 => Reg::Bram(a & 0x0F),
+            _ => return None,
+        })
+    }
+
+    /// Write to $C034 control register.
+    pub fn control(&mut self, v: u8) {
+        if v & 0x80 == 0 { return; }
+        let read = v & 0x40 != 0;
+        self.phase = match self.phase {
+            Phase::Command => {
+                let cmd = self.data;
+                if cmd & 0x78 == 0x38 {
+                    Phase::Extended(cmd)
+                } else if let Some(reg) = Self::decode(cmd) {
+                    if reg == Reg::Seconds(0) && cmd & 0x80 != 0 { self.latched = self.seconds(); }
+                    Phase::Data { read: cmd & 0x80 != 0, reg }
+                } else {
+                    Phase::Command
+                }
+            }
+            Phase::Extended(c1) => {
+                let addr = (c1 & 0x07) << 5 | (self.data >> 2) & 0x1F;
+                Phase::Data { read: c1 & 0x80 != 0, reg: Reg::Bram(addr) }
+            }
+            Phase::Data { read: rd, reg } => {
+                if rd && read {
+                    self.data = match reg {
+                        Reg::Seconds(n) => (self.latched >> (8 * n)) as u8,
+                        Reg::Bram(a) => self.bram[a as usize],
+                        _ => 0,
+                    };
+                } else if !rd && !read {
+                    self.store(reg, self.data);
+                }
+                Phase::Command
+            }
+        };
+        if v & 0x20 != 0 && !matches!(self.phase, Phase::Extended(_) | Phase::Data { .. }) {
+            self.phase = Phase::Command;
+        }
+    }
+
+    fn store(&mut self, reg: Reg, v: u8) {
+        match reg {
+            Reg::WriteProtect => self.write_protect = v & 0x80 != 0,
+            _ if self.write_protect => {}
+            Reg::Bram(a) => self.bram[a as usize] = v,
+            Reg::Seconds(n) => {
+                let mut s = self.seconds();
+                let sh = 8 * n as u32;
+                s = (s & !(0xFF << sh)) | (v as u32) << sh;
+                self.offset += s as i64 - self.seconds() as i64;
+            }
+            Reg::Test => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn xfer(r: &mut Rtc, write: Option<u8>) -> u8 {
+        match write {
+            Some(b) => { r.data = b; r.control(0xA0 & !0x20 | 0x80); }
+            None => r.control(0xC0),
+        }
+        r.data
+    }
+
+    #[test]
+    fn extended_bram_write_then_read() {
+        let mut r = Rtc::default();
+        // write BRAM $5A: z0111abc 0defgh00 with addr = 010 11010
+        let addr = 0x5Au8;
+        let c1 = 0x38 | (addr >> 5);
+        let c2 = (addr & 0x1F) << 2;
+        xfer(&mut r, Some(c1));
+        xfer(&mut r, Some(c2));
+        xfer(&mut r, Some(0x77));
+        assert_eq!(r.bram[0x5A], 0x77);
+        xfer(&mut r, Some(c1 | 0x80));
+        xfer(&mut r, Some(c2));
+        assert_eq!(xfer(&mut r, None), 0x77);
+    }
+
+    #[test]
+    fn seconds_read_matches_host_clock() {
+        let mut r = Rtc::default();
+        let mut s = 0u32;
+        for n in 0..4u8 {
+            xfer(&mut r, Some(0x80 | n << 2 | 1));
+            s |= (xfer(&mut r, None) as u32) << (8 * n);
+        }
+        assert!((r.seconds() as i64 - s as i64).abs() <= 1);
+        assert!(s > 3_850_000_000, "after 2026 in Mac epoch: {s}");
+    }
+
+    #[test]
+    fn write_protect_blocks_bram() {
+        let mut r = Rtc::default();
+        xfer(&mut r, Some(0b0_01101_01));
+        xfer(&mut r, Some(0x80));
+        xfer(&mut r, Some(0b0_1_0011_01));
+        xfer(&mut r, Some(0x55));
+        assert_eq!(r.bram[3], 0);
+    }
+}
