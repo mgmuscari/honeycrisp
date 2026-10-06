@@ -195,6 +195,19 @@ fn request_body(model: &str, max_tokens: u32, system: Option<&str>, user: &str, 
     body.to_string()
 }
 
+/// Every key the agent may press: each printable ASCII character, plus the
+/// named keys. The schema's enum, so a word can't be sent as a "key".
+fn key_names() -> Vec<String> {
+    let mut v: Vec<String> = (0x20u8..0x7F).map(|c| (c as char).to_string()).collect();
+    v.extend(["RETURN", "ESC", "SPACE", "CTRL-C", "LEFT", "RIGHT"].map(String::from));
+    v
+}
+
+/// History line telling the model its last reply couldn't be used.
+fn retry_note(err: &str) -> String {
+    format!("- your last reply was invalid ({err}); reply with one valid action")
+}
+
 /// The agent's reply, enforced by the server's constrained decoding. `thought`
 /// comes first so the model reasons briefly before it commits to an action
 /// (structured output suppresses free-form thinking on some models).
@@ -204,7 +217,7 @@ fn action_schema() -> serde_json::Value {
         "properties": {
             "thought": { "type": "string" },
             "action": { "type": "string", "enum": ["key", "type", "done"] },
-            "key": { "type": "string" },
+            "key": { "type": "string", "enum": key_names() },
             "text": { "type": "string" },
             "answer": { "type": "string" },
         },
@@ -276,6 +289,8 @@ fn parse_step(content: &str) -> Result<Step, String> {
             "ESC" | "ESCAPE" => Ok(0x1B),
             "SPACE" => Ok(b' '),
             "CTRL-C" | "CTRL+C" | "^C" => Ok(0x03),
+            "LEFT" => Ok(0x08),
+            "RIGHT" => Ok(0x15),
             _ if k.len() == 1 && k.is_ascii() => Ok(k.as_bytes()[0]),
             _ => Err(format!("unknown key {k:?}")),
         }
@@ -322,7 +337,15 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiv
         };
         eprintln!("[pythia] think: {}", reason.trim());
         let _ = tx.send(Event::Reasoning(to_ascii(reason.trim())));
-        let step = parse_step(&reply)?;
+        let step = match parse_step(&reply) {
+            Ok(step) => step,
+            Err(e) => {
+                // One bad reply shouldn't end the run: tell the model and go on.
+                eprintln!("[pythia] invalid reply: {e}");
+                history.push(retry_note(&e));
+                continue;
+            }
+        };
         eprintln!("[pythia] act:   {step:?}");
         match step {
             Step::Done(answer) => {
@@ -503,6 +526,25 @@ mod tests {
         assert_eq!(answer_text("{}", "thinking"), "{}");
         assert_eq!(parse_step(r#"{"thought":"press I","action":"key","key":"I"}"#), Ok(Step::Keys(vec![b'I'])));
         assert_eq!(thought_of(r#"{"thought":"press I","action":"key","key":"I"}"#).as_deref(), Some("press I"));
+    }
+
+    #[test]
+    fn the_schema_only_admits_real_keys() {
+        let schema = action_schema();
+        let keys: Vec<&str> = schema["properties"]["key"]["enum"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+        for k in ["A", "z", "5", " ", "RETURN", "ESC", "SPACE", "CTRL-C", "LEFT", "RIGHT"] {
+            assert!(keys.contains(&k), "{k} missing");
+        }
+        assert!(!keys.contains(&"RUN"), "a word is not a key");
+        for k in &keys {
+            assert!(parse_step(&format!(r#"{{"thought":"t","action":"key","key":{}}}"#, serde_json::json!(k))).is_ok(), "{k} must parse");
+        }
+    }
+
+    #[test]
+    fn an_invalid_reply_is_fed_back_not_fatal() {
+        assert_eq!(retry_note("unknown key \"RUN\""),
+            "- your last reply was invalid (unknown key \"RUN\"); reply with one valid action");
     }
 
     #[test]
