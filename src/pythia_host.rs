@@ -115,6 +115,10 @@ pub fn install_input_hook(m: &mut Machine) {
 /// Append one key to the hook's type-ahead queue (the driver-owned input
 /// path). Drops the key if the ring is full.
 /// True when the type-ahead ring has no free slot.
+/// How long a key may wait for room in a full queue (pumps, ~2 s at one
+/// pump per frame) before the driver decides nothing is reading input.
+pub const KEY_HOLD: u32 = 120;
+
 pub fn queue_full(m: &Machine) -> bool {
     let tail = m.sys.mem.fast[TAIL as usize];
     let head = m.sys.mem.fast[HEAD as usize];
@@ -235,6 +239,15 @@ pub fn pump(m: &mut Machine, slot: u8) -> Step {
         eprintln!("[pythia] unreadable frame: seq {seq:04X} op {fop:02X}; retrying");
         return Step::Idle;
     }
+    // Backpressure: a key that finds the queue full waits, unacked, for the
+    // guest to drain it, and fails only if it doesn't within KEY_HOLD.
+    let held = fop == op::PROPOSE && matches!(payload.as_slice(), [4, k, ..] if *k != CTRL_C) && queue_full(m);
+    if !held {
+        m.key_hold = 0;
+    } else if m.key_hold < KEY_HOLD {
+        m.key_hold += 1;
+        return Step::Idle;
+    }
     m.sys.write(dev + 4, cause & 0x07); // ack this frame
     match fop {
         op::TOKENS => {
@@ -258,7 +271,10 @@ pub fn pump(m: &mut Machine, slot: u8) -> Step {
                 }
                 // The queue is full: nothing is reading input. Say so
                 // instead of dropping the key or holding the agent forever.
-                [4, k, ..] if queue_full(m) => (3, NOT_READING_INPUT, Step::Busy(*k)),
+                [4, k, ..] if queue_full(m) => {
+                    m.key_hold = 0;
+                    (3, NOT_READING_INPUT, Step::Busy(*k))
+                }
                 [4, k, ..] => {
                     enqueue_key(m, *k);
                     (0, 0, Step::Typed(*k))
@@ -470,6 +486,29 @@ mod tests {
         }
         assert_eq!(typed, keys.len(), "{}", m.sys.slots[4].as_ref().unwrap().debug_state());
         assert!(screen(&m).lines().any(|l| l.trim() == "2"), "{}", screen(&m));
+    }
+
+    #[test]
+    fn keys_typed_while_a_program_runs_are_held_not_failed() {
+        // Keys typed while a short program runs fill the queue. A full queue
+        // that drains within ~2 s is backpressure, not "nothing is reading
+        // input": hold the key until there is room.
+        let keys = b"10 FOR I=1 TO 1500: NEXT\rRUN\r20 PRINT \"THE QUICK BROWN FOX\"\rRUN\r";
+        let Some(mut m) = scripted_agent(keys) else {
+            eprintln!("skipped: needs roms/rom01.bin");
+            return;
+        };
+        let mut typed = 0;
+        for _ in 0..900 {
+            m.run_frame();
+            match pump(&mut m, 4) {
+                Step::Typed(_) => typed += 1,
+                Step::Idle | Step::Done(_) => {}
+                s => panic!("{s:?} after {typed} keys"),
+            }
+        }
+        assert_eq!(typed, keys.len());
+        assert!(screen_has(&m, "THE QUICK BROWN FOX"), "{}", screen(&m));
     }
 
     #[test]
