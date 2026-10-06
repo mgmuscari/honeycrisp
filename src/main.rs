@@ -343,7 +343,8 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
     let mut agent_keys = 0u32;
     let mut agent_last: Option<u8> = None;
     let mut agent_since = Instant::now();
-    let mut agent_done = false;
+    // How the agent ended, for the title: "done: <answer>" or "failed: <why>".
+    let mut agent_end: Option<String> = None;
     while window.is_open() {
         let shift = window.is_key_down(Key::LeftShift) || window.is_key_down(Key::RightShift);
         let ctrl = window.is_key_down(Key::LeftCtrl) || window.is_key_down(Key::RightCtrl);
@@ -397,8 +398,9 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
         }
         let agent = if args.agent.is_none() {
             String::new()
-        } else if agent_done {
-            format!("  [agent: stopped, {agent_keys} keys typed; see terminal]")
+        } else if let Some(end) = &agent_end {
+            let end: String = end.chars().take(80).collect();
+            format!("  [agent {end}  ·  {agent_keys} keys typed]")
         } else {
             let last = match agent_last {
                 Some(13) => "  last: Return".to_string(),
@@ -452,12 +454,12 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
                 iigs::pythia_host::Step::Done(a) => {
                     eprintln!("[pythia] done: {a}");
                     agent_slot = None;
-                    agent_done = true;
+                    agent_end = Some(format!("done: {a}"));
                 }
                 iigs::pythia_host::Step::Failed(e) => {
                     eprintln!("[pythia] error: {e}");
                     agent_slot = None;
-                    agent_done = true;
+                    agent_end = Some(format!("failed: {e} (see terminal)"));
                 }
                 iigs::pythia_host::Step::Typed(k) => {
                     agent_keys += 1;
