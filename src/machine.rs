@@ -23,6 +23,18 @@ pub fn normalize_rom(mut rom: Vec<u8>) -> Vec<u8> {
     rom
 }
 
+/// A 2IMG container: (byte range of the disk data, ProDOS order?).
+/// Header: "2IMG", format at $0C (0 = DOS order, 1 = ProDOS, 2 = nibbles),
+/// data offset at $18, data length at $1C, all little-endian.
+pub fn two_img_data(f: &[u8]) -> Result<Option<(std::ops::Range<usize>, bool)>, String> {
+    if f.len() < 64 || &f[..4] != b"2IMG" { return Ok(None); }
+    let le = |o: usize| u32::from_le_bytes([f[o], f[o + 1], f[o + 2], f[o + 3]]) as usize;
+    let (format, off, len) = (le(0x0C), le(0x18), le(0x1C));
+    if format == 2 { return Err("2IMG nibble images are not supported".into()); }
+    if off + len > f.len() { return Err("2IMG header points past the end of the file".into()); }
+    Ok(Some((off..off + len, format == 1)))
+}
+
 pub struct Machine {
     pub cpu: Cpu,
     pub sys: System,
@@ -92,6 +104,10 @@ impl Machine {
     }
 
     pub fn insert_disk(&mut self, drive: usize, image: &[u8], name: &str) -> Result<(), String> {
+        if let Some((range, prodos)) = two_img_data(image)? {
+            let name = if prodos { "x.po" } else { "x.do" };
+            return self.insert_disk(drive, &image[range], name);
+        }
         if image.len() == crate::drive35::BLOCKS_800K * 512 {
             let d = crate::drive35::Disk35::from_image(image)?;
             self.sys.iwm.drives35[drive].insert(d);
@@ -115,6 +131,21 @@ mod tests {
         rom[0x1_FFFC] = 0x00;
         rom[0x1_FFFD] = 0xE0;
         rom
+    }
+
+    #[test]
+    fn two_img_header_locates_the_data() {
+        let mut f = b"2IMGRVLW".to_vec();
+        f.resize(64, 0);
+        f[0x0C] = 1;
+        f[0x18] = 0x40;
+        f[0x1C..0x20].copy_from_slice(&(819_200u32).to_le_bytes());
+        f.resize(64 + 819_200 + 7, 0);
+        assert_eq!(two_img_data(&f).unwrap(), Some((64..64 + 819_200, true)));
+        assert_eq!(two_img_data(&[0u8; 100]).unwrap(), None);
+        let mut m = Machine::new(rom_with(&[0xDB]), 2);
+        m.insert_disk(0, &f, "x.2mg").unwrap();
+        assert!(m.sys.iwm.drives35[0].disk.is_some());
     }
 
     #[test]

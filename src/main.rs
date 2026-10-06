@@ -10,7 +10,7 @@ const USAGE: &str = "usage: iigs [--rom FILE] [--disk FILE] [--disk2 FILE] [--ra
             [--frames N] [--type TEXT] [--screenshot OUT.png]
 
   --rom FILE        128 KB or 256 KB IIgs ROM dump (default: built-in homebrew ROM)
-  --disk FILE       140 KB 5.25\" image (.dsk/.do DOS order, .po ProDOS order)
+  --disk FILE       800 KB 3.5\" (.po, .2mg) or 140 KB 5.25\" (.dsk/.do, .po) image
   --ram KB          fast RAM incl. the 128 KB on board (default 1152 = 1 MB card)
   --frames N        run headless for N frames, then exit
   --type TEXT       keystrokes to inject (headless or windowed); \\n = Return, \\w = wait 10 s, \\xHH = byte
@@ -301,8 +301,17 @@ fn write_back(m: &mut Machine, args: &Args) -> Result<(), String> {
     for (i, path) in args.disks.iter().enumerate() {
         let (Some(path), Some(img)) = (path, m.disk_image(i)) else { continue };
         let old = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-        if old != img {
-            std::fs::write(path, &img).map_err(|e| format!("{path}: {e}"))?;
+        // Keep a 2IMG header and trailer: splice the data back in place.
+        let new = match iigs::machine::two_img_data(&old)? {
+            Some((range, _)) => {
+                let mut f = old.clone();
+                f[range].copy_from_slice(&img);
+                f
+            }
+            None => img,
+        };
+        if old != new {
+            std::fs::write(path, &new).map_err(|e| format!("{path}: {e}"))?;
             eprintln!("saved {path}");
         }
     }
