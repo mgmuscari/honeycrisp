@@ -188,7 +188,21 @@ fn shifted_symbol(key: Key, shift: bool) -> Option<u8> {
     Some(if shift { sh } else { plain })
 }
 
-fn start_audio(queue: Arc<Mutex<VecDeque<f32>>>) -> Option<cpal::Stream> {
+/// Host audio: the emulator pushes samples, CoreAudio pulls them.
+/// Playback waits for PREFILL samples before starting, and on an underrun
+/// holds the last sample (no snap to zero) and re-buffers. The window loop
+/// paces emulation off `len()` so the queue neither starves nor overflows.
+struct AudioOut {
+    q: VecDeque<f32>,
+    last: f32,
+    primed: bool,
+    /// Everything actually played, when IIGS_AUDIO_DUMP is set.
+    dump: Option<Vec<f32>>,
+}
+
+const PREFILL: usize = iigs::sound::OUT_RATE as usize / 20; // 50 ms
+
+fn start_audio(out: Arc<Mutex<AudioOut>>) -> Option<cpal::Stream> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     let dev = cpal::default_host().default_output_device()?;
     let cfg = cpal::StreamConfig {
@@ -199,10 +213,20 @@ fn start_audio(queue: Arc<Mutex<VecDeque<f32>>>) -> Option<cpal::Stream> {
     let stream = dev
         .build_output_stream(
             cfg,
-            move |out: &mut [f32], _| {
-                let mut q = queue.lock().unwrap();
-                for frame in out.chunks_mut(2) {
-                    let s = q.pop_front().unwrap_or(0.0);
+            move |buf: &mut [f32], _| {
+                let mut a = out.lock().unwrap();
+                for frame in buf.chunks_mut(2) {
+                    if !a.primed && a.q.len() >= PREFILL { a.primed = true; }
+                    let s = if a.primed {
+                        match a.q.pop_front() {
+                            Some(s) => s,
+                            None => { a.primed = false; a.last }
+                        }
+                    } else {
+                        a.last
+                    };
+                    a.last = s;
+                    if let Some(d) = a.dump.as_mut() { d.push(s); }
                     frame.fill(s);
                 }
             },
@@ -212,6 +236,23 @@ fn start_audio(queue: Arc<Mutex<VecDeque<f32>>>) -> Option<cpal::Stream> {
         .ok()?;
     stream.play().ok()?;
     Some(stream)
+}
+
+fn write_wav(path: &str, samples: &[f32]) -> Result<(), String> {
+    use std::io::Write;
+    let mut w = std::io::BufWriter::new(std::fs::File::create(path).map_err(|e| e.to_string())?);
+    let (n, rate) = (samples.len() as u32, iigs::sound::OUT_RATE);
+    let mut hdr = Vec::new();
+    hdr.extend(b"RIFF"); hdr.extend((36 + n * 2).to_le_bytes()); hdr.extend(b"WAVEfmt ");
+    hdr.extend(16u32.to_le_bytes()); hdr.extend(1u16.to_le_bytes()); hdr.extend(1u16.to_le_bytes());
+    hdr.extend(rate.to_le_bytes()); hdr.extend((rate * 2).to_le_bytes());
+    hdr.extend(2u16.to_le_bytes()); hdr.extend(16u16.to_le_bytes());
+    hdr.extend(b"data"); hdr.extend((n * 2).to_le_bytes());
+    w.write_all(&hdr).map_err(|e| e.to_string())?;
+    for s in samples {
+        w.write_all(&((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes()).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 fn run_headless(m: &mut Machine, args: &Args, frames: u64) -> Result<(), String> {
@@ -250,8 +291,11 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
     window.set_target_fps(60);
-    let audio_q = Arc::new(Mutex::new(VecDeque::new()));
-    let _stream = start_audio(audio_q.clone());
+    let dump_path = std::env::var("IIGS_AUDIO_DUMP").ok();
+    let audio = Arc::new(Mutex::new(AudioOut {
+        q: VecDeque::new(), last: 0.0, primed: false, dump: dump_path.as_ref().map(|_| Vec::new()),
+    }));
+    let stream = start_audio(audio.clone());
     let mut typist = Typist { queue: args.typed.bytes().collect(), wait: args.type_delay };
     let mut screen = vec![0u32; FB_W * FB_H * 2];
     let mut joystick = args.joystick;
@@ -335,18 +379,26 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
             window.set_cursor_visibility(!(inside && m.guest_pointer().is_some()));
         }
         typist.tick(m);
-        m.run_frame();
-        {
-            let mut q = audio_q.lock().unwrap();
-            q.extend(m.sys.sound.samples.drain(..));
-            let cap = iigs::sound::OUT_RATE as usize / 10;
-            while q.len() > cap { q.pop_front(); }
+        // Audio is the clock: run 0, 1 or 2 emulated frames this display
+        // frame to keep the queue near two frames' worth of samples.
+        let queued = audio.lock().unwrap().q.len();
+        let per_frame = iigs::sound::OUT_RATE as usize / 60;
+        let frames = if stream.is_none() { 1 } else if queued < PREFILL { 2 } else if queued > PREFILL + 3 * per_frame { 0 } else { 1 };
+        for _ in 0..frames {
+            m.run_frame();
+            let mut a = audio.lock().unwrap();
+            a.q.extend(m.sys.sound.samples.drain(..));
         }
         for (y, row) in m.sys.fb.chunks(FB_W).enumerate() {
             screen[(2 * y) * FB_W..(2 * y + 1) * FB_W].copy_from_slice(row);
             screen[(2 * y + 1) * FB_W..(2 * y + 2) * FB_W].copy_from_slice(row);
         }
         window.update_with_buffer(&screen, FB_W, FB_H * 2).map_err(|e| e.to_string())?;
+    }
+    drop(stream);
+    if let (Some(path), Some(d)) = (dump_path, audio.lock().unwrap().dump.take()) {
+        write_wav(&path, &d)?;
+        eprintln!("audio dump: {path} ({:.1} s)", d.len() as f32 / iigs::sound::OUT_RATE as f32);
     }
     Ok(())
 }
