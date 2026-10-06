@@ -94,6 +94,8 @@ pub mod error {
     pub const UNKNOWN_OP: u8 = 3;
     pub const TOO_LONG: u8 = 4;
     pub const BACKEND: u8 = 5;
+    /// RESULT for a seq that isn't an outstanding proposal.
+    pub const NO_SUCH_PROPOSAL: u8 = 6;
 }
 
 /// The closed action vocabulary of agent mode. There is no "run code".
@@ -132,6 +134,44 @@ impl Action {
     }
 }
 
+/// The driver's answer to a proposal (RESULT payload byte 2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Executed,
+    Denied,
+    /// "Ask me" and the user said no.
+    Declined,
+    Other(u8),
+}
+
+impl From<u8> for Verdict {
+    fn from(v: u8) -> Self {
+        match v { 0 => Verdict::Executed, 1 => Verdict::Denied, 2 => Verdict::Declined, x => Verdict::Other(x) }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AuditEntry {
+    Proposed { seq: u16, action: Action },
+    Verdict { seq: u16, verdict: Verdict, value: u8 },
+}
+
+/// The card's audit ring as the host sees it. The card appends; holders of
+/// this handle (the host bridge, tests) can only read. Nothing the backend
+/// sends can reach it except through the card's own bookkeeping.
+#[derive(Clone, Default)]
+pub struct AuditLog(std::sync::Arc<std::sync::Mutex<Vec<AuditEntry>>>);
+
+impl AuditLog {
+    pub fn entries(&self) -> Vec<AuditEntry> {
+        self.0.lock().unwrap().clone()
+    }
+
+    fn push(&self, e: AuditEntry) {
+        self.0.lock().unwrap().push(e);
+    }
+}
+
 /// CRC-16/CCITT-FALSE.
 pub fn crc16(data: &[u8]) -> u16 {
     let mut crc = 0xFFFFu16;
@@ -149,6 +189,8 @@ struct Frame {
     op: u8,
     flags: u8,
     payload: Vec<u8>,
+    /// For PROPOSE: the action, audited when the frame gets its seq.
+    action: Option<Action>,
 }
 
 pub struct Pythia {
@@ -156,6 +198,9 @@ pub struct Pythia {
     backend: Box<dyn Backend>,
     outbox: VecDeque<Frame>,
     busy: bool,
+    audit: AuditLog,
+    /// Seqs of proposals posted and not yet answered.
+    outstanding: Vec<u16>,
     mailbox: Vec<u8>,
     control: u8,
     cause: u8,
@@ -212,6 +257,8 @@ impl Pythia {
             backend,
             outbox: VecDeque::new(),
             busy: false,
+            audit: AuditLog::default(),
+            outstanding: Vec::new(),
             mailbox: vec![0; MAILBOX],
             control: 0,
             cause: 0,
@@ -221,6 +268,11 @@ impl Pythia {
             id_phase: false,
             link: true,
         }
+    }
+
+    /// A read-only handle on the audit log.
+    pub fn audit(&self) -> AuditLog {
+        self.audit.clone()
     }
 
     fn status(&self) -> u8 {
@@ -235,7 +287,7 @@ impl Pythia {
     }
 
     fn error(&mut self, code: u8) {
-        self.outbox.push_back(Frame { op: op::ERROR, flags: 0, payload: vec![code] });
+        self.outbox.push_back(Frame { op: op::ERROR, flags: 0, payload: vec![code], action: None });
     }
 
     /// DOORBELL: decode the request frame in page 0 and act on it.
@@ -251,8 +303,39 @@ impl Pythia {
             op::PROMPT => self.backend.submit(Request::Prompt(payload)),
             op::GENERATE => { self.busy = true; self.backend.submit(Request::Generate) }
             op::CANCEL => { self.busy = false; self.backend.submit(Request::Cancel) }
+            op::RESULT if payload.len() >= 4 => {
+                let seq = u16::from_le_bytes([payload[0], payload[1]]);
+                let Some(i) = self.outstanding.iter().position(|&s| s == seq) else {
+                    return self.error(error::NO_SUCH_PROPOSAL);
+                };
+                self.outstanding.remove(i);
+                let (verdict, value) = (payload[2], payload[3]);
+                self.audit.push(AuditEntry::Verdict { seq, verdict: verdict.into(), value });
+                self.backend.submit(Request::Result { seq, verdict, value });
+            }
+            op::AUDIT_READ => {
+                let payload = self.audit_records();
+                self.outbox.push_back(Frame { op: op::AUDIT, flags: LAST, payload, action: None });
+            }
             _ => self.error(error::UNKNOWN_OP),
         }
+    }
+
+    /// AUDIT payload: the newest entries that fit, oldest first, 4 bytes
+    /// each: [kind, seq lo, seq hi, detail]. Kind 1 proposed (detail =
+    /// action kind), 2 verdict (detail = verdict byte).
+    fn audit_records(&self) -> Vec<u8> {
+        let entries = self.audit.entries();
+        let keep = entries.len().min(MAX_PAYLOAD / 4);
+        entries[entries.len() - keep..].iter().flat_map(|e| {
+            let (kind, seq, detail) = match e {
+                AuditEntry::Proposed { seq, action } => (1, *seq, action.encode()[0]),
+                AuditEntry::Verdict { seq, verdict, .. } => (2, *seq, match verdict {
+                    Verdict::Executed => 0, Verdict::Denied => 1, Verdict::Declined => 2, Verdict::Other(x) => *x,
+                }),
+            };
+            [kind, seq as u8, (seq >> 8) as u8, detail]
+        }).collect()
     }
 
     /// Move backend events into the outbox, and the next frame into page 1
@@ -262,10 +345,10 @@ impl Pythia {
             let f = match ev {
                 Event::Tokens { text, last } => {
                     if last { self.busy = false; }
-                    Frame { op: op::TOKENS, flags: if last { LAST } else { 0 }, payload: text }
+                    Frame { op: op::TOKENS, flags: if last { LAST } else { 0 }, payload: text, action: None }
                 }
-                Event::Propose(a) => Frame { op: op::PROPOSE, flags: 0, payload: a.encode() },
-                Event::Error(_) => Frame { op: op::ERROR, flags: 0, payload: vec![error::BACKEND] },
+                Event::Propose(a) => Frame { op: op::PROPOSE, flags: 0, payload: a.encode(), action: Some(a) },
+                Event::Error(_) => Frame { op: op::ERROR, flags: 0, payload: vec![error::BACKEND], action: None },
             };
             self.outbox.push_back(f);
         }
@@ -281,6 +364,10 @@ impl Pythia {
         p[4..6].copy_from_slice(&(f.payload.len() as u16).to_le_bytes());
         p[6..8].copy_from_slice(&crc16(&f.payload).to_le_bytes());
         p[HEADER..HEADER + f.payload.len()].copy_from_slice(&f.payload);
+        if let Some(action) = f.action {
+            self.outstanding.push(self.seq);
+            self.audit.push(AuditEntry::Proposed { seq: self.seq, action });
+        }
         self.cause |= match f.op {
             op::PROPOSE => cause::PROPOSAL,
             op::ERROR => cause::ERROR,
@@ -290,6 +377,7 @@ impl Pythia {
 
     fn soft_reset(&mut self) {
         self.outbox.clear();
+        self.outstanding.clear();
         self.busy = false;
         self.control = 0;
         self.page = 0;
@@ -357,6 +445,7 @@ mod tests {
     use super::*;
     use crate::cpu::Bus;
     use crate::system::System;
+    use backend::{Echo, Event};
 
     fn sys() -> System {
         let mut s = System::new(vec![0xEE; 0x2_0000], 2);
@@ -423,6 +512,7 @@ mod tests {
     }
 
     fn page1(s: &mut System) -> Vec<u8> {
+        s.read(0x00_C400);
         s.write(0x00_C0C3, 1);
         (0..HEADER as u32 + 4).map(|i| s.read(0x00_C800 + i)).collect()
     }
@@ -468,5 +558,32 @@ mod tests {
         let f = page1(&mut s);
         assert_eq!((f[3], f[HEADER], s.read(0x00_C0C6)), (LAST, b'B', 2));
         assert_eq!(s.read(0x00_C0C0) & status::BUSY, 0);
+    }
+
+    #[test]
+    fn audit_read_returns_proposals_and_verdicts() {
+        let mut s = System::new(vec![0xEE; 0x2_0000], 2);
+        s.reset();
+        let echo = Echo::scripted([Event::Propose(Action::KeyInject(b'Y'))]);
+        s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(echo))));
+        s.write(0x00_C02D, 0x10);
+        s.write(0x00_C0C4, 0xFF);
+        s.slots[4].as_mut().unwrap().tick(0);
+        assert_eq!(s.read(0x00_C0C0) & status::PROPOSAL, status::PROPOSAL);
+        let f = page1(&mut s);
+        assert_eq!((f[0], f[2], f[HEADER], f[HEADER + 1]), (1, op::PROPOSE, 4, b'Y'));
+        request(&mut s, op::RESULT, &[1, 0, 1, 0], crc16(&[1, 0, 1, 0]));
+        s.write(0x00_C0C4, cause::PROPOSAL);
+        request(&mut s, op::RESULT, &[1, 0, 0, 0], crc16(&[1, 0, 0, 0]));
+        s.slots[4].as_mut().unwrap().tick(0);
+        assert_eq!(page1(&mut s)[HEADER], error::NO_SUCH_PROPOSAL, "answered twice");
+        s.write(0x00_C0C4, cause::ERROR);
+        request(&mut s, op::AUDIT_READ, &[], 0xFFFF);
+        s.slots[4].as_mut().unwrap().tick(0);
+        let f = page1(&mut s);
+        assert_eq!(f[2], op::AUDIT);
+        // [kind, seq lo, seq hi, detail]: 1 proposed (detail = action kind), 2 verdict.
+        assert_eq!(&f[4..6], &[8, 0]);
+        assert_eq!(&f[HEADER..HEADER + 4], &[1, 1, 0, 4]);
     }
 }

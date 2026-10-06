@@ -2,7 +2,8 @@
 //! Each test is one Grounding criterion of the inquiry.
 
 use iigs::machine::{normalize_rom, Machine};
-use iigs::slot::pythia::Pythia;
+use iigs::slot::pythia::backend::{Echo, Event};
+use iigs::slot::pythia::{Action, AuditEntry, Pythia, Verdict};
 
 fn gsos(rom: &str, card: Pythia) -> Option<Machine> {
     let disk = "roms/gsos604_System.Disk.po";
@@ -213,4 +214,163 @@ irq:    pha
     assert_eq!(String::from_utf8_lossy(&screen), "HELLO PYTHIA");
     assert!(m.sys.mem.fast[2] >= 2, "chunks came by IRQ ({} IRQs)", m.sys.mem.fast[2]);
     assert!(!m.sys.irq_line(), "everything acknowledged");
+}
+
+/// Driver that vets agent proposals against a resident allowlist (address
+/// ranges; deny by default), performs allowed SOFT_SWITCH actions and
+/// answers every proposal with a RESULT. Stops after `stop_after` proposals.
+fn agent_driver(stop_after: u8) -> String {
+    format!(r#"
+pseq  = $10     ; 2 bytes
+ptr   = $12     ; 2 bytes
+rw    = $14
+wval  = $15
+verdict = $16
+value = $17
+        .org $FFE000
+reset:  sei
+        clc
+        xce
+        sep #$30
+        .a8
+        .i8
+        ldx #$1F
+@clr:   stz $00,x
+        dex
+        bpl @clr
+        lda #$10
+        sta $C02D
+        lda $C050           ; graphics: the agent will ask for text
+        lda #$80
+        sta CONTROL
+        cli
+@wait:  lda done
+        cmp #{stop_after}
+        bne @wait
+        stp
+
+irq:    pha
+        phx
+        phy
+        inc nirq
+        lda STATUS
+        bpl @out
+        lda CAUSE
+        sta cause
+        and #$02            ; agent proposal
+        beq @ack
+        jsr vet
+@ack:   lda cause
+        sta CAUSE
+@out:   ply
+        plx
+        pla
+        rti
+
+vet:    lda $C400
+        lda #1
+        sta PAGE
+        lda $C800
+        sta pseq
+        lda $C801
+        sta pseq+1
+        lda #1              ; verdict: denied unless allowed below
+        sta verdict
+        stz value
+        lda $C808
+        cmp #3              ; only SOFT_SWITCH is ever performed here
+        bne @reply
+        lda $C809
+        sta ptr
+        lda $C80A
+        sta ptr+1
+        lda $C80B
+        sta rw
+        lda $C80C
+        sta wval
+        ldx #0
+@rng:   rep #$20
+        .a16
+        lda f:allow,x
+        beq @den
+        lda ptr
+        cmp f:allow,x
+        bcc @next
+        lda f:allow+2,x
+        cmp ptr
+        bcc @next
+        sep #$20
+        .a8
+        bra @ok
+@next:  .a16
+        inx
+        inx
+        inx
+        inx
+        bra @rng
+@den:   sep #$20
+        .a8
+        bra @reply
+@ok:    lda rw
+        beq @rd
+        lda wval
+        sta (ptr)
+        bra @exe
+@rd:    lda (ptr)
+        sta value
+@exe:   stz verdict
+@reply: lda $C400
+        stz PAGE
+        lda pseq
+        sta $C808
+        lda pseq+1
+        sta $C809
+        lda verdict
+        sta $C80A
+        lda value
+        sta $C80B
+        lda #4
+        sta len
+        lda #4              ; RESULT
+        sta op
+        jsr send
+        inc done
+        rts
+
+allow:  .word $C050, $C057  ; video mode switches
+        .word 0
+{common}
+        .org $FFFFEE
+        .word irq
+        .org $FFFFFC
+        .word reset
+        .word irq
+"#, common = DRIVER_COMMON)
+}
+
+/// Criterion 5: the driver performs an allowed SOFT_SWITCH $C051 (text on),
+/// refuses SOFT_SWITCH $C0E9 (disk motor on): the refusal is audited and
+/// $C0E9 never reaches the bus.
+#[test]
+fn c5_mediated_agent_allows_c051_and_never_touches_c0e9() {
+    let card = Pythia::with_backend(4, Box::new(Echo::scripted([
+        Event::Propose(Action::SoftSwitch { addr: 0xC051, write: None }),
+        Event::Propose(Action::SoftSwitch { addr: 0xC0E9, write: None }),
+    ])));
+    let audit = card.audit();
+    let mut m = driver_machine(&agent_driver(2), card);
+    m.sys.io_log = Some(vec![]);
+    run_until_stopped(&mut m, 120);
+    assert!(m.sys.video.text, "allowed $C051 performed");
+    let log = m.sys.io_log.take().unwrap();
+    assert!(log.iter().any(|e| e.0 == 0xC051));
+    assert!(!log.iter().any(|e| e.0 == 0xC0E9), "denied $C0E9 reached the bus");
+    assert!(!m.sys.iwm.motor_on());
+    let a = audit.entries();
+    assert_eq!(a, vec![
+        AuditEntry::Proposed { seq: 1, action: Action::SoftSwitch { addr: 0xC051, write: None } },
+        AuditEntry::Verdict { seq: 1, verdict: Verdict::Executed, value: 0 },
+        AuditEntry::Proposed { seq: 2, action: Action::SoftSwitch { addr: 0xC0E9, write: None } },
+        AuditEntry::Verdict { seq: 2, verdict: Verdict::Denied, value: 0 },
+    ]);
 }
