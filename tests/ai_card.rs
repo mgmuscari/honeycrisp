@@ -436,3 +436,84 @@ kill:   sta $C0C9
     m.sys.write(0xC02D, 0x10);
     assert_eq!(m.sys.read(0xC0C0) & 0x01, 0, "killed cleared by reset");
 }
+
+/// Criterion 6, one case: a card whose backend asks to DMA [1,2,3] to
+/// $2000 in bank $E1 ($C037 = $E1). The CPU runs a slow-mode loop for a
+/// fixed number of instructions. `grant` performs the CAPS challenge.
+fn dma_case(switch: bool, grant: bool) -> (Machine, iigs::slot::pythia::AuditLog) {
+    let src = r#"
+        .org $FFE000
+reset:  sep #$30
+        lda #$00
+        sta $C036           ; 1 MHz: every CPU cycle is one Mega II cycle
+@l:     inc $00
+        bra @l
+        .org $FFFFFC
+        .word reset
+    "#;
+    let rom = iigs::asm::assemble(src, 0xFE_0000, 0x2_0000, 0).unwrap().bytes;
+    let echo = Echo::scripted([Event::Dma { addr: 0x2000, data: vec![1, 2, 3] }]);
+    let card = Pythia::with_backend(4, Box::new(echo)).with_dma_switch(switch);
+    let audit = card.audit();
+    let mut m = Machine::new(rom, 2);
+    m.sys.insert_card(4, Box::new(card));
+    m.reset();
+    use iigs::cpu::Bus;
+    m.sys.write(0xC02D, 0x10);
+    m.sys.write(0xC037, 0xE1);
+    let challenge = m.sys.read(0xC0C7);
+    m.sys.write(0xC0C8, if grant { challenge ^ 0xFF } else { 0x00 });
+    m.sys.write(0xC0C8, 0x01);
+    for _ in 0..20_000 { m.cpu.step(&mut m.sys); }
+    (m, audit)
+}
+
+#[test]
+fn c6_dma_needs_both_switch_and_grant() {
+    use iigs::slot::pythia::DmaRefusal;
+    let entry = AuditEntry::DmaRefused { addr: 0x2000, len: 3, why: DmaRefusal::Switch };
+
+    let (off, audit) = dma_case(false, true);
+    assert_eq!(&off.sys.mem.slow[0x1_2000..0x1_2003], &[0, 0, 0], "switch off: memory untouched");
+    assert_eq!(off.sys.dma_cycles, 0);
+    assert!(audit.entries().contains(&entry));
+
+    let (nogrant, audit) = dma_case(true, false);
+    assert_eq!(&nogrant.sys.mem.slow[0x1_2000..0x1_2003], &[0, 0, 0], "no grant: memory untouched");
+    assert_eq!(nogrant.sys.dma_cycles, 0);
+    assert!(audit.entries().contains(&AuditEntry::DmaRefused { addr: 0x2000, len: 3, why: DmaRefusal::Grant }));
+
+    let (both, audit) = dma_case(true, true);
+    assert_eq!(&both.sys.mem.slow[0x1_2000..0x1_2003], &[1, 2, 3], "both keys: lands in $E1:2000");
+    // The card drives A0-A15 only; the bank comes from $C037, which it can't see.
+    assert!(audit.entries().contains(&AuditEntry::Dma { addr: 0x2000, len: 3 }));
+    // The CPU did the same work and paused for exactly the stolen cycles.
+    assert_eq!(both.cpu.cycles, off.cpu.cycles);
+    assert_eq!(both.sys.dma_cycles, 3);
+    assert_eq!(both.sys.mega2_cycles() - off.sys.mega2_cycles(), 3);
+}
+
+/// The CAPS grant can't be produced by a card that skips the challenge,
+/// and a revoke is a single write.
+#[test]
+fn c6_caps_grant_needs_the_challenge_and_revokes_with_zero() {
+    use iigs::cpu::Bus;
+    let mut m = Machine::new(vec![0xEA; 0x2_0000], 2);
+    m.sys.insert_card(4, Box::new(Pythia::new(4).with_dma_switch(true)));
+    m.sys.write(0xC02D, 0x10);
+    let c = m.sys.read(0xC0C7);
+    m.sys.write(0xC0C8, c);          // wrong response
+    m.sys.write(0xC0C8, 0x01);
+    assert_eq!(m.sys.read(0xC0C8), 0);
+    m.sys.write(0xC0C8, c ^ 0xFF);
+    m.sys.write(0xC0C8, 0x01);
+    assert_eq!(m.sys.read(0xC0C8), 0x01);
+    assert_eq!(m.sys.read(0xC0C0) & 0x02, 0x02, "STATUS: DMA live");
+    m.sys.write(0xC0C8, 0x00);
+    assert_eq!(m.sys.read(0xC0C8), 0, "revoked");
+    m.sys.write(0xC0C8, c ^ 0xFF);
+    m.sys.write(0xC0C8, 0x01);
+    m.reset();
+    m.sys.write(0xC02D, 0x10);
+    assert_eq!(m.sys.read(0xC0C8), 0, "a grant lasts one boot");
+}

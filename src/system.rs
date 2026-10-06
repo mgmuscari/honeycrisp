@@ -58,6 +58,10 @@ pub struct System {
     pub diskreg: u8,
     /// When Some, every I/O access is logged as (addr, written value or None, value read).
     pub io_log: Option<Vec<(u16, Option<u8>, u8)>>,
+    /// $C037 DMA bank: A16-A23 for slot DMA cycles. NOT-FROM-SCHEMATIC [GK, unverified].
+    pub dma_bank: u8,
+    /// Bus cycles taken by slot DMA.
+    pub dma_cycles: u64,
     /// Peripheral cards, indexed by slot number (0 unused).
     pub slots: [Option<Card>; 8],
 }
@@ -96,6 +100,8 @@ impl System {
             diskreg: 0,
             io_log: None,
             slots: Default::default(),
+            dma_cycles: 0,
+            dma_bank: 0,
         }
     }
 
@@ -110,6 +116,37 @@ impl System {
     fn devsel_slot(&self, a: u16) -> Option<usize> {
         let n = ((a >> 4) & 0x7) as u8;
         (a >= 0xC090 && self.mem.card_selected(n)).then_some(n as usize)
+    }
+
+    /// Give each card's pending DMA cycles the bus. Each is a Mega II cycle
+    /// the CPU waits out.
+    fn service_dma(&mut self) {
+        if self.mem.slot_cards == 0 { return; }
+        for n in 1..8 {
+            while let Some(req) = self.slots[n].as_mut().and_then(|c| c.dma()) {
+                self.dma_write((self.dma_bank as u32) << 16 | req.addr as u32, req.data);
+            }
+        }
+    }
+
+    fn dma_write(&mut self, addr: u32, val: u8) {
+        self.charge(true);
+        self.dma_cycles += 1;
+        let t = self.mem.decode(addr, true);
+        self.mem.cx_touch(addr);
+        match t {
+            Target::Fast(o) => {
+                self.mem.fast[o as usize] = val;
+                if let Some(s) = self.mem.shadow_target(o) { self.mem.slow[s as usize] = val; }
+            }
+            Target::Slow(o) => self.mem.slow[o as usize] = val,
+            Target::Io(a) => {
+                if let Some(l) = &mut self.io_log { l.push((a, Some(val), 0)); }
+                self.io_write(a, val);
+            }
+            Target::Slot(n, a) => { self.slot_access(n, a, Some(val)); }
+            Target::Rom(_) | Target::None => {}
+        }
     }
 
     /// One bus cycle to a card's /IOSEL or /IOSTROBE space.
@@ -134,6 +171,11 @@ impl System {
         self.iwm.reset();
         self.mem.c8_owner = None;
         for card in self.slots.iter_mut().flatten() { card.reset(); }
+    }
+
+    /// Mega II 1 MHz cycles since power-on (65 per line, the last one stretched).
+    pub fn mega2_cycles(&self) -> u64 {
+        (self.line_start / TICKS_LINE) * 65 + ((self.ticks - self.line_start) / TICKS_SLOW).min(64)
     }
 
     fn fast_mode(&self) -> bool {
@@ -310,6 +352,7 @@ impl System {
             0xC034 => (self.rtc_ctl & 0x60) | v.border,
             0xC035 => m.shadow,
             0xC036 => self.cyareg,
+            0xC037 => self.dma_bank,
             0xC038..=0xC03B => { self.sync_scc(); self.scc.read(a) }
             0xC03C => self.sound.ctl,
             0xC03D => self.sound.read_data(),
@@ -383,6 +426,7 @@ impl System {
             }
             0xC035 => m.shadow = val,
             0xC036 => { self.cyareg = val; m.shadow_all = val & 0x10 != 0; }
+            0xC037 => self.dma_bank = val,
             0xC038..=0xC03B => { self.sync_scc(); self.scc.write(a, val) }
             0xC03C => self.sound.ctl = val,
             0xC03D => self.sound.write_data(val),
@@ -452,6 +496,10 @@ impl Bus for System {
 
     fn idle(&mut self, _addr: u32) {
         self.charge(false);
+    }
+
+    fn boundary(&mut self) {
+        self.service_dma();
     }
 
     fn irq(&self) -> bool {

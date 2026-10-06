@@ -10,6 +10,8 @@
 //! | 3 PAGE    | page | 2K mailbox page at $C800-$CFFE |
 //! | 4 CAUSE   | cause bits | write-1-to-clear (reg 5 reserved, reads 0) |
 //! | 6 SEQ     | low byte of the last response's seq | — |
+//! | 7 CHALLENGE | per-boot nonce for the CAPS grant | — |
+//! | 8 CAPS    | granted capabilities (b0 DMA) | grant: CHALLENGE^$FF, then the bits; any other first byte (e.g. 0) revokes all |
 //! | 9 KILL    | — | $A5: drop everything, release /IRQ, refuse all work until /RST |
 //! | F ID      | 'P', then version, alternating | — |
 //!
@@ -31,6 +33,8 @@ pub mod backend;
 use backend::{Backend, Echo, Event, Request};
 
 pub const VERSION: u8 = 1;
+/// CAPS bits.
+pub const CAP_DMA: u8 = 0x01;
 /// The only value KILL acts on, so a stray write can't fire it.
 pub const KILL_KEY: u8 = 0xA5;
 pub const MAILBOX: usize = 16 * 1024;
@@ -43,6 +47,8 @@ pub mod reg {
     pub const PAGE: u8 = 3;
     pub const CAUSE: u8 = 4;
     pub const SEQ: u8 = 6;
+    pub const CHALLENGE: u8 = 7;
+    pub const CAPS: u8 = 8;
     pub const KILL: u8 = 9;
     pub const ID: u8 = 0xF;
 }
@@ -159,6 +165,17 @@ pub enum AuditEntry {
     Proposed { seq: u16, action: Action },
     Verdict { seq: u16, verdict: Verdict, value: u8 },
     Killed,
+    /// DMA performed (16-bit address: the card can't see the bank).
+    Dma { addr: u16, len: u16 },
+    DmaRefused { addr: u16, len: u16, why: DmaRefusal },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DmaRefusal {
+    /// The physical switch is off.
+    Switch,
+    /// No session grant in CAPS.
+    Grant,
 }
 
 /// The card's audit ring as the host sees it. The card appends; holders of
@@ -208,6 +225,13 @@ pub struct Pythia {
     outstanding: Vec<u16>,
     /// KILL latched: only /RST clears it.
     killed: bool,
+    /// The physical switch in series with the /DMA and RDY drivers.
+    dma_switch: bool,
+    caps: u8,
+    caps_armed: bool,
+    challenge: u8,
+    rng: u32,
+    dma_queue: VecDeque<crate::slot::DmaRequest>,
     mailbox: Vec<u8>,
     control: u8,
     cause: u8,
@@ -267,6 +291,15 @@ impl Pythia {
             audit: AuditLog::default(),
             outstanding: Vec::new(),
             killed: false,
+            dma_switch: false,
+            caps: 0,
+            caps_armed: false,
+            challenge: 0,
+            rng: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0x1234_5678, |d| d.subsec_nanos())
+                | 1,
+            dma_queue: VecDeque::new(),
             mailbox: vec![0; MAILBOX],
             control: 0,
             cause: 0,
@@ -275,6 +308,54 @@ impl Pythia {
             seq: 0,
             id_phase: false,
             link: true,
+        }
+    }
+
+    /// The physical DMA switch (off unless set).
+    pub fn with_dma_switch(mut self, on: bool) -> Self {
+        self.dma_switch = on;
+        self
+    }
+
+    fn new_challenge(&mut self) {
+        // xorshift32: unpredictable enough that a constant written by stray
+        // software doesn't grant; secrecy isn't the point (the IIgs reads it).
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 17;
+        self.rng ^= self.rng << 5;
+        self.challenge = self.rng as u8;
+    }
+
+    fn write_caps(&mut self, v: u8) {
+        if self.caps_armed {
+            self.caps_armed = false;
+            self.caps = v & CAP_DMA;
+        } else if v == self.challenge ^ 0xFF {
+            self.caps_armed = true;
+        } else {
+            self.caps = 0;
+            self.dma_queue.clear();
+        }
+    }
+
+    /// Firmware side of a DMA request: refuse and audit unless both keys
+    /// are present. (The switch is sensed here and, independently, gates
+    /// the bus drivers in `dma()`.)
+    fn request_dma(&mut self, addr: u16, data: Vec<u8>) {
+        let len = data.len() as u16;
+        let why = if !self.dma_switch {
+            Some(DmaRefusal::Switch)
+        } else if self.caps & CAP_DMA == 0 {
+            Some(DmaRefusal::Grant)
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            return self.audit.push(AuditEntry::DmaRefused { addr, len, why });
+        }
+        self.audit.push(AuditEntry::Dma { addr, len });
+        for (i, d) in data.into_iter().enumerate() {
+            self.dma_queue.push_back(crate::slot::DmaRequest { addr: addr.wrapping_add(i as u16), data: d });
         }
     }
 
@@ -291,6 +372,7 @@ impl Pythia {
         if self.cause & cause::ERROR != 0 { s |= status::ERROR; }
         if self.link { s |= status::LINK; }
         if self.busy { s |= status::BUSY; }
+        if self.dma_switch && self.caps & CAP_DMA != 0 { s |= status::DMA_LIVE; }
         if self.killed { s |= status::KILLED; }
         s
     }
@@ -306,6 +388,8 @@ impl Pythia {
         self.busy = false;
         self.outbox.clear();
         self.outstanding.clear();
+        self.caps = 0;
+        self.dma_queue.clear();
         self.backend.submit(Request::Cancel);
         self.audit.push(AuditEntry::Killed);
     }
@@ -355,6 +439,8 @@ impl Pythia {
                     Verdict::Executed => 0, Verdict::Denied => 1, Verdict::Declined => 2, Verdict::Other(x) => *x,
                 }),
                 AuditEntry::Killed => (3, 0, 0),
+                AuditEntry::Dma { addr, .. } => (4, *addr, 0),
+                AuditEntry::DmaRefused { addr, why, .. } => (5, *addr, *why as u8),
             };
             [kind, seq as u8, (seq >> 8) as u8, detail]
         }).collect()
@@ -375,6 +461,7 @@ impl Pythia {
                 }
                 Event::Propose(a) => Frame { op: op::PROPOSE, flags: 0, payload: a.encode(), action: Some(a) },
                 Event::Error(_) => Frame { op: op::ERROR, flags: 0, payload: vec![error::BACKEND], action: None },
+                Event::Dma { addr, data } => { self.request_dma(addr, data); continue }
             };
             self.outbox.push_back(f);
         }
@@ -435,6 +522,9 @@ impl SlotCard for Pythia {
             (reg::CAUSE, Some(v)) => { self.cause &= !v; 0 }
             (reg::SEQ, None) => self.seq as u8,
             (reg::KILL, Some(KILL_KEY)) => { self.kill(); 0 }
+            (reg::CHALLENGE, None) => self.challenge,
+            (reg::CAPS, None) => self.caps,
+            (reg::CAPS, Some(v)) => { if !self.killed { self.write_caps(v) } 0 }
             (reg::ID, None) => {
                 self.id_phase = !self.id_phase;
                 if self.id_phase { b'P' } else { VERSION }
@@ -462,8 +552,18 @@ impl SlotCard for Pythia {
         !self.killed && self.control & control::IRQ_ENABLE != 0 && self.cause != 0
     }
 
+    fn dma(&mut self) -> Option<crate::slot::DmaRequest> {
+        // The switch is in series with the drivers: nothing gets past it.
+        if !self.dma_switch || self.killed || self.caps & CAP_DMA == 0 { return None; }
+        self.dma_queue.pop_front()
+    }
+
     fn reset(&mut self) {
         self.killed = false;
+        self.caps = 0;
+        self.caps_armed = false;
+        self.dma_queue.clear();
+        self.new_challenge();
         self.soft_reset();
     }
 }

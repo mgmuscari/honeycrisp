@@ -27,6 +27,11 @@ pub trait SlotCard {
     fn irq(&self) -> bool {
         false
     }
+    /// /DMA: one bus cycle the card wants as master, taken between CPU
+    /// instructions. Write-only for now.
+    fn dma(&mut self) -> Option<DmaRequest> {
+        None
+    }
     /// Called as emulated time advances (once per scanline).
     fn tick(&mut self, _now: u64) {}
     /// /RST.
@@ -34,6 +39,14 @@ pub trait SlotCard {
 }
 
 pub type Card = Box<dyn SlotCard + Send>;
+
+/// One DMA write cycle. The card drives A0-A15 and D0-D7; the bank is
+/// System's DMA bank register.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DmaRequest {
+    pub addr: u16,
+    pub data: u8,
+}
 
 #[cfg(test)]
 mod tests {

@@ -23,6 +23,9 @@ pub enum Event {
     /// An agent action for the driver to vet and perform.
     Propose(crate::slot::pythia::Action),
     Error(Vec<u8>),
+    /// Write `data` at `addr` (bank from the IIgs DMA bank register) by bus
+    /// mastering. Only happens with the physical switch on and a session grant.
+    Dma { addr: u16, data: Vec<u8> },
 }
 
 pub trait Backend: Send {
