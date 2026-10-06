@@ -14,8 +14,20 @@
 //!
 //! /IRQ = CONTROL.b7 and any CAUSE bit. STATUS.b7 shows a pending event
 //! whether or not IRQs are enabled, so a polled driver works too.
+//!
+//! Mailbox: 16K, eight 2K pages. One frame format both ways, at offset 0 of
+//! its page: `{seq u16, op u8, flags u8, len u16, crc16}` (little-endian)
+//! then `len` payload bytes; crc is CRC-16/CCITT (poly $1021, init $FFFF)
+//! over the payload. Requests go in page 0, announced by writing their op
+//! to DOORBELL. Card frames appear in page 1, one at a time: the next is
+//! posted only once the driver has cleared the CAUSE bit of the last.
+
+use std::collections::VecDeque;
 
 use crate::slot::SlotCard;
+
+pub mod backend;
+use backend::{Backend, Echo, Event, Request};
 
 pub const VERSION: u8 = 1;
 pub const MAILBOX: usize = 16 * 1024;
@@ -56,8 +68,94 @@ pub mod cause {
     pub const LINK: u8 = 0x08;
 }
 
+/// Mailbox ops. IIgs -> card below $80, card -> IIgs from $80.
+pub mod op {
+    pub const PROMPT: u8 = 0x01;
+    pub const GENERATE: u8 = 0x02;
+    pub const CANCEL: u8 = 0x03;
+    pub const RESULT: u8 = 0x04;
+    pub const AUDIT_READ: u8 = 0x05;
+    pub const TOKENS: u8 = 0x81;
+    pub const PROPOSE: u8 = 0x82;
+    pub const ERROR: u8 = 0x83;
+    pub const AUDIT: u8 = 0x84;
+}
+
+/// Frame flags.
+pub const LAST: u8 = 0x80;
+pub const HEADER: usize = 8;
+/// Largest payload in one 2K page.
+pub const MAX_PAYLOAD: usize = PAGE - 1 - HEADER;
+
+/// ERROR frame payload codes.
+pub mod error {
+    pub const CRC: u8 = 1;
+    pub const OP_MISMATCH: u8 = 2;
+    pub const UNKNOWN_OP: u8 = 3;
+    pub const TOO_LONG: u8 = 4;
+    pub const BACKEND: u8 = 5;
+}
+
+/// The closed action vocabulary of agent mode. There is no "run code".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Action {
+    ReadMem { addr: u32, len: u16 },
+    WriteMem { addr: u32, data: Vec<u8> },
+    /// Touch a soft switch: read it (`None`) or write `Some(value)`.
+    SoftSwitch { addr: u16, write: Option<u8> },
+    KeyInject(u8),
+    /// `call` is the toolbox call number (function << 8 | tool set).
+    ToolboxCall { call: u16, params: Vec<u8> },
+    ScreenCapture,
+}
+
+impl Action {
+    /// PROPOSE payload: kind byte, then the fields little-endian.
+    /// 1 READ_MEM addr24 len16 · 2 WRITE_MEM addr24 len16 data ·
+    /// 3 SOFT_SWITCH addr16 rw(0 read, 1 write) value · 4 KEY_INJECT key ·
+    /// 5 TOOLBOX_CALL call16 params · 6 SCREEN_CAPTURE
+    pub fn encode(&self) -> Vec<u8> {
+        let a24 = |a: u32| [a as u8, (a >> 8) as u8, (a >> 16) as u8];
+        match self {
+            Action::ReadMem { addr, len } => [&[1][..], &a24(*addr), &len.to_le_bytes()].concat(),
+            Action::WriteMem { addr, data } => {
+                [&[2][..], &a24(*addr), &(data.len() as u16).to_le_bytes(), data].concat()
+            }
+            Action::SoftSwitch { addr, write } => {
+                let [lo, hi] = addr.to_le_bytes();
+                vec![3, lo, hi, write.is_some() as u8, write.unwrap_or(0)]
+            }
+            Action::KeyInject(k) => vec![4, *k],
+            Action::ToolboxCall { call, params } => [&[5][..], &call.to_le_bytes(), params].concat(),
+            Action::ScreenCapture => vec![6],
+        }
+    }
+}
+
+/// CRC-16/CCITT-FALSE.
+pub fn crc16(data: &[u8]) -> u16 {
+    let mut crc = 0xFFFFu16;
+    for &b in data {
+        crc ^= (b as u16) << 8;
+        for _ in 0..8 {
+            crc = if crc & 0x8000 != 0 { crc << 1 ^ 0x1021 } else { crc << 1 };
+        }
+    }
+    crc
+}
+
+/// A frame waiting to go into page 1.
+struct Frame {
+    op: u8,
+    flags: u8,
+    payload: Vec<u8>,
+}
+
 pub struct Pythia {
     rom: Vec<u8>,
+    backend: Box<dyn Backend>,
+    outbox: VecDeque<Frame>,
+    busy: bool,
     mailbox: Vec<u8>,
     control: u8,
     cause: u8,
@@ -102,10 +200,18 @@ poll:
 }
 
 impl Pythia {
+    /// A card in `slot` with the deterministic Echo backend.
     pub fn new(slot: u8) -> Self {
+        Self::with_backend(slot, Box::new(Echo::new()))
+    }
+
+    pub fn with_backend(slot: u8, backend: Box<dyn Backend>) -> Self {
         assert!((1..=7).contains(&slot), "slot 1-7");
         Pythia {
             rom: slot_rom(slot),
+            backend,
+            outbox: VecDeque::new(),
+            busy: false,
             mailbox: vec![0; MAILBOX],
             control: 0,
             cause: 0,
@@ -124,10 +230,67 @@ impl Pythia {
         if self.cause & cause::PROPOSAL != 0 { s |= status::PROPOSAL; }
         if self.cause & cause::ERROR != 0 { s |= status::ERROR; }
         if self.link { s |= status::LINK; }
+        if self.busy { s |= status::BUSY; }
         s
     }
 
+    fn error(&mut self, code: u8) {
+        self.outbox.push_back(Frame { op: op::ERROR, flags: 0, payload: vec![code] });
+    }
+
+    /// DOORBELL: decode the request frame in page 0 and act on it.
+    fn doorbell(&mut self, rang: u8) {
+        let h = &self.mailbox[..HEADER];
+        let (frame_op, len) = (h[2], u16::from_le_bytes([h[4], h[5]]) as usize);
+        let crc = u16::from_le_bytes([h[6], h[7]]);
+        if frame_op != rang { return self.error(error::OP_MISMATCH); }
+        if len > MAX_PAYLOAD { return self.error(error::TOO_LONG); }
+        let payload = self.mailbox[HEADER..HEADER + len].to_vec();
+        if crc16(&payload) != crc { return self.error(error::CRC); }
+        match rang {
+            op::PROMPT => self.backend.submit(Request::Prompt(payload)),
+            op::GENERATE => { self.busy = true; self.backend.submit(Request::Generate) }
+            op::CANCEL => { self.busy = false; self.backend.submit(Request::Cancel) }
+            _ => self.error(error::UNKNOWN_OP),
+        }
+    }
+
+    /// Move backend events into the outbox, and the next frame into page 1
+    /// once the driver has taken the last one.
+    fn pump(&mut self) {
+        while let Some(ev) = self.backend.poll() {
+            let f = match ev {
+                Event::Tokens { text, last } => {
+                    if last { self.busy = false; }
+                    Frame { op: op::TOKENS, flags: if last { LAST } else { 0 }, payload: text }
+                }
+                Event::Propose(a) => Frame { op: op::PROPOSE, flags: 0, payload: a.encode() },
+                Event::Error(_) => Frame { op: op::ERROR, flags: 0, payload: vec![error::BACKEND] },
+            };
+            self.outbox.push_back(f);
+        }
+        let page1_busy = self.cause & (cause::RESPONSE | cause::PROPOSAL | cause::ERROR) != 0;
+        if page1_busy { return; }
+        let Some(mut f) = self.outbox.pop_front() else { return };
+        f.payload.truncate(MAX_PAYLOAD);
+        self.seq = self.seq.wrapping_add(1);
+        let p = &mut self.mailbox[PAGE..2 * PAGE];
+        p[0..2].copy_from_slice(&self.seq.to_le_bytes());
+        p[2] = f.op;
+        p[3] = f.flags;
+        p[4..6].copy_from_slice(&(f.payload.len() as u16).to_le_bytes());
+        p[6..8].copy_from_slice(&crc16(&f.payload).to_le_bytes());
+        p[HEADER..HEADER + f.payload.len()].copy_from_slice(&f.payload);
+        self.cause |= match f.op {
+            op::PROPOSE => cause::PROPOSAL,
+            op::ERROR => cause::ERROR,
+            _ => cause::RESPONSE,
+        };
+    }
+
     fn soft_reset(&mut self) {
+        self.outbox.clear();
+        self.busy = false;
         self.control = 0;
         self.page = 0;
         self.doorbell = 0;
@@ -151,7 +314,7 @@ impl SlotCard for Pythia {
                 0
             }
             (reg::DOORBELL, None) => self.doorbell,
-            (reg::DOORBELL, Some(v)) => { self.doorbell = v; 0 }
+            (reg::DOORBELL, Some(v)) => { self.doorbell = v; self.doorbell(v); 0 }
             (reg::PAGE, None) => self.page,
             (reg::PAGE, Some(v)) => { self.page = v & 7; 0 }
             (reg::CAUSE, None) => self.cause,
@@ -174,6 +337,10 @@ impl SlotCard for Pythia {
         let i = self.page as usize * PAGE + off as usize;
         if let Some(v) = write { self.mailbox[i] = v; }
         self.mailbox[i]
+    }
+
+    fn tick(&mut self, _now: u64) {
+        self.pump();
     }
 
     fn irq(&self) -> bool {
@@ -242,5 +409,64 @@ mod tests {
         assert_eq!(s.read(0x00_C800), 0x00);
         s.write(0x00_C0C3, 2);
         assert_eq!(s.read(0x00_C800), 0xAB);
+    }
+
+    /// Write a request frame into page 0 from Rust and ring the doorbell.
+    fn request(s: &mut System, op: u8, payload: &[u8], crc: u16) {
+        s.read(0x00_C400);
+        s.write(0x00_C0C3, 0);
+        let mut f = vec![1, 0, op, 0, payload.len() as u8, (payload.len() >> 8) as u8];
+        f.extend(crc.to_le_bytes());
+        f.extend(payload);
+        for (i, b) in f.iter().enumerate() { s.write(0x00_C800 + i as u32, *b); }
+        s.write(0x00_C0C2, op);
+    }
+
+    fn page1(s: &mut System) -> Vec<u8> {
+        s.write(0x00_C0C3, 1);
+        (0..HEADER as u32 + 4).map(|i| s.read(0x00_C800 + i)).collect()
+    }
+
+    #[test]
+    fn crc16_is_ccitt_false() {
+        assert_eq!(crc16(b"123456789"), 0x29B1);
+        assert_eq!(crc16(b""), 0xFFFF);
+    }
+
+    #[test]
+    fn bad_crc_and_op_mismatch_post_error_frames() {
+        let mut s = sys();
+        s.write(0x00_C0C4, 0xFF);
+        request(&mut s, op::PROMPT, b"HI", crc16(b"HI") ^ 1);
+        s.slots[4].as_mut().unwrap().tick(0);
+        assert_eq!(s.read(0x00_C0C4), cause::ERROR);
+        assert_eq!(s.read(0x00_C0C0) & status::ERROR, status::ERROR);
+        let f = page1(&mut s);
+        assert_eq!((f[2], f[4], f[HEADER]), (op::ERROR, 1, error::CRC));
+        s.write(0x00_C0C4, cause::ERROR);
+        request(&mut s, op::PROMPT, b"HI", crc16(b"HI"));
+        s.write(0x00_C0C2, op::GENERATE);
+        s.slots[4].as_mut().unwrap().tick(0);
+        let f = page1(&mut s);
+        assert_eq!((f[0], f[2], f[HEADER]), (2, op::ERROR, error::OP_MISMATCH), "second frame, seq 2");
+    }
+
+    #[test]
+    fn generate_streams_tokens_into_page1_one_frame_per_ack() {
+        let mut s = sys();
+        s.write(0x00_C0C4, 0xFF);
+        request(&mut s, op::PROMPT, b"A B", crc16(b"A B"));
+        request(&mut s, op::GENERATE, b"", 0xFFFF);
+        assert_eq!(s.read(0x00_C0C0) & status::BUSY, status::BUSY);
+        s.slots[4].as_mut().unwrap().tick(0);
+        let f = page1(&mut s);
+        assert_eq!((f[2], f[3], f[4], f[HEADER], f[HEADER + 1]), (op::TOKENS, 0, 2, b'A', b' '));
+        s.slots[4].as_mut().unwrap().tick(0);
+        assert_eq!(page1(&mut s)[HEADER], b'A', "next frame waits for the ack");
+        s.write(0x00_C0C4, cause::RESPONSE);
+        s.slots[4].as_mut().unwrap().tick(0);
+        let f = page1(&mut s);
+        assert_eq!((f[3], f[HEADER], s.read(0x00_C0C6)), (LAST, b'B', 2));
+        assert_eq!(s.read(0x00_C0C0) & status::BUSY, 0);
     }
 }
