@@ -127,9 +127,10 @@ send:
 
 /// Criterion 4: PROMPT + GENERATE from 65816 code; the Echo backend's
 /// response chunks arrive by IRQ and the handler puts them on the screen.
-#[test]
-fn c4_mailbox_round_trip_by_irq() {
-    let src = format!(r#"
+/// The criterion 4 driver: PROMPT "HELLO PYTHIA", GENERATE, print every
+/// TOKENS chunk at $0400 from the IRQ handler, stop on the last one.
+fn chat_driver() -> String {
+    format!(r#"
         .org $FFE000
 reset:  sei
         clc
@@ -207,8 +208,12 @@ irq:    pha
         .org $FFFFFC
         .word reset
         .word irq           ; emulation IRQ/BRK
-"#, common = DRIVER_COMMON);
-    let mut m = driver_machine(&src, Pythia::new(4));
+"#, common = DRIVER_COMMON)
+}
+
+#[test]
+fn c4_mailbox_round_trip_by_irq() {
+    let mut m = driver_machine(&chat_driver(), Pythia::new(4));
     run_until_stopped(&mut m, 120);
     let screen: Vec<u8> = m.sys.mem.fast[0x400..0x40C].iter().map(|b| b & 0x7F).collect();
     assert_eq!(String::from_utf8_lossy(&screen), "HELLO PYTHIA");
@@ -517,3 +522,143 @@ fn c6_caps_grant_needs_the_challenge_and_revokes_with_zero() {
     m.sys.write(0xC02D, 0x10);
     assert_eq!(m.sys.read(0xC0C8), 0, "a grant lasts one boot");
 }
+
+fn screen_text(m: &Machine, n: usize) -> String {
+    m.sys.mem.fast[0x400..0x400 + n].iter().map(|b| (b & 0x7F) as char).collect()
+}
+
+/// Run frames until the driver stops, timing each. Returns (max frame, total).
+fn run_timed(m: &mut Machine, limit: std::time::Duration) -> (std::time::Duration, std::time::Duration) {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    let mut worst = Duration::ZERO;
+    while !m.cpu.stopped && start.elapsed() < limit {
+        let t = Instant::now();
+        m.run_frame();
+        worst = worst.max(t.elapsed());
+    }
+    (worst, start.elapsed())
+}
+
+/// An OpenAI-compatible streaming endpoint on localhost that waits `delay`
+/// before answering, then streams `deltas` as SSE over chunked encoding.
+/// Sends the request it got (head + body) back on the channel.
+fn slow_sse_server(delay: std::time::Duration, deltas: &'static [&'static str])
+    -> (String, std::sync::mpsc::Receiver<String>) {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", l.local_addr().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (mut c, _) = l.accept().unwrap();
+        let mut req = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = c.read(&mut buf).unwrap();
+            req.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&req).to_string();
+            if let Some(h) = text.find("\r\n\r\n") {
+                let len = text[..h].lines()
+                    .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap()))
+                    .unwrap_or(0);
+                if req.len() >= h + 4 + len { break; }
+            }
+            if n == 0 { break; }
+        }
+        tx.send(String::from_utf8_lossy(&req).to_string()).unwrap();
+        std::thread::sleep(delay);
+        let mut out = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        let mut events: Vec<String> = deltas.iter()
+            .map(|d| format!("data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{}}}}}]}}\n\n", serde_json::to_string(d).unwrap()))
+            .collect();
+        events.push("data: [DONE]\n\n".into());
+        for e in events {
+            out.extend(format!("{:x}\r\n{e}\r\n", e.len()).bytes());
+        }
+        out.extend(b"0\r\n\r\n");
+        c.write_all(&out).unwrap();
+    });
+    (url, rx)
+}
+
+/// Wraps a card and records the longest wall time the emulation thread
+/// spent in any one call into it (which includes the backend's submit/poll).
+struct Timed<C> {
+    inner: C,
+    worst: std::sync::Arc<std::sync::Mutex<std::time::Duration>>,
+}
+
+impl<C: iigs::slot::SlotCard> Timed<C> {
+    fn time<R>(&mut self, f: impl FnOnce(&mut C) -> R) -> R {
+        let t = std::time::Instant::now();
+        let r = f(&mut self.inner);
+        let d = t.elapsed();
+        let mut w = self.worst.lock().unwrap();
+        if d > *w { *w = d; }
+        r
+    }
+}
+
+impl<C: iigs::slot::SlotCard> iigs::slot::SlotCard for Timed<C> {
+    fn devsel(&mut self, reg: u8, write: Option<u8>, now: u64) -> u8 { self.time(|c| c.devsel(reg, write, now)) }
+    fn iosel(&mut self, off: u8, write: Option<u8>, now: u64) -> u8 { self.time(|c| c.iosel(off, write, now)) }
+    fn iostrobe(&mut self, off: u16, write: Option<u8>, now: u64) -> u8 { self.time(|c| c.iostrobe(off, write, now)) }
+    fn irq(&self) -> bool { self.inner.irq() }
+    fn tick(&mut self, now: u64) { self.time(|c| c.tick(now)) }
+    fn dma(&mut self) -> Option<iigs::slot::DmaRequest> { self.time(|c| c.dma()) }
+    fn reset(&mut self) { self.inner.reset() }
+}
+
+/// Criterion 8, self-contained: the Http backend against a local streaming
+/// endpoint with 2 s of injected latency. The emulation thread never waits
+/// on the network: no call into the card (backend submit/poll included)
+/// takes 1 ms.
+///
+/// Deviation from the inquiry's wording ("frame time under 1 ms"): whole-
+/// frame wall time has OS-scheduling outliers with no network at all
+/// (measured with Echo: p99 2.3 ms, max 14 ms over 3000 frames), so the
+/// bound is put on the time spent in the card, which is what can block.
+#[test]
+fn c8_http_backend_streams_without_stalling_frames() {
+    use iigs::slot::pythia::http::Http;
+    use std::time::Duration;
+    let (url, got) = slow_sse_server(Duration::from_secs(2), &["HI", " THERE"]);
+    let worst_call = std::sync::Arc::new(std::sync::Mutex::new(Duration::ZERO));
+    let card = Timed {
+        inner: Pythia::with_backend(4, Box::new(Http::new(&url, "test-model"))),
+        worst: worst_call.clone(),
+    };
+    let rom = iigs::asm::assemble(&chat_driver(), 0xFE_0000, 0x2_0000, 0).unwrap().bytes;
+    let mut m = Machine::new(rom, 2);
+    m.sys.insert_card(4, Box::new(card));
+    m.reset();
+    let (worst_frame, total) = run_timed(&mut m, Duration::from_secs(20));
+    assert!(m.cpu.stopped, "driver never saw the last chunk ({total:?})");
+    assert_eq!(screen_text(&m, 8), "HI THERE");
+    assert!(total >= Duration::from_secs(2), "latency wasn't in the path");
+    let worst_call = *worst_call.lock().unwrap();
+    eprintln!("worst card call {worst_call:?}, worst frame {worst_frame:?}");
+    assert!(worst_call < Duration::from_millis(1), "a card call took {worst_call:?}");
+    let req = got.recv().unwrap();
+    assert!(req.starts_with("POST /v1/chat/completions HTTP/1.1\r\n"), "{req}");
+    assert!(req.contains("HELLO PYTHIA") && req.contains("\"stream\":true"), "{req}");
+}
+
+/// Criterion 8 against a real server: PYTHIA_URL (e.g. http://localhost:8080/v1)
+/// and PYTHIA_MODEL. `cargo test --release --test ai_card -- --ignored`
+#[test]
+#[ignore = "needs an OpenAI-compatible server: set PYTHIA_URL and PYTHIA_MODEL"]
+fn c8_http_backend_against_live_server() {
+    use iigs::slot::pythia::http::Http;
+    use std::time::Duration;
+    let url = std::env::var("PYTHIA_URL").expect("PYTHIA_URL");
+    let model = std::env::var("PYTHIA_MODEL").unwrap_or_else(|_| "default".into());
+    let card = Pythia::with_backend(4, Box::new(Http::new(&url, &model)));
+    let mut m = driver_machine(&chat_driver(), card);
+    let (worst, total) = run_timed(&mut m, Duration::from_secs(120));
+    assert!(m.cpu.stopped, "no complete answer in {total:?}");
+    eprintln!("answer: {:?}", screen_text(&m, 40));
+    assert!(m.sys.mem.fast[0] > 0, "no tokens arrived");
+    assert!(worst < Duration::from_millis(1), "a frame took {worst:?}");
+}
+

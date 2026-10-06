@@ -30,6 +30,7 @@ use std::collections::VecDeque;
 use crate::slot::SlotCard;
 
 pub mod backend;
+pub mod http;
 use backend::{Backend, Echo, Event, Request};
 
 pub const VERSION: u8 = 1;
