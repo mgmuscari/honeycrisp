@@ -213,10 +213,15 @@ fn want_fresh(sh: &Shared, cancel: &AtomicBool) {
 fn request_body(model: &str, max_tokens: u32, system: Option<&str>, user: &str, frame: Option<&Frame>, schema: Option<&serde_json::Value>) -> String {
     let content = match frame {
         None => serde_json::json!(user),
-        Some((px, w, h)) => serde_json::json!([
-            { "type": "text", "text": user },
-            { "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{}", base64(&png(px, *w, *h))) } },
-        ]),
+        Some((px, w, h)) => {
+            let img = frame_png(px, *w, *h);
+            // PYTHIA_FRAME_DUMP=path: save exactly what the model is shown.
+            if let Ok(path) = std::env::var("PYTHIA_FRAME_DUMP") { let _ = std::fs::write(path, &img); }
+            serde_json::json!([
+                { "type": "text", "text": user },
+                { "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{}", base64(&img)) } },
+            ])
+        }
     };
     let mut messages = vec![];
     if let Some(sys) = system { messages.push(serde_json::json!({ "role": "system", "content": sys })); }
@@ -323,7 +328,8 @@ CTRL-C stops a running program; TEXT returns to the text screen.";
 const AGENT_SYSTEM: &str = "You operate an Apple IIgs through its keyboard and can see its screen. \
 A command typed at a prompt runs only when you press RETURN. \
 When given \"Program in memory\", that is the BASIC program as LIST would show it: \
-trust it over what you remember typing. \
+trust it over what you remember typing. When given \"Text screen\", that is read from memory and exact: \
+trust it over your reading of the image for any text; use the image for graphics. \
 Reply with one JSON object: first a short \"thought\" about what you see and \
 what to do next, then the action: \
 {\"thought\":\"...\",\"action\":\"key\",\"key\":\"<one character, or RETURN, ESC, SPACE, CTRL-C>\"} to press a key \
@@ -682,6 +688,12 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiv
     Ok(())
 }
 
+/// The frame as the display shows it: each scanline twice (4:3 aspect).
+fn frame_png(px: &[u32], w: usize, h: usize) -> Vec<u8> {
+    let doubled: Vec<u32> = px.chunks(w).flat_map(|row| row.iter().chain(row.iter()).copied().collect::<Vec<_>>()).collect();
+    png(&doubled, w, 2 * h)
+}
+
 fn png(px: &[u32], w: usize, h: usize) -> Vec<u8> {
     let mut out = Vec::new();
     let mut enc = png::Encoder::new(&mut out, w as u32, h as u32);
@@ -796,6 +808,23 @@ impl<R: BufRead> Read for Chunked<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_model_sees_the_frame_at_display_aspect_with_scanlines_doubled() {
+        // One framebuffer row per scanline; sent as-is the picture is half
+        // height (a square drawn in hi-res arrives as a flat rectangle).
+        let (w, h) = (4, 2);
+        let px = vec![0xFF0000, 0, 0, 0, 0, 0, 0, 0x0000FF];
+        let img = frame_png(&px, w, h);
+        let dims = (u32::from_be_bytes(img[16..20].try_into().unwrap()), u32::from_be_bytes(img[20..24].try_into().unwrap()));
+        assert_eq!(dims, (4, 4));
+        let mut r = png::Decoder::new(std::io::Cursor::new(img)).read_info().unwrap();
+        let mut buf = vec![0; r.output_buffer_size().unwrap()];
+        r.next_frame(&mut buf).unwrap();
+        assert_eq!(&buf[0..3], &[0xFF, 0, 0]);
+        assert_eq!(&buf[12..15], &[0xFF, 0, 0], "row 0 doubled");
+        assert_eq!(&buf[45..48], &[0, 0, 0xFF], "last row doubled");
+    }
 
     #[test]
     fn in_line_mode_every_typed_line_ends_with_return() {
