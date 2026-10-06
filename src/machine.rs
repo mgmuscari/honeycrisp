@@ -49,7 +49,10 @@ pub struct Machine {
     pub key_hold: u32,
     /// Host-driver state: Some = agent keys go to the ADB keyboard (disk
     /// software), paced by `pythia_host::feed_keyboard`; None = KSW queue.
-    pub agent_keys: Option<std::collections::VecDeque<u8>>,
+    /// Pending (proposal seq, key) pairs.
+    pub agent_keys: Option<std::collections::VecDeque<(u16, u8)>>,
+    /// The key on the latch now, its seq, and frames it has waited there.
+    pub agent_key_inflight: Option<(u16, u32)>,
     /// Frames until the keyboard feed may type again.
     pub agent_key_wait: u32,
 }
@@ -57,7 +60,7 @@ pub struct Machine {
 impl Machine {
     /// `ram_banks` counts all fast RAM banks (2 = the stock 128 KB board).
     pub fn new(rom: Vec<u8>, ram_banks: usize) -> Self {
-        let mut m = Machine { cpu: Cpu::new(), sys: System::new(rom, ram_banks), mouse_button: false, key_hold: 0, agent_keys: None, agent_key_wait: 0 };
+        let mut m = Machine { cpu: Cpu::new(), sys: System::new(rom, ram_banks), mouse_button: false, key_hold: 0, agent_keys: None, agent_key_inflight: None, agent_key_wait: 0 };
         m.reset();
         m
     }

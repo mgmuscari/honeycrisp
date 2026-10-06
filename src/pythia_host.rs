@@ -158,22 +158,39 @@ pub fn use_hardware_keyboard(m: &mut Machine) {
     m.agent_keys = Some(Default::default());
 }
 
-/// Hardware-keyboard mode: type the next agent key once the guest has
-/// taken the last one (strobe clear), two frames apart. Call once a frame.
-pub fn feed_keyboard(m: &mut Machine) {
-    let Some(q) = m.agent_keys.as_mut() else { return };
+/// Hardware-keyboard mode: type the next agent key, and answer its
+/// proposal only once the machine has taken it off the latch (strobe
+/// cleared): "executed" means read, not queued, so the agent can't run
+/// ahead of a busy machine. A key nobody takes within KEY_HOLD frames is
+/// withdrawn and fails as not-reading-input. Call once a frame.
+pub fn feed_keyboard(m: &mut Machine, slot: u8) {
+    if m.agent_keys.is_none() { return; }
     if m.agent_key_wait > 0 {
         m.agent_key_wait -= 1;
         if m.agent_key_wait == 0 { m.sys.adb.modifiers = 0; } // release Control
+    }
+    if let Some((seq, waited)) = m.agent_key_inflight {
+        let (verdict, value) = if m.sys.adb.kbd & 0x80 == 0 {
+            (0, 0)
+        } else if waited >= KEY_HOLD {
+            m.sys.adb.kbd &= 0x7F; // withdraw it: it must not land later
+            (3, NOT_READING_INPUT)
+        } else {
+            m.agent_key_inflight = Some((seq, waited + 1));
+            return;
+        };
+        m.agent_key_inflight = None;
+        request(m, slot, op::RESULT, &[seq as u8, (seq >> 8) as u8, verdict, value]);
         return;
     }
-    if m.sys.adb.kbd & 0x80 != 0 { return; }
-    let Some(c) = q.pop_front() else { return };
+    if m.agent_key_wait > 0 || m.sys.adb.kbd & 0x80 != 0 { return; }
+    let Some((seq, c)) = m.agent_keys.as_mut().and_then(|q| q.pop_front()) else { return };
     if (1..0x1B).contains(&c) && !matches!(c, 0x0D | 0x09 | 0x08 | 0x15) {
         m.sys.adb.modifiers |= crate::adb::modkey::CONTROL;
     }
     m.sys.adb.key_down(c);
     m.sys.adb.key_up();
+    m.agent_key_inflight = Some((seq, 0));
     m.agent_key_wait = 2;
 }
 
@@ -373,8 +390,9 @@ fn pump_selected(m: &mut Machine, slot: u8) -> Step {
                     (3, NOT_READING_INPUT, Step::Busy(*k))
                 }
                 [4, k, ..] if m.agent_keys.is_some() => {
-                    m.agent_keys.as_mut().unwrap().push_back(*k);
-                    (0, 0, Step::Typed(*k))
+                    // Answered by feed_keyboard once the machine takes it.
+                    m.agent_keys.as_mut().unwrap().push_back((seq, *k));
+                    return Step::Typed(*k);
                 }
                 [4, CTRL_C, ..] => {
                     // Break a running program: drop the type-ahead and put
@@ -707,7 +725,7 @@ mod tests {
         let mut typed = 0;
         for _ in 0..600 {
             m.run_frame();
-            feed_keyboard(&mut m);
+            feed_keyboard(&mut m, 4);
             for _ in 0..8 {
                 match pump(&mut m, 4) {
                     Step::Typed(_) => typed += 1,
@@ -736,6 +754,46 @@ mod tests {
         }
         assert_eq!(typed, keys.len());
         assert_eq!(m.sys.mem.slotromsel & 0x10, 0, "the guest's choice is restored");
+    }
+
+    #[test]
+    fn in_keyboard_mode_a_key_is_executed_only_once_the_machine_takes_it() {
+        // Answering at enqueue let the agent run ahead of a game busy on
+        // disk: keys piled up and landed later. Now a key nobody takes
+        // fails (not reading input) instead of being reported executed.
+        use crate::slot::pythia::backend::{Backend, Event, Request};
+        use crate::slot::pythia::{Action, Pythia};
+        use std::sync::{Arc, Mutex};
+        struct Recorder(std::collections::VecDeque<Event>, Arc<Mutex<Vec<Request>>>);
+        impl Backend for Recorder {
+            fn submit(&mut self, r: Request) { self.1.lock().unwrap().push(r); }
+            fn poll(&mut self) -> Option<Event> { self.0.pop_front() }
+        }
+        let Some(mut m) = rom01() else {
+            eprintln!("skipped: needs roms/rom01.bin");
+            return;
+        };
+        boot_rom01_to_applesoft(&mut m);
+        for &k in b"10 GOTO 10\rRUN\r" { // a program that never reads keys
+            while queue_full(&m) { m.run_frame(); }
+            enqueue_key(&mut m, k);
+        }
+        for _ in 0..60 { m.run_frame(); }
+        release_input(&mut m);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let out = [Event::Propose(Action::KeyInject(b'X'))].into();
+        m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Recorder(out, seen.clone())))));
+        grant_input(&mut m, 4);
+        use_hardware_keyboard(&mut m);
+        for _ in 0..(KEY_HOLD + 60) {
+            m.run_frame();
+            feed_keyboard(&mut m, 4);
+            pump(&mut m, 4);
+        }
+        let got: Vec<(u8, u8)> = seen.lock().unwrap().iter()
+            .filter_map(|r| match r { Request::Result { verdict, value, .. } => Some((*verdict, *value)), _ => None }).collect();
+        assert_eq!(got, vec![(3, NOT_READING_INPUT)], "never 'executed' while nothing reads");
+        assert_eq!(m.sys.adb.kbd & 0x80, 0, "the untaken key is withdrawn, not left to land later");
     }
 
     #[test]

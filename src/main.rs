@@ -482,7 +482,7 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
             window.set_cursor_visibility(!(inside && m.guest_pointer().is_some()));
         }
         typist.tick(m);
-        iigs::pythia_host::feed_keyboard(m);
+        if let Some(slot) = agent_slot { iigs::pythia_host::feed_keyboard(m, slot); }
         // Audio is the clock: run 0, 1 or 2 emulated frames this display
         // frame to keep the queue near two frames' worth of samples.
         let queued = audio.lock().unwrap().q.len();
