@@ -4,3 +4,4 @@
 //! schematic cannot express is marked `// NOT-FROM-SCHEMATIC:` where it appears.
 
 pub mod cpu;
+pub mod mem;
