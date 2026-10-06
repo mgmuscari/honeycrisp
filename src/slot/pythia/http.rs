@@ -541,6 +541,48 @@ fn screen_char(b: u8) -> char {
     if (0x20..0x7F).contains(&c) { c as char } else { ' ' }
 }
 
+/// Poll `next` (a frame hash) until it repeats `stable` times in a row or
+/// `max` polls pass; returns the polls used.
+fn settle_on(mut next: impl FnMut() -> Option<u64>, stable: usize, max: usize) -> usize {
+    let (mut last, mut same) = (None, 0);
+    for n in 1..=max {
+        let h = next();
+        if h.is_some() && h == last { same += 1 } else { same = 1 }
+        if same >= stable { return n; }
+        last = h;
+    }
+    max
+}
+
+/// After an action: let the machine finish typing and answering before
+/// the next look (screen still for ~1 s; at most 8 s).
+fn settle(sh: &Shared, cancel: &Arc<AtomicBool>) {
+    settle_on(|| {
+        std::thread::sleep(Duration::from_millis(250));
+        want_fresh(sh, cancel);
+        latest(sh).as_ref().map(frame_hash)
+    }, 4, 32);
+}
+
+fn frame_hash(f: &Frame) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    f.0.hash(&mut h);
+    h.finish()
+}
+
+/// Whether the screen moved since the last step's look: ground truth for
+/// "still loading?" and "did that command do anything?", which the model
+/// can't judge from one image.
+fn screen_change(prev: Option<u64>, now: &Frame) -> Option<String> {
+    let p = prev?;
+    Some(if p == frame_hash(now) {
+        "Screen: UNCHANGED since your last action (nothing new is shown).".into()
+    } else {
+        "Screen: changed since your last action.".into()
+    })
+}
+
 /// Fold aged-out history into the running summary: a plain call to the
 /// same model, no image, no schema.
 fn summarize(url: &str, job: &Job, old: &str) -> Result<String, String> {
@@ -565,6 +607,7 @@ const REWINDS: u32 = 3;
 fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiver<(u8, u8, Vec<u8>)>) -> Result<(), String> {
     use crate::agent_panel::Kind::*;
     let mut history = super::history::History::default();
+    let mut last_hash: Option<u64> = None;
     let mut rewinds = 0;
     // The error visible on the text screen this step, and how many `done`s
     // in a row were turned back over one.
@@ -598,12 +641,17 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiv
         }
         let user = format!("{past}Goal: {}\n{program}Actions so far:\n{}", job.prompt,
             if history.is_empty() { "(none)".into() } else { history.render() });
+        if !history.is_empty() { settle(sh, &job.cancel); } // the last action has played out
         want_fresh(sh, &job.cancel); // a fresh look, after the last action settled
+        let frame = latest(sh);
+        let change = frame.as_ref().and_then(|f| screen_change(last_hash, f)).map(|c| format!("{c}\n")).unwrap_or_default();
+        last_hash = frame.as_ref().map(frame_hash);
+        let user = format!("{user}\n{change}");
         let mut system = AGENT_SYSTEM.to_string();
         if job.line_mode { system.push_str(LINE_NOTES); }
         if job.listing { system.push_str(APPLESOFT_NOTES); }
         if job.dma { system.push_str(DMA_NOTES); }
-        let body = request_body(&job.model, job.max_tokens, Some(&system), &user, latest(sh).as_ref(), Some(&action_schema_for(job.dma, job.line_mode)));
+        let body = request_body(&job.model, job.max_tokens, Some(&system), &user, frame.as_ref(), Some(&action_schema_for(job.dma, job.line_mode)));
         let (mut content, mut reasoning) = (String::new(), String::new());
         stream(url, &body, &job.cancel, &mut |c, r| { content.push_str(c); reasoning.push_str(r); })?;
         if job.cancel.load(Ordering::Relaxed) { return Ok(()); }
@@ -839,6 +887,27 @@ impl<R: BufRead> Read for Chunked<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settling_waits_for_the_screen_to_hold_still() {
+        // Typing echoes, then the game thinks (disk), then answers: look
+        // only once the picture has held still for `stable` polls.
+        let seq = [1u64, 2, 3, 3, 4, 5, 5, 5, 5, 9];
+        let mut it = seq.iter().copied();
+        let polls = settle_on(|| it.next(), 3, 20);
+        assert_eq!(polls, 8, "stopped once 5 was seen 3 polls running");
+        let mut busy = (0u64..).map(Some);
+        assert_eq!(settle_on(|| busy.next().flatten(), 3, 20), 20, "an animation gives up at the cap");
+    }
+
+    #[test]
+    fn the_model_is_told_whether_the_screen_changed() {
+        let a = (vec![1u32, 2, 3], 3, 1);
+        let b = (vec![1u32, 2, 4], 3, 1);
+        assert_eq!(screen_change(None, &a), None, "nothing to compare on the first look");
+        assert!(screen_change(Some(frame_hash(&a)), &a).unwrap().contains("UNCHANGED"));
+        assert!(screen_change(Some(frame_hash(&a)), &b).unwrap().contains("changed since"));
+    }
 
     #[test]
     fn the_model_sees_the_frame_at_display_aspect_with_scanlines_doubled() {
