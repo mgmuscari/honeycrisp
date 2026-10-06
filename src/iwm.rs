@@ -5,7 +5,9 @@
 //! write-protect. NOT-FROM-SCHEMATIC: IWM register semantics (Q6/Q7 select
 //! data/status/handshake/mode) and the 6-and-2 GCR disk format.
 //!
-//! 3.5" drives (enabled through $C031 bit 6) are not modelled.
+//! With $C031 bit 6 set the same lines drive 3.5" drives (`drive35`).
+
+use crate::drive35::{Drive35, TICKS_PER_NIBBLE_FAST};
 
 /// 14M ticks per nibble at 4 us/bit: 32 us.
 const TICKS_PER_NIBBLE: u64 = 458;
@@ -94,6 +96,13 @@ impl Disk525 {
 #[derive(Default)]
 pub struct Iwm {
     pub disks: [Option<Disk525>; 2],
+    pub drives35: [Drive35; 2],
+    /// $C031 bit 6: phase lines and data go to the 3.5" drives.
+    pub sel35: bool,
+    /// $C031 bit 7: SEL line (3.5" head / register select).
+    pub head: bool,
+    /// Tick at which the write shift register runs dry (underrun).
+    drain_at: u64,
     phases: u8,
     /// Head position in half tracks.
     pub half_track: [i32; 2],
@@ -112,8 +121,31 @@ impl Iwm {
     /// /RESET clears the IWM's switches; inserted disks stay put.
     pub fn reset(&mut self) {
         let disks = std::mem::take(&mut self.disks);
+        let drives35 = std::mem::take(&mut self.drives35);
         let heads = self.half_track;
-        *self = Iwm { disks, half_track: heads, ..Default::default() };
+        *self = Iwm { disks, drives35, half_track: heads, ..Default::default() };
+    }
+
+    fn nibble_ticks(&self) -> u64 {
+        if self.mode & 0x08 != 0 { TICKS_PER_NIBBLE_FAST } else { TICKS_PER_NIBBLE }
+    }
+
+    /// Selected 3.5" drive register: CA2 CA1 CA0 SEL.
+    fn reg35(&self) -> u8 {
+        (self.phases & 7) << 1 | self.head as u8
+    }
+
+    /// The nibble track under the head of whichever drive is selected.
+    fn cur_track(&mut self) -> Option<&mut Vec<u8>> {
+        if self.sel35 {
+            let (head, dr) = (self.head as usize, &mut self.drives35[self.drive2 as usize]);
+            if !dr.motor_on() { return None; }
+            let t = dr.track;
+            dr.disk.as_mut().map(|d| &mut d.tracks[t * 2 + head])
+        } else {
+            let (drive, ht) = (self.drive(), self.half_track[self.drive()]);
+            self.disks[drive].as_mut().and_then(|d| d.tracks.get_mut((ht / 2) as usize))
+        }
     }
 
     pub fn motor_on(&self) -> bool {
@@ -134,10 +166,35 @@ impl Iwm {
         self.drive2 as usize
     }
 
-    fn track_len(&self) -> Option<usize> {
-        let d = self.disks[self.drive()].as_ref()?;
-        let t = (self.half_track[self.drive()] / 2) as usize;
-        d.tracks.get(t).map(|t| t.len())
+    fn read_nibble(&mut self, ticks: u64) -> u8 {
+        let nt = self.nibble_ticks();
+        let Some(tr) = self.cur_track() else { return 0xFF };
+        let pos = ((ticks / nt) as usize) % tr.len();
+        let b = tr[pos];
+        if self.last_pos == Some(pos) {
+            return b & 0x7F;
+        }
+        self.last_pos = Some(pos);
+        b
+    }
+
+    fn write_nibble(&mut self, v: u8) {
+        let pos = self.write_pos;
+        let wp = if self.sel35 {
+            self.drives35[self.drive2 as usize].disk.as_ref().is_none_or(|d| d.write_protect)
+        } else {
+            self.disks[self.drive()].as_ref().is_none_or(|d| d.write_protect)
+        };
+        if wp { return; }
+        if self.sel35 {
+            let (head, dr) = (self.head as usize, &mut self.drives35[self.drive2 as usize]);
+            let t = dr.track;
+            if let Some(d) = &mut dr.disk { d.mark_dirty(t * 2 + head); }
+        }
+        let Some(tr) = self.cur_track() else { return };
+        let len = tr.len();
+        tr[pos % len] = v;
+        self.write_pos = (pos + 1) % len;
     }
 
     fn step(&mut self, phase: u8, on: bool) {
@@ -150,26 +207,14 @@ impl Iwm {
         *ht = (*ht).clamp(0, 68);
     }
 
-    fn read_nibble(&mut self, ticks: u64) -> u8 {
-        let Some(len) = self.track_len() else { return 0xFF };
-        let pos = ((ticks / TICKS_PER_NIBBLE) as usize) % len;
-        let d = self.disks[self.drive()].as_ref().unwrap();
-        let b = d.tracks[(self.half_track[self.drive()] / 2) as usize][pos];
-        if self.last_pos == Some(pos) {
-            return b & 0x7F;
+    /// The SENSE line: write protect on a 5.25" drive, the selected
+    /// register on a 3.5" drive.
+    fn sense(&self) -> bool {
+        if self.sel35 {
+            self.drives35[self.drive2 as usize].sense(self.reg35())
+        } else {
+            self.disks[self.drive()].as_ref().is_none_or(|d| d.write_protect)
         }
-        self.last_pos = Some(pos);
-        b
-    }
-
-    fn write_nibble(&mut self, v: u8) {
-        let Some(len) = self.track_len() else { return };
-        let drive = self.drive();
-        let t = (self.half_track[drive] / 2) as usize;
-        let d = self.disks[drive].as_mut().unwrap();
-        if d.write_protect { return; }
-        d.tracks[t][self.write_pos % len] = v;
-        self.write_pos = (self.write_pos + 1) % len;
     }
 
     /// Access to $C0E0+n. `write` carries the value on a CPU write.
@@ -177,6 +222,17 @@ impl Iwm {
         let n = (a & 0xF) as u8;
         let on = n & 1 == 1;
         match n >> 1 {
+            0..=3 if self.sel35 => {
+                let bit = 1 << (n >> 1);
+                let was = self.phases;
+                if on { self.phases |= bit } else { self.phases &= !bit }
+                // LSTRB (PH3) rising edge commits a command to the drive.
+                if n >> 1 == 3 && on && was & 8 == 0 {
+                    let cmd = (self.phases & 3) << 1 | self.head as u8;
+                    let ca2 = self.phases & 4 != 0;
+                    self.drives35[self.drive2 as usize].command(cmd, ca2);
+                }
+            }
             0..=3 => self.step(n >> 1, on),
             4 => {
                 if on {
@@ -192,25 +248,36 @@ impl Iwm {
             6 => self.q6 = on,
             _ => {
                 if on && !self.q7 {
-                    self.write_pos = self.track_len().map_or(0, |l| ((ticks / TICKS_PER_NIBBLE) as usize) % l);
+                    let nt = self.nibble_ticks();
+                    self.write_pos = self.cur_track().map_or(0, |t| ((ticks / nt) as usize) % t.len());
+                    self.drain_at = ticks + nt;
                 }
                 self.q7 = on;
             }
         }
         if let Some(v) = write {
             if self.q6 && self.q7 && on {
-                if self.motor { self.write_nibble(v) } else { self.mode = v & 0x1F }
+                if self.motor {
+                    let nt = self.nibble_ticks();
+                    self.drain_at = if ticks >= self.drain_at { ticks + nt } else { self.drain_at + nt };
+                    self.write_nibble(v)
+                } else {
+                    self.mode = v & 0x1F
+                }
             }
             return 0;
         }
         if on { return 0; } // only even addresses drive the data bus
         match (self.q6, self.q7) {
             (false, false) => if self.motor { self.read_nibble(ticks) } else { 0xFF },
-            (true, false) => {
-                let wp = self.disks[self.drive()].as_ref().is_none_or(|d| d.write_protect);
-                (wp as u8) << 7 | (self.motor as u8) << 5 | self.mode
+            (true, false) => (self.sense() as u8) << 7 | (self.motor as u8) << 5 | self.mode,
+            (false, true) => {
+                // Handshake: bit 7 = write buffer empty, bit 6 low = underrun.
+                let nt = self.nibble_ticks();
+                let ready = ticks + nt >= self.drain_at;
+                let running = ticks < self.drain_at;
+                (ready as u8) << 7 | (running as u8) << 6
             }
-            (false, true) => 0xC0,
             (true, true) => 0xFF,
         }
     }

@@ -53,6 +53,8 @@ pub struct System {
     pub buttons: [bool; 4],
     /// $C031: bit 7 head select, bit 6 3.5" drive enable.
     pub diskreg: u8,
+    /// When Some, every I/O access is logged as (addr, written value or None, value read).
+    pub io_log: Option<Vec<(u16, Option<u8>, u8)>>,
 }
 
 impl System {
@@ -84,6 +86,7 @@ impl System {
             paddles: [128; 4],
             buttons: [false; 4],
             diskreg: 0,
+            io_log: None,
         }
     }
 
@@ -104,7 +107,7 @@ impl System {
 
     fn fast_mode(&self) -> bool {
         // Disk motor detect bits slow the machine while a slot 4-7 drive spins.
-        self.cyareg & 0x80 != 0 && !(self.iwm.motor_on() && self.cyareg & 0x04 != 0)
+        self.cyareg & 0x80 != 0 && !(self.iwm.motor_on() && !self.iwm.sel35 && self.cyareg & 0x04 != 0)
     }
 
     fn charge(&mut self, slow: bool) {
@@ -265,7 +268,11 @@ impl System {
             0xC027 => self.adb.write_status(val),
             0xC029 => self.video.newvideo = val,
             0xC02D => self.slotromsel = val,
-            0xC031 => self.diskreg = val,
+            0xC031 => {
+                self.diskreg = val;
+                self.iwm.sel35 = val & 0x40 != 0;
+                self.iwm.head = val & 0x80 != 0;
+            }
             0xC032 => {
                 if val & 0x20 == 0 { self.vgc_flags &= !0x20; }
                 if val & 0x40 == 0 { self.vgc_flags &= !0x40; }
@@ -302,7 +309,12 @@ impl Bus for System {
             Target::Fast(o) => { self.charge(false); self.mem.fast[o as usize] }
             Target::Slow(o) => { self.charge(true); self.mem.slow[o as usize] }
             Target::Rom(o) => { self.charge(false); self.mem.rom[o as usize % self.mem.rom.len()] }
-            Target::Io(a) => { self.charge(true); self.io_read(a) }
+            Target::Io(a) => {
+                self.charge(true);
+                let v = self.io_read(a);
+                if let Some(l) = &mut self.io_log { l.push((a, None, v)); }
+                v
+            }
             Target::None => { self.charge(false); 0 }
         }
     }
@@ -317,7 +329,11 @@ impl Bus for System {
                 }
             }
             Target::Slow(o) => { self.mem.slow[o as usize] = val; self.charge(true); }
-            Target::Io(a) => { self.charge(true); self.io_write(a, val); }
+            Target::Io(a) => {
+                self.charge(true);
+                if let Some(l) = &mut self.io_log { l.push((a, Some(val), 0)); }
+                self.io_write(a, val);
+            }
             Target::Rom(_) | Target::None => self.charge(false),
         }
     }

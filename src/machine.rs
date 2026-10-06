@@ -44,6 +44,11 @@ impl Machine {
     }
 
     pub fn insert_disk(&mut self, drive: usize, image: &[u8], name: &str) -> Result<(), String> {
+        if image.len() == crate::drive35::BLOCKS_800K * 512 {
+            let d = crate::drive35::Disk35::from_image(image)?;
+            self.sys.iwm.drives35[drive].insert(d);
+            return Ok(());
+        }
         let lower = name.to_ascii_lowercase();
         let order = if lower.ends_with(".po") { Order::ProDos } else { Order::Dos };
         self.sys.iwm.disks[drive] = Some(Disk525::from_image(image, order)?);
