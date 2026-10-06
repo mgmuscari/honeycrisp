@@ -20,6 +20,7 @@ pub const TICKS_SLOW: u64 = 14;
 pub const TICKS_LINE: u64 = 912;
 pub const LINES: usize = 262;
 pub const VBL_LINE: usize = 192;
+pub const REFRESH_TICKS: u64 = 35;
 
 pub struct System {
     pub mem: Memory,
@@ -33,6 +34,9 @@ pub struct System {
     pub iwm: Iwm,
     pub ticks: u64,
     line_start: u64,
+    /// Last cycle ended on a Mega II boundary (slow clock running).
+    synced: bool,
+    next_refresh: u64,
     sound_ticks: u64,
     pub line: usize,
     pub frame: u64,
@@ -71,6 +75,8 @@ impl System {
             iwm: Iwm::default(),
             ticks: 0,
             line_start: 0,
+            synced: false,
+            next_refresh: 0,
             sound_ticks: 0,
             line: 0,
             frame: 0,
@@ -110,11 +116,38 @@ impl System {
         self.cyareg & 0x80 != 0 && !(self.iwm.motor_on() && !self.iwm.sel35 && self.cyareg & 0x04 != 0)
     }
 
+    /// Next Mega II 1 MHz cycle boundary at or after `t`. A line is 64
+    /// cycles of 14 ticks and one stretched cycle of 16.
+    fn next_boundary(&self, t: u64) -> u64 {
+        let mut ls = self.line_start;
+        while t >= ls + TICKS_LINE { ls += TICKS_LINE; }
+        let k = (t - ls).div_ceil(TICKS_SLOW);
+        if k > 64 { ls + TICKS_LINE } else { ls + k * TICKS_SLOW }
+    }
+
+    /// Advance time by one CPU cycle.
+    ///
+    /// Slow cycles run in step with the Mega II's 1 MHz PH0. Coming from the
+    /// fast clock, the FPI needs one fast cycle to decode M2SEL before it can
+    /// join the next 1 MHz cycle; back-to-back slow cycles cost exactly one
+    /// 1 MHz cycle. Fast cycles lose one cycle to DRAM refresh every
+    /// REFRESH_TICKS; a refresh due during a slow cycle is hidden by it.
+    /// NOT-FROM-SCHEMATIC: the refresh rate and setup time are calibrated
+    /// against the Apple IIgs Diagnostic 3.0 speed test.
     fn charge(&mut self, slow: bool) {
         if slow || !self.fast_mode() {
-            self.ticks = self.ticks.next_multiple_of(TICKS_SLOW) + TICKS_SLOW;
+            let start = if self.synced { self.ticks } else { self.ticks + TICKS_FAST };
+            let b = self.next_boundary(start);
+            self.ticks = self.next_boundary(b + 1);
+            self.synced = true;
+            if self.ticks >= self.next_refresh { self.next_refresh = self.ticks + REFRESH_TICKS; }
         } else {
+            if self.ticks >= self.next_refresh {
+                self.ticks += TICKS_FAST;
+                self.next_refresh = self.ticks + REFRESH_TICKS;
+            }
             self.ticks += TICKS_FAST;
+            self.synced = false;
         }
         while self.ticks >= self.line_start + TICKS_LINE {
             self.end_line();
@@ -242,6 +275,12 @@ impl System {
                 Self::flag(elapsed < self.paddles[(a & 3) as usize] as u64 * 11)
             }
             0xC068 => self.mem.state_reg(),
+            // NOT-FROM-SCHEMATIC: $C071-$C07F read ROM: the interrupt entry
+            // stubs that the bank $FF vectors point at.
+            0xC071..=0xC07F => {
+                let off = self.mem.rom.len() - 0x1_0000 + a as usize;
+                self.mem.rom[off]
+            }
             0xC080..=0xC08F => { self.mem.lc_access(a, false); 0 }
             0xC0E0..=0xC0EF => self.iwm.access(a, None, self.ticks),
             _ => { self.switch(a); 0 }
@@ -443,6 +482,14 @@ mod tests {
         assert_eq!(s.read(0x00_C011) & 0x80, 0x80);
         s.read(0x00_C082);
         assert_eq!(s.read(0x00_D000), 0);
+    }
+
+    #[test]
+    fn c071_to_c07f_read_rom() {
+        let mut rom = vec![0u8; 0x2_0000];
+        rom[0x1_C074] = 0x5C;
+        let mut s = System::new(rom, 2);
+        assert_eq!(s.read(0x00_C074), 0x5C);
     }
 
     #[test]

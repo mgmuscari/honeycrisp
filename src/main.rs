@@ -13,7 +13,8 @@ const USAGE: &str = "usage: iigs [--rom FILE] [--disk FILE] [--disk2 FILE] [--ra
   --disk FILE       140 KB 5.25\" image (.dsk/.do DOS order, .po ProDOS order)
   --ram KB          fast RAM incl. the 128 KB on board (default 1152 = 1 MB card)
   --frames N        run headless for N frames, then exit
-  --type TEXT       keystrokes to inject (headless or windowed); \\n = Return
+  --type TEXT       keystrokes to inject (headless or windowed); \\n = Return, \\w = wait 10 s
+  --type-delay N    frames to wait before typing (default 30)
   --screenshot OUT  write the final frame as PNG (headless)
 
 Keys: F12 = Reset (Ctrl-Cmd-Reset), Cmd = Open-Apple, Option = Option.";
@@ -24,11 +25,12 @@ struct Args {
     ram_kb: usize,
     frames: Option<u64>,
     typed: String,
+    type_delay: u32,
     screenshot: Option<String>,
 }
 
 fn parse_args() -> Result<Args, String> {
-    let mut a = Args { rom: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), screenshot: None };
+    let mut a = Args { rom: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         let mut val = || it.next().ok_or(format!("{arg} needs a value"));
@@ -38,8 +40,9 @@ fn parse_args() -> Result<Args, String> {
             "--disk2" => a.disks[1] = Some(val()?),
             "--ram" => a.ram_kb = val()?.parse().map_err(|e| format!("--ram: {e}"))?,
             "--frames" => a.frames = Some(val()?.parse().map_err(|e| format!("--frames: {e}"))?),
-            "--type" => a.typed = val()?.replace("\\n", "\r"),
+            "--type" => a.typed = val()?.replace("\\n", "\r").replace("\\w", "\0"),
             "--screenshot" => a.screenshot = Some(val()?),
+            "--type-delay" => a.type_delay = val()?.parse().map_err(|e| format!("--type-delay: {e}"))?,
             "-h" | "--help" => return Err(USAGE.into()),
             _ => return Err(format!("unknown argument {arg}\n{USAGE}")),
         }
@@ -79,6 +82,10 @@ impl Typist {
         }
         if m.sys.adb.kbd & 0x80 != 0 { return; }
         if let Some(c) = self.queue.pop_front() {
+            if c == 0 {
+                self.wait = 600;
+                return;
+            }
             m.sys.adb.key_down(c);
             m.sys.adb.key_up();
             self.wait = 2;
@@ -169,7 +176,7 @@ fn start_audio(queue: Arc<Mutex<VecDeque<f32>>>) -> Option<cpal::Stream> {
 }
 
 fn run_headless(m: &mut Machine, args: &Args, frames: u64) -> Result<(), String> {
-    let mut typist = Typist { queue: args.typed.bytes().collect(), wait: 30 };
+    let mut typist = Typist { queue: args.typed.bytes().collect(), wait: args.type_delay };
     let t0 = Instant::now();
     for _ in 0..frames {
         typist.tick(m);
@@ -206,7 +213,7 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
     window.set_target_fps(60);
     let audio_q = Arc::new(Mutex::new(VecDeque::new()));
     let _stream = start_audio(audio_q.clone());
-    let mut typist = Typist { queue: args.typed.bytes().collect(), wait: 30 };
+    let mut typist = Typist { queue: args.typed.bytes().collect(), wait: args.type_delay };
     let mut screen = vec![0u32; FB_W * FB_H * 2];
     let mut last_mouse: Option<(f32, f32)> = None;
     while window.is_open() {

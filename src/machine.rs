@@ -105,3 +105,64 @@ mod tests {
         assert!(cycles > 40_000.0, "{cycles} cycles/frame");
     }
 }
+
+#[cfg(test)]
+mod speed_tests {
+    use super::*;
+    use crate::cpu::Bus;
+
+    /// The Apple IIgs Diagnostic 3.0 speed check: count loops of
+    /// `INX / CMP $C02E / BEQ` across one tick of the vertical counter
+    /// (two scanlines). Real hardware gives $19-$1A fast, $0E-$0F slow.
+    fn measure(fast: bool) -> u16 {
+        let src = format!(r#"
+            .org $FFE000
+            clc
+            xce
+            sep #$30
+            lda #{speed}
+            sta $C036
+            ldx #0
+            lda $C02E
+        @w: cmp $C02E
+            beq @w
+            lda $C02E
+        @c: inx
+            cmp $C02E
+            beq @c
+            stp
+            .org $FFFFFC
+            .word $E000
+        "#, speed = if fast { "$80" } else { "$00" });
+        let rom = crate::asm::assemble(&src, 0xFE_0000, 0x2_0000, 0).unwrap().bytes;
+        let mut m = Machine::new(rom, 2);
+        // Run from fast RAM like the diagnostic does: copy the loop to $00:9400.
+        let code = &m.sys.mem.rom[0x1_E000..0x1_E040].to_vec();
+        m.sys.mem.fast[0x9400..0x9440].copy_from_slice(code);
+        m.cpu.pc = 0x9400;
+        m.cpu.pbr = 0;
+        let mut results = vec![];
+        for start in 0..20u64 {
+            let mut mm = Machine::new(m.sys.mem.rom.clone(), 2);
+            mm.sys.mem.fast[0x9400..0x9440].copy_from_slice(code);
+            mm.cpu.pc = 0x9400;
+            for _ in 0..start * 7 { mm.sys.idle(0); } // vary the starting phase
+            while !mm.cpu.stopped { mm.cpu.step(&mut mm.sys); }
+            results.push(mm.cpu.x & 0xFF);
+        }
+        results.sort();
+        results[results.len() / 2]
+    }
+
+    #[test]
+    fn diagnostic_speed_window_fast() {
+        let x = measure(true);
+        assert!((0x19..=0x1A).contains(&x), "fast count ${x:02X}");
+    }
+
+    #[test]
+    fn diagnostic_speed_window_slow() {
+        let x = measure(false);
+        assert!((0x0E..=0x0F).contains(&x), "slow count ${x:02X}");
+    }
+}
