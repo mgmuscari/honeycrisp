@@ -322,10 +322,21 @@ fn action_schema_for(dma: bool, line_mode: bool) -> serde_json::Value {
         props["len"] = serde_json::json!({ "type": "integer", "minimum": 1, "maximum": 240 });
         props["bytes"] = serde_json::json!({ "type": "string", "maxLength": 720 });
     }
+    // Strict decoders (OpenAI-style, as on OpenRouter) emit only required
+    // fields, so every field is required and the per-action ones are
+    // nullable: the model writes null for what its action doesn't use.
+    let props = props.as_object_mut().unwrap();
+    for (k, v) in props.iter_mut() {
+        if matches!(k.as_str(), "screen" | "thought" | "action") { continue; }
+        let t = v["type"].clone();
+        v["type"] = serde_json::json!([t, "null"]);
+        if let Some(e) = v.get_mut("enum").and_then(|e| e.as_array_mut()) { e.push(serde_json::Value::Null); }
+    }
+    let required: Vec<String> = props.keys().cloned().collect();
     serde_json::json!({
         "type": "object",
         "properties": props,
-        "required": ["screen", "thought", "action"],
+        "required": required,
         "additionalProperties": false,
     })
 }
@@ -476,7 +487,7 @@ fn parse(content: &str, line_mode: bool) -> Result<Step, String> {
         // A newline is RETURN; so is a literal backslash-n, which models
         // sometimes produce by escaping twice.
         Some("type") if line_mode => {
-            if let Some(lines) = v["lines"].as_array() {
+            if let Some(lines) = v["lines"].as_array().filter(|l| !l.is_empty()) {
                 let mut keys = Vec::new();
                 for l in lines {
                     keys.extend(to_ascii(l.as_str().unwrap_or("").trim_end_matches(['\n', '\r'])));
@@ -485,6 +496,7 @@ fn parse(content: &str, line_mode: bool) -> Result<Step, String> {
                 return Ok(Step::Keys(keys));
             }
             let t = v["text"].as_str().unwrap_or("");
+            if t.is_empty() { return Err(NOTHING_TO_TYPE.into()); }
             if t.trim().len() > 1 {
                 if let Ok(k) = key(t.trim()) { return Ok(Step::Keys(vec![k])); }
             }
@@ -492,7 +504,10 @@ fn parse(content: &str, line_mode: bool) -> Result<Step, String> {
             if keys.last() != Some(&0x0D) { keys.push(0x0D); }
             Ok(Step::Keys(keys))
         }
-        Some("type") => Ok(Step::Keys(typed(v["text"].as_str().unwrap_or("")))),
+        Some("type") => {
+            let keys = typed(v["text"].as_str().unwrap_or(""));
+            if keys.is_empty() { Err(NOTHING_TO_TYPE.into()) } else { Ok(Step::Keys(keys)) }
+        }
         Some("done") => Ok(Step::Done(v["answer"].as_str().unwrap_or("").to_string())),
         Some("wait") => Ok(Step::Wait(v["seconds"].as_u64().unwrap_or(2).clamp(1, 30))),
         Some("peek") => {
@@ -507,6 +522,9 @@ fn parse(content: &str, line_mode: bool) -> Result<Step, String> {
 fn key_name(k: u8) -> String {
     match k { 0x0D => "RETURN".into(), 0x03 => "CTRL-C".into(), 0x1B => "ESC".into(), b' ' => "SPACE".into(), c => (c as char).to_string() }
 }
+
+const NOTHING_TO_TYPE: &str = "a type action with nothing to type: put the command in lines, \
+e.g. {\"action\":\"type\",\"lines\":[\"EXAMINE TREE\"]}, or use key for RETURN";
 
 /// Text as keys: newline (or a literal backslash-n, which models produce
 /// by escaping twice) is RETURN.
@@ -1041,6 +1059,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_field_is_required_and_optional_ones_are_nullable() {
+        // OpenAI-style strict decoding (OpenRouter providers) emits only
+        // required fields: an optional `lines` was never produced, so every
+        // `type` arrived empty and typed a bare RETURN.
+        for (dma, line) in [(false, false), (false, true), (true, true)] {
+            let s = action_schema_for(dma, line);
+            let props: Vec<String> = s["properties"].as_object().unwrap().keys().cloned().collect();
+            let required: Vec<String> = s["required"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+            assert_eq!(props, required);
+            for k in &props {
+                let nullable = s["properties"][k]["type"].as_array().is_some_and(|t| t.contains(&serde_json::json!("null")));
+                assert_eq!(nullable, !matches!(k.as_str(), "screen" | "thought" | "action"), "{k}");
+            }
+        }
+        let p = |c: &str| parse(c, true);
+        assert_eq!(p(r#"{"screen":"s","thought":"t","action":"type","key":null,"text":null,"lines":["EXAMINE TREE"],"seconds":null,"answer":null}"#),
+            Ok(Step::Keys(b"EXAMINE TREE\r".to_vec())));
+        assert_eq!(p(r#"{"action":"wait","seconds":null}"#), Ok(Step::Wait(2)));
+    }
+
+    #[test]
+    fn a_type_with_nothing_to_type_is_an_invalid_reply() {
+        assert!(parse(r#"{"action":"type"}"#, true).is_err());
+        assert!(parse(r#"{"action":"type","lines":null,"text":null}"#, true).is_err());
+        assert!(parse(r#"{"action":"type","lines":[]}"#, true).is_err());
+        assert_eq!(parse(r#"{"action":"type","lines":[""]}"#, true), Ok(Step::Keys(vec![0x0D])), "an explicit empty line is a RETURN");
+    }
+
+    #[test]
     fn the_request_head_carries_the_key_only_when_there_is_one() {
         let h = request_head("/v1/chat/completions", "openrouter.ai", 42, "sk-secret");
         assert!(h.starts_with("POST /v1/chat/completions HTTP/1.1\r\nHost: openrouter.ai\r\n"));
@@ -1104,7 +1151,7 @@ mod tests {
         let s = action_schema_for(false, true);
         let keys: Vec<&String> = s["properties"].as_object().unwrap().keys().collect();
         assert_eq!(keys[0], "screen", "described before the thought");
-        assert_eq!(s["required"], serde_json::json!(["screen", "thought", "action"]));
+        assert_eq!(s["required"].as_array().unwrap()[..3], [serde_json::json!("screen"), serde_json::json!("thought"), serde_json::json!("action")]);
     }
 
     #[test]
@@ -1163,7 +1210,7 @@ mod tests {
     #[test]
     fn line_mode_schema_offers_lines() {
         let s = action_schema_for(false, true);
-        assert_eq!(s["properties"]["lines"]["type"], "array");
+        assert_eq!(s["properties"]["lines"]["type"], serde_json::json!(["array", "null"]));
         assert!(action_schema_for(false, false)["properties"].get("lines").is_none());
         assert_eq!(s["properties"]["action"]["enum"], serde_json::json!(["key", "type", "wait", "done"]));
         assert_eq!(parse(r#"{"action":"wait"}"#, true), Ok(Step::Wait(2)));
@@ -1223,8 +1270,8 @@ mod tests {
         assert_eq!(rf["type"], "json_schema");
         assert_eq!(rf["json_schema"]["strict"], true);
         let schema = &rf["json_schema"]["schema"];
-        assert_eq!(schema["required"], serde_json::json!(["screen", "thought", "action"]));
         let keys: Vec<&String> = schema["properties"].as_object().unwrap().keys().collect();
+        assert_eq!(schema["required"].as_array().unwrap().len(), keys.len(), "strict: all required");
         assert_eq!(keys[..2], ["screen", "thought"], "the screen is read, then thought about, before the action");
         // Plain GENERATE stays unconstrained.
         let plain: serde_json::Value = serde_json::from_str(&request_body("m", 100, None, "u", None, None)).unwrap();
@@ -1243,7 +1290,8 @@ mod tests {
     #[test]
     fn the_schema_only_admits_real_keys() {
         let schema = action_schema(false);
-        let keys: Vec<&str> = schema["properties"]["key"]["enum"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+        // The enum also admits null (the field is unused by other actions).
+        let keys: Vec<&str> = schema["properties"]["key"]["enum"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
         for k in ["A", "z", "5", " ", "RETURN", "ESC", "SPACE", "CTRL-C", "LEFT", "RIGHT"] {
             assert!(keys.contains(&k), "{k} missing");
         }
