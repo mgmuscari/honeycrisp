@@ -167,6 +167,9 @@ pub mod op {
     /// Release a KILL quarantine: the history may feed prompts again. The
     /// driver rings this only after a hardware-$C000 confirm.
     pub const KEEP: u8 = 0x09;
+    /// Driver declares its protected regions and writable data buffers.
+    /// Accepted only before the grant latch closes.
+    pub const DECLARE: u8 = 0x0A;
     pub const TOKENS: u8 = 0x81;
     pub const PROPOSE: u8 = 0x82;
     pub const ERROR: u8 = 0x83;
@@ -196,6 +199,8 @@ pub mod error {
     pub const AGENT_BUSY: u8 = 7;
     /// Request header carried an unsupported header version.
     pub const BAD_VERSION: u8 = 8;
+    /// DECLARE arrived after the grant latch closed.
+    pub const LATCHED: u8 = 9;
 }
 
 /// The closed action vocabulary of agent mode. There is no "run code".
@@ -264,6 +269,8 @@ pub enum AuditEntry {
     /// A capability grant was attempted after the window latched shut (at
     /// the first proposal since /RST): only planted code tries this.
     GrantRefused,
+    /// A DECLARE arrived after the latch closed.
+    DeclareRefused,
     /// DMA performed (16-bit address: the card can't see the bank).
     Dma { addr: u16, len: u16 },
     DmaRefused { addr: u16, len: u16, why: DmaRefusal },
@@ -567,7 +574,7 @@ impl Pythia {
     /// (Emulator: given at construction. Hardware: the driver would hand
     /// these over at init, with the agent paused; not specified yet.)
     pub fn with_protected(mut self, ranges: &[(u16, u16)]) -> Self {
-        self.protected.extend_from_slice(ranges);
+        for &(lo, hi) in ranges { self.declare_region(true, lo, hi); }
         self
     }
 
@@ -582,8 +589,16 @@ impl Pythia {
     /// the agent may WRITE_MEM there without CAP_MEMORY. Nothing executes
     /// from them, by the driver's promise.
     pub fn with_writable(mut self, ranges: &[(u16, u16)]) -> Self {
-        self.writable.extend_from_slice(ranges);
+        for &(lo, hi) in ranges { self.declare_region(false, lo, hi); }
         self
+    }
+
+    /// Add one driver-declared region (bank-0 offsets, enforced at every
+    /// alias). `protect` regions are read/write-denied; the rest are
+    /// writable data buffers. Declarations only add. The DECLARE doorbell
+    /// and the constructors share this; the latch gate lives on the op.
+    fn declare_region(&mut self, protect: bool, lo: u16, hi: u16) {
+        if protect { self.protected.push((lo, hi)); } else { self.writable.push((lo, hi)); }
     }
 
     /// Fix the per-boot CAPS challenge sequence (tests, reproducible runs).
@@ -803,6 +818,17 @@ impl Pythia {
             op::CLEAR if !self.outstanding.is_empty() => self.error(error::AGENT_BUSY),
             op::CLEAR => self.history.clear(),
             op::KEEP => self.history.quarantined = false,
+            op::DECLARE if !self.grants_open || !self.outstanding.is_empty() => {
+                self.audit.push(AuditEntry::DeclareRefused);
+                self.error(error::LATCHED);
+            }
+            op::DECLARE => {
+                // Records: [kind(0=protect,1=writable), lo u16 LE, hi u16 LE].
+                for r in payload.chunks(5).filter(|r| r.len() == 5) {
+                    let (lo, hi) = (u16::from_le_bytes([r[1], r[2]]), u16::from_le_bytes([r[3], r[4]]));
+                    self.declare_region(r[0] == 0, lo, hi);
+                }
+            }
             _ => self.error(error::UNKNOWN_OP),
         }
     }
@@ -822,6 +848,7 @@ impl Pythia {
                 AuditEntry::Killed => (3, 0, 0),
                 AuditEntry::Refused { action } => (6, 0, action.encode()[0]),
                 AuditEntry::GrantRefused => (7, 0, 0),
+                AuditEntry::DeclareRefused => (8, 0, 0),
                 AuditEntry::Dma { addr, .. } => (4, *addr, 0),
                 AuditEntry::DmaRefused { addr, why, .. } => (5, *addr, *why as u8),
             };
@@ -1197,6 +1224,55 @@ mod tests {
     fn arm_switch(s: &mut System) {
         s.slots[4].as_mut().unwrap().set_dma_switch(false);
         s.slots[4].as_mut().unwrap().set_dma_switch(true);
+    }
+
+    #[test]
+    fn declare_regions_enforced_at_every_alias_protect_wins() {
+        let mut p = Pythia::new(4);
+        p.declare_region(true, 0x0300, 0x030F);   // protect driver code
+        p.declare_region(false, 0x8000, 0x80FF);  // writable data buffer
+        p.declare_region(false, 0x0300, 0x030F);  // overlapping writable: protect wins
+        let w = |a: u32| Action::WriteMem { addr: a, data: vec![0] };
+        for bank in [0x00u32, 0x01, 0xE0, 0xE1] {
+            assert!(!p.may_propose(&w(bank << 16 | 0x0300)), "protected at bank {bank:02X}");
+        }
+        // Declared writable: no CAP_MEMORY needed.
+        assert!(p.may_propose(&w(0x00_8000)));
+        assert!(p.may_propose(&w(0x01_80FF)));
+        // Outside both still needs CAP_MEMORY.
+        assert!(!p.may_propose(&w(0x00_4000)));
+    }
+
+    #[test]
+    fn declare_doorbell_gated_by_the_grant_latch() {
+        let mut s = System::new(vec![0xEE; 0x2_0000], 2);
+        s.reset();
+        let echo = Echo::scripted([
+            Event::Propose(Action::SoftSwitch { addr: 0xC051, write: None }),
+            Event::Propose(Action::WriteMem { addr: 0x00_0300, data: vec![0x60] }),
+        ]);
+        let card = Pythia::with_backend(4, Box::new(echo));
+        let audit = card.audit();
+        s.insert_card(4, Box::new(card));
+        s.write(0x00_C02D, 0x10);
+        s.write(0x00_C0C4, 0xFF);
+        // DECLARE $0300-$030F protected, before any proposal: accepted.
+        let dec = [0u8, 0x00, 0x03, 0x0F, 0x03];
+        request(&mut s, op::DECLARE, &dec, crc16(&dec));
+        s.slots[4].as_mut().unwrap().tick(0); // posts the SoftSwitch proposal (latches)
+        s.write(0x00_C0C4, cause::PROPOSAL);
+        request(&mut s, op::RESULT, &[1, 0, 0, 0], crc16(&[1, 0, 0, 0]));
+        s.slots[4].as_mut().unwrap().tick(0); // the WriteMem $0300 proposal
+        assert!(audit.entries().contains(
+            &AuditEntry::Refused { action: Action::WriteMem { addr: 0x00_0300, data: vec![0x60] } }),
+            "before-latch DECLARE was enforced");
+        // DECLARE after the latch: refused and audited, regions unchanged.
+        let dec2 = [1u8, 0x00, 0x90, 0xFF, 0x90];
+        request(&mut s, op::DECLARE, &dec2, crc16(&dec2));
+        s.slots[4].as_mut().unwrap().tick(0);
+        let f = page1(&mut s);
+        assert_eq!((f[2], f[HEADER]), (op::ERROR, error::LATCHED));
+        assert!(audit.entries().contains(&AuditEntry::DeclareRefused));
     }
 
     #[test]

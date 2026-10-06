@@ -102,7 +102,11 @@ ERROR frames carry `[code, message…]`. Op `AGENT` (`$06`) starts the agent
 loop with the pending PROMPT as the goal. Reasoning-history ops: `HISTORY_READ`
 (`$07`) copies the store into a `HISTORY` (`$85`) frame, `CLEAR` (`$08`) empties
 it, `KEEP` (`$09`) lifts a KILL quarantine (the driver rings it only after a
-hardware-`$C000` confirm). The flags byte is `header-version (1) << 4 | flags`;
+hardware-`$C000` confirm). `DECLARE` (`$0A`) registers protected regions and
+writable data buffers (records `[kind(0 protect, 1 writable), lo u16, hi u16]`),
+accepted only before the grant latch closes and refused + audited after
+(the constructors `with_protected`/`with_writable` are test shortcuts to the
+same state). The flags byte is `header-version (1) << 4 | flags`;
 a request with any other version nibble gets a `BAD_VERSION` error. A driver
 must touch `$CFFF` after using the mailbox: firmware running from internal
 `$C800` ROM otherwise
