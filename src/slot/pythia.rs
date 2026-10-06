@@ -166,8 +166,11 @@ pub mod op {
     pub const AUDIT: u8 = 0x84;
 }
 
-/// Frame flags.
-pub const LAST: u8 = 0x80;
+/// Mailbox frame header: flags byte is `version << 4 | flags`. A later
+/// version can change the layout; the card rejects any other version.
+pub const HEADER_VERSION: u8 = 1;
+/// Frame flags (low nibble of the flags byte). b0 = last chunk of a response.
+pub const LAST: u8 = 0x01;
 pub const HEADER: usize = 8;
 /// Largest payload in one 2K page.
 pub const MAX_PAYLOAD: usize = PAGE - 1 - HEADER;
@@ -183,6 +186,8 @@ pub mod error {
     pub const NO_SUCH_PROPOSAL: u8 = 6;
     /// Refused while a proposal is outstanding.
     pub const AGENT_BUSY: u8 = 7;
+    /// Request header carried an unsupported header version.
+    pub const BAD_VERSION: u8 = 8;
 }
 
 /// The closed action vocabulary of agent mode. There is no "run code".
@@ -605,8 +610,9 @@ impl Pythia {
     fn doorbell(&mut self, rang: u8) {
         if self.killed { return; }
         let h = &self.mailbox[..HEADER];
-        let (frame_op, len) = (h[2], u16::from_le_bytes([h[4], h[5]]) as usize);
+        let (frame_op, flags, len) = (h[2], h[3], u16::from_le_bytes([h[4], h[5]]) as usize);
         let crc = u16::from_le_bytes([h[6], h[7]]);
+        if flags >> 4 != HEADER_VERSION { return self.error(error::BAD_VERSION); }
         if frame_op != rang { return self.error(error::OP_MISMATCH); }
         if len > MAX_PAYLOAD { return self.error(error::TOO_LONG); }
         let payload = self.mailbox[HEADER..HEADER + len].to_vec();
@@ -693,7 +699,7 @@ impl Pythia {
         let p = &mut self.mailbox[PAGE..2 * PAGE];
         p[0..2].copy_from_slice(&self.seq.to_le_bytes());
         p[2] = f.op;
-        p[3] = f.flags;
+        p[3] = HEADER_VERSION << 4 | f.flags & 0x0F;
         p[4..6].copy_from_slice(&(f.payload.len() as u16).to_le_bytes());
         p[6..8].copy_from_slice(&crc16(&f.payload).to_le_bytes());
         p[HEADER..HEADER + f.payload.len()].copy_from_slice(&f.payload);
@@ -882,7 +888,7 @@ mod tests {
     fn request(s: &mut System, op: u8, payload: &[u8], crc: u16) {
         s.read(0x00_C400);
         s.write(0x00_C0C3, 0);
-        let mut f = vec![1, 0, op, 0, payload.len() as u8, (payload.len() >> 8) as u8];
+        let mut f = vec![1, 0, op, HEADER_VERSION << 4, payload.len() as u8, (payload.len() >> 8) as u8];
         f.extend(crc.to_le_bytes());
         f.extend(payload);
         for (i, b) in f.iter().enumerate() { s.write(0x00_C800 + i as u32, *b); }
@@ -893,6 +899,26 @@ mod tests {
         s.read(0x00_C400);
         s.write(0x00_C0C3, 1);
         (0..HEADER as u32 + 4).map(|i| s.read(0x00_C800 + i)).collect()
+    }
+
+    #[test]
+    fn request_header_version_is_checked() {
+        let mut s = sys();
+        s.write(0x00_C0C4, 0xFF);
+        s.read(0x00_C400);
+        s.write(0x00_C0C3, 0);
+        // flags byte with version nibble 0 (not HEADER_VERSION).
+        let payload = b"HI";
+        let mut f = vec![1, 0, op::PROMPT, 0x00, payload.len() as u8, 0];
+        f.extend(crc16(payload).to_le_bytes());
+        f.extend(payload);
+        for (i, b) in f.iter().enumerate() { s.write(0x00_C800 + i as u32, *b); }
+        s.write(0x00_C0C2, op::PROMPT);
+        s.slots[4].as_mut().unwrap().tick(0);
+        let r = page1(&mut s);
+        assert_eq!((r[2], r[HEADER]), (op::ERROR, error::BAD_VERSION));
+        // A card frame carries the current header version in the flags nibble.
+        assert_eq!(r[3] >> 4, HEADER_VERSION);
     }
 
     #[test]
@@ -928,13 +954,13 @@ mod tests {
         assert_eq!(s.read(0x00_C0C0) & status::BUSY, status::BUSY);
         s.slots[4].as_mut().unwrap().tick(0);
         let f = page1(&mut s);
-        assert_eq!((f[2], f[3], f[4], f[HEADER], f[HEADER + 1]), (op::TOKENS, 0, 2, b'A', b' '));
+        assert_eq!((f[2], f[3], f[4], f[HEADER], f[HEADER + 1]), (op::TOKENS, HEADER_VERSION << 4, 2, b'A', b' '));
         s.slots[4].as_mut().unwrap().tick(0);
         assert_eq!(page1(&mut s)[HEADER], b'A', "next frame waits for the ack");
         s.write(0x00_C0C4, cause::RESPONSE);
         s.slots[4].as_mut().unwrap().tick(0);
         let f = page1(&mut s);
-        assert_eq!((f[3], f[HEADER], s.read(0x00_C0C6)), (LAST, b'B', 2));
+        assert_eq!((f[3], f[HEADER], s.read(0x00_C0C6)), (HEADER_VERSION << 4 | LAST, b'B', 2));
         assert_eq!(s.read(0x00_C0C0) & status::BUSY, 0);
     }
 

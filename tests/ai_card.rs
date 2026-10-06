@@ -100,10 +100,11 @@ send:
         stz $C801
         lda op
         sta $C802
-        stz $C803
         lda len
         sta $C804
         stz $C805
+        lda #$10            ; flags byte: header version 1, no flags
+        sta $C803
         rep #$20
         .a16
         lda #$FFFF
@@ -207,8 +208,9 @@ irq:    pha
         inc cur
         inx
         bra @cp
-@end:   lda $C803           ; flags: b7 = last chunk
-        bpl @ack
+@end:   lda $C803           ; flags: b0 = last chunk (header version in b7-4)
+        and #$01
+        beq @ack
         lda #1
         sta done
 @ack:   lda cause
@@ -902,7 +904,7 @@ fn ask(s: &mut iigs::system::System, o: u8, p: &[u8]) {
     s.write(0xC02D, s.mem.slotromsel | 0x10);
     s.read(0xC400);
     s.write(0xC0C3, 0);
-    let mut f = vec![1, 0, o, 0, p.len() as u8, (p.len() >> 8) as u8];
+    let mut f = vec![1, 0, o, iigs::slot::pythia::HEADER_VERSION << 4, p.len() as u8, (p.len() >> 8) as u8];
     f.extend(iigs::slot::pythia::crc16(p).to_le_bytes());
     f.extend(p);
     for (i, b) in f.iter().enumerate() { s.write(0xC800 + i as u32, *b); }
@@ -929,7 +931,7 @@ fn collect_answer(m: &mut Machine, limit: std::time::Duration) -> String {
         for i in 0..len { answer.push(s.read(0xC800 + HEADER as u32 + i)); }
         s.read(0xCFFF);
         s.write(0xC0C4, 0x05);
-        if flags & 0x80 != 0 { break; }
+        if flags & iigs::slot::pythia::LAST != 0 { break; }
     }
     String::from_utf8_lossy(&answer).into_owned()
 }
@@ -1119,7 +1121,7 @@ fn run_agent(m: &mut Machine, limit: std::time::Duration) -> (String, Vec<u8>) {
         match hdr[2] {
             op::TOKENS => {
                 answer.extend(&payload);
-                if hdr[3] & 0x80 != 0 { break; }
+                if hdr[3] & iigs::slot::pythia::LAST != 0 { break; }
             }
             op::PROPOSE => {
                 let (verdict, value) = if payload[0] == 4 {
