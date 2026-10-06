@@ -1,0 +1,273 @@
+//! Sound GLU + Ensoniq ES5503 DOC (sheet 8). The DOC owns 64 KB of wave
+//! DRAM; the GLU lets the CPU reach either the DOC registers or that RAM.
+//! The DOC is clocked at 7.159 MHz (half of 14M): one oscillator slot per
+//! 8 clocks, plus two refresh slots per scan.
+//!
+//! From the ES5503 datasheet: register map, accumulator/wavetable addressing,
+//! oscillator modes, interrupt register. NOT-FROM-SCHEMATIC: the GLU
+//! registers $C03C-$C03F.
+
+/// 14M ticks per DOC oscillator slot (7.159 MHz / 8).
+const TICKS_PER_SLOT: u64 = 16;
+pub const OUT_RATE: u32 = 44_100;
+const TICKS_PER_OUT: f64 = 14_318_180.0 / OUT_RATE as f64;
+
+#[derive(Clone, Copy, Default)]
+pub struct Osc {
+    pub freq: u16,
+    pub vol: u8,
+    pub data: u8,
+    pub ptr: u8,
+    pub ctrl: u8,
+    pub size: u8,
+    pub acc: u32,
+    irq_pending: bool,
+}
+
+pub struct Sound {
+    pub ram: Vec<u8>,
+    pub osc: [Osc; 32],
+    pub enabled: u8,
+    // GLU
+    pub ctl: u8,
+    pub addr: u16,
+    latch: u8,
+    // timing / output
+    slot_ticks: u64,
+    out_ticks: f64,
+    level: f32,
+    speaker: f32,
+    pub samples: Vec<f32>,
+}
+
+impl Default for Sound {
+    fn default() -> Self {
+        Sound {
+            ram: vec![0; 0x1_0000],
+            osc: [Osc { ctrl: 1, ..Default::default() }; 32],
+            enabled: 1,
+            ctl: 0,
+            addr: 0,
+            latch: 0,
+            slot_ticks: 0,
+            out_ticks: 0.0,
+            level: 0.0,
+            speaker: 0.0,
+            samples: Vec::new(),
+        }
+    }
+}
+
+impl Sound {
+    fn active(&self) -> usize {
+        (self.enabled as usize / 2 + 1).min(32)
+    }
+
+    pub fn irq(&self) -> bool {
+        self.osc.iter().any(|o| o.irq_pending)
+    }
+
+    pub fn read_reg(&mut self, r: u8) -> u8 {
+        let n = (r & 0x1F) as usize;
+        let o = &self.osc[n];
+        match r {
+            0x00..=0x1F => o.freq as u8,
+            0x20..=0x3F => (o.freq >> 8) as u8,
+            0x40..=0x5F => o.vol,
+            0x60..=0x7F => o.data,
+            0x80..=0x9F => o.ptr,
+            0xA0..=0xBF => o.ctrl,
+            0xC0..=0xDF => o.size,
+            0xE0 => {
+                // bit 7 low while an interrupt is pending; bits 5-1 = oscillator.
+                match self.osc.iter().position(|o| o.irq_pending) {
+                    Some(i) => {
+                        self.osc[i].irq_pending = false;
+                        0x41 | (i as u8) << 1
+                    }
+                    None => 0xC1,
+                }
+            }
+            0xE1 => self.enabled,
+            _ => 0x80,
+        }
+    }
+
+    pub fn write_reg(&mut self, r: u8, v: u8) {
+        let n = (r & 0x1F) as usize;
+        let o = &mut self.osc[n];
+        match r {
+            0x00..=0x1F => o.freq = (o.freq & 0xFF00) | v as u16,
+            0x20..=0x3F => o.freq = (o.freq & 0x00FF) | (v as u16) << 8,
+            0x40..=0x5F => o.vol = v,
+            0x60..=0x7F => {}
+            0x80..=0x9F => o.ptr = v,
+            0xA0..=0xBF => {
+                if o.ctrl & 1 == 1 && v & 1 == 0 { o.acc = 0; }
+                o.ctrl = v;
+            }
+            0xC0..=0xDF => o.size = v,
+            0xE1 => self.enabled = v & 0x3E,
+            _ => {}
+        }
+    }
+
+    // ---- GLU ($C03C-$C03F) ----
+
+    pub fn read_data(&mut self) -> u8 {
+        let out = self.latch;
+        self.latch = if self.ctl & 0x40 != 0 { self.ram[self.addr as usize] } else { self.read_reg(self.addr as u8) };
+        if self.ctl & 0x20 != 0 { self.addr = self.addr.wrapping_add(1); }
+        out
+    }
+
+    pub fn write_data(&mut self, v: u8) {
+        if self.ctl & 0x40 != 0 { self.ram[self.addr as usize] = v; } else { self.write_reg(self.addr as u8, v); }
+        if self.ctl & 0x20 != 0 { self.addr = self.addr.wrapping_add(1); }
+    }
+
+    pub fn toggle_speaker(&mut self) {
+        self.speaker = if self.speaker > 0.0 { -0.25 } else { 0.25 };
+    }
+
+    /// One oscillator slot on oscillator `n`.
+    fn clock_osc(&mut self, n: usize) {
+        let o = self.osc[n];
+        if o.ctrl & 1 != 0 { return; }
+        let size = (o.size >> 3) & 7;
+        let res = o.size & 7;
+        let table = 256u32 << size;
+        let shift = (9 + res as i32 - size as i32).max(0) as u32;
+        let acc = (o.acc + o.freq as u32) & 0xFF_FFFF;
+        let index = acc >> shift;
+        let wrapped = index >= table;
+        let base = ((o.ptr as u32) << 8) & !(table - 1) & 0xFFFF;
+        let sample = self.ram[((base | (index & (table - 1))) & 0xFFFF) as usize];
+        let o = &mut self.osc[n];
+        o.acc = if wrapped { acc & ((table << shift) - 1) } else { acc };
+        o.data = sample;
+        if sample == 0 {
+            o.ctrl |= 1;
+            if o.ctrl & 0x08 != 0 { o.irq_pending = true; }
+            return;
+        }
+        if wrapped {
+            let mode = (o.ctrl >> 1) & 3;
+            if o.ctrl & 0x08 != 0 { o.irq_pending = true; }
+            match mode {
+                1 => o.ctrl |= 1,
+                3 => {
+                    o.ctrl |= 1;
+                    let p = &mut self.osc[n ^ 1];
+                    p.ctrl &= !1;
+                    p.acc = 0;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn mix(&self) -> f32 {
+        let s: i32 = self.osc[..self.active()]
+            .iter()
+            .filter(|o| o.ctrl & 1 == 0)
+            .map(|o| (o.data as i32 - 128) * o.vol as i32)
+            .sum();
+        let master = (self.ctl & 0x0F) as f32 / 15.0;
+        (s as f32 / (128.0 * 255.0 * 4.0)) * master
+    }
+
+    /// Run the DOC for `ticks` 14M ticks, appending host-rate samples.
+    pub fn advance(&mut self, ticks: u64) {
+        self.slot_ticks += ticks;
+        let scan = (self.active() as u64 + 2) * TICKS_PER_SLOT;
+        while self.slot_ticks >= scan {
+            self.slot_ticks -= scan;
+            for n in 0..self.active() {
+                self.clock_osc(n);
+            }
+            self.level = self.mix();
+        }
+        self.out_ticks += ticks as f64;
+        while self.out_ticks >= TICKS_PER_OUT {
+            self.out_ticks -= TICKS_PER_OUT;
+            if self.samples.len() < OUT_RATE as usize {
+                self.samples.push(self.level + self.speaker);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glu_ram_access_with_autoincrement_and_pipelined_read() {
+        let mut s = Sound::default();
+        s.ctl = 0x60;
+        s.addr = 0x1234;
+        s.write_data(0xAA);
+        s.write_data(0xBB);
+        s.addr = 0x1234;
+        s.read_data(); // primes the latch
+        assert_eq!(s.read_data(), 0xAA);
+        assert_eq!(s.read_data(), 0xBB);
+    }
+
+    #[test]
+    fn glu_reaches_doc_registers() {
+        let mut s = Sound::default();
+        s.ctl = 0x00;
+        s.addr = 0xE1;
+        s.write_data(0x3E);
+        assert_eq!(s.enabled, 0x3E);
+        assert_eq!(s.active(), 32);
+    }
+
+    #[test]
+    fn free_running_oscillator_walks_its_table_and_interrupts_on_wrap() {
+        let mut s = Sound::default();
+        for i in 0..256 { s.ram[0x100 + i] = 0x80 + (i as u8 & 0x3F) + 1; }
+        s.write_reg(0x80, 0x01); // table at $0100
+        s.write_reg(0xC0, 0x00); // 256 bytes, res 0
+        s.write_reg(0x00, 0x00);
+        s.write_reg(0x20, 0x02); // freq $0200 -> one byte per slot
+        s.write_reg(0x40, 0xFF);
+        s.write_reg(0xA0, 0x08); // run, free, IE
+        for _ in 0..255 { s.clock_osc(0); }
+        assert!(!s.irq());
+        assert_eq!(s.osc[0].data, s.ram[0x1FF]);
+        s.clock_osc(0);
+        assert!(s.irq(), "wrap interrupts");
+        assert_eq!(s.osc[0].ctrl & 1, 0, "free run keeps going");
+        assert_eq!(s.read_reg(0xE0), 0x41);
+        assert!(!s.irq());
+    }
+
+    #[test]
+    fn zero_sample_halts_and_one_shot_stops_at_end() {
+        let mut s = Sound::default();
+        s.ram[0x0001] = 0x00;
+        s.ram[0x0000] = 0x90;
+        s.write_reg(0x20, 0x02);
+        s.write_reg(0xA0, 0x00);
+        s.clock_osc(0);
+        s.clock_osc(0);
+        assert_eq!(s.osc[0].ctrl & 1, 1, "zero byte halts");
+        for i in 0..256 { s.ram[0x200 + i] = 0x80; }
+        s.write_reg(0x81, 0x02);
+        s.write_reg(0x21, 0x02);
+        s.write_reg(0xA1, 0x02); // one-shot
+        for _ in 0..256 { s.clock_osc(1); }
+        assert_eq!(s.osc[1].ctrl & 1, 1);
+    }
+
+    #[test]
+    fn advance_produces_host_rate_samples() {
+        let mut s = Sound::default();
+        s.advance(14_318_180 / 10);
+        let n = s.samples.len() as i64;
+        assert!((n - 4410).abs() <= 1, "{n}");
+    }
+}

@@ -8,3 +8,4 @@ pub mod mem;
 pub mod adb;
 pub mod rtc;
 pub mod video;
+pub mod sound;
