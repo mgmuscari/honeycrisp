@@ -298,6 +298,7 @@ fn request_body(model: &str, max_tokens: u32, system: Option<&str>, user: &str, 
 
 /// Every key the agent may press: each printable ASCII character, plus the
 /// named keys. The schema's enum, so a word can't be sent as a "key".
+#[cfg(test)]
 fn key_names() -> Vec<String> {
     let mut v: Vec<String> = (0x20u8..0x7F).map(|c| (c as char).to_string()).collect();
     v.extend(["RETURN", "ESC", "SPACE", "CTRL-C", "LEFT", "RIGHT"].map(String::from));

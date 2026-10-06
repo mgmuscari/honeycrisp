@@ -165,6 +165,13 @@ pub fn use_hardware_keyboard(m: &mut Machine) {
 /// withdrawn and fails as not-reading-input. Call once a frame.
 pub fn feed_keyboard(m: &mut Machine, slot: u8) {
     if m.agent_keys.is_none() { return; }
+    // The agent has no Command or Option key: while its key is on the latch
+    // (or about to be), none is held, whatever the host's keyboard says
+    // (a Command stuck by Cmd-Tab turned S into Apple-S, Save).
+    if m.agent_key_inflight.is_some() || m.agent_keys.as_ref().is_some_and(|q| !q.is_empty()) {
+        use crate::adb::modkey::{COMMAND, OPTION};
+        m.sys.adb.modifiers &= !(COMMAND | OPTION);
+    }
     if m.agent_key_wait > 0 {
         m.agent_key_wait -= 1;
         if m.agent_key_wait == 0 { m.sys.adb.modifiers = 0; } // release Control
@@ -794,6 +801,29 @@ mod tests {
             .filter_map(|r| match r { Request::Result { verdict, value, .. } => Some((*verdict, *value)), _ => None }).collect();
         assert_eq!(got, vec![(3, NOT_READING_INPUT)], "never 'executed' while nothing reads");
         assert_eq!(m.sys.adb.kbd & 0x80, 0, "the untaken key is withdrawn, not left to land later");
+    }
+
+    #[test]
+    fn agent_keys_are_typed_without_command_or_option() {
+        // A Command key stuck from the host (Cmd-Tab away from the window)
+        // turned the agent's S into Apple-S: Beyond Zork ran SAVE.
+        use crate::adb::modkey::{COMMAND, OPTION};
+        let Some(mut m) = scripted_agent(b"S") else {
+            eprintln!("skipped: needs roms/rom01.bin");
+            return;
+        };
+        release_input(&mut m);
+        use_hardware_keyboard(&mut m);
+        let mut seen = None;
+        for _ in 0..120 {
+            m.sys.adb.modifiers = COMMAND | OPTION; // the host's stuck state, every frame
+            pump(&mut m, 4);
+            feed_keyboard(&mut m, 4);
+            if m.sys.adb.kbd & 0x80 != 0 && seen.is_none() { seen = Some(m.sys.adb.modifiers); }
+            m.run_frame();
+        }
+        let mods = seen.expect("the key was typed");
+        assert_eq!(mods & (COMMAND | OPTION), 0, "typed with Command/Option held: {mods:02X}");
     }
 
     #[test]

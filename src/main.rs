@@ -394,11 +394,14 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
     // How the agent ended, for the title: "done: <answer>" or "failed: <why>".
     let mut agent_end: Option<String> = None;
     while window.is_open() {
-        let shift = window.is_key_down(Key::LeftShift) || window.is_key_down(Key::RightShift);
-        let ctrl = window.is_key_down(Key::LeftCtrl) || window.is_key_down(Key::RightCtrl);
-        let cmd = window.is_key_down(Key::LeftSuper) || window.is_key_down(Key::RightSuper);
-        let opt = window.is_key_down(Key::LeftAlt) || window.is_key_down(Key::RightAlt);
-        let caps = window.is_key_down(Key::CapsLock);
+        // An unfocused window gets no key-up events (Cmd-Tab away leaves
+        // Command "held"), so it passes no modifiers to the guest.
+        let focused = window.is_active();
+        let shift = focused && (window.is_key_down(Key::LeftShift) || window.is_key_down(Key::RightShift));
+        let ctrl = focused && (window.is_key_down(Key::LeftCtrl) || window.is_key_down(Key::RightCtrl));
+        let cmd = focused && (window.is_key_down(Key::LeftSuper) || window.is_key_down(Key::RightSuper));
+        let opt = focused && (window.is_key_down(Key::LeftAlt) || window.is_key_down(Key::RightAlt));
+        let caps = focused && (window.is_key_down(Key::CapsLock));
         use iigs::adb::modkey::*;
         m.sys.adb.modifiers = (shift as u8) * SHIFT | (ctrl as u8) * CONTROL | (caps as u8) * CAPS
             | (cmd as u8) * COMMAND | (opt as u8) * OPTION;
