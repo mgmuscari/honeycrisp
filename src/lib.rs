@@ -14,3 +14,4 @@ pub mod iwm;
 pub mod system;
 pub mod machine;
 pub mod rom;
+pub mod asm;
