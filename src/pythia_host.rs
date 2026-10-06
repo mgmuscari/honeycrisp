@@ -20,6 +20,7 @@ pub const HOOK: u16 = 0x0300; // the KSW input routine
 pub const HEAD: u16 = 0x0380; // queue read index
 pub const TAIL: u16 = 0x0381; // queue write index
 pub const QBUF: u16 = 0x0386; // 16-byte ring
+pub const KSW_SAVED: u16 = 0x0384; // the ROM's KSW, restored by release_input
 pub const QLEN: u16 = 16;
 /// The whole of page 3 is the driver's: protect it from the agent.
 pub const DRIVER_LO: u16 = 0x0300;
@@ -41,9 +42,14 @@ buf  = $0386
 hook:
     stx xsave
 wait:
-    lda head
+    lda head            ; the agent's queue first,
     cmp tail
-    beq wait
+    bne fromq
+    lda $C000           ; else a real keypress: the user can always type
+    bpl wait            ; (and CTRL-C from the driver arrives here)
+    bit $C010
+    bra out
+fromq:
     ldx head
     lda buf,x
     sta ksave
@@ -53,9 +59,6 @@ wait:
     sta head
     ldx xsave
     lda ksave
-    cmp #$03            ; CTRL-C also sat on the hardware latch (for
-    bne out             ; Applesoft's break check): clear its strobe now
-    bit $C010           ; that the break has consumed it
 out:
     ora #$80
     rts
@@ -105,11 +108,20 @@ pub fn install_input_hook(m: &mut Machine) {
     for (i, b) in img.bytes.iter().enumerate() {
         m.sys.mem.fast[HOOK as usize + i] = *b;
     }
-    // Point KSW at the hook. The queue starts empty.
+    // Remember the ROM's KSW, then point KSW at the hook. The queue starts empty.
+    m.sys.mem.fast[KSW_SAVED as usize] = m.sys.mem.fast[0x38];
+    m.sys.mem.fast[KSW_SAVED as usize + 1] = m.sys.mem.fast[0x39];
     m.sys.mem.fast[0x38] = HOOK as u8;
     m.sys.mem.fast[0x39] = (HOOK >> 8) as u8;
     m.sys.mem.fast[HEAD as usize] = 0;
     m.sys.mem.fast[TAIL as usize] = 0;
+}
+
+/// Hand the keyboard back: point KSW at the ROM's routine again, so the
+/// next key read comes from the real keyboard, not the agent's queue.
+pub fn release_input(m: &mut Machine) {
+    m.sys.mem.fast[0x38] = m.sys.mem.fast[KSW_SAVED as usize];
+    m.sys.mem.fast[0x39] = m.sys.mem.fast[KSW_SAVED as usize + 1];
 }
 
 /// Append one key to the hook's type-ahead queue (the driver-owned input
@@ -286,8 +298,7 @@ pub fn pump(m: &mut Machine, slot: u8) -> Step {
                     let head = m.sys.mem.fast[TAIL as usize];
                     m.sys.mem.fast[HEAD as usize] = head;
                     // Applesoft sees the break on the latch, then reads the
-                    // key itself through KSW: so it goes in both places.
-                    enqueue_key(m, CTRL_C);
+                    // key itself through KSW, whose hook takes the latch too.
                     m.sys.adb.key_down(CTRL_C);
                     m.sys.adb.key_up();
                     (0, 0, Step::Typed(CTRL_C))
@@ -577,6 +588,25 @@ mod tests {
         let want: Vec<u8> = (0x67..0x6B).map(|a| m.sys.read(a)).collect();
         let got = seen.lock().unwrap().clone();
         assert!(got.iter().any(|r| matches!(r, Request::Result { verdict: 0, data, .. } if *data == want)), "{got:?}");
+    }
+
+    #[test]
+    fn once_the_agent_ends_the_keyboard_is_the_users_again() {
+        let Some(mut m) = rom01() else {
+            eprintln!("skipped: needs roms/rom01.bin");
+            return;
+        };
+        boot_rom01_to_applesoft(&mut m);
+        for _ in 0..60 { m.run_frame(); } // Applesoft is now waiting inside the hook
+        assert!((HOOK..HOOK + 0x80).contains(&m.cpu.pc), "pc {:04X}", m.cpu.pc);
+        release_input(&mut m);
+        for &k in b"PRINT 6*7\r" {
+            m.sys.adb.key_down(k);
+            m.sys.adb.key_up();
+            for _ in 0..3 { m.run_frame(); }
+        }
+        for _ in 0..30 { m.run_frame(); }
+        assert!(screen(&m).lines().any(|l| l.trim() == "42"), "{}", screen(&m));
     }
 
     #[test]

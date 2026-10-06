@@ -455,11 +455,13 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
                     eprintln!("[pythia] done: {a}");
                     agent_slot = None;
                     agent_end = Some(format!("done: {a}"));
+                    iigs::pythia_host::release_input(m);
                 }
                 iigs::pythia_host::Step::Failed(e) => {
                     eprintln!("[pythia] error: {e}");
                     agent_slot = None;
                     agent_end = Some(format!("failed: {e} (see terminal)"));
+                    iigs::pythia_host::release_input(m);
                 }
                 iigs::pythia_host::Step::Typed(k) => {
                     agent_keys += 1;
