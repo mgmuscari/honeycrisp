@@ -151,8 +151,15 @@ impl Channel {
     /// Ticks to shift one character (start + 8 data + stop) out.
     fn char_ticks(&self) -> u64 {
         let mult = [1.0, 16.0, 32.0, 64.0][(self.wr[4] >> 6) as usize];
-        // BRG output toggles at each zero count: one clock = 2 * period.
-        let bit = if self.wr[14] & 0x01 != 0 { 2.0 * self.brg_period() * mult } else { 300.0 };
+        // WR11 D4-D3 pick the transmit clock: RTxC pin (the 3.6864 MHz
+        // crystal on sheet 4), TRxC pin, BRG output, or DPLL. The BRG output
+        // toggles at each zero count, so one clock is two periods.
+        let clock = match (self.wr[11] >> 3) & 3 {
+            0 => TICKS_PER_RTXC,
+            2 if self.wr[14] & 0x01 != 0 => 2.0 * self.brg_period(),
+            _ => 30.0,
+        };
+        let bit = clock * mult;
         (bit * 10.0).max(10.0) as u64
     }
 
@@ -361,6 +368,21 @@ mod tests {
         s.write(1, 1);
         assert_eq!(s.read(1) & 1, 0);
         s.advance(10_000);
+        s.write(1, 1);
+        assert_eq!(s.read(1) & 1, 1);
+    }
+
+    #[test]
+    fn tx_clock_from_rtxc_crystal() {
+        let mut s = Scc::new();
+        wr(&mut s, 1, 4, 0xC4); // x64
+        wr(&mut s, 1, 11, 0x80); // Tx clock = RTxC
+        s.write(3, 0x55);
+        // 10 bits * 64 clocks / 3.6864 MHz = 173.6 us = 2486 ticks.
+        s.advance(2400);
+        s.write(1, 1);
+        assert_eq!(s.read(1) & 1, 0);
+        s.advance(200);
         s.write(1, 1);
         assert_eq!(s.read(1) & 1, 1);
     }

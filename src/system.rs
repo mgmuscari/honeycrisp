@@ -34,6 +34,7 @@ pub struct System {
     pub iwm: Iwm,
     pub ticks: u64,
     line_start: u64,
+    scc_ticks: u64,
     /// Last cycle ended on a Mega II boundary (slow clock running).
     synced: bool,
     next_refresh: u64,
@@ -75,6 +76,7 @@ impl System {
             iwm: Iwm::default(),
             ticks: 0,
             line_start: 0,
+            scc_ticks: 0,
             synced: false,
             next_refresh: 0,
             sound_ticks: 0,
@@ -160,7 +162,7 @@ impl System {
         let elapsed = self.line_start - self.sound_ticks;
         self.sound.advance(elapsed);
         self.iwm.advance(elapsed);
-        self.scc.advance(elapsed);
+        self.sync_scc();
         self.sound_ticks = self.line_start;
         self.line += 1;
         if self.line == VBL_LINE {
@@ -183,6 +185,13 @@ impl System {
             && self.mem.slow[0x1_9D00 + self.line] & 0x40 != 0 {
             self.vgc_flags |= 0x20;
         }
+    }
+
+    /// Bring the SCC up to the current cycle (its timing is finer than a line).
+    fn sync_scc(&mut self) {
+        let d = self.ticks - self.scc_ticks;
+        self.scc.advance(d);
+        self.scc_ticks = self.ticks;
     }
 
     fn vgc_pending(&self) -> bool {
@@ -263,7 +272,7 @@ impl System {
             0xC034 => (self.rtc_ctl & 0x60) | v.border,
             0xC035 => m.shadow,
             0xC036 => self.cyareg,
-            0xC038..=0xC03B => self.scc.read(a),
+            0xC038..=0xC03B => { self.sync_scc(); self.scc.read(a) }
             0xC03C => self.sound.ctl,
             0xC03D => self.sound.read_data(),
             0xC03E => self.sound.addr as u8,
@@ -331,7 +340,7 @@ impl System {
             }
             0xC035 => m.shadow = val,
             0xC036 => { self.cyareg = val; m.shadow_all = val & 0x10 != 0; }
-            0xC038..=0xC03B => self.scc.write(a, val),
+            0xC038..=0xC03B => { self.sync_scc(); self.scc.write(a, val) }
             0xC03C => self.sound.ctl = val,
             0xC03D => self.sound.write_data(val),
             0xC03E => self.sound.addr = (self.sound.addr & 0xFF00) | val as u16,

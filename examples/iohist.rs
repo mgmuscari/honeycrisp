@@ -11,7 +11,8 @@ fn main() {
     let frames: u64 = a[3].parse().unwrap();
     let window: u64 = a[4].parse().unwrap();
     let delay: u64 = a[5].parse().unwrap();
-    let mut keys: Vec<u8> = a[6].replace("\\n", "\r").bytes().collect();
+    let mut keys: Vec<u8> = a[6].replace("\\n", "\r").replace("\\w", "\0").bytes().collect();
+    let mut hold = 0u64;
     keys.reverse();
     m.sys.io_log = Some(Vec::new());
     let mut hist: BTreeMap<String, u32> = BTreeMap::new();
@@ -38,8 +39,12 @@ fn main() {
                 continue;
             }
         }
-        if f >= delay && f % 20 == 0 && m.sys.adb.kbd & 0x80 == 0 {
-            if let Some(k) = keys.pop() { m.sys.adb.key_down(k); m.sys.adb.key_up(); }
+        if f >= delay && f >= hold && f % 20 == 0 && m.sys.adb.kbd & 0x80 == 0 {
+            match keys.pop() {
+                Some(0) => hold = f + 600,
+                Some(k) => { m.sys.adb.key_down(k); m.sys.adb.key_up(); }
+                None => {}
+            }
         }
         m.run_frame();
         for (ad, w, _) in m.sys.io_log.as_mut().unwrap().drain(..) {
