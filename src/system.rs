@@ -393,6 +393,14 @@ impl Bus for System {
         }
     }
 
+    /// /VP goes to the FPI (sheet 1): vector pulls always come from the ROM,
+    /// whatever the language card or I/O shadowing say about bank $00.
+    fn read_vector(&mut self, addr: u32) -> u8 {
+        self.charge(false);
+        let off = self.mem.rom.len() - 0x1_0000 + (addr & 0xFFFF) as usize;
+        self.mem.rom[off]
+    }
+
     fn idle(&mut self, _addr: u32) {
         self.charge(false);
     }
@@ -506,6 +514,18 @@ mod tests {
         rom[0x1_C074] = 0x5C;
         let mut s = System::new(rom, 2);
         assert_eq!(s.read(0x00_C074), 0x5C);
+    }
+
+    #[test]
+    fn vector_pulls_bypass_language_card_ram() {
+        let mut rom = vec![0u8; 0x2_0000];
+        rom[0x1_FFEE] = 0x34;
+        let mut s = System::new(rom, 2);
+        s.reset();
+        s.read(0x00_C08B);
+        s.read(0x00_C08B);
+        assert_eq!(s.read(0x00_FFEE), 0, "LC RAM visible to ordinary reads");
+        assert_eq!(s.read_vector(0x00_FFEE), 0x34);
     }
 
     #[test]

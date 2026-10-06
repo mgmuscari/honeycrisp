@@ -216,7 +216,7 @@ impl Drive35 {
             0x3 => !self.disk.as_ref().is_some_and(|d| d.write_protect), // WRTPRT: low = protected
             0x4 => !self.motor_on(),              // MOTORON: low = running
             0x5 => self.track != 0,               // TK0: low = at track 0
-            0x6 => !self.switched,                // SWITCHED: low = disk was switched
+            0x6 => self.switched,                 // SWITCHED: high = disk was switched
             0x7 => true,                          // TACH
             0xA => true,                          // SUPERDR: not a FDHD drive
             0xC => true,                          // SIDES: double sided
@@ -308,9 +308,11 @@ mod tests {
         assert!(dr.sense(0x1), "no disk");
         dr.insert(Disk35::from_image(&vec![0; BLOCKS_800K * 512]).unwrap());
         assert!(!dr.sense(0x1));
-        assert!(!dr.sense(0x6), "switched after insert");
+        // Polarity settled by the ROM: reading low here made GS/OS's loader
+        // report error $2E (disk switched) on a fresh boot.
+        assert!(dr.sense(0x6), "switched after insert");
         dr.command(0b001, true);
-        assert!(dr.sense(0x6));
+        assert!(!dr.sense(0x6));
         dr.command(0b100, false);
         assert!(!dr.sense(0x4), "motor on");
         assert!(!dr.sense(0x5), "track 0");

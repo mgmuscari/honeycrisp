@@ -20,6 +20,10 @@ pub trait Bus {
     fn take_nmi(&mut self) -> bool {
         false
     }
+    /// A read with /VP low: the two bytes of an interrupt or reset vector.
+    fn read_vector(&mut self, addr: u32) -> u8 {
+        self.read(addr)
+    }
 }
 
 pub mod flag {
@@ -85,6 +89,12 @@ impl Cpu {
         bus.read(addr & 0xFF_FFFF)
     }
 
+    /// Vector fetch: a read cycle with /VP asserted.
+    fn rd_vec(&mut self, bus: &mut impl Bus, addr: u32) -> u8 {
+        self.cycles += 1;
+        bus.read_vector(addr)
+    }
+
     #[inline(always)]
     fn wr(&mut self, bus: &mut impl Bus, addr: u32, v: u8) {
         self.cycles += 1;
@@ -132,8 +142,8 @@ impl Cpu {
             self.rd(bus, sa);
             self.s = 0x0100 | (self.s.wrapping_sub(1) & 0xFF);
         }
-        self.pc = self.rd(bus, vector::RESET as u32) as u16;
-        self.pc |= (self.rd(bus, vector::RESET as u32 + 1) as u16) << 8;
+        self.pc = self.rd_vec(bus, vector::RESET as u32) as u16;
+        self.pc |= (self.rd_vec(bus, vector::RESET as u32 + 1) as u16) << 8;
     }
 
     /// Execute one instruction, service one interrupt, or idle one cycle while
@@ -185,8 +195,8 @@ impl Cpu {
         self.push(bus, p);
         self.p = (self.p | I) & !D;
         self.pbr = 0;
-        let lo = self.rd(bus, vec as u32) as u16;
-        let hi = self.rd(bus, vec as u32 + 1) as u16;
+        let lo = self.rd_vec(bus, vec as u32) as u16;
+        let hi = self.rd_vec(bus, vec as u32 + 1) as u16;
         self.pc = hi << 8 | lo;
     }
 }
