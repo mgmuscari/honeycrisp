@@ -1,6 +1,6 @@
 # Pythia: an inference + agent slot card for the IIgs
 
-**Status:** DRAFT · **Weight:** hard (bus authority, DMA, physical PCB) · **Test command:** `cargo test --release` (new: `cargo test --release --test ai_card`)
+**Status:** ACCEPTED (emulator side; triad 2026-10-06, see docs/reviews/ai-card.md) · **Weight:** hard (bus authority, DMA, physical PCB) · **Test command:** `cargo test --release` (new: `cargo test --release --test ai_card`)
 
 Provenance tags as in `src/timing.rs`: **[SCH]** read off the 8-sheet schematic,
 **[DS]** datasheet, **[GK]** general IIgs knowledge, to be verified against the
