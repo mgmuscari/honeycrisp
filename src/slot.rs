@@ -32,9 +32,12 @@ pub trait SlotCard {
     fn dma(&mut self) -> Option<DmaRequest> {
         None
     }
-    /// Vision tap: each finished frame of the display output (the same
-    /// pixels as `System::fb`, 0x00RRGGBB, `w` x `h`). Passive, like a frame
-    /// grabber on the RGB port: no bus cycles.
+    /// True only when the card needs this frame (its agent/GENERATE is
+    /// looking). System skips the copy otherwise, so an idle card is free.
+    fn wants_frame(&self) -> bool { false }
+    /// Vision tap: a finished frame of the display output (the same pixels
+    /// as `System::fb`, 0x00RRGGBB, `w` x `h`), delivered only when
+    /// `wants_frame` is true. Passive, like a grabber on the RGB port.
     fn video_frame(&mut self, _px: &[u32], _w: usize, _h: usize) {}
     /// Called as emulated time advances (once per scanline).
     fn tick(&mut self, _now: u64) {}

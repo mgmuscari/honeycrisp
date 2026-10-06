@@ -778,6 +778,10 @@ impl SlotCard for Pythia {
         self.pump();
     }
 
+    fn wants_frame(&self) -> bool {
+        !self.killed && self.backend.wants_frame()
+    }
+
     fn video_frame(&mut self, px: &[u32], w: usize, h: usize) {
         if !self.killed { self.backend.frame(px, w, h); }
     }

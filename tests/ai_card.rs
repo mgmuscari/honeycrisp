@@ -846,6 +846,37 @@ reset:  sei
 // Criteria 2/3 with the card selected through battery RAM live in
 // tests/real_rom.rs (`*_with_card_selected`).
 
+/// The vision tap is pull-based: an idle card gets no frames, and a card
+/// that wants one gets exactly one copy per request, not one per frame.
+#[test]
+fn c9_vision_tap_is_pull_based() {
+    let _serial = serial();
+    use std::sync::{Arc, Mutex};
+    #[derive(Default)]
+    struct State { want: bool, calls: usize }
+    struct Pull(Arc<Mutex<State>>);
+    impl iigs::slot::SlotCard for Pull {
+        fn devsel(&mut self, _: u8, _: Option<u8>, _: u64) -> u8 { 0 }
+        fn iosel(&mut self, _: u8, _: Option<u8>, _: u64) -> u8 { 0 }
+        fn iostrobe(&mut self, _: u16, _: Option<u8>, _: u64) -> u8 { 0 }
+        fn wants_frame(&self) -> bool { self.0.lock().unwrap().want }
+        fn video_frame(&mut self, _px: &[u32], _w: usize, _h: usize) {
+            let mut s = self.0.lock().unwrap();
+            s.calls += 1;
+            s.want = false; // one copy satisfies one request
+        }
+    }
+    let st = Arc::new(Mutex::new(State::default()));
+    let mut m = Machine::new(vec![0xEA; 0x2_0000], 2);
+    m.sys.insert_card(4, Box::new(Pull(st.clone())));
+    m.reset();
+    for _ in 0..600 { m.run_frame(); }
+    assert_eq!(st.lock().unwrap().calls, 0, "idle card copied frames");
+    st.lock().unwrap().want = true; // one GENERATE's worth of interest
+    for _ in 0..600 { m.run_frame(); }
+    assert_eq!(st.lock().unwrap().calls, 1, "exactly one copy per request");
+}
+
 /// Criterion 9: the vision tap gets every finished frame, pixel-identical
 /// to System::fb, and costs no bus accesses.
 #[test]
@@ -859,6 +890,7 @@ fn c9_vision_tap_is_the_framebuffer_and_touches_no_bus() {
         fn devsel(&mut self, _: u8, _: Option<u8>, _: u64) -> u8 { 0 }
         fn iosel(&mut self, _: u8, _: Option<u8>, _: u64) -> u8 { 0 }
         fn iostrobe(&mut self, _: u16, _: Option<u8>, _: u64) -> u8 { 0 }
+        fn wants_frame(&self) -> bool { true }
         fn video_frame(&mut self, px: &[u32], w: usize, h: usize) {
             let mut s = self.0.lock().unwrap();
             s.calls += 1;

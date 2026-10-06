@@ -6,7 +6,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -21,9 +21,6 @@ type Frame = (Vec<u32>, usize, usize);
 
 /// Agent loop limits.
 pub const MAX_STEPS: usize = 8;
-/// Frames to let the screen settle after an action before looking again.
-pub const SETTLE_FRAMES: u64 = 20;
-
 struct Job {
     model: String,
     max_tokens: u32,
@@ -36,9 +33,11 @@ struct Job {
 #[derive(Clone)]
 struct Shared {
     vision: Arc<AtomicBool>,
-    /// The latest frame and a count of frames seen.
+    /// The latest delivered frame.
     latest: Arc<Mutex<Option<Frame>>>,
-    frames: Arc<AtomicU64>,
+    /// Set by the worker when it needs a fresh frame; the card delivers one
+    /// and clears it. The whole point of the pull: false means no copy.
+    want: Arc<AtomicBool>,
 }
 
 pub struct Http {
@@ -62,7 +61,7 @@ impl Http {
         let (jobs, job_rx) = channel::<Job>();
         let (results, result_rx) = channel::<(u8, u8)>();
         let url = url.trim_end_matches('/').to_string();
-        let shared = Shared { vision: Arc::default(), latest: Arc::default(), frames: Arc::default() };
+        let shared = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default() };
         let worker_shared = shared.clone();
         // One long-lived worker: GENERATE on the emulation thread is just a
         // channel send (spawning a thread there can be preempted for >1 ms).
@@ -130,8 +129,11 @@ impl Backend for Http {
         self.rx.try_recv().ok()
     }
 
+    fn wants_frame(&self) -> bool {
+        self.shared.vision.load(Ordering::Relaxed) && self.shared.want.load(Ordering::Relaxed)
+    }
+
     fn frame(&mut self, px: &[u32], w: usize, h: usize) {
-        if !self.shared.vision.load(Ordering::Relaxed) { return; }
         // A memcpy under an uncontended lock; PNG work happens on the worker.
         if let Ok(mut f) = self.shared.latest.try_lock() {
             match &mut *f {
@@ -139,7 +141,18 @@ impl Backend for Http {
                 f => *f = Some((px.to_vec(), w, h)),
             }
         }
-        self.shared.frames.fetch_add(1, Ordering::Relaxed);
+        self.shared.want.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Ask the card for a fresh frame and wait for it (the emulation thread
+/// delivers one on its next frame wrap). No-op without vision.
+fn want_fresh(sh: &Shared, cancel: &AtomicBool) {
+    if !sh.vision.load(Ordering::Relaxed) { return; }
+    sh.want.store(true, Ordering::Relaxed);
+    let t = std::time::Instant::now();
+    while sh.want.load(Ordering::Relaxed) && !cancel.load(Ordering::Relaxed) && t.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(2));
     }
 }
 
@@ -167,6 +180,7 @@ fn latest(sh: &Shared) -> Option<Frame> {
 
 /// GENERATE: stream the answer back as TOKENS.
 fn chat(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>) -> Result<(), String> {
+    want_fresh(sh, &job.cancel);
     let body = request_body(&job.model, job.max_tokens, None, &job.prompt, latest(sh).as_ref());
     stream(url, &body, &job.cancel, &mut |t| { let _ = tx.send(Event::Tokens { text: to_ascii(t), last: false }); })?;
     if !job.cancel.load(Ordering::Relaxed) {
@@ -225,6 +239,7 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiv
     for _ in 0..MAX_STEPS {
         let user = format!("Goal: {}\nActions so far:\n{}", job.prompt,
             if history.is_empty() { "(none)".into() } else { history.join("\n") });
+        want_fresh(sh, &job.cancel); // a fresh look, after the last action settled
         let body = request_body(&job.model, job.max_tokens, Some(AGENT_SYSTEM), &user, latest(sh).as_ref());
         let mut content = String::new();
         stream(url, &body, &job.cancel, &mut |t| content.push_str(t))?;
@@ -246,13 +261,6 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiv
                     history.push(format!("- key {}: {v}", key_name(k)));
                 }
             }
-        }
-        // Let the screen catch up before looking again.
-        let seen = sh.frames.load(Ordering::Relaxed);
-        let t = std::time::Instant::now();
-        while sh.vision.load(Ordering::Relaxed) && sh.frames.load(Ordering::Relaxed) < seen + SETTLE_FRAMES && t.elapsed() < Duration::from_secs(10) {
-            if job.cancel.load(Ordering::Relaxed) { return Ok(()); }
-            std::thread::sleep(Duration::from_millis(5));
         }
     }
     let _ = tx.send(Event::Tokens { text: b"STEP LIMIT".to_vec(), last: true });
