@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 
 use eframe::egui;
+use iigs::crt::Monitor;
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
@@ -112,6 +113,9 @@ struct Config {
     disks: [Option<String>; 2],
     ram_kb: usize,
     joystick: bool,
+    /// The monitor look (display only; the agent sees clean pixels).
+    #[serde(default)]
+    crt: Monitor,
     changes: Changes,
     /// Older settings: the goal alone (see `migrate`).
     #[serde(default, skip_serializing)]
@@ -129,6 +133,7 @@ impl Config {
             disks: [None, None],
             ram_kb: 1152,
             joystick: false,
+            crt: Monitor::Clean,
             changes: Changes::PrivateCopy,
             agent_goal: None,
             agent: None,
@@ -197,6 +202,10 @@ fn private_copy(cfg: &Config, original: &str) -> Result<PathBuf, String> {
 }
 
 /// Where a machine's output (the agent's log among it) goes.
+fn crt_args(m: Monitor) -> Vec<String> {
+    if m == Monitor::Clean { vec![] } else { vec!["--crt".into(), m.name().into()] }
+}
+
 fn log_path(cfg: &Config) -> PathBuf {
     support_dir().join("logs").join(format!("{}.log", safe_dir_name(&cfg.name)))
 }
@@ -228,6 +237,7 @@ fn launch(cfg: &Config) -> Result<Child, String> {
     if cfg.joystick {
         cmd.arg("--joystick");
     }
+    cmd.args(crt_args(cfg.crt));
     if let Some(a) = &cfg.agent {
         let (args, env) = agent_launch(a, &tokens_file())?;
         cmd.args(args);
@@ -432,6 +442,20 @@ impl App {
                 });
             ui.end_row();
 
+            ui.label("Monitor");
+            egui::ComboBox::from_id_salt("crt")
+                .selected_text(cfg.crt.label())
+                .show_ui(ui, |ui| {
+                    for m in Monitor::ALL {
+                        if ui.selectable_value(&mut cfg.crt, m, m.label()).changed() {
+                            changed = true;
+                        }
+                    }
+                })
+                .response
+                .on_hover_text("The look of the screen. Display only: the agent always sees clean pixels. F10 cycles while running.");
+            ui.end_row();
+
             ui.label("Disk changes");
             ui.vertical(|ui| {
                 for (v, label, tip) in [
@@ -564,7 +588,7 @@ impl App {
 
         ui.add_space(10.0);
         ui.collapsing("Keys inside the emulator", |ui| {
-            ui.label("F12: Reset    F11: joystick mode on/off");
+            ui.label("F12: Reset    F11: joystick mode on/off    F10: next monitor look");
             ui.label("Control+Command: capture / release the mouse");
             ui.label("Command = Open-Apple, Option = Option (joystick buttons 0 / 1)");
         });
@@ -624,6 +648,15 @@ mod tests {
         let back: Saved = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(back.configs[0].disks[1].as_deref(), Some("/x/b.po"));
         assert_eq!(back.configs[0].changes, Changes::Original);
+    }
+
+    #[test]
+    fn the_monitor_look_is_a_flag_and_old_configs_get_clean_pixels() {
+        let old = r#"{"configs":[{"name":"a","rom":null,"disks":[null,null],"ram_kb":1152,"joystick":false,"changes":"Discard"}],"selected":0}"#;
+        let saved: Saved = serde_json::from_str(old).unwrap();
+        assert_eq!(saved.configs[0].crt, Monitor::Clean);
+        assert!(crt_args(Monitor::Clean).is_empty());
+        assert_eq!(crt_args(Monitor::Amber), ["--crt", "amber"]);
     }
 
     #[test]

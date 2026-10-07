@@ -22,6 +22,8 @@ const USAGE: &str = "usage: iigs [--rom FILE] [--disk FILE] [--disk2 FILE] [--ra
                     (default: images are never modified)
 
   --joystick        start in joystick mode (F11 toggles)
+  --crt NAME        monitor look: clean, rgb, composite, green, amber, white
+                    (F10 cycles; display only, the agent sees clean pixels)
   --pythia          plug the Pythia AI card into slot 4
   --agent GOAL      boot ROM 01 to Applesoft and let the agent pursue GOAL
                     (implies --pythia; Http backend via PYTHIA_URL/_MODEL/
@@ -36,6 +38,7 @@ const USAGE: &str = "usage: iigs [--rom FILE] [--disk FILE] [--disk2 FILE] [--ra
                     gets peek/poke (memory only; never $C000-$CFFF)
 
 Keys: F12 = Reset, Cmd = Open-Apple, Option = Option.
+F10 = next monitor look.
 F11 = joystick mode: arrows move the stick, Open-Apple/Option are buttons 0/1.
 Control+Command = capture/release the mouse (raw relative movement).";
 
@@ -58,10 +61,11 @@ struct Args {
     agent_keyboard: bool,
     /// Per-program notes for the agent's system prompt.
     agent_notes: Option<String>,
+    crt: iigs::crt::Monitor,
 }
 
 fn parse_args() -> Result<Args, String> {
-    let mut a = Args { rom: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None, writeback: false, joystick: false, pythia: false, agent: None, agent_steps: 40, agent_dma: false, agent_keyboard: false, agent_notes: None };
+    let mut a = Args { rom: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None, writeback: false, joystick: false, pythia: false, agent: None, agent_steps: 40, agent_dma: false, agent_keyboard: false, agent_notes: None, crt: Default::default() };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         let mut val = || it.next().ok_or(format!("{arg} needs a value"));
@@ -81,6 +85,10 @@ fn parse_args() -> Result<Args, String> {
             "--agent-dma" => a.agent_dma = true,
             "--agent-keyboard" => a.agent_keyboard = true,
             "--agent-notes" => a.agent_notes = Some(val()?),
+            "--crt" => {
+                let v = val()?;
+                a.crt = iigs::crt::Monitor::from_name(&v).ok_or_else(|| format!("--crt: unknown monitor {v}"))?;
+            }
             "--agent-steps" => a.agent_steps = val()?.parse().map_err(|e| format!("--agent-steps: {e}"))?,
             "-h" | "--help" => return Err(USAGE.into()),
             _ => return Err(format!("unknown argument {arg}\n{USAGE}")),
@@ -338,6 +346,7 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
     let mut panel = iigs::agent_panel::Panel::new(panel_w.max(100));
     let mut agent_log: Option<iigs::agent_panel::AgentLog> = None;
     let mut joystick = args.joystick;
+    let mut crt = iigs::crt::Crt::new(args.crt);
     let mut capture = capture::Capture::default();
     let mut chord_was_down = false;
     let mut title = String::new();
@@ -416,6 +425,13 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
         for k in window.get_keys_pressed(KeyRepeat::Yes) {
             if k == Key::F12 {
                 m.reset();
+                continue;
+            }
+            if k == Key::F10 {
+                let all = iigs::crt::Monitor::ALL;
+                let i = all.iter().position(|&m| m == crt.monitor()).unwrap_or(0);
+                crt = iigs::crt::Crt::new(all[(i + 1) % all.len()]);
+                eprintln!("monitor: {}", crt.monitor().label());
                 continue;
             }
             if k == Key::F11 {
@@ -507,10 +523,9 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
             let mut a = audio.lock().unwrap();
             a.q.extend(m.sys.sound.samples.drain(..));
         }
-        for (y, row) in m.sys.fb.chunks(FB_W).enumerate() {
-            screen[(2 * y) * win_w..(2 * y) * win_w + FB_W].copy_from_slice(row);
-            screen[(2 * y + 1) * win_w..(2 * y + 1) * win_w + FB_W].copy_from_slice(row);
-        }
+        // The agent's vision tap has already read `fb` inside run_frame;
+        // the monitor look is for the window only.
+        crt.render(&m.sys.fb, FB_W, FB_H, &mut screen, win_w);
         if let Some(slot) = agent_slot {
             match iigs::pythia_host::pump(m, slot) {
                 iigs::pythia_host::Step::Done(a) => {
