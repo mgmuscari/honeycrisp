@@ -256,6 +256,22 @@ pub fn grant_input(m: &mut Machine, slot: u8) -> u8 {
     m.sys.read(dev + 8)
 }
 
+/// The user's message after a session ended, framed so the agent knows what
+/// came before. (The card's own history of steps rides along as context.)
+pub fn follow_up_prompt(message: &str, goal: &str, outcome: &str) -> String {
+    format!("Earlier goal: {goal}\nYou finished it: {outcome}\n\nThe user now asks: {message}")
+}
+
+/// Start another agent session on `slot`'s card after the last one ended:
+/// grant `caps` again, give the agent back its way to type (the Applesoft
+/// key hook, or the ADB keyboard), and send `prompt`.
+pub fn follow_up(m: &mut Machine, slot: u8, caps: u8, keyboard: bool, prompt: &str) {
+    grant(m, slot, caps);
+    if keyboard { use_hardware_keyboard(m) } else { install_input_hook(m) }
+    request(m, slot, op::PROMPT, prompt.as_bytes());
+    request(m, slot, op::AGENT, b"");
+}
+
 /// Tell the card which memory the agent must never touch (the hook + queue).
 pub fn declare_driver_memory(m: &mut Machine, slot: u8) {
     let rec = [
@@ -924,5 +940,30 @@ mod tests {
         assert!(!strobe, "the $C000 keyboard strobe was set");
         let s = screen(&m);
         assert!(s.contains("PRINT 2+2") && s.lines().any(|l| l.trim() == "4"), "{s}");
+    }
+
+    #[test]
+    fn after_done_a_follow_up_starts_a_new_session_on_the_same_card() {
+        let Some(mut m) = scripted_agent(&[]) else {
+            eprintln!("skipped: needs roms/rom01.bin");
+            return;
+        };
+        let run = |m: &mut Machine| -> Option<String> {
+            for _ in 0..600 {
+                m.run_frame();
+                if let Step::Done(a) = pump(m, 4) { return Some(a); }
+            }
+            None
+        };
+        assert!(run(&mut m).is_some(), "the first session ends");
+        release_input(&mut m);
+        follow_up(&mut m, 4, CAP_INPUT, false, &follow_up_prompt("write a second program", "compute 2+2", "done"));
+        assert!(run(&mut m).is_some(), "and a follow-up runs to its own end");
+    }
+
+    #[test]
+    fn a_follow_up_reminds_the_agent_what_came_before() {
+        let p = follow_up_prompt("now make it print 5", "print 4", "printed 4");
+        assert!(p.contains("now make it print 5") && p.contains("print 4") && p.contains("printed 4"), "{p}");
     }
 }

@@ -54,7 +54,7 @@ const USAGE: &str = "usage: honeycrisp [--rom FILE] [--disk FILE] [--disk2 FILE]
                     gets peek/poke (memory only; never $C000-$CFFF)
 
 Keys: F12 = Reset, Cmd = Open-Apple, Option = Option.
-F7 = ROM self-test, F8 = full screen, F9 = tube condition, F10 = monitor look.
+F6 = message the agent once it has finished, F7 = ROM self-test, F8 = full screen, F9 = tube condition, F10 = monitor look.
 F11 = joystick mode: arrows move the stick, Open-Apple/Option are buttons 0/1.
 Control+Command = capture/release the mouse (raw relative movement).";
 
@@ -470,6 +470,9 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
     // Agent demo: boot ROM 01 to Applesoft, plug in the Http-backed card,
     // grant input (code-equivalent), and let the agent pursue the goal.
     let mut agent_slot = None;
+    // What the agent was last asked, for a follow-up message after it ends.
+    let mut last_goal = args.agent.clone().unwrap_or_default();
+    let mut panel_click_was = false;
     if let Some(goal) = &args.agent {
         use honeycrisp::pythia_host as host;
         if !args.agent_keyboard {
@@ -547,6 +550,7 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
             match k {
                 Key::F12 => m.reset(),
                 Key::F7 => self_test.trigger(),
+                Key::F6 if args.agent.is_some() && agent_slot.is_none() => panel.start_input(),
                 Key::F11 => joystick = !joystick,
                 Key::F10 => {
                     let all = honeycrisp::crt::Monitor::ALL;
@@ -569,7 +573,36 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
             fullscreen::toggle(&window);
         }
         for k in window.get_keys_pressed(KeyRepeat::Yes) {
-            if matches!(k, Key::F7 | Key::F8 | Key::F9 | Key::F10 | Key::F11 | Key::F12) {
+            if matches!(k, Key::F6 | Key::F7 | Key::F8 | Key::F9 | Key::F10 | Key::F11 | Key::F12) {
+                continue;
+            }
+            // Typing a message to the agent: the keys are the panel's.
+            if panel.composing() {
+                match k {
+                    Key::Enter | Key::NumPadEnter => {
+                        if let Some(msg) = panel.take_input() {
+                            use honeycrisp::pythia_host as host;
+                            use honeycrisp::slot::pythia::{CAP_DMA, CAP_INPUT};
+                            let outcome = agent_end.clone().unwrap_or_default();
+                            let prompt = host::follow_up_prompt(&msg, &last_goal, &outcome);
+                            let caps = if args.agent_dma { host::arm_dma(m, 4); CAP_INPUT | CAP_DMA } else { CAP_INPUT };
+                            host::follow_up(m, 4, caps, args.agent_keyboard, &prompt);
+                            panel.push(honeycrisp::agent_panel::Kind::Info, &format!("you: {msg}"), win_h);
+                            eprintln!("[pythia] follow-up: {msg}");
+                            last_goal = msg;
+                            agent_slot = Some(4u8);
+                            agent_end = None;
+                            agent_since = Instant::now();
+                        }
+                    }
+                    Key::Escape => panel.cancel_input(),
+                    Key::Backspace | Key::Delete => panel.backspace(),
+                    _ => {
+                        if let Some(c) = ascii_for(k, shift || caps, false).or_else(|| shifted_symbol(k, shift)).or_else(|| keypad_char(k)) {
+                            panel.type_char(c as char);
+                        }
+                    }
+                }
                 continue;
             }
             if joystick && arrows.contains(&k) {
@@ -581,8 +614,10 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
                 m.sys.adb.key_up();
             }
         }
-        m.sys.adb.keys_down = window.get_keys().iter().filter(|k| keypad_char(**k).is_some() || ascii_for(**k, false, false).is_some()
-            || shifted_symbol(**k, false).is_some()).count() as u32;
+        m.sys.adb.keys_down = if panel.composing() { 0 } else {
+            window.get_keys().iter().filter(|k| keypad_char(**k).is_some() || ascii_for(**k, false, false).is_some()
+                || shifted_symbol(**k, false).is_some()).count() as u32
+        };
         // Joystick mode: arrows deflect paddles 0/1 fully; centred at rest.
         // The fire buttons are Open-Apple/Option, wired to $C061/$C062.
         if joystick {
@@ -638,10 +673,14 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
                 }
                 if button && panel.on_bar(bx - FB_W, panel_w) {
                     panel.drag_to(by.min(win_h - 1), win_h);
+                } else if button && !panel_click_was && args.agent.is_some() && agent_slot.is_none() {
+                    // A click in the log after the agent has ended: write to it.
+                    panel.start_input();
                 }
             } else {
                 m.mouse_to(bx as i32, (by / 2) as i32, button);
             }
+            panel_click_was = button;
             let inside = window.get_mouse_pos(MouseMode::Discard).is_some();
             window.set_cursor_visibility(!(inside && m.guest_pointer().is_some()));
         }
@@ -665,6 +704,7 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
                 honeycrisp::pythia_host::Step::Done(a) => {
                     eprintln!("[pythia] done: {a}");
                     panel.push(honeycrisp::agent_panel::Kind::End, &format!("done: {a}  (keyboard is yours)"), win_h);
+                    panel.push(honeycrisp::agent_panel::Kind::Info, "F6 or click here to send the agent a message", win_h);
                     agent_slot = None;
                     agent_end = Some(format!("done: {a}"));
                     honeycrisp::pythia_host::release_input(m);
@@ -672,6 +712,7 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
                 honeycrisp::pythia_host::Step::Failed(e) => {
                     eprintln!("[pythia] error: {e}");
                     panel.push(honeycrisp::agent_panel::Kind::Problem, &format!("failed: {e}  (keyboard is yours)"), win_h);
+                    panel.push(honeycrisp::agent_panel::Kind::Info, "F6 or click here to send the agent a message", win_h);
                     agent_slot = None;
                     agent_end = Some(format!("failed: {e} (see terminal)"));
                     honeycrisp::pythia_host::release_input(m);

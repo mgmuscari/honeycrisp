@@ -18,6 +18,9 @@ pub const CELL_W: usize = 7;
 pub const CELL_H: usize = 16;
 pub const BAR_W: usize = 10;
 const MAX_LINES: usize = 5000;
+/// Rows the input line takes from the log while composing: a rule and the text.
+const INPUT_ROWS: usize = 2;
+pub const INPUT_FG: u32 = 0xFFFFFF;
 
 pub struct Panel {
     lines: Vec<(Kind, String)>,
@@ -26,11 +29,13 @@ pub struct Panel {
     top: usize,
     /// Stuck to the newest line until the user scrolls up.
     follow: bool,
+    /// Some = the user is typing a message to the agent.
+    input: Option<String>,
 }
 
 impl Panel {
     pub fn new(width: usize) -> Self {
-        Panel { lines: Vec::new(), cols: ((width - BAR_W - 6) / CELL_W).max(10), top: 0, follow: true }
+        Panel { lines: Vec::new(), cols: ((width - BAR_W - 6) / CELL_W).max(10), top: 0, follow: true, input: None }
     }
 
     pub fn rows(height: usize) -> usize { (height - 4) / CELL_H }
@@ -51,7 +56,42 @@ impl Panel {
         if self.follow { self.top = self.max_top(height); }
     }
 
-    fn max_top(&self, height: usize) -> usize { self.lines.len().saturating_sub(Self::rows(height)) }
+    /// Rows left for the log (fewer while a message is being typed).
+    fn log_rows(&self, height: usize) -> usize {
+        Self::rows(height).saturating_sub(if self.input.is_some() { INPUT_ROWS } else { 0 })
+    }
+
+    fn max_top(&self, height: usize) -> usize { self.lines.len().saturating_sub(self.log_rows(height)) }
+
+    pub fn composing(&self) -> bool {
+        self.input.is_some()
+    }
+
+    /// Open the input line for a message to the agent.
+    pub fn start_input(&mut self) {
+        self.input.get_or_insert_with(String::new);
+    }
+
+    pub fn type_char(&mut self, c: char) {
+        if let Some(s) = &mut self.input { if c.is_ascii() && !c.is_ascii_control() { s.push(c); } }
+    }
+
+    pub fn backspace(&mut self) {
+        if let Some(s) = &mut self.input { s.pop(); }
+    }
+
+    pub fn input_line(&self) -> Option<&str> {
+        self.input.as_deref()
+    }
+
+    /// Return pressed: the message, if there is one; the line closes.
+    pub fn take_input(&mut self) -> Option<String> {
+        self.input.take().filter(|s| !s.trim().is_empty())
+    }
+
+    pub fn cancel_input(&mut self) {
+        self.input = None;
+    }
 
     /// Wheel or drag: move by `lines` (negative = up, into history).
     pub fn scroll(&mut self, lines: isize, height: usize) {
@@ -63,7 +103,7 @@ impl Panel {
     /// Scrollbar thumb as (y, h) in panel pixels.
     pub fn thumb(&self, height: usize) -> (usize, usize) {
         let total = self.lines.len().max(1);
-        let rows = Self::rows(height).min(total);
+        let rows = self.log_rows(height).min(total);
         let h = (height * rows / total).max(12).min(height);
         let max = self.max_top(height);
         let y = if max == 0 { 0 } else { (height - h) * self.top / max };
@@ -81,8 +121,10 @@ impl Panel {
     }
 
     pub fn visible(&self, height: usize) -> &[(Kind, String)] {
-        let end = (self.top + Self::rows(height)).min(self.lines.len());
-        &self.lines[self.top..end]
+        // Following: the newest lines, however many rows the log has now.
+        let top = if self.follow { self.max_top(height) } else { self.top.min(self.max_top(height)) };
+        let end = (top + self.log_rows(height)).min(self.lines.len());
+        &self.lines[top..end]
     }
 
     /// Draw into `buf` (row stride `stride`) at x0, as `width`×`height`.
@@ -109,6 +151,28 @@ impl Panel {
                             let y = 2 + r * CELL_H + gy * 2;
                             buf[y * stride + x] = fg;
                             buf[(y + 1) * stride + x] = fg;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(text) = &self.input {
+            let rule = height - INPUT_ROWS * CELL_H + CELL_H / 2;
+            buf[rule * stride + x0 + 4..rule * stride + x0 + width - BAR_W].fill(0x3A4048);
+            // The tail of the message, if it's longer than the line.
+            let line = format!("> {text}_");
+            let fit = self.cols;
+            let shown = &line[line.len().saturating_sub(fit)..];
+            let y0 = height - CELL_H;
+            for (c, ch) in shown.bytes().enumerate() {
+                for gy in 0..8 {
+                    let bits = font.row(ch, gy);
+                    for gx in 0..CELL_W {
+                        if bits & (0x40 >> gx) != 0 {
+                            let x = x0 + 4 + c * CELL_W + gx;
+                            let y = y0 + gy * 2;
+                            buf[y * stride + x] = INPUT_FG;
+                            buf[(y + 1) * stride + x] = INPUT_FG;
                         }
                     }
                 }
@@ -195,5 +259,36 @@ mod tests {
         p.draw(&mut buf, 300, 0, 300, H, &Font::load());
         assert!(buf.iter().any(|&c| c == 0xFF7A6E), "problem text drawn in its colour");
         assert!(buf.iter().any(|&c| c == 0x6A7380), "thumb drawn");
+    }
+
+    #[test]
+    fn a_message_is_typed_into_the_bottom_rows_and_taken_on_return() {
+        let mut p = Panel::new(300);
+        for i in 0..30 { p.push(Kind::Action, &format!("step {i}"), H); }
+        assert!(!p.composing());
+        p.start_input();
+        assert!(p.composing());
+        for c in "make it fasterX".chars() { p.type_char(c); }
+        p.backspace();
+        // The log gives up its bottom rows to the input line, still showing the newest entry.
+        assert!(p.visible(H).len() < Panel::rows(H));
+        assert!(p.visible(H).iter().any(|(_, l)| l == "> step 29"));
+        assert_eq!(p.input_line(), Some("make it faster"));
+        assert_eq!(p.take_input().as_deref(), Some("make it faster"));
+        assert!(!p.composing());
+        p.start_input();
+        p.cancel_input();
+        assert_eq!(p.take_input(), None);
+    }
+
+    #[test]
+    fn the_input_line_draws() {
+        let mut p = Panel::new(300);
+        p.start_input();
+        for c in "hello".chars() { p.type_char(c); }
+        let mut buf = vec![0u32; 300 * H];
+        p.draw(&mut buf, 300, 0, 300, H, &Font::load());
+        let bottom = &buf[(H - CELL_H) * 300..];
+        assert!(bottom.iter().any(|&px| px == INPUT_FG), "the typed text is on the bottom row");
     }
 }
