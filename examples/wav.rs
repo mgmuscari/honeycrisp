@@ -1,7 +1,7 @@
 //! Debug aid: boot headless and write the audio output to a WAV file,
 //! plus a per-second log of which DOC oscillators were running.
 //! cargo run --release --example wav -- ROM DISK FRAMES OUT.wav
-use iigs::machine::{normalize_rom, Machine};
+use honeycrisp::machine::{normalize_rom, Machine};
 use std::io::Write;
 
 fn main() {
@@ -33,7 +33,7 @@ fn main() {
     }
     let mut w = std::fs::File::create(&a[4]).unwrap();
     let n = all.len() as u32;
-    let rate = iigs::sound::OUT_RATE;
+    let rate = honeycrisp::sound::OUT_RATE;
     w.write_all(b"RIFF").unwrap(); w.write_all(&(36 + n * 2).to_le_bytes()).unwrap();
     w.write_all(b"WAVEfmt ").unwrap(); w.write_all(&16u32.to_le_bytes()).unwrap();
     w.write_all(&1u16.to_le_bytes()).unwrap(); w.write_all(&1u16.to_le_bytes()).unwrap();

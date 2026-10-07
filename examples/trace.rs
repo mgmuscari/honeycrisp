@@ -1,6 +1,6 @@
 //! Debug aid: boot a ROM, run N frames, then trace the next instructions
 //! and the I/O they touch.  cargo run --release --example trace -- ROM FRAMES [INSNS] [DISK]
-use iigs::machine::{normalize_rom, Machine};
+use honeycrisp::machine::{normalize_rom, Machine};
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();

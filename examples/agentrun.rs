@@ -1,11 +1,11 @@
 //! Debug aid: the Applesoft agent demo headless against the real backend,
 //! with a watchdog that dumps card state when typing stalls.
-use iigs::machine::{normalize_rom, Machine};
-use iigs::pythia_host::*;
-use iigs::slot::pythia::http::Http;
-use iigs::slot::pythia::{op, Pythia};
+use honeycrisp::machine::{normalize_rom, Machine};
+use honeycrisp::pythia_host::*;
+use honeycrisp::slot::pythia::http::Http;
+use honeycrisp::slot::pythia::{op, Pythia};
 use std::time::Instant;
-use iigs::cpu::Bus;
+use honeycrisp::cpu::Bus;
 fn main() {
     let goal = std::env::args().nth(1).unwrap();
     let mut m = Machine::new(normalize_rom(std::fs::read("roms/rom01.bin").unwrap()), 18);

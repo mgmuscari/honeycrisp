@@ -4,8 +4,8 @@
 //! length (highest program-stream address it reads, +1). For non-control-flow
 //! instructions PC must also advance by exactly that length.
 
-use iigs::asm::assemble;
-use iigs::cpu::{flag, Bus, Cpu};
+use honeycrisp::asm::assemble;
+use honeycrisp::cpu::{flag, Bus, Cpu};
 
 const ORG: u32 = 0x02_8000;
 

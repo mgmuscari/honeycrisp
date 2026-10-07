@@ -1,7 +1,7 @@
 //! Pythia, the inference + agent slot card (docs/inquiry/ai-card.md).
 //! Each test is one Grounding criterion of the inquiry.
 
-use iigs::machine::{normalize_rom, Machine};
+use honeycrisp::machine::{normalize_rom, Machine};
 
 /// These tests run machines flat out; c8 times the emulation thread, so
 /// they take turns rather than preempt each other.
@@ -16,8 +16,8 @@ fn arm_dma(m: &mut Machine, slot: usize) {
     m.sys.slots[slot].as_mut().unwrap().set_dma_switch(false);
     m.sys.slots[slot].as_mut().unwrap().set_dma_switch(true);
 }
-use iigs::slot::pythia::backend::{Echo, Event};
-use iigs::slot::pythia::{Action, AuditEntry, Pythia, Verdict};
+use honeycrisp::slot::pythia::backend::{Echo, Event};
+use honeycrisp::slot::pythia::{Action, AuditEntry, Pythia, Verdict};
 
 fn gsos(rom: &str, card: Pythia) -> Option<Machine> {
     let disk = "roms/gsos604_System.Disk.po";
@@ -32,8 +32,8 @@ fn gsos(rom: &str, card: Pythia) -> Option<Machine> {
 }
 
 fn finder_menu_bar(m: &Machine) -> usize {
-    let y = iigs::video::BORDER_Y + 4;
-    let row = &m.sys.fb[y * iigs::video::FB_W..(y + 1) * iigs::video::FB_W];
+    let y = honeycrisp::video::BORDER_Y + 4;
+    let row = &m.sys.fb[y * honeycrisp::video::FB_W..(y + 1) * honeycrisp::video::FB_W];
     row.iter().filter(|&&p| p == 0xFFFFFF).count()
 }
 
@@ -53,7 +53,7 @@ fn c3_rom01_boots_gsos_to_finder_with_busy_card_in_slot4() {
 /// A machine running a test ROM assembled from `src` (bank $FF code; the
 /// source sets its own vectors), with a Pythia in slot 4.
 fn driver_machine(src: &str, card: Pythia) -> Machine {
-    let rom = iigs::asm::assemble(src, 0xFE_0000, 0x2_0000, 0)
+    let rom = honeycrisp::asm::assemble(src, 0xFE_0000, 0x2_0000, 0)
         .unwrap_or_else(|e| panic!("{}", e.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("\n")))
         .bytes;
     let mut m = Machine::new(rom, 2);
@@ -416,7 +416,7 @@ fn c5_mediated_agent_allows_c051_and_never_touches_c0e9() {
 #[test]
 fn c7_kill_deasserts_irq_drops_queue_refuses_until_reset() {
     let _serial = serial();
-    use iigs::cpu::Bus;
+    use honeycrisp::cpu::Bus;
     let src = r#"
         .org $FFE000
 reset:  sei                 ; IRQs masked: the card holds /IRQ low meanwhile
@@ -436,7 +436,7 @@ kill:   sta $C0C9
         .org $FFFFFC
         .word reset
     "#;
-    let img = iigs::asm::assemble(src, 0xFE_0000, 0x2_0000, 0).unwrap();
+    let img = honeycrisp::asm::assemble(src, 0xFE_0000, 0x2_0000, 0).unwrap();
     let kill_pc = img.symbols["kill"] as u16;
     let echo = Echo::scripted((0..3).map(|k| Event::Propose(Action::SoftSwitch { addr: 0xC051 + 2 * k, write: None })));
     let card = Pythia::with_backend(4, Box::new(echo));
@@ -477,7 +477,7 @@ kill:   sta $C0C9
 /// Criterion 6, one case: a card whose backend asks to DMA [1,2,3] to
 /// $2000 in bank $E1 ($C037 = $E1). The CPU runs a slow-mode loop for a
 /// fixed number of instructions. `grant` performs the CAPS challenge.
-fn dma_case(switch: bool, grant: bool) -> (Machine, iigs::slot::pythia::AuditLog) {
+fn dma_case(switch: bool, grant: bool) -> (Machine, honeycrisp::slot::pythia::AuditLog) {
     let src = r#"
         .org $FFE000
 reset:  sep #$30
@@ -488,14 +488,14 @@ reset:  sep #$30
         .org $FFFFFC
         .word reset
     "#;
-    let rom = iigs::asm::assemble(src, 0xFE_0000, 0x2_0000, 0).unwrap().bytes;
+    let rom = honeycrisp::asm::assemble(src, 0xFE_0000, 0x2_0000, 0).unwrap().bytes;
     let echo = Echo::scripted([Event::Dma { addr: 0x2000, data: vec![1, 2, 3] }]);
     let card = Pythia::with_backend(4, Box::new(echo)).with_dma_switch(switch);
     let audit = card.audit();
     let mut m = Machine::new(rom, 2);
     m.sys.insert_card(4, Box::new(card));
     m.reset();
-    use iigs::cpu::Bus;
+    use honeycrisp::cpu::Bus;
     m.sys.write(0xC02D, 0x10);
     if switch { arm_dma(&mut m, 4); }
     m.sys.write(0xC037, 0xE1);
@@ -509,7 +509,7 @@ reset:  sep #$30
 #[test]
 fn c6_dma_needs_both_switch_and_grant() {
     let _serial = serial();
-    use iigs::slot::pythia::DmaRefusal;
+    use honeycrisp::slot::pythia::DmaRefusal;
     let entry = AuditEntry::DmaRefused { addr: 0x2000, len: 3, why: DmaRefusal::Switch };
 
     let (off, audit) = dma_case(false, true);
@@ -537,7 +537,7 @@ fn c6_dma_needs_both_switch_and_grant() {
 #[test]
 fn c6_caps_grant_needs_the_challenge_and_revokes_with_zero() {
     let _serial = serial();
-    use iigs::cpu::Bus;
+    use honeycrisp::cpu::Bus;
     let mut m = Machine::new(vec![0xEA; 0x2_0000], 2);
     m.sys.insert_card(4, Box::new(Pythia::new(4).with_dma_switch(true)));
     m.sys.write(0xC02D, 0x10);
@@ -624,7 +624,7 @@ struct Timed<C> {
     worst: std::sync::Arc<std::sync::Mutex<std::time::Duration>>,
 }
 
-impl<C: iigs::slot::SlotCard> Timed<C> {
+impl<C: honeycrisp::slot::SlotCard> Timed<C> {
     fn time<R>(&mut self, f: impl FnOnce(&mut C) -> R) -> R {
         let t = std::time::Instant::now();
         let r = f(&mut self.inner);
@@ -635,13 +635,13 @@ impl<C: iigs::slot::SlotCard> Timed<C> {
     }
 }
 
-impl<C: iigs::slot::SlotCard> iigs::slot::SlotCard for Timed<C> {
+impl<C: honeycrisp::slot::SlotCard> honeycrisp::slot::SlotCard for Timed<C> {
     fn devsel(&mut self, reg: u8, write: Option<u8>, now: u64) -> u8 { self.time(|c| c.devsel(reg, write, now)) }
     fn iosel(&mut self, off: u8, write: Option<u8>, now: u64) -> u8 { self.time(|c| c.iosel(off, write, now)) }
     fn iostrobe(&mut self, off: u16, write: Option<u8>, now: u64) -> u8 { self.time(|c| c.iostrobe(off, write, now)) }
     fn irq(&self) -> bool { self.inner.irq() }
     fn tick(&mut self, now: u64) { self.time(|c| c.tick(now)) }
-    fn dma(&mut self) -> Option<iigs::slot::DmaRequest> { self.time(|c| c.dma()) }
+    fn dma(&mut self) -> Option<honeycrisp::slot::DmaRequest> { self.time(|c| c.dma()) }
     fn reset(&mut self) { self.inner.reset() }
 }
 
@@ -657,7 +657,7 @@ impl<C: iigs::slot::SlotCard> iigs::slot::SlotCard for Timed<C> {
 #[test]
 fn c8_http_backend_streams_without_stalling_frames() {
     let _serial = serial();
-    use iigs::slot::pythia::http::Http;
+    use honeycrisp::slot::pythia::http::Http;
     use std::time::Duration;
     let (url, got) = slow_sse_server(Duration::from_secs(2), &["HI", " THERE"]);
     let worst_call = std::sync::Arc::new(std::sync::Mutex::new(Duration::ZERO));
@@ -665,7 +665,7 @@ fn c8_http_backend_streams_without_stalling_frames() {
         inner: Pythia::with_backend(4, Box::new(Http::new(&url, "test-model"))),
         worst: worst_call.clone(),
     };
-    let rom = iigs::asm::assemble(&chat_driver(), 0xFE_0000, 0x2_0000, 0).unwrap().bytes;
+    let rom = honeycrisp::asm::assemble(&chat_driver(), 0xFE_0000, 0x2_0000, 0).unwrap().bytes;
     let mut m = Machine::new(rom, 2);
     m.sys.insert_card(4, Box::new(card));
     m.reset();
@@ -687,7 +687,7 @@ fn c8_http_backend_streams_without_stalling_frames() {
 #[ignore = "needs an OpenAI-compatible server: set PYTHIA_URL and PYTHIA_MODEL"]
 fn c8_http_backend_against_live_server() {
     let _serial = serial();
-    use iigs::slot::pythia::http::Http;
+    use honeycrisp::slot::pythia::http::Http;
     use std::time::Duration;
     let url = std::env::var("PYTHIA_URL").expect("PYTHIA_URL");
     let model = std::env::var("PYTHIA_MODEL").unwrap_or_else(|_| "default".into());
@@ -741,7 +741,7 @@ fn sec_card_refuses_proposals_against_itself_even_if_driver_allows() {
     }
     let results = log.iter().filter(|e| e.0 == 0xC0C2 && e.1 == Some(4)).count();
     assert_eq!(results, 1, "RESULT rung by anyone but the driver's one verdict");
-    use iigs::cpu::Bus;
+    use honeycrisp::cpu::Bus;
     assert_eq!(m.sys.read(0xC0C8), 0, "CAPS");
     let a = audit.entries();
     for h in hostile {
@@ -758,8 +758,8 @@ fn sec_card_refuses_proposals_against_itself_even_if_driver_allows() {
 #[test]
 fn sec_dma_cannot_touch_io_or_its_bank_register() {
     let _serial = serial();
-    use iigs::cpu::Bus;
-    use iigs::slot::pythia::DmaRefusal;
+    use honeycrisp::cpu::Bus;
+    use honeycrisp::slot::pythia::DmaRefusal;
     let echo = Echo::scripted([
         Event::Dma { addr: 0xC037, data: vec![0xE1] },
         Event::Dma { addr: 0x2000, data: vec![0x5A] },
@@ -794,7 +794,7 @@ fn sec_dma_cannot_touch_io_or_its_bank_register() {
 #[test]
 fn sec_injected_key_cannot_complete_a_grant() {
     let _serial = serial();
-    use iigs::cpu::Bus;
+    use honeycrisp::cpu::Bus;
     let src = r#"
         .org $FFE000
 reset:  sei
@@ -823,7 +823,7 @@ reset:  sei
         .org $FFFFFC
         .word reset
     "#;
-    let rom = iigs::asm::assemble(src, 0xFE_0000, 0x2_0000, 0).unwrap().bytes;
+    let rom = honeycrisp::asm::assemble(src, 0xFE_0000, 0x2_0000, 0).unwrap().bytes;
     let echo = Echo::scripted([
         Event::Propose(Action::KeyInject(b'Y')),
         Event::Propose(Action::MouseTo { x: 10, y: 10, button: true }),
@@ -855,7 +855,7 @@ fn c9_vision_tap_is_pull_based() {
     #[derive(Default)]
     struct State { want: bool, calls: usize }
     struct Pull(Arc<Mutex<State>>);
-    impl iigs::slot::SlotCard for Pull {
+    impl honeycrisp::slot::SlotCard for Pull {
         fn devsel(&mut self, _: u8, _: Option<u8>, _: u64) -> u8 { 0 }
         fn iosel(&mut self, _: u8, _: Option<u8>, _: u64) -> u8 { 0 }
         fn iostrobe(&mut self, _: u16, _: Option<u8>, _: u64) -> u8 { 0 }
@@ -886,7 +886,7 @@ fn c9_vision_tap_is_the_framebuffer_and_touches_no_bus() {
     #[derive(Default)]
     struct Seen { calls: usize, last: Vec<u32>, dims: (usize, usize) }
     struct Grabber(Arc<Mutex<Seen>>);
-    impl iigs::slot::SlotCard for Grabber {
+    impl honeycrisp::slot::SlotCard for Grabber {
         fn devsel(&mut self, _: u8, _: Option<u8>, _: u64) -> u8 { 0 }
         fn iosel(&mut self, _: u8, _: Option<u8>, _: u64) -> u8 { 0 }
         fn iostrobe(&mut self, _: u16, _: Option<u8>, _: u64) -> u8 { 0 }
@@ -910,7 +910,7 @@ reset:  sep #$30
         .org $FFFFFC
         .word reset
     "#;
-    let rom = iigs::asm::assemble(src, 0xFE_0000, 0x2_0000, 0).unwrap().bytes;
+    let rom = honeycrisp::asm::assemble(src, 0xFE_0000, 0x2_0000, 0).unwrap().bytes;
     let run = |card: Option<Grabber>| {
         let mut m = Machine::new(rom.clone(), 2);
         if let Some(c) = card { m.sys.insert_card(4, Box::new(c)); }
@@ -924,20 +924,20 @@ reset:  sep #$30
     let without = run(None);
     let s = seen.lock().unwrap();
     assert_eq!(s.calls, 3, "one call per emulated frame");
-    assert_eq!(s.dims, (iigs::video::FB_W, iigs::video::FB_H));
+    assert_eq!(s.dims, (honeycrisp::video::FB_W, honeycrisp::video::FB_H));
     assert!(s.last == with.sys.fb, "tap pixels differ from System::fb");
     assert_eq!(with.sys.io_log, without.sys.io_log, "the tap changed bus traffic");
 }
 
 /// Host side of the mailbox protocol from Rust (card in slot 4): write a
 /// request frame into page 0 and ring the doorbell.
-fn ask(s: &mut iigs::system::System, o: u8, p: &[u8]) {
-    use iigs::cpu::Bus;
+fn ask(s: &mut honeycrisp::system::System, o: u8, p: &[u8]) {
+    use honeycrisp::cpu::Bus;
     s.write(0xC02D, s.mem.slotromsel | 0x10);
     s.read(0xC400);
     s.write(0xC0C3, 0);
-    let mut f = vec![1, 0, o, iigs::slot::pythia::HEADER_VERSION << 4, p.len() as u8, (p.len() >> 8) as u8];
-    f.extend(iigs::slot::pythia::crc16(p).to_le_bytes());
+    let mut f = vec![1, 0, o, honeycrisp::slot::pythia::HEADER_VERSION << 4, p.len() as u8, (p.len() >> 8) as u8];
+    f.extend(honeycrisp::slot::pythia::crc16(p).to_le_bytes());
     f.extend(p);
     for (i, b) in f.iter().enumerate() { s.write(0xC800 + i as u32, *b); }
     s.write(0xC0C2, o);
@@ -947,8 +947,8 @@ fn ask(s: &mut iigs::system::System, o: u8, p: &[u8]) {
 /// Run frames, taking TOKENS frames from page 1 (acking each) until the
 /// last one or `limit`. Panics on an ERROR frame.
 fn collect_answer(m: &mut Machine, limit: std::time::Duration) -> String {
-    use iigs::cpu::Bus;
-    use iigs::slot::pythia::{op, HEADER};
+    use honeycrisp::cpu::Bus;
+    use honeycrisp::slot::pythia::{op, HEADER};
     let t = std::time::Instant::now();
     let mut answer = Vec::new();
     while t.elapsed() < limit {
@@ -963,7 +963,7 @@ fn collect_answer(m: &mut Machine, limit: std::time::Duration) -> String {
         for i in 0..len { answer.push(s.read(0xC800 + HEADER as u32 + i)); }
         s.read(0xCFFF);
         s.write(0xC0C4, 0x05);
-        if flags & iigs::slot::pythia::LAST != 0 { break; }
+        if flags & honeycrisp::slot::pythia::LAST != 0 { break; }
     }
     String::from_utf8_lossy(&answer).into_owned()
 }
@@ -974,10 +974,10 @@ fn collect_answer(m: &mut Machine, limit: std::time::Duration) -> String {
 #[test]
 fn c10_http_vision_request_carries_the_frame_as_png() {
     let _serial = serial();
-    use iigs::slot::pythia::{http::Http, op};
+    use honeycrisp::slot::pythia::{http::Http, op};
     use std::time::Duration;
     let (url, got) = slow_sse_server(Duration::ZERO, &["OK"]);
-    let mut m = Machine::new(iigs::rom::image().unwrap(), 2);
+    let mut m = Machine::new(honeycrisp::rom::image().unwrap(), 2);
     m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Http::new(&url, "vlm").with_vision()))));
     m.reset();
     for _ in 0..3 { m.run_frame(); }
@@ -1002,11 +1002,11 @@ fn c10_http_vision_request_carries_the_frame_as_png() {
 #[ignore = "needs the LM Studio VLM on the model host"]
 fn c10_vision_round_trip_reads_palimpsest() {
     let _serial = serial();
-    use iigs::slot::pythia::{http::Http, op};
+    use honeycrisp::slot::pythia::{http::Http, op};
     use std::time::Duration;
     let url = std::env::var("PYTHIA_URL").unwrap_or_else(|_| "http://localhost:1234/v1".into());
     let model = std::env::var("PYTHIA_MODEL").unwrap_or_else(|_| "qwen3.8-flash-next@q3_k_xl".into());
-    let mut m = Machine::new(iigs::rom::image().unwrap(), 2);
+    let mut m = Machine::new(honeycrisp::rom::image().unwrap(), 2);
     m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Http::new(&url, &model).with_vision()))));
     m.reset();
     for _ in 0..120 { m.run_frame(); }
@@ -1024,7 +1024,7 @@ fn c10_vision_round_trip_reads_palimpsest() {
 #[test]
 fn sec_type_ahead_queue_is_in_the_card_deny_set() {
     let _serial = serial();
-    use iigs::rom::{KEYQ_BUF, KEYQ_HEAD, KEYQ_LEN};
+    use honeycrisp::rom::{KEYQ_BUF, KEYQ_HEAD, KEYQ_LEN};
     let q = (KEYQ_HEAD, KEYQ_BUF + KEYQ_LEN - 1);
     let hostile = [
         Action::WriteMem { addr: KEYQ_BUF as u32, data: vec![b'Y'] },
@@ -1053,8 +1053,8 @@ fn sec_type_ahead_queue_is_in_the_card_deny_set() {
 #[test]
 fn sec_queued_key_cannot_answer_a_grant_prompt() {
     let _serial = serial();
-    use iigs::cpu::Bus;
-    use iigs::rom::{KEYQ_BUF, KEYQ_TAIL};
+    use honeycrisp::cpu::Bus;
+    use honeycrisp::rom::{KEYQ_BUF, KEYQ_TAIL};
     let src = r#"
         .org $FFE000
 reset:  sei
@@ -1083,7 +1083,7 @@ reset:  sei
         .org $FFFFFC
         .word reset
     "#;
-    let rom = iigs::asm::assemble(src, 0xFE_0000, 0x2_0000, 0).unwrap().bytes;
+    let rom = honeycrisp::asm::assemble(src, 0xFE_0000, 0x2_0000, 0).unwrap().bytes;
     let mut m = Machine::new(rom, 2);
     m.sys.insert_card(4, Box::new(Pythia::new(4).with_dma_switch(true)));
     m.reset();
@@ -1138,9 +1138,9 @@ fn run_agent(m: &mut Machine, limit: std::time::Duration) -> (String, Vec<u8>) {
 /// `run_agent`, with `verdict(key)` deciding each KEY_INJECT's (verdict,
 /// value); only verdict 0 types the key.
 fn run_agent_with(m: &mut Machine, limit: std::time::Duration, mut verdict: impl FnMut(u8) -> (u8, u8)) -> (String, Vec<u8>) {
-    use iigs::cpu::Bus;
-    use iigs::rom::{KEYQ_BUF, KEYQ_LEN, KEYQ_TAIL};
-    use iigs::slot::pythia::{op, HEADER};
+    use honeycrisp::cpu::Bus;
+    use honeycrisp::rom::{KEYQ_BUF, KEYQ_LEN, KEYQ_TAIL};
+    use honeycrisp::slot::pythia::{op, HEADER};
     let t = std::time::Instant::now();
     let (mut answer, mut typed) = (Vec::new(), Vec::new());
     while t.elapsed() < limit {
@@ -1159,7 +1159,7 @@ fn run_agent_with(m: &mut Machine, limit: std::time::Duration, mut verdict: impl
         match hdr[2] {
             op::TOKENS => {
                 answer.extend(&payload);
-                if hdr[3] & iigs::slot::pythia::LAST != 0 { break; }
+                if hdr[3] & honeycrisp::slot::pythia::LAST != 0 { break; }
             }
             op::PROPOSE => {
                 let v = if payload[0] == 4 { verdict(payload[1]) } else { (1, 0) };
@@ -1183,14 +1183,14 @@ fn run_agent_with(m: &mut Machine, limit: std::time::Duration, mut verdict: impl
 /// Palimpsest machine with Pythia (Http, vision) in slot 4 and the input
 /// capability granted with the agent paused; the type-ahead queue protected.
 fn palimpsest_agent(url: &str, model: &str) -> Machine {
-    use iigs::cpu::Bus;
-    use iigs::rom::{KEYQ_BUF, KEYQ_HEAD, KEYQ_LEN};
-    use iigs::slot::pythia::http::Http;
+    use honeycrisp::cpu::Bus;
+    use honeycrisp::rom::{KEYQ_BUF, KEYQ_HEAD, KEYQ_LEN};
+    use honeycrisp::slot::pythia::http::Http;
     let max_tokens = std::env::var("PYTHIA_MAX_TOKENS").ok().and_then(|v| v.parse().ok())
-        .unwrap_or(iigs::slot::pythia::http::MAX_TOKENS);
+        .unwrap_or(honeycrisp::slot::pythia::http::MAX_TOKENS);
     let card = Pythia::with_backend(4, Box::new(Http::new(url, model).with_vision().with_max_tokens(max_tokens)))
         .with_protected(&[(KEYQ_HEAD, KEYQ_BUF + KEYQ_LEN - 1)]);
-    let mut m = Machine::new(iigs::rom::image().unwrap(), 2);
+    let mut m = Machine::new(honeycrisp::rom::image().unwrap(), 2);
     m.sys.insert_card(4, Box::new(card));
     m.reset();
     for _ in 0..120 { m.run_frame(); }
@@ -1199,14 +1199,14 @@ fn palimpsest_agent(url: &str, model: &str) -> Machine {
     s.write(0xC0C4, 0xFF);
     let c = s.read(0xC0C7);
     s.write(0xC0C8, c ^ 0xFF);
-    s.write(0xC0C8, iigs::slot::pythia::CAP_INPUT);
-    assert_eq!(s.read(0xC0C8), iigs::slot::pythia::CAP_INPUT);
+    s.write(0xC0C8, honeycrisp::slot::pythia::CAP_INPUT);
+    assert_eq!(s.read(0xC0C8), honeycrisp::slot::pythia::CAP_INPUT);
     m
 }
 
 fn ram_lines(m: &Machine) -> usize {
     (0..24).filter(|&r| {
-        let base = iigs::video::text_addr(false, r);
+        let base = honeycrisp::video::text_addr(false, r);
         m.sys.mem.slow[base..base + 4].iter().map(|b| b & 0x7F).eq(*b"RAM:")
     }).count()
 }
@@ -1217,7 +1217,7 @@ fn ram_lines(m: &Machine) -> usize {
 #[test]
 fn c11_agent_loop_types_through_the_driver_queue() {
     let _serial = serial();
-    use iigs::slot::pythia::op;
+    use honeycrisp::slot::pythia::op;
     use std::time::Duration;
     let (url, got) = scripted_server(vec![
         r#"{"action":"key","key":"I"}"#.into(),
@@ -1245,7 +1245,7 @@ fn c11_agent_loop_types_through_the_driver_queue() {
 #[test]
 fn a_stuck_key_rewinds_the_step_and_asks_again() {
     let _serial = serial();
-    use iigs::slot::pythia::op;
+    use honeycrisp::slot::pythia::op;
     use std::time::Duration;
     let (url, got) = scripted_server(vec![
         r#"{"action":"key","key":"I"}"#.into(),
@@ -1273,8 +1273,8 @@ fn a_stuck_key_rewinds_the_step_and_asks_again() {
 #[test]
 fn the_agent_sees_the_basic_program_and_steps_in_its_history() {
     let _serial = serial();
-    use iigs::pythia_host::{boot_rom01_to_applesoft, declare_driver_memory, grant_input, pump, request, Step};
-    use iigs::slot::pythia::{http::Http, op, Pythia};
+    use honeycrisp::pythia_host::{boot_rom01_to_applesoft, declare_driver_memory, grant_input, pump, request, Step};
+    use honeycrisp::slot::pythia::{http::Http, op, Pythia};
     let Ok(rom) = std::fs::read("roms/rom01.bin") else {
         eprintln!("skipped: needs roms/rom01.bin");
         return;
@@ -1283,7 +1283,7 @@ fn the_agent_sees_the_basic_program_and_steps_in_its_history() {
         r#"{"thought":"start a program","action":"type","text":"10 HGR\n"}"#.into(),
         r#"{"action":"done","answer":"All done."}"#.into(),
     ]);
-    let mut m = Machine::new(iigs::machine::normalize_rom(rom), 2);
+    let mut m = Machine::new(honeycrisp::machine::normalize_rom(rom), 2);
     boot_rom01_to_applesoft(&mut m);
     let http = Http::new(&url, "vlm").with_vision().with_applesoft_listing();
     let log = http.log();
@@ -1307,7 +1307,7 @@ fn the_agent_sees_the_basic_program_and_steps_in_its_history() {
     assert!(bodies[1].contains("10 HGR"), "listing reaches the model: {:.1200}", bodies[1]);
     assert!(bodies[1].contains(r#"typed \"10 HGR\\n\": executed"#), "one history line per step: {:.1200}", bodies[1]);
     assert!(bodies[1].contains("start a program"), "the step's thought is kept: {:.1200}", bodies[1]);
-    use iigs::agent_panel::Kind;
+    use honeycrisp::agent_panel::Kind;
     let log: Vec<(Kind, String)> = log.lock().unwrap().iter().cloned().collect();
     assert!(log.contains(&(Kind::Thought, "start a program".into())), "{log:?}");
     assert!(log.contains(&(Kind::Action, r#"type "10 HGR\n""#.into())), "{log:?}");
@@ -1319,8 +1319,8 @@ fn the_agent_sees_the_basic_program_and_steps_in_its_history() {
 #[test]
 fn the_agent_is_told_of_errors_hidden_behind_graphics() {
     let _serial = serial();
-    use iigs::pythia_host::{boot_rom01_to_applesoft, declare_driver_memory, grant_input, pump, request, Step};
-    use iigs::slot::pythia::{http::Http, op, Pythia};
+    use honeycrisp::pythia_host::{boot_rom01_to_applesoft, declare_driver_memory, grant_input, pump, request, Step};
+    use honeycrisp::slot::pythia::{http::Http, op, Pythia};
     let Ok(rom) = std::fs::read("roms/rom01.bin") else {
         eprintln!("skipped: needs roms/rom01.bin");
         return;
@@ -1331,7 +1331,7 @@ fn the_agent_is_told_of_errors_hidden_behind_graphics() {
         r#"{"thought":"t","action":"type","text":"20 GOTO 20\nRUN\n"}"#.into(),
         r#"{"action":"done","answer":"All done."}"#.into(),
     ]);
-    let mut m = Machine::new(iigs::machine::normalize_rom(rom), 2);
+    let mut m = Machine::new(honeycrisp::machine::normalize_rom(rom), 2);
     boot_rom01_to_applesoft(&mut m);
     let http = Http::new(&url, "vlm").with_vision().with_applesoft_listing();
     m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http))));
@@ -1363,8 +1363,8 @@ fn the_agent_is_told_of_errors_hidden_behind_graphics() {
 #[test]
 fn with_dma_the_agent_pokes_memory_and_sees_refusals() {
     let _serial = serial();
-    use iigs::pythia_host::{arm_dma, boot_rom01_to_applesoft, declare_driver_memory, grant, pump, request, Step};
-    use iigs::slot::pythia::{http::Http, op, Pythia, CAP_DMA, CAP_INPUT};
+    use honeycrisp::pythia_host::{arm_dma, boot_rom01_to_applesoft, declare_driver_memory, grant, pump, request, Step};
+    use honeycrisp::slot::pythia::{http::Http, op, Pythia, CAP_DMA, CAP_INPUT};
     let Ok(rom) = std::fs::read("roms/rom01.bin") else {
         eprintln!("skipped: needs roms/rom01.bin");
         return;
@@ -1375,7 +1375,7 @@ fn with_dma_the_agent_pokes_memory_and_sees_refusals() {
         r#"{"thought":"t","action":"peek","addr":"$0400","len":2}"#.into(),
         r#"{"action":"done","answer":"All done."}"#.into(),
     ]);
-    let mut m = Machine::new(iigs::machine::normalize_rom(rom), 2);
+    let mut m = Machine::new(honeycrisp::machine::normalize_rom(rom), 2);
     boot_rom01_to_applesoft(&mut m);
     let http = Http::new(&url, "vlm").with_vision().with_dma();
     m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http))));
@@ -1394,7 +1394,7 @@ fn with_dma_the_agent_pokes_memory_and_sees_refusals() {
             _ => {}
         }
     }
-    use iigs::cpu::Bus;
+    use honeycrisp::cpu::Bus;
     assert_eq!((m.sys.read(0x0400), m.sys.read(0x0401)), (0xC8, 0xC9), "DMA wrote the text page");
     let bodies: Vec<String> = got.try_iter().map(|v| v["messages"].to_string()).collect();
     assert!(bodies[0].contains("direct memory access"), "peek/poke explained");
@@ -1407,11 +1407,11 @@ fn with_dma_the_agent_pokes_memory_and_sees_refusals() {
 /// Applesoft extras); `prep` may change the machine first. Returns the
 /// request bodies the model received.
 fn keyboard_turn(prep: impl FnOnce(&mut Machine)) -> Option<Vec<String>> {
-    use iigs::pythia_host::{boot_rom01_to_applesoft, grant_input, pump, release_input, request, use_hardware_keyboard, Step};
-    use iigs::slot::pythia::{http::Http, op, Pythia};
+    use honeycrisp::pythia_host::{boot_rom01_to_applesoft, grant_input, pump, release_input, request, use_hardware_keyboard, Step};
+    use honeycrisp::slot::pythia::{http::Http, op, Pythia};
     let rom = std::fs::read("roms/rom01.bin").ok()?;
     let (url, got) = scripted_server(vec![r#"{"screen":"s","thought":"t","action":"done","answer":"All done."}"#.into()]);
-    let mut m = Machine::new(iigs::machine::normalize_rom(rom), 2);
+    let mut m = Machine::new(honeycrisp::machine::normalize_rom(rom), 2);
     boot_rom01_to_applesoft(&mut m);
     release_input(&mut m);
     prep(&mut m);
@@ -1450,7 +1450,7 @@ fn a_text_display_comes_with_its_text_page_and_one_screen() {
 #[test]
 fn super_hires_leaves_the_stale_text_page_out() {
     let _serial = serial();
-    use iigs::cpu::Bus;
+    use honeycrisp::cpu::Bus;
     let Some(bodies) = keyboard_turn(|m| m.sys.write(0xC029, 0xC1)) else { return eprintln!("skipped: needs roms/rom01.bin") };
     let user = bodies[0].split("GOAL:").nth(1).unwrap_or("").split("data:image").next().unwrap_or("").to_string();
     assert!(bodies[0].contains("Display: super hi-res graphics"), "{user:.800}");
@@ -1462,7 +1462,7 @@ fn super_hires_leaves_the_stale_text_page_out() {
 #[test]
 fn an_empty_answer_is_retried_with_a_note() {
     let _serial = serial();
-    use iigs::slot::pythia::op;
+    use honeycrisp::slot::pythia::op;
     use std::time::Duration;
     let (url, got) = scripted_server(vec![
         "".into(),
@@ -1485,7 +1485,7 @@ fn an_empty_answer_is_retried_with_a_note() {
 #[ignore = "needs the LM Studio VLM on the model host"]
 fn c11_agent_loop_live_shows_system_information() {
     let _serial = serial();
-    use iigs::slot::pythia::op;
+    use honeycrisp::slot::pythia::op;
     use std::time::Duration;
     let url = std::env::var("PYTHIA_URL").unwrap_or_else(|_| "http://localhost:1234/v1".into());
     let model = std::env::var("PYTHIA_MODEL").unwrap_or_else(|_| "qwen3.8-flash-next@q3_k_xl".into());
@@ -1493,8 +1493,8 @@ fn c11_agent_loop_live_shows_system_information() {
     // Scroll the boot banner (which already shows RAM:) off the screen with
     // the monitor's help, so the answer isn't visible until the agent acts.
     {
-        use iigs::cpu::Bus;
-        use iigs::rom::{KEYQ_BUF, KEYQ_TAIL};
+        use honeycrisp::cpu::Bus;
+        use honeycrisp::rom::{KEYQ_BUF, KEYQ_TAIL};
         for (i, k) in b"?\r?\r?\r".iter().enumerate() { m.sys.write(KEYQ_BUF as u32 + i as u32, *k); }
         m.sys.write(KEYQ_TAIL as u32, 6);
         for _ in 0..60 { m.run_frame(); }
@@ -1515,14 +1515,14 @@ fn c11_agent_loop_live_shows_system_information() {
 #[test]
 fn sec_planted_code_cannot_self_grant_dma_after_the_latch() {
     let _serial = serial();
-    use iigs::cpu::Bus;
-    use iigs::slot::pythia::{op, HEADER, CAP_DMA, CAP_MEMORY};
+    use honeycrisp::cpu::Bus;
+    use honeycrisp::slot::pythia::{op, HEADER, CAP_DMA, CAP_MEMORY};
     // 65816: read CHALLENGE, write the grant response + CAP_DMA, stop.
     let plant = [0xAD, 0xC7, 0xC0, 0x49, 0xFF, 0x8D, 0xC8, 0xC0, 0xA9, CAP_DMA, 0x8D, 0xC8, 0xC0, 0xDB];
     let echo = Echo::scripted([Event::Propose(Action::WriteMem { addr: 0x00_0300, data: plant.to_vec() })]);
     let card = Pythia::with_backend(4, Box::new(echo)).with_dma_switch(true);
     let audit = card.audit();
-    let rom = iigs::asm::assemble(
+    let rom = honeycrisp::asm::assemble(
         ".org $FFE000\nreset: clc\nxce\nsep #$30\nstp\n.org $FFFFFC\n.word $E000",
         0xFE_0000, 0x2_0000, 0).unwrap().bytes;
     let mut m = Machine::new(rom, 2);

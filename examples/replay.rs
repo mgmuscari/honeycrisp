@@ -1,9 +1,9 @@
 //! Debug aid: replay an agent's typed keys through the reference driver at
 //! one pump per frame (as the window does) and report what arrived.
-use iigs::machine::{normalize_rom, Machine};
-use iigs::pythia_host::*;
-use iigs::slot::pythia::backend::{Echo, Event};
-use iigs::slot::pythia::{op, Action, Pythia};
+use honeycrisp::machine::{normalize_rom, Machine};
+use honeycrisp::pythia_host::*;
+use honeycrisp::slot::pythia::backend::{Echo, Event};
+use honeycrisp::slot::pythia::{op, Action, Pythia};
 fn main() {
     let text = std::env::args().nth(1).unwrap().replace('⏎', "\r");
     let mut m = Machine::new(normalize_rom(std::fs::read("roms/rom01.bin").unwrap()), 18);

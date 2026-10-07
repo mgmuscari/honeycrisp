@@ -2,14 +2,14 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use iigs::machine::Machine;
+use honeycrisp::machine::Machine;
 
 mod capture;
 mod fullscreen;
-use iigs::video::{FB_H, FB_W};
+use honeycrisp::video::{FB_H, FB_W};
 use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Scale, ScaleMode, Window, WindowOptions};
 
-const USAGE: &str = "usage: iigs [--rom FILE] [--disk FILE] [--disk2 FILE] [--ram KB]
+const USAGE: &str = "usage: honeycrisp [--rom FILE] [--disk FILE] [--disk2 FILE] [--ram KB]
             [--frames N] [--type TEXT] [--screenshot OUT.png]
 
   --rom FILE        128 KB or 256 KB IIgs ROM dump (default: built-in homebrew ROM)
@@ -73,11 +73,11 @@ struct Args {
     agent_keyboard: bool,
     /// Per-program notes for the agent's system prompt.
     agent_notes: Option<String>,
-    crt: iigs::crt::Monitor,
-    crt_age: iigs::crt::Age,
-    crt_faults: Vec<(iigs::crt::Fault, f32)>,
-    audio_faults: Vec<(iigs::amp::AudioFault, f32)>,
-    board: Option<iigs::board::Profile>,
+    crt: honeycrisp::crt::Monitor,
+    crt_age: honeycrisp::crt::Age,
+    crt_faults: Vec<(honeycrisp::crt::Fault, f32)>,
+    audio_faults: Vec<(honeycrisp::amp::AudioFault, f32)>,
+    board: Option<honeycrisp::board::Profile>,
     fullscreen: bool,
 }
 
@@ -106,25 +106,25 @@ fn parse_args() -> Result<Args, String> {
             "--board" => {
                 let path = val()?;
                 let text = std::fs::read_to_string(&path).map_err(|e| format!("--board {path}: {e}"))?;
-                a.board = Some(iigs::board::Profile::from_json(&text).map_err(|e| format!("--board {path}: {e}"))?);
+                a.board = Some(honeycrisp::board::Profile::from_json(&text).map_err(|e| format!("--board {path}: {e}"))?);
             }
             "--board-random" => {
                 let seed = val()?.parse().map_err(|e| format!("--board-random: {e}"))?;
-                a.board = Some(iigs::board::Profile::random(seed));
+                a.board = Some(honeycrisp::board::Profile::random(seed));
             }
             "--audio-faults" => {
-                a.audio_faults = iigs::amp::parse_faults(&val()?).map_err(|e| format!("--audio-faults: {e}"))?;
+                a.audio_faults = honeycrisp::amp::parse_faults(&val()?).map_err(|e| format!("--audio-faults: {e}"))?;
             }
             "--crt-faults" => {
-                a.crt_faults = iigs::crt::parse_faults(&val()?).map_err(|e| format!("--crt-faults: {e}"))?;
+                a.crt_faults = honeycrisp::crt::parse_faults(&val()?).map_err(|e| format!("--crt-faults: {e}"))?;
             }
             "--crt-age" => {
                 let v = val()?;
-                a.crt_age = iigs::crt::Age::from_name(&v).ok_or_else(|| format!("--crt-age: unknown condition {v}"))?;
+                a.crt_age = honeycrisp::crt::Age::from_name(&v).ok_or_else(|| format!("--crt-age: unknown condition {v}"))?;
             }
             "--crt" => {
                 let v = val()?;
-                a.crt = iigs::crt::Monitor::from_name(&v).ok_or_else(|| format!("--crt: unknown monitor {v}"))?;
+                a.crt = honeycrisp::crt::Monitor::from_name(&v).ok_or_else(|| format!("--crt: unknown monitor {v}"))?;
             }
             "--agent-steps" => a.agent_steps = val()?.parse().map_err(|e| format!("--agent-steps: {e}"))?,
             "-h" | "--help" => return Err(USAGE.into()),
@@ -157,13 +157,13 @@ fn unescape(s: &str) -> String {
 fn build_machine(args: &Args) -> Result<Machine, String> {
     let rom = match &args.rom {
         Some(p) => std::fs::read(p).map_err(|e| format!("{p}: {e}"))?,
-        None => iigs::rom::image().map_err(|e| format!("built-in ROM: {e}"))?,
+        None => honeycrisp::rom::image().map_err(|e| format!("built-in ROM: {e}"))?,
     };
     if rom.len() != 0x2_0000 && rom.len() != 0x4_0000 {
         return Err(format!("ROM must be 128 KB or 256 KB, got {} bytes", rom.len()));
     }
-    let mut m = Machine::new(iigs::machine::normalize_rom(rom), (args.ram_kb / 64).max(2));
-    m.sys.sound.aging = iigs::amp::Amp::new(&args.audio_faults);
+    let mut m = Machine::new(honeycrisp::machine::normalize_rom(rom), (args.ram_kb / 64).max(2));
+    m.sys.sound.aging = honeycrisp::amp::Amp::new(&args.audio_faults);
     if let Some(p) = &args.board {
         if let Some(name) = &p.name { eprintln!("board: {name}{}", p.notes.as_ref().map_or(String::new(), |n| format!(" ({n})"))); }
         if let Some(seed) = p.seed { eprintln!("board: rolled from seed {seed}"); }
@@ -173,7 +173,7 @@ fn build_machine(args: &Args) -> Result<Machine, String> {
         m.sys.set_board(p);
     }
     if args.pythia && args.agent.is_none() {
-        m.sys.insert_card(4, Box::new(iigs::slot::pythia::Pythia::new(4)));
+        m.sys.insert_card(4, Box::new(honeycrisp::slot::pythia::Pythia::new(4)));
     }
     for (i, d) in args.disks.iter().enumerate() {
         if let Some(p) = d {
@@ -207,7 +207,7 @@ impl Typist {
             }
             // Control characters are typed with Control held ($C025 bit 1).
             if (1..0x1B).contains(&c) && c != b'\r' && c != b'\t' && c != 8 {
-                m.sys.adb.modifiers |= iigs::adb::modkey::CONTROL;
+                m.sys.adb.modifiers |= honeycrisp::adb::modkey::CONTROL;
             }
             m.sys.adb.key_down(c);
             m.sys.adb.key_up();
@@ -280,18 +280,18 @@ struct AudioOut {
     q: VecDeque<f32>,
     last: f32,
     primed: bool,
-    /// Everything actually played, when IIGS_AUDIO_DUMP is set.
+    /// Everything actually played, when HONEYCRISP_AUDIO_DUMP is set.
     dump: Option<Vec<f32>>,
 }
 
-const PREFILL: usize = iigs::sound::OUT_RATE as usize / 20; // 50 ms
+const PREFILL: usize = honeycrisp::sound::OUT_RATE as usize / 20; // 50 ms
 
 fn start_audio(out: Arc<Mutex<AudioOut>>) -> Option<cpal::Stream> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     let dev = cpal::default_host().default_output_device()?;
     let cfg = cpal::StreamConfig {
         channels: 2,
-        sample_rate: iigs::sound::OUT_RATE,
+        sample_rate: honeycrisp::sound::OUT_RATE,
         buffer_size: cpal::BufferSize::Default,
     };
     let stream = dev
@@ -325,7 +325,7 @@ fn start_audio(out: Arc<Mutex<AudioOut>>) -> Option<cpal::Stream> {
 fn write_wav(path: &str, samples: &[f32]) -> Result<(), String> {
     use std::io::Write;
     let mut w = std::io::BufWriter::new(std::fs::File::create(path).map_err(|e| e.to_string())?);
-    let (n, rate) = (samples.len() as u32, iigs::sound::OUT_RATE);
+    let (n, rate) = (samples.len() as u32, honeycrisp::sound::OUT_RATE);
     let mut hdr = Vec::new();
     hdr.extend(b"RIFF"); hdr.extend((36 + n * 2).to_le_bytes()); hdr.extend(b"WAVEfmt ");
     hdr.extend(16u32.to_le_bytes()); hdr.extend(1u16.to_le_bytes()); hdr.extend(1u16.to_le_bytes());
@@ -372,15 +372,15 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
     let win_w = FB_W + panel_w;
     let win_h = FB_H * 2;
     let mut window = Window::new(
-        "Apple IIgs",
+        "Honeycrisp",
         win_w,
         win_h,
         WindowOptions { scale: Scale::X1, resize: true, scale_mode: ScaleMode::AspectRatioStretch, ..WindowOptions::default() },
     )
     .map_err(|e| e.to_string())?;
     window.set_target_fps(60);
-    let dump_path = std::env::var("IIGS_AUDIO_DUMP").ok();
-    let doc_log = std::env::var("IIGS_DOC_LOG").ok();
+    let dump_path = std::env::var("HONEYCRISP_AUDIO_DUMP").ok();
+    let doc_log = std::env::var("HONEYCRISP_DOC_LOG").ok();
     if doc_log.is_some() { m.sys.sound.log = Some(Vec::new()); }
     let audio = Arc::new(Mutex::new(AudioOut {
         q: VecDeque::new(), last: 0.0, primed: false, dump: dump_path.as_ref().map(|_| Vec::new()),
@@ -388,11 +388,11 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
     let stream = start_audio(audio.clone());
     let mut typist = Typist { queue: args.typed.bytes().collect(), wait: args.type_delay };
     let mut screen = vec![0u32; win_w * win_h];
-    let font = iigs::video::Font::load();
-    let mut panel = iigs::agent_panel::Panel::new(panel_w.max(100));
-    let mut agent_log: Option<iigs::agent_panel::AgentLog> = None;
+    let font = honeycrisp::video::Font::load();
+    let mut panel = honeycrisp::agent_panel::Panel::new(panel_w.max(100));
+    let mut agent_log: Option<honeycrisp::agent_panel::AgentLog> = None;
     let mut joystick = args.joystick;
-    let mut crt = iigs::crt::Crt::new(args.crt).with_age(args.crt_age).with_faults(&args.crt_faults);
+    let mut crt = honeycrisp::crt::Crt::new(args.crt).with_age(args.crt_age).with_faults(&args.crt_faults);
     // Full screen is asked for once the window is on screen.
     let mut want_fullscreen = args.fullscreen;
     let mut capture = capture::Capture::default();
@@ -402,7 +402,7 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
     // grant input (code-equivalent), and let the agent pursue the goal.
     let mut agent_slot = None;
     if let Some(goal) = &args.agent {
-        use iigs::pythia_host as host;
+        use honeycrisp::pythia_host as host;
         if !args.agent_keyboard {
             eprintln!("[pythia] booting ROM 01 to Applesoft...");
             host::boot_rom01_to_applesoft(m);
@@ -411,7 +411,7 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
         let url = url.trim_end_matches("/chat/completions").to_string();
         let model = std::env::var("PYTHIA_MODEL").unwrap_or_else(|_| "qwen3.6-35b-a3b-ud-mlx".into());
         let max_tokens = std::env::var("PYTHIA_MAX_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(4000);
-        let mut backend = iigs::slot::pythia::http::Http::new(&url, &model).with_vision().with_max_tokens(max_tokens).with_max_steps(args.agent_steps);
+        let mut backend = honeycrisp::slot::pythia::http::Http::new(&url, &model).with_vision().with_max_tokens(max_tokens).with_max_steps(args.agent_steps);
         backend = if args.agent_keyboard { backend.with_line_mode() } else { backend.with_applesoft_listing() };
         if let Ok(key) = std::env::var("PYTHIA_API_KEY") { backend = backend.with_api_key(key); }
         if let Ok(effort) = std::env::var("PYTHIA_REASONING") { backend = backend.with_reasoning(effort); }
@@ -421,15 +421,15 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
             backend = backend.with_notes(notes);
         }
         agent_log = Some(backend.log());
-        panel.push(iigs::agent_panel::Kind::Info, &format!("goal: {goal}"), win_h);
-        m.sys.insert_card(4, Box::new(iigs::slot::pythia::Pythia::with_backend(4, Box::new(backend))));
+        panel.push(honeycrisp::agent_panel::Kind::Info, &format!("goal: {goal}"), win_h);
+        m.sys.insert_card(4, Box::new(honeycrisp::slot::pythia::Pythia::with_backend(4, Box::new(backend))));
         eprintln!("[pythia] CAP_INPUT granted (code-equivalent: the agent can type anything); model {model} at {url}");
         if args.agent_dma {
             // The physical arm edge and the grant, both inside the trust window.
             host::arm_dma(m, 4);
-            let caps = host::grant(m, 4, iigs::slot::pythia::CAP_INPUT | iigs::slot::pythia::CAP_DMA);
+            let caps = host::grant(m, 4, honeycrisp::slot::pythia::CAP_INPUT | honeycrisp::slot::pythia::CAP_DMA);
             eprintln!("[pythia] DMA switch on, CAP_DMA granted (caps {caps:02X}): the agent may poke any bank-0 memory outside $C000-$CFFF");
-            panel.push(iigs::agent_panel::Kind::Info, "DMA on: the agent can peek and poke memory", win_h);
+            panel.push(honeycrisp::agent_panel::Kind::Info, "DMA on: the agent can peek and poke memory", win_h);
         } else {
             host::grant_input(m, 4);
         }
@@ -439,8 +439,8 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
         } else {
             host::declare_driver_memory(m, 4);
         }
-        host::request(m, 4, iigs::slot::pythia::op::PROMPT, goal.as_bytes());
-        host::request(m, 4, iigs::slot::pythia::op::AGENT, b"");
+        host::request(m, 4, honeycrisp::slot::pythia::op::PROMPT, goal.as_bytes());
+        host::request(m, 4, honeycrisp::slot::pythia::op::AGENT, b"");
         agent_slot = Some(4u8);
     }
     // What the agent is doing, for the window title: keys typed so far, the
@@ -459,7 +459,7 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
         let cmd = focused && (window.is_key_down(Key::LeftSuper) || window.is_key_down(Key::RightSuper));
         let opt = focused && (window.is_key_down(Key::LeftAlt) || window.is_key_down(Key::RightAlt));
         let caps = focused && (window.is_key_down(Key::CapsLock));
-        use iigs::adb::modkey::*;
+        use honeycrisp::adb::modkey::*;
         m.sys.adb.modifiers = (shift as u8) * SHIFT | (ctrl as u8) * CONTROL | (caps as u8) * CAPS
             | (cmd as u8) * COMMAND | (opt as u8) * OPTION;
         // Control+Command (no letter, so nothing reaches the guest)
@@ -477,15 +477,15 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
                 Key::F12 => m.reset(),
                 Key::F11 => joystick = !joystick,
                 Key::F10 => {
-                    let all = iigs::crt::Monitor::ALL;
+                    let all = honeycrisp::crt::Monitor::ALL;
                     let i = all.iter().position(|&m| m == crt.monitor()).unwrap_or(0);
-                    crt = iigs::crt::Crt::new(all[(i + 1) % all.len()]).with_age(crt.age()).with_faults(&crt.faults());
+                    crt = honeycrisp::crt::Crt::new(all[(i + 1) % all.len()]).with_age(crt.age()).with_faults(&crt.faults());
                     eprintln!("monitor: {}", crt.monitor().label());
                 }
                 Key::F9 => {
-                    let all = iigs::crt::Age::ALL;
+                    let all = honeycrisp::crt::Age::ALL;
                     let i = all.iter().position(|&a| a == crt.age()).unwrap_or(0);
-                    crt = iigs::crt::Crt::new(crt.monitor()).with_age(all[(i + 1) % all.len()]).with_faults(&crt.faults());
+                    crt = honeycrisp::crt::Crt::new(crt.monitor()).with_age(all[(i + 1) % all.len()]).with_faults(&crt.faults());
                     eprintln!("tube: {}", crt.age().label());
                 }
                 _ => {}
@@ -538,7 +538,7 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
             };
             format!("  [agent: thinking {}s  ·  {agent_keys} keys typed{last}]", agent_since.elapsed().as_secs())
         };
-        let new_title = format!("Apple IIgs{agent}{}{}",
+        let new_title = format!("Honeycrisp{agent}{}{}",
             if joystick { "  [joystick: arrows, F11 off]" } else { "" },
             if capture.active() { "  [mouse captured: Ctrl+Cmd releases]" } else { "" });
         if new_title != title {
@@ -574,11 +574,11 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
             window.set_cursor_visibility(!(inside && m.guest_pointer().is_some()));
         }
         typist.tick(m);
-        if let Some(slot) = agent_slot { iigs::pythia_host::feed_keyboard(m, slot); }
+        if let Some(slot) = agent_slot { honeycrisp::pythia_host::feed_keyboard(m, slot); }
         // Audio is the clock: run 0, 1 or 2 emulated frames this display
         // frame to keep the queue near two frames' worth of samples.
         let queued = audio.lock().unwrap().q.len();
-        let per_frame = iigs::sound::OUT_RATE as usize / 60;
+        let per_frame = honeycrisp::sound::OUT_RATE as usize / 60;
         let frames = if stream.is_none() { 1 } else if queued < PREFILL { 2 } else if queued > PREFILL + 3 * per_frame { 0 } else { 1 };
         for _ in 0..frames {
             m.run_frame();
@@ -589,29 +589,29 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
         // the monitor look is for the window only.
         crt.render(&m.sys.fb, FB_W, FB_H, &mut screen, win_w);
         if let Some(slot) = agent_slot {
-            match iigs::pythia_host::pump(m, slot) {
-                iigs::pythia_host::Step::Done(a) => {
+            match honeycrisp::pythia_host::pump(m, slot) {
+                honeycrisp::pythia_host::Step::Done(a) => {
                     eprintln!("[pythia] done: {a}");
-                    panel.push(iigs::agent_panel::Kind::End, &format!("done: {a}  (keyboard is yours)"), win_h);
+                    panel.push(honeycrisp::agent_panel::Kind::End, &format!("done: {a}  (keyboard is yours)"), win_h);
                     agent_slot = None;
                     agent_end = Some(format!("done: {a}"));
-                    iigs::pythia_host::release_input(m);
+                    honeycrisp::pythia_host::release_input(m);
                 }
-                iigs::pythia_host::Step::Failed(e) => {
+                honeycrisp::pythia_host::Step::Failed(e) => {
                     eprintln!("[pythia] error: {e}");
-                    panel.push(iigs::agent_panel::Kind::Problem, &format!("failed: {e}  (keyboard is yours)"), win_h);
+                    panel.push(honeycrisp::agent_panel::Kind::Problem, &format!("failed: {e}  (keyboard is yours)"), win_h);
                     agent_slot = None;
                     agent_end = Some(format!("failed: {e} (see terminal)"));
-                    iigs::pythia_host::release_input(m);
+                    honeycrisp::pythia_host::release_input(m);
                 }
-                iigs::pythia_host::Step::Typed(k) => {
+                honeycrisp::pythia_host::Step::Typed(k) => {
                     agent_keys += 1;
                     agent_last = Some(k);
                     agent_since = Instant::now();
                 }
-                iigs::pythia_host::Step::Refused => {
+                honeycrisp::pythia_host::Step::Refused => {
                     eprintln!("[pythia] a proposal was refused");
-                    panel.push(iigs::agent_panel::Kind::Problem, "a proposal was refused", win_h);
+                    panel.push(honeycrisp::agent_panel::Kind::Problem, "a proposal was refused", win_h);
                 }
                 _ => {}
             }
@@ -630,13 +630,13 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
     }
     drop(stream);
     if let (Some(path), Some(log)) = (doc_log, m.sys.sound.log.take()) {
-        let text: String = log.iter().map(|(t, e)| format!("{:.4} {e}\n", *t as f64 / iigs::timing::TICKS_PER_SECOND as f64)).collect();
+        let text: String = log.iter().map(|(t, e)| format!("{:.4} {e}\n", *t as f64 / honeycrisp::timing::TICKS_PER_SECOND as f64)).collect();
         std::fs::write(&path, text).map_err(|e| e.to_string())?;
         eprintln!("DOC log: {path} ({} events)", log.len());
     }
     if let (Some(path), Some(d)) = (dump_path, audio.lock().unwrap().dump.take()) {
         write_wav(&path, &d)?;
-        eprintln!("audio dump: {path} ({:.1} s)", d.len() as f32 / iigs::sound::OUT_RATE as f32);
+        eprintln!("audio dump: {path} ({:.1} s)", d.len() as f32 / honeycrisp::sound::OUT_RATE as f32);
     }
     Ok(())
 }
@@ -647,7 +647,7 @@ fn write_back(m: &mut Machine, args: &Args) -> Result<(), String> {
         let (Some(path), Some(img)) = (path, m.disk_image(i)) else { continue };
         let old = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
         // Keep a 2IMG header and trailer: splice the data back in place.
-        let new = match iigs::machine::two_img_data(&old)? {
+        let new = match honeycrisp::machine::two_img_data(&old)? {
             Some((range, _)) => {
                 let mut f = old.clone();
                 f[range].copy_from_slice(&img);

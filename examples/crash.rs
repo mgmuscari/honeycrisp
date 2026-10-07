@@ -2,7 +2,7 @@
 //! the last N instructions with registers and I/O.
 //! cargo run --release --example crash -- ROM DISK [N] [TARGET_HEX] [DISK2]
 use std::collections::VecDeque;
-use iigs::machine::{normalize_rom, Machine};
+use honeycrisp::machine::{normalize_rom, Machine};
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
@@ -31,9 +31,9 @@ fn main() {
             break;
         }
         let op = match m.sys.mem.decode((pb as u32) << 16 | pc as u32, false) {
-            iigs::mem::Target::Fast(o) => m.sys.mem.fast[o as usize],
-            iigs::mem::Target::Rom(o) => m.sys.mem.rom[o as usize],
-            iigs::mem::Target::Slow(o) => m.sys.mem.slow[o as usize],
+            honeycrisp::mem::Target::Fast(o) => m.sys.mem.fast[o as usize],
+            honeycrisp::mem::Target::Rom(o) => m.sys.mem.rom[o as usize],
+            honeycrisp::mem::Target::Slow(o) => m.sys.mem.slow[o as usize],
             _ => 0xEE,
         };
         if op == 0 && pb < 0xFE && std::env::var("BRKSTOP").is_ok() {

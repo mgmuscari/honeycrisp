@@ -1,7 +1,7 @@
 //! Debug aid: boot GS/OS, move the mouse, click, and save before/after PNGs.
 //! cargo run --release --example mouse -- ROM DISK OUTDIR
-use iigs::machine::{normalize_rom, Machine};
-use iigs::video::{FB_H, FB_W};
+use honeycrisp::machine::{normalize_rom, Machine};
+use honeycrisp::video::{FB_H, FB_W};
 
 fn save(path: &str, fb: &[u32]) {
     let f = std::fs::File::create(path).unwrap();

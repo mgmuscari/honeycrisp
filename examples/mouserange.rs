@@ -1,5 +1,5 @@
 //! Debug aid: drive the GS/OS pointer to the corners and read its position.
-use iigs::machine::{normalize_rom, Machine};
+use honeycrisp::machine::{normalize_rom, Machine};
 
 fn pos(m: &Machine) -> (u16, u16) {
     let f = &m.sys.mem.fast;

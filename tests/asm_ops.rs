@@ -1,6 +1,6 @@
 //! Assembler: instruction encoding, addressing modes, sizing, branches.
 
-use iigs::asm::{assemble, AsmError};
+use honeycrisp::asm::{assemble, AsmError};
 
 fn at(src: &str, base: u32) -> Vec<u8> {
     match assemble(&format!(" .org ${base:X}\n{src}"), base, 0x100, 0xEE) {

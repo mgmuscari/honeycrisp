@@ -5,8 +5,8 @@ failing parts on the schematic's own nets. Write one down from a real machine
 and the emulator will misbehave the way that machine does.
 
 ```
-iigs --board my-iigs.json        # a profile
-iigs --board-random 1234         # a broken board rolled from a seed
+honeycrisp --board my-iigs.json  # a profile
+honeycrisp --board-random 1234   # a broken board rolled from a seed
 ```
 
 The launcher does the same per machine (Board: Broken), and imports and
@@ -17,7 +17,7 @@ exports profiles. The emulator's log names every fault at startup.
 ```json
 {
   "version": 1,
-  "name": "Honeycrisp",
+  "name": "Delphi",
   "notes": "what the real machine does",
   "faults": [
     { "part": "slow_ra",   "line": 3,            "strength": 1.0, "contact": "thermal" },
@@ -71,7 +71,7 @@ D7 = `8000`). `examples/selftest.rs` runs it on any profile:
 cargo run --release --example selftest -- rom01.bin board.json 45 out.png
 ```
 
-`twins/honeycrisp.json` (Honeycrisp) is a real machine: self-test `System Bad:
+`twins/delphi.json` (Delphi) is a real machine: self-test `System Bad:
 02E01000` with a clean screen, its DRAMs freshly socketed. A resistive D4
 through the Mega II reproduces it exactly; a dead $E0 DRAM pin would garble
 the screen too, since the VGC reads that pin directly.

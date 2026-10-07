@@ -1,7 +1,7 @@
 //! Assembler: macros, and assembling a real program that the CPU then runs.
 
-use iigs::asm::assemble;
-use iigs::cpu::{Bus, Cpu};
+use honeycrisp::asm::assemble;
+use honeycrisp::cpu::{Bus, Cpu};
 
 fn img(src: &str) -> Vec<u8> {
     match assemble(&format!(" .org $1000\n{src}"), 0x1000, 0x40, 0xEE) {

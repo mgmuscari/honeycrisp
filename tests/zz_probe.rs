@@ -1,6 +1,6 @@
-use iigs::machine::{normalize_rom, Machine};
-use iigs::cpu::Bus;
-fn scr(m:&Machine)->String{(0..24).map(|r|{let b=iigs::video::text_addr(false,r);(0..40).map(|c|{let v=m.sys.mem.slow[b+c]&0x7F; if v<0x20 {(v+0x40) as char} else {v as char}}).collect::<String>()+"\n"}).collect()}
+use honeycrisp::machine::{normalize_rom, Machine};
+use honeycrisp::cpu::Bus;
+fn scr(m:&Machine)->String{(0..24).map(|r|{let b=honeycrisp::video::text_addr(false,r);(0..40).map(|c|{let v=m.sys.mem.slow[b+c]&0x7F; if v<0x20 {(v+0x40) as char} else {v as char}}).collect::<String>()+"\n"}).collect()}
 
 const HOOK: &str = r#"
     .org $0300
@@ -39,7 +39,7 @@ fn probe_hook(){
   m.cpu.e=true; m.cpu.pbr=0; m.cpu.pc=0xE000; m.cpu.stopped=false;
   for _ in 0..400 { m.run_frame(); }
   // install hook: assemble into RAM at $0300
-  let img = iigs::asm::assemble(HOOK, 0x0300, 0x100, 0).unwrap();
+  let img = honeycrisp::asm::assemble(HOOK, 0x0300, 0x100, 0).unwrap();
   for (i,b) in img.bytes.iter().enumerate() { m.sys.mem.fast[0x0300+i]=*b; }
   // save original KSW into orig, set KSW -> $0300
   let (lo,hi)=(m.sys.mem.fast[0x38], m.sys.mem.fast[0x39]);

@@ -1,6 +1,6 @@
 //! Debug aid: log every change of a fast-RAM byte with the PC that made it.
 //! KEYS typed from frame 1800. cargo run --release --example watch -- ROM DISK ADDR_HEX FRAMES
-use iigs::machine::{normalize_rom, Machine};
+use honeycrisp::machine::{normalize_rom, Machine};
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();

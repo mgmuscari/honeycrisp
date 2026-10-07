@@ -1,6 +1,6 @@
 //! Debug aid: run N frames, then report SHR state: SCBs, palettes, and
 //! which palette indices the pixels on each band of lines actually use.
-use iigs::machine::{normalize_rom, Machine};
+use honeycrisp::machine::{normalize_rom, Machine};
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     let mut m = Machine::new(normalize_rom(std::fs::read(&a[1]).unwrap()), 18);

@@ -2,7 +2,7 @@
 //! window of frames.
 //! cargo run --release --example iohist -- ROM DISK FRAMES WINDOW DELAY KEYS
 use std::collections::BTreeMap;
-use iigs::machine::{normalize_rom, Machine};
+use honeycrisp::machine::{normalize_rom, Machine};
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
@@ -63,9 +63,9 @@ fn main() {
         let (x, y) = (u32::from_str_radix(x, 16).unwrap(), u32::from_str_radix(y, 16).unwrap());
         for row in (x..y).step_by(16) {
             let bytes: Vec<String> = (row..row + 16).map(|a| match m.sys.mem.decode(a, false) {
-                iigs::mem::Target::Fast(o) => format!("{:02X}", m.sys.mem.fast[o as usize]),
-                iigs::mem::Target::Slow(o) => format!("{:02X}", m.sys.mem.slow[o as usize]),
-                iigs::mem::Target::Rom(o) => format!("{:02X}", m.sys.mem.rom[o as usize]),
+                honeycrisp::mem::Target::Fast(o) => format!("{:02X}", m.sys.mem.fast[o as usize]),
+                honeycrisp::mem::Target::Slow(o) => format!("{:02X}", m.sys.mem.slow[o as usize]),
+                honeycrisp::mem::Target::Rom(o) => format!("{:02X}", m.sys.mem.rom[o as usize]),
                 _ => "..".into(),
             }).collect();
             println!("{row:06X}: {}", bytes.join(" "));

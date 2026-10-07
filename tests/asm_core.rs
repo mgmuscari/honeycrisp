@@ -1,6 +1,6 @@
 //! Assembler core: expressions, labels, constants, data directives, errors.
 
-use iigs::asm::{assemble, AsmError, Image};
+use honeycrisp::asm::{assemble, AsmError, Image};
 
 fn asm(src: &str) -> Image {
     match assemble(src, 0x1000, 0x100, 0xEE) {

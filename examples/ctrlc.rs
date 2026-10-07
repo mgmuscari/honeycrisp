@@ -1,6 +1,6 @@
 //! Debug aid: does CTRL-C on the latch break a running Applesoft program?
-use iigs::machine::{normalize_rom, Machine};
-use iigs::pythia_host::*;
+use honeycrisp::machine::{normalize_rom, Machine};
+use honeycrisp::pythia_host::*;
 fn main() {
     let mut m = Machine::new(normalize_rom(std::fs::read("roms/rom01.bin").unwrap()), 18);
     boot_rom01_to_applesoft(&mut m);

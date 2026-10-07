@@ -1,7 +1,7 @@
 //! Debug aid: run N frames, then histogram PCs and I/O over the next M frames.
 //! cargo run --release --example hot -- ROM DISK N M [DISK2]
 use std::collections::HashMap;
-use iigs::machine::{normalize_rom, Machine};
+use honeycrisp::machine::{normalize_rom, Machine};
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
@@ -42,9 +42,9 @@ fn main() {
         let (x, y) = (u32::from_str_radix(x, 16).unwrap(), u32::from_str_radix(y, 16).unwrap());
         for row in (x..y).step_by(16) {
             let bytes: Vec<String> = (row..row + 16).map(|a| match m.sys.mem.decode(a, false) {
-                iigs::mem::Target::Fast(o) => format!("{:02X}", m.sys.mem.fast[o as usize]),
-                iigs::mem::Target::Slow(o) => format!("{:02X}", m.sys.mem.slow[o as usize]),
-                iigs::mem::Target::Rom(o) => format!("{:02X}", m.sys.mem.rom[o as usize]),
+                honeycrisp::mem::Target::Fast(o) => format!("{:02X}", m.sys.mem.fast[o as usize]),
+                honeycrisp::mem::Target::Slow(o) => format!("{:02X}", m.sys.mem.slow[o as usize]),
+                honeycrisp::mem::Target::Rom(o) => format!("{:02X}", m.sys.mem.rom[o as usize]),
                 _ => "..".into(),
             }).collect();
             println!("{row:06X}: {}", bytes.join(" "));
@@ -53,7 +53,7 @@ fn main() {
     if std::env::var("TEXT").is_ok() {
         for page2 in [false, true] {
             for r in 0..24 {
-                let base = iigs::video::text_addr(page2, r);
+                let base = honeycrisp::video::text_addr(page2, r);
                 let row: String = (0..40).map(|c| {
                     let b = m.sys.mem.slow[base + c] & 0x7F;
                     if b < 0x20 { (b + 0x40) as char } else { b as char }
@@ -70,9 +70,9 @@ fn main() {
     for _ in 0..t {
         let (pb, pc) = (m.cpu.pbr, m.cpu.pc);
         let op = match m.sys.mem.decode((pb as u32) << 16 | pc as u32, false) {
-            iigs::mem::Target::Fast(o) => m.sys.mem.fast[o as usize],
-            iigs::mem::Target::Rom(o) => m.sys.mem.rom[o as usize],
-            iigs::mem::Target::Slow(o) => m.sys.mem.slow[o as usize],
+            honeycrisp::mem::Target::Fast(o) => m.sys.mem.fast[o as usize],
+            honeycrisp::mem::Target::Rom(o) => m.sys.mem.rom[o as usize],
+            honeycrisp::mem::Target::Slow(o) => m.sys.mem.slow[o as usize],
             _ => 0xEE,
         };
         let line = format!("{pb:02X}:{pc:04X} {op:02X} A={:04X} X={:04X} Y={:04X} S={:04X} D={:04X} B={:02X} P={:02X}",

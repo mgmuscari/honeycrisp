@@ -12,7 +12,7 @@
 //! Env knobs: `SST_OPS=a9,6d` restricts opcodes, `SST_SAMPLE=n` sets the per-file
 //! sample size of the default test, `SST_VERBOSE=1` dumps the first failure per file.
 
-use iigs::cpu::{Bus, Cpu};
+use honeycrisp::cpu::{Bus, Cpu};
 use serde::Deserialize;
 use std::path::PathBuf;
 

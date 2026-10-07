@@ -1,6 +1,6 @@
 //! Debug aid: find where GS/OS keeps the pointer position by moving the
 //! mouse in known steps and diffing RAM.
-use iigs::machine::{normalize_rom, Machine};
+use honeycrisp::machine::{normalize_rom, Machine};
 
 fn snap(m: &Machine) -> Vec<u8> {
     let mut v = m.sys.mem.fast[..0x2_0000].to_vec();

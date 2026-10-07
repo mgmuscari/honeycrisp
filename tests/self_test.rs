@@ -2,9 +2,9 @@
 //! its self-test (Control-Command-Option-Reset) on a broken board and read
 //! what it reports. Needs `roms/rom01.bin`; skips with a note without it.
 
-use iigs::adb::modkey::*;
-use iigs::board::Profile;
-use iigs::machine::{normalize_rom, Machine};
+use honeycrisp::adb::modkey::*;
+use honeycrisp::board::Profile;
+use honeycrisp::machine::{normalize_rom, Machine};
 
 /// The text screen after `secs` of self-test on a board with `faults`
 /// (a JSON fault list), one string per non-blank row.
@@ -22,7 +22,7 @@ fn self_test(faults: &str, secs: u64) -> Option<Vec<String>> {
     m.sys.adb.modifiers = 0;
     for _ in 0..secs * 60 { m.run_frame(); }
     Some((0..24).map(|r| {
-        let b = iigs::video::text_addr(false, r);
+        let b = honeycrisp::video::text_addr(false, r);
         m.sys.mem.slow[b..b + 40].iter().map(|&c| { let c = c & 0x7F; (if c < 0x20 { c + 0x40 } else { c }) as char }).collect::<String>().trim().to_string()
     }).filter(|l| !l.is_empty()).collect())
 }
@@ -36,7 +36,7 @@ fn a_healthy_board_passes_until_the_adb_micro_test() {
 }
 
 #[test]
-fn honeycrisp_a_resistive_mega2_d4_shows_02e01000() {
+fn delphi_a_resistive_mega2_d4_shows_02e01000() {
     let Some(screen) = self_test(r#"{"part":"mega2_data","bit":4,"strength":1,"contact":"resistive"}"#, 25) else { return };
     assert_eq!(screen[0], "02E01000");
     assert_eq!(screen.last().unwrap(), "System Bad:  02E01000", "and the screen stays clean: {screen:?}");

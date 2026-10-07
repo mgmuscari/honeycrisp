@@ -6,7 +6,7 @@
 //! Every machine here has an idle Pythia card in slot 4: an installed card
 //! that nobody talks to must change nothing (docs/inquiry/ai-card.md).
 
-use iigs::machine::{normalize_rom, Machine};
+use honeycrisp::machine::{normalize_rom, Machine};
 
 fn load(rom: &str, disk: &str) -> Option<Machine> {
     let (Ok(r), Ok(d)) = (std::fs::read(rom), std::fs::read(disk)) else {
@@ -14,7 +14,7 @@ fn load(rom: &str, disk: &str) -> Option<Machine> {
         return None;
     };
     let mut m = Machine::new(normalize_rom(r), 18);
-    m.sys.insert_card(4, Box::new(iigs::slot::pythia::Pythia::new(4)));
+    m.sys.insert_card(4, Box::new(honeycrisp::slot::pythia::Pythia::new(4)));
     m.insert_disk(0, &d, disk).unwrap();
     Some(m)
 }
@@ -34,7 +34,7 @@ fn load_card_selected(rom: &str, disk: &str) -> Option<Machine> {
 fn text_screen(m: &Machine) -> String {
     (0..24)
         .map(|r| {
-            let base = iigs::video::text_addr(false, r);
+            let base = honeycrisp::video::text_addr(false, r);
             (0..80)
                 .map(|c| {
                     // 80 columns: even columns from aux (E1), odd from main (E0).
@@ -112,8 +112,8 @@ fn reaches_finder(mut m: Machine) -> Machine {
     for _ in 0..9000 { m.run_frame(); }
     assert_eq!(m.sys.video.newvideo & 0x80, 0x80, "super hi-res on");
     // The Finder's menu bar: a mostly white strip near the top of the screen.
-    let y = iigs::video::BORDER_Y + 4;
-    let row = &m.sys.fb[y * iigs::video::FB_W..(y + 1) * iigs::video::FB_W];
+    let y = honeycrisp::video::BORDER_Y + 4;
+    let row = &m.sys.fb[y * honeycrisp::video::FB_W..(y + 1) * honeycrisp::video::FB_W];
     let white = row.iter().filter(|&&p| p == 0xFFFFFF).count();
     assert!(white > 400, "menu bar not drawn ({white} white pixels)");
     m
@@ -146,8 +146,8 @@ fn rom03_boots_gsos_to_finder_with_card_selected() {
 fn gsos_pointer_follows_absolute_host_position() {
     let Some(mut m) = load("roms/rom01.bin", "roms/gsos604_System.Disk.po") else { return };
     for _ in 0..8000 { m.run_frame(); }
-    let bx = iigs::video::BORDER_X as i32;
-    let by = iigs::video::BORDER_Y as i32;
+    let bx = honeycrisp::video::BORDER_X as i32;
+    let by = honeycrisp::video::BORDER_Y as i32;
     // Framebuffer coordinates of super hi-res 640-mode pixels.
     for (x, y) in [(400, 120), (5, 190), (639, 0), (320, 100)] {
         for _ in 0..30 {

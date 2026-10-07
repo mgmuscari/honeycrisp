@@ -1,4 +1,4 @@
-//! Apple IIgs emulator, derived from the Apple IIgs schematic (8 sheets) plus
+//! Honeycrisp: an Apple IIgs emulator, derived from the Apple IIgs schematic (8 sheets) plus
 //! public datasheets for the stock parts (W65C816, Z8530, ES5503, M50740).
 //! Behaviour of Apple's custom ASICs (FPI, Mega II, VGC, GLUs, IWM) that the
 //! schematic cannot express is marked `// NOT-FROM-SCHEMATIC:` where it appears.

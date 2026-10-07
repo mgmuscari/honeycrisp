@@ -1,4 +1,4 @@
-# iigs — an Apple IIgs emulator built from the schematic
+# Honeycrisp — an Apple IIgs emulator built from the schematic
 
 An Apple IIgs emulator written from the 8-sheet motherboard schematic plus
 public datasheets for the stock parts (WDC W65C816S, Zilog Z8530, Ensoniq
@@ -20,12 +20,12 @@ since a schematic carries no ROM contents.
 
 ## Launcher
 
-`scripts/make-app.sh` builds **Apple IIgs.app** into `~/Applications`: a
+`scripts/make-app.sh` builds **Honeycrisp.app** into `~/Applications`: a
 launcher with saved machine configurations, native file pickers for the ROM
 and both drives, memory size, joystick mode, and how to treat disk changes
 (discard, keep in a private copy, or write to the original). Settings live
-in `~/Library/Application Support/iigs/`. You can also run it straight from
-cargo with `cargo run --release --bin iigs-launcher`.
+in `~/Library/Application Support/Honeycrisp/`. You can also run it straight from
+cargo with `cargo run --release --bin honeycrisp-launcher`.
 
 ## Run
 

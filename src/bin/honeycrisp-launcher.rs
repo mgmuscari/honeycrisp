@@ -1,17 +1,17 @@
 //! A launcher for the emulator: saved machine configurations, ROM and disk
-//! pickers, and a Launch button that starts `iigs` with the right flags.
+//! pickers, and a Launch button that starts `honeycrisp` with the right flags.
 //!
-//! Configurations live in ~/Library/Application Support/iigs/launcher.json;
+//! Configurations live in ~/Library/Application Support/Honeycrisp/launcher.json;
 //! private disk copies (for "keep changes in a private copy") live in
-//! ~/Library/Application Support/iigs/copies/<config>/.
+//! ~/Library/Application Support/Honeycrisp/copies/<config>/.
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 
 use eframe::egui;
-use iigs::amp::AudioFault;
-use iigs::board::{Channel, Contact, Fault as BoardFault, Profile, Site};
-use iigs::crt::{Age, Fault, Monitor};
+use honeycrisp::amp::AudioFault;
+use honeycrisp::board::{Channel, Contact, Fault as BoardFault, Profile, Site};
+use honeycrisp::crt::{Age, Fault, Monitor};
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
@@ -178,9 +178,19 @@ struct Saved {
     selected: usize,
 }
 
+/// Before the emulator was Honeycrisp its settings lived in `old`: move them
+/// over once, unless the new folder already exists.
+fn adopt_old_support(old: &Path, new: &Path) {
+    if old.is_dir() && !new.exists() {
+        if let Err(e) = std::fs::rename(old, new) { eprintln!("moving {} to {}: {e}", old.display(), new.display()); }
+    }
+}
+
 fn support_dir() -> PathBuf {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-    home.join("Library/Application Support/iigs")
+    let dir = home.join("Library/Application Support/Honeycrisp");
+    adopt_old_support(&home.join("Library/Application Support/iigs"), &dir);
+    dir
 }
 
 fn settings_path() -> PathBuf {
@@ -188,13 +198,13 @@ fn settings_path() -> PathBuf {
 }
 
 /// The emulator binary: next to this launcher (cargo puts both in the same
-/// target directory), else whatever `iigs` is on PATH.
+/// target directory), else whatever `honeycrisp` is on PATH.
 fn emulator_path() -> PathBuf {
     std::env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(|d| d.join("iigs")))
+        .and_then(|p| p.parent().map(|d| d.join("honeycrisp")))
         .filter(|p| p.exists())
-        .unwrap_or_else(|| PathBuf::from("iigs"))
+        .unwrap_or_else(|| PathBuf::from("honeycrisp"))
 }
 
 /// What a file is, judged from its size and header.
@@ -240,7 +250,7 @@ fn display_args(cfg: &Config) -> Vec<String> {
         if cfg.crt_age != Age::New { a.extend(["--crt-age".into(), cfg.crt_age.name().into()]); }
         let on: Vec<(Fault, f32)> = cfg.crt_fault_levels.iter().copied().filter(|&(_, l)| l > 0.0).collect();
         if !on.is_empty() {
-            a.extend(["--crt-faults".into(), iigs::crt::format_faults(&on)]);
+            a.extend(["--crt-faults".into(), honeycrisp::crt::format_faults(&on)]);
         }
     }
     if cfg.fullscreen { a.push("--fullscreen".into()); }
@@ -249,7 +259,7 @@ fn display_args(cfg: &Config) -> Vec<String> {
 
 fn audio_args(cfg: &Config) -> Vec<String> {
     let on: Vec<(AudioFault, f32)> = cfg.audio_faults.iter().copied().filter(|&(_, l)| l > 0.0).collect();
-    if on.is_empty() { vec![] } else { vec!["--audio-faults".into(), iigs::amp::format_faults(&on)] }
+    if on.is_empty() { vec![] } else { vec!["--audio-faults".into(), honeycrisp::amp::format_faults(&on)] }
 }
 
 /// Write a broken board's profile into `dir` and name it for the emulator.
@@ -851,10 +861,10 @@ impl eframe::App for App {
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([820.0, 720.0]).with_title("Apple IIgs Launcher"),
+        viewport: egui::ViewportBuilder::default().with_inner_size([820.0, 720.0]).with_title("Honeycrisp"),
         ..Default::default()
     };
-    eframe::run_native("Apple IIgs Launcher", options, Box::new(|_cc| Ok(Box::new(App::load()))))
+    eframe::run_native("Honeycrisp", options, Box::new(|_cc| Ok(Box::new(App::load()))))
 }
 
 #[cfg(test)]
@@ -964,18 +974,35 @@ mod tests {
 
     #[test]
     fn a_broken_board_is_written_out_and_passed_as_a_file() {
-        let dir = std::env::temp_dir().join(format!("iigs-board-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("honeycrisp-board-test-{}", std::process::id()));
         let mut c = Config::new("Bad Board/1");
         assert!(board_args(&c, &dir).unwrap().is_empty(), "a healthy board passes nothing");
-        c.board = Some(iigs::board::Profile::random(7));
+        c.board = Some(honeycrisp::board::Profile::random(7));
         let args = board_args(&c, &dir).unwrap();
         assert_eq!(args[0], "--board");
         assert!(args[1].ends_with("Bad_Board_1.json"), "{}", args[1]);
-        let back = iigs::board::Profile::from_json(&std::fs::read_to_string(&args[1]).unwrap()).unwrap();
+        let back = honeycrisp::board::Profile::from_json(&std::fs::read_to_string(&args[1]).unwrap()).unwrap();
         assert_eq!(Some(back), c.board);
         std::fs::remove_dir_all(&dir).ok();
         // Older settings have no board.
         let old = r#"{"configs":[{"name":"a","rom":null,"disks":[null,null],"ram_kb":1152,"joystick":false,"changes":"Discard"}],"selected":0}"#;
         assert!(serde_json::from_str::<Saved>(old).unwrap().configs[0].board.is_none());
+    }
+
+    #[test]
+    fn settings_from_before_the_rename_move_into_the_new_folder() {
+        let root = std::env::temp_dir().join(format!("honeycrisp-move-test-{}", std::process::id()));
+        let (old, new) = (root.join("iigs"), root.join("Honeycrisp"));
+        std::fs::create_dir_all(old.join("copies")).unwrap();
+        std::fs::write(old.join("launcher.json"), "{}").unwrap();
+        adopt_old_support(&old, &new);
+        assert!(new.join("launcher.json").exists() && new.join("copies").is_dir());
+        assert!(!old.exists());
+        // Once moved, a second launch leaves things alone.
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("launcher.json"), "stale").unwrap();
+        adopt_old_support(&old, &new);
+        assert_eq!(std::fs::read_to_string(new.join("launcher.json")).unwrap(), "{}");
+        std::fs::remove_dir_all(&root).ok();
     }
 }
