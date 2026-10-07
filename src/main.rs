@@ -13,6 +13,8 @@ const USAGE: &str = "usage: honeycrisp [--rom FILE] [--disk FILE] [--disk2 FILE]
             [--frames N] [--type TEXT] [--screenshot OUT.png]
 
   --rom FILE        128 KB or 256 KB IIgs ROM dump (default: built-in homebrew ROM)
+  --adb-rom FILE    a dump of the ADB microcontroller's 3K ROM (the self-test
+                    checksums it; without one, self-test 09 fails)
   --disk FILE       800 KB 3.5\" (.po, .2mg) or 140 KB 5.25\" (.dsk/.do, .po) image
   --ram KB          fast RAM incl. the 128 KB on board (default 1152 = 1 MB card)
   --frames N        run headless for N frames, then exit
@@ -82,10 +84,11 @@ struct Args {
     board: Option<honeycrisp::board::Profile>,
     fullscreen: bool,
     self_test: bool,
+    adb_rom: Option<String>,
 }
 
 fn parse_args() -> Result<Args, String> {
-    let mut a = Args { rom: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None, writeback: false, joystick: false, pythia: false, agent: None, agent_steps: 40, agent_dma: false, agent_keyboard: false, agent_notes: None, crt: Default::default(), crt_age: Default::default(), crt_faults: Vec::new(), audio_faults: Vec::new(), board: None, fullscreen: false, self_test: false };
+    let mut a = Args { rom: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None, writeback: false, joystick: false, pythia: false, agent: None, agent_steps: 40, agent_dma: false, agent_keyboard: false, agent_notes: None, crt: Default::default(), crt_age: Default::default(), crt_faults: Vec::new(), audio_faults: Vec::new(), board: None, fullscreen: false, self_test: false, adb_rom: None };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         let mut val = || it.next().ok_or(format!("{arg} needs a value"));
@@ -107,6 +110,7 @@ fn parse_args() -> Result<Args, String> {
             "--agent-notes" => a.agent_notes = Some(val()?),
             "--fullscreen" => a.fullscreen = true,
             "--self-test" => a.self_test = true,
+            "--adb-rom" => a.adb_rom = Some(val()?),
             "--board" => {
                 let path = val()?;
                 let text = std::fs::read_to_string(&path).map_err(|e| format!("--board {path}: {e}"))?;
@@ -168,6 +172,10 @@ fn build_machine(args: &Args) -> Result<Machine, String> {
     }
     let mut m = Machine::new(honeycrisp::machine::normalize_rom(rom), (args.ram_kb / 64).max(2));
     m.sys.sound.aging = honeycrisp::amp::Amp::new(&args.audio_faults);
+    if let Some(p) = &args.adb_rom {
+        let bytes = std::fs::read(p).map_err(|e| format!("--adb-rom {p}: {e}"))?;
+        m.sys.adb.load_rom(&bytes).map_err(|e| format!("--adb-rom {p}: {e}"))?;
+    }
     if let Some(p) = &args.board {
         if let Some(name) = &p.name { eprintln!("board: {name}{}", p.notes.as_ref().map_or(String::new(), |n| format!(" ({n})"))); }
         if let Some(seed) = p.seed { eprintln!("board: rolled from seed {seed}"); }

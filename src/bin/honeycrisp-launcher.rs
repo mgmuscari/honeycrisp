@@ -141,6 +141,9 @@ struct Config {
     /// Run the ROM's self-test (Control-Command-Option-Reset) at launch.
     #[serde(default)]
     self_test: bool,
+    /// A dump of the ADB microcontroller's ROM (the self-test checksums it).
+    #[serde(default)]
+    adb_rom: Option<String>,
     #[serde(default)]
     fullscreen: bool,
     changes: Changes,
@@ -168,6 +171,7 @@ impl Config {
             board: None,
             board_shown: false,
             self_test: false,
+            adb_rom: None,
             fullscreen: false,
             changes: Changes::PrivateCopy,
             agent_goal: None,
@@ -262,6 +266,13 @@ fn display_args(cfg: &Config) -> Vec<String> {
     a
 }
 
+fn rom_args(cfg: &Config) -> Vec<String> {
+    let mut a = Vec::new();
+    if let Some(rom) = &cfg.rom { a.extend(["--rom".to_string(), rom.clone()]); }
+    if let Some(adb) = &cfg.adb_rom { a.extend(["--adb-rom".to_string(), adb.clone()]); }
+    a
+}
+
 fn audio_args(cfg: &Config) -> Vec<String> {
     let on: Vec<(AudioFault, f32)> = cfg.audio_faults.iter().copied().filter(|&(_, l)| l > 0.0).collect();
     if on.is_empty() { vec![] } else { vec!["--audio-faults".into(), honeycrisp::amp::format_faults(&on)] }
@@ -353,9 +364,7 @@ fn launch(cfg: &Config) -> Result<Child, String> {
     let out = std::fs::File::create(&log).map_err(|e| format!("{}: {e}", log.display()))?;
     let err = out.try_clone().map_err(|e| e.to_string())?;
     cmd.stdout(out).stderr(err);
-    if let Some(rom) = &cfg.rom {
-        cmd.arg("--rom").arg(rom);
-    }
+    cmd.args(rom_args(cfg));
     for (i, d) in cfg.disks.iter().enumerate() {
         let Some(d) = d else { continue };
         if !Path::new(d).exists() {
@@ -557,6 +566,25 @@ impl App {
                 });
                 if let Some(r) = &cfg.rom {
                     ui.label(format!("{}  ({})", file_name(r), describe_image(r))).on_hover_text(r);
+                }
+            });
+            ui.end_row();
+
+            ui.label("ADB micro ROM");
+            ui.horizontal(|ui| {
+                match &cfg.adb_rom {
+                    Some(r) => { ui.label(file_name(r)).on_hover_text(r); }
+                    None => { ui.label("none"); }
+                }
+                if ui.button("Choose…").on_hover_text("A 3K or 4K dump of the M50740 ADB microcontroller's ROM. The ROM's self-test checksums it (test 09).").clicked() {
+                    if let Some(p) = rfd::FileDialog::new().set_title("Choose the ADB microcontroller ROM").pick_file() {
+                        cfg.adb_rom = Some(p.to_string_lossy().into_owned());
+                        changed = true;
+                    }
+                }
+                if cfg.adb_rom.is_some() && ui.button("Clear").clicked() {
+                    cfg.adb_rom = None;
+                    changed = true;
                 }
             });
             ui.end_row();
@@ -1030,5 +1058,14 @@ mod tests {
         assert!(!display_args(&c).contains(&"--self-test".to_string()));
         c.self_test = true;
         assert!(display_args(&c).contains(&"--self-test".to_string()));
+    }
+
+    #[test]
+    fn the_adb_micro_rom_is_passed_when_chosen() {
+        let mut c = Config::new("a");
+        assert!(rom_args(&c).is_empty());
+        c.rom = Some("/r/rom01.bin".into());
+        c.adb_rom = Some("/r/adb.bin".into());
+        assert_eq!(rom_args(&c), ["--rom", "/r/rom01.bin", "--adb-rom", "/r/adb.bin"]);
     }
 }

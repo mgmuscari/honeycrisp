@@ -39,6 +39,10 @@ pub struct Adb {
     ram: Vec<u8>,
     modes: u8,
     config: [u8; 3],
+    /// The M50740's internal 3K ROM at $1400-$1FFF, when a dump is loaded.
+    /// The micro's behaviour is modelled, not run; this only answers "read
+    /// memory" (the ROM self-test checksums it, test 09).
+    rom: Option<Vec<u8>>,
 }
 
 /// Bytes of arguments each ADB micro command takes, and its canned reply.
@@ -59,6 +63,16 @@ fn command(op: u8) -> (usize, &'static [u8]) {
 }
 
 impl Adb {
+    /// A dump of the ADB micro's ROM: 3K ($1400-$1FFF) or 4K ($1000-$1FFF).
+    pub fn load_rom(&mut self, bytes: &[u8]) -> Result<(), String> {
+        match bytes.len() {
+            0xC00 => self.rom = Some(bytes.to_vec()),
+            0x1000 => self.rom = Some(bytes[0x400..].to_vec()),
+            n => return Err(format!("ADB micro ROM must be 3K or 4K, got {n} bytes")),
+        }
+        Ok(())
+    }
+
     pub fn new() -> Self {
         Adb { ram: vec![0; 0x100], config: [0, 0, 0], ..Default::default() }
     }
@@ -170,7 +184,14 @@ impl Adb {
             0x05 => { self.modes &= !c[1]; vec![] }
             0x06 => { self.config.copy_from_slice(&c[1..4]); vec![] }
             0x08 => { self.ram[c[1] as usize] = c[2]; vec![] }
-            0x09 => vec![self.ram[c[1] as usize]],
+            0x09 => {
+                let addr = c[1] as usize | (c[2] as usize) << 8;
+                vec![match (&self.rom, addr) {
+                    (_, 0..=0xFF) => self.ram[addr],
+                    (Some(rom), 0x1400..=0x1FFF) => rom[addr - 0x1400],
+                    _ => 0,
+                }]
+            }
             0x0A => vec![self.modes],
             0x0B => self.config.to_vec(),
             op => command(op).1.to_vec(),
@@ -207,6 +228,33 @@ mod tests {
         assert_eq!(a.status() & 0x80, 0);
         a.mouse_move(100, 0, false);
         assert_eq!(a.read_mouse(), 0x80 | 63);
+    }
+
+    fn read_mem(a: &mut Adb, addr: u16) -> u8 {
+        a.write_data(0x09);
+        a.write_data(addr as u8);
+        a.write_data((addr >> 8) as u8);
+        a.now += RESPONSE_TICKS;
+        a.read_data()
+    }
+
+    #[test]
+    fn the_micros_rom_answers_read_memory_when_we_have_a_dump() {
+        // The ROM 01 self-test (test 09) checksums $1400-$1FFF this way.
+        let mut a = Adb::new();
+        assert_eq!(read_mem(&mut a, 0x1400), 0x00, "no dump: nothing there");
+        let dump: Vec<u8> = (0..0xC00u32).map(|i| (i * 7 + 3) as u8).collect();
+        a.load_rom(&dump).unwrap();
+        assert_eq!(read_mem(&mut a, 0x1400), dump[0]);
+        assert_eq!(read_mem(&mut a, 0x1FFF), dump[0xBFF]);
+        assert_eq!(read_mem(&mut a, 0x13FF), 0x00, "below the ROM");
+        // A 4K dump is the whole $1000-$1FFF page; its last 3K is the same ROM.
+        let mut b = Adb::new();
+        let mut four = vec![0xEE; 0x400];
+        four.extend(&dump);
+        b.load_rom(&four).unwrap();
+        assert_eq!(read_mem(&mut b, 0x1400), dump[0]);
+        assert!(Adb::new().load_rom(&[0; 100]).is_err());
     }
 
     #[test]

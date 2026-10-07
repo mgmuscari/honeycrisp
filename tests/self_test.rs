@@ -1,6 +1,7 @@
 //! The symptom index (docs/board-profiles.md), held to the real ROM 01: run
 //! its self-test (Control-Command-Option-Reset) on a broken board and read
 //! what it reports. Needs `roms/rom01.bin`; skips with a note without it.
+//! With `roms/adb.bin` (the ADB micro's ROM) test 09 can pass too.
 
 use honeycrisp::adb::modkey::*;
 use honeycrisp::board::Profile;
@@ -14,6 +15,7 @@ fn self_test(faults: &str, secs: u64) -> Option<Vec<String>> {
         return None;
     };
     let mut m = Machine::new(normalize_rom(rom), 18);
+    if let Ok(adb) = std::fs::read("roms/adb.bin") { m.sys.adb.load_rom(&adb).unwrap(); }
     m.sys.set_board(&Profile::from_json(&format!(r#"{{"version":1,"faults":[{faults}]}}"#)).unwrap());
     for _ in 0..120 { m.run_frame(); }
     m.sys.adb.modifiers = CONTROL | COMMAND | OPTION;
@@ -29,10 +31,14 @@ fn self_test(faults: &str, secs: u64) -> Option<Vec<String>> {
 
 #[test]
 fn a_healthy_board_passes_until_the_adb_micro_test() {
-    // Test 09 asks the ADB micro for its own memory; the emulator has no
-    // M50740 firmware, so this is as far as an emulated self-test goes.
+    // Test 09 checksums the ADB micro's ROM. Without a dump of it the
+    // emulator can't pass; with one (roms/adb.bin) it must get further.
     let Some(screen) = self_test("", 50) else { return };
-    assert_eq!(screen.last().unwrap(), "System Bad:  0907BC00", "{screen:?}");
+    if std::path::Path::new("roms/adb.bin").exists() {
+        assert!(!screen.iter().any(|l| l.contains("0907BC00")), "the dump doesn't checksum: {screen:?}");
+    } else {
+        assert_eq!(screen.last().unwrap(), "System Bad:  0907BC00", "{screen:?}");
+    }
 }
 
 #[test]
