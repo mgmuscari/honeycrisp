@@ -122,7 +122,8 @@ impl Age {
     }
 }
 
-/// Something specific broken, on top of general wear.
+/// Something specific broken, on top of general wear. Each has a strength:
+/// 0 is off, 1 the calibrated look, 2 twice as bad.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Fault {
     /// Dried supply filter caps: hum bar, width wobble, and a weak high
@@ -169,6 +170,20 @@ impl Fault {
     pub fn from_name(s: &str) -> Option<Fault> {
         Fault::ALL.into_iter().find(|f| f.name() == s)
     }
+}
+
+/// `psu=0.4,ghost`: faults and strengths (a bare name is strength 1).
+pub fn parse_faults(s: &str) -> Result<Vec<(Fault, f32)>, String> {
+    s.split(',').map(str::trim).filter(|n| !n.is_empty()).map(|item| {
+        let (name, level) = item.split_once('=').unwrap_or((item, "1"));
+        let f = Fault::from_name(name.trim()).ok_or_else(|| format!("unknown fault {name}"))?;
+        let l: f32 = level.trim().parse().map_err(|_| format!("{name}: strength {level} is not a number"))?;
+        Ok((f, l))
+    }).collect()
+}
+
+pub fn format_faults(faults: &[(Fault, f32)]) -> String {
+    faults.iter().map(|(f, l)| format!("{}={l:.2}", f.name())).collect::<Vec<_>>().join(",")
 }
 
 /// Phosphor arrangement on the faceplate.
@@ -228,7 +243,8 @@ pub struct Crt {
     age: Age,
     /// None = clean pixels.
     look: Option<Look>,
-    faults: Vec<Fault>,
+    /// Strength of each fault, indexed by `Fault as usize`.
+    faults: [f32; Fault::ALL.len()],
     frame: u64,
     /// Beam current the high-voltage supply is carrying (mean brightness,
     /// slow to follow): what a sagging supply blooms with.
@@ -278,7 +294,7 @@ fn drift(t: f32, salt: u32) -> f32 {
 
 impl Crt {
     pub fn new(monitor: Monitor) -> Self {
-        Crt { monitor, age: Age::New, look: monitor.look(), faults: Vec::new(), frame: 0, load: 0.0, rows: Vec::new(), beam: Vec::new(), glow: Vec::new() }
+        Crt { monitor, age: Age::New, look: monitor.look(), faults: [0.0; Fault::ALL.len()], frame: 0, load: 0.0, rows: Vec::new(), beam: Vec::new(), glow: Vec::new() }
     }
 
     pub fn with_age(mut self, age: Age) -> Self {
@@ -286,8 +302,10 @@ impl Crt {
         self
     }
 
-    pub fn with_faults(mut self, faults: &[Fault]) -> Self {
-        self.faults = faults.to_vec();
+    /// Faults and their strengths (0..2; 0 = off).
+    pub fn with_faults(mut self, faults: &[(Fault, f32)]) -> Self {
+        self.faults = [0.0; Fault::ALL.len()];
+        for &(f, s) in faults { self.faults[f as usize] = s.clamp(0.0, 2.0); }
         self
     }
 
@@ -304,8 +322,9 @@ impl Crt {
         self.age
     }
 
-    pub fn faults(&self) -> &[Fault] {
-        &self.faults
+    /// The faults switched on, with their strengths.
+    pub fn faults(&self) -> Vec<(Fault, f32)> {
+        Fault::ALL.into_iter().map(|f| (f, self.faults[f as usize])).filter(|&(_, s)| s > 0.0).collect()
     }
 
     /// Draw the `w` x `h` framebuffer `src` into `dst` (row pitch `stride`)
@@ -319,8 +338,9 @@ impl Crt {
             return;
         };
         let wear = self.age.wear();
-        let has = |f: Fault| self.faults.contains(&f);
-        let (psu, smear, ghost, pin, rf, tracking) = (has(Fault::Psu), has(Fault::Smear), has(Fault::Ghost), has(Fault::LoosePin), has(Fault::Rf), has(Fault::Tracking));
+        let level = |f: Fault| self.faults[f as usize];
+        let (psu_s, smear_s, ghost_s, pin_s, rf_s, track_s) = (level(Fault::Psu), level(Fault::Smear), level(Fault::Ghost), level(Fault::LoosePin), level(Fault::Rf), level(Fault::Tracking));
+        let (psu, smear, ghost, pin, rf, tracking) = (psu_s > 0.0, smear_s > 0.0, ghost_s > 0.0, pin_s > 0.0, rf_s > 0.0, track_s > 0.0);
         let frame = self.frame;
         let t = frame as f32 / 60.0;
         self.frame += 1;
@@ -335,10 +355,12 @@ impl Crt {
         // A loose pin: red cuts out while the drift is past a threshold, and
         // crackles near it.
         let contact = drift(t * 0.7, 21);
-        let red = if !pin || contact < 0.25 { 1.0 } else if contact > 0.35 { 0.08 } else if hash(frame as i64, 22) > 0.0 { 1.0 } else { 0.08 };
-        let trail_k = 0.45 + 0.15 * drift(t * 0.1, 23);
-        let ghost_k = 0.3 + 0.05 * drift(t * 0.2, 24);
-        let rf_k = 0.09 * (0.7 + 0.3 * drift(t * 0.3, 25));
+        // Stronger = a looser pin: it lets go more easily and more often.
+        let let_go = 0.6 - 0.35 * pin_s;
+        let red = if !pin || contact < let_go { 1.0 } else if contact > let_go + 0.1 { 0.08 } else if hash(frame as i64, 22) > 0.0 { 1.0 } else { 0.08 };
+        let trail_k = smear_s * (0.45 + 0.15 * drift(t * 0.1, 23));
+        let ghost_k = ghost_s * (0.3 + 0.05 * drift(t * 0.2, 24));
+        let rf_k = rf_s * 0.09 * (0.7 + 0.3 * drift(t * 0.3, 25));
         let (rf_fx, rf_fy) = (0.11 + 0.02 * drift(t * 0.05, 26), 0.37 + 0.05 * drift(t * 0.04, 27));
         let phosphor = look.tint.unwrap_or([1.0; 3]);
         let mut sum_luma = 0.0;
@@ -410,12 +432,12 @@ impl Crt {
         let flicker = 1.0 + wear.flicker * drift(t * 3.0, 7);
         // A sagging supply: the raster grows and dims with the beam current,
         // and mains ripple wobbles its width and darkens a band.
-        let (bloom, sag) = if psu { (1.0 + 0.03 * self.load, 1.0 - 0.15 * self.load) } else { (1.0, 1.0) };
+        let (bloom, sag) = if psu { (1.0 + 0.03 * psu_s * self.load, 1.0 - 0.15 * psu_s * self.load) } else { (1.0, 1.0) };
         let ripple_phase = t * (0.7 + 0.1 * drift(t * 0.1, 29));
         // Tracking: a torn band wandering up and down, and the head switch
         // skewing the last few lines.
         let band = 0.5 + 0.6 * drift(t * 0.3, 31);
-        let band_h = 0.07 + 0.03 * drift(t * 0.5, 32);
+        let band_h = (0.07 + 0.03 * drift(t * 0.5, 32)) * (0.5 + 0.5 * track_s);
         let cx = w as f32 / 2.0;
         for oy in 0..h2 {
             let y = oy / 2;
@@ -428,19 +450,19 @@ impl Crt {
             let mut scale = bloom;
             if psu {
                 let ripple = (std::f32::consts::TAU * (at - ripple_phase)).sin();
-                scale *= 1.0 + 0.006 * ripple;
-                level *= 1.0 - 0.06 * (0.5 + 0.5 * ripple);
+                scale *= 1.0 + 0.006 * psu_s * ripple;
+                level *= 1.0 - 0.06 * psu_s * (0.5 + 0.5 * ripple);
             }
             let mut snow = 0.0;
             if tracking {
                 let d = (at - band).abs();
                 if d < band_h {
                     let edge = 1.0 - d / band_h;
-                    shift += 14.0 * edge * hash(frame as i64 / 2 * 1024 + y as i64, 33);
-                    snow = 0.7 * edge;
+                    shift += 14.0 * track_s * edge * hash(frame as i64 / 2 * 1024 + y as i64, 33);
+                    snow = (0.7 * track_s * edge).min(1.0);
                 }
                 if at > 0.96 {
-                    shift += (at - 0.96) / 0.04 * 18.0 * (1.0 + 0.3 * drift(t * 2.0, 34));
+                    shift += (at - 0.96) / 0.04 * 18.0 * track_s * (1.0 + 0.3 * drift(t * 2.0, 34));
                 }
             }
             let gap = oy % 2 == 1;
@@ -747,7 +769,36 @@ mod tests {
     }
 
     fn faulty(faults: &[Fault]) -> Crt {
-        Crt::from_look(bare(), Age::New).with_faults(faults)
+        at_strength(faults, 1.0)
+    }
+
+    fn at_strength(faults: &[Fault], s: f32) -> Crt {
+        let levels: Vec<(Fault, f32)> = faults.iter().map(|&f| (f, s)).collect();
+        Crt::from_look(bare(), Age::New).with_faults(&levels)
+    }
+
+    #[test]
+    fn a_fault_at_zero_strength_is_no_fault() {
+        let (w, h) = (64, 16);
+        let src: Vec<u32> = (0..w * h).map(|i| if i % 9 < 4 { 0xFFFFFF } else { 0x3060A0 }).collect();
+        let mut none = Crt::from_look(bare(), Age::New);
+        let mut zero = at_strength(&Fault::ALL, 0.0);
+        for _ in 0..30 {
+            assert_eq!(render_big(&mut zero, &src, w, h), render_big(&mut none, &src, w, h));
+        }
+        assert!(zero.faults().is_empty(), "zero-strength faults aren't listed");
+    }
+
+    #[test]
+    fn strength_scales_a_fault() {
+        let (w, h) = (64, 4);
+        let mut src = vec![0; w * h];
+        for y in 0..h { src[y * w + 20] = 0xFFFFFF; }
+        let echo = |s| green_row(&render_big(&mut at_strength(&[Fault::Ghost], s), &src, w, h), w, 2)[26];
+        assert!(echo(0.5) < echo(1.0) && echo(1.0) < echo(2.0), "{} {} {}", echo(0.5), echo(1.0), echo(2.0));
+        let black = vec![0; w * h];
+        let noise = |s| render_big(&mut at_strength(&[Fault::Rf], s), &black, w, h).iter().map(|p| p >> 8 & 0xFF).sum::<u32>();
+        assert!(noise(0.5) < noise(2.0));
     }
 
     fn green_row(dst: &[u32], w: usize, oy: usize) -> Vec<u32> {
@@ -840,5 +891,16 @@ mod tests {
         };
         let (on_dark, on_bright) = (where_is(&dark, true), where_is(&bright, false));
         assert!(on_bright > on_dark + 0.5, "column at {on_dark:.2} on a dark screen, {on_bright:.2} on a bright one");
+    }
+
+    #[test]
+    fn fault_lists_parse_and_print() {
+        assert_eq!(parse_faults("psu=0.4, ghost").unwrap(), [(Fault::Psu, 0.4), (Fault::Ghost, 1.0)]);
+        assert_eq!(parse_faults("").unwrap(), []);
+        assert!(parse_faults("hum").is_err());
+        assert!(parse_faults("rf=lots").is_err());
+        assert_eq!(format_faults(&[(Fault::Psu, 0.4), (Fault::Ghost, 1.0)]), "psu=0.40,ghost=1.00");
+        let round = parse_faults(&format_faults(&[(Fault::Tracking, 1.25)])).unwrap();
+        assert_eq!(round, [(Fault::Tracking, 1.25)]);
     }
 }

@@ -27,7 +27,8 @@ const USAGE: &str = "usage: iigs [--rom FILE] [--disk FILE] [--disk2 FILE] [--ra
                     amber, white (F10 cycles; display only, the agent sees
                     clean pixels)
   --crt-age AGE     the tube's condition: new, used, worn, failing (F9 cycles)
-  --crt-faults LIST comma-separated: psu, smear, ghost, pin, rf, tracking
+  --crt-faults LIST comma-separated: psu, smear, ghost, pin, rf, tracking,
+                    each with an optional strength 0-2 (psu=0.4; default 1)
   --fullscreen      start full screen (F8 toggles)
   --pythia          plug the Pythia AI card into slot 4
   --agent GOAL      boot ROM 01 to Applesoft and let the agent pursue GOAL
@@ -68,7 +69,7 @@ struct Args {
     agent_notes: Option<String>,
     crt: iigs::crt::Monitor,
     crt_age: iigs::crt::Age,
-    crt_faults: Vec<iigs::crt::Fault>,
+    crt_faults: Vec<(iigs::crt::Fault, f32)>,
     fullscreen: bool,
 }
 
@@ -95,9 +96,7 @@ fn parse_args() -> Result<Args, String> {
             "--agent-notes" => a.agent_notes = Some(val()?),
             "--fullscreen" => a.fullscreen = true,
             "--crt-faults" => {
-                for n in val()?.split(',').map(str::trim).filter(|n| !n.is_empty()) {
-                    a.crt_faults.push(iigs::crt::Fault::from_name(n).ok_or_else(|| format!("--crt-faults: unknown fault {n}"))?);
-                }
+                a.crt_faults = iigs::crt::parse_faults(&val()?).map_err(|e| format!("--crt-faults: {e}"))?;
             }
             "--crt-age" => {
                 let v = val()?;
@@ -451,13 +450,13 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
                 Key::F10 => {
                     let all = iigs::crt::Monitor::ALL;
                     let i = all.iter().position(|&m| m == crt.monitor()).unwrap_or(0);
-                    crt = iigs::crt::Crt::new(all[(i + 1) % all.len()]).with_age(crt.age()).with_faults(crt.faults());
+                    crt = iigs::crt::Crt::new(all[(i + 1) % all.len()]).with_age(crt.age()).with_faults(&crt.faults());
                     eprintln!("monitor: {}", crt.monitor().label());
                 }
                 Key::F9 => {
                     let all = iigs::crt::Age::ALL;
                     let i = all.iter().position(|&a| a == crt.age()).unwrap_or(0);
-                    crt = iigs::crt::Crt::new(crt.monitor()).with_age(all[(i + 1) % all.len()]).with_faults(crt.faults());
+                    crt = iigs::crt::Crt::new(crt.monitor()).with_age(all[(i + 1) % all.len()]).with_faults(&crt.faults());
                     eprintln!("tube: {}", crt.age().label());
                 }
                 _ => {}

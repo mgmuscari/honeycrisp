@@ -102,6 +102,9 @@ fn migrate(saved: &mut Saved) {
         if let Some(goal) = c.agent_goal.take() {
             c.agent.get_or_insert_with(|| AgentSettings::new(goal));
         }
+        for f in std::mem::take(&mut c.crt_faults) {
+            if !c.crt_fault_levels.iter().any(|&(g, _)| g == f) { c.crt_fault_levels.push((f, 1.0)); }
+        }
     }
 }
 
@@ -118,8 +121,12 @@ struct Config {
     crt: Monitor,
     #[serde(default)]
     crt_age: Age,
-    #[serde(default)]
+    /// Older settings: faults on or off (see `migrate`).
+    #[serde(default, skip_serializing)]
     crt_faults: Vec<Fault>,
+    /// Faults and their strengths (0-2).
+    #[serde(default)]
+    crt_fault_levels: Vec<(Fault, f32)>,
     #[serde(default)]
     fullscreen: bool,
     changes: Changes,
@@ -142,6 +149,7 @@ impl Config {
             crt: Monitor::Clean,
             crt_age: Age::New,
             crt_faults: Vec::new(),
+            crt_fault_levels: Vec::new(),
             fullscreen: false,
             changes: Changes::PrivateCopy,
             agent_goal: None,
@@ -216,9 +224,9 @@ fn display_args(cfg: &Config) -> Vec<String> {
     if cfg.crt != Monitor::Clean {
         a.extend(["--crt".into(), cfg.crt.name().into()]);
         if cfg.crt_age != Age::New { a.extend(["--crt-age".into(), cfg.crt_age.name().into()]); }
-        if !cfg.crt_faults.is_empty() {
-            let names: Vec<&str> = cfg.crt_faults.iter().map(|f| f.name()).collect();
-            a.extend(["--crt-faults".into(), names.join(",")]);
+        let on: Vec<(Fault, f32)> = cfg.crt_fault_levels.iter().copied().filter(|&(_, l)| l > 0.0).collect();
+        if !on.is_empty() {
+            a.extend(["--crt-faults".into(), iigs::crt::format_faults(&on)]);
         }
     }
     if cfg.fullscreen { a.push("--fullscreen".into()); }
@@ -493,10 +501,11 @@ impl App {
                 ui.label("Faults");
                 ui.vertical(|ui| {
                     for f in Fault::ALL {
-                        let mut on = cfg.crt_faults.contains(&f);
-                        if ui.checkbox(&mut on, f.label()).changed() {
-                            cfg.crt_faults.retain(|&g| g != f);
-                            if on { cfg.crt_faults.push(f); }
+                        let mut l = cfg.crt_fault_levels.iter().find(|&&(g, _)| g == f).map_or(0.0, |&(_, l)| l);
+                        let slider = egui::Slider::new(&mut l, 0.0..=2.0).step_by(0.05).text(f.label());
+                        if ui.add(slider).on_hover_text("0 = off, 1 = typical, 2 = twice as bad").changed() {
+                            cfg.crt_fault_levels.retain(|&(g, _)| g != f);
+                            if l > 0.0 { cfg.crt_fault_levels.push((f, l)); }
                             changed = true;
                         }
                     }
@@ -710,12 +719,12 @@ mod tests {
         let saved: Saved = serde_json::from_str(old).unwrap();
         let c = &saved.configs[0];
         assert_eq!((c.crt, c.crt_age, c.fullscreen), (Monitor::Clean, Age::New, false));
-        assert!(c.crt_faults.is_empty());
+        assert!(c.crt_fault_levels.is_empty());
         assert!(display_args(c).is_empty());
         let worn = Config { crt: Monitor::Trinitron, crt_age: Age::Worn, fullscreen: true, ..c.clone() };
         assert_eq!(display_args(&worn), ["--crt", "trinitron", "--crt-age", "worn", "--fullscreen"]);
-        let broken = Config { crt_faults: vec![Fault::Psu, Fault::Ghost], ..worn.clone() };
-        assert_eq!(display_args(&broken), ["--crt", "trinitron", "--crt-age", "worn", "--crt-faults", "psu,ghost", "--fullscreen"]);
+        let broken = Config { crt_fault_levels: vec![(Fault::Psu, 0.5), (Fault::Ghost, 1.0)], ..worn.clone() };
+        assert_eq!(display_args(&broken), ["--crt", "trinitron", "--crt-age", "worn", "--crt-faults", "psu=0.50,ghost=1.00", "--fullscreen"]);
         // A clean screen has no tube to age or break.
         assert_eq!(display_args(&Config { crt: Monitor::Clean, ..broken }), ["--fullscreen"]);
     }
@@ -774,5 +783,14 @@ mod tests {
     #[test]
     fn copy_dirs_are_filesystem_safe() {
         assert_eq!(safe_dir_name("GS/OS 6.0.4 (ROM 01)"), "GS_OS_6_0_4__ROM_01_");
+    }
+
+    #[test]
+    fn checkbox_faults_become_full_strength_sliders() {
+        let old = r#"{"configs":[{"name":"a","rom":null,"disks":[null,null],"ram_kb":1152,"joystick":false,"changes":"Discard","crt":"Composite","crt_faults":["Psu","Rf"]}],"selected":0}"#;
+        let mut saved: Saved = serde_json::from_str(old).unwrap();
+        migrate(&mut saved);
+        assert_eq!(saved.configs[0].crt_fault_levels, [(Fault::Psu, 1.0), (Fault::Rf, 1.0)]);
+        assert!(!serde_json::to_string(&saved).unwrap().contains("\"crt_faults\""));
     }
 }
