@@ -121,7 +121,7 @@ impl Default for Renderer {
 
 impl Renderer {
     /// Render scanline `line` (0..262) into `fb`; `frame` drives flashing text.
-    pub fn line(&self, v: &VideoState, slow: &[u8], line: usize, frame: u64, fb: &mut [u32]) {
+    pub fn line<S: crate::board::SlowRam + ?Sized>(&self, v: &VideoState, slow: &S, line: usize, frame: u64, fb: &mut [u32]) {
         let border = color(v.border);
         let fy = line + BORDER_Y;
         if line >= ACTIVE_H + BORDER_Y && line < 262 - BORDER_Y { return; }
@@ -159,7 +159,7 @@ impl Renderer {
         }
     }
 
-    fn text_line(&self, v: &VideoState, slow: &[u8], page2: bool, line: usize, frame: u64, px: &mut [u32]) {
+    fn text_line<S: crate::board::SlowRam + ?Sized>(&self, v: &VideoState, slow: &S, page2: bool, line: usize, frame: u64, px: &mut [u32]) {
         let (fg, bg) = if v.mono { (0xFFFFFF, 0) } else { (color(v.tbcolor >> 4), color(v.tbcolor)) };
         let base = text_addr(page2, line / 8);
         let flash_on = (frame / 16) & 1 == 1;
@@ -167,9 +167,9 @@ impl Renderer {
         let w = 560 / cols;
         for c in 0..cols {
             let b = if v.col80 {
-                slow[(c & 1 == 0) as usize * 0x1_0000 + base + c / 2]
+                slow.at((c & 1 == 0) as usize * 0x1_0000 + base + c / 2)
             } else {
-                slow[base + c]
+                slow.at(base + c)
             };
             let (code, inv) = char_cell(b, v.altchar, flash_on);
             let bits = self.font.row(code, line & 7);
@@ -183,29 +183,29 @@ impl Renderer {
     }
 }
 
-fn lores_line(slow: &[u8], page2: bool, line: usize, dbl: bool, px: &mut [u32]) {
+fn lores_line<S: crate::board::SlowRam + ?Sized>(slow: &S, page2: bool, line: usize, dbl: bool, px: &mut [u32]) {
     let base = text_addr(page2, line / 8);
     let shift = if line & 4 != 0 { 4 } else { 0 };
     if dbl {
         for c in 0..80 {
-            let b = slow[(c & 1 == 0) as usize * 0x1_0000 + base + c / 2] >> shift;
+            let b = slow.at((c & 1 == 0) as usize * 0x1_0000 + base + c / 2) >> shift;
             // Aux nibbles are stored rotated one bit in double lo-res.
             let n = if c & 1 == 0 { (b << 1 | b >> 3) & 0xF } else { b & 0xF };
             px[c * 7..c * 7 + 7].fill(color(n));
         }
     } else {
         for c in 0..40 {
-            px[c * 14..c * 14 + 14].fill(color(slow[base + c] >> shift));
+            px[c * 14..c * 14 + 14].fill(color(slow.at(base + c) >> shift));
         }
     }
 }
 
-fn hires_line(v: &VideoState, slow: &[u8], page2: bool, line: usize, px: &mut [u32]) {
+fn hires_line<S: crate::board::SlowRam + ?Sized>(v: &VideoState, slow: &S, page2: bool, line: usize, px: &mut [u32]) {
     let base = hires_addr(page2, line);
     let mut bits = [false; 282];
     let mut shifted = [false; 280];
     for c in 0..40 {
-        let b = slow[base + c];
+        let b = slow.at(base + c);
         for i in 0..7 {
             bits[1 + c * 7 + i] = (b >> i) & 1 == 1;
             shifted[c * 7 + i] = b & 0x80 != 0;
@@ -226,11 +226,11 @@ fn hires_line(v: &VideoState, slow: &[u8], page2: bool, line: usize, px: &mut [u
     }
 }
 
-fn dhires_line(v: &VideoState, slow: &[u8], page2: bool, line: usize, px: &mut [u32]) {
+fn dhires_line<S: crate::board::SlowRam + ?Sized>(v: &VideoState, slow: &S, page2: bool, line: usize, px: &mut [u32]) {
     let base = hires_addr(page2, line);
     let mut bits = [false; 560];
     for c in 0..80 {
-        let b = slow[(c & 1 == 0) as usize * 0x1_0000 + base + c / 2];
+        let b = slow.at((c & 1 == 0) as usize * 0x1_0000 + base + c / 2);
         for i in 0..7 {
             bits[c * 7 + i] = (b >> i) & 1 == 1;
         }
@@ -246,12 +246,12 @@ fn dhires_line(v: &VideoState, slow: &[u8], page2: bool, line: usize, px: &mut [
 }
 
 /// Super hi-res: pixels $E1:2000, SCBs $E1:9D00, palettes $E1:9E00.
-fn shr_line(slow: &[u8], line: usize, px: &mut [u32]) {
+fn shr_line<S: crate::board::SlowRam + ?Sized>(slow: &S, line: usize, px: &mut [u32]) {
     let e1 = 0x1_0000;
-    let scb = slow[e1 + 0x9D00 + line];
+    let scb = slow.at(e1 + 0x9D00 + line);
     let pal = e1 + 0x9E00 + (scb & 0xF) as usize * 32;
-    let entry = |i: usize| rgb12(slow[pal + i * 2] as u16 | (slow[pal + i * 2 + 1] as u16) << 8);
-    let data = &slow[e1 + 0x2000 + line * 160..e1 + 0x2000 + line * 160 + 160];
+    let entry = |i: usize| rgb12(slow.at(pal + i * 2) as u16 | (slow.at(pal + i * 2 + 1) as u16) << 8);
+    let data: [u8; 160] = std::array::from_fn(|i| slow.at(e1 + 0x2000 + line * 160 + i));
     if scb & 0x80 != 0 {
         for (i, &b) in data.iter().enumerate() {
             for p in 0..4 {

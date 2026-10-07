@@ -22,6 +22,8 @@ pub const VBL_LINE: usize = 192;
 
 pub struct System {
     pub mem: Memory,
+    /// Cracked joints and failing parts (healthy by default).
+    pub board: crate::board::Board,
     pub video: VideoState,
     renderer: Renderer,
     pub fb: Vec<u32>,
@@ -70,6 +72,7 @@ impl System {
     pub fn new(rom: Vec<u8>, ram_banks: usize) -> Self {
         System {
             mem: Memory::new(ram_banks, rom),
+            board: Default::default(),
             video: VideoState::default(),
             renderer: Renderer::default(),
             fb: vec![0; FB_W * FB_H],
@@ -139,9 +142,17 @@ impl System {
         if self.mem.slot_cards == 0 { return; }
         for n in 1..8 {
             while let Some(req) = self.slots[n].as_mut().and_then(|c| c.dma()) {
-                self.dma_write((self.dma_bank as u32) << 16 | req.addr as u32, req.data);
+                // The card drives the slot bus; it reaches the system through the 245.
+                let data = self.board.slot(req.data);
+                self.dma_write((self.dma_bank as u32) << 16 | req.addr as u32, data);
             }
         }
+    }
+
+    /// Fit the board with `profile`'s faults, at the current time.
+    pub fn set_board(&mut self, profile: &crate::board::Profile) {
+        self.board = crate::board::Board::new(profile);
+        self.board.update(self.ticks as f32 / crate::timing::TICKS_PER_SECOND as f32);
     }
 
     fn dma_write(&mut self, addr: u32, val: u8) {
@@ -151,10 +162,10 @@ impl System {
         self.mem.cx_touch(addr);
         match t {
             Target::Fast(o) => {
-                self.mem.fast[o as usize] = val;
-                if let Some(s) = self.mem.shadow_target(o) { self.mem.slow[s as usize] = val; }
+                self.mem.fast[self.board.fast_addr(o) as usize] = val;
+                if let Some(s) = self.mem.shadow_target(o) { self.board.slow_write(&mut self.mem.slow, s, val); }
             }
-            Target::Slow(o) => self.mem.slow[o as usize] = val,
+            Target::Slow(o) => self.board.slow_write(&mut self.mem.slow, o, val),
             Target::Io(a) => {
                 if let Some(l) = &mut self.io_log { l.push((a, Some(val), 0)); }
                 self.io_write(a, val);
@@ -167,8 +178,10 @@ impl System {
     /// One bus cycle to a card's /IOSEL or /IOSTROBE space.
     fn slot_access(&mut self, n: u8, a: u16, write: Option<u8>) -> u8 {
         let now = self.ticks;
+        let write = write.map(|v| self.board.slot(v));
         let Some(card) = self.slots[n as usize].as_mut() else { return 0 };
-        if a < 0xC800 { card.iosel(a as u8, write, now) } else { card.iostrobe(a & 0x7FF, write, now) }
+        let v = if a < 0xC800 { card.iosel(a as u8, write, now) } else { card.iostrobe(a & 0x7FF, write, now) };
+        if write.is_some() { v } else { self.board.slot(v) }
     }
 
     /// /RESET: soft switches back to power-up state; RAM survives.
@@ -242,8 +255,16 @@ impl System {
     }
 
     fn end_line(&mut self) {
-        self.renderer.line(&self.video, &self.mem.slow, self.line, self.frame, &mut self.fb);
+        if self.board.slow_faulty() {
+            let view = crate::board::Faulted { slow: &self.mem.slow, board: &self.board };
+            self.renderer.line(&self.video, &view, self.line, self.frame, &mut self.fb);
+        } else {
+            self.renderer.line(&self.video, &self.mem.slow[..], self.line, self.frame, &mut self.fb);
+        }
         self.line_start += TICKS_LINE;
+        if !self.board.healthy() {
+            self.board.update(self.line_start as f32 / crate::timing::TICKS_PER_SECOND as f32);
+        }
         let elapsed = self.line_start - self.sound_ticks;
         self.sound.advance(elapsed);
         self.iwm.advance(elapsed);
@@ -267,6 +288,7 @@ impl System {
             self.line = 0;
             self.frame += 1;
             self.frame_done = true;
+            if !self.board.healthy() { self.board.decay(&mut self.mem.slow, self.frame); }
             if self.frame % 15 == 0 { self.intflags |= 0x10; }
             // Vision tap (pull-based): copy the finished frame only to cards
             // that ask, so an idle card costs nothing on the hot path.
@@ -281,7 +303,7 @@ impl System {
         }
         // Scanline interrupt fires as the VGC starts a line whose SCB has bit 6.
         if self.line < 200 && self.video.newvideo & 0x80 != 0
-            && self.mem.slow[0x1_9D00 + self.line] & 0x40 != 0 {
+            && crate::board::SlowRam::at(&crate::board::Faulted { slow: &self.mem.slow, board: &self.board }, 0x1_9D00 + self.line) & 0x40 != 0 {
             self.vgc_flags |= 0x20;
         }
     }
@@ -335,7 +357,8 @@ impl System {
     pub fn io_read(&mut self, a: u16) -> u8 {
         if let Some(n) = self.devsel_slot(a) {
             let now = self.ticks;
-            return self.slots[n].as_mut().map_or(0, |c| c.devsel((a & 0xF) as u8, None, now));
+            let v = self.slots[n].as_mut().map_or(0, |c| c.devsel((a & 0xF) as u8, None, now));
+            return self.board.slot(v);
         }
         let kbd = self.adb.kbd & 0x7F;
         let m = &self.mem.map;
@@ -411,6 +434,7 @@ impl System {
     pub fn io_write(&mut self, a: u16, val: u8) {
         if let Some(n) = self.devsel_slot(a) {
             let now = self.ticks;
+            let val = self.board.slot(val);
             if let Some(c) = self.slots[n].as_mut() { c.devsel((a & 0xF) as u8, Some(val), now); }
             return;
         }
@@ -475,8 +499,8 @@ impl Bus for System {
         self.mem.cx_touch(addr);
         match t {
             Target::Slot(n, a) => { self.charge(true); self.slot_access(n, a, None) }
-            Target::Fast(o) => { self.charge(false); self.mem.fast[o as usize] }
-            Target::Slow(o) => { self.charge(true); self.mem.slow[o as usize] }
+            Target::Fast(o) => { self.charge(false); self.mem.fast[self.board.fast_addr(o) as usize] }
+            Target::Slow(o) => { self.charge(true); self.board.slow_read(&self.mem.slow, o) }
             Target::Rom(o) => { self.charge(false); self.mem.rom[o as usize % self.mem.rom.len()] }
             Target::Io(a) => {
                 self.charge(true);
@@ -494,13 +518,13 @@ impl Bus for System {
         match t {
             Target::Slot(n, a) => { self.charge(true); self.slot_access(n, a, Some(val)); }
             Target::Fast(o) => {
-                self.mem.fast[o as usize] = val;
+                self.mem.fast[self.board.fast_addr(o) as usize] = val;
                 match self.mem.shadow_target(o) {
-                    Some(s) => { self.mem.slow[s as usize] = val; self.charge(true); }
+                    Some(s) => { self.board.slow_write(&mut self.mem.slow, s, val); self.charge(true); }
                     None => self.charge(false),
                 }
             }
-            Target::Slow(o) => { self.mem.slow[o as usize] = val; self.charge(true); }
+            Target::Slow(o) => { self.board.slow_write(&mut self.mem.slow, o, val); self.charge(true); }
             Target::Io(a) => {
                 self.charge(true);
                 if let Some(l) = &mut self.io_log { l.push((a, Some(val), 0)); }
@@ -657,5 +681,67 @@ mod tests {
         s.write(0x00_C03F, 0x10);
         s.write(0x00_C03D, 0x5A);
         assert_eq!(s.sound.ram[0x1000], 0x5A);
+    }
+
+    fn with_board(site: crate::board::Site) -> System {
+        use crate::board::{Contact, Fault, Profile};
+        let mut s = sys();
+        s.set_board(&Profile { version: 1, seed: None, faults: vec![Fault { site, strength: 1.0, contact: Contact::Open }] });
+        s
+    }
+
+    #[test]
+    fn a_cracked_slow_ra_line_aliases_slow_ram_for_the_cpu() {
+        let mut s = with_board(crate::board::Site::SlowRa { line: 4 });
+        s.write(0xE0_3000, 0x11);
+        s.write(0xE0_3010, 0x22);
+        assert_eq!(s.read(0xE0_3000), s.read(0xE0_3010), "one cell answers both");
+        assert_eq!(s.read(0xE0_3000), 0x22);
+        // Shadowed writes reach slow RAM through the same lines.
+        s.write(0x00_0400, 0xC1);
+        assert_eq!(s.read(0xE0_0410), 0xC1);
+    }
+
+    #[test]
+    fn a_cracked_fast_ra_line_aliases_fast_ram() {
+        let mut s = with_board(crate::board::Site::FastRa { line: 2 });
+        s.write(0x01_6000, 0x5A);
+        assert_eq!(s.read(0x01_6004), 0x5A);
+        let mut healthy = sys();
+        healthy.write(0x01_6000, 0x5A);
+        assert_eq!(healthy.read(0x01_6004), 0x00);
+    }
+
+    #[test]
+    fn the_screen_shows_what_the_cracked_lines_make_of_slow_ram() {
+        let cells = |s: &mut System| {
+            s.mem.slow[0x400] = 0xC1; // 'A'
+            s.mem.slow[0x401] = 0xA0; // ' '
+            s.line = 0;
+            s.end_line();
+            let row = &s.fb[(crate::video::BORDER_Y) * FB_W..];
+            let cell = |c: usize| row[crate::video::BORDER_X + 40 + c * 14..crate::video::BORDER_X + 40 + c * 14 + 14].to_vec();
+            (cell(0), cell(1))
+        };
+        let (a, b) = cells(&mut sys());
+        assert_ne!(a, b, "healthy: an A and a space");
+        let (a, b) = cells(&mut with_board(crate::board::Site::SlowRa { line: 0 }));
+        assert_eq!(a, b, "RA0 open: both cells read the same byte");
+    }
+
+    struct Ff;
+    impl crate::slot::SlotCard for Ff {
+        fn devsel(&mut self, _: u8, _: Option<u8>, _: u64) -> u8 { 0xFF }
+        fn iosel(&mut self, _: u8, _: Option<u8>, _: u64) -> u8 { 0xFF }
+        fn iostrobe(&mut self, _: u16, _: Option<u8>, _: u64) -> u8 { 0xFF }
+    }
+
+    #[test]
+    fn a_cracked_slot_buffer_bit_garbles_card_traffic() {
+        let mut s = with_board(crate::board::Site::SlotData { bit: 0 });
+        s.insert_card(4, Box::new(Ff));
+        s.write(0x00_C02D, 0x10); // slot 4: the card, not internal
+        assert_eq!(s.read(0x00_C400), 0xFE, "bit 0 floats at the slot bus's last level");
+        assert_eq!(s.read(0x00_C0C0), 0xFE);
     }
 }

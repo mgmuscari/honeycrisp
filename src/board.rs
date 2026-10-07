@@ -323,6 +323,13 @@ impl SlowRam for [u8] {
     }
 }
 
+impl SlowRam for Vec<u8> {
+    #[inline]
+    fn at(&self, i: usize) -> u8 {
+        self[i]
+    }
+}
+
 /// Slow RAM read through a faulty board, without disturbing the bus state.
 pub struct Faulted<'a> {
     pub slow: &'a [u8],
