@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 
 use eframe::egui;
-use iigs::crt::Monitor;
+use iigs::crt::{Age, Monitor};
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
@@ -116,6 +116,10 @@ struct Config {
     /// The monitor look (display only; the agent sees clean pixels).
     #[serde(default)]
     crt: Monitor,
+    #[serde(default)]
+    crt_age: Age,
+    #[serde(default)]
+    fullscreen: bool,
     changes: Changes,
     /// Older settings: the goal alone (see `migrate`).
     #[serde(default, skip_serializing)]
@@ -134,6 +138,8 @@ impl Config {
             ram_kb: 1152,
             joystick: false,
             crt: Monitor::Clean,
+            crt_age: Age::New,
+            fullscreen: false,
             changes: Changes::PrivateCopy,
             agent_goal: None,
             agent: None,
@@ -202,8 +208,14 @@ fn private_copy(cfg: &Config, original: &str) -> Result<PathBuf, String> {
 }
 
 /// Where a machine's output (the agent's log among it) goes.
-fn crt_args(m: Monitor) -> Vec<String> {
-    if m == Monitor::Clean { vec![] } else { vec!["--crt".into(), m.name().into()] }
+fn display_args(cfg: &Config) -> Vec<String> {
+    let mut a: Vec<String> = Vec::new();
+    if cfg.crt != Monitor::Clean {
+        a.extend(["--crt".into(), cfg.crt.name().into()]);
+        if cfg.crt_age != Age::New { a.extend(["--crt-age".into(), cfg.crt_age.name().into()]); }
+    }
+    if cfg.fullscreen { a.push("--fullscreen".into()); }
+    a
 }
 
 fn log_path(cfg: &Config) -> PathBuf {
@@ -237,7 +249,7 @@ fn launch(cfg: &Config) -> Result<Child, String> {
     if cfg.joystick {
         cmd.arg("--joystick");
     }
-    cmd.args(crt_args(cfg.crt));
+    cmd.args(display_args(cfg));
     if let Some(a) = &cfg.agent {
         let (args, env) = agent_launch(a, &tokens_file())?;
         cmd.args(args);
@@ -456,6 +468,28 @@ impl App {
                 .on_hover_text("The look of the screen. Display only: the agent always sees clean pixels. F10 cycles while running.");
             ui.end_row();
 
+            if cfg.crt != Monitor::Clean {
+                ui.label("Condition");
+                egui::ComboBox::from_id_salt("crt_age")
+                    .selected_text(cfg.crt_age.label())
+                    .show_ui(ui, |ui| {
+                        for a in Age::ALL {
+                            if ui.selectable_value(&mut cfg.crt_age, a, a.label()).changed() {
+                                changed = true;
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text("How far gone the tube is: color fringing, line wobble, a rolling hum bar, all drifting. F9 cycles while running.");
+                ui.end_row();
+            }
+
+            ui.label("Window");
+            if ui.checkbox(&mut cfg.fullscreen, "Start full screen (F8 toggles)").changed() {
+                changed = true;
+            }
+            ui.end_row();
+
             ui.label("Disk changes");
             ui.vertical(|ui| {
                 for (v, label, tip) in [
@@ -588,7 +622,7 @@ impl App {
 
         ui.add_space(10.0);
         ui.collapsing("Keys inside the emulator", |ui| {
-            ui.label("F12: Reset    F11: joystick mode on/off    F10: next monitor look");
+            ui.label("F12: Reset    F11: joystick mode on/off    F10: monitor look    F9: tube condition    F8: full screen");
             ui.label("Control+Command: capture / release the mouse");
             ui.label("Command = Open-Apple, Option = Option (joystick buttons 0 / 1)");
         });
@@ -654,9 +688,13 @@ mod tests {
     fn the_monitor_look_is_a_flag_and_old_configs_get_clean_pixels() {
         let old = r#"{"configs":[{"name":"a","rom":null,"disks":[null,null],"ram_kb":1152,"joystick":false,"changes":"Discard"}],"selected":0}"#;
         let saved: Saved = serde_json::from_str(old).unwrap();
-        assert_eq!(saved.configs[0].crt, Monitor::Clean);
-        assert!(crt_args(Monitor::Clean).is_empty());
-        assert_eq!(crt_args(Monitor::Amber), ["--crt", "amber"]);
+        let c = &saved.configs[0];
+        assert_eq!((c.crt, c.crt_age, c.fullscreen), (Monitor::Clean, Age::New, false));
+        assert!(display_args(c).is_empty());
+        let worn = Config { crt: Monitor::Trinitron, crt_age: Age::Worn, fullscreen: true, ..c.clone() };
+        assert_eq!(display_args(&worn), ["--crt", "trinitron", "--crt-age", "worn", "--fullscreen"]);
+        // A clean screen has no tube to age.
+        assert_eq!(display_args(&Config { crt: Monitor::Clean, ..worn }), ["--fullscreen"]);
     }
 
     #[test]

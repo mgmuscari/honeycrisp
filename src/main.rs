@@ -5,8 +5,9 @@ use std::time::Instant;
 use iigs::machine::Machine;
 
 mod capture;
+mod fullscreen;
 use iigs::video::{FB_H, FB_W};
-use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Scale, Window, WindowOptions};
+use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Scale, ScaleMode, Window, WindowOptions};
 
 const USAGE: &str = "usage: iigs [--rom FILE] [--disk FILE] [--disk2 FILE] [--ram KB]
             [--frames N] [--type TEXT] [--screenshot OUT.png]
@@ -22,8 +23,11 @@ const USAGE: &str = "usage: iigs [--rom FILE] [--disk FILE] [--disk2 FILE] [--ra
                     (default: images are never modified)
 
   --joystick        start in joystick mode (F11 toggles)
-  --crt NAME        monitor look: clean, rgb, composite, green, amber, white
-                    (F10 cycles; display only, the agent sees clean pixels)
+  --crt NAME        monitor look: clean, rgb, trinitron, composite, green,
+                    amber, white (F10 cycles; display only, the agent sees
+                    clean pixels)
+  --crt-age AGE     the tube's condition: new, used, worn, failing (F9 cycles)
+  --fullscreen      start full screen (F8 toggles)
   --pythia          plug the Pythia AI card into slot 4
   --agent GOAL      boot ROM 01 to Applesoft and let the agent pursue GOAL
                     (implies --pythia; Http backend via PYTHIA_URL/_MODEL/
@@ -38,7 +42,7 @@ const USAGE: &str = "usage: iigs [--rom FILE] [--disk FILE] [--disk2 FILE] [--ra
                     gets peek/poke (memory only; never $C000-$CFFF)
 
 Keys: F12 = Reset, Cmd = Open-Apple, Option = Option.
-F10 = next monitor look.
+F8 = full screen, F9 = tube condition, F10 = monitor look.
 F11 = joystick mode: arrows move the stick, Open-Apple/Option are buttons 0/1.
 Control+Command = capture/release the mouse (raw relative movement).";
 
@@ -62,10 +66,12 @@ struct Args {
     /// Per-program notes for the agent's system prompt.
     agent_notes: Option<String>,
     crt: iigs::crt::Monitor,
+    crt_age: iigs::crt::Age,
+    fullscreen: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
-    let mut a = Args { rom: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None, writeback: false, joystick: false, pythia: false, agent: None, agent_steps: 40, agent_dma: false, agent_keyboard: false, agent_notes: None, crt: Default::default() };
+    let mut a = Args { rom: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None, writeback: false, joystick: false, pythia: false, agent: None, agent_steps: 40, agent_dma: false, agent_keyboard: false, agent_notes: None, crt: Default::default(), crt_age: Default::default(), fullscreen: false };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         let mut val = || it.next().ok_or(format!("{arg} needs a value"));
@@ -85,6 +91,11 @@ fn parse_args() -> Result<Args, String> {
             "--agent-dma" => a.agent_dma = true,
             "--agent-keyboard" => a.agent_keyboard = true,
             "--agent-notes" => a.agent_notes = Some(val()?),
+            "--fullscreen" => a.fullscreen = true,
+            "--crt-age" => {
+                let v = val()?;
+                a.crt_age = iigs::crt::Age::from_name(&v).ok_or_else(|| format!("--crt-age: unknown condition {v}"))?;
+            }
             "--crt" => {
                 let v = val()?;
                 a.crt = iigs::crt::Monitor::from_name(&v).ok_or_else(|| format!("--crt: unknown monitor {v}"))?;
@@ -329,7 +340,7 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
         "Apple IIgs",
         win_w,
         win_h,
-        WindowOptions { scale: Scale::X1, resize: true, ..WindowOptions::default() },
+        WindowOptions { scale: Scale::X1, resize: true, scale_mode: ScaleMode::AspectRatioStretch, ..WindowOptions::default() },
     )
     .map_err(|e| e.to_string())?;
     window.set_target_fps(60);
@@ -346,7 +357,9 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
     let mut panel = iigs::agent_panel::Panel::new(panel_w.max(100));
     let mut agent_log: Option<iigs::agent_panel::AgentLog> = None;
     let mut joystick = args.joystick;
-    let mut crt = iigs::crt::Crt::new(args.crt);
+    let mut crt = iigs::crt::Crt::new(args.crt).with_age(args.crt_age);
+    // Full screen is asked for once the window is on screen.
+    let mut want_fullscreen = args.fullscreen;
     let mut capture = capture::Capture::default();
     let mut chord_was_down = false;
     let mut title = String::new();
@@ -430,8 +443,19 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
             if k == Key::F10 {
                 let all = iigs::crt::Monitor::ALL;
                 let i = all.iter().position(|&m| m == crt.monitor()).unwrap_or(0);
-                crt = iigs::crt::Crt::new(all[(i + 1) % all.len()]);
+                crt = iigs::crt::Crt::new(all[(i + 1) % all.len()]).with_age(crt.age());
                 eprintln!("monitor: {}", crt.monitor().label());
+                continue;
+            }
+            if k == Key::F9 {
+                let all = iigs::crt::Age::ALL;
+                let i = all.iter().position(|&a| a == crt.age()).unwrap_or(0);
+                crt = iigs::crt::Crt::new(crt.monitor()).with_age(all[(i + 1) % all.len()]);
+                eprintln!("tube: {}", crt.age().label());
+                continue;
+            }
+            if k == Key::F8 {
+                fullscreen::toggle(&window);
                 continue;
             }
             if k == Key::F11 {
@@ -493,11 +517,11 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
             window.set_cursor_visibility(false);
         } else if let Some((x, y)) = window.get_mouse_pos(MouseMode::Clamp) {
             // Absolute pointer: map the host pointer to a buffer pixel (the
-            // buffer is stretched to the window) and steer the guest there,
-            // unless it is over the agent panel: wheel and scrollbar there.
+            // buffer is scaled to fit the window, letterboxed) and steer the
+            // guest there, unless it is over the agent panel: wheel and
+            // scrollbar there.
             let (ww, wh) = window.get_size();
-            let bx = (x * win_w as f32 / ww.max(1) as f32) as usize;
-            let by = (y * win_h as f32 / wh.max(1) as f32) as usize;
+            let (bx, by) = fullscreen::to_buffer(x, y, ww, wh, win_w, win_h);
             if bx >= FB_W && panel_w > 0 {
                 if let Some((_, dy)) = window.get_scroll_wheel() {
                     panel.scroll(-(dy / 6.0).round() as isize, win_h);
@@ -561,6 +585,10 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
             panel.draw(&mut screen, win_w, FB_W, panel_w, win_h, &font);
         }
         window.update_with_buffer(&screen, win_w, win_h).map_err(|e| e.to_string())?;
+        if want_fullscreen {
+            want_fullscreen = false;
+            fullscreen::toggle(&window);
+        }
     }
     drop(stream);
     if let (Some(path), Some(log)) = (doc_log, m.sys.sound.log.take()) {
