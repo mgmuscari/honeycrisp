@@ -12,6 +12,7 @@ pub mod video;
 pub mod crt;
 pub mod noise;
 pub mod amp;
+pub mod board;
 pub mod sound;
 pub mod scc;
 pub mod iwm;
