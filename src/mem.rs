@@ -190,7 +190,7 @@ impl Memory {
         let s = self.map.shadow;
         let hit = match a {
             0x0400..=0x07FF => s & 0x01 == 0,
-            0x0800..=0x0BFF => s & 0x20 == 0,
+            // No text page 2: its shadow bit ($C035 bit 5) is ROM 03's.
             0x2000..=0x3FFF => (s & 0x02 == 0 && !(odd && s & 0x10 != 0)) || (odd && s & 0x08 == 0),
             0x4000..=0x5FFF => (s & 0x04 == 0 && !(odd && s & 0x10 != 0)) || (odd && s & 0x08 == 0),
             0x6000..=0x9FFF => odd && s & 0x08 == 0,
@@ -316,6 +316,19 @@ mod tests {
         assert_eq!(m.decode(0x00_C030, false), Target::Fast(0xC030));
         assert_eq!(m.decode(0x00_F000, false), Target::Fast(0xF000));
         assert_eq!(m.decode(0xE0_C030, false), Target::Io(0xC030));
+    }
+
+    #[test]
+    fn the_rom_01_board_has_no_text_page_2_shadow() {
+        // $C035 bit 5 (text page 2) arrived with ROM 03's FPI. ROM 01's own
+        // self-test leaves it clear and expects bank $00 writes at $0800 to
+        // stay out of $E0.
+        let mut m = mem();
+        m.map.shadow = 0x5F;
+        assert_eq!(m.shadow_target(0x0800), None);
+        m.map.shadow = 0x00;
+        assert_eq!(m.shadow_target(0x0800), None);
+        assert_eq!(m.shadow_target(0x1_0BFF), None);
     }
 
     #[test]
