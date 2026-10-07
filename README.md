@@ -54,6 +54,7 @@ These files can't be redistributed in this repo. The tests in
 | File | Source |
 |---|---|
 | `roms/rom01.bin` | `Apple IIGS ROM 01 - 342-0077-B.bin` from the Apple II Documentation Project ROM Images mirror |
+| `roms/adb.bin` | The ADB microcontroller's 3K ROM, `341s0345.bin` (CRC32 48cd5779) from MAME's `apple2gs` set (the ROM 00/01 file). With it, ROM 01's self-test passes: "System Good". |
 | `roms/diag30.po` | `Apple IIGS Diagnostic 3.0.po` from the same mirror's Disk Images |
 | `roms/gsos604_*.po` | Apple IIGS System 6.0.4 PO disk images (asimov mirror) |
 

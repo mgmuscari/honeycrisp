@@ -98,7 +98,7 @@ your machine's screen, then try the faults it names as a profile.
 
 Test 09 checksums the ADB microcontroller's 3K ROM ($1400-$1FFF), read
 through the GLU's read-memory command; its code `09 xxxx 00` carries the
-sum it got. Give the emulator a dump of that ROM (`--adb-rom`, or the
-launcher's ADB micro ROM picker) and the test can pass; without one an
-emulated self-test stops there with `09000000`, and the tests after it
-(sound, clock and the rest) never run.
+sum it got. Given the real ROM (`341s0345.bin`, CRC32 48cd5779; `--adb-rom`
+or the launcher's ADB micro ROM picker) a healthy emulated machine passes
+the whole self-test: "System Good". Without it the self-test stops there
+with `09000000`.

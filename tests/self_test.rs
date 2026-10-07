@@ -30,12 +30,13 @@ fn self_test(faults: &str, secs: u64) -> Option<Vec<String>> {
 }
 
 #[test]
-fn a_healthy_board_passes_until_the_adb_micro_test() {
+fn a_healthy_board_passes_the_self_test_given_the_adb_micro_rom() {
     // Test 09 checksums the ADB micro's ROM. Without a dump of it the
     // emulator can't pass; with one (roms/adb.bin) it must get further.
     let Some(screen) = self_test("", 50) else { return };
     if std::path::Path::new("roms/adb.bin").exists() {
-        assert!(!screen.iter().any(|l| l.starts_with("09")), "the dump doesn't checksum: {screen:?}");
+        let Some(screen) = self_test("", 120) else { return };
+        assert_eq!(screen.last().unwrap(), "System Good", "{screen:?}");
     } else {
         assert_eq!(screen.last().unwrap(), "System Bad:  09000000", "no ROM, so it sums to nothing: {screen:?}");
     }
