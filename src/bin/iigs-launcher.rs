@@ -655,6 +655,7 @@ impl App {
                     if ui.checkbox(&mut cfg.board_shown, "Show the faults").on_hover_text("Off: diagnose it yourself. The emulator's log names them at startup.").changed() { changed = true; }
                 });
                 let Some(p) = &mut cfg.board else { return };
+                if let Some(name) = &p.name { ui.strong(name); }
                 if !cfg.board_shown {
                     let seed = p.seed.map_or(String::new(), |s| format!(", rolled from seed {s}"));
                     ui.label(format!("{} fault(s) hidden{seed}", p.faults.len()));

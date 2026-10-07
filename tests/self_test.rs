@@ -36,7 +36,7 @@ fn a_healthy_board_passes_until_the_adb_micro_test() {
 }
 
 #[test]
-fn a_resistive_mega2_d4_is_the_real_machine_with_02e01000() {
+fn honeycrisp_a_resistive_mega2_d4_shows_02e01000() {
     let Some(screen) = self_test(r#"{"part":"mega2_data","bit":4,"strength":1,"contact":"resistive"}"#, 25) else { return };
     assert_eq!(screen[0], "02E01000");
     assert_eq!(screen.last().unwrap(), "System Bad:  02E01000", "and the screen stays clean: {screen:?}");

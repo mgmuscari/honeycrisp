@@ -695,7 +695,7 @@ mod tests {
     fn with_board(site: crate::board::Site) -> System {
         use crate::board::{Contact, Fault, Profile};
         let mut s = sys();
-        s.set_board(&Profile { version: 1, seed: None, faults: vec![Fault { site, strength: 1.0, contact: Contact::Open }] });
+        s.set_board(&Profile { version: 1, seed: None, faults: vec![Fault { site, strength: 1.0, contact: Contact::Open }], ..Profile::default() });
         s
     }
 

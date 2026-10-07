@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "name": "Honeycrisp",
+  "notes": "ROM 01; self-test System Bad: 02E01000 with a clean screen; slow DRAMs freshly socketed",
+  "faults": [
+    { "part": "mega2_data", "bit": 4, "strength": 1.0, "contact": "resistive" }
+  ]
+}

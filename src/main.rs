@@ -165,6 +165,7 @@ fn build_machine(args: &Args) -> Result<Machine, String> {
     let mut m = Machine::new(iigs::machine::normalize_rom(rom), (args.ram_kb / 64).max(2));
     m.sys.sound.aging = iigs::amp::Amp::new(&args.audio_faults);
     if let Some(p) = &args.board {
+        if let Some(name) = &p.name { eprintln!("board: {name}{}", p.notes.as_ref().map_or(String::new(), |n| format!(" ({n})"))); }
         if let Some(seed) = p.seed { eprintln!("board: rolled from seed {seed}"); }
         for f in &p.faults {
             eprintln!("board: {}: {:?} contact, strength {:.2}", f.site.describe(), f.contact, f.strength);

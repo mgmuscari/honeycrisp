@@ -17,6 +17,8 @@ exports profiles. The emulator's log names every fault at startup.
 ```json
 {
   "version": 1,
+  "name": "Honeycrisp",
+  "notes": "what the real machine does",
   "faults": [
     { "part": "slow_ra",   "line": 3,            "strength": 1.0, "contact": "thermal" },
     { "part": "slow_data", "bank": 1, "bit": 6,  "strength": 0.5, "contact": "flex" },
@@ -40,6 +42,9 @@ exports profiles. The emulator's log names every fault at startup.
 | `vgc_rgb` | One bit (0-3) of the VGC's `"red"`, `"green"` or `"blue"` output to the DACs (sheet 3) | That weight drops out of the colour: tints, missing shades. |
 | `battery` | The clock's battery (sheet 3); no other fields | At power-on the clock starts from zero and the battery RAM holds garbage: settings lost every time. |
 | `mega2_data` | One bit of the Mega II's slow-RAM data path: AD0-AD7 (UJ2 pins 22-29) to the DRAMs, MD0-MD7 (pins 9-2) to the CPU (sheet 2) | The Mega II is the slow side's multiplexer. CPU access to both slow banks loses the bit; the VGC reads the DRAMs directly, so video is spared. |
+
+`name` and `notes` are optional, for a twin: what to call the machine and
+what it does.
 
 `contact` is how the joint lets go: `thermal` (the default) holds cold and
 opens as the board warms over a few minutes; `flex` opens in random bursts;
@@ -66,7 +71,7 @@ D7 = `8000`). `examples/selftest.rs` runs it on any profile:
 cargo run --release --example selftest -- rom01.bin board.json 45 out.png
 ```
 
-`twins/system-bad-02E01000.json` is a real machine: self-test `System Bad:
+`twins/honeycrisp.json` (Honeycrisp) is a real machine: self-test `System Bad:
 02E01000` with a clean screen, its DRAMs freshly socketed. A resistive D4
 through the Mega II reproduces it exactly; a dead $E0 DRAM pin would garble
 the screen too, since the VGC reads that pin directly.

@@ -22,6 +22,11 @@ pub const PROFILE_VERSION: u32 = 1;
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 pub struct Profile {
     pub version: u32,
+    /// A twin's name, and what the real machine does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
     /// The seed a random board was rolled from, kept for the record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<u64>,
@@ -209,7 +214,7 @@ impl Profile {
             let contact = match roll(10) { 0..=4 => Contact::Thermal, 5..=7 => Contact::Flex, 8 => Contact::Resistive, _ => Contact::Open };
             Fault { site, strength, contact }
         }).collect();
-        Profile { version: PROFILE_VERSION, seed: Some(seed), faults }
+        Profile { version: PROFILE_VERSION, seed: Some(seed), faults, ..Profile::default() }
     }
 }
 
@@ -600,7 +605,7 @@ mod tests {
 
     /// Fraction of the time a fault is open between `from` and `to` seconds.
     fn open_fraction(f: Fault, from: f32, to: f32) -> f32 {
-        let mut b = Board::new(&Profile { version: 1, seed: None, faults: vec![f] });
+        let mut b = Board::new(&Profile { version: 1, seed: None, faults: vec![f], ..Profile::default() });
         let steps = 2000;
         (0..steps).filter(|i| { b.update(from + (to - from) * *i as f32 / steps as f32); b.open[0] }).count() as f32 / steps as f32
     }
@@ -624,7 +629,7 @@ mod tests {
     }
 
     fn open_board(site: Site) -> Board {
-        let mut b = Board::new(&Profile { version: 1, seed: None, faults: vec![Fault { site, strength: 1.0, contact: Contact::Open }] });
+        let mut b = Board::new(&Profile { version: 1, seed: None, faults: vec![Fault { site, strength: 1.0, contact: Contact::Open }], ..Profile::default() });
         b.update(0.0);
         b
     }
@@ -723,7 +728,7 @@ mod tests {
 
     #[test]
     fn a_resistive_joint_fails_cpu_reads_that_change_the_bit_and_nothing_else() {
-        let mut b = Board::new(&Profile { version: 1, seed: None, faults: vec![Fault { site: Site::Mega2Data { bit: 4 }, strength: 1.0, contact: Contact::Resistive }] });
+        let mut b = Board::new(&Profile { version: 1, seed: None, faults: vec![Fault { site: Site::Mega2Data { bit: 4 }, strength: 1.0, contact: Contact::Resistive }], ..Profile::default() });
         b.update(0.0);
         let mut slow = vec![0u8; 0x2_0000];
         b.slow_write(&mut slow, 0x0100, 0xFF);
@@ -800,5 +805,13 @@ mod tests {
         let b = open_board(Site::Battery);
         assert!(b.battery_dead());
         assert!(!open_board(Site::SlowRa { line: 0 }).battery_dead());
+    }
+
+    #[test]
+    fn a_twin_can_have_a_name_and_notes() {
+        let p = Profile::from_json(r#"{"version":1,"name":"Honeycrisp","notes":"System Bad: 02E01000","faults":[]}"#).unwrap();
+        assert_eq!(p.name.as_deref(), Some("Honeycrisp"));
+        assert_eq!(p.notes.as_deref(), Some("System Bad: 02E01000"));
+        assert!(!Profile::random(1).to_json().contains("\"name\""), "unnamed boards don't carry the field");
     }
 }
