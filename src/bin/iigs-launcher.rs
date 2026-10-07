@@ -10,6 +10,7 @@ use std::process::{Child, Command};
 
 use eframe::egui;
 use iigs::amp::AudioFault;
+use iigs::board::{Contact, Fault as BoardFault, Profile, Site};
 use iigs::crt::{Age, Fault, Monitor};
 use serde::{Deserialize, Serialize};
 
@@ -131,6 +132,12 @@ struct Config {
     /// Audio faults and their strengths (0-2).
     #[serde(default)]
     audio_faults: Vec<(AudioFault, f32)>,
+    /// Some = a broken board: cracked joints and failing parts.
+    #[serde(default)]
+    board: Option<Profile>,
+    /// Show a broken board's faults (off: diagnose it yourself).
+    #[serde(default)]
+    board_shown: bool,
     #[serde(default)]
     fullscreen: bool,
     changes: Changes,
@@ -155,6 +162,8 @@ impl Config {
             crt_faults: Vec::new(),
             crt_fault_levels: Vec::new(),
             audio_faults: Vec::new(),
+            board: None,
+            board_shown: false,
             fullscreen: false,
             changes: Changes::PrivateCopy,
             agent_goal: None,
@@ -243,6 +252,62 @@ fn audio_args(cfg: &Config) -> Vec<String> {
     if on.is_empty() { vec![] } else { vec!["--audio-faults".into(), iigs::amp::format_faults(&on)] }
 }
 
+/// Write a broken board's profile into `dir` and name it for the emulator.
+fn board_args(cfg: &Config, dir: &Path) -> Result<Vec<String>, String> {
+    let Some(p) = &cfg.board else { return Ok(vec![]) };
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let path = dir.join(format!("{}.json", safe_dir_name(&cfg.name)));
+    std::fs::write(&path, p.to_json()).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(vec!["--board".into(), path.display().to_string()])
+}
+
+fn new_seed() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64 % 1_000_000)
+}
+
+/// One editable fault: part, which line or pin, contact, strength. False = remove it.
+fn fault_row(ui: &mut egui::Ui, i: usize, f: &mut BoardFault, changed: &mut bool) -> bool {
+    let mut keep = true;
+    ui.horizontal(|ui| {
+        let kinds = [
+            ("Slow RA", Site::SlowRa { line: 0 }),
+            ("Slow data pin", Site::SlowData { bank: 0, bit: 0 }),
+            ("Slow DRAM RAS/CAS", Site::SlowChip { bank: 0, nibble: 0 }),
+            ("Fast RA", Site::FastRa { line: 0 }),
+            ("Slot buffer bit", Site::SlotData { bit: 0 }),
+        ];
+        let same = |a: &Site, b: &Site| std::mem::discriminant(a) == std::mem::discriminant(b);
+        let current = kinds.iter().find(|(_, k)| same(k, &f.site)).map_or("", |(n, _)| n);
+        egui::ComboBox::from_id_salt(("part", i)).selected_text(current).show_ui(ui, |ui| {
+            for (name, k) in kinds {
+                if ui.selectable_label(same(&k, &f.site), name).clicked() && !same(&k, &f.site) {
+                    f.site = k;
+                    *changed = true;
+                }
+            }
+        });
+        let mut num = |ui: &mut egui::Ui, label: &str, v: &mut u8, max: u8| {
+            ui.label(label);
+            if ui.add(egui::DragValue::new(v).range(0..=max)).changed() { *changed = true; }
+        };
+        match &mut f.site {
+            Site::SlowRa { line } | Site::FastRa { line } => num(ui, "RA", line, 7),
+            Site::SlowData { bank, bit } => { num(ui, "bank $E", bank, 1); num(ui, "D", bit, 7); }
+            Site::SlowChip { bank, nibble } => { num(ui, "bank $E", bank, 1); num(ui, "nibble", nibble, 1); }
+            Site::SlotData { bit } => num(ui, "D", bit, 7),
+        }
+        egui::ComboBox::from_id_salt(("contact", i)).selected_text(format!("{:?}", f.contact)).show_ui(ui, |ui| {
+            for c in [Contact::Thermal, Contact::Flex, Contact::Open] {
+                if ui.selectable_value(&mut f.contact, c, format!("{c:?}")).changed() { *changed = true; }
+            }
+        });
+        if ui.add(egui::Slider::new(&mut f.strength, 0.0..=2.0).max_decimals(2)).changed() { *changed = true; }
+        if ui.button("✕").on_hover_text("Remove this fault").clicked() { keep = false; *changed = true; }
+    });
+    ui.label(egui::RichText::new(f.site.describe()).small().weak());
+    keep
+}
+
 fn log_path(cfg: &Config) -> PathBuf {
     support_dir().join("logs").join(format!("{}.log", safe_dir_name(&cfg.name)))
 }
@@ -276,6 +341,7 @@ fn launch(cfg: &Config) -> Result<Child, String> {
     }
     cmd.args(display_args(cfg));
     cmd.args(audio_args(cfg));
+    cmd.args(board_args(cfg, &support_dir().join("boards"))?);
     if let Some(a) = &cfg.agent {
         let (args, env) = agent_launch(a, &tokens_file())?;
         cmd.args(args);
@@ -534,6 +600,55 @@ impl App {
                         if l > 0.0 { cfg.audio_faults.push((f, l)); }
                         changed = true;
                     }
+                }
+            });
+            ui.end_row();
+
+            ui.label("Board");
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    let mut broken = cfg.board.is_some();
+                    if ui.radio_value(&mut broken, false, "Healthy").changed()
+                        | ui.radio_value(&mut broken, true, "Broken").on_hover_text("Cracked joints and failing parts on the schematic's own nets.").changed() {
+                        cfg.board = broken.then(|| Profile::random(new_seed()));
+                        changed = true;
+                    }
+                });
+                if cfg.board.is_none() { return; }
+                ui.horizontal(|ui| {
+                    if ui.button("Roll a random board").clicked() {
+                        cfg.board = Some(Profile::random(new_seed()));
+                        changed = true;
+                    }
+                    if ui.button("Import twin…").on_hover_text("A board profile (JSON) describing a real machine's faults.").clicked() {
+                        if let Some(path) = rfd::FileDialog::new().add_filter("Board profile", &["json"]).pick_file() {
+                            match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| Profile::from_json(&t)) {
+                                Ok(p) => { cfg.board = Some(p); cfg.board_shown = true; changed = true; }
+                                Err(e) => { rfd::MessageDialog::new().set_title("Not a board profile").set_description(format!("{}: {e}", path.display())).show(); }
+                            }
+                        }
+                    }
+                    if ui.button("Export twin…").clicked() {
+                        if let Some(path) = rfd::FileDialog::new().set_file_name(format!("{}.json", safe_dir_name(&cfg.name))).save_file() {
+                            if let Some(p) = &cfg.board { let _ = std::fs::write(path, p.to_json()); }
+                        }
+                    }
+                    if ui.checkbox(&mut cfg.board_shown, "Show the faults").on_hover_text("Off: diagnose it yourself. The emulator's log names them at startup.").changed() { changed = true; }
+                });
+                let Some(p) = &mut cfg.board else { return };
+                if !cfg.board_shown {
+                    let seed = p.seed.map_or(String::new(), |s| format!(", rolled from seed {s}"));
+                    ui.label(format!("{} fault(s) hidden{seed}", p.faults.len()));
+                    return;
+                }
+                let (mut i, mut edited) = (0, false);
+                p.faults.retain_mut(|f| { i += 1; fault_row(ui, i, f, &mut edited) });
+                // Edited, it is no longer the board that seed rolls.
+                if edited { p.seed = None; changed = true; }
+                if ui.button("Add a fault").clicked() {
+                    p.faults.push(BoardFault { site: Site::SlowRa { line: 0 }, strength: 1.0, contact: Contact::Thermal });
+                    p.seed = None;
+                    changed = true;
                 }
             });
             ui.end_row();
@@ -825,5 +940,22 @@ mod tests {
         assert!(audio_args(&c).is_empty());
         c.audio_faults = vec![(AudioFault::Buzz, 0.5), (AudioFault::Crackle, 0.0), (AudioFault::Bass, 1.0)];
         assert_eq!(audio_args(&c), ["--audio-faults", "buzz=0.50,bass=1.00"]);
+    }
+
+    #[test]
+    fn a_broken_board_is_written_out_and_passed_as_a_file() {
+        let dir = std::env::temp_dir().join(format!("iigs-board-test-{}", std::process::id()));
+        let mut c = Config::new("Bad Board/1");
+        assert!(board_args(&c, &dir).unwrap().is_empty(), "a healthy board passes nothing");
+        c.board = Some(iigs::board::Profile::random(7));
+        let args = board_args(&c, &dir).unwrap();
+        assert_eq!(args[0], "--board");
+        assert!(args[1].ends_with("Bad_Board_1.json"), "{}", args[1]);
+        let back = iigs::board::Profile::from_json(&std::fs::read_to_string(&args[1]).unwrap()).unwrap();
+        assert_eq!(Some(back), c.board);
+        std::fs::remove_dir_all(&dir).ok();
+        // Older settings have no board.
+        let old = r#"{"configs":[{"name":"a","rom":null,"disks":[null,null],"ram_kb":1152,"joystick":false,"changes":"Discard"}],"selected":0}"#;
+        assert!(serde_json::from_str::<Saved>(old).unwrap().configs[0].board.is_none());
     }
 }
