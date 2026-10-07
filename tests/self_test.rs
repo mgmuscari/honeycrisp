@@ -35,9 +35,9 @@ fn a_healthy_board_passes_until_the_adb_micro_test() {
     // emulator can't pass; with one (roms/adb.bin) it must get further.
     let Some(screen) = self_test("", 50) else { return };
     if std::path::Path::new("roms/adb.bin").exists() {
-        assert!(!screen.iter().any(|l| l.contains("0907BC00")), "the dump doesn't checksum: {screen:?}");
+        assert!(!screen.iter().any(|l| l.starts_with("09")), "the dump doesn't checksum: {screen:?}");
     } else {
-        assert_eq!(screen.last().unwrap(), "System Bad:  0907BC00", "{screen:?}");
+        assert_eq!(screen.last().unwrap(), "System Bad:  09000000", "no ROM, so it sums to nothing: {screen:?}");
     }
 }
 

@@ -94,8 +94,11 @@ your machine's screen, then try the faults it names as a profile.
 | `01000000` | A ROM pin (`rom_addr` 16): the checksum test. |
 | Hangs at power-on, repeating pattern | A fast RAM address line (`fast_ra`). |
 | Hangs at power-on, screen of `@` | A fast $00 data pin (`fast_data` bank 0) or a ROM data pin (`rom_data`). |
-| Gets to test 09 | Nothing the self-test can see: slot buffer, VGC colour and battery faults show as card trouble, wrong colours, and lost settings instead. |
+| Gets to test 09 (`09000000` without an ADB ROM dump) | Nothing the self-test can see: slot buffer, VGC colour and battery faults show as card trouble, wrong colours, and lost settings instead. |
 
-Test 09 asks the ADB microcontroller for its own memory. The emulator has no
-M50740 firmware, so an emulated self-test always stops there (`0907BC00`):
-the tests after it (sound, clock and the rest) need that firmware first.
+Test 09 checksums the ADB microcontroller's 3K ROM ($1400-$1FFF), read
+through the GLU's read-memory command; its code `09 xxxx 00` carries the
+sum it got. Give the emulator a dump of that ROM (`--adb-rom`, or the
+launcher's ADB micro ROM picker) and the test can pass; without one an
+emulated self-test stops there with `09000000`, and the tests after it
+(sound, clock and the rest) never run.
