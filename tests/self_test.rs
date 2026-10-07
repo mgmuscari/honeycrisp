@@ -1,0 +1,56 @@
+//! The symptom index (docs/board-profiles.md), held to the real ROM 01: run
+//! its self-test (Control-Command-Option-Reset) on a broken board and read
+//! what it reports. Needs `roms/rom01.bin`; skips with a note without it.
+
+use iigs::adb::modkey::*;
+use iigs::board::Profile;
+use iigs::machine::{normalize_rom, Machine};
+
+/// The text screen after `secs` of self-test on a board with `faults`
+/// (a JSON fault list), one string per non-blank row.
+fn self_test(faults: &str, secs: u64) -> Option<Vec<String>> {
+    let Ok(rom) = std::fs::read("roms/rom01.bin") else {
+        eprintln!("skipped: needs roms/rom01.bin");
+        return None;
+    };
+    let mut m = Machine::new(normalize_rom(rom), 18);
+    m.sys.set_board(&Profile::from_json(&format!(r#"{{"version":1,"faults":[{faults}]}}"#)).unwrap());
+    for _ in 0..120 { m.run_frame(); }
+    m.sys.adb.modifiers = CONTROL | COMMAND | OPTION;
+    m.reset();
+    for _ in 0..30 { m.run_frame(); }
+    m.sys.adb.modifiers = 0;
+    for _ in 0..secs * 60 { m.run_frame(); }
+    Some((0..24).map(|r| {
+        let b = iigs::video::text_addr(false, r);
+        m.sys.mem.slow[b..b + 40].iter().map(|&c| { let c = c & 0x7F; (if c < 0x20 { c + 0x40 } else { c }) as char }).collect::<String>().trim().to_string()
+    }).filter(|l| !l.is_empty()).collect())
+}
+
+#[test]
+fn a_healthy_board_passes_until_the_adb_micro_test() {
+    // Test 09 asks the ADB micro for its own memory; the emulator has no
+    // M50740 firmware, so this is as far as an emulated self-test goes.
+    let Some(screen) = self_test("", 50) else { return };
+    assert_eq!(screen.last().unwrap(), "System Bad:  0907BC00", "{screen:?}");
+}
+
+#[test]
+fn a_resistive_mega2_d4_is_the_real_machine_with_02e01000() {
+    let Some(screen) = self_test(r#"{"part":"mega2_data","bit":4,"strength":1,"contact":"resistive"}"#, 25) else { return };
+    assert_eq!(screen[0], "02E01000");
+    assert_eq!(screen.last().unwrap(), "System Bad:  02E01000", "and the screen stays clean: {screen:?}");
+}
+
+#[test]
+fn ram_faults_name_their_bank_and_bits() {
+    let cases = [
+        (r#"{"part":"slow_chip","bank":1,"nibble":0,"strength":1,"contact":"open"}"#, "02E10F00"),
+        (r#"{"part":"fast_data","bank":1,"bit":6,"strength":1,"contact":"open"}"#, "02014000"),
+        (r#"{"part":"slow_ra","line":5,"strength":1,"contact":"open"}"#, "02E0FF00"),
+    ];
+    for (fault, code) in cases {
+        let Some(screen) = self_test(fault, 50) else { return };
+        assert!(screen[0].starts_with(code), "{fault}: {screen:?}");
+    }
+}

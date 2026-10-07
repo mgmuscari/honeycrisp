@@ -34,6 +34,11 @@ exports profiles. The emulator's log names every fault at startup.
 | `slow_chip` | RAS/CAS of one slow DRAM; `nibble` 0 = D0-D3, 1 = D4-D7 | The chip ignores writes, answers with the bus, and, unrefreshed, slowly forgets. |
 | `fast_ra` | FPI RA0-RA7 to fast RAM (sheet 1) | Aliasing in every fast bank: crashes more than garbage. |
 | `slot_data` | One bit of the 74HCT245 slot bus buffer (sheet 2) | Card traffic (I/O, ROM, DMA) loses that bit, including the Pythia card's. |
+| `fast_data` | One data pin of the board's fast DRAMs; `bank` 0 = $00, 1 = $01 (sheet 1) | Like `slow_data`, on the CPU's own RAM. Bank $00 holds the stack and zero page: the machine dies at power-on. |
+| `rom_addr` | A0-A16 of the ROM, UI10 (sheet 6) | The ROM reads from the wrong place: checksum failure, or no boot. |
+| `rom_data` | D0-D7 of the ROM | Every fetch from ROM, vectors included, loses the bit: usually no boot. |
+| `vgc_rgb` | One bit (0-3) of the VGC's `"red"`, `"green"` or `"blue"` output to the DACs (sheet 3) | That weight drops out of the colour: tints, missing shades. |
+| `battery` | The clock's battery (sheet 3); no other fields | At power-on the clock starts from zero and the battery RAM holds garbage: settings lost every time. |
 | `mega2_data` | One bit of the Mega II's slow-RAM data path: AD0-AD7 (UJ2 pins 22-29) to the DRAMs, MD0-MD7 (pins 9-2) to the CPU (sheet 2) | The Mega II is the slow side's multiplexer. CPU access to both slow banks loses the bit; the VGC reads the DRAMs directly, so video is spared. |
 
 `contact` is how the joint lets go: `thermal` (the default) holds cold and
@@ -65,3 +70,27 @@ cargo run --release --example selftest -- rom01.bin board.json 45 out.png
 02E01000` with a clean screen, its DRAMs freshly socketed. A resistive D4
 through the Mega II reproduces it exactly; a dead $E0 DRAM pin would garble
 the screen too, since the VGC reads that pin directly.
+
+## Symptom index (ROM 01 self-test, emulated)
+
+What the real ROM 01 self-test reports for each kind of fault, run in the
+emulator (`tests/self_test.rs` holds the key rows). Read it backwards: find
+your machine's screen, then try the faults it names as a profile.
+
+| Self-test shows | Faults that produce it |
+|---|---|
+| `02E01000`, screen clean | Resistive D4 through the Mega II (`mega2_data` 4, `resistive`). |
+| `02E01000`, "System Bad" line garbled | D4 open: the $E0 DRAM pin (`slow_data` bank 0 bit 4) or the Mega II (`mega2_data` 4). |
+| `02E10F00` | The $E1 D0-D3 DRAM dead (`slow_chip` bank 1 nibble 0). |
+| `02E0FF00`, stray characters | A slow RAM address line (`slow_ra`): every bit fails at once. |
+| Unreadable screen, repeating garbage | `slow_ra` 0: even the error message aliases. |
+| `02014000` | $01 fast DRAM D6 (`fast_data` bank 1 bit 6). |
+| `02010000` (bank, no bits) | A flaky bit in $01 (`fast_data`, `resistive`): the ROM catches a bad read, then re-reads it right. |
+| `01000000` | A ROM pin (`rom_addr` 16): the checksum test. |
+| Hangs at power-on, repeating pattern | A fast RAM address line (`fast_ra`). |
+| Hangs at power-on, screen of `@` | A fast $00 data pin (`fast_data` bank 0) or a ROM data pin (`rom_data`). |
+| Gets to test 09 | Nothing the self-test can see: slot buffer, VGC colour and battery faults show as card trouble, wrong colours, and lost settings instead. |
+
+Test 09 asks the ADB microcontroller for its own memory. The emulator has no
+M50740 firmware, so an emulated self-test always stops there (`0907BC00`):
+the tests after it (sound, clock and the rest) need that firmware first.
