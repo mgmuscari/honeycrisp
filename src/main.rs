@@ -27,6 +27,7 @@ const USAGE: &str = "usage: iigs [--rom FILE] [--disk FILE] [--disk2 FILE] [--ra
                     amber, white (F10 cycles; display only, the agent sees
                     clean pixels)
   --crt-age AGE     the tube's condition: new, used, worn, failing (F9 cycles)
+  --crt-faults LIST comma-separated: psu, smear, ghost, pin, rf, tracking
   --fullscreen      start full screen (F8 toggles)
   --pythia          plug the Pythia AI card into slot 4
   --agent GOAL      boot ROM 01 to Applesoft and let the agent pursue GOAL
@@ -67,11 +68,12 @@ struct Args {
     agent_notes: Option<String>,
     crt: iigs::crt::Monitor,
     crt_age: iigs::crt::Age,
+    crt_faults: Vec<iigs::crt::Fault>,
     fullscreen: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
-    let mut a = Args { rom: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None, writeback: false, joystick: false, pythia: false, agent: None, agent_steps: 40, agent_dma: false, agent_keyboard: false, agent_notes: None, crt: Default::default(), crt_age: Default::default(), fullscreen: false };
+    let mut a = Args { rom: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None, writeback: false, joystick: false, pythia: false, agent: None, agent_steps: 40, agent_dma: false, agent_keyboard: false, agent_notes: None, crt: Default::default(), crt_age: Default::default(), crt_faults: Vec::new(), fullscreen: false };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         let mut val = || it.next().ok_or(format!("{arg} needs a value"));
@@ -92,6 +94,11 @@ fn parse_args() -> Result<Args, String> {
             "--agent-keyboard" => a.agent_keyboard = true,
             "--agent-notes" => a.agent_notes = Some(val()?),
             "--fullscreen" => a.fullscreen = true,
+            "--crt-faults" => {
+                for n in val()?.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+                    a.crt_faults.push(iigs::crt::Fault::from_name(n).ok_or_else(|| format!("--crt-faults: unknown fault {n}"))?);
+                }
+            }
             "--crt-age" => {
                 let v = val()?;
                 a.crt_age = iigs::crt::Age::from_name(&v).ok_or_else(|| format!("--crt-age: unknown condition {v}"))?;
@@ -357,7 +364,7 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
     let mut panel = iigs::agent_panel::Panel::new(panel_w.max(100));
     let mut agent_log: Option<iigs::agent_panel::AgentLog> = None;
     let mut joystick = args.joystick;
-    let mut crt = iigs::crt::Crt::new(args.crt).with_age(args.crt_age);
+    let mut crt = iigs::crt::Crt::new(args.crt).with_age(args.crt_age).with_faults(&args.crt_faults);
     // Full screen is asked for once the window is on screen.
     let mut want_fullscreen = args.fullscreen;
     let mut capture = capture::Capture::default();
@@ -444,13 +451,13 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
                 Key::F10 => {
                     let all = iigs::crt::Monitor::ALL;
                     let i = all.iter().position(|&m| m == crt.monitor()).unwrap_or(0);
-                    crt = iigs::crt::Crt::new(all[(i + 1) % all.len()]).with_age(crt.age());
+                    crt = iigs::crt::Crt::new(all[(i + 1) % all.len()]).with_age(crt.age()).with_faults(crt.faults());
                     eprintln!("monitor: {}", crt.monitor().label());
                 }
                 Key::F9 => {
                     let all = iigs::crt::Age::ALL;
                     let i = all.iter().position(|&a| a == crt.age()).unwrap_or(0);
-                    crt = iigs::crt::Crt::new(crt.monitor()).with_age(all[(i + 1) % all.len()]);
+                    crt = iigs::crt::Crt::new(crt.monitor()).with_age(all[(i + 1) % all.len()]).with_faults(crt.faults());
                     eprintln!("tube: {}", crt.age().label());
                 }
                 _ => {}

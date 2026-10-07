@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 
 use eframe::egui;
-use iigs::crt::{Age, Monitor};
+use iigs::crt::{Age, Fault, Monitor};
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
@@ -119,6 +119,8 @@ struct Config {
     #[serde(default)]
     crt_age: Age,
     #[serde(default)]
+    crt_faults: Vec<Fault>,
+    #[serde(default)]
     fullscreen: bool,
     changes: Changes,
     /// Older settings: the goal alone (see `migrate`).
@@ -139,6 +141,7 @@ impl Config {
             joystick: false,
             crt: Monitor::Clean,
             crt_age: Age::New,
+            crt_faults: Vec::new(),
             fullscreen: false,
             changes: Changes::PrivateCopy,
             agent_goal: None,
@@ -213,6 +216,10 @@ fn display_args(cfg: &Config) -> Vec<String> {
     if cfg.crt != Monitor::Clean {
         a.extend(["--crt".into(), cfg.crt.name().into()]);
         if cfg.crt_age != Age::New { a.extend(["--crt-age".into(), cfg.crt_age.name().into()]); }
+        if !cfg.crt_faults.is_empty() {
+            let names: Vec<&str> = cfg.crt_faults.iter().map(|f| f.name()).collect();
+            a.extend(["--crt-faults".into(), names.join(",")]);
+        }
     }
     if cfg.fullscreen { a.push("--fullscreen".into()); }
     a
@@ -482,6 +489,19 @@ impl App {
                     .response
                     .on_hover_text("How far gone the tube is: color fringing, line wobble, a rolling hum bar, all drifting. F9 cycles while running.");
                 ui.end_row();
+
+                ui.label("Faults");
+                ui.vertical(|ui| {
+                    for f in Fault::ALL {
+                        let mut on = cfg.crt_faults.contains(&f);
+                        if ui.checkbox(&mut on, f.label()).changed() {
+                            cfg.crt_faults.retain(|&g| g != f);
+                            if on { cfg.crt_faults.push(f); }
+                            changed = true;
+                        }
+                    }
+                });
+                ui.end_row();
             }
 
             ui.label("Window");
@@ -690,11 +710,14 @@ mod tests {
         let saved: Saved = serde_json::from_str(old).unwrap();
         let c = &saved.configs[0];
         assert_eq!((c.crt, c.crt_age, c.fullscreen), (Monitor::Clean, Age::New, false));
+        assert!(c.crt_faults.is_empty());
         assert!(display_args(c).is_empty());
         let worn = Config { crt: Monitor::Trinitron, crt_age: Age::Worn, fullscreen: true, ..c.clone() };
         assert_eq!(display_args(&worn), ["--crt", "trinitron", "--crt-age", "worn", "--fullscreen"]);
-        // A clean screen has no tube to age.
-        assert_eq!(display_args(&Config { crt: Monitor::Clean, ..worn }), ["--fullscreen"]);
+        let broken = Config { crt_faults: vec![Fault::Psu, Fault::Ghost], ..worn.clone() };
+        assert_eq!(display_args(&broken), ["--crt", "trinitron", "--crt-age", "worn", "--crt-faults", "psu,ghost", "--fullscreen"]);
+        // A clean screen has no tube to age or break.
+        assert_eq!(display_args(&Config { crt: Monitor::Clean, ..broken }), ["--fullscreen"]);
     }
 
     #[test]

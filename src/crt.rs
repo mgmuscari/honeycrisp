@@ -2,9 +2,11 @@
 //! after the agent's vision tap (which reads `sys.fb` inside `run_frame`), so
 //! the agent always sees clean pixels whatever monitor is on the desk.
 //!
-//! Two independent choices: the `Monitor` (phosphors, mask, scanlines,
-//! afterglow) and its `Age` (misconvergence, line jitter, hum bar, flicker).
-//! An aging tube's faults wander on smooth noise, never on a fixed cycle.
+//! Three independent choices: the `Monitor` (phosphors, mask, scanlines,
+//! afterglow), its `Age` (misconvergence, line jitter, hum bar, flicker), and
+//! any `Fault`s in the supply, the signal path or the source (ghosting,
+//! smear, a loose pin, RF, tracking, a sagging supply). Everything wanders on
+//! smooth noise, never on a fixed cycle.
 //!
 //! There is no curvature: each framebuffer line becomes two window lines, so
 //! pointer mapping holds (up to a worn tube's pixel or two of jitter).
@@ -120,6 +122,55 @@ impl Age {
     }
 }
 
+/// Something specific broken, on top of general wear.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Fault {
+    /// Dried supply filter caps: hum bar, width wobble, and a weak high
+    /// voltage that lets the picture bloom (grow and dim) when it goes bright.
+    Psu,
+    /// Dried coupling caps in the video amp: bright areas trail to the right.
+    Smear,
+    /// A long or unterminated cable: an echo a few pixels to the right.
+    Ghost,
+    /// A loose pin in the RGB connector: red cuts out now and then.
+    LoosePin,
+    /// Interference: drifting diagonal bars and snow.
+    Rf,
+    /// Tape tracking: a torn, noisy band that wanders, and a skewed bottom.
+    Tracking,
+}
+
+impl Fault {
+    pub const ALL: [Fault; 6] = [Fault::Psu, Fault::Smear, Fault::Ghost, Fault::LoosePin, Fault::Rf, Fault::Tracking];
+
+    /// The `--crt-faults` name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Fault::Psu => "psu",
+            Fault::Smear => "smear",
+            Fault::Ghost => "ghost",
+            Fault::LoosePin => "pin",
+            Fault::Rf => "rf",
+            Fault::Tracking => "tracking",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Fault::Psu => "Failing power supply (hum, bloom)",
+            Fault::Smear => "Dried video-amp caps (smear)",
+            Fault::Ghost => "Long cable (ghosting)",
+            Fault::LoosePin => "Loose connector pin (red drops out)",
+            Fault::Rf => "RF interference (bars, snow)",
+            Fault::Tracking => "Bad tracking (torn band)",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<Fault> {
+        Fault::ALL.into_iter().find(|f| f.name() == s)
+    }
+}
+
 /// Phosphor arrangement on the faceplate.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum MaskKind {
@@ -177,7 +228,11 @@ pub struct Crt {
     age: Age,
     /// None = clean pixels.
     look: Option<Look>,
+    faults: Vec<Fault>,
     frame: u64,
+    /// Beam current the high-voltage supply is carrying (mean brightness,
+    /// slow to follow): what a sagging supply blooms with.
+    load: f32,
     /// Processed framebuffer lines, linear 0..1 RGB.
     rows: Vec<[f32; 3]>,
     /// The beam's light per window pixel, before convergence and mask.
@@ -223,11 +278,16 @@ fn drift(t: f32, salt: u32) -> f32 {
 
 impl Crt {
     pub fn new(monitor: Monitor) -> Self {
-        Crt { monitor, age: Age::New, look: monitor.look(), frame: 0, rows: Vec::new(), beam: Vec::new(), glow: Vec::new() }
+        Crt { monitor, age: Age::New, look: monitor.look(), faults: Vec::new(), frame: 0, load: 0.0, rows: Vec::new(), beam: Vec::new(), glow: Vec::new() }
     }
 
     pub fn with_age(mut self, age: Age) -> Self {
         self.age = age;
+        self
+    }
+
+    pub fn with_faults(mut self, faults: &[Fault]) -> Self {
+        self.faults = faults.to_vec();
         self
     }
 
@@ -244,6 +304,10 @@ impl Crt {
         self.age
     }
 
+    pub fn faults(&self) -> &[Fault] {
+        &self.faults
+    }
+
     /// Draw the `w` x `h` framebuffer `src` into `dst` (row pitch `stride`)
     /// as `w` x `2h`, leaving the rest of each `dst` row alone.
     pub fn render(&mut self, src: &[u32], w: usize, h: usize, dst: &mut [u32], stride: usize) {
@@ -255,18 +319,33 @@ impl Crt {
             return;
         };
         let wear = self.age.wear();
-        let t = self.frame as f32 / 60.0;
+        let has = |f: Fault| self.faults.contains(&f);
+        let (psu, smear, ghost, pin, rf, tracking) = (has(Fault::Psu), has(Fault::Smear), has(Fault::Ghost), has(Fault::LoosePin), has(Fault::Rf), has(Fault::Tracking));
+        let frame = self.frame;
+        let t = frame as f32 / 60.0;
         self.frame += 1;
         let h2 = 2 * h;
         self.rows.resize(w * h, [0.0; 3]);
         self.beam.resize(w * h2, [0.0; 3]);
         self.glow.resize(w * h2, [0.0; 3]);
 
-        // 1. Each framebuffer line through the video amp: tint, blur, smear.
+        // 1. Each framebuffer line through the cable and video amp: tint,
+        // blur, chroma smear, and the signal-path faults.
         let mut line = vec![[0.0f32; 3]; w];
+        // A loose pin: red cuts out while the drift is past a threshold, and
+        // crackles near it.
+        let contact = drift(t * 0.7, 21);
+        let red = if !pin || contact < 0.25 { 1.0 } else if contact > 0.35 { 0.08 } else if hash(frame as i64, 22) > 0.0 { 1.0 } else { 0.08 };
+        let trail_k = 0.45 + 0.15 * drift(t * 0.1, 23);
+        let ghost_k = 0.3 + 0.05 * drift(t * 0.2, 24);
+        let rf_k = 0.09 * (0.7 + 0.3 * drift(t * 0.3, 25));
+        let (rf_fx, rf_fy) = (0.11 + 0.02 * drift(t * 0.05, 26), 0.37 + 0.05 * drift(t * 0.04, 27));
+        let phosphor = look.tint.unwrap_or([1.0; 3]);
+        let mut sum_luma = 0.0;
         for y in 0..h {
             for (x, c) in line.iter_mut().enumerate() {
-                let p = unpack(src[y * w + x]);
+                let mut p = unpack(src[y * w + x]);
+                p[0] *= red;
                 *c = match look.tint {
                     Some(t) => { let l = luma(p); [t[0] * l, t[1] * l, t[2] * l] }
                     None => p,
@@ -291,7 +370,37 @@ impl Crt {
                 }
                 self.rows[y * w + x] = o;
             }
+            if smear || ghost || rf {
+                let clean: Vec<[f32; 3]> = self.rows[y * w..(y + 1) * w].to_vec();
+                let mut trail = [0.0f32; 3];
+                for x in 0..w {
+                    let o = &mut self.rows[y * w + x];
+                    for k in 0..3 {
+                        if smear {
+                            // Droop: what went before bleeds forward, fading.
+                            if x > 0 { trail[k] = trail[k] * 0.85 + clean[x - 1][k] * 0.15; }
+                            o[k] = (o[k] + trail_k * trail[k]) / (1.0 + trail_k);
+                        }
+                        if ghost {
+                            // The echo takes its share: a flat field keeps its level.
+                            let echo = clean[x.saturating_sub(6)][k] + 0.35 * clean[x.saturating_sub(12)][k];
+                            o[k] = (o[k] + ghost_k * echo) / (1.0 + 1.35 * ghost_k);
+                        }
+                    }
+                    if rf {
+                        let bars = (std::f32::consts::TAU * (x as f32 * rf_fx + y as f32 * rf_fy - t * 2.3)).sin();
+                        let snow = hash((frame as i64) << 20 | (y as i64) << 10 | x as i64, 28);
+                        let n = rf_k * (0.6 * bars + 0.8 * snow);
+                        for k in 0..3 { o[k] = (o[k] + n * phosphor[k]).max(0.0); }
+                    }
+                }
+            }
+            if psu {
+                sum_luma += self.rows[y * w..(y + 1) * w].iter().map(|&c| luma(c)).sum::<f32>();
+            }
         }
+        // The high-voltage supply follows the beam current over a few frames.
+        self.load += (sum_luma / (w * h) as f32 - self.load) * 0.15;
 
         // 2. The beam sweeps: scanlines and gaps, each line nudged sideways
         // by unsteady horizontal sync, dimmed by the hum bar and flicker.
@@ -299,13 +408,41 @@ impl Crt {
         let hum_phase = t * 0.4 + 0.3 * drift(t * 0.1, 6);
         let hum_depth = wear.hum * (0.7 + 0.3 * drift(t * 0.15, 8));
         let flicker = 1.0 + wear.flicker * drift(t * 3.0, 7);
+        // A sagging supply: the raster grows and dims with the beam current,
+        // and mains ripple wobbles its width and darkens a band.
+        let (bloom, sag) = if psu { (1.0 + 0.03 * self.load, 1.0 - 0.15 * self.load) } else { (1.0, 1.0) };
+        let ripple_phase = t * (0.7 + 0.1 * drift(t * 0.1, 29));
+        // Tracking: a torn band wandering up and down, and the head switch
+        // skewing the last few lines.
+        let band = 0.5 + 0.6 * drift(t * 0.3, 31);
+        let band_h = 0.07 + 0.03 * drift(t * 0.5, 32);
+        let cx = w as f32 / 2.0;
         for oy in 0..h2 {
             let y = oy / 2;
             let fy = y as f32;
-            let shift = wear.jitter * breath * (0.6 * drift(fy * 0.05 + t * 0.7, 3) + 0.4 * drift(fy * 0.6 + t * 8.0, 4));
-            let p = (oy as f32 / h2 as f32 - hum_phase).rem_euclid(1.0);
+            let at = oy as f32 / h2 as f32;
+            let mut shift = wear.jitter * breath * (0.6 * drift(fy * 0.05 + t * 0.7, 3) + 0.4 * drift(fy * 0.6 + t * 8.0, 4));
+            let p = (at - hum_phase).rem_euclid(1.0);
             let bar = if p < 0.3 { (std::f32::consts::PI * p / 0.3).sin() } else { 0.0 };
-            let level = flicker * (1.0 - hum_depth * bar);
+            let mut level = flicker * (1.0 - hum_depth * bar) * sag;
+            let mut scale = bloom;
+            if psu {
+                let ripple = (std::f32::consts::TAU * (at - ripple_phase)).sin();
+                scale *= 1.0 + 0.006 * ripple;
+                level *= 1.0 - 0.06 * (0.5 + 0.5 * ripple);
+            }
+            let mut snow = 0.0;
+            if tracking {
+                let d = (at - band).abs();
+                if d < band_h {
+                    let edge = 1.0 - d / band_h;
+                    shift += 14.0 * edge * hash(frame as i64 / 2 * 1024 + y as i64, 33);
+                    snow = 0.7 * edge;
+                }
+                if at > 0.96 {
+                    shift += (at - 0.96) / 0.04 * 18.0 * (1.0 + 0.3 * drift(t * 2.0, 34));
+                }
+            }
             let gap = oy % 2 == 1;
             let row = |y: usize, x: f32| {
                 let x0 = x.floor();
@@ -316,7 +453,7 @@ impl Crt {
                 [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f]
             };
             for x in 0..w {
-                let sx = x as f32 - shift;
+                let sx = cx + (x as f32 - cx) / scale - shift;
                 // A gap line is dim light spilled from the lines either side.
                 let c = if gap {
                     let (a, b) = (row(y, sx), row((y + 1).min(h - 1), sx));
@@ -324,7 +461,12 @@ impl Crt {
                 } else {
                     row(y, sx)
                 };
-                self.beam[oy * w + x] = [c[0] * level, c[1] * level, c[2] * level];
+                let mut c = [c[0] * level, c[1] * level, c[2] * level];
+                if snow > 0.0 {
+                    let n = 0.5 + 0.5 * hash((frame as i64) << 20 | (oy as i64) << 10 | x as i64, 35);
+                    for k in 0..3 { c[k] = c[k] * (1.0 - snow) + snow * n * phosphor[k]; }
+                }
+                self.beam[oy * w + x] = c;
             }
         }
 
@@ -407,6 +549,9 @@ mod tests {
         assert_eq!(Monitor::from_name("zenith"), None);
         for a in Age::ALL {
             assert_eq!(Age::from_name(a.name()), Some(a));
+        }
+        for f in Fault::ALL {
+            assert_eq!(Fault::from_name(f.name()), Some(f));
         }
     }
 
@@ -599,5 +744,101 @@ mod tests {
         }
         assert!(seps.iter().all(|&d| (2..=8).contains(&d)), "{seps:?}");
         assert!(seps.iter().any(|&d| d != seps[0]), "the fringe never moved: {seps:?}");
+    }
+
+    fn faulty(faults: &[Fault]) -> Crt {
+        Crt::from_look(bare(), Age::New).with_faults(faults)
+    }
+
+    fn green_row(dst: &[u32], w: usize, oy: usize) -> Vec<u32> {
+        dst[oy * w..(oy + 1) * w].iter().map(|p| p >> 8 & 0xFF).collect()
+    }
+
+    #[test]
+    fn a_long_cable_echoes_a_ghost_to_the_right() {
+        let (w, h) = (64, 4);
+        let mut src = vec![0; w * h];
+        for y in 0..h { src[y * w + 20] = 0xFFFFFF; }
+        let row = green_row(&render_big(&mut faulty(&[Fault::Ghost]), &src, w, h), w, 2);
+        let echo: Vec<usize> = (21..w).filter(|&x| row[x] > 10).collect();
+        assert!(!echo.is_empty() && echo.iter().all(|&x| x >= 24), "a ghost apart from the stroke: {row:?}");
+        assert!(echo.iter().all(|&x| row[x] < row[20] / 2), "fainter than the stroke");
+        assert!(row[..20].iter().all(|&v| v == 0), "nothing to the left");
+    }
+
+    #[test]
+    fn dried_coupling_caps_smear_bright_areas_to_the_right() {
+        let (w, h) = (64, 4);
+        let mut src = vec![0; w * h];
+        for y in 0..h { for x in 10..20 { src[y * w + x] = 0xFFFFFF; } }
+        let row = green_row(&render_big(&mut faulty(&[Fault::Smear]), &src, w, h), w, 2);
+        assert!(row[22] > 0 && row[22] > row[30], "a decaying trail: {row:?}");
+        assert_eq!(row[8], 0, "the leading edge stays sharp");
+    }
+
+    #[test]
+    fn a_loose_pin_drops_one_color_now_and_then() {
+        let (w, h) = (16, 4);
+        let white = vec![0xFFFFFF; w * h];
+        let mut crt = faulty(&[Fault::LoosePin]);
+        let reds: Vec<u32> = (0..60 * 60).map(|_| render_big(&mut crt, &white, w, h)[2 * w + 8] >> 16 & 0xFF).collect();
+        assert!(reds.iter().any(|&r| r > 200) && reds.iter().any(|&r| r < 60), "red both present and dropped");
+        assert!(reds.iter().filter(|&&r| r > 200).count() > reds.len() / 2, "present most of the time");
+    }
+
+    #[test]
+    fn rf_interference_shows_on_a_black_screen_and_moves() {
+        let (w, h) = (64, 32);
+        let black = vec![0; w * h];
+        let mut crt = faulty(&[Fault::Rf]);
+        let a = render_big(&mut crt, &black, w, h);
+        let b = render_big(&mut crt, &black, w, h);
+        assert!(a.iter().any(|&p| p != 0), "noise on black");
+        assert_ne!(a, b, "and it moves");
+    }
+
+    #[test]
+    fn bad_tracking_tears_lines_in_a_wandering_band() {
+        let (w, h) = (64, 40);
+        let mut src = vec![0; w * h];
+        for y in 0..h { src[y * w + 32] = 0xFFFFFF; }
+        let mut crt = faulty(&[Fault::Tracking]);
+        let mut torn_rows = std::collections::BTreeSet::new();
+        for _ in 0..300 {
+            let dst = render_big(&mut crt, &src, w, h);
+            for oy in (0..2 * h).step_by(2) {
+                let row = green_row(&dst, w, oy);
+                let peak = (0..w).max_by_key(|&x| row[x]).unwrap();
+                if peak.abs_diff(32) > 3 { torn_rows.insert(oy); }
+            }
+        }
+        assert!(!torn_rows.is_empty(), "some lines tear");
+        assert!(torn_rows.len() < 2 * h, "but not the whole picture, ever: {torn_rows:?}");
+        let spread = torn_rows.last().unwrap() - torn_rows.first().unwrap();
+        assert!(spread > h / 2, "the band wanders: {torn_rows:?}");
+    }
+
+    #[test]
+    fn a_sagging_supply_blooms_the_picture_when_it_goes_bright() {
+        // A dark column near the right edge: on a bright screen the raster
+        // grows, pushing it outward.
+        let (w, h) = (64, 8);
+        let mut dark = vec![0; w * h];
+        let mut bright = vec![0xFFFFFF; w * h];
+        for y in 0..h { dark[y * w + 56] = 0xFFFFFF; bright[y * w + 56] = 0; }
+        let where_is = |src: &[u32], want_bright: bool| {
+            let mut crt = faulty(&[Fault::Psu]);
+            let mut sum = 0.0;
+            for f in 0..240 {
+                let dst = render_big(&mut crt, src, w, h);
+                if f < 120 { continue; }
+                let row = green_row(&dst, w, 8);
+                let x = if want_bright { (40..w).max_by_key(|&x| row[x]) } else { (40..w).min_by_key(|&x| row[x]) }.unwrap();
+                sum += x as f32;
+            }
+            sum / 120.0
+        };
+        let (on_dark, on_bright) = (where_is(&dark, true), where_is(&bright, false));
+        assert!(on_bright > on_dark + 0.5, "column at {on_dark:.2} on a dark screen, {on_bright:.2} on a bright one");
     }
 }
