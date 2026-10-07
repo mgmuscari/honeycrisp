@@ -152,6 +152,7 @@ impl System {
     /// Fit the board with `profile`'s faults, at the current time.
     pub fn set_board(&mut self, profile: &crate::board::Profile) {
         self.board = crate::board::Board::new(profile);
+        if self.board.battery_dead() { self.rtc.lose_power(profile.seed.unwrap_or(0)); }
         self.board.update(self.ticks as f32 / crate::timing::TICKS_PER_SECOND as f32);
     }
 
@@ -162,7 +163,7 @@ impl System {
         self.mem.cx_touch(addr);
         match t {
             Target::Fast(o) => {
-                self.mem.fast[self.board.fast_addr(o) as usize] = val;
+                if self.board.fast_faulty() { self.board.fast_write(&mut self.mem.fast, o, val); } else { self.mem.fast[self.board.fast_addr(o) as usize] = val; }
                 if let Some(s) = self.mem.shadow_target(o) { self.board.slow_write(&mut self.mem.slow, s, val); }
             }
             Target::Slow(o) => self.board.slow_write(&mut self.mem.slow, o, val),
@@ -290,6 +291,8 @@ impl System {
             self.frame_done = true;
             if !self.board.healthy() { self.board.decay(&mut self.mem.slow, self.frame); }
             if self.frame % 15 == 0 { self.intflags |= 0x10; }
+            // The VGC's dead output bits, before anyone sees the frame.
+            if self.board.vgc_faulty() { self.board.vgc(&mut self.fb); }
             // Vision tap (pull-based): copy the finished frame only to cards
             // that ask, so an idle card costs nothing on the hot path.
             let mode = self.video_mode();
@@ -499,9 +502,15 @@ impl Bus for System {
         self.mem.cx_touch(addr);
         match t {
             Target::Slot(n, a) => { self.charge(true); self.slot_access(n, a, None) }
-            Target::Fast(o) => { self.charge(false); self.mem.fast[self.board.fast_addr(o) as usize] }
+            Target::Fast(o) => {
+                self.charge(false);
+                if self.board.fast_faulty() { self.board.fast_read(&self.mem.fast, o) } else { self.mem.fast[self.board.fast_addr(o) as usize] }
+            }
             Target::Slow(o) => { self.charge(true); self.board.slow_read(&self.mem.slow, o) }
-            Target::Rom(o) => { self.charge(false); self.mem.rom[o as usize % self.mem.rom.len()] }
+            Target::Rom(o) => {
+                self.charge(false);
+                if self.board.rom_faulty() { self.board.rom_read(&self.mem.rom, o) } else { self.mem.rom[o as usize % self.mem.rom.len()] }
+            }
             Target::Io(a) => {
                 self.charge(true);
                 let v = self.io_read(a);
@@ -518,7 +527,7 @@ impl Bus for System {
         match t {
             Target::Slot(n, a) => { self.charge(true); self.slot_access(n, a, Some(val)); }
             Target::Fast(o) => {
-                self.mem.fast[self.board.fast_addr(o) as usize] = val;
+                if self.board.fast_faulty() { self.board.fast_write(&mut self.mem.fast, o, val); } else { self.mem.fast[self.board.fast_addr(o) as usize] = val; }
                 match self.mem.shadow_target(o) {
                     Some(s) => { self.board.slow_write(&mut self.mem.slow, s, val); self.charge(true); }
                     None => self.charge(false),
@@ -539,7 +548,7 @@ impl Bus for System {
     fn read_vector(&mut self, addr: u32) -> u8 {
         self.charge(false);
         let off = self.mem.rom.len() - 0x1_0000 + (addr & 0xFFFF) as usize;
-        self.mem.rom[off]
+        if self.board.rom_faulty() { self.board.rom_read(&self.mem.rom, off as u32) } else { self.mem.rom[off] }
     }
 
     fn idle(&mut self, _addr: u32) {
@@ -743,5 +752,50 @@ mod tests {
         s.write(0x00_C02D, 0x10); // slot 4: the card, not internal
         assert_eq!(s.read(0x00_C400), 0xFE, "bit 0 floats at the slot bus's last level");
         assert_eq!(s.read(0x00_C0C0), 0xFE);
+    }
+
+    #[test]
+    fn a_broken_fast_data_pin_echoes_the_bus() {
+        let mut s = with_board(crate::board::Site::FastData { bank: 0, bit: 0 });
+        s.write(0x00_6000, 0xFF);
+        s.write(0x00_6001, 0x00);
+        s.read(0x00_6001);
+        assert_eq!(s.read(0x00_6000) & 1, 0, "bit 0 floats at the last level");
+    }
+
+    #[test]
+    fn a_broken_rom_data_pin_garbles_the_rom_and_the_vectors() {
+        let mut s = with_board(crate::board::Site::RomData { bit: 7 });
+        let healthy = sys();
+        let (a, b) = (s.read(0xFF_FFFC), s.read(0xFF_FFFC));
+        assert_eq!(a & 0x80, b & 0x80);
+        let _ = healthy;
+        // Reads that should differ in bit 7 all come back with the bus's level.
+        s.mem.rom[0x1_0000] = 0x80;
+        s.mem.rom[0x1_0001] = 0x00;
+        s.read(0xFF_0001);
+        assert_eq!(s.read(0xFF_0000), 0x00);
+        s.mem.rom[0x1_FFFC] = 0x80;
+        assert_eq!(s.read_vector(0x00_FFFC) & 0x80, 0x00, "vector pulls come off the same pins");
+    }
+
+    #[test]
+    fn a_dead_vgc_bit_reaches_the_screen() {
+        let mut s = with_board(crate::board::Site::VgcRgb { channel: crate::board::Channel::Blue, bit: 3 });
+        s.frame_done = false;
+        while !s.frame_done { s.end_line(); }
+        assert!(s.fb.iter().all(|p| p & 0x80 == 0), "no blue at weight 8");
+        let mut h = sys();
+        h.frame_done = false;
+        while !h.frame_done { h.end_line(); }
+        assert!(h.fb.iter().any(|p| p & 0x80 != 0), "a healthy board shows it");
+    }
+
+    #[test]
+    fn a_dead_battery_loses_the_clock_and_the_battery_ram() {
+        let s = with_board(crate::board::Site::Battery);
+        assert!(s.rtc.seconds() < 5, "{}", s.rtc.seconds());
+        assert!(s.rtc.bram.iter().any(|&b| b != 0), "garbage, not zeros");
+        assert!(sys().rtc.seconds() > 1_000_000, "a good battery keeps the time");
     }
 }

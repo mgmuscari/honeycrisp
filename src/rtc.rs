@@ -59,6 +59,15 @@ impl Rtc {
         self.bram[0xFE..].copy_from_slice(&(c ^ 0xAAAA).to_le_bytes());
     }
 
+    /// The battery died while the machine was off: the clock starts from
+    /// zero and the battery RAM holds whatever the cells settled to.
+    pub fn lose_power(&mut self, seed: u64) {
+        self.secs = 0;
+        for (i, b) in self.bram.iter_mut().enumerate() {
+            *b = ((crate::noise::hash(seed as i64 * 256 + i as i64, 83) + 1.0) * 127.5) as u8;
+        }
+    }
+
     pub fn seconds(&self) -> u32 {
         self.secs
     }

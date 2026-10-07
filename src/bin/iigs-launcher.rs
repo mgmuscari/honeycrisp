@@ -10,7 +10,7 @@ use std::process::{Child, Command};
 
 use eframe::egui;
 use iigs::amp::AudioFault;
-use iigs::board::{Contact, Fault as BoardFault, Profile, Site};
+use iigs::board::{Channel, Contact, Fault as BoardFault, Profile, Site};
 use iigs::crt::{Age, Fault, Monitor};
 use serde::{Deserialize, Serialize};
 
@@ -276,6 +276,11 @@ fn fault_row(ui: &mut egui::Ui, i: usize, f: &mut BoardFault, changed: &mut bool
             ("Fast RA", Site::FastRa { line: 0 }),
             ("Slot buffer bit", Site::SlotData { bit: 0 }),
             ("Mega II data bit", Site::Mega2Data { bit: 0 }),
+            ("Fast data pin", Site::FastData { bank: 0, bit: 0 }),
+            ("ROM address pin", Site::RomAddr { line: 0 }),
+            ("ROM data pin", Site::RomData { bit: 0 }),
+            ("VGC colour bit", Site::VgcRgb { channel: Channel::Red, bit: 0 }),
+            ("Clock battery", Site::Battery),
         ];
         let same = |a: &Site, b: &Site| std::mem::discriminant(a) == std::mem::discriminant(b);
         let current = kinds.iter().find(|(_, k)| same(k, &f.site)).map_or("", |(n, _)| n);
@@ -287,6 +292,7 @@ fn fault_row(ui: &mut egui::Ui, i: usize, f: &mut BoardFault, changed: &mut bool
                 }
             }
         });
+        let mut picked = false;
         let mut num = |ui: &mut egui::Ui, label: &str, v: &mut u8, max: u8| {
             ui.label(label);
             if ui.add(egui::DragValue::new(v).range(0..=max)).changed() { *changed = true; }
@@ -295,8 +301,20 @@ fn fault_row(ui: &mut egui::Ui, i: usize, f: &mut BoardFault, changed: &mut bool
             Site::SlowRa { line } | Site::FastRa { line } => num(ui, "RA", line, 7),
             Site::SlowData { bank, bit } => { num(ui, "bank $E", bank, 1); num(ui, "D", bit, 7); }
             Site::SlowChip { bank, nibble } => { num(ui, "bank $E", bank, 1); num(ui, "nibble", nibble, 1); }
-            Site::SlotData { bit } | Site::Mega2Data { bit } => num(ui, "D", bit, 7),
+            Site::SlotData { bit } | Site::Mega2Data { bit } | Site::RomData { bit } => num(ui, "D", bit, 7),
+            Site::FastData { bank, bit } => { num(ui, "bank $0", bank, 1); num(ui, "D", bit, 7); }
+            Site::RomAddr { line } => num(ui, "A", line, 16),
+            Site::VgcRgb { channel, bit } => {
+                egui::ComboBox::from_id_salt(("channel", i)).selected_text(format!("{channel:?}")).show_ui(ui, |ui| {
+                    for c in [Channel::Red, Channel::Green, Channel::Blue] {
+                        if ui.selectable_value(channel, c, format!("{c:?}")).changed() { picked = true; }
+                    }
+                });
+                num(ui, "bit", bit, 3);
+            }
+            Site::Battery => { ui.label("dead"); }
         }
+        if picked { *changed = true; }
         egui::ComboBox::from_id_salt(("contact", i)).selected_text(format!("{:?}", f.contact)).show_ui(ui, |ui| {
             for c in [Contact::Thermal, Contact::Flex, Contact::Open, Contact::Resistive] {
                 if ui.selectable_value(&mut f.contact, c, format!("{c:?}")).changed() { *changed = true; }

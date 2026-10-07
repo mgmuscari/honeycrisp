@@ -59,9 +59,30 @@ pub enum Site {
     /// slow side's multiplexer; the VGC reads the DRAMs directly, so video
     /// doesn't pass through it.
     Mega2Data { bit: u8 },
+    /// One data pin of the fast DRAMs on the board (sheet 1): bank 0 = $00,
+    /// 1 = $01. Expansion-card RAM is on other chips.
+    FastData { bank: u8, bit: u8 },
+    /// An address pin of the 128K x 8 ROM, UI10 (sheet 6): A0-A16.
+    RomAddr { line: u8 },
+    /// A data pin of the ROM.
+    RomData { bit: u8 },
+    /// One bit (0-3) of the VGC's red, green or blue output to the DACs
+    /// (sheet 3): that weight drops out of the colour.
+    VgcRgb { channel: Channel, bit: u8 },
+    /// The clock's battery is dead: at power-on the clock starts from zero
+    /// and the battery RAM holds garbage.
+    Battery,
 }
 
-const PARTS: [&str; 6] = ["slow_ra", "slow_data", "slow_chip", "fast_ra", "slot_data", "mega2_data"];
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Channel {
+    Red,
+    Green,
+    Blue,
+}
+
+const PARTS: [&str; 11] = ["slow_ra", "slow_data", "slow_chip", "fast_ra", "slot_data", "mega2_data", "fast_data", "rom_addr", "rom_data", "vgc_rgb", "battery"];
 
 /// How a cracked joint lets go.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -91,6 +112,11 @@ impl Site {
             Site::FastRa { line } => format!("RA{line}, FPI to fast RAM (sheet 1)"),
             Site::SlotData { bit } => format!("D{bit} of the slot bus buffer, 74HCT245 (sheet 2)"),
             Site::Mega2Data { bit } => format!("D{bit} through the Mega II, UJ2 pin {} (AD{bit}) / pin {} (MD{bit}) (sheet 2)", 22 + bit, 9 - bit),
+            Site::FastData { bank: b, bit } => format!("D{bit} of the ${:02X} fast DRAMs (sheet 1)", b),
+            Site::RomAddr { line } => format!("A{line} of the ROM, UI10 (sheet 6)"),
+            Site::RomData { bit } => format!("D{bit} of the ROM, UI10 (sheet 6)"),
+            Site::VgcRgb { channel, bit } => format!("{} bit {bit} of the VGC's output to the DACs (sheet 3)", match channel { Channel::Red => "red", Channel::Green => "green", Channel::Blue => "blue" }),
+            Site::Battery => "the clock's battery (sheet 3)".to_string(),
         }
     }
 
@@ -101,7 +127,10 @@ impl Site {
             Site::SlowRa { line } | Site::FastRa { line } if line > 7 => Err(format!("RA{line}: the 64K DRAMs use RA0-RA7")),
             Site::SlowData { bank: b, bit: d } => { bank(b)?; bit(d) }
             Site::SlowChip { bank: b, nibble } => { bank(b)?; if nibble > 1 { Err(format!("nibble {nibble}: 0 = D0-D3, 1 = D4-D7")) } else { Ok(()) } }
-            Site::SlotData { bit: d } | Site::Mega2Data { bit: d } => bit(d),
+            Site::SlotData { bit: d } | Site::Mega2Data { bit: d } | Site::RomData { bit: d } => bit(d),
+            Site::FastData { bank: b, bit: d } => { if b > 1 { return Err(format!("bank {b}: the board's fast RAM is banks 0 and 1")); } bit(d) }
+            Site::RomAddr { line } if line > 16 => Err(format!("A{line}: the ROM has A0-A16")),
+            Site::VgcRgb { bit, .. } if bit > 3 => Err(format!("bit {bit}: each colour is 4 bits, 0-3")),
             _ => Ok(()),
         }
     }
@@ -115,6 +144,11 @@ impl Site {
             Site::FastRa { line } => 0x300 | line as u32,
             Site::SlotData { bit } => 0x400 | bit as u32,
             Site::Mega2Data { bit } => 0x500 | bit as u32,
+            Site::FastData { bank, bit } => 0x600 | (bank as u32) << 3 | bit as u32,
+            Site::RomAddr { line } => 0x700 | line as u32,
+            Site::RomData { bit } => 0x800 | bit as u32,
+            Site::VgcRgb { channel, bit } => 0x900 | (channel as u32) << 2 | bit as u32,
+            Site::Battery => 0xA00,
         }
     }
 }
@@ -158,13 +192,18 @@ impl Profile {
         };
         let count = 1 + roll(3);
         let faults = (0..count).map(|_| {
-            let site = match roll(6) {
+            let site = match roll(11) {
                 0 => Site::SlowRa { line: roll(8) as u8 },
                 1 => Site::SlowData { bank: roll(2) as u8, bit: roll(8) as u8 },
                 2 => Site::SlowChip { bank: roll(2) as u8, nibble: roll(2) as u8 },
                 3 => Site::FastRa { line: roll(8) as u8 },
                 4 => Site::SlotData { bit: roll(8) as u8 },
-                _ => Site::Mega2Data { bit: roll(8) as u8 },
+                5 => Site::Mega2Data { bit: roll(8) as u8 },
+                6 => Site::FastData { bank: roll(2) as u8, bit: roll(8) as u8 },
+                7 => Site::RomAddr { line: roll(17) as u8 },
+                8 => Site::RomData { bit: roll(8) as u8 },
+                9 => Site::VgcRgb { channel: [Channel::Red, Channel::Green, Channel::Blue][roll(3) as usize], bit: roll(4) as u8 },
+                _ => Site::Battery,
             };
             let strength = 0.6 + roll(101) as f32 / 100.0;
             let contact = match roll(10) { 0..=4 => Contact::Thermal, 5..=7 => Contact::Flex, 8 => Contact::Resistive, _ => Contact::Open };
@@ -210,6 +249,25 @@ pub struct Board {
     mega2_float: u8,
     mega2_slow: u8,
     mega2_lag: f32,
+    /// Per fast bank ($00, $01): open data bits, and resistive ones.
+    fast_float: [u8; 2],
+    fast_slow: [u8; 2],
+    /// ROM address bits forced (mask, level), open data bits, resistive ones.
+    rom_a: (u32, u32),
+    rom_float: u8,
+    rom_slow: u8,
+    /// Per colour (R, G, B): the VGC output bits that are dead.
+    vgc_dead: [u8; 3],
+    battery: bool,
+    /// Which parts carry faults at all (fixed at `new`; the hot paths check these).
+    has_fast: bool,
+    has_rom: bool,
+    has_vgc: bool,
+    has_slow: bool,
+    /// How likely a resistive joint latches the old level on a changed bit.
+    lag: f32,
+    last_fast: u8,
+    last_rom: u8,
     /// CPU reads of slow RAM so far: the clock for a resistive joint's luck.
     reads: u64,
     /// What the slow data bus and the slot bus last carried.
@@ -220,9 +278,15 @@ pub struct Board {
 impl Board {
     pub fn new(p: &Profile) -> Board {
         let faults = p.faults.clone();
+        let battery = faults.iter().any(|f| f.site == Site::Battery && f.strength > 0.0);
         let salts = faults.iter().enumerate().map(|(i, f)| 0x5EED + (i as u32 + 1) * 7919 + f.site.code() * 31).collect();
         let open = vec![false; faults.len()];
-        Board { faults, salts, open, ..Board::default() }
+        let any = |f: fn(&Site) -> bool| faults.iter().any(|x| f(&x.site));
+        let has_fast = any(|s| matches!(s, Site::FastData { .. }));
+        let has_rom = any(|s| matches!(s, Site::RomAddr { .. } | Site::RomData { .. }));
+        let has_vgc = any(|s| matches!(s, Site::VgcRgb { .. }));
+        let has_slow = any(|s| matches!(s, Site::SlowRa { .. } | Site::SlowData { .. } | Site::SlowChip { .. }));
+        Board { faults, salts, open, battery, has_fast, has_rom, has_vgc, has_slow, ..Board::default() }
     }
 
     pub fn faults(&self) -> &[Fault] {
@@ -235,7 +299,7 @@ impl Board {
 
     /// Whether any fault sits on the slow RAM (video must read through it).
     pub fn slow_faulty(&self) -> bool {
-        self.faults.iter().any(|f| matches!(f.site, Site::SlowRa { .. } | Site::SlowData { .. } | Site::SlowChip { .. }))
+        self.has_slow
     }
 
     /// Bring the joints to `t` seconds after power-on.
@@ -250,6 +314,13 @@ impl Board {
         self.mega2_float = 0;
         self.mega2_slow = 0;
         self.mega2_lag = 0.0;
+        self.fast_float = [0; 2];
+        self.fast_slow = [0; 2];
+        self.rom_a = (0, 0);
+        self.rom_float = 0;
+        self.rom_slow = 0;
+        self.vgc_dead = [0; 3];
+        self.lag = 0.0;
         for (i, f) in self.faults.iter().enumerate() {
             let open = is_open(f, self.salts[i], t);
             self.open[i] = open;
@@ -274,7 +345,100 @@ impl Board {
                     self.mega2_lag = (self.mega2_lag + 0.5 * f.strength).min(1.0);
                 }
                 Site::Mega2Data { bit } => self.mega2_float |= 1 << bit,
+                Site::FastData { bank, bit } => {
+                    if f.contact == Contact::Resistive {
+                        self.fast_slow[bank as usize] |= 1 << bit;
+                        self.lag = (self.lag + 0.5 * f.strength).min(1.0);
+                    } else {
+                        self.fast_float[bank as usize] |= 1 << bit;
+                    }
+                }
+                Site::RomAddr { line } => {
+                    self.rom_a.0 |= 1 << line;
+                    if high { self.rom_a.1 |= 1 << line; }
+                }
+                Site::RomData { bit } => {
+                    if f.contact == Contact::Resistive {
+                        self.rom_slow |= 1 << bit;
+                        self.lag = (self.lag + 0.5 * f.strength).min(1.0);
+                    } else {
+                        self.rom_float |= 1 << bit;
+                    }
+                }
+                Site::VgcRgb { channel, bit } => self.vgc_dead[channel as usize] |= 1 << bit,
+                Site::Battery => {}
             }
+        }
+    }
+
+    /// The clock battery is dead: power-on starts the clock and BRAM from scratch.
+    pub fn battery_dead(&self) -> bool {
+        self.battery
+    }
+
+    /// Whether any fault sits on the board's fast RAM data pins.
+    pub fn fast_faulty(&self) -> bool {
+        self.has_fast
+    }
+
+    pub fn rom_faulty(&self) -> bool {
+        self.has_rom
+    }
+
+    pub fn vgc_faulty(&self) -> bool {
+        self.has_vgc
+    }
+
+    /// A data read through `float` (open: the bus's last level) and `slow`
+    /// (resistive: a changed bit may latch the old level) pins.
+    fn through(&mut self, v: u8, last: u8, float: u8, slow: u8) -> u8 {
+        let mut v = v & !float | last & float;
+        let changed = (v ^ last) & slow;
+        if changed != 0 {
+            self.reads += 1;
+            if (hash(self.reads as i64, 79) + 1.0) / 2.0 < self.lag { v = v & !changed | last & changed; }
+        }
+        v
+    }
+
+    /// A CPU read of fast RAM at offset `o` (bank << 16 | address).
+    pub fn fast_read(&mut self, fast: &[u8], o: u32) -> u8 {
+        let o = self.fast_addr(o);
+        let v = fast.get(o as usize).copied().unwrap_or(0);
+        let b = (o >> 16) as usize;
+        if b >= 2 { return v; }
+        let v = self.through(v, self.last_fast, self.fast_float[b], self.fast_slow[b]);
+        self.last_fast = v;
+        v
+    }
+
+    pub fn fast_write(&mut self, fast: &mut [u8], o: u32, v: u8) {
+        let o = self.fast_addr(o);
+        let b = (o >> 16) as usize;
+        let float = if b < 2 { self.fast_float[b] } else { 0 };
+        if let Some(cell) = fast.get_mut(o as usize) { *cell = v & !float | self.last_fast & float; }
+        self.last_fast = v;
+    }
+
+    /// A read of the ROM at offset `o`.
+    pub fn rom_read(&mut self, rom: &[u8], o: u32) -> u8 {
+        let (m, l) = self.rom_a;
+        let o = o & !m | l & m;
+        let v = rom[o as usize % rom.len()];
+        let v = self.through(v, self.last_rom, self.rom_float, self.rom_slow);
+        self.last_rom = v;
+        v
+    }
+
+    /// The VGC's output with its dead bits gone: `px` is 0x00RRGGBB, each
+    /// channel a 4-bit level times $11.
+    pub fn vgc(&self, px: &mut [u32]) {
+        if self.vgc_dead == [0; 3] { return; }
+        let keep = |dead: u8| (!dead & 0x0F) as u32;
+        let (r, g, b) = (keep(self.vgc_dead[0]), keep(self.vgc_dead[1]), keep(self.vgc_dead[2]));
+        for p in px {
+            let n = |shift: u32, k: u32| ((*p >> (shift + 4) & 0xF) & k) * 0x11 << shift;
+            *p = n(16, r) | n(8, g) | n(0, b);
         }
     }
 
@@ -431,7 +595,7 @@ mod tests {
             assert!(p.validate().is_ok(), "seed {s}: {:?}", p.validate());
         }
         let kinds: std::collections::BTreeSet<_> = (0..200).flat_map(|s| Profile::random(s).faults).map(|f| f.site.code() >> 8).collect();
-        assert_eq!(kinds.len(), 6, "every part can come up");
+        assert_eq!(kinds.len(), 11, "every part can come up");
     }
 
     /// Fraction of the time a fault is open between `from` and `to` seconds.
@@ -576,5 +740,65 @@ mod tests {
             assert_eq!(b.slow_read(&slow, 0x0100) & 0x10, 0x10);
         }
         assert_eq!(Faulted { slow: &slow, board: &b }.at(0x0100), 0xFF, "video is fine");
+    }
+
+    #[test]
+    fn the_new_parts_parse_and_say_where_they_are() {
+        let p = Profile::from_json(r#"{"version":1,"faults":[
+            {"part":"fast_data","bank":1,"bit":2,"strength":1},
+            {"part":"rom_addr","line":16,"strength":1},
+            {"part":"rom_data","bit":7,"strength":1},
+            {"part":"vgc_rgb","channel":"green","bit":3,"strength":1},
+            {"part":"battery","strength":1}]}"#).unwrap();
+        assert_eq!(p.faults[3].site, Site::VgcRgb { channel: Channel::Green, bit: 3 });
+        assert_eq!(p.faults[4].site, Site::Battery);
+        assert_eq!(Site::RomAddr { line: 16 }.describe(), "A16 of the ROM, UI10 (sheet 6)");
+        assert_eq!(Site::VgcRgb { channel: Channel::Red, bit: 3 }.describe(), "red bit 3 of the VGC's output to the DACs (sheet 3)");
+        let bad = |j: &str| Profile::from_json(j).unwrap_err();
+        assert!(bad(r#"{"version":1,"faults":[{"part":"rom_addr","line":17,"strength":1}]}"#).contains("A17"));
+        assert!(bad(r#"{"version":1,"faults":[{"part":"vgc_rgb","channel":"red","bit":4,"strength":1}]}"#).contains("bit 4"));
+        assert!(bad(r#"{"version":1,"faults":[{"part":"fast_data","bank":2,"bit":0,"strength":1}]}"#).contains("bank"));
+    }
+
+    #[test]
+    fn a_broken_fast_data_pin_echoes_the_fast_bus_in_its_bank_only() {
+        let mut b = open_board(Site::FastData { bank: 0, bit: 0 });
+        let mut fast = vec![0u8; 0x4_0000];
+        b.fast_write(&mut fast, 0x1000, 0xFF); // the bus last carried 0x00: bit 0 stores 0
+        assert_eq!(fast[0x1000], 0xFE);
+        b.fast_write(&mut fast, 0x1_1000, 0x01);
+        assert_eq!(fast[0x1_1000], 0x01, "bank $01 is fine");
+        assert_eq!(b.fast_read(&fast, 0x1_1000), 0x01);
+        assert_eq!(b.fast_read(&fast, 0x1000), 0xFF, "bit 0 reads the bus's last level");
+        assert_eq!(b.fast_read(&fast, 0x3_0000), 0x00, "expansion RAM isn't on these chips");
+    }
+
+    #[test]
+    fn rom_pins_alias_and_float() {
+        let mut rom: Vec<u8> = (0..0x2_0000u32).map(|i| (i ^ i >> 8) as u8).collect();
+        rom[0x1_0000] = 0x80;
+        let mut b = open_board(Site::RomAddr { line: 16 });
+        assert_eq!(b.rom_read(&rom, 0x0123), b.rom_read(&rom, 0x1_0123), "A16 open: both banks read one");
+        let mut b = open_board(Site::RomData { bit: 7 });
+        b.rom_read(&rom, 0x0000); // 0x00 on the bus
+        assert_eq!(b.rom_read(&rom, 0x1_0000), 0x00);
+    }
+
+    #[test]
+    fn a_dead_vgc_bit_drops_out_of_the_colour() {
+        let b = open_board(Site::VgcRgb { channel: Channel::Red, bit: 3 });
+        let mut px = vec![0xFF_FF_FF, 0x77_00_00, 0x88_11_22];
+        b.vgc(&mut px);
+        assert_eq!(px, [0x77_FF_FF, 0x77_00_00, 0x00_11_22]);
+        let mut same = vec![0xFF_FF_FF];
+        Board::default().vgc(&mut same);
+        assert_eq!(same, [0xFF_FF_FF]);
+    }
+
+    #[test]
+    fn a_dead_battery_is_a_power_on_fact() {
+        let b = open_board(Site::Battery);
+        assert!(b.battery_dead());
+        assert!(!open_board(Site::SlowRa { line: 0 }).battery_dead());
     }
 }
