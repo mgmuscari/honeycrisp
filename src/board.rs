@@ -54,9 +54,14 @@ pub enum Site {
     FastRa { line: u8 },
     /// One bit of the 74HCT245 between the Mega II data bus and the slots.
     SlotData { bit: u8 },
+    /// One bit of the Mega II's slow-RAM data path: AD0-AD7 (pins 22-29) on
+    /// the DRAM side, MD0-MD7 (pins 9-2) on the CPU side. The Mega II is the
+    /// slow side's multiplexer; the VGC reads the DRAMs directly, so video
+    /// doesn't pass through it.
+    Mega2Data { bit: u8 },
 }
 
-const PARTS: [&str; 5] = ["slow_ra", "slow_data", "slow_chip", "fast_ra", "slot_data"];
+const PARTS: [&str; 6] = ["slow_ra", "slow_data", "slow_chip", "fast_ra", "slot_data", "mega2_data"];
 
 /// How a cracked joint lets go.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -69,6 +74,11 @@ pub enum Contact {
     Flex,
     /// Open all the time.
     Open,
+    /// Cracked but still touching: a high resistance that slows the edges.
+    /// Writes and the video read have time to settle; a CPU read that
+    /// changes the bit sometimes latches the old level. (Address sites treat
+    /// it as open.)
+    Resistive,
 }
 
 impl Site {
@@ -80,6 +90,7 @@ impl Site {
             Site::SlowChip { bank: b, nibble } => format!("RAS/CAS of the {} {} slow DRAM (sheet 2)", bank(b), if nibble == 0 { "D0-D3" } else { "D4-D7" }),
             Site::FastRa { line } => format!("RA{line}, FPI to fast RAM (sheet 1)"),
             Site::SlotData { bit } => format!("D{bit} of the slot bus buffer, 74HCT245 (sheet 2)"),
+            Site::Mega2Data { bit } => format!("D{bit} through the Mega II, UJ2 pin {} (AD{bit}) / pin {} (MD{bit}) (sheet 2)", 22 + bit, 9 - bit),
         }
     }
 
@@ -90,7 +101,7 @@ impl Site {
             Site::SlowRa { line } | Site::FastRa { line } if line > 7 => Err(format!("RA{line}: the 64K DRAMs use RA0-RA7")),
             Site::SlowData { bank: b, bit: d } => { bank(b)?; bit(d) }
             Site::SlowChip { bank: b, nibble } => { bank(b)?; if nibble > 1 { Err(format!("nibble {nibble}: 0 = D0-D3, 1 = D4-D7")) } else { Ok(()) } }
-            Site::SlotData { bit: d } => bit(d),
+            Site::SlotData { bit: d } | Site::Mega2Data { bit: d } => bit(d),
             _ => Ok(()),
         }
     }
@@ -103,6 +114,7 @@ impl Site {
             Site::SlowChip { bank, nibble } => 0x200 | (bank as u32) << 1 | nibble as u32,
             Site::FastRa { line } => 0x300 | line as u32,
             Site::SlotData { bit } => 0x400 | bit as u32,
+            Site::Mega2Data { bit } => 0x500 | bit as u32,
         }
     }
 }
@@ -146,15 +158,16 @@ impl Profile {
         };
         let count = 1 + roll(3);
         let faults = (0..count).map(|_| {
-            let site = match roll(5) {
+            let site = match roll(6) {
                 0 => Site::SlowRa { line: roll(8) as u8 },
                 1 => Site::SlowData { bank: roll(2) as u8, bit: roll(8) as u8 },
                 2 => Site::SlowChip { bank: roll(2) as u8, nibble: roll(2) as u8 },
                 3 => Site::FastRa { line: roll(8) as u8 },
-                _ => Site::SlotData { bit: roll(8) as u8 },
+                4 => Site::SlotData { bit: roll(8) as u8 },
+                _ => Site::Mega2Data { bit: roll(8) as u8 },
             };
             let strength = 0.6 + roll(101) as f32 / 100.0;
-            let contact = match roll(10) { 0..=5 => Contact::Thermal, 6..=8 => Contact::Flex, _ => Contact::Open };
+            let contact = match roll(10) { 0..=4 => Contact::Thermal, 5..=7 => Contact::Flex, 8 => Contact::Resistive, _ => Contact::Open };
             Fault { site, strength, contact }
         }).collect();
         Profile { version: PROFILE_VERSION, seed: Some(seed), faults }
@@ -165,7 +178,7 @@ impl Profile {
 fn is_open(f: &Fault, salt: u32, t: f32) -> bool {
     if f.strength <= 0.0 { return false; }
     let level = match f.contact {
-        Contact::Open => return true,
+        Contact::Open | Contact::Resistive => return true,
         Contact::Thermal => {
             let warmth = 1.0 - (-t / 180.0).exp();
             f.strength * 0.3 * warmth + 0.25 * drift(t * 0.3, salt) + 0.1 * drift(t * 7.0, salt + 1)
@@ -192,6 +205,13 @@ pub struct Board {
     /// Per slow bank: chance per frame that an unrefreshed bit leaks away.
     slow_leak: [f32; 2],
     slot_float: u8,
+    /// Mega II data bits: open (CPU reads and writes float), and resistive
+    /// (CPU reads that change the bit may latch the old level, with `mega2_lag`).
+    mega2_float: u8,
+    mega2_slow: u8,
+    mega2_lag: f32,
+    /// CPU reads of slow RAM so far: the clock for a resistive joint's luck.
+    reads: u64,
     /// What the slow data bus and the slot bus last carried.
     last_slow: u8,
     last_slot: u8,
@@ -227,6 +247,9 @@ impl Board {
         self.slow_dead = [0; 2];
         self.slow_leak = [0.0; 2];
         self.slot_float = 0;
+        self.mega2_float = 0;
+        self.mega2_slow = 0;
+        self.mega2_lag = 0.0;
         for (i, f) in self.faults.iter().enumerate() {
             let open = is_open(f, self.salts[i], t);
             self.open[i] = open;
@@ -246,6 +269,11 @@ impl Board {
                     self.slow_leak[bank as usize] += 0.005 * f.strength;
                 }
                 Site::SlotData { bit } => self.slot_float |= 1 << bit,
+                Site::Mega2Data { bit } if f.contact == Contact::Resistive => {
+                    self.mega2_slow |= 1 << bit;
+                    self.mega2_lag = (self.mega2_lag + 0.5 * f.strength).min(1.0);
+                }
+                Site::Mega2Data { bit } => self.mega2_float |= 1 << bit,
             }
         }
     }
@@ -269,8 +297,15 @@ impl Board {
 
     pub fn slow_read(&mut self, slow: &[u8], o: u32) -> u8 {
         let p = self.slow_addr(o);
-        let m = self.slow_floating(p);
-        let v = slow[p as usize] & !m | self.last_slow & m;
+        let m = self.slow_floating(p) | self.mega2_float;
+        let mut v = slow[p as usize] & !m | self.last_slow & m;
+        let changed = (v ^ self.last_slow) & self.mega2_slow;
+        if changed != 0 {
+            self.reads += 1;
+            if (hash(self.reads as i64, 79) + 1.0) / 2.0 < self.mega2_lag {
+                v = v & !changed | self.last_slow & changed;
+            }
+        }
         self.last_slow = v;
         v
     }
@@ -278,7 +313,7 @@ impl Board {
     pub fn slow_write(&mut self, slow: &mut [u8], o: u32, v: u8) {
         let p = self.slow_addr(o);
         let b = (p >> 16 & 1) as usize;
-        let (float, dead) = (self.slow_float[b], self.slow_dead[b]);
+        let (float, dead) = (self.slow_float[b] | self.mega2_float, self.slow_dead[b]);
         let old = slow[p as usize];
         // A dead chip keeps what it had; an open pin stores whatever charge
         // its floating input still holds from the last cycle.
@@ -396,7 +431,7 @@ mod tests {
             assert!(p.validate().is_ok(), "seed {s}: {:?}", p.validate());
         }
         let kinds: std::collections::BTreeSet<_> = (0..200).flat_map(|s| Profile::random(s).faults).map(|f| f.site.code() >> 8).collect();
-        assert_eq!(kinds.len(), 5, "every part can come up");
+        assert_eq!(kinds.len(), 6, "every part can come up");
     }
 
     /// Fraction of the time a fault is open between `from` and `to` seconds.
@@ -497,5 +532,49 @@ mod tests {
         assert_eq!(view.at(0x0400), 0xC1);
         assert_eq!(view.at(0x0401), 0xC1, "the aliased neighbour shows the same byte");
         assert_eq!((&slow[..]).at(0x0402), 0x00);
+    }
+
+    #[test]
+    fn the_mega2_is_the_slow_side_multiplexer() {
+        let p = Profile::from_json(r#"{"version":1,"faults":[{"part":"mega2_data","bit":4,"strength":1,"contact":"resistive"}]}"#).unwrap();
+        assert_eq!(p.faults[0].site, Site::Mega2Data { bit: 4 });
+        assert_eq!(p.faults[0].contact, Contact::Resistive);
+        assert_eq!(Site::Mega2Data { bit: 4 }.describe(), "D4 through the Mega II, UJ2 pin 26 (AD4) / pin 5 (MD4) (sheet 2)");
+        assert!(Profile::from_json(r#"{"version":1,"faults":[{"part":"mega2_data","bit":8,"strength":1}]}"#).is_err());
+    }
+
+    #[test]
+    fn an_open_mega2_data_pin_breaks_both_banks_for_the_cpu_but_not_the_video_path() {
+        let mut b = open_board(Site::Mega2Data { bit: 4 });
+        let mut slow = vec![0u8; 0x2_0000];
+        slow[0x0100] = 0xFF;
+        slow[0x1_0100] = 0xFF;
+        b.slow_write(&mut slow, 0x0200, 0x00); // the bus last carried 0x00
+        assert_eq!(b.slow_read(&slow, 0x0100), 0xEF, "$E0: bit 4 floats low");
+        b.slow_write(&mut slow, 0x0200, 0x00);
+        assert_eq!(b.slow_read(&slow, 0x1_0100), 0xEF, "$E1 too: the path is shared");
+        // The VGC reads the DRAMs directly.
+        assert_eq!(Faulted { slow: &slow, board: &b }.at(0x0100), 0xFF);
+    }
+
+    #[test]
+    fn a_resistive_joint_fails_cpu_reads_that_change_the_bit_and_nothing_else() {
+        let mut b = Board::new(&Profile { version: 1, seed: None, faults: vec![Fault { site: Site::Mega2Data { bit: 4 }, strength: 1.0, contact: Contact::Resistive }] });
+        b.update(0.0);
+        let mut slow = vec![0u8; 0x2_0000];
+        b.slow_write(&mut slow, 0x0100, 0xFF);
+        assert_eq!(slow[0x0100], 0xFF, "writes have time to settle");
+        let mut stale = 0;
+        for _ in 0..100 {
+            b.slow_read(&slow, 0x0200); // 0x00 on the bus
+            if b.slow_read(&slow, 0x0100) == 0xEF { stale += 1; }
+        }
+        assert!(stale > 10 && stale < 100, "sometimes too slow: {stale}");
+        // A read that doesn't change the bit is always right.
+        for _ in 0..100 {
+            b.slow_read(&slow, 0x0100);
+            assert_eq!(b.slow_read(&slow, 0x0100) & 0x10, 0x10);
+        }
+        assert_eq!(Faulted { slow: &slow, board: &b }.at(0x0100), 0xFF, "video is fine");
     }
 }

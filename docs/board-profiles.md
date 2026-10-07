@@ -34,10 +34,13 @@ exports profiles. The emulator's log names every fault at startup.
 | `slow_chip` | RAS/CAS of one slow DRAM; `nibble` 0 = D0-D3, 1 = D4-D7 | The chip ignores writes, answers with the bus, and, unrefreshed, slowly forgets. |
 | `fast_ra` | FPI RA0-RA7 to fast RAM (sheet 1) | Aliasing in every fast bank: crashes more than garbage. |
 | `slot_data` | One bit of the 74HCT245 slot bus buffer (sheet 2) | Card traffic (I/O, ROM, DMA) loses that bit, including the Pythia card's. |
+| `mega2_data` | One bit of the Mega II's slow-RAM data path: AD0-AD7 (UJ2 pins 22-29) to the DRAMs, MD0-MD7 (pins 9-2) to the CPU (sheet 2) | The Mega II is the slow side's multiplexer. CPU access to both slow banks loses the bit; the VGC reads the DRAMs directly, so video is spared. |
 
 `contact` is how the joint lets go: `thermal` (the default) holds cold and
 opens as the board warms over a few minutes; `flex` opens in random bursts;
-`open` is open all the time. `strength` runs 0-2: 0 is off, 1 typical, 2
+`open` is open all the time; `resistive` is cracked but still touching, so
+edges are slow: writes and the video read settle, but a CPU read that
+changes the bit sometimes latches the old level. `strength` runs 0-2: 0 is off, 1 typical, 2
 twice as ready to open (it doesn't matter for `open`).
 
 A floating line keeps the level the bus last drove onto it, so a broken data
@@ -46,3 +49,19 @@ pin echoes the previous access rather than reading a clean 0 or 1.
 NOT-FROM-SCHEMATIC: the nets are real; how they fail is an impression.
 Which slow-RAM address bits the Mega II puts on the row and which on the
 column is inside the ASIC; the emulator takes A0-A7 as row, A8-A15 as column.
+
+## Reading the ROM's self-test
+
+Control-Command-Option-Reset runs ROM 01's self-test. A RAM failure reads
+`02 Eb mmmm`: test 02, bank `$Eb`, and a mask with data bit n at `$0100 << n`
+(found by running the real ROM over each fault: D0 = `0100`, D4 = `1000`,
+D7 = `8000`). `examples/selftest.rs` runs it on any profile:
+
+```
+cargo run --release --example selftest -- rom01.bin board.json 45 out.png
+```
+
+`twins/system-bad-02E01000.json` is a real machine: self-test `System Bad:
+02E01000` with a clean screen, its DRAMs freshly socketed. A resistive D4
+through the Mega II reproduces it exactly; a dead $E0 DRAM pin would garble
+the screen too, since the VGC reads that pin directly.
