@@ -1,13 +1,11 @@
 # Before a public release
 
-- [ ] **Redact the model host's private address (`localhost`) from the whole git
-  history**, not just the tip. As of v0.1.0 it appears in
-  `src/main.rs`, `src/pythia_host.rs`, `examples/agentrun.rs`,
-  `tests/ai_card.rs` and `docs/inquiry/ai-card.md`, introduced across 6
-  commits. Replace the defaults with `PYTHIA_URL` required (or
-  `http://localhost:1234/v1`), then rewrite history (e.g.
-  `git filter-repo --replace-text`), and force-push all branches and tags.
-  Anyone with a clone keeps the old history, so do this before the repo is
-  made public.
+- [x] **Redact the model host's private address from the whole git
+  history** (done 2026-10-06 with `git filter-repo --replace-text` over
+  files and commit messages; defaults are now `http://localhost:1234/v1`,
+  override with `PYTHIA_URL` or the launcher's endpoint). Before going
+  public, re-check: `git log --all -p` and `git cat-file
+  --batch-all-objects --batch` must not contain a private address or host
+  name. Anyone with an older clone still has the old history.
 - [ ] Confirm no ROM or disk images are tracked anywhere in history
   (`/roms` and `/testdata` are gitignored; v0.1.0 history checked clean).
