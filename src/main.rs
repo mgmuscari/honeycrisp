@@ -435,31 +435,34 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
         }
         chord_was_down = chord;
         let arrows = [Key::Left, Key::Right, Key::Up, Key::Down];
+        // Emulator keys act once per press, never on key repeat: a lost
+        // key-up would otherwise repeat them forever.
+        for k in window.get_keys_pressed(KeyRepeat::No) {
+            match k {
+                Key::F12 => m.reset(),
+                Key::F11 => joystick = !joystick,
+                Key::F10 => {
+                    let all = iigs::crt::Monitor::ALL;
+                    let i = all.iter().position(|&m| m == crt.monitor()).unwrap_or(0);
+                    crt = iigs::crt::Crt::new(all[(i + 1) % all.len()]).with_age(crt.age());
+                    eprintln!("monitor: {}", crt.monitor().label());
+                }
+                Key::F9 => {
+                    let all = iigs::crt::Age::ALL;
+                    let i = all.iter().position(|&a| a == crt.age()).unwrap_or(0);
+                    crt = iigs::crt::Crt::new(crt.monitor()).with_age(all[(i + 1) % all.len()]);
+                    eprintln!("tube: {}", crt.age().label());
+                }
+                _ => {}
+            }
+        }
+        // Full screen on release: the transition swallows the key-up of a
+        // key still held when it starts.
+        if window.get_keys_released().contains(&Key::F8) {
+            fullscreen::toggle(&window);
+        }
         for k in window.get_keys_pressed(KeyRepeat::Yes) {
-            if k == Key::F12 {
-                m.reset();
-                continue;
-            }
-            if k == Key::F10 {
-                let all = iigs::crt::Monitor::ALL;
-                let i = all.iter().position(|&m| m == crt.monitor()).unwrap_or(0);
-                crt = iigs::crt::Crt::new(all[(i + 1) % all.len()]).with_age(crt.age());
-                eprintln!("monitor: {}", crt.monitor().label());
-                continue;
-            }
-            if k == Key::F9 {
-                let all = iigs::crt::Age::ALL;
-                let i = all.iter().position(|&a| a == crt.age()).unwrap_or(0);
-                crt = iigs::crt::Crt::new(crt.monitor()).with_age(all[(i + 1) % all.len()]);
-                eprintln!("tube: {}", crt.age().label());
-                continue;
-            }
-            if k == Key::F8 {
-                fullscreen::toggle(&window);
-                continue;
-            }
-            if k == Key::F11 {
-                joystick = !joystick;
+            if matches!(k, Key::F8 | Key::F9 | Key::F10 | Key::F11 | Key::F12) {
                 continue;
             }
             if joystick && arrows.contains(&k) {
