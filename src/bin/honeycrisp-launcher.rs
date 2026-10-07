@@ -469,6 +469,38 @@ impl App {
         }
     }
 
+    /// Launch and its companions: in a bar that stays put while the editor scrolls.
+    fn launch_bar(&mut self, ui: &mut egui::Ui) {
+        let idx = self.saved.selected;
+        if idx >= self.saved.configs.len() { return; }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let launch_btn = egui::Button::new(egui::RichText::new("  Launch  ").size(18.0));
+            if ui.add(launch_btn).clicked() {
+                let cfg = self.saved.configs[idx].clone();
+                match launch(&cfg) {
+                    Ok(child) => {
+                        self.status = format!("started {}  (log: {})", cfg.name, log_path(&cfg).display());
+                        self.running.push(Running { name: cfg.name, child });
+                    }
+                    Err(e) => self.status = e,
+                }
+            }
+            if self.saved.configs[idx].changes == Changes::PrivateCopy {
+                let dir = support_dir().join("copies").join(safe_dir_name(&self.saved.configs[idx].name));
+                if dir.exists() && ui.button("Reset private copies").on_hover_text(
+                    "Delete this machine's private disk copies; the next launch starts from the originals again.",
+                ).clicked() {
+                    self.status = match std::fs::remove_dir_all(&dir) {
+                        Ok(_) => "private copies reset".into(),
+                        Err(e) => format!("couldn't reset: {e}"),
+                    };
+                }
+            }
+        });
+        ui.add_space(6.0);
+    }
+
     fn editor(&mut self, ui: &mut egui::Ui) {
         let mut changed = false;
         let idx = self.saved.selected;
@@ -793,32 +825,6 @@ impl App {
             ui.end_row();
         });
 
-        ui.add_space(14.0);
-        ui.horizontal(|ui| {
-            let launch_btn = egui::Button::new(egui::RichText::new("  Launch  ").size(18.0));
-            if ui.add(launch_btn).clicked() {
-                let cfg = self.saved.configs[idx].clone();
-                match launch(&cfg) {
-                    Ok(child) => {
-                        self.status = format!("started {}  (log: {})", cfg.name, log_path(&cfg).display());
-                        self.running.push(Running { name: cfg.name, child });
-                    }
-                    Err(e) => self.status = e,
-                }
-            }
-            if self.saved.configs[idx].changes == Changes::PrivateCopy {
-                let dir = support_dir().join("copies").join(safe_dir_name(&self.saved.configs[idx].name));
-                if dir.exists() && ui.button("Reset private copies").on_hover_text(
-                    "Delete this machine's private disk copies; the next launch starts from the originals again.",
-                ).clicked() {
-                    self.status = match std::fs::remove_dir_all(&dir) {
-                        Ok(_) => "private copies reset".into(),
-                        Err(e) => format!("couldn't reset: {e}"),
-                    };
-                }
-            }
-        });
-
         ui.add_space(10.0);
         ui.collapsing("Keys inside the emulator", |ui| {
             ui.label("F12: Reset    F11: joystick mode on/off    F10: monitor look    F9: tube condition    F8: full screen");
@@ -836,7 +842,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.reap();
         egui::Panel::left("machines").resizable(true).default_size(220.0).show(ui, |ui| {
-            self.config_list(ui);
+            egui::ScrollArea::vertical().id_salt("machines").auto_shrink([false, false]).show(ui, |ui| self.config_list(ui));
         });
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -849,8 +855,9 @@ impl eframe::App for App {
                 });
             });
         });
+        egui::Panel::bottom("launch").show(ui, |ui| self.launch_bar(ui));
         egui::CentralPanel::default().show(ui, |ui| {
-            self.editor(ui);
+            egui::ScrollArea::vertical().id_salt("editor").auto_shrink([false, false]).show(ui, |ui| self.editor(ui));
         });
         // Keep polling running children so the status updates when they exit.
         if !self.running.is_empty() {
