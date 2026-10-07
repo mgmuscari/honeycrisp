@@ -138,6 +138,9 @@ struct Config {
     /// Show a broken board's faults (off: diagnose it yourself).
     #[serde(default)]
     board_shown: bool,
+    /// Run the ROM's self-test (Control-Command-Option-Reset) at launch.
+    #[serde(default)]
+    self_test: bool,
     #[serde(default)]
     fullscreen: bool,
     changes: Changes,
@@ -164,6 +167,7 @@ impl Config {
             audio_faults: Vec::new(),
             board: None,
             board_shown: false,
+            self_test: false,
             fullscreen: false,
             changes: Changes::PrivateCopy,
             agent_goal: None,
@@ -254,6 +258,7 @@ fn display_args(cfg: &Config) -> Vec<String> {
         }
     }
     if cfg.fullscreen { a.push("--fullscreen".into()); }
+    if cfg.self_test { a.push("--self-test".into()); }
     a
 }
 
@@ -716,9 +721,15 @@ impl App {
             ui.end_row();
 
             ui.label("Window");
-            if ui.checkbox(&mut cfg.fullscreen, "Start full screen (F8 toggles)").changed() {
-                changed = true;
-            }
+            ui.vertical(|ui| {
+                if ui.checkbox(&mut cfg.fullscreen, "Start full screen (F8 toggles)").changed() {
+                    changed = true;
+                }
+                if ui.checkbox(&mut cfg.self_test, "Run the ROM self-test at launch (F7 any time)")
+                    .on_hover_text("Control-Command-Option-Reset, which can't be typed here: Control-Command is the mouse-capture chord.").changed() {
+                    changed = true;
+                }
+            });
             ui.end_row();
 
             ui.label("Disk changes");
@@ -827,7 +838,7 @@ impl App {
 
         ui.add_space(10.0);
         ui.collapsing("Keys inside the emulator", |ui| {
-            ui.label("F12: Reset    F11: joystick mode on/off    F10: monitor look    F9: tube condition    F8: full screen");
+            ui.label("F12: Reset    F11: joystick mode on/off    F10: monitor look    F9: tube condition    F8: full screen    F7: ROM self-test");
             ui.label("Control+Command: capture / release the mouse");
             ui.label("Command = Open-Apple, Option = Option (joystick buttons 0 / 1)");
         });
@@ -1011,5 +1022,13 @@ mod tests {
         adopt_old_support(&old, &new);
         assert_eq!(std::fs::read_to_string(new.join("launcher.json")).unwrap(), "{}");
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn the_self_test_at_launch_is_a_flag() {
+        let mut c = Config::new("a");
+        assert!(!display_args(&c).contains(&"--self-test".to_string()));
+        c.self_test = true;
+        assert!(display_args(&c).contains(&"--self-test".to_string()));
     }
 }

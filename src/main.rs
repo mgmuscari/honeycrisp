@@ -30,6 +30,8 @@ const USAGE: &str = "usage: honeycrisp [--rom FILE] [--disk FILE] [--disk2 FILE]
   --crt-faults LIST comma-separated: psu, smear, ghost, pin, rf, tracking,
                     each with an optional strength 0-2 (psu=0.4; default 1)
   --fullscreen      start full screen (F8 toggles)
+  --self-test       run the ROM's self-test (Control-Command-Option-Reset)
+                    once the machine is up (F7 does it any time)
   --board FILE      board faults from a profile (JSON; a digital twin)
   --board-random N  a broken board rolled from seed N (the faults are
                     printed at startup)
@@ -50,7 +52,7 @@ const USAGE: &str = "usage: honeycrisp [--rom FILE] [--disk FILE] [--disk2 FILE]
                     gets peek/poke (memory only; never $C000-$CFFF)
 
 Keys: F12 = Reset, Cmd = Open-Apple, Option = Option.
-F8 = full screen, F9 = tube condition, F10 = monitor look.
+F7 = ROM self-test, F8 = full screen, F9 = tube condition, F10 = monitor look.
 F11 = joystick mode: arrows move the stick, Open-Apple/Option are buttons 0/1.
 Control+Command = capture/release the mouse (raw relative movement).";
 
@@ -79,10 +81,11 @@ struct Args {
     audio_faults: Vec<(honeycrisp::amp::AudioFault, f32)>,
     board: Option<honeycrisp::board::Profile>,
     fullscreen: bool,
+    self_test: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
-    let mut a = Args { rom: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None, writeback: false, joystick: false, pythia: false, agent: None, agent_steps: 40, agent_dma: false, agent_keyboard: false, agent_notes: None, crt: Default::default(), crt_age: Default::default(), crt_faults: Vec::new(), audio_faults: Vec::new(), board: None, fullscreen: false };
+    let mut a = Args { rom: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None, writeback: false, joystick: false, pythia: false, agent: None, agent_steps: 40, agent_dma: false, agent_keyboard: false, agent_notes: None, crt: Default::default(), crt_age: Default::default(), crt_faults: Vec::new(), audio_faults: Vec::new(), board: None, fullscreen: false, self_test: false };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         let mut val = || it.next().ok_or(format!("{arg} needs a value"));
@@ -103,6 +106,7 @@ fn parse_args() -> Result<Args, String> {
             "--agent-keyboard" => a.agent_keyboard = true,
             "--agent-notes" => a.agent_notes = Some(val()?),
             "--fullscreen" => a.fullscreen = true,
+            "--self-test" => a.self_test = true,
             "--board" => {
                 let path = val()?;
                 let text = std::fs::read_to_string(&path).map_err(|e| format!("--board {path}: {e}"))?;
@@ -339,10 +343,53 @@ fn write_wav(path: &str, samples: &[f32]) -> Result<(), String> {
     Ok(())
 }
 
+/// Control-Command-Option-Reset, held for the ROM: its built-in self-test.
+/// (Control-Command is the mouse-capture chord here, and macOS keeps some
+/// F-key combinations, so the chord can't be typed.)
+struct SelfTest {
+    /// Frames until the reset (0 = nothing pending).
+    wait: u32,
+    /// Frames left to keep the three keys down after it.
+    hold: u32,
+}
+
+impl SelfTest {
+    fn new(at_start: bool) -> Self {
+        // At start, let the machine come up first.
+        SelfTest { wait: if at_start { 120 } else { 0 }, hold: 0 }
+    }
+
+    fn trigger(&mut self) {
+        self.wait = 1;
+    }
+
+    /// Once a frame, after the host's modifiers are set: overrides them while
+    /// the keys must be held.
+    fn tick(&mut self, m: &mut Machine) {
+        use honeycrisp::adb::modkey::*;
+        if self.wait > 0 {
+            self.wait -= 1;
+            if self.wait == 0 {
+                m.sys.adb.modifiers = CONTROL | COMMAND | OPTION;
+                m.reset();
+                self.hold = 30;
+                eprintln!("self-test: Control-Command-Option-Reset");
+            }
+        }
+        if self.hold > 0 {
+            self.hold -= 1;
+            m.sys.adb.modifiers = CONTROL | COMMAND | OPTION;
+        }
+    }
+}
+
 fn run_headless(m: &mut Machine, args: &Args, frames: u64) -> Result<(), String> {
     let mut typist = Typist { queue: args.typed.bytes().collect(), wait: args.type_delay };
+    let mut self_test = SelfTest::new(args.self_test);
     let t0 = Instant::now();
     for _ in 0..frames {
+        self_test.tick(m);
+        if self_test.hold == 0 && self_test.wait == 0 && args.self_test { m.sys.adb.modifiers = 0; }
         typist.tick(m);
         m.run_frame();
         m.sys.sound.samples.clear();
@@ -395,6 +442,7 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
     let mut crt = honeycrisp::crt::Crt::new(args.crt).with_age(args.crt_age).with_faults(&args.crt_faults);
     // Full screen is asked for once the window is on screen.
     let mut want_fullscreen = args.fullscreen;
+    let mut self_test = SelfTest::new(args.self_test);
     let mut capture = capture::Capture::default();
     let mut chord_was_down = false;
     let mut title = String::new();
@@ -469,12 +517,14 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
             eprintln!("mouse capture is only available on macOS");
         }
         chord_was_down = chord;
+        self_test.tick(m);
         let arrows = [Key::Left, Key::Right, Key::Up, Key::Down];
         // Emulator keys act once per press, never on key repeat: a lost
         // key-up would otherwise repeat them forever.
         for k in window.get_keys_pressed(KeyRepeat::No) {
             match k {
                 Key::F12 => m.reset(),
+                Key::F7 => self_test.trigger(),
                 Key::F11 => joystick = !joystick,
                 Key::F10 => {
                     let all = honeycrisp::crt::Monitor::ALL;
@@ -497,7 +547,7 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
             fullscreen::toggle(&window);
         }
         for k in window.get_keys_pressed(KeyRepeat::Yes) {
-            if matches!(k, Key::F8 | Key::F9 | Key::F10 | Key::F11 | Key::F12) {
+            if matches!(k, Key::F7 | Key::F8 | Key::F9 | Key::F10 | Key::F11 | Key::F12) {
                 continue;
             }
             if joystick && arrows.contains(&k) {
