@@ -131,14 +131,14 @@ impl Amp {
             let lp = (tick % TICKS_LINE) as f32 / TICKS_LINE as f32;
             let wander = 1.0 + 0.2 * drift(t * 0.3, 41);
             let retrace = (-fp * 40.0).exp() - 1.0 / 40.0;
-            y += buzz * wander * ((0.04 + 0.08 * load) * retrace + (0.002 + 0.004 * load) * (lp - 0.5));
+            y += buzz * wander * ((0.012 + 0.024 * load) * retrace + (0.0008 + 0.0016 * load) * (lp - 0.5));
         }
         if hiss > 0.0 {
-            y += hiss * 0.004 * (0.8 + 0.2 * drift(t * 0.5, 42)) * hash(n as i64, 43);
+            y += hiss * 0.0015 * (0.8 + 0.2 * drift(t * 0.5, 42)) * hash(n as i64, 43);
         }
         if distort > 0.0 {
             // Soft, slightly lopsided clipping, unity gain for small signals.
-            let (d, b) = (1.0 + 2.0 * distort, 0.05);
+            let (d, b) = (1.0 + distort, 0.05);
             let g = 1.0 - (d * b).tanh().powi(2);
             y = ((d * (y + b)).tanh() - (d * b).tanh()) / (d * g);
         }
@@ -151,14 +151,14 @@ impl Amp {
         }
         if crackle > 0.0 {
             if self.crackle_left == 0 {
-                let rate = 2.0 * crackle * (0.6 + 0.4 * drift(t * 0.2, 44));
+                let rate = 0.7 * crackle * (0.6 + 0.4 * drift(t * 0.2, 44));
                 if (hash(n as i64, 45) + 1.0) / 2.0 < rate / RATE {
                     self.crackle_left = 88 + ((hash(n as i64, 46) + 1.0) / 2.0 * 1000.0) as u32;
                     self.dropout = hash(n as i64, 47) > 0.0;
                 }
             } else {
                 self.crackle_left -= 1;
-                y = if self.dropout { y * 0.05 } else { y + 0.5 * hash(n as i64, 48) };
+                y = if self.dropout { y * 0.05 } else { y + 0.15 * hash(n as i64, 48) };
             }
         }
         y
@@ -246,8 +246,9 @@ mod tests {
         let dark = through_lit(&[(AudioFault::Buzz, 1.0)], &silence, 0.0);
         let bright = through_lit(&[(AudioFault::Buzz, 1.0)], &silence, 1.0);
         let (v, l, off) = (at(tail(&dark), frame_hz), at(tail(&dark), line_hz), at(tail(&dark), 1000.3));
-        assert!(v > 0.001 && l > 0.0002, "vertical {v:.5} line {l:.5}");
-        assert!(at(tail(&dark), 3.0 * frame_hz) > 0.0003, "a buzz, not a hum: harmonics");
+        assert!(v > 0.0003 && l > 0.00008, "vertical {v:.5} line {l:.5}");
+        assert!(v < 0.002, "strength 1 is a background buzz, not a feature: {v:.5}");
+        assert!(at(tail(&dark), 3.0 * frame_hz) > 0.0001, "a buzz, not a hum: harmonics");
         assert!(off < v / 5.0, "off-frequency {off:.5}");
         assert!(at(tail(&bright), frame_hz) > 2.0 * v, "a bright screen draws more current");
     }
@@ -256,7 +257,7 @@ mod tests {
     fn hiss_is_quiet_noise_that_grows_with_strength() {
         let silence = vec![0.0; RATE as usize];
         let (a, b) = (rms(&through(&[(AudioFault::Hiss, 0.5)], &silence)), rms(&through(&[(AudioFault::Hiss, 2.0)], &silence)));
-        assert!(a > 0.0005 && a < b && b < 0.05, "{a:.4} {b:.4}");
+        assert!(a > 0.0002 && a < b && b < 0.005, "{a:.4} {b:.4}");
     }
 
     #[test]

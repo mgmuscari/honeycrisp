@@ -513,7 +513,7 @@ impl App {
                 ui.vertical(|ui| {
                     for f in Fault::ALL {
                         let mut l = cfg.crt_fault_levels.iter().find(|&&(g, _)| g == f).map_or(0.0, |&(_, l)| l);
-                        let slider = egui::Slider::new(&mut l, 0.0..=2.0).step_by(0.05).text(f.label());
+                        let slider = egui::Slider::new(&mut l, 0.0..=2.0).logarithmic(true).smallest_positive(0.02).max_decimals(2).text(f.label());
                         if ui.add(slider).on_hover_text("0 = off, 1 = typical, 2 = twice as bad").changed() {
                             cfg.crt_fault_levels.retain(|&(g, _)| g != f);
                             if l > 0.0 { cfg.crt_fault_levels.push((f, l)); }
@@ -528,7 +528,7 @@ impl App {
             ui.vertical(|ui| {
                 for f in AudioFault::ALL {
                     let mut l = cfg.audio_faults.iter().find(|&&(g, _)| g == f).map_or(0.0, |&(_, l)| l);
-                    let slider = egui::Slider::new(&mut l, 0.0..=2.0).step_by(0.05).text(f.label());
+                    let slider = egui::Slider::new(&mut l, 0.0..=2.0).logarithmic(true).smallest_positive(0.02).max_decimals(2).text(f.label());
                     if ui.add(slider).on_hover_text("0 = off, 1 = typical, 2 = twice as bad").changed() {
                         cfg.audio_faults.retain(|&(g, _)| g != f);
                         if l > 0.0 { cfg.audio_faults.push((f, l)); }
