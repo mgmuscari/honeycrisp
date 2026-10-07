@@ -51,6 +51,10 @@ pub struct Sound {
     hp_in: f32,
     hp_out: f32,
     pub samples: Vec<f32>,
+    /// The analog stage's wear (none by default).
+    pub aging: crate::amp::Amp,
+    /// The screen's mean brightness, 0..1: the load on the shared supply.
+    pub beam_load: f32,
     /// When Some, DOC register traffic is logged: (sample clock, event).
     pub log: Option<Vec<(u64, String)>>,
     clock: u64,
@@ -72,6 +76,8 @@ impl Default for Sound {
             hp_in: 0.0,
             hp_out: 0.0,
             samples: Vec::new(),
+            aging: Default::default(),
+            beam_load: 0.0,
             log: None,
             clock: 0,
         }
@@ -222,12 +228,15 @@ impl Sound {
             // Summing node -> SC2 coupling cap -> UM12 volume (the GLU's
             // VC0-3 ladder), which scales clicks and DOC alike.
             let node = self.level + self.speaker * SPEAKER_WEIGHT;
-            let a = COUPLING_TAU_S / (COUPLING_TAU_S + 1.0 / OUT_RATE as f32);
+            let tau = self.aging.coupling(COUPLING_TAU_S);
+            let a = tau / (tau + 1.0 / OUT_RATE as f32);
             self.hp_out = a * (self.hp_out + node - self.hp_in);
             self.hp_in = node;
             let master = (self.ctl & 0x0F) as f32 / 15.0;
             if self.samples.len() < OUT_RATE as usize {
-                self.samples.push(self.hp_out * master);
+                let tick = self.clock - self.out_ticks as u64;
+                let out = self.aging.output(self.hp_out * master, tick, self.beam_load);
+                self.samples.push(out);
             }
         }
     }
@@ -350,5 +359,26 @@ mod tests {
         s.advance(14_318_180 / 10);
         let n = s.samples.len() as i64;
         assert!((n - 4410).abs() <= 1, "{n}");
+    }
+
+    #[test]
+    fn a_dried_coupling_cap_thins_the_speaker() {
+        // The speaker toggled as a square wave at 50 Hz and 2 kHz, through a
+        // healthy SC2 and a dried one.
+        let fundamental = |hz: f32, aging: crate::amp::Amp| {
+            let mut s = Sound { aging, ..Sound::default() };
+            s.ctl = 0x0F;
+            let half = (14_318_180.0 / hz / 2.0) as u64;
+            for _ in 0..(hz as usize) { s.toggle_speaker(); s.advance(half); s.toggle_speaker(); s.advance(half); }
+            let x = &s.samples[s.samples.len() / 2..];
+            let k = std::f32::consts::TAU * hz / OUT_RATE as f32;
+            let (mut s1, mut s2) = (0.0f32, 0.0f32);
+            for &v in x { let s0 = v + 2.0 * k.cos() * s1 - s2; s2 = s1; s1 = s0; }
+            (s1 * s1 + s2 * s2 - 2.0 * k.cos() * s1 * s2).sqrt()
+        };
+        let dried = || crate::amp::Amp::new(&[(crate::amp::AudioFault::Bass, 1.0)]);
+        let low = fundamental(50.0, dried()) / fundamental(50.0, Default::default());
+        let high = fundamental(2000.0, dried()) / fundamental(2000.0, Default::default());
+        assert!(low < 0.3 && high > 0.8, "50 Hz kept {low:.2}, 2 kHz kept {high:.2}");
     }
 }

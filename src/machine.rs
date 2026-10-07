@@ -76,6 +76,11 @@ impl Machine {
         while !self.sys.frame_done {
             self.cpu.step(&mut self.sys);
         }
+        // A worn audio stage hears the video circuit's current draw.
+        if self.sys.sound.aging.wants_load() {
+            let sum: u64 = self.sys.fb.iter().map(|&p| ((p >> 16 & 0xFF) + (p >> 8 & 0xFF) + (p & 0xFF)) as u64).sum();
+            self.sys.sound.beam_load = sum as f32 / (self.sys.fb.len() as f32 * 765.0);
+        }
     }
 
     /// Current contents of the disk in `drive` (3.5" drives first, then

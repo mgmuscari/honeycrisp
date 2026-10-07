@@ -30,6 +30,9 @@ const USAGE: &str = "usage: iigs [--rom FILE] [--disk FILE] [--disk2 FILE] [--ra
   --crt-faults LIST comma-separated: psu, smear, ghost, pin, rf, tracking,
                     each with an optional strength 0-2 (psu=0.4; default 1)
   --fullscreen      start full screen (F8 toggles)
+  --audio-faults L  a worn audio stage, comma-separated: bass, buzz, muffle,
+                    hiss, crackle, distort, each with an optional strength
+                    0-2 (buzz=0.5; default 1)
   --pythia          plug the Pythia AI card into slot 4
   --agent GOAL      boot ROM 01 to Applesoft and let the agent pursue GOAL
                     (implies --pythia; Http backend via PYTHIA_URL/_MODEL/
@@ -70,11 +73,12 @@ struct Args {
     crt: iigs::crt::Monitor,
     crt_age: iigs::crt::Age,
     crt_faults: Vec<(iigs::crt::Fault, f32)>,
+    audio_faults: Vec<(iigs::amp::AudioFault, f32)>,
     fullscreen: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
-    let mut a = Args { rom: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None, writeback: false, joystick: false, pythia: false, agent: None, agent_steps: 40, agent_dma: false, agent_keyboard: false, agent_notes: None, crt: Default::default(), crt_age: Default::default(), crt_faults: Vec::new(), fullscreen: false };
+    let mut a = Args { rom: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None, writeback: false, joystick: false, pythia: false, agent: None, agent_steps: 40, agent_dma: false, agent_keyboard: false, agent_notes: None, crt: Default::default(), crt_age: Default::default(), crt_faults: Vec::new(), audio_faults: Vec::new(), fullscreen: false };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         let mut val = || it.next().ok_or(format!("{arg} needs a value"));
@@ -95,6 +99,9 @@ fn parse_args() -> Result<Args, String> {
             "--agent-keyboard" => a.agent_keyboard = true,
             "--agent-notes" => a.agent_notes = Some(val()?),
             "--fullscreen" => a.fullscreen = true,
+            "--audio-faults" => {
+                a.audio_faults = iigs::amp::parse_faults(&val()?).map_err(|e| format!("--audio-faults: {e}"))?;
+            }
             "--crt-faults" => {
                 a.crt_faults = iigs::crt::parse_faults(&val()?).map_err(|e| format!("--crt-faults: {e}"))?;
             }
@@ -143,6 +150,7 @@ fn build_machine(args: &Args) -> Result<Machine, String> {
         return Err(format!("ROM must be 128 KB or 256 KB, got {} bytes", rom.len()));
     }
     let mut m = Machine::new(iigs::machine::normalize_rom(rom), (args.ram_kb / 64).max(2));
+    m.sys.sound.aging = iigs::amp::Amp::new(&args.audio_faults);
     if args.pythia && args.agent.is_none() {
         m.sys.insert_card(4, Box::new(iigs::slot::pythia::Pythia::new(4)));
     }

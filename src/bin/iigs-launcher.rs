@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 
 use eframe::egui;
+use iigs::amp::AudioFault;
 use iigs::crt::{Age, Fault, Monitor};
 use serde::{Deserialize, Serialize};
 
@@ -127,6 +128,9 @@ struct Config {
     /// Faults and their strengths (0-2).
     #[serde(default)]
     crt_fault_levels: Vec<(Fault, f32)>,
+    /// Audio faults and their strengths (0-2).
+    #[serde(default)]
+    audio_faults: Vec<(AudioFault, f32)>,
     #[serde(default)]
     fullscreen: bool,
     changes: Changes,
@@ -150,6 +154,7 @@ impl Config {
             crt_age: Age::New,
             crt_faults: Vec::new(),
             crt_fault_levels: Vec::new(),
+            audio_faults: Vec::new(),
             fullscreen: false,
             changes: Changes::PrivateCopy,
             agent_goal: None,
@@ -233,6 +238,11 @@ fn display_args(cfg: &Config) -> Vec<String> {
     a
 }
 
+fn audio_args(cfg: &Config) -> Vec<String> {
+    let on: Vec<(AudioFault, f32)> = cfg.audio_faults.iter().copied().filter(|&(_, l)| l > 0.0).collect();
+    if on.is_empty() { vec![] } else { vec!["--audio-faults".into(), iigs::amp::format_faults(&on)] }
+}
+
 fn log_path(cfg: &Config) -> PathBuf {
     support_dir().join("logs").join(format!("{}.log", safe_dir_name(&cfg.name)))
 }
@@ -265,6 +275,7 @@ fn launch(cfg: &Config) -> Result<Child, String> {
         cmd.arg("--joystick");
     }
     cmd.args(display_args(cfg));
+    cmd.args(audio_args(cfg));
     if let Some(a) = &cfg.agent {
         let (args, env) = agent_launch(a, &tokens_file())?;
         cmd.args(args);
@@ -512,6 +523,20 @@ impl App {
                 });
                 ui.end_row();
             }
+
+            ui.label("Sound");
+            ui.vertical(|ui| {
+                for f in AudioFault::ALL {
+                    let mut l = cfg.audio_faults.iter().find(|&&(g, _)| g == f).map_or(0.0, |&(_, l)| l);
+                    let slider = egui::Slider::new(&mut l, 0.0..=2.0).step_by(0.05).text(f.label());
+                    if ui.add(slider).on_hover_text("0 = off, 1 = typical, 2 = twice as bad").changed() {
+                        cfg.audio_faults.retain(|&(g, _)| g != f);
+                        if l > 0.0 { cfg.audio_faults.push((f, l)); }
+                        changed = true;
+                    }
+                }
+            });
+            ui.end_row();
 
             ui.label("Window");
             if ui.checkbox(&mut cfg.fullscreen, "Start full screen (F8 toggles)").changed() {
@@ -792,5 +817,13 @@ mod tests {
         migrate(&mut saved);
         assert_eq!(saved.configs[0].crt_fault_levels, [(Fault::Psu, 1.0), (Fault::Rf, 1.0)]);
         assert!(!serde_json::to_string(&saved).unwrap().contains("\"crt_faults\""));
+    }
+
+    #[test]
+    fn audio_faults_are_a_flag_with_strengths() {
+        let mut c = Config::new("a");
+        assert!(audio_args(&c).is_empty());
+        c.audio_faults = vec![(AudioFault::Buzz, 0.5), (AudioFault::Crackle, 0.0), (AudioFault::Bass, 1.0)];
+        assert_eq!(audio_args(&c), ["--audio-faults", "buzz=0.50,bass=1.00"]);
     }
 }
