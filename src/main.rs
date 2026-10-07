@@ -245,6 +245,19 @@ fn write_png(path: &str, fb: &[u32]) -> Result<(), String> {
     w.write_image_data(&data).map_err(|e| e.to_string())
 }
 
+/// The host's numeric keypad: the IIgs has one too, and flags its keys
+/// (KEYPAD in the modifier register) so games can tell them from the top row.
+fn keypad_char(key: Key) -> Option<u8> {
+    Some(match key {
+        Key::NumPad0 => b'0', Key::NumPad1 => b'1', Key::NumPad2 => b'2', Key::NumPad3 => b'3',
+        Key::NumPad4 => b'4', Key::NumPad5 => b'5', Key::NumPad6 => b'6', Key::NumPad7 => b'7',
+        Key::NumPad8 => b'8', Key::NumPad9 => b'9',
+        Key::NumPadDot => b'.', Key::NumPadSlash => b'/', Key::NumPadAsterisk => b'*',
+        Key::NumPadMinus => b'-', Key::NumPadPlus => b'+', Key::NumPadEnter => 0x0D,
+        _ => return None,
+    })
+}
+
 fn ascii_for(key: Key, shift: bool, ctrl: bool) -> Option<u8> {
     let letter = |c: u8| Some(if ctrl { c & 0x1F } else if shift { c } else { c.to_ascii_lowercase() });
     Some(match key {
@@ -515,9 +528,10 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
         let cmd = focused && (window.is_key_down(Key::LeftSuper) || window.is_key_down(Key::RightSuper));
         let opt = focused && (window.is_key_down(Key::LeftAlt) || window.is_key_down(Key::RightAlt));
         let caps = focused && (window.is_key_down(Key::CapsLock));
+        let keypad = focused && window.get_keys().iter().any(|k| keypad_char(*k).is_some());
         use honeycrisp::adb::modkey::*;
         m.sys.adb.modifiers = (shift as u8) * SHIFT | (ctrl as u8) * CONTROL | (caps as u8) * CAPS
-            | (cmd as u8) * COMMAND | (opt as u8) * OPTION;
+            | (cmd as u8) * COMMAND | (opt as u8) * OPTION | (keypad as u8) * KEYPAD;
         // Control+Command (no letter, so nothing reaches the guest)
         // toggles mouse capture.
         let chord = ctrl && cmd;
@@ -561,13 +575,13 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
             if joystick && arrows.contains(&k) {
                 continue;
             }
-            let c = ascii_for(k, shift || caps, ctrl).or_else(|| shifted_symbol(k, shift));
+            let c = keypad_char(k).or_else(|| ascii_for(k, shift || caps, ctrl)).or_else(|| shifted_symbol(k, shift));
             if let Some(c) = c {
                 m.sys.adb.key_down(c);
                 m.sys.adb.key_up();
             }
         }
-        m.sys.adb.keys_down = window.get_keys().iter().filter(|k| ascii_for(**k, false, false).is_some()
+        m.sys.adb.keys_down = window.get_keys().iter().filter(|k| keypad_char(**k).is_some() || ascii_for(**k, false, false).is_some()
             || shifted_symbol(**k, false).is_some()).count() as u32;
         // Joystick mode: arrows deflect paddles 0/1 fully; centred at rest.
         // The fire buttons are Open-Apple/Option, wired to $C061/$C062.
@@ -734,5 +748,20 @@ fn main() {
     if let Err(e) = result {
         eprintln!("{e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_numeric_keypad_types_its_characters() {
+        assert_eq!(keypad_char(Key::NumPad8), Some(b'8'));
+        assert_eq!(keypad_char(Key::NumPad0), Some(b'0'));
+        assert_eq!(keypad_char(Key::NumPadDot), Some(b'.'));
+        assert_eq!(keypad_char(Key::NumPadPlus), Some(b'+'));
+        assert_eq!(keypad_char(Key::NumPadEnter), Some(0x0D));
+        assert_eq!(keypad_char(Key::Key8), None, "the top row isn't the keypad");
     }
 }
