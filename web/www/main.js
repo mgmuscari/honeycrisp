@@ -1,0 +1,600 @@
+// Honeycrisp in the browser: the desktop is the launcher, the machine runs
+// in a window on it. Files are read locally and never leave the browser.
+
+import init, { Emulator, catalog, font, keyEvent } from "./pkg/honeycrisp_web.js";
+import * as ui from "./ui.js";
+import * as store from "./store.js";
+
+const $ = (id) => document.getElementById(id);
+const wasm = await init();
+ui.setFont(font());
+ui.drawText();
+const CAT = JSON.parse(catalog());
+
+// The core's labels, without a maker's name in the chrome.
+const NEUTRAL = { rgb: "RGB color monitor (shadow mask)", white: "Paper-white monochrome", green: "Green monochrome" };
+const monitorLabel = ([name, label]) => NEUTRAL[name] ?? label;
+const DEFAULT_LEVEL = { psu: 0.4, buzz: 0.5 };
+const RAM = [[256, "256K"], [1152, "1.1 MB (1 MB card)"], [4224, "4.1 MB"], [8320, "8.1 MB"]];
+const ramLabel = (kb) => kb >= 1024 ? `${(kb / 1024).toFixed(1)} MB` : `${kb}K`;
+
+// ADB modifier bits ($C025).
+const SHIFT = 0x01, CONTROL = 0x02, CAPS = 0x04, KEYPAD = 0x10, OPTION = 0x40, COMMAND = 0x80;
+
+const S = store.loadSettings();
+const files = { rom: null, disk0: null, disk1: null, board: null };
+const canvas = $("canvas"), ctx = canvas.getContext("2d");
+canvas.width = 704; canvas.height = 464;
+let emu = null, audio = null, raf = 0, last = null;
+const stats = { frames: 0, since: 0, fps: 0, total: 0, start: 0 };
+// The verifier's window into the loop: frames run and when it started.
+window.honeycrisp = { stats, get running() { return !!emu; }, get audio() { return audio && { state: audio.state(), queued: audio.queued() }; } };
+
+// ---------- Files -------------------------------------------------------
+
+const faultList = (m) => Object.entries(m).filter(([, l]) => l > 0).map(([n, l]) => `${n}=${l.toFixed(2)}`).join(",");
+
+function slotLabel(slot) {
+  const f = files[slot];
+  if (slot === "rom") return f ? f.name : "Palimpsest";
+  if (slot === "board") return f ? (f.title || f.name) : "Stock Board";
+  return f ? f.name : `Disk ${slot === "disk0" ? 1 : 2}`;
+}
+
+function refresh() {
+  for (const slot of ["rom", "disk0", "disk1", "board"]) {
+    const label = slotLabel(slot);
+    ui.setText($(`label-${slot}`), label.length > 12 ? label.slice(0, 9) + "..." : label);
+    $(`icon-${slot}`).classList.toggle("empty", !files[slot] && slot !== "rom");
+  }
+  ui.setText($("label-monitor"), S.monitor === "rgb" ? "RGB" : S.monitor.replace(/^./, (c) => c.toUpperCase()));
+  ui.setText($("info-rom"), slotLabel("rom"));
+  ui.setText($("info-ram"), ramLabel(S.ram));
+  ui.setText($("power-item"), emu ? "Power Off" : "Power On");
+  $("btn-joystick").classList.toggle("on", S.joystick);
+  $("win-machine").classList.toggle("running", !!emu);
+  $("off").classList.toggle("hidden", !!emu);
+  const sum = $("summary");
+  sum.replaceChildren(
+    ui.t("ROM"), ui.t(slotLabel("rom")), ui.t("Memory"), ui.t(ramLabel(S.ram)),
+    ui.t("Disk 1"), ui.t(files.disk0?.name ?? "none"), ui.t("Disk 2"), ui.t(files.disk1?.name ?? "none"),
+    ui.t("Board"), ui.t(slotLabel("board")),
+  );
+}
+
+function pick(accept) {
+  return new Promise((resolve) => {
+    const p = $("picker");
+    p.accept = accept;
+    p.value = "";
+    p.onchange = () => resolve(p.files[0] ?? null);
+    p.click();
+  });
+}
+
+/** Which slot a dropped file belongs in, by what it looks like. */
+function guess(file) {
+  if (/\.json$/i.test(file.name)) return "board";
+  if (file.size === 0x20000 || file.size === 0x40000) return "rom";
+  return !files.disk0 ? "disk0" : !files.disk1 ? "disk1" : "disk0";
+}
+
+async function load(slot, file) {
+  if (!file) return;
+  try {
+    if (slot === "board") {
+      const text = await file.text();
+      const title = JSON.parse(text).name ?? null;
+      if (emu) emu.set_board(text);
+      files.board = { name: file.name, text, title };
+    } else {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      if (slot === "rom") {
+        if (bytes.length !== 0x20000 && bytes.length !== 0x40000) throw `A ROM is 128K or 256K; ${file.name} is ${bytes.length} bytes.`;
+        files.rom = { name: file.name, bytes };
+      } else {
+        const d = slot === "disk0" ? 0 : 1;
+        if (emu) { if (!(await eject(d))) return; emu.insert_disk(d, bytes, file.name); }
+        files[slot] = { name: file.name, bytes };
+      }
+    }
+    if (S.remember) store.putFile(slot, files[slot]);
+  } catch (e) {
+    await ui.alertBox(`Can't use ${file.name}`, String(e));
+  }
+  refresh();
+  if (emu && (slot === "rom" || slot === "board")) note("The new " + (slot === "rom" ? "ROM" : "board") + " is used at the next power on.");
+}
+
+function note(text) { ui.setText($("info-fps"), text); stats.noteUntil = performance.now() + 4000; }
+
+function download(name, bytes) {
+  const url = URL.createObjectURL(new Blob([bytes], { type: "application/octet-stream" }));
+  const a = ui.el("a", { href: url, download: name });
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function saveDisk(d) {
+  const f = files[`disk${d}`];
+  if (!f) return;
+  const bytes = emu ? emu.disk_image(d) : f.bytes;
+  if (bytes) download(f.name, bytes);
+}
+
+const same = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
+
+/** Eject drive `d`, offering to save changes first; false if cancelled. */
+async function eject(d) {
+  const slot = `disk${d}`, f = files[slot];
+  if (!f) return true;
+  if (emu) {
+    const now = emu.disk_image(d);
+    if (now && !same(now, f.bytes)) {
+      const v = await ui.ask(`Save changes to ${f.name}?`, ["The disk was written to since it was inserted."], [["Cancel", null], ["Don't Save", "drop"], ["Save", "save"]]);
+      if (v === null) return false;
+      if (v === "save") download(f.name, now);
+    }
+    emu.eject(d);
+  }
+  files[slot] = null;
+  store.dropFile(slot);
+  refresh();
+  return true;
+}
+
+async function trash(slot) {
+  if (slot === "disk0" || slot === "disk1") await eject(slot === "disk0" ? 0 : 1);
+  else if (slot === "rom" || slot === "board") {
+    files[slot] = null;
+    store.dropFile(slot);
+    refresh();
+    if (emu) note(`Back to the ${slot === "rom" ? "built-in ROM" : "stock board"} at the next power on.`);
+  }
+}
+
+// ---------- The machine -------------------------------------------------
+
+function applyLook() {
+  if (!emu) return;
+  emu.set_monitor(S.monitor);
+  emu.set_age(S.age);
+  emu.set_crt_faults(faultList(S.crt));
+  emu.set_audio_faults(faultList(S.audio));
+}
+
+async function startAudio(ac) {
+  try {
+    await ac.audioWorklet.addModule("audio.js");
+    const node = new AudioWorkletNode(ac, "honeycrisp-out", { outputChannelCount: [2], processorOptions: { prefill: CAT.prefill, rate: CAT.rate } });
+    node.connect(ac.destination);
+    let sent = 0, len = 0, received = 0;
+    node.port.onmessage = (e) => { [len, received] = e.data; };
+    return {
+      queued: () => len + (sent - received),
+      // Count before posting: the transfer empties `s`.
+      push(s) { if (s.length) { sent += s.length; node.port.postMessage(s, [s.buffer]); } },
+      state: () => ac.state,
+      close() { ac.close(); },
+    };
+  } catch {
+    ac.close();
+    return null;
+  }
+}
+
+async function powerOn() {
+  if (emu) return;
+  // The click is the gesture browsers want before sound may start.
+  let ac = null;
+  try { ac = new AudioContext({ sampleRate: CAT.rate }); } catch { try { ac = new AudioContext(); } catch { /* no audio */ } }
+  try {
+    emu = new Emulator(files.rom?.bytes, S.ram, Date.now() / 1000);
+  } catch (e) {
+    ac?.close();
+    await ui.alertBox("The machine won't start", String(e));
+    return;
+  }
+  try { applyLook(); } catch (e) { note(String(e)); }
+  if (files.board) try { emu.set_board(files.board.text); } catch (e) { await ui.alertBox("The board profile won't load", String(e)); }
+  for (const d of [0, 1]) {
+    const f = files[`disk${d}`];
+    if (!f) continue;
+    try { emu.insert_disk(d, f.bytes, f.name); } catch (e) { files[`disk${d}`] = null; await ui.alertBox(`Can't use ${f.name}`, String(e)); }
+  }
+  audio = ac ? await startAudio(ac) : null;
+  if (!audio) note("No sound: running on the clock.");
+  last = null;
+  Object.assign(stats, { frames: 0, since: performance.now(), total: 0, start: performance.now() });
+  refresh();
+  fit();
+  canvas.focus();
+  raf = requestAnimationFrame(tick);
+}
+
+async function powerOff() {
+  if (!emu) return;
+  for (const d of [0, 1]) if (!(await offerSave(d))) return;
+  cancelAnimationFrame(raf);
+  if (document.pointerLockElement) document.exitPointerLock();
+  if (document.fullscreenElement) document.exitFullscreen();
+  audio?.close();
+  audio = null;
+  emu.free();
+  emu = null;
+  held.clear();
+  ui.setText($("info-fps"), "");
+  refresh();
+}
+
+/** Before power off: offer to save a changed disk (keeping it inserted). */
+async function offerSave(d) {
+  const f = files[`disk${d}`];
+  if (!f || !emu) return true;
+  const now = emu.disk_image(d);
+  if (!now || same(now, f.bytes)) return true;
+  const v = await ui.ask(`Save changes to ${f.name}?`, ["Turning the machine off loses them."], [["Cancel", null], ["Don't Save", "drop"], ["Save", "save"]]);
+  if (v === null) return false;
+  if (v === "save") download(f.name, now);
+  return true;
+}
+
+function tick(t) {
+  if (!emu) return;
+  const dt = last === null ? 1000 / 60 : t - last;
+  last = t;
+  feedInput();
+  const n = emu.pace(audio ? audio.queued() : -1, dt);
+  if (n > 0) {
+    emu.run(n);
+    const s = emu.samples();
+    if (audio) audio.push(s);
+    const ptr = emu.render();
+    ctx.putImageData(new ImageData(new Uint8ClampedArray(wasm.memory.buffer, ptr, 704 * 464 * 4), 704, 464), 0, 0);
+  }
+  stats.frames += n;
+  stats.total += n;
+  if (t - stats.since >= 1000) {
+    stats.fps = Math.round(stats.frames * 1000 / (t - stats.since));
+    stats.frames = 0;
+    stats.since = t;
+    if (!(stats.noteUntil > t)) ui.setText($("info-fps"), `${stats.fps} fps${audio ? "" : "  (no sound)"}`);
+  }
+  canvas.classList.toggle("nocursor", !document.pointerLockElement && emu.guest_pointer());
+  raf = requestAnimationFrame(tick);
+}
+
+/** The picture at the largest whole scale that fits (any scale if none does). */
+function fit() {
+  const fs = document.fullscreenElement === $("screen");
+  const desk = $("desktop").getBoundingClientRect();
+  const icons = document.querySelector(".icons").getBoundingClientRect().width;
+  const aw = fs ? innerWidth : desk.width - icons - 60;
+  const ah = fs ? innerHeight : desk.height - 150;
+  let s = Math.min(aw / 704, ah / 464);
+  if (s >= 1) s = Math.floor(s);
+  s = Math.max(s, 0.5);
+  canvas.style.width = `${704 * s}px`;
+  canvas.style.height = `${464 * s}px`;
+}
+addEventListener("resize", fit);
+document.addEventListener("fullscreenchange", fit);
+
+// ---------- Input -------------------------------------------------------
+
+const held = new Map(); // code -> true for keys the IIgs has
+const ARROWS = { ArrowLeft: 1, ArrowRight: 1, ArrowUp: 1, ArrowDown: 1 };
+let mods = 0;
+const pointer = { x: 0, y: 0, button: false, seen: false, dx: 0, dy: 0 };
+
+function setMods(e) {
+  const keypad = [...held.keys()].some((c) => c.startsWith("Numpad"));
+  mods = (e.shiftKey ? SHIFT : 0) | (e.ctrlKey ? CONTROL : 0) | (e.getModifierState?.("CapsLock") ? CAPS : 0)
+    | (e.metaKey ? COMMAND : 0) | (e.altKey ? OPTION : 0) | (keypad ? KEYPAD : 0);
+  emu?.set_modifiers(mods);
+}
+
+const FKEYS = { F12: "reset", F7: "self-test", F8: "fullscreen", F9: "cycle-age", F10: "cycle-monitor", F11: "joystick" };
+
+canvas.addEventListener("keydown", (e) => {
+  if (!emu) return;
+  const act = FKEYS[e.key];
+  if (act) { e.preventDefault(); if (!e.repeat) action(act); return; }
+  setMods(e);
+  const k = keyEvent(e.key, e.code, e.ctrlKey);
+  if (k >= 0) {
+    held.set(e.code, true);
+    if (k & 0x100) setMods(e); // the keypad flag, now that it is held
+    if (!(S.joystick && ARROWS[e.code])) emu.key(k & 0xff);
+    emu.set_keys_down(held.size);
+  }
+  e.preventDefault();
+});
+
+canvas.addEventListener("keyup", (e) => {
+  if (!emu) return;
+  held.delete(e.code);
+  // A Mac sends no key-up for keys released while Command is down.
+  if (e.key === "Meta") held.clear();
+  setMods(e);
+  emu.set_keys_down(held.size);
+  e.preventDefault();
+});
+
+canvas.addEventListener("blur", () => {
+  held.clear();
+  mods = 0;
+  emu?.set_modifiers(0);
+  emu?.set_keys_down(0);
+});
+
+function canvasPoint(e) {
+  const r = canvas.getBoundingClientRect();
+  pointer.x = e.clientX - r.left;
+  pointer.y = e.clientY - r.top;
+  pointer.seen = true;
+}
+canvas.addEventListener("pointermove", (e) => {
+  if (document.pointerLockElement === canvas) { pointer.dx += e.movementX; pointer.dy += e.movementY; } else canvasPoint(e);
+});
+canvas.addEventListener("pointerdown", (e) => {
+  canvas.focus();
+  if (e.button !== 0) return;
+  if (document.pointerLockElement !== canvas) { canvasPoint(e); canvas.setPointerCapture(e.pointerId); }
+  pointer.button = true;
+});
+canvas.addEventListener("pointerup", (e) => { if (e.button === 0) pointer.button = false; });
+canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+document.addEventListener("pointerlockchange", () => $("btn-capture").classList.toggle("on", document.pointerLockElement === canvas));
+
+function feedInput() {
+  if (document.pointerLockElement === canvas) {
+    emu.mouse_move(pointer.dx, pointer.dy, pointer.button);
+    pointer.dx = pointer.dy = 0;
+  } else if (pointer.seen) {
+    emu.mouse_to(pointer.x, pointer.y, canvas.clientWidth, canvas.clientHeight, pointer.button);
+  }
+  if (S.joystick) {
+    const axis = (neg, pos) => (held.has(neg) && !held.has(pos) ? 0 : held.has(pos) && !held.has(neg) ? 255 : 128);
+    emu.set_paddles(axis("ArrowLeft", "ArrowRight"), axis("ArrowUp", "ArrowDown"));
+  } else {
+    emu.set_paddles(128, 128);
+  }
+}
+
+// ---------- Settings ----------------------------------------------------
+
+function save() { store.saveSettings(S); refresh(); }
+
+function cycle(list, cur) { const i = list.findIndex(([n]) => n === cur); return list[(i + 1) % list.length][0]; }
+
+function setLook(change) {
+  Object.assign(S, change);
+  try { applyLook(); } catch (e) { note(String(e)); }
+  save();
+  if (change.monitor) note(monitorLabel(CAT.monitors.find(([n]) => n === S.monitor)));
+  if (change.age) note(`Tube: ${CAT.ages.find(([n]) => n === S.age)[1]}`);
+}
+
+function faultRows(list, current, label = (x) => x[1]) {
+  return list.map(([name, text]) => {
+    const level = current[name] ?? 0;
+    const range = ui.el("input", { type: "range", min: 0, max: 2, step: 0.1, value: level || DEFAULT_LEVEL[name] || 1, "aria-label": `${text} strength` });
+    range.disabled = !level;
+    range.addEventListener("input", () => { current[name] = Number(range.value); });
+    const box = ui.check(label([name, text]), level > 0, (on) => {
+      current[name] = on ? Number(range.value) : 0;
+      range.disabled = !on;
+    });
+    return ui.el("div", { class: "row" }, box, range);
+  });
+}
+
+async function preferences() {
+  const draft = structuredClone(S);
+  const applied = await ui.dialog((inner, done) => {
+    const memory = ui.el("fieldset", {}, ui.el("legend", {}, ui.t("Memory")),
+      RAM.map(([kb, label]) => ui.radio("ram", label, draft.ram === kb, () => { draft.ram = kb; })));
+    const monitor = ui.el("fieldset", {}, ui.el("legend", {}, ui.t("Monitor")),
+      CAT.monitors.map((m) => ui.radio("monitor", monitorLabel(m), draft.monitor === m[0], () => { draft.monitor = m[0]; })));
+    const tube = ui.el("fieldset", {}, ui.el("legend", {}, ui.t("Tube")),
+      CAT.ages.map(([n, l]) => ui.radio("age", l, draft.age === n, () => { draft.age = n; })));
+    const crt = ui.el("fieldset", {}, ui.el("legend", {}, ui.t("Picture Faults")), faultRows(CAT.crt_faults, draft.crt));
+    const snd = ui.el("fieldset", {}, ui.el("legend", {}, ui.t("Sound Faults")), faultRows(CAT.audio_faults, draft.audio));
+    const files = ui.el("fieldset", {}, ui.el("legend", {}, ui.t("Files")),
+      ui.check("Remember ROM and disks on this browser", draft.remember, (on) => { draft.remember = on; }),
+      ui.el("div", { class: "row" }, ui.button("Forget Them Now", () => forget())));
+    inner.append(
+      ui.el("h2", {}, ui.t("Honeycrisp Preferences", "b")),
+      ui.el("div", { class: "cols" }, ui.el("div", {}, memory, monitor, tube), ui.el("div", {}, crt, snd, files, setupsBox(draft, () => done(null)))),
+      ui.el("p", { class: "note" }, ui.t(emu ? "Memory changes take effect at the next power on." : "")),
+      ui.el("div", { class: "buttons" }, ui.button("Cancel", () => done(null)), ui.button("Accept", () => done(draft), "default")),
+    );
+    return { cancelValue: null };
+  });
+  if (!applied) return;
+  if (!applied.remember && S.remember) await forget();
+  if (applied.remember && !S.remember) for (const [slot, f] of Object.entries(files)) if (f) store.putFile(slot, f);
+  setLook(applied);
+}
+
+/** Saved setups: settings by name, as the desktop launcher keeps them. */
+function setupsBox(draft, close) {
+  let list = store.loadSetups(), sel = -1;
+  const box = ui.el("div", { class: "list", role: "listbox" });
+  const draw = () => box.replaceChildren(...list.map((s, i) => {
+    const row = ui.el("div", { class: i === sel ? "sel" : "", role: "option", onclick: () => { sel = i; draw(); }, ondblclick: () => use() }, ui.t(s.name));
+    return row;
+  }));
+  const use = () => {
+    if (sel < 0) return;
+    Object.assign(S, structuredClone(list[sel].settings));
+    try { applyLook(); } catch { /* bad names in an old setup */ }
+    save();
+    close();
+  };
+  const nameField = ui.el("input", { type: "text", maxlength: 40, spellcheck: "false", placeholder: "name", "aria-label": "Setup name" });
+  draw();
+  return ui.el("fieldset", {}, ui.el("legend", {}, ui.t("Saved Setups")), box, nameField,
+    ui.el("div", { class: "row" },
+      ui.button("Use", use),
+      ui.button("Save As", () => {
+        const name = nameField.value.trim();
+        if (!name) return nameField.focus();
+        list = list.filter((s) => s.name !== name).concat([{ name, settings: structuredClone(draft) }]);
+        sel = list.length - 1;
+        store.saveSetups(list);
+        draw();
+      }),
+      ui.button("Delete", () => { if (sel >= 0) { list.splice(sel, 1); sel = -1; store.saveSetups(list); draw(); } })));
+}
+
+async function forget() {
+  await store.forgetFiles();
+  note("Remembered files forgotten.");
+}
+
+// ---------- Item windows (double-click an icon) -------------------------
+
+function itemWindow(slot) {
+  const win = $("win-item"), body = $("item-body");
+  const f = files[slot];
+  const rows = [];
+  const act = (label, fn, cls) => ui.button(label, async () => { await fn(); itemWindow(slot); }, cls);
+  if (slot === "rom") {
+    ui.setText($("item-title"), "ROM");
+    rows.push(ui.el("p", {}, ui.t(f ? `${f.name}, ${f.bytes.length / 1024}K` : "Palimpsest, built in")));
+    if (!f) {
+      rows.push(ui.el("p", {}, ui.t("For Apple's ROM 01 or 03 you need your own dump;")),
+        ui.el("p", {}, ui.t("it stays in this browser. Where to find one:")),
+        ui.el("p", {}, ui.el("a", { href: "#", class: "linkish", onclick: (e) => { e.preventDefault(); show("links"); } }, ui.t("Where to Get ROMs and Software"))));
+    }
+    rows.push(ui.el("div", { class: "buttons" }, f ? act("Use Palimpsest", () => trash("rom")) : null, act("Choose ROM...", async () => load("rom", await pick(".bin,.rom,*")), "default")));
+  } else if (slot === "board") {
+    ui.setText($("item-title"), "Board");
+    rows.push(ui.el("p", {}, ui.t(f ? (f.title || f.name) : "A stock board: nothing wrong with it.")));
+    rows.push(ui.el("p", {}, ui.t("A board profile (JSON) is a digital twin:")), ui.el("p", {}, ui.t("a real machine's faults. Its faults stay hidden.")));
+    rows.push(ui.el("div", { class: "buttons" }, f ? act("Remove", () => trash("board")) : null, act("Choose Profile...", async () => load("board", await pick(".json")), "default")));
+  } else if (slot === "monitor") {
+    ui.setText($("item-title"), "Monitor");
+    rows.push(...CAT.monitors.map((m) => ui.radio("mon-win", monitorLabel(m), S.monitor === m[0], () => setLook({ monitor: m[0] }))));
+    rows.push(ui.el("div", { class: "buttons" }, ui.button("More...", () => preferences(), "default")));
+  } else {
+    const d = slot === "disk0" ? 0 : 1;
+    ui.setText($("item-title"), `Disk ${d + 1}`);
+    rows.push(ui.el("p", {}, ui.t(f ? `${f.name}, ${Math.round(f.bytes.length / 1024)}K` : "Empty: drop a disk image here,")));
+    if (!f) rows.push(ui.el("p", {}, ui.t("or choose one (.po, .2mg, .dsk, .do).")));
+    rows.push(ui.el("div", { class: "buttons" },
+      f ? act("Eject", () => eject(d)) : null, f ? act("Save a Copy", () => saveDisk(d)) : null,
+      act(f ? "Other Disk..." : "Choose Disk...", async () => load(slot, await pick(".po,.2mg,.2img,.dsk,.do,.hdv,*")), "default")));
+  }
+  body.replaceChildren(...rows);
+  ui.openWindow(win, { x: innerWidth, y: 60 });
+  // Beside the icons, and on screen however wide its contents made it.
+  win.style.left = `${Math.max(8, Math.min(win.offsetLeft, innerWidth - win.offsetWidth - 150))}px`;
+}
+
+// ---------- Actions -----------------------------------------------------
+
+function show(name) { ui.openWindow($(`win-${name}`), { x: 80 + Math.random() * 60, y: 50 + Math.random() * 40 }); }
+
+async function action(act) {
+  switch (act) {
+    case "about": case "links": case "keys": return show(act);
+    case "open-disk-0": return load("disk0", await pick(".po,.2mg,.2img,.dsk,.do,*"));
+    case "open-disk-1": return load("disk1", await pick(".po,.2mg,.2img,.dsk,.do,*"));
+    case "open-rom": return load("rom", await pick(".bin,.rom,*"));
+    case "open-board": return load("board", await pick(".json"));
+    case "save-disk-0": return saveDisk(0);
+    case "save-disk-1": return saveDisk(1);
+    case "eject-0": return eject(0);
+    case "eject-1": return eject(1);
+    case "forget": return forget();
+    case "power": return emu ? powerOff() : powerOn();
+    case "reset": return emu?.reset();
+    case "self-test": return emu?.self_test();
+    case "joystick": S.joystick = !S.joystick; save(); return note(S.joystick ? "Joystick: arrows, Open-Apple, Option" : "Joystick off");
+    case "capture": if (!emu) return; return document.pointerLockElement ? document.exitPointerLock() : canvas.requestPointerLock();
+    case "fullscreen": if (!emu) return; return document.fullscreenElement ? document.exitFullscreen() : $("screen").requestFullscreen().then(() => canvas.focus());
+    case "cycle-monitor": return setLook({ monitor: cycle(CAT.monitors, S.monitor) });
+    case "cycle-age": return setLook({ age: cycle(CAT.ages, S.age) });
+    case "prefs": return preferences();
+    default:
+      if (act?.startsWith("monitor:")) return setLook({ monitor: act.slice(8) });
+  }
+}
+
+function beforeMenu(m) {
+  if (m.dataset.menu === "monitor") {
+    const ul = $("monitor-menu");
+    ul.replaceChildren(
+      ...CAT.monitors.map((x) => ui.el("li", { "data-act": `monitor:${x[0]}` }, ui.t(`${S.monitor === x[0] ? "* " : "  "}${monitorLabel(x)}`))),
+      ui.el("li", { class: "sep" }),
+      ui.el("li", { "data-act": "cycle-age" }, ui.t(`Tube: ${CAT.ages.find(([n]) => n === S.age)[1]}`), ui.t("F9", "key")),
+      ui.el("li", { "data-act": "prefs" }, ui.t("Faults...")),
+    );
+  }
+  for (const li of m.querySelectorAll("li[data-need]")) {
+    const need = li.dataset.need;
+    li.classList.toggle("disabled", need === "running" ? !emu : !files[need]);
+  }
+  const j = m.querySelector('li[data-act="joystick"] .t');
+  if (j) ui.setText(j, `${S.joystick ? "* " : ""}Joystick Mode`);
+}
+
+// ---------- The desktop -------------------------------------------------
+
+ui.initMenus(action, beforeMenu);
+ui.initWindows((win) => {
+  if (win.id === "win-machine") { if (emu) powerOff(); } else win.classList.add("hidden");
+});
+for (const b of document.querySelectorAll("#win-machine [data-act]")) b.addEventListener("click", () => action(b.dataset.act));
+$("power-on").addEventListener("click", powerOn);
+
+for (const icon of document.querySelectorAll(".icon")) {
+  const slot = icon.dataset.slot;
+  icon.addEventListener("click", () => {
+    document.querySelectorAll(".icon.selected").forEach((i) => i.classList.remove("selected"));
+    icon.classList.add("selected");
+  });
+  if (slot !== "trash") icon.addEventListener("dblclick", () => itemWindow(slot));
+  icon.addEventListener("keydown", (e) => { if (e.key === "Enter" && slot !== "trash") itemWindow(slot); });
+  icon.addEventListener("dragstart", (e) => e.dataTransfer.setData("application/x-honeycrisp-slot", slot));
+  icon.addEventListener("dragover", (e) => {
+    const types = e.dataTransfer.types;
+    const ok = types.includes("Files") ? slot !== "trash" && slot !== "monitor" : slot === "trash" && types.includes("application/x-honeycrisp-slot");
+    if (!ok) return;
+    e.preventDefault();
+    e.stopPropagation();
+    icon.classList.add("over");
+  });
+  icon.addEventListener("dragleave", () => icon.classList.remove("over"));
+  icon.addEventListener("drop", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    icon.classList.remove("over");
+    const from = e.dataTransfer.getData("application/x-honeycrisp-slot");
+    if (slot === "trash" && from) return trash(from);
+    const f = e.dataTransfer.files[0];
+    if (f) load(slot, f);
+  });
+}
+
+// Files dropped anywhere else go where they look like they belong.
+const desk = $("desktop");
+desk.addEventListener("dragover", (e) => { if (e.dataTransfer.types.includes("Files")) { e.preventDefault(); desk.classList.add("drop"); } });
+desk.addEventListener("dragleave", (e) => { if (e.target === desk) desk.classList.remove("drop"); });
+desk.addEventListener("drop", (e) => {
+  e.preventDefault();
+  desk.classList.remove("drop");
+  for (const f of e.dataTransfer.files) load(guess(f), f);
+});
+desk.addEventListener("pointerdown", (e) => {
+  if (e.target === desk) document.querySelectorAll(".icon.selected").forEach((i) => i.classList.remove("selected"));
+});
+
+refresh();
+fit();
+ui.openWindow($("win-machine"), { x: 16, y: 16 });
+// Remembered files arrive when IndexedDB answers (it may not, in private modes).
+if (S.remember) store.loadFiles().then((f) => { if (!emu) { Object.assign(files, f); refresh(); } });

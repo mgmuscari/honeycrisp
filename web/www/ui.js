@@ -1,0 +1,192 @@
+// The desktop's furniture: pixel type, windows, menus and dialogs.
+
+let glyphs = null;
+
+/** The emulator's 5x7 font: 96 glyphs ($20-$7F), 7 rows, bit 4 leftmost. */
+export function setFont(bytes) { glyphs = bytes; }
+
+const plain = (s) => s.replace(/[‘’]/g, "'").replace(/[“”]/g, '"')
+  .replace(/…/g, "...").replace(/[–—·]/g, "-").replace(/[^\x20-\x7E]/g, "?");
+
+// The 5x7 cell has no room below the line, so g j p q y sit high; set in
+// running text they drop one row, as descenders.
+const DESCENDERS = "gjpqy";
+
+/** A canvas showing `text` in the pixel font, one font pixel per --u. */
+export function pixels(text, bold = false) {
+  const s = plain(text), adv = bold ? 7 : 6;
+  const w = Math.max(1, s.length * adv - 1), h = 9;
+  const c = document.createElement("canvas");
+  c.className = "px";
+  c.width = w; c.height = h;
+  c.setAttribute("aria-hidden", "true");
+  const ctx = c.getContext("2d"), img = ctx.createImageData(w, h);
+  for (let i = 0; i < s.length; i++) {
+    const g = (s.charCodeAt(i) - 0x20) * 7, drop = DESCENDERS.includes(s[i]) ? 1 : 0;
+    for (let r = 0; r < 7; r++) {
+      let bits = glyphs[g + r];
+      if (bold) bits = bits << 1 | bits;
+      for (let x = 0; x < adv - 1; x++) {
+        if (!(bits >> (adv - 2 - x) & 1)) continue;
+        img.data[(((r + drop) * w) + i * adv + x) * 4 + 3] = 255;
+      }
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  c.style.width = `calc(${w} * var(--u))`;
+  c.style.height = `calc(${h} * var(--u))`;
+  return c;
+}
+
+/** Set an element's text, drawn in the pixel font (`.b` = bold). */
+export function setText(el, text) {
+  el.dataset.text = text;
+  el.setAttribute("aria-label", text);
+  el.replaceChildren(pixels(text, el.classList.contains("b")));
+}
+
+/** Draw every `.t` under `root` that isn't drawn yet. */
+export function drawText(root = document) {
+  for (const el of root.querySelectorAll(".t")) {
+    if (el.dataset.text === undefined) setText(el, el.textContent.trim());
+  }
+}
+
+/** A `.t` span. */
+export function t(text, cls = "") {
+  const s = document.createElement("span");
+  s.className = `t ${cls}`.trim();
+  setText(s, text);
+  return s;
+}
+
+/** An element with children. */
+export function el(tag, attrs = {}, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === "class") e.className = v;
+    else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else if (v !== false && v != null) e.setAttribute(k, v === true ? "" : v);
+  }
+  e.append(...kids.flat().filter((k) => k != null));
+  return e;
+}
+
+export function button(text, onclick, cls = "") {
+  return el("button", { class: `btn ${cls}`.trim(), onclick }, t(text, cls.includes("default") ? "b" : ""));
+}
+
+// Windows: dragged by the title bar, brought to the front on a click.
+let z = 10;
+export function front(win) {
+  for (const w of document.querySelectorAll(".window.front")) w.classList.remove("front");
+  win.classList.add("front");
+  win.style.zIndex = ++z;
+}
+
+export function openWindow(win, at) {
+  win.classList.remove("hidden");
+  if (at && !win.dataset.placed) {
+    win.style.left = `${at.x}px`;
+    win.style.top = `${at.y}px`;
+    win.dataset.placed = "1";
+  }
+  front(win);
+}
+
+export function initWindows(onClose) {
+  for (const win of document.querySelectorAll(".window")) {
+    win.addEventListener("pointerdown", () => front(win));
+    const bar = win.querySelector(".titlebar");
+    bar.addEventListener("pointerdown", (e) => {
+      if (e.target.closest("button")) return;
+      const r = win.getBoundingClientRect(), dx = e.clientX - r.left, dy = e.clientY - r.top;
+      const top = document.getElementById("desktop").getBoundingClientRect().top;
+      const move = (m) => {
+        win.style.left = `${Math.max(0, Math.min(innerWidth - 40, m.clientX - dx))}px`;
+        win.style.top = `${Math.max(0, m.clientY - dy - top)}px`;
+      };
+      const up = () => { removeEventListener("pointermove", move); removeEventListener("pointerup", up); };
+      addEventListener("pointermove", move);
+      addEventListener("pointerup", up);
+    });
+    win.querySelector(".close")?.addEventListener("click", () => onClose(win));
+  }
+}
+
+// Menus: click a title to open, slide across to switch, click an item.
+export function initMenus(onAction, beforeOpen) {
+  const bar = document.getElementById("menubar");
+  const close = () => bar.querySelectorAll(".menu.open").forEach((m) => m.classList.remove("open"));
+  for (const m of bar.querySelectorAll(".menu")) {
+    const title = m.querySelector(".title");
+    title.addEventListener("pointerdown", (e) => {
+      e.preventDefault();
+      const was = m.classList.contains("open");
+      close();
+      if (!was) { beforeOpen(m); m.classList.add("open"); }
+    });
+    title.addEventListener("pointerenter", () => {
+      if (bar.querySelector(".menu.open") && !m.classList.contains("open")) { close(); beforeOpen(m); m.classList.add("open"); }
+    });
+    m.querySelector("ul").addEventListener("click", (e) => {
+      const li = e.target.closest("li");
+      if (!li || li.classList.contains("sep") || li.classList.contains("disabled")) return;
+      close();
+      onAction(li.dataset.act, li);
+    });
+  }
+  document.addEventListener("pointerdown", (e) => { if (!e.target.closest("#menubar")) close(); });
+}
+
+// Dialogs: one at a time, modal. `show` takes the inner content and
+// resolves with whatever a button passes to `done`.
+export function dialog(build) {
+  const modal = document.getElementById("modal"), box = document.getElementById("dialog");
+  return new Promise((resolve) => {
+    const done = (v) => {
+      modal.classList.add("hidden");
+      box.replaceChildren();
+      removeEventListener("keydown", keys, true);
+      resolve(v);
+    };
+    const inner = el("div", { class: "inner" });
+    const { defaultValue, cancelValue } = build(inner, done) ?? {};
+    const keys = (e) => {
+      if (e.key === "Escape" && cancelValue !== undefined) { e.preventDefault(); done(cancelValue); }
+      if (e.key === "Enter" && defaultValue !== undefined && e.target.tagName !== "BUTTON") { e.preventDefault(); done(typeof defaultValue === "function" ? defaultValue() : defaultValue); }
+    };
+    addEventListener("keydown", keys, true);
+    box.replaceChildren(inner);
+    modal.classList.remove("hidden");
+    (box.querySelector("input:not([type=checkbox]):not([type=radio])") ?? box.querySelector(".btn.default"))?.focus();
+  });
+}
+
+/** An alert: a message and OK. */
+export function alertBox(title, ...lines) {
+  return dialog((inner, done) => {
+    inner.append(el("h2", {}, t(title, "b")), ...lines.map((l) => el("p", {}, t(l))),
+      el("div", { class: "buttons" }, button("OK", () => done(true), "default")));
+    return { defaultValue: true, cancelValue: true };
+  });
+}
+
+/** A question with buttons [label, value]; the last is the default. */
+export function ask(title, lines, choices) {
+  return dialog((inner, done) => {
+    const bs = choices.map(([label, v], i) => button(label, () => done(v), i === choices.length - 1 ? "default" : ""));
+    inner.append(el("h2", {}, t(title, "b")), ...lines.map((l) => el("p", {}, t(l))), el("div", { class: "buttons" }, bs));
+    return { defaultValue: choices.at(-1)[1], cancelValue: choices[0][1] };
+  });
+}
+
+export function check(label, checked, onchange) {
+  const input = el("input", { type: "checkbox", checked: checked || false, onchange: () => onchange(input.checked) });
+  return el("label", { class: "check" }, input, el("span", { class: "box" }), t(label));
+}
+
+export function radio(group, label, checked, onchange) {
+  const input = el("input", { type: "radio", name: group, checked: checked || false, onchange: () => input.checked && onchange() });
+  return el("label", { class: "radio" }, input, el("span", { class: "box" }), t(label));
+}

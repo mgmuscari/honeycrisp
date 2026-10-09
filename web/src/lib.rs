@@ -3,7 +3,7 @@
 pub mod keys;
 
 use honeycrisp::crt::{Age, Crt, Monitor};
-use honeycrisp::frontend::{to_buffer, SelfTest};
+use honeycrisp::frontend::{to_buffer, Pacer, SelfTest};
 use honeycrisp::machine::Machine;
 use honeycrisp::video::{FB_H, FB_W};
 use wasm_bindgen::prelude::*;
@@ -13,6 +13,34 @@ use wasm_bindgen::prelude::*;
 #[wasm_bindgen(js_name = keyEvent)]
 pub fn key_event(key: &str, code: &str, ctrl: bool) -> i32 {
     keys::key_event(key, code, ctrl).map_or(-1, |(c, keypad)| c as i32 | (keypad as i32) << 8)
+}
+
+/// The emulator's own 5x7 glyphs (`font.txt`) for $20-$7F, 7 rows each,
+/// bit 4 = leftmost column: the page draws its type with them.
+#[wasm_bindgen]
+pub fn font() -> Vec<u8> {
+    let f = honeycrisp::video::Font::load();
+    (0x20..0x80u8).flat_map(|c| (0..7).map(move |r| (c, r))).map(|(c, r)| f.row(c, r) >> 1 & 0x1F).collect()
+}
+
+/// What the page offers, by the core's own names (as the CLI takes them)
+/// and labels, as JSON: monitors, ages, crt_faults, audio_faults (each a
+/// list of [name, label]), and the audio rate and prefill in samples.
+#[wasm_bindgen]
+pub fn catalog() -> String {
+    let list = |items: Vec<(&str, &str)>| {
+        let v: Vec<String> = items.iter().map(|(n, l)| format!("[\"{n}\",\"{l}\"]")).collect();
+        format!("[{}]", v.join(","))
+    };
+    format!(
+        "{{\"monitors\":{},\"ages\":{},\"crt_faults\":{},\"audio_faults\":{},\"rate\":{},\"prefill\":{}}}",
+        list(Monitor::ALL.iter().map(|m| (m.name(), m.label())).collect()),
+        list(Age::ALL.iter().map(|a| (a.name(), a.label())).collect()),
+        list(honeycrisp::crt::Fault::ALL.iter().map(|f| (f.name(), f.label())).collect()),
+        list(honeycrisp::amp::AudioFault::ALL.iter().map(|f| (f.name(), f.label())).collect()),
+        honeycrisp::sound::OUT_RATE,
+        honeycrisp::frontend::PREFILL,
+    )
 }
 
 /// One machine and its monitor. Errors reach JS as thrown strings.
@@ -31,6 +59,7 @@ pub struct Emulator {
     files: [Option<Vec<u8>>; 2],
     /// Relative mouse movement not yet sent (half a line down per point).
     frac: (f64, f64),
+    pacer: Pacer,
 }
 
 #[wasm_bindgen]
@@ -50,7 +79,7 @@ impl Emulator {
         m.sys.rtc.set_unix_time(unix_secs as i64);
         Ok(Emulator {
             m, crt: Crt::new(Monitor::default()), screen: vec![0; FB_W * FB_H * 2], rgba: vec![255; FB_W * FB_H * 2 * 4],
-            self_test: SelfTest::new(false), mods: 0, files: [None, None], frac: (0.0, 0.0),
+            self_test: SelfTest::new(false), mods: 0, files: [None, None], frac: (0.0, 0.0), pacer: Pacer::default(),
         })
     }
 
@@ -132,6 +161,12 @@ impl Emulator {
     pub fn set_paddles(&mut self, x: u8, y: u8) {
         self.m.sys.paddles[0] = x;
         self.m.sys.paddles[1] = y;
+    }
+
+    /// Frames to run this display tick: by the audio queue (`queued`
+    /// samples), or by the wall clock when there is no audio (`queued` < 0).
+    pub fn pace(&mut self, queued: i32, elapsed_ms: f64) -> u32 {
+        if queued >= 0 { Pacer::by_audio(queued as usize) } else { self.pacer.by_clock(elapsed_ms) }
     }
 
     pub fn run(&mut self, frames: u32) {
@@ -223,6 +258,38 @@ mod tests {
         assert_eq!(key_event("a", "KeyA", false), 0x61);
         assert_eq!(key_event("8", "Numpad8", false), 0x138);
         assert_eq!(key_event("Shift", "ShiftLeft", false), -1);
+    }
+
+    #[test]
+    fn pace_uses_the_shared_pacer() {
+        use honeycrisp::frontend::{Pacer, PREFILL};
+        let mut e = palimpsest();
+        assert_eq!(e.pace(0, 16.7), Pacer::by_audio(0), "with audio the queue decides");
+        assert_eq!(e.pace(PREFILL as i32, 16.7), 1);
+        assert_eq!(e.pace(-1, 10_000.0), honeycrisp::frontend::MAX_FRAMES, "without, the clock (capped)");
+        assert_eq!(e.pace(-1, 1000.0 / 120.0) + e.pace(-1, 1000.0 / 120.0), 1);
+    }
+
+    #[test]
+    fn the_font_is_the_emulators_own() {
+        let f = font();
+        assert_eq!(f.len(), 96 * 7);
+        let a = &f[(b'A' - 0x20) as usize * 7..][..7];
+        assert_eq!(a, &[0b00100, 0b01010, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001], "font.txt's A");
+        assert!(f[..7].iter().all(|&r| r == 0), "space is blank");
+        assert!(f.iter().all(|&r| r < 32), "5 columns");
+    }
+
+    #[test]
+    fn the_catalog_lists_the_cores_names() {
+        let c: serde_json::Value = serde_json::from_str(&catalog()).unwrap();
+        assert_eq!(c["monitors"].as_array().unwrap().len(), Monitor::ALL.len());
+        assert_eq!(c["monitors"][0][0], "clean");
+        assert_eq!(c["ages"][3][0], "failing");
+        assert_eq!(c["crt_faults"][3][0], "pin");
+        assert_eq!(c["audio_faults"][5][0], "distort");
+        assert_eq!(c["prefill"], honeycrisp::frontend::PREFILL);
+        assert_eq!(c["rate"], honeycrisp::sound::OUT_RATE);
     }
 
     #[test]

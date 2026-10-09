@@ -1541,6 +1541,7 @@ name = "honeycrisp-web"
 version = "0.1.0"
 dependencies = [
  "honeycrisp",
+ "serde_json",
  "wasm-bindgen",
 ]
 
