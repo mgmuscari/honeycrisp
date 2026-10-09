@@ -11,8 +11,8 @@ use wasm_bindgen::prelude::*;
 /// `keys::key_event` for JS: the byte, plus $100 if it came from the
 /// keypad; -1 for a key the IIgs doesn't have.
 #[wasm_bindgen(js_name = keyEvent)]
-pub fn key_event(key: &str, code: &str, ctrl: bool) -> i32 {
-    keys::key_event(key, code, ctrl).map_or(-1, |(c, keypad)| c as i32 | (keypad as i32) << 8)
+pub fn key_event(key: &str, code: &str, mods: u8) -> i32 {
+    keys::key_event(key, code, mods).map_or(-1, |(c, keypad)| c as i32 | (keypad as i32) << 8)
 }
 
 /// The emulator's own 5x7 glyphs (`font.txt`) for $20-$7F, 7 rows each,
@@ -248,9 +248,9 @@ mod tests {
 
     #[test]
     fn key_event_packs_the_keypad_flag() {
-        assert_eq!(key_event("a", "KeyA", false), 0x61);
-        assert_eq!(key_event("8", "Numpad8", false), 0x138);
-        assert_eq!(key_event("Shift", "ShiftLeft", false), -1);
+        assert_eq!(key_event("a", "KeyA", 0), 0x61);
+        assert_eq!(key_event("8", "Numpad8", 0), 0x138);
+        assert_eq!(key_event("Shift", "ShiftLeft", 0), -1);
     }
 
     #[test]

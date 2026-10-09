@@ -301,7 +301,7 @@ canvas.addEventListener("keydown", (e) => {
   const act = FKEYS[e.key];
   if (act) { e.preventDefault(); if (!e.repeat) action(act); return; }
   setMods(e);
-  const k = keyEvent(e.key, e.code, e.ctrlKey);
+  const k = keyEvent(e.key, e.code, mods);
   if (k >= 0) {
     held.set(e.code, true);
     if (k & 0x100) setMods(e); // the keypad flag, now that it is held
