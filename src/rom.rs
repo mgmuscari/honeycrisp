@@ -522,7 +522,10 @@ mod tests {
     /// ("Entry A16 I16"); the assembler sizes immediates by its own
     /// .a8/.a16/.i8/.i16 state, carried line to line. They must agree at
     /// the routine's label, or its immediates are the wrong length (the
-    /// design's named hazard; rp_scan had it).
+    /// design's named hazard; rp_scan had it). The assembler takes widths
+    /// only from those directives (never from rep/sep), so following them
+    /// and the M8/M16/MX16 macros reproduces it exactly; a new width macro
+    /// must be added to the match below, or it goes unseen.
     #[test]
     fn threadsnake_routines_are_assembled_at_their_declared_widths() {
         let width = |c: &str, reg: char| -> Option<bool> {
