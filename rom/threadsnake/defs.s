@@ -42,6 +42,8 @@ cp_fixups  = $03B000        ; name references in functions: code offset, name
 CP_FIXUPS_END = $C000
 cp_locals  = $03C000        ; names of locals, 2 bytes each
 CP_LOCALS_END = $C800
+cap_buf    = $03D000        ; captured output, to $03FFFF
+CAP_END    = $3000
 ; bank $04: bytecode being compiled, and its constants
 cp_code    = $040000        ; bytecode, to $04BFFF
 CP_CODE_END = $C000
@@ -52,6 +54,7 @@ HEAP_BANK_END = $FFFC       ; objects end at or below this in every bank
 ; ---- direct page ($0800-$08F7; the bridge owns $08F8-$08FF) ----
 ts_flags   = $00            ; TSF_* bits
 TSF_SERIAL = $01            ; copy output to SCC channel B
+TSF_CAPTURE = $02           ; output goes to cap_buf instead (str(), repr())
 ; the VM's registers (24-bit pointers in 4 bytes, top byte 0)
 vm_ip      = $04            ; next bytecode
 vm_sp      = $08            ; next free cell of the value stack
@@ -146,6 +149,8 @@ cp_cn      = $E0            ; ts_copy's count
 lx_st      = $E2            ; lx_strscan: nonzero = store the characters
 lx_n       = $E4            ; lx_strscan: characters so far
 lx_e       = $E6            ; lx_strscan: the escaped character
+cap_n      = $E8            ; characters in cap_buf
+err_n      = $EA            ; a number for the message
 
 ; ---- values: 32-bit cells ----
 ; ...1  small int (value << 1 | 1)   ...10 name (index << 2 | 2)

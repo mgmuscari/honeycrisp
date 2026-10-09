@@ -397,27 +397,33 @@ vm_swap4:
         rts
 
 op_binary:
-        lda vm_sp               ; t0 = a, t1 = b, popped
-        sec
+        lda vm_sp               ; t0 = a, t1 = b (they stay on the stack
+        sec                     ; until the result replaces them)
         sbc #8
-        sta vm_sp
-        lda [vm_sp]
+        sta p2
+        lda vm_sp+2
+        sta p2+2
+        lda [p2]
         sta t0
         ldy #2
-        lda [vm_sp],y
+        lda [p2],y
         sta t0+2
         iny
         iny
-        lda [vm_sp],y
+        lda [p2],y
         sta t1
         iny
         iny
-        lda [vm_sp],y
+        lda [p2],y
         sta t1+2
         ldy #1
         lda [vm_ip],y
         and #$00FF
         jsr ts_binary
+        lda vm_sp
+        sec
+        sbc #8
+        sta vm_sp
         jmp vm_push_r0_2
 
 op_neg:

@@ -63,16 +63,19 @@ s_prompt: .byte ">>> ",0
 
 ; Print an exception line and go back to the prompt. X = the message
 ; (bank $FE): text with \1 = the name err_name, \2 / \3 = the types of
-; err_a / err_b, \4 = the operator err_op.
+; err_a / err_b, \4 = the operator err_op, \5 = the number err_n.
 ; Entry A16 I16 (I16 needed: X is the message). Never returns.
 ts_raise:
         MX16
         lda #ts_stack
         tcs
+        lda ts_flags
+        and #$FFFF-TSF_CAPTURE
+        sta ts_flags
 @l:     lda a:0,x
         and #$00FF
         beq @end
-        cmp #5
+        cmp #6
         bcs @char
         phx
         asl a
@@ -87,6 +90,13 @@ ts_raise:
         jsr ts_putc
         jmp ts_repl
 @subs:  .word @name & $FFFF, @typea & $FFFF, @typeb & $FFFF, @op & $FFFF
+        .word @num & $FFFF
+@num:   lda err_n
+        sec
+        rol a
+        sta t0
+        stz t0+2
+        jmp int_print
 @name:  lda err_name
         jmp ts_putname
 @typea: lda err_a
@@ -148,6 +158,12 @@ e_neg:  .byte "TypeError: bad operand type for unary -: '",2,"'",0
 e_pos:  .byte "TypeError: bad operand type for unary +: '",2,"'",0
 e_zdiv: .byte "ZeroDivisionError: integer division or modulo by zero",0
 e_zmod: .byte "ZeroDivisionError: integer modulo by zero",0
+e_concat: .byte "TypeError: can only concatenate str (not ",34,3,34,") to str",0
+e_mulseq: .byte "TypeError: can't multiply sequence by non-int of type '",3,"'",0
+e_nolen: .byte "TypeError: object of type '",2,"' has no len()",0
+e_lenargs: .byte "TypeError: len() takes exactly one argument (",5," given)",0
+e_strargs: .byte "TypeError: str() takes at most 1 argument (",5," given)",0
+e_runargs: .byte "TypeError: run() takes 0 positional arguments but ",5," were given",0
 e_todo: .byte "NotImplementedError",0
 
 ; ---- output ------------------------------------------------------------
@@ -165,11 +181,15 @@ ts_puts:
 
 ; Print the ASCII character in A's low byte: to the screen through COUT
 ; (newline = Return), and to SCC channel B, unchanged, when TSF_SERIAL is
-; set in ts_flags.
+; set in ts_flags. With TSF_CAPTURE set, append it to cap_buf instead.
 ; Entry A16 I16; exit A16 I16. All registers preserved.
 ts_putc:
         phx                     ; the bridge returns COUT's 8-bit X
         pha
+        lda ts_flags
+        and #TSF_CAPTURE
+        bne @cap
+        lda 1,s
         and #$00FF
         cmp #$000A
         bne @vis
@@ -189,3 +209,14 @@ ts_putc:
 @x:     pla
         plx
         rts
+@cap:   ldx cap_n               ; captured
+        cpx #CAP_END
+        bcs @full
+        lda 1,s
+        M8
+        sta f:cap_buf,x
+        M16
+        inc cap_n
+        bra @x
+@full:  ldx #e_memory & $FFFF
+        jmp ts_raise

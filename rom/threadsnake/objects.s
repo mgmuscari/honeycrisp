@@ -484,6 +484,42 @@ ts_binary:
         tax
         jmp (int_ops,x)
 @notints:
+        jsr str_t0
+        bcc @t0notstr
+        jsr str_t1
+        bcc @strother
+        lda err_op              ; str and str
+        asl a
+        tax
+        jmp (str_ops,x)
+@strother:                      ; str and something else
+        lda err_op
+        cmp #B_ADD
+        bne @smul
+        ldx #e_concat & $FFFF
+        jmp ts_raise
+@smul:  cmp #B_MUL
+        bne @generic
+        lda t1
+        lsr a
+        bcc @nonint
+        jmp str_repeat          ; str * int
+@t0notstr:
+        jsr str_t1
+        bcc @generic
+        lda err_op              ; something else and str
+        cmp #B_MUL
+        bne @generic
+        lda t0
+        lsr a
+        bcc @nonint0
+        jsr ts_swap01           ; int * str
+        jmp str_repeat
+@nonint0:
+        jsr ts_swap_err         ; the message names the non-int
+@nonint:
+        jmp bin_mulseq
+@generic:
         lda err_op
         cmp #B_EQ
         beq @eq
@@ -491,8 +527,7 @@ ts_binary:
         beq @ne
         cmp #B_LT
         bcs @cmperr
-        ldx #e_binop & $FFFF
-        jmp ts_raise
+        jmp bin_err
 @cmperr:
         ldx #e_compare & $FFFF
         jmp ts_raise
@@ -500,6 +535,20 @@ ts_binary:
         jmp ret_bool
 @ne:    jsr ts_equal
         jmp ret_notbool
+
+; TypeError: unsupported operand type(s).
+bin_err:
+        ldx #e_binop & $FFFF
+        jmp ts_raise
+; TypeError: can't multiply sequence by non-int (err_b's type).
+bin_mulseq:
+        ldx #e_mulseq & $FFFF
+        jmp ts_raise
+
+str_ops: .word str_concat & $FFFF, bin_err & $FFFF, bin_mulseq & $FFFF
+        .word bin_err & $FFFF, bin_err & $FFFF, str_eq & $FFFF
+        .word str_ne & $FFFF, str_lt & $FFFF, str_le & $FFFF
+        .word str_gt & $FFFF, str_ge & $FFFF
 
 int_ops: .word int_add & $FFFF, int_sub & $FFFF, int_mul & $FFFF
         .word int_floordiv & $FFFF, int_mod & $FFFF, int_eq & $FFFF
@@ -536,7 +585,7 @@ ts_bool2int:
 @x:     rts
 
 ; Carry set when t0 == t1 (values, after ts_bool2int).
-; Entry A16 I16; exit A16 I16. A clobbered.
+; Entry A16 I16; exit A16 I16. A, X, Y, p1, p2 clobbered.
 ts_equal:
         lda t0
         cmp t1
@@ -694,6 +743,12 @@ int_cmp:
 @eq:    lda #$0002
         rts
 
+; r0 = True when Z is set (ret_eq) / clear (ret_ne).
+ret_eq: beq ret_true
+        bra ret_false
+ret_ne: bne ret_true
+        bra ret_false
+
 int_eq: jsr int_cmp
         cmp #2
         beq ret_true
@@ -767,6 +822,260 @@ ts_pos:
         ldx #e_pos & $FFFF
         jmp ts_raise
 @x:     rts
+
+; ---- strings -----------------------------------------------------------------
+
+; Carry set when t0 (str_t0) / t1 (str_t1) is a str.
+; Entry A16 I16; exit A16 I16. A clobbered (p2 = the object when it is).
+str_t0: lda t0
+        sta p2
+        lda t0+2
+        bra str_tp2
+str_t1: lda t1
+        sta p2
+        lda t1+2
+str_tp2:
+        beq @no                 ; an int, a name or an immediate
+        sta p2+2
+        lda p2
+        and #$0003
+        bne @no
+        lda [p2]
+        and #$00FF
+        cmp #TY_STR
+        bne @no
+        sec
+        rts
+@no:    clc
+        rts
+
+; Swap t0 and t1, and err_a and err_b.
+; Entry A16 I16; exit A16 I16. A clobbered.
+ts_swap01:
+        lda t0
+        ldx t1
+        sta t1
+        stx t0
+        lda t0+2
+        ldx t1+2
+        sta t1+2
+        stx t0+2
+ts_swap_err:
+        lda err_a
+        ldx err_b
+        sta err_b
+        stx err_a
+        lda err_a+2
+        ldx err_b+2
+        sta err_b+2
+        stx err_a+2
+        rts
+
+; p0 = a new str of A characters (not filled in); A <= STR_MAX.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+STR_MAX = HEAP_BANK_END - 16
+str_new:
+        cmp #STR_MAX+1
+        bcc @ok
+        ldx #e_memory & $FFFF
+        jmp ts_raise
+@ok:    pha
+        clc
+        adc #6+3
+        and #$FFFC
+        ldx #TY_STR
+        jsr ts_alloc
+        pla
+        ldy #4
+        sta [p0],y
+        rts
+
+; Copy the characters of the str at [p1] into [p0], at offset A (in the
+; characters).
+; Entry A16 I16; exit A16 I16. A, X, Y, p1, p2 clobbered.
+str_put:
+        clc
+        adc p0
+        adc #6
+        sta p2
+        lda p0+2
+        sta p2+2
+        ldy #4
+        lda [p1],y
+        tax                     ; X = the count
+        lda p1
+        clc
+        adc #6
+        sta p1
+        ldy #$0000
+        M8
+@l:     cpx #$0000
+        beq @x
+        lda [p1],y
+        sta [p2],y
+        iny
+        dex
+        bra @l
+@x:     M16
+        rts
+
+; r0 = t0 + t1, both str.
+; Entry A16 I16; exit A16 I16.
+str_concat:
+        jsr str_lens
+        lda m0
+        clc
+        adc m1
+        bcs @big
+        jsr str_new
+        lda t0
+        sta p1
+        lda t0+2
+        sta p1+2
+        lda #$0000
+        jsr str_put
+        lda t1
+        sta p1
+        lda t1+2
+        sta p1+2
+        lda m0
+        jsr str_put
+        bra str_r0
+@big:   lda #$FFFF              ; (too long: str_new says so)
+        jsr str_new
+
+; r0 = p0.
+; Entry A16 I16; exit A16 I16. A clobbered.
+str_r0: lda p0
+        sta r0
+        lda p0+2
+        sta r0+2
+        rts
+
+; m0, m1 = the lengths of the strs t0, t1 (high words 0).
+; Entry A16 I16; exit A16 I16. A, Y, p2 clobbered.
+str_lens:
+        ldy #4
+        lda t0
+        sta p2
+        lda t0+2
+        sta p2+2
+        lda [p2],y
+        sta m0
+        lda t1
+        sta p2
+        lda t1+2
+        sta p2+2
+        lda [p2],y
+        sta m1
+        stz m0+2
+        stz m1+2
+        rts
+
+; r0 = t0 * t1, the str t0 repeated (int t1) times.
+; Entry A16 I16; exit A16 I16.
+str_repeat:
+        jsr int_untag1          ; m1 = the count
+        lda m1+2
+        bmi @empty
+        lda t0
+        sta p2
+        lda t0+2
+        sta p2+2
+        ldy #4
+        lda [p2],y
+        sta m0
+        stz m0+2
+        jsr umul32              ; mp = length * count
+        lda mp+2
+        ora mp+4
+        ora mp+6
+        beq @fits
+        lda #$FFFF
+        jsr str_new             ; too long: MemoryError
+@fits:  lda mp
+        jsr str_new
+        stz cp_n                ; where the next copy goes
+@rep:   lda cp_n
+        cmp mp
+        bcs str_r0
+        lda t0
+        sta p1
+        lda t0+2
+        sta p1+2
+        lda cp_n
+        jsr str_put
+        lda cp_n
+        clc
+        adc m0
+        sta cp_n
+        bra @rep
+@empty: lda #$0000
+        jsr str_new
+        bra str_r0
+
+; A = how the str t0 compares with the str t1: 0 greater, 1 less, 2 equal.
+; Entry A16 I16; exit A16 I16. X, Y, p1, p2 clobbered.
+str_cmp:
+        jsr str_lens
+        lda t0
+        clc
+        adc #6
+        sta p1
+        lda t0+2
+        sta p1+2
+        lda t1
+        clc
+        adc #6
+        sta p2
+        lda t1+2
+        sta p2+2
+        ldx m0                  ; X = the shorter length
+        cpx m1
+        bcc @n
+        ldx m1
+@n:     ldy #$0000
+        M8
+@l:     cpx #$0000
+        beq @len
+        lda [p1],y
+        cmp [p2],y
+        bne @diff
+        iny
+        dex
+        bra @l
+@diff:  M16
+        bcc @lt
+@gt:    lda #$0000
+        rts
+@len:   M16                     ; a prefix of the other: the lengths decide
+        lda m0
+        cmp m1
+        beq @eq
+        bcs @gt
+@lt:    lda #$0001
+        rts
+@eq:    lda #$0002
+        rts
+
+str_eq: jsr str_cmp
+        cmp #2
+        jmp ret_eq
+str_ne: jsr str_cmp
+        cmp #2
+        jmp ret_ne
+str_lt: jsr str_cmp
+        cmp #1
+        jmp ret_eq
+str_le: jsr str_cmp
+        cmp #0
+        jmp ret_ne
+str_gt: jsr str_cmp
+        cmp #0
+        jmp ret_eq
+str_ge: jsr str_cmp
+        cmp #1
+        jmp ret_ne
 
 ; ---- values ---------------------------------------------------------------
 
