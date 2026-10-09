@@ -1,0 +1,285 @@
+# Threadsnake Tier 1: libraries from a disk
+
+**Status:** DRAFT · **Weight:** design · **Test command:** `cargo test --release --lib rom && cargo test --release --test threadsnake_oracle && cargo test --release --workspace`
+
+## Situation
+
+Threadsnake slice 1 is merged (`docs/design/palimpsest-python.md`,
+`docs/reviews/palimpsest-python.md`):
+- **Language:** ints, strings, `if`/`while`, functions, a mark-sweep GC and a
+  REPL, in about 5,900 lines of 65816 assembly in `rom/threadsnake/`, using
+  12.9 KB of ROM bank `$FE`.
+- **Oracle:** CPython checks every program in `tests/threadsnake/`, through
+  `tests/threadsnake_oracle.rs` and the `Repl` driver in `src/threadsnake.rs`.
+- **Measured pace:** about 62 minutes of unit time for 8 units, plus a
+  review-fix pass about a third as long.
+
+What a small pure-Python 3 library needs, and slice 1 lacks:
+- **Containers:** lists, tuples, dicts and sets, indexing and slicing,
+  `for`, unpacking.
+- **Functions:** default, keyword and keyword-only arguments, closures
+  (slice 1 rejects them on purpose), and generators.
+- **Classes and exceptions.**
+- **Modules:** `import` and `from x import y`.
+- **Strings:** methods and formatting.
+- **A disk to load from.**
+
+What the code is today, and what it means for this work:
+- **Globals are one flat table** (`nm_globals`, indexed by name, in
+  `rom/threadsnake/defs.s`). There is one namespace per session. Modules need
+  one each.
+- **Name table:** 1,024 names, never freed (`NM_MAX`).
+- **The direct page is full:** `defs.s` asserts `gc_root + 4 <= $F8`.
+- **Frames are heap objects** (`vm.s`, `FR_*`), and Python calls never touch
+  the native stack. A suspended frame is therefore a natural generator.
+- **Operators are native call chains.** `ts_binary` and `ts_print_value` in
+  `objects.s` call each other directly. The slice 1 review found that `__add__`
+  or `__str__` written in Python can't run from inside them without
+  re-entering the VM on the hardware stack.
+- **Disk:** Palimpsest reads 5.25" Disk II sectors (`readsec`,
+  `rom/palimpsest.s:130`) for its slot 6 boot. The emulator models 3.5" drives
+  at the IWM level (`src/drive35.rs`): GCR with 5 speed zones and two sides,
+  reached with `$C031` bit 6. No firmware in the ROM drives them.
+
+## Proposal
+
+Tier 1 ships as six slices, each one merged and verified before the next,
+like slice 1. Each slice is one `/team` run with its own units and its own
+measurement.
+
+### T1. Containers and iteration
+
+- **Object types:** list, tuple, dict, set/frozenset, range, and iterators
+  for each. One open-addressing hash table (`hash.s`) serves dicts and sets.
+  Hashing of int, str and tuple follows CPython's *semantics* (equal values
+  hash equal) but not its numbers. Iteration order follows CPython
+  (insertion order for dicts), which the oracle checks.
+- **Syntax:**
+  - `for … in`, `for … else`
+  - list, tuple, dict and set displays
+  - subscripting, slicing with steps
+  - unpacking in assignment and in `for` (`a, b = …`, `for k, v in d.items()`)
+  - `in`, `not in`, `is`, `is not`, `del`
+  - list, dict and set comprehensions. Each comprehension compiles to a
+    nested function, as in CPython; that's also the first user of closures.
+- **Builtins:** `range`, `len`, `list`, `tuple`, `dict`, `set`, `sorted`,
+  `reversed`, `enumerate`, `zip`, `min`, `max`, `sum`, `any`, `all`, `abs`,
+  `isinstance` (for builtin types), `repr`, `ord`, `chr`, `hash`, `id`.
+- **Methods:** the common list and dict methods, and the string methods
+  libraries use most (`split`, `join`, `strip`, `startswith`, `endswith`,
+  `find`, `replace`, `upper`, `lower`, `isdigit`, `isalpha`).
+- **The GC** marks container contents through the existing worklist
+  (`gc_work`).
+
+### T2. Functions grown
+
+- **Arguments:** defaults, keywords, `*args`, `**kwargs`, keyword-only
+  parameters (`def f(a, *, key=None)`; CPython's `bisect` uses them).
+- **Closures:** cells for captured variables, `nonlocal`, `lambda`. Slice 1's
+  "closures are not supported yet" error and its deviation entry go away.
+- **Generators:** `yield` and `yield from`. A generator object holds a
+  suspended heap frame; `next()` resumes it in the same dispatch loop.
+  Generator expressions come with them.
+- **Decorators:** `@f` applied to `def` (and to `class` in T4).
+
+### T3. Exceptions
+
+- `try`/`except`/`else`/`finally`, `raise`, `raise … from`, `assert`.
+- Every error slice 1 prints becomes a real exception object of CPython's
+  class (`ZeroDivisionError` and the rest), which can be caught.
+- The VM keeps a handler stack in each frame. A raise unwinds frames in the
+  heap, never through the native stack. `ts_raise` (`repl.s`) becomes "find a
+  handler, or print and return to `>>>`".
+- Until T4 the exception classes are built-in objects; T4 makes them real
+  classes that user code can subclass.
+
+### T4. Classes
+
+- **Definitions:** `class` statements, instances with attribute dicts,
+  methods and bound methods.
+- **Inheritance:** single and multiple, with C3 MRO as CPython uses. `super()`
+  with no arguments; `isinstance` and `issubclass`.
+- **Decorators:** `@staticmethod`, `@classmethod`, `@property`.
+- **`with`** (`__enter__`/`__exit__`).
+- **Dunders:** `__init__`, `__repr__`, `__str__`, `__eq__`, the ordering
+  methods, `__hash__`, `__len__`, `__bool__`, `__iter__`/`__next__`,
+  `__getitem__`/`__setitem__`/`__contains__`, `__add__` and the other numeric
+  operators with their reflected forms (`__radd__`, …), `__call__`.
+- **How a dunder runs:** this is the rule the slice 1 review asked for. An
+  opcode handler checks whether an operand is an instance. If it is, it pushes
+  a Python frame for the method and continues the dispatch loop; the result
+  arrives when that frame returns. Native helpers (`ts_binary`,
+  `ts_print_value`, `str()`) never call Python code. Printing and `str()` of
+  an instance go through a bytecode path that calls `__str__`/`__repr__` as a
+  frame. The `cap_buf` capture becomes a stack of capture regions so that
+  nested `str()` works.
+
+### T5. Formatting
+
+- `%` formatting for `%s %r %d %x %o %c %%`, widths, `-` and `0` flags.
+- `str.format` and f-strings, compiled to the same formatting core, with the
+  int and str format specs: width, fill, alignment, sign, `x`/`o`/`b`/`d`.
+- Floats are not in Tier 1 (see Open), so `%f` and `{:.2f}` raise
+  `ValueError` with a deviation entry.
+
+### T6. Modules and the disk
+
+- **Namespaces.** Globals move from `nm_globals` to one dict per module, held
+  by the module object and referenced from every code object. `LOAD_GLOBAL`
+  looks in the module's dict, then in the builtins dict. This is the hottest
+  path in the VM, so its speed is measured before and after (see
+  Verification).
+- **Names.** The name table moves to a bank of its own, with room for 16,384
+  names. This lifts slice 1's 1,024-name ceiling for several libraries.
+- **`import`:** `import x`, `import x as y`, `from x import a, b`,
+  `from x import *` (honouring `__all__`), `__name__` and `"__main__"`, a
+  `sys.modules` cache, `import a.b` packages with `__init__.py`.
+- **Built-in modules:** `sys` (`modules`, `path`, `version`), `iigs` (the
+  machine builtins), and small `math` and `string` modules with their integer
+  and constant parts.
+- **ProDOS, read-only, in ROM:** block reads, the volume directory and
+  subdirectories, and reading a file by path. The 5.25" (140 KB) driver comes
+  first, on Palimpsest's existing `readsec`; 3.5" (800 KB) after that, as its
+  own slice T7 (see Open).
+- **Search order:** `sys.path` starts as `["/"]`, the root of the disk in
+  slot 6 drive 1. The importer looks for `NAME.PY`, then `NAME/__init__.py`.
+  ProDOS names are 15 characters, uppercase letters, digits and `.`, so a
+  module name maps to a file name by upper-casing; a name ProDOS can't hold is
+  an `ImportError` with a deviation entry.
+- **Source on disk:** `.py` source is compiled on the machine at import.
+  No bytecode files go on disks in Tier 1, which keeps the bytecode format out
+  of the public interface (see Consequences).
+- **`open(path).read()`,** read-only text, because libraries read data files
+  and tests need it.
+
+### Host tool
+
+`src/bin/honeycrisp-disk.rs`: builds a ProDOS `.po` image (140 KB or 800 KB)
+from a folder:
+- upper-cased file names
+- subdirectories
+- `.py` files as TXT type `$04`
+
+The oracle uses it to put a test's library folder on a disk image. Maddy can
+use it to make disks for the real machine.
+
+### The oracle grows
+
+- **Tests with libraries:** `tests/threadsnake/libs/<case>/` holds a main
+  program plus library files. CPython runs with that folder on `PYTHONPATH`.
+  The IIgs runs with a disk image of the folder in slot 6.
+- **The milestone test:** CPython 3.13's own `Lib/bisect.py`, copied
+  unmodified, imported from a disk image, gives the same results as CPython on
+  a set of calls. It exercises:
+  - keyword-only arguments
+  - `try: from _bisect import * except ImportError: pass`
+  - `raise ValueError`
+  - `key=` functions
+  - docstrings
+
+  More stdlib and micropython-lib modules are added as they start to work.
+  Each is a regression test from then on.
+
+### Memory and ROM
+
+- **Code:** the T1–T6 language goes on in bank `$FE`. The ProDOS reader and
+  the importer's disk layer go in bank `$FF`'s free space, which the slice 1
+  verifier measured at 8,730 bytes, `$FF:D915-$FB2E`.
+- **If `$FE` passes 56 KB,** the lead decides before the next unit what moves
+  to disk-loaded code.
+- **Direct page:** new interpreter state goes in a second scratch area in bank
+  `$03`, reached with long addressing, never in the full direct page.
+- **Heap growth:** list, dict and set storage grows by reallocation, and stays
+  under 64 KB per object (the 16-bit size field). That limits a list to about
+  16,000 items, a deviation entry.
+
+### Process
+
+- Each slice is its own `/team` run.
+- **The implementer acknowledges the first message from the reviewer or the
+  verifier before starting unit 2.** In slice 1 no message reached it until
+  the end, and every review fix landed afterwards.
+- Unit commits carry `Unit-Time` and `ROM-FE-Bytes` trailers, fix commits
+  included.
+
+## Consequences
+
+- **Everything slice 1 promised still holds:** CPython as the oracle,
+  documented and pinned deviations, keys through `keyin`, Python calls never
+  on the hardware stack, register widths stated and checked by the width lint,
+  and the monitor and Palimpsest entry points unchanged.
+- **No Python code ever runs from inside a native helper.** Dunders,
+  `__str__`, iterator protocols, exceptions, generators and imports all push
+  frames or unwind frames inside the dispatch loop. A native call chain that
+  calls the VM is a defect even if every test passes. The reviewer reads for
+  it.
+- **Errors become catchable without changing what is printed.** Every slice 1
+  error test keeps its exact output when uncaught.
+- **The bytecode format stays private in Tier 1.** Only `.py` source goes on
+  disks. The one-way door, bytecode on disk with its own name table, opens in
+  a later tier, deliberately, with its own design.
+- **Module dicts replace the global table without losing speed silently.**
+  The `while`-to-10,000 loop (355 frames now) and a function-call benchmark
+  are measured before and after T6. A slowdown over 25% goes to the lead
+  before T6 merges.
+- **One-way door: the disk layout and `sys.path` conventions** (upper-cased
+  ProDOS names, `NAME.PY`, `__init__.py`). Disks people make will depend on
+  them. They follow ProDOS's own rules and CPython's package layout, so they
+  shouldn't need to change.
+- **The GC stays complete as types are added.** Every new heap type is marked
+  through the worklist, and the torture mode (a collection at every
+  allocation) runs the whole corpus at the end of each slice.
+- **Palimpsest's slot 6 boot keeps working.** The ProDOS reader shares
+  `readsec`; it doesn't replace it.
+
+## Verification
+
+For every slice:
+1. **Build and lint:** the test command passes, including the width lint and
+   `assembles_with_vectors_in_place`.
+2. **Oracle:** every `tests/threadsnake/*.py` and every
+   `tests/threadsnake/libs/*` case matches CPython byte for byte, apart from
+   documented deviations. This also holds under torture mode.
+3. **Unseen programs:** the verifier writes at least three programs per unit
+   that the implementer hasn't seen, and runs them through the oracle.
+4. **ROM:** each unit's `ROM-FE-Bytes` trailer is checked against a scan.
+
+Per slice, the RED test that starts it, and its acceptance:
+
+| Slice | First RED test | Accepted when |
+|---|---|---|
+| T1 | `for_range.py`: `for i in range(3): print(i)` | the containers corpus (lists, tuples, dicts, sets, slicing, comprehensions, unpacking, methods) matches CPython, and dict iteration order matches |
+| T2 | `defaults.py`: `def f(a, b=2): …` | keyword, `*args`/`**kwargs` and keyword-only arguments, closures (slice 1's closure tests now match CPython), generators including `yield from` and generator expressions, and 1,000 suspended generators survive a collection |
+| T3 | `try_except.py`: catch `ZeroDivisionError` | `except` matches by class, `finally` runs on `return`/`break`/raise, and every uncaught error prints exactly as in slice 1 |
+| T4 | `class_basic.py`: `class P: def __init__…` | MRO matches CPython on a diamond; `__add__`/`__radd__`, `__eq__`/`__hash__` in a dict, `__iter__` in `for`, `__str__` in `print` and nested `str()`; `with` runs `__exit__` on an exception; native stack depth is the same with a 500-deep chain of `__add__` calls as without |
+| T5 | `percent.py`: `'%5d' % 42` | `%`, `.format` and f-strings match CPython on ints and strings, widths and alignments |
+| T6 | `libs/hello_import/`: `import greet` from a disk image | the `bisect.py` milestone matches CPython; packages and `from … import *` with `__all__` work; the `while` and call benchmarks are within 25% of before |
+
+**What would show the proposal wrong:**
+- **Module dicts make `LOAD_GLOBAL` much slower** (over 25%). Then globals
+  need a cache, such as a per-code-object global slot cache, before T6
+  merges.
+- **Bank `$FE` passes 56 KB before T6.** Then the language doesn't all fit in
+  ROM, and disk-loaded code becomes part of the design.
+- **The dunder-as-frame rule can't express something** (for example
+  `sorted(key=…)` calling user code from native sorting). Then those builtins
+  are written as bytecode-driven loops, the same way `str()` of an instance
+  is, never as native code calling the VM.
+
+## Open
+
+- **3.5" drives.** The 5.25" reader reuses Palimpsest's sector code; a 3.5"
+  reader is a new GCR driver (5 speed zones, two sides, the `$C031`
+  select). Proposed: 5.25" in T6, 3.5" as its own slice T7 right after.
+  140 KB holds plenty of small libraries.
+- **Floats.** Tier 2, as planned, so `colorsys` and the like wait. Many
+  libraries use a float somewhere, so after T6 floats may be the most
+  valuable next step.
+- **Out of scope for Tier 1:**
+  - bytecode files on disk (the deliberate one-way door)
+  - floats and big integers
+  - `async`
+  - the `re` module
+  - writing to disk
+  - an on-machine editor
+  - 80 columns (still wanted, still separate)
