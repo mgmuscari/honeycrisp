@@ -78,9 +78,14 @@ compiler for libraries comes in Tier 1, not here.
 | `$0800-$08FF` | the VM's direct page (its registers) |
 | `$0900-$1FFF` | the VM's native-mode hardware stack (grows down from `$1FFF`) |
 | `$2000-$5FFF` | hi-res pages 1 and 2, untouched (for `hgr` later) |
-| bank `$02`… top of RAM | heap: objects, frames, the program buffer |
+| bank `$02` | the program buffer `run()` compiles (zero-terminated source) |
+| bank `$03` | names, globals, compiler tables, the REPL's source, GC worklist |
+| bank `$04` | bytecode and constants being compiled |
+| bank `$05`… top of RAM | heap: objects, frames, code |
 
-The top of RAM comes from Palimpsest's existing `ramsize` routine.
+The top of RAM comes from Palimpsest's existing `ramsize` routine, which
+now puts back each byte it probes. Threadsnake therefore needs 384 KB;
+below that it prints `THREADSNAKE NEEDS 384K` and stays at the monitor.
 
 ### The bridge (`bridge.s`)
 
@@ -130,6 +135,16 @@ and the compiler emits bytecode as it parses, with no syntax tree. Statements
 are parsed by recursive descent, expressions by precedence climbing (Pratt).
 Scoping follows CPython: a name assigned anywhere in a function is a local
 (stored in a frame slot), otherwise a global (a lookup in the globals table).
+One pass can't know that at a name's first use (`print(x); x = 1` must raise
+UnboundLocalError), so inside a function every load and store is emitted as
+a global op with a 16-bit operand and recorded in a fixup list; when the
+function body ends, the ones naming a local are patched to LOAD_FAST /
+STORE_FAST (slot). Locals start unbound, and reading one raises
+UnboundLocalError with CPython's message. `global` keeps a name global.
+A nested function's names that stay global are passed up to the enclosing
+function's fixups; one that turns out to be an enclosing local is a compile
+error ("closures are not supported yet") rather than a silent global read.
+Module and REPL top level are all global.
 
 ### Slice 1 language
 
@@ -144,11 +159,18 @@ Scoping follows CPython: a name assigned anywhere in a function is a local
   `poke` (24-bit address, byte value)
 - errors: the run stops and prints the line CPython puts last, e.g.
   `NameError: name 'x' is not defined`, `ZeroDivisionError: integer division
-  or modulo by zero`
+  or modulo by zero` (for `//`; `%` says `integer modulo by zero`, as
+  CPython 3.13 does)
 - a REPL: `>>>`, `...` while a block is open (an empty line ends it), and the
   `repr` of expression statements echoed, as CPython does
 - `run()`: runs the program held in the program buffer. Today only tests fill
   it, by writing into memory; a future editor and `load` will too.
+
+Also in slice 1, by later rulings: chained comparisons (`a < b < c`),
+`while … else`, all of CPython's string escapes and adjacent-literal
+joining, Ctrl-C (KeyboardInterrupt, from the keyboard or the type-ahead
+queue). The oracle compares a SyntaxError by type only; its message may
+differ (`docs/threadsnake-deviations.md`).
 
 Not in slice 1: `for`/`range`, lists, dicts, tuples, floats, classes,
 `try`/`except`, `import`, keyword arguments, string methods, `input`.
