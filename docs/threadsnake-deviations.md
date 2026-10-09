@@ -137,3 +137,7 @@ given to `run()` have no line limit. Pinned by `src/rom.rs`
   empty line), but not inside unclosed brackets; there, the end of the
   input is `SyntaxError: '(' was never closed`.
 - Output goes to the 40-column screen; long lines wrap.
+- Ctrl-C stops a running program (`KeyboardInterrupt`) from the keyboard,
+  or from the type-ahead queue only when it is at the queue's head: if
+  the Pythia agent has typed ahead, its Ctrl-C waits until the keys before
+  it are consumed (which a program that never reads keys does not do).
