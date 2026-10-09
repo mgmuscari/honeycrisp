@@ -73,3 +73,16 @@ Pinned by `tests/threadsnake/deep_unary.py`.
   input is `SyntaxError: '(' was never closed`.
 - A REPL line is at most 254 characters (Palimpsest's GETLN).
 - Output goes to the 40-column screen; long lines wrap.
+
+## No closures yet
+
+A function defined inside another may read globals, builtins and its own
+locals, but not a local of the function around it: that needs a closure
+(Tier 1). The compiler stops with `SyntaxError: closures are not
+supported yet ('x' is a local of an enclosing function)` rather than
+quietly reading a global of the same name. CPython runs these programs.
+
+Pinned by `tests/threadsnake/closure.py`, `tests/threadsnake/closure_late.py`
+(the local is assigned after the nested `def`) and
+`tests/threadsnake/closure_deep.py` (two levels down);
+`tests/threadsnake/nested.py` shows what keeps working.

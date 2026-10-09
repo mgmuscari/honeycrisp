@@ -163,6 +163,7 @@ cp_suite:
 cp_sk_names:
         .word s_sk_if & $FFFF, s_sk_elif & $FFFF, s_sk_else & $FFFF
         .word s_sk_while & $FFFF, s_sk_def & $FFFF
+e_closure: .byte "SyntaxError: closures are not supported yet ('",1,"' is a local of an enclosing function)",0
 e_block: .byte "IndentationError: expected an indented block after ",0
 s_sk_if: .byte "'if' statement",0
 s_sk_elif: .byte "'elif' statement",0
@@ -537,6 +538,12 @@ cp_def:
         jsr cp_return_none
         jsr cp_finish           ; p0 = the code object
         jsr cp_unit_pop
+        lda cu_kind             ; in a function, the names the nested one
+        cmp #CU_FUNC            ; left global are checked at its end too
+        bne @mod
+        lda f:cp_freew
+        sta cu_fix
+@mod:
         lda p0
         sta t0
         lda p0+2
@@ -1203,18 +1210,22 @@ cp_finish:
         lda cu_kind
         cmp #CU_FUNC
         bne @size
+        lda cu_fix0             ; names left global go to the parent
+        sta f:cp_freew
         ldx cu_fix0             ; each name reference: local?
 @fix:   cpx cu_fix
         beq @size
         phx
         lda f:(cp_fixups & $FF0000)+2,x
         jsr cp_find_local
-        bcc @global
+        bcc @notlocal
         txa
         plx
         phx
-        pha
+        pha                     ; the slot
         lda f:cp_fixups & $FF0000,x
+        cmp #$FFFF
+        beq @closure            ; a nested function's name: a closure
         tax
         lda f:cp_code,x         ; LOAD_GLOBAL -> LOAD_FAST, STORE_ likewise
         clc
@@ -1222,7 +1233,32 @@ cp_finish:
         sta f:cp_code,x         ; (writes the operand's low byte too...)
         pla
         sta f:cp_code+1,x       ; (...which is the slot)
-@global:
+        bra @nextfix
+@closure:
+        pla
+        plx
+        lda f:(cp_fixups & $FF0000)+2,x
+        sta err_name
+        ldx #e_closure & $FFFF
+        jmp ts_raise
+@notlocal:
+        plx
+        phx
+        lda f:(cp_fixups & $FF0000)+2,x
+        jsr cp_is_global
+        bcs @nextfix
+        pha                     ; free here: list it as ($FFFF, name)
+        lda f:cp_freew
+        tax
+        pla
+        sta f:(cp_fixups & $FF0000)+2,x
+        lda #$FFFF
+        sta f:cp_fixups & $FF0000,x
+        txa
+        clc
+        adc #4
+        sta f:cp_freew
+@nextfix:
         plx
         inx
         inx

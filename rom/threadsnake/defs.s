@@ -39,6 +39,7 @@ LX_MAX_INDENT = 100
 cp_units   = $03A100        ; saved outer compile units (cu_size each)
 CP_UNITS_END = $A800
 cp_fixups  = $03B000        ; name references in functions: code offset, name
+                            ; (offset $FFFF: a nested function's free name)
 CP_FIXUPS_END = $C000
 cp_locals  = $03C000        ; names of locals, 2 bytes each
 CP_LOCALS_END = $C800
@@ -50,6 +51,7 @@ gc_count   = $03A844        ; collections so far (4)
 dec_buf    = $03A848        ; decimal digits (12 bytes)
 gc_wn      = $03A854        ; entries on the mark worklist, in bytes
 gc_ovf     = $03A856        ; nonzero: the worklist overflowed (rescan)
+cp_freew   = $03A858        ; cp_finish: where the free names it passes up end
 gc_work    = $03A900        ; the mark worklist: objects whose contents
 GC_WORK_END = $B000         ; still need marking, 4 bytes each
 cap_buf    = $03D000        ; captured output, to $03FFFF
