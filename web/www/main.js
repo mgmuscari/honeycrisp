@@ -28,7 +28,7 @@ canvas.width = 704; canvas.height = 464;
 let emu = null, audio = null, raf = 0, last = null;
 const stats = { frames: 0, since: 0, fps: 0, total: 0, start: 0 };
 // The verifier's window into the loop: frames run and when it started.
-window.honeycrisp = { stats, get running() { return !!emu; }, get audio() { return audio && { state: audio.state(), queued: audio.queued() }; } };
+window.honeycrisp = { stats, get running() { return !!emu; }, get audio() { return audio && { state: audio.state(), queued: audio.queued() }; }, get context() { return audio?.context; } };
 
 // ---------- Files -------------------------------------------------------
 
@@ -175,6 +175,8 @@ async function startAudio(ac) {
       // Count before posting: the transfer empties `s`.
       push(s) { if (s.length) { sent += s.length; node.port.postMessage(s, [s.buffer]); } },
       state: () => ac.state,
+      context: ac,
+      resume() { if (ac.state !== "running" && ac.state !== "closed") ac.resume().catch(() => {}); },
       close() { ac.close(); },
     };
   } catch {
@@ -244,11 +246,15 @@ function tick(t) {
   const dt = last === null ? 1000 / 60 : t - last;
   last = t;
   feedInput();
-  const n = emu.pace(audio ? audio.queued() : -1, dt);
+  // Audio is the clock only while the context plays; suspended (autoplay,
+  // a backgrounded phone, a device change) it drains nothing, so the wall
+  // clock takes over and the samples are dropped, not queued stale.
+  const live = audio?.state() === "running";
+  const n = emu.pace(live ? audio.queued() : -1, dt);
   if (n > 0) {
     emu.run(n);
     const s = emu.samples();
-    if (audio) audio.push(s);
+    if (live) audio.push(s);
     const ptr = emu.render();
     ctx.putImageData(new ImageData(new Uint8ClampedArray(wasm.memory.buffer, ptr, 704 * 464 * 4), 704, 464), 0, 0);
   }
@@ -258,7 +264,7 @@ function tick(t) {
     stats.fps = Math.round(stats.frames * 1000 / (t - stats.since));
     stats.frames = 0;
     stats.since = t;
-    if (!(stats.noteUntil > t)) ui.setText($("info-fps"), `${stats.fps} fps${audio ? "" : "  (no sound)"}`);
+    if (!(stats.noteUntil > t)) ui.setText($("info-fps"), `${stats.fps} fps${live ? "" : "  (no sound)"}`);
   }
   canvas.classList.toggle("nocursor", !document.pointerLockElement && emu.guest_pointer());
   raf = requestAnimationFrame(tick);
@@ -278,6 +284,9 @@ function fit() {
   canvas.style.height = `${464 * s}px`;
 }
 addEventListener("resize", fit);
+// A suspended context can only be restarted from a user gesture or on return.
+for (const ev of ["pointerdown", "keydown"]) addEventListener(ev, () => audio?.resume(), true);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) audio?.resume(); });
 document.addEventListener("fullscreenchange", fit);
 
 // ---------- Input -------------------------------------------------------
