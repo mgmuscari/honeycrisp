@@ -188,6 +188,26 @@ mod tests {
         assert_eq!(m.sys.mem.fast[0x300], 0xEA, "the monitor still works");
     }
 
+    /// The monitor's I command counts RAM by writing to the first byte of
+    /// each bank; it must put back what was there (the program buffer at
+    /// $02:0000, the heap's first object at $05:0000).
+    #[test]
+    fn the_monitors_ram_count_leaves_memory_as_it_was() {
+        use crate::cpu::Bus;
+        let mut m = boot();
+        run(&mut m, 120);
+        type_line(&mut m, "s = 'kept' * 3");
+        m.sys.write(0x2_0000, 0x77);
+        let heap0: Vec<u8> = (0..8).map(|i| m.sys.read(0x5_0000 + i)).collect();
+        type_line(&mut m, "monitor()");
+        type_line(&mut m, "I");
+        type_line(&mut m, "Y");
+        assert_eq!(m.sys.read(0x2_0000), 0x77);
+        assert_eq!((0..8).map(|i| m.sys.read(0x5_0000 + i)).collect::<Vec<u8>>(), heap0);
+        type_line(&mut m, "s");
+        assert_eq!(reply(&m, "s"), ["'keptkeptkept'"]);
+    }
+
     #[test]
     fn monitor_goes_to_the_star_prompt_and_y_comes_back_with_the_variables() {
         let mut m = boot();

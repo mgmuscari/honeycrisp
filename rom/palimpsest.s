@@ -904,6 +904,7 @@ info:   ldx #<msg_ram
         rts
 
 ; count fast RAM: banks $00-$01 plus every expansion bank that holds data
+; (each probed byte is put back: Threadsnake keeps its program there)
 ramsize:
         lda #$02
         sta cnt
@@ -913,20 +914,27 @@ ramsize:
         sta cur
         sta cur+1
         ldy #$00
+        lda [cur],y
+        pha                 ; what was there
         lda #$A5
         sta [cur],y
         lda [cur],y
         cmp #$A5
-        bne @end
+        bne @gone
         lda #$5A
         sta [cur],y
         lda [cur],y
         cmp #$5A
-        bne @end
+        bne @gone
+        pla
+        sta [cur],y
         inc cnt
         lda cnt
         cmp #$80
         bcc @probe
+        bcs @end
+@gone:  pla
+        sta [cur],y
 @end:   lda cnt             ; KB = banks * 64
         sta num
         lda #$00
