@@ -170,7 +170,7 @@ The structure:
   - The Asimov archive — ftp.apple.asimov.net (GS/OS 6.0.4 and software).
     It timed out from here on 2026-10-08, so its URL is checked before
     publishing.
-  They live in an "Help → Where to get ROMs and software" window and next to
+  They live in a "Help → Where to get ROMs and software" window and next to
   the ROM icon's empty state. They are links only: Honeycrisp hosts and
   proxies nothing.
 - **Local-only by policy:** a `<meta http-equiv="Content-Security-Policy">`
