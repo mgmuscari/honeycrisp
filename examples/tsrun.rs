@@ -2,6 +2,7 @@
 //! `run()`, print its serial output and the frames it took.
 //!   cargo run --release --example tsrun -- FILE.py [FRAMES]
 //!   cargo run --release --example tsrun -- -e 'LINE' [FRAMES]   (type a line)
+//! TS_TORTURE=1 collects at every allocation (Repl::torture).
 //! TS_TRACE=N traces the first N instructions after the line is queued.
 use honeycrisp::cpu::Bus;
 use honeycrisp::threadsnake::{screen, Repl};
@@ -20,6 +21,7 @@ fn main() {
         Err(e) => { eprintln!("{e}"); std::process::exit(1) }
     };
     if let Some(s) = src { r.load_program(&s).unwrap(); }
+    if std::env::var("TS_TORTURE").is_ok() { r.torture(); }
     if let Ok(n) = std::env::var("TS_TRACE") {
         trace(&mut r, &line, n.parse().unwrap());
         return;

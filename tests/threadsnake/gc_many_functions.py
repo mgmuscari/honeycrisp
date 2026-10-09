@@ -1,0 +1,1009 @@
+# More live functions than the mark worklist holds (448): the collector
+# must rescan the heap to finish marking. Each returns its own string.
+def f0():
+    return 'v0'
+def f1():
+    return 'v1'
+def f2():
+    return 'v2'
+def f3():
+    return 'v3'
+def f4():
+    return 'v4'
+def f5():
+    return 'v5'
+def f6():
+    return 'v6'
+def f7():
+    return 'v7'
+def f8():
+    return 'v8'
+def f9():
+    return 'v9'
+def f10():
+    return 'v10'
+def f11():
+    return 'v11'
+def f12():
+    return 'v12'
+def f13():
+    return 'v13'
+def f14():
+    return 'v14'
+def f15():
+    return 'v15'
+def f16():
+    return 'v16'
+def f17():
+    return 'v17'
+def f18():
+    return 'v18'
+def f19():
+    return 'v19'
+def f20():
+    return 'v20'
+def f21():
+    return 'v21'
+def f22():
+    return 'v22'
+def f23():
+    return 'v23'
+def f24():
+    return 'v24'
+def f25():
+    return 'v25'
+def f26():
+    return 'v26'
+def f27():
+    return 'v27'
+def f28():
+    return 'v28'
+def f29():
+    return 'v29'
+def f30():
+    return 'v30'
+def f31():
+    return 'v31'
+def f32():
+    return 'v32'
+def f33():
+    return 'v33'
+def f34():
+    return 'v34'
+def f35():
+    return 'v35'
+def f36():
+    return 'v36'
+def f37():
+    return 'v37'
+def f38():
+    return 'v38'
+def f39():
+    return 'v39'
+def f40():
+    return 'v40'
+def f41():
+    return 'v41'
+def f42():
+    return 'v42'
+def f43():
+    return 'v43'
+def f44():
+    return 'v44'
+def f45():
+    return 'v45'
+def f46():
+    return 'v46'
+def f47():
+    return 'v47'
+def f48():
+    return 'v48'
+def f49():
+    return 'v49'
+def f50():
+    return 'v50'
+def f51():
+    return 'v51'
+def f52():
+    return 'v52'
+def f53():
+    return 'v53'
+def f54():
+    return 'v54'
+def f55():
+    return 'v55'
+def f56():
+    return 'v56'
+def f57():
+    return 'v57'
+def f58():
+    return 'v58'
+def f59():
+    return 'v59'
+def f60():
+    return 'v60'
+def f61():
+    return 'v61'
+def f62():
+    return 'v62'
+def f63():
+    return 'v63'
+def f64():
+    return 'v64'
+def f65():
+    return 'v65'
+def f66():
+    return 'v66'
+def f67():
+    return 'v67'
+def f68():
+    return 'v68'
+def f69():
+    return 'v69'
+def f70():
+    return 'v70'
+def f71():
+    return 'v71'
+def f72():
+    return 'v72'
+def f73():
+    return 'v73'
+def f74():
+    return 'v74'
+def f75():
+    return 'v75'
+def f76():
+    return 'v76'
+def f77():
+    return 'v77'
+def f78():
+    return 'v78'
+def f79():
+    return 'v79'
+def f80():
+    return 'v80'
+def f81():
+    return 'v81'
+def f82():
+    return 'v82'
+def f83():
+    return 'v83'
+def f84():
+    return 'v84'
+def f85():
+    return 'v85'
+def f86():
+    return 'v86'
+def f87():
+    return 'v87'
+def f88():
+    return 'v88'
+def f89():
+    return 'v89'
+def f90():
+    return 'v90'
+def f91():
+    return 'v91'
+def f92():
+    return 'v92'
+def f93():
+    return 'v93'
+def f94():
+    return 'v94'
+def f95():
+    return 'v95'
+def f96():
+    return 'v96'
+def f97():
+    return 'v97'
+def f98():
+    return 'v98'
+def f99():
+    return 'v99'
+def f100():
+    return 'v100'
+def f101():
+    return 'v101'
+def f102():
+    return 'v102'
+def f103():
+    return 'v103'
+def f104():
+    return 'v104'
+def f105():
+    return 'v105'
+def f106():
+    return 'v106'
+def f107():
+    return 'v107'
+def f108():
+    return 'v108'
+def f109():
+    return 'v109'
+def f110():
+    return 'v110'
+def f111():
+    return 'v111'
+def f112():
+    return 'v112'
+def f113():
+    return 'v113'
+def f114():
+    return 'v114'
+def f115():
+    return 'v115'
+def f116():
+    return 'v116'
+def f117():
+    return 'v117'
+def f118():
+    return 'v118'
+def f119():
+    return 'v119'
+def f120():
+    return 'v120'
+def f121():
+    return 'v121'
+def f122():
+    return 'v122'
+def f123():
+    return 'v123'
+def f124():
+    return 'v124'
+def f125():
+    return 'v125'
+def f126():
+    return 'v126'
+def f127():
+    return 'v127'
+def f128():
+    return 'v128'
+def f129():
+    return 'v129'
+def f130():
+    return 'v130'
+def f131():
+    return 'v131'
+def f132():
+    return 'v132'
+def f133():
+    return 'v133'
+def f134():
+    return 'v134'
+def f135():
+    return 'v135'
+def f136():
+    return 'v136'
+def f137():
+    return 'v137'
+def f138():
+    return 'v138'
+def f139():
+    return 'v139'
+def f140():
+    return 'v140'
+def f141():
+    return 'v141'
+def f142():
+    return 'v142'
+def f143():
+    return 'v143'
+def f144():
+    return 'v144'
+def f145():
+    return 'v145'
+def f146():
+    return 'v146'
+def f147():
+    return 'v147'
+def f148():
+    return 'v148'
+def f149():
+    return 'v149'
+def f150():
+    return 'v150'
+def f151():
+    return 'v151'
+def f152():
+    return 'v152'
+def f153():
+    return 'v153'
+def f154():
+    return 'v154'
+def f155():
+    return 'v155'
+def f156():
+    return 'v156'
+def f157():
+    return 'v157'
+def f158():
+    return 'v158'
+def f159():
+    return 'v159'
+def f160():
+    return 'v160'
+def f161():
+    return 'v161'
+def f162():
+    return 'v162'
+def f163():
+    return 'v163'
+def f164():
+    return 'v164'
+def f165():
+    return 'v165'
+def f166():
+    return 'v166'
+def f167():
+    return 'v167'
+def f168():
+    return 'v168'
+def f169():
+    return 'v169'
+def f170():
+    return 'v170'
+def f171():
+    return 'v171'
+def f172():
+    return 'v172'
+def f173():
+    return 'v173'
+def f174():
+    return 'v174'
+def f175():
+    return 'v175'
+def f176():
+    return 'v176'
+def f177():
+    return 'v177'
+def f178():
+    return 'v178'
+def f179():
+    return 'v179'
+def f180():
+    return 'v180'
+def f181():
+    return 'v181'
+def f182():
+    return 'v182'
+def f183():
+    return 'v183'
+def f184():
+    return 'v184'
+def f185():
+    return 'v185'
+def f186():
+    return 'v186'
+def f187():
+    return 'v187'
+def f188():
+    return 'v188'
+def f189():
+    return 'v189'
+def f190():
+    return 'v190'
+def f191():
+    return 'v191'
+def f192():
+    return 'v192'
+def f193():
+    return 'v193'
+def f194():
+    return 'v194'
+def f195():
+    return 'v195'
+def f196():
+    return 'v196'
+def f197():
+    return 'v197'
+def f198():
+    return 'v198'
+def f199():
+    return 'v199'
+def f200():
+    return 'v200'
+def f201():
+    return 'v201'
+def f202():
+    return 'v202'
+def f203():
+    return 'v203'
+def f204():
+    return 'v204'
+def f205():
+    return 'v205'
+def f206():
+    return 'v206'
+def f207():
+    return 'v207'
+def f208():
+    return 'v208'
+def f209():
+    return 'v209'
+def f210():
+    return 'v210'
+def f211():
+    return 'v211'
+def f212():
+    return 'v212'
+def f213():
+    return 'v213'
+def f214():
+    return 'v214'
+def f215():
+    return 'v215'
+def f216():
+    return 'v216'
+def f217():
+    return 'v217'
+def f218():
+    return 'v218'
+def f219():
+    return 'v219'
+def f220():
+    return 'v220'
+def f221():
+    return 'v221'
+def f222():
+    return 'v222'
+def f223():
+    return 'v223'
+def f224():
+    return 'v224'
+def f225():
+    return 'v225'
+def f226():
+    return 'v226'
+def f227():
+    return 'v227'
+def f228():
+    return 'v228'
+def f229():
+    return 'v229'
+def f230():
+    return 'v230'
+def f231():
+    return 'v231'
+def f232():
+    return 'v232'
+def f233():
+    return 'v233'
+def f234():
+    return 'v234'
+def f235():
+    return 'v235'
+def f236():
+    return 'v236'
+def f237():
+    return 'v237'
+def f238():
+    return 'v238'
+def f239():
+    return 'v239'
+def f240():
+    return 'v240'
+def f241():
+    return 'v241'
+def f242():
+    return 'v242'
+def f243():
+    return 'v243'
+def f244():
+    return 'v244'
+def f245():
+    return 'v245'
+def f246():
+    return 'v246'
+def f247():
+    return 'v247'
+def f248():
+    return 'v248'
+def f249():
+    return 'v249'
+def f250():
+    return 'v250'
+def f251():
+    return 'v251'
+def f252():
+    return 'v252'
+def f253():
+    return 'v253'
+def f254():
+    return 'v254'
+def f255():
+    return 'v255'
+def f256():
+    return 'v256'
+def f257():
+    return 'v257'
+def f258():
+    return 'v258'
+def f259():
+    return 'v259'
+def f260():
+    return 'v260'
+def f261():
+    return 'v261'
+def f262():
+    return 'v262'
+def f263():
+    return 'v263'
+def f264():
+    return 'v264'
+def f265():
+    return 'v265'
+def f266():
+    return 'v266'
+def f267():
+    return 'v267'
+def f268():
+    return 'v268'
+def f269():
+    return 'v269'
+def f270():
+    return 'v270'
+def f271():
+    return 'v271'
+def f272():
+    return 'v272'
+def f273():
+    return 'v273'
+def f274():
+    return 'v274'
+def f275():
+    return 'v275'
+def f276():
+    return 'v276'
+def f277():
+    return 'v277'
+def f278():
+    return 'v278'
+def f279():
+    return 'v279'
+def f280():
+    return 'v280'
+def f281():
+    return 'v281'
+def f282():
+    return 'v282'
+def f283():
+    return 'v283'
+def f284():
+    return 'v284'
+def f285():
+    return 'v285'
+def f286():
+    return 'v286'
+def f287():
+    return 'v287'
+def f288():
+    return 'v288'
+def f289():
+    return 'v289'
+def f290():
+    return 'v290'
+def f291():
+    return 'v291'
+def f292():
+    return 'v292'
+def f293():
+    return 'v293'
+def f294():
+    return 'v294'
+def f295():
+    return 'v295'
+def f296():
+    return 'v296'
+def f297():
+    return 'v297'
+def f298():
+    return 'v298'
+def f299():
+    return 'v299'
+def f300():
+    return 'v300'
+def f301():
+    return 'v301'
+def f302():
+    return 'v302'
+def f303():
+    return 'v303'
+def f304():
+    return 'v304'
+def f305():
+    return 'v305'
+def f306():
+    return 'v306'
+def f307():
+    return 'v307'
+def f308():
+    return 'v308'
+def f309():
+    return 'v309'
+def f310():
+    return 'v310'
+def f311():
+    return 'v311'
+def f312():
+    return 'v312'
+def f313():
+    return 'v313'
+def f314():
+    return 'v314'
+def f315():
+    return 'v315'
+def f316():
+    return 'v316'
+def f317():
+    return 'v317'
+def f318():
+    return 'v318'
+def f319():
+    return 'v319'
+def f320():
+    return 'v320'
+def f321():
+    return 'v321'
+def f322():
+    return 'v322'
+def f323():
+    return 'v323'
+def f324():
+    return 'v324'
+def f325():
+    return 'v325'
+def f326():
+    return 'v326'
+def f327():
+    return 'v327'
+def f328():
+    return 'v328'
+def f329():
+    return 'v329'
+def f330():
+    return 'v330'
+def f331():
+    return 'v331'
+def f332():
+    return 'v332'
+def f333():
+    return 'v333'
+def f334():
+    return 'v334'
+def f335():
+    return 'v335'
+def f336():
+    return 'v336'
+def f337():
+    return 'v337'
+def f338():
+    return 'v338'
+def f339():
+    return 'v339'
+def f340():
+    return 'v340'
+def f341():
+    return 'v341'
+def f342():
+    return 'v342'
+def f343():
+    return 'v343'
+def f344():
+    return 'v344'
+def f345():
+    return 'v345'
+def f346():
+    return 'v346'
+def f347():
+    return 'v347'
+def f348():
+    return 'v348'
+def f349():
+    return 'v349'
+def f350():
+    return 'v350'
+def f351():
+    return 'v351'
+def f352():
+    return 'v352'
+def f353():
+    return 'v353'
+def f354():
+    return 'v354'
+def f355():
+    return 'v355'
+def f356():
+    return 'v356'
+def f357():
+    return 'v357'
+def f358():
+    return 'v358'
+def f359():
+    return 'v359'
+def f360():
+    return 'v360'
+def f361():
+    return 'v361'
+def f362():
+    return 'v362'
+def f363():
+    return 'v363'
+def f364():
+    return 'v364'
+def f365():
+    return 'v365'
+def f366():
+    return 'v366'
+def f367():
+    return 'v367'
+def f368():
+    return 'v368'
+def f369():
+    return 'v369'
+def f370():
+    return 'v370'
+def f371():
+    return 'v371'
+def f372():
+    return 'v372'
+def f373():
+    return 'v373'
+def f374():
+    return 'v374'
+def f375():
+    return 'v375'
+def f376():
+    return 'v376'
+def f377():
+    return 'v377'
+def f378():
+    return 'v378'
+def f379():
+    return 'v379'
+def f380():
+    return 'v380'
+def f381():
+    return 'v381'
+def f382():
+    return 'v382'
+def f383():
+    return 'v383'
+def f384():
+    return 'v384'
+def f385():
+    return 'v385'
+def f386():
+    return 'v386'
+def f387():
+    return 'v387'
+def f388():
+    return 'v388'
+def f389():
+    return 'v389'
+def f390():
+    return 'v390'
+def f391():
+    return 'v391'
+def f392():
+    return 'v392'
+def f393():
+    return 'v393'
+def f394():
+    return 'v394'
+def f395():
+    return 'v395'
+def f396():
+    return 'v396'
+def f397():
+    return 'v397'
+def f398():
+    return 'v398'
+def f399():
+    return 'v399'
+def f400():
+    return 'v400'
+def f401():
+    return 'v401'
+def f402():
+    return 'v402'
+def f403():
+    return 'v403'
+def f404():
+    return 'v404'
+def f405():
+    return 'v405'
+def f406():
+    return 'v406'
+def f407():
+    return 'v407'
+def f408():
+    return 'v408'
+def f409():
+    return 'v409'
+def f410():
+    return 'v410'
+def f411():
+    return 'v411'
+def f412():
+    return 'v412'
+def f413():
+    return 'v413'
+def f414():
+    return 'v414'
+def f415():
+    return 'v415'
+def f416():
+    return 'v416'
+def f417():
+    return 'v417'
+def f418():
+    return 'v418'
+def f419():
+    return 'v419'
+def f420():
+    return 'v420'
+def f421():
+    return 'v421'
+def f422():
+    return 'v422'
+def f423():
+    return 'v423'
+def f424():
+    return 'v424'
+def f425():
+    return 'v425'
+def f426():
+    return 'v426'
+def f427():
+    return 'v427'
+def f428():
+    return 'v428'
+def f429():
+    return 'v429'
+def f430():
+    return 'v430'
+def f431():
+    return 'v431'
+def f432():
+    return 'v432'
+def f433():
+    return 'v433'
+def f434():
+    return 'v434'
+def f435():
+    return 'v435'
+def f436():
+    return 'v436'
+def f437():
+    return 'v437'
+def f438():
+    return 'v438'
+def f439():
+    return 'v439'
+def f440():
+    return 'v440'
+def f441():
+    return 'v441'
+def f442():
+    return 'v442'
+def f443():
+    return 'v443'
+def f444():
+    return 'v444'
+def f445():
+    return 'v445'
+def f446():
+    return 'v446'
+def f447():
+    return 'v447'
+def f448():
+    return 'v448'
+def f449():
+    return 'v449'
+def f450():
+    return 'v450'
+def f451():
+    return 'v451'
+def f452():
+    return 'v452'
+def f453():
+    return 'v453'
+def f454():
+    return 'v454'
+def f455():
+    return 'v455'
+def f456():
+    return 'v456'
+def f457():
+    return 'v457'
+def f458():
+    return 'v458'
+def f459():
+    return 'v459'
+def f460():
+    return 'v460'
+def f461():
+    return 'v461'
+def f462():
+    return 'v462'
+def f463():
+    return 'v463'
+def f464():
+    return 'v464'
+def f465():
+    return 'v465'
+def f466():
+    return 'v466'
+def f467():
+    return 'v467'
+def f468():
+    return 'v468'
+def f469():
+    return 'v469'
+def f470():
+    return 'v470'
+def f471():
+    return 'v471'
+def f472():
+    return 'v472'
+def f473():
+    return 'v473'
+def f474():
+    return 'v474'
+def f475():
+    return 'v475'
+def f476():
+    return 'v476'
+def f477():
+    return 'v477'
+def f478():
+    return 'v478'
+def f479():
+    return 'v479'
+def f480():
+    return 'v480'
+def f481():
+    return 'v481'
+def f482():
+    return 'v482'
+def f483():
+    return 'v483'
+def f484():
+    return 'v484'
+def f485():
+    return 'v485'
+def f486():
+    return 'v486'
+def f487():
+    return 'v487'
+def f488():
+    return 'v488'
+def f489():
+    return 'v489'
+def f490():
+    return 'v490'
+def f491():
+    return 'v491'
+def f492():
+    return 'v492'
+def f493():
+    return 'v493'
+def f494():
+    return 'v494'
+def f495():
+    return 'v495'
+def f496():
+    return 'v496'
+def f497():
+    return 'v497'
+def f498():
+    return 'v498'
+def f499():
+    return 'v499'
+total = ''
+i = 0
+while i < 300:
+    total = total + 'garbage' * 50
+    total = ''
+    i += 1
+print(f0(), f123(), f447(), f448(), f499())

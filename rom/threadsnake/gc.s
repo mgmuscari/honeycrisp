@@ -7,6 +7,12 @@
 ; the end of a block) or else from the bump pointer hp_ptr; when both
 ; fail, collect and try once more, then MemoryError.
 ;
+; Marking never recurses and never raises: a marked object with contents
+; (a function, a code object) goes on a worklist in RAM; if that fills,
+; the collector notes it and, once the list is drained, rescans the heap
+; for marked objects and marks their contents again. A collection that
+; starts always finishes.
+;
 ; Roots: the globals, gc_root (a code object about to get its first
 ; frame), the frames from vm_fp (each up to its stack top: vm_sp for the
 ; running one, FR_SP for the others) and, while compiling, the constants
@@ -254,6 +260,9 @@ gc_collect:
 ; Mark from every root.
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 gc_roots:
+        lda #$0000
+        sta f:gc_wn
+        sta f:gc_ovf
         lda nm_count            ; the globals
         asl a
         asl a
@@ -357,10 +366,11 @@ gc_roots:
         lda [p1],y
         sta t2
         bra @frame
-@x:     rts
+@x:     jsr gc_drain            ; what the roots reach
+        jmp gc_rescan
 
-; Mark the cell t0 and what it reaches.
-; Entry A16 I16; exit A16 I16. A, X, Y, t0, p0 clobbered.
+; Mark the cell t0; if it has contents, put it on the worklist.
+; Entry A16 I16; exit A16 I16. A, X, p0 clobbered.
 gc_mark:
         lda t0
         and #$0003
@@ -378,52 +388,124 @@ gc_mark:
         sta [p0]
         and #$00FF
         cmp #TY_FUNC
-        beq @func
+        beq @push
         cmp #TY_CODE
-        beq @code
+        bne @x
+@push:  lda f:gc_wn
+        cmp #GC_WORK_END-(gc_work & $FFFF)
+        bcs @full
+        tax
+        lda p0
+        sta f:gc_work,x
+        lda p0+2
+        sta f:gc_work+2,x
+        txa
+        clc
+        adc #4
+        sta f:gc_wn
 @x:     rts
-@func:  ldy #4                  ; its code object
-        lda [p0],y
+@full:  lda #$0001              ; found again by gc_rescan
+        sta f:gc_ovf
+        rts
+
+; Mark the contents of everything on the worklist, until it is empty.
+; Entry A16 I16; exit A16 I16. A, X, Y, t0, t1, p0, p1 clobbered.
+gc_drain:
+@next:  lda f:gc_wn
+        beq @x
+        sec
+        sbc #4
+        sta f:gc_wn
+        tax
+        lda f:gc_work,x
+        sta p1
+        lda f:gc_work+2,x
+        sta p1+2
+        jsr gc_contents
+        bra @next
+@x:     rts
+
+; Mark the contents of the function or code object at p1.
+; Entry A16 I16; exit A16 I16. A, X, Y, t0, t1, p0 clobbered.
+gc_contents:
+        lda [p1]
+        and #$00FF
+        cmp #TY_FUNC
+        bne @code
+        ldy #4                  ; a function: its code object
+        lda [p1],y
         sta t0
         iny
         iny
-        lda [p0],y
+        lda [p1],y
         sta t0+2
-        bra gc_mark
-@code:  tsc                     ; nested code objects: recursion, bounded
-        cmp #TS_STACK_LOW
-        bcs @room
-        ldx #e_memory & $FFFF
-        jmp ts_raise
-@room:  ldy #CO_NCONSTS         ; its constants
-        lda [p0],y
-        beq @x
+        jmp gc_mark
+@code:  ldy #CO_NCONSTS         ; a code object: its constants
+        lda [p1],y
         asl a
         asl a
         adc #CO_CONSTS
-        tay                     ; Y = the end of them
-@k:     cpy #CO_CONSTS+1
-        bcc @x
-        dey
-        dey
-        lda [p0],y
-        sta t0+2
-        dey
-        dey
-        lda [p0],y
+        sta t1                  ; the end of them
+        ldy #CO_CONSTS
+@k:     cpy t1
+        bcs @x
+        lda [p1],y
         sta t0
+        iny
+        iny
+        lda [p1],y
+        sta t0+2
+        iny
+        iny
         phy
-        lda p0
-        pha
-        lda p0+2
-        pha
         jsr gc_mark
-        pla
-        sta p0+2
-        pla
-        sta p0
         ply
         bra @k
+@x:     rts
+
+; The worklist overflowed: walk the heap and mark the contents of every
+; marked function and code object again, until nothing overflows.
+; Entry A16 I16; exit A16 I16. A, X, Y, t0-t3, p0-p2 clobbered.
+gc_rescan:
+@again: lda f:gc_ovf
+        bne @go
+        rts
+@go:    lda #$0000
+        sta f:gc_ovf
+        lda #HEAP_BANK
+        sta p2+2
+@bank:  stz p2
+        lda #HEAP_BANK_END
+        ldx p2+2
+        cpx hp_ptr+2
+        bne @full
+        lda hp_ptr
+@full:  sta t3
+@obj:   lda p2
+        cmp t3
+        bcs @end
+        lda [p2]
+        cmp #$0100+TY_FUNC
+        beq @scan
+        cmp #$0100+TY_CODE
+        bne @step
+@scan:  lda p2
+        sta p1
+        lda p2+2
+        sta p1+2
+        jsr gc_contents
+        jsr gc_drain
+@step:  ldy #2
+        lda [p2],y
+        clc
+        adc p2
+        sta p2
+        bra @obj
+@end:   lda p2+2
+        cmp hp_ptr+2
+        bcs @again
+        inc p2+2
+        bra @bank
 
 ; Sweep: unmarked objects become free blocks (neighbours merged), marks
 ; are cleared, the free list is rebuilt, and a free run ending at the

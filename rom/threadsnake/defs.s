@@ -48,6 +48,10 @@ gc_save    = $03A800        ; the collector saves t0-m_sign here
 gc_free    = $03A840        ; free heap bytes after the last collection (4)
 gc_count   = $03A844        ; collections so far (4)
 dec_buf    = $03A848        ; decimal digits (12 bytes)
+gc_wn      = $03A854        ; entries on the mark worklist, in bytes
+gc_ovf     = $03A856        ; nonzero: the worklist overflowed (rescan)
+gc_work    = $03A900        ; the mark worklist: objects whose contents
+GC_WORK_END = $B000         ; still need marking, 4 bytes each
 cap_buf    = $03D000        ; captured output, to $03FFFF
 CAP_END    = $3000
 ; bank $04: bytecode being compiled, and its constants
