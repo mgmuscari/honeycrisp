@@ -435,6 +435,9 @@ lx_string:
         lda lx_n
         sta [p0],y
         inc lx_st
+        lda [lx_pos]            ; (the first quote again: a join changed it)
+        and #$00FF
+        sta lx_c
         jsr lx_strscan          ; store
         tya
         clc
@@ -448,57 +451,160 @@ lx_string:
         sta tk
         rts
 
-; Read the string literal at lx_pos (quote character lx_c): lx_n = its
-; length after escapes; with lx_st set, its characters also go to [p0]+6.
-; Returns Y = the offset just past the closing quote.
+; Read the string literal at lx_pos (quote character lx_c), and any
+; literals right after it (only spaces between, or inside brackets also
+; newlines and comments), which join it: lx_n = the length after escapes;
+; with lx_st set, the characters also go to [p0]+6. Returns Y = the
+; offset just past the last closing quote.
 ; Entry A16 I16; exit A16 I16. A, X clobbered.
 lx_strscan:
         stz lx_n
         ldy #1
 @l:     lda [lx_pos],y
         and #$00FF
-        beq @unterm
+        beq @ut
         cmp #10
-        beq @unterm
+        beq @ut
         iny
         cmp lx_c
-        beq @done
+        beq @jn
         cmp #'\\'
-        bne @put
-        lda [lx_pos],y          ; an escape
+        beq @esc
+        jsr @emit
+        bra @l
+@ut:    brl @unterm             ; (out of branch range)
+@jn:    brl @join
+@esc:   lda [lx_pos],y          ; an escape
         and #$00FF
-        beq @unterm
+        beq @ut
         iny
         cmp #10                 ; backslash-newline: nothing
-        bne @esc
+        bne @hex
+        lda lx_st
+        beq @l
         inc lx_line
         bra @l
-@esc:
-        ldx #$0000
-@e:     sta lx_e              ; the escaped character
-        lda lx_esc,x
+@hex:   cmp #'x'                ; \xNN
+        bne @oct
+        jsr @hexdig
+        asl a
+        asl a
+        asl a
+        asl a
+        sta lx_e
+        jsr @hexdig
+        ora lx_e
+        jsr @emit
+        bra @l
+@oct:   cmp #'0'                ; \N, \NN, \NNN octal
+        bcc @named
+        cmp #'7'+1
+        bcs @named
+        and #$0007
+        sta lx_e
+        ldx #2                  ; up to two more digits
+@od:    lda [lx_pos],y
+        and #$00FF
+        cmp #'0'
+        bcc @oend
+        cmp #'7'+1
+        bcs @oend
+        and #$0007
+        asl lx_e
+        asl lx_e
+        asl lx_e
+        ora lx_e
+        sta lx_e
+        iny
+        dex
+        bne @od
+@oend:  lda lx_e
+        jsr @emit
+        brl @l
+@named: ldx #$0000
+        sta lx_e
+@e:     lda lx_esc,x
         and #$00FF
         beq @unknown
         cmp lx_e
         beq @known
         inx
         inx
-        lda lx_e
-        and #$00FF
         bra @e
 @known: lda lx_esc+1,x
-        bra @put
+        jsr @emit
+        brl @l
 @unknown:                       ; kept as written, backslash and all
         lda #'\\'
         jsr @emit
         lda lx_e
-@put:   jsr @emit
-        bra @l
-@done:  rts
+        jsr @emit
+        brl @l
+@join:  phy                     ; another literal next? (Y: past the quote)
+        stz lx_e                ; newlines crossed
+@ws:    lda [lx_pos],y
+        and #$00FF
+        cmp #' '
+        beq @wsn
+        cmp #9
+        beq @wsn
+        cmp #13
+        beq @wsn
+        ldx lx_paren            ; inside brackets: newlines and comments too
+        beq @what
+        cmp #10
+        bne @com
+        inc lx_e
+@wsn:   iny
+        bra @ws
+@com:   cmp #'#'
+        bne @what
+@cl:    iny                     ; to the newline, which @ws then takes
+        lda [lx_pos],y
+        and #$00FF
+        beq @what
+        cmp #10
+        bne @cl
+        bra @ws
+@what:  cmp #'"'
+        beq @next
+        cmp #$27
+        beq @next
+        ply                     ; no: the literal ends at its quote
+        rts
+@next:  sta lx_c                ; yes: carry on in the next one
+        pla                     ; (the saved Y is not needed)
+        lda lx_st               ; count its lines once, when storing
+        beq @nc
+        lda lx_line
+        clc
+        adc lx_e
+        sta lx_line
+@nc:    iny
+        brl @l
 @unterm:
         lda lx_line
         sta err_n
         ldx #e_unterminated & $FFFF
+        jmp ts_raise
+@hexdig:                        ; the next hex digit -> A (0-15)
+        lda [lx_pos],y
+        and #$00FF
+        iny
+        jsr lx_isdigit
+        bcc @hl
+        and #$000F
+        rts
+@hl:    ora #$0020              ; lower case
+        cmp #'a'
+        bcc @badx
+        cmp #'f'+1
+        bcs @badx
+        sbc #'a'-10-1
+        rts
+@badx:  lda lx_line
+        sta err_n
+        ldx #e_xescape & $FFFF
         jmp ts_raise
 @emit:  and #$00FF
         ldx lx_st
@@ -518,7 +624,8 @@ lx_strscan:
         rts
 
 ; escape character, its value
-lx_esc: .byte 'n',10, 't',9, 'r',13, '0',0, $5C,$5C, $27,$27, '"','"'
+lx_esc: .byte 'n',10, 't',9, 'r',13, 'a',7, 'b',8, 'f',12, 'v',11
+        .byte $5C,$5C, $27,$27, '"','"'
         .byte 0
 
 ; Punctuation and operators.

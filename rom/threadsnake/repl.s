@@ -263,6 +263,7 @@ e_overflow: .byte "OverflowError: integer out of range (31 bits)",0
 e_syntax: .byte "SyntaxError: invalid syntax",0
 e_assign: .byte "SyntaxError: cannot assign to expression",0
 e_unterminated: .byte "SyntaxError: unterminated string literal (detected at line ",5,")",0
+e_xescape: .byte "SyntaxError: (unicode error) truncated \\xXX escape",0
 e_unclosed: .byte "SyntaxError: '(' was never closed",0
 e_unmatched: .byte "SyntaxError: unmatched ')'",0
 e_colon: .byte "SyntaxError: expected ':'",0
