@@ -1,0 +1,620 @@
+; =====================================================================
+; The VM: a stack machine over heap frames. Python calls push a frame
+; object and carry on in the same dispatch loop; the hardware stack never
+; grows with Python's.
+;
+; Frame object: header, FR_CODE (4), FR_PREV (4, 0 = the base frame),
+; FR_IP and FR_SP (2 each, offsets saved while a callee runs), then
+; nlocals local cells (0 = unbound), then the value stack.
+;
+; While a frame runs, its state is in the direct page: vm_ip, vm_sp,
+; vm_fp, vm_co, vm_bc, vm_k. Opcode handlers run A16 I16 and end with
+; `jmp vm_next`; they may clobber any register.
+; =====================================================================
+
+; Run the code object p0 in a new base frame, until it returns.
+; Entry A16 I16; exit A16 I16. Everything clobbered.
+vm_run:
+        tsc
+        sta vm_s0
+        stz vm_fp
+        stz vm_fp+2
+        stz vm_depth
+        stz bi_argc
+        lda p0
+        sta p1
+        lda p0+2
+        sta p1+2
+        jmp vm_push
+
+; Push a frame for the code object p1, taking bi_argc arguments from
+; [bi_args] (on the caller's stack, with the callee just below them).
+; The caller's stack loses the callee and the arguments.
+; Entry A16 I16; exit: to vm_next.
+vm_push:
+        lda vm_depth
+        cmp vm_limit
+        bcc @ok
+        ldx #e_recursion & $FFFF
+        jmp ts_raise
+@ok:    ldy #CO_NLOCALS         ; frame size: 16 + 4 * (locals + stack)
+        lda [p1],y
+        and #$00FF
+        sta t3
+        ldy #CO_STACK
+        lda [p1],y
+        and #$00FF
+        clc
+        adc t3
+        asl a
+        asl a
+        adc #FR_LOCALS
+        ldx #TY_FRAME
+        jsr ts_alloc            ; p0 = the frame
+        ldy #FR_CODE
+        lda p1
+        sta [p0],y
+        iny
+        iny
+        lda p1+2
+        sta [p0],y
+        ldy #FR_PREV
+        lda vm_fp
+        sta [p0],y
+        iny
+        iny
+        lda vm_fp+2
+        sta [p0],y
+        ldx #$0000              ; locals: the arguments, then unbound
+        ldy #FR_LOCALS
+@arg:   cpx bi_argc
+        beq @unb
+        phy
+        txa
+        asl a
+        asl a
+        tay
+        lda [bi_args],y
+        sta t2
+        iny
+        iny
+        lda [bi_args],y
+        sta t2+2
+        ply
+        lda t2
+        sta [p0],y
+        iny
+        iny
+        lda t2+2
+        sta [p0],y
+        iny
+        iny
+        inx
+        bra @arg
+@unb:   lda t3                  ; Y = the end of the locals
+        asl a
+        asl a
+        adc #FR_LOCALS
+        sta t2
+@clr:   cpy t2
+        beq @save
+        lda #$0000
+        sta [p0],y
+        iny
+        iny
+        bra @clr
+@save:  lda vm_fp+2             ; the caller (if any) resumes after the call
+        beq @switch
+        ldy #FR_IP
+        lda vm_ip
+        sec
+        sbc vm_co
+        sta [vm_fp],y
+        lda bi_args             ; its stack: without the callee and arguments
+        sec
+        sbc #4
+        sbc vm_fp
+        ldy #FR_SP
+        sta [vm_fp],y
+@switch:
+        inc vm_depth
+        lda p0
+        sta vm_fp
+        lda p0+2
+        sta vm_fp+2
+        lda p1
+        sta vm_co
+        lda p1+2
+        sta vm_co+2
+        jsr vm_regs
+        lda vm_bc
+        sta vm_ip
+        lda vm_bc+2
+        sta vm_ip+2
+        lda t2                  ; the stack starts after the locals
+        clc
+        adc vm_fp
+        sta vm_sp
+        lda vm_fp+2
+        sta vm_sp+2
+        jmp vm_next
+
+; vm_k and vm_bc for the code object vm_co.
+; Entry A16 I16; exit A16 I16. A, Y clobbered.
+vm_regs:
+        lda vm_co+2
+        sta vm_k+2
+        sta vm_bc+2
+        lda vm_co
+        clc
+        adc #CO_CONSTS
+        sta vm_k
+        ldy #CO_BC
+        lda [vm_co],y
+        clc
+        adc vm_co
+        sta vm_bc
+        rts
+
+; ---- the dispatch loop ---------------------------------------------------
+vm_next:
+        lda [vm_ip]
+        and #$00FF
+        asl a
+        tax
+        jmp (vm_ops,x)
+
+vm_ops: .word op_load_const & $FFFF, op_load_global & $FFFF
+        .word op_store_global & $FFFF, op_load_fast & $FFFF
+        .word op_store_fast & $FFFF, op_pop_top & $FFFF
+        .word op_dup_top & $FFFF, op_rot_two & $FFFF
+        .word op_rot_three & $FFFF, op_binary & $FFFF
+        .word op_neg & $FFFF, op_pos & $FFFF, op_not & $FFFF
+        .word op_jump & $FFFF, op_pop_jump_if_false & $FFFF
+        .word op_jump_if_false_or_pop & $FFFF
+        .word op_jump_if_true_or_pop & $FFFF, op_call & $FFFF
+        .word op_return & $FFFF, op_print_expr & $FFFF
+        .word op_make_function & $FFFF
+        .assert * - vm_ops = OP_COUNT * 2, "an opcode without a handler"
+
+; Advance vm_ip by 1, 2 or 3 and dispatch.
+vm_next1:
+        inc vm_ip
+        jmp vm_next
+vm_next2:
+        inc vm_ip
+        inc vm_ip
+        jmp vm_next
+vm_next3:
+        lda vm_ip
+        clc
+        adc #3
+        sta vm_ip
+        jmp vm_next
+
+; Push r0 and dispatch with vm_ip advanced by 1 / 2 / 3.
+vm_push_r0_1:
+        jsr vm_push_r0
+        bra vm_next1
+vm_push_r0_2:
+        jsr vm_push_r0
+        bra vm_next2
+vm_push_r0_3:
+        jsr vm_push_r0
+        bra vm_next3
+
+; Push the cell r0.
+; Entry A16 I16; exit A16 I16. A, Y clobbered.
+vm_push_r0:
+        lda r0
+        sta [vm_sp]
+        ldy #2
+        lda r0+2
+        sta [vm_sp],y
+        lda vm_sp
+        clc
+        adc #4
+        sta vm_sp
+        rts
+
+; Pop a cell into t0.
+; Entry A16 I16; exit A16 I16. A, Y clobbered.
+vm_pop_t0:
+        lda vm_sp
+        sec
+        sbc #4
+        sta vm_sp
+        lda [vm_sp]
+        sta t0
+        ldy #2
+        lda [vm_sp],y
+        sta t0+2
+        rts
+
+; ---- opcodes ---------------------------------------------------------------
+
+op_load_const:
+        ldy #1
+        lda [vm_ip],y
+        asl a
+        asl a
+        tay
+        lda [vm_k],y
+        sta r0
+        iny
+        iny
+        lda [vm_k],y
+        sta r0+2
+        bra vm_push_r0_3
+
+op_load_global:
+        ldy #1
+        lda [vm_ip],y
+        sta err_name
+        asl a
+        asl a
+        tax
+        lda f:nm_globals,x
+        sta r0
+        lda f:nm_globals+2,x
+        sta r0+2
+        ora r0
+        bne vm_push_r0_3
+        ldx #e_name & $FFFF
+        jmp ts_raise
+
+op_store_global:
+        jsr vm_pop_t0
+        ldy #1
+        lda [vm_ip],y
+        asl a
+        asl a
+        tax
+        lda t0
+        sta f:nm_globals,x
+        lda t0+2
+        sta f:nm_globals+2,x
+        jmp vm_next3
+
+op_load_fast:
+        ldy #1
+        lda [vm_ip],y
+        asl a
+        asl a
+        adc #FR_LOCALS
+        tay
+        lda [vm_fp],y
+        sta r0
+        iny
+        iny
+        lda [vm_fp],y
+        sta r0+2
+        ora r0
+        beq @unb
+        jmp vm_push_r0_3
+@unb:
+        ldy #1                  ; unbound: the local's name is in the code
+        lda [vm_ip],y
+        asl a
+        sta t2
+        ldy #CO_NCONSTS
+        lda [vm_co],y
+        asl a
+        asl a
+        adc t2
+        adc #CO_CONSTS
+        tay
+        lda [vm_co],y
+        sta err_name
+        ldx #e_unbound & $FFFF
+        jmp ts_raise
+
+op_store_fast:
+        jsr vm_pop_t0
+        ldy #1
+        lda [vm_ip],y
+        asl a
+        asl a
+        adc #FR_LOCALS
+        tay
+        lda t0
+        sta [vm_fp],y
+        iny
+        iny
+        lda t0+2
+        sta [vm_fp],y
+        jmp vm_next3
+
+op_pop_top:
+        lda vm_sp
+        sec
+        sbc #4
+        sta vm_sp
+        jmp vm_next1
+
+op_dup_top:
+        lda vm_sp
+        sec
+        sbc #4
+        sta p2
+        lda vm_sp+2
+        sta p2+2
+        lda [p2]
+        sta r0
+        ldy #2
+        lda [p2],y
+        sta r0+2
+        jmp vm_push_r0_1
+
+; [a b] -> [b a]
+op_rot_two:
+        lda vm_sp
+        sec
+        sbc #8
+        sta p2
+        lda vm_sp+2
+        sta p2+2
+        ldy #0
+        jsr vm_swap4
+        jmp vm_next1
+
+; [a b c] -> [c a b]
+op_rot_three:
+        lda vm_sp
+        sec
+        sbc #12
+        sta p2
+        lda vm_sp+2
+        sta p2+2
+        ldy #4                  ; [a b c] -> [a c b]
+        jsr vm_swap4
+        ldy #0                  ; -> [c a b]
+        jsr vm_swap4
+        jmp vm_next1
+
+; Swap the cells at [p2]+Y and [p2]+Y+4.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+vm_swap4:
+        jsr @word
+@word:  lda [p2],y
+        tax
+        iny
+        iny
+        iny
+        iny
+        lda [p2],y
+        pha
+        txa
+        sta [p2],y
+        dey
+        dey
+        dey
+        dey
+        pla
+        sta [p2],y
+        iny
+        iny
+        rts
+
+op_binary:
+        lda vm_sp               ; t0 = a, t1 = b, popped
+        sec
+        sbc #8
+        sta vm_sp
+        lda [vm_sp]
+        sta t0
+        ldy #2
+        lda [vm_sp],y
+        sta t0+2
+        iny
+        iny
+        lda [vm_sp],y
+        sta t1
+        iny
+        iny
+        lda [vm_sp],y
+        sta t1+2
+        ldy #1
+        lda [vm_ip],y
+        and #$00FF
+        jsr ts_binary
+        jmp vm_push_r0_2
+
+op_neg:
+        jsr vm_pop_t0
+        jsr ts_neg
+        jmp vm_push_r0_1
+
+op_pos:
+        jsr vm_pop_t0
+        jsr ts_pos
+        jmp vm_push_r0_1
+
+op_not:
+        jsr vm_pop_t0
+        jsr ts_truth
+        beq @f
+        lda #C_FALSE
+        bra @r
+@f:     lda #C_TRUE
+@r:     sta r0
+        stz r0+2
+        jmp vm_push_r0_1
+
+op_jump:
+        ldy #1
+        lda [vm_ip],y
+        clc
+        adc vm_bc
+        sta vm_ip
+        jmp vm_next
+
+op_pop_jump_if_false:
+        jsr vm_pop_t0
+        jsr ts_truth
+        beq op_jump
+        jmp vm_next3
+
+op_jump_if_false_or_pop:
+        jsr vm_peek_t0
+        jsr ts_truth
+        beq op_jump
+        bra vm_pop_next3
+
+op_jump_if_true_or_pop:
+        jsr vm_peek_t0
+        jsr ts_truth
+        bne op_jump
+vm_pop_next3:
+        lda vm_sp
+        sec
+        sbc #4
+        sta vm_sp
+        jmp vm_next3
+
+; t0 = the top cell, left on the stack.
+; Entry A16 I16; exit A16 I16. A, Y clobbered.
+vm_peek_t0:
+        lda vm_sp
+        sec
+        sbc #4
+        sta p2
+        lda vm_sp+2
+        sta p2+2
+        lda [p2]
+        sta t0
+        ldy #2
+        lda [p2],y
+        sta t0+2
+        rts
+
+op_call:
+        ldy #1                  ; argc, and where the arguments start
+        lda [vm_ip],y
+        and #$00FF
+        sta bi_argc
+        asl a
+        asl a
+        sta t2
+        lda vm_sp
+        sec
+        sbc t2
+        sta bi_args
+        lda vm_sp+2
+        sta bi_args+2
+        lda bi_args             ; the callee, just below them
+        sec
+        sbc #4
+        sta p2
+        lda vm_sp+2
+        sta p2+2
+        lda [p2]
+        sta t0
+        ldy #2
+        lda [p2],y
+        sta t0+2
+        inc vm_ip               ; the caller resumes after the call
+        inc vm_ip
+        lda t0+2
+        bne @obj
+        lda t0
+        sec
+        sbc #C_BUILTIN
+        bcc @notcall
+        cmp #BI_N*4
+        bcs @notcall
+        lsr a
+        tax
+        jsr (bi_table,x)        ; r0 = the result
+        lda bi_args             ; drop the callee and arguments, push r0
+        sec
+        sbc #4
+        sta vm_sp
+        jsr vm_push_r0
+        jmp vm_next
+@obj:   lda t0                  ; a function object
+        sta p2
+        lda t0+2
+        sta p2+2
+        lda [p2]
+        and #$00FF
+        cmp #TY_FUNC
+        bne @notcall
+        ldy #4
+        lda [p2],y
+        sta p1
+        iny
+        iny
+        lda [p2],y
+        sta p1+2
+        ldy #CO_NARGS
+        lda [p1],y
+        and #$00FF
+        cmp bi_argc
+        beq @push
+        jmp vm_argcount
+@push:  jmp vm_push
+@notcall:
+        ldx #e_notcallable & $FFFF
+        lda t0
+        sta err_a
+        lda t0+2
+        sta err_a+2
+        jmp ts_raise
+
+op_return:
+        jsr vm_pop_t0
+        dec vm_depth
+        ldy #FR_PREV
+        lda [vm_fp],y
+        tax
+        iny
+        iny
+        lda [vm_fp],y
+        bne @resume
+        lda vm_s0               ; the base frame: leave the VM
+        tcs
+        rts
+@resume:
+        sta vm_fp+2
+        stx vm_fp
+        ldy #FR_CODE
+        lda [vm_fp],y
+        sta vm_co
+        iny
+        iny
+        lda [vm_fp],y
+        sta vm_co+2
+        jsr vm_regs
+        ldy #FR_IP
+        lda [vm_fp],y
+        clc
+        adc vm_co
+        sta vm_ip
+        lda vm_co+2
+        sta vm_ip+2
+        ldy #FR_SP
+        lda [vm_fp],y
+        clc
+        adc vm_fp
+        sta vm_sp
+        lda vm_fp+2
+        sta vm_sp+2
+        lda t0
+        sta r0
+        lda t0+2
+        sta r0+2
+        jsr vm_push_r0
+        jmp vm_next
+
+op_print_expr:
+        jsr vm_pop_t0
+        jmp vm_next1
+
+op_make_function:
+        jmp vm_next3
+
+; TypeError: the function was given the wrong number of arguments.
+vm_argcount:
+        ldx #e_syntax & $FFFF
+        jmp ts_raise

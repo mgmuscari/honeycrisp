@@ -20,6 +20,11 @@ rom_files!(
     "threadsnake/defs.s",
     "threadsnake/bridge.s",
     "threadsnake/repl.s",
+    "threadsnake/objects.s",
+    "threadsnake/lexer.s",
+    "threadsnake/compiler.s",
+    "threadsnake/vm.s",
+    "threadsnake/builtins.s",
 );
 
 /// `SOURCE` line number (1-based) -> "file:line".
@@ -242,6 +247,56 @@ mod tests {
         for (name, text) in FILES {
             assert!(text.ends_with('\n'), "{name}");
         }
+    }
+
+    /// Threadsnake runs with D = $0800 and DBR = $FE, and the assembler
+    /// sizes operands by value. Two mistakes assemble silently: a direct-
+    /// page name indexed by Y (only LDX/STX have dp,Y; the rest become
+    /// absolute, in bank $FE), and a bank-0 address above the direct page
+    /// without `f:` (absolute, so bank $FE too).
+    #[test]
+    fn threadsnake_operands_suit_native_mode() {
+        let img = assemble(SOURCE, 0xFE_0000, 0x2_0000, 0xFF).unwrap();
+        let no_data = ["jsr", "jmp", "jsl", "jml", "brl", "bra", "bcc", "bcs", "beq", "bne", "bmi", "bpl", "bvc", "bvs", "pea", "mvn", "mvp"];
+        let mut bad = Vec::new();
+        for (name, text) in FILES.iter().filter(|(n, _)| n.starts_with("threadsnake/") && !n.ends_with("bridge.s")) {
+            for (n, raw) in text.lines().enumerate() {
+                let mut code = raw.trim();
+                if let Some(i) = code.find(';').filter(|_| !code.contains('\'')) {
+                    code = code[..i].trim();
+                }
+                if let Some((l, rest)) = code.split_once(':').filter(|(l, _)| !l.contains(' ') && !l.is_empty()) {
+                    if l != "f" && l != "a" && l != "z" {
+                        code = rest.trim();
+                    }
+                }
+                let (mn, operand) = code.split_once(char::is_whitespace).map_or((code, ""), |(m, o)| (m, o.trim()));
+                let mn = mn.to_ascii_lowercase();
+                if mn.len() != 3 || mn.starts_with('.') || operand.is_empty() || no_data.contains(&mn.as_str()) {
+                    continue;
+                }
+                if operand.starts_with(['#', '[', '(']) || operand.starts_with("f:") || operand.starts_with("a:") || operand.starts_with("z:") {
+                    continue;
+                }
+                let (expr, idx) = match operand.rsplit_once(',') {
+                    Some((e, i)) => (e.trim(), i.trim().to_ascii_lowercase()),
+                    None => (operand, String::new()),
+                };
+                if idx == "s" {
+                    continue;
+                }
+                let ident: String = expr.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                let Some(&v) = img.symbols.get(&ident) else { continue };
+                let at = format!("{name}:{}: {}", n + 1, raw.trim());
+                if v < 0x100 && idx == "y" && mn != "ldx" && mn != "stx" {
+                    bad.push(format!("{at}  (direct page,Y assembles absolute)"));
+                }
+                if (0x100..=0xFFFF).contains(&v) {
+                    bad.push(format!("{at}  (bank-0 address needs f:)"));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 
     #[test]

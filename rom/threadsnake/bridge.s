@@ -17,6 +17,7 @@ br_fn   = $0008FE           ; index into br_tab
 BR_COUT  = br_cout & $FFFF
 BR_RDKEY = br_rdkey & $FFFF
 BR_GETLN = br_getln & $FFFF
+BR_RAMSIZE = br_ramsize & $FFFF
 
         .org $FFF000
 
@@ -45,6 +46,12 @@ br_getln:
         rep #$30
         sta f:br_a
         lda #$0004
+        bra br_go
+br_ramsize:                     ; returns A = the number of RAM banks
+        php
+        rep #$30
+        sta f:br_a
+        lda #$0006
 ; A16 I16 here; the caller's P is on the stack.
 br_go:  sta f:br_fn
         phy
@@ -87,4 +94,10 @@ br_go:  sta f:br_fn
         lda f:br_a
         plp
         rtl
-br_tab: .word cout, rdkey, getln1
+br_tab: .word cout, rdkey, getln1, br_banks
+
+; Palimpsest's ramsize leaves the count of RAM banks in cnt.
+br_banks:
+        jsr ramsize
+        lda cnt
+        rts

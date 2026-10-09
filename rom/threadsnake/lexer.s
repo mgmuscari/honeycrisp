@@ -1,0 +1,596 @@
+; =====================================================================
+; The lexer: source text to tokens, Python's way -- INDENT and DEDENT
+; from leading whitespace, NEWLINE at the end of each logical line (none
+; inside brackets, none for blank or comment-only lines), keywords as
+; the first interned names.
+; =====================================================================
+
+; Start on the zero-terminated source at p1.
+; Entry A16 I16; exit A16 I16. A clobbered.
+lx_init:
+        lda p1
+        sta lx_pos
+        lda p1+2
+        sta lx_pos+2
+        lda #$0001
+        sta lx_bol
+        sta lx_lastnl
+        stz lx_paren
+        stz lx_isp
+        stz lx_ind
+        stz lx_pend
+        rts
+
+; Read the next token into tk (and tk_val).
+; Entry A16 I16; exit A16 I16. A, X, Y, p1, p2 clobbered.
+lx_next:
+        lda lx_pend
+        beq @nopend
+        dec lx_pend
+        lda #T_DEDENT
+        sta tk
+        rts
+@nopend:
+        lda lx_bol
+        beq @scan
+        jsr lx_indent
+        bcc @scan
+        rts
+@scan:  lda [lx_pos]
+        and #$00FF
+        cmp #' '
+        beq @skip
+        cmp #9                  ; tab
+        beq @skip
+        cmp #13                 ; carriage return
+        beq @skip
+        cmp #12                 ; form feed
+        beq @skip
+        cmp #'#'
+        bne @notcom
+        jsr lx_to_eol
+        bra @scan
+@skip:  inc lx_pos
+        bra @scan
+@notcom:
+        cmp #'\\'
+        bne @notbs
+        ldy #1                  ; backslash-newline joins lines
+        lda [lx_pos],y
+        and #$00FF
+        cmp #10
+        bne @other1
+        inc lx_pos
+        inc lx_pos
+        bra @scan
+@notbs: cmp #10
+        bne @notnl
+        inc lx_pos
+        lda lx_paren
+        bne @scan               ; inside brackets a newline is a space
+        lda #$0001
+        sta lx_bol
+        sta lx_lastnl
+        lda #T_NEWLINE
+        sta tk
+        rts
+@notnl: cmp #0
+        bne @token
+        lda lx_lastnl           ; end of the source: NEWLINE, DEDENTs, EOF
+        bne @eof
+        lda #$0001
+        sta lx_lastnl
+        lda #T_NEWLINE
+        sta tk
+        rts
+@eof:   lda lx_isp
+        beq @end
+        dec lx_isp
+        dec lx_isp
+        lda #T_DEDENT
+        sta tk
+        rts
+@end:   lda #T_EOF
+        sta tk
+        rts
+@other1:
+        lda #'\\'
+@token: stz lx_lastnl
+        jsr lx_isdigit
+        bcc @notdig
+        jmp lx_number
+@notdig:
+        jsr lx_isident
+        bcc @notid
+        jmp lx_name
+@notid: cmp #'"'
+        beq @str
+        cmp #$27                ; '
+        bne @op
+@str:   jmp lx_string
+@op:    jmp lx_operator
+
+; Skip to the end of the line (the newline itself stays).
+; Entry A16 I16; exit A16 I16. A clobbered.
+lx_to_eol:
+@l:     lda [lx_pos]
+        and #$00FF
+        beq @x
+        cmp #10
+        beq @x
+        inc lx_pos
+        bra @l
+@x:     rts
+
+; At the start of a line: skip blank and comment-only lines, then
+; compare the indentation with the open blocks. Carry set when that
+; makes a token (INDENT, or DEDENTs with lx_pend holding the rest).
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+lx_indent:
+        stz lx_bol
+@line:  ldx #$0000              ; column
+        ldy #$0000
+@ws:    lda [lx_pos],y
+        and #$00FF
+        cmp #' '
+        bne @nsp
+        inx
+        iny
+        bra @ws
+@nsp:   cmp #9                  ; tab: to the next multiple of 8
+        bne @ntab
+        txa
+        ora #$0007
+        inc a
+        tax
+        iny
+        bra @ws
+@ntab:  cmp #13
+        beq @cr
+        cmp #12
+        bne @nff
+@cr:    iny
+        bra @ws
+@nff:   cmp #'#'
+        bne @ncom
+@com:   iny                     ; a comment-only line
+        lda [lx_pos],y
+        and #$00FF
+        beq @ncom
+        cmp #10
+        bne @com
+@ncom:  cmp #10
+        bne @nblank
+        tya                     ; a blank line: skip it
+        sec
+        adc lx_pos
+        sta lx_pos
+        bra @line
+@nblank:
+        cmp #0
+        bne @content
+        tya                     ; end of the source: lx_next dedents
+        clc
+        adc lx_pos
+        sta lx_pos
+        clc
+        rts
+@content:
+        tya
+        clc
+        adc lx_pos
+        sta lx_pos
+        txa
+        cmp lx_ind
+        bne @change
+        clc
+        rts
+@change:
+        bcc @dedent
+        ldx lx_isp              ; deeper: push the old level
+        cpx #LX_MAX_INDENT*2
+        bcs @toodeep
+        pha
+        lda lx_ind
+        sta f:lx_indents,x
+        inx
+        inx
+        stx lx_isp
+        pla
+        sta lx_ind
+        lda #T_INDENT
+        sta tk
+        sec
+        rts
+@toodeep:
+        ldx #e_toodeep & $FFFF
+        jmp ts_raise
+@dedent:
+        sta nm_c                ; the new column
+        stz lx_pend
+@pop:   ldx lx_isp
+        beq @bad
+        dex
+        dex
+        stx lx_isp
+        lda f:lx_indents,x
+        sta lx_ind
+        inc lx_pend
+        lda nm_c
+        cmp lx_ind
+        bcc @pop
+        bne @bad
+        dec lx_pend             ; this one is delivered now
+        lda #T_DEDENT
+        sta tk
+        sec
+        rts
+@bad:   ldx #e_dedent & $FFFF
+        jmp ts_raise
+
+; Carry set when the character in A is a decimal digit.
+; Entry A16 I16; exit A16 I16. A preserved.
+lx_isdigit:
+        cmp #'0'
+        bcc @no
+        cmp #'9'+1
+        bcs @no
+        sec
+        rts
+@no:    clc
+        rts
+
+; Carry set when A can start a name (with digits: when it can continue one).
+; Entry A16 I16; exit A16 I16. A preserved.
+lx_isident:
+        cmp #'_'
+        beq @yes
+        cmp #'A'
+        bcc @no
+        cmp #'Z'+1
+        bcc @yes
+        cmp #'a'
+        bcc @no
+        cmp #'z'+1
+        bcs @no
+@yes:   sec
+        rts
+@no:    clc
+        rts
+
+; An integer literal: decimal, or hex after 0x. tk_val = its value,
+; unsigned, at most $40000000 (so its negation is still an int).
+; Entry A16 I16, A = the first character; exit A16 I16. A, X, Y clobbered.
+lx_number:
+        stz tk_val
+        stz tk_val+2
+        ldy #$0000
+        cmp #'0'
+        bne @dec
+        ldy #1
+        lda [lx_pos],y
+        and #$00DF              ; upper case
+        cmp #'X'
+        beq @hex
+        ldy #$0000
+@dec:   lda [lx_pos],y
+        and #$00FF
+        cmp #'_'
+        beq @dnext
+        jsr lx_isdigit
+        bcc @done
+        and #$000F
+        pha
+        jsr lx_times10
+        pla
+        clc
+        adc tk_val
+        sta tk_val
+        bcc @dchk
+        inc tk_val+2
+@dchk:  jsr lx_toobig
+@dnext: iny
+        bra @dec
+@hex:   iny                     ; past the x
+        bra @hget
+@hnext: iny
+@hget:  lda [lx_pos],y
+        and #$00FF
+        cmp #'_'
+        beq @hnext
+        jsr lx_isdigit
+        bcs @hdig
+        and #$00DF
+        cmp #'A'
+        bcc @done
+        cmp #'F'+1
+        bcs @done
+        sbc #'A'-10-1           ; carry clear here: subtracts one more
+        bra @hval
+@hdig:  and #$000F
+@hval:  ldx tk_val+2            ; room for four more bits?
+        cpx #$0400
+        bcs lx_ovf
+        ldx #4
+@hsh:   asl tk_val
+        rol tk_val+2
+        dex
+        bne @hsh
+        ora tk_val
+        sta tk_val
+        jsr lx_toobig
+        bra @hnext
+@done:  lda [lx_pos],y          ; a letter straight after is not a number
+        and #$00FF
+        jsr lx_isident
+        bcs @bad
+        tya
+        clc
+        adc lx_pos
+        sta lx_pos
+        lda #T_INT
+        sta tk
+        rts
+@bad:   ldx #e_syntax & $FFFF
+        jmp ts_raise
+
+; tk_val = tk_val * 10, or OverflowError when that passes $40000000.
+; Entry A16 I16; exit A16 I16. A clobbered.
+lx_times10:
+        lda tk_val+2            ; at most $06666666 can be multiplied
+        cmp #$0666
+        bcc @ok
+        bne lx_ovf
+        lda tk_val
+        cmp #$6667
+        bcs lx_ovf
+@ok:    asl tk_val              ; x2
+        rol tk_val+2
+        lda tk_val+2
+        pha
+        lda tk_val
+        asl tk_val              ; x8
+        rol tk_val+2
+        asl tk_val
+        rol tk_val+2
+        clc
+        adc tk_val
+        sta tk_val
+        pla
+        adc tk_val+2
+        sta tk_val+2
+        rts
+
+; OverflowError when tk_val is past $40000000.
+; Entry A16 I16; exit A16 I16. A clobbered.
+lx_toobig:
+        lda tk_val+2
+        cmp #$4000
+        bcc @ok
+        bne lx_ovf
+        lda tk_val
+        bne lx_ovf
+@ok:    rts
+lx_ovf: ldx #e_overflow & $FFFF
+        jmp ts_raise
+
+; A name or keyword.
+; Entry A16 I16; exit A16 I16. A, X, Y, p1, p2 clobbered.
+lx_name:
+        ldy #$0000
+@l:     iny
+        lda [lx_pos],y
+        and #$00FF
+        jsr lx_isident
+        bcs @l
+        jsr lx_isdigit
+        bcs @l
+        lda lx_pos
+        sta p1
+        lda lx_pos+2
+        sta p1+2
+        tya
+        clc
+        adc lx_pos
+        sta lx_pos
+        tya
+        jsr ts_intern
+        cmp #KW_N
+        bcs @name
+        adc #T_KW
+        sta tk
+        rts
+@name:  sta tk_val
+        stz tk_val+2
+        lda #T_NAME
+        sta tk
+        rts
+
+; A string literal, quoted with the character in A: tk_val = a new str.
+; Entry A16 I16; exit A16 I16. A, X, Y, p0 clobbered.
+lx_string:
+        sta lx_c
+        stz lx_st
+        jsr lx_strscan          ; count
+        lda lx_n
+        cmp #HEAP_BANK_END-16
+        bcc @fits
+        ldx #e_memory & $FFFF
+        jmp ts_raise
+@fits:  clc
+        adc #6+3
+        and #$FFFC
+        ldx #TY_STR
+        jsr ts_alloc
+        ldy #4
+        lda lx_n
+        sta [p0],y
+        inc lx_st
+        jsr lx_strscan          ; store
+        tya
+        clc
+        adc lx_pos
+        sta lx_pos
+        lda p0
+        sta tk_val
+        lda p0+2
+        sta tk_val+2
+        lda #T_STR
+        sta tk
+        rts
+
+; Read the string literal at lx_pos (quote character lx_c): lx_n = its
+; length after escapes; with lx_st set, its characters also go to [p0]+6.
+; Returns Y = the offset just past the closing quote.
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+lx_strscan:
+        stz lx_n
+        ldy #1
+@l:     lda [lx_pos],y
+        and #$00FF
+        beq @unterm
+        cmp #10
+        beq @unterm
+        iny
+        cmp lx_c
+        beq @done
+        cmp #'\\'
+        bne @put
+        lda [lx_pos],y          ; an escape
+        and #$00FF
+        beq @unterm
+        iny
+        cmp #10                 ; backslash-newline: nothing
+        beq @l
+        ldx #$0000
+@e:     sta lx_e              ; the escaped character
+        lda lx_esc,x
+        and #$00FF
+        beq @unknown
+        cmp lx_e
+        beq @known
+        inx
+        inx
+        lda lx_e
+        and #$00FF
+        bra @e
+@known: lda lx_esc+1,x
+        bra @put
+@unknown:                       ; kept as written, backslash and all
+        lda #'\\'
+        jsr @emit
+        lda lx_e
+@put:   jsr @emit
+        bra @l
+@done:  rts
+@unterm:
+        ldx #e_unterminated & $FFFF
+        jmp ts_raise
+@emit:  and #$00FF
+        ldx lx_st
+        beq @count
+        phy
+        pha
+        lda lx_n
+        clc
+        adc #6
+        tay
+        pla
+        M8
+        sta [p0],y
+        M16
+        ply
+@count: inc lx_n
+        rts
+
+; escape character, its value
+lx_esc: .byte 'n',10, 't',9, 'r',13, '0',0, $5C,$5C, $27,$27, '"','"'
+        .byte 0
+
+; Punctuation and operators.
+; Entry A16 I16, A = the first character; exit A16 I16. A, X, Y clobbered.
+lx_operator:
+        sta lx_c
+        ldx #$0000
+@find:  lda lx_ops,x            ; character, token, token with '=' after
+        and #$00FF
+        beq @other
+        cmp lx_c
+        beq @hit
+        inx
+        inx
+        inx
+        bra @find
+@hit:   inc lx_pos
+        lda lx_ops+1,x
+        and #$00FF
+        sta tk
+        lda lx_ops+2,x          ; is there a form with '=' after?
+        and #$00FF
+        beq @brackets
+        sta nm_c
+        lda [lx_pos]
+        and #$00FF
+        cmp #'='
+        bne @brackets
+        inc lx_pos
+        lda nm_c
+        sta tk
+@brackets:
+        lda tk
+        cmp #T_LPAR
+        bne @rpar
+        lda lx_paren
+        cmp #200
+        bcs @nest
+        inc lx_paren
+        rts
+@rpar:  cmp #T_RPAR
+        bne @slash
+        lda lx_paren
+        beq @x
+        dec lx_paren
+@x:     rts
+@slash: cmp #T_DSLASH           ; a lone '/' is not in the language
+        bne @x
+        lda [lx_pos]
+        and #$00FF
+        cmp #'/'
+        bne @other1
+        inc lx_pos
+        lda [lx_pos]
+        and #$00FF
+        cmp #'='
+        bne @x
+        inc lx_pos
+        lda #T_DSLASHEQ
+        sta tk
+        rts
+@other1:
+        lda #T_OTHER
+        sta tk
+        rts
+@other: inc lx_pos
+        lda #T_OTHER
+        sta tk
+        rts
+@nest:  ldx #e_parens & $FFFF
+        jmp ts_raise
+
+; character, its token, its token when '=' follows (0: none).
+; '/' is half of '//', finished in lx_operator.
+lx_ops: .byte '(', T_LPAR, 0
+        .byte ')', T_RPAR, 0
+        .byte ',', T_COMMA, 0
+        .byte ':', T_COLON, 0
+        .byte ';', T_SEMI, 0
+        .byte '+', T_PLUS, T_PLUSEQ
+        .byte '-', T_MINUS, T_MINUSEQ
+        .byte '*', T_STAR, T_STAREQ
+        .byte '%', T_PERCENT, T_PERCENTEQ
+        .byte '/', T_DSLASH, 0
+        .byte '=', T_ASSIGN, T_EQ
+        .byte '<', T_LT, T_LE
+        .byte '>', T_GT, T_GE
+        .byte '!', T_OTHER, T_NE
+        .byte 0

@@ -4,10 +4,11 @@ use honeycrisp::{asm::assemble, rom::SOURCE};
 
 fn main() {
     let filter = std::env::args().nth(1).unwrap_or_default();
-    let img = assemble(SOURCE, 0xFE_0000, 0x2_0000, 0xFF).unwrap_or_else(|e| {
-        for e in e { eprintln!("{e}"); }
+    if let Err(e) = honeycrisp::rom::image() {
+        eprintln!("{e}");
         std::process::exit(1)
-    });
+    }
+    let img = assemble(SOURCE, 0xFE_0000, 0x2_0000, 0xFF).unwrap();
     let mut syms: Vec<_> = img.symbols.iter().filter(|(k, _)| k.contains(&filter)).collect();
     syms.sort_by_key(|&(k, &v)| (v, k.clone()));
     for (k, v) in syms { println!("{v:06X} {k}"); }

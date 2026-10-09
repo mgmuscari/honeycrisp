@@ -11,20 +11,262 @@
 ;     can be read with absolute addressing), S in $0900-$1FFF.
 ;   * M and X are 16-bit unless a routine's comment says otherwise. Each
 ;     routine's comment states its widths on entry and exit; `.a16/.i16`
-;     follow every `rep`/`sep`.
+;     follow every `rep`/`sep` (the macros below keep them together).
 ;   * bank 0 above the direct page is reached only with long (f:)
 ;     addressing, because DBR is $FE.
 ;   * Palimpsest's I/O is called only through the bridge (bridge.s).
+;   * a heap object never crosses a bank boundary, so arithmetic on the
+;     low 16 bits of a pointer into one object never needs a carry.
 ; =====================================================================
 
 ; ---- memory map ----
 ts_dp      = $0800          ; the interpreter's direct page (bank 0)
 ts_stack   = $1FFF          ; native stack top; it grows down to $0900
+TS_STACK_LOW = $0B00        ; recursive routines stop with an error below this
 ts_program = $020000        ; program buffer: zero-terminated source
+; bank $03: names and globals, compiler tables, the REPL's source
+nm_entries = $030000        ; per name: text offset in bank 3, length
+nm_globals = $031000        ; per name: its global value (0 = unbound)
+nm_heads   = $032000        ; 256 hash buckets: name index + 1 (0 = empty)
+nm_next    = $032200        ; per name: next name index + 1 in its bucket
+nm_text    = $033000        ; name characters, to $037FFF
+NM_MAX     = 1024
+NM_TEXT_END = $8000
+rp_src     = $038000        ; the REPL's source lines, to $039FFF
+RP_SRC_END = $A000
+lx_indents = $03A000        ; indentation stack: 2 bytes per level
+LX_MAX_INDENT = 100
+cp_units   = $03A100        ; saved outer compile units (cu_size each)
+CP_UNITS_END = $A800
+cp_fixups  = $03B000        ; name references in functions: code offset, name
+CP_FIXUPS_END = $C000
+cp_locals  = $03C000        ; names of locals, 2 bytes each
+CP_LOCALS_END = $C800
+; bank $04: bytecode being compiled, and its constants
+cp_code    = $040000        ; bytecode, to $04BFFF
+CP_CODE_END = $C000
+cp_consts  = $04C000        ; constants, 4 bytes each, to $04FFFF
+HEAP_BANK  = $05            ; the heap: bank $05 up to the top of RAM
+HEAP_BANK_END = $FFFC       ; objects end at or below this in every bank
 
 ; ---- direct page ($0800-$08F7; the bridge owns $08F8-$08FF) ----
 ts_flags   = $00            ; TSF_* bits
 TSF_SERIAL = $01            ; copy output to SCC channel B
+; the VM's registers (24-bit pointers in 4 bytes, top byte 0)
+vm_ip      = $04            ; next bytecode
+vm_sp      = $08            ; next free cell of the value stack
+vm_fp      = $0C            ; current frame (0 = none)
+vm_co      = $10            ; current code object
+vm_bc      = $14            ; its first bytecode
+vm_k       = $18            ; its first constant
+vm_depth   = $1C            ; Python frames running
+vm_s0      = $1E            ; native S when the VM was entered
+; scratch: 32-bit values and 24-bit pointers
+t0         = $20
+t1         = $24
+t2         = $28
+t3         = $2C
+p0         = $30
+p1         = $34
+p2         = $38
+; heap
+hp_ptr     = $3C            ; next free byte (bump allocation)
+hp_end     = $40            ; first bank past the top of RAM
+hp_sz      = $42            ; ts_alloc's size
+hp_ty      = $44            ; and type
+; integer arithmetic
+m0         = $46
+m1         = $4A
+mp         = $4E            ; 8 bytes: 64-bit product
+m_sign     = $56
+; lexer
+lx_pos     = $58            ; next source character
+lx_bol     = $5C            ; nonzero: at the start of a line
+lx_paren   = $5E            ; open brackets
+lx_isp     = $60            ; indentation stack depth, in bytes
+lx_ind     = $62            ; current indentation
+lx_pend    = $64            ; DEDENTs still to deliver
+lx_lastnl  = $66            ; nonzero: the last token was NEWLINE
+tk         = $68            ; current token type
+tk_val     = $6A            ; and value (4 bytes)
+; the compile unit being compiled (saved whole for a nested def)
+cu_first   = $6E
+cu_code0   = $6E            ; its bytecode starts here (offset in bank 4)
+cu_code    = $70            ; next byte goes here
+cu_k0      = $72            ; its constants start here (offset in bank 4)
+cu_nk      = $74            ; constant count
+cu_fix0    = $76            ; its name fixups (offset in bank 3)
+cu_fix     = $78            ; end of them
+cu_loc0    = $7A            ; its local names (offset in bank 3)
+cu_nloc    = $7C            ; local count
+cu_nargs   = $7E
+cu_depth   = $80            ; value stack depth here
+cu_max     = $82            ; deepest it gets
+cu_brk     = $84            ; chain of break jumps to patch ($FFFF: none)
+cu_cont    = $86            ; continue target ($FFFF: not in a loop)
+cu_kind    = $88            ; CU_* below
+cu_name    = $8A            ; function's name index
+cu_size    = $8C - cu_first
+CU_MODULE  = 0
+CU_SINGLE  = 1              ; a REPL line: expression statements echo
+CU_FUNC    = 2
+cp_us      = $8C            ; next free byte of cp_units
+cp_bare    = $8E            ; name index of an expression that was a bare name
+cp_bare_at = $90            ; where its load was emitted
+cp_bare_end = $92           ; and where it ended
+cp_ntgt    = $94            ; assignment targets seen
+cp_tgt     = $96            ; their name indexes (8 x 2 bytes, to $A5)
+CP_MAX_TARGETS = 8
+; names
+nm_count   = $A6
+nm_tp      = $A8            ; next free byte of name text (bank 3 offset)
+nm_len     = $AA
+nm_h       = $AC
+nm_i       = $AE
+nm_c       = $B0
+; builtins
+bi_argc    = $B2
+bi_args    = $B4            ; pointer to the first argument
+r0         = $B8            ; a builtin's result
+; errors
+err_name   = $BC            ; a name index for the message
+err_a      = $BE            ; cells for the message (4 bytes each)
+err_b      = $C2
+err_op     = $C6            ; an operator token
+; decimal conversion
+dec_n      = $C8            ; length
+dec_buf    = $CA            ; 12 bytes, to $D5
+ts_magic   = $D6            ; TS_MAGIC once names and heap are set up
+TS_MAGIC   = $5354
+cp_n       = $D8            ; byte counts, compiler scratch
+cp_t       = $DA
+lx_c       = $DC            ; the character being matched
+vm_limit   = $DE            ; frames allowed (CPython's recursion limit)
+cp_cn      = $E0            ; ts_copy's count
+lx_st      = $E2            ; lx_strscan: nonzero = store the characters
+lx_n       = $E4            ; lx_strscan: characters so far
+lx_e       = $E6            ; lx_strscan: the escaped character
+
+; ---- values: 32-bit cells ----
+; ...1  small int (value << 1 | 1)   ...10 name (index << 2 | 2)
+; ...00 heap pointer, or an immediate below $10000:
+C_NONE     = $04
+C_FALSE    = $08
+C_TRUE     = $0C
+C_BUILTIN  = $40            ; builtin k is C_BUILTIN + 4k
+INT_MAX    = $3FFFFFFF
+
+; heap object header: type, mark, 16-bit size in bytes (header included)
+TY_FREE    = 0
+TY_STR     = 1              ; +4 length (2), +6 characters
+TY_CODE    = 2              ; see compiler.s cp_finish
+TY_FUNC    = 3              ; +4 code object
+TY_FRAME   = 4              ; see vm.s
+; code object fields
+CO_VERSION = 4              ; bytecode format version (byte)
+CO_NARGS   = 5
+CO_NLOCALS = 6
+CO_STACK   = 7
+CO_NAME    = 8              ; name cell, 0 for module code
+CO_NCONSTS = 12
+CO_BC      = 14             ; offset of the bytecode
+CO_CONSTS  = 16
+TS_BC_VERSION = 1
+; frame fields
+FR_CODE    = 4
+FR_PREV    = 8
+FR_IP      = 12             ; saved: offset of the next bytecode in the code object
+FR_SP      = 14             ; saved: offset of the free stack cell in the frame
+FR_LOCALS  = 16
+
+; ---- tokens ----
+T_EOF      = 0
+T_NEWLINE  = 1
+T_INDENT   = 2
+T_DEDENT   = 3
+T_NAME     = 4
+T_INT      = 5
+T_STR      = 6
+T_LPAR     = 7
+T_RPAR     = 8
+T_COMMA    = 9
+T_COLON    = 10
+T_SEMI     = 11
+T_ASSIGN   = 12
+T_PLUS     = 13             ; T_PLUS..T_GE in BINARY operand order
+T_MINUS    = 14
+T_STAR     = 15
+T_DSLASH   = 16
+T_PERCENT  = 17
+T_EQ       = 18
+T_NE       = 19
+T_LT       = 20
+T_LE       = 21
+T_GT       = 22
+T_GE       = 23
+T_PLUSEQ   = 24             ; T_PLUSEQ..T_PERCENTEQ: augmented, same order
+T_MINUSEQ  = 25
+T_STAREQ   = 26
+T_DSLASHEQ = 27
+T_PERCENTEQ = 28
+T_OTHER    = 29             ; a character the language does not use
+T_KW       = 32             ; keyword k (name index k) is T_KW + k
+; keywords: the first names interned (objects.s kw_names)
+KW_FALSE   = 0
+KW_NONE    = 1
+KW_TRUE    = 2
+KW_AND     = 3
+KW_BREAK   = 4
+KW_CONTINUE = 5
+KW_DEF     = 6
+KW_ELIF    = 7
+KW_ELSE    = 8
+KW_IF      = 9
+KW_NOT     = 10
+KW_OR      = 11
+KW_PASS    = 12
+KW_RETURN  = 13
+KW_WHILE   = 14
+KW_GLOBAL  = 15
+KW_N       = 35             ; every Python keyword is reserved
+BI_N       = 7              ; builtins, named after the keywords
+
+; binary operations (OP_BINARY's operand)
+B_ADD      = 0
+B_SUB      = 1
+B_MUL      = 2
+B_FLOORDIV = 3
+B_MOD      = 4
+B_EQ       = 5
+B_NE       = 6
+B_LT       = 7
+B_LE       = 8
+B_GT       = 9
+B_GE       = 10
+
+; ---- bytecode ----
+OP_LOAD_CONST = 0           ; u16 constant index
+OP_LOAD_GLOBAL = 1          ; u16 name index
+OP_STORE_GLOBAL = 2         ; u16 name index
+OP_LOAD_FAST = 3            ; u16 local slot
+OP_STORE_FAST = 4           ; u16 local slot
+OP_POP_TOP = 5
+OP_DUP_TOP = 6
+OP_ROT_TWO = 7
+OP_ROT_THREE = 8
+OP_BINARY  = 9              ; u8 B_*
+OP_NEG     = 10
+OP_POS     = 11
+OP_NOT     = 12
+OP_JUMP    = 13             ; u16 bytecode offset
+OP_POP_JUMP_IF_FALSE = 14   ; u16
+OP_JUMP_IF_FALSE_OR_POP = 15 ; u16
+OP_JUMP_IF_TRUE_OR_POP = 16 ; u16
+OP_CALL    = 17             ; u8 argument count
+OP_RETURN  = 18
+OP_PRINT_EXPR = 19
+OP_MAKE_FUNCTION = 20       ; u16 constant index of a code object
+OP_COUNT   = 21
 
 ; ---- hardware ----
 scc_bcmd   = $00C038        ; SCC channel B command (RR0 on read)

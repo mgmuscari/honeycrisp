@@ -1,10 +1,12 @@
 ; =====================================================================
-; The REPL: the `>>>` prompt, and where Threadsnake is entered.
+; The REPL: the `>>>` prompt, errors, and where Threadsnake is entered.
 ; =====================================================================
         .org $FE0100
 
+RECURSION_LIMIT = 1000      ; frames, as CPython's sys.getrecursionlimit()
+
 ; Entered from the monitor's Y command: emulation mode, any registers.
-; Never returns.
+; Sets up the heap and the names, then runs the REPL. Never returns.
 ts_enter:
         clc
         xce
@@ -16,30 +18,137 @@ ts_enter:
         phk
         plb                     ; DBR = $FE
         stz ts_flags
+        jsl BR_RAMSIZE
+        and #$00FF
+        jsr hp_init
+        jsr nm_init
 ; The read-eval-print loop. A16 I16; never returns.
 ts_repl:
-        ldx #s_prompt & $FFFF
+        lda #ts_stack
+        tcs
+        stz vm_fp
+        stz vm_fp+2
+@line:  ldx #s_prompt & $FFFF
         jsr ts_puts
-        jsl BR_GETLN
+        jsl BR_GETLN            ; X = the length
+        stx cp_n
+        ldx #$0000              ; to rp_src as ASCII, with a newline
         M8
-        ldx #$0000
-@cmp:   lda f:inbuf,x
+@cp:    cpx cp_n
+        beq @end
+        lda f:inbuf,x
         and #$7F
-        cmp s_run,x
-        bne @next
+        sta f:rp_src,x
         inx
-        cpx #s_run_end - s_run
-        bne @cmp
+        bra @cp
+@end:   lda #10
+        sta f:rp_src,x
+        lda #0
+        sta f:rp_src+1,x
         M16
-        ldx #s_hello & $FFFF
-        jsr ts_puts
-@next:  MX16
-        bra ts_repl
+        lda #rp_src & $FFFF
+        sta p1
+        lda #^rp_src
+        sta p1+2
+        lda #CU_SINGLE
+        jsr cp_compile
+        lda #RECURSION_LIMIT
+        sta vm_limit
+        jsr vm_run
+        bra @line
 
 s_prompt: .byte ">>> ",0
-s_run:    .byte "run()",13
-s_run_end:
-s_hello:  .byte "hello",10,0
+
+; ---- errors --------------------------------------------------------------
+
+; Print an exception line and go back to the prompt. X = the message
+; (bank $FE): text with \1 = the name err_name, \2 / \3 = the types of
+; err_a / err_b, \4 = the operator err_op.
+; Entry A16 I16 (I16 needed: X is the message). Never returns.
+ts_raise:
+        MX16
+        lda #ts_stack
+        tcs
+@l:     lda a:0,x
+        and #$00FF
+        beq @end
+        cmp #5
+        bcs @char
+        phx
+        asl a
+        tax
+        jsr (@subs-2,x)
+        plx
+        bra @next
+@char:  jsr ts_putc
+@next:  inx
+        bra @l
+@end:   lda #10
+        jsr ts_putc
+        jmp ts_repl
+@subs:  .word @name & $FFFF, @typea & $FFFF, @typeb & $FFFF, @op & $FFFF
+@name:  lda err_name
+        jmp ts_putname
+@typea: lda err_a
+        sta t0
+        lda err_a+2
+        sta t0+2
+        bra @type
+@typeb: lda err_b
+        sta t0
+        lda err_b+2
+        sta t0+2
+@type:  jsr ts_typename
+        jmp ts_puts
+@op:    lda err_op
+        asl a
+        tax
+        lda op_names,x
+        tax
+        jmp ts_puts
+
+op_names: .word op_add & $FFFF, op_sub & $FFFF, op_mul & $FFFF
+        .word op_fdiv & $FFFF, op_mod & $FFFF, op_eq & $FFFF, op_ne & $FFFF
+        .word op_lt & $FFFF, op_le & $FFFF, op_gt & $FFFF, op_ge & $FFFF
+op_add: .byte "+",0
+op_sub: .byte "-",0
+op_mul: .byte "*",0
+op_fdiv: .byte "//",0
+op_mod: .byte "%",0
+op_eq:  .byte "==",0
+op_ne:  .byte "!=",0
+op_lt:  .byte "<",0
+op_le:  .byte "<=",0
+op_gt:  .byte ">",0
+op_ge:  .byte ">=",0
+
+e_memory: .byte "MemoryError",0
+e_toolong: .byte "MemoryError: the program is too big to compile",0
+e_overflow: .byte "OverflowError: integer out of range (31 bits)",0
+e_syntax: .byte "SyntaxError: invalid syntax",0
+e_assign: .byte "SyntaxError: cannot assign to expression",0
+e_unterminated: .byte "SyntaxError: unterminated string literal",0
+e_parens: .byte "SyntaxError: too many nested parentheses",0
+e_break: .byte "SyntaxError: 'break' outside loop",0
+e_continue: .byte "SyntaxError: 'continue' not properly in loop",0
+e_return: .byte "SyntaxError: 'return' outside function",0
+e_dupparam: .byte "SyntaxError: duplicate argument in function definition",0
+e_indent: .byte "IndentationError: unexpected indent",0
+e_block: .byte "IndentationError: expected an indented block",0
+e_dedent: .byte "IndentationError: unindent does not match any outer indentation level",0
+e_toodeep: .byte "IndentationError: too many levels of indentation",0
+e_compiler_depth: .byte "RecursionError: maximum recursion depth exceeded during compilation",0
+e_recursion: .byte "RecursionError: maximum recursion depth exceeded",0
+e_name: .byte "NameError: name '",1,"' is not defined",0
+e_unbound: .byte "UnboundLocalError: cannot access local variable '",1,"' where it is not associated with a value",0
+e_notcallable: .byte "TypeError: '",2,"' object is not callable",0
+e_binop: .byte "TypeError: unsupported operand type(s) for ",4,": '",2,"' and '",3,"'",0
+e_compare: .byte "TypeError: '",4,"' not supported between instances of '",2,"' and '",3,"'",0
+e_neg:  .byte "TypeError: bad operand type for unary -: '",2,"'",0
+e_pos:  .byte "TypeError: bad operand type for unary +: '",2,"'",0
+e_zdiv: .byte "ZeroDivisionError: integer division or modulo by zero",0
+e_zmod: .byte "ZeroDivisionError: integer modulo by zero",0
+e_todo: .byte "NotImplementedError",0
 
 ; ---- output ------------------------------------------------------------
 
