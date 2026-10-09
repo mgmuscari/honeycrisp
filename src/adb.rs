@@ -113,21 +113,19 @@ impl Adb {
         self.mouse.is_empty() && self.mouse_y_next.is_none()
     }
 
-    fn mouse_byte(&self, d: i8) -> u8 {
-        (d as u8 & 0x7F) | if self.mouse_button { 0 } else { 0x80 }
-    }
-
-    /// $C024: X delta, then Y delta.
+    /// $C024: X delta, then Y delta, as ADB mouse register 0 carries them:
+    /// the button (0 = down) is bit 7 of the Y byte; bit 7 of the X byte is
+    /// a second button, always up (1) on the one-button mouse.
     pub fn read_mouse(&mut self) -> u8 {
         if let Some(y) = self.mouse_y_next.take() {
-            return self.mouse_byte(y);
+            return (y as u8 & 0x7F) | if self.mouse_button { 0 } else { 0x80 };
         }
         match self.mouse.pop_front() {
             Some((x, y)) => {
                 self.mouse_y_next = Some(y);
-                self.mouse_byte(x)
+                (x as u8 & 0x7F) | 0x80
             }
-            None => self.mouse_byte(0),
+            None => 0x80,
         }
     }
 
@@ -218,16 +216,20 @@ mod tests {
     }
 
     #[test]
-    fn mouse_reads_x_then_y_with_button_in_bit7() {
+    fn mouse_reads_x_then_y_with_the_button_in_the_y_byte() {
+        // ADB mouse register 0: the button is bit 7 of the byte with the Y
+        // move; bit 7 of the X byte is a second button, up (1) on a
+        // one-button mouse. Reporting it down made every click two.
         let mut a = Adb::new();
         a.mouse_move(3, -2, true);
         assert_eq!(a.status() & 0x82, 0x80);
-        assert_eq!(a.read_mouse(), 0x03);
+        assert_eq!(a.read_mouse(), 0x80 | 0x03, "X: second button up");
         assert_eq!(a.status() & 0x02, 0x02, "Y pending");
-        assert_eq!(a.read_mouse(), 0x7E);
+        assert_eq!(a.read_mouse(), 0x7E, "Y: button down");
         assert_eq!(a.status() & 0x80, 0);
         a.mouse_move(100, 0, false);
         assert_eq!(a.read_mouse(), 0x80 | 63);
+        assert_eq!(a.read_mouse(), 0x80, "Y: button up");
     }
 
     fn read_mem(a: &mut Adb, addr: u16) -> u8 {

@@ -347,9 +347,9 @@ mod tests {
         for _ in 0..ticks {
             tick(e);
             while !e.m.sys.adb.mouse_idle() {
-                let x = e.m.sys.adb.read_mouse();
                 e.m.sys.adb.read_mouse();
-                let down = x & 0x80 == 0;
+                let y = e.m.sys.adb.read_mouse();
+                let down = y & 0x80 == 0; // the button rides with Y
                 if seen.last() != Some(&down) { seen.push(down); }
             }
         }

@@ -157,3 +157,33 @@ fn gsos_pointer_follows_absolute_host_position() {
         assert_eq!(m.guest_pointer(), Some((x as u16, y as u16)));
     }
 }
+
+/// The Finder area left of the icons, where System.Disk's window opens.
+fn window_area(m: &Machine) -> Vec<u32> {
+    let (bx, by) = (honeycrisp::video::BORDER_X, honeycrisp::video::BORDER_Y);
+    (by + 20..by + 150).flat_map(|y| m.sys.fb[y * honeycrisp::video::FB_W + bx..][..400].to_vec()).collect()
+}
+
+/// Press and release at SHR (x, y), held `frames` frames.
+fn click(m: &mut Machine, x: i32, y: i32, frames: u32) {
+    let (bx, by) = (honeycrisp::video::BORDER_X as i32, honeycrisp::video::BORDER_Y as i32);
+    for b in [true, false] {
+        for _ in 0..frames { m.mouse_to(bx + x, by + y, b); m.run_frame(); }
+    }
+}
+
+#[test]
+fn gsos_finder_single_click_selects_and_double_click_opens() {
+    let Some(mut m) = load("roms/rom01.bin", "roms/gsos604_System.Disk.po") else { return };
+    for _ in 0..8000 { m.run_frame(); }
+    let (bx, by) = (honeycrisp::video::BORDER_X as i32, honeycrisp::video::BORDER_Y as i32);
+    for _ in 0..60 { m.mouse_to(bx + 568, by + 30, false); m.run_frame(); }
+    let desk = window_area(&m);
+    click(&mut m, 568, 30, 6);
+    for _ in 0..120 { m.run_frame(); }
+    assert_eq!(window_area(&m), desk, "one click selects; it must not open the disk");
+    click(&mut m, 568, 30, 3);
+    click(&mut m, 568, 30, 3);
+    for _ in 0..300 { m.run_frame(); }
+    assert_ne!(window_area(&m), desk, "a double click opens it");
+}
