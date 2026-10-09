@@ -137,9 +137,11 @@ a GS/OS homage.** The launcher is a 1988-style Finder desktop: a menu bar,
 platinum windows, and a disk, ROM, Monitor and Board as icons to double-click
 or drop files on, with a Trash for ejecting. All of it is drawn in CSS and
 inline SVG. Because the site is public, it is an homage, not a copy:
-- no Apple logo, apple glyph or Apple name in the chrome;
-- no Apple fonts or icon bitmaps (the type uses the repo's own `src/font.txt`
-  glyphs, drawn to canvases; no web font, since the CSP allows only 'self');
+- no Apple logo, apple glyph, apple menu, Apple fonts or icon bitmaps (the
+  type uses the repo's own `src/font.txt` glyphs, drawn to canvases; no web
+  font, since the CSP allows only 'self');
+- naming the machine descriptively ("the Apple IIgs") in titles, About and
+  help is fine;
 - the menu bar reads "Honeycrisp", not the apple menu.
 
 The structure:
