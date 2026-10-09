@@ -9,7 +9,7 @@
 bi_table:
         .word bi_print & $FFFF, bi_len & $FFFF, bi_str & $FFFF
         .word bi_todo & $FFFF, bi_todo & $FFFF, bi_run & $FFFF
-        .word bi_todo & $FFFF
+        .word bi_monitor & $FFFF
         .assert * - bi_table = BI_N * 2, "a builtin without a routine"
 
 ; Not written yet.
@@ -134,6 +134,19 @@ ts_str_cap:
         lda cap_n
         jsr ts_copy
         jmp str_r0
+
+; monitor(): to Palimpsest's * monitor (its Y command comes back).
+bi_monitor:
+        lda #$0000
+        tcd
+        lda #$01FF
+        tcs
+        pea $0000
+        plb
+        plb                     ; DBR = 0
+        sec
+        xce
+        jml monitor & $FFFF     ; at its bank-0 address, as the monitor runs
 
 ; run(): compile the program buffer and run it as a fresh program (new
 ; globals). It runs as a call from the REPL's frame, so this does not

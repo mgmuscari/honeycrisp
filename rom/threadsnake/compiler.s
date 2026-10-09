@@ -109,11 +109,31 @@ cp_simple_line:
 @end:   lda #T_NEWLINE
         jmp cp_expect
 
+; The statements that have suites, for "expected an indented block after
+; ... on line N" (cp_sk; cp_sl = the line).
+CP_SK_IF   = 0
+CP_SK_ELIF = 2
+CP_SK_ELSE = 4
+CP_SK_WHILE = 6
+CP_SK_DEF  = 8
+
+; Note the statement (A = CP_SK_*) whose suite comes next, on this line.
+; Entry A16 I16; exit A16 I16.
+cp_header:
+        sta cp_sk
+        lda lx_line
+        sta cp_sl
+        rts
+
 ; A ':' and then an indented block, or simple statements on the same line.
 ; Entry A16 I16; exit A16 I16.
 cp_suite:
-        lda #T_COLON
-        jsr cp_expect
+        lda tk
+        cmp #T_COLON
+        beq @colon
+        ldx #e_colon & $FFFF
+        jmp ts_raise
+@colon: jsr lx_next
         lda tk
         cmp #T_NEWLINE
         bne cp_simple_line
@@ -121,14 +141,35 @@ cp_suite:
         lda tk
         cmp #T_INDENT
         beq @block
-        ldx #e_block & $FFFF
-        jmp ts_raise
+        jsr ts_err_begin        ; IndentationError: expected an indented
+        ldx #e_block & $FFFF    ; block after 'if' statement on line N
+        jsr ts_puts
+        ldx cp_sk
+        lda cp_sk_names,x
+        tax
+        jsr ts_puts
+        ldx #s_online & $FFFF
+        jsr ts_puts
+        lda cp_sl
+        jsr ts_putdec
+        jmp ts_err_end
 @block: jsr lx_next
 @l:     jsr cp_stmt
         lda tk
         cmp #T_DEDENT
         bne @l
         jmp lx_next
+
+cp_sk_names:
+        .word s_sk_if & $FFFF, s_sk_elif & $FFFF, s_sk_else & $FFFF
+        .word s_sk_while & $FFFF, s_sk_def & $FFFF
+e_block: .byte "IndentationError: expected an indented block after ",0
+s_sk_if: .byte "'if' statement",0
+s_sk_elif: .byte "'elif' statement",0
+s_sk_else: .byte "'else' statement",0
+s_sk_while: .byte "'while' statement",0
+s_sk_def: .byte "function definition",0
+s_online: .byte " on line ",0
 
 ; One simple statement.
 ; Entry A16 I16; exit A16 I16.
@@ -373,6 +414,8 @@ cp_retract:
 cp_if:
         lda #$FFFF
         pha                     ; 1,s: the chain of jumps to the end
+        lda #CP_SK_IF
+        jsr cp_header
 @cond:  jsr lx_next
         lda #0
         jsr cp_expr
@@ -401,8 +444,13 @@ cp_if:
         jsr cp_patch_here       ; the condition's jump comes here
         lda tk
         cmp #T_KW+KW_ELIF
-        beq @cond
-        jsr lx_next             ; else
+        bne @else
+        lda #CP_SK_ELIF
+        jsr cp_header
+        bra @cond
+@else:  lda #CP_SK_ELSE
+        jsr cp_header
+        jsr lx_next
         jsr cp_suite
         pla
         jmp cp_patch_here
@@ -418,6 +466,8 @@ cp_while:
         sta cu_cont
         lda #$FFFF
         sta cu_brk
+        lda #CP_SK_WHILE
+        jsr cp_header
         jsr lx_next
         lda #0
         jsr cp_expr
@@ -442,6 +492,8 @@ cp_while:
         lda tk
         cmp #T_KW+KW_ELSE
         bne @done
+        lda #CP_SK_ELSE
+        jsr cp_header
         jsr lx_next
         jsr cp_suite
 @done:  pla
@@ -450,6 +502,8 @@ cp_while:
 ; def NAME(PARAMS): suite
 ; Entry A16 I16, tk = def; exit A16 I16.
 cp_def:
+        lda #CP_SK_DEF
+        jsr cp_header
         jsr lx_next
         lda tk
         cmp #T_NAME

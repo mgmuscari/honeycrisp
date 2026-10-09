@@ -53,18 +53,11 @@ impl Repl {
     pub fn boot() -> Result<Repl, String> {
         let rom = crate::rom::image()?;
         let mut m = Machine::new(rom, 18);
-        let mut queued_y = false;
         for _ in 0..BOOT_FRAMES {
             m.run_frame();
-            let s = screen(&m);
-            if s.iter().any(|l| l.starts_with(">>>")) {
+            if screen(&m).iter().any(|l| l.starts_with(">>>")) {
                 m.sys.write(TS_FLAGS as u32, TS_SERIAL);
                 return Ok(Repl { m, seen: 0 });
-            }
-            // Until the REPL is the boot target, the monitor's Y enters it.
-            if !queued_y && s.iter().any(|l| l.starts_with('*')) {
-                queue_keys(&mut m, b"Y\r");
-                queued_y = true;
             }
         }
         Err(format!("no >>> prompt after {BOOT_FRAMES} frames:\n{}", screen(&m).join("\n")))

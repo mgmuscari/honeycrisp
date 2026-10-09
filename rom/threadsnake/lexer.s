@@ -15,6 +15,7 @@ lx_init:
         lda #$0001
         sta lx_bol
         sta lx_lastnl
+        sta lx_line
         stz lx_paren
         stz lx_isp
         stz lx_ind
@@ -62,10 +63,12 @@ lx_next:
         bne @other1
         inc lx_pos
         inc lx_pos
+        inc lx_line
         bra @scan
 @notbs: cmp #10
         bne @notnl
         inc lx_pos
+        inc lx_line
         lda lx_paren
         bne @scan               ; inside brackets a newline is a space
         lda #$0001
@@ -76,7 +79,12 @@ lx_next:
         rts
 @notnl: cmp #0
         bne @token
-        lda lx_lastnl           ; end of the source: NEWLINE, DEDENTs, EOF
+        lda lx_paren            ; end of the source: NEWLINE, DEDENTs, EOF
+        beq @closed
+        ldx #e_unclosed & $FFFF
+        jmp ts_raise
+@closed:
+        lda lx_lastnl
         bne @eof
         lda #$0001
         sta lx_lastnl
@@ -165,6 +173,7 @@ lx_indent:
         sec
         adc lx_pos
         sta lx_pos
+        inc lx_line
         bra @line
 @nblank:
         cmp #0
@@ -461,7 +470,10 @@ lx_strscan:
         beq @unterm
         iny
         cmp #10                 ; backslash-newline: nothing
-        beq @l
+        bne @esc
+        inc lx_line
+        bra @l
+@esc:
         ldx #$0000
 @e:     sta lx_e              ; the escaped character
         lda lx_esc,x
@@ -484,6 +496,8 @@ lx_strscan:
         bra @l
 @done:  rts
 @unterm:
+        lda lx_line
+        sta err_n
         ldx #e_unterminated & $FFFF
         jmp ts_raise
 @emit:  and #$00FF
@@ -548,7 +562,7 @@ lx_operator:
 @rpar:  cmp #T_RPAR
         bne @slash
         lda lx_paren
-        beq @x
+        beq @unmatched
         dec lx_paren
 @x:     rts
 @slash: cmp #T_DSLASH           ; a lone '/' is not in the language
@@ -575,6 +589,9 @@ lx_operator:
         sta tk
         rts
 @nest:  ldx #e_parens & $FFFF
+        jmp ts_raise
+@unmatched:
+        ldx #e_unmatched & $FFFF
         jmp ts_raise
 
 ; character, its token, its token when '=' follows (0: none).

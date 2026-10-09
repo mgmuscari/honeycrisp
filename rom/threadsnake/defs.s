@@ -47,6 +47,7 @@ CP_GLOBS_END = $D000
 gc_save    = $03A800        ; the collector saves t0-m_sign here
 gc_free    = $03A840        ; free heap bytes after the last collection (4)
 gc_count   = $03A844        ; collections so far (4)
+dec_buf    = $03A848        ; decimal digits (12 bytes)
 cap_buf    = $03D000        ; captured output, to $03FFFF
 CAP_END    = $3000
 ; bank $04: bytecode being compiled, and its constants
@@ -147,7 +148,12 @@ err_b      = $C6
 err_op     = $CA            ; an operator token
 ; decimal conversion
 dec_n      = $CC            ; length
-dec_buf    = $CE            ; 12 bytes, to $D9
+lx_line    = $CE            ; the source line being read (from 1)
+cp_sk      = $D0            ; the statement whose suite is next (CP_SK_*)
+cp_sl      = $D2            ; and its line
+rp_len     = $D4            ; the REPL's source so far, in bytes
+rp_block   = $D6            ; nonzero: reading a block's lines
+rp_q       = $D8            ; quote state while scanning a line
 ts_magic   = $DA            ; TS_MAGIC once names and heap are set up
 TS_MAGIC   = $5354
 cp_n       = $DC            ; byte counts, compiler scratch

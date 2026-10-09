@@ -339,7 +339,7 @@ reset:  sei
         jsr home
         jsr banner
         jsr chime
-        jmp a:monitor
+        jml ts_cold         ; Threadsnake's >>> (rom/threadsnake/repl.s)
 
 banner: ldx #<msg_title
         ldy #>msg_title
@@ -1381,7 +1381,7 @@ msg_title:
         .byte "  APPLE IIGS  (SCHEMATIC EMULATION)",13
         .byte "  PALIMPSEST ROM 1.0 -- HOMEBREW",13,13,0
 msg_hint:
-        .byte 13,"TYPE ? FOR HELP",13,0
+        .byte 13,"monitor() GOES TO THE * MONITOR",13,0
 msg_help:
         .byte "ADDR        SHOW 8 BYTES (6 HEX DIGITS",13
         .byte "            = BANK+ADDRESS)",13

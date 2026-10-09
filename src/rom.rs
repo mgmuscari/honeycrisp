@@ -80,6 +80,23 @@ mod tests {
         Machine::new(image().unwrap(), 18)
     }
 
+    /// Boot to Threadsnake's `>>>`, then go to the monitor with monitor().
+    fn boot_monitor() -> Machine {
+        let mut m = boot();
+        run(&mut m, 120);
+        type_line(&mut m, "monitor()");
+        m
+    }
+
+    /// The screen's lines (trailing blanks trimmed) printed after the REPL
+    /// line `>>> typed`, up to the next prompt.
+    fn reply(m: &Machine, typed: &str) -> Vec<String> {
+        let lines: Vec<String> = screen(m).iter().map(|l| l.trim_end().to_string()).collect();
+        let prompt = format!(">>> {typed}");
+        let i = lines.iter().rposition(|l| *l == prompt).unwrap_or_else(|| panic!("no {prompt:?} in {lines:#?}"));
+        lines[i + 1..].iter().take_while(|l| !l.starts_with(">>>")).cloned().collect()
+    }
+
     /// The 40-column text screen as 24 lines of ASCII.
     pub fn screen(m: &Machine) -> Vec<String> {
         (0..24)
@@ -129,7 +146,7 @@ mod tests {
     }
 
     #[test]
-    fn boots_to_banner_and_monitor_prompt() {
+    fn boots_to_banner_and_threadsnake_prompt() {
         let mut m = boot();
         run(&mut m, 120);
         let s = screen(&m);
@@ -137,13 +154,112 @@ mod tests {
         assert!(shows(&m, "RAM:   1152K"), "{s:#?}");
         assert!(shows(&m, "ADB:   FIRMWARE $05"), "{s:#?}");
         assert!(s.iter().any(|l| l.starts_with("CLOCK: 20")), "{s:#?}");
-        assert!(s.iter().any(|l| l.starts_with('*')), "prompt: {s:#?}");
+        assert!(s.iter().any(|l| l.starts_with(">>> ")), "prompt: {s:#?}");
+    }
+
+    #[test]
+    fn monitor_goes_to_the_star_prompt_and_y_comes_back_with_the_variables() {
+        let mut m = boot();
+        run(&mut m, 120);
+        type_line(&mut m, "k = 9");
+        type_line(&mut m, "monitor()");
+        let s = screen(&m);
+        assert!(s.iter().any(|l| l.starts_with('*')), "{s:#?}");
+        type_line(&mut m, "Y");
+        type_line(&mut m, "k");
+        assert_eq!(reply(&m, "k"), ["9"]);
+    }
+
+    #[test]
+    fn repl_echoes_expressions_but_not_assignments() {
+        let mut m = boot();
+        run(&mut m, 120);
+        type_line(&mut m, "1+2");
+        assert_eq!(reply(&m, "1+2"), ["3"]);
+        type_line(&mut m, "x = 5");
+        assert!(reply(&m, "x = 5").is_empty(), "{:#?}", screen(&m));
+        type_line(&mut m, "x * 2");
+        assert_eq!(reply(&m, "x * 2"), ["10"]);
+        type_line(&mut m, "None");
+        assert!(reply(&m, "None").is_empty());
+        type_line(&mut m, "'ab' * 2");
+        assert_eq!(reply(&m, "'ab' * 2"), ["'abab'"]);
+        type_line(&mut m, "\"it's\"");
+        assert_eq!(reply(&m, "\"it's\""), ["\"it's\""]);
+        type_line(&mut m, "x < 6, 'a'");
+        assert_eq!(reply(&m, "x < 6, 'a'"), ["SyntaxError: invalid syntax"]);
+    }
+
+    #[test]
+    fn repl_continues_a_block_with_dots_until_an_empty_line() {
+        let mut m = boot();
+        run(&mut m, 120);
+        type_line(&mut m, "def sq(n):");
+        assert!(screen(&m).iter().any(|l| l.starts_with("... ")), "{:#?}", screen(&m));
+        type_line(&mut m, "    return n * n");
+        type_line(&mut m, "");
+        type_line(&mut m, "sq(7)");
+        assert_eq!(reply(&m, "sq(7)"), ["49"]);
+        type_line(&mut m, "if sq(2) == 4:");
+        type_line(&mut m, "    'four'");
+        type_line(&mut m, "");
+        let s: Vec<String> = screen(&m).iter().map(|l| l.trim_end().to_string()).collect();
+        assert!(s.iter().any(|l| l == "'four'"), "{s:#?}");
+    }
+
+    #[test]
+    fn an_error_prints_its_line_and_the_repl_goes_on() {
+        let mut m = boot();
+        run(&mut m, 120);
+        type_line(&mut m, "1//0");
+        // (40 columns: the line wraps)
+        assert_eq!(reply(&m, "1//0").concat(), "ZeroDivisionError: integer division or modulo by zero");
+        type_line(&mut m, "nope");
+        assert_eq!(reply(&m, "nope"), ["NameError: name 'nope' is not defined"]);
+        type_line(&mut m, "2+2");
+        assert_eq!(reply(&m, "2+2"), ["4"]);
+    }
+
+    /// Verification 4: the type-ahead queue (the Pythia agent's path) reaches
+    /// the REPL, without the keyboard strobe.
+    #[test]
+    fn the_type_ahead_queue_reaches_the_repl() {
+        use crate::cpu::Bus;
+        let mut m = boot();
+        run(&mut m, 120);
+        for (i, k) in b"6*7\r".iter().enumerate() {
+            m.sys.write((KEYQ_BUF + i as u16) as u32, *k);
+        }
+        m.sys.write(KEYQ_TAIL as u32, 4);
+        for _ in 0..30 {
+            m.run_frame();
+            assert_eq!(m.sys.adb.kbd & 0x80, 0, "keyboard strobe set");
+        }
+        assert_eq!(reply(&m, "6*7"), ["42"]);
+    }
+
+    /// Verification 6: recursion 10,000 deep and an expression 200
+    /// brackets deep stop with an error line (201 for the brackets), and
+    /// the REPL works afterwards.
+    #[test]
+    fn deep_recursion_and_deep_brackets_stop_cleanly() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.load_program("def d(n):\n    if n == 0:\n        return 0\n    return 1 + d(n - 1)\nprint(d(10000))\n").unwrap();
+        let out = r.exec("run()", 3000).unwrap();
+        assert_eq!(out.text, "RecursionError: maximum recursion depth exceeded\n");
+        assert_eq!(r.exec("1+1", 100).unwrap().text, "2\n");
+        // CPython allows 200 open brackets at once.
+        let deep = |n: usize| format!("x = {}1{}\nprint(x)\n", "(".repeat(n), ")".repeat(n));
+        r.load_program(&deep(200)).unwrap();
+        assert_eq!(r.exec("run()", 300).unwrap().text, "1\n");
+        r.load_program(&deep(201)).unwrap();
+        assert_eq!(r.exec("run()", 300).unwrap().text, "SyntaxError: too many nested parentheses\n");
+        assert_eq!(r.exec("3*3", 100).unwrap().text, "9\n");
     }
 
     #[test]
     fn monitor_deposits_examines_and_calls() {
-        let mut m = boot();
-        run(&mut m, 120);
+        let mut m = boot_monitor();
         // LDA #$C8 ; STA $0750 ; RTS  -> writes 'H' at the bottom-left text row
         type_line(&mut m, "300:A9 C8 8D 50 07 60");
         type_line(&mut m, "300.305");
@@ -157,8 +273,7 @@ mod tests {
 
     #[test]
     fn clock_reads_the_rtc() {
-        let mut m = boot();
-        run(&mut m, 120);
+        let mut m = boot_monitor();
         type_line(&mut m, "K");
         let s = screen(&m);
         let line = s.iter().rev().find(|l| l.starts_with("20")).expect("date line");
@@ -169,8 +284,7 @@ mod tests {
 
     #[test]
     fn shr_demo_turns_on_super_hires_and_key_exits() {
-        let mut m = boot();
-        run(&mut m, 120);
+        let mut m = boot_monitor();
         type_line(&mut m, "S");
         run(&mut m, 30);
         assert_eq!(m.sys.video.newvideo & 0x80, 0x80);
@@ -182,8 +296,7 @@ mod tests {
 
     #[test]
     fn tone_runs_a_doc_oscillator() {
-        let mut m = boot();
-        run(&mut m, 120);
+        let mut m = boot_monitor();
         m.sys.sound.samples.clear(); // the host normally drains this each frame
         m.sys.adb.key_down(b'T');
         m.sys.adb.key_up();
@@ -228,9 +341,8 @@ mod tests {
         img[..256].copy_from_slice(&bytes);
         // Sector 1 read by the boot ROM is *physical* sector 1 = DOS logical 7.
         img[7 * 256] = 0x99;
-        let mut m = boot();
+        let mut m = boot_monitor();
         m.insert_disk(0, &img, "test.dsk").unwrap();
-        run(&mut m, 120);
         type_line(&mut m, "P");
         run(&mut m, 240);
         assert!(shows(&m, "BOOTED FROM SLOT 6 99"), "{:#?}", screen(&m));
@@ -315,8 +427,7 @@ mod tests {
     #[test]
     fn keyin_drains_the_type_ahead_queue_without_the_keyboard_strobe() {
         use crate::cpu::Bus;
-        let mut m = boot();
-        run(&mut m, 120);
+        let mut m = boot_monitor();
         let ram_lines = |m: &Machine| screen(m).iter().filter(|l| l.starts_with("RAM:")).count();
         assert_eq!(ram_lines(&m), 1);
         for (i, k) in [b'I', 0x0D].into_iter().enumerate() {

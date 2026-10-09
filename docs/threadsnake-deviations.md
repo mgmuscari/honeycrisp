@@ -24,3 +24,52 @@ further (in `memory.py`, to its recursion limit). A str is at most about
 64 KB (one bank), so `"ab" * 40000` raises `MemoryError` too.
 
 Pinned by `tests/threadsnake/memory.py` and `tests/threadsnake/strmax.py`.
+
+## Strings are bytes
+
+A str holds bytes, and the IIgs's character set is ASCII. Source text
+outside ASCII (which the IIgs keyboard cannot type) is taken byte by byte,
+so `len("é")` is 2. A repr shows such bytes as `\xNN`.
+
+Pinned by `tests/threadsnake/unicode.py`.
+
+## A function prints without its address
+
+`print(f)` and `str(f)` give `<function f>`; CPython adds
+` at 0x...`, an address that differs from run to run anyway.
+
+Pinned by `tests/threadsnake/funcrepr.py`.
+
+## Error messages: the same line, minus CPython's extras
+
+The last line of an error is CPython's, word for word, for every error
+the corpus exercises (`tests/threadsnake/errors_*.py`), with two
+exceptions:
+
+- CPython 3.13 ends a NameError with `. Did you mean: 'print'?` when a
+  similar name exists. Threadsnake stops after `is not defined`. Pinned by
+  `tests/threadsnake/errors_suggest.py`.
+- Assigning to something that is not a name is `SyntaxError: cannot
+  assign to expression`; CPython names what it is ("literal", "function
+  call", ...) and suggests `==`. Pinned by
+  `tests/threadsnake/errors_assign.py`.
+
+There are no tracebacks: the error line is all that is printed.
+
+## Expressions nest as deep as the native stack allows
+
+The compiler recurses on the 65816's stack ($0900-$1FFF), about 800
+levels of unary operators deep; deeper stops with `RecursionError:
+maximum recursion depth exceeded during compilation`. CPython's parser
+goes further. Brackets stop at 200 open at once, as CPython's do (`SyntaxError: too
+many nested parentheses`).
+
+Pinned by `tests/threadsnake/deep_unary.py`.
+
+## Not pinned by the oracle (the REPL, not the language)
+
+- The REPL continues with `...` after a line ending in `:` (until an
+  empty line), but not inside unclosed brackets; there, the end of the
+  input is `SyntaxError: '(' was never closed`.
+- A REPL line is at most 254 characters (Palimpsest's GETLN).
+- Output goes to the 40-column screen; long lines wrap.

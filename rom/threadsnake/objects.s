@@ -387,10 +387,10 @@ int_dec:
         jsr @put
         sty dec_n
         rts
-@put:   phx                     ; (no direct-page,Y store)
+@put:   phx
         tyx
         M8
-        sta dec_buf,x
+        sta f:dec_buf,x
         M16
         plx
         iny
@@ -404,7 +404,7 @@ pow10:  .dword 1000000000, 100000000, 10000000, 1000000, 100000
 int_print:
         jsr int_dec
         ldx #$0000
-@l:     lda dec_buf,x
+@l:     lda f:dec_buf,x
         and #$00FF
         jsr ts_putc
         inx
@@ -1190,6 +1190,100 @@ ts_print_value:
         jsr ts_puts
         ldx #s_object & $FFFF
         jmp ts_puts
+
+; Print repr(v) for the cell in t0: as str(v), but a str is quoted.
+; Entry A16 I16; exit A16 I16. A, X, Y, p2, m0 clobbered.
+ts_print_repr:
+        jsr str_t0
+        bcs @str
+        jmp ts_print_value
+@str:   ldy #4                  ; which quotes does it hold?
+        lda [p2],y
+        sta m0+2                ; the length
+        stz m0                  ; bit 0: has ', bit 1: has "
+        ldy #6
+        ldx m0+2
+@scan:  cpx #$0000
+        beq @pick
+        lda [p2],y
+        and #$00FF
+        cmp #$27
+        bne @dq
+        lda #1
+        tsb m0
+@dq:    cmp #'"'
+        bne @sn
+        lda #2
+        tsb m0
+@sn:    iny
+        dex
+        bra @scan
+@pick:  lda #$27                ; ' unless it holds ' and not "
+        ldx m0
+        cpx #1
+        bne @q
+        lda #'"'
+@q:     sta m0                  ; the quote
+        jsr ts_putc
+        ldy #6
+        ldx m0+2
+@c:     cpx #$0000
+        beq @end
+        lda [p2],y
+        and #$00FF
+        jsr ts_putc_repr
+        iny
+        dex
+        bra @c
+@end:   lda m0
+        jmp ts_putc
+
+; Print the character A as it appears inside a repr quoted with m0.
+; Entry A16 I16; exit A16 I16. A clobbered.
+ts_putc_repr:
+        cmp #$5C
+        beq @esc
+        cmp m0
+        beq @esc
+        cmp #10
+        bne @r
+        lda #'n'
+        bra @esc
+@r:     cmp #13
+        bne @t
+        lda #'r'
+        bra @esc
+@t:     cmp #9
+        bne @ctl
+        lda #'t'
+@esc:   pha
+        lda #$5C
+        jsr ts_putc
+        pla
+        jmp ts_putc
+@ctl:   cmp #' '
+        bcc @hex
+        cmp #$7F
+        bcs @hex
+        jmp ts_putc
+@hex:   pha                     ; \xNN
+        lda #$5C
+        jsr ts_putc
+        lda #'x'
+        jsr ts_putc
+        lda 1,s
+        lsr a
+        lsr a
+        lsr a
+        lsr a
+        jsr @nib
+        pla
+@nib:   and #$000F
+        cmp #10
+        bcc @d
+        adc #'a'-'0'-10-1
+@d:     adc #'0'
+        jmp ts_putc
 
 s_none:  .byte "None",0
 s_false: .byte "False",0

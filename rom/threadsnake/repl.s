@@ -5,23 +5,34 @@
 
 RECURSION_LIMIT = 1000      ; frames, as CPython's sys.getrecursionlimit()
 
-; Entered from the monitor's Y command: emulation mode, any registers.
-; Sets up the heap and the names, then runs the REPL. Never returns.
+; Palimpsest boots here (emulation mode, any registers): a fresh heap
+; and fresh names, then the REPL. Never returns.
+ts_cold:
+        clc
+        xce
+        MX16
+        jsr ts_native
+        stz ts_flags
+        bra ts_init
+
+; The monitor's Y command comes here (emulation mode, any registers):
+; back to the REPL as it was, or a cold start if Threadsnake was never set
+; up (or its direct page was overwritten). Never returns.
 ts_enter:
         clc
         xce
         MX16
-        lda #ts_stack
-        tcs
-        lda #ts_dp
-        tcd
-        phk
-        plb                     ; DBR = $FE
-        stz ts_flags
+        jsr ts_native
+        lda ts_magic
+        cmp #TS_MAGIC
+        beq ts_repl
+ts_init:
         jsl BR_RAMSIZE
         and #$00FF
         jsr hp_init
         jsr nm_init
+        lda #TS_MAGIC
+        sta ts_magic
 ; The read-eval-print loop. A16 I16; never returns.
 ts_repl:
         lda #ts_stack
@@ -31,25 +42,57 @@ ts_repl:
         lda ts_flags
         and #$FFFF-TSF_COMPILING-TSF_CAPTURE
         sta ts_flags
-@line:  ldx #s_prompt & $FFFF
-        jsr ts_puts
+        stz rp_len              ; a new statement
+        stz rp_block
+        ldx #s_prompt & $FFFF
+@read:  jsr ts_puts
         jsl BR_GETLN            ; X = the length
         stx cp_n
-        ldx #$0000              ; to rp_src as ASCII, with a newline
+        lda rp_block            ; in a block, an empty line ends it
+        beq @add
+        txa
+        beq @run
+@add:   lda rp_len              ; append the line, as ASCII, and a newline
+        clc
+        adc cp_n
+        cmp #RP_SRC_END-(rp_src & $FFFF)-2
+        bcc @fits
+        ldx #e_toolong & $FFFF
+        jmp ts_raise
+@fits:  ldx #$0000
+        ldy rp_len
+        stz rp_q                ; the last character that counts, quotes
         M8
 @cp:    cpx cp_n
         beq @end
         lda f:inbuf,x
         and #$7F
+        phx
+        tyx
         sta f:rp_src,x
+        plx
+        jsr rp_scan
         inx
+        iny
         bra @cp
 @end:   lda #10
+        tyx
         sta f:rp_src,x
         lda #0
         sta f:rp_src+1,x
         M16
-        lda #rp_src & $FFFF
+        iny
+        sty rp_len
+        lda rp_block            ; does a block start here?
+        bne @more
+        lda rp_q
+        and #$00FF
+        cmp #':'
+        bne @run
+        inc rp_block
+@more:  ldx #s_more & $FFFF
+        bra @read
+@run:   lda #rp_src & $FFFF
         sta p1
         lda #^rp_src
         sta p1+2
@@ -58,9 +101,56 @@ ts_repl:
         lda #RECURSION_LIMIT
         sta vm_limit
         jsr vm_run
-        bra @line
+        brl ts_repl
+
+; Note the character A of a REPL line in rp_q: its low byte is the last
+; character outside a string or comment that is not a space, its high
+; byte the open quote (or '#' in a comment).
+; Entry A8 I16; exit A8 I16. A clobbered.
+        .a8
+rp_scan:
+        xba
+        lda rp_q+1
+        beq @code
+        cmp #'#'
+        beq @x                  ; the rest of the line is a comment
+        xba                     ; in a string: until its quote
+        cmp rp_q+1
+        bne @x
+        lda #0
+        sta rp_q+1
+        rts
+@code:  xba
+        cmp #'#'
+        beq @open
+        cmp #$27
+        beq @open
+        cmp #'"'
+        beq @open
+        cmp #' '
+        beq @x
+        sta rp_q
+@x:     rts
+@open:  sta rp_q+1
+        sta rp_q                ; (a string is not a ':')
+        rts
+        .a16
+
+; Native mode as Threadsnake runs: S, D, DBR. A16 I16 in and out.
+ts_native:
+        pla                     ; the return address survives the new S
+        tax
+        lda #ts_stack
+        tcs
+        phx
+        lda #ts_dp
+        tcd
+        phk
+        plb                     ; DBR = $FE
+        rts
 
 s_prompt: .byte ">>> ",0
+s_more: .byte "... ",0
 
 ; ---- errors --------------------------------------------------------------
 
@@ -166,14 +256,16 @@ e_toolong: .byte "MemoryError: the program is too big to compile",0
 e_overflow: .byte "OverflowError: integer out of range (31 bits)",0
 e_syntax: .byte "SyntaxError: invalid syntax",0
 e_assign: .byte "SyntaxError: cannot assign to expression",0
-e_unterminated: .byte "SyntaxError: unterminated string literal",0
+e_unterminated: .byte "SyntaxError: unterminated string literal (detected at line ",5,")",0
+e_unclosed: .byte "SyntaxError: '(' was never closed",0
+e_unmatched: .byte "SyntaxError: unmatched ')'",0
+e_colon: .byte "SyntaxError: expected ':'",0
 e_parens: .byte "SyntaxError: too many nested parentheses",0
 e_break: .byte "SyntaxError: 'break' outside loop",0
 e_continue: .byte "SyntaxError: 'continue' not properly in loop",0
 e_return: .byte "SyntaxError: 'return' outside function",0
 e_dupparam: .byte "SyntaxError: duplicate argument '",1,"' in function definition",0
 e_indent: .byte "IndentationError: unexpected indent",0
-e_block: .byte "IndentationError: expected an indented block",0
 e_dedent: .byte "IndentationError: unindent does not match any outer indentation level",0
 e_toodeep: .byte "IndentationError: too many levels of indentation",0
 e_compiler_depth: .byte "RecursionError: maximum recursion depth exceeded during compilation",0

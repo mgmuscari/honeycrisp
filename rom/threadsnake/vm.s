@@ -617,9 +617,17 @@ op_return:
         jsr vm_push_r0
         jmp vm_next
 
-op_print_expr:
+op_print_expr:                  ; the REPL's echo: repr, unless None
         jsr vm_pop_t0
-        jmp vm_next1
+        lda t0+2
+        bne @show
+        lda t0
+        cmp #C_NONE
+        beq @x
+@show:  jsr ts_print_repr
+        lda #10
+        jsr ts_putc
+@x:     jmp vm_next1
 
 op_make_function:
         lda #8                  ; a function: header, code object
