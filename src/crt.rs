@@ -13,6 +13,7 @@
 //!
 //! NOT-FROM-SCHEMATIC: all of it. The monitors are impressions, not models.
 
+use crate::fmath;
 use serde::{Deserialize, Serialize};
 
 use crate::noise::{drift, hash};
@@ -390,7 +391,7 @@ impl Crt {
                         }
                     }
                     if rf {
-                        let bars = (std::f32::consts::TAU * (x as f32 * rf_fx + y as f32 * rf_fy - t * 2.3)).sin();
+                        let bars = fmath::sin(std::f32::consts::TAU * (x as f32 * rf_fx + y as f32 * rf_fy - t * 2.3));
                         let snow = hash((frame as i64) << 20 | (y as i64) << 10 | x as i64, 28);
                         let n = rf_k * (0.6 * bars + 0.8 * snow);
                         for k in 0..3 { o[k] = (o[k] + n * phosphor[k]).max(0.0); }
@@ -425,11 +426,11 @@ impl Crt {
             let at = oy as f32 / h2 as f32;
             let mut shift = wear.jitter * breath * (0.6 * drift(fy * 0.05 + t * 0.7, 3) + 0.4 * drift(fy * 0.6 + t * 8.0, 4));
             let p = (at - hum_phase).rem_euclid(1.0);
-            let bar = if p < 0.3 { (std::f32::consts::PI * p / 0.3).sin() } else { 0.0 };
+            let bar = if p < 0.3 { fmath::sin(std::f32::consts::PI * p / 0.3) } else { 0.0 };
             let mut level = flicker * (1.0 - hum_depth * bar) * sag;
             let mut scale = bloom;
             if psu {
-                let ripple = (std::f32::consts::TAU * (at - ripple_phase)).sin();
+                let ripple = fmath::sin(std::f32::consts::TAU * (at - ripple_phase));
                 scale *= 1.0 + 0.006 * psu_s * ripple;
                 level *= 1.0 - 0.06 * psu_s * (0.5 + 0.5 * ripple);
             }

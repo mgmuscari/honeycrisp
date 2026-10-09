@@ -8,6 +8,7 @@
 //!
 //! NOT-FROM-SCHEMATIC: the faults are impressions, not models.
 
+use crate::fmath;
 use serde::{Deserialize, Serialize};
 
 use crate::noise::{drift, hash};
@@ -111,7 +112,7 @@ impl Amp {
     /// SC2's time constant `tau` as its capacitance dries away.
     pub fn coupling(&self, tau: f32) -> f32 {
         let s = self.levels[AudioFault::Bass as usize];
-        if s > 0.0 { tau / (1.0 + 600.0 * s.powf(1.5)) } else { tau }
+        if s > 0.0 { tau / (1.0 + 600.0 * fmath::powf(s, 1.5)) } else { tau }
     }
 
     /// One output sample `x` (after the volume stage) at machine time `tick`,
@@ -130,7 +131,7 @@ impl Amp {
             let fp = (tick % frame) as f32 / frame as f32;
             let lp = (tick % TICKS_LINE) as f32 / TICKS_LINE as f32;
             let wander = 1.0 + 0.2 * drift(t * 0.3, 41);
-            let retrace = (-fp * 40.0).exp() - 1.0 / 40.0;
+            let retrace = fmath::exp(-fp * 40.0) - 1.0 / 40.0;
             y += buzz * wander * ((0.012 + 0.024 * load) * retrace + (0.0008 + 0.0016 * load) * (lp - 0.5));
         }
         if hiss > 0.0 {
@@ -139,12 +140,12 @@ impl Amp {
         if distort > 0.0 {
             // Soft, slightly lopsided clipping, unity gain for small signals.
             let (d, b) = (1.0 + distort, 0.05);
-            let g = 1.0 - (d * b).tanh().powi(2);
-            y = ((d * (y + b)).tanh() - (d * b).tanh()) / (d * g);
+            let g = 1.0 - fmath::tanh(d * b).powi(2);
+            y = (fmath::tanh(d * (y + b)) - fmath::tanh(d * b)) / (d * g);
         }
         if muffle > 0.0 {
-            let fc = 12_000.0 / 6f32.powf(muffle);
-            let a = 1.0 - (-std::f32::consts::TAU * fc / RATE).exp();
+            let fc = 12_000.0 / fmath::powf(6.0, muffle);
+            let a = 1.0 - fmath::exp(-std::f32::consts::TAU * fc / RATE);
             self.lp[0] += a * (y - self.lp[0]);
             self.lp[1] += a * (self.lp[0] - self.lp[1]);
             y = self.lp[1];

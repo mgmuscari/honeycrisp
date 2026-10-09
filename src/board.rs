@@ -12,6 +12,7 @@
 //! impression. Which slow DRAM address bits are row and which column is
 //! inside the Mega II; taken here as A0-A7 row, A8-A15 column.
 
+use crate::fmath;
 use serde::{Deserialize, Serialize};
 
 use crate::noise::{drift, hash};
@@ -224,7 +225,7 @@ fn is_open(f: &Fault, salt: u32, t: f32) -> bool {
     let level = match f.contact {
         Contact::Open | Contact::Resistive => return true,
         Contact::Thermal => {
-            let warmth = 1.0 - (-t / 180.0).exp();
+            let warmth = 1.0 - fmath::exp(-t / 180.0);
             f.strength * 0.3 * warmth + 0.25 * drift(t * 0.3, salt) + 0.1 * drift(t * 7.0, salt + 1)
         }
         Contact::Flex => f.strength * 0.15 + 0.6 * drift(t * 0.8, salt) + 0.25 * drift(t * 12.0, salt + 1),
