@@ -14,8 +14,10 @@
   refuses to finish if any file in `dist/web` is 128 or 256 KB; also check
   `ls -R dist/web` lists only `index.html`, `style.css`, the `.js` files and
   `pkg/`.
-- [ ] Before publishing the page, check its links still resolve
-  (`ftp.apple.asimov.net` timed out on 2026-10-08).
+- [ ] Before publishing the page, check its links still resolve. The
+  Asimov link points at the apple2.org.za mirror
+  (`mirrors.apple2.org.za/ftp.apple.asimov.net/`), because
+  `ftp.apple.asimov.net` itself timed out on 2026-10-08 and 2026-10-09.
 - [ ] `cargo test --release --workspace && scripts/build-web.sh && node
   scripts/web-parity.mjs` passes (the workspace flag runs the web crate's
   tests too; plain `cargo test` covers only the desktop crate).
