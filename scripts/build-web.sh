@@ -20,10 +20,25 @@ if command -v wasm-opt >/dev/null; then
     wasm-opt -O3 --enable-bulk-memory --enable-sign-ext --enable-nontrapping-float-to-int --enable-mutable-globals --enable-reference-types --enable-multivalue dist/web/pkg/honeycrisp_web_bg.wasm -o dist/web/pkg/honeycrisp_web_bg.wasm
 fi
 cp -R web/www/. dist/web/
+# Stamp every reference with a version from the files' contents, so a
+# returning visitor's cache can't pair an old main.js with a new wasm. Each
+# rewrite must happen exactly once; a renamed file fails the build.
+V=$(cat dist/web/*.js dist/web/*.css dist/web/*.html dist/web/pkg/* | shasum | cut -c1-10)
+stamp() { # file, perl substitution, what it is
+    n=$(perl -0 -i -pe "\$n += ($2); END { print STDERR \$n+0 }" "$1" 2>&1 >/dev/null)
+    if [ "$n" != 1 ]; then echo "version stamp: $3 matched $n times in $1, want 1" >&2; exit 1; fi
+}
+stamp dist/web/index.html "s|src=\"main.js\"|src=\"main.js?v=$V\"|g" "main.js"
+stamp dist/web/index.html "s|href=\"style.css\"|href=\"style.css?v=$V\"|g" "style.css"
+stamp dist/web/main.js "s|\"\./pkg/honeycrisp_web.js\"|\"./pkg/honeycrisp_web.js?v=$V\"|g" "the wasm glue"
+stamp dist/web/main.js "s|\"\./ui.js\"|\"./ui.js?v=$V\"|g" "ui.js"
+stamp dist/web/main.js "s|\"\./store.js\"|\"./store.js?v=$V\"|g" "store.js"
+stamp dist/web/main.js "s|addModule\(\"audio.js\"\)|addModule(\"audio.js?v=$V\")|g" "audio.js"
+stamp dist/web/pkg/honeycrisp_web.js "s|'honeycrisp_web_bg.wasm'|'honeycrisp_web_bg.wasm?v=$V'|g" "the wasm"
 # No Apple ROM ships: nothing in dist/web may be a 128 or 256 KB file.
 ROMS=$(find dist/web -type f \( -size 131072c -o -size 262144c \))
 if [ -n "$ROMS" ]; then
     echo "dist/web holds a ROM-sized file, refusing: $ROMS" >&2
     exit 1
 fi
-echo "dist/web: $(du -sh dist/web | cut -f1), wasm $(wc -c < dist/web/pkg/honeycrisp_web_bg.wasm | tr -d ' ') bytes"
+echo "dist/web: $(du -sh dist/web | cut -f1), wasm $(wc -c < dist/web/pkg/honeycrisp_web_bg.wasm | tr -d ' ') bytes, version $V"
