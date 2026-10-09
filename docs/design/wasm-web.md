@@ -161,6 +161,18 @@ The structure:
   this browser" stores ROM and disk bytes in IndexedDB; it is on by default,
   with a Forget button. Save disk downloads the modified image (a 2IMG header
   is spliced back in as `write_back` does).
+- **Where to get things:** the launcher links out (plain `<a target="_blank"
+  rel="noopener">`; links are navigation, not connections, so the CSP allows
+  them) to:
+  - What is the Apple IIgs? — https://www.whatisthe2gs.apple2.org.za (Maddy's pick)
+  - Apple II Documentation Project mirrors — https://mirrors.apple2.org.za
+    (ROM 01, Diagnostic 3.0)
+  - The Asimov archive — ftp.apple.asimov.net (GS/OS 6.0.4 and software).
+    It timed out from here on 2026-10-08, so its URL is checked before
+    publishing.
+  They live in an "Help → Where to get ROMs and software" window and next to
+  the ROM icon's empty state. They are links only: Honeycrisp hosts and
+  proxies nothing.
 - **Local-only by policy:** a `<meta http-equiv="Content-Security-Policy">`
   with `default-src 'self'; connect-src 'self'`, plus `'wasm-unsafe-eval'` for
   script.
