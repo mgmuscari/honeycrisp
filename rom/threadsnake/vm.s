@@ -618,9 +618,134 @@ op_print_expr:
         jmp vm_next1
 
 op_make_function:
-        jmp vm_next3
+        lda #8                  ; a function: header, code object
+        ldx #TY_FUNC
+        jsr ts_alloc
+        ldy #1
+        lda [vm_ip],y
+        asl a
+        asl a
+        tay
+        lda [vm_k],y
+        sta t0
+        iny
+        iny
+        lda [vm_k],y
+        ldy #6
+        sta [p0],y
+        dey
+        dey
+        lda t0
+        sta [p0],y
+        lda p0
+        sta r0
+        lda p0+2
+        sta r0+2
+        jmp vm_push_r0_3
 
-; TypeError: the function was given the wrong number of arguments.
+; TypeError for calling the code object p1 with bi_argc arguments when it
+; takes A, in CPython's words:
+;   f() takes 2 positional arguments but 3 were given
+;   f() missing 2 required positional arguments: 'b' and 'c'
+; Never returns.
 vm_argcount:
-        ldx #e_syntax & $FFFF
-        jmp ts_raise
+        sta t3                  ; expected
+        jsr ts_err_begin
+        ldx #s_typeerror & $FFFF
+        jsr ts_puts
+        ldy #CO_NAME
+        lda [p1],y
+        lsr a
+        lsr a
+        jsr ts_putname
+        ldx #s_parens & $FFFF
+        jsr ts_puts
+        lda bi_argc
+        cmp t3
+        bcc @missing
+        ldx #s_takes & $FFFF    ; takes N positional argument(s) but M was/were given
+        jsr ts_puts
+        lda t3
+        jsr ts_putdec
+        ldx #s_posarg & $FFFF
+        jsr ts_puts
+        lda t3
+        jsr ts_plural
+        ldx #s_but & $FFFF
+        jsr ts_puts
+        lda bi_argc
+        jsr ts_putdec
+        ldx #s_were & $FFFF
+        lda bi_argc
+        cmp #1
+        bne @were
+        ldx #s_was & $FFFF
+@were:  jsr ts_puts
+        jmp ts_err_end
+@missing:
+        ldx #s_missing & $FFFF  ; missing K required positional argument(s): 'a', 'b', and 'c'
+        jsr ts_puts
+        lda t3
+        sec
+        sbc bi_argc
+        sta t2                  ; K
+        jsr ts_putdec
+        ldx #s_required & $FFFF
+        jsr ts_puts
+        lda t2
+        jsr ts_plural
+        lda #':'
+        jsr ts_putc
+        lda #' '
+        jsr ts_putc
+        ldy #CO_NCONSTS         ; the parameter names: local names from bi_argc
+        lda [p1],y
+        asl a
+        asl a
+        adc #CO_CONSTS
+        sta t2+2
+        lda bi_argc
+        asl a
+        adc t2+2
+        sta t2+2                ; the first missing name's offset
+        stz t1                  ; names printed
+@name:  lda t1
+        beq @q
+        lda t2                  ; separators: ", " / " and " / ", and "
+        cmp #3
+        bcc @and
+        lda #','
+        jsr ts_putc
+@and:   lda #' '
+        jsr ts_putc
+        lda t1
+        inc a
+        cmp t2
+        bne @q
+        ldx #s_and & $FFFF
+        jsr ts_puts
+@q:     lda #$27
+        jsr ts_putc
+        ldy t2+2
+        lda [p1],y
+        jsr ts_putname
+        lda #$27
+        jsr ts_putc
+        inc t2+2
+        inc t2+2
+        inc t1
+        lda t1
+        cmp t2
+        bne @name
+        jmp ts_err_end
+
+s_typeerror: .byte "TypeError: ",0
+s_parens: .byte "() ",0
+s_takes: .byte "takes ",0
+s_posarg: .byte " positional argument",0
+s_but:  .byte " but ",0
+s_were: .byte " were given",0
+s_was:  .byte " was given",0
+s_missing: .byte "missing ",0
+s_required: .byte " required positional argument",0
+s_and:  .byte "and ",0

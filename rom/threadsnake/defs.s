@@ -42,6 +42,8 @@ cp_fixups  = $03B000        ; name references in functions: code offset, name
 CP_FIXUPS_END = $C000
 cp_locals  = $03C000        ; names of locals, 2 bytes each
 CP_LOCALS_END = $C800
+cp_globs   = $03C800        ; names declared `global`, 2 bytes each
+CP_GLOBS_END = $D000
 cap_buf    = $03D000        ; captured output, to $03FFFF
 CAP_END    = $3000
 ; bank $04: bytecode being compiled, and its constants
@@ -109,48 +111,51 @@ cu_brk     = $84            ; chain of break jumps to patch ($FFFF: none)
 cu_cont    = $86            ; continue target ($FFFF: not in a loop)
 cu_kind    = $88            ; CU_* below
 cu_name    = $8A            ; function's name index
-cu_size    = $8C - cu_first
+cu_glob0   = $8C            ; its `global` names (offset in bank 3)
+cu_nglob   = $8E            ; how many
+cu_size    = $90 - cu_first
 CU_MODULE  = 0
 CU_SINGLE  = 1              ; a REPL line: expression statements echo
 CU_FUNC    = 2
-cp_us      = $8C            ; next free byte of cp_units
-cp_bare    = $8E            ; name index of an expression that was a bare name
-cp_bare_at = $90            ; where its load was emitted
-cp_bare_end = $92           ; and where it ended
-cp_ntgt    = $94            ; assignment targets seen
-cp_tgt     = $96            ; their name indexes (8 x 2 bytes, to $A5)
+cp_us      = $90            ; next free byte of cp_units
+cp_bare    = $92            ; name index of an expression that was a bare name
+cp_bare_at = $94            ; where its load was emitted
+cp_bare_end = $96           ; and where it ended
+cp_ntgt    = $98            ; assignment targets seen
+cp_tgt     = $9A            ; their name indexes (8 x 2 bytes, to $A9)
 CP_MAX_TARGETS = 8
 ; names
-nm_count   = $A6
-nm_tp      = $A8            ; next free byte of name text (bank 3 offset)
-nm_len     = $AA
-nm_h       = $AC
-nm_i       = $AE
-nm_c       = $B0
+nm_count   = $AA
+nm_tp      = $AC            ; next free byte of name text (bank 3 offset)
+nm_len     = $AE
+nm_h       = $B0
+nm_i       = $B2
+nm_c       = $B4
 ; builtins
-bi_argc    = $B2
-bi_args    = $B4            ; pointer to the first argument
-r0         = $B8            ; a builtin's result
+bi_argc    = $B6
+bi_args    = $B8            ; pointer to the first argument
+r0         = $BC            ; a builtin's result
 ; errors
-err_name   = $BC            ; a name index for the message
-err_a      = $BE            ; cells for the message (4 bytes each)
-err_b      = $C2
-err_op     = $C6            ; an operator token
+err_name   = $C0            ; a name index for the message
+err_a      = $C2            ; cells for the message (4 bytes each)
+err_b      = $C6
+err_op     = $CA            ; an operator token
 ; decimal conversion
-dec_n      = $C8            ; length
-dec_buf    = $CA            ; 12 bytes, to $D5
-ts_magic   = $D6            ; TS_MAGIC once names and heap are set up
+dec_n      = $CC            ; length
+dec_buf    = $CE            ; 12 bytes, to $D9
+ts_magic   = $DA            ; TS_MAGIC once names and heap are set up
 TS_MAGIC   = $5354
-cp_n       = $D8            ; byte counts, compiler scratch
-cp_t       = $DA
-lx_c       = $DC            ; the character being matched
-vm_limit   = $DE            ; frames allowed (CPython's recursion limit)
-cp_cn      = $E0            ; ts_copy's count
-lx_st      = $E2            ; lx_strscan: nonzero = store the characters
-lx_n       = $E4            ; lx_strscan: characters so far
-lx_e       = $E6            ; lx_strscan: the escaped character
-cap_n      = $E8            ; characters in cap_buf
-err_n      = $EA            ; a number for the message
+cp_n       = $DC            ; byte counts, compiler scratch
+cp_t       = $DE
+lx_c       = $E0            ; the character being matched
+vm_limit   = $E2            ; frames allowed (CPython's recursion limit)
+cp_cn      = $E4            ; ts_copy's count
+lx_st      = $E6            ; lx_strscan: nonzero = store the characters
+lx_n       = $E8            ; lx_strscan: characters so far
+lx_e       = $EA            ; lx_strscan: the escaped character
+cap_n      = $EC            ; characters in cap_buf
+err_n      = $EE            ; a number for the message
+        .assert err_n + 2 <= $F8, "the direct page runs into the bridge's"
 
 ; ---- values: 32-bit cells ----
 ; ...1  small int (value << 1 | 1)   ...10 name (index << 2 | 2)

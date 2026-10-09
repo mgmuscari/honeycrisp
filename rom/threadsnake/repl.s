@@ -69,9 +69,7 @@ ts_raise:
         MX16
         lda #ts_stack
         tcs
-        lda ts_flags
-        and #$FFFF-TSF_CAPTURE
-        sta ts_flags
+        jsr ts_err_begin
 @l:     lda a:0,x
         and #$00FF
         beq @end
@@ -86,17 +84,11 @@ ts_raise:
 @char:  jsr ts_putc
 @next:  inx
         bra @l
-@end:   lda #10
-        jsr ts_putc
-        jmp ts_repl
+@end:   jmp ts_err_end
 @subs:  .word @name & $FFFF, @typea & $FFFF, @typeb & $FFFF, @op & $FFFF
         .word @num & $FFFF
 @num:   lda err_n
-        sec
-        rol a
-        sta t0
-        stz t0+2
-        jmp int_print
+        jmp ts_putdec
 @name:  lda err_name
         jmp ts_putname
 @typea: lda err_a
@@ -116,6 +108,40 @@ ts_raise:
         lda op_names,x
         tax
         jmp ts_puts
+
+; Start an error message that is printed piece by piece: output goes to
+; the screen and the serial port again, not to a str being captured.
+; Entry A16 I16; exit A16 I16. A clobbered.
+ts_err_begin:
+        lda ts_flags
+        and #$FFFF-TSF_CAPTURE
+        sta ts_flags
+        rts
+
+; End an error message: newline, back to the prompt.
+; Entry A16 I16. Never returns.
+ts_err_end:
+        lda #10
+        jsr ts_putc
+        jmp ts_repl
+
+; Print A (0-1023) in decimal.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+ts_putdec:
+        sec
+        rol a
+        sta t0
+        stz t0+2
+        jmp int_print
+
+; Print "s" unless A is 1.
+; Entry A16 I16; exit A16 I16. A clobbered.
+ts_plural:
+        cmp #1
+        beq @x
+        lda #'s'
+        jmp ts_putc
+@x:     rts
 
 op_names: .word op_add & $FFFF, op_sub & $FFFF, op_mul & $FFFF
         .word op_fdiv & $FFFF, op_mod & $FFFF, op_eq & $FFFF, op_ne & $FFFF
@@ -142,7 +168,7 @@ e_parens: .byte "SyntaxError: too many nested parentheses",0
 e_break: .byte "SyntaxError: 'break' outside loop",0
 e_continue: .byte "SyntaxError: 'continue' not properly in loop",0
 e_return: .byte "SyntaxError: 'return' outside function",0
-e_dupparam: .byte "SyntaxError: duplicate argument in function definition",0
+e_dupparam: .byte "SyntaxError: duplicate argument '",1,"' in function definition",0
 e_indent: .byte "IndentationError: unexpected indent",0
 e_block: .byte "IndentationError: expected an indented block",0
 e_dedent: .byte "IndentationError: unindent does not match any outer indentation level",0

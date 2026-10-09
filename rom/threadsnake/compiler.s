@@ -43,6 +43,9 @@ cp_compile:
         lda #cp_locals & $FFFF
         sta cu_loc0
         stz cu_nloc
+        lda #cp_globs & $FFFF
+        sta cu_glob0
+        stz cu_nglob
         stz cu_nargs
         stz cu_depth
         stz cu_max
@@ -152,8 +155,14 @@ cp_simple:
 @cont:  jsr cp_jump_back
         jmp lx_next
 @nocont:
+        cmp #T_KW+KW_GLOBAL
+        bne @noglobal
+        jmp cp_global
+@noglobal:
         cmp #T_KW+KW_RETURN
-        bne cp_exprstmt
+        beq @return
+        jmp cp_exprstmt
+@return:
         lda cu_kind
         cmp #CU_FUNC
         beq @ret
@@ -169,6 +178,49 @@ cp_simple:
         jsr cp_emit
         lda #-1
         jmp cp_stack
+
+; global NAME, NAME...: in a function, stores to them stay global.
+; Entry A16 I16, tk = global; exit A16 I16.
+cp_global:
+        jsr lx_next
+        lda tk
+        cmp #T_NAME
+        beq @name
+        jmp cp_syntax
+@name:  lda cu_nglob
+        asl a
+        clc
+        adc cu_glob0
+        tax
+        cpx #CP_GLOBS_END
+        bcc @room
+        jmp cp_toolong
+@room:  lda tk_val
+        sta f:cp_globs & $FF0000,x
+        inc cu_nglob
+        jsr lx_next
+        lda tk
+        cmp #T_COMMA
+        beq cp_global
+        rts
+
+; Carry set when name A was declared global in this unit.
+; Entry A16 I16; exit A16 I16. A preserved, X, Y clobbered.
+cp_is_global:
+        ldx cu_glob0
+        ldy #$0000
+@l:     cpy cu_nglob
+        beq @no
+        cmp f:cp_globs & $FF0000,x
+        beq @yes
+        inx
+        inx
+        iny
+        bra @l
+@yes:   sec
+        rts
+@no:    clc
+        rts
 
 ; Carry set when the token ends a simple statement.
 ; Entry A16 I16; exit A16 I16. A clobbered.
@@ -436,7 +488,9 @@ cp_def:
         jsr cp_stack
         pla
         jmp cp_store_name
-@dup:   ldx #e_dupparam & $FFFF
+@dup:   lda tk_val
+        sta err_name
+        ldx #e_dupparam & $FFFF
         jmp ts_raise
 @syntax:
         jmp cp_syntax
@@ -765,6 +819,8 @@ cp_store_name:
         jsr cp_find_local
         bcs @emit
         lda 1,s
+        jsr cp_is_global
+        bcs @emit
         jsr cp_add_local
 @emit:  lda 1,s
         jsr cp_fixup
@@ -1042,6 +1098,12 @@ cp_unit_push:
         adc cu_loc0
         sta cu_loc0
         stz cu_nloc
+        lda cu_nglob
+        asl a
+        clc
+        adc cu_glob0
+        sta cu_glob0
+        stz cu_nglob
         stz cu_nargs
         stz cu_depth
         stz cu_max
