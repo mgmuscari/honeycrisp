@@ -1,6 +1,7 @@
 //! Honeycrisp in the browser: the wasm-bindgen API the page drives.
 
 pub mod keys;
+mod parity;
 
 use honeycrisp::crt::{Age, Crt, Monitor};
 use honeycrisp::frontend::{to_buffer, Pacer, SelfTest};
@@ -21,6 +22,12 @@ pub fn key_event(key: &str, code: &str, mods: u8) -> i32 {
 pub fn font() -> Vec<u8> {
     let f = honeycrisp::video::Font::load();
     (0x20..0x80u8).flat_map(|c| (0..7).map(move |r| (c, r))).map(|(c, r)| f.row(c, r) >> 1 & 0x1F).collect()
+}
+
+/// The parity report (see `parity`): the same text on every target.
+#[wasm_bindgen]
+pub fn parity_report() -> Result<String, String> {
+    parity::report()
 }
 
 /// What the page offers, by the core's own names (as the CLI takes them)
