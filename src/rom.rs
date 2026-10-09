@@ -97,6 +97,14 @@ mod tests {
         lines[i + 1..].iter().take_while(|l| !l.starts_with(">>>")).cloned().collect()
     }
 
+    /// The reply to `>>> typed` as one string, wrapped rows joined.
+    fn reply_text(m: &Machine, typed: &str) -> String {
+        let rows = screen(m);
+        let prompt = format!(">>> {typed}");
+        let i = rows.iter().rposition(|l| l.trim_end() == prompt).unwrap_or_else(|| panic!("no {prompt:?} in {rows:#?}"));
+        rows[i + 1..].iter().take_while(|l| !l.starts_with(">>>")).cloned().collect::<String>().trim_end().to_string()
+    }
+
     /// The 40-column text screen as 24 lines of ASCII.
     pub fn screen(m: &Machine) -> Vec<String> {
         (0..24)
@@ -158,6 +166,15 @@ mod tests {
     }
 
     #[test]
+    fn a_machine_too_small_for_threadsnake_boots_to_the_monitor() {
+        let mut m = Machine::new(image().unwrap(), 2);
+        run(&mut m, 120);
+        let s = screen(&m);
+        assert!(shows(&m, "THREADSNAKE NEEDS 384K"), "{s:#?}");
+        assert!(s.iter().any(|l| l.starts_with('*')), "{s:#?}");
+    }
+
+    #[test]
     fn monitor_goes_to_the_star_prompt_and_y_comes_back_with_the_variables() {
         let mut m = boot();
         run(&mut m, 120);
@@ -213,7 +230,7 @@ mod tests {
         run(&mut m, 120);
         type_line(&mut m, "1//0");
         // (40 columns: the line wraps)
-        assert_eq!(reply(&m, "1//0").concat(), "ZeroDivisionError: integer division or modulo by zero");
+        assert_eq!(reply_text(&m, "1//0"), "ZeroDivisionError: integer division or modulo by zero");
         type_line(&mut m, "nope");
         assert_eq!(reply(&m, "nope"), ["NameError: name 'nope' is not defined"]);
         type_line(&mut m, "2+2");
@@ -255,6 +272,38 @@ mod tests {
         r.load_program(&deep(201)).unwrap();
         assert_eq!(r.exec("run()", 300).unwrap().text, "SyntaxError: too many nested parentheses\n");
         assert_eq!(r.exec("3*3", 100).unwrap().text, "9\n");
+    }
+
+    #[test]
+    fn poke_writes_the_screen_and_peek_reads_the_rom() {
+        let mut m = boot();
+        run(&mut m, 120);
+        type_line(&mut m, "poke(0x0400, 0xC1)");
+        assert_eq!(m.sys.mem.slow[0x400], 0xC1);
+        assert!(screen(&m)[0].starts_with('A'), "{:#?}", screen(&m));
+        type_line(&mut m, "peek(0xFE0000)");
+        assert_eq!(reply(&m, "peek(0xFE0000)"), [format!("{}", b'P')]);
+        type_line(&mut m, "poke(0x20000, 255)");
+        assert_eq!(m.sys.mem.fast[0x2_0000], 255);
+        type_line(&mut m, "peek(0x20000) + 1");
+        assert_eq!(reply(&m, "peek(0x20000) + 1"), ["256"]);
+    }
+
+    #[test]
+    fn peek_and_poke_check_their_arguments() {
+        let mut m = boot();
+        run(&mut m, 120);
+        for (line, err) in [
+            ("poke(1)", "TypeError: poke() takes exactly 2 arguments (1 given)"),
+            ("peek()", "TypeError: peek() takes exactly one argument (0 given)"),
+            ("poke(1, 256)", "ValueError: byte must be in range(0, 256)"),
+            ("poke(-1, 0)", "ValueError: address must be in range(0, 0x1000000)"),
+            ("peek(0x1000000)", "ValueError: address must be in range(0, 0x1000000)"),
+            ("peek('a')", "TypeError: 'str' object cannot be interpreted as an integer"),
+        ] {
+            type_line(&mut m, line);
+            assert_eq!(reply_text(&m, line), err, "{line}");
+        }
     }
 
     #[test]

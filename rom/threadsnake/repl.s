@@ -29,7 +29,12 @@ ts_enter:
 ts_init:
         jsl BR_RAMSIZE
         and #$00FF
-        jsr hp_init
+        cmp #HEAP_BANK+1        ; banks 2-4 for tables, and a heap bank
+        bcs @ram
+        ldx #s_small & $FFFF    ; too little RAM: the monitor, as before
+        jsr ts_puts
+        jmp bi_monitor
+@ram:   jsr hp_init
         jsr nm_init
         lda #TS_MAGIC
         sta ts_magic
@@ -150,6 +155,7 @@ ts_native:
         rts
 
 s_prompt: .byte ">>> ",0
+s_small: .byte "THREADSNAKE NEEDS 384K",10,0
 s_more: .byte "... ",0
 
 ; ---- errors --------------------------------------------------------------
@@ -285,7 +291,11 @@ e_nolen: .byte "TypeError: object of type '",2,"' has no len()",0
 e_lenargs: .byte "TypeError: len() takes exactly one argument (",5," given)",0
 e_strargs: .byte "TypeError: str() takes at most 1 argument (",5," given)",0
 e_runargs: .byte "TypeError: run() takes 0 positional arguments but ",5," were given",0
-e_todo: .byte "NotImplementedError",0
+e_peekargs: .byte "TypeError: peek() takes exactly one argument (",5," given)",0
+e_pokeargs: .byte "TypeError: poke() takes exactly 2 arguments (",5," given)",0
+e_address: .byte "ValueError: address must be in range(0, 0x1000000)",0
+e_byte: .byte "ValueError: byte must be in range(0, 256)",0
+e_notint: .byte "TypeError: '",2,"' object cannot be interpreted as an integer",0
 
 ; ---- output ------------------------------------------------------------
 

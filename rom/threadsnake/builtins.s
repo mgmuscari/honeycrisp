@@ -8,14 +8,10 @@
 ; In the order of bi_names (objects.s): builtin k is C_BUILTIN + 4k.
 bi_table:
         .word bi_print & $FFFF, bi_len & $FFFF, bi_str & $FFFF
-        .word bi_todo & $FFFF, bi_todo & $FFFF, bi_run & $FFFF
+        .word bi_peek & $FFFF, bi_poke & $FFFF, bi_run & $FFFF
         .word bi_monitor & $FFFF
         .assert * - bi_table = BI_N * 2, "a builtin without a routine"
 
-; Not written yet.
-bi_todo:
-        ldx #e_todo & $FFFF
-        jmp ts_raise
 
 ; print(*args): str() of each, separated by spaces, then a newline.
 bi_print:
@@ -134,6 +130,90 @@ ts_str_cap:
         lda cap_n
         jsr ts_copy
         jmp str_r0
+
+; peek(address): the byte at a 24-bit address.
+bi_peek:
+        lda bi_argc
+        cmp #1
+        beq @one
+        sta err_n
+        ldx #e_peekargs & $FFFF
+        jmp ts_raise
+@one:   jsr bi_arg0
+        jsr bi_address
+        lda [p0]
+        and #$00FF
+        sec
+        rol a
+        sta r0
+        stz r0+2
+        rts
+
+; poke(address, byte): store a byte at a 24-bit address.
+bi_poke:
+        lda bi_argc
+        cmp #2
+        beq @two
+        sta err_n
+        ldx #e_pokeargs & $FFFF
+        jmp ts_raise
+@two:   jsr bi_arg0
+        jsr bi_address
+        ldy #4                  ; the byte
+        lda [bi_args],y
+        sta t0
+        iny
+        iny
+        lda [bi_args],y
+        sta t0+2
+        jsr bi_int
+        lda m0+2
+        bne @range
+        lda m0
+        cmp #256
+        bcs @range
+        M8
+        sta [p0]
+        M16
+        jmp ret_none
+@range: ldx #e_byte & $FFFF
+        jmp ts_raise
+
+; p0 = the address in t0: an int from 0 to $FFFFFF.
+; Entry A16 I16; exit A16 I16. A, X, Y, m0 clobbered.
+bi_address:
+        jsr bi_int
+        lda m0+2
+        cmp #$0100
+        bcc @ok
+        ldx #e_address & $FFFF
+        jmp ts_raise
+@ok:    sta p0+2
+        lda m0
+        sta p0
+        rts
+
+; m0 = the int in t0 (a bool counts); TypeError for anything else.
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+bi_int: lda t0
+        sta err_a
+        lda t0+2
+        sta err_a+2
+        lda t1                  ; ts_bool2int does t1 too: keep it
+        pha
+        lda t1+2
+        pha
+        jsr ts_bool2int
+        pla
+        sta t1+2
+        pla
+        sta t1
+        lda t0
+        lsr a
+        bcs @int
+        ldx #e_notint & $FFFF
+        jmp ts_raise
+@int:   jmp int_untag0
 
 ; monitor(): to Palimpsest's * monitor (its Y command comes back).
 bi_monitor:
