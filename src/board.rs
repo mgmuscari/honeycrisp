@@ -90,6 +90,61 @@ pub enum Channel {
 
 const PARTS: [&str; 11] = ["slow_ra", "slow_data", "slow_chip", "fast_ra", "slot_data", "mega2_data", "fast_data", "rom_addr", "rom_data", "vgc_rgb", "battery"];
 
+/// What a fault's field takes: a number 0 to `Max`, or one of `Choices`.
+#[derive(Clone, Copy, Debug)]
+pub enum Range {
+    Max(u8),
+    Choices(&'static [&'static str]),
+}
+
+/// One field of a part (its JSON name, a short label, its range).
+#[derive(Clone, Copy, Debug)]
+pub struct Field {
+    pub name: &'static str,
+    pub label: &'static str,
+    pub range: Range,
+}
+
+/// A part a fault can sit on, for an editor: the JSON `part`, a label, and
+/// its fields with exactly the ranges `validate` accepts.
+#[derive(Clone, Copy, Debug)]
+pub struct Kind {
+    pub part: &'static str,
+    pub label: &'static str,
+    pub fields: &'static [Field],
+}
+
+const fn num(name: &'static str, label: &'static str, max: u8) -> Field { Field { name, label, range: Range::Max(max) } }
+
+pub const KINDS: [Kind; 11] = [
+    Kind { part: "slow_ra", label: "Slow RA", fields: &[num("line", "RA", 7)] },
+    Kind { part: "slow_data", label: "Slow data pin", fields: &[num("bank", "bank $E", 1), num("bit", "D", 7)] },
+    Kind { part: "slow_chip", label: "Slow DRAM RAS/CAS", fields: &[num("bank", "bank $E", 1), num("nibble", "nibble", 1)] },
+    Kind { part: "fast_ra", label: "Fast RA", fields: &[num("line", "RA", 7)] },
+    Kind { part: "slot_data", label: "Slot buffer bit", fields: &[num("bit", "D", 7)] },
+    Kind { part: "mega2_data", label: "Mega II data bit", fields: &[num("bit", "D", 7)] },
+    Kind { part: "fast_data", label: "Fast data pin", fields: &[num("bank", "bank $0", 1), num("bit", "D", 7)] },
+    Kind { part: "rom_addr", label: "ROM address pin", fields: &[num("line", "A", 16)] },
+    Kind { part: "rom_data", label: "ROM data pin", fields: &[num("bit", "D", 7)] },
+    Kind { part: "vgc_rgb", label: "VGC colour bit", fields: &[Field { name: "channel", label: "", range: Range::Choices(&["red", "green", "blue"]) }, num("bit", "bit", 3)] },
+    Kind { part: "battery", label: "Clock battery", fields: &[] },
+];
+
+/// The `contact` names, mildest-sounding first.
+pub const CONTACTS: [&str; 4] = ["thermal", "flex", "open", "resistive"];
+
+/// `KINDS` and `CONTACTS` as JSON, for an editor that isn't Rust.
+pub fn catalog_json() -> String {
+    let parts: Vec<serde_json::Value> = KINDS.iter().map(|k| serde_json::json!({
+        "part": k.part, "label": k.label,
+        "fields": k.fields.iter().map(|f| match f.range {
+            Range::Max(m) => serde_json::json!({ "name": f.name, "label": f.label, "max": m }),
+            Range::Choices(c) => serde_json::json!({ "name": f.name, "label": f.label, "choices": c }),
+        }).collect::<Vec<_>>(),
+    })).collect();
+    serde_json::json!({ "parts": parts, "contacts": CONTACTS }).to_string()
+}
+
 /// How a cracked joint lets go.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
@@ -552,6 +607,40 @@ impl SlowRam for Faulted<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A one-fault profile for `part` with `fields` set.
+    fn one(part: &str, fields: &[(&str, serde_json::Value)], contact: &str) -> Result<Profile, String> {
+        let mut f = serde_json::json!({ "part": part, "strength": 1.0, "contact": contact });
+        for (k, v) in fields { f[*k] = v.clone(); }
+        Profile::from_json(&serde_json::json!({ "version": PROFILE_VERSION, "faults": [f] }).to_string())
+    }
+
+    #[test]
+    fn the_catalog_names_every_part_and_exactly_the_ranges_validate_accepts() {
+        assert_eq!(KINDS.map(|k| k.part), PARTS, "one entry per part, in order");
+        for k in &KINDS {
+            // Every field at its top (or last choice) is a valid fault...
+            let top: Vec<(&str, serde_json::Value)> = k.fields.iter().map(|f| (f.name, match f.range {
+                Range::Max(m) => serde_json::json!(m),
+                Range::Choices(c) => serde_json::json!(c[c.len() - 1]),
+            })).collect();
+            one(k.part, &top, "thermal").unwrap_or_else(|e| panic!("{}: {e}", k.part));
+            // ...and one past the top of any number is not.
+            for (i, f) in k.fields.iter().enumerate() {
+                if let Range::Max(m) = f.range {
+                    let mut over = top.clone();
+                    over[i].1 = serde_json::json!(m as u32 + 1);
+                    assert!(one(k.part, &over, "thermal").is_err(), "{}.{} = {} must be refused", k.part, f.name, m as u32 + 1);
+                }
+            }
+        }
+        for c in CONTACTS { one("battery", &[], c).unwrap_or_else(|e| panic!("contact {c}: {e}")); }
+        let v: serde_json::Value = serde_json::from_str(&catalog_json()).unwrap();
+        assert_eq!(v["parts"].as_array().unwrap().len(), PARTS.len());
+        assert_eq!(v["parts"][9]["fields"][0]["choices"], serde_json::json!(["red", "green", "blue"]));
+        assert_eq!(v["parts"][7]["fields"][0]["max"], 16);
+        assert_eq!(v["contacts"], serde_json::json!(CONTACTS));
+    }
 
     const TWIN: &str = r#"{
         "version": 1,

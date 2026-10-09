@@ -50,6 +50,26 @@ pub fn catalog() -> String {
     )
 }
 
+/// The board editor's parts, fields and contacts (`board::KINDS`).
+#[wasm_bindgen]
+pub fn board_catalog() -> String {
+    honeycrisp::board::catalog_json()
+}
+
+/// A broken board rolled from `seed`, as profile JSON: the board the
+/// desktop launcher rolls from the same seed.
+#[wasm_bindgen]
+pub fn board_random(seed: f64) -> String {
+    honeycrisp::board::Profile::random(seed as u64).to_json()
+}
+
+/// Check a profile and say where each fault is, as a JSON list of strings.
+#[wasm_bindgen]
+pub fn board_describe(json: &str) -> Result<String, String> {
+    let p = honeycrisp::board::Profile::from_json(json)?;
+    Ok(serde_json::to_string(&p.faults.iter().map(|f| f.site.describe()).collect::<Vec<_>>()).expect("strings serialize"))
+}
+
 /// One machine and its monitor. Errors reach JS as thrown strings.
 #[wasm_bindgen]
 pub struct Emulator {
@@ -436,6 +456,19 @@ mod tests {
         assert!(e.set_crt_faults("degauss").is_err());
         assert!(e.set_audio_faults("hiss").is_ok());
         assert!(e.set_board("{not json").is_err());
+    }
+
+    #[test]
+    fn the_board_editor_gets_the_catalog_a_rolled_board_and_descriptions() {
+        let cat: serde_json::Value = serde_json::from_str(&board_catalog()).unwrap();
+        assert_eq!(cat["parts"][0]["part"], "slow_ra");
+        let rolled = board_random(7.0);
+        assert_eq!(rolled, honeycrisp::board::Profile::random(7).to_json(), "the same board the desktop rolls");
+        let d: Vec<String> = serde_json::from_str(&board_describe(&rolled).unwrap()).unwrap();
+        assert_eq!(d.len(), honeycrisp::board::Profile::random(7).faults.len());
+        let one = r#"{"version":1,"faults":[{"part":"rom_addr","line":16,"strength":1.0}]}"#;
+        assert_eq!(board_describe(one).unwrap(), r#"["A16 of the ROM, UI10 (sheet 6)"]"#);
+        assert!(board_describe(r#"{"version":1,"faults":[{"part":"rom_addr","line":17,"strength":1.0}]}"#).is_err());
     }
 
     #[test]
