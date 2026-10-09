@@ -29,6 +29,8 @@ cargo with `cargo run --release --bin honeycrisp-launcher`.
 
 ## In the browser
 
+**Honeycrisp, the schematic-accurate Apple IIgs you can run and break in your browser.**
+
 The same core builds to WebAssembly, with a page of its own: a 1988-style
 desktop where the ROM, both drives, the monitor and the board are icons to
 double-click or drop files on, and the machine runs in a window.
