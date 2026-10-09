@@ -20,4 +20,10 @@ if command -v wasm-opt >/dev/null; then
     wasm-opt -O3 --enable-bulk-memory --enable-sign-ext --enable-nontrapping-float-to-int --enable-mutable-globals --enable-reference-types --enable-multivalue dist/web/pkg/honeycrisp_web_bg.wasm -o dist/web/pkg/honeycrisp_web_bg.wasm
 fi
 cp -R web/www/. dist/web/
+# No Apple ROM ships: nothing in dist/web may be a 128 or 256 KB file.
+ROMS=$(find dist/web -type f \( -size 131072c -o -size 262144c \))
+if [ -n "$ROMS" ]; then
+    echo "dist/web holds a ROM-sized file, refusing: $ROMS" >&2
+    exit 1
+fi
 echo "dist/web: $(du -sh dist/web | cut -f1), wasm $(wc -c < dist/web/pkg/honeycrisp_web_bg.wasm | tr -d ' ') bytes"

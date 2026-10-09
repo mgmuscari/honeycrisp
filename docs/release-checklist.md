@@ -9,3 +9,10 @@
   name. Anyone with an older clone still has the old history.
 - [ ] Confirm no ROM or disk images are tracked anywhere in history
   (`/roms` and `/testdata` are gitignored; v0.1.0 history checked clean).
+- [ ] **`dist/web` holds no Apple ROM.** Only our files and the wasm ship;
+  Palimpsest is assembled inside the wasm at startup. `scripts/build-web.sh`
+  refuses to finish if any file in `dist/web` is 128 or 256 KB; also check
+  `ls -R dist/web` lists only `index.html`, `style.css`, the `.js` files and
+  `pkg/`.
+- [ ] Before publishing the page, check its links still resolve
+  (`ftp.apple.asimov.net` timed out on 2026-10-08).

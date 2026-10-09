@@ -27,6 +27,29 @@ and both drives, memory size, joystick mode, and how to treat disk changes
 in `~/Library/Application Support/Honeycrisp/`. You can also run it straight from
 cargo with `cargo run --release --bin honeycrisp-launcher`.
 
+## In the browser
+
+The same core builds to WebAssembly, with a page of its own: a 1988-style
+desktop where the ROM, both drives, the monitor and the board are icons to
+double-click or drop files on, and the machine runs in a window.
+
+```sh
+cargo install wasm-bindgen-cli --version 0.2.129 --locked   # once; must match the crate
+scripts/build-web.sh                         # -> dist/web/
+python3 -m http.server -d dist/web           # then open http://localhost:8000
+node scripts/web-parity.mjs                  # the wasm core matches the native one
+```
+
+What works: the built-in Palimpsest ROM out of the box; your own ROM 01/03,
+800 KB and 140 KB disks (bare or 2IMG) and board profiles from local files;
+sound (it starts with Power On); the monitor looks, tube ages and CRT and
+audio faults; joystick mode; full screen; mouse capture (Pointer Lock); and
+saving a changed disk as a download. Files are read in the browser and never
+uploaded: the page's Content-Security-Policy allows no connection to any
+other origin. By default they are remembered in this browser (IndexedDB);
+Preferences can forget them. The browser keeps Command-W, -T and -Q.
+Not yet: the Pythia card, gamepads, touch input.
+
 ## Run
 
 ```sh
