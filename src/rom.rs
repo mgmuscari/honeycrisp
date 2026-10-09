@@ -463,6 +463,74 @@ mod tests {
         assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 
+    /// Each Threadsnake routine's comment says its widths on entry
+    /// ("Entry A16 I16"); the assembler sizes immediates by its own
+    /// .a8/.a16/.i8/.i16 state, carried line to line. They must agree at
+    /// the routine's label, or its immediates are the wrong length (the
+    /// design's named hazard; rp_scan had it).
+    #[test]
+    fn threadsnake_routines_are_assembled_at_their_declared_widths() {
+        let width = |c: &str, reg: char| -> Option<bool> {
+            let at = c.find("Entry ")?;
+            let rest = &c[at..];
+            let i = rest.find(reg)?;
+            match &rest[i + 1..] {
+                r if r.starts_with("16") => Some(true),
+                r if r.starts_with('8') => Some(false),
+                _ => None,
+            }
+        };
+        let (mut a16, mut i16) = (false, false);
+        let mut comment = String::new();
+        let mut checked = 0;
+        let mut bad = Vec::new();
+        for (name, text) in FILES {
+            for (n, raw) in text.lines().enumerate() {
+                let t = raw.trim();
+                if let Some(c) = t.strip_prefix(';') {
+                    comment.push_str(c);
+                    continue;
+                }
+                let code = t.split(';').next().unwrap().trim();
+                let label = code.split_once(':').filter(|(l, _)| {
+                    let l = l.strip_prefix('@').unwrap_or(l);
+                    !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                });
+                let stmt = label.map_or(code, |(_, rest)| rest.trim());
+                match stmt {
+                    ".a8" => a16 = false,
+                    ".a16" => a16 = true,
+                    ".i8" => i16 = false,
+                    ".i16" => i16 = true,
+                    "MX16" => (a16, i16) = (true, true),
+                    "M8" => a16 = false,
+                    "M16" => a16 = true,
+                    _ => {}
+                }
+                if code.starts_with('.') || code.is_empty() {
+                    continue; // directives keep the comment above them
+                }
+                if let (Some((l, _)), true) = (label, name.starts_with("threadsnake/")) {
+                    if l.starts_with('@') {
+                        continue;
+                    }
+                    for (reg, state) in [('A', a16), ('I', i16)] {
+                        if let Some(declared) = width(&comment, reg) {
+                            checked += 1;
+                            if declared != state {
+                                bad.push(format!("{name}:{}: {code}  declares {reg}{} but assembles {reg}{}",
+                                    n + 1, if declared { 16 } else { 8 }, if state { 16 } else { 8 }));
+                            }
+                        }
+                    }
+                }
+                comment.clear();
+            }
+        }
+        assert!(checked > 100, "only {checked} declarations found");
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
     #[test]
     fn threadsnake_symbols_match_the_source() {
         let img = assemble(SOURCE, 0xFE_0000, 0x2_0000, 0xFF).unwrap();
