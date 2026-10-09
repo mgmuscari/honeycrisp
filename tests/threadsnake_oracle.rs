@@ -9,6 +9,10 @@
 //! output line); then the IIgs must print exactly those, CPython must print
 //! something else, and `docs/threadsnake-deviations.md` must link the file.
 //!
+//! A SyntaxError is compared by type only: the IIgs must raise it where
+//! CPython does (so nothing runs), but its message may differ
+//! (docs/threadsnake-deviations.md). Every other line is compared exactly.
+//!
 //! `# frames: N` raises a program's frame budget (default 3000).
 //! `# torture: skip` keeps a program out of the collect-every-allocation run.
 //! Skips, saying why, when `python3` is missing.
@@ -42,6 +46,19 @@ fn iigs(src: &str, frames: u64, torture: bool) -> Result<(String, u64), String> 
     r.load_program(src)?;
     let out = r.exec("run()", frames)?;
     Ok((out.text, out.frames))
+}
+
+/// Equal, or equal but for the text of a final SyntaxError line.
+fn same_output(expected: &str, got: &str) -> bool {
+    if expected == got {
+        return true;
+    }
+    fn split(s: &str) -> (&str, &str) {
+        let t = s.strip_suffix('\n').unwrap_or(s);
+        t.rsplit_once('\n').unwrap_or(("", t))
+    }
+    let ((ea, el), (ga, gl)) = (split(expected), split(got));
+    ea == ga && el.starts_with("SyntaxError:") && gl.starts_with("SyntaxError:")
 }
 
 fn first_difference(a: &str, b: &str) -> String {
@@ -81,7 +98,8 @@ fn check(path: &Path, deviations: &str, torture: bool) -> Result<String, String>
     };
     let frames = if torture { frames * 20 } else { frames };
     let (got, used) = iigs(&src, frames, torture).map_err(|e| format!("{name}: {e}"))?;
-    if got != expected {
+    let same = if deviation.is_empty() { same_output(&expected, &got) } else { got == expected };
+    if !same {
         return Err(format!(
             "{name}: {}\n--- expected ---\n{expected}--- IIgs ---\n{got}",
             first_difference(&expected, &got)

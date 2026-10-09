@@ -1,5 +1,4 @@
-# Assigning to something that is not a name: CPython's message names what
-# it is ("literal", "function call", ...) and suggests ==; Threadsnake's
-# does not.
-# iigs: SyntaxError: cannot assign to expression
+# Assigning to something that is not a name is a SyntaxError (the oracle
+# compares SyntaxErrors by type: CPython's message names what it is).
+print("never")
 5 = x

@@ -42,37 +42,57 @@ Pinned by `tests/threadsnake/funcrepr.py`.
 
 ## Error messages: the same line, minus CPython's extras
 
-The last line of an error is CPython's, word for word, for every error
-the corpus exercises (`tests/threadsnake/errors_*.py`), with two
-exceptions:
+The last line of an error is CPython's, word for word, for every runtime
+error the corpus exercises (`tests/threadsnake/errors_*.py`), except:
 
 - CPython 3.13 ends a NameError with `. Did you mean: 'print'?` when a
   similar name exists. Threadsnake stops after `is not defined`. Pinned by
   `tests/threadsnake/errors_suggest.py`.
-- Assigning to something that is not a name is `SyntaxError: cannot
-  assign to expression`; CPython names what it is ("literal", "function
-  call", ...) and suggests `==`. Pinned by
-  `tests/threadsnake/errors_assign.py`.
+- There are no tracebacks: the error line is all that is printed.
 
-There are no tracebacks: the error line is all that is printed.
+## SyntaxError: raised where CPython raises it, message may differ
+
+Threadsnake compiles the whole program before running any of it, as
+CPython does, so a syntax error prints nothing else. Its message matches
+CPython's for the common cases (`expected ':'`, `'(' was never closed`,
+`unmatched ')'`, `unterminated string literal (detected at line N)`,
+leading zeros, `'return' outside function`, ...) but not all of them:
+assignment to a non-name, for one, is `cannot assign to expression`
+where CPython names what it is and suggests `==`. So the oracle compares
+a final SyntaxError line by its type only (`tests/threadsnake_oracle.rs`,
+`same_output`); IndentationError and every other line are compared
+exactly. Example: `tests/threadsnake/errors_assign.py`.
 
 ## Expressions nest as deep as the native stack allows
 
-The compiler recurses on the 65816's stack ($0900-$1FFF), about 800
-levels of unary operators deep; deeper stops with `RecursionError:
-maximum recursion depth exceeded during compilation`. CPython's parser
-goes further. Brackets stop at 200 open at once, as CPython's do (`SyntaxError: too
-many nested parentheses`).
+The compiler recurses on the 65816's stack ($0900-$1FFF). A chain of
+unary operators compiles up to about 880 deep (888 minus signs in front
+of a call is the last that works; `tests/threadsnake/gc_deep_compile.py`);
+deeper stops with `RecursionError: maximum recursion depth exceeded
+during compilation`. CPython's parser goes further. Brackets stop at 200
+open at once, as CPython's do (`SyntaxError: too many nested
+parentheses`).
 
 Pinned by `tests/threadsnake/deep_unary.py`.
 
-## Not pinned by the oracle (the REPL, not the language)
+## A function's code is limited
 
-- The REPL continues with `...` after a line ending in `:` (until an
-  empty line), but not inside unclosed brackets; there, the end of the
-  input is `SyntaxError: '(' was never closed`.
-- A REPL line is at most 254 characters (Palimpsest's GETLN).
-- Output goes to the 40-column screen; long lines wrap.
+One function may refer to names about 1000 times (the compiler's table of
+name references holds 1024 until the function ends) and the bytecode of
+all units being compiled must fit 48 KB; past that, `MemoryError: the
+program is too big to compile`. A module's top level has no name-reference
+limit.
+
+Pinned by `tests/threadsnake/toobig.py`.
+
+## 384 KB or more
+
+Threadsnake keeps its tables in banks $02-$04 and its heap from bank $05,
+so it needs 384 KB. A smaller machine (a stock 256 KB ROM 01, `--ram 256`)
+prints `THREADSNAKE NEEDS 384K` and stays at Palimpsest's `*` monitor,
+which works as before. Pinned by `src/rom.rs`
+`a_machine_too_small_for_threadsnake_boots_to_the_monitor` and
+`y_on_a_256k_machine_refuses_and_stays_at_the_monitor`.
 
 ## No closures yet
 
