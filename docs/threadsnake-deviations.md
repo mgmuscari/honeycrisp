@@ -118,3 +118,19 @@ size this table for libraries; the bytecode operand already allows
 65536.)
 
 Pinned by `tests/threadsnake/names_full.py`.
+
+## A REPL line is at most 253 characters
+
+Palimpsest's GETLN holds 254 characters and ends a line there by itself.
+A longer typed line (or one the Pythia agent types) is thrown away whole,
+through its Return, with `SyntaxError: line too long (more than 253
+characters)`; none of it runs. CPython's REPL takes any length. Programs
+given to `run()` have no line limit. Pinned by `src/rom.rs`
+`an_overlong_repl_line_is_rejected_whole`.
+
+## Not pinned by the oracle (the REPL, not the language)
+
+- The REPL continues with `...` after a line ending in `:` (until an
+  empty line), but not inside unclosed brackets; there, the end of the
+  input is `SyntaxError: '(' was never closed`.
+- Output goes to the 40-column screen; long lines wrap.
