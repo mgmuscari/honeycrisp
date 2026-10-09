@@ -174,6 +174,20 @@ mod tests {
         assert!(s.iter().any(|l| l.starts_with('*')), "{s:#?}");
     }
 
+    /// --ram 256: Y at the monitor must not start Threadsnake on banks
+    /// that do not exist (it used to hang running garbage bytecode).
+    #[test]
+    fn y_on_a_256k_machine_refuses_and_stays_at_the_monitor() {
+        let mut m = Machine::new(image().unwrap(), 4);
+        run(&mut m, 120);
+        type_line(&mut m, "Y");
+        let s = screen(&m);
+        assert_eq!(s.iter().filter(|l| l.starts_with("THREADSNAKE NEEDS 384K")).count(), 2, "{s:#?}");
+        assert!(s.iter().rev().find(|l| !l.trim().is_empty()).unwrap().starts_with('*'), "{s:#?}");
+        type_line(&mut m, "300:EA");
+        assert_eq!(m.sys.mem.fast[0x300], 0xEA, "the monitor still works");
+    }
+
     #[test]
     fn monitor_goes_to_the_star_prompt_and_y_comes_back_with_the_variables() {
         let mut m = boot();
