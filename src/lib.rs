@@ -25,4 +25,5 @@ pub mod agent_panel;
 pub mod machine;
 pub mod frontend;
 pub mod rom;
+pub mod threadsnake;
 pub mod asm;

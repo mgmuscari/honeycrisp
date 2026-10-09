@@ -1,0 +1,90 @@
+; =====================================================================
+; The bridge: Threadsnake runs in native mode from bank $FE; Palimpsest's
+; I/O (COUT, RDKEY, GETLN) runs in emulation mode with its stack in page
+; 1 and its zero page at $0000. These stubs live in bank $FF where bank
+; 0 sees them through the language card ($00:F000 = $FF:F000), so the
+; I/O routines run with PBR = 0 as they expect.
+;
+; Native callers use the bank-0 aliases: jsl BR_COUT etc.
+; =====================================================================
+        .assert fw_end <= $FFF000, "Palimpsest's firmware runs into the bridge"
+
+br_s    = $0008F8           ; native S while in emulation mode
+br_a    = $0008FA           ; A in and out (16 bits)
+br_x    = $0008FC           ; X out (8 bits)
+br_fn   = $0008FE           ; index into br_tab
+
+BR_COUT  = br_cout & $FFFF
+BR_RDKEY = br_rdkey & $FFFF
+BR_GETLN = br_getln & $FFFF
+
+        .org $FFF000
+
+; Entry (all three): native mode, any M/X; A low byte = the argument
+; (COUT: the character, high bit set). GETLN reads into inbuf ($0200)
+; without printing a prompt.
+; Exit: native mode, M/X as on entry; A low byte = the routine's A, A high
+; byte kept; X = the routine's X (8 bits, zero-extended when X is 16-bit);
+; Y, D, DBR and S preserved.
+br_cout:
+        php
+        rep #$30
+        .a16
+        .i16
+        sta f:br_a
+        lda #$0000
+        bra br_go
+br_rdkey:
+        php
+        rep #$30
+        sta f:br_a
+        lda #$0002
+        bra br_go
+br_getln:
+        php
+        rep #$30
+        sta f:br_a
+        lda #$0004
+; A16 I16 here; the caller's P is on the stack.
+br_go:  sta f:br_fn
+        phy
+        phb
+        phd
+        tsc
+        sta f:br_s
+        lda #$0000
+        tcd                     ; Palimpsest's zero page
+        lda #$01FF
+        tcs                     ; and its page-1 stack
+        sep #$30
+        .a8
+        .i8
+        lda #$00
+        pha
+        plb                     ; DBR = 0
+        sec
+        xce                     ; emulation mode
+        lda f:br_fn
+        tax
+        lda f:br_a
+        jsr (br_tab,x)
+        sta f:br_a
+        txa
+        sta f:br_x
+        clc
+        xce                     ; native, still 8-bit
+        rep #$30
+        .a16
+        .i16
+        lda f:br_s
+        tcs
+        pld
+        plb
+        ply
+        lda f:br_x
+        and #$00FF
+        tax
+        lda f:br_a
+        plp
+        rtl
+br_tab: .word cout, rdkey, getln1

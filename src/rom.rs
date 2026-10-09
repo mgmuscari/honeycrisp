@@ -1,10 +1,38 @@
 //! The built-in boot ROM. A schematic carries no ROM contents, so this is
 //! Palimpsest, a homebrew firmware written for this emulator
-//! (`rom/palimpsest.s`), assembled at startup by `crate::asm`.
+//! (`rom/palimpsest.s`) with Threadsnake, its language (`rom/threadsnake/`),
+//! assembled at startup by `crate::asm`.
 
 use crate::asm::assemble;
 
-pub const SOURCE: &str = include_str!("../rom/palimpsest.s");
+/// The assembler has no `.include`, so the ROM is these files, concatenated
+/// in this order. Order matters: direct-page symbols (`defs.s`) must be
+/// defined before their first use, or the assembler sizes them absolute.
+macro_rules! rom_files {
+    ($($f:literal),* $(,)?) => {
+        pub const SOURCE: &str = concat!($(include_str!(concat!("../rom/", $f))),*);
+        const FILES: &[(&str, &str)] = &[$(($f, include_str!(concat!("../rom/", $f)))),*];
+    };
+}
+
+rom_files!(
+    "palimpsest.s",
+    "threadsnake/defs.s",
+    "threadsnake/bridge.s",
+    "threadsnake/repl.s",
+);
+
+/// `SOURCE` line number (1-based) -> "file:line".
+fn source_line(mut line: usize) -> String {
+    for (name, text) in FILES {
+        let n = text.lines().count();
+        if line <= n {
+            return format!("{name}:{line}");
+        }
+        line -= n;
+    }
+    format!("line {line}")
+}
 
 /// Software type-ahead queue, the driver-owned input path for agent
 /// KEY_INJECT (the analog of a GS/OS driver's PostEvent). KEYIN drains it
@@ -16,11 +44,22 @@ pub const KEYQ_TAIL: u16 = 0x03B1;
 pub const KEYQ_BUF: u16 = 0x03B2;
 pub const KEYQ_LEN: u16 = 16;
 
+/// Threadsnake (`rom/threadsnake/*.s`): its direct page in bank 0, the
+/// flag byte there whose `TS_SERIAL` bit copies output to SCC channel B,
+/// and the program buffer `run()` compiles (zero-terminated source).
+pub const TS_DP: u16 = 0x0800;
+pub const TS_FLAGS: u16 = TS_DP;
+pub const TS_SERIAL: u8 = 0x01;
+pub const TS_PROGRAM: u32 = 0x02_0000;
+pub const TS_PROGRAM_LEN: usize = 0x1_0000;
+
 /// Assemble Palimpsest into a 128 KB image for banks $FE-$FF.
 pub fn image() -> Result<Vec<u8>, String> {
     assemble(SOURCE, 0xFE_0000, 0x2_0000, 0xFF)
         .map(|img| img.bytes)
-        .map_err(|errs| errs.iter().map(|e| format!("palimpsest.s:{e}")).collect::<Vec<_>>().join("\n"))
+        .map_err(|errs| {
+            errs.iter().map(|e| format!("{}: {}", source_line(e.line), e.msg)).collect::<Vec<_>>().join("\n")
+        })
 }
 
 #[cfg(test)]
@@ -195,6 +234,23 @@ mod tests {
         assert_eq!(img.symbols["kqhead"], KEYQ_HEAD as u32);
         assert_eq!(img.symbols["kqtail"], KEYQ_TAIL as u32);
         assert_eq!(img.symbols["kqbuf"], KEYQ_BUF as u32);
+    }
+
+    #[test]
+    fn every_rom_file_ends_with_a_newline() {
+        // Otherwise concatenation joins its last line to the next file's first.
+        for (name, text) in FILES {
+            assert!(text.ends_with('\n'), "{name}");
+        }
+    }
+
+    #[test]
+    fn threadsnake_symbols_match_the_source() {
+        let img = assemble(SOURCE, 0xFE_0000, 0x2_0000, 0xFF).unwrap();
+        assert_eq!(img.symbols["ts_dp"], TS_DP as u32);
+        assert_eq!(TS_DP as u32 + img.symbols["ts_flags"], TS_FLAGS as u32);
+        assert_eq!(img.symbols["TSF_SERIAL"], TS_SERIAL as u32);
+        assert_eq!(img.symbols["ts_program"], TS_PROGRAM);
     }
 
     #[test]

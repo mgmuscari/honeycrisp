@@ -1,0 +1,125 @@
+//! Host-side driver for Threadsnake, the Python-flavoured language in
+//! Palimpsest's bank $FE (`rom/threadsnake/*.s`, docs/design/palimpsest-python.md).
+//!
+//! It drives the emulated machine the way a person (or the Pythia agent)
+//! would: lines go in through the type-ahead queue that KEYIN drains, and
+//! output comes back from SCC channel B, where the language copies every
+//! character it prints while the serial flag is set.
+
+use crate::cpu::Bus;
+use crate::machine::Machine;
+use crate::rom::{KEYQ_BUF, KEYQ_HEAD, KEYQ_LEN, KEYQ_TAIL, TS_FLAGS, TS_PROGRAM, TS_PROGRAM_LEN, TS_SERIAL};
+
+/// What the REPL prints when it is ready for the next line.
+pub const PROMPT: &[u8] = b">>> ";
+
+/// Frames allowed for booting to the `>>>` prompt.
+const BOOT_FRAMES: u64 = 600;
+
+/// A booted machine sitting at Threadsnake's `>>>` prompt, serial copy on.
+pub struct Repl {
+    pub m: Machine,
+    /// Serial bytes already returned to the caller.
+    seen: usize,
+}
+
+/// The output of one line typed at the REPL.
+#[derive(Debug)]
+pub struct Output {
+    /// Everything printed to the serial port, without the final prompt.
+    pub text: String,
+    /// Video frames from queueing the line until the prompt came back.
+    pub frames: u64,
+}
+
+/// The 40-column text screen as 24 lines of ASCII.
+pub fn screen(m: &Machine) -> Vec<String> {
+    (0..24)
+        .map(|r| {
+            let base = crate::video::text_addr(false, r);
+            m.sys.mem.slow[base..base + 40]
+                .iter()
+                .map(|&b| {
+                    let c = b & 0x7F;
+                    (if c < 0x20 { c + 0x40 } else { c }) as char
+                })
+                .collect()
+        })
+        .collect()
+}
+
+impl Repl {
+    /// Boot Palimpsest with 1152 KB of RAM and wait for `>>>`.
+    pub fn boot() -> Result<Repl, String> {
+        let rom = crate::rom::image()?;
+        let mut m = Machine::new(rom, 18);
+        let mut queued_y = false;
+        for _ in 0..BOOT_FRAMES {
+            m.run_frame();
+            let s = screen(&m);
+            if s.iter().any(|l| l.starts_with(">>>")) {
+                m.sys.write(TS_FLAGS as u32, TS_SERIAL);
+                return Ok(Repl { m, seen: 0 });
+            }
+            // Until the REPL is the boot target, the monitor's Y enters it.
+            if !queued_y && s.iter().any(|l| l.starts_with('*')) {
+                queue_keys(&mut m, b"Y\r");
+                queued_y = true;
+            }
+        }
+        Err(format!("no >>> prompt after {BOOT_FRAMES} frames:\n{}", screen(&m).join("\n")))
+    }
+
+    /// Put `src` in the program buffer, where `run()` finds it.
+    pub fn load_program(&mut self, src: &str) -> Result<(), String> {
+        let b = src.as_bytes();
+        if b.len() >= TS_PROGRAM_LEN {
+            return Err(format!("program is {} bytes; the buffer holds {}", b.len(), TS_PROGRAM_LEN - 1));
+        }
+        for (i, &c) in b.iter().chain(&[0]).enumerate() {
+            self.m.sys.write(TS_PROGRAM + i as u32, c);
+        }
+        Ok(())
+    }
+
+    /// Type `line` (a Return is added) and run until the prompt comes back.
+    /// Err carries what was printed when `budget` frames ran out.
+    pub fn exec(&mut self, line: &str, budget: u64) -> Result<Output, String> {
+        let mut pending: Vec<u8> = line.bytes().chain([b'\r']).collect();
+        pending.reverse();
+        for frames in 1..=budget {
+            while !pending.is_empty() && queue_room(&mut self.m) > 0 {
+                let c = pending.pop().unwrap();
+                queue_keys(&mut self.m, &[c]);
+            }
+            self.m.run_frame();
+            let tx = &self.m.sys.scc.b.tx;
+            if pending.is_empty() && tx.len() >= self.seen + PROMPT.len() && tx.ends_with(PROMPT) {
+                let text = String::from_utf8_lossy(&tx[self.seen..tx.len() - PROMPT.len()]).into_owned();
+                self.seen = tx.len();
+                return Ok(Output { text, frames });
+            }
+        }
+        let tx = &self.m.sys.scc.b.tx;
+        Err(format!(
+            "no prompt after {budget} frames; serial so far:\n{}\nscreen:\n{}",
+            String::from_utf8_lossy(&tx[self.seen..]),
+            screen(&self.m).join("\n")
+        ))
+    }
+}
+
+fn queue_room(m: &mut Machine) -> u16 {
+    let head = m.sys.read(KEYQ_HEAD as u32) as u16;
+    let tail = m.sys.read(KEYQ_TAIL as u32) as u16;
+    KEYQ_LEN - 1 - (tail.wrapping_sub(head) & (KEYQ_LEN - 1))
+}
+
+/// Append keys to the type-ahead queue (the caller checks the room).
+fn queue_keys(m: &mut Machine, keys: &[u8]) {
+    for &k in keys {
+        let tail = m.sys.read(KEYQ_TAIL as u32) as u16;
+        m.sys.write((KEYQ_BUF + tail) as u32, k);
+        m.sys.write(KEYQ_TAIL as u32, ((tail + 1) & (KEYQ_LEN - 1)) as u8);
+    }
+}

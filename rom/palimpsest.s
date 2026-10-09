@@ -643,7 +643,7 @@ getln1: ldx #$00
 ;   ADDR          show 8 bytes          ADDR.END   dump range
 ;   ADDR:B B ..   deposit               :B B ..    continue deposit
 ;   ADDR G        call (RTS/RTL ok)     ? help, I info, K clock,
-;   S super hi-res demo, T tone, P boot slot 6 disk
+;   S super hi-res demo, T tone, P boot slot 6 disk, Y Threadsnake
 ; Addresses are up to 6 hex digits (bank + address).
 ; =====================================================================
 monitor:
@@ -681,8 +681,11 @@ parse:  ldy #$00
         bne @c4
         jmp a:tone
 @c4:    cmp #'P'|$80
-        bne @scan
+        bne @c5
         jmp a:slot6
+@c5:    cmp #'Y'|$80
+        bne @scan
+        jml ts_enter        ; Threadsnake (rom/threadsnake/repl.s)
 @scan:  lda inbuf,y
         jsr upcase
         sty cmdpos
@@ -1387,7 +1390,8 @@ msg_help:
         .byte "ADDR G      CALL (RTS OR RTL)",13
         .byte "I  INFO     K  CLOCK    T  TONE",13
         .byte "S  SUPER HI-RES DEMO (ANY KEY EXITS)",13
-        .byte "P  BOOT SLOT 6 DISK",13,0
+        .byte "P  BOOT SLOT 6 DISK",13
+        .byte "Y  THREADSNAKE (>>>)",13,0
 msg_ram:
         .byte "RAM:   ",0
 msg_kb:
@@ -1398,6 +1402,7 @@ msg_time:
         .byte "CLOCK: ",0
 msg_brk:
         .byte 13,"BRK AT ",0
+fw_end:                     ; bridge.s starts above this
 
 ; =====================================================================
 ; Apple II monitor entry points at their customary addresses.
