@@ -4,14 +4,17 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+png = "0.18.1"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.151", features = ["preserve_order"] }
+
+# The host's window, audio, file dialogs and TLS: the desktop only.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cpal = "0.18.2"
 eframe = "0.36.2"
 minifb = "0.29.0"
-png = "0.18.1"
 rfd = "0.17.2"
 rustls = { version = "0.23.45", default-features = false, features = ["ring", "std", "tls12", "logging"] }
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = { version = "1.0.151", features = ["preserve_order"] }
 webpki-roots = "1.0.9"
 
 [dev-dependencies]

@@ -36,6 +36,8 @@ use crate::slot::SlotCard;
 pub mod applesoft;
 pub mod backend;
 pub mod history;
+/// TcpStream + rustls on a worker thread: not in the browser.
+#[cfg(not(target_arch = "wasm32"))]
 pub mod http;
 use backend::{Backend, Echo, Event, Request};
 

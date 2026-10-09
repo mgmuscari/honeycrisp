@@ -5,8 +5,6 @@
 //! $C034 bit 7 = start transfer (reads back 1 while busy, here always done),
 //! bit 6 = read, bit 5 = last byte of the transaction (chip deselects after).
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 const MAC_EPOCH_OFFSET: i64 = 2_082_844_800; // 1904-01-01 -> 1970-01-01
 
 #[derive(PartialEq, Clone, Copy, Debug)]
@@ -37,9 +35,17 @@ pub struct Rtc {
 }
 
 impl Default for Rtc {
+    /// Set from the host's clock. wasm32 has none to read (`SystemTime::now`
+    /// panics there), so it starts at 0 and the page calls `set_unix_time`.
     fn default() -> Self {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
-        let secs = (now + MAC_EPOCH_OFFSET) as u32;
+        #[cfg(not(target_arch = "wasm32"))]
+        let secs = {
+            use std::time::{SystemTime, UNIX_EPOCH};
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+            (now + MAC_EPOCH_OFFSET) as u32
+        };
+        #[cfg(target_arch = "wasm32")]
+        let secs = 0;
         Rtc { data: 0, bram: [0; 256], secs, write_protect: false, phase: Phase::Command, latched: 0 }
     }
 }
@@ -66,6 +72,11 @@ impl Rtc {
         for (i, b) in self.bram.iter_mut().enumerate() {
             *b = ((crate::noise::hash(seed as i64 * 256 + i as i64, 83) + 1.0) * 127.5) as u8;
         }
+    }
+
+    /// Set the clock to `secs` since 1970 (the chip counts from 1904).
+    pub fn set_unix_time(&mut self, secs: i64) {
+        self.secs = (secs + MAC_EPOCH_OFFSET) as u32;
     }
 
     pub fn seconds(&self) -> u32 {
@@ -181,6 +192,21 @@ mod tests {
         }
         assert!((r.seconds() as i64 - s as i64).abs() <= 1);
         assert!(s > 3_850_000_000, "after 2026 in Mac epoch: {s}");
+    }
+
+    #[test]
+    fn host_set_time_reads_back_through_the_serial_protocol() {
+        // 2026-10-08 00:00:00 UTC; the ROM reads seconds since 1904.
+        let mut r = Rtc::default();
+        r.set_unix_time(1_791_417_600);
+        let mut s = 0u32;
+        for n in 0..4u8 {
+            xfer(&mut r, Some(0x80 | n << 2 | 1));
+            s |= (xfer(&mut r, None) as u32) << (8 * n);
+        }
+        assert_eq!(s, (1_791_417_600i64 + 2_082_844_800) as u32);
+        r.set_unix_time(0);
+        assert_eq!(r.seconds(), 2_082_844_800, "the Unix epoch in Mac seconds");
     }
 
     #[test]
