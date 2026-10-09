@@ -141,7 +141,9 @@ bi_peek:
         jmp ts_raise
 @one:   jsr bi_arg0
         jsr bi_address
+        M8                      ; one byte: the next may be a soft switch
         lda [p0]
+        M16
         and #$00FF
         sec
         rol a

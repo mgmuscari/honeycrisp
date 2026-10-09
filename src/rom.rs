@@ -303,6 +303,18 @@ mod tests {
         assert_eq!(reply(&m, "peek(0x20000) + 1"), ["256"]);
     }
 
+    /// peek of a soft switch reads that one byte: peek(0xC054) must not
+    /// also touch $C055 (PAGE2 on).
+    #[test]
+    fn peek_reads_exactly_one_byte() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.m.sys.io_log = Some(Vec::new());
+        assert_eq!(r.exec("peek(0xC054) >= 0", 100).unwrap().text, "True\n");
+        let log = r.m.sys.io_log.take().unwrap();
+        assert!(log.iter().any(|&(a, _, _)| a == 0xC054), "peek(0xC054) read nothing");
+        assert!(!log.iter().any(|&(a, _, _)| a == 0xC055), "peek(0xC054) also touched $C055");
+    }
+
     #[test]
     fn peek_and_poke_check_their_arguments() {
         let mut m = boot();
