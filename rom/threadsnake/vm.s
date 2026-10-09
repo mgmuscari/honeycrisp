@@ -37,7 +37,8 @@ vm_push:
         bcc @ok
         ldx #e_recursion & $FFFF
         jmp ts_raise
-@ok:    lda p1                  ; a root while its frame is allocated
+@ok:    jsr vm_poll
+        lda p1                  ; a root while its frame is allocated
         sta gc_root
         lda p1+2
         sta gc_root+2
@@ -142,6 +143,46 @@ vm_push:
         lda vm_fp+2
         sta vm_sp+2
         jmp vm_next
+
+; Ctrl-C stops the program (KeyboardInterrupt): from the keyboard, or
+; from the head of the type-ahead queue (how the Pythia agent stops a
+; runaway program). Polled at every jump and call, so every loop and
+; every recursion passes here. Any other key is left for KEYIN.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+vm_poll:
+        M8
+        lda f:kbd               ; one byte: $C001 is a soft switch's neighbour
+        bpl @queue
+        and #$7F
+        cmp #3
+        bne @queue
+        lda f:kbdstrb
+        M16
+        bra @break
+@queue: M16
+        lda f:kqhead            ; low byte the head, high byte the tail
+        tay
+        and #$00FF
+        tax
+        tya
+        xba
+        and #$00FF
+        stx t3
+        cmp t3
+        beq @x                  ; empty
+        lda f:kqbuf,x
+        and #$007F
+        cmp #3
+        bne @x
+        txa                     ; take it
+        inc a
+        and #$000F
+        M8
+        sta f:kqhead
+        M16
+@break: ldx #e_interrupt & $FFFF
+        jmp ts_raise
+@x:     rts
 
 ; vm_k and vm_bc for the code object vm_co.
 ; Entry A16 I16; exit A16 I16. A, Y clobbered.
@@ -452,6 +493,7 @@ op_not:
         jmp vm_push_r0_1
 
 op_jump:
+        jsr vm_poll
         ldy #1
         lda [vm_ip],y
         clc

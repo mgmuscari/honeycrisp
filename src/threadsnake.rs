@@ -82,6 +82,18 @@ impl Repl {
         Ok(())
     }
 
+    /// Put one key in the type-ahead queue (as the Pythia agent does).
+    pub fn press(&mut self, key: u8) {
+        queue_keys(&mut self.m, &[key]);
+    }
+
+    /// Run `n` video frames.
+    pub fn frames(&mut self, n: u64) {
+        for _ in 0..n {
+            self.m.run_frame();
+        }
+    }
+
     /// Type `line` (a Return is added) and run until the prompt comes back.
     /// Err carries what was printed when `budget` frames ran out.
     pub fn exec(&mut self, line: &str, budget: u64) -> Result<Output, String> {

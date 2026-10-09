@@ -320,6 +320,47 @@ mod tests {
         }
     }
 
+    /// F9: Ctrl-C stops a running program with KeyboardInterrupt, from the
+    /// type-ahead queue (the agent's way) or the keyboard; the REPL and the
+    /// program's globals survive.
+    #[test]
+    fn ctrl_c_stops_a_running_program() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.load_program("i = 0\nwhile True:\n    i += 1\n").unwrap();
+        for c in b"run()\r" {
+            r.press(*c);
+        }
+        r.frames(30);
+        r.press(3);
+        assert_eq!(r.exec("i > 0", 100).unwrap().text, "KeyboardInterrupt\n>>> True\n");
+        r.load_program("def f(n):\n    return f(n)\nwhile True:\n    pass\n").unwrap();
+        for c in b"run()\r" {
+            r.press(*c);
+        }
+        r.frames(30);
+        r.m.sys.adb.key_down(3);
+        r.m.sys.adb.key_up();
+        assert_eq!(r.exec("1+1", 100).unwrap().text, "KeyboardInterrupt\n>>> 2\n");
+    }
+
+    /// Any other key typed while a program runs is left for the REPL.
+    #[test]
+    fn other_keys_wait_for_the_repl_while_a_program_runs() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.load_program("i = 0\nwhile i < 3000:\n    i += 1\nprint(i)\n").unwrap();
+        for c in b"run()\r" {
+            r.press(*c);
+        }
+        r.frames(10);
+        r.m.sys.adb.key_down(b'7');
+        r.m.sys.adb.key_up();
+        r.frames(300);
+        let tx = String::from_utf8_lossy(&r.m.sys.scc.b.tx).into_owned();
+        assert!(tx.ends_with("3000\n>>> "), "{tx:?}");
+        let s = crate::threadsnake::screen(&r.m);
+        assert!(s.iter().any(|l| l.starts_with(">>> 7")), "the 7 reached the next line: {s:#?}");
+    }
+
     #[test]
     fn monitor_deposits_examines_and_calls() {
         let mut m = boot_monitor();
