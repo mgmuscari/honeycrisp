@@ -268,10 +268,9 @@ Per slice, the RED test that starts it, and its acceptance:
 
 ## Open
 
-- **3.5" drives.** The 5.25" reader reuses Palimpsest's sector code; a 3.5"
-  reader is a new GCR driver (5 speed zones, two sides, the `$C031`
-  select). Proposed: 5.25" in T6, 3.5" as its own slice T7 right after.
-  140 KB holds plenty of small libraries.
+- **3.5" drives: decided (Maddy, 2026-10-09).** 5.25" in T6, on Palimpsest's
+  existing sector code; the 3.5" GCR driver (5 speed zones, two sides, the
+  `$C031` select) is its own slice T7, right after.
 - **Floats.** Tier 2, as planned, so `colorsys` and the like wait. Many
   libraries use a float somewhere, so after T6 floats may be the most
   valuable next step.
