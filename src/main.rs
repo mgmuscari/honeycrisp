@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use honeycrisp::frontend::{Pacer, SelfTest, PREFILL};
 use honeycrisp::machine::Machine;
 
 mod capture;
@@ -313,8 +314,6 @@ struct AudioOut {
     dump: Option<Vec<f32>>,
 }
 
-const PREFILL: usize = honeycrisp::sound::OUT_RATE as usize / 20; // 50 ms
-
 fn start_audio(out: Arc<Mutex<AudioOut>>) -> Option<cpal::Stream> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     let dev = cpal::default_host().default_output_device()?;
@@ -366,46 +365,6 @@ fn write_wav(path: &str, samples: &[f32]) -> Result<(), String> {
         w.write_all(&((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes()).map_err(|e| e.to_string())?;
     }
     Ok(())
-}
-
-/// Control-Command-Option-Reset, held for the ROM: its built-in self-test.
-/// (Control-Command is the mouse-capture chord here, and macOS keeps some
-/// F-key combinations, so the chord can't be typed.)
-struct SelfTest {
-    /// Frames until the reset (0 = nothing pending).
-    wait: u32,
-    /// Frames left to keep the three keys down after it.
-    hold: u32,
-}
-
-impl SelfTest {
-    fn new(at_start: bool) -> Self {
-        // At start, let the machine come up first.
-        SelfTest { wait: if at_start { 120 } else { 0 }, hold: 0 }
-    }
-
-    fn trigger(&mut self) {
-        self.wait = 1;
-    }
-
-    /// Once a frame, after the host's modifiers are set: overrides them while
-    /// the keys must be held.
-    fn tick(&mut self, m: &mut Machine) {
-        use honeycrisp::adb::modkey::*;
-        if self.wait > 0 {
-            self.wait -= 1;
-            if self.wait == 0 {
-                m.sys.adb.modifiers = CONTROL | COMMAND | OPTION;
-                m.reset();
-                self.hold = 30;
-                eprintln!("self-test: Control-Command-Option-Reset");
-            }
-        }
-        if self.hold > 0 {
-            self.hold -= 1;
-            m.sys.adb.modifiers = CONTROL | COMMAND | OPTION;
-        }
-    }
 }
 
 fn run_headless(m: &mut Machine, args: &Args, frames: u64) -> Result<(), String> {
@@ -671,7 +630,7 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
             // guest there, unless it is over the agent panel: wheel and
             // scrollbar there.
             let (ww, wh) = window.get_size();
-            let (bx, by) = fullscreen::to_buffer(x, y, ww, wh, win_w, win_h);
+            let (bx, by) = honeycrisp::frontend::to_buffer(x, y, ww, wh, win_w, win_h);
             if bx >= FB_W && panel_w > 0 {
                 if let Some((_, dy)) = window.get_scroll_wheel() {
                     panel.scroll(-(dy / 6.0).round() as isize, win_h);
@@ -693,9 +652,8 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
         if let Some(slot) = agent_slot { honeycrisp::pythia_host::feed_keyboard(m, slot); }
         // Audio is the clock: run 0, 1 or 2 emulated frames this display
         // frame to keep the queue near two frames' worth of samples.
-        let queued = audio.lock().unwrap().q.len();
-        let per_frame = honeycrisp::sound::OUT_RATE as usize / 60;
-        let frames = if stream.is_none() { 1 } else if queued < PREFILL { 2 } else if queued > PREFILL + 3 * per_frame { 0 } else { 1 };
+        // (No audio device: minifb holds the window to 60 fps, one frame each.)
+        let frames = if stream.is_none() { 1 } else { Pacer::by_audio(audio.lock().unwrap().q.len()) };
         for _ in 0..frames {
             m.run_frame();
             let mut a = audio.lock().unwrap();
