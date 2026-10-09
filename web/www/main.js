@@ -646,11 +646,18 @@ function beforeMenu(m) {
 
 // ---------- The desktop -------------------------------------------------
 
-ui.initMenus(action, beforeMenu);
+/** Run an action from a button or menu, then give the keys back to the
+ * screen: a focused button would keep the arrows from joystick mode. */
+async function fromControl(name) {
+  await action(name);
+  if (emu && !document.querySelector("#modal:not(.hidden)")) canvas.focus();
+}
+
+ui.initMenus(fromControl, beforeMenu);
 ui.initWindows((win) => {
   if (win.id === "win-machine") { if (emu) powerOff(); } else win.classList.add("hidden");
 });
-for (const b of document.querySelectorAll("#win-machine [data-act]")) b.addEventListener("click", () => action(b.dataset.act));
+for (const b of document.querySelectorAll("#win-machine [data-act]")) b.addEventListener("click", () => fromControl(b.dataset.act));
 $("power-on").addEventListener("click", powerOn);
 
 for (const icon of document.querySelectorAll(".icon")) {
