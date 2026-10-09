@@ -1,6 +1,6 @@
 # Threadsnake: a Python for Palimpsest
 
-**Status:** DRAFT · **Weight:** design · **Test command:** `cargo test --release --lib rom && cargo test --release --test python_oracle`
+**Status:** DRAFT · **Weight:** design · **Test command:** `cargo test --release --lib rom && cargo test --release --test threadsnake_oracle`
 
 ## Situation
 
