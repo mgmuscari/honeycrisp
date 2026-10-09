@@ -16,3 +16,6 @@
   `pkg/`.
 - [ ] Before publishing the page, check its links still resolve
   (`ftp.apple.asimov.net` timed out on 2026-10-08).
+- [ ] `cargo test --release --workspace && scripts/build-web.sh && node
+  scripts/web-parity.mjs` passes (the workspace flag runs the web crate's
+  tests too; plain `cargo test` covers only the desktop crate).

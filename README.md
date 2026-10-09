@@ -118,7 +118,7 @@ call (COUT `$FDED`, HOME `$FC58`, RDKEY `$FD0C`, GETLN `$FD6A`, PRBYTE
 ## Tests
 
 ```sh
-cargo test                                   # unit + system + sampled CPU vectors
+cargo test --workspace                       # unit + system + sampled CPU vectors + the web crate
 cargo test --release -- --ignored            # all 5.12 M CPU vectors (needs testdata/)
 ```
 

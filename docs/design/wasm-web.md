@@ -1,6 +1,6 @@
 # Honeycrisp in the browser (increment 1: the emulator)
 
-**Status:** DRAFT · **Weight:** design · **Test command:** `cargo test --release && scripts/build-web.sh && node scripts/web-parity.mjs`
+**Status:** DRAFT · **Weight:** design · **Test command:** `cargo test --release --workspace && scripts/build-web.sh && node scripts/web-parity.mjs`
 
 ## Situation
 
@@ -22,8 +22,9 @@ Measured 2026-10-08:
 - Two runtime traps would remain: `Rtc::default` calls `SystemTime::now()`,
   which panics on wasm32-unknown-unknown (`src/rtc.rs:41`), and `Http::new`
   spawns a thread.
-- Native speed is 34–40× real time (Palimpsest: 600 frames in 0.25 s; GS/OS:
-  1200 frames in 0.58 s), so a wasm build has ample headroom.
+- Native speed is 51–56× real time (Palimpsest: 600 frames in 0.18 s; GS/OS:
+  1200 frames in 0.36 s; re-measured 2026-10-08), so a wasm build has ample
+  headroom.
 
 Who it's for: retrocomputing visitors to Maddy's site who want to try the
 machine, and its digital twins, with nothing to install.
@@ -63,8 +64,9 @@ crate-type alone. `[workspace] members = [".", "web"]`.
 - `Cargo.toml`: move `cpal`, `minifb`, `eframe`, `rfd`, `rustls` and
   `webpki-roots` under `[target.'cfg(not(target_arch = "wasm32"))'.dependencies]`.
 - Gate `pub mod http` (`src/slot/pythia.rs:39`) with
-  `#[cfg(not(target_arch = "wasm32"))]`. Only a live test in `pythia_host`
-  builds an `Http`, and wasm tests don't run. The card, its
+  `#[cfg(not(target_arch = "wasm32"))]`. `Http` is built by `main.rs`
+  (agent mode), `tests/ai_card.rs` and a live test in `pythia_host`, all
+  native-only, so the gate holds. The card, its
   protocol and `Backend` stay: increment 2 adds a fetch backend behind the same
   trait.
 - `src/rtc.rs`: add `Rtc::set_unix_time(secs: i64)`. `Default` uses
@@ -119,10 +121,14 @@ restated as `key_event` tests.
   into `dist/web/`. It runs `wasm-opt` if present. The wasm-bindgen CLI is
   pinned to the crate's exact version; the script checks it and prints the
   `cargo install wasm-bindgen-cli --version …` line if it doesn't match.
-- `scripts/web-parity.mjs` builds a nodejs-target copy and runs Palimpsest for
-  600 frames with the clock at 0. It prints `fb_hash()` and compares it with
-  a native integration test (`tests/web_parity.rs`) that runs the same thing
-  and writes its hash to `target/parity-hash.txt`.
+- One driver, `honeycrisp_web::parity_report()` (`web/src/parity.rs`), runs
+  natively (`web/tests/parity.rs`) and as wasm under node
+  (`scripts/web-parity.mjs`); the two reports must match byte for byte. It
+  runs Palimpsest for two minutes, clock at 0, with every float path busy (a
+  non-default monitor and tube, all CRT and audio faults, a thermal joint at
+  strength 2.0) and hashes the framebuffer, the monitor's picture, every
+  audio sample, and the core's float functions over a sweep. It refuses to
+  pass if the boot beep doesn't stand above the hiss.
 - `dist/` goes in `.gitignore`.
 
 **U5. The page: a launcher with vibes (`web/www/`).**
@@ -133,7 +139,7 @@ or drop files on, with a Trash for ejecting. All of it is drawn in CSS and
 inline SVG. Because the site is public, it is an homage, not a copy:
 - no Apple logo, apple glyph or Apple name in the chrome;
 - no Apple fonts or icon bitmaps (the type uses the repo's own `src/font.txt`
-  glyphs, or a free pixel face loaded from fonts.googleapis.com);
+  glyphs, drawn to canvases; no web font, since the CSP allows only 'self');
 - the menu bar reads "Honeycrisp", not the apple menu.
 
 The structure:
@@ -209,12 +215,12 @@ The structure:
 
 1. `cargo check -p honeycrisp --lib --target wasm32-unknown-unknown` passes
    (it fails on `main` today).
-2. `cargo test --release` passes at the root (desktop behavior intact) and in
-   `web/` (`key_event`, natively).
+2. `cargo test --release --workspace` passes (desktop behavior intact, and
+   the web crate's tests natively).
 3. `scripts/build-web.sh` produces `dist/web/{index.html, pkg/*.wasm, …}` from
    a clean tree. The verifier reports the .wasm size.
-4. `node scripts/web-parity.mjs` prints the same `fb_hash` as the native test
-   for Palimpsest after 600 frames with the clock at 0.
+4. `node scripts/web-parity.mjs` prints the same parity report from the
+   native and the wasm build.
 5. In Chrome (`python3 -m http.server -d dist/web`), driven by the verifier:
    - Palimpsest boots to its prompt after power on.
    - Typed text appears.
@@ -241,3 +247,27 @@ What would show the proposal wrong:
 - **Out of scope for increment 1:** Pythia (increment 2), Gamepad API, touch
   and on-screen keyboard for phones, mobile layout beyond "it scales", ADB ROM
   loading (cheap to add if wanted: one more file slot), and offline/PWA.
+
+## As built (2026-10-09)
+
+Where the build differs from the Proposal above, and why:
+- **Errors** reach JS as thrown strings (`Result<_, String>`), not `JsError`,
+  so every path is testable natively.
+- **Fault lists** (`set_crt_faults`, `set_audio_faults`) take the CLI's
+  format ("psu=0.4,ghost"); `set_board` takes JSON.
+- **`key_event(key, code, mods)`** takes the ADB modifier bits: with Option
+  the cap comes from `code`, shifted by Shift (and Caps Lock for letters).
+- **`mouse_to(x, y, w, h, button)`** takes canvas coordinates and size, and
+  runs `frontend::to_buffer` in Rust.
+- **No web-sys or js-sys:** JS drives the canvas and WebAudio; the clock
+  arrives as `new`'s `unix_secs`.
+- **Shared, not restated:** `frontend::rom_from_bytes` (length check and bank
+  order) and `machine::splice_image` (the 2IMG splice) are called by both
+  `main.rs` and the web crate.
+- **`src/fmath.rs`:** the core's exp/tanh/sin/cos/powf/ln come from `libm`.
+  The platform's differed from wasm's in the last bit (audio faults, CRT,
+  the board's thermal threshold); a test keeps platform calls out of core
+  code.
+- **The page** paces by the audio queue only while the AudioContext is
+  running, else by the wall clock. The canvas keeps the desktop's 704x464
+  aspect. The CSP adds `script-src 'wasm-unsafe-eval'` and `img-src blob:`.
