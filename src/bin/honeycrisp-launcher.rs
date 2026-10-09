@@ -48,6 +48,9 @@ struct AgentSettings {
     reasoning: String,
     max_tokens: u32,
     steps: usize,
+    /// The agent may revise its own goal.
+    #[serde(default)]
+    revise: bool,
 }
 
 impl AgentSettings {
@@ -55,7 +58,7 @@ impl AgentSettings {
         AgentSettings {
             goal, input: AgentInput::Applesoft, dma: false, notes: None,
             endpoint: LMSTUDIO.0.into(), model: LMSTUDIO.1.into(), key_var: String::new(),
-            reasoning: String::new(), max_tokens: 4000, steps: 40,
+            reasoning: String::new(), max_tokens: 4000, steps: 40, revise: false,
         }
     }
 }
@@ -79,6 +82,7 @@ fn agent_launch(a: &AgentSettings, tokens: &str) -> Result<(Vec<String>, Vec<(St
     let mut args = vec!["--agent".to_string(), a.goal.clone(), "--agent-steps".into(), a.steps.to_string()];
     if a.input == AgentInput::Keyboard { args.push("--agent-keyboard".into()); }
     if a.dma { args.push("--agent-dma".into()); }
+    if a.revise { args.push("--agent-revise".into()); }
     if let Some(n) = &a.notes { args.push("--agent-notes".into()); args.push(n.clone()); }
     let mut env = vec![
         ("PYTHIA_URL".to_string(), a.endpoint.clone()),
@@ -802,6 +806,8 @@ impl App {
                     ui.colored_label(egui::Color32::from_rgb(220, 120, 60), "Applesoft needs a ROM 01 file chosen above.");
                 }
                 if ui.checkbox(&mut a.dma, "DMA: may read and write memory (never $C000-$CFFF)").changed() { changed = true; }
+                if ui.checkbox(&mut a.revise, "May revise its own goal (yours stays in view)")
+                    .on_hover_text("The agent can restate the goal: sharper, or a nearer target. Done still answers to your goal.").changed() { changed = true; }
                 ui.horizontal(|ui| {
                     ui.label("Notes");
                     if ui.button("Choose...").on_hover_text("Knowledge for the program being operated (see notes/ in the repo).").clicked() {
@@ -959,10 +965,10 @@ mod tests {
             goal: "write an OS".into(), input: AgentInput::Keyboard, dma: true,
             notes: Some("/n/palimpsest.txt".into()), endpoint: "https://openrouter.ai/api/v1".into(),
             model: "deepseek/deepseek-v4.1-flash".into(), key_var: "OPENROUTER_TOKEN".into(),
-            reasoning: "medium".into(), max_tokens: 32000, steps: 400,
+            reasoning: "medium".into(), max_tokens: 32000, steps: 400, revise: true,
         };
         let (args, env) = agent_launch(&a, "OPENROUTER_TOKEN=sk-or-secret\n").unwrap();
-        assert_eq!(args, ["--agent", "write an OS", "--agent-steps", "400", "--agent-keyboard", "--agent-dma", "--agent-notes", "/n/palimpsest.txt"]);
+        assert_eq!(args, ["--agent", "write an OS", "--agent-steps", "400", "--agent-keyboard", "--agent-dma", "--agent-revise", "--agent-notes", "/n/palimpsest.txt"]);
         let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
         assert_eq!(get("PYTHIA_URL"), Some("https://openrouter.ai/api/v1"));
         assert_eq!(get("PYTHIA_MODEL"), Some("deepseek/deepseek-v4.1-flash"));
@@ -973,8 +979,9 @@ mod tests {
         // A named key that isn't in ~/.tokens is an error, not a silent no-key run.
         assert!(agent_launch(&a, "").is_err());
         // Applesoft, no DMA, local: no key, no reasoning.
-        let local = AgentSettings { input: AgentInput::Applesoft, dma: false, notes: None, key_var: String::new(), reasoning: String::new(), ..a };
+        let local = AgentSettings { input: AgentInput::Applesoft, dma: false, notes: None, key_var: String::new(), reasoning: String::new(), revise: false, ..a };
         let (args, env) = agent_launch(&local, "").unwrap();
+        assert!(!args.contains(&"--agent-revise".to_string()));
         assert!(!args.contains(&"--agent-keyboard".to_string()) && !args.contains(&"--agent-dma".to_string()));
         assert!(!env.iter().any(|(n, _)| n == "PYTHIA_API_KEY" || n == "PYTHIA_REASONING"));
     }

@@ -52,6 +52,8 @@ const USAGE: &str = "usage: honeycrisp [--rom FILE] [--disk FILE] [--disk2 FILE]
                     hints), added to the agent's system prompt; see notes/
   --agent-dma       throw the card's DMA switch and grant DMA: the agent
                     gets peek/poke (memory only; never $C000-$CFFF)
+  --agent-revise    let the agent revise its own goal (sharpen it, or aim at
+                    a nearer target); the original stays in every prompt
 
 Keys: F12 = Reset, Cmd = Open-Apple, Option = Option.
 F6 = message the agent once it has finished, F7 = ROM self-test, F8 = full screen, F9 = tube condition, F10 = monitor look.
@@ -73,6 +75,7 @@ struct Args {
     agent_steps: usize,
     /// Throw the DMA switch and grant DMA: the agent may peek and poke.
     agent_dma: bool,
+    agent_revise: bool,
     /// Boot the disk normally; the agent types on the ADB keyboard.
     agent_keyboard: bool,
     /// Per-program notes for the agent's system prompt.
@@ -88,7 +91,7 @@ struct Args {
 }
 
 fn parse_args() -> Result<Args, String> {
-    let mut a = Args { rom: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None, writeback: false, joystick: false, pythia: false, agent: None, agent_steps: 40, agent_dma: false, agent_keyboard: false, agent_notes: None, crt: Default::default(), crt_age: Default::default(), crt_faults: Vec::new(), audio_faults: Vec::new(), board: None, fullscreen: false, self_test: false, adb_rom: None };
+    let mut a = Args { rom: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None, writeback: false, joystick: false, pythia: false, agent: None, agent_steps: 40, agent_dma: false, agent_revise: false, agent_keyboard: false, agent_notes: None, crt: Default::default(), crt_age: Default::default(), crt_faults: Vec::new(), audio_faults: Vec::new(), board: None, fullscreen: false, self_test: false, adb_rom: None };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         let mut val = || it.next().ok_or(format!("{arg} needs a value"));
@@ -106,6 +109,7 @@ fn parse_args() -> Result<Args, String> {
             "--pythia" => a.pythia = true,
             "--agent" => { a.agent = Some(val()?); a.pythia = true; }
             "--agent-dma" => a.agent_dma = true,
+            "--agent-revise" => a.agent_revise = true,
             "--agent-keyboard" => a.agent_keyboard = true,
             "--agent-notes" => a.agent_notes = Some(val()?),
             "--fullscreen" => a.fullscreen = true,
@@ -488,6 +492,7 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
         if let Ok(key) = std::env::var("PYTHIA_API_KEY") { backend = backend.with_api_key(key); }
         if let Ok(effort) = std::env::var("PYTHIA_REASONING") { backend = backend.with_reasoning(effort); }
         if args.agent_dma { backend = backend.with_dma(); }
+        if args.agent_revise { backend = backend.with_goal_revision(); }
         if let Some(path) = &args.agent_notes {
             let notes = std::fs::read_to_string(path).map_err(|e| format!("--agent-notes {path}: {e}"))?;
             backend = backend.with_notes(notes);

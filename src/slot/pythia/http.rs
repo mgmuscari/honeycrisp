@@ -38,6 +38,8 @@ struct Job {
     prompt: String,
     context: String,
     agent: bool,
+    /// Offer `revise`: the model may restate its own goal.
+    revise: bool,
     cancel: Arc<AtomicBool>,
 }
 
@@ -79,6 +81,8 @@ pub struct Http {
     notes: String,
     api_key: String,
     reasoning: String,
+    /// Offer the model a `revise` action for its own goal.
+    revise: bool,
     /// The display mode of the next frame, kept with it once stored.
     next_mode: u8,
     /// Work for the network thread.
@@ -129,6 +133,7 @@ impl Http {
             notes: String::new(),
             api_key: String::new(),
             reasoning: String::new(),
+            revise: false,
             next_mode: 0,
             jobs,
             results,
@@ -198,6 +203,14 @@ impl Http {
         self.shared.log.clone()
     }
 
+    /// Let the model revise its own goal (`do "revise"`): sharpen a vague
+    /// goal, or aim at a nearer target. The user's goal stays in every
+    /// prompt beside the revision, and `done` still answers to it.
+    pub fn with_goal_revision(mut self) -> Self {
+        self.revise = true;
+        self
+    }
+
     /// Cap on agent-loop steps before it gives up.
     pub fn with_max_steps(mut self, n: usize) -> Self {
         self.max_steps = n;
@@ -209,7 +222,7 @@ impl Http {
         self.cancel = Arc::new(AtomicBool::new(false));
         let prompt = String::from_utf8_lossy(&std::mem::take(&mut self.prompt)).into_owned();
         let context = String::from_utf8_lossy(&std::mem::take(&mut self.context)).into_owned();
-        let _ = self.jobs.send(Job { model: self.model.clone(), max_tokens: self.max_tokens, max_steps: self.max_steps, listing: self.listing, line_mode: self.line_mode || self.listing, dma: self.dma, notes: self.notes.clone(), api_key: self.api_key.clone(), reasoning: self.reasoning.clone(), prompt, context, agent, cancel: self.cancel.clone() });
+        let _ = self.jobs.send(Job { model: self.model.clone(), max_tokens: self.max_tokens, max_steps: self.max_steps, listing: self.listing, line_mode: self.line_mode || self.listing, dma: self.dma, notes: self.notes.clone(), api_key: self.api_key.clone(), reasoning: self.reasoning.clone(), prompt, context, agent, revise: self.revise, cancel: self.cancel.clone() });
     }
 }
 
@@ -318,7 +331,12 @@ fn action_schema(dma: bool) -> serde_json::Value {
     action_schema_for(dma, false)
 }
 
+#[cfg(test)]
 fn action_schema_for(dma: bool, line_mode: bool) -> serde_json::Value {
+    action_schema_with(dma, line_mode, false)
+}
+
+fn action_schema_with(dma: bool, line_mode: bool, revise: bool) -> serde_json::Value {
     // Four flat fields, all required, no unions: some providers mis-decode
     // anyOf (the thought said "press RETURN", the action came out done "x"),
     // and with many optional fields the model typed its screen description.
@@ -326,7 +344,9 @@ fn action_schema_for(dma: bool, line_mode: bool) -> serde_json::Value {
     let mut kinds = vec!["type", "key"];
     if dma { kinds.extend(["peek", "poke"]); }
     if line_mode { kinds.push("wait"); }
-    kinds.extend(["note", "patch", "done"]);
+    kinds.extend(["note", "patch"]);
+    if revise { kinds.push("revise"); }
+    kinds.push("done");
     serde_json::json!({
         "type": "object",
         "properties": {
@@ -413,6 +433,11 @@ The notebook is shown to you every turn; your thoughts are not, so write down an
 - do \"patch\": input is a unified diff that edits the notebook: one or more hunks, each starting with @@, \
 lines beginning with a space are unchanged context, \"-\" removes a line, \"+\" adds one; context and \
 removed lines must match the notebook exactly. A hunk with only \"+\" lines appends.\n");
+    if job.revise {
+        p.push_str("- do \"revise\": input is your goal restated: sharper where the user's is vague, or a nearer \
+target when you learn the goal as given cannot be reached directly. It replaces GOAL from the next turn; the \
+user's ORIGINAL GOAL stays shown and is what you answer to. Revise to aim better, never to make done easier.\n");
+    }
     p.push_str("- do \"done\": input says in a sentence what was achieved. It ends the session for good: \
 only when the goal is fully and visibly reached.\n\n\
 Rules: one action per turn. Describe only what is actually on the screen, not what you expect from \
@@ -463,6 +488,8 @@ enum Step {
     Note(String),
     /// Edit the notebook with unified-diff hunks.
     Patch(String),
+    /// Restate the goal (only when the run offers it).
+    Revise(String),
     Done(String),
 }
 
@@ -542,6 +569,7 @@ fn parse_with(content: &str, line_mode: bool, applesoft: bool) -> Result<Step, S
             "wait" => f["seconds"] = serde_json::json!(input.split(|c: char| !c.is_ascii_digit()).find(|t| !t.is_empty()).and_then(|t| t.parse::<u64>().ok())),
             "done" => f["answer"] = serde_json::json!(lines.iter().map(|l| l.trim()).collect::<Vec<_>>().join(" ")),
             "note" | "patch" => f["note"] = serde_json::json!(input),
+            "revise" => f["goal"] = serde_json::json!(lines.iter().map(|l| l.trim()).collect::<Vec<_>>().join(" ").trim()),
             "peek" | "poke" => {
                 let flat = lines.join(" ");
                 let (addr, rest) = flat.trim().split_once(char::is_whitespace).unwrap_or((flat.trim(), ""));
@@ -615,6 +643,10 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
         Some("patch") => match v["note"].as_str().filter(|n| !n.trim().is_empty()) {
             Some(d) => Ok(Step::Patch(d.to_string())),
             None => Err("a patch with nothing in it".into()),
+        },
+        Some("revise") => match v["goal"].as_str().map(str::trim).filter(|g| !g.is_empty()) {
+            Some(g) => Ok(Step::Revise(g.to_string())),
+            None => Err("a revised goal with nothing in it".into()),
         },
         Some("wait") => Ok(Step::Wait(v["seconds"].as_u64().unwrap_or(2).clamp(1, 30))),
         Some("peek") => {
@@ -803,17 +835,24 @@ fn screen_change(prev: Option<&Frame>, now: &Frame) -> Option<String> {
 
 /// Fold aged-out history into the running summary: a plain call to the
 /// same model, no image, no schema.
-fn summarize(url: &str, job: &Job, old: &str) -> Result<String, String> {
+fn summarize(url: &str, job: &Job, goal: &str, old: &str) -> Result<String, String> {
     const SYSTEM: &str = "You keep the notes of an agent operating an Apple IIgs. \
 Rewrite the earlier summary plus the new steps into one concise summary (at most 200 words) \
 of what matters for the goal: what has been learned (places, items, facts, errors), what worked \
 and what did not, and the current situation. Plain text, no preamble.";
-    let user = format!("Goal: {}\n\nEarlier summary and new steps:\n{old}", job.prompt);
+    let user = format!("Goal: {goal}\n\nEarlier summary and new steps:\n{old}");
     let body = request_body(&job.model, job.max_tokens, Some(SYSTEM), &user, None, None);
     let (mut content, mut reasoning) = (String::new(), String::new());
     stream(url, &job.api_key, &body, &job.cancel, &mut |c, r| { content.push_str(c); reasoning.push_str(r); })?;
     if content.trim().is_empty() { return Err("empty summary".into()); }
     Ok(content.trim().chars().take(2000).collect())
+}
+
+/// The goal lines of a step's prompt: once revised, the model's version
+/// leads and the user's stays beside it.
+fn goal_section(original: &str, current: &str) -> String {
+    if current == original { return format!("GOAL: {original}\n\n"); }
+    format!("GOAL (as you revised it): {current}\nORIGINAL GOAL (the user's, which you answer to): {original}\n\n")
 }
 
 /// Consecutive stuck-key rewinds before the failure is kept in the history.
@@ -832,10 +871,11 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiv
     // in a row were turned back over one.
     let mut error_line: Option<String> = None;
     let mut turned_back = 0;
+    let mut goal = job.prompt.clone();
     for _ in 0..job.max_steps {
         if history.needs_compaction() {
             note(sh, Info, "compacting history into a summary");
-            history.compact(|old| summarize(url, job, old));
+            history.compact(|old| summarize(url, job, &goal, old));
         }
         // Settle, then one fresh look; everything below describes that moment.
         if !history.is_empty() { settle(sh, &job.cancel); } // the last action has played out
@@ -847,7 +887,7 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiv
 
         let mut user = String::new();
         if !job.context.is_empty() { user.push_str(&format!("EARLIER SESSIONS:\n{}\n\n", job.context)); }
-        user.push_str(&format!("GOAL: {}\n\n", job.prompt));
+        user.push_str(&goal_section(&job.prompt, &goal));
         let notes = notebook.render();
         user.push_str(&format!("NOTEBOOK (your own notes, kept across turns):\n{}\n\n", if notes.is_empty() { "(empty)" } else { &notes }));
         if frame.is_some() {
@@ -893,7 +933,7 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiv
         user.push_str(&format!("HISTORY (your earlier actions and their results; the screen may have changed since):\n{}",
             if history.is_empty() { "(none)".into() } else { history.render() }));
         let system = system_prompt(job);
-        let body = add_reasoning(request_body(&job.model, job.max_tokens, Some(&system), &user, frame.as_ref(), Some(&action_schema_for(job.dma, job.line_mode))), &job.reasoning);
+        let body = add_reasoning(request_body(&job.model, job.max_tokens, Some(&system), &user, frame.as_ref(), Some(&action_schema_with(job.dma, job.line_mode, job.revise))), &job.reasoning);
         let (mut content, mut reasoning) = (String::new(), String::new());
         stream(url, &job.api_key, &body, &job.cancel, &mut |c, r| { content.push_str(c); reasoning.push_str(r); })?;
         if job.cancel.load(Ordering::Relaxed) { return Ok(()); }
@@ -934,6 +974,7 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiv
             Step::Wait(n) => format!("wait {n} s"),
             Step::Note(n) => format!("note: {n}"),
             Step::Patch(d) => format!("patch notebook:\n{d}"),
+            Step::Revise(g) => format!("revise goal: {g}"),
             Step::Poke(a, d) => format!("poke ${a:06X} {}", hex(d)),
         });
         match step {
@@ -957,6 +998,16 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiv
                         history.push(&thought, format!("notebook patch failed: {e}"));
                     }
                 }
+            }
+            // Without the option the schema has no "revise"; a model that
+            // sends one anyway (no constrained decoding) is told so.
+            Step::Revise(_) if !job.revise => {
+                note(sh, Problem, "revise refused: this run keeps the user's goal");
+                history.note(retry_note("revise is not offered in this run: the goal stays as given"));
+            }
+            Step::Revise(g) => {
+                history.push(&thought, format!("revised the goal: {g}"));
+                goal = g;
             }
             Step::Note(n) => {
                 notebook.add(&n);
@@ -1218,6 +1269,24 @@ mod tests {
     }
 
     #[test]
+    fn the_agent_may_revise_its_goal_when_allowed() {
+        let kinds = |revise| action_schema_with(false, true, revise)["properties"]["do"]["enum"].clone();
+        assert_eq!(kinds(true), serde_json::json!(["type", "key", "wait", "note", "patch", "revise", "done"]));
+        assert!(!kinds(false).as_array().unwrap().contains(&serde_json::json!("revise")));
+        let p = |i: serde_json::Value| parse(&serde_json::json!({"screen":"s","thought":"t","do":"revise","input":i}).to_string(), true);
+        assert_eq!(p(serde_json::json!(["Get the lamp", "before the cellar."])), Ok(Step::Revise("Get the lamp before the cellar.".into())));
+        assert!(p(serde_json::json!([" "])).is_err());
+    }
+
+    #[test]
+    fn a_revised_goal_is_shown_beside_the_users_own() {
+        assert_eq!(goal_section("Win", "Win"), "GOAL: Win\n\n");
+        let g = goal_section("Win", "Find the key first");
+        assert!(g.starts_with("GOAL (as you revised it): Find the key first\n"));
+        assert!(g.contains("ORIGINAL GOAL (the user's, which you answer to): Win"));
+    }
+
+    #[test]
     fn note_is_an_action_in_every_mode() {
         for (dma, line) in [(false, false), (false, true), (true, true)] {
             let kinds = action_schema_for(dma, line)["properties"]["do"]["enum"].clone();
@@ -1334,9 +1403,12 @@ mod tests {
     fn the_system_prompt_is_one_core_plus_what_this_run_offers() {
         let job = |listing, line_mode, dma, notes: &str| Job {
             model: "m".into(), max_tokens: 1, max_steps: 1, listing, line_mode, dma, notes: notes.into(), api_key: String::new(), reasoning: String::new(),
-            prompt: String::new(), context: String::new(), agent: true, cancel: Arc::default(),
+            prompt: String::new(), context: String::new(), agent: true, revise: false, cancel: Arc::default(),
         };
         let plain = system_prompt(&job(false, true, false, ""));
+        assert!(!plain.contains("do \"revise\""), "revision is opt-in");
+        let revising = system_prompt(&Job { revise: true, ..job(false, true, false, "") });
+        assert!(revising.contains("do \"revise\""));
         assert!(plain.starts_with("You operate an Apple IIgs computer. Each turn you are presented with:"));
         assert!(plain.contains("SCREEN:") && plain.contains("TEXT PAGE:") && plain.contains("HISTORY:"));
         assert!(!plain.contains("MACHINE STATE") && !plain.contains("Applesoft") && !plain.contains("peek"));
