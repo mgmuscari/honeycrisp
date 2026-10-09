@@ -1,4 +1,4 @@
-# A Python for Palimpsest
+# Threadsnake: a Python for Palimpsest
 
 **Status:** DRAFT · **Weight:** design · **Test command:** `cargo test --release --lib rom && cargo test --release --test python_oracle`
 
@@ -30,7 +30,7 @@ What exists to build on:
   it (`Channel::tx`, `src/scc.rs:29`).
 - CPython 3.13 is on the host.
 
-Maddy's direction (2026-10-09): a Python-flavoured language, written in 65816
+Maddy's direction (2026-10-09): **Threadsnake**, a Python-flavoured language, written in 65816
 assembly in ROM, booting to `>>>` as an Applesoft replacement, with machine
 builtins (`peek`, `poke`, hi-res graphics, keys, paddles, sound). The long-term
 goal is small pure-Python 3 libraries loading from a 3.5" ProDOS disk (Tier 1:
@@ -54,17 +54,17 @@ compiler for libraries comes in Tier 1, not here.
 
 ### Files
 
-- `rom/python/*.s`: `bridge.s` (mode switch, I/O), `lexer.s`, `compiler.s`,
+- `rom/threadsnake/*.s`: `bridge.s` (mode switch, I/O), `lexer.s`, `compiler.s`,
   `vm.s`, `objects.s` (ints, strings, names), `gc.s`, `builtins.s`, `repl.s`.
   Each starts with `.org` in bank `$FE` (or a fixed slot after the previous one).
 - `src/rom.rs`: `SOURCE` becomes the concatenation of `rom/palimpsest.s` and
-  the `rom/python/*.s` files in a fixed order (`concat!(include_str!(…), …)`).
+  the `rom/threadsnake/*.s` files in a fixed order (`concat!(include_str!(…), …)`).
   No `.include` directive needed.
-- `tests/python/*.py`: the oracle corpus, one feature per file, each a small
+- `tests/threadsnake/*.py`: the oracle corpus, one feature per file, each a small
   program that prints.
-- `tests/python_oracle.rs`: for each `.py`, run CPython, run the emulated IIgs,
+- `tests/threadsnake_oracle.rs`: for each `.py`, run CPython, run the emulated IIgs,
   compare. Skips (prints why) when `python3` is missing.
-- `docs/python-deviations.md`: every place the language knowingly differs
+- `docs/threadsnake-deviations.md`: every place the language knowingly differs
   from CPython, each with the test that pins it.
 
 ### Memory map (bank 0 unless stated)
@@ -113,7 +113,7 @@ frame and code objects the VM needs.
 
 Integer overflow past 31 bits raises `OverflowError` in slice 1. CPython has
 unbounded ints; big integers are Tier 2. This is the first entry in
-`python-deviations.md`.
+`threadsnake-deviations.md`.
 
 ### Bytecode
 
@@ -164,7 +164,7 @@ sends output to a printer or terminal.
 
 ### The oracle
 
-`tests/python_oracle.rs`, for each `tests/python/NAME.py`:
+`tests/threadsnake_oracle.rs`, for each `tests/threadsnake/NAME.py`:
 1. Run `python3 NAME.py`. Keep stdout, plus the last line of stderr if it
    failed (the exception line).
 2. Boot Palimpsest, write the source into the program buffer, set the serial
@@ -174,7 +174,7 @@ sends output to a printer or terminal.
    and the first differing line.
 
 A deviation test names its expected IIgs output in a `# iigs:` comment, and
-`python-deviations.md` links to it.
+`threadsnake-deviations.md` links to it.
 
 ### Boot
 
@@ -187,7 +187,7 @@ return to the REPL. Existing monitor tests enter the monitor through
 
 | # | Unit | RED test |
 |---|---|---|
-| S1 | multi-file ROM; bridge; serial copy; `run()` stub that prints a fixed string; oracle harness | `tests/python/hello.py` (`print("hello")`) fails: no `run()` |
+| S1 | multi-file ROM; bridge; serial copy; `run()` stub that prints a fixed string; oracle harness | `tests/threadsnake/hello.py` (`print("hello")`) fails: no `run()` |
 | S2 | lexer, compiler, VM for integer expressions and `print` | `arith.py`: precedence, `//` and `%` with negative operands (Python floors), comparisons |
 | S3 | names, assignment, `if`/`elif`/`else`, `while`, `break`, `continue`, booleans, `None`, `and`/`or`/`not` | `control.py`: a counting loop, FizzBuzz without strings in conditions, short-circuit |
 | S4 | strings: literals, escapes, `+`, `*`, `len`, `str`, `==` | `strings.py` |
@@ -217,7 +217,7 @@ and Tier 1.
   native stack overflowing is an error, never a crash.
 - **Divergence from CPython is always written down.** If the oracle and the
   IIgs disagree, either it's a bug or it's an entry in
-  `python-deviations.md` with a pinning test. Never a silently adjusted
+  `threadsnake-deviations.md` with a pinning test. Never a silently adjusted
   expectation.
 - **ROM budget:** slice 1 should take well under half of bank `$FE` (32 KB).
   If it takes more, Tier 1 won't fit, and that changes the plan (see Open).
@@ -232,8 +232,8 @@ and Tier 1.
 
 1. **Build:** `cargo test --release --lib rom` passes, including
    `assembles_with_vectors_in_place` (entry points and vectors unchanged).
-2. **Oracle:** `cargo test --release --test python_oracle` passes, with every
-   `tests/python/*.py` matching CPython byte for byte, apart from documented
+2. **Oracle:** `cargo test --release --test threadsnake_oracle` passes, with every
+   `tests/threadsnake/*.py` matching CPython byte for byte, apart from documented
    deviations. The verifier also adds three programs of their own per unit that
    the implementer hasn't seen, and runs them through the oracle.
 3. **REPL:** typing `1+2` shows `3`; `x = 5` shows nothing; a two-line `def`
@@ -263,7 +263,6 @@ and Tier 1.
 
 ## Open
 
-- **The language's name** (Maddy's call).
 - **Booting to `>>>` rather than `*`.** Decided here as the point of an
   Applesoft replacement; reversible.
 - **40 or 80 columns.** Slice 1 uses Palimpsest's 40-column COUT; Python's
