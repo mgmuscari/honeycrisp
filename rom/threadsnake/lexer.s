@@ -273,6 +273,7 @@ lx_isident:
 lx_number:
         stz tk_val
         stz tk_val+2
+        stz lx_e                ; set: a decimal starting with 0
         ldy #$0000
         cmp #'0'
         bne @dec
@@ -282,6 +283,7 @@ lx_number:
         cmp #'X'
         beq @hex
         ldy #$0000
+        inc lx_e
 @dec:   lda [lx_pos],y
         and #$00FF
         cmp #'_'
@@ -333,6 +335,14 @@ lx_number:
         and #$00FF
         jsr lx_isident
         bcs @bad
+        lda lx_e                ; 0 then digits: only 0s are allowed
+        beq @ok
+        lda tk_val
+        ora tk_val+2
+        beq @ok
+        ldx #e_zeros & $FFFF
+        jmp ts_raise
+@ok:
         tya
         clc
         adc lx_pos
