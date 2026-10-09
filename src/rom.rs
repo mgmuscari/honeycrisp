@@ -352,6 +352,21 @@ mod tests {
         }
     }
 
+    /// F11: a line longer than GETLN holds is not split (its tail must not
+    /// run as a line of its own): the whole line is discarded, one error.
+    #[test]
+    fn an_overlong_repl_line_is_rejected_whole() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        let line = format!("x = 1{} ; y = 42", "+1".repeat(129));
+        assert!(line.len() > 254);
+        assert_eq!(r.exec(&line, 600).unwrap().text, "SyntaxError: line too long (more than 253 characters)\n");
+        assert_eq!(r.exec("y", 100).unwrap().text, "NameError: name 'y' is not defined\n");
+        let fits = format!("x = 1{}", "+1".repeat(124));
+        assert!(fits.len() <= 253);
+        assert_eq!(r.exec(&fits, 600).unwrap().text, "");
+        assert_eq!(r.exec("x", 100).unwrap().text, "125\n");
+    }
+
     /// F9: Ctrl-C stops a running program with KeyboardInterrupt, from the
     /// type-ahead queue (the agent's way) or the keyboard; the REPL and the
     /// program's globals survive.

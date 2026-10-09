@@ -3,7 +3,8 @@
 ; =====================================================================
         .org $FE0100
 
-RECURSION_LIMIT = 1000      ; frames, as CPython's sys.getrecursionlimit()
+RECURSION_LIMIT = 1000
+RP_LINE_MAX = 253           ; GETLN ends a line by itself at 254 characters      ; frames, as CPython's sys.getrecursionlimit()
 
 ; Palimpsest boots here (emulation mode, any registers): a fresh heap
 ; and fresh names, then the REPL. Never returns.
@@ -52,7 +53,15 @@ ts_repl:
         ldx #s_prompt & $FFFF
 @read:  jsr ts_puts
         jsl BR_GETLN            ; X = the length
-        stx cp_n
+        cpx #RP_LINE_MAX+1
+        bcc @short
+@drop:  jsl BR_RDKEY            ; GETLN stopped at its buffer's end: the
+        and #$007F              ; rest of the line is still to come; take
+        cmp #13                 ; it all, through its Return, so no tail
+        bne @drop               ; runs as a line of its own
+        ldx #e_longline & $FFFF
+        jmp ts_raise
+@short: stx cp_n
         lda rp_block            ; in a block, an empty line ends it
         beq @add
         txa
@@ -258,6 +267,7 @@ op_gt:  .byte ">",0
 op_ge:  .byte ">=",0
 
 e_memory: .byte "MemoryError",0
+e_longline: .byte "SyntaxError: line too long (more than 253 characters)",0
 e_interrupt: .byte "KeyboardInterrupt",0
 e_names: .byte "MemoryError: too many names",0
 e_toolong: .byte "MemoryError: the program is too big to compile",0
