@@ -125,7 +125,8 @@ unbounded ints; big integers are Tier 2. This is the first entry in
 A stack machine with one-byte opcodes and 8- or 16-bit inline operands:
 constants, names, jumps, calls, binary and compare operations, `RETURN`,
 `PRINT_EXPR` (the REPL echo). The first byte of every code object is a
-**format version**. It costs nothing now and protects the bytecode files that
+**format version** (in the heap object it follows the 4-byte GC
+header, at offset 4: the code object's own first byte). It costs nothing now and protects the bytecode files that
 Tier 1 will put on disks.
 
 ### Compiler
@@ -182,7 +183,10 @@ The language writes every output character to the screen through COUT, and
 also to SCC channel B when a flag in the direct page is set. Tests set the
 flag and read `scc.b.tx`, which gives unlimited, exact output, lowercase
 included, with no 40×24 screen to scroll away. On a real machine the same flag
-sends output to a printer or terminal.
+sends output to a printer or terminal — once the SCC is set up:
+slice 1 polls RR0's transmit-empty bit before each byte but never
+programs the SCC (baud rate, clocks), which the emulator does not need
+and a real machine does.
 
 ### The oracle
 

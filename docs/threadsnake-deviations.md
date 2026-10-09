@@ -103,8 +103,11 @@ supported yet ('x' is a local of an enclosing function)` rather than
 quietly reading a global of the same name. CPython runs these programs.
 
 Pinned by `tests/threadsnake/closure.py`, `tests/threadsnake/closure_late.py`
-(the local is assigned after the nested `def`) and
-`tests/threadsnake/closure_deep.py` (two levels down);
+(the local is assigned after the nested `def`),
+`tests/threadsnake/closure_deep.py` (two levels down) and
+`tests/threadsnake/closure_recursive.py`: a nested function that calls
+itself by name reads its own name from the enclosing function, so it is
+rejected too. Workaround: define the helper at top level.
 `tests/threadsnake/nested.py` shows what keeps working.
 
 ## At most 1024 names
