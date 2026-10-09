@@ -86,3 +86,15 @@ Pinned by `tests/threadsnake/closure.py`, `tests/threadsnake/closure_late.py`
 (the local is assigned after the nested `def`) and
 `tests/threadsnake/closure_deep.py` (two levels down);
 `tests/threadsnake/nested.py` shows what keeps working.
+
+## At most 1024 names
+
+Every distinct identifier a session has seen (variables, functions,
+parameters, in programs and at the REPL) takes a slot in a table of 1024,
+42 of them keywords and builtins; names are never forgotten until the
+machine restarts. The next new name stops compilation with
+`MemoryError: too many names`. CPython has no such limit. (Tier 1 will
+size this table for libraries; the bytecode operand already allows
+65536.)
+
+Pinned by `tests/threadsnake/names_full.py`.

@@ -258,6 +258,7 @@ op_gt:  .byte ">",0
 op_ge:  .byte ">=",0
 
 e_memory: .byte "MemoryError",0
+e_names: .byte "MemoryError: too many names",0
 e_toolong: .byte "MemoryError: the program is too big to compile",0
 e_overflow: .byte "OverflowError: integer out of range (31 bits)",0
 e_syntax: .byte "SyntaxError: invalid syntax",0

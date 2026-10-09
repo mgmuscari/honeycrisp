@@ -168,7 +168,7 @@ ts_intern:
         inc nm_count
         lda nm_i
         rts
-@full:  ldx #e_memory & $FFFF
+@full:  ldx #e_names & $FFFF
         jmp ts_raise
 
 ; Print the name with index A.
