@@ -723,14 +723,7 @@ fn write_back(m: &mut Machine, args: &Args) -> Result<(), String> {
         let (Some(path), Some(img)) = (path, m.disk_image(i)) else { continue };
         let old = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
         // Keep a 2IMG header and trailer: splice the data back in place.
-        let new = match honeycrisp::machine::two_img_data(&old)? {
-            Some((range, _)) => {
-                let mut f = old.clone();
-                f[range].copy_from_slice(&img);
-                f
-            }
-            None => img,
-        };
+        let new = honeycrisp::machine::splice_image(&old, img)?;
         if old != new {
             std::fs::write(path, &new).map_err(|e| format!("{path}: {e}"))?;
             eprintln!("saved {path}");

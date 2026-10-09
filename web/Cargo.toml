@@ -1,0 +1,14 @@
+[package]
+name = "honeycrisp-web"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+honeycrisp = { path = ".." }
+# Pinned exactly: the wasm-bindgen CLI must be this same version
+# (scripts/build-web.sh checks).
+wasm-bindgen = "=0.2.129"

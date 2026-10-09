@@ -55,6 +55,12 @@ pub fn to_buffer(x: f32, y: f32, ww: usize, wh: usize, bw: usize, bh: usize) -> 
     (bx as usize, by as usize)
 }
 
+/// FNV-1a over the pixels' little-endian bytes: a frame's fingerprint, the
+/// same on every target (the web build's parity check).
+pub fn fb_hash(fb: &[u32]) -> u32 {
+    fb.iter().flat_map(|p| p.to_le_bytes()).fold(0x811C_9DC5, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193))
+}
+
 /// Audio queued before playback starts (and restarts after an underrun).
 pub const PREFILL: usize = crate::sound::OUT_RATE as usize / 20; // 50 ms
 /// Samples one emulated frame makes.
@@ -150,6 +156,12 @@ mod tests {
         assert_eq!(p.by_clock(10_000.0), MAX_FRAMES, "10 s away: capped");
         assert_eq!(p.by_clock(1000.0 / 60.0), 1, "and the rest is forgotten");
         assert_eq!(p.by_clock(-5.0), 0, "a clock that steps back runs nothing");
+    }
+
+    #[test]
+    fn fb_hash_is_fnv1a_over_little_endian_pixels() {
+        assert_eq!(fb_hash(&[]), 0x811C_9DC5);
+        assert_eq!(fb_hash(&[0x0012_3456, 0x00FF_FFFF]), 0xECF5_4C04);
     }
 
     #[test]

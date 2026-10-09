@@ -1,0 +1,322 @@
+//! Honeycrisp in the browser: the wasm-bindgen API the page drives.
+
+pub mod keys;
+
+use honeycrisp::crt::{Age, Crt, Monitor};
+use honeycrisp::frontend::{to_buffer, SelfTest};
+use honeycrisp::machine::Machine;
+use honeycrisp::video::{FB_H, FB_W};
+use wasm_bindgen::prelude::*;
+
+/// `keys::key_event` for JS: the byte, plus $100 if it came from the
+/// keypad; -1 for a key the IIgs doesn't have.
+#[wasm_bindgen(js_name = keyEvent)]
+pub fn key_event(key: &str, code: &str, ctrl: bool) -> i32 {
+    keys::key_event(key, code, ctrl).map_or(-1, |(c, keypad)| c as i32 | (keypad as i32) << 8)
+}
+
+/// One machine and its monitor. Errors reach JS as thrown strings.
+#[wasm_bindgen]
+pub struct Emulator {
+    m: Machine,
+    crt: Crt,
+    /// The monitor's picture, FB_W x 2*FB_H.
+    screen: Vec<u32>,
+    /// `screen` as RGBA bytes, for `ImageData` straight from wasm memory.
+    rgba: Vec<u8>,
+    self_test: SelfTest,
+    /// The page's modifier keys ($C025 bits), applied each frame.
+    mods: u8,
+    /// Each drive's file as loaded, for saving it back in its own format.
+    files: [Option<Vec<u8>>; 2],
+    /// Relative mouse movement not yet sent (half a line down per point).
+    frac: (f64, f64),
+}
+
+#[wasm_bindgen]
+impl Emulator {
+    /// `rom`: a 128 or 256 KB dump, or None for the built-in Palimpsest.
+    /// `unix_secs` sets the battery clock (wasm has no clock of its own).
+    #[wasm_bindgen(constructor)]
+    pub fn new(rom: Option<Vec<u8>>, ram_kb: u32, unix_secs: f64) -> Result<Emulator, String> {
+        let rom = match rom {
+            Some(r) => r,
+            None => honeycrisp::rom::image().map_err(|e| format!("built-in ROM: {e}"))?,
+        };
+        if rom.len() != 0x2_0000 && rom.len() != 0x4_0000 {
+            return Err(format!("ROM must be 128 KB or 256 KB, got {} bytes", rom.len()));
+        }
+        let mut m = Machine::new(honeycrisp::machine::normalize_rom(rom), (ram_kb as usize / 64).max(2));
+        m.sys.rtc.set_unix_time(unix_secs as i64);
+        Ok(Emulator {
+            m, crt: Crt::new(Monitor::default()), screen: vec![0; FB_W * FB_H * 2], rgba: vec![255; FB_W * FB_H * 2 * 4],
+            self_test: SelfTest::new(false), mods: 0, files: [None, None], frac: (0.0, 0.0),
+        })
+    }
+
+    /// Drive 0 or 1: an 800 KB 3.5" or 140 KB 5.25" image, bare or 2IMG.
+    pub fn insert_disk(&mut self, drive: usize, bytes: Vec<u8>, name: &str) -> Result<(), String> {
+        if drive > 1 { return Err(format!("no drive {drive}")); }
+        self.m.insert_disk(drive, &bytes, name)?;
+        self.files[drive] = Some(bytes);
+        Ok(())
+    }
+
+    pub fn eject(&mut self, drive: usize) {
+        if drive > 1 { return; }
+        self.m.sys.iwm.drives35[drive].disk = None;
+        self.m.sys.iwm.disks[drive] = None;
+        self.files[drive] = None;
+    }
+
+    /// The disk in `drive` as a file to save: its current contents, in the
+    /// loaded file's format (a 2IMG keeps its header).
+    pub fn disk_image(&mut self, drive: usize) -> Option<Vec<u8>> {
+        let img = self.m.disk_image(drive)?;
+        match &self.files[drive] {
+            Some(old) => honeycrisp::machine::splice_image(old, img).ok(),
+            None => Some(img),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.m.reset();
+    }
+
+    /// Control-Command-Option-Reset: the ROM's self-test.
+    pub fn self_test(&mut self) {
+        self.self_test.trigger();
+    }
+
+    /// One keystroke, as `keys::key_event` gives it.
+    pub fn key(&mut self, ascii: u8) {
+        self.m.sys.adb.key_down(ascii);
+        self.m.sys.adb.key_up();
+    }
+
+    /// `adb::modkey` bits held now (KEYPAD included while a keypad key is).
+    pub fn set_modifiers(&mut self, bits: u8) {
+        self.mods = bits;
+        self.m.sys.adb.modifiers = bits;
+    }
+
+    /// Character keys held down (the any-key-down flag and auto-repeat).
+    pub fn set_keys_down(&mut self, n: u32) {
+        self.m.sys.adb.keys_down = n;
+    }
+
+    /// The pointer at (`x`, `y`) on a `w` x `h` canvas showing the picture
+    /// letterboxed: steer the guest's pointer there.
+    pub fn mouse_to(&mut self, x: f32, y: f32, w: u32, h: u32, button: bool) {
+        let (bx, by) = to_buffer(x, y, w as usize, h as usize, FB_W, 2 * FB_H);
+        self.m.mouse_to(bx as i32, (by / 2) as i32, button);
+    }
+
+    /// Pointer Lock: raw movement in canvas points, 1 point = 1 pixel
+    /// across, half a line down (as the desktop's capture).
+    pub fn mouse_move(&mut self, dx: f64, dy: f64, button: bool) {
+        let (fx, fy) = (dx + self.frac.0, dy * 0.5 + self.frac.1);
+        let (ix, iy) = (fx.trunc(), fy.trunc());
+        self.frac = (fx - ix, fy - iy);
+        if ix != 0.0 || iy != 0.0 || button != self.m.sys.adb.mouse_button() {
+            self.m.sys.adb.mouse_move(ix as i32, iy as i32, button);
+        }
+    }
+
+    /// Whether the guest draws its own pointer (hide the host's over it).
+    pub fn guest_pointer(&self) -> bool {
+        self.m.guest_pointer().is_some()
+    }
+
+    /// Paddles 0 and 1 (0-255, 128 centred).
+    pub fn set_paddles(&mut self, x: u8, y: u8) {
+        self.m.sys.paddles[0] = x;
+        self.m.sys.paddles[1] = y;
+    }
+
+    pub fn run(&mut self, frames: u32) {
+        for _ in 0..frames {
+            self.m.sys.adb.modifiers = self.mods;
+            self.self_test.tick(&mut self.m);
+            self.m.run_frame();
+        }
+    }
+
+    /// The audio made since the last call, mono f32 at `sound::OUT_RATE`.
+    pub fn samples(&mut self) -> Vec<f32> {
+        std::mem::take(&mut self.m.sys.sound.samples)
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        honeycrisp::sound::OUT_RATE
+    }
+
+    /// Draw the frame through the monitor into RGBA bytes; returns where
+    /// they are in wasm memory (`width() * height() * 4` of them).
+    pub fn render(&mut self) -> *const u8 {
+        self.crt.render(&self.m.sys.fb, FB_W, FB_H, &mut self.screen, FB_W);
+        for (p, o) in self.screen.iter().zip(self.rgba.chunks_exact_mut(4)) {
+            o[..3].copy_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, *p as u8]);
+        }
+        self.rgba.as_ptr()
+    }
+
+    pub fn width(&self) -> u32 {
+        FB_W as u32
+    }
+
+    pub fn height(&self) -> u32 {
+        2 * FB_H as u32
+    }
+
+    /// clean, rgb, trinitron, composite, green, amber, white.
+    pub fn set_monitor(&mut self, name: &str) -> Result<(), String> {
+        let mon = Monitor::from_name(name).ok_or_else(|| format!("unknown monitor {name}"))?;
+        self.crt = Crt::new(mon).with_age(self.crt.age()).with_faults(&self.crt.faults());
+        Ok(())
+    }
+
+    /// new, used, worn, failing.
+    pub fn set_age(&mut self, name: &str) -> Result<(), String> {
+        let age = Age::from_name(name).ok_or_else(|| format!("unknown condition {name}"))?;
+        self.crt = Crt::new(self.crt.monitor()).with_age(age).with_faults(&self.crt.faults());
+        Ok(())
+    }
+
+    /// As `--crt-faults`: "psu=0.4,ghost" (empty = none).
+    pub fn set_crt_faults(&mut self, list: &str) -> Result<(), String> {
+        let f = honeycrisp::crt::parse_faults(list)?;
+        self.crt = Crt::new(self.crt.monitor()).with_age(self.crt.age()).with_faults(&f);
+        Ok(())
+    }
+
+    /// As `--audio-faults`: "hiss,buzz=0.5" (empty = none).
+    pub fn set_audio_faults(&mut self, list: &str) -> Result<(), String> {
+        self.m.sys.sound.aging = honeycrisp::amp::Amp::new(&honeycrisp::amp::parse_faults(list)?);
+        Ok(())
+    }
+
+    /// A board profile (a digital twin), as `--board` reads it.
+    pub fn set_board(&mut self, json: &str) -> Result<(), String> {
+        let p = honeycrisp::board::Profile::from_json(json)?;
+        self.m.sys.set_board(&p);
+        Ok(())
+    }
+
+    /// FNV-1a over the framebuffer: the parity check against the native core.
+    pub fn fb_hash(&self) -> u32 {
+        honeycrisp::frontend::fb_hash(&self.m.sys.fb)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use honeycrisp::video::{FB_H, FB_W};
+
+    fn palimpsest() -> Emulator {
+        Emulator::new(None, 1152, 0.0).unwrap()
+    }
+
+    #[test]
+    fn key_event_packs_the_keypad_flag() {
+        assert_eq!(key_event("a", "KeyA", false), 0x61);
+        assert_eq!(key_event("8", "Numpad8", false), 0x138);
+        assert_eq!(key_event("Shift", "ShiftLeft", false), -1);
+    }
+
+    #[test]
+    fn a_rom_must_be_128_or_256_kb() {
+        let Err(e) = Emulator::new(Some(vec![0; 1000]), 1152, 0.0) else { panic!("accepted") };
+        assert!(e.contains("128 KB or 256 KB"), "{e}");
+    }
+
+    #[test]
+    fn the_clock_starts_where_the_page_says() {
+        let e = Emulator::new(None, 1152, 1_791_417_600.0).unwrap();
+        assert_eq!(e.m.sys.rtc.seconds(), (1_791_417_600i64 + 2_082_844_800) as u32);
+    }
+
+    #[test]
+    fn the_same_inputs_make_the_same_frame() {
+        let (mut a, mut b) = (palimpsest(), palimpsest());
+        a.run(120);
+        b.run(120);
+        assert_eq!(a.fb_hash(), b.fb_hash());
+        assert_ne!(a.fb_hash(), honeycrisp::frontend::fb_hash(&vec![0; FB_W * FB_H]), "something is on screen");
+    }
+
+    #[test]
+    fn run_leaves_audio_to_drain() {
+        let mut e = palimpsest();
+        e.run(2);
+        let s = e.samples();
+        assert!(s.len() >= 2 * 700, "{} samples for two frames", s.len());
+        assert!(e.samples().is_empty(), "drained");
+    }
+
+    #[test]
+    fn render_fills_rgba_at_double_height() {
+        let mut e = palimpsest();
+        e.run(60);
+        assert_eq!((e.width(), e.height()), (FB_W as u32, 2 * FB_H as u32));
+        let p = e.render();
+        assert_eq!(p, e.rgba.as_ptr());
+        assert_eq!(e.rgba.len(), FB_W * FB_H * 2 * 4);
+        // The clean monitor: row 2y and 2y+1 both carry fb row y, opaque.
+        let (x, y) = (FB_W / 2, FB_H / 2);
+        let px = e.m.sys.fb[y * FB_W + x];
+        for row in [2 * y, 2 * y + 1] {
+            let i = (row * FB_W + x) * 4;
+            assert_eq!(&e.rgba[i..i + 4], &[(px >> 16) as u8, (px >> 8) as u8, px as u8, 255]);
+        }
+    }
+
+    #[test]
+    fn keys_reach_the_keyboard_latch() {
+        let mut e = palimpsest();
+        e.key(b'A');
+        assert_eq!(e.m.sys.adb.kbd, b'A' | 0x80);
+        e.set_modifiers(0x80);
+        e.run(1);
+        assert_eq!(e.m.sys.adb.modifiers, 0x80, "held modifiers apply each frame");
+    }
+
+    #[test]
+    fn self_test_holds_the_chord_over_the_page_modifiers() {
+        let mut e = palimpsest();
+        e.self_test();
+        e.run(1);
+        assert_eq!(e.m.sys.adb.modifiers, 0xC2, "Control-Command-Option");
+        e.run(40);
+        assert_eq!(e.m.sys.adb.modifiers, 0, "released: the page's again");
+    }
+
+    #[test]
+    fn monitor_names_are_checked() {
+        let mut e = palimpsest();
+        assert!(e.set_monitor("amber").is_ok());
+        assert!(e.set_age("failing").is_ok());
+        assert!(e.set_monitor("plasma").is_err());
+        assert!(e.set_crt_faults("psu=0.4,ghost").is_ok());
+        assert!(e.set_crt_faults("degauss").is_err());
+        assert!(e.set_audio_faults("hiss").is_ok());
+        assert!(e.set_board("{not json").is_err());
+    }
+
+    #[test]
+    fn a_saved_disk_keeps_its_2img_header() {
+        let mut f = b"2IMGRVLW".to_vec();
+        f.resize(64, 0);
+        f[0x0C] = 1;
+        f[0x18] = 0x40;
+        f[0x1C..0x20].copy_from_slice(&819_200u32.to_le_bytes());
+        f.resize(64 + 819_200, 0x5A);
+        let mut e = palimpsest();
+        e.insert_disk(0, f.clone(), "x.2mg").unwrap();
+        assert_eq!(e.disk_image(0).unwrap(), f);
+        e.eject(0);
+        assert!(e.disk_image(0).is_none());
+        assert!(e.insert_disk(1, vec![0; 1234], "odd.po").is_err());
+    }
+}

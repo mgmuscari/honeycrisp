@@ -40,6 +40,19 @@ pub fn two_img_data(f: &[u8]) -> Result<Option<(std::ops::Range<usize>, bool)>, 
     Ok(Some((off..off + len, format == 1)))
 }
 
+/// An image file `old` with its disk data replaced by `img`: a 2IMG keeps
+/// its header and trailer, a bare image is just `img`.
+pub fn splice_image(old: &[u8], img: Vec<u8>) -> Result<Vec<u8>, String> {
+    Ok(match two_img_data(old)? {
+        Some((range, _)) => {
+            let mut f = old.to_vec();
+            f[range].copy_from_slice(&img);
+            f
+        }
+        None => img,
+    })
+}
+
 pub struct Machine {
     pub cpu: Cpu,
     pub sys: System,
@@ -172,6 +185,20 @@ mod tests {
         let mut m = Machine::new(rom_with(&[0xDB]), 2);
         m.insert_disk(0, &f, "x.2mg").unwrap();
         assert!(m.sys.iwm.drives35[0].disk.is_some());
+    }
+
+    #[test]
+    fn a_saved_image_keeps_its_2img_header_and_trailer() {
+        let mut f = b"2IMGRVLW".to_vec();
+        f.resize(64, 0);
+        f[0x0C] = 1;
+        f[0x18] = 0x40;
+        f[0x1C..0x20].copy_from_slice(&4u32.to_le_bytes());
+        f.extend([1, 2, 3, 4, 0xAA, 0xBB]);
+        let out = splice_image(&f, vec![9, 8, 7, 6]).unwrap();
+        assert_eq!(&out[..64], &f[..64]);
+        assert_eq!(&out[64..], &[9, 8, 7, 6, 0xAA, 0xBB]);
+        assert_eq!(splice_image(&[0; 10], vec![5; 3]).unwrap(), vec![5; 3], "a bare image is just the data");
     }
 
     #[test]
