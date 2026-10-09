@@ -351,8 +351,9 @@ canvas.addEventListener("pointerdown", (e) => {
   if (e.button !== 0) return;
   if (document.pointerLockElement !== canvas) { canvasPoint(e); canvas.setPointerCapture(e.pointerId); }
   pointer.button = true;
+  emu?.mouse_button(true); // queued: a tap inside one tick still clicks
 });
-canvas.addEventListener("pointerup", (e) => { if (e.button === 0) pointer.button = false; });
+canvas.addEventListener("pointerup", (e) => { if (e.button === 0) { pointer.button = false; emu?.mouse_button(false); } });
 canvas.addEventListener("contextmenu", (e) => e.preventDefault());
 document.addEventListener("pointerlockchange", () => $("btn-capture").classList.toggle("on", document.pointerLockElement === canvas));
 

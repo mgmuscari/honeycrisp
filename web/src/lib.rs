@@ -67,6 +67,8 @@ pub struct Emulator {
     /// Relative mouse movement not yet sent (half a line down per point).
     frac: (f64, f64),
     pacer: Pacer,
+    /// Button edges not yet sent to the guest (see `mouse_button`).
+    buttons: std::collections::VecDeque<bool>,
 }
 
 #[wasm_bindgen]
@@ -79,7 +81,7 @@ impl Emulator {
         m.sys.rtc.set_unix_time(unix_secs as i64);
         Ok(Emulator {
             m, crt: Crt::new(Monitor::default()), screen: vec![0; FB_W * FB_H * 2], rgba: vec![255; FB_W * FB_H * 2 * 4],
-            self_test: SelfTest::new(false), mods: 0, files: [None, None], frac: (0.0, 0.0), pacer: Pacer::default(),
+            self_test: SelfTest::new(false), mods: 0, files: [None, None], frac: (0.0, 0.0), pacer: Pacer::default(), buttons: Default::default(),
         })
     }
 
@@ -138,18 +140,44 @@ impl Emulator {
     /// letterboxed: steer the guest's pointer there.
     pub fn mouse_to(&mut self, x: f32, y: f32, w: u32, h: u32, button: bool) {
         let (bx, by) = to_buffer(x, y, w as usize, h as usize, FB_W, 2 * FB_H);
+        let button = self.button(button);
         self.m.mouse_to(bx as i32, (by / 2) as i32, button);
+        self.delivered();
     }
 
     /// Pointer Lock: raw movement in canvas points, 1 point = 1 pixel
     /// across, half a line down (as the desktop's capture).
     pub fn mouse_move(&mut self, dx: f64, dy: f64, button: bool) {
-        let (fx, fy) = (dx + self.frac.0, dy * 0.5 + self.frac.1);
-        let (ix, iy) = (fx.trunc(), fy.trunc());
-        self.frac = (fx - ix, fy - iy);
-        if ix != 0.0 || iy != 0.0 || button != self.m.sys.adb.mouse_button() {
-            self.m.sys.adb.mouse_move(ix as i32, iy as i32, button);
+        let button = self.button(button);
+        self.frac = (dx + self.frac.0, dy * 0.5 + self.frac.1);
+        let adb = &mut self.m.sys.adb;
+        // A new button state waits for the guest to read the last report;
+        // the movement waits with it.
+        if button != adb.mouse_button() && !adb.mouse_idle() { return; }
+        let (ix, iy) = (self.frac.0.trunc(), self.frac.1.trunc());
+        self.frac = (self.frac.0 - ix, self.frac.1 - iy);
+        if ix != 0.0 || iy != 0.0 || button != adb.mouse_button() {
+            adb.mouse_move(ix as i32, iy as i32, button);
         }
+        self.delivered();
+    }
+
+    /// A button edge, as the page saw it. Edges queue and go out one per
+    /// mouse report the guest has read: a press and release inside one
+    /// display tick (a trackpad tap, a fast double-click) would otherwise
+    /// never be seen, since a report carries the button as it is when read.
+    pub fn mouse_button(&mut self, down: bool) {
+        self.buttons.push_back(down);
+    }
+
+    /// The button to send now: the oldest undelivered edge, else `held`.
+    fn button(&self, held: bool) -> bool {
+        self.buttons.front().copied().unwrap_or(held)
+    }
+
+    /// After a send: drop the edge once the ADB has it.
+    fn delivered(&mut self) {
+        if self.buttons.front() == Some(&self.m.sys.adb.mouse_button()) { self.buttons.pop_front(); }
     }
 
     /// Whether the guest draws its own pointer (hide the host's over it).
@@ -290,6 +318,45 @@ mod tests {
         assert_eq!(c["audio_faults"][5][0], "distort");
         assert_eq!(c["prefill"], honeycrisp::frontend::PREFILL);
         assert_eq!(c["rate"], honeycrisp::sound::OUT_RATE);
+    }
+
+    /// The page's ticks, with the guest reading every mouse report between
+    /// them as its firmware would: the button states it saw, in order.
+    fn clicks_seen(e: &mut Emulator, ticks: usize, mut tick: impl FnMut(&mut Emulator)) -> Vec<bool> {
+        let mut seen = Vec::new();
+        for _ in 0..ticks {
+            tick(e);
+            while !e.m.sys.adb.mouse_idle() {
+                let x = e.m.sys.adb.read_mouse();
+                e.m.sys.adb.read_mouse();
+                let down = x & 0x80 == 0;
+                if seen.last() != Some(&down) { seen.push(down); }
+            }
+        }
+        seen
+    }
+
+    #[test]
+    fn a_click_inside_one_tick_still_reaches_the_guest() {
+        let mut e = palimpsest();
+        // Down and up both before the tick: a trackpad tap.
+        e.mouse_button(true);
+        e.mouse_button(false);
+        assert_eq!(clicks_seen(&mut e, 6, |e| e.mouse_to(100.0, 100.0, 704, 464, false)), [true, false]);
+    }
+
+    #[test]
+    fn a_double_click_inside_one_tick_is_two_clicks() {
+        let mut e = palimpsest();
+        for down in [true, false, true, false] { e.mouse_button(down); }
+        assert_eq!(clicks_seen(&mut e, 10, |e| e.mouse_to(100.0, 100.0, 704, 464, false)), [true, false, true, false]);
+    }
+
+    #[test]
+    fn a_captured_mouse_keeps_its_clicks_too() {
+        let mut e = palimpsest();
+        for down in [true, false, true, false] { e.mouse_button(down); }
+        assert_eq!(clicks_seen(&mut e, 10, |e| e.mouse_move(3.0, 0.0, false)), [true, false, true, false]);
     }
 
     #[test]
