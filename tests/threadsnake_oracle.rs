@@ -10,11 +10,13 @@
 //! something else, and `docs/threadsnake-deviations.md` must link the file.
 //!
 //! `# frames: N` raises a program's frame budget (default 3000).
+//! `# torture: skip` keeps a program out of the collect-every-allocation run.
 //! Skips, saying why, when `python3` is missing.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use honeycrisp::cpu::Bus;
 use honeycrisp::threadsnake::Repl;
 
 const DEFAULT_FRAMES: u64 = 3000;
@@ -32,8 +34,11 @@ fn cpython(path: &Path) -> Option<String> {
     Some(s)
 }
 
-fn iigs(src: &str, frames: u64) -> Result<(String, u64), String> {
+fn iigs(src: &str, frames: u64, torture: bool) -> Result<(String, u64), String> {
     let mut r = Repl::boot()?;
+    if torture {
+        r.torture();
+    }
     r.load_program(src)?;
     let out = r.exec("run()", frames)?;
     Ok((out.text, out.frames))
@@ -49,7 +54,7 @@ fn first_difference(a: &str, b: &str) -> String {
 }
 
 /// Check one program; Err describes the mismatch.
-fn check(path: &Path, deviations: &str) -> Result<String, String> {
+fn check(path: &Path, deviations: &str, torture: bool) -> Result<String, String> {
     let src = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
     let name = path.file_name().unwrap().to_string_lossy().into_owned();
     let frames = src
@@ -74,7 +79,8 @@ fn check(path: &Path, deviations: &str) -> Result<String, String> {
         }
         e
     };
-    let (got, used) = iigs(&src, frames).map_err(|e| format!("{name}: {e}"))?;
+    let frames = if torture { frames * 20 } else { frames };
+    let (got, used) = iigs(&src, frames, torture).map_err(|e| format!("{name}: {e}"))?;
     if got != expected {
         return Err(format!(
             "{name}: {}\n--- expected ---\n{expected}--- IIgs ---\n{got}",
@@ -86,6 +92,18 @@ fn check(path: &Path, deviations: &str) -> Result<String, String> {
 
 #[test]
 fn every_program_matches_cpython() {
+    run_corpus(false);
+}
+
+/// The corpus again, collecting at every allocation with freed memory
+/// poisoned: an object the collector does not see as reachable breaks
+/// at once. Programs marked `# torture: skip` (too slow) sit out.
+#[test]
+fn every_program_survives_collection_at_every_allocation() {
+    run_corpus(true);
+}
+
+fn run_corpus(torture: bool) {
     if Command::new("python3").arg("--version").output().is_err() {
         eprintln!("skipped: no python3 on PATH");
         return;
@@ -96,11 +114,12 @@ fn every_program_matches_cpython() {
         .unwrap()
         .map(|e| e.unwrap().path())
         .filter(|p| p.extension().is_some_and(|x| x == "py"))
+        .filter(|p| !torture || !std::fs::read_to_string(p).unwrap().contains("# torture: skip"))
         .collect();
     files.sort();
     assert!(!files.is_empty(), "no tests/threadsnake/*.py");
     let results: Vec<Result<String, String>> = std::thread::scope(|s| {
-        let hs: Vec<_> = files.iter().map(|f| s.spawn(|| check(f, &deviations))).collect();
+        let hs: Vec<_> = files.iter().map(|f| s.spawn(|| check(f, &deviations, torture))).collect();
         hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("panicked".into()))).collect()
     });
     let mut failed = Vec::new();
@@ -111,4 +130,35 @@ fn every_program_matches_cpython() {
         }
     }
     assert!(failed.is_empty(), "{} of {} programs differ:\n\n{}", failed.len(), files.len(), failed.join("\n\n"));
+}
+
+/// Read a 32-bit little-endian value from the emulated machine.
+fn peek32(r: &mut Repl, addr: u32) -> u32 {
+    (0..4).map(|i| (r.m.sys.read(addr + i) as u32) << (8 * i)).sum()
+}
+
+/// Verification 5: gc_stress.py needs many collections, and afterwards
+/// the heap is as free as it was before (within 5%). run() collects
+/// before it starts and records the free bytes in gc_free.
+#[test]
+fn gc_stress_gives_the_heap_back() {
+    let img = honeycrisp::asm::assemble(honeycrisp::rom::SOURCE, 0xFE_0000, 0x2_0000, 0xFF).unwrap();
+    let (free, count) = (img.symbols["gc_free"], img.symbols["gc_count"]);
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let stress = std::fs::read_to_string(dir.join("tests/threadsnake/gc_stress.py")).unwrap();
+    let mut r = Repl::boot().unwrap();
+    r.load_program("").unwrap();
+    r.exec("run()", 600).unwrap();
+    let before = peek32(&mut r, free);
+    let collections = peek32(&mut r, count);
+    r.load_program(&stress).unwrap();
+    let out = r.exec("run()", 60_000).unwrap();
+    assert!(out.text.starts_with("100000 "), "{}", out.text);
+    let during = peek32(&mut r, count) - collections;
+    r.load_program("").unwrap();
+    r.exec("run()", 600).unwrap();
+    let after = peek32(&mut r, free);
+    eprintln!("free heap before {before}, after {after}; {during} collections in {} frames", out.frames);
+    assert!(during >= 3, "only {during} collections");
+    assert!(after.abs_diff(before) * 20 <= before, "before {before}, after {after}");
 }

@@ -37,7 +37,11 @@ vm_push:
         bcc @ok
         ldx #e_recursion & $FFFF
         jmp ts_raise
-@ok:    ldy #CO_NLOCALS         ; frame size: 16 + 4 * (locals + stack)
+@ok:    lda p1                  ; a root while its frame is allocated
+        sta gc_root
+        lda p1+2
+        sta gc_root+2
+        ldy #CO_NLOCALS         ; frame size: 16 + 4 * (locals + stack)
         lda [p1],y
         and #$00FF
         sta t3

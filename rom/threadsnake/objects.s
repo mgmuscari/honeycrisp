@@ -2,53 +2,6 @@
 ; Objects: the heap, names, integers, and how values print.
 ; =====================================================================
 
-; ---- the heap -----------------------------------------------------------
-
-; Set up an empty heap from bank HEAP_BANK to the top of RAM (A = the
-; number of RAM banks, from Palimpsest's ramsize).
-; Entry A16 I16; exit A16 I16. A clobbered.
-hp_init:
-        sta hp_end
-        stz hp_ptr
-        lda #HEAP_BANK
-        sta hp_ptr+2
-        rts
-
-; Allocate an object of A bytes (a multiple of 4, header included, at
-; most HEAP_BANK_END) and type X. Returns p0 = its address, with type,
-; mark 0 and size in the header; the rest is not cleared.
-; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
-ts_alloc:
-        sta hp_sz
-        stx hp_ty
-        lda hp_ptr
-        clc
-        adc hp_sz
-        bcs @bank
-        cmp #HEAP_BANK_END+1
-        bcs @bank
-@fit:   ldx hp_ptr              ; A = the new end
-        stx p0
-        sta hp_ptr
-        lda hp_ptr+2
-        sta p0+2
-        lda hp_ty               ; type, and mark 0
-        sta [p0]
-        ldy #2
-        lda hp_sz
-        sta [p0],y
-        rts
-@bank:  lda hp_ptr+2            ; on to the next bank
-        inc a
-        cmp hp_end
-        bcs @full
-        sta hp_ptr+2
-        stz hp_ptr
-        lda hp_sz
-        bra @fit
-@full:  ldx #e_memory & $FFFF
-        jmp ts_raise
-
 ; ---- names --------------------------------------------------------------
 
 ; Forget every name, then intern the keywords and builtins (so keyword k

@@ -28,6 +28,9 @@ ts_repl:
         tcs
         stz vm_fp
         stz vm_fp+2
+        lda ts_flags
+        and #$FFFF-TSF_COMPILING-TSF_CAPTURE
+        sta ts_flags
 @line:  ldx #s_prompt & $FFFF
         jsr ts_puts
         jsl BR_GETLN            ; X = the length

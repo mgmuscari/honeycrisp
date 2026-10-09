@@ -1,0 +1,551 @@
+; =====================================================================
+; The heap: allocation, and a mark-sweep collector.
+;
+; Banks HEAP_BANK .. hp_end-1, each used from $0000 up to HEAP_BANK_END,
+; objects packed with no gaps, so walking a bank by header sizes visits
+; every object. New objects come from the free list (first fit, cut from
+; the end of a block) or else from the bump pointer hp_ptr; when both
+; fail, collect and try once more, then MemoryError.
+;
+; Roots: the globals, gc_root (a code object about to get its first
+; frame), the frames from vm_fp (each up to its stack top: vm_sp for the
+; running one, FR_SP for the others) and, while compiling, the constants
+; in cp_consts and a str token in tk_val. Code that holds an object across
+; an allocation keeps it in one of those (the VM keeps operands on its
+; stack until their result replaces them).
+; =====================================================================
+
+; Set up an empty heap from bank HEAP_BANK to the top of RAM (A = the
+; number of RAM banks, from Palimpsest's ramsize).
+; Entry A16 I16; exit A16 I16. A clobbered.
+hp_init:
+        sta hp_end
+        stz hp_ptr
+        lda #HEAP_BANK
+        sta hp_ptr+2
+        stz gc_head
+        stz gc_head+2
+        stz gc_root
+        stz gc_root+2
+        lda #$0000
+        sta f:gc_count
+        sta f:gc_count+2
+        rts
+
+; Allocate an object of A bytes (a multiple of 4, header included, at
+; most HEAP_BANK_END) and type X. Returns p0 = its address, with type,
+; mark 0 and size in the header; the rest is not cleared.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered; nothing else changes
+; (a collection saves and restores the scratch it uses).
+ts_alloc:
+        sta hp_sz
+        stx hp_ty
+        lda ts_flags            ; testing the roots: collect every time
+        and #TSF_TORTURE
+        beq @fit
+        jsr gc_collect
+@fit:   jsr gc_fit
+        bcs @init
+        jsr hp_bump
+        bcs @init
+        jsr gc_collect
+        jsr gc_fit
+        bcs @init
+        jsr hp_bump
+        bcs @init
+        ldx #e_memory & $FFFF
+        jmp ts_raise
+@init:  lda hp_ty               ; type, and mark 0
+        sta [p0]
+        ldy #2
+        lda hp_sz
+        sta [p0],y
+        rts
+
+; p0 = hp_sz bytes from the bump pointer: carry set, or clear when the
+; heap's top is reached. Leaving a bank, its unused end becomes a free
+; block.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+hp_bump:
+        lda hp_ptr
+        clc
+        adc hp_sz
+        bcs @bank
+        cmp #HEAP_BANK_END+1
+        bcs @bank
+@fit:   ldx hp_ptr              ; A = the new end
+        stx p0
+        sta hp_ptr
+        lda hp_ptr+2
+        sta p0+2
+        sec
+        rts
+@bank:  lda hp_ptr+2            ; on to the next bank
+        inc a
+        cmp hp_end
+        bcs @full
+        lda hp_ptr              ; the rest of this one is free
+        sta p0
+        lda hp_ptr+2
+        sta p0+2
+        lda #HEAP_BANK_END
+        sec
+        sbc hp_ptr
+        beq @next
+        jsr gc_free_block
+@next:  inc hp_ptr+2
+        stz hp_ptr
+        lda hp_sz
+        bra @fit
+@full:  clc
+        rts
+
+; Make [p0] a free block of A bytes, on the free list if it can hold
+; the link.
+; Entry A16 I16; exit A16 I16. A, Y clobbered.
+gc_free_block:
+        ldy #2
+        sta [p0],y
+        cmp #8
+        lda #TY_FREE
+        sta [p0]
+        bcc @x
+        ldy #4
+        lda gc_head
+        sta [p0],y
+        iny
+        iny
+        lda gc_head+2
+        sta [p0],y
+        lda p0
+        sta gc_head
+        lda p0+2
+        sta gc_head+2
+@x:     rts
+
+; First fit from the free list: p0 = hp_sz bytes, carry set; carry
+; clear when no block is big enough. A block that would keep less than 8
+; bytes is taken whole (hp_sz grows to its size).
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+gc_fit:
+        lda gc_head+2
+        bne @look
+        clc
+        rts
+@look:  lda p1                  ; p1, p2 belong to the caller
+        pha
+        lda p1+2
+        pha
+        lda p2
+        pha
+        lda p2+2
+        pha
+        stz p1+2                ; p1 = the previous block (none yet)
+        lda gc_head
+        sta p2
+        lda gc_head+2
+        sta p2+2
+@l:     ldy #2
+        lda [p2],y
+        cmp hp_sz
+        bcs @big
+        lda p2                  ; next
+        sta p1
+        lda p2+2
+        sta p1+2
+        ldy #4
+        lda [p2],y
+        tax
+        iny
+        iny
+        lda [p2],y
+        beq @none
+        sta p2+2
+        stx p2
+        bra @l
+@big:   sec
+        sbc hp_sz
+        cmp #8
+        bcc @whole
+        sta [p2],y              ; cut the object from the block's end
+        clc
+        adc p2
+        sta p0
+        lda p2+2
+        sta p0+2
+        bra @found
+@whole: lda [p2],y              ; the whole block: unlink it
+        sta hp_sz
+        ldy #4
+        lda [p2],y
+        tax
+        iny
+        iny
+        lda [p2],y
+        ldy p1+2
+        bne @mid
+        sta gc_head+2
+        stx gc_head
+        bra @took
+@mid:   ldy #6
+        sta [p1],y
+        dey
+        dey
+        txa
+        sta [p1],y
+@took:  lda p2
+        sta p0
+        lda p2+2
+        sta p0+2
+@found: pla
+        sta p2+2
+        pla
+        sta p2
+        pla
+        sta p1+2
+        pla
+        sta p1
+        sec
+        rts
+@none:  pla
+        sta p2+2
+        pla
+        sta p2
+        pla
+        sta p1+2
+        pla
+        sta p1
+        clc
+        rts
+
+; ---- collecting ------------------------------------------------------------
+
+; Mark everything reachable, then sweep the rest into free blocks.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered; $20-$57 (t0..m_sign,
+; the scratch it uses) are saved and restored.
+gc_collect:
+        ldx #$0036
+@save:  lda t0,x
+        sta f:gc_save,x
+        dex
+        dex
+        bpl @save
+        lda f:gc_count
+        inc a
+        sta f:gc_count
+        bne @c
+        lda f:gc_count+2
+        inc a
+        sta f:gc_count+2
+@c:     jsr gc_roots
+        jsr gc_sweep
+        lda hp_ptr              ; the sweep may lower it; the rest goes back
+        pha
+        ldx #$0036
+@rest:  lda f:gc_save,x
+        sta t0,x
+        dex
+        dex
+        bpl @rest
+        pla
+        sta hp_ptr
+        rts
+
+; Mark from every root.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+gc_roots:
+        lda nm_count            ; the globals
+        asl a
+        asl a
+        tax
+@glob:  dex
+        dex
+        dex
+        dex
+        bmi @root
+        lda f:nm_globals,x
+        sta t0
+        lda f:nm_globals+2,x
+        sta t0+2
+        phx
+        jsr gc_mark
+        plx
+        bra @glob
+@root:  lda gc_root
+        sta t0
+        lda gc_root+2
+        sta t0+2
+        jsr gc_mark
+        lda ts_flags            ; the compiler's
+        and #TSF_COMPILING
+        beq @frames
+        lda tk
+        cmp #T_STR
+        bne @consts
+        lda tk_val
+        sta t0
+        lda tk_val+2
+        sta t0+2
+        jsr gc_mark
+@consts:
+        lda cu_nk
+        asl a
+        asl a
+        clc
+        adc cu_k0
+        tax                     ; the end of this unit's constants
+@k:     dex
+        dex
+        dex
+        dex
+        cpx #cp_consts & $FFFF
+        bcc @frames
+        lda f:cp_consts & $FF0000,x
+        sta t0
+        lda f:(cp_consts & $FF0000)+2,x
+        sta t0+2
+        phx
+        jsr gc_mark
+        plx
+        bra @k
+@frames:
+        lda vm_fp+2             ; the frames, from the running one
+        beq @x
+        sta p1+2
+        lda vm_fp
+        sta p1
+        lda vm_sp               ; its stack top
+        sec
+        sbc vm_fp
+        sta t2
+@frame: lda [p1]                ; mark the frame itself
+        ora #$0100
+        sta [p1]
+        ldy #FR_CODE
+        lda [p1],y
+        sta t0
+        iny
+        iny
+        lda [p1],y
+        sta t0+2
+        jsr gc_mark
+        ldy #FR_LOCALS          ; its locals and stack
+@cell:  cpy t2
+        bcs @prev
+        lda [p1],y
+        sta t0
+        iny
+        iny
+        lda [p1],y
+        sta t0+2
+        iny
+        iny
+        phy
+        jsr gc_mark
+        ply
+        bra @cell
+@prev:  ldy #FR_PREV+2
+        lda [p1],y
+        beq @x
+        tax
+        dey
+        dey
+        lda [p1],y
+        sta p1
+        stx p1+2
+        ldy #FR_SP
+        lda [p1],y
+        sta t2
+        bra @frame
+@x:     rts
+
+; Mark the cell t0 and what it reaches.
+; Entry A16 I16; exit A16 I16. A, X, Y, t0, p0 clobbered.
+gc_mark:
+        lda t0
+        and #$0003
+        bne @x                  ; an int or a name
+        lda t0+2
+        cmp #HEAP_BANK
+        bcc @x                  ; an immediate
+        sta p0+2
+        lda t0
+        sta p0
+        lda [p0]
+        cmp #$0100
+        bcs @x                  ; marked already
+        ora #$0100
+        sta [p0]
+        and #$00FF
+        cmp #TY_FUNC
+        beq @func
+        cmp #TY_CODE
+        beq @code
+@x:     rts
+@func:  ldy #4                  ; its code object
+        lda [p0],y
+        sta t0
+        iny
+        iny
+        lda [p0],y
+        sta t0+2
+        bra gc_mark
+@code:  tsc                     ; nested code objects: recursion, bounded
+        cmp #TS_STACK_LOW
+        bcs @room
+        ldx #e_memory & $FFFF
+        jmp ts_raise
+@room:  ldy #CO_NCONSTS         ; its constants
+        lda [p0],y
+        beq @x
+        asl a
+        asl a
+        adc #CO_CONSTS
+        tay                     ; Y = the end of them
+@k:     cpy #CO_CONSTS+1
+        bcc @x
+        dey
+        dey
+        lda [p0],y
+        sta t0+2
+        dey
+        dey
+        lda [p0],y
+        sta t0
+        phy
+        lda p0
+        pha
+        lda p0+2
+        pha
+        jsr gc_mark
+        pla
+        sta p0+2
+        pla
+        sta p0
+        ply
+        bra @k
+
+; Sweep: unmarked objects become free blocks (neighbours merged), marks
+; are cleared, the free list is rebuilt, and a free run ending at the
+; bump pointer gives its space back to it. gc_free = the free bytes.
+; Entry A16 I16; exit A16 I16. A, X, Y, t1, t2, t3, p0, p2, m0 clobbered.
+gc_sweep:
+        stz gc_head
+        stz gc_head+2
+        stz m0                  ; free bytes (32)
+        stz m0+2
+        lda #HEAP_BANK
+        sta p2+2
+@bank:  stz p2                  ; p2 = the object, in bank p2+2
+        lda #HEAP_BANK_END      ; t3 = where this bank ends
+        ldx p2+2
+        cpx hp_ptr+2
+        bne @full
+        lda hp_ptr
+@full:  sta t3
+        lda #$FFFF
+        sta t1                  ; t1 = the start of a free run ($FFFF: none)
+@obj:   lda p2
+        cmp t3
+        bcs @end
+        ldy #2
+        lda [p2],y
+        sta t2                  ; its size
+        lda [p2]
+        cmp #$0100
+        bcc @free
+        and #$00FF              ; marked: keep it, unmarked for next time
+        sta [p2]
+        jsr gc_close
+        bra @step
+@free:  lda t1
+        cmp #$FFFF
+        bne @step
+        lda p2
+        sta t1
+@step:  lda p2
+        clc
+        adc t2
+        sta p2
+        bra @obj
+@end:   lda p2+2                ; the bump bank: a free run at its end goes
+        cmp hp_ptr+2            ; back to the bump pointer
+        bne @closeb
+        lda t1
+        cmp #$FFFF
+        beq @next
+        sta hp_ptr
+        bra @next
+@closeb:
+        jsr gc_close
+@next:  lda p2+2
+        cmp hp_ptr+2
+        bcs @done
+        inc p2+2
+        bra @bank
+@done:  lda #HEAP_BANK_END      ; free = the blocks + the bump space
+        sec
+        sbc hp_ptr
+        clc
+        adc m0
+        sta m0
+        bcc @b
+        inc m0+2
+@b:     lda hp_end              ; + whole banks above the bump bank
+        sec
+        sbc hp_ptr+2
+        dec a
+        clc
+        adc m0+2                ; ~64 KB each (counted as $10000)
+        sta m0+2
+        lda m0
+        sta f:gc_free
+        lda m0+2
+        sta f:gc_free+2
+        rts
+
+; End a free run (t1, to p2): make it one free block.
+; Entry A16 I16; exit A16 I16. A, Y clobbered; t1 = none again.
+gc_close:
+        lda t1
+        cmp #$FFFF
+        beq @x
+        lda p0                  ; p0 is the caller's: keep it
+        pha
+        lda p0+2
+        pha
+        lda t1
+        sta p0
+        lda p2+2
+        sta p0+2
+        lda p2
+        sec
+        sbc t1
+        pha
+        clc
+        adc m0
+        sta m0
+        bcc @c
+        inc m0+2
+@c:     lda ts_flags            ; testing: poison it, so a missing root shows
+        and #TSF_TORTURE
+        beq @free
+        lda 1,s
+        tax
+        ldy #$0000
+@p:     lda #$DEAD
+        sta [p0],y
+        iny
+        iny
+        dex
+        dex
+        bne @p
+@free:  pla
+        jsr gc_free_block
+        pla
+        sta p0+2
+        pla
+        sta p0
+        lda #$FFFF
+        sta t1
+@x:     rts

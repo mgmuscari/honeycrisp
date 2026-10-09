@@ -44,6 +44,9 @@ cp_locals  = $03C000        ; names of locals, 2 bytes each
 CP_LOCALS_END = $C800
 cp_globs   = $03C800        ; names declared `global`, 2 bytes each
 CP_GLOBS_END = $D000
+gc_save    = $03A800        ; the collector saves t0-m_sign here
+gc_free    = $03A840        ; free heap bytes after the last collection (4)
+gc_count   = $03A844        ; collections so far (4)
 cap_buf    = $03D000        ; captured output, to $03FFFF
 CAP_END    = $3000
 ; bank $04: bytecode being compiled, and its constants
@@ -57,6 +60,8 @@ HEAP_BANK_END = $FFFC       ; objects end at or below this in every bank
 ts_flags   = $00            ; TSF_* bits
 TSF_SERIAL = $01            ; copy output to SCC channel B
 TSF_CAPTURE = $02           ; output goes to cap_buf instead (str(), repr())
+TSF_COMPILING = $04         ; the compiler's constants are roots (gc.s)
+TSF_TORTURE = $08           ; collect at every allocation, poison what is freed
 ; the VM's registers (24-bit pointers in 4 bytes, top byte 0)
 vm_ip      = $04            ; next bytecode
 vm_sp      = $08            ; next free cell of the value stack
@@ -155,7 +160,9 @@ lx_n       = $E8            ; lx_strscan: characters so far
 lx_e       = $EA            ; lx_strscan: the escaped character
 cap_n      = $EC            ; characters in cap_buf
 err_n      = $EE            ; a number for the message
-        .assert err_n + 2 <= $F8, "the direct page runs into the bridge's"
+gc_head    = $F0            ; the free list: first free block (0 = none)
+gc_root    = $F4            ; a code object about to get its first frame
+        .assert gc_root + 4 <= $F8, "the direct page runs into the bridge's"
 
 ; ---- values: 32-bit cells ----
 ; ...1  small int (value << 1 | 1)   ...10 name (index << 2 | 2)
@@ -167,7 +174,7 @@ C_BUILTIN  = $40            ; builtin k is C_BUILTIN + 4k
 INT_MAX    = $3FFFFFFF
 
 ; heap object header: type, mark, 16-bit size in bytes (header included)
-TY_FREE    = 0
+TY_FREE    = 0              ; +4 the next free block (when 8 bytes or more)
 TY_STR     = 1              ; +4 length (2), +6 characters
 TY_CODE    = 2              ; see compiler.s cp_finish
 TY_FUNC    = 3              ; +4 code object

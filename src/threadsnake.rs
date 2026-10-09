@@ -8,7 +8,7 @@
 
 use crate::cpu::Bus;
 use crate::machine::Machine;
-use crate::rom::{KEYQ_BUF, KEYQ_HEAD, KEYQ_LEN, KEYQ_TAIL, TS_FLAGS, TS_PROGRAM, TS_PROGRAM_LEN, TS_SERIAL};
+use crate::rom::{KEYQ_BUF, KEYQ_HEAD, KEYQ_LEN, KEYQ_TAIL, TS_FLAGS, TS_PROGRAM, TS_PROGRAM_LEN, TS_SERIAL, TS_TORTURE};
 
 /// What the REPL prints when it is ready for the next line.
 pub const PROMPT: &[u8] = b">>> ";
@@ -68,6 +68,13 @@ impl Repl {
             }
         }
         Err(format!("no >>> prompt after {BOOT_FRAMES} frames:\n{}", screen(&m).join("\n")))
+    }
+
+    /// From now on, collect garbage at every allocation and poison freed
+    /// memory: slow, but an object the collector cannot see goes wrong at
+    /// once instead of one day.
+    pub fn torture(&mut self) {
+        self.m.sys.write(TS_FLAGS as u32, TS_SERIAL | TS_TORTURE);
     }
 
     /// Put `src` in the program buffer, where `run()` finds it.

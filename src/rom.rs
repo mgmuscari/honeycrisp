@@ -21,6 +21,7 @@ rom_files!(
     "threadsnake/bridge.s",
     "threadsnake/repl.s",
     "threadsnake/objects.s",
+    "threadsnake/gc.s",
     "threadsnake/lexer.s",
     "threadsnake/compiler.s",
     "threadsnake/vm.s",
@@ -55,6 +56,8 @@ pub const KEYQ_LEN: u16 = 16;
 pub const TS_DP: u16 = 0x0800;
 pub const TS_FLAGS: u16 = TS_DP;
 pub const TS_SERIAL: u8 = 0x01;
+/// Collect at every allocation and poison freed memory (tests GC roots).
+pub const TS_TORTURE: u8 = 0x08;
 pub const TS_PROGRAM: u32 = 0x02_0000;
 pub const TS_PROGRAM_LEN: usize = 0x1_0000;
 
@@ -305,6 +308,7 @@ mod tests {
         assert_eq!(img.symbols["ts_dp"], TS_DP as u32);
         assert_eq!(TS_DP as u32 + img.symbols["ts_flags"], TS_FLAGS as u32);
         assert_eq!(img.symbols["TSF_SERIAL"], TS_SERIAL as u32);
+        assert_eq!(img.symbols["TSF_TORTURE"], TS_TORTURE as u32);
         assert_eq!(img.symbols["ts_program"], TS_PROGRAM);
     }
 

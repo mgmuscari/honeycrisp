@@ -62,10 +62,12 @@ bi_len: lda bi_argc
         bcc @nolen
         ldy #4
         lda [p2],y
-        sec
+        sec                     ; 16 bits unsigned -> an int cell
         rol a
         sta r0
-        stz r0+2
+        lda #$0000
+        rol a
+        sta r0+2
         rts
 @nolen: lda t0
         sta err_a
@@ -143,6 +145,7 @@ bi_run:
         ldx #e_runargs & $FFFF
         jmp ts_raise
 @go:    jsr nm_reset_globals
+        jsr gc_collect          ; the old program's objects go (gc_free)
         lda #ts_program & $FFFF
         sta p1
         lda #^ts_program

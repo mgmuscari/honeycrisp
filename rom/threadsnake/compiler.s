@@ -31,6 +31,9 @@ BP_UNARY   = 7
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 cp_compile:
         sta cu_kind
+        lda ts_flags
+        ora #TSF_COMPILING
+        sta ts_flags
         jsr lx_init
         stz cu_code0
         stz cu_code
@@ -62,7 +65,11 @@ cp_compile:
         jsr cp_stmt
         bra @stmts
 @end:   jsr cp_return_none
-        jmp cp_finish
+        jsr cp_finish
+        lda ts_flags
+        and #$FFFF-TSF_COMPILING
+        sta ts_flags
+        rts
 
 ; ---- statements -------------------------------------------------------
 
