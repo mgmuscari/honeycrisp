@@ -126,8 +126,17 @@ restated as `key_event` tests.
 - `dist/` goes in `.gitignore`.
 
 **U5. The page: a launcher with vibes (`web/www/`).**
-The page is the launcher and the machine in one. Its structure is fixed here;
-the look is Maddy's call (see Open):
+The page is the launcher and the machine in one. **The look (Maddy, 2026-10-08):
+a GS/OS homage.** The launcher is a 1988-style Finder desktop: a menu bar,
+platinum windows, and a disk, ROM, Monitor and Board as icons to double-click
+or drop files on, with a Trash for ejecting. All of it is drawn in CSS and
+inline SVG. Because the site is public, it is an homage, not a copy:
+- no Apple logo, apple glyph or Apple name in the chrome;
+- no Apple fonts or icon bitmaps (the type uses the repo's own `src/font.txt`
+  glyphs, or a free pixel face loaded from fonts.googleapis.com);
+- the menu bar reads "Honeycrisp", not the apple menu.
+
+The structure:
 - **Setup:** the ROM (Palimpsest, or a file of their own), up to two disks
   (pick or drag-and-drop onto the drive), RAM, monitor look, tube age, CRT and
   audio faults, and a board/twin (drop a profile JSON). Saved configs, as in
@@ -213,8 +222,8 @@ What would show the proposal wrong:
 
 ## Open
 
-- **The look of the launcher.** The ask is "vibes". Maddy picks the
-  direction; the structure above holds for any of them.
+- **The look** is decided: a GS/OS homage (U5). The reviewer checks that it
+  stays an homage (no Apple marks, fonts or bitmaps).
 - **Where it's hosted** (path on her site, a custom domain). Not needed until
   publishing.
 - **Out of scope for increment 1:** Pythia (increment 2), Gamepad API, touch
