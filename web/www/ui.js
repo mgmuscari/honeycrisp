@@ -190,3 +190,30 @@ export function radio(group, label, checked, onchange) {
   const input = el("input", { type: "radio", name: group, checked: checked || false, onchange: () => input.checked && onchange() });
   return el("label", { class: "radio" }, input, el("span", { class: "box" }), t(label));
 }
+
+/** A pop-up menu: the current choice in a shadowed box; a click lists
+ * `options` ([value, label]) over it and `onchange(value)` gets the pick. */
+export function popup(options, current, onchange, label = "") {
+  const shown = () => options.find(([v]) => v === current)?.[1] ?? String(current);
+  const b = el("button", { class: "popup", type: "button", "aria-label": label || shown(), "aria-haspopup": "listbox" }, t(shown()));
+  b.addEventListener("click", (e) => {
+    e.stopPropagation();
+    document.querySelector(".popup-list")?.remove();
+    const r = b.getBoundingClientRect();
+    const list = el("ul", { class: "popup-list", role: "listbox" }, options.map(([v, l]) =>
+      el("li", { role: "option", class: v === current ? "sel" : "", onclick: (ev) => {
+        ev.stopPropagation();
+        list.remove();
+        if (v !== current) { current = v; setText(b.firstChild, shown()); onchange(v); }
+      } }, t(l))));
+    document.body.append(list);
+    // Over the button, the current item where the button is (as GS/OS does), kept on screen.
+    const i = Math.max(0, options.findIndex(([v]) => v === current));
+    const row = list.children[i]?.offsetTop ?? 0;
+    list.style.left = `${r.left}px`;
+    list.style.top = `${Math.max(4, Math.min(r.top - row, innerHeight - list.offsetHeight - 4))}px`;
+    const away = (ev) => { if (!list.contains(ev.target)) { list.remove(); removeEventListener("pointerdown", away, true); } };
+    addEventListener("pointerdown", away, true);
+  });
+  return b;
+}

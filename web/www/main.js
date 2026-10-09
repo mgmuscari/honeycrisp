@@ -1,7 +1,7 @@
 // Honeycrisp in the browser: the desktop is the launcher, the machine runs
 // in a window on it. Files are read locally and never leave the browser.
 
-import init, { Emulator, catalog, font, keyEvent } from "./pkg/honeycrisp_web.js";
+import init, { Emulator, board_catalog, board_describe, board_random, catalog, font, keyEvent } from "./pkg/honeycrisp_web.js";
 import * as ui from "./ui.js";
 import * as store from "./store.js";
 
@@ -10,6 +10,7 @@ const wasm = await init();
 ui.setFont(font());
 ui.drawText();
 const CAT = JSON.parse(catalog());
+const BOARD = JSON.parse(board_catalog());
 
 // The core's labels, without a maker's name in the chrome.
 const NEUTRAL = { rgb: "RGB color monitor (shadow mask)", white: "Paper-white monochrome", green: "Green monochrome" };
@@ -480,11 +481,6 @@ function itemWindow(slot) {
         ui.el("p", {}, ui.el("a", { href: "#", class: "linkish", onclick: (e) => { e.preventDefault(); show("links"); } }, ui.t("Where to Get ROMs and Software"))));
     }
     rows.push(ui.el("div", { class: "buttons" }, f ? act("Use Palimpsest", () => trash("rom")) : null, act("Choose ROM...", async () => load("rom", await pick(".bin,.rom,*")), "default")));
-  } else if (slot === "board") {
-    ui.setText($("item-title"), "Board");
-    rows.push(ui.el("p", {}, ui.t(f ? (f.title || f.name) : "A stock board: nothing wrong with it.")));
-    rows.push(ui.el("p", {}, ui.t("A board profile (JSON) is a digital twin:")), ui.el("p", {}, ui.t("a real machine's faults. Its faults stay hidden.")));
-    rows.push(ui.el("div", { class: "buttons" }, f ? act("Remove", () => trash("board")) : null, act("Choose Profile...", async () => load("board", await pick(".json")), "default")));
   } else if (slot === "monitor") {
     ui.setText($("item-title"), "Monitor");
     rows.push(...CAT.monitors.map((m) => ui.radio("mon-win", monitorLabel(m), S.monitor === m[0], () => setLook({ monitor: m[0] }))));
@@ -502,6 +498,101 @@ function itemWindow(slot) {
   ui.openWindow(win, { x: innerWidth, y: 60 });
   // Beside the icons, and on screen however wide its contents made it.
   win.style.left = `${Math.max(8, Math.min(win.offsetLeft, innerWidth - win.offsetWidth - 150))}px`;
+}
+
+// ---------- The board editor --------------------------------------------
+
+const newSeed = () => Math.floor(Math.random() * 2 ** 32);
+const boardTitle = (p) => p.name || (p.seed != null ? `Board #${p.seed}` : "Custom Board");
+
+/** A fault on `part` with every field at its first value. */
+function blankFault(part, contact = "thermal", strength = 1) {
+  const k = BOARD.parts.find((x) => x.part === part);
+  const f = { part };
+  for (const fld of k.fields) f[fld.name] = fld.choices ? fld.choices[0] : 0;
+  return Object.assign(f, { strength, contact });
+}
+
+/** Healthy or broken; roll, import, export; each fault's part, pin, contact
+ * and strength. As the desktop launcher's Board row, applied at power on. */
+async function boardEditor() {
+  let draft = files.board ? JSON.parse(files.board.text) : null;
+  let shown = !!S.boardShown;
+  const result = await ui.dialog((inner, done) => {
+    const body = ui.el("div");
+    const edited = () => { if (draft) delete draft.seed; };
+    const describe = () => { try { return JSON.parse(board_describe(JSON.stringify(draft))); } catch (e) { return draft.faults.map(() => String(e)); } };
+    const draw = () => {
+      const rows = [
+        ui.radio("board-kind", "Stock: nothing wrong with it", !draft, () => { draft = null; draw(); }),
+        ui.radio("board-kind", "Broken: cracked joints and failing parts", !!draft, () => { draft = JSON.parse(board_random(newSeed())); draw(); }),
+      ];
+      if (draft) {
+        const name = ui.el("input", { type: "text", maxlength: 40, spellcheck: "false", placeholder: "twin name (optional)", "aria-label": "Twin name", value: draft.name ?? "" });
+        name.addEventListener("input", () => { if (name.value.trim()) draft.name = name.value.trim(); else delete draft.name; });
+        rows.push(ui.el("div", { class: "row" },
+          ui.button("Roll Random", () => { draft = JSON.parse(board_random(newSeed())); draw(); }),
+          ui.button("Import Twin...", async () => {
+            const f = await pick(".json");
+            if (!f) return;
+            try { const text = await f.text(); board_describe(text); draft = JSON.parse(text); shown = true; draw(); }
+            catch (e) { body.append(ui.el("p", { class: "note" }, ui.t(`Not a board profile: ${e}`))); }
+          }),
+          ui.button("Export Twin...", () => download(`${(draft.name || "board").replace(/[^\w.-]+/g, "_")}.json`, new TextEncoder().encode(JSON.stringify(draft, null, 2)))),
+        ), name, ui.check("Show the faults (off: diagnose it yourself)", shown, (on) => { shown = on; draw(); }));
+        if (!shown) {
+          rows.push(ui.el("p", { class: "note" }, ui.t(`${draft.faults.length} fault${draft.faults.length === 1 ? "" : "s"} hidden${draft.seed != null ? `, rolled from seed ${draft.seed}` : ""}`)));
+        } else {
+          const where = describe();
+          rows.push(ui.el("div", { class: "faults" }, draft.faults.map((f, i) => faultEditor(f, where[i], (next) => {
+            if (next === null) draft.faults.splice(i, 1); else draft.faults[i] = next;
+            edited();
+            draw();
+          }))));
+          rows.push(ui.el("div", { class: "row" }, ui.button("Add Fault", () => { draft.faults.push(blankFault("slow_ra")); edited(); draw(); })));
+        }
+      }
+      body.replaceChildren(...rows);
+    };
+    draw();
+    inner.append(ui.el("h2", {}, ui.t("Board", "b")), body,
+      ui.el("p", { class: "note" }, ui.t(emu ? "Board changes take effect at the next power on." : "")),
+      ui.el("div", { class: "buttons" }, ui.button("Cancel", () => done(undefined)), ui.button("Accept", () => done({ draft, shown }), "default")));
+    return { cancelValue: undefined };
+  });
+  if (!result) return;
+  S.boardShown = result.shown;
+  save();
+  if (!result.draft) { if (files.board) trash("board"); return; }
+  const text = JSON.stringify(result.draft, null, 2);
+  try { board_describe(text); } catch (e) { await ui.alertBox("That board won't load", String(e)); return; }
+  files.board = { name: `${boardTitle(result.draft)}.json`, text, title: boardTitle(result.draft) };
+  if (S.remember) store.putFile("board", files.board);
+  refresh();
+  if (emu) note("The new board is used at the next power on.");
+}
+
+/** One fault's row: part, its fields, contact, strength, remove; where it is. */
+function faultEditor(f, where, change) {
+  const kind = BOARD.parts.find((k) => k.part === f.part);
+  const set = (field, v) => change({ ...f, [field]: v });
+  const fields = kind.fields.map((fld) => {
+    const opts = fld.choices ? fld.choices.map((c) => [c, c]) : Array.from({ length: fld.max + 1 }, (_, n) => [n, `${fld.label}${/[a-z]$/.test(fld.label) ? " " : ""}${n}`]);
+    return ui.popup(opts, f[fld.name], (v) => set(fld.name, v), `${kind.label} ${fld.label || fld.name}`);
+  });
+  if (!kind.fields.length) fields.push(ui.t("dead"));
+  const strength = ui.el("input", { type: "range", min: 0, max: 2, step: 0.05, value: f.strength, "aria-label": "Strength" });
+  const level = ui.t(Number(f.strength).toFixed(2));
+  strength.addEventListener("input", () => { f.strength = Number(strength.value); ui.setText(level, f.strength.toFixed(2)); });
+  strength.addEventListener("change", () => change({ ...f, strength: Number(strength.value) }));
+  return ui.el("div", { class: "fault" },
+    ui.el("div", { class: "row" },
+      ui.popup(BOARD.parts.map((k) => [k.part, k.label]), f.part, (p) => change(blankFault(p, f.contact, f.strength)), "Part"),
+      fields,
+      ui.popup(BOARD.contacts.map((c) => [c, c.replace(/^./, (x) => x.toUpperCase())]), f.contact ?? "thermal", (v) => set("contact", v), "Contact"),
+      strength, level,
+      ui.button("Remove", () => change(null), "small")),
+    ui.el("p", { class: "where note" }, ui.t(where ?? "")));
 }
 
 // ---------- Actions -----------------------------------------------------
@@ -567,8 +658,9 @@ for (const icon of document.querySelectorAll(".icon")) {
     document.querySelectorAll(".icon.selected").forEach((i) => i.classList.remove("selected"));
     icon.classList.add("selected");
   });
-  if (slot !== "trash") icon.addEventListener("dblclick", () => itemWindow(slot));
-  icon.addEventListener("keydown", (e) => { if (e.key === "Enter" && slot !== "trash") itemWindow(slot); });
+  const open = () => slot === "board" ? boardEditor() : itemWindow(slot);
+  if (slot !== "trash") icon.addEventListener("dblclick", open);
+  icon.addEventListener("keydown", (e) => { if (e.key === "Enter" && slot !== "trash") open(); });
   icon.addEventListener("dragstart", (e) => e.dataTransfer.setData("application/x-honeycrisp-slot", slot));
   icon.addEventListener("dragover", (e) => {
     const types = e.dataTransfer.types;

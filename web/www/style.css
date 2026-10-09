@@ -148,3 +148,29 @@ input[type=range] { width: calc(46 * var(--u)); accent-color: #000; }
 .list > div.sel canvas.px { filter: invert(1); }
 
 @media (max-width: 900px), (max-height: 600px) { :root { --u: 1.5px; } }
+
+/* Pop-up menus: a shadowed box with a down-pointing mark; the list opens over it. */
+.popup {
+  display: inline-flex; align-items: center; gap: calc(4 * var(--u)); height: calc(12 * var(--u));
+  padding: 0 calc(12 * var(--u)) 0 calc(4 * var(--u)); background: #fff; position: relative;
+  border: var(--u) solid #000; box-shadow: var(--u) var(--u) 0 #000;
+}
+.popup::after {
+  content: ""; position: absolute; right: calc(3 * var(--u)); top: calc(50% - 1.5 * var(--u));
+  border: calc(3 * var(--u)) solid transparent; border-top-color: #000; border-bottom: 0;
+}
+.popup-list {
+  position: fixed; z-index: 300; margin: 0; padding: var(--u) 0; list-style: none; background: #fff;
+  border: var(--u) solid #000; box-shadow: var(--u) var(--u) 0 #000; max-height: 70vh; overflow: auto;
+}
+.popup-list li { display: flex; align-items: center; height: calc(12 * var(--u)); padding: 0 calc(10 * var(--u)) 0 calc(6 * var(--u)); white-space: nowrap; }
+.popup-list li.sel { box-shadow: inset calc(2 * var(--u)) 0 0 #000; }
+.popup-list li:hover { background: #000; }
+.popup-list li:hover canvas.px { filter: invert(1); }
+
+/* The board editor: one fault per row, where it is underneath. */
+.faults { display: flex; flex-direction: column; gap: calc(4 * var(--u)); margin-bottom: calc(4 * var(--u)); max-height: 50vh; overflow: auto; }
+.fault { border-bottom: var(--u) dotted #000; padding-bottom: calc(3 * var(--u)); }
+.fault .row { flex-wrap: wrap; }
+.fault .where { opacity: .7; margin: var(--u) 0 0; }
+.btn.small { min-width: 0; padding: 0 calc(4 * var(--u)); }
