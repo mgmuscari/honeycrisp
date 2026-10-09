@@ -41,7 +41,9 @@ mod tests {
             let code = text.split("#[cfg(test)]\nmod ").next().unwrap();
             for (n, line) in code.lines().enumerate() {
                 if line.trim_start().starts_with("//") { continue; }
-                if let Some(b) = banned.iter().find(|b| line.contains(*b)) {
+                // Method form (x.exp()) and path form (f32::exp(x)).
+                let path = |b: &str| ["f32::", "f64::"].iter().any(|t| line.contains(&format!("{t}{}", &b[1..])));
+                if let Some(b) = banned.iter().find(|b| line.contains(*b) || path(b)) {
                     hits.push(format!("{}:{}: {b} (use crate::fmath)", p.display(), n + 1));
                 }
             }
