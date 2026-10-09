@@ -68,14 +68,7 @@ impl Emulator {
     /// `unix_secs` sets the battery clock (wasm has no clock of its own).
     #[wasm_bindgen(constructor)]
     pub fn new(rom: Option<Vec<u8>>, ram_kb: u32, unix_secs: f64) -> Result<Emulator, String> {
-        let rom = match rom {
-            Some(r) => r,
-            None => honeycrisp::rom::image().map_err(|e| format!("built-in ROM: {e}"))?,
-        };
-        if rom.len() != 0x2_0000 && rom.len() != 0x4_0000 {
-            return Err(format!("ROM must be 128 KB or 256 KB, got {} bytes", rom.len()));
-        }
-        let mut m = Machine::new(honeycrisp::machine::normalize_rom(rom), (ram_kb as usize / 64).max(2));
+        let mut m = Machine::new(honeycrisp::frontend::rom_from_bytes(rom)?, (ram_kb as usize / 64).max(2));
         m.sys.rtc.set_unix_time(unix_secs as i64);
         Ok(Emulator {
             m, crt: Crt::new(Monitor::default()), screen: vec![0; FB_W * FB_H * 2], rgba: vec![255; FB_W * FB_H * 2 * 4],

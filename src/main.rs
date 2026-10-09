@@ -169,13 +169,10 @@ fn unescape(s: &str) -> String {
 
 fn build_machine(args: &Args) -> Result<Machine, String> {
     let rom = match &args.rom {
-        Some(p) => std::fs::read(p).map_err(|e| format!("{p}: {e}"))?,
-        None => honeycrisp::rom::image().map_err(|e| format!("built-in ROM: {e}"))?,
+        Some(p) => Some(std::fs::read(p).map_err(|e| format!("{p}: {e}"))?),
+        None => None,
     };
-    if rom.len() != 0x2_0000 && rom.len() != 0x4_0000 {
-        return Err(format!("ROM must be 128 KB or 256 KB, got {} bytes", rom.len()));
-    }
-    let mut m = Machine::new(honeycrisp::machine::normalize_rom(rom), (args.ram_kb / 64).max(2));
+    let mut m = Machine::new(honeycrisp::frontend::rom_from_bytes(rom)?, (args.ram_kb / 64).max(2));
     m.sys.sound.aging = honeycrisp::amp::Amp::new(&args.audio_faults);
     if let Some(p) = &args.adb_rom {
         let bytes = std::fs::read(p).map_err(|e| format!("--adb-rom {p}: {e}"))?;

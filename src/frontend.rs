@@ -44,6 +44,19 @@ impl SelfTest {
     }
 }
 
+/// The ROM a machine is built with: a 128 or 256 KB dump put in bank
+/// order, or None for the built-in Palimpsest.
+pub fn rom_from_bytes(rom: Option<Vec<u8>>) -> Result<Vec<u8>, String> {
+    let rom = match rom {
+        Some(r) => r,
+        None => crate::rom::image().map_err(|e| format!("built-in ROM: {e}"))?,
+    };
+    if rom.len() != 0x2_0000 && rom.len() != 0x4_0000 {
+        return Err(format!("ROM must be 128 KB or 256 KB, got {} bytes", rom.len()));
+    }
+    Ok(crate::machine::normalize_rom(rom))
+}
+
 /// Map a pointer at (`x`, `y`) in a `ww` x `wh` window to the `bw` x `bh`
 /// buffer drawn centered in it at the largest scale that fits. Points in the
 /// bars clamp to the nearest edge.
@@ -156,6 +169,19 @@ mod tests {
         assert_eq!(p.by_clock(10_000.0), MAX_FRAMES, "10 s away: capped");
         assert_eq!(p.by_clock(1000.0 / 60.0), 1, "and the rest is forgotten");
         assert_eq!(p.by_clock(-5.0), 0, "a clock that steps back runs nothing");
+    }
+
+    #[test]
+    fn a_rom_must_be_128_or_256_kb_and_comes_out_in_bank_order() {
+        let e = rom_from_bytes(Some(vec![0; 1000])).unwrap_err();
+        assert!(e.contains("128 KB or 256 KB"), "{e}");
+        assert_eq!(rom_from_bytes(None).unwrap(), crate::rom::image().unwrap(), "None is Palimpsest");
+        // Chip order (bank $FF first) is put right, as normalize_rom does.
+        let mut swapped = vec![0u8; 0x2_0000];
+        swapped[0xFFFC] = 0x62;
+        swapped[0xFFFD] = 0xFA;
+        let r = rom_from_bytes(Some(swapped)).unwrap();
+        assert_eq!((r[0x1_FFFC], r[0x1_FFFD]), (0x62, 0xFA));
     }
 
     #[test]
