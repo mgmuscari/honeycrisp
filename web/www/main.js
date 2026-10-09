@@ -620,6 +620,7 @@ async function action(act) {
     case "cycle-monitor": return setLook({ monitor: cycle(CAT.monitors, S.monitor) });
     case "cycle-age": return setLook({ age: cycle(CAT.ages, S.age) });
     case "prefs": return preferences();
+    case "board": return boardEditor();
     default:
       if (act?.startsWith("monitor:")) return setLook({ monitor: act.slice(8) });
   }
