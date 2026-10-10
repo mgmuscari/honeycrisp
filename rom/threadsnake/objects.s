@@ -204,7 +204,7 @@ kw_names:
         .byte 8,"nonlocal", 5,"async", 5,"await"
 bi_names:
         .byte 5,"print", 3,"len", 3,"str", 4,"peek", 4,"poke", 3,"run"
-        .byte 7,"monitor"
+        .byte 7,"monitor", 5,"range"
         .byte 0
 
 ; ---- integers -------------------------------------------------------------
@@ -1033,7 +1033,8 @@ str_ge: jsr str_cmp
 ; ---- values ---------------------------------------------------------------
 
 ; Python truthiness of the cell in t0: Z clear (bne) when true.
-; Entry A16 I16; exit A16 I16, flags as said. A, Y clobbered.
+; Entry A16 I16; exit A16 I16, flags as said. A, X, Y, p2, m0, m1, mp
+; clobbered.
 ts_truth:
         lda t0
         lsr a
@@ -1055,20 +1056,14 @@ ts_truth:
         rts
 @false: lda #$0000
         rts
-@obj:   lda t0                  ; heap object: a str is false when empty
-        sta p2
-        lda t0+2
-        sta p2+2
-        lda [p2]
-        and #$00FF
-        cmp #TY_STR
-        bne @true
-        ldy #4
-        lda [p2],y
+@obj:   jsr ts_len              ; heap object: false when its len() is 0
+        bcc @true
+        lda m0
+        ora m0+2
         rts
 
 ; X = the address (bank $FE) of the type name of the cell in t0.
-; Entry A16 I16; exit A16 I16. A, X clobbered.
+; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
 ts_typename:
         lda t0
         lsr a
@@ -1095,14 +1090,25 @@ ts_typename:
         sta p2+2
         lda [p2]
         and #$00FF
+        cmp #TY_ITER
+        beq @iter
         asl a
         tax
         lda ty_heap,x
         tax
         rts
+@iter:  ldy #4                  ; an iterator: by its kind
+        lda [p2],y
+        asl a
+        tax
+        lda it_names,x
+        tax
+        rts
 
 ty_heap: .word ty_free & $FFFF, ty_str & $FFFF, ty_code & $FFFF
-        .word ty_function & $FFFF, ty_frame & $FFFF
+        .word ty_function & $FFFF, ty_frame & $FFFF, ty_range & $FFFF
+        .word 0
+        .assert * - ty_heap = TY_N * 2, "a heap type without a name"
 ty_int:  .byte "int",0
 ty_none: .byte "NoneType",0
 ty_bool: .byte "bool",0
@@ -1112,6 +1118,7 @@ ty_str:  .byte "str",0
 ty_code: .byte "code",0
 ty_function: .byte "function",0
 ty_frame: .byte "frame",0
+ty_range: .byte "range",0
 
 ; Print str(v) for the cell in t0.
 ; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
@@ -1166,7 +1173,11 @@ ts_print_value:
         dex
         bra @c
 @x:     rts
-@other: cmp #TY_FUNC
+@other: cmp #TY_RANGE
+        bne @nrange
+        jmp rg_print
+@nrange:
+        cmp #TY_FUNC
         bne @gen
         ldx #s_function & $FFFF ; <function NAME>
         jsr ts_puts

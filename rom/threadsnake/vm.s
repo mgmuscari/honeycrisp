@@ -219,7 +219,8 @@ vm_ops: .word op_load_const & $FFFF, op_load_global & $FFFF
         .word op_jump_if_false_or_pop & $FFFF
         .word op_jump_if_true_or_pop & $FFFF, op_call & $FFFF
         .word op_return & $FFFF, op_print_expr & $FFFF
-        .word op_make_function & $FFFF
+        .word op_make_function & $FFFF, op_get_iter & $FFFF
+        .word op_for_iter & $FFFF
         .assert * - vm_ops = OP_COUNT * 2, "an opcode without a handler"
 
 ; Advance vm_ip by 1, 2 or 3 and dispatch.
@@ -696,6 +697,31 @@ op_make_function:
         lda p0+2
         sta r0+2
         jmp vm_push_r0_3
+
+; [x] -> [iter(x)]
+op_get_iter:
+        jsr vm_peek_t0          ; (x stays a root until its iterator replaces it)
+        jsr ts_iter
+        jsr vm_drop
+        jmp vm_push_r0_1
+
+; [it] -> [it next(it)], or [] and a jump when it is done.
+op_for_iter:
+        jsr vm_peek_t0
+        jsr ts_next
+        bcc @done
+        jmp vm_push_r0_3
+@done:  jsr vm_drop
+        jmp op_jump
+
+; Drop the top cell.
+; Entry A16 I16; exit A16 I16. A clobbered.
+vm_drop:
+        lda vm_sp
+        sec
+        sbc #4
+        sta vm_sp
+        rts
 
 ; TypeError for calling the code object p1 with bi_argc arguments when it
 ; takes A, in CPython's words:

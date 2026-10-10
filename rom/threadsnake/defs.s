@@ -56,6 +56,13 @@ gc_work    = $03A900        ; the mark worklist: objects whose contents
 GC_WORK_END = $B000         ; still need marking, 4 bytes each
 cap_buf    = $03D000        ; captured output, to $03FFFF
 CAP_END    = $3000
+; bank $03, $2A00-$2FFF: Tier 1's interpreter state (the direct page is
+; full), reached with long addressing
+lx_tok0    = $032A00        ; where the current token starts (lx_mark),
+lx_tokl    = $032A02        ; its line,
+lx_tokp    = $032A04        ; and the brackets open before it
+gc_tmp     = $032A10        ; GC_TMP_N cells: roots for objects being built
+GC_TMP_N   = 4
 ; bank $04: bytecode being compiled, and its constants
 cp_code    = $040000        ; bytecode, to $04BFFF
 CP_CODE_END = $C000
@@ -191,6 +198,9 @@ TY_STR     = 1              ; +4 length (2), +6 characters
 TY_CODE    = 2              ; see compiler.s cp_finish
 TY_FUNC    = 3              ; +4 code object
 TY_FRAME   = 4              ; see vm.s
+TY_RANGE   = 5              ; +4 start, +8 stop, +12 step (int cells)
+TY_ITER    = 6              ; +4 kind (IT_*), +8 a, +12 b, +16 c (cells)
+TY_N       = 7
 ; code object fields
 CO_VERSION = 4              ; bytecode format version (byte)
 CO_NARGS   = 5
@@ -257,8 +267,15 @@ KW_PASS    = 12
 KW_RETURN  = 13
 KW_WHILE   = 14
 KW_GLOBAL  = 15
+KW_FOR     = 16
+KW_IN      = 17
+KW_IS      = 18
+KW_DEL     = 30
 KW_N       = 35             ; every Python keyword is reserved
-BI_N       = 7              ; builtins, named after the keywords
+BI_N       = 8              ; builtins, named after the keywords
+; builtins that are also types (isinstance, <class '...'>)
+BI_STR     = 2
+BI_RANGE   = 7
 
 ; binary operations (OP_BINARY's operand)
 B_ADD      = 0
@@ -295,7 +312,9 @@ OP_CALL    = 17             ; u8 argument count
 OP_RETURN  = 18
 OP_PRINT_EXPR = 19
 OP_MAKE_FUNCTION = 20       ; u16 constant index of a code object
-OP_COUNT   = 21
+OP_GET_ITER = 21
+OP_FOR_ITER = 22            ; u16: where to go when the iterator is done
+OP_COUNT   = 23
 
 ; ---- hardware ----
 scc_bcmd   = $00C038        ; SCC channel B command (RR0 on read)

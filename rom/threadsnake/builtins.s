@@ -9,7 +9,7 @@
 bi_table:
         .word bi_print & $FFFF, bi_len & $FFFF, bi_str & $FFFF
         .word bi_peek & $FFFF, bi_poke & $FFFF, bi_run & $FFFF
-        .word bi_monitor & $FFFF
+        .word bi_monitor & $FFFF, bi_range & $FFFF
         .assert * - bi_table = BI_N * 2, "a builtin without a routine"
 
 
@@ -46,7 +46,7 @@ ret_none:
         stz r0+2
         rts
 
-; len(s)
+; len(x)
 bi_len: lda bi_argc
         cmp #1
         beq @one
@@ -54,17 +54,9 @@ bi_len: lda bi_argc
         ldx #e_lenargs & $FFFF
         jmp ts_raise
 @one:   jsr bi_arg0
-        jsr str_t0
+        jsr ts_len
         bcc @nolen
-        ldy #4
-        lda [p2],y
-        sec                     ; 16 bits unsigned -> an int cell
-        rol a
-        sta r0
-        lda #$0000
-        rol a
-        sta r0+2
-        rts
+        jmp int_tag             ; (m0)
 @nolen: lda t0
         sta err_a
         lda t0+2

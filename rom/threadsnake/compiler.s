@@ -85,8 +85,11 @@ cp_stmt:
         bne @k2
         jmp cp_while
 @k2:     cmp #T_KW+KW_DEF
-        bne @k3
+        bne @kfor
         jmp cp_def
+@kfor:  cmp #T_KW+KW_FOR
+        bne @k3
+        jmp cp_for
 @k3:     cmp #T_INDENT
         bne @k4
         ldx #e_indent & $FFFF
@@ -116,6 +119,7 @@ CP_SK_ELIF = 2
 CP_SK_ELSE = 4
 CP_SK_WHILE = 6
 CP_SK_DEF  = 8
+CP_SK_FOR  = 10
 
 ; Note the statement (A = CP_SK_*) whose suite comes next, on this line.
 ; Entry A16 I16; exit A16 I16.
@@ -162,7 +166,7 @@ cp_suite:
 
 cp_sk_names:
         .word s_sk_if & $FFFF, s_sk_elif & $FFFF, s_sk_else & $FFFF
-        .word s_sk_while & $FFFF, s_sk_def & $FFFF
+        .word s_sk_while & $FFFF, s_sk_def & $FFFF, s_sk_for & $FFFF
 e_closure: .byte "SyntaxError: closures are not supported yet ('",1,"' is a local of an enclosing function)",0
 e_block: .byte "IndentationError: expected an indented block after ",0
 s_sk_if: .byte "'if' statement",0
@@ -170,6 +174,7 @@ s_sk_elif: .byte "'elif' statement",0
 s_sk_else: .byte "'else' statement",0
 s_sk_while: .byte "'while' statement",0
 s_sk_def: .byte "function definition",0
+s_sk_for: .byte "'for' statement",0
 s_online: .byte " on line ",0
 
 ; One simple statement.
@@ -499,6 +504,121 @@ cp_while:
         jsr cp_suite
 @done:  pla
         jmp cp_patch_here
+
+; for TARGET in ITERABLE: suite [else: suite], with break and continue.
+; The target is stored to at each step, so its code comes after the
+; iterable's: it is read again (lx_mark / lx_seek) once that is compiled.
+;       <iterable> GET_ITER
+;   L:  FOR_ITER E          (done: pops the iterator, goes to E)
+;       <store target> <suite> JUMP L
+;   E:  <else suite> [JUMP X
+;   B:  POP_TOP]            (break comes here: the iterator is still there)
+;   X:
+; Entry A16 I16, tk = for; exit A16 I16.
+cp_for:
+        lda #CP_SK_FOR
+        jsr cp_header
+        jsr lx_next
+        jsr lx_mark             ; 13-17,s (below): the target, for later
+        pha
+        phx
+        phy
+        lda #T_KW+KW_IN
+        jsr lx_skip
+        bcs @in
+        jmp cp_syntax
+@in:    jsr lx_next
+        lda #0
+        jsr cp_expr             ; the iterable
+        lda #OP_GET_ITER
+        jsr cp_emit
+        lda cu_brk
+        pha                     ; 11,s
+        lda cu_cont
+        pha                     ; 9,s
+        lda cu_code
+        sta cu_cont             ; continue: the next step
+        lda #$FFFF
+        sta cu_brk
+        lda #OP_FOR_ITER
+        ldx #$FFFF
+        jsr cp_emit_op16
+        pha                     ; 7,s: the jump for when it is done
+        lda #1                  ; the value
+        jsr cp_stack
+        jsr lx_mark             ; 1-5,s: after the iterable (the ':')
+        pha
+        phx
+        phy
+        lda 13,s                ; store to the target
+        tay
+        lda 15,s
+        tax
+        lda 17,s
+        jsr lx_seek
+        jsr cp_target
+        lda tk
+        cmp #T_KW+KW_IN
+        beq @back
+        jmp cp_syntax
+@back:  ply                     ; and on from the ':'
+        plx
+        pla
+        jsr lx_seek
+        jsr cp_suite
+        lda cu_cont
+        jsr cp_jump_back
+        pla
+        jsr cp_patch_here       ; done: here, without the iterator
+        lda #-1
+        jsr cp_stack
+        lda cu_brk
+        tax
+        pla                     ; the enclosing loop again (else runs in it)
+        sta cu_cont
+        pla
+        sta cu_brk
+        phx                     ; this loop's breaks
+        lda tk
+        cmp #T_KW+KW_ELSE
+        bne @noelse
+        lda #CP_SK_ELSE
+        jsr cp_header
+        jsr lx_next
+        jsr cp_suite
+@noelse:
+        pla
+        cmp #$FFFF
+        beq @x
+        pha
+        lda #OP_JUMP            ; over the breaks' landing
+        ldx #$FFFF
+        jsr cp_emit_op16
+        tax
+        pla
+        phx
+        jsr cp_patch_here       ; the breaks: drop the iterator
+        lda #OP_POP_TOP
+        jsr cp_emit
+        pla
+        jsr cp_patch_here
+@x:     pla                     ; the target's place
+        pla
+        pla
+        rts
+
+; Store the value on top of the stack to the target at tk, and move past
+; it.
+; Entry A16 I16; exit A16 I16.
+cp_target:
+        lda tk
+        cmp #T_NAME
+        beq @name
+        ldx #e_assign & $FFFF
+        jmp ts_raise
+@name:  lda tk_val
+        jsr cp_store_name
+        jmp lx_next
 
 ; def NAME(PARAMS): suite
 ; Entry A16 I16, tk = def; exit A16 I16.

@@ -8,13 +8,13 @@
 ; fail, collect and try once more, then MemoryError.
 ;
 ; Marking never recurses and never raises: a marked object with contents
-; (a function, a code object) goes on a worklist in RAM; if that fills,
+; (gc_scans: a function, a code object, a container) goes on a worklist in RAM; if that fills,
 ; the collector notes it and, once the list is drained, rescans the heap
 ; for marked objects and marks their contents again. A collection that
 ; starts always finishes.
 ;
 ; Roots: the globals, gc_root (a code object about to get its first
-; frame), the frames from vm_fp (each up to its stack top: vm_sp for the
+; frame), gc_tmp (objects a builtin is building), the frames from vm_fp (each up to its stack top: vm_sp for the
 ; running one, FR_SP for the others) and, while compiling, the constants
 ; in cp_consts and a str token in tk_val. Code that holds an object across
 ; an allocation keeps it in one of those (the VM keeps operands on its
@@ -36,6 +36,15 @@ hp_init:
         lda #$0000
         sta f:gc_count
         sta f:gc_count+2
+; Clear the roots for objects being built (gc_tmp).
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+gc_tmp_clear:
+        ldx #GC_TMP_N*4-2
+        lda #$0000
+@c:     sta f:gc_tmp,x
+        dex
+        dex
+        bpl @c
         rts
 
 ; Allocate an object of A bytes (a multiple of 4, header included, at
@@ -285,6 +294,21 @@ gc_roots:
         lda gc_root+2
         sta t0+2
         jsr gc_mark
+        ldx #GC_TMP_N*4         ; objects being built
+@tmp:   dex
+        dex
+        dex
+        dex
+        bmi @comp
+        lda f:gc_tmp,x
+        sta t0
+        lda f:gc_tmp+2,x
+        sta t0+2
+        phx
+        jsr gc_mark
+        plx
+        bra @tmp
+@comp:
         lda ts_flags            ; the compiler's
         and #TSF_COMPILING
         beq @frames
@@ -387,11 +411,11 @@ gc_mark:
         ora #$0100
         sta [p0]
         and #$00FF
-        cmp #TY_FUNC
-        beq @push
-        cmp #TY_CODE
-        bne @x
-@push:  lda f:gc_wn
+        tax
+        lda gc_scans,x
+        and #$00FF
+        beq @x                  ; nothing inside it to mark
+        lda f:gc_wn
         cmp #GC_WORK_END-(gc_work & $FFFF)
         bcs @full
         tax
@@ -425,7 +449,11 @@ gc_drain:
         bra @next
 @x:     rts
 
-; Mark the contents of the function or code object at p1.
+; Per heap type: 1 when gc_contents has something to mark inside it.
+gc_scans: .byte 0, 0, 1, 1, 0, 0, 1
+        .assert * - gc_scans = TY_N, "a heap type the collector does not know"
+
+; Mark the contents of the object at p1 (a type gc_scans says has some).
 ; Entry A16 I16; exit A16 I16. A, X, Y, t0, t1, p0 clobbered.
 gc_contents:
         lda [p1]
@@ -433,20 +461,23 @@ gc_contents:
         cmp #TY_FUNC
         bne @code
         ldy #4                  ; a function: its code object
-        lda [p1],y
-        sta t0
-        iny
-        iny
-        lda [p1],y
-        sta t0+2
-        jmp gc_mark
-@code:  ldy #CO_NCONSTS         ; a code object: its constants
+        lda #8
+        bra gc_cells
+@code:  cmp #TY_CODE
+        bne @iter
+        ldy #CO_NCONSTS         ; a code object: its constants
         lda [p1],y
         asl a
         asl a
         adc #CO_CONSTS
-        sta t1                  ; the end of them
         ldy #CO_CONSTS
+        bra gc_cells
+@iter:  ldy #8                  ; an iterator: a, b, c
+        lda #20
+; Mark the cells of [p1] from offset Y up to offset A.
+; Entry A16 I16; exit A16 I16. A, X, Y, t0, t1, p0 clobbered.
+gc_cells:
+        sta t1
 @k:     cpy t1
         bcs @x
         lda [p1],y
@@ -464,7 +495,7 @@ gc_contents:
 @x:     rts
 
 ; The worklist overflowed: walk the heap and mark the contents of every
-; marked function and code object again, until nothing overflows.
+; marked object with contents again, until nothing overflows.
 ; Entry A16 I16; exit A16 I16. A, X, Y, t0-t3, p0-p2 clobbered.
 gc_rescan:
 @again: lda f:gc_ovf
@@ -485,11 +516,14 @@ gc_rescan:
         cmp t3
         bcs @end
         lda [p2]
-        cmp #$0100+TY_FUNC
-        beq @scan
-        cmp #$0100+TY_CODE
-        bne @step
-@scan:  lda p2
+        cmp #$0100
+        bcc @step               ; not marked
+        and #$00FF
+        tax
+        lda gc_scans,x
+        and #$00FF
+        beq @step               ; nothing inside
+        lda p2
         sta p1
         lda p2+2
         sta p1+2

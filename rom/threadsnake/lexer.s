@@ -54,6 +54,14 @@ lx_next:
 @skip:  inc lx_pos
         bra @scan
 @notcom:
+        pha                     ; where this token starts (lx_mark)
+        lda lx_pos
+        sta f:lx_tok0
+        lda lx_line
+        sta f:lx_tokl
+        lda lx_paren
+        sta f:lx_tokp
+        pla
         cmp #'\\'
         bne @notbs
         ldy #1                  ; backslash-newline joins lines
@@ -117,6 +125,57 @@ lx_next:
         bne @op
 @str:   jmp lx_string
 @op:    jmp lx_operator
+
+; The current token's place, for lx_seek to come back to: A = where it
+; starts, X = its line, Y = the brackets open before it.
+; Entry A16 I16; exit A16 I16.
+lx_mark:
+        lda f:lx_tokl
+        tax
+        lda f:lx_tokp
+        tay
+        lda f:lx_tok0
+        rts
+
+; Go back to a place lx_mark gave (A, X, Y; on the same logical line or
+; one joined to it) and read the token there again.
+; Entry A16 I16; exit A16 I16. A, X, Y, p1, p2 clobbered.
+lx_seek:
+        sta lx_pos
+        stx lx_line
+        sty lx_paren
+        stz lx_bol
+        stz lx_lastnl
+        stz lx_pend
+        jmp lx_next
+
+; Skip tokens up to token A at the bracket depth of the current token:
+; carry set there, or carry clear at the end of the line (or source).
+; Entry A16 I16; exit A16 I16. A, X, Y, p1, p2 clobbered.
+lx_skip:
+        pha                     ; 3,s: the token wanted
+        lda f:lx_tokp
+        pha                     ; 1,s: the depth
+@l:     lda tk
+        cmp #T_NEWLINE
+        beq @no
+        cmp #T_EOF
+        beq @no
+        cmp 3,s
+        bne @next
+        lda f:lx_tokp
+        cmp 1,s
+        beq @yes
+@next:  jsr lx_next
+        bra @l
+@yes:   pla
+        pla
+        sec
+        rts
+@no:    pla
+        pla
+        clc
+        rts
 
 ; Skip to the end of the line (the newline itself stays).
 ; Entry A16 I16; exit A16 I16. A clobbered.
