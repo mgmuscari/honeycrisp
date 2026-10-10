@@ -130,6 +130,32 @@ hook, removed in T3, when `serve()` wraps each exec in `try`/`except`.
 - **Launcher and CLI:** `--agent-palimpsest` (and a launcher choice) boots
   the 256 KB Palimpsest, attaches the card and starts the profile.
 
+### P5. The mouse (Maddy, 2026-10-10)
+
+The card already has `Action::MouseTo { x, y, button }` (kind 6, CAP_INPUT),
+but nothing carries it out and the system prompt says the agent "cannot …
+use the mouse". P5 finishes it end to end:
+- **Driver (`pythia_host.rs`).** A verdicted MouseTo steers the pointer with
+  `Machine::mouse_to` (absolute, in framebuffer pixels). Button edges are
+  queued and delivered one per mouse report, as the web build's
+  `mouse_button` queue does (the fix that made double-clicks reach the
+  Finder). The mediated policy for Applesoft/Keyboard stays as it is:
+  MouseTo needs CAP_INPUT, as KEY_INJECT does.
+- **Agent actions,** in the Keyboard profile (and Palimpsest's in P4):
+  `move x y`, `click x y`, `double x y`, `drag x1 y1 x2 y2`, `down`/`up`,
+  in the coordinates of the screenshot the model sees (the frame with
+  scanlines doubled). The profile converts to framebuffer pixels. Each one
+  expands to MouseTo proposals with the right button sequence and the frame
+  gaps a guest needs (a double-click inside the Finder's double-click time).
+- **Observation:** where the guest's pointer is (`Machine::guest_pointer`)
+  in the same coordinates, so the model can see where it pointed. The
+  prompt drops "cannot use the mouse" and says what a click is for (menus,
+  icons, buttons, windows).
+- **Tests:** unit tests for the coordinate mapping and the button sequences.
+  With roms/ present, a scripted session on GS/OS (ROM 01 and
+  gsos604_System.Disk.po) clicks System.Disk to select it, double-clicks to
+  open its window, and opens a menu; the screen shows each.
+
 ### Order, interleaved with T2
 
 1. **P1 runs in parallel with T2 U1-U2.** It touches only Rust files under

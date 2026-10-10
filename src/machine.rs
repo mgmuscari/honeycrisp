@@ -68,12 +68,17 @@ pub struct Machine {
     pub agent_key_inflight: Option<(u16, u32)>,
     /// Frames until the keyboard feed may type again.
     pub agent_key_wait: u32,
+    /// Host-driver state: verdicted MOUSE_TO proposals not yet delivered,
+    /// (seq, framebuffer x, y, button), and frames the first has waited
+    /// (see `pythia_host::feed_mouse`).
+    pub agent_mouse: std::collections::VecDeque<(u16, i32, i32, bool)>,
+    pub agent_mouse_wait: u32,
 }
 
 impl Machine {
     /// `ram_banks` counts all fast RAM banks (2 = the stock 128 KB board).
     pub fn new(rom: Vec<u8>, ram_banks: usize) -> Self {
-        let mut m = Machine { cpu: Cpu::new(), sys: System::new(rom, ram_banks), mouse_button: false, key_hold: 0, agent_keys: None, agent_key_inflight: None, agent_key_wait: 0 };
+        let mut m = Machine { cpu: Cpu::new(), sys: System::new(rom, ram_banks), mouse_button: false, key_hold: 0, agent_keys: None, agent_key_inflight: None, agent_key_wait: 0, agent_mouse: Default::default(), agent_mouse_wait: 0 };
         m.reset();
         m
     }
@@ -114,23 +119,31 @@ impl Machine {
         Some((u16::from_le_bytes([f[0x047C], f[0x057C]]), u16::from_le_bytes([f[0x04FC], f[0x05FC]])))
     }
 
+    /// Framebuffer position (`x`, `y`) in the guest pointer's units (super
+    /// hi-res pixels: 320-pixel units on a 320-mode line), clamped to the
+    /// picture. None outside super hi-res.
+    pub fn guest_target(&self, x: i32, y: i32) -> Option<(i32, i32)> {
+        use crate::video::{ACTIVE_H, ACTIVE_W, BORDER_X, BORDER_Y};
+        self.guest_pointer()?;
+        let ty = (y - BORDER_Y as i32).clamp(0, ACTIVE_H as i32 - 1);
+        let line = self.sys.mem.slow[0x1_9D00 + ty as usize];
+        let mut tx = (x - BORDER_X as i32).clamp(0, ACTIVE_W as i32 - 1);
+        if line & 0x80 == 0 { tx /= 2; } // 320 mode: pointer in 320-pixel units
+        Some((tx, ty))
+    }
+
     /// Steer the guest pointer toward framebuffer position (`x`, `y`): send
     /// the difference to where the guest has it, one ADB report at a time
     /// so nothing overshoots. Outside super hi-res there is no known guest
     /// position, so only the button is passed through.
     pub fn mouse_to(&mut self, x: i32, y: i32, button: bool) {
-        use crate::video::{ACTIVE_H, ACTIVE_W, BORDER_X, BORDER_Y};
         if !self.sys.adb.mouse_idle() { return; }
         let pressed_changed = button != self.mouse_button;
         self.mouse_button = button;
-        let Some((gx, gy)) = self.guest_pointer() else {
+        let (Some((gx, gy)), Some((tx, ty))) = (self.guest_pointer(), self.guest_target(x, y)) else {
             if pressed_changed { self.sys.adb.mouse_move(0, 0, button); }
             return;
         };
-        let ty = (y - BORDER_Y as i32).clamp(0, ACTIVE_H as i32 - 1);
-        let line = self.sys.mem.slow[0x1_9D00 + ty as usize];
-        let mut tx = (x - BORDER_X as i32).clamp(0, ACTIVE_W as i32 - 1);
-        if line & 0x80 == 0 { tx /= 2; } // 320 mode: pointer in 320-pixel units
         let (dx, dy) = (tx - gx as i32, ty - gy as i32);
         if dx != 0 || dy != 0 || pressed_changed {
             self.sys.adb.mouse_move(dx, dy, button);

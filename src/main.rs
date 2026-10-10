@@ -638,7 +638,9 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
                     // A click in the log after the agent has ended: write to it.
                     panel.start_input();
                 }
-            } else {
+            } else if agent_slot.is_none() {
+                // While the agent runs, the pointer is its: a resting host
+                // pointer would pull the guest's back every frame.
                 m.mouse_to(bx as i32, (by / 2) as i32, button);
             }
             panel_click_was = button;
@@ -646,7 +648,10 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
             window.set_cursor_visibility(!(inside && m.guest_pointer().is_some()));
         }
         typist.tick(m);
-        if let Some(slot) = agent_slot { honeycrisp::pythia_host::feed_keyboard(m, slot); }
+        if let Some(slot) = agent_slot {
+            honeycrisp::pythia_host::feed_keyboard(m, slot);
+            honeycrisp::pythia_host::feed_mouse(m, slot);
+        }
         // Audio is the clock: run 0, 1 or 2 emulated frames this display
         // frame to keep the queue near two frames' worth of samples.
         // (No audio device: minifb holds the window to 60 fps, one frame each.)

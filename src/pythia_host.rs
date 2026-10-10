@@ -126,6 +126,8 @@ pub fn install_input_hook(m: &mut Machine) {
 /// next key read comes from the real keyboard, not the agent's queue.
 pub fn release_input(m: &mut Machine) {
     m.agent_keys = None;
+    m.agent_mouse.clear();
+    m.agent_mouse_wait = 0;
     // Only if our hook is installed: disk software owns KSW otherwise.
     if m.sys.mem.fast[0x38] == HOOK as u8 && m.sys.mem.fast[0x39] == (HOOK >> 8) as u8 {
         m.sys.mem.fast[0x38] = m.sys.mem.fast[KSW_SAVED as usize];
@@ -199,6 +201,46 @@ pub fn feed_keyboard(m: &mut Machine, slot: u8) {
     m.sys.adb.key_up();
     m.agent_key_inflight = Some((seq, 0));
     m.agent_key_wait = 2;
+}
+
+/// Frames a mouse proposal may wait for the guest to read its reports
+/// before the driver decides nothing is reading the mouse (~2 s).
+pub const MOUSE_HOLD: u32 = 120;
+
+/// Carry out the agent's MOUSE_TO proposals, oldest first: steer the
+/// pointer there with the button as it is, then send the new button state
+/// as a report of its own, and answer "executed" once the guest has read
+/// it. So a press never lands before the pointer arrives, and each button
+/// edge is its own report (a click or double-click inside one frame is
+/// never lost). Outside super hi-res only the button passes. A proposal
+/// the guest doesn't take within MOUSE_HOLD frames fails as not reading
+/// input. Call once a frame.
+pub fn feed_mouse(m: &mut Machine, slot: u8) {
+    let Some(&(seq, x, y, button)) = m.agent_mouse.front() else { return };
+    let mut verdict = None;
+    if m.sys.adb.mouse_idle() {
+        let arrived = match (m.guest_pointer(), m.guest_target(x, y)) {
+            (Some((gx, gy)), Some((tx, ty))) => (gx as i32 - tx).abs() <= 1 && (gy as i32 - ty).abs() <= 1,
+            _ => true,
+        };
+        if !arrived {
+            let held = m.sys.adb.mouse_button();
+            m.mouse_to(x, y, held);
+        } else if button != m.sys.adb.mouse_button() {
+            m.mouse_to(x, y, button);
+        } else {
+            verdict = Some((0, 0));
+        }
+    }
+    if verdict.is_none() {
+        m.agent_mouse_wait += 1;
+        if m.agent_mouse_wait < MOUSE_HOLD { return; }
+        verdict = Some((3, NOT_READING_INPUT));
+    }
+    let (v, why) = verdict.unwrap();
+    m.agent_mouse.pop_front();
+    m.agent_mouse_wait = 0;
+    request(m, slot, op::RESULT, &[seq as u8, (seq >> 8) as u8, v, why]);
 }
 
 /// True when the agent's input path (KSW queue or keyboard feed) is full.
@@ -329,6 +371,8 @@ pub enum Step {
     Busy(u8),
     /// A READ_MEM was answered with `len` bytes from `addr`.
     Read(u32, usize),
+    /// A MOUSE_TO was queued for `feed_mouse`: framebuffer x, y, button.
+    Pointed(u16, u16, bool),
 }
 
 /// Why a key failed (the `value` of a failed verdict).
@@ -396,7 +440,8 @@ fn pump_selected(m: &mut Machine, slot: u8) -> Step {
             if flags & LAST != 0 { Step::Done(answer) } else { Step::Idle }
         }
         op::PROPOSE => {
-            // This demo driver performs only KEY_INJECT (kind 4, key byte).
+            // This demo driver performs KEY_INJECT (kind 4, key byte) and
+            // MOUSE_TO (kind 6).
             // READ_MEM (kind 1): plain memory only, as much as one RESULT holds.
             if let [1, a0, a1, a2, l0, l1, ..] = payload.as_slice() {
                 let addr = u32::from_le_bytes([*a0, *a1, *a2, 0]);
@@ -406,6 +451,12 @@ fn pump_selected(m: &mut Machine, slot: u8) -> Step {
                 if !io { r.extend((0..len as u32).map(|i| m.sys.read((addr + i) & 0xFF_FFFF))); }
                 request(m, slot, op::RESULT, &r);
                 return if io { Step::Refused } else { Step::Read(addr, len) };
+            }
+            // MOUSE_TO (kind 6): answered by feed_mouse once delivered.
+            if let [6, x0, x1, y0, y1, b, ..] = payload.as_slice() {
+                let (x, y) = (u16::from_le_bytes([*x0, *x1]), u16::from_le_bytes([*y0, *y1]));
+                m.agent_mouse.push_back((seq, x as i32, y as i32, *b != 0));
+                return Step::Pointed(x, y, *b != 0);
             }
             let (verdict, value, step) = match payload.as_slice() {
                 [4, k, ..] if m.agent_keys.is_some() && input_full(m) => {
@@ -965,5 +1016,133 @@ mod tests {
     fn a_follow_up_reminds_the_agent_what_came_before() {
         let p = follow_up_prompt("now make it print 5", "print 4", "printed 4");
         assert!(p.contains("now make it print 5") && p.contains("print 4") && p.contains("printed 4"), "{p}");
+    }
+
+    /// A machine that idles in a loop (no firmware reads the mouse), the
+    /// card in slot 4 proposing `events`, CAP_INPUT granted; super hi-res
+    /// in 640 mode with the pointer at (0, 0). Returns the RESULTs it got.
+    fn mouse_machine(events: Vec<crate::slot::pythia::backend::Event>) -> (Machine, std::sync::Arc<std::sync::Mutex<Vec<(u8, u8)>>>) {
+        use crate::slot::pythia::backend::{Backend, Event, Request};
+        use crate::slot::pythia::Pythia;
+        use std::sync::{Arc, Mutex};
+        struct Recorder(std::collections::VecDeque<Event>, Arc<Mutex<Vec<(u8, u8)>>>);
+        impl Backend for Recorder {
+            fn submit(&mut self, r: Request) {
+                if let Request::Result { verdict, value, .. } = r { self.1.lock().unwrap().push((verdict, value)); }
+            }
+            fn poll(&mut self) -> Option<Event> { self.0.pop_front() }
+        }
+        let mut rom = vec![0xEA; 0x2_0000];
+        rom[0x1_E000..0x1_E003].copy_from_slice(&[0x4C, 0x00, 0xE0]); // JMP $E000
+        rom[0x1_FFFC] = 0x00;
+        rom[0x1_FFFD] = 0xE0;
+        let mut m = Machine::new(rom, 2);
+        m.sys.video.newvideo |= 0x80;
+        m.sys.mem.slow[0x1_9D00..0x1_9D00 + 200].fill(0x80); // every line 640 mode
+        let got = Arc::new(Mutex::new(Vec::new()));
+        m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Recorder(events.into(), got.clone())))));
+        assert_eq!(grant_input(&mut m, 4), CAP_INPUT);
+        (m, got)
+    }
+
+    /// One report the guest's mouse firmware read: where the pointer was
+    /// after it, and the button.
+    type Report = (u16, u16, bool);
+
+    /// Play the guest's mouse firmware: read every waiting ADB report and
+    /// move the pointer in the screen holes, as GS/OS keeps it.
+    fn firmware(m: &mut Machine, seen: &mut Vec<Report>) {
+        let d = |b: u8| ((b << 1) as i8 >> 1) as i32; // 7-bit two's complement
+        while !m.sys.adb.mouse_idle() {
+            let (x, y) = (m.sys.adb.read_mouse(), m.sys.adb.read_mouse());
+            let (gx, gy) = m.guest_pointer().unwrap();
+            let (gx, gy) = ((gx as i32 + d(x)).clamp(0, 639) as u16, (gy as i32 + d(y)).clamp(0, 199) as u16);
+            let f = &mut m.sys.mem.fast;
+            [f[0x047C], f[0x057C]] = gx.to_le_bytes();
+            [f[0x04FC], f[0x05FC]] = gy.to_le_bytes();
+            seen.push((gx, gy, y & 0x80 == 0));
+        }
+    }
+
+    fn drive_mouse(m: &mut Machine, frames: usize, guest_reads: bool) -> Vec<Report> {
+        let mut seen = Vec::new();
+        for _ in 0..frames {
+            m.run_frame();
+            feed_mouse(m, 4);
+            pump(m, 4);
+            if guest_reads { firmware(m, &mut seen); }
+        }
+        seen
+    }
+
+    /// The button states in the order the guest saw them change.
+    fn edges(seen: &[Report]) -> Vec<bool> {
+        let mut e: Vec<bool> = Vec::new();
+        for &(_, _, b) in seen { if e.last().copied().unwrap_or(false) != b { e.push(b); } }
+        e
+    }
+
+    fn mouse_to(x: u16, y: u16, button: bool) -> crate::slot::pythia::backend::Event {
+        crate::slot::pythia::backend::Event::Propose(crate::slot::pythia::Action::MouseTo { x, y, button })
+    }
+
+    #[test]
+    fn a_click_moves_the_pointer_there_first_then_presses_and_releases() {
+        // Framebuffer (232, 116) is guest (200, 100): the border is 32 x 16.
+        let (mut m, got) = mouse_machine(vec![mouse_to(232, 116, false), mouse_to(232, 116, true), mouse_to(232, 116, false)]);
+        let seen = drive_mouse(&mut m, 60, true);
+        assert_eq!(m.guest_pointer(), Some((200, 100)));
+        assert_eq!(edges(&seen), [true, false], "{seen:?}");
+        let down = seen.iter().position(|r| r.2).unwrap();
+        assert_eq!((seen[down].0, seen[down].1), (200, 100), "pressed only once there: {seen:?}");
+        assert_eq!(*got.lock().unwrap(), [(0, 0); 3], "each executed once the guest read it");
+    }
+
+    #[test]
+    fn a_double_click_is_two_clicks_close_together() {
+        let mut ev = vec![mouse_to(132, 66, false)];
+        for b in [true, false, true, false] { ev.push(mouse_to(132, 66, b)); }
+        let (mut m, got) = mouse_machine(ev);
+        let mut seen = Vec::new();
+        let (mut first, mut last) = (None, None);
+        for f in 0..60 {
+            m.run_frame();
+            feed_mouse(&mut m, 4);
+            pump(&mut m, 4);
+            let before = edges(&seen).len();
+            firmware(&mut m, &mut seen);
+            if edges(&seen).len() > before { first.get_or_insert(f); last = Some(f); }
+        }
+        assert_eq!(edges(&seen), [true, false, true, false], "one edge per report: {seen:?}");
+        assert!(last.unwrap() - first.unwrap() <= 20, "inside a double-click time: frames {first:?}..{last:?}");
+        assert_eq!(got.lock().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn a_drag_holds_the_button_all_the_way() {
+        let ev = vec![mouse_to(132, 66, false), mouse_to(132, 66, true), mouse_to(432, 166, true), mouse_to(432, 166, false)];
+        let (mut m, _) = mouse_machine(ev);
+        let seen = drive_mouse(&mut m, 90, true);
+        assert_eq!(edges(&seen), [true, false], "{seen:?}");
+        let (down, up) = (seen.iter().position(|r| r.2).unwrap(), seen.iter().rposition(|r| r.2).unwrap() + 1);
+        assert_eq!((seen[down].0, seen[down].1), (100, 50));
+        assert_eq!((seen[up].0, seen[up].1), (400, 150), "released at the far end: {seen:?}");
+    }
+
+    #[test]
+    fn a_mouse_nothing_reads_fails_instead_of_hanging() {
+        let (mut m, got) = mouse_machine(vec![mouse_to(232, 116, true)]);
+        drive_mouse(&mut m, MOUSE_HOLD as usize + 30, false);
+        assert_eq!(*got.lock().unwrap(), [(3, NOT_READING_INPUT)]);
+        assert!(m.agent_mouse.is_empty());
+    }
+
+    #[test]
+    fn release_input_drops_pending_mouse_moves() {
+        let (mut m, _) = mouse_machine(vec![mouse_to(232, 116, true)]);
+        for _ in 0..5 { m.run_frame(); pump(&mut m, 4); }
+        assert_eq!(m.agent_mouse.len(), 1);
+        release_input(&mut m);
+        assert!(m.agent_mouse.is_empty());
     }
 }
