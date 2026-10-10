@@ -131,7 +131,8 @@ ds_list    = bi_keyf + 2            ; iters.s: the sorts in progress (a hidden
                                     ; list of list, saved pairs; 0: none yet)
 srt_fast   = ds_list + 4            ; methods.s ms_lt: 1 all ints, 2 all strs
 srt_pv     = srt_fast + 2           ; ms_small: binary insertion's pivot (4)
-TS_STATE_END = srt_pv + 4
+bo_args    = srt_pv + 4             ; dicts.s dict_or: the operands as arguments (8)
+TS_STATE_END = bo_args + 8
         .assert mt_grid + MR_ROWS*MT_NAMES <= cp_kwtop, "the method grid runs into cp_kwn"
         .assert TS_STATE_END <= nm_text, "Tier 1's state runs into the name text"
         .assert nm_next + NM_MAX*2 <= lx_tok0, "the name chains run into Tier 1's state"
@@ -347,6 +348,20 @@ T_RBRACK   = 31
 T_LBRACE   = 32
 T_RBRACE   = 33
 T_DOT      = 34
+T_DSTAR    = 35             ; T_DSTAR..T_PIPE: B_POW..B_OR (tk - T_BOP0)
+T_LSHIFT   = 36
+T_RSHIFT   = 37
+T_AMP      = 38
+T_CARET    = 39
+T_PIPE     = 40
+T_DSTAREQ  = 41             ; T_DSTAREQ..T_PIPEEQ: augmented, same order
+T_LSHIFTEQ = 42
+T_RSHIFTEQ = 43
+T_AMPEQ    = 44
+T_CARETEQ  = 45
+T_PIPEEQ   = 46
+T_TILDE    = 47
+T_BOP0     = T_DSTAR - B_POW
 T_KW       = 64             ; keyword k (name index k) is T_KW + k
 ; keywords: the first names interned (objects.s kw_names)
 KW_FALSE   = 0
@@ -404,7 +419,13 @@ B_IS       = 11             ; B_IS..B_NOTIN: their own handlers (int_ops)
 B_ISNOT    = 12
 B_IN       = 13
 B_NOTIN    = 14
-B_INPLACE  = 16             ; + B_ADD..B_MOD: augmented (+= ...)
+B_POW      = 15             ; B_POW..B_OR: ** << >> & ^ |
+B_LSHIFT   = 16
+B_RSHIFT   = 17
+B_AND      = 18
+B_XOR      = 19
+B_OR       = 20
+B_INPLACE  = 32             ; + B_ADD..B_MOD, B_POW..B_OR: augmented (+= ...)
 
 ; ---- bytecode ----
 OP_LOAD_CONST = 0           ; u16 constant index
@@ -453,7 +474,8 @@ OP_CALL_METHOD = 42         ; u8 n: [m self a..] -> [m(self, a..)] (self 0: [m a
 OP_CALL_METHOD_KW = 43      ; u8 n: the same, with names on top
 OP_STORE_ATTR = 44          ; u16 name: [v x] -> [], x.name = v
 OP_DELETE_ATTR = 45         ; u16 name: [x] -> [], del x.name
-OP_COUNT   = 46
+OP_INVERT  = 46             ; [x] -> [~x]
+OP_COUNT   = 47
 
 ; ---- hardware ----
 scc_bcmd   = $00C038        ; SCC channel B command (RR0 on read)

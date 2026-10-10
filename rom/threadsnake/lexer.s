@@ -758,7 +758,9 @@ lx_operator:
         bne @close
 @open:  lda lx_paren
         cmp #200
-        bcs @nest
+        bcc @in
+        jmp lx_nest
+@in:
         inc lx_paren
         rts
 @close: cmp #T_RPAR
@@ -769,10 +771,18 @@ lx_operator:
         bne @slash
 @rpar:
         lda lx_paren
-        beq @unmatched
+        bne @in2
+        jmp lx_unmatched
+@in2:
         dec lx_paren
 @x:     rts
-@slash: cmp #T_DSLASH           ; a lone '/' is not in the language
+@slash: cmp #T_STAR             ; ** **=
+        beq @dbl
+        cmp #T_LT                ; << <<=
+        beq @dbl
+        cmp #T_GT                ; >> >>=
+        beq @dbl
+        cmp #T_DSLASH           ; a lone '/' is not in the language
         bne @x
         lda [lx_pos]
         and #$00FF
@@ -791,13 +801,39 @@ lx_operator:
         lda #T_OTHER
         sta tk
         rts
+@dbl:   lda [lx_pos]            ; the same character again: the doubled
+        and #$00FF              ; operator, and its augmented form
+        cmp lx_c
+        bne @x
+        inc lx_pos
+        lda tk
+        ldx #T_DSTAR
+        cmp #T_STAR
+        beq @d1
+        ldx #T_LSHIFT
+        cmp #T_LT
+        beq @d1
+        ldx #T_RSHIFT
+@d1:    stx tk
+        lda [lx_pos]
+        and #$00FF
+        cmp #'='
+        bne @x
+        inc lx_pos
+        lda tk
+        clc
+        adc #T_DSTAREQ-T_DSTAR
+        sta tk
+        rts
 @other: inc lx_pos
         lda #T_OTHER
         sta tk
         rts
-@nest:  ldx #e_parens & $FFFF
+; Too many brackets open / a closing one with none open.
+lx_nest:
+        ldx #e_parens & $FFFF
         jml ts_raise_l
-@unmatched:
+lx_unmatched:
         ldx #e_unmatched & $FFFF
         jml ts_raise_l
 
@@ -822,4 +858,8 @@ lx_ops: .byte '(', T_LPAR, 0
         .byte '{', T_LBRACE, 0
         .byte '}', T_RBRACE, 0
         .byte '.', T_DOT, 0
+        .byte '&', T_AMP, T_AMPEQ
+        .byte '|', T_PIPE, T_PIPEEQ
+        .byte '^', T_CARET, T_CARETEQ
+        .byte '~', T_TILDE, 0
         .byte 0

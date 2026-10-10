@@ -503,9 +503,14 @@ ts_binary:
         lda err_op              ; is, in: their own handlers, before a
         cmp #B_IS               ; bool becomes an int
         bcc @arith
+        cmp #B_NOTIN+1
+        bcs @bits
         asl a
         tax
         jmp (int_ops,x)
+@bits:  cmp #B_AND              ; & ^ | of two bools: a bool
+        bcc @arith
+        jsr bool_bits
 @arith: jsr ts_bool2int
         lda t0
         and t1
@@ -537,6 +542,7 @@ ts_binary:
         bcc @nonint
         jmp str_repeat          ; str * int
 @t0notstr:
+        jsr sb_try              ; (a set's or dict's operator: no return)
         jsr ts_type             ; a list or tuple
         cmp #TY_LIST
         beq @seq
@@ -576,9 +582,11 @@ ts_binary:
         beq @eq
         cmp #B_NE
         beq @ne
+        cmp #B_GE+1
+        bcs @noop
         cmp #B_LT
         bcs @cmperr
-        jmp bin_err
+@noop:  jmp bin_err
 @cmperr:
         ldx #e_compare & $FFFF
         jmp ts_raise
@@ -600,14 +608,248 @@ str_ops: .word str_concat & $FFFF, bin_err & $FFFF, bin_mulseq & $FFFF
         .word bin_err & $FFFF, bin_err & $FFFF, str_eq & $FFFF
         .word str_ne & $FFFF, str_lt & $FFFF, str_le & $FFFF
         .word str_gt & $FFFF, str_ge & $FFFF
+        .word bin_err & $FFFF, bin_err & $FFFF, bin_err & $FFFF
+        .word bin_err & $FFFF, bin_err & $FFFF, bin_err & $FFFF
+        .word bin_err & $FFFF, bin_err & $FFFF, bin_err & $FFFF
+        .word bin_err & $FFFF
+        .assert * - str_ops = (B_OR+1) * 2, "a str operation without a routine"
 
 int_ops: .word int_add & $FFFF, int_sub & $FFFF, int_mul & $FFFF
         .word int_floordiv & $FFFF, int_mod & $FFFF, int_eq & $FFFF
         .word int_ne & $FFFF, int_lt & $FFFF, int_le & $FFFF
         .word int_gt & $FFFF, int_ge & $FFFF
         .word bin_is & $FFFF, bin_isnot & $FFFF, bin_in & $FFFF
-        .word bin_notin & $FFFF
-        .assert * - int_ops = (B_NOTIN+1) * 2, "a binary operation without a routine"
+        .word bin_notin & $FFFF, int_pow & $FFFF, int_lshift & $FFFF
+        .word int_rshift & $FFFF, int_and & $FFFF, int_xor & $FFFF
+        .word int_or & $FFFF
+        .assert * - int_ops = (B_OR+1) * 2, "a binary operation without a routine"
+
+; & ^ | of two bools is a bool (CPython's bool_and and the rest): when
+; t0 and t1 are both True/False, r0 = the result and the caller of
+; ts_binary gets it (the return address under this one is dropped);
+; otherwise back, nothing changed. A = err_op (B_AND..B_OR).
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+bool_bits:
+        tax
+        lda t0+2
+        ora t1+2
+        bne @no
+        lda t0
+        jsr bb_bit
+        bcs @no
+        sta m0
+        lda t1
+        jsr bb_bit
+        bcs @no
+        cpx #B_AND
+        bne @n1
+        and m0
+        bra @r
+@n1:    cpx #B_XOR
+        bne @n2
+        eor m0
+        bra @r
+@n2:    ora m0
+@r:     lsr a                   ; carry = the bit
+        pla                     ; (ts_binary's caller gets it)
+        jmp ret_bool
+@no:    rts
+; A = 1 for C_TRUE, 0 for C_FALSE, carry clear; carry set otherwise.
+bb_bit: cmp #C_TRUE
+        beq @t
+        cmp #C_FALSE
+        bne @n
+        lda #$0000
+        clc
+        rts
+@t:     lda #$0001
+        clc
+        rts
+@n:     sec
+        rts
+
+; Two int cells (2a + 1) combine bit by bit as a and b do.
+; Entry A16 I16; exit A16 I16. A clobbered.
+int_and:
+        lda t0
+        and t1
+        sta r0
+        lda t0+2
+        and t1+2
+        sta r0+2
+        rts
+int_or:
+        lda t0
+        ora t1
+        sta r0
+        lda t0+2
+        ora t1+2
+        sta r0+2
+        rts
+int_xor:
+        lda t0
+        eor t1
+        ora #$0001
+        sta r0
+        lda t0+2
+        eor t1+2
+        sta r0+2
+        rts
+
+; a << n: ValueError for a negative n, OverflowError past 31 bits
+; (0 << n is 0 for any n).
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+int_lshift:
+        jsr int_shiftn          ; X = n (0-31 here), m0 = a
+        lda m0
+        ora m0+2
+        beq @z
+        cpx #31
+        bcs @ovf
+@l:     txa
+        beq @x
+        lda m0+2                ; bits 31 and 30 must agree before each
+        asl a
+        eor m0+2
+        bmi @ovf
+        asl m0
+        rol m0+2
+        dex
+        bra @l
+@x:     jmp int_tag
+@z:     lda #$0001
+        sta r0
+        stz r0+2
+        rts
+@ovf:   jmp int_ovf
+
+; a >> n: ValueError for a negative n; arithmetic (rounds down).
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+int_rshift:
+        jsr int_shiftn
+        cpx #31
+        bcc @l
+        ldx #31                 ; (all the bits gone: 0 or -1)
+@l:     txa
+        beq @x
+        lda m0+2
+        cmp #$8000
+        ror m0+2
+        ror m0
+        dex
+        bra @l
+@x:     jmp int_tag
+
+; m0 = the int t0; X = the int t1, a shift count: ValueError when
+; negative, 31 for anything past 30.
+; Entry A16 I16; exit A16 I16. A clobbered.
+int_shiftn:
+        lda t1+2
+        bmi @neg
+        bne @big
+        lda t1
+        lsr a
+        cmp #31
+        bcc @n
+@big:   lda #31
+@n:     tax
+        jmp int_untag0
+@neg:   ldx #e_negshift & $FFFF
+        jmp ts_raise
+
+; a ** n by squaring, each product through int_mul (OverflowError past
+; 31 bits). A negative n would give a float: a pinned deviation.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+int_pow:
+        lda t1+2
+        bpl @ok
+        ldx #e_negpow & $FFFF
+        jmp ts_raise
+@ok:    pha                     ; 7,s 5,s: n (an int cell, halved each step)
+        lda t1
+        pha
+        lda t0+2                ; 3,s 1,s: the base
+        pha
+        lda t0
+        pha
+        lda #$0003              ; r0: the result, 1
+        sta r0
+        stz r0+2
+@l:     lda 5,s                 ; n = 0 (cell 1): done
+        cmp #$0001
+        bne @bit
+        lda 7,s
+        beq @x
+@bit:   lda 5,s                 ; the low bit of n: bit 1 of its cell
+        and #$0002
+        beq @sq
+        lda r0                  ; result *= base
+        sta t0
+        lda r0+2
+        sta t0+2
+        lda 1,s
+        sta t1
+        lda 3,s
+        sta t1+2
+        jsr int_mul
+@sq:    lda 7,s                 ; n >>= 1 (as a cell: (c >> 1) | 1)
+        cmp #$8000
+        ror a
+        sta 7,s
+        lda 5,s
+        ror a
+        ora #$0001
+        sta 5,s
+        cmp #$0001
+        bne @s2
+        lda 7,s
+        beq @x                  ; no more bits: the base is not needed
+@s2:    lda r0+2                ; base *= base
+        pha
+        lda r0
+        pha
+        lda 5,s
+        sta t0
+        sta t1
+        lda 7,s
+        sta t0+2
+        sta t1+2
+        jsr int_mul
+        lda r0
+        sta 5,s
+        lda r0+2
+        sta 7,s
+        pla
+        sta r0
+        pla
+        sta r0+2
+        bra @l
+@x:     pla
+        pla
+        pla
+        pla
+        rts
+
+; r0 = ~t0: an int's (a bool's) -x - 1; TypeError for anything else.
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+ts_invert:
+        lda t0
+        sta err_a
+        lda t0+2
+        sta err_a+2
+        jsr ts_bool2int
+        lda t0
+        lsr a
+        bcc @err
+        lda t0                  ; ~(2a + 1) = 2(-a - 1) + 1 - ... : flip
+        eor #$FFFE              ; every bit but the tag
+        sta r0
+        lda t0+2
+        eor #$FFFF
+        sta r0+2
+        rts
+@err:   ldx #e_invert & $FFFF
+        jmp ts_raise
 
 ; True/False in t0 and t1 become the ints 1/0 (bool is an int subclass).
 ; Entry A16 I16; exit A16 I16. A clobbered.

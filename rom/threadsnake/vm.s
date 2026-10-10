@@ -233,6 +233,7 @@ vm_ops: .word op_load_const & $FFFF, op_load_global & $FFFF
         .word op_load_method & $FFFF, op_call_kw & $FFFF
         .word op_call_method & $FFFF, op_call_method_kw & $FFFF
         .word op_store_attr & $FFFF, op_delete_attr & $FFFF
+        .word op_invert & $FFFF
         .assert * - vm_ops = OP_COUNT * 2, "an opcode without a handler"
 
 ; Advance vm_ip by 1, 2 or 3 and dispatch.
@@ -512,6 +513,11 @@ op_neg:
 op_pos:
         jsr vm_pop_t0
         jsr ts_pos
+        jmp vm_push_r0_1
+
+op_invert:
+        jsr vm_pop_t0
+        jsr ts_invert
         jmp vm_push_r0_1
 
 op_not:

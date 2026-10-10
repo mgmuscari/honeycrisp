@@ -22,9 +22,14 @@ BP_OR      = 1
 BP_AND     = 2
 BP_NOT     = 3              ; `not x`: x binds at BP_CMP and tighter
 BP_CMP     = 4
-BP_ADD     = 5
-BP_MUL     = 6
-BP_UNARY   = 7
+BP_BOR     = 5              ; |
+BP_BXOR    = 6              ; ^
+BP_BAND    = 7              ; &
+BP_SHIFT   = 8              ; << >>
+BP_ADD     = 9
+BP_MUL     = 10
+BP_UNARY   = 11             ; - + ~
+BP_POW     = 12             ; ** (right to left; its right side may be unary)
 
 ; Compile the zero-terminated source at p1: A = CU_MODULE for a program,
 ; CU_SINGLE for REPL input. Returns p0 = the code object.
@@ -450,18 +455,13 @@ cp_exprstmt:
 ; operation, in place (a list's += extends it).
 ; Entry A16 I16; exit A16 I16.
 cp_aug_value:
-        lda tk
-        sec
-        sbc #T_PLUSEQ
-        cmp #T_PERCENTEQ-T_PLUSEQ+1
-        bcc @op
+        jsr cp_is_aug
+        bcs @op
         jmp cp_syntax
 @op:    pha
         jsr lx_next
         jsr cp_exprlist
         pla
-        clc
-        adc #B_INPLACE
         jmp cp_emit_binary
 
 ; Go back to cp_marks + A (lx_seek).
@@ -496,10 +496,8 @@ cp_scan_assign:
         lda tk
         cmp #T_ASSIGN
         beq @eq
-        cmp #T_PLUSEQ
+        jsr cp_is_aug
         bcc @next
-        cmp #T_PERCENTEQ+1
-        bcs @next
         lda f:cp_nmark          ; augmented, unless after an '='
         bne @next
         lda #2
@@ -1191,7 +1189,18 @@ cp_expr:
         beq @infix
         cmp #T_PERCENT
         beq @infix
-        ldx #BP_CMP
+        cmp #T_DSTAR            ; ** | ^ & << >>: by bp_tab
+        bcc @cmpq
+        cmp #T_PIPE+1
+        bcs @cmpq
+        sec
+        sbc #T_DSTAR
+        tax
+        lda bp_tab,x
+        and #$00FF
+        tax
+        bra @infix
+@cmpq:  ldx #BP_CMP
         jsr cp_is_cmp
         bcs @infix
 @done:  pla
@@ -1203,12 +1212,14 @@ cp_expr:
         beq @cmp
         cmp #BP_AND+1
         bcc @logic
-        ; + - * // %
-        inc a
-        pha                     ; the right side binds tighter
-        lda tk
-        sec
-        sbc #T_PLUS
+        ; + - * // % ** << >> & ^ |
+        cmp #BP_POW
+        bne @left
+        lda #BP_UNARY           ; ** groups right to left: its right side
+        bra @rhs                ; takes a unary and another **
+@left:  inc a                   ; the right side binds tighter
+@rhs:   pha
+        jsr cp_binop            ; the operation
         pha
         jsr lx_next
         lda 3,s
@@ -1216,7 +1227,7 @@ cp_expr:
         pla
         jsr cp_emit_binary
         pla
-        bra @loop
+        brl @loop
 @logic: lda #OP_JUMP_IF_FALSE_OR_POP
         cpx #BP_AND
         beq @and
@@ -1238,6 +1249,46 @@ cp_expr:
         brl @loop
 @cmp:   jsr cp_compare
         brl @loop
+
+; Binding powers of ** << >> & ^ | (T_DSTAR..T_PIPE).
+bp_tab: .byte BP_POW, BP_SHIFT, BP_SHIFT, BP_BAND, BP_BXOR, BP_BOR
+
+; A = the operation (B_*) of the binary operator token tk.
+; Entry A16 I16; exit A16 I16.
+cp_binop:
+        lda tk
+        cmp #T_DSTAR
+        bcs @new
+        sec                     ; + - * // %: in B_* order
+        sbc #T_PLUS
+        rts
+@new:   sec
+        sbc #T_BOP0
+        rts
+
+; Carry set when tk is an augmented assignment operator (+= ... |=), A =
+; its operation (+ B_INPLACE).
+; Entry A16 I16; exit A16 I16.
+cp_is_aug:
+        lda tk
+        cmp #T_PLUSEQ
+        bcc @no
+        cmp #T_PERCENTEQ+1
+        bcs @new
+        sbc #T_PLUSEQ-1         ; (carry clear: - T_PLUSEQ)
+        ora #B_INPLACE
+        sec
+        rts
+@new:   cmp #T_DSTAREQ
+        bcc @no
+        cmp #T_PIPEEQ+1
+        bcs @no
+        sbc #T_DSTAREQ-B_POW-1  ; (carry clear)
+        ora #B_INPLACE
+        sec
+        rts
+@no:    clc
+        rts
 
 ; x if c else y, at tk = x: as CPython, the condition first, then one
 ; side. x comes first in the source, so it is read again (lx_mark /
@@ -1342,10 +1393,8 @@ cp_find_if:
         beq @no
         cmp #T_KW+KW_ELSE
         beq @no
-        cmp #T_PLUSEQ
-        bcc @next
-        cmp #T_PERCENTEQ+1
-        bcc @no
+        jsr cp_is_aug
+        bcs @no
 @next:  jsr lx_next
         bra @l
 @yes:   pla
@@ -1549,17 +1598,19 @@ cp_prefix:
 @list:  lda #T_RBRACK           ; [a, b]
         ldx #OP_BUILD_LIST
         jsr cp_items
-        bra cp_postfix
+        brl cp_postfix
 @k3c:   cmp #T_LBRACE
         bne @k4
         jsr cp_brace            ; {a: b}, {a, b}
-        bra cp_postfix
+        brl cp_postfix
 @k4:     cmp #T_MINUS
         bne @k5
         jsr lx_next
-        lda tk                  ; -literal is a constant
-        cmp #T_INT
+        lda tk                  ; -literal is a constant (not -2 ** x:
+        cmp #T_INT              ; that is -(2 ** x))
         bne @neg
+        jsr cp_pow_next
+        bcs @neg
         jsr cp_negate_val
         jsr cp_int_const
         jsr lx_next
@@ -1575,7 +1626,14 @@ cp_prefix:
         jsr cp_expr
         lda #OP_POS
         jmp cp_emit
-@k6:     cmp #T_KW+KW_NOT
+@k6:     cmp #T_TILDE
+        bne @k7
+        jsr lx_next
+        lda #BP_UNARY
+        jsr cp_expr
+        lda #OP_INVERT
+        jmp cp_emit
+@k7:     cmp #T_KW+KW_NOT
         beq @not
         jmp cp_syntax
 @not:   jsr lx_next
@@ -1583,6 +1641,28 @@ cp_prefix:
         jsr cp_expr
         lda #OP_NOT
         jmp cp_emit
+
+; Carry set when the token after tk is ** (tk and the lexer stay).
+; Entry A16 I16; exit A16 I16. A, X, Y, p1, p2 clobbered.
+cp_pow_next:
+        jsr lx_mark
+        phy
+        phx
+        pha
+        jsr lx_next
+        lda tk
+        cmp #T_DSTAR
+        beq @yes
+        clc
+        bra @back
+@yes:   sec
+@back:  pla                     ; (keeping the carry)
+        plx
+        ply
+        php
+        jsr lx_seek
+        plp
+        rts
 
 ; Calls and subscripts after an atom: f(a, b)(c)[i] ...
 ; Entry A16 I16; exit A16 I16.

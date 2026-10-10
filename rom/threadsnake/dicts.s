@@ -790,3 +790,56 @@ dm_popitem:
 s_vopen: .byte "([",0
 s_vclose: .byte "])",0
 e_popitem: .byte "KeyError: 'popitem(): dictionary is empty'",0
+
+; ---- dict | dict ------------------------------------------------------------
+
+; t0 | t1 for a dict t0 (dict_or, 3.9+): a copy of t0, updated from the
+; dict t1; augmented (dict_ior), t0 updated in place from t1, any
+; mapping or iterable of pairs, as dict.update. hd_merge reads its
+; sources as arguments: they are put in bo_args for it meanwhile.
+; Never returns to ts_binary: its caller gets r0.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+dict_or:
+        lda f:bin_inpl
+        bne @go
+        jsr ts_type1            ; not in place: a dict only
+        cmp #TY_DICT
+        beq @go
+        jmp bin_err
+@go:    lda bi_args+2           ; (the call's arguments, if any, kept)
+        pha
+        lda bi_args
+        pha
+        lda t0
+        sta f:bo_args
+        lda t0+2
+        sta f:bo_args+2
+        lda t1
+        sta f:bo_args+4
+        lda t1+2
+        sta f:bo_args+6
+        lda #bo_args & $FFFF
+        sta bi_args
+        lda #^bo_args
+        sta bi_args+2
+        lda f:bin_inpl
+        bne @inpl
+        lda #TY_DICT            ; a new dict: t0's items, then t1's
+        jsr ht_new
+        jsr hb_begin
+        lda #$0000
+        sta f:hd_src
+        jsr hd_merge
+        bra @t1
+@inpl:  jsr mt_t0_r0            ; t0 itself, the builder
+        jsr hb_begin
+@t1:    lda #$0004
+        sta f:hd_src
+        jsr hd_merge
+        jsr hb_end
+        jsr gc_drop
+        pla
+        sta bi_args
+        pla
+        sta bi_args+2
+        rts

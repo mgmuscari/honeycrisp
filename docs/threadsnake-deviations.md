@@ -12,7 +12,12 @@ that this file names it.
 Ints are tagged 32-bit cells holding -2^30 .. 2^30-1. A result outside
 that raises `OverflowError: integer out of range (31 bits)`, and so does a
 literal past 1073741823 (or -1073741824 after a minus). CPython's ints are
-unbounded. Big integers are Tier 2.
+unbounded. Big integers are Tier 2. Shifts and powers past 31 bits
+(`1 << 31`, `2 ** 31`) are the same OverflowError.
+
+There are no floats yet (Tier 2): `2 ** -1`, a float in CPython, stops
+with `ValueError: a negative exponent needs floats, which Threadsnake
+does not have yet`.
 
 An int is a value in its cell, not an object, so `id(n)` of an int is n
 itself (CPython gives an address). It can equal the id of some other
@@ -22,8 +27,9 @@ live.
 For the same reason `is` on ints compares their values: `x = 1000; y =
 x + 1 - 1; x is y` is True, where CPython's are two objects.
 
-Pinned by `tests/threadsnake/overflow.py`, `tests/threadsnake/id_ints.py`
-and `tests/threadsnake/is_ints.py`.
+Pinned by `tests/threadsnake/overflow.py`, `tests/threadsnake/id_ints.py`,
+`tests/threadsnake/is_ints.py`, `tests/threadsnake/shift_overflow.py`,
+`tests/threadsnake/pow_overflow.py` and `tests/threadsnake/neg_power.py`.
 
 ## Memory is the IIgs's
 

@@ -1254,3 +1254,315 @@ st_selfin:
         jmp st_has
 
 e_setpop: .byte "KeyError: 'pop from an empty set'",0
+
+; ---- the set operators -------------------------------------------------------
+
+; From ts_binary (err_op, bin_inpl set): when the operation is one the
+; set types answer (- & ^ | and < <= > >=) and t0 or t1 is set-like (a
+; set, a frozenset, or a dict's keys or items view), go to set_binary;
+; dict | dict to dict_or. Otherwise back, nothing changed.
+; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
+sb_try: lda err_op
+        cmp #B_SUB
+        beq @set
+        cmp #B_AND
+        bcs @set
+        cmp #B_LT
+        bcc @no
+        cmp #B_GE+1
+        bcs @no
+@set:   jsr sb_like0
+        bcs @go
+        jsr sb_like1
+        bcs @go
+        lda err_op
+        cmp #B_OR
+        bne @no
+        jsr ts_type
+        cmp #TY_DICT
+        bne @no
+        pla                     ; (ts_binary's caller gets the result)
+        jmp dict_or
+@go:    pla
+        jmp set_binary
+@no:    rts
+
+; Carry set when t0 (sb_like0) / t1 (sb_like1) is set-like.
+; Entry A16 I16; exit A16 I16. A, Y, p2 clobbered.
+sb_like1:
+        jsr ts_swap01
+        jsr sb_like0
+        php
+        jsr ts_swap01
+        plp
+        rts
+sb_like0:
+        jsr st_any
+        bcs @x
+        cmp #TY_VIEW
+        bne @no
+        ldy #4                  ; keys or items, not values
+        lda [t0],y
+        lsr a
+        cmp #VK_VALUES
+        beq @no
+        sec
+@x:     rts
+@no:    clc
+        rts
+
+; t0 <op> t1 for set-likes, as CPython's set and dict-view operators:
+; & | ^ - make a new set of t0's type (a view's: set); augmented, a set
+; changes in place (set_iand, _ior, _isub, _ixor); < <= > >= are proper
+; and plain subset / superset. Both must be set-like: else
+; "unsupported operand type(s)" or, comparing, "'<' not supported".
+; Views are made sets first (held). Never returns to ts_binary: its
+; caller gets r0.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+set_binary:
+        lda f:gc_tmpn
+        pha                     ; 1,s: the holds at entry
+        jsr sb_like0
+        bcs @l0
+        brl @bad
+@l0:    jsr sb_like1
+        bcs @l1
+        brl @bad
+@l1:    lda #$0000              ; 3,s (after it): t0 was a set (in place?)
+        pha
+        jsr ts_type
+        cmp #TY_SET
+        bne @nset
+        lda #$0001
+        sta 1,s
+@nset:  jsr ts_type             ; views: sets of their items
+        cmp #TY_VIEW
+        bne @v1
+        jsr sb_view_set
+        jsr st_newest
+        lda r0
+        sta t0
+        lda r0+2
+        sta t0+2
+@v1:    jsr ts_swap01
+        jsr ts_type
+        cmp #TY_VIEW
+        bne @v2
+        jsr sb_view_set
+        jsr st_newest
+        lda r0
+        sta t0
+        lda r0+2
+        sta t0+2
+@v2:    jsr ts_swap01
+        lda err_op
+        cmp #B_LT
+        bcc @op
+        cmp #B_GE+1
+        bcs @op
+        jmp sb_compare
+@op:    lda f:bin_inpl          ; in place: a set, augmented
+        and 1,s
+        bne @inpl
+        lda err_op
+        cmp #B_AND
+        bne @n1
+        jsr st_intersect
+        bra @done
+@n1:    cmp #B_SUB
+        bne @n2
+        jsr st_difference
+        bra @done
+@n2:    cmp #B_XOR
+        bne @n3
+        jsr st_symdiff
+        bra @done
+@n3:    jsr sb_union
+@done:  pla
+        pla                     ; the holds go (r0 is not allocated over)
+        sta f:gc_tmpn
+        rts
+@inpl:  lda err_op
+        cmp #B_SUB
+        bne @i1
+        jsr st_diff_update      ; (itself: cleared)
+        bra @self
+@i1:    cmp #B_AND
+        bne @i2
+        jsr sb_iand
+        bra @self
+@i2:    cmp #B_XOR
+        bne @i3
+        jsr sb_ixor
+        bra @self
+@i3:    jsr sb_ior
+@self:  lda err_a                 ; r0 = the set itself
+        sta r0
+        lda err_a+2
+        sta r0+2
+        bra @done
+@bad:   pla
+        lda err_op
+        cmp #B_LT
+        bcc @nop
+        cmp #B_GE+1
+        bcs @nop
+        ldx #e_compare & $FFFF
+        jmp ts_raise
+@nop:   jmp bin_err
+
+; < <= > >= of two sets (t0, t1): A = err_op. r0 = True or False; the
+; holds go as set_binary's do (1,s and 3,s of its caller's frame).
+sb_compare:
+        cmp #B_GT
+        bcc @le                 ; < <=: t0 within t1
+        jsr ts_swap01           ; > >=: t1 within t0
+@le:    lda err_op
+        and #$0001              ; B_LT 7, B_GT 9: proper (odd)
+        beq @sub
+        jsr st_len0             ; proper: t0 smaller
+        sta m0
+        jsr st_len1
+        cmp m0
+        bcc @no
+        beq @no
+@sub:   jsr st_subset
+        bcs @yes
+@no:    clc
+        bra @r
+@yes:   sec
+@r:     jsr ret_bool
+        pla
+        pla
+        sta f:gc_tmpn
+        rts
+
+; r0 = a new set of the items of the view t0, held.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+sb_view_set:
+        lda t1+2
+        pha
+        lda t1
+        pha
+        lda t0+2
+        pha
+        lda t0
+        pha
+        lda #TY_SET
+        jsr ht_new
+        jsr hb_begin
+        pla
+        sta t0
+        pla
+        sta t0+2
+        jsr held_t3
+        jsr hs_update
+        jsr hb_end
+        pla
+        sta t1
+        pla
+        sta t1+2
+        rts
+
+; r0 = t0 | t1 (set_or): a copy of t0, then t1's items (not itself).
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+sb_union:
+        lda t1+2
+        pha
+        lda t1
+        pha
+        jsr st_copy
+        jsr p0_r0_hold
+        pla
+        sta t0
+        pla
+        sta t0+2
+        jsr hb_resume           ; (the copy: a builder's again)
+        jsr held_t3
+        jsr hs_update
+        jsr hb_end
+        jmp gc_drop
+
+; t0 |= t1, in place (set_ior; t1 itself: nothing to do).
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+sb_ior: jsr is_same
+        bcs @x
+        lda t1+2
+        pha
+        lda t1
+        pha
+        jsr mt_t0_r0
+        jsr hb_begin
+        pla
+        sta t0
+        pla
+        sta t0+2
+        jsr held_t3
+        jsr hs_update
+        jsr hb_end
+        jmp gc_drop
+@x:     rts
+
+; t0 &= t1, in place (set_iand): the intersection, then its body and
+; t0's swapped, as sm_intersection_update.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+sb_iand:
+        lda t0+2
+        pha
+        lda t0
+        pha
+        jsr st_intersect
+        pla
+        sta t0
+        pla
+        sta t0+2
+        ldy #4
+@s:     lda [r0],y
+        tax
+        lda [t0],y
+        sta [r0],y
+        txa
+        sta [t0],y
+        iny
+        iny
+        cpy #16
+        bne @s
+        rts
+
+; t0 ^= t1, in place (set_ixor: itself cleared; else t1's items toggled
+; in, slot by slot).
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+sb_ixor:
+        jsr is_same
+        bcc @go
+        jmp st_diff_update
+@go:    lda t1+2                ; 5,s 3,s: the source
+        pha
+        lda t1
+        pha
+        jsr mt_t0_r0            ; the target, the builder
+        jsr hb_begin
+        lda #$0000
+        pha                     ; 1,s: the next slot
+@w:     lda 3,s
+        sta t3
+        lda 5,s
+        sta t3+2
+        lda 1,s
+        jsr st_live
+        bcs @end
+        pha
+        lda 3,s
+        inc a
+        sta 3,s
+        pla
+        cmp #$FFFF
+        beq @w
+        jsr st_entry
+        jsr st_toggle
+        bra @w
+@end:   pla
+        pla
+        pla
+        jsr hb_end
+        jmp gc_drop

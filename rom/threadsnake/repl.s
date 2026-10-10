@@ -345,7 +345,15 @@ op_names: .word op_add & $FFFF, op_sub & $FFFF, op_mul & $FFFF
         .word op_fdiv & $FFFF, op_mod & $FFFF, op_eq & $FFFF, op_ne & $FFFF
         .word op_lt & $FFFF, op_le & $FFFF, op_gt & $FFFF, op_ge & $FFFF
         .word op_is & $FFFF, op_isnot & $FFFF, op_in & $FFFF, op_notin & $FFFF
-        .assert * - op_names = (B_NOTIN+1) * 2, "an operation without a name"
+        .word op_pow & $FFFF, op_lshift & $FFFF, op_rshift & $FFFF
+        .word op_and & $FFFF, op_xor & $FFFF, op_or & $FFFF
+        .assert * - op_names = (B_OR+1) * 2, "an operation without a name"
+op_pow: .byte "**",0
+op_lshift: .byte "<<",0
+op_rshift: .byte ">>",0
+op_and: .byte "&",0
+op_xor: .byte "^",0
+op_or:  .byte "|",0
 op_is:  .byte "is",0
 op_isnot: .byte "is not",0
 op_in:  .byte "in",0
@@ -396,6 +404,9 @@ e_unbound: .byte "UnboundLocalError: cannot access local variable '",1,"' where 
 e_notcallable: .byte "TypeError: '",2,"' object is not callable",0
 e_binop: .byte "TypeError: unsupported operand type(s) for ",4,": '",2,"' and '",3,"'",0
 e_compare: .byte "TypeError: '",4,"' not supported between instances of '",2,"' and '",3,"'",0
+e_invert: .byte "TypeError: bad operand type for unary ~: '",2,"'",0
+e_negshift: .byte "ValueError: negative shift count",0
+e_negpow: .byte "ValueError: a negative exponent needs floats, which Threadsnake does not have yet",0
 e_neg:  .byte "TypeError: bad operand type for unary -: '",2,"'",0
 e_pos:  .byte "TypeError: bad operand type for unary +: '",2,"'",0
 e_zdiv: .byte "ZeroDivisionError: integer division or modulo by zero",0
