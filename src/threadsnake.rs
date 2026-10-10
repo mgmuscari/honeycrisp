@@ -82,6 +82,12 @@ impl Repl {
         Ok(())
     }
 
+    /// Forget the serial output so far: the next `exec` returns only what
+    /// comes after this (keys typed with `press` leave theirs behind).
+    pub fn sync(&mut self) {
+        self.seen = self.m.sys.scc.b.tx.len();
+    }
+
     /// Put one key in the type-ahead queue (as the Pythia agent does).
     pub fn press(&mut self, key: u8) {
         queue_keys(&mut self.m, &[key]);

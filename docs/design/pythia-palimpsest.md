@@ -106,18 +106,21 @@ As built (T2, after U3):
 - **Audit.** When the card posts an EXEC or EVAL it logs `Code { seq,
   kind, len, hash }` (FNV-1a of the source) beside `Proposed`; AUDIT_READ
   shows it as kind 10. The verdict follows as for every proposal.
-- **KILL that can't be masked** (mailbox #5 R1, #9). Code can mask the
-  keyboard (`while True: poke(0xC010, 0)`), so Ctrl-C alone can't promise
-  a stop. If KILL comes while an EXEC, EVAL or STATE has no verdict yet,
-  the card waits half a second (`KILL_RESET_TICKS`) for the driver to write
-  `KILL_ACK` ($5A) to the KILL register, which it does once it has stopped
-  the code and is back at `>>>`. Otherwise the card pulls /RES
+- **KILL in full control always resets** (mailbox #5 R1, #9, #39). Code
+  can mask the keyboard (`while True: poke(0xC010, 0)`), and in full
+  control it can write anything the driver can (a forged ack, its own
+  RESULT), so no software signal from the machine can be trusted. The
+  card sets a sticky `code_posted` the first time it posts an EXEC, EVAL
+  or STATE; only an external /RST clears it, and the mediated profiles
+  never set it. A KILL with `code_posted` set pulls /RES after a short
+  grace (`KILL_RESET_TICKS`, a quarter second, for the driver's
+  cooperative stop to print KeyboardInterrupt), whatever is pending
   (`SlotCard::reset_line`; the emulator samples it once a frame, marked
-  NOT-FROM-SCHEMATIC) and logs `KillReset`. A reset the card caused
-  leaves `KILLED` latched; only an external /RST (Ctrl-Reset, power)
-  clears it. Code written against the card could forge the ack; code that
-  only masks the keyboard can't. A KILL with no code outstanding acts as
-  before (no reset).
+  NOT-FROM-SCHEMATIC), and logs `KillReset`. A reset the card caused
+  leaves `KILLED` (and `code_posted`) latched; only an external /RST
+  (Ctrl-Reset, power) clears them.
+- **The cost:** a KILL cold-starts Threadsnake: the session's globals
+  are lost. Ctrl-C stays the cooperative stop that keeps them.
 
 ### P3. The driver, in Threadsnake: a `pythia` module
 
