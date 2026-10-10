@@ -1934,3 +1934,50 @@ fn p4_live_a_model_defines_fib_and_prints_fib_15() {
     assert!(screen.iter().any(|l| l.contains("610")) || matches!(&e, Some(SessionEnd::Done(a)) if a.contains("610")),
         "fib(15) = 610 never showed:\n{}", screen.join("\n"));
 }
+
+/// Mailbox #74: two Palimpsest sessions back to back, as the desktop runs
+/// them. The first ends (done), serve() returns to >>>, and a follow-up's
+/// attach starts the driver again: it answers (AttachWatch Serving) and the
+/// second session ends too.
+#[test]
+fn p4_a_follow_up_session_attaches_again_after_the_first_ends() {
+    let _serial = serial();
+    use honeycrisp::pythia_host::{start_palimpsest, Attach, AttachWatch};
+    use honeycrisp::slot::pythia::http::{Http, SessionEnd};
+    let reply = |d: &str, input: &[&str]| serde_json::json!({"thought": "t", "do": d, "input": input}).to_string();
+    let (url, _got) = scripted_server(vec![
+        reply("exec", &["x = 1"]),
+        reply("done", &["x is set."]),
+        reply("eval", &["x"]),
+        reply("done", &["x is still 1."]),
+    ]);
+    let http = Http::new(&url, "m").with_palimpsest();
+    let end = http.session_end();
+    let mut m = Machine::new(honeycrisp::rom::image().unwrap(), 18);
+    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http))));
+    m.reset();
+    let session = |m: &mut Machine, watch: &mut AttachWatch| -> (bool, Option<SessionEnd>) {
+        let (t, mut serving) = (std::time::Instant::now(), false);
+        loop {
+            assert!(t.elapsed().as_secs() < 60, "no end:\n{}", honeycrisp::threadsnake::screen(m).join("\n"));
+            m.run_frame();
+            match watch.tick(m, 4) {
+                Attach::Abandoned => panic!("the attach was given up"),
+                Attach::Serving => serving = true,
+                Attach::Waiting => {}
+            }
+            if let Some(e) = end.lock().unwrap().take() { return (serving, Some(e)); }
+        }
+    };
+    let mut first = start_palimpsest(&mut m, 4, "set x to 1");
+    assert_eq!(session(&mut m, &mut first), (true, Some(SessionEnd::Done("x is set.".into()))));
+    // serve() returns: >>> comes back before the follow-up.
+    // (The answer is printed, then the prompt: the last line in use holds >>>.)
+    let at_prompt = |m: &Machine| honeycrisp::threadsnake::screen(m).iter().rev()
+        .find(|l| !l.trim().is_empty()).is_some_and(|l| l.contains(">>>") && l.contains("x is set."));
+    let mut back = false;
+    for _ in 0..300 { m.run_frame(); if at_prompt(&m) { back = true; break; } }
+    assert!(back, ">>> between the sessions:\n{}", honeycrisp::threadsnake::screen(&m).join("\n"));
+    let mut second = start_palimpsest(&mut m, 4, "is x still set?");
+    assert_eq!(session(&mut m, &mut second), (true, Some(SessionEnd::Done("x is still 1.".into()))), "the follow-up's attach was taken and served");
+}
