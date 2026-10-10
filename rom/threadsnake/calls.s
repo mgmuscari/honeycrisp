@@ -155,7 +155,7 @@ vm_bind:
 @unk:   lda f:vb_fl             ; no: **kwargs takes it, as a str
         and #CF_VARKW
         bne @tokw
-        jmp vb_unexpected
+        jmp vb_posonly          ; (or the error)
 @tokw:  lda err_n
         jsr nm_str
         jsr vb_hold_r0
@@ -421,13 +421,22 @@ vb_defaults:
         lda [t1],y
 @x:     rts
 
-; Carry set when parameter err_n is a positional or keyword-only one: A
-; = its slot.
+; Carry set when parameter err_n is a positional or keyword-only one
+; that a keyword can name (not positional-only): A = its slot.
 ; Entry A16 I16; exit A16 I16. A, X, Y, p1, p2 clobbered.
 vb_findp:
         jsr vb_func
         jsr vb_names            ; Y: the first local's name
-        ldx #$0000
+        phy
+        ldy #CO_POSONLY
+        lda [p1],y
+        and #$00FF
+        tax
+        asl a
+        clc
+        adc 1,s
+        tay
+        pla
 @l:     txa
         cmp f:vb_tot
         bcs @no
@@ -488,6 +497,91 @@ vb_qname:
         jmp ts_err_end
 s_multi: .byte "got multiple values for argument ",0
 s_unexp: .byte "got an unexpected keyword argument ",0
+
+; A keyword names no parameter it may: "f() got some positional-only
+; arguments passed as keyword arguments: 'a, b'" when any keyword names a
+; positional-only one (all such, in order), else "got an unexpected
+; keyword argument". Never returns.
+vb_posonly:
+        lda #$0000              ; vb_k: such keywords seen
+        sta f:vb_k
+        sta f:vb_i
+@k:     lda f:vb_i
+        cmp f:bi_kwc
+        bcs @end
+        jsr vb_kwname
+        jsr vb_isposonly
+        bcc @n
+        lda f:vb_k
+        bne @more
+        jsr vb_head             ; the first: the message's start
+        ldx #s_posonly & $FFFF
+        jsr ts_puts
+        lda #$27
+        jsr ts_putc
+        bra @name
+@more:  ldx #s_comma & $FFFF     ; (containers.s's ", ")
+        jsr ts_puts
+@name:  jsr vb_kwname
+        jsr ts_putname
+        lda f:vb_k
+        inc a
+        sta f:vb_k
+@n:     lda f:vb_i
+        inc a
+        sta f:vb_i
+        bra @k
+@end:   lda f:vb_k
+        bne @close
+        jmp vb_unexpected       ; (err_n: the keyword that matched nothing)
+@close: lda #$27
+        jsr ts_putc
+        jmp ts_err_end
+s_posonly: .byte "got some positional-only arguments passed as keyword arguments: ",0
+
+; A = the name of keyword vb_i.
+; Entry A16 I16; exit A16 I16. Y, p2 clobbered.
+vb_kwname:
+        lda f:vb_i
+        asl a
+        asl a
+        adc #8
+        tay
+        lda f:bi_kwt
+        sta p2
+        lda f:bi_kwt+2
+        sta p2+2
+        lda [p2],y
+        lsr a
+        lsr a
+        rts
+
+; Carry set when name A is a positional-only parameter.
+; Entry A16 I16; exit A16 I16. A, X, Y, p1, p2 clobbered.
+vb_isposonly:
+        pha
+        jsr vb_func
+        jsr vb_names
+        ldy #CO_POSONLY
+        lda [p1],y
+        and #$00FF
+        tax
+        jsr vb_names
+@l:     txa
+        beq @no
+        dex
+        lda [p1],y
+        cmp 1,s
+        beq @yes
+        iny
+        iny
+        bra @l
+@yes:   pla
+        sec
+        rts
+@no:    pla
+        clc
+        rts
 
 ; f() takes 2 positional arguments but 3 were given, as CPython's
 ; too_many_positional: "from 1 to 2" with defaults, and the keyword-only

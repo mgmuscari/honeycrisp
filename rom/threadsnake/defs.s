@@ -173,7 +173,9 @@ cp_lvl     = vb_cx + 4              ; compiler.s: units saved (cp_units)
 cp_nf      = cp_lvl + 2             ; cp_finish: free names (cp_fnames)
 cp_nc      = cp_nf + 2              ; and cells (cp_fcells) so far, in bytes
 cp_cmk     = cp_nc + 2              ; comprehensions.s: its MAKE_CELLS' operand
-TS_STATE_END = cp_cmk + 2
+cp_posonly = cp_cmk + 2             ; cp_finish: the unit's positional-only
+                                    ; parameters (cp_def keeps it meanwhile)
+TS_STATE_END = cp_posonly + 2
         .assert mt_grid + MR_ROWS*MT_NAMES <= cp_kwtop, "the method grid runs into cp_kwn"
         .assert TS_STATE_END <= nm_text, "Tier 1's state runs into the name text"
         .assert nm_next + NM_MAX*2 <= lx_tok0, "the name chains run into Tier 1's state"
@@ -355,6 +357,7 @@ CO_NFREE   = 19             ; free variables: per one, its name and the
                             ; cells follow the locals in a frame
 CO_NQUAL   = 20             ; the enclosing functions' names (2 bytes
                             ; each): its __qualname__
+CO_POSONLY = 21             ; positional-only parameters (the first ones)
 CO_BCLEN   = 22             ; the bytecode's length
 CO_CONSTS  = 24             ; then: the constants (4 bytes each), the
                             ; local names (2), the qualname's (2), the free
@@ -427,6 +430,7 @@ T_AMPEQ    = 44
 T_CARETEQ  = 45
 T_PIPEEQ   = 46
 T_TILDE    = 47
+T_SLASH    = 48             ; a lone '/': positional-only parameters before it
 T_BOP0     = T_DSTAR - B_POW
 T_KW       = 64             ; keyword k (name index k) is T_KW + k
 ; keywords: the first names interned (objects.s kw_names)

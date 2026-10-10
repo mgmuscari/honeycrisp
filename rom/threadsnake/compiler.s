@@ -1154,10 +1154,14 @@ cp_def:
         sta cu_name
         lda 3,s
         jsr cp_param_locals
+        lda f:cp_posonly
+        pha                     ; (nested units have their own)
         lda #T_RPAR
         jsr cp_expect
         jsr cp_suite
         jsr cp_return_none
+        pla
+        sta f:cp_posonly
         pla
         plx
         jsr cp_make_function
@@ -1177,6 +1181,8 @@ cp_lambda:
         sta cu_name
         lda 3,s
         jsr cp_param_locals
+        lda f:cp_posonly
+        pha                     ; (nested units have their own)
         lda #T_COLON
         jsr cp_expect
         lda #0
@@ -1185,6 +1191,8 @@ cp_lambda:
         jsr cp_emit
         lda #-1
         jsr cp_stack
+        pla
+        sta f:cp_posonly
         pla
         plx
         jmp cp_make_function
@@ -1239,6 +1247,7 @@ PS_DEFAULT = $02            ; a positional default seen
 PS_VARKW   = $04            ; after **kwargs
 PS_BARE    = $08            ; a bare * still waiting for a keyword-only one
 PS_DTUPLE  = $10            ; the positional defaults are a tuple now
+PS_SLASH   = $20            ; after '/'
 cp_params:
         pha                     ; 9,s: the closing token
         lda f:cp_pntop
@@ -1278,7 +1287,22 @@ cp_params:
         jsr lx_next
         brl @sep
 @syn:   jmp cp_syntax
-@nstar: cmp #T_DSTAR
+@nstar: cmp #T_SLASH             ; '/': the ones before are positional-only
+        bne @nsl
+        lda 5,s
+        bit #PS_KWONLY|PS_SLASH
+        bne @syn2
+        ora #PS_SLASH
+        sta 5,s
+        lda f:cp_pntop          ; (at least one before it)
+        cmp 7,s
+        beq @syn2
+        lda #$FFFF
+        jsr cp_pname
+        jsr lx_next
+        brl @sep
+@syn2:  jmp cp_syntax
+@nsl:   cmp #T_DSTAR
         bne @nds
         jsr lx_next             ; **kwargs: the last
         lda tk
@@ -1328,8 +1352,8 @@ cp_params:
         bit #PS_KWONLY
         bne @null
         bit #PS_DEFAULT         ; parameter without a default follows
-        bne @syn                ; parameter with a default
-        bra @sep
+        beq @sep                ; parameter with a default
+        jmp cp_syntax
 @null:  stz t0                  ; keyword-only, no default: a 0 cell
         stz t0+2
         jsr cp_load_const
@@ -1437,6 +1461,8 @@ cp_pname:
 ; Entry A16 I16; exit A16 I16.
 cp_param_locals:
         pha                     ; 5,s: the next entry
+        lda #$0000
+        sta f:cp_posonly
         lda #$FFFF
         pha                     ; 3,s: *args' name ($FFFF: none)
         pha                     ; 1,s: **kwargs'
@@ -1448,7 +1474,13 @@ cp_param_locals:
         inc a
         sta 5,s
         lda f:cp_pnames,x
-        cmp #$C000
+        cmp #$FFFF              ; '/': the positional ones so far
+        bne @nsl
+        lda cu_nargs
+        and #$00FF
+        sta f:cp_posonly
+        bra @l
+@nsl:   cmp #$C000
         bcc @nkw
         and #$3FFF
         sta 1,s
@@ -4022,12 +4054,16 @@ cp_unit_pop:
 ; bytecode). Returns p0 = the code object.
 ; Entry A16 I16; exit A16 I16. A, X, Y, p1, p2 clobbered.
 cp_finish:
-        lda #$0000              ; (a module has no cells or free names)
-        sta f:cp_nf
+        lda #$0000              ; (a module has no cells or free names, or
+        sta f:cp_nf             ; parameters)
         sta f:cp_nc
         lda cu_kind
         cmp #CU_FUNC
-        bne @size
+        beq @fn
+        lda #$0000
+        sta f:cp_posonly
+        bra @size
+@fn:
         jsr cp_resolve          ; its names: local, cell, free, global
 @size:  jsr cp_quals             ; bytecode offset = CO_CONSTS + 4k + 2l
         sta cp_t                ; + 2q + 4f + 2c (q: the functions around
@@ -4096,8 +4132,13 @@ cp_finish:
         ldy #CO_NCELL
         sta [p0],y
         jsr cp_quals
-        ldy #CO_NQUAL           ; (and 21 clear)
+        ldy #CO_NQUAL
         sta [p0],y
+        M8
+        lda f:cp_posonly        ; CO_POSONLY
+        iny
+        sta [p0],y
+        M16
         ldy #CO_BCLEN
         lda cp_n
         sta [p0],y
