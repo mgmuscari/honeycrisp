@@ -317,7 +317,9 @@ use the mouse". P5 finishes it end to end:
   vector pull and the first opcode at $00:D000 need /RES to return the
   language card to ROM reads. That is believed true (the Mega II and FPI
   as on a IIe) but not checked against a schematic; the emulator's reset
-  does it (mailbox #9).
+  does it (mailbox #9). `drive_busy` is likewise emulator-only
+  (NOT-FROM-SCHEMATIC): the host reads the IWM, and no slot signal carries
+  it.
 - **P1 changes no behaviour except the one named in P1** (cancel and KILL
   checked at every transition). It's a refactor: every existing ai_card
   test and agent behaviour stays as it is, and the transitions record is
@@ -325,7 +327,9 @@ use the mouse". P5 finishes it end to end:
 - **No VM re-entry:** `exec`, `eval` and the driver loop follow Threadsnake's
   rule. Python never runs inside a native helper.
 - **KILL beats everything:** a running exec, a busy `serve()`, and the error
-  hook all stop on KILL within a frame, and the card shows `KILLED`.
+  hook all stop on KILL: within a frame for cooperative code (the driver's
+  `KILLED` check), within a quarter second for any code (the card's
+  reset). The card shows `KILLED`.
 - **ROM:** the driver lives in `$FC` as source, not as code in `$FE`.
 - **The web build is untouched.** Pythia on the web is increment 2's,
   through `fetch`.
