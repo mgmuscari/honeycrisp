@@ -36,7 +36,11 @@ cp_compile:
         beq @free
         ldx #e_capcompile & $FFFF
         jmp ts_raise
-@free:  lda ts_flags
+@free:  lda #$0000              ; no comprehension names (an error may have
+        sta f:cp_cmapn          ; left some)
+        sta f:cp_cbase
+        sta f:cp_cbind
+        lda ts_flags
         ora #TSF_COMPILING
         sta ts_flags
         jsr lx_init
@@ -1304,11 +1308,18 @@ cp_prefix:
         lda #T_RPAR             ; (a) groups; (), (a,) and (a, b) are tuples
         ldx #OP_BUILD_TUPLE
         jsr cp_items
-        bra cp_postfix
+        brl cp_postfix
 @k3b:   cmp #T_LBRACK
         bne @k3c
         jsr lx_next
-        lda #T_RBRACK           ; [a, b]
+        jsr cp_is_comp          ; [x for ...]
+        bcc @list
+        lda #CK_LIST
+        jsr cp_comp
+        lda #T_RBRACK
+        jsr cp_expect
+        brl cp_postfix
+@list:  lda #T_RBRACK           ; [a, b]
         ldx #OP_BUILD_LIST
         jsr cp_items
         bra cp_postfix
@@ -1460,7 +1471,17 @@ cp_brace:
         jsr cp_emit_op16
         lda #1
         jmp cp_stack
-@some:  lda cu_code
+@some:  jsr cp_is_comp          ; {x for ...}, {k: v for ...}
+        bcc @disp
+        tax
+        lda #CK_SET
+        cpx #0
+        beq @comp
+        lda #CK_DICT
+@comp:  jsr cp_comp
+        lda #T_RBRACE
+        jmp cp_expect
+@disp:  lda cu_code
         pha
         lda #0
         jsr cp_expr
@@ -1709,7 +1730,13 @@ cp_int_const:
 ; Load the name with index A.
 ; Entry A16 I16; exit A16 I16.
 cp_load_name:
-        pha
+        jsr cp_cmap_find        ; a comprehension's hidden local?
+        bcc @named
+        lda #OP_LOAD_FAST
+        jsr cp_emit_op16
+        lda #1
+        jmp cp_stack
+@named: pha
         jsr cp_fixup
         pla
         tax
@@ -1721,6 +1748,16 @@ cp_load_name:
 ; Store to the name with index A (in a function, that makes it local).
 ; Entry A16 I16; exit A16 I16.
 cp_store_name:
+        tax                     ; a comprehension's target: a hidden local
+        lda f:cp_cbind
+        beq @named
+        txa
+        jsr cp_cmap_bind
+        lda #OP_STORE_FAST
+        jsr cp_emit_op16
+        lda #-1
+        jmp cp_stack
+@named: txa
         pha
         ldx cu_kind
         cpx #CU_FUNC

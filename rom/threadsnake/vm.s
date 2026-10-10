@@ -228,6 +228,8 @@ vm_ops: .word op_load_const & $FFFF, op_load_global & $FFFF
         .word op_unpack_sequence & $FFFF, op_dup_top_two & $FFFF
         .word op_build_slice & $FFFF, op_unpack_ex & $FFFF
         .word op_build_map & $FFFF, op_build_set & $FFFF
+        .word op_list_append & $FFFF, op_set_add & $FFFF
+        .word op_map_add & $FFFF
         .assert * - vm_ops = OP_COUNT * 2, "an opcode without a handler"
 
 ; Advance vm_ip by 1, 2 or 3 and dispatch.
@@ -358,6 +360,7 @@ op_load_fast:
         adc #CO_CONSTS
         tay
         lda [vm_co],y
+        and #$7FFF              ; (a comprehension's hidden local: bit 15)
         sta err_name
         ldx #e_unbound & $FFFF
         jmp ts_raise

@@ -82,7 +82,17 @@ sl_start   = $032B24        ; the slice's first index (4, signed),
 sl_stop    = $032B28        ; its end (4, signed),
 sl_step    = $032B2C        ; its step (4, signed, not 0),
 sl_n       = $032B30        ; and how many items it takes (4)
-TS_STATE_END = $032B34
+; a comprehension being compiled (cp_comp; each one saves its outer's)
+cp_elt     = $032B34        ; where its element starts (lx_mark: 6 bytes)
+cp_cend    = $032B3A        ; where its clauses end (6 bytes)
+cp_ckind   = $032B40        ; CK_*
+cp_ncl     = $032B42        ; its for clauses
+cp_cbase   = $032B44        ; its names' first entry in cp_cmap (bytes)
+cp_cbind   = $032B46        ; nonzero: a target store binds a hidden name
+cp_cmapn   = $032B48        ; entries in cp_cmap, in bytes
+cp_cmap    = $032B4C        ; comprehension names: name, hidden slot (2 + 2)
+CP_CMAP_END = $032C4C       ; (64 of them)
+TS_STATE_END = CP_CMAP_END
         .assert TS_STATE_END <= nm_text, "Tier 1's state runs into the name text"
         .assert nm_next + NM_MAX*2 <= lx_tok0, "the name chains run into Tier 1's state"
 ; bank $04: bytecode being compiled, and its constants
@@ -382,7 +392,10 @@ OP_BUILD_SLICE = 32         ; u8 2 or 3: [a b (c)] -> [slice(a, b, c)]
 OP_UNPACK_EX = 33           ; u16 before | after << 8: [x] -> [rest... list first...]
 OP_BUILD_MAP = 34           ; u16 n: [k1 v1 ... kn vn] -> [{k1: v1, ...}]
 OP_BUILD_SET = 35           ; u16 n: [a ... n] -> [{a, ... n}]
-OP_COUNT   = 36
+OP_LIST_APPEND = 36         ; u8 d: [list (d cells) v] -> [list (d cells)]
+OP_SET_ADD = 37             ; u8 d: the same, for a set
+OP_MAP_ADD = 38             ; u8 d: [dict (d cells) k v] -> [dict (d cells)]
+OP_COUNT   = 39
 
 ; ---- hardware ----
 scc_bcmd   = $00C038        ; SCC channel B command (RR0 on read)

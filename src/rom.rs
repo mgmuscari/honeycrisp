@@ -29,6 +29,7 @@ rom_files!(
     "threadsnake/containers.s",
     "threadsnake/slices.s",
     "threadsnake/hash.s",
+    "threadsnake/comprehensions.s",
 );
 
 /// `SOURCE` line number (1-based) -> "file:line".
@@ -418,6 +419,17 @@ mod tests {
         let out = r.exec("poke(2048, peek(2048) + 2) or run()", 300).unwrap();
         assert_eq!(out.text, "SystemError: compiling during a capture\n");
         assert_eq!(r.exec("run()", 300).unwrap().text, "1\n");
+    }
+
+    /// A comprehension typed at the REPL runs inline with hidden locals:
+    /// its target does not touch the session's variable of that name.
+    #[test]
+    fn a_comprehension_at_the_repl_keeps_its_target_hidden() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        assert_eq!(r.exec("x = 5", 100).unwrap().text, "");
+        assert_eq!(r.exec("[x * 2 for x in range(3)]", 100).unwrap().text, "[0, 2, 4]\n");
+        assert_eq!(r.exec("{x: x for x in 'ab'}", 100).unwrap().text, "{'a': 'a', 'b': 'b'}\n");
+        assert_eq!(r.exec("x", 100).unwrap().text, "5\n");
     }
 
     /// Any other key typed while a program runs is left for the REPL.
