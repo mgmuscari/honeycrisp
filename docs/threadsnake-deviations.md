@@ -76,6 +76,18 @@ more. A self-containing list still prints `[...]`.
 Pinned by `tests/threadsnake/nest_deep_repr.py` and
 `tests/threadsnake/nest_deep_eq.py`.
 
+## Sorting 64 or more items compares in another order
+
+Below 64 items `list.sort()` and `sorted()` do what CPython 3.13 does
+(`count_run`, then binary insertion), compare for compare. From 64 on
+they merge runs of 1, 2, 4, ... where CPython's timsort finds natural
+runs and gallops, so the result is the same but the comparisons are not:
+an unorderable pair can be met in the other order (`'int' and 'str'`
+for CPython's `'str' and 'int'`), and T4's `__lt__` would be called in
+another sequence.
+
+Pinned by `tests/threadsnake/sort_order_64.py`.
+
 ## Objects print without their address
 
 `print(f)` and `str(f)` give `<function f>`; CPython adds

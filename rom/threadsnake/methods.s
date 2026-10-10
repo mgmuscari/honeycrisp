@@ -1798,8 +1798,11 @@ ms_rev_a:
         lda f:srt_n
         jmp cl_reverse
 
-; Sort srt_a's srt_n cells (stably, by ts_lt), with srt_b to merge into:
-; runs of 1, 2, 4 ... merged pairwise, the result in srt_a at the end.
+; Sort srt_a's srt_n cells (stably, by ts_lt), with srt_b to merge into.
+; Fewer than 64: CPython 3.13's own way (ms_small), so its comparisons,
+; and so its TypeError for unorderable items, are CPython's (mailbox #24).
+; 64 or more: runs of 1, 2, 4 ... merged pairwise (timsort merges in
+; another order: a pinned deviation), the result in srt_a at the end.
 ; State in bank 3 (srt_*): ts_lt clobbers everything else.
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 SRT_LO     = srt_i
@@ -1809,7 +1812,12 @@ SRT_I      = srt_i+6
 SRT_J      = srt_i+8
 SRT_K      = srt_i+10
 ms_sort:
-        lda #1
+        jsr ms_classify
+        lda f:srt_n
+        cmp #64
+        bcs @merge
+        jmp ms_small
+@merge: lda #1
         sta f:srt_w
 @pass:  lda f:srt_w
         cmp f:srt_n
@@ -1828,7 +1836,7 @@ ms_sort:
         adc f:srt_w
         jsr ms_min
         sta f:SRT_HI
-        jsr ms_merge
+        jsr ms_merge_any
         lda f:SRT_HI
         sta f:SRT_LO
         bra @pair
@@ -1846,6 +1854,150 @@ ms_sort:
         asl a
         sta f:srt_w
         bra @pass
+
+; ms_merge, or for plain ints (srt_fast 1, no keys) ms_merge_int.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+ms_merge_any:
+        lda f:srt_fast
+        cmp #1
+        bne @gen
+        lda f:srt_kp+2
+        bne @gen
+        jmp ms_merge_int
+@gen:   jmp ms_merge
+
+; ms_merge for int cells: the same merge (the right item first only
+; when strictly less), compared inline, with the offsets in the direct
+; page: m0 = i, m0+2 = mid, m1 = j, m1+2 = hi, mp = k (bytes from the
+; first cell); p1 = srt_a's first cell, p2 = srt_b's.
+; Entry A16 I16; exit A16 I16. A, X, Y, t0, m0, m1, mp, p1, p2 clobbered.
+ms_merge_int:
+        lda f:srt_a
+        clc
+        adc #4
+        sta p1
+        lda f:srt_a+2
+        sta p1+2
+        lda f:srt_b
+        clc
+        adc #4
+        sta p2
+        lda f:srt_b+2
+        sta p2+2
+        lda f:SRT_LO
+        asl a
+        asl a
+        sta m0
+        sta mp
+        lda f:SRT_MID
+        asl a
+        asl a
+        sta m0+2
+        sta m1
+        lda f:SRT_HI
+        asl a
+        asl a
+        sta m1+2
+        jsr vm_poll             ; (Ctrl-C: once a merge)
+@l:     lda m0
+        cmp m0+2
+        bcs @right              ; left run done: the rest of the right
+        lda m1
+        cmp m1+2
+        bcs @left               ; right run done: the rest of the left
+        ldy m1                  ; t0 = right; right < left?
+        lda [p1],y
+        sta t0
+        iny
+        iny
+        lda [p1],y
+        sta t0+2
+        ldy m0
+        lda t0
+        cmp [p1],y
+        iny
+        iny
+        lda t0+2
+        sbc [p1],y
+        bvc @v
+        eor #$8000
+@v:     bpl @takl
+        ldy mp                  ; the right one (t0) to srt_b
+        lda t0
+        sta [p2],y
+        iny
+        iny
+        lda t0+2
+        sta [p2],y
+        iny
+        iny
+        sty mp
+        lda m1
+        clc
+        adc #4
+        sta m1
+        bra @l
+@takl:  ldy m0                  ; the left one
+        lda [p1],y
+        tax
+        iny
+        iny
+        lda [p1],y
+        ldy mp
+        iny
+        iny
+        sta [p2],y
+        dey
+        dey
+        txa
+        sta [p2],y
+        tya
+        clc
+        adc #4
+        sta mp
+        lda m0
+        clc
+        adc #4
+        sta m0
+        bra @l
+@left:  lda m0                  ; the rest of the left
+        cmp m0+2
+        bcs @done
+        tax
+        jsr @put
+        stx m0
+        bra @left
+@right: lda m1
+        cmp m1+2
+        bcs @done
+        tax
+        jsr @put
+        stx m1
+        bra @right
+@done:  rts
+@put:   txy                     ; srt_b's cell at mp = srt_a's at X; X, mp on
+        lda [p1],y
+        sta t0
+        iny
+        iny
+        lda [p1],y
+        ldy mp
+        iny
+        iny
+        sta [p2],y
+        dey
+        dey
+        lda t0
+        sta [p2],y
+        tya
+        clc
+        adc #4
+        sta mp
+        txa
+        clc
+        adc #4
+        tax
+        rts
 
 ; A = the smaller of A and srt_n.
 ; Entry A16 I16; exit A16 I16.
@@ -1880,7 +2032,7 @@ ms_merge:
         jsr ms_key
         sta t1
         stx t1+2
-        jsr ts_lt
+        jsr ms_lt
         bcs @right1
 @left:  lda f:SRT_I
         cmp f:SRT_MID
@@ -1926,6 +2078,312 @@ ms_a_item:
         dey
         lda [p2],y
         rts
+
+; ---- CPython 3.13's sort for fewer than 64 items (listobject.c) ---------
+
+; count_run, then binarysort from the end of that run (minrun = n below
+; 64, so one run is the whole slice). Each compare is ISLT(x, y) = x < y
+; with x the later item, as CPython's: its TypeError names them in that
+; order. SRT_I: n, SRT_J: neq, SRT_LO / SRT_HI / SRT_MID: L, R, M,
+; SRT_K: ok.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+ms_small:
+        lda #1                  ; n = 1: the non-descending prefix
+        sta f:SRT_I
+@up:    lda f:SRT_I
+        cmp f:srt_n
+        beq @all                ; all of it: sorted
+        jsr ms_next_smaller
+        bcs @dn
+        jsr ms_inc_n
+        bra @up
+@all:   rts
+@dn:    lda f:SRT_I             ; n > 1: lo[0] < lo[n-1]? then that run
+        cmp #2
+        bcc @desc
+        dec a
+        tax
+        lda #0
+        jsr ms_lt_ij
+        bcc @eqs
+        brl @bin
+@eqs:   lda f:SRT_I             ; (all equal so far: reversed, as CPython)
+        tax
+        lda #0
+        jsr ms_rev
+@desc:  jsr ms_inc_n            ; a descending run, its ties reversed
+        lda #0                  ; in place (gh-116554)
+        sta f:SRT_J
+@d:     lda f:SRT_I
+        cmp f:srt_n
+        beq @dend
+        jsr ms_next_smaller
+        bcc @nsm
+        jsr ms_rev_neq
+        bra @dnext
+@nsm:   lda f:SRT_I             ; next larger: the run ends
+        dec a
+        tax
+        lda f:SRT_I
+        jsr ms_lt_ij_r
+        bcs @dend
+        lda f:SRT_J             ; equal: one more tie
+        inc a
+        sta f:SRT_J
+@dnext: jsr ms_inc_n
+        bra @d
+@dend:  jsr ms_rev_neq
+        lda f:SRT_I
+        tax
+        lda #0
+        jsr ms_rev
+@up2:   lda f:SRT_I             ; then non-descending again
+        cmp f:srt_n
+        beq @bin
+        jsr ms_next_smaller
+        bcs @bin
+        jsr ms_inc_n
+        bra @up2
+@bin:   lda f:SRT_I             ; binarysort(n, ok = the run)
+        sta f:SRT_K
+@b:     lda f:SRT_K
+        cmp f:srt_n
+        bcc @bs
+        rts
+@bs:    lda #$0000              ; L = 0, R = ok
+        sta f:SRT_LO
+        lda f:SRT_K
+        sta f:SRT_HI
+@m:     lda f:SRT_LO            ; M = (L + R) / 2
+        clc
+        adc f:SRT_HI
+        lsr a
+        sta f:SRT_MID
+        tax                     ; pivot < a[M]?
+        lda f:SRT_K
+        jsr ms_lt_ij
+        bcc @ge
+        lda f:SRT_MID
+        sta f:SRT_HI
+        bra @mx
+@ge:    lda f:SRT_MID
+        inc a
+        sta f:SRT_LO
+@mx:    lda f:SRT_LO
+        cmp f:SRT_HI
+        bcc @m
+        jsr ms_insert           ; a[ok] to L, the rest up one
+        lda f:SRT_K
+        inc a
+        sta f:SRT_K
+        bra @b
+
+; n += 1 (SRT_I). Entry A16 I16; exit A16 I16. A clobbered.
+ms_inc_n:
+        lda f:SRT_I
+        inc a
+        sta f:SRT_I
+        rts
+
+; Carry set when lo[n] < lo[n-1] (IF_NEXT_SMALLER).
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+ms_next_smaller:
+        lda f:SRT_I
+        dec a
+        tax
+        lda f:SRT_I
+        jmp ms_lt_ij
+
+; Carry set when cell X < cell A (as ms_lt_ij, the other way round:
+; IF_NEXT_LARGER, lo[n-1] < lo[n]).
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+ms_lt_ij_r:
+        pha
+        txa
+        plx
+; Carry set when srt_a's cell A < cell X (by their keys, for <keysort>).
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+ms_lt_ij:
+        phx
+        jsr ms_a_item
+        jsr ms_key
+        sta t0
+        stx t0+2
+        pla
+        jsr ms_a_item
+        jsr ms_key
+        sta t1
+        stx t1+2
+        jmp ms_lt
+
+; REVERSE_LAST_NEQ: if neq, the last neq + 1 items before n reversed;
+; neq = 0.
+; Entry A16 I16; exit A16 I16. A, X, Y, p1, m0, m1 clobbered.
+ms_rev_neq:
+        lda f:SRT_J
+        beq @x
+        inc a
+        tax                     ; X: how many
+        lda f:SRT_I
+        sec
+        sbc f:SRT_J
+        dec a                   ; from n - (neq + 1)
+        jsr ms_rev
+        lda #$0000
+        sta f:SRT_J
+@x:     rts
+
+; Reverse srt_a's X cells from cell A.
+; Entry A16 I16; exit A16 I16. A, X, Y, p1, m0, m1 clobbered.
+ms_rev: asl a
+        asl a
+        clc
+        adc #4
+        adc f:srt_a
+        sta p1
+        lda f:srt_a+2
+        sta p1+2
+        txa
+        jmp cl_reverse
+
+; binarysort's move: srt_a's cell SRT_K to SRT_LO, cells SRT_LO ..
+; SRT_K - 1 up one.
+; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
+ms_insert:
+        lda f:srt_a
+        sta p2
+        lda f:srt_a+2
+        sta p2+2
+        lda f:SRT_K             ; the pivot
+        asl a
+        asl a
+        adc #4
+        tay
+        lda [p2],y
+        sta f:srt_pv
+        iny
+        iny
+        lda [p2],y
+        sta f:srt_pv+2
+        dey                     ; Y: the pivot's cell, low word
+        dey
+        lda f:SRT_LO            ; X: L's
+        asl a
+        asl a
+        adc #4
+        tax
+@up:    stx m0
+        cpy m0
+        beq @put
+        dey                     ; cell Y = cell Y - 4
+        dey
+        dey
+        dey
+        lda [p2],y
+        iny
+        iny
+        iny
+        iny
+        sta [p2],y
+        iny
+        iny
+        dey
+        dey
+        dey
+        dey
+        lda [p2],y
+        iny
+        iny
+        iny
+        iny
+        sta [p2],y
+        dey
+        dey
+        dey
+        dey
+        dey
+        dey
+        bra @up
+@put:   lda f:srt_pv
+        sta [p2],y
+        iny
+        iny
+        lda f:srt_pv+2
+        sta [p2],y
+        rts
+
+; ---- the compare, with a fast path -------------------------------------------
+
+; srt_fast = 1 when every item (or key, for <keysort>) is an int, 2 when
+; every one is a str, else 0 (ts_lt for each compare). An int or str
+; compare never fails, so the fast paths order exactly as ts_lt does.
+; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
+ms_classify:
+        lda #$0003              ; (bit 0: ints so far, bit 1: strs)
+        sta f:srt_fast
+        ldx #$0000
+@l:     txa
+        cmp f:srt_n
+        beq @x
+        phx
+        jsr ms_a_item
+        jsr ms_key
+        pha                     ; (low word)
+        lsr a
+        bcs @int
+        lda f:srt_fast          ; not an int
+        and #$0002
+        sta f:srt_fast
+        beq @no                 ; neither: done
+        stx p2+2                ; a str?
+        pla
+        sta p2
+        and #$0003
+        bne @nostr
+        lda p2+2
+        beq @nostr
+        lda [p2]
+        and #$00FF
+        cmp #TY_STR
+        beq @next
+@nostr: lda #$0000
+        sta f:srt_fast
+        plx
+        rts
+@int:   pla
+        lda f:srt_fast          ; an int
+        and #$0001
+        sta f:srt_fast
+        beq @x1
+@next:  plx
+        inx
+        bra @l
+@no:    pla
+@x1:    plx
+@x:     rts
+
+; Carry set when t0 < t1: by srt_fast's shortcut, else ts_lt.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+ms_lt:  lda f:srt_fast
+        beq @gen
+        cmp #1
+        bne @str
+        lda t0                  ; two int cells: their order is the ints'
+        cmp t1
+        lda t0+2
+        sbc t1+2
+        bvc @v
+        eor #$8000
+@v:     asl a                   ; (carry = the sign: set when less)
+        rts
+@str:   jsr str_cmp
+        cmp #1
+        beq @lt
+        clc
+        rts
+@lt:    sec
+        rts
+@gen:   jmp ts_lt
 
 ; For <keysort> (srt_kp set), A, X = the key of item index A, X (an int
 ; cell); else unchanged.

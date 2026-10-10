@@ -129,7 +129,9 @@ srt_key    = srt_kp + 4             ; srt_kw, mm_go: the key= given,
 bi_keyf    = srt_key + 4            ; and 1 when there is one (not None)
 ds_list    = bi_keyf + 2            ; iters.s: the sorts in progress (a hidden
                                     ; list of list, saved pairs; 0: none yet)
-TS_STATE_END = ds_list + 4
+srt_fast   = ds_list + 4            ; methods.s ms_lt: 1 all ints, 2 all strs
+srt_pv     = srt_fast + 2           ; ms_small: binary insertion's pivot (4)
+TS_STATE_END = srt_pv + 4
         .assert mt_grid + MR_ROWS*MT_NAMES <= cp_kwtop, "the method grid runs into cp_kwn"
         .assert TS_STATE_END <= nm_text, "Tier 1's state runs into the name text"
         .assert nm_next + NM_MAX*2 <= lx_tok0, "the name chains run into Tier 1's state"
