@@ -710,10 +710,12 @@ op_get_iter:
 op_for_iter:
         jsr vm_peek_t0
         jsr ts_next
-        bcc @done
+        bcc @nov
         jmp vm_push_r0_3
-@done:  jsr vm_drop
+@nov:   bne @frame
+        jsr vm_drop             ; done
         jmp op_jump
+@frame: jmp ts_frame_needed     ; (T2: push the generator's frame)
 
 ; [a b ... n] -> [[a, b, ... n]]; the items stay roots until then.
 op_build_list:

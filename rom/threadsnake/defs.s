@@ -66,6 +66,7 @@ bin_inpl   = $032A08        ; nonzero: ts_binary is doing an augmented op
 rp_head    = $032A0A        ; the innermost container being printed (seq_print)
 gc_tmp     = $032A10        ; GC_TMP_N cells: roots for objects being built
 GC_TMP_N   = 16
+        .assert nm_next + NM_MAX*2 <= lx_tok0, "the name chains run into Tier 1's state"
 ; bank $04: bytecode being compiled, and its constants
 cp_code    = $040000        ; bytecode, to $04BFFF
 CP_CODE_END = $C000

@@ -49,7 +49,11 @@ gc_tmp_clear:
 ; Entry A16 I16; exit A16 I16. A, X clobbered.
 gc_hold:
         lda f:gc_tmpn
-        tax
+        cmp #GC_TMP_N*4
+        bcc @room
+        ldx #e_held & $FFFF     ; (a defect: holds nest too deep)
+        jmp ts_raise
+@room:  tax
         lda p0
         sta f:gc_tmp,x
         lda p0+2

@@ -8,7 +8,7 @@ Threadsnake slice 1 is merged (`docs/design/palimpsest-python.md`,
 `docs/reviews/palimpsest-python.md`):
 - **Language:** ints, strings, `if`/`while`, functions, a mark-sweep GC and a
   REPL, in about 5,900 lines of 65816 assembly in `rom/threadsnake/`, using
-  12.9 KB of ROM bank `$FE`.
+  13,019 bytes of ROM bank `$FE` (its span when this design began).
 - **Oracle:** CPython checks every program in `tests/threadsnake/`, through
   `tests/threadsnake_oracle.rs` and the `Repl` driver in `src/threadsnake.rs`.
 - **Measured pace:** about 62 minutes of unit time for 8 units, plus a
@@ -30,12 +30,13 @@ What the code is today, and what it means for this work:
   one each.
 - **Name table:** 1,024 names, never freed (`NM_MAX`).
 - **The direct page is full:** `defs.s` asserts `gc_root + 4 <= $F8`.
-- **Frames are heap objects** (`vm.s`, `FR_*`), and Python calls never touch
+- **Frames are heap objects** (`FR_*`, defined in `defs.s` and used in
+  `vm.s`), and Python calls never touch
   the native stack. A suspended frame is therefore a natural generator.
-- **Operators are native call chains.** `ts_binary` and `ts_print_value` in
-  `objects.s` call each other directly. The slice 1 review found that `__add__`
-  or `__str__` written in Python can't run from inside them without
-  re-entering the VM on the hardware stack.
+- **Operators are native helpers that can't run Python code.** `ts_binary`
+  and `ts_print_value` in `objects.s` are native routines. The slice 1 review
+  found that `__add__` or `__str__` written in Python can't run from inside
+  them without re-entering the VM on the hardware stack.
 - **Disk:** Palimpsest reads 5.25" Disk II sectors (`readsec`,
   `rom/palimpsest.s:130`) for its slot 6 boot. The emulator models 3.5" drives
   at the IWM level (`src/drive35.rs`): GCR with 5 speed zones and two sides,
@@ -51,17 +52,19 @@ measurement.
 
 - **Object types:** list, tuple, dict, set/frozenset, range, and iterators
   for each. One open-addressing hash table (`hash.s`) serves dicts and sets.
-  Hashing of int, str and tuple follows CPython's *semantics* (equal values
-  hash equal) but not its numbers. Iteration order follows CPython
-  (insertion order for dicts), which the oracle checks.
+  Ints hash as CPython's do (`hash(n) == n`, `hash(-1) == -2`), so int sets
+  iterate in CPython's table order; str and tuple hashes follow CPython's
+  *semantics* (equal values hash equal) but not its numbers, so the order of
+  a set of strs or tuples is a pinned deviation. Dicts keep insertion order,
+  which the oracle checks.
 - **Syntax:**
   - `for … in`, `for … else`
   - list, tuple, dict and set displays
   - subscripting, slicing with steps
   - unpacking in assignment and in `for` (`a, b = …`, `for k, v in d.items()`)
   - `in`, `not in`, `is`, `is not`, `del`
-  - list, dict and set comprehensions. Each comprehension compiles to a
-    nested function, as in CPython; that's also the first user of closures.
+  - list, dict and set comprehensions, compiled inline (as CPython 3.12+
+    does, PEP 709), not as nested functions.
 - **Builtins:** `range`, `len`, `list`, `tuple`, `dict`, `set`, `sorted`,
   `reversed`, `enumerate`, `zip`, `min`, `max`, `sum`, `any`, `all`, `abs`,
   `isinstance` (for builtin types), `repr`, `ord`, `chr`, `hash`, `id`.
@@ -183,8 +186,10 @@ use it to make disks for the real machine.
 ### Memory and ROM
 
 - **Code:** the T1–T6 language goes on in bank `$FE`. The ProDOS reader and
-  the importer's disk layer go in bank `$FF`'s free space, which the slice 1
-  verifier measured at 8,730 bytes, `$FF:D915-$FB2E`.
+  the importer's disk layer go in bank `$FF`'s free space. That is two
+  pieces, because `bridge.s` sits at `$FF:F000`: `$FF:D94E-$EFFF` (5,810
+  bytes) and `$FF:F087-$FB2E` (2,728 bytes). T6's ProDOS reader must fit in
+  5.8 KB, or the bridge moves (decided at T6).
 - **If `$FE` passes 56 KB,** the lead decides before the next unit what moves
   to disk-loaded code.
 - **Direct page:** new interpreter state goes in a second scratch area in bank

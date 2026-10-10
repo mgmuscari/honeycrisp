@@ -5,7 +5,27 @@
 ; three cells, a, b and c, whose meaning the kind gives. GET_ITER makes
 ; one (ts_iter), FOR_ITER asks it for the next value (ts_next). Both are
 ; native and never run Python code.
+;
+; Choke points: element equality (ts_eq), ordering (ts_cmp), hashing
+; (ts_hash), element repr (ts_print_repr) and the next item (ts_next)
+; each go through one routine, and each has an exit for "this needs a
+; Python frame" (an instance's __eq__, a generator's next step) that no
+; T1 type takes. ts_next returns that as its third outcome; the others
+; leave through ts_frame_needed. So that the native code asking can be
+; abandoned there and run again once the frame has returned, every
+; native loop over elements is commented one of:
+;   restartable       -- changes nothing visible before it finishes
+;   classify-at-entry -- decides at its start whether it can finish
+;                        natively, before it changes anything
 ; =====================================================================
+
+; A Python frame is needed to go on. Nothing in T1 needs one: T2
+; (generators) and T4 (dunders) push the frame here and restart the
+; native routine that asked.
+; Never returns.
+ts_frame_needed:
+        ldx #e_frame & $FFFF
+        jmp ts_raise
 
 ; Iterator kinds: ts_next's table and the type names, in this order.
 IT_RANGE   = 0              ; a = the next value, b = stop, c = step
@@ -166,8 +186,11 @@ it_new: pha
         bne @c
         rts
 
-; The next value from the iterator t0: carry set and r0 = it, or carry
-; clear when there are no more.
+; The next value from the iterator t0, one of three outcomes:
+;   carry set           r0 = the value
+;   carry clear, A = 0  there are no more (Z set)
+;   carry clear, A <> 0 a Python frame must run to get it (no T1
+;                       iterator; T2's generators)
 ; Entry A16 I16; exit A16 I16. A, X, Y, t1, p2 clobbered (t0 kept).
 ts_next:
         lda t0
@@ -244,7 +267,11 @@ nx_range:
         sta [p2],y
         sec
         rts
-@done:  clc
+@done:  
+; No more items: carry clear, A = 0.
+nx_done:
+        lda #$0000
+        clc
         rts
 
 ; A = the index (b, an int below 65536) of the iterator at p2.
@@ -311,8 +338,7 @@ nx_seq: jsr it_index
         jsr it_bump
         sec
         rts
-@done:  clc
-        rts
+@done:  jmp nx_done
 
 ; a str: its characters, each a new str.
 nx_str: jsr it_index
@@ -332,8 +358,7 @@ nx_str: jsr it_index
         jsr it_bump
         sec
         rts
-@done:  clc
-        rts
+@done:  jmp nx_done
 
 it_names: .word ty_rangeit & $FFFF, ty_listit & $FFFF, ty_tupleit & $FFFF
         .word ty_strit & $FFFF
@@ -779,6 +804,8 @@ ls_append:
 
 ; Append every item of t1 (any iterable) to the list p1 (a root). A list
 ; or tuple gives the items it has now, so a.extend(a) doubles it.
+; classify-at-entry: an iterator's kind steps natively always or never,
+; so its first step settles it, before anything is appended.
 ; Entry A16 I16; exit A16 I16. A, X, Y, t0, t1, t2, p0, p2 clobbered.
 ls_extend:
         jsr ts_type1
@@ -803,18 +830,21 @@ ls_extend:
         lda p1+2
         pha
         jsr ts_next
-        pla
-        sta p1+2
-        pla
-        sta p1
-        bcc @done
+        ply                     ; (keeping the outcome's flags)
+        sty p1+2
+        ply
+        sty p1
+        bcc @nov
         lda r0
         sta t1
         lda r0+2
         sta t1+2
         jsr ls_append
         bra @it
-@done:  jmp gc_drop
+@nov:   tax
+        bne @frame
+        jmp gc_drop
+@frame: jmp ts_frame_needed
 @seq:   jsr sq_cells            ; the items it has now: t2
         sta t2
         jsr ls_room
@@ -864,7 +894,7 @@ ls_extend:
         jmp ls_grow
 
 ; r0 = t0 * t1 for a list or tuple t0 and an int t1: a new one of the same
-; type, its items repeated.
+; type, its items repeated. restartable: it copies cells into a new object.
 ; Entry A16 I16; exit A16 I16.
 seq_repeat:
         jsr int_untag1          ; m1 = the count
@@ -967,9 +997,9 @@ seq_binary:
         bcs @order
         cmp #B_EQ               ; == !=
         beq @eq
-        jsr ts_equal
+        jsr ts_eq
         jmp ret_notbool
-@eq:    jsr ts_equal
+@eq:    jsr ts_eq
         jmp ret_bool
 @order: jsr ts_type1            ; < <= > >=: the same type only
         pha
@@ -1026,6 +1056,7 @@ p1_r0:  lda p1
         rts
 
 ; r0 = t0 + t1, two lists or two tuples (A = their type): a new one.
+; restartable: it copies cells into a new object.
 ; Entry A16 I16; exit A16 I16.
 seq_concat:
         pha
@@ -1095,7 +1126,8 @@ sq_copy:
         bra @c
 @x:     rts
 
-; t0 *= t1 for a list t0 and an int t1: in place.
+; t0 *= t1 for a list t0 and an int t1: in place. classify-at-entry: it
+; copies cells and asks nothing of them, so it always finishes.
 ; Entry A16 I16; exit A16 I16.
 ls_imul:
         jsr t0_p1
@@ -1157,8 +1189,19 @@ ls_imul:
 @big:   lda #$FFFF
         jmp ls_grow
 
+; Element ordering: carry set when t0 <op A> t1 holds, A = B_LT..B_GE
+; (ts_lt: <), by Python's rules; TypeError when the two do not order.
+; (T4: an instance's __lt__ and the rest leave through ts_frame_needed.)
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+ts_lt:  lda #B_LT
+ts_cmp: jsr ts_binary
+        lda r0                  ; C_FALSE or C_TRUE, the larger
+        cmp #C_TRUE
+        rts
+
 ; r0 = t0 <op err_op> t1 for two lists or two tuples, < <= > >=: the first
 ; items that differ decide (by that comparison), else the lengths.
+; restartable: it only reads.
 ; Entry A16 I16; exit A16 I16.
 seq_lex:
         tsc
@@ -1200,7 +1243,7 @@ seq_lex:
         pha
         lda t1
         pha                     ; 1-7,s: the items; 9-15,s: t0, t1
-        jsr ts_equal
+        jsr ts_eq
         bcc @differ
         pla
         pla
@@ -1233,7 +1276,8 @@ seq_lex:
         pla
         pla
         lda err_op
-        jmp ts_binary
+        jsr ts_cmp
+        jmp ret_bool
 @lens:  pla                     ; one is a prefix of the other: the lengths
         jsr ts_type
         jsr sq_cells
@@ -1250,7 +1294,8 @@ seq_lex:
         sta t0
         stz t0+2
         lda err_op
-        jmp ts_binary
+        jsr ts_cmp
+        jmp ret_bool
 
 ; t0 = item A of the list or tuple t0 / t1 = item A of t1 (in range).
 ; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
@@ -1293,7 +1338,7 @@ sq_item1:
 ; when it is the same object.
 ; Entry A16 I16; exit A16 I16. A, X, Y, p1, p2, m0, m1, mp clobbered;
 ; t0 and t1 kept (a bool becoming 0 or 1).
-ts_equal:
+ts_eq:
         jsr ts_bool2int
         lda t0
         cmp t1
@@ -1318,9 +1363,9 @@ ts_equal:
         beq @seq
         cmp #TY_TUPLE
         beq @seq
-@no:    pla
-        clc
-        rts
+@no:    pla                     ; anything else: equal only when the same
+        clc                     ; object (T4: an instance with __eq__ goes
+        rts                     ; to ts_frame_needed instead)
 @str:   pla
         jsr str_cmp
         cmp #2
@@ -1331,6 +1376,7 @@ ts_equal:
         jmp rg_eq
 @seq:   pla
 ; Carry set when the lists (or tuples) t0 and t1 are equal (A = the type).
+; restartable: it only reads.
 seq_eq: pha
         tsc
         cmp #TS_STACK_LOW
@@ -1372,7 +1418,7 @@ seq_eq: pha
         jsr sq_item1
         lda 1,s
         jsr sq_item0
-        jsr ts_equal
+        jsr ts_eq
         bcc @ne
         lda 1,s
         inc a
@@ -1630,6 +1676,9 @@ rg_index:
 ; as repr(). One that is already being printed (it contains itself) is
 ; [...]: each level keeps a record on the native stack (the link to the
 ; outer one, the object), rp_head the innermost.
+; classify-at-entry: printing is visible as it goes, so T4 must look
+; through the items (deeply) for a Python __repr__ before printing any;
+; in T1 no item has one, and the native path always finishes.
 ; Entry A16 I16; exit A16 I16. A, X, Y, p2, m0 clobbered (t0 kept).
 seq_print:
         tsc
@@ -1809,5 +1858,6 @@ e_strrange: .byte "IndexError: string index out of range",0
 e_rangeidx: .byte "IndexError: range object index out of range",0
 e_reprdepth: .byte "RecursionError: maximum recursion depth exceeded while getting the repr of an object",0
 e_cmpdepth: .byte "RecursionError: maximum recursion depth exceeded in comparison",0
+e_frame: .byte "SystemError: a Python frame is needed here",0
 e_listargs: .byte "TypeError: list expected at most 1 argument, got ",5,0
 e_tupleargs: .byte "TypeError: tuple expected at most 1 argument, got ",5,0

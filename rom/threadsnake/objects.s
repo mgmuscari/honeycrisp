@@ -522,9 +522,9 @@ ts_binary:
 @cmperr:
         ldx #e_compare & $FFFF
         jmp ts_raise
-@eq:    jsr ts_equal
+@eq:    jsr ts_eq
         jmp ret_bool
-@ne:    jsr ts_equal
+@ne:    jsr ts_eq
         jmp ret_notbool
 
 ; TypeError: unsupported operand type(s).
@@ -1235,7 +1235,9 @@ ts_print_value:
         ldx #s_object & $FFFF
         jmp ts_puts
 
-; Print repr(v) for the cell in t0: as str(v), but a str is quoted.
+; Print repr(v) for the cell in t0: as str(v), but a str is quoted. The
+; one routine for an element's repr (T4: an instance's __repr__ leaves
+; through ts_frame_needed).
 ; Entry A16 I16; exit A16 I16. A, X, Y, p2, m0 clobbered.
 ts_print_repr:
         jsr str_t0
