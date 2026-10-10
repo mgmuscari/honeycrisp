@@ -386,7 +386,7 @@ py_detach:
         jmp py_none
 
 ; (source, seq): run it, its output captured, an error in it its result.
-py_ex:  lda #CU_MODULE|CU_PYDONE
+py_ex:  lda #CU_MODULE|CU_PYDONE  ; T3-HOOK
         bra pe_go
 py_ev:  lda #CU_EVAL|CU_PYDONE
 pe_go:  pha
@@ -405,7 +405,7 @@ pe_go:  pha
         ldy #4
         sta [p2],y
         lda #$0001              ; from here to PYDONE
-        sta f:py_inexec
+        sta f:py_inexec  ; T3-HOOK
         lda ts_flags
         ora #TSF_PYCAP
         sta ts_flags
@@ -863,14 +863,14 @@ pg_list:
 ; output before the error and the error's line, straight from the
 ; capture into the mailbox. Then ts_resume: serve() again, or >>> when
 ; the card was KILLed.
-py_report:
+py_report:  ; T3-HOOK
         phk
         plb
         lda ts_flags
         and #$FFFF-TSF_PYCAP
         sta ts_flags
         lda #$0000
-        sta f:py_inexec
+        sta f:py_inexec  ; T3-HOOK
         jsr pc_ptr
         jsr mb_begin
         lda f:py_seq            ; seq, verdict 0 (executed), value 0
@@ -912,7 +912,7 @@ py_report:
         pla
         lda #4                  ; RESULT
         jsr mb_end
-        jml ts_resume
+        jml ts_resume  ; T3-HOOK
 
 ; The word A into the request (low byte first).
 ; Entry A16 I16; exit A16 I16. A clobbered.

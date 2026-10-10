@@ -38,7 +38,7 @@ ts_init:
 @ram:   jsr hp_init             ; (A: the RAM's banks)
         lda #$0000              ; (no Pythia session)
         sta f:py_live
-        sta f:py_inexec
+        sta f:py_inexec  ; T3-HOOK
         jsr nm_init
         jsr ts_prelude_run
         lda #TS_MAGIC
@@ -134,13 +134,13 @@ ts_vmreset:
         and #$FFFF-TSF_COMPILING-TSF_CAPTURE-TSF_PRELUDE-TSF_PYCAP
         sta ts_flags
         lda #$0000              ; (no Pythia EXEC runs)
-        sta f:py_inexec
+        sta f:py_inexec  ; T3-HOOK
         rts
 
 ; After an error in a Pythia EXEC's code, its result sent (pythia.s
 ; py_report): the error's newline, then serve() again, unless the card
 ; was KILLed (then >>>, and the card resets the machine). Never returns.
-ts_resume:
+ts_resume:  ; T3-HOOK
         phk
         plb
         lda #10
@@ -455,7 +455,7 @@ ts_err_begin:
         lda ts_flags
         and #$FFFF-TSF_CAPTURE
         sta ts_flags
-        lda f:py_inexec           ; (a Pythia EXEC's error: its line starts
+        lda f:py_inexec           ; (a Pythia EXEC's error: its line starts (T3-HOOK)
         beq @np                 ; here in the capture)
         jsr py_caplen
         sta f:py_errat
@@ -470,7 +470,7 @@ ts_err_begin:
 ; End an error message: newline, back to the prompt.
 ; Entry A16 I16. Never returns.
 ts_err_end:
-        lda f:py_inexec           ; an error in a Pythia EXEC's code: its
+        lda f:py_inexec           ; an error in a Pythia EXEC's code: its (T3-HOOK)
         beq @plain              ; result (pythia.s), then serve() again
         jml py_report
 @plain: lda #10

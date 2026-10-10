@@ -208,7 +208,7 @@ vm_poll:
         M8
         sta f:kqhead
         M16
-@break: lda #$0000              ; (never a Pythia EXEC's error: no result
+@break: lda #$0000              ; (never a Pythia EXEC's error: no result (T3-HOOK)
         sta f:py_inexec         ; for it, mailbox #52)
         ldx #e_interrupt & $FFFF
         jmp ts_raise
@@ -1304,7 +1304,7 @@ op_pydone:
         and #$FFFF-TSF_PYCAP
         sta ts_flags
         lda #$0000
-        sta f:py_inexec
+        sta f:py_inexec  ; T3-HOOK
         jmp vm_next1
 
 ; ---- comprehensions' appends (compiled by comprehensions.s) -----------------

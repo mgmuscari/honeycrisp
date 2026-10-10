@@ -278,3 +278,17 @@ fn an_evals_failing_repr_is_its_result() {
     assert!(er(2).error.starts_with(b"RecursionError"), "{:?}", er(2));
     assert_eq!(er(3).repr, b"1");
 }
+
+/// Mailbox #53: the hot loops inside a session (py_live: vm_poll reads the
+/// card at every jump). Prints frames for while-to-10,000 and for-range-
+/// 10,000 run as EXECs; run with --nocapture to see them.
+#[test]
+fn hot_loops_inside_a_session() {
+    for code in ["i = 0\nwhile i < 10000:\n    i += 1", "for i in range(10000):\n    pass"] {
+        let (mut r, seen, audit) = driving(vec![exec("k = 1"), exec(code)], "pythia().serve()");
+        run_until(&mut r, 3000, |_| audit.entries().iter().filter(|e| matches!(e, AuditEntry::Code { .. })).count() == 2);
+        let mut n = 0;
+        run_until(&mut r, 3000, |_| { n += 1; results(&seen).len() == 2 });
+        eprintln!("{code:?}: {n} frames as an EXEC");
+    }
+}

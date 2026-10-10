@@ -146,6 +146,13 @@ abandons to `>>>`. While a Pythia session is attached, the REPL's error path
 (`vm_discard`'s callers) reports the error line to the card as the EXEC's
 result, and then re-enters `pythia.serve()` instead of prompting. One native
 hook, removed in T3, when `serve()` wraps each exec in `try`/`except`.
+Its sites are tagged `; T3-HOOK` in the source (mailbox #53):
+`ts_err_end`'s branch, `ts_err_begin`'s `py_errat`, `ts_resume`
+(repl.s); `py_report`, and the `py_inexec` set in `<py>`'s EXEC/EVAL
+(pythia.s); `py_inexec`'s clears in `op_pydone` and `vm_poll` (vm.s) and
+in `ts_vmreset`/`ts_init` (repl.s); `CU_PYDONE`, `cp_pyflag`, `OP_PYDONE`
+and the EVAL's repr wrapping (defs.s, compiler.s). `vm_poll`'s read of
+the card's `KILLED` bit is not part of it.
 
 As built (T2, after U3; `rom/threadsnake/pythia.s`, in bank `$FC`):
 - **Loading.** `pythia()` compiles the driver source (in `$FC`) the
