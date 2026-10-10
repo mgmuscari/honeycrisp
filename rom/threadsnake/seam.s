@@ -1,0 +1,108 @@
+; =====================================================================
+; The seam between Threadsnake's two code banks (mailbox #22, #31).
+;
+; $FE holds the VM, the objects and everything that runs a program; $FD
+; holds the lexer and the compiler, which run only to turn source into
+; code objects. Each bank's code calls into the other only through the
+; long veneers here (jsl/jml); a jsr, jmp, branch, absolute data operand
+; or .word entry naming the other bank's label would land in its own bank
+; instead (rom.rs threadsnake_never_names_another_banks_label_short).
+;
+; DBR is always the bank of the code running, so each bank's tables read
+; with absolute addressing: a veneer into $FE sets DBR = $FE and puts the
+; caller's back after; the one into $FD the same for $FD. The plb that
+; restores DBR changes N and Z: across a veneer only C (and the
+; registers) carry a result. ts_raise's messages are in $FE (the
+; compiler's included); the pieces of an IndentationError the compiler
+; prints from its own bank go through ts_puts_fd.
+; =====================================================================
+
+; ---- into $FE, for the compiler -----------------------------------------------
+
+; Entry A16 I16; exit A16 I16; as the routine each calls.
+ts_alloc_l:
+        phb
+        phk
+        plb
+        jsr ts_alloc
+        plb
+        rtl
+tp_new_l:
+        phb
+        phk
+        plb
+        jsr tp_new
+        plb
+        rtl
+ts_intern_l:
+        phb
+        phk
+        plb
+        jsr ts_intern
+        plb
+        rtl
+ts_putdec_l:
+        phb
+        phk
+        plb
+        jsr ts_putdec
+        plb
+        rtl
+ts_err_begin_l:
+        phb
+        phk
+        plb
+        jsr ts_err_begin
+        plb
+        rtl
+ts_copy_l:
+        phb
+        phk
+        plb
+        jsr ts_copy
+        plb
+        rtl
+; Never return (ts_raise resets the stack; the long return goes with it).
+ts_raise_l:
+        phk
+        plb
+        jmp ts_raise
+ts_err_end_l:
+        phk
+        plb
+        jmp ts_err_end
+
+; Print the zero-terminated string at $FD:X (the compiler's own text).
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+ts_puts_fd:
+        phb
+        phk
+        plb
+@l:     lda CP_BANK<<16,x       ; (long, X: the compiler's bank)
+        and #$00FF
+        beq @x
+        phx
+        jsr ts_putc
+        plx
+        inx
+        bra @l
+@x:     plb
+        rtl
+
+; ---- bank $FD: the compiler ----------------------------------------------------
+
+CP_BANK    = $FD
+        .org $FD0000
+        .ascii "PALIMPSEST: Threadsnake's lexer and compiler"
+        .byte 0
+        .org $FD0100
+
+; cp_compile for $FE's callers (the REPL, run()).
+; Entry A16 I16; exit A16 I16; as cp_compile.
+cp_compile_l:
+        phb
+        phk
+        plb
+        jsr cp_compile
+        plb
+        rtl

@@ -114,7 +114,7 @@ ts_repl:
         lda #^rp_src
         sta p1+2
         lda #CU_SINGLE
-        jsr cp_compile
+        jsl cp_compile_l
         lda #RECURSION_LIMIT
         sta vm_limit
         jsr vm_run
@@ -326,6 +326,7 @@ op_gt:  .byte ">",0
 op_ge:  .byte ">=",0
 
 e_memory: .byte "MemoryError",0
+e_closure: .byte "SyntaxError: closures are not supported yet ('",1,"' is a local of an enclosing function)",0
 e_star2: .byte "SyntaxError: multiple starred expressions in assignment",0
 e_targets: .byte "SyntaxError: too many chained assignment targets (more than 32)",0
 e_capcompile: .byte "SystemError: compiling during a capture",0

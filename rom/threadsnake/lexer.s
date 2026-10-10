@@ -90,7 +90,7 @@ lx_next:
         lda lx_paren            ; end of the source: NEWLINE, DEDENTs, EOF
         beq @closed
         ldx #e_unclosed & $FFFF
-        jmp ts_raise
+        jml ts_raise_l
 @closed:
         lda lx_lastnl
         bne @eof
@@ -272,7 +272,7 @@ lx_indent:
         rts
 @toodeep:
         ldx #e_toodeep & $FFFF
-        jmp ts_raise
+        jml ts_raise_l
 @dedent:
         sta nm_c                ; the new column
         stz lx_pend
@@ -294,7 +294,7 @@ lx_indent:
         sec
         rts
 @bad:   ldx #e_dedent & $FFFF
-        jmp ts_raise
+        jml ts_raise_l
 
 ; Carry set when the character in A is a decimal digit.
 ; Entry A16 I16; exit A16 I16. A preserved.
@@ -400,7 +400,7 @@ lx_number:
         ora tk_val+2
         beq @ok
         ldx #e_zeros & $FFFF
-        jmp ts_raise
+        jml ts_raise_l
 @ok:
         tya
         clc
@@ -410,7 +410,7 @@ lx_number:
         sta tk
         rts
 @bad:   ldx #e_syntax & $FFFF
-        jmp ts_raise
+        jml ts_raise_l
 
 ; tk_val = tk_val * 10, or OverflowError when that passes $40000000.
 ; Entry A16 I16; exit A16 I16. A clobbered.
@@ -450,7 +450,7 @@ lx_toobig:
         bne lx_ovf
 @ok:    rts
 lx_ovf: ldx #e_overflow & $FFFF
-        jmp ts_raise
+        jml ts_raise_l
 
 ; A name or keyword.
 ; Entry A16 I16; exit A16 I16. A, X, Y, p1, p2 clobbered.
@@ -472,7 +472,7 @@ lx_name:
         adc lx_pos
         sta lx_pos
         tya
-        jsr ts_intern
+        jsl ts_intern_l
         cmp #KW_N
         bcs @name
         adc #T_KW
@@ -494,12 +494,12 @@ lx_string:
         cmp #HEAP_BANK_END-16
         bcc @fits
         ldx #e_memory & $FFFF
-        jmp ts_raise
+        jml ts_raise_l
 @fits:  clc
         adc #6+3
         and #$FFFC
         ldx #TY_STR
-        jsr ts_alloc
+        jsl ts_alloc_l
         ldy #4
         lda lx_n
         sta [p0],y
@@ -655,7 +655,7 @@ lx_strscan:
         lda lx_line
         sta err_n
         ldx #e_unterminated & $FFFF
-        jmp ts_raise
+        jml ts_raise_l
 @hexdig:                        ; the next hex digit -> A (0-15)
         lda [lx_pos],y
         and #$00FF
@@ -674,7 +674,7 @@ lx_strscan:
 @badx:  lda lx_line
         sta err_n
         ldx #e_xescape & $FFFF
-        jmp ts_raise
+        jml ts_raise_l
 @emit:  and #$00FF
         ldx lx_st
         beq @count
@@ -775,10 +775,10 @@ lx_operator:
         sta tk
         rts
 @nest:  ldx #e_parens & $FFFF
-        jmp ts_raise
+        jml ts_raise_l
 @unmatched:
         ldx #e_unmatched & $FFFF
-        jmp ts_raise
+        jml ts_raise_l
 
 ; character, its token, its token when '=' follows (0: none).
 ; '/' is half of '//', finished in lx_operator.

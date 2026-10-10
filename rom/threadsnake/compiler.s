@@ -35,7 +35,7 @@ cp_compile:
         and #TSF_CAPTURE
         beq @free
         ldx #e_capcompile & $FFFF
-        jmp ts_raise
+        jml ts_raise_l
 @free:  lda #$0000              ; no comprehension names (an error may have
         sta f:cp_cmapn          ; left some)
         sta f:cp_cbase
@@ -103,7 +103,7 @@ cp_stmt:
 @k3:     cmp #T_INDENT
         bne @k4
         ldx #e_indent & $FFFF
-        jmp ts_raise
+        jml ts_raise_l
 @k4:     cmp #T_NEWLINE
         bne cp_simple_line
         jmp lx_next
@@ -146,7 +146,7 @@ cp_suite:
         cmp #T_COLON
         beq @colon
         ldx #e_colon & $FFFF
-        jmp ts_raise
+        jml ts_raise_l
 @colon: jsr lx_next
         lda tk
         cmp #T_NEWLINE
@@ -155,18 +155,18 @@ cp_suite:
         lda tk
         cmp #T_INDENT
         beq @block
-        jsr ts_err_begin        ; IndentationError: expected an indented
-        ldx #e_block & $FFFF    ; block after 'if' statement on line N
-        jsr ts_puts
+        jsl ts_err_begin_l        ; IndentationError: expected an indented
+        ldx #s_block & $FFFF    ; block after 'if' statement on line N
+        jsl ts_puts_fd
         ldx cp_sk
         lda cp_sk_names,x
         tax
-        jsr ts_puts
+        jsl ts_puts_fd
         ldx #s_online & $FFFF
-        jsr ts_puts
+        jsl ts_puts_fd
         lda cp_sl
-        jsr ts_putdec
-        jmp ts_err_end
+        jsl ts_putdec_l
+        jml ts_err_end_l
 @block: jsr lx_next
 @l:     jsr cp_stmt
         lda tk
@@ -177,8 +177,7 @@ cp_suite:
 cp_sk_names:
         .word s_sk_if & $FFFF, s_sk_elif & $FFFF, s_sk_else & $FFFF
         .word s_sk_while & $FFFF, s_sk_def & $FFFF, s_sk_for & $FFFF
-e_closure: .byte "SyntaxError: closures are not supported yet ('",1,"' is a local of an enclosing function)",0
-e_block: .byte "IndentationError: expected an indented block after ",0
+s_block: .byte "IndentationError: expected an indented block after ",0
 s_sk_if: .byte "'if' statement",0
 s_sk_elif: .byte "'elif' statement",0
 s_sk_else: .byte "'else' statement",0
@@ -207,7 +206,7 @@ cp_simple:
         jmp lx_next
 @outside:
         ldx #e_break & $FFFF
-        jmp ts_raise
+        jml ts_raise_l
 @nobreak:
         cmp #T_KW+KW_CONTINUE
         bne @nocont
@@ -215,7 +214,7 @@ cp_simple:
         cmp #$FFFF
         bne @cont
         ldx #e_continue & $FFFF
-        jmp ts_raise
+        jml ts_raise_l
 @cont:  jsr cp_jump_back
         jmp lx_next
 @nocont:
@@ -235,7 +234,7 @@ cp_simple:
         cmp #CU_FUNC
         beq @ret
         ldx #e_return & $FFFF
-        jmp ts_raise
+        jml ts_raise_l
 @ret:   jsr lx_next
         jsr cp_at_end
         bcc @value
@@ -512,7 +511,7 @@ cp_scan_assign:
         cmp #CP_MARKS_END-cp_marks
         bcc @room
         ldx #e_targets & $FFFF
-        jmp ts_raise
+        jml ts_raise_l
 @room:  jsr lx_mark
         phx
         pha
@@ -641,7 +640,7 @@ cp_has_comma:
         and #$FFFE
         bra @set
 @two:   ldx #e_star2 & $FFFF
-        jmp ts_raise
+        jml ts_raise_l
 @comma: lda 1,s
         ora #$0001
         inc a
@@ -800,7 +799,7 @@ cp_primary:
 ; SyntaxError: cannot assign to expression.
 cp_syntax_assign:
         ldx #e_assign & $FFFF
-        jmp ts_raise
+        jml ts_raise_l
 
 ; del TARGET, ...: names, subscripts, bracketed lists of them.
 ; Entry A16 I16, tk = del; exit A16 I16.
@@ -885,7 +884,7 @@ cp_retract:
         jsr cp_isbare
         bcs @ok
         ldx #e_assign & $FFFF
-        jmp ts_raise
+        jml ts_raise_l
 @ok:    lda cp_bare_at
         sta cu_code
         dec cu_depth
@@ -1154,7 +1153,7 @@ cp_def:
 @dup:   lda tk_val
         sta err_name
         ldx #e_dupparam & $FFFF
-        jmp ts_raise
+        jml ts_raise_l
 @syntax:
         jmp cp_syntax
 
@@ -1644,7 +1643,7 @@ cp_args:
 @kwt:   xba                     ; the names: a tuple of name cells
         and #$00FF
         pha                     ; (1,s: how many)
-        jsr tp_new
+        jsl tp_new_l
         lda f:cp_kwtop          ; (they go: the top comes back down)
         sec
         sbc 1,s
@@ -1971,7 +1970,7 @@ cp_starters_end:
 ; SyntaxError: invalid syntax.
 cp_syntax:
         ldx #e_syntax & $FFFF
-        jmp ts_raise
+        jml ts_raise_l
 
 ; tk_val = -tk_val (a literal after unary minus).
 ; Entry A16 I16; exit A16 I16. A clobbered.
@@ -2263,7 +2262,7 @@ cp_add_const:
 ; MemoryError: the program is too big for the compiler's tables.
 cp_toolong:
         ldx #e_toolong & $FFFF
-        jmp ts_raise
+        jml ts_raise_l
 
 ; Emit LOAD_CONST None; RETURN.
 ; Entry A16 I16; exit A16 I16.
@@ -2293,7 +2292,7 @@ cp_stack_check:
         bcc @deep
         rts
 @deep:  ldx #e_compiler_depth & $FFFF
-        jmp ts_raise
+        jml ts_raise_l
 
 ; ---- units -----------------------------------------------------------------
 
@@ -2409,7 +2408,7 @@ cp_finish:
         lda f:(cp_fixups & $FF0000)+2,x
         sta err_name
         ldx #e_closure & $FFFF
-        jmp ts_raise
+        jml ts_raise_l
 @notlocal:
         plx
         phx
@@ -2459,7 +2458,7 @@ cp_finish:
 @big2:  jmp cp_toolong
 @nb:
         ldx #TY_CODE
-        jsr ts_alloc
+        jsl ts_alloc_l
         M8
         ldy #CO_VERSION
         lda #TS_BC_VERSION
@@ -2509,7 +2508,7 @@ cp_finish:
         lda cu_nk
         asl a
         asl a
-        jsr ts_copy
+        jsl ts_copy_l
         lda cu_nk               ; the local names
         asl a
         asl a
@@ -2522,7 +2521,7 @@ cp_finish:
         sta p1+2
         lda cu_nloc
         asl a
-        jsr ts_copy
+        jsl ts_copy_l
         lda p0                  ; the bytecode
         clc
         adc cp_t
@@ -2532,21 +2531,7 @@ cp_finish:
         lda #^cp_code
         sta p1+2
         lda cp_n
-        jmp ts_copy
+        jsl ts_copy_l
+        rts
 @big:   jmp cp_toolong
 
-; Copy A bytes (rounded up to even) from [p1] to [p2].
-; Entry A16 I16; exit A16 I16. A, Y clobbered.
-ts_copy:
-        inc a
-        and #$FFFE
-        beq @x
-        sta cp_cn
-        ldy #$0000
-@l:     lda [p1],y
-        sta [p2],y
-        iny
-        iny
-        cpy cp_cn
-        bne @l
-@x:     rts

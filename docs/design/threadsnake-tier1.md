@@ -211,6 +211,17 @@ use it to make disks for the real machine.
   (`rom::image`, the vectors, the tests) and gives Threadsnake banks
   `$FC-$FE`. On real hardware that fits a ROM 03-style board only. The 56 KB
   tripwire above becomes "`$FC-$FE` full".
+- **Done in T1 (mailbox #31), ahead of T2:** the image is 256 KB
+  (`rom::ROM_BASE` = `$FC0000`). The lexer, compiler and the compiling half
+  of comprehensions run from `$FD` with DBR = `$FD`; the rest stays in `$FE`.
+  `seam.s` holds the only crossings: long veneers (`jsl`/`rtl`) that set DBR
+  for the callee and restore the caller's, so across one only C and the
+  registers carry a result. ts_raise's messages all live in `$FE`. A test
+  (`threadsnake_never_names_another_banks_label_short`) refuses a short
+  operand, branch or `.word` naming another bank's label, and a message
+  outside `$FE`. The seam costs one level of unary nesting (887, was 888).
+  The next code to move, when `$FE` fills, is another self-contained layer
+  behind veneers of its own; `$FC` is empty.
 - **Direct page:** new interpreter state goes in a second scratch area in bank
   `$03`, reached with long addressing, never in the full direct page.
 - **Heap growth:** list, dict and set storage grows by reallocation, and stays

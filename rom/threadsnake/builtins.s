@@ -349,7 +349,7 @@ bi_run:
         lda #^ts_program
         sta p1+2
         lda #CU_MODULE
-        jsr cp_compile
+        jsl cp_compile_l
         pla                     ; OP_CALL's jsr: the module's frame replaces it
         lda p0
         sta p1

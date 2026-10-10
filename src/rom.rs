@@ -22,19 +22,21 @@ rom_files!(
     "threadsnake/repl.s",
     "threadsnake/objects.s",
     "threadsnake/gc.s",
-    "threadsnake/lexer.s",
-    "threadsnake/compiler.s",
     "threadsnake/vm.s",
     "threadsnake/builtins.s",
     "threadsnake/containers.s",
     "threadsnake/slices.s",
     "threadsnake/hash.s",
-    "threadsnake/comprehensions.s",
     "threadsnake/methods.s",
     "threadsnake/dicts.s",
     "threadsnake/sets.s",
     "threadsnake/strings.s",
     "threadsnake/iters.s",
+    "threadsnake/seam.s",
+    // bank $FD
+    "threadsnake/lexer.s",
+    "threadsnake/compiler.s",
+    "threadsnake/comprehensions.s",
 );
 
 /// `SOURCE` line number (1-based) -> "file:line".
@@ -70,9 +72,14 @@ pub const TS_TORTURE: u8 = 0x08;
 pub const TS_PROGRAM: u32 = 0x02_0000;
 pub const TS_PROGRAM_LEN: usize = 0x1_0000;
 
-/// Assemble Palimpsest into a 128 KB image for banks $FE-$FF.
+/// Palimpsest is a 256 KB ROM, banks $FC-$FF, as ROM 03's (mailbox #22):
+/// Threadsnake's code fills $FD-$FE.
+pub const ROM_BASE: u32 = 0xFC_0000;
+pub const ROM_SIZE: usize = 0x4_0000;
+
+/// Assemble Palimpsest into its 256 KB image.
 pub fn image() -> Result<Vec<u8>, String> {
-    assemble(SOURCE, 0xFE_0000, 0x2_0000, 0xFF)
+    assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF)
         .map(|img| img.bytes)
         .map_err(|errs| {
             errs.iter().map(|e| format!("{}: {}", source_line(e.line), e.msg)).collect::<Vec<_>>().join("\n")
@@ -144,21 +151,90 @@ mod tests {
         screen(m).iter().any(|l| l.contains(needle))
     }
 
+    /// Offset in the image of bank $FF's byte `a` (the image starts at $FC).
+    const FF: usize = 0x3_0000;
+
     #[test]
     fn assembles_with_vectors_in_place() {
         let rom = image().unwrap();
-        let reset = u16::from_le_bytes([rom[0x1_FFFC], rom[0x1_FFFD]]);
+        assert_eq!(rom.len(), 0x4_0000, "256 KB, banks $FC-$FF (mailbox #22, #31)");
+        let reset = u16::from_le_bytes([rom[FF + 0xFFFC], rom[FF + 0xFFFD]]);
         assert_eq!(reset, 0xD000);
-        assert_eq!(rom[0x1_C601], 0x20, "Disk II signature byte");
-        assert_eq!(rom[0x1_FDED], 0x4C, "COUT entry is a JMP");
+        assert_eq!(rom[FF + 0xC601], 0x20, "Disk II signature byte");
+        assert_eq!(rom[FF + 0xFDED], 0x4C, "COUT entry is a JMP");
+    }
+
+    /// Threadsnake spans two code banks: the lexer and compiler in $FD,
+    /// everything else in $FE, joined by the long veneers in seam.s.
+    #[test]
+    fn the_compiler_runs_from_its_own_bank() {
+        let img = assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF).unwrap();
+        for s in ["cp_compile", "lx_next", "cp_comp", "cp_compile_l"] {
+            assert_eq!(img.symbols[s] >> 16, 0xFD, "{s}");
+        }
+        for s in ["vm_push", "ts_alloc", "ts_raise", "op_list_append", "ts_alloc_l"] {
+            assert_eq!(img.symbols[s] >> 16, 0xFE, "{s}");
+        }
+    }
+
+    /// Code in one bank names another bank's label only through a long
+    /// operand (jsl/jml, f:) or as an immediate: a jsr/jmp, a branch, an
+    /// absolute data operand or a .word dispatch entry would land in its own
+    /// bank instead. The assembler ignores bank bits there, so this checks.
+    /// And an error message (e_*) lives in $FE, where ts_raise reads it.
+    #[test]
+    fn threadsnake_never_names_another_banks_label_short() {
+        let img = assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF).unwrap();
+        let label_bank = |id: &str| img.symbols.get(id).copied().filter(|&v| v >= 0xFC_0000).map(|v| v >> 16);
+        let mut bad = Vec::new();
+        for (name, text) in FILES.iter().filter(|(n, _)| n.starts_with("threadsnake/")) {
+            let mut bank = None;
+            for (n, raw) in text.lines().enumerate() {
+                let code = raw.split(';').next().unwrap().trim();
+                if let Some(org) = code.strip_prefix(".org") {
+                    bank = u32::from_str_radix(org.trim().trim_start_matches('$'), 16).ok().map(|v| v >> 16);
+                    continue;
+                }
+                let code = match code.split_once(':') {
+                    Some((l, rest)) if !l.contains(' ') && !l.is_empty() && !["f", "a", "z"].contains(&l) => rest.trim(),
+                    _ => code,
+                };
+                if let Some(l) = raw.split(':').next().filter(|l| !l.contains(' ') && !l.starts_with(';') && !l.is_empty()) {
+                    if bank.is_none() { bank = label_bank(l.trim_start_matches('@')); }
+                }
+                let (mn, operand) = code.split_once(char::is_whitespace).map_or((code, ""), |(m, o)| (m, o.trim()));
+                let mn = mn.to_ascii_lowercase();
+                // ts_raise reads its message from $FE, whoever raises.
+                if let Some(msg) = operand.strip_prefix('#').filter(|o| o.starts_with("e_")) {
+                    let id: String = msg.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                    if label_bank(&id).is_some_and(|b| b != 0xFE) {
+                        bad.push(format!("{name}:{}: {}  (a message outside $FE)", n + 1, raw.trim()));
+                    }
+                }
+                if operand.is_empty() || ["jsl", "jml"].contains(&mn.as_str()) || operand.starts_with(['#', '[']) || operand.starts_with("f:") {
+                    continue;
+                }
+                if mn.starts_with('.') && mn != ".word" {
+                    continue;
+                }
+                for ident in operand.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '@')).filter(|s| !s.is_empty() && !s.starts_with('@')) {
+                    if let (Some(here), Some(there)) = (bank, label_bank(ident)) {
+                        if here != there {
+                            bad.push(format!("{name}:{}: {}  (${there:02X}'s label from ${here:02X})", n + 1, raw.trim()));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 
     #[test]
     fn inverse_gcr_table_matches_the_encoder() {
         let rom = image().unwrap();
         for (i, &n) in GCR62.iter().enumerate() {
-            assert_eq!(rom[0x1_C900 + n as usize], i as u8, "nibble {n:02X}");
-            assert_eq!(rom[0x1_C800 + i], n);
+            assert_eq!(rom[FF + 0xC900 + n as usize], i as u8, "nibble {n:02X}");
+            assert_eq!(rom[FF + 0xC800 + i], n);
         }
     }
 
@@ -556,7 +632,7 @@ mod tests {
 
     #[test]
     fn keyq_symbols_match_the_source() {
-        let img = assemble(SOURCE, 0xFE_0000, 0x2_0000, 0xFF).unwrap();
+        let img = assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF).unwrap();
         assert_eq!(img.symbols["kqhead"], KEYQ_HEAD as u32);
         assert_eq!(img.symbols["kqtail"], KEYQ_TAIL as u32);
         assert_eq!(img.symbols["kqbuf"], KEYQ_BUF as u32);
@@ -577,7 +653,7 @@ mod tests {
     /// without `f:` (absolute, so bank $FE too).
     #[test]
     fn threadsnake_operands_suit_native_mode() {
-        let img = assemble(SOURCE, 0xFE_0000, 0x2_0000, 0xFF).unwrap();
+        let img = assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF).unwrap();
         let no_data = ["jsr", "jmp", "jsl", "jml", "brl", "bra", "bcc", "bcs", "beq", "bne", "bmi", "bpl", "bvc", "bvs", "pea", "mvn", "mvp"];
         let mut bad = Vec::new();
         for (name, text) in FILES.iter().filter(|(n, _)| n.starts_with("threadsnake/") && !n.ends_with("bridge.s")) {
@@ -693,7 +769,7 @@ mod tests {
 
     #[test]
     fn threadsnake_symbols_match_the_source() {
-        let img = assemble(SOURCE, 0xFE_0000, 0x2_0000, 0xFF).unwrap();
+        let img = assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF).unwrap();
         assert_eq!(img.symbols["ts_dp"], TS_DP as u32);
         assert_eq!(TS_DP as u32 + img.symbols["ts_flags"], TS_FLAGS as u32);
         assert_eq!(img.symbols["TSF_SERIAL"], TS_SERIAL as u32);

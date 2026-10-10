@@ -87,7 +87,7 @@ exactly. Example: `tests/threadsnake/errors_assign.py`.
 ## Expressions nest as deep as the native stack allows
 
 The compiler recurses on the 65816's stack ($0900-$1FFF). A chain of
-unary operators compiles up to about 880 deep (888 minus signs in front
+unary operators compiles up to about 880 deep (887 minus signs in front
 of a call is the last that works; `tests/threadsnake/gc_deep_compile.py`);
 deeper stops with `RecursionError: maximum recursion depth exceeded
 during compilation`. CPython's parser goes further. Brackets stop at 200

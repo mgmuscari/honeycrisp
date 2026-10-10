@@ -94,8 +94,13 @@ lcrom   = $C082
 iwmdata = $C0EC         ; slot 6 IWM: Q6L = read data
 
 ; =====================================================================
-; Bank $FE: free. A signature so a memory dump shows what this is.
+; A 256 KB ROM, banks $FC-$FF (as ROM 03's). $FC is free; $FD and $FE
+; are Threadsnake's (rom/threadsnake/seam.s). A signature at the start of
+; each so a memory dump shows what this is.
 ; =====================================================================
+        .org $FC0000
+        .ascii "PALIMPSEST homebrew IIgs ROM -- no Apple code inside"
+        .byte 0
         .org $FE0000
         .ascii "PALIMPSEST homebrew IIgs ROM -- no Apple code inside"
         .byte 0

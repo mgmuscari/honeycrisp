@@ -1192,3 +1192,94 @@ s_was:  .byte " was given",0
 s_missing: .byte "missing ",0
 s_required: .byte " required positional argument",0
 s_and:  .byte "and ",0
+
+; ---- comprehensions' appends (compiled by comprehensions.s) -----------------
+
+; [list (d cells) v] -> [list (d cells)]: append v (u8 d).
+op_list_append:
+        jsr cm_target
+        jsr t0_p1
+        jsr ls_append
+        bra cm_done
+; [set (d cells) v] -> [set (d cells)]: add v.
+op_set_add:
+        jsr cm_target
+        lda t0
+        sta t3
+        lda t0+2
+        sta t3+2
+        lda t1
+        sta t0
+        lda t1+2
+        sta t0+2
+        jsr ht_add
+        bra cm_done
+; [dict (d cells) k v] -> [dict (d cells)]: d[k] = v.
+op_map_add:
+        lda vm_sp               ; t0 = k, t1 = v
+        sec
+        sbc #8
+        sta p2
+        lda vm_sp+2
+        sta p2+2
+        lda [p2]
+        sta t0
+        ldy #2
+        lda [p2],y
+        sta t0+2
+        iny
+        iny
+        lda [p2],y
+        sta t1
+        iny
+        iny
+        lda [p2],y
+        sta t1+2
+        ldy #1                  ; t3 = the dict, d cells under them
+        lda [vm_ip],y
+        and #$00FF
+        inc a
+        inc a
+        jsr cm_cell
+        sta t3
+        stx t3+2
+        jsr ht_add
+        jsr vm_drop
+cm_done:
+        jsr vm_drop             ; (the value: a root until here)
+        jmp vm_next2
+
+; t0 = the container d cells under the top, t1 = the top (left there).
+; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
+cm_target:
+        jsr vm_peek_t0
+        lda t0
+        sta t1
+        lda t0+2
+        sta t1+2
+        ldy #1
+        lda [vm_ip],y
+        and #$00FF
+        inc a
+        jsr cm_cell
+        sta t0
+        stx t0+2
+        rts
+
+; A, X = the cell A + 1 cells below the top of the VM stack (low, high).
+; Entry A16 I16; exit A16 I16. Y, p2 clobbered.
+cm_cell:
+        inc a
+        asl a
+        asl a
+        eor #$FFFF
+        sec
+        adc vm_sp
+        sta p2
+        lda vm_sp+2
+        sta p2+2
+        ldy #2
+        lda [p2],y
+        tax
+        lda [p2]
+        rts

@@ -170,7 +170,7 @@ fn peek32(r: &mut Repl, addr: u32) -> u32 {
 /// before it starts and records the free bytes in gc_free.
 #[test]
 fn gc_stress_gives_the_heap_back() {
-    let img = honeycrisp::asm::assemble(honeycrisp::rom::SOURCE, 0xFE_0000, 0x2_0000, 0xFF).unwrap();
+    let img = honeycrisp::asm::assemble(honeycrisp::rom::SOURCE, honeycrisp::rom::ROM_BASE, honeycrisp::rom::ROM_SIZE, 0xFF).unwrap();
     let (free, count) = (img.symbols["gc_free"], img.symbols["gc_count"]);
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let stress = std::fs::read_to_string(dir.join("tests/threadsnake/gc_stress.py")).unwrap();

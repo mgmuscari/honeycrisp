@@ -449,6 +449,22 @@ int_print:
         bne @l
         rts
 
+; Copy A bytes (rounded up to even) from [p1] to [p2].
+; Entry A16 I16; exit A16 I16. A, Y clobbered.
+ts_copy:
+        inc a
+        and #$FFFE
+        beq @x
+        sta cp_cn
+        ldy #$0000
+@l:     lda [p1],y
+        sta [p2],y
+        iny
+        iny
+        cpy cp_cn
+        bne @l
+@x:     rts
+
 ; ---- operators --------------------------------------------------------------
 
 ; r0 = t0 <operation A> t1, A = B_*. Raises TypeError, ZeroDivisionError

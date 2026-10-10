@@ -6,14 +6,16 @@
 ; sources: a direct-page symbol used before it is defined is sized
 ; absolute by the assembler, so every direct-page name lives here.
 ;
-; Conventions, everywhere in bank $FE:
-;   * native mode, D = ts_dp ($0800), DBR = $FE (so tables in this bank
-;     can be read with absolute addressing), S in $0900-$1FFF.
+; Conventions, everywhere in Threadsnake's code banks ($FE: the VM and
+; everything a program runs; $FD: the lexer and compiler; seam.s joins
+; them):
+;   * native mode, D = ts_dp ($0800), DBR = the code's own bank (so its
+;     tables can be read with absolute addressing), S in $0900-$1FFF.
 ;   * M and X are 16-bit unless a routine's comment says otherwise. Each
 ;     routine's comment states its widths on entry and exit; `.a16/.i16`
 ;     follow every `rep`/`sep` (the macros below keep them together).
 ;   * bank 0 above the direct page is reached only with long (f:)
-;     addressing, because DBR is $FE.
+;     addressing, because DBR is a ROM bank.
 ;   * Palimpsest's I/O is called only through the bridge (bridge.s).
 ;   * a heap object never crosses a bank boundary, so arithmetic on the
 ;     low 16 bits of a pointer into one object never needs a carry.
