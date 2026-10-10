@@ -118,6 +118,10 @@ impl Machine {
     /// Where the guest's mouse firmware has the pointer: the slot 4 mouse
     /// screen holes ($047C/$057C X, $04FC/$05FC Y), which GS/OS keeps in
     /// super hi-res pixels (0-639 x 0-199 in 640 mode). None outside SHR.
+    /// Read from physical bank 0. The agent's observation (profile.rs) reads
+    /// the same bytes through the bus (READ_MEM), where 80STORE/PAGE2 or
+    /// RAMRD could redirect page 4 to aux; on the GS/OS desktop they don't,
+    /// and the P5 Finder test asserts the two agree at every look.
     pub fn guest_pointer(&self) -> Option<(u16, u16)> {
         if self.sys.video.newvideo & 0x80 == 0 { return None; }
         let f = &self.sys.mem.fast;

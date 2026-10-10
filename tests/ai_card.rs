@@ -1672,6 +1672,10 @@ fn p5_the_agent_works_the_finder_with_the_mouse() {
     let file_title = |m: &Machine| dark(m, 76..104, 18..27);
     let (mut asked, mut pending, mut frames, mut ends) = (Vec::<String>::new(), None, 0usize, 0);
     let (mut icon0, mut light, mut window0, mut title0) = (0, 0, 0, 0);
+    // The double-click through the real loop: its MOUSE_TOs (five round
+    // trips: propose, card, pump, feed, read, verdict) and the frames at
+    // which the guest was sent each press.
+    let (mut doubles, mut presses, mut button) = (0, Vec::new(), false);
     let t = std::time::Instant::now();
     while ends < 2 {
         assert!(t.elapsed().as_secs() < 120, "stalled after {} requests, {ends} ends", asked.len());
@@ -1679,7 +1683,11 @@ fn p5_the_agent_works_the_finder_with_the_mouse() {
         frames += 1;
         feed_keyboard(&mut m, 4);
         feed_mouse(&mut m, 4);
-        match pump(&mut m, 4) {
+        if asked.len() == 3 && m.sys.adb.mouse_button() && !button { presses.push(frames); }
+        button = m.sys.adb.mouse_button();
+        let step = pump(&mut m, 4);
+        if asked.len() == 3 && matches!(step, Step::Pointed(..)) { doubles += 1; }
+        match step {
             Step::Done(_) => {
                 ends += 1;
                 release_input(&mut m);
@@ -1694,6 +1702,15 @@ fn p5_the_agent_works_the_finder_with_the_mouse() {
         // The user text of each request (beside it, the screenshot).
         if pending.is_none() { pending = got.try_recv().ok().map(|b| b["messages"][1]["content"][0]["text"].as_str().unwrap_or_default().to_string()); }
         let Some(text) = pending.take() else { continue };
+        // The pointer the model is told is the one the driver steers by
+        // (the observation reads $00:047C through the bus, guest_pointer
+        // reads physical memory: mailbox #43).
+        if let Some(told) = text.lines().find_map(|l| l.strip_prefix("Mouse pointer: ")) {
+            let (gx, gy) = m.guest_pointer().expect("super hi-res");
+            let x = if m.sys.mem.slow[0x1_9D00 + gy as usize] & 0x80 != 0 { gx } else { 2 * gx };
+            let steered = format!("x {}, y {}", 32 + x, 2 * (16 + gy));
+            assert_eq!(told, steered, "request {}", asked.len());
+        }
         // Each request comes after the last action has played out: check it.
         match asked.len() {
             // The first look is at power-on: the model waits for the Finder.
@@ -1709,7 +1726,17 @@ fn p5_the_agent_works_the_finder_with_the_mouse() {
                 assert!(text.contains("Mouse pointer: x 601, y 96"), "the pointer, in screenshot pixels: {text}");
                 assert!(icon(&m) > light + 50, "System.Disk selected: {light} -> {} dark", icon(&m));
             }
-            3 => assert!(window(&m) < window0 / 4, "its window opened: {window0} -> {} dark", window(&m)),
+            3 => {
+                assert!(window(&m) < window0 / 4, "its window opened: {window0} -> {} dark", window(&m));
+                assert_eq!(doubles, 5, "move, down, up, down, up: each through the loop");
+                assert_eq!(presses.len(), 2, "two presses: {presses:?}");
+                // Against the Finder's double-click time: it took these as
+                // one double-click (the window opened). 30 frames is a loose
+                // bound on the driver's gap, not the Finder's setting.
+                let gap = presses[1] - presses[0];
+                eprintln!("double-click: presses {gap} frames apart");
+                assert!(gap <= 30, "presses {gap} frames apart");
+            }
             4 => title0 = file_title(&m), // a new session, after a grant mid-session
             5 => {
                 assert!(text.contains("down 89 45: executed"), "the mouse still works after the follow-up's grant: {text}");
