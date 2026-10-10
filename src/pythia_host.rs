@@ -344,10 +344,14 @@ pub fn follow_up_prompt(message: &str, goal: &str, outcome: &str) -> String {
 }
 
 /// Start another agent session on `slot`'s card after the last one ended:
-/// grant `caps` again, give the agent back its way to type (the Applesoft
-/// key hook, or the ADB keyboard), and send `prompt`.
+/// grant `caps` if the card no longer has them (after /RST), give the agent
+/// back its way to type (the Applesoft key hook, or the ADB keyboard), and
+/// send `prompt`. Granting again otherwise would revoke: the trust window
+/// closed at the session's first proposal, and against a closed window a
+/// grant's caps write clears CAPS.
 pub fn follow_up(m: &mut Machine, slot: u8, caps: u8, keyboard: bool, prompt: &str) {
-    grant(m, slot, caps);
+    let dev = 0xC080 + 0x10 * slot as u32;
+    if with_card(m, slot, |m| m.sys.read(dev + 8)) & caps != caps { grant(m, slot, caps); }
     if keyboard { use_hardware_keyboard(m) } else { install_input_hook(m) }
     request(m, slot, op::PROMPT, prompt.as_bytes());
     request(m, slot, op::AGENT, b"");
@@ -1324,5 +1328,19 @@ mod tests {
         assert!(seen.len() >= 10, "a long move: {} reports", seen.len());
         assert_eq!(results(&got), [(0, 0)]);
         assert_eq!(m.guest_pointer(), Some((639, 199)));
+    }
+
+    #[test]
+    fn a_follow_up_keeps_the_capabilities_the_session_had() {
+        // The trust window closes at the first proposal until /RST; against
+        // a closed window a grant's caps write revokes. Re-granting for a
+        // follow-up left the new session with no CAP_INPUT at all.
+        let (mut m, got) = mouse_machine(vec![mouse_to(232, 116, false)]);
+        let mut seen = Vec::new();
+        for _ in 0..30 { m.run_frame(); feed_mouse(&mut m, 4); pump(&mut m, 4); firmware(&mut m, &mut seen); }
+        assert_eq!(results(&got), [(0, 0)], "the first session's proposal closed the window");
+        follow_up(&mut m, 4, CAP_INPUT, true, "and now?");
+        let dev = 0xC0C0;
+        assert_eq!(with_card(&mut m, 4, |m| m.sys.read(dev + 8)), CAP_INPUT, "still granted");
     }
 }
