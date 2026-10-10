@@ -606,6 +606,41 @@ mod tests {
     }
 
     #[test]
+    fn a_move_that_stops_short_says_where_the_pointer_stopped() {
+        // The driver's DID_NOT_ARRIVE (a bounded drag, a scaled mouse): the
+        // history names where the pointer ended, and nothing more is pressed.
+        struct Short(Script);
+        impl Env for Short {
+            fn cancelled(&self) -> bool { false }
+            fn panel(&mut self, k: Kind, t: String) { self.0.panel(k, t) }
+            fn emit(&mut self, e: Event) { self.0.emit(e) }
+            fn propose(&mut self, a: Action) -> Result<Verdict, String> {
+                self.0.proposals.push(a.clone());
+                Ok(match a {
+                    Action::MouseTo { .. } => (3, crate::pythia_host::DID_NOT_ARRIVE, vec![]),
+                    Action::ReadMem { addr, len } => {
+                        let mut d = vec![0; len as usize];
+                        match addr { 0x047C => { d[0] = 0x00; d[0x80] = 100; } 0x057C => d[0] = 2, _ => d.fill(0x80) } // (512, 100), 640 mode
+                        (0, 0, d)
+                    }
+                    _ => (0, 0, vec![]),
+                })
+            }
+            fn complete(&mut self, s: &str, u: &str, f: Option<&Frame>, sc: &serde_json::Value) -> Result<(String, String), String> { self.0.complete(s, u, f, sc) }
+            fn summarize(&mut self, g: &str, o: &str) -> Result<String, String> { self.0.summarize(g, o) }
+            fn settle(&mut self) {}
+            fn look(&mut self) -> (Option<Frame>, u8) { (None, 0) }
+            fn sleep(&mut self, _d: Duration) {}
+        }
+        let replies = [mouse_reply("click", "600 100"), DONE.into()];
+        let mut env = Short(Script::new(&replies.iter().map(String::as_str).collect::<Vec<_>>()));
+        let mut m = Machine::new(cfg());
+        assert_eq!(m.run(&mut env, &mut Keyboard::default()), Ok(()));
+        assert!(env.0.asked[1].contains("click 600 100: stopped at 544 232"), "{}", env.0.asked[1]);
+        assert_eq!(env.0.proposals.iter().filter(|a| matches!(a, Action::MouseTo { .. })).count(), 1, "the press never sent");
+    }
+
+    #[test]
     fn down_before_the_pointer_was_put_anywhere_asks_for_a_point() {
         let replies = [mouse_reply("down", ""), DONE.into()];
         let mut env = Script::new(&replies.iter().map(String::as_str).collect::<Vec<_>>());

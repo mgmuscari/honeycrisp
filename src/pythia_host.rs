@@ -128,6 +128,7 @@ pub fn release_input(m: &mut Machine) {
     m.agent_keys = None;
     m.agent_mouse.clear();
     m.agent_mouse_wait = 0;
+    m.agent_mouse_steer = (0, u32::MAX, 0);
     // Only if our hook is installed: disk software owns KSW otherwise.
     if m.sys.mem.fast[0x38] == HOOK as u8 && m.sys.mem.fast[0x39] == (HOOK >> 8) as u8 {
         m.sys.mem.fast[0x38] = m.sys.mem.fast[KSW_SAVED as usize];
@@ -244,6 +245,10 @@ pub fn reset(m: &mut Machine, session: Option<u8>) {
 /// Frames a mouse proposal may wait for the guest to read its reports
 /// before the driver decides nothing is reading the mouse (~2 s).
 pub const MOUSE_HOLD: u32 = 120;
+/// A move that gets no closer over this many reports, or isn't there after
+/// this many frames, ends as DID_NOT_ARRIVE.
+pub const MOUSE_STALL_REPORTS: u32 = 64;
+pub const MOUSE_STEER_FRAMES: u32 = 240;
 
 /// Carry out the agent's MOUSE_TO proposals, oldest first: steer the
 /// pointer there with the button as it is, then send the new button state
@@ -257,16 +262,27 @@ pub fn feed_mouse(m: &mut Machine, slot: u8) {
     let Some(&(seq, x, y, button)) = m.agent_mouse.front() else { return };
     if killed(m, slot) { return drop_agent_input(m); }
     let mut verdict = None;
+    m.agent_mouse_steer.0 += 1;
     if m.sys.adb.mouse_idle() {
         // The guest has read every report: the hold counts unread frames.
         m.agent_mouse_wait = 0;
-        let arrived = match (m.guest_pointer(), m.guest_target(x, y)) {
-            (Some((gx, gy)), Some((tx, ty))) => (gx as i32 - tx).abs() <= 1 && (gy as i32 - ty).abs() <= 1,
-            _ => true,
+        let off = match (m.guest_pointer(), m.guest_target(x, y)) {
+            (Some((gx, gy)), Some((tx, ty))) => Some(((gx as i32 - tx).abs(), (gy as i32 - ty).abs())),
+            _ => None,
         };
+        let arrived = off.is_none_or(|(dx, dy)| dx <= 1 && dy <= 1);
         if !arrived {
-            let held = m.sys.adb.mouse_button();
-            m.mouse_to(x, y, held);
+            // Getting no closer (a bounded drag, a scaled or recentred
+            // mouse): end it rather than steer forever, and press nothing.
+            let d = off.map_or(0, |(dx, dy)| (dx + dy) as u32);
+            let (frames, best, stalls) = &mut m.agent_mouse_steer;
+            if d < *best { (*best, *stalls) = (d, 0) } else { *stalls += 1 }
+            if *stalls >= MOUSE_STALL_REPORTS || *frames >= MOUSE_STEER_FRAMES {
+                verdict = Some((3, DID_NOT_ARRIVE));
+            } else {
+                let held = m.sys.adb.mouse_button();
+                m.mouse_to(x, y, held);
+            }
         } else if button != m.sys.adb.mouse_button() {
             m.mouse_to(x, y, button);
         } else {
@@ -281,6 +297,7 @@ pub fn feed_mouse(m: &mut Machine, slot: u8) {
     let (v, why) = verdict.unwrap();
     m.agent_mouse.pop_front();
     m.agent_mouse_wait = 0;
+    m.agent_mouse_steer = (0, u32::MAX, 0);
     request(m, slot, op::RESULT, &[seq as u8, (seq >> 8) as u8, v, why]);
 }
 
@@ -425,6 +442,9 @@ pub enum Step {
 
 /// Why a key failed (the `value` of a failed verdict).
 pub const NOT_READING_INPUT: u8 = 4;
+/// Why a mouse move failed: the guest read its reports but the pointer
+/// stopped short of the target (a bounded drag, a scaled or recentred mouse).
+pub const DID_NOT_ARRIVE: u8 = 5;
 /// CTRL-C: the one key the driver puts on the hardware keyboard latch,
 /// because Applesoft checks for a break there, never through KSW.
 pub const CTRL_C: u8 = 0x03;
@@ -1116,7 +1136,12 @@ mod tests {
     /// Play the guest's mouse firmware: read every waiting ADB report and
     /// move the pointer in the screen holes, as GS/OS keeps it.
     fn firmware(m: &mut Machine, seen: &mut Vec<Report>) {
-        let d = |b: u8| ((b << 1) as i8 >> 1) as i32; // 7-bit two's complement
+        scaled_firmware(m, seen, 1);
+    }
+
+    /// `firmware` for a guest that scales each delta (acceleration, say).
+    fn scaled_firmware(m: &mut Machine, seen: &mut Vec<Report>, scale: i32) {
+        let d = |b: u8| scale * ((b << 1) as i8 >> 1) as i32; // 7-bit two's complement
         while !m.sys.adb.mouse_idle() {
             let (x, y) = (m.sys.adb.read_mouse(), m.sys.adb.read_mouse());
             let (gx, gy) = m.guest_pointer().unwrap();
@@ -1356,5 +1381,23 @@ mod tests {
         for _ in 0..20 { m.run_frame(); steps.push(pump(&mut m, 4)); }
         assert_eq!(results(&got), [(1, 0); 3]);
         assert_eq!(steps.iter().filter(|s| **s == Step::Refused).count(), 3, "and nothing else happened: {steps:?}");
+    }
+
+    #[test]
+    fn a_move_that_never_arrives_ends_and_presses_nothing() {
+        // A guest that doubles every delta reflects the pointer around the
+        // target forever (the verifier's stand-in for a bounded drag or a
+        // scaled mouse). The move must end, without its button edge.
+        let (mut m, got) = mouse_machine(vec![mouse_to(232, 116, false), mouse_to(232, 116, true)]);
+        let mut seen = Vec::new();
+        for _ in 0..400 {
+            m.run_frame();
+            feed_mouse(&mut m, 4);
+            pump(&mut m, 4);
+            scaled_firmware(&mut m, &mut seen, 2);
+        }
+        let r = results(&got);
+        assert_eq!(r.first(), Some(&(3, DID_NOT_ARRIVE)), "{r:?}");
+        assert!(seen.iter().all(|s| !s.2), "no press while it hadn't arrived: {seen:?}");
     }
 }

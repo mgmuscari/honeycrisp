@@ -73,12 +73,15 @@ pub struct Machine {
     /// (see `pythia_host::feed_mouse`).
     pub agent_mouse: std::collections::VecDeque<(u16, i32, i32, bool)>,
     pub agent_mouse_wait: u32,
+    /// Steering the first toward its target: frames so far, the closest
+    /// it has come (guest pixels, x + y), and reports since it came closer.
+    pub agent_mouse_steer: (u32, u32, u32),
 }
 
 impl Machine {
     /// `ram_banks` counts all fast RAM banks (2 = the stock 128 KB board).
     pub fn new(rom: Vec<u8>, ram_banks: usize) -> Self {
-        let mut m = Machine { cpu: Cpu::new(), sys: System::new(rom, ram_banks), mouse_button: false, key_hold: 0, agent_keys: None, agent_key_inflight: None, agent_key_wait: 0, agent_mouse: Default::default(), agent_mouse_wait: 0 };
+        let mut m = Machine { cpu: Cpu::new(), sys: System::new(rom, ram_banks), mouse_button: false, key_hold: 0, agent_keys: None, agent_key_inflight: None, agent_key_wait: 0, agent_mouse: Default::default(), agent_mouse_wait: 0, agent_mouse_steer: (0, u32::MAX, 0) };
         m.reset();
         m
     }

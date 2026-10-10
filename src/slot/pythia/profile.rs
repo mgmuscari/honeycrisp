@@ -102,6 +102,16 @@ impl Hands {
                 let mut outcome = "executed".to_string();
                 for (x, y, button) in steps {
                     let (verdict, why, _) = env.propose(Action::MouseTo { x, y, button })?;
+                    if verdict == 3 && why == crate::pythia_host::DID_NOT_ARRIVE {
+                        // The pointer stopped short (an edge, a scaled mouse):
+                        // say where, so the model can see it; nothing pressed.
+                        outcome = match guest_pointer(env, vmode::SHR) {
+                            Some((px, py)) => format!("stopped at {px} {py}"),
+                            None => "stopped short of it".into(),
+                        };
+                        env.panel(Kind::Problem, format!("the pointer {outcome}, not at the target"));
+                        break;
+                    }
                     if verdict != 0 {
                         let v = match verdict { 1 => "denied", 2 => "declined by the user", _ => "failed" };
                         env.panel(Kind::Problem, format!("{v}: mouse to {x},{y} (reason {why})"));
