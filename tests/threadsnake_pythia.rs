@@ -36,6 +36,7 @@ const SENTINEL: u32 = 0x00_07F7;
 /// session's `k` gone), and the card is still KILLED until an external
 /// /RST.
 fn kill_resets(r: &mut Repl, audit: &AuditLog, frames: u64) {
+    r.m.sys.write(0x00_C02D, r.m.sys.mem.slotromsel | 0x10); // (to reach the card)
     r.m.sys.write(0x00_C0C9, KILL_KEY);
     r.frames(frames);
     assert!(audit.entries().contains(&AuditEntry::KillReset), "the card reset the machine");
@@ -86,6 +87,7 @@ fn kill_resets_an_idle_full_control_session() {
     r.frames(2);
     // the driver's answer (a RESULT for seq 1), written as the driver would
     let s = &mut r.m.sys;
+    s.write(0x00_C02D, s.mem.slotromsel | 0x10); // (the card's ROM, for $C800)
     s.write(0x00_C0C4, 0x07);
     let p = [1u8, 0, 0, 0];
     s.read(0x00_C400);
@@ -227,17 +229,29 @@ fn kill_resets_code_that_answered_for_itself() {
     kill_resets(&mut r, &audit, 40);
 }
 
+/// $C02D's slot 4 bit, read while a program runs: at >>> the prompt's
+/// GETLN selects the card for an instant at a time to look for an attach
+/// request (bridge.s br_attkey), so a read there could land in one.
+fn slot4_while_running(r: &mut Repl) -> u8 {
+    r.type_line("while True: pass");
+    r.frames(5);
+    let v = r.m.sys.read(0x00_C02D) & 0x10;
+    r.press(3);
+    run_until(r, 200, |r| screen(&r.m).last().is_some_and(|_| r.m.sys.scc.b.tx.ends_with(b">>> ")));
+    v
+}
+
 /// Ctrl-C while serve() waits for a proposal reaches >>>, and $C02D is put
 /// back as the session found it (mailbox #38).
 #[test]
 fn ctrl_c_leaves_serve_and_puts_c02d_back() {
     let (mut r, _seen, _audit) = driving(vec![], "pythia().serve()");
     r.frames(120);
-    assert_eq!(r.m.sys.read(0x00_C02D) & 0x10, 0x10, "the session has the card");
+    assert_eq!(r.m.sys.read(0x00_C02D) & 0x10, 0x10, "the session has the card (serve() waits outside GETLN)");
     r.press(3);
     run_until(&mut r, 200, |r| screen(&r.m).iter().any(|l| l.contains("KeyboardInterrupt")));
     r.frames(10);
-    assert_eq!(r.m.sys.read(0x00_C02D) & 0x10, 0, "back as found");
+    assert_eq!(slot4_while_running(&mut r), 0, "back as found");
 }
 
 /// pythia().ask(prompt): a plain completion; $C02D unchanged across it.
@@ -247,7 +261,7 @@ fn ask_returns_the_completion() {
     run_until(&mut r, 2000, |r| screen(&r.m).iter().any(|l| l.starts_with("A: forty-two")));
     r.frames(5);
     assert!(seen.lock().unwrap().contains(&Request::Prompt(b"six times seven".to_vec())));
-    assert_eq!(r.m.sys.read(0x00_C02D) & 0x10, 0, "$C02D as found");
+    assert_eq!(slot4_while_running(&mut r), 0, "$C02D as found");
 }
 
 /// Mailbox #52 P3-a, P3-b: the user's Ctrl-C during an EXEC is never the
@@ -264,7 +278,7 @@ fn ctrl_c_during_an_exec_ends_the_session_and_cancels() {
     let res = results(&seen);
     assert_eq!(res.iter().map(|r| r.0).collect::<Vec<_>>(), [1], "no result for the interrupted EXEC: {res:?}");
     assert!(seen.lock().unwrap().contains(&Request::Cancel), "the card heard the session end");
-    assert_eq!(r.m.sys.read(0x00_C02D) & 0x10, 0, "$C02D as found");
+    assert_eq!(slot4_while_running(&mut r), 0, "$C02D as found");
 }
 
 /// Mailbox #52 P3-c: an EVAL's repr runs inside its window, so a repr that
@@ -292,4 +306,54 @@ fn hot_loops_inside_a_session() {
         run_until(&mut r, 3000, |_| { n += 1; results(&seen).len() == 2 });
         eprintln!("{code:?}: {n} frames as an EXEC");
     }
+}
+
+// ---- #54: the host starts the driver without typing ------------------------
+
+/// Boot, run `before` at >>>, insert a card proposing `actions`, and have
+/// the host ask for the driver (ATTACH).
+fn attached(before: &[&str], actions: Vec<Action>) -> (Repl, Seen) {
+    let mut r = Repl::boot().unwrap();
+    for l in before {
+        r.exec(l, 300).unwrap();
+    }
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let script = Script { out: actions.into_iter().map(Event::Propose).collect(), answer: vec![], seen: seen.clone() };
+    r.m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(script))));
+    r.m.sys.slots[4].as_mut().unwrap().request_attach();
+    (r, seen)
+}
+
+/// A program can't intercept it: `pythia` rebound, the ROM's driver still
+/// serves.
+#[test]
+fn attach_starts_the_roms_driver_whatever_pythia_is_bound_to() {
+    let (mut r, seen) = attached(&["pythia = lambda: 0"], vec![eval("6 * 7")]);
+    run_until(&mut r, 2000, |_| !results(&seen).is_empty());
+    assert_eq!(ExecResult::decode(&results(&seen)[0].2).unwrap().repr, b"42");
+}
+
+/// Only at >>>: a request made while a program runs waits for it to end.
+#[test]
+fn attach_waits_for_the_running_program() {
+    let mut r = Repl::boot().unwrap();
+    r.exec("i = 0", 100).unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let script = Script { out: [Event::Propose(eval("i"))].into(), answer: vec![], seen: seen.clone() };
+    r.m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(script))));
+    r.type_line("while i < 30000: i += 1");
+    r.type_line("");
+    r.m.sys.slots[4].as_mut().unwrap().request_attach();
+    run_until(&mut r, 3000, |_| !results(&seen).is_empty());
+    assert_eq!(ExecResult::decode(&results(&seen)[0].2).unwrap().repr, b"30000", "the program ended first");
+}
+
+/// What was typed ahead goes: a half-typed `(` doesn't corrupt anything.
+#[test]
+fn attach_drops_a_half_typed_line() {
+    let (mut r, seen) = attached(&[], vec![eval("1 + 1")]);
+    r.press(b'(');
+    run_until(&mut r, 2000, |_| !results(&seen).is_empty());
+    assert_eq!(ExecResult::decode(&results(&seen)[0].2).unwrap().repr, b"2");
+    assert!(!screen(&r.m).iter().any(|l| l.contains("Error")), "{}", screen(&r.m).join("\n"));
 }

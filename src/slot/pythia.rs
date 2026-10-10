@@ -13,10 +13,11 @@
 //! | 7 CHALLENGE | per-boot nonce for the CAPS grant | — |
 //! | 8 CAPS    | granted capabilities (b0 DMA) | grant: CHALLENGE^$FF, then the bits; any other first byte (e.g. 0) revokes all |
 //! | 9 KILL    | — | $A5: drop everything, release /IRQ, refuse all work until /RST |
+//! | A ATTACH  | b0: the host asks the IIgs's driver to start (Palimpsest's prompt reads it) | any value: taken |
 //! | E VERSION | version | — |
 //! | F ID      | 'P' | — |
 //!
-//! Reserved: registers 5, A-D and CONTROL b1-b5 read 0 and ignore writes;
+//! Reserved: registers 5, B-D and CONTROL b1-b5 read 0 and ignore writes;
 //! drivers write 0 to them, so a later version can assign them.
 //!
 //! /IRQ = CONTROL.b7 and any CAUSE bit. STATUS.b7 shows a pending event
@@ -146,6 +147,7 @@ pub mod reg {
     pub const CHALLENGE: u8 = 7;
     pub const CAPS: u8 = 8;
     pub const KILL: u8 = 9;
+    pub const ATTACH: u8 = 0xA;
     pub const VERSION: u8 = 0xE;
     pub const ID: u8 = 0xF;
 }
@@ -587,6 +589,9 @@ pub struct Pythia {
     reset_req: bool,
     /// The latest tick time seen.
     now: u64,
+    /// The host asks the IIgs to start its driver (ATTACH b0), until the
+    /// IIgs takes it (mailbox #54).
+    attach_req: bool,
 }
 
 /// Slot ROM. Every byte the ROMs and GS/OS read at startup is chosen
@@ -675,6 +680,7 @@ impl Pythia {
             code_posted: false,
             reset_req: false,
             now: 0,
+            attach_req: false,
         }
     }
 
@@ -1123,6 +1129,8 @@ impl SlotCard for Pythia {
             (reg::CHALLENGE, None) => self.challenge,
             (reg::CAPS, None) => self.caps,
             (reg::CAPS, Some(v)) => { if !self.killed { self.write_caps(v) } 0 }
+            (reg::ATTACH, None) => (self.attach_req && !self.killed) as u8,
+            (reg::ATTACH, Some(_)) => { self.attach_req = false; 0 }
             (reg::ID, None) => b'P',
             (reg::VERSION, None) => VERSION,
             _ => 0,
@@ -1152,6 +1160,10 @@ impl SlotCard for Pythia {
 
     fn reset_line(&self) -> bool {
         self.reset_req
+    }
+
+    fn request_attach(&mut self) {
+        self.attach_req = true;
     }
 
     fn debug_state(&self) -> String {
@@ -1192,6 +1204,7 @@ impl SlotCard for Pythia {
         // A reset the card caused itself (a KILL in a full-control session)
         // leaves KILLED latched, and the session full control: only an
         // external /RST (Ctrl-Reset, power) clears them.
+        self.attach_req = false;
         if !std::mem::take(&mut self.reset_req) {
             self.killed = false;
             self.code_posted = false;
@@ -1593,6 +1606,25 @@ mod tests {
         s.slots[4].as_mut().unwrap().tick(0);
         assert_eq!(s.read(0x00_C0C0) & (status::PROPOSAL | status::PENDING), 0, "nothing posted");
         assert_eq!(audit.entries(), vec![AuditEntry::Killed], "and nothing proposed or run");
+    }
+
+    /// Mailbox #54: the host's attach request waits in ATTACH b0 until the
+    /// IIgs takes it (any write); KILLED or a reset drops it.
+    #[test]
+    fn an_attach_request_waits_until_taken() {
+        let mut s = sys();
+        assert_eq!(s.read(0x00_C0CA), 0);
+        s.slots[4].as_mut().unwrap().request_attach();
+        assert_eq!(s.read(0x00_C0CA), 1);
+        assert_eq!(s.read(0x00_C0CA), 1, "a read doesn't take it");
+        s.write(0x00_C0CA, 0);
+        assert_eq!(s.read(0x00_C0CA), 0, "taken");
+        s.slots[4].as_mut().unwrap().request_attach();
+        s.reset();
+        assert_eq!(s.read(0x00_C0CA), 0, "a reset drops it");
+        s.slots[4].as_mut().unwrap().request_attach();
+        s.write(0x00_C0C9, KILL_KEY);
+        assert_eq!(s.read(0x00_C0CA), 0, "never while KILLED");
     }
 
     #[test]

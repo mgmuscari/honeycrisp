@@ -186,6 +186,16 @@ As built (T2, after U3; `rom/threadsnake/pythia.s`, in bank `$FC`):
 - **STATE** is `state()`'s text: each global (name, type, repr cut to
   60 characters), the last EXEC's output, the display mode, and the text
   page's 24 lines; the card's payload limit cuts the rest.
+- **Attach (mailbox #54).** The host starts the driver without typing:
+  `SlotCard::request_attach` sets the card's `ATTACH` register (`$A`,
+  b0; any write takes it). At `>>>` the REPL's GETLN reads keys through
+  a KSW hook (bridge.s `br_attkey`) that, while no key waits, selects
+  slot 4 for an instant, looks for the card's ID and `ATTACH`, and puts
+  `$C02D` back. On a request it takes it, empties the type-ahead and
+  ends the line; `ts_repl` drops the line and starts prelude.s's
+  `<reserve>` (the ROM's own driver, loaded if need be; rebinding
+  `pythia` doesn't intercept it). A request made while a program runs
+  waits for `>>>`. KILLED hides it; a reset drops it.
 
 ### P4. The Palimpsest profile (Rust)
 

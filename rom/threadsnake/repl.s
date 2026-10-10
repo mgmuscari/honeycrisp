@@ -39,6 +39,7 @@ ts_init:
         lda #$0000              ; (no Pythia session)
         sta f:py_live
         sta f:py_inexec  ; T3-HOOK
+        sta f:py_attreq
         jsr nm_init
         jsr ts_prelude_run
         lda #TS_MAGIC
@@ -55,7 +56,13 @@ ts_repl:
         stz rp_block
         ldx #s_prompt & $FFFF
 @read:  jsr ts_puts
-        jsl BR_GETLN            ; X = the length
+        jsl BR_GETLNP           ; X = the length (the bridge: the card may
+        lda f:py_attreq         ; ask for its driver meanwhile, mailbox #54)
+        beq @line
+        lda #$0000              ; it did: the line goes, serve()
+        sta f:py_attreq
+        jmp ts_serve
+@line:
         cpx #RP_LINE_MAX+1
         bcc @short
 @drop:  jsl BR_RDKEY            ; GETLN stopped at its buffer's end: the
@@ -108,7 +115,7 @@ ts_repl:
         bne @run
         inc rp_block
 @more:  ldx #s_more & $FFFF
-        bra @read
+        brl @read
 @run:   lda #rp_src & $FFFF
         sta p1
         lda #^rp_src
@@ -151,8 +158,11 @@ ts_resume:  ; T3-HOOK
         lda f:PY_STATUS
         M16
         lsr a
-        bcs @repl
-; serve() again: prelude.s's <reserve>() as the base frame.
+        bcc ts_serve
+@repl:  jmp ts_repl
+; serve(): prelude.s's <reserve>() as the base frame (it loads the driver
+; the first time). Never returns.
+ts_serve:
         lda #ts_stack
         tcs
         jsr ts_vmreset
@@ -170,7 +180,7 @@ ts_resume:  ; T3-HOOK
         lda #RECURSION_LIMIT
         sta vm_limit
         jsr vm_run
-@repl:  jmp ts_repl
+        jmp ts_repl
 
 ; At >>>: a Pythia session ends (Ctrl-C, an error in serve()'s own code,
 ; a KILL). The card hears it (CANCEL, so the host reports the end rather

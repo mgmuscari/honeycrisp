@@ -187,7 +187,9 @@ py_c2d     = py_errat + 2           ; $C02D as the session found it
 py_mseq    = py_c2d + 2             ; the driver's own request seq
 py_crc     = py_mseq + 2            ; pythia.s: a request's CRC so far,
 py_len     = py_crc + 2             ; and its payload so far
-TS_STATE_END = py_len + 2
+py_attreq  = py_len + 2             ; bridge.s br_attkey: the card asked for
+                                    ; its driver while ts_repl waited (byte)
+TS_STATE_END = py_attreq + 2
         .assert mt_grid + MR_ROWS*MT_NAMES <= cp_kwtop, "the method grid runs into cp_kwn"
         .assert TS_STATE_END <= nm_text, "Tier 1's state runs into the name text"
         .assert nm_next + NM_MAX*2 <= lx_tok0, "the name chains run into Tier 1's state"

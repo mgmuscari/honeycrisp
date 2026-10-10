@@ -18,6 +18,7 @@ BR_COUT  = br_cout & $FFFF
 BR_RDKEY = br_rdkey & $FFFF
 BR_GETLN = br_getln & $FFFF
 BR_RAMSIZE = br_ramsize & $FFFF
+BR_GETLNP = br_getlnp & $FFFF
 
         .org $FFF000
 
@@ -52,6 +53,12 @@ br_ramsize:                     ; returns A = the number of RAM banks
         rep #$30
         sta f:br_a
         lda #$0006
+        bra br_go
+br_getlnp:                      ; GETLN at the REPL's prompt (br_atline)
+        php
+        rep #$30
+        sta f:br_a
+        lda #$0008
 ; A16 I16 here; the caller's P is on the stack.
 br_go:  sta f:br_fn
         phy
@@ -94,7 +101,65 @@ br_go:  sta f:br_fn
         lda f:br_a
         plp
         rtl
-br_tab: .word cout, rdkey, getln1, br_banks
+br_tab: .word cout, rdkey, getln1, br_banks, br_atline
+
+; GETLN for the REPL (Threadsnake's ts_repl): while it waits for a key, the
+; Pythia card in slot 4 may ask for its driver (ATTACH, mailbox #54).
+; Then the request is taken, whatever was typed ahead goes, py_attreq is
+; set and a Return ends the line, which ts_repl throws away to serve.
+; Emulation mode, A8 X8, D = 0, DBR = 0.
+        .a8
+        .i8
+br_atline:
+        lda #<br_attkey
+        sta kswl
+        lda #>br_attkey
+        sta kswh
+        jsr getln1
+        pha
+        jsr setkbd              ; (KEYIN again, for every other reader)
+        pla
+        rts
+; KSW meanwhile: KEYIN, once a key is waiting; until then, the card.
+br_attkey:
+        sta kya                 ; (the character under the cursor: KEYIN's)
+@w:     lda kqhead              ; a key, typed ahead or on the keyboard?
+        cmp kqtail
+        bne @key
+        lda kbd
+        bmi @key
+        lda $C02D               ; the card in slot 4, selected for the look
+        pha
+        ora #$10
+        sta $C02D
+        lda $C0CF               ; ('P': a Pythia)
+        cmp #'P'
+        bne @no
+        lda $C0CA               ; ATTACH
+        lsr a
+        bcc @no
+        stz $C0CA               ; taken
+        pla
+        sta $C02D
+        lda #$01
+        sta f:py_attreq
+        bit kbdstrb             ; nothing typed survives: the queue empty,
+        phx                     ; (X: GETLN's count so far)
+        ldx kqtail              ; then a Return in it
+        lda #$8D
+        sta kqbuf,x
+        txa
+        inc a
+        and #$0F
+        stx kqhead
+        sta kqtail
+        plx
+        bra @key
+@no:    pla
+        sta $C02D
+        bra @w
+@key:   lda kya
+        jmp keyin
 
 ; Palimpsest's ramsize leaves the count of RAM banks in cnt.
 br_banks:

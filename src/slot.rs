@@ -46,6 +46,10 @@ pub trait SlotCard {
     /// A physical control on the card the host/UI can throw (the DMA switch).
     /// Not reachable from the bus; no register maps to it.
     fn set_dma_switch(&mut self, _on: bool) {}
+    /// The host asks the guest to start the card's driver (Pythia's ATTACH
+    /// register; Palimpsest's prompt takes it: mailbox #54). Like the
+    /// switch, not reachable from the bus.
+    fn request_attach(&mut self) {}
     /// /RST.
     fn reset(&mut self) {}
     /// The card pulls /RES low (a slot's /RES is bidirectional on the IIgs

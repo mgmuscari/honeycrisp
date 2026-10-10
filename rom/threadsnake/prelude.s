@@ -14,8 +14,9 @@
 ; <minmax>: (iterable, key, max?, default as (d,) or ()), as CPython's
 ; min_max: the first best item by key, val < best (max: >).
 ; <pythia>: pythia()'s: the Pythia driver's namespace, compiled and run
-; the first time (pythia.s). <reserve>: serve() again after an error in
-; an EXEC's code (repl.s ts_resume).
+; the first time (pythia.s). <reserve>: serve(), loading the driver if
+; need be: after an error in an EXEC's code (repl.s ts_resume), and when
+; the card asks for the driver at >>> (bridge.s br_attkey).
 ; =====================================================================
 
 ts_prelude:
@@ -53,6 +54,8 @@ ts_prelude:
         .byte "        <py>(1)",10
         .byte "    return <py>(0)",10
         .byte "def <reserve>():",10
+        .byte "    if <py>(0) is None:",10
+        .byte "        <py>(1)",10
         .byte "    <py>(0).serve()",10
         .byte "<prelude>(<sorted>, <sort>, <minmax>, <pythia>, <reserve>)",10
         .byte 0
