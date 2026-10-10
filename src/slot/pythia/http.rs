@@ -981,7 +981,7 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Out, results: &Receiver<(u8, u8
     };
     let mut env = HttpEnv { url, job, sh, tx, results };
     let mut m = Machine::new(cfg);
-    if job.palimpsest { return m.run(&mut env, &mut super::palimpsest::Palimpsest::default()); }
+    if job.palimpsest { return m.run(&mut env, &mut super::palimpsest::Palimpsest::new(sh.vision.load(Ordering::Relaxed))); }
     if job.listing { m.run(&mut env, &mut Applesoft::default()) } else { m.run(&mut env, &mut Keyboard::default()) }
 }
 

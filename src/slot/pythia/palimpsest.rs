@@ -8,8 +8,6 @@
 //! it arrives: no screen-stillness settle (mailbox #29). The screenshot is
 //! an action (`look`), for graphics.
 
-use crate::agent_panel::Kind;
-
 use super::machine::{Config, Env, Observation, Outcome, Profile, Step};
 use super::{Action, ExecResult};
 
@@ -22,24 +20,35 @@ pub enum CodeAct {
     Eval(String),
     /// Read the session's state now (it comes with every look too).
     State,
-    /// Attach a screenshot to the next look.
+    /// Attach a screenshot to the next look (only with vision).
     Look,
-    /// One key through Palimpsest's input queue: for a program that is
-    /// reading the keyboard (input(), a game).
-    Key(u8),
 }
 
 #[derive(Default)]
 pub struct Palimpsest {
+    /// The backend can see the screen: `look` is offered.
+    vision: bool,
     /// A `look` asked for the screenshot with the next observation.
     look: bool,
+}
+
+impl Palimpsest {
+    pub fn new(vision: bool) -> Self {
+        Palimpsest { vision, look: false }
+    }
 }
 
 impl Profile for Palimpsest {
     type Act = CodeAct;
 
     fn system_prompt(&self, cfg: &Config) -> String {
-        let mut p = String::from(SYSTEM);
+        let (head, rest) = SYSTEM.split_once("- NOTEBOOK:").expect("the turn's parts");
+        let mut p = String::from(head);
+        if self.vision { p.push_str(SCREEN); }
+        p.push_str("- NOTEBOOK:");
+        p.push_str(rest);
+        if self.vision { p.push_str(LOOK); }
+        p.push_str(ACTIONS);
         if cfg.revise { p.push_str(REVISE); }
         p.push_str(RULES);
         if !cfg.notes.trim().is_empty() {
@@ -50,7 +59,9 @@ impl Profile for Palimpsest {
     }
 
     fn schema(&self, cfg: &Config) -> serde_json::Value {
-        let mut kinds = vec!["exec", "eval", "state", "look", "key", "wait", "note", "patch"];
+        let mut kinds = vec!["exec", "eval", "state"];
+        if self.vision { kinds.push("look"); }
+        kinds.extend(["wait", "note", "patch"]);
         if cfg.revise { kinds.push("revise"); }
         kinds.push("done");
         serde_json::json!({
@@ -93,8 +104,7 @@ impl Profile for Palimpsest {
             "exec" => Step::Act(CodeAct::Exec(nonempty(code.trim_end().to_string(), "an exec")?)),
             "eval" => Step::Act(CodeAct::Eval(nonempty(sentence.clone(), "an eval")?)),
             "state" => Step::Act(CodeAct::State),
-            "look" => Step::Act(CodeAct::Look),
-            "key" => Step::Act(CodeAct::Key(key(sentence.as_str())?)),
+            "look" if self.vision => Step::Act(CodeAct::Look),
             "wait" => Step::Wait(sentence.split(|c: char| !c.is_ascii_digit()).find(|t| !t.is_empty())
                 .and_then(|t| t.parse::<u64>().ok()).unwrap_or(2).clamp(1, 30)),
             "note" => Step::Note(nonempty(code.trim().to_string(), "a note")?),
@@ -109,7 +119,8 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
                 }
                 Step::Done(sentence)
             }
-            d => return Err(format!("unknown action {d:?}: use exec, eval, state, look, key, wait, note, patch or done")),
+            d => return Err(format!("unknown action {d:?}: use exec, eval, state,{} wait, note, patch or done",
+                if self.vision { " look," } else { "" })),
         })
     }
 
@@ -119,7 +130,6 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
             CodeAct::Eval(e) => format!("eval {e}"),
             CodeAct::State => "state".into(),
             CodeAct::Look => "look".into(),
-            CodeAct::Key(k) => format!("key {}", key_name(*k)),
         }
     }
 
@@ -145,13 +155,6 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
                 self.look = true;
                 "look: the screenshot comes with your next turn".into()
             }
-            CodeAct::Key(k) => match env.propose(Action::KeyInject(k))? {
-                (0, ..) => format!("key {}: typed", key_name(k)),
-                (v, why, _) => {
-                    env.panel(Kind::Problem, format!("key {} {}", key_name(k), refused(v, why)));
-                    format!("key {}: {}", key_name(k), refused(v, why))
-                }
-            },
         }))
     }
 }
@@ -184,42 +187,26 @@ fn cut(s: &str, n: usize) -> String {
     format!("{}... (cut)", s.chars().take(n).collect::<String>())
 }
 
-fn key(k: &str) -> Result<u8, String> {
-    match k.to_ascii_uppercase().as_str() {
-        "RETURN" | "ENTER" => Ok(0x0D),
-        "ESC" | "ESCAPE" => Ok(0x1B),
-        "SPACE" => Ok(b' '),
-        "CTRL-C" | "CTRL+C" | "^C" => Ok(0x03),
-        "LEFT" => Ok(0x08),
-        "RIGHT" => Ok(0x15),
-        _ if k.len() == 1 && k.is_ascii() => Ok(k.as_bytes()[0]),
-        _ => Err(format!("unknown key {k:?}: one character, or RETURN, ESC, SPACE, CTRL-C, LEFT, RIGHT")),
-    }
-}
-
-fn key_name(k: u8) -> String {
-    match k { 0x0D => "RETURN".into(), 0x03 => "CTRL-C".into(), 0x1B => "ESC".into(), b' ' => "SPACE".into(),
-        0x08 => "LEFT".into(), 0x15 => "RIGHT".into(), c => (c as char).to_string() }
-}
-
 const SYSTEM: &str = "You operate Palimpsest, a ROM for the Apple IIgs (a 65816 computer from 1987), through \
 Threadsnake: a Python 3 that runs on the machine itself. You have full control: your code runs in the \
 session's globals, as if typed at its >>> prompt, and nothing checks it first. Each turn you are presented with:\n\
 - STATE: the session as the driver reports it now: each global (name, type, a short repr), the last exec's \
 output, the display mode, and the text screen's lines. Trust it over what you remember doing.\n\
-- SCREEN: a screenshot, only on the turn after you asked for one with do \"look\".\n\
 - NOTEBOOK: notes you wrote yourself with do \"note\", kept across turns.\n\
 - HISTORY: your earlier actions and what came of them, oldest first.\n\n\
 Reply with one JSON object of three fields: \"thought\" (briefly: what to do next and why), \"do\" (the kind of \
 action) and \"input\" (a list of strings, one line per string):\n\
 - do \"exec\": input is Threadsnake statements, one source line per string (indent blocks with spaces, as in \
-Python). They run in the session's globals; what they print, and the error line if one is raised, come back.\n\
+Python). They run in the session's globals; what they print, and the error line if one is raised, come back. \
+An exec or eval has 30 seconds: past that it is stopped with an error line.\n\
 - do \"eval\": input is one expression; its repr comes back (or the error line).\n\
-- do \"state\": read the state again now (it comes with every turn anyway).\n\
-- do \"look\": attach a screenshot to your next turn: for graphics, which STATE can't show.\n\
-- do \"key\": input is one key for a program that is reading the keyboard (input(), a game): a character, or \
-RETURN, ESC, SPACE, CTRL-C, LEFT, RIGHT.\n\
-- do \"wait\": input is seconds to let the machine run, 1-30.\n\
+- do \"state\": read the state again now (it comes with every turn anyway).\n";
+
+/// Offered only with vision (mailbox #64).
+const SCREEN: &str = "- SCREEN: a screenshot, only on the turn after you asked for one with do \"look\".\n";
+const LOOK: &str = "- do \"look\": attach a screenshot to your next turn: for graphics, which STATE can't show.\n";
+
+const ACTIONS: &str = "- do \"wait\": input is seconds to let the machine run, 1-30.\n\
 - do \"note\": input is a note for your notebook. The notebook is shown to you every turn; your thoughts are \
 not, so write down anything you will need later.\n\
 - do \"patch\": input is a unified diff that edits the notebook (hunks starting with @@; \" \" context, \
@@ -231,8 +218,9 @@ next turn; the user's ORIGINAL GOAL stays shown and is what you answer to.\n";
 const RULES: &str = "- do \"done\": input says in a sentence what was achieved. It ends the session for good: only \
 when the goal is fully reached.\n\n\
 Threadsnake is Python 3 with these differences that matter: ints are 31 bits (-1073741824 to 1073741823; past \
-that, OverflowError); there are no floats yet (no 1.5, no / giving a float: use //); strings are bytes (ASCII); \
-no classes, try/except or imports yet; exec() and eval() exist. The machine's own builtins: peek(address) reads \
+that, OverflowError); there are no floats yet (no 1.5, and `/` is a syntax error: use //); strings are bytes \
+(ASCII); no classes, try/except or imports yet, and no yield or generators; exec() and eval() inside a \
+function use the session's globals, not the function's locals. The machine's own builtins: peek(address) reads \
 a byte at a 24-bit address, poke(address, byte) writes one (the I/O page $C000-$CFFF is the hardware: careful), \
 run() runs the program buffer, monitor() enters the machine-language monitor. A long-running loop holds the \
 machine until it ends: keep loops bounded.\n\n\
@@ -242,6 +230,7 @@ rather than assuming. When stuck, change approach rather than repeat.";
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent_panel::Kind;
     use crate::slot::pythia::backend::Event;
     use crate::slot::pythia::http::Frame;
     use crate::slot::pythia::machine::{Machine, State, Verdict};
@@ -311,7 +300,7 @@ mod tests {
     fn session(replies: &[String]) -> (Machine, Driver) {
         let mut env = Driver { replies: replies.iter().cloned().collect(), ..Driver::default() };
         let mut m = Machine::new(Config { goal: "work it out".into(), max_steps: 10, max_tokens: 100, ..Config::default() });
-        assert_eq!(m.run(&mut env, &mut Palimpsest::default()), Ok(()));
+        assert_eq!(m.run(&mut env, &mut Palimpsest::new(true)), Ok(()));
         (m, env)
     }
 
@@ -349,15 +338,40 @@ mod tests {
     }
 
     #[test]
-    fn key_goes_to_the_driver_as_a_key() {
-        let (_, env) = session(&[reply("key", &["RETURN"]), reply("done", &["It is answered."])]);
-        assert!(env.proposals.contains(&Action::KeyInject(0x0D)));
-        assert!(env.asked[1].contains("key RETURN: refused by the driver (verdict 1, reason 0)"), "the stand-in refuses keys: {}", env.asked[1]);
+    fn there_is_no_key_action_and_an_exec_has_30_seconds() {
+        // Mailbox #61: serve() can't answer while an EXEC runs, so driving
+        // a running program (keys, input()) is a later design.
+        let (m, env) = session(&[reply("key", &["RETURN"]), reply("done", &["It is answered."])]);
+        assert_eq!(m.retries, 1, "an invalid reply");
+        assert!(!env.proposals.iter().any(|a| matches!(a, Action::KeyInject(_))));
+        let sys = Palimpsest::new(true).system_prompt(&Config::default());
+        assert!(!sys.contains("do \"key\""), "{sys}");
+        assert!(sys.contains("30 seconds"), "{sys}");
+    }
+
+    #[test]
+    fn without_vision_there_is_no_look() {
+        // Mailbox #64: a look would promise a screenshot that never comes.
+        let p = Palimpsest::new(false);
+        let cfg = Config::default();
+        assert!(!p.schema(&cfg)["properties"]["do"]["enum"].as_array().unwrap().contains(&serde_json::json!("look")));
+        assert!(!p.system_prompt(&cfg).contains("do \"look\""));
+        assert!(p.parse(&reply("look", &[]), &cfg).is_err());
+        assert!(Palimpsest::new(true).system_prompt(&cfg).contains("do \"look\""));
+    }
+
+    #[test]
+    fn the_prompt_names_the_deviations_a_program_trips_on() {
+        // Mailbox #63.
+        let sys = Palimpsest::new(true).system_prompt(&Config::default());
+        assert!(sys.contains("`/` is a syntax error"), "{sys}");
+        assert!(sys.contains("exec() and eval() inside a function use the session's globals"), "{sys}");
+        assert!(sys.contains("no yield"), "{sys}");
     }
 
     #[test]
     fn a_multi_line_exec_keeps_its_lines_and_the_schema_is_this_targets() {
-        let p = Palimpsest::default();
+        let p = Palimpsest::new(true);
         let cfg = Config::default();
         let step = p.parse(&reply("exec", &["def f(n):", "    return n * 2"]), &cfg);
         assert_eq!(step, Ok(Step::Act(CodeAct::Exec("def f(n):\n    return n * 2".into()))));
@@ -365,7 +379,7 @@ mod tests {
         assert!(p.parse(&reply("click", &["100 100"]), &cfg).is_err());
         assert!(p.parse(&reply("done", &["x"]), &cfg).is_err());
         let kinds = p.schema(&cfg)["properties"]["do"]["enum"].clone();
-        assert_eq!(kinds, serde_json::json!(["exec", "eval", "state", "look", "key", "wait", "note", "patch", "done"]));
+        assert_eq!(kinds, serde_json::json!(["exec", "eval", "state", "look", "wait", "note", "patch", "done"]));
         let sys = p.system_prompt(&cfg);
         assert!(sys.contains("31 bits") && sys.contains("no floats") && sys.contains("peek(address)"), "{sys}");
     }

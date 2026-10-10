@@ -209,6 +209,15 @@ As built (T2, after U3; `rom/threadsnake/pythia.s`, in bank `$FC`):
 - **Launcher and CLI:** `--agent-palimpsest` (and a launcher choice) boots
   the 256 KB Palimpsest, attaches the card and starts the profile.
 
+As built (after P3; `src/slot/pythia/palimpsest.rs`):
+- **Actions:** exec, eval, state, and look (only with vision: mailbox #64),
+  plus the machine's wait, note, patch, revise and done. There is no `key`:
+  `serve()` can't answer while an EXEC runs, so driving a running program
+  (a game, input()) is a later design (mailbox #61). The prompt says an
+  exec or eval has 30 seconds.
+- **Not done yet:** the prompt names the deviations and peek, poke, run
+  and monitor, but not the ROM's own documentation strings.
+
 ### P5. The mouse (Maddy, 2026-10-10)
 
 The card already has `Action::MouseTo { x, y, button }` (kind 6, CAP_INPUT),
