@@ -477,6 +477,7 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
         host::request(m, 4, honeycrisp::slot::pythia::op::AGENT, b"");
         agent_slot = Some(4u8);
         panel.push(honeycrisp::agent_panel::Kind::Info, "F5 = KILL: stops the agent at once", win_h);
+        panel.push(honeycrisp::agent_panel::Kind::Info, "the agent has the mouse; KILL or end the session to take it back", win_h);
     }
     // What the agent is doing, for the window title: keys typed so far, the
     // last one, and how long since the model last acted (it thinks between).

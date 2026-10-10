@@ -444,8 +444,9 @@ and whether it changed since your last action.\n\
 - TEXT PAGE: when the display shows text, the exact characters on the screen, read from memory. \
 Trust it over your reading of the image for any text; use the image for graphics.\n");
     if mouse {
-        p.push_str("  Points on the screen are pixels of this screenshot, 704 x 464: x across from its left edge, \
-y down from its top. In super hi-res you are also told where the mouse pointer is.\n");
+        p.push_str(&format!("  Points on the screen are pixels of this screenshot, {SHOT_W} x {SHOT_H}: x across from its left \
+edge, y down from its top. The picture inside its border spans {}; points in the border are refused. \
+In super hi-res you are also told where the mouse pointer is.\n", picture_span()));
     }
     if listing {
         p.push_str("- MACHINE STATE: whether Applesoft is running, and the BASIC program in memory as LIST shows it. \
@@ -580,6 +581,15 @@ pub enum Pointer {
 /// The screenshot's size: the framebuffer, scanlines doubled.
 pub const SHOT_W: u16 = crate::video::FB_W as u16;
 pub const SHOT_H: u16 = 2 * crate::video::FB_H as u16;
+/// The picture inside the screenshot's border, in its pixels (inclusive):
+/// the only places the guest's pointer can go.
+pub const PICTURE_X: (u16, u16) = (crate::video::BORDER_X as u16, (crate::video::BORDER_X + crate::video::ACTIVE_W) as u16 - 1);
+pub const PICTURE_Y: (u16, u16) = (2 * crate::video::BORDER_Y as u16, 2 * (crate::video::BORDER_Y + crate::video::ACTIVE_H) as u16 - 1);
+
+/// "x 32-671, y 32-431": where points may be.
+fn picture_span() -> String {
+    format!("x {}-{}, y {}-{}", PICTURE_X.0, PICTURE_X.1, PICTURE_Y.0, PICTURE_Y.1)
+}
 
 /// "x y" (any separators) → points of the screenshot, `n` numbers.
 fn points(input: &str, n: &[usize]) -> Result<Vec<u16>, String> {
@@ -588,8 +598,10 @@ fn points(input: &str, n: &[usize]) -> Result<Vec<u16>, String> {
         return Err(format!("{input:?}: give {} numbers, x then y, pixels of the screenshot", n.iter().map(|k| k.to_string()).collect::<Vec<_>>().join(" or ")));
     }
     for xy in v.chunks(2) {
-        if xy[0] >= SHOT_W || xy[1] >= SHOT_H {
-            return Err(format!("point {} {} is outside the screenshot ({SHOT_W} x {SHOT_H})", xy[0], xy[1]));
+        let inside = |v: u16, (lo, hi): (u16, u16)| (lo..=hi).contains(&v);
+        if !inside(xy[0], PICTURE_X) || !inside(xy[1], PICTURE_Y) {
+            return Err(format!("point {} {} is outside the picture, which spans {} (the screenshot is {SHOT_W} x {SHOT_H} with a border)",
+                xy[0], xy[1], picture_span()));
         }
     }
     Ok(v)
@@ -1335,14 +1347,24 @@ mod tests {
         let p = |d: &str, i: serde_json::Value| parse(&serde_json::json!({"screen":"s","thought":"t","do":d,"input":i}).to_string(), true);
         assert_eq!(p("click", serde_json::json!(["120 80"])), Ok(Step::Pointer(Pointer::Click(120, 80))));
         assert_eq!(p("double", serde_json::json!(["(120, 80)"])), Ok(Step::Pointer(Pointer::Double(120, 80))), "any separators");
-        assert_eq!(p("move", serde_json::json!(["703", "463"])), Ok(Step::Pointer(Pointer::Move(703, 463))), "split across lines");
-        assert_eq!(p("drag", serde_json::json!(["10 20 300 400"])), Ok(Step::Pointer(Pointer::Drag(10, 20, 300, 400))));
+        assert_eq!(p("move", serde_json::json!(["671", "431"])), Ok(Step::Pointer(Pointer::Move(671, 431))), "split across lines");
+        assert_eq!(p("drag", serde_json::json!(["40 40 300 400"])), Ok(Step::Pointer(Pointer::Drag(40, 40, 300, 400))));
         assert_eq!(p("down", serde_json::json!([])), Ok(Step::Pointer(Pointer::Down(None))));
-        assert_eq!(p("up", serde_json::json!(["5 6"])), Ok(Step::Pointer(Pointer::Up(Some((5, 6))))));
-        assert!(p("click", serde_json::json!(["704 10"])).is_err(), "outside the 704 x 464 screenshot");
-        assert!(p("click", serde_json::json!(["10 464"])).is_err());
+        assert_eq!(p("up", serde_json::json!(["50 60"])), Ok(Step::Pointer(Pointer::Up(Some((50, 60))))));
+        assert!(p("click", serde_json::json!(["672 100"])).is_err(), "in the border");
+        assert!(p("click", serde_json::json!(["100 432"])).is_err());
+        assert!(p("drag", serde_json::json!(["40 40 300 450"])).is_err(), "either end");
         assert!(p("click", serde_json::json!(["the trash"])).is_err());
         assert!(p("drag", serde_json::json!(["1 2 3"])).is_err());
+    }
+
+    #[test]
+    fn a_point_in_the_border_is_refused_with_the_pictures_bounds() {
+        // The screenshot has a border; the guest's pointer can't go there,
+        // and a click there landed silently on the picture's edge (#44).
+        let e = parse(&serde_json::json!({"screen":"s","thought":"t","do":"click","input":["5 5"]}).to_string(), true).unwrap_err();
+        assert!(e.contains("outside the picture, which spans x 32-671, y 32-431"), "{e}");
+        assert!(system_prompt_for(false, true, false, false, "", true).contains("x 32-671, y 32-431"), "the prompt says so");
     }
 
     #[test]

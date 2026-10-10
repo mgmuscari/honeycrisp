@@ -1343,4 +1343,18 @@ mod tests {
         let dev = 0xC0C0;
         assert_eq!(with_card(&mut m, 4, |m| m.sys.read(dev + 8)), CAP_INPUT, "still granted");
     }
+
+    #[test]
+    fn the_mediated_driver_refuses_code() {
+        // Full control is Palimpsest's alone (mailbox #41): this driver runs
+        // no code, so a posted EXEC, EVAL or STATE gets verdict 1.
+        use crate::slot::pythia::{backend::Event, Action};
+        let ev = vec![Event::Propose(Action::Exec { source: b"x = 1".to_vec() }),
+            Event::Propose(Action::Eval { source: b"x".to_vec() }), Event::Propose(Action::State)];
+        let (mut m, got) = mouse_machine(ev);
+        let mut steps = Vec::new();
+        for _ in 0..20 { m.run_frame(); steps.push(pump(&mut m, 4)); }
+        assert_eq!(results(&got), [(1, 0); 3]);
+        assert_eq!(steps.iter().filter(|s| **s == Step::Refused).count(), 3, "and nothing else happened: {steps:?}");
+    }
 }

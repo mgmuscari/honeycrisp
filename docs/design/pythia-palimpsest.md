@@ -173,7 +173,10 @@ use the mouse". P5 finishes it end to end:
 - **Agent actions,** in the Keyboard profile (and Palimpsest's in P4):
   `move x y`, `click x y`, `double x y`, `drag x1 y1 x2 y2`, `down`/`up`,
   in the coordinates of the screenshot the model sees (the frame with
-  scanlines doubled). The profile converts to framebuffer pixels. Each one
+  scanlines doubled). Only the picture counts: a point in the border
+  (outside x 32-671, y 32-431) is refused with a note naming those bounds,
+  which the prompt states too. The Applesoft profile doesn't offer the
+  mouse: outside super hi-res a MOUSE_TO can't place the pointer. The profile converts to framebuffer pixels. Each one
   expands to MouseTo proposals with the right button sequence and the frame
   gaps a guest needs (a double-click inside the Finder's double-click time).
 - **Observation:** where the guest's pointer is (`Machine::guest_pointer`)

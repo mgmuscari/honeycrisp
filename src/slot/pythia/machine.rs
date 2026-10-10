@@ -591,7 +591,7 @@ mod tests {
     #[test]
     fn mouse_actions_become_pointer_moves_and_button_edges_in_framebuffer_pixels() {
         // Screenshot y is twice the framebuffer's (scanlines doubled).
-        let replies = [mouse_reply("click", "120 80"), mouse_reply("double", "200 100"), mouse_reply("drag", "10 20 30 40"),
+        let replies = [mouse_reply("click", "120 80"), mouse_reply("double", "200 100"), mouse_reply("drag", "40 40 60 80"),
             mouse_reply("down", ""), mouse_reply("move", "50 60"), mouse_reply("up", ""), DONE.into()];
         let mut env = Script::new(&replies.iter().map(String::as_str).collect::<Vec<_>>());
         let mut m = Machine::new(cfg());
@@ -599,8 +599,8 @@ mod tests {
         assert_eq!(mouse_moves(&env), [
             (120, 40, false), (120, 40, true), (120, 40, false),
             (200, 50, false), (200, 50, true), (200, 50, false), (200, 50, true), (200, 50, false),
-            (10, 10, false), (10, 10, true), (30, 20, true), (30, 20, false),
-            (30, 20, true), (50, 30, true), (50, 30, false),
+            (40, 20, false), (40, 20, true), (60, 40, true), (60, 40, false),
+            (60, 40, true), (50, 30, true), (50, 30, false),
         ], "down and up act where the pointer is; a move keeps the button held");
         assert!(env.asked[1].contains("click 120 80: executed"), "{}", env.asked[1]);
     }
@@ -613,6 +613,23 @@ mod tests {
         assert_eq!(m.run(&mut env, &mut Keyboard::default()), Ok(()));
         assert!(mouse_moves(&env).is_empty());
         assert!(env.asked[1].contains("give x y"), "{}", env.asked[1]);
+    }
+
+    #[test]
+    fn the_keyboard_targets_have_no_code_actions() {
+        // Full control is Palimpsest's alone (mailbox #41).
+        for d in ["exec", "eval", "state"] {
+            let replies = [mouse_reply(d, "x = 1"), DONE.into()];
+            let replies: Vec<&str> = replies.iter().map(String::as_str).collect();
+            for applesoft in [false, true] {
+                let mut env = Script::new(&replies);
+                let mut m = Machine::new(cfg());
+                let r = if applesoft { m.run(&mut env, &mut Applesoft::default()) } else { m.run(&mut env, &mut Keyboard::default()) };
+                assert_eq!(r, Ok(()));
+                assert_eq!(m.retries, 1, "{d}: an invalid reply");
+                assert!(env.proposals.iter().all(|a| matches!(a, Action::ReadMem { .. })), "{d}: nothing proposed but the look's reads");
+            }
+        }
     }
 
     #[test]
