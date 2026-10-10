@@ -141,8 +141,9 @@ ss_n       = ss_en + 2              ; and a count
 ss_pc      = ss_n + 2               ; ss_poll's countdown
 tc_fn      = ss_pc + 2              ; vm.s: a builtin's tail call: the function
                                     ; vm_done calls instead of pushing r0 (0: none)
-PL_N       = 3                      ; the prelude's functions (prelude.s),
-pl_tab     = tc_fn + 4              ; registered at boot (roots: gc.s)
+PL_N       = 7                      ; the prelude's functions (prelude.s),
+pl_tab     = tc_fn + 4              ; registered at boot, and pythia.s's
+                                    ; roots after them (all: gc.s)
 srt_kp     = pl_tab + PL_N*4        ; <keysort>: the keys' first cell (0: none)
 srt_key    = srt_kp + 4             ; srt_kw, mm_go: the key= given,
 bi_keyf    = srt_key + 4            ; and 1 when there is one (not None)
@@ -175,7 +176,18 @@ cp_nc      = cp_nf + 2              ; and cells (cp_fcells) so far, in bytes
 cp_cmk     = cp_nc + 2              ; comprehensions.s: its MAKE_CELLS' operand
 cp_posonly = cp_cmk + 2             ; cp_finish: the unit's positional-only
                                     ; parameters (cp_def keeps it meanwhile)
-TS_STATE_END = cp_posonly + 2
+cp_pyflag  = cp_posonly + 2         ; cp_compile: CU_PYDONE was given
+py_live    = cp_pyflag + 2          ; pythia.s: a session is attached (vm_poll
+                                    ; watches the card's KILLED)
+py_inexec    = py_live + 2            ; an EXEC/EVAL's code runs: an error in it
+                                    ; is its result (ts_err_end's hook)
+py_seq     = py_inexec + 2            ; that proposal's seq
+py_errat   = py_seq + 2             ; where the error's line starts in the capture
+py_c2d     = py_errat + 2           ; $C02D as the session found it
+py_mseq    = py_c2d + 2             ; the driver's own request seq
+py_crc     = py_mseq + 2            ; pythia.s: a request's CRC so far,
+py_len     = py_crc + 2             ; and its payload so far
+TS_STATE_END = py_len + 2
         .assert mt_grid + MR_ROWS*MT_NAMES <= cp_kwtop, "the method grid runs into cp_kwn"
         .assert TS_STATE_END <= nm_text, "Tier 1's state runs into the name text"
         .assert nm_next + NM_MAX*2 <= lx_tok0, "the name chains run into Tier 1's state"
@@ -198,6 +210,8 @@ TSF_CAPTURE = $02           ; output goes to cap_buf instead (str(), repr())
 TSF_COMPILING = $04         ; the compiler's constants are roots (gc.s)
 TSF_TORTURE = $08           ; collect at every allocation, poison what is freed
 TSF_PRELUDE = $10           ; compiling prelude.s: <name> is a name
+TSF_PYCAP  = $20            ; a Pythia EXEC/EVAL runs: output is copied to
+                            ; its capture (pythia.s)
 ; the VM's registers (24-bit pointers in 4 bytes, top byte 0)
 vm_ip      = $04            ; next bytecode
 vm_sp      = $08            ; next free cell of the value stack
@@ -258,6 +272,8 @@ cu_size    = $90 - cu_first
 CU_MODULE  = 0
 CU_SINGLE  = 1              ; a REPL line: expression statements echo
 CU_FUNC    = 2
+CU_EVAL    = 3              ; one expression, returned (eval())
+CU_PYDONE  = $8000          ; cp_compile: end the code with PYDONE (pythia.s)
 cp_us      = $90            ; next free byte of cp_units
 cp_bare    = $92            ; name index of an expression that was a bare name
 cp_bare_at = $94            ; where its load was emitted
@@ -457,7 +473,7 @@ KW_LAMBDA  = 19
 KW_DEL     = 30
 KW_NONLOCAL = 32
 KW_N       = 35             ; every Python keyword is reserved
-BI_N       = 40             ; builtins, named after the keywords
+BI_N       = 45             ; builtins, named after the keywords
 ; builtins that are also types (isinstance, <class '...'>)
 BI_STR     = 2
 BI_RANGE   = 7
@@ -569,7 +585,9 @@ OP_STORE_DEREF = 53         ; u16 slot: [v] -> [], into the cell
 OP_DELETE_DEREF = 54        ; u16 slot
 OP_MAKE_CELLS = 55          ; u16: a tuple constant's slots get new cells
                             ; ($FFFF: none)
-OP_COUNT   = 56
+OP_PYDONE  = 56             ; the code a Pythia EXEC/EVAL ran is done
+                            ; (pythia.s): its capture and error hook end
+OP_COUNT   = 57
 CX_DICT    = $01            ; CALL_EX: keyword arguments in a dict
 CX_METHOD  = $02            ; [m self list ...], as LOAD_METHOD leaves them
 CX_PAIR    = $04            ; DICT_MERGE: one keyword k=v (k a str)
@@ -578,6 +596,8 @@ MF_KWDEFAULTS = $2000
 MF_INDEX   = $0FFF          ; (the code object's constant index)
 
 ; ---- hardware ----
+PY_DEV     = $00C0C0        ; Pythia's registers, slot 4 (pythia.s)
+PY_STATUS  = PY_DEV         ; (b0: KILLED)
 scc_bcmd   = $00C038        ; SCC channel B command (RR0 on read)
 scc_bdata  = $00C03A        ; SCC channel B data
 SCC_TXEMPTY = $04           ; RR0: transmit buffer empty

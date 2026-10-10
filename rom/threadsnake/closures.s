@@ -28,7 +28,7 @@ op_len: .byte 3, 3, 3, 3, 3, 1, 1, 1, 1, 2   ; LOAD_CONST .. BINARY
         .byte 3, 1, 3, 3, 3, 1, 1, 3, 1, 3   ; MAKE_FUNCTION .. DELETE_FAST
         .byte 3, 1, 2, 3, 3, 3, 2, 2, 2, 3   ; UNPACK_SEQUENCE .. LOAD_ATTR
         .byte 3, 2, 2, 2, 3, 3, 1, 1, 1, 2   ; LOAD_METHOD .. CALL_EX
-        .byte 2, 2, 3, 3, 3, 3               ; STAR_EXTEND .. MAKE_CELLS
+        .byte 2, 2, 3, 3, 3, 3, 1            ; STAR_EXTEND .. PYDONE
         .assert * - op_len = OP_COUNT, "an opcode without its length"
 
 ; The unit's names, at its end (cp_finish, a function's unit): which

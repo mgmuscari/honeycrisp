@@ -147,6 +147,39 @@ abandons to `>>>`. While a Pythia session is attached, the REPL's error path
 result, and then re-enters `pythia.serve()` instead of prompting. One native
 hook, removed in T3, when `serve()` wraps each exec in `try`/`except`.
 
+As built (T2, after U3; `rom/threadsnake/pythia.s`, in bank `$FC`):
+- **Loading.** `pythia()` compiles the driver source (in `$FC`) the
+  first time and returns its namespace: a function with attributes,
+  `pythia().serve()`, `.ask(prompt)`, `.agent(goal)`, `.state()`
+  (`import pythia` waits for T6's modules). The driver's functions are
+  closures of one loader function, so nothing it needs is a global that
+  `run()` would clear. Its natives are one hidden builtin, `<py>(op,
+  ...)`: the mailbox (wait for a frame, send a request, with the CRC),
+  the session, EXEC/EVAL, the result frame, the globals.
+- **Builtins.** `exec(source)` and `eval(source)` (a str, or a code
+  object) and `compile(source, filename, mode)`, in `$FC`. exec and
+  eval tail-call the compiled code (a code object as `tc_fn`: `vm_tail`
+  runs it with no arguments), never re-entering the VM. They run in the
+  session's globals; a globals dict is refused until T6 (a pinned
+  deviation).
+- **A session** selects the card in `$C02D` (slot 4 is the mouse's
+  firmware on a IIgs) and puts `$C02D` back as it found it when the
+  session ends: at `>>>` (Ctrl-C, an error in the driver's own code),
+  and when `ask()` or `agent()` returns. While it runs, `vm_poll` reads
+  the card's `KILLED` bit at every jump and call, so a KILL stops any
+  code as Ctrl-C does (KeyboardInterrupt), even code that masks the
+  keyboard; the card then resets the machine (P2).
+- **EXEC/EVAL.** Their code is compiled with a closing `PYDONE`. From
+  `<py>(EXEC)` to it, what the code prints is shown and also copied to a
+  2,000-byte capture, and an error in it (its compile included) is its
+  result: `ts_err_end`'s one hook sends the RESULT (output, error line)
+  from the capture and starts `serve()` again (prelude.s's `<reserve>`
+  as a new base frame). KeyboardInterrupt never does (`vm_poll` clears
+  the hook first). T3's `try`/`except` replaces the hook.
+- **STATE** is `state()`'s text: each global (name, type, repr cut to
+  60 characters), the last EXEC's output, the display mode, and the text
+  page's 24 lines; the card's payload limit cuts the rest.
+
 ### P4. The Palimpsest profile (Rust)
 
 - **Observation:** a STATE request instead of screenshot reading. The

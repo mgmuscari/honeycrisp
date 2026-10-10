@@ -103,8 +103,20 @@ holds for every object CPython prints with an address: iterators
 (`<list_iterator object>`), bound methods of the builtin types
 (`<built-in method append of list object>`), and the rest.
 
+A code object (`compile()`'s) prints as `<code object>`, without the
+name, address, file and line CPython gives it.
+
 Pinned by `tests/threadsnake/funcrepr.py`,
-`tests/threadsnake/qualname_repr.py` and `tests/threadsnake/methodrepr.py`.
+`tests/threadsnake/qualname_repr.py`, `tests/threadsnake/methodrepr.py`
+and `tests/threadsnake/coderepr.py`.
+
+## exec() and eval() run in the session's globals
+
+Until modules (Tier 1's T6), a session has one table of globals, and
+`exec()` and `eval()` run there. Giving them a dict of globals (or
+locals) stops with `TypeError: exec() and eval() run in the session's
+globals until Threadsnake's modules (T6)`, where CPython runs the code in
+that dict. Pinned by `tests/threadsnake/exec_globals.py`.
 
 ## iter(callable, sentinel) comes in Tier 2
 
@@ -190,7 +202,7 @@ which works as before. Pinned by `src/rom.rs`
 
 Every distinct identifier a session has seen (variables, functions,
 parameters, in programs and at the REPL) takes a slot in a table of 1024;
-names are never forgotten until the machine restarts. 161 are taken at
+names are never forgotten until the machine restarts. 174 are taken at
 boot: the keywords, the builtins, the names of the methods, attributes
 and keyword arguments the builtin types know, and the prelude's. The next new name stops compilation with
 `MemoryError: too many names`. CPython has no such limit. (Tier 1 will

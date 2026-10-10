@@ -35,6 +35,11 @@ BP_POW     = 12             ; ** (right to left; its right side may be unary)
 ; CU_SINGLE for REPL input. Returns p0 = the code object.
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 cp_compile:
+        pha
+        and #CU_PYDONE
+        sta f:cp_pyflag
+        pla
+        and #$FFFF-CU_PYDONE
         sta cu_kind
         lda ts_flags            ; the capture is in bank 4 too (defs.s)
         and #TSF_CAPTURE
@@ -80,13 +85,36 @@ cp_compile:
         lda #cp_units & $FFFF
         sta cp_us
         jsr lx_next
+        lda cu_kind             ; eval: one expression list, returned
+        cmp #CU_EVAL
+        bne @stmts
+@nl:    lda tk                  ; (blank lines around it)
+        cmp #T_NEWLINE
+        bne @ev
+        jsr lx_next
+        bra @nl
+@ev:    jsr cp_exprlist
+@nl2:   lda tk
+        cmp #T_NEWLINE
+        bne @evx
+        jsr lx_next
+        bra @nl2
+@evx:   lda #T_EOF
+        jsr cp_expect
+        jsr cp_pydone
+        lda #OP_RETURN
+        jsr cp_emit
+        lda #-1
+        jsr cp_stack
+        bra @fin
 @stmts: lda tk
         cmp #T_EOF
         beq @end
         jsr cp_stmt
         bra @stmts
-@end:   jsr cp_return_none
-        jsr cp_finish
+@end:   jsr cp_pydone
+        jsr cp_return_none
+@fin:   jsr cp_finish
         lda ts_flags
         and #$FFFF-TSF_COMPILING
         sta ts_flags
@@ -3898,6 +3926,15 @@ cp_add_const:
 cp_toolong:
         ldx #e_toolong & $FFFF
         jml ts_raise_l
+
+; Emit PYDONE when the unit is a Pythia EXEC's or EVAL's (CU_PYDONE).
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+cp_pydone:
+        lda f:cp_pyflag
+        beq @x
+        lda #OP_PYDONE
+        jmp cp_emit
+@x:     rts
 
 ; Emit LOAD_CONST None; RETURN.
 ; Entry A16 I16; exit A16 I16.

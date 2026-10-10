@@ -316,7 +316,7 @@ since T1 (mailbox #22, #31).
 | `$FF` | Palimpsest: reset, the monitor, the disk boot, the Apple II entry points, the vectors; `bridge.s` at `$FF:F000` | 0, as Palimpsest's 8-bit code expects |
 | `$FE` | Threadsnake's runtime: `repl.s`, `objects.s`, `gc.s`, `vm.s`, `calls.s`, `builtins.s`, `containers.s`, `slices.s`, `hash.s`, `methods.s`, `dicts.s`, `sets.s`, `iters.s`, and the `$FE` side of `seam.s` | `$FE` |
 | `$FD` | Threadsnake's lexer and compiler: `lexer.s`, `compiler.s`, `comprehensions.s` (the compiling half; its append opcodes run in `vm.s`), `closures.s` (scope resolution), and `seam_fd.s` | `$FD` |
-| `$FC` | the str methods: `strings.s` (T2, mailbox #17/#18), with the `$FC` side of `seam.s` | `$FC` |
+| `$FC` | the str methods: `strings.s` (T2, mailbox #17/#18); Pythia's driver and `exec`/`eval`/`compile`: `pythia.s` (P3); with the `$FC` side of `seam.s` | `$FC` |
 
 - **Crossings.** Code in one bank reaches the other only through the long
   veneers in `seam.s`: `jsl` to a stub in the callee's bank that pushes the

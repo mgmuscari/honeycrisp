@@ -1324,7 +1324,7 @@ aa_go:  pha                     ; 1,s: 0 any, 1 all
 PL_SORTED  = 0              ; prelude.s's functions, as <prelude>(...) lists them
 PL_SORT    = 1
 PL_MINMAX  = 2
-        .assert PL_MINMAX + 1 = PL_N, "pl_tab's size"
+        .assert PL_MINMAX + 1 = PL_PYTHIA, "pl_tab's prelude part"
 
 ; bi_keyf = 1 and srt_key = key= when it was given and is not None; else
 ; bi_keyf = 0.

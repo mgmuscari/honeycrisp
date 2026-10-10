@@ -22,9 +22,8 @@ fn rig(actions: Vec<Action>) -> (Repl, AuditLog) {
 /// then a sentinel on the text page that only a reset (HOME) clears
 /// (mailbox #46).
 fn run_typed(r: &mut Repl, line: &str) {
-    for c in line.bytes().chain(*b"\r\r") {
-        r.press(c);
-    }
+    r.type_line(line);
+    r.type_line("");
     r.frames(20);
     r.m.sys.write(SENTINEL, b'Q' | 0x80);
     r.frames(2);
@@ -56,6 +55,7 @@ fn kill_resets(r: &mut Repl, audit: &AuditLog, frames: u64) {
     r.sync();
     let out = r.exec("print(k)", 200).unwrap().text;
     assert!(out.contains("NameError: name 'k' is not defined"), "a cold start: {out}");
+    r.m.sys.write(0x00_C02D, r.m.sys.mem.slotromsel | 0x10); // (to read the card)
     assert_eq!(r.m.sys.read(0x00_C0C0) & status::KILLED, status::KILLED, "still KILLED after its own reset");
     r.m.reset();
     assert_eq!(r.m.sys.read(0x00_C0C0) & status::KILLED, 0, "an external /RST clears it");
@@ -100,4 +100,151 @@ fn kill_resets_an_idle_full_control_session() {
     assert!(audit.entries().iter().any(|e| matches!(e, AuditEntry::Verdict { seq: 1, .. })), "answered: nothing pending");
     run_typed(&mut r, "print('idle')");
     kill_resets(&mut r, &audit, 30);
+}
+
+// ---- P3: the driver, pythia().serve() --------------------------------------
+
+use honeycrisp::slot::pythia::backend::{Backend, Request};
+use honeycrisp::slot::pythia::ExecResult;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
+/// A backend that proposes a script, answers GENERATE with `answer`, and
+/// records what comes back.
+struct Script {
+    out: VecDeque<Event>,
+    answer: Vec<u8>,
+    seen: Arc<Mutex<Vec<Request>>>,
+}
+
+impl Backend for Script {
+    fn submit(&mut self, req: Request) {
+        if req == Request::Generate {
+            self.out.push_back(Event::Tokens { text: self.answer.clone(), last: true });
+        }
+        self.seen.lock().unwrap().push(req);
+    }
+    fn poll(&mut self) -> Option<Event> {
+        self.out.pop_front()
+    }
+}
+
+type Seen = Arc<Mutex<Vec<Request>>>;
+
+/// Boot (BRAM's slot 4: the internal port, as a IIgs ships), insert a card
+/// proposing `actions`, and type `line`.
+fn driving(actions: Vec<Action>, line: &str) -> (Repl, Seen, AuditLog) {
+    let mut r = Repl::boot().unwrap();
+    assert_eq!(r.m.sys.read(0x00_C02D) & 0x10, 0, "slot 4 internal (mailbox #45)");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let script = Script { out: actions.into_iter().map(Event::Propose).collect(), answer: b"forty-two".to_vec(), seen: seen.clone() };
+    let card = Pythia::with_backend(4, Box::new(script));
+    let audit = card.audit();
+    r.m.sys.insert_card(4, Box::new(card));
+    r.type_line(line);
+    (r, seen, audit)
+}
+
+/// The verdicts' (seq, verdict, data) so far.
+fn results(seen: &Seen) -> Vec<(u16, u8, Vec<u8>)> {
+    seen.lock().unwrap().iter().filter_map(|r| match r {
+        Request::Result { seq, verdict, data, .. } => Some((*seq, *verdict, data.clone())),
+        _ => None,
+    }).collect()
+}
+
+fn run_until(r: &mut Repl, frames: u64, mut done: impl FnMut(&mut Repl) -> bool) {
+    for _ in 0..frames {
+        r.m.run_frame();
+        if done(r) {
+            return;
+        }
+    }
+    panic!("not done after {frames} frames:\n{}", screen(&r.m).join("\n"));
+}
+
+fn exec(s: &str) -> Action {
+    Action::Exec { source: s.as_bytes().to_vec() }
+}
+fn eval(s: &str) -> Action {
+    Action::Eval { source: s.as_bytes().to_vec() }
+}
+
+/// docs/design/pythia-palimpsest.md, Verification 2: EXEC x = 6*7 then EVAL
+/// x gives 42; STATE lists x: int; an EXEC that raises returns its error
+/// line and serve() carries on; the audit log holds each exec.
+#[test]
+fn serve_runs_exec_eval_and_state_and_reports_errors() {
+    let (mut r, seen, audit) = driving(vec![exec("x = 6*7"), eval("x"), Action::State,
+        exec("print('hi')\ny = nope"), eval("x + 1"), exec("1 +")], "pythia().serve()");
+    run_until(&mut r, 4000, |_| results(&seen).len() >= 6);
+    let res = results(&seen);
+    let get = |seq: u16| res.iter().find(|r| r.0 == seq).unwrap_or_else(|| panic!("no result for {seq}: {res:?}")).clone();
+    let er = |seq: u16| ExecResult::decode(&get(seq).2).unwrap();
+    assert_eq!(get(1).1, 0, "executed");
+    assert_eq!(er(1), ExecResult::default());
+    assert_eq!(er(2).repr, b"42");
+    let state = String::from_utf8_lossy(&get(3).2).into_owned();
+    assert!(state.contains("x: int = 42"), "{state}");
+    assert!(state.contains("mode: text") && state.contains("screen:"), "{state}");
+    let e = er(4);
+    assert_eq!((e.output.as_slice(), e.error.as_slice()), (&b"hi\n"[..], &b"NameError: name 'nope' is not defined"[..]));
+    assert_eq!(er(5).repr, b"43", "serve() carried on after the error");
+    assert!(er(6).error.starts_with(b"SyntaxError"), "a compile error is the exec's too: {:?}", er(6));
+    let codes: Vec<u16> = audit.entries().iter().filter_map(|e| match e { AuditEntry::Code { seq, .. } => Some(*seq), _ => None }).collect();
+    assert_eq!(codes, [1, 2, 4, 5, 6]);
+}
+
+/// KILL during an exec: the driver stops it as Ctrl-C does (vm_poll reads
+/// the card's KILLED bit, so a keyboard-masking loop stops too) and prints
+/// KeyboardInterrupt; then the card resets the machine (mailbox #39).
+#[test]
+fn kill_stops_an_exec_then_the_card_resets_the_machine() {
+    for code in ["while True: pass", "while True: poke(0xC010, 0)"] {
+        let (mut r, _seen, audit) = driving(vec![exec("k = 1"), exec(code)], "pythia().serve()");
+        run_until(&mut r, 2000, |_| audit.entries().iter().filter(|e| matches!(e, AuditEntry::Code { .. })).count() == 2);
+        r.frames(30);
+        r.m.sys.write(SENTINEL, b'Q' | 0x80);
+        r.m.sys.write(0x00_C0C9, KILL_KEY);
+        run_until(&mut r, 15, |r| screen(&r.m).iter().any(|l| l.contains("KeyboardInterrupt")));
+        kill_resets(&mut r, &audit, 30);
+    }
+}
+
+/// #39's other forger: code that writes its own RESULT (so nothing is
+/// pending) and then loops still gets reset by a KILL.
+#[test]
+fn kill_resets_code_that_answered_for_itself() {
+    let p = [2u8, 0, 0, 0];
+    let crc = honeycrisp::slot::pythia::crc16(&p);
+    let frame = [7u8, 0, honeycrisp::slot::pythia::op::RESULT, 0x10, 4, 0, crc as u8, (crc >> 8) as u8, 2, 0, 0, 0];
+    let pokes: String = frame.iter().enumerate().map(|(i, b)| format!("poke({}, {b})\n", 0xC800 + i)).collect();
+    let src = format!("peek(0xC400)\npoke(0xC0C3, 0)\n{pokes}poke(0xC0C2, 4)\nwhile True: pass\n");
+    let (mut r, _seen, audit) = driving(vec![exec("k = 1"), exec(&src)], "pythia().serve()");
+    run_until(&mut r, 3000, |_| audit.entries().iter().any(|e| matches!(e, AuditEntry::Verdict { seq: 2, .. })));
+    r.m.sys.write(SENTINEL, b'Q' | 0x80);
+    kill_resets(&mut r, &audit, 40);
+}
+
+/// Ctrl-C while serve() waits for a proposal reaches >>>, and $C02D is put
+/// back as the session found it (mailbox #38).
+#[test]
+fn ctrl_c_leaves_serve_and_puts_c02d_back() {
+    let (mut r, _seen, _audit) = driving(vec![], "pythia().serve()");
+    r.frames(120);
+    assert_eq!(r.m.sys.read(0x00_C02D) & 0x10, 0x10, "the session has the card");
+    r.press(3);
+    run_until(&mut r, 200, |r| screen(&r.m).iter().any(|l| l.contains("KeyboardInterrupt")));
+    r.frames(10);
+    assert_eq!(r.m.sys.read(0x00_C02D) & 0x10, 0, "back as found");
+}
+
+/// pythia().ask(prompt): a plain completion; $C02D unchanged across it.
+#[test]
+fn ask_returns_the_completion() {
+    let (mut r, seen, _audit) = driving(vec![], "print('A:', pythia().ask('six times seven'))");
+    run_until(&mut r, 2000, |r| screen(&r.m).iter().any(|l| l.starts_with("A: ")));
+    assert!(screen(&r.m).iter().any(|l| l.starts_with("A: forty-two")), "{}", screen(&r.m).join("\n"));
+    assert!(seen.lock().unwrap().contains(&Request::Prompt(b"six times seven".to_vec())));
+    assert_eq!(r.m.sys.read(0x00_C02D) & 0x10, 0, "$C02D as found");
 }

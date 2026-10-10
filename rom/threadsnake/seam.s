@@ -371,6 +371,19 @@ sxv_title:
         jsl sx_title_l
         rts
 
+; bi_table's entries for pythia.s's builtins (in $FC): thunks to their
+; long entries there. Entry A16 I16; exit A16 I16; as the builtin.
+bxv_exec: jsl bi_exec_l
+        rts
+bxv_eval: jsl bi_eval_l
+        rts
+bxv_compile: jsl bi_compile_l
+        rts
+bxv_pythia: jsl bi_pythia_l
+        rts
+bxv_py: jsl bi_py_l
+        rts
+
 ; ---- bank $FC: strings.s, the str methods ------------------------------------
 
         .org $FC0000
@@ -602,5 +615,40 @@ ss_isspace_l:
         phk
         plb
         jsr ss_isspace
+        plb
+        rtl
+bi_exec_l:
+        phb
+        phk
+        plb
+        jsr bi_exec
+        plb
+        rtl
+bi_eval_l:
+        phb
+        phk
+        plb
+        jsr bi_eval
+        plb
+        rtl
+bi_compile_l:
+        phb
+        phk
+        plb
+        jsr bi_compile
+        plb
+        rtl
+bi_pythia_l:
+        phb
+        phk
+        plb
+        jsr bi_pythia
+        plb
+        rtl
+bi_py_l:
+        phb
+        phk
+        plb
+        jsr bi_py
         plb
         rtl

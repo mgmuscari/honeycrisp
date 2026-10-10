@@ -13,6 +13,9 @@
 ; an error on the way puts them back too (iters.s ds_restore).
 ; <minmax>: (iterable, key, max?, default as (d,) or ()), as CPython's
 ; min_max: the first best item by key, val < best (max: >).
+; <pythia>: pythia()'s: the Pythia driver's namespace, compiled and run
+; the first time (pythia.s). <reserve>: serve() again after an error in
+; an EXEC's code (repl.s ts_resume).
 ; =====================================================================
 
 ts_prelude:
@@ -45,5 +48,11 @@ ts_prelude:
         .byte "            return dflt[0]",10
         .byte "        <mmempty>(big)",10
         .byte "    return best",10
-        .byte "<prelude>(<sorted>, <sort>, <minmax>)",10
+        .byte "def <pythia>(a):",10
+        .byte "    if <py>(0) is None:",10
+        .byte "        <py>(1)",10
+        .byte "    return <py>(0)",10
+        .byte "def <reserve>():",10
+        .byte "    <py>(0).serve()",10
+        .byte "<prelude>(<sorted>, <sort>, <minmax>, <pythia>, <reserve>)",10
         .byte 0

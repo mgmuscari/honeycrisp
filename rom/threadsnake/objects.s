@@ -228,6 +228,7 @@ bi_names:
         .byte 2,"id", 3,"int", 4,"bool"
         .byte 9,"<keysort>", 9,"<mmempty>", 9,"<prelude>", 8,"<detach>"
         .byte 4,"iter", 4,"next", 4,"type", 10,"<fromkeys>" ; (prelude.s's: no program can spell them)
+        .byte 4,"exec", 4,"eval", 7,"compile", 6,"pythia", 4,"<py>" ; (pythia.s)
 ; ...then the names of methods and of the attributes and keyword arguments
 ; builtins know (methods.s: MT_FIRST + j is the j-th).
 mt_names:

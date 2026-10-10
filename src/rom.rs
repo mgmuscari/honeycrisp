@@ -35,6 +35,7 @@ rom_files!(
     "threadsnake/seam.s",
     // bank $FC
     "threadsnake/strings.s",
+    "threadsnake/pythia.s",
     "threadsnake/seam_fd.s",
     // bank $FD
     "threadsnake/lexer.s",
@@ -193,7 +194,7 @@ mod tests {
             assert_eq!(img.symbols[s] >> 16, 0xFE, "{s}");
         }
         // the str methods: bank $FC (mailbox #17, #18), entered through $FE's thunks
-        for s in ["sx_split", "ss_self", "sx_split_l", "ss_isspace_l"] {
+        for s in ["sx_split", "ss_self", "sx_split_l", "ss_isspace_l", "bi_exec", "py_driver", "py_report"] {
             assert_eq!(img.symbols[s] >> 16, 0xFC, "{s}");
         }
         for s in ["sxv_split", "str_new_l", "ts_truth_l"] {
@@ -206,8 +207,8 @@ mod tests {
     /// absolute data operand or a .word dispatch entry would land in its own
     /// bank instead. The assembler ignores bank bits there, so this checks.
     /// And an error message (e_*) lives in $FE, where ts_raise reads it, and
-    /// no immediate is a $FC address (strings.s's data pointers go to $FE's
-    /// routines, which read with DBR = $FE).
+    /// no X or Y immediate is a $FC address ($FE's routines that take a
+    /// pointer there read it with DBR = $FE).
     #[test]
     fn threadsnake_never_names_another_banks_label_short() {
         let img = assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF).unwrap();
@@ -237,12 +238,14 @@ mod tests {
                         bad.push(format!("{name}:{}: {}  (a message outside $FE)", n + 1, raw.trim()));
                     }
                 }
-                // A $FC address as an immediate: $FE's routines that take a
-                // pointer (ts_puts, kw_only, a message) read it with DBR = $FE.
-                if let Some(imm) = operand.strip_prefix('#') {
+                // A $FC address in X or Y: $FE's routines that take a pointer
+                // there (ts_raise, ts_puts, kw_only) read it with DBR = $FE.
+                // ($FC code's own data pointers in A, read by $FC code or
+                // long, are fine.)
+                if let (Some(imm), true) = (operand.strip_prefix('#'), ["ldx", "ldy"].contains(&mn.as_str())) {
                     for ident in imm.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|s| !s.is_empty()) {
                         if label_bank(ident) == Some(0xFC) {
-                            bad.push(format!("{name}:{}: {}  (a $FC address as an immediate)", n + 1, raw.trim()));
+                            bad.push(format!("{name}:{}: {}  (a $FC address in X or Y)", n + 1, raw.trim()));
                         }
                     }
                 }

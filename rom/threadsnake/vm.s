@@ -210,7 +210,17 @@ vm_poll:
         M16
 @break: ldx #e_interrupt & $FFFF
         jmp ts_raise
-@x:     rts
+@x:     lda f:py_live           ; a Pythia session (pythia.s): the card's
+        beq @rx                 ; KILL stops the program as Ctrl-C does,
+        M8                      ; even one that masks the keyboard
+        lda f:PY_STATUS
+        M16
+        lsr a                   ; (b0: KILLED)
+        bcs @kill
+@rx:    rts
+@kill:  lda #$0000              ; (not an EXEC's error: no result for it)
+        sta f:py_inexec
+        bra @break
 
 ; vm_k and vm_bc for the code object vm_co.
 ; Entry A16 I16; exit A16 I16. A, Y clobbered.
@@ -265,6 +275,7 @@ vm_ops: .word op_load_const & $FFFF, op_load_global & $FFFF
         .word op_star_extend & $FFFF, op_dict_merge & $FFFF
         .word op_load_deref & $FFFF, op_store_deref & $FFFF
         .word op_delete_deref & $FFFF, op_make_cells & $FFFF
+        .word op_pydone & $FFFF
         .assert * - vm_ops = OP_COUNT * 2, "an opcode without a handler"
 
 ; Advance vm_ip by 1, 2 or 3 and dispatch.
@@ -789,7 +800,8 @@ vm_discard:
         jmp ds_restore
 
 ; A builtin's tail call (mailbox #23): the function tc_fn, called with the
-; one argument r0, in the builtin's place. Its frame replaces the call:
+; one argument r0, in the builtin's place (or a code object, called with
+; none: exec(), eval(), pythia.s). Its frame replaces the call:
 ; the callee's slot holds the function, the first argument's r0, the
 ; rest are dropped; the result arrives as the builtin's would have.
 ; Never returns.
@@ -811,7 +823,21 @@ vm_tail:
         lda #$0000
         sta f:tc_fn
         sta f:tc_fn+2
-        lda p2                  ; its argument, after it
+        lda [t0]                ; a code object (exec, eval, pythia.s):
+        and #$00FF              ; run it, with no arguments
+        cmp #TY_CODE
+        bne @fn
+        stz bi_argc
+        lda p2
+        clc
+        adc #4
+        sta vm_sp
+        lda t0
+        sta p1
+        lda t0+2
+        sta p1+2
+        jmp vm_push
+@fn:    lda p2                  ; its argument, after it
         clc
         adc #4
         sta bi_args
@@ -1271,6 +1297,16 @@ s_was:  .byte " was given",0
 s_missing: .byte "missing ",0
 s_required: .byte " required positional argument",0
 s_and:  .byte "and ",0
+
+; The code a Pythia EXEC or EVAL ran is done (pythia.s): no more capture,
+; and its errors are no longer its result.
+op_pydone:
+        lda ts_flags
+        and #$FFFF-TSF_PYCAP
+        sta ts_flags
+        lda #$0000
+        sta f:py_inexec
+        jmp vm_next1
 
 ; ---- comprehensions' appends (compiled by comprehensions.s) -----------------
 

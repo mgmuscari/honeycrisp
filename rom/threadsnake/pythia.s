@@ -1,0 +1,1055 @@
+; =====================================================================
+; Pythia's driver (docs/design/pythia-palimpsest.md P3), in bank $FC:
+; exec(), eval(), compile() and pythia(), and <py>(op, ...), the natives
+; the driver is written with. The driver itself is Threadsnake source
+; (py_driver, below), compiled the first time pythia() is called, never
+; at boot; pythia() returns its namespace (a function with attributes:
+; pythia().serve(), .ask(prompt), .agent(goal), .state()).
+;
+; The card (slot 4: registers $C0C0-$C0CF, the 2K mailbox page at $C800)
+; is driven as slot/pythia.rs describes: requests in page 0 rung on the
+; doorbell, the card's frames in page 1, one at a time. A session
+; (py_live) selects the card in $C02D and has vm_poll watch its KILLED
+; bit, so KILL stops any running code as Ctrl-C does. While an EXEC's or
+; EVAL's code runs (py_inexec, from <py>(EXEC) to its PYDONE), what it
+; prints is also kept (the capture, pl_tab's PL_PYBUF) and an error in it
+; becomes its result (py_report), after which serve() starts again: the
+; one hook, until T3's try/except.
+;
+; Like strings.s it runs with DBR = $FC, reaches $FE through seam.s's
+; long veneers, and keeps its messages in $FE (calls.s).
+; =====================================================================
+
+PY_CAP     = 2000           ; an EXEC's output kept for its result (bytes)
+PY_MBOX    = $00C800        ; the mailbox window (slot 4 owns it after $C400)
+PY_IOSEL   = $00C400
+PY_C02D    = $00C02D
+PY_PAYLOAD = 2039           ; slot/pythia.rs MAX_PAYLOAD
+PL_PYTHIA  = 3              ; prelude.s's <pythia> and <reserve> (pl_tab),
+PL_RESERVE = 4
+PL_PYNS    = 5              ; then the driver's namespace (0: not loaded)
+PL_PYBUF   = 6              ; and the capture (a str, PY_CAP long; 0: none)
+        .assert PL_PYBUF + 1 = PL_N, "pl_tab's size"
+
+; ---- exec, eval, compile, pythia ------------------------------------------
+
+; exec(source) / eval(source): compile str source (statements / one
+; expression) or take a code object, and run it in the session's globals;
+; its frame replaces the call (a tail call), so its result arrives as the
+; builtin's: None, or the expression's value. The globals and locals
+; arguments come with T6's modules: a pinned deviation.
+bi_exec:
+        lda #CU_MODULE
+        ldx #e_execarg1 & $FFFF
+        bra ex_go
+bi_eval:
+        lda #CU_EVAL
+        ldx #e_evalarg1 & $FFFF
+ex_go:  phx
+        pha
+        lda bi_argc
+        cmp #1
+        beq @one
+        bcs @more
+        lda 1,s                 ; none: exec's and eval's own words
+        ldx #e_execnone & $FFFF
+        cmp #CU_MODULE
+        beq @e0
+        ldx #e_evalnone & $FFFF
+@e0:    jml ts_raise_l
+@more:  ldx #e_execglobals & $FFFF
+        jml ts_raise_l
+@one:   lda #0
+        jsr fc_arg
+        pla
+        plx
+        jsr ex_code
+; Tail-call the code object p0 (vm_tail runs it with no arguments).
+; Entry A16 I16; exit A16 I16. A clobbered.
+ex_tail:
+        lda p0
+        sta f:tc_fn
+        lda p0+2
+        sta f:tc_fn+2
+        rts
+
+; p0 = the code for source t0: a code object as it is; a str compiled as
+; kind A (CU_*, maybe | CU_PYDONE); TypeError X otherwise.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+ex_code:
+        pha
+        phx
+        lda t0+2
+        beq @bad
+        lda t0
+        and #$0003
+        bne @bad
+        lda [t0]
+        and #$00FF
+        cmp #TY_CODE
+        bne @nc
+        lda t0
+        sta p0
+        lda t0+2
+        sta p0+2
+        pla
+        pla
+        rts
+@nc:    jsr fc_str_t0
+        bcs @str
+@bad:   plx
+        lda t0
+        sta err_a
+        lda t0+2
+        sta err_a+2
+        jml ts_raise_l
+@str:   pla                     ; (the message)
+        stz m1                  ; m1: leading blanks to skip (eval strips
+        lda 1,s                 ; spaces and tabs, as CPython's does)
+        and #$7FFF
+        cmp #CU_EVAL
+        bne @cp
+        ldy #4
+        lda [t0],y
+        sta m1+2
+        ldy #6
+@sk:    lda m1
+        cmp m1+2
+        bcs @cp
+        lda [t0],y
+        and #$00FF
+        cmp #' '
+        beq @blank
+        cmp #9
+        bne @cp
+@blank: inc m1
+        iny
+        bra @sk
+@cp:    ldy #4                  ; a copy with a 0 after it, which the
+        lda [t0],y              ; lexer wants, held while it compiles
+        sec
+        sbc m1
+        inc a
+        jsl str_new_l
+        jsr fc_hold
+        ldy #4
+        lda [t0],y
+        sec
+        sbc m1
+        tax                     ; X: the length (from the first non-blank)
+        lda m1
+        clc
+        adc #6
+        tay                     ; Y: the source's offset, Y - m1 the copy's
+        M8
+@c:     cpx #0
+        beq @z
+        lda [t0],y
+        phy
+        pha
+        M16
+        tya
+        sec
+        sbc m1
+        tay
+        M8
+        pla
+        sta [p0],y
+        ply
+        iny
+        dex
+        bra @c
+@z:     M16
+        tya
+        sec
+        sbc m1
+        tay
+        M8
+        lda #0
+        sta [p0],y
+        M16
+        lda p0
+        clc
+        adc #6
+        sta p1
+        lda p0+2
+        sta p1+2
+        pla                     ; the kind
+        jsl cp_compile_l        ; p0 = the code
+        jmp fc_drop
+
+; compile(source, filename, mode): a code object; mode 'exec', 'eval' or
+; 'single'. (It prints without CPython's address and line: a deviation.)
+bi_compile:
+        lda bi_argc
+        cmp #3
+        beq @three
+        ldx #e_compfile & $FFFF
+        cmp #2
+        bne @e
+        ldx #e_compmode & $FFFF
+@e:     jml ts_raise_l
+@three: lda #2                  ; the mode
+        jsr fc_arg
+        jsr fc_str_t0
+        bcc @badmode
+        lda #s_mexec & $FFFF
+        jsr cm_is
+        ldx #CU_MODULE
+        bcs @ok
+        lda #s_meval & $FFFF
+        jsr cm_is
+        ldx #CU_EVAL
+        bcs @ok
+        lda #s_msingle & $FFFF
+        jsr cm_is
+        ldx #CU_SINGLE
+        bcs @ok
+@badmode:
+        ldx #e_compmodev & $FFFF
+        jml ts_raise_l
+@ok:    phx
+        lda #0
+        jsr fc_arg
+        pla
+        ldx #e_comparg1 & $FFFF
+        jsr ex_code
+        jmp fc_p0_r0
+s_mexec: .byte 4,"exec"
+s_meval: .byte 4,"eval"
+s_msingle: .byte 6,"single"
+
+; Carry set when the str p2 is the counted string at $FC:A.
+; Entry A16 I16; exit A16 I16. A, X, Y, m0 clobbered.
+cm_is:  tax
+        lda a:0,x
+        and #$00FF
+        ldy #4
+        cmp [p2],y
+        bne @no
+        sta m0                  ; (characters left)
+        ldy #6
+@l:     lda m0
+        beq @yes
+        lda a:1,x
+        eor [p2],y
+        and #$00FF
+        bne @no
+        inx
+        iny
+        dec m0
+        bra @l
+@yes:   sec
+        rts
+@no:    clc
+        rts
+
+; pythia(): the driver's namespace, compiled and run the first time
+; (prelude.s's <pythia>: a tail call, since running it is Python).
+bi_pythia:
+        lda bi_argc
+        beq @go
+        sta err_n
+        ldx #e_pythiaargs & $FFFF
+        jml ts_raise_l
+@go:    lda #C_NONE
+        sta r0
+        stz r0+2
+        lda f:pl_tab+PL_PYTHIA*4
+        sta f:tc_fn
+        lda f:pl_tab+PL_PYTHIA*4+2
+        sta f:tc_fn+2
+        rts
+
+; ---- <py>(op, ...): the driver's natives ----------------------------------
+
+PY_NS      = 0              ; () the namespace, or None
+PY_LOAD    = 1              ; () compile and run the driver (a tail call)
+PY_SET     = 2              ; (ns) keep the namespace
+PY_ATTACH  = 3              ; () a session: the card selected, KILL watched
+PY_DETACH  = 4              ; () the session ends
+PY_EXEC    = 5              ; (source, seq) run it, capturing (a tail call)
+PY_EVAL    = 6              ; (source, seq) the same, for its value
+PY_RESULT  = 7              ; (repr or None) the ExecResult for the capture
+PY_WAIT    = 8              ; () the card's next frame: (seq, op, flags, payload)
+PY_SEND    = 9              ; (op, payload) a request
+PY_GLOBALS = 10             ; () [(name, value)] of the session's globals
+PY_LASTOUT = 11             ; () what the last EXEC printed
+PY_OPS     = 12
+
+bi_py:  lda bi_argc
+        beq @bad
+        lda #0
+        jsr fc_arg
+        lda t0+2
+        bne @bad
+        lda t0
+        lsr a
+        bcc @bad
+        cmp #PY_OPS
+        bcs @bad
+        asl a
+        tax
+        jmp (py_ops,x)
+@bad:   ldx #e_pyop & $FFFF
+        jml ts_raise_l
+py_ops: .word py_ns & $FFFF, py_load & $FFFF, py_set & $FFFF
+        .word py_attach & $FFFF, py_detach & $FFFF, py_ex & $FFFF
+        .word py_ev & $FFFF, py_result & $FFFF, py_wait & $FFFF
+        .word py_send & $FFFF, py_globals & $FFFF, py_lastout & $FFFF
+        .assert * - py_ops = PY_OPS * 2, "a <py> op without its routine"
+
+py_ns:  lda f:pl_tab+PL_PYNS*4+2
+        beq py_none
+        sta r0+2
+        lda f:pl_tab+PL_PYNS*4
+        sta r0
+        rts
+py_none:
+        lda #C_NONE
+        sta r0
+        stz r0+2
+        rts
+
+py_load:
+        lda ts_flags            ; (its <names> are names)
+        ora #TSF_PRELUDE
+        sta ts_flags
+        lda #py_driver & $FFFF
+        sta p1
+        lda #^py_driver
+        sta p1+2
+        lda #CU_MODULE
+        jsl cp_compile_l
+        lda ts_flags
+        and #$FFFF-TSF_PRELUDE
+        sta ts_flags
+        jmp ex_tail
+
+py_set: lda #1
+        jsr fc_arg
+        lda t0
+        sta f:pl_tab+PL_PYNS*4
+        lda t0+2
+        sta f:pl_tab+PL_PYNS*4+2
+        jmp py_none
+
+py_attach:
+        lda f:py_live
+        beq @off
+        jmp py_none
+@off:
+        M8
+        lda f:PY_C02D           ; slot 4: the card, not the internal port
+        sta f:py_c2d
+        ora #$10
+        sta f:PY_C02D
+        lda f:PY_DEV+$F         ; ID: 'P'
+        cmp #'P'
+        M16
+        beq @card
+        lda f:py_c2d
+        and #$00FF
+        M8
+        sta f:PY_C02D
+        M16
+        ldx #e_nocard & $FFFF
+        jml ts_raise_l
+@card:  lda f:pl_tab+PL_PYBUF*4+2 ; the capture, once
+        bne @buf
+        lda #PY_CAP
+        jsl str_new_l
+        lda #$0000
+        ldy #4
+        sta [p0],y
+        lda p0
+        sta f:pl_tab+PL_PYBUF*4
+        lda p0+2
+        sta f:pl_tab+PL_PYBUF*4+2
+@buf:   M8
+        lda #$08                ; (the link-up event: seen)
+        sta f:PY_DEV+4
+        M16
+        lda #$0001
+        sta f:py_live
+        jmp py_none
+
+py_detach:
+        lda f:py_live
+        bne @on
+        jmp py_none
+@on:
+        lda #$0000
+        sta f:py_live
+        M8
+        lda f:py_c2d
+        sta f:PY_C02D
+        M16
+        jmp py_none
+
+; (source, seq): run it, its output captured, an error in it its result.
+py_ex:  lda #CU_MODULE|CU_PYDONE
+        bra pe_go
+py_ev:  lda #CU_EVAL|CU_PYDONE
+pe_go:  pha
+        lda #2                  ; the proposal's seq (an int cell)
+        jsr fc_arg
+        lda t0+2
+        lsr a
+        lda t0
+        ror a
+        sta f:py_seq
+        lda f:pl_tab+PL_PYBUF*4 ; the capture: empty
+        sta p2
+        lda f:pl_tab+PL_PYBUF*4+2
+        sta p2+2
+        lda #$0000
+        ldy #4
+        sta [p2],y
+        lda #$0001              ; from here to PYDONE
+        sta f:py_inexec
+        lda ts_flags
+        ora #TSF_PYCAP
+        sta ts_flags
+        lda #1
+        jsr fc_arg
+        pla
+        ldx #e_execarg1 & $FFFF
+        jsr ex_code
+        jmp ex_tail
+
+; (repr or None): the result's data, an ExecResult: the capture (cut to
+; fit), the repr, no error.
+py_result:
+        lda #1
+        jsr fc_arg
+        lda t0+2                ; (None: no repr)
+        bne @r
+        stz t0
+@r:     jsr pr_sizes            ; A: the result's size; X the output's
+        phx
+        jsl str_new_l           ; p0: the result
+        jsr fc_hold
+        plx
+        ldy #6
+        jsr pr_out              ; output: len16 + bytes (X of them)
+        lda t0+2
+        beq @nor
+        phy                     ; repr: len16 + bytes
+        ldy #4
+        lda [t0],y
+        ply
+        jsr pr_word
+        tax
+        lda #6
+        sta m0
+@rc:    cpx #0
+        beq @err
+        phy
+        ldy m0
+        lda [t0],y
+        ply
+        M8
+        sta [p0],y
+        M16
+        iny
+        inc m0
+        dex
+        bra @rc
+@nor:   lda #0
+        jsr pr_word
+@err:   lda #0                  ; no error
+        jsr pr_word
+        jsr fc_drop
+        jmp fc_p0_r0
+
+; A = the size of the ExecResult for the capture and the repr t0 (t0 = 0:
+; none); X = how much of the output fits in a RESULT with it.
+; Entry A16 I16; exit A16 I16. Y, p2 clobbered.
+pr_sizes:
+        lda #0
+        ldx t0+2
+        beq @n
+        ldy #4
+        lda [t0],y
+@n:     sta m1                  ; the repr's length
+        lda #PY_PAYLOAD-4-6     ; room for the output
+        sec
+        sbc m1
+        bcs @room
+        lda #0
+@room:  sta m1+2
+        jsr pc_len              ; the output's
+        cmp m1+2
+        bcc @fits
+        lda m1+2
+@fits:  tax
+        clc
+        adc m1
+        adc #6
+        rts
+
+; Put the word A at [p0],y (Y += 2). A kept.
+; Entry A16 I16; exit A16 I16.
+pr_word:
+        sta [p0],y
+        iny
+        iny
+        rts
+
+; The first X bytes of the capture at [p0],y, after their length.
+; Entry A16 I16; exit A16 I16. A, X clobbered; Y moves past them.
+pr_out: txa
+        jsr pr_word
+        jsr pc_ptr              ; p2: the capture
+        lda #6
+        sta m0
+@c:     cpx #0
+        beq @x
+        phy
+        ldy m0
+        lda [p2],y
+        ply
+        M8
+        sta [p0],y
+        M16
+        iny
+        inc m0
+        dex
+        bra @c
+@x:     rts
+
+; p2 = the capture.
+; Entry A16 I16; exit A16 I16. A clobbered.
+pc_ptr: lda f:pl_tab+PL_PYBUF*4
+        sta p2
+        lda f:pl_tab+PL_PYBUF*4+2
+        sta p2+2
+        rts
+
+; A = the capture's length (0: none).
+; Entry A16 I16; exit A16 I16. Y, p2 clobbered.
+pc_len: jsr pc_ptr
+        lda p2+2
+        beq @x
+        ldy #4
+        lda [p2],y
+@x:     rts
+
+py_lastout:
+        jsr pc_len
+        jsl str_new_l
+        jsr pc_ptr
+        ldy #4
+        lda [p0],y
+        tax
+        ldy #6
+        M8
+@c:     cpx #0
+        beq @x
+        lda [p2],y
+        sta [p0],y
+        iny
+        dex
+        bra @c
+@x:     M16
+        jmp fc_p0_r0
+
+; ---- the mailbox ---------------------------------------------------------
+
+; () the card's next frame, waited for: (seq, op, flags, payload). Ctrl-C
+; and KILL stop the wait (vm_poll); the link-up event is acknowledged.
+py_wait:
+@w:     jsl vm_poll_l
+        M8
+        lda f:PY_DEV+4          ; CAUSE
+        M16
+        and #$00FF
+        bit #$0008              ; the link-up event: seen
+        beq @nl
+        pha
+        lda #$0008
+        M8
+        sta f:PY_DEV+4
+        M16
+        pla
+@nl:    and #$0007              ; a frame in page 1?
+        beq @w
+        pha                     ; 3,s: its CAUSE bits, to acknowledge
+        jsr mb_page1
+        ldy #4                  ; its payload, a str
+        jsr mb_word
+        cmp #PY_PAYLOAD+1
+        bcc @len
+        lda #PY_PAYLOAD
+@len:   pha                     ; 1,s: its length
+        jsl str_new_l
+        jsr fc_hold
+        lda 1,s
+        tax
+        ldy #6
+        lda #8
+        sta m0
+@c:     cpx #0
+        beq @got
+        phx
+        ldx m0
+        lda f:PY_MBOX,x
+        plx
+        M8
+        sta [p0],y
+        M16
+        iny
+        inc m0
+        dex
+        bra @c
+@got:   lda #4                  ; the tuple, filled before more allocation
+        jsl tp_new_l
+        ldy #0                  ; seq
+        jsr mb_word
+        ldy #8
+        jsr pw_int
+        ldy #2                  ; op
+        jsr mb_word
+        and #$00FF
+        ldy #12
+        jsr pw_int
+        ldy #2                  ; flags (the low nibble)
+        jsr mb_word
+        xba
+        and #$000F
+        ldy #16
+        jsr pw_int
+        jsr pg_list             ; the payload (the newest hold)
+        ldy #20
+        lda p1
+        sta [p0],y
+        iny
+        iny
+        lda p1+2
+        sta [p0],y
+        pla
+        pla                     ; acknowledge: the card posts the next
+        M8
+        sta f:PY_DEV+4
+        M16
+        jsr fc_drop
+        jmp fc_p0_r0
+
+; The int cell for A (0-65535) at [p0],y.
+; Entry A16 I16; exit A16 I16. A, Y clobbered.
+pw_int: asl a
+        ora #$0001
+        sta [p0],y
+        iny
+        iny
+        lda #$0000
+        rol a
+        sta [p0],y
+        rts
+
+; Page 1 in the window (the card's frames), slot 4 owning $C800.
+; Entry A16 I16; exit A16 I16. A clobbered.
+mb_page1:
+        M8
+        lda f:PY_IOSEL
+        lda #1
+        sta f:PY_DEV+3
+        M16
+        rts
+
+; A = the mailbox's word at Y.
+; Entry A16 I16; exit A16 I16. X kept.
+mb_word:
+        phx
+        tyx
+        lda f:PY_MBOX,x
+        plx
+        rts
+
+
+; (op, payload): a request in page 0, rung on the doorbell.
+py_send:
+        lda #1
+        jsr fc_arg
+        lda t0
+        lsr a
+        and #$00FF
+        pha                     ; 3,s: the op
+        lda #2
+        jsr fc_arg              ; t0: the payload (a str)
+        ldy #4
+        lda [t0],y
+        cmp #PY_PAYLOAD+1
+        bcc @n
+        lda #PY_PAYLOAD
+@n:     pha                     ; 1,s: its length
+        jsr mb_begin
+        ldx #0
+@c:     txa
+        cmp 1,s
+        bcs @end
+        txy
+        iny
+        iny
+        iny
+        iny
+        iny
+        iny
+        lda [t0],y
+        and #$00FF
+        jsr mb_put
+        inx
+        bra @c
+@end:   pla
+        pla
+        jsr mb_end
+        jmp py_none
+
+; Start a request in page 0: no payload yet, its CRC's start.
+; Entry A16 I16; exit A16 I16. A clobbered.
+mb_begin:
+        M8
+        lda f:PY_IOSEL
+        lda #0
+        sta f:PY_DEV+3
+        M16
+        lda #$FFFF
+        sta f:py_crc
+        lda #$0000
+        sta f:py_len
+        rts
+
+; The payload's next byte A, into the mailbox and the CRC
+; (CRC-16/CCITT-FALSE, as slot/pythia.rs crc16).
+; Entry A16 I16; exit A16 I16. A clobbered; X, Y kept.
+mb_put: phx
+        pha
+        lda f:py_len
+        cmp #PY_PAYLOAD
+        bcs @full
+        tax
+        inc a
+        sta f:py_len
+        lda 1,s
+        M8
+        sta f:PY_MBOX+8,x
+        M16
+        xba                     ; crc ^= byte << 8
+        and #$FF00
+        eor f:py_crc
+        ldx #8
+@b:     asl a
+        bcc @nx
+        eor #$1021
+@nx:    dex
+        bne @b
+        sta f:py_crc
+@full:  pla
+        plx
+        rts
+
+; End the request: its header (seq, op 3,s, flags, length, CRC), then the
+; doorbell. A = the op.
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+mb_end: pha
+        lda f:py_mseq
+        inc a
+        sta f:py_mseq
+        sta f:PY_MBOX
+        lda 1,s
+        and #$00FF
+        ora #$1000              ; flags: header version 1, no LAST
+        sta f:PY_MBOX+2
+        lda f:py_len
+        sta f:PY_MBOX+4
+        lda f:py_crc
+        sta f:PY_MBOX+6
+        pla
+        M8
+        sta f:PY_DEV+2          ; DOORBELL
+        M16
+        rts
+
+; ---- the session's globals --------------------------------------------------
+
+; () [(name, value)] of the globals a program bound: not the builtins,
+; not hidden <names>, in the name table's order.
+py_globals:
+        lda #0
+        jsl ls_new_l
+        jsr fc_hold             ; (the list)
+        lda #KW_N+BI_N          ; (the keywords and builtins first: theirs
+@n:     cmp nm_count            ; are builtins)
+        bcc @one
+        jsr pg_list
+        lda p1
+        sta r0
+        lda p1+2
+        sta r0+2
+        jmp fc_drop
+@one:   pha
+        asl a
+        asl a
+        tax
+        lda f:nm_globals,x
+        ora f:nm_globals+2,x
+        beq @next
+        lda f:nm_entries,x      ; hidden (<name>)?
+        tax
+        lda f:nm_text & $FF0000,x
+        and #$00FF
+        cmp #'<'
+        beq @next
+        lda 1,s                 ; (name str, value)
+        jsl nm_str_l
+        lda r0
+        sta p0
+        lda r0+2
+        sta p0+2
+        jsr fc_hold
+        lda #2
+        jsl tp_new_l
+        jsr pg_list             ; (the name)
+        ldy #8
+        lda p1
+        sta [p0],y
+        iny
+        iny
+        lda p1+2
+        sta [p0],y
+        lda 1,s
+        asl a
+        asl a
+        tax
+        ldy #12
+        lda f:nm_globals,x
+        sta [p0],y
+        iny
+        iny
+        lda f:nm_globals+2,x
+        sta [p0],y
+        jsr fc_drop             ; (the name: in the tuple now)
+        jsr fc_hold             ; (the tuple, while the list grows)
+        lda p0
+        sta t1
+        lda p0+2
+        sta t1+2
+        lda f:gc_tmpn           ; p1 = the list, under it
+        tax
+        lda f:gc_tmp-8,x
+        sta p1
+        lda f:gc_tmp-6,x
+        sta p1+2
+        jsl ls_append_l
+        jsr fc_drop
+@next:  pla
+        inc a
+        brl @n
+
+; p1 = the list being built (the newest hold).
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+pg_list:
+        lda f:gc_tmpn
+        tax
+        lda f:gc_tmp-4,x
+        sta p1
+        lda f:gc_tmp-2,x
+        sta p1+2
+        rts
+
+; ---- an error in an EXEC's code: its result -------------------------------
+
+; Entered from ts_err_end (jml; the stack is left as it is, and nothing
+; returns here): the RESULT for the proposal py_seq, executed, with the
+; output before the error and the error's line, straight from the
+; capture into the mailbox. Then ts_resume: serve() again, or >>> when
+; the card was KILLed.
+py_report:
+        phk
+        plb
+        lda ts_flags
+        and #$FFFF-TSF_PYCAP
+        sta ts_flags
+        lda #$0000
+        sta f:py_inexec
+        jsr pc_ptr
+        jsr mb_begin
+        lda f:py_seq            ; seq, verdict 0 (executed), value 0
+        jsr mb_put
+        lda f:py_seq
+        xba
+        jsr mb_put
+        lda #0
+        jsr mb_put
+        lda #0
+        jsr mb_put
+        jsr pc_len              ; the error's line: errat .. the end
+        sec
+        sbc f:py_errat
+        bcs @el
+        lda #0
+@el:    pha                     ; 3,s: its length
+        lda #PY_PAYLOAD-4-6     ; the output before it, as much as fits
+        sec
+        sbc 1,s
+        bcs @room
+        lda #0
+@room:  cmp f:py_errat
+        bcc @cut
+        lda f:py_errat
+@cut:   pha                     ; 1,s: the output's length
+        jsr rp_word
+        ldx #0
+        jsr rp_bytes
+        lda #0                  ; no repr
+        jsr rp_word
+        lda 3,s                 ; the error
+        sta 1,s
+        jsr rp_word
+        lda f:py_errat
+        tax
+        jsr rp_bytes
+        pla
+        pla
+        lda #4                  ; RESULT
+        jsr mb_end
+        jml ts_resume
+
+; The word A into the request (low byte first).
+; Entry A16 I16; exit A16 I16. A clobbered.
+rp_word:
+        pha
+        jsr mb_put
+        pla
+        xba
+        jmp mb_put
+
+; 3,s bytes of the capture from X into the request. (3,s: under the
+; return address, the caller's 1,s.)
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+rp_bytes:
+        lda 3,s
+        tay
+@c:     tya
+        beq @x
+        phy
+        txy
+        iny
+        iny
+        iny
+        iny
+        iny
+        iny
+        lda [p2],y
+        and #$00FF
+        jsr mb_put
+        ply
+        inx
+        dey
+        bra @c
+@x:     rts
+
+; ---- the driver -----------------------------------------------------------
+; Compiled the first time pythia() is called, with <names> lexing as
+; names (TSF_PRELUDE): <drv> builds the namespace from its own nested
+; functions (closures: nothing it needs is a global, which run() would
+; clear), and hands it to <py>(PY_SET). serve() answers proposals: EXEC
+; and EVAL run the code (<py>(PY_EXEC) and the rest) and reply with the
+; ExecResult, STATE with state()'s text; other kinds are denied. The
+; card's ops: PROMPT 1, GENERATE 2, RESULT 4, AGENT 6; TOKENS $81,
+; PROPOSE $82, ERROR $83.
+py_driver:
+        .byte "def <drv>():",10
+        .byte "    def send(op, data):",10
+        .byte "        <py>(9, op, data)",10
+        .byte "    def reply(seq, verdict, data):",10
+        .byte "        send(4, chr(seq & 255) + chr(seq >> 8) + chr(verdict) + chr(0) + data)",10
+        .byte "    def handle(f):",10
+        .byte "        seq, op, flags, p = f",10
+        .byte "        if op == 130:",10
+        .byte "            k = ord(p[0])",10
+        .byte "            if k == 7:",10
+        .byte "                <py>(5, p[3:], seq)",10
+        .byte "                reply(seq, 0, <py>(7, None))",10
+        .byte "            elif k == 8:",10
+        .byte "                v = <py>(6, p[3:], seq)",10
+        .byte "                reply(seq, 0, <py>(7, repr(v)))",10
+        .byte "            elif k == 9:",10
+        .byte "                reply(seq, 0, state())",10
+        .byte "            else:",10
+        .byte "                reply(seq, 1, '')",10
+        .byte "        elif op == 129:",10
+        .byte "            print(p, end='')",10
+        .byte "        elif op == 131:",10
+        .byte "            print('pythia: card error', ord(p[0]))",10
+        .byte "    def mode():",10
+        .byte "        if peek(0xC029) & 128:",10
+        .byte "            return 'super hi-res'",10
+        .byte "        if peek(0xC01A) & 128:",10
+        .byte "            return 'text'",10
+        .byte "        m = 'hires' if peek(0xC01D) & 128 else 'lores'",10
+        .byte "        if peek(0xC01B) & 128:",10
+        .byte "            m += ', mixed'",10
+        .byte "        return m",10
+        .byte "    def state():",10
+        .byte "        nl = chr(10)",10
+        .byte "        out = 'globals:' + nl",10
+        .byte "        for n, v in <py>(10):",10
+        .byte "            r = repr(v)",10
+        .byte "            if len(r) > 60:",10
+        .byte "                r = r[:57] + '...'",10
+        .byte "            out += n + ': ' + repr(type(v))[8:-2] + ' = ' + r + nl",10
+        .byte "        out += 'output:' + nl + <py>(11) + nl + 'mode: ' + mode() + nl + 'screen:' + nl",10
+        .byte "        for row in range(24):",10
+        .byte "            a = 0xE00400 + 128 * (row % 8) + 40 * (row // 8)",10
+        .byte "            line = ''",10
+        .byte "            for c in range(40):",10
+        .byte "                b = peek(a + c) & 127",10
+        .byte "                if b < 32:",10
+        .byte "                    b += 64",10
+        .byte "                line += chr(b)",10
+        .byte "            out += line.rstrip() + nl",10
+        .byte "        return out",10
+        .byte "    def serve():",10
+        .byte "        <py>(3)",10
+        .byte "        while True:",10
+        .byte "            handle(<py>(8))",10
+        .byte "    def ask(prompt):",10
+        .byte "        <py>(3)",10
+        .byte "        send(1, prompt)",10
+        .byte "        send(2, '')",10
+        .byte "        text = ''",10
+        .byte "        while True:",10
+        .byte "            seq, op, flags, p = <py>(8)",10
+        .byte "            if op == 129:",10
+        .byte "                text += p",10
+        .byte "                if flags & 1:",10
+        .byte "                    break",10
+        .byte "            elif op == 131:",10
+        .byte "                break",10
+        .byte "        <py>(4)",10
+        .byte "        return text",10
+        .byte "    def agent(goal):",10
+        .byte "        <py>(3)",10
+        .byte "        send(1, goal)",10
+        .byte "        send(6, '')",10
+        .byte "        while True:",10
+        .byte "            f = <py>(8)",10
+        .byte "            if f[1] == 129 and f[2] & 1:",10
+        .byte "                print(f[3])",10
+        .byte "                break",10
+        .byte "            if f[1] == 131:",10
+        .byte "                print('pythia: card error', ord(f[3][0]))",10
+        .byte "                break",10
+        .byte "            handle(f)",10
+        .byte "        <py>(4)",10
+        .byte "    def ns():",10
+        .byte "        return serve()",10
+        .byte "    ns.serve = serve",10
+        .byte "    ns.ask = ask",10
+        .byte "    ns.agent = agent",10
+        .byte "    ns.state = state",10
+        .byte "    <py>(2, ns)",10
+        .byte "<drv>()",10
+        .byte 0

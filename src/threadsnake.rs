@@ -88,6 +88,20 @@ impl Repl {
         self.seen = self.m.sys.scc.b.tx.len();
     }
 
+    /// Type `line` and a Return, as fast as the type-ahead queue takes
+    /// them, without waiting for a prompt (a line that keeps running).
+    pub fn type_line(&mut self, line: &str) {
+        let mut pending: Vec<u8> = line.bytes().chain([b'\r']).collect();
+        pending.reverse();
+        while !pending.is_empty() {
+            while !pending.is_empty() && queue_room(&mut self.m) > 0 {
+                let c = pending.pop().unwrap();
+                queue_keys(&mut self.m, &[c]);
+            }
+            self.m.run_frame();
+        }
+    }
+
     /// Put one key in the type-ahead queue (as the Pythia agent does).
     pub fn press(&mut self, key: u8) {
         queue_keys(&mut self.m, &[key]);

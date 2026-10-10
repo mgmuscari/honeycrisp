@@ -20,11 +20,14 @@ bi_table:
         .word bi_keysort & $FFFF, bi_mmempty & $FFFF, bi_prelude & $FFFF
         .word bi_detach & $FFFF, bi_iter & $FFFF, bi_next & $FFFF
         .word bi_type & $FFFF, bi_fromkeys & $FFFF
+        .word bxv_exec & $FFFF, bxv_eval & $FFFF, bxv_compile & $FFFF
+        .word bxv_pythia & $FFFF, bxv_py & $FFFF  ; (pythia.s, in $FC: seam.s)
         .assert * - bi_table = BI_N * 2, "a builtin without a routine"
 ; Per builtin: 1 when it takes keyword arguments (methods.s kw_get).
 bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
         .byte 1, 0, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0
         .byte 0, 0, 0, 0, 0, 0, 0, 0
+        .byte 0, 0, 0, 0, 0
         .assert * - bi_kwok = BI_N, "a builtin without its keyword flag"
 
 
@@ -764,6 +767,7 @@ is_types:
         .byte 0, IS_ITER+IT_REVSEQ, IS_ITER+IT_ENUM, IS_ITER+IT_ZIP
         .byte 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, IS_INT, IS_BOOL
         .byte 0, 0, 0, 0, 0, 0, IS_TYPE, 0
+        .byte 0, 0, 0, 0, 0
         .assert * - is_types = BI_N, "a builtin without its isinstance type"
 
 ; repr(x): a new str of what printing x's repr prints. restartable, as

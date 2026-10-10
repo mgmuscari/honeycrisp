@@ -35,7 +35,10 @@ ts_init:
         ldx #s_small & $FFFF    ; too little RAM: the monitor, as before
         jsr ts_puts
         jmp bi_monitor
-@ram:   jsr hp_init
+@ram:   jsr hp_init             ; (A: the RAM's banks)
+        lda #$0000              ; (no Pythia session)
+        sta f:py_live
+        sta f:py_inexec
         jsr nm_init
         jsr ts_prelude_run
         lda #TS_MAGIC
@@ -46,15 +49,8 @@ ts_repl:
         tcs
         phk                     ; DBR = $FE, whoever came here
         plb
-        stz vm_fp
-        stz vm_fp+2
-        jsr gc_tmp_clear        ; what an error abandoned
-        jsr vm_discard          ; (the program's frames are gone)
-        lda #$FFFF              ; (no builder runs: hash.s)
-        sta f:ht_hbase
-        lda ts_flags
-        and #$FFFF-TSF_COMPILING-TSF_CAPTURE
-        sta ts_flags
+        jsr ts_vmreset
+        jsr py_atprompt         ; (a Pythia session KILLed: its ack)
         stz rp_len              ; a new statement
         stz rp_block
         ldx #s_prompt & $FFFF
@@ -124,11 +120,132 @@ ts_repl:
         jsr vm_run
         brl ts_repl
 
+; No program runs: no frames, no holds, no builder, no compile or
+; capture going on (the prompt, and pythia.s's serve() again).
+; Entry A16 I16; exit A16 I16. A, X, Y, t0, t1, p2 clobbered.
+ts_vmreset:
+        stz vm_fp
+        stz vm_fp+2
+        jsr gc_tmp_clear        ; what an error abandoned
+        jsr vm_discard          ; (the program's frames are gone)
+        lda #$FFFF              ; (no builder runs: hash.s)
+        sta f:ht_hbase
+        lda ts_flags
+        and #$FFFF-TSF_COMPILING-TSF_CAPTURE-TSF_PRELUDE-TSF_PYCAP
+        sta ts_flags
+        lda #$0000              ; (no Pythia EXEC runs)
+        sta f:py_inexec
+        rts
+
+; After an error in a Pythia EXEC's code, its result sent (pythia.s
+; py_report): the error's newline, then serve() again, unless the card
+; was KILLed (then >>>, and the card resets the machine). Never returns.
+ts_resume:
+        phk
+        plb
+        lda #10
+        jsr ts_putc
+        lda f:py_live
+        beq @repl
+        M8
+        lda f:PY_STATUS
+        M16
+        lsr a
+        bcs @repl
+; serve() again: prelude.s's <reserve>() as the base frame.
+        lda #ts_stack
+        tcs
+        jsr ts_vmreset
+        lda f:pl_tab+PL_RESERVE*4
+        sta t0
+        lda f:pl_tab+PL_RESERVE*4+2
+        sta t0+2
+        ldy #FN_CODE
+        lda [t0],y
+        sta p0
+        iny
+        iny
+        lda [t0],y
+        sta p0+2
+        lda #RECURSION_LIMIT
+        sta vm_limit
+        jsr vm_run
+@repl:  jmp ts_repl
+
+; At >>>: a Pythia session ends (Ctrl-C, an error in serve()'s own code,
+; a KILL), and $C02D is put back as the session found it (slot 4 is the
+; mouse's firmware on a IIgs: mailbox #38).
+; Entry A16 I16; exit A16 I16. A clobbered.
+py_atprompt:
+        lda f:py_live
+        beq @x
+        M8
+        lda f:py_c2d
+        sta f:$00C02D
+        M16
+        lda #$0000
+        sta f:py_live
+@x:     rts
+
+; The character A into the Pythia EXEC's capture (pythia.s), if there is
+; room: PY_CAP characters are kept.
+; Entry A16 I16; exit A16 I16. All registers and p2 kept.
+py_putc:
+        phy
+        pha
+        lda p2+2
+        pha
+        lda p2
+        pha
+        lda f:pl_tab+PL_PYBUF*4
+        sta p2
+        lda f:pl_tab+PL_PYBUF*4+2
+        beq @x
+        sta p2+2
+        ldy #4
+        lda [p2],y              ; its length
+        cmp #PY_CAP
+        bcs @x
+        inc a
+        sta [p2],y
+        clc
+        adc #5                  ; (the new character's offset)
+        tay
+        lda 5,s
+        M8
+        sta [p2],y
+        M16
+@x:     pla
+        sta p2
+        pla
+        sta p2+2
+        pla
+        ply
+        rts
+
+; A = the Pythia EXEC capture's length.
+; Entry A16 I16; exit A16 I16. Y, p2 clobbered.
+py_caplen:
+        lda f:pl_tab+PL_PYBUF*4
+        sta p2
+        lda f:pl_tab+PL_PYBUF*4+2
+        beq @x
+        sta p2+2
+        ldy #4
+        lda [p2],y
+@x:     rts
+
 ; Compile and run prelude.s (its <name>s lex as names), which hands its
 ; functions to <prelude> (pl_tab); then the globals it bound go, so a
 ; program starts with the builtins alone.
 ; Entry A16 I16; exit A16 I16. Everything clobbered.
 ts_prelude_run:
+        ldx #PL_N*4-2           ; (pl_tab: nothing yet, nor pythia.s's)
+        lda #$0000
+@z:     sta f:pl_tab,x
+        dex
+        dex
+        bpl @z
         lda ts_flags
         ora #TSF_PRELUDE
         sta ts_flags
@@ -321,6 +438,11 @@ ts_err_begin:
         lda ts_flags
         and #$FFFF-TSF_CAPTURE
         sta ts_flags
+        lda f:py_inexec           ; (a Pythia EXEC's error: its line starts
+        beq @np                 ; here in the capture)
+        jsr py_caplen
+        sta f:py_errat
+@np:
         phx                     ; (sorts in progress: their items go
         phy                     ; back; X, Y kept for the callers)
         jsr vm_discard
@@ -331,7 +453,10 @@ ts_err_begin:
 ; End an error message: newline, back to the prompt.
 ; Entry A16 I16. Never returns.
 ts_err_end:
-        lda #10
+        lda f:py_inexec           ; an error in a Pythia EXEC's code: its
+        beq @plain              ; result (pythia.s), then serve() again
+        jml py_report
+@plain: lda #10
         jsr ts_putc
         jmp ts_repl
 
@@ -464,9 +589,13 @@ ts_putc:
         phx                     ; the bridge returns COUT's 8-bit X
         pha
         lda ts_flags
-        and #TSF_CAPTURE
+        bit #TSF_CAPTURE
         bne @cap
+        bit #TSF_PYCAP          ; (a Pythia EXEC's: a copy too)
+        beq @out
         lda 1,s
+        jsr py_putc
+@out:   lda 1,s
         and #$00FF
         cmp #$000A
         bne @vis
