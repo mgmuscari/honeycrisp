@@ -235,6 +235,7 @@ mt_names:
         .byte 6,"rindex"
         .byte 5,"start", 4,"stop", 4,"step", 3,"sep", 3,"end", 3,"key"
         .byte 7,"default", 8,"maxsplit", 5,"flush"
+        .byte 4,"real", 4,"imag", 9,"numerator", 11,"denominator"
         .byte 0
 
 ; ---- integers -------------------------------------------------------------

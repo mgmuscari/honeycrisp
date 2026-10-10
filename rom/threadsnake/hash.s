@@ -1806,15 +1806,33 @@ hd_merge:
 ; builder runs (hb_end, ts_abandon, the prompt), and hb_begin refuses
 ; to start while one does.
 
+; SystemError unless ht_hbase is idle (a defect: a builder inside a
+; builder).
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+hb_idle:
+        lda f:ht_hbase
+        cmp #$FFFF
+        bne @no
+        rts
+@no:    ldx #e_builder & $FFFF
+        jmp ts_raise
+
+; The newest hold is a builder's again (ht_hbase = its slot); refused,
+; as hb_begin, unless no builder is going.
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+hb_resume:
+        jsr hb_idle
+        lda f:gc_tmpn
+        sec
+        sbc #4
+        sta f:ht_hbase
+        rts
+
 ; p0 = r0, held; ht_hbase = the slot it takes (a builder begins).
 ; Entry A16 I16; exit A16 I16. A, X clobbered.
 hb_begin:
-        lda f:ht_hbase
-        cmp #$FFFF
-        beq @idle
-        ldx #e_builder & $FFFF  ; (a defect: a builder inside a builder)
-        jmp ts_raise
-@idle:  lda f:gc_tmpn
+        jsr hb_idle
+        lda f:gc_tmpn
         sta f:ht_hbase
 ; p0 = r0, held.
 ; Entry A16 I16; exit A16 I16. A, X clobbered.

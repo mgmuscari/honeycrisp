@@ -771,14 +771,10 @@ sm_union:
         lda t0+2
         cmp [bi_args],y
         beq @next
-@go:    lda f:gc_tmpn           ; (the copy: a builder's again)
-        sec
-        sbc #4
-        sta f:ht_hbase
+@go:    jsr hb_resume           ; (the copy: a builder's again)
         jsr held_t3
         jsr hs_update
-        lda #$FFFF
-        sta f:ht_hbase
+        jsr hb_end
 @next:  lda 1,s
         inc a
         sta 1,s

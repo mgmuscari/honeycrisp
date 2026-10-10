@@ -83,6 +83,10 @@ J_KEY      = 60
 J_DEFAULT  = 61
 J_MAXSPLIT = 62
 J_FLUSH    = 63
+J_REAL     = 64             ; an int's (int_attr: in this order)
+J_IMAG     = 65
+J_NUMERATOR = 66
+J_DENOMINATOR = 67
 ; type rows
 MR_LIST    = 0
 MR_TUPLE   = 1
@@ -410,16 +414,39 @@ op_load_method:
         stz r0+2
         jmp vm_push_r0_3
 
-; r0 = the data attribute err_name of t0: a range's or a slice's start,
-; stop and step; a function's __name__ and the attributes given it.
-; AttributeError for anything else.
+; r0 = the data attribute err_name of t0: an int's real, imag, numerator
+; and denominator; a range's or a slice's start, stop and step; a
+; function's __name__ and the attributes given it. AttributeError for
+; anything else.
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 mt_data:
         lda t0
         sta err_a
         lda t0+2
         sta err_a+2
-        jsr ts_type
+        jsr int_attr
+        bcc @ni
+        lsr a                   ; imag 0, denominator 1
+        bcc @val
+        and #$0001
+        asl a
+        ora #$0001
+        sta r0
+        stz r0+2
+        rts
+@val:   lda t0+2                ; real, numerator: the int itself
+        sta r0+2
+        lda t0
+        sta r0
+        lsr a
+        bcs @x
+        lsr a                   ; (a bool: C_FALSE 0, C_TRUE 1 in bit 0)
+        and #$0001
+        asl a
+        ora #$0001
+        sta r0
+@x:     rts
+@ni:    jsr ts_type
         cmp #TY_FUNC
         bne @nf
         jmp fn_getattr
@@ -446,6 +473,31 @@ mt_data:
 @no:    ldx #e_noattr & $FFFF
         jmp ts_raise
 
+; A = which of an int's attributes err_name is when t0 is an int or a
+; bool (J_REAL - J_REAL .. J_DENOMINATOR - J_REAL), carry set; carry clear
+; otherwise.
+; Entry A16 I16; exit A16 I16.
+int_attr:
+        lda t0
+        lsr a
+        bcs @int
+        lda t0+2
+        bne @no
+        lda t0
+        cmp #C_FALSE
+        beq @int
+        cmp #C_TRUE
+        bne @no
+@int:   lda err_name
+        sec
+        sbc #MT_FIRST+J_REAL
+        cmp #J_DENOMINATOR-J_REAL+1
+        bcs @no
+        sec
+        rts
+@no:    clc
+        rts
+
 ; ---- attribute assignment ------------------------------------------------------
 
 ; [v x] -> [], x.name = v (u16 name): a function keeps it in its own
@@ -459,7 +511,15 @@ op_store_attr:
         jsr ts_type
         cmp #TY_FUNC
         bne @no
-        jsr fn_dict             ; (t3 = its dict)
+        lda err_name            ; __name__ must be a str
+        cmp f:nm_xname
+        bne @any
+        jsr ts_swap01
+        jsr ts_type
+        cmp #TY_STR
+        bne @nstr
+        jsr ts_swap01
+@any:   jsr fn_dict             ; (t3 = its dict)
         jsr fn_key              ; t0 = the name as a str, held
         jsr vm_peek2            ; t1 = v
         lda t0                  ; (vm_peek2: t0 = v, t1 = x)
@@ -475,6 +535,8 @@ op_store_attr:
         sta vm_sp
         jmp vm_next3
 @no:    jmp mt_noset
+@nstr:  ldx #e_namestr & $FFFF
+        jmp ts_raise
 
 ; [x] -> [], del x.name (u16 name).
 op_delete_attr:
@@ -485,7 +547,12 @@ op_delete_attr:
         jsr ts_type
         cmp #TY_FUNC
         bne @no
-        lda t0
+        lda err_name            ; (__name__ cannot go)
+        cmp f:nm_xname
+        bne @nn
+        ldx #e_namestr & $FFFF
+        jmp ts_raise
+@nn:    lda t0
         sta err_a
         lda t0+2
         sta err_a+2
@@ -504,15 +571,20 @@ op_delete_attr:
 @no:    jmp mt_noset
 
 ; AttributeError for setting or deleting attribute err_name of the
-; builtin object t0: a range's or slice's start/stop/step are
-; "readonly", a method "is read-only", anything else has no __dict__.
+; builtin object t0: an int's real, imag, numerator and denominator are
+; "not writable", a range's or slice's start/stop/step are "readonly", a
+; method "is read-only", anything else has no __dict__.
 ; Never returns.
 mt_noset:
         lda t0
         sta err_a
         lda t0+2
         sta err_a+2
-        jsr ts_type
+        jsr int_attr
+        bcc @ni
+        ldx #e_notw & $FFFF
+        jmp ts_raise
+@ni:    jsr ts_type
         cmp #TY_RANGE
         beq @rs
         cmp #TY_SLICE
@@ -581,13 +653,40 @@ fn_held_key:
         sta t0+2
         rts
 
-; r0 = attribute err_name of the function t0: its __name__, or one given
-; it; AttributeError otherwise.
+; r0 = attribute err_name of the function t0 (= err_a): one given it, or
+; else its __name__ from its code; AttributeError otherwise.
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 fn_getattr:
-        lda err_name
+        ldy #10
+        lda [t0],y
+        beq @name
+        jsr fn_dict
+        lda t3                  ; t1 = the dict
+        sta t1
+        lda t3+2
+        sta t1+2
+        jsr fn_key
+        jsr ht_contains
+        bcc @nf
+        jsr ent_off
+        clc
+        adc #8
+        tay
+        lda [p2],y
+        sta r0
+        iny
+        iny
+        lda [p2],y
+        sta r0+2
+        jmp gc_drop             ; (the key)
+@nf:    jsr gc_drop
+        lda err_a               ; (fn_key took t0)
+        sta t0
+        lda err_a+2
+        sta t0+2
+@name:  lda err_name
         cmp f:nm_xname
-        bne @dict
+        bne @no
         ldy #4                  ; __name__: its code's name
         lda [t0],y
         sta p2
@@ -600,28 +699,6 @@ fn_getattr:
         lsr a
         lsr a
         jmp nm_str
-@dict:  ldy #10
-        lda [t0],y
-        beq @no
-        jsr fn_dict
-        lda t3                  ; t1 = the dict
-        sta t1
-        lda t3+2
-        sta t1+2
-        jsr fn_key
-        jsr ht_contains
-        bcc @no
-        jsr ent_off
-        clc
-        adc #8
-        tay
-        lda [p2],y
-        sta r0
-        iny
-        iny
-        lda [p2],y
-        sta r0+2
-        jmp gc_drop             ; (the key)
 @no:    ldx #e_noattr & $FFFF
         jmp ts_raise
 
@@ -1863,6 +1940,8 @@ s_atmost: .byte "at most ",0
 s_argument: .byte " argument",0
 s_got:  .byte ", got ",0
 e_noattr: .byte "AttributeError: '",2,"' object has no attribute '",1,"'",0
+e_notw: .byte "AttributeError: attribute '",1,"' of 'int' objects is not writable",0
+e_namestr: .byte "TypeError: __name__ must be set to a string object",0
 e_roattr: .byte "AttributeError: readonly attribute",0
 e_mro:  .byte "AttributeError: '",2,"' object attribute '",1,"' is read-only",0
 e_nodict: .byte "AttributeError: '",2,"' object has no attribute '",1,"' and no __dict__ for setting new attributes",0
