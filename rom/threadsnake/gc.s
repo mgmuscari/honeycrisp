@@ -36,15 +36,37 @@ hp_init:
         lda #$0000
         sta f:gc_count
         sta f:gc_count+2
-; Clear the roots for objects being built (gc_tmp).
-; Entry A16 I16; exit A16 I16. A, X clobbered.
+; Forget the objects being built (gc_tmp): at the start, and after an
+; error abandons them.
+; Entry A16 I16; exit A16 I16. A clobbered.
 gc_tmp_clear:
-        ldx #GC_TMP_N*4-2
         lda #$0000
-@c:     sta f:gc_tmp,x
-        dex
-        dex
-        bpl @c
+        sta f:gc_tmpn
+        rts
+
+; Keep p0 alive (a root) until gc_drop: for an object a builtin is still
+; building, or holding across an allocation. Holds nest, at most GC_TMP_N.
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+gc_hold:
+        lda f:gc_tmpn
+        tax
+        lda p0
+        sta f:gc_tmp,x
+        lda p0+2
+        sta f:gc_tmp+2,x
+        txa
+        clc
+        adc #4
+        sta f:gc_tmpn
+        rts
+
+; Let go of the newest hold.
+; Entry A16 I16; exit A16 I16. A clobbered.
+gc_drop:
+        lda f:gc_tmpn
+        sec
+        sbc #4
+        sta f:gc_tmpn
         rts
 
 ; Allocate an object of A bytes (a multiple of 4, header included, at
@@ -294,7 +316,8 @@ gc_roots:
         lda gc_root+2
         sta t0+2
         jsr gc_mark
-        ldx #GC_TMP_N*4         ; objects being built
+        lda f:gc_tmpn           ; objects being built
+        tax
 @tmp:   dex
         dex
         dex
@@ -450,7 +473,7 @@ gc_drain:
 @x:     rts
 
 ; Per heap type: 1 when gc_contents has something to mark inside it.
-gc_scans: .byte 0, 0, 1, 1, 0, 0, 1
+gc_scans: .byte 0, 0, 1, 1, 0, 0, 1, 1, 0, 1
         .assert * - gc_scans = TY_N, "a heap type the collector does not know"
 
 ; Mark the contents of the object at p1 (a type gc_scans says has some).
@@ -472,8 +495,43 @@ gc_contents:
         adc #CO_CONSTS
         ldy #CO_CONSTS
         bra gc_cells
-@iter:  ldy #8                  ; an iterator: a, b, c
+@iter:  cmp #TY_ITER
+        bne @list
+        ldy #8                  ; an iterator: a, b, c
         lda #20
+        bra gc_cells
+@list:  cmp #TY_LIST
+        bne @tuple
+        ldy #8                  ; a list: its cells object, and the cells in
+        lda [p1],y              ; use (not the spare ones past the length)
+        sta t0
+        iny
+        iny
+        lda [p1],y
+        beq @x
+        sta t0+2
+        ldy #4
+        lda [p1],y
+        pha
+        jsr gc_mark
+        lda t0
+        sta p1
+        lda t0+2
+        sta p1+2
+        pla                     ; cells +4 .. +4+4n of the cells object
+        asl a
+        asl a
+        adc #4
+        ldy #4
+        bra gc_cells
+@tuple: ldy #4                  ; a tuple: its cells, +8 .. +8+4n
+        lda [p1],y
+        asl a
+        asl a
+        adc #8
+        ldy #8
+        bra gc_cells
+@x:     rts
 ; Mark the cells of [p1] from offset Y up to offset A.
 ; Entry A16 I16; exit A16 I16. A, X, Y, t0, t1, p0 clobbered.
 gc_cells:

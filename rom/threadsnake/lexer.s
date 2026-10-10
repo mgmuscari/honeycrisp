@@ -704,8 +704,9 @@ lx_operator:
         ldx #$0000
 @find:  lda lx_ops,x            ; character, token, token with '=' after
         and #$00FF
-        beq @other
-        cmp lx_c
+        bne @cmp
+        brl @other
+@cmp:   cmp lx_c
         beq @hit
         inx
         inx
@@ -728,15 +729,24 @@ lx_operator:
         sta tk
 @brackets:
         lda tk
-        cmp #T_LPAR
-        bne @rpar
-        lda lx_paren
+        cmp #T_LPAR             ; ( [ { open, ) ] } close
+        beq @open
+        cmp #T_LBRACK
+        beq @open
+        cmp #T_LBRACE
+        bne @close
+@open:  lda lx_paren
         cmp #200
         bcs @nest
         inc lx_paren
         rts
-@rpar:  cmp #T_RPAR
+@close: cmp #T_RPAR
+        beq @rpar
+        cmp #T_RBRACK
+        beq @rpar
+        cmp #T_RBRACE
         bne @slash
+@rpar:
         lda lx_paren
         beq @unmatched
         dec lx_paren
@@ -786,4 +796,9 @@ lx_ops: .byte '(', T_LPAR, 0
         .byte '<', T_LT, T_LE
         .byte '>', T_GT, T_GE
         .byte '!', T_OTHER, T_NE
+        .byte '[', T_LBRACK, 0
+        .byte ']', T_RBRACK, 0
+        .byte '{', T_LBRACE, 0
+        .byte '}', T_RBRACE, 0
+        .byte '.', T_DOT, 0
         .byte 0

@@ -239,7 +239,7 @@ mod tests {
         type_line(&mut m, "\"it's\"");
         assert_eq!(reply(&m, "\"it's\""), ["\"it's\""]);
         type_line(&mut m, "x < 6, 'a'");
-        assert_eq!(reply(&m, "x < 6, 'a'"), ["SyntaxError: invalid syntax"]);
+        assert_eq!(reply(&m, "x < 6, 'a'"), ["(True, 'a')"]);
     }
 
     #[test]

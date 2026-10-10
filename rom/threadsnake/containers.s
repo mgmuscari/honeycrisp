@@ -9,7 +9,10 @@
 
 ; Iterator kinds: ts_next's table and the type names, in this order.
 IT_RANGE   = 0              ; a = the next value, b = stop, c = step
-IT_N       = 1
+IT_LIST    = 1              ; a = the list, b = the next index (an int)
+IT_TUPLE   = 2              ; a = the tuple, b = the next index
+IT_STR     = 3              ; a = the str, b = the next index
+IT_N       = 4
 
 ; A = the heap type (TY_*) of t0, with p2 = t0; or $FFFF when t0 is not
 ; a heap object (an int, a name or an immediate).
@@ -49,9 +52,36 @@ ts_len:
         sec
         rts
 @nstr:  cmp #TY_RANGE
-        bne @no
+        bne @nrange
         jmp rg_len
+@nrange:
+        cmp #TY_LIST
+        beq @seq
+        cmp #TY_TUPLE
+        bne @no
+@seq:   ldy #4                  ; a list or tuple: +4
+        lda [p2],y
+        sta m0
+        stz m0+2
+        sec
+        rts
 @no:    clc
+        rts
+
+; A = the heap type of t1 (TY_*), with p2 = t1; or $FFFF (as ts_type).
+; Entry A16 I16; exit A16 I16.
+ts_type1:
+        lda t1+2
+        beq @no
+        sta p2+2
+        lda t1
+        sta p2
+        and #$0003
+        bne @no
+        lda [p2]
+        and #$00FF
+        rts
+@no:    lda #$FFFF
         rts
 
 ; ---- iterators ----------------------------------------------------------
@@ -64,12 +94,35 @@ ts_iter:
         beq @self
         cmp #TY_RANGE
         beq @range
+        ldx #IT_LIST
+        cmp #TY_LIST
+        beq @seq
+        ldx #IT_TUPLE
+        cmp #TY_TUPLE
+        beq @seq
+        ldx #IT_STR
+        cmp #TY_STR
+        beq @seq
         lda t0
         sta err_a
         lda t0+2
         sta err_a+2
         ldx #e_notiter & $FFFF
         jmp ts_raise
+@seq:   txa                     ; a = the sequence, b = 0
+        jsr it_new
+        ldy #8
+        lda t0
+        sta [p0],y
+        iny
+        iny
+        lda t0+2
+        sta [p0],y
+        iny
+        iny
+        lda #$0001
+        sta [p0],y
+        jmp p0_r0
 @self:  lda t0
         sta r0
         lda t0+2
@@ -126,7 +179,8 @@ ts_next:
         asl a
         tax
         jmp (it_next,x)
-it_next: .word nx_range & $FFFF
+it_next: .word nx_range & $FFFF, nx_seq & $FFFF, nx_seq & $FFFF
+        .word nx_str & $FFFF
         .assert * - it_next = IT_N * 2, "an iterator kind without a next"
 
 ; range: a is the value, until it reaches stop (from either side).
@@ -193,8 +247,112 @@ nx_range:
 @done:  clc
         rts
 
-it_names: .word ty_rangeit & $FFFF
+; A = the index (b, an int below 65536) of the iterator at p2.
+; Entry A16 I16; exit A16 I16. Y clobbered.
+it_index:
+        ldy #14
+        lda [p2],y
+        lsr a
+        ldy #12
+        lda [p2],y
+        ror a
+        rts
+
+; The iterator t0's index (b) goes up by one.
+; Entry A16 I16; exit A16 I16. A, Y, p2 clobbered.
+it_bump:
+        lda t0
+        sta p2
+        lda t0+2
+        sta p2+2
+        ldy #12
+        lda [p2],y
+        clc
+        adc #2
+        sta [p2],y
+        ldy #14
+        lda [p2],y
+        adc #0
+        sta [p2],y
+        rts
+
+; p2 = the iterator's sequence (a).
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+it_seq: ldy #8
+        lda [p2],y
+        tax
+        ldy #10
+        lda [p2],y
+        sta p2+2
+        stx p2
+        rts
+
+; a list or tuple: its items, while the index is below its length (which
+; a list may change as it goes).
+nx_seq: jsr it_index
+        sta t1
+        jsr it_seq
+        lda [p2]
+        and #$00FF
+        jsr sq_cells            ; p2 = its cells, A = its length
+        cmp t1
+        beq @done
+        bcc @done
+        lda t1
+        asl a
+        asl a
+        tay
+        lda [p2],y
+        sta r0
+        iny
+        iny
+        lda [p2],y
+        sta r0+2
+        jsr it_bump
+        sec
+        rts
+@done:  clc
+        rts
+
+; a str: its characters, each a new str.
+nx_str: jsr it_index
+        sta t1
+        jsr it_seq
+        ldy #4
+        lda [p2],y
+        cmp t1
+        beq @done
+        bcc @done
+        lda t1
+        clc
+        adc #6
+        tay
+        lda [p2],y
+        jsr str_char
+        jsr it_bump
+        sec
+        rts
+@done:  clc
+        rts
+
+it_names: .word ty_rangeit & $FFFF, ty_listit & $FFFF, ty_tupleit & $FFFF
+        .word ty_strit & $FFFF
 ty_rangeit: .byte "range_iterator",0
+ty_listit: .byte "list_iterator",0
+ty_tupleit: .byte "tuple_iterator",0
+ty_strit: .byte "str_ascii_iterator",0
+
+; r0 = a new str of the one character in A's low byte.
+; Entry A16 I16; exit A16 I16. A, X, Y, p0 clobbered.
+str_char:
+        and #$00FF
+        pha
+        lda #1
+        jsr str_new
+        pla
+        ldy #6
+        sta [p0],y              ; (and a byte past the end, in the padding)
+        jmp p0_r0
 
 ; ---- range ----------------------------------------------------------------
 
@@ -399,3 +557,1257 @@ e_notiter: .byte "TypeError: '",2,"' object is not iterable",0
 e_range0: .byte "TypeError: range expected at least 1 argument, got 0",0
 e_range4: .byte "TypeError: range expected at most 3 arguments, got ",5,0
 e_rangestep: .byte "ValueError: range() arg 3 must not be zero",0
+
+; ---- lists and tuples -------------------------------------------------------
+
+LS_MAX     = (HEAP_BANK_END-4)/4    ; cells in a list's cells object
+TP_MAX     = (HEAP_BANK_END-8)/4    ; cells in a tuple
+
+; For the list or tuple at p2 (A = its type): p2 = its first cell, A = its
+; length.
+; Entry A16 I16; exit A16 I16. X, Y clobbered.
+sq_cells:
+        cmp #TY_TUPLE
+        beq @tuple
+        ldy #4
+        lda [p2],y
+        pha
+        ldy #8                  ; a list's cells are in its cells object
+        lda [p2],y
+        tax
+        ldy #10
+        lda [p2],y
+        sta p2+2
+        txa
+        clc
+        adc #4
+        sta p2
+        pla
+        rts
+@tuple: ldy #4
+        lda [p2],y
+        pha
+        lda p2
+        clc
+        adc #8
+        sta p2
+        pla
+        rts
+
+; p0 = a new tuple of A items. Its cells are not cleared: fill them in
+; before anything else allocates. MemoryError past TP_MAX.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+tp_new: cmp #TP_MAX+1
+        bcc @ok
+        ldx #e_memory & $FFFF
+        jmp ts_raise
+@ok:    pha
+        asl a
+        asl a
+        adc #8
+        ldx #TY_TUPLE
+        jsr ts_alloc
+        pla
+        ldy #4
+        sta [p0],y
+        lda #$0000
+        ldy #6
+        sta [p0],y
+        rts
+
+; p0 = a new, empty list with room for A items.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+ls_new: pha                     ; the room
+        lda #12
+        ldx #TY_LIST
+        jsr ts_alloc
+        lda #$0000
+        ldy #4
+@z:     sta [p0],y
+        iny
+        iny
+        cpy #12
+        bne @z
+        pla
+        beq @x
+        pha
+        lda p1                  ; (p1 is the caller's)
+        pha
+        lda p1+2
+        pha
+        lda p0
+        sta p1
+        lda p0+2
+        sta p1+2
+        jsr gc_hold             ; the list, while its cells are allocated
+        lda 5,s
+        jsr ls_grow
+        jsr gc_drop
+        lda p1
+        sta p0
+        lda p1+2
+        sta p0+2
+        pla
+        sta p1+2
+        pla
+        sta p1
+        pla
+@x:     rts
+
+; Give the list p1 (a root) a new cells object with room for A items (at
+; least its length), its items copied over. MemoryError past LS_MAX.
+; Entry A16 I16; exit A16 I16. A, X, Y, p0, p2 clobbered.
+ls_grow:
+        cmp #LS_MAX+1
+        bcc @ok
+        ldx #e_memory & $FFFF
+        jmp ts_raise
+@ok:    asl a
+        asl a
+        adc #4
+        ldx #TY_CELLS
+        jsr ts_alloc
+        ldy #8                  ; p2 = the old cells (or none)
+        lda [p1],y
+        sta p2
+        iny
+        iny
+        lda [p1],y
+        sta p2+2
+        beq @set
+        ldy #4                  ; copy the items: +4 .. +4+4n
+        lda [p1],y
+        asl a
+        asl a
+        adc #4
+        tax
+        ldy #4
+@c:     txa
+        sta cp_cn
+        cpy cp_cn
+        beq @set
+        lda [p2],y
+        sta [p0],y
+        iny
+        iny
+        bra @c
+@set:   ldy #8
+        lda p0
+        sta [p1],y
+        iny
+        iny
+        lda p0+2
+        sta [p1],y
+        rts
+
+; A = how many items the list p1 has room for.
+; Entry A16 I16; exit A16 I16. Y, p2 clobbered.
+ls_room:
+        ldy #8
+        lda [p1],y
+        sta p2
+        iny
+        iny
+        lda [p1],y
+        sta p2+2
+        beq @x                  ; no cells object: 0
+        ldy #2
+        lda [p2],y
+        sec
+        sbc #4
+        lsr a
+        lsr a
+@x:     rts
+
+; Append t1 to the list p1 (a root).
+; Entry A16 I16; exit A16 I16. A, X, Y, p0, p2 clobbered.
+ls_append:
+        jsr ls_room
+        ldy #4
+        cmp [p1],y
+        bne @fits
+        lda [p1],y              ; full: grow by an eighth, and 6
+        lsr a
+        lsr a
+        lsr a
+        clc
+        adc [p1],y
+        adc #6
+        cmp #LS_MAX+1
+        bcc @grow
+        lda [p1],y              ; (at most LS_MAX, unless it is that already)
+        cmp #LS_MAX
+        lda #LS_MAX
+        bcc @grow
+        inc a
+@grow:  pha
+        lda t1                  ; the item stays alive meanwhile
+        sta p0
+        lda t1+2
+        sta p0+2
+        jsr gc_hold
+        pla
+        jsr ls_grow
+        jsr gc_drop
+@fits:  ldy #8                  ; p2 = the cells
+        lda [p1],y
+        sta p2
+        iny
+        iny
+        lda [p1],y
+        sta p2+2
+        ldy #4
+        lda [p1],y
+        pha
+        inc a
+        sta [p1],y
+        pla
+        asl a
+        asl a
+        tay
+        iny
+        iny
+        iny
+        iny
+        lda t1
+        sta [p2],y
+        iny
+        iny
+        lda t1+2
+        sta [p2],y
+        rts
+
+; Append every item of t1 (any iterable) to the list p1 (a root). A list
+; or tuple gives the items it has now, so a.extend(a) doubles it.
+; Entry A16 I16; exit A16 I16. A, X, Y, t0, t1, t2, p0, p2 clobbered.
+ls_extend:
+        jsr ts_type1
+        cmp #TY_LIST
+        beq @seq
+        cmp #TY_TUPLE
+        beq @seq
+        lda t1                  ; any iterable: step an iterator
+        sta t0
+        lda t1+2
+        sta t0+2
+        jsr ts_iter
+        lda r0
+        sta t0
+        sta p0
+        lda r0+2
+        sta t0+2
+        sta p0+2
+        jsr gc_hold
+@it:    lda p1
+        pha
+        lda p1+2
+        pha
+        jsr ts_next
+        pla
+        sta p1+2
+        pla
+        sta p1
+        bcc @done
+        lda r0
+        sta t1
+        lda r0+2
+        sta t1+2
+        jsr ls_append
+        bra @it
+@done:  jmp gc_drop
+@seq:   jsr sq_cells            ; the items it has now: t2
+        sta t2
+        jsr ls_room
+        ldy #4
+        sec
+        sbc [p1],y              ; room enough already?
+        cmp t2
+        bcs @copy
+        lda [p1],y
+        clc
+        adc t2
+        bcs @big
+        jsr ls_grow
+@copy:  stz t2+2                ; t2+2 = the items done
+@c:     lda t2+2
+        cmp t2
+        beq @x
+        jsr ts_type1            ; (the source's cells may have moved, if it is p1)
+        jsr sq_cells
+        lda t2+2
+        asl a
+        asl a
+        tay
+        lda [p2],y
+        sta t0
+        iny
+        iny
+        lda [p2],y
+        sta t0+2
+        lda t1
+        pha
+        lda t1+2
+        pha
+        lda t0
+        sta t1
+        lda t0+2
+        sta t1+2
+        jsr ls_append
+        pla
+        sta t1+2
+        pla
+        sta t1
+        inc t2+2
+        bra @c
+@x:     rts
+@big:   lda #$FFFF
+        jmp ls_grow
+
+; r0 = t0 * t1 for a list or tuple t0 and an int t1: a new one of the same
+; type, its items repeated.
+; Entry A16 I16; exit A16 I16.
+seq_repeat:
+        jsr int_untag1          ; m1 = the count
+        lda m1+2
+        bpl @n
+        stz m1
+        stz m1+2
+@n:     jsr ts_type
+        pha
+        jsr sq_cells
+        sta m0
+        stz m0+2
+        jsr umul32              ; mp = the items in all
+        lda mp+2
+        ora mp+4
+        ora mp+6
+        beq @fits
+        lda #$FFFF
+        sta mp
+@fits:  lda mp
+        sta t2                  ; t2 = how many, t2+2 = the length
+        lda m0
+        sta t2+2
+        pla
+        cmp #TY_TUPLE
+        beq @tuple
+        lda t2
+        jsr ls_new
+        ldy #4
+        lda t2
+        sta [p0],y
+        ldy #8
+        lda [p0],y
+        clc
+        adc #4
+        sta p1
+        iny
+        iny
+        lda [p0],y
+        sta p1+2
+        bra @fill
+@tuple: lda t2
+        jsr tp_new
+        lda p0
+        clc
+        adc #8
+        sta p1
+        lda p0+2
+        sta p1+2
+@fill:  lda t2                  ; copy the items once, to [p1]...
+        beq @x
+        jsr ts_type
+        jsr sq_cells
+        lda t2+2
+        asl a
+        asl a
+        sta t3+2                ; bytes in one copy
+        ldy #$0000
+@c1:    cpy t3+2
+        beq @rest
+        lda [p2],y
+        sta [p1],y
+        iny
+        iny
+        bra @c1
+@rest:  lda t2                  ; ...then each cell from the one a copy back
+        asl a
+        asl a
+        sec
+        sbc t3+2
+        sta t3                  ; bytes still to fill
+        lda p1
+        clc
+        adc t3+2
+        sta p2
+        lda p1+2
+        sta p2+2
+        ldy #$0000
+@c2:    cpy t3
+        beq @x
+        lda [p1],y
+        sta [p2],y
+        iny
+        iny
+        bra @c2
+@x:     jmp p0_r0
+
+; ts_binary for a list or tuple t0 (operation err_op; bin_inpl set for
+; += and *=, which change a list in place).
+; Entry A16 I16; exit A16 I16.
+seq_binary:
+        lda err_op
+        cmp #B_ADD
+        beq @add
+        cmp #B_MUL
+        beq @mul
+        cmp #B_EQ
+        bcc @err                ; - // %
+        cmp #B_NE+1
+        bcs @order
+        cmp #B_EQ               ; == !=
+        beq @eq
+        jsr ts_equal
+        jmp ret_notbool
+@eq:    jsr ts_equal
+        jmp ret_bool
+@order: jsr ts_type1            ; < <= > >=: the same type only
+        pha
+        jsr ts_type
+        cmp 1,s
+        beq @lex
+        pla
+        ldx #e_compare & $FFFF
+        jmp ts_raise
+@lex:   pla
+        jmp seq_lex
+@err:   jmp bin_err
+@add:   jsr ts_type
+        cmp #TY_LIST
+        bne @cat
+        lda f:bin_inpl
+        beq @cat
+        jsr t0_p1               ; list += iterable: extend it, in place
+        jsr ls_extend
+        jmp p1_r0
+@cat:   jsr ts_type1            ; list + list, tuple + tuple
+        pha
+        jsr ts_type
+        cmp 1,s
+        beq @same
+        pla
+        ldx #e_seqcat & $FFFF
+        jmp ts_raise
+@same:  pla
+        jmp seq_concat
+@mul:   lda t1
+        lsr a
+        bcs @int
+        jmp bin_mulseq
+@int:   jsr ts_type
+        cmp #TY_LIST
+        bne @rep
+        lda f:bin_inpl
+        beq @rep
+        jmp ls_imul
+@rep:   jmp seq_repeat
+
+; p1 = t0 / r0 = p1.
+; Entry A16 I16; exit A16 I16. A clobbered.
+t0_p1:  lda t0
+        sta p1
+        lda t0+2
+        sta p1+2
+        rts
+p1_r0:  lda p1
+        sta r0
+        lda p1+2
+        sta r0+2
+        rts
+
+; r0 = t0 + t1, two lists or two tuples (A = their type): a new one.
+; Entry A16 I16; exit A16 I16.
+seq_concat:
+        pha
+        jsr sq_cells
+        sta t2                  ; t2 = the length of t0
+        jsr ts_type1
+        jsr sq_cells
+        clc
+        adc t2
+        bcc @n
+        lda #$FFFF              ; (too many: MemoryError)
+@n:     sta t2+2                ; t2+2 = both
+        pla
+        cmp #TY_TUPLE
+        beq @tuple
+        lda t2+2
+        jsr ls_new
+        ldy #4
+        lda t2+2
+        sta [p0],y
+        ldy #8
+        lda [p0],y
+        clc
+        adc #4
+        sta p1
+        iny
+        iny
+        lda [p0],y
+        sta p1+2
+        bra @fill
+@tuple: lda t2+2
+        jsr tp_new
+        lda p0
+        clc
+        adc #8
+        sta p1
+        lda p0+2
+        sta p1+2
+@fill:  jsr ts_type             ; t0's items to [p1], then t1's after them
+        jsr sq_cells
+        asl a
+        asl a
+        sta t3
+        jsr sq_copy
+        lda p1
+        clc
+        adc t3
+        sta p1
+        jsr ts_type1
+        jsr sq_cells
+        asl a
+        asl a
+        sta t3
+        jsr sq_copy
+        jmp p0_r0
+
+; Copy t3 bytes of cells from [p2] to [p1].
+; Entry A16 I16; exit A16 I16. A, Y clobbered.
+sq_copy:
+        ldy #$0000
+@c:     cpy t3
+        beq @x
+        lda [p2],y
+        sta [p1],y
+        iny
+        iny
+        bra @c
+@x:     rts
+
+; t0 *= t1 for a list t0 and an int t1: in place.
+; Entry A16 I16; exit A16 I16.
+ls_imul:
+        jsr t0_p1
+        jsr int_untag1
+        lda m1+2
+        bmi @empty
+        bne @big
+        lda m1
+        beq @empty
+        cmp #1
+        beq @x
+        ldy #4                  ; room for length * count
+        lda [p1],y
+        sta m0
+        stz m0+2
+        jsr umul32
+        lda mp+2
+        bne @big
+        lda mp
+        jsr ls_grow
+        ldy #8                  ; p2 = the cells
+        lda [p1],y
+        clc
+        adc #4
+        sta p2
+        iny
+        iny
+        lda [p1],y
+        sta p2+2
+        ldy #4
+        lda [p1],y
+        asl a
+        asl a
+        sta t3+2
+        lda mp
+        ldy #4
+        sta [p1],y
+        asl a
+        asl a
+        sec
+        sbc t3+2
+        sta t3                  ; bytes still to fill, each from a copy back
+        lda p2
+        clc
+        adc t3+2
+        sta p1
+        lda p2+2
+        sta p1+2
+        jsr sq_copy
+@x:     lda t0
+        sta r0
+        lda t0+2
+        sta r0+2
+        rts
+@empty: ldy #4
+        lda #$0000
+        sta [p1],y
+        bra @x
+@big:   lda #$FFFF
+        jmp ls_grow
+
+; r0 = t0 <op err_op> t1 for two lists or two tuples, < <= > >=: the first
+; items that differ decide (by that comparison), else the lengths.
+; Entry A16 I16; exit A16 I16.
+seq_lex:
+        tsc
+        cmp #TS_STACK_LOW
+        bcs @room
+        ldx #e_cmpdepth & $FFFF
+        jmp ts_raise
+@room:  lda #$0000
+        pha                     ; 1,s: the index
+@l:     jsr ts_type
+        jsr sq_cells
+        cmp 1,s
+        beq @lens
+        jsr ts_type1
+        jsr sq_cells
+        cmp 1,s
+        beq @lens
+        lda t1+2                ; the pair at the index
+        pha
+        lda t1
+        pha
+        lda t0+2
+        pha
+        lda t0
+        pha                     ; 1-7,s: t0, t1; 9,s: the index
+        lda 9,s
+        jsr sq_item1            ; t1 = t1[i]
+        lda 1,s
+        sta t0
+        lda 3,s
+        sta t0+2
+        lda 9,s
+        jsr sq_item0            ; t0 = t0[i]
+        lda t0+2
+        pha
+        lda t0
+        pha
+        lda t1+2
+        pha
+        lda t1
+        pha                     ; 1-7,s: the items; 9-15,s: t0, t1
+        jsr ts_equal
+        bcc @differ
+        pla
+        pla
+        pla
+        pla
+        pla
+        sta t0
+        pla
+        sta t0+2
+        pla
+        sta t1
+        pla
+        sta t1+2
+        lda 1,s
+        inc a
+        sta 1,s
+        bra @l
+@differ:
+        pla                     ; compare those two items instead
+        sta t1
+        pla
+        sta t1+2
+        pla
+        sta t0
+        pla
+        sta t0+2
+        pla
+        pla
+        pla
+        pla
+        pla
+        lda err_op
+        jmp ts_binary
+@lens:  pla                     ; one is a prefix of the other: the lengths
+        jsr ts_type
+        jsr sq_cells
+        sec
+        rol a
+        sta t2
+        jsr ts_type1
+        jsr sq_cells
+        sec
+        rol a
+        sta t1
+        stz t1+2
+        lda t2
+        sta t0
+        stz t0+2
+        lda err_op
+        jmp ts_binary
+
+; t0 = item A of the list or tuple t0 / t1 = item A of t1 (in range).
+; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
+sq_item0:
+        pha
+        jsr ts_type
+        jsr sq_cells
+        pla
+        asl a
+        asl a
+        tay
+        lda [p2],y
+        tax
+        iny
+        iny
+        lda [p2],y
+        sta t0+2
+        stx t0
+        rts
+sq_item1:
+        pha
+        jsr ts_type1
+        jsr sq_cells
+        pla
+        asl a
+        asl a
+        tay
+        lda [p2],y
+        tax
+        iny
+        iny
+        lda [p2],y
+        sta t1+2
+        stx t1
+        rts
+
+; Carry set when t0 == t1, as Python's ==: ints and bools by value, strs
+; by their characters; lists, tuples and ranges item by item (recursively,
+; on the native stack: RecursionError when too deep); anything else only
+; when it is the same object.
+; Entry A16 I16; exit A16 I16. A, X, Y, p1, p2, m0, m1, mp clobbered;
+; t0 and t1 kept (a bool becoming 0 or 1).
+ts_equal:
+        jsr ts_bool2int
+        lda t0
+        cmp t1
+        bne @diff
+        lda t0+2
+        cmp t1+2
+        bne @diff
+@yes:   sec
+        rts
+@diff:  jsr ts_type1
+        pha
+        jsr ts_type
+        cmp 1,s
+        bne @no
+        cmp #$FFFF
+        beq @no                 ; ints (or immediates) that differ
+        cmp #TY_STR
+        beq @str
+        cmp #TY_RANGE
+        beq @range
+        cmp #TY_LIST
+        beq @seq
+        cmp #TY_TUPLE
+        beq @seq
+@no:    pla
+        clc
+        rts
+@str:   pla
+        jsr str_cmp
+        cmp #2
+        beq @yes
+        clc
+        rts
+@range: pla
+        jmp rg_eq
+@seq:   pla
+; Carry set when the lists (or tuples) t0 and t1 are equal (A = the type).
+seq_eq: pha
+        tsc
+        cmp #TS_STACK_LOW
+        bcs @room
+        ldx #e_cmpdepth & $FFFF
+        jmp ts_raise
+@room:  pla
+        jsr sq_cells
+        pha                     ; the length
+        jsr ts_type1
+        jsr sq_cells
+        cmp 1,s
+        beq @same
+        pla
+        clc
+        rts
+@same:  lda t1+2
+        pha
+        lda t1
+        pha
+        lda t0+2
+        pha
+        lda t0
+        pha
+        lda #$0000
+        pha                     ; 1,s: the index; 3-9,s: t0, t1; 11,s: the length
+@l:     lda 1,s
+        cmp 11,s
+        beq @eq
+        lda 3,s
+        sta t0
+        lda 5,s
+        sta t0+2
+        lda 7,s
+        sta t1
+        lda 9,s
+        sta t1+2
+        lda 1,s
+        jsr sq_item1
+        lda 1,s
+        jsr sq_item0
+        jsr ts_equal
+        bcc @ne
+        lda 1,s
+        inc a
+        sta 1,s
+        bra @l
+@eq:    sec
+        bra @end
+@ne:    clc
+@end:   pla
+        pla
+        sta t0
+        pla
+        sta t0+2
+        pla
+        sta t1
+        pla
+        sta t1+2
+        pla
+        rts
+
+; Carry set when the ranges t0 and t1 hold the same numbers.
+; Entry A16 I16; exit A16 I16. A, X, Y, p2, m0, m1, mp clobbered.
+rg_eq:  jsr ts_type
+        jsr rg_len
+        lda m0
+        pha
+        lda m0+2
+        pha
+        jsr ts_type1
+        jsr rg_len
+        pla
+        cmp m0+2
+        bne @no2
+        pla
+        cmp m0
+        bne @no
+        ora m0+2
+        beq @yes                ; both empty
+        ldy #4                  ; the same start
+        jsr @cell
+        bne @no
+        lda m0
+        dec a
+        ora m0+2
+        beq @yes                ; one number each
+        ldy #12                 ; and the same step
+        jsr @cell
+        bne @no
+@yes:   sec
+        rts
+@no2:   pla
+@no:    clc
+        rts
+@cell:  lda [p2],y              ; Z set when t0's cell at Y is t1's (p2 = t1)
+        pha
+        iny
+        iny
+        lda [p2],y
+        pha
+        lda t0
+        sta p2
+        lda t0+2
+        sta p2+2
+        pla
+        cmp [p2],y
+        bne @c1
+        dey
+        dey
+        pla
+        cmp [p2],y
+        php
+        lda t1
+        sta p2
+        lda t1+2
+        sta p2+2
+        plp
+        rts
+@c1:    pla
+        lda t1
+        sta p2
+        lda t1+2
+        sta p2+2
+        lda #$0001              ; (Z clear)
+        rts
+
+; ---- subscripts --------------------------------------------------------------
+
+; r0 = t0[t1].
+; Entry A16 I16; exit A16 I16.
+ts_subscr:
+        lda t0
+        sta err_a
+        lda t0+2
+        sta err_a+2
+        lda t1
+        sta err_b
+        lda t1+2
+        sta err_b+2
+        jsr ts_bool2int
+        jsr ts_type
+        cmp #TY_LIST
+        beq @seq
+        cmp #TY_TUPLE
+        beq @seq
+        cmp #TY_STR
+        beq @str
+        cmp #TY_RANGE
+        bne @not
+        jmp rg_index
+@not:   ldx #e_notsub & $FFFF
+        jmp ts_raise
+@seq:   jsr sq_cells
+        tax
+        lda t1
+        lsr a
+        bcs @sint
+        ldx #e_seqidx & $FFFF
+        jmp ts_raise
+@sint:  txa
+        jsr ix_norm
+        bcs @sok
+        ldx #e_seqrange & $FFFF
+        jmp ts_raise
+@sok:   asl a
+        asl a
+        tay
+        lda [p2],y
+        sta r0
+        iny
+        iny
+        lda [p2],y
+        sta r0+2
+        rts
+@str:   lda t1
+        lsr a
+        bcs @tint
+        ldx #e_stridx & $FFFF
+        jmp ts_raise
+@tint:  ldy #4
+        lda [p2],y
+        jsr ix_norm
+        bcs @tok
+        ldx #e_strrange & $FFFF
+        jmp ts_raise
+@tok:   clc
+        adc #6
+        tay
+        lda [p2],y
+        jmp str_char
+
+; A = the index t1 (an int cell) into A items, a negative one counting
+; from the end; carry clear when it is out of range.
+; Entry A16 I16; exit A16 I16. m0, m1 clobbered.
+ix_norm:
+        sta m1
+        stz m1+2
+        lda t1+2                ; m0 = the index
+        cmp #$8000
+        ror a
+        sta m0+2
+        lda t1
+        ror a
+        sta m0
+        lda m0+2
+        bpl @pos
+        lda m0                  ; negative: from the end
+        clc
+        adc m1
+        sta m0
+        lda m0+2
+        adc #0
+        sta m0+2
+@pos:   lda m0+2
+        bne @out                ; still negative, or 65536 or more
+        lda m0
+        cmp m1
+        bcs @out
+        sec
+        rts
+@out:   clc
+        rts
+
+; r0 = the range t0 [t1].
+; Entry A16 I16; exit A16 I16.
+rg_index:
+        lda t1
+        lsr a
+        bcs @int
+        ldx #e_seqidx & $FFFF
+        jmp ts_raise
+@int:   jsr rg_len              ; m0 = the length
+        lda m0
+        sta m1
+        lda m0+2
+        sta m1+2
+        lda t1+2                ; m0 = the index
+        cmp #$8000
+        ror a
+        sta m0+2
+        lda t1
+        ror a
+        sta m0
+        lda m0+2
+        bpl @pos
+        lda m0
+        clc
+        adc m1
+        sta m0
+        lda m0+2
+        adc m1+2
+        sta m0+2
+        bmi @out
+@pos:   lda m0                  ; below the length?
+        cmp m1
+        lda m0+2
+        sbc m1+2
+        bcs @out
+        jsr int_tag             ; start + index * step
+        lda r0
+        sta t0
+        lda r0+2
+        sta t0+2
+        lda err_a
+        sta p2
+        lda err_a+2
+        sta p2+2
+        ldy #12
+        lda [p2],y
+        sta t1
+        ldy #14
+        lda [p2],y
+        sta t1+2
+        jsr int_mul
+        lda r0
+        sta t0
+        lda r0+2
+        sta t0+2
+        lda err_a
+        sta p2
+        lda err_a+2
+        sta p2+2
+        ldy #4
+        lda [p2],y
+        sta t1
+        ldy #6
+        lda [p2],y
+        sta t1+2
+        jmp int_add
+@out:   ldx #e_rangeidx & $FFFF
+        jmp ts_raise
+
+; ---- printing ----------------------------------------------------------------
+
+; Print the list or tuple t0 as its repr: [a, b], (a,), (a, b), the items
+; as repr(). One that is already being printed (it contains itself) is
+; [...]: each level keeps a record on the native stack (the link to the
+; outer one, the object), rp_head the innermost.
+; Entry A16 I16; exit A16 I16. A, X, Y, p2, m0 clobbered (t0 kept).
+seq_print:
+        tsc
+        cmp #TS_STACK_LOW
+        bcs @room
+        ldx #e_reprdepth & $FFFF
+        jmp ts_raise
+@room:  lda f:rp_head
+@find:  beq @new
+        tax
+        lda f:$000002,x
+        cmp t0
+        bne @nf
+        lda f:$000004,x
+        cmp t0+2
+        beq @again
+@nf:    lda f:$000000,x
+        bra @find
+@again: jsr sq_open
+        ldx #s_dots & $FFFF
+        jsr ts_puts
+        jmp sq_close
+@new:   lda t0+2
+        pha
+        lda t0
+        pha
+        lda f:rp_head
+        pha
+        tsc
+        inc a
+        sta f:rp_head           ; this record: 1,s link, 3,s the object
+        jsr sq_open
+        lda #$0000
+        pha                     ; 1,s: the index; 3,s the record
+@item:  lda 5,s
+        sta t0
+        lda 7,s
+        sta t0+2
+        jsr ts_type
+        jsr sq_cells
+        cmp 1,s
+        beq @end
+        bcc @end
+        lda 1,s
+        beq @first
+        ldx #s_comma & $FFFF
+        jsr ts_puts
+@first: lda 1,s
+        jsr sq_item0
+        jsr ts_print_repr
+        lda 1,s
+        inc a
+        sta 1,s
+        bra @item
+@end:   pla
+        tax                     ; the items printed
+        pla
+        sta f:rp_head
+        pla
+        sta t0
+        pla
+        sta t0+2
+        cpx #1                  ; (1,)
+        bne sq_close
+        jsr ts_type
+        cmp #TY_TUPLE
+        bne sq_close
+        lda #','
+        jsr ts_putc
+; Print the closing bracket of the list or tuple t0.
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+sq_close:
+        jsr ts_type
+        ldx #']'
+        cmp #TY_LIST
+        beq @c
+        ldx #')'
+@c:     txa
+        jmp ts_putc
+; Print the opening bracket of the list or tuple t0.
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+sq_open:
+        jsr ts_type
+        ldx #'['
+        cmp #TY_LIST
+        beq @c
+        ldx #'('
+@c:     txa
+        jmp ts_putc
+
+; ---- list(), tuple() ----------------------------------------------------------
+
+; list(), list(iterable): a new list.
+bi_list:
+        lda bi_argc
+        cmp #2
+        bcc @ok
+        sta err_n
+        ldx #e_listargs & $FFFF
+        jmp ts_raise
+@ok:    lda #0
+        jsr ls_new
+        lda bi_argc
+        beq @x
+        jsr gc_hold
+        jsr bi_arg0
+        lda t0
+        sta t1
+        lda t0+2
+        sta t1+2
+        lda p0
+        sta p1
+        lda p0+2
+        sta p1+2
+        jsr ls_extend
+        jsr gc_drop
+        jmp p1_r0
+@x:     jmp p0_r0
+
+; tuple(), tuple(iterable): a tuple (the same one, given a tuple).
+bi_tuple:
+        lda bi_argc
+        cmp #2
+        bcc @ok
+        sta err_n
+        ldx #e_tupleargs & $FFFF
+        jmp ts_raise
+@ok:    lda bi_argc
+        bne @arg
+        lda #0
+        jsr tp_new
+        jmp p0_r0
+@arg:   jsr bi_arg0
+        jsr ts_type
+        cmp #TY_TUPLE
+        bne @build
+        lda t0
+        sta r0
+        lda t0+2
+        sta r0+2
+        rts
+@build: jsr bi_list             ; a list of them first, then a tuple of that
+        lda r0
+        sta t0
+        sta p0
+        lda r0+2
+        sta t0+2
+        sta p0+2
+        jsr gc_hold
+        jsr ts_type
+        jsr sq_cells
+        pha
+        jsr tp_new
+        pla
+        asl a
+        asl a
+        sta t3
+        jsr ts_type
+        jsr sq_cells
+        lda p0
+        clc
+        adc #8
+        sta p1
+        lda p0+2
+        sta p1+2
+        jsr sq_copy
+        jsr gc_drop
+        jmp p0_r0
+
+s_dots: .byte "...",0
+e_seqcat: .byte "TypeError: can only concatenate ",2," (not ",34,3,34,") to ",2,0
+e_notsub: .byte "TypeError: '",2,"' object is not subscriptable",0
+e_seqidx: .byte "TypeError: ",2," indices must be integers or slices, not ",3,0
+e_seqrange: .byte "IndexError: ",2," index out of range",0
+e_stridx: .byte "TypeError: string indices must be integers, not '",3,"'",0
+e_strrange: .byte "IndexError: string index out of range",0
+e_rangeidx: .byte "IndexError: range object index out of range",0
+e_reprdepth: .byte "RecursionError: maximum recursion depth exceeded while getting the repr of an object",0
+e_cmpdepth: .byte "RecursionError: maximum recursion depth exceeded in comparison",0
+e_listargs: .byte "TypeError: list expected at most 1 argument, got ",5,0
+e_tupleargs: .byte "TypeError: tuple expected at most 1 argument, got ",5,0

@@ -204,7 +204,7 @@ kw_names:
         .byte 8,"nonlocal", 5,"async", 5,"await"
 bi_names:
         .byte 5,"print", 3,"len", 3,"str", 4,"peek", 4,"poke", 3,"run"
-        .byte 7,"monitor", 5,"range"
+        .byte 7,"monitor", 5,"range", 4,"list", 5,"tuple"
         .byte 0
 
 ; ---- integers -------------------------------------------------------------
@@ -418,7 +418,26 @@ int_print:
 ; or OverflowError.
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 ts_binary:
+        tax                     ; two ints: straight to the operation (int
+        lda t0                  ; errors name no operand)
+        and t1
+        lsr a
+        bcc @slow
+        txa
+        and #B_INPLACE-1
+        asl a
+        tax
+        jmp (int_ops,x)
+@slow:  txa
+        cmp #B_INPLACE          ; augmented: noted for += in messages, and
+        bcc @plain              ; a list's += and *= work in place
+        sbc #B_INPLACE
         sta err_op
+        lda #$0001
+        bra @inpl
+@plain: sta err_op
+        lda #$0000
+@inpl:  sta f:bin_inpl
         lda t0                  ; the operands as given, for messages
         sta err_a
         lda t0+2
@@ -432,7 +451,7 @@ ts_binary:
         and t1
         lsr a
         bcc @notints
-        lda err_op
+        lda err_op              ; (a bool and an int)
         asl a
         tax
         jmp (int_ops,x)
@@ -458,8 +477,14 @@ ts_binary:
         bcc @nonint
         jmp str_repeat          ; str * int
 @t0notstr:
-        jsr str_t1
-        bcc @generic
+        jsr ts_type             ; a list or tuple
+        cmp #TY_LIST
+        beq @seq
+        cmp #TY_TUPLE
+        bne @t1str
+@seq:   jmp seq_binary
+@t1str: jsr str_t1
+        bcc @t1seq
         lda err_op              ; something else and str
         cmp #B_MUL
         bne @generic
@@ -472,6 +497,19 @@ ts_binary:
         jsr ts_swap_err         ; the message names the non-int
 @nonint:
         jmp bin_mulseq
+@t1seq: lda err_op              ; int * list, int * tuple
+        cmp #B_MUL
+        bne @generic
+        lda t0
+        lsr a
+        bcc @generic
+        jsr ts_type1
+        cmp #TY_LIST
+        beq @rep
+        cmp #TY_TUPLE
+        bne @generic
+@rep:   jsr ts_swap01
+        jmp seq_repeat
 @generic:
         lda err_op
         cmp #B_EQ
@@ -536,20 +574,6 @@ ts_bool2int:
         lda #$0001
         sta t0
 @x:     rts
-
-; Carry set when t0 == t1 (values, after ts_bool2int).
-; Entry A16 I16; exit A16 I16. A, X, Y, p1, p2 clobbered.
-ts_equal:
-        lda t0
-        cmp t1
-        bne @no
-        lda t0+2
-        cmp t1+2
-        bne @no
-        sec
-        rts
-@no:    clc
-        rts
 
 ; r0 = True when carry is set, else False.
 ; Entry A16 I16; exit A16 I16. A clobbered.
@@ -1107,7 +1131,7 @@ ts_typename:
 
 ty_heap: .word ty_free & $FFFF, ty_str & $FFFF, ty_code & $FFFF
         .word ty_function & $FFFF, ty_frame & $FFFF, ty_range & $FFFF
-        .word 0
+        .word 0, ty_list & $FFFF, ty_cells & $FFFF, ty_tuple & $FFFF
         .assert * - ty_heap = TY_N * 2, "a heap type without a name"
 ty_int:  .byte "int",0
 ty_none: .byte "NoneType",0
@@ -1119,6 +1143,9 @@ ty_code: .byte "code",0
 ty_function: .byte "function",0
 ty_frame: .byte "frame",0
 ty_range: .byte "range",0
+ty_list: .byte "list",0
+ty_cells: .byte "cells",0
+ty_tuple: .byte "tuple",0
 
 ; Print str(v) for the cell in t0.
 ; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
@@ -1177,6 +1204,12 @@ ts_print_value:
         bne @nrange
         jmp rg_print
 @nrange:
+        cmp #TY_LIST
+        beq @seq
+        cmp #TY_TUPLE
+        bne @nseq
+@seq:   jmp seq_print
+@nseq:
         cmp #TY_FUNC
         bne @gen
         ldx #s_function & $FFFF ; <function NAME>

@@ -45,6 +45,7 @@ ts_repl:
         tcs
         stz vm_fp
         stz vm_fp+2
+        jsr gc_tmp_clear        ; what an error abandoned
         lda ts_flags
         and #$FFFF-TSF_COMPILING-TSF_CAPTURE
         sta ts_flags
@@ -177,6 +178,8 @@ ts_raise:
         MX16
         lda #ts_stack
         tcs
+        lda #$0000              ; the records seq_print kept there are gone
+        sta f:rp_head
         jsr ts_err_begin
 @l:     lda a:0,x
         and #$00FF
@@ -215,7 +218,12 @@ ts_raise:
         tax
         lda op_names,x
         tax
-        jmp ts_puts
+        jsr ts_puts
+        lda f:bin_inpl          ; augmented: +=
+        beq @opx
+        lda #'='
+        jmp ts_putc
+@opx:   rts
 
 ; Start an error message that is printed piece by piece: output goes to
 ; the screen and the serial port again, not to a str being captured.

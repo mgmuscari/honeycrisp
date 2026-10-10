@@ -226,8 +226,7 @@ cp_simple:
         jsr cp_at_end
         bcc @value
         jmp cp_return_none
-@value: lda #0
-        jsr cp_expr
+@value: jsr cp_exprlist
         lda #OP_RETURN
         jsr cp_emit
         lda #-1
@@ -300,8 +299,7 @@ cp_exprstmt:
         pha                     ; where this expression starts
         lda #$FFFF
         sta cp_bare
-        lda #0
-        jsr cp_expr
+        jsr cp_exprlist
         pla
         sta cp_t
         lda tk
@@ -363,9 +361,10 @@ cp_exprstmt:
         sbc #T_PLUSEQ
         pha
         jsr lx_next
-        lda #0
-        jsr cp_expr
+        jsr cp_exprlist
         pla
+        clc                     ; augmented: a list's += extends it in place
+        adc #B_INPLACE
         jsr cp_emit_binary
         pla
         jmp cp_store_name
@@ -528,8 +527,7 @@ cp_for:
         bcs @in
         jmp cp_syntax
 @in:    jsr lx_next
-        lda #0
-        jsr cp_expr             ; the iterable
+        jsr cp_exprlist         ; the iterable
         lda #OP_GET_ITER
         jsr cp_emit
         lda cu_brk
@@ -880,12 +878,18 @@ cp_prefix:
         jsr lx_next
         bra cp_postfix
 @k3:     cmp #T_LPAR
+        bne @k3b
+        jsr lx_next
+        lda #T_RPAR             ; (a) groups; (), (a,) and (a, b) are tuples
+        ldx #OP_BUILD_TUPLE
+        jsr cp_items
+        bra cp_postfix
+@k3b:   cmp #T_LBRACK
         bne @k4
         jsr lx_next
-        lda #0
-        jsr cp_expr
-        lda #T_RPAR
-        jsr cp_expect
+        lda #T_RBRACK           ; [a, b]
+        ldx #OP_BUILD_LIST
+        jsr cp_items
         bra cp_postfix
 @k4:     cmp #T_MINUS
         bne @k5
@@ -909,18 +913,30 @@ cp_prefix:
         lda #OP_POS
         jmp cp_emit
 @k6:     cmp #T_KW+KW_NOT
-        bne cp_syntax
-        jsr lx_next
+        beq @not
+        jmp cp_syntax
+@not:   jsr lx_next
         lda #BP_CMP
         jsr cp_expr
         lda #OP_NOT
         jmp cp_emit
 
-; Calls after an atom: f(a, b)(c) ...
+; Calls and subscripts after an atom: f(a, b)(c)[i] ...
 ; Entry A16 I16; exit A16 I16.
 cp_postfix:
         lda tk
-        cmp #T_LPAR
+        cmp #T_LBRACK
+        bne @call
+        jsr lx_next             ; x[i]
+        jsr cp_exprlist
+        lda #T_RBRACK
+        jsr cp_expect
+        lda #OP_SUBSCR
+        jsr cp_emit
+        lda #-1
+        jsr cp_stack
+        bra cp_postfix
+@call:  cmp #T_LPAR
         bne @x
         jsr lx_next
         lda #0
@@ -942,8 +958,9 @@ cp_postfix:
         jsr cp_expect
         lda 1,s
         cmp #256
-        bcs cp_syntax
-        lda #OP_CALL
+        bcc @argc
+        jmp cp_syntax
+@argc:  lda #OP_CALL
         jsr cp_emit
         lda 1,s
         jsr cp_emit
@@ -953,6 +970,106 @@ cp_postfix:
         jsr cp_stack
         bra cp_postfix
 @x:     rts
+
+; Items up to the closing token A, then BUILD_LIST / BUILD_TUPLE (X).
+; For a tuple, one item without a comma is just that item, in brackets.
+; Entry A16 I16, tk = the first token after the opening bracket; exit
+; A16 I16, past the closing one.
+cp_items:
+        pha                     ; 5,s: the closing token
+        phx                     ; 3,s: the opcode
+        lda #0
+        pha                     ; 1,s: items so far
+@l:     lda tk
+        cmp 5,s
+        beq @end
+        lda #0
+        jsr cp_expr
+        lda 1,s
+        inc a
+        sta 1,s
+        lda tk
+        cmp #T_COMMA
+        bne @last
+        jsr lx_next
+        bra @l
+@last:  lda 5,s                 ; no comma: this was the last
+        jsr cp_expect
+        lda 3,s
+        cmp #OP_BUILD_TUPLE
+        bne @build
+        lda 1,s
+        cmp #1
+        bne @build
+        pla                     ; (a): the item itself
+        pla
+        pla
+        rts
+@end:   jsr lx_next
+@build: lda 3,s
+        plx
+        phx
+        jsr cp_emit_op16
+        pla
+        eor #$FFFF              ; the items become one
+        inc a
+        inc a
+        jsr cp_stack
+        pla
+        pla
+        rts
+
+; An expression list: a, b, c (or a trailing comma, a,) is a tuple.
+; Entry A16 I16; exit A16 I16.
+cp_exprlist:
+        lda #0
+        jsr cp_expr
+        lda tk
+        cmp #T_COMMA
+        beq @tuple
+        rts
+@tuple: lda #1
+        pha                     ; items so far
+@more:  jsr lx_next
+        jsr cp_starts
+        bcc @end
+        lda #0
+        jsr cp_expr
+        pla
+        inc a
+        pha
+        lda tk
+        cmp #T_COMMA
+        beq @more
+@end:   lda #OP_BUILD_TUPLE
+        plx
+        phx
+        jsr cp_emit_op16
+        pla
+        eor #$FFFF
+        inc a
+        inc a
+        jmp cp_stack
+
+; Carry set when the token can start an expression.
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+cp_starts:
+        lda tk
+        ldx #$0000
+@l:     cmp cp_starters,x
+        beq @yes
+        inx
+        inx
+        cpx #cp_starters_end-cp_starters
+        bne @l
+        clc
+        rts
+@yes:   sec
+        rts
+cp_starters:
+        .word T_INT, T_STR, T_NAME, T_LPAR, T_LBRACK, T_LBRACE, T_MINUS
+        .word T_PLUS, T_KW+KW_NOT, T_KW+KW_NONE, T_KW+KW_TRUE, T_KW+KW_FALSE
+cp_starters_end:
 
 ; SyntaxError: invalid syntax.
 cp_syntax:

@@ -220,7 +220,8 @@ vm_ops: .word op_load_const & $FFFF, op_load_global & $FFFF
         .word op_jump_if_true_or_pop & $FFFF, op_call & $FFFF
         .word op_return & $FFFF, op_print_expr & $FFFF
         .word op_make_function & $FFFF, op_get_iter & $FFFF
-        .word op_for_iter & $FFFF
+        .word op_for_iter & $FFFF, op_build_list & $FFFF
+        .word op_build_tuple & $FFFF, op_subscr & $FFFF
         .assert * - vm_ops = OP_COUNT * 2, "an opcode without a handler"
 
 ; Advance vm_ip by 1, 2 or 3 and dispatch.
@@ -713,6 +714,100 @@ op_for_iter:
         jmp vm_push_r0_3
 @done:  jsr vm_drop
         jmp op_jump
+
+; [a b ... n] -> [[a, b, ... n]]; the items stay roots until then.
+op_build_list:
+        jsr vm_items            ; A = the count
+        jsr ls_new              ; p0 = a list with room for them all
+        jsr vm_items
+        sta t2
+        ldy #8                  ; p2 = its cells
+        lda [p0],y
+        clc
+        adc #4
+        sta p2
+        iny
+        iny
+        lda [p0],y
+        sta p2+2
+        ldy #4
+        lda t2
+        sta [p0],y
+        bra vm_build
+
+; [a b ... n] -> [(a, b, ... n)]
+op_build_tuple:
+        jsr vm_items
+        sta t2
+        jsr tp_new
+        lda p0
+        clc
+        adc #8
+        sta p2
+        lda p0+2
+        sta p2+2
+; Move t2 cells from the top of the stack to [p2], and push p0 instead.
+vm_build:
+        lda t2
+        asl a
+        asl a
+        sta t3                  ; bytes
+        lda vm_sp
+        sec
+        sbc t3
+        sta vm_sp               ; (the cells are still there to copy)
+        sta p1
+        lda vm_sp+2
+        sta p1+2
+        ldy #$0000
+@c:     cpy t3
+        beq @x
+        lda [p1],y
+        sta [p2],y
+        iny
+        iny
+        bra @c
+@x:     jsr p0_r0
+        jmp vm_push_r0_3
+
+; A = the u16 operand.
+; Entry A16 I16; exit A16 I16. Y clobbered.
+vm_items:
+        ldy #1
+        lda [vm_ip],y
+        rts
+
+; [x i] -> [x[i]]
+op_subscr:
+        jsr vm_peek2
+        jsr ts_subscr
+        jsr vm_drop
+        jsr vm_drop
+        jmp vm_push_r0_1
+
+; t0, t1 = the two cells on top of the stack (left there).
+; Entry A16 I16; exit A16 I16. A, Y, p2 clobbered.
+vm_peek2:
+        lda vm_sp
+        sec
+        sbc #8
+        sta p2
+        lda vm_sp+2
+        sta p2+2
+        lda [p2]
+        sta t0
+        ldy #2
+        lda [p2],y
+        sta t0+2
+        iny
+        iny
+        lda [p2],y
+        sta t1
+        iny
+        iny
+        lda [p2],y
+        sta t1+2
+        rts
 
 ; Drop the top cell.
 ; Entry A16 I16; exit A16 I16. A clobbered.
