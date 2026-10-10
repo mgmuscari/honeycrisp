@@ -1678,7 +1678,7 @@ bi_dict:
         pla
         sta mp+6
         bra @de
-@done:  jsr held_r0
+@done:  jsr hb_end
         jmp gc_drop
 @pairs: jsr ts_iter             ; anything else: pairs from an iterator
         lda r0
@@ -1696,7 +1696,7 @@ bi_dict:
         jmp ts_frame_needed
 @pend:  pla
         jsr gc_drop
-        jsr held_r0
+        jsr hb_end
         jmp gc_drop
 @pair:  lda r0                  ; a sequence of 2: the element, held
         sta t0
@@ -1775,12 +1775,19 @@ bi_dict:
 ; The builders here (dict(), set(), frozenset(), BUILD_MAP/BUILD_SET)
 ; hold what they make from ht_hbase on: the gc_tmp slot that was next
 ; when they began (hb_begin), so a caller's own holds below are never
-; theirs. One builder does not call another.
+; theirs. One builder does not call another: ht_hbase is $FFFF when no
+; builder runs (hb_end, ts_abandon, the prompt), and hb_begin refuses
+; to start while one does.
 
 ; p0 = r0, held; ht_hbase = the slot it takes (a builder begins).
 ; Entry A16 I16; exit A16 I16. A, X clobbered.
 hb_begin:
-        lda f:gc_tmpn
+        lda f:ht_hbase
+        cmp #$FFFF
+        beq @idle
+        ldx #e_builder & $FFFF  ; (a defect: a builder inside a builder)
+        jmp ts_raise
+@idle:  lda f:gc_tmpn
         sta f:ht_hbase
 ; p0 = r0, held.
 ; Entry A16 I16; exit A16 I16. A, X clobbered.
@@ -1801,12 +1808,16 @@ held_t3:
         lda f:gc_tmp+2,x
         sta t3+2
         rts
-held_r0:
-        jsr hb_x
+; r0 = the builder's first hold, and the builder is done (ht_hbase idle;
+; its holds are dropped after).
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+hb_end: jsr hb_x
         lda f:gc_tmp,x
         sta r0
         lda f:gc_tmp+2,x
         sta r0+2
+        lda #$FFFF
+        sta f:ht_hbase
         rts
 held_it:
         jsr hb_x
@@ -1859,7 +1870,7 @@ hs_build:
         jsr bi_arg0
         jsr held_t3
         jsr hs_update
-        jsr held_r0
+        jsr hb_end
         jmp gc_drop
 
 ; Add every item of t0 (any iterable) to the set t3 (held: the oldest
@@ -2284,7 +2295,7 @@ hs_op:  pha
         jsr hs_again
         jsr hs_update
         jsr gc_drop
-@push:  jsr held_r0
+@push:  jsr hb_end
         jsr gc_drop
         jmp vm_push_r0_3
 
@@ -2383,6 +2394,7 @@ e_hashdepth: .byte "RecursionError: maximum recursion depth exceeded",0
 e_keyerror: .byte "KeyError: ",7,0
 e_dictsize: .byte "RuntimeError: dictionary changed size during iteration",0
 e_setsize: .byte "RuntimeError: Set changed size during iteration",0
+e_builder: .byte "SystemError: a builder started inside another",0
 e_dictkeys: .byte "RuntimeError: dictionary keys changed during iteration",0
 e_dictseq: .byte "TypeError: cannot convert dictionary update sequence element #",5," to a sequence",0
 e_dictlen: .byte "ValueError: dictionary update sequence element #",5," has length ",6,"; 2 is required",0

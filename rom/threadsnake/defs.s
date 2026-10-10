@@ -91,6 +91,9 @@ cp_cbase   = $032B44        ; its names' first entry in cp_cmap (bytes)
 cp_cbind   = $032B46        ; nonzero: a target store binds a hidden name
 cp_cmapn   = $032B48        ; entries in cp_cmap, in bytes
 cp_cmap    = $032B4C        ; comprehension names: name, hidden slot (2 + 2)
+                            ; (T2: a nested unit compiled while it is open
+                            ; must look here first, to capture these as
+                            ; cells: no name lookup finds a hidden local)
 CP_CMAP_END = $032C4C       ; (64 of them)
 ht_hbase   = $032C4C        ; hash.s: the gc_tmp slot a builder's holds start at
 bi_kwc     = $032C4E        ; a call's keyword arguments (after the positional)

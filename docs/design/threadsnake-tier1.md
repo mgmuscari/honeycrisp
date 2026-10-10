@@ -80,6 +80,11 @@ measurement.
   parameters (`def f(a, *, key=None)`; CPython's `bisect` uses them).
 - **Closures:** cells for captured variables, `nonlocal`, `lambda`. Slice 1's
   "closures are not supported yet" error and its deviation entry go away.
+  A comprehension's targets are hidden locals that no name lookup finds
+  (T1, `cp_cmap`), so a nested unit compiled while a comprehension is open
+  (`[lambda: i for i in range(3)]`) must resolve names through `cp_cmap`
+  first and capture the comprehension's `i` as a cell, as CPython 3.13
+  does; otherwise it silently reads a global `i`.
 - **Generators:** `yield` and `yield from`. A generator object holds a
   suspended heap frame; `next()` resumes it in the same dispatch loop.
   Generator expressions come with them.

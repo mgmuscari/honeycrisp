@@ -46,6 +46,8 @@ ts_repl:
         stz vm_fp
         stz vm_fp+2
         jsr gc_tmp_clear        ; what an error abandoned
+        lda #$FFFF              ; (no builder runs: hash.s)
+        sta f:ht_hbase
         lda ts_flags
         and #$FFFF-TSF_COMPILING-TSF_CAPTURE
         sta ts_flags
@@ -257,7 +259,10 @@ ts_abandon:
         sta f:rp_head
         sta f:bin_inpl
         sta f:rs_op
+        sta f:bi_kwc
         stz cap_n
+        lda #$FFFF              ; no builder (hash.s)
+        sta f:ht_hbase
         lda ts_flags
         and #$FFFF-TSF_CAPTURE
         sta ts_flags
