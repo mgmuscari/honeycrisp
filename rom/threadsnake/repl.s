@@ -448,6 +448,10 @@ ts_abandon:
         lda #ts_stack
         tcs
         phx
+; ...and the native state alone, the native stack left as it is (gens.s
+; gen_opcall: an op handing its work to a prelude function).
+; Entry A16 I16; exit A16 I16. A clobbered (X, Y kept).
+ts_clear_native:
         lda #$0000
         sta f:gc_tmpn
         sta f:rp_head
@@ -576,7 +580,10 @@ e_break: .byte "SyntaxError: 'break' outside loop",0
 e_continue: .byte "SyntaxError: 'continue' not properly in loop",0
 e_return: .byte "SyntaxError: 'return' outside function",0
 e_yieldout: .byte "SyntaxError: 'yield' outside function",0
-e_yieldcomp: .byte "SyntaxError: 'yield' inside a comprehension",0
+e_yieldlist: .byte "SyntaxError: 'yield' inside list comprehension",0
+e_yieldset: .byte "SyntaxError: 'yield' inside set comprehension",0
+e_yielddict: .byte "SyntaxError: 'yield' inside dict comprehension",0
+e_yieldgen: .byte "SyntaxError: 'yield' inside generator expression",0
 e_dupparam: .byte "SyntaxError: duplicate argument '",1,"' in function definition",0
 e_indent: .byte "IndentationError: unexpected indent",0
 e_dedent: .byte "IndentationError: unindent does not match any outer indentation level",0

@@ -1232,7 +1232,7 @@ op_unpack_sequence:
         jsr vm_push_r0
         lda #PL_UNPACK
         ldx #2
-        jmp gen_opcall
+        jmp gen_opcall          ; (2 spare cells: n, the function)
 @ng:    jsr vm_peek_t0
         ldy #1
         lda [vm_ip],y
@@ -1295,7 +1295,7 @@ op_unpack_ex:
         bcc @ng
         lda #PL_LIST
         ldx #1
-        jmp gen_opcall
+        jmp gen_opcall          ; (1 spare cell: the function)
 @ng:    jsr vm_peek_t0
         ldy #1
         lda [vm_ip],y

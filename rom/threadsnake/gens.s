@@ -640,21 +640,18 @@ gen_redirect:
         jmp vm_call_obj
 
 ; Run prelude function A on the top X cells of the stack in an op's
-; place: they move up a cell (CO_STACK's spare cells) for it to go under
+; place: they move up a cell (one of CO_SPARE) for it to go under
 ; them, and what it returns takes their place. vm_ip says what follows:
 ; at the op, it runs again (on what came back); past it, it is done. The
 ; native stack is the dispatcher's again (#30: nothing below it is
 ; resumed), and the native state an op can have set is cleared.
 ; Entry A16 I16; exit: to the function's frame.
+        .assert CO_SPARE >= 2, "UNPACK_SEQUENCE's gen_opcall needs two spare cells"
 gen_opcall:
         tay
         lda vm_s0
         tcs
-        lda #$0000
-        sta f:bin_inpl
-        sta f:bi_kwc
-        sta f:rs_op
-        sta f:gc_tmpn
+        jsr ts_clear_native     ; (repl.s: the one list of native state)
         tya
         asl a
         asl a
@@ -743,7 +740,7 @@ gen_in: tay
         sta vm_ip
         tya
         ldx #2
-        jmp gen_opcall
+        jmp gen_opcall          ; (1 spare cell: the function)
 @x:     rts
 
 ; list += g (BINARY, t1 = g): <list>(g) in its place, and the += again.
@@ -766,7 +763,7 @@ gen_iadd:
         bne @x
         tya
         ldx #1
-        jmp gen_opcall
+        jmp gen_opcall          ; (1 spare cell: the function)
 @x:     rts
 
 ; <orig>(): the callee gen_redirect sent to <via>.

@@ -286,6 +286,12 @@ fn some_syntax_errors_word_for_word() {
         ("def f():\n    y = 2\n    nonlocal y\n", "SyntaxError: name 'y' is assigned to before nonlocal declaration"),
         ("x = 1\nnonlocal x\n", "SyntaxError: name 'x' is assigned to before nonlocal declaration"),
         ("nonlocal x\n", "SyntaxError: nonlocal declaration not allowed at module level"),
+        // mailbox #80: yield in a comprehension, by its kind; a genexp too
+        ("def f():\n    return ((yield x) for x in range(3))\n", "SyntaxError: 'yield' inside generator expression"),
+        ("def f():\n    return {(yield x) for x in range(3)}\n", "SyntaxError: 'yield' inside set comprehension"),
+        ("def f():\n    return {x: (yield x) for x in range(3)}\n", "SyntaxError: 'yield' inside dict comprehension"),
+        ("def f():\n    return [x for x in range(3) if (yield x)]\n", "SyntaxError: 'yield' inside list comprehension"),
+        ("def f():\n    return ((yield) for x in range(3) for y in (yield))\n", "SyntaxError: 'yield' inside generator expression"),
     ] {
         let (got, _) = iigs(src, 300, false).unwrap();
         assert_eq!(got, format!("{line}\n"), "{src:?}");

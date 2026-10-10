@@ -4043,8 +4043,18 @@ cp_yield:
         and #$007F
         cmp f:cp_lvl
         bne @gen
-        ldx #e_yieldcomp & $FFFF
-        jml ts_raise_l
+        lda f:cp_ckind          ; (CPython's words: by its kind)
+        ldx #e_yieldlist & $FFFF
+        cmp #CK_LIST
+        beq @yr
+        ldx #e_yieldset & $FFFF
+        cmp #CK_SET
+        beq @yr
+        ldx #e_yielddict & $FFFF
+        cmp #CK_DICT
+        beq @yr
+        ldx #e_yieldgen & $FFFF
+@yr:    jml ts_raise_l
 @gen:   lda cu_name
         ora #CF_GEN<<12
         sta cu_name
@@ -4287,7 +4297,7 @@ cp_finish:
         cmp #HEAP_BANK_END+1
         bcs @big2
         ldx cu_max              ; stack: the deepest, plus cells to spare
-        cpx #253                ; (in a byte: CO_STACK)
+        cpx #256-CO_SPARE-1     ; (in a byte: CO_STACK)
         bcc @nb
         ldx #e_stackcells & $FFFF
         jml ts_raise_l
@@ -4307,8 +4317,8 @@ cp_finish:
         sta [p0],y
         iny
         lda cu_max
-        inc a
-        inc a
+        clc
+        adc #CO_SPARE
         sta [p0],y
         ldy #CO_KWONLY
         lda cu_nargs+1

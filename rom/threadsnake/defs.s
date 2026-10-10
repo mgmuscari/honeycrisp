@@ -396,6 +396,9 @@ CO_CONSTS  = 24             ; then: the constants (4 bytes each), the
                             ; local names (2), the qualname's (2), the free
                             ; variables (4), the cells (2), the bytecode
 TS_BC_VERSION = 2
+CO_SPARE   = 2              ; cells a frame's stack has past its deepest
+                            ; (cp_finish): a callee shifted under its
+                            ; arguments (mt_call_bound, gens.s gen_opcall)
 CF_VARARGS = $01            ; a *args parameter (local CO_NARGS + CO_KWONLY)
 CF_VARKW   = $02            ; a **kwargs parameter (the local after it)
 CF_GEN     = $04            ; a generator function (it yields): a call

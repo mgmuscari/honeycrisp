@@ -1213,7 +1213,7 @@ op_star_extend:
         bcc @ng                 ; this again (gens.s)
         lda #PL_LIST
         ldx #1
-        jmp gen_opcall
+        jmp gen_opcall          ; (1 spare cell: the function)
 @ng:    jsr vm_peek_t0
         jsr ts_iterable
         bcs @ok
