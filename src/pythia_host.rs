@@ -217,10 +217,21 @@ pub fn kill(m: &mut Machine, slot: u8) {
     drop_agent_input(m);
 }
 
+/// Palimpsest's boot banner, assembled into its ROM.
+const PALIMPSEST_BANNER: &[u8] = b"PALIMPSEST ROM";
+
+/// Whether the machine runs Palimpsest: its banner is in the ROM. Decided
+/// from the ROM, not the session, so a KILL empties Palimpsest's input
+/// queue whatever profile queued into it.
+pub fn runs_palimpsest(m: &Machine) -> bool {
+    m.sys.mem.rom.windows(PALIMPSEST_BANNER.len()).any(|w| w == PALIMPSEST_BANNER)
+}
+
 /// Nothing the agent queued is delivered: after a KILL or a cancel.
 fn drop_agent_input(m: &mut Machine) {
-    // Palimpsest's own input queue (KEYIN and vm_poll read it).
-    if m.agent_palimpsest {
+    // Palimpsest's own input queue (KEYIN and vm_poll read it), whatever
+    // the profile: KILL trusts nothing pending (mailbox #68).
+    if runs_palimpsest(m) {
         use crate::rom::{KEYQ_HEAD, KEYQ_TAIL};
         let tail = m.sys.read(KEYQ_TAIL as u32);
         m.sys.write(KEYQ_HEAD as u32, tail);
@@ -255,7 +266,6 @@ pub fn reset(m: &mut Machine, session: Option<u8>) {
 /// backend, a KILL from `killed`. Watch the attach with the returned
 /// `AttachWatch`, once a frame.
 pub fn start_palimpsest(m: &mut Machine, slot: u8, goal: &str) -> AttachWatch {
-    m.agent_palimpsest = true;
     request(m, slot, op::PROMPT, goal.as_bytes());
     request(m, slot, op::AGENT, b"");
     if let Some(c) = m.sys.slots[slot as usize].as_mut() { c.request_attach(); }
@@ -1536,11 +1546,12 @@ mod tests {
 
     #[test]
     fn kill_drops_the_keys_queued_for_palimpsest() {
-        // Mailbox #36: keys the agent queued in Palimpsest's own input queue
-        // (KEYQ, read by KEYIN and vm_poll) must not land after KILL.
+        // Mailbox #36, #68: keys queued in Palimpsest's own input queue
+        // (KEYQ, read by KEYIN and vm_poll) must not land after KILL,
+        // whatever the profile: it's decided from the ROM, not a flag.
         let mut r = crate::threadsnake::Repl::boot().unwrap();
         r.m.sys.insert_card(4, Box::new(crate::slot::pythia::Pythia::new(4)));
-        r.m.agent_palimpsest = true;
+        assert!(runs_palimpsest(&r.m));
         for &k in b"print(6*7)\r" { r.press(k); }
         kill(&mut r.m, 4);
         r.frames(60);
@@ -1563,12 +1574,18 @@ mod tests {
     }
 
     #[test]
+    fn only_the_palimpsest_rom_counts_as_palimpsest() {
+        let (m, _) = mouse_machine(vec![]);
+        assert!(!runs_palimpsest(&m), "a bare ROM");
+        if let Some(m) = rom01() { assert!(!runs_palimpsest(&m), "ROM 01"); }
+    }
+
+    #[test]
     fn an_attach_taken_without_a_driver_is_given_up() {
         // Mailbox #60: guest code that writes $C0CA swallows the request;
         // the host must not wait forever for a driver that isn't coming.
         let (mut m, _) = mouse_machine(vec![]);
         let mut watch = start_palimpsest(&mut m, 4, "a goal");
-        assert!(m.agent_palimpsest);
         m.run_frame();
         assert_eq!(watch.tick(&mut m, 4), Attach::Waiting, "requested, not yet taken");
         let sel = m.sys.mem.slotromsel;
