@@ -1561,3 +1561,26 @@ fn sec_planted_code_cannot_self_grant_dma_after_the_latch() {
     assert_eq!(m.sys.read(0xC0C0) & 0x02, 0, "STATUS reports DMA live");
     assert!(audit.entries().contains(&AuditEntry::GrantRefused));
 }
+
+/// MOUSE_TO needs CAP_INPUT, as KEY_INJECT does: without the grant the card
+/// refuses it with NO_CAPABILITY, and still answers, so the agent learns
+/// instead of waiting.
+#[test]
+fn sec_mouse_to_without_cap_input_is_refused_with_no_capability() {
+    use honeycrisp::slot::pythia::backend::{Backend, Request};
+    use honeycrisp::slot::pythia::refusal;
+    use std::sync::{Arc, Mutex};
+    struct Recorder(std::collections::VecDeque<Event>, Arc<Mutex<Vec<Request>>>);
+    impl Backend for Recorder {
+        fn submit(&mut self, r: Request) { self.1.lock().unwrap().push(r); }
+        fn poll(&mut self) -> Option<Event> { self.0.pop_front() }
+    }
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let rec = Recorder([Event::Propose(Action::MouseTo { x: 100, y: 50, button: true })].into(), seen.clone());
+    let mut s = honeycrisp::system::System::new(vec![0xEE; 0x2_0000], 2);
+    s.reset();
+    s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(rec))));
+    s.slots[4].as_mut().unwrap().tick(0); // no CAP_INPUT granted
+    let got = seen.lock().unwrap().clone();
+    assert!(got.iter().any(|r| matches!(r, Request::Result { verdict: 1, value: refusal::NO_CAPABILITY, .. })), "{got:?}");
+}

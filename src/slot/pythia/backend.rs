@@ -37,6 +37,10 @@ pub enum Event {
     Dma { addr: u16, data: Vec<u8> },
 }
 
+/// The cause an agent session's ERROR carries when it was cancelled (or
+/// KILLed): the host hears that the session ended, and why.
+pub const CANCELLED: &[u8] = b"cancelled";
+
 pub trait Backend: Send {
     fn submit(&mut self, req: Request);
     fn poll(&mut self) -> Option<Event>;

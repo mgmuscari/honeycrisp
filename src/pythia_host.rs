@@ -167,6 +167,7 @@ pub fn use_hardware_keyboard(m: &mut Machine) {
 /// withdrawn and fails as not-reading-input. Call once a frame.
 pub fn feed_keyboard(m: &mut Machine, slot: u8) {
     if m.agent_keys.is_none() { return; }
+    if killed(m, slot) { return drop_agent_input(m); }
     // The agent has no Command or Option key: while its key is on the latch
     // (or about to be), none is held, whatever the host's keyboard says
     // (a Command stuck by Cmd-Tab turned S into Apple-S, Save).
@@ -212,6 +213,11 @@ pub fn kill(m: &mut Machine, slot: u8) {
     use crate::slot::pythia::{reg, KILL_KEY};
     let dev = 0xC080 + 0x10 * slot as u32;
     with_card(m, slot, |m| m.sys.write(dev + reg::KILL as u32, KILL_KEY));
+    drop_agent_input(m);
+}
+
+/// Nothing the agent queued is delivered: after a KILL or a cancel.
+fn drop_agent_input(m: &mut Machine) {
     // The hook's queue is ours only while the hook is installed.
     if m.sys.mem.fast[0x38] == HOOK as u8 && m.sys.mem.fast[0x39] == (HOOK >> 8) as u8 {
         m.sys.mem.fast[HEAD as usize] = m.sys.mem.fast[TAIL as usize];
@@ -249,6 +255,7 @@ pub const MOUSE_HOLD: u32 = 120;
 /// input. Call once a frame.
 pub fn feed_mouse(m: &mut Machine, slot: u8) {
     let Some(&(seq, x, y, button)) = m.agent_mouse.front() else { return };
+    if killed(m, slot) { return drop_agent_input(m); }
     let mut verdict = None;
     if m.sys.adb.mouse_idle() {
         let arrived = match (m.guest_pointer(), m.guest_target(x, y)) {
@@ -405,6 +412,11 @@ pub enum Step {
     Read(u32, usize),
     /// A MOUSE_TO was queued for `feed_mouse`: framebuffer x, y, button.
     Pointed(u16, u16, bool),
+    /// The card is KILLED (by the host or anything else): the session is
+    /// over and nothing it queued is delivered.
+    Killed,
+    /// The session was cancelled and said so; nothing it queued lands.
+    Cancelled,
 }
 
 /// Why a key failed (the `value` of a failed verdict).
@@ -437,6 +449,11 @@ pub fn pump(m: &mut Machine, slot: u8) -> Step {
 
 fn pump_selected(m: &mut Machine, slot: u8) -> Step {
     let dev = 0xC080 + 0x10 * slot as u32;
+    // KILLED is the one truth, whoever fired it.
+    if m.sys.read(dev) & crate::slot::pythia::status::KILLED != 0 {
+        drop_agent_input(m);
+        return Step::Killed;
+    }
     let cause = m.sys.read(dev + 4);
     if cause & 0x07 == 0 {
         return Step::Idle;
@@ -525,6 +542,10 @@ fn pump_selected(m: &mut Machine, slot: u8) -> Step {
             };
             request(m, slot, op::RESULT, &[seq as u8, (seq >> 8) as u8, verdict, value]);
             step
+        }
+        op::ERROR if payload.split_first() == Some((&crate::slot::pythia::error::BACKEND, crate::slot::pythia::backend::CANCELLED)) => {
+            drop_agent_input(m);
+            Step::Cancelled
         }
         op::ERROR => Step::Failed(match payload.split_first() {
             Some((&crate::slot::pythia::error::BACKEND, msg)) => String::from_utf8_lossy(msg).into_owned(),
@@ -1204,7 +1225,7 @@ mod tests {
             m.run_frame();
             feed_keyboard(&mut m, 4);
             feed_mouse(&mut m, 4);
-            assert_eq!(pump(&mut m, 4), Step::Idle, "nothing proposed after KILL");
+            assert_eq!(pump(&mut m, 4), Step::Killed, "nothing proposed after KILL");
             firmware(&mut m, &mut seen);
         }
         assert!(seen.is_empty(), "nothing delivered after KILL: {seen:?}");
@@ -1221,5 +1242,54 @@ mod tests {
         assert!(got.lock().unwrap().contains(&crate::slot::pythia::backend::Request::Cancel), "no live worker survives a reset");
         assert!(m.agent_mouse.is_empty());
         assert!(!killed(&mut m, 4), "and /RST releases the card, as on the real machine");
+    }
+
+    #[test]
+    fn a_kill_from_anywhere_mid_drag_stops_the_pointer_and_ends_the_session() {
+        let ev = vec![mouse_to(132, 66, false), mouse_to(132, 66, true), mouse_to(632, 216, true), mouse_to(632, 216, false)];
+        let (mut m, _) = mouse_machine(ev);
+        let mut seen = Vec::new();
+        while !seen.last().is_some_and(|r: &Report| r.2) { // until the button is down
+            m.run_frame();
+            feed_mouse(&mut m, 4);
+            assert_eq!(pump(&mut m, 4) == Step::Killed, false);
+            firmware(&mut m, &mut seen);
+        }
+        m.sys.write(0xC0C0 + crate::slot::pythia::reg::KILL as u32, crate::slot::pythia::KILL_KEY); // not the host's kill()
+        let at = m.guest_pointer();
+        m.run_frame();
+        feed_mouse(&mut m, 4);
+        firmware(&mut m, &mut seen);
+        assert_eq!(pump(&mut m, 4), Step::Killed);
+        assert!(m.agent_mouse.is_empty(), "the rest of the drag is dropped");
+        for _ in 0..30 { m.run_frame(); feed_mouse(&mut m, 4); firmware(&mut m, &mut seen); }
+        assert_eq!(m.guest_pointer(), at, "the pointer goes no further");
+        for _ in 0..10 { m.mouse_to(332, 116, false); firmware(&mut m, &mut seen); }
+        assert_eq!(m.guest_pointer(), Some((300, 100)), "the host's pointer steers it again");
+    }
+
+    #[test]
+    fn a_cancelled_session_reports_its_end_and_hands_input_back() {
+        use crate::slot::pythia::backend::{Backend, Event, Request, CANCELLED};
+        use crate::slot::pythia::Pythia;
+        /// Ends as the agent machine does when cancelled: with the cancel cause.
+        struct Ends(Option<Event>);
+        impl Backend for Ends {
+            fn submit(&mut self, r: Request) { if r == Request::Cancel { self.0 = Some(Event::Error(CANCELLED.to_vec())); } }
+            fn poll(&mut self) -> Option<Event> { self.0.take() }
+        }
+        let (mut m, _) = mouse_machine(vec![]);
+        m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Ends(None)))));
+        use_hardware_keyboard(&mut m);
+        m.agent_keys.as_mut().unwrap().push_back((1, b'X'));
+        m.agent_mouse.push_back((2, 100, 100, true));
+        request(&mut m, 4, op::CANCEL, b"");
+        let mut end = None;
+        for _ in 0..10 {
+            m.run_frame();
+            match pump(&mut m, 4) { Step::Idle => {} s => { end = Some(s); break } }
+        }
+        assert_eq!(end, Some(Step::Cancelled));
+        assert!(m.agent_keys.is_none() && m.agent_mouse.is_empty(), "nothing queued lands after a cancel");
     }
 }

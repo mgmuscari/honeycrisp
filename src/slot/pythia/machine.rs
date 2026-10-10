@@ -192,24 +192,30 @@ impl Machine {
     }
 
     /// Run the session to its end. `Err` only for a failure the card should
-    /// hear about; an interrupted session ends quietly.
+    /// hear about; an interrupted session ends with an ERROR carrying
+    /// `CANCELLED`, so the host hears that it ended.
     pub fn run<P: Profile>(&mut self, env: &mut dyn Env, profile: &mut P) -> Result<(), String> {
         let mut why = String::from("goal set");
         while self.steps < self.cfg.max_steps {
-            if env.cancelled() { self.go(env, State::Interrupted, "cancelled"); return Ok(()); }
+            if env.cancelled() { return Ok(self.interrupted(env)); }
             self.go(env, State::Observe, &why);
             self.steps += 1;
             match self.step(env, profile) {
                 Ok(Flow::Again(w)) => why = w,
                 Ok(Flow::End) => return Ok(()),
                 // A cancel cuts a wait or a stream short; what it cut is no failure.
-                Err(_) if env.cancelled() => { self.go(env, State::Interrupted, "cancelled"); return Ok(()); }
+                Err(_) if env.cancelled() => return Ok(self.interrupted(env)),
                 Err(e) => { self.go(env, State::Failed, &e); return Err(e); }
             }
         }
         self.go(env, State::Failed, "step limit");
         env.emit(Event::Tokens { text: b"STEP LIMIT".to_vec(), last: true });
         Ok(())
+    }
+
+    fn interrupted(&mut self, env: &mut dyn Env) {
+        self.go(env, State::Interrupted, "cancelled");
+        env.emit(Event::Error(super::backend::CANCELLED.to_vec()));
     }
 
     fn go(&mut self, env: &mut dyn Env, to: State, why: &str) {
@@ -505,6 +511,7 @@ mod tests {
         assert_eq!(path(&m), [(Idle, Observe), (Observe, Think), (Think, Interrupted)]);
         assert!(env.proposals.is_empty());
         assert!(env.events.iter().all(|e| !matches!(e, Event::Tokens { .. })), "{:?}", env.events);
+        assert_eq!(env.events.last(), Some(&Event::Error(super::super::backend::CANCELLED.to_vec())), "the host hears the end");
     }
 
     #[test]
@@ -516,6 +523,7 @@ mod tests {
         assert_eq!(env.proposals, [Action::KeyInject(b'R'), Action::KeyInject(b'U')], "N and RETURN never proposed");
         assert_eq!(m.state, Interrupted);
         assert_eq!(path(&m).last(), Some(&(Await, Interrupted)));
+        assert_eq!(env.events.last(), Some(&Event::Error(super::super::backend::CANCELLED.to_vec())));
     }
 
     #[test]

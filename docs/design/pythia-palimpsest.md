@@ -58,7 +58,11 @@ Idle -> Observe -> Think -> Act -> Await -> Observe -> ... -> Done | Failed | In
   and before each proposal, and verdict waits poll it rather than blocking
   for 60 s, so nothing more is proposed after a cancel or KILL. This is P1's
   one intended behaviour change; today's loop checked only after the model
-  call.
+  call. An interrupted session ends with an ERROR whose cause is
+  `CANCELLED` (not quietly, as P1 first had it), so the host hears the end
+  and hands input back (mailbox #28). On the host, the card's KILLED bit is
+  the one truth: the pump reports `Killed` whoever fired it, and the
+  keyboard and mouse feeds drop what's queued.
 
 The **profile** (a trait) holds what differs between targets: the system
 prompt and the action schema, how to observe (settling, the screenshot if

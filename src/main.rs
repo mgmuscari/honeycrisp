@@ -511,13 +511,14 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
         // key-up would otherwise repeat them forever.
         for k in window.get_keys_pressed(KeyRepeat::No) {
             match k {
-                Key::F5 | Key::F12 if agent_slot.is_some() => {
-                    // KILL; and a reset never leaves a live worker.
-                    honeycrisp::pythia_host::kill(m, agent_slot.take().unwrap());
-                    eprintln!("[pythia] KILLED");
-                    panel.push(honeycrisp::agent_panel::Kind::End, "KILLED: keyboard and mouse are yours", win_h);
+                // KILL: the pump reports the end on its next look.
+                Key::F5 if agent_slot.is_some() => honeycrisp::pythia_host::kill(m, agent_slot.unwrap()),
+                // A reset never leaves a live worker: kill first.
+                Key::F12 if agent_slot.is_some() => {
+                    honeycrisp::pythia_host::reset(m, agent_slot.take());
+                    eprintln!("[pythia] KILLED, then reset");
+                    panel.push(honeycrisp::agent_panel::Kind::End, "KILLED by Reset: keyboard and mouse are yours", win_h);
                     agent_end = Some("KILLED".into());
-                    if k == Key::F12 { m.reset(); }
                 }
                 Key::F12 => m.reset(),
                 Key::F7 => self_test.trigger(),
@@ -692,6 +693,19 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
                     agent_slot = None;
                     agent_end = Some(format!("failed: {e} (see terminal)"));
                     honeycrisp::pythia_host::release_input(m);
+                }
+                honeycrisp::pythia_host::Step::Killed => {
+                    eprintln!("[pythia] KILLED");
+                    panel.push(honeycrisp::agent_panel::Kind::End, "KILLED: keyboard and mouse are yours (F12 revives the card)", win_h);
+                    agent_slot = None;
+                    agent_end = Some("KILLED".into());
+                }
+                honeycrisp::pythia_host::Step::Cancelled => {
+                    eprintln!("[pythia] cancelled");
+                    panel.push(honeycrisp::agent_panel::Kind::End, "cancelled: keyboard and mouse are yours", win_h);
+                    panel.push(honeycrisp::agent_panel::Kind::Info, "F6 or click here to send the agent a message", win_h);
+                    agent_slot = None;
+                    agent_end = Some("cancelled".into());
                 }
                 honeycrisp::pythia_host::Step::Typed(k) => {
                     agent_keys += 1;
