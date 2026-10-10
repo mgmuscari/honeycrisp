@@ -138,13 +138,33 @@ br_atline:
         jsr setkbd              ; (KEYIN again, for every other reader)
         pla
         rts
-; KSW meanwhile: KEYIN, once a key is waiting; until then, the card.
+; KSW meanwhile: a queued key (the agent's), taken, then kept only if
+; the card isn't KILLED (mailbox #72: then the queue goes, so no queued
+; key is taken after the KILL); a key on the keyboard, KEYIN's; until
+; then, the card.
 br_attkey:
         sta kya                 ; (the character under the cursor: KEYIN's)
-@w:     lda kqhead              ; a key, typed ahead or on the keyboard?
+@w:     lda kqhead              ; a key typed ahead?
         cmp kqtail
-        bne @key
-        lda kbd
+        beq @kb
+        phx                     ; (X: GETLN's count)
+        tax
+        lda kqbuf,x
+        sta kyx
+        txa
+        inc a
+        and #$0F
+        sta kqhead
+        plx
+        jsr br_killed
+        bcs @w                  ; (KILLED: it went with the rest)
+        ldy ch                  ; KEYIN's end
+        lda kya
+        sta (basl),y
+        lda kyx
+        ora #$80
+        rts
+@kb:    lda kbd                 ; on the keyboard?
         bmi @key
         lda rdvbl               ; once a frame: as VBL starts
         and #$80
@@ -176,12 +196,29 @@ br_attkey:
         stx kqhead
         sta kqtail
         plx
-        bra @key
+        bra @w
 @no:    pla
         sta $C02D
         bra @w
 @key:   lda kya
         jmp keyin
+
+; Carry set when slot 4's Pythia is KILLED (STATUS b0); then the queue
+; of typed-ahead keys is emptied (mailbox #72).
+; Emulation mode. A clobbered; X, Y kept.
+br_killed:
+        lda $C02D
+        pha
+        ora #$10
+        sta $C02D
+        lda $C0C0
+        lsr a
+        pla
+        sta $C02D               ; (carry kept)
+        bcc @x
+        lda kqtail
+        sta kqhead
+@x:     rts
 
 ; Palimpsest's ramsize leaves the count of RAM banks in cnt.
 br_banks:

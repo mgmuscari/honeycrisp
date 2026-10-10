@@ -187,7 +187,18 @@ vm_push:
 ; long (a builtin over a big iterable). Any other key is left for KEYIN.
 ; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
 vm_poll:
-        M8
+        lda f:py_live           ; a Pythia session (pythia.s): the card's
+        beq @keys               ; KILL stops the program as Ctrl-C does,
+        M8                      ; even one that masks the keyboard; and
+        lda f:PY_STATUS         ; first, so the queue goes before a key
+        lsr a                   ; of it is taken (mailbox #72)
+        bcc @live
+        lda f:kqtail
+        sta f:kqhead
+        M16
+        bra @break
+@live:  M16
+@keys:  M8
         lda f:kbd               ; one byte: $C001 is a soft switch's neighbour
         bpl @queue
         and #$7F
@@ -221,14 +232,7 @@ vm_poll:
         sta f:py_inexec         ; for it, mailbox #52)
         ldx #e_interrupt & $FFFF
         jmp ts_raise
-@x:     lda f:py_live           ; a Pythia session (pythia.s): the card's
-        beq @rx                 ; KILL stops the program as Ctrl-C does,
-        M8                      ; even one that masks the keyboard
-        lda f:PY_STATUS
-        M16
-        lsr a                   ; (b0: KILLED)
-        bcs @break
-        lda f:py_inexec         ; an EXEC's or EVAL's code: 30 s at most
+@x:     lda f:py_inexec         ; an EXEC's or EVAL's code: 30 s at most
         beq @rx                 ; (PY_LIMIT frames, counted as VBL starts,
         M8                      ; mailbox #61). Its gate moves with T3's
         lda f:$00C019           ; hook.

@@ -31,6 +31,19 @@ fn run_typed(r: &mut Repl, line: &str) {
 }
 const SENTINEL: u32 = 0x00_07F7;
 
+/// Type `line` and a Return on the keyboard (the user's path, not the
+/// agent's type-ahead queue).
+fn keyboard(r: &mut Repl, line: &str) {
+    for c in line.bytes().chain([b'\r']) {
+        while r.m.sys.adb.kbd & 0x80 != 0 {
+            r.m.run_frame();
+        }
+        r.m.sys.adb.key_down(c);
+        r.m.sys.adb.key_up();
+        r.m.run_frame();
+    }
+}
+
 /// KILL, then: the card resets the machine within `frames` (the sentinel
 /// gone, KillReset logged), Palimpsest comes back to >>> cold (the
 /// session's `k` gone), and the card is still KILLED until an external
@@ -54,7 +67,10 @@ fn kill_resets(r: &mut Repl, audit: &AuditLog, frames: u64) {
     // is off, as at power-on: the harness turns it back on).
     r.m.sys.write(honeycrisp::rom::TS_FLAGS as u32, honeycrisp::rom::TS_SERIAL);
     r.sync();
-    let out = r.exec("print(k)", 200).unwrap().text;
+    let tx0 = r.m.sys.scc.b.tx.len();
+    keyboard(r, "print(k)"); // (the user's keyboard: KILLED drops the agent's queue, #72)
+    run_until(r, 200, |r| String::from_utf8_lossy(&r.m.sys.scc.b.tx[tx0..]).contains(">>> "));
+    let out = String::from_utf8_lossy(&r.m.sys.scc.b.tx[tx0..]).into_owned();
     assert!(out.contains("NameError: name 'k' is not defined"), "a cold start: {out}");
     r.m.sys.write(0x00_C02D, r.m.sys.mem.slotromsel | 0x10); // (to read the card)
     assert_eq!(r.m.sys.read(0x00_C0C0) & status::KILLED, status::KILLED, "still KILLED after its own reset");
@@ -463,4 +479,50 @@ fn state_cuts_a_deep_repr_and_the_session_continues() {
     assert_eq!(x.1, b"list");
     assert_eq!(x.2, [&[b'['; 57][..], b"..."].concat());
     assert_eq!(ExecResult::decode(&res[2].2).unwrap().repr, b"1");
+}
+
+/// Mailbox #72: the guest drops the type-ahead queue itself once it sees
+/// the card KILLED, so no queued key is taken after the KILL, whichever
+/// instruction it lands on. A mediated card (nothing posted: no reset);
+/// "print(6*7)" and a Return queued at >>>, KILL after k instructions.
+#[test]
+fn no_queued_key_is_taken_after_kill() {
+    use honeycrisp::rom::{KEYQ_BUF, KEYQ_HEAD, KEYQ_TAIL};
+    let mut r = Repl::boot().unwrap();
+    let card = || Box::new(Pythia::with_backend(4, Box::new(Echo::default())));
+    r.m.sys.insert_card(4, card());
+    r.exec("", 100).unwrap(); // (the prompt looks for the card as it starts)
+    let line = b"print(6*7)\r";
+    for k in 0..1500u32 {
+        r.m.sys.insert_card(4, card());
+        let tail = r.m.sys.read(KEYQ_TAIL as u32) as u16;
+        for (i, &c) in line.iter().enumerate() {
+            r.m.sys.write((KEYQ_BUF + (tail + i as u16) % 16) as u32, c);
+        }
+        let head0 = r.m.sys.read(KEYQ_HEAD as u32) as u16;
+        r.m.sys.write(KEYQ_TAIL as u32, ((tail + line.len() as u16) % 16) as u8);
+        let tx0 = r.m.sys.scc.b.tx.len();
+        for _ in 0..k {
+            r.m.cpu.step(&mut r.m.sys);
+        }
+        let taken = (r.m.sys.read(KEYQ_HEAD as u32) as u16 + 16 - head0) % 16;
+        let sel = r.m.sys.mem.slotromsel;
+        r.m.sys.write(0x00_C02D, sel | 0x10);
+        r.m.sys.write(0x00_C0C9, KILL_KEY);
+        r.m.sys.write(0x00_C02D, sel);
+        r.frames(10);
+        assert_eq!(r.m.sys.read(KEYQ_HEAD as u32), r.m.sys.read(KEYQ_TAIL as u32), "k={k}: the queue is dropped");
+        let out = String::from_utf8_lossy(&r.m.sys.scc.b.tx[tx0..]).into_owned();
+        // (a key taken just before the KILL may still go, if the check after
+        // taking it already sees KILLED: so 42 means all taken, not back)
+        assert!(!out.contains("42") || taken == line.len() as u16, "k={k}: {taken} taken, then {out:?}");
+        if !out.contains("42") {
+            let sc = screen(&r.m);
+            let typed = sc.iter().rev().find(|l| l.starts_with(">>> ")).unwrap()[4..].trim_end_matches(['`', ' ']).len();
+            assert!(typed as u16 <= taken, "k={k}: {taken} taken before the KILL, {typed} landed");
+        }
+        r.m.sys.adb.key_down(b'\r'); // (the user's Return ends what was typed)
+        r.m.sys.adb.key_up();
+        r.frames(30);
+    }
 }
