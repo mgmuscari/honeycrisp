@@ -211,22 +211,60 @@ use it to make disks for the real machine.
   (`rom::image`, the vectors, the tests) and gives Threadsnake banks
   `$FC-$FE`. On real hardware that fits a ROM 03-style board only. The 56 KB
   tripwire above becomes "`$FC-$FE` full".
-- **Done in T1 (mailbox #31), ahead of T2:** the image is 256 KB
-  (`rom::ROM_BASE` = `$FC0000`). The lexer, compiler and the compiling half
-  of comprehensions run from `$FD` with DBR = `$FD`; the rest stays in `$FE`.
-  `seam.s` holds the only crossings: long veneers (`jsl`/`rtl`) that set DBR
-  for the callee and restore the caller's, so across one only C and the
-  registers carry a result. ts_raise's messages all live in `$FE`. A test
-  (`threadsnake_never_names_another_banks_label_short`) refuses a short
-  operand, branch or `.word` naming another bank's label, and a message
-  outside `$FE`. The seam costs one level of unary nesting (887, was 888).
-  The next code to move, when `$FE` fills, is another self-contained layer
-  behind veneers of its own; `$FC` is empty.
+- **Done in T1 (mailbox #31), ahead of T2:** see Banks below.
 - **Direct page:** new interpreter state goes in a second scratch area in bank
   `$03`, reached with long addressing, never in the full direct page.
 - **Heap growth:** list, dict and set storage grows by reallocation, and stays
   under 64 KB per object (the 16-bit size field). That limits a list to about
   16,000 items, a deviation entry.
+
+### Banks
+
+Palimpsest is a 256 KB ROM, banks `$FC-$FF` (`rom::ROM_BASE` = `$FC0000`),
+since T1 (mailbox #22, #31).
+
+| Bank | Holds | DBR while its code runs |
+|---|---|---|
+| `$FF` | Palimpsest: reset, the monitor, the disk boot, the Apple II entry points, the vectors; `bridge.s` at `$FF:F000` | 0, as Palimpsest's 8-bit code expects |
+| `$FE` | Threadsnake's runtime: `repl.s`, `objects.s`, `gc.s`, `vm.s`, `builtins.s`, `containers.s`, `slices.s`, `hash.s`, `methods.s`, `dicts.s`, `sets.s`, `strings.s`, `iters.s`, and the `$FE` half of `seam.s` | `$FE` |
+| `$FD` | Threadsnake's lexer and compiler: `lexer.s`, `compiler.s`, `comprehensions.s` (the compiling half; its append opcodes run in `vm.s`), and the `$FD` half of `seam.s` | `$FD` |
+| `$FC` | empty (a signature) | |
+
+- **Crossings.** Code in one bank reaches the other only through the long
+  veneers in `seam.s`: `jsl` to a stub in the callee's bank that pushes the
+  caller's DBR, sets its own (`phk`/`plb`), `jsr`s the routine, restores
+  DBR and `rtl`s. The `plb` changes N and Z, so across a veneer only C
+  and the registers carry a result. Into `$FE` (for the compiler):
+  `ts_alloc`, `tp_new`, `ts_intern`, `ts_putdec`, `ts_err_begin`,
+  `ts_copy`, and `ts_raise`/`ts_err_end` (which never return: `jml`, DBR
+  set, no return address kept). Into `$FD`: `cp_compile_l`, for the REPL
+  and `run()`. Palimpsest enters Threadsnake with `jml ts_cold` /
+  `ts_enter`, and Threadsnake calls Palimpsest through the bridge's long
+  entries, as before.
+- **Dispatch tables** (`.word x & $FFFF` with `jmp (abs,x)` / `jsr
+  (abs,x)`) read their pointer from the program bank, so a table and the
+  routines it names sit in the bank of the code that dispatches through
+  it. Absolute data reads use DBR, which is the code's own bank, so each
+  bank's tables are read where they are.
+- **Error messages** are read by `ts_raise` in `$FE`, so every `e_*`
+  message lives in `$FE`, the compiler's included. The pieces of an
+  IndentationError that the compiler prints from its own bank go through
+  `ts_puts_fd`, which reads `$FD` with long addressing.
+- **Checked by** `rom.rs`: `threadsnake_never_names_another_banks_label_short`
+  (no `jsr`, `jmp`, branch, absolute operand or `.word` names another
+  bank's label, since the assembler ignores bank bits there, and no `e_*`
+  outside `$FE`), and `the_compiler_runs_from_its_own_bank`.
+- **Cost:** the veneers' stack bytes take one level of unary nesting (887
+  minus signs, was 888). Runtime is unchanged: the VM never crosses.
+- **The next move,** when `$FE` fills again, is another self-contained
+  layer behind veneers of its own, into `$FC`. The methods and their
+  helpers (`methods.s` through `iters.s`) are the likely one; they call
+  the core often, so their veneers will cost time where the compiler's
+  don't.
+- **Shadowing:** on a ROM 03 board, `$C035` bit 5 clear shadows text page 2
+  (`$0800-$0BFF`, Threadsnake's direct page and stack) into 1 MHz memory.
+  Palimpsest writes `$28` (mailbox #33). The emulated ROM 01 board has no
+  such bit.
 
 ### Process
 

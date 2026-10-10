@@ -250,6 +250,19 @@ mod tests {
         assert!(s.iter().any(|l| l.starts_with(">>> ")), "prompt: {s:#?}");
     }
 
+    /// Text page 2 ($0800-$0BFF) is Threadsnake's direct page and the
+    /// bottom of its stack. On a ROM 03 board (the board a 256 KB ROM
+    /// fits) $C035 bit 5 clear shadows it into slow RAM at 1 MHz, so
+    /// Palimpsest sets it (mailbox #33). The emulated ROM 01 board has no
+    /// such bit, so only the register's value can be checked here.
+    #[test]
+    fn boot_inhibits_text_page_2_shadowing() {
+        use crate::cpu::Bus;
+        let mut m = boot();
+        run(&mut m, 120);
+        assert_eq!(m.sys.read(0xC035), 0x28);
+    }
+
     #[test]
     fn a_machine_too_small_for_threadsnake_boots_to_the_monitor() {
         let mut m = Machine::new(image().unwrap(), 2);

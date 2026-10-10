@@ -320,8 +320,11 @@ reset:  sei
         sta $C008           ; main zero page
         lda #$84
         sta cyareg          ; 2.8 MHz, slot 6 motor detect
-        lda #$08
-        sta shadow          ; shadow text/hires, not SHR
+        lda #$28            ; shadow text page 1 and hires, not SHR, and
+        sta shadow          ; not text page 2: on ROM 03 boards (bit 5) it
+                            ; is Threadsnake's direct page and stack, and
+                            ; shadowing would slow every write to 1 MHz
+                            ; (the emulated ROM 01 board has no bit 5)
         lda #$41
         sta newvideo        ; classic video
         lda #$F6
