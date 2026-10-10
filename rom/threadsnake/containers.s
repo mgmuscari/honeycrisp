@@ -2456,6 +2456,174 @@ ts_unpack:
         bra @c
 @x:     rts
 
+; Replace the top of the VM stack, t0, with its items for a, *b, c = t0
+; (A = before | after << 8, the targets each side of the starred one):
+; the last `after` items (the last on the bottom), a list of the middle
+; ones, then the first `before` (the first on top). Any iterable; its
+; items are taken first (classify-at-entry).
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+ts_unpack_ex:
+        pha                     ; 1,s: before | after << 8
+        jsr ts_type
+        cmp #TY_LIST
+        beq @seq
+        cmp #TY_TUPLE
+        beq @seq
+        lda #e_unpacktype & $FFFF
+        sta f:it_msg
+        jsr ts_iter_m           ; (TypeError unless iterable)
+        lda #0                  ; its items, in a new list
+        jsr ls_new
+        jsr gc_hold
+        lda p0
+        sta p1
+        lda p0+2
+        sta p1+2
+        jsr vm_peek_t0
+        lda t0
+        sta t1
+        lda t0+2
+        sta t1+2
+        jsr ls_extend
+        lda p1
+        sta t0
+        lda p1+2
+        sta t0+2
+        bra @have
+@seq:   lda t0                  ; (held too, for one drop at the end)
+        sta p0
+        lda t0+2
+        sta p0+2
+        jsr gc_hold
+@have:  jsr ts_type             ; t3 = how many there are
+        jsr sq_cells
+        sta t3
+        lda 1,s                 ; t2 = before, t2+2 = after
+        and #$00FF
+        sta t2
+        lda 1,s
+        xba
+        and #$00FF
+        sta t2+2
+        clc
+        adc t2
+        cmp t3
+        beq @fits
+        bcc @fits
+        sta err_n
+        lda t3
+        sta err_b
+        ldx #e_unpackleast & $FFFF
+        jmp ts_raise
+@fits:  lda t3                  ; the starred list: what is left between
+        sec
+        sbc t2
+        sbc t2+2
+        pha
+        jsr ls_new
+        pla
+        ldy #4
+        sta [p0],y
+        asl a
+        asl a
+        sta m0                  ; its bytes
+        jsr ts_type             ; p2 = the items
+        jsr sq_cells
+        ldy #8                  ; p1 = the list's cells
+        lda [p0],y
+        clc
+        adc #4
+        sta p1
+        iny
+        iny
+        lda [p0],y
+        sta p1+2
+        lda t2                  ; from item `before` on
+        asl a
+        asl a
+        tax
+        ldy #$0000
+@mid:   cpy m0
+        beq @stack
+        phy
+        txy
+        lda [p2],y
+        ply
+        sta [p1],y
+        iny
+        iny
+        inx
+        inx
+        bra @mid
+@stack: lda vm_sp               ; p1 = where x is: they go from there up
+        sec
+        sbc #4
+        sta p1
+        lda vm_sp+2
+        sta p1+2
+        ldx #$0000
+        lda t3                  ; the last ones, the last first
+        sta m0
+@aft:   lda t3
+        sec
+        sbc t2+2
+        cmp m0
+        beq @list
+        dec m0
+        lda m0
+        jsr @put
+        bra @aft
+@list:  lda p0                  ; the starred list
+        pha
+        lda p0+2
+        txy
+        iny
+        iny
+        sta [p1],y
+        dey
+        dey
+        pla
+        sta [p1],y
+        inx
+        inx
+        inx
+        inx
+        lda t2                  ; the first ones, the first last
+        sta m0
+@bef:   lda m0
+        beq @end
+        dec m0
+        lda m0
+        jsr @put
+        bra @bef
+@end:   txa
+        clc
+        adc p1
+        sta vm_sp
+        pla
+        jmp gc_drop
+@put:   asl a                   ; item A to the stack at X, X moves on
+        asl a
+        tay
+        lda [p2],y
+        pha
+        iny
+        iny
+        lda [p2],y
+        txy
+        iny
+        iny
+        sta [p1],y
+        dey
+        dey
+        pla
+        sta [p1],y
+        inx
+        inx
+        inx
+        inx
+        rts
+
 ; Reverse the A cells at [p1], in place.
 ; Entry A16 I16; exit A16 I16. A, X, Y, m0, m1 clobbered.
 cl_reverse:
@@ -2518,4 +2686,5 @@ e_delseq: .byte "TypeError: '",2,"' object doesn't support item deletion",0
 e_delitem: .byte "TypeError: '",2,"' object does not support item deletion",0
 e_unpacktype: .byte "TypeError: cannot unpack non-iterable ",2," object",0
 e_unpackfew: .byte "ValueError: not enough values to unpack (expected ",5,", got ",6,")",0
+e_unpackleast: .byte "ValueError: not enough values to unpack (expected at least ",5,", got ",6,")",0
 e_unpackmany: .byte "ValueError: too many values to unpack (expected ",5,")",0

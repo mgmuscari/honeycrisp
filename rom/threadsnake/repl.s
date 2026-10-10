@@ -311,6 +311,8 @@ op_gt:  .byte ">",0
 op_ge:  .byte ">=",0
 
 e_memory: .byte "MemoryError",0
+e_star2: .byte "SyntaxError: multiple starred expressions in assignment",0
+e_targets: .byte "SyntaxError: too many chained assignment targets (more than 32)",0
 e_capcompile: .byte "SystemError: compiling during a capture",0
 e_held: .byte "SystemError: too many objects held",0
 e_longline: .byte "SyntaxError: line too long (more than 253 characters)",0

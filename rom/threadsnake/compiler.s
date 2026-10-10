@@ -486,7 +486,8 @@ cp_scan_assign:
         lda f:cp_nmark
         cmp #CP_MARKS_END-cp_marks
         bcc @room
-        jmp cp_syntax
+        ldx #e_targets & $FFFF
+        jmp ts_raise
 @room:  jsr lx_mark
         phx
         pha
@@ -520,15 +521,37 @@ cp_target_list:
         txa
         bne @many
         jmp cp_target
-@many:  lda #OP_UNPACK_SEQUENCE
+@many:  lda cp_star
+        beq @seq
+        dec a                   ; a, *b, c: UNPACK_EX before | after << 8
+        cmp #256
+        bcs @big
+        sta cp_t
+        lda cp_n
+        sec
+        sbc cp_t
+        dec a
+        cmp #256
+        bcs @big
+        xba
+        ora cp_t
+        tax
+        lda #OP_UNPACK_EX
+        bra @emit
+@big:   jmp cp_syntax
+@seq:   lda #OP_UNPACK_SEQUENCE
         ldx cp_n
-        jsr cp_emit_op16
+@emit:  jsr cp_emit_op16
         lda cp_n                ; [x] -> n items
         dec a
         jsr cp_stack
 @l:     jsr cp_at_target_end
         bcs @x
-        jsr cp_target
+        lda tk
+        cmp #T_STAR
+        bne @one
+        jsr lx_next             ; (the starred one: its list)
+@one:   jsr cp_target
         lda tk
         cmp #T_COMMA
         bne @x
@@ -558,7 +581,8 @@ cp_at_target_end:
 
 ; Carry set when a ',' comes before the end of the target list at tk
 ; (cp_at_target_end, at the same bracket depth); cp_n = how many targets
-; it has (the commas, and one more unless it ends with one). Reads ahead,
+; it has (the commas, and one more unless it ends with one), cp_star the
+; starred one's index + 1 (0: none; SyntaxError for two). Reads ahead,
 ; then goes back.
 ; Entry A16 I16; exit A16 I16. A, X, Y, p1, p2 clobbered.
 cp_has_comma:
@@ -570,6 +594,7 @@ cp_has_comma:
         pha                     ; 3,s: the depth
         lda #$0001
         pha                     ; 1,s: commas * 2, + 1 just after one
+        stz cp_star
 @l:     lda f:lx_tokp
         cmp 3,s
         bne @next               ; deeper
@@ -578,9 +603,20 @@ cp_has_comma:
         lda tk
         cmp #T_COMMA
         beq @comma
+        cmp #T_STAR             ; *name starting an item: the starred one
+        bne @item
         lda 1,s
+        lsr a
+        bcc @item
+        ldx cp_star
+        bne @two
+        inc a                   ; (its index + 1)
+        sta cp_star
+@item:  lda 1,s
         and #$FFFE
         bra @set
+@two:   ldx #e_star2 & $FFFF
+        jmp ts_raise
 @comma: lda 1,s
         ora #$0001
         inc a

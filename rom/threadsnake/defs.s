@@ -167,7 +167,8 @@ cp_us      = $90            ; next free byte of cp_units
 cp_bare    = $92            ; name index of an expression that was a bare name
 cp_bare_at = $94            ; where its load was emitted
 cp_bare_end = $96           ; and where it ended
-; $98-$A9: free
+cp_star    = $98            ; cp_has_comma: the starred target's index + 1
+; $9A-$A9: free
 ; names
 nm_count   = $AA
 nm_tp      = $AC            ; next free byte of name text (bank 3 offset)
@@ -366,7 +367,8 @@ OP_DELETE_FAST = 29         ; u16 local slot
 OP_UNPACK_SEQUENCE = 30     ; u16 n: [x] -> [x[n-1] ... x[0]]
 OP_DUP_TOP_TWO = 31         ; [a b] -> [a b a b]
 OP_BUILD_SLICE = 32         ; u8 2 or 3: [a b (c)] -> [slice(a, b, c)]
-OP_COUNT   = 33
+OP_UNPACK_EX = 33           ; u16 before | after << 8: [x] -> [rest... list first...]
+OP_COUNT   = 34
 
 ; ---- hardware ----
 scc_bcmd   = $00C038        ; SCC channel B command (RR0 on read)

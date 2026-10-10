@@ -226,7 +226,7 @@ vm_ops: .word op_load_const & $FFFF, op_load_global & $FFFF
         .word op_store_subscr & $FFFF, op_delete_global & $FFFF
         .word op_delete_subscr & $FFFF, op_delete_fast & $FFFF
         .word op_unpack_sequence & $FFFF, op_dup_top_two & $FFFF
-        .word op_build_slice & $FFFF
+        .word op_build_slice & $FFFF, op_unpack_ex & $FFFF
         .assert * - vm_ops = OP_COUNT * 2, "an opcode without a handler"
 
 ; Advance vm_ip by 1, 2 or 3 and dispatch.
@@ -958,6 +958,15 @@ op_build_slice:
         bra @c
 @x:     jsr p0_r0
         jmp vm_push_r0_2
+
+; [x] -> [x[-1] .. x[-after], list of the rest, x[before-1] .. x[0]]
+; (u16 before | after << 8): a, *b, c = x.
+op_unpack_ex:
+        jsr vm_peek_t0          ; (x stays a root meanwhile)
+        ldy #1
+        lda [vm_ip],y
+        jsr ts_unpack_ex
+        jmp vm_next3
 
 ; [a b] -> [a b a b]
 op_dup_top_two:
