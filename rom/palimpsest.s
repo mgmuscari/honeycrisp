@@ -260,7 +260,9 @@ recal:  lda #80
         rts
 
 ; =====================================================================
-; Tables in slot space ($FF:C800-$CFFF, readable from bank $00).
+; Tables in slot space ($FF:C800-$CFFF, readable from bank $00 only while
+; no card's expansion ROM is switched in: so nothing COUT, KEYIN or the
+; bridge reads may live here, only the disk boot's and the clock's).
 ; =====================================================================
         .org $FFC800
 gcr_tab:
@@ -289,13 +291,6 @@ gcr_inv:
         .byte $00,$00,$00,$00,$00,$29,$2A,$2B,$00,$2C,$2D,$2E,$2F,$30,$31,$32 ; E0
         .byte $00,$00,$33,$34,$35,$36,$37,$38,$00,$39,$3A,$3B,$3C,$3D,$3E,$3F ; F0
 
-; Text row base addresses.
-rowlo:  .byte $00,$80,$00,$80,$00,$80,$00,$80
-        .byte $28,$A8,$28,$A8,$28,$A8,$28,$A8
-        .byte $50,$D0,$50,$D0,$50,$D0,$50,$D0
-rowhi:  .byte $04,$04,$05,$05,$06,$06,$07,$07
-        .byte $04,$04,$05,$05,$06,$06,$07,$07
-        .byte $04,$04,$05,$05,$06,$06,$07,$07
 
 mdays:  .byte 31,28,31,30,31,30,31,31,30,31,30,31
 
@@ -389,6 +384,16 @@ bascalc:
         lda a:rowhi,y
         sta bash
         rts
+; Text row base addresses: here, not in slot space ($C800-$CFFF), which
+; a card's expansion ROM hides from bank $00 (the Pythia's mailbox page,
+; while a session runs: every newline read zeros, and COUT wrote into
+; the zero page).
+rowlo:  .byte $00,$80,$00,$80,$00,$80,$00,$80
+        .byte $28,$A8,$28,$A8,$28,$A8,$28,$A8
+        .byte $50,$D0,$50,$D0,$50,$D0,$50,$D0
+rowhi:  .byte $04,$04,$05,$05,$06,$06,$07,$07
+        .byte $04,$04,$05,$05,$06,$06,$07,$07
+        .byte $04,$04,$05,$05,$06,$06,$07,$07
 
 cout:   jmp (cswl)
 

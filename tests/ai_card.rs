@@ -1972,9 +1972,13 @@ fn p4_a_follow_up_session_attaches_again_after_the_first_ends() {
     let mut first = start_palimpsest(&mut m, 4, "set x to 1");
     assert_eq!(session(&mut m, &mut first), (true, Some(SessionEnd::Done("x is set.".into()))));
     // serve() returns: >>> comes back before the follow-up.
-    // (The answer is printed, then the prompt: the last line in use holds >>>.)
-    let at_prompt = |m: &Machine| honeycrisp::threadsnake::screen(m).iter().rev()
-        .find(|l| !l.trim().is_empty()).is_some_and(|l| l.contains(">>>") && l.contains("x is set."));
+    // (The answer is printed and its line ended, then the prompt: >>> on
+    // its own line, after the answer's; mailbox #86.)
+    let at_prompt = |m: &Machine| {
+        let s = honeycrisp::threadsnake::screen(m);
+        let used: Vec<&String> = s.iter().filter(|l| !l.trim().is_empty()).collect();
+        used.len() >= 2 && used[used.len() - 1].starts_with(">>>") && used[used.len() - 2].trim_end() == "x is set."
+    };
     let mut back = false;
     for _ in 0..300 { m.run_frame(); if at_prompt(&m) { back = true; break; } }
     assert!(back, ">>> between the sessions:\n{}", honeycrisp::threadsnake::screen(&m).join("\n"));

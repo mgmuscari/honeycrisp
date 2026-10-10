@@ -534,14 +534,23 @@ fn no_queued_key_is_taken_after_kill() {
 fn serve_returns_when_the_session_ends_and_the_next_attaches() {
     let mut r = Repl::boot().unwrap();
     let seen: Seen = Arc::new(Mutex::new(Vec::new()));
-    let out = [Event::Propose(eval("6 * 7")), Event::Tokens { text: b"all done".to_vec(), last: true }].into();
+    let out = [Event::Propose(exec("print('one')\nprint('two')")), Event::Propose(eval("6 * 7")),
+        Event::Tokens { text: b"all done".to_vec(), last: true }].into();
     let script = Script { out, answer: vec![], seen: seen.clone() };
     r.m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(script))));
     r.exec("", 100).unwrap();
     r.m.sys.slots[4].as_mut().unwrap().request_attach();
     run_until(&mut r, 3000, |r| String::from_utf8_lossy(&r.m.sys.scc.b.tx).contains("all done"));
     run_until(&mut r, 200, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
-    assert_eq!(ExecResult::decode(&results(&seen)[0].2).unwrap().repr, b"42");
+    let sc = screen(&r.m);
+    let used: Vec<&String> = sc.iter().filter(|l| !l.trim().is_empty()).collect();
+    // Newlines inside the session reach the screen (palimpsest.s's row
+    // tables out of slot space: the card's page hid them), and the
+    // answer's line ends before >>> (#86).
+    let n = used.len();
+    assert!(used[n - 1].starts_with(">>>") && used[n - 2].trim_end() == "all done"
+        && used[n - 3].trim_end() == "two" && used[n - 4].trim_end() == "one", "{}", sc.join("\n"));
+    assert_eq!(ExecResult::decode(&results(&seen)[1].2).unwrap().repr, b"42");
     assert_eq!(slot4_while_running(&mut r), 0, "$C02D as found");
     r.m.sys.slots[4].as_mut().unwrap().request_attach();
     r.frames(60);
