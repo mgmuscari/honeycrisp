@@ -1348,16 +1348,7 @@ ar_check:
 
 ; t0 = argument A (0 = self).
 ; Entry A16 I16; exit A16 I16. A, Y clobbered.
-mt_arg: asl a
-        asl a
-        tay
-        lda [bi_args],y
-        sta t0
-        iny
-        iny
-        lda [bi_args],y
-        sta t0+2
-        rts
+mt_arg: LEAF_MT_ARG
 
 ; ---- list methods -----------------------------------------------------------
 

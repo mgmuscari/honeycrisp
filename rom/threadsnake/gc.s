@@ -48,31 +48,11 @@ gc_tmp_clear:
 ; Keep p0 alive (a root) until gc_drop: for an object a builtin is still
 ; building, or holding across an allocation. Holds nest, at most GC_TMP_N.
 ; Entry A16 I16; exit A16 I16. A, X clobbered.
-gc_hold:
-        lda f:gc_tmpn
-        cmp #GC_TMP_N*4
-        bcc @room
-        ldx #e_held & $FFFF     ; (a defect: holds nest too deep)
-        jmp ts_raise
-@room:  tax
-        lda p0
-        sta f:gc_tmp,x
-        lda p0+2
-        sta f:gc_tmp+2,x
-        txa
-        clc
-        adc #4
-        sta f:gc_tmpn
-        rts
+gc_hold: LEAF_GC_HOLD
 
 ; Let go of the newest hold.
 ; Entry A16 I16; exit A16 I16. A clobbered.
-gc_drop:
-        lda f:gc_tmpn
-        sec
-        sbc #4
-        sta f:gc_tmpn
-        rts
+gc_drop: LEAF_GC_DROP
 
 ; Allocate an object of A bytes (a multiple of 4, header included, at
 ; most HEAP_BANK_END) and type X. Returns p0 = its address, with type,

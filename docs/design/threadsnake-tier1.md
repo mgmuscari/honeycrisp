@@ -345,7 +345,8 @@ since T1 (mailbox #22, #31).
   bank's label, since the assembler ignores bank bits there, and no `e_*`
   outside `$FE`), and `the_compiler_runs_from_its_own_bank`.
 - **Cost:** the veneers' stack bytes take one level of unary nesting (887
-  minus signs, was 888). Runtime is unchanged: the VM never crosses.
+  minus signs, was 888). The VM itself never crosses; a str method's call
+  does, and its cost is in the `$FC` paragraph below.
 - **`$FC`: the str methods (T2).** `strings.s` calls 27 of `$FE`'s
   routines, each through a long veneer in `seam.s` (`X_l`: DBR set, `jsr`,
   DBR back, `rtl`; a tail `jmp X` became `jsl X_l` + `rts`, so nothing
@@ -357,9 +358,24 @@ since T1 (mailbox #22, #31).
   3,000 `s.split()` 842/932, 2,000 rounds of three str methods 413/433;
   while, for, calls and 3,000 `l.append` unchanged (319, 127, 240, 241).
   It moved 3.6 KB out of `$FE`.
-- **The next move,** when `$FE` fills again, is another self-contained
-  layer into `$FC` the same way: `iters.s`, or `dicts.s` and `sets.s`.
-  They call the core often, so their veneers cost time.
+- **Rules for code in `$FC`** (mailbox #31):
+  - Whoever resumes the VM sets DBR = `$FE` itself: `ts_raise` and
+    `ts_repl` do, and so must T3's handler resume and any path out of
+    `ts_frame_needed`.
+  - `$FC` code keeps no state outside the native stack, except what
+    `ts_abandon` resets or what is set again at every entry; new state of
+    that kind goes on `ts_abandon`'s list.
+  - The leaf routines it needs in its loops are instances of one source
+    (`defs.s` `LEAF_*`), checked byte for byte (rom.rs).
+- **The hot core never crosses banks:** the VM, `dicts.s`, `hash.s`,
+  `ts_next` and the `IT_*` table stay in `$FE`; T6's module dicts depend on
+  it. The next candidates are cold, per-call layers (the builtins of
+  `iters.s`), and new cold code is born in `$FC`: P3's
+  `exec`/`eval`/`compile` glue, T5's formatting, T6's ProDOS reader and
+  import machinery.
+- **Before the next move,** THUNK and LONG macros (as `defs.s`'s) replace
+  the hand-written stubs in `seam.s`, so a move is a list, not ninety
+  edits.
 - **Shadowing:** on a ROM 03 board, `$C035` bit 5 clear shadows text page 2
   (`$0800-$0BFF`, Threadsnake's direct page and stack) into 1 MHz memory.
   Palimpsest writes `$28` (mailbox #33). With a 256 KB ROM the emulator

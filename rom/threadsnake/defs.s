@@ -596,3 +596,76 @@ SCC_TXEMPTY = $04           ; RR0: transmit buffer empty
         rep #$20
         .a16
 .endmacro
+
+; ---- leaf routines that run in two banks (mailbox #33) ----
+; $FC's code (strings.s) calls these in its inner loops, where a veneer
+; would cost more than they do, so each bank has its own instance of one
+; source: gc_hold and the rest in $FE, fc_hold and the rest in $FC
+; (rom.rs checks that both assemble to the same bytes). Entry A16 I16;
+; exit A16 I16; each as its $FE instance says.
+.macro LEAF_GC_HOLD
+        lda f:gc_tmpn
+        cmp #GC_TMP_N*4
+        bcc @room
+        ldx #e_held & $FFFF     ; (a defect: holds nest too deep)
+        jml ts_raise_l
+@room:  tax
+        lda p0
+        sta f:gc_tmp,x
+        lda p0+2
+        sta f:gc_tmp+2,x
+        txa
+        clc
+        adc #4
+        sta f:gc_tmpn
+        rts
+.endmacro
+.macro LEAF_GC_DROP
+        lda f:gc_tmpn
+        sec
+        sbc #4
+        sta f:gc_tmpn
+        rts
+.endmacro
+.macro LEAF_MT_ARG
+        asl a
+        asl a
+        tay
+        lda [bi_args],y
+        sta t0
+        iny
+        iny
+        lda [bi_args],y
+        sta t0+2
+        rts
+.endmacro
+.macro LEAF_P0_R0
+        lda p0
+        sta r0
+        lda p0+2
+        sta r0+2
+        rts
+.endmacro
+.macro LEAF_RET_BOOL
+        lda #C_TRUE
+        bcs @t
+        lda #C_FALSE
+@t:     sta r0
+        stz r0+2
+        rts
+.endmacro
+.macro LEAF_STR_TP2
+        beq @no                 ; an int, a name or an immediate
+        sta p2+2
+        lda p2
+        and #$0003
+        bne @no
+        lda [p2]
+        and #$00FF
+        cmp #TY_STR
+        bne @no
+        sec
+        rts
+@no:    clc
+        rts
+.endmacro

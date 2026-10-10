@@ -264,6 +264,27 @@ mod tests {
         assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 
+    /// $FC's copies of $FE's leaf routines (strings.s fc_*) come from one
+    /// source (defs.s LEAF_*): both instances assemble to the same bytes,
+    /// up to the next label (mailbox #33).
+    #[test]
+    fn leaf_routines_are_the_same_in_both_banks() {
+        let img = assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF).unwrap();
+        let mut globals: Vec<u32> = img.symbols.iter().filter(|(k, _)| !k.contains('@')).map(|(_, &v)| v).collect();
+        globals.sort();
+        let span = |at: u32| -> &[u8] {
+            let next = globals.iter().copied().find(|&v| v > at).unwrap();
+            let off = (at - ROM_BASE) as usize;
+            &img.bytes[off..off + (next - at) as usize]
+        };
+        for (fe, fc) in [("gc_hold", "fc_hold"), ("gc_drop", "fc_drop"), ("mt_arg", "fc_arg"), ("p0_r0", "fc_p0_r0"),
+            ("ret_bool", "fc_ret_bool"), ("str_tp2", "fc_str_tp2")] {
+            let (a, b) = (img.symbols[fe], img.symbols[fc]);
+            assert_eq!((a >> 16, b >> 16), (0xFE, 0xFC), "{fe}, {fc}");
+            assert_eq!(span(a), span(b), "{fe} and {fc}");
+        }
+    }
+
     #[test]
     fn inverse_gcr_table_matches_the_encoder() {
         let rom = image().unwrap();

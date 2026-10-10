@@ -893,19 +893,15 @@ ts_bool2int:
 
 ; r0 = True when carry is set, else False.
 ; Entry A16 I16; exit A16 I16. A clobbered.
-ret_bool:
-        lda #C_TRUE
-        bcs ret_a
-        lda #C_FALSE
-ret_a:  sta r0
-        stz r0+2
-        rts
+ret_bool: LEAF_RET_BOOL
 ; r0 = False when carry is set, else True.
 ret_notbool:
         lda #C_FALSE
         bcs ret_a
         lda #C_TRUE
-        bra ret_a
+ret_a:  sta r0
+        stz r0+2
+        rts
 
 int_add:
         lda t1
@@ -1127,20 +1123,7 @@ str_t0: lda t0
 str_t1: lda t1
         sta p2
         lda t1+2
-str_tp2:
-        beq @no                 ; an int, a name or an immediate
-        sta p2+2
-        lda p2
-        and #$0003
-        bne @no
-        lda [p2]
-        and #$00FF
-        cmp #TY_STR
-        bne @no
-        sec
-        rts
-@no:    clc
-        rts
+str_tp2: LEAF_STR_TP2
 
 ; Swap t0 and t1, and err_a and err_b.
 ; Entry A16 I16; exit A16 I16. A clobbered.

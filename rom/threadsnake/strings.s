@@ -12,72 +12,21 @@
 
 ; ---- helpers -----------------------------------------------------------------
 
-; $FE's smallest leaf routines, copied here: called in every method's
-; inner loops, they would cost more through a veneer than they do. Each
-; is exactly its namesake (objects.s, gc.s, methods.s, containers.s).
-; Entry A16 I16; exit A16 I16; as its namesake.
-fc_arg: asl a                   ; mt_arg: t0 = argument A
-        asl a
-        tay
-        lda [bi_args],y
-        sta t0
-        iny
-        iny
-        lda [bi_args],y
-        sta t0+2
-        rts
-fc_p0_r0:                       ; p0_r0
-        lda p0
-        sta r0
-        lda p0+2
-        sta r0+2
-        rts
-fc_ret_bool:                    ; ret_bool: r0 = True when carry is set
-        lda #C_TRUE
-        bcs @t
-        lda #C_FALSE
-@t:     sta r0
-        stz r0+2
-        rts
-fc_hold:                        ; gc_hold: p0 a root until fc_drop
-        lda f:gc_tmpn
-        cmp #GC_TMP_N*4
-        bcc @room
-        ldx #e_held & $FFFF
-        jml ts_raise_l
-@room:  tax
-        lda p0
-        sta f:gc_tmp,x
-        lda p0+2
-        sta f:gc_tmp+2,x
-        txa
-        clc
-        adc #4
-        sta f:gc_tmpn
-        rts
-fc_drop:                        ; gc_drop
-        lda f:gc_tmpn
-        sec
-        sbc #4
-        sta f:gc_tmpn
-        rts
-fc_str_t0:                      ; str_t0: carry set when t0 is a str (p2)
+; $FE's smallest leaf routines, instances of their one source (defs.s
+; LEAF_*): called in every method's inner loops, they'd cost more
+; through a veneer than they do.
+; Entry A16 I16; exit A16 I16; as gc_hold, gc_drop, mt_arg, p0_r0,
+; ret_bool and str_t0.
+fc_arg: LEAF_MT_ARG
+fc_p0_r0: LEAF_P0_R0
+fc_ret_bool: LEAF_RET_BOOL
+fc_hold: LEAF_GC_HOLD
+fc_drop: LEAF_GC_DROP
+fc_str_t0:
         lda t0
         sta p2
         lda t0+2
-        beq @no
-        sta p2+2
-        lda p2
-        and #$0003
-        bne @no
-        lda [p2]
-        and #$00FF
-        cmp #TY_STR
-        bne @no
-        sec
-        rts
-@no:    clc
-        rts
+fc_str_tp2: LEAF_STR_TP2
 
 ; t0 = argument A, which must be a str: TypeError (the message X, \2 its
 ; type, \5 = A) otherwise. p2 = it.

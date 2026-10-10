@@ -96,11 +96,7 @@ ts_type:
 
 ; r0 = p0.
 ; Entry A16 I16; exit A16 I16. A clobbered.
-p0_r0:  lda p0
-        sta r0
-        lda p0+2
-        sta r0+2
-        rts
+p0_r0:  LEAF_P0_R0
 
 ; m0 = len(t0) (32 bits), carry set; carry clear when t0 has no len().
 ; Entry A16 I16; exit A16 I16. A, X, Y, p2, m1, mp clobbered (t0 kept).
