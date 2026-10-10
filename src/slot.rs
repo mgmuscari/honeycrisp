@@ -59,6 +59,11 @@ pub trait SlotCard {
     fn debug_state(&self) -> String {
         String::new()
     }
+    /// The card itself, for host code that knows its type (downcast). Not
+    /// bus-visible; a card opts in.
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
 }
 
 pub type Card = Box<dyn SlotCard + Send>;

@@ -461,11 +461,12 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
         if args.agent_dma {
             // The physical arm edge and the grant, both inside the trust window.
             host::arm_dma(m, 4);
-            let caps = host::grant(m, 4, honeycrisp::slot::pythia::CAP_INPUT | honeycrisp::slot::pythia::CAP_DMA);
+            let caps = host::grant(m, 4, honeycrisp::slot::pythia::CAP_INPUT | honeycrisp::slot::pythia::CAP_DMA)
+                .unwrap_or_else(|e| { eprintln!("[pythia] grant refused: {e}"); 0 });
             eprintln!("[pythia] DMA switch on, CAP_DMA granted (caps {caps:02X}): the agent may poke any bank-0 memory outside $C000-$CFFF");
             panel.push(honeycrisp::agent_panel::Kind::Info, "DMA on: the agent can peek and poke memory", win_h);
         } else {
-            host::grant_input(m, 4);
+            if let Err(e) = host::grant_input(m, 4) { eprintln!("[pythia] grant refused: {e}"); }
         }
         if args.agent_keyboard {
             host::use_hardware_keyboard(m);
@@ -560,7 +561,12 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
                             let outcome = agent_end.clone().unwrap_or_default();
                             let prompt = host::follow_up_prompt(&msg, &last_goal, &outcome);
                             let caps = if args.agent_dma { host::arm_dma(m, 4); CAP_INPUT | CAP_DMA } else { CAP_INPUT };
-                            host::follow_up(m, 4, caps, args.agent_keyboard, &prompt);
+                            if let Err(e) = host::follow_up(m, 4, caps, args.agent_keyboard, &prompt) {
+                                // A closed trust window can't widen the caps.
+                                eprintln!("[pythia] follow-up refused: {e}");
+                                panel.push(honeycrisp::agent_panel::Kind::Problem, "this needs F12 (reset): the agent can't be given more than it had", win_h);
+                                continue;
+                            }
                             panel.push(honeycrisp::agent_panel::Kind::Info, &format!("you: {msg}"), win_h);
                             eprintln!("[pythia] follow-up: {msg}");
                             last_goal = msg;

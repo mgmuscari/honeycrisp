@@ -1288,7 +1288,7 @@ fn the_agent_sees_the_basic_program_and_steps_in_its_history() {
     let http = Http::new(&url, "vlm").with_vision().with_applesoft_listing();
     let log = http.log();
     m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http))));
-    grant_input(&mut m, 4);
+    grant_input(&mut m, 4).unwrap();
     declare_driver_memory(&mut m, 4);
     request(&mut m, 4, op::PROMPT, b"draw");
     request(&mut m, 4, op::AGENT, b"");
@@ -1335,7 +1335,7 @@ fn the_agent_is_told_of_errors_hidden_behind_graphics() {
     boot_rom01_to_applesoft(&mut m);
     let http = Http::new(&url, "vlm").with_vision().with_applesoft_listing();
     m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http))));
-    grant_input(&mut m, 4);
+    grant_input(&mut m, 4).unwrap();
     declare_driver_memory(&mut m, 4);
     request(&mut m, 4, op::PROMPT, b"draw");
     request(&mut m, 4, op::AGENT, b"");
@@ -1380,7 +1380,7 @@ fn with_dma_the_agent_pokes_memory_and_sees_refusals() {
     let http = Http::new(&url, "vlm").with_vision().with_dma();
     m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http))));
     arm_dma(&mut m, 4);
-    assert_eq!(grant(&mut m, 4, CAP_INPUT | CAP_DMA), CAP_INPUT | CAP_DMA);
+    assert_eq!(grant(&mut m, 4, CAP_INPUT | CAP_DMA), Ok(CAP_INPUT | CAP_DMA));
     declare_driver_memory(&mut m, 4);
     request(&mut m, 4, op::PROMPT, b"poke");
     request(&mut m, 4, op::AGENT, b"");
@@ -1417,7 +1417,7 @@ fn keyboard_turn(prep: impl FnOnce(&mut Machine)) -> Option<Vec<String>> {
     prep(&mut m);
     let http = Http::new(&url, "vlm").with_vision().with_line_mode();
     m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http))));
-    grant_input(&mut m, 4);
+    grant_input(&mut m, 4).unwrap();
     use_hardware_keyboard(&mut m);
     request(&mut m, 4, op::PROMPT, b"look");
     request(&mut m, 4, op::AGENT, b"");
@@ -1574,6 +1574,7 @@ fn sec_mouse_to_without_cap_input_is_refused_with_no_capability() {
     impl Backend for Recorder {
         fn submit(&mut self, r: Request) { self.1.lock().unwrap().push(r); }
         fn poll(&mut self) -> Option<Event> { self.0.pop_front() }
+        fn reset(&mut self) {}
     }
     let seen = Arc::new(Mutex::new(Vec::new()));
     let rec = Recorder([Event::Propose(Action::MouseTo { x: 100, y: 50, button: true })].into(), seen.clone());
@@ -1660,13 +1661,17 @@ fn p5_the_agent_works_the_finder_with_the_mouse() {
     let mut m = Machine::new(normalize_rom(r), 18);
     m.insert_disk(0, &d, "gsos604_System.Disk.po").unwrap();
     m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Http::new(&url, "vlm").with_vision().with_line_mode()))));
-    grant_input(&mut m, 4);
+    grant_input(&mut m, 4).unwrap();
     use_hardware_keyboard(&mut m);
     request(&mut m, 4, op::PROMPT, b"open System.Disk");
     request(&mut m, 4, op::AGENT, b"");
     // Framebuffer rectangles: the System.Disk icon (dark when selected),
     // the window's interior (white once open; the desktop is half dark),
     // the File title (inverted while its menu is held).
+    // Calibrated from screenshots of this very setup: ROM 01, GS/OS 6.0.4's
+    // System.Disk at its default desktop (palette, pattern, icon places),
+    // read from the raw framebuffer, before any CRT look. Another ROM, GS/OS
+    // version or Finder layout needs them measured again.
     let icon = |m: &Machine| dark(m, 588..616, 42..56);
     let window = |m: &Machine| dark(m, 60..380, 60..110);
     let file_title = |m: &Machine| dark(m, 76..104, 18..27);
@@ -1693,7 +1698,7 @@ fn p5_the_agent_works_the_finder_with_the_mouse() {
                 release_input(&mut m);
                 if ends == 1 {
                     let p = follow_up_prompt("show me the File menu", "open System.Disk", "System.Disk is open.");
-                    follow_up(&mut m, 4, CAP_INPUT, true, &p);
+                    follow_up(&mut m, 4, CAP_INPUT, true, &p).unwrap();
                 }
             }
             Step::Failed(e) => panic!("{e}"),
@@ -1806,7 +1811,7 @@ fn a_killed_jobs_late_cancel_does_not_end_the_next_session() {
     m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http))));
     m.reset();
     for _ in 0..120 { m.run_frame(); }
-    assert_eq!(grant_input(&mut m, 4), CAP_INPUT);
+    assert_eq!(grant_input(&mut m, 4), Ok(CAP_INPUT));
     honeycrisp::pythia_host::use_hardware_keyboard(&mut m);
     request(&mut m, 4, op::PROMPT, b"OLD GOAL");
     request(&mut m, 4, op::AGENT, b"");
@@ -1825,7 +1830,7 @@ fn a_killed_jobs_late_cancel_does_not_end_the_next_session() {
     for _ in 0..120 { m.run_frame(); }
     println!("after reset: killed = {}", killed(&mut m, 4));
     // 4. follow-up: a new session
-    follow_up(&mut m, 4, CAP_INPUT, true, "NEW GOAL");
+    follow_up(&mut m, 4, CAP_INPUT, true, "NEW GOAL").unwrap();
     for _ in 0..10 { m.run_frame(); feed_keyboard(&mut m, 4); let s = pump(&mut m, 4); if s != Step::Idle { println!("before release: {s:?}"); } }
     // 5. release the old job's model call
     release.send(()).unwrap();

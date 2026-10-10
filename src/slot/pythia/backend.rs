@@ -53,8 +53,10 @@ pub trait Backend: Send {
     /// The display mode of the next frame (`slot::vmode` bits).
     fn video_mode(&mut self, _mode: u8) {}
     /// The card was reset: nothing from before it may reach the card after.
-    /// (A scripted backend keeps its script.)
-    fn reset(&mut self) {}
+    /// Required, so no backend can forget it (mailbox #51): a backend that
+    /// still sends what a job before the reset produced ends the next
+    /// session with it.
+    fn reset(&mut self);
 }
 
 /// Deterministic backend for tests: GENERATE streams the prompt back, one
@@ -102,6 +104,9 @@ impl Backend for Echo {
     fn poll(&mut self) -> Option<Event> {
         self.out.pop_front()
     }
+
+    /// Nothing runs behind a script, and tests queue it before resetting.
+    fn reset(&mut self) {}
 }
 
 #[cfg(test)]

@@ -746,9 +746,14 @@ impl Pythia {
     fn new_challenge(&mut self) {
         // xorshift32: unpredictable enough that a constant written by stray
         // software doesn't grant; secrecy isn't the point (the IIgs reads it).
-        self.rng ^= self.rng << 13;
-        self.rng ^= self.rng >> 17;
-        self.rng ^= self.rng << 5;
+        // Never $FF: its arm value would be $00, and $00 always revokes
+        // (mailbox #55).
+        loop {
+            self.rng ^= self.rng << 13;
+            self.rng ^= self.rng >> 17;
+            self.rng ^= self.rng << 5;
+            if self.rng as u8 != 0xFF { break; }
+        }
         self.challenge = self.rng as u8;
     }
 
@@ -757,7 +762,9 @@ impl Pythia {
     /// arm/grant, the DMA physical arm edge, DECLARE, KEEP — goes through
     /// this one predicate, so "what can widen trust, and when" is a single
     /// rule. Ops that narrow trust (revoke, CLEAR, KILL) are not gated.
-    fn trust_window_open(&self) -> bool {
+    /// Public for the host only (reached through `SlotCard::as_any`), so a
+    /// grant never writes into a closed window; no register shows it.
+    pub fn trust_window_open(&self) -> bool {
         self.grants_open && self.outstanding.is_empty() && !self.killed
     }
 
@@ -800,6 +807,12 @@ impl Pythia {
     /// Grants only happen with the agent paused: while any proposal is
     /// outstanding, CAPS writes can revoke but never arm or grant.
     fn write_caps(&mut self, v: u8) {
+        // $00 always revokes, armed or not, window open or closed.
+        if v == 0 {
+            (self.caps, self.caps_armed) = (0, false);
+            self.dma_queue.clear();
+            return;
+        }
         // A closed trust window still allows revoke (any non-arm value).
         if !self.trust_window_open() {
             if v == self.challenge ^ 0xFF {
@@ -1081,6 +1094,10 @@ impl Pythia {
 }
 
 impl SlotCard for Pythia {
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
     fn devsel(&mut self, r: u8, write: Option<u8>, _now: u64) -> u8 {
         match (r, write) {
             (reg::STATUS, None) => self.status(),
@@ -1202,6 +1219,33 @@ mod tests {
     use crate::cpu::Bus;
     use crate::system::System;
     use backend::{Echo, Event};
+
+    #[test]
+    fn a_zero_written_to_caps_always_revokes() {
+        // Mailbox #55 (the verifier's c6 finding): with a $FF challenge the
+        // arm value was $00, so "revoke with zero" armed instead, once a boot
+        // in 256. Seed $2C9 gave that challenge; c6's sequence on it:
+        let mut s = System::new(vec![0xEA; 0x2_0000], 2);
+        s.insert_card(4, Box::new(Pythia::new(4).with_seed(0x2C9).with_dma_switch(true)));
+        s.write(0x00_C02D, 0x10);
+        let card = s.slots[4].as_mut().unwrap();
+        card.set_dma_switch(false);
+        card.set_dma_switch(true);
+        let c = s.read(0x00_C0C7);
+        assert_ne!(c, 0xFF, "a $FF challenge is re-rolled");
+        s.write(0x00_C0C8, c ^ 0xFF);
+        s.write(0x00_C0C8, CAP_DMA);
+        assert_eq!(s.read(0x00_C0C8), CAP_DMA);
+        s.write(0x00_C0C8, 0x00);
+        assert_eq!(s.read(0x00_C0C8), 0, "revoked");
+        s.write(0x00_C0C8, CAP_DMA);
+        assert_eq!(s.read(0x00_C0C8), 0, "and the next write is no grant");
+        // No seed gives a $FF challenge, at power-on or after resets.
+        for seed in 0..4096 {
+            let mut p = Pythia::new(4).with_seed(seed);
+            for _ in 0..4 { assert_ne!(p.challenge, 0xFF, "seed {seed}"); p.new_challenge(); }
+        }
+    }
 
     fn sys() -> System {
         let mut s = System::new(vec![0xEE; 0x2_0000], 2);
@@ -1360,6 +1404,7 @@ mod tests {
     impl Backend for Recorder {
         fn submit(&mut self, r: Request) { self.seen.lock().unwrap().push(r); }
         fn poll(&mut self) -> Option<Event> { self.out.pop_front() }
+        fn reset(&mut self) {} // the script survives the test's resets
     }
 
     #[test]
@@ -1681,6 +1726,7 @@ mod tests {
         fn submit(&mut self, req: Request) {
             if let Request::History(c) = req { *self.ctx.lock().unwrap() = c; }
         }
+        fn reset(&mut self) {} // the script survives the test's resets
         fn poll(&mut self) -> Option<Event> { self.out.pop_front() }
     }
 
@@ -1895,6 +1941,7 @@ mod tests {
         impl Backend for Eye {
             fn submit(&mut self, _: Request) {}
             fn poll(&mut self) -> Option<Event> { None }
+            fn reset(&mut self) {}
             fn frame(&mut self, px: &[u32], w: usize, h: usize) { self.0.lock().unwrap().push((px[0], w, h)); }
         }
         let seen = Arc::new(Mutex::new(vec![]));

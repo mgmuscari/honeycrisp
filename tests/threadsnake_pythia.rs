@@ -127,6 +127,7 @@ impl Backend for Script {
     fn poll(&mut self) -> Option<Event> {
         self.out.pop_front()
     }
+    fn reset(&mut self) {} // the script survives the test's resets
 }
 
 type Seen = Arc<Mutex<Vec<Request>>>;

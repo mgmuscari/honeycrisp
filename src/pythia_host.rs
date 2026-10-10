@@ -340,17 +340,26 @@ pub fn arm_dma(m: &mut Machine, slot: u8) {
 /// Grant `caps` through the challenge handshake; returns CAPS read back.
 /// $C02D is left as found: on a IIgs slot 4's internal firmware is the
 /// mouse, and switched to the card GS/OS stops reading the ADB mouse.
-pub fn grant(m: &mut Machine, slot: u8, caps: u8) -> u8 {
+/// The trust window closes at a session's first proposal until /RST, and a
+/// caps write into a closed window revokes. So then nothing is written:
+/// caps the card already holds are Ok, more are an Err that needs a reset.
+pub fn grant(m: &mut Machine, slot: u8, caps: u8) -> Result<u8, String> {
     let dev = 0xC080 + 0x10 * slot as u32;
-    with_card(m, slot, |m| {
+    let open = m.sys.slots[slot as usize].as_ref().and_then(|c| c.as_any())
+        .and_then(|c| c.downcast_ref::<crate::slot::pythia::Pythia>()).is_some_and(|p| p.trust_window_open());
+    if !open {
+        let have = with_card(m, slot, |m| m.sys.read(dev + 8));
+        return if have & caps == caps { Ok(have) } else { Err("needs a reset: capabilities widen only after /RST".into()) };
+    }
+    Ok(with_card(m, slot, |m| {
         let challenge = m.sys.read(dev + 7);
         m.sys.write(dev + 8, challenge ^ 0xFF);
         m.sys.write(dev + 8, caps);
         m.sys.read(dev + 8)
-    })
+    }))
 }
 
-pub fn grant_input(m: &mut Machine, slot: u8) -> u8 {
+pub fn grant_input(m: &mut Machine, slot: u8) -> Result<u8, String> {
     grant(m, slot, CAP_INPUT)
 }
 
@@ -361,17 +370,16 @@ pub fn follow_up_prompt(message: &str, goal: &str, outcome: &str) -> String {
 }
 
 /// Start another agent session on `slot`'s card after the last one ended:
-/// grant `caps` if the card no longer has them (after /RST), give the agent
-/// back its way to type (the Applesoft key hook, or the ADB keyboard), and
-/// send `prompt`. Granting again otherwise would revoke: the trust window
-/// closed at the session's first proposal, and against a closed window a
-/// grant's caps write clears CAPS.
-pub fn follow_up(m: &mut Machine, slot: u8, caps: u8, keyboard: bool, prompt: &str) {
-    let dev = 0xC080 + 0x10 * slot as u32;
-    if with_card(m, slot, |m| m.sys.read(dev + 8)) & caps != caps { grant(m, slot, caps); }
+/// make sure it holds `caps` (`grant`: a closed trust window keeps what the
+/// card has and can't add more), give the agent back its way to type (the
+/// Applesoft key hook, or the ADB keyboard), and send `prompt`. Err, and no
+/// session, when the card lacks caps it could only get after a reset.
+pub fn follow_up(m: &mut Machine, slot: u8, caps: u8, keyboard: bool, prompt: &str) -> Result<(), String> {
+    grant(m, slot, caps)?;
     if keyboard { use_hardware_keyboard(m) } else { install_input_hook(m) }
     request(m, slot, op::PROMPT, prompt.as_bytes());
     request(m, slot, op::AGENT, b"");
+    Ok(())
 }
 
 /// Tell the card which memory the agent must never touch (the hook + queue).
@@ -626,7 +634,7 @@ mod tests {
         }
         boot_rom01_to_applesoft(&mut m); // card absent during boot
         m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Echo::scripted(events)))));
-        assert_eq!(grant_input(&mut m, 4), CAP_INPUT);
+        assert_eq!(grant_input(&mut m, 4), Ok(CAP_INPUT));
         declare_driver_memory(&mut m, 4);
         request(&mut m, 4, op::PROMPT, b"compute 2+2");
         request(&mut m, 4, op::AGENT, b"");
@@ -655,7 +663,7 @@ mod tests {
         let mt = std::env::var("PYTHIA_MAX_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(4000);
         let backend = Http::new(&url, &model).with_vision().with_applesoft_listing().with_max_tokens(mt).with_max_steps(40);
         m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(backend))));
-        grant_input(&mut m, 4);
+        grant_input(&mut m, 4).unwrap();
         declare_driver_memory(&mut m, 4);
         request(&mut m, 4, op::PROMPT,
             b"This is an Apple II Applesoft BASIC prompt (]). Make it display the number 4. \
@@ -685,7 +693,7 @@ mod tests {
         let events: Vec<Event> = prog.iter().map(|k| Event::Propose(Action::KeyInject(*k))).collect();
         boot_rom01_to_applesoft(&mut m);
         m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Echo::scripted(events)))));
-        grant_input(&mut m, 4);
+        grant_input(&mut m, 4).unwrap();
         declare_driver_memory(&mut m, 4);
         request(&mut m, 4, op::PROMPT, b"type fast");
         request(&mut m, 4, op::AGENT, b"");
@@ -711,7 +719,7 @@ mod tests {
         let events: Vec<Event> = keys.iter().map(|k| Event::Propose(Action::KeyInject(*k))).collect();
         boot_rom01_to_applesoft(&mut m);
         m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Echo::scripted(events)))));
-        grant_input(&mut m, 4);
+        grant_input(&mut m, 4).unwrap();
         declare_driver_memory(&mut m, 4);
         request(&mut m, 4, op::PROMPT, b"scripted");
         request(&mut m, 4, op::AGENT, b"");
@@ -824,6 +832,7 @@ mod tests {
         impl Backend for Recorder {
             fn submit(&mut self, r: Request) { self.1.lock().unwrap().push(r); }
             fn poll(&mut self) -> Option<Event> { self.0.pop_front() }
+            fn reset(&mut self) {}
         }
         let Some(mut m) = rom01() else {
             eprintln!("skipped: needs roms/rom01.bin");
@@ -919,6 +928,7 @@ mod tests {
         impl Backend for Recorder {
             fn submit(&mut self, r: Request) { self.1.lock().unwrap().push(r); }
             fn poll(&mut self) -> Option<Event> { self.0.pop_front() }
+            fn reset(&mut self) {}
         }
         let Some(mut m) = rom01() else {
             eprintln!("skipped: needs roms/rom01.bin");
@@ -934,7 +944,7 @@ mod tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let out = [Event::Propose(Action::KeyInject(b'X'))].into();
         m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Recorder(out, seen.clone())))));
-        grant_input(&mut m, 4);
+        grant_input(&mut m, 4).unwrap();
         use_hardware_keyboard(&mut m);
         for _ in 0..(KEY_HOLD + 60) {
             m.run_frame();
@@ -985,7 +995,7 @@ mod tests {
         let events: Vec<Event> = keys.iter().map(|k| Event::Propose(Action::KeyInject(*k))).collect();
         boot_rom01_to_applesoft(&mut m);
         m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Echo::scripted(events)))));
-        grant_input(&mut m, 4);
+        grant_input(&mut m, 4).unwrap();
         declare_driver_memory(&mut m, 4);
         request(&mut m, 4, op::PROMPT, b"type a lot");
         request(&mut m, 4, op::AGENT, b"");
@@ -1015,7 +1025,7 @@ mod tests {
         let events: Vec<Event> = prog.iter().map(|k| Event::Propose(Action::KeyInject(*k))).collect();
         boot_rom01_to_applesoft(&mut m);
         m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Echo::scripted(events)))));
-        grant_input(&mut m, 4);
+        grant_input(&mut m, 4).unwrap();
         declare_driver_memory(&mut m, 4);
         request(&mut m, 4, op::PROMPT, b"type a program");
         request(&mut m, 4, op::AGENT, b"");
@@ -1085,7 +1095,7 @@ mod tests {
         };
         assert!(run(&mut m).is_some(), "the first session ends");
         release_input(&mut m);
-        follow_up(&mut m, 4, CAP_INPUT, false, &follow_up_prompt("write a second program", "compute 2+2", "done"));
+        follow_up(&mut m, 4, CAP_INPUT, false, &follow_up_prompt("write a second program", "compute 2+2", "done")).unwrap();
         assert!(run(&mut m).is_some(), "and a follow-up runs to its own end");
     }
 
@@ -1107,6 +1117,7 @@ mod tests {
         impl Backend for Recorder {
             fn submit(&mut self, r: Request) { self.1.lock().unwrap().push(r); }
             fn poll(&mut self) -> Option<Event> { self.0.pop_front() }
+            fn reset(&mut self) {}
         }
         let mut rom = vec![0xEA; 0x2_0000];
         rom[0x1_E000..0x1_E003].copy_from_slice(&[0x4C, 0x00, 0xE0]); // JMP $E000
@@ -1117,7 +1128,7 @@ mod tests {
         m.sys.mem.slow[0x1_9D00..0x1_9D00 + 200].fill(0x80); // every line 640 mode
         let got = Arc::new(Mutex::new(Vec::new()));
         m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Recorder(events.into(), got.clone())))));
-        assert_eq!(grant_input(&mut m, 4), CAP_INPUT);
+        assert_eq!(grant_input(&mut m, 4), Ok(CAP_INPUT));
         (m, got)
     }
 
@@ -1310,6 +1321,7 @@ mod tests {
         impl Backend for Ends {
             fn submit(&mut self, r: Request) { if r == Request::Cancel { self.0 = Some(Event::Error(CANCELLED.to_vec())); } }
             fn poll(&mut self) -> Option<Event> { self.0.take() }
+            fn reset(&mut self) {}
         }
         let (mut m, _) = mouse_machine(vec![]);
         m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Ends(None)))));
@@ -1333,8 +1345,8 @@ mod tests {
         let (mut m, _) = mouse_machine(vec![]);
         m.sys.write(0xC02D, 0x80);
         let before = m.sys.mem.slotromsel;
-        assert_eq!(grant(&mut m, 4, CAP_INPUT), CAP_INPUT);
-        assert_eq!(grant_input(&mut m, 4), CAP_INPUT);
+        assert_eq!(grant(&mut m, 4, CAP_INPUT), Ok(CAP_INPUT));
+        assert_eq!(grant_input(&mut m, 4), Ok(CAP_INPUT));
         assert_eq!(m.sys.mem.slotromsel, before);
     }
 
@@ -1364,9 +1376,29 @@ mod tests {
         let mut seen = Vec::new();
         for _ in 0..30 { m.run_frame(); feed_mouse(&mut m, 4); pump(&mut m, 4); firmware(&mut m, &mut seen); }
         assert_eq!(results(&got), [(0, 0)], "the first session's proposal closed the window");
-        follow_up(&mut m, 4, CAP_INPUT, true, "and now?");
+        assert_eq!(follow_up(&mut m, 4, CAP_INPUT, true, "and now?"), Ok(()));
         let dev = 0xC0C0;
         assert_eq!(with_card(&mut m, 4, |m| m.sys.read(dev + 8)), CAP_INPUT, "still granted");
+    }
+
+    #[test]
+    fn a_closed_trust_window_is_never_granted_into() {
+        // Against a closed window the card counts a caps write as a revoke:
+        // asking for more must write nothing and say a reset is needed.
+        use crate::slot::pythia::CAP_DMA;
+        let (mut m, got) = mouse_machine(vec![mouse_to(232, 116, false)]);
+        let mut seen = Vec::new();
+        for _ in 0..30 { m.run_frame(); feed_mouse(&mut m, 4); pump(&mut m, 4); firmware(&mut m, &mut seen); }
+        assert_eq!(results(&got), [(0, 0)], "a proposal closed the window");
+        let caps = |m: &mut Machine| with_card(m, 4, |m| m.sys.read(0xC0C8));
+        let e = follow_up(&mut m, 4, CAP_INPUT | CAP_DMA, true, "and poke too").unwrap_err();
+        assert!(e.contains("needs a reset"), "{e}");
+        assert_eq!(caps(&mut m), CAP_INPUT, "untouched: not revoked");
+        // A session revoked mid-session (caps 0, window closed) says so too,
+        // instead of running with nothing and being denied at every step.
+        with_card(&mut m, 4, |m| m.sys.write(0xC0C8, 0));
+        assert_eq!(caps(&mut m), 0);
+        assert!(follow_up(&mut m, 4, CAP_INPUT, true, "again").unwrap_err().contains("needs a reset"));
     }
 
     #[test]
