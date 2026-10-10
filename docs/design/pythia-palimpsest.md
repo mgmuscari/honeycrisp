@@ -1,0 +1,179 @@
+# Pythia and Palimpsest: full control, a structured agent
+
+**Status:** DRAFT · **Weight:** hard · **Test command:** `cargo test --release --workspace` (with `roms/` present)
+
+## Situation
+
+Pythia (`src/slot/pythia.rs`, `src/slot/pythia/http.rs`, `src/pythia_host.rs`;
+design `docs/inquiry/ai-card.md`) is the AI card in slot 4:
+- **The card:** registers at `$C0C0`, a 2 KB mailbox page mapped at
+  `$C800` (`reg::PAGE`), a framed protocol (`op::PROMPT`, `AGENT`, `RESULT`,
+  `PROPOSE`, `HISTORY_READ`…), capabilities (`CAP_INPUT`, `CAP_DMA`…), a KILL
+  key and an audit log.
+- **The agent loop** (`agent()` in `http.rs`, about 220 lines) operates
+  Applesoft or any program through the keyboard. It looks at a screenshot,
+  reads the text page and the Applesoft program over `READ_MEM`, asks the
+  model for one JSON action, proposes it, waits for the driver's verdict, and
+  repeats.
+- **The driver** is 6502 code the host places in RAM (`pythia_host.rs`:
+  the input hook at `$0300`, the queue, `grant`, `DECLARE`).
+- **The design's rule** (§4, Maddy, 2026-10-06): "There is no 'run arbitrary
+  code'". Every action is mediated by a policy checked against what it
+  physically touches, because screen text could steer the model.
+
+Threadsnake makes a far better target than keystrokes. Pythia could run code,
+evaluate expressions and read the program's state directly, instead of typing
+and reading the screen.
+
+Maddy's direction (2026-10-10):
+- Palimpsest gives Pythia **full control** of the computer.
+- Pythia gets a well-structured agent loop and state machine for working with
+  Palimpsest.
+- The card support is written in Threadsnake (Python) to keep ROM small.
+- It interleaves with the Threadsnake slices from T2.
+- **Always full control:** no per-session grant. KILL and the audit log stay.
+
+## Proposal
+
+### P1. The agent as a state machine (Rust only, independent of Threadsnake)
+
+`agent()` becomes an explicit machine in a new
+`src/slot/pythia/machine.rs`, driven by the existing worker thread:
+
+```
+Idle -> Observe -> Think -> Act -> Await -> Observe -> ... -> Done | Failed | Interrupted
+```
+
+- **Observe:** builds an `Observation`. That's whatever the profile provides:
+  a screenshot, the text page, the Applesoft listing and state, and in P4
+  Threadsnake's state.
+- **Think:** one model call, retried within limits. Empty or invalid replies
+  stay in Think, counting retries, as today.
+- **Act:** turns the parsed `Step` into card proposals.
+- **Await:** waits for verdicts, with the rewind and turned-back rules of
+  today's loop as transitions.
+- **Interrupted:** on cancel or KILL.
+
+The **profile** (a trait) holds what differs between targets: the system
+prompt and the action schema, how to observe, and how to execute each step.
+Two profiles exist today, `Applesoft` and `Keyboard`; `Palimpsest` comes in
+P4.
+
+Every transition is logged, both to the agent panel and in a `transitions`
+record that tests can read. Behaviour is unchanged: every `tests/ai_card.rs`
+test passes as it is.
+
+### P2. Card protocol: execute and evaluate
+
+Two new action kinds a backend can propose (`Action` in `pythia.rs`):
+- `EXEC { source }`: run Threadsnake statements in the session's globals.
+- `EVAL { source }`: evaluate an expression and return its repr.
+
+Their verdicts carry a result frame: the captured output, the expression's
+repr, and an error line if one was raised (CPython's last line).
+`STATE` is a new request the backend makes. The driver answers with:
+- the names in the session's globals and the type of each (values summarised
+  to a byte budget)
+- the last output
+- the display mode and the text page as text
+
+The audit log records every EXEC and EVAL (its hash, length and verdict)
+before it runs. KILL stops a running exec through the same path as Ctrl-C,
+and sets the card's `KILLED` flag as today.
+
+### P3. The driver, in Threadsnake: a `pythia` module
+
+The driver is Threadsnake source in ROM bank `$FC`, compiled once, when it's
+first used (`import pythia`, or the `pythia()` builtin). It isn't compiled at
+boot, so boot time doesn't grow. It drives the card with `peek`/`poke` on
+`$C0C0`-`$C0CF` and the mailbox at `$C800`.
+
+- `pythia.serve()` is the full-control loop: wait for a proposal, then run it
+  and send the result (EXEC through a new `exec(source, globals)` builtin,
+  EVAL through `eval(source, globals)`, STATE through `pythia.state()`).
+  Output is captured through T1's capture buffer.
+- `pythia.ask(prompt)` gives a plain completion, as `op::GENERATE` does
+  today.
+- `pythia.agent(goal)` starts the agent on this machine, and `serve()`
+  hands it control.
+- New native builtins: `exec`, `eval`, and `compile`, which `exec` and `eval`
+  need. They tail-call the compiled code, as T1's prelude does: no VM
+  re-entry.
+
+**Errors before T3.** Until exceptions exist, an error in agent code
+abandons to `>>>`. While a Pythia session is attached, the REPL's error path
+(`vm_discard`'s callers) reports the error line to the card as the EXEC's
+result, and then re-enters `pythia.serve()` instead of prompting. One native
+hook, removed in T3, when `serve()` wraps each exec in `try`/`except`.
+
+### P4. The Palimpsest profile (Rust)
+
+- **Observation:** a STATE request instead of screenshot reading. The
+  screenshot remains available as an action (`look`) for graphics.
+- **Actions:** `exec`, `eval`, `state`, `look`, `key` (a fallback through the
+  keyboard queue), `note`/`patch` (the notebook, as today), `done`.
+- **Prompt:** written for a Python REPL on a 1987 machine. It names the
+  `iigs` builtins, the deviations that matter (31-bit ints, no floats yet)
+  and the ROM's own documentation strings.
+- **Launcher and CLI:** `--agent-palimpsest` (and a launcher choice) boots
+  the 256 KB Palimpsest, attaches the card and starts the profile.
+
+### Order, interleaved with T2
+
+1. **P1 runs in parallel with T2 U1-U2.** It touches only Rust files under
+   `src/slot/pythia/`; a second implementer commits with explicit paths.
+2. **P2 and P3 follow T2 U3 (closures),** because the driver uses functions
+   and dicts.
+3. **P4 follows P3.**
+4. **In T3,** the error hook gives way to `try`/`except`.
+
+## Consequences
+
+- **Accepted risk, written down:** in Palimpsest mode the model runs
+  arbitrary code without per-action checks. Text on screen or in program
+  output could steer it into running harmful code. Maddy accepted this on
+  2026-10-10. What limits the damage:
+  - The ROM is read-only.
+  - There are no disk writes in Tier 1.
+  - KILL always works.
+  - The audit log records every exec.
+  - The Applesoft and Keyboard profiles keep the mediated policy unchanged.
+  - Full control applies only with the Palimpsest profile and Palimpsest's
+    driver.
+- **No behaviour change in P1.** It's a refactor: every existing ai_card
+  test and agent behaviour stays as it is, and the transitions record is
+  added, not substituted.
+- **No VM re-entry:** `exec`, `eval` and the driver loop follow Threadsnake's
+  rule. Python never runs inside a native helper.
+- **KILL beats everything:** a running exec, a busy `serve()`, and the error
+  hook all stop on KILL within a frame, and the card shows `KILLED`.
+- **ROM:** the driver lives in `$FC` as source, not as code in `$FE`.
+- **The web build is untouched.** Pythia on the web is increment 2's,
+  through `fetch`.
+
+## Verification
+
+1. **P1:** the whole `tests/ai_card.rs` suite passes unchanged. New unit tests
+   drive the machine with a scripted backend (canned replies, no network):
+   - the transition sequence for a two-step session
+   - an invalid reply goes back to Think and counts
+   - cancel goes to Interrupted
+   - KILL goes to Interrupted with nothing more proposed
+2. **P2 and P3,** in the emulator, with a scripted backend:
+   - EXEC `x = 6*7` then EVAL `x` gives `42`
+   - STATE lists `x: int`
+   - an EXEC that raises returns the error line, and `serve()` carries on
+   - KILL during `while True: pass` stops it
+   - the audit log holds each exec
+3. **P4:** a scripted session (the model's replies canned) defines a
+   function, calls it, and reads the result through STATE. A live test
+   (ignored by default) gives a real model the goal "define fib and print
+   fib(15)".
+4. **Every Threadsnake test** passes, and the web parity check still holds.
+
+## Open
+
+- **Pythia on the 128 KB build:** none. Without Threadsnake, the existing
+  Applesoft and Keyboard profiles apply.
+- **Out of scope:** Pythia on the web (increment 2); writing to disk;
+  toolbox calls from Threadsnake.
