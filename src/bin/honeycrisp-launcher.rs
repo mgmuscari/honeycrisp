@@ -32,6 +32,9 @@ enum AgentInput {
     Applesoft,
     /// Boot as configured; keys go to the ADB keyboard (any program).
     Keyboard,
+    /// The built-in Palimpsest; the agent runs Threadsnake code through the
+    /// ROM's own driver (full control: KILL and the audit log are the limits).
+    Palimpsest,
 }
 
 /// The Pythia agent for a machine. The API key itself is never stored:
@@ -80,8 +83,13 @@ fn token_from(file: &str, var: &str) -> Option<String> {
 /// the environment (never on the command line, which `ps` shows).
 fn agent_launch(a: &AgentSettings, tokens: &str) -> Result<(Vec<String>, Vec<(String, String)>), String> {
     let mut args = vec!["--agent".to_string(), a.goal.clone(), "--agent-steps".into(), a.steps.to_string()];
-    if a.input == AgentInput::Keyboard { args.push("--agent-keyboard".into()); }
-    if a.dma { args.push("--agent-dma".into()); }
+    match a.input {
+        AgentInput::Keyboard => args.push("--agent-keyboard".into()),
+        AgentInput::Palimpsest => args.push("--agent-palimpsest".into()),
+        AgentInput::Applesoft => {}
+    }
+    // Full control has no DMA to grant.
+    if a.dma && a.input != AgentInput::Palimpsest { args.push("--agent-dma".into()); }
     if a.revise { args.push("--agent-revise".into()); }
     if let Some(n) = &a.notes { args.push("--agent-notes".into()); args.push(n.clone()); }
     let mut env = vec![
@@ -801,9 +809,14 @@ impl App {
                         .on_hover_text("Boots ROM 01 to Applesoft; the agent sees the BASIC program and run state.").changed() { changed = true; }
                     if ui.radio_value(&mut a.input, AgentInput::Keyboard, "Keyboard (any program)")
                         .on_hover_text("Boots as configured; the agent types on the real keyboard, so it can answer any prompt.").changed() { changed = true; }
+                    if ui.radio_value(&mut a.input, AgentInput::Palimpsest, "Threadsnake on Palimpsest (full control)")
+                        .on_hover_text("The built-in ROM's Python: the agent runs code directly, with no per-action check. KILL (F5 or the panel's button) and the audit log stay.").changed() { changed = true; }
                 });
                 if a.input == AgentInput::Applesoft && cfg.rom.is_none() {
                     ui.colored_label(egui::Color32::from_rgb(220, 120, 60), "Applesoft needs a ROM 01 file chosen above.");
+                }
+                if a.input == AgentInput::Palimpsest && cfg.rom.is_some() {
+                    ui.colored_label(egui::Color32::from_rgb(220, 120, 60), "Palimpsest runs on the built-in ROM: clear the ROM above.");
                 }
                 if ui.checkbox(&mut a.dma, "DMA: may read and write memory (never $C000-$CFFF)").changed() { changed = true; }
                 if ui.checkbox(&mut a.revise, "May revise its own goal (yours stays in view)")
@@ -984,6 +997,15 @@ mod tests {
         assert!(!args.contains(&"--agent-revise".to_string()));
         assert!(!args.contains(&"--agent-keyboard".to_string()) && !args.contains(&"--agent-dma".to_string()));
         assert!(!env.iter().any(|(n, _)| n == "PYTHIA_API_KEY" || n == "PYTHIA_REASONING"));
+    }
+
+    #[test]
+    fn the_palimpsest_agent_launches_with_its_own_flag() {
+        let a = AgentSettings { input: AgentInput::Palimpsest, dma: true, ..AgentSettings::new("define fib".into()) };
+        let (args, _) = agent_launch(&a, "").unwrap();
+        assert!(args.contains(&"--agent-palimpsest".to_string()), "{args:?}");
+        assert!(!args.contains(&"--agent-keyboard".to_string()));
+        assert!(!args.contains(&"--agent-dma".to_string()), "full control has no DMA option: {args:?}");
     }
 
     #[test]

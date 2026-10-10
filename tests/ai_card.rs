@@ -1850,38 +1850,52 @@ fn a_killed_jobs_late_cancel_does_not_end_the_next_session() {
     assert!(steps.iter().any(|s| matches!(s, Step::Done(a) if a == "new done")), "the new session didn't finish: {steps:?}");
 }
 
-/// P4 on the real thing (design Verification 3): Palimpsest's Threadsnake
-/// with the guest's own driver serving, the real Http backend in the
-/// Palimpsest profile, and a scripted model that defines a function, calls
-/// it, and reads the result back. (Typed `pythia().serve()` stands in for
-/// the attach request, mailbox #54, here in a test only.)
+/// P4 on the real thing (design Verification 3, mailbox #61 P4-b):
+/// Palimpsest's Threadsnake with the guest's own driver, started by the
+/// attach request (nothing typed), the real Http backend in the Palimpsest
+/// profile, and a scripted model that defines a function, calls it and
+/// reads the result back. The host runs it as the desktop does: it never
+/// reads the mailbox, learns the end from the backend, and every proposal is
+/// answered by the guest, none refused.
 #[test]
 fn p4_the_agent_defines_and_calls_a_function_on_palimpsest() {
     let _serial = serial();
-    use honeycrisp::pythia_host::request;
-    use honeycrisp::slot::pythia::{http::Http, op};
+    use honeycrisp::pythia_host::{killed, start_palimpsest, Attach};
+    use honeycrisp::slot::pythia::http::{Http, SessionEnd};
     let reply = |d: &str, input: &[&str]| serde_json::json!({"thought": "t", "do": d, "input": input}).to_string();
     let (url, got) = scripted_server(vec![
         reply("exec", &["def f(n):", "    return n * 2"]),
         reply("eval", &["f(21)"]),
         reply("done", &["f(21) gives 42."]),
     ]);
-    let mut r = honeycrisp::threadsnake::Repl::boot().unwrap();
+    // As the desktop launches it: the card in from power-on, then Palimpsest
+    // boots to its prompt.
     let http = Http::new(&url, "m").with_palimpsest();
-    let log = http.log();
-    r.m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http))));
-    request(&mut r.m, 4, op::PROMPT, b"define f, doubling, and call it on 21");
-    request(&mut r.m, 4, op::AGENT, b"");
-    r.type_line("pythia().serve()");
+    let end = http.session_end();
+    let card = Pythia::with_backend(4, Box::new(http));
+    let audit = card.audit();
+    let mut m = Machine::new(honeycrisp::rom::image().unwrap(), 18);
+    m.sys.insert_card(4, Box::new(card));
+    m.reset();
+    let mut watch = start_palimpsest(&mut m, 4, "define f, doubling, and call it on 21");
     let t = std::time::Instant::now();
-    let done = |log: &honeycrisp::agent_panel::AgentLog| log.lock().unwrap().iter().any(|(_, l)| l.starts_with("Act -> Done"));
-    while !done(&log) {
-        assert!(t.elapsed().as_secs() < 60, "no end:\n{}", honeycrisp::threadsnake::screen(&r.m).join("\n"));
-        r.m.run_frame();
+    let mut serving = false;
+    while end.lock().unwrap().is_none() {
+        assert!(t.elapsed().as_secs() < 60, "no end ({:?}):\n{}\naudit {:?}", watch.tick(&mut m, 4), honeycrisp::threadsnake::screen(&m).join("\n"), audit.entries());
+        m.run_frame();
+        assert!(!killed(&mut m, 4));
+        match watch.tick(&mut m, 4) {
+            Attach::Abandoned => panic!("the attach was given up"),
+            Attach::Serving => serving = true,
+            Attach::Waiting => {}
+        }
     }
+    assert!(serving, "the guest's driver took the attach and answered");
+    assert_eq!(*end.lock().unwrap(), Some(SessionEnd::Done("f(21) gives 42.".into())));
+    let verdicts: Vec<_> = audit.entries().into_iter().filter_map(|e| match e { AuditEntry::Verdict { verdict, .. } => Some(verdict), _ => None }).collect();
+    assert_eq!(verdicts, vec![Verdict::Executed; 5], "3 STATEs and 2 code actions, each served by the guest");
     let asked: Vec<String> = got.try_iter().map(|b| b["messages"][1]["content"].as_str().unwrap_or_default().to_string()).collect();
     assert_eq!(asked.len(), 3);
-    assert!(asked[0].contains("STATE (the session as it is now, from the driver):"), "{}", asked[0]);
     assert!(asked[1].contains(r#"exec "def f(n):" (+1 lines): done, nothing printed"#), "{}", asked[1]);
     assert!(asked[1].contains("f: function"), "STATE lists the new function: {}", asked[1]);
     assert!(asked[2].contains("eval f(21): = 42"), "{}", asked[2]);

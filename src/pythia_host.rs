@@ -248,6 +248,72 @@ pub fn reset(m: &mut Machine, session: Option<u8>) {
     m.reset();
 }
 
+/// Start an agent session on Palimpsest (design P4). The guest's own
+/// driver serves it: the host asks the card for an attach, and Palimpsest's
+/// prompt starts the driver (mailbox #54). Nothing is typed, and from here
+/// the host never reads the mailbox; the session's end comes from the
+/// backend, a KILL from `killed`. Watch the attach with the returned
+/// `AttachWatch`, once a frame.
+pub fn start_palimpsest(m: &mut Machine, slot: u8, goal: &str) -> AttachWatch {
+    m.agent_palimpsest = true;
+    request(m, slot, op::PROMPT, goal.as_bytes());
+    request(m, slot, op::AGENT, b"");
+    if let Some(c) = m.sys.slots[slot as usize].as_mut() { c.request_attach(); }
+    AttachWatch::default()
+}
+
+/// Frames the driver has, once the attach is taken, to answer its first
+/// proposal (the agent's first look is posted at once). The first use
+/// compiles the driver: measured 182 frames from taken to the first
+/// answer, so 10 s leaves room (mailbox #60 guessed about 60).
+pub const ATTACH_ANSWER_FRAMES: u32 = 600;
+
+/// Where an attach stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Attach {
+    /// Requested, not taken yet (Palimpsest takes it at its prompt), or
+    /// taken and the driver's answer not due yet.
+    Waiting,
+    /// The driver has answered a proposal.
+    Serving,
+    /// Taken, but no driver answered within ATTACH_ANSWER_FRAMES: guest
+    /// code wrote ATTACH (mailbox #60). Stop waiting.
+    Abandoned,
+}
+
+/// Follows an attach from request to a serving driver.
+#[derive(Default)]
+pub struct AttachWatch {
+    /// Frames since the request was taken, and the verdicts the card had
+    /// logged by then.
+    taken: Option<(u32, usize)>,
+    serving: bool,
+}
+
+impl AttachWatch {
+    /// Call once a frame while the session runs.
+    pub fn tick(&mut self, m: &mut Machine, slot: u8) -> Attach {
+        if self.serving { return Attach::Serving; }
+        let dev = 0xC080 + 0x10 * slot as u32;
+        let verdicts = card(m, slot).map_or(0, |p| p.audit().entries().iter()
+            .filter(|e| matches!(e, crate::slot::pythia::AuditEntry::Verdict { .. })).count());
+        let Some((frames, before)) = &mut self.taken else {
+            let requested = with_card(m, slot, |m| m.sys.read(dev + crate::slot::pythia::reg::ATTACH as u32)) & 1 != 0;
+            if !requested { self.taken = Some((0, verdicts)); }
+            return Attach::Waiting;
+        };
+        if verdicts > *before {
+            self.serving = true;
+            return Attach::Serving;
+        }
+        *frames += 1;
+        if *frames >= ATTACH_ANSWER_FRAMES { Attach::Abandoned } else { Attach::Waiting }
+    }
+}
+
+/// What the panel says when an attach is abandoned.
+pub const ATTACH_ABANDONED: &str = "the attach was taken but no driver answered; F12 for a clean start";
+
 /// Frames a mouse proposal may wait for the guest to read its reports
 /// before the driver decides nothing is reading the mouse (~2 s).
 pub const MOUSE_HOLD: u32 = 120;
@@ -1478,8 +1544,9 @@ mod tests {
         for &k in b"print(6*7)\r" { r.press(k); }
         kill(&mut r.m, 4);
         r.frames(60);
-        let screen = crate::threadsnake::screen(&r.m).join("\n");
-        assert!(!screen.contains("42") && !screen.contains("print(6"), "a queued key landed:\n{screen}");
+        // (Not "42" anywhere: the boot screen's clock can read 10:42.)
+        let screen = crate::threadsnake::screen(&r.m);
+        assert!(!screen.iter().any(|l| l.trim() == "42" || l.contains("print(6")), "a queued key landed:\n{}", screen.join("\n"));
     }
 
     #[test]
@@ -1493,5 +1560,29 @@ mod tests {
         assert_eq!(carried_notice(&m, 4), Some(CARRIED_FULL_CONTROL), "a session posted code");
         reset(&mut m, None); // F12
         assert_eq!(carried_notice(&m, 4), None, "a reset clears it");
+    }
+
+    #[test]
+    fn an_attach_taken_without_a_driver_is_given_up() {
+        // Mailbox #60: guest code that writes $C0CA swallows the request;
+        // the host must not wait forever for a driver that isn't coming.
+        let (mut m, _) = mouse_machine(vec![]);
+        let mut watch = start_palimpsest(&mut m, 4, "a goal");
+        assert!(m.agent_palimpsest);
+        m.run_frame();
+        assert_eq!(watch.tick(&mut m, 4), Attach::Waiting, "requested, not yet taken");
+        let sel = m.sys.mem.slotromsel;
+        m.sys.write(0xC02D, sel | 0x10);
+        m.sys.write(0xC0C0 + crate::slot::pythia::reg::ATTACH as u32, 0); // taken: no driver
+        m.sys.write(0xC02D, sel);
+        let mut frames = 0;
+        let mut got = Attach::Waiting;
+        while got != Attach::Abandoned && frames < ATTACH_ANSWER_FRAMES + 50 {
+            m.run_frame();
+            got = watch.tick(&mut m, 4);
+            frames += 1;
+        }
+        assert_eq!(got, Attach::Abandoned);
+        assert!((ATTACH_ANSWER_FRAMES..ATTACH_ANSWER_FRAMES + 5).contains(&frames), "{frames} frames");
     }
 }

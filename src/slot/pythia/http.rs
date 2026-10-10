@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::backend::{Backend, Event, Request};
-use super::machine::{Config, Env, Machine, Verdict};
+use super::machine::{Config, Env, Machine, State, Verdict};
 use super::profile::{Applesoft, Keyboard};
 #[cfg(test)]
 use super::machine::{goal_section, retry_note};
@@ -77,6 +77,20 @@ struct Shared {
     log: crate::agent_panel::AgentLog,
     /// The display mode of `latest` (`slot::vmode` bits).
     mode: Arc<std::sync::atomic::AtomicU8>,
+    /// How the last agent session ended (None while one runs).
+    end: Arc<Mutex<Option<SessionEnd>>>,
+}
+
+/// How an agent session ended: the host's way to know when it can't read
+/// the mailbox (the Palimpsest target, whose driver is the guest's).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SessionEnd {
+    /// done, with its answer.
+    Done(String),
+    /// An error, or the step limit.
+    Failed(String),
+    /// Cancelled or KILLed.
+    Interrupted,
 }
 
 /// Print an agent event, and log it for the side panel.
@@ -127,7 +141,7 @@ impl Http {
         let (jobs, job_rx) = channel::<Job>();
         let (results, result_rx) = channel::<(u8, u8, Vec<u8>)>();
         let url = url.trim_end_matches('/').to_string();
-        let shared = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default() };
+        let shared = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default(), end: Arc::default() };
         let worker_shared = shared.clone();
         // One long-lived worker: GENERATE on the emulation thread is just a
         // channel send (spawning a thread there can be preempted for >1 ms).
@@ -136,6 +150,7 @@ impl Http {
                 let out = Out { tx: tx.clone(), generation: job.generation };
                 let r = if job.agent {
                     while result_rx.try_recv().is_ok() {}
+                    *worker_shared.end.lock().unwrap() = None;
                     agent(&url, &job, &worker_shared, &out, &result_rx)
                 } else {
                     chat(&url, &job, &worker_shared, &out)
@@ -224,6 +239,12 @@ impl Http {
     pub fn with_dma(mut self) -> Self {
         self.dma = true;
         self
+    }
+
+    /// How the last agent session ended, once it has (None before and
+    /// while one runs).
+    pub fn session_end(&self) -> Arc<Mutex<Option<SessionEnd>>> {
+        self.shared.end.clone()
     }
 
     /// The agent's running log (thoughts, actions, problems) for a UI.
@@ -981,8 +1002,20 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Out, results: &Receiver<(u8, u8
     };
     let mut env = HttpEnv { url, job, sh, tx, results };
     let mut m = Machine::new(cfg);
-    if job.palimpsest { return m.run(&mut env, &mut super::palimpsest::Palimpsest::new(sh.vision.load(Ordering::Relaxed))); }
-    if job.listing { m.run(&mut env, &mut Applesoft::default()) } else { m.run(&mut env, &mut Keyboard::default()) }
+    let r = if job.palimpsest {
+        m.run(&mut env, &mut super::palimpsest::Palimpsest::new(sh.vision.load(Ordering::Relaxed)))
+    } else if job.listing {
+        m.run(&mut env, &mut Applesoft::default())
+    } else {
+        m.run(&mut env, &mut Keyboard::default())
+    };
+    let why = m.transitions.last().map(|t| t.why.clone()).unwrap_or_default();
+    *sh.end.lock().unwrap() = Some(match m.state {
+        State::Done => SessionEnd::Done(why),
+        State::Interrupted => SessionEnd::Interrupted,
+        _ => SessionEnd::Failed(why),
+    });
+    r
 }
 
 /// The frame as the display shows it: each scanline twice (4:3 aspect).
@@ -1400,7 +1433,7 @@ mod tests {
     fn without_vision_settling_is_a_short_fixed_wait() {
         // With no frame to compare, settle_on never saw two alike and ran
         // to its cap: 32 x 250 ms, 8 s a step.
-        let sh = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default() };
+        let sh = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default(), end: Arc::default() };
         let t = std::time::Instant::now();
         settle(&sh, &Arc::default());
         assert!(t.elapsed() < Duration::from_millis(500), "{:?}", t.elapsed());
@@ -1531,7 +1564,7 @@ mod tests {
             model: "m".into(), max_tokens: 1, max_steps: 1, listing: false, line_mode: false, dma: false, notes: String::new(), api_key: String::new(),
             reasoning: String::new(), prompt: String::new(), context: String::new(), agent: true, revise: false, palimpsest: false, cancel: Arc::default(), generation: 1,
         };
-        let sh = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default() };
+        let sh = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default(), end: Arc::default() };
         let (tx, events) = channel();
         let tx = Out { tx, generation: 1 };
         let (_verdicts, results) = channel();
