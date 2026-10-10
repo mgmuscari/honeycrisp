@@ -207,7 +207,9 @@ As built (T2, after U3; `rom/threadsnake/pythia.s`, in bank `$FC`):
   restart it (mailbox #62). The prompt selects slot 4 once as it starts,
   to see whether a Pythia is there, and only then once a frame (at VBL's
   start), so a card inserted while `>>>` waits is seen at the next
-  prompt.
+  prompt. `serve()` returns when its session ends (the last TOKENS, or
+  an ERROR), back to `>>>` with `$C02D` as found; every session, a
+  follow-up's too, starts by attach from there (mailbox #74).
 - **30 s per EXEC (mailbox #61).** `serve()` can't answer while an EXEC
   or EVAL runs, so `vm_poll` counts its frames (VBL starts, while
   `py_inexec`) and at 1,800 stops it with `TimeoutError: the exec ran

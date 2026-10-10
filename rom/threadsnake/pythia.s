@@ -1061,7 +1061,11 @@ py_driver:
         .byte "        <py>(3)",10
         .byte "        poke(0xC0CA, 0)",10
         .byte "        while True:",10
-        .byte "            handle(<py>(8))",10
+        .byte "            f = <py>(8)",10
+        .byte "            handle(f)",10
+        .byte "            if f[1] == 131 or f[1] == 129 and f[2] & 1:",10
+        .byte "                <py>(4)",10
+        .byte "                return",10
         .byte "    def ask(prompt):",10
         .byte "        <py>(3)",10
         .byte "        send(1, prompt)",10

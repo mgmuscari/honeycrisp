@@ -526,3 +526,26 @@ fn no_queued_key_is_taken_after_kill() {
         r.frames(30);
     }
 }
+
+/// Mailbox #74: serve() returns when its session ends (the last TOKENS,
+/// or an ERROR): back to >>>, $C02D as found; the next session starts by
+/// attach from there.
+#[test]
+fn serve_returns_when_the_session_ends_and_the_next_attaches() {
+    let mut r = Repl::boot().unwrap();
+    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+    let out = [Event::Propose(eval("6 * 7")), Event::Tokens { text: b"all done".to_vec(), last: true }].into();
+    let script = Script { out, answer: vec![], seen: seen.clone() };
+    r.m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(script))));
+    r.exec("", 100).unwrap();
+    r.m.sys.slots[4].as_mut().unwrap().request_attach();
+    run_until(&mut r, 3000, |r| String::from_utf8_lossy(&r.m.sys.scc.b.tx).contains("all done"));
+    run_until(&mut r, 200, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
+    assert_eq!(ExecResult::decode(&results(&seen)[0].2).unwrap().repr, b"42");
+    assert_eq!(slot4_while_running(&mut r), 0, "$C02D as found");
+    r.m.sys.slots[4].as_mut().unwrap().request_attach();
+    r.frames(60);
+    assert_eq!(r.m.sys.read(0x00_C02D) & 0x10, 0x10, "the next session has the card");
+    r.m.sys.write(0x00_C02D, r.m.sys.mem.slotromsel | 0x10);
+    assert_eq!(r.m.sys.read(0x00_C0CA), 0, "its attach was taken");
+}
