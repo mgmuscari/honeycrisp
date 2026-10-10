@@ -1159,10 +1159,17 @@ cp_def:
 
 ; ---- expressions --------------------------------------------------------
 
-; An expression of operators binding at least as tightly as A.
+; An expression of operators binding at least as tightly as A (0: a
+; whole expression, which may be a conditional one).
 ; Entry A16 I16; exit A16 I16.
 cp_expr:
-        pha                     ; 1,s: the binding power wanted
+        cmp #0
+        bne @bp
+        jsr cp_find_if          ; x if c else y?
+        bcc @bp0
+        jmp cp_ternary
+@bp0:   lda #0
+@bp:    pha                     ; 1,s: the binding power wanted
         jsr cp_stack_check
         jsr cp_prefix
 @loop:  lda tk
@@ -1231,6 +1238,128 @@ cp_expr:
         brl @loop
 @cmp:   jsr cp_compare
         brl @loop
+
+; x if c else y, at tk = x: as CPython, the condition first, then one
+; side. x comes first in the source, so it is read again (lx_mark /
+; lx_seek) once the condition is compiled; then y after the `else`.
+; Entry A16 I16; exit A16 I16.
+cp_ternary:
+        jsr cp_stack_check
+        jsr lx_mark             ; 5,s 3,s 1,s: where x starts
+        phy
+        phx
+        pha
+        lda #T_KW+KW_IF         ; to the `if` (cp_find_if saw it)
+        jsr lx_skip
+        jsr lx_next
+        lda #BP_OR              ; the condition
+        jsr cp_expr
+        lda tk
+        cmp #T_KW+KW_ELSE
+        beq @else
+        jmp cp_syntax
+@else:  jsr lx_mark             ; 11,s 9,s 7,s: where `else` is
+        phy
+        phx
+        pha
+        lda #OP_POP_JUMP_IF_FALSE
+        ldx #$FFFF
+        jsr cp_emit_op16
+        pha                     ; 1,s: the jump to y
+        lda #-1
+        jsr cp_stack
+        lda 13,s                ; x
+        tay
+        lda 11,s
+        tax
+        lda 9,s
+        jsr lx_seek
+        lda #BP_OR
+        jsr cp_expr
+        lda #OP_JUMP            ; past y
+        ldx #$FFFF
+        jsr cp_emit_op16
+        tax
+        pla
+        phx                     ; 1,s: the jump past y
+        jsr cp_patch_here       ; y: (x's value is not on the stack here)
+        lda #-1
+        jsr cp_stack
+        lda 7,s                 ; back to `else`, then y
+        tay
+        lda 5,s
+        tax
+        lda 3,s
+        jsr lx_seek
+        jsr lx_next
+        lda #0
+        jsr cp_expr
+        pla
+        jsr cp_patch_here
+        pla
+        pla
+        pla
+        pla
+        pla
+        pla
+        rts
+
+; Carry set when the expression starting at tk has an `if` at its own
+; bracket depth before it ends (at , : = ) ] } `for` or the end of the
+; line): a conditional expression. The lexer is put back where it was.
+; Entry A16 I16; exit A16 I16. A, X, Y, p1, p2 clobbered.
+cp_find_if:
+        jsr lx_mark
+        phy
+        phx
+        pha                     ; 5,s 3,s 1,s: here, to come back to
+        lda f:lx_tokp
+        pha                     ; 1,s: the depth (the mark from 3,s)
+@l:     lda tk
+        cmp #T_NEWLINE
+        beq @no
+        cmp #T_EOF
+        beq @no
+        lda f:lx_tokp
+        cmp 1,s
+        bne @next               ; inside brackets of its own
+        lda tk
+        cmp #T_KW+KW_IF
+        beq @yes
+        cmp #T_COMMA
+        beq @no
+        cmp #T_COLON
+        beq @no
+        cmp #T_ASSIGN
+        beq @no
+        cmp #T_RPAR
+        beq @no
+        cmp #T_RBRACK
+        beq @no
+        cmp #T_RBRACE
+        beq @no
+        cmp #T_KW+KW_FOR
+        beq @no
+        cmp #T_KW+KW_ELSE
+        beq @no
+        cmp #T_PLUSEQ
+        bcc @next
+        cmp #T_PERCENTEQ+1
+        bcc @no
+@next:  jsr lx_next
+        bra @l
+@yes:   pla
+        sec
+        bra @back
+@no:    pla
+        clc
+@back:  pla                     ; (keeping the carry)
+        plx
+        ply
+        php
+        jsr lx_seek
+        plp
+        rts
 
 ; A comparison, maybe chained (a < b < c is a < b and b < c, with b
 ; evaluated once). The left side is on the stack.
