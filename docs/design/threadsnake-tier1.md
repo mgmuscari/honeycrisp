@@ -146,6 +146,14 @@ The units, in order. Each is RED -> GREEN -> commit, as in T1:
      unpacking, `*g`, `+=`), its operands moved up into CO_STACK's two
      spare cells. A generator expression is its own `<genexpr>`
      function (`cp_genexp`), its first iterable evaluated outside.
+   - Boot: 49 frames before U5b, 76 with the generator helpers in the
+     boot prelude (3c17346, measured; its message gave only the "before"),
+     50 since #78: each helper is compiled the first time a decision
+     point needs it (gens.s `gn_load`, before anything is held, #81),
+     its function made natively from the def's code object, so no
+     bytecode runs. The decision is made at run time, so a first use
+     from inside `exec()` or `eval()` is covered the same way
+     (`gen_lazy_exec.py`).
 6. **`map`, `filter` and `iter(callable, sentinel)`,** as prelude
    functions.
 7. **Limits, deviations, torture,** as in T1's U10.

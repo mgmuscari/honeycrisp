@@ -617,6 +617,7 @@ gs_no:  clc
 ; call, so the function's result is the call's.
 ; Entry A16 I16; exit: to the function's frame.
 gen_redirect:
+        jsr gn_load             ; (compiled the first time: mailbox #78)
         asl a
         asl a
         tax
@@ -653,6 +654,9 @@ gen_opcall:
         tcs
         jsr ts_clear_native     ; (repl.s: the one list of native state)
         tya
+        phx
+        jsr gn_load             ; (compiled the first time: mailbox #78)
+        plx
         asl a
         asl a
         phx
@@ -707,6 +711,186 @@ gen_opcall:
         adc #4
         sta vm_sp
         jmp vm_call_obj
+
+; pl_tab's entry A (a generator helper, PL_VIA on): compiled from its
+; source (prelude.s gl_src) the first time it is needed, not at boot
+; (mailbox #78). Called at the decision point, before anything is held
+; (#81): the def's code object is the compiled module's constant, and
+; its function is made here (its defaults from gl_dflt), never by
+; running bytecode, so no VM re-entry, from a program or an exec().
+; Entry A16 I16; exit A16 I16, A kept; t0, the call's bi_* kept. X, Y,
+; p0-p2, t1-t3 clobbered.
+gn_load:
+        pha
+        asl a
+        asl a
+        tax
+        lda f:pl_tab+2,x
+        beq @load
+        pla
+        rts
+@load:  lda t0+2                ; what the call needs, kept
+        pha
+        lda t0
+        pha
+        lda bi_argc
+        pha
+        lda bi_args+2
+        pha
+        lda bi_args
+        pha
+        lda f:bi_kwc
+        pha
+        lda f:bi_kwt+2
+        pha
+        lda f:bi_kwt
+        pha
+        lda f:bi_base+2
+        pha
+        lda f:bi_base
+        pha                     ; 21,s: A
+        lda 21,s
+        sec
+        sbc #PL_VIA
+        asl a
+        tax
+        lda f:gl_src,x
+        sta p1
+        lda #^gl_src
+        sta p1+2
+        lda ts_flags
+        ora #TSF_PRELUDE
+        sta ts_flags
+        lda #CU_MODULE
+        jsl cp_compile_l        ; p0 = the module's code
+        lda ts_flags
+        and #$FFFF-TSF_PRELUDE
+        sta ts_flags
+        jsr gc_hold
+        ldy #CO_NCONSTS         ; t1 = its code object (the def's)
+        lda [p0],y
+        tax
+        ldy #CO_CONSTS
+@k:     lda [p0],y
+        sta p2
+        iny
+        iny
+        lda [p0],y
+        iny
+        iny
+        sta p2+2
+        lda p2+2                ; (a heap object: not in bank 0)
+        beq @nk
+        lda p2
+        bit #$0003
+        bne @nk
+        lda [p2]
+        and #$00FF
+        cmp #TY_CODE
+        beq @code
+@nk:    dex
+        bne @k
+@code:  lda p2
+        sta t1
+        lda p2+2
+        sta t1+2
+        lda #FN_SIZE            ; its function
+        ldx #TY_FUNC
+        jsr ts_alloc
+        lda #$0000
+        ldy #FN_ATTRS
+@z:     sta [p0],y
+        iny
+        iny
+        cpy #FN_SIZE
+        bcc @z
+        ldy #FN_CODE
+        lda t1
+        sta [p0],y
+        iny
+        iny
+        lda t1+2
+        sta [p0],y
+        jsr gc_hold
+        lda 21,s                ; its defaults, if any: one, (0,) or a
+        sec                     ; keyword-only (False,)
+        sbc #PL_VIA
+        tax
+        lda f:gl_dflt,x
+        and #$00FF
+        beq @put
+        pha
+        lda #1
+        jsr tp_new
+        pla
+        ldy #FN_DEFAULTS
+        ldx #$0001              ; (the int 0)
+        cmp #GD_KW
+        bne @d
+        ldy #FN_KWDEFAULTS
+        ldx #C_FALSE
+@d:     phy
+        txa
+        ldy #8
+        sta [p0],y
+        lda #$0000
+        ldy #10
+        sta [p0],y
+        lda p0
+        sta t1
+        lda p0+2
+        sta t1+2
+        lda #0
+        jsr hd_t0               ; t0 = the function
+        ply
+        lda t1
+        sta [t0],y
+        iny
+        iny
+        lda t1+2
+        sta [t0],y
+@put:   lda #0
+        jsr hd_t0               ; pl_tab's entry: a root from now
+        lda 21,s
+        asl a
+        asl a
+        tax
+        lda t0
+        sta f:pl_tab,x
+        lda t0+2
+        sta f:pl_tab+2,x
+        jsr gc_drop
+        jsr gc_drop
+        pla
+        sta f:bi_base
+        pla
+        sta f:bi_base+2
+        pla
+        sta f:bi_kwt
+        pla
+        sta f:bi_kwt+2
+        pla
+        sta f:bi_kwc
+        pla
+        sta bi_args
+        pla
+        sta bi_args+2
+        pla
+        sta bi_argc
+        pla
+        sta t0
+        pla
+        sta t0+2
+        pla
+        rts
+GD_POS     = 1              ; gl_dflt: a positional default (0,)
+GD_KW      = 2              ; a keyword-only one (False,)
+; Per helper (PL_VIA on): its defaults (<enumerate>'s start=0, <zip>'s
+; strict=False).
+gl_dflt:
+        .byte 0, 0, 0, 0, 0, 0, 0, GD_POS, GD_KW, 0, 0, 0
+        .assert * - gl_dflt = PL_CALLIT + 1 - PL_VIA, "a generator helper without its defaults"
+        .assert PL_ENUM - PL_VIA = 7 && PL_ZIP - PL_VIA = 8, "gl_dflt's order"
 
 ; Carry set when t0 is a generator.
 ; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
@@ -910,6 +1094,7 @@ gn_iterables:
 ; (r0), as the builtin's result (vm_done makes the call).
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 gn_tailargs:
+        jsr gn_load             ; (compiled the first time: mailbox #78)
         pha
         lda bi_argc
         jsr tp_new              ; (the arguments are on the stack: roots)
