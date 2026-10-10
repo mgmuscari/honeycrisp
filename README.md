@@ -178,9 +178,15 @@ custom chip, so not derivable; bounded where the software allows):
 ## Known gaps
 
 - No slot cards. Slot ROM space always reads the internal ROM.
-- ROM 03 runs (Diagnostic clean, GS/OS to the Finder), but on this ROM 01
-  board model: the schematic's board has one 128K×8 ROM socket, so a real
-  ROM 03 never sat on it. Build it with `cat r3_FC-FD.bin r3_FF-FE.bin`.
+- ROM 03 runs (Diagnostic clean, GS/OS to the Finder). The schematic's
+  board has one 128K×8 ROM socket, so a real ROM 03 never sat on it; with
+  any 256 KB ROM the emulator models ROM 03's FPI as far as text page 2
+  shadowing (`$C035` bit 5, NOT-FROM-SCHEMATIC), and is otherwise the ROM 01
+  board. Build it with `cat r3_FC-FD.bin r3_FF-FE.bin`.
+- Palimpsest comes in two builds: the default 256 KB one with Threadsnake
+  (ROM 03-style boards only, on real hardware), and a 128 KB one
+  (`rom::image_128k`) with the monitor, disk boot and demos but no
+  Threadsnake, for ROM 01 boards.
 - The external serial loopback test needs a virtual cable (not provided).
 - MouseText glyphs render as a placeholder block; the font is a stand-in,
   because the real character generator is inside the Mega II.

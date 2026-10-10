@@ -190,7 +190,10 @@ impl Memory {
         let s = self.map.shadow;
         let hit = match a {
             0x0400..=0x07FF => s & 0x01 == 0,
-            // No text page 2: its shadow bit ($C035 bit 5) is ROM 03's.
+            // NOT-FROM-SCHEMATIC: text page 2 and its shadow bit ($C035
+            // bit 5) came with ROM 03's FPI. A 256 KB ROM means that board
+            // (rom_base $FC); ROM 01's, with 128 KB, has neither.
+            0x0800..=0x0BFF => self.rom_base == 0xFC && s & 0x20 == 0,
             0x2000..=0x3FFF => (s & 0x02 == 0 && !(odd && s & 0x10 != 0)) || (odd && s & 0x08 == 0),
             0x4000..=0x5FFF => (s & 0x04 == 0 && !(odd && s & 0x10 != 0)) || (odd && s & 0x08 == 0),
             0x6000..=0x9FFF => odd && s & 0x08 == 0,
@@ -327,6 +330,18 @@ mod tests {
         m.map.shadow = 0x5F;
         assert_eq!(m.shadow_target(0x0800), None);
         m.map.shadow = 0x00;
+        assert_eq!(m.shadow_target(0x0800), None);
+        assert_eq!(m.shadow_target(0x1_0BFF), None);
+    }
+
+    #[test]
+    fn the_rom_03_board_shadows_text_page_2_unless_c035_bit_5() {
+        let mut m = Memory::new(2, vec![0; 0x4_0000]);
+        m.map.shadow = 0x08;
+        assert_eq!(m.shadow_target(0x0800), Some(0x0800));
+        assert_eq!(m.shadow_target(0x1_0BFF), Some(0x1_0BFF));
+        assert_eq!(m.shadow_target(0x0C00), None);
+        m.map.shadow = 0x28;
         assert_eq!(m.shadow_target(0x0800), None);
         assert_eq!(m.shadow_target(0x1_0BFF), None);
     }

@@ -94,13 +94,11 @@ lcrom   = $C082
 iwmdata = $C0EC         ; slot 6 IWM: Q6L = read data
 
 ; =====================================================================
-; A 256 KB ROM, banks $FC-$FF (as ROM 03's). $FC is free; $FD and $FE
-; are Threadsnake's (rom/threadsnake/seam.s). A signature at the start of
-; each so a memory dump shows what this is.
+; Two builds (rom.rs): 256 KB, banks $FC-$FF as ROM 03's, with
+; Threadsnake in $FD-$FE (rom/threadsnake/seam.s); and 128 KB, banks
+; $FE-$FF as ROM 01's, without it (palimpsest_128k.s). A signature at the
+; start of each bank so a memory dump shows what this is.
 ; =====================================================================
-        .org $FC0000
-        .ascii "PALIMPSEST homebrew IIgs ROM -- no Apple code inside"
-        .byte 0
         .org $FE0000
         .ascii "PALIMPSEST homebrew IIgs ROM -- no Apple code inside"
         .byte 0
@@ -1396,8 +1394,6 @@ nmi:    sec
 msg_title:
         .byte "  APPLE IIGS  (SCHEMATIC EMULATION)",13
         .byte "  PALIMPSEST ROM 1.0 -- HOMEBREW",13,13,0
-msg_hint:
-        .byte 13,"monitor() GOES TO THE * MONITOR",13,0
 msg_help:
         .byte "ADDR        SHOW 8 BYTES (6 HEX DIGITS",13
         .byte "            = BANK+ADDRESS)",13

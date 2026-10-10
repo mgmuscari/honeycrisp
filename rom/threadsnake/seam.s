@@ -88,6 +88,12 @@ ts_puts_fd:
 @x:     plb
         rtl
 
+; ---- bank $FC: free ------------------------------------------------------------
+
+        .org $FC0000
+        .ascii "PALIMPSEST homebrew IIgs ROM -- no Apple code inside"
+        .byte 0
+
 ; ---- bank $FD: the compiler ----------------------------------------------------
 
 CP_BANK    = $FD

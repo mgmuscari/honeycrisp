@@ -265,8 +265,14 @@ since T1 (mailbox #22, #31).
   don't.
 - **Shadowing:** on a ROM 03 board, `$C035` bit 5 clear shadows text page 2
   (`$0800-$0BFF`, Threadsnake's direct page and stack) into 1 MHz memory.
-  Palimpsest writes `$28` (mailbox #33). The emulated ROM 01 board has no
-  such bit.
+  Palimpsest writes `$28` (mailbox #33). With a 256 KB ROM the emulator
+  models that board's text page 2 shadowing (mailbox #35); with 128 KB,
+  ROM 01's board, which has none.
+- **Two builds (mailbox #35):** `rom::image()` is the 256 KB ROM above.
+  `rom::image_128k()` is Palimpsest alone in `$FE-$FF` for ROM 01 boards:
+  `palimpsest_128k.s` answers boot and the monitor's `Y` with "THREADSNAKE
+  NEEDS A 256K ROM". The desktop launcher and the web build use the 256 KB
+  image.
 
 ### Process
 

@@ -87,6 +87,17 @@ pub fn image() -> Result<Vec<u8>, String> {
         })
 }
 
+/// The 128 KB build, banks $FE-$FF, for ROM 01 boards: Palimpsest without
+/// Threadsnake (boot and Y say it needs a 256K ROM). Mailbox #35.
+pub const SOURCE_128K: &str = concat!(include_str!("../rom/palimpsest.s"), include_str!("../rom/palimpsest_128k.s"));
+
+/// Assemble the 128 KB build.
+pub fn image_128k() -> Result<Vec<u8>, String> {
+    assemble(SOURCE_128K, 0xFE_0000, 0x2_0000, 0xFF)
+        .map(|img| img.bytes)
+        .map_err(|errs| errs.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("\n"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -262,6 +273,39 @@ mod tests {
         let mut m = boot();
         run(&mut m, 120);
         assert_eq!(m.sys.read(0xC035), 0x28);
+        // The effect, on the ROM 03 board a 256 KB ROM gets (mailbox #35):
+        // a direct-page write stays in fast RAM...
+        let before = m.sys.mem.slow[0x0800];
+        m.sys.write(0x00_0800, before ^ 0x5A);
+        assert_eq!(m.sys.mem.slow[0x0800], before, "text page 2 shadowed with $C035 = $28");
+        // ...and with bit 5 clear it would reach the Mega II's $E0:0800.
+        m.sys.write(0x00_C035, 0x08);
+        m.sys.write(0x00_0800, 0xA5);
+        assert_eq!(m.sys.mem.slow[0x0800], 0xA5, "the ROM 03 board shadows text page 2");
+    }
+
+    /// The 128 KB build: Palimpsest without Threadsnake, for ROM 01 boards
+    /// (mailbox #35). Its vectors are in place; boot and Y say why there
+    /// is no >>>, and leave the monitor running.
+    #[test]
+    fn the_128k_build_runs_the_monitor_without_threadsnake() {
+        let rom = image_128k().unwrap();
+        assert_eq!(rom.len(), 0x2_0000);
+        let reset = u16::from_le_bytes([rom[0x1_FFFC], rom[0x1_FFFD]]);
+        assert_eq!(reset, 0xD000);
+        assert_eq!(rom[0x1_C601], 0x20, "Disk II signature byte");
+        assert_eq!(rom[0x1_FDED], 0x4C, "COUT entry is a JMP");
+        let mut m = Machine::new(rom, 18);
+        run(&mut m, 120);
+        let s = screen(&m);
+        assert!(shows(&m, "PALIMPSEST"), "{s:#?}");
+        assert_eq!(s.iter().filter(|l| l.starts_with("THREADSNAKE NEEDS A 256K ROM")).count(), 1, "{s:#?}");
+        assert!(s.iter().rev().find(|l| !l.trim().is_empty()).unwrap().starts_with('*'), "{s:#?}");
+        type_line(&mut m, "Y");
+        let s = screen(&m);
+        assert_eq!(s.iter().filter(|l| l.starts_with("THREADSNAKE NEEDS A 256K ROM")).count(), 2, "{s:#?}");
+        type_line(&mut m, "300:EA");
+        assert_eq!(m.sys.mem.fast[0x300], 0xEA, "the monitor still works");
     }
 
     #[test]
@@ -608,6 +652,20 @@ mod tests {
 
     #[test]
     fn boots_a_disk_through_the_iwm() {
+        disk_boots(boot_monitor());
+    }
+
+    /// The 128 KB build (no Threadsnake) boots a disk from its monitor too.
+    #[test]
+    fn the_128k_build_boots_a_disk() {
+        let mut m = Machine::new(image_128k().unwrap(), 18);
+        run(&mut m, 120);
+        disk_boots(m);
+    }
+
+    /// Insert a two-sector boot disk at the monitor, P: the boot sector
+    /// prints through COUT and shows a byte from its second sector.
+    fn disk_boots(mut m: Machine) {
         // Boot sector: $0800 = 2 sectors; print a message with COUT, then
         // show a byte loaded from the second sector, then hang.
         let boot_src = r#"
@@ -637,7 +695,6 @@ mod tests {
         img[..256].copy_from_slice(&bytes);
         // Sector 1 read by the boot ROM is *physical* sector 1 = DOS logical 7.
         img[7 * 256] = 0x99;
-        let mut m = boot_monitor();
         m.insert_disk(0, &img, "test.dsk").unwrap();
         type_line(&mut m, "P");
         run(&mut m, 240);
