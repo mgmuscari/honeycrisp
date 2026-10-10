@@ -13,7 +13,8 @@
 ; for marked objects and marks their contents again. A collection that
 ; starts always finishes.
 ;
-; Roots: the globals, the prelude's functions (pl_tab), gc_root (a code object about to get its first
+; Roots: the globals, the prelude's functions (pl_tab), the sorts in
+; progress (ds_list), gc_root (a code object about to get its first
 ; frame), gc_tmp (objects a builtin is building), the frames from vm_fp (each up to its stack top: vm_sp for the
 ; running one, FR_SP for the others) and, while compiling, the constants
 ; in cp_consts and a str token in tk_val. Code that holds an object across
@@ -329,7 +330,12 @@ gc_roots:
         jsr gc_mark
         plx
         bra @pl
-@root1: lda gc_root
+@root1: lda f:ds_list           ; the sorts in progress (iters.s)
+        sta t0
+        lda f:ds_list+2
+        sta t0+2
+        jsr gc_mark
+        lda gc_root
         sta t0
         lda gc_root+2
         sta t0+2

@@ -1387,13 +1387,14 @@ srt_tail:
         jmp bi_tail
 
 ; <keysort>(lst, items, keys, rev): prelude.s's sort by keys, one per
-; item, already computed in order: items (a snapshot of lst, or lst
-; itself for sorted()) sorted stably by ts_lt on the keys (reversed first
-; and after for a true rev, as CPython does), then written into lst. If
-; a key call changed lst's length, lst still ends as the sorted items,
-; then ValueError "list modified during sort", as CPython's. The sort
-; runs over item indices (srt_kp: the keys); its loops only read until
-; lst is written at the end (restartable).
+; item, already computed in order. items is lst itself (sorted(): a list
+; no one else sees) or what <detach> took out of lst (list.sort()). The
+; items are sorted in place by ts_lt on the keys, stably (reversed first
+; and after for a true rev, as CPython does); taken-out items then go
+; back into lst, replacing whatever a key call put there, and if lst was
+; touched meanwhile, ValueError "list modified during sort" after (as
+; listobject.c). The sort runs over item indices (srt_kp: the keys); it
+; only reads until the items are written (restartable).
 bi_keysort:
         lda #2                  ; srt_kp = the keys' cells
         jsr mt_arg
@@ -1406,7 +1407,7 @@ bi_keysort:
         sta f:srt_kp+2
         lda f:srt_n
         bne @go
-        jmp ks_end
+        jmp ks_back
 @go:    asl a                   ; two buffers, held
         asl a
         adc #4
@@ -1453,7 +1454,7 @@ bi_keysort:
         plp
         beq @back
         jsr ms_rev_a
-@back:  lda #1                  ; srt_b = the items
+@back:  lda #1                  ; srt_b = the items as they were
         jsr mt_arg
         jsr ts_type
         jsr sq_cells
@@ -1468,19 +1469,9 @@ bi_keysort:
         asl a
         sta t3
         jsr ms_copy
-        lda #0                  ; lst as long as it was? else start it empty
-        jsr mt_arg
-        ldy #4
-        lda [t0],y
-        cmp f:srt_n
-        beq @same
-        lda #$0000
-        sta [t0],y
-        inc a                   ; (Z clear: changed)
-@same:  php                     ; (Z: unchanged)
-        lda #$0000
+        lda #$0000              ; items' cell t2 = item srt_a[t2]
         sta t2
-@p:     lda t2                  ; position t2 = item srt_a[t2]
+@p:     lda t2
         cmp f:srt_n
         beq @done
         jsr ms_a_item           ; (index cell: 2i + 1)
@@ -1499,12 +1490,9 @@ bi_keysort:
         iny
         lda [p1],y
         sta t1+2
-        lda #0
+        lda #1
         jsr mt_arg
-        plp
-        php
-        bne @app
-        jsr ts_type             ; in place
+        jsr ts_type
         jsr sq_cells
         lda t2
         asl a
@@ -1516,25 +1504,190 @@ bi_keysort:
         iny
         lda t1+2
         sta [p2],y
-        bra @next
-@app:   jsr t0_p1               ; changed: appended, in order
-        lda t2
-        pha
-        jsr ls_append
-        pla
-        sta t2
-@next:  inc t2
+        inc t2
         bra @p
-@done:  plp
-        beq @ok
-        ldx #e_sortmod & $FFFF  ; (a key call changed the list)
-        jmp ts_raise
-@ok:    jsr gc_drop
+@done:  jsr gc_drop
         jsr gc_drop
-ks_end: lda #$0000
+; (taken out: back into lst)
+ks_back:
+        lda #$0000
         sta f:srt_kp
         sta f:srt_kp+2
-        jmp ret_none
+        lda #0                  ; items is lst itself: done
+        jsr mt_arg
+        lda t0
+        sta t1
+        lda t0+2
+        sta t1+2
+        lda #1
+        jsr mt_arg
+        jsr is_same
+        bcs @x
+        jsr ds_pop              ; (this sort's entry goes first)
+        lda #0
+        jsr mt_arg
+        ldy #4                  ; touched? (items, or storage, since)
+        lda [t0],y
+        ldy #8
+        ora [t0],y
+        ldy #10
+        ora [t0],y
+        pha
+        lda #1
+        jsr mt_arg
+        lda t0
+        sta t1
+        lda t0+2
+        sta t1+2
+        lda #0
+        jsr mt_arg
+        jsr ds_put_back         ; lst = items, wholesale
+        pla
+        beq @x
+        ldx #e_sortmod & $FFFF
+        jmp ts_raise
+@x:     jmp ret_none
+
+; <detach>(lst): list.sort(key=)'s first step, as listobject.c's: lst's
+; items move to a new hidden list (returned), lst is left empty (no
+; storage), and the pair goes on the stack of sorts in progress
+; (ds_list, a root), so that an error puts them back (ds_restore).
+bi_detach:
+        lda f:ds_list+2         ; the stack, made once
+        bne @have
+        lda #0
+        jsr ls_new
+        lda p0
+        sta f:ds_list
+        lda p0+2
+        sta f:ds_list+2
+@have:  lda #0                  ; the hidden list, held
+        jsr ls_new
+        jsr gc_hold
+        lda f:ds_list           ; push lst, then it
+        sta p1
+        lda f:ds_list+2
+        sta p1+2
+        lda #0
+        jsr mt_arg
+        lda t0
+        sta t1
+        lda t0+2
+        sta t1+2
+        jsr ls_append
+        lda f:ds_list
+        sta p1
+        lda f:ds_list+2
+        sta p1+2
+        jsr st_newest
+        lda r0
+        sta t1
+        lda r0+2
+        sta t1+2
+        jsr ls_append
+        lda #0                  ; the items move: lst -> hidden
+        jsr mt_arg
+        jsr st_newest
+        lda r0
+        sta t1
+        lda r0+2
+        sta t1+2
+        ldy #4
+@mv:    lda [t0],y
+        sta [t1],y
+        lda #$0000
+        sta [t0],y
+        iny
+        iny
+        cpy #12
+        bne @mv
+        jmp gc_drop             ; (r0: the hidden list)
+
+; The newest sort in progress is done: off the stack.
+; Entry A16 I16; exit A16 I16. A, Y, p2 clobbered.
+ds_pop: lda f:ds_list
+        sta p2
+        lda f:ds_list+2
+        sta p2+2
+        ldy #4
+        lda [p2],y
+        sec
+        sbc #2
+        sta [p2],y
+        rts
+
+; The list t0 gets the items of the hidden list t1, wholesale (its own,
+; if any, are dropped); t1 is left empty.
+; Entry A16 I16; exit A16 I16. A, Y clobbered.
+ds_put_back:
+        ldy #4
+@mv:    lda [t1],y
+        sta [t0],y
+        lda #$0000
+        sta [t1],y
+        iny
+        iny
+        cpy #12
+        bne @mv
+        rts
+
+; An error abandons the program: every sort in progress puts its items
+; back, innermost first, and the stack empties (mailbox #39, #40). Only
+; on the way to an error message (ts_err_begin), never in ts_abandon:
+; that also serves ts_frame_needed, which in T4 restarts work inside a
+; key call, and restoring there would put the outer list back mid-sort.
+; Allocates nothing.
+; Entry A16 I16; exit A16 I16. A, X, Y, t0, t1, p2 clobbered.
+ds_restore:
+        lda f:ds_list+2
+        beq @x
+        sta p2+2
+        lda f:ds_list
+        sta p2
+        ldy #4                  ; X: the pairs' cells, from the last
+        lda [p2],y
+        beq @x
+        asl a
+        asl a
+        tax
+        lda #$0000
+        sta [p2],y
+@l:     txa
+        beq @x
+        lda f:ds_list           ; p2 = its first cell
+        sta t0
+        lda f:ds_list+2
+        sta t0+2
+        phx
+        jsr ts_type
+        jsr sq_cells
+        plx
+        txy                     ; t1 = the hidden list (the pair's second)
+        dey
+        dey
+        lda [p2],y
+        sta t1+2
+        dey
+        dey
+        lda [p2],y
+        sta t1
+        dey                     ; t0 = the list
+        dey
+        lda [p2],y
+        sta t0+2
+        dey
+        dey
+        lda [p2],y
+        sta t0
+        phx
+        jsr ds_put_back
+        plx
+        txa
+        sec
+        sbc #8
+        tax
+        bra @l
+@x:     rts
 
 ; <mmempty>(max?): ValueError "min() iterable argument is empty" (max()).
 bi_mmempty:

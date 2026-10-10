@@ -306,6 +306,11 @@ ts_err_begin:
         lda ts_flags
         and #$FFFF-TSF_CAPTURE
         sta ts_flags
+        phx                     ; (sorts in progress: their items go
+        phy                     ; back; X, Y kept for the callers)
+        jsr ds_restore
+        ply
+        plx
         rts
 
 ; End an error message: newline, back to the prompt.

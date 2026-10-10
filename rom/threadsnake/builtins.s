@@ -18,7 +18,7 @@ bi_table:
         .word bi_isinstance & $FFFF, bi_repr & $FFFF, bi_ord & $FFFF
         .word bi_chr & $FFFF, bi_id & $FFFF, bi_toint & $FFFF, bi_tobool & $FFFF
         .word bi_keysort & $FFFF, bi_mmempty & $FFFF, bi_prelude & $FFFF
-        .word bi_tuple & $FFFF  ; (<snapshot>: a tuple of a list)
+        .word bi_detach & $FFFF
         .assert * - bi_table = BI_N * 2, "a builtin without a routine"
 ; Per builtin: 1 when it takes keyword arguments (methods.s kw_get).
 bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0

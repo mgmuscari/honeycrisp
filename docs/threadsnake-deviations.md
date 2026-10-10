@@ -61,17 +61,6 @@ CPython calls it. Tier 2 (T2) brings defaults and keyword arguments.
 
 Pinned by `tests/threadsnake/kwargs_function.py`.
 
-## list.sort(key=...) shows the list during its key calls
-
-CPython empties the list while `list.sort(key=f)` calls `f`, so `f` sees
-`len(xs) == 0`; Threadsnake's prelude keys a snapshot and leaves the
-list as it was until the sorted items are written back. A key that
-changes the list still ends in `ValueError: list modified during sort`
-(an emptied list, which CPython would not see as changed, counts too).
-T3's try/finally lets the prelude detach the items as CPython does.
-
-Pinned by `tests/threadsnake/sort_key_sees_list.py`.
-
 ## Error messages: the same line, minus CPython's extras
 
 The last line of an error is CPython's, word for word, for every runtime

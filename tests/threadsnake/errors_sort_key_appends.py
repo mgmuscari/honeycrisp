@@ -1,5 +1,5 @@
-xs = [3, 1, 2]
+b = [3, 1, 2]
 def k(x):
-    xs.append(x)
+    b.append(x)
     return x
-xs.sort(key=k)
+b.sort(key=k)

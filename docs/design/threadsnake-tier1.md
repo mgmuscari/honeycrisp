@@ -100,9 +100,13 @@ measurement.
   handler, or print and return to `>>>`".
 - Until T4 the exception classes are built-in objects; T4 makes them real
   classes that user code can subclass.
-- **The prelude's list.sort (from T1 U9):** with try/finally, `<sort>`
-  becomes CPython's exactly: detach the items, compute the keys, restore
-  in `finally`. The "shows the list during its key calls" deviation goes.
+- **Sorts in progress (from T1 U9):** `list.sort(key=)` detaches its items
+  (`<detach>`), and every error message (`ts_err_begin`) puts back every
+  detached list: a native `finally`. Once exceptions are catchable that
+  is wrong, since a raise caught inside a key must not restore the outer
+  sort. Either each `ds_list` entry records the frame (`vm_depth`) that
+  detached it and the unwinder restores only the entries it unwinds, or
+  T3 rewrites `<sort>` with try/finally and deletes the mechanism.
 
 ### T4. Classes
 

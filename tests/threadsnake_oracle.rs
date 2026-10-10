@@ -190,3 +190,43 @@ fn gc_stress_gives_the_heap_back() {
     assert!(during >= 3, "only {during} collections");
     assert!(after.abs_diff(before) * 20 <= before, "before {before}, after {after}");
 }
+
+/// list.sort(key=) takes the items out of the list (mailbox #39, #40); an
+/// error on the way puts them back, innermost sort first, and nothing is
+/// left held: an aborted sort leaves its list as it was, and the heap too.
+#[test]
+fn aborted_key_sorts_put_their_lists_back() {
+    let img = honeycrisp::asm::assemble(honeycrisp::rom::SOURCE, honeycrisp::rom::ROM_BASE, honeycrisp::rom::ROM_SIZE, 0xFF).unwrap();
+    let free = img.symbols["gc_free"];
+    let mut r = Repl::boot().unwrap();
+    // A key that appends, then raises: the original items, nothing appended.
+    r.load_program("f = [3, 1, 2]\ndef k(x):\n    f.append(x)\n    return 1 // (x - 1)\nf.sort(key=k)\n").unwrap();
+    let out = r.exec("run()", 600).unwrap();
+    assert!(out.text.ends_with("ZeroDivisionError: integer division or modulo by zero\n"), "{}", out.text);
+    assert_eq!(r.exec("print(f)", 100).unwrap().text, "[3, 1, 2]\n");
+    // A sort inside a key that raises: both lists back.
+    r.load_program("p = [3, 1, 2]\nq = [6, 5, 4]\ndef bad(x):\n    return 1 // 0\ndef outer(x):\n    q.sort(key=bad)\n    return x\np.sort(key=outer)\n").unwrap();
+    r.exec("run()", 600).unwrap();
+    assert_eq!(r.exec("print(p, q)", 100).unwrap().text, "[3, 1, 2] [6, 5, 4]\n");
+    // Ctrl-C during the key calls.
+    r.load_program("s = [3, 1, 2]\ndef slow(x):\n    i = 0\n    while i < 100000:\n        i += 1\n    return x\ns.sort(key=slow)\n").unwrap();
+    for c in b"run()\r" {
+        r.press(*c);
+    }
+    r.frames(30);
+    r.press(3);
+    r.frames(5);
+    assert_eq!(r.exec("print(s, len(s))", 400).unwrap().text, "KeyboardInterrupt\n>>> [3, 1, 2] 3\n");
+    // Twenty aborted sorts leave the heap as it was (within 5%).
+    r.load_program("").unwrap();
+    r.exec("run()", 600).unwrap();
+    let before = peek32(&mut r, free);
+    for _ in 0..20 {
+        r.load_program("g = list(range(300))\ndef k(x):\n    g.append(x)\n    if x == 299:\n        return 1 // 0\n    return x\ng.sort(key=k)\n").unwrap();
+        r.exec("run()", 2000).unwrap();
+    }
+    r.load_program("").unwrap();
+    r.exec("run()", 600).unwrap();
+    let after = peek32(&mut r, free);
+    assert!(after as f64 >= before as f64 * 0.95, "free heap before {before}, after {after}");
+}
