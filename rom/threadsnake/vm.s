@@ -695,9 +695,12 @@ vm_notcall:
         jmp ts_raise
 
 ; A builtin or method has returned r0: drop the callee and arguments,
-; push r0.
+; push r0; or, when it asked for a tail call (bi_tail), call that.
 vm_done:
-        lda #$0000              ; (a restartable builtin's record is done)
+        lda f:tc_fn+2           ; (a function: never in bank 0)
+        beq @ret
+        jmp vm_tail
+@ret:   lda #$0000              ; (a restartable builtin's record is done)
         sta f:rs_op
         sta f:bi_kwc
         lda bi_args
@@ -706,6 +709,65 @@ vm_done:
         sta vm_sp
         jsr vm_push_r0
         jmp vm_next
+
+; A builtin's tail call (mailbox #23): the function tc_fn, called with the
+; one argument r0, in the builtin's place. Its frame replaces the call:
+; the callee's slot holds the function, the first argument's r0, the
+; rest are dropped; the result arrives as the builtin's would have.
+; Never returns.
+vm_tail:
+        lda #$0000
+        sta f:rs_op
+        sta f:bi_kwc
+        lda bi_args             ; the callee's slot: the function
+        sec
+        sbc #4
+        sta p2
+        lda bi_args+2
+        sta p2+2
+        lda f:tc_fn
+        sta t0
+        sta [p2]
+        lda f:tc_fn+2
+        sta t0+2
+        ldy #2
+        sta [p2],y
+        lda #$0000
+        sta f:tc_fn
+        sta f:tc_fn+2
+        lda r0                  ; its argument
+        sta [bi_args]
+        lda r0+2
+        sta [bi_args],y
+        lda #1
+        sta bi_argc
+        lda bi_args
+        clc
+        adc #4
+        sta vm_sp
+        ldy #4                  ; p1 = its code
+        lda [t0],y
+        sta p1
+        iny
+        iny
+        lda [t0],y
+        sta p1+2
+        jmp vm_push
+
+; Ask for a tail call of prelude function A (prelude.s, PL_*) with the
+; argument r0, then return as a builtin does (vm_done makes the call).
+; The builtin holds nothing (gc_tmp) by now: r0 is rooted once vm_tail
+; puts it on the stack, and nothing allocates before.
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+bi_tail:
+        asl a
+        asl a
+        tax
+        lda f:pl_tab,x
+        sta f:tc_fn
+        lda f:pl_tab+2,x
+        sta f:tc_fn+2
+        rts
 
 op_return:
         jsr vm_pop_t0

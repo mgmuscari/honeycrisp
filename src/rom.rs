@@ -37,6 +37,7 @@ rom_files!(
     "threadsnake/lexer.s",
     "threadsnake/compiler.s",
     "threadsnake/comprehensions.s",
+    "threadsnake/prelude.s",
 );
 
 /// `SOURCE` line number (1-based) -> "file:line".

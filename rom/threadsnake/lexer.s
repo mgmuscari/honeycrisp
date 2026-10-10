@@ -119,7 +119,20 @@ lx_next:
         jsr lx_isident
         bcc @notid
         jmp lx_name
-@notid: cmp #'"'
+@notid: cmp #'<'                ; prelude.s's hidden names: <name>
+        bne @notpl
+        tax
+        lda ts_flags
+        and #TSF_PRELUDE
+        beq @nopl
+        ldy #1                  ; (< then a letter: not the operator)
+        lda [lx_pos],y
+        and #$00FF
+        jsr lx_isident
+        bcc @nopl
+        jmp lx_name
+@nopl:  txa
+@notpl: cmp #'"'
         beq @str
         cmp #$27                ; '
         bne @op
@@ -452,7 +465,8 @@ lx_toobig:
 lx_ovf: ldx #e_overflow & $FFFF
         jml ts_raise_l
 
-; A name or keyword.
+; A name or keyword (or, compiling the prelude, a <name> with its
+; brackets: a name no program can spell).
 ; Entry A16 I16; exit A16 I16. A, X, Y, p1, p2 clobbered.
 lx_name:
         ldy #$0000
@@ -463,7 +477,14 @@ lx_name:
         bcs @l
         jsr lx_isdigit
         bcs @l
-        lda lx_pos
+        cmp #'>'                ; <name>'s closing bracket
+        bne @named
+        lda [lx_pos]
+        and #$00FF
+        cmp #'<'
+        bne @named
+        iny
+@named: lda lx_pos
         sta p1
         lda lx_pos+2
         sta p1+2

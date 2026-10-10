@@ -1643,13 +1643,21 @@ lm_sort:
         jmp ts_raise
 @nopos: jsr srt_kw
         pha
+        lda f:bi_keyf
+        bne @keyed
         jsr lm_self
         pla
         jsr srt_list
         jmp ret_none
+@keyed: lda #0                  ; key=: prelude.s's <sort>
+        jsr mt_arg
+        pla
+        ldx #PL_SORT
+        jmp srt_tail
 
 ; The keywords of list.sort() and sorted(), in sort()'s name: A = 1 for
-; a true reverse=, else 0.
+; a true reverse=, else 0; bi_keyf = 1 and srt_key = the key for a key=
+; that is not None.
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 srt_kw: lda f:bi_kwc
         cmp #3
@@ -1661,17 +1669,8 @@ srt_kw: lda f:bi_kwc
         sta err_name
         ldx #kw_sort & $FFFF
         jsr kw_only
-        lda #MT_FIRST+J_KEY     ; key= (not None) comes in U9
-        jsr kw_get
-        bcc @nokey
-        lda t0
-        cmp #C_NONE
-        bne @key
-        lda t0+2
-        beq @nokey
-@key:   ldx #e_sortkey & $FFFF
-        jmp ts_raise
-@nokey: lda #MT_FIRST+J_REVERSE
+        jsr bi_key
+        lda #MT_FIRST+J_REVERSE
         jsr kw_get
         bcc @fwd
         jsr ts_truth
@@ -1872,11 +1871,13 @@ ms_merge:
         bcs @left               ; right run done: the rest of the left
         jsr vm_poll
         lda f:SRT_J             ; t0 = right, t1 = left: right < left?
-        jsr ms_a_item
+        jsr ms_a_item           ; (by their keys, for <keysort>)
+        jsr ms_key
         sta t0
         stx t0+2
         lda f:SRT_I
         jsr ms_a_item
+        jsr ms_key
         sta t1
         stx t1+2
         jsr ts_lt
@@ -1917,6 +1918,30 @@ ms_a_item:
         sta p2
         lda f:srt_a+2
         sta p2+2
+        iny
+        iny
+        lda [p2],y
+        tax
+        dey
+        dey
+        lda [p2],y
+        rts
+
+; For <keysort> (srt_kp set), A, X = the key of item index A, X (an int
+; cell); else unchanged.
+; Entry A16 I16; exit A16 I16. Y, p2 clobbered.
+ms_key: pha
+        lda f:srt_kp+2
+        bne @key
+        pla
+        rts
+@key:   sta p2+2
+        lda f:srt_kp
+        sta p2
+        pla                     ; 2i + 1 -> 4i
+        and #$FFFE
+        asl a
+        tay
         iny
         iny
         lda [p2],y
@@ -2009,6 +2034,5 @@ e_rgindex: .byte "ValueError: ",7," is not in range",0
 e_idxint: .byte "TypeError: slice indices must be integers or have an __index__ method",0
 e_sortpos: .byte "TypeError: sort() takes no positional arguments",0
 e_sortkw: .byte "TypeError: sort() takes at most 2 keyword arguments (",5," given)",0
-e_sortkey: .byte "TypeError: sort(key=...) comes in Threadsnake T1 U9",0
 e_prsep: .byte "TypeError: sep must be None or a string, not ",2,0
 e_prend: .byte "TypeError: end must be None or a string, not ",2,0

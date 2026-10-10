@@ -120,7 +120,14 @@ ss_st      = cp_attrat + 2          ; strings.s: a search's start,
 ss_en      = ss_st + 2              ; its end,
 ss_n       = ss_en + 2              ; and a count
 ss_pc      = ss_n + 2               ; ss_poll's countdown
-TS_STATE_END = ss_pc + 2
+tc_fn      = ss_pc + 2              ; vm.s: a builtin's tail call: the function
+                                    ; vm_done calls instead of pushing r0 (0: none)
+PL_N       = 3                      ; the prelude's functions (prelude.s),
+pl_tab     = tc_fn + 4              ; registered at boot (roots: gc.s)
+srt_kp     = pl_tab + PL_N*4        ; <keysort>: the keys' first cell (0: none)
+srt_key    = srt_kp + 4             ; srt_kw, mm_go: the key= given,
+bi_keyf    = srt_key + 4            ; and 1 when there is one (not None)
+TS_STATE_END = bi_keyf + 2
         .assert mt_grid + MR_ROWS*MT_NAMES <= cp_kwtop, "the method grid runs into cp_kwn"
         .assert TS_STATE_END <= nm_text, "Tier 1's state runs into the name text"
         .assert nm_next + NM_MAX*2 <= lx_tok0, "the name chains run into Tier 1's state"
@@ -142,6 +149,7 @@ TSF_SERIAL = $01            ; copy output to SCC channel B
 TSF_CAPTURE = $02           ; output goes to cap_buf instead (str(), repr())
 TSF_COMPILING = $04         ; the compiler's constants are roots (gc.s)
 TSF_TORTURE = $08           ; collect at every allocation, poison what is freed
+TSF_PRELUDE = $10           ; compiling prelude.s: <name> is a name
 ; the VM's registers (24-bit pointers in 4 bytes, top byte 0)
 vm_ip      = $04            ; next bytecode
 vm_sp      = $08            ; next free cell of the value stack
@@ -358,7 +366,7 @@ KW_IN      = 17
 KW_IS      = 18
 KW_DEL     = 30
 KW_N       = 35             ; every Python keyword is reserved
-BI_N       = 32             ; builtins, named after the keywords
+BI_N       = 35             ; builtins, named after the keywords
 ; builtins that are also types (isinstance, <class '...'>)
 BI_STR     = 2
 BI_RANGE   = 7

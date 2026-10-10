@@ -37,6 +37,7 @@ ts_init:
         jmp bi_monitor
 @ram:   jsr hp_init
         jsr nm_init
+        jsr ts_prelude_run
         lda #TS_MAGIC
         sta ts_magic
 ; The read-eval-print loop. A16 I16; never returns.
@@ -121,6 +122,28 @@ ts_repl:
         sta vm_limit
         jsr vm_run
         brl ts_repl
+
+; Compile and run prelude.s (its <name>s lex as names), which hands its
+; functions to <prelude> (pl_tab); then the globals it bound go, so a
+; program starts with the builtins alone.
+; Entry A16 I16; exit A16 I16. Everything clobbered.
+ts_prelude_run:
+        lda ts_flags
+        ora #TSF_PRELUDE
+        sta ts_flags
+        lda #ts_prelude & $FFFF
+        sta p1
+        lda #^ts_prelude
+        sta p1+2
+        lda #CU_MODULE
+        jsl cp_compile_l
+        lda ts_flags
+        and #$FFFF-TSF_PRELUDE
+        sta ts_flags
+        lda #RECURSION_LIMIT
+        sta vm_limit
+        jsr vm_run
+        jmp nm_reset_globals
 
 ; Note the character A of a REPL line in rp_q: its low byte is the last
 ; character outside a string or comment that is not a space, its high
@@ -264,6 +287,10 @@ ts_abandon:
         sta f:bin_inpl
         sta f:rs_op
         sta f:bi_kwc
+        sta f:tc_fn             ; (no tail call, no keyed sort)
+        sta f:tc_fn+2
+        sta f:srt_kp
+        sta f:srt_kp+2
         stz cap_n
         lda #$FFFF              ; no builder (hash.s)
         sta f:ht_hbase

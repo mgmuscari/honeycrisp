@@ -181,7 +181,15 @@ bi_sorted:
         jsr bi_listof           ; the list, held
         jsr srt_kw              ; (CPython takes the items first)
         pha
-        lda #0
+        lda f:bi_keyf
+        beq @nat
+        lda #0                  ; key=: prelude.s's <sorted>, on the list
+        jsr hd_t0
+        pla
+        ldx #PL_SORTED
+        jsr srt_tail
+        jmp gc_drop
+@nat:   lda #0
         jsr hd_t0
         pla
         jsr srt_list
@@ -1014,17 +1022,8 @@ mm_go:  pha                     ; 3,s: the comparison
         jmp ts_raise
 @kwn:   ldx #kw_mm & $FFFF
         jsr kw_only
-        lda #MT_FIRST+J_KEY     ; key= (not None) comes in U9
-        jsr kw_get
-        bcc @nokey
-        lda t0
-        cmp #C_NONE
-        bne @key
-        lda t0+2
-        beq @nokey
-@key:   ldx #e_mmkey & $FFFF
-        jmp ts_raise
-@nokey: lda bi_argc             ; one iterable, or the arguments
+        jsr bi_key
+        lda bi_argc             ; one iterable, or the arguments
         cmp #2
         bcc @one
         lda #MT_FIRST+J_DEFAULT
@@ -1067,7 +1066,10 @@ mm_go:  pha                     ; 3,s: the comparison
         lda 3,s                 ; min or max: rerun as itself
         jsr mm_bi
         jsr bi_rs
-@it:    jsr it_hold
+@it:    lda f:bi_keyf
+        beq @nat
+        jmp mm_keyed
+@nat:   jsr it_hold
         lda #C_NONE             ; the best so far: none yet
         sta p0
         stz p0+2
@@ -1137,6 +1139,85 @@ mm_bi:  cmp #B_LT
         rts
 @min:   lda #BI_MIN
         rts
+
+; min/max with key=: prelude.s's <minmax>((iterable, key, max?,
+; default)), the default a 1-tuple or (). t0 = the iterable (rooted: an
+; argument, or a held tuple of them); 1,s the holds at mm_go's entry,
+; 3,s the comparison.
+mm_keyed:
+        lda t0+2
+        pha
+        lda t0
+        pha
+        lda #4                  ; the pack: None until filled
+        jsr tp_new
+        ldy #8
+@z:     lda #C_NONE
+        sta [p0],y
+        iny
+        iny
+        lda #$0000
+        sta [p0],y
+        iny
+        iny
+        cpy #24
+        bne @z
+        jsr gc_hold
+        pla                     ; the iterable
+        ldy #8
+        sta [p0],y
+        pla
+        ldy #10
+        sta [p0],y
+        lda f:srt_key           ; the key
+        ldy #12
+        sta [p0],y
+        lda f:srt_key+2
+        ldy #14
+        sta [p0],y
+        lda 3,s                 ; max?
+        jsr mm_bi
+        cmp #BI_MAX
+        lda #C_FALSE
+        bcc @b
+        lda #C_TRUE
+@b:     ldy #16
+        sta [p0],y
+        lda #MT_FIRST+J_DEFAULT ; the default: (d,) or ()
+        jsr kw_get
+        bcs @dv
+        lda #0
+        jsr tp_new
+        bra @d
+@dv:    lda t0+2
+        pha
+        lda t0
+        pha
+        lda #1
+        jsr tp_new
+        pla
+        ldy #8
+        sta [p0],y
+        pla
+        ldy #10
+        sta [p0],y
+@d:     lda #0                  ; into the pack
+        jsr hd_t0
+        lda p0
+        ldy #20
+        sta [t0],y
+        lda p0+2
+        ldy #22
+        sta [t0],y
+        lda t0
+        sta r0
+        lda t0+2
+        sta r0+2
+        pla                     ; the holds go (nothing allocates before
+        sta f:gc_tmpn           ; vm_tail roots r0)
+        pla
+        lda #PL_MINMAX
+        jmp bi_tail
 
 kw_mm:  .word MT_FIRST+J_KEY, MT_FIRST+J_DEFAULT, 0
 
@@ -1238,6 +1319,241 @@ aa_go:  pha                     ; 1,s: 0 any, 1 all
         lsr a
         jmp ret_bool
 
+; ---- key= (mailbox #23) -------------------------------------------------------
+
+PL_SORTED  = 0              ; prelude.s's functions, as <prelude>(...) lists them
+PL_SORT    = 1
+PL_MINMAX  = 2
+        .assert PL_MINMAX + 1 = PL_N, "pl_tab's size"
+
+; bi_keyf = 1 and srt_key = key= when it was given and is not None; else
+; bi_keyf = 0.
+; Entry A16 I16; exit A16 I16. A, X, Y, p2, m0 clobbered.
+bi_key: lda #$0000
+        sta f:bi_keyf
+        lda #MT_FIRST+J_KEY
+        jsr kw_get
+        bcc @x
+        lda t0+2
+        bne @key
+        lda t0
+        cmp #C_NONE
+        beq @x
+@key:   lda t0
+        sta f:srt_key
+        lda t0+2
+        sta f:srt_key+2
+        lda #$0001
+        sta f:bi_keyf
+@x:     rts
+
+; Tail-call prelude function X with (the list t0, srt_key, reverse): A =
+; 1 for reverse. t0 is rooted by the caller.
+; Entry A16 I16; exit A16 I16. A, X, Y, p0, r0 clobbered.
+srt_tail:
+        phx
+        pha
+        lda #3
+        jsr tp_new
+        ldy #8
+        lda t0
+        sta [p0],y
+        iny
+        iny
+        lda t0+2
+        sta [p0],y
+        iny
+        iny
+        lda f:srt_key
+        sta [p0],y
+        iny
+        iny
+        lda f:srt_key+2
+        sta [p0],y
+        iny
+        iny
+        pla
+        cmp #1
+        lda #C_FALSE
+        bcc @f
+        lda #C_TRUE
+@f:     sta [p0],y
+        iny
+        iny
+        lda #$0000
+        sta [p0],y
+        jsr p0_r0
+        pla
+        jmp bi_tail
+
+; <keysort>(lst, keys, rev): prelude.s's sort by keys, one per item,
+; already computed in order: lst sorted in place, stably, by ts_lt on
+; the keys (reversed first and after for a true rev, as CPython does).
+; The sort runs over item indices (srt_kp: the keys); its native loops
+; are restartable (they only read until the list is written at the end).
+bi_keysort:
+        lda #1                  ; srt_kp = the keys' cells
+        jsr mt_arg
+        jsr ts_type
+        jsr sq_cells
+        sta t2
+        lda p2
+        sta f:srt_kp
+        lda p2+2
+        sta f:srt_kp+2
+        lda #0
+        jsr mt_arg
+        ldy #4
+        lda [t0],y
+        cmp t2
+        beq @same
+        ldx #e_sortmod & $FFFF  ; (the key changed the list)
+        jmp ts_raise
+@same:  sta f:srt_n
+        cmp #2
+        bcs @go
+        jmp ks_end
+@go:    lda f:srt_n             ; two buffers, held
+        asl a
+        asl a
+        adc #4
+        pha
+        ldx #TY_CELLS
+        jsr ts_alloc
+        jsr gc_hold
+        lda p0
+        sta f:srt_b
+        lda p0+2
+        sta f:srt_b+2
+        pla
+        ldx #TY_CELLS
+        jsr ts_alloc
+        jsr gc_hold
+        lda p0
+        sta f:srt_a
+        lda p0+2
+        sta f:srt_a+2
+        lda f:srt_n             ; srt_a: the indices, as int cells
+        tax
+        ldy #4
+        lda #$0001
+@i:     sta [p0],y
+        pha
+        iny
+        iny
+        lda #$0000
+        sta [p0],y
+        iny
+        iny
+        pla
+        inc a
+        inc a
+        dex
+        bne @i
+        lda #2                  ; rev?
+        jsr mt_arg
+        jsr ts_truth
+        php
+        beq @fwd
+        jsr ms_rev_a
+@fwd:   jsr ms_sort
+        plp
+        beq @back
+        jsr ms_rev_a
+@back:  lda #0                  ; srt_b = the items as they were
+        jsr mt_arg
+        jsr ts_type
+        jsr sq_cells
+        lda f:srt_b
+        clc
+        adc #4
+        sta p1
+        lda f:srt_b+2
+        sta p1+2
+        lda f:srt_n
+        asl a
+        asl a
+        sta t3
+        jsr ms_copy
+        lda #$0000              ; the list's cell k = item index srt_a[k]
+        sta t2
+@p:     lda t2
+        cmp f:srt_n
+        beq @done
+        jsr ms_a_item           ; (index cell: 2i + 1)
+        and #$FFFE
+        asl a
+        clc
+        adc #4
+        tay
+        lda f:srt_b
+        sta p1
+        lda f:srt_b+2
+        sta p1+2
+        lda [p1],y
+        sta t3
+        iny
+        iny
+        lda [p1],y
+        sta t3+2
+        lda #0
+        jsr mt_arg
+        jsr ts_type
+        jsr sq_cells
+        lda t2
+        asl a
+        asl a
+        tay
+        lda t3
+        sta [p2],y
+        iny
+        iny
+        lda t3+2
+        sta [p2],y
+        inc t2
+        bra @p
+@done:  jsr gc_drop
+        jsr gc_drop
+ks_end: lda #$0000
+        sta f:srt_kp
+        sta f:srt_kp+2
+        jmp ret_none
+
+; <mmempty>(max?): ValueError "min() iterable argument is empty" (max()).
+bi_mmempty:
+        lda #0
+        jsr mt_arg
+        lda #KW_N+BI_MIN
+        ldx t0
+        cpx #C_TRUE
+        bne @n
+        lda #KW_N+BI_MAX
+@n:     sta err_name
+        ldx #e_mmempty & $FFFF
+        jmp ts_raise
+
+; <prelude>(sorted, sort, minmax): prelude.s's functions, kept (roots).
+bi_prelude:
+        ldx #$0000
+@l:     txa
+        lsr a
+        lsr a
+        cmp bi_argc
+        beq @x
+        txy
+        lda [bi_args],y
+        sta f:pl_tab,x
+        iny
+        iny
+        lda [bi_args],y
+        sta f:pl_tab+2,x
+        inx
+        inx
+        inx
+        inx
+        bra @l
+@x:     jmp ret_none
+
 ; ---- messages ----------------------------------------------------------------
 
 e_bione: .byte "TypeError: ",1,"() takes exactly one argument (",5," given)",0
@@ -1251,7 +1567,7 @@ e_zshorts: .byte "ValueError: zip() argument ",5," is shorter than arguments 1-"
 e_zlong: .byte "ValueError: zip() argument ",5," is longer than argument 1",0
 e_zlongs: .byte "ValueError: zip() argument ",5," is longer than arguments 1-",6,0
 e_mmkw: .byte "TypeError: ",1,"() takes at most 2 keyword arguments (",5," given)",0
-e_mmkey: .byte "TypeError: ",1,"(key=...) comes in Threadsnake T1 U9",0
+e_sortmod: .byte "ValueError: list modified during sort",0
 e_mmdefault: .byte "TypeError: Cannot specify a default for ",1,"() with multiple positional arguments",0
 e_mmempty: .byte "ValueError: ",1,"() iterable argument is empty",0
 e_sumargs: .byte "TypeError: sum() takes at least 1 positional argument (0 given)",0
