@@ -309,7 +309,7 @@ since T1 (mailbox #22, #31).
 | Bank | Holds | DBR while its code runs |
 |---|---|---|
 | `$FF` | Palimpsest: reset, the monitor, the disk boot, the Apple II entry points, the vectors; `bridge.s` at `$FF:F000` | 0, as Palimpsest's 8-bit code expects |
-| `$FE` | Threadsnake's runtime: `repl.s`, `objects.s`, `gc.s`, `vm.s`, `builtins.s`, `containers.s`, `slices.s`, `hash.s`, `methods.s`, `dicts.s`, `sets.s`, `strings.s`, `iters.s`, and the `$FE` half of `seam.s` | `$FE` |
+| `$FE` | Threadsnake's runtime: `repl.s`, `objects.s`, `gc.s`, `vm.s`, `calls.s`, `builtins.s`, `containers.s`, `slices.s`, `hash.s`, `methods.s`, `dicts.s`, `sets.s`, `strings.s`, `iters.s`, and the `$FE` half of `seam.s` | `$FE` |
 | `$FD` | Threadsnake's lexer and compiler: `lexer.s`, `compiler.s`, `comprehensions.s` (the compiling half; its append opcodes run in `vm.s`), and the `$FD` half of `seam.s` | `$FD` |
 | `$FC` | empty (a signature) | |
 

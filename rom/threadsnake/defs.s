@@ -69,8 +69,12 @@ li_n       = li_hi + 2      ; entries, in bytes
 li_ovf     = li_n + 2       ; nonzero: it overflowed (cp_find_if scans instead)
 li_dmax    = li_ovf + 2     ; the deepest depth with entries (cleared from it)
         .assert li_tab + LI_MAX*6 <= li_head, "the line index runs into its heads"
-; $03EE00-$03FFFF: free
         .assert li_dmax + 2 <= $03EE00, "the line index runs past its space"
+cp_pnames  = $03EE00        ; cp_params: parameter names being read, 2 bytes
+CP_PN_END  = $F200          ; each (kind << 14 | name; nested lambdas' after)
+ca_stk     = $03F200        ; cp_args: per call being compiled, where its
+CA_END     = $FD00          ; arguments start (CA_SIZE bytes, nested ones after)
+; $03FD00-$03FFFF: free
 ; bank $03, $2A00-$2FFF: Tier 1's interpreter state (the direct page is
 ; full), reached with long addressing
 lx_tok0    = $032A00        ; where the current token starts (lx_mark),
@@ -149,7 +153,22 @@ bo_args    = srt_pv + 4             ; dicts.s dict_or: the operands as arguments
 cp_kr0     = bo_args + 8            ; compiler.s cp_fold: a run of int LOAD_CONSTs
 cp_kr1     = cp_kr0 + 2             ; from cp_kr0 to cp_kr1 ($FFFF: none)
 fo_s       = cp_kr1 + 2             ; seam.s ts_fold_l: S while folding (0: not)
-TS_STATE_END = fo_s + 2
+bi_base    = fo_s + 2               ; vm.s: a call's callee slot on the VM stack
+                                    ; (its arguments: bi_args, there or in a tuple)
+nm_lambda  = bi_base + 4            ; the name index of "<lambda>"
+cp_pntop   = nm_lambda + 2          ; compiler.s cp_params: cp_pnames in use (bytes)
+ca_top     = cp_pntop + 2           ; compiler.s cp_args: ca_stk in use (bytes)
+vb_fr      = ca_top + 2             ; vm.s vm_bind: the frame (4),
+vb_n       = vb_fr + 4              ; its positional parameters,
+vb_tot     = vb_n + 2               ; with the keyword-only ones,
+vb_fl      = vb_tot + 2             ; the code's CF_* flags,
+vb_i       = vb_fl + 2              ; and a count; for its messages:
+vb_m       = vb_i + 2               ; how many,
+vb_s       = vb_m + 2               ; the first local,
+vb_e       = vb_s + 2               ; the end,
+vb_k       = vb_e + 2               ; and how many so far
+vb_cx      = vb_k + 2               ; calls.s op_call_ex: the callee (4)
+TS_STATE_END = vb_cx + 4
         .assert mt_grid + MR_ROWS*MT_NAMES <= cp_kwtop, "the method grid runs into cp_kwn"
         .assert TS_STATE_END <= nm_text, "Tier 1's state runs into the name text"
         .assert nm_next + NM_MAX*2 <= lx_tok0, "the name chains run into Tier 1's state"
@@ -219,13 +238,13 @@ cu_fix0    = $76            ; its name fixups (offset in bank 3)
 cu_fix     = $78            ; end of them
 cu_loc0    = $7A            ; its local names (offset in bank 3)
 cu_nloc    = $7C            ; local count
-cu_nargs   = $7E
+cu_nargs   = $7E            ; positional parameters | keyword-only ones << 8
 cu_depth   = $80            ; value stack depth here
 cu_max     = $82            ; deepest it gets
 cu_brk     = $84            ; chain of break jumps to patch ($FFFF: none)
 cu_cont    = $86            ; continue target ($FFFF: not in a loop)
 cu_kind    = $88            ; CU_* below
-cu_name    = $8A            ; function's name index
+cu_name    = $8A            ; function's name index | its CF_* << 12
 cu_glob0   = $8C            ; its `global` names (offset in bank 3)
 cu_nglob   = $8E            ; how many
 cu_size    = $90 - cu_first
@@ -297,7 +316,7 @@ INT_MAX    = $3FFFFFFF
 TY_FREE    = 0              ; +4 the next free block (when 8 bytes or more)
 TY_STR     = 1              ; +4 length (2), +6 characters
 TY_CODE    = 2              ; see compiler.s cp_finish
-TY_FUNC    = 3              ; +4 code object, +8 its attributes (a dict; 0: none)
+TY_FUNC    = 3              ; FN_* below
 TY_FRAME   = 4              ; see vm.s
 TY_RANGE   = 5              ; +4 start, +8 stop, +12 step (int cells)
 TY_ITER    = 6              ; +4 kind (IT_*), +8 a, +12 b, +16 c, +20 d (cells)
@@ -320,8 +339,22 @@ CO_STACK   = 7
 CO_NAME    = 8              ; name cell, 0 for module code
 CO_NCONSTS = 12
 CO_BC      = 14             ; offset of the bytecode
-CO_CONSTS  = 16
-TS_BC_VERSION = 1
+CO_KWONLY  = 16             ; keyword-only parameters (after the CO_NARGS)
+CO_FLAGS   = 17             ; CF_*
+CO_NQUAL   = 18             ; the enclosing functions' names after the
+                            ; local names (2 bytes each): its __qualname__
+CO_CONSTS  = 24             ; (19-23: for Tier 2's closures)
+TS_BC_VERSION = 2
+CF_VARARGS = $01            ; a *args parameter (local CO_NARGS + CO_KWONLY)
+CF_VARKW   = $02            ; a **kwargs parameter (the local after it)
+; function object fields
+FN_CODE    = 4
+FN_ATTRS   = 8              ; a dict of attributes (0: none)
+FN_DEFAULTS = 12            ; a tuple: the last positional parameters' (0: none)
+FN_KWDEFAULTS = 16          ; a tuple: per keyword-only parameter, its default
+                            ; or 0 (0: none at all)
+FN_CLOSURE = 20             ; (Tier 2's closures: 0)
+FN_SIZE    = 24
 ; frame fields
 FR_CODE    = 4
 FR_PREV    = 8
@@ -400,6 +433,7 @@ KW_GLOBAL  = 15
 KW_FOR     = 16
 KW_IN      = 17
 KW_IS      = 18
+KW_LAMBDA  = 19
 KW_DEL     = 30
 KW_N       = 35             ; every Python keyword is reserved
 BI_N       = 40             ; builtins, named after the keywords
@@ -505,7 +539,17 @@ OP_DELETE_ATTR = 45         ; u16 name: [x] -> [], del x.name
 OP_INVERT  = 46             ; [x] -> [~x]
 OP_LIST_TO_TUPLE = 47       ; [list] -> [tuple] (a big tuple display)
 OP_SET_CONSTS = 48          ; [tuple] -> [set] (a big constant set display)
-OP_COUNT   = 49
+OP_CALL_EX = 49             ; u8 CX_*: [f list (dict)] -> [f(*list, **dict)]
+OP_STAR_EXTEND = 50         ; u8 CX_METHOD: [f list x] -> [f list], list += x
+OP_DICT_MERGE = 51          ; u8 CX_*: [f list dict x] -> [f list dict], the
+                            ; mapping x into dict; CX_PAIR: [.. dict k v]
+OP_COUNT   = 52
+CX_DICT    = $01            ; CALL_EX: keyword arguments in a dict
+CX_METHOD  = $02            ; [m self list ...], as LOAD_METHOD leaves them
+CX_PAIR    = $04            ; DICT_MERGE: one keyword k=v (k a str)
+MF_DEFAULTS = $4000         ; MAKE_FUNCTION: [defaults (kwdefaults)] under it
+MF_KWDEFAULTS = $2000
+MF_INDEX   = $0FFF          ; (the code object's constant index)
 
 ; ---- hardware ----
 scc_bcmd   = $00C038        ; SCC channel B command (RR0 on read)

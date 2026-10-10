@@ -21,6 +21,8 @@ vm_run:
         stz vm_fp+2
         stz vm_depth
         stz bi_argc
+        lda #$0000
+        sta f:bi_kwc
         lda p0
         sta p1
         lda p0+2
@@ -70,44 +72,57 @@ vm_push:
         iny
         lda vm_fp+2
         sta [p0],y
-        ldx #$0000              ; locals: the arguments, then unbound
+        lda t3                  ; t2: the end of the locals
+        asl a
+        asl a
+        adc #FR_LOCALS
+        sta t2
+        ldy #FR_LOCALS          ; all unbound
+        lda #$0000
+@clr:   cpy t2
+        beq @bind
+        sta [p0],y
+        iny
+        iny
+        bra @clr
+@bind:  lda f:bi_kwc            ; only positional arguments, one for each
+        bne @slow               ; positional parameter, and no more kinds
+        ldy #CO_NARGS           ; of parameter: they go straight in
+        lda [p1],y
+        and #$00FF
+        cmp bi_argc
+        bne @slow
+        ldy #CO_KWONLY          ; (and CO_FLAGS' CF_VARARGS, CF_VARKW)
+        lda [p1],y
+        and #$03FF
+        bne @slow
+        ldx #$0000
         ldy #FR_LOCALS
 @arg:   cpx bi_argc
-        beq @unb
+        beq @save
         phy
         txa
         asl a
         asl a
         tay
         lda [bi_args],y
-        sta t2
+        sta t3
         iny
         iny
         lda [bi_args],y
-        sta t2+2
+        sta t3+2
         ply
-        lda t2
+        lda t3
         sta [p0],y
         iny
         iny
-        lda t2+2
+        lda t3+2
         sta [p0],y
         iny
         iny
         inx
         bra @arg
-@unb:   lda t3                  ; Y = the end of the locals
-        asl a
-        asl a
-        adc #FR_LOCALS
-        sta t2
-@clr:   cpy t2
-        beq @save
-        lda #$0000
-        sta [p0],y
-        iny
-        iny
-        bra @clr
+@slow:  jsr vm_bind             ; (calls.s)
 @save:  lda vm_fp+2             ; the caller (if any) resumes after the call
         beq @switch
         ldy #FR_IP
@@ -115,9 +130,8 @@ vm_push:
         sec
         sbc vm_co
         sta [vm_fp],y
-        lda bi_args             ; its stack: without the callee and arguments
+        lda f:bi_base           ; its stack: without the callee and arguments
         sec
-        sbc #4
         sbc vm_fp
         ldy #FR_SP
         sta [vm_fp],y
@@ -234,7 +248,8 @@ vm_ops: .word op_load_const & $FFFF, op_load_global & $FFFF
         .word op_call_method & $FFFF, op_call_method_kw & $FFFF
         .word op_store_attr & $FFFF, op_delete_attr & $FFFF
         .word op_invert & $FFFF, op_list_to_tuple & $FFFF
-        .word op_set_consts & $FFFF
+        .word op_set_consts & $FFFF, op_call_ex & $FFFF
+        .word op_star_extend & $FFFF, op_dict_merge & $FFFF
         .assert * - vm_ops = OP_COUNT * 2, "an opcode without a handler"
 
 ; Advance vm_ip by 1, 2 or 3 and dispatch.
@@ -627,17 +642,21 @@ vm_call:
         sta bi_args
         lda vm_sp+2
         sta bi_args+2
+        sta f:bi_base+2
+        sta p2+2
         lda bi_args             ; the callee, just below them
         sec
         sbc #4
+        sta f:bi_base
         sta p2
-        lda vm_sp+2
-        sta p2+2
         lda [p2]
         sta t0
         ldy #2
         lda [p2],y
         sta t0+2
+; ...the arguments set up (bi_args, bi_argc, bi_kwc, bi_kwt), the callee
+; t0 in its slot (bi_base), vm_ip at the call's opcode, with a u8 operand.
+vm_call_t0:
         inc vm_ip               ; the caller resumes after the call
         inc vm_ip
         lda t0+2
@@ -689,36 +708,14 @@ vm_call:
         jmp mt_call_bound       ; a bound method (methods.s)
 @nb:    cmp #TY_FUNC
         bne @notcall
-        lda f:bi_kwc            ; (keywords to Python code: Tier 2)
-        beq @nokw
-        ldy #4
-        lda [p2],y
+        ldy #FN_CODE            ; a Python function: its frame (vm_push
+        lda [p2],y              ; binds the arguments)
         sta p1
         iny
         iny
         lda [p2],y
         sta p1+2
-        ldy #CO_NAME
-        lda [p1],y
-        lsr a
-        lsr a
-        sta err_name
-        ldx #e_fnkw & $FFFF
-        jmp ts_raise
-@nokw:  ldy #4
-        lda [p2],y
-        sta p1
-        iny
-        iny
-        lda [p2],y
-        sta p1+2
-        ldy #CO_NARGS
-        lda [p1],y
-        and #$00FF
-        cmp bi_argc
-        beq @push
-        jmp vm_argcount
-@push:  jmp vm_push
+        jmp vm_push
 @notcall:
 ; Calling another type (C_TYPEX): NoneType() is None; the rest are
 ; "cannot create 'list_iterator' instances".
@@ -763,9 +760,7 @@ vm_done:
 @ret:   lda #$0000              ; (a restartable builtin's record is done)
         sta f:rs_op
         sta f:bi_kwc
-        lda bi_args
-        sec
-        sbc #4
+        lda f:bi_base
         sta vm_sp
         jsr vm_push_r0
         jmp vm_next
@@ -787,11 +782,9 @@ vm_tail:
         lda #$0000
         sta f:rs_op
         sta f:bi_kwc
-        lda bi_args             ; the callee's slot: the function
-        sec
-        sbc #4
+        lda f:bi_base           ; the callee's slot: the function
         sta p2
-        lda bi_args+2
+        lda f:bi_base+2
         sta p2+2
         lda f:tc_fn
         sta t0
@@ -803,7 +796,13 @@ vm_tail:
         lda #$0000
         sta f:tc_fn
         sta f:tc_fn+2
-        lda r0                  ; its argument
+        lda p2                  ; its argument, after it
+        clc
+        adc #4
+        sta bi_args
+        lda p2+2
+        sta bi_args+2
+        lda r0
         sta [bi_args]
         lda r0+2
         sta [bi_args],y
@@ -894,18 +893,24 @@ op_print_expr:                  ; the REPL's echo: repr, unless None
         jsr ts_putc
 @x:     jmp vm_next1
 
+; u16: the code object's constant (MF_INDEX), and MF_DEFAULTS /
+; MF_KWDEFAULTS when its defaults' tuples are on the stack (in that
+; order; they stay there, roots, until the function holds them).
 op_make_function:
-        lda #12                 ; a function: header, code object, its
-        ldx #TY_FUNC            ; attributes (none yet)
+        lda #FN_SIZE            ; a function: header, code object, its
+        ldx #TY_FUNC            ; attributes (none yet), its defaults
         jsr ts_alloc
         lda #$0000
-        ldy #8
-        sta [p0],y
+        ldy #FN_ATTRS
+@z:     sta [p0],y
         iny
         iny
-        sta [p0],y
+        cpy #FN_SIZE
+        bcc @z
         ldy #1
         lda [vm_ip],y
+        pha                     ; (MF_*)
+        and #MF_INDEX
         asl a
         asl a
         tay
@@ -914,17 +919,40 @@ op_make_function:
         iny
         iny
         lda [vm_k],y
-        ldy #6
+        ldy #FN_CODE+2
         sta [p0],y
         dey
         dey
         lda t0
         sta [p0],y
-        lda p0
+        pla
+        bit #MF_KWDEFAULTS
+        beq @nk
+        pha
+        ldy #FN_KWDEFAULTS
+        jsr mf_pop
+        pla
+@nk:    bit #MF_DEFAULTS
+        beq @nd
+        ldy #FN_DEFAULTS
+        jsr mf_pop
+@nd:    lda p0
         sta r0
         lda p0+2
         sta r0+2
         jmp vm_push_r0_3
+; The top of the stack into the function p0's field Y, popped.
+; Entry A16 I16; exit A16 I16. A, Y clobbered.
+mf_pop: phy
+        jsr vm_pop_t0
+        ply
+        lda t0
+        sta [p0],y
+        iny
+        iny
+        lda t0+2
+        sta [p0],y
+        rts
 
 ; [x] -> [iter(x)]
 op_get_iter:
@@ -1216,102 +1244,7 @@ vm_drop:
         sta vm_sp
         rts
 
-; TypeError for calling the code object p1 with bi_argc arguments when it
-; takes A, in CPython's words:
-;   f() takes 2 positional arguments but 3 were given
-;   f() missing 2 required positional arguments: 'b' and 'c'
-; Never returns.
-vm_argcount:
-        sta t3                  ; expected
-        jsr ts_err_begin
-        ldx #s_typeerror & $FFFF
-        jsr ts_puts
-        ldy #CO_NAME
-        lda [p1],y
-        lsr a
-        lsr a
-        jsr ts_putname
-        ldx #s_parens & $FFFF
-        jsr ts_puts
-        lda bi_argc
-        cmp t3
-        bcc @missing
-        ldx #s_takes & $FFFF    ; takes N positional argument(s) but M was/were given
-        jsr ts_puts
-        lda t3
-        jsr ts_putdec
-        ldx #s_posarg & $FFFF
-        jsr ts_puts
-        lda t3
-        jsr ts_plural
-        ldx #s_but & $FFFF
-        jsr ts_puts
-        lda bi_argc
-        jsr ts_putdec
-        ldx #s_were & $FFFF
-        lda bi_argc
-        cmp #1
-        bne @were
-        ldx #s_was & $FFFF
-@were:  jsr ts_puts
-        jmp ts_err_end
-@missing:
-        ldx #s_missing & $FFFF  ; missing K required positional argument(s): 'a', 'b', and 'c'
-        jsr ts_puts
-        lda t3
-        sec
-        sbc bi_argc
-        sta t2                  ; K
-        jsr ts_putdec
-        ldx #s_required & $FFFF
-        jsr ts_puts
-        lda t2
-        jsr ts_plural
-        lda #':'
-        jsr ts_putc
-        lda #' '
-        jsr ts_putc
-        ldy #CO_NCONSTS         ; the parameter names: local names from bi_argc
-        lda [p1],y
-        asl a
-        asl a
-        adc #CO_CONSTS
-        sta t2+2
-        lda bi_argc
-        asl a
-        adc t2+2
-        sta t2+2                ; the first missing name's offset
-        stz t1                  ; names printed
-@name:  lda t1
-        beq @q
-        lda t2                  ; separators: ", " / " and " / ", and "
-        cmp #3
-        bcc @and
-        lda #','
-        jsr ts_putc
-@and:   lda #' '
-        jsr ts_putc
-        lda t1
-        inc a
-        cmp t2
-        bne @q
-        ldx #s_and & $FFFF
-        jsr ts_puts
-@q:     lda #$27
-        jsr ts_putc
-        ldy t2+2
-        lda [p1],y
-        jsr ts_putname
-        lda #$27
-        jsr ts_putc
-        inc t2+2
-        inc t2+2
-        inc t1
-        lda t1
-        cmp t2
-        bne @name
-        jmp ts_err_end
-
+; The pieces of calls.s's TypeErrors.
 s_typeerror: .byte "TypeError: ",0
 s_parens: .byte "() ",0
 s_takes: .byte "takes ",0

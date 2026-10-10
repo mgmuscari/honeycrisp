@@ -23,6 +23,7 @@ rom_files!(
     "threadsnake/objects.s",
     "threadsnake/gc.s",
     "threadsnake/vm.s",
+    "threadsnake/calls.s",
     "threadsnake/builtins.s",
     "threadsnake/containers.s",
     "threadsnake/slices.s",

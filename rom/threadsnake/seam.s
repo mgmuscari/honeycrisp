@@ -62,6 +62,13 @@ ts_copy_l:
         jsr ts_copy
         plb
         rtl
+nm_str_l:
+        phb
+        phk
+        plb
+        jsr nm_str
+        plb
+        rtl
 ; Fold an int operation for the compiler (compiler.s cp_fold): A = B_*
 ; (t0 op t1) or FO_NEG/FO_POS/FO_INV (op t0). r0 = the result, carry
 ; clear; or carry set when it would raise (a zero divisor, a negative

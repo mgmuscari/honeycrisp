@@ -2712,7 +2712,6 @@ e_mro:  .byte "AttributeError: '",2,"' object attribute '",1,"' is read-only",0
 e_nodict: .byte "AttributeError: '",2,"' object has no attribute '",1,"' and no __dict__ for setting new attributes",0
 e_nokw: .byte "TypeError: ",1,"() takes no keyword arguments",0
 e_mnokw: .byte "TypeError: ",2,".",1,"() takes no keyword arguments",0
-e_fnkw: .byte "TypeError: ",1,"() got keyword arguments, which Threadsnake does not support yet",0
 e_kwunexp: .byte "TypeError: ",1,"() got an unexpected keyword argument '",8,"'",0
 e_mone: .byte "TypeError: ",2,".",1,"() takes exactly one argument (",5," given)",0
 e_mnone: .byte "TypeError: ",2,".",1,"() takes no arguments (",5," given)",0

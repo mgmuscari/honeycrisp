@@ -96,24 +96,15 @@ Pinned by `tests/threadsnake/sort_order_64.py`.
 
 ## Objects print without their address
 
-`print(f)` and `str(f)` give `<function f>`; CPython adds
-` at 0x...`, an address that differs from run to run anyway. The same
+`print(f)` and `str(f)` give `<function f>` (a nested function or a
+lambda: its `__qualname__`, `<function outer.<locals>.inner>`); CPython
+adds ` at 0x...`, an address that differs from run to run anyway. The same
 holds for every object CPython prints with an address: iterators
 (`<list_iterator object>`), bound methods of the builtin types
 (`<built-in method append of list object>`), and the rest.
 
-Pinned by `tests/threadsnake/funcrepr.py` and
-`tests/threadsnake/methodrepr.py`.
-
-## Keyword arguments to Python functions come in Tier 2
-
-Builtins and methods take the keyword arguments they document in T1
-(`print(sep=, end=)`, `list.sort(reverse=)`, ...). A function written
-in Python takes none yet: `f(a=1)` stops with `TypeError: f() got
-keyword arguments, which Threadsnake does not support yet`, where
-CPython calls it. Tier 2 (T2) brings defaults and keyword arguments.
-
-Pinned by `tests/threadsnake/kwargs_function.py`.
+Pinned by `tests/threadsnake/funcrepr.py`,
+`tests/threadsnake/qualname_repr.py` and `tests/threadsnake/methodrepr.py`.
 
 ## iter(callable, sentinel) comes in Tier 2
 
@@ -133,6 +124,9 @@ error the corpus exercises (`tests/threadsnake/errors_*.py`), except:
 - CPython 3.13 ends a NameError with `. Did you mean: 'print'?` when a
   similar name exists. Threadsnake stops after `is not defined`. Pinned by
   `tests/threadsnake/errors_suggest.py`.
+- Likewise CPython 3.13 ends "got an unexpected keyword argument 'colour'"
+  with `. Did you mean 'color'?`; Threadsnake stops after the name.
+  Pinned by `tests/threadsnake/errors_kw_suggest.py`.
 - There are no tracebacks: the error line is all that is printed.
 
 ## SyntaxError: raised where CPython raises it, message may differ
@@ -173,21 +167,15 @@ that, `MemoryError: the program is too big to compile`. A module's top
 level has no name-reference limit. A display (list, tuple, set or dict)
 may be as long as those allow: big ones build in chunks of 16 items, as
 CPython's do, and a big set of simple constants folds into one constant
-as CPython's does (its order then is CPython's). A call takes at most 252
-arguments (`SyntaxError: a call has more than 252 arguments`) until
-Tier 2's `*args`.
+as CPython's does (its order then is CPython's). An expression may hold at most 252 values on a frame's stack at once
+(its depth is one byte). Calls never come near it (past 30 arguments a
+call collects them in a list, as CPython's CALL_FUNCTION_EX), but a
+chain of 300 `**`, which groups right to left, does: `SyntaxError: an
+expression needs more than 252 stack cells (Threadsnake's limit)`,
+before any of the program runs.
 
-An expression may hold at most 252 values on a frame's stack at once
-(its depth is one byte): each pending argument of a call takes one, and
-so does each callee. So a call inside another call stops sooner (at 250
-arguments in `max(0, max(0, 1, ..., 249))`), and so does a chain of 300
-`**`, which groups right to left: `SyntaxError: an expression needs more
-than 252 stack cells (Threadsnake's limit)`, before any of the program
-runs.
-
-Pinned by `tests/threadsnake/toobig.py`, `tests/threadsnake/consts_4097.py`,
-`tests/threadsnake/args_253.py`, `tests/threadsnake/stack_cells.py` and
-`tests/threadsnake/stack_cells_pow.py`.
+Pinned by `tests/threadsnake/toobig.py`, `tests/threadsnake/consts_4097.py`
+and `tests/threadsnake/stack_cells_pow.py`.
 
 ## 384 KB or more
 
@@ -218,7 +206,7 @@ rejected too. Workaround: define the helper at top level.
 
 Every distinct identifier a session has seen (variables, functions,
 parameters, in programs and at the REPL) takes a slot in a table of 1024;
-names are never forgotten until the machine restarts. 160 are taken at
+names are never forgotten until the machine restarts. 161 are taken at
 boot: the keywords, the builtins, the names of the methods, attributes
 and keyword arguments the builtin types know, and the prelude's. The next new name stops compilation with
 `MemoryError: too many names`. CPython has no such limit. (Tier 1 will

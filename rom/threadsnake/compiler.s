@@ -70,6 +70,9 @@ cp_compile:
         stz cu_depth
         stz cu_max
         stz cu_name
+        lda #$0000
+        sta f:cp_pntop
+        sta f:ca_top
         lda #$FFFF
         sta cu_brk
         sta cu_cont
@@ -1099,6 +1102,8 @@ cp_for:
         rts
 
 ; def NAME(PARAMS): suite
+; The defaults are evaluated here, in the enclosing unit (cp_params),
+; before the function's own unit starts: MAKE_FUNCTION takes them.
 ; Entry A16 I16, tk = def; exit A16 I16.
 cp_def:
         lda #CP_SK_DEF
@@ -1106,34 +1111,65 @@ cp_def:
         jsr lx_next
         lda tk
         cmp #T_NAME
-        bne @syntax
-        lda tk_val
-        pha                     ; the function's name
+        beq @name
+        jmp cp_syntax
+@name:  lda tk_val
+        pha                     ; 5,s: the function's name
         jsr lx_next
         lda #T_LPAR
         jsr cp_expect
+        lda #T_RPAR
+        jsr cp_params
+        phx                     ; 3,s: its parameters' names
+        pha                     ; 1,s: MAKE_FUNCTION's MF_*
         jsr cp_unit_push
-        lda 1,s
+        lda 5,s
         sta cu_name
-@param: lda tk
-        cmp #T_NAME
-        bne @close
-        lda tk_val
-        jsr cp_find_local
-        bcs @dup
-        lda tk_val
-        jsr cp_add_local
-        inc cu_nargs
-        jsr lx_next
-        lda tk
-        cmp #T_COMMA
-        bne @close
-        jsr lx_next
-        bra @param
-@close: lda #T_RPAR
+        lda 3,s
+        jsr cp_param_locals
+        lda #T_RPAR
         jsr cp_expect
         jsr cp_suite
         jsr cp_return_none
+        pla
+        plx
+        jsr cp_make_function
+        pla
+        jmp cp_store_name
+
+; lambda PARAMS: EXPR, a function of one expression named <lambda>.
+; Entry A16 I16, tk = lambda; exit A16 I16.
+cp_lambda:
+        jsr lx_next
+        lda #T_COLON
+        jsr cp_params
+        phx                     ; 3,s: its parameters' names
+        pha                     ; 1,s: MAKE_FUNCTION's MF_*
+        jsr cp_unit_push
+        lda f:nm_lambda
+        sta cu_name
+        lda 3,s
+        jsr cp_param_locals
+        lda #T_COLON
+        jsr cp_expect
+        lda #0
+        jsr cp_expr
+        lda #OP_RETURN
+        jsr cp_emit
+        lda #-1
+        jsr cp_stack
+        pla
+        plx
+        jmp cp_make_function
+
+; End the function's unit (its parameters' names from X go: cp_pnames)
+; and make the function: MAKE_FUNCTION with A = MF_*, taking the
+; defaults cp_params left on the enclosing unit's stack.
+; Entry A16 I16; exit A16 I16.
+cp_make_function:
+        pha
+        txa
+        sta f:cp_pntop
         jsr cp_finish           ; p0 = the code object
         jsr cp_unit_pop
         lda cu_kind             ; in a function, the names the nested one
@@ -1141,25 +1177,303 @@ cp_def:
         bne @mod
         lda f:cp_freew
         sta cu_fix
-@mod:
-        lda p0
+@mod:   lda p0
         sta t0
         lda p0+2
         sta t0+2
         jsr cp_add_const
+        ora 1,s
         tax
         lda #OP_MAKE_FUNCTION
         jsr cp_emit_op16
-        lda #1
+        lda #1                  ; the defaults' tuples become the function
         jsr cp_stack
         pla
-        jmp cp_store_name
-@dup:   lda tk_val
-        sta err_name
+        bit #MF_DEFAULTS
+        beq @nd
+        pha
+        lda #-1
+        jsr cp_stack
+        pla
+@nd:    bit #MF_KWDEFAULTS
+        beq @x
+        lda #-1
+        jsr cp_stack
+@x:     rts
+
+; Read a parameter list up to the token A (')' for def, ':' for
+; lambda), in the enclosing unit: its names go on cp_pnames (kind << 14 |
+; name: 0 positional, 1 keyword-only, 2 *args, 3 **kwargs) for
+; cp_param_locals, and its defaults are compiled here, in order: the
+; positional ones become a tuple, then the keyword-only ones another (a
+; 0 cell for each without one), unless none has one. A = MF_* for what
+; is on the stack, X = where the names start; tk = the closing token.
+; Entry A16 I16; exit A16 I16.
+PS_KWONLY  = $01            ; after * or *args
+PS_DEFAULT = $02            ; a positional default seen
+PS_VARKW   = $04            ; after **kwargs
+PS_BARE    = $08            ; a bare * still waiting for a keyword-only one
+PS_DTUPLE  = $10            ; the positional defaults are a tuple now
+cp_params:
+        pha                     ; 9,s: the closing token
+        lda f:cp_pntop
+        pha                     ; 7,s: where the names start
+        lda #0
+        pha                     ; 5,s: PS_*
+        pha                     ; 3,s: positional defaults
+        pha                     ; 1,s: keyword-only values | $8000 a default
+@item:  lda tk
+        cmp 9,s
+        bne @nend
+        brl @end
+@nend:  lda 5,s
+        bit #PS_VARKW
+        bne @syn
+        lda tk
+        cmp #T_STAR
+        bne @nstar
+        lda 5,s                 ; * or *args: the keyword-only ones follow
+        bit #PS_KWONLY
+        bne @syn
+        ora #PS_KWONLY|PS_BARE
+        sta 5,s
+        jsr cp_pdefaults
+        jsr lx_next
+        lda tk
+        cmp #T_NAME
+        beq @sname
+        brl @sep
+@sname:
+        lda tk_val
+        ora #$8000
+        jsr cp_pname
+        lda 5,s
+        and #$FFFF-PS_BARE
+        sta 5,s
+        jsr lx_next
+        brl @sep
+@syn:   jmp cp_syntax
+@nstar: cmp #T_DSTAR
+        bne @nds
+        jsr lx_next             ; **kwargs: the last
+        lda tk
+        cmp #T_NAME
+        bne @syn
+        lda 5,s
+        ora #PS_VARKW
+        sta 5,s
+        jsr cp_pdefaults
+        lda tk_val
+        ora #$C000
+        jsr cp_pname
+        jsr lx_next
+        bra @sep
+@nds:   cmp #T_NAME
+        bne @syn
+        lda 5,s                 ; NAME [= default]
+        and #$FFFF-PS_BARE
+        sta 5,s
+        and #PS_KWONLY
+        beq @pos
+        lda #$4000
+@pos:   ora tk_val
+        jsr cp_pname
+        jsr lx_next
+        lda tk
+        cmp #T_ASSIGN
+        bne @nodef
+        jsr lx_next
+        lda #0
+        jsr cp_expr
+        lda 5,s
+        bit #PS_KWONLY
+        bne @kwd
+        ora #PS_DEFAULT
+        sta 5,s
+        lda 3,s
+        inc a
+        sta 3,s
+        bra @sep
+@kwd:   lda 1,s
+        inc a
+        ora #$8000
+        sta 1,s
+        bra @sep
+@nodef: lda 5,s
+        bit #PS_KWONLY
+        bne @null
+        bit #PS_DEFAULT         ; parameter without a default follows
+        bne @syn                ; parameter with a default
+        bra @sep
+@null:  stz t0                  ; keyword-only, no default: a 0 cell
+        stz t0+2
+        jsr cp_load_const
+        lda 1,s
+        inc a
+        sta 1,s
+@sep:   lda tk
+        cmp #T_COMMA
+        bne @close
+        jsr lx_next
+        brl @item
+@close: cmp 9,s
+        beq @cl2
+        jmp cp_syntax
+@cl2:
+@end:   lda 5,s                 ; a bare * with nothing after it
+        bit #PS_BARE
+        beq @end1
+        jmp cp_syntax
+@end1:  jsr cp_pdefaults        ; (the positional defaults' tuple, if not yet)
+        lda 1,s
+        bpl @nokd
+        and #$7FFF              ; keyword-only defaults: one tuple of them all
+        tax
+        lda #OP_BUILD_TUPLE
+        jsr cp_emit_op16
+        lda 1,s
+        and #$7FFF
+        eor #$FFFF
+        inc a
+        inc a                   ; (n cells become one)
+        jsr cp_stack
+        lda #MF_KWDEFAULTS
+        sta cp_t
+        bra @kd
+@nokd:  sta cp_t                ; none has one: their 0 cells' loads go
+        asl a                   ; (3 bytes each, the last code)
+        adc cp_t
+        eor #$FFFF
+        sec
+        adc cu_code
+        sta cu_code
+        jsr cp_kr_clear
+        lda cp_t
+        eor #$FFFF
+        inc a
+        jsr cp_stack
+        stz cp_t
+@kd:    lda 3,s
+        beq @mf
+        lda cp_t
+        ora #MF_DEFAULTS
+        sta cp_t
+@mf:    pla
+        pla
+        pla
+        pla                     ; where the names start
+        tax
+        pla
+        lda cp_t
+        rts
+
+; In cp_params: the positional defaults so far become one tuple, once
+; (at a *, a ** or the end).
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+cp_pdefaults:
+        lda 7,s                 ; (cp_params' PS_*, under the return address)
+        bit #PS_DTUPLE
+        bne @x
+        ora #PS_DTUPLE
+        sta 7,s
+        lda 5,s                 ; and its positional defaults
+        beq @x
+        tax
+        lda #OP_BUILD_TUPLE
+        jsr cp_emit_op16
+        lda 5,s
+        eor #$FFFF
+        inc a
+        inc a
+        jsr cp_stack
+@x:     rts
+
+; Put parameter entry A on cp_pnames.
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+cp_pname:
+        pha
+        lda f:cp_pntop
+        cmp #CP_PN_END-(cp_pnames & $FFFF)
+        bcc @room
+        jmp cp_toolong
+@room:  tax
+        pla
+        sta f:cp_pnames,x
+        inx
+        inx
+        txa
+        sta f:cp_pntop
+        rts
+
+; In the function's own unit: its parameters (cp_pnames from A on, which
+; cp_params read) become its first locals, as CPython lays them out:
+; the positional ones, the keyword-only ones, *args, **kwargs.
+; SyntaxError for a name given twice.
+; Entry A16 I16; exit A16 I16.
+cp_param_locals:
+        pha                     ; 5,s: the next entry
+        lda #$FFFF
+        pha                     ; 3,s: *args' name ($FFFF: none)
+        pha                     ; 1,s: **kwargs'
+@l:     lda 5,s
+        cmp f:cp_pntop
+        beq @rest
+        tax
+        inc a
+        inc a
+        sta 5,s
+        lda f:cp_pnames,x
+        cmp #$C000
+        bcc @nkw
+        and #$3FFF
+        sta 1,s
+        bra @l
+@nkw:   cmp #$8000
+        bcc @named
+        and #$3FFF
+        sta 3,s
+        bra @l
+@named: pha
+        and #$3FFF
+        jsr cp_param_add
+        pla
+        cmp #$4000
+        bcs @kwo
+        inc cu_nargs
+        bra @l
+@kwo:   lda cu_nargs
+        clc
+        adc #$0100
+        sta cu_nargs
+        bra @l
+@rest:  lda 3,s
+        cmp #$FFFF
+        beq @nva
+        jsr cp_param_add
+        lda cu_name
+        ora #CF_VARARGS<<12
+        sta cu_name
+@nva:   lda 1,s
+        cmp #$FFFF
+        beq @nvk
+        jsr cp_param_add
+        lda cu_name
+        ora #CF_VARKW<<12
+        sta cu_name
+@nvk:   pla
+        pla
+        pla
+        rts
+
+; Add parameter A as the next local, unless it is one already.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+cp_param_add:
+        jsr cp_find_local
+        bcs @dup
+        jmp cp_add_local
+@dup:   sta err_name
         ldx #e_dupparam & $FFFF
         jml ts_raise_l
-@syntax:
-        jmp cp_syntax
 
 ; ---- expressions --------------------------------------------------------
 
@@ -1837,7 +2151,10 @@ cp_prefix:
         jmp cp_fold_unary
 @k7:     cmp #T_KW+KW_NOT
         beq @not
-        jmp cp_syntax
+        cmp #T_KW+KW_LAMBDA
+        bne @k8
+        jmp cp_lambda
+@k8:    jmp cp_syntax
 @not:   jsr lx_next
         lda #BP_CMP
         jsr cp_expr
@@ -1886,6 +2203,7 @@ cp_postfix:
 @call:  cmp #T_LPAR
         bne @dot
         jsr lx_next             ; f(args): CALL, or CALL_KW
+        lda #0
         jsr cp_args
         ldy #OP_CALL
         jsr cp_call_op
@@ -1915,6 +2233,7 @@ cp_postfix:
         lda #1
         jsr cp_stack
         jsr lx_next
+        lda #CX_METHOD
         jsr cp_args
         ldy #OP_CALL_METHOD
         jsr cp_call_op
@@ -1925,10 +2244,26 @@ cp_postfix:
 
 ; Emit the call: Y = OP_CALL or OP_CALL_METHOD, X = the values after the
 ; callee, A = 1 when keyword names are loaded after them (then the _KW
-; form). The callee, the values and the names become the result.
+; form), 2 when they are a list and maybe a dict (X = 1 or 2: CALL_EX).
+; The callee, the values and the names become the result.
 ; Entry A16 I16; exit A16 I16.
 cp_call_op:
-        phx
+        cmp #2
+        bne @n
+        phx                     ; CALL_EX: X - 1 = the dict
+        dex
+        txa
+        cpy #OP_CALL
+        beq @p
+        ora #CX_METHOD
+@p:     tax
+        lda #OP_CALL_EX
+        jsr cp_emit_op8
+        pla
+        eor #$FFFF
+        inc a
+        jmp cp_stack
+@n:     phx
         pha                     ; 1,s: keywords?, 3,s: the values
         cmp #$0000
         beq @plain
@@ -1958,15 +2293,25 @@ cp_call_op:
 ; names wait in cp_kwn, from cp_kwtop on (a call inside a value puts
 ; its own after them). One word of native stack, so that deep
 ; expressions inside a call nest as deep as before.
+; A call with *x or **x, or more than CA_MAX values, starts again in
+; cp_args_star (its code taken back: ca_stk records where they began),
+; which returns A = 2. A on entry: CX_METHOD for a method's call.
 ; Entry A16 I16; exit A16 I16.
+CA_MAX     = 30             ; (CPython's own limit for a plain call)
+CA_SIZE    = 16
 cp_args:
+        jsr ca_push
         lda #0
         pha                     ; 1,s: the values | the names << 8
 @arg:   lda tk
         cmp #T_RPAR
         bne @some
         brl @close
-@some:  cmp #T_NAME             ; NAME = value?
+@some:  cmp #T_STAR
+        beq @star
+        cmp #T_DSTAR
+        beq @star
+        cmp #T_NAME             ; NAME = value?
         bne @pos
         jsr lx_mark
         pha
@@ -1987,6 +2332,7 @@ cp_args:
         and #$FF00
         beq @val
         jmp cp_syntax
+@star:  brl @restart
 @kw:    pla                     ; a keyword: its name, once
         ply
         ply
@@ -2014,7 +2360,8 @@ cp_args:
 @new:   lda f:cp_kwtop
         cmp #CP_KWN_MAX
         bcc @room
-        jmp cp_syntax
+        pla                     ; (no room for its name: as cp_args_star)
+        brl @restart
 @room:  asl a
         tax
         pla
@@ -2033,10 +2380,9 @@ cp_args:
         inc a
         sta 1,s
         and #$00FF
-        cmp #253                ; (the stack holds them: until T2's *args)
+        cmp #CA_MAX
         bcc @more
-        ldx #e_manyargs & $FFFF
-        jml ts_raise_l
+        brl @restart
 @more:  lda tk
         cmp #T_COMMA
         bne @close
@@ -2044,6 +2390,7 @@ cp_args:
         brl @arg
 @close: lda #T_RPAR
         jsr cp_expect
+        jsr ca_pop
         lda 1,s
         and #$FF00
         bne @kwt
@@ -2090,6 +2437,308 @@ cp_args:
         and #$00FF
         tax
         lda #1
+        rts
+@restart:
+        pla
+        jsr ca_restart          ; A: CX_METHOD or 0
+        jmp cp_args_star
+
+; Note where a call's arguments start (ca_stk): the lexer, the code, the
+; stack depth, the name references, the keyword names; and A.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+ca_push:
+        pha
+        lda f:ca_top
+        cmp #CA_END-(ca_stk & $FFFF)
+        bcc @room
+        jmp cp_toolong
+@room:  tax
+        clc
+        adc #CA_SIZE
+        sta f:ca_top
+        pla
+        sta f:ca_stk+14,x
+        lda cu_code
+        sta f:ca_stk+6,x
+        lda cu_depth
+        sta f:ca_stk+8,x
+        lda cu_fix
+        sta f:ca_stk+10,x
+        lda f:cp_kwtop
+        sta f:ca_stk+12,x
+        phx
+        jsr lx_mark
+        sty cp_t
+        ply
+        phx
+        tyx
+        sta f:ca_stk,x
+        pla
+        sta f:ca_stk+2,x
+        lda cp_t
+        sta f:ca_stk+4,x
+        rts
+
+; The call's arguments are compiled: forget where they started.
+; Entry A16 I16; exit A16 I16. A, X kept.
+ca_pop:
+        pha
+        lda f:ca_top
+        sec
+        sbc #CA_SIZE
+        sta f:ca_top
+        pla
+        rts
+
+; Take back what the call's arguments compiled, and read them again:
+; A = the A that ca_push noted.
+; Entry A16 I16; exit A16 I16.
+ca_restart:
+        lda f:ca_top
+        sec
+        sbc #CA_SIZE
+        sta f:ca_top
+        tax
+        lda f:ca_stk+6,x
+        sta cu_code
+        lda f:ca_stk+8,x
+        sta cu_depth
+        lda f:ca_stk+10,x
+        sta cu_fix
+        lda f:ca_stk+12,x
+        sta f:cp_kwtop
+        lda f:ca_stk+14,x
+        pha
+        jsr cp_kr_clear
+        lda f:ca_stk+4,x
+        tay
+        lda f:ca_stk,x
+        pha
+        lda f:ca_stk+2,x
+        tax
+        pla
+        jsr lx_seek
+        pla
+        rts
+
+; A call's arguments when one is *x or **x (or there are many), at the
+; token after its '(', as CPython's CALL_FUNCTION_EX: the positional
+; ones (*x extending) into a list, then the keyword ones (**x merging)
+; into a dict: two passes over the arguments, so every positional one
+; runs before any keyword one, as in CPython. Returns A = 2, X = 1
+; (a list) or 2 (a list and a dict). A on entry: CX_METHOD or 0.
+; Entry A16 I16; exit A16 I16.
+SA_KW      = $01            ; a NAME=value seen
+SA_DSTAR   = $02            ; a **x seen
+cp_args_star:
+        pha                     ; 11,s: CX_METHOD or 0
+        jsr lx_mark
+        phy                     ; 9,s 7,s 5,s: the first argument
+        phx
+        pha
+        lda f:lx_tokp
+        pha                     ; 3,s: the arguments' bracket depth
+        lda #0
+        pha                     ; 1,s: SA_*
+        tax
+        lda #OP_BUILD_LIST
+        jsr cp_emit_op16
+        lda #1
+        jsr cp_stack
+@p1:    lda tk                  ; the positional ones
+        cmp #T_RPAR
+        beq @p1end
+        cmp #T_DSTAR
+        bne @p1a
+        lda 1,s
+        ora #SA_DSTAR
+        sta 1,s
+        bra @skip1
+@p1a:   jsr cp_is_kwarg
+        bcc @p1b
+        lda 1,s
+        ora #SA_KW
+        sta 1,s
+@skip1: jsr ca_skip
+        bra @sep1
+@p1b:   lda tk
+        cmp #T_STAR
+        beq @p1s
+        lda 1,s                 ; positional: not after a keyword
+        bne @syn
+        lda #0
+        jsr cp_expr
+        lda #OP_LIST_APPEND
+        ldx #0
+        bra @add
+@p1s:   lda 1,s                 ; *x: not after a **x
+        and #SA_DSTAR
+        bne @syn
+        jsr lx_next
+        lda #0
+        jsr cp_expr
+        lda 11,s
+        tax
+        lda #OP_STAR_EXTEND
+@add:   jsr cp_emit_op8
+        lda #-1
+        jsr cp_stack
+@sep1:  lda tk
+        cmp #T_COMMA
+        bne @p1end
+        jsr lx_next
+        bra @p1
+@syn:   jmp cp_syntax
+@p1end: lda tk
+        cmp #T_RPAR
+        bne @syn
+        lda 1,s
+        bne @kws
+        jsr lx_next             ; no keywords: the list alone
+        ldx #1
+        brl @x
+@kws:   lda f:cp_kwtop          ; (3,s: where this call's names start)
+        sta 3,s
+        lda 9,s                 ; the keyword ones, from the first again
+        tay
+        lda 7,s
+        tax
+        lda 5,s
+        jsr lx_seek
+        ldx #0
+        lda #OP_BUILD_MAP
+        jsr cp_emit_op16
+        lda #1
+        jsr cp_stack
+@p2:    lda tk
+        cmp #T_RPAR
+        bne @p2nr
+        brl @p2end
+@p2nr:  cmp #T_DSTAR
+        bne @p2a
+        jsr lx_next             ; **x
+        lda #0
+        jsr cp_expr
+        lda 11,s
+        tax
+        lda #OP_DICT_MERGE
+        jsr cp_emit_op8
+        lda #-1
+        jsr cp_stack
+        bra @sep2
+@p2a:   jsr cp_is_kwarg
+        bcs @p2k
+        jsr ca_skip
+        bra @sep2
+@p2k:   lda f:cp_kwtop          ; NAME=value: a NAME given once (cp_kwn,
+        asl a                   ; as cp_args; past CP_KWN_MAX unchecked)
+        tax
+@kd:    txa
+        lsr a
+        cmp 3,s
+        beq @kn
+        dex
+        dex
+        lda f:cp_kwn,x
+        cmp tk_val
+        bne @kd
+        jmp cp_syntax
+@kn:    lda f:cp_kwtop
+        cmp #CP_KWN_MAX
+        bcs @kfull
+        asl a
+        tax
+        lda tk_val
+        sta f:cp_kwn,x
+        lda f:cp_kwtop
+        inc a
+        sta f:cp_kwtop
+@kfull: lda tk_val              ; 'NAME' and the value
+        jsl nm_str_l
+        lda r0
+        sta t0
+        lda r0+2
+        sta t0+2
+        jsr cp_load_const
+        jsr lx_next
+        jsr lx_next
+        lda #0
+        jsr cp_expr
+        lda 11,s
+        ora #CX_PAIR
+        tax
+        lda #OP_DICT_MERGE
+        jsr cp_emit_op8
+        lda #-2
+        jsr cp_stack
+@sep2:  lda tk
+        cmp #T_COMMA
+        bne @p2end
+        jsr lx_next
+        brl @p2
+@p2end: lda 3,s                 ; (this call's names go)
+        sta f:cp_kwtop
+        lda #T_RPAR
+        jsr cp_expect
+        ldx #2
+@x:     pla
+        pla
+        pla
+        pla
+        pla
+        pla
+        lda #2
+        rts
+
+; Carry set when tk is NAME followed by '=' (a keyword argument); the
+; lexer stays.
+; Entry A16 I16; exit A16 I16. A, X, Y, p1, p2 clobbered.
+cp_is_kwarg:
+        lda tk
+        cmp #T_NAME
+        bne @no
+        jsr lx_mark
+        phy
+        phx
+        pha
+        jsr lx_next
+        lda tk
+        cmp #T_ASSIGN
+        beq @yes
+        clc
+        bra @back
+@yes:   sec
+@back:  pla                     ; (keeping the carry)
+        plx
+        ply
+        php
+        jsr lx_seek
+        plp
+        rts
+@no:    clc
+        rts
+
+; Skip one argument, to the ',' or ')' after it (at its depth).
+; Entry A16 I16; exit A16 I16. A, X, Y, p1, p2 clobbered.
+ca_skip:
+        lda f:lx_tokp
+        pha
+@l:     lda tk
+        cmp #T_EOF
+        beq @x
+        cmp #T_NEWLINE
+        beq @x
+        lda f:lx_tokp
+        cmp 1,s
+        bne @n
+        lda tk
+        cmp #T_COMMA
+        beq @x
+        cmp #T_RPAR
+        beq @x
+@n:     jsr lx_next
+        bra @l
+@x:     pla
         rts
 
 ; Items up to the closing token A, then BUILD_LIST / BUILD_TUPLE (X)
@@ -2747,6 +3396,7 @@ cp_starts:
 cp_starters:
         .word T_INT, T_STR, T_NAME, T_LPAR, T_LBRACK, T_LBRACE, T_MINUS
         .word T_PLUS, T_KW+KW_NOT, T_KW+KW_NONE, T_KW+KW_TRUE, T_KW+KW_FALSE
+        .word T_TILDE, T_KW+KW_LAMBDA
 cp_starters_end:
 
 ; SyntaxError: invalid syntax.
@@ -3204,12 +3854,57 @@ cp_stack_check:
 
 ; ---- units -----------------------------------------------------------------
 
+; A = how many functions enclose this unit (their units are saved in
+; cp_units): the start of its __qualname__, f.<locals>.g.<locals>.
+; Entry A16 I16; exit A16 I16. X, Y clobbered.
+cp_quals:
+        ldy #$0000
+        ldx #cp_units & $FFFF
+@l:     cpx cp_us
+        bcs @x
+        lda f:(cp_units & $FF0000)+cu_kind-cu_first,x
+        cmp #CU_FUNC
+        bne @n
+        iny
+@n:     txa
+        clc
+        adc #cu_size
+        tax
+        bra @l
+@x:     tya
+        rts
+
+; Write the names of the functions that enclose this unit at [p2], 2
+; bytes each, the outermost first.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+cp_put_quals:
+        ldx #cp_units & $FFFF
+        ldy #$0000
+@l:     cpx cp_us
+        bcs @x
+        lda f:(cp_units & $FF0000)+cu_kind-cu_first,x
+        cmp #CU_FUNC
+        bne @n
+        lda f:(cp_units & $FF0000)+cu_name-cu_first,x
+        and #$03FF
+        sta [p2],y
+        iny
+        iny
+@n:     txa
+        clc
+        adc #cu_size
+        tax
+        bra @l
+@x:     rts
+
 ; Save this unit and start a function's, right after it.
 ; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
 cp_unit_push:
         lda cp_us
         cmp #CP_UNITS_END-cu_size
-        bcs cp_toolong
+        bcc @pushok
+        jmp cp_toolong
+@pushok:
         sta p2
         lda #^cp_units
         sta p2+2
@@ -3342,10 +4037,13 @@ cp_finish:
         inx
         inx
         bra @fix
-@size:  lda cu_nk               ; bytecode offset = 16 + 4k + 2l
+@size:  jsr cp_quals             ; bytecode offset = CO_CONSTS + 4k + 2l
+        sta cp_t                ; + 2q (q: the functions around it)
+        lda cu_nk
         asl a
         clc
         adc cu_nloc
+        adc cp_t
         asl a
         adc #CO_CONSTS
         sta cp_t
@@ -3385,13 +4083,33 @@ cp_finish:
         inc a
         inc a
         sta [p0],y
+        ldy #CO_KWONLY
+        lda cu_nargs+1
+        sta [p0],y
+        iny
+        lda cu_name+1           ; CO_FLAGS
+        lsr a
+        lsr a
+        lsr a
+        lsr a
+        sta [p0],y
         M16
-        ldy #CO_NAME
+        jsr cp_quals
+        ldy #CO_NQUAL           ; (and 19-23 clear)
+        sta [p0],y
+        iny
+        iny
         lda #$0000
+        sta [p0],y
+        iny
+        iny
+        sta [p0],y
+        ldy #CO_NAME
         ldx cu_kind
         cpx #CU_FUNC
         bne @noname
         lda cu_name
+        and #$03FF
         asl a
         asl a
         ora #$0002
@@ -3433,6 +4151,12 @@ cp_finish:
         lda cu_nloc
         asl a
         jsl ts_copy_l
+        lda cu_nloc             ; the enclosing functions' names
+        asl a
+        clc
+        adc p2
+        sta p2
+        jsr cp_put_quals
         lda p0                  ; the bytecode
         clc
         adc cp_t

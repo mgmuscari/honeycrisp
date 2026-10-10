@@ -32,6 +32,11 @@ nm_init:
         lda #8
         jsr ts_intern
         sta f:nm_xname
+        lda #s_lambda & $FFFF   ; and "<lambda>" (no program can spell it)
+        sta p1
+        lda #8
+        jsr ts_intern
+        sta f:nm_lambda
         bra nm_bind_builtins
 @one:   inc p1
         jsr ts_intern
@@ -203,6 +208,7 @@ ts_putname:
 @x:     rts
 
 s_xname: .byte "__name__"
+s_lambda: .byte "<lambda>"
 
 ; Keywords, then builtins: length-prefixed, a 0 ends the list.
 kw_names:
@@ -1662,20 +1668,23 @@ ts_print_value:
 @nseq:
         cmp #TY_FUNC
         bne @gen
-        ldx #s_function & $FFFF ; <function NAME>
+        ldx #s_function & $FFFF ; <function QUALNAME>
         jsr ts_puts
-        ldy #4
+        lda p1+2
+        pha
+        lda p1
+        pha
+        ldy #FN_CODE
         lda [p2],y
-        tax
-        ldy #6
+        sta p1
+        ldy #FN_CODE+2
         lda [p2],y
-        sta p2+2
-        stx p2
-        ldy #CO_NAME
-        lda [p2],y
-        lsr a
-        lsr a
-        jsr ts_putname
+        sta p1+2
+        jsr fn_qual
+        pla
+        sta p1
+        pla
+        sta p1+2
         lda #'>'
         jmp ts_putc
 @gen:   lda #'<'                ; <TYPE object>
