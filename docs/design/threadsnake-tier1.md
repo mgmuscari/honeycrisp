@@ -90,6 +90,62 @@ measurement.
   Generator expressions come with them.
 - **Decorators:** `@f` applied to `def` (and to `class` in T4).
 
+#### T2 plan (2026-10-10, after T1's review)
+
+The units, in order. Each is RED -> GREEN -> commit, as in T1:
+
+1. **T1's two carried fixes.**
+   - Compile-time folding of int unary and binary operators on literal
+     operands, as CPython's AST optimizer does. Results past 31 bits stay
+     runtime errors. Then `{8 + 0, 1 << 6}` prints in CPython's order.
+   - A specific compile error when an expression needs more stack cells than
+     `CO_STACK` can hold, replacing "the program is too big to compile".
+     Calls nested inside calls then fail with a message that says why.
+     Pinned.
+2. **Arguments.**
+   - defaults, keyword arguments, keyword-only parameters, `*args`,
+     `**kwargs`
+   - `*`/`**` at call sites, in CPython's binding order, with CPython's
+     TypeError texts
+   - `lambda`, which also adds `:` to the ternary stop set
+   - T1's "keyword arguments to Python functions" deviation goes away.
+3. **Closures.**
+   - cells, LOAD_DEREF/STORE_DEREF, `nonlocal`
+   - names resolve through `cp_cmap`, so a comprehension's hidden target is
+     captured as a cell
+   - slice 1's closure rejection and its deviation entries (including the
+     recursive nested helper) go away
+4. **Decorators** on `def`.
+5. **Generators.**
+   - `yield` and `yield from` (the return value passed through), generator
+     expressions, `next()`, `send()`.
+   - A generator is a suspended heap frame, resumed in the dispatch loop,
+     never by re-entering the VM.
+   - The GC marks a suspended frame's cells up to `FR_SP`, because it's off
+     the `vm_fp` chain.
+   - The generator iterator kind is non-native in `it_natv`. Every native
+     consumer that meets one goes through `ts_next`'s third outcome to a
+     bytecode path: a prelude function by tail call (`list`, `tuple`,
+     `sum`, `min`/`max`, `sorted`, `zip`, `enumerate`, `join`, `any`/`all`,
+     unpacking, `in`).
+   - `close()`/`throw()` need T3; they get a pinned deviation until then.
+6. **`map`, `filter` and `iter(callable, sentinel)`,** as prelude
+   functions.
+7. **Limits, deviations, torture,** as in T1's U10.
+
+Acceptance (the design's T2 row) also requires:
+- 1,000 suspended generators survive a collection;
+- `[lambda: i for i in range(3)]` matches CPython;
+- every T1 consumer gives CPython's output over a generator.
+
+Process, from T1's review:
+- The mailbox file and its "applied through #N" acknowledgements from the
+  first minute.
+- The resource limits (`nice`, `-j4`/`--test-threads=4`, one heavy job
+  through a shared lock, `ulimit -t`) in every agent's brief.
+- `roms/` linked in the verifier's exports.
+- Measured by wall clock.
+
 ### T3. Exceptions
 
 - `try`/`except`/`else`/`finally`, `raise`, `raise … from`, `assert`.
