@@ -250,14 +250,16 @@ pub const MOUSE_HOLD: u32 = 120;
 /// as a report of its own, and answer "executed" once the guest has read
 /// it. So a press never lands before the pointer arrives, and each button
 /// edge is its own report (a click or double-click inside one frame is
-/// never lost). Outside super hi-res only the button passes. A proposal
-/// the guest doesn't take within MOUSE_HOLD frames fails as not reading
-/// input. Call once a frame.
+/// never lost). Outside super hi-res only the button passes. A report the
+/// guest leaves unread for MOUSE_HOLD frames fails the proposal as not
+/// reading input (a slow reader still gets a long move). Call once a frame.
 pub fn feed_mouse(m: &mut Machine, slot: u8) {
     let Some(&(seq, x, y, button)) = m.agent_mouse.front() else { return };
     if killed(m, slot) { return drop_agent_input(m); }
     let mut verdict = None;
     if m.sys.adb.mouse_idle() {
+        // The guest has read every report: the hold counts unread frames.
+        m.agent_mouse_wait = 0;
         let arrived = match (m.guest_pointer(), m.guest_target(x, y)) {
             (Some((gx, gy)), Some((tx, ty))) => (gx as i32 - tx).abs() <= 1 && (gy as i32 - ty).abs() <= 1,
             _ => true,
@@ -319,22 +321,20 @@ pub fn arm_dma(m: &mut Machine, slot: u8) {
 }
 
 /// Grant `caps` through the challenge handshake; returns CAPS read back.
+/// $C02D is left as found: on a IIgs slot 4's internal firmware is the
+/// mouse, and switched to the card GS/OS stops reading the ADB mouse.
 pub fn grant(m: &mut Machine, slot: u8, caps: u8) -> u8 {
     let dev = 0xC080 + 0x10 * slot as u32;
-    m.sys.write(0xC02D, m.sys.mem.slotromsel | 1 << slot);
-    let challenge = m.sys.read(dev + 7);
-    m.sys.write(dev + 8, challenge ^ 0xFF);
-    m.sys.write(dev + 8, caps);
-    m.sys.read(dev + 8)
+    with_card(m, slot, |m| {
+        let challenge = m.sys.read(dev + 7);
+        m.sys.write(dev + 8, challenge ^ 0xFF);
+        m.sys.write(dev + 8, caps);
+        m.sys.read(dev + 8)
+    })
 }
 
 pub fn grant_input(m: &mut Machine, slot: u8) -> u8 {
-    let dev = 0xC080 + 0x10 * slot as u32;
-    m.sys.write(0xC02D, m.sys.mem.slotromsel | 1 << slot);
-    let challenge = m.sys.read(dev + 7);
-    m.sys.write(dev + 8, challenge ^ 0xFF);
-    m.sys.write(dev + 8, CAP_INPUT);
-    m.sys.read(dev + 8)
+    grant(m, slot, CAP_INPUT)
 }
 
 /// The user's message after a session ended, framed so the agent knows what
@@ -1255,7 +1255,11 @@ mod tests {
             assert_eq!(pump(&mut m, 4) == Step::Killed, false);
             firmware(&mut m, &mut seen);
         }
-        m.sys.write(0xC0C0 + crate::slot::pythia::reg::KILL as u32, crate::slot::pythia::KILL_KEY); // not the host's kill()
+        // Not the host's kill(): code in the guest selects the card and fires it.
+        let sel = m.sys.mem.slotromsel;
+        m.sys.write(0xC02D, sel | 0x10);
+        m.sys.write(0xC0C0 + crate::slot::pythia::reg::KILL as u32, crate::slot::pythia::KILL_KEY);
+        m.sys.write(0xC02D, sel);
         let at = m.guest_pointer();
         m.run_frame();
         feed_mouse(&mut m, 4);
@@ -1291,5 +1295,34 @@ mod tests {
         }
         assert_eq!(end, Some(Step::Cancelled));
         assert!(m.agent_keys.is_none() && m.agent_mouse.is_empty(), "nothing queued lands after a cancel");
+    }
+
+    #[test]
+    fn granting_leaves_the_slot_switches_as_found() {
+        // On a IIgs slot 4's internal firmware is the mouse: left switched to
+        // the card, GS/OS stops reading ADB mouse reports.
+        let (mut m, _) = mouse_machine(vec![]);
+        m.sys.write(0xC02D, 0x80);
+        let before = m.sys.mem.slotromsel;
+        assert_eq!(grant(&mut m, 4, CAP_INPUT), CAP_INPUT);
+        assert_eq!(grant_input(&mut m, 4), CAP_INPUT);
+        assert_eq!(m.sys.mem.slotromsel, before);
+    }
+
+    #[test]
+    fn a_guest_that_reads_slowly_still_gets_the_whole_move() {
+        // NOT_READING_INPUT means MOUSE_HOLD frames with no read at all, not
+        // a long move read slowly: here one report every 20 frames.
+        let (mut m, got) = mouse_machine(vec![mouse_to(671, 215, false)]);
+        let mut seen = Vec::new();
+        for f in 0..600 {
+            m.run_frame();
+            feed_mouse(&mut m, 4);
+            pump(&mut m, 4);
+            if f % 20 == 0 { firmware(&mut m, &mut seen); }
+        }
+        assert!(seen.len() >= 10, "a long move: {} reports", seen.len());
+        assert_eq!(results(&got), [(0, 0)]);
+        assert_eq!(m.guest_pointer(), Some((639, 199)));
     }
 }
