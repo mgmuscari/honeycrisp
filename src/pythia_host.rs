@@ -217,10 +217,26 @@ pub fn kill(m: &mut Machine, slot: u8) {
     drop_agent_input(m);
 }
 
+/// Palimpsest's boot banner, assembled into its ROM.
+const PALIMPSEST_BANNER: &[u8] = b"PALIMPSEST ROM";
+
+/// Whether the machine runs Palimpsest (its banner is in the ROM): decided
+/// from the ROM, not the session, so KILL reaches Palimpsest's input queue
+/// whatever profile queued into it.
+pub fn runs_palimpsest(m: &Machine) -> bool {
+    m.sys.mem.rom.windows(PALIMPSEST_BANNER.len()).any(|w| w == PALIMPSEST_BANNER)
+}
+
 /// Nothing the agent queued is delivered: after a KILL or a cancel.
 fn drop_agent_input(m: &mut Machine) {
-    // (Palimpsest's own queue, KEYQ, is the guest's to empty when it sees
-    // KILLED: a host write races its reader. Mailbox #72.)
+    // Palimpsest's own queue, KEYQ (KEYIN, vm_poll, GETLN read it), whatever
+    // the profile: null every byte in place and leave kqhead/kqtail alone.
+    // The guest's dequeue skips $00, so a reader mid-dequeue lands on a
+    // null wherever it lands; moving head under it would race (mailbox #76).
+    if runs_palimpsest(m) {
+        use crate::rom::{KEYQ_BUF, KEYQ_LEN};
+        for i in 0..KEYQ_LEN { m.sys.write((KEYQ_BUF + i) as u32, 0); }
+    }
     // The hook's queue is ours only while the hook is installed.
     if m.sys.mem.fast[0x38] == HOOK as u8 && m.sys.mem.fast[0x39] == (HOOK >> 8) as u8 {
         m.sys.mem.fast[HEAD as usize] = m.sys.mem.fast[TAIL as usize];
@@ -1579,5 +1595,26 @@ mod tests {
         assert_eq!(page(&mut m), 1);
         request(&mut m, 4, op::PROMPT, b"a follow-up");
         assert_eq!(page(&mut m), 1, "the guest's page back");
+    }
+
+    #[test]
+    fn kill_nulls_palimpsests_queued_keys_in_place() {
+        // Mailbox #76: every queued byte becomes $00 (which the guest's
+        // dequeue skips), and kqhead/kqtail stay as they are, so a stale
+        // dequeue lands on a null wherever it lands.
+        use crate::rom::{KEYQ_BUF, KEYQ_HEAD, KEYQ_LEN, KEYQ_TAIL};
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.m.sys.insert_card(4, Box::new(crate::slot::pythia::Pythia::new(4)));
+        for &k in b"print(6*7)\r" { r.press(k); }
+        let ends = |m: &mut Machine| (m.sys.read(KEYQ_HEAD as u32), m.sys.read(KEYQ_TAIL as u32));
+        let before = ends(&mut r.m);
+        kill(&mut r.m, 4);
+        assert!((0..KEYQ_LEN).all(|i| r.m.sys.read((KEYQ_BUF + i) as u32) == 0), "every byte nulled");
+        assert_eq!(ends(&mut r.m), before, "head and tail untouched");
+        // Another ROM's RAM there is left alone.
+        let (mut m, _) = mouse_machine(vec![]);
+        m.sys.write(KEYQ_BUF as u32, 0x5A);
+        kill(&mut m, 4);
+        assert_eq!(m.sys.read(KEYQ_BUF as u32), 0x5A);
     }
 }
