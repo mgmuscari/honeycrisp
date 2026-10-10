@@ -51,7 +51,9 @@ pub trait SlotCard {
     /// switch, not reachable from the bus.
     fn request_attach(&mut self) {}
     /// Once a frame: whether any drive motor runs (a load or a save that
-    /// no screen shows). Not bus-visible.
+    /// no screen shows). Not bus-visible. NOT-FROM-SCHEMATIC: an emulator
+    /// signal, read by the host from the IWM; nothing on the slot bus
+    /// carries it, so a physical card has no such input.
     fn drive_busy(&mut self, _on: bool) {}
     /// /RST.
     fn reset(&mut self) {}

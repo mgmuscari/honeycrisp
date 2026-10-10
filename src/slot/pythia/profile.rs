@@ -327,7 +327,7 @@ impl Profile for Applesoft {
         self.polls += 1;
         if (self.polls - 1) % 5 != 0 { return None; }
         let waiting = read_mem(env, crate::pythia_host::WAITING as u32, 1).ok()?;
-        (waiting.first() == Some(&0xFF)).then_some("Applesoft is waiting for a key (at ] or GET/INPUT)")
+        (waiting.first() == Some(&0xFF)).then_some("Applesoft is waiting for a key (KSW: at ], GET/INPUT or the monitor)")
     }
 }
 

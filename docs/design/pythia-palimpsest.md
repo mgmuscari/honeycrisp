@@ -54,6 +54,13 @@ Idle -> Observe -> Think -> Act -> Await -> Observe -> ... -> Done | Failed | In
 - **Act:** turns the parsed `Step` into card proposals.
 - **Await:** waits for verdicts, with the rewind and turned-back rules of
   today's loop as transitions.
+- **Wait:** `wait n` waits up to n s, or until the target settles
+  (`Profile::settled`, polled every 50 ms after 250 ms): Keyboard, the
+  screen unchanged for a second; Applesoft, its KSW hook waiting for a key;
+  Palimpsest, at once. Never while a drive motor runs (`Env::busy`,
+  mailbox #79, #88). That signal is the emulator's (the host reads the
+  IWM); a real card has no such input and falls back to the stillness
+  rule.
 - **Interrupted:** on cancel or KILL. Cancel is checked at every transition
   and before each proposal, and verdict waits poll it rather than blocking
   for 60 s, so nothing more is proposed after a cancel or KILL. This is P1's
