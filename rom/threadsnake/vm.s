@@ -466,8 +466,27 @@ op_binary:
         ldy #1
         lda [vm_ip],y
         and #$00FF
+        pha
+        lda t0                  ; two ints: straight to the operation
+        and t1
+        lsr a
+        bcc @slow
+        pla
+        and #B_INPLACE-1
+        asl a
+        tax
+        jsr (int_ops,x)
+        bra @done
+@slow:  lda 1,s                 ; restartable: it makes a new object, or
+        cmp #B_INPLACE          ; compares. Augmented ops are not (a list's
+        bcs @aug                ; += changes it): classify-at-entry
+        lda #OP_BINARY+1
+        ldx #$0000
+        jsr rs_set
+@aug:   pla
         jsr ts_binary
-        lda vm_sp
+        jsr rs_clear
+@done:  lda vm_sp
         sec
         sbc #8
         sta vm_sp
@@ -580,6 +599,8 @@ op_call:
         lsr a
         tax
         jsr (bi_table,x)        ; r0 = the result
+        lda #$0000              ; (a restartable builtin's record is done)
+        sta f:rs_op
         lda bi_args             ; drop the callee and arguments, push r0
         sec
         sbc #4

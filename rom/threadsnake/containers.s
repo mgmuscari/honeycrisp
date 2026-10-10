@@ -19,13 +19,43 @@
 ;                        natively, before it changes anything
 ; =====================================================================
 
-; A Python frame is needed to go on. Nothing in T1 needs one: T2
-; (generators) and T4 (dunders) push the frame here and restart the
-; native routine that asked.
+; A Python frame is needed to go on. Nothing in T1 needs one. T4 abandons
+; the native work (ts_abandon), pushes the frame, and when it returns runs
+; the operation in the restart record again on a slow path (never the
+; same native code). With no record (a classify-at-entry operation) it is
+; a SystemError, in T1 and after.
 ; Never returns.
 ts_frame_needed:
         ldx #e_frame & $FFFF
-        jmp ts_raise
+        lda f:rs_op
+        bne @rec
+        ldx #e_frame0 & $FFFF
+@rec:   jmp ts_raise            ; (it abandons the native work)
+
+; Note a restartable operation in the restart record, before its first
+; choke-point call: A = which (opcode + 1, or RS_CALL + builtin index),
+; X = how far vm_ip has moved past the opcode (2 for a call). The one
+; that recorded clears it when it is done (rs_clear).
+; Entry A16 I16; exit A16 I16. A clobbered.
+rs_set: sta f:rs_op
+        phx
+        lda vm_ip
+        sec
+        sbc vm_co
+        sec
+        sbc 1,s
+        sta f:rs_ip
+        plx
+        lda vm_sp
+        sec
+        sbc vm_fp
+        sta f:rs_sp
+        rts
+; Entry A16 I16; exit A16 I16. A clobbered.
+rs_clear:
+        lda #$0000
+        sta f:rs_op
+        rts
 
 ; Iterator kinds: ts_next's table and the type names, in this order.
 IT_RANGE   = 0              ; a = the next value, b = stop, c = step
@@ -1332,6 +1362,14 @@ sq_item1:
         stx t1
         rts
 
+; ts_eq's last case: anything else equals only itself (t0 and t1 differ
+; here). T4 routes an instance with __eq__ from here to ts_frame_needed.
+; Entry A16 I16, ts_eq's type on the stack; exit A16 I16, carry clear.
+eq_other:
+        pla
+        clc
+        rts
+
 ; Carry set when t0 == t1, as Python's ==: ints and bools by value, strs
 ; by their characters; lists, tuples and ranges item by item (recursively,
 ; on the native stack: RecursionError when too deep); anything else only
@@ -1363,9 +1401,7 @@ ts_eq:
         beq @seq
         cmp #TY_TUPLE
         beq @seq
-@no:    pla                     ; anything else: equal only when the same
-        clc                     ; object (T4: an instance with __eq__ goes
-        rts                     ; to ts_frame_needed instead)
+@no:    bra eq_other
 @str:   pla
         jsr str_cmp
         cmp #2
@@ -1771,7 +1807,7 @@ sq_open:
 
 ; ---- list(), tuple() ----------------------------------------------------------
 
-; list(), list(iterable): a new list.
+; list(), list(iterable): a new list. classify-at-entry (ls_extend).
 bi_list:
         lda bi_argc
         cmp #2
@@ -1799,6 +1835,7 @@ bi_list:
 @x:     jmp p0_r0
 
 ; tuple(), tuple(iterable): a tuple (the same one, given a tuple).
+; classify-at-entry (ls_extend, through bi_list).
 bi_tuple:
         lda bi_argc
         cmp #2
@@ -1859,5 +1896,6 @@ e_rangeidx: .byte "IndexError: range object index out of range",0
 e_reprdepth: .byte "RecursionError: maximum recursion depth exceeded while getting the repr of an object",0
 e_cmpdepth: .byte "RecursionError: maximum recursion depth exceeded in comparison",0
 e_frame: .byte "SystemError: a Python frame is needed here",0
+e_frame0: .byte "SystemError: a Python frame is needed outside a restartable operation",0
 e_listargs: .byte "TypeError: list expected at most 1 argument, got ",5,0
 e_tupleargs: .byte "TypeError: tuple expected at most 1 argument, got ",5,0

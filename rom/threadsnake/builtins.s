@@ -88,7 +88,12 @@ bi_str: lda bi_argc
         jmp ts_raise
 @one:   jsr bi_arg0
         jsr str_t0
-        bcc ts_str
+        bcs @same
+        lda #RS_CALL+BI_STR     ; restartable: it prints into the capture,
+        ldx #2                  ; which abandoning discards
+        jsr rs_set
+        bra ts_str
+@same:
         lda t0
         sta r0
         lda t0+2

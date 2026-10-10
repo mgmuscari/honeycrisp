@@ -176,10 +176,13 @@ s_more: .byte "... ",0
 ; Entry A16 I16 (I16 needed: X is the message). Never returns.
 ts_raise:
         MX16
-        lda #ts_stack
-        tcs
-        lda #$0000              ; the records seq_print kept there are gone
-        sta f:rp_head
+        lda f:bin_inpl          ; (the message may name "+=": keep that)
+        beq @plain
+        lda #$8000
+        tsb err_op
+@plain: txy
+        jsr ts_abandon
+        tyx
         jsr ts_err_begin
 @l:     lda a:0,x
         and #$00FF
@@ -214,16 +217,40 @@ ts_raise:
 @type:  jsr ts_typename
         jmp ts_puts
 @op:    lda err_op
-        asl a
+        asl a                   ; (bit 15: augmented, +=)
         tax
         lda op_names,x
         tax
         jsr ts_puts
-        lda f:bin_inpl          ; augmented: +=
-        beq @opx
+        lda err_op
+        bpl @opx
         lda #'='
         jmp ts_putc
 @opx:   rts
+
+; Abandon the native work in progress, for an error (ts_raise) or a
+; Python frame (ts_frame_needed): the native stack, the objects held
+; (gc_tmp), the containers being printed (rp_head), a capture, the
+; augmented-op flag, the restart record. This is the one list of what
+; native work leaves behind; state a later unit adds goes here too.
+; Entry A16 I16; exit A16 I16, S = ts_stack less the return address.
+; A, X clobbered (Y kept).
+ts_abandon:
+        pla                     ; the return address survives the new S
+        tax
+        lda #ts_stack
+        tcs
+        phx
+        lda #$0000
+        sta f:gc_tmpn
+        sta f:rp_head
+        sta f:bin_inpl
+        sta f:rs_op
+        stz cap_n
+        lda ts_flags
+        and #$FFFF-TSF_CAPTURE
+        sta ts_flags
+        rts
 
 ; Start an error message that is printed piece by piece: output goes to
 ; the screen and the serial port again, not to a str being captured.

@@ -66,6 +66,15 @@ bin_inpl   = $032A08        ; nonzero: ts_binary is doing an augmented op
 rp_head    = $032A0A        ; the innermost container being printed (seq_print)
 gc_tmp     = $032A10        ; GC_TMP_N cells: roots for objects being built
 GC_TMP_N   = 16
+; The restart record (containers.s rs_set): the restartable operation
+; running, so that T4 can abandon it for a Python frame and run it again
+; on a slow path. rs_op 0: none (a classify-at-entry one, or nothing).
+rs_op      = $032A50        ; opcode + 1, or RS_CALL + builtin index
+rs_ip      = $032A52        ; the opcode's offset in the code object
+rs_sp      = $032A54        ; the frame's stack top then (offset in the frame)
+RS_CALL    = $0100
+TS_STATE_END = $032A56
+        .assert TS_STATE_END <= nm_text, "Tier 1's state runs into the name text"
         .assert nm_next + NM_MAX*2 <= lx_tok0, "the name chains run into Tier 1's state"
 ; bank $04: bytecode being compiled, and its constants
 cp_code    = $040000        ; bytecode, to $04BFFF
