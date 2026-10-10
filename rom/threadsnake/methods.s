@@ -90,6 +90,8 @@ J_DENOMINATOR = 67
 J_INTERSECTION_UPDATE = 68
 J_DIFFERENCE_UPDATE = 69
 J_SYMDIFF_UPDATE = 70
+J_STRICT   = 71
+J_BASE     = 72
 ; type rows
 MR_LIST    = 0
 MR_TUPLE   = 1
@@ -1051,6 +1053,14 @@ mt_range:
         stx m1
         sty m1+2
         jsr mt_n
+        bra ar_check
+; ... the same for a builtin's arguments (err_name: the builtin):
+; "sorted expected 1 argument, got 0".
+bi_nargs:
+        stx m1
+        sty m1+2
+        lda bi_argc
+ar_check:
         cmp m1
         bcc @few
         cmp m1+2
@@ -1628,7 +1638,17 @@ lm_sort:
         beq @nopos
         ldx #e_sortpos & $FFFF
         jmp ts_raise
-@nopos: lda f:bi_kwc
+@nopos: jsr srt_kw
+        pha
+        jsr lm_self
+        pla
+        jsr srt_list
+        jmp ret_none
+
+; The keywords of list.sort() and sorted(), in sort()'s name: A = 1 for
+; a true reverse=, else 0.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+srt_kw: lda f:bi_kwc
         cmp #3
         bcc @kwn
         sta err_n
@@ -1648,32 +1668,47 @@ lm_sort:
         beq @nokey
 @key:   ldx #e_sortkey & $FFFF
         jmp ts_raise
-@nokey: lda #$0000
-        pha                     ; 1,s: reverse?
-        lda #MT_FIRST+J_REVERSE
+@nokey: lda #MT_FIRST+J_REVERSE
         jsr kw_get
         bcc @fwd
         jsr ts_truth
         beq @fwd
         lda #$0001
-        sta 1,s
-@fwd:   jsr lm_self
+        rts
+@fwd:   lda #$0000
+        rts
+
+; Sort the list t0 (a root) in place, reversed when A = 1: in a copy,
+; written back at the end.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+srt_list:
+        pha                     ; 5,s: reverse?
+        lda t0+2
+        pha
+        lda t0
+        pha                     ; 1,s: the list
         ldy #4
         lda [t0],y
         sta f:srt_n
         cmp #2
         bcs @go
         pla                     ; 0 or 1 items: sorted
-        jmp ret_none
+        pla
+        pla
+        rts
 @go:    jsr ms_buffers          ; srt_a: a copy of the items, srt_b
-        lda 1,s
+        lda 5,s
         beq @sort
         jsr ms_rev_a
 @sort:  jsr ms_sort             ; (srt_a: the result)
-        pla
+        lda 5,s
         beq @back
         jsr ms_rev_a
-@back:  jsr lm_self             ; the items, back in the list
+@back:  pla                     ; the items, back in the list
+        sta t0
+        pla
+        sta t0+2
+        pla
         jsr ts_type
         jsr sq_cells
         lda p2
@@ -1692,13 +1727,12 @@ lm_sort:
         sta t3
         jsr ms_copy
         jsr gc_drop
-        jsr gc_drop
-        jmp ret_none
+        jmp gc_drop
 
 kw_sort: .word MT_FIRST+J_KEY, MT_FIRST+J_REVERSE, 0
 
-; srt_a = a cells object holding a copy of the list t0's srt_n items,
-; srt_b = another of the same size; both held.
+; srt_a = a cells object holding a copy of the srt_n items of the list
+; on srt_list's stack, srt_b = another of the same size; both held.
 ; Entry A16 I16; exit A16 I16. A, X, Y, p0, p1, p2, t3 clobbered.
 ms_buffers:
         lda f:srt_n
@@ -1721,7 +1755,10 @@ ms_buffers:
         sta f:srt_a
         lda p0+2
         sta f:srt_a+2
-        jsr lm_self
+        lda 3,s                 ; t0 = srt_list's list
+        sta t0
+        lda 5,s
+        sta t0+2
         jsr ts_type
         jsr sq_cells            ; (p2 = the list's items)
         lda f:srt_a

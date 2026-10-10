@@ -216,7 +216,10 @@ kw_names:
 bi_names:
         .byte 5,"print", 3,"len", 3,"str", 4,"peek", 4,"poke", 3,"run"
         .byte 7,"monitor", 5,"range", 4,"list", 5,"tuple", 5,"slice", 4,"dict"
-        .byte 3,"set", 9,"frozenset", 4,"hash"
+        .byte 3,"set", 9,"frozenset", 4,"hash", 6,"sorted", 8,"reversed"
+        .byte 9,"enumerate", 3,"zip", 3,"min", 3,"max", 3,"sum", 3,"any"
+        .byte 3,"all", 3,"abs", 10,"isinstance", 4,"repr", 3,"ord", 3,"chr"
+        .byte 2,"id", 3,"int", 4,"bool"
 ; ...then the names of methods and of the attributes and keyword arguments
 ; builtins know (methods.s: MT_FIRST + j is the j-th).
 mt_names:
@@ -238,6 +241,7 @@ mt_names:
         .byte 4,"real", 4,"imag", 9,"numerator", 11,"denominator"
         .byte 19,"intersection_update", 17,"difference_update"
         .byte 27,"symmetric_difference_update"
+        .byte 6,"strict", 4,"base"
         .byte 0
 
 ; ---- integers -------------------------------------------------------------

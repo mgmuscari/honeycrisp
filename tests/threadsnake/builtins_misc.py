@@ -1,0 +1,18 @@
+# abs, isinstance, repr, ord, chr, int, bool
+print(abs(-5), abs(5), abs(0), abs(True), abs(False), abs(-1073741823))
+print(isinstance(1, int), isinstance(True, int), isinstance(1, bool), isinstance(True, bool))
+print(isinstance("a", str), isinstance([], list), isinstance((), tuple), isinstance({}, dict))
+print(isinstance(set(), set), isinstance(frozenset(), frozenset), isinstance(set(), frozenset))
+print(isinstance(range(1), range), isinstance(slice(1), slice), isinstance(None, int), isinstance([], (int, list)))
+print(isinstance(1, (str, (dict, int))), isinstance(1, ()), isinstance("x", (int, bool)))
+print(repr(1), repr("a'b"), repr([1, "x", (2,)]), repr(None), repr('"'), repr({1: "a"}), repr(range(3)))
+print(len(repr("abc")), repr(repr("x")), repr(""), str(repr(5)) + "!")
+print(ord("a"), ord("\n"), ord(" "), ord("~"), chr(65), chr(10) == "\n", chr(0) == "\x00", chr(126))
+print([chr(i) for i in range(97, 102)], "".join([chr(ord(c) + 1) for c in "HAL"]))
+print(int(), int(5), int(-7), int(True), int("42"), int("  -17  "), int("+3"), int("0"))
+print(int("1_000"), int("ff", 16), int("FF", 16), int("0xff", 16), int("0xff", 0), int("0o17", 0), int("0b101", 0))
+print(int("z", 36), int("10", 2), int("777", 8), int("-0x10", 0), int(" 12\n"), int("0", 0), int("00", 0))
+print(int("12", base=5), int("9", 10), int("-1073741824"))
+print(bool(), bool(0), bool(1), bool(""), bool("a"), bool([]), bool([0]), bool(None), bool({}), bool(range(0)))
+x = [1]
+print(id(x) == id(x), id(x) == id([1]), id(None) == id(None), isinstance(id(x), int))

@@ -68,7 +68,14 @@ IT_DICT    = 4              ; a = the dict, b = the next entry, c = its size the
 IT_SET     = 5              ; a = the set, b = the next slot, c = its size then
 IT_DVALUES = 6              ; as IT_DICT, giving the values
 IT_DITEMS  = 7              ; as IT_DICT, giving (key, value) tuples
-IT_N       = 8
+IT_ENUM    = 8              ; iters.s: a = the inner one, b = the count, d = not native
+IT_ZIP     = 9              ; a = a tuple of the inner ones, b = strict, d = not native
+IT_REVSEQ  = 10             ; a = the tuple or str, b = the next index + 1
+IT_REVLIST = 11             ; a = the list, b = the next index + 1
+IT_RDICT   = 12             ; a = the dict, b = the next entry + 1, c = its size then
+IT_RDVALUES = 13            ; as IT_RDICT, giving the values
+IT_RDITEMS = 14             ; as IT_RDICT, giving (key, value) tuples
+IT_N       = 15
 
 ; A = the heap type (TY_*) of t0, with p2 = t0; or $FFFF when t0 is not
 ; a heap object (an int, a name or an immediate).
@@ -283,7 +290,9 @@ ts_next:
         jmp (it_next,x)
 it_next: .word nx_range & $FFFF, nx_seq & $FFFF, nx_seq & $FFFF
         .word nx_str & $FFFF, nx_dict & $FFFF, nx_set & $FFFF
-        .word nx_dict & $FFFF, nx_dict & $FFFF
+        .word nx_dict & $FFFF, nx_dict & $FFFF, nx_enum & $FFFF
+        .word nx_zip & $FFFF, nx_revseq & $FFFF, nx_revlist & $FFFF
+        .word nx_rdict & $FFFF, nx_rdict & $FFFF, nx_rdict & $FFFF
         .assert * - it_next = IT_N * 2, "an iterator kind without a next"
 
 ; range: a is the value, until it reaches stop (from either side).
@@ -442,7 +451,17 @@ nx_str: jsr it_index
 
 it_names: .word ty_rangeit & $FFFF, ty_listit & $FFFF, ty_tupleit & $FFFF
         .word ty_strit & $FFFF, ty_dictit & $FFFF, ty_setit & $FFFF
-        .word ty_dvalit & $FFFF, ty_ditemit & $FFFF
+        .word ty_dvalit & $FFFF, ty_ditemit & $FFFF, ty_enum & $FFFF
+        .word ty_zip & $FFFF, ty_reversed & $FFFF, ty_listrevit & $FFFF
+        .word ty_rdictit & $FFFF, ty_rdvalit & $FFFF, ty_rditemit & $FFFF
+        .assert * - it_names = IT_N * 2, "an iterator kind without a name"
+ty_enum: .byte "enumerate",0
+ty_zip: .byte "zip",0
+ty_reversed: .byte "reversed",0
+ty_listrevit: .byte "list_reverseiterator",0
+ty_rdictit: .byte "dict_reversekeyiterator",0
+ty_rdvalit: .byte "dict_reversevalueiterator",0
+ty_rditemit: .byte "dict_reverseitemiterator",0
 ty_dvalit: .byte "dict_valueiterator",0
 ty_ditemit: .byte "dict_itemiterator",0
 ty_rangeit: .byte "range_iterator",0

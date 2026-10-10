@@ -12,9 +12,15 @@ bi_table:
         .word bi_monitor & $FFFF, bi_range & $FFFF, bi_list & $FFFF
         .word bi_tuple & $FFFF, bi_slice & $FFFF, bi_dict & $FFFF
         .word bi_set & $FFFF, bi_frozenset & $FFFF, bi_hash & $FFFF
+        .word bi_sorted & $FFFF, bi_reversed & $FFFF, bi_enumerate & $FFFF
+        .word bi_zip & $FFFF, bi_min & $FFFF, bi_max & $FFFF, bi_sum & $FFFF
+        .word bi_any & $FFFF, bi_all & $FFFF, bi_abs & $FFFF
+        .word bi_isinstance & $FFFF, bi_repr & $FFFF, bi_ord & $FFFF
+        .word bi_chr & $FFFF, bi_id & $FFFF, bi_toint & $FFFF, bi_tobool & $FFFF
         .assert * - bi_table = BI_N * 2, "a builtin without a routine"
 ; Per builtin: 1 when it takes keyword arguments (methods.s kw_get).
 bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
+        .byte 1, 0, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0
         .assert * - bi_kwok = BI_N, "a builtin without its keyword flag"
 
 
@@ -352,3 +358,597 @@ bi_run:
         lda #RECURSION_LIMIT+1  ; the REPL's frame is not the program's
         sta vm_limit
         jmp vm_push
+
+; ---- abs, isinstance, repr, ord, chr, id, int, bool --------------------------
+
+; abs(x): an int's (a bool's) magnitude; TypeError for anything else.
+bi_abs: jsr bi_one
+        jsr bi_arg0
+        jsr ts_bool2int
+        lda t0
+        lsr a
+        bcc @bad
+        jsr int_untag0
+        lda m0+2
+        bpl @pos
+        jsr int_neg
+@pos:   jmp int_tag             ; (abs(-2**30): OverflowError, 31 bits)
+@bad:   lda t0
+        sta err_a
+        lda t0+2
+        sta err_a+2
+        ldx #e_abs & $FFFF
+        jmp ts_raise
+
+; isinstance(obj, classinfo): classinfo a builtin type (or enumerate,
+; zip, reversed), or a tuple of them, nested; CPython's TypeError at the
+; first thing in it that is not one, if nothing before matched.
+bi_isinstance:
+        ldx #2
+        ldy #2
+        jsr bi_nargs
+        lda #1
+        jsr mt_arg
+        lda t0
+        sta t1
+        lda t0+2
+        sta t1+2
+        jsr bi_arg0
+        jsr is_check
+        jmp ret_bool
+
+; Carry set when t0 is an instance of t1 (as isinstance). t0 kept.
+; Recursive on nested tuples (RecursionError when too deep).
+; Entry A16 I16; exit A16 I16. A, X, Y, p2, t1 clobbered.
+is_check:
+        tsc
+        cmp #TS_STACK_LOW
+        bcs @room
+        ldx #e_isdepth & $FFFF
+        jmp ts_raise
+@bad:   ldx #e_isarg & $FFFF
+        jmp ts_raise
+@room:  lda t1+2
+        bne @tuple
+        lda t1                  ; a builtin?
+        sec
+        sbc #C_BUILTIN
+        bcc @bad
+        cmp #BI_N*4
+        bcs @bad
+        lsr a
+        lsr a
+        tax
+        lda is_types,x
+        and #$00FF
+        beq @bad
+        cmp #IS_INT
+        beq @int
+        cmp #IS_BOOL
+        beq @bool
+        cmp #IS_ITER
+        bcs @iter
+        pha                     ; a heap type
+        jsr ts_type
+        cmp 1,s
+        beq @yes1
+        pla
+        clc
+        rts
+@yes1:  pla
+        sec
+        rts
+@iter:  and #$003F              ; an iterator of that kind
+        pha
+        jsr ts_type
+        cmp #TY_ITER
+        bne @no1
+        ldy #4
+        lda [t0],y
+        cmp 1,s
+        beq @yes1
+@no1:   pla
+        clc
+        rts
+@int:   lda t0                  ; an int or a bool
+        lsr a
+        bcs @yes
+@bool:  lda t0+2
+        bne @no
+        lda t0
+        cmp #C_TRUE
+        beq @yes
+        cmp #C_FALSE
+        beq @yes
+@no:    clc
+        rts
+@yes:   sec
+        rts
+@tuple: jsr ts_type1
+        cmp #TY_TUPLE
+        beq @tup
+        brl @bad
+@tup:
+        lda t1+2                ; each item in turn
+        pha
+        lda t1
+        pha                     ; 3,s: the tuple
+        lda #$0000
+        pha                     ; 1,s: the index
+@l:     lda 3,s
+        sta p2
+        lda 5,s
+        sta p2+2
+        ldy #4
+        lda [p2],y
+        cmp 1,s
+        beq @none
+        lda 1,s
+        asl a
+        asl a
+        adc #8
+        tay
+        lda [p2],y
+        sta t1
+        iny
+        iny
+        lda [p2],y
+        sta t1+2
+        jsr is_check
+        bcs @found
+        lda 1,s
+        inc a
+        sta 1,s
+        bra @l
+@found: pla
+        pla
+        pla
+        sec
+        rts
+@none:  pla
+        pla
+        pla
+        clc
+        rts
+
+IS_INT     = $80
+IS_BOOL    = $81
+IS_ITER    = $40            ; + the iterator kind
+; Per builtin: the type isinstance tests for it (0: not a type).
+is_types:
+        .byte 0, 0, TY_STR, 0, 0, 0, 0, TY_RANGE, TY_LIST, TY_TUPLE
+        .byte TY_SLICE, TY_DICT, TY_SET, TY_FROZENSET, 0
+        .byte 0, IS_ITER+IT_REVSEQ, IS_ITER+IT_ENUM, IS_ITER+IT_ZIP
+        .byte 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, IS_INT, IS_BOOL
+        .assert * - is_types = BI_N, "a builtin without its isinstance type"
+
+; repr(x): a new str of what printing x's repr prints. restartable, as
+; str(): it prints into the capture, which abandoning discards.
+bi_repr:
+        jsr bi_one
+        jsr bi_arg0
+        lda #RS_CALL+BI_REPR
+        ldx #2
+        jsr rs_set
+        stz cap_n
+        lda ts_flags
+        ora #TSF_CAPTURE
+        sta ts_flags
+        jsr ts_print_repr
+        lda ts_flags
+        and #$FFFF-TSF_CAPTURE
+        sta ts_flags
+        jmp ts_str_cap
+
+; ord(c): the byte of a one-character str.
+bi_ord: jsr bi_one
+        jsr bi_arg0
+        jsr str_t0
+        bcc @nstr
+        ldy #4
+        lda [p2],y
+        cmp #1
+        bne @len
+        ldy #6
+        lda [p2],y
+        and #$00FF
+        sec
+        rol a
+        sta r0
+        stz r0+2
+        rts
+@len:   sta err_n
+        ldx #e_ordlen & $FFFF
+        jmp ts_raise
+@nstr:  lda t0
+        sta err_a
+        lda t0+2
+        sta err_a+2
+        ldx #e_ordtype & $FFFF
+        jmp ts_raise
+
+; chr(i): the one-byte str i, 0..255 (strs are bytes: a pinned
+; deviation); CPython's ValueError outside its own range.
+bi_chr: jsr bi_one
+        jsr bi_arg0
+        jsr bi_int
+        lda m0+2
+        bne @big
+        lda m0
+        cmp #256
+        bcs @big
+        jmp str_char
+@big:   lda m0+2
+        bmi @cpy
+        cmp #$0011
+        bcs @cpy
+        ldx #e_chr256 & $FFFF
+        jmp ts_raise
+@cpy:   ldx #e_chrrange & $FFFF
+        jmp ts_raise
+
+; id(x): an object's address; an int is its own id (a pinned deviation).
+bi_id:  jsr bi_one
+        jsr bi_arg0
+        lda t0
+        lsr a
+        bcs @int
+        lda t0
+        sta m0
+        lda t0+2
+        sta m0+2
+        jmp int_tag
+@int:   lda t0
+        sta r0
+        lda t0+2
+        sta r0+2
+        rts
+
+; bool(x=False): True or False by x's truth.
+bi_tobool:
+        ldx #0
+        ldy #1
+        jsr bi_nargs
+        lda bi_argc
+        beq @f
+        jsr bi_arg0
+        jsr ts_truth
+        beq @f
+        sec
+        jmp ret_bool
+@f:     clc
+        jmp ret_bool
+
+; int(x=0) / int(x, base=10): an int (a bool: 0 or 1), or the int a str
+; spells (in_parse); in CPython's order of checks and its words.
+bi_toint:
+        ldx #0
+        ldy #2
+        jsr bi_nargs
+        lda #2
+        jsr bi_atmost
+        ldx #kw_int & $FFFF
+        jsr kw_only
+        lda bi_argc
+        cmp #2
+        bcc @kwb
+        lda #1
+        jsr mt_arg
+        bra @base
+@kwb:   lda #MT_FIRST+J_BASE
+        jsr kw_get
+        bcs @base
+        lda bi_argc
+        bne @one
+        lda #$0001              ; int(): 0
+        sta r0
+        stz r0+2
+        rts
+@one:   jsr bi_arg0
+        jsr ts_bool2int
+        lda t0
+        lsr a
+        bcc @nint
+        lda t0
+        sta r0
+        lda t0+2
+        sta r0+2
+        rts
+@nint:  jsr str_t0
+        bcc @type
+        lda #10
+        jmp in_parse
+@type:  lda t0
+        sta err_a
+        lda t0+2
+        sta err_a+2
+        ldx #e_inttype & $FFFF
+        jmp ts_raise
+@base:  lda bi_argc
+        bne @hasx
+        ldx #e_intmissing & $FFFF
+        jmp ts_raise
+@hasx:  jsr bi_int              ; the base: an int, 0 or 2..36
+        lda m0+2
+        bne @badb
+        lda m0
+        beq @b0
+        cmp #1
+        beq @badb
+        cmp #37
+        bcs @badb
+@b0:    pha
+        jsr bi_arg0
+        jsr str_t0
+        bcs @parse
+        ldx #e_intbase & $FFFF
+        jmp ts_raise
+@parse: pla
+        jmp in_parse
+@badb:  ldx #e_intbadbase & $FFFF
+        jmp ts_raise
+
+kw_int: .word MT_FIRST+J_BASE, 0
+
+IN_DIG     = $01            ; in_parse's flags (t3): a digit seen,
+IN_US      = $02            ; the last character an underscore,
+IN_DEC0    = $04            ; base 0 read as decimal,
+IN_LZ      = $08            ; ... and its first digit a 0
+IN_BIG     = $10            ; past 31 bits
+
+; r0 = the int the str t0 spells in base A (0: by its prefix), as
+; CPython's int() reads it: whitespace around it, a sign, a 0x / 0o / 0b
+; prefix (base 0, or the matching base), underscores between digits.
+; ValueError "invalid literal for int() with base N: 'text'"; past 31
+; bits, OverflowError.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+in_parse:
+        sta m1
+        stz m1+2
+        sta err_n               ; (the base as given, for the message)
+        jsr str_t0
+        ldy #4
+        lda [p2],y
+        sta t2                  ; t2: the length
+        lda p2
+        clc
+        adc #6
+        sta p1
+        lda p2+2
+        adc #0
+        sta p1+2
+        stz t3                  ; the flags
+        stz t2+2                ; 1: negative
+        stz m0
+        stz m0+2
+        ldy #$0000
+        jsr in_ws
+        cpy t2
+        bne @c0
+        brl @bad
+@c0:    lda [p1],y
+        and #$00FF
+        cmp #'+'
+        beq @sign
+        cmp #'-'
+        bne @pfx
+        inc t2+2
+@sign:  iny
+@pfx:   tya                     ; a prefix: 0 then x, o or b
+        inc a
+        cmp t2
+        bcs @nopfx
+        lda [p1],y
+        and #$00FF
+        cmp #'0'
+        bne @nopfx
+        iny
+        lda [p1],y
+        dey
+        and #$00DF              ; (upper case)
+        ldx #16
+        cmp #'X'
+        beq @pk
+        ldx #8
+        cmp #'O'
+        beq @pk
+        ldx #2
+        cmp #'B'
+        bne @nopfx
+@pk:    lda m1                  ; base 0 takes any; another its own
+        beq @take
+        txa
+        cmp m1
+        bne @nopfx
+@take:  stx m1
+        iny
+        iny
+        bra @digits0
+@nopfx: lda m1
+        bne @digits
+        lda #10
+        sta m1
+        lda #IN_DEC0
+        tsb t3
+@digits:
+        lda #$0000              ; no prefix: an underscore can't lead
+        bra @dgo
+@digits0:
+        lda #$0001              ; after a prefix: it can
+@dgo:   pha                     ; 1,s: an underscore allowed now
+@l:     cpy t2
+        bne @c1
+        brl @end
+@c1:    lda [p1],y
+        and #$00FF
+        cmp #'_'
+        bne @dig
+        lda 1,s
+        bne @c2
+        brl @bad1
+@c2:
+        lda #$0000
+        sta 1,s
+        lda #IN_US
+        tsb t3
+        iny
+        bra @l
+@dig:   jsr in_digit            ; A = its value, or $FF
+        cmp m1
+        bcs @end
+        pha
+        lda #IN_US
+        trb t3
+        lda #$0001
+        sta 3,s
+        lda t3                  ; base 0 decimal: 0 first, then only 0s
+        and #IN_DEC0
+        beq @acc
+        lda t3
+        and #IN_DIG
+        bne @lz
+        lda 1,s
+        bne @acc
+        lda #IN_LZ
+        tsb t3
+        bra @acc
+@lz:    lda t3
+        and #IN_LZ
+        beq @acc
+        lda 1,s
+        beq @acc
+        pla
+        bra @bad1
+@acc:   lda #IN_DIG
+        tsb t3
+        lda t3
+        and #IN_BIG
+        bne @skip
+        phy
+        jsr umul32              ; m0 = m0 * base + the digit
+        ply
+        lda mp+4
+        ora mp+6
+        bne @big
+        lda mp
+        clc
+        adc 1,s
+        sta m0
+        lda mp+2
+        adc #0
+        sta m0+2
+        cmp #$4000              ; past 2^30: too big whatever the sign
+        bcc @skip
+        bne @big
+        lda m0
+        beq @skip
+@big:   lda #IN_BIG
+        tsb t3
+@skip:  pla
+        iny
+        brl @l
+@end:   pla
+        lda t3                  ; a digit, and not an underscore last
+        and #IN_US
+        bne @bad
+        lda t3
+        and #IN_DIG
+        beq @bad
+        jsr in_ws
+        cpy t2
+        bne @bad
+        lda t3
+        and #IN_BIG
+        bne @ovf
+        lda t2+2
+        beq @plus
+        jsr int_neg
+        jmp int_tag
+@plus:  lda m0+2                ; 2^30 itself only negative
+        cmp #$4000
+        bcs @ovf
+        jmp int_tag
+@ovf:   ldx #e_overflow & $FFFF
+        jmp ts_raise
+@bad1:  pla
+@bad:   jmp in_bad
+
+; Y past the whitespace at [p1],y (t2 characters).
+; Entry A16 I16; exit A16 I16. A clobbered.
+in_ws:  cpy t2
+        beq @x
+        lda [p1],y
+        and #$00FF
+        jsr ss_isspace
+        bcc @x
+        iny
+        bra in_ws
+@x:     rts
+
+; A = the value of the digit or letter A (0-35), or $FF.
+; Entry A16 I16; exit A16 I16.
+in_digit:
+        cmp #'0'
+        bcc @no
+        cmp #'9'+1
+        bcs @alpha
+        sbc #'0'-1              ; (carry clear: - '0')
+        rts
+@alpha: and #$00DF
+        cmp #'A'
+        bcc @no
+        cmp #'Z'+1
+        bcs @no
+        sbc #'A'-11             ; (carry clear: - 'A' + 10)
+        rts
+@no:    lda #$00FF
+        rts
+
+; ValueError for the str t0, with at most 200 characters of its repr
+; (CPython's %.200R). Printed piece by piece: the repr is captured first,
+; then cut.
+; Never returns.
+in_bad: jsr ts_abandon
+        stz cap_n
+        lda ts_flags
+        ora #TSF_CAPTURE
+        sta ts_flags
+        jsr ts_print_repr
+        jsr ts_err_begin        ; (the capture ends)
+        ldx #s_intlit & $FFFF
+        jsr ts_puts
+        lda err_n
+        jsr ts_putdec
+        lda #':'
+        jsr ts_putc
+        lda #' '
+        jsr ts_putc
+        lda cap_n
+        cmp #200
+        bcc @n
+        lda #200
+@n:     sta cap_n
+        ldx #$0000
+@l:     cpx cap_n
+        beq @x
+        lda f:cap_buf,x
+        and #$00FF
+        phx
+        jsr ts_putc
+        plx
+        inx
+        bra @l
+@x:     jmp ts_err_end
+
+s_intlit: .byte "ValueError: invalid literal for int() with base ",0
+e_abs:  .byte "TypeError: bad operand type for abs(): '",2,"'",0
+e_isarg: .byte "TypeError: isinstance() arg 2 must be a type, a tuple of types, or a union",0
+e_isdepth: .byte "RecursionError: maximum recursion depth exceeded in __instancecheck__",0
+e_ordlen: .byte "TypeError: ord() expected a character, but string of length ",5," found",0
+e_ordtype: .byte "TypeError: ord() expected string of length 1, but ",2," found",0
+e_chr256: .byte "ValueError: chr() arg not in range(256)",0
+e_chrrange: .byte "ValueError: chr() arg not in range(0x110000)",0
+e_inttype: .byte "TypeError: int() argument must be a string, a bytes-like object or a real number, not '",2,"'",0
+e_intmissing: .byte "TypeError: int() missing string argument",0
+e_intbase: .byte "TypeError: int() can't convert non-string with explicit base",0
+e_intbadbase: .byte "ValueError: int() base must be >= 2 and <= 36, or 0",0

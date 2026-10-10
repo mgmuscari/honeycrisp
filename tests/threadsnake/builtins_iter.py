@@ -1,0 +1,41 @@
+# sorted, reversed, enumerate and zip
+print(sorted([3, 1, 2]), sorted((5, -1, 5, 0)), sorted("hello"), sorted([]))
+print(sorted({9, 1, 17, 4}), sorted({"b": 1, "a": 2}), sorted(range(5, 0, -1)))
+print(sorted([3, 1, 2], reverse=True), sorted(["b", "A", "a"], reverse=1))
+print(sorted([(2, "b"), (1, "z"), (2, "a")]), sorted([[2], [1, 5], [1]]))
+xs = [4, 2, 8]
+ys = sorted(xs)
+print(xs, ys, xs is ys)
+print(sorted([x * x for x in [3, -1, 2]]))
+print(list(reversed([1, 2, 3])), list(reversed((4, 5))), list(reversed("abc")))
+print(list(reversed(range(5))), list(reversed(range(1, 10, 3))), list(reversed(range(10, 0, -4))))
+print(list(reversed(range(0))), list(reversed([])), tuple(reversed(range(-3, 3, 2))))
+d = {"x": 1, "y": 2, "z": 3}
+print(list(reversed(d)), list(reversed(d.keys())), list(reversed(d.values())), list(reversed(d.items())))
+del d["y"]
+print(list(reversed(d)))
+r = reversed([1, 2, 3, 4])
+print(list(r), list(r))
+print(list(enumerate("abc")), list(enumerate([10, 20], 5)), list(enumerate([], 3)))
+print(list(enumerate(["a", "b"], start=-1)), list(enumerate(range(3), True)))
+for i, (a, b) in enumerate(zip("xy", [1, 2])):
+    print(i, a, b)
+print(list(zip([1, 2, 3], "ab")), list(zip()), list(zip([1, 2])), list(zip(range(3), range(10), "abcd")))
+print(dict(zip("abc", range(3))), list(zip({1: 2}, {3: 4})))
+print(list(zip([1, 2], [3, 4], strict=True)), list(zip(strict=False)))
+it = reversed([5, 4, 3, 2, 1])
+print(list(zip(it, it)))
+e = enumerate([7, 8])
+print(list(e), list(e))
+z = zip([1], [2])
+print(list(z), list(z))
+print([(i, c) for i, c in enumerate(reversed("hey"))], [a + b for a, b in zip([1, 2], [10, 20])])
+print(sorted(set(enumerate([5, 5]))), tuple(zip("ab", "cd")))
+L = [1, 2, 3]
+rv = reversed(L)
+L.pop()
+print(list(rv))
+L = [1, 2, 3]
+rv = reversed(L)
+L.append(4)
+print(list(rv))

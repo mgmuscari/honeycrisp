@@ -284,13 +284,15 @@ ts_err_end:
         jsr ts_putc
         jmp ts_repl
 
-; Print A (0-1023) in decimal.
+; Print A (0-65535) in decimal.
 ; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
 ts_putdec:
         sec
         rol a
         sta t0
-        stz t0+2
+        lda #$0000
+        rol a
+        sta t0+2
         jmp int_print
 
 ; Print "s" unless A is 1.

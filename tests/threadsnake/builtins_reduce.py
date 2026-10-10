@@ -1,0 +1,12 @@
+# min, max, sum, any, all
+print(min([3, 1, 2]), max([3, 1, 2]), min(4, -2), max(4, -2, 9), min("hello"), max("hello"))
+print(min((2, 1), (1, 9)), max([[1, 2], [1, 3]]), min({5, 3, 8}), max({"b": 1, "a": 2}))
+print(min([], default=7), max([], default=None), min([2], default=0), max(range(10)))
+print(min(range(3, 9, 2)), max(range(-5, 0)), min([True, 0]), max([1, True]), max([True, 1]))
+print(max("b", "abc", "B"), min(["x"], ["x", "y"]), max(range(1000)))
+print(sum([1, 2, 3]), sum([]), sum(range(101)), sum([1, 2], 10), sum([[1], [2, 3]], []))
+print(sum([(1,), (2,)], ()), sum([True, True, 3]), sum(range(10), start=5), sum({1: 0, 2: 0}))
+print(sum(range(46000)), sum([-5, 5]), sum([x for x in range(10) if x % 2]))
+print(any([]), all([]), any([0, "", None]), any([0, 1]), all([1, "a", [0]]), all([1, 0, 1]))
+print(any(range(0)), all(range(1, 5)), any("a"), all(""), any({0: 1}), all({0}))
+print(any([x > 3 for x in [1, 5]]), all([x > 3 for x in [4, 5]]))

@@ -34,6 +34,7 @@ rom_files!(
     "threadsnake/dicts.s",
     "threadsnake/sets.s",
     "threadsnake/strings.s",
+    "threadsnake/iters.s",
 );
 
 /// `SOURCE` line number (1-based) -> "file:line".
@@ -403,13 +404,21 @@ mod tests {
     #[test]
     fn ctrl_c_stops_a_long_native_loop() {
         let mut r = crate::threadsnake::Repl::boot().unwrap();
-        for prog in ["x = list(range(100000000))\n", "x = tuple(range(100000000))\n"] {
+        for prog in [
+            "x = list(range(100000000))\n",
+            "x = tuple(range(100000000))\n",
+            "x = all(range(1, 1000000000))\n",
+            "x = max(range(1000000000))\n",
+            "x = sum(range(1000000000), -500000000)\n",
+            "x = list(enumerate(zip(range(100000000), range(100000000))))\n",
+        ] {
             r.load_program(prog).unwrap();
             for c in b"run()\r" {
                 r.press(*c);
             }
             r.frames(20);
             r.press(3);
+            r.frames(5); // (stopped before 1+1 is typed, wherever in a frame)
             assert_eq!(r.exec("1+1", 400).unwrap().text, "KeyboardInterrupt\n>>> 2\n", "{prog}");
         }
     }

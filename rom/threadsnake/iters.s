@@ -1,0 +1,1220 @@
+; =====================================================================
+; The builtins over iterables: sorted, reversed, enumerate, zip, min,
+; max, sum, any, all; and the iterators the middle four make.
+;
+; enumerate and zip step other iterators. They decide at construction
+; whether they step natively (it_native): one inner iterator that does
+; not makes the whole one not, so ls_extend's "always or never" holds for
+; them too (mailbox #11b). In T1 every iterator steps natively.
+;
+; A loop here over an iterable is restartable when the builtin made the
+; iterator itself (it only reads, or builds a new object), and
+; classify-at-entry when it was given one: bi_rs notes which.
+; =====================================================================
+
+; ---- helpers -----------------------------------------------------------------
+
+; Note in the restart record that builtin A, about to iterate t0, can be
+; run again from the start (t0 is not an iterator), or that it cannot
+; (rs_clear: stepping an iterator can't be taken back).
+; Entry A16 I16; exit A16 I16. A, X, p2 clobbered.
+bi_rs:  pha
+        jsr ts_type
+        cmp #TY_ITER
+        beq @it
+        pla
+        clc
+        adc #RS_CALL
+        ldx #2
+        jmp rs_set
+@it:    pla
+        jmp rs_clear
+
+; r0 = an iterator over t0, held (p0).
+; Entry A16 I16; exit A16 I16. A, X, Y, p0, p2 clobbered.
+it_hold:
+        jsr ts_iter
+        jmp p0_hold
+
+; t0 = hold A back from the newest (0: the newest) / hold A = r0.
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+hd_t0:  jsr hd_x
+        lda f:gc_tmp,x
+        sta t0
+        lda f:gc_tmp+2,x
+        sta t0+2
+        rts
+hd_set: jsr hd_x
+        lda r0
+        sta f:gc_tmp,x
+        lda r0+2
+        sta f:gc_tmp+2,x
+        rts
+; X = the gc_tmp offset of hold A back from the newest.
+hd_x:   asl a
+        asl a
+        eor #$FFFF
+        sec
+        adc f:gc_tmpn
+        sec
+        sbc #4
+        tax
+        rts
+
+; The next item of the iterator in hold A back (vm_poll first: these
+; loops can run long): carry set and r0 = it; carry clear when there
+; are no more. A Python frame needed (none in T1) leaves through
+; ts_frame_needed.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+hd_next:
+        pha
+        jsr vm_poll
+        pla
+        jsr hd_t0
+        jsr ts_next
+        bcs @x
+        tax
+        bne @frame
+        clc
+@x:     rts
+@frame: jmp ts_frame_needed
+
+; Carry set when the iterator t0 steps natively: every T1 kind, and an
+; enumerate or zip whose inner iterators all do (its d cell 0).
+; Entry A16 I16; exit A16 I16. A, Y clobbered.
+it_native:
+        ldy #4
+        lda [t0],y
+        cmp #IT_ENUM
+        beq @d
+        cmp #IT_ZIP
+        bne @yes
+@d:     ldy #20
+        lda [t0],y
+        beq @yes
+        clc
+        rts
+@yes:   sec
+        rts
+
+; The iterator p0 (just made, of kind enumerate or zip) does not step
+; natively when the iterator t0 does not: d = 1.
+; Entry A16 I16; exit A16 I16. A, Y clobbered.
+it_inherit:
+        jsr it_native
+        bcs @x
+        lda #$0001
+        ldy #20
+        sta [p0],y
+@x:     rts
+
+; TypeError unless there is exactly one argument: "any() takes exactly
+; one argument (2 given)".
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+bi_one: lda bi_argc
+        cmp #1
+        bne @err
+        rts
+@err:   sta err_n
+        ldx #e_bione & $FFFF
+        jmp ts_raise
+
+; TypeError when there are more than A arguments, keywords included:
+; "sum() takes at most 2 arguments (3 given)".
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+bi_atmost:
+        sta err_b
+        stz err_b+2
+        lda bi_argc
+        clc
+        adc f:bi_kwc
+        cmp err_b
+        beq @x
+        bcc @x
+        sta err_n
+        ldx #e_atmostn & $FFFF
+        jmp ts_raise
+@x:     rts
+
+; ---- sorted ------------------------------------------------------------------
+
+; sorted(iterable, /, *, key=None, reverse=False): a new list of its
+; items, sorted as list.sort sorts. restartable unless given an iterator
+; (bi_rs): the list is new, and the sort writes it back at the end.
+bi_sorted:
+        ldx #1
+        ldy #1
+        jsr bi_nargs
+        jsr bi_arg0
+        lda #BI_SORTED
+        jsr bi_rs
+        jsr bi_listof           ; the list, held
+        jsr srt_kw              ; (CPython takes the items first)
+        pha
+        lda #0
+        jsr hd_t0
+        pla
+        jsr srt_list
+        jsr st_newest
+        jmp gc_drop
+
+; p0 = r0 = a new list of the items of t0, held. classify-at-entry
+; (ls_extend).
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+bi_listof:
+        lda t0
+        sta t1
+        lda t0+2
+        sta t1+2
+        lda #0
+        jsr ls_new
+        jsr gc_hold
+        jsr p0_p1
+        jsr ls_extend
+        jsr st_newest
+        lda r0
+        sta p0
+        lda r0+2
+        sta p0+2
+        rts
+; p1 = p0.
+p0_p1:
+        lda p0
+        sta p1
+        lda p0+2
+        sta p1+2
+        rts
+
+; ---- reversed ----------------------------------------------------------------
+
+; reversed(seq): a list's list_reverseiterator, a tuple's or str's
+; reversed object, a range's range_iterator running backwards, a dict's
+; or a dict view's reverse iterator. TypeError for anything else (a set,
+; an iterator): "'set' object is not reversible".
+bi_reversed:
+        ldx #1
+        ldy #1
+        jsr bi_nargs
+        jsr bi_arg0
+        jsr ts_type
+        ldx #IT_REVLIST
+        cmp #TY_LIST
+        beq @seq
+        ldx #IT_REVSEQ
+        cmp #TY_TUPLE
+        beq @seq
+        cmp #TY_STR
+        beq @str
+        cmp #TY_RANGE
+        bne @nrg
+        jmp rg_reversed
+@nrg:   cmp #TY_DICT
+        beq @dict
+        cmp #TY_VIEW
+        beq @view
+        lda t0
+        sta err_a
+        lda t0+2
+        sta err_a+2
+        ldx #e_notrev & $FFFF
+        jmp ts_raise
+@str:   ldy #4                  ; a str: its length
+        lda [t0],y
+        bra @len
+@seq:   phx
+        jsr sq_cells
+        plx
+@len:   phx                     ; b = the length: the items left
+        pha
+        lda 3,s
+        jsr it_new
+        pla
+        sec
+        rol a
+        ldy #12
+        sta [p0],y
+        pla
+        jmp it_seta
+@view:  jsr vw_kind             ; (t3 = its dict)
+        clc
+        adc #IT_RDICT
+        tax
+        lda t3
+        sta t0
+        lda t3+2
+        sta t0+2
+        bra @rd
+@dict:  ldx #IT_RDICT
+@rd:    txa                     ; a = the dict, b = its entries (the next
+        jsr it_new              ; index + 1), c = its size then
+        ldy #6
+        lda [t0],y
+        sec
+        rol a
+        ldy #12
+        sta [p0],y
+        ldy #4
+        lda [t0],y
+        sec
+        rol a
+        ldy #16
+        sta [p0],y
+; a = t0, r0 = the iterator p0.
+; Entry A16 I16; exit A16 I16. A, Y clobbered.
+it_seta:
+        ldy #8
+        lda t0
+        sta [p0],y
+        iny
+        iny
+        lda t0+2
+        sta [p0],y
+        jmp p0_r0
+
+; reversed(range): a range_iterator from the last value down by the
+; step, to start - step (as CPython's range_reverse; a stop past 31 bits
+; is an OverflowError, as every int result is).
+; Entry A16 I16 (p2 = t0 = the range); exit A16 I16.
+rg_reversed:
+        jsr rg_len              ; m0 = its length
+        lda m0
+        ora m0+2
+        bne @some
+        lda #IT_RANGE           ; empty: 0 to 0
+        jsr it_new
+        lda #$0001
+        ldy #8
+        sta [p0],y
+        ldy #12
+        sta [p0],y
+        lda #$0003
+        ldy #16
+        sta [p0],y
+        jmp p0_r0
+@some:  lda m0                  ; m0 = length - 1
+        sec
+        sbc #1
+        sta m0
+        lda m0+2
+        sbc #0
+        sta m0+2
+        ldy #12                 ; m1 = |step|
+        lda [t0],y
+        sta t1
+        ldy #14
+        lda [t0],y
+        sta t1+2
+        jsr int_untag1
+        lda m1+2
+        pha                     ; 1,s: the step's sign
+        bpl @pos
+        jsr rg_neg1
+@pos:   jsr umul32              ; mp = (length - 1) * |step|
+        pla
+        bpl @add
+        lda #$0000              ; (a negative step: subtract)
+        sec
+        sbc mp
+        sta mp
+        lda #$0000
+        sbc mp+2
+        sta mp+2
+@add:   ldy #4                  ; m0 = start + that: the last value
+        lda [t0],y
+        sta t1
+        ldy #6
+        lda [t0],y
+        sta t1+2
+        jsr int_untag1
+        lda m1
+        clc
+        adc mp
+        sta m0
+        lda m1+2
+        adc mp+2
+        sta m0+2
+        lda #IT_RANGE
+        jsr it_new
+        jsr gc_hold
+        jsr int_tag             ; a = the last value
+        ldy #8
+        jsr rg_put
+        ldy #12                 ; c = -step
+        lda [t0],y
+        sta t1
+        ldy #14
+        lda [t0],y
+        sta t1+2
+        jsr int_untag1
+        jsr rg_neg1
+        lda m1
+        sta m0
+        lda m1+2
+        sta m0+2
+        jsr int_tag
+        ldy #16
+        jsr rg_put
+        ldy #4                  ; b = start - step
+        lda [t0],y
+        sta t1
+        ldy #6
+        lda [t0],y
+        sta t1+2
+        jsr int_untag1
+        lda m1
+        sta m0
+        lda m1+2
+        sta m0+2
+        ldy #12
+        lda [t0],y
+        sta t1
+        ldy #14
+        lda [t0],y
+        sta t1+2
+        jsr int_untag1
+        lda m0
+        sec
+        sbc m1
+        sta m0
+        lda m0+2
+        sbc m1+2
+        sta m0+2
+        jsr int_tag
+        ldy #12
+        jsr rg_put
+        jsr st_newest
+        jmp gc_drop
+; m1 = -m1.
+rg_neg1:
+        lda #$0000
+        sec
+        sbc m1
+        sta m1
+        lda #$0000
+        sbc m1+2
+        sta m1+2
+        rts
+; The newest hold's cell at Y = r0.
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+rg_put: lda f:gc_tmpn
+        tax
+        lda f:gc_tmp-4,x
+        sta p0
+        lda f:gc_tmp-2,x
+        sta p0+2
+        lda r0
+        sta [p0],y
+        iny
+        iny
+        lda r0+2
+        sta [p0],y
+        rts
+
+; reversed list: b = the next index + 1, while that index is below the
+; list's length (CPython's listreviter: a list that shrank ends it).
+nx_revlist:
+        jsr it_index
+        beq nx_rvfin
+        dec a
+        sta t1
+        jsr it_seq
+        lda [p2]
+        and #$00FF
+        jsr sq_cells
+        cmp t1
+        beq nx_rvfin
+        bcc nx_rvfin
+        lda t1
+        asl a
+        asl a
+        tay
+        lda [p2],y
+        sta r0
+        iny
+        iny
+        lda [p2],y
+        sta r0+2
+; b = t1 (the index just given), carry set.
+nx_rvback:
+        lda t1
+        sec
+        rol a
+        ldy #12
+        sta [t0],y
+        sec
+        rts
+; finished: a = 0, b = 0.
+nx_rvfin:
+        jsr it_finish
+        ldy #12
+        lda #$0001
+        sta [t0],y
+        jmp nx_done
+
+; reversed tuple or str: as nx_revlist (they do not change).
+nx_revseq:
+        jsr it_index
+        beq nx_rvfin
+        jsr it_seq
+        lda [p2]
+        and #$00FF
+        cmp #TY_STR
+        beq @str
+        lda t0
+        sta p2
+        lda t0+2
+        sta p2+2
+        jmp nx_revlist
+@str:   lda t0
+        sta p2
+        lda t0+2
+        sta p2+2
+        jsr it_index
+        dec a
+        sta t1
+        jsr it_seq
+        lda t1
+        clc
+        adc #6
+        tay
+        lda [p2],y
+        jsr str_char
+        bra nx_rvback
+
+; reversed dict: b = the next index + 1, down over the live entries;
+; the size check as the forward one (ht_itcheck), but no "keys
+; changed" count (CPython's dictreviter has none either).
+nx_rdict:
+        jsr ht_itcheck
+        bcs @done
+@l:     jsr it_index
+        beq @fin
+        dec a
+        sta t1
+        sec                     ; b = it
+        rol a
+        ldy #12
+        sta [t0],y
+        ldy #10
+        lda [t3],y
+        beq @fin
+        ldy #6                  ; (past its entries now: none there)
+        lda t1
+        cmp [t3],y
+        bcs @dead
+        jsr ht_ptrs
+        lda t1
+        jsr ent_off
+        clc
+        adc #4
+        tay
+        lda [p2],y
+        sta r0
+        iny
+        iny
+        lda [p2],y
+        sta r0+2
+        ora r0
+        bne @live
+@dead:  lda t0                  ; deleted: the one before
+        sta p2
+        lda t0+2
+        sta p2+2
+        bra @l
+@live:  jsr dt_yield
+        jsr ht_itdone
+        sec
+        rts
+@fin:   jsr it_finish
+@done:  jsr ht_itdone
+        jmp nx_done
+
+; ---- enumerate ---------------------------------------------------------------
+
+; enumerate(iterable, start=0): a = its iterator, b = the count, d = 1
+; when it does not step natively.
+bi_enumerate:
+        lda #2
+        jsr bi_atmost
+        jsr en_kw
+        lda bi_argc
+        bne @arg
+        ldx #e_enumarg & $FFFF
+        jmp ts_raise
+@arg:   lda #$0001              ; the start: 0, or the second argument,
+        sta t2                  ; or start=
+        stz t2+2
+        lda bi_argc
+        cmp #2
+        bcc @kw
+        lda #1
+        jsr mt_arg
+        bra @st
+@kw:    lda #MT_FIRST+J_START
+        jsr kw_get
+        bcc @go
+@st:    jsr bi_int              ; (a bool counts)
+        jsr int_tag
+        lda r0
+        sta t2
+        lda r0+2
+        sta t2+2
+@go:    lda t2+2
+        pha
+        lda t2
+        pha
+        jsr bi_arg0
+        jsr it_hold
+        lda #IT_ENUM
+        jsr it_new
+        pla
+        ldy #12
+        sta [p0],y
+        pla
+        ldy #14
+        sta [p0],y
+        jsr st_newest           ; t0 = the inner one
+        lda r0
+        sta t0
+        lda r0+2
+        sta t0+2
+        jsr it_inherit
+        jsr it_seta
+        jmp gc_drop
+
+; enumerate's keywords: start= only, else CPython's "'x' is an invalid
+; keyword argument for enumerate()".
+; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
+en_kw:  lda f:bi_kwt
+        sta p2
+        lda f:bi_kwt+2
+        sta p2+2
+        ldy #8
+        lda f:bi_kwc
+        tax
+@l:     dex
+        bmi @x
+        lda [p2],y
+        lsr a
+        lsr a
+        cmp #MT_FIRST+J_START
+        bne @bad
+        iny
+        iny
+        iny
+        iny
+        bra @l
+@bad:   sta err_n
+        ldx #e_enumkw & $FFFF
+        jmp ts_raise
+@x:     rts
+
+; enumerate: (count, item) for each item of a.
+nx_enum:
+        ldy #20
+        lda [p2],y
+        beq @nat
+        clc                     ; (A <> 0: a frame is needed)
+        rts
+@nat:   lda t0+2                ; (t0 kept)
+        pha
+        lda t0
+        pha
+        ldy #8
+        lda [p2],y
+        tax
+        ldy #10
+        lda [p2],y
+        sta t0+2
+        stx t0
+        jsr ts_next
+        ply
+        sty t0
+        ply
+        sty t0+2
+        bcs @item
+        ora #$0000              ; (A: 0, or a frame is needed; Z by A)
+        rts
+@item:  lda r0                  ; the item, held while the tuple is made
+        sta p0
+        lda r0+2
+        sta p0+2
+        jsr gc_hold
+        lda #2
+        jsr tp_new
+        ldy #12                 ; (count, item)
+        lda [t0],y
+        ldy #8
+        sta [p0],y
+        ldy #14
+        lda [t0],y
+        ldy #10
+        sta [p0],y
+        lda f:gc_tmpn
+        tax
+        lda f:gc_tmp-4,x
+        ldy #12
+        sta [p0],y
+        lda f:gc_tmp-2,x
+        ldy #14
+        sta [p0],y
+        jsr gc_drop
+        ldy #12                 ; the count goes up
+        lda [t0],y
+        clc
+        adc #2
+        sta [t0],y
+        ldy #14
+        lda [t0],y
+        adc #0
+        bvs @ovf
+        sta [t0],y
+        jsr p0_r0
+        sec
+        rts
+@ovf:   ldx #e_overflow & $FFFF
+        jmp ts_raise
+
+; ---- zip ---------------------------------------------------------------------
+
+; zip(*iterables, strict=False): a = a tuple of their iterators, b =
+; strict (a bool), d = 1 when one of them does not step natively.
+bi_zip:
+        lda f:bi_kwc
+        cmp #2
+        bcc @kw
+        sta err_n
+        ldx #e_zipkw & $FFFF
+        jmp ts_raise
+@kw:    ldx #kw_zip & $FFFF
+        jsr kw_only
+        lda #C_FALSE
+        sta t2
+        lda #MT_FIRST+J_STRICT
+        jsr kw_get
+        bcc @nos
+        jsr ts_truth
+        beq @nos
+        lda #C_TRUE
+        sta t2
+@nos:   lda t2
+        pha                     ; 3,s: strict
+        lda bi_argc
+        jsr tp_new              ; the iterators: None until made
+        ldy #8
+@z:     tya
+        lsr a
+        lsr a
+        dec a
+        dec a
+        cmp bi_argc
+        beq @made
+        lda #C_NONE
+        sta [p0],y
+        iny
+        iny
+        lda #$0000
+        sta [p0],y
+        iny
+        iny
+        bra @z
+@made:  jsr gc_hold
+        lda #$0000
+        pha                     ; 1,s: the next argument
+@a:     lda 1,s
+        cmp bi_argc
+        beq @all
+        jsr mt_arg
+        jsr ts_iter
+        lda #0
+        jsr hd_t0
+        lda 1,s
+        asl a
+        asl a
+        adc #8
+        tay
+        lda r0
+        sta [t0],y
+        iny
+        iny
+        lda r0+2
+        sta [t0],y
+        lda 1,s
+        inc a
+        sta 1,s
+        bra @a
+@all:   pla
+        lda #IT_ZIP
+        jsr it_new
+        pla                     ; b = strict
+        ldy #12
+        sta [p0],y
+        lda #0                  ; d: from each
+        jsr hd_t0
+        ldy #4
+        lda [t0],y
+        asl a
+        asl a
+        adc #8
+        pha
+        ldy #8
+@n:     tya
+        cmp 1,s
+        beq @done
+        phy
+        lda [t0],y              ; (t0: the tuple; the inner one in t1)
+        sta t1
+        iny
+        iny
+        lda [t0],y
+        sta t1+2
+        lda t0+2
+        pha
+        lda t0
+        pha
+        lda t1
+        sta t0
+        lda t1+2
+        sta t0+2
+        jsr it_inherit
+        pla
+        sta t0
+        pla
+        sta t0+2
+        ply
+        iny
+        iny
+        iny
+        iny
+        bra @n
+@done:  pla
+        jsr it_seta             ; a = the tuple (t0)
+        jmp gc_drop
+
+kw_zip: .word MT_FIRST+J_STRICT, 0
+
+; zip: a tuple of the next item of each, made first and filled in; when
+; one has no more, none (strict: CPython's errors for unequal lengths).
+nx_zip: ldy #20
+        lda [p2],y
+        beq @nat
+        clc
+        rts                     ; (A <> 0: a frame is needed)
+@nat:   jsr it_seq              ; the iterators
+        ldy #4
+        lda [p2],y
+        bne @some
+        jmp nx_done
+@some:  pha                     ; 5,s: how many
+        lda t0+2
+        pha
+        lda t0
+        pha                     ; 1,s: the zip (t0 kept)
+        lda 5,s
+        jsr tp_new
+        ldy #8
+@z:     tya
+        lsr a
+        lsr a
+        dec a
+        dec a
+        cmp 5,s
+        beq @held
+        lda #C_NONE
+        sta [p0],y
+        iny
+        iny
+        lda #$0000
+        sta [p0],y
+        iny
+        iny
+        bra @z
+@held:  jsr gc_hold
+        lda #$0000
+        pha                     ; 1,s: i (3,s the zip, 7,s how many)
+@l:     lda 1,s
+        cmp 7,s
+        beq @out
+        jsr zp_iter             ; t0 = iterator i
+        jsr ts_next
+        bcc @end
+        lda #0                  ; the result's cell i = it
+        jsr hd_t0
+        lda 1,s
+        asl a
+        asl a
+        adc #8
+        tay
+        lda r0
+        sta [t0],y
+        iny
+        iny
+        lda r0+2
+        sta [t0],y
+        lda 1,s
+        inc a
+        sta 1,s
+        bra @l
+@out:   pla
+        jsr st_newest
+        jsr gc_drop
+        pla
+        sta t0
+        pla
+        sta t0+2
+        pla
+        sec
+        rts
+@end:   tax
+        beq @no
+        jmp ts_frame_needed
+@no:    jsr zp_strict
+        jsr gc_drop
+        pla
+        pla
+        sta t0
+        pla
+        sta t0+2
+        pla
+        jmp nx_done
+
+; t0 = iterator i (3,s) of the zip at 5,s.
+; Entry A16 I16; exit A16 I16. A, Y clobbered.
+zp_iter:
+        lda 5,s
+        sta p2
+        lda 7,s
+        sta p2+2
+        jsr it_seq
+        lda 3,s
+        asl a
+        asl a
+        adc #8
+        tay
+        lda [p2],y
+        sta t0
+        iny
+        iny
+        lda [p2],y
+        sta t0+2
+        rts
+
+; Iterator 3,s (i) of the zip at 5,s (how many: 9,s) has no more. Strict: i > 0 is
+; "zip() argument i+1 is shorter than argument(s) ..."; i = 0 asks each
+; of the others for one more, "... is longer than ..." if it has one.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+zp_strict:
+        lda 5,s
+        sta p2
+        lda 7,s
+        sta p2+2
+        ldy #12
+        lda [p2],y
+        cmp #C_TRUE
+        bne @x
+        lda 3,s
+        beq @first
+        sta err_b
+        inc a
+        sta err_n
+        ldx #e_zshort & $FFFF
+        lda err_b
+        cmp #1
+        beq @raise
+        ldx #e_zshorts & $FFFF
+@raise: stz err_b+2
+        jmp ts_raise
+@first: lda #1
+        sta 3,s
+@o:     lda 3,s
+        cmp 9,s
+        beq @x
+        lda 7,s                 ; (zp_iter's frame: i, the zip, copied)
+        pha
+        lda 7,s
+        pha
+        lda 7,s
+        pha
+        jsr zp_iter
+        pla
+        pla
+        pla
+        jsr ts_next
+        bcs @long
+        tax
+        beq @next
+        jmp ts_frame_needed
+@next:  lda 3,s
+        inc a
+        sta 3,s
+        bra @o
+@long:  lda 3,s
+        sta err_b
+        inc a
+        sta err_n
+        ldx #e_zlong & $FFFF
+        lda err_b
+        cmp #1
+        beq @raise
+        ldx #e_zlongs & $FFFF
+        bra @raise
+@x:     rts
+
+; ---- min and max -------------------------------------------------------------
+
+; min(iterable, *[, default=obj, key=None]) / min(a, b, *args[, key]):
+; the first smallest (max: the first largest), by val < best (max: >),
+; as CPython's min_max.
+bi_min:
+        lda #B_LT
+        bra mm_go
+bi_max:
+        lda #B_GT
+mm_go:  pha                     ; 3,s: the comparison
+        lda f:gc_tmpn
+        pha                     ; 1,s: the holds at entry
+        ldx #1
+        ldy #$7FFF
+        jsr bi_nargs
+        lda f:bi_kwc
+        cmp #3
+        bcc @kwn
+        sta err_n
+        ldx #e_mmkw & $FFFF
+        jmp ts_raise
+@kwn:   ldx #kw_mm & $FFFF
+        jsr kw_only
+        lda #MT_FIRST+J_KEY     ; key= (not None) comes in U9
+        jsr kw_get
+        bcc @nokey
+        lda t0
+        cmp #C_NONE
+        bne @key
+        lda t0+2
+        beq @nokey
+@key:   ldx #e_mmkey & $FFFF
+        jmp ts_raise
+@nokey: lda bi_argc             ; one iterable, or the arguments
+        cmp #2
+        bcc @one
+        lda #MT_FIRST+J_DEFAULT
+        jsr kw_get
+        bcc @args
+        ldx #e_mmdefault & $FFFF
+        jmp ts_raise
+@args:  lda bi_argc             ; (a tuple of them, iterated)
+        jsr tp_new
+        lda bi_argc
+        asl a
+        asl a
+        tax
+        ldy #0
+@cp:    lda [bi_args],y
+        phy
+        pha
+        tya
+        clc
+        adc #8
+        tay
+        pla
+        sta [p0],y
+        ply
+        iny
+        iny
+        dex
+        dex
+        bne @cp
+        lda p0
+        sta t0
+        lda p0+2
+        sta t0+2
+        jsr gc_hold
+        bra @it
+@one:   jsr bi_arg0
+        lda 3,s                 ; min or max: rerun as itself
+        cmp #B_LT
+        lda #BI_MIN
+        bcc @rs
+        beq @rs
+        lda #BI_MAX
+@rs:    jsr bi_rs
+@it:    jsr it_hold
+        lda #C_NONE             ; the best so far: none yet
+        sta p0
+        stz p0+2
+        jsr gc_hold
+        lda #$0000
+        pha                     ; 1,s: any yet? (5,s the comparison)
+@l:     lda #1
+        jsr hd_next
+        bcc @end
+        lda 1,s
+        bne @cmp
+        lda #1
+        sta 1,s
+        bra @best
+@cmp:   lda r0+2                ; the item waits on the stack
+        pha
+        lda r0
+        pha                     ; (now 9,s: the comparison)
+        lda #0                  ; t1 = the best
+        jsr hd_t0
+        lda t0
+        sta t1
+        lda t0+2
+        sta t1+2
+        lda 1,s                 ; t0 = the item
+        sta t0
+        lda 3,s
+        sta t0+2
+        lda 9,s                 ; restartable or classify-at-entry (bi_rs)
+        jsr ts_cmp
+        pla
+        sta r0
+        pla
+        sta r0+2
+        bcc @l
+@best:  lda #0
+        jsr hd_set
+        bra @l
+@end:   pla
+        beq @empty
+        lda #0
+        jsr hd_t0
+        lda t0
+        sta r0
+        lda t0+2
+        sta r0+2
+@x:     pla                     ; the holds go
+        sta f:gc_tmpn
+        pla
+        rts
+@empty: lda #MT_FIRST+J_DEFAULT
+        jsr kw_get
+        bcc @none
+        lda t0
+        sta r0
+        lda t0+2
+        sta r0+2
+        bra @x
+@none:  ldx #e_mmempty & $FFFF
+        jmp ts_raise
+
+kw_mm:  .word MT_FIRST+J_KEY, MT_FIRST+J_DEFAULT, 0
+
+; ---- sum, any, all -----------------------------------------------------------
+
+; sum(iterable, /, start=0): start + each item in turn (by ts_binary);
+; a str start is refused, as CPython's.
+bi_sum:
+        lda bi_argc
+        bne @some
+        sta err_n
+        ldx #e_sumargs & $FFFF
+        jmp ts_raise
+@some:  lda #2
+        jsr bi_atmost
+        ldx #kw_sum & $FFFF
+        jsr kw_only
+        lda #$0001              ; start: 0, the second argument or start=
+        sta t0
+        stz t0+2
+        lda bi_argc
+        cmp #2
+        bcc @kw
+        lda #1
+        jsr mt_arg
+        bra @st
+@kw:    lda #MT_FIRST+J_START
+        jsr kw_get
+@st:    jsr str_t0
+        bcc @nstr
+        ldx #e_sumstr & $FFFF
+        jmp ts_raise
+@nstr:  lda t0+2
+        pha
+        lda t0
+        pha
+        jsr bi_arg0
+        lda #BI_SUM
+        jsr bi_rs
+        jsr it_hold
+        pla
+        sta p0
+        pla
+        sta p0+2
+        jsr gc_hold             ; the total
+@l:     lda #1
+        jsr hd_next
+        bcc @end
+        lda r0
+        sta t1
+        lda r0+2
+        sta t1+2
+        lda #0
+        jsr hd_t0
+        lda #B_ADD
+        jsr ts_binary
+        lda #0
+        jsr hd_set
+        bra @l
+@end:   jsr st_newest
+        jsr gc_drop
+        jmp gc_drop
+
+kw_sum: .word MT_FIRST+J_START, 0
+
+; any(iterable) / all(iterable): the first true (false) item decides.
+bi_any: lda #$0000
+        bra aa_go
+bi_all: lda #$0001
+aa_go:  pha                     ; 1,s: 0 any, 1 all
+        jsr bi_one
+        jsr bi_arg0
+        lda 1,s
+        clc
+        adc #BI_ANY
+        jsr bi_rs
+        jsr it_hold
+@l:     lda #0
+        jsr hd_next
+        bcc @end
+        lda r0
+        sta t0
+        lda r0+2
+        sta t0+2
+        jsr ts_truth
+        beq @f
+        lda 1,s                 ; true: any is done (True)
+        beq @flip
+        bra @l
+@f:     lda 1,s                 ; false: all is done (False)
+        beq @l
+@flip:  pla
+        eor #$0001
+        bra @ret
+@end:   pla                     ; none decided: all True, any False
+@ret:   pha
+        jsr gc_drop
+        pla
+        lsr a
+        jmp ret_bool
+
+; ---- messages ----------------------------------------------------------------
+
+e_bione: .byte "TypeError: ",1,"() takes exactly one argument (",5," given)",0
+e_atmostn: .byte "TypeError: ",1,"() takes at most ",6," arguments (",5," given)",0
+e_notrev: .byte "TypeError: '",2,"' object is not reversible",0
+e_enumarg: .byte "TypeError: enumerate() missing required argument 'iterable'",0
+e_enumkw: .byte "TypeError: '",8,"' is an invalid keyword argument for enumerate()",0
+e_zipkw: .byte "TypeError: zip() takes at most 1 keyword argument (",5," given)",0
+e_zshort: .byte "ValueError: zip() argument ",5," is shorter than argument 1",0
+e_zshorts: .byte "ValueError: zip() argument ",5," is shorter than arguments 1-",6,0
+e_zlong: .byte "ValueError: zip() argument ",5," is longer than argument 1",0
+e_zlongs: .byte "ValueError: zip() argument ",5," is longer than arguments 1-",6,0
+e_mmkw: .byte "TypeError: ",1,"() takes at most 2 keyword arguments (",5," given)",0
+e_mmkey: .byte "TypeError: ",1,"(key=...) comes in Threadsnake T1 U9",0
+e_mmdefault: .byte "TypeError: Cannot specify a default for ",1,"() with multiple positional arguments",0
+e_mmempty: .byte "ValueError: ",1,"() iterable argument is empty",0
+e_sumargs: .byte "TypeError: sum() takes at least 1 positional argument (0 given)",0
+e_sumstr: .byte "TypeError: sum() can't sum strings [use ''.join(seq) instead]",0

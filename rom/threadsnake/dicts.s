@@ -15,7 +15,11 @@ dt_yield:
         lda [t0],y
         cmp #IT_DVALUES
         beq @val
+        cmp #IT_RDVALUES
+        beq @val
         cmp #IT_DITEMS
+        beq @item
+        cmp #IT_RDITEMS
         beq @item
         rts
 @val:   jsr dt_entry            ; (Y: at the value)

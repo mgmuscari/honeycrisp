@@ -14,7 +14,12 @@ that raises `OverflowError: integer out of range (31 bits)`, and so does a
 literal past 1073741823 (or -1073741824 after a minus). CPython's ints are
 unbounded. Big integers are Tier 2.
 
-Pinned by `tests/threadsnake/overflow.py`.
+An int is a value in its cell, not an object, so `id(n)` of an int is n
+itself (CPython gives an address). It can equal the id of some other
+object; ids of everything else are their addresses, unique while they
+live.
+
+Pinned by `tests/threadsnake/overflow.py` and `tests/threadsnake/id_ints.py`.
 
 ## Memory is the IIgs's
 
@@ -29,9 +34,11 @@ Pinned by `tests/threadsnake/memory.py` and `tests/threadsnake/strmax.py`.
 
 A str holds bytes, and the IIgs's character set is ASCII. Source text
 outside ASCII (which the IIgs keyboard cannot type) is taken byte by byte,
-so `len("é")` is 2. A repr shows such bytes as `\xNN`.
+so `len("é")` is 2. A repr shows such bytes as `\xNN`. `chr(i)` makes
+the one byte i, so it takes 0..255 and raises `ValueError: chr() arg not
+in range(256)` above that, where CPython goes to 0x10FFFF.
 
-Pinned by `tests/threadsnake/unicode.py`.
+Pinned by `tests/threadsnake/unicode.py` and `tests/threadsnake/chr_bytes.py`.
 
 ## Objects print without their address
 

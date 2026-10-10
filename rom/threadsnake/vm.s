@@ -636,7 +636,12 @@ vm_call:
         sta err_name
         ldx #e_nokw & $FFFF
         jmp ts_raise
-@call:  jsr (bi_table,x)        ; r0 = the result
+@call:  txa                     ; err_name: the builtin, for its messages
+        lsr a
+        clc
+        adc #KW_N
+        sta err_name
+        jsr (bi_table,x)        ; r0 = the result
         jmp vm_done
 @obj:   lda t0                  ; a function object
         sta p2

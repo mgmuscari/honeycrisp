@@ -104,7 +104,7 @@ srt_n      = $032C5C        ; how many, the width merged,
 srt_w      = $032C5E
 srt_i      = $032C60        ; and where each merge is (6 words)
 MR_ROWS    = 7              ; methods.s: types with methods (MR_*)
-MT_NAMES   = 71             ; and the names they use (objects.s mt_names)
+MT_NAMES   = 73             ; and the names they use (objects.s mt_names)
 mt_grid    = $032C70        ; methods.s: per type row, per method name: entry + 1
 cp_kwtop   = mt_grid + MR_ROWS*MT_NAMES ; cp_args: keyword names in cp_kwn (nested calls'
 cp_kwn     = cp_kwtop + 2   ; after their caller's), 2 bytes each
@@ -355,7 +355,7 @@ KW_IN      = 17
 KW_IS      = 18
 KW_DEL     = 30
 KW_N       = 35             ; every Python keyword is reserved
-BI_N       = 15             ; builtins, named after the keywords
+BI_N       = 32             ; builtins, named after the keywords
 ; builtins that are also types (isinstance, <class '...'>)
 BI_STR     = 2
 BI_RANGE   = 7
@@ -365,6 +365,13 @@ BI_SLICE   = 10
 BI_DICT    = 11
 BI_SET     = 12
 BI_FROZENSET = 13
+BI_SORTED  = 15             ; (the restart record names these)
+BI_MIN     = 19
+BI_MAX     = 20
+BI_SUM     = 21
+BI_ANY     = 22
+BI_ALL     = 23
+BI_REPR    = 26
 
 ; binary operations (OP_BINARY's operand)
 B_ADD      = 0
