@@ -449,6 +449,82 @@ mod tests {
         assert!(s.iter().any(|l| l == "'four'"), "{s:#?}");
     }
 
+    /// Mailbox #77: KEYIN takes a queued key, then keeps it only if a
+    /// Pythia in slot 4 isn't KILLED, so whoever reads keys (here the
+    /// monitor's GETLN), no queued key is taken after a KILL at any of
+    /// 1,500 instruction offsets. `300:EA` and a Return queued at `*`.
+    fn monitor_kill_sweep(rom: Vec<u8>, from_repl: bool) {
+        use crate::slot::pythia::{backend::Echo, Pythia, KILL_KEY};
+        use crate::cpu::Bus;
+        let mut m = Machine::new(rom, 18);
+        run(&mut m, 120);
+        if from_repl {
+            type_line(&mut m, "monitor()");
+        }
+        let line = b"300:EA\r";
+        for k in 0..1500u32 {
+            m.sys.mem.fast[0x300] = 0;
+            m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Echo::default()))));
+            let tail = m.sys.read(KEYQ_TAIL as u32) as u16;
+            for (i, &c) in line.iter().enumerate() {
+                m.sys.write((KEYQ_BUF + (tail + i as u16) % 16) as u32, c);
+            }
+            let head0 = m.sys.read(KEYQ_HEAD as u32) as u16;
+            m.sys.write(KEYQ_TAIL as u32, ((tail + line.len() as u16) % 16) as u8);
+            for _ in 0..k {
+                m.cpu.step(&mut m.sys);
+            }
+            let taken = (m.sys.read(KEYQ_HEAD as u32) as u16 + 16 - head0) % 16;
+            let sel = m.sys.mem.slotromsel;
+            m.sys.write(0x00_C02D, sel | 0x10);
+            m.sys.write(0x00_C0C9, KILL_KEY);
+            m.sys.write(0x00_C02D, sel);
+            run(&mut m, 5);
+            assert_eq!(m.sys.read(KEYQ_HEAD as u32), m.sys.read(KEYQ_TAIL as u32), "k={k}: the queue is dropped");
+            let landed = m.sys.mem.fast[0x300] == 0xEA;
+            assert!(!landed || taken == line.len() as u16, "k={k}: {taken} taken, yet the line ran");
+            if !landed {
+                let sc = screen(&m);
+                let typed = sc.iter().rev().find(|l| l.starts_with('*')).unwrap()[1..].trim_end_matches(['`', ' ', '_']).len();
+                assert!(typed as u16 <= taken, "k={k}: {taken} taken before the KILL, {typed} landed");
+            }
+            type_line(&mut m, ""); // (the user's Return ends what was typed)
+        }
+    }
+
+    #[test]
+    fn no_queued_key_reaches_the_monitor_after_kill() {
+        monitor_kill_sweep(image().unwrap(), true);
+    }
+
+    #[test]
+    fn no_queued_key_reaches_the_128k_monitor_after_kill() {
+        monitor_kill_sweep(image_128k().unwrap(), false);
+    }
+
+    /// Mailbox #77: a card inserted while >>> already waits is looked for
+    /// at each key, so its KILL drops the queue too.
+    #[test]
+    fn a_card_inserted_at_a_waiting_prompt_is_killed_too() {
+        use crate::slot::pythia::{backend::Echo, Pythia, KILL_KEY};
+        use crate::cpu::Bus;
+        let mut m = boot();
+        run(&mut m, 120);
+        m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Echo::default()))));
+        let sel = m.sys.mem.slotromsel;
+        m.sys.write(0x00_C02D, sel | 0x10);
+        m.sys.write(0x00_C0C9, KILL_KEY);
+        m.sys.write(0x00_C02D, sel);
+        for (i, &c) in b"print(6*7)\r".iter().enumerate() {
+            m.sys.write(KEYQ_BUF as u32 + i as u32, c);
+        }
+        m.sys.write(KEYQ_TAIL as u32, 11);
+        run(&mut m, 30);
+        assert_eq!(m.sys.read(KEYQ_HEAD as u32), m.sys.read(KEYQ_TAIL as u32), "dropped");
+        let s = screen(&m);
+        assert!(!s.iter().any(|l| l.contains("print") || l.trim() == "42"), "{s:#?}");
+    }
+
     /// Mailbox #71 A3: a generator runs in the dispatch loop, so a
     /// 500-deep `yield from` chain takes no more native stack than a
     /// 5-deep one (the lowest S seen in Threadsnake's banks).

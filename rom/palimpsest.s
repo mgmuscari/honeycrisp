@@ -585,7 +585,10 @@ rdkey:  ldy ch
         rts
 kswjmp: jmp (kswl)
 
-; KEYIN: A = character under cursor on entry, restored before return
+; KEYIN: A = character under cursor on entry, restored before return.
+; A typed-ahead key (the AI card's) is taken, then kept only if the card
+; isn't KILLED; if it is, it goes and so does the rest of the queue: no
+; queued key is taken after a KILL, whoever reads it (mailbox #77).
 keyin:  sta kya
 @w:     lda kqhead          ; type-ahead first
         cmp kqtail
@@ -604,12 +607,36 @@ keyin:  sta kya
         and #$0F
         sta kqhead
         plx
+        jsr kq_killed
+        bcs @w
 @got:   ldy ch
         lda kya
         sta (basl),y
         lda kyx
         ora #$80
         rts
+
+; Carry set when slot 4 holds a Pythia (ID 'P', looked at each time: a
+; card can be inserted at any moment) and it is KILLED (STATUS b0); then
+; the type-ahead queue is emptied. Slot 4 is selected only for the look.
+; A clobbered; X, Y kept.
+kq_killed:
+        lda $C02D
+        pha
+        ora #$10
+        sta $C02D
+        lda $C0CF
+        cmp #'P'
+        clc
+        bne @x
+        lda $C0C0
+        lsr a
+@x:     pla
+        sta $C02D           ; (carry kept)
+        bcc @r
+        lda kqtail
+        sta kqhead
+@r:     rts
 
 ; GETLN: read a line into inbuf, prompt char in `prompt`; X = length
 getln:  lda prompt

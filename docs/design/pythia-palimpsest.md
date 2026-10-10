@@ -210,6 +210,14 @@ As built (T2, after U3; `rom/threadsnake/pythia.s`, in bank `$FC`):
   prompt. `serve()` returns when its session ends (the last TOKENS, or
   an ERROR), back to `>>>` with `$C02D` as found; every session, a
   follow-up's too, starts by attach from there (mailbox #74).
+- **KILL and the agent's keys (mailbox #72, #77).** KEYIN, the one
+  routine that takes a key from the type-ahead queue (palimpsest.s, in
+  both builds), takes it, then looks at slot 4: if a Pythia is there
+  (its ID, looked at each time, so a card inserted at any moment counts)
+  and KILLED, the key goes, and so does the rest of the queue. So no
+  queued key is taken after a KILL, whoever reads keys: the REPL, the
+  monitor, a future `input()`. The keyboard's own keys are KEYIN's as
+  ever. `vm_poll` checks KILLED before it takes a Ctrl-C from the queue.
 - **30 s per EXEC (mailbox #61).** `serve()` can't answer while an EXEC
   or EVAL runs, so `vm_poll` counts its frames (VBL starts, while
   `py_inexec`) and at 1,800 stops it with `TimeoutError: the exec ran
