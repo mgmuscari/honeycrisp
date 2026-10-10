@@ -1145,6 +1145,8 @@ ts_typename:
         and #$00FF
         cmp #TY_ITER
         beq @iter
+        cmp #TY_VIEW
+        beq @view
         asl a
         tax
         lda ty_heap,x
@@ -1157,13 +1159,25 @@ ts_typename:
         lda it_names,x
         tax
         rts
+@view:  ldy #4                  ; a dict's view: by its kind (an int cell)
+        lda [p2],y
+        and #$FFFE
+        tax
+        lda vw_names,x
+        tax
+        rts
 
 ty_heap: .word ty_free & $FFFF, ty_str & $FFFF, ty_code & $FFFF
         .word ty_function & $FFFF, ty_frame & $FFFF, ty_range & $FFFF
         .word 0, ty_list & $FFFF, ty_cells & $FFFF, ty_tuple & $FFFF
         .word ty_slice & $FFFF, ty_dict & $FFFF, ty_set & $FFFF
         .word ty_frozenset & $FFFF, ty_htab & $FFFF, ty_builtin & $FFFF
+        .word 0
         .assert * - ty_heap = TY_N * 2, "a heap type without a name"
+vw_names: .word ty_dkeys & $FFFF, ty_dvalues & $FFFF, ty_ditems & $FFFF
+ty_dkeys: .byte "dict_keys",0
+ty_dvalues: .byte "dict_values",0
+ty_ditems: .byte "dict_items",0
 ty_dict: .byte "dict",0
 ty_set:  .byte "set",0
 ty_frozenset: .byte "frozenset",0
@@ -1245,8 +1259,11 @@ ts_print_value:
         jmp sl_print
 @nslice:
         cmp #TY_BOUND
-        bne @nbound
+        bne @nview
         jmp mt_print_bound
+@nview: cmp #TY_VIEW
+        bne @nbound
+        jmp vw_print
 @nbound:
         cmp #TY_DICT
         bcc @nht

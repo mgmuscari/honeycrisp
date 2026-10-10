@@ -14,7 +14,7 @@ bi_table:
         .word bi_set & $FFFF, bi_frozenset & $FFFF, bi_hash & $FFFF
         .assert * - bi_table = BI_N * 2, "a builtin without a routine"
 ; Per builtin: 1 when it takes keyword arguments (methods.s kw_get).
-bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
         .assert * - bi_kwok = BI_N, "a builtin without its keyword flag"
 
 

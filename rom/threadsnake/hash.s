@@ -1125,6 +1125,7 @@ nx_dict:
         lda [t0],y
         sbc #0
         sta [t0],y
+        jsr dt_yield            ; (a values or items iterator)
         jsr ht_itdone
         sec
         rts
@@ -1611,7 +1612,7 @@ dict_del:
 
 ; ---- builtins and opcodes -------------------------------------------------------
 
-; dict(), dict(a dict), dict(an iterable of pairs).
+; dict(), dict(a dict), dict(an iterable of pairs), and NAME=value.
 bi_dict:
         lda bi_argc
         cmp #2
@@ -1622,16 +1623,43 @@ bi_dict:
 @ok:    lda #TY_DICT
         jsr ht_new
         lda bi_argc
+        ora f:bi_kwc
         bne @arg
         rts
 @arg:   jsr hb_begin            ; the new dict, held
-        jsr bi_arg0
+        lda #$0000              ; its source: argument 0
+        sta f:hd_src
+        lda bi_argc
+        beq @kw
+        jsr hd_merge
+@kw:    jsr hd_kwargs
+        jsr hb_end
+        jmp gc_drop
+
+; The source of hd_merge: t0 = argument hd_src/4 (as bi_arg0).
+; Entry A16 I16; exit A16 I16. A, Y clobbered.
+hd_arg: lda f:hd_src
+        tay
+        lda [bi_args],y
+        sta t0
+        iny
+        iny
+        lda [bi_args],y
+        sta t0+2
+        rts
+
+; Add the items of t0 (= hd_arg) to the builder's dict (held_t3): a
+; dict's entries in its order (sized first as CPython's dict_merge), or
+; pairs from any iterable, with CPython's two messages for a bad one.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+hd_merge:
+        jsr hd_arg
         jsr ts_type
         cmp #TY_DICT
         bne @pairs
         jsr hs_dsized           ; a dict: sized as CPython's dict_merge,
         stz mp+6                ; then its entries, in order
-@de:    jsr bi_arg0
+@de:    jsr hd_arg
         lda t0
         sta t3
         lda t0+2
@@ -1678,8 +1706,7 @@ bi_dict:
         pla
         sta mp+6
         bra @de
-@done:  jsr hb_end
-        jmp gc_drop
+@done:  rts
 @pairs: jsr ts_iter             ; anything else: pairs from an iterator
         lda r0
         sta p0
@@ -1695,8 +1722,6 @@ bi_dict:
         beq @pend
         jmp ts_frame_needed
 @pend:  pla
-        jsr gc_drop
-        jsr hb_end
         jmp gc_drop
 @pair:  lda r0                  ; a sequence of 2: the element, held
         sta t0
@@ -2310,6 +2335,24 @@ hs_dsized:
         bne @some
         rts                     ; nothing in it
 @some:  sta mp+4                ; used
+        jsr held_t3             ; the dict filled is not empty (update):
+        ldy #4                  ; only when its entries are too few, to
+        lda [t3],y              ; room for both (estimate_log2_keysize)
+        beq @empty
+        clc
+        adc mp+4
+        sta mp+4
+        ldy #10
+        lda [t3],y
+        beq @est
+        jsr ht_ptrs
+        ldy #8
+        lda [p1],y              ; (its usable entries)
+        ldy #4
+        cmp [t0],y
+        bcc @est
+        rts
+@empty: lda mp+4
         ldy #6
         cmp [t0],y
         bne @est                ; deleted entries: not clean

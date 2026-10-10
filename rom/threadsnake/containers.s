@@ -66,7 +66,9 @@ IT_TUPLE   = 2              ; a = the tuple, b = the next index
 IT_STR     = 3              ; a = the str, b = the next index
 IT_DICT    = 4              ; a = the dict, b = the next entry, c = its size then
 IT_SET     = 5              ; a = the set, b = the next slot, c = its size then
-IT_N       = 6
+IT_DVALUES = 6              ; as IT_DICT, giving the values
+IT_DITEMS  = 7              ; as IT_DICT, giving (key, value) tuples
+IT_N       = 8
 
 ; A = the heap type (TY_*) of t0, with p2 = t0; or $FFFF when t0 is not
 ; a heap object (an int, a name or an immediate).
@@ -113,7 +115,17 @@ ts_len:
         beq @seq
         cmp #TY_TUPLE
         beq @seq
-        cmp #TY_DICT
+        cmp #TY_VIEW
+        bne @nview
+        ldy #8                  ; a dict's view: the dict's
+        lda [p2],y
+        tax
+        ldy #10
+        lda [p2],y
+        sta p2+2
+        stx p2
+        bra @seq
+@nview: cmp #TY_DICT
         bcc @no
         cmp #TY_FROZENSET+1
         bcs @no
@@ -155,8 +167,9 @@ ts_iter_m:
         cmp #TY_ITER
         beq @self
         cmp #TY_RANGE
-        beq @range
-        ldx #IT_LIST
+        bne @nrg
+        brl @range
+@nrg:   ldx #IT_LIST
         cmp #TY_LIST
         beq @seq
         ldx #IT_TUPLE
@@ -173,6 +186,10 @@ ts_iter_m:
         beq @ht
         cmp #TY_FROZENSET
         beq @ht
+        cmp #TY_VIEW
+        bne @nview
+        jmp vw_iter
+@nview:
         lda t0
         sta err_a
         lda t0+2
@@ -266,6 +283,7 @@ ts_next:
         jmp (it_next,x)
 it_next: .word nx_range & $FFFF, nx_seq & $FFFF, nx_seq & $FFFF
         .word nx_str & $FFFF, nx_dict & $FFFF, nx_set & $FFFF
+        .word nx_dict & $FFFF, nx_dict & $FFFF
         .assert * - it_next = IT_N * 2, "an iterator kind without a next"
 
 ; range: a is the value, until it reaches stop (from either side).
@@ -424,6 +442,9 @@ nx_str: jsr it_index
 
 it_names: .word ty_rangeit & $FFFF, ty_listit & $FFFF, ty_tupleit & $FFFF
         .word ty_strit & $FFFF, ty_dictit & $FFFF, ty_setit & $FFFF
+        .word ty_dvalit & $FFFF, ty_ditemit & $FFFF
+ty_dvalit: .byte "dict_valueiterator",0
+ty_ditemit: .byte "dict_itemiterator",0
 ty_rangeit: .byte "range_iterator",0
 ty_listit: .byte "list_iterator",0
 ty_tupleit: .byte "tuple_iterator",0
@@ -1435,6 +1456,13 @@ ts_eq:
         pha
         jsr ts_type
         jsr eq_kind
+        cmp #TY_VIEW            ; a dict's view: set-like (dicts.s)
+        beq @view
+        lda 1,s
+        cmp #TY_VIEW
+        beq @view
+        jsr ts_type
+        jsr eq_kind
         cmp 1,s
         bne @no
         cmp #$FFFF
@@ -1453,6 +1481,8 @@ ts_eq:
         bne @no
 @ht:    pla
         jmp ht_eq2
+@view:  pla
+        jmp vw_eq
 @no:    bra eq_other
 @str:   pla
         jsr str_cmp
@@ -2021,7 +2051,10 @@ ts_contains:
         cmp #TY_ITER
         bne @nit
         jmp it_contains
-@nit:   cmp #TY_DICT            ; a dict or set: a lookup
+@nit:   cmp #TY_VIEW
+        bne @nv
+        jmp vw_contains
+@nv:    cmp #TY_DICT            ; a dict or set: a lookup
         bcc @not
         cmp #TY_FROZENSET+1
         bcs @not

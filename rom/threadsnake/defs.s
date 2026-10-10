@@ -111,7 +111,8 @@ cp_kwn     = $032E30        ; after their caller's), 2 bytes each
 CP_KWN_MAX = 48
 pr_sep     = cp_kwn + CP_KWN_MAX*2  ; print's sep= and end= (cells; None:
 pr_end     = pr_sep + 4             ; the default)
-TS_STATE_END = pr_end + 4
+hd_src     = pr_end + 4             ; hash.s hd_merge: its source argument (bytes)
+TS_STATE_END = hd_src + 2
         .assert mt_grid + MR_ROWS*MT_NAMES <= cp_kwtop, "the method grid runs into cp_kwn"
         .assert TS_STATE_END <= nm_text, "Tier 1's state runs into the name text"
         .assert nm_next + NM_MAX*2 <= lx_tok0, "the name chains run into Tier 1's state"
@@ -271,7 +272,8 @@ TY_SET     = 12             ; (TY_HTAB, 0: none yet), +12 the entries (TY_CELLS)
 TY_FROZENSET = 13
 TY_HTAB    = 14             ; +4 mask, +6 the fill to resize at, +8 the slots
 TY_BOUND   = 15             ; +4 a method cell, +8 its self: [].append
-TY_N       = 16
+TY_VIEW    = 16             ; +4 kind (int: 0 keys, 1 values, 2 items), +8 the dict
+TY_N       = 17
 ; code object fields
 CO_VERSION = 4              ; bytecode format version (byte)
 CO_NARGS   = 5

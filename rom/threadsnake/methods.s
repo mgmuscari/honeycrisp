@@ -30,6 +30,49 @@ J_REVERSE  = 7
 J_SORT     = 8
 J_COPY     = 9
 J_CLEAR    = 10
+J_KEYS     = 11
+J_VALUES   = 12
+J_ITEMS    = 13
+J_GET      = 14
+J_SETDEFAULT = 15
+J_UPDATE   = 16
+J_POPITEM  = 17
+J_ADD      = 18
+J_DISCARD  = 19
+J_UNION    = 20
+J_INTERSECTION = 21
+J_DIFFERENCE = 22
+J_SYMDIFF  = 23
+J_ISSUBSET = 24
+J_ISSUPERSET = 25
+J_ISDISJOINT = 26
+J_SPLIT    = 27
+J_JOIN     = 28
+J_STRIP    = 29
+J_LSTRIP   = 30
+J_RSTRIP   = 31
+J_STARTSWITH = 32
+J_ENDSWITH = 33
+J_FIND     = 34
+J_RFIND    = 35
+J_REPLACE  = 36
+J_UPPER    = 37
+J_LOWER    = 38
+J_ISDIGIT  = 39
+J_ISALPHA  = 40
+J_ISSPACE  = 41
+J_ISALNUM  = 42
+J_ISUPPER  = 43
+J_ISLOWER  = 44
+J_SPLITLINES = 45
+J_PARTITION = 46
+J_RPARTITION = 47
+J_ZFILL    = 48
+J_LJUST    = 49
+J_RJUST    = 50
+J_CENTER   = 51
+J_CAPITALIZE = 52
+J_TITLE    = 53
 J_START    = 54             ; attributes and keyword names
 J_STOP     = 55
 J_STEP     = 56
@@ -51,7 +94,7 @@ MK_KW      = $80            ; (mt_tab: the method takes keyword arguments)
 
 ; Per heap type: its row, or $FF.
 ty_mrow: .byte $FF, MR_STR, $FF, $FF, $FF, MR_RANGE, $FF, MR_LIST, $FF
-        .byte MR_TUPLE, $FF, MR_DICT, MR_SET, MR_FROZENSET, $FF, $FF
+        .byte MR_TUPLE, $FF, MR_DICT, MR_SET, MR_FROZENSET, $FF, $FF, $FF
         .assert * - ty_mrow = TY_N, "a heap type without a method row"
 
 ; The methods: type row (| MK_KW), name j, routine.
@@ -85,6 +128,26 @@ mt_tab: .byte MR_LIST, J_APPEND
         .word rm_index & $FFFF
         .byte MR_RANGE, J_COUNT
         .word rm_count & $FFFF
+        .byte MR_DICT, J_KEYS
+        .word dm_keys & $FFFF
+        .byte MR_DICT, J_VALUES
+        .word dm_values & $FFFF
+        .byte MR_DICT, J_ITEMS
+        .word dm_items & $FFFF
+        .byte MR_DICT, J_GET
+        .word dm_get & $FFFF
+        .byte MR_DICT, J_POP
+        .word dm_pop & $FFFF
+        .byte MR_DICT, J_SETDEFAULT
+        .word dm_setdefault & $FFFF
+        .byte MR_DICT|MK_KW, J_UPDATE
+        .word dm_update & $FFFF
+        .byte MR_DICT, J_COPY
+        .word dm_copy & $FFFF
+        .byte MR_DICT, J_CLEAR
+        .word dm_clear & $FFFF
+        .byte MR_DICT, J_POPITEM
+        .word dm_popitem & $FFFF
 mt_tab_end:
 MT_K       = (mt_tab_end - mt_tab) / 4
 

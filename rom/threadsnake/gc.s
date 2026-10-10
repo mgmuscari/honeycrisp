@@ -477,7 +477,7 @@ gc_drain:
 @x:     rts
 
 ; Per heap type: 1 when gc_contents has something to mark inside it.
-gc_scans: .byte 0, 0, 1, 1, 0, 0, 1, 1, 0, 1, 1, 1, 1, 1, 0, 1
+gc_scans: .byte 0, 0, 1, 1, 0, 0, 1, 1, 0, 1, 1, 1, 1, 1, 0, 1, 1
         .assert * - gc_scans = TY_N, "a heap type the collector does not know"
 
 ; Mark the contents of the object at p1 (a type gc_scans says has some).
@@ -543,8 +543,11 @@ gc_contents:
         lda #16
         bra gc_cells
 @bound: cmp #TY_BOUND
+        beq @two
+        cmp #TY_VIEW
         bne @ht
-        ldy #4                  ; a bound method: its method and self
+@two:   ldy #4                  ; a bound method: its method and self; a
+                                ; view: its kind and dict
         lda #12
         bra gc_cells
 @ht:    jmp gc_ht
