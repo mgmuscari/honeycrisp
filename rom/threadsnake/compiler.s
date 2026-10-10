@@ -42,7 +42,8 @@ cp_compile:
         ldx #e_capcompile & $FFFF
         jml ts_raise_l
 @free:  lda #$0000              ; no comprehension names (an error may have
-        sta f:cp_cmapn          ; left some)
+        sta f:cp_cmapn          ; left some), no line index yet
+        jsr li_clear
         sta f:cp_cbase
         sta f:cp_cbind
         sta f:cp_kwtop
@@ -484,7 +485,9 @@ cp_seek_mark:
 cp_scan_assign:
         lda #$0000
         sta f:cp_nmark
-@l:     lda tk
+        jsr li_begin            ; (the line index, as it goes)
+@l:     jsr li_note
+        lda tk
         cmp #T_NEWLINE
         beq @end
         cmp #T_SEMI
@@ -500,6 +503,7 @@ cp_scan_assign:
         bcc @next
         lda f:cp_nmark          ; augmented, unless after an '='
         bne @next
+        jsr li_end
         lda #2
         rts
 @next:  jsr lx_next
@@ -526,7 +530,8 @@ cp_scan_assign:
         adc #6
         sta f:cp_nmark
         bra @l
-@end:   lda f:cp_nmark
+@end:   jsr li_end
+        lda f:cp_nmark
         beq @x
         lda #1
 @x:     rts
@@ -1356,10 +1361,203 @@ cp_ternary:
         rts
 
 ; Carry set when the expression starting at tk has an `if` at its own
-; bracket depth before it ends (at , : = ) ] } `for` or the end of the
-; line): a conditional expression. The lexer is put back where it was.
+; bracket depth before it ends (at , : = ) ] } `for` `else`, an
+; augmented assignment, or the end of the line): a conditional
+; expression. A lookup in the line index (li_*), built by the '=' scan
+; or here, once per line: per depth, its entries in order, and a cursor
+; (lookups mostly go left to right), so a line costs about one pass
+; however its brackets nest. The lexer is left where it was.
 ; Entry A16 I16; exit A16 I16. A, X, Y, p1, p2 clobbered.
 cp_find_if:
+        lda f:li_ovf
+        bne @scan
+        lda f:lx_tok0           ; within the index?
+        cmp f:li_lo
+        bcc @build
+        cmp f:li_hi
+        bcc @look
+@build: jsr li_build
+        lda f:li_ovf
+        beq @look
+@scan:  jmp cp_scan_if
+@look:  lda f:lx_tokp           ; X: the depth's slot
+        cmp f:li_dmax
+        beq @in
+        bcs @no                 ; nothing that deep: no stop, no `if`
+@in:    asl a
+        tax
+        lda f:li_cur,x          ; Y: from the cursor (if not past tk), or
+        tay                     ; the first
+        cpy #$FFFF
+        beq @head
+        tyx
+        lda f:li_tab,x
+        cmp f:lx_tok0
+        beq @w
+        bcc @w
+@head:  lda f:lx_tokp
+        asl a
+        tax
+        lda f:li_head,x
+        tay
+@w:     cpy #$FFFF              ; walk to one at or after tk
+        beq @no
+        tyx
+        lda f:li_tab,x
+        cmp f:lx_tok0
+        bcs @found
+        lda f:li_tab+4,x
+        tay
+        bra @w
+@found: lda f:lx_tokp
+        asl a
+        tax
+        tya
+        sta f:li_cur,x
+        tyx
+        lda f:li_tab+3,x        ; an `if` (1) or a stop (0)
+        and #$00FF
+        lsr a
+        rts
+@no:    clc
+        rts
+
+; The line index: li_begin before a scan, li_note per token, li_end at
+; its end (the token there). li_build scans from tk to the end of the
+; line itself (and the lexer goes back). li_clear empties every depth.
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+li_clear:
+        lda #LI_DEPTHS-1
+        sta f:li_dmax
+li_begin:
+        lda f:li_dmax           ; the depths used last time: empty
+        asl a
+        tax
+        lda #$FFFF
+@c:     sta f:li_head,x
+        sta f:li_tail,x
+        sta f:li_cur,x
+        dex
+        dex
+        bpl @c
+        lda f:lx_tok0
+        sta f:li_lo
+        sta f:li_hi             ; (empty until li_end)
+        lda #$0000
+        sta f:li_n
+        sta f:li_ovf
+        sta f:li_dmax
+        rts
+li_end: lda f:lx_tok0
+        sta f:li_hi
+        rts
+li_note:
+        lda tk                  ; an `if`: kind 1
+        ldx #$0100
+        cmp #T_KW+KW_IF
+        beq @add
+        ldx #$0000              ; a stop: kind 0
+        cmp #T_COMMA
+        beq @add
+        cmp #T_COLON
+        beq @add
+        cmp #T_ASSIGN
+        beq @add
+        cmp #T_RPAR
+        beq @add
+        cmp #T_RBRACK
+        beq @add
+        cmp #T_RBRACE
+        beq @add
+        cmp #T_KW+KW_FOR
+        beq @add
+        cmp #T_KW+KW_ELSE
+        beq @add
+        cmp #T_NEWLINE
+        beq @add
+        cmp #T_SEMI
+        beq @add
+        cmp #T_EOF
+        beq @add
+        jsr cp_is_aug
+        bcs @add
+        rts
+@add:   phy
+        txa                     ; kind << 8 | depth
+        ora f:lx_tokp
+        pha
+        lda f:li_n
+        cmp #LI_MAX*6
+        bcc @room
+        pla
+        ply
+        lda #$0001
+        sta f:li_ovf
+        rts
+@room:  tax                     ; X: the new entry
+        lda f:lx_tok0
+        sta f:li_tab,x
+        pla
+        sta f:li_tab+2,x
+        lda #$FFFF
+        sta f:li_tab+4,x
+        lda f:lx_tokp           ; Y: its depth's slot
+        cmp f:li_dmax
+        bcc @dm
+        sta f:li_dmax
+@dm:    asl a
+        tay
+        phx                     ; after its depth's last, or the first
+        tyx
+        lda f:li_tail,x
+        plx
+        cmp #$FFFF
+        beq @first
+        phx
+        tax
+        lda 1,s
+        sta f:li_tab+4,x
+        plx
+        bra @tail
+@first: txa
+        phx
+        tyx
+        sta f:li_head,x
+        plx
+@tail:  txa
+        tyx
+        sta f:li_tail,x
+        clc
+        adc #6
+        sta f:li_n
+        ply
+        rts
+li_build:
+        jsr lx_mark
+        phy
+        phx
+        pha
+        jsr li_begin
+@l:     jsr li_note
+        lda tk
+        cmp #T_NEWLINE
+        beq @end
+        cmp #T_EOF
+        beq @end
+        jsr lx_next
+        bra @l
+@end:   jsr li_end
+        lda f:li_hi             ; (past the last token: include it)
+        inc a
+        sta f:li_hi
+        pla
+        plx
+        ply
+        jmp lx_seek
+
+; cp_find_if's way when the index overflowed: scan ahead from tk.
+; Entry A16 I16; exit A16 I16. A, X, Y, p1, p2 clobbered.
+cp_scan_if:
         jsr lx_mark
         phy
         phx

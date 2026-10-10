@@ -56,7 +56,21 @@ gc_ovf     = $03A856        ; nonzero: the worklist overflowed (rescan)
 cp_freew   = $03A858        ; cp_finish: where the free names it passes up end
 gc_work    = $03A900        ; the mark worklist: objects whose contents
 GC_WORK_END = $B000         ; still need marking, 4 bytes each
-; $03D000-$03FFFF: free
+li_tab     = $03D000        ; compiler.s: the line index, 6 bytes per entry:
+LI_MAX     = 1024           ; token start, bracket depth, kind (an `if` or a
+                            ; stop), the next entry at its depth ($FFFF: none)
+LI_DEPTHS  = 202            ; (the lexer allows 200 brackets open)
+li_head    = $03E800        ; per depth: its first entry, its last, and where
+li_tail    = li_head + LI_DEPTHS*2 ; the last lookup at it stopped
+li_cur     = li_tail + LI_DEPTHS*2
+li_lo      = li_cur + LI_DEPTHS*2   ; the source it covers: li_lo .. li_hi
+li_hi      = li_lo + 2
+li_n       = li_hi + 2      ; entries, in bytes
+li_ovf     = li_n + 2       ; nonzero: it overflowed (cp_find_if scans instead)
+li_dmax    = li_ovf + 2     ; the deepest depth with entries (cleared from it)
+        .assert li_tab + LI_MAX*6 <= li_head, "the line index runs into its heads"
+; $03EE00-$03FFFF: free
+        .assert li_dmax + 2 <= $03EE00, "the line index runs past its space"
 ; bank $03, $2A00-$2FFF: Tier 1's interpreter state (the direct page is
 ; full), reached with long addressing
 lx_tok0    = $032A00        ; where the current token starts (lx_mark),
