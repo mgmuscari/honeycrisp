@@ -477,7 +477,7 @@ gc_drain:
 @x:     rts
 
 ; Per heap type: 1 when gc_contents has something to mark inside it.
-gc_scans: .byte 0, 0, 1, 1, 0, 0, 1, 1, 0, 1, 1
+gc_scans: .byte 0, 0, 1, 1, 0, 0, 1, 1, 0, 1, 1, 1, 1, 1, 0
         .assert * - gc_scans = TY_N, "a heap type the collector does not know"
 
 ; Mark the contents of the object at p1 (a type gc_scans says has some).
@@ -537,9 +537,12 @@ gc_contents:
         adc #8
         ldy #8
         bra gc_cells
-@slice: ldy #4                  ; a slice: start, stop, step
+@slice: cmp #TY_SLICE
+        bne @ht
+        ldy #4                  ; a slice: start, stop, step
         lda #16
         bra gc_cells
+@ht:    jmp gc_ht
 @x:     rts
 ; Mark the cells of [p1] from offset Y up to offset A.
 ; Entry A16 I16; exit A16 I16. A, X, Y, t0, t1, p0 clobbered.
@@ -559,6 +562,45 @@ gc_cells:
         jsr gc_mark
         ply
         bra @k
+@x:     rts
+
+; gc_contents for a dict or set at p1: its table, its entries, and the
+; cells of the entries in use (hash, key, value: 12 bytes each).
+; Entry A16 I16; exit A16 I16. A, X, Y, t0, t1, p0 clobbered.
+gc_ht:  ldy #8
+        lda [p1],y
+        sta t0
+        iny
+        iny
+        lda [p1],y
+        beq @x
+        sta t0+2
+        jsr gc_mark
+        ldy #6
+        lda [p1],y
+        asl a
+        asl a
+        pha
+        asl a
+        clc
+        adc 1,s
+        adc #4
+        sta 1,s
+        ldy #12
+        lda [p1],y
+        sta t0
+        iny
+        iny
+        lda [p1],y
+        sta t0+2
+        jsr gc_mark
+        lda t0
+        sta p1
+        lda t0+2
+        sta p1+2
+        pla
+        ldy #4
+        jmp gc_cells
 @x:     rts
 
 ; The worklist overflowed: walk the heap and mark the contents of every

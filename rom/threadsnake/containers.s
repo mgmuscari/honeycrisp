@@ -64,7 +64,9 @@ IT_RANGE   = 0              ; a = the next value, b = stop, c = step
 IT_LIST    = 1              ; a = the list, b = the next index (an int)
 IT_TUPLE   = 2              ; a = the tuple, b = the next index
 IT_STR     = 3              ; a = the str, b = the next index
-IT_N       = 4
+IT_DICT    = 4              ; a = the dict, b = the next entry, c = its size then
+IT_SET     = 5              ; a = the set, b = the next slot, c = its size then
+IT_N       = 6
 
 ; A = the heap type (TY_*) of t0, with p2 = t0; or $FFFF when t0 is not
 ; a heap object (an int, a name or an immediate).
@@ -110,8 +112,12 @@ ts_len:
         cmp #TY_LIST
         beq @seq
         cmp #TY_TUPLE
-        bne @no
-@seq:   ldy #4                  ; a list or tuple: +4
+        beq @seq
+        cmp #TY_DICT
+        bcc @no
+        cmp #TY_FROZENSET+1
+        bcs @no
+@seq:   ldy #4                  ; a list, tuple, dict or set: +4
         lda [p2],y
         sta m0
         stz m0+2
@@ -159,6 +165,14 @@ ts_iter_m:
         ldx #IT_STR
         cmp #TY_STR
         beq @seq
+        ldx #IT_DICT
+        cmp #TY_DICT
+        beq @ht
+        ldx #IT_SET
+        cmp #TY_SET
+        beq @ht
+        cmp #TY_FROZENSET
+        beq @ht
         lda t0
         sta err_a
         lda t0+2
@@ -166,9 +180,18 @@ ts_iter_m:
         lda f:it_msg
         tax
         jmp ts_raise
+@ht:    txa                     ; a = the dict or set, b = 0, c = its size
+        jsr it_new
+        ldy #4
+        lda [t0],y
+        sec
+        rol a
+        ldy #16
+        sta [p0],y
+        bra @seq1
 @seq:   txa                     ; a = the sequence, b = 0
         jsr it_new
-        ldy #8
+@seq1:  ldy #8
         lda t0
         sta [p0],y
         iny
@@ -240,7 +263,7 @@ ts_next:
         tax
         jmp (it_next,x)
 it_next: .word nx_range & $FFFF, nx_seq & $FFFF, nx_seq & $FFFF
-        .word nx_str & $FFFF
+        .word nx_str & $FFFF, nx_dict & $FFFF, nx_set & $FFFF
         .assert * - it_next = IT_N * 2, "an iterator kind without a next"
 
 ; range: a is the value, until it reaches stop (from either side).
@@ -398,11 +421,13 @@ nx_str: jsr it_index
 @done:  jmp nx_done
 
 it_names: .word ty_rangeit & $FFFF, ty_listit & $FFFF, ty_tupleit & $FFFF
-        .word ty_strit & $FFFF
+        .word ty_strit & $FFFF, ty_dictit & $FFFF, ty_setit & $FFFF
 ty_rangeit: .byte "range_iterator",0
 ty_listit: .byte "list_iterator",0
 ty_tupleit: .byte "tuple_iterator",0
 ty_strit: .byte "str_ascii_iterator",0
+ty_dictit: .byte "dict_keyiterator",0
+ty_setit: .byte "set_iterator",0
 
 ; r0 = a new str of the one character in A's low byte.
 ; Entry A16 I16; exit A16 I16. A, X, Y, p0 clobbered.
@@ -1371,6 +1396,14 @@ sq_item1:
         stx t1
         rts
 
+; A = the type A as ts_eq compares it: TY_FROZENSET as TY_SET.
+; Entry A16 I16; exit A16 I16.
+eq_kind:
+        cmp #TY_FROZENSET
+        bne @x
+        lda #TY_SET
+@x:     rts
+
 ; ts_eq's last case: anything else equals only itself (t0 and t1 differ
 ; here). T4 routes an instance with __eq__ from here to ts_frame_needed.
 ; Entry A16 I16, ts_eq's type on the stack; exit A16 I16, carry clear.
@@ -1396,8 +1429,10 @@ ts_eq:
 @yes:   sec
         rts
 @diff:  jsr ts_type1
+        jsr eq_kind             ; (a set equals a frozenset)
         pha
         jsr ts_type
+        jsr eq_kind
         cmp 1,s
         bne @no
         cmp #$FFFF
@@ -1410,6 +1445,12 @@ ts_eq:
         beq @seq
         cmp #TY_TUPLE
         beq @seq
+        cmp #TY_DICT
+        beq @ht
+        cmp #TY_SET
+        bne @no
+@ht:    pla
+        jmp ht_eq2
 @no:    bra eq_other
 @str:   pla
         jsr str_cmp
@@ -1562,7 +1603,11 @@ ts_subscr:
         sta err_b
         lda t1+2
         sta err_b+2
-        jsr ts_bool2int
+        jsr ts_type             ; a dict: the key as it is (True stays True)
+        cmp #TY_DICT
+        bne @ndict
+        jmp dict_get
+@ndict: jsr ts_bool2int
         jsr ts_type
         cmp #TY_LIST
         beq @seq
@@ -1972,8 +2017,13 @@ ts_contains:
         jmp rg_contains
 @nrange:
         cmp #TY_ITER
-        bne @not
+        bne @nit
         jmp it_contains
+@nit:   cmp #TY_DICT            ; a dict or set: a lookup
+        bcc @not
+        cmp #TY_FROZENSET+1
+        bcs @not
+        jmp ht_contains
 @not:   ldx #e_innotiter & $FFFF
         jmp ts_raise
 @seq:   lda #$0000              ; restartable: it only reads
@@ -2200,7 +2250,10 @@ ts_setitem:
         jsr ts_type
         cmp #TY_LIST
         beq @list
-        ldx #e_setitem & $FFFF
+        cmp #TY_DICT
+        bne @nd
+        jmp dict_set
+@nd:    ldx #e_setitem & $FFFF
         jmp ts_raise
 @list:  jsr is_slice
         bcc @item
@@ -2221,7 +2274,11 @@ ts_setitem:
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 ts_delitem:
         jsr err_ab
-        jsr is_slice
+        jsr ts_type
+        cmp #TY_DICT
+        bne @nd
+        jmp dict_del
+@nd:    jsr is_slice
         bcc @index
         jsr ts_type
         cmp #TY_LIST

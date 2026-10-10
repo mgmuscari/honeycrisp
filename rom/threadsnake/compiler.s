@@ -1297,7 +1297,7 @@ cp_prefix:
         stz t0+2
         jsr cp_load_const
         jsr lx_next
-        bra cp_postfix
+        brl cp_postfix
 @k3:     cmp #T_LPAR
         bne @k3b
         jsr lx_next
@@ -1306,11 +1306,15 @@ cp_prefix:
         jsr cp_items
         bra cp_postfix
 @k3b:   cmp #T_LBRACK
-        bne @k4
+        bne @k3c
         jsr lx_next
         lda #T_RBRACK           ; [a, b]
         ldx #OP_BUILD_LIST
         jsr cp_items
+        bra cp_postfix
+@k3c:   cmp #T_LBRACE
+        bne @k4
+        jsr cp_brace            ; {a: b}, {a, b}
         bra cp_postfix
 @k4:     cmp #T_MINUS
         bne @k5
@@ -1440,6 +1444,124 @@ cp_items:
         jsr cp_stack
         pla
         pla
+        rts
+
+; After '{': a dict display, {} or {k: v, ...} (BUILD_MAP), or a set
+; display, {a, ...} (BUILD_SET); trailing commas allowed.
+; Entry A16 I16, tk = '{'; exit A16 I16, past the '}'.
+cp_brace:
+        jsr lx_next
+        lda tk
+        cmp #T_RBRACE
+        bne @some
+        jsr lx_next             ; {}: an empty dict
+        ldx #0
+        lda #OP_BUILD_MAP
+        jsr cp_emit_op16
+        lda #1
+        jmp cp_stack
+@some:  lda cu_code
+        pha
+        lda #0
+        jsr cp_expr
+        lda tk
+        cmp #T_COLON
+        bne @set
+        pla
+        bra @dict
+@set:   pla                     ; a set: 3,s all constants so far,
+        jsr cp_is_const         ; 1,s the items so far
+        lda #0
+        rol a
+        pha
+        lda #1
+        pha
+@sl:    lda tk
+        cmp #T_COMMA
+        bne @send
+        jsr lx_next
+        lda tk
+        cmp #T_RBRACE
+        beq @send
+        lda cu_code
+        pha
+        lda #0
+        jsr cp_expr
+        pla
+        jsr cp_is_const
+        bcs @k
+        lda #0
+        sta 3,s
+@k:     pla
+        inc a
+        pha
+        bra @sl
+@send:  lda #T_RBRACE
+        jsr cp_expect
+        lda 1,s                 ; 3 or more constants: CPython's layout
+        tax                     ; (op_build_set)
+        cpx #3
+        bcc @plain
+        lda 3,s
+        beq @plain
+        txa
+        ora #$8000
+        tax
+@plain: lda #OP_BUILD_SET
+        jsr cp_emit_op16
+        pla
+        plx
+        pha
+        bra @tail
+@dict:  lda #0                  ; a dict: the pairs so far
+        pha
+@dl:    lda #T_COLON
+        jsr cp_expect
+        lda #0
+        jsr cp_expr
+        pla
+        inc a
+        pha
+        lda tk
+        cmp #T_COMMA
+        bne @dend
+        jsr lx_next
+        lda tk
+        cmp #T_RBRACE
+        beq @dend
+        lda #0
+        jsr cp_expr
+        bra @dl
+@dend:  lda #T_RBRACE
+        jsr cp_expect
+        lda 1,s
+        tax
+        lda #OP_BUILD_MAP
+        jsr cp_emit_op16
+        lda 1,s                 ; (the items are twice the pairs)
+        asl a
+        sta 1,s
+@tail:  pla                     ; the items become one
+        eor #$FFFF
+        inc a
+        inc a
+        jmp cp_stack
+
+; Carry set when the code from A to here is one LOAD_CONST.
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+cp_is_const:
+        tax
+        clc
+        adc #3
+        cmp cu_code
+        bne @no
+        lda f:cp_code,x
+        and #$00FF
+        cmp #OP_LOAD_CONST
+        bne @no
+        sec
+        rts
+@no:    clc
         rts
 
 ; An expression list: a, b, c (or a trailing comma, a,) is a tuple.

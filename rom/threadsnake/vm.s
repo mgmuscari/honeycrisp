@@ -227,6 +227,7 @@ vm_ops: .word op_load_const & $FFFF, op_load_global & $FFFF
         .word op_delete_subscr & $FFFF, op_delete_fast & $FFFF
         .word op_unpack_sequence & $FFFF, op_dup_top_two & $FFFF
         .word op_build_slice & $FFFF, op_unpack_ex & $FFFF
+        .word op_build_map & $FFFF, op_build_set & $FFFF
         .assert * - vm_ops = OP_COUNT * 2, "an opcode without a handler"
 
 ; Advance vm_ip by 1, 2 or 3 and dispatch.

@@ -28,6 +28,7 @@ rom_files!(
     "threadsnake/builtins.s",
     "threadsnake/containers.s",
     "threadsnake/slices.s",
+    "threadsnake/hash.s",
 );
 
 /// `SOURCE` line number (1-based) -> "file:line".

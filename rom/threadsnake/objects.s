@@ -204,7 +204,8 @@ kw_names:
         .byte 8,"nonlocal", 5,"async", 5,"await"
 bi_names:
         .byte 5,"print", 3,"len", 3,"str", 4,"peek", 4,"poke", 3,"run"
-        .byte 7,"monitor", 5,"range", 4,"list", 5,"tuple", 5,"slice"
+        .byte 7,"monitor", 5,"range", 4,"list", 5,"tuple", 5,"slice", 4,"dict"
+        .byte 3,"set", 9,"frozenset", 4,"hash"
         .byte 0
 
 ; ---- integers -------------------------------------------------------------
@@ -1141,8 +1142,13 @@ ts_typename:
 ty_heap: .word ty_free & $FFFF, ty_str & $FFFF, ty_code & $FFFF
         .word ty_function & $FFFF, ty_frame & $FFFF, ty_range & $FFFF
         .word 0, ty_list & $FFFF, ty_cells & $FFFF, ty_tuple & $FFFF
-        .word ty_slice & $FFFF
+        .word ty_slice & $FFFF, ty_dict & $FFFF, ty_set & $FFFF
+        .word ty_frozenset & $FFFF, ty_htab & $FFFF
         .assert * - ty_heap = TY_N * 2, "a heap type without a name"
+ty_dict: .byte "dict",0
+ty_set:  .byte "set",0
+ty_frozenset: .byte "frozenset",0
+ty_htab: .byte "htab",0
 ty_int:  .byte "int",0
 ty_none: .byte "NoneType",0
 ty_bool: .byte "bool",0
@@ -1219,7 +1225,12 @@ ts_print_value:
         bne @nslice
         jmp sl_print
 @nslice:
-        cmp #TY_LIST
+        cmp #TY_DICT
+        bcc @nht
+        cmp #TY_FROZENSET+1
+        bcs @nht
+        jmp ht_print
+@nht:   cmp #TY_LIST
         beq @seq
         cmp #TY_TUPLE
         bne @nseq

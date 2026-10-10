@@ -173,7 +173,7 @@ s_more: .byte "... ",0
 ; Print an exception line and go back to the prompt. X = the message
 ; (bank $FE): text with \1 = the name err_name, \2 / \3 = the types of
 ; err_a / err_b, \4 = the operator err_op, \5 = the number err_n, \6 =
-; the number in err_b (a message with \6 has no \3).
+; the number in err_b (a message with \6 has no \3), \7 = repr(err_b).
 ; Entry A16 I16 (I16 needed: X is the message). Never returns.
 ts_raise:
         MX16
@@ -188,7 +188,7 @@ ts_raise:
 @l:     lda a:0,x
         and #$00FF
         beq @end
-        cmp #7
+        cmp #8
         bcs @char
         phx
         asl a
@@ -201,7 +201,12 @@ ts_raise:
         bra @l
 @end:   jmp ts_err_end
 @subs:  .word @name & $FFFF, @typea & $FFFF, @typeb & $FFFF, @op & $FFFF
-        .word @num & $FFFF, @num2 & $FFFF
+        .word @num & $FFFF, @num2 & $FFFF, @repr & $FFFF
+@repr:  lda err_b
+        sta t0
+        lda err_b+2
+        sta t0+2
+        jmp ts_print_repr
 @num:   lda err_n
         jmp ts_putdec
 @num2:  lda err_b

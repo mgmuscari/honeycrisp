@@ -168,7 +168,12 @@ cp_bare    = $92            ; name index of an expression that was a bare name
 cp_bare_at = $94            ; where its load was emitted
 cp_bare_end = $96           ; and where it ended
 cp_star    = $98            ; cp_has_comma: the starred target's index + 1
-; $9A-$A9: free
+; hash.s's probing (saved around the equality it calls)
+ht_pert    = $9A            ; the hash, 64 bits, shifted 5 at each step
+ht_i       = $A2            ; where this run of probes starts
+ht_n       = $A4            ; probes left in it
+ht_free    = $A6            ; the slot to insert at ($FFFF: none yet)
+ht_slot    = $A8            ; the slot looked at
 ; names
 nm_count   = $AA
 nm_tp      = $AC            ; next free byte of name text (bank 3 offset)
@@ -230,7 +235,11 @@ TY_LIST    = 7              ; +4 length (2), +8 its TY_CELLS (0: none yet)
 TY_CELLS   = 8              ; a list's cells: +4 on (the list marks them)
 TY_TUPLE   = 9              ; +4 length (2), +8 the cells
 TY_SLICE   = 10             ; +4 start, +8 stop, +12 step (cells, None if not given)
-TY_N       = 11
+TY_DICT    = 11             ; hash.s: +4 used (2), +6 fill (2), +8 the table
+TY_SET     = 12             ; (TY_HTAB, 0: none yet), +12 the entries (TY_CELLS)
+TY_FROZENSET = 13
+TY_HTAB    = 14             ; +4 mask, +6 the fill to resize at, +8 the slots
+TY_N       = 15
 ; code object fields
 CO_VERSION = 4              ; bytecode format version (byte)
 CO_NARGS   = 5
@@ -307,13 +316,16 @@ KW_IN      = 17
 KW_IS      = 18
 KW_DEL     = 30
 KW_N       = 35             ; every Python keyword is reserved
-BI_N       = 11             ; builtins, named after the keywords
+BI_N       = 15             ; builtins, named after the keywords
 ; builtins that are also types (isinstance, <class '...'>)
 BI_STR     = 2
 BI_RANGE   = 7
 BI_LIST    = 8
 BI_TUPLE   = 9
 BI_SLICE   = 10
+BI_DICT    = 11
+BI_SET     = 12
+BI_FROZENSET = 13
 
 ; binary operations (OP_BINARY's operand)
 B_ADD      = 0
@@ -368,7 +380,9 @@ OP_UNPACK_SEQUENCE = 30     ; u16 n: [x] -> [x[n-1] ... x[0]]
 OP_DUP_TOP_TWO = 31         ; [a b] -> [a b a b]
 OP_BUILD_SLICE = 32         ; u8 2 or 3: [a b (c)] -> [slice(a, b, c)]
 OP_UNPACK_EX = 33           ; u16 before | after << 8: [x] -> [rest... list first...]
-OP_COUNT   = 34
+OP_BUILD_MAP = 34           ; u16 n: [k1 v1 ... kn vn] -> [{k1: v1, ...}]
+OP_BUILD_SET = 35           ; u16 n: [a ... n] -> [{a, ... n}]
+OP_COUNT   = 36
 
 ; ---- hardware ----
 scc_bcmd   = $00C038        ; SCC channel B command (RR0 on read)
