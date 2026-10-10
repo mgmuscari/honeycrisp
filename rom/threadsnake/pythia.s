@@ -25,8 +25,8 @@ PY_C02D    = $00C02D
 PY_PAYLOAD = 2039           ; slot/pythia.rs MAX_PAYLOAD
 PL_PYTHIA  = 3              ; prelude.s's <pythia> and <reserve> (pl_tab),
 PL_RESERVE = 4
-PL_PYNS    = 5              ; then the driver's namespace (0: not loaded)
-PL_PYBUF   = 6              ; and the capture (a str, PY_CAP long; 0: none)
+PL_PYNS    = 17             ; then the driver's namespace (0: not loaded)
+PL_PYBUF   = 18             ; and the capture (a str, PY_CAP long; 0: none)
         .assert PL_PYBUF + 1 = PL_N, "pl_tab's size"
 
 ; ---- exec, eval, compile, pythia ------------------------------------------

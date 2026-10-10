@@ -37,6 +37,11 @@ nm_init:
         lda #8
         jsr ts_intern
         sta f:nm_lambda
+        lda #s_genexpr & $FFFF  ; and "<genexpr>" (likewise)
+        sta p1
+        lda #9
+        jsr ts_intern
+        sta f:nm_genexpr
         bra nm_bind_builtins
 @one:   inc p1
         jsr ts_intern
@@ -209,6 +214,7 @@ ts_putname:
 
 s_xname: .byte "__name__"
 s_lambda: .byte "<lambda>"
+s_genexpr: .byte "<genexpr>"
 
 ; Keywords, then builtins: length-prefixed, a 0 ends the list.
 kw_names:
@@ -229,6 +235,8 @@ bi_names:
         .byte 9,"<keysort>", 9,"<mmempty>", 9,"<prelude>", 8,"<detach>"
         .byte 4,"iter", 4,"next", 4,"type", 10,"<fromkeys>" ; (prelude.s's: no program can spell them)
         .byte 4,"exec", 4,"eval", 7,"compile", 6,"pythia", 4,"<py>" ; (pythia.s)
+        .byte 6,"<orig>", 7,"<isgen>", 11,"<unpackerr>", 8,"<ziperr>" ; (gens.s)
+        .byte 3,"map", 6,"filter"
 ; ...then the names of methods and of the attributes and keyword arguments
 ; builtins know (methods.s: MT_FIRST + j is the j-th).
 mt_names:

@@ -22,12 +22,15 @@ bi_table:
         .word bi_type & $FFFF, bi_fromkeys & $FFFF
         .word bxv_exec & $FFFF, bxv_eval & $FFFF, bxv_compile & $FFFF
         .word bxv_pythia & $FFFF, bxv_py & $FFFF  ; (pythia.s, in $FC: seam.s)
+        .word bi_orig & $FFFF, bi_isgen & $FFFF, bi_unpackerr & $FFFF
+        .word bi_ziperr & $FFFF, bi_map & $FFFF, bi_filter & $FFFF   ; (gens.s)
         .assert * - bi_table = BI_N * 2, "a builtin without a routine"
 ; Per builtin: 1 when it takes keyword arguments (methods.s kw_get).
 bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
         .byte 1, 0, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0
         .byte 0, 0, 0, 0, 0, 0, 0, 0
         .byte 1, 1, 0, 0, 0     ; (exec, eval: pythia.s ex_go refuses them)
+        .byte 0, 0, 0, 0, 0, 0
         .assert * - bi_kwok = BI_N, "a builtin without its keyword flag"
 
 
@@ -651,8 +654,7 @@ bi_type:
         jmp ts_typecell
 
 ; iter(x): an iterator over x (itself, for an iterator). iter(f,
-; sentinel) needs a call per item, from bytecode: Tier 2, a pinned
-; deviation.
+; sentinel): a generator calling f until it gives the sentinel (gens.s).
 bi_iter:
         ldx #1
         ldy #2
@@ -660,8 +662,7 @@ bi_iter:
         lda bi_argc
         cmp #2
         bne @one
-        ldx #e_iter2 & $FFFF
-        jmp ts_raise
+        jmp bi_callit
 @one:   jsr bi_arg0
         jmp ts_iter
 
@@ -785,7 +786,6 @@ bi_fromkeys:
         jmp gc_drop
 
 e_typeargs: .byte "TypeError: type() takes 1 or 3 arguments",0
-e_iter2: .byte "TypeError: iter(callable, sentinel) comes in Threadsnake Tier 2",0
 e_notiter2: .byte "TypeError: '",2,"' object is not an iterator",0
 e_stop: .byte "StopIteration",0
 
@@ -801,6 +801,7 @@ is_types:
         .byte 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, IS_INT, IS_BOOL
         .byte 0, 0, 0, 0, 0, 0, IS_TYPE, 0
         .byte 0, 0, 0, 0, 0
+        .byte 0, 0, 0, 0, 0, 0
         .assert * - is_types = BI_N, "a builtin without its isinstance type"
 
 ; repr(x): a new str of what printing x's repr prints. restartable, as

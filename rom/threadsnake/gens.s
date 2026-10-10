@@ -517,3 +517,429 @@ e_genrunning: .byte "ValueError: generator already executing",0
 e_gensend: .byte "TypeError: can't send non-None value to a just-started generator",0
 e_genclose: .byte "TypeError: generator.close() comes with exceptions (Threadsnake Tier 3)",0
 e_genthrow: .byte "TypeError: generator.throw() comes with exceptions (Threadsnake Tier 3)",0
+
+; ---- generators met by native consumers (mailbox #7 T2-b, #30, #71 C) -------
+;
+; A native routine can't run a generator's frame, so a consumer that is
+; given one hands the whole operation to a prelude.s function, which
+; iterates with FOR_ITER: a builtin or method call goes there with its
+; arguments as they are (gen_redirect: <via> drains the generators to
+; lists and calls the original, which CPython's draining consumers come
+; to; any, all, zip and enumerate have lazy ones); an opcode calls one
+; in its place on its operands (gen_opcall: `in`, unpacking, *x, +=).
+; Each decides before it does anything else (classify-at-entry), so
+; nothing is taken from an iterator before.
+
+PL_VIA     = 5              ; prelude.s's functions for them (pl_tab)
+PL_ANY     = 6
+PL_ALL     = 7
+PL_IN      = 8
+PL_NOTIN   = 9
+PL_LIST    = 10
+PL_UNPACK  = 11
+PL_ENUM    = 12
+PL_ZIP     = 13
+PL_MAP     = 14             ; (map, filter, iter(f, sentinel): gens.s's tail
+PL_FILTER  = 15             ; calls, with their arguments as one tuple)
+PL_CALLIT  = 16
+GP_ONE     = $80            ; bi_genpl: only when given one positional argument
+
+; Per builtin: where a call with a generator among its positional
+; arguments goes instead (PL_*; 0: nowhere), | GP_ONE (min(g1, g2)
+; compares the generators themselves).
+bi_genpl:
+        .byte 0, 0, 0, 0, 0, 0, 0, 0, PL_VIA, PL_VIA, 0, PL_VIA     ; .. dict
+        .byte PL_VIA, PL_VIA, 0, PL_VIA, 0, PL_ENUM, PL_ZIP         ; .. zip
+        .byte PL_VIA|GP_ONE, PL_VIA|GP_ONE, PL_VIA, PL_ANY, PL_ALL  ; .. all
+        .byte 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0           ; .. type
+        .byte PL_VIA                                                ; <fromkeys>
+        .byte 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0                      ; .. filter
+        .assert * - bi_genpl = BI_N, "a builtin without its generator entry"
+        .assert BI_ZIP = 18 && BI_FROMKEYS = 39, "bi_genpl's order"
+
+; Carry set when the builtin's positional arguments hold a generator,
+; and A = bi_genpl's entry A says where it goes (PL_*).
+; Entry A16 I16; exit A16 I16. A, Y, t3 clobbered; X kept.
+gen_bicheck:
+        bit #GP_ONE
+        beq @any
+        ldy bi_argc
+        cpy #1
+        bne gs_no
+@any:   and #$001F
+        pha
+        ldy #0                  ; (from the first)
+        bra gs_scan
+; ...or the method's, after self (A = PL_VIA).
+gen_mtcheck:
+        lda #PL_VIA
+        pha
+        ldy #4
+; Is one of the positional arguments from Y (bytes) on a generator?
+; The PL_* on the stack comes back in A.
+gs_scan:
+        tya
+        lsr a
+        lsr a
+        cmp bi_argc
+        bcs @none
+        lda [bi_args],y
+        bit #$0003              ; (an int, or another immediate)
+        bne @next
+        sta t3
+        iny
+        iny
+        lda [bi_args],y
+        dey
+        dey
+        cmp #$0000
+        beq @next
+        sta t3+2
+        lda [t3]
+        and #$00FF
+        cmp #TY_GEN
+        beq @yes
+@next:  iny
+        iny
+        iny
+        iny
+        bra gs_scan
+@yes:   pla
+        sec
+        rts
+@none:  pla
+gs_no:  clc
+        rts
+
+; Send the call (callee t0, the arguments as they are) to prelude
+; function A instead; <orig>() gives it the callee (gn_orig: a builtin
+; or method cell, never a heap object, so not a root). vm_ip is past the
+; call, so the function's result is the call's.
+; Entry A16 I16; exit: to the function's frame.
+gen_redirect:
+        asl a
+        asl a
+        tax
+        lda t0
+        sta f:gn_orig
+        lda t0+2
+        sta f:gn_orig+2
+        lda f:pl_tab,x
+        sta t0
+        lda f:pl_tab+2,x
+        sta t0+2
+        lda f:bi_base
+        sta p2
+        lda f:bi_base+2
+        sta p2+2
+        lda t0
+        sta [p2]
+        ldy #2
+        lda t0+2
+        sta [p2],y
+        jmp vm_call_obj
+
+; Run prelude function A on the top X cells of the stack in an op's
+; place: they move up a cell (CO_STACK's spare cells) for it to go under
+; them, and what it returns takes their place. vm_ip says what follows:
+; at the op, it runs again (on what came back); past it, it is done. The
+; native stack is the dispatcher's again (#30: nothing below it is
+; resumed), and the native state an op can have set is cleared.
+; Entry A16 I16; exit: to the function's frame.
+gen_opcall:
+        tay
+        lda vm_s0
+        tcs
+        lda #$0000
+        sta f:bin_inpl
+        sta f:bi_kwc
+        sta f:rs_op
+        sta f:gc_tmpn
+        tya
+        asl a
+        asl a
+        phx
+        tax
+        lda f:pl_tab,x
+        sta t0
+        lda f:pl_tab+2,x
+        sta t0+2
+        plx
+        stx bi_argc
+        txa
+        asl a
+        asl a
+        sta t3
+        lda vm_sp               ; p2 = the first of them
+        sec
+        sbc t3
+        sta p2
+        lda vm_sp+2
+        sta p2+2
+        ldy t3
+@up:    tya
+        beq @in
+        dey
+        dey
+        lda [p2],y
+        iny
+        iny
+        iny
+        iny
+        sta [p2],y
+        dey
+        dey
+        dey
+        dey
+        bra @up
+@in:    lda t0
+        sta [p2]
+        ldy #2
+        lda t0+2
+        sta [p2],y
+        lda p2
+        sta f:bi_base
+        clc
+        adc #4
+        sta bi_args
+        lda p2+2
+        sta f:bi_base+2
+        sta bi_args+2
+        lda vm_sp
+        clc
+        adc #4
+        sta vm_sp
+        jmp vm_call_obj
+
+; Carry set when t0 is a generator.
+; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
+gen_t0: jsr ts_type
+        cmp #TY_GEN
+        beq @y
+        clc
+        rts
+@y:     sec
+        rts
+
+; `v in g` / `v not in g` (BINARY, t1 = g): prelude function A (PL_IN,
+; PL_NOTIN) on the two, the BINARY done. Returns when t1 is no generator.
+; Entry A16 I16; exit A16 I16. A, Y, t3 clobbered.
+gen_in: tay
+        lda t1+2
+        beq @x
+        lda t1
+        bit #$0003
+        bne @x
+        sta t3
+        lda t1+2
+        sta t3+2
+        lda [t3]
+        and #$00FF
+        cmp #TY_GEN
+        bne @x
+        lda vm_ip
+        clc
+        adc #2
+        sta vm_ip
+        tya
+        ldx #2
+        jmp gen_opcall
+@x:     rts
+
+; list += g (BINARY, t1 = g): <list>(g) in its place, and the += again.
+; Returns when t1 is no generator.
+; Entry A16 I16; exit A16 I16. A, X, Y, t3 clobbered.
+gen_iadd:
+        lda #PL_LIST
+        tay
+        lda t1+2
+        beq @x
+        lda t1
+        bit #$0003
+        bne @x
+        sta t3
+        lda t1+2
+        sta t3+2
+        lda [t3]
+        and #$00FF
+        cmp #TY_GEN
+        bne @x
+        tya
+        ldx #1
+        jmp gen_opcall
+@x:     rts
+
+; <orig>(): the callee gen_redirect sent to <via>.
+bi_orig:
+        lda f:gn_orig
+        sta r0
+        lda f:gn_orig+2
+        sta r0+2
+        rts
+
+; <isgen>(v): is it a generator?
+bi_isgen:
+        jsr bi_arg0
+        jsr gen_t0
+        lda #C_FALSE
+        bcc @r
+        lda #C_TRUE
+@r:     sta r0
+        stz r0+2
+        rts
+
+; <unpackerr>(n, got): <unpack> found too many items (got -1) or too few.
+bi_unpackerr:
+        lda #0
+        jsr mt_arg
+        lda t0
+        lsr a
+        sta err_n
+        lda #1
+        jsr mt_arg
+        ldx #e_unpackmany & $FFFF
+        lda t0+2
+        bmi @raise
+        lda t0
+        lsr a
+        sta err_b
+        stz err_b+2
+        ldx #e_unpackfew & $FFFF
+@raise: jmp ts_raise
+
+; <ziperr>(i, longer): zip(..., strict=True) over generators (<zip>):
+; argument i+1 is shorter (longer: 0) or longer than the ones before.
+bi_ziperr:
+        lda #0
+        jsr mt_arg
+        lda t0
+        lsr a
+        sta err_b
+        stz err_b+2
+        inc a
+        sta err_n
+        lda #1
+        jsr mt_arg
+        lda t0
+        lsr a
+        bne @long
+        ldx #e_zshort & $FFFF
+        lda err_b
+        cmp #1
+        beq @raise
+        ldx #e_zshorts & $FFFF
+        bra @raise
+@long:  ldx #e_zlong & $FFFF
+        lda err_b
+        cmp #1
+        beq @raise
+        ldx #e_zlongs & $FFFF
+@raise: jmp ts_raise
+
+; ---- map, filter, iter(f, sentinel) (T2 unit 6) ------------------------------
+;
+; Lazy, as CPython's: generators of prelude.s's (<map>, <filter>,
+; <callit>), which the builtin tail-calls with its arguments as one
+; tuple, once it has checked them as CPython does when it makes its
+; object (an iterable that isn't is TypeError at once).
+
+; map(f, *iterables)
+bi_map:
+        lda bi_argc
+        cmp #2
+        bcs @ok
+        ldx #e_mapargs & $FFFF
+        jmp ts_raise
+@ok:    lda #1
+        jsr gn_iterables
+        lda #PL_MAP
+        jmp gn_tailargs
+
+; filter(f, iterable)
+bi_filter:
+        lda bi_argc
+        cmp #2
+        beq @ok
+        sta err_n
+        ldx #e_filterargs & $FFFF
+        jmp ts_raise
+@ok:    lda #1
+        jsr gn_iterables
+        lda #PL_FILTER
+        jmp gn_tailargs
+
+; iter(f, sentinel) (bi_iter: two arguments)
+bi_callit:
+        jsr bi_arg0
+        lda t0+2                ; callable: a builtin, method or type cell,
+        bne @heap               ; a function, a bound method
+        lda t0
+        lsr a
+        bcs @no                 ; (an int)
+        lda t0
+        cmp #C_BUILTIN
+        bcs @ok
+@no:    ldx #e_callit & $FFFF
+        jmp ts_raise
+@heap:  jsr ts_type
+        cmp #TY_FUNC
+        beq @ok
+        cmp #TY_BOUND
+        bne @no
+@ok:    lda #PL_CALLIT
+        jmp gn_tailargs
+
+; TypeError unless each positional argument from A on is iterable.
+; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
+gn_iterables:
+@l:     cmp bi_argc
+        bcs @x
+        pha
+        jsr mt_arg
+        jsr ts_iterable
+        bcc @not
+        pla
+        inc a
+        bra @l
+@not:   lda t0
+        sta err_a
+        lda t0+2
+        sta err_a+2
+        ldx #e_notiter & $FFFF
+        jmp ts_raise
+@x:     rts
+
+; Tail-call prelude function A with the positional arguments as a tuple
+; (r0), as the builtin's result (vm_done makes the call).
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+gn_tailargs:
+        pha
+        lda bi_argc
+        jsr tp_new              ; (the arguments are on the stack: roots)
+        lda p0                  ; p2 = its cells
+        clc
+        adc #8
+        sta p2
+        lda p0+2
+        sta p2+2
+        lda bi_argc
+        asl a
+        asl a
+        tay
+@c:     tya
+        beq @done
+        dey
+        dey
+        lda [bi_args],y
+        sta [p2],y
+        bra @c
+@done:  lda p0
+        sta r0
+        lda p0+2
+        sta r0+2
+        pla
+        jmp bi_tail
+
+e_mapargs: .byte "TypeError: map() must have at least two arguments.",0
+e_filterargs: .byte "TypeError: filter expected 2 arguments, got ",5,0
+e_callit: .byte "TypeError: iter(v, w): v must be callable",0

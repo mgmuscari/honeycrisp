@@ -31,7 +31,7 @@ nm_entries = $030000        ; per name: text offset in bank 3, length
 nm_globals = $031000        ; per name: its global value (0 = unbound)
 nm_heads   = $032000        ; 256 hash buckets: name index + 1 (0 = empty)
 nm_next    = $032200        ; per name: next name index + 1 in its bucket
-nm_text    = $033000        ; name characters, to $037FFF
+nm_text    = $033400        ; name characters, to $037FFF
 NM_MAX     = 1024
 NM_TEXT_END = $8000
 rp_src     = $038000        ; the REPL's source lines, to $039FFF
@@ -76,7 +76,7 @@ ca_stk     = $03F200        ; cp_args: per call being compiled, where its
 CA_END     = $FD00          ; arguments start (CA_SIZE bytes, nested ones after)
 cp_fnames  = $03FD00        ; cp_finish: a unit's free names (2 bytes each)
 cp_fcells  = $03FF00        ; and its cells' slots (2 bytes each, 128)
-; bank $03, $2A00-$2FFF: Tier 1's interpreter state (the direct page is
+; bank $03, $2A00-$33FF: Tier 1's interpreter state (the direct page is
 ; full), reached with long addressing
 lx_tok0    = $032A00        ; where the current token starts (lx_mark),
 lx_tokl    = $032A02        ; its line,
@@ -141,7 +141,7 @@ ss_n       = ss_en + 2              ; and a count
 ss_pc      = ss_n + 2               ; ss_poll's countdown
 tc_fn      = ss_pc + 2              ; vm.s: a builtin's tail call: the function
                                     ; vm_done calls instead of pushing r0 (0: none)
-PL_N       = 7                      ; the prelude's functions (prelude.s),
+PL_N       = 19                      ; the prelude's functions (prelude.s),
 pl_tab     = tc_fn + 4              ; registered at boot, and pythia.s's
                                     ; roots after them (all: gc.s)
 srt_kp     = pl_tab + PL_N*4        ; <keysort>: the keys' first cell (0: none)
@@ -198,7 +198,12 @@ py_brh     = py_brg + 2
 vm_gens    = py_brh + 2             ; gens.s: the running generators, the
                                     ; innermost first (linked by their b cell)
 gn_mode    = vm_gens + 4            ; gens.s: how a builtin's resume ends (GM_*)
-TS_STATE_END = gn_mode + 2
+gn_orig    = gn_mode + 2            ; gens.s: a redirected call's callee (a
+                                    ; builtin or method cell), for <orig>()
+nm_genexpr = gn_orig + 4            ; the name index of "<genexpr>"
+cp_gi      = nm_genexpr + 2         ; comprehensions.s cp_genexp: where its first
+                                    ; iterable ends (lx_mark: 6 bytes)
+TS_STATE_END = cp_gi + 6
         .assert mt_grid + MR_ROWS*MT_NAMES <= cp_kwtop, "the method grid runs into cp_kwn"
         .assert TS_STATE_END <= nm_text, "Tier 1's state runs into the name text"
         .assert nm_next + NM_MAX*2 <= lx_tok0, "the name chains run into Tier 1's state"
@@ -490,7 +495,7 @@ KW_DEL     = 30
 KW_YIELD   = 31
 KW_NONLOCAL = 32
 KW_N       = 35             ; every Python keyword is reserved
-BI_N       = 45             ; builtins, named after the keywords
+BI_N       = 51             ; builtins, named after the keywords
 ; builtins that are also types (isinstance, <class '...'>)
 BI_STR     = 2
 BI_RANGE   = 7

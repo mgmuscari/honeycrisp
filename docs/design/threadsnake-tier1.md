@@ -133,6 +133,19 @@ The units, in order. Each is RED -> GREEN -> commit, as in T1:
      `sum`, `min`/`max`, `sorted`, `zip`, `enumerate`, `join`, `any`/`all`,
      unpacking, `in`).
    - `close()`/`throw()` need T3; they get a pinned deviation until then.
+   - As built (`rom/threadsnake/gens.s`): a generator is its own heap type
+     (TY_GEN, laid out as an iterator of kind IT_GEN, so it has methods);
+     the resumer saves where its yield comes back, and the mode (for,
+     next, next with a default, yield from's SEND) says what the end
+     does; a generator function's RETURNs are GENRETs (cp_finish), so
+     no hot path tests for one. Consumers decide at entry: a builtin or
+     method with a generator among its iterables is sent, arguments as
+     they are, to a prelude function (`<via>` drains and calls the
+     original; `<any>`, `<all>`, `<zip>`, `<enumerate>` are lazy; tables
+     `bi_genpl`, `MK_GEN`); an opcode calls one in its place (`in`,
+     unpacking, `*g`, `+=`), its operands moved up into CO_STACK's two
+     spare cells. A generator expression is its own `<genexpr>`
+     function (`cp_genexp`), its first iterable evaluated outside.
 6. **`map`, `filter` and `iter(callable, sentinel)`,** as prelude
    functions.
 7. **Limits, deviations, torture,** as in T1's U10.
@@ -164,8 +177,10 @@ Process, from T1's review:
   (`<detach>`), and every error message (`ts_err_begin`) puts back every
   detached list: a native `finally`. Once exceptions are catchable that
   is wrong, since a raise caught inside a key must not restore the outer
-  sort. Either each `ds_list` entry records the frame (`vm_depth`) that
-  detached it and the unwinder restores only the entries it unwinds, or
+  sort. Either each `ds_list` entry records the frame (`vm_fp`, not
+  `vm_depth`: a generator's frame has a different depth at each resume,
+  so a depth can't name a frame; mailbox #73) that detached it and the
+  unwinder restores only the entries it unwinds, or
   T3 rewrites `<sort>` with try/finally and deletes the mechanism.
 
 ### T4. Classes

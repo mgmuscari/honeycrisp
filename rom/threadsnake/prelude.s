@@ -57,5 +57,90 @@ ts_prelude:
         .byte "    if <py>(0) is None:",10
         .byte "        <py>(1)",10
         .byte "    <py>(0).serve()",10
-        .byte "<prelude>(<sorted>, <sort>, <minmax>, <pythia>, <reserve>)",10
+        .byte "def <via>(*a, **k):",10
+        .byte "    f = <orig>()",10
+        .byte "    return f(*[[x for x in v] if <isgen>(v) else v for v in a], **k)",10
+        .byte "def <any>(it):",10
+        .byte "    for x in it:",10
+        .byte "        if x:",10
+        .byte "            return True",10
+        .byte "    return False",10
+        .byte "def <all>(it):",10
+        .byte "    for x in it:",10
+        .byte "        if not x:",10
+        .byte "            return False",10
+        .byte "    return True",10
+        .byte "def <in>(v, it):",10
+        .byte "    for x in it:",10
+        .byte "        if x is v or x == v:",10
+        .byte "            return True",10
+        .byte "    return False",10
+        .byte "def <notin>(v, it):",10
+        .byte "    for x in it:",10
+        .byte "        if x is v or x == v:",10
+        .byte "            return False",10
+        .byte "    return True",10
+        .byte "def <list>(it):",10
+        .byte "    return [x for x in it]",10
+        .byte "def <unpack>(it, n):",10
+        .byte "    out = []",10
+        .byte "    for x in it:",10
+        .byte "        if len(out) == n:",10
+        .byte "            <unpackerr>(n, -1)",10
+        .byte "        out.append(x)",10
+        .byte "    if len(out) < n:",10
+        .byte "        <unpackerr>(n, len(out))",10
+        .byte "    return out",10
+        .byte "def <enumerate>(it, start=0):",10
+        .byte "    for x in it:",10
+        .byte "        yield start, x",10
+        .byte "        start += 1",10
+        .byte "def <zip>(*its, strict=False):",10
+        .byte "    its = [iter(x) for x in its]",10
+        .byte "    n = len(its)",10
+        .byte "    while n:",10
+        .byte "        row = []",10
+        .byte "        for i in range(n):",10
+        .byte "            for x in its[i]:",10
+        .byte "                row.append(x)",10
+        .byte "                break",10
+        .byte "            else:",10
+        .byte "                if strict:",10
+        .byte "                    if i:",10
+        .byte "                        <ziperr>(i, 0)",10
+        .byte "                    for j in range(1, n):",10
+        .byte "                        for x in its[j]:",10
+        .byte "                            <ziperr>(j, 1)",10
+        .byte "                return",10
+        .byte "        yield tuple(row)",10
+        .byte "def <map>(a):",10
+        .byte "    f = a[0]",10
+        .byte "    its = [iter(x) for x in a[1:]]",10
+        .byte "    while True:",10
+        .byte "        args = []",10
+        .byte "        for it in its:",10
+        .byte "            for x in it:",10
+        .byte "                args.append(x)",10
+        .byte "                break",10
+        .byte "            else:",10
+        .byte "                return",10
+        .byte "        yield f(*args)",10
+        .byte "def <filter>(a):",10
+        .byte "    f, it = a",10
+        .byte "    for x in it:",10
+        .byte "        if f is None:",10
+        .byte "            if x:",10
+        .byte "                yield x",10
+        .byte "        elif f(x):",10
+        .byte "            yield x",10
+        .byte "def <callit>(a):",10
+        .byte "    f, s = a",10
+        .byte "    while True:",10
+        .byte "        v = f()",10
+        .byte "        if v == s:",10
+        .byte "            return",10
+        .byte "        yield v",10
+        .byte "<prelude>(<sorted>, <sort>, <minmax>, <pythia>, <reserve>, <via>, <any>,",10
+        .byte "    <all>, <in>, <notin>, <list>, <unpack>, <enumerate>, <zip>, <map>,",10
+        .byte "    <filter>, <callit>)",10
         .byte 0

@@ -107,6 +107,9 @@ MR_FROZENSET = 5
 MR_RANGE   = 6
 MR_GEN     = 7
 MK_KW      = $80            ; (mt_tab: the method takes keyword arguments)
+MK_GEN     = $40            ; (mt_tab: it takes iterables; a generator among
+                            ; them sends the call to prelude.s's <via>)
+MK_ROW     = $3F
 
 ; Per row: the type's name (<method 'x' of 'TYPE' objects>, errors).
 mr_names: .word ty_list & $FFFF, ty_tuple & $FFFF, ty_str & $FFFF
@@ -128,7 +131,7 @@ ty_mrow: .byte $FF, MR_STR, $FF, $FF, $FF, MR_RANGE, $FF, MR_LIST, $FF
 ; The methods: type row (| MK_KW), name j, routine.
 mt_tab: .byte MR_LIST, J_APPEND
         .word lm_append & $FFFF
-        .byte MR_LIST, J_EXTEND
+        .byte MR_LIST|MK_GEN, J_EXTEND
         .word lm_extend & $FFFF
         .byte MR_LIST, J_INSERT
         .word lm_insert & $FFFF
@@ -168,7 +171,7 @@ mt_tab: .byte MR_LIST, J_APPEND
         .word dm_pop & $FFFF
         .byte MR_DICT, J_SETDEFAULT
         .word dm_setdefault & $FFFF
-        .byte MR_DICT|MK_KW, J_UPDATE
+        .byte MR_DICT|MK_KW|MK_GEN, J_UPDATE
         .word dm_update & $FFFF
         .byte MR_DICT, J_COPY
         .word dm_copy & $FFFF
@@ -186,51 +189,51 @@ mt_tab: .byte MR_LIST, J_APPEND
         .word sm_pop & $FFFF
         .byte MR_SET, J_CLEAR
         .word sm_clear & $FFFF
-        .byte MR_SET, J_UPDATE
+        .byte MR_SET|MK_GEN, J_UPDATE
         .word sm_update & $FFFF
         .byte MR_SET, J_COPY
         .word sm_copy & $FFFF
         .byte MR_FROZENSET, J_COPY
         .word sm_copy & $FFFF
-        .byte MR_SET, J_UNION
+        .byte MR_SET|MK_GEN, J_UNION
         .word sm_union & $FFFF
-        .byte MR_FROZENSET, J_UNION
+        .byte MR_FROZENSET|MK_GEN, J_UNION
         .word sm_union & $FFFF
-        .byte MR_SET, J_INTERSECTION
+        .byte MR_SET|MK_GEN, J_INTERSECTION
         .word sm_intersection & $FFFF
-        .byte MR_FROZENSET, J_INTERSECTION
+        .byte MR_FROZENSET|MK_GEN, J_INTERSECTION
         .word sm_intersection & $FFFF
-        .byte MR_SET, J_DIFFERENCE
+        .byte MR_SET|MK_GEN, J_DIFFERENCE
         .word sm_difference & $FFFF
-        .byte MR_FROZENSET, J_DIFFERENCE
+        .byte MR_FROZENSET|MK_GEN, J_DIFFERENCE
         .word sm_difference & $FFFF
-        .byte MR_SET, J_SYMDIFF
+        .byte MR_SET|MK_GEN, J_SYMDIFF
         .word sm_symdiff & $FFFF
-        .byte MR_FROZENSET, J_SYMDIFF
+        .byte MR_FROZENSET|MK_GEN, J_SYMDIFF
         .word sm_symdiff & $FFFF
-        .byte MR_SET, J_ISSUBSET
+        .byte MR_SET|MK_GEN, J_ISSUBSET
         .word sm_issubset & $FFFF
-        .byte MR_FROZENSET, J_ISSUBSET
+        .byte MR_FROZENSET|MK_GEN, J_ISSUBSET
         .word sm_issubset & $FFFF
-        .byte MR_SET, J_ISSUPERSET
+        .byte MR_SET|MK_GEN, J_ISSUPERSET
         .word sm_issuperset & $FFFF
-        .byte MR_FROZENSET, J_ISSUPERSET
+        .byte MR_FROZENSET|MK_GEN, J_ISSUPERSET
         .word sm_issuperset & $FFFF
-        .byte MR_SET, J_ISDISJOINT
+        .byte MR_SET|MK_GEN, J_ISDISJOINT
         .word sm_isdisjoint & $FFFF
-        .byte MR_FROZENSET, J_ISDISJOINT
+        .byte MR_FROZENSET|MK_GEN, J_ISDISJOINT
         .word sm_isdisjoint & $FFFF
-        .byte MR_SET, J_INTERSECTION_UPDATE
+        .byte MR_SET|MK_GEN, J_INTERSECTION_UPDATE
         .word sm_intersection_update & $FFFF
-        .byte MR_SET, J_DIFFERENCE_UPDATE
+        .byte MR_SET|MK_GEN, J_DIFFERENCE_UPDATE
         .word sm_difference_update & $FFFF
-        .byte MR_SET, J_SYMDIFF_UPDATE
+        .byte MR_SET|MK_GEN, J_SYMDIFF_UPDATE
         .word sm_symdiff_update & $FFFF
         .byte MR_STR|MK_KW, J_RSPLIT
         .word sxv_rsplit & $FFFF
         .byte MR_STR|MK_KW, J_SPLIT
         .word sxv_split & $FFFF
-        .byte MR_STR, J_JOIN
+        .byte MR_STR|MK_GEN, J_JOIN
         .word sxv_join & $FFFF
         .byte MR_STR, J_STRIP
         .word sxv_strip & $FFFF
@@ -312,7 +315,7 @@ mt_init:
 @e:     cpy #MT_K*4
         beq @x
         lda mt_tab,y            ; row * MT_NAMES + j
-        and #$007F
+        and #MK_ROW
         asl a
         tax
         lda mr_base,x
@@ -680,7 +683,7 @@ mt_call_unbound:
         lda 5,s
         tax
         lda mt_tab,x
-        and #$007F
+        and #MK_ROW
         cmp m0
         bne @bad
         pla
@@ -743,7 +746,7 @@ mu_name:
         jmp ts_putname
 mu_row: tax
         lda mt_tab,x
-        and #$007F
+        and #MK_ROW
         asl a
         tax
         lda mr_names,x
@@ -1129,7 +1132,14 @@ mt_call:
         bne @call
         ldx #e_mnokw & $FFFF
         jmp ts_raise
-@call:  jsr (mt_tab+2,x)
+@call:  lda mt_tab,x            ; a generator among its iterables:
+        and #MK_GEN             ; prelude.s's <via> drains it (gens.s)
+        beq @run
+        jsr gen_mtcheck
+        bcc @run
+        lda #PL_VIA
+        jmp gen_redirect
+@run:   jsr (mt_tab+2,x)
         jmp vm_done
 
 ; Call the bound method t0 (p2): its self goes in front of the

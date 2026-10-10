@@ -1128,6 +1128,7 @@ seq_binary:
         bne @cat
         lda f:bin_inpl
         beq @cat
+        jsr gen_iadd            ; (a generator: gens.s)
         jsr t0_p1               ; list += iterable: extend it, in place
         jsr ls_extend
         jmp p1_r0
@@ -2041,9 +2042,13 @@ is_same:
         rts
 
 ; r0 = t0 in t1 / t0 not in t1.
-bin_in: jsr ts_contains
+bin_in: lda #PL_IN               ; (a generator: prelude.s's, gens.s)
+        jsr gen_in
+        jsr ts_contains
         jmp ret_bool
 bin_notin:
+        lda #PL_NOTIN
+        jsr gen_in
         jsr ts_contains
         jmp ret_notbool
 

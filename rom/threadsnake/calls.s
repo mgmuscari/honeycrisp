@@ -1209,6 +1209,12 @@ cx_name:
 ; [m self list x]). "f() argument after * must be an iterable" else.
 op_star_extend:
         jsr vm_peek_t0
+        jsr gen_t0              ; a generator: <list>(it) in its place, and
+        bcc @ng                 ; this again (gens.s)
+        lda #PL_LIST
+        ldx #1
+        jmp gen_opcall
+@ng:    jsr vm_peek_t0
         jsr ts_iterable
         bcs @ok
         lda t0                  ; the message names the callee
@@ -1480,6 +1486,8 @@ cx_add: jsr str_t0
 ts_iterable:
         jsr ts_type
         cmp #TY_ITER
+        beq @yes
+        cmp #TY_GEN
         beq @yes
         cmp #TY_RANGE
         beq @yes

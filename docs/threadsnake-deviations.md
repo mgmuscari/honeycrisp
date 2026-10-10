@@ -109,7 +109,8 @@ name, address, file and line CPython gives it.
 
 Pinned by `tests/threadsnake/funcrepr.py`,
 `tests/threadsnake/qualname_repr.py`, `tests/threadsnake/methodrepr.py`,
-`tests/threadsnake/coderepr.py` and `tests/threadsnake/gen_repr.py`.
+`tests/threadsnake/coderepr.py`, `tests/threadsnake/gen_repr.py` and
+`tests/threadsnake/genexp_repr.py`.
 
 ## exec() and eval() run in the session's globals
 
@@ -129,16 +130,6 @@ sum). Seeing a function's locals waits for a later slice. Pinned by
 `tests/threadsnake/exec_locals_1.py` and
 `tests/threadsnake/exec_locals_2.py`.
 
-## iter(callable, sentinel) comes in Tier 2
-
-`iter(f, sentinel)` calls `f` once per item, which needs a call from
-bytecode for each (Tier 2's generators and the prelude's tail calls
-carry that). Until then it stops with `TypeError: iter(callable,
-sentinel) comes in Threadsnake Tier 2`. One-argument `iter()` and
-`next()` are CPython's.
-
-Pinned by `tests/threadsnake/iter_sentinel.py`.
-
 ## A generator's close() and throw() come in Tier 3
 
 Both raise an exception inside the generator (GeneratorExit, or the one
@@ -148,6 +139,28 @@ given), which needs Tier 3's exceptions. Until then they stop with
 from` are CPython's.
 
 Pinned by `tests/threadsnake/gen_close.py`.
+
+## Consumers take all of a generator's items first
+
+A native routine can't run a generator's frame, so a builtin or method
+given one hands the work to a prelude function. `list()`, `tuple()`,
+`set()`, `frozenset()`, `dict()`, `sorted()`, `sum()`, `min()`, `max()`,
+`str.join()`, `list.extend()`, `dict.update()`, `dict.fromkeys()`, the
+set methods and `*g` take all of its items first, then do their work on
+them. CPython goes item by item, so an error part-way (an item `sum()`
+can't add) comes before the rest are made: what the generator prints
+on the way differs. The results are CPython's. `any()`, `all()`,
+`in`, unpacking, `zip()` and `enumerate()` take items one at a time, as
+CPython's do (stopping where CPython stops).
+
+`zip()` and `enumerate()` over a generator are generators themselves
+(`<class 'generator'>`), where CPython's are zip and enumerate objects;
+so are `map()`, `filter()` and `iter(f, sentinel)` always (CPython's:
+map, filter and callable_iterator objects). They are as lazy as
+CPython's, and check their arguments when made, as CPython's do.
+
+Pinned by `tests/threadsnake/gen_drains.py`,
+`tests/threadsnake/gen_zip_type.py` and `tests/threadsnake/map_type.py`.
 
 ## The @ operator comes in Tier 4
 

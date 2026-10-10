@@ -749,12 +749,21 @@ vm_call_t0:
         jmp ts_raise
 @call:  txa                     ; err_name: the builtin, for its messages
         lsr a
+        tay
         clc
         adc #KW_N
         sta err_name
-        jsr (bi_table,x)        ; r0 = the result
+        lda bi_genpl,y          ; one that takes iterables: a generator
+        and #$00FF              ; among them? (gens.s)
+        beq @run
+        jsr gen_bicheck
+        bcc @run
+        jmp gen_redirect
+@run:   jsr (bi_table,x)        ; r0 = the result
         jmp vm_done
-@obj:   lda t0                  ; a function object
+@obj:
+vm_call_obj:                    ; (gens.s: a redirected call's function)
+        lda t0                  ; a function object
         sta p2
         lda t0+2
         sta p2+2
@@ -1212,6 +1221,19 @@ op_delete_fast:
 ; [x] -> [x[n-1] ... x[0]], exactly n items (u16 n).
 op_unpack_sequence:
         jsr vm_peek_t0          ; (x stays a root meanwhile)
+        jsr gen_t0              ; a generator: <unpack>(it, n), then this
+        bcc @ng                 ; again on the list (gens.s)
+        ldy #1
+        lda [vm_ip],y
+        asl a
+        ora #$0001
+        sta r0
+        stz r0+2
+        jsr vm_push_r0
+        lda #PL_UNPACK
+        ldx #2
+        jmp gen_opcall
+@ng:    jsr vm_peek_t0
         ldy #1
         lda [vm_ip],y
         jsr ts_unpack
@@ -1269,6 +1291,12 @@ op_build_slice:
 ; (u16 before | after << 8): a, *b, c = x.
 op_unpack_ex:
         jsr vm_peek_t0          ; (x stays a root meanwhile)
+        jsr gen_t0              ; a generator: <list>(it), then this again
+        bcc @ng
+        lda #PL_LIST
+        ldx #1
+        jmp gen_opcall
+@ng:    jsr vm_peek_t0
         ldy #1
         lda [vm_ip],y
         jsr ts_unpack_ex

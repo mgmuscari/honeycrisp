@@ -22,6 +22,7 @@
 CK_LIST    = 0
 CK_SET     = 1
 CK_DICT    = 2
+CK_GEN     = 3              ; cp_genexp's: in its own function, yielding
 
 ; Carry set when the display whose first token is tk is a comprehension:
 ; a `for` at this bracket depth before a ',' or the closing bracket. A = 1
@@ -131,7 +132,24 @@ cp_comp:
         jsr lx_skip
         bcs @in
         jmp cp_syntax
-@in:    jsr lx_next             ; the iterable
+@in:    lda f:cp_ncl            ; a generator expression's first: its
+        bne @iter               ; iterator, given (cp_genexp)
+        lda f:cp_ckind
+        cmp #CK_GEN
+        bne @iter
+        lda f:cp_gi+4
+        tay
+        lda f:cp_gi+2
+        tax
+        lda f:cp_gi
+        jsr lx_seek
+        lda #OP_LOAD_FAST
+        ldx #0
+        jsr cp_emit_op16
+        lda #1
+        jsr cp_stack
+        bra @cells
+@iter:  jsr lx_next             ; the iterable
         lda #BP_OR
         jsr cp_expr
         lda #OP_GET_ITER
@@ -153,7 +171,7 @@ cp_comp:
         jsr cp_stack
         lda #OP_ROT_TWO
         jsr cp_emit
-        lda #OP_MAKE_CELLS      ; its cells, if a function inside it uses
+@cells: lda #OP_MAKE_CELLS      ; its cells, if a function inside it uses
         ldx #$FFFF              ; one of its names (cp_comp_cells)
         jsr cp_emit_op16
         sta f:cp_cmk
@@ -240,7 +258,16 @@ cp_comp:
         lda #0
         jsr cp_expr
 @one:   lda f:cp_ckind          ; ..._ADD under the iterators
-        tax
+        cmp #CK_GEN
+        bne @add
+        lda #OP_YIELD_VALUE     ; (a generator expression's: yielded)
+        jsr cp_emit
+        lda #OP_POP_TOP
+        jsr cp_emit
+        lda #-1
+        jsr cp_stack
+        bra @close
+@add:   tax
         lda cp_adds,x
         jsr cp_emit
         lda f:cp_ncl
@@ -287,6 +314,70 @@ cp_comp:
         pla
         rts
 cp_adds: .byte OP_LIST_APPEND, OP_SET_ADD, OP_MAP_ADD
+
+; A generator expression, (ELT for T in I1 ...), is its own function, as
+; CPython's (mailbox #22): I1 is evaluated here and now, and its iterator
+; passed in; the rest runs inside, lazily, with the targets its own:
+;       <I1> GET_ITER  MAKE_FUNCTION <genexpr>  ROT_TWO  CALL 1
+; and inside, LOAD_FAST .0 (a hidden parameter) for I1's place in
+; cp_comp's loops, the element yielded. Leaves the generator.
+; Entry A16 I16, tk = the element's first token; exit A16 I16, tk at the
+; closing bracket.
+cp_genexp:
+        jsr lx_mark             ; the element (cp_comp reads it)
+        pha
+        phx
+        phy
+        lda #T_KW+KW_FOR
+        jsr lx_skip
+        jsr lx_next             ; past `for`: the target
+        lda #T_KW+KW_IN
+        jsr lx_skip
+        bcs @in
+        jmp cp_syntax
+@in:    jsr lx_next             ; I1, here
+        lda #BP_OR
+        jsr cp_expr
+        lda #OP_GET_ITER
+        jsr cp_emit
+        jsr lx_mark             ; where I1 ends (cp_comp goes on from it)
+        sta f:cp_gi
+        txa
+        sta f:cp_gi+2
+        tya
+        sta f:cp_gi+4
+        ply
+        plx
+        pla
+        jsr lx_seek
+        lda f:cp_posonly        ; (each unit has its own)
+        pha
+        jsr cp_unit_push
+        lda #$0000
+        sta f:cp_posonly
+        lda f:nm_genexpr
+        ora #CF_GEN<<12
+        sta cu_name
+        lda #$FFFE              ; .0, the iterator: no name finds it
+        jsr cp_add_local
+        lda #1
+        sta cu_nargs
+        lda #CK_GEN
+        jsr cp_comp
+        jsr cp_return_none
+        lda f:cp_pntop
+        tax
+        lda #0
+        jsr cp_make_function
+        pla
+        sta f:cp_posonly
+        lda #OP_ROT_TWO         ; [it fn] -> [fn it] -> [fn(it)]
+        jsr cp_emit
+        lda #OP_CALL
+        ldx #1
+        jsr cp_emit_op8
+        lda #-1
+        jmp cp_stack
 
 ; Carry set when name A is a comprehension's hidden local being
 ; compiled (the innermost first): X = its slot. A kept.

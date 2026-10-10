@@ -449,6 +449,41 @@ mod tests {
         assert!(s.iter().any(|l| l == "'four'"), "{s:#?}");
     }
 
+    /// Mailbox #71 A3: a generator runs in the dispatch loop, so a
+    /// 500-deep `yield from` chain takes no more native stack than a
+    /// 5-deep one (the lowest S seen in Threadsnake's banks).
+    #[test]
+    fn a_deep_yield_from_chain_keeps_the_native_stack_flat() {
+        use crate::cpu::Bus;
+        let lowest = |depth: u32| -> u16 {
+            let mut m = boot();
+            run(&mut m, 120);
+            for l in ["def c(n):", "    if n:", "        yield from c(n - 1)", "    else:", "        yield 7", ""] {
+                type_line(&mut m, l);
+            }
+            let line = format!("x=list(c({depth}))\r"); // (the queue holds 15)
+            for (i, &b) in line.as_bytes().iter().enumerate() {
+                m.sys.write(KEYQ_BUF as u32 + i as u32, b);
+            }
+            m.sys.write(KEYQ_TAIL as u32, line.len() as u8);
+            let mut low = u16::MAX;
+            for n in 0..20_000_000u32 {
+                m.cpu.step(&mut m.sys);
+                if (0xFC..=0xFE).contains(&m.cpu.pbr) {
+                    low = low.min(m.cpu.s);
+                }
+                if n % 100_000 == 0 && m.sys.read(KEYQ_HEAD as u32) == m.sys.read(KEYQ_TAIL as u32)
+                    && screen(&m).iter().rev().find(|l| l.starts_with(">>>")).is_some_and(|l| l.trim_end_matches(['`', ' ']) == ">>>") {
+                    break;
+                }
+            }
+            type_line(&mut m, "x");
+            assert_eq!(reply(&m, "x"), ["[7]"], "depth {depth}");
+            low
+        };
+        assert_eq!(lowest(5), lowest(500));
+    }
+
     /// Mailbox #7 T2-a: an error inside a generator finishes it, so the
     /// next resume (at the next prompt) is StopIteration.
     #[test]

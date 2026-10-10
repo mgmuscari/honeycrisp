@@ -2252,7 +2252,13 @@ cp_prefix:
         lda #T_RPAR
         jsr cp_expect
         brl cp_postfix
-@par:   lda #T_RPAR             ; (a) groups; (), (a,) and (a, b) are tuples
+@par:   jsr cp_is_comp          ; (x for ...): a generator expression
+        bcc @grp
+        jsr cp_genexp
+        lda #T_RPAR
+        jsr cp_expect
+        brl cp_postfix
+@grp:   lda #T_RPAR             ; (a) groups; (), (a,) and (a, b) are tuples
         ldx #OP_BUILD_TUPLE
         jsr cp_items
         brl cp_postfix
@@ -2532,9 +2538,19 @@ cp_args:
         adc #$0100
         sta 1,s
         jsr lx_next
-@val:   lda #0
-        jsr cp_expr
+@val:   jsr cp_is_comp          ; f(x for ...): a generator expression,
+        bcc @plain              ; the call's only argument
         lda 1,s
+        beq @gx
+        jmp cp_syntax
+@gx:    jsr cp_genexp
+        lda tk
+        cmp #T_RPAR
+        beq @cnt
+        jmp cp_syntax
+@plain: lda #0
+        jsr cp_expr
+@cnt:   lda 1,s
         inc a
         sta 1,s
         and #$00FF
