@@ -43,6 +43,8 @@ ts_init:
 ts_repl:
         lda #ts_stack
         tcs
+        phk                     ; DBR = $FE, whoever came here
+        plb
         stz vm_fp
         stz vm_fp+2
         jsr gc_tmp_clear        ; what an error abandoned
@@ -180,6 +182,8 @@ s_more: .byte "... ",0
 ; Entry A16 I16 (I16 needed: X is the message). Never returns.
 ts_raise:
         MX16
+        phk                     ; DBR = $FE: the message is read here, from
+        plb                     ; whichever bank raised (seam.s)
         lda f:bin_inpl          ; (the message may name "+=": keep that)
         beq @plain
         lda #$8000

@@ -244,8 +244,10 @@ since T1 (mailbox #22, #31).
 - **Dispatch tables** (`.word x & $FFFF` with `jmp (abs,x)` / `jsr
   (abs,x)`) read their pointer from the program bank, so a table and the
   routines it names sit in the bank of the code that dispatches through
-  it. Absolute data reads use DBR, which is the code's own bank, so each
-  bank's tables are read where they are.
+  it. **A dispatch table and all its targets live in one bank.** Absolute
+  data reads use DBR, which is the code's own bank, so each bank's tables
+  are read where they are. `ts_raise` and `ts_repl` set DBR = `$FE`
+  themselves rather than trust their callers.
 - **Error messages** are read by `ts_raise` in `$FE`, so every `e_*`
   message lives in `$FE`, the compiler's included. The pieces of an
   IndentationError that the compiler prints from its own bank go through

@@ -62,10 +62,9 @@ ts_copy_l:
         jsr ts_copy
         plb
         rtl
-; Never return (ts_raise resets the stack; the long return goes with it).
+; Never return (ts_raise resets the stack, the long return with it; it
+; and ts_repl set DBR themselves).
 ts_raise_l:
-        phk
-        plb
         jmp ts_raise
 ts_err_end_l:
         phk
