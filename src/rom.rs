@@ -407,6 +407,17 @@ mod tests {
         }
     }
 
+    /// The capture shares bank 4 with the compiler, so compiling while a
+    /// capture is open is refused (T4's __repr__ could call run()).
+    #[test]
+    fn compiling_during_a_capture_is_refused() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.load_program("print(1)\n").unwrap();
+        let out = r.exec("poke(2048, peek(2048) + 2) or run()", 300).unwrap();
+        assert_eq!(out.text, "SystemError: compiling during a capture\n");
+        assert_eq!(r.exec("run()", 300).unwrap().text, "1\n");
+    }
+
     /// Any other key typed while a program runs is left for the REPL.
     #[test]
     fn other_keys_wait_for_the_repl_while_a_program_runs() {

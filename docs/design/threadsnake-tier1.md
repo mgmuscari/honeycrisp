@@ -115,7 +115,9 @@ measurement.
   `ts_print_value`, `str()`) never call Python code. Printing and `str()` of
   an instance go through a bytecode path that calls `__str__`/`__repr__` as a
   frame. The `cap_buf` capture becomes a stack of capture regions so that
-  nested `str()` works.
+  nested `str()` works. The capture shares bank `$04` with the compiler, so
+  a `__repr__` that calls `run()` (or, in T6, imports) while a capture is
+  open stops with a SystemError rather than compile over it.
 - **Inside native loops:** the same instance check is in `ts_binary`'s
   generic path, because `ts_eq` and `ts_cmp` call it from native loops
   (`seq_lex`, `seq_eq`, sorting) where no opcode handler is involved. There

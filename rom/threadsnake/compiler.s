@@ -31,7 +31,12 @@ BP_UNARY   = 7
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 cp_compile:
         sta cu_kind
-        lda ts_flags
+        lda ts_flags            ; the capture is in bank 4 too (defs.s)
+        and #TSF_CAPTURE
+        beq @free
+        ldx #e_capcompile & $FFFF
+        jmp ts_raise
+@free:  lda ts_flags
         ora #TSF_COMPILING
         sta ts_flags
         jsr lx_init
