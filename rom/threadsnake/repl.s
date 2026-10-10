@@ -551,6 +551,10 @@ op_gt:  .byte ">",0
 op_ge:  .byte ">=",0
 
 e_memory: .byte "MemoryError",0
+e_locals: .byte "SyntaxError: a function has more than 255 local variables (Threadsnake's limit)",0
+e_freevars: .byte "SyntaxError: a function uses more than 127 free variables (Threadsnake's limit)",0
+e_cellvars: .byte "SyntaxError: a function has more than 127 variables its inner functions use (Threadsnake's limit)",0
+e_nesting: .byte "SyntaxError: functions nest more than 52 deep (Threadsnake's limit)",0
 e_stackcells: .byte "SyntaxError: an expression needs more than 252 stack cells (Threadsnake's limit)",0
 e_nonlocal_mod: .byte "SyntaxError: nonlocal declaration not allowed at module level",0
 e_nonlocal_none: .byte "SyntaxError: no binding for nonlocal '",1,"' found",0

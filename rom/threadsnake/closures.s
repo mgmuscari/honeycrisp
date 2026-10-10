@@ -308,7 +308,8 @@ cp_addfree:
         bra @ix
 @new:   cpx #$00FE
         bcc @room
-        jmp cp_toolong
+        ldx #e_freevars & $FFFF
+        jml ts_raise_l
 @room:  lda 1,s
         sta f:cp_fnames,x
         txa
@@ -329,7 +330,8 @@ cp_addcell:
         lda f:cp_nc
         cmp #$00FE
         bcc @room
-        jmp cp_toolong
+        ldx #e_cellvars & $FFFF
+        jml ts_raise_l
 @room:  tax
         pla
         sta f:cp_fcells,x

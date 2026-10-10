@@ -1,6 +1,5 @@
-# A function uses at most 127 free variables; a 128th stops
-# compilation. CPython has no such limit.
-# iigs: MemoryError: the program is too big to compile
+# A function uses at most 127 free variables; a 128th is a SyntaxError. CPython has no such limit.
+# iigs: SyntaxError: a function uses more than 127 free variables (Threadsnake's limit)
 def outer():
     v0 = 0
     v1 = 1

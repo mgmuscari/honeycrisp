@@ -158,6 +158,9 @@ CPython's do (stopping where CPython stops).
 so are `map()`, `filter()` and `iter(f, sentinel)` always (CPython's:
 map, filter and callable_iterator objects). They are as lazy as
 CPython's, and check their arguments when made, as CPython's do.
+Being Python, they cost about ten times a plain loop: `map()` over
+10,000 items takes 2,824 frames where a `for` loop doing the same work
+takes 275 (mailbox #84).
 
 Pinned by `tests/threadsnake/gen_drains.py`,
 `tests/threadsnake/gen_zip_type.py` and `tests/threadsnake/map_type.py`.
@@ -239,13 +242,20 @@ chain of 300 `**`, which groups right to left, does: `SyntaxError: an
 expression needs more than 252 stack cells (Threadsnake's limit)`,
 before any of the program runs.
 
-A function has at most 255 locals (its parameters included) and uses at
-most 127 free variables, and functions nest at most 52 deep (the
-compiler keeps each enclosing unit); one more is the same MemoryError.
+A function has at most 255 locals (its parameters included), uses at
+most 127 free variables, and has at most 127 variables its inner
+functions use; functions nest at most 52 deep (the compiler keeps each
+enclosing unit). One more is a SyntaxError that names the limit, before
+any of the program runs: `SyntaxError: a function has more than 255
+local variables (Threadsnake's limit)`, `... uses more than 127 free
+variables ...`, `... has more than 127 variables its inner functions
+use ...`, `SyntaxError: functions nest more than 52 deep (Threadsnake's
+limit)`.
 
 Pinned by `tests/threadsnake/toobig.py`, `tests/threadsnake/consts_4097.py`,
 `tests/threadsnake/stack_cells_pow.py`, `tests/threadsnake/locals_256.py`,
-`tests/threadsnake/free_128.py` and `tests/threadsnake/nest_53.py`.
+`tests/threadsnake/free_128.py`, `tests/threadsnake/cells_128.py` and
+`tests/threadsnake/nest_53.py`.
 
 ## 384 KB or more
 

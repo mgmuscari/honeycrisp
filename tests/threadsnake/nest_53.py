@@ -1,6 +1,6 @@
 # Functions nest at most 52 deep (the compiler keeps each enclosing
-# unit); a 53rd stops compilation. CPython goes much deeper.
-# iigs: MemoryError: the program is too big to compile
+# unit); a 53rd is a SyntaxError. CPython goes much deeper.
+# iigs: SyntaxError: functions nest more than 52 deep (Threadsnake's limit)
 def f0():
     def f1():
         def f2():

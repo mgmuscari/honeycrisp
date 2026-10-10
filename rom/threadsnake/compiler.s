@@ -3857,7 +3857,7 @@ cp_add_local:
         pha
         lda cu_nloc
         cmp #255
-        bcs @full
+        bcs @many
         asl a
         clc
         adc cu_loc0
@@ -3868,6 +3868,8 @@ cp_add_local:
         sta f:cp_locals & $FF0000,x
         inc cu_nloc
         rts
+@many:  ldx #e_locals & $FFFF
+        jml ts_raise_l
 @full:  jmp cp_toolong
 
 ; ---- emitting -------------------------------------------------------------
@@ -4172,6 +4174,7 @@ cp_put_quals:
         bra @l
 @x:     rts
 
+        .assert (CP_UNITS_END - (cp_units & $FFFF)) / cu_size = 52, "e_nesting's 52"
 ; Save this unit and start a function's, right after it.
 ; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
 cp_unit_push:
@@ -4181,7 +4184,8 @@ cp_unit_push:
         lda cp_us
         cmp #CP_UNITS_END-cu_size
         bcc @pushok
-        jmp cp_toolong
+        ldx #e_nesting & $FFFF  ; (52: the assert below)
+        jml ts_raise_l
 @pushok:
         sta p2
         lda #^cp_units

@@ -1,6 +1,6 @@
 # A function has at most 255 locals (parameters included); a 256th
-# stops compilation. CPython has no such limit.
-# iigs: MemoryError: the program is too big to compile
+# is a SyntaxError. CPython has no such limit.
+# iigs: SyntaxError: a function has more than 255 local variables (Threadsnake's limit)
 def f():
     a0 = 0
     a1 = 1
