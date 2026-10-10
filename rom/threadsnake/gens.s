@@ -718,6 +718,13 @@ gen_opcall:
 ; (#81): the def's code object is the compiled module's constant, and
 ; its function is made here (its defaults from gl_dflt), never by
 ; running bytecode, so no VM re-entry, from a program or an exec().
+; GC invariant: what it keeps on the native stack across the compile
+; (which collects) is no root of its own and needs none. bi_args and
+; bi_base point into the VM stack, whose cells (the arguments, the
+; callee's slot) are marked with the frame; t0 is the callee, a builtin
+; or method cell (no heap object), or for gen_opcall a prelude function
+; in pl_tab (a root). Its own objects (the module's code, the function)
+; it holds (gc_hold) until pl_tab has the function.
 ; Entry A16 I16; exit A16 I16, A kept; t0, the call's bi_* kept. X, Y,
 ; p0-p2, t1-t3 clobbered.
 gn_load:

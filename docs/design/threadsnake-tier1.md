@@ -173,6 +173,11 @@ Process, from T1's review:
 
 ### T3. Exceptions
 
+- **T3-0, first (mailbox #85):** bank `$FE` ended T2 at 55,491 bytes, past
+  the 55 KB line. Before T3 adds to it, move `iters.s`'s builtins to
+  `$FC` as their own unit, with the THUNK and LONG macros and the Banks
+  rules (#31), benchmarks before and after.
+
 - `try`/`except`/`else`/`finally`, `raise`, `raise … from`, `assert`.
 - Every error slice 1 prints becomes a real exception object of CPython's
   class (`ZeroDivisionError` and the rest), which can be caught.

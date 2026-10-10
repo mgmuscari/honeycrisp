@@ -260,6 +260,13 @@ mt_names:
         .byte 27,"symmetric_difference_update"
         .byte 6,"strict", 4,"base", 6,"rsplit", 8,"fromkeys"
         .byte 4,"send", 5,"close", 5,"throw"
+; ...then the names gens.s's helpers use (compiled on first use, prelude.s
+; gl_src), interned at boot so a program's names can't crowd them out
+; (mailbox #87)
+        .byte 5,"<all>", 5,"<any>", 8,"<callit>", 11,"<enumerate>", 8,"<filter>", 4,"<in>"
+        .byte 6,"<list>", 5,"<map>", 7,"<notin>", 8,"<unpack>", 5,"<via>", 5,"<zip>"
+        .byte 4,"args", 1,"f", 1,"i", 3,"its", 1,"j", 1,"n"
+        .byte 3,"out", 3,"row", 1,"s", 1,"v"
         .byte 0
 
 ; ---- integers -------------------------------------------------------------

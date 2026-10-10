@@ -221,6 +221,9 @@ vm_poll:
         sta f:py_inexec         ; for it, mailbox #52)
         ldx #e_interrupt & $FFFF
         jmp ts_raise
+; Nothing typed after a KILL has any effect beyond stopping the
+; program. vm_poll only ever takes a Ctrl-C; if it ever takes another
+; key, it must take it, then check KILLED, as KEYIN does (#77).
 @x:     lda f:py_live           ; a Pythia session (pythia.s): the card's
         beq @rx                 ; KILL stops the program as Ctrl-C does,
         M8                      ; even one that masks the keyboard, and
