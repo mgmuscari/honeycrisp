@@ -229,6 +229,9 @@ pub mod error {
     pub const BAD_VERSION: u8 = 8;
     /// DECLARE arrived after the grant latch closed.
     pub const LATCHED: u8 = 9;
+    /// The session ended because it was cancelled (CANCEL, or the host):
+    /// the backend's `CANCELLED` end, as its own code (mailbox #35).
+    pub const CANCELLED: u8 = 10;
 }
 
 /// The action vocabulary of agent mode. Closed for the mediated targets
@@ -1011,7 +1014,11 @@ impl Pythia {
                     Frame { op: op::PROPOSE, flags: 0, payload: a.encode(), action: Some(a) }
                 }
                 Event::Error(msg) => {
-                    let payload = [&[error::BACKEND][..], &msg].concat();
+                    let payload = if msg == backend::CANCELLED {
+                        vec![error::CANCELLED]
+                    } else {
+                        [&[error::BACKEND][..], &msg].concat()
+                    };
                     Frame { op: op::ERROR, flags: 0, payload, action: None }
                 }
                 Event::Dma { addr, data } => { self.request_dma(addr, data); continue }
@@ -1492,6 +1499,23 @@ mod tests {
         let card = s.slots[4].as_mut().unwrap();
         card.tick(10 * crate::timing::TICKS_PER_SECOND);
         assert!(!card.reset_line());
+    }
+
+    #[test]
+    fn a_cancelled_session_ends_with_its_own_error_code() {
+        let mut s = System::new(vec![0xEE; 0x2_0000], 2);
+        s.reset();
+        let echo = Echo::scripted([Event::Error(backend::CANCELLED.to_vec()), Event::Error(b"oops".to_vec())]);
+        s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(echo))));
+        s.write(0x00_C02D, 0x10);
+        s.write(0x00_C0C4, 0xFF);
+        s.slots[4].as_mut().unwrap().tick(0);
+        let f = page1(&mut s);
+        assert_eq!((f[2], f[4], f[HEADER]), (op::ERROR, 1, error::CANCELLED));
+        s.write(0x00_C0C4, cause::ERROR);
+        s.slots[4].as_mut().unwrap().tick(0);
+        let f = page1(&mut s);
+        assert_eq!((f[2], f[HEADER], f[HEADER + 1]), (op::ERROR, error::BACKEND, b'o'), "any other error as before");
     }
 
     #[test]

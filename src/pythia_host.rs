@@ -547,7 +547,7 @@ fn pump_selected(m: &mut Machine, slot: u8) -> Step {
             request(m, slot, op::RESULT, &[seq as u8, (seq >> 8) as u8, verdict, value]);
             step
         }
-        op::ERROR if payload.split_first() == Some((&crate::slot::pythia::error::BACKEND, crate::slot::pythia::backend::CANCELLED)) => {
+        op::ERROR if payload == [crate::slot::pythia::error::CANCELLED] => {
             drop_agent_input(m);
             Step::Cancelled
         }
