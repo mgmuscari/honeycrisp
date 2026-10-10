@@ -823,8 +823,15 @@ ss_strips:
 
 ; ---- split, join, replace, partition, splitlines ----------------------------------
 
-; str.split(sep=None, maxsplit=-1)
+; str.split(sep=None, maxsplit=-1) / str.rsplit: from the left / right.
+sx_rsplit:
+        lda #MT_FIRST+J_RSPLIT
+        bra ss_split
 sx_split:
+        lda #MT_FIRST+J_SPLIT
+ss_split:
+        sta err_name
+        pha                     ; 1,s: which
         lda bi_argc             ; (positional and keywords: at most 2)
         dec a
         clc
@@ -836,9 +843,7 @@ sx_split:
         sta err_b
         ldx #e_splitargs & $FFFF
         jmp ts_raise
-@n:     lda #MT_FIRST+J_SPLIT
-        sta err_name
-        ldx #kw_split & $FFFF
+@n:     ldx #kw_split & $FFFF
         jsr kw_only
         lda #$0000              ; t1 = sep (0: whitespace)
         sta t1
@@ -897,10 +902,17 @@ sx_split:
 @go:    lda #0                  ; the result list, held
         jsr ls_new
         jsr gc_hold
+        pla
+        cmp #MT_FIRST+J_RSPLIT
+        beq @r
         lda t1+2
         bne @bysep
         jmp ss_wsplit
 @bysep: jmp ss_ssplit
+@r:     lda t1+2
+        bne @rsep
+        jmp ss_rwsplit
+@rsep:  jmp ss_rssplit
 
 kw_split: .word MT_FIRST+J_SEP, MT_FIRST+J_MAXSPLIT, 0
 
@@ -1033,6 +1045,124 @@ ss_ssplit:
         lda f:gc_tmp-2,x
         sta r0+2
         jmp gc_drop
+
+; The held list = self split at runs of whitespace from the right, at
+; most ss_n splits (the rest one piece, right-stripped), as CPython's
+; rsplit_whitespace. X: the characters left to look at.
+ss_rwsplit:
+        jsr ss_self
+        ldx m1
+@l:     lda f:ss_n
+        beq @rest
+@skip:  cpx #$0000              ; past whitespace
+        beq @fin
+        jsr ss_before
+        bcc @word
+        dex
+        bra @skip
+@word:  txy                     ; Y: the word's end
+        dex
+@w:     cpx #$0000
+        beq @add
+        jsr ss_before
+        bcs @add
+        dex
+        bra @w
+@add:   jsr ss_add
+        jsr ss_self
+        lda f:ss_n
+        dec a
+        sta f:ss_n
+        bra @l
+@rest:  cpx #$0000
+        beq @fin
+        jsr ss_before
+        bcc @last
+        dex
+        bra @rest
+@last:  txy
+        ldx #$0000
+        jsr ss_add
+@fin:
+; The held list, reversed, in r0; let go.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+ss_rdone:
+        lda f:gc_tmpn
+        tax
+        lda f:gc_tmp-4,x
+        sta r0
+        sta t0
+        lda f:gc_tmp-2,x
+        sta r0+2
+        sta t0+2
+        jsr ts_type
+        jsr sq_cells
+        pha
+        lda p2
+        sta p1
+        lda p2+2
+        sta p1+2
+        pla
+        jsr cl_reverse
+        jmp gc_drop
+
+; Carry set when self's character before X (p1) is whitespace.
+; Entry A16 I16; exit A16 I16. A clobbered (X, Y kept).
+ss_before:
+        phy
+        txy
+        dey
+        lda [p1],y
+        ply
+        and #$00FF
+        jmp ss_isspace
+
+; The held list = self split at each sep (t1) from the right, at most
+; ss_n splits. ss_en: where the piece being looked at ends.
+ss_rssplit:
+        lda t1                  ; (t3: sep; ss_add takes t1)
+        sta t3
+        lda t1+2
+        sta t3+2
+        jsr ss_self
+        lda m1
+        sta f:ss_en
+@l:     lda f:ss_n
+        beq @rest
+        jsr ss_self
+        jsr ss_sep
+        lda f:ss_en             ; the last start: end - len(sep)
+        sec
+        sbc m0
+        bcc @rest
+        sta f:ss_st
+@f:     lda f:ss_st
+        jsr ss_at
+        bcs @hit
+        lda f:ss_st
+        beq @rest
+        dec a
+        sta f:ss_st
+        bra @f
+@hit:   lda f:ss_st             ; self[at + len(sep) : end]
+        clc
+        adc m0
+        tax
+        lda f:ss_en
+        tay
+        jsr ss_add
+        lda f:ss_st
+        sta f:ss_en
+        lda f:ss_n
+        dec a
+        sta f:ss_n
+        bra @l
+@rest:  jsr ss_self             ; the first piece: self[0 : end]
+        ldx #$0000
+        lda f:ss_en
+        tay
+        jsr ss_add
+        jmp ss_rdone
 
 ; str.join(iterable): its items (strs only) with self between them.
 ; classify-at-entry: the items are taken into a list first.
@@ -1219,173 +1349,188 @@ sx_replace:
         cmp #$FFFF
         beq @go
         sta f:ss_n
-@go:    lda #0                  ; build it in a list of pieces, held, then
-        jsr ls_new              ; join them (sx_join's way)
-        jsr gc_hold
-        jsr ss_self
-        jsr ss_sub
-        ldx #$0000              ; X: the piece's start; ss_st: the search
-        txa
+@go:    jsr ss_self             ; p1 = self's characters, m1 = its length
+        jsr ss_sub              ; p2 = old's, m0 = its length
+        lda #$0000              ; pass 1: ss_en = the hits (up to count)
         sta f:ss_st
-@l:     lda f:ss_n
-        beq @rest
-        lda m0                  ; an empty old: between every character
-        bne @f
+        sta f:ss_en
+        lda m0
+        bne @c
+        lda m1                  ; an empty old: before each character
+        inc a                   ; and at the end
+        cmp f:ss_n
+        bcc @e1
+        lda f:ss_n
+@e1:    sta f:ss_en
+        bra @size
+@c:     lda f:ss_en
+        cmp f:ss_n
+        beq @size
+        jsr ss_poll
         lda f:ss_st
-        cmp m1
-        beq @eadd
-        bcs @rest
-@eadd:  lda f:ss_st             ; (Y: the piece's end)
-        tay
-        jsr @cut
-        lda f:ss_st             ; the next piece starts here, one on
-        tax
-        inc a
-        sta f:ss_st
-        bra @cnt
-@f:     lda f:ss_st
         jsr ss_at
         bcs @hit
         lda f:ss_st
         clc
         adc m0
-        bcs @rest
+        bcs @size
         cmp m1
-        bcs @rest
+        bcs @size
         lda f:ss_st
         inc a
         sta f:ss_st
-        bra @f
-@hit:   lda f:ss_st
-        tay
-        jsr @cut
+        bra @c
+@hit:   lda f:ss_en
+        inc a
+        sta f:ss_en
         lda f:ss_st
         clc
         adc m0
         sta f:ss_st
-        tax
-@cnt:   lda f:ss_n
-        dec a
-        sta f:ss_n
-        jsr ss_self
-        jsr ss_sub
-        bra @l
-@rest:  jsr ss_self
-        ldy m1
-        jsr ss_add
-        jmp ss_joinpieces
-@cut:   jsr ss_add              ; self[X:Y], then new
-        phx
-        phy
-        lda t3
-        sta t1
-        lda t3+2
-        sta t1+2
-        lda f:gc_tmpn
-        tax
-        lda f:gc_tmp-4,x
-        sta p1
-        lda f:gc_tmp-2,x
-        sta p1+2
-        jsr ls_append
-        jsr ss_self
-        ldy #4                  ; (t1 again: old)
-        lda #2
+        bra @c
+@size:  lda f:ss_en             ; none: self
+        bne @some
+        jmp ss_selfr
+@some:  lda #2                  ; ss_n = len(new)
         jsr mt_arg
-        lda #1
-        asl a
-        asl a
-        tay
-        lda [bi_args],y
-        sta t1
-        iny
-        iny
-        lda [bi_args],y
-        sta t1+2
-        jsr ss_sub
-        ply
-        plx
-        rts
-
-; r0 = "".join(the held list of strs), the list let go.
-; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
-ss_joinpieces:
-        lda f:gc_tmpn
-        tax
-        lda f:gc_tmp-4,x
-        sta t2
-        lda f:gc_tmp-2,x
-        sta t2+2
-        lda #$0000              ; the total
+        ldy #4
+        lda [t0],y
         sta f:ss_n
-        sta f:ss_st
-@sum:   lda t2
-        sta t0
-        lda t2+2
-        sta t0+2
-        jsr ts_type
-        jsr sq_cells
-        cmp f:ss_st
-        beq @new
-        lda f:ss_st
-        asl a
-        asl a
-        tay
-        lda [p2],y
-        sta p1
-        iny
-        iny
-        lda [p2],y
-        sta p1+2
-        ldy #4
-        lda [p1],y
-        clc
-        adc f:ss_n
-        bcc @s
-        lda #$FFFF
-@s:     sta f:ss_n
-        lda f:ss_st
-        inc a
-        sta f:ss_st
-        bra @sum
-@new:   lda f:ss_n
-        jsr str_new
-        lda #$0000
-        sta f:ss_st
-        sta f:ss_en
-@put:   lda t2
-        sta t0
-        lda t2+2
-        sta t0+2
-        jsr ts_type
-        jsr sq_cells
-        cmp f:ss_st
-        beq @done
-        lda f:ss_st
-        asl a
-        asl a
-        tay
-        lda [p2],y
-        sta p1
-        iny
-        iny
-        lda [p2],y
-        sta p1+2
-        ldy #4
-        lda [p1],y
+        lda m1                  ; the length: len - hits * len(old)
+        pha                     ; + hits * len(new)
+        lda m0
         pha
         lda f:ss_en
-        jsr str_put
+        sta m0
+        stz m0+2
+        stz m1+2
+        lda 1,s
+        sta m1
+        jsr umul32
+        lda 3,s
+        sec
+        sbc mp
+        pha                     ; (1,s: what is left of self)
+        lda f:ss_n
+        sta m1
+        jsr umul32
         pla
         clc
-        adc f:ss_en
+        adc mp
+        sta mp
+        lda mp+2
+        adc #0
+        bne @bigx
+        lda mp
+        cmp #STR_MAX+1
+        bcc @fits
+@bigx:  ldx #e_memory & $FFFF
+        jmp ts_raise
+@fits:  jsr str_new
+        jsr p0_r0               ; r0: the result
+        pla
+        sta m0
+        pla
+        sta m1
+        lda p0                  ; t2: where the next character goes
+        clc
+        adc #6
+        sta t2
+        lda p0+2
+        sta t2+2
+        lda #2                  ; t0: new's characters
+        jsr mt_arg
+        lda t0
+        clc
+        adc #6
+        sta t0
+        jsr ss_self
+        lda #1
+        jsr mt_arg
+        lda t0                  ; (mt_arg took t0: new's again after)
+        sta t1
+        lda t0+2
+        sta t1+2
+        jsr ss_sub
+        lda #2
+        jsr mt_arg
+        lda t0
+        clc
+        adc #6
+        sta t0
+        lda #$0000              ; pass 2: copy, from ss_st
+        sta f:ss_st
+@p:     lda f:ss_en
+        beq @tail
+        lda m0
+        bne @find
+        jsr ss_poll
+        jsr @new                ; an empty old: new, then a character
+        lda f:ss_en
+        dec a
         sta f:ss_en
         lda f:ss_st
+        cmp m1
+        beq @p
+        jsr @one
+        bra @p
+@find:  jsr ss_poll
+        lda f:ss_st
+        jsr ss_at
+        bcs @h
+        jsr @one
+        bra @p
+@h:     jsr @new
+        lda f:ss_st
+        clc
+        adc m0
+        sta f:ss_st
+        lda f:ss_en
+        dec a
+        sta f:ss_en
+        bra @p
+@tail:  lda f:ss_st             ; the rest of self
+        cmp m1
+        beq @x
+        jsr @one
+        bra @tail
+@x:     rts
+@one:   lda f:ss_st             ; self[ss_st] to t2, both on one
+        tay
         inc a
         sta f:ss_st
-        bra @put
-@done:  jsr p0_r0
-        jmp gc_drop
+        M8
+        lda [p1],y
+        sta [t2]
+        M16
+        inc t2
+        rts
+@new:   ldy #$0000              ; new to t2, t2 past it
+@nl:    tya
+        cmp f:ss_n
+        beq @nx
+        M8
+        lda [t0],y
+        sta [t2],y
+        M16
+        iny
+        bra @nl
+@nx:    tya
+        clc
+        adc t2
+        sta t2
+        rts
+
+; Ctrl-C, every 256 calls (a long native loop).
+; Entry A16 I16; exit A16 I16. A, X, Y, t3 clobbered.
+ss_poll:
+        lda f:ss_pc
+        inc a
+        sta f:ss_pc
+        and #$00FF
+        bne @x
+        jmp vm_poll
+@x:     rts
 
 ; str.partition(sep) / rpartition: (before, sep, after) at the first /
 ; last sep; not there: (self, '', '') / ('', '', self).
@@ -1817,7 +1962,7 @@ e_mustbe: .byte "TypeError: must be str, not ",2,0
 e_mustnone: .byte "TypeError: must be str or None, not ",2,0
 e_substr: .byte "ValueError: substring not found",0
 e_emptysep: .byte "ValueError: empty separator",0
-e_splitargs: .byte "TypeError: split() takes at most 2 arguments (",5," given)",0
+e_splitargs: .byte "TypeError: ",1,"() takes at most 2 arguments (",5," given)",0
 e_slargs: .byte "TypeError: splitlines() takes at most 1 argument (",5," given)",0
 e_replace2: .byte "TypeError: replace() takes at least 2 positional arguments (",5," given)",0
 e_replace3: .byte "TypeError: replace() takes at most 3 arguments (",5," given)",0

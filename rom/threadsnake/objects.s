@@ -241,7 +241,7 @@ mt_names:
         .byte 4,"real", 4,"imag", 9,"numerator", 11,"denominator"
         .byte 19,"intersection_update", 17,"difference_update"
         .byte 27,"symmetric_difference_update"
-        .byte 6,"strict", 4,"base"
+        .byte 6,"strict", 4,"base", 6,"rsplit"
         .byte 0
 
 ; ---- integers -------------------------------------------------------------

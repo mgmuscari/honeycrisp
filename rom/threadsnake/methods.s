@@ -92,6 +92,7 @@ J_DIFFERENCE_UPDATE = 69
 J_SYMDIFF_UPDATE = 70
 J_STRICT   = 71
 J_BASE     = 72
+J_RSPLIT   = 73
 ; type rows
 MR_LIST    = 0
 MR_TUPLE   = 1
@@ -208,6 +209,8 @@ mt_tab: .byte MR_LIST, J_APPEND
         .word sm_difference_update & $FFFF
         .byte MR_SET, J_SYMDIFF_UPDATE
         .word sm_symdiff_update & $FFFF
+        .byte MR_STR|MK_KW, J_RSPLIT
+        .word sx_rsplit & $FFFF
         .byte MR_STR|MK_KW, J_SPLIT
         .word sx_split & $FFFF
         .byte MR_STR, J_JOIN
