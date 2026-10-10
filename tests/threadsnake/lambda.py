@@ -9,3 +9,9 @@ fs = [lambda: 1, lambda: 2]
 print([g() for g in fs])
 print((lambda *a, **k: (a, k))(1, 2, z=3))
 print(sq.__name__, (lambda: 0).__name__)
+add = lambda x, y=1: x + y
+print(add(1), add(1, y=5))
+d = {k: lambda a, b=2: a * b for k in "xy"}
+print(sorted(d), d["x"](3))
+print([g(2) for g in [lambda a, b=k: a + b for k in range(2)]])
+print(*[1, 2], sep=(lambda a, b: "-")(1, 2))

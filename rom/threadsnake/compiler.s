@@ -73,6 +73,7 @@ cp_compile:
         lda #$0000
         sta f:cp_pntop
         sta f:ca_top
+        sta f:cp_lvl
         lda #$FFFF
         sta cu_brk
         sta cu_cont
@@ -232,6 +233,10 @@ cp_simple:
         bne @noglobal
         jmp cp_global
 @noglobal:
+        cmp #T_KW+KW_NONLOCAL
+        bne @nonl
+        jmp cp_nonlocal
+@nonl:
         cmp #T_KW+KW_DEL
         bne @nodel
         jmp cp_del
@@ -501,7 +506,11 @@ cp_scan_assign:
         lda f:lx_tokp
         bne @next               ; inside brackets
         lda tk
-        cmp #T_ASSIGN
+        cmp #T_KW+KW_LAMBDA     ; a lambda's parameters (k=v: not '=')
+        bne @nlam
+        jsr cp_lamskip
+        bra @l
+@nlam:  cmp #T_ASSIGN
         beq @eq
         jsr cp_is_aug
         bcc @next
@@ -538,6 +547,24 @@ cp_scan_assign:
         lda f:cp_nmark
         beq @x
         lda #1
+@x:     rts
+
+; In cp_scan_assign, at a lambda at the top level: on to the ':' after
+; its parameters (each token noted in the line index), or the line's end.
+; Entry A16 I16; exit A16 I16. A, X, Y, p1, p2 clobbered.
+cp_lamskip:
+@l:     jsr lx_next
+        lda tk
+        cmp #T_NEWLINE
+        beq @x
+        cmp #T_EOF
+        beq @x
+        cmp #T_COLON
+        bne @n
+        lda f:lx_tokp
+        beq @x
+@n:     jsr li_note
+        bra @l
 @x:     rts
 
 ; Store the value on top of the stack to a target list ending at token A
@@ -1172,16 +1199,14 @@ cp_make_function:
         sta f:cp_pntop
         jsr cp_finish           ; p0 = the code object
         jsr cp_unit_pop
-        lda cu_kind             ; in a function, the names the nested one
-        cmp #CU_FUNC            ; left global are checked at its end too
-        bne @mod
-        lda f:cp_freew
-        sta cu_fix
-@mod:   lda p0
+        lda p0
         sta t0
         lda p0+2
         sta t0+2
         jsr cp_add_const
+        pha
+        jsr cp_freeup           ; its free names, here (closures.s)
+        pla
         ora 1,s
         tax
         lda #OP_MAKE_FUNCTION
@@ -2736,6 +2761,10 @@ ca_skip:
         beq @x
         cmp #T_RPAR
         beq @x
+        cmp #T_KW+KW_LAMBDA     ; (a lambda's parameters: to its ':')
+        bne @n
+        lda #T_COLON
+        jsr lx_skip
 @n:     jsr lx_next
         bra @l
 @x:     pla
@@ -3593,6 +3622,10 @@ cp_store_name:
         lda 1,s
         jsr cp_is_global
         bcs @emit
+        ora #$8000              ; (nonlocal: not a local either)
+        jsr cp_is_global
+        bcs @emit
+        and #$3FFF
         jsr cp_add_local
 @emit:  lda 1,s
         jsr cp_fixup
@@ -3614,6 +3647,10 @@ cp_del_name:
         lda 1,s
         jsr cp_is_global
         bcs @emit
+        ora #$8000              ; (nonlocal: not a local either)
+        jsr cp_is_global
+        bcs @emit
+        and #$3FFF
         jsr cp_add_local
 @emit:  lda 1,s
         jsr cp_fixup
@@ -3900,6 +3937,9 @@ cp_put_quals:
 ; Save this unit and start a function's, right after it.
 ; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
 cp_unit_push:
+        lda f:cp_lvl
+        inc a
+        sta f:cp_lvl
         lda cp_us
         cmp #CP_UNITS_END-cu_size
         bcc @pushok
@@ -3957,6 +3997,9 @@ cp_unit_push:
 ; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
 cp_unit_pop:
         jsr cp_kr_clear         ; (the nested unit's code is gone)
+        lda f:cp_lvl
+        dec a
+        sta f:cp_lvl
         lda cp_us
         sec
         sbc #cu_size
@@ -3979,72 +4022,23 @@ cp_unit_pop:
 ; bytecode). Returns p0 = the code object.
 ; Entry A16 I16; exit A16 I16. A, X, Y, p1, p2 clobbered.
 cp_finish:
+        lda #$0000              ; (a module has no cells or free names)
+        sta f:cp_nf
+        sta f:cp_nc
         lda cu_kind
         cmp #CU_FUNC
         bne @size
-        lda cu_fix0             ; names left global go to the parent
-        sta f:cp_freew
-        ldx cu_fix0             ; each name reference: local?
-@fix:   cpx cu_fix
-        beq @size
-        phx
-        lda f:(cp_fixups & $FF0000)+2,x
-        jsr cp_find_local
-        bcc @notlocal
-        txa
-        plx
-        phx
-        pha                     ; the slot
-        lda f:cp_fixups & $FF0000,x
-        cmp #$FFFF
-        beq @closure            ; a nested function's name: a closure
-        tax
-        lda f:cp_code,x         ; LOAD_GLOBAL -> LOAD_FAST, STORE_ likewise
-        clc
-        adc #OP_LOAD_FAST-OP_LOAD_GLOBAL
-        sta f:cp_code,x         ; (writes the operand's low byte too...)
-        pla
-        sta f:cp_code+1,x       ; (...which is the slot)
-        bra @nextfix
-@closure:
-        pla
-        plx
-        lda f:(cp_fixups & $FF0000)+2,x
-        sta err_name
-        ldx #e_closure & $FFFF
-        jml ts_raise_l
-@notlocal:
-        plx
-        phx
-        lda f:(cp_fixups & $FF0000)+2,x
-        jsr cp_is_global
-        bcs @nextfix
-        pha                     ; free here: list it as ($FFFF, name)
-        lda f:cp_freew
-        tax
-        pla
-        sta f:(cp_fixups & $FF0000)+2,x
-        lda #$FFFF
-        sta f:cp_fixups & $FF0000,x
-        txa
-        clc
-        adc #4
-        sta f:cp_freew
-@nextfix:
-        plx
-        inx
-        inx
-        inx
-        inx
-        bra @fix
+        jsr cp_resolve          ; its names: local, cell, free, global
 @size:  jsr cp_quals             ; bytecode offset = CO_CONSTS + 4k + 2l
-        sta cp_t                ; + 2q (q: the functions around it)
-        lda cu_nk
+        sta cp_t                ; + 2q + 4f + 2c (q: the functions around
+        lda cu_nk               ; it, f its free names, c its cells)
         asl a
         clc
         adc cu_nloc
         adc cp_t
+        adc f:cp_nf
         asl a
+        adc f:cp_nc
         adc #CO_CONSTS
         sta cp_t
         lda cu_code
@@ -4094,15 +4088,18 @@ cp_finish:
         lsr a
         sta [p0],y
         M16
+        lda f:cp_nf             ; CO_NFREE << 8 | CO_NCELL
+        xba
+        ora f:cp_nc
+        lsr a
+        and #$7F7F
+        ldy #CO_NCELL
+        sta [p0],y
         jsr cp_quals
-        ldy #CO_NQUAL           ; (and 19-23 clear)
+        ldy #CO_NQUAL           ; (and 21 clear)
         sta [p0],y
-        iny
-        iny
-        lda #$0000
-        sta [p0],y
-        iny
-        iny
+        ldy #CO_BCLEN
+        lda cp_n
         sta [p0],y
         ldy #CO_NAME
         ldx cu_kind
@@ -4157,6 +4154,38 @@ cp_finish:
         adc p2
         sta p2
         jsr cp_put_quals
+        jsr cp_quals            ; the free names, each with $FFFF (its cell's
+        asl a                   ; slot in the enclosing frames: not known
+        clc                     ; yet)
+        adc p2
+        sta p2
+        ldx #$0000
+        ldy #$0000
+@ft:    txa
+        cmp f:cp_nf
+        bcs @cells
+        lda f:cp_fnames,x
+        and #$3FFF
+        sta [p2],y
+        iny
+        iny
+        lda #$FFFF
+        sta [p2],y
+        iny
+        iny
+        inx
+        inx
+        bra @ft
+@cells: tya                     ; the cells' slots
+        clc
+        adc p2
+        sta p2
+        lda #cp_fcells & $FFFF
+        sta p1
+        lda #^cp_fcells
+        sta p1+2
+        lda f:cp_nc
+        jsl ts_copy_l
         lda p0                  ; the bytecode
         clc
         adc cp_t

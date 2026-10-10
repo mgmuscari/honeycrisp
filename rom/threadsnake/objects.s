@@ -1467,8 +1467,9 @@ ty_heap: .word ty_free & $FFFF, ty_str & $FFFF, ty_code & $FFFF
         .word 0, ty_list & $FFFF, ty_cells & $FFFF, ty_tuple & $FFFF
         .word ty_slice & $FFFF, ty_dict & $FFFF, ty_set & $FFFF
         .word ty_frozenset & $FFFF, ty_htab & $FFFF, ty_builtin & $FFFF
-        .word 0
+        .word 0, ty_cell & $FFFF
         .assert * - ty_heap = TY_N * 2, "a heap type without a name"
+ty_cell: .byte "cell",0
 vw_names: .word ty_dkeys & $FFFF, ty_dvalues & $FFFF, ty_ditems & $FFFF
 ty_dkeys: .byte "dict_keys",0
 ty_dvalues: .byte "dict_values",0

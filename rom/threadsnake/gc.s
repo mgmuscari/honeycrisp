@@ -497,7 +497,7 @@ gc_drain:
 @x:     rts
 
 ; Per heap type: 1 when gc_contents has something to mark inside it.
-gc_scans: .byte 0, 0, 1, 1, 0, 0, 1, 1, 0, 1, 1, 1, 1, 1, 0, 1, 1
+gc_scans: .byte 0, 0, 1, 1, 1, 0, 1, 1, 0, 1, 1, 1, 1, 1, 0, 1, 1, 1
         .assert * - gc_scans = TY_N, "a heap type the collector does not know"
 
 ; Mark the contents of the object at p1 (a type gc_scans says has some).
@@ -510,7 +510,21 @@ gc_contents:
         ldy #FN_CODE            ; a function: its code object, its
         lda #FN_SIZE            ; attributes, defaults and closure
         jmp gc_cells
-@code:  cmp #TY_CODE
+@code:  cmp #TY_FRAME
+        bne @ncode
+        ldy #FR_CODE            ; a frame off the running chain (being
+        lda #FR_CODE+4          ; built, or T2's suspended generator): its
+        jsr gc_cells            ; code, and its cells up to FR_SP
+        ldy #FR_SP
+        lda [p1],y
+        ldy #FR_LOCALS
+        jmp gc_cells
+@ncode: cmp #TY_CELL
+        bne @ncell
+        ldy #4                  ; a cell: its value
+        lda #8
+        jmp gc_cells
+@ncell: cmp #TY_CODE
         bne @iter
         ldy #CO_NCONSTS         ; a code object: its constants
         lda [p1],y

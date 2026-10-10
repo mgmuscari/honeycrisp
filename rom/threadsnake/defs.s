@@ -74,7 +74,8 @@ cp_pnames  = $03EE00        ; cp_params: parameter names being read, 2 bytes
 CP_PN_END  = $F200          ; each (kind << 14 | name; nested lambdas' after)
 ca_stk     = $03F200        ; cp_args: per call being compiled, where its
 CA_END     = $FD00          ; arguments start (CA_SIZE bytes, nested ones after)
-; $03FD00-$03FFFF: free
+cp_fnames  = $03FD00        ; cp_finish: a unit's free names (2 bytes each)
+cp_fcells  = $03FF00        ; and its cells' slots (2 bytes each, 128)
 ; bank $03, $2A00-$2FFF: Tier 1's interpreter state (the direct page is
 ; full), reached with long addressing
 lx_tok0    = $032A00        ; where the current token starts (lx_mark),
@@ -110,10 +111,10 @@ cp_ncl     = $032B42        ; its for clauses
 cp_cbase   = $032B44        ; its names' first entry in cp_cmap (bytes)
 cp_cbind   = $032B46        ; nonzero: a target store binds a hidden name
 cp_cmapn   = $032B48        ; entries in cp_cmap, in bytes
-cp_cmap    = $032B4C        ; comprehension names: name, hidden slot (2 + 2)
-                            ; (T2: a nested unit compiled while it is open
-                            ; must look here first, to capture these as
-                            ; cells: no name lookup finds a hidden local)
+cp_cmap    = $032B4C        ; comprehension names: name, hidden slot | the
+                            ; unit's level (cp_lvl) << 8 | bit 15 once a
+                            ; function inside uses it (then it is a cell:
+                            ; closures.s cp_freeup, cp_comp_cells)
 CP_CMAP_END = $032C4C       ; (64 of them)
 ht_hbase   = $032C4C        ; hash.s: the gc_tmp slot a builder's holds start at
 bi_kwc     = $032C4E        ; a call's keyword arguments (after the positional)
@@ -168,7 +169,11 @@ vb_s       = vb_m + 2               ; the first local,
 vb_e       = vb_s + 2               ; the end,
 vb_k       = vb_e + 2               ; and how many so far
 vb_cx      = vb_k + 2               ; calls.s op_call_ex: the callee (4)
-TS_STATE_END = vb_cx + 4
+cp_lvl     = vb_cx + 4              ; compiler.s: units saved (cp_units)
+cp_nf      = cp_lvl + 2             ; cp_finish: free names (cp_fnames)
+cp_nc      = cp_nf + 2              ; and cells (cp_fcells) so far, in bytes
+cp_cmk     = cp_nc + 2              ; comprehensions.s: its MAKE_CELLS' operand
+TS_STATE_END = cp_cmk + 2
         .assert mt_grid + MR_ROWS*MT_NAMES <= cp_kwtop, "the method grid runs into cp_kwn"
         .assert TS_STATE_END <= nm_text, "Tier 1's state runs into the name text"
         .assert nm_next + NM_MAX*2 <= lx_tok0, "the name chains run into Tier 1's state"
@@ -330,7 +335,8 @@ TY_FROZENSET = 13
 TY_HTAB    = 14             ; +4 mask, +6 the fill to resize at, +8 the slots
 TY_BOUND   = 15             ; +4 a method cell, +8 its self: [].append
 TY_VIEW    = 16             ; +4 kind (int: 0 keys, 1 values, 2 items), +8 the dict
-TY_N       = 17
+TY_CELL    = 17             ; +4 a closure's variable (0: unbound)
+TY_N       = 18
 ; code object fields
 CO_VERSION = 4              ; bytecode format version (byte)
 CO_NARGS   = 5
@@ -341,9 +347,18 @@ CO_NCONSTS = 12
 CO_BC      = 14             ; offset of the bytecode
 CO_KWONLY  = 16             ; keyword-only parameters (after the CO_NARGS)
 CO_FLAGS   = 17             ; CF_*
-CO_NQUAL   = 18             ; the enclosing functions' names after the
-                            ; local names (2 bytes each): its __qualname__
-CO_CONSTS  = 24             ; (19-23: for Tier 2's closures)
+CO_NCELL   = 18             ; locals that are cells (a nested function's
+                            ; free variables): their slots, 2 bytes each
+CO_NFREE   = 19             ; free variables: per one, its name and the
+                            ; slot of the enclosing frame its cell comes
+                            ; from ($FFFF: none, a global), 4 bytes; their
+                            ; cells follow the locals in a frame
+CO_NQUAL   = 20             ; the enclosing functions' names (2 bytes
+                            ; each): its __qualname__
+CO_BCLEN   = 22             ; the bytecode's length
+CO_CONSTS  = 24             ; then: the constants (4 bytes each), the
+                            ; local names (2), the qualname's (2), the free
+                            ; variables (4), the cells (2), the bytecode
 TS_BC_VERSION = 2
 CF_VARARGS = $01            ; a *args parameter (local CO_NARGS + CO_KWONLY)
 CF_VARKW   = $02            ; a **kwargs parameter (the local after it)
@@ -353,7 +368,8 @@ FN_ATTRS   = 8              ; a dict of attributes (0: none)
 FN_DEFAULTS = 12            ; a tuple: the last positional parameters' (0: none)
 FN_KWDEFAULTS = 16          ; a tuple: per keyword-only parameter, its default
                             ; or 0 (0: none at all)
-FN_CLOSURE = 20             ; (Tier 2's closures: 0)
+FN_CLOSURE = 20             ; a tuple of the cells of its free variables
+                            ; (0 for one that is a global), or 0: none
 FN_SIZE    = 24
 ; frame fields
 FR_CODE    = 4
@@ -435,6 +451,7 @@ KW_IN      = 17
 KW_IS      = 18
 KW_LAMBDA  = 19
 KW_DEL     = 30
+KW_NONLOCAL = 32
 KW_N       = 35             ; every Python keyword is reserved
 BI_N       = 40             ; builtins, named after the keywords
 ; builtins that are also types (isinstance, <class '...'>)
@@ -543,7 +560,12 @@ OP_CALL_EX = 49             ; u8 CX_*: [f list (dict)] -> [f(*list, **dict)]
 OP_STAR_EXTEND = 50         ; u8 CX_METHOD: [f list x] -> [f list], list += x
 OP_DICT_MERGE = 51          ; u8 CX_*: [f list dict x] -> [f list dict], the
                             ; mapping x into dict; CX_PAIR: [.. dict k v]
-OP_COUNT   = 52
+OP_LOAD_DEREF = 52          ; u16 slot: [] -> [the cell's value]
+OP_STORE_DEREF = 53         ; u16 slot: [v] -> [], into the cell
+OP_DELETE_DEREF = 54        ; u16 slot
+OP_MAKE_CELLS = 55          ; u16: a tuple constant's slots get new cells
+                            ; ($FFFF: none)
+OP_COUNT   = 56
 CX_DICT    = $01            ; CALL_EX: keyword arguments in a dict
 CX_METHOD  = $02            ; [m self list ...], as LOAD_METHOD leaves them
 CX_PAIR    = $04            ; DICT_MERGE: one keyword k=v (k a str)

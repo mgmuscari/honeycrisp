@@ -186,22 +186,6 @@ which works as before. Pinned by `src/rom.rs`
 `a_machine_too_small_for_threadsnake_boots_to_the_monitor` and
 `y_on_a_256k_machine_refuses_and_stays_at_the_monitor`.
 
-## No closures yet
-
-A function defined inside another may read globals, builtins and its own
-locals, but not a local of the function around it: that needs a closure
-(Tier 1). The compiler stops with `SyntaxError: closures are not
-supported yet ('x' is a local of an enclosing function)` rather than
-quietly reading a global of the same name. CPython runs these programs.
-
-Pinned by `tests/threadsnake/closure.py`, `tests/threadsnake/closure_late.py`
-(the local is assigned after the nested `def`),
-`tests/threadsnake/closure_deep.py` (two levels down) and
-`tests/threadsnake/closure_recursive.py`: a nested function that calls
-itself by name reads its own name from the enclosing function, so it is
-rejected too. Workaround: define the helper at top level.
-`tests/threadsnake/nested.py` shows what keeps working.
-
 ## At most 1024 names
 
 Every distinct identifier a session has seen (variables, functions,

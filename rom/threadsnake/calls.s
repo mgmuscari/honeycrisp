@@ -1407,3 +1407,422 @@ ts_iterable:
         rts
 @yes:   sec
         rts
+
+; ---- closures -------------------------------------------------------------
+;
+; A local that a nested function uses is a cell (TY_CELL) in its frame's
+; slot, from the frame's start (CO_NCELL's list) or, for a
+; comprehension's variable, from MAKE_CELLS where the comprehension
+; starts (each run of it its own). A function's free variables are cells
+; too: MAKE_FUNCTION takes them from the frame it runs in (each one's
+; slot in the code's free table) into a tuple, FN_CLOSURE, and a frame
+; of the function gets them after its locals. LOAD_DEREF and the others
+; reach the value through the cell.
+
+; Y = the offset of the code p1's free table (CO_NFREE entries).
+; Entry A16 I16; exit A16 I16. A clobbered.
+co_ftab:
+        jsr vb_names            ; after the local names
+        tya
+        pha
+        ldy #CO_NLOCALS
+        lda [p1],y
+        and #$00FF
+        pha
+        ldy #CO_NQUAL           ; and the qualname's
+        lda [p1],y
+        and #$00FF
+        clc
+        adc 1,s
+        asl a
+        adc 3,s
+        tay
+        pla
+        pla
+        rts
+
+; The new frame p0 of the code p1 (its arguments bound): its cells, then
+; its free variables' cells from the function at [bi_base].
+; Entry A16 I16; exit A16 I16. p0, p1, t2 kept; A, X, Y, t0, p2 clobbered.
+vm_cells:
+        lda t2+2
+        pha
+        lda t2
+        pha
+        jsr gc_hold             ; (the frame: its slots are its contents)
+        ldy #CO_NCELL
+        lda [p1],y
+        and #$00FF
+        beq @free
+        pha                     ; 3,s: cells to make
+        jsr co_ftab             ; their slots: after the free table
+        ldy #CO_NFREE
+        lda [p1],y
+        and #$00FF
+        asl a
+        asl a
+        sta t0
+        jsr co_ftab
+        tya
+        clc
+        adc t0
+        pha                     ; 1,s: the next slot's offset
+@cell:  lda 3,s
+        beq @cx
+        dec a
+        sta 3,s
+        lda 1,s
+        tay
+        inc a
+        inc a
+        sta 1,s
+        lda [p1],y              ; slot -> its offset in the frame
+        asl a
+        asl a
+        adc #FR_LOCALS
+        pha
+        lda #8
+        ldx #TY_CELL
+        jsr ts_alloc            ; p0: the cell (the frame: held)
+        jsr gc_tmp_top          ; p2: the frame
+        ply
+        lda [p2],y              ; its value so far (an argument, or 0)
+        sta t0
+        lda p0
+        sta [p2],y
+        iny
+        iny
+        lda [p2],y
+        pha
+        lda p0+2
+        sta [p2],y
+        ldy #4
+        lda t0
+        sta [p0],y
+        iny
+        iny
+        pla
+        sta [p0],y
+        bra @cell
+@cx:    pla
+        pla
+        jsr gc_tmp_top          ; p0 = the frame again
+        lda p2
+        sta p0
+        lda p2+2
+        sta p0+2
+@free:  ldy #CO_NFREE           ; the closure's cells, after the locals
+        lda [p1],y
+        and #$00FF
+        beq @x
+        sta t0                  ; t0: how many
+        lda f:bi_base           ; the function's closure
+        sta p2
+        lda f:bi_base+2
+        sta p2+2
+        ldy #2
+        lda [p2],y
+        tax
+        lda [p2]
+        sta p2
+        stx p2+2
+        ldy #FN_CLOSURE+2
+        lda [p2],y
+        beq @x
+        tax
+        dey
+        dey
+        lda [p2],y
+        sta p2
+        stx p2+2
+        ldy #CO_NLOCALS         ; t0+2: the first free slot's offset
+        lda [p1],y
+        and #$00FF
+        asl a
+        asl a
+        adc #FR_LOCALS
+        sta t0+2
+        ldx #8
+@c:     lda t0
+        beq @x
+        dec t0
+        txy
+        lda [p2],y
+        pha
+        iny
+        iny
+        lda [p2],y
+        ldy t0+2
+        iny
+        iny
+        sta [p0],y
+        dey
+        dey
+        pla
+        sta [p0],y
+        lda t0+2
+        clc
+        adc #4
+        sta t0+2
+        inx
+        inx
+        inx
+        inx
+        bra @c
+@x:     jsr gc_drop
+        pla
+        sta t2
+        pla
+        sta t2+2
+        rts
+
+; p2 = the newest object held (gc_tmp).
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+gc_tmp_top:
+        lda f:gc_tmpn
+        tax
+        lda f:gc_tmp-4,x
+        sta p2
+        lda f:gc_tmp-2,x
+        sta p2+2
+        rts
+
+; Make the function p0's closure, when its code has free variables: per
+; one, the cell in the running frame's slot its free table names (0 for
+; $FFFF: a global after all).
+; Entry A16 I16; exit A16 I16, p0 kept. A, X, Y, t0, t1, p1, p2 clobbered.
+mf_closure:
+        ldy #FN_CODE
+        lda [p0],y
+        sta p1
+        iny
+        iny
+        lda [p0],y
+        sta p1+2
+        ldy #CO_NFREE
+        lda [p1],y
+        and #$00FF
+        beq @x
+        pha                     ; 1,s: how many
+        lda p0                  ; t1: the function
+        sta t1
+        lda p0+2
+        sta t1+2
+        jsr gc_hold
+        lda 1,s
+        jsr tp_new              ; p0: the tuple (filled before more allocation)
+        jsr co_ftab
+        ldx #8
+@e:     lda 1,s
+        beq @put
+        dec a
+        sta 1,s
+        iny                     ; the slot it comes from
+        iny
+        lda [p1],y
+        iny
+        iny
+        phy
+        cmp #$FFFF
+        beq @zero
+        asl a
+        asl a
+        adc #FR_LOCALS
+        tay
+        lda [vm_fp],y
+        sta t0
+        iny
+        iny
+        lda [vm_fp],y
+        sta t0+2
+        bra @put1
+@zero:  stz t0
+        stz t0+2
+@put1:  txy
+        lda t0
+        sta [p0],y
+        iny
+        iny
+        lda t0+2
+        sta [p0],y
+        ply
+        inx
+        inx
+        inx
+        inx
+        bra @e
+@put:   pla
+        ldy #FN_CLOSURE
+        lda p0
+        sta [t1],y
+        iny
+        iny
+        lda p0+2
+        sta [t1],y
+        jsr gc_drop
+        lda t1
+        sta p0
+        lda t1+2
+        sta p0+2
+@x:     rts
+
+; p2 = the cell in slot A of the running frame (Y: 4).
+; Entry A16 I16; exit A16 I16. A, Y clobbered.
+dr_cell:
+        asl a
+        asl a
+        adc #FR_LOCALS
+        tay
+        lda [vm_fp],y
+        sta p2
+        iny
+        iny
+        lda [vm_fp],y
+        sta p2+2
+        ldy #4
+        rts
+
+; [] -> [the value in the cell in slot u16].
+op_load_deref:
+        ldy #1
+        lda [vm_ip],y
+        jsr dr_cell
+        lda [p2],y
+        sta r0
+        iny
+        iny
+        lda [p2],y
+        sta r0+2
+        ora r0
+        beq dr_unbound
+        jmp vm_push_r0_3
+; The variable in slot u16 has no value: UnboundLocalError for a local,
+; NameError for a free variable, as CPython's.
+dr_unbound:
+        lda vm_co
+        sta p1
+        lda vm_co+2
+        sta p1+2
+        ldy #1
+        lda [vm_ip],y
+        pha
+        ldy #CO_NLOCALS
+        lda [p1],y
+        and #$00FF
+        sta t0
+        pla
+        sec
+        sbc t0
+        bcs @free
+        adc t0                  ; a local: its name
+        asl a
+        sta t0
+        jsr vb_names
+        tya
+        clc
+        adc t0
+        tay
+        lda [p1],y
+        sta err_name
+        ldx #e_unbound & $FFFF
+        jmp ts_raise
+@free:  asl a                   ; a free variable: its name in the table
+        asl a
+        sta t0
+        jsr co_ftab
+        tya
+        clc
+        adc t0
+        tay
+        lda [p1],y
+        and #$3FFF
+        sta err_name
+        ldx #e_freeunb & $FFFF
+        jmp ts_raise
+
+; [v] -> [], v into the cell in slot u16.
+op_store_deref:
+        jsr vm_pop_t0
+        ldy #1
+        lda [vm_ip],y
+        jsr dr_cell
+        lda t0
+        sta [p2],y
+        iny
+        iny
+        lda t0+2
+        sta [p2],y
+        jmp vm_next3
+
+; del of the variable in slot u16's cell (unbound: as LOAD_DEREF).
+op_delete_deref:
+        ldy #1
+        lda [vm_ip],y
+        jsr dr_cell
+        lda [p2],y
+        iny
+        iny
+        ora [p2],y
+        beq dr_unbound
+        lda #$0000
+        sta [p2],y
+        dey
+        dey
+        sta [p2],y
+        jmp vm_next3
+
+; u16 = a constant: a tuple of the slots that get new, empty cells (a
+; comprehension's variables that functions inside it use); $FFFF: none.
+op_make_cells:
+        ldy #1
+        lda [vm_ip],y
+        cmp #$FFFF
+        beq @x
+        asl a
+        asl a
+        tay
+        lda [vm_k],y            ; p1: the tuple (a constant: rooted)
+        sta p1
+        iny
+        iny
+        lda [vm_k],y
+        sta p1+2
+        ldy #4
+        lda [p1],y
+        pha                     ; 3,s: how many
+        lda #8
+        pha                     ; 1,s: the next one's offset
+@c:     lda 3,s
+        beq @done
+        dec a
+        sta 3,s
+        lda #8
+        ldx #TY_CELL
+        jsr ts_alloc
+        lda #$0000
+        ldy #4
+        sta [p0],y
+        iny
+        iny
+        sta [p0],y
+        lda 1,s
+        tay
+        clc
+        adc #4
+        sta 1,s
+        lda [p1],y              ; the slot (an int cell)
+        lsr a
+        asl a
+        asl a
+        adc #FR_LOCALS
+        tay
+        lda p0
+        sta [vm_fp],y
+        iny
+        iny
+        lda p0+2
+        sta [vm_fp],y
+        bra @c
+@done:  pla
+        pla
+@x:     jmp vm_next3

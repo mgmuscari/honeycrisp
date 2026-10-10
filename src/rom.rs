@@ -38,6 +38,7 @@ rom_files!(
     "threadsnake/lexer.s",
     "threadsnake/compiler.s",
     "threadsnake/comprehensions.s",
+    "threadsnake/closures.s",
     "threadsnake/prelude.s",
 );
 

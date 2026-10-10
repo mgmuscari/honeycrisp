@@ -581,7 +581,7 @@ ty_tcells:
         .word 0, C_BUILTIN+4*BI_RANGE, 0, C_BUILTIN+4*BI_LIST, 0
         .word C_BUILTIN+4*BI_TUPLE, C_BUILTIN+4*BI_SLICE, C_BUILTIN+4*BI_DICT
         .word C_BUILTIN+4*BI_SET, C_BUILTIN+4*BI_FROZENSET, 0
-        .word C_TYPEX+4*TX_BUILTIN, 0
+        .word C_TYPEX+4*TX_BUILTIN, 0, 0
         .assert * - ty_tcells = TY_N * 2, "a heap type without its type cell"
 ; Per iterator kind: its type cell (enumerate, zip and reversed are
 ; builtins).

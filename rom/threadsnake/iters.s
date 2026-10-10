@@ -40,7 +40,7 @@ bi_rs_set:
 ; Per heap type: 1 when iterating it starts afresh each time (str, range,
 ; list, tuple, dict, set, frozenset, a dict's view).
 rs_rerun:
-        .byte 0, 1, 0, 0, 0, 1, 0, 1, 0, 1, 0, 1, 1, 1, 0, 0, 1
+        .byte 0, 1, 0, 0, 0, 1, 0, 1, 0, 1, 0, 1, 1, 1, 0, 0, 1, 0
         .assert * - rs_rerun = TY_N, "a heap type without its rerun flag"
         .assert TY_STR = 1, "rs_rerun's order"
         .assert TY_RANGE = 5, "rs_rerun's order"

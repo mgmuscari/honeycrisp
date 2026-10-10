@@ -1,5 +1,5 @@
-# Two levels down: the innermost function reads the outermost's local.
-# iigs: SyntaxError: closures are not supported yet ('a' is a local of an enclosing function)
+# Two levels down: the innermost function reads the outermost's local
+# (the middle one passes its cell on).
 def f(a):
     def g():
         def h():

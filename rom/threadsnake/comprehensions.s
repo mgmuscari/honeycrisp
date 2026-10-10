@@ -41,7 +41,12 @@ cp_is_comp:
         cmp 3,s
         bne @next
         lda tk
-        cmp #T_COMMA
+        cmp #T_KW+KW_LAMBDA     ; (a lambda's parameters: to its ':')
+        bne @nl
+        lda #T_COLON
+        jsr lx_skip
+        bra @next
+@nl:    cmp #T_COMMA
         beq @end
         cmp #T_RPAR
         beq @end
@@ -92,13 +97,15 @@ cp_is_comp:
 ; Entry A16 I16; exit A16 I16.
 cp_comp:
         pha
+        lda f:cp_cmk
+        pha
         ldx #$0010              ; keep the outer comprehension's state
 @sv:    lda f:cp_elt,x          ; (cp_elt .. cp_cbase, 9 words)
         pha
         dex
         dex
         bpl @sv
-        lda 19,s                ; (the kind, under them)
+        lda 21,s                ; (the kind, under them and cp_cmk)
         sta f:cp_ckind
         lda #$0000
         sta f:cp_ncl
@@ -146,6 +153,10 @@ cp_comp:
         jsr cp_stack
         lda #OP_ROT_TWO
         jsr cp_emit
+        lda #OP_MAKE_CELLS      ; its cells, if a function inside it uses
+        ldx #$FFFF              ; one of its names (cp_comp_cells)
+        jsr cp_emit_op16
+        sta f:cp_cmk
 @loop:  lda f:cp_ncl
         inc a
         sta f:cp_ncl
@@ -259,6 +270,9 @@ cp_comp:
         tax
         lda f:cp_cend
         jsr lx_seek
+        lda f:cp_cmk            ; the names functions inside it use: cells
+        tax
+        jsr cp_comp_cells
         lda f:cp_cbase          ; this one's names go
         sta f:cp_cmapn
         ldx #$0000
@@ -268,6 +282,8 @@ cp_comp:
         inx
         cpx #$0012
         bne @rs
+        pla
+        sta f:cp_cmk
         pla
         rts
 cp_adds: .byte OP_LIST_APPEND, OP_SET_ADD, OP_MAP_ADD
@@ -288,7 +304,13 @@ cp_cmap_find:
         lda f:cp_cmap,x
         cmp 1,s
         bne @l
+        lda f:cp_cmap+2,x       ; this unit's? (a nested function's sees a
+        xba                     ; free variable: closures.s)
+        and #$003F
+        cmp f:cp_lvl
+        bne @l
         lda f:cp_cmap+2,x
+        and #$00FF
         tax
         pla
         sec
@@ -315,6 +337,7 @@ cp_cmap_bind:
         cmp 1,s
         bne @l
         lda f:cp_cmap+2,x
+        and #$00FF
         tax
         pla
         rts
@@ -325,7 +348,9 @@ cp_cmap_bind:
 @room:  tax
         lda 1,s
         sta f:cp_cmap,x
-        lda cu_nloc             ; a new local, its name hidden
+        lda f:cp_lvl            ; a new local, its name hidden: its slot |
+        xba                     ; the unit's level << 8 (| bit 15 once a
+        ora cu_nloc             ; function uses it: closures.s)
         sta f:cp_cmap+2,x
         txa
         clc

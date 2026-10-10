@@ -387,7 +387,9 @@ op_ge:  .byte ">=",0
 
 e_memory: .byte "MemoryError",0
 e_stackcells: .byte "SyntaxError: an expression needs more than 252 stack cells (Threadsnake's limit)",0
-e_closure: .byte "SyntaxError: closures are not supported yet ('",1,"' is a local of an enclosing function)",0
+e_nonlocal_mod: .byte "SyntaxError: nonlocal declaration not allowed at module level",0
+e_nonlocal_none: .byte "SyntaxError: no binding for nonlocal '",1,"' found",0
+e_nonlocal_before: .byte "SyntaxError: name '",1,"' is assigned to before nonlocal declaration",0
 e_star2: .byte "SyntaxError: multiple starred expressions in assignment",0
 e_targets: .byte "SyntaxError: too many chained assignment targets (more than 32)",0
 e_capcompile: .byte "SystemError: compiling during a capture",0
@@ -416,6 +418,7 @@ e_toodeep: .byte "IndentationError: too many levels of indentation",0
 e_compiler_depth: .byte "RecursionError: maximum recursion depth exceeded during compilation",0
 e_recursion: .byte "RecursionError: maximum recursion depth exceeded",0
 e_name: .byte "NameError: name '",1,"' is not defined",0
+e_freeunb: .byte "NameError: cannot access free variable '",1,"' where it is not associated with a value in enclosing scope",0
 e_unbound: .byte "UnboundLocalError: cannot access local variable '",1,"' where it is not associated with a value",0
 e_notcallable: .byte "TypeError: '",2,"' object is not callable",0
 e_binop: .byte "TypeError: unsupported operand type(s) for ",4,": '",2,"' and '",3,"'",0

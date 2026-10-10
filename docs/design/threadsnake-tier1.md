@@ -310,7 +310,7 @@ since T1 (mailbox #22, #31).
 |---|---|---|
 | `$FF` | Palimpsest: reset, the monitor, the disk boot, the Apple II entry points, the vectors; `bridge.s` at `$FF:F000` | 0, as Palimpsest's 8-bit code expects |
 | `$FE` | Threadsnake's runtime: `repl.s`, `objects.s`, `gc.s`, `vm.s`, `calls.s`, `builtins.s`, `containers.s`, `slices.s`, `hash.s`, `methods.s`, `dicts.s`, `sets.s`, `strings.s`, `iters.s`, and the `$FE` half of `seam.s` | `$FE` |
-| `$FD` | Threadsnake's lexer and compiler: `lexer.s`, `compiler.s`, `comprehensions.s` (the compiling half; its append opcodes run in `vm.s`), and the `$FD` half of `seam.s` | `$FD` |
+| `$FD` | Threadsnake's lexer and compiler: `lexer.s`, `compiler.s`, `comprehensions.s` (the compiling half; its append opcodes run in `vm.s`), `closures.s` (scope resolution), and the `$FD` half of `seam.s` | `$FD` |
 | `$FC` | empty (a signature) | |
 
 - **Crossings.** Code in one bank reaches the other only through the long

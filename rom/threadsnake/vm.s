@@ -44,9 +44,15 @@ vm_push:
         sta gc_root
         lda p1+2
         sta gc_root+2
-        ldy #CO_NLOCALS         ; frame size: 16 + 4 * (locals + stack)
+        ldy #CO_NLOCALS         ; frame size: 16 + 4 * (locals + free
+        lda [p1],y              ; variables + stack)
+        and #$00FF
+        sta t3
+        ldy #CO_NFREE
         lda [p1],y
         and #$00FF
+        clc
+        adc t3
         sta t3
         ldy #CO_STACK
         lda [p1],y
@@ -72,11 +78,13 @@ vm_push:
         iny
         lda vm_fp+2
         sta [p0],y
-        lda t3                  ; t2: the end of the locals
-        asl a
+        lda t3                  ; t2: the end of the locals (and free
+        asl a                   ; variables), where the stack starts
         asl a
         adc #FR_LOCALS
         sta t2
+        ldy #FR_SP              ; (for the collector, while it is built:
+        sta [p0],y              ; gc.s marks a frame's cells up to FR_SP)
         ldy #FR_LOCALS          ; all unbound
         lda #$0000
 @clr:   cpy t2
@@ -99,7 +107,7 @@ vm_push:
         ldx #$0000
         ldy #FR_LOCALS
 @arg:   cpx bi_argc
-        beq @save
+        beq @cells
         phy
         txa
         asl a
@@ -122,7 +130,12 @@ vm_push:
         iny
         inx
         bra @arg
+        bra @cells
 @slow:  jsr vm_bind             ; (calls.s)
+@cells: ldy #CO_NCELL           ; (and CO_NFREE)
+        lda [p1],y
+        beq @save
+        jsr vm_cells
 @save:  lda vm_fp+2             ; the caller (if any) resumes after the call
         beq @switch
         ldy #FR_IP
@@ -250,6 +263,8 @@ vm_ops: .word op_load_const & $FFFF, op_load_global & $FFFF
         .word op_invert & $FFFF, op_list_to_tuple & $FFFF
         .word op_set_consts & $FFFF, op_call_ex & $FFFF
         .word op_star_extend & $FFFF, op_dict_merge & $FFFF
+        .word op_load_deref & $FFFF, op_store_deref & $FFFF
+        .word op_delete_deref & $FFFF, op_make_cells & $FFFF
         .assert * - vm_ops = OP_COUNT * 2, "an opcode without a handler"
 
 ; Advance vm_ip by 1, 2 or 3 and dispatch.
@@ -936,7 +951,8 @@ op_make_function:
         beq @nd
         ldy #FN_DEFAULTS
         jsr mf_pop
-@nd:    lda p0
+@nd:    jsr mf_closure          ; (calls.s)
+        lda p0
         sta r0
         lda p0+2
         sta r0+2
