@@ -15,20 +15,40 @@
 ; ---- helpers -----------------------------------------------------------------
 
 ; Note in the restart record that builtin A, about to iterate t0, can be
-; run again from the start (t0 is not an iterator), or that it cannot
-; (rs_clear: stepping an iterator can't be taken back).
+; run again from the start: only when t0 is a builtin container that
+; iterates afresh each time (rs_rerun). Anything else (an iterator, and
+; whatever later tiers add) is rs_clear, so a frame needed there is a
+; loud SystemError rather than a rerun that has lost items.
 ; Entry A16 I16; exit A16 I16. A, X, p2 clobbered.
 bi_rs:  pha
         jsr ts_type
-        cmp #TY_ITER
-        beq @it
-        pla
+        cmp #TY_N
+        bcs @no
+        tax
+        lda rs_rerun,x
+        and #$00FF
+        bne @yes
+@no:    pla
+        jmp rs_clear
+@yes:   pla
+; ... can (A: the builtin).
+bi_rs_set:
         clc
         adc #RS_CALL
         ldx #2
         jmp rs_set
-@it:    pla
-        jmp rs_clear
+; Per heap type: 1 when iterating it starts afresh each time (str, range,
+; list, tuple, dict, set, frozenset, a dict's view).
+rs_rerun:
+        .byte 0, 1, 0, 0, 0, 1, 0, 1, 0, 1, 0, 1, 1, 1, 0, 0, 1
+        .assert * - rs_rerun = TY_N, "a heap type without its rerun flag"
+        .assert TY_STR = 1, "rs_rerun's order"
+        .assert TY_RANGE = 5, "rs_rerun's order"
+        .assert TY_LIST = 7, "rs_rerun's order"
+        .assert TY_TUPLE = 9, "rs_rerun's order"
+        .assert TY_DICT = 11, "rs_rerun's order"
+        .assert TY_FROZENSET = 13, "rs_rerun's order"
+        .assert TY_VIEW = 16, "rs_rerun's order"
 
 ; r0 = an iterator over t0, held (p0).
 ; Entry A16 I16; exit A16 I16. A, X, Y, p0, p2 clobbered.
@@ -79,27 +99,37 @@ hd_next:
 @x:     rts
 @frame: jmp ts_frame_needed
 
-; Carry set when the iterator t0 steps natively: every T1 kind, and an
-; enumerate or zip whose inner iterators all do (its d cell 0).
-; Entry A16 I16; exit A16 I16. A, Y clobbered.
+; Carry set when the iterator t0 steps natively, by its kind (it_natv):
+; every T1 kind does; an enumerate or zip when its inner iterators all
+; do (its d cell 0).
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
 it_native:
         ldy #4
         lda [t0],y
-        cmp #IT_ENUM
-        beq @d
-        cmp #IT_ZIP
+        tax
+        lda it_natv,x
+        and #$00FF
+        beq @no
+        cmp #IN_D
         bne @yes
-@d:     ldy #20
+        ldy #20
         lda [t0],y
         beq @yes
-        clc
+@no:    clc
         rts
 @yes:   sec
         rts
+IN_D       = 2              ; it_natv: as its d cell says
+; Per iterator kind: 1 native, 0 not, IN_D by the d cell (enumerate, zip).
+it_natv:
+        .byte 1, 1, 1, 1, 1, 1, 1, 1, IN_D, IN_D, 1, 1, 1, 1, 1
+        .assert * - it_natv = IT_N, "an iterator kind without its native flag"
+        .assert IT_ENUM = 8, "it_natv's order"
+        .assert IT_ZIP = 9, "it_natv's order"
 
 ; The iterator p0 (just made, of kind enumerate or zip) does not step
 ; natively when the iterator t0 does not: d = 1.
-; Entry A16 I16; exit A16 I16. A, Y clobbered.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
 it_inherit:
         jsr it_native
         bcs @x
@@ -1029,15 +1059,14 @@ mm_go:  pha                     ; 3,s: the comparison
         lda p0+2
         sta t0+2
         jsr gc_hold
+        lda 3,s                 ; (a tuple of its own: restartable)
+        jsr mm_bi
+        jsr bi_rs_set
         bra @it
 @one:   jsr bi_arg0
         lda 3,s                 ; min or max: rerun as itself
-        cmp #B_LT
-        lda #BI_MIN
-        bcc @rs
-        beq @rs
-        lda #BI_MAX
-@rs:    jsr bi_rs
+        jsr mm_bi
+        jsr bi_rs
 @it:    jsr it_hold
         lda #C_NONE             ; the best so far: none yet
         sta p0
@@ -1099,6 +1128,15 @@ mm_go:  pha                     ; 3,s: the comparison
         bra @x
 @none:  ldx #e_mmempty & $FFFF
         jmp ts_raise
+
+; A = BI_MIN for the comparison A = B_LT, else BI_MAX.
+; Entry A16 I16; exit A16 I16.
+mm_bi:  cmp #B_LT
+        beq @min
+        lda #BI_MAX
+        rts
+@min:   lda #BI_MIN
+        rts
 
 kw_mm:  .word MT_FIRST+J_KEY, MT_FIRST+J_DEFAULT, 0
 
