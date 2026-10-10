@@ -1726,3 +1726,94 @@ fn p5_the_agent_works_the_finder_with_the_mouse() {
     }
     assert_eq!(asked.len(), 7);
 }
+
+/// The verifier's reproduction (mailbox #37, #42): the one worker and channel
+/// carried events with no job identity, so a killed job blocked in its model
+/// call sent its CANCELLED end later, and after a reset and a follow-up it
+/// ended the NEW session. An OpenAI-compatible server whose request 1 is
+/// held until `release` fires; later requests answer at once.
+fn held_server(replies: Vec<&'static str>) -> (String, std::sync::mpsc::Receiver<String>, std::sync::mpsc::Sender<()>) {
+    use std::io::{Read, Write};
+    use std::sync::mpsc::channel;
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", l.local_addr().unwrap());
+    let (seen_tx, seen) = channel();
+    let (release, release_rx) = channel::<()>();
+    std::thread::spawn(move || {
+        for (i, content) in replies.into_iter().enumerate() {
+            let Ok((mut c, _)) = l.accept() else { return };
+            let mut req = Vec::new(); let mut buf = [0u8; 65536];
+            let body = loop {
+                let n = c.read(&mut buf).unwrap_or(0);
+                req.extend_from_slice(&buf[..n]);
+                let t = String::from_utf8_lossy(&req).to_string();
+                if let Some(h) = t.find("\r\n\r\n") {
+                    let len = t[..h].lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap())).unwrap_or(0);
+                    if req.len() >= h + 4 + len { break t[h + 4..].to_string(); }
+                }
+                if n == 0 { return; }
+            };
+            let goal = if body.contains("OLD GOAL") { "old" } else if body.contains("NEW GOAL") { "new" } else { "?" };
+            let _ = seen_tx.send(format!("request {i} for the {goal} goal"));
+            if i == 0 { let _ = release_rx.recv(); }
+            let delta = format!("data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{}}}}}]}}\n\ndata: [DONE]\n\n", serde_json::to_string(content).unwrap());
+            let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{delta}", delta.len());
+        }
+    });
+    (url, seen, release)
+}
+
+#[test]
+fn a_killed_jobs_late_cancel_does_not_end_the_next_session() {
+    let _serial = serial();
+    use honeycrisp::pythia_host::{feed_keyboard, follow_up, grant_input, kill, killed, pump, request, reset, Step};
+    use honeycrisp::slot::pythia::{http::Http, op, CAP_INPUT};
+    let (url, seen, release) = held_server(vec![
+        r#"{"action":"key","key":"Z"}"#, // the old job's reply, held
+        r#"{"action":"key","key":"Q"}"#, // the new job's first step
+        r#"{"action":"done","answer":"new done"}"#,
+    ]);
+    let http = Http::new(&url, "m");
+    let log = http.log();
+    let mut m = Machine::new(honeycrisp::rom::image().unwrap(), 2);
+    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http))));
+    m.reset();
+    for _ in 0..120 { m.run_frame(); }
+    assert_eq!(grant_input(&mut m, 4), CAP_INPUT);
+    honeycrisp::pythia_host::use_hardware_keyboard(&mut m);
+    request(&mut m, 4, op::PROMPT, b"OLD GOAL");
+    request(&mut m, 4, op::AGENT, b"");
+    // 1. pump until the old job is inside its (held) model call
+    let t = std::time::Instant::now();
+    loop {
+        m.run_frame(); feed_keyboard(&mut m, 4); pump(&mut m, 4);
+        if let Ok(s) = seen.try_recv() { println!("{s}"); break; }
+        assert!(t.elapsed().as_secs() < 20, "old job never called the model");
+    }
+    // 2. kill
+    kill(&mut m, 4);
+    for _ in 0..5 { m.run_frame(); assert_eq!(pump(&mut m, 4), Step::Killed); }
+    // 3. reset as F12 without a session
+    reset(&mut m, None);
+    for _ in 0..120 { m.run_frame(); }
+    println!("after reset: killed = {}", killed(&mut m, 4));
+    // 4. follow-up: a new session
+    follow_up(&mut m, 4, CAP_INPUT, true, "NEW GOAL");
+    for _ in 0..10 { m.run_frame(); feed_keyboard(&mut m, 4); let s = pump(&mut m, 4); if s != Step::Idle { println!("before release: {s:?}"); } }
+    // 5. release the old job's model call
+    release.send(()).unwrap();
+    // 6. pump; record every non-idle step
+    let mut steps = Vec::new();
+    let t = std::time::Instant::now();
+    while t.elapsed().as_secs() < 15 {
+        m.run_frame(); feed_keyboard(&mut m, 4);
+        let s = pump(&mut m, 4);
+        while let Ok(r) = seen.try_recv() { println!("{r}"); }
+        if s != Step::Idle { println!("step: {s:?}"); steps.push(s.clone()); }
+        if matches!(s, Step::Done(_) | Step::Failed(_) | Step::Cancelled | Step::Killed) { break; }
+    }
+    for (k, s) in log.lock().unwrap().iter() { println!("panel: {k:?} {s}"); }
+    assert!(!steps.contains(&Step::Cancelled), "the old job's CANCELLED ended the new session: {steps:?}");
+    assert!(steps.iter().any(|s| matches!(s, Step::Typed(b'Q'))), "the new job's first proposal was never pumped: {steps:?}");
+    assert!(steps.iter().any(|s| matches!(s, Step::Done(a) if a == "new done")), "the new session didn't finish: {steps:?}");
+}

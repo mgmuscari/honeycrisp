@@ -45,6 +45,21 @@ struct Job {
     /// Offer `revise`: the model may restate its own goal.
     revise: bool,
     cancel: Arc<AtomicBool>,
+    /// The generation `start` gave this job; its events carry it.
+    generation: u64,
+}
+
+/// Events out of one job, tagged with its generation: `poll` passes only the
+/// latest job's, so a killed job that ends late (its CANCELLED, say) can't
+/// end the session that replaced it. A cancel keeps the generation, so the
+/// cancelled job's own end still arrives.
+struct Out {
+    tx: Sender<(u64, Event)>,
+    generation: u64,
+}
+
+impl Out {
+    fn send(&self, ev: Event) { let _ = self.tx.send((self.generation, ev)); }
 }
 
 /// What the network thread shares with the emulation thread.
@@ -94,7 +109,9 @@ pub struct Http {
     /// Driver verdicts on proposals, for the agent loop.
     results: Sender<(u8, u8, Vec<u8>)>,
     shared: Shared,
-    rx: Receiver<Event>,
+    rx: Receiver<(u64, Event)>,
+    /// The latest job's generation (see `Out`).
+    generation: u64,
     /// Cancel flag of the stream in flight.
     cancel: Arc<AtomicBool>,
 }
@@ -112,15 +129,16 @@ impl Http {
         // channel send (spawning a thread there can be preempted for >1 ms).
         std::thread::spawn(move || {
             for job in job_rx {
+                let out = Out { tx: tx.clone(), generation: job.generation };
                 let r = if job.agent {
                     while result_rx.try_recv().is_ok() {}
-                    agent(&url, &job, &worker_shared, &tx, &result_rx)
+                    agent(&url, &job, &worker_shared, &out, &result_rx)
                 } else {
-                    chat(&url, &job, &worker_shared, &tx)
+                    chat(&url, &job, &worker_shared, &out)
                 };
                 if let Err(e) = r {
                     if !job.cancel.load(Ordering::Relaxed) {
-                        let _ = tx.send(Event::Error(e.into_bytes()));
+                        out.send(Event::Error(e.into_bytes()));
                     }
                 }
             }
@@ -143,6 +161,7 @@ impl Http {
             results,
             shared,
             rx,
+            generation: 0,
             cancel: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -224,9 +243,10 @@ impl Http {
     fn start(&mut self, agent: bool) {
         self.cancel.store(true, Ordering::Relaxed);
         self.cancel = Arc::new(AtomicBool::new(false));
+        self.generation += 1;
         let prompt = String::from_utf8_lossy(&std::mem::take(&mut self.prompt)).into_owned();
         let context = String::from_utf8_lossy(&std::mem::take(&mut self.context)).into_owned();
-        let _ = self.jobs.send(Job { model: self.model.clone(), max_tokens: self.max_tokens, max_steps: self.max_steps, listing: self.listing, line_mode: self.line_mode || self.listing, dma: self.dma, notes: self.notes.clone(), api_key: self.api_key.clone(), reasoning: self.reasoning.clone(), prompt, context, agent, revise: self.revise, cancel: self.cancel.clone() });
+        let _ = self.jobs.send(Job { model: self.model.clone(), max_tokens: self.max_tokens, max_steps: self.max_steps, listing: self.listing, line_mode: self.line_mode || self.listing, dma: self.dma, notes: self.notes.clone(), api_key: self.api_key.clone(), reasoning: self.reasoning.clone(), prompt, context, agent, revise: self.revise, cancel: self.cancel.clone(), generation: self.generation });
     }
 }
 
@@ -243,7 +263,11 @@ impl Backend for Http {
     }
 
     fn poll(&mut self) -> Option<Event> {
-        self.rx.try_recv().ok()
+        // An older job's events are stale: drop them.
+        while let Ok((generation, ev)) = self.rx.try_recv() {
+            if generation == self.generation { return Some(ev); }
+        }
+        None
     }
 
     fn wants_frame(&self) -> bool {
@@ -266,6 +290,14 @@ impl Backend for Http {
 
     fn video_mode(&mut self, mode: u8) {
         self.next_mode = mode;
+    }
+
+    /// Stop the job in flight and move to a new generation: whatever it
+    /// still sends is stale, whether or not a new job follows.
+    fn reset(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        self.generation += 1;
+        while self.rx.try_recv().is_ok() {}
     }
 }
 
@@ -385,13 +417,13 @@ fn latest(sh: &Shared) -> Option<Frame> {
 }
 
 /// GENERATE: stream the answer back as TOKENS.
-fn chat(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>) -> Result<(), String> {
+fn chat(url: &str, job: &Job, sh: &Shared, tx: &Out) -> Result<(), String> {
     want_fresh(sh, &job.cancel);
     let user = if job.context.is_empty() { job.prompt.clone() } else { format!("{}\n{}", job.context, job.prompt) };
     let body = request_body(&job.model, job.max_tokens, None, &user, latest(sh).as_ref(), None);
-    stream(url, &job.api_key, &body, &job.cancel, &mut |c, _r| { let _ = tx.send(Event::Tokens { text: to_ascii(c), last: false }); })?;
+    stream(url, &job.api_key, &body, &job.cancel, &mut |c, _r| { tx.send(Event::Tokens { text: to_ascii(c), last: false }); })?;
     if !job.cancel.load(Ordering::Relaxed) {
-        let _ = tx.send(Event::Tokens { text: Vec::new(), last: true });
+        tx.send(Event::Tokens { text: Vec::new(), last: true });
     }
     Ok(())
 }
@@ -866,7 +898,7 @@ struct HttpEnv<'a> {
     url: &'a str,
     job: &'a Job,
     sh: &'a Shared,
-    tx: &'a Sender<Event>,
+    tx: &'a Out,
     results: &'a Receiver<(u8, u8, Vec<u8>)>,
 }
 
@@ -875,11 +907,11 @@ impl Env for HttpEnv<'_> {
 
     fn panel(&mut self, kind: crate::agent_panel::Kind, text: String) { note(self.sh, kind, text) }
 
-    fn emit(&mut self, ev: Event) { let _ = self.tx.send(ev); }
+    fn emit(&mut self, ev: Event) { self.tx.send(ev) }
 
     fn propose(&mut self, a: crate::slot::pythia::Action) -> Result<Verdict, String> {
         if self.cancelled() { return Err("cancelled".into()); }
-        let _ = self.tx.send(Event::Propose(a));
+        self.tx.send(Event::Propose(a));
         // Wait in slices, so a cancel or KILL is seen within one.
         let t = std::time::Instant::now();
         while t.elapsed() < Duration::from_secs(60) {
@@ -917,7 +949,7 @@ impl Env for HttpEnv<'_> {
 /// verdict, let the screen settle, repeat (`machine::Machine`). The model
 /// only ever *proposes*: the card's deny set and the driver's allowlist
 /// decide.
-fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiver<(u8, u8, Vec<u8>)>) -> Result<(), String> {
+fn agent(url: &str, job: &Job, sh: &Shared, tx: &Out, results: &Receiver<(u8, u8, Vec<u8>)>) -> Result<(), String> {
     let cfg = Config {
         goal: job.prompt.clone(), context: job.context.clone(), max_steps: job.max_steps, max_tokens: job.max_tokens,
         line_mode: job.line_mode, dma: job.dma, revise: job.revise, notes: job.notes.clone(),
@@ -1251,7 +1283,7 @@ mod tests {
     fn the_system_prompt_is_one_core_plus_what_this_run_offers() {
         let job = |listing, line_mode, dma, notes: &str| Job {
             model: "m".into(), max_tokens: 1, max_steps: 1, listing, line_mode, dma, notes: notes.into(), api_key: String::new(), reasoning: String::new(),
-            prompt: String::new(), context: String::new(), agent: true, revise: false, cancel: Arc::default(),
+            prompt: String::new(), context: String::new(), agent: true, revise: false, cancel: Arc::default(), generation: 1,
         };
         let plain = system_prompt(&job(false, true, false, ""));
         assert!(!plain.contains("do \"revise\""), "revision is opt-in");
@@ -1461,10 +1493,11 @@ mod tests {
     fn kill_while_awaiting_a_verdict_is_seen_within_one_poll() {
         let job = Job {
             model: "m".into(), max_tokens: 1, max_steps: 1, listing: false, line_mode: false, dma: false, notes: String::new(), api_key: String::new(),
-            reasoning: String::new(), prompt: String::new(), context: String::new(), agent: true, revise: false, cancel: Arc::default(),
+            reasoning: String::new(), prompt: String::new(), context: String::new(), agent: true, revise: false, cancel: Arc::default(), generation: 1,
         };
         let sh = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default() };
         let (tx, events) = channel();
+        let tx = Out { tx, generation: 1 };
         let (_verdicts, results) = channel();
         let mut env = HttpEnv { url: "http://127.0.0.1:9/v1", job: &job, sh: &sh, tx: &tx, results: &results };
         let cancel = job.cancel.clone();

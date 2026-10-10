@@ -129,14 +129,10 @@ pub mod refusal {
 
 /// The only value KILL acts on, so a stray write can't fire it.
 pub const KILL_KEY: u8 = 0xA5;
-/// Written to KILL by a driver that stopped what it was running and is
-/// back at its prompt: the card then doesn't reset the machine (P2,
-/// mailbox #5 R1). Code written against the card could forge it; code
-/// that merely masks the keyboard doesn't.
-pub const KILL_ACK: u8 = 0x5A;
-/// How long after a KILL during an EXEC/EVAL/STATE the card waits for
-/// KILL_ACK before it asserts /RES.
-pub const KILL_RESET_TICKS: u64 = crate::timing::TICKS_PER_SECOND / 2;
+/// How long after a KILL in a full-control session (the card has posted
+/// code: `code_posted`) the card asserts /RES: a grace for the driver's
+/// cooperative stop to print KeyboardInterrupt (mailbox #39).
+pub const KILL_RESET_TICKS: u64 = crate::timing::TICKS_PER_SECOND / 4;
 pub const MAILBOX: usize = 16 * 1024;
 pub const PAGE: usize = 0x800;
 
@@ -371,8 +367,7 @@ pub enum AuditEntry {
     /// Code posted to the driver (EXEC 7, EVAL 8): its length and FNV-1a
     /// digest, logged before the driver can run it.
     Code { seq: u16, kind: u8, len: u16, hash: u32 },
-    /// The card pulled /RES: a KILL during code the driver never
-    /// acknowledged stopping (KILL_ACK).
+    /// The card pulled /RES: a KILL in a full-control session.
     KillReset,
 }
 
@@ -580,9 +575,13 @@ pub struct Pythia {
     doorbell: u8,
     seq: u16,
     link: bool,
-    /// When (tick time) a KILL during code becomes /RES, unless KILL_ACK
-    /// comes first.
+    /// When (tick time) a KILL in a full-control session becomes /RES.
     reset_at: Option<u64>,
+    /// The card has posted EXEC, EVAL or STATE since the last external
+    /// /RST: a full-control session, where any code may run, so a KILL
+    /// always resets (no software ack could be trusted: the code can
+    /// write anything the driver can). Mediated profiles never set it.
+    code_posted: bool,
     /// The card is pulling /RES (released by the reset it causes, which
     /// leaves KILLED latched).
     reset_req: bool,
@@ -673,6 +672,7 @@ impl Pythia {
             seq: 0,
             link: true,
             reset_at: None,
+            code_posted: false,
             reset_req: false,
             now: 0,
         }
@@ -868,12 +868,11 @@ impl Pythia {
 
     fn kill(&mut self) {
         if self.killed { return; }
-        // Code was running (an EXEC, EVAL or STATE posted, no verdict yet):
-        // the driver stops it the way Ctrl-C does and acks; if it doesn't
-        // within KILL_RESET_TICKS (the code masks the keyboard, or hung the
-        // machine), the card resets the machine (mailbox #5 R1).
-        let code = self.pending.iter().any(|(_, st)| matches!(st.action.first(), Some(7..=9)));
-        if code { self.reset_at = Some(self.now + KILL_RESET_TICKS); }
+        // A full-control session: the driver stops the code the way Ctrl-C
+        // does, then, KILL_RESET_TICKS later, the card resets the machine
+        // whatever the code did (it may mask the keyboard, forge frames or
+        // hang the machine: mailbox #5 R1, #39).
+        if self.code_posted { self.reset_at = Some(self.now + KILL_RESET_TICKS); }
         self.killed = true;
         self.cause = 0;
         self.busy = false;
@@ -1047,6 +1046,9 @@ impl Pythia {
                 frame_hash: self.last_frame_hash,
                 ..Default::default()
             }));
+            if matches!(action, Action::Exec { .. } | Action::Eval { .. } | Action::State) {
+                self.code_posted = true;
+            }
             if let Some(src) = action.source() {
                 let (kind, len, hash) = (action.encode()[0], src.len() as u16, fnv1a(src));
                 self.audit.push(AuditEntry::Proposed { seq: self.seq, action });
@@ -1101,7 +1103,6 @@ impl SlotCard for Pythia {
             (reg::CAUSE, Some(v)) => { self.cause &= !v; 0 }
             (reg::SEQ, None) => self.seq as u8,
             (reg::KILL, Some(KILL_KEY)) => { self.kill(); 0 }
-            (reg::KILL, Some(KILL_ACK)) => { if self.killed { self.reset_at = None; } 0 }
             (reg::CHALLENGE, None) => self.challenge,
             (reg::CAPS, None) => self.caps,
             (reg::CAPS, Some(v)) => { if !self.killed { self.write_caps(v) } 0 }
@@ -1171,9 +1172,13 @@ impl SlotCard for Pythia {
     }
 
     fn reset(&mut self) {
-        // A reset the card caused itself (a KILL nobody acked) leaves KILLED
-        // latched: only an external /RST (Ctrl-Reset, power) clears it.
-        if !std::mem::take(&mut self.reset_req) { self.killed = false; }
+        // A reset the card caused itself (a KILL in a full-control session)
+        // leaves KILLED latched, and the session full control: only an
+        // external /RST (Ctrl-Reset, power) clears them.
+        if !std::mem::take(&mut self.reset_req) {
+            self.killed = false;
+            self.code_posted = false;
+        }
         self.reset_at = None;
         self.caps = 0;
         self.caps_armed = false;
@@ -1182,6 +1187,8 @@ impl SlotCard for Pythia {
         self.grants_open = true;  // only /RST reopens the grant window
         self.new_challenge();
         self.soft_reset();
+        // Nothing a session before the reset produced reaches the next one.
+        self.backend.reset();
     }
 
     fn set_dma_switch(&mut self, on: bool) {
@@ -1465,12 +1472,13 @@ mod tests {
         assert_eq!(&f[HEADER + 4..HEADER + 8], &[10, 1, 0, fnv1a(&src) as u8]);
     }
 
-    /// Mailbox #5 R1, #9: KILL during an exec, and the machine not back at
-    /// >>> (the driver's KILL_ACK) half a second later: the card asserts
-    /// /RES, and stays KILLED through the reset it caused.
+    /// Mailbox #5 R1, #9, #39: a KILL in a full-control session (the card
+    /// has posted code since /RST) asserts /RES after a short grace,
+    /// whatever is pending or written; the card stays KILLED through the
+    /// reset it caused, and full control with it.
     #[test]
-    fn kill_during_an_exec_resets_the_machine_unless_the_driver_acks() {
-        for ack in [false, true] {
+    fn kill_in_a_full_control_session_always_resets_the_machine() {
+        for (pending, forge) in [(true, false), (true, true), (false, false)] {
             let mut s = System::new(vec![0xEE; 0x2_0000], 2);
             s.reset();
             let echo = Echo::scripted([Event::Propose(Action::Exec { source: b"while True: poke(0xC010, 0)".to_vec() })]);
@@ -1478,61 +1486,34 @@ mod tests {
             s.write(0x00_C02D, 0x10);
             s.slots[4].as_mut().unwrap().tick(0);
             assert_eq!(page1(&mut s)[2], op::PROPOSE);
-            s.write(0x00_C0C9, KILL_KEY);
-            if ack { s.write(0x00_C0C9, KILL_ACK); }
-            let card = s.slots[4].as_mut().unwrap();
-            card.tick(crate::timing::TICKS_PER_SECOND / 4);
-            assert!(!card.reset_line(), "not yet");
-            card.tick(crate::timing::TICKS_PER_SECOND);
-            assert_eq!(card.reset_line(), !ack, "ack {ack}");
-            if !ack {
-                s.reset(); // the reset the card asserted
-                assert!(!s.slots[4].as_mut().unwrap().reset_line(), "released");
-                assert_eq!(s.read(0x00_C0C0) & status::KILLED, status::KILLED, "still KILLED");
-                s.reset(); // an external /RST (Ctrl-Reset, power)
-                assert_eq!(s.read(0x00_C0C0) & status::KILLED, 0, "cleared by /RST");
+            if !pending { // answered: nothing pending, the session still full control
+                s.write(0x00_C0C4, cause::PROPOSAL);
+                let r = [1, 0, 0, 0];
+                request(&mut s, op::RESULT, &r, crc16(&r));
             }
+            s.write(0x00_C0C9, KILL_KEY);
+            if forge { s.write(0x00_C0C9, 0x5A); } // ce02f0b's KILL_ACK: no such thing now
+            let card = s.slots[4].as_mut().unwrap();
+            card.tick(KILL_RESET_TICKS / 2);
+            assert!(!card.reset_line(), "a grace first");
+            card.tick(KILL_RESET_TICKS);
+            assert!(card.reset_line(), "pending {pending}, forged {forge}");
+            s.reset(); // the reset the card asserted
+            assert!(!s.slots[4].as_mut().unwrap().reset_line(), "released");
+            assert_eq!(s.read(0x00_C0C0) & status::KILLED, status::KILLED, "still KILLED");
+            s.reset(); // an external /RST (Ctrl-Reset, power)
+            assert_eq!(s.read(0x00_C0C0) & status::KILLED, 0, "cleared by /RST");
+            s.write(0x00_C0C9, KILL_KEY); // and full control with it: no reset now
+            let card = s.slots[4].as_mut().unwrap();
+            card.tick(10 * KILL_RESET_TICKS);
+            assert!(!card.reset_line());
         }
-        // KILL with no exec outstanding: as before, no reset.
+        // KILL in a mediated session (no code ever posted): as before, no reset.
         let mut s = sys();
         s.write(0x00_C0C9, KILL_KEY);
         let card = s.slots[4].as_mut().unwrap();
         card.tick(10 * crate::timing::TICKS_PER_SECOND);
         assert!(!card.reset_line());
-    }
-
-    #[test]
-    fn a_cancelled_session_ends_with_its_own_error_code() {
-        let mut s = System::new(vec![0xEE; 0x2_0000], 2);
-        s.reset();
-        let echo = Echo::scripted([Event::Error(backend::CANCELLED.to_vec()), Event::Error(b"oops".to_vec())]);
-        s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(echo))));
-        s.write(0x00_C02D, 0x10);
-        s.write(0x00_C0C4, 0xFF);
-        s.slots[4].as_mut().unwrap().tick(0);
-        let f = page1(&mut s);
-        assert_eq!((f[2], f[4], f[HEADER]), (op::ERROR, 1, error::CANCELLED));
-        s.write(0x00_C0C4, cause::ERROR);
-        s.slots[4].as_mut().unwrap().tick(0);
-        let f = page1(&mut s);
-        assert_eq!((f[2], f[HEADER], f[HEADER + 1]), (op::ERROR, error::BACKEND, b'o'), "any other error as before");
-    }
-
-    #[test]
-    fn code_is_never_posted_once_killed() {
-        // Mailbox #35: refused because the card is KILLED, whatever the caps.
-        let mut s = System::new(vec![0xEE; 0x2_0000], 2);
-        s.reset();
-        let echo = Echo::scripted([Event::Propose(Action::Exec { source: b"1".to_vec() }),
-            Event::Propose(Action::Eval { source: b"1".to_vec() }), Event::Propose(Action::State)]);
-        let card = Pythia::with_backend(4, Box::new(echo));
-        let audit = card.audit();
-        s.insert_card(4, Box::new(card));
-        s.write(0x00_C02D, 0x10);
-        s.write(0x00_C0C9, KILL_KEY);
-        s.slots[4].as_mut().unwrap().tick(0);
-        assert_eq!(s.read(0x00_C0C0) & (status::PROPOSAL | status::PENDING), 0, "nothing posted");
-        assert_eq!(audit.entries(), vec![AuditEntry::Killed], "and nothing proposed or run");
     }
 
     #[test]

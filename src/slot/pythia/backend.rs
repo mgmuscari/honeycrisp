@@ -52,6 +52,9 @@ pub trait Backend: Send {
     fn frame(&mut self, _px: &[u32], _w: usize, _h: usize) {}
     /// The display mode of the next frame (`slot::vmode` bits).
     fn video_mode(&mut self, _mode: u8) {}
+    /// The card was reset: nothing from before it may reach the card after.
+    /// (A scripted backend keeps its script.)
+    fn reset(&mut self) {}
 }
 
 /// Deterministic backend for tests: GENERATE streams the prompt back, one
