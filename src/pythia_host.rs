@@ -219,6 +219,12 @@ pub fn kill(m: &mut Machine, slot: u8) {
 
 /// Nothing the agent queued is delivered: after a KILL or a cancel.
 fn drop_agent_input(m: &mut Machine) {
+    // Palimpsest's own input queue (KEYIN and vm_poll read it).
+    if m.agent_palimpsest {
+        use crate::rom::{KEYQ_HEAD, KEYQ_TAIL};
+        let tail = m.sys.read(KEYQ_TAIL as u32);
+        m.sys.write(KEYQ_HEAD as u32, tail);
+    }
     // The hook's queue is ours only while the hook is installed.
     if m.sys.mem.fast[0x38] == HOOK as u8 && m.sys.mem.fast[0x39] == (HOOK >> 8) as u8 {
         m.sys.mem.fast[HEAD as usize] = m.sys.mem.fast[TAIL as usize];
@@ -344,8 +350,7 @@ pub fn arm_dma(m: &mut Machine, slot: u8) {
 /// caps the card already holds are Ok, more are an Err that needs a reset.
 pub fn grant(m: &mut Machine, slot: u8, caps: u8) -> Result<u8, String> {
     let dev = 0xC080 + 0x10 * slot as u32;
-    let open = m.sys.slots[slot as usize].as_ref().and_then(|c| c.as_any())
-        .and_then(|c| c.downcast_ref::<crate::slot::pythia::Pythia>()).is_some_and(|p| p.trust_window_open());
+    let open = card(m, slot).is_some_and(|p| p.trust_window_open());
     if !open {
         let have = with_card(m, slot, |m| m.sys.read(dev + 8));
         return if have & caps == caps { Ok(have) } else { Err("needs a reset: capabilities widen only after /RST".into()) };
@@ -356,6 +361,21 @@ pub fn grant(m: &mut Machine, slot: u8, caps: u8) -> Result<u8, String> {
         m.sys.write(dev + 8, caps);
         m.sys.read(dev + 8)
     }))
+}
+
+/// `slot`'s card, if it is a Pythia: host access, never through the bus.
+fn card(m: &Machine, slot: u8) -> Option<&crate::slot::pythia::Pythia> {
+    m.sys.slots[slot as usize].as_ref()?.as_any()?.downcast_ref()
+}
+
+/// What the panel says when a session starts in a machine a full-control
+/// session ran in since the last reset (mailbox #59).
+pub const CARRIED_FULL_CONTROL: &str = "continuing in a machine the agent had full control of (F12 for a clean one)";
+
+/// `CARRIED_FULL_CONTROL` when it applies: the card has posted code since
+/// the last external /RST. It informs; it doesn't force a reset.
+pub fn carried_notice(m: &Machine, slot: u8) -> Option<&'static str> {
+    card(m, slot).is_some_and(|p| p.code_posted()).then_some(CARRIED_FULL_CONTROL)
 }
 
 pub fn grant_input(m: &mut Machine, slot: u8) -> Result<u8, String> {
@@ -1446,5 +1466,32 @@ mod tests {
         }
         assert_eq!(results(&got), [(0, 0)]);
         assert_eq!(m.guest_pointer(), Some((639, 199)));
+    }
+
+    #[test]
+    fn kill_drops_the_keys_queued_for_palimpsest() {
+        // Mailbox #36: keys the agent queued in Palimpsest's own input queue
+        // (KEYQ, read by KEYIN and vm_poll) must not land after KILL.
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.m.sys.insert_card(4, Box::new(crate::slot::pythia::Pythia::new(4)));
+        r.m.agent_palimpsest = true;
+        for &k in b"print(6*7)\r" { r.press(k); }
+        kill(&mut r.m, 4);
+        r.frames(60);
+        let screen = crate::threadsnake::screen(&r.m).join("\n");
+        assert!(!screen.contains("42") && !screen.contains("print(6"), "a queued key landed:\n{screen}");
+    }
+
+    #[test]
+    fn a_machine_that_carries_a_full_control_session_says_so() {
+        // Mailbox #59: code planted in one session can stand in for the
+        // driver in the next one started without a reset: tell the user.
+        use crate::slot::pythia::{backend::Event, Action};
+        let (mut m, _) = mouse_machine(vec![Event::Propose(Action::Exec { source: b"x = 1".to_vec() })]);
+        assert_eq!(carried_notice(&m, 4), None, "nothing posted yet");
+        for _ in 0..5 { m.run_frame(); pump(&mut m, 4); }
+        assert_eq!(carried_notice(&m, 4), Some(CARRIED_FULL_CONTROL), "a session posted code");
+        reset(&mut m, None); // F12
+        assert_eq!(carried_notice(&m, 4), None, "a reset clears it");
     }
 }

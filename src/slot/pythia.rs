@@ -771,6 +771,13 @@ impl Pythia {
     /// arm/grant, the DMA physical arm edge, DECLARE, KEEP — goes through
     /// this one predicate, so "what can widen trust, and when" is a single
     /// rule. Ops that narrow trust (revoke, CLEAR, KILL) are not gated.
+    /// Whether the card has posted EXEC, EVAL or STATE since the last
+    /// external /RST: the machine may carry code a full-control session
+    /// planted (mailbox #59). For the host only, as `trust_window_open`.
+    pub fn code_posted(&self) -> bool {
+        self.code_posted
+    }
+
     /// Public for the host only (reached through `SlotCard::as_any`), so a
     /// grant never writes into a closed window; no register shows it.
     pub fn trust_window_open(&self) -> bool {

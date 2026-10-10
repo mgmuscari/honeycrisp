@@ -76,12 +76,15 @@ pub struct Machine {
     /// Steering the first toward its target: the closest it has come
     /// (guest pixels, x + y), and reports since it came closer.
     pub agent_mouse_steer: (u32, u32),
+    /// Host-driver state: the agent's target is Palimpsest (its own input
+    /// queue, KEYQ, is the agent's to drop on KILL).
+    pub agent_palimpsest: bool,
 }
 
 impl Machine {
     /// `ram_banks` counts all fast RAM banks (2 = the stock 128 KB board).
     pub fn new(rom: Vec<u8>, ram_banks: usize) -> Self {
-        let mut m = Machine { cpu: Cpu::new(), sys: System::new(rom, ram_banks), mouse_button: false, key_hold: 0, agent_keys: None, agent_key_inflight: None, agent_key_wait: 0, agent_mouse: Default::default(), agent_mouse_wait: 0, agent_mouse_steer: (u32::MAX, 0) };
+        let mut m = Machine { cpu: Cpu::new(), sys: System::new(rom, ram_banks), mouse_button: false, key_hold: 0, agent_keys: None, agent_key_inflight: None, agent_key_wait: 0, agent_mouse: Default::default(), agent_mouse_wait: 0, agent_mouse_steer: (u32::MAX, 0), agent_palimpsest: false };
         m.reset();
         m
     }

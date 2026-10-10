@@ -260,6 +260,12 @@ use the mouse". P5 finishes it end to end:
   - The Applesoft and Keyboard profiles keep the mediated policy unchanged.
   - Full control applies only with the Palimpsest profile and Palimpsest's
     driver.
+  - Code planted by pokes in one session (the prelude table, an interrupt
+    handler) can stand in for the driver in the next session started
+    without a reset. KILL or a reset clears it, and the audit log still
+    records every EXEC. The panel says so when a session starts in such a
+    machine ("continuing in a machine the agent had full control of",
+    mailbox #59).
   - It also gives up the ai-card review's KILL history quarantine
     (finding #6): planted code can survive /RST and ring KEEP, because in
     Palimpsest mode the code-equivalent capability is always granted

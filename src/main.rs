@@ -568,6 +568,9 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
                                 continue;
                             }
                             panel.push(honeycrisp::agent_panel::Kind::Info, &format!("you: {msg}"), win_h);
+                            if let Some(n) = host::carried_notice(m, 4) {
+                                panel.push(honeycrisp::agent_panel::Kind::Problem, n, win_h);
+                            }
                             eprintln!("[pythia] follow-up: {msg}");
                             last_goal = msg;
                             agent_slot = Some(4u8);
@@ -651,7 +654,11 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
                 if let Some((_, dy)) = window.get_scroll_wheel() {
                     panel.scroll(-(dy / 6.0).round() as isize, win_h);
                 }
-                if button && panel.on_bar(bx - FB_W, panel_w) {
+                if button && !panel_click_was && panel.on_kill(bx - FB_W, by) {
+                    // The panel's KILL button (F5 needs fn on a Mac laptop);
+                    // the pump reports the end on its next look.
+                    if let Some(slot) = agent_slot { honeycrisp::pythia_host::kill(m, slot); }
+                } else if button && panel.on_bar(bx - FB_W, panel_w) {
                     panel.drag_to(by.min(win_h - 1), win_h);
                 } else if button && !panel_click_was && args.agent.is_some() && agent_slot.is_none() && !honeycrisp::pythia_host::killed(m, 4) {
                     // A click in the log after the agent has ended: write to it.
@@ -730,6 +737,7 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
             if let Some(log) = &agent_log {
                 for (kind, text) in log.lock().unwrap().drain(..) { panel.push(kind, &text, win_h); }
             }
+            panel.set_killable(agent_slot.is_some());
             panel.draw(&mut screen, win_w, FB_W, panel_w, win_h, &font);
         }
         window.update_with_buffer(&screen, win_w, win_h).map_err(|e| e.to_string())?;
