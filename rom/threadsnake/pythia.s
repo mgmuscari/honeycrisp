@@ -279,7 +279,8 @@ PY_WAIT    = 8              ; () the card's next frame: (seq, op, flags, payload
 PY_SEND    = 9              ; (op, payload) a request
 PY_GLOBALS = 10             ; () [(name, value)] of the session's globals
 PY_LASTOUT = 11             ; () what the last EXEC printed
-PY_OPS     = 12
+PY_REPR    = 12             ; (value) its repr, cut at 60 characters (STATE's)
+PY_OPS     = 13
 
 bi_py:  lda bi_argc
         beq @bad
@@ -301,6 +302,7 @@ py_ops: .word py_ns & $FFFF, py_load & $FFFF, py_set & $FFFF
         .word py_attach & $FFFF, py_detach & $FFFF, py_ex & $FFFF
         .word py_ev & $FFFF, py_result & $FFFF, py_wait & $FFFF
         .word py_send & $FFFF, py_globals & $FFFF, py_lastout & $FFFF
+        .word py_repr & $FFFF
         .assert * - py_ops = PY_OPS * 2, "a <py> op without its routine"
 
 py_ns:  lda f:pl_tab+PL_PYNS*4+2
@@ -410,6 +412,8 @@ pe_go:  pha
         lda #$0000
         ldy #4
         sta [p2],y
+        lda #$0000              ; (30 s from here: vm_poll)
+        sta f:py_ticks
         lda #$0001              ; from here to PYDONE
         sta f:py_inexec  ; T3-HOOK
         lda ts_flags
@@ -564,6 +568,14 @@ pc_len: jsr pc_ptr
         ldy #4
         lda [p2],y
 @x:     rts
+
+; (value): its repr, native and cut at 60 characters (calls.s
+; ts_brepr), so STATE runs no code and can't recurse past its budget.
+py_repr:
+        lda #1
+        jsr fc_arg
+        jsl ts_brepr_l
+        rts
 
 py_lastout:
         jsr pc_len
@@ -1020,15 +1032,10 @@ py_driver:
         .byte "        if peek(0xC01B) & 128:",10
         .byte "            m += ', mixed'",10
         .byte "        return m",10
+        .byte "    def f16(s):",10
+        .byte "        return chr(len(s) & 255) + chr(len(s) >> 8) + s",10
         .byte "    def state():",10
-        .byte "        nl = chr(10)",10
-        .byte "        out = 'globals:' + nl",10
-        .byte "        for n, v in <py>(10):",10
-        .byte "            r = repr(v)",10
-        .byte "            if len(r) > 60:",10
-        .byte "                r = r[:57] + '...'",10
-        .byte "            out += n + ': ' + repr(type(v))[8:-2] + ' = ' + r + nl",10
-        .byte "        out += 'output:' + nl + <py>(11) + nl + 'mode: ' + mode() + nl + 'screen:' + nl",10
+        .byte "        rest = f16(<py>(11)[:500]) + f16(mode())",10
         .byte "        for row in range(24):",10
         .byte "            a = 0xE00400 + 128 * (row % 8) + 40 * (row // 8)",10
         .byte "            line = ''",10
@@ -1037,10 +1044,22 @@ py_driver:
         .byte "                if b < 32:",10
         .byte "                    b += 64",10
         .byte "                line += chr(b)",10
-        .byte "            out += line.rstrip() + nl",10
-        .byte "        return out",10
+        .byte "            rest += f16(line.rstrip())",10
+        .byte "        room = 2031 - len(rest)",10
+        .byte "        g = ''",10
+        .byte "        n = 0",10
+        .byte "        total = 0",10
+        .byte "        for name, v in <py>(10):",10
+        .byte "            total += 1",10
+        .byte "            e = f16(name) + f16(repr(type(v))[8:-2]) + f16(<py>(12, v))",10
+        .byte "            if len(e) <= room:",10
+        .byte "                g += e",10
+        .byte "                room -= len(e)",10
+        .byte "                n += 1",10
+        .byte "        return chr(total & 255) + chr(total >> 8) + chr(n & 255) + chr(n >> 8) + g + rest",10
         .byte "    def serve():",10
         .byte "        <py>(3)",10
+        .byte "        poke(0xC0CA, 0)",10
         .byte "        while True:",10
         .byte "            handle(<py>(8))",10
         .byte "    def ask(prompt):",10

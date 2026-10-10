@@ -189,7 +189,13 @@ py_crc     = py_mseq + 2            ; pythia.s: a request's CRC so far,
 py_len     = py_crc + 2             ; and its payload so far
 py_attreq  = py_len + 2             ; bridge.s br_attkey: the card asked for
                                     ; its driver while ts_repl waited (byte)
-TS_STATE_END = py_attreq + 2
+py_ticks   = py_attreq + 2          ; vm_poll: an EXEC/EVAL's frames so far
+py_vbl     = py_ticks + 2           ; and $C019 bit 7 as last seen (#61)
+py_brep    = py_vbl + 2             ; calls.s ts_brepr: a full capture is its stop
+py_brs     = py_brep + 2            ; and its S, gc_tmpn and rp_head to go
+py_brg     = py_brs + 2             ; back to
+py_brh     = py_brg + 2
+TS_STATE_END = py_brh + 2
         .assert mt_grid + MR_ROWS*MT_NAMES <= cp_kwtop, "the method grid runs into cp_kwn"
         .assert TS_STATE_END <= nm_text, "Tier 1's state runs into the name text"
         .assert nm_next + NM_MAX*2 <= lx_tok0, "the name chains run into Tier 1's state"
@@ -600,6 +606,7 @@ MF_INDEX   = $0FFF          ; (the code object's constant index)
 ; ---- hardware ----
 PY_DEV     = $00C0C0        ; Pythia's registers, slot 4 (pythia.s)
 PY_STATUS  = PY_DEV         ; (b0: KILLED)
+PY_LIMIT   = 1800           ; an EXEC/EVAL's frames: 30 s (mailbox #61)
 PY_MBOX    = $00C800        ; the mailbox window (slot 4 owns it after $C400)
 PY_IOSEL   = $00C400
 scc_bcmd   = $00C038        ; SCC channel B command (RR0 on read)

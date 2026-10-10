@@ -218,6 +218,13 @@ sq_cells_l:
         jsr sq_cells
         plb
         rtl
+ts_brepr_l:
+        phb
+        phk
+        plb
+        jsr ts_brepr
+        plb
+        rtl
 str_new_l:
         phb
         phk

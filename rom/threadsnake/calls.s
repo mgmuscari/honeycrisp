@@ -1921,6 +1921,73 @@ op_make_cells:
         pla
 @x:     jmp vm_next3
 
+; ---- a bounded repr: STATE's (pythia.s <py>(PY_REPR), mailbox #63) ---------
+
+BREPR_MAX = 60
+
+; r0 = repr(t0), stopped at BREPR_MAX characters (then its first
+; BREPR_MAX-3 and "..."). The capture starts BREPR_MAX short of its end,
+; so ts_putc's full capture is the stop: it comes to br_cut, which drops
+; what the printers left on the native stack, held, and in rp_head. So a
+; deep list costs BREPR_MAX levels at most, never a RecursionError.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+ts_brepr:
+        tsc
+        sta f:py_brs
+        lda f:gc_tmpn
+        sta f:py_brg
+        lda f:rp_head
+        sta f:py_brh
+        lda #CAP_END-BREPR_MAX
+        sta cap_n
+        lda ts_flags
+        ora #TSF_CAPTURE
+        sta ts_flags
+        lda #$0001
+        sta f:py_brep
+        jsr ts_print_repr
+        lda #$0000              ; (whole)
+        bra br_end
+br_cut: lda f:py_brs            ; (ts_putc: the stop)
+        tcs
+        lda f:py_brg
+        sta f:gc_tmpn
+        lda f:py_brh
+        sta f:rp_head
+        lda #$0001              ; (cut)
+br_end: pha
+        lda #$0000
+        sta f:py_brep
+        lda ts_flags
+        and #$FFFF-TSF_CAPTURE
+        sta ts_flags
+        lda cap_n
+        sec
+        sbc #CAP_END-BREPR_MAX
+        pha                     ; the length
+        jsr str_new
+        lda p0
+        clc
+        adc #6
+        sta p2
+        lda p0+2
+        sta p2+2
+        lda #(cap_buf+CAP_END-BREPR_MAX) & $FFFF
+        sta p1
+        lda #^cap_buf
+        sta p1+2
+        pla
+        jsr ts_copy
+        stz cap_n
+        pla
+        beq @x
+        lda #'.'|('.'<<8)       ; "..." over the last three
+        ldy #6+BREPR_MAX-3
+        sta [p0],y
+        iny
+        sta [p0],y
+@x:     jmp str_r0
+
 ; ---- pythia.s's messages (it runs in $FC; ts_raise reads $FE) ---------------
 
 e_execarg1: .byte "TypeError: exec() arg 1 must be a string, bytes or code object",0

@@ -219,7 +219,25 @@ vm_poll:
         M16
         lsr a                   ; (b0: KILLED)
         bcs @break
+        lda f:py_inexec         ; an EXEC's or EVAL's code: 30 s at most
+        beq @rx                 ; (PY_LIMIT frames, counted as VBL starts,
+        M8                      ; mailbox #61). Its gate moves with T3's
+        lda f:$00C019           ; hook.
+        M16
+        and #$0080
+        cmp f:py_vbl
+        beq @rx
+        sta f:py_vbl
+        tax
+        beq @rx
+        lda f:py_ticks
+        inc a
+        sta f:py_ticks
+        cmp #PY_LIMIT
+        bcs @late
 @rx:    rts
+@late:  ldx #e_timeout & $FFFF  ; (its result: ts_err_end's hook)
+        jmp ts_raise
 
 ; vm_k and vm_bc for the code object vm_co.
 ; Entry A16 I16; exit A16 I16. A, Y clobbered.

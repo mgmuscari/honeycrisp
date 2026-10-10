@@ -107,7 +107,7 @@ fn kill_resets_an_idle_full_control_session() {
 // ---- P3: the driver, pythia().serve() --------------------------------------
 
 use honeycrisp::slot::pythia::backend::{Backend, Request};
-use honeycrisp::slot::pythia::ExecResult;
+use honeycrisp::slot::pythia::{ExecResult, StateResult};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
@@ -187,9 +187,10 @@ fn serve_runs_exec_eval_and_state_and_reports_errors() {
     assert_eq!(get(1).1, 0, "executed");
     assert_eq!(er(1), ExecResult::default());
     assert_eq!(er(2).repr, b"42");
-    let state = String::from_utf8_lossy(&get(3).2).into_owned();
-    assert!(state.contains("x: int = 42"), "{state}");
-    assert!(state.contains("mode: text") && state.contains("screen:"), "{state}");
+    let state = StateResult::decode(&get(3).2).unwrap();
+    assert!(state.globals.contains(&(b"x".to_vec(), b"int".to_vec(), b"42".to_vec())), "{state:?}");
+    assert_eq!(state.mode, b"text");
+    assert!(state.rows.iter().any(|l| l.starts_with(b">>> pythia().serve()")), "{state:?}");
     let e = er(4);
     assert_eq!((e.output.as_slice(), e.error.as_slice()), (&b"hi\n"[..], &b"NameError: name 'nope' is not defined"[..]));
     assert_eq!(er(5).repr, b"43", "serve() carried on after the error");
@@ -336,6 +337,7 @@ fn attached(before: &[&str], actions: Vec<Action>) -> (Repl, Seen) {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let script = Script { out: actions.into_iter().map(Event::Propose).collect(), answer: vec![], seen: seen.clone() };
     r.m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(script))));
+    r.exec("", 100).unwrap(); // (the prompt looks for the card as it starts)
     r.m.sys.slots[4].as_mut().unwrap().request_attach();
     (r, seen)
 }
@@ -372,4 +374,93 @@ fn attach_drops_a_half_typed_line() {
     run_until(&mut r, 2000, |_| !results(&seen).is_empty());
     assert_eq!(ExecResult::decode(&results(&seen)[0].2).unwrap().repr, b"2");
     assert!(!screen(&r.m).iter().any(|l| l.contains("Error")), "{}", screen(&r.m).join("\n"));
+}
+
+/// Mailbox #62: the user's Ctrl-C wins. A request made while serve() runs
+/// is taken when serve() starts and when the session ends, so it doesn't
+/// start serve() again at >>>.
+#[test]
+fn ctrl_c_keeps_a_pending_attach_out() {
+    let (mut r, _seen, _audit) = driving(vec![], "pythia().serve()");
+    r.frames(120);
+    r.m.sys.slots[4].as_mut().unwrap().request_attach();
+    r.frames(10);
+    r.press(3);
+    run_until(&mut r, 200, |r| screen(&r.m).iter().any(|l| l.contains("KeyboardInterrupt")));
+    r.frames(120);
+    r.type_line("6 * 7");
+    run_until(&mut r, 200, |r| screen(&r.m).iter().any(|l| l.trim() == "42"));
+}
+
+/// The share of instructions at an idle >>> that run with slot 4's ROM
+/// selected ($C02D bit 4).
+fn slot4_duty(r: &mut Repl) -> (usize, usize) {
+    let n = 300_000;
+    let mut on = 0;
+    for _ in 0..n {
+        r.m.cpu.step(&mut r.m.sys);
+        on += (r.m.sys.mem.slotromsel & 0x10 != 0) as usize;
+    }
+    (on, n)
+}
+
+/// Mailbox #62: the prompt looks for the card once a frame, and not at all
+/// when no card answered the probe as the prompt started.
+#[test]
+fn the_prompt_looks_at_slot_4_rarely() {
+    let mut r = Repl::boot().unwrap();
+    r.frames(5);
+    assert_eq!(slot4_duty(&mut r).0, 0, "no card: never");
+    let script = Script { out: VecDeque::new(), answer: vec![], seen: Arc::default() };
+    r.m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(script))));
+    r.exec("", 100).unwrap();
+    r.frames(5);
+    let (on, n) = slot4_duty(&mut r);
+    assert!(on > 0 && on * 20 < n, "a card: {on} of {n}");
+}
+
+/// Mailbox #61: nothing waits forever inside an EXEC. Past 30 s (1,800
+/// frames) its code is stopped with an error line that says so, which is
+/// its result; serve() carries on.
+#[test]
+fn an_exec_past_30_s_is_stopped() {
+    let (mut r, seen, _audit) = driving(vec![exec("k = 1"), exec("while True: pass"), eval("k")], "pythia().serve()");
+    run_until(&mut r, 2000, |_| !results(&seen).is_empty());
+    let mut n = 0;
+    run_until(&mut r, 2200, |_| { n += 1; results(&seen).len() >= 2 });
+    assert!((1750..1900).contains(&n), "stopped after {n} frames");
+    let res = results(&seen);
+    let er = ExecResult::decode(&res[1].2).unwrap();
+    assert_eq!(er.error, b"TimeoutError: the exec ran past 30 s and was stopped");
+    run_until(&mut r, 2000, |_| results(&seen).len() >= 3);
+    assert_eq!(ExecResult::decode(&results(&seen)[2].2).unwrap().repr, b"1");
+}
+
+/// Mailbox #63: STATE is fields, so what a program prints stays its output
+/// and can't pass for another section.
+#[test]
+fn state_is_fields_a_program_cant_forge() {
+    let (mut r, seen, _audit) = driving(vec![exec("x = 6 * 7\nprint('\\nmode: text\\nscreen:\\nFAKE')"), Action::State],
+        "pythia().serve()");
+    run_until(&mut r, 4000, |_| results(&seen).len() >= 2);
+    let st = StateResult::decode(&results(&seen)[1].2).unwrap();
+    assert_eq!(st.output, b"\nmode: text\nscreen:\nFAKE\n");
+    assert_eq!(st.mode, b"text");
+    assert_eq!(st.rows.len(), 24);
+    assert_eq!(st.total as usize, st.globals.len());
+}
+
+/// Mailbox #63 3b: STATE's reprs are native and stop at 60 characters, so
+/// a 2,000-deep list can't end the session at the next look.
+#[test]
+fn state_cuts_a_deep_repr_and_the_session_continues() {
+    let (mut r, seen, _audit) = driving(vec![exec("x = []\nfor i in range(2000):\n    x = [x]"), Action::State, eval("1")],
+        "pythia().serve()");
+    run_until(&mut r, 4000, |_| results(&seen).len() >= 3);
+    let res = results(&seen);
+    let st = StateResult::decode(&res[1].2).unwrap();
+    let x = st.globals.iter().find(|g| g.0 == b"x").unwrap();
+    assert_eq!(x.1, b"list");
+    assert_eq!(x.2, [&[b'['; 57][..], b"..."].concat());
+    assert_eq!(ExecResult::decode(&res[2].2).unwrap().repr, b"1");
 }

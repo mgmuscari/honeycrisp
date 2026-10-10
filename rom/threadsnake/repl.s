@@ -204,6 +204,8 @@ py_atprompt:
         M8
         lda #3                  ; CANCEL
         sta f:PY_DEV+2
+        lda #0                  ; and an attach asked for meanwhile is
+        sta f:PY_DEV+$A         ; taken: the user's Ctrl-C wins (#62)
         lda f:py_c2d
         sta f:$00C02D
         M16
@@ -443,6 +445,7 @@ ts_abandon:
         lda #$0000
         sta f:gc_tmpn
         sta f:rp_head
+        sta f:py_brep
         sta f:bin_inpl
         sta f:rs_op
         sta f:bi_kwc
@@ -550,6 +553,7 @@ e_capcompile: .byte "SystemError: compiling during a capture",0
 e_held: .byte "SystemError: too many objects held",0
 e_longline: .byte "SyntaxError: line too long (more than 253 characters)",0
 e_interrupt: .byte "KeyboardInterrupt",0
+e_timeout: .byte "TimeoutError: the exec ran past 30 s and was stopped",0
 e_names: .byte "MemoryError: too many names",0
 e_toolong: .byte "MemoryError: the program is too big to compile",0
 e_overflow: .byte "OverflowError: integer out of range (31 bits)",0
@@ -652,5 +656,8 @@ ts_putc:
         M16
         inc cap_n
         bra @x
-@full:  ldx #e_memory & $FFFF
+@full:  lda f:py_brep            ; (a bounded repr's stop: calls.s)
+        beq @mem
+        jmp br_cut
+@mem:   ldx #e_memory & $FFFF
         jmp ts_raise

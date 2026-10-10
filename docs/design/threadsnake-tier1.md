@@ -186,6 +186,11 @@ Process, from T1's review:
   nested `str()` works. The capture shares bank `$04` with the compiler, so
   a `__repr__` that calls `run()` (or, in T6, imports) while a capture is
   open stops with a SystemError rather than compile over it.
+- **STATE's bounded repr (from Pythia P3, mailbox #63):** `calls.s`
+  `ts_brepr` prints natively into the capture's last 60 bytes and leaves
+  by resetting S (`br_cut`), so it can never run a frame: an instance
+  with `__repr__` shows there as `<Class object>`, and anything T4 adds to
+  what printing leaves behind (a capture region) goes in `br_cut` too.
 - **Restarts through CALL_EX (from T2, mailbox #17 U2-c):** CALL_EX
   rewrites its stack cells in place (the list becomes the arguments'
   tuple at `bi_base`+4, `calls.s`), so a T4 restart of a builtin called

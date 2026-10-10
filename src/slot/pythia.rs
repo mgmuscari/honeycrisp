@@ -255,8 +255,9 @@ pub enum Action {
     Exec { source: Vec<u8> },
     /// Evaluate a Threadsnake expression; `ExecResult::repr` has its repr.
     Eval { source: Vec<u8> },
-    /// The session's state as text: its globals and their types, the last
-    /// output, the display mode, the text page (the verdict's data).
+    /// The session's state: its globals with their types and reprs, the
+    /// last output, the display mode, the text page; the verdict's data is
+    /// a `StateResult`.
     State,
 }
 
@@ -327,6 +328,66 @@ impl ExecResult {
             Some(f)
         };
         Some(ExecResult { output: field()?, repr: field()?, error: field()? })
+    }
+}
+
+/// What a STATE left, in its verdict's data (mailbox #63): u16 counts of
+/// the globals and of those given, then for each given one its name, type
+/// and repr (cut to 60 characters, ending `...`), then the last output, the
+/// display mode and the text page's 24 rows, each a u16 length
+/// (little-endian) and its bytes. Fields, not text, so nothing a program
+/// prints can pass for another section. A driver short of room gives
+/// fewer globals.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StateResult {
+    pub total: u16,
+    pub globals: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)>,
+    pub output: Vec<u8>,
+    pub mode: Vec<u8>,
+    pub rows: Vec<Vec<u8>>,
+}
+
+impl StateResult {
+    pub const ROWS: usize = 24;
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend(self.total.to_le_bytes());
+        v.extend((self.globals.len() as u16).to_le_bytes());
+        let fields = self.globals.iter().flat_map(|(n, t, r)| [n, t, r])
+            .chain([&self.output, &self.mode]).chain(&self.rows);
+        for f in fields {
+            v.extend((f.len() as u16).to_le_bytes());
+            v.extend(f.iter());
+        }
+        v
+    }
+
+    /// None unless `d` is exactly one StateResult.
+    pub fn decode(mut d: &[u8]) -> Option<StateResult> {
+        let mut word = || {
+            let n = u16::from_le_bytes([*d.first()?, *d.get(1)?]);
+            d = &d[2..];
+            Some(n)
+        };
+        let total = word()?;
+        let given = word()?;
+        let mut field = || {
+            let n = u16::from_le_bytes([*d.first()?, *d.get(1)?]) as usize;
+            let f = d.get(2..2 + n)?.to_vec();
+            d = &d[2 + n..];
+            Some(f)
+        };
+        let mut s = StateResult { total, ..StateResult::default() };
+        for _ in 0..given {
+            s.globals.push((field()?, field()?, field()?));
+        }
+        s.output = field()?;
+        s.mode = field()?;
+        for _ in 0..Self::ROWS {
+            s.rows.push(field()?);
+        }
+        d.is_empty().then_some(s)
     }
 }
 
@@ -1512,6 +1573,21 @@ mod tests {
         assert_eq!(ExecResult::decode(&[1, 0]), None, "truncated");
         // a driver that ran out of room keeps the fields' order, cut short
         assert_eq!(r.encode()[..2], (r.output.len() as u16).to_le_bytes());
+    }
+
+    #[test]
+    fn a_state_result_round_trips() {
+        let s = StateResult {
+            total: 3,
+            globals: vec![(b"x".to_vec(), b"int".to_vec(), b"42".to_vec()), (b"s".to_vec(), b"str".to_vec(), b"'a'".to_vec())],
+            output: b"hi\n".to_vec(),
+            mode: b"text".to_vec(),
+            rows: (0..StateResult::ROWS).map(|i| format!(">>> {i}").into_bytes()).collect(),
+        };
+        assert_eq!(StateResult::decode(&s.encode()), Some(s.clone()));
+        let e = s.encode();
+        assert_eq!(StateResult::decode(&e[..e.len() - 1]), None, "truncated");
+        assert_eq!(StateResult::decode(&[e.as_slice(), &[0]].concat()), None, "trailing bytes");
     }
 
     #[test]

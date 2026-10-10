@@ -183,9 +183,15 @@ As built (T2, after U3; `rom/threadsnake/pythia.s`, in bank `$FC`):
   from the capture and starts `serve()` again (prelude.s's `<reserve>`
   as a new base frame). KeyboardInterrupt never does (`vm_poll` clears
   the hook first). T3's `try`/`except` replaces the hook.
-- **STATE** is `state()`'s text: each global (name, type, repr cut to
-  60 characters), the last EXEC's output, the display mode, and the text
-  page's 24 lines; the card's payload limit cuts the rest.
+- **STATE** is `state()`'s, as fields (`StateResult`, mailbox #63): the
+  count of globals and of those given, each given one's name, type and
+  repr, then the last EXEC's output (500 bytes at most), the display mode
+  and the text page's 24 rows, each a `len16` and its bytes, so nothing
+  a program prints can pass for another section. The reprs are native
+  (`<py>(PY_REPR)`, calls.s `ts_brepr`): cut at 60 characters, ending
+  `...`, they run no code and stop a deep list at its 60th level. The
+  globals that don't fit in the frame are left out (the count says how
+  many).
 - **Attach (mailbox #54).** The host starts the driver without typing:
   `SlotCard::request_attach` sets the card's `ATTACH` register (`$A`,
   b0; any write takes it). At `>>>` the REPL's GETLN reads keys through
@@ -195,7 +201,18 @@ As built (T2, after U3; `rom/threadsnake/pythia.s`, in bank `$FC`):
   ends the line; `ts_repl` drops the line and starts prelude.s's
   `<reserve>` (the ROM's own driver, loaded if need be; rebinding
   `pythia` doesn't intercept it). A request made while a program runs
-  waits for `>>>`. KILLED hides it; a reset drops it.
+  waits for `>>>`. KILLED hides it; a reset drops it. The user's Ctrl-C
+  wins: `serve()` takes `ATTACH` as it starts, and the session's end at
+  `>>>` takes it again, so a request made during a session doesn't
+  restart it (mailbox #62). The prompt selects slot 4 once as it starts,
+  to see whether a Pythia is there, and only then once a frame (at VBL's
+  start), so a card inserted while `>>>` waits is seen at the next
+  prompt.
+- **30 s per EXEC (mailbox #61).** `serve()` can't answer while an EXEC
+  or EVAL runs, so `vm_poll` counts its frames (VBL starts, while
+  `py_inexec`) and at 1,800 stops it with `TimeoutError: the exec ran
+  past 30 s and was stopped`, which is its result; `serve()` carries on.
+  The gate is `py_inexec`, a T3-HOOK: T3 gives the limit its own.
 
 ### P4. The Palimpsest profile (Rust)
 
@@ -324,3 +341,9 @@ use the mouse". P5 finishes it end to end:
   Applesoft and Keyboard profiles apply.
 - **Out of scope:** Pythia on the web (increment 2); writing to disk;
   toolbox calls from Threadsnake.
+- **When `input()` arrives** (mailbox #65), it must (a) read through
+  plain `BR_GETLN`, never `BR_GETLNP`, so a program waiting for input can
+  never be attached into, and (b) raise `EOFError: EOF when reading a
+  line` inside an EXEC or EVAL (CPython with no stdin), since `serve()`
+  can't answer meanwhile. Driving a running program (games, `input()`)
+  is a later design.

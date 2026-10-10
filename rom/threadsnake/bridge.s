@@ -12,6 +12,7 @@
 br_s    = $0008F8           ; native S while in emulation mode
 br_a    = $0008FA           ; A in and out (16 bits)
 br_x    = $0008FC           ; X out (8 bits)
+br_vbl  = $0008FD           ; br_attkey: $C019 bit 7 as last seen
 br_fn   = $0008FE           ; index into br_tab
 
 BR_COUT  = br_cout & $FFFF
@@ -107,10 +108,26 @@ br_tab: .word cout, rdkey, getln1, br_banks, br_atline
 ; Pythia card in slot 4 may ask for its driver (ATTACH, mailbox #54).
 ; Then the request is taken, whatever was typed ahead goes, py_attreq is
 ; set and a Return ends the line, which ts_repl throws away to serve.
+; Slot 4 is selected for a look once as the prompt starts (is there a
+; Pythia?), and then, only if there is, once a frame (mailbox #62): a
+; card inserted while >>> waits is seen at the next prompt.
 ; Emulation mode, A8 X8, D = 0, DBR = 0.
         .a8
         .i8
 br_atline:
+        lda $C02D
+        pha
+        ora #$10
+        sta $C02D
+        ldx $C0CF               ; ('P': a Pythia)
+        pla
+        sta $C02D
+        cpx #'P'
+        beq @hook
+        jmp getln1              ; none: plain GETLN
+@hook:  lda rdvbl
+        and #$80
+        sta br_vbl
         lda #<br_attkey
         sta kswl
         lda #>br_attkey
@@ -128,13 +145,17 @@ br_attkey:
         bne @key
         lda kbd
         bmi @key
+        lda rdvbl               ; once a frame: as VBL starts
+        and #$80
+        cmp br_vbl
+        beq @w
+        sta br_vbl
+        ora #$00
+        bpl @w
         lda $C02D               ; the card in slot 4, selected for the look
         pha
         ora #$10
         sta $C02D
-        lda $C0CF               ; ('P': a Pythia)
-        cmp #'P'
-        bne @no
         lda $C0CA               ; ATTACH
         lsr a
         bcc @no
