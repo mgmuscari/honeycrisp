@@ -449,6 +449,18 @@ mod tests {
     }
 
     #[test]
+    fn a_decorator_line_starts_a_block() {
+        let mut m = boot();
+        run(&mut m, 120);
+        type_line(&mut m, "@print");
+        assert!(screen(&m).iter().any(|l| l.starts_with("... ")), "{:#?}", screen(&m));
+        type_line(&mut m, "def f(): pass");
+        type_line(&mut m, "");
+        let s: Vec<String> = screen(&m).iter().map(|l| l.trim_end().to_string()).collect();
+        assert!(s.iter().any(|l| l.starts_with("<function f")), "{s:#?}");
+    }
+
+    #[test]
     fn an_error_prints_its_line_and_the_repl_goes_on() {
         let mut m = boot();
         run(&mut m, 120);

@@ -138,6 +138,16 @@ sentinel) comes in Threadsnake Tier 2`. One-argument `iter()` and
 
 Pinned by `tests/threadsnake/iter_sentinel.py`.
 
+## The @ operator comes in Tier 4
+
+`@` is a decorator only. As an operator (matrix multiplication), it waits
+for Tier 4's `__matmul__`, since no built-in type has it. Until then
+`1 @ 2` is a `SyntaxError: invalid syntax` when compiled, where CPython
+raises `TypeError: unsupported operand type(s) for @: 'int' and 'int'`
+when it runs.
+
+Pinned by `tests/threadsnake/matmul.py`.
+
 ## Error messages: the same line, minus CPython's extras
 
 The last line of an error is CPython's, word for word, for every runtime

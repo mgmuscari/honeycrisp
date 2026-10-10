@@ -455,6 +455,7 @@ T_CARETEQ  = 45
 T_PIPEEQ   = 46
 T_TILDE    = 47
 T_SLASH    = 48             ; a lone '/': positional-only parameters before it
+T_AT       = 49             ; '@': a decorator (the operator comes with T4)
 T_BOP0     = T_DSTAR - B_POW
 T_KW       = 64             ; keyword k (name index k) is T_KW + k
 ; keywords: the first names interned (objects.s kw_names)

@@ -107,13 +107,17 @@ ts_repl:
         M16
         iny
         sty rp_len
-        lda rp_block            ; does a block start here?
-        bne @more
+        lda rp_block            ; does a block start here? (a ':' last,
+        bne @more               ; or a decorator first)
         lda rp_q
         and #$00FF
         cmp #':'
+        beq @blk
+        lda f:rp_src
+        and #$00FF
+        cmp #'@'
         bne @run
-        inc rp_block
+@blk:   inc rp_block
 @more:  ldx #s_more & $FFFF
         brl @read
 @run:   lda #rp_src & $FFFF

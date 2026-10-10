@@ -115,7 +115,11 @@ The units, in order. Each is RED -> GREEN -> commit, as in T1:
      captured as a cell
    - slice 1's closure rejection and its deviation entries (including the
      recursive nested helper) go away
-4. **Decorators** on `def`.
+4. **Decorators** on `def`. As built: any expression (PEP 614), values
+   taken top to bottom before the function is made, applied bottom to
+   top, the name bound once (`cp_decorated`); a line starting with `@`
+   opens a block at the REPL. `@` as an operator waits for T4 (a pinned
+   deviation), and so does `@` before `class`.
 5. **Generators.**
    - `yield` and `yield from` (the return value passed through), generator
      expressions, `next()`, `send()`.

@@ -884,4 +884,5 @@ lx_ops: .byte '(', T_LPAR, 0
         .byte '|', T_PIPE, T_PIPEEQ
         .byte '^', T_CARET, T_CARETEQ
         .byte '~', T_TILDE, 0
+        .byte '@', T_AT, 0
         .byte 0

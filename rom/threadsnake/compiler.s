@@ -147,8 +147,11 @@ cp_stmt:
         bne @k2
         jmp cp_while
 @k2:     cmp #T_KW+KW_DEF
-        bne @kfor
+        bne @kat
         jmp cp_def
+@kat:   cmp #T_AT
+        bne @kfor
+        jmp cp_decorated
 @kfor:  cmp #T_KW+KW_FOR
         bne @k3
         jmp cp_for
@@ -1182,6 +1185,48 @@ cp_for:
 ; before the function's own unit starts: MAKE_FUNCTION takes them.
 ; Entry A16 I16, tk = def; exit A16 I16.
 cp_def:
+        jsr cp_def_fn
+        jmp cp_store_name
+
+; @EXPR NEWLINE ... then a def: the decorators' values first, top to
+; bottom, then the function, then each applied to it, the last first,
+; and the name bound once, as CPython does.
+; Entry A16 I16, tk = '@'; exit A16 I16.
+cp_decorated:
+        lda #0
+        pha                     ; 1,s: how many
+@one:   jsr lx_next             ; (past '@')
+        lda #0
+        jsr cp_expr
+        lda #T_NEWLINE
+        jsr cp_expect
+        lda 1,s
+        inc a
+        sta 1,s
+        lda tk
+        cmp #T_AT
+        beq @one
+        cmp #T_KW+KW_DEF        ; (and class, in T4)
+        beq @def
+        jmp cp_syntax
+@def:   jsr cp_def_fn
+        plx                     ; the count
+        pha                     ; 1,s: the name
+@call:  phx
+        lda #OP_CALL
+        ldx #1
+        jsr cp_emit_op8
+        lda #-1
+        jsr cp_stack
+        plx
+        dex
+        bne @call
+        pla
+        jmp cp_store_name
+
+; def NAME(PARAMS): SUITE, its function left on the stack.
+; Entry A16 I16, tk = def; exit A16 I16, A = the name.
+cp_def_fn:
         lda #CP_SK_DEF
         jsr cp_header
         jsr lx_next
@@ -1215,7 +1260,7 @@ cp_def:
         plx
         jsr cp_make_function
         pla
-        jmp cp_store_name
+        rts
 
 ; lambda PARAMS: EXPR, a function of one expression named <lambda>.
 ; Entry A16 I16, tk = lambda; exit A16 I16.
