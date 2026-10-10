@@ -128,7 +128,7 @@ pub fn release_input(m: &mut Machine) {
     m.agent_keys = None;
     m.agent_mouse.clear();
     m.agent_mouse_wait = 0;
-    m.agent_mouse_steer = (0, u32::MAX, 0);
+    m.agent_mouse_steer = (u32::MAX, 0);
     // Only if our hook is installed: disk software owns KSW otherwise.
     if m.sys.mem.fast[0x38] == HOOK as u8 && m.sys.mem.fast[0x39] == (HOOK >> 8) as u8 {
         m.sys.mem.fast[0x38] = m.sys.mem.fast[KSW_SAVED as usize];
@@ -245,10 +245,10 @@ pub fn reset(m: &mut Machine, session: Option<u8>) {
 /// Frames a mouse proposal may wait for the guest to read its reports
 /// before the driver decides nothing is reading the mouse (~2 s).
 pub const MOUSE_HOLD: u32 = 120;
-/// A move that gets no closer over this many reports, or isn't there after
-/// this many frames, ends as DID_NOT_ARRIVE.
+/// A move that gets no closer over this many reports the guest has read
+/// ends as DID_NOT_ARRIVE. (No reads at all is MOUSE_HOLD's; a slow reader
+/// whose moves arrive is never cut off: mailbox #58.)
 pub const MOUSE_STALL_REPORTS: u32 = 64;
-pub const MOUSE_STEER_FRAMES: u32 = 240;
 
 /// Carry out the agent's MOUSE_TO proposals, oldest first: steer the
 /// pointer there with the button as it is, then send the new button state
@@ -262,7 +262,6 @@ pub fn feed_mouse(m: &mut Machine, slot: u8) {
     let Some(&(seq, x, y, button)) = m.agent_mouse.front() else { return };
     if killed(m, slot) { return drop_agent_input(m); }
     let mut verdict = None;
-    m.agent_mouse_steer.0 += 1;
     if m.sys.adb.mouse_idle() {
         // The guest has read every report: the hold counts unread frames.
         m.agent_mouse_wait = 0;
@@ -275,9 +274,9 @@ pub fn feed_mouse(m: &mut Machine, slot: u8) {
             // Getting no closer (a bounded drag, a scaled or recentred
             // mouse): end it rather than steer forever, and press nothing.
             let d = off.map_or(0, |(dx, dy)| (dx + dy) as u32);
-            let (frames, best, stalls) = &mut m.agent_mouse_steer;
+            let (best, stalls) = &mut m.agent_mouse_steer;
             if d < *best { (*best, *stalls) = (d, 0) } else { *stalls += 1 }
-            if *stalls >= MOUSE_STALL_REPORTS || *frames >= MOUSE_STEER_FRAMES {
+            if *stalls >= MOUSE_STALL_REPORTS {
                 verdict = Some((3, DID_NOT_ARRIVE));
             } else {
                 let held = m.sys.adb.mouse_button();
@@ -297,7 +296,7 @@ pub fn feed_mouse(m: &mut Machine, slot: u8) {
     let (v, why) = verdict.unwrap();
     m.agent_mouse.pop_front();
     m.agent_mouse_wait = 0;
-    m.agent_mouse_steer = (0, u32::MAX, 0);
+    m.agent_mouse_steer = (u32::MAX, 0);
     request(m, slot, op::RESULT, &[seq as u8, (seq >> 8) as u8, v, why]);
 }
 
@@ -1431,5 +1430,21 @@ mod tests {
         let r = results(&got);
         assert_eq!(r.first(), Some(&(3, DID_NOT_ARRIVE)), "{r:?}");
         assert!(seen.iter().all(|s| !s.2), "no press while it hadn't arrived: {seen:?}");
+    }
+
+    #[test]
+    fn a_very_slow_reader_still_gets_a_move_that_arrives() {
+        // Mailbox #58: the moves arrive, one read per 30 frames; only reads
+        // that make no progress (or no reads at all) may end a move.
+        let (mut m, got) = mouse_machine(vec![mouse_to(671, 215, false)]);
+        let mut seen = Vec::new();
+        for f in 0..900 {
+            m.run_frame();
+            feed_mouse(&mut m, 4);
+            pump(&mut m, 4);
+            if f % 30 == 0 { firmware(&mut m, &mut seen); }
+        }
+        assert_eq!(results(&got), [(0, 0)]);
+        assert_eq!(m.guest_pointer(), Some((639, 199)));
     }
 }
