@@ -263,6 +263,8 @@ recal:  lda #80
 ; Tables in slot space ($FF:C800-$CFFF, readable from bank $00 only while
 ; no card's expansion ROM is switched in: so nothing COUT, KEYIN or the
 ; bridge reads may live here, only the disk boot's and the clock's).
+; A guest must release $C800 ($CFFF) after each mailbox access, so these
+; read ROM again (the Pythia driver does: pythia.s, mailbox #93).
 ; =====================================================================
         .org $FFC800
 gcr_tab:
