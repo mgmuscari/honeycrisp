@@ -203,6 +203,38 @@ pub fn feed_keyboard(m: &mut Machine, slot: u8) {
     m.agent_key_wait = 2;
 }
 
+/// KILL, the one way the host stops an agent: the card latches KILLED and
+/// cancels its backend (the worker stops at its next transition), and
+/// nothing queued is delivered: the type-ahead, the keyboard feed and the
+/// mouse moves are dropped, and the keyboard and mouse are the user's
+/// again. The card refuses all work until /RST.
+pub fn kill(m: &mut Machine, slot: u8) {
+    use crate::slot::pythia::{reg, KILL_KEY};
+    let dev = 0xC080 + 0x10 * slot as u32;
+    with_card(m, slot, |m| m.sys.write(dev + reg::KILL as u32, KILL_KEY));
+    // The hook's queue is ours only while the hook is installed.
+    if m.sys.mem.fast[0x38] == HOOK as u8 && m.sys.mem.fast[0x39] == (HOOK >> 8) as u8 {
+        m.sys.mem.fast[HEAD as usize] = m.sys.mem.fast[TAIL as usize];
+    }
+    // An agent key still on the latch must not land after the KILL.
+    if m.agent_key_inflight.take().is_some() { m.sys.adb.kbd &= 0x7F; }
+    (m.agent_key_wait, m.key_hold) = (0, 0);
+    release_input(m);
+}
+
+/// Whether `slot`'s card has latched KILLED (STATUS bit 0).
+pub fn killed(m: &mut Machine, slot: u8) -> bool {
+    let dev = 0xC080 + 0x10 * slot as u32;
+    with_card(m, slot, |m| m.sys.read(dev) & crate::slot::pythia::status::KILLED != 0)
+}
+
+/// The Reset key: a live agent session (`session`) is killed first, so a
+/// reset never leaves a worker running against a machine starting over.
+pub fn reset(m: &mut Machine, session: Option<u8>) {
+    if let Some(slot) = session { kill(m, slot); }
+    m.reset();
+}
+
 /// Frames a mouse proposal may wait for the guest to read its reports
 /// before the driver decides nothing is reading the mouse (~2 s).
 pub const MOUSE_HOLD: u32 = 120;
@@ -1020,16 +1052,15 @@ mod tests {
 
     /// A machine that idles in a loop (no firmware reads the mouse), the
     /// card in slot 4 proposing `events`, CAP_INPUT granted; super hi-res
-    /// in 640 mode with the pointer at (0, 0). Returns the RESULTs it got.
-    fn mouse_machine(events: Vec<crate::slot::pythia::backend::Event>) -> (Machine, std::sync::Arc<std::sync::Mutex<Vec<(u8, u8)>>>) {
+    /// in 640 mode with the pointer at (0, 0). Returns what the card asked
+    /// of its backend.
+    fn mouse_machine(events: Vec<crate::slot::pythia::backend::Event>) -> (Machine, Requests) {
         use crate::slot::pythia::backend::{Backend, Event, Request};
         use crate::slot::pythia::Pythia;
         use std::sync::{Arc, Mutex};
-        struct Recorder(std::collections::VecDeque<Event>, Arc<Mutex<Vec<(u8, u8)>>>);
+        struct Recorder(std::collections::VecDeque<Event>, Requests);
         impl Backend for Recorder {
-            fn submit(&mut self, r: Request) {
-                if let Request::Result { verdict, value, .. } = r { self.1.lock().unwrap().push((verdict, value)); }
-            }
+            fn submit(&mut self, r: Request) { self.1.lock().unwrap().push(r); }
             fn poll(&mut self) -> Option<Event> { self.0.pop_front() }
         }
         let mut rom = vec![0xEA; 0x2_0000];
@@ -1043,6 +1074,14 @@ mod tests {
         m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Recorder(events.into(), got.clone())))));
         assert_eq!(grant_input(&mut m, 4), CAP_INPUT);
         (m, got)
+    }
+
+    type Requests = std::sync::Arc<std::sync::Mutex<Vec<crate::slot::pythia::backend::Request>>>;
+
+    /// The verdicts (verdict, value) among the requests.
+    fn results(got: &Requests) -> Vec<(u8, u8)> {
+        use crate::slot::pythia::backend::Request;
+        got.lock().unwrap().iter().filter_map(|r| match r { Request::Result { verdict, value, .. } => Some((*verdict, *value)), _ => None }).collect()
     }
 
     /// One report the guest's mouse firmware read: where the pointer was
@@ -1095,7 +1134,7 @@ mod tests {
         assert_eq!(edges(&seen), [true, false], "{seen:?}");
         let down = seen.iter().position(|r| r.2).unwrap();
         assert_eq!((seen[down].0, seen[down].1), (200, 100), "pressed only once there: {seen:?}");
-        assert_eq!(*got.lock().unwrap(), [(0, 0); 3], "each executed once the guest read it");
+        assert_eq!(results(&got), [(0, 0); 3], "each executed once the guest read it");
     }
 
     #[test]
@@ -1115,7 +1154,7 @@ mod tests {
         }
         assert_eq!(edges(&seen), [true, false, true, false], "one edge per report: {seen:?}");
         assert!(last.unwrap() - first.unwrap() <= 20, "inside a double-click time: frames {first:?}..{last:?}");
-        assert_eq!(got.lock().unwrap().len(), 5);
+        assert_eq!(results(&got).len(), 5);
     }
 
     #[test]
@@ -1133,7 +1172,7 @@ mod tests {
     fn a_mouse_nothing_reads_fails_instead_of_hanging() {
         let (mut m, got) = mouse_machine(vec![mouse_to(232, 116, true)]);
         drive_mouse(&mut m, MOUSE_HOLD as usize + 30, false);
-        assert_eq!(*got.lock().unwrap(), [(3, NOT_READING_INPUT)]);
+        assert_eq!(results(&got), [(3, NOT_READING_INPUT)]);
         assert!(m.agent_mouse.is_empty());
     }
 
@@ -1144,5 +1183,43 @@ mod tests {
         assert_eq!(m.agent_mouse.len(), 1);
         release_input(&mut m);
         assert!(m.agent_mouse.is_empty());
+    }
+
+    #[test]
+    fn kill_stops_the_session_and_hands_back_the_keyboard_and_mouse() {
+        use crate::slot::pythia::Action;
+        use crate::slot::pythia::backend::Event;
+        let ev = vec![Event::Propose(Action::KeyInject(b'A')), mouse_to(232, 116, true), mouse_to(132, 66, true),
+            Event::Propose(Action::KeyInject(b'B')), mouse_to(432, 166, false)];
+        let (mut m, got) = mouse_machine(ev);
+        use_hardware_keyboard(&mut m);
+        for _ in 0..3 { m.run_frame(); pump(&mut m, 4); } // queued, not yet delivered
+        assert!(!m.agent_mouse.is_empty() && m.agent_keys.as_ref().is_some_and(|q| !q.is_empty()));
+        kill(&mut m, 4);
+        assert!(killed(&mut m, 4), "the card latched KILLED");
+        assert!(m.agent_mouse.is_empty() && m.agent_keys.is_none() && m.agent_key_inflight.is_none());
+        assert!(got.lock().unwrap().contains(&crate::slot::pythia::backend::Request::Cancel), "the backend was cancelled");
+        let mut seen = Vec::new();
+        for _ in 0..30 {
+            m.run_frame();
+            feed_keyboard(&mut m, 4);
+            feed_mouse(&mut m, 4);
+            assert_eq!(pump(&mut m, 4), Step::Idle, "nothing proposed after KILL");
+            firmware(&mut m, &mut seen);
+        }
+        assert!(seen.is_empty(), "nothing delivered after KILL: {seen:?}");
+        // The host's pointer steers the guest again.
+        for _ in 0..10 { m.mouse_to(332, 116, false); firmware(&mut m, &mut seen); }
+        assert_eq!(m.guest_pointer(), Some((300, 100)));
+    }
+
+    #[test]
+    fn a_reset_during_a_session_kills_it_first() {
+        let (mut m, got) = mouse_machine(vec![mouse_to(232, 116, true)]);
+        for _ in 0..3 { m.run_frame(); pump(&mut m, 4); }
+        reset(&mut m, Some(4));
+        assert!(got.lock().unwrap().contains(&crate::slot::pythia::backend::Request::Cancel), "no live worker survives a reset");
+        assert!(m.agent_mouse.is_empty());
+        assert!(!killed(&mut m, 4), "and /RST releases the card, as on the real machine");
     }
 }

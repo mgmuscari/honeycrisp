@@ -57,6 +57,7 @@ const USAGE: &str = "usage: honeycrisp [--rom FILE] [--disk FILE] [--disk2 FILE]
                     a nearer target); the original stays in every prompt
 
 Keys: F12 = Reset, Cmd = Open-Apple, Option = Option.
+F5 = KILL the agent: it stops at once and the keyboard and mouse are yours (the card stays dead until F12).
 F6 = message the agent once it has finished, F7 = ROM self-test, F8 = full screen, F9 = tube condition, F10 = monitor look.
 F11 = joystick mode: arrows move the stick, Open-Apple/Option are buttons 0/1.
 Control+Command = capture/release the mouse (raw relative movement).";
@@ -475,6 +476,7 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
         host::request(m, 4, honeycrisp::slot::pythia::op::PROMPT, goal.as_bytes());
         host::request(m, 4, honeycrisp::slot::pythia::op::AGENT, b"");
         agent_slot = Some(4u8);
+        panel.push(honeycrisp::agent_panel::Kind::Info, "F5 = KILL: stops the agent at once", win_h);
     }
     // What the agent is doing, for the window title: keys typed so far, the
     // last one, and how long since the model last acted (it thinks between).
@@ -509,9 +511,18 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
         // key-up would otherwise repeat them forever.
         for k in window.get_keys_pressed(KeyRepeat::No) {
             match k {
+                Key::F5 | Key::F12 if agent_slot.is_some() => {
+                    // KILL; and a reset never leaves a live worker.
+                    honeycrisp::pythia_host::kill(m, agent_slot.take().unwrap());
+                    eprintln!("[pythia] KILLED");
+                    panel.push(honeycrisp::agent_panel::Kind::End, "KILLED: keyboard and mouse are yours", win_h);
+                    agent_end = Some("KILLED".into());
+                    if k == Key::F12 { m.reset(); }
+                }
                 Key::F12 => m.reset(),
                 Key::F7 => self_test.trigger(),
-                Key::F6 if args.agent.is_some() && agent_slot.is_none() => panel.start_input(),
+                // A KILLED card refuses work until /RST.
+                Key::F6 if args.agent.is_some() && agent_slot.is_none() && !honeycrisp::pythia_host::killed(m, 4) => panel.start_input(),
                 Key::F11 => joystick = !joystick,
                 Key::F10 => {
                     let all = honeycrisp::crt::Monitor::ALL;
@@ -534,7 +545,7 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
             fullscreen::toggle(&window);
         }
         for k in window.get_keys_pressed(KeyRepeat::Yes) {
-            if matches!(k, Key::F6 | Key::F7 | Key::F8 | Key::F9 | Key::F10 | Key::F11 | Key::F12) {
+            if matches!(k, Key::F5 | Key::F6 | Key::F7 | Key::F8 | Key::F9 | Key::F10 | Key::F11 | Key::F12) {
                 continue;
             }
             // Typing a message to the agent: the keys are the panel's.
@@ -604,7 +615,7 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
                 Some(k) => format!("  last: '{}'", (k & 0x7F) as char),
                 None => String::new(),
             };
-            format!("  [agent: thinking {}s  ·  {agent_keys} keys typed{last}]", agent_since.elapsed().as_secs())
+            format!("  [agent: thinking {}s  ·  {agent_keys} keys typed{last}  ·  F5 = KILL]", agent_since.elapsed().as_secs())
         };
         let new_title = format!("Honeycrisp{agent}{}{}",
             if joystick { "  [joystick: arrows, F11 off]" } else { "" },
@@ -634,7 +645,7 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
                 }
                 if button && panel.on_bar(bx - FB_W, panel_w) {
                     panel.drag_to(by.min(win_h - 1), win_h);
-                } else if button && !panel_click_was && args.agent.is_some() && agent_slot.is_none() {
+                } else if button && !panel_click_was && args.agent.is_some() && agent_slot.is_none() && !honeycrisp::pythia_host::killed(m, 4) {
                     // A click in the log after the agent has ended: write to it.
                     panel.start_input();
                 }
