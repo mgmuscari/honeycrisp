@@ -7,7 +7,7 @@ use std::time::Duration;
 use crate::agent_panel::Kind;
 use crate::slot::vmode;
 
-use super::http::{action_schema_mouse, display_name, parse_with, screen_change, system_prompt_for, text_block, text_rows, Frame, Pointer, Step as Parsed};
+use super::http::{action_schema_mouse, display_name, parse_with, same_screen, screen_change, system_prompt_for, text_block, text_rows, Frame, Pointer, Step as Parsed};
 use super::machine::{Blocking, Config, Env, Observation, Outcome, Profile, Step};
 use super::Action;
 
@@ -210,7 +210,13 @@ impl Sight {
 pub struct Keyboard {
     sight: Sight,
     hands: Hands,
+    /// During a wait: the last look, and how many looks in a row matched it.
+    still: (Option<Frame>, u32),
 }
+
+/// Looks in a row that must match for the screen to count as settled (as
+/// `settle`'s rule).
+const STILL_LOOKS: u32 = 4;
 
 impl Profile for Keyboard {
     type Act = KeyAct;
@@ -239,6 +245,15 @@ impl Profile for Keyboard {
 
     fn execute(&mut self, env: &mut dyn Env, act: KeyAct) -> Result<Outcome, String> {
         self.hands.execute(env, act)
+    }
+
+    fn settled(&mut self, env: &mut dyn Env, first: bool) -> Option<&'static str> {
+        if first { self.still = (None, 0); }
+        // Without vision there is no screen to watch: settled at once.
+        let Some(frame) = env.look().0 else { return Some("nothing to watch (no screen)") };
+        let same = self.still.0.as_ref().is_some_and(|p| same_screen(p, &frame));
+        self.still = (Some(frame), if same { self.still.1 + 1 } else { 1 });
+        (self.still.1 >= STILL_LOOKS).then_some("the screen settled")
     }
 }
 
@@ -299,6 +314,13 @@ impl Profile for Applesoft {
 
     fn execute(&mut self, env: &mut dyn Env, act: KeyAct) -> Result<Outcome, String> {
         self.hands.execute(env, act)
+    }
+
+    fn settled(&mut self, env: &mut dyn Env, _first: bool) -> Option<&'static str> {
+        // Not running, and at the ] prompt (Observe's own run-state check).
+        let mode = env.look().1;
+        let rows = read_text_page(env, mode).ok()?;
+        applesoft_state(env, &rows).ok()?.starts_with("stopped at the ] prompt").then_some("the program stopped at the ] prompt")
     }
 }
 

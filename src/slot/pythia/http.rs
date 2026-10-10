@@ -891,7 +891,7 @@ fn settle_on<T>(mut next: impl FnMut() -> Option<T>, same_as: impl Fn(&T, &T) ->
 /// cursor (a 7x8 cell, ~56 px) must not read as "changed".
 const SAME_SCREEN_PX: usize = 400;
 
-fn same_screen(a: &Frame, b: &Frame) -> bool {
+pub(super) fn same_screen(a: &Frame, b: &Frame) -> bool {
     a.0.len() == b.0.len() && a.0.iter().zip(&b.0).filter(|(x, y)| x != y).count() <= SAME_SCREEN_PX
 }
 

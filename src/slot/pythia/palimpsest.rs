@@ -133,6 +133,11 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
         }
     }
 
+    /// serve() idle is already settled, and an EXEC can't overlap a wait.
+    fn settled(&mut self, _env: &mut dyn Env, _first: bool) -> Option<&'static str> {
+        Some("the session is idle")
+    }
+
     fn execute(&mut self, env: &mut dyn Env, act: CodeAct) -> Result<Outcome, String> {
         let refused = |v: u8, why: u8| format!("refused by the driver (verdict {v}, reason {why})");
         Ok(Outcome::Record(match act {
@@ -357,6 +362,13 @@ mod tests {
         let state = &p[p.find("STATE (").unwrap()..p.find("HISTORY").unwrap()];
         assert_eq!(state.matches("mode:").count(), 1, "only inside the quoted output: {state}");
         assert!(p.contains("Text page:\n  \">>> \""), "{p}");
+    }
+
+    #[test]
+    fn a_wait_ends_as_soon_as_its_minimum_is_up() {
+        // Mailbox #79: serve() idle is already settled.
+        let (_, env) = session(&[reply("wait", &["10"]), reply("done", &["It waited."])]);
+        assert!(env.asked[1].contains("waited 0.3 s of 10 s: the session is idle"), "{}", env.asked[1]);
     }
 
     #[test]

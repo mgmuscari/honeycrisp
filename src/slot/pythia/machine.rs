@@ -146,6 +146,20 @@ pub trait Profile {
     fn describe(&self, act: &Self::Act) -> String;
     /// Run the step (proposals and verdicts); `Err` fails the session.
     fn execute(&mut self, env: &mut dyn Env, act: Self::Act) -> Result<Outcome, String>;
+    /// During a `wait`: has the target settled (and why, for the history)?
+    /// `first` starts a new wait. Polled every slice.
+    fn settled(&mut self, env: &mut dyn Env, first: bool) -> Option<&'static str>;
+}
+
+/// A `wait`'s slices: how often it looks whether the target has settled,
+/// and the least it waits, so a just-sent action has time to start.
+const WAIT_SLICE: Duration = Duration::from_millis(50);
+const WAIT_MIN_SLICES: u64 = 5;
+
+/// Slices as seconds for the history: "2.3".
+fn seconds(slices: u64) -> String {
+    let tenths = (slices * WAIT_SLICE.as_millis() as u64 + 50) / 100;
+    format!("{}.{}", tenths / 10, tenths % 10)
 }
 
 /// History line telling the model its last reply couldn't be used.
@@ -337,8 +351,23 @@ impl Machine {
                 again("noted")
             }
             Step::Wait(n) => {
-                env.sleep(Duration::from_secs(n));
-                self.history.push(thought, format!("waited {n} s"));
+                // Up to n s, or until the target settles (mailbox #79); a
+                // cancel or KILL cuts it short.
+                let slices = n * 1000 / WAIT_SLICE.as_millis() as u64;
+                let mut ended = None;
+                for i in 1..=slices {
+                    if env.cancelled() { return Err("cancelled".into()); }
+                    env.sleep(WAIT_SLICE);
+                    if env.cancelled() { return Err("cancelled".into()); }
+                    if i >= WAIT_MIN_SLICES {
+                        if let Some(why) = profile.settled(env, i == WAIT_MIN_SLICES) { ended = Some((i, why)); break; }
+                    }
+                }
+                let line = match ended {
+                    Some((i, why)) => format!("waited {} s of {n} s: {why}", seconds(i)),
+                    None => format!("waited {n} s: still changing"),
+                };
+                self.history.push(thought, line);
                 again("waited")
             }
             Step::Act(a) => {
@@ -379,6 +408,9 @@ mod tests {
         cancel_after_replies: Option<usize>,
         /// KILL while the n'th proposal awaits its verdict.
         kill_at_proposal: Option<usize>,
+        /// KILL during the n'th 50 ms slice of a wait.
+        kill_at_sleep: Option<usize>,
+        sleeps: usize,
         mode: u8,
         /// Frames the looks see, one per look; the last one stays.
         frames: VecDeque<Frame>,
@@ -421,7 +453,10 @@ mod tests {
             let f = if self.frames.len() > 1 { self.frames.pop_front() } else { self.frames.front().cloned() };
             (f, self.mode)
         }
-        fn sleep(&mut self, _d: Duration) {}
+        fn sleep(&mut self, _d: Duration) {
+            self.sleeps += 1;
+            if self.kill_at_sleep == Some(self.sleeps) { self.cancelled = true; }
+        }
     }
 
     fn cfg() -> Config {
@@ -570,6 +605,7 @@ mod tests {
             fn parse(&self, r: &str, c: &Config) -> Result<Step<Self::Act>, String> { self.0.parse(r, c) }
             fn describe(&self, a: &Self::Act) -> String { self.0.describe(a) }
             fn execute(&mut self, e: &mut dyn Env, a: Self::Act) -> Result<Outcome, String> { self.0.execute(e, a) }
+            fn settled(&mut self, e: &mut dyn Env, first: bool) -> Option<&'static str> { self.0.settled(e, first) }
         }
         let mut env = Script::new(&[DONE, DONE, DONE]); // turned back twice, then taken
         let mut m = Machine::new(cfg());
@@ -708,6 +744,66 @@ mod tests {
         let mut m = Machine::new(cfg());
         assert_eq!(m.run(&mut env, &mut Keyboard::default()), Ok(()));
         assert!(env.0.asked[0].contains("Display: super hi-res graphics\nMouse pointer: x 232, y 232\n"), "{}", env.0.asked[0]);
+    }
+
+    /// A screen that changes for `changing` looks, then holds still.
+    fn frames(changing: usize) -> VecDeque<Frame> {
+        (0..=changing as u32).map(|i| (vec![i; 1000], 1000, 1)).collect()
+    }
+
+    /// A model that waits 10 s, then is done.
+    fn waiting() -> Script {
+        Script::new(&[&mouse_reply("wait", "10"), DONE])
+    }
+
+    fn history_line(asked: &str) -> &str {
+        asked.lines().rev().find(|l| l.contains("waited")).unwrap_or("")
+    }
+
+    #[test]
+    fn a_wait_ends_early_once_the_screen_settles() {
+        // Mailbox #79: "wait up to n s, or until the target settles". The
+        // screen moves for about 2 s (40 looks, 50 ms apart), then holds.
+        let mut env = waiting();
+        env.frames = frames(40);
+        let mut m = Machine::new(cfg());
+        assert_eq!(m.run(&mut env, &mut Keyboard::default()), Ok(()));
+        let line = history_line(&env.asked[1]);
+        assert!(line.contains("of 10 s: the screen settled"), "{line}");
+        assert!(line.contains("waited 2."), "about 2 s: {line}");
+        assert!(env.sleeps < 60, "not the full 10 s: {} slices", env.sleeps);
+    }
+
+    #[test]
+    fn a_wait_on_a_screen_that_never_settles_runs_out() {
+        let mut env = waiting();
+        env.frames = frames(400);
+        let mut m = Machine::new(cfg());
+        assert_eq!(m.run(&mut env, &mut Keyboard::default()), Ok(()));
+        assert!(history_line(&env.asked[1]).contains("waited 10 s: still changing"), "{}", env.asked[1]);
+        assert_eq!(env.sleeps, 200, "the full 10 s, in 50 ms slices");
+    }
+
+    #[test]
+    fn a_wait_waits_a_moment_even_when_already_settled() {
+        // A just-sent action needs time to start: no vision, so settled at
+        // once, but not before about 250 ms.
+        let mut env = waiting();
+        let mut m = Machine::new(cfg());
+        assert_eq!(m.run(&mut env, &mut Keyboard::default()), Ok(()));
+        assert_eq!(env.sleeps, 5);
+        assert!(history_line(&env.asked[1]).contains("waited 0.3 s of 10 s"), "{}", env.asked[1]);
+    }
+
+    #[test]
+    fn kill_cuts_a_wait_short() {
+        let mut env = waiting();
+        env.frames = frames(400);
+        env.kill_at_sleep = Some(30);
+        let mut m = Machine::new(cfg());
+        assert_eq!(m.run(&mut env, &mut Keyboard::default()), Ok(()));
+        assert_eq!(m.state, Interrupted);
+        assert_eq!(env.sleeps, 30, "nothing more after the KILL");
     }
 
     #[test]
