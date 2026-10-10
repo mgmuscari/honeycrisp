@@ -1,0 +1,37 @@
+# set's in-place intersection, difference and symmetric difference
+a = {1, 2, 3, 4, 5, 9, 17}
+print(a.intersection_update({2, 3, 9, 17, 40}), a)
+a.intersection_update([3, 9, 100], range(10))
+print(a)
+b = set(range(20))
+b.intersection_update()
+print(b, len(b))
+c = set(range(40))
+for i in range(0, 40, 3):
+    c.discard(i)
+c.intersection_update(c)
+print(c)
+d = set(range(12))
+print(d.difference_update({1, 2}, [3, 4], range(10, 20)), d)
+d.difference_update(d)
+print(d, len(d))
+e = set(range(50))
+e.difference_update(range(0, 50, 2))
+print(e)
+f = {1, 2, 3}
+print(f.symmetric_difference_update({3, 4, 9}), f)
+f.symmetric_difference_update([9, 9, 10, 1])
+print(f)
+f.symmetric_difference_update({17: "a", 2: "b", 33: "c", 1: "d"})
+print(f)
+f.symmetric_difference_update(frozenset({100, 4}))
+print(f)
+f.symmetric_difference_update(f)
+print(f, len(f))
+g = {8, 16, 24}
+g.symmetric_difference_update({0: 0, 32: 0, 8: 0, 40: 0})
+print(g)
+s = {1, 2}
+s.add(3)
+s.intersection_update({1, 2, 3})
+print(s.pop(), s.pop(), s)

@@ -883,6 +883,164 @@ sm_symdiff:
         jsr st_args01
         jmp st_symdiff
 
+; set.intersection_update(*others): the intersection, then its body and
+; self's swapped (set_swap_bodies: used, fill, table, entries; self's
+; finger stays).
+sm_intersection_update:
+        jsr sm_intersection
+        lda #0
+        jsr mt_arg
+        ldy #4
+@s:     lda [r0],y
+        tax
+        lda [t0],y
+        sta [r0],y
+        txa
+        sta [t0],y
+        iny
+        iny
+        cpy #16
+        bne @s
+        jmp ret_none
+
+; set.difference_update(*others): each taken from self in turn.
+sm_difference_update:
+        lda #1
+        pha
+@l:     lda 1,s
+        cmp bi_argc
+        bcs @x
+        jsr mt_arg
+        lda t0
+        sta t1
+        lda t0+2
+        sta t1+2
+        lda #0
+        jsr mt_arg
+        jsr st_diff_update
+        lda 1,s
+        inc a
+        sta 1,s
+        bra @l
+@x:     pla
+        jmp ret_none
+
+; set.symmetric_difference_update(other) (set_symmetric_difference_update):
+; itself: cleared. Else each key of other is taken out of self, or put
+; in when absent: a dict's in its order, a set's slot by slot, anything
+; else's from a set made of it first.
+sm_symdiff_update:
+        jsr mt_one
+        jsr st_args01           ; t0 = self, t1 = other
+        jsr is_same
+        bcc @go
+        jsr st_diff_update      ; (itself: cleared)
+        jmp ret_none
+@go:    lda #$0000              ; 1,s: a set made of other is held
+        pha
+        lda t1
+        sta t0
+        lda t1+2
+        sta t0+2
+        jsr ts_type
+        cmp #TY_DICT
+        beq @src
+        jsr st_any
+        bcs @src
+        lda #TY_SET             ; a set of its items
+        jsr ht_new
+        jsr p0_r0
+        jsr hb_begin
+        lda #1
+        jsr mt_arg
+        jsr held_t3
+        jsr hs_update
+        jsr hb_end
+        lda #1
+        sta 1,s
+        lda r0
+        sta t0
+        lda r0+2
+        sta t0+2
+@src:   lda t0+2                ; 5,s 7,s: the source
+        pha
+        lda t0
+        pha
+        lda #0                  ; self, the builder
+        jsr mt_arg
+        jsr mt_t0_r0
+        jsr hb_begin
+        lda #$0000              ; 1,s: where the walk is
+        pha
+        lda 3,s
+        sta t0
+        lda 5,s
+        sta t0+2
+        jsr ts_type
+        cmp #TY_DICT
+        beq @dw
+@w:     lda 3,s                 ; a set: slot by slot
+        sta t3
+        lda 5,s
+        sta t3+2
+        lda 1,s
+        jsr st_live
+        bcs @done
+        pha
+        lda 3,s
+        inc a
+        sta 3,s
+        pla
+        cmp #$FFFF
+        beq @w
+        jsr st_entry
+        jsr st_toggle
+        bra @w
+@dw:    lda 3,s                 ; a dict: entry by entry
+        sta t3
+        lda 5,s
+        sta t3+2
+        ldy #10
+        lda [t3],y
+        beq @done
+        ldy #6
+        lda [t3],y
+        cmp 1,s
+        beq @done
+        bcc @done
+        jsr ht_ptrs
+        lda 1,s
+        pha
+        inc a
+        sta 3,s
+        pla
+        jsr st_entry
+        lda t0
+        ora t0+2
+        beq @dw                 ; (deleted)
+        jsr st_toggle
+        bra @dw
+@done:  pla
+        pla
+        pla
+        jsr hb_end
+        jsr gc_drop
+        pla
+        beq @x
+        jsr gc_drop
+@x:     jmp ret_none
+
+; Take the key t0 (hash t2) out of the builder's set, or put it in when
+; it is absent.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+st_toggle:
+        jsr held_t3
+        jsr ht_del_h
+        bcs @x
+        jsr held_t3
+        jsr ht_add_h
+@x:     rts
+
 ; t0 = self, t1 = argument 1.
 ; Entry A16 I16; exit A16 I16. A, Y clobbered.
 st_args01:
