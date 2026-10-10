@@ -1900,3 +1900,37 @@ fn p4_the_agent_defines_and_calls_a_function_on_palimpsest() {
     assert!(asked[1].contains("f: function"), "STATE lists the new function: {}", asked[1]);
     assert!(asked[2].contains("eval f(21): = 42"), "{}", asked[2]);
 }
+
+/// P4 live (design Verification 3): a real model on Palimpsest, given "define
+/// fib and print fib(15)". PYTHIA_URL / PYTHIA_MODEL / PYTHIA_API_KEY as for
+/// the desktop.
+#[test]
+#[ignore = "needs a model: set PYTHIA_URL and PYTHIA_MODEL (and PYTHIA_API_KEY for a hosted one)"]
+fn p4_live_a_model_defines_fib_and_prints_fib_15() {
+    let _serial = serial();
+    use honeycrisp::pythia_host::{killed, start_palimpsest, Attach};
+    use honeycrisp::slot::pythia::http::{Http, SessionEnd};
+    let url = std::env::var("PYTHIA_URL").expect("PYTHIA_URL");
+    let model = std::env::var("PYTHIA_MODEL").expect("PYTHIA_MODEL");
+    let mut http = Http::new(url.trim_end_matches("/chat/completions"), &model).with_palimpsest().with_max_steps(20);
+    if let Ok(k) = std::env::var("PYTHIA_API_KEY") { http = http.with_api_key(k); }
+    let (end, log) = (http.session_end(), http.log());
+    let mut m = Machine::new(honeycrisp::rom::image().unwrap(), 18);
+    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http))));
+    m.reset();
+    let mut watch = start_palimpsest(&mut m, 4, "define fib and print fib(15)");
+    let t = std::time::Instant::now();
+    while end.lock().unwrap().is_none() {
+        assert!(t.elapsed().as_secs() < 900, "no end in 15 minutes");
+        m.run_frame();
+        assert!(!killed(&mut m, 4));
+        assert_ne!(watch.tick(&mut m, 4), Attach::Abandoned);
+    }
+    let e = end.lock().unwrap().clone();
+    let log: Vec<String> = log.lock().unwrap().iter().map(|(_, l)| l.clone()).collect();
+    assert!(matches!(e, Some(SessionEnd::Done(_))), "{e:?}\n{log:?}");
+    // What an exec prints shows on the screen too (and the answer may say it).
+    let screen = honeycrisp::threadsnake::screen(&m);
+    assert!(screen.iter().any(|l| l.contains("610")) || matches!(&e, Some(SessionEnd::Done(a)) if a.contains("610")),
+        "fib(15) = 610 never showed:\n{}", screen.join("\n"));
+}
