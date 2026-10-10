@@ -338,13 +338,21 @@ impl ExecResult {
 /// (little-endian) and its bytes. Fields, not text, so nothing a program
 /// prints can pass for another section. A driver short of room gives
 /// fewer globals.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StateResult {
     pub total: u16,
     pub globals: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)>,
     pub output: Vec<u8>,
     pub mode: Vec<u8>,
     pub rows: Vec<Vec<u8>>,
+}
+
+/// Empty, with the text page's 24 (empty) rows, as every STATE has, so it
+/// round-trips through encode and decode.
+impl Default for StateResult {
+    fn default() -> Self {
+        StateResult { total: 0, globals: vec![], output: vec![], mode: vec![], rows: vec![vec![]; Self::ROWS] }
+    }
 }
 
 impl StateResult {
@@ -384,8 +392,8 @@ impl StateResult {
         }
         s.output = field()?;
         s.mode = field()?;
-        for _ in 0..Self::ROWS {
-            s.rows.push(field()?);
+        for row in s.rows.iter_mut() {
+            *row = field()?;
         }
         d.is_empty().then_some(s)
     }
@@ -1303,6 +1311,14 @@ mod tests {
     use crate::cpu::Bus;
     use crate::system::System;
     use backend::{Echo, Event};
+
+    #[test]
+    fn a_default_state_result_round_trips() {
+        // A STATE always carries the text page's 24 rows; so does the default.
+        let d = StateResult::default();
+        assert_eq!(d.rows.len(), StateResult::ROWS);
+        assert_eq!(StateResult::decode(&d.encode()), Some(d));
+    }
 
     #[test]
     fn a_zero_written_to_caps_always_revokes() {

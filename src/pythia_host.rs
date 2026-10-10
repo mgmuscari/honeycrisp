@@ -217,25 +217,10 @@ pub fn kill(m: &mut Machine, slot: u8) {
     drop_agent_input(m);
 }
 
-/// Palimpsest's boot banner, assembled into its ROM.
-const PALIMPSEST_BANNER: &[u8] = b"PALIMPSEST ROM";
-
-/// Whether the machine runs Palimpsest: its banner is in the ROM. Decided
-/// from the ROM, not the session, so a KILL empties Palimpsest's input
-/// queue whatever profile queued into it.
-pub fn runs_palimpsest(m: &Machine) -> bool {
-    m.sys.mem.rom.windows(PALIMPSEST_BANNER.len()).any(|w| w == PALIMPSEST_BANNER)
-}
-
 /// Nothing the agent queued is delivered: after a KILL or a cancel.
 fn drop_agent_input(m: &mut Machine) {
-    // Palimpsest's own input queue (KEYIN and vm_poll read it), whatever
-    // the profile: KILL trusts nothing pending (mailbox #68).
-    if runs_palimpsest(m) {
-        use crate::rom::{KEYQ_HEAD, KEYQ_TAIL};
-        let tail = m.sys.read(KEYQ_TAIL as u32);
-        m.sys.write(KEYQ_HEAD as u32, tail);
-    }
+    // (Palimpsest's own queue, KEYQ, is the guest's to empty when it sees
+    // KILLED: a host write races its reader. Mailbox #72.)
     // The hook's queue is ours only while the hook is installed.
     if m.sys.mem.fast[0x38] == HOOK as u8 && m.sys.mem.fast[0x39] == (HOOK >> 8) as u8 {
         m.sys.mem.fast[HEAD as usize] = m.sys.mem.fast[TAIL as usize];
@@ -510,6 +495,9 @@ pub fn request(m: &mut Machine, slot: u8, o: u8, payload: &[u8]) {
 
 fn write_request(m: &mut Machine, slot: u8, o: u8, payload: &[u8]) {
     let dev = 0xC080 + 0x10 * slot as u32;
+    // A live driver in the guest may be between its own PAGE writes: give
+    // its page back afterwards (mailbox #74).
+    let page = m.sys.read(dev + 3);
     m.sys.write(dev + 3, 0); // page 0
     let mut f = vec![1, 0, o, HEADER_VERSION << 4, payload.len() as u8, (payload.len() >> 8) as u8];
     f.extend(crc16(payload).to_le_bytes());
@@ -518,6 +506,7 @@ fn write_request(m: &mut Machine, slot: u8, o: u8, payload: &[u8]) {
         m.sys.write(0xC800 + i as u32, *b);
     }
     m.sys.write(dev + 2, o);
+    m.sys.write(dev + 3, page);
 }
 
 /// Progress of the agent loop.
@@ -1545,22 +1534,6 @@ mod tests {
     }
 
     #[test]
-    fn kill_drops_the_keys_queued_for_palimpsest() {
-        // Mailbox #36, #68: keys queued in Palimpsest's own input queue
-        // (KEYQ, read by KEYIN and vm_poll) must not land after KILL,
-        // whatever the profile: it's decided from the ROM, not a flag.
-        let mut r = crate::threadsnake::Repl::boot().unwrap();
-        r.m.sys.insert_card(4, Box::new(crate::slot::pythia::Pythia::new(4)));
-        assert!(runs_palimpsest(&r.m));
-        for &k in b"print(6*7)\r" { r.press(k); }
-        kill(&mut r.m, 4);
-        r.frames(60);
-        // (Not "42" anywhere: the boot screen's clock can read 10:42.)
-        let screen = crate::threadsnake::screen(&r.m);
-        assert!(!screen.iter().any(|l| l.trim() == "42" || l.contains("print(6")), "a queued key landed:\n{}", screen.join("\n"));
-    }
-
-    #[test]
     fn a_machine_that_carries_a_full_control_session_says_so() {
         // Mailbox #59: code planted in one session can stand in for the
         // driver in the next one started without a reset: tell the user.
@@ -1571,13 +1544,6 @@ mod tests {
         assert_eq!(carried_notice(&m, 4), Some(CARRIED_FULL_CONTROL), "a session posted code");
         reset(&mut m, None); // F12
         assert_eq!(carried_notice(&m, 4), None, "a reset clears it");
-    }
-
-    #[test]
-    fn only_the_palimpsest_rom_counts_as_palimpsest() {
-        let (m, _) = mouse_machine(vec![]);
-        assert!(!runs_palimpsest(&m), "a bare ROM");
-        if let Some(m) = rom01() { assert!(!runs_palimpsest(&m), "ROM 01"); }
     }
 
     #[test]
@@ -1601,5 +1567,17 @@ mod tests {
         }
         assert_eq!(got, Attach::Abandoned);
         assert!((ATTACH_ANSWER_FRAMES..ATTACH_ANSWER_FRAMES + 5).contains(&frames), "{frames} frames");
+    }
+
+    #[test]
+    fn a_host_request_leaves_the_page_register_as_it_found_it() {
+        // Mailbox #74: a live serve() may be between its own PAGE writes
+        // when the host writes a request (a follow-up's PROMPT and AGENT).
+        let (mut m, _) = mouse_machine(vec![]);
+        let page = |m: &mut Machine| with_card(m, 4, |m| m.sys.read(0xC0C0 + crate::slot::pythia::reg::PAGE as u32));
+        with_card(&mut m, 4, |m| m.sys.write(0xC0C0 + crate::slot::pythia::reg::PAGE as u32, 1));
+        assert_eq!(page(&mut m), 1);
+        request(&mut m, 4, op::PROMPT, b"a follow-up");
+        assert_eq!(page(&mut m), 1, "the guest's page back");
     }
 }
