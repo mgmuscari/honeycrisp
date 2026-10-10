@@ -115,6 +115,16 @@ CPython calls it. Tier 2 (T2) brings defaults and keyword arguments.
 
 Pinned by `tests/threadsnake/kwargs_function.py`.
 
+## iter(callable, sentinel) comes in Tier 2
+
+`iter(f, sentinel)` calls `f` once per item, which needs a call from
+bytecode for each (Tier 2's generators and the prelude's tail calls
+carry that). Until then it stops with `TypeError: iter(callable,
+sentinel) comes in Threadsnake Tier 2`. One-argument `iter()` and
+`next()` are CPython's.
+
+Pinned by `tests/threadsnake/iter_sentinel.py`.
+
 ## Error messages: the same line, minus CPython's extras
 
 The last line of an error is CPython's, word for word, for every runtime

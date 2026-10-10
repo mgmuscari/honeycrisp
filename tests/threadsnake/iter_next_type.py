@@ -1,0 +1,17 @@
+# iter(), next(), type() and the builtin types as objects (mailbox #4, #28.4)
+it = iter([1, 2, 3])
+print(next(it), next(it), next(it), next(it, "done"), next(it, None))
+s = iter("ab")
+print(next(s), list(s), iter(s) is s, next(iter(range(5, 9))))
+d = iter({"k": 1})
+print(next(d), next(iter(sorted({3, 1}))))
+print(type(1), type(True), type("s"), type([]), type(()), type({}), type(set()), type(frozenset()))
+print(type(range(1)), type(slice(1)), type(None), type(len), type(type), type(int), type(enumerate([])))
+def f():
+    pass
+print(type(f), type(iter([])), type(iter(())), type(iter("")), type({}.keys()), type(zip()), type(reversed([])))
+print(type(1) is int, type(True) is bool, type([]) == list, type(type(1)) is type, int, list, type, len)
+print(isinstance(type, type), isinstance(int, type), isinstance(len, type), isinstance(3, type(5)), isinstance(None, type(None)))
+print(str.lower("ABC"), list.copy([1, 2]), dict.get({"a": 1}, "a"), str.join("-", ["x", "y"]), set.union({1}, {2}))
+print(sorted(["b", "A", "c"], key=str.lower), dict.fromkeys(["x", "y"]), dict.fromkeys("ab", 0))
+print(dict.fromkeys(range(3), []), dict.fromkeys([]), str.upper)

@@ -617,9 +617,12 @@ vm_call:
         lda t0+2
         bne @obj
         lda t0
+        cmp #C_TYPEX
+        bcs @tx
         cmp #C_METHOD
         bcc @bi
-        jmp mt_call             ; a method (methods.s)
+        jmp mt_call_unbound     ; a method cell, called (methods.s)
+@tx:    jmp tx_call
 @bi:    sec
         sbc #C_BUILTIN
         bcc @nc
@@ -691,6 +694,31 @@ vm_call:
         jmp vm_argcount
 @push:  jmp vm_push
 @notcall:
+; Calling another type (C_TYPEX): NoneType() is None; the rest are
+; "cannot create 'list_iterator' instances".
+tx_call:
+        cmp #C_TYPEX+4*TX_NONE
+        bne @no
+        lda #C_NONE
+        sta r0
+        stz r0+2
+        jmp vm_done
+@no:    jsr ts_err_begin
+        ldx #s_create0 & $FFFF
+        jsr ts_puts
+        lda t0
+        sec
+        sbc #C_TYPEX
+        lsr a
+        lsr a
+        jsr tx_name
+        jsr ts_puts
+        ldx #s_create1 & $FFFF
+        jsr ts_puts
+        jmp ts_err_end
+s_create0: .byte "TypeError: cannot create '",0
+s_create1: .byte "' instances",0
+
 ; TypeError: 't0' object is not callable.
 vm_notcall:
         ldx #e_notcallable & $FFFF

@@ -18,12 +18,13 @@ bi_table:
         .word bi_isinstance & $FFFF, bi_repr & $FFFF, bi_ord & $FFFF
         .word bi_chr & $FFFF, bi_id & $FFFF, bi_toint & $FFFF, bi_tobool & $FFFF
         .word bi_keysort & $FFFF, bi_mmempty & $FFFF, bi_prelude & $FFFF
-        .word bi_detach & $FFFF
+        .word bi_detach & $FFFF, bi_iter & $FFFF, bi_next & $FFFF
+        .word bi_type & $FFFF, bi_fromkeys & $FFFF
         .assert * - bi_table = BI_N * 2, "a builtin without a routine"
 ; Per builtin: 1 when it takes keyword arguments (methods.s kw_get).
 bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
         .byte 1, 0, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0
-        .byte 0, 0, 0, 0
+        .byte 0, 0, 0, 0, 0, 0, 0, 0
         .assert * - bi_kwok = BI_N, "a builtin without its keyword flag"
 
 
@@ -401,9 +402,11 @@ bi_isinstance:
         jsr is_check
         jmp ret_bool
 
-; Carry set when t0 is an instance of t1 (as isinstance). t0 kept.
-; Recursive on nested tuples (RecursionError when too deep).
-; Entry A16 I16; exit A16 I16. A, X, Y, p2, t1 clobbered.
+; Carry set when t0 is an instance of t1 (as isinstance): t1 is a type
+; (a builtin type, type, or another type's cell) and t0's type is it,
+; or t1 is int and t0 a bool; or t1 is a tuple of those, nested. t0
+; kept. Recursive on nested tuples (RecursionError when too deep).
+; Entry A16 I16; exit A16 I16. A, X, Y, p2, t1, r0 clobbered.
 is_check:
         tsc
         cmp #TS_STACK_LOW
@@ -413,56 +416,27 @@ is_check:
 @bad:   ldx #e_isarg & $FFFF
         jmp ts_raise
 @room:  lda t1+2
-        bne @tuple
-        lda t1                  ; a builtin?
-        sec
-        sbc #C_BUILTIN
+        beq @imm
+        brl @tuple
+@imm:   lda t1
+        jsr ty_is_type          ; a type?
         bcc @bad
-        cmp #BI_N*4
-        bcs @bad
-        lsr a
-        lsr a
-        tax
-        lda is_types,x
-        and #$00FF
-        beq @bad
-        cmp #IS_INT
-        beq @int
-        cmp #IS_BOOL
-        beq @bool
-        cmp #IS_ITER
-        bcs @iter
-        pha                     ; a heap type
-        jsr ts_type
-        cmp 1,s
-        beq @yes1
-        pla
-        clc
-        rts
-@yes1:  pla
-        sec
-        rts
-@iter:  and #$003F              ; an iterator of that kind
+        lda t1+2                ; t0's type
         pha
-        jsr ts_type
-        cmp #TY_ITER
-        bne @no1
-        ldy #4
-        lda [t0],y
-        cmp 1,s
-        beq @yes1
-@no1:   pla
-        clc
-        rts
-@int:   lda t0                  ; an int or a bool
-        lsr a
-        bcs @yes
-@bool:  lda t0+2
-        bne @no
-        lda t0
-        cmp #C_TRUE
+        lda t1
+        pha
+        jsr ts_typecell
+        pla
+        sta t1
+        pla
+        sta t1+2
+        lda r0
+        cmp t1
         beq @yes
-        cmp #C_FALSE
+        cmp #C_BUILTIN+4*BI_BOOL ; (a bool is an int)
+        bne @no
+        lda t1
+        cmp #C_BUILTIN+4*BI_INT
         beq @yes
 @no:    clc
         rts
@@ -515,8 +489,273 @@ is_check:
         clc
         rts
 
+; Carry set when the immediate cell A (high word 0) is a type: a builtin
+; that is one (is_types), or C_TYPEX + 4k.
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+ty_is_type:
+        cmp #C_TYPEX
+        bcs @tx
+        sec
+        sbc #C_BUILTIN
+        bcc @no
+        cmp #BI_N*4
+        bcs @no
+        lsr a
+        lsr a
+        tax
+        lda is_types,x
+        and #$00FF
+        beq @no
+        sec
+        rts
+@tx:    cmp #C_TYPEX+TX_N*4
+        bcs @no
+        sec
+        rts
+@no:    clc
+        rts
+
+; r0 = the type of t0, as a cell: a builtin type's (int, bool, str,
+; list, ... range, slice, enumerate, zip, reversed, type), or C_TYPEX +
+; 4 * TX_* for the rest (NoneType, function, an iterator's, a view's).
+; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered (t0 kept).
+ts_typecell:
+        stz r0+2
+        lda t0
+        lsr a
+        bcc @nint
+        lda #C_BUILTIN+4*BI_INT
+        bra @r
+@nint:  lda t0+2
+        bne @heap
+        lda t0                  ; an immediate
+        ldx #C_TYPEX+4*TX_NONE
+        cmp #C_NONE
+        beq @rx
+        ldx #C_BUILTIN+4*BI_BOOL
+        cmp #C_FALSE
+        beq @rx
+        cmp #C_TRUE
+        beq @rx
+        ldx #C_TYPEX+4*TX_DESC
+        cmp #C_TYPEX
+        bcs @tytype
+        cmp #C_METHOD
+        bcs @rx
+        jsr ty_is_type          ; a builtin: a type's type is type
+        ldx #C_TYPEX+4*TX_BUILTIN
+        bcc @rx
+@tytype:
+        ldx #C_BUILTIN+4*BI_TYPE
+@rx:    txa
+@r:     sta r0
+        rts
+@heap:  jsr ts_type
+        cmp #TY_ITER
+        beq @iter
+        cmp #TY_VIEW
+        beq @view
+        asl a
+        tax
+        lda ty_tcells,x
+        bra @r
+@iter:  ldy #4                  ; an iterator: enumerate, zip and reversed
+        lda [p2],y              ; are builtin types; the rest by kind
+        asl a
+        tax
+        lda it_tcell,x
+        bra @r
+@view:  ldy #4
+        lda [p2],y
+        lsr a
+        clc
+        adc #TX_VIEW
+        asl a
+        asl a
+        adc #C_TYPEX
+        bra @r
+
+; Per heap type: its type cell.
+ty_tcells:
+        .word 0, C_BUILTIN+4*BI_STR, C_TYPEX+4*TX_CODE, C_TYPEX+4*TX_FUNC
+        .word 0, C_BUILTIN+4*BI_RANGE, 0, C_BUILTIN+4*BI_LIST, 0
+        .word C_BUILTIN+4*BI_TUPLE, C_BUILTIN+4*BI_SLICE, C_BUILTIN+4*BI_DICT
+        .word C_BUILTIN+4*BI_SET, C_BUILTIN+4*BI_FROZENSET, 0
+        .word C_TYPEX+4*TX_BUILTIN, 0
+        .assert * - ty_tcells = TY_N * 2, "a heap type without its type cell"
+; Per iterator kind: its type cell (enumerate, zip and reversed are
+; builtins).
+it_tcell:
+        .word C_TYPEX+4*(TX_ITER+IT_RANGE), C_TYPEX+4*(TX_ITER+IT_LIST)
+        .word C_TYPEX+4*(TX_ITER+IT_TUPLE), C_TYPEX+4*(TX_ITER+IT_STR)
+        .word C_TYPEX+4*(TX_ITER+IT_DICT), C_TYPEX+4*(TX_ITER+IT_SET)
+        .word C_TYPEX+4*(TX_ITER+IT_DVALUES), C_TYPEX+4*(TX_ITER+IT_DITEMS)
+        .word C_BUILTIN+4*BI_ENUMERATE, C_BUILTIN+4*BI_ZIP
+        .word C_BUILTIN+4*BI_REVERSED, C_TYPEX+4*(TX_ITER+IT_REVLIST)
+        .word C_TYPEX+4*(TX_ITER+IT_RDICT), C_TYPEX+4*(TX_ITER+IT_RDVALUES)
+        .word C_TYPEX+4*(TX_ITER+IT_RDITEMS)
+        .assert * - it_tcell = IT_N * 2, "an iterator kind without its type cell"
+
+; The other types (C_TYPEX + 4k): their names.
+TX_NONE    = 0
+TX_FUNC    = 1
+TX_BUILTIN = 2              ; builtin_function_or_method
+TX_DESC    = 3              ; method_descriptor
+TX_CODE    = 4
+TX_VIEW    = 5              ; + the view's kind: dict_keys, _values, _items
+TX_ITER    = 8              ; + the iterator's kind
+TX_N       = TX_ITER + IT_N
+; Name of type cell C_TYPEX + 4A.
+; Entry A16 I16; exit A16 I16. X = the name ($FE). A clobbered.
+tx_name:
+        cmp #TX_ITER
+        bcs @it
+        cmp #TX_VIEW
+        bcs @vw
+        asl a
+        tax
+        lda tx_names,x
+        tax
+        rts
+@it:    sec
+        sbc #TX_ITER
+        asl a
+        tax
+        lda it_names,x
+        tax
+        rts
+@vw:    sec
+        sbc #TX_VIEW
+        asl a
+        tax
+        lda vw_names,x
+        tax
+        rts
+tx_names: .word ty_none & $FFFF, ty_function & $FFFF, ty_builtin & $FFFF
+        .word ty_desc & $FFFF, ty_code & $FFFF
+ty_desc: .byte "method_descriptor",0
+
+; type(x): x's type. (type(name, bases, dict) comes with classes, T4.)
+bi_type:
+        lda bi_argc
+        cmp #1
+        beq @one
+        ldx #e_typeargs & $FFFF
+        jmp ts_raise
+@one:   jsr bi_arg0
+        jmp ts_typecell
+
+; iter(x): an iterator over x (itself, for an iterator). iter(f,
+; sentinel) needs a call per item, from bytecode: Tier 2, a pinned
+; deviation.
+bi_iter:
+        ldx #1
+        ldy #2
+        jsr bi_nargs
+        lda bi_argc
+        cmp #2
+        bne @one
+        ldx #e_iter2 & $FFFF
+        jmp ts_raise
+@one:   jsr bi_arg0
+        jmp ts_iter
+
+; next(iterator[, default]): its next item; at the end the default, or
+; StopIteration. An iterator only: "'list' object is not an iterator".
+bi_next:
+        ldx #1
+        ldy #2
+        jsr bi_nargs
+        jsr bi_arg0
+        jsr ts_type
+        cmp #TY_ITER
+        beq @it
+        lda t0
+        sta err_a
+        lda t0+2
+        sta err_a+2
+        ldx #e_notiter2 & $FFFF
+        jmp ts_raise
+@it:    jsr ts_next
+        bcs @x
+        tax
+        beq @end
+        jmp ts_frame_needed
+@end:   lda bi_argc
+        cmp #2
+        beq @dflt
+        ldx #e_stop & $FFFF
+        jmp ts_raise
+@dflt:  lda #1
+        jsr mt_arg
+        lda t0
+        sta r0
+        lda t0+2
+        sta r0+2
+@x:     rts
+
+; dict.fromkeys(iterable, value=None) (the hidden <fromkeys>, which
+; LOAD_ATTR gives for dict.fromkeys): a new dict, each key of the
+; iterable set to value, in order. classify-at-entry (it steps the
+; iterable).
+bi_fromkeys:
+        ldx #1
+        ldy #2
+        jsr bi_nargs
+        lda #TY_DICT            ; the dict, held
+        jsr ht_new
+        jsr p0_hold
+        jsr bi_arg0
+        jsr it_hold             ; its iterator, held
+@l:     lda #0
+        jsr hd_next
+        bcc @x
+        lda r0                  ; the key, held while the dict grows
+        sta p0
+        lda r0+2
+        sta p0+2
+        jsr gc_hold
+        lda p0                  ; t1 = it
+        sta t1
+        lda p0+2
+        sta t1+2
+        lda #C_NONE             ; t2 = the value
+        sta t2
+        stz t2+2
+        lda bi_argc
+        cmp #2
+        bcc @v
+        lda t1+2
+        pha
+        lda t1
+        pha
+        lda #1
+        jsr mt_arg
+        lda t0
+        sta t2
+        lda t0+2
+        sta t2+2
+        pla
+        sta t1
+        pla
+        sta t1+2
+@v:     lda #2
+        jsr hd_t0               ; t0 = the dict
+        jsr dict_set
+        jsr gc_drop
+        bra @l
+@x:     jsr gc_drop
+        jsr st_newest
+        jmp gc_drop
+
+e_typeargs: .byte "TypeError: type() takes 1 or 3 arguments",0
+e_iter2: .byte "TypeError: iter(callable, sentinel) comes in Threadsnake Tier 2",0
+e_notiter2: .byte "TypeError: '",2,"' object is not an iterator",0
+e_stop: .byte "StopIteration",0
+
 IS_INT     = $80
 IS_BOOL    = $81
+IS_TYPE    = $82            ; (type: the type of types)
 IS_ITER    = $40            ; + the iterator kind
 ; Per builtin: the type isinstance tests for it (0: not a type).
 is_types:
@@ -524,7 +763,7 @@ is_types:
         .byte TY_SLICE, TY_DICT, TY_SET, TY_FROZENSET, 0
         .byte 0, IS_ITER+IT_REVSEQ, IS_ITER+IT_ENUM, IS_ITER+IT_ZIP
         .byte 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, IS_INT, IS_BOOL
-        .byte 0, 0, 0, 0
+        .byte 0, 0, 0, 0, 0, 0, IS_TYPE, 0
         .assert * - is_types = BI_N, "a builtin without its isinstance type"
 
 ; repr(x): a new str of what printing x's repr prints. restartable, as

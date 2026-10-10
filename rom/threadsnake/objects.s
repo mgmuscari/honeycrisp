@@ -220,7 +220,8 @@ bi_names:
         .byte 9,"enumerate", 3,"zip", 3,"min", 3,"max", 3,"sum", 3,"any"
         .byte 3,"all", 3,"abs", 10,"isinstance", 4,"repr", 3,"ord", 3,"chr"
         .byte 2,"id", 3,"int", 4,"bool"
-        .byte 9,"<keysort>", 9,"<mmempty>", 9,"<prelude>", 8,"<detach>" ; (prelude.s's: no program can spell them)
+        .byte 9,"<keysort>", 9,"<mmempty>", 9,"<prelude>", 8,"<detach>"
+        .byte 4,"iter", 4,"next", 4,"type", 10,"<fromkeys>" ; (prelude.s's: no program can spell them)
 ; ...then the names of methods and of the attributes and keyword arguments
 ; builtins know (methods.s: MT_FIRST + j is the j-th).
 mt_names:
@@ -242,7 +243,7 @@ mt_names:
         .byte 4,"real", 4,"imag", 9,"numerator", 11,"denominator"
         .byte 19,"intersection_update", 17,"difference_update"
         .byte 27,"symmetric_difference_update"
-        .byte 6,"strict", 4,"base", 6,"rsplit"
+        .byte 6,"strict", 4,"base", 6,"rsplit", 8,"fromkeys"
         .byte 0
 
 ; ---- integers -------------------------------------------------------------
@@ -1411,7 +1412,15 @@ ts_typename:
         beq @x
         cmp #C_TRUE
         beq @x
+        ldx #ty_desc & $FFFF    ; a method
+        cmp #C_TYPEX
+        bcs @type
+        cmp #C_METHOD
+        bcs @x
+        jsr ty_is_type
         ldx #ty_builtin & $FFFF
+        bcc @x
+@type:  ldx #ty_type & $FFFF
 @x:     rts
 @obj:   lda t0
         sta p2
@@ -1462,6 +1471,112 @@ ty_int:  .byte "int",0
 ty_none: .byte "NoneType",0
 ty_bool: .byte "bool",0
 ty_builtin: .byte "builtin_function_or_method",0
+ty_type: .byte "type",0
+
+; r0 = a new str of the zero-terminated text at $FE:X.
+; Entry A16 I16; exit A16 I16. A, X, Y, p0 clobbered.
+str_cstr:
+        phx
+        ldy #$0000              ; its length
+@n:     lda a:0,x
+        and #$00FF
+        beq @len
+        inx
+        iny
+        bra @n
+@len:   tya
+        pha
+        jsr str_new
+        ply                     ; (the length)
+        plx
+        phy
+        ldy #6
+@c:     lda 1,s
+        beq @x
+        dec a
+        sta 1,s
+        lda a:0,x
+        M8
+        sta [p0],y
+        M16
+        inx
+        iny
+        bra @c
+@x:     pla
+        jmp str_r0
+
+; Print the immediate cell t0 that is not None, True or False: a type,
+; <class 'NAME'>; a builtin, <built-in function NAME>; a method,
+; <method 'NAME' of 'TYPE' objects>.
+; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
+pr_immediate:
+        lda t0
+        cmp #C_TYPEX
+        bcs @tx
+        cmp #C_METHOD
+        bcs @meth
+        jsr ty_is_type
+        bcs @bt
+        ldx #s_builtin & $FFFF  ; <built-in function NAME>
+        jsr ts_puts
+        jsr pr_biname
+        lda #'>'
+        jmp ts_putc
+@bt:    jsr pr_class0
+        jsr pr_biname
+        bra @close
+@tx:    jsr pr_class0
+        lda t0
+        sec
+        sbc #C_TYPEX
+        lsr a
+        lsr a
+        jsr tx_name
+        jsr ts_puts
+@close: ldx #s_class1 & $FFFF
+        jmp ts_puts
+@meth:  ldx #s_method0 & $FFFF  ; <method 'lower' of 'str' objects>
+        jsr ts_puts
+        lda t0
+        sec
+        sbc #C_METHOD
+        tax                     ; (entry k * 4: mt_tab's)
+        lda mt_tab+1,x
+        and #$00FF
+        clc
+        adc #MT_FIRST
+        phx
+        jsr ts_putname
+        plx
+        lda mt_tab,x
+        and #$007F
+        asl a
+        tax
+        lda mr_names,x
+        pha
+        ldx #s_method1 & $FFFF
+        jsr ts_puts
+        plx
+        jsr ts_puts
+        ldx #s_method2 & $FFFF
+        jmp ts_puts
+pr_class0:
+        ldx #s_class0 & $FFFF
+        jmp ts_puts
+pr_biname:
+        lda t0
+        sec
+        sbc #C_BUILTIN
+        lsr a
+        lsr a
+        clc
+        adc #KW_N
+        jmp ts_putname
+s_class0: .byte "<class '",0
+s_class1: .byte "'>",0
+s_method0: .byte "<method '",0
+s_method1: .byte "' of '",0
+s_method2: .byte "' objects>",0
 ty_free: .byte "free",0
 ty_str:  .byte "str",0
 ty_code: .byte "code",0
@@ -1493,18 +1608,7 @@ ts_print_value:
         ldx #s_true & $FFFF
         cmp #C_TRUE
         beq @puts
-        ldx #s_builtin & $FFFF  ; <built-in function NAME>
-        jsr ts_puts
-        lda t0
-        sec
-        sbc #C_BUILTIN
-        lsr a
-        lsr a
-        clc
-        adc #KW_N
-        jsr ts_putname
-        lda #'>'
-        jmp ts_putc
+        jmp pr_immediate
 @puts:  jmp ts_puts
 @obj:   lda t0
         sta p2

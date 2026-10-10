@@ -93,6 +93,7 @@ J_SYMDIFF_UPDATE = 70
 J_STRICT   = 71
 J_BASE     = 72
 J_RSPLIT   = 73
+J_FROMKEYS = 74
 ; type rows
 MR_LIST    = 0
 MR_TUPLE   = 1
@@ -102,6 +103,17 @@ MR_SET     = 4
 MR_FROZENSET = 5
 MR_RANGE   = 6
 MK_KW      = $80            ; (mt_tab: the method takes keyword arguments)
+
+; Per row: the type's name (<method 'x' of 'TYPE' objects>, errors).
+mr_names: .word ty_list & $FFFF, ty_tuple & $FFFF, ty_str & $FFFF
+        .word ty_dict & $FFFF, ty_set & $FFFF, ty_frozenset & $FFFF
+        .word ty_range & $FFFF
+        .assert * - mr_names = MR_ROWS * 2, "a method row without a name"
+; Per builtin: the row of the type it is, or $FF (str.lower, dict.get).
+bi_mrow: .byte $FF, $FF, MR_STR, $FF, $FF, $FF, $FF, MR_RANGE, MR_LIST
+        .byte MR_TUPLE, $FF, MR_DICT, MR_SET, MR_FROZENSET
+        .res BI_N - 14, $FF
+        .assert * - bi_mrow = BI_N, "a builtin without its method row"
 
 ; Per heap type: its row, or $FF.
 ty_mrow: .byte $FF, MR_STR, $FF, $FF, $FF, MR_RANGE, $FF, MR_LIST, $FF
@@ -438,7 +450,18 @@ mt_data:
         sta err_a
         lda t0+2
         sta err_a+2
-        jsr int_attr
+        lda t0+2                ; a type's attribute? (str.lower)
+        bne @nt
+        lda t0
+        cmp #C_BUILTIN
+        bcc @nt
+        cmp #C_METHOD
+        bcs @tx
+        jmp ty_attr
+@tx:    cmp #C_TYPEX
+        bcc @nt
+        jmp ty_attr
+@nt:    jsr int_attr
         bcc @ni
         lsr a                   ; imag 0, denominator 1
         bcc @val
@@ -511,6 +534,216 @@ int_attr:
         rts
 @no:    clc
         rts
+
+; r0 = attribute err_name of the type (or builtin) t0, an immediate:
+; __name__; a method of a builtin type, unbound (its method cell, called
+; with self first: str.lower("A")); dict.fromkeys (<fromkeys>).
+; AttributeError "type object 'str' has no attribute 'x'" otherwise.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+ty_attr:
+        lda err_name
+        cmp f:nm_xname
+        bne @meth
+        lda t0                  ; __name__
+        cmp #C_TYPEX
+        bcs @txn
+        sec
+        sbc #C_BUILTIN
+        lsr a
+        lsr a
+        clc
+        adc #KW_N
+        jmp nm_str
+@txn:   sec
+        sbc #C_TYPEX
+        lsr a
+        lsr a
+        jsr tx_name
+        jmp str_cstr
+@meth:  lda t0
+        cmp #C_TYPEX
+        bcs @no
+        sec
+        sbc #C_BUILTIN
+        bcc @no
+        lsr a
+        lsr a
+        cmp #BI_N
+        bcs @no
+        tax
+        cmp #BI_DICT            ; dict.fromkeys
+        bne @row
+        lda err_name
+        cmp #MT_FIRST+J_FROMKEYS
+        bne @row
+        lda #C_BUILTIN+4*BI_FROMKEYS
+        sta r0
+        stz r0+2
+        rts
+@row:   lda bi_mrow,x
+        and #$00FF
+        cmp #$00FF
+        beq @no
+        pha                     ; the row's entry for the name
+        lda err_name
+        sec
+        sbc #MT_FIRST
+        bcc @no1
+        cmp #MT_NAMES
+        bcs @no1
+        sta m0
+        pla
+        asl a
+        tax
+        lda mr_base,x
+        clc
+        adc m0
+        tax
+        lda f:mt_grid,x
+        and #$00FF
+        beq @no
+        dec a                   ; the method cell
+        asl a
+        asl a
+        adc #C_METHOD
+        sta r0
+        stz r0+2
+        rts
+@no1:   pla
+@no:    jsr ts_typename         ; (a type: its own name, below)
+        jsr ts_err_begin
+        ldx #s_tyattr0 & $FFFF
+        jsr ts_puts
+        lda t0
+        cmp #C_TYPEX
+        bcs @txe
+        jsr pr_biname
+        bra @rest
+@txe:   sec
+        sbc #C_TYPEX
+        lsr a
+        lsr a
+        jsr tx_name
+        jsr ts_puts
+@rest:  ldx #s_tyattr1 & $FFFF
+        jsr ts_puts
+        lda err_name
+        jsr ts_putname
+        lda #$27
+        jsr ts_putc
+        jmp ts_err_end
+s_tyattr0: .byte "AttributeError: type object '",0
+s_tyattr1: .byte "' has no attribute '",0
+
+; A method cell called directly (str.lower("A"), or as a key=): its
+; first argument is self, and must be of the method's type, as
+; CPython's method descriptors check.
+mt_call_unbound:
+        lda t0
+        sec
+        sbc #C_METHOD
+        cmp #MT_K*4
+        bcc @ok
+        jmp mt_call             ; (its "not callable")
+@ok:    tax                     ; X: entry k * 4
+        lda bi_argc
+        bne @self
+        jmp mu_noarg
+@self:  phx
+        lda t0+2
+        pha
+        lda t0
+        pha
+        lda [bi_args]           ; self's row
+        sta t0
+        ldy #2
+        lda [bi_args],y
+        sta t0+2
+        jsr ts_type
+        cmp #TY_N
+        bcs @bad
+        tax
+        lda ty_mrow,x
+        and #$00FF
+        sta m0
+        lda 5,s
+        tax
+        lda mt_tab,x
+        and #$007F
+        cmp m0
+        bne @bad
+        pla
+        sta t0
+        pla
+        sta t0+2
+        plx
+        jmp mt_call
+@bad:   pla
+        pla
+        plx
+        jmp mu_desc
+
+; "TypeError: descriptor 'lower' for 'str' objects doesn't apply to a
+; 'int' object": X = entry k * 4, t0 = self. Never returns.
+mu_desc:
+        phx
+        jsr ts_err_begin
+        ldx #s_desc0 & $FFFF
+        jsr ts_puts
+        lda 1,s
+        jsr mu_name
+        ldx #s_desc1 & $FFFF
+        jsr ts_puts
+        lda 1,s
+        jsr mu_row
+        ldx #s_desc2 & $FFFF
+        jsr ts_puts
+        jsr ts_typename
+        jsr ts_puts
+        ldx #s_desc3 & $FFFF
+        jsr ts_puts
+        jmp ts_err_end
+
+; "TypeError: unbound method str.lower() needs an argument": X = entry
+; k * 4. Never returns.
+mu_noarg:
+        phx
+        jsr ts_err_begin
+        ldx #s_unbound0 & $FFFF
+        jsr ts_puts
+        lda 1,s
+        jsr mu_row
+        lda #'.'
+        jsr ts_putc
+        lda 1,s
+        jsr mu_name
+        ldx #s_unbound1 & $FFFF
+        jsr ts_puts
+        jmp ts_err_end
+
+; Print the name / the type's name of method entry A (k * 4).
+; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
+mu_name:
+        tax
+        lda mt_tab+1,x
+        and #$00FF
+        clc
+        adc #MT_FIRST
+        jmp ts_putname
+mu_row: tax
+        lda mt_tab,x
+        and #$007F
+        asl a
+        tax
+        lda mr_names,x
+        tax
+        jmp ts_puts
+s_unbound0: .byte "TypeError: unbound method ",0
+s_unbound1: .byte "() needs an argument",0
+s_desc0: .byte "TypeError: descriptor '",0
+s_desc1: .byte "' for '",0
+s_desc2: .byte "' objects doesn't apply to a '",0
+s_desc3: .byte "' object",0
 
 ; ---- attribute assignment ------------------------------------------------------
 
