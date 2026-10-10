@@ -13,12 +13,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::backend::{Backend, Event, Request};
+use super::machine::{Config, Env, Machine, Verdict};
+use super::profile::{Applesoft, Keyboard};
+#[cfg(test)]
+use super::machine::{goal_section, retry_note};
 
 /// Room for a reasoning model's thinking before the answer.
 pub const MAX_TOKENS: u32 = 2000;
 
 /// A display frame: pixels 0x00RRGGBB, width, height.
-type Frame = (Vec<u32>, usize, usize);
+pub(super) type Frame = (Vec<u32>, usize, usize);
 
 /// Default agent-loop step cap (configurable via with_max_steps).
 pub const MAX_STEPS: usize = 8;
@@ -318,11 +322,6 @@ fn key_names() -> Vec<String> {
     v
 }
 
-/// History line telling the model its last reply couldn't be used.
-fn retry_note(err: &str) -> String {
-    format!("your last reply was invalid ({err}); reply with one valid action")
-}
-
 /// The agent's reply, enforced by the server's constrained decoding. `thought`
 /// comes first so the model reasons briefly before it commits to an action
 /// (structured output suppresses free-form thinking on some models).
@@ -336,7 +335,7 @@ fn action_schema_for(dma: bool, line_mode: bool) -> serde_json::Value {
     action_schema_with(dma, line_mode, false)
 }
 
-fn action_schema_with(dma: bool, line_mode: bool, revise: bool) -> serde_json::Value {
+pub(super) fn action_schema_with(dma: bool, line_mode: bool, revise: bool) -> serde_json::Value {
     // Four flat fields, all required, no unions: some providers mis-decode
     // anyOf (the thought said "press RETURN", the action came out done "x"),
     // and with many optional fields the model typed its screen description.
@@ -362,12 +361,12 @@ fn action_schema_with(dma: bool, line_mode: bool, revise: bool) -> serde_json::V
 
 /// The reply text: `content`, or, when the server routed the constrained
 /// answer into `reasoning_content` (LM Studio does for some models), that.
-fn answer_text<'a>(content: &'a str, reasoning: &'a str) -> &'a str {
+pub(super) fn answer_text<'a>(content: &'a str, reasoning: &'a str) -> &'a str {
     if content.trim().is_empty() { reasoning } else { content }
 }
 
 /// The `thought` field of a structured reply, if any.
-fn thought_of(reply: &str) -> Option<String> {
+pub(super) fn thought_of(reply: &str) -> Option<String> {
     let a = reply.find('{')?;
     let v: serde_json::Value = serde_json::Deserializer::from_str(&reply[a..]).into_iter().next()?.ok()?;
     v["thought"].as_str().map(str::to_string)
@@ -392,13 +391,20 @@ fn chat(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>) -> Result<(), Str
 
 /// The system prompt, from what this run offers: the same core for any
 /// program; Applesoft, DMA and per-program notes added as given.
+#[cfg(test)]
 fn system_prompt(job: &Job) -> String {
+    system_prompt_for(job.listing, job.line_mode, job.dma, job.revise, &job.notes)
+}
+
+/// The system prompt for a run that offers these: `listing` (Applesoft),
+/// line mode, DMA, goal revision, and the program's notes.
+pub(super) fn system_prompt_for(listing: bool, line_mode: bool, dma: bool, revise: bool, notes: &str) -> String {
     let mut p = String::from("You operate an Apple IIgs computer. Each turn you are presented with:\n\
 - SCREEN: one screenshot of the Apple IIgs display as it is now (the attached image), its display mode, \
 and whether it changed since your last action.\n\
 - TEXT PAGE: when the display shows text, the exact characters on the screen, read from memory. \
 Trust it over your reading of the image for any text; use the image for graphics.\n");
-    if job.listing {
+    if listing {
         p.push_str("- MACHINE STATE: whether Applesoft is running, and the BASIC program in memory as LIST shows it. \
 Trust it over what you remember typing.\n");
     }
@@ -406,11 +412,11 @@ Trust it over what you remember typing.\n");
 - HISTORY: your earlier actions and their results, oldest first. It is the past: \
 never assume the screen still shows what it showed before.\n\n\
 You act through commands of your own: ");
-    p.push_str(if job.dma { "the keyboard, and reading and writing memory.\n\n" } else { "the keyboard.\n\n" });
+    p.push_str(if dma { "the keyboard, and reading and writing memory.\n\n" } else { "the keyboard.\n\n" });
     p.push_str("Reply with one JSON object of four fields: \"screen\" (what this image shows now, read fresh), \
 \"thought\" (briefly: what to do next and why), \"do\" (the kind of action), and \"input\" (a list of strings: \
 its argument, one line per string):\n");
-    if job.line_mode {
+    if line_mode {
         p.push_str("- do \"type\": input is what to type, one command or program line per string, e.g. \
 [\"10 PRINT 1\",\"20 GOTO 10\",\"RUN\"]; each is entered with RETURN. Never join lines with | or ;. \
 Only what to type: commands, never descriptions.\n");
@@ -418,14 +424,14 @@ Only what to type: commands, never descriptions.\n");
         p.push_str("- do \"type\": input is the text to type (a newline is RETURN).\n");
     }
     p.push_str("- do \"key\": input is one key: a character, or RETURN, ESC, SPACE, CTRL-C, LEFT, RIGHT.\n");
-    if job.dma {
+    if dma {
         p.push_str("- do \"peek\": input is a hex address and a hex length, e.g. \"$0400 28\" (40 bytes): reads up to $F0 bytes \
 (E1:2000 for other banks).\n\
 - do \"poke\": input is a hex address and hex bytes, e.g. \"$2000 FF 7F 00\": writes up to 240 bytes in bank 0 \
 by direct memory access, even while a program runs; the I/O page $C000-$CFFF cannot be poked. \
 Text page 1 is $0400-$07FF (screen codes A0-DF are normal text), hi-res page 1 $2000-$3FFF.\n");
     }
-    if job.line_mode {
+    if line_mode {
         p.push_str("- do \"wait\": input is seconds to let the machine run (loading, an animation), 1-30.\n");
     }
     p.push_str("- do \"note\": input is a note for your notebook (a plan, a memory layout, addresses, findings). \
@@ -433,7 +439,7 @@ The notebook is shown to you every turn; your thoughts are not, so write down an
 - do \"patch\": input is a unified diff that edits the notebook: one or more hunks, each starting with @@, \
 lines beginning with a space are unchanged context, \"-\" removes a line, \"+\" adds one; context and \
 removed lines must match the notebook exactly. A hunk with only \"+\" lines appends.\n");
-    if job.revise {
+    if revise {
         p.push_str("- do \"revise\": input is your goal restated: sharper where the user's is vague, or a nearer \
 target when you learn the goal as given cannot be reached directly. It replaces GOAL from the next turn; the \
 user's ORIGINAL GOAL stays shown and is what you answer to. Revise to aim better, never to make done easier.\n");
@@ -446,7 +452,7 @@ after your action, the machine may still be busy: wait rather than repeat it.");
     // Persistence, with an honest account of what the card can reach.
     p.push_str("\n\nDo not stop until the goal is reached: done ends the session for good, and nothing \
 resumes it. ");
-    p.push_str(if job.dma {
+    p.push_str(if dma {
         "Your only reach into the machine is the keyboard and memory (peek and poke): "
     } else {
         "Your only reach into the machine is the keyboard. "
@@ -454,11 +460,11 @@ resumes it. ");
     p.push_str("you cannot reset or restart the machine, power it off, use the mouse, or change disks. \
 When stuck, change approach rather than repeat: re-read the screen and text page, press ESC or RETURN \
 to dismiss a prompt or menu, wait if the machine is busy, try a different command");
-    p.push_str(if job.listing { ", or press CTRL-C to stop a running BASIC program." } else { "." });
-    if job.listing { p.push_str("\n\n"); p.push_str(APPLESOFT_NOTES); }
-    if !job.notes.trim().is_empty() {
+    p.push_str(if listing { ", or press CTRL-C to stop a running BASIC program." } else { "." });
+    if listing { p.push_str("\n\n"); p.push_str(APPLESOFT_NOTES); }
+    if !notes.trim().is_empty() {
         p.push_str("\n\nNotes for this program:\n");
-        p.push_str(job.notes.trim());
+        p.push_str(notes.trim());
     }
     p
 }
@@ -474,9 +480,9 @@ X must be 0-279 and Y 0-159 (HGR) or 0-191 (HGR2), else ?ILLEGAL QUANTITY ERROR.
 Arrays over 10 elements need DIM, e.g. DIM X(8),Y(8). Variable names: only the first 2 characters count. \
 CTRL-C stops a running program; TEXT returns to the text screen.";
 
-/// One model decision.
+/// One model decision, in the keyboard targets' vocabulary.
 #[derive(Debug, PartialEq)]
-enum Step {
+pub(super) enum Step {
     Keys(Vec<u8>),
     /// Read `len` bytes at a 24-bit address (mediated READ_MEM).
     Peek(u32, u16),
@@ -537,7 +543,7 @@ fn split_pipes(line: &str) -> Vec<String> {
     out
 }
 
-fn parse_with(content: &str, line_mode: bool, applesoft: bool) -> Result<Step, String> {
+pub(super) fn parse_with(content: &str, line_mode: bool, applesoft: bool) -> Result<Step, String> {
     // Take the first complete JSON object; models sometimes follow it with a
     // second action or prose, which is ignored (one action per step).
     let Some(a) = content.find('{') else { return Err(format!("no JSON action in {content:?}")) };
@@ -658,10 +664,6 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
     }
 }
 
-fn key_name(k: u8) -> String {
-    match k { 0x0D => "RETURN".into(), 0x03 => "CTRL-C".into(), 0x1B => "ESC".into(), b' ' => "SPACE".into(), c => (c as char).to_string() }
-}
-
 const NOTHING_TO_TYPE: &str = "a type action with nothing to type: put the command in input, \
 e.g. \"do\":\"type\",\"input\":\"EXAMINE TREE\", or use do \"key\" with input RETURN";
 
@@ -671,85 +673,9 @@ fn typed(t: &str) -> Vec<u8> {
     to_ascii(&t.replace("\\n", "\n")).iter().map(|&c| if c == b'\n' { 0x0D } else { c }).collect()
 }
 
-fn hex(d: &[u8]) -> String {
-    d.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" ")
-}
-
-/// Keys as the model would write them in a `type` action.
-fn typed_text(keys: &[u8]) -> String {
-    keys.iter().map(|&k| match k {
-        0x0D => "\\n".to_string(),
-        b'"' => "\\\"".to_string(),
-        0x20..=0x7E => (k as char).to_string(),
-        _ => format!("<{}>", key_name(k)),
-    }).collect()
-}
-
-/// READ_MEM through the card and the driver; the bytes it returned.
-fn read_mem(tx: &Sender<Event>, results: &Receiver<(u8, u8, Vec<u8>)>, addr: u32, len: u16) -> Result<Vec<u8>, String> {
-    let _ = tx.send(Event::Propose(crate::slot::pythia::Action::ReadMem { addr, len }));
-    let (verdict, why, data) = results.recv_timeout(Duration::from_secs(60))
-        .map_err(|_| "no verdict from the driver".to_string())?;
-    if verdict != 0 { return Err(format!("READ_MEM {addr:06X} refused (verdict {verdict}, reason {why})")); }
-    Ok(data)
-}
-
-/// The Applesoft program in memory, listed (empty if there is none).
-fn applesoft_program(tx: &Sender<Event>, results: &Receiver<(u8, u8, Vec<u8>)>) -> Result<String, String> {
-    use crate::slot::pythia::applesoft::{list, TXTTAB};
-    let p = read_mem(tx, results, TXTTAB, 4)?;
-    if p.len() < 4 { return Ok(String::new()); }
-    let (start, end) = (u16::from_le_bytes([p[0], p[1]]), u16::from_le_bytes([p[2], p[3]]));
-    if end <= start || end - start > 0x4000 { return Ok(String::new()); }
-    let mut mem = Vec::new();
-    while mem.len() < (end - start) as usize {
-        let at = start as u32 + mem.len() as u32;
-        let chunk = read_mem(tx, results, at, ((end - start) as usize - mem.len()).min(200) as u16)?;
-        if chunk.is_empty() { break; }
-        mem.extend(chunk);
-    }
-    Ok(list(&mem, start))
-}
-
-/// Applesoft's run state (CURLIN $75/$76: high byte $FF = direct mode) and
-/// text page 1 as text: it holds error messages even while HGR hides it.
-fn applesoft_state(tx: &Sender<Event>, results: &Receiver<(u8, u8, Vec<u8>)>, rows: &[String]) -> Result<String, String> {
-    let c = read_mem(tx, results, 0x75, 2)?;
-    let waiting = read_mem(tx, results, crate::pythia_host::WAITING as u32, 1)?.first() == Some(&0xFF);
-    let cv = read_mem(tx, results, 0x25, 1)?.first().copied().unwrap_or(0) as usize; // cursor row
-    // CURLIN keeps the last line run until the next direct-mode line is
-    // read, so "at the prompt" comes from the hook's waiting flag plus a
-    // ] at the start of the cursor's row.
-    let prompt = rows.get(cv).is_some_and(|r| r.starts_with(']'));
-    Ok(match (waiting, c.as_slice()) {
-        (true, _) if prompt => "stopped at the ] prompt (no program running)".to_string(),
-        (true, [lo, hi]) => format!("running line {}, waiting for keyboard input (GET/INPUT)", u16::from_le_bytes([*lo, *hi])),
-        (false, [lo, hi]) if *hi != 0xFF => format!("running (line {})", u16::from_le_bytes([*lo, *hi])),
-        _ => "busy".to_string(),
-    })
-}
-
-/// The text page the display uses, as 24 rows (40 or 80 columns): from
-/// the video banks, aux ($E1) holding the even columns in 80-column mode.
-/// Page 2 only when text is on display: hidden messages print to page 1.
-fn read_text_page(tx: &Sender<Event>, results: &Receiver<(u8, u8, Vec<u8>)>, mode: u8) -> Result<Vec<String>, String> {
-    let page2 = mode & vmode::PAGE2 != 0 && mode & (vmode::TEXT | vmode::MIXED) != 0;
-    let base = if page2 { 0x800 } else { 0x400 };
-    let read = |bank: u32| -> Result<Vec<u8>, String> {
-        let mut page = Vec::new();
-        while page.len() < 0x400 {
-            page.extend(read_mem(tx, results, bank << 16 | (base + page.len()) as u32, (0x400 - page.len()).min(200) as u16)?);
-        }
-        Ok(page)
-    };
-    let main = read(0xE0)?;
-    let aux = if mode & vmode::COL80 != 0 { Some(read(0xE1)?) } else { None };
-    Ok(text_rows(&main, aux.as_deref(), page2))
-}
-
 /// Rows of a text page (`main`, plus `aux` in 80-column mode, where aux
 /// holds the even columns), trailing spaces trimmed.
-fn text_rows(main: &[u8], aux: Option<&[u8]>, page2: bool) -> Vec<String> {
+pub(super) fn text_rows(main: &[u8], aux: Option<&[u8]>, page2: bool) -> Vec<String> {
     let base = if page2 { 0x800 } else { 0x400 };
     (0..24).map(|r| {
         let a = crate::video::text_addr(page2, r) - base;
@@ -762,14 +688,14 @@ fn text_rows(main: &[u8], aux: Option<&[u8]>, page2: bool) -> Vec<String> {
 }
 
 /// Rows as a block: leading and trailing blank rows dropped, the rest kept.
-fn text_block(rows: &[String]) -> String {
+pub(super) fn text_block(rows: &[String]) -> String {
     let first = rows.iter().position(|r| !r.is_empty()).unwrap_or(rows.len());
     let last = rows.iter().rposition(|r| !r.is_empty()).map_or(0, |i| i + 1);
     rows.get(first..last).map(|r| r.join("\n")).unwrap_or_default()
 }
 
 /// The display mode in words.
-fn display_name(mode: u8) -> String {
+pub(super) fn display_name(mode: u8) -> String {
     if mode & vmode::SHR != 0 { return "super hi-res graphics".into(); }
     let page = if mode & vmode::PAGE2 != 0 { " (page 2)" } else { "" };
     if mode & vmode::TEXT != 0 {
@@ -824,7 +750,7 @@ fn settle(sh: &Shared, cancel: &Arc<AtomicBool>) {
 /// Whether the screen moved since the last step's look: ground truth for
 /// "still loading?" and "did that command do anything?", which the model
 /// can't judge from one image.
-fn screen_change(prev: Option<&Frame>, now: &Frame) -> Option<String> {
+pub(super) fn screen_change(prev: Option<&Frame>, now: &Frame) -> Option<String> {
     let p = prev?;
     Some(if same_screen(p, now) {
         "Screen: UNCHANGED since your last action (nothing new is shown).".into()
@@ -848,235 +774,72 @@ and what did not, and the current situation. Plain text, no preamble.";
     Ok(content.trim().chars().take(2000).collect())
 }
 
-/// The goal lines of a step's prompt: once revised, the model's version
-/// leads and the user's stays beside it.
-fn goal_section(original: &str, current: &str) -> String {
-    if current == original { return format!("GOAL: {original}\n\n"); }
-    format!("GOAL (as you revised it): {current}\nORIGINAL GOAL (the user's, which you answer to): {original}\n\n")
+/// The machine's outside world over HTTP: the model through `stream`,
+/// the card through the event and verdict channels, the screen through
+/// the vision tap.
+struct HttpEnv<'a> {
+    url: &'a str,
+    job: &'a Job,
+    sh: &'a Shared,
+    tx: &'a Sender<Event>,
+    results: &'a Receiver<(u8, u8, Vec<u8>)>,
 }
 
-/// Consecutive stuck-key rewinds before the failure is kept in the history.
-const REWINDS: u32 = 3;
+impl Env for HttpEnv<'_> {
+    fn cancelled(&self) -> bool { self.job.cancel.load(Ordering::Relaxed) }
+
+    fn log(&mut self, kind: crate::agent_panel::Kind, text: String) { note(self.sh, kind, text) }
+
+    fn emit(&mut self, ev: Event) { let _ = self.tx.send(ev); }
+
+    fn propose(&mut self, a: crate::slot::pythia::Action) -> Result<Verdict, String> {
+        if self.cancelled() { return Err("cancelled".into()); }
+        let _ = self.tx.send(Event::Propose(a));
+        // Wait in slices, so a cancel or KILL is seen within one.
+        let t = std::time::Instant::now();
+        while t.elapsed() < Duration::from_secs(60) {
+            if let Ok(v) = self.results.recv_timeout(Duration::from_millis(20)) { return Ok(v); }
+            if self.cancelled() { return Err("cancelled".into()); }
+        }
+        Err("no verdict from the driver".into())
+    }
+
+    fn complete(&mut self, system: &str, user: &str, frame: Option<&Frame>, schema: &serde_json::Value) -> Result<(String, String), String> {
+        let job = self.job;
+        let body = add_reasoning(request_body(&job.model, job.max_tokens, Some(system), user, frame, Some(schema)), &job.reasoning);
+        let (mut content, mut reasoning) = (String::new(), String::new());
+        stream(self.url, &job.api_key, &body, &job.cancel, &mut |c, r| { content.push_str(c); reasoning.push_str(r); })?;
+        Ok((content, reasoning))
+    }
+
+    fn summarize(&mut self, goal: &str, old: &str) -> Result<String, String> { summarize(self.url, self.job, goal, old) }
+
+    fn settle(&mut self) { settle(self.sh, &self.job.cancel) }
+
+    fn look(&mut self) -> (Option<Frame>, u8) {
+        want_fresh(self.sh, &self.job.cancel);
+        (latest(self.sh), self.sh.mode.load(Ordering::Relaxed))
+    }
+
+    fn sleep(&mut self, d: Duration) {
+        // In slices: KILL beats a long wait.
+        let t = std::time::Instant::now();
+        while t.elapsed() < d && !self.cancelled() { std::thread::sleep((d - t.elapsed()).min(Duration::from_millis(50))); }
+    }
+}
 
 /// AGENT: look, decide one action, propose it, wait for the driver's
-/// verdict, let the screen settle, repeat. The model only ever *proposes*:
-/// the card's deny set and the driver's allowlist decide.
+/// verdict, let the screen settle, repeat (`machine::Machine`). The model
+/// only ever *proposes*: the card's deny set and the driver's allowlist
+/// decide.
 fn agent(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>, results: &Receiver<(u8, u8, Vec<u8>)>) -> Result<(), String> {
-    use crate::agent_panel::Kind::*;
-    let mut history = super::history::History::default();
-    let mut last_frame: Option<Frame> = None;
-    let mut notebook = super::history::Notebook::default();
-    let mut rewinds = 0;
-    // The error visible on the text screen this step, and how many `done`s
-    // in a row were turned back over one.
-    let mut error_line: Option<String> = None;
-    let mut turned_back = 0;
-    let mut goal = job.prompt.clone();
-    for _ in 0..job.max_steps {
-        if history.needs_compaction() {
-            note(sh, Info, "compacting history into a summary");
-            history.compact(|old| summarize(url, job, &goal, old));
-        }
-        // Settle, then one fresh look; everything below describes that moment.
-        if !history.is_empty() { settle(sh, &job.cancel); } // the last action has played out
-        want_fresh(sh, &job.cancel);
-        let frame = latest(sh);
-        let mode = sh.mode.load(Ordering::Relaxed);
-        let change = frame.as_ref().and_then(|f| screen_change(last_frame.as_ref(), f));
-        last_frame = frame.clone();
-
-        let mut user = String::new();
-        if !job.context.is_empty() { user.push_str(&format!("EARLIER SESSIONS:\n{}\n\n", job.context)); }
-        user.push_str(&goal_section(&job.prompt, &goal));
-        let notes = notebook.render();
-        user.push_str(&format!("NOTEBOOK (your own notes, kept across turns):\n{}\n\n", if notes.is_empty() { "(empty)" } else { &notes }));
-        if frame.is_some() {
-            user.push_str(&format!("SCREEN (the attached image, as it is now):\nDisplay: {}\n", display_name(mode)));
-            if let Some(c) = &change { user.push_str(&format!("{c}\n")); }
-            user.push('\n');
-        }
-        // The text page: shown text, or (Applesoft) where messages print
-        // behind graphics. Super hi-res leaves it stale, so it is left out.
-        let shown = mode & vmode::SHR == 0 && mode & (vmode::TEXT | vmode::MIXED) != 0;
-        // Unreadable (a driver that refuses READ_MEM): left out, not fatal.
-        let rows = if shown || (job.listing && mode & vmode::SHR == 0) { read_text_page(tx, results, mode).ok() } else { None };
-        if let Some(rows) = &rows {
-            let (label, body) = if mode & vmode::TEXT != 0 {
-                ("TEXT PAGE (the exact characters on screen, read from memory):", text_block(rows))
-            } else if mode & vmode::MIXED != 0 {
-                ("TEXT PAGE (the 4 text lines below the graphics, read from memory):", text_block(&rows[20..]))
-            } else {
-                ("TEXT PAGE (not displayed now: graphics cover it; messages still print here):", text_block(rows))
-            };
-            user.push_str(&format!("{label}\n{}\n\n", if body.is_empty() { "(blank)".into() } else { body }));
-        }
-        if job.listing {
-            let p = applesoft_program(tx, results)?;
-            // Let what was just typed take effect: a program that stops
-            // within ~2 s (an error, say) is reported stopped, not running.
-            let mut state = applesoft_state(tx, results, rows.as_deref().unwrap_or(&[]))?;
-            for _ in 0..8 {
-                if !state.starts_with("running") { break; }
-                std::thread::sleep(Duration::from_millis(250));
-                let rows = read_text_page(tx, results, mode)?;
-                state = applesoft_state(tx, results, &rows)?;
-            }
-            // An error counts only once the program has stopped: one left on
-            // screen under a running program is stale.
-            error_line = if state.starts_with("running") { None } else {
-                let rows = read_text_page(tx, results, mode)?;
-                rows.iter().rev().find(|l| l.contains("ERROR")).map(|l| l.trim().to_string())
-            };
-            user.push_str(&format!("MACHINE STATE:\nApplesoft: {state}\nProgram in memory (LIST):\n{}\n\n",
-                if p.trim().is_empty() { "(none)" } else { p.trim_end() }));
-        }
-        user.push_str(&format!("HISTORY (your earlier actions and their results; the screen may have changed since):\n{}",
-            if history.is_empty() { "(none)".into() } else { history.render() }));
-        let system = system_prompt(job);
-        let body = add_reasoning(request_body(&job.model, job.max_tokens, Some(&system), &user, frame.as_ref(), Some(&action_schema_with(job.dma, job.line_mode, job.revise))), &job.reasoning);
-        let (mut content, mut reasoning) = (String::new(), String::new());
-        stream(url, &job.api_key, &body, &job.cancel, &mut |c, r| { content.push_str(c); reasoning.push_str(r); })?;
-        if job.cancel.load(Ordering::Relaxed) { return Ok(()); }
-        let reply = answer_text(&content, &reasoning).to_string();
-        eprintln!("[pythia] raw: {}", reply.chars().take(600).collect::<String>().replace('\n', " "));
-        if reply.trim().is_empty() {
-            // The whole budget went to thinking. Ask again, not give up.
-            note(sh, Problem, format!("no answer within max_tokens {}; asking again", job.max_tokens));
-            history.note("(your last turn ran out of tokens while thinking without answering; decide sooner: think briefly, then give one action)");
-            continue;
-        }
-        // Record the model's reasoning for this step (untrusted; history only):
-        // its free-form thinking if any, else the schema's `thought` field.
-        let reason = if !content.trim().is_empty() && !reasoning.trim().is_empty() {
-            reasoning
-        } else {
-            thought_of(&reply).unwrap_or_else(|| reply.clone())
-        };
-        let thought = thought_of(&reply).unwrap_or_default();
-        if let Some(seen) = serde_json::from_str::<serde_json::Value>(reply.trim()).ok().and_then(|v| v["screen"].as_str().map(str::to_string)) {
-            note(sh, Info, format!("sees: {seen}"));
-        }
-        note(sh, Thought, if thought.trim().is_empty() { reason.trim().to_string() } else { thought.trim().to_string() });
-        let _ = tx.send(Event::Reasoning(to_ascii(reason.trim())));
-        let step = match parse_with(&reply, job.line_mode, job.listing) {
-            Ok(step) => step,
-            Err(e) => {
-                // One bad reply shouldn't end the run: tell the model and go on.
-                note(sh, Problem, format!("invalid reply: {e}"));
-                history.note(retry_note(&e));
-                continue;
-            }
-        };
-        note(sh, Action, match &step {
-            Step::Keys(k) => format!("type \"{}\"", typed_text(k)),
-            Step::Done(a) => format!("done: {a}"),
-            Step::Peek(a, n) => format!("peek ${a:06X} {n}"),
-            Step::Wait(n) => format!("wait {n} s"),
-            Step::Note(n) => format!("note: {n}"),
-            Step::Patch(d) => format!("patch notebook:\n{d}"),
-            Step::Revise(g) => format!("revise goal: {g}"),
-            Step::Poke(a, d) => format!("poke ${a:06X} {}", hex(d)),
-        });
-        match step {
-            Step::Done(answer) => {
-                // Not done while the screen shows an error, unless the model
-                // insists (twice in a row).
-                if let Some(err) = error_line.as_ref().filter(|_| turned_back < 2) {
-                    turned_back += 1;
-                    note(sh, Problem, format!("not done: the text screen shows {err}"));
-                    history.note(format!("reported done, but not done: the text screen shows \"{err}\". Fix the program, RUN it, and check again."));
-                    continue;
-                }
-                let _ = tx.send(Event::Tokens { text: to_ascii(&answer), last: true });
-                return Ok(());
-            }
-            Step::Patch(d) => {
-                match notebook.patch(&d) {
-                    Ok(()) => history.push(&thought, "patched the notebook"),
-                    Err(e) => {
-                        note(sh, Problem, format!("patch failed: {e}"));
-                        history.push(&thought, format!("notebook patch failed: {e}"));
-                    }
-                }
-            }
-            // Without the option the schema has no "revise"; a model that
-            // sends one anyway (no constrained decoding) is told so.
-            Step::Revise(_) if !job.revise => {
-                note(sh, Problem, "revise refused: this run keeps the user's goal");
-                history.note(retry_note("revise is not offered in this run: the goal stays as given"));
-            }
-            Step::Revise(g) => {
-                history.push(&thought, format!("revised the goal: {g}"));
-                goal = g;
-            }
-            Step::Note(n) => {
-                notebook.add(&n);
-                history.push(&thought, format!("noted: {}", n.chars().take(60).collect::<String>()));
-            }
-            Step::Wait(n) => {
-                std::thread::sleep(Duration::from_secs(n));
-                history.push(&thought, format!("waited {n} s"));
-            }
-            Step::Peek(addr, len) => {
-                turned_back = 0;
-                let line = match read_mem(tx, results, addr, len) {
-                    Ok(d) => format!("peek ${addr:06X} {len}: {}", hex(&d)),
-                    Err(e) => format!("peek ${addr:06X} {len}: {e}"),
-                };
-                note(sh, Info, line.clone());
-                history.push(&thought, line);
-            }
-            Step::Poke(addr, data) => {
-                turned_back = 0;
-                let line = if addr > 0xFFFF {
-                    format!("poke ${addr:06X}: not done: DMA reaches bank 0 only ($0000-$FFFF)")
-                } else {
-                    let _ = tx.send(Event::Dma { addr: addr as u16, data: data.clone() });
-                    std::thread::sleep(Duration::from_millis(100)); // a few frames for the bus
-                    let now = read_mem(tx, results, addr, data.len() as u16).unwrap_or_default();
-                    if now == data {
-                        format!("poke ${addr:06X} {}: memory now holds it", hex(&data))
-                    } else {
-                        format!("poke ${addr:06X} {}: did NOT take; memory holds {} (the card refuses DMA into $C000-$CFFF)", hex(&data), hex(&now))
-                    }
-                };
-                note(sh, Info, line.clone());
-                history.push(&thought, line);
-            }
-            Step::Keys(keys) => {
-                turned_back = 0;
-                let mut outcome = "executed".to_string();
-                let mut sent = Vec::new();
-                let mut stuck = false;
-                for &k in &keys {
-                    let _ = tx.send(Event::Propose(crate::slot::pythia::Action::KeyInject(k)));
-                    let (verdict, why, _) = results.recv_timeout(Duration::from_secs(60))
-                        .map_err(|_| "no verdict from the driver".to_string())?;
-                    if verdict == 0 { sent.push(k); continue; }
-                    let v = match verdict { 1 => "denied", 2 => "declined by the user", _ => "failed" };
-                    note(sh, Problem, format!("{v}: key {} (reason {why})", key_name(k)));
-                    stuck = verdict == 3 && why == 4;
-                    outcome = format!("{v} at key {}{}", key_name(k), if stuck {
-                        " (input not being read: a program is probably running; press CTRL-C to stop it)"
-                    } else { "" });
-                    if stuck { break; } // the rest of the burst would land wrong
-                }
-                // Nothing read the key even after the driver's hold: rewind
-                // this step and ask again with a fresh look. After REWINDS in
-                // a row, keep the failure so the model can see it (and break
-                // a running program).
-                if stuck && rewinds < REWINDS {
-                    rewinds += 1;
-                    note(sh, Problem, format!("rewind {rewinds}/{REWINDS}: a key wasn't read; asking again"));
-                    continue;
-                }
-                rewinds = 0;
-                history.push(&thought, format!("typed \"{}\": {outcome}", typed_text(&keys)));
-            }
-        }
-    }
-    let _ = tx.send(Event::Tokens { text: b"STEP LIMIT".to_vec(), last: true });
-    Ok(())
+    let cfg = Config {
+        goal: job.prompt.clone(), context: job.context.clone(), max_steps: job.max_steps, max_tokens: job.max_tokens,
+        line_mode: job.line_mode, dma: job.dma, revise: job.revise, notes: job.notes.clone(),
+    };
+    let mut env = HttpEnv { url, job, sh, tx, results };
+    let mut m = Machine::new(cfg);
+    if job.listing { m.run(&mut env, &mut Applesoft::default()) } else { m.run(&mut env, &mut Keyboard::default()) }
 }
 
 /// The frame as the display shows it: each scanline twice (4:3 aspect).
@@ -1110,7 +873,7 @@ fn base64(data: &[u8]) -> String {
 }
 
 /// The IIgs text screen is 7-bit: keep ASCII, turn anything else into '?'.
-fn to_ascii(s: &str) -> Vec<u8> {
+pub(super) fn to_ascii(s: &str) -> Vec<u8> {
     s.chars().map(|c| if c.is_ascii() { c as u8 } else { b'?' }).collect()
 }
 
@@ -1567,6 +1330,26 @@ mod tests {
     #[test]
     fn non_ascii_becomes_question_marks() {
         assert_eq!(to_ascii("caf\u{e9} ok"), b"caf? ok");
+    }
+
+    #[test]
+    fn kill_while_awaiting_a_verdict_is_seen_within_one_poll() {
+        let job = Job {
+            model: "m".into(), max_tokens: 1, max_steps: 1, listing: false, line_mode: false, dma: false, notes: String::new(), api_key: String::new(),
+            reasoning: String::new(), prompt: String::new(), context: String::new(), agent: true, revise: false, cancel: Arc::default(),
+        };
+        let sh = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default() };
+        let (tx, events) = channel();
+        let (_verdicts, results) = channel();
+        let mut env = HttpEnv { url: "http://127.0.0.1:9/v1", job: &job, sh: &sh, tx: &tx, results: &results };
+        let cancel = job.cancel.clone();
+        let killer = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(100)); cancel.store(true, Ordering::Relaxed); });
+        let t = std::time::Instant::now();
+        assert_eq!(env.propose(crate::slot::pythia::Action::KeyInject(b'A')), Err("cancelled".into()));
+        killer.join().unwrap();
+        assert!(t.elapsed() < Duration::from_millis(100 + 2 * 20 + 30), "not the 60 s verdict wait: {:?}", t.elapsed());
+        assert_eq!(env.propose(crate::slot::pythia::Action::KeyInject(b'B')), Err("cancelled".into()));
+        assert_eq!(events.try_iter().count(), 1, "nothing proposed once cancelled");
     }
 
     #[test]

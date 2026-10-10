@@ -47,17 +47,28 @@ Idle -> Observe -> Think -> Act -> Await -> Observe -> ... -> Done | Failed | In
 - **Observe:** builds an `Observation`. That's whatever the profile provides:
   a screenshot, the text page, the Applesoft listing and state, and in P4
   Threadsnake's state.
-- **Think:** one model call, retried within limits. Empty or invalid replies
-  stay in Think, counting retries, as today.
+- **Think:** one model call. An empty or invalid reply goes back to Observe
+  with a retry note in the history, as today's loop does: a fresh look, and
+  one step of the budget spent. The machine counts retries; `max_steps` is
+  the only limit.
 - **Act:** turns the parsed `Step` into card proposals.
 - **Await:** waits for verdicts, with the rewind and turned-back rules of
   today's loop as transitions.
-- **Interrupted:** on cancel or KILL.
+- **Interrupted:** on cancel or KILL. Cancel is checked at every transition
+  and before each proposal, and verdict waits poll it rather than blocking
+  for 60 s, so nothing more is proposed after a cancel or KILL. This is P1's
+  one intended behaviour change; today's loop checked only after the model
+  call.
 
 The **profile** (a trait) holds what differs between targets: the system
-prompt and the action schema, how to observe, and how to execute each step.
-Two profiles exist today, `Applesoft` and `Keyboard`; `Palimpsest` comes in
-P4.
+prompt and the action schema, how to observe, and how the target's own steps
+parse and execute (keys, peek and poke today; exec, eval, state and look in
+P4), each returning an outcome: record a history line, rewind, or retry with
+a note. The machine keeps the steps every target shares (done, note, patch,
+revise, wait) and the turned-back-done rule, which reads only the
+observation's blocking error. A new profile needs no change to the machine.
+Two profiles exist today, `Applesoft` and `Keyboard` (src/slot/pythia/profile.rs);
+`Palimpsest` comes in P4.
 
 Every transition is logged, both to the agent panel and in a `transitions`
 record that tests can read. Behaviour is unchanged: every `tests/ai_card.rs`
@@ -140,7 +151,8 @@ hook, removed in T3, when `serve()` wraps each exec in `try`/`except`.
   - The Applesoft and Keyboard profiles keep the mediated policy unchanged.
   - Full control applies only with the Palimpsest profile and Palimpsest's
     driver.
-- **No behaviour change in P1.** It's a refactor: every existing ai_card
+- **P1 changes no behaviour except the one named in P1** (cancel and KILL
+  checked at every transition). It's a refactor: every existing ai_card
   test and agent behaviour stays as it is, and the transitions record is
   added, not substituted.
 - **No VM re-entry:** `exec`, `eval` and the driver loop follow Threadsnake's
@@ -156,9 +168,11 @@ hook, removed in T3, when `serve()` wraps each exec in `try`/`except`.
 1. **P1:** the whole `tests/ai_card.rs` suite passes unchanged. New unit tests
    drive the machine with a scripted backend (canned replies, no network):
    - the transition sequence for a two-step session
-   - an invalid reply goes back to Think and counts
+   - an invalid reply goes back to Observe (a fresh look, with the retry note
+     in the next request) and spends a step
    - cancel goes to Interrupted
-   - KILL goes to Interrupted with nothing more proposed
+   - KILL goes to Interrupted with nothing more proposed, and a verdict wait
+     sees it within one poll interval
 2. **P2 and P3,** in the emulator, with a scripted backend:
    - EXEC `x = 6*7` then EVAL `x` gives `42`
    - STATE lists `x: int`

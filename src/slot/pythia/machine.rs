@@ -1,0 +1,558 @@
+//! The agent as a state machine: Idle → Observe → Think → Act → Await →
+//! Observe … → Done | Failed | Interrupted. One pass through Observe is one
+//! step of the budget; retries, rewinds and a turned-back `done` each pass
+//! through it again, as the loop always did.
+//!
+//! The machine holds what a session remembers (history, notebook, goal,
+//! done turned back) and the steps any target shares: done, note, patch,
+//! revise, wait. Two seams keep it testable and open to new targets: an
+//! `Env` (everything outside: the model, the card, the screen) and a
+//! `Profile` (what differs per target: the prompt and schema, what to
+//! observe, and how the target's own steps parse and run). A new target is
+//! a new profile; this file doesn't change.
+//!
+//! Every transition is kept in `transitions` and logged to the panel.
+
+use std::time::Duration;
+
+use crate::agent_panel::Kind;
+
+use super::backend::Event;
+use super::history::{History, Notebook};
+use super::http::{answer_text, display_name, screen_change, thought_of, to_ascii, Frame};
+use super::Action;
+
+/// The driver's answer to a proposal: verdict, reason/value, data read.
+pub type Verdict = (u8, u8, Vec<u8>);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State { Idle, Observe, Think, Act, Await, Done, Failed, Interrupted }
+
+/// One move of the machine and why it was made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Transition {
+    pub from: State,
+    pub to: State,
+    pub why: String,
+}
+
+impl std::fmt::Display for Transition {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{:?} -> {:?}", self.from, self.to)?;
+        if !self.why.is_empty() { write!(f, ": {}", self.why)?; }
+        Ok(())
+    }
+}
+
+/// Everything outside the machine: the model, the card and its driver, the
+/// screen, the clock. `HttpEnv` in http.rs is the real one.
+pub trait Env {
+    /// Cancel or KILL: stop at the next transition, propose nothing more.
+    fn cancelled(&self) -> bool;
+    /// A line for the agent panel.
+    fn log(&mut self, kind: Kind, text: String);
+    /// An event for the card (tokens, reasoning, DMA).
+    fn emit(&mut self, ev: Event);
+    /// Propose an action to the card and wait for the driver's verdict.
+    fn propose(&mut self, a: Action) -> Result<Verdict, String>;
+    /// One model call: (content, reasoning content).
+    fn complete(&mut self, system: &str, user: &str, frame: Option<&Frame>, schema: &serde_json::Value) -> Result<(String, String), String>;
+    /// Fold aged-out history into the running summary.
+    fn summarize(&mut self, goal: &str, old: &str) -> Result<String, String>;
+    /// Let the last action play out (the screen holds still).
+    fn settle(&mut self);
+    /// One fresh look: the frame (None without vision) and its display mode.
+    fn look(&mut self) -> (Option<Frame>, u8);
+    fn sleep(&mut self, d: Duration);
+}
+
+/// What a session is configured with, whatever the profile.
+#[derive(Clone, Debug, Default)]
+pub struct Config {
+    /// The user's goal.
+    pub goal: String,
+    /// History context from earlier sessions.
+    pub context: String,
+    pub max_steps: usize,
+    pub max_tokens: u32,
+    /// `type` takes lines, each entered with RETURN; `wait` is offered.
+    pub line_mode: bool,
+    /// Offer peek and poke.
+    pub dma: bool,
+    /// Offer `revise`.
+    pub revise: bool,
+    /// Per-program notes for the system prompt.
+    pub notes: String,
+}
+
+/// The profile's part of a look.
+#[derive(Debug, Default)]
+pub struct Observation {
+    /// Prompt sections between SCREEN and HISTORY.
+    pub text: String,
+    /// An error the target shows; `done` is turned back over it.
+    pub blocking_error: Option<String>,
+}
+
+/// One model decision: a step the machine runs, or the target's own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Step<A> {
+    /// The target's own step, run by the profile.
+    Act(A),
+    /// Let the machine run this many seconds (1-30), then look again.
+    Wait(u64),
+    /// Write to the notebook, kept across turns.
+    Note(String),
+    /// Edit the notebook with unified-diff hunks.
+    Patch(String),
+    /// Restate the goal (only when the run offers it).
+    Revise(String),
+    Done(String),
+}
+
+/// How a target's step came out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// It ran: this line goes into the history.
+    Record(String),
+    /// It didn't take; drop the step without a trace and look again.
+    Rewind(String),
+    /// The model should choose again: this note goes into the history.
+    Retry(String),
+}
+
+/// What differs between targets.
+pub trait Profile {
+    /// The target's own steps.
+    type Act;
+    fn system_prompt(&self, cfg: &Config) -> String;
+    fn schema(&self, cfg: &Config) -> serde_json::Value;
+    /// Read what the model should see beyond the screenshot.
+    fn observe(&mut self, env: &mut dyn Env, cfg: &Config, mode: u8) -> Result<Observation, String>;
+    /// The model's reply as one step.
+    fn parse(&self, reply: &str, cfg: &Config) -> Result<Step<Self::Act>, String>;
+    /// The step as the panel shows it.
+    fn describe(&self, act: &Self::Act) -> String;
+    /// Run the step (proposals and verdicts); `Err` fails the session.
+    fn execute(&mut self, env: &mut dyn Env, act: Self::Act) -> Result<Outcome, String>;
+}
+
+/// History line telling the model its last reply couldn't be used.
+pub(super) fn retry_note(err: &str) -> String {
+    format!("your last reply was invalid ({err}); reply with one valid action")
+}
+
+/// The goal lines of a step's prompt: once revised, the model's version
+/// leads and the user's stays beside it.
+pub(super) fn goal_section(original: &str, current: &str) -> String {
+    if current == original { return format!("GOAL: {original}\n\n"); }
+    format!("GOAL (as you revised it): {current}\nORIGINAL GOAL (the user's, which you answer to): {original}\n\n")
+}
+
+/// After a step: look again (with why), or the session has ended.
+enum Flow { Again(String), End }
+
+pub struct Machine {
+    pub cfg: Config,
+    pub state: State,
+    /// Every transition so far, oldest first.
+    pub transitions: Vec<Transition>,
+    /// Passes through Observe: the steps spent of `max_steps`.
+    pub steps: usize,
+    /// Replies that were empty or unusable, sent back to the model.
+    pub retries: u32,
+    history: History,
+    notebook: Notebook,
+    /// The goal as the model may have revised it.
+    goal: String,
+    last_frame: Option<Frame>,
+    /// The error the target shows this step, and how many `done`s in a row
+    /// were turned back over one.
+    blocking_error: Option<String>,
+    turned_back: u32,
+}
+
+impl Machine {
+    pub fn new(cfg: Config) -> Self {
+        let goal = cfg.goal.clone();
+        Machine {
+            cfg, state: State::Idle, transitions: Vec::new(), steps: 0, retries: 0, history: History::default(),
+            notebook: Notebook::default(), goal, last_frame: None, blocking_error: None, turned_back: 0,
+        }
+    }
+
+    /// Run the session to its end. `Err` only for a failure the card should
+    /// hear about; an interrupted session ends quietly.
+    pub fn run<P: Profile>(&mut self, env: &mut dyn Env, profile: &mut P) -> Result<(), String> {
+        let mut why = String::from("goal set");
+        while self.steps < self.cfg.max_steps {
+            if env.cancelled() { self.go(env, State::Interrupted, "cancelled"); return Ok(()); }
+            self.go(env, State::Observe, &why);
+            self.steps += 1;
+            match self.step(env, profile) {
+                Ok(Flow::Again(w)) => why = w,
+                Ok(Flow::End) => return Ok(()),
+                // A cancel cuts a wait or a stream short; what it cut is no failure.
+                Err(_) if env.cancelled() => { self.go(env, State::Interrupted, "cancelled"); return Ok(()); }
+                Err(e) => { self.go(env, State::Failed, &e); return Err(e); }
+            }
+        }
+        self.go(env, State::Failed, "step limit");
+        env.emit(Event::Tokens { text: b"STEP LIMIT".to_vec(), last: true });
+        Ok(())
+    }
+
+    fn go(&mut self, env: &mut dyn Env, to: State, why: &str) {
+        let t = Transition { from: self.state, to, why: why.to_string() };
+        env.log(Kind::State, t.to_string());
+        self.transitions.push(t);
+        self.state = to;
+    }
+
+    /// One step from Observe: look, think, act, await; or a retry.
+    fn step<P: Profile>(&mut self, env: &mut dyn Env, profile: &mut P) -> Result<Flow, String> {
+        if self.history.needs_compaction() {
+            env.log(Kind::Info, "compacting history into a summary".into());
+            let goal = self.goal.clone();
+            self.history.compact(|old| env.summarize(&goal, old));
+        }
+        // Settle, then one fresh look; everything below describes that moment.
+        if !self.history.is_empty() { env.settle(); } // the last action has played out
+        let (frame, mode) = env.look();
+        let change = frame.as_ref().and_then(|f| screen_change(self.last_frame.as_ref(), f));
+        self.last_frame = frame.clone();
+
+        let cfg = &self.cfg;
+        let mut user = String::new();
+        if !cfg.context.is_empty() { user.push_str(&format!("EARLIER SESSIONS:\n{}\n\n", cfg.context)); }
+        user.push_str(&goal_section(&cfg.goal, &self.goal));
+        let notes = self.notebook.render();
+        user.push_str(&format!("NOTEBOOK (your own notes, kept across turns):\n{}\n\n", if notes.is_empty() { "(empty)" } else { &notes }));
+        if frame.is_some() {
+            user.push_str(&format!("SCREEN (the attached image, as it is now):\nDisplay: {}\n", display_name(mode)));
+            if let Some(c) = &change { user.push_str(&format!("{c}\n")); }
+            user.push('\n');
+        }
+        let obs = profile.observe(env, cfg, mode)?;
+        self.blocking_error = obs.blocking_error;
+        user.push_str(&obs.text);
+        user.push_str(&format!("HISTORY (your earlier actions and their results; the screen may have changed since):\n{}",
+            if self.history.is_empty() { "(none)".into() } else { self.history.render() }));
+
+        self.go(env, State::Think, "");
+        let cfg = &self.cfg;
+        let (content, reasoning) = env.complete(&profile.system_prompt(cfg), &user, frame.as_ref(), &profile.schema(cfg))?;
+        if env.cancelled() { return Err("cancelled".into()); }
+        let reply = answer_text(&content, &reasoning).to_string();
+        eprintln!("[pythia] raw: {}", reply.chars().take(600).collect::<String>().replace('\n', " "));
+        if reply.trim().is_empty() {
+            // The whole budget went to thinking. Ask again, not give up.
+            env.log(Kind::Problem, format!("no answer within max_tokens {}; asking again", cfg.max_tokens));
+            self.history.note("(your last turn ran out of tokens while thinking without answering; decide sooner: think briefly, then give one action)");
+            self.retries += 1;
+            return Ok(Flow::Again(format!("retry {}: no answer", self.retries)));
+        }
+        // Record the model's reasoning for this step (untrusted; history only):
+        // its free-form thinking if any, else the schema's `thought` field.
+        let reason = if !content.trim().is_empty() && !reasoning.trim().is_empty() {
+            reasoning
+        } else {
+            thought_of(&reply).unwrap_or_else(|| reply.clone())
+        };
+        let thought = thought_of(&reply).unwrap_or_default();
+        if let Some(seen) = serde_json::from_str::<serde_json::Value>(reply.trim()).ok().and_then(|v| v["screen"].as_str().map(str::to_string)) {
+            env.log(Kind::Info, format!("sees: {seen}"));
+        }
+        env.log(Kind::Thought, if thought.trim().is_empty() { reason.trim().to_string() } else { thought.trim().to_string() });
+        env.emit(Event::Reasoning(to_ascii(reason.trim())));
+        let step = match profile.parse(&reply, cfg) {
+            Ok(step) => step,
+            Err(e) => {
+                // One bad reply shouldn't end the run: tell the model and go on.
+                env.log(Kind::Problem, format!("invalid reply: {e}"));
+                self.history.note(retry_note(&e));
+                self.retries += 1;
+                return Ok(Flow::Again(format!("retry {}: invalid reply", self.retries)));
+            }
+        };
+        let action = match &step {
+            Step::Act(a) => profile.describe(a),
+            Step::Done(a) => format!("done: {a}"),
+            Step::Wait(n) => format!("wait {n} s"),
+            Step::Note(n) => format!("note: {n}"),
+            Step::Patch(d) => format!("patch notebook:\n{d}"),
+            Step::Revise(g) => format!("revise goal: {g}"),
+        };
+        self.go(env, State::Act, action.lines().next().unwrap_or(""));
+        env.log(Kind::Action, action);
+        self.act(env, profile, step, &thought)
+    }
+
+    /// Carry out one step: the shared ones here, the target's by its profile.
+    fn act<P: Profile>(&mut self, env: &mut dyn Env, profile: &mut P, step: Step<P::Act>, thought: &str) -> Result<Flow, String> {
+        let again = |why: &str| Ok(Flow::Again(why.to_string()));
+        match step {
+            Step::Done(answer) => {
+                // Not done while the target shows an error, unless the model
+                // insists (twice in a row).
+                if let Some(err) = self.blocking_error.as_ref().filter(|_| self.turned_back < 2) {
+                    self.turned_back += 1;
+                    env.log(Kind::Problem, format!("not done: the text screen shows {err}"));
+                    self.history.note(format!("reported done, but not done: the text screen shows \"{err}\". Fix the program, RUN it, and check again."));
+                    return again(&format!("done turned back: {err}"));
+                }
+                self.go(env, State::Done, &answer);
+                env.emit(Event::Tokens { text: to_ascii(&answer), last: true });
+                Ok(Flow::End)
+            }
+            Step::Patch(d) => match self.notebook.patch(&d) {
+                Ok(()) => { self.history.push(thought, "patched the notebook"); again("patched") }
+                Err(e) => {
+                    env.log(Kind::Problem, format!("patch failed: {e}"));
+                    self.history.push(thought, format!("notebook patch failed: {e}"));
+                    again("patch failed")
+                }
+            },
+            // Without the option the schema has no "revise"; a model that
+            // sends one anyway (no constrained decoding) is told so.
+            Step::Revise(_) if !self.cfg.revise => {
+                env.log(Kind::Problem, "revise refused: this run keeps the user's goal".into());
+                self.history.note(retry_note("revise is not offered in this run: the goal stays as given"));
+                again("revise refused")
+            }
+            Step::Revise(g) => {
+                self.history.push(thought, format!("revised the goal: {g}"));
+                self.goal = g;
+                again("goal revised")
+            }
+            Step::Note(n) => {
+                self.notebook.add(&n);
+                self.history.push(thought, format!("noted: {}", n.chars().take(60).collect::<String>()));
+                again("noted")
+            }
+            Step::Wait(n) => {
+                env.sleep(Duration::from_secs(n));
+                self.history.push(thought, format!("waited {n} s"));
+                again("waited")
+            }
+            Step::Act(a) => {
+                self.turned_back = 0;
+                self.go(env, State::Await, "");
+                match profile.execute(env, a)? {
+                    Outcome::Record(line) => { self.history.push(thought, line); again("done by the target") }
+                    Outcome::Rewind(why) => again(&why),
+                    Outcome::Retry(note) => { self.history.note(note); again("refused by the target") }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::slot::pythia::profile::{Applesoft, Keyboard};
+    use crate::slot::vmode;
+    use std::collections::VecDeque;
+    use State::*;
+
+    /// Canned model replies and verdicts; records what the machine did.
+    #[derive(Default)]
+    struct Script {
+        replies: VecDeque<String>,
+        /// The user prompt of each model call.
+        asked: Vec<String>,
+        /// Verdicts for KEY_INJECT, in order; (0, 0) once they run out.
+        keys: VecDeque<(u8, u8)>,
+        proposals: Vec<Action>,
+        events: Vec<Event>,
+        log: Vec<(Kind, String)>,
+        cancelled: bool,
+        /// Cancel once this many replies have been given.
+        cancel_after_replies: Option<usize>,
+        /// KILL while the n'th proposal awaits its verdict.
+        kill_at_proposal: Option<usize>,
+        mode: u8,
+    }
+
+    impl Script {
+        fn new(replies: &[&str]) -> Self {
+            Script { replies: replies.iter().map(|r| r.to_string()).collect(), ..Self::default() }
+        }
+    }
+
+    impl Env for Script {
+        fn cancelled(&self) -> bool { self.cancelled }
+        fn log(&mut self, kind: Kind, text: String) { self.log.push((kind, text)); }
+        fn emit(&mut self, ev: Event) { self.events.push(ev); }
+        fn propose(&mut self, a: Action) -> Result<Verdict, String> {
+            assert!(!self.cancelled, "proposed {a:?} after cancel");
+            self.proposals.push(a.clone());
+            if self.kill_at_proposal == Some(self.proposals.len()) {
+                self.cancelled = true;
+                return Err("cancelled".into());
+            }
+            Ok(match a {
+                Action::ReadMem { len, .. } => (0, 0, vec![0xA0; len as usize]),
+                _ => { let (v, why) = self.keys.pop_front().unwrap_or((0, 0)); (v, why, vec![]) }
+            })
+        }
+        fn complete(&mut self, _s: &str, user: &str, _f: Option<&Frame>, _sc: &serde_json::Value) -> Result<(String, String), String> {
+            let r = self.replies.pop_front().ok_or("the script ran out")?;
+            self.asked.push(user.to_string());
+            if self.cancel_after_replies == Some(self.asked.len()) { self.cancelled = true; }
+            Ok((r, String::new()))
+        }
+        fn summarize(&mut self, _g: &str, _o: &str) -> Result<String, String> { Ok("summary".into()) }
+        fn settle(&mut self) {}
+        fn look(&mut self) -> (Option<Frame>, u8) { (None, self.mode) }
+        fn sleep(&mut self, _d: Duration) {}
+    }
+
+    fn cfg() -> Config {
+        Config { goal: "show system information".into(), max_steps: 8, max_tokens: 100, line_mode: true, ..Config::default() }
+    }
+
+    fn path(m: &Machine) -> Vec<(State, State)> {
+        m.transitions.iter().map(|t| (t.from, t.to)).collect()
+    }
+
+    const KEY_I: &str = r#"{"screen":"s","thought":"open it","do":"key","input":["I"]}"#;
+    const DONE: &str = r#"{"screen":"s","thought":"t","do":"done","input":["Shown on screen."]}"#;
+
+    #[test]
+    fn a_two_step_session_observes_thinks_acts_awaits_then_ends_done() {
+        let mut env = Script::new(&[KEY_I, DONE]);
+        let mut m = Machine::new(cfg());
+        assert_eq!(m.run(&mut env, &mut Keyboard::default()), Ok(()));
+        assert_eq!(path(&m), [
+            (Idle, Observe), (Observe, Think), (Think, Act), (Act, Await), (Await, Observe),
+            (Observe, Think), (Think, Act), (Act, Done),
+        ]);
+        assert_eq!(m.state, Done);
+        assert_eq!(m.steps, 2);
+        assert_eq!(env.proposals, [Action::KeyInject(b'I')]);
+        assert_eq!(env.events.last(), Some(&Event::Tokens { text: b"Shown on screen.".to_vec(), last: true }));
+        assert!(env.asked[1].contains(r#"typed "I": executed"#), "{}", env.asked[1]);
+        // Each transition reaches the panel too.
+        let states: Vec<&String> = env.log.iter().filter(|(k, _)| *k == Kind::State).map(|(_, t)| t).collect();
+        assert_eq!(states.len(), m.transitions.len());
+        assert!(states[0].starts_with("Idle -> Observe"), "{states:?}");
+    }
+
+    #[test]
+    fn an_invalid_reply_looks_again_with_a_retry_note_and_spends_a_step() {
+        let mut env = Script::new(&[r#"{"screen":"s","thought":"t","do":"teleport","input":["x"]}"#, DONE]);
+        env.mode = vmode::TEXT;
+        let mut m = Machine::new(cfg());
+        assert_eq!(m.run(&mut env, &mut Keyboard::default()), Ok(()));
+        assert_eq!((m.retries, m.steps), (1, 2));
+        assert_eq!(&path(&m)[..4], [(Idle, Observe), (Observe, Think), (Think, Observe), (Observe, Think)]);
+        assert!(m.transitions[2].why.contains("retry 1"), "{}", m.transitions[2]);
+        // The next request carries the note and a fresh read of the screen.
+        assert!(env.asked[1].contains("your last reply was invalid"), "{}", env.asked[1]);
+        assert!(env.asked[1].contains("TEXT PAGE"));
+        let reads = env.proposals.iter().filter(|a| matches!(a, Action::ReadMem { .. })).count();
+        assert_eq!(reads, 12, "the text page (6 reads) read once per look");
+        assert_eq!(m.state, Done);
+    }
+
+    #[test]
+    fn an_empty_reply_is_a_retry_too() {
+        let mut env = Script::new(&["", DONE]);
+        let mut m = Machine::new(cfg());
+        assert_eq!(m.run(&mut env, &mut Keyboard::default()), Ok(()));
+        assert_eq!(m.retries, 1);
+        assert_eq!(path(&m)[2], (Think, Observe));
+        assert!(env.asked[1].contains("ran out of tokens"));
+    }
+
+    #[test]
+    fn cancel_goes_to_interrupted_and_proposes_nothing_more() {
+        let mut env = Script::new(&[KEY_I, DONE]);
+        env.cancel_after_replies = Some(1);
+        let mut m = Machine::new(cfg());
+        assert_eq!(m.run(&mut env, &mut Keyboard::default()), Ok(()), "an interrupted run ends quietly");
+        assert_eq!(path(&m), [(Idle, Observe), (Observe, Think), (Think, Interrupted)]);
+        assert!(env.proposals.is_empty());
+        assert!(env.events.iter().all(|e| !matches!(e, Event::Tokens { .. })), "{:?}", env.events);
+    }
+
+    #[test]
+    fn kill_during_a_burst_goes_to_interrupted_with_nothing_more_proposed() {
+        let mut env = Script::new(&[r#"{"screen":"s","thought":"t","do":"type","input":["RUN"]}"#, DONE]);
+        env.kill_at_proposal = Some(2); // KILL while U awaits its verdict
+        let mut m = Machine::new(cfg());
+        assert_eq!(m.run(&mut env, &mut Keyboard::default()), Ok(()));
+        assert_eq!(env.proposals, [Action::KeyInject(b'R'), Action::KeyInject(b'U')], "N and RETURN never proposed");
+        assert_eq!(m.state, Interrupted);
+        assert_eq!(path(&m).last(), Some(&(Await, Interrupted)));
+    }
+
+    #[test]
+    fn a_stuck_key_rewinds_from_await_and_the_step_leaves_no_history() {
+        let mut env = Script::new(&[r#"{"screen":"s","thought":"t","do":"type","input":["QRS"]}"#, DONE]);
+        env.keys = [(0, 0), (3, 4)].into(); // R isn't read
+        let mut m = Machine::new(Config { line_mode: false, ..cfg() });
+        assert_eq!(m.run(&mut env, &mut Keyboard::default()), Ok(()));
+        assert_eq!(env.proposals, [Action::KeyInject(b'Q'), Action::KeyInject(b'R')], "the rest of the burst dropped");
+        assert_eq!(path(&m)[4], (Await, Observe));
+        assert!(m.transitions[4].why.contains("rewind 1/3"), "{}", m.transitions[4]);
+        assert!(env.asked[1].ends_with("HISTORY (your earlier actions and their results; the screen may have changed since):\n(none)"), "{}", env.asked[1]);
+    }
+
+    #[test]
+    fn the_step_limit_ends_failed_with_step_limit() {
+        let mut env = Script::new(&[KEY_I, KEY_I]);
+        let mut m = Machine::new(Config { max_steps: 2, ..cfg() });
+        assert_eq!(m.run(&mut env, &mut Keyboard::default()), Ok(()));
+        assert_eq!(path(&m).last(), Some(&(Await, Failed)));
+        assert_eq!(m.transitions.last().unwrap().why, "step limit");
+        assert_eq!(env.events.last(), Some(&Event::Tokens { text: b"STEP LIMIT".to_vec(), last: true }));
+    }
+
+    #[test]
+    fn a_model_error_ends_failed_and_is_reported() {
+        let mut env = Script::new(&[]);
+        let mut m = Machine::new(cfg());
+        assert_eq!(m.run(&mut env, &mut Keyboard::default()), Err("the script ran out".into()));
+        assert_eq!(path(&m).last(), Some(&(Think, Failed)));
+    }
+
+    #[test]
+    fn done_over_an_error_on_screen_is_turned_back_twice_then_taken() {
+        // Applesoft with ?SYNTAX ERROR on the text page, at the ] prompt.
+        struct Basic(Script);
+        impl Env for Basic {
+            fn cancelled(&self) -> bool { false }
+            fn log(&mut self, k: Kind, t: String) { self.0.log(k, t) }
+            fn emit(&mut self, e: Event) { self.0.emit(e) }
+            fn propose(&mut self, a: Action) -> Result<Verdict, String> {
+                let Action::ReadMem { addr, len } = a else { return self.0.propose(a) };
+                let mut d = vec![0xA0; len as usize];
+                match addr {
+                    0x67 => d = vec![0x01, 0x08, 0x01, 0x08], // no program
+                    0x75 => d = vec![0x00, 0xFF],
+                    0x25 => d = vec![1],
+                    a if a == crate::pythia_host::WAITING as u32 => d = vec![0xFF],
+                    0xE0_0400 => { for (i, c) in "?SYNTAX ERROR".bytes().enumerate() { d[i] = c | 0x80; } d[0x80] = b']' | 0x80; }
+                    _ => {}
+                }
+                Ok((0, 0, d))
+            }
+            fn complete(&mut self, s: &str, u: &str, f: Option<&Frame>, sc: &serde_json::Value) -> Result<(String, String), String> { self.0.complete(s, u, f, sc) }
+            fn summarize(&mut self, g: &str, o: &str) -> Result<String, String> { self.0.summarize(g, o) }
+            fn settle(&mut self) {}
+            fn look(&mut self) -> (Option<Frame>, u8) { (None, vmode::TEXT) }
+            fn sleep(&mut self, _d: Duration) {}
+        }
+        let mut env = Basic(Script::new(&[DONE, DONE, DONE]));
+        let mut m = Machine::new(cfg());
+        assert_eq!(m.run(&mut env, &mut Applesoft::default()), Ok(()));
+        let backs: Vec<&Transition> = m.transitions.iter().filter(|t| (t.from, t.to) == (Act, Observe)).collect();
+        assert_eq!(backs.len(), 2, "{:?}", m.transitions);
+        assert!(backs[0].why.contains("?SYNTAX ERROR"), "{}", backs[0]);
+        assert!(env.0.asked[1].contains("reported done, but not done"));
+        assert_eq!(m.state, Done);
+    }
+}

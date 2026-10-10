@@ -39,6 +39,11 @@ pub mod history;
 /// TcpStream + rustls on a worker thread: not in the browser.
 #[cfg(not(target_arch = "wasm32"))]
 pub mod http;
+/// The agent loop as a state machine, and its keyboard targets.
+#[cfg(not(target_arch = "wasm32"))]
+pub mod machine;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod profile;
 use backend::{Backend, Echo, Event, Request};
 
 pub const VERSION: u8 = 1;

@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 /// What a log entry is; it picks the colour.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind { Thought, Action, Problem, End, Info }
+pub enum Kind { Thought, Action, Problem, End, Info, State }
 
 /// Entries the agent thread appends and the window drains.
 pub type AgentLog = Arc<Mutex<VecDeque<(Kind, String)>>>;
@@ -42,7 +42,7 @@ impl Panel {
 
     /// Add an entry, word-wrapped; a blank line separates entries.
     pub fn push(&mut self, kind: Kind, text: &str, height: usize) {
-        let prefix = match kind { Kind::Thought => "", Kind::Action => "> ", Kind::Problem => "! ", Kind::End => "= ", Kind::Info => "" };
+        let prefix = match kind { Kind::Thought => "", Kind::Action => "> ", Kind::Problem => "! ", Kind::End => "= ", Kind::Info => "", Kind::State => "" };
         for (i, para) in format!("{prefix}{text}").lines().enumerate() {
             let indent = if i == 0 { "" } else { "  " };
             for l in wrap(&format!("{indent}{para}"), self.cols) { self.lines.push((kind, l)); }
@@ -141,6 +141,7 @@ impl Panel {
                 Kind::Problem => 0xFF7A6E,
                 Kind::End => 0xFFD25E,
                 Kind::Info => 0x6EB4FF,
+                Kind::State => 0x5A6470,
             };
             for (c, ch) in line.bytes().enumerate() {
                 for gy in 0..8 {
