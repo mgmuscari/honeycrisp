@@ -1,13 +1,13 @@
 //! The keyboard targets: `Keyboard` (any program) and `Applesoft`. Both act
-//! through keys, plus peek and poke with DMA; Applesoft also reads its
-//! program and run state each step.
+//! through keys, plus peek and poke with DMA; Keyboard also has the mouse,
+//! and Applesoft reads its program and run state each step.
 
 use std::time::Duration;
 
 use crate::agent_panel::Kind;
 use crate::slot::vmode;
 
-use super::http::{action_schema_with, display_name, parse_with, screen_change, system_prompt_for, text_block, text_rows, Frame, Step as Parsed};
+use super::http::{action_schema_mouse, display_name, parse_with, screen_change, system_prompt_for, text_block, text_rows, Frame, Pointer, Step as Parsed};
 use super::machine::{Blocking, Config, Env, Observation, Outcome, Profile, Step};
 use super::Action;
 
@@ -19,6 +19,8 @@ pub enum KeyAct {
     Peek(u32, u16),
     /// Write bytes at an address by DMA (needs the switch and the grant).
     Poke(u32, Vec<u8>),
+    /// A mouse action, at points of the screenshot.
+    Mouse(Pointer),
 }
 
 /// Consecutive stuck-key rewinds before the failure is kept in the history.
@@ -29,11 +31,18 @@ pub const REWINDS: u32 = 3;
 #[derive(Default)]
 struct Hands {
     rewinds: u32,
+    /// Where the agent last put the pointer (framebuffer pixels), and
+    /// whether it holds the button there.
+    at: Option<(u16, u16)>,
+    held: bool,
 }
 
 impl Hands {
     fn parse(reply: &str, cfg: &Config, applesoft: bool) -> Result<Step<KeyAct>, String> {
         Ok(match parse_with(reply, cfg.line_mode, applesoft)? {
+            // A model without constrained decoding may send one anyway.
+            Parsed::Pointer(_) if applesoft => return Err("the mouse is not offered here: use the keyboard".into()),
+            Parsed::Pointer(p) => Step::Act(KeyAct::Mouse(p)),
             Parsed::Keys(k) => Step::Act(KeyAct::Keys(k)),
             Parsed::Peek(a, n) => Step::Act(KeyAct::Peek(a, n)),
             Parsed::Poke(a, d) => Step::Act(KeyAct::Poke(a, d)),
@@ -50,11 +59,59 @@ impl Hands {
             KeyAct::Keys(k) => format!("type \"{}\"", typed_text(k)),
             KeyAct::Peek(a, n) => format!("peek ${a:06X} {n}"),
             KeyAct::Poke(a, d) => format!("poke ${a:06X} {}", hex(d)),
+            KeyAct::Mouse(p) => match p {
+                Pointer::Move(x, y) => format!("move {x} {y}"),
+                Pointer::Click(x, y) => format!("click {x} {y}"),
+                Pointer::Double(x, y) => format!("double {x} {y}"),
+                Pointer::Drag(x1, y1, x2, y2) => format!("drag {x1} {y1} to {x2} {y2}"),
+                Pointer::Down(at) => at.map_or("down".into(), |(x, y)| format!("down {x} {y}")),
+                Pointer::Up(at) => at.map_or("up".into(), |(x, y)| format!("up {x} {y}")),
+            },
         }
+    }
+
+    /// A mouse action as MOUSE_TO steps (framebuffer x, y, button): each a
+    /// pointer move, then a button edge, which the driver delivers in turn.
+    fn mouse_steps(&self, p: &Pointer) -> Result<Vec<(u16, u16, bool)>, String> {
+        let fb = |x: u16, y: u16| (x, y / 2); // the screenshot doubles scanlines
+        let here = |at: Option<(u16, u16)>, what: &str| at.map(|(x, y)| fb(x, y)).or(self.at)
+            .ok_or_else(|| format!("{what}: the pointer hasn't been put anywhere yet: give x y"));
+        Ok(match *p {
+            Pointer::Move(x, y) => { let (x, y) = fb(x, y); vec![(x, y, self.held)] }
+            Pointer::Click(x, y) => { let (x, y) = fb(x, y); vec![(x, y, false), (x, y, true), (x, y, false)] }
+            Pointer::Double(x, y) => {
+                let (x, y) = fb(x, y);
+                vec![(x, y, false), (x, y, true), (x, y, false), (x, y, true), (x, y, false)]
+            }
+            Pointer::Drag(x1, y1, x2, y2) => {
+                let ((x1, y1), (x2, y2)) = (fb(x1, y1), fb(x2, y2));
+                vec![(x1, y1, false), (x1, y1, true), (x2, y2, true), (x2, y2, false)]
+            }
+            Pointer::Down(at) => { let (x, y) = here(at, "down")?; vec![(x, y, true)] }
+            Pointer::Up(at) => { let (x, y) = here(at, "up")?; vec![(x, y, false)] }
+        })
     }
 
     fn execute(&mut self, env: &mut dyn Env, act: KeyAct) -> Result<Outcome, String> {
         match act {
+            KeyAct::Mouse(p) => {
+                let steps = match self.mouse_steps(&p) {
+                    Ok(s) => s,
+                    Err(e) => return Ok(Outcome::Retry(super::machine::retry_note(&e))),
+                };
+                let mut outcome = "executed".to_string();
+                for (x, y, button) in steps {
+                    let (verdict, why, _) = env.propose(Action::MouseTo { x, y, button })?;
+                    if verdict != 0 {
+                        let v = match verdict { 1 => "denied", 2 => "declined by the user", _ => "failed" };
+                        env.panel(Kind::Problem, format!("{v}: mouse to {x},{y} (reason {why})"));
+                        outcome = format!("{v} (reason {why}){}", if verdict == 3 && why == 4 { ": nothing is reading the mouse" } else { "" });
+                        break;
+                    }
+                    (self.at, self.held) = (Some((x, y)), button);
+                }
+                Ok(Outcome::Record(format!("{}: {outcome}", Self::describe(&KeyAct::Mouse(p)))))
+            }
             KeyAct::Peek(addr, len) => {
                 let line = match read_mem(env, addr, len) {
                     Ok(d) => format!("peek ${addr:06X} {len}: {}", hex(&d)),
@@ -118,8 +175,9 @@ struct Sight {
 
 impl Sight {
     /// Settle (the last action plays out), one fresh look: the frame, its
-    /// display mode, and the SCREEN section.
-    fn look(&mut self, env: &mut dyn Env, settle: bool) -> (Option<Frame>, u8, String) {
+    /// display mode, and the SCREEN section (with where the guest's mouse
+    /// pointer is, when `pointer` and the guest keeps one).
+    fn look(&mut self, env: &mut dyn Env, settle: bool, pointer: bool) -> (Option<Frame>, u8, String) {
         if settle { env.settle(); }
         let (frame, mode) = env.look();
         let change = frame.as_ref().and_then(|f| screen_change(self.last_frame.as_ref(), f));
@@ -127,6 +185,9 @@ impl Sight {
         let mut text = String::new();
         if frame.is_some() {
             text.push_str(&format!("SCREEN (the attached image, as it is now):\nDisplay: {}\n", display_name(mode)));
+            if let Some((x, y)) = pointer.then(|| guest_pointer(env, mode)).flatten() {
+                text.push_str(&format!("Mouse pointer: x {x}, y {y}\n"));
+            }
             if let Some(c) = &change { text.push_str(&format!("{c}\n")); }
             text.push('\n');
         }
@@ -145,15 +206,15 @@ impl Profile for Keyboard {
     type Act = KeyAct;
 
     fn system_prompt(&self, cfg: &Config) -> String {
-        system_prompt_for(false, cfg.line_mode, cfg.dma, cfg.revise, &cfg.notes)
+        system_prompt_for(false, cfg.line_mode, cfg.dma, cfg.revise, &cfg.notes, true)
     }
 
     fn schema(&self, cfg: &Config) -> serde_json::Value {
-        action_schema_with(cfg.dma, cfg.line_mode, cfg.revise)
+        action_schema_mouse(cfg.dma, cfg.line_mode, cfg.revise, true)
     }
 
     fn observe(&mut self, env: &mut dyn Env, _cfg: &Config, settle: bool) -> Result<Observation, String> {
-        let (frame, mode, mut text) = self.sight.look(env, settle);
+        let (frame, mode, mut text) = self.sight.look(env, settle, true);
         // Unreadable (a driver that refuses READ_MEM): left out, not fatal.
         let rows = if shown(mode) { read_text_page(env, mode).ok() } else { None };
         text.push_str(&rows.map(|r| text_page_section(&r, mode)).unwrap_or_default());
@@ -183,15 +244,15 @@ impl Profile for Applesoft {
     type Act = KeyAct;
 
     fn system_prompt(&self, cfg: &Config) -> String {
-        system_prompt_for(true, cfg.line_mode, cfg.dma, cfg.revise, &cfg.notes)
+        system_prompt_for(true, cfg.line_mode, cfg.dma, cfg.revise, &cfg.notes, false)
     }
 
     fn schema(&self, cfg: &Config) -> serde_json::Value {
-        action_schema_with(cfg.dma, cfg.line_mode, cfg.revise)
+        action_schema_mouse(cfg.dma, cfg.line_mode, cfg.revise, false)
     }
 
     fn observe(&mut self, env: &mut dyn Env, _cfg: &Config, settle: bool) -> Result<Observation, String> {
-        let (frame, mode, mut text) = self.sight.look(env, settle);
+        let (frame, mode, mut text) = self.sight.look(env, settle, false);
         // Messages print to the text page behind graphics, so it is read
         // unless super hi-res has left it stale.
         let rows = if mode & vmode::SHR == 0 { read_text_page(env, mode).ok() } else { None };
@@ -229,6 +290,21 @@ impl Profile for Applesoft {
     fn execute(&mut self, env: &mut dyn Env, act: KeyAct) -> Result<Outcome, String> {
         self.hands.execute(env, act)
     }
+}
+
+/// Where the guest's mouse pointer is, in the screenshot's pixels: GS/OS
+/// keeps it in the slot 4 mouse screen holes ($047C/$057C X, $04FC/$05FC Y)
+/// in super hi-res pixels, 320-pixel units on a 320-mode line. None outside
+/// super hi-res, or when it can't be read.
+fn guest_pointer(env: &mut dyn Env, mode: u8) -> Option<(u16, u16)> {
+    use crate::video::{BORDER_X, BORDER_Y};
+    if mode & vmode::SHR == 0 { return None; }
+    let lo = read_mem(env, 0x047C, 0x81).ok()?; // $047C X lo .. $04FC Y lo
+    let hi = read_mem(env, 0x057C, 0x81).ok()?;
+    let (x, y) = (u16::from_le_bytes([*lo.first()?, *hi.first()?]), u16::from_le_bytes([*lo.get(0x80)?, *hi.get(0x80)?]));
+    let scb = *read_mem(env, 0xE1_9D00 + y.min(199) as u32, 1).ok()?.first()?;
+    let x = if scb & 0x80 != 0 { x } else { 2 * x };
+    Some((BORDER_X as u16 + x, 2 * (BORDER_Y as u16 + y)))
 }
 
 /// Whether the display shows the text page (text, or mixed); super hi-res

@@ -580,6 +580,84 @@ mod tests {
         assert_eq!(env.framed, [false, false, false]);
     }
 
+    fn mouse_moves(env: &Script) -> Vec<(u16, u16, bool)> {
+        env.proposals.iter().filter_map(|a| match a { Action::MouseTo { x, y, button } => Some((*x, *y, *button)), _ => None }).collect()
+    }
+
+    fn mouse_reply(d: &str, input: &str) -> String {
+        serde_json::json!({"screen":"s","thought":"t","do":d,"input":[input]}).to_string()
+    }
+
+    #[test]
+    fn mouse_actions_become_pointer_moves_and_button_edges_in_framebuffer_pixels() {
+        // Screenshot y is twice the framebuffer's (scanlines doubled).
+        let replies = [mouse_reply("click", "120 80"), mouse_reply("double", "200 100"), mouse_reply("drag", "10 20 30 40"),
+            mouse_reply("down", ""), mouse_reply("move", "50 60"), mouse_reply("up", ""), DONE.into()];
+        let mut env = Script::new(&replies.iter().map(String::as_str).collect::<Vec<_>>());
+        let mut m = Machine::new(cfg());
+        assert_eq!(m.run(&mut env, &mut Keyboard::default()), Ok(()));
+        assert_eq!(mouse_moves(&env), [
+            (120, 40, false), (120, 40, true), (120, 40, false),
+            (200, 50, false), (200, 50, true), (200, 50, false), (200, 50, true), (200, 50, false),
+            (10, 10, false), (10, 10, true), (30, 20, true), (30, 20, false),
+            (30, 20, true), (50, 30, true), (50, 30, false),
+        ], "down and up act where the pointer is; a move keeps the button held");
+        assert!(env.asked[1].contains("click 120 80: executed"), "{}", env.asked[1]);
+    }
+
+    #[test]
+    fn down_before_the_pointer_was_put_anywhere_asks_for_a_point() {
+        let replies = [mouse_reply("down", ""), DONE.into()];
+        let mut env = Script::new(&replies.iter().map(String::as_str).collect::<Vec<_>>());
+        let mut m = Machine::new(cfg());
+        assert_eq!(m.run(&mut env, &mut Keyboard::default()), Ok(()));
+        assert!(mouse_moves(&env).is_empty());
+        assert!(env.asked[1].contains("give x y"), "{}", env.asked[1]);
+    }
+
+    #[test]
+    fn applesoft_offers_no_mouse() {
+        let replies = [mouse_reply("click", "120 80"), DONE.into()];
+        let mut env = Script::new(&replies.iter().map(String::as_str).collect::<Vec<_>>());
+        let mut m = Machine::new(cfg());
+        assert_eq!(m.run(&mut env, &mut Applesoft::default()), Ok(()));
+        assert!(mouse_moves(&env).is_empty());
+        assert_eq!(m.retries, 1);
+    }
+
+    #[test]
+    fn in_super_hires_the_model_is_told_where_the_pointer_is() {
+        // GS/OS keeps the pointer in the mouse screen holes; (200, 100) on a
+        // 640-mode line is (232, 232) in the screenshot.
+        struct Desktop(Script);
+        impl Env for Desktop {
+            fn cancelled(&self) -> bool { false }
+            fn panel(&mut self, k: Kind, t: String) { self.0.panel(k, t) }
+            fn emit(&mut self, e: Event) { self.0.emit(e) }
+            fn propose(&mut self, a: Action) -> Result<Verdict, String> {
+                let Action::ReadMem { addr, len } = a else { return self.0.propose(a) };
+                self.0.proposals.push(a);
+                let mut d = vec![0; len as usize];
+                match addr {
+                    0x047C => { d[0] = 200; d[0x80] = 100; }
+                    0xE1_9D00 => d.fill(0x80),
+                    a if a == 0xE1_9D00 + 100 => d[0] = 0x80,
+                    _ => {}
+                }
+                Ok((0, 0, d))
+            }
+            fn complete(&mut self, s: &str, u: &str, f: Option<&Frame>, sc: &serde_json::Value) -> Result<(String, String), String> { self.0.complete(s, u, f, sc) }
+            fn summarize(&mut self, g: &str, o: &str) -> Result<String, String> { self.0.summarize(g, o) }
+            fn settle(&mut self) {}
+            fn look(&mut self) -> (Option<Frame>, u8) { (Some((vec![0; 4], 2, 2)), vmode::SHR) }
+            fn sleep(&mut self, _d: Duration) {}
+        }
+        let mut env = Desktop(Script::new(&[DONE]));
+        let mut m = Machine::new(cfg());
+        assert_eq!(m.run(&mut env, &mut Keyboard::default()), Ok(()));
+        assert!(env.0.asked[0].contains("Display: super hi-res graphics\nMouse pointer: x 232, y 232\n"), "{}", env.0.asked[0]);
+    }
+
     #[test]
     fn done_over_an_error_on_screen_is_turned_back_twice_then_taken() {
         // Applesoft with ?SYNTAX ERROR on the text page, at the ] prompt.

@@ -335,12 +335,19 @@ fn action_schema_for(dma: bool, line_mode: bool) -> serde_json::Value {
     action_schema_with(dma, line_mode, false)
 }
 
-pub(super) fn action_schema_with(dma: bool, line_mode: bool, revise: bool) -> serde_json::Value {
+#[cfg(test)]
+fn action_schema_with(dma: bool, line_mode: bool, revise: bool) -> serde_json::Value {
+    action_schema_mouse(dma, line_mode, revise, false)
+}
+
+/// The schema, with the mouse's kinds when `mouse`.
+pub(super) fn action_schema_mouse(dma: bool, line_mode: bool, revise: bool, mouse: bool) -> serde_json::Value {
     // Four flat fields, all required, no unions: some providers mis-decode
     // anyOf (the thought said "press RETURN", the action came out done "x"),
     // and with many optional fields the model typed its screen description.
     // `input` means one thing per `do` (see `parse`).
     let mut kinds = vec!["type", "key"];
+    if mouse { kinds.extend(["move", "click", "double", "drag", "down", "up"]); }
     if dma { kinds.extend(["peek", "poke"]); }
     if line_mode { kinds.push("wait"); }
     kinds.extend(["note", "patch"]);
@@ -393,17 +400,21 @@ fn chat(url: &str, job: &Job, sh: &Shared, tx: &Sender<Event>) -> Result<(), Str
 /// program; Applesoft, DMA and per-program notes added as given.
 #[cfg(test)]
 fn system_prompt(job: &Job) -> String {
-    system_prompt_for(job.listing, job.line_mode, job.dma, job.revise, &job.notes)
+    system_prompt_for(job.listing, job.line_mode, job.dma, job.revise, &job.notes, false)
 }
 
 /// The system prompt for a run that offers these: `listing` (Applesoft),
-/// line mode, DMA, goal revision, and the program's notes.
-pub(super) fn system_prompt_for(listing: bool, line_mode: bool, dma: bool, revise: bool, notes: &str) -> String {
+/// line mode, DMA, goal revision, the program's notes, and the mouse.
+pub(super) fn system_prompt_for(listing: bool, line_mode: bool, dma: bool, revise: bool, notes: &str, mouse: bool) -> String {
     let mut p = String::from("You operate an Apple IIgs computer. Each turn you are presented with:\n\
 - SCREEN: one screenshot of the Apple IIgs display as it is now (the attached image), its display mode, \
 and whether it changed since your last action.\n\
 - TEXT PAGE: when the display shows text, the exact characters on the screen, read from memory. \
 Trust it over your reading of the image for any text; use the image for graphics.\n");
+    if mouse {
+        p.push_str("  Points on the screen are pixels of this screenshot, 704 x 464: x across from its left edge, \
+y down from its top. In super hi-res you are also told where the mouse pointer is.\n");
+    }
     if listing {
         p.push_str("- MACHINE STATE: whether Applesoft is running, and the BASIC program in memory as LIST shows it. \
 Trust it over what you remember typing.\n");
@@ -412,7 +423,12 @@ Trust it over what you remember typing.\n");
 - HISTORY: your earlier actions and their results, oldest first. It is the past: \
 never assume the screen still shows what it showed before.\n\n\
 You act through commands of your own: ");
-    p.push_str(if dma { "the keyboard, and reading and writing memory.\n\n" } else { "the keyboard.\n\n" });
+    p.push_str(match (mouse, dma) {
+        (false, false) => "the keyboard.\n\n",
+        (false, true) => "the keyboard, and reading and writing memory.\n\n",
+        (true, false) => "the keyboard and the mouse.\n\n",
+        (true, true) => "the keyboard, the mouse, and reading and writing memory.\n\n",
+    });
     p.push_str("Reply with one JSON object of four fields: \"screen\" (what this image shows now, read fresh), \
 \"thought\" (briefly: what to do next and why), \"do\" (the kind of action), and \"input\" (a list of strings: \
 its argument, one line per string):\n");
@@ -424,6 +440,17 @@ Only what to type: commands, never descriptions.\n");
         p.push_str("- do \"type\": input is the text to type (a newline is RETURN).\n");
     }
     p.push_str("- do \"key\": input is one key: a character, or RETURN, ESC, SPACE, CTRL-C, LEFT, RIGHT.\n");
+    if mouse {
+        p.push_str("- do \"move\": input is \"x y\", a point of the screenshot: move the mouse pointer there.\n\
+- do \"click\": input is \"x y\": move there, press and release the button: select an icon, press a button, \
+bring a window forward, put the cursor in a text field.\n\
+- do \"double\": input is \"x y\": double-click there: open an icon (a disk, folder, document or application).\n\
+- do \"drag\": input is \"x1 y1 x2 y2\": press at the first point, move to the second with the button held, \
+release there: move an icon or a window, drag a scroll bar.\n\
+- do \"down\" and do \"up\": press or release the button where the pointer is (input empty, or \"x y\" to move \
+there first). Menus open only while the button is held: down on a menu's title in the menu bar, look at \
+the menu, then up on the item you want (up away from the menu chooses nothing).\n");
+    }
     if dma {
         p.push_str("- do \"peek\": input is a hex address and a hex length, e.g. \"$0400 28\" (40 bytes): reads up to $F0 bytes \
 (E1:2000 for other banks).\n\
@@ -452,12 +479,16 @@ after your action, the machine may still be busy: wait rather than repeat it.");
     // Persistence, with an honest account of what the card can reach.
     p.push_str("\n\nDo not stop until the goal is reached: done ends the session for good, and nothing \
 resumes it. ");
-    p.push_str(if dma {
-        "Your only reach into the machine is the keyboard and memory (peek and poke): "
-    } else {
-        "Your only reach into the machine is the keyboard. "
+    p.push_str(match (mouse, dma) {
+        (false, false) => "Your only reach into the machine is the keyboard. ",
+        (false, true) => "Your only reach into the machine is the keyboard and memory (peek and poke): ",
+        (true, false) => "Your only reach into the machine is the keyboard and the mouse. ",
+        (true, true) => "Your only reach into the machine is the keyboard, the mouse and memory (peek and poke): ",
     });
-    p.push_str("you cannot reset or restart the machine, power it off, use the mouse, or change disks. \
+    p.push_str(if mouse { "you cannot reset or restart the machine, power it off, or change disks. " } else {
+        "you cannot reset or restart the machine, power it off, use the mouse, or change disks. "
+    });
+    p.push_str("\
 When stuck, change approach rather than repeat: re-read the screen and text page, press ESC or RETURN \
 to dismiss a prompt or menu, wait if the machine is busy, try a different command");
     p.push_str(if listing { ", or press CTRL-C to stop a running BASIC program." } else { "." });
@@ -497,6 +528,39 @@ pub(super) enum Step {
     /// Restate the goal (only when the run offers it).
     Revise(String),
     Done(String),
+    /// A mouse action (only when the run offers the mouse).
+    Pointer(Pointer),
+}
+
+/// A mouse action, at points of the screenshot the model sees (704 x 464:
+/// the framebuffer with its scanlines doubled).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Pointer {
+    Move(u16, u16),
+    Click(u16, u16),
+    Double(u16, u16),
+    Drag(u16, u16, u16, u16),
+    /// Press or release, where the pointer is, or after moving to a point.
+    Down(Option<(u16, u16)>),
+    Up(Option<(u16, u16)>),
+}
+
+/// The screenshot's size: the framebuffer, scanlines doubled.
+pub const SHOT_W: u16 = crate::video::FB_W as u16;
+pub const SHOT_H: u16 = 2 * crate::video::FB_H as u16;
+
+/// "x y" (any separators) → points of the screenshot, `n` numbers.
+fn points(input: &str, n: &[usize]) -> Result<Vec<u16>, String> {
+    let v: Vec<u16> = input.split(|c: char| !c.is_ascii_digit()).filter(|t| !t.is_empty()).filter_map(|t| t.parse().ok()).collect();
+    if !n.contains(&v.len()) {
+        return Err(format!("{input:?}: give {} numbers, x then y, pixels of the screenshot", n.iter().map(|k| k.to_string()).collect::<Vec<_>>().join(" or ")));
+    }
+    for xy in v.chunks(2) {
+        if xy[0] >= SHOT_W || xy[1] >= SHOT_H {
+            return Err(format!("point {} {} is outside the screenshot ({SHOT_W} x {SHOT_H})", xy[0], xy[1]));
+        }
+    }
+    Ok(v)
 }
 
 /// "$0400", "0x0400", "0400", "E1:2000", "$E1/2000" → 24-bit address.
@@ -575,6 +639,7 @@ pub(super) fn parse_with(content: &str, line_mode: bool, applesoft: bool) -> Res
             "wait" => f["seconds"] = serde_json::json!(input.split(|c: char| !c.is_ascii_digit()).find(|t| !t.is_empty()).and_then(|t| t.parse::<u64>().ok())),
             "done" => f["answer"] = serde_json::json!(lines.iter().map(|l| l.trim()).collect::<Vec<_>>().join(" ")),
             "note" | "patch" => f["note"] = serde_json::json!(input),
+            "move" | "click" | "double" | "drag" | "down" | "up" => f["point"] = serde_json::json!(lines.join(" ")),
             "revise" => f["goal"] = serde_json::json!(lines.iter().map(|l| l.trim()).collect::<Vec<_>>().join(" ").trim()),
             "peek" | "poke" => {
                 let flat = lines.join(" ");
@@ -654,6 +719,21 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
             Some(g) => Ok(Step::Revise(g.to_string())),
             None => Err("a revised goal with nothing in it".into()),
         },
+        Some(d @ ("move" | "click" | "double" | "drag" | "down" | "up")) => {
+            let input = v["point"].as_str().unwrap_or("");
+            let at = |n: &[usize]| points(input, n);
+            Ok(Step::Pointer(match d {
+                "move" => { let p = at(&[2])?; Pointer::Move(p[0], p[1]) }
+                "click" => { let p = at(&[2])?; Pointer::Click(p[0], p[1]) }
+                "double" => { let p = at(&[2])?; Pointer::Double(p[0], p[1]) }
+                "drag" => { let p = at(&[4])?; Pointer::Drag(p[0], p[1], p[2], p[3]) }
+                _ => {
+                    let p = at(&[0, 2])?;
+                    let p = (p.len() == 2).then(|| (p[0], p[1]));
+                    if d == "down" { Pointer::Down(p) } else { Pointer::Up(p) }
+                }
+            }))
+        }
         Some("wait") => Ok(Step::Wait(v["seconds"].as_u64().unwrap_or(2).clamp(1, 30))),
         Some("peek") => {
             let len = v["len"].as_u64().filter(|&n| (1..=240).contains(&n)).ok_or("peek length must be 1-F0 (hex)")?;
@@ -1216,6 +1296,36 @@ mod tests {
         h.frame(&[1, 2, 3], 3, 1);
         assert!(!h.shared.want.load(Ordering::Relaxed));
         assert_eq!(h.shared.latest.lock().unwrap().as_ref().unwrap().0, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn mouse_actions_parse_as_points_in_the_screenshot() {
+        let p = |d: &str, i: serde_json::Value| parse(&serde_json::json!({"screen":"s","thought":"t","do":d,"input":i}).to_string(), true);
+        assert_eq!(p("click", serde_json::json!(["120 80"])), Ok(Step::Pointer(Pointer::Click(120, 80))));
+        assert_eq!(p("double", serde_json::json!(["(120, 80)"])), Ok(Step::Pointer(Pointer::Double(120, 80))), "any separators");
+        assert_eq!(p("move", serde_json::json!(["703", "463"])), Ok(Step::Pointer(Pointer::Move(703, 463))), "split across lines");
+        assert_eq!(p("drag", serde_json::json!(["10 20 300 400"])), Ok(Step::Pointer(Pointer::Drag(10, 20, 300, 400))));
+        assert_eq!(p("down", serde_json::json!([])), Ok(Step::Pointer(Pointer::Down(None))));
+        assert_eq!(p("up", serde_json::json!(["5 6"])), Ok(Step::Pointer(Pointer::Up(Some((5, 6))))));
+        assert!(p("click", serde_json::json!(["704 10"])).is_err(), "outside the 704 x 464 screenshot");
+        assert!(p("click", serde_json::json!(["10 464"])).is_err());
+        assert!(p("click", serde_json::json!(["the trash"])).is_err());
+        assert!(p("drag", serde_json::json!(["1 2 3"])).is_err());
+    }
+
+    #[test]
+    fn the_mouse_is_offered_only_where_asked() {
+        let kinds = |mouse| action_schema_mouse(false, true, false, mouse)["properties"]["do"]["enum"].clone();
+        assert_eq!(kinds(true), serde_json::json!(["type", "key", "move", "click", "double", "drag", "down", "up", "wait", "note", "patch", "done"]));
+        assert_eq!(kinds(false), action_schema_with(false, true, false)["properties"]["do"]["enum"]);
+        let with = system_prompt_for(false, true, false, false, "", true);
+        let without = system_prompt_for(false, true, false, false, "", false);
+        assert!(without.contains("use the mouse, or change disks"), "{without}");
+        assert!(!with.contains("use the mouse"), "{with}");
+        assert!(with.contains("do \"click\"") && with.contains("do \"double\"") && with.contains("do \"drag\""));
+        assert!(with.contains("704 x 464"), "the coordinates are the screenshot's");
+        assert!(with.contains("Your only reach into the machine is the keyboard and the mouse."), "{with}");
+        assert!(with.contains("held"), "menus open while the button is held");
     }
 
     #[test]
