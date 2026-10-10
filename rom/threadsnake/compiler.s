@@ -2029,9 +2029,10 @@ cp_args:
         inc a
         sta 1,s
         and #$00FF
-        cmp #$00FF
+        cmp #253                ; (the stack holds them: until T2's *args)
         bcc @more
-        jmp cp_syntax
+        ldx #e_manyargs & $FFFF
+        jml ts_raise_l
 @more:  lda tk
         cmp #T_COMMA
         bne @close
@@ -2087,31 +2088,54 @@ cp_args:
         lda #1
         rts
 
-; Items up to the closing token A, then BUILD_LIST / BUILD_TUPLE (X).
-; For a tuple, one item without a comma is just that item, in brackets.
-; Entry A16 I16, tk = the first token after the opening bracket; exit
-; A16 I16, past the closing one.
+; Items up to the closing token A, then BUILD_LIST / BUILD_TUPLE (X)
+; of them; (a) alone is the item itself. Past CP_CHUNK items the stack
+; would outgrow a frame's one-byte depth: the first CP_CHUNK make a list
+; and each one after is LIST_APPEND 0 to it (a tuple's list becomes one
+; at the end, LIST_TO_TUPLE), as CPython's big displays do (mailbox #45).
+; Entry A16 I16; exit A16 I16.
+CP_CHUNK   = 16
 cp_items:
-        pha                     ; 5,s: the closing token
-        phx                     ; 3,s: the opcode
+        pha                     ; 7,s: the closing token
+        phx                     ; 5,s: the opcode
         lda #0
-        pha                     ; 1,s: items so far
+        pha                     ; 3,s: chunked (a list is on the stack)
+        pha                     ; 1,s: items so far (not yet in it)
 @l:     lda tk
-        cmp 5,s
+        cmp 7,s
         beq @end
         lda #0
         jsr cp_expr
-        lda 1,s
+        lda 3,s
+        beq @count
+        lda #OP_LIST_APPEND     ; one more into the list
+        ldx #0
+        jsr cp_emit_op8
+        lda #-1
+        jsr cp_stack
+        bra @sep
+@count: lda 1,s
         inc a
         sta 1,s
-        lda tk
+        cmp #CP_CHUNK           ; the stack is full enough: a list
+        bcc @sep
+        tax
+        lda #OP_BUILD_LIST
+        jsr cp_emit_op16
+        lda #1-CP_CHUNK
+        jsr cp_stack
+        lda #1
+        sta 3,s
+@sep:   lda tk
         cmp #T_COMMA
         bne @last
         jsr lx_next
         bra @l
-@last:  lda 5,s                 ; no comma: this was the last
+@last:  lda 7,s                 ; no comma: this was the last
         jsr cp_expect
         lda 3,s
+        bne @build
+        lda 5,s
         cmp #OP_BUILD_TUPLE
         bne @build
         lda 1,s
@@ -2120,20 +2144,39 @@ cp_items:
         pla                     ; (a): the item itself
         pla
         pla
+        pla
         rts
 @end:   jsr lx_next
-@build: lda 3,s
-        plx
-        phx
+@build: lda 3,s                 ; chunked: a tuple's list becomes one
+        beq @plain
+        lda 5,s
+        cmp #OP_BUILD_TUPLE
+        bne @done
+        lda #OP_LIST_TO_TUPLE
+        jsr cp_emit
+        bra @done
+@plain: lda 1,s
+        tax
+        lda 5,s
         jsr cp_emit_op16
-        pla
+        lda 1,s
         eor #$FFFF              ; the items become one
         inc a
         inc a
         jsr cp_stack
+@done:  pla
+        pla
         pla
         pla
         rts
+
+; Emit opcode A with the one-byte operand X.
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+cp_emit_op8:
+        phx
+        jsr cp_emit
+        pla
+        jmp cp_emit
 
 ; After '{': a dict display, {} or {k: v, ...} (BUILD_MAP), or a set
 ; display, {a, ...} (BUILD_SET); trailing commas allowed.
@@ -2159,7 +2202,13 @@ cp_brace:
 @comp:  jsr cp_comp
         lda #T_RBRACE
         jmp cp_expect
-@disp:  lda cu_code
+@disp:  jsr cp_brace_scan        ; a set of more than CP_CHUNK simple
+        cpx #1                  ; constants: one tuple constant (as
+        bne @ndisp              ; CPython folds them)
+        cmp #CP_CHUNK+1
+        bcc @ndisp
+        jmp cp_set_fold
+@ndisp: lda cu_code
         pha
         lda #0
         jsr cp_expr
@@ -2167,11 +2216,13 @@ cp_brace:
         cmp #T_COLON
         bne @set
         pla
-        bra @dict
-@set:   pla                     ; a set: 3,s all constants so far,
-        jsr cp_is_const         ; 1,s the items so far
-        lda #0
+        brl @dict
+@set:   pla                     ; a set: 5,s all constants so far, 3,s
+        jsr cp_is_const         ; chunked (a set on the stack), 1,s the
+        lda #0                  ; items so far (not yet in it)
         rol a
+        pha
+        lda #0
         pha
         lda #1
         pha
@@ -2182,7 +2233,27 @@ cp_brace:
         lda tk
         cmp #T_RBRACE
         beq @send
-        lda cu_code
+        lda 3,s                 ; past CP_CHUNK: the first make a set,
+        bne @sadd               ; each after is SET_ADD 0
+        lda 1,s
+        cmp #CP_CHUNK
+        bcc @sitem
+        tax
+        lda #OP_BUILD_SET
+        jsr cp_emit_op16
+        lda #1-CP_CHUNK
+        jsr cp_stack
+        lda #1
+        sta 3,s
+@sadd:  lda #0
+        jsr cp_expr
+        lda #OP_SET_ADD
+        ldx #0
+        jsr cp_emit_op8
+        lda #-1
+        jsr cp_stack
+        bra @sl
+@sitem: lda cu_code
         pha
         lda #0
         jsr cp_expr
@@ -2190,18 +2261,24 @@ cp_brace:
         jsr cp_is_const
         bcs @k
         lda #0
-        sta 3,s
-@k:     pla
+        sta 5,s
+@k:     lda 1,s
         inc a
-        pha
+        sta 1,s
         bra @sl
 @send:  lda #T_RBRACE
         jsr cp_expect
-        lda 1,s                 ; 3 or more constants: CPython's layout
+        lda 3,s                 ; chunked: the set is there
+        beq @snot
+        pla
+        pla
+        pla
+        rts
+@snot:  lda 1,s                 ; 3 or more constants: CPython's layout
         tax                     ; (op_build_set)
         cpx #3
         bcc @plain
-        lda 3,s
+        lda 5,s
         beq @plain
         txa
         ora #$8000
@@ -2210,18 +2287,38 @@ cp_brace:
         jsr cp_emit_op16
         pla
         plx
+        plx
         pha
-        bra @tail
-@dict:  lda #0                  ; a dict: the pairs so far
+        brl @tail
+@dict:  lda #0                  ; a dict: 3,s chunked, 1,s the pairs so far
+        pha                     ; (not yet in it)
         pha
 @dl:    lda #T_COLON
         jsr cp_expect
         lda #0
         jsr cp_expr
-        pla
+        lda 3,s
+        beq @dcount
+        lda #OP_MAP_ADD         ; into the dict
+        ldx #0
+        jsr cp_emit_op8
+        lda #-2
+        jsr cp_stack
+        bra @dsep
+@dcount:
+        lda 1,s
         inc a
-        pha
-        lda tk
+        sta 1,s
+        cmp #CP_CHUNK           ; past CP_CHUNK pairs: a dict of them,
+        bcc @dsep               ; MAP_ADD 0 for each after
+        tax
+        lda #OP_BUILD_MAP
+        jsr cp_emit_op16
+        lda #1-2*CP_CHUNK
+        jsr cp_stack
+        lda #1
+        sta 3,s
+@dsep:  lda tk
         cmp #T_COMMA
         bne @dend
         jsr lx_next
@@ -2233,18 +2330,194 @@ cp_brace:
         bra @dl
 @dend:  lda #T_RBRACE
         jsr cp_expect
-        lda 1,s
+        lda 3,s
+        beq @dnot
+        pla
+        pla
+        rts
+@dnot:  lda 1,s
         tax
         lda #OP_BUILD_MAP
         jsr cp_emit_op16
-        lda 1,s                 ; (the items are twice the pairs)
+        pla                     ; (the items are twice the pairs)
         asl a
-        sta 1,s
+        plx
+        pha
 @tail:  pla                     ; the items become one
         eor #$FFFF
         inc a
         inc a
         jmp cp_stack
+
+; Look ahead over a display's items from tk (just after '{'): A = how
+; many, X = 1 when each is one simple constant (a number, -number, str,
+; None, True, False), 2 when the first is followed by ':' (a dict), else
+; 0. The lexer goes back.
+; Entry A16 I16; exit A16 I16. p1, p2 clobbered.
+cp_brace_scan:
+        lda f:lx_tokp
+        pha                     ; 11,s: the items' depth
+        jsr lx_mark
+        phy                     ; 9,s 7,s 5,s: here, to come back to
+        phx
+        pha
+        lda #1
+        pha                     ; 3,s: all simple so far (2: a dict)
+        lda #0
+        pha                     ; 1,s: items
+@item:  lda tk
+        cmp #T_RBRACE
+        bne @it0
+        brl @end
+@it0:
+        cmp #T_MINUS
+        bne @lit
+        jsr lx_next
+        lda tk
+        cmp #T_INT
+        bne @other
+@lit:   cmp #T_INT
+        beq @one
+        cmp #T_STR
+        beq @one
+        cmp #T_KW+KW_NONE
+        beq @one
+        cmp #T_KW+KW_TRUE
+        beq @one
+        cmp #T_KW+KW_FALSE
+        bne @other
+@one:   jsr lx_next
+        lda tk
+        cmp #T_COMMA
+        beq @next
+        cmp #T_RBRACE
+        beq @next
+@other: lda #0                  ; not one simple constant: to its end
+        sta 3,s
+@skip:  lda tk
+        cmp #T_EOF
+        beq @end
+        cmp #T_NEWLINE
+        beq @end
+        lda f:lx_tokp
+        cmp 11,s
+        bne @deep               ; inside brackets of its own
+        lda tk
+        cmp #T_COMMA
+        beq @next
+        cmp #T_RBRACE
+        beq @next
+        cmp #T_COLON
+        bne @deep
+        lda 1,s                 ; ':' after the first item: a dict
+        bne @deep
+        lda #2
+        sta 3,s
+        bra @end
+@deep:  jsr lx_next
+        bra @skip
+@next:  lda 1,s
+        inc a
+        sta 1,s
+        lda tk
+        cmp #T_RBRACE
+        beq @end
+        jsr lx_next
+        brl @item
+@end:   lda 9,s                 ; back to the start
+        tay
+        lda 7,s
+        tax
+        lda 5,s
+        jsr lx_seek
+        pla                     ; Y = items, X = the flags
+        tay
+        pla
+        tax
+        pla
+        pla
+        pla
+        pla
+        tya
+        rts
+
+; A set display of A > CP_CHUNK simple constants (cp_brace_scan) at tk:
+; CPython folds it into one constant, from which BUILD_SET's way lays it
+; out. Here: the items compile to LOAD_CONSTs, which are read back into
+; a tuple constant and taken away again; SET_CONSTS makes the set from
+; the tuple as op_build_set does from constants on the stack.
+; Entry A16 I16; exit A16 I16.
+cp_set_fold:
+        lda cu_max              ; (the stack never holds them all)
+        pha
+        lda cu_depth
+        pha
+        lda cu_code
+        pha                     ; 1,s: where the items' code starts
+@l:     lda #0
+        jsr cp_expr
+        lda tk
+        cmp #T_COMMA
+        bne @close
+        jsr lx_next
+        lda tk
+        cmp #T_RBRACE
+        bne @l
+@close: lda #T_RBRACE
+        jsr cp_expect
+        lda cu_code             ; the items: 3 bytes each
+        sec
+        sbc 1,s
+        ldx #0
+@div:   cmp #3
+        bcc @n
+        sbc #3
+        inx
+        bra @div
+@n:     txa
+        jsl tp_new_l            ; p0: the tuple (filled before any more
+        lda 1,s                 ; allocation)
+        tax
+        ldy #8
+@c:     cpx cu_code
+        beq @made
+        phx
+        phy
+        lda f:cp_code+1,x       ; constant k: at cu_k0 + 4k in bank 4
+        asl a
+        asl a
+        clc
+        adc cu_k0
+        tax
+        lda f:cp_consts & $FF0000,x
+        ply
+        sta [p0],y
+        phy
+        lda f:(cp_consts & $FF0000)+2,x
+        ply
+        iny
+        iny
+        sta [p0],y
+        iny
+        iny
+        plx
+        inx
+        inx
+        inx
+        bra @c
+@made:  pla                     ; the items' code goes
+        sta cu_code
+        pla
+        sta cu_depth
+        pla
+        sta cu_max
+        lda p0
+        sta t0
+        lda p0+2
+        sta t0+2
+        jsr cp_load_const
+        lda #OP_SET_CONSTS
+        jmp cp_emit
 
 ; Carry set when the code from A to here is one LOAD_CONST.
 ; Entry A16 I16; exit A16 I16. A, X clobbered.
@@ -2275,28 +2548,55 @@ cp_exprlist_more:
         cmp #T_COMMA
         beq @tuple
         rts
-@tuple: lda #1
-        pha                     ; items so far
+@tuple: lda #0                  ; 3,s: chunked (a list on the stack)
+        pha
+        lda #1
+        pha                     ; 1,s: items so far (not yet in it)
 @more:  jsr lx_next
         jsr cp_starts
         bcc @end
         lda #0
         jsr cp_expr
-        pla
+        lda 3,s                 ; (past CP_CHUNK: into a list, as cp_items)
+        beq @count
+        lda #OP_LIST_APPEND
+        ldx #0
+        jsr cp_emit_op8
+        lda #-1
+        jsr cp_stack
+        bra @sep
+@count: lda 1,s
         inc a
-        pha
-        lda tk
+        sta 1,s
+        cmp #CP_CHUNK
+        bcc @sep
+        tax
+        lda #OP_BUILD_LIST
+        jsr cp_emit_op16
+        lda #1-CP_CHUNK
+        jsr cp_stack
+        lda #1
+        sta 3,s
+@sep:   lda tk
         cmp #T_COMMA
         beq @more
-@end:   lda #OP_BUILD_TUPLE
-        plx
-        phx
+@end:   lda 3,s
+        beq @plain
+        pla
+        pla
+        lda #OP_LIST_TO_TUPLE
+        jmp cp_emit
+@plain: lda 1,s
+        tax
+        lda #OP_BUILD_TUPLE
         jsr cp_emit_op16
         pla
         eor #$FFFF
         inc a
         inc a
-        jmp cp_stack
+        jsr cp_stack
+        pla
+        rts
 
 ; What is inside x[...]: an expression list, or a slice, start:stop or
 ; start:stop:step, each part optional (None), built by BUILD_SLICE.

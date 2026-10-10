@@ -167,11 +167,18 @@ Pinned by `tests/threadsnake/deep_unary.py` and `tests/threadsnake/targets_33.py
 
 One function may refer to names about 1000 times (the compiler's table of
 name references holds 1024 until the function ends) and the bytecode of
-all units being compiled must fit 48 KB; past that, `MemoryError: the
-program is too big to compile`. A module's top level has no name-reference
-limit.
+all units being compiled must fit 48 KB, and their constants 4,096
+(ints and None, True, False are shared; each str literal is one); past
+that, `MemoryError: the program is too big to compile`. A module's top
+level has no name-reference limit. A display (list, tuple, set or dict)
+may be as long as those allow: big ones build in chunks of 16 items, as
+CPython's do, and a big set of simple constants folds into one constant
+as CPython's does (its order then is CPython's). A call takes at most 252
+arguments (`SyntaxError: a call has more than 252 arguments`) until
+Tier 2's `*args`.
 
-Pinned by `tests/threadsnake/toobig.py`.
+Pinned by `tests/threadsnake/toobig.py`, `tests/threadsnake/consts_4097.py`
+and `tests/threadsnake/args_253.py`.
 
 ## 384 KB or more
 

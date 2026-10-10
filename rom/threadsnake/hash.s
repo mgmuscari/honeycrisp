@@ -2249,6 +2249,52 @@ bi_hash:
 op_build_map:
         lda #TY_DICT
         bra hs_op
+
+; [tuple] -> [set] for a constant set display too big for the stack
+; (compiler.s cp_set_fold): its items, in order, to a frozenset, then as
+; op_build_set's constant path from there.
+op_set_consts:
+        lda #TY_FROZENSET
+        jsr ht_new
+        jsr hb_begin
+        lda #$0000
+        pha                     ; 1,s: the next item
+@l:     jsr vm_peek_t0          ; the tuple
+        ldy #4
+        lda [t0],y
+        cmp 1,s
+        beq @all
+        lda 1,s
+        asl a
+        asl a
+        adc #8
+        tay
+        lda [t0],y
+        tax
+        iny
+        iny
+        lda [t0],y
+        sta t0+2
+        stx t0
+        jsr held_t3
+        jsr ht_add
+        lda 1,s
+        inc a
+        sta 1,s
+        bra @l
+@all:   pla
+        lda #TY_FROZENSET       ; made again, and into a set: as
+        jsr hs_again            ; op_build_set's constants
+        jsr hs_add_entries
+        jsr gc_drop
+        lda #TY_SET
+        jsr hs_again
+        jsr hs_update
+        jsr gc_drop
+        jsr hb_end
+        jsr gc_drop
+        jsr vm_drop
+        jmp vm_push_r0_1
 ; [a ... n] -> [{a, ... n}] (BUILD_SET n). With bit 15 of n set (three
 ; or more constants), the items go to a frozenset first, and the set is
 ; made from that, as CPython's compiler does it (a frozenset constant and

@@ -187,6 +187,13 @@ measurement.
   hidden builtins (`<keysort>`, ...) through LOAD_GLOBAL in `nm_globals`.
   When module dicts replace `nm_globals`, the prelude needs a module of its
   own, or must resolve those names through the builtins dict.
+- **Long lines compile superlinearly (from T1, mailbox #50):** a line of
+  500 plain terms takes 341 frames, and a 1,000-item display about 500.
+  The likely root is slice 1's quadratic constant deduplication (a linear
+  search per constant; docs/reviews/palimpsest-python.md, "Tier 1: what to
+  plan for"). Generated data files and big literal tables, which T6
+  imports, are where it bites: make constant dedup a hash in T6, next to
+  T1's chunked displays.
 
 ### Host tool
 

@@ -376,6 +376,7 @@ op_gt:  .byte ">",0
 op_ge:  .byte ">=",0
 
 e_memory: .byte "MemoryError",0
+e_manyargs: .byte "SyntaxError: a call has more than 252 arguments (Threadsnake's limit until Tier 2)",0
 e_closure: .byte "SyntaxError: closures are not supported yet ('",1,"' is a local of an enclosing function)",0
 e_star2: .byte "SyntaxError: multiple starred expressions in assignment",0
 e_targets: .byte "SyntaxError: too many chained assignment targets (more than 32)",0

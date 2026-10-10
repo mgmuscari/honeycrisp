@@ -233,7 +233,8 @@ vm_ops: .word op_load_const & $FFFF, op_load_global & $FFFF
         .word op_load_method & $FFFF, op_call_kw & $FFFF
         .word op_call_method & $FFFF, op_call_method_kw & $FFFF
         .word op_store_attr & $FFFF, op_delete_attr & $FFFF
-        .word op_invert & $FFFF
+        .word op_invert & $FFFF, op_list_to_tuple & $FFFF
+        .word op_set_consts & $FFFF
         .assert * - vm_ops = OP_COUNT * 2, "an opcode without a handler"
 
 ; Advance vm_ip by 1, 2 or 3 and dispatch.
@@ -518,6 +519,31 @@ op_pos:
 op_invert:
         jsr vm_pop_t0
         jsr ts_invert
+        jmp vm_push_r0_1
+
+; [list] -> [tuple of its items] (a display too big to build at once).
+op_list_to_tuple:
+        jsr vm_peek_t0          ; (rooted on the stack meanwhile)
+        jsr ts_type
+        jsr sq_cells
+        pha
+        jsr tp_new
+        jsr vm_peek_t0
+        jsr ts_type
+        jsr sq_cells
+        pla
+        asl a
+        asl a
+        sta t3
+        lda p0
+        clc
+        adc #8
+        sta p1
+        lda p0+2
+        sta p1+2
+        jsr sq_copy
+        jsr p0_r0
+        jsr vm_drop
         jmp vm_push_r0_1
 
 op_not:

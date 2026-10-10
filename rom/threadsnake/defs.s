@@ -497,7 +497,9 @@ OP_CALL_METHOD_KW = 43      ; u8 n: the same, with names on top
 OP_STORE_ATTR = 44          ; u16 name: [v x] -> [], x.name = v
 OP_DELETE_ATTR = 45         ; u16 name: [x] -> [], del x.name
 OP_INVERT  = 46             ; [x] -> [~x]
-OP_COUNT   = 47
+OP_LIST_TO_TUPLE = 47       ; [list] -> [tuple] (a big tuple display)
+OP_SET_CONSTS = 48          ; [tuple] -> [set] (a big constant set display)
+OP_COUNT   = 49
 
 ; ---- hardware ----
 scc_bcmd   = $00C038        ; SCC channel B command (RR0 on read)
