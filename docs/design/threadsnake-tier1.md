@@ -116,6 +116,12 @@ measurement.
   an instance go through a bytecode path that calls `__str__`/`__repr__` as a
   frame. The `cap_buf` capture becomes a stack of capture regions so that
   nested `str()` works.
+- **Inside native loops:** the same instance check is in `ts_binary`'s
+  generic path, because `ts_eq` and `ts_cmp` call it from native loops
+  (`seq_lex`, `seq_eq`, sorting) where no opcode handler is involved. There
+  it leaves through `ts_frame_needed`, which abandons the native work, runs
+  the method as a frame, and reruns the recorded operation on a slow path
+  (the choke points and the restart record, `rom/threadsnake/containers.s`).
 
 ### T5. Formatting
 

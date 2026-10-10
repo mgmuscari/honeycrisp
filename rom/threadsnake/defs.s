@@ -54,8 +54,7 @@ gc_ovf     = $03A856        ; nonzero: the worklist overflowed (rescan)
 cp_freew   = $03A858        ; cp_finish: where the free names it passes up end
 gc_work    = $03A900        ; the mark worklist: objects whose contents
 GC_WORK_END = $B000         ; still need marking, 4 bytes each
-cap_buf    = $03D000        ; captured output, to $03FFFF
-CAP_END    = $3000
+; $03D000-$03FFFF: free
 ; bank $03, $2A00-$2FFF: Tier 1's interpreter state (the direct page is
 ; full), reached with long addressing
 lx_tok0    = $032A00        ; where the current token starts (lx_mark),
@@ -80,6 +79,11 @@ TS_STATE_END = $032A56
 cp_code    = $040000        ; bytecode, to $04BFFF
 CP_CODE_END = $C000
 cp_consts  = $04C000        ; constants, 4 bytes each, to $04FFFF
+; ...and while a program runs (the compiler is done with bank 4, and
+; nothing compiles during a capture): captured output, str() and repr()
+; built whole, up to the longest str there can be
+cap_buf    = $040000
+CAP_END    = HEAP_BANK_END - 16   ; = STR_MAX (objects.s)
 HEAP_BANK  = $05            ; the heap: bank $05 up to the top of RAM
 HEAP_BANK_END = $FFFC       ; objects end at or below this in every bank
 

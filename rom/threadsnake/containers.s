@@ -19,11 +19,13 @@
 ;                        natively, before it changes anything
 ; =====================================================================
 
-; A Python frame is needed to go on. Nothing in T1 needs one. T4 abandons
-; the native work (ts_abandon), pushes the frame, and when it returns runs
-; the operation in the restart record again on a slow path (never the
-; same native code). With no record (a classify-at-entry operation) it is
-; a SystemError, in T1 and after.
+; A Python frame is needed to go on. Nothing in T1 needs one. What T4
+; owes here: abandon the native work (ts_abandon), push the frame, and
+; when it returns run the operation in the restart record again from the
+; instruction's start (rs_ip; op_call has moved vm_ip 2 past it before a
+; builtin runs) on a slow path, bytecode or frame-driven: running the
+; same native code again would only come back here. With no record (a
+; classify-at-entry operation) it is a SystemError, in T1 and after.
 ; Never returns.
 ts_frame_needed:
         ldx #e_frame & $FFFF
@@ -855,7 +857,8 @@ ls_extend:
         sta t0+2
         sta p0+2
         jsr gc_hold
-@it:    lda p1
+@it:    jsr vm_poll             ; (a long native loop: Ctrl-C)
+        lda p1
         pha
         lda p1+2
         pha
@@ -889,7 +892,8 @@ ls_extend:
         bcs @big
         jsr ls_grow
 @copy:  stz t2+2                ; t2+2 = the items done
-@c:     lda t2+2
+@c:     jsr vm_poll
+        lda t2+2
         cmp t2
         beq @x
         jsr ts_type1            ; (the source's cells may have moved, if it is p1)

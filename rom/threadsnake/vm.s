@@ -147,7 +147,8 @@ vm_push:
 ; Ctrl-C stops the program (KeyboardInterrupt): from the keyboard, or
 ; from the head of the type-ahead queue (how the Pythia agent stops a
 ; runaway program). Polled at every jump and call, so every loop and
-; every recursion passes here. Any other key is left for KEYIN.
+; every recursion passes here, and in every native loop that can run
+; long (a builtin over a big iterable). Any other key is left for KEYIN.
 ; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
 vm_poll:
         M8
@@ -689,7 +690,7 @@ op_print_expr:                  ; the REPL's echo: repr, unless None
         lda t0
         cmp #C_NONE
         beq @x
-@show:  jsr ts_print_repr
+@show:  jsr ts_print_whole_repr
         lda #10
         jsr ts_putc
 @x:     jmp vm_next1

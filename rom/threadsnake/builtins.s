@@ -34,7 +34,7 @@ bi_print:
         iny
         lda [bi_args],y
         sta t0+2
-        jsr ts_print_value
+        jsr ts_print_whole
         plx
         inx
         bra @arg
@@ -46,6 +46,44 @@ ret_none:
         sta r0
         stz r0+2
         rts
+
+; Print str(t0) (ts_print_whole) or repr(t0) (ts_print_whole_repr). A
+; heap object other than a str is built whole in the capture first, then
+; printed, so an error part-way (a RecursionError) prints none of it, as
+; CPython's does. classify-at-entry: what is printed can't be taken back.
+; Entry A16 I16; exit A16 I16. A, X, Y, p2, m0 clobbered.
+ts_print_whole:
+        ldx #0
+        bra pw_go
+ts_print_whole_repr:
+        ldx #2
+pw_go:  phx
+        jsr ts_type
+        cmp #$FFFF
+        beq @direct             ; an int or an immediate
+        cmp #TY_STR
+        beq @direct
+        stz cap_n
+        lda ts_flags
+        ora #TSF_CAPTURE
+        sta ts_flags
+        plx
+        jsr (pw_how,x)
+        lda ts_flags
+        and #$FFFF-TSF_CAPTURE
+        sta ts_flags
+        ldx #$0000
+@out:   cpx cap_n
+        beq @x
+        lda f:cap_buf,x
+        jsr ts_putc
+        inx
+        bra @out
+@x:     rts
+@direct:
+        plx
+        jmp (pw_how,x)
+pw_how: .word ts_print_value & $FFFF, ts_print_repr & $FFFF
 
 ; len(x)
 bi_len: lda bi_argc

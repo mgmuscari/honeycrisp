@@ -391,6 +391,22 @@ mod tests {
         assert_eq!(r.exec("1+1", 100).unwrap().text, "KeyboardInterrupt\n>>> 2\n");
     }
 
+    /// Ctrl-C reaches a long native loop too (a builtin stepping a big
+    /// iterable), not only the VM's jumps and calls; it is never lost.
+    #[test]
+    fn ctrl_c_stops_a_long_native_loop() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        for prog in ["x = list(range(100000000))\n", "x = tuple(range(100000000))\n"] {
+            r.load_program(prog).unwrap();
+            for c in b"run()\r" {
+                r.press(*c);
+            }
+            r.frames(20);
+            r.press(3);
+            assert_eq!(r.exec("1+1", 400).unwrap().text, "KeyboardInterrupt\n>>> 2\n", "{prog}");
+        }
+    }
+
     /// Any other key typed while a program runs is left for the REPL.
     #[test]
     fn other_keys_wait_for_the_repl_while_a_program_runs() {
