@@ -738,8 +738,13 @@ fn same_screen(a: &Frame, b: &Frame) -> bool {
 }
 
 /// After an action: let the machine finish typing and answering before
-/// the next look (screen still for ~1 s; at most 8 s).
+/// the next look (screen still for ~1 s; at most 8 s). Without vision
+/// there is no screen to watch: one poll's wait for typing to land.
 fn settle(sh: &Shared, cancel: &Arc<AtomicBool>) {
+    if !sh.vision.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(250));
+        return;
+    }
     settle_on(|| {
         std::thread::sleep(Duration::from_millis(250));
         want_fresh(sh, cancel);
@@ -1211,6 +1216,16 @@ mod tests {
         h.frame(&[1, 2, 3], 3, 1);
         assert!(!h.shared.want.load(Ordering::Relaxed));
         assert_eq!(h.shared.latest.lock().unwrap().as_ref().unwrap().0, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn without_vision_settling_is_a_short_fixed_wait() {
+        // With no frame to compare, settle_on never saw two alike and ran
+        // to its cap: 32 x 250 ms, 8 s a step.
+        let sh = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default() };
+        let t = std::time::Instant::now();
+        settle(&sh, &Arc::default());
+        assert!(t.elapsed() < Duration::from_millis(500), "{:?}", t.elapsed());
     }
 
     #[test]
