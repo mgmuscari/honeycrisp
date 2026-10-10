@@ -116,7 +116,17 @@ Until modules (Tier 1's T6), a session has one table of globals, and
 `exec()` and `eval()` run there. Giving them a dict of globals (or
 locals) stops with `TypeError: exec() and eval() run in the session's
 globals until Threadsnake's modules (T6)`, where CPython runs the code in
-that dict. Pinned by `tests/threadsnake/exec_globals.py`.
+that dict, by position or by keyword. Pinned by
+`tests/threadsnake/exec_globals.py` and
+`tests/threadsnake/errors_exec_14.py`.
+
+Inside a function, too, they use the session's globals, where CPython
+uses the function's locals: `exec("q = 5")` in a function makes `q` a
+global (CPython's `return q` after it is a NameError), and `eval("a + 1")`
+there doesn't see the parameter `a` (a NameError where CPython gives the
+sum). Seeing a function's locals waits for a later slice. Pinned by
+`tests/threadsnake/exec_locals_1.py` and
+`tests/threadsnake/exec_locals_2.py`.
 
 ## iter(callable, sentinel) comes in Tier 2
 

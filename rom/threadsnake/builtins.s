@@ -27,7 +27,7 @@ bi_table:
 bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
         .byte 1, 0, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0
         .byte 0, 0, 0, 0, 0, 0, 0, 0
-        .byte 0, 0, 0, 0, 0
+        .byte 1, 1, 0, 0, 0     ; (exec, eval: pythia.s ex_go refuses them)
         .assert * - bi_kwok = BI_N, "a builtin without its keyword flag"
 
 

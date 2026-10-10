@@ -294,6 +294,22 @@ fn an_evals_failing_repr_is_its_result() {
     assert_eq!(er(3).repr, b"1");
 }
 
+/// Mailbox #56: a repr longer than a frame is cut to fit, ending "...",
+/// with its cut length, so the RESULT decodes; output gives way to it.
+#[test]
+fn an_oversized_repr_is_cut_to_fit() {
+    let (mut r, seen, _audit) = driving(vec![exec("print('out')"), eval("list(range(1500))"), eval("1")],
+        "pythia().serve()");
+    run_until(&mut r, 6000, |_| results(&seen).len() >= 3);
+    let res = results(&seen);
+    let er = |seq: u16| ExecResult::decode(&res.iter().find(|r| r.0 == seq).unwrap().2).unwrap();
+    let big = er(2);
+    assert!(big.repr.starts_with(b"[0, 1, 2, "), "{:?}", &big.repr[..20.min(big.repr.len())]);
+    assert!(big.repr.ends_with(b"..."));
+    assert_eq!(big.output.len() + big.repr.len() + 6, 2035, "the frame's room, all of it");
+    assert_eq!(er(3).repr, b"1");
+}
+
 /// Mailbox #53: the hot loops inside a session (py_live: vm_poll reads the
 /// card at every jump). Prints frames for while-to-10,000 and for-range-
 /// 10,000 run as EXECs; run with --nocapture to see them.

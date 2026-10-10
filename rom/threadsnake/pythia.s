@@ -35,7 +35,9 @@ PL_PYBUF   = 6              ; and the capture (a str, PY_CAP long; 0: none)
 ; expression) or take a code object, and run it in the session's globals;
 ; its frame replaces the call (a tail call), so its result arrives as the
 ; builtin's: None, or the expression's value. The globals and locals
-; arguments come with T6's modules: a pinned deviation.
+; arguments, positional or keyword, come with T6's modules: a pinned
+; deviation. So do a function's locals: exec and eval inside one use the
+; session's globals.
 bi_exec:
         lda #CU_MODULE
         ldx #e_execarg1 & $FFFF
@@ -47,8 +49,12 @@ ex_go:  phx
         pha
         lda bi_argc
         cmp #1
+        bcc @none
+        bne @more
+        lda f:bi_kwc            ; (globals= or locals=: the deviation's)
         beq @one
-        bcs @more
+        bra @more
+@none:
         lda 1,s                 ; none: exec's and eval's own words
         ldx #e_execnone & $FFFF
         cmp #CU_MODULE
@@ -417,7 +423,7 @@ pe_go:  pha
         jmp ex_tail
 
 ; (repr or None): the result's data, an ExecResult: the capture (cut to
-; fit), the repr, no error.
+; fit), the repr (cut to fit, ending "...", mailbox #56), no error.
 py_result:
         lda #1
         jsr fc_arg
@@ -433,10 +439,7 @@ py_result:
         jsr pr_out              ; output: len16 + bytes (X of them)
         lda t0+2
         beq @nor
-        phy                     ; repr: len16 + bytes
-        ldy #4
-        lda [t0],y
-        ply
+        jsr pr_rlen             ; repr: len16 + bytes
         jsr pr_word
         tax
         lda #6
@@ -455,23 +458,39 @@ py_result:
         dex
         bra @rc
 @nor:   lda #0
+        bra @none
         jsr pr_word
-@err:   lda #0                  ; no error
-        jsr pr_word
+@err:   phy
+        ldy #4                  ; cut?
+        lda [t0],y
+        ply
+        cmp #PR_ROOM+1
+        bcc @whole
+        lda #'.'|('.'<<8)
+        dey
+        dey
+        sta [p0],y
+        dey
+        sta [p0],y
+        iny
+        iny
+        iny
+@whole: lda #0                  ; no error
+@none:  jsr pr_word
         jsr fc_drop
         jmp fc_p0_r0
 
 ; A = the size of the ExecResult for the capture and the repr t0 (t0 = 0:
 ; none); X = how much of the output fits in a RESULT with it.
 ; Entry A16 I16; exit A16 I16. Y, p2 clobbered.
+PR_ROOM = PY_PAYLOAD-4-6        ; (the frame's: three len16 fields)
 pr_sizes:
         lda #0
         ldx t0+2
         beq @n
-        ldy #4
-        lda [t0],y
+        jsr pr_rlen
 @n:     sta m1                  ; the repr's length
-        lda #PY_PAYLOAD-4-6     ; room for the output
+        lda #PR_ROOM            ; room for the output
         sec
         sbc m1
         bcs @room
@@ -486,6 +505,18 @@ pr_sizes:
         adc m1
         adc #6
         rts
+
+; A = the repr t0's length, cut to the frame's room.
+; Entry A16 I16; exit A16 I16. Y kept.
+pr_rlen:
+        phy
+        ldy #4
+        lda [t0],y
+        ply
+        cmp #PR_ROOM+1
+        bcc @x
+        lda #PR_ROOM
+@x:     rts
 
 ; Put the word A at [p0],y (Y += 2). A kept.
 ; Entry A16 I16; exit A16 I16.
