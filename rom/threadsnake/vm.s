@@ -226,6 +226,7 @@ vm_ops: .word op_load_const & $FFFF, op_load_global & $FFFF
         .word op_store_subscr & $FFFF, op_delete_global & $FFFF
         .word op_delete_subscr & $FFFF, op_delete_fast & $FFFF
         .word op_unpack_sequence & $FFFF, op_dup_top_two & $FFFF
+        .word op_build_slice & $FFFF
         .assert * - vm_ops = OP_COUNT * 2, "an opcode without a handler"
 
 ; Advance vm_ip by 1, 2 or 3 and dispatch.
@@ -909,6 +910,54 @@ op_unpack_sequence:
         lda [vm_ip],y
         jsr ts_unpack
         jmp vm_next3
+
+; [a b] -> [slice(a, b, None)], [a b c] -> [slice(a, b, c)] (u8 2 or 3).
+; The parts stay roots until the slice replaces them.
+op_build_slice:
+        lda #16
+        ldx #TY_SLICE
+        jsr ts_alloc
+        lda #C_NONE             ; no step: None
+        ldy #12
+        sta [p0],y
+        lda #$0000
+        ldy #14
+        sta [p0],y
+        ldy #1
+        lda [vm_ip],y
+        and #$00FF
+        asl a
+        asl a
+        sta t3                  ; the parts, in bytes
+        lda vm_sp
+        sec
+        sbc t3
+        sta vm_sp
+        sta p1
+        lda vm_sp+2
+        sta p1+2
+        ldy #$0000
+@c:     cpy t3
+        beq @x
+        lda [p1],y
+        iny
+        iny
+        iny
+        iny
+        sta [p0],y
+        dey
+        dey
+        lda [p1],y
+        iny
+        iny
+        iny
+        iny
+        sta [p0],y
+        dey
+        dey
+        bra @c
+@x:     jsr p0_r0
+        jmp vm_push_r0_2
 
 ; [a b] -> [a b a b]
 op_dup_top_two:

@@ -10,7 +10,7 @@ bi_table:
         .word bi_print & $FFFF, bi_len & $FFFF, bi_str & $FFFF
         .word bi_peek & $FFFF, bi_poke & $FFFF, bi_run & $FFFF
         .word bi_monitor & $FFFF, bi_range & $FFFF, bi_list & $FFFF
-        .word bi_tuple & $FFFF
+        .word bi_tuple & $FFFF, bi_slice & $FFFF
         .assert * - bi_table = BI_N * 2, "a builtin without a routine"
 
 

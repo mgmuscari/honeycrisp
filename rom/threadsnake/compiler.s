@@ -1313,7 +1313,7 @@ cp_postfix:
         cmp #T_LBRACK
         bne @call
         jsr lx_next             ; x[i]
-        jsr cp_exprlist
+        jsr cp_subscript
         lda #T_RBRACK
         jsr cp_expect
         lda cu_code             ; (a target takes it back: cp_target_expr)
@@ -1411,6 +1411,9 @@ cp_items:
 cp_exprlist:
         lda #0
         jsr cp_expr
+; ...the first item already compiled.
+; Entry A16 I16; exit A16 I16.
+cp_exprlist_more:
         lda tk
         cmp #T_COMMA
         beq @tuple
@@ -1437,6 +1440,62 @@ cp_exprlist:
         inc a
         inc a
         jmp cp_stack
+
+; What is inside x[...]: an expression list, or a slice, start:stop or
+; start:stop:step, each part optional (None), built by BUILD_SLICE.
+; Entry A16 I16; exit A16 I16, at the ']'.
+cp_subscript:
+        lda tk
+        cmp #T_COLON
+        beq @nostart
+        lda #0
+        jsr cp_expr
+        lda tk
+        cmp #T_COLON
+        beq @slice
+        jmp cp_exprlist_more
+@nostart:
+        jsr cp_none
+@slice: jsr lx_next             ; past the ':'
+        lda tk
+        cmp #T_RBRACK
+        beq @nostop
+        cmp #T_COLON
+        beq @nostop
+        lda #0
+        jsr cp_expr
+        bra @step
+@nostop:
+        jsr cp_none
+@step:  ldx #2
+        lda tk
+        cmp #T_COLON
+        bne @build
+        jsr lx_next
+        ldx #2
+        lda tk
+        cmp #T_RBRACK
+        beq @build              ; start:stop: has no step either
+        lda #0
+        jsr cp_expr
+        ldx #3
+@build: phx
+        lda #OP_BUILD_SLICE
+        jsr cp_emit
+        pla
+        jsr cp_emit
+        eor #$FFFF              ; the parts become one
+        inc a
+        inc a
+        jmp cp_stack
+
+; Load None.
+; Entry A16 I16; exit A16 I16.
+cp_none:
+        lda #C_NONE
+        sta t0
+        stz t0+2
+        jmp cp_load_const
 
 ; Carry set when the token can start an expression.
 ; Entry A16 I16; exit A16 I16. A, X clobbered.

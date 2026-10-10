@@ -77,7 +77,12 @@ cp_nmark   = $032A58        ; an assignment's '=' signs, in bytes of cp_marks
 it_msg     = $032A5A        ; ts_iter_m: the message when it can't iterate
 cp_marks   = $032A60        ; where the targets after each '=' start: lx_mark's
 CP_MARKS_END = $032B20      ; A, X, Y (6 bytes each, 32 of them)
-TS_STATE_END = CP_MARKS_END
+sl_len     = $032B20        ; sl_indices: the length sliced (4),
+sl_start   = $032B24        ; the slice's first index (4, signed),
+sl_stop    = $032B28        ; its end (4, signed),
+sl_step    = $032B2C        ; its step (4, signed, not 0),
+sl_n       = $032B30        ; and how many items it takes (4)
+TS_STATE_END = $032B34
         .assert TS_STATE_END <= nm_text, "Tier 1's state runs into the name text"
         .assert nm_next + NM_MAX*2 <= lx_tok0, "the name chains run into Tier 1's state"
 ; bank $04: bytecode being compiled, and its constants
@@ -223,7 +228,8 @@ TY_ITER    = 6              ; +4 kind (IT_*), +8 a, +12 b, +16 c (cells)
 TY_LIST    = 7              ; +4 length (2), +8 its TY_CELLS (0: none yet)
 TY_CELLS   = 8              ; a list's cells: +4 on (the list marks them)
 TY_TUPLE   = 9              ; +4 length (2), +8 the cells
-TY_N       = 10
+TY_SLICE   = 10             ; +4 start, +8 stop, +12 step (cells, None if not given)
+TY_N       = 11
 ; code object fields
 CO_VERSION = 4              ; bytecode format version (byte)
 CO_NARGS   = 5
@@ -300,12 +306,13 @@ KW_IN      = 17
 KW_IS      = 18
 KW_DEL     = 30
 KW_N       = 35             ; every Python keyword is reserved
-BI_N       = 10             ; builtins, named after the keywords
+BI_N       = 11             ; builtins, named after the keywords
 ; builtins that are also types (isinstance, <class '...'>)
 BI_STR     = 2
 BI_RANGE   = 7
 BI_LIST    = 8
 BI_TUPLE   = 9
+BI_SLICE   = 10
 
 ; binary operations (OP_BINARY's operand)
 B_ADD      = 0
@@ -358,7 +365,8 @@ OP_DELETE_SUBSCR = 28       ; [x i] -> [], del x[i]     LOAD_FAST is)
 OP_DELETE_FAST = 29         ; u16 local slot
 OP_UNPACK_SEQUENCE = 30     ; u16 n: [x] -> [x[n-1] ... x[0]]
 OP_DUP_TOP_TWO = 31         ; [a b] -> [a b a b]
-OP_COUNT   = 32
+OP_BUILD_SLICE = 32         ; u8 2 or 3: [a b (c)] -> [slice(a, b, c)]
+OP_COUNT   = 33
 
 ; ---- hardware ----
 scc_bcmd   = $00C038        ; SCC channel B command (RR0 on read)

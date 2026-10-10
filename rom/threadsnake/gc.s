@@ -477,7 +477,7 @@ gc_drain:
 @x:     rts
 
 ; Per heap type: 1 when gc_contents has something to mark inside it.
-gc_scans: .byte 0, 0, 1, 1, 0, 0, 1, 1, 0, 1
+gc_scans: .byte 0, 0, 1, 1, 0, 0, 1, 1, 0, 1, 1
         .assert * - gc_scans = TY_N, "a heap type the collector does not know"
 
 ; Mark the contents of the object at p1 (a type gc_scans says has some).
@@ -528,12 +528,17 @@ gc_contents:
         adc #4
         ldy #4
         bra gc_cells
-@tuple: ldy #4                  ; a tuple: its cells, +8 .. +8+4n
+@tuple: cmp #TY_TUPLE
+        bne @slice
+        ldy #4                  ; a tuple: its cells, +8 .. +8+4n
         lda [p1],y
         asl a
         asl a
         adc #8
         ldy #8
+        bra gc_cells
+@slice: ldy #4                  ; a slice: start, stop, step
+        lda #16
         bra gc_cells
 @x:     rts
 ; Mark the cells of [p1] from offset Y up to offset A.

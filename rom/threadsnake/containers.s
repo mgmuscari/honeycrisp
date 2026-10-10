@@ -1572,14 +1572,20 @@ ts_subscr:
         beq @str
         cmp #TY_RANGE
         bne @not
-        jmp rg_index
+        jsr is_slice
+        bcc @rgi
+        jmp rg_slice
+@rgi:   jmp rg_index
 @not:   ldx #e_notsub & $FFFF
         jmp ts_raise
+@sl:    jmp sq_slice
 @seq:   jsr sq_cells
         tax
         lda t1
         lsr a
         bcs @sint
+        jsr is_slice
+        bcs @sl
         ldx #e_seqidx & $FFFF
         jmp ts_raise
 @sint:  txa
@@ -1600,6 +1606,8 @@ ts_subscr:
 @str:   lda t1
         lsr a
         bcs @tint
+        jsr is_slice
+        bcs @sl
         ldx #e_stridx & $FFFF
         jmp ts_raise
 @tint:  ldy #4
@@ -2194,7 +2202,10 @@ ts_setitem:
         beq @list
         ldx #e_setitem & $FFFF
         jmp ts_raise
-@list:  jsr ls_index            ; p2 = the cells, A = the index
+@list:  jsr is_slice
+        bcc @item
+        jmp ls_setslice
+@item:  jsr ls_index            ; p2 = the cells, A = the index
         asl a
         asl a
         tay
@@ -2210,7 +2221,16 @@ ts_setitem:
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 ts_delitem:
         jsr err_ab
+        jsr is_slice
+        bcc @index
         jsr ts_type
+        cmp #TY_LIST
+        bne @noslice
+        jmp ls_delslice
+@noslice:
+        ldx #e_delitem & $FFFF  ; (by slice: "does not", for every type)
+        jmp ts_raise
+@index: jsr ts_type
         cmp #TY_LIST
         beq @list
         ldx #e_delseq & $FFFF   ; a sequence without deletion
