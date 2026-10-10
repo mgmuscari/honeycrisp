@@ -258,7 +258,11 @@ ts_raise:
 @type:  jsr ts_typename
         jmp ts_puts
 @op:    lda err_op
-        asl a                   ; (bit 15: augmented, +=)
+        cmp #B_POW              ; (** alone: "** or pow()", as CPython)
+        bne @op1
+        ldx #s_powop & $FFFF
+        jmp ts_puts
+@op1:   asl a                   ; (bit 15: augmented, +=)
         tax
         lda op_names,x
         tax
@@ -349,6 +353,7 @@ op_names: .word op_add & $FFFF, op_sub & $FFFF, op_mul & $FFFF
         .word op_and & $FFFF, op_xor & $FFFF, op_or & $FFFF
         .assert * - op_names = (B_OR+1) * 2, "an operation without a name"
 op_pow: .byte "**",0
+s_powop: .byte "** or pow()",0
 op_lshift: .byte "<<",0
 op_rshift: .byte ">>",0
 op_and: .byte "&",0

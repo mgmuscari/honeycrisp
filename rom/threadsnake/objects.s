@@ -522,6 +522,7 @@ ts_binary:
         tax
         jmp (int_ops,x)
 @notints:
+        jsr sb_try              ; (a set's, a view's or a dict's: no return)
         jsr str_t0
         bcc @t0notstr
         jsr str_t1
@@ -543,8 +544,11 @@ ts_binary:
         bcc @nonint
         jmp str_repeat          ; str * int
 @t0notstr:
-        jsr sb_try              ; (a set's or dict's operator: no return)
-        jsr ts_type             ; a list or tuple
+        lda err_op              ; ** << >> & ^ | of anything else: no
+        cmp #B_POW
+        bcc @nbits
+        jmp bin_err
+@nbits: jsr ts_type             ; a list or tuple
         cmp #TY_LIST
         beq @seq
         cmp #TY_TUPLE

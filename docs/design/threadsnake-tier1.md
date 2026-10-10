@@ -136,6 +136,14 @@ measurement.
   it leaves through `ts_frame_needed`, which abandons the native work, runs
   the method as a frame, and reruns the recorded operation on a slow path
   (the choke points and the restart record, `rom/threadsnake/containers.s`).
+- **Builtin types in the hierarchy (from T1 U11c):** builtin types are
+  type cells today (immediates: `int`, `list`, ... and `C_TYPEX` cells),
+  and `isinstance` special-cases bool as an int. With classes, isinstance
+  walks an MRO, and user classes may subclass builtins (`class L(list)`).
+  The builtin hierarchy (bool -> int -> object; every builtin -> object)
+  becomes data that the MRO walk reads, not a special case. Heap class
+  objects and builtin type cells must both be accepted wherever a class
+  is expected: bases, isinstance's second argument, and `type()`.
 
 ### T5. Formatting
 

@@ -351,9 +351,16 @@ lx_number:
         bne @dec
         ldy #1
         lda [lx_pos],y
-        and #$00DF              ; upper case
+        and #$00DF              ; upper case: 0x 0o 0b
+        ldx #4
         cmp #'X'
-        beq @hex
+        beq @pfx
+        ldx #3
+        cmp #'O'
+        beq @pfx
+        ldx #1
+        cmp #'B'
+        beq @pfx
         ldy #$0000
         inc lx_e
 @dec:   lda [lx_pos],y
@@ -374,7 +381,9 @@ lx_number:
 @dchk:  jsr lx_toobig
 @dnext: iny
         bra @dec
-@hex:   iny                     ; past the x
+@pfx:   stx lx_c                ; lx_c: bits per digit, lx_n: digits
+        stz lx_n
+        iny                     ; past the x, o or b
         bra @hget
 @hnext: iny
 @hget:  lda [lx_pos],y
@@ -385,16 +394,27 @@ lx_number:
         bcs @hdig
         and #$00DF
         cmp #'A'
-        bcc @done
+        bcc @hend
         cmp #'F'+1
-        bcs @done
+        bcs @hend
         sbc #'A'-10-1           ; carry clear here: subtracts one more
         bra @hval
 @hdig:  and #$000F
-@hval:  ldx tk_val+2            ; room for four more bits?
+@hval:  pha                     ; a digit of this base? (16: 4 bits)
+        lda #$0001
+        ldx lx_c
+@bl:    asl a
+        dex
+        bne @bl
+        sta m0                  ; (the base)
+        pla
+        cmp m0
+        bcs @hend
+        inc lx_n
+        ldx tk_val+2            ; room for the bits?
         cpx #$0400
         bcs lx_ovf
-        ldx #4
+        ldx lx_c
 @hsh:   asl tk_val
         rol tk_val+2
         dex
@@ -403,6 +423,8 @@ lx_number:
         sta tk_val
         jsr lx_toobig
         bra @hnext
+@hend:  lda lx_n                ; 0x with no digits: not a number
+        beq @bad
 @done:  lda [lx_pos],y          ; a letter straight after is not a number
         and #$00FF
         jsr lx_isident

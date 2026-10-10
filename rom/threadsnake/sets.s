@@ -1287,6 +1287,30 @@ sb_try: lda err_op
         jmp set_binary
 @no:    rts
 
+; Carry set when t0 (sb_view0) / t1 (sb_view1) is a dict's keys or
+; items view.
+; Entry A16 I16; exit A16 I16. A, Y, p2 clobbered.
+sb_view1:
+        jsr ts_swap01
+        jsr sb_view0
+        php
+        jsr ts_swap01
+        plp
+        rts
+sb_view0:
+        jsr ts_type
+        cmp #TY_VIEW
+        bne @no
+        ldy #4
+        lda [t0],y
+        lsr a
+        cmp #VK_VALUES
+        beq @no
+        sec
+        rts
+@no:    clc
+        rts
+
 ; Carry set when t0 (sb_like0) / t1 (sb_like1) is set-like.
 ; Entry A16 I16; exit A16 I16. A, Y, p2 clobbered.
 sb_like1:
@@ -1320,15 +1344,39 @@ sb_like0:
 ; caller gets r0.
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 set_binary:
+        lda err_a               ; the operands as given (a bool stays one)
+        sta t0
+        lda err_a+2
+        sta t0+2
+        lda err_b
+        sta t1
+        lda err_b+2
+        sta t1+2
         lda f:gc_tmpn
         pha                     ; 1,s: the holds at entry
+        lda err_op              ; < <= > >=: two set-likes
+        cmp #B_LT
+        bcc @ops
+        cmp #B_GE+1
+        bcs @ops
         jsr sb_like0
-        bcs @l0
-        brl @bad
-@l0:    jsr sb_like1
-        bcs @l1
-        brl @bad
-@l1:    lda #$0000              ; 3,s (after it): t0 was a set (in place?)
+        bcc @bad0
+        jsr sb_like1
+        bcs @both
+@bad0:  brl @bad
+@ops:   jsr sb_view0            ; & | ^ - with a view: the other side may
+        bcs @anyit              ; be any iterable (dictviews_and ...)
+        jsr sb_view1
+        bcs @anyit
+        jsr st_any              ; else two sets or frozensets
+        bcc @bad0
+        jsr ts_swap01
+        jsr st_any
+        php
+        jsr ts_swap01
+        plp
+        bcc @bad0
+@both:  lda #$0000              ; 3,s (after it): t0 was a set (in place?)
         pha
         jsr ts_type
         cmp #TY_SET
@@ -1348,6 +1396,28 @@ set_binary:
         jsr ts_type
         cmp #TY_VIEW
         bne @v2
+        jsr sb_view_set
+        jsr st_newest
+        lda r0
+        sta t0
+        lda r0+2
+        sta t0+2
+        bra @v2
+@anyit: lda #$0000              ; (with a view: never in place; the
+        pha                     ; result a set, as dictviews_and's)
+        jsr ts_type             ; each side not a set: a set of its items
+        cmp #TY_SET
+        beq @a1
+        jsr sb_view_set
+        jsr st_newest
+        lda r0
+        sta t0
+        lda r0+2
+        sta t0+2
+@a1:    jsr ts_swap01
+        jsr ts_type
+        cmp #TY_SET
+        beq @v2
         jsr sb_view_set
         jsr st_newest
         lda r0
