@@ -8,6 +8,10 @@
 ;
 ; <sorted> / <sort>: (list, key, reverse). The keys are computed once
 ; each, in order, before any comparison; <keysort> then sorts natively.
+; <sort> keys a snapshot (<snapshot>: a tuple of the list), so a key that
+; changes the list ends in "list modified during sort", as CPython's. The
+; list still shows its items during the key calls (CPython empties it):
+; a pinned deviation until T3's try/finally lets <sort> detach them.
 ; <minmax>: (iterable, key, max?, default as (d,) or ()), as CPython's
 ; min_max: the first best item by key, val < best (max: >).
 ; =====================================================================
@@ -15,11 +19,12 @@
 ts_prelude:
         .byte "def <sorted>(a):",10
         .byte "    lst, key, rev = a",10
-        .byte "    <keysort>(lst, [key(x) for x in lst], rev)",10
+        .byte "    <keysort>(lst, lst, [key(x) for x in lst], rev)",10
         .byte "    return lst",10
         .byte "def <sort>(a):",10
         .byte "    lst, key, rev = a",10
-        .byte "    <keysort>(lst, [key(x) for x in lst], rev)",10
+        .byte "    items = <snapshot>(lst)",10
+        .byte "    <keysort>(lst, items, [key(x) for x in items], rev)",10
         .byte "def <minmax>(a):",10
         .byte "    it, key, big, dflt = a",10
         .byte "    first = True",10

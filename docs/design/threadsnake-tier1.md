@@ -100,6 +100,9 @@ measurement.
   handler, or print and return to `>>>`".
 - Until T4 the exception classes are built-in objects; T4 makes them real
   classes that user code can subclass.
+- **The prelude's list.sort (from T1 U9):** with try/finally, `<sort>`
+  becomes CPython's exactly: detach the items, compute the keys, restore
+  in `finally`. The "shows the list during its key calls" deviation goes.
 
 ### T4. Classes
 
@@ -167,6 +170,11 @@ measurement.
   of the public interface (see Consequences).
 - **`open(path).read()`,** read-only text, because libraries read data files
   and tests need it.
+
+- **The prelude and module globals (T6):** the prelude (T1 U9) finds its
+  hidden builtins (`<keysort>`, ...) through LOAD_GLOBAL in `nm_globals`.
+  When module dicts replace `nm_globals`, the prelude needs a module of its
+  own, or must resolve those names through the builtins dict.
 
 ### Host tool
 

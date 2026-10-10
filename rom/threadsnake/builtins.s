@@ -18,11 +18,12 @@ bi_table:
         .word bi_isinstance & $FFFF, bi_repr & $FFFF, bi_ord & $FFFF
         .word bi_chr & $FFFF, bi_id & $FFFF, bi_toint & $FFFF, bi_tobool & $FFFF
         .word bi_keysort & $FFFF, bi_mmempty & $FFFF, bi_prelude & $FFFF
+        .word bi_tuple & $FFFF  ; (<snapshot>: a tuple of a list)
         .assert * - bi_table = BI_N * 2, "a builtin without a routine"
 ; Per builtin: 1 when it takes keyword arguments (methods.s kw_get).
 bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
         .byte 1, 0, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0
-        .byte 0, 0, 0
+        .byte 0, 0, 0, 0
         .assert * - bi_kwok = BI_N, "a builtin without its keyword flag"
 
 
@@ -522,7 +523,7 @@ is_types:
         .byte TY_SLICE, TY_DICT, TY_SET, TY_FROZENSET, 0
         .byte 0, IS_ITER+IT_REVSEQ, IS_ITER+IT_ENUM, IS_ITER+IT_ZIP
         .byte 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, IS_INT, IS_BOOL
-        .byte 0, 0, 0
+        .byte 0, 0, 0, 0
         .assert * - is_types = BI_N, "a builtin without its isinstance type"
 
 ; repr(x): a new str of what printing x's repr prints. restartable, as

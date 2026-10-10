@@ -1386,35 +1386,28 @@ srt_tail:
         pla
         jmp bi_tail
 
-; <keysort>(lst, keys, rev): prelude.s's sort by keys, one per item,
-; already computed in order: lst sorted in place, stably, by ts_lt on
-; the keys (reversed first and after for a true rev, as CPython does).
-; The sort runs over item indices (srt_kp: the keys); its native loops
-; are restartable (they only read until the list is written at the end).
+; <keysort>(lst, items, keys, rev): prelude.s's sort by keys, one per
+; item, already computed in order: items (a snapshot of lst, or lst
+; itself for sorted()) sorted stably by ts_lt on the keys (reversed first
+; and after for a true rev, as CPython does), then written into lst. If
+; a key call changed lst's length, lst still ends as the sorted items,
+; then ValueError "list modified during sort", as CPython's. The sort
+; runs over item indices (srt_kp: the keys); its loops only read until
+; lst is written at the end (restartable).
 bi_keysort:
-        lda #1                  ; srt_kp = the keys' cells
+        lda #2                  ; srt_kp = the keys' cells
         jsr mt_arg
         jsr ts_type
         jsr sq_cells
-        sta t2
+        sta f:srt_n
         lda p2
         sta f:srt_kp
         lda p2+2
         sta f:srt_kp+2
-        lda #0
-        jsr mt_arg
-        ldy #4
-        lda [t0],y
-        cmp t2
-        beq @same
-        ldx #e_sortmod & $FFFF  ; (the key changed the list)
-        jmp ts_raise
-@same:  sta f:srt_n
-        cmp #2
-        bcs @go
+        lda f:srt_n
+        bne @go
         jmp ks_end
-@go:    lda f:srt_n             ; two buffers, held
-        asl a
+@go:    asl a                   ; two buffers, held
         asl a
         adc #4
         pha
@@ -1450,7 +1443,7 @@ bi_keysort:
         inc a
         dex
         bne @i
-        lda #2                  ; rev?
+        lda #3                  ; rev?
         jsr mt_arg
         jsr ts_truth
         php
@@ -1460,7 +1453,7 @@ bi_keysort:
         plp
         beq @back
         jsr ms_rev_a
-@back:  lda #0                  ; srt_b = the items as they were
+@back:  lda #1                  ; srt_b = the items
         jsr mt_arg
         jsr ts_type
         jsr sq_cells
@@ -1475,9 +1468,19 @@ bi_keysort:
         asl a
         sta t3
         jsr ms_copy
-        lda #$0000              ; the list's cell k = item index srt_a[k]
+        lda #0                  ; lst as long as it was? else start it empty
+        jsr mt_arg
+        ldy #4
+        lda [t0],y
+        cmp f:srt_n
+        beq @same
+        lda #$0000
+        sta [t0],y
+        inc a                   ; (Z clear: changed)
+@same:  php                     ; (Z: unchanged)
+        lda #$0000
         sta t2
-@p:     lda t2
+@p:     lda t2                  ; position t2 = item srt_a[t2]
         cmp f:srt_n
         beq @done
         jsr ms_a_item           ; (index cell: 2i + 1)
@@ -1491,28 +1494,42 @@ bi_keysort:
         lda f:srt_b+2
         sta p1+2
         lda [p1],y
-        sta t3
+        sta t1
         iny
         iny
         lda [p1],y
-        sta t3+2
+        sta t1+2
         lda #0
         jsr mt_arg
-        jsr ts_type
+        plp
+        php
+        bne @app
+        jsr ts_type             ; in place
         jsr sq_cells
         lda t2
         asl a
         asl a
         tay
-        lda t3
+        lda t1
         sta [p2],y
         iny
         iny
-        lda t3+2
+        lda t1+2
         sta [p2],y
-        inc t2
+        bra @next
+@app:   jsr t0_p1               ; changed: appended, in order
+        lda t2
+        pha
+        jsr ls_append
+        pla
+        sta t2
+@next:  inc t2
         bra @p
-@done:  jsr gc_drop
+@done:  plp
+        beq @ok
+        ldx #e_sortmod & $FFFF  ; (a key call changed the list)
+        jmp ts_raise
+@ok:    jsr gc_drop
         jsr gc_drop
 ks_end: lda #$0000
         sta f:srt_kp

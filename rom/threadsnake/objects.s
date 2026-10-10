@@ -220,7 +220,7 @@ bi_names:
         .byte 9,"enumerate", 3,"zip", 3,"min", 3,"max", 3,"sum", 3,"any"
         .byte 3,"all", 3,"abs", 10,"isinstance", 4,"repr", 3,"ord", 3,"chr"
         .byte 2,"id", 3,"int", 4,"bool"
-        .byte 9,"<keysort>", 9,"<mmempty>", 9,"<prelude>" ; (prelude.s's: no program can spell them)
+        .byte 9,"<keysort>", 9,"<mmempty>", 9,"<prelude>", 10,"<snapshot>" ; (prelude.s's: no program can spell them)
 ; ...then the names of methods and of the attributes and keyword arguments
 ; builtins know (methods.s: MT_FIRST + j is the j-th).
 mt_names:

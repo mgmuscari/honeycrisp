@@ -366,7 +366,7 @@ KW_IN      = 17
 KW_IS      = 18
 KW_DEL     = 30
 KW_N       = 35             ; every Python keyword is reserved
-BI_N       = 35             ; builtins, named after the keywords
+BI_N       = 36             ; builtins, named after the keywords
 ; builtins that are also types (isinstance, <class '...'>)
 BI_STR     = 2
 BI_RANGE   = 7
