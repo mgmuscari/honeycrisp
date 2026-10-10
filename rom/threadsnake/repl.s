@@ -172,7 +172,8 @@ s_more: .byte "... ",0
 
 ; Print an exception line and go back to the prompt. X = the message
 ; (bank $FE): text with \1 = the name err_name, \2 / \3 = the types of
-; err_a / err_b, \4 = the operator err_op, \5 = the number err_n.
+; err_a / err_b, \4 = the operator err_op, \5 = the number err_n, \6 =
+; the number in err_b (a message with \6 has no \3).
 ; Entry A16 I16 (I16 needed: X is the message). Never returns.
 ts_raise:
         MX16
@@ -187,7 +188,7 @@ ts_raise:
 @l:     lda a:0,x
         and #$00FF
         beq @end
-        cmp #6
+        cmp #7
         bcs @char
         phx
         asl a
@@ -200,8 +201,10 @@ ts_raise:
         bra @l
 @end:   jmp ts_err_end
 @subs:  .word @name & $FFFF, @typea & $FFFF, @typeb & $FFFF, @op & $FFFF
-        .word @num & $FFFF
+        .word @num & $FFFF, @num2 & $FFFF
 @num:   lda err_n
+        jmp ts_putdec
+@num2:  lda err_b
         jmp ts_putdec
 @name:  lda err_name
         jmp ts_putname
@@ -289,6 +292,12 @@ ts_plural:
 op_names: .word op_add & $FFFF, op_sub & $FFFF, op_mul & $FFFF
         .word op_fdiv & $FFFF, op_mod & $FFFF, op_eq & $FFFF, op_ne & $FFFF
         .word op_lt & $FFFF, op_le & $FFFF, op_gt & $FFFF, op_ge & $FFFF
+        .word op_is & $FFFF, op_isnot & $FFFF, op_in & $FFFF, op_notin & $FFFF
+        .assert * - op_names = (B_NOTIN+1) * 2, "an operation without a name"
+op_is:  .byte "is",0
+op_isnot: .byte "is not",0
+op_in:  .byte "in",0
+op_notin: .byte "not in",0
 op_add: .byte "+",0
 op_sub: .byte "-",0
 op_mul: .byte "*",0

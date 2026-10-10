@@ -72,7 +72,12 @@ rs_op      = $032A50        ; opcode + 1, or RS_CALL + builtin index
 rs_ip      = $032A52        ; the opcode's offset in the code object
 rs_sp      = $032A54        ; the frame's stack top then (offset in the frame)
 RS_CALL    = $0100
-TS_STATE_END = $032A56
+cp_subat   = $032A56        ; where the compiler emitted its last SUBSCR
+cp_nmark   = $032A58        ; an assignment's '=' signs, in bytes of cp_marks
+it_msg     = $032A5A        ; ts_iter_m: the message when it can't iterate
+cp_marks   = $032A60        ; where the targets after each '=' start: lx_mark's
+CP_MARKS_END = $032B20      ; A, X, Y (6 bytes each, 32 of them)
+TS_STATE_END = CP_MARKS_END
         .assert TS_STATE_END <= nm_text, "Tier 1's state runs into the name text"
         .assert nm_next + NM_MAX*2 <= lx_tok0, "the name chains run into Tier 1's state"
 ; bank $04: bytecode being compiled, and its constants
@@ -157,9 +162,7 @@ cp_us      = $90            ; next free byte of cp_units
 cp_bare    = $92            ; name index of an expression that was a bare name
 cp_bare_at = $94            ; where its load was emitted
 cp_bare_end = $96           ; and where it ended
-cp_ntgt    = $98            ; assignment targets seen
-cp_tgt     = $9A            ; their name indexes (8 x 2 bytes, to $A9)
-CP_MAX_TARGETS = 8
+; $98-$A9: free
 ; names
 nm_count   = $AA
 nm_tp      = $AC            ; next free byte of name text (bank 3 offset)
@@ -316,6 +319,10 @@ B_LT       = 7
 B_LE       = 8
 B_GT       = 9
 B_GE       = 10
+B_IS       = 11             ; B_IS..B_NOTIN: their own handlers (int_ops)
+B_ISNOT    = 12
+B_IN       = 13
+B_NOTIN    = 14
 B_INPLACE  = 16             ; + B_ADD..B_MOD: augmented (+= ...)
 
 ; ---- bytecode ----
@@ -345,7 +352,13 @@ OP_FOR_ITER = 22            ; u16: where to go when the iterator is done
 OP_BUILD_LIST = 23          ; u16 item count
 OP_BUILD_TUPLE = 24         ; u16 item count
 OP_SUBSCR  = 25             ; [x i] -> [x[i]]
-OP_COUNT   = 26
+OP_STORE_SUBSCR = 26        ; [v x i] -> [], x[i] = v
+OP_DELETE_GLOBAL = 27       ; u16 name index (DELETE_FAST is it + 2, as
+OP_DELETE_SUBSCR = 28       ; [x i] -> [], del x[i]     LOAD_FAST is)
+OP_DELETE_FAST = 29         ; u16 local slot
+OP_UNPACK_SEQUENCE = 30     ; u16 n: [x] -> [x[n-1] ... x[0]]
+OP_DUP_TOP_TWO = 31         ; [a b] -> [a b a b]
+OP_COUNT   = 32
 
 ; ---- hardware ----
 scc_bcmd   = $00C038        ; SCC channel B command (RR0 on read)

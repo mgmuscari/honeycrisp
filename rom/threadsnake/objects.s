@@ -446,7 +446,13 @@ ts_binary:
         sta err_b
         lda t1+2
         sta err_b+2
-        jsr ts_bool2int
+        lda err_op              ; is, in: their own handlers, before a
+        cmp #B_IS               ; bool becomes an int
+        bcc @arith
+        asl a
+        tax
+        jmp (int_ops,x)
+@arith: jsr ts_bool2int
         lda t0
         and t1
         lsr a
@@ -545,6 +551,9 @@ int_ops: .word int_add & $FFFF, int_sub & $FFFF, int_mul & $FFFF
         .word int_floordiv & $FFFF, int_mod & $FFFF, int_eq & $FFFF
         .word int_ne & $FFFF, int_lt & $FFFF, int_le & $FFFF
         .word int_gt & $FFFF, int_ge & $FFFF
+        .word bin_is & $FFFF, bin_isnot & $FFFF, bin_in & $FFFF
+        .word bin_notin & $FFFF
+        .assert * - int_ops = (B_NOTIN+1) * 2, "a binary operation without a routine"
 
 ; True/False in t0 and t1 become the ints 1/0 (bool is an int subclass).
 ; Entry A16 I16; exit A16 I16. A clobbered.

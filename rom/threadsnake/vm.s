@@ -223,6 +223,9 @@ vm_ops: .word op_load_const & $FFFF, op_load_global & $FFFF
         .word op_make_function & $FFFF, op_get_iter & $FFFF
         .word op_for_iter & $FFFF, op_build_list & $FFFF
         .word op_build_tuple & $FFFF, op_subscr & $FFFF
+        .word op_store_subscr & $FFFF, op_delete_global & $FFFF
+        .word op_delete_subscr & $FFFF, op_delete_fast & $FFFF
+        .word op_unpack_sequence & $FFFF, op_dup_top_two & $FFFF
         .assert * - vm_ops = OP_COUNT * 2, "an opcode without a handler"
 
 ; Advance vm_ip by 1, 2 or 3 and dispatch.
@@ -807,6 +810,118 @@ op_subscr:
         jsr ts_subscr
         jsr vm_drop
         jsr vm_drop
+        jmp vm_push_r0_1
+
+; [v x i] -> [], x[i] = v
+op_store_subscr:
+        lda vm_sp               ; t2 = v (they stay roots until done)
+        sec
+        sbc #12
+        sta p2
+        lda vm_sp+2
+        sta p2+2
+        lda [p2]
+        sta t2
+        ldy #2
+        lda [p2],y
+        sta t2+2
+        jsr vm_peek2
+        jsr ts_setitem
+        lda vm_sp
+        sec
+        sbc #12
+        sta vm_sp
+        jmp vm_next1
+
+; [x i] -> [], del x[i]
+op_delete_subscr:
+        jsr vm_peek2
+        jsr ts_delitem
+        lda vm_sp
+        sec
+        sbc #8
+        sta vm_sp
+        jmp vm_next1
+
+; del NAME, a global: NameError unless bound. A builtin's name the
+; program bound again goes back to the builtin; the builtin itself can't
+; be deleted (it is not a global), as CPython's.
+op_delete_global:
+        ldy #1
+        lda [vm_ip],y
+        sta err_name
+        asl a
+        asl a
+        tax
+        lda f:nm_globals,x
+        ora f:nm_globals+2,x
+        beq @unb
+        lda err_name            ; a builtin's name?
+        sec
+        sbc #KW_N
+        cmp #BI_N
+        bcs @clear
+        asl a                   ; its cell: C_BUILTIN + 4k
+        asl a
+        adc #C_BUILTIN
+        sta t3
+        cmp f:nm_globals,x
+        bne @back
+        lda f:nm_globals+2,x
+        beq @unb                ; it is the builtin
+@back:  lda t3
+        sta f:nm_globals,x
+        lda #$0000
+        sta f:nm_globals+2,x
+        jmp vm_next3
+@clear: lda #$0000
+        sta f:nm_globals,x
+        sta f:nm_globals+2,x
+        jmp vm_next3
+@unb:   ldx #e_name & $FFFF
+        jmp ts_raise
+
+; del NAME, a local: UnboundLocalError unless bound.
+op_delete_fast:
+        ldy #1
+        lda [vm_ip],y
+        asl a
+        asl a
+        adc #FR_LOCALS
+        tay
+        lda [vm_fp],y
+        iny
+        iny
+        ora [vm_fp],y
+        bne @del
+        jmp op_load_fast        ; (it raises, naming the local)
+@del:   lda #$0000
+        sta [vm_fp],y
+        dey
+        dey
+        sta [vm_fp],y
+        jmp vm_next3
+
+; [x] -> [x[n-1] ... x[0]], exactly n items (u16 n).
+op_unpack_sequence:
+        jsr vm_peek_t0          ; (x stays a root meanwhile)
+        ldy #1
+        lda [vm_ip],y
+        jsr ts_unpack
+        jmp vm_next3
+
+; [a b] -> [a b a b]
+op_dup_top_two:
+        jsr vm_peek2
+        lda t0
+        sta r0
+        lda t0+2
+        sta r0+2
+        jsr vm_push_r0
+        lda t1
+        sta r0
+        lda t1+2
+        sta r0+2
         jmp vm_push_r0_1
 
 ; t0, t1 = the two cells on top of the stack (left there).

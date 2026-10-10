@@ -213,6 +213,10 @@ cp_simple:
         bne @noglobal
         jmp cp_global
 @noglobal:
+        cmp #T_KW+KW_DEL
+        bne @nodel
+        jmp cp_del
+@nodel:
         cmp #T_KW+KW_RETURN
         beq @return
         jmp cp_exprstmt
@@ -290,27 +294,34 @@ cp_at_end:
 @yes:   sec
         rts
 
-; An expression statement, assignment (a = b = expr) or augmented
-; assignment (a += expr).
+; An expression statement, assignment (a = b, c = expr) or augmented
+; assignment (a += expr, x[i] += expr). The statement is scanned first
+; for '=' at the top level; then the value is compiled, and each target
+; after it, read again from where it starts (lx_mark / lx_seek), left
+; to right, as CPython stores them.
 ; Entry A16 I16; exit A16 I16.
 cp_exprstmt:
-        stz cp_ntgt
-@again: lda cu_code
-        pha                     ; where this expression starts
-        lda #$FFFF
-        sta cp_bare
-        jsr cp_exprlist
-        pla
-        sta cp_t
-        lda tk
-        cmp #T_ASSIGN
+        jsr lx_mark             ; 1-5,s: the statement's start
+        pha
+        phx
+        phy
+        jsr cp_scan_assign
+        cmp #1
         beq @assign
-        cmp #T_PLUSEQ
-        bcc @expr
-        cmp #T_PERCENTEQ+1
-        bcc @aug
-@expr:  lda cp_ntgt
-        bne @store
+        pha
+        lda 3,s                 ; back to the start
+        tay
+        lda 5,s
+        tax
+        lda 7,s
+        jsr lx_seek
+        pla
+        beq @expr
+        jmp @aug
+@expr:  ply
+        plx
+        pla
+        jsr cp_exprlist
         lda #OP_POP_TOP
         ldx cu_kind
         cpx #CU_SINGLE
@@ -320,57 +331,390 @@ cp_exprstmt:
         lda #-1
         jmp cp_stack
 @assign:
-        jsr cp_retract          ; the bare name becomes a target
-        ldx cp_ntgt
-        cpx #CP_MAX_TARGETS*2
-        bcs @syntax
-        sta cp_tgt,x
-        inx
-        inx
-        stx cp_ntgt
-        jsr lx_next
-        bra @again
-@store: ldx #$0000              ; value on the stack: store each target
-@st:    phx
-        inx
-        inx
-        cpx cp_ntgt
+        lda f:cp_nmark          ; the value: after the last '='
+        sec
+        sbc #6
+        jsr cp_seek_mark
+        jsr cp_exprlist
+        jsr lx_mark             ; 1-5,s: the end, to come back to
+        pha                     ; 7-11,s: the start
+        phx
+        phy
+        lda #$0000
+        pha                     ; 1,s: the next target's mark (bytes)
+@tgt:   lda 1,s                 ; not the last target: keep the value
+        clc
+        adc #6
+        cmp f:cp_nmark
         beq @last
         lda #OP_DUP_TOP
         jsr cp_emit
         lda #1
         jsr cp_stack
-@last:  plx
-        lda cp_tgt,x
-        phx
-        jsr cp_store_name
-        plx
-        inx
-        inx
-        cpx cp_ntgt
-        bne @st
-        rts
-@aug:   lda cp_ntgt
+@last:  lda 1,s
+        bne @mark
+        lda 9,s                 ; the first target is at the start
+        tay
+        lda 11,s
+        tax
+        lda 13,s
+        jsr lx_seek
+        bra @store
+@mark:  sec
+        sbc #6
+        jsr cp_seek_mark
+@store: lda #T_ASSIGN
+        ldx #$0000
+        jsr cp_target_list
+        lda tk
+        cmp #T_ASSIGN
         bne @syntax
-        jsr cp_isbare
-        bcc @syntax
+        lda 1,s
+        clc
+        adc #6
+        sta 1,s
+        cmp f:cp_nmark
+        bne @tgt
+        pla
+        ply                     ; on from the end
+        plx
+        pla
+        jsr lx_seek
+        ply
+        plx
+        pla
+        rts
+@syntax:
+        jmp cp_syntax_assign
+@aug:   ply                     ; x op= v: x is a name or a subscript
+        plx
+        pla
+        lda tk
+        cmp #T_NAME
+        bne @syntax
+        jsr cp_target_expr      ; A: 1 a name (loaded), 2 a subscript
+        cmp #2
+        beq @augsub
         lda cp_bare
-        pha
+        pha                     ; the name
+        jsr cp_aug_value
+        pla
+        jmp cp_store_name
+@augsub:                        ; [x i] -> [x i x i] -> [x i v] -> ... -> [r x i]
+        lda #OP_DUP_TOP_TWO
+        jsr cp_emit
+        lda #2
+        jsr cp_stack
+        lda #OP_SUBSCR
+        jsr cp_emit
+        lda #-1
+        jsr cp_stack
+        jsr cp_aug_value
+        lda #OP_ROT_THREE
+        jsr cp_emit
+        lda #OP_STORE_SUBSCR
+        jsr cp_emit
+        lda #-3
+        jmp cp_stack
+
+; The augmented operator at tk, the value after it, and BINARY with that
+; operation, in place (a list's += extends it).
+; Entry A16 I16; exit A16 I16.
+cp_aug_value:
         lda tk
         sec
         sbc #T_PLUSEQ
-        pha
+        cmp #T_PERCENTEQ-T_PLUSEQ+1
+        bcc @op
+        jmp cp_syntax
+@op:    pha
         jsr lx_next
         jsr cp_exprlist
         pla
-        clc                     ; augmented: a list's += extends it in place
+        clc
         adc #B_INPLACE
-        jsr cp_emit_binary
+        jmp cp_emit_binary
+
+; Go back to cp_marks + A (lx_seek).
+; Entry A16 I16; exit A16 I16. A, X, Y, p1, p2 clobbered.
+cp_seek_mark:
+        tax
+        lda f:cp_marks+4,x
+        tay
+        lda f:cp_marks+2,x
+        pha
+        lda f:cp_marks,x
+        plx
+        jmp lx_seek
+
+; Scan the simple statement starting at tk for '=' outside brackets,
+; noting where each target after one starts (cp_marks, cp_nmark). A = 1
+; when there is one (an assignment), 2 for an augmented operator first
+; (x += ...), 0 for neither. The lexer is left at the statement's end.
+; Entry A16 I16; exit A16 I16. A, X, Y, p1, p2 clobbered.
+cp_scan_assign:
+        lda #$0000
+        sta f:cp_nmark
+@l:     lda tk
+        cmp #T_NEWLINE
+        beq @end
+        cmp #T_SEMI
+        beq @end
+        cmp #T_EOF
+        beq @end
+        lda f:lx_tokp
+        bne @next               ; inside brackets
+        lda tk
+        cmp #T_ASSIGN
+        beq @eq
+        cmp #T_PLUSEQ
+        bcc @next
+        cmp #T_PERCENTEQ+1
+        bcs @next
+        lda f:cp_nmark          ; augmented, unless after an '='
+        bne @next
+        lda #2
+        rts
+@next:  jsr lx_next
+        bra @l
+@eq:    jsr lx_next
+        lda f:cp_nmark
+        cmp #CP_MARKS_END-cp_marks
+        bcc @room
+        jmp cp_syntax
+@room:  jsr lx_mark
+        phx
+        pha
+        lda f:cp_nmark
+        tax
         pla
+        sta f:cp_marks,x
+        pla
+        sta f:cp_marks+2,x
+        tya
+        sta f:cp_marks+4,x
+        txa
+        clc
+        adc #6
+        sta f:cp_nmark
+        bra @l
+@end:   lda f:cp_nmark
+        beq @x
+        lda #1
+@x:     rts
+
+; Store the value on top of the stack to a target list ending at token A
+; (at the current bracket depth): one target, or several separated by
+; commas, which unpack it (UNPACK_SEQUENCE). X = 1: unpack even one ([a]).
+; Entry A16 I16; exit A16 I16, tk = the token after the targets.
+cp_target_list:
+        phx
+        jsr cp_has_comma        ; cp_n = how many
+        plx
+        bcs @many
+        txa
+        bne @many
+        jmp cp_target
+@many:  lda #OP_UNPACK_SEQUENCE
+        ldx cp_n
+        jsr cp_emit_op16
+        lda cp_n                ; [x] -> n items
+        dec a
+        jsr cp_stack
+@l:     jsr cp_at_target_end
+        bcs @x
+        jsr cp_target
+        lda tk
+        cmp #T_COMMA
+        bne @x
+        jsr lx_next
+        bra @l
+@x:     rts
+
+; Carry set when tk ends a target list.
+; Entry A16 I16; exit A16 I16. A clobbered.
+cp_at_target_end:
+        lda tk
+        cmp #T_ASSIGN
+        beq @yes
+        cmp #T_KW+KW_IN
+        beq @yes
+        cmp #T_RPAR
+        beq @yes
+        cmp #T_RBRACK
+        beq @yes
+        cmp #T_RBRACE
+        beq @yes
+        cmp #T_COLON
+        beq @yes
+        jmp cp_at_end
+@yes:   sec
+        rts
+
+; Carry set when a ',' comes before the end of the target list at tk
+; (cp_at_target_end, at the same bracket depth); cp_n = how many targets
+; it has (the commas, and one more unless it ends with one). Reads ahead,
+; then goes back.
+; Entry A16 I16; exit A16 I16. A, X, Y, p1, p2 clobbered.
+cp_has_comma:
+        jsr lx_mark
+        pha
+        phx
+        phy
+        lda f:lx_tokp
+        pha                     ; 3,s: the depth
+        lda #$0001
+        pha                     ; 1,s: commas * 2, + 1 just after one
+@l:     lda f:lx_tokp
+        cmp 3,s
+        bne @next               ; deeper
+        jsr cp_at_target_end
+        bcs @end
+        lda tk
+        cmp #T_COMMA
+        beq @comma
+        lda 1,s
+        and #$FFFE
+        bra @set
+@comma: lda 1,s
+        ora #$0001
+        inc a
+        inc a
+@set:   sta 1,s
+@next:  lda tk
+        cmp #T_EOF
+        beq @end
+        jsr lx_next
+        bra @l
+@end:   pla
+        lsr a                   ; the commas; carry: ends with one
+        sta cp_t
+        lda #$0000
+        rol a
+        eor #$0001
+        clc
+        adc cp_t
+        sta cp_n
+        pla
+        ply
+        plx
+        pla
+        jsr lx_seek
+        lda cp_t
+        cmp #1                  ; carry set when there was a comma
+        rts
+
+; Store the value on top of the stack to one target at tk: a name, a
+; subscript, or a bracketed target list; move past it.
+; Entry A16 I16; exit A16 I16.
+cp_target:
+        lda tk
+        cmp #T_LPAR
+        bne @nlpar
+        jsr lx_next             ; (a, b): unpack when there is a comma
+        lda #T_RPAR
+        ldx #$0000
+        bra @list
+@nlpar: cmp #T_LBRACK
+        bne @one
+        jsr lx_next             ; [a, b]: always unpack
+        lda #T_RBRACK
+        ldx #$0001
+@list:  pha
+        jsr cp_target_list
+        pla
+        jmp cp_expect
+@one:   cmp #T_NAME
+        bne cp_syntax_assign
+        jsr cp_target_expr
+        cmp #2
+        beq @sub
+        jsr cp_retract          ; a name: its load becomes a store
         jmp cp_store_name
-@syntax:
+@sub:   lda #OP_STORE_SUBSCR    ; [v x i] -> []
+        jsr cp_emit
+        lda #-3
+        jmp cp_stack
+
+; Compile the target expression at tk (a name, with any calls and
+; subscripts after it): A = 1 when it was a bare name (loaded; cp_bare,
+; cp_retract), 2 when it ended in a subscript (its SUBSCR taken back:
+; [x i] on the stack). Anything else cannot be assigned to.
+; Entry A16 I16, tk = a name; exit A16 I16.
+cp_target_expr:
+        lda #$FFFF
+        sta cp_bare
+        sta f:cp_subat
+        lda cu_code
+        sta cp_t
+        jsr cp_prefix
+        jsr cp_isbare
+        bcc @nbare
+        lda #1
+        rts
+@nbare: lda cu_code             ; ended in SUBSCR?
+        dec a
+        cmp f:cp_subat
+        bne cp_syntax_assign
+        sta cu_code
+        lda #1                  ; [x[i]] -> [x i]
+        jsr cp_stack
+        lda #2
+        rts
+
+; SyntaxError: cannot assign to expression.
+cp_syntax_assign:
         ldx #e_assign & $FFFF
         jmp ts_raise
+
+; del TARGET, ...: names, subscripts, bracketed lists of them.
+; Entry A16 I16, tk = del; exit A16 I16.
+cp_del:
+        jsr lx_next
+@l:     jsr cp_del_target
+        lda tk
+        cmp #T_COMMA
+        bne @x
+        jsr lx_next
+        jsr cp_at_end
+        bcc @l
+@x:     rts
+
+; One del target at tk; move past it.
+; Entry A16 I16; exit A16 I16.
+cp_del_target:
+        lda tk
+        ldx #T_RPAR
+        cmp #T_LPAR
+        beq @list
+        ldx #T_RBRACK
+        cmp #T_LBRACK
+        bne @one
+@list:  phx
+        jsr lx_next
+@items: lda tk
+        cmp 1,s
+        beq @close
+        jsr cp_del_target
+        lda tk
+        cmp #T_COMMA
+        bne @close
+        jsr lx_next
+        bra @items
+@close: pla
+        jmp cp_expect
+@one:   cmp #T_NAME
+        bne @bad
+        jsr cp_target_expr
+        cmp #2
+        beq @sub
+        jsr cp_retract
+        jmp cp_del_name
+@sub:   lda #OP_DELETE_SUBSCR   ; [x i] -> []
+        jsr cp_emit
+        lda #-2
+        jmp cp_stack
+@bad:   jmp cp_syntax
 
 ; Carry set when the expression just compiled, which began at cp_t, was a
 ; bare name (cp_bare).
@@ -554,7 +898,9 @@ cp_for:
         tax
         lda 17,s
         jsr lx_seek
-        jsr cp_target
+        lda #T_KW+KW_IN
+        ldx #$0000
+        jsr cp_target_list
         lda tk
         cmp #T_KW+KW_IN
         beq @back
@@ -604,19 +950,6 @@ cp_for:
         pla
         pla
         rts
-
-; Store the value on top of the stack to the target at tk, and move past
-; it.
-; Entry A16 I16; exit A16 I16.
-cp_target:
-        lda tk
-        cmp #T_NAME
-        beq @name
-        ldx #e_assign & $FFFF
-        jmp ts_raise
-@name:  lda tk_val
-        jsr cp_store_name
-        jmp lx_next
 
 ; def NAME(PARAMS): suite
 ; Entry A16 I16, tk = def; exit A16 I16.
@@ -709,10 +1042,8 @@ cp_expr:
         cmp #T_PERCENT
         beq @infix
         ldx #BP_CMP
-        cmp #T_EQ
-        bcc @done
-        cmp #T_GE+1
-        bcc @infix
+        jsr cp_is_cmp
+        bcs @infix
 @done:  pla
         rts
 @infix: txa
@@ -764,18 +1095,12 @@ cp_expr:
 cp_compare:
         lda #$FFFF
         pha                     ; 3,s: the chain of jumps to the cleanup
-        lda tk
-        sec
-        sbc #T_PLUS
+        jsr cp_cmp_op
         pha                     ; 1,s: the operator
-        jsr lx_next
         lda #BP_CMP+1
         jsr cp_expr
-@next:  lda tk                  ; chained?
-        cmp #T_EQ
+@next:  jsr cp_is_cmp           ; chained?
         bcc @last
-        cmp #T_GE+1
-        bcs @last
         lda #OP_DUP_TOP         ; [a b] -> [a b b] -> [b a b] -> [b r]
         jsr cp_emit
         lda #OP_ROT_THREE
@@ -791,11 +1116,8 @@ cp_compare:
         sta 1,s
         lda #-1
         jsr cp_stack
-        lda tk
-        sec
-        sbc #T_PLUS
+        jsr cp_cmp_op
         pha                     ; the next operator
-        jsr lx_next
         lda #BP_CMP+1
         jsr cp_expr
         bra @next
@@ -823,6 +1145,64 @@ cp_compare:
         pla
         jmp cp_patch_here
 @x:     rts
+
+; Carry set when tk starts a comparison operator: == != < <= > >= in
+; not (in) is.
+; Entry A16 I16; exit A16 I16. A clobbered.
+cp_is_cmp:
+        lda tk
+        cmp #T_EQ
+        bcc @no
+        cmp #T_GE+1
+        bcc @yes
+        cmp #T_KW+KW_IN
+        beq @yes
+        cmp #T_KW+KW_IS
+        beq @yes
+        cmp #T_KW+KW_NOT
+        beq @yes
+@no:    clc
+        rts
+@yes:   sec
+        rts
+
+; Read the comparison operator at tk (is not, not in: two tokens): A =
+; its operation (B_*), and move past it.
+; Entry A16 I16; exit A16 I16.
+cp_cmp_op:
+        lda tk
+        cmp #T_KW+KW_IS
+        beq @is
+        cmp #T_KW+KW_NOT
+        beq @not
+        cmp #T_KW+KW_IN
+        beq @in
+        sec
+        sbc #T_PLUS
+        pha
+        bra @x1
+@in:    lda #B_IN
+        pha
+@x1:    jsr lx_next
+        pla
+        rts
+@is:    jsr lx_next
+        lda tk
+        cmp #T_KW+KW_NOT
+        beq @isnot
+        lda #B_IS
+        rts
+@isnot: lda #B_ISNOT
+        pha
+        bra @x1
+@not:   jsr lx_next
+        lda tk
+        cmp #T_KW+KW_IN
+        beq @notin
+        jmp cp_syntax
+@notin: lda #B_NOTIN
+        pha
+        bra @x1
 
 ; A prefix expression: an atom or a unary operator, then any calls.
 ; Entry A16 I16; exit A16 I16.
@@ -931,6 +1311,8 @@ cp_postfix:
         jsr cp_exprlist
         lda #T_RBRACK
         jsr cp_expect
+        lda cu_code             ; (a target takes it back: cp_target_expr)
+        sta f:cp_subat
         lda #OP_SUBSCR
         jsr cp_emit
         lda #-1
@@ -1134,6 +1516,25 @@ cp_store_name:
         jsr cp_emit_op16
         lda #-1
         jmp cp_stack
+
+; Delete the name with index A (in a function, that makes it local too).
+; Entry A16 I16; exit A16 I16.
+cp_del_name:
+        pha
+        ldx cu_kind
+        cpx #CU_FUNC
+        bne @emit
+        jsr cp_find_local
+        bcs @emit
+        lda 1,s
+        jsr cp_is_global
+        bcs @emit
+        jsr cp_add_local
+@emit:  lda 1,s
+        jsr cp_fixup
+        plx
+        lda #OP_DELETE_GLOBAL
+        jmp cp_emit_op16
 
 ; In a function, list the name reference about to be emitted (name A).
 ; Entry A16 I16; exit A16 I16. A, X clobbered.

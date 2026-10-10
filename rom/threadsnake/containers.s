@@ -138,9 +138,13 @@ ts_type1:
 
 ; ---- iterators ----------------------------------------------------------
 
-; r0 = an iterator over t0; TypeError when t0 is not iterable.
+; r0 = an iterator over t0; TypeError when t0 is not iterable (ts_iter_m:
+; the message in it_msg, \2 naming t0's type).
 ; Entry A16 I16; exit A16 I16. A, X, Y, p0, p2 clobbered (t0 kept).
 ts_iter:
+        lda #e_notiter & $FFFF
+        sta f:it_msg
+ts_iter_m:
         jsr ts_type
         cmp #TY_ITER
         beq @self
@@ -159,7 +163,8 @@ ts_iter:
         sta err_a
         lda t0+2
         sta err_a+2
-        ldx #e_notiter & $FFFF
+        lda f:it_msg
+        tax
         jmp ts_raise
 @seq:   txa                     ; a = the sequence, b = 0
         jsr it_new
@@ -1903,3 +1908,594 @@ e_frame: .byte "SystemError: a Python frame is needed here",0
 e_frame0: .byte "SystemError: a Python frame is needed outside a restartable operation",0
 e_listargs: .byte "TypeError: list expected at most 1 argument, got ",5,0
 e_tupleargs: .byte "TypeError: tuple expected at most 1 argument, got ",5,0
+
+; ---- is, in --------------------------------------------------------------------
+
+; r0 = t0 is t1 / t0 is not t1: the same cell (a bool is not an int).
+bin_is: jsr is_same
+        jmp ret_bool
+bin_isnot:
+        jsr is_same
+        jmp ret_notbool
+; Carry set when t0 and t1 are the same cell.
+; Entry A16 I16; exit A16 I16. A clobbered.
+is_same:
+        lda t0
+        cmp t1
+        bne @no
+        lda t0+2
+        cmp t1+2
+        bne @no
+        sec
+        rts
+@no:    clc
+        rts
+
+; r0 = t0 in t1 / t0 not in t1.
+bin_in: jsr ts_contains
+        jmp ret_bool
+bin_notin:
+        jsr ts_contains
+        jmp ret_notbool
+
+; Carry set when t0 is in t1, as Python's `in`: an item of a list or
+; tuple equal to it (ts_eq), a substring of a str, a number of a range,
+; or the next items of an iterator, until one is equal.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+ts_contains:
+        lda t0
+        sta err_a
+        lda t0+2
+        sta err_a+2
+        lda t1
+        sta err_b
+        lda t1+2
+        sta err_b+2
+        jsr ts_type1
+        cmp #TY_LIST
+        beq @seq
+        cmp #TY_TUPLE
+        beq @seq
+        cmp #TY_STR
+        bne @nstr
+        jmp str_contains
+@nstr:  cmp #TY_RANGE
+        bne @nrange
+        jmp rg_contains
+@nrange:
+        cmp #TY_ITER
+        bne @not
+        jmp it_contains
+@not:   ldx #e_innotiter & $FFFF
+        jmp ts_raise
+@seq:   lda #$0000              ; restartable: it only reads
+        pha                     ; 9,s: the index
+        lda t1+2
+        pha
+        lda t1
+        pha                     ; 5,s: the list or tuple
+        lda t0+2
+        pha
+        lda t0
+        pha                     ; 1,s: what is looked for
+@l:     jsr vm_poll
+        lda 5,s
+        sta t1
+        lda 7,s
+        sta t1+2
+        jsr ts_type1
+        jsr sq_cells
+        cmp 9,s
+        beq @no
+        bcc @no
+        lda 9,s
+        asl a
+        asl a
+        tay
+        lda [p2],y
+        sta t1
+        iny
+        iny
+        lda [p2],y
+        sta t1+2
+        lda 1,s
+        sta t0
+        lda 3,s
+        sta t0+2
+        jsr ts_eq
+        bcs @end
+        lda 9,s
+        inc a
+        sta 9,s
+        bra @l
+@no:    clc
+@end:   pla                     ; (carry kept)
+        pla
+        pla
+        pla
+        pla
+        rts
+
+; Carry set when the str t0 is a substring of the str t1 (t0 must be a
+; str: TypeError naming err_a otherwise).
+; Entry A16 I16; exit A16 I16. A, X, Y, p1, p2, t2, m0, m1, m_sign clobbered.
+str_contains:
+        jsr str_t0
+        bcs @ok
+        ldx #e_instr & $FFFF
+        jmp ts_raise
+@ok:    jsr str_lens            ; m0 = the needle's length, m1 the str's
+        lda m1
+        sec
+        sbc m0
+        bcc @no                 ; longer than the str
+        sta m1                  ; the last place it can start
+        lda t0
+        clc
+        adc #6
+        sta p1
+        lda t0+2
+        sta p1+2
+        lda t1
+        clc
+        adc #6
+        sta t2
+        lda t1+2
+        sta t2+2
+        stz m_sign              ; where it is tried
+@try:   ldy #$0000
+        M8
+@c:     cpy m0
+        beq @yes
+        lda [p1],y
+        cmp [t2],y
+        bne @next
+        iny
+        bra @c
+@next:  M16
+        lda m_sign
+        cmp m1
+        beq @no
+        inc m_sign
+        inc t2
+        lda m_sign
+        and #$00FF
+        bne @try
+        jsr vm_poll             ; (every 256 places: Ctrl-C)
+        bra @try
+@yes:   M16
+        sec
+        rts
+@no:    clc
+        rts
+
+; Carry set when t0 is one of the numbers of the range t1 (an int or a
+; bool; nothing else can equal one).
+; Entry A16 I16; exit A16 I16. A, X, Y, p2, m0, m1, mp clobbered.
+rg_contains:
+        jsr ts_bool2int
+        lda t0
+        lsr a
+        bcs @int
+        clc
+        rts
+@int:   jsr ts_type1            ; p2 = the range
+        jsr rg_len
+        lda m0+2                ; its length
+        pha
+        lda m0
+        pha
+        jsr int_untag0          ; m0 = the value - start
+        ldy #4
+        lda [p2],y
+        sta m1
+        iny
+        iny
+        lda [p2],y
+        cmp #$8000
+        ror a
+        sta m1+2
+        ror m1
+        lda m0
+        sec
+        sbc m1
+        sta m0
+        lda m0+2
+        sbc m1+2
+        sta m0+2
+        ldy #12                 ; m1 = the step
+        lda [p2],y
+        sta m1
+        iny
+        iny
+        lda [p2],y
+        cmp #$8000
+        ror a
+        sta m1+2
+        ror m1
+        lda m1+2
+        bpl @up
+        jsr int_neg             ; counting down: both the other way
+        lda #$0000
+        sec
+        sbc m1
+        sta m1
+        lda #$0000
+        sbc m1+2
+        sta m1+2
+@up:    lda m0+2
+        bmi @no                 ; before the start
+        jsr udiv32              ; m0 = the steps, mp = what is left over
+        lda mp
+        ora mp+2
+        bne @no
+        lda m0                  ; within the length?
+        cmp 1,s
+        lda m0+2
+        sbc 3,s
+        bcs @no
+        pla
+        pla
+        sec
+        rts
+@no:    pla
+        pla
+        clc
+        rts
+
+; Carry set when the iterator t1 gives an item equal to t0 (it is used up
+; to there). classify-at-entry: stepping an iterator can't be taken back,
+; so this is not restartable; its kind decides at the first step.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+it_contains:
+        jsr rs_clear
+        lda t1+2
+        pha
+        lda t1
+        pha                     ; 5,s: the iterator
+        lda t0+2
+        pha
+        lda t0
+        pha                     ; 1,s: what is looked for
+@l:     jsr vm_poll
+        lda 5,s
+        sta t0
+        lda 7,s
+        sta t0+2
+        jsr ts_next
+        bcs @item
+        bne @frame
+        bra @end                ; (carry clear: not found)
+@item:  lda r0
+        sta t1
+        lda r0+2
+        sta t1+2
+        lda 1,s
+        sta t0
+        lda 3,s
+        sta t0+2
+        jsr ts_eq
+        bcc @l
+@end:   pla
+        pla
+        pla
+        pla
+        rts
+@frame: jmp ts_frame_needed
+
+; ---- item assignment, deletion, unpacking ------------------------------------
+
+; t0[t1] = t2.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+ts_setitem:
+        jsr err_ab
+        jsr ts_type
+        cmp #TY_LIST
+        beq @list
+        ldx #e_setitem & $FFFF
+        jmp ts_raise
+@list:  jsr ls_index            ; p2 = the cells, A = the index
+        asl a
+        asl a
+        tay
+        lda t2
+        sta [p2],y
+        iny
+        iny
+        lda t2+2
+        sta [p2],y
+        rts
+
+; del t0[t1].
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+ts_delitem:
+        jsr err_ab
+        jsr ts_type
+        cmp #TY_LIST
+        beq @list
+        ldx #e_delseq & $FFFF   ; a sequence without deletion
+        cmp #TY_TUPLE
+        beq @err
+        cmp #TY_STR
+        beq @err
+        cmp #TY_RANGE
+        beq @err
+        ldx #e_delitem & $FFFF
+@err:   jmp ts_raise
+@list:  jsr ls_index            ; the cells after it move down one
+        asl a
+        asl a
+        tay
+        lda t0                  ; p1 = the list's length
+        clc
+        adc #4
+        sta p1
+        lda t0+2
+        sta p1+2
+        lda [p1]                ; the length, less one: the new length
+        dec a
+        sta [p1]
+        asl a
+        asl a
+        sta t3                  ; where the cells end now
+@mv:    cpy t3
+        bcs @x
+        iny
+        iny
+        iny
+        iny
+        lda [p2],y
+        dey
+        dey
+        dey
+        dey
+        sta [p2],y
+        iny
+        iny
+        iny
+        iny
+        iny
+        iny
+        lda [p2],y
+        dey
+        dey
+        dey
+        dey
+        sta [p2],y
+        iny
+        iny
+        bra @mv
+@x:     rts
+
+; err_a, err_b = t0, t1 (for the messages).
+; Entry A16 I16; exit A16 I16. A clobbered.
+err_ab: lda t0
+        sta err_a
+        lda t0+2
+        sta err_a+2
+        lda t1
+        sta err_b
+        lda t1+2
+        sta err_b+2
+        rts
+
+; For the list t0 and the index t1 (an int or a bool): p2 = its cells, A
+; = the index, made positive; TypeError or IndexError ("assignment")
+; when it is not one or out of range.
+; Entry A16 I16; exit A16 I16. A, X, Y, m0, m1 clobbered.
+ls_index:
+        jsr ts_bool2int
+        lda t1
+        lsr a
+        bcs @int
+        ldx #e_seqidx & $FFFF
+        jmp ts_raise
+@int:   jsr ts_type
+        jsr sq_cells
+        jsr ix_norm
+        bcs @x
+        ldx #e_setrange & $FFFF
+        jmp ts_raise
+@x:     rts
+
+; Replace the top of the VM stack, t0, with its A items, the first on
+; top (UNPACK_SEQUENCE): exactly A, or ValueError.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+ts_unpack:
+        sta t3                  ; how many
+        jsr ts_type
+        cmp #TY_LIST
+        beq @isseq
+        cmp #TY_TUPLE
+        bne @gen
+@isseq: brl @seq
+@gen:   lda #e_unpacktype & $FFFF
+        sta f:it_msg
+        jsr ts_iter_m           ; anything else: step an iterator
+        lda vm_sp               ; it replaces x: [it]
+        sec
+        sbc #4
+        sta vm_sp
+        jsr vm_push_r0
+        stz t2                  ; t2: the items so far
+@next:  lda t2                  ; t0 = the iterator, below them
+        inc a
+        asl a
+        asl a
+        eor #$FFFF
+        sec
+        adc vm_sp
+        sta p2
+        lda vm_sp+2
+        sta p2+2
+        lda [p2]
+        sta t0
+        ldy #2
+        lda [p2],y
+        sta t0+2
+        jsr ts_next
+        bcs @item
+        bne @frame
+        lda t2                  ; done: as many as wanted?
+        cmp t3
+        beq @turn
+        sta err_b
+        bra @few
+@frame: jmp ts_frame_needed
+@item:  lda t2
+        cmp t3
+        beq @many
+        jsr vm_push_r0
+        inc t2
+        bra @next
+@turn:  lda t3                  ; [it v0 .. vn-1] -> [vn-1 .. v0]
+        asl a
+        asl a
+        sta m0
+        lda vm_sp
+        sec
+        sbc m0
+        sta p1
+        lda vm_sp+2
+        sta p1+2
+        lda t3
+        jsr cl_reverse
+        lda t3
+        asl a
+        asl a
+        sta m0
+        lda p1                  ; down one cell, over the iterator
+        sec
+        sbc #4
+        sta p2
+        lda p1+2
+        sta p2+2
+        ldy #$0000
+@down:  cpy m0
+        beq @dx
+        lda [p1],y
+        sta [p2],y
+        iny
+        iny
+        bra @down
+@dx:    lda vm_sp
+        sec
+        sbc #4
+        sta vm_sp
+        rts
+@seq:   jsr sq_cells            ; p2 = the items, A = how many
+        cmp t3
+        beq @fits
+        bcc @short
+@many:  lda t3
+        sta err_n
+        ldx #e_unpackmany & $FFFF
+        jmp ts_raise
+@short: sta err_b
+@few:   lda t3
+        sta err_n
+        ldx #e_unpackfew & $FFFF
+        jmp ts_raise
+@fits:  lda vm_sp               ; p1 = where x is: the items go there,
+        sec                     ; the last first
+        sbc #4
+        sta p1
+        lda vm_sp+2
+        sta p1+2
+        lda t3
+        asl a
+        asl a
+        sta m0                  ; m0: the next item (from the end), bytes
+        clc
+        adc p1
+        sta vm_sp
+        ldx #$0000              ; X: where it goes
+@c:     lda m0
+        beq @x
+        sec
+        sbc #4
+        sta m0
+        tay
+        lda [p2],y
+        pha
+        iny
+        iny
+        lda [p2],y
+        txy
+        iny
+        iny
+        sta [p1],y
+        pla
+        dey
+        dey
+        sta [p1],y
+        inx
+        inx
+        inx
+        inx
+        bra @c
+@x:     rts
+
+; Reverse the A cells at [p1], in place.
+; Entry A16 I16; exit A16 I16. A, X, Y, m0, m1 clobbered.
+cl_reverse:
+        stz m0                  ; m0: the low cell, m1: the high (bytes)
+        asl a
+        asl a
+        beq @x
+        sec
+        sbc #4
+        sta m1
+@l:     lda m0
+        cmp m1
+        bcs @x
+        ldy m0
+        lda [p1],y
+        pha
+        iny
+        iny
+        lda [p1],y
+        pha
+        ldy m1
+        lda [p1],y
+        tax
+        iny
+        iny
+        lda [p1],y
+        ldy m0
+        iny
+        iny
+        sta [p1],y
+        dey
+        dey
+        txa
+        sta [p1],y
+        ldy m1
+        iny
+        iny
+        pla
+        sta [p1],y
+        dey
+        dey
+        pla
+        sta [p1],y
+        lda m0
+        clc
+        adc #4
+        sta m0
+        lda m1
+        sec
+        sbc #4
+        sta m1
+        bra @l
+@x:     rts
+
+e_innotiter: .byte "TypeError: argument of type '",3,"' is not iterable",0
+e_instr: .byte "TypeError: 'in <string>' requires string as left operand, not ",2,0
+e_setitem: .byte "TypeError: '",2,"' object does not support item assignment",0
+e_setrange: .byte "IndexError: list assignment index out of range",0
+e_delseq: .byte "TypeError: '",2,"' object doesn't support item deletion",0
+e_delitem: .byte "TypeError: '",2,"' object does not support item deletion",0
+e_unpacktype: .byte "TypeError: cannot unpack non-iterable ",2," object",0
+e_unpackfew: .byte "ValueError: not enough values to unpack (expected ",5,", got ",6,")",0
+e_unpackmany: .byte "ValueError: too many values to unpack (expected ",5,")",0
