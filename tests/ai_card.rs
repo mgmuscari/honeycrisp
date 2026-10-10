@@ -1584,3 +1584,145 @@ fn sec_mouse_to_without_cap_input_is_refused_with_no_capability() {
     let got = seen.lock().unwrap().clone();
     assert!(got.iter().any(|r| matches!(r, Request::Result { verdict: 1, value: refusal::NO_CAPABILITY, .. })), "{got:?}");
 }
+
+/// An OpenAI-compatible server that answers request i with `contents[i]`,
+/// but only once the test opens gate i: the model's turns wait for the
+/// machine (a GS/OS boot, say). Each request body goes to the test as it
+/// arrives.
+fn gated_server(contents: Vec<String>) -> (String, std::sync::mpsc::Receiver<serde_json::Value>, std::sync::mpsc::Sender<()>) {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", l.local_addr().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (gate, gates) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        for content in contents {
+            let Ok((mut c, _)) = l.accept() else { return };
+            let mut req = Vec::new();
+            let mut buf = [0u8; 65536];
+            let body = loop {
+                let n = c.read(&mut buf).unwrap();
+                req.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&req).to_string();
+                if let Some(h) = text.find("\r\n\r\n") {
+                    let len = text[..h].lines()
+                        .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap()))
+                        .unwrap_or(0);
+                    if req.len() >= h + 4 + len { break text[h + 4..].to_string(); }
+                }
+                if n == 0 { return; }
+            };
+            if tx.send(serde_json::from_str(&body).unwrap()).is_err() || gates.recv().is_err() { return; }
+            let delta = format!("data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{}}}}}]}}\n\ndata: [DONE]\n\n",
+                serde_json::to_string(&content).unwrap());
+            let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{delta}", delta.len());
+        }
+    });
+    (url, rx, gate)
+}
+
+/// Dark pixels in a framebuffer rectangle.
+fn dark(m: &Machine, xs: std::ops::Range<usize>, ys: std::ops::Range<usize>) -> usize {
+    let w = honeycrisp::video::FB_W;
+    ys.flat_map(|y| xs.clone().map(move |x| (x, y))).filter(|&(x, y)| {
+        let p = m.sys.fb[y * w + x];
+        (p >> 16 & 0xFF) + (p >> 8 & 0xFF) + (p & 0xFF) < 0x180
+    }).count()
+}
+
+/// P5 on the real thing: GS/OS 6.0.4 on ROM 01, launched as `--agent-keyboard`
+/// launches (card granted before boot), a scripted model working the Finder
+/// with the mouse in screenshot pixels. GS/OS boots with System.Disk
+/// selected, so it clicks the desktop (deselected), then System.Disk
+/// (selected), double-clicks it (its window opens) and finishes; a
+/// follow-up message
+/// (a grant mid-session, which must leave the mouse with GS/OS) then holds
+/// the File menu open and lets go away from it.
+#[test]
+fn p5_the_agent_works_the_finder_with_the_mouse() {
+    let _serial = serial();
+    use honeycrisp::pythia_host::{feed_keyboard, feed_mouse, follow_up, follow_up_prompt, grant_input, pump, release_input, request, use_hardware_keyboard, Step};
+    use honeycrisp::slot::pythia::{http::Http, op, CAP_INPUT};
+    let reply = |d: &str, input: &str| serde_json::json!({"screen":"the Finder","thought":"t","do":d,"input":[input]}).to_string();
+    let (url, got, gate) = gated_server(vec![
+        reply("click", "300 300"),
+        reply("click", "601 97"),
+        reply("double", "601 97"),
+        reply("done", "System.Disk is open."),
+        reply("down", "89 45"),
+        reply("up", "400 300"),
+        reply("done", "Looked at the File menu."),
+    ]);
+    let (Ok(r), Ok(d)) = (std::fs::read("roms/rom01.bin"), std::fs::read("roms/gsos604_System.Disk.po")) else {
+        eprintln!("skipped: needs roms/rom01.bin and roms/gsos604_System.Disk.po");
+        return;
+    };
+    let mut m = Machine::new(normalize_rom(r), 18);
+    m.insert_disk(0, &d, "gsos604_System.Disk.po").unwrap();
+    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Http::new(&url, "vlm").with_vision().with_line_mode()))));
+    grant_input(&mut m, 4);
+    use_hardware_keyboard(&mut m);
+    request(&mut m, 4, op::PROMPT, b"open System.Disk");
+    request(&mut m, 4, op::AGENT, b"");
+    // Framebuffer rectangles: the System.Disk icon (dark when selected),
+    // the window's interior (white once open; the desktop is half dark),
+    // the File title (inverted while its menu is held).
+    let icon = |m: &Machine| dark(m, 588..616, 42..56);
+    let window = |m: &Machine| dark(m, 60..380, 60..110);
+    let file_title = |m: &Machine| dark(m, 76..104, 18..27);
+    let (mut asked, mut pending, mut frames, mut ends) = (Vec::<String>::new(), None, 0usize, 0);
+    let (mut icon0, mut light, mut window0, mut title0) = (0, 0, 0, 0);
+    let t = std::time::Instant::now();
+    while ends < 2 {
+        assert!(t.elapsed().as_secs() < 120, "stalled after {} requests, {ends} ends", asked.len());
+        m.run_frame();
+        frames += 1;
+        feed_keyboard(&mut m, 4);
+        feed_mouse(&mut m, 4);
+        match pump(&mut m, 4) {
+            Step::Done(_) => {
+                ends += 1;
+                release_input(&mut m);
+                if ends == 1 {
+                    let p = follow_up_prompt("show me the File menu", "open System.Disk", "System.Disk is open.");
+                    follow_up(&mut m, 4, CAP_INPUT, true, &p);
+                }
+            }
+            Step::Failed(e) => panic!("{e}"),
+            _ => {}
+        }
+        // The user text of each request (beside it, the screenshot).
+        if pending.is_none() { pending = got.try_recv().ok().map(|b| b["messages"][1]["content"][0]["text"].as_str().unwrap_or_default().to_string()); }
+        let Some(text) = pending.take() else { continue };
+        // Each request comes after the last action has played out: check it.
+        match asked.len() {
+            // The first look is at power-on: the model waits for the Finder.
+            0 if frames < 9000 => { pending = Some(text); continue }
+            0 => (icon0, window0) = (icon(&m), window(&m)),
+            1 => {
+                assert!(text.contains("click 300 300: executed"), "{text}");
+                light = icon(&m);
+                assert!(light + 50 < icon0, "System.Disk deselected: {icon0} -> {light} dark");
+            }
+            2 => {
+                assert!(text.contains("click 601 97: executed"), "{text}");
+                assert!(text.contains("Mouse pointer: x 601, y 96"), "the pointer, in screenshot pixels: {text}");
+                assert!(icon(&m) > light + 50, "System.Disk selected: {light} -> {} dark", icon(&m));
+            }
+            3 => assert!(window(&m) < window0 / 4, "its window opened: {window0} -> {} dark", window(&m)),
+            4 => title0 = file_title(&m), // a new session, after a grant mid-session
+            5 => {
+                assert!(text.contains("down 89 45: executed"), "the mouse still works after the follow-up's grant: {text}");
+                assert!(file_title(&m) > title0 + 60, "the File menu is held open: {} -> {} dark", title0, file_title(&m));
+            }
+            6 => {
+                assert!(file_title(&m) < title0 + 30, "let go away from it: closed, nothing chosen");
+                assert!(window(&m) < window0 / 4, "and the window is still open");
+            }
+            n => panic!("request {n}: the script has ended"),
+        }
+        asked.push(text);
+        gate.send(()).unwrap();
+    }
+    assert_eq!(asked.len(), 7);
+}
