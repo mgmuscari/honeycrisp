@@ -558,3 +558,31 @@ fn serve_returns_when_the_session_ends_and_the_next_attaches() {
     r.m.sys.write(0x00_C02D, r.m.sys.mem.slotromsel | 0x10);
     assert_eq!(r.m.sys.read(0x00_C0CA), 0, "its attach was taken");
 }
+
+/// Mailbox #93 (1): the driver gives the $C800 window back ($CFFF) after
+/// every request and frame, so Palimpsest's slot-space tables read ROM
+/// again between them (a T6 import's disk reads need gcr_inv).
+#[test]
+fn the_mailbox_window_is_released_between_frames() {
+    let rom = honeycrisp::rom::image().unwrap();
+    let at = |a: usize| rom[a - (0x1_0000_00 - rom.len())];
+    let (mut r, seen, _audit) = driving(vec![exec("k = 1"), eval("k")], "pythia().serve()");
+    run_until(&mut r, 2000, |_| results(&seen).len() >= 2);
+    r.frames(5);
+    // ($C990-$C9FF: where gcr_inv's bytes aren't 0, as the mailbox's are)
+    let got: Vec<u8> = (0x90..0x100).map(|i| r.m.sys.read(0x00_C900 + i)).collect();
+    let want: Vec<u8> = (0x90..0x100).map(|i| at(0xFF_C900 + i as usize)).collect();
+    assert!(want.iter().any(|&b| b != 0));
+    assert_eq!(got, want, "$00:C990.. is gcr_inv's ROM");
+}
+
+/// Mailbox #93 (2): monitor() inside an agent's EXEC can't get a key, so
+/// it is an error, the EXEC's result, and the session carries on.
+#[test]
+fn monitor_inside_an_exec_is_an_error() {
+    let (mut r, seen, _audit) = driving(vec![exec("monitor()"), eval("1")], "pythia().serve()");
+    run_until(&mut r, 2000, |_| results(&seen).len() >= 2);
+    let res = results(&seen);
+    assert_eq!(ExecResult::decode(&res[0].2).unwrap().error, b"RuntimeError: monitor() needs the keyboard: not inside an agent's exec");
+    assert_eq!(ExecResult::decode(&res[1].2).unwrap().repr, b"1");
+}

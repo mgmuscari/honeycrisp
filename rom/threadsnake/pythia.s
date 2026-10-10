@@ -661,6 +661,9 @@ py_wait:
         and #$000F
         ldy #16
         jsr pw_int
+        M8                      ; (all read: the $C800 window back to the
+        lda f:$00CFFF           ; ROM, whose tables live there; #93)
+        M16
         jsr pg_list             ; the payload (the newest hold)
         ldy #20
         lda p1
@@ -809,6 +812,7 @@ mb_end: pha
         pla
         M8
         sta f:PY_DEV+2          ; DOORBELL
+        lda f:$00CFFF           ; the $C800 window back to the ROM (#93)
         M16
         rts
 

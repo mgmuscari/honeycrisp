@@ -210,6 +210,7 @@ py_atprompt:
         M8
         lda #3                  ; CANCEL
         sta f:PY_DEV+2
+        lda f:$00CFFF           ; (the $C800 window back to the ROM: #93)
         lda #0                  ; and an attach asked for meanwhile is
         sta f:PY_DEV+$A         ; taken: the user's Ctrl-C wins (#62)
         lda f:py_c2d

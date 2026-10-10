@@ -9,7 +9,7 @@
 bi_table:
         .word bi_print & $FFFF, bi_len & $FFFF, bi_str & $FFFF
         .word bi_peek & $FFFF, bi_poke & $FFFF, bi_run & $FFFF
-        .word bi_monitor & $FFFF, bi_range & $FFFF, bi_list & $FFFF
+        .word bi_monitor_c & $FFFF, bi_range & $FFFF, bi_list & $FFFF
         .word bi_tuple & $FFFF, bi_slice & $FFFF, bi_dict & $FFFF
         .word bi_set & $FFFF, bi_frozenset & $FFFF, bi_hash & $FFFF
         .word bi_sorted & $FFFF, bi_reversed & $FFFF, bi_enumerate & $FFFF
@@ -331,6 +331,14 @@ bi_int: lda t0
 @int:   jmp int_untag0
 
 ; monitor(): to Palimpsest's * monitor (its Y command comes back).
+; monitor() as a builtin: not inside an agent's EXEC or EVAL, where no
+; key can come (mailbox #93).
+bi_monitor_c:
+        lda f:py_inexec  ; T3-HOOK
+        beq bi_monitor
+        ldx #e_monexec & $FFFF
+        jmp ts_raise
+e_monexec: .byte "RuntimeError: monitor() needs the keyboard: not inside an agent's exec",0
 bi_monitor:
         lda #$0000
         tcd
