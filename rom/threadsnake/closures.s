@@ -727,7 +727,18 @@ cp_nonlocal:
         lda cu_kind
         cmp #CU_FUNC
         beq @l
-        ldx #e_nonlocal_mod & $FFFF
+        jsr lx_next             ; at the module: assigned before (as
+        lda tk                  ; CPython checks that first), or not
+        cmp #T_NAME             ; allowed
+        bne @mod
+        lda tk_val
+        jsr cp_stored
+        bcc @mod
+        lda tk_val
+        sta err_name
+        ldx #e_nonlocal_before & $FFFF
+        jml ts_raise_l
+@mod:   ldx #e_nonlocal_mod & $FFFF
         jml ts_raise_l
 @l:     jsr lx_next
         lda tk
@@ -740,11 +751,18 @@ cp_nonlocal:
         sta err_name
         ldx #e_nonlocal_global & $FFFF
         jml ts_raise_l
-@ng:    jsr cp_find_local       ; (bound already: CPython refuses)
-        bcc @new
+@ng:    jsr cp_find_local       ; (bound already: CPython refuses: a
+        bcc @new                ; parameter, or assigned before)
         lda tk_val
         sta err_name
-        ldx #e_nonlocal_before & $FFFF
+        stx cp_t
+        jsr cp_nparams
+        cmp cp_t
+        beq @asg
+        bcc @asg
+        ldx #e_nonlocal_param & $FFFF
+        jml ts_raise_l
+@asg:   ldx #e_nonlocal_before & $FFFF
         jml ts_raise_l
 @new:   lda cu_nglob
         asl a
@@ -838,4 +856,61 @@ cp_freeup:
 @x:     pla
         pla
         pla
+        rts
+
+; A = this function's parameters (its first locals: positional, keyword-
+; only, *args, **kwargs).
+; Entry A16 I16; exit A16 I16.
+cp_nparams:
+        lda cu_nargs
+        and #$00FF
+        sta cp_n
+        lda cu_nargs+1
+        and #$00FF
+        clc
+        adc cp_n
+        sta cp_n
+        lda cu_name
+        bit #CF_VARARGS<<12
+        beq @nv
+        inc cp_n
+@nv:    bit #CF_VARKW<<12
+        beq @nk
+        inc cp_n
+@nk:    lda cp_n
+        rts
+
+; Carry set when this unit's code so far stores or deletes the global
+; name A (STORE_GLOBAL, DELETE_GLOBAL).
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+cp_stored:
+        pha
+        ldx cu_code0
+@w:     cpx cu_code
+        bcs @no
+        lda f:cp_code,x
+        and #$00FF
+        cmp #OP_STORE_GLOBAL
+        beq @op
+        cmp #OP_DELETE_GLOBAL
+        bne @next
+@op:    lda f:cp_code+1,x
+        cmp 1,s
+        beq @yes
+        lda f:cp_code,x
+        and #$00FF
+@next:  phx
+        tax
+        lda op_len,x
+        and #$00FF
+        clc
+        adc 1,s
+        plx
+        tax
+        bra @w
+@yes:   pla
+        sec
+        rts
+@no:    pla
+        clc
         rts

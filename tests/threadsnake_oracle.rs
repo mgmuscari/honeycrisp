@@ -253,3 +253,21 @@ fn leaving_mid_sort_puts_the_list_back_once() {
     assert!(out.text.contains("ZeroDivisionError"), "{}", out.text);
     assert_eq!(r.exec("print(lst)", 200).unwrap().text, "[3, 1, 2, 5]\n");
 }
+
+/// A SyntaxError's text is compared by type only in the corpus, so the
+/// ones whose words matter (mailbox #40) are pinned here, word for word,
+/// as CPython 3.13 prints them.
+#[test]
+fn some_syntax_errors_word_for_word() {
+    for (src, line) in [
+        ("def f(a):\n    def g(a):\n        nonlocal a\n", "SyntaxError: name 'a' is parameter and nonlocal"),
+        ("def f(a, *, b):\n    nonlocal b\n", "SyntaxError: name 'b' is parameter and nonlocal"),
+        ("def f(*a, **k):\n    nonlocal k\n", "SyntaxError: name 'k' is parameter and nonlocal"),
+        ("def f():\n    y = 2\n    nonlocal y\n", "SyntaxError: name 'y' is assigned to before nonlocal declaration"),
+        ("x = 1\nnonlocal x\n", "SyntaxError: name 'x' is assigned to before nonlocal declaration"),
+        ("nonlocal x\n", "SyntaxError: nonlocal declaration not allowed at module level"),
+    ] {
+        let (got, _) = iigs(src, 300, false).unwrap();
+        assert_eq!(got, format!("{line}\n"), "{src:?}");
+    }
+}

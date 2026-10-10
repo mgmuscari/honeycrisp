@@ -514,6 +514,7 @@ e_memory: .byte "MemoryError",0
 e_stackcells: .byte "SyntaxError: an expression needs more than 252 stack cells (Threadsnake's limit)",0
 e_nonlocal_mod: .byte "SyntaxError: nonlocal declaration not allowed at module level",0
 e_nonlocal_none: .byte "SyntaxError: no binding for nonlocal '",1,"' found",0
+e_nonlocal_param: .byte "SyntaxError: name '",1,"' is parameter and nonlocal",0
 e_nonlocal_global: .byte "SyntaxError: name '",1,"' is nonlocal and global",0
 e_nonlocal_before: .byte "SyntaxError: name '",1,"' is assigned to before nonlocal declaration",0
 e_star2: .byte "SyntaxError: multiple starred expressions in assignment",0

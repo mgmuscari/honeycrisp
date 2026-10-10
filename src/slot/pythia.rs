@@ -1517,6 +1517,40 @@ mod tests {
     }
 
     #[test]
+    fn a_cancelled_session_ends_with_its_own_error_code() {
+        let mut s = System::new(vec![0xEE; 0x2_0000], 2);
+        s.reset();
+        let echo = Echo::scripted([Event::Error(backend::CANCELLED.to_vec()), Event::Error(b"oops".to_vec())]);
+        s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(echo))));
+        s.write(0x00_C02D, 0x10);
+        s.write(0x00_C0C4, 0xFF);
+        s.slots[4].as_mut().unwrap().tick(0);
+        let f = page1(&mut s);
+        assert_eq!((f[2], f[4], f[HEADER]), (op::ERROR, 1, error::CANCELLED));
+        s.write(0x00_C0C4, cause::ERROR);
+        s.slots[4].as_mut().unwrap().tick(0);
+        let f = page1(&mut s);
+        assert_eq!((f[2], f[HEADER], f[HEADER + 1]), (op::ERROR, error::BACKEND, b'o'), "any other error as before");
+    }
+
+    #[test]
+    fn code_is_never_posted_once_killed() {
+        // Mailbox #35: refused because the card is KILLED, whatever the caps.
+        let mut s = System::new(vec![0xEE; 0x2_0000], 2);
+        s.reset();
+        let echo = Echo::scripted([Event::Propose(Action::Exec { source: b"1".to_vec() }),
+            Event::Propose(Action::Eval { source: b"1".to_vec() }), Event::Propose(Action::State)]);
+        let card = Pythia::with_backend(4, Box::new(echo));
+        let audit = card.audit();
+        s.insert_card(4, Box::new(card));
+        s.write(0x00_C02D, 0x10);
+        s.write(0x00_C0C9, KILL_KEY);
+        s.slots[4].as_mut().unwrap().tick(0);
+        assert_eq!(s.read(0x00_C0C0) & (status::PROPOSAL | status::PENDING), 0, "nothing posted");
+        assert_eq!(audit.entries(), vec![AuditEntry::Killed], "and nothing proposed or run");
+    }
+
+    #[test]
     fn action_vocabulary_encodes_mouse_to_and_has_no_screen_capture() {
         // docs/inquiry/ai-card.md §4: perception is the video output, so the
         // closed set has MOUSE_TO (display pixels) and no SCREEN_CAPTURE.
