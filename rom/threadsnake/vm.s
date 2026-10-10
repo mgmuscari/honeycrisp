@@ -710,6 +710,14 @@ vm_done:
         jsr vm_push_r0
         jmp vm_next
 
+; The program's frames are being discarded (an error message, the
+; prompt, run()): whatever native state lives on beyond them is put
+; right. The one place for it, so no path can forget (mailbox #42):
+; today, the sorts in progress put their lists back.
+; Entry A16 I16; exit A16 I16. A, X, Y, t0, t1, p2 clobbered.
+vm_discard:
+        jmp ds_restore
+
 ; A builtin's tail call (mailbox #23): the function tc_fn, called with the
 ; one argument r0, in the builtin's place. Its frame replaces the call:
 ; the callee's slot holds the function, the first argument's r0, the

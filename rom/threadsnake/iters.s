@@ -1550,8 +1550,9 @@ ks_back:
 
 ; <detach>(lst): list.sort(key=)'s first step, as listobject.c's: lst's
 ; items move to a new hidden list (returned), lst is left empty (no
-; storage), and the pair goes on the stack of sorts in progress
-; (ds_list, a root), so that an error puts them back (ds_restore).
+; storage), and the pair (lst, hidden) goes on the stack of sorts in
+; progress (ds_list, a root) first, as one 2-tuple in one append, so an
+; error anywhere leaves the stack whole (ds_restore puts the items back).
 bi_detach:
         lda f:ds_list+2         ; the stack, made once
         bne @have
@@ -1564,27 +1565,38 @@ bi_detach:
 @have:  lda #0                  ; the hidden list, held
         jsr ls_new
         jsr gc_hold
-        lda f:ds_list           ; push lst, then it
-        sta p1
-        lda f:ds_list+2
-        sta p1+2
+        lda #2                  ; the pair, held
+        jsr tp_new
         lda #0
         jsr mt_arg
+        ldy #8
         lda t0
-        sta t1
+        sta [p0],y
+        iny
+        iny
         lda t0+2
-        sta t1+2
-        jsr ls_append
-        lda f:ds_list
+        sta [p0],y
+        iny
+        iny
+        lda #0                  ; (the hidden list: the newest hold)
+        jsr hd_t0
+        lda t0
+        sta [p0],y
+        iny
+        iny
+        lda t0+2
+        sta [p0],y
+        jsr gc_hold
+        lda f:ds_list           ; pushed, whole
         sta p1
         lda f:ds_list+2
         sta p1+2
-        jsr st_newest
-        lda r0
+        lda p0
         sta t1
-        lda r0+2
+        lda p0+2
         sta t1+2
         jsr ls_append
+        jsr gc_drop
         lda #0                  ; the items move: lst -> hidden
         jsr mt_arg
         jsr st_newest
@@ -1611,8 +1623,7 @@ ds_pop: lda f:ds_list
         sta p2+2
         ldy #4
         lda [p2],y
-        sec
-        sbc #2
+        dec a
         sta [p2],y
         rts
 
@@ -1631,61 +1642,61 @@ ds_put_back:
         bne @mv
         rts
 
-; An error abandons the program: every sort in progress puts its items
-; back, innermost first, and the stack empties (mailbox #39, #40). Only
-; on the way to an error message (ts_err_begin), never in ts_abandon:
-; that also serves ts_frame_needed, which in T4 restarts work inside a
-; key call, and restoring there would put the outer list back mid-sort.
-; Allocates nothing.
+; The program is being left (an error, the prompt, run(); vm_discard):
+; every sort in progress puts its items back, innermost first, and the
+; stack empties (mailbox #39, #40, #42). Never in ts_abandon: that also
+; serves ts_frame_needed, which in T4 restarts work inside a key call,
+; and restoring there would put the outer list back mid-sort. Allocates
+; nothing.
 ; Entry A16 I16; exit A16 I16. A, X, Y, t0, t1, p2 clobbered.
 ds_restore:
         lda f:ds_list+2
         beq @x
-        sta p2+2
+        sta t0+2
         lda f:ds_list
-        sta p2
-        ldy #4                  ; X: the pairs' cells, from the last
-        lda [p2],y
+        sta t0
+        ldy #4                  ; X: the pairs, from the last
+        lda [t0],y
         beq @x
-        asl a
-        asl a
         tax
         lda #$0000
-        sta [p2],y
+        sta [t0],y
 @l:     txa
         beq @x
+        dex
+        phx
         lda f:ds_list           ; p2 = its first cell
         sta t0
         lda f:ds_list+2
         sta t0+2
-        phx
         jsr ts_type
         jsr sq_cells
-        plx
-        txy                     ; t1 = the hidden list (the pair's second)
-        dey
-        dey
-        lda [p2],y
-        sta t1+2
-        dey
-        dey
+        lda 1,s                 ; the pair X
+        asl a
+        asl a
+        tay
         lda [p2],y
         sta t1
-        dey                     ; t0 = the list
-        dey
+        iny
+        iny
         lda [p2],y
-        sta t0+2
-        dey
-        dey
-        lda [p2],y
+        sta t1+2
+        ldy #8                  ; t0 = its list, t1 = its hidden list
+        lda [t1],y
         sta t0
-        phx
+        ldy #10
+        lda [t1],y
+        sta t0+2
+        ldy #14
+        lda [t1],y
+        pha
+        ldy #12
+        lda [t1],y
+        sta t1
+        pla
+        sta t1+2
         jsr ds_put_back
         plx
-        txa
-        sec
-        sbc #8
-        tax
         bra @l
 @x:     rts
 

@@ -230,3 +230,26 @@ fn aborted_key_sorts_put_their_lists_back() {
     let after = peek32(&mut r, free);
     assert!(after as f64 >= before as f64 * 0.95, "free heap before {before}, after {after}");
 }
+
+/// Leaving a program without an error (monitor(), then Y) inside a key
+/// puts the list back at the prompt, and a later error never writes the
+/// old items into it (mailbox #42).
+#[test]
+fn leaving_mid_sort_puts_the_list_back_once() {
+    let mut r = Repl::boot().unwrap();
+    r.load_program("lst = [3, 1, 2]\ndef k(x):\n    monitor()\n    return x\nlst.sort(key=k)\n").unwrap();
+    for c in b"run()\r" {
+        r.press(*c);
+    }
+    r.frames(60);
+    for c in b"Y\r" {
+        r.press(*c);
+    }
+    r.frames(60);
+    // (the prompt Y brought back is in this reply too)
+    assert_eq!(r.exec("print(lst)", 200).unwrap().text, ">>> [3, 1, 2]\n");
+    r.exec("lst.append(5)", 200).unwrap();
+    let out = r.exec("1 // 0", 200).unwrap();
+    assert!(out.text.contains("ZeroDivisionError"), "{}", out.text);
+    assert_eq!(r.exec("print(lst)", 200).unwrap().text, "[3, 1, 2, 5]\n");
+}

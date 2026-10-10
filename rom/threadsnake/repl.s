@@ -49,6 +49,7 @@ ts_repl:
         stz vm_fp
         stz vm_fp+2
         jsr gc_tmp_clear        ; what an error abandoned
+        jsr vm_discard          ; (the program's frames are gone)
         lda #$FFFF              ; (no builder runs: hash.s)
         sta f:ht_hbase
         lda ts_flags
@@ -308,7 +309,7 @@ ts_err_begin:
         sta ts_flags
         phx                     ; (sorts in progress: their items go
         phy                     ; back; X, Y kept for the callers)
-        jsr ds_restore
+        jsr vm_discard
         ply
         plx
         rts

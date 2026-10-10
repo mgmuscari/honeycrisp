@@ -345,7 +345,8 @@ bi_run:
         sta err_n
         ldx #e_runargs & $FFFF
         jmp ts_raise
-@go:    jsr nm_reset_globals
+@go:    jsr vm_discard          ; (the old program's frames are left)
+        jsr nm_reset_globals
         jsr gc_collect          ; the old program's objects go (gc_free)
         lda #ts_program & $FFFF
         sta p1
