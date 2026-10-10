@@ -13,6 +13,10 @@
 //! CPython does (so nothing runs), but its message may differ
 //! (docs/threadsnake-deviations.md). Every other line is compared exactly.
 //!
+//! CPython runs each program (but a deviation) twice; outputs that differ
+//! (a set of strs printed as it iterates, its order set by the hash seed)
+//! are an error.
+//!
 //! `# frames: N` raises a program's frame budget (default 3000).
 //! `# torture: skip` keeps a program out of the collect-every-allocation run.
 //! Skips, saying why, when `python3` is missing.
@@ -84,6 +88,12 @@ fn check(path: &Path, deviations: &str, torture: bool) -> Result<String, String>
         .map(|t| t.strip_prefix(' ').unwrap_or(t))
         .collect();
     let python = cpython(path).ok_or("python3 did not run")?;
+    // Each run gets a fresh string-hash seed: a set of strs printed as it
+    // iterates can differ between two runs, and match the IIgs by chance.
+    // (A deviation is compared with its `# iigs:` lines instead.)
+    if deviation.is_empty() && cpython(path).ok_or("python3 did not run")? != python {
+        return Err(format!("{name}: nondeterministic in CPython: print it sorted"));
+    }
     let expected = if deviation.is_empty() {
         python
     } else {
