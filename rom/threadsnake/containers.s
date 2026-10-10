@@ -180,13 +180,15 @@ ts_iter_m:
         lda f:it_msg
         tax
         jmp ts_raise
-@ht:    txa                     ; a = the dict or set, b = 0, c = its size
-        jsr it_new
+@ht:    txa                     ; a = the dict or set, b = 0, c and d =
+        jsr it_new              ; its size
         ldy #4
         lda [t0],y
         sec
         rol a
         ldy #16
+        sta [p0],y
+        ldy #20
         sta [p0],y
         bra @seq1
 @seq:   txa                     ; a = the sequence, b = 0
@@ -231,7 +233,7 @@ ts_iter_m:
 ; p0 = a new iterator of kind A, its cells cleared.
 ; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
 it_new: pha
-        lda #20
+        lda #24
         ldx #TY_ITER
         jsr ts_alloc
         pla
@@ -242,7 +244,7 @@ it_new: pha
 @c:     sta [p0],y
         iny
         iny
-        cpy #20
+        cpy #24
         bne @c
         rts
 

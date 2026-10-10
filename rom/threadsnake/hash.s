@@ -613,6 +613,10 @@ ht_resize:
         ldy #10
         lda [t3],y
         beq @go                 ; no table yet
+        lda [t3]                ; (a dict always rebuilds)
+        and #$00FF
+        cmp #TY_DICT
+        beq @go
         lda m1
         cmp #8
         bne @go
@@ -636,7 +640,30 @@ ht_resize:
         lda m1
         jsr ht_new_table        ; p0, held
         jsr gc_hold
-        ldy #8                  ; its entries, held
+        lda [t3]                ; a dict: CPython's dict sizes instead,
+        and #$00FF              ; entries for 2/3 of the slots, and no
+        cmp #TY_DICT            ; resize but when they are used up
+        bne @ent
+        ldy #4
+        lda [p0],y
+        inc a
+        asl a
+        sta m0
+        stz m0+2
+        lda #3
+        sta m1
+        stz m1+2
+        jsr udiv32
+        lda m0
+        cmp #HT_MAX+1
+        bcc @dcap
+        lda #HT_MAX
+@dcap:  ldy #8
+        sta [p0],y
+        lda #$FFFF
+        ldy #6
+        sta [p0],y
+@ent:   ldy #8                  ; its entries, held
         lda [p0],y
         jsr ent_off
         ldx #TY_CELLS
@@ -832,7 +859,7 @@ ht_add_h:
         ldy #10
         lda [t3],y
         bne @have
-        lda #0                  ; the first: a table of 8
+        lda #7                  ; the first: a table of 8
         jsr ht_resize
 @have:  jsr ht_find
         bcc @new
@@ -877,10 +904,24 @@ ht_add_h:
         cmp [p1],y
         bcc @room
         ldy #4                  ; no: rebuild (bigger, or without the
-        lda [t3],y              ; deleted ones)
+        lda [t3],y              ; deleted ones): a set to used * 4, a
+        sta m0                  ; dict as CPython's, to used * 3 or more
+        lda [t3]
+        and #$00FF
+        cmp #TY_DICT
+        beq @dgrow
+        lda m0
         asl a
         asl a
-        jsr ht_resize
+        bra @grow
+@dgrow: lda m0                  ; (the smallest power of 2 >= used * 3,
+        asl a                   ; at least 8)
+        adc m0
+        cmp #8
+        bcs @g3
+        lda #8
+@g3:    dec a
+@grow:  jsr ht_resize
         jsr ht_ptrs
         ldy #6
         lda [t3],y
@@ -1032,17 +1073,20 @@ ht_new: tax
 
 ; ---- iterating ------------------------------------------------------------------
 
-; nx_dict: the dict iterator t0 (p2): a = the dict, b = the next entry's
-; index, c = its size when the iteration started.
+; nx_dict: the dict iterator t0 (p2): a = the dict (0 once finished), b
+; = the next entry's index, c = its size when the iteration started, d
+; = the items still to come (CPython's di_len: one more found when it is
+; 0 means keys were swapped in, "dictionary keys changed").
 nx_dict:
         jsr ht_itcheck
+        bcs @done
 @l:     jsr it_index
         sta t1
         ldy #6
         lda [t3],y
         cmp t1
-        beq @done
-        bcc @done
+        beq @fin
+        bcc @fin
         jsr it_bump
         ldy #10
         lda [t3],y
@@ -1061,6 +1105,26 @@ nx_dict:
         sta r0+2
         ora r0
         beq @next               ; deleted
+        ldy #20                 ; d: one fewer to come
+        lda [t0],y
+        cmp #$0001
+        bne @more
+        iny
+        iny
+        lda [t0],y
+        bne @more
+        ldx #e_dictkeys & $FFFF
+        jmp ts_raise
+@more:  ldy #20
+        lda [t0],y
+        sec
+        sbc #2
+        sta [t0],y
+        iny
+        iny
+        lda [t0],y
+        sbc #0
+        sta [t0],y
         jsr ht_itdone
         sec
         rts
@@ -1069,21 +1133,34 @@ nx_dict:
         lda t0+2
         sta p2+2
         bra @l
+@fin:   jsr it_finish
 @done:  jsr ht_itdone
         jmp nx_done
 
+; The iterator t0 is finished: it lets go of its container (a = 0), so
+; it stays finished whatever happens to that later, as CPython's.
+; Entry A16 I16; exit A16 I16. A, Y clobbered.
+it_finish:
+        lda #$0000
+        ldy #8
+        sta [t0],y
+        ldy #10
+        sta [t0],y
+        rts
+
 ; nx_set: the set iterator t0 (p2): b = the next slot.
 nx_set: jsr ht_itcheck
+        bcs @done
         ldy #10
         lda [t3],y
-        beq @done
+        beq @fin
 @l:     jsr it_index
         sta ht_slot
         jsr ht_ptrs
         ldy #4
         lda [p1],y
         cmp ht_slot
-        bcc @done
+        bcc @fin
         jsr it_bump
         jsr ht_ptrs
         jsr ht_slotval
@@ -1107,12 +1184,14 @@ nx_set: jsr ht_itcheck
         jsr ht_itdone
         sec
         rts
+@fin:   jsr it_finish
 @done:  jsr ht_itdone
         jmp nx_done
 
 ; For the iterator t0 (p2) over a dict or set: keep t3 on the stack and
-; make it the container; RuntimeError when its size changed since the
-; iteration began (CPython's words for each).
+; make it the container; carry set when the iterator has finished;
+; RuntimeError when the size changed since the iteration began
+; (CPython's words for each).
 ; Entry A16 I16; exit A16 I16 with t3's old value under the return
 ; address (ht_itdone takes it back). A, Y clobbered.
 ht_itcheck:
@@ -1128,7 +1207,10 @@ ht_itcheck:
         sta t3
         lda p2+2
         sta t3+2
-        lda t0
+        bne @live
+        sec                     ; finished
+        rts
+@live:  lda t0
         sta p2
         lda t0+2
         sta p2+2
@@ -1145,7 +1227,8 @@ ht_itcheck:
         beq @err
         ldx #e_setsize & $FFFF
 @err:   jmp ts_raise
-@x:     rts
+@x:     clc
+        rts
 ; Entry A16 I16; exit A16 I16. A, X clobbered.
 ht_itdone:
         plx                     ; the return address
@@ -1541,12 +1624,13 @@ bi_dict:
         lda bi_argc
         bne @arg
         rts
-@arg:   jsr p0_hold             ; the new dict, held
+@arg:   jsr hb_begin            ; the new dict, held
         jsr bi_arg0
         jsr ts_type
         cmp #TY_DICT
         bne @pairs
-        stz mp+6                ; a dict: its entries, in order
+        jsr hs_dsized           ; a dict: sized as CPython's dict_merge,
+        stz mp+6                ; then its entries, in order
 @de:    jsr bi_arg0
         lda t0
         sta t3
@@ -1643,9 +1727,10 @@ bi_dict:
         lda 1,s
         inc a
         sta 1,s
-        lda f:gc_tmp+8          ; (the element)
+        jsr hb_x                ; (the element)
+        lda f:gc_tmp+8,x
         sta t1
-        lda f:gc_tmp+10
+        lda f:gc_tmp+10,x
         sta t1+2
         jsr ls_extend
         lda p1
@@ -1687,6 +1772,16 @@ bi_dict:
         sta 1,s
         brl @pl
 
+; The builders here (dict(), set(), frozenset(), BUILD_MAP/BUILD_SET)
+; hold what they make from ht_hbase on: the gc_tmp slot that was next
+; when they began (hb_begin), so a caller's own holds below are never
+; theirs. One builder does not call another.
+
+; p0 = r0, held; ht_hbase = the slot it takes (a builder begins).
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+hb_begin:
+        lda f:gc_tmpn
+        sta f:ht_hbase
 ; p0 = r0, held.
 ; Entry A16 I16; exit A16 I16. A, X clobbered.
 p0_hold:
@@ -1696,26 +1791,34 @@ p0_hold:
         sta p0+2
         jmp gc_hold
 
-; t3 = the oldest of a builtin's holds (the container it is building) /
-; r0 = it / t0 = the second (the iterator it steps).
+; t3 = the builder's first hold (the container it is building) / r0 =
+; it / t0 = its second (the iterator it steps).
 ; Entry A16 I16; exit A16 I16. A, X clobbered.
 held_t3:
-        lda f:gc_tmp
+        jsr hb_x
+        lda f:gc_tmp,x
         sta t3
-        lda f:gc_tmp+2
+        lda f:gc_tmp+2,x
         sta t3+2
         rts
 held_r0:
-        lda f:gc_tmp
+        jsr hb_x
+        lda f:gc_tmp,x
         sta r0
-        lda f:gc_tmp+2
+        lda f:gc_tmp+2,x
         sta r0+2
         rts
 held_it:
-        lda f:gc_tmp+4
+        jsr hb_x
+        lda f:gc_tmp+4,x
         sta t0
-        lda f:gc_tmp+6
+        lda f:gc_tmp+6,x
         sta t0+2
+        rts
+; X = ht_hbase.
+; Entry A16 I16; exit A16 I16. A clobbered.
+hb_x:   lda f:ht_hbase
+        tax
         rts
 
 ; set(), set(iterable) / frozenset(), frozenset(iterable); frozenset of a
@@ -1752,7 +1855,7 @@ hs_build:
         jmp ht_new
 @new:   pla
         jsr ht_new
-        jsr p0_hold
+        jsr hb_begin
         jsr bi_arg0
         jsr held_t3
         jsr hs_update
@@ -2102,14 +2205,27 @@ op_build_set:
 @fold:  lda #TY_FROZENSET
 hs_op:  pha
         jsr ht_new
-        jsr p0_hold
+        jsr hb_begin
         jsr vm_items            ; t2: the items' cells, from the first
         and #$7FFF
         sta mp+4
         pla
         cmp #TY_DICT
         bne @n
-        asl mp+4
+        lda mp+4                ; more than 5 pairs: sized for them first,
+        cmp #6                  ; as _PyDict_FromItems does
+        bcc @dn
+        asl a                   ; (n * 3 + 1) / 2
+        adc mp+4
+        inc a
+        lsr a
+        jsr hs_dsize
+        jsr held_t3
+        jsr ht_resize
+@dn:    jsr vm_items
+        and #$7FFF
+        asl a
+        sta mp+4
 @n:     lda mp+4
         asl a
         asl a
@@ -2172,25 +2288,88 @@ hs_op:  pha
         jsr gc_drop
         jmp vm_push_r0_3
 
+; Size the new, empty dict (the builder's) for the dict t0's items, as
+; CPython's dict_merge does: a clean dict (no deleted entries) of 8
+; slots, or whose items fill more than a third of them, is cloned (the
+; same size); otherwise room for them (estimate_log2_keysize).
+; Entry A16 I16; exit A16 I16. A, X, Y, p0, p1, p2, m0, m1, mp clobbered.
+hs_dsized:
+        ldy #4
+        lda [t0],y
+        bne @some
+        rts                     ; nothing in it
+@some:  sta mp+4                ; used
+        ldy #6
+        cmp [t0],y
+        bne @est                ; deleted entries: not clean
+        jsr hs_t0ptrs
+        ldy #4
+        lda [p1],y
+        inc a                   ; its size
+        cmp #8
+        beq @clone
+        sta m0                  ; size / 3 < used?
+        stz m0+2
+        lda #3
+        sta m1
+        stz m1+2
+        jsr udiv32
+        lda m0
+        cmp mp+4
+        bcs @est
+        jsr hs_t0ptrs
+        ldy #4
+        lda [p1],y
+        bra @rs                 ; (mask: the size less one)
+@clone: dec a
+        bra @rs
+@est:   lda mp+4                ; (used * 3 + 1) / 2
+        asl a
+        adc mp+4
+        inc a
+        lsr a
+        jsr hs_dsize
+@rs:    pha
+        jsr held_t3
+        pla
+        jmp ht_resize
+
+; A = what ht_resize wants for a dict table of at least A slots (8 at
+; least): A - 1 (CPython's calculate_log2_keysize).
+; Entry A16 I16; exit A16 I16.
+hs_dsize:
+        cmp #8
+        bcs @x
+        lda #8
+@x:     dec a
+        rts
+
 ; A new, empty dict or set of type A takes the oldest hold's place (t3),
 ; the one that was there the next (t0).
 ; Entry A16 I16; exit A16 I16. A, X, Y, p0 clobbered.
 hs_again:
         jsr ht_new
         jsr p0_hold
-        ldx #$0002
+        jsr hb_x
+        lda #2
+        pha                     ; (two words)
 @sw:    lda f:gc_tmp,x
         pha
         lda f:gc_tmp+4,x
         sta f:gc_tmp,x
         pla
         sta f:gc_tmp+4,x
-        dex
-        dex
-        bpl @sw
-        lda f:gc_tmp+4
+        inx
+        inx
+        lda 1,s
+        dec a
+        sta 1,s
+        bne @sw
+        pla
+        jsr hb_x
+        lda f:gc_tmp+4,x
         sta t0
-        lda f:gc_tmp+6
+        lda f:gc_tmp+6,x
         sta t0+2
         jmp held_t3
 
@@ -2204,6 +2383,7 @@ e_hashdepth: .byte "RecursionError: maximum recursion depth exceeded",0
 e_keyerror: .byte "KeyError: ",7,0
 e_dictsize: .byte "RuntimeError: dictionary changed size during iteration",0
 e_setsize: .byte "RuntimeError: Set changed size during iteration",0
+e_dictkeys: .byte "RuntimeError: dictionary keys changed during iteration",0
 e_dictseq: .byte "TypeError: cannot convert dictionary update sequence element #",5," to a sequence",0
 e_dictlen: .byte "ValueError: dictionary update sequence element #",5," has length ",6,"; 2 is required",0
 e_dictargs: .byte "TypeError: dict expected at most 1 argument, got ",5,0

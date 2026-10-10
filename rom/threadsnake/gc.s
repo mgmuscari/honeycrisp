@@ -501,8 +501,8 @@ gc_contents:
         bra gc_cells
 @iter:  cmp #TY_ITER
         bne @list
-        ldy #8                  ; an iterator: a, b, c
-        lda #20
+        ldy #8                  ; an iterator: a, b, c, d
+        lda #24
         bra gc_cells
 @list:  cmp #TY_LIST
         bne @tuple
