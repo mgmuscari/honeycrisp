@@ -45,6 +45,9 @@ pub mod http;
 pub mod machine;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod profile;
+/// The Palimpsest target: Threadsnake through EXEC, EVAL and STATE (P4).
+#[cfg(not(target_arch = "wasm32"))]
+pub mod palimpsest;
 use backend::{Backend, Echo, Event, Request};
 
 pub const VERSION: u8 = 1;
