@@ -190,6 +190,8 @@ ts_native:
         tcd
         phk
         plb                     ; DBR = $FE
+        lda #$0000              ; (not folding: seam.s ts_fold_l)
+        sta f:fo_s
         rts
 
 s_prompt: .byte ">>> ",0
@@ -206,7 +208,15 @@ s_more: .byte "... ",0
 ; Entry A16 I16 (I16 needed: X is the message). Never returns.
 ts_raise:
         MX16
-        phk                     ; DBR = $FE: the message is read here, from
+        lda f:fo_s              ; folding a constant: not an error yet, but
+        beq @raise              ; run time's (seam.s ts_fold_l)
+        tcs
+        lda #$0000
+        sta f:fo_s
+        plb
+        sec
+        rtl
+@raise: phk                     ; DBR = $FE: the message is read here, from
         plb                     ; whichever bank raised (seam.s)
         lda f:bin_inpl          ; (the message may name "+=": keep that)
         beq @plain
@@ -376,6 +386,7 @@ op_gt:  .byte ">",0
 op_ge:  .byte ">=",0
 
 e_memory: .byte "MemoryError",0
+e_stackcells: .byte "SyntaxError: an expression needs more than 252 stack cells (Threadsnake's limit)",0
 e_manyargs: .byte "SyntaxError: a call has more than 252 arguments (Threadsnake's limit until Tier 2)",0
 e_closure: .byte "SyntaxError: closures are not supported yet ('",1,"' is a local of an enclosing function)",0
 e_star2: .byte "SyntaxError: multiple starred expressions in assignment",0

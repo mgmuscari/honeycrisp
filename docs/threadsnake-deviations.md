@@ -177,8 +177,17 @@ as CPython's does (its order then is CPython's). A call takes at most 252
 arguments (`SyntaxError: a call has more than 252 arguments`) until
 Tier 2's `*args`.
 
-Pinned by `tests/threadsnake/toobig.py`, `tests/threadsnake/consts_4097.py`
-and `tests/threadsnake/args_253.py`.
+An expression may hold at most 252 values on a frame's stack at once
+(its depth is one byte): each pending argument of a call takes one, and
+so does each callee. So a call inside another call stops sooner (at 250
+arguments in `max(0, max(0, 1, ..., 249))`), and so does a chain of 300
+`**`, which groups right to left: `SyntaxError: an expression needs more
+than 252 stack cells (Threadsnake's limit)`, before any of the program
+runs.
+
+Pinned by `tests/threadsnake/toobig.py`, `tests/threadsnake/consts_4097.py`,
+`tests/threadsnake/args_253.py`, `tests/threadsnake/stack_cells.py` and
+`tests/threadsnake/stack_cells_pow.py`.
 
 ## 384 KB or more
 

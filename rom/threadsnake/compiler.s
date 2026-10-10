@@ -47,6 +47,7 @@ cp_compile:
         sta f:cp_cbase
         sta f:cp_cbind
         sta f:cp_kwtop
+        jsr cp_kr_clear
         lda ts_flags
         ora #TSF_COMPILING
         sta ts_flags
@@ -1230,7 +1231,7 @@ cp_expr:
         lda 3,s
         jsr cp_expr
         pla
-        jsr cp_emit_binary
+        jsr cp_fold_binary
         pla
         brl @loop
 @logic: lda #OP_JUMP_IF_FALSE_OR_POP
@@ -1815,22 +1816,25 @@ cp_prefix:
         bra cp_postfix
 @neg:   lda #BP_UNARY
         jsr cp_expr
-        lda #OP_NEG
-        jmp cp_emit
+        lda #FO_NEG
+        ldx #OP_NEG
+        jmp cp_fold_unary
 @k5:     cmp #T_PLUS
         bne @k6
         jsr lx_next
         lda #BP_UNARY
         jsr cp_expr
-        lda #OP_POS
-        jmp cp_emit
+        lda #FO_POS
+        ldx #OP_POS
+        jmp cp_fold_unary
 @k6:     cmp #T_TILDE
         bne @k7
         jsr lx_next
         lda #BP_UNARY
         jsr cp_expr
-        lda #OP_INVERT
-        jmp cp_emit
+        lda #FO_INV
+        ldx #OP_INVERT
+        jmp cp_fold_unary
 @k7:     cmp #T_KW+KW_NOT
         beq @not
         jmp cp_syntax
@@ -2207,7 +2211,9 @@ cp_brace:
         bne @ndisp              ; CPython folds them)
         cmp #CP_CHUNK+1
         bcc @ndisp
-        jmp cp_set_fold
+        jsr cp_set_fold
+        bcs @ndisp              ; (not all constants after all)
+        rts
 @ndisp: lda cu_code
         pha
         lda #0
@@ -2350,9 +2356,9 @@ cp_brace:
         jmp cp_stack
 
 ; Look ahead over a display's items from tk (just after '{'): A = how
-; many, X = 1 when each is one simple constant (a number, -number, str,
-; None, True, False), 2 when the first is followed by ':' (a dict), else
-; 0. The lexer goes back.
+; many, X = 1 when each is one simple constant (a str, None, True, False,
+; or ints and int operators, which cp_fold may make one), 2 when the
+; first is followed by ':' (a dict), else 0. The lexer goes back.
 ; Entry A16 I16; exit A16 I16. p1, p2 clobbered.
 cp_brace_scan:
         lda f:lx_tokp
@@ -2369,23 +2375,26 @@ cp_brace_scan:
         cmp #T_RBRACE
         bne @it0
         brl @end
-@it0:
-        cmp #T_MINUS
-        bne @lit
-        jsr lx_next
-        lda tk
-        cmp #T_INT
-        bne @other
-@lit:   cmp #T_INT
-        beq @one
-        cmp #T_STR
+@it0:   cmp #T_STR
         beq @one
         cmp #T_KW+KW_NONE
         beq @one
         cmp #T_KW+KW_TRUE
         beq @one
         cmp #T_KW+KW_FALSE
-        bne @other
+        beq @one
+@arith: lda f:lx_tokp           ; ints and int operators, to the item's end
+        cmp 11,s
+        bne @ain
+        lda tk
+        cmp #T_COMMA
+        beq @next
+        cmp #T_RBRACE
+        beq @next
+@ain:   jsr cp_is_arith
+        bcc @other
+        jsr lx_next
+        bra @arith
 @one:   jsr lx_next
         lda tk
         cmp #T_COMMA
@@ -2441,13 +2450,48 @@ cp_brace_scan:
         tya
         rts
 
+; Carry set when tk is an int, an int operator or a bracket (an item
+; cp_brace_scan counts as constant, if it folds).
+; Entry A16 I16; exit A16 I16. A clobbered.
+cp_is_arith:
+        lda tk
+        cmp #T_INT
+        beq @yes
+        cmp #T_LPAR
+        beq @yes
+        cmp #T_RPAR
+        beq @yes
+        cmp #T_TILDE
+        beq @yes
+        cmp #T_PLUS
+        bcc @no
+        cmp #T_PERCENT+1
+        bcc @yes
+        cmp #T_DSTAR
+        bcc @no
+        cmp #T_PIPE+1
+        bcc @yes
+        clc
+        rts
+@yes:   sec
+        rts
+@no:    clc
+        rts
+
 ; A set display of A > CP_CHUNK simple constants (cp_brace_scan) at tk:
 ; CPython folds it into one constant, from which BUILD_SET's way lays it
 ; out. Here: the items compile to LOAD_CONSTs, which are read back into
 ; a tuple constant and taken away again; SET_CONSTS makes the set from
-; the tuple as op_build_set does from constants on the stack.
+; the tuple as op_build_set does from constants on the stack. Carry set,
+; with nothing emitted and tk back at the first item, when an item did
+; not fold into one constant (1 // 0, 1 << 40, ()): then it is an
+; ordinary display.
 ; Entry A16 I16; exit A16 I16.
 cp_set_fold:
+        jsr lx_mark             ; 13,s 11,s 9,s: the first item
+        phy
+        phx
+        pha
         lda cu_max              ; (the stack never holds them all)
         pha
         lda cu_depth
@@ -2465,7 +2509,32 @@ cp_set_fold:
         bne @l
 @close: lda #T_RBRACE
         jsr cp_expect
-        lda cu_code             ; the items: 3 bytes each
+        lda 1,s                 ; each one LOAD_CONST?
+@v:     cmp cu_code
+        bcs @all
+        tax
+        lda f:cp_code,x
+        and #$00FF
+        cmp #OP_LOAD_CONST
+        bne @undo
+        txa
+        clc
+        adc #3
+        bra @v
+@undo:  jsr cp_kr_clear         ; no: as if never compiled
+        pla
+        sta cu_code
+        pla
+        sta cu_depth
+        pla
+        sta cu_max
+        pla
+        plx
+        ply
+        jsr lx_seek
+        sec
+        rts
+@all:   lda cu_code             ; the items: 3 bytes each
         sec
         sbc 1,s
         ldx #0
@@ -2505,19 +2574,25 @@ cp_set_fold:
         inx
         inx
         bra @c
-@made:  pla                     ; the items' code goes
+@made:  jsr cp_kr_clear
+        pla                     ; the items' code goes
         sta cu_code
         pla
         sta cu_depth
         pla
         sta cu_max
+        pla
+        pla
+        pla
         lda p0
         sta t0
         lda p0+2
         sta t0+2
         jsr cp_load_const
         lda #OP_SET_CONSTS
-        jmp cp_emit
+        jsr cp_emit
+        clc
+        rts
 
 ; Carry set when the code from A to here is one LOAD_CONST.
 ; Entry A16 I16; exit A16 I16. A, X clobbered.
@@ -2701,7 +2776,130 @@ cp_int_const:
         lda tk_val+2
         rol a
         sta t0+2
-        jmp cp_load_const
+; Load the int constant t0, as a member of a run of them (cp_fold).
+; Entry A16 I16; exit A16 I16.
+cp_load_kint:
+        lda cu_code             ; right after the run: one more in it
+        cmp f:cp_kr1
+        beq @in
+        sta f:cp_kr0
+@in:    jsr cp_load_const
+        lda cu_code
+        sta f:cp_kr1
+        rts
+
+; ---- constant folding --------------------------------------------------
+; Int operators on int literals fold at compile time, as CPython's AST
+; optimizer folds them (then {8 + 0, 1 << 6} is a constant set, in
+; CPython's order). With no tree, the operands are found in the code:
+; cp_kr0..cp_kr1 is a run of LOAD_CONSTs of ints, each loaded as a whole
+; operand (cp_load_kint). When the run ends where the code does, the
+; operand just compiled is its last constant: every construct whose code
+; ends with a subexpression's (and, or, if-else, chained comparisons)
+; patches a jump there, which ends the run (cp_patch), and every other
+; one emits its own opcode after it. An operation that would raise is
+; left for run time (seam.s ts_fold_l), as CPython leaves it.
+
+; Emit BINARY A, or fold it when both operands are in the run.
+; Entry A16 I16; exit A16 I16.
+cp_fold_binary:
+        pha
+        lda cu_code
+        cmp f:cp_kr1
+        bne @emit
+        sec
+        sbc #6
+        bcc @emit
+        cmp f:cp_kr0
+        bcc @emit
+        pha                     ; 1,s: the left operand's code
+        clc
+        adc #3
+        tax
+        jsr cp_kcell
+        lda t0
+        sta t1
+        lda t0+2
+        sta t1+2
+        lda 1,s
+        tax
+        jsr cp_kcell
+        lda 3,s
+        jsl ts_fold_l
+        plx
+        bcs @emit
+        stx cu_code             ; the result replaces both
+        txa
+        sta f:cp_kr1
+        lda #-2
+        jsr cp_stack
+        pla
+        jmp cp_load_r0
+@emit:  pla
+        jmp cp_emit_binary
+
+; Emit opcode X (NEG, POS, INVERT), or fold its operation A (FO_*) when
+; its operand is in the run.
+; Entry A16 I16; exit A16 I16.
+cp_fold_unary:
+        phx
+        pha
+        lda cu_code
+        cmp f:cp_kr1
+        bne @emit
+        sec
+        sbc #3
+        cmp f:cp_kr0
+        bcc @emit
+        pha                     ; 1,s: the operand's code
+        tax
+        jsr cp_kcell
+        lda 3,s
+        jsl ts_fold_l
+        plx
+        bcs @emit
+        stx cu_code             ; the result replaces it
+        txa
+        sta f:cp_kr1
+        lda #-1
+        jsr cp_stack
+        pla
+        pla
+        bra cp_load_r0
+@emit:  pla
+        pla
+        jmp cp_emit
+
+; Load r0, the folded constant.
+; Entry A16 I16; exit A16 I16.
+cp_load_r0:
+        lda r0
+        sta t0
+        lda r0+2
+        sta t0+2
+        jmp cp_load_kint
+
+; t0 = the constant the LOAD_CONST at code offset X loads.
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+cp_kcell:
+        lda f:cp_code+1,x
+        asl a
+        asl a
+        clc
+        adc cu_k0
+        tax
+        lda f:cp_consts & $FF0000,x
+        sta t0
+        lda f:(cp_consts & $FF0000)+2,x
+        sta t0+2
+        rts
+
+; No run of constants (the code before here is not a lone operand).
+; Entry A16 I16; exit A16 I16. A clobbered.
+cp_kr_clear:
+        lda #$FFFF
+        sta f:cp_kr1
+        rts
 
 ; ---- names ---------------------------------------------------------------
 
@@ -2886,8 +3084,11 @@ cp_emit_binary:
 ; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
 cp_patch_here:
         ldy cu_code
-; ...or at Y.
+; ...or at Y. (Code ending in a jump target is no lone constant: cp_fold.)
 cp_patch:
+        pha
+        jsr cp_kr_clear
+        pla
 @l:     cmp #$FFFF
         beq @x
         tax
@@ -3060,6 +3261,7 @@ cp_unit_push:
 ; Back to the saved unit.
 ; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
 cp_unit_pop:
+        jsr cp_kr_clear         ; (the nested unit's code is gone)
         lda cp_us
         sec
         sbc #cu_size
@@ -3160,8 +3362,10 @@ cp_finish:
         cmp #HEAP_BANK_END+1
         bcs @big2
         ldx cu_max              ; stack: the deepest, plus cells to spare
-        cpx #253
+        cpx #253                ; (in a byte: CO_STACK)
         bcc @nb
+        ldx #e_stackcells & $FFFF
+        jml ts_raise_l
 @big2:  jmp cp_toolong
 @nb:
         ldx #TY_CODE

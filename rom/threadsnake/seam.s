@@ -62,6 +62,34 @@ ts_copy_l:
         jsr ts_copy
         plb
         rtl
+; Fold an int operation for the compiler (compiler.s cp_fold): A = B_*
+; (t0 op t1) or FO_NEG/FO_POS/FO_INV (op t0). r0 = the result, carry
+; clear; or carry set when it would raise (a zero divisor, a negative
+; shift or exponent, past 31 bits): ts_raise comes back here instead
+; (fo_s), and the operation is left for run time, which raises as
+; CPython does.
+; Entry A16 I16; exit A16 I16. A, X, Y, t0-t3, m0-m_sign, err_a clobbered.
+ts_fold_l:
+        phb
+        phk
+        plb
+        asl a
+        tax
+        tsc                     ; (ts_raise: S, then plb, rtl)
+        sta f:fo_s
+        jsr (fold_ops,x)
+        lda #$0000
+        sta f:fo_s
+        plb
+        clc
+        rtl
+fold_ops: .word int_add & $FFFF, int_sub & $FFFF, int_mul & $FFFF
+        .word int_floordiv & $FFFF, int_mod & $FFFF
+        .word 0, 0, 0, 0, 0, 0, 0, 0, 0, 0     ; (comparisons: never folded)
+        .word int_pow & $FFFF, int_lshift & $FFFF, int_rshift & $FFFF
+        .word int_and & $FFFF, int_xor & $FFFF, int_or & $FFFF
+        .word ts_neg & $FFFF, ts_pos & $FFFF, ts_invert & $FFFF
+        .assert * - fold_ops = (FO_INV+1) * 2, "a folded operation without a routine"
 ; Never return (ts_raise resets the stack, the long return with it; it
 ; and ts_repl set DBR themselves).
 ts_raise_l:

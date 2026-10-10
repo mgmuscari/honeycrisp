@@ -146,7 +146,10 @@ ds_list    = bi_keyf + 2            ; iters.s: the sorts in progress (a hidden
 srt_fast   = ds_list + 4            ; methods.s ms_lt: 1 all ints, 2 all strs
 srt_pv     = srt_fast + 2           ; ms_small: binary insertion's pivot (4)
 bo_args    = srt_pv + 4             ; dicts.s dict_or: the operands as arguments (8)
-TS_STATE_END = bo_args + 8
+cp_kr0     = bo_args + 8            ; compiler.s cp_fold: a run of int LOAD_CONSTs
+cp_kr1     = cp_kr0 + 2             ; from cp_kr0 to cp_kr1 ($FFFF: none)
+fo_s       = cp_kr1 + 2             ; seam.s ts_fold_l: S while folding (0: not)
+TS_STATE_END = fo_s + 2
         .assert mt_grid + MR_ROWS*MT_NAMES <= cp_kwtop, "the method grid runs into cp_kwn"
         .assert TS_STATE_END <= nm_text, "Tier 1's state runs into the name text"
         .assert nm_next + NM_MAX*2 <= lx_tok0, "the name chains run into Tier 1's state"
@@ -448,6 +451,9 @@ B_AND      = 18
 B_XOR      = 19
 B_OR       = 20
 B_INPLACE  = 32             ; + B_ADD..B_MOD, B_POW..B_OR: augmented (+= ...)
+FO_NEG     = B_OR + 1       ; seam.s ts_fold_l's unary operations: - + ~
+FO_POS     = B_OR + 2
+FO_INV     = B_OR + 3
 
 ; ---- bytecode ----
 OP_LOAD_CONST = 0           ; u16 constant index
