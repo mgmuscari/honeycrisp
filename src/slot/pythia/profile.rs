@@ -7,8 +7,8 @@ use std::time::Duration;
 use crate::agent_panel::Kind;
 use crate::slot::vmode;
 
-use super::http::{action_schema_with, parse_with, system_prompt_for, text_block, text_rows, Step as Parsed};
-use super::machine::{Config, Env, Observation, Outcome, Profile, Step};
+use super::http::{action_schema_with, display_name, parse_with, screen_change, system_prompt_for, text_block, text_rows, Frame, Step as Parsed};
+use super::machine::{Blocking, Config, Env, Observation, Outcome, Profile, Step};
 use super::Action;
 
 /// What only a keyboard target does: everything else is the machine's.
@@ -60,7 +60,7 @@ impl Hands {
                     Ok(d) => format!("peek ${addr:06X} {len}: {}", hex(&d)),
                     Err(e) => format!("peek ${addr:06X} {len}: {e}"),
                 };
-                env.log(Kind::Info, line.clone());
+                env.panel(Kind::Info, line.clone());
                 Ok(Outcome::Record(line))
             }
             KeyAct::Poke(addr, data) => {
@@ -76,7 +76,7 @@ impl Hands {
                         format!("poke ${addr:06X} {}: did NOT take; memory holds {} (the card refuses DMA into $C000-$CFFF)", hex(&data), hex(&now))
                     }
                 };
-                env.log(Kind::Info, line.clone());
+                env.panel(Kind::Info, line.clone());
                 Ok(Outcome::Record(line))
             }
             KeyAct::Keys(keys) => {
@@ -86,7 +86,7 @@ impl Hands {
                     let (verdict, why, _) = env.propose(Action::KeyInject(k))?;
                     if verdict == 0 { continue; }
                     let v = match verdict { 1 => "denied", 2 => "declined by the user", _ => "failed" };
-                    env.log(Kind::Problem, format!("{v}: key {} (reason {why})", key_name(k)));
+                    env.panel(Kind::Problem, format!("{v}: key {} (reason {why})", key_name(k)));
                     stuck = verdict == 3 && why == 4;
                     outcome = format!("{v} at key {}{}", key_name(k), if stuck {
                         " (input not being read: a program is probably running; press CTRL-C to stop it)"
@@ -99,7 +99,7 @@ impl Hands {
                 // a running program).
                 if stuck && self.rewinds < REWINDS {
                     self.rewinds += 1;
-                    env.log(Kind::Problem, format!("rewind {}/{REWINDS}: a key wasn't read; asking again", self.rewinds));
+                    env.panel(Kind::Problem, format!("rewind {}/{REWINDS}: a key wasn't read; asking again", self.rewinds));
                     return Ok(Outcome::Rewind(format!("rewind {}/{REWINDS}", self.rewinds)));
                 }
                 self.rewinds = 0;
@@ -109,9 +109,35 @@ impl Hands {
     }
 }
 
+/// The screen as both keyboard profiles see it: a fresh look each step,
+/// compared with the last.
+#[derive(Default)]
+struct Sight {
+    last_frame: Option<Frame>,
+}
+
+impl Sight {
+    /// Settle (the last action plays out), one fresh look: the frame, its
+    /// display mode, and the SCREEN section.
+    fn look(&mut self, env: &mut dyn Env, settle: bool) -> (Option<Frame>, u8, String) {
+        if settle { env.settle(); }
+        let (frame, mode) = env.look();
+        let change = frame.as_ref().and_then(|f| screen_change(self.last_frame.as_ref(), f));
+        self.last_frame = frame.clone();
+        let mut text = String::new();
+        if frame.is_some() {
+            text.push_str(&format!("SCREEN (the attached image, as it is now):\nDisplay: {}\n", display_name(mode)));
+            if let Some(c) = &change { text.push_str(&format!("{c}\n")); }
+            text.push('\n');
+        }
+        (frame, mode, text)
+    }
+}
+
 /// Any program, through the keyboard.
 #[derive(Default)]
 pub struct Keyboard {
+    sight: Sight,
     hands: Hands,
 }
 
@@ -126,10 +152,12 @@ impl Profile for Keyboard {
         action_schema_with(cfg.dma, cfg.line_mode, cfg.revise)
     }
 
-    fn observe(&mut self, env: &mut dyn Env, _cfg: &Config, mode: u8) -> Result<Observation, String> {
+    fn observe(&mut self, env: &mut dyn Env, _cfg: &Config, settle: bool) -> Result<Observation, String> {
+        let (frame, mode, mut text) = self.sight.look(env, settle);
         // Unreadable (a driver that refuses READ_MEM): left out, not fatal.
         let rows = if shown(mode) { read_text_page(env, mode).ok() } else { None };
-        Ok(Observation { text: rows.map(|r| text_page_section(&r, mode)).unwrap_or_default(), blocking_error: None })
+        text.push_str(&rows.map(|r| text_page_section(&r, mode)).unwrap_or_default());
+        Ok(Observation { frame, text, blocking: None })
     }
 
     fn parse(&self, reply: &str, cfg: &Config) -> Result<Step<KeyAct>, String> {
@@ -147,6 +175,7 @@ impl Profile for Keyboard {
 /// error on the text page blocks `done`.
 #[derive(Default)]
 pub struct Applesoft {
+    sight: Sight,
     hands: Hands,
 }
 
@@ -161,11 +190,12 @@ impl Profile for Applesoft {
         action_schema_with(cfg.dma, cfg.line_mode, cfg.revise)
     }
 
-    fn observe(&mut self, env: &mut dyn Env, _cfg: &Config, mode: u8) -> Result<Observation, String> {
+    fn observe(&mut self, env: &mut dyn Env, _cfg: &Config, settle: bool) -> Result<Observation, String> {
+        let (frame, mode, mut text) = self.sight.look(env, settle);
         // Messages print to the text page behind graphics, so it is read
         // unless super hi-res has left it stale.
         let rows = if mode & vmode::SHR == 0 { read_text_page(env, mode).ok() } else { None };
-        let mut text = rows.as_ref().map(|r| text_page_section(r, mode)).unwrap_or_default();
+        text.push_str(&rows.as_ref().map(|r| text_page_section(r, mode)).unwrap_or_default());
         let p = applesoft_program(env)?;
         // Let what was just typed take effect: a program that stops
         // within ~2 s (an error, say) is reported stopped, not running.
@@ -178,13 +208,16 @@ impl Profile for Applesoft {
         }
         // An error counts only once the program has stopped: one left on
         // screen under a running program is stale.
-        let blocking_error = if state.starts_with("running") { None } else {
+        let blocking = if state.starts_with("running") { None } else {
             let rows = read_text_page(env, mode)?;
-            rows.iter().rev().find(|l| l.contains("ERROR")).map(|l| l.trim().to_string())
+            rows.iter().rev().find(|l| l.contains("ERROR")).map(|l| l.trim()).map(|err| Blocking {
+                problem: format!("not done: the text screen shows {err}"),
+                note: format!("reported done, but not done: the text screen shows \"{err}\". Fix the program, RUN it, and check again."),
+            })
         };
         text.push_str(&format!("MACHINE STATE:\nApplesoft: {state}\nProgram in memory (LIST):\n{}\n\n",
             if p.trim().is_empty() { "(none)" } else { p.trim_end() }));
-        Ok(Observation { text, blocking_error })
+        Ok(Observation { frame, text, blocking })
     }
 
     fn parse(&self, reply: &str, cfg: &Config) -> Result<Step<KeyAct>, String> {

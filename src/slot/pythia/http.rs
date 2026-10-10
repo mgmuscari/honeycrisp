@@ -788,7 +788,7 @@ struct HttpEnv<'a> {
 impl Env for HttpEnv<'_> {
     fn cancelled(&self) -> bool { self.job.cancel.load(Ordering::Relaxed) }
 
-    fn log(&mut self, kind: crate::agent_panel::Kind, text: String) { note(self.sh, kind, text) }
+    fn panel(&mut self, kind: crate::agent_panel::Kind, text: String) { note(self.sh, kind, text) }
 
     fn emit(&mut self, ev: Event) { let _ = self.tx.send(ev); }
 

@@ -61,12 +61,13 @@ Idle -> Observe -> Think -> Act -> Await -> Observe -> ... -> Done | Failed | In
   call.
 
 The **profile** (a trait) holds what differs between targets: the system
-prompt and the action schema, how to observe, and how the target's own steps
+prompt and the action schema, how to observe (settling, the screenshot if
+any, and everything shown of the target), and how the target's own steps
 parse and execute (keys, peek and poke today; exec, eval, state and look in
 P4), each returning an outcome: record a history line, rewind, or retry with
 a note. The machine keeps the steps every target shares (done, note, patch,
 revise, wait) and the turned-back-done rule, which reads only the
-observation's blocking error. A new profile needs no change to the machine.
+observation's blocking error, worded by the profile. A new profile needs no change to the machine.
 Two profiles exist today, `Applesoft` and `Keyboard` (src/slot/pythia/profile.rs);
 `Palimpsest` comes in P4.
 

@@ -19,7 +19,7 @@ use crate::agent_panel::Kind;
 
 use super::backend::Event;
 use super::history::{History, Notebook};
-use super::http::{answer_text, display_name, screen_change, thought_of, to_ascii, Frame};
+use super::http::{answer_text, thought_of, to_ascii, Frame};
 use super::Action;
 
 /// The driver's answer to a proposal: verdict, reason/value, data read.
@@ -50,7 +50,7 @@ pub trait Env {
     /// Cancel or KILL: stop at the next transition, propose nothing more.
     fn cancelled(&self) -> bool;
     /// A line for the agent panel.
-    fn log(&mut self, kind: Kind, text: String);
+    fn panel(&mut self, kind: Kind, text: String);
     /// An event for the card (tokens, reasoning, DMA).
     fn emit(&mut self, ev: Event);
     /// Propose an action to the card and wait for the driver's verdict.
@@ -85,13 +85,24 @@ pub struct Config {
     pub notes: String,
 }
 
-/// The profile's part of a look.
+/// What the model is shown of the target this step.
 #[derive(Debug, Default)]
 pub struct Observation {
-    /// Prompt sections between SCREEN and HISTORY.
+    /// A screenshot to attach to the request.
+    pub frame: Option<Frame>,
+    /// Prompt sections between NOTEBOOK and HISTORY.
     pub text: String,
     /// An error the target shows; `done` is turned back over it.
-    pub blocking_error: Option<String>,
+    pub blocking: Option<Blocking>,
+}
+
+/// Why `done` can't stand yet, in the target's own words.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Blocking {
+    /// For the panel, and the transition's why.
+    pub problem: String,
+    /// For the history: what the model should do about it.
+    pub note: String,
 }
 
 /// One model decision: a step the machine runs, or the target's own.
@@ -127,8 +138,8 @@ pub trait Profile {
     type Act;
     fn system_prompt(&self, cfg: &Config) -> String;
     fn schema(&self, cfg: &Config) -> serde_json::Value;
-    /// Read what the model should see beyond the screenshot.
-    fn observe(&mut self, env: &mut dyn Env, cfg: &Config, mode: u8) -> Result<Observation, String>;
+    /// Look at the target. `settle`: an action may still be playing out.
+    fn observe(&mut self, env: &mut dyn Env, cfg: &Config, settle: bool) -> Result<Observation, String>;
     /// The model's reply as one step.
     fn parse(&self, reply: &str, cfg: &Config) -> Result<Step<Self::Act>, String>;
     /// The step as the panel shows it.
@@ -165,10 +176,9 @@ pub struct Machine {
     notebook: Notebook,
     /// The goal as the model may have revised it.
     goal: String,
-    last_frame: Option<Frame>,
-    /// The error the target shows this step, and how many `done`s in a row
-    /// were turned back over one.
-    blocking_error: Option<String>,
+    /// What the target shows this step that turns `done` back, and how many
+    /// `done`s in a row were turned back over one.
+    blocking: Option<Blocking>,
     turned_back: u32,
 }
 
@@ -177,7 +187,7 @@ impl Machine {
         let goal = cfg.goal.clone();
         Machine {
             cfg, state: State::Idle, transitions: Vec::new(), steps: 0, retries: 0, history: History::default(),
-            notebook: Notebook::default(), goal, last_frame: None, blocking_error: None, turned_back: 0,
+            notebook: Notebook::default(), goal, blocking: None, turned_back: 0,
         }
     }
 
@@ -204,7 +214,7 @@ impl Machine {
 
     fn go(&mut self, env: &mut dyn Env, to: State, why: &str) {
         let t = Transition { from: self.state, to, why: why.to_string() };
-        env.log(Kind::State, t.to_string());
+        env.panel(Kind::State, t.to_string());
         self.transitions.push(t);
         self.state = to;
     }
@@ -212,42 +222,32 @@ impl Machine {
     /// One step from Observe: look, think, act, await; or a retry.
     fn step<P: Profile>(&mut self, env: &mut dyn Env, profile: &mut P) -> Result<Flow, String> {
         if self.history.needs_compaction() {
-            env.log(Kind::Info, "compacting history into a summary".into());
+            env.panel(Kind::Info, "compacting history into a summary".into());
             let goal = self.goal.clone();
             self.history.compact(|old| env.summarize(&goal, old));
         }
-        // Settle, then one fresh look; everything below describes that moment.
-        if !self.history.is_empty() { env.settle(); } // the last action has played out
-        let (frame, mode) = env.look();
-        let change = frame.as_ref().and_then(|f| screen_change(self.last_frame.as_ref(), f));
-        self.last_frame = frame.clone();
-
+        // One look; everything below describes that moment.
         let cfg = &self.cfg;
+        let obs = profile.observe(env, cfg, !self.history.is_empty())?;
+        self.blocking = obs.blocking;
         let mut user = String::new();
         if !cfg.context.is_empty() { user.push_str(&format!("EARLIER SESSIONS:\n{}\n\n", cfg.context)); }
         user.push_str(&goal_section(&cfg.goal, &self.goal));
         let notes = self.notebook.render();
         user.push_str(&format!("NOTEBOOK (your own notes, kept across turns):\n{}\n\n", if notes.is_empty() { "(empty)" } else { &notes }));
-        if frame.is_some() {
-            user.push_str(&format!("SCREEN (the attached image, as it is now):\nDisplay: {}\n", display_name(mode)));
-            if let Some(c) = &change { user.push_str(&format!("{c}\n")); }
-            user.push('\n');
-        }
-        let obs = profile.observe(env, cfg, mode)?;
-        self.blocking_error = obs.blocking_error;
         user.push_str(&obs.text);
         user.push_str(&format!("HISTORY (your earlier actions and their results; the screen may have changed since):\n{}",
             if self.history.is_empty() { "(none)".into() } else { self.history.render() }));
 
         self.go(env, State::Think, "");
         let cfg = &self.cfg;
-        let (content, reasoning) = env.complete(&profile.system_prompt(cfg), &user, frame.as_ref(), &profile.schema(cfg))?;
+        let (content, reasoning) = env.complete(&profile.system_prompt(cfg), &user, obs.frame.as_ref(), &profile.schema(cfg))?;
         if env.cancelled() { return Err("cancelled".into()); }
         let reply = answer_text(&content, &reasoning).to_string();
         eprintln!("[pythia] raw: {}", reply.chars().take(600).collect::<String>().replace('\n', " "));
         if reply.trim().is_empty() {
             // The whole budget went to thinking. Ask again, not give up.
-            env.log(Kind::Problem, format!("no answer within max_tokens {}; asking again", cfg.max_tokens));
+            env.panel(Kind::Problem, format!("no answer within max_tokens {}; asking again", cfg.max_tokens));
             self.history.note("(your last turn ran out of tokens while thinking without answering; decide sooner: think briefly, then give one action)");
             self.retries += 1;
             return Ok(Flow::Again(format!("retry {}: no answer", self.retries)));
@@ -261,15 +261,15 @@ impl Machine {
         };
         let thought = thought_of(&reply).unwrap_or_default();
         if let Some(seen) = serde_json::from_str::<serde_json::Value>(reply.trim()).ok().and_then(|v| v["screen"].as_str().map(str::to_string)) {
-            env.log(Kind::Info, format!("sees: {seen}"));
+            env.panel(Kind::Info, format!("sees: {seen}"));
         }
-        env.log(Kind::Thought, if thought.trim().is_empty() { reason.trim().to_string() } else { thought.trim().to_string() });
+        env.panel(Kind::Thought, if thought.trim().is_empty() { reason.trim().to_string() } else { thought.trim().to_string() });
         env.emit(Event::Reasoning(to_ascii(reason.trim())));
         let step = match profile.parse(&reply, cfg) {
             Ok(step) => step,
             Err(e) => {
                 // One bad reply shouldn't end the run: tell the model and go on.
-                env.log(Kind::Problem, format!("invalid reply: {e}"));
+                env.panel(Kind::Problem, format!("invalid reply: {e}"));
                 self.history.note(retry_note(&e));
                 self.retries += 1;
                 return Ok(Flow::Again(format!("retry {}: invalid reply", self.retries)));
@@ -284,7 +284,7 @@ impl Machine {
             Step::Revise(g) => format!("revise goal: {g}"),
         };
         self.go(env, State::Act, action.lines().next().unwrap_or(""));
-        env.log(Kind::Action, action);
+        env.panel(Kind::Action, action);
         self.act(env, profile, step, &thought)
     }
 
@@ -295,11 +295,11 @@ impl Machine {
             Step::Done(answer) => {
                 // Not done while the target shows an error, unless the model
                 // insists (twice in a row).
-                if let Some(err) = self.blocking_error.as_ref().filter(|_| self.turned_back < 2) {
+                if let Some(b) = self.blocking.as_ref().filter(|_| self.turned_back < 2) {
                     self.turned_back += 1;
-                    env.log(Kind::Problem, format!("not done: the text screen shows {err}"));
-                    self.history.note(format!("reported done, but not done: the text screen shows \"{err}\". Fix the program, RUN it, and check again."));
-                    return again(&format!("done turned back: {err}"));
+                    env.panel(Kind::Problem, b.problem.clone());
+                    self.history.note(b.note.clone());
+                    return again(&format!("done turned back: {}", b.problem));
                 }
                 self.go(env, State::Done, &answer);
                 env.emit(Event::Tokens { text: to_ascii(&answer), last: true });
@@ -308,7 +308,7 @@ impl Machine {
             Step::Patch(d) => match self.notebook.patch(&d) {
                 Ok(()) => { self.history.push(thought, "patched the notebook"); again("patched") }
                 Err(e) => {
-                    env.log(Kind::Problem, format!("patch failed: {e}"));
+                    env.panel(Kind::Problem, format!("patch failed: {e}"));
                     self.history.push(thought, format!("notebook patch failed: {e}"));
                     again("patch failed")
                 }
@@ -316,7 +316,7 @@ impl Machine {
             // Without the option the schema has no "revise"; a model that
             // sends one anyway (no constrained decoding) is told so.
             Step::Revise(_) if !self.cfg.revise => {
-                env.log(Kind::Problem, "revise refused: this run keeps the user's goal".into());
+                env.panel(Kind::Problem, "revise refused: this run keeps the user's goal".into());
                 self.history.note(retry_note("revise is not offered in this run: the goal stays as given"));
                 again("revise refused")
             }
@@ -360,8 +360,9 @@ mod tests {
     #[derive(Default)]
     struct Script {
         replies: VecDeque<String>,
-        /// The user prompt of each model call.
+        /// The user prompt of each model call, and whether a frame went with it.
         asked: Vec<String>,
+        framed: Vec<bool>,
         /// Verdicts for KEY_INJECT, in order; (0, 0) once they run out.
         keys: VecDeque<(u8, u8)>,
         proposals: Vec<Action>,
@@ -373,6 +374,9 @@ mod tests {
         /// KILL while the n'th proposal awaits its verdict.
         kill_at_proposal: Option<usize>,
         mode: u8,
+        /// Frames the looks see, one per look; the last one stays.
+        frames: VecDeque<Frame>,
+        looks: usize,
     }
 
     impl Script {
@@ -383,7 +387,7 @@ mod tests {
 
     impl Env for Script {
         fn cancelled(&self) -> bool { self.cancelled }
-        fn log(&mut self, kind: Kind, text: String) { self.log.push((kind, text)); }
+        fn panel(&mut self, kind: Kind, text: String) { self.log.push((kind, text)); }
         fn emit(&mut self, ev: Event) { self.events.push(ev); }
         fn propose(&mut self, a: Action) -> Result<Verdict, String> {
             assert!(!self.cancelled, "proposed {a:?} after cancel");
@@ -397,15 +401,20 @@ mod tests {
                 _ => { let (v, why) = self.keys.pop_front().unwrap_or((0, 0)); (v, why, vec![]) }
             })
         }
-        fn complete(&mut self, _s: &str, user: &str, _f: Option<&Frame>, _sc: &serde_json::Value) -> Result<(String, String), String> {
+        fn complete(&mut self, _s: &str, user: &str, f: Option<&Frame>, _sc: &serde_json::Value) -> Result<(String, String), String> {
             let r = self.replies.pop_front().ok_or("the script ran out")?;
             self.asked.push(user.to_string());
+            self.framed.push(f.is_some());
             if self.cancel_after_replies == Some(self.asked.len()) { self.cancelled = true; }
             Ok((r, String::new()))
         }
         fn summarize(&mut self, _g: &str, _o: &str) -> Result<String, String> { Ok("summary".into()) }
         fn settle(&mut self) {}
-        fn look(&mut self) -> (Option<Frame>, u8) { (None, self.mode) }
+        fn look(&mut self) -> (Option<Frame>, u8) {
+            self.looks += 1;
+            let f = if self.frames.len() > 1 { self.frames.pop_front() } else { self.frames.front().cloned() };
+            (f, self.mode)
+        }
         fn sleep(&mut self, _d: Duration) {}
     }
 
@@ -419,6 +428,26 @@ mod tests {
 
     const KEY_I: &str = r#"{"screen":"s","thought":"open it","do":"key","input":["I"]}"#;
     const DONE: &str = r#"{"screen":"s","thought":"t","do":"done","input":["Shown on screen."]}"#;
+
+    /// The Keyboard prompts of a two-step session with vision, on a text screen.
+    fn keyboard_prompts() -> (Vec<String>, Vec<bool>) {
+        let mut env = Script::new(&[KEY_I, DONE]);
+        env.mode = vmode::TEXT;
+        env.frames = [(vec![0u32; 1000], 1000, 1), (vec![1u32; 1000], 1000, 1)].into();
+        let mut m = Machine::new(Config { context: "an earlier session".into(), ..cfg() });
+        m.run(&mut env, &mut Keyboard::default()).unwrap();
+        (env.asked, env.framed)
+    }
+
+    fn golden(json: &str) -> Vec<String> { serde_json::from_str(json).unwrap() }
+
+    #[test]
+    fn keyboard_prompts_are_as_before_profiles_took_over_the_look() {
+        // Captured from the loop as it was (e03aa00): byte for byte.
+        let (asked, framed) = keyboard_prompts();
+        assert_eq!(asked, golden(include_str!("testdata/keyboard_prompts.json")));
+        assert_eq!(framed, [true, true], "the frame goes with each request");
+    }
 
     #[test]
     fn a_two_step_session_observes_thinks_acts_awaits_then_ends_done() {
@@ -520,12 +549,36 @@ mod tests {
     }
 
     #[test]
+    fn the_profile_words_a_turned_back_done() {
+        // A target with its own blocker: the machine adds no wording of its own.
+        struct Blocked(Keyboard);
+        impl Profile for Blocked {
+            type Act = <Keyboard as Profile>::Act;
+            fn system_prompt(&self, c: &Config) -> String { self.0.system_prompt(c) }
+            fn schema(&self, c: &Config) -> serde_json::Value { self.0.schema(c) }
+            fn observe(&mut self, _e: &mut dyn Env, _c: &Config, _settle: bool) -> Result<Observation, String> {
+                Ok(Observation { frame: None, text: String::new(), blocking: Some(Blocking { problem: "not done: fib raised".into(), note: "fix fib first".into() }) })
+            }
+            fn parse(&self, r: &str, c: &Config) -> Result<Step<Self::Act>, String> { self.0.parse(r, c) }
+            fn describe(&self, a: &Self::Act) -> String { self.0.describe(a) }
+            fn execute(&mut self, e: &mut dyn Env, a: Self::Act) -> Result<Outcome, String> { self.0.execute(e, a) }
+        }
+        let mut env = Script::new(&[DONE, DONE, DONE]); // turned back twice, then taken
+        let mut m = Machine::new(cfg());
+        assert_eq!(m.run(&mut env, &mut Blocked(Keyboard::default())), Ok(()));
+        assert!(env.log.contains(&(Kind::Problem, "not done: fib raised".into())), "{:?}", env.log);
+        assert!(env.asked[1].contains("- fix fib first") && !env.asked[1].contains("text screen"), "{}", env.asked[1]);
+        assert_eq!(env.looks, 0, "the machine never looks: the profile does");
+        assert_eq!(env.framed, [false, false, false]);
+    }
+
+    #[test]
     fn done_over_an_error_on_screen_is_turned_back_twice_then_taken() {
         // Applesoft with ?SYNTAX ERROR on the text page, at the ] prompt.
         struct Basic(Script);
         impl Env for Basic {
             fn cancelled(&self) -> bool { false }
-            fn log(&mut self, k: Kind, t: String) { self.0.log(k, t) }
+            fn panel(&mut self, k: Kind, t: String) { self.0.panel(k, t) }
             fn emit(&mut self, e: Event) { self.0.emit(e) }
             fn propose(&mut self, a: Action) -> Result<Verdict, String> {
                 let Action::ReadMem { addr, len } = a else { return self.0.propose(a) };
@@ -549,6 +602,7 @@ mod tests {
         let mut env = Basic(Script::new(&[DONE, DONE, DONE]));
         let mut m = Machine::new(cfg());
         assert_eq!(m.run(&mut env, &mut Applesoft::default()), Ok(()));
+        assert_eq!(env.0.asked, golden(include_str!("testdata/applesoft_prompts.json")), "as before profiles took over the look");
         let backs: Vec<&Transition> = m.transitions.iter().filter(|t| (t.from, t.to) == (Act, Observe)).collect();
         assert_eq!(backs.len(), 2, "{:?}", m.transitions);
         assert!(backs[0].why.contains("?SYNTAX ERROR"), "{}", backs[0]);
