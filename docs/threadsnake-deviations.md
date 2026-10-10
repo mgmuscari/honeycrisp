@@ -33,12 +33,26 @@ so `len("é")` is 2. A repr shows such bytes as `\xNN`.
 
 Pinned by `tests/threadsnake/unicode.py`.
 
-## A function prints without its address
+## Objects print without their address
 
 `print(f)` and `str(f)` give `<function f>`; CPython adds
-` at 0x...`, an address that differs from run to run anyway.
+` at 0x...`, an address that differs from run to run anyway. The same
+holds for every object CPython prints with an address: iterators
+(`<list_iterator object>`), bound methods of the builtin types
+(`<built-in method append of list object>`), and the rest.
 
-Pinned by `tests/threadsnake/funcrepr.py`.
+Pinned by `tests/threadsnake/funcrepr.py` and
+`tests/threadsnake/methodrepr.py`.
+
+## Keyword arguments to Python functions come in Tier 2
+
+Builtins and methods take the keyword arguments they document in T1
+(`print(sep=, end=)`, `list.sort(reverse=)`, ...). A function written
+in Python takes none yet: `f(a=1)` stops with `TypeError: f() got
+keyword arguments, which Threadsnake does not support yet`, where
+CPython calls it. Tier 2 (T2) brings defaults and keyword arguments.
+
+Pinned by `tests/threadsnake/kwargs_function.py`.
 
 ## Error messages: the same line, minus CPython's extras
 

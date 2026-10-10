@@ -477,7 +477,7 @@ gc_drain:
 @x:     rts
 
 ; Per heap type: 1 when gc_contents has something to mark inside it.
-gc_scans: .byte 0, 0, 1, 1, 0, 0, 1, 1, 0, 1, 1, 1, 1, 1, 0
+gc_scans: .byte 0, 0, 1, 1, 0, 0, 1, 1, 0, 1, 1, 1, 1, 1, 0, 1
         .assert * - gc_scans = TY_N, "a heap type the collector does not know"
 
 ; Mark the contents of the object at p1 (a type gc_scans says has some).
@@ -489,7 +489,7 @@ gc_contents:
         bne @code
         ldy #4                  ; a function: its code object
         lda #8
-        bra gc_cells
+        jmp gc_cells
 @code:  cmp #TY_CODE
         bne @iter
         ldy #CO_NCONSTS         ; a code object: its constants
@@ -538,9 +538,14 @@ gc_contents:
         ldy #8
         bra gc_cells
 @slice: cmp #TY_SLICE
-        bne @ht
+        bne @bound
         ldy #4                  ; a slice: start, stop, step
         lda #16
+        bra gc_cells
+@bound: cmp #TY_BOUND
+        bne @ht
+        ldy #4                  ; a bound method: its method and self
+        lda #12
         bra gc_cells
 @ht:    jmp gc_ht
 @x:     rts

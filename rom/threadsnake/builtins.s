@@ -13,19 +13,56 @@ bi_table:
         .word bi_tuple & $FFFF, bi_slice & $FFFF, bi_dict & $FFFF
         .word bi_set & $FFFF, bi_frozenset & $FFFF, bi_hash & $FFFF
         .assert * - bi_table = BI_N * 2, "a builtin without a routine"
+; Per builtin: 1 when it takes keyword arguments (methods.s kw_get).
+bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+        .assert * - bi_kwok = BI_N, "a builtin without its keyword flag"
 
 
-; print(*args): str() of each, separated by spaces, then a newline.
+; print(*args, sep=' ', end='\n', flush=False): str() of each, sep
+; between them, then end. The keywords are checked first, so a bad one
+; prints nothing.
 bi_print:
-        ldx #$0000
-@arg:   cpx bi_argc
+        lda #C_NONE             ; the defaults
+        sta f:pr_sep
+        sta f:pr_end
+        lda #$0000
+        sta f:pr_sep+2
+        sta f:pr_end+2
+        lda f:bi_kwc
+        beq @go
+        lda #KW_N               ; (print's name, for the message)
+        sta err_name
+        ldx #kw_print & $FFFF
+        jsr kw_only
+        lda #MT_FIRST+J_SEP
+        ldx #e_prsep & $FFFF
+        jsr pr_kw
+        bcc @nosep
+        lda t0
+        sta f:pr_sep
+        lda t0+2
+        sta f:pr_sep+2
+@nosep: lda #MT_FIRST+J_END
+        ldx #e_prend & $FFFF
+        jsr pr_kw
+        bcc @go
+        lda t0
+        sta f:pr_end
+        lda t0+2
+        sta f:pr_end+2
+@go:    lda #$0000
+        pha                     ; 1,s: the next argument
+@arg:   lda 1,s
+        cmp bi_argc
         beq @nl
-        cpx #$0000
+        cmp #$0000
         beq @first
+        ldx #$0000              ; the separator
+        jsr pr_cell
+        bcs @first
         lda #' '
         jsr ts_putc
-@first: phx
-        txa
+@first: lda 1,s
         asl a
         asl a
         tay
@@ -36,10 +73,15 @@ bi_print:
         lda [bi_args],y
         sta t0+2
         jsr ts_print_whole
-        plx
-        inx
+        lda 1,s
+        inc a
+        sta 1,s
         bra @arg
-@nl:    lda #10
+@nl:    pla
+        ldx #$0004              ; the end
+        jsr pr_cell
+        bcs ret_none
+        lda #10
         jsr ts_putc
 ; r0 = None.
 ret_none:
@@ -85,6 +127,24 @@ pw_go:  phx
         plx
         jmp (pw_how,x)
 pw_how: .word ts_print_value & $FFFF, ts_print_repr & $FFFF
+
+; Print print's separator (X = 0) or end (X = 4), a str: carry set; carry
+; clear when it is the default (None), for the caller to print.
+; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
+pr_cell:
+        lda f:pr_sep,x
+        sta t0
+        lda f:pr_sep+2,x
+        sta t0+2
+        bne @str
+        lda t0
+        cmp #C_NONE
+        bne @str
+        clc
+        rts
+@str:   jsr ts_print_value
+        sec
+        rts
 
 ; len(x)
 bi_len: lda bi_argc

@@ -40,6 +40,7 @@ cp_compile:
         sta f:cp_cmapn          ; left some)
         sta f:cp_cbase
         sta f:cp_cbind
+        sta f:cp_kwtop
         lda ts_flags
         ora #TSF_COMPILING
         sta ts_flags
@@ -1375,39 +1376,210 @@ cp_postfix:
         jsr cp_stack
         bra cp_postfix
 @call:  cmp #T_LPAR
+        bne @dot
+        jsr lx_next             ; f(args): CALL, or CALL_KW
+        jsr cp_args
+        ldy #OP_CALL
+        jsr cp_call_op
+        brl cp_postfix
+@dot:   cmp #T_DOT
         bne @x
+        jsr lx_next             ; x.name
+        lda tk
+        cmp #T_NAME
+        beq @name
+        jmp cp_syntax
+@name:  lda tk_val
+        pha
         jsr lx_next
+        lda tk
+        cmp #T_LPAR
+        beq @meth
+        plx                     ; x.name: LOAD_ATTR
+        lda #OP_LOAD_ATTR
+        jsr cp_emit_op16
+        brl cp_postfix
+@meth:  plx                     ; x.name(args): LOAD_METHOD, CALL_METHOD
+        lda #OP_LOAD_METHOD
+        jsr cp_emit_op16
+        lda #1
+        jsr cp_stack
+        jsr lx_next
+        jsr cp_args
+        ldy #OP_CALL_METHOD
+        jsr cp_call_op
+        lda #-1                 ; (and the self below the arguments)
+        jsr cp_stack
+        brl cp_postfix
+@x:     rts
+
+; Emit the call: Y = OP_CALL or OP_CALL_METHOD, X = the values after the
+; callee, A = 1 when keyword names are loaded after them (then the _KW
+; form). The callee, the values and the names become the result.
+; Entry A16 I16; exit A16 I16.
+cp_call_op:
+        phx
+        pha                     ; 1,s: keywords?, 3,s: the values
+        cmp #$0000
+        beq @plain
+        cpy #OP_CALL
+        bne @mkw
+        lda #OP_CALL_KW
+        bra @op
+@mkw:   lda #OP_CALL_METHOD_KW
+        bra @op
+@plain: tya
+@op:    jsr cp_emit
+        lda 3,s
+        jsr cp_emit
+        pla
+        clc
+        adc 1,s
+        sta 1,s
+        pla
+        eor #$FFFF
+        inc a
+        jmp cp_stack
+
+; The arguments of a call, after its '(' up to and past its ')':
+; positional ones, then NAME=value ones. X = how many values, A = 0
+; without keywords, or 1 with them: then a tuple of their names is
+; loaded after the values (and counted in the stack, not in X). The
+; names wait in cp_kwn, from cp_kwtop on (a call inside a value puts
+; its own after them). One word of native stack, so that deep
+; expressions inside a call nest as deep as before.
+; Entry A16 I16; exit A16 I16.
+cp_args:
         lda #0
-        pha                     ; 1,s: the argument count
+        pha                     ; 1,s: the values | the names << 8
 @arg:   lda tk
         cmp #T_RPAR
-        beq @close
-        lda #0
-        jsr cp_expr
-        pla
-        inc a
+        bne @some
+        brl @close
+@some:  cmp #T_NAME             ; NAME = value?
+        bne @pos
+        jsr lx_mark
         pha
+        phx
+        phy
+        lda tk_val
+        pha
+        jsr lx_next
         lda tk
+        cmp #T_ASSIGN
+        beq @kw
+        pla
+        ply
+        plx
+        pla
+        jsr lx_seek
+@pos:   lda 1,s                 ; positional: none after a keyword
+        and #$FF00
+        beq @val
+        jmp cp_syntax
+@kw:    pla                     ; a keyword: its name, once
+        ply
+        ply
+        ply
+        pha                     ; (1,s the name, 3,s the count word)
+        lda 3,s
+        xba
+        and #$00FF
+        eor #$FFFF
+        sec
+        adc f:cp_kwtop
+        asl a
+        sta cp_t                ; this call's first name (bytes)
+        lda f:cp_kwtop
+        asl a
+        tax
+@dup:   cpx cp_t
+        beq @new
+        dex
+        dex
+        lda f:cp_kwn,x
+        cmp 1,s
+        bne @dup
+        jmp cp_syntax
+@new:   lda f:cp_kwtop
+        cmp #CP_KWN_MAX
+        bcc @room
+        jmp cp_syntax
+@room:  asl a
+        tax
+        pla
+        sta f:cp_kwn,x
+        lda f:cp_kwtop
+        inc a
+        sta f:cp_kwtop
+        lda 1,s
+        clc
+        adc #$0100
+        sta 1,s
+        jsr lx_next
+@val:   lda #0
+        jsr cp_expr
+        lda 1,s
+        inc a
+        sta 1,s
+        and #$00FF
+        cmp #$00FF
+        bcc @more
+        jmp cp_syntax
+@more:  lda tk
         cmp #T_COMMA
         bne @close
         jsr lx_next
-        bra @arg
+        brl @arg
 @close: lda #T_RPAR
         jsr cp_expect
         lda 1,s
-        cmp #256
-        bcc @argc
-        jmp cp_syntax
-@argc:  lda #OP_CALL
-        jsr cp_emit
+        and #$FF00
+        bne @kwt
+        pla
+        and #$00FF
+        tax
+        lda #0
+        rts
+@kwt:   xba                     ; the names: a tuple of name cells
+        and #$00FF
+        pha                     ; (1,s: how many)
+        jsr tp_new
+        lda f:cp_kwtop          ; (they go: the top comes back down)
+        sec
+        sbc 1,s
+        sta f:cp_kwtop
+        asl a
+        tax
+        ldy #8
+@first: lda f:cp_kwn,x
+        asl a
+        asl a
+        ora #$0002
+        sta [p0],y
+        iny
+        iny
+        lda #$0000
+        sta [p0],y
+        iny
+        iny
+        inx
+        inx
         lda 1,s
-        jsr cp_emit
-        pla                     ; the callee and arguments become the result
-        eor #$FFFF
-        inc a
-        jsr cp_stack
-        bra cp_postfix
-@x:     rts
+        dec a
+        sta 1,s
+        bne @first
+        pla
+        lda p0
+        sta t0
+        lda p0+2
+        sta t0+2
+        jsr cp_load_const
+        pla
+        and #$00FF
+        tax
+        lda #1
+        rts
 
 ; Items up to the closing token A, then BUILD_LIST / BUILD_TUPLE (X).
 ; For a tuple, one item without a comma is just that item, in brackets.

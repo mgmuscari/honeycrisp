@@ -30,6 +30,7 @@ rom_files!(
     "threadsnake/slices.s",
     "threadsnake/hash.s",
     "threadsnake/comprehensions.s",
+    "threadsnake/methods.s",
 );
 
 /// `SOURCE` line number (1-based) -> "file:line".

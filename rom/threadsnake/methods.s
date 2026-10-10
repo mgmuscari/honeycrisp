@@ -1,0 +1,1540 @@
+; =====================================================================
+; Attributes and methods of the builtin types, and keyword arguments.
+;
+; A method is called like a builtin: x.name(a) compiles to LOAD_METHOD
+; name, which leaves [method x] on the stack (a method cell, C_METHOD +
+; 4k for entry k of mt_tab, and the object), then CALL_METHOD 1, which
+; calls entry k's routine with bi_args = [x a] -- no object is made.
+; x.name alone (LOAD_ATTR) makes a bound method (TY_BOUND), which calls
+; the same way. The method names are interned first (objects.s
+; mt_names: name MT_FIRST + j), and mt_init lays out mt_grid: per type
+; row (MR_*) and name j, the entry + 1 (0: no such method).
+;
+; Keyword arguments: CALL_KW / CALL_METHOD_KW take a tuple of their
+; names off the top (bi_kwt, bi_kwc of them); the values follow the
+; positional ones. A builtin or method that takes none says so (bi_kwok,
+; mt_tab's MK_KW); the others look theirs up (kw_get) and refuse the
+; rest (kw_only). Python functions take none until Tier 2.
+; =====================================================================
+
+MT_FIRST   = KW_N + BI_N    ; the first method name
+; method names (MT_FIRST + J_*)
+J_APPEND   = 0
+J_EXTEND   = 1
+J_INSERT   = 2
+J_POP      = 3
+J_REMOVE   = 4
+J_INDEX    = 5
+J_COUNT    = 6
+J_REVERSE  = 7
+J_SORT     = 8
+J_COPY     = 9
+J_CLEAR    = 10
+J_START    = 54             ; attributes and keyword names
+J_STOP     = 55
+J_STEP     = 56
+J_SEP      = 57
+J_END      = 58
+J_KEY      = 59
+J_DEFAULT  = 60
+J_MAXSPLIT = 61
+J_FLUSH    = 62
+; type rows
+MR_LIST    = 0
+MR_TUPLE   = 1
+MR_STR     = 2
+MR_DICT    = 3
+MR_SET     = 4
+MR_FROZENSET = 5
+MR_RANGE   = 6
+MK_KW      = $80            ; (mt_tab: the method takes keyword arguments)
+
+; Per heap type: its row, or $FF.
+ty_mrow: .byte $FF, MR_STR, $FF, $FF, $FF, MR_RANGE, $FF, MR_LIST, $FF
+        .byte MR_TUPLE, $FF, MR_DICT, MR_SET, MR_FROZENSET, $FF, $FF
+        .assert * - ty_mrow = TY_N, "a heap type without a method row"
+
+; The methods: type row (| MK_KW), name j, routine.
+mt_tab: .byte MR_LIST, J_APPEND
+        .word lm_append & $FFFF
+        .byte MR_LIST, J_EXTEND
+        .word lm_extend & $FFFF
+        .byte MR_LIST, J_INSERT
+        .word lm_insert & $FFFF
+        .byte MR_LIST, J_POP
+        .word lm_pop & $FFFF
+        .byte MR_LIST, J_REMOVE
+        .word lm_remove & $FFFF
+        .byte MR_LIST, J_INDEX
+        .word sm_index & $FFFF
+        .byte MR_LIST, J_COUNT
+        .word sm_count & $FFFF
+        .byte MR_LIST, J_REVERSE
+        .word lm_reverse & $FFFF
+        .byte MR_LIST|MK_KW, J_SORT
+        .word lm_sort & $FFFF
+        .byte MR_LIST, J_COPY
+        .word lm_copy & $FFFF
+        .byte MR_LIST, J_CLEAR
+        .word lm_clear & $FFFF
+        .byte MR_TUPLE, J_INDEX
+        .word sm_index & $FFFF
+        .byte MR_TUPLE, J_COUNT
+        .word sm_count & $FFFF
+        .byte MR_RANGE, J_INDEX
+        .word rm_index & $FFFF
+        .byte MR_RANGE, J_COUNT
+        .word rm_count & $FFFF
+mt_tab_end:
+MT_K       = (mt_tab_end - mt_tab) / 4
+
+; Lay out mt_grid from mt_tab.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+mt_init:
+        ldx #MR_ROWS*MT_NAMES
+        lda #$0000
+@z:     dex
+        bmi @fill
+        M8
+        sta f:mt_grid,x
+        M16
+        bra @z
+@fill:  ldy #$0000              ; Y: entry k * 4
+@e:     cpy #MT_K*4
+        beq @x
+        lda mt_tab,y            ; row * MT_NAMES + j
+        and #$007F
+        sta m0
+        asl a                   ; (MT_NAMES = 63 = 64 - 1)
+        asl a
+        asl a
+        asl a
+        asl a
+        asl a
+        sec
+        sbc m0
+        sta m0
+        lda mt_tab+1,y
+        and #$00FF
+        clc
+        adc m0
+        tax
+        tya
+        lsr a
+        lsr a
+        inc a
+        M8
+        sta f:mt_grid,x
+        M16
+        iny
+        iny
+        iny
+        iny
+        bra @e
+@x:     rts
+        .assert MT_NAMES = 63, "mt_init multiplies by 63"
+
+; A = entry k's routine; X = its row byte (row | MK_KW). k in A.
+; Entry A16 I16; exit A16 I16. Y clobbered.
+mt_entry:
+        asl a
+        asl a
+        tay
+        lda mt_tab,y
+        and #$00FF
+        tax
+        lda mt_tab+2,y
+        rts
+
+; A = the method entry + 1 for name A on the object t0, or 0.
+; Entry A16 I16; exit A16 I16. X, Y, p2 clobbered.
+mt_find:
+        sec
+        sbc #MT_FIRST
+        bcc @no
+        cmp #MT_NAMES
+        bcs @no
+        pha
+        jsr ts_type
+        cmp #$FFFF
+        beq @no1
+        tax
+        lda ty_mrow,x
+        and #$00FF
+        cmp #$00FF
+        beq @no1
+        sta m0                  ; row * 63 + j
+        asl a
+        asl a
+        asl a
+        asl a
+        asl a
+        asl a
+        sec
+        sbc m0
+        clc
+        adc 1,s
+        tax
+        pla
+        lda f:mt_grid,x
+        and #$00FF
+        rts
+@no1:   pla
+@no:    lda #$0000
+        rts
+
+; [x] -> [x.name] (u16 name).
+op_load_attr:
+        jsr vm_peek_t0
+        ldy #1
+        lda [vm_ip],y
+        sta err_name
+        jsr mt_find
+        beq @data
+        dec a                   ; a method: bound to x
+        asl a
+        asl a
+        adc #C_METHOD
+        pha
+        lda #12
+        ldx #TY_BOUND
+        jsr ts_alloc            ; (x is still on the stack)
+        pla
+        ldy #4
+        sta [p0],y
+        lda #$0000
+        ldy #6
+        sta [p0],y
+        jsr vm_peek_t0
+        ldy #8
+        lda t0
+        sta [p0],y
+        iny
+        iny
+        lda t0+2
+        sta [p0],y
+        jsr p0_r0
+        bra @put
+@data:  jsr mt_data             ; (AttributeError when it has none)
+@put:   jsr vm_drop
+        jmp vm_push_r0_3
+
+; [x] -> [method x] for x.name(...), or [x.name 0] when name is not a
+; method of x (CALL_METHOD then calls that, without x).
+op_load_method:
+        jsr vm_peek_t0
+        ldy #1
+        lda [vm_ip],y
+        sta err_name
+        jsr mt_find
+        beq @data
+        dec a
+        asl a
+        asl a
+        adc #C_METHOD
+        pha
+        jsr vm_drop
+        pla
+        sta r0
+        stz r0+2
+        jsr vm_push_r0
+        lda t0                  ; (vm_peek_t0's)
+        sta r0
+        lda t0+2
+        sta r0+2
+        jmp vm_push_r0_3
+@data:  jsr mt_data
+        jsr vm_drop
+        jsr vm_push_r0
+        stz r0
+        stz r0+2
+        jmp vm_push_r0_3
+
+; r0 = the data attribute err_name of t0: a range's or a slice's start,
+; stop and step. AttributeError for anything else.
+; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
+mt_data:
+        lda t0
+        sta err_a
+        lda t0+2
+        sta err_a+2
+        jsr ts_type
+        cmp #TY_RANGE
+        beq @rs
+        cmp #TY_SLICE
+        bne @no
+@rs:    lda err_name
+        sec
+        sbc #MT_FIRST+J_START
+        cmp #3
+        bcs @no
+        asl a                   ; +4, +8, +12
+        asl a
+        adc #4
+        tay
+        lda [p2],y
+        sta r0
+        iny
+        iny
+        lda [p2],y
+        sta r0+2
+        rts
+@no:    ldx #e_noattr & $FFFF
+        jmp ts_raise
+
+; Print the bound method t0: <built-in method NAME of TYPE object>.
+; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered (t0 kept).
+mt_print_bound:
+        lda t0+2
+        pha
+        lda t0
+        pha
+        ldx #s_bmethod & $FFFF
+        jsr ts_puts
+        lda 1,s
+        sta p2
+        lda 3,s
+        sta p2+2
+        ldy #4                  ; the name
+        lda [p2],y
+        sec
+        sbc #C_METHOD
+        lsr a
+        lsr a
+        asl a
+        asl a
+        tax
+        lda mt_tab+1,x
+        and #$00FF
+        clc
+        adc #MT_FIRST
+        jsr ts_putname
+        ldx #s_of & $FFFF
+        jsr ts_puts
+        lda 1,s                 ; self's type
+        sta p2
+        lda 3,s
+        sta p2+2
+        ldy #8
+        lda [p2],y
+        sta t0
+        iny
+        iny
+        lda [p2],y
+        sta t0+2
+        jsr ts_typename
+        jsr ts_puts
+        pla
+        sta t0
+        pla
+        sta t0+2
+        ldx #s_object & $FFFF
+        jmp ts_puts
+
+; ---- calls -------------------------------------------------------------------
+
+; [f a.. kv.. names] -> [f(a.., k=v..)] (u8: the values).
+op_call_kw:
+        jsr kw_pop
+        ldy #1
+        lda [vm_ip],y
+        and #$00FF
+        sec
+        sbc f:bi_kwc
+        jmp vm_call
+
+; [m self a..] -> [m(self, a..)] (u8: the values after self); a self of
+; 0 (LOAD_METHOD found no method) is taken out: [f a..] -> [f(a..)].
+op_call_method:
+        lda #$0000
+        sta f:bi_kwc
+        bra mc_self
+op_call_method_kw:
+        jsr kw_pop
+mc_self:
+        ldy #1
+        lda [vm_ip],y
+        and #$00FF
+        pha                     ; the values
+        inc a                   ; p2 = the self slot
+        asl a
+        asl a
+        eor #$FFFF
+        sec
+        adc vm_sp
+        sta p2
+        lda vm_sp+2
+        sta p2+2
+        lda [p2]
+        ldy #2
+        ora [p2],y
+        bne @self
+        ldy #4                  ; none: the values move down over it
+@mv:    tya
+        clc
+        adc p2
+        cmp vm_sp
+        beq @moved
+        lda [p2],y
+        dey
+        dey
+        dey
+        dey
+        sta [p2],y
+        iny
+        iny
+        iny
+        iny
+        iny
+        iny
+        bra @mv
+@moved: lda vm_sp
+        sec
+        sbc #4
+        sta vm_sp
+        pla
+        bra @go
+@self:  pla
+        inc a
+@go:    sec
+        sbc f:bi_kwc
+        jmp vm_call
+
+; bi_kwt = the tuple of keyword names on top of the VM stack (popped; it
+; is a constant of the code), bi_kwc = how many.
+; Entry A16 I16; exit A16 I16. A, Y, p2 clobbered.
+kw_pop: jsr vm_pop_t0
+        lda t0
+        sta f:bi_kwt
+        sta p2
+        lda t0+2
+        sta f:bi_kwt+2
+        sta p2+2
+        ldy #4
+        lda [p2],y
+        sta f:bi_kwc
+        rts
+
+; Call the method cell t0 (vm_call: bi_args = [self args.. kw..]):
+; err_a = self and err_name = the method's name, for its messages.
+mt_call:
+        lda t0
+        sec
+        sbc #C_METHOD
+        lsr a
+        lsr a
+        cmp #MT_K
+        bcc @ok
+        ldx #e_notcallable & $FFFF
+        lda t0
+        sta err_a
+        lda t0+2
+        sta err_a+2
+        jmp ts_raise
+@ok:    asl a                   ; X: entry k's offset in mt_tab
+        asl a
+        tax
+        lda [bi_args]
+        sta err_a
+        ldy #2
+        lda [bi_args],y
+        sta err_a+2
+        lda mt_tab+1,x
+        and #$00FF
+        clc
+        adc #MT_FIRST
+        sta err_name
+        lda f:bi_kwc            ; keywords: only where MK_KW
+        beq @call
+        lda mt_tab,x
+        and #MK_KW
+        bne @call
+        ldx #e_mnokw & $FFFF
+        jmp ts_raise
+@call:  jsr (mt_tab+2,x)
+        jmp vm_done
+
+; Call the bound method t0 (p2): its self goes in front of the
+; arguments, its method cell in the callee's place.
+mt_call_bound:
+        lda vm_sp               ; the arguments and keyword values up one
+        sec
+        sbc bi_args
+        tay
+@up:    tya
+        beq @in
+        dey
+        dey
+        lda [bi_args],y
+        iny
+        iny
+        iny
+        iny
+        sta [bi_args],y
+        dey
+        dey
+        dey
+        dey
+        bra @up
+@in:    ldy #8                  ; self, first
+        lda [p2],y
+        sta [bi_args]
+        iny
+        iny
+        lda [p2],y
+        ldy #2
+        sta [bi_args],y
+        ldy #4                  ; the method in the callee's place
+        lda [p2],y
+        sta t0
+        stz t0+2
+        lda bi_args
+        sec
+        sbc #4
+        sta p1
+        lda bi_args+2
+        sta p1+2
+        lda t0
+        sta [p1]
+        lda #$0000
+        ldy #2
+        sta [p1],y
+        lda vm_sp
+        clc
+        adc #4
+        sta vm_sp
+        inc bi_argc
+        jmp mt_call
+
+; ---- keyword arguments ------------------------------------------------------
+
+; Carry set when keyword A (a name index) was given: t0 = its value.
+; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
+kw_get: sta m0
+        lda f:bi_kwt
+        sta p2
+        lda f:bi_kwt+2
+        sta p2+2
+        ldx #$0000
+@l:     txa
+        cmp f:bi_kwc
+        beq @no
+        asl a
+        asl a
+        adc #8
+        tay
+        lda [p2],y
+        lsr a
+        lsr a
+        cmp m0
+        beq @yes
+        inx
+        bra @l
+@yes:   txa                     ; its value: after the positional ones
+        clc
+        adc bi_argc
+        asl a
+        asl a
+        tay
+        lda [bi_args],y
+        sta t0
+        iny
+        iny
+        lda [bi_args],y
+        sta t0+2
+        sec
+        rts
+@no:    clc
+        rts
+
+; Refuse any keyword not in the list at X ($FE, name indices, 0 ends it):
+; "f() got an unexpected keyword argument 'k'" (err_name = f).
+; Entry A16 I16; exit A16 I16. A, X, Y, p2, m0 clobbered.
+kw_only:
+        stx m0
+        lda f:bi_kwt
+        sta p2
+        lda f:bi_kwt+2
+        sta p2+2
+        ldy #8
+        lda f:bi_kwc
+        sta m0+2
+@k:     lda m0+2
+        beq @x
+        dec m0+2
+        lda [p2],y
+        lsr a
+        lsr a
+        ldx m0
+@l:     pha
+        lda a:0,x
+        beq @bad
+        pla
+        cmp a:0,x
+        beq @ok
+        inx
+        inx
+        bra @l
+@ok:    iny
+        iny
+        iny
+        iny
+        bra @k
+@bad:   pla
+        sta err_n
+        ldx #e_kwunexp & $FFFF
+        jmp ts_raise
+@x:     rts
+
+; ---- argument counts, for the messages --------------------------------------
+
+; A = the arguments after self.
+; Entry A16 I16; exit A16 I16.
+mt_n:   lda bi_argc
+        dec a
+        rts
+
+; TypeError unless the method has exactly one argument after self:
+; "list.append() takes exactly one argument (0 given)".
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+mt_one: jsr mt_n
+        cmp #1
+        bne @err
+        rts
+@err:   sta err_n
+        ldx #e_mone & $FFFF
+        jmp ts_raise
+
+; ... no argument after self: "list.copy() takes no arguments (1 given)".
+mt_none:
+        jsr mt_n
+        bne @err
+        rts
+@err:   sta err_n
+        ldx #e_mnone & $FFFF
+        jmp ts_raise
+
+; ... between X and Y arguments after self, in Argument Clinic's words:
+; "pop expected at most 1 argument, got 2", "insert expected 2
+; arguments, got 1", "index expected at least 1 argument, got 0".
+; Entry A16 I16; exit A16 I16. A clobbered.
+mt_range:
+        stx m1
+        sty m1+2
+        jsr mt_n
+        cmp m1
+        bcc @few
+        cmp m1+2
+        beq @x
+        bcs @many
+@x:     rts
+@few:   sta err_n
+        ldx #s_atleast & $FFFF
+        lda m1
+        bra @err
+@many:  sta err_n
+        ldx #s_atmost & $FFFF
+        lda m1+2
+@err:   sta m0                  ; (ts_abandon resets the stack: these
+        stx m0+2                ; wait in m0 meanwhile)
+        jsr ts_abandon
+        lda m0
+        pha
+        lda m0+2
+        pha
+        jsr ts_err_begin
+        ldx #s_typeerror & $FFFF
+        jsr ts_puts
+        lda err_name
+        jsr ts_putname
+        ldx #s_expected & $FFFF
+        jsr ts_puts
+        lda m1                  ; (exactly: no "at least" / "at most")
+        cmp m1+2
+        beq @exact
+        plx
+        jsr ts_puts
+        bra @num
+@exact: plx
+@num:   lda 1,s
+        jsr ts_putdec
+        ldx #s_argument & $FFFF
+        jsr ts_puts
+        pla
+        cmp #1
+        beq @one
+        lda #'s'
+        jsr ts_putc
+@one:   ldx #s_got & $FFFF
+        jsr ts_puts
+        lda err_n
+        jsr ts_putdec
+        jmp ts_err_end
+
+; t0 = argument A (0 = self).
+; Entry A16 I16; exit A16 I16. A, Y clobbered.
+mt_arg: asl a
+        asl a
+        tay
+        lda [bi_args],y
+        sta t0
+        iny
+        iny
+        lda [bi_args],y
+        sta t0+2
+        rts
+
+; ---- list methods -----------------------------------------------------------
+
+; list.append(x)
+lm_append:
+        jsr mt_one
+        jsr lm_self
+        lda #1
+        jsr mt_arg
+        lda t0
+        sta t1
+        lda t0+2
+        sta t1+2
+        jsr ls_append
+        jmp ret_none
+
+; p1 = t0 = self.
+; Entry A16 I16; exit A16 I16. A, Y clobbered.
+lm_self:
+        lda #0
+        jsr mt_arg
+        jmp t0_p1
+
+; list.extend(iterable): classify-at-entry (ls_extend).
+lm_extend:
+        jsr mt_one
+        jsr lm_self
+        lda #1
+        jsr mt_arg
+        lda t0
+        sta t1
+        lda t0+2
+        sta t1+2
+        jsr ls_extend
+        jmp ret_none
+
+; list.insert(i, x): before index i (clamped; negative from the end).
+lm_insert:
+        ldx #2
+        ldy #2
+        jsr mt_range
+        lda #1                  ; i
+        jsr mt_arg
+        jsr bi_int
+        jsr lm_self
+        ldy #4
+        lda [t0],y
+        sta m1                  ; the length
+        jsr lm_clamp            ; A = where
+        sta f:sl_start
+        lda #$0000
+        sta f:sl_n
+        lda #1
+        sta t3
+        jsr ls_resize           ; room for one there
+        lda #2
+        jsr mt_arg
+        lda t0
+        sta t1
+        lda t0+2
+        sta t1+2
+        jsr lm_self
+        jsr ts_type
+        jsr sq_cells
+        lda f:sl_start
+        asl a
+        asl a
+        tay
+        lda t1
+        sta [p2],y
+        iny
+        iny
+        lda t1+2
+        sta [p2],y
+        jmp ret_none
+
+; A = the index m0 (32-bit int) into m1 items, as insert takes it: below
+; 0 it counts from the end, then clamped to 0 .. m1.
+; Entry A16 I16; exit A16 I16.
+lm_clamp:
+        lda m0+2
+        bpl @pos
+        lda m0                  ; from the end
+        clc
+        adc m1
+        sta m0
+        lda m0+2
+        adc #0
+        sta m0+2
+        bpl @pos
+        lda #$0000
+        rts
+@pos:   lda m0+2
+        bne @end
+        lda m0
+        cmp m1
+        bcc @x
+@end:   lda m1
+@x:     rts
+
+; list.pop([i]): the item at i (the last), taken out.
+lm_pop: ldx #0
+        ldy #1
+        jsr mt_range
+        lda #$FFFF              ; i: -1 unless given
+        sta m0
+        sta m0+2
+        jsr mt_n
+        beq @have
+        lda #1
+        jsr mt_arg
+        jsr bi_int
+@have:  jsr lm_self             ; (m0 kept)
+        ldy #4
+        lda [t0],y
+        sta m1
+        bne @some
+        ldx #e_popempty & $FFFF
+        jmp ts_raise
+@some:  lda m0+2                ; negative: from the end
+        bpl @pos
+        lda m0
+        clc
+        adc m1
+        sta m0
+        lda m0+2
+        adc #0
+        sta m0+2
+        bmi @out
+@pos:   lda m0+2
+        bne @out
+        lda m0
+        cmp m1
+        bcs @out
+        pha                     ; the item, then the rest move down
+        jsr lm_self
+        jsr ts_type
+        jsr sq_cells
+        lda 1,s
+        asl a
+        asl a
+        tay
+        lda [p2],y
+        sta r0
+        iny
+        iny
+        lda [p2],y
+        sta r0+2
+        pla
+        jmp ls_take
+@out:   ldx #e_popindex & $FFFF
+        jmp ts_raise
+
+; Take item A out of the list t0 (p2 = its cells): the ones after it
+; move down, the length drops by one.
+; Entry A16 I16; exit A16 I16. A, Y, m0 clobbered.
+ls_take:
+        asl a
+        asl a
+        tay
+        phy
+        ldy #4
+        lda [t0],y
+        dec a
+        sta [t0],y
+        asl a
+        asl a
+        sta m0                  ; where the cells end now
+        ply
+@mv:    cpy m0
+        bcs @x
+        iny
+        iny
+        iny
+        iny
+        lda [p2],y
+        dey
+        dey
+        dey
+        dey
+        sta [p2],y
+        iny
+        iny
+        bra @mv
+@x:     rts
+
+; list.remove(x): the first item equal to x, taken out. restartable up
+; to the taking: the search only reads.
+lm_remove:
+        jsr mt_one
+        jsr lm_self
+        lda #0
+        pha                     ; from the start
+        ldy #4
+        lda [t0],y
+        pha                     ; to the end
+        jsr sm_find
+        bcs @found
+        ldx #e_remove & $FFFF
+        jmp ts_raise
+@found: pha
+        jsr lm_self
+        jsr ts_type
+        jsr sq_cells
+        pla
+        jsr ls_take
+        jmp ret_none
+
+; list.reverse()
+lm_reverse:
+        jsr mt_none
+        jsr lm_self
+        jsr ts_type
+        jsr sq_cells
+        pha
+        lda p2
+        sta p1
+        lda p2+2
+        sta p1+2
+        pla
+        jsr cl_reverse
+        jmp ret_none
+
+; list.copy()
+lm_copy:
+        jsr mt_none
+        lda #0
+        jsr ls_new
+        jsr gc_hold
+        lda p0
+        sta p1
+        lda p0+2
+        sta p1+2
+        lda #0
+        jsr mt_arg
+        lda t0
+        sta t1
+        lda t0+2
+        sta t1+2
+        jsr ls_extend
+        jsr gc_drop
+        jmp p1_r0
+
+; list.clear()
+lm_clear:
+        jsr mt_none
+        jsr lm_self
+        lda #$0000
+        ldy #4
+        sta [t0],y
+        jmp ret_none
+
+; ---- index and count: lists, tuples, ranges -----------------------------------
+
+; Carry set when an item of the list or tuple self, from the index the
+; caller pushed first up to the one it pushed next (both below this
+; call: 5,s and 3,s here), equals argument 1: A = its index. The two
+; words go. restartable: it only reads.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+sm_find:
+@l:     jsr vm_poll
+        lda 5,s                 ; the next index
+        cmp 3,s
+        bcs @no
+        lda #0
+        jsr mt_arg
+        jsr ts_type
+        jsr sq_cells
+        cmp 5,s                 ; (past its end)
+        bcc @no
+        beq @no
+        lda 5,s
+        asl a
+        asl a
+        tay
+        lda [p2],y
+        sta t1
+        iny
+        iny
+        lda [p2],y
+        sta t1+2
+        lda #1
+        jsr mt_arg
+        jsr ts_eq
+        bcs @yes
+        lda 5,s
+        inc a
+        sta 5,s
+        bra @l
+@yes:   lda 5,s
+        sec
+        bra @x
+@no:    clc
+@x:     plx                     ; (the caller's two words go)
+        ply
+        ply
+        phx
+        rts
+
+; list.index(x[, start[, stop]]) / tuple.index(...): the first index of
+; an item equal to x, from start up to stop (slice-clamped).
+sm_index:
+        ldx #1
+        ldy #3
+        jsr mt_range
+        lda #0                  ; t0 = self, its length in m1
+        jsr mt_arg
+        jsr ts_type
+        jsr sq_cells
+        sta m1
+        stz m1+2
+        lda #2                  ; start: 0 unless given
+        jsr sm_bound
+        pha
+        lda #3                  ; stop: the length unless given
+        jsr sm_bound
+        pha
+        lda #1
+        jsr mt_arg              ; (the value, for the message)
+        lda t0
+        sta err_b
+        lda t0+2
+        sta err_b+2
+        lda #0
+        jsr mt_arg
+        jsr sm_find
+        bcc @no
+        sta m0
+        stz m0+2
+        jmp int_tag
+@no:    lda #0
+        jsr mt_arg
+        jsr ts_type
+        ldx #e_tpindex & $FFFF
+        cmp #TY_TUPLE
+        beq @err
+        ldx #e_lsindex & $FFFF
+@err:   jmp ts_raise
+
+; A = argument A of index() as a start or stop over m1 items: when not
+; given, 0 for the start (A = 2) or m1 (A = 3); negative counts from the
+; end; clamped to 0 .. m1. TypeError for a non-int.
+; Entry A16 I16; exit A16 I16. X, Y, m0 clobbered.
+sm_bound:
+        pha
+        inc a
+        cmp bi_argc
+        beq @given
+        bcc @given
+        pla
+        cmp #2
+        beq @zero
+        lda m1                  ; the stop: the length
+        rts
+@zero:  lda #$0000
+        rts
+@given: pla
+        jsr mt_arg
+        lda t0
+        lsr a
+        bcs @int
+        lda t0+2
+        bne @bad
+        lda t0
+        cmp #C_TRUE
+        beq @true
+        cmp #C_FALSE
+        bne @bad
+        lda #$0000
+        rts
+@true:  lda #1
+        cmp m1
+        bcc @x
+        lda m1
+@x:     rts
+@bad:   ldx #e_idxint & $FFFF
+        jmp ts_raise
+@int:   jsr int_untag0
+        jmp lm_clamp
+
+; list.count(x) / tuple.count(x): how many items equal x. restartable.
+sm_count:
+        jsr mt_one
+        lda #$0000
+        pha                     ; 3,s: the count
+        pha                     ; 1,s: the index
+@l:     jsr vm_poll
+        lda #0
+        jsr mt_arg
+        jsr ts_type
+        jsr sq_cells
+        cmp 1,s
+        beq @end
+        bcc @end
+        lda 1,s
+        asl a
+        asl a
+        tay
+        lda [p2],y
+        sta t1
+        iny
+        iny
+        lda [p2],y
+        sta t1+2
+        lda #1
+        jsr mt_arg
+        jsr ts_eq
+        bcc @next
+        lda 3,s
+        inc a
+        sta 3,s
+@next:  lda 1,s
+        inc a
+        sta 1,s
+        bra @l
+@end:   pla
+        pla
+        sta m0
+        stz m0+2
+        jmp int_tag
+
+; range.count(x): 1 when x is one of its numbers, else 0.
+rm_count:
+        jsr mt_one
+        jsr rm_has
+        lda #$0001
+        bcc @n
+        lda #$0003
+@n:     sta r0
+        stz r0+2
+        rts
+
+; Carry set when argument 1 is in the range self (rg_contains).
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+rm_has: lda #0
+        jsr mt_arg
+        lda t0
+        sta t1
+        lda t0+2
+        sta t1+2
+        lda #1
+        jsr mt_arg
+        jmp rg_contains
+
+; range.index(x): (x - start) // step, when x is one of its numbers.
+rm_index:
+        jsr mt_one
+        jsr rm_has
+        bcs @in
+        lda #1
+        jsr mt_arg
+        lda t0
+        sta err_b
+        lda t0+2
+        sta err_b+2
+        ldx #e_rgindex & $FFFF
+        jmp ts_raise
+@in:    lda #1                  ; (an int, or a bool: it is in the range)
+        jsr mt_arg
+        jsr ts_bool2int
+        lda #0
+        jsr mt_arg              ; t0 = self; t1 = the value
+        lda #1
+        asl a
+        asl a
+        tay
+        lda [bi_args],y
+        sta t1
+        iny
+        iny
+        lda [bi_args],y
+        sta t1+2
+        jsr ts_bool2int
+        lda t0
+        sta err_a
+        lda t0+2
+        sta err_a+2
+        lda t1                  ; x - start
+        sta t0
+        lda t1+2
+        sta t0+2
+        jsr rg_t1_start
+        jsr int_sub
+        lda r0
+        sta t0
+        lda r0+2
+        sta t0+2
+        jsr rg_t1_step          ; // step
+        jmp int_floordiv
+
+; t1 = the start of the range err_a.
+; Entry A16 I16; exit A16 I16. A, Y, p2 clobbered.
+rg_t1_start:
+        lda err_a
+        sta p2
+        lda err_a+2
+        sta p2+2
+        ldy #4
+        lda [p2],y
+        sta t1
+        iny
+        iny
+        lda [p2],y
+        sta t1+2
+        rts
+
+; ---- sort -------------------------------------------------------------------
+
+; list.sort(*, key=None, reverse=False): stable, by ts_lt. The items are
+; sorted in a copy and written back at the end, so the list changes all
+; at once: restartable (T4 can run it again after a __lt__ frame).
+lm_sort:
+        jsr mt_n
+        beq @nopos
+        ldx #e_sortpos & $FFFF
+        jmp ts_raise
+@nopos: lda f:bi_kwc
+        cmp #3
+        bcc @kwn
+        sta err_n
+        ldx #e_sortkw & $FFFF
+        jmp ts_raise
+@kwn:   lda #MT_FIRST+J_SORT
+        sta err_name
+        ldx #kw_sort & $FFFF
+        jsr kw_only
+        lda #MT_FIRST+J_KEY     ; key= (not None) comes in U9
+        jsr kw_get
+        bcc @nokey
+        lda t0
+        cmp #C_NONE
+        bne @key
+        lda t0+2
+        beq @nokey
+@key:   ldx #e_sortkey & $FFFF
+        jmp ts_raise
+@nokey: lda #$0000
+        pha                     ; 1,s: reverse?
+        lda #MT_FIRST+J_REVERSE
+        jsr kw_get
+        bcc @fwd
+        jsr ts_truth
+        beq @fwd
+        lda #$0001
+        sta 1,s
+@fwd:   jsr lm_self
+        ldy #4
+        lda [t0],y
+        sta f:srt_n
+        cmp #2
+        bcs @go
+        pla                     ; 0 or 1 items: sorted
+        jmp ret_none
+@go:    jsr ms_buffers          ; srt_a: a copy of the items, srt_b
+        lda 1,s
+        beq @sort
+        jsr ms_rev_a
+@sort:  jsr ms_sort             ; (srt_a: the result)
+        pla
+        beq @back
+        jsr ms_rev_a
+@back:  jsr lm_self             ; the items, back in the list
+        jsr ts_type
+        jsr sq_cells
+        lda p2
+        sta p1
+        lda p2+2
+        sta p1+2
+        lda f:srt_a
+        clc
+        adc #4
+        sta p2
+        lda f:srt_a+2
+        sta p2+2
+        lda f:srt_n
+        asl a
+        asl a
+        sta t3
+        jsr ms_copy
+        jsr gc_drop
+        jsr gc_drop
+        jmp ret_none
+
+kw_sort: .word MT_FIRST+J_KEY, MT_FIRST+J_REVERSE, 0
+
+; srt_a = a cells object holding a copy of the list t0's srt_n items,
+; srt_b = another of the same size; both held.
+; Entry A16 I16; exit A16 I16. A, X, Y, p0, p1, p2, t3 clobbered.
+ms_buffers:
+        lda f:srt_n
+        asl a
+        asl a
+        adc #4
+        pha
+        ldx #TY_CELLS
+        jsr ts_alloc
+        jsr gc_hold
+        lda p0
+        sta f:srt_b
+        lda p0+2
+        sta f:srt_b+2
+        pla
+        ldx #TY_CELLS
+        jsr ts_alloc
+        jsr gc_hold
+        lda p0
+        sta f:srt_a
+        lda p0+2
+        sta f:srt_a+2
+        jsr lm_self
+        jsr ts_type
+        jsr sq_cells            ; (p2 = the list's items)
+        lda f:srt_a
+        clc
+        adc #4
+        sta p1
+        lda f:srt_a+2
+        sta p1+2
+        lda f:srt_n
+        asl a
+        asl a
+        sta t3
+; Copy t3 bytes of cells from [p2] to [p1].
+; Entry A16 I16; exit A16 I16. A, Y clobbered.
+ms_copy:
+        ldy #$0000
+@c:     cpy t3
+        beq @x
+        lda [p2],y
+        sta [p1],y
+        iny
+        iny
+        bra @c
+@x:     rts
+
+; Reverse srt_a's srt_n cells.
+; Entry A16 I16; exit A16 I16. A, X, Y, p1, m0, m1 clobbered.
+ms_rev_a:
+        lda f:srt_a
+        clc
+        adc #4
+        sta p1
+        lda f:srt_a+2
+        sta p1+2
+        lda f:srt_n
+        jmp cl_reverse
+
+; Sort srt_a's srt_n cells (stably, by ts_lt), with srt_b to merge into:
+; runs of 1, 2, 4 ... merged pairwise, the result in srt_a at the end.
+; State in bank 3 (srt_*): ts_lt clobbers everything else.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+SRT_LO     = srt_i
+SRT_MID    = srt_i+2
+SRT_HI     = srt_i+4
+SRT_I      = srt_i+6
+SRT_J      = srt_i+8
+SRT_K      = srt_i+10
+ms_sort:
+        lda #1
+        sta f:srt_w
+@pass:  lda f:srt_w
+        cmp f:srt_n
+        bcc @more
+        rts
+@more:  lda #$0000
+        sta f:SRT_LO
+@pair:  lda f:SRT_LO            ; each pair of runs: lo .. mid .. hi
+        cmp f:srt_n
+        bcs @swap
+        clc
+        adc f:srt_w
+        jsr ms_min
+        sta f:SRT_MID
+        clc
+        adc f:srt_w
+        jsr ms_min
+        sta f:SRT_HI
+        jsr ms_merge
+        lda f:SRT_HI
+        sta f:SRT_LO
+        bra @pair
+@swap:  ldx #$0002              ; srt_a <-> srt_b
+@sw:    lda f:srt_a,x
+        pha
+        lda f:srt_b,x
+        sta f:srt_a,x
+        pla
+        sta f:srt_b,x
+        dex
+        dex
+        bpl @sw
+        lda f:srt_w
+        asl a
+        sta f:srt_w
+        bra @pass
+
+; A = the smaller of A and srt_n.
+; Entry A16 I16; exit A16 I16.
+ms_min: cmp f:srt_n
+        bcc @x
+        lda f:srt_n
+@x:     rts
+
+; Merge srt_a's lo..mid and mid..hi into srt_b's lo..hi: the right
+; item first only when it is strictly less (stable).
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+ms_merge:
+        lda f:SRT_LO
+        sta f:SRT_I
+        sta f:SRT_K
+        lda f:SRT_MID
+        sta f:SRT_J
+@l:     lda f:SRT_I
+        cmp f:SRT_MID
+        bcs @right              ; left run done: the rest of the right
+        lda f:SRT_J
+        cmp f:SRT_HI
+        bcs @left               ; right run done: the rest of the left
+        jsr vm_poll
+        lda f:SRT_J             ; t0 = right, t1 = left: right < left?
+        jsr ms_a_item
+        sta t0
+        stx t0+2
+        lda f:SRT_I
+        jsr ms_a_item
+        sta t1
+        stx t1+2
+        jsr ts_lt
+        bcs @right1
+@left:  lda f:SRT_I
+        cmp f:SRT_MID
+        bcs @done
+        jsr ms_put
+        lda f:SRT_I
+        inc a
+        sta f:SRT_I
+        bra @l
+@right1:
+        lda f:SRT_J
+        jsr ms_put
+        lda f:SRT_J
+        inc a
+        sta f:SRT_J
+        bra @l
+@right: lda f:SRT_J
+        cmp f:SRT_HI
+        bcs @done
+        jsr ms_put
+        lda f:SRT_J
+        inc a
+        sta f:SRT_J
+        bra @right
+@done:  rts
+
+; A, X = srt_a's cell A (low, high).
+; Entry A16 I16; exit A16 I16. Y, p2 clobbered.
+ms_a_item:
+        asl a
+        asl a
+        adc #4
+        tay
+        lda f:srt_a
+        sta p2
+        lda f:srt_a+2
+        sta p2+2
+        iny
+        iny
+        lda [p2],y
+        tax
+        dey
+        dey
+        lda [p2],y
+        rts
+
+; srt_b's cell SRT_K (then one on) = srt_a's cell A.
+; Entry A16 I16; exit A16 I16. A, X, Y, p1, p2 clobbered.
+ms_put: jsr ms_a_item
+        pha
+        lda f:srt_b
+        sta p1
+        lda f:srt_b+2
+        sta p1+2
+        lda f:SRT_K
+        asl a
+        asl a
+        adc #4
+        tay
+        pla
+        sta [p1],y
+        iny
+        iny
+        txa
+        sta [p1],y
+        lda f:SRT_K
+        inc a
+        sta f:SRT_K
+        rts
+
+; ---- print(*args, sep=' ', end='\n') ----------------------------------------
+
+; t0 = the value of print's keyword A when it is a str: carry set; carry
+; clear when it is not given, or None (the default). TypeError for
+; anything else, in CPython's words (X = the message).
+; Entry A16 I16; exit A16 I16. A, X, Y, p2, m0 clobbered.
+pr_kw:  phx
+        jsr kw_get
+        bcc @dflt
+        lda t0+2
+        bne @obj
+        lda t0
+        cmp #C_NONE
+        beq @dflt
+@obj:   jsr str_t0
+        bcc @bad
+        plx
+        sec
+        rts
+@bad:   plx
+        lda t0
+        sta err_a
+        lda t0+2
+        sta err_a+2
+        jmp ts_raise
+@dflt:  plx
+        clc
+        rts
+
+kw_print: .word MT_FIRST+J_SEP, MT_FIRST+J_END, MT_FIRST+J_FLUSH, 0
+
+s_bmethod: .byte "<built-in method ",0
+s_of:   .byte " of ",0
+s_expected: .byte " expected ",0
+s_atleast: .byte "at least ",0
+s_atmost: .byte "at most ",0
+s_argument: .byte " argument",0
+s_got:  .byte ", got ",0
+e_noattr: .byte "AttributeError: '",2,"' object has no attribute '",1,"'",0
+e_nokw: .byte "TypeError: ",1,"() takes no keyword arguments",0
+e_mnokw: .byte "TypeError: ",2,".",1,"() takes no keyword arguments",0
+e_fnkw: .byte "TypeError: ",1,"() got keyword arguments, which Threadsnake does not support yet",0
+e_kwunexp: .byte "TypeError: ",1,"() got an unexpected keyword argument '",8,"'",0
+e_mone: .byte "TypeError: ",2,".",1,"() takes exactly one argument (",5," given)",0
+e_mnone: .byte "TypeError: ",2,".",1,"() takes no arguments (",5," given)",0
+e_popempty: .byte "IndexError: pop from empty list",0
+e_popindex: .byte "IndexError: pop index out of range",0
+e_remove: .byte "ValueError: list.remove(x): x not in list",0
+e_lsindex: .byte "ValueError: ",7," is not in list",0
+e_tpindex: .byte "ValueError: tuple.index(x): x not in tuple",0
+e_rgindex: .byte "ValueError: ",7," is not in range",0
+e_idxint: .byte "TypeError: slice indices must be integers or have an __index__ method",0
+e_sortpos: .byte "TypeError: sort() takes no positional arguments",0
+e_sortkw: .byte "TypeError: sort() takes at most 2 keyword arguments (",5," given)",0
+e_sortkey: .byte "TypeError: sort(key=...) comes in Threadsnake T1 U9",0
+e_prsep: .byte "TypeError: sep must be None or a string, not ",2,0
+e_prend: .byte "TypeError: end must be None or a string, not ",2,0

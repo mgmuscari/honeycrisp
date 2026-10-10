@@ -23,8 +23,10 @@ nm_init:
         sta p1+2
 @next:  lda [p1]                ; length byte, 0 ends the list
         and #$00FF
-        beq nm_bind_builtins
-        inc p1
+        bne @one
+        jsr mt_init             ; (the methods' table, by name)
+        bra nm_bind_builtins
+@one:   inc p1
         jsr ts_intern
         dec p1
         lda [p1]
@@ -206,6 +208,23 @@ bi_names:
         .byte 5,"print", 3,"len", 3,"str", 4,"peek", 4,"poke", 3,"run"
         .byte 7,"monitor", 5,"range", 4,"list", 5,"tuple", 5,"slice", 4,"dict"
         .byte 3,"set", 9,"frozenset", 4,"hash"
+; ...then the names of methods and of the attributes and keyword arguments
+; builtins know (methods.s: MT_FIRST + j is the j-th).
+mt_names:
+        .byte 6,"append", 6,"extend", 6,"insert", 3,"pop", 6,"remove"
+        .byte 5,"index", 5,"count", 7,"reverse", 4,"sort", 4,"copy"
+        .byte 5,"clear", 4,"keys", 6,"values", 5,"items", 3,"get"
+        .byte 10,"setdefault", 6,"update", 7,"popitem", 3,"add", 7,"discard"
+        .byte 5,"union", 12,"intersection", 10,"difference"
+        .byte 20,"symmetric_difference", 8,"issubset", 10,"issuperset"
+        .byte 10,"isdisjoint", 5,"split", 4,"join", 5,"strip", 6,"lstrip"
+        .byte 6,"rstrip", 10,"startswith", 8,"endswith", 4,"find", 5,"rfind"
+        .byte 7,"replace", 5,"upper", 5,"lower", 7,"isdigit", 7,"isalpha"
+        .byte 7,"isspace", 7,"isalnum", 7,"isupper", 7,"islower"
+        .byte 10,"splitlines", 9,"partition", 10,"rpartition", 5,"zfill"
+        .byte 5,"ljust", 5,"rjust", 6,"center", 10,"capitalize", 5,"title"
+        .byte 5,"start", 4,"stop", 4,"step", 3,"sep", 3,"end", 3,"key"
+        .byte 7,"default", 8,"maxsplit", 5,"flush"
         .byte 0
 
 ; ---- integers -------------------------------------------------------------
@@ -1143,7 +1162,7 @@ ty_heap: .word ty_free & $FFFF, ty_str & $FFFF, ty_code & $FFFF
         .word ty_function & $FFFF, ty_frame & $FFFF, ty_range & $FFFF
         .word 0, ty_list & $FFFF, ty_cells & $FFFF, ty_tuple & $FFFF
         .word ty_slice & $FFFF, ty_dict & $FFFF, ty_set & $FFFF
-        .word ty_frozenset & $FFFF, ty_htab & $FFFF
+        .word ty_frozenset & $FFFF, ty_htab & $FFFF, ty_builtin & $FFFF
         .assert * - ty_heap = TY_N * 2, "a heap type without a name"
 ty_dict: .byte "dict",0
 ty_set:  .byte "set",0
@@ -1225,6 +1244,10 @@ ts_print_value:
         bne @nslice
         jmp sl_print
 @nslice:
+        cmp #TY_BOUND
+        bne @nbound
+        jmp mt_print_bound
+@nbound:
         cmp #TY_DICT
         bcc @nht
         cmp #TY_FROZENSET+1

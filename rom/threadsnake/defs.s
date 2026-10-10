@@ -93,7 +93,23 @@ cp_cmapn   = $032B48        ; entries in cp_cmap, in bytes
 cp_cmap    = $032B4C        ; comprehension names: name, hidden slot (2 + 2)
 CP_CMAP_END = $032C4C       ; (64 of them)
 ht_hbase   = $032C4C        ; hash.s: the gc_tmp slot a builder's holds start at
-TS_STATE_END = $032C4E
+bi_kwc     = $032C4E        ; a call's keyword arguments (after the positional)
+bi_kwt     = $032C50        ; and the tuple of their names (4)
+srt_a      = $032C54        ; list.sort: the cells being sorted (4),
+srt_b      = $032C58        ; the other run buffer (4),
+srt_n      = $032C5C        ; how many, the width merged,
+srt_w      = $032C5E
+srt_i      = $032C60        ; and where each merge is (6 words)
+MR_ROWS    = 7              ; methods.s: types with methods (MR_*)
+MT_NAMES   = 63             ; and the names they use (objects.s mt_names)
+mt_grid    = $032C70        ; methods.s: per type row, per method name: entry + 1
+cp_kwtop   = $032E2E        ; cp_args: keyword names in cp_kwn (nested calls'
+cp_kwn     = $032E30        ; after their caller's), 2 bytes each
+CP_KWN_MAX = 48
+pr_sep     = cp_kwn + CP_KWN_MAX*2  ; print's sep= and end= (cells; None:
+pr_end     = pr_sep + 4             ; the default)
+TS_STATE_END = pr_end + 4
+        .assert mt_grid + MR_ROWS*MT_NAMES <= cp_kwtop, "the method grid runs into cp_kwn"
         .assert TS_STATE_END <= nm_text, "Tier 1's state runs into the name text"
         .assert nm_next + NM_MAX*2 <= lx_tok0, "the name chains run into Tier 1's state"
 ; bank $04: bytecode being compiled, and its constants
@@ -232,6 +248,7 @@ C_NONE     = $04
 C_FALSE    = $08
 C_TRUE     = $0C
 C_BUILTIN  = $40            ; builtin k is C_BUILTIN + 4k
+C_METHOD   = $200           ; method k (methods.s mt_tab) is C_METHOD + 4k
 INT_MAX    = $3FFFFFFF
 
 ; heap object header: type, mark, 16-bit size in bytes (header included)
@@ -250,7 +267,8 @@ TY_DICT    = 11             ; hash.s: +4 used (2), +6 fill (2), +8 the table
 TY_SET     = 12             ; (TY_HTAB, 0: none yet), +12 the entries (TY_CELLS)
 TY_FROZENSET = 13
 TY_HTAB    = 14             ; +4 mask, +6 the fill to resize at, +8 the slots
-TY_N       = 15
+TY_BOUND   = 15             ; +4 a method cell, +8 its self: [].append
+TY_N       = 16
 ; code object fields
 CO_VERSION = 4              ; bytecode format version (byte)
 CO_NARGS   = 5
@@ -396,7 +414,12 @@ OP_BUILD_SET = 35           ; u16 n: [a ... n] -> [{a, ... n}]
 OP_LIST_APPEND = 36         ; u8 d: [list (d cells) v] -> [list (d cells)]
 OP_SET_ADD = 37             ; u8 d: the same, for a set
 OP_MAP_ADD = 38             ; u8 d: [dict (d cells) k v] -> [dict (d cells)]
-OP_COUNT   = 39
+OP_LOAD_ATTR = 39           ; u16 name: [x] -> [x.name]
+OP_LOAD_METHOD = 40         ; u16 name: [x] -> [method x], or [x.name 0]
+OP_CALL_KW = 41             ; u8 n: [f a.. kv.. names] -> [f(a.., k=v..)]
+OP_CALL_METHOD = 42         ; u8 n: [m self a..] -> [m(self, a..)] (self 0: [m a..])
+OP_CALL_METHOD_KW = 43      ; u8 n: the same, with names on top
+OP_COUNT   = 44
 
 ; ---- hardware ----
 scc_bcmd   = $00C038        ; SCC channel B command (RR0 on read)

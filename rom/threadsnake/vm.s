@@ -229,7 +229,9 @@ vm_ops: .word op_load_const & $FFFF, op_load_global & $FFFF
         .word op_build_slice & $FFFF, op_unpack_ex & $FFFF
         .word op_build_map & $FFFF, op_build_set & $FFFF
         .word op_list_append & $FFFF, op_set_add & $FFFF
-        .word op_map_add & $FFFF
+        .word op_map_add & $FFFF, op_load_attr & $FFFF
+        .word op_load_method & $FFFF, op_call_kw & $FFFF
+        .word op_call_method & $FFFF, op_call_method_kw & $FFFF
         .assert * - vm_ops = OP_COUNT * 2, "an opcode without a handler"
 
 ; Advance vm_ip by 1, 2 or 3 and dispatch.
@@ -571,10 +573,18 @@ vm_peek_t0:
         rts
 
 op_call:
-        ldy #1                  ; argc, and where the arguments start
+        lda #$0000              ; no keyword arguments
+        sta f:bi_kwc
+        ldy #1
         lda [vm_ip],y
         and #$00FF
-        sta bi_argc
+; Call the callee below A positional arguments, and bi_kwc keyword
+; values after them (their names in bi_kwt), on the VM stack; vm_ip is
+; at the call opcode, with a u8 operand.
+vm_call:
+        sta bi_argc             ; argc, and where the arguments start
+        clc
+        adc f:bi_kwc
         asl a
         asl a
         sta t2
@@ -600,31 +610,61 @@ op_call:
         lda t0+2
         bne @obj
         lda t0
-        sec
+        cmp #C_METHOD
+        bcc @bi
+        jmp mt_call             ; a method (methods.s)
+@bi:    sec
         sbc #C_BUILTIN
-        bcc @notcall
+        bcc @nc
         cmp #BI_N*4
-        bcs @notcall
-        lsr a
+        bcc @isbi
+@nc:    jmp vm_notcall
+@isbi:  lsr a
         tax
-        jsr (bi_table,x)        ; r0 = the result
-        lda #$0000              ; (a restartable builtin's record is done)
-        sta f:rs_op
-        lda bi_args             ; drop the callee and arguments, push r0
-        sec
-        sbc #4
-        sta vm_sp
-        jsr vm_push_r0
-        jmp vm_next
+        lda f:bi_kwc            ; keywords: only for some builtins
+        beq @call
+        txa
+        lsr a
+        tay
+        lda bi_kwok,y
+        and #$00FF
+        bne @call
+        tya
+        clc
+        adc #KW_N
+        sta err_name
+        ldx #e_nokw & $FFFF
+        jmp ts_raise
+@call:  jsr (bi_table,x)        ; r0 = the result
+        jmp vm_done
 @obj:   lda t0                  ; a function object
         sta p2
         lda t0+2
         sta p2+2
         lda [p2]
         and #$00FF
-        cmp #TY_FUNC
+        cmp #TY_BOUND
+        bne @nb
+        jmp mt_call_bound       ; a bound method (methods.s)
+@nb:    cmp #TY_FUNC
         bne @notcall
+        lda f:bi_kwc            ; (keywords to Python code: Tier 2)
+        beq @nokw
         ldy #4
+        lda [p2],y
+        sta p1
+        iny
+        iny
+        lda [p2],y
+        sta p1+2
+        ldy #CO_NAME
+        lda [p1],y
+        lsr a
+        lsr a
+        sta err_name
+        ldx #e_fnkw & $FFFF
+        jmp ts_raise
+@nokw:  ldy #4
         lda [p2],y
         sta p1
         iny
@@ -639,12 +679,27 @@ op_call:
         jmp vm_argcount
 @push:  jmp vm_push
 @notcall:
+; TypeError: 't0' object is not callable.
+vm_notcall:
         ldx #e_notcallable & $FFFF
         lda t0
         sta err_a
         lda t0+2
         sta err_a+2
         jmp ts_raise
+
+; A builtin or method has returned r0: drop the callee and arguments,
+; push r0.
+vm_done:
+        lda #$0000              ; (a restartable builtin's record is done)
+        sta f:rs_op
+        sta f:bi_kwc
+        lda bi_args
+        sec
+        sbc #4
+        sta vm_sp
+        jsr vm_push_r0
+        jmp vm_next
 
 op_return:
         jsr vm_pop_t0
