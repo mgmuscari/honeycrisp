@@ -1,5 +1,5 @@
-# The name table holds 1024 names per session (42 are keywords and
-# builtins); a program with more distinct names stops with a clear error.
+# The name table holds 1024 names per session (160 are taken at boot);
+# a program with more distinct names stops with a clear error.
 # iigs: MemoryError: too many names
 v0 = 0
 v1 = 1

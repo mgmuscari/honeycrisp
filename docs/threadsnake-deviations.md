@@ -19,7 +19,11 @@ itself (CPython gives an address). It can equal the id of some other
 object; ids of everything else are their addresses, unique while they
 live.
 
-Pinned by `tests/threadsnake/overflow.py` and `tests/threadsnake/id_ints.py`.
+For the same reason `is` on ints compares their values: `x = 1000; y =
+x + 1 - 1; x is y` is True, where CPython's are two objects.
+
+Pinned by `tests/threadsnake/overflow.py`, `tests/threadsnake/id_ints.py`
+and `tests/threadsnake/is_ints.py`.
 
 ## Memory is the IIgs's
 
@@ -28,7 +32,17 @@ Holding more than that raises `MemoryError`; CPython, with gigabytes, gets
 further (in `memory.py`, to its recursion limit). A str is at most about
 64 KB (one bank), so `"ab" * 40000` raises `MemoryError` too.
 
-Pinned by `tests/threadsnake/memory.py` and `tests/threadsnake/strmax.py`.
+Each object is under 64 KB (one bank), so:
+- a list holds at most 16,382 items;
+- a dict or set holds at most 5,460 entries;
+- a repr or str() is built whole, at most one 64 KB str: past that
+  `MemoryError`, with nothing of it printed (`print([x, x, x])` with x a
+  30,000-character str; `str([123456789] * 16000)`).
+One more item or character than that is `MemoryError`; CPython goes on.
+
+Pinned by `tests/threadsnake/memory.py`, `tests/threadsnake/strmax.py`,
+`tests/threadsnake/list_16383.py`, `tests/threadsnake/dict_5461.py`,
+`tests/threadsnake/repr_over_64k.py` and `tests/threadsnake/str_over_64k.py`.
 
 ## Strings are bytes
 
@@ -39,6 +53,28 @@ the one byte i, so it takes 0..255 and raises `ValueError: chr() arg not
 in range(256)` above that, where CPython goes to 0x10FFFF.
 
 Pinned by `tests/threadsnake/unicode.py` and `tests/threadsnake/chr_bytes.py`.
+
+## Sets of strs, tuples and frozensets iterate in another order
+
+Ints hash as CPython's (`hash(n) == n`, `hash(-1) == -2`), so a set of ints
+iterates in CPython's order. Strs, tuples and frozensets hash by
+CPython's rules (equal values hash equal) but not to its numbers, so
+`hash((1, 2))` is another number and a set of them iterates in another
+order (CPython's str order changes from run to run anyway). The corpus
+prints such sets through `sorted()`.
+
+Pinned by `tests/threadsnake/set_order_tuples.py` and
+`tests/threadsnake/hash_numbers.py`.
+
+## Containers nest a few hundred deep
+
+`repr`, `==` and `hash` of containers recurse on the 65816's stack:
+repr takes about 536 levels of nesting, `==` and `hash` about 383, then
+`RecursionError` (CPython's message). CPython 3.13 handles 5,000 and
+more. A self-containing list still prints `[...]`.
+
+Pinned by `tests/threadsnake/nest_deep_repr.py` and
+`tests/threadsnake/nest_deep_eq.py`.
 
 ## Objects print without their address
 
@@ -94,7 +130,10 @@ during compilation`. CPython's parser goes further. Brackets stop at 200
 open at once, as CPython's do (`SyntaxError: too many nested
 parentheses`).
 
-Pinned by `tests/threadsnake/deep_unary.py`.
+At most 32 targets chain in one assignment (`a = b = ... = 1`); a 33rd
+is `SyntaxError: too many chained assignment targets (more than 32)`.
+
+Pinned by `tests/threadsnake/deep_unary.py` and `tests/threadsnake/targets_33.py`.
 
 ## A function's code is limited
 
@@ -134,9 +173,10 @@ rejected too. Workaround: define the helper at top level.
 ## At most 1024 names
 
 Every distinct identifier a session has seen (variables, functions,
-parameters, in programs and at the REPL) takes a slot in a table of 1024,
-42 of them keywords and builtins; names are never forgotten until the
-machine restarts. The next new name stops compilation with
+parameters, in programs and at the REPL) takes a slot in a table of 1024;
+names are never forgotten until the machine restarts. 160 are taken at
+boot: the keywords, the builtins, the names of the methods, attributes
+and keyword arguments the builtin types know, and the prelude's. The next new name stops compilation with
 `MemoryError: too many names`. CPython has no such limit. (Tier 1 will
 size this table for libraries; the bytecode operand already allows
 65536.)
