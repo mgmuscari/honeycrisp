@@ -296,7 +296,9 @@ impl System {
             // Vision tap (pull-based): copy the finished frame only to cards
             // that ask, so an idle card costs nothing on the hot path.
             let mode = self.video_mode();
+            let busy = self.iwm.motor_on() || self.iwm.drives35.iter().any(|d| d.motor_on());
             for card in self.slots.iter_mut().flatten() {
+                card.drive_busy(busy);
                 if card.wants_frame() {
                     card.video_mode(mode);
                     card.video_frame(&self.fb, FB_W, FB_H);

@@ -52,6 +52,8 @@ pub trait Backend: Send {
     fn frame(&mut self, _px: &[u32], _w: usize, _h: usize) {}
     /// The display mode of the next frame (`slot::vmode` bits).
     fn video_mode(&mut self, _mode: u8) {}
+    /// Once a frame: whether any drive motor runs.
+    fn drive_busy(&mut self, _on: bool) {}
     /// The card was reset: nothing from before it may reach the card after.
     /// Required, so no backend can forget it (mailbox #51): a backend that
     /// still sends what a job before the reset produced ends the next

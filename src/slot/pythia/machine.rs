@@ -64,6 +64,9 @@ pub trait Env {
     /// One fresh look: the frame (None without vision) and its display mode.
     fn look(&mut self) -> (Option<Frame>, u8);
     fn sleep(&mut self, d: Duration);
+    /// The machine is busy with something no screen shows: a drive motor
+    /// runs (a load, a save). A wait never counts as settled while it is.
+    fn busy(&self) -> bool { false }
 }
 
 /// What a session is configured with, whatever the profile.
@@ -153,7 +156,7 @@ pub trait Profile {
 
 /// A `wait`'s slices: how often it looks whether the target has settled,
 /// and the least it waits, so a just-sent action has time to start.
-const WAIT_SLICE: Duration = Duration::from_millis(50);
+pub const WAIT_SLICE: Duration = Duration::from_millis(50);
 const WAIT_MIN_SLICES: u64 = 5;
 
 /// Slices as seconds for the history: "2.3".
@@ -354,14 +357,16 @@ impl Machine {
                 // Up to n s, or until the target settles (mailbox #79); a
                 // cancel or KILL cuts it short.
                 let slices = n * 1000 / WAIT_SLICE.as_millis() as u64;
-                let mut ended = None;
+                let (mut ended, mut fresh) = (None, true);
                 for i in 1..=slices {
                     if env.cancelled() { return Err("cancelled".into()); }
                     env.sleep(WAIT_SLICE);
                     if env.cancelled() { return Err("cancelled".into()); }
-                    if i >= WAIT_MIN_SLICES {
-                        if let Some(why) = profile.settled(env, i == WAIT_MIN_SLICES) { ended = Some((i, why)); break; }
-                    }
+                    if i < WAIT_MIN_SLICES { continue; }
+                    // A drive running is never settled; once it stops, the
+                    // target's own rule starts afresh (mailbox #88).
+                    if env.busy() { fresh = true; continue; }
+                    if let Some(why) = profile.settled(env, std::mem::take(&mut fresh)) { ended = Some((i, why)); break; }
                 }
                 let line = match ended {
                     Some((i, why)) => format!("waited {} s of {n} s: {why}", seconds(i)),
@@ -411,6 +416,12 @@ mod tests {
         /// KILL during the n'th 50 ms slice of a wait.
         kill_at_sleep: Option<usize>,
         sleeps: usize,
+        /// A drive motor runs until this many slices have passed.
+        busy_until: Option<usize>,
+        /// The slices passed when each proposal was made.
+        proposed_at: Vec<usize>,
+        /// Applesoft's input hook is waiting for a key (WAITING reads $FF).
+        hook_waiting: bool,
         mode: u8,
         /// Frames the looks see, one per look; the last one stays.
         frames: VecDeque<Frame>,
@@ -430,11 +441,13 @@ mod tests {
         fn propose(&mut self, a: Action) -> Result<Verdict, String> {
             assert!(!self.cancelled, "proposed {a:?} after cancel");
             self.proposals.push(a.clone());
+            self.proposed_at.push(self.sleeps);
             if self.kill_at_proposal == Some(self.proposals.len()) {
                 self.cancelled = true;
                 return Err("cancelled".into());
             }
             Ok(match a {
+                Action::ReadMem { addr, len } if self.hook_waiting && addr == crate::pythia_host::WAITING as u32 => (0, 0, vec![0xFF; len as usize]),
                 Action::ReadMem { len, .. } => (0, 0, vec![0xA0; len as usize]),
                 _ => { let (v, why) = self.keys.pop_front().unwrap_or((0, 0)); (v, why, vec![]) }
             })
@@ -457,6 +470,7 @@ mod tests {
             self.sleeps += 1;
             if self.kill_at_sleep == Some(self.sleeps) { self.cancelled = true; }
         }
+        fn busy(&self) -> bool { self.busy_until.is_some_and(|n| self.sleeps < n) }
     }
 
     fn cfg() -> Config {
@@ -763,15 +777,48 @@ mod tests {
     #[test]
     fn a_wait_ends_early_once_the_screen_settles() {
         // Mailbox #79: "wait up to n s, or until the target settles". The
-        // screen moves for about 2 s (40 looks, 50 ms apart), then holds.
+        // screen moves for about 2 s (40 looks, 50 ms apart), then holds;
+        // it counts as settled after a second of that (#88).
         let mut env = waiting();
         env.frames = frames(40);
         let mut m = Machine::new(cfg());
         assert_eq!(m.run(&mut env, &mut Keyboard::default()), Ok(()));
         let line = history_line(&env.asked[1]);
         assert!(line.contains("of 10 s: the screen settled"), "{line}");
-        assert!(line.contains("waited 2."), "about 2 s: {line}");
-        assert!(env.sleeps < 60, "not the full 10 s: {} slices", env.sleeps);
+        assert!(line.contains("waited 3."), "about 2 s + 1 s: {line}");
+        assert!(env.sleeps < 80, "not the full 10 s: {} slices", env.sleeps);
+    }
+
+    /// A screen that changes for `a` looks, holds for `still`, then changes
+    /// for `b` more.
+    fn frames_paused(a: u32, still: u32, b: u32) -> VecDeque<Frame> {
+        let mut f: VecDeque<Frame> = (0..a).map(|i| (vec![i; 1000], 1000, 1)).collect();
+        f.extend((0..still).map(|_| (vec![a; 1000], 1000, 1)));
+        f.extend((a + 1..a + 1 + b).map(|i| (vec![i; 1000], 1000, 1)));
+        f
+    }
+
+    #[test]
+    fn a_pause_shorter_than_a_second_does_not_end_a_wait() {
+        // Mailbox #88: a disk load's pause between screens isn't settling.
+        let mut env = waiting();
+        env.frames = frames_paused(10, 10, 400); // still for 0.5 s, then moving again
+        let mut m = Machine::new(cfg());
+        assert_eq!(m.run(&mut env, &mut Keyboard::default()), Ok(()));
+        assert!(history_line(&env.asked[1]).contains("waited 10 s: still changing"), "{}", env.asked[1]);
+    }
+
+    #[test]
+    fn a_wait_runs_on_while_a_drive_motor_runs() {
+        // The screen is still from the start, but a disk is spinning until
+        // 3 s: settled only a second after the motor stops.
+        let mut env = waiting();
+        env.frames = frames(1);
+        env.busy_until = Some(60);
+        let mut m = Machine::new(cfg());
+        assert_eq!(m.run(&mut env, &mut Keyboard::default()), Ok(()));
+        let line = history_line(&env.asked[1]);
+        assert!(line.contains("waited 4.") && line.contains("the screen settled"), "about 3 s + 1 s: {line}");
     }
 
     #[test]
@@ -804,6 +851,29 @@ mod tests {
         assert_eq!(m.run(&mut env, &mut Keyboard::default()), Ok(()));
         assert_eq!(m.state, Interrupted);
         assert_eq!(env.sleeps, 30, "nothing more after the KILL");
+    }
+
+    #[test]
+    fn applesoft_counts_waiting_for_input_as_settled_and_polls_lightly() {
+        // Mailbox #88: GET/INPUT is where the agent must act; and a 10 s
+        // wait on a running program reads the card at most 3 times every
+        // 250 ms.
+        let mut env = waiting(); // reads come back 0: a program running, not waiting
+        let mut m = Machine::new(cfg());
+        assert_eq!(m.run(&mut env, &mut Applesoft::default()), Ok(()));
+        assert!(history_line(&env.asked[1]).contains("waited 10 s: still changing"), "{}", env.asked[1]);
+        let during = env.proposals.iter().zip(&env.proposed_at)
+            .filter(|(a, at)| matches!(a, Action::ReadMem { .. }) && (1..200).contains(*at)).count();
+        assert!(during <= 3 * 40, "{during} card reads during the wait");
+    }
+
+    #[test]
+    fn applesoft_waiting_for_a_key_ends_a_wait() {
+        let mut env = waiting();
+        env.hook_waiting = true;
+        let mut m = Machine::new(cfg());
+        assert_eq!(m.run(&mut env, &mut Applesoft::default()), Ok(()));
+        assert!(history_line(&env.asked[1]).contains("of 10 s: Applesoft is waiting for a key"), "{}", env.asked[1]);
     }
 
     #[test]

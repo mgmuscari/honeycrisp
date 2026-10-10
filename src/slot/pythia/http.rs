@@ -79,6 +79,8 @@ struct Shared {
     mode: Arc<std::sync::atomic::AtomicU8>,
     /// How the last agent session ended (None while one runs).
     end: Arc<Mutex<Option<SessionEnd>>>,
+    /// A drive motor runs (published each frame).
+    busy: Arc<AtomicBool>,
 }
 
 /// How an agent session ended: the host's way to know when it can't read
@@ -141,7 +143,7 @@ impl Http {
         let (jobs, job_rx) = channel::<Job>();
         let (results, result_rx) = channel::<(u8, u8, Vec<u8>)>();
         let url = url.trim_end_matches('/').to_string();
-        let shared = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default(), end: Arc::default() };
+        let shared = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default(), end: Arc::default(), busy: Arc::default() };
         let worker_shared = shared.clone();
         // One long-lived worker: GENERATE on the emulation thread is just a
         // channel send (spawning a thread there can be preempted for >1 ms).
@@ -324,6 +326,10 @@ impl Backend for Http {
 
     fn video_mode(&mut self, mode: u8) {
         self.next_mode = mode;
+    }
+
+    fn drive_busy(&mut self, on: bool) {
+        self.shared.busy.store(on, Ordering::Relaxed);
     }
 
     /// Stop the job in flight and move to a new generation: whatever it
@@ -984,6 +990,8 @@ impl Env for HttpEnv<'_> {
         (latest(self.sh), self.sh.mode.load(Ordering::Relaxed))
     }
 
+    fn busy(&self) -> bool { self.sh.busy.load(Ordering::Relaxed) }
+
     fn sleep(&mut self, d: Duration) {
         // In slices: KILL beats a long wait.
         let t = std::time::Instant::now();
@@ -1433,7 +1441,7 @@ mod tests {
     fn without_vision_settling_is_a_short_fixed_wait() {
         // With no frame to compare, settle_on never saw two alike and ran
         // to its cap: 32 x 250 ms, 8 s a step.
-        let sh = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default(), end: Arc::default() };
+        let sh = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default(), end: Arc::default(), busy: Arc::default() };
         let t = std::time::Instant::now();
         settle(&sh, &Arc::default());
         assert!(t.elapsed() < Duration::from_millis(500), "{:?}", t.elapsed());
@@ -1564,7 +1572,7 @@ mod tests {
             model: "m".into(), max_tokens: 1, max_steps: 1, listing: false, line_mode: false, dma: false, notes: String::new(), api_key: String::new(),
             reasoning: String::new(), prompt: String::new(), context: String::new(), agent: true, revise: false, palimpsest: false, cancel: Arc::default(), generation: 1,
         };
-        let sh = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default(), end: Arc::default() };
+        let sh = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default(), end: Arc::default(), busy: Arc::default() };
         let (tx, events) = channel();
         let tx = Out { tx, generation: 1 };
         let (_verdicts, results) = channel();

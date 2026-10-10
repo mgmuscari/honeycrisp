@@ -50,6 +50,9 @@ pub trait SlotCard {
     /// register; Palimpsest's prompt takes it: mailbox #54). Like the
     /// switch, not reachable from the bus.
     fn request_attach(&mut self) {}
+    /// Once a frame: whether any drive motor runs (a load or a save that
+    /// no screen shows). Not bus-visible.
+    fn drive_busy(&mut self, _on: bool) {}
     /// /RST.
     fn reset(&mut self) {}
     /// The card pulls /RES low (a slot's /RES is bidirectional on the IIgs

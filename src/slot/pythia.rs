@@ -1254,6 +1254,10 @@ impl SlotCard for Pythia {
         !self.killed && self.backend.wants_frame()
     }
 
+    fn drive_busy(&mut self, on: bool) {
+        self.backend.drive_busy(on);
+    }
+
     fn video_mode(&mut self, mode: u8) {
         if !self.killed { self.backend.video_mode(mode); }
     }

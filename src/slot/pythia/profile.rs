@@ -214,9 +214,10 @@ pub struct Keyboard {
     still: (Option<Frame>, u32),
 }
 
-/// Looks in a row that must match for the screen to count as settled (as
-/// `settle`'s rule).
-const STILL_LOOKS: u32 = 4;
+/// Matching looks in a row (one a wait slice) for the screen to count as
+/// settled: a second of stillness, as `settle` asks, so a load's pause
+/// between screens isn't taken for the end (mailbox #88).
+const STILL_LOOKS: u32 = (1000 / super::machine::WAIT_SLICE.as_millis()) as u32;
 
 impl Profile for Keyboard {
     type Act = KeyAct;
@@ -253,7 +254,7 @@ impl Profile for Keyboard {
         let Some(frame) = env.look().0 else { return Some("nothing to watch (no screen)") };
         let same = self.still.0.as_ref().is_some_and(|p| same_screen(p, &frame));
         self.still = (Some(frame), if same { self.still.1 + 1 } else { 1 });
-        (self.still.1 >= STILL_LOOKS).then_some("the screen settled")
+        (self.still.1 > STILL_LOOKS).then_some("the screen settled")
     }
 }
 
@@ -263,6 +264,8 @@ impl Profile for Keyboard {
 pub struct Applesoft {
     sight: Sight,
     hands: Hands,
+    /// During a wait: polls so far (it reads the card every 5th).
+    polls: u32,
 }
 
 impl Profile for Applesoft {
@@ -316,11 +319,15 @@ impl Profile for Applesoft {
         self.hands.execute(env, act)
     }
 
-    fn settled(&mut self, env: &mut dyn Env, _first: bool) -> Option<&'static str> {
-        // Not running, and at the ] prompt (Observe's own run-state check).
-        let mode = env.look().1;
-        let rows = read_text_page(env, mode).ok()?;
-        applesoft_state(env, &rows).ok()?.starts_with("stopped at the ] prompt").then_some("the program stopped at the ] prompt")
+    fn settled(&mut self, env: &mut dyn Env, first: bool) -> Option<&'static str> {
+        // The input hook waiting for a key: at the ] prompt, or a program at
+        // GET/INPUT, where the agent must act. Every 250 ms, one read: a
+        // long wait mustn't bury the audit log (mailbox #88).
+        if first { self.polls = 0; }
+        self.polls += 1;
+        if (self.polls - 1) % 5 != 0 { return None; }
+        let waiting = read_mem(env, crate::pythia_host::WAITING as u32, 1).ok()?;
+        (waiting.first() == Some(&0xFF)).then_some("Applesoft is waiting for a key (at ] or GET/INPUT)")
     }
 }
 
