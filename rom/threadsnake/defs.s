@@ -124,8 +124,8 @@ srt_b      = $032C58        ; the other run buffer (4),
 srt_n      = $032C5C        ; how many, the width merged,
 srt_w      = $032C5E
 srt_i      = $032C60        ; and where each merge is (6 words)
-MR_ROWS    = 7              ; methods.s: types with methods (MR_*)
-MT_NAMES   = 75             ; and the names they use (objects.s mt_names)
+MR_ROWS    = 8              ; methods.s: types with methods (MR_*)
+MT_NAMES   = 78             ; and the names they use (objects.s mt_names)
 mt_grid    = $032C70        ; methods.s: per type row, per method name: entry + 1
 cp_kwtop   = mt_grid + MR_ROWS*MT_NAMES ; cp_args: keyword names in cp_kwn (nested calls'
 cp_kwn     = cp_kwtop + 2   ; after their caller's), 2 bytes each
@@ -195,7 +195,10 @@ py_brep    = py_vbl + 2             ; calls.s ts_brepr: a full capture is its st
 py_brs     = py_brep + 2            ; and its S, gc_tmpn and rp_head to go
 py_brg     = py_brs + 2             ; back to
 py_brh     = py_brg + 2
-TS_STATE_END = py_brh + 2
+vm_gens    = py_brh + 2             ; gens.s: the running generators, the
+                                    ; innermost first (linked by their b cell)
+gn_mode    = vm_gens + 4            ; gens.s: how a builtin's resume ends (GM_*)
+TS_STATE_END = gn_mode + 2
         .assert mt_grid + MR_ROWS*MT_NAMES <= cp_kwtop, "the method grid runs into cp_kwn"
         .assert TS_STATE_END <= nm_text, "Tier 1's state runs into the name text"
         .assert nm_next + NM_MAX*2 <= lx_tok0, "the name chains run into Tier 1's state"
@@ -362,7 +365,8 @@ TY_HTAB    = 14             ; +4 mask, +6 the fill to resize at, +8 the slots
 TY_BOUND   = 15             ; +4 a method cell, +8 its self: [].append
 TY_VIEW    = 16             ; +4 kind (int: 0 keys, 1 values, 2 items), +8 the dict
 TY_CELL    = 17             ; +4 a closure's variable (0: unbound)
-TY_N       = 18
+TY_GEN     = 18             ; gens.s: laid out as TY_ITER, kind IT_GEN
+TY_N       = 19
 ; code object fields
 CO_VERSION = 4              ; bytecode format version (byte)
 CO_NARGS   = 5
@@ -389,6 +393,8 @@ CO_CONSTS  = 24             ; then: the constants (4 bytes each), the
 TS_BC_VERSION = 2
 CF_VARARGS = $01            ; a *args parameter (local CO_NARGS + CO_KWONLY)
 CF_VARKW   = $02            ; a **kwargs parameter (the local after it)
+CF_GEN     = $04            ; a generator function (it yields): a call
+                            ; makes a generator (gens.s)
 ; function object fields
 FN_CODE    = 4
 FN_ATTRS   = 8              ; a dict of attributes (0: none)
@@ -479,7 +485,9 @@ KW_FOR     = 16
 KW_IN      = 17
 KW_IS      = 18
 KW_LAMBDA  = 19
+KW_FROM    = 22
 KW_DEL     = 30
+KW_YIELD   = 31
 KW_NONLOCAL = 32
 KW_N       = 35             ; every Python keyword is reserved
 BI_N       = 45             ; builtins, named after the keywords
@@ -596,7 +604,12 @@ OP_MAKE_CELLS = 55          ; u16: a tuple constant's slots get new cells
                             ; ($FFFF: none)
 OP_PYDONE  = 56             ; the code a Pythia EXEC/EVAL ran is done (T3-HOOK)
                             ; (pythia.s): its capture and error hook end
-OP_COUNT   = 57
+OP_YIELD_VALUE = 57         ; [v] -> (suspended); resumed: [the sent value]
+OP_GENRET  = 58             ; [v] -> a generator's return (cp_finish
+                            ; makes its RETURNs these): it is finished
+OP_SEND    = 59             ; u16: [it v] -> [it it.send(v)], or [the
+                            ; value it returned] and a jump (yield from)
+OP_COUNT   = 60
 CX_DICT    = $01            ; CALL_EX: keyword arguments in a dict
 CX_METHOD  = $02            ; [m self list ...], as LOAD_METHOD leaves them
 CX_PAIR    = $04            ; DICT_MERGE: one keyword k=v (k a str)

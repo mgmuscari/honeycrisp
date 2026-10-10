@@ -100,9 +100,9 @@ vm_push:
         and #$00FF
         cmp bi_argc
         bne @slow
-        ldy #CO_KWONLY          ; (and CO_FLAGS' CF_VARARGS, CF_VARKW)
-        lda [p1],y
-        and #$03FF
+        ldy #CO_KWONLY          ; (and CO_FLAGS' CF_VARARGS, CF_VARKW,
+        lda [p1],y              ; CF_GEN)
+        and #$07FF
         bne @slow
         ldx #$0000
         ldy #FR_LOCALS
@@ -132,6 +132,15 @@ vm_push:
         bra @arg
         bra @cells
 @slow:  jsr vm_bind             ; (calls.s)
+        ldy #CO_FLAGS           ; a generator function: the frame is a
+        lda [p1],y              ; new generator's (gens.s)
+        and #CF_GEN
+        beq @cells
+        ldy #CO_NCELL
+        lda [p1],y
+        beq @gen
+        jsr vm_cells
+@gen:   jmp gen_make
 @cells: ldy #CO_NCELL           ; (and CO_NFREE)
         lda [p1],y
         beq @save
@@ -292,7 +301,8 @@ vm_ops: .word op_load_const & $FFFF, op_load_global & $FFFF
         .word op_star_extend & $FFFF, op_dict_merge & $FFFF
         .word op_load_deref & $FFFF, op_store_deref & $FFFF
         .word op_delete_deref & $FFFF, op_make_cells & $FFFF
-        .word op_pydone & $FFFF
+        .word op_pydone & $FFFF, op_yield_value & $FFFF
+        .word op_genret & $FFFF, op_send & $FFFF
         .assert * - vm_ops = OP_COUNT * 2, "an opcode without a handler"
 
 ; Advance vm_ip by 1, 2 or 3 and dispatch.
@@ -814,6 +824,7 @@ vm_done:
 ; today, the sorts in progress put their lists back.
 ; Entry A16 I16; exit A16 I16. A, X, Y, t0, t1, p2 clobbered.
 vm_discard:
+        jsr gen_discard         ; (gens.s: they are all finished)
         jmp ds_restore
 
 ; A builtin's tail call (mailbox #23): the function tc_fn, called with the
@@ -842,7 +853,10 @@ vm_tail:
         sta f:tc_fn+2
         lda [t0]                ; a code object (exec, eval, pythia.s):
         and #$00FF              ; run it, with no arguments
-        cmp #TY_CODE
+        cmp #TY_GEN
+        bne @ngen
+        jmp gen_call            ; (a generator: next(), send(), gens.s)
+@ngen:  cmp #TY_CODE
         bne @fn
         stz bi_argc
         lda p2
@@ -1029,7 +1043,7 @@ op_for_iter:
 @nov:   bne @frame
         jsr vm_drop             ; done
         jmp op_jump
-@frame: jmp ts_frame_needed     ; (T2: push the generator's frame)
+@frame: jmp gen_for             ; (a generator: its frame runs, gens.s)
 
 ; [a b ... n] -> [[a, b, ... n]]; the items stay roots until then.
 op_build_list:

@@ -251,6 +251,7 @@ mt_names:
         .byte 19,"intersection_update", 17,"difference_update"
         .byte 27,"symmetric_difference_update"
         .byte 6,"strict", 4,"base", 6,"rsplit", 8,"fromkeys"
+        .byte 4,"send", 5,"close", 5,"throw"
         .byte 0
 
 ; ---- integers -------------------------------------------------------------
@@ -1424,6 +1425,8 @@ ts_typename:
         and #$00FF
         cmp #TY_ITER
         beq @iter
+        cmp #TY_GEN
+        beq @iter
         cmp #TY_VIEW
         beq @view
         asl a
@@ -1451,7 +1454,7 @@ ty_heap: .word ty_free & $FFFF, ty_str & $FFFF, ty_code & $FFFF
         .word 0, ty_list & $FFFF, ty_cells & $FFFF, ty_tuple & $FFFF
         .word ty_slice & $FFFF, ty_dict & $FFFF, ty_set & $FFFF
         .word ty_frozenset & $FFFF, ty_htab & $FFFF, ty_builtin & $FFFF
-        .word 0, ty_cell & $FFFF
+        .word 0, ty_cell & $FFFF, 0
         .assert * - ty_heap = TY_N * 2, "a heap type without a name"
 ty_cell: .byte "cell",0
 vw_names: .word ty_dkeys & $FFFF, ty_dvalues & $FFFF, ty_ditems & $FFFF
@@ -1651,7 +1654,10 @@ ts_print_value:
         bne @nseq
 @seq:   jmp seq_print
 @nseq:
-        cmp #TY_FUNC
+        cmp #TY_GEN
+        bne @ngen
+        jmp gen_print           ; (gens.s)
+@ngen:  cmp #TY_FUNC
         bne @gen
         ldx #s_function & $FFFF ; <function QUALNAME>
         jsr ts_puts

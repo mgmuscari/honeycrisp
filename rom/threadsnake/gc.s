@@ -315,6 +315,11 @@ gc_roots:
         lda f:ds_list+2
         sta t0+2
         jsr gc_mark
+        lda f:vm_gens           ; the running generators (gens.s)
+        sta t0
+        lda f:vm_gens+2
+        sta t0+2
+        jsr gc_mark
         lda gc_root
         sta t0
         lda gc_root+2
@@ -477,7 +482,7 @@ gc_drain:
 @x:     rts
 
 ; Per heap type: 1 when gc_contents has something to mark inside it.
-gc_scans: .byte 0, 0, 1, 1, 1, 0, 1, 1, 0, 1, 1, 1, 1, 1, 0, 1, 1, 1
+gc_scans: .byte 0, 0, 1, 1, 1, 0, 1, 1, 0, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1
         .assert * - gc_scans = TY_N, "a heap type the collector does not know"
 
 ; Mark the contents of the object at p1 (a type gc_scans says has some).
@@ -514,7 +519,10 @@ gc_contents:
         ldy #CO_CONSTS
         bra gc_cells
 @iter:  cmp #TY_ITER
-        bne @list
+        beq @it
+        cmp #TY_GEN             ; (a generator: its frame, the next running
+        bne @list               ; one, its code, a default)
+@it:
         ldy #8                  ; an iterator: a, b, c, d
         lda #24
         bra gc_cells

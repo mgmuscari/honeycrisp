@@ -556,6 +556,8 @@ ts_typecell:
 @heap:  jsr ts_type
         cmp #TY_ITER
         beq @iter
+        cmp #TY_GEN
+        beq @iter
         cmp #TY_VIEW
         beq @view
         asl a
@@ -584,7 +586,7 @@ ty_tcells:
         .word 0, C_BUILTIN+4*BI_RANGE, 0, C_BUILTIN+4*BI_LIST, 0
         .word C_BUILTIN+4*BI_TUPLE, C_BUILTIN+4*BI_SLICE, C_BUILTIN+4*BI_DICT
         .word C_BUILTIN+4*BI_SET, C_BUILTIN+4*BI_FROZENSET, 0
-        .word C_TYPEX+4*TX_BUILTIN, 0, 0
+        .word C_TYPEX+4*TX_BUILTIN, 0, 0, 0
         .assert * - ty_tcells = TY_N * 2, "a heap type without its type cell"
 ; Per iterator kind: its type cell (enumerate, zip and reversed are
 ; builtins).
@@ -596,7 +598,7 @@ it_tcell:
         .word C_BUILTIN+4*BI_ENUMERATE, C_BUILTIN+4*BI_ZIP
         .word C_BUILTIN+4*BI_REVERSED, C_TYPEX+4*(TX_ITER+IT_REVLIST)
         .word C_TYPEX+4*(TX_ITER+IT_RDICT), C_TYPEX+4*(TX_ITER+IT_RDVALUES)
-        .word C_TYPEX+4*(TX_ITER+IT_RDITEMS)
+        .word C_TYPEX+4*(TX_ITER+IT_RDITEMS), C_TYPEX+4*(TX_ITER+IT_GEN)
         .assert * - it_tcell = IT_N * 2, "an iterator kind without its type cell"
 
 ; The other types (C_TYPEX + 4k): their names.
@@ -673,12 +675,43 @@ bi_next:
         jsr ts_type
         cmp #TY_ITER
         beq @it
+        cmp #TY_GEN
+        beq @gen
         lda t0
         sta err_a
         lda t0+2
         sta err_a+2
         ldx #e_notiter2 & $FFFF
         jmp ts_raise
+@gen:   lda t0                  ; a generator: vm_done resumes it (gens.s)
+        sta f:tc_fn
+        lda t0+2
+        sta f:tc_fn+2
+        lda #C_NONE             ; (it is sent None)
+        sta r0
+        stz r0+2
+        lda #GM_NEXT
+        ldx bi_argc
+        cpx #2
+        bne @mode
+        lda #1                  ; its default, kept in it meanwhile
+        jsr mt_arg
+        lda t0
+        sta t1
+        lda t0+2
+        sta t1+2
+        lda #0
+        jsr mt_arg              ; (t0: the generator again)
+        ldy #GN_DFLT
+        lda t1
+        sta [t0],y
+        iny
+        iny
+        lda t1+2
+        sta [t0],y
+        lda #GM_NEXTD
+@mode:  sta f:gn_mode
+        rts
 @it:    jsr ts_next
         bcs @x
         tax

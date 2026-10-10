@@ -40,7 +40,7 @@ bi_rs_set:
 ; Per heap type: 1 when iterating it starts afresh each time (str, range,
 ; list, tuple, dict, set, frozenset, a dict's view).
 rs_rerun:
-        .byte 0, 1, 0, 0, 0, 1, 0, 1, 0, 1, 0, 1, 1, 1, 0, 0, 1, 0
+        .byte 0, 1, 0, 0, 0, 1, 0, 1, 0, 1, 0, 1, 1, 1, 0, 0, 1, 0, 0
         .assert * - rs_rerun = TY_N, "a heap type without its rerun flag"
         .assert TY_STR = 1, "rs_rerun's order"
         .assert TY_RANGE = 5, "rs_rerun's order"
@@ -122,7 +122,7 @@ it_native:
 IN_D       = 2              ; it_natv: as its d cell says
 ; Per iterator kind: 1 native, 0 not, IN_D by the d cell (enumerate, zip).
 it_natv:
-        .byte 1, 1, 1, 1, 1, 1, 1, 1, IN_D, IN_D, 1, 1, 1, 1, 1
+        .byte 1, 1, 1, 1, 1, 1, 1, 1, IN_D, IN_D, 1, 1, 1, 1, 1, 0
         .assert * - it_natv = IT_N, "an iterator kind without its native flag"
         .assert IT_ENUM = 8, "it_natv's order"
         .assert IT_ZIP = 9, "it_natv's order"

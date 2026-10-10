@@ -40,6 +40,8 @@ ts_init:
         sta f:py_live
         sta f:py_inexec  ; T3-HOOK
         sta f:py_attreq
+        sta f:vm_gens           ; (no generator runs)
+        sta f:vm_gens+2
         jsr nm_init
         jsr ts_prelude_run
         lda #TS_MAGIC
@@ -573,6 +575,8 @@ e_parens: .byte "SyntaxError: too many nested parentheses",0
 e_break: .byte "SyntaxError: 'break' outside loop",0
 e_continue: .byte "SyntaxError: 'continue' not properly in loop",0
 e_return: .byte "SyntaxError: 'return' outside function",0
+e_yieldout: .byte "SyntaxError: 'yield' outside function",0
+e_yieldcomp: .byte "SyntaxError: 'yield' inside a comprehension",0
 e_dupparam: .byte "SyntaxError: duplicate argument '",1,"' in function definition",0
 e_indent: .byte "IndentationError: unexpected indent",0
 e_dedent: .byte "IndentationError: unindent does not match any outer indentation level",0

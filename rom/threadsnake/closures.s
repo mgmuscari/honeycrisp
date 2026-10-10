@@ -28,8 +28,39 @@ op_len: .byte 3, 3, 3, 3, 3, 1, 1, 1, 1, 2   ; LOAD_CONST .. BINARY
         .byte 3, 1, 3, 3, 3, 1, 1, 3, 1, 3   ; MAKE_FUNCTION .. DELETE_FAST
         .byte 3, 1, 2, 3, 3, 3, 2, 2, 2, 3   ; UNPACK_SEQUENCE .. LOAD_ATTR
         .byte 3, 2, 2, 2, 3, 3, 1, 1, 1, 2   ; LOAD_METHOD .. CALL_EX
-        .byte 2, 2, 3, 3, 3, 3, 1            ; STAR_EXTEND .. PYDONE
+        .byte 2, 2, 3, 3, 3, 3, 1, 1, 1, 3   ; STAR_EXTEND .. SEND
         .assert * - op_len = OP_COUNT, "an opcode without its length"
+
+; A generator function's RETURNs become GENRETs (cp_finish): its code
+; is known to be one only once a yield has been read.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+cp_genret:
+        lda cu_name
+        and #CF_GEN<<12
+        beq @x
+        ldy cu_code0
+@w:     cpy cu_code
+        bcs @x
+        tyx
+        lda f:cp_code & $FF0000,x
+        and #$00FF
+        cmp #OP_RETURN
+        bne @len
+        M8
+        lda #OP_GENRET
+        sta f:cp_code & $FF0000,x
+        M16
+        lda #OP_RETURN
+@len:   tax
+        lda op_len,x
+        and #$00FF
+        sta cp_t
+        tya
+        clc
+        adc cp_t
+        tay
+        bra @w
+@x:     rts
 
 ; The unit's names, at its end (cp_finish, a function's unit): which
 ; locals are cells (cp_fcells), which names are free (cp_fnames), its

@@ -14,6 +14,7 @@ br_a    = $0008FA           ; A in and out (16 bits)
 br_x    = $0008FC           ; X out (8 bits)
 br_vbl  = $0008FD           ; br_attkey: $C019 bit 7 as last seen
 br_fn   = $0008FE           ; index into br_tab
+        .assert br_vbl = br_x + 1 && br_fn = br_vbl + 1, "a 16-bit word over br_vbl"
 
 BR_COUT  = br_cout & $FFFF
 BR_RDKEY = br_rdkey & $FFFF

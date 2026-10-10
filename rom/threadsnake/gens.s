@@ -1,0 +1,519 @@
+; =====================================================================
+; Generators (T2 unit 5). Calling a generator function (CF_GEN) binds
+; its frame as any call does, then gives a generator object instead of
+; running it: TY_GEN, laid out as an iterator (kind IT_GEN, so ts_next
+; dispatches it), a = the frame (0: finished), b = the next running
+; generator, c = its code, d = next()'s default while it is resumed;
+; +6 its state (GS_*) and the mode it was resumed in (GM_*, high byte).
+;
+; A generator runs in the same dispatch loop: FOR_ITER, next(), send()
+; and SEND (yield from) resume it by switching vm_fp to its frame, the
+; resumer's frame its FR_PREV for the while. YIELD_VALUE switches back,
+; pushing the value where the resumer said (its saved FR_SP) and going
+; on where it said (its saved FR_IP); GENRET (a generator's return)
+; finishes it and does what the mode says. Never by re-entering the VM.
+;
+; The running generators are a chain from vm_gens (a root), innermost
+; first, so YIELD_VALUE and GENRET find theirs, and vm_discard finishes
+; them all (mailbox #7 T2-a): a generator an error went through is done.
+; =====================================================================
+
+GN_FRAME   = 8
+GN_NEXT    = 12
+GN_CODE    = 16
+GN_DFLT    = 20
+GN_STATE   = 6              ; GS_* | GM_* << 8
+GS_RUNNING = $01
+GS_STARTED = $02
+GM_FOR     = 0              ; FOR_ITER: done, the iterator goes and it jumps
+GM_NEXT    = 2              ; next(g), g.send(v): done, StopIteration
+GM_NEXTD   = 4              ; next(g, default): done, the default
+GM_SEND    = 6              ; SEND: done, the value returned, and a jump
+
+; vm_push's end for a generator function: its frame p0 (bound, cells
+; made) becomes a new generator's, which is the call's result.
+; Entry A16 I16, p0 = the frame, p1 = the code (gc_root), t2 = the
+; stack's start in it; exit: to vm_next.
+gen_make:
+        ldy #FR_PREV            ; detached: no resumer yet
+        lda #$0000
+        sta [p0],y
+        iny
+        iny
+        sta [p0],y
+        ldy #CO_BC              ; it starts at its bytecode's start
+        lda [p1],y
+        ldy #FR_IP
+        sta [p0],y
+        lda t2
+        ldy #FR_SP
+        sta [p0],y
+        jsr gc_hold             ; (the frame)
+        lda #24
+        ldx #TY_GEN
+        jsr ts_alloc
+        lda #IT_GEN
+        ldy #4
+        sta [p0],y
+        lda #$0000
+        ldy #GN_STATE
+        sta [p0],y
+        ldy #GN_NEXT
+@z:     sta [p0],y
+        iny
+        iny
+        cpy #24
+        bcc @z
+        ldy #GN_CODE
+        lda p1
+        sta [p0],y
+        iny
+        iny
+        lda p1+2
+        sta [p0],y
+        lda #0
+        jsr hd_t0               ; (iters.s) t0 = the frame
+        jsr gc_drop
+        ldy #GN_FRAME
+        lda t0
+        sta [p0],y
+        iny
+        iny
+        lda t0+2
+        sta [p0],y
+        lda p0
+        sta r0
+        lda p0+2
+        sta r0+2
+        jmp vm_done
+
+; ts_next for a generator: a frame must run (the third outcome).
+nx_gen: lda #$0001
+        clc
+        rts
+
+; FOR_ITER met the generator t0 (on the stack, under nothing): resume
+; it; its yield comes back after the FOR_ITER, its end at its target.
+; Entry A16 I16, vm_ip at the FOR_ITER; exit: to vm_next.
+gen_for:
+        lda vm_ip
+        clc
+        adc #3
+        sec
+        sbc vm_co
+        ldy #FR_IP
+        sta [vm_fp],y
+        lda vm_sp
+        sec
+        sbc vm_fp
+        ldy #FR_SP
+        sta [vm_fp],y
+        lda #C_NONE
+        sta t1
+        stz t1+2
+        lda #GM_FOR
+        bra gen_resume
+
+; A builtin asked to resume the generator t0 (vm_tail: next(), send()):
+; the value comes back in the call's place. r0 = the value sent (None
+; for next()), gn_mode how it ends.
+; Entry A16 I16, bi_base the callee's slot; exit: to vm_next.
+gen_call:
+        lda vm_ip               ; (past the call already)
+        sec
+        sbc vm_co
+        ldy #FR_IP
+        sta [vm_fp],y
+        lda f:bi_base
+        sec
+        sbc vm_fp
+        ldy #FR_SP
+        sta [vm_fp],y
+        lda r0
+        sta t1
+        lda r0+2
+        sta t1+2
+        lda f:gn_mode
+; Resume the generator t0 in mode A, sending t1 (None, or send()'s). The
+; resumer (vm_fp) has saved where a yield comes back to.
+; Entry A16 I16; exit: to vm_next.
+gen_resume:
+        xba
+        sta t3                  ; (the mode, high byte)
+        ldy #GN_FRAME+2
+        lda [t0],y
+        bne @live
+        lda t0                  ; finished: done at once, returning None,
+        sta p2                  ; in the resumer as it saved itself
+        lda t0+2
+        sta p2+2
+        jsr gen_into
+        lda #C_NONE
+        sta t0
+        stz t0+2
+        lda t3
+        xba
+        jmp gen_end
+@live:  ldy #GN_STATE
+        lda [t0],y
+        bit #GS_RUNNING
+        beq @idle
+        ldx #e_genrunning & $FFFF
+        jmp ts_raise
+@idle:  bit #GS_STARTED
+        bne @depth
+        lda t1+2                ; just started: only None can be sent
+        bne @nonone
+        lda t1
+        cmp #C_NONE
+        beq @depth
+@nonone:
+        ldx #e_gensend & $FFFF
+        jmp ts_raise
+@depth: lda vm_depth
+        cmp vm_limit
+        bcc @go
+        ldx #e_recursion & $FFFF
+        jmp ts_raise
+@go:    ldy #GN_STATE
+        lda [t0],y
+        and #GS_STARTED
+        pha                     ; (was it?)
+        ora #GS_RUNNING|GS_STARTED
+        ora t3
+        sta [t0],y
+        ldy #GN_NEXT            ; on the chain of running ones
+        lda f:vm_gens
+        sta [t0],y
+        iny
+        iny
+        lda f:vm_gens+2
+        sta [t0],y
+        lda t0
+        sta f:vm_gens
+        lda t0+2
+        sta f:vm_gens+2
+        ldy #GN_FRAME           ; p2 = its frame, the resumer its FR_PREV
+        lda [t0],y
+        sta p2
+        iny
+        iny
+        lda [t0],y
+        sta p2+2
+        ldy #FR_PREV
+        lda vm_fp
+        sta [p2],y
+        iny
+        iny
+        lda vm_fp+2
+        sta [p2],y
+        inc vm_depth
+        lda p2
+        sta vm_fp
+        lda p2+2
+        sta vm_fp+2
+        jsr gen_into
+        pla
+        beq @first
+        lda t1                  ; the yield's value: what was sent
+        sta r0
+        lda t1+2
+        sta r0+2
+        jsr vm_push_r0
+@first: jmp vm_next
+
+; Run the frame vm_fp from where it saved itself (FR_IP, FR_SP).
+; Entry A16 I16; exit A16 I16. A, Y clobbered.
+gen_into:
+        ldy #FR_CODE
+        lda [vm_fp],y
+        sta vm_co
+        iny
+        iny
+        lda [vm_fp],y
+        sta vm_co+2
+        jsr vm_regs
+        ldy #FR_IP
+        lda [vm_fp],y
+        clc
+        adc vm_co
+        sta vm_ip
+        lda vm_co+2
+        sta vm_ip+2
+        ldy #FR_SP
+        lda [vm_fp],y
+        clc
+        adc vm_fp
+        sta vm_sp
+        lda vm_fp+2
+        sta vm_sp+2
+        rts
+
+; Leave the running generator (vm_gens, its frame vm_fp) for its
+; resumer: off the chain, not running; vm_fp = the resumer, run from
+; where it saved itself. A = 0: finished (its frame dropped), else
+; suspended. Returns p2 = the generator.
+; Entry A16 I16; exit A16 I16. A, Y clobbered.
+gen_leave:
+        pha
+        lda f:vm_gens
+        sta p2
+        lda f:vm_gens+2
+        sta p2+2
+        ldy #GN_NEXT
+        lda [p2],y
+        sta f:vm_gens
+        lda #$0000
+        sta [p2],y
+        iny
+        iny
+        lda [p2],y
+        sta f:vm_gens+2
+        lda #$0000
+        sta [p2],y
+        ldy #GN_STATE
+        lda [p2],y
+        and #$FFFF-GS_RUNNING
+        sta [p2],y
+        pla
+        bne @susp
+        ldy #GN_FRAME           ; finished
+        sta [p2],y
+        iny
+        iny
+        sta [p2],y
+@susp:  dec vm_depth
+        ldy #FR_PREV            ; the resumer
+        lda [vm_fp],y
+        tax
+        iny
+        iny
+        lda [vm_fp],y
+        pha
+        lda #$0000              ; (detached again)
+        sta [vm_fp],y
+        dey
+        dey
+        sta [vm_fp],y
+        pla
+        sta vm_fp+2
+        stx vm_fp
+        jmp gen_into
+
+; [v] -> the generator stops here; v goes to its resumer.
+op_yield_value:
+        jsr vm_pop_t0
+        lda vm_ip
+        inc a
+        sec
+        sbc vm_co
+        ldy #FR_IP
+        sta [vm_fp],y
+        lda vm_sp
+        sec
+        sbc vm_fp
+        ldy #FR_SP
+        sta [vm_fp],y
+        lda #1
+        jsr gen_leave
+        lda t0
+        sta r0
+        lda t0+2
+        sta r0+2
+        jsr vm_push_r0
+        jmp vm_next
+
+; [v] -> the generator has returned v: it is finished.
+op_genret:
+        jsr vm_pop_t0
+        lda #0
+        jsr gen_leave
+        ldy #GN_STATE
+        lda [p2],y
+        xba
+; The generator p2 ended, returning t0, in the resumer (as it saved
+; itself): what mode A (GM_*, low byte) says.
+; Entry A16 I16; exit: to vm_next.
+gen_end:
+        and #$00FF
+        tax
+        jmp (@how,x)
+@how:   .word @for & $FFFF, @next & $FFFF, @dflt & $FFFF, @send & $FFFF
+@for:   lda vm_ip               ; FOR_ITER's end: the iterator goes, and
+        sec                     ; to its target
+        sbc #3
+        sta vm_ip
+        jsr vm_drop
+        jmp op_jump
+@send:  lda vm_ip               ; SEND's end: the value in the delegate's
+        sec                     ; place, and to its target
+        sbc #3
+        sta vm_ip
+        jsr vm_drop
+        lda t0
+        sta r0
+        lda t0+2
+        sta r0+2
+        jsr vm_push_r0
+        jmp op_jump
+@dflt:  ldy #GN_DFLT            ; next(g, default)
+        lda [p2],y
+        sta r0
+        lda #$0000
+        sta [p2],y
+        iny
+        iny
+        lda [p2],y
+        sta r0+2
+        lda #$0000
+        sta [p2],y
+        jsr vm_push_r0
+        jmp vm_next
+@next:  lda t0+2                ; StopIteration, with the value when it
+        bne @val                ; isn't None
+        lda t0
+        cmp #C_NONE
+        bne @val
+        ldx #e_stop & $FFFF
+        jmp ts_raise
+@val:   lda t0                  ; (as tx_call's: printed piece by piece)
+        sta err_b
+        lda t0+2
+        sta err_b+2
+        jsr ts_err_begin
+        ldx #s_stopval & $FFFF
+        jsr ts_puts
+        lda err_b
+        sta t0
+        lda err_b+2
+        sta t0+2
+        jsr ts_print_whole
+        jmp ts_err_end
+s_stopval: .byte "StopIteration: ",0
+
+; [it v] -> [it r] when it yields r (on to the YIELD_VALUE after), or
+; [the value it returned] and a jump (u16) when it is done: yield from's
+; step. A native iterator steps natively (v must be None: there is no
+; send() for one before T4).
+op_send:
+        jsr vm_pop_t0
+        lda t0
+        sta t1
+        lda t0+2
+        sta t1+2
+        jsr vm_peek_t0
+        jsr ts_type
+        cmp #TY_GEN
+        beq @gen
+        jsr ts_next             ; (no generator inside: it steps natively)
+        bcc @done
+        jmp vm_push_r0_3
+@done:  lda #C_NONE
+        sta r0
+        stz r0+2
+        jsr vm_drop
+        jsr vm_push_r0
+        jmp op_jump
+@gen:   lda vm_ip
+        clc
+        adc #3
+        sec
+        sbc vm_co
+        ldy #FR_IP
+        sta [vm_fp],y
+        lda vm_sp
+        sec
+        sbc vm_fp
+        ldy #FR_SP
+        sta [vm_fp],y
+        lda #GM_SEND
+        jmp gen_resume
+
+; The program's frames are going (vm_discard): every running generator
+; is finished, so resuming it again is StopIteration.
+; Entry A16 I16; exit A16 I16. A, Y, p2 clobbered.
+gen_discard:
+@l:     lda f:vm_gens+2
+        beq @x
+        sta p2+2
+        lda f:vm_gens
+        sta p2
+        ldy #GN_NEXT
+        lda [p2],y
+        sta f:vm_gens
+        iny
+        iny
+        lda [p2],y
+        sta f:vm_gens+2
+        lda #$0000
+        ldy #GN_STATE
+        sta [p2],y
+        ldy #GN_FRAME
+@z:     sta [p2],y
+        iny
+        iny
+        cpy #GN_CODE
+        bcc @z
+        bra @l
+@x:     lda #$0000
+        sta f:vm_gens
+        rts
+
+; Print the generator p2: <generator object QUALNAME> (no address).
+; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered (p1 kept).
+gen_print:
+        ldx #s_genobj & $FFFF
+        jsr ts_puts
+        lda p1+2
+        pha
+        lda p1
+        pha
+        ldy #GN_CODE
+        lda [p2],y
+        sta p1
+        iny
+        iny
+        lda [p2],y
+        sta p1+2
+        jsr fn_qual
+        pla
+        sta p1
+        pla
+        sta p1+2
+        lda #'>'
+        jmp ts_putc
+s_genobj: .byte "<generator object ",0
+
+; ---- methods ---------------------------------------------------------------
+
+; generator.send(v): resume it with v as the yield's value.
+gm_send:
+        jsr mt_one
+        lda #1
+        jsr mt_arg
+        lda t0
+        sta r0
+        lda t0+2
+        sta r0+2
+        lda #GM_NEXT
+gm_go:  sta f:gn_mode
+        lda #0
+        jsr mt_arg
+        lda t0                  ; (vm_done: vm_tail resumes it)
+        sta f:tc_fn
+        lda t0+2
+        sta f:tc_fn+2
+        rts
+
+; generator.close() / throw(): they raise into it, which needs T3.
+gm_close:
+        ldx #e_genclose & $FFFF
+        jmp ts_raise
+gm_throw:
+        ldx #e_genthrow & $FFFF
+        jmp ts_raise
+
+e_genrunning: .byte "ValueError: generator already executing",0
+e_gensend: .byte "TypeError: can't send non-None value to a just-started generator",0
+e_genclose: .byte "TypeError: generator.close() comes with exceptions (Threadsnake Tier 3)",0
+e_genthrow: .byte "TypeError: generator.throw() comes with exceptions (Threadsnake Tier 3)",0

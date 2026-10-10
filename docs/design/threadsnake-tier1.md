@@ -195,6 +195,8 @@ Process, from T1's review:
   by resetting S (`br_cut`), so it can never run a frame: an instance
   with `__repr__` shows there as `<Class object>`, and anything T4 adds to
   what printing leaves behind (a capture region) goes in `br_cut` too.
+  If `__repr__` frames ever run during a capture, `ts_brepr` must save
+  and restore `cap_n` and `TSF_CAPTURE` (mailbox #69).
 - **Restarts through CALL_EX (from T2, mailbox #17 U2-c):** CALL_EX
   rewrites its stack cells in place (the list becomes the arguments'
   tuple at `bi_base`+4, `calls.s`), so a T4 restart of a builtin called

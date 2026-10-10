@@ -2245,7 +2245,14 @@ cp_prefix:
 @k3:     cmp #T_LPAR
         bne @k3b
         jsr lx_next
-        lda #T_RPAR             ; (a) groups; (), (a,) and (a, b) are tuples
+        lda tk                  ; (yield ...)
+        cmp #T_KW+KW_YIELD
+        bne @par
+        jsr cp_yield
+        lda #T_RPAR
+        jsr cp_expect
+        brl cp_postfix
+@par:   lda #T_RPAR             ; (a) groups; (), (a,) and (a, b) are tuples
         ldx #OP_BUILD_TUPLE
         jsr cp_items
         brl cp_postfix
@@ -3415,10 +3422,15 @@ cp_is_const:
 @no:    clc
         rts
 
-; An expression list: a, b, c (or a trailing comma, a,) is a tuple.
+; An expression list: a, b, c (or a trailing comma, a,) is a tuple; or
+; a yield expression (a statement's, an assignment's value, return's).
 ; Entry A16 I16; exit A16 I16.
 cp_exprlist:
-        lda #0
+        lda tk
+        cmp #T_KW+KW_YIELD
+        bne @list
+        jmp cp_yield
+@list:  lda #0
         jsr cp_expr
 ; ...the first item already compiled.
 ; Entry A16 I16; exit A16 I16.
@@ -3994,6 +4006,71 @@ cp_pydone:
         jmp cp_emit
 @x:     rts
 
+; yield [EXPRLIST], or yield from EXPR: the unit becomes a generator
+; function (CF_GEN; cp_finish makes its RETURNs GENRETs). Its value is
+; what the generator is sent. yield from is CPython's loop:
+;       <EXPR> GET_ITER LOAD_CONST None
+;   L:  SEND E  YIELD_VALUE  JUMP L
+;   E:                          [the value the delegate returned]
+; Entry A16 I16, tk = yield; exit A16 I16.
+cp_yield:
+        lda cu_kind
+        cmp #CU_FUNC
+        beq @fn
+        ldx #e_yieldout & $FFFF
+        jml ts_raise_l
+@fn:    lda f:cp_cmapn          ; in a comprehension of this unit's?
+        beq @gen
+        tax
+        lda f:cp_cmap-2,x       ; (the newest entry: slot | level << 8)
+        xba
+        and #$007F
+        cmp f:cp_lvl
+        bne @gen
+        ldx #e_yieldcomp & $FFFF
+        jml ts_raise_l
+@gen:   lda cu_name
+        ora #CF_GEN<<12
+        sta cu_name
+        jsr lx_next
+        lda tk
+        cmp #T_KW+KW_FROM
+        beq @from
+        jsr cp_starts
+        bcs @val
+        lda #C_NONE             ; bare yield: None
+        sta t0
+        stz t0+2
+        jsr cp_load_const
+        bra @emit
+@val:   jsr cp_exprlist
+@emit:  lda #OP_YIELD_VALUE     ; (-1 +1: what it is sent)
+        jmp cp_emit
+@from:  jsr lx_next
+        lda #0
+        jsr cp_expr
+        lda #OP_GET_ITER
+        jsr cp_emit
+        lda #C_NONE
+        sta t0
+        stz t0+2
+        jsr cp_load_const
+        lda cu_code
+        pha                     ; L
+        lda #OP_SEND
+        ldx #$FFFF
+        jsr cp_emit_op16
+        pha                     ; E's patch
+        lda #OP_YIELD_VALUE
+        jsr cp_emit
+        lda 3,s
+        jsr cp_jump_back
+        pla
+        jsr cp_patch_here
+        pla
+        lda #-1                 ; [it v] -> [r]
+        jmp cp_stack
+
 ; Emit LOAD_CONST None; RETURN.
 ; Entry A16 I16; exit A16 I16.
 cp_return_none:
@@ -4157,6 +4234,7 @@ cp_unit_pop:
 ; bytecode). Returns p0 = the code object.
 ; Entry A16 I16; exit A16 I16. A, X, Y, p1, p2 clobbered.
 cp_finish:
+        jsr cp_genret           ; (closures.s)
         lda #$0000              ; (a module has no cells or free names, or
         sta f:cp_nf             ; parameters)
         sta f:cp_nc

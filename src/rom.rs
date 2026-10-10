@@ -24,6 +24,7 @@ rom_files!(
     "threadsnake/gc.s",
     "threadsnake/vm.s",
     "threadsnake/calls.s",
+    "threadsnake/gens.s",
     "threadsnake/builtins.s",
     "threadsnake/containers.s",
     "threadsnake/slices.s",
@@ -446,6 +447,22 @@ mod tests {
         type_line(&mut m, "");
         let s: Vec<String> = screen(&m).iter().map(|l| l.trim_end().to_string()).collect();
         assert!(s.iter().any(|l| l == "'four'"), "{s:#?}");
+    }
+
+    /// Mailbox #7 T2-a: an error inside a generator finishes it, so the
+    /// next resume (at the next prompt) is StopIteration.
+    #[test]
+    fn a_generator_that_raised_is_finished() {
+        let mut m = boot();
+        run(&mut m, 120);
+        for l in ["def g():", "    yield 1", "    1 // 0", "", "x = g()", "next(x)"] {
+            type_line(&mut m, l);
+        }
+        assert_eq!(reply(&m, "next(x)"), ["1"]);
+        type_line(&mut m, "next(x)");
+        assert_eq!(reply_text(&m, "next(x)"), "ZeroDivisionError: integer division or modulo by zero");
+        type_line(&mut m, "next(x)");
+        assert_eq!(reply(&m, "next(x)"), ["StopIteration"]);
     }
 
     #[test]

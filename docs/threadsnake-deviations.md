@@ -100,15 +100,16 @@ Pinned by `tests/threadsnake/sort_order_64.py`.
 lambda: its `__qualname__`, `<function outer.<locals>.inner>`); CPython
 adds ` at 0x...`, an address that differs from run to run anyway. The same
 holds for every object CPython prints with an address: iterators
-(`<list_iterator object>`), bound methods of the builtin types
-(`<built-in method append of list object>`), and the rest.
+(`<list_iterator object>`), generators (`<generator object
+outer.<locals>.g>`), bound methods of the builtin types (`<built-in
+method append of list object>`), and the rest.
 
 A code object (`compile()`'s) prints as `<code object>`, without the
 name, address, file and line CPython gives it.
 
 Pinned by `tests/threadsnake/funcrepr.py`,
-`tests/threadsnake/qualname_repr.py`, `tests/threadsnake/methodrepr.py`
-and `tests/threadsnake/coderepr.py`.
+`tests/threadsnake/qualname_repr.py`, `tests/threadsnake/methodrepr.py`,
+`tests/threadsnake/coderepr.py` and `tests/threadsnake/gen_repr.py`.
 
 ## exec() and eval() run in the session's globals
 
@@ -137,6 +138,16 @@ sentinel) comes in Threadsnake Tier 2`. One-argument `iter()` and
 `next()` are CPython's.
 
 Pinned by `tests/threadsnake/iter_sentinel.py`.
+
+## A generator's close() and throw() come in Tier 3
+
+Both raise an exception inside the generator (GeneratorExit, or the one
+given), which needs Tier 3's exceptions. Until then they stop with
+`TypeError: generator.close() comes with exceptions (Threadsnake Tier
+3)` (and `throw()`'s likewise). `next()`, `send()`, `for` and `yield
+from` are CPython's.
+
+Pinned by `tests/threadsnake/gen_close.py`.
 
 ## The @ operator comes in Tier 4
 
