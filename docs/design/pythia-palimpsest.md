@@ -97,6 +97,28 @@ The audit log records every EXEC and EVAL (its hash, length and verdict)
 before it runs. KILL stops a running exec through the same path as Ctrl-C,
 and sets the card's `KILLED` flag as today.
 
+As built (T2, after U3):
+- **Encoding.** PROPOSE kinds 7 EXEC and 8 EVAL (`len16`, then the
+  source) and 9 STATE. None needs a capability: full control. The driver
+  answers with RESULT as for every proposal; for EXEC and EVAL its data is
+  an `ExecResult` (three fields, each `len16` and bytes: the output, the
+  repr, the error line), for STATE the state as text.
+- **Audit.** When the card posts an EXEC or EVAL it logs `Code { seq,
+  kind, len, hash }` (FNV-1a of the source) beside `Proposed`; AUDIT_READ
+  shows it as kind 10. The verdict follows as for every proposal.
+- **KILL that can't be masked** (mailbox #5 R1, #9). Code can mask the
+  keyboard (`while True: poke(0xC010, 0)`), so Ctrl-C alone can't promise
+  a stop. If KILL comes while an EXEC, EVAL or STATE has no verdict yet,
+  the card waits half a second (`KILL_RESET_TICKS`) for the driver to write
+  `KILL_ACK` ($5A) to the KILL register, which it does once it has stopped
+  the code and is back at `>>>`. Otherwise the card pulls /RES
+  (`SlotCard::reset_line`; the emulator samples it once a frame, marked
+  NOT-FROM-SCHEMATIC) and logs `KillReset`. A reset the card caused
+  leaves `KILLED` latched; only an external /RST (Ctrl-Reset, power)
+  clears it. Code written against the card could forge the ack; code that
+  only masks the keyboard can't. A KILL with no code outstanding acts as
+  before (no reset).
+
 ### P3. The driver, in Threadsnake: a `pythia` module
 
 The driver is Threadsnake source in ROM bank `$FC`, compiled once, when it's
@@ -182,6 +204,15 @@ use the mouse". P5 finishes it end to end:
   - The Applesoft and Keyboard profiles keep the mediated policy unchanged.
   - Full control applies only with the Palimpsest profile and Palimpsest's
     driver.
+  - It also gives up the ai-card review's KILL history quarantine
+    (finding #6): planted code can survive /RST and ring KEEP, because in
+    Palimpsest mode the code-equivalent capability is always granted
+    (mailbox #5 R3).
+- **Hardware uncertainty (the card's /RES):** on a real IIgs the $FFFC
+  vector pull and the first opcode at $00:D000 need /RES to return the
+  language card to ROM reads. That is believed true (the Mega II and FPI
+  as on a IIe) but not checked against a schematic; the emulator's reset
+  does it (mailbox #9).
 - **P1 changes no behaviour except the one named in P1** (cancel and KILL
   checked at every transition). It's a refactor: every existing ai_card
   test and agent behaviour stays as it is, and the transitions record is

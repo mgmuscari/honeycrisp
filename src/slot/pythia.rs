@@ -114,6 +114,9 @@ fn mandatory_denied(a: &Action) -> bool {
         Action::WriteMem { addr, data } => mem(*addr, data.len()),
         Action::SoftSwitch { addr, .. } => !is_display_switch(*addr),
         Action::KeyInject(_) | Action::MouseTo { .. } | Action::ToolboxCall { .. } => false,
+        // Full control (docs/design/pythia-palimpsest.md): the code runs in
+        // the driver's language, which has no deny set of its own.
+        Action::Exec { .. } | Action::Eval { .. } | Action::State => false,
     }
 }
 /// Why the card refused a proposal: the `value` of the denied verdict it
@@ -126,6 +129,14 @@ pub mod refusal {
 
 /// The only value KILL acts on, so a stray write can't fire it.
 pub const KILL_KEY: u8 = 0xA5;
+/// Written to KILL by a driver that stopped what it was running and is
+/// back at its prompt: the card then doesn't reset the machine (P2,
+/// mailbox #5 R1). Code written against the card could forge it; code
+/// that merely masks the keyboard doesn't.
+pub const KILL_ACK: u8 = 0x5A;
+/// How long after a KILL during an EXEC/EVAL/STATE the card waits for
+/// KILL_ACK before it asserts /RES.
+pub const KILL_RESET_TICKS: u64 = crate::timing::TICKS_PER_SECOND / 2;
 pub const MAILBOX: usize = 16 * 1024;
 pub const PAGE: usize = 0x800;
 
@@ -220,7 +231,10 @@ pub mod error {
     pub const LATCHED: u8 = 9;
 }
 
-/// The closed action vocabulary of agent mode. There is no "run code".
+/// The action vocabulary of agent mode. Closed for the mediated targets
+/// (Applesoft, the keyboard): there, nothing runs code. Palimpsest's
+/// driver (docs/design/pythia-palimpsest.md, P2) adds full control: EXEC,
+/// EVAL and STATE.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     ReadMem { addr: u32, len: u16 },
@@ -232,13 +246,22 @@ pub enum Action {
     ToolboxCall { call: u16, params: Vec<u8> },
     /// Move the pointer to (x, y) in display pixels, button state.
     MouseTo { x: u16, y: u16, button: bool },
+    /// Run Threadsnake statements in the session's globals; the verdict's
+    /// data is an `ExecResult`.
+    Exec { source: Vec<u8> },
+    /// Evaluate a Threadsnake expression; `ExecResult::repr` has its repr.
+    Eval { source: Vec<u8> },
+    /// The session's state as text: its globals and their types, the last
+    /// output, the display mode, the text page (the verdict's data).
+    State,
 }
 
 impl Action {
     /// PROPOSE payload: kind byte, then the fields little-endian.
     /// 1 READ_MEM addr24 len16 · 2 WRITE_MEM addr24 len16 data ·
     /// 3 SOFT_SWITCH addr16 rw(0 read, 1 write) value · 4 KEY_INJECT key ·
-    /// 5 TOOLBOX_CALL call16 params · 6 MOUSE_TO x16 y16 button
+    /// 5 TOOLBOX_CALL call16 params · 6 MOUSE_TO x16 y16 button ·
+    /// 7 EXEC len16 source · 8 EVAL len16 source · 9 STATE
     pub fn encode(&self) -> Vec<u8> {
         let a24 = |a: u32| [a as u8, (a >> 8) as u8, (a >> 16) as u8];
         match self {
@@ -255,8 +278,57 @@ impl Action {
             Action::MouseTo { x, y, button } => {
                 [&[6][..], &x.to_le_bytes(), &y.to_le_bytes(), &[*button as u8]].concat()
             }
+            Action::Exec { source } => [&[7][..], &(source.len() as u16).to_le_bytes(), source].concat(),
+            Action::Eval { source } => [&[8][..], &(source.len() as u16).to_le_bytes(), source].concat(),
+            Action::State => vec![9],
         }
     }
+
+    /// The source an EXEC or EVAL runs.
+    pub fn source(&self) -> Option<&[u8]> {
+        match self {
+            Action::Exec { source } | Action::Eval { source } => Some(source),
+            _ => None,
+        }
+    }
+}
+
+/// What an EXEC or EVAL left, in its verdict's data: three fields, each a
+/// u16 length (little-endian) and its bytes: what it printed, the
+/// expression's repr (EVAL), and the error's line if one was raised
+/// (CPython's last line, `NameError: name 'y' is not defined`). A driver
+/// short of room cuts the output first.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExecResult {
+    pub output: Vec<u8>,
+    pub repr: Vec<u8>,
+    pub error: Vec<u8>,
+}
+
+impl ExecResult {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut v = Vec::new();
+        for f in [&self.output, &self.repr, &self.error] {
+            v.extend((f.len() as u16).to_le_bytes());
+            v.extend(f.iter());
+        }
+        v
+    }
+
+    pub fn decode(mut d: &[u8]) -> Option<ExecResult> {
+        let mut field = || {
+            let n = u16::from_le_bytes([*d.first()?, *d.get(1)?]) as usize;
+            let f = d.get(2..2 + n)?.to_vec();
+            d = &d[2 + n..];
+            Some(f)
+        };
+        Some(ExecResult { output: field()?, repr: field()?, error: field()? })
+    }
+}
+
+/// FNV-1a, 32 bits: the audit log's digest of the code an EXEC or EVAL ran.
+pub fn fnv1a(b: &[u8]) -> u32 {
+    b.iter().fold(0x811C_9DC5u32, |h, &c| (h ^ c as u32).wrapping_mul(0x0100_0193))
 }
 
 /// The driver's answer to a proposal (RESULT payload byte 2).
@@ -293,6 +365,12 @@ pub enum AuditEntry {
     /// DMA performed (16-bit address: the card can't see the bank).
     Dma { addr: u16, len: u16 },
     DmaRefused { addr: u16, len: u16, why: DmaRefusal },
+    /// Code posted to the driver (EXEC 7, EVAL 8): its length and FNV-1a
+    /// digest, logged before the driver can run it.
+    Code { seq: u16, kind: u8, len: u16, hash: u32 },
+    /// The card pulled /RES: a KILL during code the driver never
+    /// acknowledged stopping (KILL_ACK).
+    KillReset,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -499,6 +577,14 @@ pub struct Pythia {
     doorbell: u8,
     seq: u16,
     link: bool,
+    /// When (tick time) a KILL during code becomes /RES, unless KILL_ACK
+    /// comes first.
+    reset_at: Option<u64>,
+    /// The card is pulling /RES (released by the reset it causes, which
+    /// leaves KILLED latched).
+    reset_req: bool,
+    /// The latest tick time seen.
+    now: u64,
 }
 
 /// Slot ROM. Every byte the ROMs and GS/OS read at startup is chosen
@@ -583,6 +669,9 @@ impl Pythia {
             doorbell: 0,
             seq: 0,
             link: true,
+            reset_at: None,
+            reset_req: false,
+            now: 0,
         }
     }
 
@@ -776,6 +865,12 @@ impl Pythia {
 
     fn kill(&mut self) {
         if self.killed { return; }
+        // Code was running (an EXEC, EVAL or STATE posted, no verdict yet):
+        // the driver stops it the way Ctrl-C does and acks; if it doesn't
+        // within KILL_RESET_TICKS (the code masks the keyboard, or hung the
+        // machine), the card resets the machine (mailbox #5 R1).
+        let code = self.pending.iter().any(|(_, st)| matches!(st.action.first(), Some(7..=9)));
+        if code { self.reset_at = Some(self.now + KILL_RESET_TICKS); }
         self.killed = true;
         self.cause = 0;
         self.busy = false;
@@ -884,6 +979,8 @@ impl Pythia {
                 AuditEntry::KeepRefused => (9, 0, 0),
                 AuditEntry::Dma { addr, .. } => (4, *addr, 0),
                 AuditEntry::DmaRefused { addr, why, .. } => (5, *addr, *why as u8),
+                AuditEntry::Code { seq, hash, .. } => (10, *seq, *hash as u8),
+                AuditEntry::KillReset => (11, 0, 0),
             };
             [kind, seq as u8, (seq >> 8) as u8, detail]
         }).collect()
@@ -943,7 +1040,13 @@ impl Pythia {
                 frame_hash: self.last_frame_hash,
                 ..Default::default()
             }));
-            self.audit.push(AuditEntry::Proposed { seq: self.seq, action });
+            if let Some(src) = action.source() {
+                let (kind, len, hash) = (action.encode()[0], src.len() as u16, fnv1a(src));
+                self.audit.push(AuditEntry::Proposed { seq: self.seq, action });
+                self.audit.push(AuditEntry::Code { seq: self.seq, kind, len, hash });
+            } else {
+                self.audit.push(AuditEntry::Proposed { seq: self.seq, action });
+            }
         }
         self.cause |= match f.op {
             op::PROPOSE => cause::PROPOSAL,
@@ -991,6 +1094,7 @@ impl SlotCard for Pythia {
             (reg::CAUSE, Some(v)) => { self.cause &= !v; 0 }
             (reg::SEQ, None) => self.seq as u8,
             (reg::KILL, Some(KILL_KEY)) => { self.kill(); 0 }
+            (reg::KILL, Some(KILL_ACK)) => { if self.killed { self.reset_at = None; } 0 }
             (reg::CHALLENGE, None) => self.challenge,
             (reg::CAPS, None) => self.caps,
             (reg::CAPS, Some(v)) => { if !self.killed { self.write_caps(v) } 0 }
@@ -1011,8 +1115,18 @@ impl SlotCard for Pythia {
         self.mailbox[i]
     }
 
-    fn tick(&mut self, _now: u64) {
+    fn tick(&mut self, now: u64) {
+        self.now = now;
+        if self.reset_at.is_some_and(|t| now >= t) {
+            self.reset_at = None;
+            self.reset_req = true;
+            self.audit.push(AuditEntry::KillReset);
+        }
         self.pump();
+    }
+
+    fn reset_line(&self) -> bool {
+        self.reset_req
     }
 
     fn debug_state(&self) -> String {
@@ -1050,7 +1164,10 @@ impl SlotCard for Pythia {
     }
 
     fn reset(&mut self) {
-        self.killed = false;
+        // A reset the card caused itself (a KILL nobody acked) leaves KILLED
+        // latched: only an external /RST (Ctrl-Reset, power) clears it.
+        if !std::mem::take(&mut self.reset_req) { self.killed = false; }
+        self.reset_at = None;
         self.caps = 0;
         self.caps_armed = false;
         self.dma_queue.clear();
@@ -1287,6 +1404,94 @@ mod tests {
         // [kind, seq lo, seq hi, detail]: 1 proposed (detail = action kind), 2 verdict.
         assert_eq!(&f[4..6], &[8, 0]);
         assert_eq!(&f[HEADER..HEADER + 4], &[1, 1, 0, 3]);
+    }
+
+    #[test]
+    fn exec_eval_and_state_encode_and_need_no_capability() {
+        // docs/design/pythia-palimpsest.md P2: full control, no grant.
+        assert_eq!(Action::Exec { source: b"x = 6*7".to_vec() }.encode(), [&[7, 7, 0][..], b"x = 6*7"].concat());
+        assert_eq!(Action::Eval { source: b"x".to_vec() }.encode(), vec![8, 1, 0, b'x']);
+        assert_eq!(Action::State.encode(), vec![9]);
+        let mut s = System::new(vec![0xEE; 0x2_0000], 2);
+        s.reset();
+        let echo = Echo::scripted([Event::Propose(Action::Exec { source: b"print(1)".to_vec() })]);
+        s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(echo))));
+        s.write(0x00_C02D, 0x10);
+        s.write(0x00_C0C4, 0xFF);
+        s.slots[4].as_mut().unwrap().tick(0);
+        let f = page1(&mut s);
+        assert_eq!((f[2], f[HEADER], f[HEADER + 1]), (op::PROPOSE, 7, 8), "posted with no CAPS grant");
+    }
+
+    #[test]
+    fn an_exec_result_frame_round_trips() {
+        let r = ExecResult { output: b"42\n".to_vec(), repr: b"'a'".to_vec(), error: b"NameError: name 'y' is not defined".to_vec() };
+        assert_eq!(ExecResult::decode(&r.encode()), Some(r.clone()));
+        assert_eq!(ExecResult::decode(&[1, 0]), None, "truncated");
+        // a driver that ran out of room keeps the fields' order, cut short
+        assert_eq!(r.encode()[..2], (r.output.len() as u16).to_le_bytes());
+    }
+
+    #[test]
+    fn the_audit_log_holds_each_exec_hash_and_length_before_it_runs() {
+        let mut s = System::new(vec![0xEE; 0x2_0000], 2);
+        s.reset();
+        let src = b"while True: pass".to_vec();
+        let echo = Echo::scripted([Event::Propose(Action::Eval { source: src.clone() })]);
+        let card = Pythia::with_backend(4, Box::new(echo));
+        let audit = card.audit();
+        s.insert_card(4, Box::new(card));
+        s.write(0x00_C02D, 0x10);
+        s.slots[4].as_mut().unwrap().tick(0);
+        // posted, and no RESULT yet: already in the log, with its hash
+        let e = audit.entries();
+        assert!(e.contains(&AuditEntry::Code { seq: 1, kind: 8, len: src.len() as u16, hash: fnv1a(&src) }), "{e:?}");
+        s.write(0x00_C0C4, 0xFF);
+        let r = [1, 0, 0, 0];
+        request(&mut s, op::RESULT, &r, crc16(&r));
+        request(&mut s, op::AUDIT_READ, &[], 0xFFFF);
+        s.slots[4].as_mut().unwrap().tick(0);
+        s.write(0x00_C0C3, 1);
+        let f: Vec<u8> = (0..HEADER as u32 + 12).map(|i| s.read(0x00_C800 + i)).collect();
+        assert_eq!(f[2], op::AUDIT);
+        // [kind, seq lo, seq hi, detail]: 10 = code (detail: its hash's low byte)
+        assert_eq!(&f[HEADER + 4..HEADER + 8], &[10, 1, 0, fnv1a(&src) as u8]);
+    }
+
+    /// Mailbox #5 R1, #9: KILL during an exec, and the machine not back at
+    /// >>> (the driver's KILL_ACK) half a second later: the card asserts
+    /// /RES, and stays KILLED through the reset it caused.
+    #[test]
+    fn kill_during_an_exec_resets_the_machine_unless_the_driver_acks() {
+        for ack in [false, true] {
+            let mut s = System::new(vec![0xEE; 0x2_0000], 2);
+            s.reset();
+            let echo = Echo::scripted([Event::Propose(Action::Exec { source: b"while True: poke(0xC010, 0)".to_vec() })]);
+            s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(echo))));
+            s.write(0x00_C02D, 0x10);
+            s.slots[4].as_mut().unwrap().tick(0);
+            assert_eq!(page1(&mut s)[2], op::PROPOSE);
+            s.write(0x00_C0C9, KILL_KEY);
+            if ack { s.write(0x00_C0C9, KILL_ACK); }
+            let card = s.slots[4].as_mut().unwrap();
+            card.tick(crate::timing::TICKS_PER_SECOND / 4);
+            assert!(!card.reset_line(), "not yet");
+            card.tick(crate::timing::TICKS_PER_SECOND);
+            assert_eq!(card.reset_line(), !ack, "ack {ack}");
+            if !ack {
+                s.reset(); // the reset the card asserted
+                assert!(!s.slots[4].as_mut().unwrap().reset_line(), "released");
+                assert_eq!(s.read(0x00_C0C0) & status::KILLED, status::KILLED, "still KILLED");
+                s.reset(); // an external /RST (Ctrl-Reset, power)
+                assert_eq!(s.read(0x00_C0C0) & status::KILLED, 0, "cleared by /RST");
+            }
+        }
+        // KILL with no exec outstanding: as before, no reset.
+        let mut s = sys();
+        s.write(0x00_C0C9, KILL_KEY);
+        let card = s.slots[4].as_mut().unwrap();
+        card.tick(10 * crate::timing::TICKS_PER_SECOND);
+        assert!(!card.reset_line());
     }
 
     #[test]

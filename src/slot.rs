@@ -48,6 +48,13 @@ pub trait SlotCard {
     fn set_dma_switch(&mut self, _on: bool) {}
     /// /RST.
     fn reset(&mut self) {}
+    /// The card pulls /RES low (a slot's /RES is bidirectional on the IIgs
+    /// bus): the machine resets as from Ctrl-Reset. Pythia does after a KILL
+    /// nobody acknowledged. NOT-FROM-SCHEMATIC: the emulator samples it once
+    /// per frame.
+    fn reset_line(&self) -> bool {
+        false
+    }
     /// One-line internal state for debugging tools (not bus-visible).
     fn debug_state(&self) -> String {
         String::new()

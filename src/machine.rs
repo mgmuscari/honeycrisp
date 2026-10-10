@@ -94,6 +94,11 @@ impl Machine {
         while !self.sys.frame_done {
             self.cpu.step(&mut self.sys);
         }
+        // A card pulling /RES (slot::SlotCard::reset_line): a reset, as
+        // from Ctrl-Reset, once per frame.
+        if self.sys.slots.iter().flatten().any(|c| c.reset_line()) {
+            self.reset();
+        }
         // A worn audio stage hears the video circuit's current draw.
         if self.sys.sound.aging.wants_load() {
             let sum: u64 = self.sys.fb.iter().map(|&p| ((p >> 16 & 0xFF) + (p >> 8 & 0xFF) + (p & 0xFF)) as u64).sum();
