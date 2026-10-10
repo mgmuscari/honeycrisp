@@ -1123,7 +1123,7 @@ in_ws:  cpy t2
         beq @x
         lda [p1],y
         and #$00FF
-        jsr ss_isspace
+        jsl ss_isspace_l        ; (strings.s: bank $FC)
         bcc @x
         iny
         bra in_ws

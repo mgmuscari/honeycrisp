@@ -186,6 +186,11 @@ Process, from T1's review:
   nested `str()` works. The capture shares bank `$04` with the compiler, so
   a `__repr__` that calls `run()` (or, in T6, imports) while a capture is
   open stops with a SystemError rather than compile over it.
+- **Restarts through CALL_EX (from T2, mailbox #17 U2-c):** CALL_EX
+  rewrites its stack cells in place (the list becomes the arguments'
+  tuple at `bi_base`+4, `calls.s`), so a T4 restart of a builtin called
+  through it must accept that shape, and the restart record's X is
+  CALL_EX's operand length, not `bi_rs_set`'s hard-coded 2.
 - **Inside native loops:** the same instance check is in `ts_binary`'s
   generic path, because `ts_eq` and `ts_cmp` call it from native loops
   (`seq_lex`, `seq_eq`, sorting) where no opcode handler is involved. There
@@ -309,9 +314,9 @@ since T1 (mailbox #22, #31).
 | Bank | Holds | DBR while its code runs |
 |---|---|---|
 | `$FF` | Palimpsest: reset, the monitor, the disk boot, the Apple II entry points, the vectors; `bridge.s` at `$FF:F000` | 0, as Palimpsest's 8-bit code expects |
-| `$FE` | Threadsnake's runtime: `repl.s`, `objects.s`, `gc.s`, `vm.s`, `calls.s`, `builtins.s`, `containers.s`, `slices.s`, `hash.s`, `methods.s`, `dicts.s`, `sets.s`, `strings.s`, `iters.s`, and the `$FE` half of `seam.s` | `$FE` |
-| `$FD` | Threadsnake's lexer and compiler: `lexer.s`, `compiler.s`, `comprehensions.s` (the compiling half; its append opcodes run in `vm.s`), `closures.s` (scope resolution), and the `$FD` half of `seam.s` | `$FD` |
-| `$FC` | empty (a signature) | |
+| `$FE` | Threadsnake's runtime: `repl.s`, `objects.s`, `gc.s`, `vm.s`, `calls.s`, `builtins.s`, `containers.s`, `slices.s`, `hash.s`, `methods.s`, `dicts.s`, `sets.s`, `iters.s`, and the `$FE` side of `seam.s` | `$FE` |
+| `$FD` | Threadsnake's lexer and compiler: `lexer.s`, `compiler.s`, `comprehensions.s` (the compiling half; its append opcodes run in `vm.s`), `closures.s` (scope resolution), and `seam_fd.s` | `$FD` |
+| `$FC` | the str methods: `strings.s` (T2, mailbox #17/#18), with the `$FC` side of `seam.s` | `$FC` |
 
 - **Crossings.** Code in one bank reaches the other only through the long
   veneers in `seam.s`: `jsl` to a stub in the callee's bank that pushes the
@@ -341,11 +346,20 @@ since T1 (mailbox #22, #31).
   outside `$FE`), and `the_compiler_runs_from_its_own_bank`.
 - **Cost:** the veneers' stack bytes take one level of unary nesting (887
   minus signs, was 888). Runtime is unchanged: the VM never crosses.
+- **`$FC`: the str methods (T2).** `strings.s` calls 27 of `$FE`'s
+  routines, each through a long veneer in `seam.s` (`X_l`: DBR set, `jsr`,
+  DBR back, `rtl`; a tail `jmp X` became `jsl X_l` + `rts`, so nothing
+  strands a veneer frame; `ts_truth_l` hands Z back in A). `mt_tab`'s
+  entries name `$FE` thunks (`sxv_*`) that `jsl` the methods' long entries
+  in `$FC`. Its messages and the keyword list `kw_only` reads stay in
+  `$FE`; the lint also refuses a `$FC` address as an immediate (a pointer
+  `$FE` code would read with DBR = `$FE`). Cost (frames, before/after):
+  3,000 `s.split()` 842/932, 2,000 rounds of three str methods 413/433;
+  while, for, calls and 3,000 `l.append` unchanged (319, 127, 240, 241).
+  It moved 3.6 KB out of `$FE`.
 - **The next move,** when `$FE` fills again, is another self-contained
-  layer behind veneers of its own, into `$FC`. The methods and their
-  helpers (`methods.s` through `iters.s`) are the likely one; they call
-  the core often, so their veneers will cost time where the compiler's
-  don't.
+  layer into `$FC` the same way: `iters.s`, or `dicts.s` and `sets.s`.
+  They call the core often, so their veneers cost time.
 - **Shadowing:** on a ROM 03 board, `$C035` bit 5 clear shadows text page 2
   (`$0800-$0BFF`, Threadsnake's direct page and stack) into 1 MHz memory.
   Palimpsest writes `$28` (mailbox #33). With a 256 KB ROM the emulator
@@ -423,8 +437,8 @@ Per slice, the RED test that starts it, and its acceptance:
 - **Module dicts make `LOAD_GLOBAL` much slower** (over 25%). Then globals
   need a cache, such as a per-code-object global slot cache, before T6
   merges.
-- **Bank `$FE` passes 56 KB before T6.** Then the language doesn't all fit in
-  ROM, and disk-loaded code becomes part of the design.
+- **Banks `$FC`-`$FE` fill before T6.** Then the language doesn't all fit
+  in ROM, and disk-loaded code becomes part of the design.
 - **The dunder-as-frame rule can't express something** (for example
   `sorted(key=…)` calling user code from native sorting). Then those builtins
   are written as bytecode-driven loops, the same way `str()` of an instance

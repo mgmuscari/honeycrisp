@@ -31,9 +31,11 @@ rom_files!(
     "threadsnake/methods.s",
     "threadsnake/dicts.s",
     "threadsnake/sets.s",
-    "threadsnake/strings.s",
     "threadsnake/iters.s",
     "threadsnake/seam.s",
+    // bank $FC
+    "threadsnake/strings.s",
+    "threadsnake/seam_fd.s",
     // bank $FD
     "threadsnake/lexer.s",
     "threadsnake/compiler.s",
@@ -178,8 +180,9 @@ mod tests {
         assert_eq!(rom[FF + 0xFDED], 0x4C, "COUT entry is a JMP");
     }
 
-    /// Threadsnake spans two code banks: the lexer and compiler in $FD,
-    /// everything else in $FE, joined by the long veneers in seam.s.
+    /// Threadsnake spans three code banks: the lexer and compiler in $FD,
+    /// the str methods in $FC, everything else in $FE, joined by the long
+    /// veneers in seam.s.
     #[test]
     fn the_compiler_runs_from_its_own_bank() {
         let img = assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF).unwrap();
@@ -189,13 +192,22 @@ mod tests {
         for s in ["vm_push", "ts_alloc", "ts_raise", "op_list_append", "ts_alloc_l"] {
             assert_eq!(img.symbols[s] >> 16, 0xFE, "{s}");
         }
+        // the str methods: bank $FC (mailbox #17, #18), entered through $FE's thunks
+        for s in ["sx_split", "ss_self", "sx_split_l", "ss_isspace_l"] {
+            assert_eq!(img.symbols[s] >> 16, 0xFC, "{s}");
+        }
+        for s in ["sxv_split", "str_new_l", "ts_truth_l"] {
+            assert_eq!(img.symbols[s] >> 16, 0xFE, "{s}");
+        }
     }
 
     /// Code in one bank names another bank's label only through a long
     /// operand (jsl/jml, f:) or as an immediate: a jsr/jmp, a branch, an
     /// absolute data operand or a .word dispatch entry would land in its own
     /// bank instead. The assembler ignores bank bits there, so this checks.
-    /// And an error message (e_*) lives in $FE, where ts_raise reads it.
+    /// And an error message (e_*) lives in $FE, where ts_raise reads it, and
+    /// no immediate is a $FC address (strings.s's data pointers go to $FE's
+    /// routines, which read with DBR = $FE).
     #[test]
     fn threadsnake_never_names_another_banks_label_short() {
         let img = assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF).unwrap();
@@ -223,6 +235,15 @@ mod tests {
                     let id: String = msg.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
                     if label_bank(&id).is_some_and(|b| b != 0xFE) {
                         bad.push(format!("{name}:{}: {}  (a message outside $FE)", n + 1, raw.trim()));
+                    }
+                }
+                // A $FC address as an immediate: $FE's routines that take a
+                // pointer (ts_puts, kw_only, a message) read it with DBR = $FE.
+                if let Some(imm) = operand.strip_prefix('#') {
+                    for ident in imm.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|s| !s.is_empty()) {
+                        if label_bank(ident) == Some(0xFC) {
+                            bad.push(format!("{name}:{}: {}  (a $FC address as an immediate)", n + 1, raw.trim()));
+                        }
                     }
                 }
                 if operand.is_empty() || ["jsl", "jml"].contains(&mn.as_str()) || operand.starts_with(['#', '[']) || operand.starts_with("f:") {

@@ -222,67 +222,67 @@ mt_tab: .byte MR_LIST, J_APPEND
         .byte MR_SET, J_SYMDIFF_UPDATE
         .word sm_symdiff_update & $FFFF
         .byte MR_STR|MK_KW, J_RSPLIT
-        .word sx_rsplit & $FFFF
+        .word sxv_rsplit & $FFFF
         .byte MR_STR|MK_KW, J_SPLIT
-        .word sx_split & $FFFF
+        .word sxv_split & $FFFF
         .byte MR_STR, J_JOIN
-        .word sx_join & $FFFF
+        .word sxv_join & $FFFF
         .byte MR_STR, J_STRIP
-        .word sx_strip & $FFFF
+        .word sxv_strip & $FFFF
         .byte MR_STR, J_LSTRIP
-        .word sx_lstrip & $FFFF
+        .word sxv_lstrip & $FFFF
         .byte MR_STR, J_RSTRIP
-        .word sx_rstrip & $FFFF
+        .word sxv_rstrip & $FFFF
         .byte MR_STR, J_STARTSWITH
-        .word sx_startswith & $FFFF
+        .word sxv_startswith & $FFFF
         .byte MR_STR, J_ENDSWITH
-        .word sx_endswith & $FFFF
+        .word sxv_endswith & $FFFF
         .byte MR_STR, J_FIND
-        .word sx_find & $FFFF
+        .word sxv_find & $FFFF
         .byte MR_STR, J_RFIND
-        .word sx_rfind & $FFFF
+        .word sxv_rfind & $FFFF
         .byte MR_STR, J_RINDEX
-        .word sx_rindex & $FFFF
+        .word sxv_rindex & $FFFF
         .byte MR_STR, J_INDEX
-        .word sx_index & $FFFF
+        .word sxv_index & $FFFF
         .byte MR_STR, J_COUNT
-        .word sx_count & $FFFF
+        .word sxv_count & $FFFF
         .byte MR_STR, J_REPLACE
-        .word sx_replace & $FFFF
+        .word sxv_replace & $FFFF
         .byte MR_STR, J_UPPER
-        .word sx_upper & $FFFF
+        .word sxv_upper & $FFFF
         .byte MR_STR, J_LOWER
-        .word sx_lower & $FFFF
+        .word sxv_lower & $FFFF
         .byte MR_STR, J_ISDIGIT
-        .word sx_isdigit & $FFFF
+        .word sxv_isdigit & $FFFF
         .byte MR_STR, J_ISALPHA
-        .word sx_isalpha & $FFFF
+        .word sxv_isalpha & $FFFF
         .byte MR_STR, J_ISSPACE
-        .word sx_isspace & $FFFF
+        .word sxv_isspace & $FFFF
         .byte MR_STR, J_ISALNUM
-        .word sx_isalnum & $FFFF
+        .word sxv_isalnum & $FFFF
         .byte MR_STR, J_ISUPPER
-        .word sx_isupper & $FFFF
+        .word sxv_isupper & $FFFF
         .byte MR_STR, J_ISLOWER
-        .word sx_islower & $FFFF
+        .word sxv_islower & $FFFF
         .byte MR_STR, J_SPLITLINES
-        .word sx_splitlines & $FFFF
+        .word sxv_splitlines & $FFFF
         .byte MR_STR, J_PARTITION
-        .word sx_partition & $FFFF
+        .word sxv_partition & $FFFF
         .byte MR_STR, J_RPARTITION
-        .word sx_rpartition & $FFFF
+        .word sxv_rpartition & $FFFF
         .byte MR_STR, J_ZFILL
-        .word sx_zfill & $FFFF
+        .word sxv_zfill & $FFFF
         .byte MR_STR, J_LJUST
-        .word sx_ljust & $FFFF
+        .word sxv_ljust & $FFFF
         .byte MR_STR, J_RJUST
-        .word sx_rjust & $FFFF
+        .word sxv_rjust & $FFFF
         .byte MR_STR, J_CENTER
-        .word sx_center & $FFFF
+        .word sxv_center & $FFFF
         .byte MR_STR, J_CAPITALIZE
-        .word sx_capitalize & $FFFF
+        .word sxv_capitalize & $FFFF
         .byte MR_STR, J_TITLE
-        .word sx_title & $FFFF
+        .word sxv_title & $FFFF
 mt_tab_end:
 MT_K       = (mt_tab_end - mt_tab) / 4
 
@@ -2726,3 +2726,26 @@ e_sortpos: .byte "TypeError: sort() takes no positional arguments",0
 e_sortkw: .byte "TypeError: sort() takes at most 2 keyword arguments (",5," given)",0
 e_prsep: .byte "TypeError: sep must be None or a string, not ",2,0
 e_prend: .byte "TypeError: end must be None or a string, not ",2,0
+
+; strings.s's messages and keyword lists (it runs in $FC; ts_raise and
+; kw_only read $FE)
+kw_split: .word MT_FIRST+J_SEP, MT_FIRST+J_MAXSPLIT, 0
+e_argstr: .byte "TypeError: ",1,"() argument ",5," must be str, not ",2,0
+e_rarg: .byte "TypeError: replace() argument ",5," must be str, not ",2,0
+e_mustbe: .byte "TypeError: must be str, not ",2,0
+e_mustnone: .byte "TypeError: must be str or None, not ",2,0
+e_substr: .byte "ValueError: substring not found",0
+e_emptysep: .byte "ValueError: empty separator",0
+e_splitargs: .byte "TypeError: ",1,"() takes at most 2 arguments (",5," given)",0
+e_slargs: .byte "TypeError: splitlines() takes at most 1 argument (",5," given)",0
+e_replace2: .byte "TypeError: replace() takes at least 2 positional arguments (",5," given)",0
+e_replace3: .byte "TypeError: replace() takes at most 3 arguments (",5," given)",0
+e_withtype: .byte "TypeError: ",1," first arg must be str or a tuple of str, not ",2,0
+e_withtuple: .byte "TypeError: tuple for ",1," must only contain str, not ",2,0
+e_joinitem: .byte "TypeError: sequence item ",5,": expected str instance, ",3," found",0
+e_joiniter: .byte "TypeError: can only join an iterable",0
+e_strip: .byte "TypeError: strip arg must be None or str",0
+e_stripl: .byte "TypeError: lstrip arg must be None or str",0
+e_stripr: .byte "TypeError: rstrip arg must be None or str",0
+e_fill1: .byte "TypeError: The fill character must be exactly one character long",0
+e_fillchr: .byte "TypeError: The fill character must be a unicode character, not ",2,0
