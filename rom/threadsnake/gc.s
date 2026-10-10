@@ -487,8 +487,8 @@ gc_contents:
         and #$00FF
         cmp #TY_FUNC
         bne @code
-        ldy #4                  ; a function: its code object
-        lda #8
+        ldy #4                  ; a function: its code object, its
+        lda #12                 ; attributes
         jmp gc_cells
 @code:  cmp #TY_CODE
         bne @iter

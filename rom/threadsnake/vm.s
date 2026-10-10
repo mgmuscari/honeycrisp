@@ -232,6 +232,7 @@ vm_ops: .word op_load_const & $FFFF, op_load_global & $FFFF
         .word op_map_add & $FFFF, op_load_attr & $FFFF
         .word op_load_method & $FFFF, op_call_kw & $FFFF
         .word op_call_method & $FFFF, op_call_method_kw & $FFFF
+        .word op_store_attr & $FFFF, op_delete_attr & $FFFF
         .assert * - vm_ops = OP_COUNT * 2, "an opcode without a handler"
 
 ; Advance vm_ip by 1, 2 or 3 and dispatch.
@@ -759,9 +760,15 @@ op_print_expr:                  ; the REPL's echo: repr, unless None
 @x:     jmp vm_next1
 
 op_make_function:
-        lda #8                  ; a function: header, code object
-        ldx #TY_FUNC
+        lda #12                 ; a function: header, code object, its
+        ldx #TY_FUNC            ; attributes (none yet)
         jsr ts_alloc
+        lda #$0000
+        ldy #8
+        sta [p0],y
+        iny
+        iny
+        sta [p0],y
         ldy #1
         lda [vm_ip],y
         asl a

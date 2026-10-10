@@ -25,6 +25,13 @@ nm_init:
         and #$00FF
         bne @one
         jsr mt_init             ; (the methods' table, by name)
+        lda #s_xname & $FFFF    ; and "__name__" (a function's)
+        sta p1
+        lda #^s_xname
+        sta p1+2
+        lda #8
+        jsr ts_intern
+        sta f:nm_xname
         bra nm_bind_builtins
 @one:   inc p1
         jsr ts_intern
@@ -194,6 +201,8 @@ ts_putname:
         dex
         bra @l
 @x:     rts
+
+s_xname: .byte "__name__"
 
 ; Keywords, then builtins: length-prefixed, a 0 ends the list.
 kw_names:

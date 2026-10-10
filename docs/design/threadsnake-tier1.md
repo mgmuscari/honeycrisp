@@ -205,6 +205,12 @@ use it to make disks for the real machine.
   5.8 KB, or the bridge moves (decided at T6).
 - **If `$FE` passes 56 KB,** the lead decides before the next unit what moves
   to disk-loaded code.
+- **Decided (Maddy, 2026-10-09): Palimpsest becomes a 256 KB ROM,** banks
+  `$FC-$FF` like ROM 03's, with up to 192 KB for Threadsnake. T1 still fits
+  in `$FE`. T2's first unit moves Palimpsest to a 256 KB image
+  (`rom::image`, the vectors, the tests) and gives Threadsnake banks
+  `$FC-$FE`. On real hardware that fits a ROM 03-style board only. The 56 KB
+  tripwire above becomes "`$FC-$FE` full".
 - **Direct page:** new interpreter state goes in a second scratch area in bank
   `$03`, reached with long addressing, never in the full direct page.
 - **Heap growth:** list, dict and set storage grows by reallocation, and stays

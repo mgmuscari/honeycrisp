@@ -112,7 +112,9 @@ CP_KWN_MAX = 48
 pr_sep     = cp_kwn + CP_KWN_MAX*2  ; print's sep= and end= (cells; None:
 pr_end     = pr_sep + 4             ; the default)
 hd_src     = pr_end + 4             ; hash.s hd_merge: its source argument (bytes)
-TS_STATE_END = hd_src + 2
+nm_xname   = hd_src + 2             ; the name index of "__name__"
+cp_attrat  = nm_xname + 2           ; where the compiler emitted its last LOAD_ATTR
+TS_STATE_END = cp_attrat + 2
         .assert mt_grid + MR_ROWS*MT_NAMES <= cp_kwtop, "the method grid runs into cp_kwn"
         .assert TS_STATE_END <= nm_text, "Tier 1's state runs into the name text"
         .assert nm_next + NM_MAX*2 <= lx_tok0, "the name chains run into Tier 1's state"
@@ -259,7 +261,7 @@ INT_MAX    = $3FFFFFFF
 TY_FREE    = 0              ; +4 the next free block (when 8 bytes or more)
 TY_STR     = 1              ; +4 length (2), +6 characters
 TY_CODE    = 2              ; see compiler.s cp_finish
-TY_FUNC    = 3              ; +4 code object
+TY_FUNC    = 3              ; +4 code object, +8 its attributes (a dict; 0: none)
 TY_FRAME   = 4              ; see vm.s
 TY_RANGE   = 5              ; +4 start, +8 stop, +12 step (int cells)
 TY_ITER    = 6              ; +4 kind (IT_*), +8 a, +12 b, +16 c, +20 d (cells)
@@ -424,7 +426,9 @@ OP_LOAD_METHOD = 40         ; u16 name: [x] -> [method x], or [x.name 0]
 OP_CALL_KW = 41             ; u8 n: [f a.. kv.. names] -> [f(a.., k=v..)]
 OP_CALL_METHOD = 42         ; u8 n: [m self a..] -> [m(self, a..)] (self 0: [m a..])
 OP_CALL_METHOD_KW = 43      ; u8 n: the same, with names on top
-OP_COUNT   = 44
+OP_STORE_ATTR = 44          ; u16 name: [v x] -> [], x.name = v
+OP_DELETE_ATTR = 45         ; u16 name: [x] -> [], del x.name
+OP_COUNT   = 46
 
 ; ---- hardware ----
 scc_bcmd   = $00C038        ; SCC channel B command (RR0 on read)

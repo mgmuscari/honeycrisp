@@ -402,9 +402,29 @@ cp_exprstmt:
         lda tk
         cmp #T_NAME
         bne @syntax
-        jsr cp_target_expr      ; A: 1 a name (loaded), 2 a subscript
-        cmp #2
+        jsr cp_target_expr      ; A: 1 a name (loaded), 2 a subscript,
+        cmp #2                  ; 3 an attribute
         beq @augsub
+        cmp #3
+        bne @augname
+        lda #OP_DUP_TOP         ; [x] -> [x x] -> [x v] -> [x r] -> [r x]
+        jsr cp_emit
+        lda #1
+        jsr cp_stack
+        lda cp_n
+        pha
+        tax
+        lda #OP_LOAD_ATTR
+        jsr cp_emit_op16
+        jsr cp_aug_value
+        lda #OP_ROT_TWO
+        jsr cp_emit
+        plx
+        lda #OP_STORE_ATTR
+        jsr cp_emit_op16
+        lda #-2
+        jmp cp_stack
+@augname:
         lda cp_bare
         pha                     ; the name
         jsr cp_aug_value
@@ -654,6 +674,8 @@ cp_has_comma:
 ; subscript, or a bracketed target list; move past it.
 ; Entry A16 I16; exit A16 I16.
 cp_target:
+        jsr cp_primary          ; ([...]).x, (...)[i]: an expression
+        bcs @one
         lda tk
         cmp #T_LPAR
         bne @nlpar
@@ -670,16 +692,21 @@ cp_target:
         jsr cp_target_list
         pla
         jmp cp_expect
-@one:   cmp #T_NAME
-        bne cp_syntax_assign
-        jsr cp_target_expr
+@one:   jsr cp_target_expr
         cmp #2
         beq @sub
+        cmp #3
+        beq @attr
         jsr cp_retract          ; a name: its load becomes a store
         jmp cp_store_name
 @sub:   lda #OP_STORE_SUBSCR    ; [v x i] -> []
         jsr cp_emit
         lda #-3
+        jmp cp_stack
+@attr:  ldx cp_n                ; [v x] -> [], x.name = v
+        lda #OP_STORE_ATTR
+        jsr cp_emit_op16
+        lda #-2
         jmp cp_stack
 
 ; Compile the target expression at tk (a name, with any calls and
@@ -691,6 +718,7 @@ cp_target_expr:
         lda #$FFFF
         sta cp_bare
         sta f:cp_subat
+        sta f:cp_attrat
         lda cu_code
         sta cp_t
         jsr cp_prefix
@@ -701,11 +729,72 @@ cp_target_expr:
 @nbare: lda cu_code             ; ended in SUBSCR?
         dec a
         cmp f:cp_subat
-        bne cp_syntax_assign
+        bne @nsub
         sta cu_code
         lda #1                  ; [x[i]] -> [x i]
         jsr cp_stack
         lda #2
+        rts
+@nsub:  dec a                   ; ended in LOAD_ATTR? [x.name] -> [x]
+        dec a
+        cmp f:cp_attrat
+        bne cp_syntax_assign
+        sta cu_code
+        tax                     ; (cp_n = the name)
+        lda f:cp_code+1,x
+        sta cp_n
+        lda #3
+        rts
+
+; Carry set when tk opens a bracket whose group is followed by '.' or
+; '[': a target such as ([1]).x or [a][0] is an expression, not a list
+; of targets. Reads ahead, then goes back.
+; Entry A16 I16; exit A16 I16. A, X, Y, p1, p2 clobbered.
+cp_primary:
+        lda tk
+        cmp #T_LPAR
+        beq @br
+        cmp #T_LBRACK
+        beq @br
+        clc
+        rts
+@br:    jsr lx_mark
+        pha
+        phx
+        phy
+        lda f:lx_tokp           ; its closing bracket: the next back at
+        inc a                   ; this depth
+        pha
+@l:     jsr lx_next
+        lda tk
+        cmp #T_EOF
+        beq @no
+        cmp #T_RPAR
+        beq @cl
+        cmp #T_RBRACK
+        beq @cl
+        cmp #T_RBRACE
+        bne @l
+@cl:    lda f:lx_tokp
+        cmp 1,s
+        bne @l
+        jsr lx_next             ; and after it?
+        lda tk
+        cmp #T_DOT
+        beq @yes
+        cmp #T_LBRACK
+        beq @yes
+@no:    stz cp_n
+        bra @back
+@yes:   lda #1
+        sta cp_n
+@back:  pla
+        ply
+        plx
+        pla
+        jsr lx_seek
+        lda cp_n
+        cmp #1
         rts
 
 ; SyntaxError: cannot assign to expression.
@@ -729,6 +818,8 @@ cp_del:
 ; One del target at tk; move past it.
 ; Entry A16 I16; exit A16 I16.
 cp_del_target:
+        jsr cp_primary
+        bcs @one1
         lda tk
         ldx #T_RPAR
         cmp #T_LPAR
@@ -751,14 +842,21 @@ cp_del_target:
         jmp cp_expect
 @one:   cmp #T_NAME
         bne @bad
-        jsr cp_target_expr
+@one1:  jsr cp_target_expr
         cmp #2
         beq @sub
+        cmp #3
+        beq @attr
         jsr cp_retract
         jmp cp_del_name
 @sub:   lda #OP_DELETE_SUBSCR   ; [x i] -> []
         jsr cp_emit
         lda #-2
+        jmp cp_stack
+@attr:  ldx cp_n                ; [x] -> [], del x.name
+        lda #OP_DELETE_ATTR
+        jsr cp_emit_op16
+        lda #-1
         jmp cp_stack
 @bad:   jmp cp_syntax
 
@@ -1395,6 +1493,8 @@ cp_postfix:
         lda tk
         cmp #T_LPAR
         beq @meth
+        lda cu_code             ; (a target takes it back: cp_target_expr)
+        sta f:cp_attrat
         plx                     ; x.name: LOAD_ATTR
         lda #OP_LOAD_ATTR
         jsr cp_emit_op16

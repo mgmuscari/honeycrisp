@@ -358,15 +358,19 @@ op_load_method:
         jmp vm_push_r0_3
 
 ; r0 = the data attribute err_name of t0: a range's or a slice's start,
-; stop and step. AttributeError for anything else.
-; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
+; stop and step; a function's __name__ and the attributes given it.
+; AttributeError for anything else.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 mt_data:
         lda t0
         sta err_a
         lda t0+2
         sta err_a+2
         jsr ts_type
-        cmp #TY_RANGE
+        cmp #TY_FUNC
+        bne @nf
+        jmp fn_getattr
+@nf:    cmp #TY_RANGE
         beq @rs
         cmp #TY_SLICE
         bne @no
@@ -386,6 +390,185 @@ mt_data:
         lda [p2],y
         sta r0+2
         rts
+@no:    ldx #e_noattr & $FFFF
+        jmp ts_raise
+
+; ---- attribute assignment ------------------------------------------------------
+
+; [v x] -> [], x.name = v (u16 name): a function keeps it in its own
+; dict; the builtin types refuse, in CPython's words.
+op_store_attr:
+        jsr vm_peek2            ; t0 = v, t1 = x
+        jsr ts_swap01
+        ldy #1
+        lda [vm_ip],y
+        sta err_name
+        jsr ts_type
+        cmp #TY_FUNC
+        bne @no
+        jsr fn_dict             ; (t3 = its dict)
+        jsr fn_key              ; t0 = the name as a str, held
+        jsr vm_peek2            ; t1 = v
+        lda t0                  ; (vm_peek2: t0 = v, t1 = x)
+        sta t1
+        lda t0+2
+        sta t1+2
+        jsr fn_held_key
+        jsr ht_add
+        jsr gc_drop
+        lda vm_sp
+        sec
+        sbc #8
+        sta vm_sp
+        jmp vm_next3
+@no:    jmp mt_noset
+
+; [x] -> [], del x.name (u16 name).
+op_delete_attr:
+        jsr vm_peek_t0
+        ldy #1
+        lda [vm_ip],y
+        sta err_name
+        jsr ts_type
+        cmp #TY_FUNC
+        bne @no
+        lda t0
+        sta err_a
+        lda t0+2
+        sta err_a+2
+        ldy #10
+        lda [t0],y
+        beq @none
+        jsr fn_dict
+        jsr fn_key
+        jsr ht_del
+        bcc @none
+        jsr gc_drop
+        jsr vm_drop
+        jmp vm_next3
+@none:  ldx #e_noattr & $FFFF
+        jmp ts_raise
+@no:    jmp mt_noset
+
+; AttributeError for setting or deleting attribute err_name of the
+; builtin object t0: a range's or slice's start/stop/step are
+; "readonly", a method "is read-only", anything else has no __dict__.
+; Never returns.
+mt_noset:
+        lda t0
+        sta err_a
+        lda t0+2
+        sta err_a+2
+        jsr ts_type
+        cmp #TY_RANGE
+        beq @rs
+        cmp #TY_SLICE
+        bne @meth
+@rs:    lda err_name
+        sec
+        sbc #MT_FIRST+J_START
+        cmp #3
+        bcs @meth
+        ldx #e_roattr & $FFFF
+        jmp ts_raise
+@meth:  lda err_name
+        jsr mt_find
+        beq @nod
+        ldx #e_mro & $FFFF
+        jmp ts_raise
+@nod:   ldx #e_nodict & $FFFF
+        jmp ts_raise
+
+; t3 = the attribute dict of the function t0 (made when it has none;
+; t0 is a root).
+; Entry A16 I16; exit A16 I16. A, X, Y, p0 clobbered.
+fn_dict:
+        ldy #10
+        lda [t0],y
+        bne @have
+        lda #TY_DICT
+        jsr ht_new
+        ldy #8
+        lda p0
+        sta [t0],y
+        iny
+        iny
+        lda p0+2
+        sta [t0],y
+@have:  ldy #8
+        lda [t0],y
+        sta t3
+        iny
+        iny
+        lda [t0],y
+        sta t3+2
+        rts
+
+; t0 = the name err_name as a new str, held (gc_drop it after).
+; Entry A16 I16; exit A16 I16. A, X, Y, p0, p1, p2 clobbered.
+fn_key: lda t3+2                ; (t3 kept)
+        pha
+        lda t3
+        pha
+        lda err_name
+        jsr nm_str
+        jsr p0_hold
+        pla
+        sta t3
+        pla
+        sta t3+2
+; t0 = the newest hold (the key).
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+fn_held_key:
+        lda f:gc_tmpn
+        tax
+        lda f:gc_tmp-4,x
+        sta t0
+        lda f:gc_tmp-2,x
+        sta t0+2
+        rts
+
+; r0 = attribute err_name of the function t0: its __name__, or one given
+; it; AttributeError otherwise.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+fn_getattr:
+        lda err_name
+        cmp f:nm_xname
+        bne @dict
+        ldy #4                  ; __name__: its code's name
+        lda [t0],y
+        sta p2
+        iny
+        iny
+        lda [t0],y
+        sta p2+2
+        ldy #CO_NAME
+        lda [p2],y
+        lsr a
+        lsr a
+        jmp nm_str
+@dict:  ldy #10
+        lda [t0],y
+        beq @no
+        jsr fn_dict
+        lda t3                  ; t1 = the dict
+        sta t1
+        lda t3+2
+        sta t1+2
+        jsr fn_key
+        jsr ht_contains
+        bcc @no
+        jsr ent_off
+        clc
+        adc #8
+        tay
+        lda [p2],y
+        sta r0
+        iny
+        iny
+        lda [p2],y
+        sta r0+2
+        jmp gc_drop             ; (the key)
 @no:    ldx #e_noattr & $FFFF
         jmp ts_raise
 
@@ -1627,6 +1810,9 @@ s_atmost: .byte "at most ",0
 s_argument: .byte " argument",0
 s_got:  .byte ", got ",0
 e_noattr: .byte "AttributeError: '",2,"' object has no attribute '",1,"'",0
+e_roattr: .byte "AttributeError: readonly attribute",0
+e_mro:  .byte "AttributeError: '",2,"' object attribute '",1,"' is read-only",0
+e_nodict: .byte "AttributeError: '",2,"' object has no attribute '",1,"' and no __dict__ for setting new attributes",0
 e_nokw: .byte "TypeError: ",1,"() takes no keyword arguments",0
 e_mnokw: .byte "TypeError: ",2,".",1,"() takes no keyword arguments",0
 e_fnkw: .byte "TypeError: ",1,"() got keyword arguments, which Threadsnake does not support yet",0
