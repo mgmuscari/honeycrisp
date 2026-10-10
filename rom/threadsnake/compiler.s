@@ -268,7 +268,15 @@ cp_global:
         cmp #T_NAME
         beq @name
         jmp cp_syntax
-@name:  lda cu_nglob
+@name:  lda tk_val              ; (nonlocal too: CPython refuses)
+        ora #$8000
+        jsr cp_is_global
+        bcc @ok
+        and #$3FFF
+        sta err_name
+        ldx #e_nonlocal_global & $FFFF
+        jml ts_raise_l
+@ok:    lda cu_nglob
         asl a
         clc
         adc cu_glob0

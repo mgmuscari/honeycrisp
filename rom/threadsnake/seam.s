@@ -141,20 +141,6 @@ cl_reverse_l:
         jsr cl_reverse
         plb
         rtl
-gc_drop_l:
-        phb
-        phk
-        plb
-        jsr gc_drop
-        plb
-        rtl
-gc_hold_l:
-        phb
-        phk
-        plb
-        jsr gc_hold
-        plb
-        rtl
 int_tag_l:
         phb
         phk
@@ -204,13 +190,6 @@ ls_new_l:
         jsr ls_new
         plb
         rtl
-mt_arg_l:
-        phb
-        phk
-        plb
-        jsr mt_arg
-        plb
-        rtl
 mt_none_l:
         phb
         phk
@@ -232,20 +211,6 @@ mt_range_l:
         jsr mt_range
         plb
         rtl
-p0_r0_l:
-        phb
-        phk
-        plb
-        jsr p0_r0
-        plb
-        rtl
-ret_bool_l:
-        phb
-        phk
-        plb
-        jsr ret_bool
-        plb
-        rtl
 sq_cells_l:
         phb
         phk
@@ -265,13 +230,6 @@ str_put_l:
         phk
         plb
         jsr str_put
-        plb
-        rtl
-str_t0_l:
-        phb
-        phk
-        plb
-        jsr str_t0
         plb
         rtl
 ts_iter_m_l:

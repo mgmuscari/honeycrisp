@@ -12,14 +12,81 @@
 
 ; ---- helpers -----------------------------------------------------------------
 
+; $FE's smallest leaf routines, copied here: called in every method's
+; inner loops, they would cost more through a veneer than they do. Each
+; is exactly its namesake (objects.s, gc.s, methods.s, containers.s).
+; Entry A16 I16; exit A16 I16; as its namesake.
+fc_arg: asl a                   ; mt_arg: t0 = argument A
+        asl a
+        tay
+        lda [bi_args],y
+        sta t0
+        iny
+        iny
+        lda [bi_args],y
+        sta t0+2
+        rts
+fc_p0_r0:                       ; p0_r0
+        lda p0
+        sta r0
+        lda p0+2
+        sta r0+2
+        rts
+fc_ret_bool:                    ; ret_bool: r0 = True when carry is set
+        lda #C_TRUE
+        bcs @t
+        lda #C_FALSE
+@t:     sta r0
+        stz r0+2
+        rts
+fc_hold:                        ; gc_hold: p0 a root until fc_drop
+        lda f:gc_tmpn
+        cmp #GC_TMP_N*4
+        bcc @room
+        ldx #e_held & $FFFF
+        jml ts_raise_l
+@room:  tax
+        lda p0
+        sta f:gc_tmp,x
+        lda p0+2
+        sta f:gc_tmp+2,x
+        txa
+        clc
+        adc #4
+        sta f:gc_tmpn
+        rts
+fc_drop:                        ; gc_drop
+        lda f:gc_tmpn
+        sec
+        sbc #4
+        sta f:gc_tmpn
+        rts
+fc_str_t0:                      ; str_t0: carry set when t0 is a str (p2)
+        lda t0
+        sta p2
+        lda t0+2
+        beq @no
+        sta p2+2
+        lda p2
+        and #$0003
+        bne @no
+        lda [p2]
+        and #$00FF
+        cmp #TY_STR
+        bne @no
+        sec
+        rts
+@no:    clc
+        rts
+
 ; t0 = argument A, which must be a str: TypeError (the message X, \2 its
 ; type, \5 = A) otherwise. p2 = it.
 ; Entry A16 I16; exit A16 I16. A, Y clobbered.
 ss_str: sta err_n
         phx
-        jsl mt_arg_l
+        jsr fc_arg
         plx
-        jsl str_t0_l
+        jsr fc_str_t0
         bcs @x
         lda t0
         sta err_a
@@ -82,7 +149,7 @@ ss_bound:
         sec
         rts
 @given: pha
-        jsl mt_arg_l
+        jsr fc_arg
         pla
         lda t0+2
         bne @int
@@ -218,7 +285,7 @@ ss_piece:
         iny
         bra @c
 @x:     M16
-        jsl p0_r0_l
+        jsr fc_p0_r0
         rts
 
 ; ---- find, rfind, index, count, startswith, endswith ---------------------------
@@ -396,8 +463,8 @@ sx_with:
         lda #2
         jsr ss_range
         lda #1
-        jsl mt_arg_l
-        jsl str_t0_l
+        jsr fc_arg
+        jsr fc_str_t0
         bcc @n1one
         brl @one
 @n1one:
@@ -433,7 +500,7 @@ sx_with:
         sta t0
         lda t1+2
         sta t0+2
-        jsl str_t0_l
+        jsr fc_str_t0
         bcc @tbad
         lda 5,s
         jsr sx_with1
@@ -442,13 +509,13 @@ sx_with:
         pla
         pla
         sec
-        jsl ret_bool_l
+        jsr fc_ret_bool
         rts
 @tno:   pla
         pla
         pla
         clc
-        jsl ret_bool_l
+        jsr fc_ret_bool
         rts
 @tbad:  ldx #e_withtuple & $FFFF
         lda 5,s                 ; (the side, for the name)
@@ -474,7 +541,7 @@ sx_with:
         sta t1+2
         pla
         jsr sx_with1
-        jsl ret_bool_l
+        jsr fc_ret_bool
         rts
 
 ; Carry set when the str t1 is at the start (A = 0) or end (A = 1) of
@@ -542,7 +609,7 @@ ss_map: phx
         iny
         bra @c
 @x:     pla
-        jsl p0_r0_l
+        jsr fc_p0_r0
         rts
 ss_maps: .word ss_up & $FFFF, ss_low & $FFFF, ss_cap & $FFFF, ss_tit & $FFFF
 sx_upper:
@@ -661,11 +728,11 @@ ss_all: phx
         bra @c
 @yes:   pla
         sec
-        jsl ret_bool_l
+        jsr fc_ret_bool
         rts
 @no:    pla
         clc
-        jsl ret_bool_l
+        jsr fc_ret_bool
         rts
 ss_tests: .word ss_isdigit & $FFFF, ss_isalpha & $FFFF, ss_isspace & $FFFF
         .word ss_isalnum & $FFFF
@@ -710,11 +777,11 @@ ss_cased:
 @end:   pla
         lda m0
         cmp #1
-        jsl ret_bool_l
+        jsr fc_ret_bool
         rts
 @no:    pla
         clc
-        jsl ret_bool_l
+        jsr fc_ret_bool
         rts
 
 ; ---- strip ---------------------------------------------------------------------
@@ -741,13 +808,13 @@ ss_strip:
         cmp #2
         bcc @go
         lda #1
-        jsl mt_arg_l
+        jsr fc_arg
         lda t0+2
         bne @s
         lda t0
         cmp #C_NONE
         beq @go
-@s:     jsl str_t0_l
+@s:     jsr fc_str_t0
         bcs @chars
         lda 1,s                 ; "strip arg must be None or str"
         tay
@@ -876,7 +943,7 @@ ss_split:
         cmp #2
         bcc @kwsep
         lda #1
-        jsl mt_arg_l
+        jsr fc_arg
         bra @sep
 @kwsep: lda #MT_FIRST+J_SEP
         jsl kw_get_l
@@ -886,7 +953,7 @@ ss_split:
         lda t0
         cmp #C_NONE
         beq @max
-@ssep:  jsl str_t0_l
+@ssep:  jsr fc_str_t0
         bcs @sok
         lda t0
         sta err_a
@@ -907,7 +974,7 @@ ss_split:
         cmp #3
         bcc @kwmax
         lda #2
-        jsl mt_arg_l
+        jsr fc_arg
         bra @mx
 @kwmax: lda #MT_FIRST+J_MAXSPLIT
         jsl kw_get_l
@@ -923,7 +990,7 @@ ss_split:
 @mset:  sta f:ss_n
 @go:    lda #0                  ; the result list, held
         jsl ls_new_l
-        jsl gc_hold_l
+        jsr fc_hold
         pla
         cmp #MT_FIRST+J_RSPLIT
         beq @r
@@ -961,9 +1028,9 @@ ss_add: phx
         sta p0
         lda r0+2
         sta p0+2
-        jsl gc_hold_l
+        jsr fc_hold
         jsl ls_append_l
-        jsl gc_drop_l
+        jsr fc_drop
         ply
         plx
         rts
@@ -1013,7 +1080,7 @@ ss_wsplit:
         sta r0
         lda f:gc_tmp-2,x
         sta r0+2
-        jsl gc_drop_l
+        jsr fc_drop
         rts
 
 ; The held list = self split at each sep (t1), at most ss_n splits.
@@ -1066,7 +1133,7 @@ ss_ssplit:
         sta r0
         lda f:gc_tmp-2,x
         sta r0+2
-        jsl gc_drop_l
+        jsr fc_drop
         rts
 
 ; The held list = self split at runs of whitespace from the right, at
@@ -1127,7 +1194,7 @@ ss_rdone:
         sta p1+2
         pla
         jsl cl_reverse_l
-        jsl gc_drop_l
+        jsr fc_drop
         rts
 
 ; Carry set when self's character before X (p1) is whitespace.
@@ -1193,19 +1260,19 @@ ss_rssplit:
 sx_join:
         jsl mt_one_l
         lda #1
-        jsl mt_arg_l
+        jsr fc_arg
         lda #e_joiniter & $FFFF ; (not iterable: "can only join an iterable")
         sta f:it_msg
         jsl ts_iter_m_l
         lda #0                  ; the items, in a list, held
         jsl ls_new_l
-        jsl gc_hold_l
+        jsr fc_hold
         lda p0
         sta p1
         lda p0+2
         sta p1+2
         lda #1
-        jsl mt_arg_l
+        jsr fc_arg
         lda t0
         sta t1
         lda t0+2
@@ -1238,7 +1305,7 @@ sx_join:
         iny
         lda [p2],y
         sta t0+2
-        jsl str_t0_l
+        jsr fc_str_t0
         bcs @ok
         lda f:ss_st
         sta err_n
@@ -1326,8 +1393,8 @@ sx_join:
         inc a
         sta f:ss_st
         brl @put
-@done:  jsl p0_r0_l
-        jsl gc_drop_l
+@done:  jsr fc_p0_r0
+        jsr fc_drop
         rts
 
 ; str.replace(old, new[, count])
@@ -1365,7 +1432,7 @@ sx_replace:
         cmp #4
         bcc @go
         lda #3
-        jsl mt_arg_l
+        jsr fc_arg
         jsl bi_int_l
         lda m0+2
         bmi @go
@@ -1417,7 +1484,7 @@ sx_replace:
         bne @some
         jmp ss_selfr
 @some:  lda #2                  ; ss_n = len(new)
-        jsl mt_arg_l
+        jsr fc_arg
         ldy #4
         lda [t0],y
         sta f:ss_n
@@ -1452,7 +1519,7 @@ sx_replace:
 @bigx:  ldx #e_memory & $FFFF
         jml ts_raise_l
 @fits:  jsl str_new_l
-        jsl p0_r0_l               ; r0: the result
+        jsr fc_p0_r0               ; r0: the result
         pla
         sta m0
         pla
@@ -1464,21 +1531,21 @@ sx_replace:
         lda p0+2
         sta t2+2
         lda #2                  ; t0: new's characters
-        jsl mt_arg_l
+        jsr fc_arg
         lda t0
         clc
         adc #6
         sta t0
         jsr ss_self
         lda #1
-        jsl mt_arg_l
+        jsr fc_arg
         lda t0                  ; (mt_arg took t0: new's again after)
         sta t1
         lda t0+2
         sta t1+2
         jsr ss_sub
         lda #2
-        jsl mt_arg_l
+        jsr fc_arg
         lda t0
         clc
         adc #6
@@ -1597,7 +1664,7 @@ ss_part:
         iny
         cpy #20
         bne @none
-        jsl gc_hold_l
+        jsr fc_hold
         plp
         bcs @found
         jsr ss_empty            ; not there
@@ -1625,7 +1692,7 @@ ss_part:
         lda #0
         jsr ss_tput
         lda #1                  ; sep: the argument
-        jsl mt_arg_l
+        jsr fc_arg
         lda t0
         sta r0
         lda t0+2
@@ -1634,7 +1701,7 @@ ss_part:
         jsr ss_tput
         jsr ss_self             ; after: self[where + len(sep):]
         lda #1
-        jsl mt_arg_l
+        jsr fc_arg
         ldy #4
         lda [t0],y
         clc
@@ -1655,14 +1722,14 @@ ss_part:
         sta r0
         lda f:gc_tmp-2,x
         sta r0+2
-        jsl gc_drop_l
+        jsr fc_drop
         rts
 
 ; r0 = a new empty str.
 ss_empty:
         lda #0
         jsl str_new_l
-        jsl p0_r0_l
+        jsr fc_p0_r0
         rts
 
 ; The held tuple's item at +8+A = r0 / = self.
@@ -1708,14 +1775,14 @@ sx_splitlines:
         cmp #2
         bcc @go
         lda #1
-        jsl mt_arg_l
+        jsr fc_arg
         jsl ts_truth_l
         beq @go
         lda #$0001
         sta f:ss_n
 @go:    lda #0
         jsl ls_new_l
-        jsl gc_hold_l
+        jsr fc_hold
         jsr ss_self
         ldx #$0000              ; X: the line's start
         txy
@@ -1760,7 +1827,7 @@ sx_splitlines:
         sta r0
         lda f:gc_tmp-2,x
         sta r0+2
-        jsl gc_drop_l
+        jsr fc_drop
         rts
 
 ; Carry set when A breaks a line (splitlines).
@@ -1785,7 +1852,7 @@ ss_isbreak:
 sx_zfill:
         jsl mt_one_l
         lda #1
-        jsl mt_arg_l
+        jsr fc_arg
         jsl bi_int_l
         jsr ss_self
         jsr ss_width            ; A = the padding (0: self)
@@ -1825,7 +1892,7 @@ sx_zfill:
         jsr ss_putc
         inx
         bra @rl
-@x:     jsl p0_r0_l
+@x:     jsr fc_p0_r0
         rts
 
 ; The character A at Y of the new str p0; Y on one.
@@ -1894,8 +1961,8 @@ ss_just:
         cmp #3
         bcc @w
         lda #2
-        jsl mt_arg_l
-        jsl str_t0_l
+        jsr fc_arg
+        jsr fc_str_t0
         bcs @s
         lda t0
         sta err_a
@@ -1914,7 +1981,7 @@ ss_just:
         and #$00FF
         sta f:ss_n
 @w:     lda #1
-        jsl mt_arg_l
+        jsr fc_arg
         jsl bi_int_l
         jsr ss_self
         jsr ss_width
@@ -1964,7 +2031,7 @@ ss_just:
         tax
         jsr @fill
         pla
-        jsl p0_r0_l
+        jsr fc_p0_r0
         rts
 @fill:  cpx #$0000
         beq @fx

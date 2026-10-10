@@ -41,15 +41,20 @@ cp_resolve:
         lda #$0000
         sta f:cp_nf
         sta f:cp_nc
-        ldx cu_fix0             ; the free names of the functions inside
-@a:     cpx cu_fix              ; it, first: they decide the cells
+        jsr cp_hasenc
+        lda #$0000
+        rol a
+        pha                     ; (1,s below: 1 when a function or open
+        ldx cu_fix0             ; comprehension is around it)
+@a:     cpx cu_fix              ; the free names of the functions inside
+                                ; it, first: they decide the cells
         bcc @a1
         brl @b0
 @a1:    lda f:cp_fixups & $FF0000,x
         cmp #$C000
         bcs @a2
         brl @anext
-@a2:    phx                     ; 1,s: the entry
+@a2:    phx                     ; 1,s: the entry, 3,s: the flag
         lda f:(cp_fixups & $FF0000)+2,x
         and #$3FFF
         jsr cp_find_local
@@ -78,8 +83,14 @@ cp_resolve:
         and #$3FFF
         brl cp_nobinding
 @afree: lda 1,s                 ; free here too: theirs comes from our
-        tax                     ; free slot (after the locals)
+        tax                     ; free slot (after the locals), when
+        lda 3,s                 ; something around could bind it; else
+        bne @af1                ; a global (mailbox #22)
         lda f:(cp_fixups & $FF0000)+2,x
+        bpl @anext2
+        and #$3FFF
+        brl cp_nobinding
+@af1:   lda f:(cp_fixups & $FF0000)+2,x
         jsr cp_addfree
         clc
         adc cu_nloc
@@ -95,11 +106,7 @@ cp_resolve:
         inx
         inx
         brl @a
-@b0:    jsr cp_hasenc           ; then its own references
-        lda #$0000
-        rol a
-        pha                     ; 1,s: 1 when a function or comprehension
-        ldx cu_fix0             ; is around it
+@b0:    ldx cu_fix0             ; then its own references
 @b:     cpx cu_fix
         bcc @b1
         brl @done
@@ -159,7 +166,29 @@ cp_resolve:
         inx
         inx
         brl @b
-@done:  pla
+@done:  ldx cu_glob0             ; each nonlocal declared here is free,
+        ldy #$0000              ; used or not: it must be bound around it
+@nl:    cpy cu_nglob
+        beq @nlx
+        lda f:cp_globs & $FF0000,x
+        bpl @nln
+        pha
+        lda 3,s
+        bne @nlf
+        pla
+        and #$3FFF
+        brl cp_nobinding
+@nlf:   pla
+        phx
+        phy
+        jsr cp_addfree
+        ply
+        plx
+@nln:   inx
+        inx
+        iny
+        bra @nl
+@nlx:   pla
         ldx cu_fix0             ; the free names go up: entries at cu_fix0
         ldy #$0000              ; ($BFFF: cp_make_function puts the code
 @up:    tya                     ; object's constant index there)
@@ -706,7 +735,12 @@ cp_nonlocal:
         beq @name
         jmp cp_syntax
 @name:  lda tk_val
-        jsr cp_find_local       ; (bound already: CPython refuses)
+        jsr cp_is_global        ; (global too: CPython refuses)
+        bcc @ng
+        sta err_name
+        ldx #e_nonlocal_global & $FFFF
+        jml ts_raise_l
+@ng:    jsr cp_find_local       ; (bound already: CPython refuses)
         bcc @new
         lda tk_val
         sta err_name
