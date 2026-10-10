@@ -1008,6 +1008,8 @@ ht_del: jsr ts_hash
         sta t2
         lda r0+2
         sta t2+2
+; ...with its hash cell already in t2.
+ht_del_h:
         ldy #10
         lda [t3],y
         beq @no
@@ -1060,14 +1062,14 @@ ht_contains:
 ; r0 = a new, empty dict, set or frozenset (type A).
 ; Entry A16 I16; exit A16 I16. A, X, Y, p0 clobbered.
 ht_new: tax
-        lda #16
+        lda #20                 ; (+16: a set's pop finger, CPython's)
         jsr ts_alloc
         lda #$0000
         ldy #4
 @z:     sta [p0],y
         iny
         iny
-        cpy #16
+        cpy #20
         bne @z
         jmp p0_r0
 

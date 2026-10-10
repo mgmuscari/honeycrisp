@@ -148,6 +148,50 @@ mt_tab: .byte MR_LIST, J_APPEND
         .word dm_clear & $FFFF
         .byte MR_DICT, J_POPITEM
         .word dm_popitem & $FFFF
+        .byte MR_SET, J_ADD
+        .word sm_add & $FFFF
+        .byte MR_SET, J_REMOVE
+        .word sm_remove & $FFFF
+        .byte MR_SET, J_DISCARD
+        .word sm_discard & $FFFF
+        .byte MR_SET, J_POP
+        .word sm_pop & $FFFF
+        .byte MR_SET, J_CLEAR
+        .word sm_clear & $FFFF
+        .byte MR_SET, J_UPDATE
+        .word sm_update & $FFFF
+        .byte MR_SET, J_COPY
+        .word sm_copy & $FFFF
+        .byte MR_FROZENSET, J_COPY
+        .word sm_copy & $FFFF
+        .byte MR_SET, J_UNION
+        .word sm_union & $FFFF
+        .byte MR_FROZENSET, J_UNION
+        .word sm_union & $FFFF
+        .byte MR_SET, J_INTERSECTION
+        .word sm_intersection & $FFFF
+        .byte MR_FROZENSET, J_INTERSECTION
+        .word sm_intersection & $FFFF
+        .byte MR_SET, J_DIFFERENCE
+        .word sm_difference & $FFFF
+        .byte MR_FROZENSET, J_DIFFERENCE
+        .word sm_difference & $FFFF
+        .byte MR_SET, J_SYMDIFF
+        .word sm_symdiff & $FFFF
+        .byte MR_FROZENSET, J_SYMDIFF
+        .word sm_symdiff & $FFFF
+        .byte MR_SET, J_ISSUBSET
+        .word sm_issubset & $FFFF
+        .byte MR_FROZENSET, J_ISSUBSET
+        .word sm_issubset & $FFFF
+        .byte MR_SET, J_ISSUPERSET
+        .word sm_issuperset & $FFFF
+        .byte MR_FROZENSET, J_ISSUPERSET
+        .word sm_issuperset & $FFFF
+        .byte MR_SET, J_ISDISJOINT
+        .word sm_isdisjoint & $FFFF
+        .byte MR_FROZENSET, J_ISDISJOINT
+        .word sm_isdisjoint & $FFFF
 mt_tab_end:
 MT_K       = (mt_tab_end - mt_tab) / 4
 
