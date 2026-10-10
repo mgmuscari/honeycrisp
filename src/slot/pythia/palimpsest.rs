@@ -239,8 +239,8 @@ const RULES: &str = "- do \"done\": input says in a sentence what was achieved. 
 when the goal is fully reached.\n\n\
 Threadsnake is Python 3 with these differences that matter: ints are 31 bits (-1073741824 to 1073741823; past \
 that, OverflowError); there are no floats yet (no 1.5, and `/` is a syntax error: use //); strings are bytes \
-(ASCII); no classes, try/except or imports yet, and no yield or generators; exec() and eval() inside a \
-function use the session's globals, not the function's locals. The machine's own builtins: peek(address) reads \
+(ASCII); no classes, try/except or imports yet (so a generator's close() and throw() wait for exceptions); \
+exec() and eval() inside a function use the session's globals, not the function's locals. The machine's own builtins: peek(address) reads \
 a byte at a 24-bit address, poke(address, byte) writes one (the I/O page $C000-$CFFF is the hardware: careful), \
 run() runs the program buffer, monitor() enters the machine-language monitor. A long-running loop holds the \
 machine until it ends: keep loops bounded.\n\n\
@@ -406,7 +406,8 @@ mod tests {
         let sys = Palimpsest::new(true).system_prompt(&Config::default());
         assert!(sys.contains("`/` is a syntax error"), "{sys}");
         assert!(sys.contains("exec() and eval() inside a function use the session's globals"), "{sys}");
-        assert!(sys.contains("no yield"), "{sys}");
+        assert!(!sys.contains("no yield"), "generators have landed (#81): {sys}");
+        assert!(sys.contains("close() and throw() wait for exceptions"), "{sys}");
     }
 
     #[test]
