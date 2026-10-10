@@ -162,6 +162,15 @@ CPython's, and check their arguments when made, as CPython's do.
 Pinned by `tests/threadsnake/gen_drains.py`,
 `tests/threadsnake/gen_zip_type.py` and `tests/threadsnake/map_type.py`.
 
+## No * or ** inside displays yet
+
+`[*a, 2]`, `(*a, 2)`, `a = *b, 2`, `{*a}` and `{**d, k: v}` are a
+`SyntaxError: invalid syntax`, where CPython unpacks them into the new
+list, tuple, set or dict. Calls take `*a` and `**d`, and assignment
+targets take `*rest`.
+
+Pinned by `tests/threadsnake/star_display.py`.
+
 ## The @ operator comes in Tier 4
 
 `@` is a decorator only. As an operator (matrix multiplication), it waits
@@ -230,8 +239,13 @@ chain of 300 `**`, which groups right to left, does: `SyntaxError: an
 expression needs more than 252 stack cells (Threadsnake's limit)`,
 before any of the program runs.
 
-Pinned by `tests/threadsnake/toobig.py`, `tests/threadsnake/consts_4097.py`
-and `tests/threadsnake/stack_cells_pow.py`.
+A function has at most 255 locals (its parameters included) and uses at
+most 127 free variables, and functions nest at most 52 deep (the
+compiler keeps each enclosing unit); one more is the same MemoryError.
+
+Pinned by `tests/threadsnake/toobig.py`, `tests/threadsnake/consts_4097.py`,
+`tests/threadsnake/stack_cells_pow.py`, `tests/threadsnake/locals_256.py`,
+`tests/threadsnake/free_128.py` and `tests/threadsnake/nest_53.py`.
 
 ## 384 KB or more
 
@@ -246,7 +260,7 @@ which works as before. Pinned by `src/rom.rs`
 
 Every distinct identifier a session has seen (variables, functions,
 parameters, in programs and at the REPL) takes a slot in a table of 1024;
-names are never forgotten until the machine restarts. 174 are taken at
+names are never forgotten until the machine restarts. 206 are taken at
 boot: the keywords, the builtins, the names of the methods, attributes
 and keyword arguments the builtin types know, and the prelude's. The next new name stops compilation with
 `MemoryError: too many names`. CPython has no such limit. (Tier 1 will
