@@ -1,0 +1,26 @@
+# String methods.
+s = "  Hello, World!  \n"
+print(s.strip(), "|" + s.lstrip() + "|", "|" + s.rstrip() + "|", "xxhixx".strip("x"), "abcba".strip("ab"))
+print("a b  c\t d\n".split(), "a,b,,c".split(","), "a,b,c".split(",", 1), "  x  y ".split(None, 1))
+print("".split(), "".split(","), "abc".split("abc"), "aaa".split("a"), "1--2--3".split("--"))
+print("a b c".split(maxsplit=1), "a-b-c".split(sep="-"), "x".split(" ", 0))
+print("-".join(["a", "b", "c"]), "".join([]), ", ".join(("x",)), "+".join("abc"), "".join([]))
+print("hello".startswith("he"), "hello".startswith("lo", 3), "hello".endswith("lo"), "hello".endswith(("x", "lo")), "hello".startswith(("h", "y"), 0, 1))
+print("hello".find("l"), "hello".rfind("l"), "hello".find("z"), "hello".find("l", 3), "hello".find("", 2), "hello".rfind("", 1, 3))
+print("hello".index("e"), "banana".count("a"), "banana".count("an"), "aaaa".count("aa"), "abc".count(""), "banana".count("a", 2, 5))
+print("hello".replace("l", "L"), "aaa".replace("a", "bb", 2), "abc".replace("", "-"), "abc".replace("x", "y"), "a.b.c".replace(".", ""))
+print("MiXeD 123".upper(), "MiXeD 123".lower(), "hello world".capitalize(), "hELLO wORLD it's".title(), "3rd time".title())
+print("123".isdigit(), "12a".isdigit(), "".isdigit(), "abc".isalpha(), "ab1".isalpha(), " \t\n".isspace(), "".isspace())
+print("ab12".isalnum(), "ab 12".isalnum(), "ABC1".isupper(), "AbC".isupper(), "abc1".islower(), "123".islower())
+print("aBc".islower(), "Abc".isupper(), "a1B".isupper(), "A1b".islower())
+print("a\nb\r\nc\rd".splitlines(), "x\n\ny\n".splitlines(), "a\nb".splitlines(True), "".splitlines())
+print("key=value=x".partition("="), "key=value=x".rpartition("="), "abc".partition("z"), "abc".rpartition("z"))
+print("42".zfill(5), "-42".zfill(5), "+7".zfill(4), "abc".zfill(2))
+print("|" + "ab".ljust(5) + "|" + "ab".rjust(5, "*") + "|" + "ab".center(7, "-") + "|" + "abc".center(6) + "|" + "x".center(4, ".") + "|")
+words = "the quick brown fox".split()
+print(" ".join([w.upper() for w in words]), " ".join([w.capitalize() for w in words]))
+line = "name: Ada Lovelace ; born: 1815"
+fields = [f.strip() for f in line.split(";")]
+print(fields, [f.split(":")[1].strip() for f in fields])
+print("A-B".lower().split("-"), "x".join("abc").upper(), "end")
+print("abcab".rindex("ab"), "abcab".rindex("b", 0, 3), "abcab".rfind("ab", 1))

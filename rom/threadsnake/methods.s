@@ -73,15 +73,16 @@ J_RJUST    = 50
 J_CENTER   = 51
 J_CAPITALIZE = 52
 J_TITLE    = 53
-J_START    = 54             ; attributes and keyword names
-J_STOP     = 55
-J_STEP     = 56
-J_SEP      = 57
-J_END      = 58
-J_KEY      = 59
-J_DEFAULT  = 60
-J_MAXSPLIT = 61
-J_FLUSH    = 62
+J_RINDEX   = 54
+J_START    = 55             ; attributes and keyword names
+J_STOP     = 56
+J_STEP     = 57
+J_SEP      = 58
+J_END      = 59
+J_KEY      = 60
+J_DEFAULT  = 61
+J_MAXSPLIT = 62
+J_FLUSH    = 63
 ; type rows
 MR_LIST    = 0
 MR_TUPLE   = 1
@@ -192,6 +193,66 @@ mt_tab: .byte MR_LIST, J_APPEND
         .word sm_isdisjoint & $FFFF
         .byte MR_FROZENSET, J_ISDISJOINT
         .word sm_isdisjoint & $FFFF
+        .byte MR_STR|MK_KW, J_SPLIT
+        .word sx_split & $FFFF
+        .byte MR_STR, J_JOIN
+        .word sx_join & $FFFF
+        .byte MR_STR, J_STRIP
+        .word sx_strip & $FFFF
+        .byte MR_STR, J_LSTRIP
+        .word sx_lstrip & $FFFF
+        .byte MR_STR, J_RSTRIP
+        .word sx_rstrip & $FFFF
+        .byte MR_STR, J_STARTSWITH
+        .word sx_startswith & $FFFF
+        .byte MR_STR, J_ENDSWITH
+        .word sx_endswith & $FFFF
+        .byte MR_STR, J_FIND
+        .word sx_find & $FFFF
+        .byte MR_STR, J_RFIND
+        .word sx_rfind & $FFFF
+        .byte MR_STR, J_RINDEX
+        .word sx_rindex & $FFFF
+        .byte MR_STR, J_INDEX
+        .word sx_index & $FFFF
+        .byte MR_STR, J_COUNT
+        .word sx_count & $FFFF
+        .byte MR_STR, J_REPLACE
+        .word sx_replace & $FFFF
+        .byte MR_STR, J_UPPER
+        .word sx_upper & $FFFF
+        .byte MR_STR, J_LOWER
+        .word sx_lower & $FFFF
+        .byte MR_STR, J_ISDIGIT
+        .word sx_isdigit & $FFFF
+        .byte MR_STR, J_ISALPHA
+        .word sx_isalpha & $FFFF
+        .byte MR_STR, J_ISSPACE
+        .word sx_isspace & $FFFF
+        .byte MR_STR, J_ISALNUM
+        .word sx_isalnum & $FFFF
+        .byte MR_STR, J_ISUPPER
+        .word sx_isupper & $FFFF
+        .byte MR_STR, J_ISLOWER
+        .word sx_islower & $FFFF
+        .byte MR_STR, J_SPLITLINES
+        .word sx_splitlines & $FFFF
+        .byte MR_STR, J_PARTITION
+        .word sx_partition & $FFFF
+        .byte MR_STR, J_RPARTITION
+        .word sx_rpartition & $FFFF
+        .byte MR_STR, J_ZFILL
+        .word sx_zfill & $FFFF
+        .byte MR_STR, J_LJUST
+        .word sx_ljust & $FFFF
+        .byte MR_STR, J_RJUST
+        .word sx_rjust & $FFFF
+        .byte MR_STR, J_CENTER
+        .word sx_center & $FFFF
+        .byte MR_STR, J_CAPITALIZE
+        .word sx_capitalize & $FFFF
+        .byte MR_STR, J_TITLE
+        .word sx_title & $FFFF
 mt_tab_end:
 MT_K       = (mt_tab_end - mt_tab) / 4
 
@@ -211,15 +272,9 @@ mt_init:
         beq @x
         lda mt_tab,y            ; row * MT_NAMES + j
         and #$007F
-        sta m0
-        asl a                   ; (MT_NAMES = 63 = 64 - 1)
         asl a
-        asl a
-        asl a
-        asl a
-        asl a
-        sec
-        sbc m0
+        tax
+        lda mr_base,x
         sta m0
         lda mt_tab+1,y
         and #$00FF
@@ -239,7 +294,11 @@ mt_init:
         iny
         bra @e
 @x:     rts
-        .assert MT_NAMES = 63, "mt_init multiplies by 63"
+
+; Where each row starts in mt_grid: row * MT_NAMES.
+mr_base: .word 0, MT_NAMES, 2*MT_NAMES, 3*MT_NAMES, 4*MT_NAMES, 5*MT_NAMES
+        .word 6*MT_NAMES
+        .assert MR_ROWS = 7, "mr_base has a word per row"
 
 ; A = entry k's routine; X = its row byte (row | MK_KW). k in A.
 ; Entry A16 I16; exit A16 I16. Y clobbered.
@@ -270,15 +329,9 @@ mt_find:
         and #$00FF
         cmp #$00FF
         beq @no1
-        sta m0                  ; row * 63 + j
-        asl a
-        asl a
-        asl a
-        asl a
-        asl a
-        asl a
-        sec
-        sbc m0
+        asl a                   ; row * MT_NAMES + j
+        tax
+        lda mr_base,x
         clc
         adc 1,s
         tax

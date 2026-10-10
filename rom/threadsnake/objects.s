@@ -232,6 +232,7 @@ mt_names:
         .byte 7,"isspace", 7,"isalnum", 7,"isupper", 7,"islower"
         .byte 10,"splitlines", 9,"partition", 10,"rpartition", 5,"zfill"
         .byte 5,"ljust", 5,"rjust", 6,"center", 10,"capitalize", 5,"title"
+        .byte 6,"rindex"
         .byte 5,"start", 4,"stop", 4,"step", 3,"sep", 3,"end", 3,"key"
         .byte 7,"default", 8,"maxsplit", 5,"flush"
         .byte 0
