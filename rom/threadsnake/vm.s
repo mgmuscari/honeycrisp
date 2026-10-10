@@ -208,7 +208,9 @@ vm_poll:
         M8
         sta f:kqhead
         M16
-@break: ldx #e_interrupt & $FFFF
+@break: lda #$0000              ; (never a Pythia EXEC's error: no result
+        sta f:py_inexec         ; for it, mailbox #52)
+        ldx #e_interrupt & $FFFF
         jmp ts_raise
 @x:     lda f:py_live           ; a Pythia session (pythia.s): the card's
         beq @rx                 ; KILL stops the program as Ctrl-C does,
@@ -216,11 +218,8 @@ vm_poll:
         lda f:PY_STATUS
         M16
         lsr a                   ; (b0: KILLED)
-        bcs @kill
+        bcs @break
 @rx:    rts
-@kill:  lda #$0000              ; (not an EXEC's error: no result for it)
-        sta f:py_inexec
-        bra @break
 
 ; vm_k and vm_bc for the code object vm_co.
 ; Entry A16 I16; exit A16 I16. A, Y clobbered.

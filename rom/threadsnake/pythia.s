@@ -21,8 +21,6 @@
 ; =====================================================================
 
 PY_CAP     = 2000           ; an EXEC's output kept for its result (bytes)
-PY_MBOX    = $00C800        ; the mailbox window (slot 4 owns it after $C400)
-PY_IOSEL   = $00C400
 PY_C02D    = $00C02D
 PY_PAYLOAD = 2039           ; slot/pythia.rs MAX_PAYLOAD
 PL_PYTHIA  = 3              ; prelude.s's <pythia> and <reserve> (pl_tab),
@@ -973,8 +971,7 @@ py_driver:
         .byte "                <py>(5, p[3:], seq)",10
         .byte "                reply(seq, 0, <py>(7, None))",10
         .byte "            elif k == 8:",10
-        .byte "                v = <py>(6, p[3:], seq)",10
-        .byte "                reply(seq, 0, <py>(7, repr(v)))",10
+        .byte "                reply(seq, 0, <py>(7, <py>(6, p[3:], seq)))",10
         .byte "            elif k == 9:",10
         .byte "                reply(seq, 0, state())",10
         .byte "            else:",10

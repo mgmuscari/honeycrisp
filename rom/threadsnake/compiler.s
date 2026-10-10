@@ -93,7 +93,20 @@ cp_compile:
         bne @ev
         jsr lx_next
         bra @nl
-@ev:    jsr cp_exprlist
+@ev:    lda f:cp_pyflag         ; a Pythia EVAL: repr(<expr>), inside the
+        beq @evx0               ; window (an error in the repr is its
+        lda #C_BUILTIN+4*BI_REPR ; result too: mailbox #52)
+        sta t0
+        stz t0+2
+        jsr cp_load_const
+@evx0:  jsr cp_exprlist
+        lda f:cp_pyflag
+        beq @nl2
+        lda #OP_CALL
+        ldx #1
+        jsr cp_emit_op8
+        lda #-1
+        jsr cp_stack
 @nl2:   lda tk
         cmp #T_NEWLINE
         bne @evx

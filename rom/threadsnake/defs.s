@@ -598,6 +598,8 @@ MF_INDEX   = $0FFF          ; (the code object's constant index)
 ; ---- hardware ----
 PY_DEV     = $00C0C0        ; Pythia's registers, slot 4 (pythia.s)
 PY_STATUS  = PY_DEV         ; (b0: KILLED)
+PY_MBOX    = $00C800        ; the mailbox window (slot 4 owns it after $C400)
+PY_IOSEL   = $00C400
 scc_bcmd   = $00C038        ; SCC channel B command (RR0 on read)
 scc_bdata  = $00C03A        ; SCC channel B data
 SCC_TXEMPTY = $04           ; RR0: transmit buffer empty

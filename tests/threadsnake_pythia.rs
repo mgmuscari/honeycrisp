@@ -243,8 +243,38 @@ fn ctrl_c_leaves_serve_and_puts_c02d_back() {
 #[test]
 fn ask_returns_the_completion() {
     let (mut r, seen, _audit) = driving(vec![], "print('A:', pythia().ask('six times seven'))");
-    run_until(&mut r, 2000, |r| screen(&r.m).iter().any(|l| l.starts_with("A: ")));
-    assert!(screen(&r.m).iter().any(|l| l.starts_with("A: forty-two")), "{}", screen(&r.m).join("\n"));
+    run_until(&mut r, 2000, |r| screen(&r.m).iter().any(|l| l.starts_with("A: forty-two")));
+    r.frames(5);
     assert!(seen.lock().unwrap().contains(&Request::Prompt(b"six times seven".to_vec())));
     assert_eq!(r.m.sys.read(0x00_C02D) & 0x10, 0, "$C02D as found");
+}
+
+/// Mailbox #52 P3-a, P3-b: the user's Ctrl-C during an EXEC is never the
+/// EXEC's result: the session ends at >>> with $C02D put back, and the
+/// card hears CANCEL (the host reports the end, not a timeout).
+#[test]
+fn ctrl_c_during_an_exec_ends_the_session_and_cancels() {
+    let (mut r, seen, audit) = driving(vec![exec("k = 1"), exec("while True: pass")], "pythia().serve()");
+    run_until(&mut r, 2000, |_| audit.entries().iter().filter(|e| matches!(e, AuditEntry::Code { .. })).count() == 2);
+    r.frames(30);
+    r.press(3);
+    run_until(&mut r, 200, |r| screen(&r.m).iter().any(|l| l.contains("KeyboardInterrupt")));
+    r.frames(10);
+    let res = results(&seen);
+    assert_eq!(res.iter().map(|r| r.0).collect::<Vec<_>>(), [1], "no result for the interrupted EXEC: {res:?}");
+    assert!(seen.lock().unwrap().contains(&Request::Cancel), "the card heard the session end");
+    assert_eq!(r.m.sys.read(0x00_C02D) & 0x10, 0, "$C02D as found");
+}
+
+/// Mailbox #52 P3-c: an EVAL's repr runs inside its window, so a repr that
+/// fails is the EVAL's result, and serve() carries on.
+#[test]
+fn an_evals_failing_repr_is_its_result() {
+    let (mut r, seen, _audit) = driving(vec![exec("x = []\nfor i in range(2000):\n    x = [x]"), eval("x"), eval("1")],
+        "pythia().serve()");
+    run_until(&mut r, 4000, |_| results(&seen).len() >= 3);
+    let res = results(&seen);
+    let er = |seq: u16| ExecResult::decode(&res.iter().find(|r| r.0 == seq).unwrap().2).unwrap();
+    assert!(er(2).error.starts_with(b"RecursionError"), "{:?}", er(2));
+    assert_eq!(er(3).repr, b"1");
 }

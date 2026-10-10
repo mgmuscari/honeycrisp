@@ -173,19 +173,36 @@ ts_resume:
 @repl:  jmp ts_repl
 
 ; At >>>: a Pythia session ends (Ctrl-C, an error in serve()'s own code,
-; a KILL), and $C02D is put back as the session found it (slot 4 is the
-; mouse's firmware on a IIgs: mailbox #38).
-; Entry A16 I16; exit A16 I16. A clobbered.
+; a KILL). The card hears it (CANCEL, so the host reports the end rather
+; than waiting out a timeout: mailbox #52), and $C02D is put back as the
+; session found it (slot 4 is the mouse's firmware on a IIgs: #38).
+; Entry A16 I16; exit A16 I16. A, X clobbered.
 py_atprompt:
         lda f:py_live
         beq @x
         M8
+        lda f:PY_IOSEL          ; (the window: slot 4's)
+        lda #0                  ; page 0: the request
+        sta f:PY_DEV+3
+        M16
+        ldx #6
+@h:     lda f:py_cancel,x
+        sta f:PY_MBOX,x
+        dex
+        dex
+        bpl @h
+        M8
+        lda #3                  ; CANCEL
+        sta f:PY_DEV+2
         lda f:py_c2d
         sta f:$00C02D
         M16
         lda #$0000
         sta f:py_live
 @x:     rts
+; CANCEL's frame: seq, op 3, flags (header version 1), no payload, the
+; empty payload's CRC ($FFFF).
+py_cancel: .word $FFFF, $1003, 0, $FFFF
 
 ; The character A into the Pythia EXEC's capture (pythia.s), if there is
 ; room: PY_CAP characters are kept.
