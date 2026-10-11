@@ -62,10 +62,21 @@ struct AgentSettings {
     /// take over ("<name> says: ..."). Never built in (mailbox #22).
     #[serde(default = "default_user_name")]
     user_name: String,
+    /// Where each run is logged for training (`--agent-log`); None: not
+    /// logged. On by default, saved settings included.
+    #[serde(default = "default_log_dir")]
+    log_dir: Option<String>,
 }
 
 fn default_user_name() -> String {
     "User".into()
+}
+
+/// The training log's home: one JSONL file per agent run.
+const DEFAULT_LOG_DIR: &str = "~/Honeycrisp/agent-runs";
+
+fn default_log_dir() -> Option<String> {
+    Some(DEFAULT_LOG_DIR.into())
 }
 
 impl AgentSettings {
@@ -74,6 +85,7 @@ impl AgentSettings {
             goal, input: AgentInput::Applesoft, dma: false, notes: None,
             endpoint: LMSTUDIO.0.into(), model: LMSTUDIO.1.into(), key_var: String::new(),
             reasoning: String::new(), max_tokens: 4000, steps: 40, revise: false, debug: false, user_name: default_user_name(),
+            log_dir: default_log_dir(),
         }
     }
 }
@@ -111,6 +123,7 @@ fn agent_launch(a: &AgentSettings, tokens: &str) -> Result<(Vec<String>, Vec<(St
     if a.dma && a.input != AgentInput::Palimpsest { args.push("--agent-dma".into()); }
     if a.revise { args.push("--agent-revise".into()); }
     if let Some(n) = &a.notes { args.push("--agent-notes".into()); args.push(n.clone()); }
+    if let Some(d) = a.log_dir.as_deref().filter(|d| !d.trim().is_empty()) { args.extend(["--agent-log".to_string(), d.to_string()]); }
     let mut env = vec![
         ("PYTHIA_URL".to_string(), a.endpoint.clone()),
         ("PYTHIA_MODEL".to_string(), a.model.clone()),
@@ -825,6 +838,17 @@ impl App {
                     if ui.add(egui::TextEdit::singleline(&mut a.user_name).desired_width(160.0))
                         .on_hover_text("What the agent's history calls you when you type into a session or take over.").changed() { changed = true; }
                 });
+                ui.horizontal(|ui| {
+                    let mut log = a.log_dir.is_some();
+                    if ui.checkbox(&mut log, "Log runs for training").on_hover_text(
+                        "Each run as one JSONL file: every model call as chat messages, ready to fine-tune on, with the frames it was shown beside it. Never the API key.").changed() {
+                        a.log_dir = log.then(|| a.log_dir.take().unwrap_or_else(|| DEFAULT_LOG_DIR.into()));
+                        changed = true;
+                    }
+                    if let Some(d) = &mut a.log_dir {
+                        if ui.add(egui::TextEdit::singleline(d).desired_width(240.0)).changed() { changed = true; }
+                    }
+                });
                 ui.label("Goal");
                 if ui.add(egui::TextEdit::multiline(&mut a.goal).desired_rows(3).desired_width(420.0)).changed() { changed = true; }
                 ui.horizontal(|ui| {
@@ -1004,7 +1028,7 @@ mod tests {
             goal: "write an OS".into(), input: AgentInput::Keyboard, dma: true,
             notes: Some("/n/palimpsest.txt".into()), endpoint: "https://openrouter.ai/api/v1".into(),
             model: "deepseek/deepseek-v4.1-flash".into(), key_var: "OPENROUTER_TOKEN".into(),
-            reasoning: "medium".into(), max_tokens: 32000, steps: 400, revise: true, debug: false, user_name: default_user_name(),
+            reasoning: "medium".into(), max_tokens: 32000, steps: 400, revise: true, debug: false, user_name: default_user_name(), log_dir: None,
         };
         let (args, env) = agent_launch(&a, "OPENROUTER_TOKEN=sk-or-secret\n").unwrap();
         assert_eq!(args, ["--agent", "write an OS", "--agent-steps", "400", "--agent-user", "User", "--agent-keyboard", "--agent-dma", "--agent-revise", "--agent-notes", "/n/palimpsest.txt"]);
@@ -1064,6 +1088,18 @@ mod tests {
         assert!(agent_launch(&ada, "").unwrap().0.windows(2).any(|w| w == ["--agent-user", "Ada"]));
         let old = r#"{"goal":"g","input":"Palimpsest","dma":false,"notes":null,"endpoint":"e","model":"m","key_var":"","reasoning":"","max_tokens":1,"steps":1}"#;
         assert_eq!(serde_json::from_str::<AgentSettings>(old).unwrap().user_name, "User", "saved settings load with the default");
+    }
+
+    #[test]
+    fn agent_runs_are_logged_for_training_by_default_and_can_be_turned_off() {
+        let a = AgentSettings::new("g".into());
+        assert_eq!(a.log_dir.as_deref(), Some(DEFAULT_LOG_DIR));
+        let args = agent_launch(&a, "").unwrap().0;
+        assert!(args.windows(2).any(|w| w == ["--agent-log", DEFAULT_LOG_DIR]), "{args:?}");
+        let off = AgentSettings { log_dir: None, ..AgentSettings::new("g".into()) };
+        assert!(!agent_launch(&off, "").unwrap().0.contains(&"--agent-log".to_string()));
+        let old = r#"{"goal":"g","input":"Palimpsest","dma":false,"notes":null,"endpoint":"e","model":"m","key_var":"","reasoning":"","max_tokens":1,"steps":1}"#;
+        assert_eq!(serde_json::from_str::<AgentSettings>(old).unwrap().log_dir.as_deref(), Some(DEFAULT_LOG_DIR), "saved settings log too");
     }
 
     #[test]
