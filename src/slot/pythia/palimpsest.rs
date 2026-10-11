@@ -188,24 +188,8 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
                 (_, pause_refusal::NO_PAUSE, _) => "frames: no pause is open".into(),
                 (v, why, _) => format!("frames: {}", refused(v, why)),
             },
-            CodeAct::Unwind => match env.propose(Action::Steer { act: SteerAct::Unwind, frame: 0, source: vec![] })? {
-                // The paused EXEC or EVAL finishes: its result is the unwind's.
-                // A type (b) or (c) pause has no EXEC to finish: the driver
-                // has ended the session (mailbox #7, #15).
-                (0, _, data) if data.is_empty() => return Ok(Outcome::End(WENT_ON.into())),
-                (0, value, data) => format!("unwind: {}", resumed(value, &data, false)),
-                (_, pause_refusal::NO_PAUSE, _) => "unwind: no pause is open".into(),
-                (v, why, _) => format!("unwind: {}", refused(v, why)),
-            },
-            CodeAct::Continue => match env.propose(Action::Steer { act: SteerAct::Continue, frame: 0, source: vec![] })? {
-                // A breakpoint is never inside an EXEC's result: the session ends (#15).
-                (0, _, _) => return Ok(Outcome::End(WENT_ON.into())),
-                (_, pause_refusal::NO_PAUSE, _) => "continue: no pause is open".into(),
-                (_, pause_refusal::NOT_OFFERED, _) => {
-                    "continue: not offered here: continue resumes only a breakpoint(); use unwind".into()
-                }
-                (v, why, _) => format!("continue: {}", refused(v, why)),
-            },
+            CodeAct::Unwind => return steer(env, SteerAct::Unwind, 0, vec![]),
+            CodeAct::Continue => return steer(env, SteerAct::Continue, 0, vec![]),
             CodeAct::Catch(classes) => {
                 let names = classes.join(" ");
                 match env.propose(Action::Catch { names: names.clone().into_bytes() })? {
@@ -221,6 +205,27 @@ even one a handler would catch"),
 
 /// How a session ends when a steer let the user's program go on.
 const WENT_ON: &str = "the program went on";
+
+/// Every steer, one way (mailbox #17), decided by its data, not its
+/// action: a steer of a pause inside an EXEC answers with that EXEC's
+/// result (which may pause again); one outside an EXEC (types b and c)
+/// answers with no data, and the driver has ended the session (#7, #15).
+fn steer(env: &mut dyn Env, act: SteerAct, frame: u16, source: Vec<u8>) -> Result<Outcome, String> {
+    let verb = match act {
+        SteerAct::Unwind => "unwind",
+        SteerAct::Continue => "continue",
+    };
+    Ok(Outcome::Record(match env.propose(Action::Steer { act, frame, source })? {
+        (0, _, data) if data.is_empty() => return Ok(Outcome::End(WENT_ON.into())),
+        (0, value, data) => format!("{verb}: {}", resumed(value, &data, false)),
+        (_, pause_refusal::NO_PAUSE, _) => format!("{verb}: no pause is open"),
+        (_, pause_refusal::NOT_OFFERED, _) => format!("{verb}: not offered here: {}", match act {
+            SteerAct::Continue => "continue resumes only a breakpoint(); use unwind",
+            SteerAct::Unwind => "a breakpoint() has no raise to go on with; use continue",
+        }),
+        (v, why, _) => format!("{verb}: refused by the driver (verdict {v}, reason {why})"),
+    }))
+}
 
 /// The result of code that ran, or ran on after a pause: it may have
 /// paused (again).
@@ -391,6 +396,8 @@ mod tests {
         /// The last CATCH's class names.
         catch: String,
         events: Vec<Event>,
+        /// The open pause came from an EXEC (its steer has a result).
+        in_exec: bool,
     }
 
     fn zero_division() -> FramesResult {
@@ -419,6 +426,12 @@ mod tests {
             Ok(match a {
                 Action::Exec { source } => {
                     let s = String::from_utf8(source).unwrap();
+                    if s == "g()" {
+                        // g calls breakpoint(): a pause inside the agent's EXEC.
+                        self.pause = Some(FramesResult { trigger: trigger::BREAKPOINT, class: vec![], message: vec![], ..zero_division() });
+                        self.in_exec = true;
+                        return Ok((0, PAUSED, r("before\n", "", "")));
+                    }
                     if s == "f(0)" {
                         self.pause = Some(zero_division());
                         return Ok((0, PAUSED, r("", "", "ZeroDivisionError: division by zero")));
@@ -458,7 +471,11 @@ mod tests {
                     (0, 0, vec![])
                 }
                 Action::Steer { act: SteerAct::Continue, .. } => match &self.pause {
-                    Some(p) if p.trigger == trigger::BREAKPOINT => { self.pause = None; (0, 0, vec![]) }
+                    Some(p) if p.trigger == trigger::BREAKPOINT => {
+                        self.pause = None;
+                        // Inside an EXEC the steer's result is the EXEC's (mailbox #17).
+                        if std::mem::take(&mut self.in_exec) { (0, 0, r("before\nafter\n", "", "")) } else { (0, 0, vec![]) }
+                    }
                     Some(_) => (1, pause_refusal::NOT_OFFERED, vec![]),
                     None => (1, pause_refusal::NO_PAUSE, vec![]),
                 },
@@ -706,4 +723,16 @@ mod tests {
         assert!(matches!(env.proposals.last(), Some(Action::Steer { act: SteerAct::Unwind, .. })), "nothing after the STEER: {:?}", env.proposals);
         assert_eq!(env.events.last(), Some(&Event::Tokens { text: b"the program went on".to_vec(), last: true }));
     }
+
+    #[test]
+    fn continue_inside_an_exec_gives_the_execs_result_and_the_session_goes_on() {
+        // Mailbox #17: decided by the data, not the action.
+        let (m, env) = session(&[reply("exec", &["g()"]), reply("continue", &[]), reply("done", &["It printed after."])]);
+        assert_eq!(m.state, State::Done);
+        assert!(env.asked[1].contains("Paused: breakpoint() in f, line 3"), "{}", env.asked[1]);
+        assert!(env.asked[2].contains("continue: printed \"before\\nafter\\n\""), "{}", env.asked[2]);
+        assert!(!env.asked[2].contains("Paused:"), "{}", env.asked[2]);
+        assert_eq!(env.asked.len(), 3, "the session went on after the steer");
+    }
 }
+
