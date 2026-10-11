@@ -137,8 +137,9 @@ pub enum SessionEnd {
 }
 
 /// Print an agent event, and log it for the side panel.
+/// Through model_text: no escape sequence reaches the panel or stderr.
 fn note(sh: &Shared, kind: crate::agent_panel::Kind, text: impl Into<String>) {
-    let text = text.into();
+    let text = super::machine::model_text(&text.into());
     eprintln!("[pythia] {text}");
     sh.log.lock().unwrap().push_back((kind, text));
 }
@@ -1097,7 +1098,8 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Out, results: &Receiver<(u8, u8
     } else {
         m.run(&mut env, &mut Keyboard::default())
     };
-    let why = m.transitions.last().map(|t| t.why.clone()).unwrap_or_default();
+    // The host prints and shows it: through model_text, as every line is (#33).
+    let why = super::machine::model_text(&m.transitions.last().map(|t| t.why.clone()).unwrap_or_default());
     *sh.end.lock().unwrap() = Some(match m.state {
         State::Done => SessionEnd::Done(why),
         State::Interrupted => SessionEnd::Interrupted,
@@ -1271,6 +1273,17 @@ impl<R: BufRead> Read for Chunked<R> {
 mod tests {
     use super::*;
 
+
+    #[test]
+    fn nothing_reaches_the_panel_or_the_terminal_with_a_raw_escape() {
+        // Mailbox #33: note() is where every Http line to the panel and
+        // stderr passes (a server's error text too).
+        let h = Http::new("http://localhost:1", "m");
+        note(&h.shared, crate::agent_panel::Kind::Problem, "failed: \x1b[2J\u{2028}x");
+        let (_, t) = h.shared.log.lock().unwrap().pop_back().unwrap();
+        assert!(!t.contains('\x1b') && !t.contains('\u{2028}'), "{t:?}");
+        assert!(t.contains(r"\x1B[2J"), "{t:?}");
+    }
 
     #[test]
     fn the_take_over_switch_is_the_hosts_and_a_reset_clears_it() {
