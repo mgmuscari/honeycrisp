@@ -2397,7 +2397,8 @@ fn steering_session(replies: Vec<String>) -> (Vec<String>, honeycrisp::slot::pyt
     use honeycrisp::pythia_host::start_palimpsest;
     use honeycrisp::slot::pythia::http::Http;
     let (url, got) = scripted_server(replies);
-    let http = Http::new(&url, "m").with_palimpsest();
+    // (The default 8 steps is too few for the longer programs: #72.)
+    let http = Http::new(&url, "m").with_palimpsest().with_max_steps(30);
     let end = http.session_end();
     let mut m = Machine::new(honeycrisp::rom::image().unwrap(), 18);
     m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http))));
@@ -2416,6 +2417,15 @@ fn line_of<'a>(asked: &'a [String], step: usize, starts: &str) -> &'a str {
 
 const F: &[&str] = &["def f(x):", "    return 1 // x"];
 
+/// The request's look begins with the pause the steer is meant for: its
+/// class, frame 0's function and the frame count (#72: a pause in the wrong
+/// frame once hid behind NOT_OFFERED).
+fn paused_in(request: &str, class: &str, func: &str, frames: usize) {
+    let l = request.lines().find(|l| l.starts_with("Paused: ")).unwrap_or_else(|| panic!("no pause:\n{request}"));
+    assert!(l.starts_with(&format!("Paused: {class}")) && l.contains(&format!(" in {func}, line ")) && l.ends_with(&format!("({frames} frames)")),
+        "want {class} in {func} with {frames} frames: {l}");
+}
+
 /// Verification 5: `return 0 1` makes the paused call give 1.
 #[test]
 #[ignore = "awaits implementer2 P6c ROM"]
@@ -2425,7 +2435,7 @@ fn p6c_return_0_1_makes_the_call_give_1() {
         reply("exec", F), reply("exec", &["r = f(0)"]), reply("return", &["0", "1"]),
         reply("eval", &["r"]), reply("done", &["r is 1."]),
     ]);
-    assert!(a[2].contains("Paused: ZeroDivisionError"), "{}", a[2]);
+    paused_in(&a[2], "ZeroDivisionError", "f", 2);
     let l = line_of(&a, 2, "return 0 1");
     assert!(!l.contains("not offered") && !l.contains("refused"), "{l}");
     assert!(!a[3].contains("Paused:"), "{}", a[3]);
@@ -2443,6 +2453,7 @@ fn p6c_retry_after_exec_in_runs_the_frame_again_with_its_locals() {
         reply("exec", F), reply("exec", &["r = f(0)"]), reply("exec_in", &["0", "x = 5"]), reply("retry", &["0"]),
         reply("eval", &["r"]), reply("done", &["r is 0."]),
     ]);
+    paused_in(&a[3], "ZeroDivisionError", "f", 2);
     let l = line_of(&a, 3, "retry 0");
     assert!(!l.contains("not offered") && !l.contains("refused"), "{l}");
     assert!(line_of(&a, 4, "eval r").contains("= 0"), "{}", a[5]);
@@ -2456,13 +2467,17 @@ fn p6c_raise_1_is_caught_by_the_try_around_the_call() {
     let _serial = serial();
     let (a, _) = steering_session(vec![
         reply("exec", F),
+        // The try around the call means 1 // 0 isn't uncaught (Definitions
+        // 1): the catch filter pauses it in f (#72).
+        reply("catch", &["ZeroDivisionError"]),
         reply("exec", &["try:", "    r = f(0)", "except ValueError as e:", "    r = 'caught ' + str(e)"]),
         reply("raise", &["1", "ValueError('no')"]),
         reply("eval", &["r"]), reply("done", &["It was caught."]),
     ]);
-    let l = line_of(&a, 2, "raise 1 ValueError('no')");
+    paused_in(&a[3], "ZeroDivisionError", "f", 2);
+    let l = line_of(&a, 3, "raise 1 ValueError('no')");
     assert!(!l.contains("not offered") && !l.contains("refused") && !l.contains("raised"), "{l}");
-    assert!(line_of(&a, 3, "eval r").contains("= 'caught no'"), "{}", a[4]);
+    assert!(line_of(&a, 4, "eval r").contains("= 'caught no'"), "{}", a[5]);
 }
 
 /// Verification 5: finally blocks in discarded frames run exactly once, and
@@ -2478,6 +2493,7 @@ fn p6c_finallys_in_discarded_frames_run_exactly_once() {
         reply("return", &["1", "9"]),
         reply("eval", &["(r, log)"]), reply("done", &["Each finally ran once."]),
     ]);
+    paused_in(&a[2], "ZeroDivisionError", "f", 3);
     let l = line_of(&a, 2, "return 1 9");
     assert!(!l.contains("not offered") && !l.contains("refused"), "{l}");
     assert!(line_of(&a, 3, "eval (r, log)").contains("= (9, ['f', 'g'])"), "{}", a[4]);
@@ -2497,6 +2513,7 @@ fn p6c_a_bare_raise_in_a_discarded_finally_continues_the_steer() {
         reply("return", &["1", "9"]),
         reply("eval", &["(r, log)"]), reply("done", &["r is 9."]),
     ]);
+    paused_in(&a[2], "ZeroDivisionError", "f", 3);
     let l = line_of(&a, 2, "return 1 9");
     assert!(!l.contains("not offered") && !l.contains("refused") && !l.contains("cancelled"), "{l}");
     assert!(line_of(&a, 3, "eval (r, log)").contains("= (9, [1])"), "{}", a[4]);
@@ -2529,13 +2546,13 @@ fn p6c_a_raise_in_a_discarded_finally_replaces_the_steer_and_clears_the_token() 
         reply("eval", &["6 * 7"]),
         reply("done", &["r is 7."]),
     ]);
-    assert!(a[3].contains("Paused: ZeroDivisionError"), "{}", a[3]);
+    paused_in(&a[3], "ZeroDivisionError", "f", 3);
     let l = line_of(&a, 3, "return 1 9");
     assert!(!l.contains("not offered") && !l.contains("refused"), "{l}");
     assert!(line_of(&a, 5, "eval (r, ok)").contains("= (7, 1)"), "{}", a[6]);
     assert!(line_of(&a, 6, "catch").contains("cleared"), "{}", a[7]);
     assert!(line_of(&a, 7, "exec \"raise c\"").contains("and paused there"), "{}", a[8]);
-    assert!(a[8].contains("Paused: ZeroDivisionError"), "{}", a[8]);
+    paused_in(&a[8], "ZeroDivisionError", "<module>", 1);
     assert!(line_of(&a, 8, "unwind").contains("raised ZeroDivisionError"), "{}", a[9]);
     assert!(line_of(&a, 9, "eval 6 * 7").contains("= 42"), "{}", a[10]);
 }
@@ -2553,7 +2570,7 @@ fn p6c_return_above_a_generator_paused_on_stopiteration_has_no_runtimeerror() {
         reply("return", &["1", "5"]),
         reply("eval", &["r"]), reply("done", &["r is 5."]),
     ]);
-    assert!(a[2].contains("Paused: StopIteration"), "{}", a[2]);
+    paused_in(&a[2], "StopIteration", "gen", 3);
     let l = line_of(&a, 2, "return 1 5");
     assert!(!l.contains("not offered") && !l.contains("refused") && !l.contains("RuntimeError"), "{l}");
     assert!(line_of(&a, 3, "eval r").contains("= 5"), "{}", a[4]);
@@ -2575,6 +2592,7 @@ fn p6c_a_steer_whose_expression_raises_is_not_done_and_the_pause_stays() {
         reply("unwind", &[]),
         reply("done", &["The return wasn't done."]),
     ]);
+    paused_in(&a[2], "ZeroDivisionError", "f", 2);
     let l = line_of(&a, 2, "return 0 undefined_name");
     assert!(l.contains("not done: the expression raised NameError: name 'undefined_name' is not defined; the pause is still open"), "{l}");
     assert!(a[3].contains("Paused: ZeroDivisionError"), "still paused: {}", a[3]);
@@ -2597,7 +2615,7 @@ fn p6c_a_finally_that_returns_cancels_the_steer() {
         reply("eval", &["r"]), reply("done", &["r is 142."]),
     ]);
     // (An error a finally: return would swallow still pauses: a pinned deviation.)
-    assert!(a[2].contains("Paused: ZeroDivisionError"), "{}", a[2]);
+    paused_in(&a[2], "ZeroDivisionError", "f", 3);
     let l = line_of(&a, 2, "return 1 9");
     assert!(l.contains("cancelled: a finally in a frame it discarded returned or broke out"), "{l}");
     assert!(line_of(&a, 3, "eval r").contains("= 142"), "{}", a[4]);
@@ -2616,6 +2634,7 @@ fn p6c_retry_runs_the_frames_own_finally_first() {
         reply("retry", &["0"]),
         reply("eval", &["(r, log)"]), reply("done", &["It ran twice."]),
     ]);
+    paused_in(&a[3], "ZeroDivisionError", "f", 2);
     let l = line_of(&a, 3, "retry 0");
     assert!(!l.contains("not offered") && !l.contains("refused"), "{l}");
     assert!(line_of(&a, 4, "eval (r, log)").contains("= (0, ['f', 'f'])"), "{}", a[5]);
@@ -2637,7 +2656,7 @@ fn p6c_raise_of_a_non_exception_is_not_done_before_anything_is_discarded() {
         reply("eval", &["log"]),
         reply("done", &["42 isn't an exception."]),
     ]);
-    assert!(a[2].contains("Paused: ZeroDivisionError: integer division or modulo by zero in f, line"), "{}", a[2]);
+    paused_in(&a[2], "ZeroDivisionError", "f", 2);
     let l = line_of(&a, 2, "raise 1 42");
     assert!(l.contains("raise 1 42: not done: the expression raised TypeError: exceptions must derive from BaseException; \
 the pause is still open"), "{l}");
@@ -2666,7 +2685,7 @@ fn p6c_a_replaced_steer_cant_come_back_through_an_explicit_raise() {
         reply("eval", &["r"]),
         reply("done", &["r is 8."]),
     ]);
-    assert!(a[3].contains("Paused: ZeroDivisionError: integer division or modulo by zero in f, line"), "{}", a[3]);
+    paused_in(&a[3], "ZeroDivisionError", "f", 3);
     let l = line_of(&a, 3, "return 1 9");
     assert!(!l.contains("not offered") && !l.contains("refused") && !l.contains("cancelled"), "{l}");
     assert!(line_of(&a, 4, "eval r").contains("= 8"), "{}", a[5]);
@@ -2689,10 +2708,10 @@ fn p6c_a_second_steer_after_the_run_paused_again_lands_on_the_new_exception() {
         reply("eval", &["r"]),
         reply("done", &["r is 7."]),
     ]);
-    assert!(a[2].contains("Paused: ZeroDivisionError: integer division or modulo by zero in f, line"), "{}", a[2]);
+    paused_in(&a[2], "ZeroDivisionError", "f", 3);
     let l = line_of(&a, 2, "return 1 9");
     assert!(l.contains("raised ValueError: v, and paused there"), "the replacing ValueError goes on, not \"= 9\": {l}");
-    assert!(a[3].contains("Paused: ValueError: v in f"), "{}", a[3]);
+    paused_in(&a[3], "ValueError: v", "f", 3);
     let l = line_of(&a, 3, "return 1 7");
     assert!(!l.contains("not offered") && !l.contains("refused"), "{l}");
     assert!(line_of(&a, 4, "eval r").contains("= 7"), "not 107, not 9: {}", a[5]);
