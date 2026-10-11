@@ -2519,12 +2519,25 @@ fn p6c_a_raise_in_a_discarded_finally_replaces_the_steer_and_clears_the_token() 
         reply("exec", &["r = g()"]),
         reply("return", &["1", "9"]),
         reply("exec", &["try:", "    raise c", "except ZeroDivisionError:", "    ok = 1"]),
-        reply("eval", &["(r, ok)"]), reply("done", &["r is 7."]),
+        reply("eval", &["(r, ok)"]),
+        // #63 (0): with the filter cleared, c raised bare and uncaught
+        // pauses as any error does (its token, no-pause and hard flags all
+        // cleared), and unwinding it lets the session go on.
+        reply("catch", &[]),
+        reply("exec", &["raise c"]),
+        reply("unwind", &[]),
+        reply("eval", &["6 * 7"]),
+        reply("done", &["r is 7."]),
     ]);
     assert!(a[3].contains("Paused: ZeroDivisionError"), "{}", a[3]);
     let l = line_of(&a, 3, "return 1 9");
     assert!(!l.contains("not offered") && !l.contains("refused"), "{l}");
     assert!(line_of(&a, 5, "eval (r, ok)").contains("= (7, 1)"), "{}", a[6]);
+    assert!(line_of(&a, 6, "catch").contains("cleared"), "{}", a[7]);
+    assert!(line_of(&a, 7, "exec \"raise c\"").contains("and paused there"), "{}", a[8]);
+    assert!(a[8].contains("Paused: ZeroDivisionError"), "{}", a[8]);
+    assert!(line_of(&a, 8, "unwind").contains("raised ZeroDivisionError"), "{}", a[9]);
+    assert!(line_of(&a, 9, "eval 6 * 7").contains("= 42"), "{}", a[10]);
 }
 
 /// Mailbox #56 (c): a pause on a StopIteration raised uncaught in a
@@ -2554,7 +2567,8 @@ fn p6c_return_above_a_generator_paused_on_stopiteration_has_no_runtimeerror() {
 fn p6c_a_steer_whose_expression_raises_is_not_done_and_the_pause_stays() {
     let _serial = serial();
     let (a, _) = steering_session(vec![
-        reply("exec", &["log = []", "def f(x):", "    try:", "        return 1 // x", "    finally:", "        log.append(1)"]),
+        reply("exec", &["log = []", "def f(x):", "    log.append(0)", "    try:", "        return 1 // x", "    finally:",
+            "        log.append('f')"]),
         reply("exec", &["r = f(0)"]),
         reply("return", &["0", "undefined_name"]),
         reply("eval", &["log"]),
@@ -2564,5 +2578,45 @@ fn p6c_a_steer_whose_expression_raises_is_not_done_and_the_pause_stays() {
     let l = line_of(&a, 2, "return 0 undefined_name");
     assert!(l.contains("not done: the expression raised NameError: name 'undefined_name' is not defined; the pause is still open"), "{l}");
     assert!(a[3].contains("Paused: ZeroDivisionError"), "still paused: {}", a[3]);
-    assert!(line_of(&a, 3, "eval log").contains("= []"), "f's finally hasn't run: {}", a[4]);
+    assert!(line_of(&a, 3, "eval log").contains("= [0]"), "f's finally hasn't run: {}", a[4]);
+    assert!(!line_of(&a, 4, "unwind").contains("not offered"), "{}", a[5]);
+}
+
+/// Mailbox #63 (2): a finally in a discarded frame that returns cancels the
+/// steer, and the code goes on from there: f's finally returns 42, so g
+/// gives 142, not the steered 9.
+#[test]
+#[ignore = "awaits implementer2 P6c ROM"]
+fn p6c_a_finally_that_returns_cancels_the_steer() {
+    let _serial = serial();
+    let (a, _) = steering_session(vec![
+        reply("exec", &["def f():", "    try:", "        1 // 0", "    finally:", "        return 42",
+            "def g():", "    return f() + 100"]),
+        reply("exec", &["r = g()"]),
+        reply("return", &["1", "9"]),
+        reply("eval", &["r"]), reply("done", &["r is 142."]),
+    ]);
+    // (An error a finally: return would swallow still pauses: a pinned deviation.)
+    assert!(a[2].contains("Paused: ZeroDivisionError"), "{}", a[2]);
+    let l = line_of(&a, 2, "return 1 9");
+    assert!(l.contains("cancelled: a finally in a frame it discarded returned or broke out"), "{l}");
+    assert!(line_of(&a, 3, "eval r").contains("= 142"), "{}", a[4]);
+}
+
+/// Mailbox #63 (3): retry runs frame N's own finally before it starts
+/// again, and again when the retried run returns.
+#[test]
+#[ignore = "awaits implementer2 P6c ROM"]
+fn p6c_retry_runs_the_frames_own_finally_first() {
+    let _serial = serial();
+    let (a, _) = steering_session(vec![
+        reply("exec", &["log = []", "def f(x):", "    try:", "        return 1 // x", "    finally:", "        log.append('f')"]),
+        reply("exec", &["r = f(0)"]),
+        reply("exec_in", &["0", "x = 5"]),
+        reply("retry", &["0"]),
+        reply("eval", &["(r, log)"]), reply("done", &["It ran twice."]),
+    ]);
+    let l = line_of(&a, 3, "retry 0");
+    assert!(!l.contains("not offered") && !l.contains("refused"), "{l}");
+    assert!(line_of(&a, 4, "eval (r, log)").contains("= (0, ['f', 'f'])"), "{}", a[5]);
 }
