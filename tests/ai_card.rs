@@ -2182,7 +2182,6 @@ fn p6b_a_typed_message_steers_and_an_empty_data_steer_ends_the_session() {
 /// returns None and the program goes on (the session ends: an empty-data
 /// steer).
 #[test]
-#[ignore = "a (c) pause at >>> outside a session is P6b-3b's ROM commit"]
 fn p6b_breakpoint_pauses_and_continue_resumes_it() {
     let _serial = serial();
     use honeycrisp::pythia_host::{start_pause_session, PauseChange, PauseWatch};
