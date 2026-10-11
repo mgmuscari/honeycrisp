@@ -786,7 +786,8 @@ gc_sweep:
         sta [p2]
         jsr gc_close
         bra @step
-@free:  lda t1
+@free:  jsr gc_poison
+        lda t1
         cmp #$FFFF
         bne @step
         lda p2
@@ -832,6 +833,30 @@ gc_sweep:
         sta f:gc_free+2
         rts
 
+; Testing (TSF_TORTURE): the unmarked object p2 (t2 bytes) is poisoned,
+; so a missing root shows; once, when it is freed, never again as part
+; of a free block at each collection (#20: that cost grew with a free
+; run's size, to 19% of a torture run).
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+gc_poison:
+        lda ts_flags
+        and #TSF_TORTURE
+        beq @x
+        lda [p2]
+        and #$00FF
+        cmp #TY_FREE
+        beq @x
+        ldx t2
+        ldy #$0000
+        lda #$DEAD
+@p:     sta [p2],y
+        iny
+        iny
+        dex
+        dex
+        bne @p
+@x:     rts
+
 ; End a free run (t1, to p2): make it one free block.
 ; Entry A16 I16; exit A16 I16. A, Y clobbered; t1 = none again.
 gc_close:
@@ -855,20 +880,7 @@ gc_close:
         sta m0
         bcc @c
         inc m0+2
-@c:     lda ts_flags            ; testing: poison it, so a missing root shows
-        and #TSF_TORTURE
-        beq @free
-        lda 1,s
-        tax
-        ldy #$0000
-@p:     lda #$DEAD
-        sta [p0],y
-        iny
-        iny
-        dex
-        dex
-        bne @p
-@free:  pla
+@c:     pla                     ; (torture poisoned its objects: gc_sweep)
         jsr gc_free_block
         pla
         sta p0+2

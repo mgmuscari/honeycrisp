@@ -93,7 +93,27 @@ gen_make:
         sta r0
         lda p0+2
         sta r0+2
+; The generator r0 is the call's value: a dunder's call (fr_knext, which
+; vm_push's @save never reached) hands it to dn_ret with its kind, as a
+; return would (#16.1); any other call, as a builtin's value.
+gen_made:
+        lda f:fr_knext
+        bne @kind
         jmp vm_done
+@kind:  ldy #FR_KIND            ; (the caller still runs: no frame was
+        sta [vm_fp],y           ; switched to)
+        lda #$0000
+        sta f:fr_knext
+        sta f:rs_op
+        sta f:bi_kwc
+        lda f:bi_base
+        sta vm_sp
+        lda r0
+        sta t0
+        lda r0+2
+        sta t0+2
+        jsl dn_ret_l
+        jmp vm_next
 
 ; ts_next for a generator: a frame must run (the third outcome).
 nx_gen: lda #$0001

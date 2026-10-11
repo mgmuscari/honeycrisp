@@ -1331,8 +1331,9 @@ cl_setattr:
         bne @cls
         jmp cl_isetattr
 @cls:   jsr cl_field
-        bcc @ns
-        cpy #CL_QUAL+4
+        bcs @f
+        jmp @ns
+@f:     cpy #CL_QUAL+4
         bcs @ro
         lda t1+2                ; a str?
         beq @nstr
@@ -1353,8 +1354,47 @@ cl_setattr:
         sta [t0],y
         rts
 @nstr:  jmp cl_namestr
-@ro:    ldx #ec_clsro & $FFFF
+@ro:    cpy #CL_MRO             ; __mro__: not writable; __bases__: a
+        bne @bs                 ; non-empty tuple, and then a deviation
+        jmp cl_mro_ro
+@bs:
+        lda t1+2
+        beq @nt
+        sta p2+2
+        lda t1
+        sta p2
+        and #$0003
+        bne @nt
+        lda [p2]
+        and #$00FF
+        cmp #TY_TUPLE
+        bne @nt
+        ldy #4
+        lda [p2],y
+        beq @empty
+        ldx #ec_setbases & $FFFF
         jml ts_raise_fc_l
+@nt:    jsl ts_err_begin_l      ; can only assign tuple to C.__bases__,
+        ldx #ec_bases1 & $FFFF  ; not int
+        jsl ts_puts_fc
+        bra @bmsg
+@empty: jsl ts_err_begin_l      ; ... non-empty tuple to C.__bases__, not ()
+        ldx #ec_bases0 & $FFFF
+        jsl ts_puts_fc
+        jsr cl_putname_t0
+        ldx #ec_basese & $FFFF
+        jsl ts_puts_fc
+        jml ts_err_end_l
+@bmsg:  jsr cl_putname_t0
+        ldx #ec_basesof & $FFFF
+        jsl ts_puts_fc
+        lda t1
+        sta t0
+        lda t1+2
+        sta t0+2
+        jsl ts_typename_l
+        jsl ts_puts_l
+        jml ts_err_end_l
 @ns:    lda t1                  ; t2 = the value, t1 = the key, t0 = its
         sta t2                  ; namespace
         lda t1+2
@@ -1382,6 +1422,32 @@ cl_setattr:
         sta t0+2
         jsl dict_set_l
         jmp fc_drop
+
+; AttributeError: attribute '__mro__' of 'type' objects is not writable.
+cl_mro_ro:
+        ldx #ec_mroro & $FFFF
+        jml ts_raise_fc_l
+
+; Print the name of the class t0. t0 kept.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+cl_putname_t0:
+        lda t0+2
+        pha
+        lda t0
+        pha
+        ldy #CL_NAME
+        lda [t0],y
+        tax
+        ldy #CL_NAME+2
+        lda [t0],y
+        sta t0+2
+        stx t0
+        jsl ts_print_value_l
+        pla
+        sta t0
+        pla
+        sta t0+2
+        rts
 
 ; TypeError: can only assign string to C.__name__, not 'int' (t0 the
 ; class, t1 the value, Y = its field). Never returns.
@@ -1423,9 +1489,30 @@ cl_delattr:
         bne @cls
         jmp cl_idelattr
 @cls:   jsr cl_field
-        bcc @ns
-        ldx #ec_clsro & $FFFF
-        jml ts_raise_fc_l
+        bcc @nf
+        cpy #CL_MRO
+        bne @imm
+        jmp cl_mro_ro
+@nf:    lda f:cn_first          ; __module__, __doc__: not either (#16.5)
+        clc
+        adc #CN_MODULE
+        cmp err_name
+        beq @imm
+        clc
+        adc #CN_DOC-CN_MODULE
+        cmp err_name
+        bne @ns
+@imm:   jsl ts_err_begin_l      ; TypeError: cannot delete '__name__'
+        ldx #ec_del0 & $FFFF    ; attribute of immutable type 'C'
+        jsl ts_puts_fc
+        lda err_name
+        jsl ts_putname_l
+        ldx #ec_del1 & $FFFF
+        jsl ts_puts_fc
+        jsr cl_putname_t0
+        lda #$27
+        jsl ts_putc_l
+        jml ts_err_end_l
 @ns:    lda t0+2
         pha
         lda t0
@@ -1755,9 +1842,9 @@ dn_ret:
         bne @notnone
         rts
 @notnone:
-        lda vm_ip               ; (the call's start: CALL and its kinds are
-        sec                     ; 2 bytes)
-        sbc #2
+        lda vm_ip               ; (the call's start: every call op is
+        sec                     ; OPL_CALL long, #16.6)
+        sbc #OPL_CALL
         sta vm_ip
         lda t0
         sta err_b
@@ -2224,7 +2311,14 @@ cl_print_bound:
 ; ---- its messages (#13: in $FC, raised through ts_raise_fc_l, printed
 ; through ts_puts_fc) -------------------------------------------------------
 ec_clsattr: .byte "AttributeError: type object ",7," has no attribute '",1,"'",0
-ec_clsro: .byte "AttributeError: readonly attribute",0
+ec_mroro: .byte "AttributeError: attribute '__mro__' of 'type' objects is not writable",0
+ec_setbases: .byte "TypeError: Threadsnake can't change a class's __bases__",0
+ec_bases1: .byte "TypeError: can only assign tuple to ",0
+ec_bases0: .byte "TypeError: can only assign non-empty tuple to ",0
+ec_basesof: .byte ".__bases__, not ",0
+ec_basese: .byte ".__bases__, not ()",0
+ec_del0: .byte "TypeError: cannot delete '",0
+ec_del1: .byte "' attribute of immutable type '",0
 ec_clsbase: .byte "TypeError: bases must be classes",0
 ec_bases: .byte "TypeError: a class has at most 63 bases in Threadsnake",0
 ec_dupbase: .byte "TypeError: duplicate base class ",0

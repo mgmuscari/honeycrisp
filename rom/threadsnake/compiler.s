@@ -67,6 +67,7 @@ cp_compile:
         sta f:fb_base
         lda #$FFFF              ; nothing scanned (trys.s cp_bound_now)
         sta f:cp_scan
+        sta f:cp_doclv          ; (no module docstring)
         lda #cp_consts & $FFFF
         sta cu_k0
         stz cu_nk
@@ -437,8 +438,14 @@ cp_exprstmt:
 @expr:  ply
         plx
         pla
+        lda cu_code
+        pha
         jsr cp_exprlist
-        lda #OP_POP_TOP
+        pla
+        jsr cp_isdoc            ; (a def's or class's docstring?)
+        bcc @nd
+        rts
+@nd:    lda #OP_POP_TOP
         ldx cu_kind
         cpx #CU_SINGLE
         bne @pop
@@ -1325,6 +1332,7 @@ cp_class_fn:
         clc
         adc #CN_MODULE
         jsr cp_store_name
+        jsr cp_docstart
         jsr cp_suite
         lda #OP_LOAD_FAST       ; the namespace, returned
         ldx #0
@@ -1434,6 +1442,7 @@ cp_def_fn:
         pha                     ; (nested units have their own)
         lda #T_RPAR
         jsr cp_expect
+        jsr cp_docstart         ; (its docstring would start here)
         jsr cp_suite
         jsr cp_return_none
         pla
@@ -1482,6 +1491,27 @@ cp_make_function:
         txa
         sta f:cp_pntop
         jsr cp_finish           ; p0 = the code object
+        lda f:cp_lvl            ; its docstring (cp_isdoc), a constant of
+        asl a                   ; its code, for __doc__ (#16.4): kept on
+        tax                     ; the native stack meanwhile (0: none)
+        lda f:cp_docix,x
+        beq @nd0
+        dec a
+        asl a
+        asl a
+        adc #CO_CONSTS
+        tay
+        lda [p0],y
+        tax
+        iny
+        iny
+        lda [p0],y
+        bra @d0
+@nd0:   tax
+@d0:    pha                     ; 5,s: the docstring (0: none)
+        phx
+        lda 5,s                 ; 1,s: the MF_* again
+        pha
         jsr cp_unit_pop
         lda p0
         sta t0
@@ -1505,10 +1535,107 @@ cp_make_function:
         jsr cp_stack
         pla
 @nd:    bit #MF_KWDEFAULTS
-        beq @x
+        beq @doc
         lda #-1
         jsr cp_stack
+@doc:   pla                     ; f.__doc__ = its docstring:
+        sta t0                  ;   DUP_TOP LOAD_CONST doc ROT_TWO
+        pla                     ;   STORE_ATTR __doc__
+        sta t0+2
+        pla                     ; (the first MF_*)
+        lda t0+2
+        beq @x
+        lda #OP_DUP_TOP
+        jsr cp_emit
+        lda #1
+        jsr cp_stack
+        jsr cp_load_const
+        lda #OP_ROT_TWO
+        jsr cp_emit
+        lda f:cn_first
+        clc
+        adc #CN_DOC
+        tax
+        lda #OP_STORE_ATTR
+        jsr cp_emit_op16
+        lda #-2
+        jsr cp_stack
 @x:     rts
+
+; The docstring of the def or class whose body starts now would start
+; here (cp_isdoc).
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+cp_docstart:
+        lda f:cp_lvl
+        sta f:cp_doclv
+        lda cu_code
+        sta f:cp_docat
+        rts
+
+; An expression statement whose code began at A has just been compiled:
+; when it is its def's or class's docstring (the body's first statement,
+; one str constant: a LOAD_CONST of a str, all of its code), a class's
+; becomes __doc__ (STORE_NAME: carry set, nothing left to pop) and a
+; function's is noted for its __doc__ (cp_make_function: carry clear).
+; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
+cp_isdoc:
+        cmp f:cp_docat
+        bne @no
+        pha
+        lda f:cp_lvl
+        cmp f:cp_doclv
+        beq @lv
+        pla
+        bra @no
+@lv:    pla
+        clc
+        adc #3
+        cmp cu_code
+        bne @no
+        tax                     ; LOAD_CONST?
+        lda f:(cp_code & $FF0000)-3,x
+        and #$00FF
+        cmp #OP_LOAD_CONST
+        bne @no
+        lda f:(cp_code & $FF0000)-2,x
+        pha                     ; (its index)
+        asl a
+        asl a
+        clc
+        adc cu_k0
+        tax
+        lda f:(cp_consts & $FF0000)+2,x
+        beq @no1                ; (an immediate or an int)
+        sta p2+2
+        lda f:cp_consts & $FF0000,x
+        sta p2
+        and #$0003
+        bne @no1
+        lda [p2]
+        and #$00FF
+        cmp #TY_STR
+        bne @no1
+        lda cu_kind
+        cmp #CU_CLASS
+        beq @cls
+        lda f:cp_lvl            ; a function's: noted
+        asl a
+        tax
+        pla
+        inc a
+        sta f:cp_docix,x
+@no:    clc
+        rts
+@no1:   pla
+        clc
+        rts
+@cls:   pla                     ; a class's: __doc__ = it
+        lda f:cn_first
+        clc
+        adc #CN_DOC
+        jsr cp_store_name
+        sec
+        rts
 
 ; Read a parameter list up to the token A (')' for def, ':' for
 ; lambda), in the enclosing unit: its names go on cp_pnames (kind << 14 |
@@ -4468,6 +4595,8 @@ cp_unit_push:
         sta f:fb_top
         lda #$FFFF              ; (nothing scanned in it yet)
         sta f:cp_scan,x
+        lda #$0000              ; (no docstring yet)
+        sta f:cp_docix,x
         pla
         sta p2
         lda #^cp_units

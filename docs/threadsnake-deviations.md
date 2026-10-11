@@ -340,6 +340,20 @@ CPython 3.13 gives a class-level comprehension a scope of its own past
 its first iterable, where the class's names aren't seen (the global
 `x`, or a NameError). Pinned by `tests/threadsnake/class_comp_scope.py`.
 
+## A class's `__bases__` can't be assigned
+
+CPython lets a program assign a class a new non-empty tuple of bases and
+rebuilds its MRO. Threadsnake refuses with `TypeError: Threadsnake can't
+change a class's __bases__` (a tuple that isn't one, or an empty one,
+gets CPython's own TypeError). Pinned by
+`tests/threadsnake/class_set_bases.py`.
+
+## A class has at most 63 bases
+
+`cl_c3` keeps a head per base in a fixed table (`C3_MAX`). More bases is
+`TypeError: a class has at most 63 bases in Threadsnake`. CPython has no
+such limit. Not pinned by the oracle (a test would need 64 classes).
+
 ## Not pinned by the oracle (the REPL, not the language)
 
 - The REPL continues with `...` after a line ending in `:` (until an

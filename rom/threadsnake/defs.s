@@ -312,9 +312,17 @@ c3_i       = c3_k + 2               ; sequence and an item being looked at,
 c3_j       = c3_i + 2               ; a candidate (4), and per sequence its
 c3_c       = c3_j + 2               ; head (C3_MAX + 1 words)
 c3_h       = c3_c + 4               ; (where its holds start in gc_tmp)
-c3_head    = c3_h + 2
 C3_MAX     = 63                     ; (bases at most: a deviation)
-TS_STATE_END = c3_head + (C3_MAX+1)*2
+c3_head    = cp_pnames              ; (the heads: in the compiler's cp_pnames,
+                                    ; which no compile uses while a class is
+                                    ; made: <mkclass> never compiles)
+        .assert c3_head + (C3_MAX+1)*2 <= CP_PN_END | $030000, "C3's heads overrun cp_pnames"
+cp_docat   = c3_h + 2               ; compiler.s: where the docstring of the
+                                    ; def or class body begun last would start
+cp_doclv   = cp_docat + 2           ; and its unit (cp_lvl; $FFFF: none); per
+cp_docix   = cp_doclv + 2           ; unit, a function's docstring's constant
+                                    ; + 1 (0: none), for its __doc__
+TS_STATE_END = cp_docix + LN_UNITS*2
         .assert mt_grid + MR_ROWS*MT_NAMES <= cp_kwtop, "the method grid runs into cp_kwn"
         .assert TS_STATE_END <= nm_text, "Tier 1's state runs into the name text"
         .assert nm_next + NM_MAX*2 <= lx_tok0, "the name chains run into Tier 1's state"
@@ -510,7 +518,8 @@ TY_DICT    = 11             ; hash.s: +4 used (2), +6 fill (2), +8 the table
 TY_SET     = 12             ; (TY_HTAB, 0: none yet), +12 the entries (TY_CELLS)
 TY_FROZENSET = 13
 TY_HTAB    = 14             ; +4 mask, +6 the fill to resize at, +8 the slots
-TY_BOUND   = 15             ; +4 a method cell, +8 its self: [].append
+TY_BOUND   = 15             ; +4 a method cell or (T4) a Python function,
+                            ; +8 its self: [].append, x.f
 TY_VIEW    = 16             ; +4 kind (int: 0 keys, 1 values, 2 items), +8 the dict
 TY_CELL    = 17             ; +4 a closure's variable (0: unbound)
 TY_GEN     = 18             ; gens.s: laid out as TY_ITER, kind IT_GEN
@@ -579,6 +588,11 @@ FR_KIND    = 16             ; T4: how a return into this frame is delivered,
 FR_LOCALS  = 20
 FRK_INIT   = 1              ; it called a class: the instance waits in the
                             ; callee's slot; __init__'s return must be None
+; Each kind comes from opcodes of ONE length (#9, #16.6): dn_ret finds the
+; op's start as vm_ip less it. FRK_INIT: CALL, CALL_KW, CALL_METHOD,
+; CALL_METHOD_KW and CALL_EX, every one OPL_CALL long (closures.s op_len
+; takes their lengths from it).
+OPL_CALL   = 2
 
 ; ---- tokens ----
 T_EOF      = 0

@@ -1545,7 +1545,15 @@ ts_typename:
         beq @view
         cmp #TY_EXC
         beq @exc
-        asl a
+        cmp #TY_BOUND           ; (a Python function's: method)
+        bne @heap
+        ldy #6
+        lda [p2],y
+        beq @bi
+        ldx #ty_method & $FFFF
+        rts
+@bi:    lda #TY_BOUND
+@heap:  asl a
         tax
         lda ty_heap,x
         tax

@@ -771,6 +771,40 @@ the lead.
     - Also fixed: calling a non-callable heap object (`[1]()`) printed
       garbage through `tx_call`. It's now "'list' object is not
       callable".
+- **U3b. Fixes to U2 and U3 (#16, #17, #20), as built:**
+  - **A generator `__init__`** (#16.1): `gen_made` (gens.s), the exit
+    `gen_make` takes instead of `vm_done`, hands the generator to `dn_ret`
+    with `fr_knext`'s kind when a dunder's call set one. So `__init__`
+    gives "should return None, not 'generator'", raised at the op.
+  - **A name the class body binds is its own** (#16.2): `cp_class_ref`
+    never makes it free (`cp_stored` sees STORE_NAME and DELETE_NAME
+    too). `nonlocal` is allowed in a class body (#16.3).
+  - **Docstrings** (#16.4): `cp_isdoc` recognizes a def's or class's body
+    starting with one str constant. A class's becomes `__doc__`
+    (STORE_NAME). A function's sets `f.__doc__` right after MAKE_FUNCTION
+    (`cp_make_function`). A missing one is None.
+  - **The read-only class attributes** (#16.5) give CPython's
+    TypeError/AttributeError for `del` and `=`. A valid `__bases__`
+    assignment is a pinned deviation.
+  - **One length per kind** (#16.6): FRK_INIT's five call ops are
+    `OPL_CALL` long; `op_len` and `dn_ret` both use it, with an `.assert`
+    on the opcodes. `type(x.m)` is `method` (TX_METHOD).
+  - **Torture's cost** (#20): `gc_close` re-poisoned each whole free run,
+    old blocks too, at every collection. A big run in U3's heap layout
+    made it 19% of try_hard_classes's torture run (67M to 607M cycles,
+    55,004 to 69,204 frames). `gc_poison` now poisons each object once,
+    when the sweep frees it: 57,691 frames.
+  - **The call's +3.8%** (#17), measured:
+    - vm_push +19 and op_return +12 cycles a call (FR_KIND's work, about 2
+      frames on call.py);
+    - `gc_fit` +74 cycles an allocation, walking past a small free block
+      that U3's heap layout leaves after run()'s collection.
+  - **Pins:**
+    - `class_scope_doc.py`;
+    - `class_set_bases.py` (the deviation);
+    - `p6c_steering_around_an_init` (#16.9: return and retry on the
+      waiting caller, `return 0 None` and `return 0 5` on `__init__`, an
+      EXEC in the caller, then an unwind).
 - **U4. Inheritance.**
   - C3 linearization in `<mkclass>`, with CPython's "Cannot create a
     consistent method resolution order (MRO)" TypeError. `__mro__` and

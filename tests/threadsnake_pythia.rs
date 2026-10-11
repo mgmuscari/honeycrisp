@@ -1763,3 +1763,41 @@ fn p6c_a_steer_of_a_programs_pause() {
     assert_eq!((results(&seen)[0].1, results(&seen)[0].2.as_slice()), (0, &b""[..]));
     assert_eq!(pauses.lock().unwrap().last(), Some(&None));
 }
+
+/// T4 U3b, mailbox #14 and #16.9: steering around an __init__. Its caller
+/// waits with a kind (FRK_INIT): `return 1 7` and `retry 1` on that
+/// caller land as on any frame; `return 0 None` on __init__ itself gives
+/// the instance, and `return 0 5` goes through the kind (dn_ret: the
+/// TypeError, at the call, #17); an EXEC in the waiting caller, then an
+/// unwind, leaves nothing behind (an ordinary call works after).
+#[test]
+fn p6c_steering_around_an_init() {
+    let ev = vec![
+        exec("class P:\n    def __init__(self, x):\n        self.v = 1 // x\ndef mk(n):\n    return P(n)\ndef three():\n    return 3\n"),
+        catch("ZeroDivisionError"),
+        exec("r = mk(0)"), steer(SteerAct::Return, 1, "7"), eval("r"),
+        exec("r = mk(0)"), exec_at(1, "n = 2"), steer(SteerAct::Retry, 1, ""), eval("r.v"),
+        exec("r = P(0)"), steer(SteerAct::Return, 0, "None"), eval("type(r).__name__"),
+        exec("try:\n    r = P(0)\nexcept TypeError as e:\n    r = str(e)"), steer(SteerAct::Return, 0, "5"), eval("r"),
+        exec("r = mk(0)"), exec_at(1, "q = n * 10"), unwind(), eval("three() + 1"),
+        catch(""), eval("6 * 7"),
+    ];
+    let (res, _, _) = steered(ev, 21);
+    let paused = (0, honeycrisp::slot::pythia::PAUSED);
+    assert_eq!(value(&res, 3), paused, "paused in __init__ (the filter)");
+    assert_eq!(value(&res, 4), (0, 0), "return 1 7");
+    assert_eq!(er(&res, 5).repr, b"7");
+    assert_eq!(value(&res, 6), paused);
+    assert_eq!(value(&res, 8), (0, 0), "retry 1");
+    assert_eq!(er(&res, 9).repr, b"0", "mk(2): 1 // 2");
+    assert_eq!(value(&res, 10), paused);
+    assert_eq!(value(&res, 11), (0, 0), "return 0 None");
+    assert_eq!(er(&res, 12).repr, b"'P'", "the instance");
+    assert_eq!(value(&res, 13), paused);
+    assert_eq!(value(&res, 14), (0, 0), "return 0 5");
+    assert_eq!(er(&res, 15).repr, b"\"__init__() should return None, not 'int'\"", "through the kind");
+    assert_eq!(value(&res, 16), paused);
+    assert_eq!(er(&res, 17), ExecResult::default(), "an EXEC in the waiting caller");
+    assert_eq!(er(&res, 19).repr, b"4", "an ordinary call after the unwind");
+    assert_eq!(er(&res, 21).repr, b"42");
+}

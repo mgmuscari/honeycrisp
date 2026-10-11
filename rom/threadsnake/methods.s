@@ -993,7 +993,13 @@ fn_getattr:
         sta t0
         lda err_a+2
         sta t0+2
-@name:  lda f:cn_first          ; __qualname__: its code's (classes.s)
+@name:  lda f:cn_first          ; __doc__ not given it: None
+        clc
+        adc #CN_DOC
+        cmp err_name
+        bne @ndoc
+        jmp ret_none
+@ndoc:  lda f:cn_first          ; __qualname__: its code's (classes.s)
         clc
         adc #CN_QUAL
         cmp err_name

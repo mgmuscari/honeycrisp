@@ -24,14 +24,15 @@
 ; Bytes per instruction, by opcode: to walk bytecode (cp_patchfree, the
 ; comprehension's cells).
 op_len: .byte 3, 3, 3, 3, 3, 1, 1, 1, 1, 2   ; LOAD_CONST .. BINARY
-        .byte 1, 1, 1, 3, 3, 3, 3, 2, 1, 1   ; NEG .. PRINT_EXPR
+        .byte 1, 1, 1, 3, 3, 3, 3, OPL_CALL, 1, 1   ; NEG .. PRINT_EXPR
         .byte 3, 1, 3, 3, 3, 1, 1, 3, 1, 3   ; MAKE_FUNCTION .. DELETE_FAST
         .byte 3, 1, 2, 3, 3, 3, 2, 2, 2, 3   ; UNPACK_SEQUENCE .. LOAD_ATTR
-        .byte 3, 2, 2, 2, 3, 3, 1, 1, 1, 2   ; LOAD_METHOD .. CALL_EX
+        .byte 3, OPL_CALL, OPL_CALL, OPL_CALL, 3, 3, 1, 1, 1, OPL_CALL ; LOAD_METHOD .. CALL_EX
         .byte 2, 2, 3, 3, 3, 3, 1, 1, 1, 3   ; STAR_EXTEND .. SEND
         .byte 2, 1, 1, 2, 1, 4, 1, 2, 1, 1   ; RAISE .. FRAME_OUT
         .byte 3, 3, 3, 3                     ; LOAD_NAME .. LOAD_CLASSDEREF
         .assert * - op_len = OP_COUNT, "an opcode without its length"
+        .assert OP_CALL = 17 && OP_CALL_KW = 41 && OP_CALL_METHOD = 42 && OP_CALL_METHOD_KW = 43 && OP_CALL_EX = 49, "op_len's calls (OPL_CALL: FRK_INIT's)"
 
 ; A generator function's RETURNs become GENRETs (cp_finish): its code
 ; is known to be one only once a yield has been read.
@@ -265,6 +266,9 @@ cp_class_ref:
         lda f:(cp_fixups & $FF0000)+2,x
         jsr cp_is_global
         bcs @x
+        ora #$8000              ; declared nonlocal (#16.3): the cell's, a
+        jsr cp_is_global        ; global op cp_patchfree makes LOAD_DEREF
+        bcs @x                  ; and the rest (cp_resolve: it's free)
         lda 3,s                 ; (the entry)
         tax
         lda f:cp_fixups & $FF0000,x
@@ -284,9 +288,13 @@ cp_class_ref:
         M16
         cmp #OP_LOAD_NAME
         bne @x
-        lda 5,s                 ; a load, a function around: free
-        beq @x
-        lda f:cp_code+1,x
+        lda 5,s                 ; a load, a function around: free, unless
+        beq @x                  ; the body binds the name (it is then
+        lda f:cp_code+1,x       ; never the function's: #16.2)
+        pha
+        jsr cp_stored
+        pla
+        bcs @x
         jsr cp_addfree
 @x:     rts
 
@@ -813,6 +821,8 @@ cp_nonlocal:
         lda cu_kind
         cmp #CU_FUNC
         beq @l
+        cmp #CU_CLASS           ; (a class body's too, as CPython's: #16.3)
+        beq @l
         jsr lx_next             ; at the module: assigned before (as
         lda tk                  ; CPython checks that first), or not
         cmp #T_NAME             ; allowed
@@ -969,7 +979,8 @@ cp_nparams:
         rts
 
 ; Carry set when this unit's code so far stores or deletes the global
-; name A (STORE_GLOBAL, DELETE_GLOBAL).
+; name A (STORE_GLOBAL, DELETE_GLOBAL; a class body's STORE_NAME and
+; DELETE_NAME too).
 ; Entry A16 I16; exit A16 I16. A, X clobbered.
 cp_stored:
         pha
@@ -979,6 +990,10 @@ cp_stored:
         lda f:cp_code,x
         and #$00FF
         cmp #OP_STORE_GLOBAL
+        beq @op
+        cmp #OP_STORE_NAME      ; (a class body's, already made its own)
+        beq @op
+        cmp #OP_DELETE_NAME
         beq @op
         cmp #OP_DELETE_GLOBAL
         bne @next
