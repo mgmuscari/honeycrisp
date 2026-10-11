@@ -553,10 +553,13 @@ stack can be 900 deep; `GLOBALS` = `$FFFF`.
 Three things for agent mode, in every profile unless noted:
 
 1. **Interjection.** While a session runs, Maddy can type into it.
-   - F6 or a click on the panel opens the input. Enter queues her message.
-     It doesn't cancel anything.
+   - F6 or a click on the panel opens the input. Enter queues the
+     message. It doesn't cancel anything.
    - The machine takes queued messages at the next Observe and puts them in
-     the history as "Maddy says: …", ahead of the next model call. They
+     the history as "<name> says: …", ahead of the next model call. The
+     name is "User" unless the launcher's agent settings give one (a
+     "Your name" field, saved with the other settings).
+     Nothing in the code or prompts names a particular person. They
      count toward no step budget.
    - Several queued messages arrive in order. A message typed while the
      agent is paused (3) arrives when it resumes.
@@ -584,17 +587,17 @@ Three things for agent mode, in every profile unless noted:
    - The machine stops at its next transition: the action in flight
      finishes, and nothing more is proposed. It's a new machine state,
      Paused, checked where cancel is checked.
-   - The host hands the keyboard and mouse back to Maddy, as at a session's
-     end. The panel says "Paused: you have the keyboard and mouse. [ RESUME ]
+   - The host hands the keyboard and mouse back to the user, as at a
+     session's end. The panel says "Paused: you have the keyboard and mouse. [ RESUME ]
      (F4) or [ KILL ]."
-   - A running EXEC carries on. Ctrl-C is hers.
-   - **Resume** takes input back, adds "Maddy took over between steps; look
-     again" to the history, and goes to Observe, so the agent sees what she
+   - A running EXEC carries on. Ctrl-C is the user's.
+   - **Resume** takes input back, adds "<name> took over between steps;
+     look again" to the history, and goes to Observe, so the agent sees what she
      did.
    - **Pause is not KILL:** nothing resets, and the session and its globals
      stay. KILL still works while paused.
-   - While paused, the model is never called. Her interjections queue for
-     the resume.
+   - While paused, the model is never called. Interjections queue for the
+     resume.
 
 **Tests (scripted backend):**
 - An interjection typed during a session appears in the next request,
