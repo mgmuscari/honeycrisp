@@ -84,3 +84,99 @@ class R:
     n = 3
     sq = [i * i for i in range(n)]
 print(R.sq)
+
+# T4 U3: instances, methods, __init__.
+class P:
+    count = 0
+    def __init__(self, x, y=0):
+        self.x = x
+        self.y = y
+        P.count += 1
+    def norm1(self):
+        return abs(self.x) + abs(self.y)
+    def move(self, dx, dy=0):
+        self.x += dx
+        self.y += dy
+        return self
+p = P(3, -4)
+print(p.x, p.y, p.norm1(), P.count)
+p.move(1).move(1, dy=1)
+print(p.x, p.y)
+q = P(1)
+print(q.y, P.count, q.count)
+q.count = 10
+print(q.count, P.count, p.count)
+m = p.norm1
+print(m(), m.__name__, m.__self__ is p, m.__func__ is P.norm1)
+print(type(p) is P, type(p).__name__, p.__class__ is P)
+print(P.norm1(q))
+try:
+    p.z
+except AttributeError as e:
+    print(e)
+try:
+    del p.z
+except AttributeError as e:
+    print(e)
+p.z = 5
+del p.z
+print(p.__dict__)
+class E:
+    pass
+e = E()
+print(e.__dict__, type(e).__name__)
+try:
+    E(1)
+except TypeError as e2:
+    print(e2)
+class R:
+    def __init__(self):
+        return 1
+try:
+    R()
+except TypeError as e3:
+    print(e3)
+try:
+    P()
+except TypeError as e4:
+    print(e4)
+try:
+    p.move()
+except TypeError as e5:
+    print(e5)
+o = object()
+print(type(o), o.__class__)
+try:
+    o.x = 1
+except AttributeError as e6:
+    print(e6)
+class Q(P):
+    def norm1(self):
+        return 100
+print(Q(1, 1).norm1(), Q(2).x)
+def make(n):
+    return [P(i) for i in range(n)]
+print([v.x for v in make(4)])
+print(len(make(40)))
+def chain(n):
+    t = None
+    for i in range(n):
+        t = Node(i, t)
+    return t
+class Node:
+    def __init__(self, v, nxt):
+        self.v = v
+        self.nxt = nxt
+    def total(self):
+        s = 0
+        n = self
+        while n is not None:
+            s += n.v
+            n = n.nxt
+        return s
+print(chain(100).total())
+class Deep:
+    def __init__(self, n):
+        self.kid = Deep(n - 1) if n else None
+d = Deep(60)
+print(d.kid.kid is not None)

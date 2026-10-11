@@ -560,7 +560,10 @@ ts_raise_m:
         sta t0
         lda err_b+2
         sta t0+2
-@type:  jsr ts_typename
+@type:  jsl cl_puttype_l        ; (an instance: its class's name)
+        bcc @tn
+        rts
+@tn:    jsr ts_typename
         jmp ts_puts
 @op:    lda err_op
         cmp #B_POW              ; (** alone: "** or pow()", as CPython)
@@ -612,6 +615,7 @@ ts_clear_native:
         sta f:cp_frame+2
         sta f:srt_kp
         sta f:srt_kp+2
+        sta f:fr_knext          ; (a dunder's kind not yet written: #14.1)
         stz cap_n
         lda #$FFFF              ; no builder (hash.s)
         sta f:ht_hbase

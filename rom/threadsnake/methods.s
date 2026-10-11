@@ -125,7 +125,7 @@ bi_mrow: .byte $FF, $FF, MR_STR, $FF, $FF, $FF, $FF, MR_RANGE, MR_LIST
 ; Per heap type: its row, or $FF.
 ty_mrow: .byte $FF, MR_STR, $FF, $FF, $FF, MR_RANGE, $FF, MR_LIST, $FF
         .byte MR_TUPLE, $FF, MR_DICT, MR_SET, MR_FROZENSET, $FF, $FF, $FF, $FF
-        .byte MR_GEN, $FF, $FF
+        .byte MR_GEN, $FF, $FF, $FF
         .assert * - ty_mrow = TY_N, "a heap type without a method row"
 
 ; The methods: type row (| MK_KW), name j, routine.
@@ -447,8 +447,20 @@ op_load_method:
         lda t0+2
         sta r0+2
         jmp vm_push_r0_3
-@data:  jsr mt_data
+@data:  jsr ts_type             ; an instance's method: [f x], unbound
+        cmp #TY_INST
+        bne @d
+        jsl cl_method_l         ; (carry: r0 = f, found on its class;
+        bcc @d1                 ; else r0 = the attribute; t0 kept)
         jsr vm_drop
+        jsr vm_push_r0
+        lda t0
+        sta r0
+        lda t0+2
+        sta r0+2
+        jmp vm_push_r0_3
+@d:     jsr mt_data
+@d1:    jsr vm_drop
         jsr vm_push_r0
         stz r0
         stz r0+2
@@ -506,8 +518,14 @@ mt_data:
         jsl ex_getattr_l        ; (exc.s)
         rts
 @ncls:  cmp #TY_CLASS
-        bne @nf
+        bne @ninst
         jsl cl_getattr_l        ; (classes.s)
+        rts
+@ninst: cmp #TY_INST
+        beq @cl
+        cmp #TY_BOUND
+        bne @nf
+@cl:    jsl cl_instattr_l       ; (an instance's, a bound method's)
         rts
 @nf:    cmp #TY_RANGE
         beq @rs
@@ -788,8 +806,10 @@ op_store_attr:
         sta err_name
         jsr ts_type
         cmp #TY_CLASS
+        beq @cs
+        cmp #TY_INST
         bne @nc
-        jsl cl_setattr_l        ; (classes.s; t1 = v)
+@cs:    jsl cl_setattr_l        ; (classes.s; t1 = v)
         bra @done
 @nc:    cmp #TY_FUNC
         bne @no
@@ -828,8 +848,10 @@ op_delete_attr:
         sta err_name
         jsr ts_type
         cmp #TY_CLASS
+        beq @cd
+        cmp #TY_INST
         bne @nc
-        jsl cl_delattr_l        ; (classes.s)
+@cd:    jsl cl_delattr_l        ; (classes.s)
         jsr vm_drop
         jmp vm_next3
 @nc:    cmp #TY_FUNC
@@ -1005,7 +1027,12 @@ fn_getattr:
 ; Print the bound method t0: <built-in method NAME of TYPE object>.
 ; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered (t0 kept).
 mt_print_bound:
-        lda t0+2
+        ldy #6                  ; a Python function's (classes.s)
+        lda [t0],y
+        beq @cell
+        jsl cl_print_bound_l
+        rts
+@cell:  lda t0+2
         pha
         lda t0
         pha
@@ -1211,10 +1238,12 @@ mt_call_bound:
         lda [p2],y
         ldy #2
         sta [bi_args],y
-        ldy #4                  ; the method in the callee's place
+        ldy #6                  ; the method in the callee's place (a
+        lda [p2],y              ; method cell, or a Python function: T4)
+        sta t0+2
+        ldy #4
         lda [p2],y
         sta t0
-        stz t0+2
         lda bi_args
         sec
         sbc #4
@@ -1223,7 +1252,7 @@ mt_call_bound:
         sta p1+2
         lda t0
         sta [p1]
-        lda #$0000
+        lda t0+2
         ldy #2
         sta [p1],y
         lda vm_sp
@@ -1231,7 +1260,10 @@ mt_call_bound:
         adc #4
         sta vm_sp
         inc bi_argc
-        jmp mt_call
+        lda t0+2
+        beq @cell
+        jmp vm_call_obj
+@cell:  jmp mt_call
 
 ; ---- keyword arguments ------------------------------------------------------
 
@@ -2756,7 +2788,6 @@ s_atmost: .byte "at most ",0
 s_argument: .byte " argument",0
 s_got:  .byte ", got ",0
 e_noattr: .byte "AttributeError: '",2,"' object has no attribute '",1,"'",0
-e_objnew: .byte "TypeError: object() comes with T4 U3",0
 e_notw: .byte "AttributeError: attribute '",1,"' of 'int' objects is not writable",0
 e_namestr: .byte "TypeError: __name__ must be set to a string object",0
 e_roattr: .byte "AttributeError: readonly attribute",0

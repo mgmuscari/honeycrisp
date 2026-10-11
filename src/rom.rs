@@ -789,7 +789,9 @@ mod tests {
         // CPython allows 200 open brackets at once.
         let deep = |n: usize| format!("x = {}1{}\nprint(x)\n", "(".repeat(n), ")".repeat(n));
         r.load_program(&deep(200)).unwrap();
-        assert_eq!(r.exec("run()", 300).unwrap().text, "1\n");
+        // (a budget, not a measure: ~300 frames after the recursion above;
+        // T4's frames are 4 bytes bigger, FR_KIND)
+        assert_eq!(r.exec("run()", 600).unwrap().text, "1\n");
         r.load_program(&deep(201)).unwrap();
         assert_eq!(r.exec("run()", 300).unwrap().text, "SyntaxError: too many nested parentheses\n");
         assert_eq!(r.exec("3*3", 100).unwrap().text, "9\n");

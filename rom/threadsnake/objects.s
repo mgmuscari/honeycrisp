@@ -165,7 +165,8 @@ cn_intern:
 ; In CN_* order: length-prefixed, a 0 ends the list.
 cn_names:
         .byte 4,"<ns>", 10,"__module__", 12,"__qualname__", 9,"__bases__"
-        .byte 7,"__mro__", 7,"__doc__", 8,"__main__"
+        .byte 7,"__mro__", 7,"__doc__", 8,"__main__", 8,"__init__"
+        .byte 9,"__class__", 8,"__dict__", 8,"__self__", 8,"__func__"
         .byte 0
 
 ; Clear every global, then bind the builtins again (run() starts afresh).
@@ -1583,8 +1584,10 @@ ty_heap: .word ty_free & $FFFF, ty_str & $FFFF, ty_code & $FFFF
         .word ty_slice & $FFFF, ty_dict & $FFFF, ty_set & $FFFF
         .word ty_frozenset & $FFFF, ty_htab & $FFFF, ty_builtin & $FFFF
         .word 0, ty_cell & $FFFF, 0, 0, ty_type & $FFFF
+        .word ty_object & $FFFF ; (an instance: its class's name, ts_raise)
         .assert * - ty_heap = TY_N * 2, "a heap type without a name"
 ty_cell: .byte "cell",0
+ty_object: .byte "object",0
 vw_names: .word ty_dkeys & $FFFF, ty_dvalues & $FFFF, ty_ditems & $FFFF
 ty_dkeys: .byte "dict_keys",0
 ty_dvalues: .byte "dict_values",0
@@ -1796,7 +1799,11 @@ ts_print_value:
         bne @ncls
         jsl ex_print_str_l      ; (exc.s)
         rts
-@ncls:  cmp #TY_CLASS
+@ncls:  cmp #TY_INST
+        bne @ncls2
+        jsl cl_print_inst_l     ; (classes.s)
+        rts
+@ncls2: cmp #TY_CLASS
         bne @ngen
         lda t0+2                ; <class '__main__.QUALNAME'> (t0 kept)
         pha

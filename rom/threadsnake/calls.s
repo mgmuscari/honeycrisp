@@ -966,10 +966,13 @@ op_call_ex:
         iny
         lda [t0],y
         sta t2+2
-        ldy #4                  ; (its method goes in the callee's slot
+        ldy #6                  ; (its method goes in the callee's slot
         lda [t0],y              ; at the end: the bound method holds self
-        sta t0                  ; until the tuple does)
-        stz t0+2
+        tax                     ; until the tuple does; a method cell, or
+        ldy #4                  ; a Python function, T4)
+        lda [t0],y
+        sta t0
+        stx t0+2
 @count: lda t0
         sta f:vb_cx
         lda t0+2

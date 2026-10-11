@@ -25,7 +25,7 @@ bi_table:
         .word bi_orig & $FFFF, bi_isgen & $FFFF, bi_unpackerr & $FFFF
         .word bi_ziperr & $FFFF, bi_map & $FFFF, bi_filter & $FFFF   ; (gens.s)
         .word bxv_breakpoint & $FFFF    ; (pause.s)
-        .word bi_object & $FFFF, bxv_mkclass & $FFFF ; (classes.s)
+        .word bxv_object & $FFFF, bxv_mkclass & $FFFF ; (classes.s)
         .assert * - bi_table = BI_N * 2, "a builtin without a routine"
 ; Per builtin: 1 when it takes keyword arguments (methods.s kw_get).
 bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
@@ -37,11 +37,6 @@ bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
         .byte 0, 0              ; object, <mkclass>
         .assert * - bi_kwok = BI_N, "a builtin without its keyword flag"
 
-
-; object(): until T4 U3 (instances), a TypeError.
-bi_object:
-        ldx #e_objnew & $FFFF
-        jmp ts_raise
 
 ; print(*args, sep=' ', end='\n', flush=False): str() of each, sep
 ; between them, then end. The keywords are checked first, so a bad one
@@ -597,6 +592,8 @@ ts_typecell:
 @r:     sta r0
         rts
 @heap:  jsr ts_type
+        cmp #TY_INST
+        beq @inst
         cmp #TY_EXC
         beq @exc
         cmp #TY_ITER
@@ -627,6 +624,12 @@ ts_typecell:
 @exc:   ldy #EX_CLASS           ; an exception: its class
         lda [p2],y
         bra @r
+@inst:  ldy #IN_CLASS+2         ; an instance: its class
+        lda [p2],y
+        sta r0+2
+        ldy #IN_CLASS
+        lda [p2],y
+        bra @r
 
 ; Per heap type: its type cell.
 ty_tcells:
@@ -636,6 +639,7 @@ ty_tcells:
         .word C_BUILTIN+4*BI_SET, C_BUILTIN+4*BI_FROZENSET, 0
         .word C_TYPEX+4*TX_BUILTIN, 0, 0, 0, 0
         .word C_BUILTIN+4*BI_TYPE                   ; a class: type
+        .word 0                                     ; (an instance: its class)
         .assert * - ty_tcells = TY_N * 2, "a heap type without its type cell"
 ; Per iterator kind: its type cell (enumerate, zip and reversed are
 ; builtins).

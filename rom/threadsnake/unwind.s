@@ -147,7 +147,10 @@ ex_unwind:
         jsl gen_raised_l        ; (exc.s: close()'s end, PEP 479)
         bra @next
 @plain: jsr ex_leave
-@next:  lda vm_ip               ; a caller: in its call, where the
+@next:  lda #$0000              ; (the call it waited in is over: no kind,
+        ldy #FR_KIND            ; before ex_find and px_land, #14.2)
+        sta [vm_fp],y
+        lda vm_ip               ; a caller: in its call, where the
         sec                     ; exception arrives (on the traceback)
         sbc vm_bc
         dec a

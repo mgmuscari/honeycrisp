@@ -85,8 +85,10 @@ vm_push:
         sta t2
         ldy #FR_SP              ; (for the collector, while it is built:
         sta [p0],y              ; gc.s marks a frame's cells up to FR_SP)
-        ldy #FR_LOCALS          ; all unbound
-        lda #$0000
+        lda #$0000              ; no kind (defs.s), all unbound
+        ldy #FR_KIND
+        sta [p0],y
+        ldy #FR_LOCALS
 @clr:   cpy t2
         beq @bind
         sta [p0],y
@@ -147,6 +149,13 @@ vm_push:
         jsr vm_cells
 @save:  lda vm_fp+2             ; the caller (if any) resumes after the call
         beq @switch
+        lda f:fr_knext          ; (a dunder's: the kind it waits with, now
+        beq @nok                ; that the push has succeeded, #14.1)
+        ldy #FR_KIND
+        sta [vm_fp],y
+        lda #$0000
+        sta f:fr_knext
+@nok:
         ldy #FR_IP
         lda vm_ip
         sec
@@ -841,7 +850,7 @@ vm_call_obj:                    ; (gens.s: a redirected call's function)
         bne @nb
         jmp mt_call_bound       ; a bound method (methods.s)
 @nb:    cmp #TY_FUNC
-        bne @notcall
+        bne @ncls
         ldy #FN_CODE            ; a Python function: its frame (vm_push
         lda [p2],y              ; binds the arguments)
         sta p1
@@ -850,6 +859,14 @@ vm_call_obj:                    ; (gens.s: a redirected call's function)
         lda [p2],y
         sta p1+2
         jmp vm_push
+@ncls:  cmp #TY_CLASS           ; a class: an instance (classes.s), and
+        bne @heapnc             ; its __init__'s frame when it has one
+        jsl cl_call_l
+        bcc @made
+        jmp vm_push
+@made:  jmp vm_done
+@heapnc:
+        jmp vm_notcall          ; ('list' object is not callable)
 @notcall:
 ; Calling another type (C_TYPEX): NoneType() is None; the rest are
 ; "cannot create 'list_iterator' instances".
@@ -1031,11 +1048,16 @@ op_return:
         sta vm_sp
         lda vm_fp+2
         sta vm_sp+2
+        ldy #FR_KIND            ; a dunder's caller: its kind delivers it
+        lda [vm_fp],y
+        bne @kind
         lda t0
         sta r0
         lda t0+2
         sta r0+2
         jsr vm_push_r0
+        jmp vm_next
+@kind:  jsl dn_ret_l            ; (classes.s: t0 the value)
         jmp vm_next
 
 op_print_expr:                  ; the REPL's echo: repr, unless None

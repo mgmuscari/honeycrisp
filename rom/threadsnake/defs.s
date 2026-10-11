@@ -303,7 +303,10 @@ cn_first   = st_arm + 2             ; objects.s: the name index of the first
                                     ; of the names classes use (CN_*)
 ts_mbank   = cn_first + 2           ; repl.s ts_raise: the bank its message
                                     ; is in ($FE; $FC through ts_raise_fc_l)
-TS_STATE_END = ts_mbank + 2
+fr_knext   = ts_mbank + 2           ; vm_push: the kind (FRK_*) its caller
+                                    ; waits with, written once the push has
+                                    ; succeeded (#14.1; 0: none)
+TS_STATE_END = fr_knext + 2
         .assert mt_grid + MR_ROWS*MT_NAMES <= cp_kwtop, "the method grid runs into cp_kwn"
         .assert TS_STATE_END <= nm_text, "Tier 1's state runs into the name text"
         .assert nm_next + NM_MAX*2 <= lx_tok0, "the name chains run into Tier 1's state"
@@ -505,7 +508,8 @@ TY_CELL    = 17             ; +4 a closure's variable (0: unbound)
 TY_GEN     = 18             ; gens.s: laid out as TY_ITER, kind IT_GEN
 TY_EXC     = 19             ; exc.s: an exception (EX_* below)
 TY_CLASS   = 20             ; classes.s: a class (CL_* below)
-TY_N       = 21
+TY_INST    = 21             ; classes.s: an instance (IN_* below)
+TY_N       = 22
 ; code object fields
 CO_VERSION = 4              ; bytecode format version (byte)
 CO_NARGS   = 5
@@ -561,7 +565,12 @@ FR_CODE    = 4
 FR_PREV    = 8
 FR_IP      = 12             ; saved: offset of the next bytecode in the code object
 FR_SP      = 14             ; saved: offset of the free stack cell in the frame
-FR_LOCALS  = 16
+FR_KIND    = 16             ; T4: how a return into this frame is delivered,
+                            ; while it waits in a call (FRK_*; 0: as any;
+                            ; op_return, classes.s dn_ret); 2 bytes spare
+FR_LOCALS  = 20
+FRK_INIT   = 1              ; it called a class: the instance waits in the
+                            ; callee's slot; __init__'s return must be None
 
 ; ---- tokens ----
 T_EOF      = 0
@@ -732,6 +741,10 @@ CL_BASES   = 12             ; a tuple
 CL_MRO     = 16             ; a tuple: itself first, object last
 CL_DICT    = 20             ; its namespace (a dict)
 CL_SIZE    = 24
+; an instance's fields (TY_INST, classes.s)
+IN_CLASS   = 4              ; its class (a TY_CLASS, or object's cell)
+IN_DICT    = 8              ; its attributes (a dict; 0: none yet)
+IN_SIZE    = 12
 ; the names classes use (objects.s cn_names: name cn_first + CN_*)
 CN_NS      = 0              ; "<ns>": a class body's local 0
 CN_MODULE  = 1
@@ -740,7 +753,12 @@ CN_BASES   = 3
 CN_MRO     = 4
 CN_DOC     = 5
 CN_MAIN    = 6              ; "__main__": a class's __module__ (until T6)
-CN_N       = 7
+CN_INIT    = 7
+CN_CLASS   = 8              ; "__class__"
+CN_DICT    = 9              ; "__dict__"
+CN_SELF    = 10             ; "__self__" (a bound method's)
+CN_FUNC    = 11             ; "__func__"
+CN_N       = 12
 ; the attribute names exceptions have (ex_anames)
 EA_ARGS    = 0
 EA_VALUE   = 1

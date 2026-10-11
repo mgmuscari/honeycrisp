@@ -742,6 +742,35 @@ the lead.
     programs don't print one).
   - RED: `class_basic.py` (the Verification table's first test):
     `class P: def __init__…`, methods, attribute errors.
+  - **As built:**
+    - **U3a (`f60d799`):** messages can live in `$FC` (#13).
+      `ts_raise_fc_l` and `ts_puts_fc` read them there (ec_* labels), and
+      the bank lint checks which reader each gets.
+    - **FR_KIND is the caller's** (#14): the kind a frame waits with
+      while a dunder's frame runs. A dunder call sets `fr_knext`.
+      `vm_push` writes it into the caller only once the push has
+      succeeded, and `ts_clear_native` drops it.
+    - `op_return` tests the caller's FR_KIND and hands a kind to
+      `dn_ret` (classes.s), which clears it first. The unwinder clears it
+      in each caller it arrives at (`@next`).
+    - **Calling a class** (`vm_call_obj` → `cl_call`) puts the instance
+      in the callee's slot.
+      - With an `__init__`: the function goes in a slot above it and the
+        instance becomes its first argument. Stack calls shift up two
+        cells (CO_SPARE); CALL_EX gets a new argument tuple. The kind is
+        FRK_INIT.
+      - Without one: "C() takes no arguments".
+    - TY_INST: class and dict. `object()` makes one with no dict.
+    - Attributes: the instance's own, then the class's along the MRO (a
+      function binds: TY_BOUND with a function at +4). LOAD_METHOD
+      pushes [f, x] unbound. `__class__`, `__dict__`, and a bound
+      method's `__self__` and `__func__`.
+    - `<__main__.C object at 0x050660>` (a 6-digit address) and
+      `<bound method C.f of …>`. An instance's type name in ts_raise's
+      messages comes from its class (`cl_puttype`).
+    - Also fixed: calling a non-callable heap object (`[1]()`) printed
+      garbage through `tx_call`. It's now "'list' object is not
+      callable".
 - **U4. Inheritance.**
   - C3 linearization in `<mkclass>`, with CPython's "Cannot create a
     consistent method resolution order (MRO)" TypeError. `__mro__` and

@@ -187,7 +187,10 @@ ts_puts_fd:
         LONG ht_del_l, ht_del
         LONG fn_qual_l, fn_qual
         LONG ts_typename_l, ts_typename
+        LONG ht_new_l, ht_new
+        LONG mt_data_l, mt_data
         THUNK bxv_mkclass, bi_mkclass_l
+        THUNK bxv_object, bi_object_l
 ; ts_truth's answer is Z: A = 0 and Z set when false, A = 1 when true.
 ts_truth_l:
         phb
@@ -363,3 +366,11 @@ ts_truth_l:
         LONG cl_delattr_l, cl_delattr
         LONG bi_mkclass_l, bi_mkclass
         LONG cl_qualstr_l, cl_qualstr
+        LONG cl_call_l, cl_call
+        LONG dn_ret_l, dn_ret
+        LONG cl_instattr_l, cl_instattr
+        LONG cl_method_l, cl_method
+        LONG cl_print_inst_l, cl_print_inst
+        LONG cl_print_bound_l, cl_print_bound
+        LONG cl_puttype_l, cl_puttype
+        LONG bi_object_l, bi_object
