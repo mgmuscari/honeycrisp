@@ -67,7 +67,7 @@ const USAGE: &str = "usage: honeycrisp [--rom FILE] [--disk FILE] [--disk2 FILE]
 
 Keys: F12 = Reset, Cmd = Open-Apple, Option = Option.
 F5 = KILL the agent: it stops at once and the keyboard and mouse are yours (the card stays dead until F12).
-F6 = message the agent once it has finished (or, at a pause, bring it in), F7 = ROM self-test, F8 = full screen, F9 = tube condition, F10 = monitor look.
+F6 = message the agent (while it works it reads it at its next look; at a pause, F6 brings it in), F7 = ROM self-test, F8 = full screen, F9 = tube condition, F10 = monitor look.
 F11 = joystick mode: arrows move the stick, Open-Apple/Option are buttons 0/1.
 Control+Command = capture/release the mouse (raw relative movement).";
 
@@ -438,6 +438,8 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
     let font = honeycrisp::video::Font::load();
     let mut panel = honeycrisp::agent_panel::Panel::new(panel_w.max(100));
     let mut agent_log: Option<honeycrisp::agent_panel::AgentLog> = None;
+    // Where Maddy's words to a running session go (P7): host-only.
+    let mut agent_said: Option<honeycrisp::slot::pythia::http::Interjections> = None;
     let mut joystick = args.joystick;
     let mut crt = honeycrisp::crt::Crt::new(args.crt).with_age(args.crt_age).with_faults(&args.crt_faults);
     // Full screen is asked for once the window is on screen.
@@ -485,6 +487,7 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
             backend = backend.with_notes(notes);
         }
         agent_log = Some(backend.log());
+        agent_said = Some(backend.interjections());
         session_end = Some(backend.session_end());
         let card = honeycrisp::slot::pythia::Pythia::with_backend(4, Box::new(backend)).with_debugger(args.agent_debug);
         m.sys.insert_card(4, Box::new(card));
@@ -575,6 +578,8 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
                 // A KILLED card refuses work until /RST. At a pause, F6
                 // first brings in the agent to explain it (P6 (b)); after
                 // that, and otherwise, it writes the agent a message.
+                // During a session F6 writes into it; nothing is cancelled (P7).
+                Key::F6 if agent_slot.is_some() && agent_said.is_some() => panel.start_input(),
                 Key::F6 if agent_ui && agent_slot.is_none() && !honeycrisp::pythia_host::killed(m, 4) => {
                     if let Some(p) = pause_watch.open().cloned().filter(|_| !pause_explained) {
                         use honeycrisp::pythia_host as host;
@@ -624,6 +629,13 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
                     Key::Enter | Key::NumPadEnter => {
                         if let Some(msg) = panel.take_input() {
                             use honeycrisp::pythia_host as host;
+                            if let (Some(_), Some(said)) = (agent_slot, &agent_said) {
+                                // Queued for the agent's next look (P7).
+                                said.push(msg.clone());
+                                panel.push(honeycrisp::agent_panel::Kind::Info, &format!("you: {msg} (read at the agent's next look)"), win_h);
+                                eprintln!("[pythia] interjection: {msg}");
+                                continue;
+                            }
                             if let Some(p) = pause_watch.open().cloned() {
                                 // Her words about the pause: the only way a
                                 // steer is asked for (mailbox #16).
@@ -741,6 +753,9 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
                     if let Some(slot) = agent_slot { honeycrisp::pythia_host::kill(m, slot); }
                 } else if button && panel.on_bar(bx - FB_W, panel_w) {
                     panel.drag_to(by.min(win_h - 1), win_h);
+                } else if button && !panel_click_was && agent_slot.is_some() && agent_said.is_some() {
+                    // A click in the log during a session: write into it (P7).
+                    panel.start_input();
                 } else if button && !panel_click_was && (args.agent.is_some() || pause_watch.open().is_some())
                     && agent_slot.is_none() && !honeycrisp::pythia_host::killed(m, 4) {
                     // A click in the log after the agent has ended, or at a

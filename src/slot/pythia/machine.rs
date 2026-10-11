@@ -70,6 +70,10 @@ pub trait Env {
     /// The guest's open pause, as the card last heard (design P6): the one
     /// truth, never inferred.
     fn pause(&self) -> Option<crate::slot::pythia::Pause> { None }
+    /// What Maddy typed into the running session since the last call,
+    /// oldest first (design P7). Only the host can queue these; nothing on
+    /// the bus reaches them.
+    fn interjections(&mut self) -> Vec<String> { Vec::new() }
 }
 
 /// What a session is configured with, whatever the profile.
@@ -255,6 +259,12 @@ impl Machine {
             let goal = self.goal.clone();
             self.history.compact(|old| env.summarize(&goal, old));
         }
+        // Maddy's words, ahead of the next model call; they spend no step.
+        for m in env.interjections() {
+            let line = format!("Maddy says: {}", m.trim());
+            env.panel(Kind::Info, line.clone());
+            self.history.note(line);
+        }
         // One look; everything below describes that moment.
         let cfg = &self.cfg;
         let obs = profile.observe(env, cfg, !self.history.is_empty())?;
@@ -437,6 +447,8 @@ mod tests {
         /// Frames the looks see, one per look; the last one stays.
         frames: VecDeque<Frame>,
         looks: usize,
+        /// Maddy's messages, each typed once this many model calls are done.
+        interject: Vec<(usize, String)>,
     }
 
     impl Script {
@@ -471,6 +483,12 @@ mod tests {
             Ok((r, String::new()))
         }
         fn summarize(&mut self, _g: &str, _o: &str) -> Result<String, String> { Ok("summary".into()) }
+        fn interjections(&mut self) -> Vec<String> {
+            let n = self.asked.len();
+            let (now, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.interject).into_iter().partition(|(at, _)| *at <= n);
+            self.interject = later;
+            now.into_iter().map(|(_, m)| m).collect()
+        }
         fn settle(&mut self) {}
         fn look(&mut self) -> (Option<Frame>, u8) {
             self.looks += 1;
@@ -533,6 +551,23 @@ mod tests {
         let states: Vec<&String> = env.log.iter().filter(|(k, _)| *k == Kind::State).map(|(_, t)| t).collect();
         assert_eq!(states.len(), m.transitions.len());
         assert!(states[0].starts_with("Idle -> Observe"), "{states:?}");
+    }
+
+    #[test]
+    fn an_interjection_reaches_the_next_request_once_in_order_and_cancels_nothing() {
+        // Design P7 (1).
+        let mut env = Script::new(&[KEY_I, KEY_I, DONE]);
+        env.interject = vec![(1, "try the menu".into()), (1, "and hurry".into())];
+        let mut m = Machine::new(cfg());
+        assert_eq!(m.run(&mut env, &mut Keyboard::default()), Ok(()));
+        assert_eq!(m.state, Done, "nothing cancelled");
+        assert_eq!(m.steps, 3, "no step spent on it");
+        assert!(!env.asked[0].contains("Maddy says"), "{}", env.asked[0]);
+        let a = &env.asked[1];
+        assert_eq!(a.matches("Maddy says: try the menu").count(), 1, "{a}");
+        assert!(a.find("Maddy says: try the menu") < a.find("Maddy says: and hurry"), "in order: {a}");
+        assert_eq!(env.asked[2].matches("Maddy says: try the menu").count(), 1, "kept in the history, not delivered twice");
+        assert!(env.log.iter().any(|(k, t)| *k == Kind::Info && t == "Maddy says: try the menu"), "the panel shows it");
     }
 
     #[test]
