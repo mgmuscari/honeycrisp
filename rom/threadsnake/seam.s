@@ -209,6 +209,7 @@ ts_truth_l:
         THUNK bxv_compile, bi_compile_l
         THUNK bxv_pythia, bi_pythia_l
         THUNK bxv_py, bi_py_l
+        THUNK bxv_breakpoint, bi_breakpoint_l
 
 ; bi_table's entries for iters_fc.s's builtins (in $FC): thunks to their
 ; long entries there. Entry A16 I16; exit A16 I16; as the builtin.
@@ -272,6 +273,7 @@ ts_truth_l:
         LONG bi_compile_l, bi_compile
         LONG bi_pythia_l, bi_pythia
         LONG bi_py_l, bi_py
+        LONG bi_breakpoint_l, bi_breakpoint
         LONG bi_sorted_l, bi_sorted
         LONG bi_reversed_l, bi_reversed
         LONG bi_enumerate_l, bi_enumerate

@@ -596,7 +596,7 @@ KW_DEL     = 30
 KW_YIELD   = 31
 KW_NONLOCAL = 32
 KW_N       = 35             ; every Python keyword is reserved
-BI_N       = 51             ; builtins, named after the keywords
+BI_N       = 52             ; builtins, named after the keywords
 ; builtins that are also types (isinstance, <class '...'>)
 BI_STR     = 2
 BI_RANGE   = 7

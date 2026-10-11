@@ -137,6 +137,13 @@ sum). Seeing a function's locals waits for a later slice. Pinned by
 and three-argument forms (deprecated since 3.12) are a TypeError. Not
 pinned by the oracle.
 
+## breakpoint() pauses only for Pythia
+
+`breakpoint()` pauses only for the Pythia agent (P6), in code its EXEC
+or EVAL runs. Anywhere else it does nothing, as CPython's does with
+`PYTHONBREAKPOINT=0`; CPython's default starts pdb. Pinned by
+`breakpoint_without_pythia_does_nothing` (tests/threadsnake_pythia.rs).
+
 ## Consumers take all of a generator's items first
 
 A native routine can't run a generator's frame, so a builtin or method

@@ -803,6 +803,7 @@ bi_genpl:
         .byte 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0           ; .. type
         .byte PL_VIA                                                ; <fromkeys>
         .byte 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0                      ; .. filter
+        .byte 0                                                     ; breakpoint
         .assert * - bi_genpl = BI_N, "a builtin without its generator entry"
         .assert BI_ZIP = 18 && BI_FROMKEYS = 39, "bi_genpl's order"
 

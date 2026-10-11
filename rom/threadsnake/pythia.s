@@ -1071,12 +1071,13 @@ py_driver:
         .byte "                else:",10
         .byte "                    reply(seq, 1, '', 4)",10
         .byte "            elif k == 11:",10
+        .byte "                a = ord(p[1])",10
         .byte "                if not <py>(13):",10
         .byte "                    reply(seq, 1, '', 4)",10
-        .byte "                elif ord(p[1]):",10
+        .byte "                elif a > 1 or (a == 1) != (<py>(13)[2] == 2):",10
         .byte "                    reply(seq, 1, '', 6)",10
         .byte "                else:",10
-        .byte "                    v, d = <py>(15, 0, seq)",10
+        .byte "                    v, d = <py>(15, a, seq)",10
         .byte "                    reply(seq, 0, d, v)",10
         .byte "            else:",10
         .byte "                reply(seq, 1, '')",10

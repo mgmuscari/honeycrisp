@@ -297,6 +297,8 @@ px_pause:
         sta f:ex_cur
         sta f:ex_cur+2
         lda #1                  ; open: trigger 0 (the agent's code) + 1
+; ...and from a breakpoint() (A: its trigger + 1; CX_EXC 0: none).
+px_pause_t:
         sta f:pz_open
         jsr px_note
         jsr px_errline          ; (the error's line in cap_buf: cap_n)
@@ -324,11 +326,16 @@ px_note:
         jsr px_frame            ; p1: frame 0 (there is one: the boundary)
         jsr px_line
         jsr px_putw             ; its line
-        lda f:px_old+CX_EXC     ; the class
+        lda f:px_old+CX_EXC     ; the class (a breakpoint's: none)
         sta t0
         lda f:px_old+CX_EXC+2
         sta t0+2
-        ldy #EX_CLASS
+        bne @cls
+        jsr px_putw             ; (A = 0: two empty fields)
+        lda #0
+        jsr px_putw
+        bra @fn
+@cls:   ldy #EX_CLASS
         lda [t0],y
         sec
         sbc #C_EXC
@@ -345,7 +352,7 @@ px_note:
         and #$FFFF-TSF_CAPTURE
         sta ts_flags
         jsr px_putcap
-        lda #0                  ; frame 0's function
+@fn:        lda #0                  ; frame 0's function
         jsr px_frame
         jsr px_fname
         jsr px_putname
@@ -363,11 +370,12 @@ px_close_note:
 ; cap_buf = the line ex_cur would print uncaught (px_old's exception).
 ; Entry A16 I16; exit A16 I16. A, X, Y, p2, m0 clobbered.
 px_errline:
+        stz cap_n
         lda f:px_old+CX_EXC
         sta t0
         lda f:px_old+CX_EXC+2
         sta t0+2
-        stz cap_n
+        beq @x                  ; (a breakpoint's: none)
         lda ts_flags
         ora #TSF_CAPTURE
         sta ts_flags
@@ -375,7 +383,7 @@ px_errline:
         lda ts_flags
         and #$FFFF-TSF_CAPTURE
         sta ts_flags
-        rts
+@x:     rts
 
 ; The paused EXEC's RESULT: its seq, executed, PAUSED, and an ExecResult
 ; of the output so far (the capture), no repr, and the error's line
@@ -622,6 +630,7 @@ px_line:
         lda f:px_old+CX_EXC
         sta t0
         lda f:px_old+CX_EXC+2
+        beq @tb                 ; (a breakpoint's: no traceback)
         sta t0+2
         ldy #EX_TB
         lda [t0],y
@@ -678,6 +687,9 @@ py_pause:
         jmp py_none
 @open:  lda f:gc_tmpn
         pha
+        stz cap_n               ; (a breakpoint's: '', '')
+        lda f:px_old+CX_EXC+2
+        beq @none
         lda f:px_old+CX_EXC     ; the class's name
         sta t0
         lda f:px_old+CX_EXC+2
@@ -706,7 +718,12 @@ py_pause:
         sta ts_flags
         jsl ts_str_cap_l
         jsr px_hold_r0
-        lda #4
+        bra @tup
+@none:  jsl ts_str_cap_l        ; (cap_n 0: '')
+        jsr px_hold_r0
+        jsl ts_str_cap_l
+        jsr px_hold_r0
+@tup:        lda #4
         jsl tp_new_l
         jsr px_put2             ; (class, message: the two holds)
         lda f:pz_open
@@ -1017,6 +1034,11 @@ px_tint:
 ; P6c). Returns (value, ExecResult) when the run is over (see above); the
 ; driver answers the STEER with them.
 py_steer:
+        lda #1                  ; the act: 1 continue (the driver offers it
+        jsr fc_arg              ; only at a breakpoint), else unwind
+        lda t0
+        lsr a
+        pha
         lda #2                  ; the STEER's seq: the run's results' too
         jsr fc_arg
         lda t0+2
@@ -1037,10 +1059,23 @@ py_steer:
         sta f:pz_mode
         pla
         sta f:px_old+CX_SEQ
+        pla
+        cmp #1
+        bne px_unwind
+; continue: the paused chain restored, None breakpoint()'s result.
+        jsr px_resume
+        lda #C_NONE
+        sta r0
+        lda #$0000
+        sta r0+2
+        jsl vm_push_r0_l
+        jml vm_next_l
 ; Restore the paused chain and carry its raise on, never to pause again
 ; (pz_mode says how the run ends). The capture starts empty, with 30 s.
 ; Entry A16 I16. Never returns.
 px_unwind:
+        lda f:px_old+CX_EXC+2
+        beq @bp
         lda f:px_old+CX_EXC
         sta f:ex_cur
         sta t0
@@ -1051,6 +1086,18 @@ px_unwind:
         lda [t0],y
         ora #EXF_NOPAUSE
         sta [t0],y
+        jsr px_resume
+        jml ex_unwind           ; (unwind.s: from the top frame's IP)
+@bp:    jsr px_resume           ; a breakpoint's: KeyboardInterrupt from
+        lda #EXF_NOPAUSE        ; its call, never to pause (#16)
+        sta f:ex_mkf
+        ldx #e_interrupt & $FFFF
+        jml ts_raise_l
+
+; The paused chain back as the VM's (px_old), on the VM's native stack,
+; with an empty capture and 30 s.
+; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
+px_resume:
         ldx #$0000
         jsr cx_restore
         jsr pc_ptr
@@ -1061,7 +1108,78 @@ px_unwind:
         sta [p2],y
 @nc:    lda #$0000
         sta f:py_ticks
-        jml ex_unwind           ; (unwind.s: from the top frame's IP)
+        pla                     ; (the return address, over the new S)
+        tax
+        lda vm_s0
+        tcs
+        phx
+        rts
+
+; breakpoint(): in code an agent's EXEC or EVAL runs (not the prelude's,
+; not while paused or at a session's end), a pause (trigger 2) at the
+; call: the chain parked with the call's slot its stack top, so
+; continue's None is the call's result. Else None.
+bi_breakpoint:
+        lda f:py_inexec
+        beq @none
+        lda f:pz_open
+        bne @none
+        lda f:pz_mode
+        cmp #PZM_QUIET
+        beq @none
+        lda vm_fp
+        sta p1
+        lda vm_fp+2
+        sta p1+2
+        jsr px_hidden
+        bcs @none
+        jsr px_bound
+        bcc @none
+        lda f:bi_base           ; (the call's slot: its result's place)
+        sta vm_sp
+        lda vm_s0
+        tcs
+        ldx #$0000
+        jsr cx_park
+        lda #$0000
+        sta f:px_old+CX_EXC
+        sta f:px_old+CX_EXC+2
+        lda #3                  ; trigger 2 + 1
+        jmp px_pause_t
+@none:  jsl ret_none_l
+        rts
+
+; Carry set and pz_bnd = the running chain's EXEC code frame (the one
+; whose caller called <py>(EXEC): py_drv); carry clear when none is.
+; Entry A16 I16; exit A16 I16. A, X, Y, p0 clobbered.
+px_bound:
+        lda vm_fp
+        sta p0
+        lda vm_fp+2
+        sta p0+2
+@l:     ldy #FR_PREV
+        lda [p0],y
+        tax
+        ldy #FR_PREV+2
+        lda [p0],y
+        beq @no
+        cmp f:py_drv+2
+        bne @up
+        txa
+        cmp f:py_drv
+        beq @bnd
+        lda [p0],y
+@up:    sta p0+2
+        stx p0
+        bra @l
+@bnd:   lda p0
+        sta f:pz_bnd
+        lda p0+2
+        sta f:pz_bnd+2
+        sec
+        rts
+@no:    clc
+        rts
 
 ; A session ended with a pause open (py_atprompt, at >>>): it unwinds
 ; quietly, then >>> (the host was told it closed). The VM runs on the
@@ -1076,7 +1194,7 @@ px_endunwind:
         sta f:pz_mode
         tsc
         sta vm_s0
-        bra px_unwind
+        brl px_unwind
 
 ; ---- the run's end ------------------------------------------------------------------
 

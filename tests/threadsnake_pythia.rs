@@ -909,3 +909,66 @@ fn an_agents_finally_cant_run_the_program_after_ctrl_c() {
     r.frames(30);
     assert!(!screen(&r.m).iter().any(|l| l.contains("PROGRAM RAN")), "{}", screen(&r.m).join("\n"));
 }
+
+fn cont() -> Action {
+    Action::Steer { act: SteerAct::Continue, frame: 0, source: vec![] }
+}
+
+/// P6b (c): breakpoint() in code an EXEC calls pauses there (trigger 2,
+/// no exception): PAUSED, then the EXEC's RESULT says PAUSED; FRAMES
+/// shows the caller's locals; unwind isn't offered, continue is:
+/// breakpoint() returns None and the EXEC runs to its end, which is the
+/// STEER's result; serve() carries on. While paused, breakpoint() does
+/// nothing; continue at an error's pause isn't offered.
+#[test]
+fn a_breakpoint_in_an_exec_pauses_and_continue_resumes_it() {
+    let ev = [exec("def g():\n    x = 41\n    breakpoint()\n    return x + 1\n"), exec("print('before')\nprint(g())"),
+        Action::Frames, unwind(), eval_at(0, "breakpoint() or x"), exec_at(0, "x = 99"), cont(), eval("6 * 7"),
+        exec("def h(y):\n    return 1 // y\n"), exec("h(0)"), cont(), unwind()];
+    let (mut r, seen, pauses) = pausing(ev.into_iter().map(Event::Propose).collect(), "pythia().serve()");
+    run_until(&mut r, 9000, |_| results(&seen).len() >= 12);
+    let res: Vec<(u16, u8, u8, Vec<u8>)> = seen.lock().unwrap().iter().filter_map(|q| match q {
+        Request::Result { seq, verdict, value, data } => Some((*seq, *verdict, *value, data.clone())),
+        _ => None,
+    }).collect();
+    let get = |seq: u16| res.iter().find(|r| r.0 == seq).unwrap_or_else(|| panic!("no result for {seq}: {res:?}")).clone();
+    let er = |seq: u16| ExecResult::decode(&get(seq).3).unwrap_or_else(|| panic!("{seq}: {:?}", get(seq)));
+    assert_eq!((get(2).1, get(2).2), (0, honeycrisp::slot::pythia::PAUSED));
+    assert_eq!((er(2).output.as_slice(), er(2).error.as_slice()), (&b"before\n"[..], &b""[..]));
+    let p = pauses.lock().unwrap().clone();
+    assert_eq!(p[0], Some(Pause { trigger: 2, frames: 2, line: 3, class: vec![], message: vec![], function: b"g".to_vec() }));
+    let fr = FramesResult::decode(&get(3).3).unwrap_or_else(|| panic!("FRAMES: {:?}", get(3)));
+    assert_eq!((fr.trigger, fr.total, fr.class.as_slice()), (2, 2, &b""[..]));
+    assert_eq!(fr.frames[0].locals, vec![(b"x".to_vec(), b"int".to_vec(), b"41".to_vec())]);
+    assert_eq!((get(4).1, get(4).2), (1, 6), "unwind: NOT_OFFERED at a breakpoint");
+    assert_eq!(er(5).repr, b"41", "breakpoint() while paused: nothing");
+    assert_eq!((get(7).1, get(7).2), (0, 0), "continue: the EXEC's end");
+    assert_eq!(er(7).output, b"100\n", "x changed in frame 0, then g returned");
+    assert_eq!(er(8).repr, b"42", "serve() carried on");
+    assert_eq!((get(10).1, get(10).2), (0, honeycrisp::slot::pythia::PAUSED), "h(0) pauses");
+    assert_eq!((get(11).1, get(11).2), (1, 6), "continue: NOT_OFFERED at an error");
+    assert_eq!(er(12).error, ZDIV);
+}
+
+/// P6b (c), #16: Ctrl-C at a breakpoint() pause raises KeyboardInterrupt
+/// from the call: the frame's finally runs, then >>>.
+#[test]
+fn ctrl_c_at_a_breakpoint_raises_keyboardinterrupt_from_it() {
+    let ev = [exec("def g():\n    try:\n        breakpoint()\n        print('went on')\n    finally:\n        print('finally ran')\n"), exec("g()")];
+    let (mut r, seen, pauses) = pausing(ev.into_iter().map(Event::Propose).collect(), "pythia().serve()");
+    run_until(&mut r, 4000, |_| results(&seen).len() >= 2);
+    r.frames(30);
+    r.press(3);
+    run_until(&mut r, 400, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
+    let s = screen(&r.m).join("\n");
+    assert!(s.contains("finally ran") && s.contains("KeyboardInterrupt") && !s.contains("went on"), "{s}");
+    assert_eq!(pauses.lock().unwrap().last(), Some(&None), "closed");
+}
+
+/// P6b (c): without Pythia attached, breakpoint() does nothing (a pinned
+/// deviation: CPython's starts pdb).
+#[test]
+fn breakpoint_without_pythia_does_nothing() {
+    let mut r = Repl::boot().unwrap();
+    assert_eq!(r.exec("breakpoint(); print(1)", 200).unwrap().text, "1\n");
+}
