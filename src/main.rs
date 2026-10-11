@@ -285,6 +285,13 @@ fn keypad_char(key: Key) -> Option<u8> {
     })
 }
 
+/// Whether the window has focus, from minifb's `is_active()`. On macOS,
+/// minifb 0.29 inverts it (`mfb_is_active(..) == 0`), so a focused window
+/// reads as inactive and every modifier was dropped.
+fn focused_from(is_active: bool) -> bool {
+    if cfg!(target_os = "macos") { !is_active } else { is_active }
+}
+
 fn ascii_for(key: Key, shift: bool, ctrl: bool) -> Option<u8> {
     let letter = |c: u8| Some(if ctrl { c & 0x1F } else if shift { c } else { c.to_ascii_lowercase() });
     Some(match key {
@@ -580,7 +587,7 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
     while window.is_open() {
         // An unfocused window gets no key-up events (Cmd-Tab away leaves
         // Command "held"), so it passes no modifiers to the guest.
-        let focused = window.is_active();
+        let focused = focused_from(window.is_active());
         let shift = focused && (window.is_key_down(Key::LeftShift) || window.is_key_down(Key::RightShift));
         let ctrl = focused && (window.is_key_down(Key::LeftCtrl) || window.is_key_down(Key::RightCtrl));
         let cmd = focused && (window.is_key_down(Key::LeftSuper) || window.is_key_down(Key::RightSuper));
@@ -1015,6 +1022,24 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_focused_window_passes_its_modifiers_on_macos() {
+        // minifb 0.29's macOS is_active() is inverted (mfb_is_active(..) == 0
+        // while OSXWindow sets is_active = true on becoming key), so a focused
+        // window read as unfocused and Shift, Control, Command and Option
+        // never reached the guest.
+        if cfg!(target_os = "macos") {
+            assert!(focused_from(false), "minifb says not active: the window is focused");
+            assert!(!focused_from(true));
+        } else {
+            assert!(focused_from(true));
+        }
+        // The workaround is tied to that version: recheck it on any upgrade.
+        let lock = include_str!("../Cargo.lock");
+        assert!(lock.contains("name = \"minifb\"\nversion = \"0.29.0\""),
+            "minifb changed: check whether macOS is_active() is still inverted, then update focused_from");
+    }
 
     #[test]
     fn serial_output_reaches_the_terminal_with_no_raw_control_bytes() {
