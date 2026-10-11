@@ -2756,15 +2756,7 @@ s_atmost: .byte "at most ",0
 s_argument: .byte " argument",0
 s_got:  .byte ", got ",0
 e_noattr: .byte "AttributeError: '",2,"' object has no attribute '",1,"'",0
-; classes.s's (it runs in $FC; ts_raise reads $FE)
-e_clsattr: .byte "AttributeError: type object ",7," has no attribute '",1,"'",0
-e_clsro: .byte "AttributeError: readonly attribute",0
-e_clsbase: .byte "TypeError: bases must be classes",0
-e_clsmulti: .byte "TypeError: more than one base comes with T4 U4",0
 e_objnew: .byte "TypeError: object() comes with T4 U3",0
-s_cnas0: .byte "TypeError: can only assign string to ",0
-s_cnas1: .byte ".__name__, not '",0
-s_cnas2: .byte ".__qualname__, not '",0
 e_notw: .byte "AttributeError: attribute '",1,"' of 'int' objects is not writable",0
 e_namestr: .byte "TypeError: __name__ must be set to a string object",0
 e_roattr: .byte "AttributeError: readonly attribute",0

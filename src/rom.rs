@@ -225,6 +225,10 @@ mod tests {
         let mut bad = Vec::new();
         for (name, text) in FILES.iter().filter(|(n, _)| n.starts_with("threadsnake/")) {
             let mut bank = None;
+            // (#13) the last immediate X got: an ec_* message is $FC's, read
+            // only by ts_raise_fc_l and ts_puts_fc; an e_* (or s_*) is
+            // $FE's, read by the rest
+            let mut last_x = String::new();
             for (n, raw) in text.lines().enumerate() {
                 let code = raw.split(';').next().unwrap().trim();
                 if let Some(org) = code.strip_prefix(".org") {
@@ -243,6 +247,24 @@ mod tests {
                 // THUNK thunk, entry (defs.s): the thunk is this bank's, the
                 // entry another's, called long.
                 let operand = if mn == "thunk" { operand.split(',').next().unwrap() } else { operand };
+                if mn == "ldx" {
+                    last_x = operand.trim_start_matches('#').to_string();
+                }
+                if ["jml", "jsl", "jmp", "jsr"].contains(&mn.as_str()) {
+                    let fc_reader = ["ts_raise_fc_l", "ts_puts_fc"].contains(&operand);
+                    let fe_reader = ["ts_raise_l", "ts_raise", "ts_puts_l", "ts_puts"].contains(&operand);
+                    let ec = last_x.starts_with("ec_");
+                    if (fc_reader && !ec) || (fe_reader && ec) {
+                        bad.push(format!("{name}:{}: {}  (the message {last_x} read from the wrong bank)", n + 1, raw.trim()));
+                    }
+                    last_x.clear();
+                }
+                if let Some(msg) = operand.strip_prefix('#').filter(|o| o.starts_with("ec_")) {
+                    let id: String = msg.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                    if label_bank(&id) != Some(0xFC) || bank != Some(0xFC) {
+                        bad.push(format!("{name}:{}: {}  (an ec_ message is $FC's, used in $FC)", n + 1, raw.trim()));
+                    }
+                }
                 // ts_raise reads its message from $FE, whoever raises.
                 if let Some(msg) = operand.strip_prefix('#').filter(|o| o.starts_with("e_")) {
                     let id: String = msg.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
@@ -256,7 +278,7 @@ mod tests {
                 // long, are fine.)
                 if let (Some(imm), true) = (operand.strip_prefix('#'), ["ldx", "ldy"].contains(&mn.as_str())) {
                     for ident in imm.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|s| !s.is_empty()) {
-                        if label_bank(ident) == Some(0xFC) {
+                        if label_bank(ident) == Some(0xFC) && !ident.starts_with("ec_") {
                             bad.push(format!("{name}:{}: {}  (a $FC address in X or Y)", n + 1, raw.trim()));
                         }
                     }

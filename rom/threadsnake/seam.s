@@ -59,6 +59,30 @@ fold_ops: .word int_add & $FFFF, int_sub & $FFFF, int_mul & $FFFF
 ; and ts_repl set DBR themselves).
 ts_raise_l:
         jmp ts_raise
+; ts_raise for a message in $FC (#13: $FC's messages live there; their
+; labels are ec_*, and the lint checks each is raised this way). Never
+; returns.
+ts_raise_fc_l:
+        MX16
+        lda #$00FC
+        sta f:ts_mbank
+        jmp ts_raise_m
+; ts_puts for a string in $FC (X), as ts_puts_fd for $FD's.
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+ts_puts_fc:
+        phb
+        phk
+        plb
+@l:     lda $FC0000,x           ; (long, X: $FC's)
+        and #$00FF
+        beq @x
+        phx
+        jsr ts_putc
+        plx
+        inx
+        bra @l
+@x:     plb
+        rtl
 ts_err_end_l:
         phk
         plb

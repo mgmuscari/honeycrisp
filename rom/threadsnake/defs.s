@@ -301,7 +301,9 @@ st_cncl    = st_flags + 2           ; finally swallowed it (RESULT b1);
 st_arm     = st_cncl + 2            ; and whether it's armed (it flies)
 cn_first   = st_arm + 2             ; objects.s: the name index of the first
                                     ; of the names classes use (CN_*)
-TS_STATE_END = cn_first + 2
+ts_mbank   = cn_first + 2           ; repl.s ts_raise: the bank its message
+                                    ; is in ($FE; $FC through ts_raise_fc_l)
+TS_STATE_END = ts_mbank + 2
         .assert mt_grid + MR_ROWS*MT_NAMES <= cp_kwtop, "the method grid runs into cp_kwn"
         .assert TS_STATE_END <= nm_text, "Tier 1's state runs into the name text"
         .assert nm_next + NM_MAX*2 <= lx_tok0, "the name chains run into Tier 1's state"

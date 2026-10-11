@@ -469,14 +469,31 @@ s_more: .byte "... ",0
 
 ; ---- errors --------------------------------------------------------------
 
+; A = the message's character at X, read from its bank (ts_mbank).
+; Entry A16 I16, DBR = $FE; exit A16 I16, DBR = $FE, flags not set.
+ts_mchar:
+        phb
+        M8
+        lda f:ts_mbank
+        pha
+        plb
+        M16
+        lda a:0,x
+        plb
+        rts
+
 ; Print an exception line and go back to the prompt. X = the message
 ; (bank $FE): text with \1 = the name err_name, \2 / \3 = the types of
 ; err_a / err_b, \4 = the operator err_op, \5 = the number err_n, \6 =
 ; the number in err_b (a message with \6 has no \3), \7 = repr(err_b),
-; \8 = the name with index err_n.
+; \8 = the name with index err_n. (A message in $FC, #13: through
+; ts_raise_fc_l, seam.s, which says so in ts_mbank.)
 ; Entry A16 I16 (I16 needed: X is the message). Never returns.
 ts_raise:
         MX16
+        lda #$00FE
+        sta f:ts_mbank
+ts_raise_m:
         lda f:fo_s              ; folding a constant: not an error yet, but
         beq @raise              ; run time's (seam.s ts_fold_l)
         tcs
@@ -495,13 +512,16 @@ ts_raise:
         jsr ts_abandon
         tyx
         jsr ts_err_begin
+        lda f:ts_mbank          ; (only $FE's: a $FC message may share
+        cmp #$00FE              ; its address)
+        bne @l
         cpx #e_keyerror & $FFFF ; (a KeyError's args[0] is its key, not the
         bne @l                  ; text: exc.s)
         lda err_b
         sta f:ex_arg
         lda err_b+2
         sta f:ex_arg+2
-@l:     lda a:0,x
+@l:     jsr ts_mchar
         and #$00FF
         beq @end
         cmp #9

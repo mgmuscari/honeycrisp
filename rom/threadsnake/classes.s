@@ -223,8 +223,8 @@ bi_mkclass:
         lda p2
         cmp #C_BUILTIN+4*BI_OBJECT
         beq @b
-@bad:   ldx #e_clsbase & $FFFF
-        jml ts_raise_l
+@bad:   ldx #ec_clsbase & $FFFF
+        jml ts_raise_fc_l
 @heap:  sta p2+2
         lda p2
         and #$0003
@@ -237,8 +237,8 @@ bi_mkclass:
 @bok:   lda m1
         cmp #2
         bcc @one
-        ldx #e_clsmulti & $FFFF
-        jml ts_raise_l
+        ldx #ec_clsmulti & $FFFF
+        jml ts_raise_fc_l
 @one:   lda #CL_SIZE            ; the class
         ldx #TY_CLASS
         jsl ts_alloc_l
@@ -538,8 +538,8 @@ cl_noattr:
         ldy #CL_NAME+2
         lda [t0],y
         sta err_b+2
-        ldx #e_clsattr & $FFFF
-        jml ts_raise_l
+        ldx #ec_clsattr & $FFFF
+        jml ts_raise_fc_l
 
 ; Carry set and Y = the field when err_name names one of a class's own
 ; (__name__, __qualname__, __bases__, __mro__); A = which (0-3).
@@ -591,8 +591,8 @@ cl_setattr:
         sta [t0],y
         rts
 @nstr:  jmp cl_namestr
-@ro:    ldx #e_clsro & $FFFF
-        jml ts_raise_l
+@ro:    ldx #ec_clsro & $FFFF
+        jml ts_raise_fc_l
 @ns:    lda t1                  ; t2 = the value, t1 = the key, t0 = its
         sta t2                  ; namespace
         lda t1+2
@@ -626,8 +626,8 @@ cl_setattr:
 cl_namestr:
         phy
         jsl ts_err_begin_l
-        ldx #s_cnas0 & $FFFF
-        jsl ts_puts_l
+        ldx #ec_cnas0 & $FFFF
+        jsl ts_puts_fc
         ldy #CL_NAME
         lda [t0],y
         tax
@@ -636,12 +636,12 @@ cl_namestr:
         sta t0+2
         stx t0
         jsl ts_print_value_l
-        ldx #s_cnas1 & $FFFF    ; .__name__ / .__qualname__
+        ldx #ec_cnas1 & $FFFF    ; .__name__ / .__qualname__
         pla
         cmp #CL_NAME
         beq @n
-        ldx #s_cnas2 & $FFFF
-@n:     jsl ts_puts_l
+        ldx #ec_cnas2 & $FFFF
+@n:     jsl ts_puts_fc
         lda t1
         sta t0
         lda t1+2
@@ -657,8 +657,8 @@ cl_namestr:
 cl_delattr:
         jsr cl_field
         bcc @ns
-        ldx #e_clsro & $FFFF
-        jml ts_raise_l
+        ldx #ec_clsro & $FFFF
+        jml ts_raise_fc_l
 @ns:    lda t0+2
         pha
         lda t0
@@ -691,3 +691,13 @@ cl_delattr:
         bcs @x
         jmp cl_noattr
 @x:     rts
+
+; ---- its messages (#13: in $FC, raised through ts_raise_fc_l, printed
+; through ts_puts_fc) -------------------------------------------------------
+ec_clsattr: .byte "AttributeError: type object ",7," has no attribute '",1,"'",0
+ec_clsro: .byte "AttributeError: readonly attribute",0
+ec_clsbase: .byte "TypeError: bases must be classes",0
+ec_clsmulti: .byte "TypeError: more than one base comes with T4 U4",0
+ec_cnas0: .byte "TypeError: can only assign string to ",0
+ec_cnas1: .byte ".__name__, not '",0
+ec_cnas2: .byte ".__qualname__, not '",0
