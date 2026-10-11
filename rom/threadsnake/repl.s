@@ -58,6 +58,7 @@ ts_init:
         lda #$0000
         sta f:rh_head           ; (and rh_count)
         lda #$0000              ; (no Pythia session)
+        sta f:nm_cache+2        ; (no names' strs yet: a new heap)
         sta f:py_live
         sta f:py_inexec
         sta f:py_attreq

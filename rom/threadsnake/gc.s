@@ -317,6 +317,11 @@ gc_roots:
         lda f:vm_gens+2
         sta t0+2
         jsr gc_mark
+        lda f:nm_cache          ; the names' strs (dicts.s nm_str)
+        sta t0
+        lda f:nm_cache+2
+        sta t0+2
+        jsr gc_mark
         ldx #EXR_N*4            ; exc.s's (defs.s ex_roots)
 @exr:   dex
         dex

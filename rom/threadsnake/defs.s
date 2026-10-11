@@ -326,7 +326,10 @@ cl_epoch   = cp_docix + LN_UNITS*2  ; classes.s: bumped by every write to a
                                     ; class's namespace (#15.2; never 0)
 dn_skip    = cl_epoch + 2           ; dunders.s: BINARY runs natively once
                                     ; (its dunders declined: T4 U7)
-TS_STATE_END = dn_skip + 2
+nm_cache   = dn_skip + 2            ; dicts.s nm_str: a tuple of NM_CLINES
+                                    ; lines [a name's str, 2n + 1] (a root;
+NM_CLINES  = 64                     ; 0: none yet)
+TS_STATE_END = nm_cache + 4
         .assert mt_grid + MR_ROWS*MT_NAMES <= cp_kwtop, "the method grid runs into cp_kwn"
         .assert TS_STATE_END <= nm_text, "Tier 1's state runs into the name text"
         .assert nm_next + NM_MAX*2 <= lx_tok0, "the name chains run into Tier 1's state"

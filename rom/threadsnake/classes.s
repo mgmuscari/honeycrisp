@@ -3833,8 +3833,17 @@ bi_getattr:
         cmp #3
         bne @two
         lda #1                  ; with a default: AttributeError caught, in
-        jsr ga_strarg           ; bytecode (prelude.s)
-        lda #PL_GETATTR3
+        jsr ga_strarg           ; bytecode (prelude.s), but a plain miss
+        jsr ga_miss             ; is the default at once (#38.2, #39)
+        bcc @pl
+        lda #2
+        jsr fc_arg
+        lda t0
+        sta r0
+        lda t0+2
+        sta r0+2
+        rts
+@pl:    lda #PL_GETATTR3
         jmp ga_tail
 @two:   lda #1
         jsr ga_find
@@ -3852,8 +3861,89 @@ bi_hasattr:
         jsl bi_nargs_l
         lda #1
         jsr ga_strarg
-        lda #PL_HASATTR
+        jsr ga_miss             ; (a plain miss: False at once, #38.2)
+        bcc @pl
+        lda #C_FALSE
+        sta r0
+        stz r0+2
+        rts
+@pl:    lda #PL_HASATTR
         jmp ga_tail
+
+; Carry set when argument 0 is an instance plainly without the attribute
+; named by argument 1 (a str): its own dict and its class's MRO hold no
+; such key, and the name isn't __x__-like (its class's specials, object's
+; own). Nothing can run Python then, so hasattr and getattr's default
+; answer without raising inside; any other case goes the prelude's way.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+ga_miss:
+        lda #1
+        jsr fc_arg
+        ldy #6                  ; __...: not plain
+        lda [t0],y
+        cmp #$5F5F
+        beq @no
+        lda t0
+        sta t1
+        lda t0+2
+        sta t1+2
+        lda #0
+        jsr fc_arg
+        lda t0+2
+        beq @no
+        lda t0
+        and #$0003
+        bne @no
+        lda [t0]
+        and #$00FF
+        cmp #TY_INST
+        bne @no
+        ldy #IN_DICT+2          ; its own dict
+        lda [t0],y
+        beq @cls
+        lda t0+2
+        pha
+        lda t0
+        pha
+        ldy #IN_DICT
+        lda [t0],y
+        tax
+        ldy #IN_DICT+2
+        lda [t0],y
+        pha
+        phx
+        lda t1                  ; (cl_dget: t0 the key, t1 the dict; the
+        sta t0                  ; key kept)
+        lda t1+2
+        sta t0+2
+        pla
+        sta t1
+        pla
+        sta t1+2
+        jsr cl_dget
+        lda t0
+        sta t1
+        lda t0+2
+        sta t1+2
+        pla
+        sta t0
+        pla
+        sta t0+2
+        bcs @no
+@cls:   ldy #IN_CLASS+2         ; its class's MRO
+        lda [t0],y
+        beq @yes
+        tax
+        ldy #IN_CLASS
+        lda [t0],y
+        sta t0
+        stx t0+2
+        jsr ga_mro
+        bcs @no
+@yes:   sec
+        rts
+@no:    clc
+        rts
 
 ; TypeError: attribute name must be string, not 'int', unless argument A
 ; is a str.

@@ -44,3 +44,25 @@ class P:
         raise AttributeError('inside')
 p = P()
 print(getattr(p, 'missing', 'd'), hasattr(p, 'missing'))
+# hasattr / getattr with a default answer a plain miss without raising
+# inside (#38.2, #39); everything else is as before: a property's own
+# AttributeError still means False / the default, another error still
+# propagates, and a miss without a default still raises.
+class HM:
+    k = 1
+    @property
+    def bad(self):
+        raise AttributeError('inner')
+    @property
+    def worse(self):
+        raise ValueError('boom')
+hm = HM()
+hm.own = 2
+print(hasattr(hm, 'nope'), hasattr(hm, 'k'), hasattr(hm, 'own'), hasattr(hm, 'bad'), hasattr(hm, '__class__'))
+print(getattr(hm, 'nope', 'd'), getattr(hm, 'k', 'd'), getattr(hm, 'own', 'd'), getattr(hm, 'bad', 'd'))
+for f in [lambda: hasattr(hm, 'worse'), lambda: getattr(hm, 'worse', 0), lambda: getattr(hm, 'nope')]:
+    try:
+        print(f())
+    except (ValueError, AttributeError) as e:
+        print(type(e).__name__, e)
+print([hasattr(hm, 'x' + str(i)) for i in range(3)], hasattr(HM, 'nope'), getattr(HM, 'nope', 'cd'))

@@ -658,9 +658,63 @@ hd_kwargs:
 @x:     pla
         rts
 
-; r0 = a new str of the name with index A.
+; r0 = p0 = the str of the name with index A. One str per name, kept in
+; a small cache (nm_cache: NM_CLINES lines of [str, 2n + 1], a root of
+; the collector), so a lookup by name allocates nothing once its str is
+; made (#38.3): an attribute's, a dunder's. A str never changes once
+; made, so sharing it is safe (CPython interns names too).
 ; Entry A16 I16; exit A16 I16. A, X, Y, p0, p1, p2 clobbered.
-nm_str: asl a
+nm_str: pha                     ; 3,s: the name
+        and #NM_CLINES-1
+        asl a
+        asl a
+        asl a
+        adc #8
+        pha                     ; 1,s: its line's offset in the tuple
+        lda f:nm_cache+2
+        beq @make
+        sta p2+2
+        lda f:nm_cache
+        sta p2
+        lda 1,s
+        tay
+        iny
+        iny
+        iny
+        iny
+        lda 3,s                 ; the line's name: this one?
+        asl a
+        ora #$0001
+        cmp [p2],y
+        bne @new
+        dey
+        dey
+        dey
+        dey
+        lda [p2],y
+        sta p0
+        iny
+        iny
+        lda [p2],y
+        sta p0+2
+        pla
+        pla
+        jmp p0_r0
+@make:  lda #NM_CLINES*2        ; the cache, its lines empty (0)
+        jsr tp_new
+        ldy #8
+        lda #$0000
+@z:     sta [p0],y
+        iny
+        iny
+        cpy #NM_CLINES*8+8
+        bcc @z
+        lda p0
+        sta f:nm_cache
+        lda p0+2
+        sta f:nm_cache+2
+@new:   lda 3,s                 ; a new str
+        asl a
         asl a
         tax
         lda f:nm_entries,x
@@ -675,7 +729,7 @@ nm_str: asl a
         ldy #$0000
         M8
 @c:     cpy p2
-        beq @x
+        beq @in
         lda [p1],y
         phy
         iny
@@ -688,7 +742,31 @@ nm_str: asl a
         ply
         iny
         bra @c
-@x:     M16
+@in:    M16
+        lda f:nm_cache          ; into its line
+        sta p2
+        lda f:nm_cache+2
+        sta p2+2
+        lda 1,s
+        tay
+        lda p0
+        sta [p2],y
+        iny
+        iny
+        lda p0+2
+        sta [p2],y
+        iny
+        iny
+        lda 3,s
+        asl a
+        ora #$0001
+        sta [p2],y
+        iny
+        iny
+        lda #$0000
+        sta [p2],y
+        pla
+        pla
         jmp p0_r0
 
 ; dict.copy(): a new dict with the same items, sized as dict_merge.

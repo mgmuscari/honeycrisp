@@ -1073,6 +1073,24 @@ the lead.
     and left out.
   - raise_hasattr's remaining +6 over U6 is U6e's lookup of a name never
     interned (#35), which CPython makes too.
+- **U8c. #38, #39, as built:**
+  - `nm_str` keeps one str per name in a small cache (`nm_cache`: 64
+    lines of [str, 2n + 1], a heap tuple and a root). A lookup by name
+    (an instance attribute, a dunder) allocates nothing once its str is
+    made; strs never change, so sharing one is safe.
+    - A dunder push now allocates only its frame: one 500-deep sum costs
+      500 collections under torture, as plain recursion does.
+    - deep500: 361 → 288 frames normally, 85,727 → 43,052 under torture.
+    - What torture still costs there is the collector marking the
+      program's own 500-instance chain.
+  - `hasattr(o, n)` and `getattr(o, n, d)` answer a plain miss natively
+    (`ga_miss`): an instance whose own dict and class MRO hold no key `n`,
+    with `n` not `__x__`-like. Nothing can run Python then, so nothing is
+    raised inside. Every other case takes the prelude's way: a property
+    still runs, and its AttributeError still means False or the default
+    (#39). Every other AttributeError is raised as before.
+  - A lazily built AttributeError message (#39's third point) isn't
+    done; no remaining bench needs it.
 - **U9. `__str__` and `__repr__`.**
   - `str(x)`, `repr(x)` and the REPL's echo run them with kind STR (a
     non-str result is a TypeError). Defaults: `__str__` is `__repr__`.
