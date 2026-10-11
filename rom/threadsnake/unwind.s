@@ -47,12 +47,12 @@ ex_raise:
         lda f:ex_cur+2
         sta r0+2
         lda f:vm_exc+2          ; one is being handled (an object: not
-        beq ex_unwind           ; None)
+        beq @go           ; None)
         cmp r0+2
         bne @ctx
         lda f:vm_exc
         cmp r0
-        beq ex_unwind           ; (itself)
+        beq @go           ; (itself)
 @ctx:   lda r0
         sta p2
         lda r0+2
@@ -64,7 +64,9 @@ ex_raise:
         iny
         lda f:vm_exc+2
         sta [p2],y
-        bra ex_unwind
+        bra @go
+@go:    jsl px_filter_l         ; (pause.s: a CATCH filter's pause)
+        jmp ex_unwind
 ; Raise the exception r0 again, as it is (RERAISE, a bare raise, a
 ; finally's end): no new context. The one place a re-raise starts.
 ; Entry A16 I16. Never returns.

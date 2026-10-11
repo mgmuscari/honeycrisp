@@ -283,7 +283,8 @@ PY_REPR    = 12             ; (value) its repr, cut at 60 characters (STATE's)
 PY_PAUSE   = 13             ; () None, or the open pause (pause.s)
 PY_FRAME   = 14             ; (i) its frame i
 PY_STEER   = 15             ; (act, seq) steer it: (value, ExecResult)
-PY_OPS     = 16
+PY_CATCH   = 16             ; (names) the CATCH filter: True, or None
+PY_OPS     = 17
 
 bi_py:  lda bi_argc
         beq @bad
@@ -306,7 +307,7 @@ py_ops: .word py_ns & $FFFF, py_load & $FFFF, py_set & $FFFF
         .word py_ev & $FFFF, py_result & $FFFF, py_wait & $FFFF
         .word py_send & $FFFF, py_globals & $FFFF, py_lastout & $FFFF
         .word py_repr & $FFFF, py_pause & $FFFF, py_frame & $FFFF
-        .word py_steer & $FFFF
+        .word py_steer & $FFFF, py_catch & $FFFF
         .assert * - py_ops = PY_OPS * 2, "a <py> op without its routine"
 
 py_ns:  lda f:pl_tab+PL_PYNS*4+2
@@ -1079,6 +1080,11 @@ py_driver:
         .byte "                else:",10
         .byte "                    v, d = <py>(15, a, seq)",10
         .byte "                    reply(seq, 0, d, v)",10
+        .byte "            elif k == 12:",10
+        .byte "                if <py>(16, p[3:]):",10
+        .byte "                    reply(seq, 0, '')",10
+        .byte "                else:",10
+        .byte "                    reply(seq, 1, '', 7)",10
         .byte "            else:",10
         .byte "                reply(seq, 1, '')",10
         .byte "        elif op == 129:",10

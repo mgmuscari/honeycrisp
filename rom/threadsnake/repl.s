@@ -50,6 +50,8 @@ ts_init:
         sta f:py_inexec  ; T3-HOOK
         sta f:py_attreq
         sta f:ts_inmon
+        sta f:py_cmask          ; (no CATCH filter)
+        sta f:py_cmask+2
         sta f:vm_gens           ; (no generator runs)
         sta f:vm_gens+2
         sta f:ex_making         ; (no exception being made)

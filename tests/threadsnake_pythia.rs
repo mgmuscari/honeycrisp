@@ -972,3 +972,42 @@ fn breakpoint_without_pythia_does_nothing() {
     let mut r = Repl::boot().unwrap();
     assert_eq!(r.exec("breakpoint(); print(1)", 200).unwrap().text, "1\n");
 }
+
+fn catch(names: &str) -> Action {
+    Action::Catch { names: names.as_bytes().to_vec() }
+}
+
+/// P6b (c): a CATCH filter pauses at the raise of a matching class (or a
+/// subclass) even when a handler would catch it (trigger 3); unwind hands
+/// it to that handler. Once per exception object (a re-raise of it
+/// doesn't fire); an empty filter clears it; an unknown name is refused.
+#[test]
+fn a_catch_filter_pauses_at_the_raise_and_unwind_hands_it_on() {
+    let f = exec("def f(x):\n    try:\n        return 1 // x\n    except ZeroDivisionError:\n        return 'handled'\n");
+    let again = exec("try:\n    1 // 0\nexcept ZeroDivisionError as e:\n    err = e\ntry:\n    raise err\nexcept ZeroDivisionError:\n    print('again')");
+    let ev = [f, catch("ZeroDivisionError"), exec("print(f(0))"), Action::Frames, unwind(), catch("Nope"),
+        catch(""), exec("print(f(0))"), catch("KeyError ArithmeticError"), again, unwind()];
+    let (mut r, seen, pauses) = pausing(ev.into_iter().map(Event::Propose).collect(), "pythia().serve()");
+    run_until(&mut r, 9000, |_| results(&seen).len() >= 11);
+    let res: Vec<(u16, u8, u8, Vec<u8>)> = seen.lock().unwrap().iter().filter_map(|q| match q {
+        Request::Result { seq, verdict, value, data } => Some((*seq, *verdict, *value, data.clone())),
+        _ => None,
+    }).collect();
+    let get = |seq: u16| res.iter().find(|r| r.0 == seq).unwrap_or_else(|| panic!("no result for {seq}: {res:?}")).clone();
+    let er = |seq: u16| ExecResult::decode(&get(seq).3).unwrap_or_else(|| panic!("{seq}: {:?}", get(seq)));
+    assert_eq!((get(2).1, get(2).2), (0, 0), "CATCH set");
+    assert_eq!((get(3).1, get(3).2), (0, honeycrisp::slot::pythia::PAUSED), "paused at the raise");
+    let p = pauses.lock().unwrap().clone();
+    assert_eq!(p[0], Some(Pause { trigger: 3, frames: 2, line: 3, class: b"ZeroDivisionError".to_vec(),
+        message: b"integer division or modulo by zero".to_vec(), function: b"f".to_vec() }));
+    let fr = FramesResult::decode(&get(4).3).unwrap();
+    assert_eq!((fr.trigger, fr.total), (3, 2));
+    assert_eq!((get(5).1, get(5).2), (0, 0));
+    assert_eq!(er(5).output, b"handled\n", "unwind: the handler caught it");
+    assert_eq!((get(6).1, get(6).2), (1, 7), "an unknown class: refused");
+    assert_eq!((get(7).1, get(7).2), (0, 0), "cleared");
+    assert_eq!((get(8).1, get(8).2, er(8).output.as_slice()), (0, 0, &b"handled\n"[..]), "no pause once cleared");
+    assert_eq!((get(10).1, get(10).2), (0, honeycrisp::slot::pythia::PAUSED), "ArithmeticError's subclass pauses");
+    assert_eq!(er(11).output, b"again\n", "the re-raise of the same object didn't pause");
+    assert_eq!(pauses.lock().unwrap().iter().filter(|p| p.is_some()).count(), 2);
+}

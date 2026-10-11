@@ -28,8 +28,9 @@ ts_prelude:
         .byte "    return lst",10
         .byte "def <sort>(a):",10
         .byte "    lst, key, rev = a",10
-        .byte "    items = <detach>(lst)",10
-        .byte "    done = False",10
+        .byte "    items = <detach>(lst)",10    ; nothing may raise between this and try:
+        .byte "    done = False",10              ; (no call, poll or allocation), or a raise
+                                                ; leaves the list empty (#39)
         .byte "    try:",10
         .byte "        <keysort>(items, items, [key(x) for x in items], rev)",10
         .byte "        done = True",10

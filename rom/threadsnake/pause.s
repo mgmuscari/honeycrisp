@@ -1149,6 +1149,166 @@ bi_breakpoint:
 @none:  jsl ret_none_l
         rts
 
+; ---- CATCH filters (trigger 3) -------------------------------------------------------
+
+; <py>(16, names): the CATCH filter from the class names in the str
+; (space-separated; none: cleared). True, or None when one names no
+; exception class (the filter as it was).
+py_catch:
+        lda #1
+        jsr fc_arg
+        stz t2                  ; t2: the mask (32 bits)
+        stz t2+2
+        ldy #4
+        lda [t0],y
+        clc
+        adc #6
+        sta t1+2                ; (its end)
+        lda #6
+        sta t1                  ; (where we are)
+@skip:  ldy t1
+        cpy t1+2
+        bcs @done
+        lda [t0],y
+        and #$00FF
+        cmp #' '
+        bne @word
+        inc t1
+        bra @skip
+@word:  ldx #$0000              ; the word, into ex_buf
+@wc:    ldy t1
+        cpy t1+2
+        bcs @wend
+        lda [t0],y
+        and #$00FF
+        cmp #' '
+        beq @wend
+        M8
+        sta f:ex_buf,x
+        M16
+        inc t1
+        inx
+        cpx #32
+        bcc @wc
+        bra @bad
+@wend:  stx m0
+        jsr ex_lookup           ; (exc.s: m1 = the class)
+        bcc @bad
+        lda m1
+        jsr px_cbit             ; its bit
+        ora t2,x
+        sta t2,x
+        bra @skip
+@done:  lda t2
+        sta f:py_cmask
+        lda t2+2
+        sta f:py_cmask+2
+        lda #C_TRUE
+        sta r0
+        stz r0+2
+        rts
+@bad:   jmp py_none
+
+; A = the bit of class A (a C_EXC cell) in its half of a 32-bit mask, X
+; = 0 for the low half, 2 for the high.
+; Entry A16 I16; exit A16 I16. Y clobbered.
+px_cbit:
+        sec
+        sbc #C_EXC
+        lsr a
+        lsr a
+        ldx #0
+        cmp #16
+        bcc @lo
+        sbc #16
+        ldx #2
+@lo:    tay
+        lda #1
+@b:     dey
+        bmi @x
+        asl a
+        bra @b
+@x:     rts
+
+; A fresh raise of ex_cur (unwind.s ex_raise): a pause at the raise itself
+; (trigger 3) when the CATCH filter names its class or a base, in code an
+; agent's EXEC runs (not the prelude's), with no pause open: once per
+; exception object (EXF_FIRED), never a hard stop's or a MemoryError.
+; Else nothing.
+; Entry A16 I16; exit A16 I16 (or never). A, X, Y, t2, p0-p2 clobbered.
+px_filter:
+        lda f:py_cmask
+        ora f:py_cmask+2
+        bne @on
+@nr:    rts
+@on:    lda f:py_inexec
+        beq @nr
+        lda f:pz_open
+        bne @nr
+        lda f:pz_mode
+        cmp #PZM_QUIET
+        beq @nr
+        lda f:ex_cur
+        sta p2
+        lda f:ex_cur+2
+        sta p2+2
+        ldy #EX_FLAGS
+        lda [p2],y
+        and #EXF_HARD+EXF_FIRED
+        bne @nr
+        ldy #EX_CLASS
+        lda [p2],y
+        cmp #C_EXC+4*EX_MEMORY
+        beq @nr
+@cls:   sta t2                  ; it, then each base: in the filter?
+        jsr px_cbit
+        and f:py_cmask,x
+        bne @yes
+        lda t2
+        sec
+        sbc #C_EXC
+        lsr a
+        lsr a
+        tax
+        lda f:ex_parent,x
+        and #$00FF
+        cmp #$00FF
+        beq @no
+        asl a
+        asl a
+        adc #C_EXC
+        bra @cls
+@yes:   lda vm_fp
+        sta p1
+        lda vm_fp+2
+        sta p1+2
+        jsr px_hidden
+        bcs @no
+        jsr px_bound
+        bcc @no
+        lda f:ex_cur            ; (fired: never again for it)
+        sta p2
+        lda f:ex_cur+2
+        sta p2+2
+        ldy #EX_FLAGS
+        lda [p2],y
+        ora #EXF_FIRED
+        sta [p2],y
+        lda vm_s0
+        tcs
+        ldx #$0000
+        jsr cx_park
+        lda f:ex_cur
+        sta f:px_old+CX_EXC
+        lda f:ex_cur+2
+        sta f:px_old+CX_EXC+2
+        lda #$0000
+        sta f:ex_cur
+        sta f:ex_cur+2
+        lda #4                  ; trigger 3 + 1
+        jmp px_pause_t
+@no:    rts
+
 ; Carry set and pz_bnd = the running chain's EXEC code frame (the one
 ; whose caller called <py>(EXEC): py_drv); carry clear when none is.
 ; Entry A16 I16; exit A16 I16. A, X, Y, p0 clobbered.

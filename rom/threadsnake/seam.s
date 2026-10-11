@@ -300,5 +300,6 @@ ts_truth_l:
         LONG co_line_l, co_line
         LONG px_scan_l, px_scan
         LONG px_close_note_l, px_close_note
+        LONG px_filter_l, px_filter
         LONG px_frame_in_l, px_frame_in
         LONG px_frame_out_l, px_frame_out
