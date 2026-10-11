@@ -285,15 +285,22 @@ pub enum Action {
     Catch { names: Vec<u8> },
 }
 
-/// A STEER's action byte. Only what has landed is here: the steering
-/// semantics proper (return, raise, retry) wait for the reviewer's
-/// sign-off (design P6, "a one-way door").
+/// A STEER's action byte (design P6; return, raise and retry are P6c's,
+/// signed off as a one-way door: Definitions 3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SteerAct {
     /// The raise continues exactly as if there had been no pause.
     Unwind = 0,
     /// At a `breakpoint()` only: it returns None.
     Continue = 1,
+    /// Frames 0 to N-1 are discarded (their finallys run); frame N
+    /// returns the value of `source`, evaluated in N first.
+    Return = 2,
+    /// Frames 0 to N-1 are discarded; frame N raises `source`'s exception.
+    Raise = 3,
+    /// Frames 0 to N-1 are discarded; frame N starts again at its entry,
+    /// its locals as they are now. Not for a generator or the base frame.
+    Retry = 4,
 }
 
 /// What opened a pause (FRAMES's and PAUSED's trigger byte).
@@ -323,6 +330,11 @@ pub const GLOBALS: u16 = 0xFFFF;
 /// parked in a pause; its `ExecResult` holds the error line and the output
 /// so far.
 pub const PAUSED: u8 = 1;
+
+/// A STEER RESULT's value byte: a `finally` in a frame the steer discarded
+/// returned or broke out, swallowing it; the code went on from there, and
+/// the data is its ExecResult as usual (P6c).
+pub const STEER_CANCELLED: u8 = 2;
 
 /// Driver refusals of P6's kinds (a denied verdict's value).
 pub mod pause_refusal {

@@ -9,7 +9,7 @@
 //! an action (`look`), for graphics.
 
 use super::machine::{Config, Env, Observation, Outcome, Profile, Step};
-use super::{Action, ExecResult, FramesResult, StateResult, SteerAct, GLOBALS, PAUSED, frame_flag, pause_refusal, trigger};
+use super::{Action, ExecResult, FramesResult, StateResult, SteerAct, GLOBALS, PAUSED, STEER_CANCELLED, frame_flag, pause_refusal, trigger};
 
 /// What only the Palimpsest target does.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,6 +33,12 @@ pub enum CodeAct {
     Unwind,
     /// Resume a `breakpoint()`: it returns None (P6).
     Continue,
+    /// Frame N returns the expression's value (P6c).
+    Return(u16, String),
+    /// Frame N raises the expression's exception (P6c).
+    Raise(u16, String),
+    /// Frame N starts again, its locals as they are now (P6c).
+    Retry(u16),
     /// Pause at a raise of these classes, even a caught one; none clears.
     Catch(Vec<String>),
 }
@@ -76,7 +82,7 @@ impl Profile for Palimpsest {
     fn schema(&self, cfg: &Config) -> serde_json::Value {
         let mut kinds = vec!["exec", "eval", "state"];
         if self.vision { kinds.push("look"); }
-        kinds.extend(["frames", "exec_in", "eval_in", "unwind", "continue", "catch", "wait", "note", "patch"]);
+        kinds.extend(["frames", "exec_in", "eval_in", "unwind", "continue", "return", "raise", "retry", "catch", "wait", "note", "patch"]);
         if cfg.revise { kinds.push("revise"); }
         kinds.push("done");
         serde_json::json!({
@@ -140,6 +146,19 @@ impl Profile for Palimpsest {
             }
             "unwind" => Step::Act(CodeAct::Unwind),
             "continue" => Step::Act(CodeAct::Continue),
+            k @ ("return" | "raise" | "retry") => {
+                // The frame first (design P6, Definitions 3), then the expression.
+                let frame = lines.first().and_then(|l| l.trim().parse::<u16>().ok())
+                    .ok_or_else(|| format!("{k} needs a frame number (0 is where it was raised; frames lists them)"))?;
+                let e = lines[1..].iter().map(|l| l.trim()).collect::<Vec<_>>().join(" ").trim().to_string();
+                match k {
+                    "retry" => Step::Act(CodeAct::Retry(frame)),
+                    _ if e.is_empty() => return Err(format!("{k} needs a {} after the frame number",
+                        if k == "return" { "value" } else { "exception" })),
+                    "return" => Step::Act(CodeAct::Return(frame, e)),
+                    _ => Step::Act(CodeAct::Raise(frame, e)),
+                }
+            }
             "catch" => Step::Act(CodeAct::Catch(lines.iter().flat_map(|l| l.split_whitespace()).map(str::to_string).collect())),
             "wait" => Step::Wait(sentence.split(|c: char| !c.is_ascii_digit()).find(|t| !t.is_empty())
                 .and_then(|t| t.parse::<u64>().ok()).unwrap_or(2).clamp(1, 30)),
@@ -155,7 +174,7 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
                 }
                 Step::Done(sentence)
             }
-            d => return Err(format!("unknown action {d:?}: use exec, eval, state,{} frames, exec_in, eval_in, unwind, continue, catch, wait, note, patch or done",
+            d => return Err(format!("unknown action {d:?}: use exec, eval, state,{} frames, exec_in, eval_in, unwind, continue, return, raise, retry, catch, wait, note, patch or done",
                 if self.vision { " look," } else { "" })),
         })
     }
@@ -171,6 +190,9 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
             CodeAct::Frames => "frames".into(),
             CodeAct::Unwind => "unwind".into(),
             CodeAct::Continue => "continue".into(),
+            CodeAct::Return(n, e) => format!("return {n} {e}"),
+            CodeAct::Raise(n, e) => format!("raise {n} {e}"),
+            CodeAct::Retry(n) => format!("retry {n}"),
             CodeAct::Catch(c) if c.is_empty() => "catch: clear".into(),
             CodeAct::Catch(c) => format!("catch {}", c.join(" ")),
         }
@@ -219,8 +241,11 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
                 (_, pause_refusal::NO_PAUSE, _) => "frames: no pause is open".into(),
                 (v, why, _) => format!("frames: {}", refused(v, why)),
             },
-            CodeAct::Unwind => return steer(env, SteerAct::Unwind, 0, vec![]),
-            CodeAct::Continue => return steer(env, SteerAct::Continue, 0, vec![]),
+            CodeAct::Unwind => return steer(env, SteerAct::Unwind, 0, String::new()),
+            CodeAct::Continue => return steer(env, SteerAct::Continue, 0, String::new()),
+            CodeAct::Return(n, e) => return steer(env, SteerAct::Return, n, e),
+            CodeAct::Raise(n, e) => return steer(env, SteerAct::Raise, n, e),
+            CodeAct::Retry(n) => return steer(env, SteerAct::Retry, n, String::new()),
             CodeAct::Catch(classes) => {
                 let names = classes.join(" ");
                 match env.propose(Action::Catch { names: names.clone().into_bytes() })? {
@@ -251,21 +276,35 @@ const WENT_ON: &str = "the program went on";
 /// action: a steer of a pause inside an EXEC answers with that EXEC's
 /// result (which may pause again); one outside an EXEC (types b and c)
 /// answers with no data, and the driver has ended the session (#7, #15).
-fn steer(env: &mut dyn Env, act: SteerAct, frame: u16, source: Vec<u8>) -> Result<Outcome, String> {
+fn steer(env: &mut dyn Env, act: SteerAct, frame: u16, source: String) -> Result<Outcome, String> {
     let verb = match act {
-        SteerAct::Unwind => "unwind",
-        SteerAct::Continue => "continue",
+        SteerAct::Unwind => "unwind".to_string(),
+        SteerAct::Continue => "continue".to_string(),
+        SteerAct::Return => format!("return {frame} {source}"),
+        SteerAct::Raise => format!("raise {frame} {source}"),
+        SteerAct::Retry => format!("retry {frame}"),
     };
-    Ok(Outcome::Record(match env.propose(Action::Steer { act, frame, source })? {
+    Ok(Outcome::Record(match env.propose(Action::Steer { act, frame, source: source.into_bytes() })? {
         (0, _, data) if data.is_empty() => return Ok(Outcome::End(WENT_ON.into())),
-        (0, value, data) => format!("{verb}: {}", resumed(value, &data, false)),
+        // A finally in a discarded frame returned or broke out (P6c).
+        (0, STEER_CANCELLED, data) => format!("{verb}: cancelled: a finally in a frame it discarded returned or broke out, \
+so the steer didn't happen and the code went on; {}", result_line(&data, has_repr(&data))),
+        (0, value, data) => format!("{verb}: {}", resumed(value, &data, has_repr(&data))),
         (_, pause_refusal::NO_PAUSE, _) => format!("{verb}: no pause is open"),
+        (_, pause_refusal::NO_SUCH_FRAME, _) => format!("{verb}: no frame {frame}: frames lists them"),
         (_, pause_refusal::NOT_OFFERED, _) => format!("{verb}: not offered here: {}", match act {
             SteerAct::Continue => "continue resumes only a breakpoint(); use unwind",
             SteerAct::Unwind => "a breakpoint() has no raise to go on with; use continue",
+            SteerAct::Retry => "retry isn't for a generator frame or the base frame",
+            SteerAct::Return | SteerAct::Raise => "not for this frame",
         }),
         (v, why, _) => format!("{verb}: refused by the driver (verdict {v}, reason {why})"),
     }))
+}
+
+/// Whether a resumed run's result carries a repr (a paused EVAL's): shown.
+fn has_repr(data: &[u8]) -> bool {
+    ExecResult::decode(data).is_some_and(|r| !r.repr.is_empty())
 }
 
 /// The result of code that ran, or ran on after a pause: it may have
@@ -395,6 +434,12 @@ paused frame: names are its locals, then the globals; assigning one of its local
 - do \"unwind\": let the paused error go on as if there had been no pause: a handler gets it, or it comes back \
 as the error line. A pause stays open until then.\n\
 - do \"continue\": at a breakpoint() only: it returns None and the program goes on.\n\
+- do \"return\": input is a frame number N, then an expression. Frames 0 to N-1 are discarded (their finally \
+blocks run; their except clauses don't), and frame N returns the expression's value, evaluated in N first.\n\
+- do \"raise\": input is N, then an exception (ValueError('no')): the same discarding, then frame N raises it, and \
+its own handlers apply.\n\
+- do \"retry\": input is N: the same discarding, then frame N starts again at its entry with its locals as they \
+are now (fix one with exec_in first). Not for a generator frame or the base frame.\n\
 - do \"catch\": input is exception class names; a raise of one of them pauses where it is raised, even one a \
 handler would catch (then unwind hands it to that handler). No names clears the filter; it ends with the session.\n";
 
@@ -560,6 +605,22 @@ mod tests {
                     self.catch = String::from_utf8(names).unwrap();
                     (0, 0, vec![])
                 }
+                // P6c (design P6, Definitions 3), as the ROM answers them.
+                Action::Steer { act: SteerAct::Return | SteerAct::Raise | SteerAct::Retry, frame, source } => {
+                    let Some(p) = &self.pause else { return Ok((1, pause_refusal::NO_PAUSE, vec![])) };
+                    if frame as usize >= p.frames.len() { return Ok((1, pause_refusal::NO_SUCH_FRAME, vec![])); }
+                    let base = p.frames[frame as usize].flags & frame_flag::BASE != 0;
+                    let src = String::from_utf8(source).unwrap();
+                    let act = match &self.proposals.last() { Some(Action::Steer { act, .. }) => *act, _ => unreachable!() };
+                    if act == SteerAct::Retry && base { return Ok((1, pause_refusal::NOT_OFFERED, vec![])); }
+                    if src == "swallowed" { self.pause = None; return Ok((0, 2, r("", "7", ""))); }
+                    self.pause = None;
+                    match act {
+                        SteerAct::Return => (0, 0, r("", &src, "")),
+                        SteerAct::Raise => (0, 0, r("handled\n", "", "")),
+                        _ => (0, 0, r("", "0", "")),
+                    }
+                }
                 Action::Steer { act: SteerAct::Continue, .. } => match &self.pause {
                     Some(p) if p.trigger == trigger::BREAKPOINT => {
                         self.pause = None;
@@ -707,7 +768,7 @@ mod tests {
         assert!(p.parse(&reply("click", &["100 100"]), &cfg).is_err());
         assert!(p.parse(&reply("done", &["x"]), &cfg).is_err());
         let kinds = p.schema(&cfg)["properties"]["do"]["enum"].clone();
-        assert_eq!(kinds, serde_json::json!(["exec", "eval", "state", "look", "frames", "exec_in", "eval_in", "unwind", "continue", "catch", "wait", "note", "patch", "done"]));
+        assert_eq!(kinds, serde_json::json!(["exec", "eval", "state", "look", "frames", "exec_in", "eval_in", "unwind", "continue", "return", "raise", "retry", "catch", "wait", "note", "patch", "done"]));
         let sys = p.system_prompt(&cfg);
         assert!(sys.contains("31 bits") && sys.contains("no floats") && sys.contains("peek(address)"), "{sys}");
     }
@@ -907,5 +968,54 @@ mod tests {
         assert_eq!(pause_refusal::NO_SUCH_CLASS, 7);
         let (_, env) = session(&[reply("catch", &["Bogus"]), reply("done", &["It was refused."])]);
         assert!(env.asked[1].contains("catch Bogus: no such exception class: Bogus"), "{}", env.asked[1]);
+    }
+
+    #[test]
+    fn return_raise_and_retry_steer_a_paused_frame_through_the_one_helper() {
+        // P6c, design P6 Verification 5's steering, with the scripted driver.
+        let (_, env) = session(&[
+            reply("exec", &["f(0)"]), reply("return", &["0", "1"]),
+            reply("exec", &["f(0)"]), reply("exec_in", &["0", "x = 5"]), reply("retry", &["0"]),
+            reply("exec", &["f(0)"]), reply("raise", &["1", "ValueError('no')"]),
+            reply("done", &["Steered three ways."]),
+        ]);
+        let a = &env.asked;
+        assert!(a[2].contains("return 0 1: = 1"), "{}", a[2]);
+        assert!(a[5].contains("retry 0: = 0"), "{}", a[5]);
+        assert!(a[7].contains(r#"raise 1 ValueError('no'): printed "handled\x0A""#), "{}", a[7]);
+        let steers: Vec<_> = env.proposals.iter().filter(|p| matches!(p, Action::Steer { .. })).collect();
+        assert_eq!(steers, [
+            &Action::Steer { act: SteerAct::Return, frame: 0, source: b"1".to_vec() },
+            &Action::Steer { act: SteerAct::Retry, frame: 0, source: vec![] },
+            &Action::Steer { act: SteerAct::Raise, frame: 1, source: b"ValueError('no')".to_vec() },
+        ]);
+    }
+
+    #[test]
+    fn a_steer_a_finally_swallowed_and_the_refusals_read_as_such() {
+        // RESULT value 2: a finally in a discarded frame swallowed the token.
+        let (_, env) = session(&[
+            reply("exec", &["f(0)"]), reply("return", &["0", "swallowed"]),
+            reply("exec", &["f(0)"]), reply("retry", &["1"]), reply("return", &["9", "1"]),
+            reply("return", &["0"]), reply("retry", &["x"]),
+            reply("done", &["It is refused."]),
+        ]);
+        let a = &env.asked;
+        assert!(a[2].contains("return 0 swallowed: cancelled: a finally in a frame it discarded returned or broke out, \
+so the steer didn't happen and the code went on; = 7"), "{}", a[2]);
+        assert!(a[4].contains("retry 1: not offered here: retry isn't for a generator frame or the base frame"), "{}", a[4]);
+        assert!(a[5].contains("return 9 1: no frame 9: frames lists them"), "{}", a[5]);
+        assert!(a[6].contains("return needs a value"), "{}", a[6]);
+        assert!(a[7].contains("retry needs a frame number"), "{}", a[7]);
+    }
+
+    #[test]
+    fn the_schema_and_prompt_offer_return_raise_and_retry() {
+        let p = Palimpsest::new(false);
+        let cfg = Config::default();
+        let kinds = p.schema(&cfg)["properties"]["do"]["enum"].clone();
+        for k in ["return", "raise", "retry"] { assert!(kinds.as_array().unwrap().contains(&serde_json::json!(k)), "{kinds}"); }
+        let sys = p.system_prompt(&cfg);
+        assert!(sys.contains("do \"return\"") && sys.contains("do \"raise\"") && sys.contains("do \"retry\""), "{sys}");
     }
 }
