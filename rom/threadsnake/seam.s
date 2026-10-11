@@ -204,6 +204,7 @@ ts_puts_fd:
         THUNK bxv_pgetter, bi_pgetter_l
         THUNK bxv_psetter, bi_psetter_l
         THUNK bxv_pdeleter, bi_pdeleter_l
+        THUNK bxv_vars, bi_vars_l
         LONG ts_typecell_l, ts_typecell
         LONG mt_find_l, mt_find
         LONG ts_setattr_l, ts_setattr
@@ -411,4 +412,5 @@ ts_truth_l:
         LONG bi_property_l, bi_property
         LONG bi_pgetter_l, bi_pgetter
         LONG bi_psetter_l, bi_psetter
+        LONG bi_vars_l, bi_vars
         LONG bi_pdeleter_l, bi_pdeleter

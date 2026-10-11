@@ -665,6 +665,7 @@ bi_genpl:
         .byte 0, 0, 0, 0                                            ; getattr .. delattr
         .byte 0, 0                                                  ; super, <objinit>
         .byte 0, 0, 0, 0, 0, 0                                      ; staticmethod .. <pdeleter>
+        .byte 0                                                     ; vars
         .assert * - bi_genpl = BI_N, "a builtin without its generator entry"
         .assert BI_ZIP = 18 && BI_FROMKEYS = 39, "bi_genpl's order"
 

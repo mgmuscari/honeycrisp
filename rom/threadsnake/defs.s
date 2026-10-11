@@ -691,7 +691,7 @@ KW_DEL     = 30
 KW_YIELD   = 31
 KW_NONLOCAL = 32
 KW_N       = 35             ; every Python keyword is reserved
-BI_N       = 67             ; builtins, named after the keywords
+BI_N       = 68             ; builtins, named after the keywords
 ; builtins that are also types (isinstance, <class '...'>)
 BI_STR     = 2
 BI_RANGE   = 7
@@ -727,6 +727,7 @@ BI_PROPERTY = 63
 BI_PGETTER = 64             ; <pgetter>, <psetter>, <pdeleter>: a
 BI_PSETTER = 65             ; property's getter(), setter(), deleter()
 BI_PDELETER = 66
+BI_VARS    = 67             ; vars() (U6d)
 C_TYPEX    = $0800          ; any other type (NoneType, function, an
                             ; iterator's...) is C_TYPEX + 4 * its TX_* code
 C_EXC      = $0A00          ; exception class k (exc.s EX_*) is C_EXC + 4k
@@ -801,7 +802,8 @@ DS_FUNC    = 8              ; its function; a property's getter
 DS_FSET    = 12             ; a property's setter, deleter and doc (None:
 DS_FDEL    = 16             ; none)
 DS_DOC     = 20
-DS_SIZE    = 24
+DS_NAME    = 24             ; its name, 2n + 1 for name n (None: none; #33.1)
+DS_SIZE    = 28
 ; the names classes use (objects.s cn_names: name cn_first + CN_*)
 CN_NS      = 0              ; "<ns>": a class body's local 0
 CN_MODULE  = 1

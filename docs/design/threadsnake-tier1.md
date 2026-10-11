@@ -945,6 +945,24 @@ the lead.
     staticmethod gives its function; anything else is as it is.
   - Zero-argument `super()` checks its first argument through
     `su_check`, as `super(C, x)` does.
+- **U6d. Before U7 (#31, #33), as built:**
+  - `cl_hasprop` answers for the name being looked up, not the class:
+    CL_HASP is 0 (no property along the MRO), `$8000 + n` (n the one
+    property name), or a bit per property name (`cl_bits`, by name index
+    mod 16, bit 15 shared). Worked out per epoch by `cl_dictprop`. A name
+    it rules out reads the instance's own dict first, so a class with a
+    property reads plain attributes at a no-property class's cost (352
+    → 182 frames per 2,000 against 181). With several property names a
+    plain name whose bit collides takes the class-first path (correct,
+    slower).
+  - `C.__dict__` and `vars(C)` give a dict snapshot of the namespace
+    (`cl_dsnap`; a pinned deviation from the live mappingproxy).
+    `vars(o)` is the instance's own dict. `vars()` alone is refused.
+  - A property is named as CPython's `__set_name__` names it: at the
+    class's making each property in the namespace gets its key
+    (DS_NAME, the last key wins). Without one, its getter's `__name__`
+    is used; with neither, the message has no name.
+  - `super().__class__` falls back to the super object's own type.
 - **U7. Arithmetic dunders.**
   - `NotImplemented` becomes a builtin (an immediate).
   - `op_binary`'s slow path meets an instance and runs `__add__` … `__or__`

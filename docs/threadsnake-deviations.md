@@ -375,6 +375,19 @@ so do `@property` and its `setter`, `getter` and `deleter`. A property's
 functions must be Python functions (a builtin as a getter is a
 TypeError). Not pinned by the oracle.
 
+## A class's `__dict__` is a snapshot
+
+`C.__dict__` and `vars(C)` give a new dict holding the class's namespace
+as it is then. CPython's is a live, read-only `mappingproxy`: in
+Threadsnake writing to it changes nothing in the class, a later class
+attribute doesn't show in it, and `type(C.__dict__)` is `dict`. Reads
+and `in` work as CPython's (its keys besides the class body's differ:
+CPython adds `__dict__`, `__weakref__` and others). `vars()` with no
+argument (the locals) is `TypeError: vars() needs an argument in
+Threadsnake`, and `vars()` of anything but a class or an instance is
+CPython's "must have __dict__ attribute" TypeError. Pinned by
+`tests/threadsnake/class_dict_snapshot.py`.
+
 ## setattr() interns the name it's given
 
 `setattr` makes the str it's given a name (as the compiler does for

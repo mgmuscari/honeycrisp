@@ -340,6 +340,9 @@ bi_mkclass:
         jsr cl_put_t0
         jsr cl_fillcell         ; (its methods' __class__ cell: U5)
         jsr cl_moddoc           ; (its __module__ kept, its own __doc__)
+        jsr fc_hd_t1_class      ; (its properties named: #33.1)
+        lda #1
+        jsr cl_dictprop
         jsr fc_hd_t1_class
         lda t1                  ; r0 = the class
         sta r0
@@ -1469,9 +1472,14 @@ cl_getattr:
         clc
         adc #CN_DOC
         cmp err_name
-        bne cl_noattr
+        bne @ndict
         jsl ret_none_l
 @x:     rts
+@ndict: clc                     ; __dict__: a snapshot (#31.2)
+        adc #CN_DICT-CN_DOC
+        cmp err_name
+        bne cl_noattr
+        jmp cl_dsnap
 ; AttributeError: type object 'C' has no attribute 'x' (t0, err_name).
 cl_noattr:
         ldy #CL_NAME
@@ -2217,8 +2225,11 @@ cl_method:
         jmp cl_inoattr
 @desc:  jmp cl_descbind
 
-; Carry set when the MRO of the instance t0's class has a property
-; anywhere (worked out once per cl_epoch: CL_EPOCH, CL_HASP). t0 kept.
+; Carry set when the attribute err_name may be a property along the MRO
+; of the instance t0's class (#31.1), worked out once per cl_epoch
+; (CL_EPOCH) into CL_HASP: 0 when there is none; $8000 + n when n is the
+; one property name; else a bit per property name (cl_bits). A name it
+; rules out takes the instance's own dict first. t0 kept.
 ; Entry A16 I16; exit A16 I16. A, X, Y, t1, p1, p2, m0, m1 clobbered.
 cl_hasprop:
         ldy #IN_CLASS+2
@@ -2236,6 +2247,9 @@ cl_hasprop:
         beq @known
         lda f:cl_epoch          ; worked out now
         sta [p1],y
+        lda #$0000
+        ldy #CL_HASP
+        sta [p1],y
         ldy #CL_MRO
         lda [p1],y
         sta p2
@@ -2250,7 +2264,7 @@ cl_hasprop:
         sta m1                  ; (the MRO's end)
         ldy #8
 @m:     cpy m1
-        bcs @none
+        bcs @put
         phy
         lda [p2],y
         sta t1
@@ -2259,31 +2273,63 @@ cl_hasprop:
         lda [p2],y
         beq @mn                 ; (object)
         sta t1+2
+        lda #$0000
         jsr cl_dictprop
-        bcs @yes
 @mn:    ply
         iny
         iny
         iny
         iny
         bra @m
-@yes:   ply
-        lda #$0001
-        bra @put
-@none:  lda #$0000
-@put:   ldy #CL_HASP
-        sta [p1],y
+@put:
 @known: ldy #CL_HASP
         lda [p1],y
-        lsr a
+        beq @no
+        bpl @bits
+        and #$7FFF              ; (the one name)
+        cmp err_name
+        bne @no
+        sec
         rts
-; Carry set when the namespace of the class t1 holds a property.
-; Entry A16 I16; exit A16 I16. A, X, Y, t1, m0 clobbered; p1, p2 kept.
+@bits:  pha
+        lda err_name
+        and #$000F
+        asl a
+        tax
+        pla
+        and f:cl_bits,x
+        beq @no
+        sec
+        rts
+@no:    clc
+        rts
+cl_bits: .word $0001, $0002, $0004, $0008, $0010, $0020, $0040, $0080
+        .word $0100, $0200, $0400, $0800, $1000, $2000, $4000, $4000
+
+; Each property in the namespace of the class t1: when A is 0 on entry,
+; its key goes into the class p1's CL_HASP (cl_hasprop's; a key not a
+; name: every bit); when A is 1, the property gets its key as its name
+; (DS_NAME; the last key wins: CPython's __set_name__ as a class is made,
+; #33.1).
+; Entry A16 I16; exit A16 I16. A, X, Y, t1, m0 clobbered; t0, p1, p2, m1
+; kept.
 cl_dictprop:
+        pha                     ; 21,s: A on entry
         lda p2+2
         pha
         lda p2
         pha
+        lda p1+2
+        pha
+        lda p1
+        pha
+        lda m1
+        pha
+        lda t0+2
+        pha
+        lda t0
+        pha
+        pea $0000               ; 5,s: the bits
         ldy #CL_DICT            ; t1 = its namespace
         lda [t1],y
         tax
@@ -2291,59 +2337,145 @@ cl_dictprop:
         lda [t1],y
         sta t1+2
         stx t1
-        ldy #14                 ; its entries
+        ldy #6                  ; 3,s: its fill
         lda [t1],y
-        beq @no
-        sta p2+2
+        pha
+        ldy #14                 ; t1 = its entries
+        lda [t1],y
+        bne @ents
+        lda #$0000
+        sta 1,s
+        bra @go
+@ents:  tax
         ldy #12
         lda [t1],y
-        sta p2
-        ldy #6                  ; (its fill)
-        lda [t1],y
-        sta m0
-        ldy #12                 ; entry 0's value: 4 + 8
-@e:     lda m0
-        beq @no
-        dec m0
-        lda [p2],y              ; a heap object?
-        and #$0003
-        bne @n
-        iny
-        iny
-        lda [p2],y
-        dey
-        dey
-        cmp #HEAP_BANK
-        bcc @n
-        sta t1+2
-        lda [p2],y
         sta t1
-        lda [t1]
+        stx t1+2
+@go:    pea 12                  ; 1,s: entry 0's value (4 + 8)
+        bra @e
+@nx:    brl @n
+@e:     lda 3,s
+        bne @more
+        brl @done
+@more:  dec a
+        sta 3,s
+        lda 1,s
+        tay
+        lda [t1],y              ; a property?
+        and #$0003
+        bne @nx
+        iny
+        iny
+        lda [t1],y
+        cmp #HEAP_BANK
+        bcc @nx
+        sta p2+2
+        dey
+        dey
+        lda [t1],y
+        sta p2
+        lda [p2]
         and #$00FF
         cmp #TY_DESCR
-        bne @n
-        phy
+        bne @nx
         ldy #DS_KIND
-        lda [t1],y
-        ply
+        lda [p2],y
         cmp #DS_PROP*2+1
-        beq @yes
-@n:     tya
+        bne @nx
+        lda 1,s                 ; its key (0: a deleted entry)
+        sec
+        sbc #4
+        tay
+        lda [t1],y
+        sta t0
+        iny
+        iny
+        lda [t1],y
+        sta t0+2
+        ora t0
+        beq @nx
+        lda p2+2
+        pha
+        lda p2
+        pha
+        jsr nm_find
+        tax
+        pla
+        sta p2
+        pla
+        sta p2+2
+        lda 13,s                ; (p1 again: nm_find's)
+        sta p1
+        lda 15,s
+        sta p1+2
+        bcs @nm
+        lda 21,s                ; (not a name: every bit)
+        bne @n
+        lda #$7FFF
+        ldy #CL_HASP
+        sta [p1],y
+        brl @n
+@nm:    lda 21,s
+        beq @bit
+        txa
+        asl a
+        ora #$0001
+        ldy #DS_NAME
+        sta [p2],y
+        iny
+        iny
+        lda #$0000
+        sta [p2],y
+        brl @n
+@bit:   ldy #CL_HASP            ; none yet: this one
+        lda [p1],y
+        bne @two
+        txa
+        ora #$8000
+        sta [p1],y
+        brl @n
+@two:   bpl @add
+        and #$7FFF              ; one: the same, or both as bits
+        stx m0
+        cmp m0
+        beq @n
+        jsr @bitof
+        sta [p1],y
+@add:   txa
+        jsr @bitof
+        ora [p1],y
+        sta [p1],y
+@n:     lda 1,s
         clc
         adc #12
-        tay
-        bra @e
-@yes:   pla
+        sta 1,s
+        brl @e
+@done:  pla
+        pla
+        pla
+        tax                     ; (the bits)
+        pla
+        sta t0
+        pla
+        sta t0+2
+        pla
+        sta m1
+        pla
+        sta p1
+        pla
+        sta p1+2
+        pla
         sta p2
         pla
         sta p2+2
-        sec
+        pla
         rts
-@no:    pla
-        sta p2
-        pla
-        sta p2+2
-        clc
+@bitof: and #$000F              ; A = name A's bit
+        asl a
+        phx
+        tax
+        lda f:cl_bits,x
+        plx
         rts
 
 ; The epoch is bumped only when a class-namespace write can change a
@@ -2739,12 +2871,21 @@ cl_propfn:
         cmp #C_NONE
         bne @x
         phy
+        jsr cl_propname         ; (its name: X)
+        phx
         jsl ts_err_begin_l      ; AttributeError: property 'x' of 'C'
         ldx #ec_prop0 & $FFFF   ; object has no setter
         jsl ts_puts_fc
-        lda err_name
+        pla
+        bmi @nn
+        pha
+        lda #$27
+        jsl ts_putc_l
+        pla
         jsl ts_putname_l
-        ldx #ec_prop1 & $FFFF
+        ldx #ec_prop2 & $FFFF
+        jsl ts_puts_fc
+@nn:    ldx #ec_prop1 & $FFFF
         jsl ts_puts_fc
         jsl cl_puttype_l
         bcs @t
@@ -2762,6 +2903,45 @@ cl_propfn:
 @end:   jsl ts_puts_fc
         jml ts_err_end_l
 @x:     rts
+
+; X = the name of the property p2, as CPython's messages give it: the
+; key it was made under (DS_NAME), else its getter's __name__; $FFFF
+; when it has neither.
+; Entry A16 I16; exit A16 I16. A, X, Y, p1 clobbered.
+cl_propname:
+        ldy #DS_NAME
+        lda [p2],y
+        cmp #C_NONE
+        beq @g
+        lsr a
+        tax
+        rts
+@g:     ldy #DS_FUNC+2
+        lda [p2],y
+        beq @no
+        sta p1+2
+        ldy #DS_FUNC
+        lda [p2],y
+        sta p1
+        lda [p1]
+        and #$00FF
+        cmp #TY_FUNC
+        bne @no
+        ldy #FN_CODE+2
+        lda [p1],y
+        tax
+        ldy #FN_CODE
+        lda [p1],y
+        sta p1
+        stx p1+2
+        ldy #CO_NAME
+        lda [p1],y
+        lsr a
+        lsr a
+        tax
+        rts
+@no:    ldx #$FFFF
+        rts
 
 ; AttributeError: 'C' object has no attribute 'x' (t0). Never returns.
 cl_inoattr:
@@ -3884,7 +4064,19 @@ cl_superfind:
         sta err_a
         pla
         sta err_a+2
-        ldx #ec_noattr & $FFFF
+        lda f:cn_first          ; then the super object's own: __class__
+        clc                     ; (#33.2)
+        adc #CN_CLASS
+        cmp err_name
+        bne @na
+        lda err_a
+        sta t0
+        lda err_a+2
+        sta t0+2
+        jsl ts_typecell_l
+        clc
+        rts
+@na:    ldx #ec_noattr & $FFFF
         jml ts_raise_fc_l
 
 ; Carry set and r0 = attribute err_name in the class t0's own namespace
@@ -4219,6 +4411,126 @@ pp_kw:  lda f:bi_kwt
         ldx #ec_propboth & $FFFF
         jml ts_raise_fc_l
 
+; r0 = a new dict, a snapshot of the class t0's namespace: C.__dict__
+; and vars(C) (#31.2; CPython's is a live mappingproxy, a pinned
+; deviation).
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+cl_dsnap:
+        lda t0+2
+        pha
+        sta p0+2
+        lda t0
+        pha                     ; 5,s: the class (held)
+        sta p0
+        jsr fc_hold
+        lda #TY_DICT
+        jsl ht_new_l
+        lda r0
+        sta p0
+        lda r0+2
+        sta p0+2
+        jsr fc_hold             ; (the snapshot)
+        pea $0000               ; 3,s: the entries done
+        pea 12                  ; 1,s: the next's value (4 + 8)
+@e:     lda 5,s                 ; t3 = the namespace
+        sta p2
+        lda 7,s
+        sta p2+2
+        ldy #CL_DICT
+        lda [p2],y
+        sta t3
+        ldy #CL_DICT+2
+        lda [p2],y
+        sta t3+2
+        ldy #6
+        lda [t3],y
+        cmp 3,s
+        beq @done
+        bcc @done
+        lda 3,s
+        inc a
+        sta 3,s
+        ldy #14                 ; p2 = its entries
+        lda [t3],y
+        sta p2+2
+        ldy #12
+        lda [t3],y
+        sta p2
+        lda 1,s
+        tay
+        lda [p2],y
+        sta t2
+        iny
+        iny
+        lda [p2],y
+        sta t2+2
+        tya
+        sec
+        sbc #6
+        tay
+        lda [p2],y
+        sta t1
+        iny
+        iny
+        lda [p2],y
+        sta t1+2
+        lda 1,s
+        clc
+        adc #12
+        sta 1,s
+        lda t1
+        ora t1+2
+        beq @e                  ; (a deleted entry)
+        jsr fc_hd_t0_key        ; t0 = the snapshot
+        jsl dict_set_l
+        bra @e
+@done:  pla
+        pla
+        jsr fc_hd_t0_key
+        jsr fc_drop
+        jsr fc_drop
+        lda t0
+        sta r0
+        lda t0+2
+        sta r0+2
+        pla
+        pla
+        rts
+
+; vars(x): an instance's __dict__, a class's snapshot (cl_dsnap); vars()
+; alone (the locals) is refused, a deviation.
+bi_vars:
+        ldx #0
+        ldy #1
+        jsl bi_nargs_l
+        lda bi_argc
+        bne @a
+        ldx #ec_vars0 & $FFFF
+        jml ts_raise_fc_l
+@a:     lda #0
+        jsr fc_arg
+        lda t0+2
+        beq @bad
+        lda t0
+        and #$0003
+        bne @bad
+        lda [t0]
+        and #$00FF
+        cmp #TY_CLASS
+        bne @ni
+        jmp cl_dsnap
+@ni:    cmp #TY_INST
+        bne @bad
+        jsr cl_idict
+        bcc @bad
+        lda t3
+        sta r0
+        lda t3+2
+        sta r0+2
+        rts
+@bad:   ldx #ec_vars & $FFFF
+        jml ts_raise_fc_l
+
 ; <pgetter>(p, f), <psetter>(p, f), <pdeleter>(p, f): a copy of the
 ; property p with its getter, setter or deleter f (p.getter(f) ...).
 bi_pgetter:
@@ -4397,8 +4709,9 @@ ec_suprint: .byte "<super: <class '",0
 ec_suclass: .byte "'>",0
 ec_suobj: .byte " object>>",0
 ec_objinit: .byte "TypeError: object.__init__() takes exactly one argument (the instance to initialize)",0
-ec_prop0: .byte "AttributeError: property '",0
-ec_prop1: .byte "' of '",0
+ec_prop0: .byte "AttributeError: property ",0
+ec_prop1: .byte "of '",0
+ec_prop2: .byte "' ",0
 ec_propg: .byte "' object has no getter",0
 ec_props: .byte "' object has no setter",0
 ec_propd: .byte "' object has no deleter",0
@@ -4409,3 +4722,5 @@ ec_attrq: .byte "AttributeError: '",0
 ec_object0: .byte "' object",0
 ec_noattr1: .byte " has no attribute '",0
 ec_propboth: .byte "TypeError: argument for property() given by name ('",8,"') and position (",6,")",0
+ec_vars: .byte "TypeError: vars() argument must have __dict__ attribute",0
+ec_vars0: .byte "TypeError: vars() needs an argument in Threadsnake",0
