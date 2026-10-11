@@ -2350,3 +2350,160 @@ fn p6_a_follow_up_started_the_frame_a_session_ends_is_served() {
     assert_eq!(finish(&mut m, &mut second, &end), SessionEnd::Done("x is still 1.".into()));
     assert!(!audit.entries().iter().any(|e| matches!(e, AuditEntry::BusyRefused { .. })), "{:?}", audit.entries());
 }
+
+// ---- P6c: steering, end to end (design P6 Verification 5, mailbox #56) ----
+
+/// A Palimpsest session on a scripted model: the requests it made, and how
+/// it ended.
+fn steering_session(replies: Vec<String>) -> (Vec<String>, honeycrisp::slot::pythia::http::SessionEnd) {
+    use honeycrisp::pythia_host::start_palimpsest;
+    use honeycrisp::slot::pythia::http::Http;
+    let (url, got) = scripted_server(replies);
+    let http = Http::new(&url, "m").with_palimpsest();
+    let end = http.session_end();
+    let mut m = Machine::new(honeycrisp::rom::image().unwrap(), 18);
+    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http))));
+    m.reset();
+    let mut watch = start_palimpsest(&mut m, 4, "steer it");
+    let e = finish(&mut m, &mut watch, &end);
+    (asked(&got), e)
+}
+
+/// The history line a step left, from the request after it.
+fn line_of<'a>(asked: &'a [String], step: usize, starts: &str) -> &'a str {
+    let a = &asked[step + 1];
+    let i = a.rfind(&format!("- t -> {starts}")).unwrap_or_else(|| panic!("no {starts:?} line in:\n{a}"));
+    a[i..].lines().next().unwrap()
+}
+
+const F: &[&str] = &["def f(x):", "    return 1 // x"];
+
+/// Verification 5: `return 0 1` makes the paused call give 1.
+#[test]
+#[ignore = "awaits implementer2 P6c ROM"]
+fn p6c_return_0_1_makes_the_call_give_1() {
+    let _serial = serial();
+    let (a, e) = steering_session(vec![
+        reply("exec", F), reply("exec", &["r = f(0)"]), reply("return", &["0", "1"]),
+        reply("eval", &["r"]), reply("done", &["r is 1."]),
+    ]);
+    assert!(a[2].contains("Paused: ZeroDivisionError"), "{}", a[2]);
+    let l = line_of(&a, 2, "return 0 1");
+    assert!(!l.contains("not offered") && !l.contains("refused"), "{l}");
+    assert!(!a[3].contains("Paused:"), "{}", a[3]);
+    assert!(line_of(&a, 3, "eval r").contains("= 1"), "{}", a[4]);
+    assert_eq!(e, honeycrisp::slot::pythia::http::SessionEnd::Done("r is 1.".into()));
+}
+
+/// Verification 5: `exec x = 5` in frame 0, then `retry 0`: f returns
+/// 1 // 5, which is 0.
+#[test]
+#[ignore = "awaits implementer2 P6c ROM"]
+fn p6c_retry_after_exec_in_runs_the_frame_again_with_its_locals() {
+    let _serial = serial();
+    let (a, _) = steering_session(vec![
+        reply("exec", F), reply("exec", &["r = f(0)"]), reply("exec_in", &["0", "x = 5"]), reply("retry", &["0"]),
+        reply("eval", &["r"]), reply("done", &["r is 0."]),
+    ]);
+    let l = line_of(&a, 3, "retry 0");
+    assert!(!l.contains("not offered") && !l.contains("refused"), "{l}");
+    assert!(line_of(&a, 4, "eval r").contains("= 0"), "{}", a[5]);
+}
+
+/// Verification 5: `raise 1 ValueError('no')`: a try/except ValueError
+/// around the call (in frame 1) catches it.
+#[test]
+#[ignore = "awaits implementer2 P6c ROM"]
+fn p6c_raise_1_is_caught_by_the_try_around_the_call() {
+    let _serial = serial();
+    let (a, _) = steering_session(vec![
+        reply("exec", F),
+        reply("exec", &["try:", "    r = f(0)", "except ValueError as e:", "    r = 'caught ' + str(e)"]),
+        reply("raise", &["1", "ValueError('no')"]),
+        reply("eval", &["r"]), reply("done", &["It was caught."]),
+    ]);
+    let l = line_of(&a, 2, "raise 1 ValueError('no')");
+    assert!(!l.contains("not offered") && !l.contains("refused") && !l.contains("raised"), "{l}");
+    assert!(line_of(&a, 3, "eval r").contains("= 'caught no'"), "{}", a[4]);
+}
+
+/// Verification 5: finally blocks in discarded frames run exactly once, and
+/// frame N's own finally runs.
+#[test]
+#[ignore = "awaits implementer2 P6c ROM"]
+fn p6c_finallys_in_discarded_frames_run_exactly_once() {
+    let _serial = serial();
+    let (a, _) = steering_session(vec![
+        reply("exec", &["log = []", "def f(x):", "    try:", "        return 1 // x", "    finally:", "        log.append('f')",
+            "def g(x):", "    try:", "        return f(x) + 100", "    finally:", "        log.append('g')"]),
+        reply("exec", &["r = g(0)"]),
+        reply("return", &["1", "9"]),
+        reply("eval", &["(r, log)"]), reply("done", &["Each finally ran once."]),
+    ]);
+    let l = line_of(&a, 2, "return 1 9");
+    assert!(!l.contains("not offered") && !l.contains("refused"), "{l}");
+    assert!(line_of(&a, 3, "eval (r, log)").contains("= (9, ['f', 'g'])"), "{}", a[4]);
+}
+
+/// Mailbox #56 (a): a bare raise in a discarded frame's finally continues
+/// the steer: `return 1 9` still lands, the finally ran once, and the
+/// session goes on.
+#[test]
+#[ignore = "awaits implementer2 P6c ROM"]
+fn p6c_a_bare_raise_in_a_discarded_finally_continues_the_steer() {
+    let _serial = serial();
+    let (a, e) = steering_session(vec![
+        reply("exec", &["log = []", "def f():", "    try:", "        1 // 0", "    finally:", "        log.append(1)", "        raise",
+            "def g():", "    return f() + 100"]),
+        reply("exec", &["r = g()"]),
+        reply("return", &["1", "9"]),
+        reply("eval", &["(r, log)"]), reply("done", &["r is 9."]),
+    ]);
+    let l = line_of(&a, 2, "return 1 9");
+    assert!(!l.contains("not offered") && !l.contains("refused") && !l.contains("cancelled"), "{l}");
+    assert!(line_of(&a, 3, "eval (r, log)").contains("= (9, [1])"), "{}", a[4]);
+    assert_eq!(e, honeycrisp::slot::pythia::http::SessionEnd::Done("r is 9.".into()));
+}
+
+/// Mailbox #56 (b): a raise in a discarded frame's finally replaces the
+/// steer; ordinary handlers apply, with the original as its context, and
+/// the token's flags are cleared (the context can be raised and caught).
+#[test]
+#[ignore = "awaits implementer2 P6c ROM"]
+fn p6c_a_raise_in_a_discarded_finally_replaces_the_steer_and_clears_the_token() {
+    let _serial = serial();
+    let (a, _) = steering_session(vec![
+        reply("exec", &["def f():", "    try:", "        1 // 0", "    finally:", "        raise ValueError('v')",
+            "def g():", "    global c", "    try:", "        f()", "    except ValueError as v:", "        c = v.__context__",
+            "        return 7"]),
+        // g's except ValueError means 1 // 0 isn't uncaught: the catch filter pauses at it.
+        reply("catch", &["ZeroDivisionError"]),
+        reply("exec", &["r = g()"]),
+        reply("return", &["1", "9"]),
+        reply("exec", &["try:", "    raise c", "except ZeroDivisionError:", "    ok = 1"]),
+        reply("eval", &["(r, ok)"]), reply("done", &["r is 7."]),
+    ]);
+    assert!(a[3].contains("Paused: ZeroDivisionError"), "{}", a[3]);
+    let l = line_of(&a, 3, "return 1 9");
+    assert!(!l.contains("not offered") && !l.contains("refused"), "{l}");
+    assert!(line_of(&a, 5, "eval (r, ok)").contains("= (7, 1)"), "{}", a[6]);
+}
+
+/// Mailbox #56 (c): a pause on a StopIteration raised uncaught in a
+/// generator's body; `return 1 5` to the frame above the generator returns
+/// 5, with no RuntimeError (PEP 479 doesn't touch the token).
+#[test]
+#[ignore = "awaits implementer2 P6c ROM"]
+fn p6c_return_above_a_generator_paused_on_stopiteration_has_no_runtimeerror() {
+    let _serial = serial();
+    let (a, _) = steering_session(vec![
+        reply("exec", &["def gen():", "    raise StopIteration", "    yield 1", "def h():", "    return next(gen())"]),
+        reply("exec", &["r = h()"]),
+        reply("return", &["1", "5"]),
+        reply("eval", &["r"]), reply("done", &["r is 5."]),
+    ]);
+    assert!(a[2].contains("Paused: StopIteration"), "{}", a[2]);
+    let l = line_of(&a, 2, "return 1 5");
+    assert!(!l.contains("not offered") && !l.contains("refused") && !l.contains("RuntimeError"), "{l}");
+    assert!(line_of(&a, 3, "eval r").contains("= 5"), "{}", a[4]);
+}
