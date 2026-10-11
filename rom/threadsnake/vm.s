@@ -314,6 +314,7 @@ vm_ops: .word op_load_const & $FFFF, op_load_global & $FFFF
         .word op_push_exc & $FFFF, op_pop_except & $FFFF
         .word op_exc_match & $FFFF, op_finally & $FFFF
         .word op_end_finally & $FFFF, op_pop_finally & $FFFF
+        .word op_frame_in & $FFFF, op_frame_out & $FFFF
         .assert * - vm_ops = OP_COUNT * 2, "an opcode without a handler"
 
 ; Advance vm_ip by 1, 2 or 3 and dispatch.
@@ -1384,7 +1385,16 @@ s_and:  .byte "and ",0
 ; The code a Pythia EXEC or EVAL ran is done (pythia.s): no more capture,
 ; and its errors are no longer its result.
 op_pydone:
-        lda ts_flags
+        lda f:pz_mode           ; a steer's run: the paused EXEC's code is
+        beq @n                  ; done (pause.s)
+        lda vm_fp
+        cmp f:pz_bnd
+        bne @n
+        lda vm_fp+2
+        cmp f:pz_bnd+2
+        bne @n
+        jml px_trap_done
+@n:     lda ts_flags
         and #$FFFF-TSF_PYCAP
         sta ts_flags
         lda #$0000

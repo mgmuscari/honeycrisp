@@ -1,0 +1,1455 @@
+; =====================================================================
+; Pythia's pauses (docs/design/pythia-palimpsest.md P6), in bank $FC:
+; an uncaught error in the agent's EXEC or EVAL stops before it unwinds,
+; its chain parked, and serve() runs on above it (trigger (a), P6a).
+;
+; "Uncaught" is decided without running anything (px_scan): no except
+; clause around the instruction in progress in any frame from the raise
+; to the EXEC's code frame (the boundary: the frame whose caller is the
+; one that called <py>(EXEC), py_drv). Then (px_pause) the VM context is
+; parked as a unit (px_old: the chain top, with its IP and SP saved in
+; it, vm_gens, ds_list, the depth, the EXEC's capture state, vm_exc and
+; the exception: CX_*), the host hears PAUSED (open) and the EXEC's
+; RESULT says PAUSED, and serve() starts afresh (ts_serve) above it,
+; through its own entry: nothing of the parked chain is discarded.
+;
+; The agent then asks FRAMES (the driver builds it with <py>(PY_PAUSE)
+; and <py>(PY_FRAME, i): frames numbered from 0, the innermost live, to
+; the boundary, prelude frames hidden) and steers. unwind
+; (<py>(PY_STEER)): PAUSED (close), the driver's own chain parked in
+; px_new, the paused chain restored and the raise carried on as if there
+; had been no pause (the exception marked never to pause again); when it
+; leaves the EXEC's code frame (the unwinder, ex_unwind) or that code
+; ends (PYDONE), the run is over: the chain's generators and sorts go
+; (vm_discard), px_new comes back, and <py>(PY_STEER) returns (value,
+; ExecResult) for the STEER's RESULT. A fresh raise during the run may
+; pause again; then it returns (PAUSED, ExecResult).
+;
+; A session that ends with a pause open (its serve() returns, Ctrl-C,
+; an error in the driver) unwinds it too, quietly (PZM_QUIET), then >>>.
+; One pause at a time; an error in the agent's code while one is open is
+; that code's result, as before.
+; =====================================================================
+
+; ---- deciding ---------------------------------------------------------------------
+
+; Carry set when nothing would catch ex_cur before it leaves the EXEC's
+; code frame: pz_bnd = that frame. Carry clear when an except clause
+; stands in the way (or the chain has no such frame).
+; Entry A16 I16; exit A16 I16. A, X, Y, m0, p0-p2 clobbered.
+px_scan:
+        lda vm_fp
+        sta p0
+        lda vm_fp+2
+        sta p0+2
+        lda vm_ip               ; the running frame: at vm_ip
+        sec
+        sbc vm_bc
+        sta m0
+@l:     ldy #FR_CODE            ; p1: its code
+        lda [p0],y
+        sta p1
+        ldy #FR_CODE+2
+        lda [p0],y
+        sta p1+2
+        jsr px_excepted
+        bcs @no
+        ldy #FR_PREV            ; its caller's: the one that called <py>?
+        lda [p0],y
+        tax
+        ldy #FR_PREV+2
+        lda [p0],y
+        beq @no                 ; (the base: none)
+        cmp f:py_drv+2
+        bne @up
+        txa
+        cmp f:py_drv
+        beq @bnd
+        lda [p0],y
+        bra @up
+@bnd:   lda p0                  ; the boundary
+        sta f:pz_bnd
+        lda p0+2
+        sta f:pz_bnd+2
+        sec
+        rts
+@up:    sta p0+2                ; on to the caller, in its call
+        stx p0
+        jsr px_key
+        sta m0
+        bra @l
+@no:    clc
+        rts
+
+; A = where the suspended frame p0 is in its code (bytecode offset): the
+; instruction before its saved FR_IP. (px_key0: at FR_IP, the running
+; one's.)
+; Entry A16 I16; exit A16 I16. A, Y, p1 clobbered.
+px_key: jsr px_key0
+        dec a
+        rts
+px_key0:
+        ldy #FR_CODE
+        lda [p0],y
+        sta p1
+        ldy #FR_CODE+2
+        lda [p0],y
+        sta p1+2
+        ldy #CO_BC
+        lda [p1],y
+        pha
+        ldy #FR_IP
+        lda [p0],y
+        sec
+        sbc 1,s
+        ply
+        rts
+
+; Carry set when code p1, at offset m0, is inside an except clause's
+; try body: an EXK_EXCEPT entry around it, or around the entry around
+; it (its parents).
+; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
+px_excepted:
+        ldy #CO_EXTAB
+        lda [p1],y
+        clc
+        adc p1
+        sta p2
+        lda p1+2
+        sta p2+2
+        lda [p2]
+        tax                     ; entries
+        lda p2                  ; (p2: the first)
+        clc
+        adc #2
+        sta p2
+@l:     dex
+        bmi @no
+        lda m0
+        cmp [p2]
+        bcc @n
+        ldy #2
+        cmp [p2],y
+        bcc @in
+@n:     lda p2
+        clc
+        adc #10
+        sta p2
+        bra @l
+@in:    ldy #6                  ; around it: its kind, then its parents'
+        lda [p2],y
+        xba
+        and #$00FF
+        cmp #EXK_EXCEPT
+        beq @yes
+        ldy #8
+        lda [p2],y
+        cmp #$FFFF
+        beq @no
+        sta m1                  ; parent k: at table + 2 + 10k
+        asl a
+        asl a
+        adc m1
+        asl a
+        pha
+        ldy #CO_EXTAB
+        lda [p1],y
+        clc
+        adc #2
+        adc 1,s
+        ply
+        clc
+        adc p1
+        sta p2
+        bra @in
+@yes:   sec
+        rts
+@no:    clc
+        rts
+
+; ---- parking --------------------------------------------------------------------
+
+; Park the running context in the record at px_old + X (X = 0: px_old,
+; CX_SIZE: px_new): its top frame keeps its IP and SP (FR_IP, FR_SP);
+; then the VM has no frame, generators, sorts, EXEC or exception state.
+; Entry A16 I16; exit A16 I16. A, Y clobbered.
+cx_park:
+        lda vm_ip
+        sec
+        sbc vm_co
+        ldy #FR_IP
+        sta [vm_fp],y
+        lda vm_sp
+        sec
+        sbc vm_fp
+        ldy #FR_SP
+        sta [vm_fp],y
+        lda vm_fp
+        sta f:px_old+CX_FP,x
+        lda vm_fp+2
+        sta f:px_old+CX_FP+2,x
+        lda f:vm_gens
+        sta f:px_old+CX_GENS,x
+        lda f:vm_gens+2
+        sta f:px_old+CX_GENS+2,x
+        lda f:ds_list
+        sta f:px_old+CX_DS,x
+        lda f:ds_list+2
+        sta f:px_old+CX_DS+2,x
+        lda f:vm_exc
+        sta f:px_old+CX_VMEXC,x
+        lda f:vm_exc+2
+        sta f:px_old+CX_VMEXC+2,x
+        lda f:py_drv
+        sta f:px_old+CX_DRV,x
+        lda f:py_drv+2
+        sta f:px_old+CX_DRV+2,x
+        lda vm_depth
+        sta f:px_old+CX_DEPTH,x
+        lda vm_limit
+        sta f:px_old+CX_LIMIT,x
+        lda f:py_inexec
+        sta f:px_old+CX_INEXEC,x
+        lda ts_flags
+        and #TSF_PYCAP
+        sta f:px_old+CX_FLAGS,x
+        lda f:py_errat
+        sta f:px_old+CX_ERRAT,x
+        lda f:py_seq
+        sta f:px_old+CX_SEQ,x
+        lda f:py_kind
+        sta f:px_old+CX_KIND,x
+        lda #$0000              ; and the VM has none of it
+        sta vm_fp
+        sta vm_fp+2
+        sta f:vm_gens
+        sta f:vm_gens+2
+        sta f:ds_list
+        sta f:ds_list+2
+        sta f:vm_exc+2
+        sta vm_depth
+        sta f:py_inexec
+        lda #C_NONE
+        sta f:vm_exc
+        lda ts_flags
+        and #$FFFF-TSF_PYCAP
+        sta ts_flags
+        rts
+
+; Restore the context parked at px_old + X: its frames run again from
+; their top's FR_IP and FR_SP; the record is empty after.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+cx_restore:
+        lda f:px_old+CX_FP,x
+        sta vm_fp
+        lda f:px_old+CX_FP+2,x
+        sta vm_fp+2
+        lda f:px_old+CX_GENS,x
+        sta f:vm_gens
+        lda f:px_old+CX_GENS+2,x
+        sta f:vm_gens+2
+        lda f:px_old+CX_DS,x
+        sta f:ds_list
+        lda f:px_old+CX_DS+2,x
+        sta f:ds_list+2
+        lda f:px_old+CX_VMEXC,x
+        sta f:vm_exc
+        lda f:px_old+CX_VMEXC+2,x
+        sta f:vm_exc+2
+        lda f:px_old+CX_DRV,x
+        sta f:py_drv
+        lda f:px_old+CX_DRV+2,x
+        sta f:py_drv+2
+        lda f:px_old+CX_DEPTH,x
+        sta vm_depth
+        lda f:px_old+CX_LIMIT,x
+        sta vm_limit
+        lda f:px_old+CX_INEXEC,x
+        sta f:py_inexec
+        lda f:px_old+CX_ERRAT,x
+        sta f:py_errat
+        lda f:px_old+CX_SEQ,x
+        sta f:py_seq
+        lda f:px_old+CX_KIND,x
+        sta f:py_kind
+        lda ts_flags
+        and #$FFFF-TSF_PYCAP
+        ora f:px_old+CX_FLAGS,x
+        sta ts_flags
+        lda #$0000              ; (the record: empty)
+        sta f:px_old+CX_FP,x
+        sta f:px_old+CX_FP+2,x
+        jsl gen_into_l          ; (gens.s: vm_co, vm_ip, vm_sp from the frame)
+        rts
+
+; ---- pausing --------------------------------------------------------------------
+
+; ex_cur pauses (unwind.s ex_pausing): the chain parked (px_old), the
+; host told (PAUSED, open). From the agent's EXEC under serve(): its
+; RESULT says PAUSED (the output so far, the error's line), and serve()
+; starts again above the chain. From a steer's run (PZM_RET): the steer
+; gets (PAUSED, that ExecResult) instead.
+; Entry A16 I16 (from $FE, DBR any). Never returns.
+px_pause:
+        phk
+        plb
+        ldx #$0000
+        jsr cx_park
+        lda f:ex_cur
+        sta f:px_old+CX_EXC
+        lda f:ex_cur+2
+        sta f:px_old+CX_EXC+2
+        lda #$0000
+        sta f:ex_cur
+        sta f:ex_cur+2
+        lda #1                  ; open: trigger 0 (the agent's code) + 1
+        sta f:pz_open
+        jsr px_note
+        jsr px_errline          ; (the error's line in cap_buf: cap_n)
+        lda f:pz_mode
+        cmp #PZM_RET
+        beq @ret
+        jsr px_result_paused
+        jml ts_serve_l          ; (unwind.s)
+@ret:   lda #$0000              ; (the steer's run is over: its context
+        sta f:pz_mode           ; is parked again, and the driver's back)
+        lda #1                  ; (PAUSED, ExecResult)
+        jmp px_back
+
+; The PAUSED note for the pause just opened: trigger, frames, the line
+; and function of frame 0, the class and the message.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+px_note:
+        jsr mb_begin
+        lda f:pz_open
+        dec a
+        jsr mb_put              ; trigger
+        jsr px_count
+        jsr px_putw             ; frames
+        lda #0
+        jsr px_frame            ; p1: frame 0 (there is one: the boundary)
+        jsr px_line
+        jsr px_putw             ; its line
+        lda f:px_old+CX_EXC     ; the class
+        sta t0
+        lda f:px_old+CX_EXC+2
+        sta t0+2
+        ldy #EX_CLASS
+        lda [t0],y
+        sec
+        sbc #C_EXC
+        lsr a
+        tax
+        lda f:ex_cname,x
+        jsr px_putcz
+        stz cap_n               ; the message: str(e), captured
+        lda ts_flags
+        ora #TSF_CAPTURE
+        sta ts_flags
+        jsr ex_print_str
+        lda ts_flags
+        and #$FFFF-TSF_CAPTURE
+        sta ts_flags
+        jsr px_putcap
+        lda #0                  ; frame 0's function
+        jsr px_frame
+        jsr px_fname
+        jsr px_putname
+        lda #PY_OP_PAUSED
+        jmp mb_end
+PY_OP_PAUSED = $0B
+
+; The PAUSED note with no payload: the pause has closed.
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+px_close_note:
+        jsr mb_begin
+        lda #PY_OP_PAUSED
+        jmp mb_end
+
+; cap_buf = the line ex_cur would print uncaught (px_old's exception).
+; Entry A16 I16; exit A16 I16. A, X, Y, p2, m0 clobbered.
+px_errline:
+        lda f:px_old+CX_EXC
+        sta t0
+        lda f:px_old+CX_EXC+2
+        sta t0+2
+        stz cap_n
+        lda ts_flags
+        ora #TSF_CAPTURE
+        sta ts_flags
+        jsr ex_print_line
+        lda ts_flags
+        and #$FFFF-TSF_CAPTURE
+        sta ts_flags
+        rts
+
+; The paused EXEC's RESULT: its seq, executed, PAUSED, and an ExecResult
+; of the output so far (the capture), no repr, and the error's line
+; (cap_buf), cut to fit as py_report cuts them.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+px_result_paused:
+        jsr mb_begin
+        lda f:px_old+CX_SEQ
+        jsr px_putw
+        lda #0                  ; executed
+        jsr mb_put
+        lda #PAUSED_VALUE
+        jsr mb_put
+        jsr px_outlen           ; the output: as much as fits with the line
+        pha
+        jsr px_putw
+        jsr pc_ptr
+        ldx #0
+@o:     txa
+        cmp 1,s
+        beq @od
+        txy
+        iny
+        iny
+        iny
+        iny
+        iny
+        iny
+        lda [p2],y
+        jsr mb_put
+        inx
+        bra @o
+@od:    pla
+        lda #0                  ; no repr
+        jsr px_putw
+        jsr px_putcap           ; the error's line
+        lda #4                  ; RESULT
+        jmp mb_end
+PAUSED_VALUE = 1
+
+; A = how much of the capture fits in a RESULT with the line in cap_buf.
+; Entry A16 I16; exit A16 I16. Y, p2 clobbered.
+px_outlen:
+        lda #PY_PAYLOAD-4-6
+        sec
+        sbc cap_n
+        bcs @r
+        lda #0
+@r:     sta m0
+        jsr pc_len
+        cmp m0
+        bcc @x
+        lda m0
+@x:     rts
+
+; The word A into the request (low byte first).
+; Entry A16 I16; exit A16 I16. A clobbered.
+px_putw:
+        pha
+        jsr mb_put
+        pla
+        xba
+        jmp mb_put
+
+; A field of the zero-terminated name at $FE:A: its length, its bytes.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+px_putcz:
+        tax
+        ldy #0
+@n:     lda f:ex_cname & $FF0000,x
+        and #$00FF
+        beq @len
+        inx
+        iny
+        bra @n
+@len:   phy                     ; its length
+        txa
+        sec
+        sbc 1,s
+        pha                     ; its start
+        lda 3,s
+        jsr px_putw
+        plx
+        ply
+@c:     tya
+        beq @x
+        lda f:ex_cname & $FF0000,x
+        jsr mb_put
+        inx
+        dey
+        bra @c
+@x:     rts
+
+; A field of cap_buf's cap_n characters.
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+px_putcap:
+        lda cap_n
+        cmp #PY_PAYLOAD-64      ; (a long message: cut)
+        bcc @n
+        lda #PY_PAYLOAD-64
+@n:     pha
+        jsr px_putw
+        ldx #0
+@c:     txa
+        cmp 1,s
+        beq @x
+        lda f:cap_buf,x
+        jsr mb_put
+        inx
+        bra @c
+@x:     pla
+        rts
+
+; A field of name A ($FFFF: "<module>").
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+px_putname:
+        cmp #$FFFF
+        bne @nm
+        lda #s_module & $FFFF
+        jmp px_putcz
+@nm:    asl a
+        asl a
+        tax
+        lda f:nm_entries+2,x    ; its length
+        pha
+        lda f:nm_entries,x      ; its text
+        tax
+        lda 1,s
+        jsr px_putw
+        ply
+@c:     tya
+        beq @x
+        lda f:nm_text & $FF0000,x
+        jsr mb_put
+        inx
+        dey
+        bra @c
+@x:     rts
+
+; ---- the frames ------------------------------------------------------------------
+
+; A = how many frames the pause numbers (0 .. the EXEC's code frame,
+; prelude frames hidden).
+; Entry A16 I16; exit A16 I16. A, X, Y, m1, p0-p2 clobbered.
+px_count:
+        lda #$FFFF
+        jsr px_frame            ; (past the last: m1 counts down from $FFFF)
+        lda #$FFFF
+        sec
+        sbc m1
+        rts
+
+; p1 = the pause's visible frame A (0: the innermost), carry set; carry
+; clear when there is none (m1: $FFFF less how many there are, for
+; px_count). m1+2 = 1 when it is the chain's top (its line at FR_IP).
+; Entry A16 I16; exit A16 I16. A, X, Y, p0, p2 clobbered.
+px_frame:
+        sta m1
+        lda f:px_old+CX_FP
+        sta p1
+        lda f:px_old+CX_FP+2
+        sta p1+2
+        lda #1
+        sta m1+2
+@l:     jsr px_hidden
+        bcs @skip
+        lda m1
+        beq @yes
+        dec m1
+@skip:  lda p1                  ; the boundary: no more
+        cmp f:pz_bnd
+        bne @on
+        lda p1+2
+        cmp f:pz_bnd+2
+        beq @no
+@on:    ldy #FR_PREV
+        lda [p1],y
+        tax
+        ldy #FR_PREV+2
+        lda [p1],y
+        beq @no
+        sta p1+2
+        stx p1
+        stz m1+2
+        bra @l
+@yes:   sec
+        rts
+@no:    clc
+        rts
+
+; Carry set when frame p1's code is the prelude's (hidden): its name
+; starts with '<' and is not <lambda> or <genexpr>. A = its name index
+; ($FFFF: none, module code).
+; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
+px_hidden:
+        jsr px_fname
+        cmp #$FFFF
+        beq @vis
+        cmp f:nm_lambda
+        beq @vis
+        cmp f:nm_genexpr
+        beq @vis
+        pha
+        asl a
+        asl a
+        tax
+        lda f:nm_entries,x
+        tax
+        lda f:nm_text & $FF0000,x
+        and #$00FF
+        cmp #'<'
+        bne @v1
+        pla
+        sec
+        rts
+@v1:    pla
+@vis:   clc
+        rts
+
+; A = the name index of frame p1's function ($FFFF: module code); p2 =
+; its code.
+; Entry A16 I16; exit A16 I16. A, Y clobbered.
+px_fname:
+        ldy #FR_CODE
+        lda [p1],y
+        sta p2
+        ldy #FR_CODE+2
+        lda [p1],y
+        sta p2+2
+        ldy #CO_NAME
+        lda [p2],y
+        beq @mod
+        lsr a
+        lsr a
+        rts
+@mod:   lda #$FFFF
+        rts
+
+; A = frame p1's line: its entry on the paused exception's traceback,
+; where the exception arrived in it (mailbox #20); else where it stands
+; (m1+2: 1 when it is the chain's top, at FR_IP; else at FR_IP - 1).
+; Entry A16 I16; exit A16 I16. A, X, Y, m0, m1, t0 clobbered (p1 kept).
+px_line:
+        lda f:px_old+CX_EXC
+        sta t0
+        lda f:px_old+CX_EXC+2
+        sta t0+2
+        ldy #EX_TB
+        lda [t0],y
+        tax
+        ldy #EX_TB+2
+        lda [t0],y
+@tb:    beq @here               ; (None: the end)
+        sta t0+2
+        stx t0
+        ldy #8                  ; (frame, line, the rest)
+        lda [t0],y
+        cmp p1
+        bne @tn
+        ldy #10
+        lda [t0],y
+        cmp p1+2
+        bne @tn
+        ldy #12
+        lda [t0],y
+        lsr a
+        rts
+@tn:    ldy #16
+        lda [t0],y
+        tax
+        ldy #18
+        lda [t0],y
+        bra @tb
+@here:  lda p1
+        sta p0
+        lda p1+2
+        sta p0+2
+        lda m1+2
+        pha
+        jsr px_key0             ; (p1: its code)
+        ply
+        bne @top
+        dec a
+@top:   tax
+        jsr co_line
+        tay
+        lda p0                  ; (p1 back)
+        sta p1
+        lda p0+2
+        sta p1+2
+        tya
+        rts
+
+; ---- <py>(PY_PAUSE) and <py>(PY_FRAME, i) ------------------------------------------
+
+; () None, or the open pause: (class, message, trigger, frames).
+py_pause:
+        lda f:pz_open
+        bne @open
+        jmp py_none
+@open:  lda f:gc_tmpn
+        pha
+        lda f:px_old+CX_EXC     ; the class's name
+        sta t0
+        lda f:px_old+CX_EXC+2
+        sta t0+2
+        ldy #EX_CLASS
+        lda [t0],y
+        sec
+        sbc #C_EXC
+        lsr a
+        tax
+        lda f:ex_cname,x
+        tax
+        jsl str_cstr_l
+        jsr px_hold_r0
+        lda f:px_old+CX_EXC     ; the message: str(e)
+        sta t0
+        lda f:px_old+CX_EXC+2
+        sta t0+2
+        stz cap_n
+        lda ts_flags
+        ora #TSF_CAPTURE
+        sta ts_flags
+        jsr ex_print_str
+        lda ts_flags
+        and #$FFFF-TSF_CAPTURE
+        sta ts_flags
+        jsl ts_str_cap_l
+        jsr px_hold_r0
+        lda #4
+        jsl tp_new_l
+        jsr px_put2             ; (class, message: the two holds)
+        lda f:pz_open
+        dec a
+        ldy #16
+        jsr px_tint
+        jsr px_count
+        ldy #20
+        jsr px_tint
+        pla
+        sta f:gc_tmpn
+        jmp fc_p0_r0
+
+; (i) None, or the pause's frame i: (function, line, flags, [(name,
+; value)]) (flags: b0 a generator's frame, b1 the EXEC's code frame),
+; the locals bound, cells by their value.
+py_frame:
+        lda #1
+        jsr fc_arg
+        lda t0
+        lsr a
+        bcc @none
+        lda t0+2
+        bne @none
+        lda f:pz_open
+        beq @none
+        lda t0
+        lsr a
+        jsr px_frame
+        bcs @yes
+@none:  jmp py_none
+@yes:   lda f:gc_tmpn
+        pha                     ; 3,s: the holds at entry
+        lda m1+2
+        pha                     ; 1,s: the chain's top?
+        lda p1                  ; the frame, held
+        sta p0
+        lda p1+2
+        sta p0+2
+        jsr fc_hold
+        jsr px_fname            ; its function's name
+        cmp #$FFFF
+        bne @nm
+        ldx #s_module & $FFFF
+        jsl str_cstr_l
+        bra @hn
+@nm:    jsl nm_str_l
+@hn:    jsr px_hold_r0
+        lda #0                  ; its locals: a list
+        jsl ls_new_l
+        jsr fc_hold
+        jsr px_locals
+        lda #4                  ; the tuple: (name, line, flags, locals)
+        jsl tp_new_l
+        lda f:gc_tmpn
+        tax
+        lda f:gc_tmp-8,x        ; (the name: under the list)
+        ldy #8
+        sta [p0],y
+        lda f:gc_tmp-6,x
+        ldy #10
+        sta [p0],y
+        lda f:gc_tmp-4,x        ; the list
+        ldy #20
+        sta [p0],y
+        lda f:gc_tmp-2,x
+        ldy #22
+        sta [p0],y
+        lda f:gc_tmp-12,x       ; the frame
+        sta p1
+        lda f:gc_tmp-10,x
+        sta p1+2
+        lda 1,s
+        sta m1+2
+        lda p0
+        pha
+        lda p0+2
+        pha
+        jsr px_line             ; its line
+        ply
+        sty p0+2
+        ply
+        sty p0
+        ldy #12
+        jsr px_tint
+        jsr px_fname            ; flags: a generator's, the boundary
+        ldy #CO_FLAGS
+        lda [p2],y
+        and #CF_GEN
+        beq @ng
+        lda #1
+@ng:    tax
+        lda p1
+        cmp f:pz_bnd
+        bne @nb
+        lda p1+2
+        cmp f:pz_bnd+2
+        bne @nb
+        inx
+        inx
+@nb:    txa
+        ldy #16
+        jsr px_tint
+        pla
+        pla
+        sta f:gc_tmpn
+        jmp fc_p0_r0
+
+; The locals of frame p1 (held three back: frame, name, list) into the
+; list (the newest hold): (name, value) for each bound one, its free
+; variables' too; a cell by its value; a comprehension's hidden ones not.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+px_locals:
+        jsr px_lframe           ; p2: its code
+        ldy #CO_NLOCALS
+        lda [p2],y
+        and #$00FF
+        sta m0                  ; locals
+        ldy #CO_NFREE
+        lda [p2],y
+        and #$00FF
+        clc
+        adc m0
+        sta m0+2                ; with the free variables
+        lda #$0000
+@l:     cmp m0+2
+        bcc @one
+        rts
+@one:   pha                     ; 1,s: slot i
+        jsr px_lframe
+        lda 1,s                 ; its name
+        cmp m0
+        bcs @free
+        asl a
+        pha
+        ldy #CO_NCONSTS
+        lda [p2],y
+        asl a
+        asl a
+        adc #CO_CONSTS
+        adc 1,s
+        ply
+        tay
+        lda [p2],y
+        bra @nm
+@free:  sec                     ; a free variable: from its table (after
+        sbc m0                  ; the constants, the local names and the
+        asl a                   ; qualname's)
+        asl a
+        pha
+        ldy #CO_NQUAL
+        lda [p2],y
+        and #$00FF
+        clc
+        adc m0
+        asl a
+        pha
+        ldy #CO_NCONSTS
+        lda [p2],y
+        asl a
+        asl a
+        adc #CO_CONSTS
+        adc 1,s
+        ply
+        clc
+        adc 1,s
+        ply
+        tay
+        lda [p2],y
+@nm:    bit #$8000              ; hidden
+        bne @next
+        sta m1                  ; its value: [frame + FR_LOCALS + 4i]
+        lda 1,s
+        asl a
+        asl a
+        adc #FR_LOCALS
+        tay
+        lda [p1],y
+        sta t0
+        iny
+        iny
+        lda [p1],y
+        sta t0+2
+        ora t0
+        beq @next               ; unbound
+        jsr px_cellv            ; (a cell: its value)
+        lda t0
+        ora t0+2
+        beq @next
+        lda t0+2                ; (name, value)
+        pha
+        lda t0
+        pha
+        lda m1
+        jsl nm_str_l
+        jsr px_hold_r0
+        lda #2
+        jsl tp_new_l
+        jsr px_put1             ; (the name: the newest hold, dropped)
+        pla
+        ldy #12
+        sta [p0],y
+        pla
+        ldy #14
+        sta [p0],y
+        lda p0
+        sta t1
+        lda p0+2
+        sta t1+2
+        jsr pg_list             ; p1: the list (the newest hold)
+        jsl ls_append_l
+@next:  pla
+        inc a
+        brl @l
+
+; p1 = the frame held three back (pg_list's list is the newest, the
+; name under it, the frame under that); p2 = its code.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+px_lframe:
+        lda f:gc_tmpn
+        tax
+        lda f:gc_tmp-12,x
+        sta p1
+        lda f:gc_tmp-10,x
+        sta p1+2
+        ldy #FR_CODE
+        lda [p1],y
+        sta p2
+        ldy #FR_CODE+2
+        lda [p1],y
+        sta p2+2
+        rts
+
+; t0 = the value in t0 if it is a cell (0: unbound), else t0 as it is.
+; Entry A16 I16; exit A16 I16. A, Y clobbered.
+px_cellv:
+        lda t0+2
+        beq @x
+        lda t0
+        and #$0003
+        bne @x
+        lda [t0]
+        and #$00FF
+        cmp #TY_CELL
+        bne @x
+        ldy #4
+        lda [t0],y
+        tax
+        ldy #6
+        lda [t0],y
+        sta t0+2
+        stx t0
+@x:     rts
+
+; Hold r0 (a new object) / put the newest hold into the tuple p0 at +8
+; (px_put1) and drop it / the two newest at +8 and +12 (px_put2).
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+px_hold_r0:
+        lda r0
+        sta p0
+        lda r0+2
+        sta p0+2
+        jmp fc_hold
+px_put2:
+        lda f:gc_tmpn
+        tax
+        lda f:gc_tmp-8,x
+        ldy #8
+        sta [p0],y
+        lda f:gc_tmp-6,x
+        ldy #10
+        sta [p0],y
+        lda f:gc_tmp-4,x
+        ldy #12
+        sta [p0],y
+        lda f:gc_tmp-2,x
+        ldy #14
+        sta [p0],y
+        rts
+px_put1:
+        lda f:gc_tmpn
+        tax
+        lda f:gc_tmp-4,x
+        ldy #8
+        sta [p0],y
+        lda f:gc_tmp-2,x
+        ldy #10
+        sta [p0],y
+        jmp fc_drop
+
+; The int A (0-65535) into the tuple p0's cell at Y.
+; Entry A16 I16; exit A16 I16. A, Y clobbered.
+px_tint:
+        asl a
+        ora #$0001
+        sta [p0],y
+        iny
+        iny
+        lda #$0000
+        rol a
+        sta [p0],y
+        rts
+
+
+; ---- steering ---------------------------------------------------------------------
+
+; (act, seq) a steer of the open pause: act 0, unwind (the only one until
+; P6c). Returns (value, ExecResult) when the run is over (see above); the
+; driver answers the STEER with them.
+py_steer:
+        lda #2                  ; the STEER's seq: the run's results' too
+        jsr fc_arg
+        lda t0+2
+        lsr a
+        lda t0
+        ror a
+        pha
+        jsr px_close_note       ; PAUSED (closed), before any result
+        lda #$0000
+        sta f:pz_open
+        lda f:bi_base           ; the driver's chain waits for the run's
+        sec                     ; end, the steer's slot its place (vm_ip
+        sbc vm_fp               ; is past the call)
+        sta f:px_new+CX_BASE
+        ldx #CX_SIZE
+        jsr cx_park
+        lda #PZM_RET
+        sta f:pz_mode
+        pla
+        sta f:px_old+CX_SEQ
+; Restore the paused chain and carry its raise on, never to pause again
+; (pz_mode says how the run ends). The capture starts empty, with 30 s.
+; Entry A16 I16. Never returns.
+px_unwind:
+        lda f:px_old+CX_EXC
+        sta f:ex_cur
+        sta t0
+        lda f:px_old+CX_EXC+2
+        sta f:ex_cur+2
+        sta t0+2
+        ldy #EX_FLAGS
+        lda [t0],y
+        ora #EXF_NOPAUSE
+        sta [t0],y
+        ldx #$0000
+        jsr cx_restore
+        jsr pc_ptr
+        lda p2+2
+        beq @nc
+        lda #$0000
+        ldy #4
+        sta [p2],y
+@nc:    lda #$0000
+        sta f:py_ticks
+        jml ex_unwind           ; (unwind.s: from the top frame's IP)
+
+; A session ended with a pause open (py_atprompt, at >>>): it unwinds
+; quietly, then >>> (the host was told it closed). The VM runs on the
+; native stack as it is now.
+; Entry A16 I16. Never returns.
+px_endunwind:
+        phk
+        plb
+        lda #$0000
+        sta f:pz_open
+        lda #PZM_QUIET
+        sta f:pz_mode
+        tsc
+        sta vm_s0
+        bra px_unwind
+
+; ---- the run's end ------------------------------------------------------------------
+
+; The steer's run left the EXEC's code frame by a raise (ex_cur): its
+; line, printed (and so captured), ends the ExecResult.
+; Entry A16 I16 (from $FE). Never returns.
+px_trap_err:
+        phk
+        plb
+        lda f:pz_mode
+        cmp #PZM_QUIET
+        beq @quiet
+        jsr pc_len              ; the error's line starts here
+        sta f:py_errat
+        lda f:ex_cur
+        sta t0
+        lda f:ex_cur+2
+        sta t0+2
+        jsr ex_print_line
+        lda #$0000
+        sta f:ex_cur
+        sta f:ex_cur+2
+        jsr px_exres_err
+        lda #10                 ; (its newline: on the screen only)
+        jsr px_putc_out
+        lda #0
+        jmp px_back
+@quiet: lda f:ex_cur            ; at >>>: the line, as an uncaught one's
+        sta t0
+        lda f:ex_cur+2
+        sta t0+2
+        jsr ex_print_line
+        lda #10
+        jsl ts_putc_l
+        jml ts_repl
+
+; The steer's run ended the EXEC's code (PYDONE: an EVAL's repr on the
+; stack): its ExecResult, the output and the repr.
+; Entry A16 I16 (from $FE). Never returns.
+px_trap_done:
+        phk
+        plb
+        lda f:pz_mode
+        cmp #PZM_QUIET
+        bne @r
+        jml ts_repl
+@r:     lda #0                  ; (no repr)
+        sta t0
+        sta t0+2
+        lda f:py_kind
+        cmp #CU_EVAL
+        bne @nv
+        lda vm_sp
+        sec
+        sbc #4
+        sta p2
+        lda vm_sp+2
+        sta p2+2
+        lda [p2]
+        sta t0
+        ldy #2
+        lda [p2],y
+        sta t0+2
+@nv:    jsr px_exres_repr
+        lda #0
+; The run is over with the ExecResult r0 (A: its RESULT's value): the
+; paused chain's generators finished and its sorts back (vm_discard),
+; and the driver's chain runs on: <py>(PY_STEER) returns (A, r0).
+; Entry A16 I16. Never returns.
+px_back:
+        pha
+        lda r0
+        sta p0
+        lda r0+2
+        sta p0+2
+        jsr fc_hold
+        jsl vm_discard_l
+        lda ts_flags
+        and #$FFFF-TSF_PYCAP
+        sta ts_flags
+        lda #$0000
+        sta f:py_inexec
+        sta f:pz_mode
+        lda #2                  ; (value, ExecResult)
+        jsl tp_new_l
+        pla
+        ldy #8
+        jsr px_tint
+        lda f:gc_tmpn
+        tax
+        lda f:gc_tmp-4,x
+        ldy #12
+        sta [p0],y
+        lda f:gc_tmp-2,x
+        ldy #14
+        sta [p0],y
+        ldx #CX_SIZE            ; the driver's chain
+        jsr cx_restore
+        lda f:px_old+CX_SIZE+CX_BASE
+        clc
+        adc vm_fp
+        sta vm_sp
+        lda vm_fp+2
+        sta vm_sp+2
+        jsr fc_p0_r0
+        jsl vm_push_r0_l
+        lda #$0000
+        sta f:gc_tmpn
+        jml vm_next_l
+
+; The character A to the screen, not the capture.
+; Entry A16 I16; exit A16 I16. A clobbered.
+px_putc_out:
+        pha
+        lda ts_flags
+        and #$FFFF-TSF_PYCAP
+        sta ts_flags
+        pla
+        jsl ts_putc_l
+        rts
+
+; r0 = an ExecResult of the capture: the output up to py_errat and the
+; error after it (px_exres_err); or all of it as output and the repr t0
+; (0: none) (px_exres_repr). Cut to fit a RESULT, as py_result cuts.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+px_exres_err:
+        lda f:py_errat
+        bra px_exres
+px_exres_repr:
+        jsr pc_len
+px_exres:
+        sta m0                  ; where the output ends
+        jsr pc_len              ; the error: m0 .. the end
+        sec
+        sbc m0
+        bcs @e
+        lda #0
+@e:     sta m0+2
+        lda #PR_ROOM            ; what fits: the error first, then the
+        sec                     ; repr, then the output
+        sbc m0+2
+        bcs @r1
+        lda #0
+        sta m0+2
+@r1:    sta m1                  ; room left
+        lda #0
+        ldx t0+2
+        beq @nr
+        jsr pr_rlen
+        cmp m1
+        bcc @nr
+        lda m1
+@nr:    sta m1+2                ; the repr's length
+        lda m1
+        sec
+        sbc m1+2
+        cmp m0
+        bcc @o
+        lda m0
+@o:     pha                     ; 1,s: the output's length
+        clc
+        adc m1+2
+        adc m0+2
+        adc #6
+        jsl str_new_l
+        jsr fc_hold
+        ldy #6
+        lda 1,s                 ; output
+        jsr pr_word
+        tax
+        jsr pc_ptr
+        lda #6
+        sta m1
+@oc:    cpx #0
+        beq @rp
+        phy
+        ldy m1
+        lda [p2],y
+        ply
+        M8
+        sta [p0],y
+        M16
+        iny
+        inc m1
+        dex
+        bra @oc
+@rp:    lda m1+2                ; repr
+        jsr pr_word
+        tax
+        lda #6
+        sta m1
+@rc:    cpx #0
+        beq @er
+        phy
+        ldy m1
+        lda [t0],y
+        ply
+        M8
+        sta [p0],y
+        M16
+        iny
+        inc m1
+        dex
+        bra @rc
+@er:    lda m0+2                ; error
+        jsr pr_word
+        tax
+        lda m0
+        clc
+        adc #6
+        sta m1
+@ec:    cpx #0
+        beq @x
+        phy
+        ldy m1
+        lda [p2],y
+        ply
+        M8
+        sta [p0],y
+        M16
+        iny
+        inc m1
+        dex
+        bra @ec
+@x:     pla
+        jsr fc_drop
+        jmp fc_p0_r0
+
+; ---- an EXEC or EVAL in a pause's frame ------------------------------------------
+
+; FRAME_IN: the pause's frame py_tfr's locals and free variables' cells
+; into this frame's same slots (trys.s cp_frame_begin made its code so);
+; where this code made a slot a cell (a function inside it uses it) and
+; the frame's value isn't one, the value goes into that cell.
+; Entry A16 I16; exit A16 I16. A, Y, t0, t1, t3, p2 clobbered.
+px_frame_in:
+        jsr px_slots
+@l:     cpy t1
+        bcs @x
+        jsr px_tval             ; t0: the frame's, t3: this one's
+        jsr px_t3cell
+        bcc @plain
+        jsr px_t0cell
+        bcs @plain
+        phy                     ; into this one's cell
+        ldy #4
+        lda t0
+        sta [t3],y
+        ldy #6
+        lda t0+2
+        sta [t3],y
+        ply
+        bra @n
+@plain: lda t0
+        sta [vm_fp],y
+        iny
+        iny
+        lda t0+2
+        sta [vm_fp],y
+        dey
+        dey
+@n:     iny
+        iny
+        iny
+        iny
+        bra @l
+@x:     rts
+
+; FRAME_OUT: this frame's locals back into the pause's frame, but where
+; that one holds a cell (shared with this one already); a cell of this
+; code's gives its value.
+; Entry A16 I16; exit A16 I16. A, Y, t0, t1, t3, p2 clobbered.
+px_frame_out:
+        jsr px_slots
+@l:     cpy t1
+        bcs @x
+        jsr px_tval
+        jsr px_t0cell
+        bcs @n                  ; the frame's own cell: shared
+        jsr px_t3cell
+        bcc @v
+        phy                     ; this one's cell: its value
+        ldy #4
+        lda [t3],y
+        tax
+        ldy #6
+        lda [t3],y
+        sta t3+2
+        stx t3
+        ply
+@v:     lda t3
+        sta [p2],y
+        iny
+        iny
+        lda t3+2
+        sta [p2],y
+        dey
+        dey
+@n:     iny
+        iny
+        iny
+        iny
+        bra @l
+@x:     rts
+
+; p2 = the pause's frame (py_tfr); Y = the first slot, t1 = past this
+; frame's last (its code's locals: the frame's locals and free cells).
+; Entry A16 I16; exit A16 I16. A clobbered.
+px_slots:
+        lda f:py_tfr
+        sta p2
+        lda f:py_tfr+2
+        sta p2+2
+        ldy #CO_NLOCALS
+        lda [vm_co],y
+        and #$00FF
+        asl a
+        asl a
+        adc #FR_LOCALS
+        sta t1
+        ldy #FR_LOCALS
+        rts
+
+; t0 = the pause frame's slot Y, t3 = this frame's.
+; Entry A16 I16; exit A16 I16. A clobbered (Y kept).
+px_tval:
+        lda [p2],y
+        sta t0
+        lda [vm_fp],y
+        sta t3
+        iny
+        iny
+        lda [p2],y
+        sta t0+2
+        lda [vm_fp],y
+        sta t3+2
+        dey
+        dey
+        rts
+
+; Carry set when t0 (px_t0cell) / t3 (px_t3cell) is a cell object.
+; Entry A16 I16; exit A16 I16. A clobbered (Y kept).
+px_t0cell:
+        lda t0+2
+        beq @no
+        lda t0
+        and #$0003
+        bne @no
+        lda [t0]
+        and #$00FF
+        cmp #TY_CELL
+        beq @yes
+@no:    clc
+        rts
+@yes:   sec
+        rts
+px_t3cell:
+        lda t3+2
+        beq @no
+        lda t3
+        and #$0003
+        bne @no
+        lda [t3]
+        and #$00FF
+        cmp #TY_CELL
+        beq @yes
+@no:    clc
+        rts
+@yes:   sec
+        rts

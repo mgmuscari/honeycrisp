@@ -280,7 +280,10 @@ PY_SEND    = 9              ; (op, payload) a request
 PY_GLOBALS = 10             ; () [(name, value)] of the session's globals
 PY_LASTOUT = 11             ; () what the last EXEC printed
 PY_REPR    = 12             ; (value) its repr, cut at 60 characters (STATE's)
-PY_OPS     = 13
+PY_PAUSE   = 13             ; () None, or the open pause (pause.s)
+PY_FRAME   = 14             ; (i) its frame i
+PY_STEER   = 15             ; (act, seq) steer it: (value, ExecResult)
+PY_OPS     = 16
 
 bi_py:  lda bi_argc
         beq @bad
@@ -302,7 +305,8 @@ py_ops: .word py_ns & $FFFF, py_load & $FFFF, py_set & $FFFF
         .word py_attach & $FFFF, py_detach & $FFFF, py_ex & $FFFF
         .word py_ev & $FFFF, py_result & $FFFF, py_wait & $FFFF
         .word py_send & $FFFF, py_globals & $FFFF, py_lastout & $FFFF
-        .word py_repr & $FFFF
+        .word py_repr & $FFFF, py_pause & $FFFF, py_frame & $FFFF
+        .word py_steer & $FFFF
         .assert * - py_ops = PY_OPS * 2, "a <py> op without its routine"
 
 py_ns:  lda f:pl_tab+PL_PYNS*4+2
@@ -398,6 +402,12 @@ py_ex:  lda #CU_MODULE|CU_PYDONE  ; T3-HOOK
         bra pe_go
 py_ev:  lda #CU_EVAL|CU_PYDONE
 pe_go:  pha
+        and #$FFFF-CU_PYDONE    ; (its kind, and the frame that called: a
+        sta f:py_kind           ; pause's boundary is the code's frame,
+        lda vm_fp               ; this one's callee: pause.s)
+        sta f:py_drv
+        lda vm_fp+2
+        sta f:py_drv+2
         lda #2                  ; the proposal's seq (an int cell)
         jsr fc_arg
         lda t0+2
@@ -419,11 +429,37 @@ pe_go:  pha
         lda ts_flags
         ora #TSF_PYCAP
         sta ts_flags
-        lda #1
+        lda bi_argc             ; a pause's frame (P6: pause.s), or
+        cmp #4                  ; the session's globals
+        bcc @glob
+        lda #3
+        jsr fc_arg
+        lda t0+2                ; (an int up to 65535)
+        lsr a
+        lda t0
+        ror a
+        cmp #$FFFF
+        beq @glob
+        jsr px_frame
+        bcc @glob               ; (the driver asks only for one there is)
+        lda p1
+        sta f:py_tfr
+        lda p1+2
+        sta f:py_tfr+2
+        ldy #FR_CODE
+        lda [p1],y
+        sta f:cp_frame
+        ldy #FR_CODE+2
+        lda [p1],y
+        sta f:cp_frame+2
+@glob:  lda #1
         jsr fc_arg
         pla
         ldx #e_execarg1 & $FFFF
         jsr ex_code
+        lda #$0000              ; (compiled: no frame for the next)
+        sta f:cp_frame
+        sta f:cp_frame+2
         jmp ex_tail
 
 ; (repr or None): the result's data, an ExecResult: the capture (cut to
@@ -1008,19 +1044,40 @@ py_driver:
         .byte "def <drv>():",10
         .byte "    def send(op, data):",10
         .byte "        <py>(9, op, data)",10
-        .byte "    def reply(seq, verdict, data):",10
-        .byte "        send(4, chr(seq & 255) + chr(seq >> 8) + chr(verdict) + chr(0) + data)",10
+        .byte "    def reply(seq, verdict, data, value=0):",10
+        .byte "        send(4, chr(seq & 255) + chr(seq >> 8) + chr(verdict) + chr(value) + data)",10
         .byte "    def handle(f):",10
         .byte "        seq, op, flags, p = f",10
         .byte "        if op == 130:",10
         .byte "            k = ord(p[0])",10
-        .byte "            if k == 7:",10
-        .byte "                <py>(5, p[3:], seq)",10
-        .byte "                reply(seq, 0, <py>(7, None))",10
-        .byte "            elif k == 8:",10
-        .byte "                reply(seq, 0, <py>(7, <py>(6, p[3:], seq)))",10
+        .byte "            if k == 7 or k == 8:",10
+        .byte "                fr = ord(p[1]) + 256 * ord(p[2])",10
+        .byte "                if fr != 65535 and not <py>(13):",10
+        .byte "                    reply(seq, 1, '', 4)",10
+        .byte "                elif fr != 65535 and <py>(14, fr) is None:",10
+        .byte "                    reply(seq, 1, '', 5)",10
+        .byte "                elif k == 7:",10
+        .byte "                    if fr == 65535 and <py>(13):",10
+        .byte "                        <py>(15, 0, seq)",10
+        .byte "                    <py>(5, p[5:], seq, fr)",10
+        .byte "                    reply(seq, 0, <py>(7, None))",10
+        .byte "                else:",10
+        .byte "                    reply(seq, 0, <py>(7, <py>(6, p[5:], seq, fr)))",10
         .byte "            elif k == 9:",10
         .byte "                reply(seq, 0, state())",10
+        .byte "            elif k == 10:",10
+        .byte "                if <py>(13):",10
+        .byte "                    reply(seq, 0, frames())",10
+        .byte "                else:",10
+        .byte "                    reply(seq, 1, '', 4)",10
+        .byte "            elif k == 11:",10
+        .byte "                if not <py>(13):",10
+        .byte "                    reply(seq, 1, '', 4)",10
+        .byte "                elif ord(p[1]):",10
+        .byte "                    reply(seq, 1, '', 6)",10
+        .byte "                else:",10
+        .byte "                    v, d = <py>(15, 0, seq)",10
+        .byte "                    reply(seq, 0, d, v)",10
         .byte "            else:",10
         .byte "                reply(seq, 1, '')",10
         .byte "        elif op == 129:",10
@@ -1061,6 +1118,34 @@ py_driver:
         .byte "                room -= len(e)",10
         .byte "                n += 1",10
         .byte "        return chr(total & 255) + chr(total >> 8) + chr(n & 255) + chr(n >> 8) + g + rest",10
+        .byte "    def frames():",10
+        .byte "        cls, msg, trig, total = <py>(13)",10
+        .byte "        head = f16(cls) + f16(msg) + chr(trig) + chr(total & 255) + chr(total >> 8)",10
+        .byte "        room = 2031 - len(head)",10
+        .byte "        body = ''",10
+        .byte "        n = 0",10
+        .byte "        while n < total:",10
+        .byte "            fn, line, fl, locs = <py>(14, n)",10
+        .byte "            e = f16(fn) + chr(line & 255) + chr(line >> 8) + chr(fl) + chr(len(locs) & 255) + chr(len(locs) >> 8)",10
+        .byte "            if len(e) + 2 > room:",10
+        .byte "                break",10
+        .byte "            room -= len(e) + 2",10
+        .byte "            lb = ''",10
+        .byte "            g = 0",10
+        .byte "            for name, v in locs:",10
+        .byte "                le = f16(name) + f16(repr(type(v))[8:-2]) + f16(<py>(12, v))",10
+        .byte "                if len(le) > room:",10
+        .byte "                    break",10
+        .byte "                lb += le",10
+        .byte "                room -= len(le)",10
+        .byte "                g += 1",10
+        .byte "            body += e + chr(g & 255) + chr(g >> 8) + lb",10
+        .byte "            n += 1",10
+        .byte "        return head + chr(n & 255) + chr(n >> 8) + body",10
+        .byte "    def done():",10
+        .byte "        if <py>(13):",10
+        .byte "            <py>(15, 0, 0)",10
+        .byte "        <py>(4)",10
         .byte "    def serve():",10
         .byte "        <py>(3)",10
         .byte "        poke(0xC0CA, 0)",10
@@ -1070,7 +1155,7 @@ py_driver:
         .byte "            if f[1] == 131 or f[1] == 129 and f[2] & 1:",10
         .byte "                if f[1] == 129:",10
         .byte "                    print()",10
-        .byte "                <py>(4)",10
+        .byte "                done()",10
         .byte "                return",10
         .byte "    def ask(prompt):",10
         .byte "        <py>(3)",10
@@ -1100,7 +1185,7 @@ py_driver:
         .byte "                print('pythia: card error', ord(f[3][0]))",10
         .byte "                break",10
         .byte "            handle(f)",10
-        .byte "        <py>(4)",10
+        .byte "        done()",10
         .byte "    def ns():",10
         .byte "        return serve()",10
         .byte "    ns.serve = serve",10

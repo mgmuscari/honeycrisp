@@ -1593,8 +1593,8 @@ mod tests {
         // Full control is Palimpsest's alone (mailbox #41): this driver runs
         // no code, so a posted EXEC, EVAL or STATE gets verdict 1.
         use crate::slot::pythia::{backend::Event, Action};
-        let ev = vec![Event::Propose(Action::Exec { source: b"x = 1".to_vec() }),
-            Event::Propose(Action::Eval { source: b"x".to_vec() }), Event::Propose(Action::State)];
+        let ev = vec![Event::Propose(Action::Exec { frame: crate::slot::pythia::GLOBALS, source: b"x = 1".to_vec() }),
+            Event::Propose(Action::Eval { frame: crate::slot::pythia::GLOBALS, source: b"x".to_vec() }), Event::Propose(Action::State)];
         let (mut m, got) = mouse_machine(ev);
         let mut steps = Vec::new();
         for _ in 0..20 { m.run_frame(); steps.push(pump(&mut m, 4)); }
@@ -1641,7 +1641,7 @@ mod tests {
         // Mailbox #59: code planted in one session can stand in for the
         // driver in the next one started without a reset: tell the user.
         use crate::slot::pythia::{backend::Event, Action};
-        let (mut m, _) = mouse_machine(vec![Event::Propose(Action::Exec { source: b"x = 1".to_vec() })]);
+        let (mut m, _) = mouse_machine(vec![Event::Propose(Action::Exec { frame: crate::slot::pythia::GLOBALS, source: b"x = 1".to_vec() })]);
         assert_eq!(carried_notice(&m, 4), None, "nothing posted yet");
         for _ in 0..5 { m.run_frame(); pump(&mut m, 4); }
         assert_eq!(carried_notice(&m, 4), Some(CARRIED_FULL_CONTROL), "a session posted code");

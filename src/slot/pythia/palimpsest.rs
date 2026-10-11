@@ -9,7 +9,7 @@
 //! an action (`look`), for graphics.
 
 use super::machine::{Config, Env, Observation, Outcome, Profile, Step};
-use super::{Action, ExecResult, FramesResult, StateResult, SteerAct, PAUSED, frame_flag, pause_refusal, trigger};
+use super::{Action, ExecResult, FramesResult, StateResult, SteerAct, GLOBALS, PAUSED, frame_flag, pause_refusal, trigger};
 
 /// What only the Palimpsest target does.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -166,12 +166,12 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
         Ok(Outcome::Record(match act {
             CodeAct::Exec(source) => {
                 let head = first_line(&source);
-                match env.propose(Action::Exec { source: source.into_bytes() })? {
+                match env.propose(Action::Exec { frame: GLOBALS, source: source.into_bytes() })? {
                     (0, value, data) => format!("exec {head}: {}", resumed(value, &data, false)),
                     (v, why, _) => format!("exec {head}: {}", refused(v, why)),
                 }
             }
-            CodeAct::Eval(e) => match env.propose(Action::Eval { source: e.clone().into_bytes() })? {
+            CodeAct::Eval(e) => match env.propose(Action::Eval { frame: GLOBALS, source: e.clone().into_bytes() })? {
                 (0, value, data) => format!("eval {e}: {}", resumed(value, &data, true)),
                 (v, why, _) => format!("eval {e}: {}", refused(v, why)),
             },
@@ -424,7 +424,7 @@ mod tests {
             let r = |output: &str, repr: &str, error: &str| ExecResult {
                 output: output.into(), repr: repr.into(), error: error.into() }.encode();
             Ok(match a {
-                Action::Exec { source } => {
+                Action::Exec { source, .. } => {
                     let s = String::from_utf8(source).unwrap();
                     if s == "g()" {
                         // g calls breakpoint(): a pause inside the agent's EXEC.
@@ -448,7 +448,7 @@ mod tests {
                         None => (0, 0, r("", "", "NameError: name 'nope' is not defined")),
                     }
                 }
-                Action::Eval { source } => {
+                Action::Eval { source, .. } => {
                     let s = String::from_utf8(source).unwrap();
                     match self.globals.iter().find(|(n, _)| *n == s) {
                         Some((_, v)) => (0, 0, r("", v, "")),
@@ -735,4 +735,3 @@ mod tests {
         assert_eq!(env.asked.len(), 3, "the session went on after the steer");
     }
 }
-

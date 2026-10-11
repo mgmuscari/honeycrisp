@@ -50,6 +50,10 @@ ts_init:
         sta f:ex_cur
         sta f:ex_cur+2
         sta f:vm_exc+2
+        sta f:pz_open           ; (no pause, nothing parked: pause.s)
+        sta f:pz_mode
+        sta f:px_old+CX_FP+2
+        sta f:px_new+CX_FP+2
         lda #C_NONE
         sta f:vm_exc
         jsr nm_init
@@ -165,6 +169,7 @@ ts_vmreset:
         sta f:ex_cur
         sta f:ex_cur+2
         sta f:vm_exc+2
+        sta f:pz_mode           ; (no steer runs)
         lda #C_NONE
         sta f:vm_exc
         rts
@@ -215,7 +220,10 @@ ts_serve:
 py_atprompt:
         lda f:py_live
         beq @x
-        M8
+        lda f:pz_open           ; a pause open: the host hears it close
+        beq @np                 ; (pause.s), and it unwinds below
+        jsl px_close_note_l
+@np:    M8
         lda f:PY_IOSEL          ; (the window: slot 4's)
         lda #0                  ; page 0: the request
         sta f:PY_DEV+3
@@ -237,7 +245,10 @@ py_atprompt:
         M16
         lda #$0000
         sta f:py_live
-@x:     rts
+@x:     lda f:pz_open           ; a pause the session left open: it
+        beq @r                  ; unwinds now, quietly, then >>>
+        jml px_endunwind
+@r:     rts
 ; CANCEL's frame: seq, op 3, flags (header version 1), no payload, the
 ; empty payload's CRC ($FFFF).
 py_cancel: .word $FFFF, $1003, 0, $FFFF
@@ -489,8 +500,10 @@ ts_clear_native:
         sta f:bin_inpl
         sta f:rs_op
         sta f:bi_kwc
-        sta f:tc_fn             ; (no tail call, no keyed sort)
-        sta f:tc_fn+2
+        sta f:tc_fn             ; (no tail call, no keyed sort, no compile
+        sta f:tc_fn+2           ; in a pause's frame)
+        sta f:cp_frame
+        sta f:cp_frame+2
         sta f:srt_kp
         sta f:srt_kp+2
         stz cap_n
@@ -645,6 +658,7 @@ exn_genexit: .byte "GeneratorExit",0
 ea_names: .byte 4,"args", 5,"value", 11,"__context__", 9,"__cause__"
         .byte 13,"__traceback__", 20,"__suppress_context__"
 e_exkw: .byte "TypeError: ",1,"() takes no keyword arguments",0
+s_module: .byte "<module>",0     ; (module code's name: pause.s)
 
 e_memory: .byte "MemoryError",0
 e_locals: .byte "SyntaxError: a function has more than 255 local variables (Threadsnake's limit)",0

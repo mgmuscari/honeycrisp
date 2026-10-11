@@ -261,11 +261,13 @@ pub enum Action {
     ToolboxCall { call: u16, params: Vec<u8> },
     /// Move the pointer to (x, y) in display pixels, button state.
     MouseTo { x: u16, y: u16, button: bool },
-    /// Run Threadsnake statements in the session's globals; the verdict's
-    /// data is an `ExecResult`.
-    Exec { source: Vec<u8> },
-    /// Evaluate a Threadsnake expression; `ExecResult::repr` has its repr.
-    Eval { source: Vec<u8> },
+    /// Run Threadsnake statements in the session's globals (`frame` =
+    /// `GLOBALS`) or in an open pause's frame (P6); the verdict's data is
+    /// an `ExecResult`.
+    Exec { frame: u16, source: Vec<u8> },
+    /// Evaluate a Threadsnake expression, as EXEC; `ExecResult::repr` has
+    /// its repr.
+    Eval { frame: u16, source: Vec<u8> },
     /// The session's state: its globals with their types and reprs, the
     /// last output, the display mode, the text page; the verdict's data is
     /// a `StateResult`.
@@ -313,6 +315,10 @@ pub mod frame_flag {
     pub const BASE: u8 = 0x02;
 }
 
+/// EXEC's and EVAL's frame index for the session's globals (P6: frame
+/// indexes are u16, mailbox #7).
+pub const GLOBALS: u16 = 0xFFFF;
+
 /// A RESULT's value byte for EXEC, EVAL and STEER: the code raised and is
 /// parked in a pause; its `ExecResult` holds the error line and the output
 /// so far.
@@ -357,7 +363,8 @@ impl Action {
     /// 1 READ_MEM addr24 len16 · 2 WRITE_MEM addr24 len16 data ·
     /// 3 SOFT_SWITCH addr16 rw(0 read, 1 write) value · 4 KEY_INJECT key ·
     /// 5 TOOLBOX_CALL call16 params · 6 MOUSE_TO x16 y16 button ·
-    /// 7 EXEC len16 source · 8 EVAL len16 source · 9 STATE
+    /// 7 EXEC frame16 len16 source · 8 EVAL frame16 len16 source · 9 STATE ·
+    /// 10 FRAMES · 11 STEER act frame16 len16 source · 12 CATCH len16 names
     pub fn encode(&self) -> Vec<u8> {
         let a24 = |a: u32| [a as u8, (a >> 8) as u8, (a >> 16) as u8];
         match self {
@@ -374,8 +381,12 @@ impl Action {
             Action::MouseTo { x, y, button } => {
                 [&[6][..], &x.to_le_bytes(), &y.to_le_bytes(), &[*button as u8]].concat()
             }
-            Action::Exec { source } => [&[7][..], &(source.len() as u16).to_le_bytes(), source].concat(),
-            Action::Eval { source } => [&[8][..], &(source.len() as u16).to_le_bytes(), source].concat(),
+            Action::Exec { frame, source } => {
+                [&[7][..], &frame.to_le_bytes(), &(source.len() as u16).to_le_bytes(), source].concat()
+            }
+            Action::Eval { frame, source } => {
+                [&[8][..], &frame.to_le_bytes(), &(source.len() as u16).to_le_bytes(), source].concat()
+            }
             Action::State => vec![9],
             Action::Frames => vec![10],
             Action::Steer { act, frame, source } => {
@@ -388,7 +399,7 @@ impl Action {
     /// The source an EXEC or EVAL runs.
     pub fn source(&self) -> Option<&[u8]> {
         match self {
-            Action::Exec { source } | Action::Eval { source } => Some(source),
+            Action::Exec { source, .. } | Action::Eval { source, .. } => Some(source),
             _ => None,
         }
     }
@@ -1852,18 +1863,20 @@ mod tests {
     #[test]
     fn exec_eval_and_state_encode_and_need_no_capability() {
         // docs/design/pythia-palimpsest.md P2: full control, no grant.
-        assert_eq!(Action::Exec { source: b"x = 6*7".to_vec() }.encode(), [&[7, 7, 0][..], b"x = 6*7"].concat());
-        assert_eq!(Action::Eval { source: b"x".to_vec() }.encode(), vec![8, 1, 0, b'x']);
+        assert_eq!(Action::Exec { frame: GLOBALS, source: b"x = 6*7".to_vec() }.encode(), [&[7, 0xFF, 0xFF, 7, 0][..], b"x = 6*7"].concat());
+        assert_eq!(Action::Eval { frame: GLOBALS, source: b"x".to_vec() }.encode(), vec![8, 0xFF, 0xFF, 1, 0, b'x']);
+        // P6: a pause's frame, u16 (mailbox #7)
+        assert_eq!(Action::Eval { frame: 0x0102, source: b"x".to_vec() }.encode(), vec![8, 2, 1, 1, 0, b'x']);
         assert_eq!(Action::State.encode(), vec![9]);
         let mut s = System::new(vec![0xEE; 0x2_0000], 2);
         s.reset();
-        let echo = Echo::scripted([Event::Propose(Action::Exec { source: b"print(1)".to_vec() })]);
+        let echo = Echo::scripted([Event::Propose(Action::Exec { frame: GLOBALS, source: b"print(1)".to_vec() })]);
         s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(echo))));
         s.write(0x00_C02D, 0x10);
         s.write(0x00_C0C4, 0xFF);
         s.slots[4].as_mut().unwrap().tick(0);
         let f = page1(&mut s);
-        assert_eq!((f[2], f[HEADER], f[HEADER + 1]), (op::PROPOSE, 7, 8), "posted with no CAPS grant");
+        assert_eq!((f[2], f[HEADER], f[HEADER + 3]), (op::PROPOSE, 7, 8), "posted with no CAPS grant");
     }
 
     #[test]
@@ -1895,7 +1908,7 @@ mod tests {
         let mut s = System::new(vec![0xEE; 0x2_0000], 2);
         s.reset();
         let src = b"while True: pass".to_vec();
-        let echo = Echo::scripted([Event::Propose(Action::Eval { source: src.clone() })]);
+        let echo = Echo::scripted([Event::Propose(Action::Eval { frame: GLOBALS, source: src.clone() })]);
         let card = Pythia::with_backend(4, Box::new(echo));
         let audit = card.audit();
         s.insert_card(4, Box::new(card));
@@ -1925,7 +1938,7 @@ mod tests {
         for (pending, forge) in [(true, false), (true, true), (false, false)] {
             let mut s = System::new(vec![0xEE; 0x2_0000], 2);
             s.reset();
-            let echo = Echo::scripted([Event::Propose(Action::Exec { source: b"while True: poke(0xC010, 0)".to_vec() })]);
+            let echo = Echo::scripted([Event::Propose(Action::Exec { frame: GLOBALS, source: b"while True: poke(0xC010, 0)".to_vec() })]);
             s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(echo))));
             s.write(0x00_C02D, 0x10);
             s.slots[4].as_mut().unwrap().tick(0);
@@ -1982,8 +1995,8 @@ mod tests {
         // Mailbox #35: refused because the card is KILLED, whatever the caps.
         let mut s = System::new(vec![0xEE; 0x2_0000], 2);
         s.reset();
-        let echo = Echo::scripted([Event::Propose(Action::Exec { source: b"1".to_vec() }),
-            Event::Propose(Action::Eval { source: b"1".to_vec() }), Event::Propose(Action::State)]);
+        let echo = Echo::scripted([Event::Propose(Action::Exec { frame: GLOBALS, source: b"1".to_vec() }),
+            Event::Propose(Action::Eval { frame: GLOBALS, source: b"1".to_vec() }), Event::Propose(Action::State)]);
         let card = Pythia::with_backend(4, Box::new(echo));
         let audit = card.audit();
         s.insert_card(4, Box::new(card));

@@ -40,6 +40,7 @@ rom_files!(
     "threadsnake/pythia.s",
     "threadsnake/iters_fc.s",
     "threadsnake/exc.s",
+    "threadsnake/pause.s",
     "threadsnake/seam_fd.s",
     // bank $FD
     "threadsnake/lexer.s",

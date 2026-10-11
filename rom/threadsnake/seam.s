@@ -145,6 +145,15 @@ ts_puts_fd:
         LONG ts_print_repr_l, ts_print_repr
         LONG ts_putc_l, ts_putc
         LONG ts_puts_l, ts_puts
+; ---- into $FE, for pause.s (bank $FC, P6) -----------------------------------------
+
+; Entry A16 I16; exit A16 I16; as the routine each calls.
+        LONG gen_into_l, gen_into
+        LONG vm_push_r0_l, vm_push_r0
+        LONG vm_discard_l, vm_discard
+        LONG ts_putname_l, ts_putname
+        LONG str_cstr_l, str_cstr
+        LONG ts_str_cap_l, ts_str_cap
 ; ts_truth's answer is Z: A = 0 and Z set when false, A = 1 when true.
 ts_truth_l:
         phb
@@ -288,3 +297,7 @@ ts_truth_l:
         LONG ex_inst_l, ex_inst
         LONG ex_match_l, ex_match
         LONG co_line_l, co_line
+        LONG px_scan_l, px_scan
+        LONG px_close_note_l, px_close_note
+        LONG px_frame_in_l, px_frame_in
+        LONG px_frame_out_l, px_frame_out

@@ -334,7 +334,51 @@ gc_roots:
         jsr gc_mark
         plx
         bra @exr
-@exd:
+@exd:   ldx #$0000              ; the parked contexts (pause.s): their
+@px:    phx                     ; cells, and their frames down the chain
+        ldy #CX_CELLS
+@pxc:   dey
+        dey
+        dey
+        dey
+        bmi @pxf
+        phy
+        tya
+        clc
+        adc 3,s
+        tax
+        lda f:px_old,x
+        sta t0
+        lda f:px_old+2,x
+        sta t0+2
+        jsr gc_mark
+        ply
+        bra @pxc
+@pxf:   lda 1,s
+        tax
+        lda f:px_old+CX_FP,x
+        sta t0
+        lda f:px_old+CX_FP+2,x
+@pxl:   beq @pxn
+        sta t0+2
+        sta p1+2
+        lda t0
+        sta p1
+        jsr gc_mark             ; (a frame: its code, its cells to FR_SP)
+        ldy #FR_PREV
+        lda [p1],y
+        sta t0
+        ldy #FR_PREV+2
+        lda [p1],y
+        bra @pxl
+@pxn:   pla
+        clc
+        adc #CX_SIZE
+        cmp #CX_SIZE*2
+        bcs @pxd
+        tax
+        bra @px
+@pxd:
         lda gc_root
         sta t0
         lda gc_root+2

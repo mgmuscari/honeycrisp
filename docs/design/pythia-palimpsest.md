@@ -540,6 +540,53 @@ stack can be 900 deep; `GLOBALS` = `$FFFF`.
     program went on". Otherwise the resumed EXEC's result is recorded,
     and it may pause again.
 
+**As built: P6a's ROM side** (`rom/threadsnake/pause.s`, in `$FC`;
+hooks in `unwind.s`, `vm.s`, `repl.s`, `gc.s`; the driver in
+`pythia.s`).
+- **Deciding:** `ex_unwind` asks first (`ex_pausing`): in an agent's EXEC
+  or EVAL (`py_inexec`), with no pause open, not a MemoryError, not one a
+  pause let go (EXF_NOPAUSE), `px_scan` walks from the raise to the
+  boundary (the frame whose caller called `<py>(EXEC)`: `py_drv`) and
+  looks each frame's instruction up in its exception table, following
+  parents; an EXCEPT entry anywhere means it isn't uncaught. Nothing runs.
+- **Parking:** one record per context (`px_old`, `px_new`: CX_*): the
+  top frame (its IP and SP saved in its FR_IP and FR_SP), `vm_gens`,
+  `ds_list`, `vm_exc`, `py_drv`, the depth and limit, `py_inexec`,
+  TSF_PYCAP, `py_errat`, the seq, the code's kind, and the exception. The
+  GC roots both records and their frames down FR_PREV. The pause sends
+  PAUSED (open), then the EXEC's RESULT (PAUSED; the output so far and
+  the error's line), and starts `serve()` afresh through `ts_serve`,
+  never `ts_vmreset` on the parked chain.
+- **Natives:** `<py>(13)` the open pause (class, message, trigger,
+  frames); `<py>(14, i)` frame i (function, line, flags, [(name,
+  value)]); `<py>(15, act, seq)` a steer. The driver builds FRAMES from
+  them with the bounded repr, as STATE. Frames are numbered from the
+  innermost live one to the boundary; prelude frames (a name starting
+  with `<`, but `<lambda>` and `<genexpr>`) are hidden. A frame's line is
+  its traceback entry's (where the exception arrived, mailbox #20), else
+  where it stands.
+- **A steer's run (unwind):** PAUSED (close) first; the driver's chain is
+  parked in `px_new` (its `<py>` call's slot kept), the paused chain
+  restored and its raise carried on, the exception marked never to pause
+  again. The run ends where it leaves the EXEC's code frame
+  (`ex_unwind`'s not-found branch) or that code finishes (PYDONE); then
+  the chain's generators and sorts go (`vm_discard`), `px_new` comes back
+  and `<py>(15)` returns (value, ExecResult): the STEER's RESULT, under its
+  own seq. A fresh raise during the run may pause again: then it returns
+  PAUSED.
+- **EXEC/EVAL in frame N:** compiled in frame mode (`trys.s`): the unit's
+  locals are N's locals and free variables in N's order, N's cells are
+  cells, every other name is a global. FRAME_IN copies N's values in;
+  FRAME_OUT copies them back before PYDONE and, through a cleanup entry,
+  on a raise. Refusals: no pause, 4; no such frame, 5; a steer other than
+  unwind, 6 (until P6c).
+- **Lifecycle:** an EXEC at `$FFFF` unwinds an open pause first (its
+  outcome dropped); a session that ends with one open (its last TOKENS,
+  Ctrl-C, an error in the driver) unwinds it: from the driver (`done()`),
+  or at `>>>` (`py_atprompt`: PAUSED close, then the parked raise runs
+  on to its line, quietly). An error in the agent's code while a pause is
+  open is that code's result.
+
 **Order.**
 1. **P6a, after T3 U2:** trigger (a), FRAMES, eval/exec in a frame, and
    unwind.

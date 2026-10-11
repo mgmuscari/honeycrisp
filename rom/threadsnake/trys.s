@@ -323,6 +323,7 @@ cp_calllike:
         .byte 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1
         .byte 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 1, 1
         .byte 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0
+        .byte 0, 0
         .assert * - cp_calllike = OP_COUNT, "an opcode without its call-like flag"
         .assert OP_CALL = 17 && OP_SEND = 59 && OP_STAR_EXTEND = 50, "cp_calllike's order"
 
@@ -925,4 +926,168 @@ cp_parents:
         adc #10
         sta t0
         bra @i
+@x:     rts
+
+; ---- an EXEC or EVAL in a pause's frame (P6, pythia.s) ----------------------------
+
+; cp_frame = that frame's code: the unit's locals are its locals and its
+; free variables, in its frame's order, and its cells are cells here
+; (cp_frame_cells); any other name is a global. FRAME_IN copies the
+; frame's values in first; FRAME_OUT, before PYDONE (cp_pydone) and in a
+; cleanup entry for a raise (cp_frame_end), copies them back.
+; Entry A16 I16; exit A16 I16. A, X, Y, p2, cp_n, cp_t clobbered.
+cp_frame_begin:
+        lda f:cp_frame+2
+        beq @x
+        jsr cp_fcode
+        ldy #CO_NLOCALS
+        lda [p2],y
+        and #$00FF
+        sta cp_n                ; its locals
+        ldy #CO_NCONSTS
+        lda [p2],y
+        asl a
+        asl a
+        adc #CO_CONSTS
+        tay                     ; their names
+        ldx cu_loc0
+@l:     lda cp_n
+        beq @q
+        dec cp_n
+        lda [p2],y
+        jsr @add
+        iny
+        iny
+        bra @l
+@q:     sty cp_t                ; past the qualname's names: the free
+        ldy #CO_NQUAL           ; variables' table (name, slot)
+        lda [p2],y
+        and #$00FF
+        asl a
+        clc
+        adc cp_t
+        sta cp_t
+        ldy #CO_NFREE
+        lda [p2],y
+        and #$00FF
+        sta cp_n
+        ldy cp_t
+@f:     lda cp_n
+        beq @in
+        dec cp_n
+        lda [p2],y
+        jsr @add
+        iny
+        iny
+        iny
+        iny
+        bra @f
+@in:    lda #OP_FRAME_IN
+        jsr cp_emit
+        lda cu_code
+        sta f:cp_fspan
+@x:     rts
+@add:   sta f:cp_locals & $FF0000,x
+        inx
+        inx
+        inc cu_nloc
+        rts
+
+; p2 = cp_frame.
+; Entry A16 I16; exit A16 I16. A clobbered.
+cp_fcode:
+        lda f:cp_frame
+        sta p2
+        lda f:cp_frame+2
+        sta p2+2
+        rts
+
+; In a pause's frame (cp_resolve, after it starts afresh): the cells of
+; that frame's code are cells here, and its free variables (after its
+; locals) too.
+; Entry A16 I16; exit A16 I16. A, X, Y, p2, cp_n, cp_t clobbered.
+cp_frame_cells:
+        lda f:cp_frame+2
+        bne @go
+        rts
+@go:    jsr cp_fcode
+        ldy #CO_NCONSTS         ; its cells' slots: after the constants,
+        lda [p2],y              ; the local names, the qualname's and the
+        asl a                   ; free variables' table
+        asl a
+        sta cp_t
+        ldy #CO_NLOCALS
+        lda [p2],y
+        and #$00FF
+        sta cp_n
+        ldy #CO_NQUAL
+        lda [p2],y
+        and #$00FF
+        clc
+        adc cp_n
+        asl a
+        adc cp_t
+        sta cp_t
+        ldy #CO_NFREE
+        lda [p2],y
+        and #$00FF
+        asl a
+        asl a
+        adc cp_t
+        adc #CO_CONSTS
+        tay
+        lda [p2]                ; (Z: no use; keep the flags honest)
+        phy
+        ldy #CO_NCELL
+        lda [p2],y
+        and #$00FF
+        ply
+        sta cp_t                ; how many
+@c:     lda cp_t
+        beq @fr
+        dec cp_t
+        lda [p2],y
+        phy
+        jsr cp_addcell
+        jsr cp_fcode
+        ply
+        iny
+        iny
+        bra @c
+@fr:    ldy #CO_NFREE           ; its free variables: slots nlocals on
+        lda [p2],y
+        and #$00FF
+        sta cp_t
+@fv:    lda cp_t
+        beq @x
+        dec cp_t
+        lda cp_n
+        clc
+        adc cp_t
+        jsr cp_addcell
+        jsr cp_fcode
+        bra @fv
+@x:     rts
+
+; In a pause's frame: the cleanup entry that copies the locals back on a
+; raise (its handler FRAME_OUT, RERAISE, here at the end).
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+cp_frame_end:
+        lda f:cp_frame+2
+        beq @x
+        lda f:cp_fspan
+        sta t0
+        lda f:cp_fspan+2
+        sta t0+2
+        lda cu_code
+        sta t1
+        lda #EXK_CLEANUP<<8     ; (depth 0)
+        sta t1+2
+        jsr cp_ex_add
+        lda #OP_FRAME_OUT
+        jsr cp_emit
+        lda #OP_RERAISE
+        jsr cp_emit
+        lda #1                  ; ([e])
+        jmp cp_stack
 @x:     rts

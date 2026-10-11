@@ -3,7 +3,7 @@
 
 use honeycrisp::cpu::Bus;
 use honeycrisp::slot::pythia::backend::{Echo, Event};
-use honeycrisp::slot::pythia::{status, Action, AuditEntry, AuditLog, Pythia, KILL_KEY};
+use honeycrisp::slot::pythia::{status, Action, AuditEntry, AuditLog, Pythia, GLOBALS, KILL_KEY};
 use honeycrisp::threadsnake::{screen, Repl};
 
 /// A machine at >>> with a card proposing `actions`; `k = 1` set first.
@@ -82,7 +82,7 @@ fn kill_resets(r: &mut Repl, audit: &AuditLog, frames: u64) {
 /// machine, whatever the code does: masking the keyboard, ...
 #[test]
 fn kill_resets_a_session_whose_code_masks_the_keyboard() {
-    let (mut r, audit) = rig(vec![Action::Exec { source: b"while True: poke(0xC010, 0)".to_vec() }]);
+    let (mut r, audit) = rig(vec![Action::Exec { frame: GLOBALS, source: b"while True: poke(0xC010, 0)".to_vec() }]);
     run_typed(&mut r, "while True: poke(0xC010, 0)");
     assert!(audit.entries().iter().any(|e| matches!(e, AuditEntry::Code { kind: 7, .. })), "posted");
     kill_resets(&mut r, &audit, 30);
@@ -91,7 +91,7 @@ fn kill_resets_a_session_whose_code_masks_the_keyboard() {
 /// ... forging the old KILL_ACK (ce02f0b's, now gone) ...
 #[test]
 fn kill_resets_a_session_whose_code_forges_an_ack() {
-    let (mut r, audit) = rig(vec![Action::Exec { source: b"x".to_vec() }]);
+    let (mut r, audit) = rig(vec![Action::Exec { frame: GLOBALS, source: b"x".to_vec() }]);
     run_typed(&mut r, "while True: poke(0xC010, 0); poke(0xC0C9, 0x5A)");
     kill_resets(&mut r, &audit, 30);
 }
@@ -99,7 +99,7 @@ fn kill_resets_a_session_whose_code_forges_an_ack() {
 /// ... or nothing pending at all: an idle full-control session.
 #[test]
 fn kill_resets_an_idle_full_control_session() {
-    let (mut r, audit) = rig(vec![Action::Eval { source: b"1".to_vec() }]);
+    let (mut r, audit) = rig(vec![Action::Eval { frame: GLOBALS, source: b"1".to_vec() }]);
     r.frames(2);
     // the driver's answer (a RESULT for seq 1), written as the driver would
     let s = &mut r.m.sys;
@@ -183,10 +183,10 @@ fn run_until(r: &mut Repl, frames: u64, mut done: impl FnMut(&mut Repl) -> bool)
 }
 
 fn exec(s: &str) -> Action {
-    Action::Exec { source: s.as_bytes().to_vec() }
+    Action::Exec { frame: GLOBALS, source: s.as_bytes().to_vec() }
 }
 fn eval(s: &str) -> Action {
-    Action::Eval { source: s.as_bytes().to_vec() }
+    Action::Eval { frame: GLOBALS, source: s.as_bytes().to_vec() }
 }
 
 /// docs/design/pythia-palimpsest.md, Verification 2: EXEC x = 6*7 then EVAL
@@ -585,4 +585,181 @@ fn monitor_inside_an_exec_is_an_error() {
     let res = results(&seen);
     assert_eq!(ExecResult::decode(&res[0].2).unwrap().error, b"RuntimeError: monitor() needs the keyboard: not inside an agent's exec");
     assert_eq!(ExecResult::decode(&res[1].2).unwrap().repr, b"1");
+}
+
+// ---- P6a: a pause on the agent's uncaught error ---------------------------------
+
+use honeycrisp::slot::pythia::{FramesResult, Pause, PauseFrame, SteerAct};
+
+/// A backend as Script, keeping every PAUSED note the card hands it.
+struct Pausing {
+    script: Script,
+    pauses: Arc<Mutex<Vec<Option<Pause>>>>,
+}
+
+impl Backend for Pausing {
+    fn submit(&mut self, req: Request) { self.script.submit(req) }
+    fn poll(&mut self) -> Option<Event> { self.script.poll() }
+    fn pause(&mut self, p: Option<&Pause>) { self.pauses.lock().unwrap().push(p.cloned()); }
+    fn reset(&mut self) {}
+}
+
+type Pauses = Arc<Mutex<Vec<Option<Pause>>>>;
+
+/// As `driving`, keeping the PAUSED notes too.
+fn pausing(events: Vec<Event>, line: &str) -> (Repl, Seen, Pauses) {
+    let mut r = Repl::boot().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let pauses = Arc::new(Mutex::new(Vec::new()));
+    let script = Script { out: events.into_iter().collect(), answer: b"forty-two".to_vec(), seen: seen.clone() };
+    let card = Pythia::with_backend(4, Box::new(Pausing { script, pauses: pauses.clone() }));
+    r.m.sys.insert_card(4, Box::new(card));
+    r.type_line(line);
+    (r, seen, pauses)
+}
+
+fn unwind() -> Action {
+    Action::Steer { act: SteerAct::Unwind, frame: 0, source: vec![] }
+}
+
+const ZDIV: &[u8] = b"ZeroDivisionError: integer division or modulo by zero";
+
+fn exec_at(frame: u16, s: &str) -> Action {
+    Action::Exec { frame, source: s.as_bytes().to_vec() }
+}
+fn eval_at(frame: u16, s: &str) -> Action {
+    Action::Eval { frame, source: s.as_bytes().to_vec() }
+}
+
+/// Verification 5 (a): an EXEC calling f(0), where f divides by its
+/// argument, pauses: the host hears PAUSED before the EXEC's RESULT,
+/// which says PAUSED with the output so far and the error's line; FRAMES
+/// lists f (x = 0) and <module>; EVAL x in frame 0 gives 0, and an EXEC
+/// there changes f's locals (FRAMES shows it); a name that isn't f's is
+/// a global; frames past the last are refused; unwind closes the pause
+/// and gets the ZeroDivisionError line; serve() carries on, and a frame
+/// with no pause is refused.
+#[test]
+fn an_uncaught_error_in_an_exec_pauses_and_unwinds() {
+    let ev = [exec("def f(x):\n    y = 'local'\n    return 1 // x\n"), exec("print('before')\nf(0)"),
+        Action::Frames, eval_at(0, "x"), exec_at(0, "x = 5\ny = y + '!'\nz = 'global'"), eval_at(0, "(x, y, z)"),
+        eval_at(1, "x"), eval_at(2, "1"), Action::Frames, unwind(), eval("6 * 7"), eval_at(0, "1"), eval("z")];
+    let (mut r, seen, pauses) = pausing(ev.into_iter().map(Event::Propose).collect(), "pythia().serve()");
+    run_until(&mut r, 9000, |_| results(&seen).len() >= 13);
+    let res: Vec<(u16, u8, u8, Vec<u8>)> = seen.lock().unwrap().iter().filter_map(|q| match q {
+        Request::Result { seq, verdict, value, data } => Some((*seq, *verdict, *value, data.clone())),
+        _ => None,
+    }).collect();
+    let get = |seq: u16| res.iter().find(|r| r.0 == seq).unwrap_or_else(|| panic!("no result for {seq}: {res:?}")).clone();
+    let er = |seq: u16| ExecResult::decode(&get(seq).3).unwrap_or_else(|| panic!("{seq}: {:?}", get(seq)));
+    let (_, verdict, value, _) = get(2);
+    assert_eq!((verdict, value), (0, honeycrisp::slot::pythia::PAUSED), "the EXEC's RESULT says PAUSED");
+    assert_eq!((er(2).output.as_slice(), er(2).error.as_slice()), (&b"before\n"[..], ZDIV));
+    let p = pauses.lock().unwrap().clone();
+    let opened = Pause { trigger: 0, frames: 2, line: 3, class: b"ZeroDivisionError".to_vec(),
+        message: b"integer division or modulo by zero".to_vec(), function: b"f".to_vec() };
+    assert_eq!(p, [Some(opened), None], "opened, then closed by the unwind");
+    let fr = FramesResult::decode(&get(3).3).unwrap_or_else(|| panic!("FRAMES: {:?}", get(3)));
+    assert_eq!(fr.class, b"ZeroDivisionError");
+    assert_eq!((fr.trigger, fr.total), (0, 2));
+    assert_eq!(fr.frames, [
+        PauseFrame { function: b"f".to_vec(), line: 3, flags: 0, total: 2,
+            locals: vec![(b"x".to_vec(), b"int".to_vec(), b"0".to_vec()), (b"y".to_vec(), b"str".to_vec(), b"'local'".to_vec())] },
+        PauseFrame { function: b"<module>".to_vec(), line: 2, flags: 2, total: 0, locals: vec![] },
+    ]);
+    assert_eq!(er(4).repr, b"0", "EVAL x in frame 0");
+    assert_eq!(er(5), ExecResult::default(), "an EXEC in frame 0");
+    assert_eq!(er(6).repr, b"(5, 'local!', 'global')", "f's x and y changed; z a global");
+    assert_eq!(er(7).error, b"NameError: name 'x' is not defined", "frame 1's names are <module>'s");
+    assert_eq!((get(8).1, get(8).2), (1, 5), "no frame 2: NO_SUCH_FRAME");
+    let fr = FramesResult::decode(&get(9).3).unwrap();
+    assert_eq!(fr.frames[0].locals[0], (b"x".to_vec(), b"int".to_vec(), b"5".to_vec()), "FRAMES sees the change");
+    let (_, verdict, value, _) = get(10);
+    assert_eq!((verdict, value), (0, 0), "the unwind's RESULT: the EXEC's end");
+    assert_eq!(er(10).error, ZDIV);
+    assert_eq!(er(11).repr, b"42", "serve() carried on");
+    assert_eq!((get(12).1, get(12).2), (1, 4), "no pause: NO_PAUSE");
+    assert_eq!(er(13).repr, b"'global'");
+}
+
+/// Ctrl-C at a pause lets it go (the user wins): the parked raise unwinds
+/// to >>>, its line printed, and the host hears the pause close.
+#[test]
+fn ctrl_c_at_a_pause_unwinds_it() {
+    let ev = [exec("def f(x):\n    try:\n        return 1 // x\n    finally:\n        print('finally ran')\n"), exec("f(0)")];
+    let (mut r, seen, pauses) = pausing(ev.into_iter().map(Event::Propose).collect(), "pythia().serve()");
+    run_until(&mut r, 4000, |_| results(&seen).len() >= 2);
+    r.frames(30);
+    assert!(!screen(&r.m).iter().any(|l| l.contains("finally ran")), "nothing unwound yet");
+    r.press(3);
+    run_until(&mut r, 400, |r| screen(&r.m).iter().any(|l| l.contains("ZeroDivisionError")));
+    let s = screen(&r.m).join("\n");
+    assert!(s.contains("KeyboardInterrupt") && s.contains("finally ran"), "{s}");
+    assert_eq!(pauses.lock().unwrap().last(), Some(&None), "closed");
+    run_until(&mut r, 200, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
+    r.sync();
+    assert_eq!(r.exec("print(6 * 7)", 200).unwrap().text, "42\n");
+}
+
+/// An error raised inside a try that catches it doesn't pause, nor one in
+/// the agent's code while a pause is open (an EVAL, which leaves the
+/// pause open: it's that code's result).
+#[test]
+fn caught_errors_and_errors_during_a_pause_dont_pause() {
+    let ev = [exec("try:\n    1 // 0\nexcept ZeroDivisionError:\n    print('caught')"), exec("[][1]"), eval("{}['k']"), unwind()];
+    let (mut r, seen, pauses) = pausing(ev.into_iter().map(Event::Propose).collect(), "pythia().serve()");
+    run_until(&mut r, 6000, |_| results(&seen).len() >= 4);
+    let res: Vec<(u16, u8, Vec<u8>)> = seen.lock().unwrap().iter().filter_map(|q| match q {
+        Request::Result { seq, value, data, .. } => Some((*seq, *value, data.clone())),
+        _ => None,
+    }).collect();
+    assert_eq!(res[0].1, 0);
+    assert_eq!(ExecResult::decode(&res[0].2).unwrap().output, b"caught\n");
+    assert_eq!(res[1].1, 1, "the IndexError pauses");
+    assert_eq!((res[2].1, ExecResult::decode(&res[2].2).unwrap().error), (0, b"KeyError: 'k'".to_vec()), "not during the pause");
+    assert_eq!(ExecResult::decode(&res[3].2).unwrap().error, b"IndexError: list index out of range".to_vec());
+    assert_eq!(pauses.lock().unwrap().iter().filter(|p| p.is_some()).count(), 1);
+}
+
+/// Verification 5: 1,000 suspended generators in a parked chain survive
+/// collections made while it is parked (the pause's context is a root,
+/// its frames down the chain): collected at every allocation meanwhile
+/// (torture), they run on after.
+#[test]
+fn a_parked_chain_keeps_its_generators_through_collections() {
+    let ev = [exec("def g(i):\n    while True:\n        yield i\n        i += 1\ndef f(n):\n    gens = [g(i) for i in range(n)]\n    for x in gens:\n        next(x)\n    return 1 // 0\n"),
+        exec("f(1000)"),
+        eval("len([str(k) * 3 for k in range(20)])"),
+        eval_at(0, "sum(next(x) for x in gens)")];
+    let (mut r, seen, _) = pausing(ev.into_iter().map(Event::Propose).collect(), "pythia().serve()");
+    let count = |r: &mut Repl| (0..4).map(|i| (r.m.sys.read(0x03A844 + i) as u32) << (8 * i)).sum::<u32>();
+    run_until(&mut r, 20000, |_| results(&seen).len() >= 2);
+    r.torture();
+    let c0 = count(&mut r);
+    run_until(&mut r, 60000, |_| results(&seen).len() >= 4);
+    assert!(count(&mut r) > c0 + 20, "collections while it was parked");
+    let res = results(&seen);
+    assert_eq!(ExecResult::decode(&res[2].2).unwrap().repr, b"20");
+    let e = ExecResult::decode(&res[3].2).unwrap();
+    assert_eq!(e.repr, b"500500", "each generator yields its i + 1: {e:?}");
+}
+
+/// Verification 5: the native stack is flat across 100 pause-and-steer
+/// cycles (a pause restarts serve() on a fresh native stack; a steer's
+/// run goes back to the VM's).
+#[test]
+fn a_hundred_pauses_and_unwinds_leave_the_native_stack_flat() {
+    let mut ev = vec![exec("def f(x):\n    return 1 // x\n")];
+    for _ in 0..100 {
+        ev.push(exec("f(0)"));
+        ev.push(unwind());
+    }
+    ev.push(eval("6 * 7"));
+    let (mut r, seen, pauses) = pausing(ev.into_iter().map(Event::Propose).collect(), "pythia().serve()");
+    run_until(&mut r, 60000, |_| results(&seen).len() >= 202);
+    let res = results(&seen);
+    assert_eq!(ExecResult::decode(&res[201].2).unwrap().repr, b"42");
+    assert_eq!(pauses.lock().unwrap().iter().filter(|p| p.is_some()).count(), 100);
+    let s = r.m.cpu.s;
+    assert!(s >= 0x1F00, "the native stack at {s:04X}");
 }

@@ -78,6 +78,7 @@ ex_reraise:
 ex_unwind:
         phk
         plb
+        jsr ex_pausing          ; (an agent's EXEC: a pause, P6)
         jsr ex_class            ; (U3 makes these catchable)
         cmp #C_EXC+4*EX_KBINT
         beq @unc
@@ -95,7 +96,16 @@ ex_unwind:
         beq @unc                ; (no frame: compiling at >>>)
         jsr ex_find
         bcs @catch
-        ldy #FR_PREV+2
+        lda f:pz_mode           ; a steer's run leaving the paused EXEC's
+        beq @nt                 ; code: its end (pause.s)
+        lda vm_fp
+        cmp f:pz_bnd
+        bne @nt
+        lda vm_fp+2
+        cmp f:pz_bnd+2
+        bne @nt
+        jml px_trap_err
+@nt:    ldy #FR_PREV+2
         lda [vm_fp],y
         beq @unc                ; the base frame: uncaught
         lda f:vm_gens+2         ; a generator's frame: it is finished
@@ -152,6 +162,53 @@ ex_unwind:
         lda vm_s0               ; (the native stack as the VM has it)
         tcs
         jmp vm_next
+
+; Does ex_cur pause (Pythia's P6, trigger (a))? In an agent's EXEC,
+; with no pause open (and not a session's end), unless it's a
+; MemoryError (a pause keeps the whole heap, and the driver must
+; allocate) or one a pause let go: when no except clause stands
+; between the raise and the EXEC's code frame (pause.s px_scan), the
+; chain is parked and serve() runs on (px_pause). Else nothing.
+; Entry A16 I16; exit A16 I16 (or never). A, X, Y, p2 clobbered.
+ex_pausing:
+        lda f:py_inexec
+        beq @x
+        lda f:pz_open
+        bne @x
+        lda f:pz_mode
+        cmp #PZM_QUIET
+        beq @x
+        jsr ex_class
+        cmp #C_EXC+4*EX_MEMORY
+        beq @x
+        ldy #EX_FLAGS
+        lda [p2],y
+        and #EXF_NOPAUSE
+        bne @x
+        jsl px_scan_l           ; (pause.s)
+        bcc @x
+        jml px_pause
+@x:     rts
+
+; FRAME_IN, FRAME_OUT: an EXEC's or EVAL's code in a pause's frame
+; (pause.s).
+op_frame_in:
+        jsl px_frame_in_l
+        jmp vm_next1
+op_frame_out:
+        jsl px_frame_out_l
+        jmp vm_next1
+
+; The VM's own entries for pause.s ($FC), which resumes it: DBR = $FE.
+; Never return.
+vm_next_l:
+        phk
+        plb
+        jmp vm_next
+ts_serve_l:
+        phk
+        plb
+        jmp ts_serve
 
 ; A = the class of the exception ex_cur.
 ; Entry A16 I16; exit A16 I16. A, Y, p2 clobbered.

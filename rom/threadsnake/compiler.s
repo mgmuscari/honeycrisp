@@ -90,6 +90,7 @@ cp_compile:
         sta cu_cont
         lda #cp_units & $FFFF
         sta cp_us
+        jsr cp_frame_begin      ; (an EXEC in a pause's frame: trys.s)
         jsr lx_next
         lda cu_kind             ; eval: one expression list, returned
         cmp #CU_EVAL
@@ -134,7 +135,8 @@ cp_compile:
         bra @stmts
 @end:   jsr cp_pydone
         jsr cp_return_none
-@fin:   jsr cp_finish
+@fin:   jsr cp_frame_end
+        jsr cp_finish
         lda ts_flags
         and #$FFFF-TSF_COMPILING
         sta ts_flags
@@ -3851,8 +3853,14 @@ cp_del_name:
 cp_fixup:
         ldx cu_kind
         cpx #CU_FUNC
-        bne @x
-        ldx cu_fix
+        beq @fn
+        pha                     ; (or in a pause's frame: trys.s)
+        lda f:cp_frame+2
+        tax
+        pla
+        cpx #0
+        beq @x
+@fn:    ldx cu_fix
         cpx #CP_FIXUPS_END
         bcs @full
         sta f:(cp_fixups & $FF0000)+2,x
@@ -4098,7 +4106,13 @@ cp_toolong:
 cp_pydone:
         lda f:cp_pyflag
         beq @x
-        lda #OP_PYDONE
+        lda f:cp_frame+2        ; (in a pause's frame: its locals back
+        beq @pd                 ; first, trys.s)
+        lda #OP_FRAME_OUT
+        jsr cp_emit
+        lda cu_code
+        sta f:cp_fspan+2
+@pd:    lda #OP_PYDONE
         jmp cp_emit
 @x:     rts
 
@@ -4486,7 +4500,8 @@ cp_finish:
         beq @fn
         lda #$0000
         sta f:cp_posonly
-        bra @size
+        lda f:cp_frame+2        ; (in a pause's frame: its locals, too)
+        beq @size
 @fn:
         jsr cp_resolve          ; its names: local, cell, free, global
 @size:  jsr cp_quals             ; bytecode offset = CO_CONSTS + 4k + 2l
@@ -4578,6 +4593,7 @@ cp_finish:
         sta [p0],y
         ldy #CO_NAME
         ldx cu_kind
+        lda #$0000              ; (module code: 0, as CO_NAME says)
         cpx #CU_FUNC
         bne @noname
         lda cu_name
