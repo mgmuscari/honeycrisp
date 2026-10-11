@@ -548,6 +548,63 @@ stack can be 900 deep; `GLOBALS` = `$FFFF`.
    section's semantics against the unwinder as built before any steering
    code lands.
 
+### P7. The user in the loop (Maddy, 2026-10-10)
+
+Three things for agent mode, in every profile unless noted:
+
+1. **Interjection.** While a session runs, Maddy can type into it.
+   - F6 or a click on the panel opens the input. Enter queues her message.
+     It doesn't cancel anything.
+   - The machine takes queued messages at the next Observe and puts them in
+     the history as "Maddy says: …", ahead of the next model call. They
+     count toward no step budget.
+   - Several queued messages arrive in order. A message typed while the
+     agent is paused (3) arrives when it resumes.
+   - In the machine this is `Env::interjections()`, drained at Observe; the
+     machine itself doesn't change shape (P1's boundary).
+2. **Context about Threadsnake and Palimpsest.** The Palimpsest profile's
+   system prompt carries a reference, `docs/pythia/palimpsest-context.md`,
+   included at build time. It covers:
+   - what Threadsnake is and isn't (a Python 3 subset; CPython 3.13 is the
+     oracle);
+   - the features as built so far, and the deviations that matter: 31-bit
+     ints, no floats, exec/eval inside functions, the limits;
+   - the builtins, including the machine ones (`peek`, `poke`, `monitor`
+     and the rest);
+   - Palimpsest itself: the monitor, the screen modes, the memory map an
+     agent may poke, and what KILL and the 30 s EXEC limit do;
+   - how errors pause (P6), once P6 lands.
+   **Kept honest by a test:** every builtin name in the ROM's builtin table
+   appears in the reference, and the reference stays under a size cap (so
+   the prompt doesn't grow without notice). The design's "the ROM's own
+   documentation strings" is met by this file. The Keyboard and Applesoft
+   profiles get a short note on the machine they're driving.
+3. **Pause and take over.** A [ PAUSE ] button beside [ KILL ] in the
+   panel, and F4, pauses the agent.
+   - The machine stops at its next transition: the action in flight
+     finishes, and nothing more is proposed. It's a new machine state,
+     Paused, checked where cancel is checked.
+   - The host hands the keyboard and mouse back to Maddy, as at a session's
+     end. The panel says "Paused: you have the keyboard and mouse. [ RESUME ]
+     (F4) or [ KILL ]."
+   - A running EXEC carries on. Ctrl-C is hers.
+   - **Resume** takes input back, adds "Maddy took over between steps; look
+     again" to the history, and goes to Observe, so the agent sees what she
+     did.
+   - **Pause is not KILL:** nothing resets, and the session and its globals
+     stay. KILL still works while paused.
+   - While paused, the model is never called. Her interjections queue for
+     the resume.
+
+**Tests (scripted backend):**
+- An interjection typed during a session appears in the next request,
+  before the model call, exactly once.
+- Pause during a session: no proposal after the action in flight; input is
+  released (the host's agent queues are empty, and its mouse moves the guest
+  pointer); resume gives a request carrying the takeover note.
+- KILL while paused still resets.
+- The context reference names every builtin in the ROM's table.
+
 ### Order, interleaved with T2
 
 1. **P1 runs in parallel with T2 U1-U2.** It touches only Rust files under
