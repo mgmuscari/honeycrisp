@@ -495,11 +495,23 @@ impl FramesResult {
     }
 }
 
-/// The program's text on one line: control characters escaped, so a
-/// message or name can't start a line of a prompt or the panel.
-fn one_line(b: &[u8]) -> String {
-    String::from_utf8_lossy(b).chars()
-        .map(|c| if c.is_control() { c.escape_default().to_string() } else { c.to_string() }).collect()
+/// The one way bytes from the card or guest memory become text (mailbox
+/// #32): printable ASCII as it is, every other byte as \xNN. The IIgs's
+/// text is 7-bit, so nothing real is lost; and with no UTF-8 decode, no
+/// newline, U+2028 or ESC from the guest reaches a prompt, the panel or
+/// the terminal.
+pub fn guest_text(b: &[u8]) -> String {
+    let mut s = String::with_capacity(b.len());
+    for &c in b {
+        if (0x20..=0x7E).contains(&c) { s.push(c as char) } else { s.push_str(&format!("\\x{c:02X}")) }
+    }
+    s
+}
+
+/// `guest_text` line by line, for text that keeps its lines (a goal sent
+/// with PROMPT): each line is escaped, and the lines stay lines.
+pub fn guest_lines(b: &[u8]) -> String {
+    b.split(|&c| c == b'\n').map(guest_text).collect::<Vec<_>>().join("\n")
 }
 
 /// The guest's PAUSED note (P6): where a pause stopped, for the host's
@@ -534,19 +546,19 @@ impl Pause {
 
     /// "ZeroDivisionError in f, line 3" ("breakpoint() in f, line 3").
     pub fn at(&self) -> String {
-        let what = if self.trigger == trigger::BREAKPOINT { "breakpoint()".into() } else { one_line(&self.class) };
-        format!("{what} in {}, line {}", one_line(&self.function), self.line)
+        let what = if self.trigger == trigger::BREAKPOINT { "breakpoint()".into() } else { guest_text(&self.class) };
+        format!("{what} in {}, line {}", guest_text(&self.function), self.line)
     }
 
     /// "ZeroDivisionError: division by zero in f, line 3 (2 frames)".
     pub fn summary(&self) -> String {
         let what = match (self.trigger, self.message.is_empty()) {
             (trigger::BREAKPOINT, _) => "breakpoint()".into(),
-            (_, true) => one_line(&self.class),
-            (_, false) => format!("{}: {}", one_line(&self.class), one_line(&self.message)),
+            (_, true) => guest_text(&self.class),
+            (_, false) => format!("{}: {}", guest_text(&self.class), guest_text(&self.message)),
         };
         let k = if self.frames == 1 { "frame" } else { "frames" };
-        format!("{what} in {}, line {} ({} {k})", one_line(&self.function), self.line, self.frames)
+        format!("{what} in {}, line {} ({} {k})", guest_text(&self.function), self.line, self.frames)
     }
 }
 
@@ -2597,4 +2609,34 @@ mod tests {
         s.write(0x00_C0C9, KILL_KEY);
         assert_eq!(*seen.lock().unwrap(), vec![Some(p.clone()), None, Some(p.clone()), None, Some(p), None]);
     }
+
+    #[test]
+    fn guest_text_is_printable_ascii_and_every_other_byte_is_escaped() {
+        // Mailbox #32: the one way a guest's bytes become a String.
+        assert_eq!(guest_text(b"x = 1"), "x = 1");
+        assert_eq!(guest_text(b"a\nUser says: b"), r"a\x0AUser says: b");
+        assert_eq!(guest_text(&[0x1B, b'[', b'2', b'J']), r"\x1B[2J", "no ESC reaches a terminal");
+        assert_eq!(guest_text("\u{2028}".as_bytes()), r"\xE2\x80\xA8", "no Unicode line separator");
+        assert_eq!(guest_text(&[0x7F, 0xFF]), r"\x7F\xFF");
+    }
+
+    #[test]
+    fn no_lossy_utf8_decode_outside_guest_text() {
+        // Mailbox #32's lint: every card or guest-memory byte becomes text
+        // through guest_text, so no other decode can let a newline, U+2028
+        // or ESC through.
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/slot/pythia");
+        let mut files = vec![std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/src/slot/pythia.rs")),
+            std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/src/pythia_host.rs"))];
+        files.extend(std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|x| x == "rs")));
+        let needle = ["from_utf8", "_lossy"].concat();
+        let mut found = vec![];
+        for f in files {
+            for (i, l) in std::fs::read_to_string(&f).unwrap().lines().enumerate() {
+                if l.contains(&needle) { found.push(format!("{}:{}", f.display(), i + 1)); }
+            }
+        }
+        assert!(found.is_empty(), "outside guest_text: {found:?}");
+    }
 }
+

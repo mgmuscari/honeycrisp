@@ -341,8 +341,9 @@ impl Http {
         self.cancel.store(true, Ordering::Relaxed);
         self.cancel = Arc::new(AtomicBool::new(false));
         self.generation += 1;
-        let prompt = String::from_utf8_lossy(&std::mem::take(&mut self.prompt)).into_owned();
-        let context = String::from_utf8_lossy(&std::mem::take(&mut self.context)).into_owned();
+        // Through the card: the guest's bytes, as every one is (mailbox #32).
+        let prompt = super::guest_lines(&std::mem::take(&mut self.prompt));
+        let context = super::guest_lines(&std::mem::take(&mut self.context));
         let _ = self.jobs.send(Job { model: self.model.clone(), max_tokens: self.max_tokens, max_steps: self.max_steps, listing: self.listing, line_mode: self.line_mode || self.listing, dma: self.dma, notes: self.notes.clone(), api_key: self.api_key.clone(), reasoning: self.reasoning.clone(), prompt, context, agent, revise: self.revise, palimpsest: self.palimpsest, user: self.user.clone(), cancel: self.cancel.clone(), generation: self.generation });
     }
 }
