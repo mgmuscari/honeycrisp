@@ -232,3 +232,45 @@ body.mobile .window:not(#win-machine) {
 }
 body.mobile .modal { padding: calc(8 * var(--u)) calc(2 * var(--u)) 0; }
 body.mobile .dialog { max-width: 100%; }
+
+/* Phones: nothing wider than the screen. Pixel text wraps by word (ui.js),
+   so let it: dialogs, windows and the menu sheet reflow to one column. */
+body.mobile .window:not(#win-machine) .body, body.mobile .dialog { overflow-wrap: anywhere; }
+body.mobile .infobar { flex-wrap: wrap; row-gap: 0; }
+body.mobile .dialog .cols { flex-direction: column; flex-wrap: nowrap; gap: 0; }
+body.mobile .dialog .cols > div { width: 100%; }
+body.mobile .row { flex-wrap: wrap; }
+body.mobile .check, body.mobile .radio { min-width: 0; }
+body.mobile .check > .t, body.mobile .radio > .t { flex: 1; min-width: 0; }
+body.mobile #menubar.sheet .menu li:not(.sep) { white-space: normal; height: auto; min-height: calc(18 * var(--u)); padding-block: calc(2 * var(--u)); }
+body.mobile #menubar.sheet .menu li .key { display: none; }
+body.mobile .links .sub { margin-left: calc(4 * var(--u)); }
+body.mobile .popup-list { max-width: calc(100vw - 8px); }
+body.mobile .popup-list li { white-space: normal; height: auto; min-height: calc(16 * var(--u)); }
+body.mobile .popup { max-width: 100%; height: auto; min-height: calc(12 * var(--u)); }
+body.mobile .titlebar .name { min-width: 0; overflow: hidden; }
+
+/* Phones: a dialog is the whole screen's business. A dithered backdrop over
+   the page, the dialog full-width below the menu bar, its buttons pinned to
+   the bottom as it scrolls, and everything big enough for a finger. */
+body.mobile .modal {
+  align-items: flex-start; padding: calc(13 * var(--u) + env(safe-area-inset-top, 0px)) 0 0;
+  background: repeating-linear-gradient(90deg, #000 0 var(--u), #fff var(--u) calc(2 * var(--u)));
+}
+body.mobile .dialog {
+  width: 100%; max-height: calc(100dvh - 14 * var(--u) - env(safe-area-inset-top, 0px));
+  padding: var(--u); border-left: 0; border-right: 0; overscroll-behavior: contain;
+}
+body.mobile .dialog > .inner { margin: var(--u); padding: calc(4 * var(--u)) calc(5 * var(--u)) 0; border-width: calc(2 * var(--u)); outline-offset: var(--u); }
+body.mobile .dialog .buttons {
+  position: sticky; bottom: calc(-1 * var(--u)); z-index: 1; background: #fff; flex-wrap: wrap;
+  margin: calc(6 * var(--u)) calc(-5 * var(--u)) 0; padding: calc(4 * var(--u)) calc(5 * var(--u));
+  border-top: var(--u) solid #000;
+}
+body.mobile .dialog .btn { height: calc(18 * var(--u)); }
+body.mobile .check, body.mobile .radio { min-height: calc(16 * var(--u)); }
+body.mobile .check .box, body.mobile .radio .box { width: calc(11 * var(--u)); height: calc(11 * var(--u)); }
+body.mobile input[type=range] { flex: 1 1 100%; min-width: 0; width: 100%; height: calc(14 * var(--u)); }
+body.mobile .list { max-height: 30vh; }
+body.mobile .list > div { min-height: calc(16 * var(--u)); }
+body.mobile input[type=text] { font-size: 16px; }
