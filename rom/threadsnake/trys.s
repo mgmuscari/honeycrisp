@@ -40,8 +40,10 @@
 ; back the exception state of the handlers and finallys they leave
 ; (POP_EXCEPT, POP_FINALLY) and drop a for loop's iterator.
 ;
-; The blocks between here and the function's start are fb_stk's records
-; (per unit from fb_base[cp_lvl]): FB_SIZE bytes each.
+; The blocks between here and the function's start are fb_stk's records,
+; FB_SIZE bytes each: the unit's own, from 0 (an enclosing unit's wait on
+; the line marks' stack while a nested one compiles: compiler.s
+; cp_unit_push, mailbox #59).
 ; =====================================================================
 
 FBK_FOR    = 1              ; a for loop's body: its iterator on the stack
@@ -116,11 +118,7 @@ cp_exit:
         pha                     ; 3,s: the depth now
         lda f:fb_top
         pha                     ; 1,s: past the next block in
-@l:     lda f:cp_lvl
-        asl a
-        tax
-        lda f:fb_base,x
-        cmp 1,s
+@l:     lda 1,s                 ; (the unit's own blocks start at 0)
         bne @blk
         lda #OP_RETURN          ; the function: return (a loop is found
         jsr cp_emit             ; first for a break or continue)

@@ -226,10 +226,11 @@ ln_top     = ex_roots + EXR_N*4     ; compiler.s cp_line: the line marks, a
 ln_base    = ln_top + 2             ; and per unit (cp_lvl) where its start
 LN_UNITS   = 53                     ; (the module and 52 nested units)
 ln_n       = ln_base + LN_UNITS*2   ; cp_finish: the line table's size
-fb_top     = ln_n + 2               ; trys.s: the blocks a return, break or
-                                    ; continue leaves (FB_SIZE bytes each,
-                                    ; in fb_stk), in bytes; and per unit
-fb_base    = fb_top + 2             ; (cp_lvl) where its own start
+fb_top     = ln_n + 2               ; trys.s: the unit's blocks a return,
+                                    ; break or continue leaves (FB_SIZE bytes
+                                    ; each, in fb_stk), in bytes; and per
+fb_base    = fb_top + 2             ; unit (cp_lvl) how many bytes of its
+                                    ; parent's wait on the line marks' stack
 fb_stk     = fb_base + LN_UNITS*2
 FB_MAX     = 21                     ; (CPython 3.13's "statically nested blocks":
                                     ; 21 compile, 22 don't)

@@ -4281,19 +4281,43 @@ cp_unit_push:
         bcc @pushok
         ldx #e_nesting & $FFFF  ; (52: the assert below)
         jml ts_raise_l
+@full:  jmp cp_toolong
 @pushok:
+        pha                     ; (cp_us)
+        lda f:ln_top            ; the blocks open here wait on the line
+        sec                     ; marks' stack while it compiles, and it
+        sbc f:fb_top            ; starts with none: the limit is per code
+        bcc @full               ; unit, as CPython's (trys.s, #59)
+        cmp cu_code
+        bcc @full
+        sta f:ln_top
         sta p2
-        lda #^cp_units
+        lda #^cp_code
         sta p2+2
-        lda f:cp_lvl            ; its line marks start here (cp_line),
-        asl a                   ; and its blocks (trys.s)
-        tax
+        lda f:fb_top
+        tay
+@sv:    dey
+        dey
+        bmi @svd
+        tyx
+        lda f:fb_stk,x
+        sta [p2],y
+        bra @sv
+@svd:   lda f:cp_lvl            ; its line marks start below them
+        asl a                   ; (cp_line); fb_base: how many bytes
+        tax                     ; they are
         lda f:ln_top
         sta f:ln_base,x
         lda f:fb_top
         sta f:fb_base,x
+        lda #$0000
+        sta f:fb_top
         lda #$FFFF              ; (nothing scanned in it yet)
         sta f:cp_scan,x
+        pla
+        sta p2
+        lda #^cp_units
+        sta p2+2
         ldx #$0000
 @l:     txy
         lda cu_first,x
@@ -4464,13 +4488,27 @@ cp_lines:
 ; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
 cp_unit_pop:
         jsr cp_kr_clear         ; (the nested unit's code is gone)
-        lda f:cp_lvl            ; (and its line marks and blocks)
-        asl a
-        tax
-        lda f:ln_base,x
-        sta f:ln_top
+        lda f:cp_lvl            ; (and its line marks; the blocks open
+        asl a                   ; around it come back from their stack,
+        tax                     ; and the line marks above them are the
+        lda f:ln_base,x         ; unit's again)
+        sta p2
+        lda #^cp_code
+        sta p2+2
         lda f:fb_base,x
         sta f:fb_top
+        tay
+        clc
+        adc p2
+        sta f:ln_top
+@rs:    dey
+        dey
+        bmi @rsd
+        tyx
+        lda [p2],y
+        sta f:fb_stk,x
+        bra @rs
+@rsd:
         lda f:cp_lvl
         dec a
         sta f:cp_lvl
