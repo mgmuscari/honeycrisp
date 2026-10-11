@@ -8,7 +8,7 @@
 ; to the EXEC's code frame (the boundary: the frame whose caller is the
 ; one that called <py>(EXEC), py_drv). Then (px_pause) the VM context is
 ; parked as a unit (px_old: the chain top, with its IP and SP saved in
-; it, vm_gens, ds_list, the depth, the EXEC's capture state, vm_exc and
+; it, vm_gens, the depth, the EXEC's capture state, vm_exc and
 ; the exception: CX_*), the host hears PAUSED (open) and the EXEC's
 ; RESULT says PAUSED, and serve() starts afresh (ts_serve) above it,
 ; through its own entry: nothing of the parked chain is discarded.
@@ -192,10 +192,6 @@ cx_park:
         sta f:px_old+CX_GENS,x
         lda f:vm_gens+2
         sta f:px_old+CX_GENS+2,x
-        lda f:ds_list
-        sta f:px_old+CX_DS,x
-        lda f:ds_list+2
-        sta f:px_old+CX_DS+2,x
         lda f:vm_exc
         sta f:px_old+CX_VMEXC,x
         lda f:vm_exc+2
@@ -224,8 +220,6 @@ cx_park:
         sta vm_fp+2
         sta f:vm_gens
         sta f:vm_gens+2
-        sta f:ds_list
-        sta f:ds_list+2
         sta f:vm_exc+2
         sta vm_depth
         sta f:py_inexec
@@ -248,10 +242,6 @@ cx_restore:
         sta f:vm_gens
         lda f:px_old+CX_GENS+2,x
         sta f:vm_gens+2
-        lda f:px_old+CX_DS,x
-        sta f:ds_list
-        lda f:px_old+CX_DS+2,x
-        sta f:ds_list+2
         lda f:px_old+CX_VMEXC,x
         sta f:vm_exc
         lda f:px_old+CX_VMEXC+2,x

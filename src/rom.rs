@@ -205,7 +205,7 @@ mod tests {
             assert_eq!(img.symbols[s] >> 16, 0xFC, "{s}");
         }
         // the builtins over iterables: $FC (T3-0); the iterators they make step in $FE
-        for s in ["sxv_split", "str_new_l", "ts_truth_l", "bxv_sorted", "nx_zip", "nx_enum", "ds_restore", "hd_next"] {
+        for s in ["sxv_split", "str_new_l", "ts_truth_l", "bxv_sorted", "nx_zip", "nx_enum", "ds_put_back", "hd_next"] {
             assert_eq!(img.symbols[s] >> 16, 0xFE, "{s}");
         }
     }

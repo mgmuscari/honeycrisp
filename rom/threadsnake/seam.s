@@ -115,7 +115,6 @@ ts_puts_fd:
         LONG bi_nargs_l, bi_nargs
         LONG bi_one_l, bi_one
         LONG bi_tail_l, bi_tail
-        LONG ds_pop_l, ds_pop
         LONG ds_put_back_l, ds_put_back
         LONG hd_next_l, hd_next
         LONG int_untag1_l, int_untag1

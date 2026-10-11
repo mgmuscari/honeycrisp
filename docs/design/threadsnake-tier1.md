@@ -337,6 +337,12 @@ it, not a second mechanism.
 - **U3. What a caught raise must restore.**
   - Sorts detached by `<detach>` record the frame (`vm_fp`, #73). A caught
     raise restores only the entries it unwinds.
+    - **As built (#14 option (b)):** `<sort>` is try/finally instead.
+      `<detach>(lst, items, done)`, in its finally, puts the items back on
+      every way out, and raises "list modified during sort" only when
+      `done`. `ds_list`, `ds_pop`, `ds_restore`, `vm_discard`'s hook and
+      the parked context's `CX_DS` are gone. A caught raise puts back
+      exactly the sorts it unwinds. Pinned by `sort_key_caught.py`.
   - Generators gain `throw()` and `close()`. StopIteration raised inside a
     generator becomes RuntimeError (PEP 479).
     - **As built:** both resume the generator in a mode with `GM_THROW`

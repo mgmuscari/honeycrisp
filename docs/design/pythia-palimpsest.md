@@ -389,7 +389,7 @@ override the looser wording above).**
      re-raises don't fire it.
 2. **What's parked is a VM context, not just a chain.**
    - The pause object holds a context record: the chain top (IP/SP),
-     `vm_gens`, `ds_list`, `vm_depth`/`vm_limit`, the EXEC's capture state
+     `vm_gens`, `vm_depth`/`vm_limit`, the EXEC's capture state
      (`py_inexec`, TSF_PYCAP, `py_errat`) and the exception.
    - It's a named list, "one list of per-chain state", the sibling of
      `ts_clear_native`. It's parked and restored as a unit, and the GC
@@ -565,7 +565,7 @@ hooks in `unwind.s`, `vm.s`, `repl.s`, `gc.s`; the driver in
   parents; an EXCEPT entry anywhere means it isn't uncaught. Nothing runs.
 - **Parking:** one record per context (`px_old`, `px_new`: CX_*): the
   top frame (its IP and SP saved in its FR_IP and FR_SP), `vm_gens`,
-  `ds_list`, `vm_exc`, `py_drv`, the depth and limit, `py_inexec`,
+  `vm_exc` (`ds_list` went in U3: `<sort>` is try/finally), `py_drv`, the depth and limit, `py_inexec`,
   TSF_PYCAP, `py_errat`, the seq, the code's kind, and the exception. The
   GC roots both records and their frames down FR_PREV. The pause sends
   PAUSED (open), then the EXEC's RESULT (PAUSED; the output so far and

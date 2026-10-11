@@ -1,7 +1,7 @@
 ; =====================================================================
 ; The iterators over iterables that $FE's hot core steps (ts_next's
 ; table: reversed, enumerate, zip), the hold helpers $FE's builtins use,
-; and the sorts in progress (ds_restore, for vm_discard). The builtins
+; and <detach>'s put-back (ds_put_back). The builtins
 ; themselves (sorted, reversed, enumerate, zip, min, max, sum, any, all
 ; and the prelude's hidden ones) run in bank $FC: iters_fc.s (T3-0,
 ; mailbox #85). Their messages and keyword lists stay here, read with
@@ -497,18 +497,6 @@ srt_tail:
         pla
         jmp bi_tail
 
-; The newest sort in progress is done: off the stack.
-; Entry A16 I16; exit A16 I16. A, Y, p2 clobbered.
-ds_pop: lda f:ds_list
-        sta p2
-        lda f:ds_list+2
-        sta p2+2
-        ldy #4
-        lda [p2],y
-        dec a
-        sta [p2],y
-        rts
-
 ; The list t0 gets the items of the hidden list t1, wholesale (its own,
 ; if any, are dropped); t1 is left empty.
 ; Entry A16 I16; exit A16 I16. A, Y clobbered.
@@ -523,64 +511,6 @@ ds_put_back:
         cpy #12
         bne @mv
         rts
-
-; The program is being left (an error, the prompt, run(); vm_discard):
-; every sort in progress puts its items back, innermost first, and the
-; stack empties (mailbox #39, #40, #42). Never in ts_abandon: that also
-; serves ts_frame_needed, which in T4 restarts work inside a key call,
-; and restoring there would put the outer list back mid-sort. Allocates
-; nothing.
-; Entry A16 I16; exit A16 I16. A, X, Y, t0, t1, p2 clobbered.
-ds_restore:
-        lda f:ds_list+2
-        beq @x
-        sta t0+2
-        lda f:ds_list
-        sta t0
-        ldy #4                  ; X: the pairs, from the last
-        lda [t0],y
-        beq @x
-        tax
-        lda #$0000
-        sta [t0],y
-@l:     txa
-        beq @x
-        dex
-        phx
-        lda f:ds_list           ; p2 = its first cell
-        sta t0
-        lda f:ds_list+2
-        sta t0+2
-        jsr ts_type
-        jsr sq_cells
-        lda 1,s                 ; the pair X
-        asl a
-        asl a
-        tay
-        lda [p2],y
-        sta t1
-        iny
-        iny
-        lda [p2],y
-        sta t1+2
-        ldy #8                  ; t0 = its list, t1 = its hidden list
-        lda [t1],y
-        sta t0
-        ldy #10
-        lda [t1],y
-        sta t0+2
-        ldy #14
-        lda [t1],y
-        pha
-        ldy #12
-        lda [t1],y
-        sta t1
-        pla
-        sta t1+2
-        jsr ds_put_back
-        plx
-        bra @l
-@x:     rts
 
 ; ---- messages ----------------------------------------------------------------
 

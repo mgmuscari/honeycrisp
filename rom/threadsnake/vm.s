@@ -879,14 +879,14 @@ vm_done:
         jsr vm_push_r0
         jmp vm_next
 
-; The program's frames are being discarded (an error message, the
-; prompt, run()): whatever native state lives on beyond them is put
-; right. The one place for it, so no path can forget (mailbox #42):
-; today, the sorts in progress put their lists back.
+; The program's frames are being discarded (the prompt, an uncaught
+; error, a pause's end): whatever native state lives on beyond them is
+; put right. The one place for it, so no path can forget (mailbox #42):
+; today, the running generators are finished. (A sort's list goes back
+; in <sort>'s finally: every exit unwinds, U3.)
 ; Entry A16 I16; exit A16 I16. A, X, Y, t0, t1, p2 clobbered.
 vm_discard:
-        jsr gen_discard         ; (gens.s: they are all finished)
-        jmp ds_restore
+        jmp gen_discard         ; (gens.s: they are all finished)
 
 ; A builtin's tail call (mailbox #23): the function tc_fn, called with the
 ; one argument r0, in the builtin's place (or a code object, called with

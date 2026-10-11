@@ -5,7 +5,7 @@
 ;
 ; Moved here from iters.s, which keeps what the hot core and $FE's other
 ; builtins use: the iterators' steps (ts_next's table: nx_*), the hold
-; helpers, the sorts in progress (ds_restore, for vm_discard), and the
+; helpers, and the
 ; messages and keyword lists, read with DBR = $FE. As strings.s, this
 ; runs with DBR = $FC: bi_table names a thunk in $FE for each (seam.s
 ; bxv_*), and everything of $FE's it uses it calls through seam.s's long
@@ -1028,96 +1028,28 @@ bi_keysort:
         bra @p
 @done:  jsr fc_drop
         jsr fc_drop
-; (taken out: back into lst)
+; (sorted: done)
 ks_back:
         lda #$0000
         sta f:srt_kp
         sta f:srt_kp+2
-        lda #0                  ; items is lst itself: done
-        jsr fc_arg
-        lda t0
-        sta t1
-        lda t0+2
-        sta t1+2
-        lda #1
-        jsr fc_arg
-        jsl is_same_l
-        bcs @x
-        jsl ds_pop_l            ; (this sort's entry goes first)
-        lda #0
-        jsr fc_arg
-        ldy #4                  ; touched? (items, or storage, since)
-        lda [t0],y
-        ldy #8
-        ora [t0],y
-        ldy #10
-        ora [t0],y
-        pha
-        lda #1
-        jsr fc_arg
-        lda t0
-        sta t1
-        lda t0+2
-        sta t1+2
-        lda #0
-        jsr fc_arg
-        jsl ds_put_back_l       ; lst = items, wholesale
-        pla
-        beq @x
-        ldx #e_sortmod & $FFFF
-        jml ts_raise_l
-@x:     jsl ret_none_l
+        jsl ret_none_l
         rts
 
 ; <detach>(lst): list.sort(key=)'s first step, as listobject.c's: lst's
-; items move to a new hidden list (returned), lst is left empty (no
-; storage), and the pair (lst, hidden) goes on the stack of sorts in
-; progress (ds_list, a root) first, as one 2-tuple in one append, so an
-; error anywhere leaves the stack whole (ds_restore puts the items back).
+; items move to a new hidden list (returned), and lst is left empty (no
+; storage). <detach>(lst, items, done): its last, in <sort>'s finally,
+; so on every way out: lst gets the items back, wholesale (replacing
+; whatever a key call put there), and if lst was touched meanwhile and
+; the sort is done (no error pending), ValueError "list modified during
+; sort" (as listobject.c).
 bi_detach:
-        lda f:ds_list+2         ; the stack, made once
-        bne @have
-        lda #0
-        jsl ls_new_l
-        lda p0
-        sta f:ds_list
-        lda p0+2
-        sta f:ds_list+2
-@have:  lda #0                  ; the hidden list, held
+        lda bi_argc
+        cmp #3
+        beq @back
+        lda #0                  ; the hidden list, held
         jsl ls_new_l
         jsr fc_hold
-        lda #2                  ; the pair, held
-        jsl tp_new_l
-        lda #0
-        jsr fc_arg
-        ldy #8
-        lda t0
-        sta [p0],y
-        iny
-        iny
-        lda t0+2
-        sta [p0],y
-        iny
-        iny
-        lda #0                  ; (the hidden list: the newest hold)
-        jsr fc_hd_t0
-        lda t0
-        sta [p0],y
-        iny
-        iny
-        lda t0+2
-        sta [p0],y
-        jsr fc_hold
-        lda f:ds_list           ; pushed, whole
-        sta p1
-        lda f:ds_list+2
-        sta p1+2
-        lda p0
-        sta t1
-        lda p0+2
-        sta t1+2
-        jsl ls_append_l
-        jsr fc_drop
         lda #0                  ; the items move: lst -> hidden
         jsr fc_arg
         jsl st_newest_l
@@ -1135,6 +1067,36 @@ bi_detach:
         cpy #12
         bne @mv
         jmp fc_drop             ; (r0: the hidden list)
+@back:  lda #0
+        jsr fc_arg
+        ldy #4                  ; touched? (items, or storage, since)
+        lda [t0],y
+        ldy #8
+        ora [t0],y
+        ldy #10
+        ora [t0],y
+        pha
+        lda #1
+        jsr fc_arg
+        lda t0
+        sta t1
+        lda t0+2
+        sta t1+2
+        lda #0
+        jsr fc_arg
+        jsl ds_put_back_l       ; lst = items, wholesale
+        lda #2                  ; (done: no error pending)
+        jsr fc_arg
+        plx
+        lda t0
+        cmp #C_TRUE
+        bne @x
+        txa
+        beq @x
+        ldx #e_sortmod & $FFFF
+        jml ts_raise_l
+@x:     jsl ret_none_l
+        rts
 
 ; <mmempty>(max?): ValueError "min() iterable argument is empty" (max()).
 bi_mmempty:

@@ -9,8 +9,8 @@
 ; <sorted> / <sort>: (list, key, reverse). The keys are computed once
 ; each, in order, before any comparison; <keysort> then sorts natively.
 ; <sort> takes the items out of the list first (<detach>), as
-; listobject.c does: the key sees it empty, and <keysort> puts them back;
-; an error on the way puts them back too (iters.s ds_restore).
+; listobject.c does: the key sees it empty; its finally puts them back,
+; on every way out (T3 U3: every exit runs finallys).
 ; <minmax>: (iterable, key, max?, default as (d,) or ()), as CPython's
 ; min_max: the first best item by key, val < best (max: >).
 ; The generator helpers (<via> ... <callit>, gens.s) are below it, each
@@ -29,7 +29,12 @@ ts_prelude:
         .byte "def <sort>(a):",10
         .byte "    lst, key, rev = a",10
         .byte "    items = <detach>(lst)",10
-        .byte "    <keysort>(lst, items, [key(x) for x in items], rev)",10
+        .byte "    done = False",10
+        .byte "    try:",10
+        .byte "        <keysort>(items, items, [key(x) for x in items], rev)",10
+        .byte "        done = True",10
+        .byte "    finally:",10
+        .byte "        <detach>(lst, items, done)",10
         .byte "def <minmax>(a):",10
         .byte "    it, key, big, dflt = a",10
         .byte "    first = True",10
