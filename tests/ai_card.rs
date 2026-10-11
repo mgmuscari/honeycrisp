@@ -1945,7 +1945,7 @@ fn p4_a_follow_up_session_attaches_again_after_the_first_ends() {
     use honeycrisp::pythia_host::{start_palimpsest, Attach, AttachWatch};
     use honeycrisp::slot::pythia::http::{Http, SessionEnd};
     let reply = |d: &str, input: &[&str]| serde_json::json!({"thought": "t", "do": d, "input": input}).to_string();
-    let (url, _got) = scripted_server(vec![
+    let (url, got) = scripted_server(vec![
         reply("exec", &["x = 1"]),
         reply("done", &["x is set."]),
         reply("eval", &["x"]),
@@ -2308,13 +2308,39 @@ fn p6_a_soft_reset_from_agent_code_ends_the_session_on_both_sides() {
     assert_eq!(finish(&mut m, &mut next, &end), SessionEnd::Done("y is set.".into()));
 }
 
-/// Mailbox #53: a follow-up started in the frame the last session's end is
-/// seen (the card may not have taken that session's final frame yet, so it's
-/// still busy) waits for the card, then serves; it's never refused.
+/// Holds a session's final frame (its last TOKENS) back from the card until
+/// let go: the moment of mailbox #53's race, made certain (#61).
+struct HoldLast {
+    inner: honeycrisp::slot::pythia::http::Http,
+    held: Option<Event>,
+    go: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl honeycrisp::slot::pythia::backend::Backend for HoldLast {
+    fn submit(&mut self, r: honeycrisp::slot::pythia::backend::Request) { self.inner.submit(r) }
+    fn poll(&mut self) -> Option<Event> {
+        if self.go.load(std::sync::atomic::Ordering::Relaxed) { if let Some(e) = self.held.take() { return Some(e); } }
+        match self.inner.poll() {
+            Some(e @ Event::Tokens { last: true, .. }) if !self.go.load(std::sync::atomic::Ordering::Relaxed) => { self.held = Some(e); None }
+            e => e,
+        }
+    }
+    fn wants_frame(&self) -> bool { self.inner.wants_frame() }
+    fn frame(&mut self, px: &[u32], w: usize, h: usize) { self.inner.frame(px, w, h) }
+    fn video_mode(&mut self, mode: u8) { self.inner.video_mode(mode) }
+    fn drive_busy(&mut self, on: bool) { self.inner.drive_busy(on) }
+    fn pause(&mut self, p: Option<&honeycrisp::slot::pythia::Pause>) { self.inner.pause(p) }
+    fn reset(&mut self) { self.inner.reset() }
+}
+
+/// Mailbox #53, #61: a follow-up started in the frame the last session's end
+/// is seen, while the card hasn't taken that session's last frame (still
+/// busy), waits for the card, then serves within a few frames; it's never
+/// refused.
 #[test]
 fn p6_a_follow_up_started_the_frame_a_session_ends_is_served() {
     let _serial = serial();
-    use honeycrisp::pythia_host::start_palimpsest;
+    use honeycrisp::pythia_host::{card_busy, start_palimpsest, Attach};
     use honeycrisp::slot::pythia::http::{Http, SessionEnd};
     let (url, _got) = scripted_server(vec![
         reply("exec", &["x = 1"]),
@@ -2324,31 +2350,43 @@ fn p6_a_follow_up_started_the_frame_a_session_ends_is_served() {
     ]);
     let http = Http::new(&url, "m").with_palimpsest();
     let end = http.session_end();
-    let card = Pythia::with_backend(4, Box::new(http));
+    let go = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let card = Pythia::with_backend(4, Box::new(HoldLast { inner: http, held: None, go: go.clone() }));
     let audit = card.audit();
     let mut m = Machine::new(honeycrisp::rom::image().unwrap(), 18);
     m.sys.insert_card(4, Box::new(card));
     m.reset();
     let mut first = start_palimpsest(&mut m, 4, "set x to 1");
-    // Wait between frames, so the session's end is seen while its last
-    // frame (TOKENS) still waits to be pumped: the card is still busy.
-    let t = std::time::Instant::now();
-    loop {
-        assert!(t.elapsed().as_secs() < 60, "no end");
-        m.run_frame();
-        let _ = first.tick(&mut m, 4);
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        if let Some(e) = end.lock().unwrap().take() { assert_eq!(e, SessionEnd::Done("x is set.".into())); break; }
-    }
-    // Usually the card is still busy here (the race this covers; before #53
-    // the follow-up was refused and abandoned). Timing may let the last
-    // frame through first; either way the follow-up must serve. The waiting
-    // itself is pinned exactly in pythia_host's
-    // a_start_waits_while_the_card_is_busy_then_goes_or_gives_up.
-    // No frame between: the follow-up starts at once.
+    assert_eq!(finish(&mut m, &mut first, &end), SessionEnd::Done("x is set.".into()));
+    assert!(card_busy(&mut m, 4), "the race: the card hasn't taken the last frame");
+    // In this same frame the follow-up starts; the held frame then goes.
     let mut second = start_palimpsest(&mut m, 4, "is x still set?");
+    go.store(true, std::sync::atomic::Ordering::Relaxed);
+    // (Serving counts the guest finishing the old serve(), its return to
+    // >>>, the attach and the first answer: about 200 frames, measured.)
+    let serving_at = (1..=600).find(|_| { m.run_frame(); second.tick(&mut m, 4) == Attach::Serving });
+    assert!(serving_at.is_some_and(|n| n <= 300), "serves, not abandoned: {serving_at:?}");
     assert_eq!(finish(&mut m, &mut second, &end), SessionEnd::Done("x is still 1.".into()));
     assert!(!audit.entries().iter().any(|e| matches!(e, AuditEntry::BusyRefused { .. })), "{:?}", audit.entries());
+}
+
+/// Mailbox #58, #61: an EXEC sets py_inexec (and the capture) only after
+/// its code compiles, so a SyntaxError in an agent's EXEC is a normal
+/// error result, not refused by Gate 1 and not a pause; the session goes
+/// on.
+#[test]
+fn p6_a_syntax_error_in_an_agents_exec_is_a_normal_result() {
+    let _serial = serial();
+    let (a, e) = steering_session(vec![
+        reply("exec", &["x = ("]),
+        reply("eval", &["6 * 7"]),
+        reply("done", &["It said so."]),
+    ]);
+    let l = line_of(&a, 0, "exec \"x = (\"");
+    assert!(l.contains("raised SyntaxError: '(' was never closed"), "{l}");
+    assert!(!l.contains("paused") && !a[1].contains("Paused:"), "{}", a[1]);
+    assert!(line_of(&a, 1, "eval 6 * 7").contains("= 42"), "{}", a[2]);
+    assert_eq!(e, honeycrisp::slot::pythia::http::SessionEnd::Done("It said so.".into()));
 }
 
 // ---- P6c: steering, end to end (design P6 Verification 5, mailbox #56) ----
