@@ -757,6 +757,21 @@ Three things for agent mode, in every profile unless noted:
   - They never call the model unasked.
 - **A pause never frees a frame the agent can still name,** and nothing
   can resume a chain after KILL. The card's reset cold-starts the machine.
+- **What agent code can do to its own session (mailbox #46).** Under full
+  control, agent code can poke the card. These are ACCEPTED, because each
+  hurts only the agent's own session and none calls the model:
+  - CANCEL ends its own session;
+  - KILL_KEY kills it (and resets, with code_posted set);
+  - a forged RESULT for its own EXEC;
+  - a forged PAUSED note (guest_text'd; it sets code_posted, the safe
+    direction);
+  - CAPS writes in a closed window (revoke only).
+  **Two gates GUARD the rest.** On the guest side, `<py>` refuses every
+  call while `py_agent_code` holds, so agent code can't reach the driver
+  by any path. On the card, PROMPT, GENERATE and AGENT are refused with
+  AGENT_BUSY while a session runs, and SOFT_RESET ends the session as
+  reset does. So no guest path makes the card send a model request in
+  the middle of a session.
 - **P6's steering semantics are a one-way door.** Programs and prompts will
   come to depend on what `return N` and `retry N` mean. Change them only
   with Maddy.
