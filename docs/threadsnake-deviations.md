@@ -354,6 +354,14 @@ gets CPython's own TypeError). Pinned by
 `TypeError: a class has at most 63 bases in Threadsnake`. CPython has no
 such limit. Not pinned by the oracle (a test would need 64 classes).
 
+## A class whose base isn't a class: a different message
+
+`class S(1): pass` and `type('X', (1,), {})` are TypeErrors in both, but
+CPython's words come from looking for a metaclass ("metaclass conflict:
+..." or "int() takes at most 2 arguments"), and Threadsnake, which has
+no metaclasses, says `TypeError: bases must be classes`. Wording only;
+not pinned by the oracle.
+
 ## getattr() and its kin intern the name they're given
 
 `getattr`, `hasattr`, `setattr` and `delattr` make the str they're given

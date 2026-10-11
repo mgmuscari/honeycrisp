@@ -32,6 +32,12 @@ vm_run:
 ; Push a frame for the code object p1, taking bi_argc arguments from
 ; [bi_args] (on the caller's stack, with the callee just below them).
 ; The caller's stack loses the callee and the arguments.
+; fr_knext (a dunder's call's kind, #14.1): each way out delivers or
+; clears it (#23): @save writes it into the caller once the push has
+; succeeded; a generator function's frame leaves through gen_make's
+; gen_made, which hands the generator to dn_ret by it; a raise (the
+; recursion limit, vm_bind's TypeErrors, MemoryError) drops it in
+; ts_abandon's ts_clear_native.
 ; Entry A16 I16; exit: to vm_next.
 vm_push:
         lda vm_depth

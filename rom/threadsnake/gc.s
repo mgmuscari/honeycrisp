@@ -836,19 +836,26 @@ gc_sweep:
 ; Testing (TSF_TORTURE): the unmarked object p2 (t2 bytes) is poisoned,
 ; so a missing root shows; once, when it is freed, never again as part
 ; of a free block at each collection (#20: that cost grew with a free
-; run's size, to 19% of a torture run).
+; run's size, to 19% of a torture run). An older free block merged into
+; a run gets just its header words again (#23).
 ; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
 gc_poison:
         lda ts_flags
         and #TSF_TORTURE
         beq @x
+        ldx t2
         lda [p2]
         and #$00FF
         cmp #TY_FREE
-        beq @x
-        ldx t2
+        bne @p0
+        lda t1                  ; an older free block inside a run: just its
+        cmp #$FFFF              ; header words, so a pointer to it reads
+        beq @x                  ; $DEAD again (#23; a run's first keeps
+        cpx #8                  ; its: gc_close makes it the block)
+        bcc @p0
+        ldx #8
+@p0:    lda #$DEAD
         ldy #$0000
-        lda #$DEAD
 @p:     sta [p2],y
         iny
         iny

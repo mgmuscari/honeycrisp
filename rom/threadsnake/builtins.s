@@ -459,7 +459,15 @@ is_check:
         sta t1
         pla
         sta t1+2
-        jsl cl_isa_l            ; is it t1, or under it? (classes.s: the
+        lda r0                  ; t1 itself: at once (#22)
+        cmp t1
+        bne @walk
+        lda r0+2
+        cmp t1+2
+        bne @walk
+        sec
+        rts
+@walk:  jsl cl_isa_l            ; is it t1, or under it? (classes.s: the
         rts                     ; builtin hierarchy as data, a class's MRO)
 @tuple: jsr ts_type1
         cmp #TY_TUPLE
