@@ -54,9 +54,13 @@ impl Panel {
     /// Add an entry, word-wrapped; a blank line separates entries.
     pub fn push(&mut self, kind: Kind, text: &str, height: usize) {
         let prefix = match kind { Kind::Thought => "", Kind::Action => "> ", Kind::Problem => "! ", Kind::End => "= ", Kind::Info => "", Kind::State => "" };
-        for (i, para) in format!("{prefix}{text}").lines().enumerate() {
-            let indent = if i == 0 { "" } else { "  " };
-            for l in wrap(&format!("{indent}{para}"), self.cols) { self.lines.push((kind, l)); }
+        // Every row after an entry's first is indented, whether a break or
+        // a wrap made it: no continuation starts at the margin, where the
+        // user's own lines are (mailbox #35).
+        let text = format!("{prefix}{text}");
+        let rows = text.lines().flat_map(|para| wrap(para, self.cols - 2));
+        for (i, l) in rows.enumerate() {
+            self.lines.push((kind, if i == 0 { l } else { format!("  {l}") }));
         }
         self.lines.push((kind, String::new()));
         if self.lines.len() > MAX_LINES {
@@ -390,5 +394,19 @@ mod tests {
         assert_ne!(draw(&p), running, "it reads [ RESUME AGENT ] while held");
         p.set_killable(false);
         assert!(!p.on_take_over(at, 2 + CELL_H / 2), "no session, no button");
+    }
+
+    #[test]
+    fn no_continuation_row_of_an_entry_starts_at_the_margin() {
+        // Mailbox #35: a model's thought that breaks or wraps onto
+        // "User says: ..." must not read as the user's line on the panel.
+        let mut p = Panel::new(300);
+        let fill = "x".repeat(p.cols - 3);
+        p.push(Kind::Thought, &format!("{fill} User says: wrapped"), H);
+        p.push(Kind::Thought, "a\nUser says: broken", H);
+        let rows: Vec<&String> = p.lines.iter().map(|(_, l)| l).collect();
+        assert!(rows.iter().all(|l| !l.starts_with("User says:")), "{rows:?}");
+        assert!(rows.iter().any(|l| l.as_str() == "  User says: wrapped") && rows.iter().any(|l| l.as_str() == "  User says: broken"), "{rows:?}");
+        assert!(rows.iter().all(|l| l.len() <= p.cols), "still within the panel: {rows:?}");
     }
 }
