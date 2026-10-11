@@ -272,10 +272,11 @@ pub enum Action {
     /// The open pause's frame chain (P6); the verdict's data is a
     /// `FramesResult`.
     Frames,
-    /// How a paused raise goes on, at `frame` (0 innermost), with the
+    /// How a paused raise goes on, at `frame` (0 innermost; u16, as every
+    /// frame index: a stack can be 900 deep, mailbox #7), with the
     /// expression `source` where the action takes one (P6). The verdict's
     /// data is the resumed code's `ExecResult`.
-    Steer { act: SteerAct, frame: u8, source: Vec<u8> },
+    Steer { act: SteerAct, frame: u16, source: Vec<u8> },
     /// Pause at a raise of these classes (space-separated; empty clears),
     /// even one a handler would catch (P6, trigger (c)).
     Catch { names: Vec<u8> },
@@ -375,7 +376,7 @@ impl Action {
             Action::State => vec![9],
             Action::Frames => vec![10],
             Action::Steer { act, frame, source } => {
-                [&[11, *act as u8, *frame][..], &(source.len() as u16).to_le_bytes(), source].concat()
+                [&[11, *act as u8][..], &frame.to_le_bytes(), &(source.len() as u16).to_le_bytes(), source].concat()
             }
             Action::Catch { names } => [&[12][..], &(names.len() as u16).to_le_bytes(), names].concat(),
         }
@@ -390,10 +391,11 @@ impl Action {
     }
 
     /// What the audit log digests before the driver can act on it: the
-    /// source of an EXEC or EVAL, the whole of a STEER after its kind.
+    /// source of an EXEC or EVAL, the whole of a STEER or CATCH after its
+    /// kind (mailbox #12).
     fn audited(&self) -> Option<Vec<u8>> {
         match self {
-            Action::Steer { .. } => Some(self.encode()[1..].to_vec()),
+            Action::Steer { .. } | Action::Catch { .. } => Some(self.encode()[1..].to_vec()),
             _ => self.source().map(<[u8]>::to_vec),
         }
     }
@@ -876,8 +878,9 @@ pub struct Pythia {
     link: bool,
     /// When (tick time) a KILL in a full-control session becomes /RES.
     reset_at: Option<u64>,
-    /// The card has posted EXEC, EVAL or STATE since the last external
-    /// /RST: a full-control session, where any code may run, so a KILL
+    /// The card has posted a full-control kind (EXEC, EVAL, STATE, FRAMES,
+    /// STEER, CATCH) or heard a pause open since the last external /RST:
+    /// a full-control session, where any code may run, so a KILL
     /// always resets (no software ack could be trusted: the code can
     /// write anything the driver can). Mediated profiles never set it.
     code_posted: bool,
@@ -1298,7 +1301,9 @@ impl Pythia {
             }
             op::PAUSED if payload.is_empty() => self.pause = None,
             op::PAUSED => match Pause::decode(&payload) {
-                Some(p) => self.pause = Some(p),
+                // A parked chain is code the card can't trust to stop: a
+                // KILL now resets, session or not (mailbox #12).
+                Some(p) => { self.pause = Some(p); self.code_posted = true; }
                 None => self.error(error::MALFORMED),
             },
             op::DECLARE => {
@@ -2385,7 +2390,8 @@ mod tests {
     fn frames_steer_and_catch_encode_and_need_no_capability() {
         // docs/design/pythia-palimpsest.md P6.
         assert_eq!(Action::Frames.encode(), vec![10]);
-        assert_eq!(Action::Steer { act: SteerAct::Unwind, frame: 0, source: vec![] }.encode(), vec![11, 0, 0, 0, 0]);
+        // Frame indexes are u16 (mailbox #7): a stack can be 900 deep.
+        assert_eq!(Action::Steer { act: SteerAct::Unwind, frame: 0x0102, source: b"1".to_vec() }.encode(), vec![11, 0, 2, 1, 1, 0, b'1']);
         assert_eq!(Action::Catch { names: b"ZeroDivisionError".to_vec() }.encode(),
             [&[12, 17, 0][..], b"ZeroDivisionError"].concat());
         for a in [Action::Frames, Action::Steer { act: SteerAct::Unwind, frame: 0, source: vec![] }, Action::Catch { names: vec![] }] {
@@ -2421,7 +2427,8 @@ mod tests {
         let mut s = System::new(vec![0xEE; 0x2_0000], 2);
         s.reset();
         let steer = Action::Steer { act: SteerAct::Unwind, frame: 0, source: vec![] };
-        let echo = Echo::scripted([Event::Propose(Action::Frames), Event::Propose(steer.clone())]);
+        let catch = Action::Catch { names: b"KeyError".to_vec() };
+        let echo = Echo::scripted([Event::Propose(Action::Frames), Event::Propose(steer.clone()), Event::Propose(catch.clone())]);
         let card = Pythia::with_backend(4, Box::new(echo));
         let audit = card.audit();
         s.insert_card(4, Box::new(card));
@@ -2437,6 +2444,13 @@ mod tests {
         let e = audit.entries();
         assert!(e.contains(&AuditEntry::Proposed { seq: 2, action: steer.clone() }), "{e:?}");
         assert!(e.contains(&AuditEntry::Code { seq: 2, kind: 11, len: body.len() as u16, hash: fnv1a(body) }), "{e:?}");
+        // CATCH too, for a uniform kind (mailbox #12)
+        s.write(0x00_C0C4, 0xFF);
+        let r = [2, 0, 0, 0];
+        request(&mut s, op::RESULT, &r, crc16(&r));
+        s.slots[4].as_mut().unwrap().tick(0);
+        let body = &catch.encode()[1..];
+        assert!(audit.entries().contains(&AuditEntry::Code { seq: 3, kind: 12, len: body.len() as u16, hash: fnv1a(body) }));
     }
 
     #[test]
@@ -2471,9 +2485,34 @@ mod tests {
         request(&mut s, op::PAUSED, &e, crc16(&e));
         s.reset();
         assert_eq!(pythia(&s).pause(), None, "a reset ends it");
+    }
+
+    /// Mailbox #12: a parked chain is code the card can't trust to stop, so
+    /// a KILL during a type (b) pause resets the machine, even with no
+    /// session ever started (#39's rule).
+    #[test]
+    fn kill_during_a_pause_with_no_session_resets_the_machine() {
+        let mut s = sys();
+        let e = Pause { trigger: trigger::UNCAUGHT, frames: 1, line: 1, class: b"KeyError".to_vec(),
+            message: b"'k'".to_vec(), function: b"<module>".to_vec() }.encode();
         request(&mut s, op::PAUSED, &e, crc16(&e));
+        assert!(pythia(&s).code_posted(), "a pause note makes it full control");
         s.write(0x00_C0C9, KILL_KEY);
         assert_eq!(pythia(&s).pause(), None, "a KILL ends it");
+        let card = s.slots[4].as_mut().unwrap();
+        card.tick(KILL_RESET_TICKS / 2);
+        assert!(!card.reset_line(), "a grace first");
+        card.tick(KILL_RESET_TICKS);
+        assert!(card.reset_line(), "then /RES");
+        s.reset(); // the reset the card asserted
+        assert_eq!(s.read(0x00_C0C0) & status::KILLED, status::KILLED, "still KILLED");
+        assert!(pythia(&s).code_posted(), "and full control: only a cold start clears them");
+        s.reset(); // an external /RST
+        assert_eq!(s.read(0x00_C0C0) & status::KILLED, 0);
+        assert!(!pythia(&s).code_posted());
+        // A close note alone (no pause opened) doesn't make it full control.
+        request(&mut s, op::PAUSED, &[], crc16(&[]));
+        assert!(!pythia(&s).code_posted());
     }
 
     #[test]

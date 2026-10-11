@@ -190,6 +190,10 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
             },
             CodeAct::Unwind => match env.propose(Action::Steer { act: SteerAct::Unwind, frame: 0, source: vec![] })? {
                 // The paused EXEC or EVAL finishes: its result is the unwind's.
+                // A type (b) or (c) pause has no EXEC to finish (mailbox #7).
+                (0, _, data) if data.is_empty() => {
+                    "unwind: the error went on from the pause (to a handler, or printed at >>>)".into()
+                }
                 (0, value, data) => format!("unwind: {}", self.resumed(value, &data, false)),
                 (_, pause_refusal::NO_PAUSE, _) => { self.pause_open = false; "unwind: no pause is open".into() }
                 (v, why, _) => format!("unwind: {}", refused(v, why)),
@@ -200,11 +204,13 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
 
 impl Palimpsest {
     /// The result of code that ran, or ran on after a pause: it may have
-    /// paused (again).
+    /// paused (again). Whether one that was open still is (an EVAL leaves
+    /// it, an EXEC in the globals unwinds it: Definitions 4) the next
+    /// look's FRAMES says.
     fn resumed(&mut self, value: u8, data: &[u8], eval: bool) -> String {
-        self.pause_open = value == PAUSED;
+        self.pause_open |= value == PAUSED;
         let line = result_line(data, eval);
-        if self.pause_open { format!("{line}, and paused there: its frames are kept until you unwind") } else { line }
+        if value == PAUSED { format!("{line}, and paused there: its frames are kept until you unwind") } else { line }
     }
 }
 
@@ -407,6 +413,9 @@ mod tests {
                         self.pause = Some(zero_division());
                         return Ok((0, PAUSED, r("", "", "ZeroDivisionError: division by zero")));
                     }
+                    // Only an EXEC in the session's globals unwinds an open
+                    // pause (design P6, Definitions 4).
+                    self.pause = None;
                     match s.split_once(" = ") {
                         Some((n, v)) => { self.globals.push((n.trim().into(), v.trim().into())); (0, 0, r("", "", "")) }
                         None if s.starts_with("print(") => {
@@ -435,6 +444,8 @@ mod tests {
                     None => (1, pause_refusal::NO_PAUSE, vec![]),
                 },
                 Action::Steer { act: SteerAct::Unwind, frame: 0, .. } => match self.pause.take() {
+                    // Outside an EXEC (types b and c) there's no result to give (mailbox #7).
+                    Some(p) if p.trigger != trigger::AGENT => (0, 0, vec![]),
                     Some(_) => (0, 0, r("", "", "ZeroDivisionError: division by zero")),
                     None => (1, pause_refusal::NO_PAUSE, vec![]),
                 },
@@ -605,11 +616,12 @@ mod tests {
     #[test]
     fn a_session_that_starts_at_a_pause_sees_it_first() {
         // F6 on a type (b) pause: the pause is open before the first look.
-        let mut env = Driver { replies: [reply("done", &["It is a zero."])].into_iter().collect(), ..Driver::default() };
+        let mut env = Driver { replies: [reply("unwind", &[]), reply("done", &["It is a zero."])].into_iter().collect(), ..Driver::default() };
         env.pause = Some(FramesResult { trigger: trigger::UNCAUGHT, ..zero_division() });
         let mut m = Machine::new(Config { goal: "why?".into(), max_steps: 4, max_tokens: 100, ..Config::default() });
         assert_eq!(m.run(&mut env, &mut Palimpsest::new(false)), Ok(()));
         assert!(env.asked[0].contains("Paused: ZeroDivisionError: division by zero in f, line 3 (2 frames)"), "{}", env.asked[0]);
+        assert!(env.asked[1].contains("unwind: the error went on from the pause (to a handler, or printed at >>>)"), "{}", env.asked[1]);
     }
 
     #[test]
@@ -617,6 +629,19 @@ mod tests {
         let sys = Palimpsest::new(false).system_prompt(&Config::default());
         assert!(sys.contains("do \"frames\"") && sys.contains("do \"unwind\""), "{sys}");
         assert!(sys.contains("Paused:"), "{sys}");
+    }
+
+    #[test]
+    fn an_eval_leaves_the_pause_open_and_an_exec_in_the_globals_unwinds_it() {
+        // Design P6, Definitions 4: only an EXEC at $FFFF unwinds a pause.
+        let (_, env) = session(&[
+            reply("exec", &["f(0)"]),
+            reply("eval", &["nope"]),
+            reply("exec", &["x = 1"]),
+            reply("done", &["It moved on."]),
+        ]);
+        assert!(env.asked[2].contains("Paused: ZeroDivisionError"), "an eval leaves it open: {}", env.asked[2]);
+        assert!(!env.asked[3].contains("Paused:"), "an exec unwound it: {}", env.asked[3]);
     }
 }
 
