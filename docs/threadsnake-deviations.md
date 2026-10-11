@@ -397,6 +397,15 @@ as `__add__ = len`, a staticmethod, a bound method) is `TypeError: a
 dunder must be a Python function in Threadsnake`; CPython runs it through
 the descriptor protocol. Pinned by `tests/threadsnake/dunder_func_dev.py`.
 
+## A builtin type's dunders aren't its methods
+
+`d.__setitem__(k, v)`, `d.__getitem__(k)`, `(1).__add__(2)` and the like
+call a builtin type's dunder as a method in CPython. Threadsnake's
+builtin types have no such attributes: `AttributeError: 'dict' object has
+no attribute '__setitem__'`. The operators themselves (`d[k] = v`, `1 +
+2`) and a class's own dunders work (#37). Pinned by
+`tests/threadsnake/builtin_dunder_dev.py`.
+
 ## setattr() interns the name it's given
 
 `setattr` makes the str it's given a name (as the compiler does for

@@ -610,6 +610,11 @@ OPL_ATTR   = 3              ; LOAD_METHOD, STORE_ATTR, DELETE_ATTR's length
 FRK_BINI   = 4              ; BINARY met an instance (T4 U7, dunders.s):
 FRK_BINF   = 5              ; its __iadd__, its __add__ (a's), its
 FRK_BINR   = 6              ; __radd__ (b's: a copy of a above [a b])
+FRK_CMPF   = 7              ; a's __lt__ ... (U8)
+FRK_CMPR   = 8              ; b's reflected one (a copy of a above [a b])
+FRK_CMPFN  = 9              ; a's __eq__ for !=, its answer inverted
+FRK_CMPRN  = 10             ; b's __eq__ for !=, inverted (a's copy above)
+FRK_CONT   = 11             ; b's __contains__ for in, not in (a's copy)
 OPL_BIN    = 2              ; BINARY's length (FRK_BIN*'s)
 
 ; ---- tokens ----
@@ -846,7 +851,10 @@ DN_FWD     = CN_N + 1       ; + DF_*: __add__ ...
 DN_REFL    = DN_FWD + DF_N  ; + DF_*: __radd__ ...
 DN_INPL    = DN_REFL + DF_N ; + DF_*: __iadd__ ...
 DN_UNARY   = DN_INPL + DF_N ; + 0, 1, 2: __neg__, __pos__, __invert__
-DN_N       = DF_N * 3 + 4   ; (NotImplemented's name included)
+DN_CMP     = DN_UNARY + 3   ; + B_* - B_EQ: __eq__, __ne__, __lt__, __le__,
+                            ; __gt__, __ge__ (U8)
+DN_CONTAINS = DN_CMP + 6    ; __contains__ (U8)
+DN_N       = DN_CONTAINS + 1 - CN_N ; (NotImplemented's name included)
 ; the attribute names exceptions have (ex_anames)
 EA_ARGS    = 0
 EA_VALUE   = 1

@@ -2493,7 +2493,7 @@ cl_dictprop:
         jsr dn_kbit
         asl a
         tax
-        lda f:cl_bits,x
+        lda f:dn_bits,x
         ldy #CL_DMASK
         ora [p1],y
         sta [p1],y

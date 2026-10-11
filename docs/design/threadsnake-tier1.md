@@ -1037,6 +1037,25 @@ the lead.
   - `in` and `not in`: `__contains__`, else `__iter__` (path 1 through
     `<in>`/`<notin>`, prelude.s, which gens.s loads).
   - RED: `dunder_compare.py`.
+- **U8, as built:** comparisons and `in` share BINARY's path (dunders.s).
+  - `dn_cmpstep` follows CPython's do_richcompare:
+    - b's reflected method first when b's class is under a's and isn't
+      it (no override check, unlike arithmetic);
+    - then a's;
+    - then b's reflected method, b's class a's own included.
+  - A class without `__ne__` uses its `__eq__`, inverted (FRK_CMPFN/RN).
+  - All declining, BINARY runs natively once: `==` is identity, and the
+    rest give CPython's "'<' not supported between instances of ...".
+  - Kinds are FRK_CMPF/CMPR/CMPFN/CMPRN/CONT; `dn_rkinds` and
+    `dn_phases` say which leave a's copy above `[a b]` and what follows
+    their NotImplemented.
+  - `in`/`not in` run b's `__contains__(a)`, its answer made a bool by
+    native truth. `__bool__` on that answer waits for U11. Without
+    `__contains__` it stays the native TypeError until U10's `__iter__`.
+  - CL_DMASK: the comparisons share bit 14, `__contains__` has 15
+    (`dn_bits`).
+  - A native container's own `in`/`==` over instances (path 2) is
+    U12/U14's.
 - **U9. `__str__` and `__repr__`.**
   - `str(x)`, `repr(x)` and the REPL's echo run them with kind STR (a
     non-str result is a TypeError). Defaults: `__str__` is `__repr__`.

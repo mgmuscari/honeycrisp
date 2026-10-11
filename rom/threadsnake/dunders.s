@@ -26,12 +26,19 @@ dn_names:
         .byte 8,"__imod__", 8,"__ipow__", 11,"__ilshift__", 11,"__irshift__"
         .byte 8,"__iand__", 8,"__ixor__", 7,"__ior__"
         .byte 7,"__neg__", 7,"__pos__", 10,"__invert__"
+        .byte 6,"__eq__", 6,"__ne__", 6,"__lt__", 6,"__le__", 6,"__gt__", 6,"__ge__"
+        .byte 12,"__contains__"
         .byte 0
 
 ; A = the CL_DMASK bit of dunder A (DN_FWD + A): a binary family's three
-; share one (0-10), the unary ones have theirs (11-13).
+; share one (0-10), the unary ones have theirs (11-13), the comparisons
+; share 14, __contains__ has 15.
 ; Entry A16 I16; exit A16 I16.
 dn_kbit:
+        cmp #DN_CONTAINS-DN_FWD
+        bcs @c
+        cmp #DN_CMP-DN_FWD
+        bcs @r
         cmp #DN_UNARY-DN_FWD
         bcs @u
 @m:     cmp #DF_N
@@ -40,6 +47,13 @@ dn_kbit:
         bra @m
 @u:     sbc #DN_UNARY-DN_FWD-DF_N
 @x:     rts
+@r:     lda #14
+        rts
+@c:     lda #15
+        rts
+; CL_DMASK's bits, by dn_kbit.
+dn_bits: .word $0001, $0002, $0004, $0008, $0010, $0020, $0040, $0080
+        .word $0100, $0200, $0400, $0800, $1000, $2000, $4000, $8000
 
 ; Carry set and A = the family (DF_*) of the op A (B_*, augmented or
 ; not); carry clear when it has none (comparisons, is, in).
@@ -118,7 +132,7 @@ dn_find:
         tax
         ldy #CL_DMASK
         lda [p1],y
-        and f:cl_bits,x
+        and f:dn_bits,x
         beq @no
         pla
         clc
@@ -188,31 +202,66 @@ dn_binop:
 @x:     pla
         rts
 
-; dn_ret's for FRK_BIN* (X; t0 = the method's result). Not
-; NotImplemented: it replaces [a b]. Else the next method's frame (carry
+; dn_ret's for FRK_BINI .. FRK_CONT (X; t0 = the method's result). In
+; [a b]'s place goes: __contains__'s answer as a bool (not in: the other
+; one); a method's NotImplemented-or-not value (FRK_CMPFN/RN: __eq__'s
+; for !=, inverted). On NotImplemented, the next method's frame (carry
 ; set), or the op once more, natively (dn_skip; carry clear).
 dn_binret:
-        cpx #FRK_BINR           ; (b's left a copy of a above [a b])
-        bne @n
+        lda f:dn_rkinds-FRK_BINI,x ; (b's left a copy of a above [a b])
+        and #$00FF
+        beq @n
         jsr dn_drop
-@n:     lda t0+2
-        bne @val
+@n:     cpx #FRK_CONT
+        bne @nc
+        lda vm_ip               ; in: a bool; not in: the other one (vm_ip
+        dec a                   ; past the op: its B_* just before)
+        sta p2
+        lda vm_ip+2
+        sta p2+2
+        lda [p2]
+        and #$00FF
+        pha
+        jsl ts_truth_l
+        sta m0
+        pla
+        cmp #B_NOTIN
+        bne @in
+        lda m0
+        eor #$0001
+        sta m0
+@in:    lda m0
+        bne @t
+@f:     lda #C_FALSE
+        bra @b
+@t:     lda #C_TRUE
+@b:     sta t0
+        stz t0+2
+        bra @val
+@nc:    lda t0+2
+        bne @v
         lda t0
         cmp #C_NOTIMPL
-        bne @val
+        bne @v
         lda vm_ip               ; (the op's start, #10)
         sec
         sbc #OPL_BIN
         sta vm_ip
-        txa                     ; FRK_BINI/F/R: DP_AFTERI/F/R
-        sec
-        sbc #FRK_BINI-DP_AFTERI
+        lda f:dn_phases-FRK_BINI,x
+        and #$00FF
         jsr dn_step
         bcs @x
         lda #$0001
         sta f:dn_skip
         clc
 @x:     rts
+@v:     cpx #FRK_CMPFN          ; __eq__'s answer for !=: inverted
+        beq @inv
+        cpx #FRK_CMPRN
+        bne @val
+@inv:   jsl ts_truth_l
+        beq @t
+        bra @f
 @val:   jsr dn_drop
         jsr dn_drop
         lda t0
@@ -232,12 +281,17 @@ dn_drop:
         sbc #4
         sta vm_sp
         rts
+; Per kind FRK_BINI ..: 1 when b's method ran (a's copy above [a b]); the
+; phase that follows its NotImplemented.
+dn_rkinds: .byte 0, 0, 1, 0, 1, 0, 1, 1
+dn_phases: .byte DP_AFTERI, DP_AFTERF, DP_AFTERR, DP_AFTERF, DP_AFTERR
+        .byte DP_AFTERF, DP_AFTERR, 0
+        .assert FRK_BINF = FRK_BINI + 1 && FRK_BINR = FRK_BINI + 2 && FRK_CMPF = FRK_BINI + 3 && FRK_CMPR = FRK_BINI + 4 && FRK_CMPFN = FRK_BINI + 5 && FRK_CMPRN = FRK_BINI + 6 && FRK_CONT = FRK_BINI + 7, "dn_rkinds' and dn_phases' order"
 
 DP_START   = 0                  ; dn_step's phases
 DP_AFTERI  = 1                  ; (after the __iadd__, __add__, __radd__
 DP_AFTERF  = 2                  ; declined: FRK_BINI + 1 ...)
 DP_AFTERR  = 3
-        .assert FRK_BINF - FRK_BINI = DP_AFTERF - DP_AFTERI && FRK_BINR - FRK_BINI = DP_AFTERR - DP_AFTERI, "dn_binret's phases"
         .assert OP_BINARY = 9, "OPL_BIN: BINARY's length (closures.s op_len)"
 
 ; The next dunder for [a b] at the op (vm_ip), in phase A, as CPython's
@@ -251,7 +305,19 @@ dn_step:
         ldy #1
         lda [vm_ip],y
         and #$00FF
-        pha                     ; 3,s: the op
+        cmp #B_EQ               ; (comparisons, in: their own order)
+        bcc @arith
+        cmp #B_GE+1
+        bcs @nc
+        pla
+        brl dn_cmpstep
+@nc:    cmp #B_IN
+        bcc @arith
+        cmp #B_NOTIN+1
+        bcs @arith
+        pla
+        brl dn_instep
+@arith: pha                     ; 3,s: the op
         jsr dn_family
         bcs @fam
         pla
@@ -416,9 +482,11 @@ dn_push:
         sta bi_args+2
         sta f:bi_base+2
         sta p2+2
-        lda f:fr_knext
-        cmp #FRK_BINR
-        beq @r
+        lda f:fr_knext          ; (b's: dn_rkinds)
+        tax
+        lda f:dn_rkinds-FRK_BINI,x
+        and #$00FF
+        bne @r
         lda vm_sp
         sec
         sbc #8
@@ -458,6 +526,149 @@ dn_push:
         adc #OPL_BIN
         sta vm_ip
         rts
+
+; ---- comparisons, in (U8) ------------------------------------------------------
+
+; dn_step's for B_EQ .. B_GE (A = the phase), as CPython's do_richcompare:
+; b's reflected method first when b's class is under a's (a different
+; one); a's; then b's (b's class a's own too). __ne__ that a class lacks
+; is its __eq__ inverted. All declining, the native op: == is identity,
+; the rest CPython's TypeError.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+dn_cmpstep:
+        pha                     ; 5,s: the phase
+        ldy #1
+        lda [vm_ip],y
+        and #$00FF
+        sec
+        sbc #B_EQ
+        pha                     ; 3,s: which (B_* - B_EQ)
+        jsr dn_cmprev
+        lda #$0000
+        rol a
+        pha                     ; 1,s: 1 when b's goes first
+        lda 5,s
+        beq @start
+        cmp #DP_AFTERR
+        beq @aftr
+        lda 1,s                 ; DP_AFTERF: b's next, unless it went first
+        bne @none
+        bra @rlast
+@start: lda 1,s
+        bne @rfirst
+        jsr dn_cmpf             ; a's, then b's
+        bcs @push
+@rlast: jsr dn_cmpr
+        bcs @push
+        bra @none
+@rfirst:
+        jsr dn_cmpr             ; b's, then a's
+        bcs @push
+        bra @flast
+@aftr:  lda 1,s                 ; DP_AFTERR: a's next, if b's went first
+        beq @none
+@flast: jsr dn_cmpf
+        bcs @push
+@none:  pla
+        pla
+        pla
+        clc
+        rts
+@push:  jsr dn_push
+        pla
+        pla
+        pla
+        sec
+        rts
+
+; Carry set when b's reflected method goes first: a and b instances of
+; different classes, b's under a's.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+dn_cmprev:
+        ldx #8
+        jsr dn_cls
+        bcc @no
+        lda t0
+        sta t1
+        lda t0+2
+        sta t1+2
+        ldx #4
+        jsr dn_cls
+        bcc @no
+        lda t0
+        cmp t1
+        bne @d
+        lda t0+2
+        cmp t1+2
+        beq @no
+@d:     lda t0
+        sta r0
+        lda t0+2
+        sta r0+2
+        jmp cl_isa
+@no:    clc
+        rts
+
+; a's method for the comparison at dn_cmpstep's 3,s: carry set, r0 = it
+; and A = its kind; for != without __ne__, its __eq__ (FRK_CMPFN).
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+dn_cmpf:
+        lda 5,s
+        clc
+        adc #DN_CMP-DN_FWD
+        ldx #8
+        jsr dn_find
+        lda #FRK_CMPF
+        bcs @x
+        lda 5,s
+        cmp #B_NE-B_EQ
+        bne @no
+        lda #DN_CMP-DN_FWD      ; (__eq__)
+        ldx #8
+        jsr dn_find
+        lda #FRK_CMPFN
+        bcs @x
+@no:    clc
+@x:     rts
+
+; b's reflected method for the comparison at dn_cmpstep's 3,s: carry
+; set, r0 = it and A = its kind (FRK_CMPR; FRK_CMPRN for != through b's
+; __eq__).
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+dn_cmpr:
+        lda 5,s
+        tax
+        lda f:dn_swap,x
+        and #$00FF
+        clc
+        adc #DN_CMP-DN_FWD
+        ldx #4
+        jsr dn_find
+        lda #FRK_CMPR
+        bcs @x
+        lda 5,s
+        cmp #B_NE-B_EQ
+        bne @no
+        lda #DN_CMP-DN_FWD
+        ldx #4
+        jsr dn_find
+        lda #FRK_CMPRN
+        bcs @x
+@no:    clc
+@x:     rts
+; Each comparison's reflection: == ==, != !=, < >, <= >=, > <, >= <=.
+dn_swap: .byte 0, 1, 4, 5, 2, 3
+
+; dn_step's for B_IN, B_NOT_IN: b's __contains__(a) (FRK_CONT), or none.
+dn_instep:
+        ldx #4
+        lda #DN_CONTAINS-DN_FWD
+        jsr dn_find
+        bcc @x
+        lda #FRK_CONT
+        jsr dn_push
+        sec
+@x:     rts
 
 ; ---- NEG, POS, INVERT ----------------------------------------------------------
 
