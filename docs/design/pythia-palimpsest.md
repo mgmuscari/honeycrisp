@@ -463,6 +463,14 @@ override the looser wording above).**
      an empty-data steer result as terminal: Done, "the program went on".
      If the program pauses again, the panel offers F6 again. For (a)
      pauses this doesn't arise: an unwind resumes the old `serve()`.
+   - **While a (b) or (c) pause waits outside a session** (mailbox #41),
+     the guest prints one line, "Paused: <class>: <message> in <function>,
+     line <n> (F6: Pythia, Ctrl-C: let it go)", and sits in a small wait
+     loop, not at `>>>`. Typing new statements over a parked program would
+     need rules of its own. The loop polls for Ctrl-C (unwind: the error
+     prints, then `>>>`) and for the card's attach request (`serve()` with
+     the pause open). When an F6 session ends with the pause still open,
+     it goes back to the wait loop. KILL still resets.
    - **Breakpoints:** Ctrl-C at a `breakpoint()` pause raises
      KeyboardInterrupt from the `breakpoint()` call (R2: the user wins).
      `unwind` isn't offered for a breakpoint pause, since there's no raise
