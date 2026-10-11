@@ -2716,3 +2716,44 @@ fn p6c_a_second_steer_after_the_run_paused_again_lands_on_the_new_exception() {
     assert!(!l.contains("not offered") && !l.contains("refused"), "{l}");
     assert!(line_of(&a, 4, "eval r").contains("= 7"), "not 107, not 9: {}", a[5]);
 }
+
+/// Mailbox #74 (the reviewer's pin): an exception raised and handled inside
+/// a discarded frame's finally doesn't end the steer: return 1 9 still
+/// lands, and the finally ran whole.
+#[test]
+#[ignore = "awaits implementer2 P6c ROM"]
+fn p6c_an_exception_handled_inside_a_discarded_finally_doesnt_end_the_steer() {
+    let _serial = serial();
+    let (a, _) = steering_session(vec![
+        reply("exec", &["log = []", "def f():", "    try:", "        1 // 0", "    finally:", "        try:",
+            "            {}['k']", "        except KeyError:", "            log.append('k')", "        log.append('f')",
+            "def g():", "    return f() + 100"]),
+        reply("exec", &["r = g()"]),
+        reply("return", &["1", "9"]),
+        reply("eval", &["(r, log)"]), reply("done", &["r is 9."]),
+    ]);
+    paused_in(&a[2], "ZeroDivisionError", "f", 3);
+    let l = line_of(&a, 2, "return 1 9");
+    assert!(!l.contains("not offered") && !l.contains("refused") && !l.contains("cancelled"), "{l}");
+    assert!(line_of(&a, 3, "eval (r, log)").contains("= (9, ['k', 'f'])"), "{}", a[4]);
+}
+
+/// Mailbox #74, the callee variant: the handled exception is raised and
+/// caught in a function the discarded finally calls.
+#[test]
+#[ignore = "awaits implementer2 P6c ROM"]
+fn p6c_an_exception_handled_in_a_callee_of_a_discarded_finally_doesnt_end_the_steer() {
+    let _serial = serial();
+    let (a, _) = steering_session(vec![
+        reply("exec", &["log = []", "def h():", "    try:", "        {}['k']", "    except KeyError:", "        log.append('k')",
+            "def f():", "    try:", "        1 // 0", "    finally:", "        h()", "        log.append('f')",
+            "def g():", "    return f() + 100"]),
+        reply("exec", &["r = g()"]),
+        reply("return", &["1", "9"]),
+        reply("eval", &["(r, log)"]), reply("done", &["r is 9."]),
+    ]);
+    paused_in(&a[2], "ZeroDivisionError", "f", 3);
+    let l = line_of(&a, 2, "return 1 9");
+    assert!(!l.contains("not offered") && !l.contains("refused") && !l.contains("cancelled"), "{l}");
+    assert!(line_of(&a, 3, "eval (r, log)").contains("= (9, ['k', 'f'])"), "{}", a[4]);
+}
