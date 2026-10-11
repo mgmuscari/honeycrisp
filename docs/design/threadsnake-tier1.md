@@ -1056,6 +1056,23 @@ the lead.
     (`dn_bits`).
   - A native container's own `in`/`==` over instances (path 2) is
     U12/U14's.
+- **U8b. The caught-raise path (#37), as built:**
+  - raise_keyerror's +10 frames since T4-0 was never the allocator. It
+    was `ts_mchar`, the bank-switching reader that read every character
+    of every raised message, at ~40 cycles each. `ts_raise_m` now picks
+    one reader per bank, once per message (`lda a:0,x` for `$FE`, `lda
+    f:$FC0000,x` for `$FC`), and `ts_mchar` is gone.
+  - The free list no longer keeps blocks under GC_FREE_MIN (12) bytes:
+    - The 8-byte holes left at its head fit almost no request, but every
+      first fit walked them.
+    - They stay free blocks in the heap and merge with their neighbours
+      at a later sweep.
+    - `gc_fit` takes a block whole rather than leave a remainder that
+      small.
+  - A fast path for the head block was measured (one frame on sorted)
+    and left out.
+  - raise_hasattr's remaining +6 over U6 is U6e's lookup of a name never
+    interned (#35), which CPython makes too.
 - **U9. `__str__` and `__repr__`.**
   - `str(x)`, `repr(x)` and the REPL's echo run them with kind STR (a
     non-str result is a TypeError). Defaults: `__str__` is `__repr__`.

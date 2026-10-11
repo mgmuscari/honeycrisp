@@ -471,19 +471,6 @@ s_more: .byte "... ",0
 
 ; ---- errors --------------------------------------------------------------
 
-; A = the message's character at X, read from its bank (ts_mbank).
-; Entry A16 I16, DBR = $FE; exit A16 I16, DBR = $FE, flags not set.
-ts_mchar:
-        phb
-        M8
-        lda f:ts_mbank
-        pha
-        plb
-        M16
-        lda a:0,x
-        plb
-        rts
-
 ; Print an exception line and go back to the prompt. X = the message
 ; (bank $FE): text with \1 = the name err_name, \2 / \3 = the types of
 ; err_a / err_b, \4 = the operator err_op, \5 = the number err_n, \6 =
@@ -530,21 +517,36 @@ ts_raise_m:
         sta f:ex_arg
         lda err_b+2
         sta f:ex_arg+2
-@l:     jsr ts_mchar
+@l:     lda f:ts_mbank          ; (one reader per bank, chosen once: a
+        cmp #$00FE              ; caught raise's whole cost is here, #37)
+        bne @lfc
+@lfe:   lda a:0,x
         and #$00FF
         beq @end
         cmp #9
-        bcs @char
-        phx
+        bcs @cfe
+        jsr @sub
+        bra @nfe
+@cfe:   jsr ts_putc
+@nfe:   inx
+        bra @lfe
+@lfc:   lda f:$FC0000,x
+        and #$00FF
+        beq @end
+        cmp #9
+        bcs @cfc
+        jsr @sub
+        bra @nfc
+@cfc:   jsr ts_putc
+@nfc:   inx
+        bra @lfc
+@end:   jmp ts_err_end
+@sub:   phx
         asl a
         tax
         jsr (@subs-2,x)
         plx
-        bra @next
-@char:  jsr ts_putc
-@next:  inx
-        bra @l
-@end:   jmp ts_err_end
+        rts
 @subs:  .word @name & $FFFF, @typea & $FFFF, @typeb & $FFFF, @op & $FFFF
         .word @num & $FFFF, @num2 & $FFFF, @repr & $FFFF, @name2 & $FFFF
 @name2: lda err_n

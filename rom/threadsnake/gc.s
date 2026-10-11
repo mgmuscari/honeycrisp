@@ -121,13 +121,16 @@ hp_bump:
 @full:  clc
         rts
 
-; Make [p0] a free block of A bytes, on the free list if it can hold
-; the link.
+; Make [p0] a free block of A bytes, on the free list when it has
+; GC_FREE_MIN bytes: a smaller one (no request under 12 bytes but the
+; rarest fits it) would only lengthen every first fit's walk (#37); it
+; waits, a free block in the heap, for its neighbours to free with it.
 ; Entry A16 I16; exit A16 I16. A, Y clobbered.
+GC_FREE_MIN = 12
 gc_free_block:
         ldy #2
         sta [p0],y
-        cmp #8
+        cmp #GC_FREE_MIN
         lda #TY_FREE
         sta [p0]
         bcc @x
@@ -145,8 +148,8 @@ gc_free_block:
 @x:     rts
 
 ; First fit from the free list: p0 = hp_sz bytes, carry set; carry
-; clear when no block is big enough. A block that would keep less than 8
-; bytes is taken whole (hp_sz grows to its size).
+; clear when no block is big enough. A block that would keep less than
+; GC_FREE_MIN bytes is taken whole (hp_sz grows to its size).
 ; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
 gc_fit:
         lda gc_head+2
@@ -186,7 +189,7 @@ gc_fit:
         bra @l
 @big:   sec
         sbc hp_sz
-        cmp #8
+        cmp #GC_FREE_MIN
         bcc @whole
         sta [p2],y              ; cut the object from the block's end
         clc

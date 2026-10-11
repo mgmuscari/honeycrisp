@@ -3582,6 +3582,10 @@ ga_rt:
 ; ga_mro, when a key no name spells is along the MRO at all (DM_RAWKEY:
 ; only type()'s dict puts one there).
 ga_rawk:
+        ldy #CL_EPOCH           ; (fresh already: the usual case)
+        lda [t0],y
+        cmp f:cl_epoch
+        beq @fresh
         lda t0
         sta p1
         lda t0+2
@@ -3595,8 +3599,8 @@ ga_rawk:
         sta t1
         pla
         sta t1+2
-        ldy #CL_DMASK+2
-        lda [p1],y
+@fresh: ldy #CL_DMASK+2
+        lda [t0],y
         and #DM_RAWKEY
         bne ga_mro
         clc

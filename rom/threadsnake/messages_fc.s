@@ -2,7 +2,7 @@
 ; Messages in bank $FC (T4 U6b, the bank move: #13, #26): the error
 ; messages $FE's code raises only by `ldx #ec_x & $FFFF` and then
 ; `jmp ts_raise_fc` ($FE) or `jml ts_raise_fc_l` ($FC, $FD), which read
-; them here (repl.s ts_mchar; the lint checks each one's reader). Grouped
+; them here (repl.s ts_raise_m; the lint checks each one's reader). Grouped
 ; by the file that raises them. Messages that are passed around, kept in
 ; tables or compared (e_keyerror) stay in $FE.
 ; =====================================================================
