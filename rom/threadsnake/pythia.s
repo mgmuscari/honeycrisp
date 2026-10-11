@@ -412,6 +412,12 @@ py_detach:
         jmp py_none
 
 ; (source, seq): run it, its output captured, an error in it its result.
+; Its code is compiled before py_inexec is set: a compile error is the
+; driver's to catch (Gate 1). That rests on "the compile never polls"
+; (mailbox #60, pinned by rom.rs the_compile_never_polls): nothing in
+; $FD or the constant folder reaches vm_poll, so a Ctrl-C pressed during
+; the compile is taken at the code's first poll, in a session hard anyway
+; (vm_poll, #65).
 py_ex:  lda #CU_MODULE|CU_PYDONE
         bra pe_go
 py_ev:  lda #CU_EVAL|CU_PYDONE
