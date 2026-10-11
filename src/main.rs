@@ -456,8 +456,10 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
     // watched, and the session's end comes from the backend.
     let mut palimpsest_watch: Option<honeycrisp::pythia_host::AttachWatch> = None;
     let mut session_end = None;
-    // The guest's pause (P6), for the panel and F6.
+    // The guest's pause (P6), for the panel and F6, and whether F6 has
+    // explained it yet (after that, F6 takes her message: mailbox #16).
     let mut pause_watch = honeycrisp::pythia_host::PauseWatch::default();
+    let mut pause_explained = false;
     if agent_ui {
         use honeycrisp::pythia_host as host;
         if args.agent_palimpsest && args.rom.is_some() {
@@ -571,22 +573,23 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
                 Key::F12 => m.reset(),
                 Key::F7 => self_test.trigger(),
                 // A KILLED card refuses work until /RST. At a pause, F6
-                // brings in the agent to look at it (P6 (b)); otherwise it
-                // writes the agent a message.
+                // first brings in the agent to explain it (P6 (b)); after
+                // that, and otherwise, it writes the agent a message.
                 Key::F6 if agent_ui && agent_slot.is_none() && !honeycrisp::pythia_host::killed(m, 4) => {
-                    if let Some(p) = pause_watch.open().cloned() {
+                    if let Some(p) = pause_watch.open().cloned().filter(|_| !pause_explained) {
                         use honeycrisp::pythia_host as host;
                         eprintln!("[pythia] F6 at the pause: {}", p.summary());
                         panel.push(honeycrisp::agent_panel::Kind::Info, &format!("you: F6 at the pause ({})", p.at()), win_h);
                         if let Some(n) = host::carried_notice(m, 4) {
                             panel.push(honeycrisp::agent_panel::Kind::Problem, n, win_h);
                         }
-                        palimpsest_watch = Some(host::start_pause_session(m, 4, &p));
-                        last_goal = host::pause_goal(&p);
+                        palimpsest_watch = Some(host::start_pause_session(m, 4, &p, None));
+                        last_goal = host::pause_goal(&p, None);
+                        pause_explained = true;
                         agent_slot = Some(4u8);
                         agent_end = None;
                         agent_since = Instant::now();
-                    } else if args.agent.is_some() {
+                    } else if args.agent.is_some() || pause_watch.open().is_some() {
                         panel.start_input();
                     }
                 }
@@ -621,6 +624,18 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
                     Key::Enter | Key::NumPadEnter => {
                         if let Some(msg) = panel.take_input() {
                             use honeycrisp::pythia_host as host;
+                            if let Some(p) = pause_watch.open().cloned() {
+                                // Her words about the pause: the only way a
+                                // steer is asked for (mailbox #16).
+                                palimpsest_watch = Some(host::start_pause_session(m, 4, &p, Some(&msg)));
+                                panel.push(honeycrisp::agent_panel::Kind::Info, &format!("you: {msg}"), win_h);
+                                eprintln!("[pythia] at the pause: {msg}");
+                                last_goal = host::pause_goal(&p, Some(&msg));
+                                agent_slot = Some(4u8);
+                                agent_end = None;
+                                agent_since = Instant::now();
+                                continue;
+                            }
                             use honeycrisp::slot::pythia::{CAP_DMA, CAP_INPUT};
                             let outcome = agent_end.clone().unwrap_or_default();
                             let prompt = host::follow_up_prompt(&msg, &last_goal, &outcome);
@@ -726,8 +741,10 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
                     if let Some(slot) = agent_slot { honeycrisp::pythia_host::kill(m, slot); }
                 } else if button && panel.on_bar(bx - FB_W, panel_w) {
                     panel.drag_to(by.min(win_h - 1), win_h);
-                } else if button && !panel_click_was && args.agent.is_some() && agent_slot.is_none() && pause_watch.open().is_none() && !honeycrisp::pythia_host::killed(m, 4) {
-                    // A click in the log after the agent has ended: write to it.
+                } else if button && !panel_click_was && (args.agent.is_some() || pause_watch.open().is_some())
+                    && agent_slot.is_none() && !honeycrisp::pythia_host::killed(m, 4) {
+                    // A click in the log after the agent has ended, or at a
+                    // pause: write to it.
                     panel.start_input();
                 }
             } else if agent_slot.is_none() {
@@ -760,13 +777,22 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
             // The guest's pause (P6): offered with no session running, only
             // noted during one (the agent sees it itself). No model call.
             use honeycrisp::agent_panel::Kind;
-            use honeycrisp::pythia_host::{paused_offer, PauseChange};
+            use honeycrisp::pythia_host::{killed, paused_offer, PauseChange, KILLED_AT_PAUSE};
             match pause_watch.tick(m, 4) {
-                Some(PauseChange::Opened(p)) if agent_slot.is_none() => {
+                Some(PauseChange::Opened(p)) => {
+                    pause_explained = false;
                     eprintln!("[pythia] paused: {}", p.summary());
-                    panel.push(Kind::Problem, &paused_offer(&p), win_h);
+                    if agent_slot.is_none() {
+                        panel.push(Kind::Problem, &paused_offer(&p), win_h);
+                    } else {
+                        panel.push(Kind::Info, &format!("paused: {}", p.summary()), win_h);
+                    }
                 }
-                Some(PauseChange::Opened(p)) => panel.push(Kind::Info, &format!("paused: {}", p.summary()), win_h),
+                // A KILL at a pause resets the machine; a running session
+                // reports its own KILL.
+                Some(PauseChange::Closed) if killed(m, 4) => {
+                    if agent_slot.is_none() { panel.push(Kind::End, KILLED_AT_PAUSE, win_h); }
+                }
                 Some(PauseChange::Closed) => panel.push(Kind::Info, "the pause closed", win_h),
                 None => {}
             }
@@ -792,7 +818,16 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
             if let Some((kind, line, end)) = ended {
                 eprintln!("[pythia] {line}");
                 panel.push(kind, &line, win_h);
-                panel.push(Kind::Info, "F6 or click here to send the agent a message", win_h);
+                // Offer only what works (mailbox #16): a pause still open
+                // takes her message; with no --agent there is nothing else.
+                match pause_watch.open().filter(|_| !host::killed(m, slot)) {
+                    Some(p) => {
+                        panel.push(Kind::Problem, &host::paused_offer(p), win_h);
+                        panel.push(Kind::Info, host::PAUSE_MESSAGE_HINT, win_h);
+                    }
+                    None if args.agent.is_some() => panel.push(Kind::Info, "F6 or click here to send the agent a message", win_h),
+                    None => {}
+                }
                 agent_slot = None;
                 agent_end = Some(end);
                 palimpsest_watch = None;

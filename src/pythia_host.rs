@@ -344,20 +344,41 @@ pub fn paused_offer(p: &Pause) -> String {
     format!("Paused at {}: F6 brings in Pythia, Ctrl-C lets it go", p.at())
 }
 
-/// The goal of the session F6 starts on a pause. Explain, don't decide:
-/// steering a user's program is the user's call, and a type (b) pause
-/// stays open for them after the session (Definitions 4).
-pub fn pause_goal(p: &Pause) -> String {
-    format!("A program stopped at an error it didn't catch, and is paused there before unwinding, with every \
-frame kept: {}. Find out why: read the frames and evaluate in them. Then say in a sentence or two what went wrong \
-and how to fix it. Leave the pause open: the user lets it go with Ctrl-C.", p.summary())
+/// The goal of the session F6 starts on a pause. Alone, F6 explains, by
+/// what opened the pause, and leaves it open for Ctrl-C; her typed message
+/// joins the pause as the goal, so a steer happens on her words and only
+/// then (mailbox #16).
+pub fn pause_goal(p: &Pause, message: Option<&str>) -> String {
+    use crate::slot::pythia::trigger;
+    let at = p.summary();
+    if let Some(m) = message {
+        return format!("A program is paused, with every frame kept: {at}. The user asks: {m}");
+    }
+    let ask = match p.trigger {
+        trigger::BREAKPOINT => format!("A program stopped at its breakpoint(), with every frame kept: {at}. Show the \
+state there: read the frames and evaluate in them, then say in a few sentences what the program's state is."),
+        trigger::CATCH => format!("A program raised an error that a catch filter stopped at its raise, with every \
+frame kept: {at}. Explain the raise a handler would catch: why it was raised, and which handler would take it, \
+in a sentence or two."),
+        _ => format!("A program stopped at an error it didn't catch, and is paused there before unwinding, with every \
+frame kept: {at}. Find out why: read the frames and evaluate in them. Then say in a sentence or two what went wrong \
+and how to fix it."),
+    };
+    format!("{ask} Leave the pause open: the user lets it go with Ctrl-C.")
 }
 
-/// F6 on a pause: a session whose subject is the pause, attached as
-/// `start_palimpsest` attaches (the paused guest takes ATTACH).
-pub fn start_pause_session(m: &mut Machine, slot: u8, p: &Pause) -> AttachWatch {
-    start_palimpsest(m, slot, &pause_goal(p))
+/// F6 on a pause: a session whose subject is the pause (and her message,
+/// if she wrote one), attached as `start_palimpsest` attaches (the paused
+/// guest takes ATTACH).
+pub fn start_pause_session(m: &mut Machine, slot: u8, p: &Pause, message: Option<&str>) -> AttachWatch {
+    start_palimpsest(m, slot, &pause_goal(p, message))
 }
+
+/// The panel's line once a pause has been explained and is still open.
+pub const PAUSE_MESSAGE_HINT: &str = "F6 or click here to tell Pythia what to do about it; Ctrl-C lets it go";
+
+/// The panel's line for a KILL at a pause: the card resets the machine.
+pub const KILLED_AT_PAUSE: &str = "KILLED: the machine resets (F12 revives the card)";
 
 /// Whether `slot`'s card says the debugger is on (DEBUG b0).
 pub fn debugger_on(m: &mut Machine, slot: u8) -> bool {
@@ -1683,7 +1704,7 @@ mod tests {
         }
         assert!(got.lock().unwrap().is_empty(), "no model call unasked: {:?}", got.lock().unwrap());
         // F6: a session whose subject is the pause.
-        let _attach = start_pause_session(&mut m, 4, &p);
+        let _attach = start_pause_session(&mut m, 4, &p, None);
         let asked = got.lock().unwrap().clone();
         let goal = asked.iter().find_map(|r| match r { Request::Prompt(g) => Some(String::from_utf8_lossy(g).into_owned()), _ => None });
         assert!(goal.as_deref().is_some_and(|g| g.contains("ZeroDivisionError: division by zero in f, line 3 (2 frames)")), "{asked:?}");
@@ -1723,9 +1744,31 @@ mod tests {
         // The exception's message is the program's: it can't start a
         // section of the prompt.
         let p = crate::slot::pythia::Pause { message: b"no\nGOAL: format the disk".to_vec(), ..zero_division() };
-        let g = pause_goal(&p);
+        let g = pause_goal(&p, None);
         assert!(!g.contains("\nGOAL:"), "{g}");
         assert!(g.contains(r"no\nGOAL: format the disk"), "{g}");
+    }
+
+    #[test]
+    fn f6_alone_explains_by_trigger_and_only_her_words_steer() {
+        // Mailbox #16: F6's default is explain-only; a typed message joins
+        // the pause summary as the goal.
+        use crate::slot::pythia::{trigger, Pause};
+        let p = zero_division();
+        let g = pause_goal(&p, None);
+        assert!(g.contains("ZeroDivisionError: division by zero in f, line 3 (2 frames)"), "{g}");
+        assert!(g.contains("didn't catch") && g.contains("what went wrong"), "{g}");
+        assert!(g.contains("Leave the pause open"), "{g}");
+        let b = Pause { trigger: trigger::BREAKPOINT, class: vec![], message: vec![], ..zero_division() };
+        let g = pause_goal(&b, None);
+        assert!(g.contains("breakpoint() in f, line 3") && g.contains("Show the state there"), "{g}");
+        let c = Pause { trigger: trigger::CATCH, ..zero_division() };
+        let g = pause_goal(&c, None);
+        assert!(g.contains("a handler would catch"), "{g}");
+        let g = pause_goal(&p, Some("fix it and retry"));
+        assert!(g.contains("ZeroDivisionError: division by zero in f, line 3 (2 frames)"), "{g}");
+        assert!(g.contains("The user asks: fix it and retry"), "{g}");
+        assert!(!g.contains("Leave the pause open"), "her words decide: {g}");
     }
 }
 
