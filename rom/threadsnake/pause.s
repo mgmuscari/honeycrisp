@@ -399,10 +399,14 @@ px_note:
         jmp mb_end
 PY_OP_PAUSED = $0B
 
-; A STEER's RESULT with no data (A: its seq): executed, value 0 (#15).
+; A steer ends a pause outside a session (the STEER's seq in A), in the
+; general rule's order (mailbox #49, the one routine for it: #50.4): the
+; PAUSED close; the STEER's RESULT, executed, value 0, with no data (the
+; program goes on: #15); then the session's end (CANCEL).
 ; Entry A16 I16; exit A16 I16. A, X clobbered.
-px_result_empty:
+px_steer_end:
         pha
+        jsr px_close_note
         jsr mb_begin
         pla
         jsr px_putw
@@ -411,7 +415,9 @@ px_result_empty:
         lda #0
         jsr mb_put
         lda #4                  ; RESULT
-        jmp mb_end
+        jsr mb_end
+        jsl py_endsess_l
+        rts
 
 ; The PAUSED note with no payload: the pause has closed.
 ; Entry A16 I16; exit A16 I16. A, X clobbered.
@@ -1123,12 +1129,10 @@ py_steer:
         lda f:px_old+CX_DRV+2   ; a pause outside a session ((b), (c))?
         bne @in
         lda 1,s
-        jsr px_result_empty     ; the STEER's answer, empty: the program
-        jsr px_close_note       ; goes on; closed; the session ends
-        lda #$0000              ; (#15)
+        jsr px_steer_end        ; closed, answered (empty: the program goes
+        lda #$0000              ; on), and the session over (#15, #49)
         sta f:pz_open
         sta f:pz_mode
-        jsl py_endsess_l
         pla
         pla
         tax

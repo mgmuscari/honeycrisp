@@ -283,9 +283,9 @@ mod tests {
     /// vm_poll. An agent's EXEC is compiled before py_inexec is set
     /// (pythia.s pe_go), so a Ctrl-C taken there would be the driver's,
     /// and inside folding fo_s would turn its raise into "not foldable".
-    /// The routines are a graph: a global label's jumps, calls, branches
-    /// and `.word` entries, LONG and THUNK veneers, and a fall into the
-    /// next label. A raise ends a compile (it never comes back), so the
+    /// The routines are a graph: a global label's jumps, calls, branches,
+    /// pushed addresses (pea, per) and `.word` entries, LONG and THUNK
+    /// veneers, and a fall into the next label. A raise ends a compile (it never comes back), so the
     /// walk stops at ts_raise and ts_err_end.
     #[test]
     fn the_compile_never_polls() {
@@ -328,7 +328,8 @@ mod tests {
                     continue;
                 }
                 let Some(c) = &cur else { continue };
-                let jumps = ["jsr", "jsl", "jmp", "jml", "bra", "brl", "beq", "bne", "bcc", "bcs", "bmi", "bpl", "bvc", "bvs"];
+                // (pea/per: an address pushed for an rts or rtl to go to, #69.)
+        let jumps = ["jsr", "jsl", "jmp", "jml", "bra", "brl", "beq", "bne", "bcc", "bcs", "bmi", "bpl", "bvc", "bvs", "pea", "per"];
                 if jumps.contains(&mn.as_str()) || mn == ".word" {
                     next.entry(c.clone()).or_default().extend(ident(operand));
                 }

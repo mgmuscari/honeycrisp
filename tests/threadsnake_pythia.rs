@@ -1390,6 +1390,47 @@ fn an_error_in_the_drivers_code_never_pauses() {
     assert!(pauses.lock().unwrap().is_empty(), "no pause: {:?}", pauses.lock().unwrap());
 }
 
+/// A backend as Pausing whose one log keeps the order of what it hears:
+/// "open", "close", "result <seq>", "cancel".
+struct Ordered {
+    script: Script,
+    log: Arc<Mutex<Vec<String>>>,
+}
+
+impl Backend for Ordered {
+    fn submit(&mut self, req: Request) {
+        match &req {
+            Request::Result { seq, .. } => self.log.lock().unwrap().push(format!("result {seq}")),
+            Request::Cancel => self.log.lock().unwrap().push("cancel".into()),
+            _ => {}
+        }
+        self.script.submit(req)
+    }
+    fn poll(&mut self) -> Option<Event> { self.script.poll() }
+    fn pause(&mut self, p: Option<&Pause>) { self.log.lock().unwrap().push(if p.is_some() { "open" } else { "close" }.into()); }
+    fn reset(&mut self) {}
+}
+
+/// Mailbox #49, #50.4: a steer of a pause outside a session ends it in one
+/// order, the general rule's: the PAUSED close, then the STEER's RESULT
+/// (empty), then CANCEL. For unwind and continue alike.
+#[test]
+fn a_steer_outside_a_session_closes_then_answers_then_cancels() {
+    for (prog, steer) in [(FIN_ZDIV, unwind()), ("breakpoint()\nprint('on')\n", cont())] {
+        let mut r = Repl::boot().unwrap();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let script = Script { out: [Event::Propose(Action::Frames), Event::Propose(steer)].into_iter().collect(),
+            answer: vec![], seen: Arc::new(Mutex::new(Vec::new())) };
+        let card = Pythia::with_backend(4, Box::new(Ordered { script, log: log.clone() })).with_debugger(true);
+        r.m.sys.insert_card(4, Box::new(card));
+        r.exec("", 100).unwrap();
+        run_program(&mut r, prog);
+        r.m.sys.slots[4].as_mut().unwrap().request_attach();
+        run_until(&mut r, 3000, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
+        assert_eq!(log.lock().unwrap().clone(), ["open", "result 1", "close", "result 2", "cancel"], "{prog:?}");
+    }
+}
+
 /// Mailbox #68.1: px_hidden's CF_DRIVER itself: with the debugger on and
 /// peek rebound to breakpoint, pythia().state() calls breakpoint() from
 /// the driver's mode(), and it doesn't pause there (a driver frame); the
