@@ -368,13 +368,23 @@ not pinned by the oracle.
 unbound super object, used through descriptors) is `TypeError: super()
 takes no arguments or two in Threadsnake`. Not pinned by the oracle.
 
-## getattr() and its kin intern the name they're given
+## property() takes its four arguments by position only
 
-`getattr`, `hasattr`, `setattr` and `delattr` make the str they're given
-a name (as the compiler does for `x.name`), so each distinct attribute
-name a program spells at run time takes a place among the 1,024 names
-("At most 1024 names" above). CPython has no such table. Not pinned
-by the oracle (a test would need a thousand names).
+`property(fget, fset, fdel, doc)` works, and so do `@property` and its
+`setter`, `getter` and `deleter`. `property(fget=...)` with keywords is
+`TypeError: property() takes no keyword arguments`, and a property's
+functions must be Python functions (a builtin as a getter is a
+TypeError). Not pinned by the oracle.
+
+## setattr() interns the name it's given
+
+`setattr` makes the str it's given a name (as the compiler does for
+`x.name = v`), so each distinct attribute name a program sets at run time
+takes a place among the 1,024 names ("At most 1024 names" above).
+`getattr`, `hasattr` and `delattr` only look the name up: one no program
+has used can't be an attribute (#28.4). An empty name is an
+AttributeError for all four. CPython has no such table. Not pinned by the
+oracle (a test would need a thousand names).
 
 ## Not pinned by the oracle (the REPL, not the language)
 

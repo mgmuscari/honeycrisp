@@ -84,7 +84,7 @@ gl_src:
         .word gl_filter & $FFFF
         .word gl_callit & $FFFF
         .word gl_mro & $FFFF
-        .word gl_getattr3 & $FFFF, gl_hasattr & $FFFF
+        .word gl_getattr3 & $FFFF, gl_hasattr & $FFFF, gl_callp & $FFFF
         .assert * - gl_src = (PL_LAST + 1 - PL_VIA) * 2, "a generator helper without its source"
 gl_via:
         .byte "def <via>(*a, **k):",10
@@ -204,6 +204,10 @@ gl_hasattr:                     ; (hasattr(o, n))
         .byte "    except AttributeError:",10
         .byte "        return False",10
         .byte "    return True",10
+        .byte 0
+gl_callp:                       ; (classes.s: a property's setter or
+        .byte "def <callp>(a):",10   ; deleter, for setattr/delattr)
+        .byte "    a[0](*a[1:])",10
         .byte 0
 gl_callit:
         .byte "def <callit>(a):",10

@@ -1397,10 +1397,15 @@ cp_decorated:
         lda tk
         cmp #T_AT
         beq @one
-        cmp #T_KW+KW_DEF        ; (and class, in T4)
+        cmp #T_KW+KW_DEF
         beq @def
+        cmp #T_KW+KW_CLASS      ; (a class too: T4 U6)
+        beq @cls
         jmp cp_syntax
+@cls:   jsr cp_class_fn
+        bra @dec
 @def:   jsr cp_def_fn
+@dec:
         plx                     ; the count
         pha                     ; 1,s: the name
 @call:  phx

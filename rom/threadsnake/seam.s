@@ -198,6 +198,12 @@ ts_puts_fd:
         THUNK bxv_delattr, bi_delattr_l
         THUNK bxv_super, bi_super_l
         THUNK bxv_objinit, bi_objinit_l
+        THUNK bxv_staticm, bi_staticm_l
+        THUNK bxv_classm, bi_classm_l
+        THUNK bxv_property, bi_property_l
+        THUNK bxv_pgetter, bi_pgetter_l
+        THUNK bxv_psetter, bi_psetter_l
+        THUNK bxv_pdeleter, bi_pdeleter_l
         LONG ts_typecell_l, ts_typecell
         LONG mt_find_l, mt_find
         LONG ts_setattr_l, ts_setattr
@@ -398,3 +404,11 @@ ts_truth_l:
         LONG bi_super_l, bi_super
         LONG bi_objinit_l, bi_objinit
         LONG cl_putmod_l, cl_putmod
+        LONG dn_attrcall_l, dn_attrcall
+        LONG dn_setcall_l, dn_setcall
+        LONG bi_staticm_l, bi_staticm
+        LONG bi_classm_l, bi_classm
+        LONG bi_property_l, bi_property
+        LONG bi_pgetter_l, bi_pgetter
+        LONG bi_psetter_l, bi_psetter
+        LONG bi_pdeleter_l, bi_pdeleter

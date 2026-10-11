@@ -30,6 +30,8 @@ bi_table:
         .word bxv_getattr & $FFFF, bxv_hasattr & $FFFF, bxv_setattr & $FFFF
         .word bxv_delattr & $FFFF
         .word bxv_super & $FFFF, bxv_objinit & $FFFF
+        .word bxv_staticm & $FFFF, bxv_classm & $FFFF, bxv_property & $FFFF
+        .word bxv_pgetter & $FFFF, bxv_psetter & $FFFF, bxv_pdeleter & $FFFF
         .assert * - bi_table = BI_N * 2, "a builtin without a routine"
 ; Per builtin: 1 when it takes keyword arguments (methods.s kw_get).
 bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
@@ -41,6 +43,7 @@ bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
         .byte 0, 0, 0           ; object, <mkclass>, issubclass
         .byte 0, 0, 0, 0        ; getattr, hasattr, setattr, delattr
         .byte 0, 0              ; super, <objinit>
+        .byte 0, 0, 0, 0, 0, 0  ; staticmethod .. <pdeleter>
         .assert * - bi_kwok = BI_N, "a builtin without its keyword flag"
 
 
@@ -590,6 +593,16 @@ ts_typecell:
 @heap:  jsr ts_type
         cmp #TY_INST
         beq @inst
+        cmp #TY_DESCR           ; a descriptor: staticmethod + its kind
+        bne @nds
+        ldy #DS_KIND
+        lda [p2],y
+        lsr a
+        asl a
+        asl a
+        adc #C_BUILTIN+4*BI_STATICM
+        bra @r
+@nds:
         cmp #TY_BOUND           ; a Python function's bound method: method
         bne @nb
         ldy #6
@@ -646,6 +659,7 @@ ty_tcells:
         .word C_BUILTIN+4*BI_TYPE                   ; a class: type
         .word 0                                     ; (an instance: its class)
         .word C_BUILTIN+4*BI_SUPER
+        .word 0                                     ; (a descriptor: its kind's)
         .assert * - ty_tcells = TY_N * 2, "a heap type without its type cell"
 ; Per iterator kind: its type cell (enumerate, zip and reversed are
 ; builtins).
@@ -873,6 +887,7 @@ is_types:
         .byte IS_OBJECT, 0, 0   ; object, <mkclass>, issubclass
         .byte 0, 0, 0, 0        ; getattr, hasattr, setattr, delattr
         .byte TY_SUPER, 0       ; super (a type), <objinit>
+        .byte TY_DESCR, TY_DESCR, TY_DESCR, 0, 0, 0 ; (types) .. <pdeleter>
         .assert * - is_types = BI_N, "a builtin without its isinstance type"
 
 ; repr(x): a new str of what printing x's repr prints. restartable, as

@@ -167,7 +167,8 @@ cn_names:
         .byte 4,"<ns>", 10,"__module__", 12,"__qualname__", 9,"__bases__"
         .byte 7,"__mro__", 7,"__doc__", 8,"__main__", 8,"__init__"
         .byte 9,"__class__", 8,"__dict__", 8,"__self__", 8,"__func__", 3,"mro"
-        .byte 13,"__classcell__"
+        .byte 13,"__classcell__", 4,"fget", 4,"fset", 4,"fdel"
+        .byte 6,"getter", 6,"setter", 7,"deleter"
         .byte 0
 
 ; Clear every global, then bind the builtins again (run() starts afresh).
@@ -338,6 +339,8 @@ bi_names:
         .byte 6,"object", 9,"<mkclass>", 10,"issubclass" ; (classes.s)
         .byte 7,"getattr", 7,"hasattr", 7,"setattr", 7,"delattr"
         .byte 5,"super", 9,"<objinit>"
+        .byte 12,"staticmethod", 11,"classmethod", 8,"property"
+        .byte 9,"<pgetter>", 9,"<psetter>", 10,"<pdeleter>"
 ; ...then the names of methods and of the attributes and keyword arguments
 ; builtins know (methods.s: MT_FIRST + j is the j-th).
 mt_names:
@@ -366,7 +369,7 @@ mt_names:
 ; (mailbox #87)
         .byte 5,"<all>", 5,"<any>", 8,"<callit>", 11,"<enumerate>", 8,"<filter>", 4,"<in>"
         .byte 6,"<list>", 5,"<map>", 7,"<notin>", 8,"<unpack>", 5,"<via>", 5,"<zip>"
-        .byte 5,"<mro>", 10,"<getattr3>", 9,"<hasattr>"
+        .byte 5,"<mro>", 10,"<getattr3>", 9,"<hasattr>", 7,"<callp>"
         .byte 4,"args", 1,"f", 1,"i", 3,"its", 1,"j", 1,"n"
         .byte 3,"out", 3,"row", 1,"s", 1,"v"
         .byte 0
@@ -1598,10 +1601,12 @@ ty_heap: .word ty_free & $FFFF, ty_str & $FFFF, ty_code & $FFFF
         .word 0, ty_cell & $FFFF, 0, 0, ty_type & $FFFF
         .word ty_object & $FFFF ; (an instance: its class's name, ts_raise)
         .word ty_super & $FFFF
+        .word ty_property & $FFFF ; (a descriptor: by its kind, ts_raise)
         .assert * - ty_heap = TY_N * 2, "a heap type without a name"
 ty_cell: .byte "cell",0
 ty_object: .byte "object",0
 ty_super: .byte "super",0
+ty_property: .byte "property",0
 vw_names: .word ty_dkeys & $FFFF, ty_dvalues & $FFFF, ty_ditems & $FFFF
 ty_dkeys: .byte "dict_keys",0
 ty_dvalues: .byte "dict_values",0

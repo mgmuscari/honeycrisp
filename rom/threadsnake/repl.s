@@ -51,6 +51,8 @@ ts_init:
         jsr ts_puts
         jmp bi_monitor
 @ram:   jsr hp_init             ; (A: the RAM's banks)
+        lda #$0001              ; (classes.s: every class's CL_HASP stale)
+        sta f:cl_epoch
         lda #RH_MAGIC           ; an empty line history (bridge.s getlnh)
         sta f:rh_magic
         lda #$0000

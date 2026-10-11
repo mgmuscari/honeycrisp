@@ -141,7 +141,7 @@ ss_n       = ss_en + 2              ; and a count
 ss_pc      = ss_n + 2               ; ss_poll's countdown
 tc_fn      = ss_pc + 2              ; vm.s: a builtin's tail call: the function
                                     ; vm_done calls instead of pushing r0 (0: none)
-PL_N       = 22                      ; the prelude's functions (prelude.s),
+PL_N       = 23                      ; the prelude's functions (prelude.s),
 pl_tab     = tc_fn + 4              ; registered at boot, and pythia.s's
                                     ; roots after them (all: gc.s)
 srt_kp     = pl_tab + PL_N*4        ; <keysort>: the keys' first cell (0: none)
@@ -322,7 +322,9 @@ cp_docat   = c3_h + 2               ; compiler.s: where the docstring of the
 cp_doclv   = cp_docat + 2           ; and its unit (cp_lvl; $FFFF: none); per
 cp_docix   = cp_doclv + 2           ; unit, a function's docstring's constant
                                     ; + 1 (0: none), for its __doc__
-TS_STATE_END = cp_docix + LN_UNITS*2
+cl_epoch   = cp_docix + LN_UNITS*2  ; classes.s: bumped by every write to a
+                                    ; class's namespace (#15.2; never 0)
+TS_STATE_END = cl_epoch + 2
         .assert mt_grid + MR_ROWS*MT_NAMES <= cp_kwtop, "the method grid runs into cp_kwn"
         .assert TS_STATE_END <= nm_text, "Tier 1's state runs into the name text"
         .assert nm_next + NM_MAX*2 <= lx_tok0, "the name chains run into Tier 1's state"
@@ -527,7 +529,9 @@ TY_EXC     = 19             ; exc.s: an exception (EX_* below)
 TY_CLASS   = 20             ; classes.s: a class (CL_* below)
 TY_INST    = 21             ; classes.s: an instance (IN_* below)
 TY_SUPER   = 22             ; classes.s: super(C, x): +4 C, +8 x
-TY_N       = 23
+TY_DESCR   = 23             ; classes.s: staticmethod, classmethod,
+                            ; property (DS_* below)
+TY_N       = 24
 ; code object fields
 CO_VERSION = 4              ; bytecode format version (byte)
 CO_NARGS   = 5
@@ -589,11 +593,17 @@ FR_KIND    = 16             ; T4: how a return into this frame is delivered,
 FR_LOCALS  = 20
 FRK_INIT   = 1              ; it called a class: the instance waits in the
                             ; callee's slot; __init__'s return must be None
+FRK_PROPM  = 2              ; LOAD_METHOD met a property: its getter's
+                            ; value, then a NULL self (U6)
+FRK_DROPA  = 3              ; STORE_ATTR, DELETE_ATTR met a property: its
+                            ; setter's or deleter's value goes
 ; Each kind comes from opcodes of ONE length (#9, #16.6): dn_ret finds the
 ; op's start as vm_ip less it. FRK_INIT: CALL, CALL_KW, CALL_METHOD,
 ; CALL_METHOD_KW and CALL_EX, every one OPL_CALL long (closures.s op_len
 ; takes their lengths from it).
 OPL_CALL   = 2
+OPL_ATTR   = 3              ; LOAD_METHOD, STORE_ATTR, DELETE_ATTR's length
+                            ; (FRK_PROPM's, FRK_DROPA's)
 
 ; ---- tokens ----
 T_EOF      = 0
@@ -681,7 +691,7 @@ KW_DEL     = 30
 KW_YIELD   = 31
 KW_NONLOCAL = 32
 KW_N       = 35             ; every Python keyword is reserved
-BI_N       = 61             ; builtins, named after the keywords
+BI_N       = 67             ; builtins, named after the keywords
 ; builtins that are also types (isinstance, <class '...'>)
 BI_STR     = 2
 BI_RANGE   = 7
@@ -711,6 +721,12 @@ BI_ISSUBCLASS = 54
 BI_GETATTR = 55             ; (getattr, hasattr, setattr, delattr: U4b)
 BI_SUPER   = 59             ; (U5)
 BI_OBJINIT = 60             ; <objinit>: object.__init__
+BI_STATICM = 61             ; staticmethod, classmethod, property (U6):
+BI_CLASSM  = 62             ; BI_STATICM + a descriptor's kind (DS_KIND)
+BI_PROPERTY = 63
+BI_PGETTER = 64             ; <pgetter>, <psetter>, <pdeleter>: a
+BI_PSETTER = 65             ; property's getter(), setter(), deleter()
+BI_PDELETER = 66
 C_TYPEX    = $0800          ; any other type (NoneType, function, an
                             ; iterator's...) is C_TYPEX + 4 * its TX_* code
 C_EXC      = $0A00          ; exception class k (exc.s EX_*) is C_EXC + 4k
@@ -769,11 +785,23 @@ CL_MRO     = 16             ; a tuple: itself first, object last
 CL_DICT    = 20             ; its namespace (a dict)
 CL_MODULE  = 24             ; its __module__ (its namespace's, kept here
                             ; for printing it, which allocates nothing)
-CL_SIZE    = 28
+CL_EPOCH   = 28             ; (not cells:) cl_epoch when CL_HASP was
+CL_HASP    = 30             ; worked out: 1 when its MRO has a property
+CL_SIZE    = 32
 ; an instance's fields (TY_INST, classes.s)
 IN_CLASS   = 4              ; its class (a TY_CLASS, or object's cell)
 IN_DICT    = 8              ; its attributes (a dict; 0: none yet)
 IN_SIZE    = 12
+; a descriptor's fields (TY_DESCR, classes.s)
+DS_KIND    = 4              ; an int cell: 0 static, 1 class, 2 property
+DS_STATIC  = 0
+DS_CLASS   = 1
+DS_PROP    = 2
+DS_FUNC    = 8              ; its function; a property's getter
+DS_FSET    = 12             ; a property's setter, deleter and doc (None:
+DS_FDEL    = 16             ; none)
+DS_DOC     = 20
+DS_SIZE    = 24
 ; the names classes use (objects.s cn_names: name cn_first + CN_*)
 CN_NS      = 0              ; "<ns>": a class body's local 0
 CN_MODULE  = 1
@@ -789,7 +817,13 @@ CN_SELF    = 10             ; "__self__" (a bound method's)
 CN_FUNC    = 11             ; "__func__"
 CN_MROF    = 12             ; "mro" (a class's method: prelude.s <mro>)
 CN_CELL    = 13             ; "__classcell__" (U5: the __class__ cell)
-CN_N       = 14
+CN_FGET    = 14             ; a property's fget, fset, fdel (U6)
+CN_FSET    = 15
+CN_FDEL    = 16
+CN_GETTER  = 17             ; and its getter, setter, deleter
+CN_SETTER  = 18
+CN_DELETER = 19
+CN_N       = 20
 ; the attribute names exceptions have (ex_anames)
 EA_ARGS    = 0
 EA_VALUE   = 1

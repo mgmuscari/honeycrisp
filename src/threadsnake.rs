@@ -56,6 +56,12 @@ impl Repl {
         for _ in 0..BOOT_FRAMES {
             m.run_frame();
             if screen(&m).iter().any(|l| l.starts_with(">>>")) {
+                // ">>>" can show a frame before the prompt's last space is
+                // printed; the serial copy starts once the prompt is whole
+                // (else that space would open the first line's output).
+                for _ in 0..2 {
+                    m.run_frame();
+                }
                 m.sys.write(TS_FLAGS as u32, TS_SERIAL);
                 return Ok(Repl { m, seen: 0 });
             }

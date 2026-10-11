@@ -539,6 +539,7 @@ gc_scans: .byte 0, 0, 1, 1, 1, 0, 1, 1, 0, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1
         .byte 1     ; TY_CLASS
         .byte 1     ; TY_INST
         .byte 1     ; TY_SUPER
+        .byte 1     ; TY_DESCR
         .assert * - gc_scans = TY_N, "a heap type the collector does not know"
 
 ; Mark the contents of the object at p1 (a type gc_scans says has some).
@@ -646,7 +647,12 @@ gc_contents:
         ldy #IN_CLASS           ; an instance: its class and dict
         lda #IN_SIZE
         bra gc_cells
-@cls2:  cmp #TY_CLASS
+@cls2:  cmp #TY_DESCR
+        bne @cls3
+        ldy #DS_KIND            ; a descriptor: its functions and doc
+        lda #DS_SIZE
+        bra gc_cells
+@cls3:  cmp #TY_CLASS
         bne @ht
         ldy #CL_NAME            ; a class: its name, qualname, bases, MRO
         lda #CL_MODULE+4        ; dict and __module__

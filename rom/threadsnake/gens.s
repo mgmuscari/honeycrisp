@@ -651,7 +651,8 @@ PL_CALLIT  = 16
 PL_MRO     = 17             ; (classes.s: C.mro(), T4 U4)
 PL_GETATTR3 = 18            ; (classes.s: getattr(o, n, default), U4b)
 PL_HASATTR = 19             ; (hasattr(o, n))
-PL_LAST    = PL_HASATTR     ; the last helper compiled on first use
+PL_CALLP   = 20             ; (setattr/delattr through a property, U6)
+PL_LAST    = PL_CALLP       ; the last helper compiled on first use
 GP_ONE     = $80            ; bi_genpl: only when given one positional argument
 
 ; Per builtin: where a call with a generator among its positional
@@ -668,6 +669,7 @@ bi_genpl:
         .byte 0, 0, 0                                               ; object, <mkclass>, issubclass
         .byte 0, 0, 0, 0                                            ; getattr .. delattr
         .byte 0, 0                                                  ; super, <objinit>
+        .byte 0, 0, 0, 0, 0, 0                                      ; staticmethod .. <pdeleter>
         .assert * - bi_genpl = BI_N, "a builtin without its generator entry"
         .assert BI_ZIP = 18 && BI_FROMKEYS = 39, "bi_genpl's order"
 
@@ -1010,7 +1012,7 @@ GD_KW      = 2              ; a keyword-only one (False,)
 ; strict=False).
 gl_dflt:
         .byte 0, 0, 0, 0, 0, 0, 0, GD_POS, GD_KW, 0, 0, 0
-        .byte 0, 0, 0           ; <mro>, <getattr3>, <hasattr>
+        .byte 0, 0, 0, 0        ; <mro>, <getattr3>, <hasattr>, <callp>
         .assert * - gl_dflt = PL_LAST + 1 - PL_VIA, "a generator helper without its defaults"
         .assert PL_ENUM - PL_VIA = 7 && PL_ZIP - PL_VIA = 8, "gl_dflt's order"
 

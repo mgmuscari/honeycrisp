@@ -253,8 +253,13 @@ bi_mkclass:
         sta [p0],y
         iny
         iny
-        cpy #CL_SIZE
+        cpy #CL_MODULE+4
         bcc @z
+        lda #$0000              ; (CL_HASP stale)
+        sta [p0],y
+        iny
+        iny
+        sta [p0],y
         jsr fc_hold             ; 0 back: the class
         lda #0                  ; its name, namespace
         ldx #CL_NAME
@@ -1353,13 +1358,29 @@ cl_put_arg:
 ; clear when none has it. t0 kept.
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 cl_find:
+        lda t0+2                ; (the key, made and held for the search)
+        pha
+        lda t0
+        pha
+        lda err_name
+        jsl nm_str_l
+        jsr fc_hold
+        pla
+        sta t0
+        pla
+        sta t0+2
+        jsr cl_findk
+        php
+        jsr fc_drop
+        plp
+        rts
+; ...with the key the newest hold already (cl_method: one key for the
+; whole lookup). t0 kept.
+cl_findk:
         lda t0+2
         pha
         lda t0
         pha                     ; 5,s: the class
-        lda err_name
-        jsl nm_str_l
-        jsr fc_hold
         lda #$0000
         pha                     ; 1,s: the MRO's index
 @l:     lda 3,s
@@ -1413,9 +1434,6 @@ cl_find:
         sta t0
         pla
         sta t0+2
-        php
-        jsr fc_drop
-        plp
         rts
 
 ; r0 = the attribute err_name of the class t0 (methods.s mt_data):
@@ -1432,7 +1450,9 @@ cl_getattr:
         sta r0+2
         rts
 @mro:   jsr cl_find
-        bcs @x
+        bcc @nf
+        jmp cl_classdesc
+@nf:
         lda f:cn_first          ; mro(): prelude.s <mro>, bound to it
         clc
         adc #CN_MROF
@@ -1598,6 +1618,7 @@ cl_setattr:
         lda [p2],y
         sta t0+2
         jsl dict_set_l
+        jsr cl_bump             ; (a class's namespace written: #15.2)
         jmp fc_drop
 
 ; AttributeError: attribute '__mro__' of 'type' objects is not writable.
@@ -1712,6 +1733,7 @@ cl_delattr:
         lda p0+2
         sta t0+2
         jsl ht_del_l
+        jsr cl_bump             ; (a class's namespace written: #15.2)
         pla
         sta t0
         pla
@@ -2012,7 +2034,27 @@ dn_ret:
         tax
         lda #$0000
         sta [vm_fp],y
-        lda t0+2                ; FRK_INIT: None, and nothing to push
+        cpx #FRK_PROPM          ; LOAD_METHOD's property: its value, then
+        bne @np                 ; a NULL self
+        lda t0
+        sta [vm_sp]
+        ldy #2
+        lda t0+2
+        sta [vm_sp],y
+        lda #$0000
+        ldy #4
+        sta [vm_sp],y
+        ldy #6
+        sta [vm_sp],y
+        lda vm_sp
+        clc
+        adc #8
+        sta vm_sp
+        rts
+@np:    cpx #FRK_DROPA          ; a setter's or deleter's: it goes
+        bne @init
+        rts
+@init:  lda t0+2                ; FRK_INIT: None, and nothing to push
         bne @notnone
         lda t0
         cmp #C_NONE
@@ -2038,7 +2080,10 @@ dn_ret:
 cl_instattr:
         lda [t0]
         and #$00FF
-        cmp #TY_SUPER
+        cmp #TY_DESCR
+        bne @ndesc
+        jmp cl_descattr
+@ndesc: cmp #TY_SUPER
         bne @nsup
         jsr cl_superfind        ; super's: a function bound to its object
         bcs @bsup
@@ -2122,10 +2167,295 @@ cl_method:
         sta r0+2
         clc
         rts
-@nd:    ldy #IN_DICT+2          ; its own?
+@nd:    lda t0+2                ; one key for the lookup (held)
+        pha
+        lda t0
+        pha
+        lda err_name
+        jsl nm_str_l
+        jsr fc_hold
+        pla
+        sta t0
+        pla
+        sta t0+2
+        jsr cl_hasprop          ; no property along its class's MRO: its
+        bcs @cfirst             ; own first, as nothing can win over it
+        jsr cl_owndk
+        bcc @cfirst
+        jsr fc_drop
+        clc
+        rts
+@cfirst:
+        jsr cl_classattrk       ; its class's first (a property, a data
+        lda #$0000              ; descriptor, wins over its own: U6)
+        rol a
+        pha                     ; 5,s: 1 when its class has it
+        lda r0+2
+        pha
+        lda r0
+        pha                     ; 1,s: that
+        lda 5,s
+        beq @own
+        jsr cl_isprop
+        bcc @own
+        jsr fc_drop
+        pla
+        pla
+        pla
+        jmp cl_propget
+@own:   jsr cl_owndk            ; then its own
+        php
+        jsr fc_drop
+        plp
+        bcc @nown
+        pla
+        pla
+        pla
+        clc                     ; (as it is: never bound)
+        rts
+@nown:  pla                     ; then the class's, as it binds
+        sta r0
+        pla
+        sta r0+2
+        pla
+        bne @desc
+        jmp cl_inoattr
+@desc:  jmp cl_descbind
+
+; Carry set when the MRO of the instance t0's class has a property
+; anywhere (worked out once per cl_epoch: CL_EPOCH, CL_HASP). t0 kept.
+; Entry A16 I16; exit A16 I16. A, X, Y, t1, p1, p2, m0, m1 clobbered.
+cl_hasprop:
+        ldy #IN_CLASS+2
         lda [t0],y
-        beq @class
+        bne @c
+        clc                     ; (object's: none)
+        rts
+@c:     sta p1+2
+        ldy #IN_CLASS
+        lda [t0],y
+        sta p1
+        ldy #CL_EPOCH
+        lda [p1],y
+        cmp f:cl_epoch
+        beq @known
+        lda f:cl_epoch          ; worked out now
+        sta [p1],y
+        ldy #CL_MRO
+        lda [p1],y
+        sta p2
+        ldy #CL_MRO+2
+        lda [p1],y
+        sta p2+2
+        ldy #4
+        lda [p2],y
+        asl a
+        asl a
+        adc #8
+        sta m1                  ; (the MRO's end)
+        ldy #8
+@m:     cpy m1
+        bcs @none
+        phy
+        lda [p2],y
+        sta t1
+        iny
+        iny
+        lda [p2],y
+        beq @mn                 ; (object)
+        sta t1+2
+        jsr cl_dictprop
+        bcs @yes
+@mn:    ply
+        iny
+        iny
+        iny
+        iny
+        bra @m
+@yes:   ply
+        lda #$0001
+        bra @put
+@none:  lda #$0000
+@put:   ldy #CL_HASP
+        sta [p1],y
+@known: ldy #CL_HASP
+        lda [p1],y
+        lsr a
+        rts
+; Carry set when the namespace of the class t1 holds a property.
+; Entry A16 I16; exit A16 I16. A, X, Y, t1, m0 clobbered; p1, p2 kept.
+cl_dictprop:
+        lda p2+2
+        pha
+        lda p2
+        pha
+        ldy #CL_DICT            ; t1 = its namespace
+        lda [t1],y
+        tax
+        ldy #CL_DICT+2
+        lda [t1],y
+        sta t1+2
+        stx t1
+        ldy #14                 ; its entries
+        lda [t1],y
+        beq @no
+        sta p2+2
+        ldy #12
+        lda [t1],y
+        sta p2
+        ldy #6                  ; (its fill)
+        lda [t1],y
+        sta m0
+        ldy #12                 ; entry 0's value: 4 + 8
+@e:     lda m0
+        beq @no
+        dec m0
+        lda [p2],y              ; a heap object?
+        and #$0003
+        bne @n
+        iny
+        iny
+        lda [p2],y
+        dey
+        dey
+        cmp #HEAP_BANK
+        bcc @n
+        sta t1+2
+        lda [p2],y
+        sta t1
+        lda [t1]
+        and #$00FF
+        cmp #TY_DESCR
+        bne @n
+        phy
+        ldy #DS_KIND
+        lda [t1],y
+        ply
+        cmp #DS_PROP*2+1
+        beq @yes
+@n:     tya
+        clc
+        adc #12
+        tay
+        bra @e
+@yes:   pla
+        sta p2
+        pla
+        sta p2+2
+        sec
+        rts
+@no:    pla
+        sta p2
+        pla
+        sta p2+2
+        clc
+        rts
+
+; A class's namespace changed (C.x = v, del C.x, setattr, delattr): every
+; class's CL_HASP is stale (#15.2: the writers bump the one epoch).
+; Entry A16 I16; exit A16 I16. A clobbered.
+cl_bump:
+        lda f:cl_epoch
+        inc a
+        bne @x
+        inc a                   ; (never 0)
+@x:     sta f:cl_epoch
+        rts
+
+; Carry set and r0 = attribute err_name of the instance t0's class (along
+; its MRO; object's: none), the key the newest hold. t0 kept.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+cl_classattrk:
+        ldy #IN_CLASS+2
+        lda [t0],y
+        bne @c
+        clc
+        rts
+@c:     lda t0+2
+        pha
+        lda t0
+        pha
+        ldy #IN_CLASS
+        lda [t0],y
+        tax
+        ldy #IN_CLASS+2
+        lda [t0],y
+        sta t0+2
+        stx t0
+        jsr cl_findk
+        pla
+        sta t0
+        pla
+        sta t0+2
+        rts
+
+; Carry set and r0 = attribute err_name in the instance t0's own dict, the
+; key the newest hold. t0 kept.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+cl_owndk:
+        ldy #IN_DICT+2
+        lda [t0],y
+        bne @d
+        clc
+        rts
+@d:     sta t1+2
+        ldy #IN_DICT
+        lda [t0],y
+        sta t1
         lda t0+2
+        pha
+        lda t0
+        pha
+        lda f:gc_tmpn
+        tax
+        lda f:gc_tmp-4,x
+        sta t0
+        lda f:gc_tmp-2,x
+        sta t0+2
+        jsr cl_dget
+        pla
+        sta t0
+        pla
+        sta t0+2
+        rts
+
+; Carry set and r0 = the attribute err_name of the instance t0's class
+; (along its MRO; object's: none). t0 kept.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+cl_classattr:
+        ldy #IN_CLASS+2
+        lda [t0],y
+        bne @c
+        clc
+        rts
+@c:     lda t0+2
+        pha
+        lda t0
+        pha
+        ldy #IN_CLASS
+        lda [t0],y
+        tax
+        ldy #IN_CLASS+2
+        lda [t0],y
+        sta t0+2
+        stx t0
+        jsr cl_find
+        pla
+        sta t0
+        pla
+        sta t0+2
+        rts
+
+; Carry set and r0 = the attribute err_name in the instance t0's own
+; dict. t0 kept.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+cl_owndict:
+        ldy #IN_DICT+2
+        lda [t0],y
+        bne @d
+        clc
+        rts
+@d:     lda t0+2
         pha
         lda t0
         pha
@@ -2154,34 +2484,153 @@ cl_method:
         sta t0
         pla
         sta t0+2
-        bcc @class
-        clc                     ; (as it is: never bound)
         rts
-@class: ldy #IN_CLASS+2         ; its class's (object's: none)
-        lda [t0],y
-        beq cl_inoattr
-        lda t0+2
+
+; Carry set when r0 is a descriptor of kind A (cl_isprop: a property).
+; Entry A16 I16; exit A16 I16. A, Y, p2 clobbered.
+cl_isprop:
+        lda #DS_PROP*2+1
+cl_isdesc:
         pha
-        lda t0
-        pha
-        ldy #IN_CLASS
-        lda [t0],y
-        tax
-        ldy #IN_CLASS+2
-        lda [t0],y
-        sta t0+2
-        stx t0
-        jsr cl_find
+        lda r0+2
+        beq @no
+        sta p2+2
+        lda r0
+        sta p2
+        and #$0003
+        bne @no
+        lda [p2]
+        and #$00FF
+        cmp #TY_DESCR
+        bne @no
+        ldy #DS_KIND
+        lda [p2],y
+        cmp 1,s
+        bne @no
         pla
-        sta t0
-        pla
-        sta t0+2
-        bcc cl_inoattr
-        lda r0                  ; a function: carry set
+        sec
+        rts
+@no:    pla
+        clc
+        rts
+
+; The class attribute r0, met through the object t0 (an instance, or
+; super's object): a function binds (carry set: LOAD_METHOD's [f t0]); a
+; staticmethod gives its function (carry clear); a classmethod binds its
+; function to t0's class (t0 itself when it is a class; carry set, t0 =
+; the class); a property's getter runs (cl_propget); anything else is as
+; it is (carry clear).
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+cl_descbind:
+        lda r0
         sta t2
         lda r0+2
         sta t2+2
-        jmp cl_isfunc
+        jsr cl_isfunc
+        bcc @nf
+        rts
+@nf:    lda #DS_STATIC*2+1
+        jsr cl_isdesc
+        bcc @ns
+        ldy #DS_FUNC
+        lda [p2],y
+        sta r0
+        ldy #DS_FUNC+2
+        lda [p2],y
+        sta r0+2
+        clc
+        rts
+@ns:    lda #DS_CLASS*2+1
+        jsr cl_isdesc
+        bcc @nc
+        ldy #DS_FUNC
+        lda [p2],y
+        sta r0
+        ldy #DS_FUNC+2
+        lda [p2],y
+        sta r0+2
+        jsr cl_isclass          ; (p2 clobbered) t0's class
+        bcs @cls
+        lda r0+2
+        pha
+        lda r0
+        pha
+        jsl ts_typecell_l
+        lda r0
+        sta t0
+        lda r0+2
+        sta t0+2
+        pla
+        sta r0
+        pla
+        sta r0+2
+@cls:   sec
+        rts
+@nc:    jsr cl_isprop
+        bcc @x
+        jmp cl_propget
+@x:     clc
+        rts
+
+; A property r0 met through t0: its getter is to run with t0 (tc_fn, r0
+; = t0: a builtin's tail call does it, and LOAD_ATTR / LOAD_METHOD push
+; its frame: dn_attrcall); carry clear. AttributeError: property 'x' of
+; 'C' object has no getter, when it has none.
+cl_propget:
+        ldy #DS_FUNC
+        jsr cl_propfn
+        sta f:tc_fn
+        txa
+        sta f:tc_fn+2
+        lda t0
+        sta r0
+        lda t0+2
+        sta r0+2
+        clc
+        rts
+; A, X = the property r0's function at Y (None: AttributeError ... has no
+; getter / setter / deleter, by Y).
+cl_propfn:
+        lda r0
+        sta p2
+        lda r0+2
+        sta p2+2
+        iny
+        iny
+        lda [p2],y
+        tax
+        dey
+        dey
+        lda [p2],y
+        cpx #$0000
+        bne @x
+        cmp #C_NONE
+        bne @x
+        phy
+        jsl ts_err_begin_l      ; AttributeError: property 'x' of 'C'
+        ldx #ec_prop0 & $FFFF   ; object has no setter
+        jsl ts_puts_fc
+        lda err_name
+        jsl ts_putname_l
+        ldx #ec_prop1 & $FFFF
+        jsl ts_puts_fc
+        jsl cl_puttype_l
+        bcs @t
+        jsl ts_typename_l
+        jsl ts_puts_l
+@t:     pla
+        cmp #DS_FSET
+        beq @set
+        bcs @del
+        ldx #ec_propg & $FFFF
+        bra @end
+@set:   ldx #ec_props & $FFFF
+        bra @end
+@del:   ldx #ec_propd & $FFFF
+@end:   jsl ts_puts_fc
+        jml ts_err_end_l
+@x:     rts
+
 ; AttributeError: 'C' object has no attribute 'x' (t0). Never returns.
 cl_inoattr:
         lda t0
@@ -2273,6 +2722,28 @@ cl_isetattr:
         sta t2
         lda t1+2
         sta t2+2
+        lda t2+2                ; (and kept over the class's lookup)
+        pha
+        lda t2
+        pha
+        jsr cl_hasprop          ; (no property along the MRO: no lookup)
+        bcc @np
+        jsr cl_classattr        ; a property: its setter (tc_fn: the op
+        bcc @np                 ; pushes its frame, setattr() calls it)
+        jsr cl_isprop
+        bcc @np
+        pla
+        pla
+        ldy #DS_FSET
+        jsr cl_propfn
+        sta f:tc_fn
+        txa
+        sta f:tc_fn+2
+        rts
+@np:    pla
+        sta t2
+        pla
+        sta t2+2
         jsr cl_idict
         bcs @ok
         lda t0
@@ -2301,7 +2772,19 @@ cl_isetattr:
 
 ; del x.name for the instance t0 (cl_delattr's).
 cl_idelattr:
-        ldy #IN_DICT+2
+        jsr cl_hasprop          ; (no property along the MRO: no lookup)
+        bcc @np
+        jsr cl_classattr        ; a property: its deleter (tc_fn)
+        bcc @np
+        jsr cl_isprop
+        bcc @np
+        ldy #DS_FDEL
+        jsr cl_propfn
+        sta f:tc_fn
+        txa
+        sta f:tc_fn+2
+        rts
+@np:    ldy #IN_DICT+2
         lda [t0],y
         beq @no
         lda t0+2
@@ -2374,7 +2857,17 @@ cl_puttype:
         bne @no
         lda [t0]
         and #$00FF
-        cmp #TY_INST
+        cmp #TY_DESCR           ; a descriptor: by its kind (staticmethod,
+        bne @ni                 ; classmethod, property)
+        ldy #DS_KIND
+        lda [t0],y
+        lsr a
+        clc
+        adc #KW_N+BI_STATICM
+        jsl ts_putname_l
+        sec
+        rts
+@ni:    cmp #TY_INST
         bne @no
         lda t0
         sta r0
@@ -2528,8 +3021,145 @@ ga_name:
         sta p1+2
         ldy #4
         lda [t0],y
-        jsl ts_intern_l
+        bne @ne
+        ldx #ec_noname & $FFFF  ; '': a deviation (a name has a character)
+        jml ts_raise_fc_l
+@ne:    jsl ts_intern_l
         sta err_name
+        rts
+
+; getattr's and delattr's name (argument A), only looked up (#28.4): one
+; no program has used can't be an attribute: AttributeError, with the
+; object (argument 0) and the str's text, as CPython's. err_name = it.
+; Entry A16 I16; exit A16 I16. A, X, Y, t0, t1, p1, p2 clobbered.
+ga_find:
+        jsr fc_arg
+        jsr fc_str_t0
+        bcs @str
+        lda t0
+        sta err_a
+        lda t0+2
+        sta err_a+2
+        ldx #ec_attrname & $FFFF
+        jml ts_raise_fc_l
+@str:   jsr nm_find
+        bcc @no
+        sta err_name
+        rts
+@no:    lda t0                  ; t1 = the name
+        sta t1
+        lda t0+2
+        sta t1+2
+        lda #0
+        jsr fc_arg
+        jsl ts_err_begin_l
+        lda t0+2                ; a class: "type object 'C' has no ..."
+        beq @obj
+        lda [t0]
+        and #$00FF
+        cmp #TY_CLASS
+        bne @obj
+        ldx #ec_typeobj & $FFFF
+        jsl ts_puts_fc
+        ldy #CL_NAME
+        lda [t0],y
+        tax
+        ldy #CL_NAME+2
+        lda [t0],y
+        sta t0+2
+        stx t0
+        jsl ts_print_value_l
+        lda #$27
+        jsl ts_putc_l
+        bra @rest
+@obj:   ldx #ec_attrq & $FFFF   ; "'C' object has no attribute 'x'"
+        jsl ts_puts_fc
+        jsl cl_puttype_l
+        bcs @ob
+        jsl ts_typename_l
+        jsl ts_puts_l
+@ob:    ldx #ec_object0 & $FFFF
+        jsl ts_puts_fc
+@rest:  ldx #ec_noattr1 & $FFFF
+        jsl ts_puts_fc
+        lda t1
+        sta t0
+        lda t1+2
+        sta t0+2
+        jsl ts_print_value_l
+        lda #$27
+        jsl ts_putc_l
+        jml ts_err_end_l
+
+; Carry set and A = the name the str t0 spells, when it is one (the name
+; table read as ts_intern reads it: hash h = h * 9 + c, 8 bits; a
+; bucket's chain); carry clear otherwise. t0 kept.
+; Entry A16 I16; exit A16 I16. A, X, Y, p1, p2 clobbered.
+nm_find:
+        ldy #4
+        lda [t0],y
+        beq @no
+        sta m0                  ; its length
+        lda t0
+        clc
+        adc #6
+        sta p1
+        lda t0+2
+        sta p1+2
+        stz m1                  ; the hash
+        ldy #$0000
+@h:     lda [p1],y
+        and #$00FF
+        pha
+        lda m1
+        asl a
+        asl a
+        asl a
+        clc
+        adc m1
+        adc 1,s
+        and #$00FF
+        sta m1
+        pla
+        iny
+        cpy m0
+        bne @h
+        lda #^nm_text
+        sta p2+2
+        lda m1
+        asl a
+        tax
+        lda f:nm_heads,x
+@chain: beq @no                 ; index + 1; 0 = none
+        dec a
+        sta m1
+        asl a
+        asl a
+        tax
+        lda f:nm_entries+2,x
+        cmp m0
+        bne @next
+        lda f:nm_entries,x
+        sta p2
+        ldy #$0000
+        M8
+@cmp:   lda [p1],y
+        cmp [p2],y
+        bne @ne
+        iny
+        cpy m0
+        bne @cmp
+        M16
+        lda m1
+        sec
+        rts
+@ne:    M16
+@next:  lda m1
+        asl a
+        tax
+        lda f:nm_next,x
+        bra @chain
+@no:    clc
         rts
 
 ; r0 = the attribute err_name of t0, as LOAD_ATTR gives it: a builtin
@@ -2605,16 +3235,19 @@ bi_getattr:
         ldx #2
         ldy #3
         jsl bi_nargs_l
-        lda #1
-        jsr ga_name
         lda bi_argc
         cmp #3
         bne @two
-        lda #PL_GETATTR3        ; with a default: AttributeError caught,
-        jmp ga_tail             ; in bytecode (prelude.s)
-@two:   lda #0
+        lda #1                  ; with a default: AttributeError caught, in
+        jsr ga_strarg           ; bytecode (prelude.s)
+        lda #PL_GETATTR3
+        jmp ga_tail
+@two:   lda #1
+        jsr ga_find
+        lda #0
         jsr fc_arg
-        jmp ga_get
+        jmp ga_get              ; (a property: its getter, tail-called:
+                                ; tc_fn, vm_done, #28.3)
 
 ; hasattr(o, name): getattr's AttributeError caught (prelude.s).
 bi_hasattr:
@@ -2622,9 +3255,23 @@ bi_hasattr:
         ldy #2
         jsl bi_nargs_l
         lda #1
-        jsr ga_name
+        jsr ga_strarg
         lda #PL_HASATTR
         jmp ga_tail
+
+; TypeError: attribute name must be string, not 'int', unless argument A
+; is a str.
+ga_strarg:
+        jsr fc_arg
+        jsr fc_str_t0
+        bcs @x
+        lda t0
+        sta err_a
+        lda t0+2
+        sta err_a+2
+        ldx #ec_attrname & $FFFF
+        jml ts_raise_fc_l
+@x:     rts
 
 ; setattr(o, name, value).
 bi_setattr:
@@ -2642,8 +3289,8 @@ bi_setattr:
         lda #0
         jsr fc_arg
         jsl ts_setattr_l
-        jsl ret_none_l
-        rts
+        lda #2                  ; a property's setter: called (<callp>)
+        bra ga_done
 
 ; delattr(o, name).
 bi_delattr:
@@ -2651,11 +3298,65 @@ bi_delattr:
         ldy #2
         jsl bi_nargs_l
         lda #1
-        jsr ga_name
+        jsr ga_find
         lda #0
         jsr fc_arg
         jsl ts_delattr_l
+        lda #0
+; None; or, when a property's setter or deleter is to run (tc_fn: cl_*),
+; prelude.s <callp>((f, o)) or ((f, o, v)): A = the value's argument (0:
+; none), tail-called.
+ga_done:
+        tax
+        lda f:tc_fn+2
+        bne @call
         jsl ret_none_l
+        rts
+@call:  phx
+        lda #PL_CALLP
+        jsl gn_load_l
+        pla
+        pha
+        cmp #1                  ; 2 or 3 items
+        lda #2
+        bcc @n
+        inc a
+@n:     jsl tp_new_l
+        lda f:tc_fn             ; [0]: the function
+        ldy #8
+        sta [p0],y
+        lda f:tc_fn+2
+        ldy #10
+        sta [p0],y
+        lda #$0000
+        sta f:tc_fn
+        sta f:tc_fn+2
+        lda p0
+        sta t1
+        lda p0+2
+        sta t1+2
+        lda #0                  ; [1]: the object
+        jsr fc_arg
+        ldy #12
+        jsr @put
+        pla
+        beq @go
+        jsr fc_arg              ; [2]: the value
+        ldy #16
+        jsr @put
+@go:    lda t1
+        sta r0
+        lda t1+2
+        sta r0+2
+        lda #PL_CALLP
+        jsl bi_tail_l
+        rts
+@put:   lda t0
+        sta [t1],y
+        iny
+        iny
+        lda t0+2
+        sta [t1],y
         rts
 
 ; ---- super() (U5) -------------------------------------------------------------
@@ -2732,15 +3433,11 @@ su_zero:
         sta p1
         lda vm_co+2
         sta p1+2
-        ldy #CO_NARGS           ; a first argument? (positional, or *args)
-        lda [p1],y
+        ldy #CO_NARGS           ; a first positional argument? (*args is
+        lda [p1],y              ; none, as CPython 3.13's: #28.1)
         and #$00FF
-        bne @has
-        ldy #CO_FLAGS
-        lda [p1],y
-        and #CF_VARARGS
         beq @noarg
-@has:   ldy #CO_NCONSTS         ; its free table: is __class__ in it?
+        ldy #CO_NCONSTS         ; its free table: is __class__ in it?
         lda [p1],y
         asl a
         asl a
@@ -3015,16 +3712,17 @@ cl_superfind:
         iny
         bra @k
 @got:   ply
-        lda r0
-        sta t2
-        lda r0+2
-        sta t2+2
-        jsr cl_isfunc
-        bcs @func
-        pla                     ; a value, as it is
+        pla                     ; x, as it binds (cl_descbind)
+        sta p2
         pla
-        clc
-        rts
+        sta p2+2
+        ldy #10
+        lda [p2],y
+        sta t0+2
+        ldy #8
+        lda [p2],y
+        sta t0
+        jmp cl_descbind
 @func:  pla                     ; x, to bind to
         sta p2
         pla
@@ -3134,6 +3832,312 @@ bi_objinit:
 @bad:   ldx #ec_objinit & $FFFF
         jml ts_raise_fc_l
 
+; ---- staticmethod, classmethod, property (U6) ---------------------------------
+
+; The class t0's attribute r0, met through the class itself: a
+; staticmethod gives its function; a classmethod binds its function to
+; t0; a property, and the rest, are as they are.
+cl_classdesc:
+        lda #DS_STATIC*2+1
+        jsr cl_isdesc
+        bcc @ns
+        ldy #DS_FUNC
+        bra cl_dsfield
+@ns:    lda #DS_CLASS*2+1
+        jsr cl_isdesc
+        bcc @x
+        ldy #DS_FUNC
+        jsr cl_dsfield
+        jmp cl_bind
+@x:     rts
+; r0 = field Y of the descriptor p2.
+cl_dsfield:
+        lda [p2],y
+        tax
+        iny
+        iny
+        lda [p2],y
+        sta r0+2
+        stx r0
+        rts
+
+; r0 = attribute err_name of the descriptor t0: fget, fset, fdel, a
+; staticmethod's or classmethod's __func__, __doc__ (a property's: its
+; doc, else its getter's); a property's getter(), setter(), deleter()
+; bound to it (<pgetter> ...). AttributeError otherwise.
+cl_descattr:
+        lda t0
+        sta p2
+        lda t0+2
+        sta p2+2
+        lda err_name
+        sec
+        sbc f:cn_first
+        cmp #CN_FGET
+        bne @n1
+        ldy #DS_FUNC
+        bra cl_dsfield
+@n1:    cmp #CN_FSET
+        bne @n2
+        ldy #DS_FSET
+        bra cl_dsfield
+@n2:    cmp #CN_FDEL
+        bne @n3
+        ldy #DS_FDEL
+        bra cl_dsfield
+@n3:    cmp #CN_FUNC
+        bne @n4
+        ldy #DS_FUNC
+        bra cl_dsfield
+@n4:    cmp #CN_GETTER          ; getter, setter, deleter: bound builtins
+        bcc @n5
+        cmp #CN_DELETER+1
+        bcs @n5
+        sec
+        sbc #CN_GETTER
+        asl a
+        asl a
+        adc #C_BUILTIN+4*BI_PGETTER
+        sta r0
+        stz r0+2
+        jmp cl_bind
+@n5:    cmp #CN_DOC
+        bne @no
+        ldy #DS_DOC             ; __doc__: its own, else its getter's
+        jsr cl_dsfield
+        lda r0+2
+        bne @x
+        lda r0
+        cmp #C_NONE
+        bne @x
+        ldy #DS_FUNC
+        jsr cl_dsfield
+        lda r0+2
+        beq @x                  ; (none: None)
+        lda r0
+        sta t0
+        lda r0+2
+        sta t0+2
+        jsl mt_data_l           ; (a function's __doc__)
+@x:     rts
+@no:    lda t0
+        sta err_a
+        lda t0+2
+        sta err_a+2
+        ldx #e_noattr & $FFFF
+        jml ts_raise_l
+
+; p0 = a new descriptor of kind A (DS_*), its functions and doc None.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+ds_new: pha
+        lda #DS_SIZE
+        ldx #TY_DESCR
+        jsl ts_alloc_l
+        pla
+        asl a
+        ora #$0001
+        ldy #DS_KIND
+        sta [p0],y
+        lda #$0000
+        iny
+        iny
+        sta [p0],y
+@z:     iny
+        iny
+        lda #C_NONE
+        sta [p0],y
+        iny
+        iny
+        lda #$0000
+        sta [p0],y
+        cpy #DS_SIZE-2
+        bcc @z
+        rts
+
+; The new descriptor p0's field Y = argument A (when it was given).
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+ds_arg: cmp bi_argc
+        bcs @x
+        phy
+        jsr fc_arg
+        ply
+        lda t0
+        sta [p0],y
+        iny
+        iny
+        lda t0+2
+        sta [p0],y
+@x:     rts
+
+; staticmethod(f), classmethod(f).
+bi_staticm:
+        lda #DS_STATIC
+        bra ds_one
+bi_classm:
+        lda #DS_CLASS
+ds_one: pha
+        ldx #1
+        ldy #1
+        jsl bi_nargs_l
+        pla
+        jsr ds_new
+        lda #0
+        ldy #DS_FUNC
+        jsr ds_arg
+        jmp fc_p0_r0
+
+; property(fget=None, fset=None, fdel=None, doc=None), positionally.
+bi_property:
+        ldx #0
+        ldy #4
+        jsl bi_nargs_l
+        lda #DS_PROP
+        jsr ds_new
+        lda #0
+        ldy #DS_FUNC
+        jsr ds_arg
+        lda #1
+        ldy #DS_FSET
+        jsr ds_arg
+        lda #2
+        ldy #DS_FDEL
+        jsr ds_arg
+        lda #3
+        ldy #DS_DOC
+        jsr ds_arg
+        jmp fc_p0_r0
+
+; <pgetter>(p, f), <psetter>(p, f), <pdeleter>(p, f): a copy of the
+; property p with its getter, setter or deleter f (p.getter(f) ...).
+bi_pgetter:
+        ldy #DS_FUNC
+        bra ds_copy
+bi_psetter:
+        ldy #DS_FSET
+        bra ds_copy
+bi_pdeleter:
+        ldy #DS_FDEL
+ds_copy:
+        phy
+        ldx #2
+        ldy #2
+        jsl bi_nargs_l
+        lda #DS_PROP
+        jsr ds_new
+        lda #0                  ; p's fields
+        jsr fc_arg
+        ldy #DS_FUNC
+@c:     lda [t0],y
+        sta [p0],y
+        iny
+        iny
+        cpy #DS_SIZE
+        bcc @c
+        ply                     ; and f in its place
+        lda #1
+        jsr ds_arg
+        jmp fc_p0_r0
+
+; ---- a property's frames (U6) --------------------------------------------------
+
+; LOAD_ATTR / LOAD_METHOD / DELETE_ATTR met a property: [x] on the stack
+; becomes [f x], f = tc_fn (its getter or deleter), and its call is made
+; ready for vm_push (bi_*, p1 = its code; vm_ip past the op), the caller
+; waiting with kind A (0: a plain value; FRK_PROPM; FRK_DROPA).
+; Entry A16 I16, DBR $FC; exit A16 I16. A, X, Y, t0, p2 clobbered.
+dn_attrcall:
+        sta f:fr_knext
+        lda vm_sp               ; x: up a cell (CO_SPARE)
+        sec
+        sbc #4
+        sta p2
+        sta f:bi_base
+        lda vm_sp+2
+        sta p2+2
+        sta f:bi_base+2
+        sta bi_args+2
+        lda [p2]
+        ldy #4
+        sta [p2],y
+        ldy #2
+        lda [p2],y
+        ldy #6
+        sta [p2],y
+        lda p2
+        clc
+        adc #4
+        sta bi_args
+        adc #4
+        sta vm_sp
+        lda #1
+        sta bi_argc
+        bra dn_fcall
+; STORE_ATTR met a property: [v x] becomes [f x v], f = tc_fn (its
+; setter), its call made ready, the caller waiting with FRK_DROPA.
+dn_setcall:
+        lda #FRK_DROPA
+        sta f:fr_knext
+        lda vm_sp               ; v: up two cells
+        sec
+        sbc #8
+        sta p2
+        sta f:bi_base
+        lda vm_sp+2
+        sta p2+2
+        sta f:bi_base+2
+        sta bi_args+2
+        lda [p2]
+        ldy #8
+        sta [p2],y
+        ldy #2
+        lda [p2],y
+        ldy #10
+        sta [p2],y
+        lda p2
+        clc
+        adc #4
+        sta bi_args
+        adc #8
+        sta vm_sp
+        lda #2
+        sta bi_argc
+; f (tc_fn, a Python function) into the callee's slot, tc_fn cleared, p1
+; = its code, vm_ip past the op.
+dn_fcall:
+        lda #$0000
+        sta f:bi_kwc
+        lda f:tc_fn
+        sta [p2]
+        sta t0
+        lda f:tc_fn+2
+        ldy #2
+        sta [p2],y
+        sta t0+2
+        lda #$0000
+        sta f:tc_fn
+        sta f:tc_fn+2
+        lda t0
+        sta t2
+        lda t0+2
+        sta t2+2
+        jsr cl_isfunc
+        bcs @fn
+        lda #$0000
+        sta f:fr_knext
+        ldx #ec_propfn & $FFFF
+        jml ts_raise_fc_l
+@fn:    ldy #FN_CODE
+        lda [t0],y
+        sta p1
+        ldy #FN_CODE+2
+        lda [t0],y
+        sta p1+2
+        lda vm_ip
+        clc
+        adc #OPL_ATTR
+        sta vm_ip
+        rts
+
 ; ---- its messages (#13: in $FC, raised through ts_raise_fc_l, printed
 ; through ts_puts_fc) -------------------------------------------------------
 ec_clsattr: .byte "AttributeError: type object ",7," has no attribute '",1,"'",0
@@ -3181,3 +4185,14 @@ ec_suprint: .byte "<super: <class '",0
 ec_suclass: .byte "'>",0
 ec_suobj: .byte " object>>",0
 ec_objinit: .byte "TypeError: object.__init__() takes exactly one argument (the instance to initialize)",0
+ec_prop0: .byte "AttributeError: property '",0
+ec_prop1: .byte "' of '",0
+ec_propg: .byte "' object has no getter",0
+ec_props: .byte "' object has no setter",0
+ec_propd: .byte "' object has no deleter",0
+ec_propfn: .byte "TypeError: a property's function must be a Python function in Threadsnake",0
+ec_noname: .byte "AttributeError: Threadsnake's attribute names aren't empty",0
+ec_typeobj: .byte "AttributeError: type object '",0
+ec_attrq: .byte "AttributeError: '",0
+ec_object0: .byte "' object",0
+ec_noattr1: .byte " has no attribute '",0

@@ -125,7 +125,7 @@ bi_mrow: .byte $FF, $FF, MR_STR, $FF, $FF, $FF, $FF, MR_RANGE, MR_LIST
 ; Per heap type: its row, or $FF.
 ty_mrow: .byte $FF, MR_STR, $FF, $FF, $FF, MR_RANGE, $FF, MR_LIST, $FF
         .byte MR_TUPLE, $FF, MR_DICT, MR_SET, MR_FROZENSET, $FF, $FF, $FF, $FF
-        .byte MR_GEN, $FF, $FF, $FF, $FF
+        .byte MR_GEN, $FF, $FF, $FF, $FF, $FF
         .assert * - ty_mrow = TY_N, "a heap type without a method row"
 
 ; The methods: type row (| MK_KW), name j, routine.
@@ -420,6 +420,11 @@ op_load_attr:
         jsr p0_r0
         bra @put
 @data:  jsr mt_data             ; (AttributeError when it has none)
+        lda f:tc_fn+2           ; a property: its getter's frame (U6)
+        beq @put
+        lda #0
+        jsl dn_attrcall_l
+        jmp vm_push
 @put:   jsr vm_drop
         jmp vm_push_r0_3
 
@@ -463,7 +468,12 @@ op_load_method:
         sta r0+2
         jmp vm_push_r0_3
 @d:     jsr mt_data
-@d1:    jsr vm_drop
+@d1:    lda f:tc_fn+2           ; a property: its getter's frame, then a
+        beq @d2                 ; NULL self (FRK_PROPM, U6)
+        lda #FRK_PROPM
+        jsl dn_attrcall_l
+        jmp vm_push
+@d2:    jsr vm_drop
         jsr vm_push_r0
         stz r0
         stz r0+2
@@ -527,6 +537,8 @@ mt_data:
 @ninst: cmp #TY_INST
         beq @cl
         cmp #TY_SUPER
+        beq @cl
+        cmp #TY_DESCR
         beq @cl
         cmp #TY_BOUND
         bne @nf
@@ -822,7 +834,11 @@ op_store_attr:
         lda [vm_ip],y
         sta err_name
         jsr ts_setattr
-        lda vm_sp
+        lda f:tc_fn+2           ; a property: its setter's frame (U6)
+        beq @pop
+        jsl dn_setcall_l
+        jmp vm_push
+@pop:   lda vm_sp
         sec
         sbc #8
         sta vm_sp
@@ -874,7 +890,12 @@ op_delete_attr:
         lda [vm_ip],y
         sta err_name
         jsr ts_delattr
-        jsr vm_drop
+        lda f:tc_fn+2           ; a property: its deleter's frame (U6)
+        beq @pop
+        lda #FRK_DROPA
+        jsl dn_attrcall_l
+        jmp vm_push
+@pop:   jsr vm_drop
         jmp vm_next3
 
 ; del x.name: t0 = x (rooted by the caller), name err_name.

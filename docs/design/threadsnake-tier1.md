@@ -895,6 +895,30 @@ the lead.
     setter with DROP from STORE_ATTR.
   - Data descriptors win over the instance dict, as in CPython.
   - RED: `class_decorators.py`.
+  - **As built:**
+    - TY_DESCR (kind, function or getter, setter, deleter, doc) is made
+      by `staticmethod`, `classmethod` and `property` (positional), and a
+      property's `getter`/`setter`/`deleter` (bound `<pgetter>` ...)
+      copy it.
+    - An instance lookup goes through the class's attribute first only
+      when its MRO has a property (`cl_hasprop`: worked out once per
+      `cl_epoch`, which every write to a class's namespace bumps, #15.2).
+      Otherwise its own dict goes first, as before.
+    - What it finds binds by `cl_descbind`: a function binds; a
+      staticmethod gives its function; a classmethod binds to the class.
+      A property's getter is to run: `tc_fn` = the getter, `r0` = the
+      object. A builtin (getattr) tail-calls it through `vm_done`.
+      LOAD_ATTR, LOAD_METHOD (FRK_PROPM: then a NULL self) and
+      DELETE_ATTR (FRK_DROPA) push its frame (`dn_attrcall`).
+      STORE_ATTR's setter goes through `dn_setcall`; setattr and delattr
+      go through prelude.s `<callp>`.
+    - super() binds through the same `cl_descbind`. A class's own lookup
+      unwraps static and class methods (`cl_classdesc`).
+    - Class decorators work (`cp_decorated`).
+    - #28 is folded in: no `*args` as super's self; getattr, hasattr and
+      delattr look names up only (`nm_find`).
+    - The harness's `Repl::boot` waits two frames after `>>>` shows, so
+      the prompt's last space never opens the first output.
 - **U7. Arithmetic dunders.**
   - `NotImplemented` becomes a builtin (an immediate).
   - `op_binary`'s slow path meets an instance and runs `__add__` … `__or__`

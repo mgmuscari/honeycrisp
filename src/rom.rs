@@ -948,6 +948,7 @@ mod tests {
                 break;
             }
         }
+        r.frames(2); // (the prompt whole first, as Repl::boot waits)
         r.m.sys.write(TS_FLAGS as u32, TS_SERIAL);
         r.sync();
         assert_eq!(r.exec("\x0B", 100).unwrap().text, "", "nothing to recall after a reset");
