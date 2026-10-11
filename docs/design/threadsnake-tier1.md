@@ -207,7 +207,8 @@ it, not a second mechanism.
 **Units:**
 - **T3-0. The bank move.** `iters.s`'s builtins move to `$FC` with the
   THUNK/LONG macros, with benchmarks before and after (#31, #85). The hot
-  core (VM, dicts, hash, `ts_next`) stays in `$FE`.
+  core (VM, dicts, hash, `ts_next`) stays in `$FE`. As built: see Banks
+  (`iters_fc.s`).
 - **U1. Exception objects.**
   - Every error becomes an instance of CPython's class, with `args`, `str()`
     and `repr()`.
@@ -460,7 +461,7 @@ since T1 (mailbox #22, #31).
 | `$FF` | Palimpsest: reset, the monitor, the disk boot, the Apple II entry points, the vectors; `bridge.s` at `$FF:F000` | 0, as Palimpsest's 8-bit code expects |
 | `$FE` | Threadsnake's runtime: `repl.s`, `objects.s`, `gc.s`, `vm.s`, `calls.s`, `builtins.s`, `containers.s`, `slices.s`, `hash.s`, `methods.s`, `dicts.s`, `sets.s`, `iters.s`, and the `$FE` side of `seam.s` | `$FE` |
 | `$FD` | Threadsnake's lexer and compiler: `lexer.s`, `compiler.s`, `comprehensions.s` (the compiling half; its append opcodes run in `vm.s`), `closures.s` (scope resolution), and `seam_fd.s` | `$FD` |
-| `$FC` | the str methods: `strings.s` (T2, mailbox #17/#18); Pythia's driver and `exec`/`eval`/`compile`: `pythia.s` (P3); with the `$FC` side of `seam.s` | `$FC` |
+| `$FC` | the str methods: `strings.s` (T2, mailbox #17/#18); Pythia's driver and `exec`/`eval`/`compile`: `pythia.s` (P3); the builtins over iterables: `iters_fc.s` (T3-0); with the `$FC` side of `seam.s` | `$FC` |
 
 - **Crossings.** Code in one bank reaches the other only through the long
   veneers in `seam.s`: `jsl` to a stub in the callee's bank that pushes the
@@ -519,7 +520,18 @@ since T1 (mailbox #22, #31).
   import machinery.
 - **Before the next move,** THUNK and LONG macros (as `defs.s`'s) replace
   the hand-written stubs in `seam.s`, so a move is a list, not ninety
-  edits.
+  edits. Done in T3-0 (the image byte for byte the same).
+- **`$FC`: the builtins over iterables (T3-0).** `iters_fc.s` holds
+  sorted, reversed, enumerate, zip, min, max, sum, any, all and the
+  prelude's hidden `<keysort>`, `<detach>`, `<mmempty>`, `<prelude>`;
+  `iters.s` keeps what `$FE` steps or calls (the `nx_*` iterator steps,
+  the hold helpers, `ds_restore`), and the messages and keyword lists.
+  The loops' hold leaves (`hd_t0`, `hd_set`) are `LEAF_*` instances in
+  both banks. It moved 1,987 bytes out of `$FE` (55,696 to 53,709).
+  Cost (frames, before/after): 2,000 `sorted()` 429/442; a round of
+  min/max/sum/zip/enumerate/reversed/any/all 1,490/1,536; 300 keyed
+  sorts 438/451; while, for, calls, kw calls, append, str methods and
+  `dict.get` unchanged (322, 273, 176, 268, 185, 540, 168).
 - **Shadowing:** on a ROM 03 board, `$C035` bit 5 clear shadows text page 2
   (`$0800-$0BFF`, Threadsnake's direct page and stack) into 1 MHz memory.
   Palimpsest writes `$28` (mailbox #33). With a 256 KB ROM the emulator

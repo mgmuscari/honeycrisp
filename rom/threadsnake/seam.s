@@ -105,6 +105,39 @@ ts_puts_fd:
         LONG ts_type_l, ts_type
         LONG umul32_l, umul32
         LONG vm_poll_l, vm_poll
+; ---- into $FE, for iters_fc.s (bank $FC, T3-0) ---------------------------------
+
+; Entry A16 I16; exit A16 I16; as the routine each calls (N and Z don't
+; carry across).
+        LONG bi_arg0_l, bi_arg0
+        LONG bi_atmost_l, bi_atmost
+        LONG bi_key_l, bi_key
+        LONG bi_nargs_l, bi_nargs
+        LONG bi_one_l, bi_one
+        LONG bi_tail_l, bi_tail
+        LONG ds_pop_l, ds_pop
+        LONG ds_put_back_l, ds_put_back
+        LONG hd_next_l, hd_next
+        LONG int_untag1_l, int_untag1
+        LONG is_same_l, is_same
+        LONG it_hold_l, it_hold
+        LONG it_new_l, it_new
+        LONG ms_a_item_l, ms_a_item
+        LONG ms_copy_l, ms_copy
+        LONG ms_rev_a_l, ms_rev_a
+        LONG ms_sort_l, ms_sort
+        LONG ret_none_l, ret_none
+        LONG rg_len_l, rg_len
+        LONG rs_clear_l, rs_clear
+        LONG rs_set_l, rs_set
+        LONG srt_kw_l, srt_kw
+        LONG srt_list_l, srt_list
+        LONG srt_tail_l, srt_tail
+        LONG st_newest_l, st_newest
+        LONG ts_binary_l, ts_binary
+        LONG ts_cmp_l, ts_cmp
+        LONG ts_iter_l, ts_iter
+        LONG vw_kind_l, vw_kind
 ; ts_truth's answer is Z: A = 0 and Z set when false, A = 1 when true.
 ts_truth_l:
         phb
@@ -162,6 +195,22 @@ ts_truth_l:
         THUNK bxv_pythia, bi_pythia_l
         THUNK bxv_py, bi_py_l
 
+; bi_table's entries for iters_fc.s's builtins (in $FC): thunks to their
+; long entries there. Entry A16 I16; exit A16 I16; as the builtin.
+        THUNK bxv_sorted, bi_sorted_l
+        THUNK bxv_reversed, bi_reversed_l
+        THUNK bxv_enumerate, bi_enumerate_l
+        THUNK bxv_zip, bi_zip_l
+        THUNK bxv_min, bi_min_l
+        THUNK bxv_max, bi_max_l
+        THUNK bxv_sum, bi_sum_l
+        THUNK bxv_any, bi_any_l
+        THUNK bxv_all, bi_all_l
+        THUNK bxv_keysort, bi_keysort_l
+        THUNK bxv_mmempty, bi_mmempty_l
+        THUNK bxv_prelude, bi_prelude_l
+        THUNK bxv_detach, bi_detach_l
+
 ; ---- bank $FC: strings.s, the str methods ------------------------------------
 
         .org $FC0000
@@ -208,3 +257,16 @@ ts_truth_l:
         LONG bi_compile_l, bi_compile
         LONG bi_pythia_l, bi_pythia
         LONG bi_py_l, bi_py
+        LONG bi_sorted_l, bi_sorted
+        LONG bi_reversed_l, bi_reversed
+        LONG bi_enumerate_l, bi_enumerate
+        LONG bi_zip_l, bi_zip
+        LONG bi_min_l, bi_min
+        LONG bi_max_l, bi_max
+        LONG bi_sum_l, bi_sum
+        LONG bi_any_l, bi_any
+        LONG bi_all_l, bi_all
+        LONG bi_keysort_l, bi_keysort
+        LONG bi_mmempty_l, bi_mmempty
+        LONG bi_prelude_l, bi_prelude
+        LONG bi_detach_l, bi_detach

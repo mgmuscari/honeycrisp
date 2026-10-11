@@ -713,6 +713,36 @@ thunk:  jsl entry
         sta t0+2
         rts
 .endmacro
+.macro LEAF_HD_T0
+        asl a                   ; (X = hold A back's gc_tmp offset)
+        asl a
+        eor #$FFFF
+        sec
+        adc f:gc_tmpn
+        sec
+        sbc #4
+        tax
+        lda f:gc_tmp,x
+        sta t0
+        lda f:gc_tmp+2,x
+        sta t0+2
+        rts
+.endmacro
+.macro LEAF_HD_SET
+        asl a
+        asl a
+        eor #$FFFF
+        sec
+        adc f:gc_tmpn
+        sec
+        sbc #4
+        tax
+        lda r0
+        sta f:gc_tmp,x
+        lda r0+2
+        sta f:gc_tmp+2,x
+        rts
+.endmacro
 .macro LEAF_P0_R0
         lda p0
         sta r0

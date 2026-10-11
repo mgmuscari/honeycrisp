@@ -37,6 +37,7 @@ rom_files!(
     // bank $FC
     "threadsnake/strings.s",
     "threadsnake/pythia.s",
+    "threadsnake/iters_fc.s",
     "threadsnake/seam_fd.s",
     // bank $FD
     "threadsnake/lexer.s",
@@ -195,10 +196,12 @@ mod tests {
             assert_eq!(img.symbols[s] >> 16, 0xFE, "{s}");
         }
         // the str methods: bank $FC (mailbox #17, #18), entered through $FE's thunks
-        for s in ["sx_split", "ss_self", "sx_split_l", "ss_isspace_l", "bi_exec", "py_driver", "py_report"] {
+        for s in ["sx_split", "ss_self", "sx_split_l", "ss_isspace_l", "bi_exec", "py_driver", "py_report",
+            "bi_sorted", "bi_min", "bi_keysort", "bi_detach", "bi_sorted_l"] {
             assert_eq!(img.symbols[s] >> 16, 0xFC, "{s}");
         }
-        for s in ["sxv_split", "str_new_l", "ts_truth_l"] {
+        // the builtins over iterables: $FC (T3-0); the iterators they make step in $FE
+        for s in ["sxv_split", "str_new_l", "ts_truth_l", "bxv_sorted", "nx_zip", "nx_enum", "ds_restore", "hd_next"] {
             assert_eq!(img.symbols[s] >> 16, 0xFE, "{s}");
         }
     }
@@ -285,7 +288,7 @@ mod tests {
             &img.bytes[off..off + (next - at) as usize]
         };
         for (fe, fc) in [("gc_hold", "fc_hold"), ("gc_drop", "fc_drop"), ("mt_arg", "fc_arg"), ("p0_r0", "fc_p0_r0"),
-            ("ret_bool", "fc_ret_bool"), ("str_tp2", "fc_str_tp2")] {
+            ("ret_bool", "fc_ret_bool"), ("str_tp2", "fc_str_tp2"), ("hd_t0", "fc_hd_t0"), ("hd_set", "fc_hd_set")] {
             let (a, b) = (img.symbols[fe], img.symbols[fc]);
             assert_eq!((a >> 16, b >> 16), (0xFE, 0xFC), "{fe}, {fc}");
             assert_eq!(span(a), span(b), "{fe} and {fc}");
