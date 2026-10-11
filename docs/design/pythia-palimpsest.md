@@ -432,12 +432,17 @@ override the looser wording above).**
    - **The token is the paused exception object itself** (mailbox #56),
      flagged for the steer, so a `finally` sees the original as its
      exception and context with no special case.
-     - In a discarded frame's `finally`, a bare `raise` (or raising the
-       paused exception object itself) continues the steer: CPython's
-       "keep propagating what was propagating".
-     - Only a raise of a DIFFERENT exception starts a fresh one.
-       Ordinary handlers apply, its context is the original, and it may
-       pause.
+     - In a discarded frame's `finally`, a bare `raise` (or the
+       `finally`'s own end, re-raising what was propagating) continues
+       the steer: CPython's "keep propagating what was propagating".
+     - Any explicit `raise obj` is a fresh raise, even of the paused
+       object itself (#70): once a `finally` has replaced the steer, a
+       later `raise v.__context__` must not resurrect it. Ordinary
+       handlers apply, its context is the original, and it may pause.
+     - The steer applies only to the token: landing (return/retry) and
+       arrival (raise N) test that the exception in flight IS the token,
+       so a replacing exception uncaught through N propagates as itself
+       (#70).
      - A return, break or continue there swallows the steer.
      - The token flags are cleared at every end of the flight: on
        landing, on being swallowed, on being replaced (before it becomes
@@ -446,7 +451,9 @@ override the looser wording above).**
        pass a token through untouched.
    - **`<expr>` is evaluated in frame N's namespace before anything is
      discarded.** If it raises, nothing happens: the error is the STEER's
-     result and the pause stays open.
+     result and the pause stays open. For `raise N`, the check also
+     covers the value: a class is instantiated, and anything that isn't a
+     BaseException is NOT_APPLIED (`raise 1 42`) (#70).
    - **Time:** each STEER starts a fresh 30 s EXEC limit, as each EXEC
      does (mailbox #37). A steer is still bounded: every one is an audited
      step within max_steps.
