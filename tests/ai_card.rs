@@ -2620,3 +2620,80 @@ fn p6c_retry_runs_the_frames_own_finally_first() {
     assert!(!l.contains("not offered") && !l.contains("refused"), "{l}");
     assert!(line_of(&a, 4, "eval (r, log)").contains("= (0, ['f', 'f'])"), "{}", a[5]);
 }
+
+/// Mailbox #70.3 (the reviewer's program): raise N's value is checked
+/// before anything is discarded: `raise 1 42` is not done, the pause stays,
+/// f's finally hasn't run; an unwind then runs it.
+#[test]
+#[ignore = "awaits implementer2 P6c ROM"]
+fn p6c_raise_of_a_non_exception_is_not_done_before_anything_is_discarded() {
+    let _serial = serial();
+    let (a, _) = steering_session(vec![
+        reply("exec", &["log = []", "def f(x):", "    try:", "        return 1 // x", "    finally:", "        log.append('f')"]),
+        reply("exec", &["r = f(0)"]),
+        reply("raise", &["1", "42"]),
+        reply("eval", &["log"]),
+        reply("unwind", &[]),
+        reply("eval", &["log"]),
+        reply("done", &["42 isn't an exception."]),
+    ]);
+    assert!(a[2].contains("Paused: ZeroDivisionError: integer division or modulo by zero in f, line"), "{}", a[2]);
+    let l = line_of(&a, 2, "raise 1 42");
+    assert!(l.contains("raise 1 42: not done: the expression raised TypeError: exceptions must derive from BaseException; \
+the pause is still open"), "{l}");
+    assert!(a[3].contains("Paused: ZeroDivisionError"), "still paused: {}", a[3]);
+    assert!(line_of(&a, 3, "eval log").contains("= []"), "nothing discarded: {}", a[4]);
+    assert!(line_of(&a, 4, "unwind").contains("raised ZeroDivisionError"), "{}", a[5]);
+    assert!(line_of(&a, 5, "eval log").contains("= ['f']"), "{}", a[6]);
+}
+
+/// Mailbox #70.1 (the reviewer's program): a steer replaced in a finally
+/// can't come back. g re-raises the old exception explicitly: an ordinary
+/// ZeroDivisionError its own except catches (r == 8), not a re-armed steer
+/// that would skip it and land at g with 9.
+#[test]
+#[ignore = "awaits implementer2 P6c ROM"]
+fn p6c_a_replaced_steer_cant_come_back_through_an_explicit_raise() {
+    let _serial = serial();
+    let (a, _) = steering_session(vec![
+        reply("exec", &["def f():", "    try:", "        1 // 0", "    finally:", "        raise ValueError('v')",
+            "def g():", "    try:", "        return f()", "    except ValueError as v:", "        try:",
+            "            raise v.__context__", "        except ZeroDivisionError:", "            return 8"]),
+        // g's except makes 1 // 0 not uncaught: the filter pauses it.
+        reply("catch", &["ZeroDivisionError"]),
+        reply("exec", &["r = g()"]),
+        reply("return", &["1", "9"]),
+        reply("eval", &["r"]),
+        reply("done", &["r is 8."]),
+    ]);
+    assert!(a[3].contains("Paused: ZeroDivisionError: integer division or modulo by zero in f, line"), "{}", a[3]);
+    let l = line_of(&a, 3, "return 1 9");
+    assert!(!l.contains("not offered") && !l.contains("refused") && !l.contains("cancelled"), "{l}");
+    assert!(line_of(&a, 4, "eval r").contains("= 8"), "{}", a[5]);
+}
+
+/// Mailbox #70.2 (the reviewer's program): a steer lands only on its own
+/// exception, and a second steer after the run paused again lands. The
+/// first steer is replaced by f's ValueError, which is uncaught and pauses;
+/// the second steers that new exception: g returns 7 directly.
+#[test]
+#[ignore = "awaits implementer2 P6c ROM"]
+fn p6c_a_second_steer_after_the_run_paused_again_lands_on_the_new_exception() {
+    let _serial = serial();
+    let (a, _) = steering_session(vec![
+        reply("exec", &["def f():", "    try:", "        1 // 0", "    finally:", "        raise ValueError('v')",
+            "def g():", "    return f() + 100"]),
+        reply("exec", &["r = g()"]),
+        reply("return", &["1", "9"]),
+        reply("return", &["1", "7"]),
+        reply("eval", &["r"]),
+        reply("done", &["r is 7."]),
+    ]);
+    assert!(a[2].contains("Paused: ZeroDivisionError: integer division or modulo by zero in f, line"), "{}", a[2]);
+    let l = line_of(&a, 2, "return 1 9");
+    assert!(l.contains("raised ValueError: v, and paused there"), "the replacing ValueError goes on, not \"= 9\": {l}");
+    assert!(a[3].contains("Paused: ValueError: v in f"), "{}", a[3]);
+    let l = line_of(&a, 3, "return 1 7");
+    assert!(!l.contains("not offered") && !l.contains("refused"), "{l}");
+    assert!(line_of(&a, 4, "eval r").contains("= 7"), "not 107, not 9: {}", a[5]);
+}
