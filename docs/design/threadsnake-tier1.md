@@ -539,9 +539,8 @@ it, not a second mechanism.
    goes on to the reflected method, then TypeError), BOOL, STR, ITER (the
    result's type is checked), NEXT (a value for FOR_ITER; a StopIteration
    leaving the frame ends the loop) and DROP (`__setitem__`'s None goes).
-   The operands a continuation needs stay on the caller's stack, and the
-   caller's FR_IP stays at the op for the kinds that continue it, as
-   `gen_opcall` (gens.s) does. **No helper frame on these paths:** a
+   The operands a continuation needs stay on the caller's stack.
+   **No helper frame on these paths:** a
    dunder costs one Python frame, as in CPython, so the recursion limit
    counts the same (a 500-deep `__add__` chain is 500 frames, not 1,000).
    - **One place post-processes a dunder's result** (mailbox #5.1):
@@ -554,6 +553,17 @@ it, not a second mechanism.
      - `__init__` returning None.
 
      A P6 `return N v` steer delivers through it too.
+   - **One convention for a suspended frame's instruction (#8 Root 1,
+     #9):** every frame push saves the caller's FR_IP *past* the op,
+     always, so T3's FR_IP − 1 rule (the unwinder, `ex_find`, tracebacks,
+     the line table, P6 FRAMES) stays untouched.
+     - A kind that re-runs or continues the op finds the op's start in
+       `dn_ret` as FR_IP − the op's length.
+     - Every such kind maps to exactly one opcode, so that length is
+       never ambiguous.
+     - `gen_opcall` (gens.s), which leaves vm_ip *at* the op today, and
+       every path-2 redirect move to this convention, with a REDO kind
+       that `dn_ret` reads.
    - `vm_push` zeroes FR_KIND (or sets the one asked for), `op_return`
      tests it. It is the only hot-path change, measured in U3.
    - A dunder that is a generator function (`__iter__` with `yield`)
@@ -581,8 +591,28 @@ it, not a second mechanism.
      their place (`gen_opcall`'s shape, gens.s). That function does the
      whole operation in bytecode, so its `x == y` and `str(x)` run by
      path 1.
-   - **One table** maps `rs_op` to PL_*. An `.assert` checks that every
-     `rs_set` site has an entry, as `bi_genpl`'s does.
+   - **A total dispatch table (#8 Root 2, replacing #7.1's per-site
+     naming).** It is indexed over every opcode, builtin and method that
+     can reach a choke point (`ts_eq`, `ts_hash`, `ts_binary`/`ts_cmp`,
+     `ts_print_repr`, `ht_find`).
+     - Each entry is a PL_* or an explicit NOPL, and every NOPL is a
+       deviation line.
+     - `rs_op` is recorded once, at dispatch, and `vm_done` clears it, as
+       it does now.
+     - Today only seven ops record anything (#7.1): `op_binary`'s
+       non-augmented ops, `str()`, `repr()`, `sorted`, `min`/`max`, `sum`
+       and `any`/`all`. `lm_sort`, `<keysort>`, `sm_index`/`sm_count`,
+       `lm_remove` and `print` say "restartable" but set no record. The
+       table makes the comment and the code agree, and BI_PRINT gets
+       defined (print is builtin 0).
+   - **The call-graph lint (#7.1, #8 Root 2):** a `rom.rs` lint, like
+     T3's `the_compile_never_polls`, built on the verifier's call graph.
+     - Every path from an op handler or a table-dispatched method to a
+       choke point must have a table entry, or sit on a named allowlist
+       with its reason (attribute and keyword names are always strs).
+     - A missing entry fails the build.
+     - The lint and the table land in one commit, U12 at the latest, with
+       the NOPL deviation lines. Every later unit keeps it green.
    - An operation that isn't restartable either becomes restartable (U9
      makes `print` build all its output in the capture first), or
      classifies at entry. What is left meets the loud SystemError
@@ -604,6 +634,11 @@ guard is moot. A capture open when a dunder's frame is pushed is a
 SystemError, checked in the dunder call, not in `vm_push`. `ts_brepr` is
 untouched: an instance with `__repr__` shows there as `<C object>`
 (calls.s, mailbox #63/#69).
+- **The uncaught printer and the pause RESULT take the same rule (#7.2).**
+  `ex_print_str`, through `ts_print_repr`, prints an instance as
+  `<P object>`: never a frame, and never `e_frame0` mid-unwind.
+  - It joins #5.3's deviation line.
+  - Pin: `raise ValueError(P())` uncaught, P having `__repr__`.
 
 **Bank budget.** In `$FE` go only FR_KIND (`vm_push`, `op_return`), the
 instance checks in the handlers' slow paths, and instance attribute
@@ -631,6 +666,15 @@ the lead.
     span (palimpsest.s, the bridge, Threadsnake's map, `rom.rs`) and
     asserts it.
   - It's cleared at `ts_cold` (reset), not at `ts_repl`.
+  - **As built (`b526759`):**
+    - `getlnh` is in bridge.s, and the bridge asserts it ends below
+      `$FFFB2F`.
+    - The ring is at `$00:6000`, 10 slots of 256 bytes; its state is at
+      `$00:6A00` (defs.s `rh_*`). `$6000`–`$9FFF` shadows only odd banks.
+    - `ts_init` clears it. `getlnh` sets it up afresh if its magic is
+      gone (a disk booted meanwhile).
+    - `rh_erase` clears the rows a wrapped line took, as COUT wrapped
+      them.
   - RED: `repl_history_recalls_the_last_ten_lines_newest_first` (Rust,
     `Repl::type_line` with `\x0B` and `\x0A`, which KEYIN reads as $8B and
     $8A, mailbox #4.2): 12 lines, 10 Ups, an 11th Up stays on the oldest. Plus `an_edited_recall_runs_as_edited` and
@@ -731,7 +775,7 @@ the lead.
   - Comparing two instances that don't order gives CPython's "'<' not
     supported between instances of 'A' and 'B'".
   - `in` and `not in`: `__contains__`, else `__iter__` (path 1 through
-    `<in>`/`<notin>`, which gens.s already has).
+    `<in>`/`<notin>`, prelude.s, which gens.s loads).
   - RED: `dunder_compare.py`.
 - **U9. `__str__` and `__repr__`.**
   - `str(x)`, `repr(x)` and the REPL's echo run them with kind STR (a
@@ -740,6 +784,12 @@ the lead.
     output, separators and end included, in the capture, then writes it
     out. So an argument that needs a frame abandons it before anything
     shows, and it is redirected to a prelude `<print>` (#5.1).
+  - `ts_print_whole` **appends** when a capture is already open (no
+    `stz cap_n`), so print's arguments build up in one capture (#8.3).
+  - When print's capture fills, it is flushed and `rs_op` cleared: from
+    there it isn't restartable, and an instance after that point is a
+    pinned `e_frame0`. Pins: `print('ab', [1,2])` and
+    `print('x'*40000, 'y'*40000)`.
   - Nested `str()` inside `__str__` works, with no capture stack (#5.2).
   - RED: `dunder_str.py` (Verification: `__str__` in print and nested
     `str()`), with #5.2's pins: a `__repr__` that catches `int('x')`
@@ -751,6 +801,10 @@ the lead.
     as a generator does: `gs_scan`'s test becomes "not natively
     iterable". That covers `list(x)`, `tuple(x)`, `sorted(x)`, `sum(x)`,
     unpacking, `*x` and `yield from`.
+  - The NEXT kind tests "is a StopIteration" with `ex_isa(EX_STOP)` on
+    U4's walk, so a subclass ends the loop too (#8.4; pinned in U15).
+  - Pin (#8 Root 1): P6 FRAMES on a caller paused in `__next__` reports
+    the `for` line.
   - RED: `dunder_iter.py` (Verification: `__iter__` in `for`), including
     an `__iter__` that is a generator function and a StopIteration from
     `__next__` mid-loop.
@@ -781,6 +835,10 @@ the lead.
     the result matches, and the call order is a pinned deviation unless
     the reviewer wants timsort's merges ported (T1's note, "timsort order
     from 64 items").
+    **Decided (#6 Q2):** from 64 items the call order is a pinned
+    deviation, on two conditions. The result matches CPython's, and
+    stability is pinned: equal keys keep their order, with a `key=` and
+    with `__lt__`.
   - `sum()` of instances runs through `<sum>`.
   - RED: `dunder_sort.py`, with #5.1's pins: a printing
     `__lt__`/`__add__` through `sorted([A(),A()])` and
@@ -797,19 +855,43 @@ the lead.
     - `get`, `pop` and `setdefault`
     - set `add`/`in`/`remove`/`discard`
     - dict and set displays, and `dict()`/`set()` from instances
+    - dict and set comprehensions (`op_map_add`, `op_set_add` →
+      `ht_add`), and `{**d}` (`op_dict_merge`) (#7.2)
+    - `dict.update`, `copy` and `fromkeys`. `popitem` doesn't re-hash:
+      CPython calls no `__hash__` there.
+    - the set methods: `union`, `update`, `intersection`, `difference`,
+      `symmetric_difference`, `issubset`, `issuperset`, `isdisjoint` and
+      `copy`; and the set binary operators (#8 Root 2)
+    - tuple hashing, in `<hash>`: a tuple holding an instance hashes by
+      its items
+  - **The probe primitive** takes (dict, cursor, saved version/size) and
+    says "restart" when they differ (#8.5). It bounds-checks the cursor
+    natively. Pin: an `__eq__` that inserts 50 keys into the dict being
+    probed matches CPython, also under torture.
   - `hash(x)` checks that the result is an int.
-  - Any other hash-table operation that meets one is the pinned
-    SystemError.
+  - Any other hash-table operation that meets one is a NOPL entry in the
+    dispatch table, with its deviation line.
   - RED: `dunder_hash_dict.py` (Verification: `__eq__`/`__hash__` in a
-    dict).
+    dict), with #8 Root 2's pin: class P with `__eq__`/`__hash__` over
+    (x, y); `{P(1,2)} | {P(1,2)}`, `d[(P(1,2),0)]` after storing it, and
+    `hash((P(1,2),))` all match CPython.
 - **U15. Exceptions are classes.**
   - The C_EXC classes can be subclassed. An instance of a user exception
     class is a TY_EXC whose EX_CLASS is the heap class, with an attribute
     dict (EX_SIZE grows by one cell).
   - **EX_CLASS becomes a 32-bit class behind one class/name accessor**
-    (mailbox #5.3). Every site that reads it today uses the accessor:
-    exc.s:128 and 337, objects.s:101 and 1546, pause.s:385, 518, 535 and
-    776.
+    (mailbox #5.3, sites corrected by #7.3):
+    - The name readers (`ex_cname`) are exc.s:128, 131 and 337,
+      objects.s:101 and 1546, and pause.s:385, 518, 535 and 776.
+    - The EX_CLASS readers are builtins.s:617; exc.s:170, 173, 266, 329,
+      406, 468, 563 and 776; gc.s:633; objects.s:1521; pause.s:379, 770,
+      1627 and 1778; and unwind.s:240 and 322.
+    - All of them go through the accessor, and gc.s:633 marks a heap
+      class.
+    - The five builtin-identity tests (exc.s:408, 781 and 793;
+      unwind.s:242; pause.s:1629 and 1780) become `ex_isa(EX_*)` on U4's
+      walk, as does U10's NEXT kind (#8.4).
+    - (Line numbers as of `d2f1e9d`.)
   - `ex_match` and `ex_subclass` use U4's one MRO walk.
     `class E(ValueError)` works with `except`, Pythia's CATCH filter and
     FRAMES.
@@ -821,7 +903,9 @@ the lead.
     RESULT print `E: <str of args>` natively and never run a frame. An
     explicit `str(e)` or `print(e)` does run `__str__`. Both behaviours
     are pinned, with a deviation line.
-  - RED: `exc_subclass.py`.
+  - RED: `exc_subclass.py`, with #8.4's pin: `class S(StopIteration)`
+    raised from `__next__` ends a for loop, and inside a generator
+    becomes RuntimeError.
 - **U16. `with`.**
   - `with a as x, b:` compiles on trys.s's machinery. A new BEFORE_WITH
     loads `__exit__` and runs `__enter__` (plain kind).
@@ -831,14 +915,23 @@ the lead.
     - an exception calls `__exit__(type, e, tb)` and is swallowed when
       the result is true.
   - CPython's TypeError for an object that lacks the protocol.
+  - A raise from BEFORE_WITH itself (no protocol, or an error in
+    `__enter__`) is looked up *at* the op: the one exception to "past
+    the op", and it is BEFORE_WITH's own (#8 Root 1).
+  - Pins (#8 Root 1, #9):
+    - `with CM() as (a, b):`, where the unpacking raises, in two forms:
+      `__enter__` returns an instance whose `__iter__` raises, or a
+      generator that raises. `__exit__` gets the error in both, as in
+      CPython.
+    - `as obj.p`, with a property setter that raises.
   - RED: `with_exit.py` (Verification: `with` runs `__exit__` on an
     exception, and on return and break).
-- **U17. Builtin types as bases (`class L(list)`).**
-  - The design allows it. Built in full, it touches every native list,
-    dict and str path (an override has to be seen there).
-  - The lead decides before U17: build it (instance = the builtin object
-    plus a class and a dict), or refuse with a pinned TypeError deviation.
-  - **Escalated now, not decided here.**
+- **U17. Builtin types as bases: refused (#6 Q1).**
+  - `class L(list)` raises TypeError at class creation, worded as a
+    deviation. So do dict, str, int, tuple, set and the like, each with a
+    pin and a deviations line.
+  - The exception classes are exempt: subclassing them must work (U15).
+    `object` as a base is normal.
 - **U18. Limits, deviations, torture.**
   - The deviations doc.
   - The corpus and the oracle under torture.
