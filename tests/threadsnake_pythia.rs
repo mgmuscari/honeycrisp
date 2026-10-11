@@ -1265,6 +1265,36 @@ fn an_error_in_the_drivers_code_never_pauses() {
     assert!(pauses.lock().unwrap().is_empty(), "no pause: {:?}", pauses.lock().unwrap());
 }
 
+/// Mailbox #68.1: px_hidden's CF_DRIVER itself: with the debugger on and
+/// peek rebound to breakpoint, pythia().state() calls breakpoint() from
+/// the driver's mode(), and it doesn't pause there (a driver frame); the
+/// error that follows is the driver's own and doesn't pause either.
+#[test]
+fn breakpoint_in_the_drivers_code_never_pauses() {
+    let (mut r, _seen, pauses) = debugging(vec![]);
+    r.exec("peek = breakpoint", 100).unwrap();
+    let out = r.exec("pythia().state()", 1200).unwrap().text;
+    assert!(out.starts_with("TypeError"), "{out:?}");
+    assert!(pauses.lock().unwrap().is_empty(), "no pause: {:?}", pauses.lock().unwrap());
+}
+
+/// Mailbox #68.2: py_endsess clears the CATCH filter too (the F6 session
+/// that a steer outside a session ends): CATCH KeyError set at a (b)
+/// pause, unwind ends the session and the program runs on; then at >>>
+/// a caught {}['x'] doesn't pause.
+#[test]
+fn a_catch_filter_ends_with_an_f6_session_a_steer_ends() {
+    let (mut r, seen, pauses) = debugging(vec![Event::Propose(catch("KeyError")), Event::Propose(unwind())]);
+    run_program(&mut r, FIN_ZDIV);
+    r.m.sys.slots[4].as_mut().unwrap().request_attach();
+    run_until(&mut r, 3000, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
+    assert_eq!(results(&seen)[0].1, 0, "CATCH set");
+    run_program(&mut r, "try:\n    {}['x']\nexcept KeyError:\n    print('handled')\n");
+    run_until(&mut r, 200, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
+    assert!(String::from_utf8_lossy(&r.m.sys.scc.b.tx).ends_with("handled\n>>> "));
+    assert_eq!(pauses.lock().unwrap().iter().filter(|p| p.is_some()).count(), 1, "only the program's first pause");
+}
+
 /// Mailbox #17: a session cut short at a (b) pause lets it go and the
 /// host hears it close (the card's pause is None at >>>): the user's
 /// Ctrl-C while the driver still loads, and while the session runs (an
