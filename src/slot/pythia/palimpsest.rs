@@ -60,6 +60,7 @@ impl Profile for Palimpsest {
         p.push_str(ACTIONS);
         if cfg.revise { p.push_str(REVISE); }
         p.push_str(RULES);
+        p.push_str(super::context::PALIMPSEST);
         if !cfg.notes.trim().is_empty() {
             p.push_str("\n\nNotes for this task:\n");
             p.push_str(cfg.notes.trim());
@@ -357,13 +358,8 @@ next turn; the user's ORIGINAL GOAL stays shown and is what you answer to.\n";
 
 const RULES: &str = "- do \"done\": input says in a sentence what was achieved. It ends the session for good: only \
 when the goal is fully reached.\n\n\
-Threadsnake is Python 3 with these differences that matter: ints are 31 bits (-1073741824 to 1073741823; past \
-that, OverflowError); there are no floats yet (no 1.5, and `/` is a syntax error: use //); strings are bytes \
-(ASCII); no classes, try/except or imports yet (so a generator's close() and throw() wait for exceptions); \
-exec() and eval() inside a function use the session's globals, not the function's locals. The machine's own builtins: peek(address) reads \
-a byte at a 24-bit address, poke(address, byte) writes one (the I/O page $C000-$CFFF is the hardware: careful), \
-run() runs the program buffer. A long-running loop holds the \
-machine until it ends: keep loops bounded.\n\n\
+A long-running loop holds the machine until it ends: keep loops bounded. The REFERENCE at the end says what \
+Threadsnake and Palimpsest are and aren't.\n\n\
 Rules: one action per turn. Prefer exec and eval to typing keys. Check results in STATE and in what came back \
 rather than assuming. When stuck, change approach rather than repeat.";
 
@@ -593,10 +589,14 @@ mod tests {
         assert!(sys.contains("`/` is a syntax error"), "{sys}");
         assert!(sys.contains("exec() and eval() inside a function use the session's globals"), "{sys}");
         assert!(!sys.contains("no yield"), "generators have landed (#81): {sys}");
-        assert!(sys.contains("close() and throw() wait for exceptions"), "{sys}");
+        assert!(sys.contains("close() and throw() aren't there yet"), "{sys}");
         // Mailbox #93: monitor() needs the keyboard, which an agent's
         // exec doesn't have: not offered.
         assert!(!sys.contains("monitor()"), "{sys}");
+        // P7 (2): the reference, and nothing left that contradicts it (U2:
+        // try/except is there).
+        assert!(sys.contains(crate::slot::pythia::context::PALIMPSEST), "{sys}");
+        assert!(!sys.contains("try/except or imports yet"), "{sys}");
     }
 
     #[test]

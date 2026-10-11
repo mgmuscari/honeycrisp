@@ -14,10 +14,10 @@ Not yet: classes, imports and modules, floats (no 1.5; `/` is a syntax error, us
 ([*a, 2]), the @ operator (a decorator only).
 
 Deviations that matter:
-- ints are 31 bits: -1073741824 to 1073741823; past that, OverflowError.
+- ints are 31 bits: -1073741824 to 1073741823; past that, OverflowError. There are no floats.
 - a str holds bytes and the character set is ASCII; chr() takes 0-255.
-- exec() and eval() run in the session's globals, even inside a function (they don't see its locals);
-  giving them a dict is a TypeError.
+- exec() and eval() inside a function use the session's globals, not the function's locals; giving
+  them a dict is a TypeError.
 - an uncaught error prints its last line only, no traceback; e.__traceback__ is None.
 - KeyboardInterrupt, RecursionError, MemoryError and TimeoutError can't be caught yet, and a generator's
   close() and throw() aren't there yet (both stop with a TypeError that says so).
