@@ -316,9 +316,10 @@ goes on. Maddy chose all three triggers and full steering.
     unasked. F6 starts a session whose subject is the pause.
 - **(c) Breakpoints and raise-time pauses.**
   - `breakpoint()` pauses, as CPython's calls pdb.
-  - `pythia.catch(ExcClass, …)`, or the agent's `catch` action, sets a
-    filter. A raise of a matching class pauses at the raise itself, even
-    when a handler would catch it.
+  - The agent's `catch` action sets a filter for its session (#51). A
+    raise of a matching class pauses at the raise itself, even when a
+    handler would catch it. There's no user-side `pythia.catch`; one
+    would need its own lifetime rule (#64).
   - Without Pythia attached, `breakpoint()` does nothing (as with
     `PYTHONBREAKPOINT=0`). That's a pinned deviation, and uncaught errors
     print as always.
@@ -643,6 +644,10 @@ hooks in `unwind.s`, `vm.s`, `repl.s`, `gc.s`; the driver in
 
 **As built: P6b's ROM side** (d5991ba, 6608690, 2318bf6, 5a90396; the
 held batch after it: mailbox #43, #44, #46, #49, #50, #51, #55).
+*Landing commit by commit (#64): at 7e675ec the batch was written but not
+committed. Committed so far: Gate 1 (6939fc3); hidden frames and #51
+(fac22a2). Until a commit names a line below, read that line as
+pending.*
 - **Where a pause may happen:** `px_agent` is the one test, used by
   `breakpoint()` and the CATCH filter. It holds in code an agent's EXEC
   runs, or with no session and the card's DEBUG b0 on, and writes
