@@ -920,8 +920,8 @@ Three things for agent mode, in every profile unless noted:
   added, not substituted.
 - **No VM re-entry:** `exec`, `eval` and the driver loop follow Threadsnake's
   rule. Python never runs inside a native helper.
-- **KILL beats everything:** a running exec, a busy `serve()`, and the error
-  hook all stop on KILL: within a frame for cooperative code (the driver's
+- **KILL beats everything:** a running exec, a busy `serve()`, an open
+  pause and a steer's run all stop on KILL: within a frame for cooperative code (the driver's
   `KILLED` check), within a quarter second for any code (the card's
   reset). The card shows `KILLED`.
 - **ROM:** the driver lives in `$FC` as source, not as code in `$FE`.
@@ -945,8 +945,8 @@ Three things for agent mode, in every profile unless noted:
   - CAPS writes in a closed window (revoke only).
   **Two gates GUARD the rest.** On the guest side, `<py>` refuses every
   call while `py_agent_code` holds, so agent code can't reach the driver
-  by any path. On the card, PROMPT, GENERATE and AGENT are refused with
-  AGENT_BUSY while a session runs, and SOFT_RESET ends the session as
+  by any path. On the card, PROMPT, GENERATE and AGENT are dropped
+  silently while a session runs, audited as BusyRefused (#47), and SOFT_RESET ends the session as
   reset does. So no guest path makes the card send a model request in
   the middle of a session.
 - **P6's steering semantics are a one-way door.** Programs and prompts will
