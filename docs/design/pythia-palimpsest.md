@@ -577,6 +577,10 @@ stack can be 900 deep; `GLOBALS` = `$FFFF`.
   discarded; b0 is also set). They combine: a cancelled steer whose
   code then pauses again is b0|b1 = 3. Value 1 keeps meaning PAUSED, so
   P6a's answers are unchanged.
+  - Outside a session (a (b)/(c) pause from F6), the STEER's RESULT
+    precedes the run (`px_steer_end`: close, RESULT, CANCEL) and carries
+    no outcome bits, whatever the program then does. P6c's return, raise
+    and retry there follow the same rule (#71).
 - Driver refusals (a denied verdict's value): 4 NO_PAUSE, 5
   NO_SUCH_FRAME, 6 NOT_OFFERED, 7 NO_SUCH_CLASS (a CATCH naming
   something that isn't an exception class).
