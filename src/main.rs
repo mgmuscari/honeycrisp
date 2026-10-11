@@ -53,16 +53,26 @@ const USAGE: &str = "usage: honeycrisp [--rom FILE] [--disk FILE] [--disk2 FILE]
                     Palimpsest ROM, by running code (EXEC/EVAL/STATE through
                     Palimpsest's own driver): full control, no per-action
                     policy; KILL (F5) and the audit log stay
+  --agent-debug     Palimpsest with Pythia as its debugger (implies
+                    --agent-palimpsest; --agent is optional): an error a
+                    program at >>> doesn't catch pauses, and F6 brings in
+                    the agent to look at it; Ctrl-C lets it go. No model
+                    call happens until F6
   --agent-notes F   notes for the program being operated (keys, menus,
                     hints), added to the agent's system prompt; see notes/
   --agent-dma       throw the card's DMA switch and grant DMA: the agent
                     gets peek/poke (memory only; never $C000-$CFFF)
+  --agent-user NAME what the agent's history calls you when you type into a
+                    session or take over (default User)
   --agent-revise    let the agent revise its own goal (sharpen it, or aim at
                     a nearer target); the original stays in every prompt
 
 Keys: F12 = Reset, Cmd = Open-Apple, Option = Option.
 F5 = KILL the agent: it stops at once and the keyboard and mouse are yours (the card stays dead until F12).
-F6 = message the agent once it has finished, F7 = ROM self-test, F8 = full screen, F9 = tube condition, F10 = monitor look.
+F4 = take over from the agent after what it's doing (the keyboard and mouse are yours); F4 again resumes it, and it looks again.
+F6 = with a session running: type into it (the agent reads it at its next look). With none: bring Pythia to an
+     open pause, or send the agent a follow-up.
+F7 = ROM self-test, F8 = full screen, F9 = tube condition, F10 = monitor look.
 F11 = joystick mode: arrows move the stick, Open-Apple/Option are buttons 0/1.
 Control+Command = capture/release the mouse (raw relative movement).";
 
@@ -86,8 +96,13 @@ struct Args {
     agent_keyboard: bool,
     /// The agent drives Threadsnake on Palimpsest (full control).
     agent_palimpsest: bool,
+    /// Pythia is Palimpsest's debugger: an uncaught error pauses, F6
+    /// brings in the agent (design P6 (b)).
+    agent_debug: bool,
     /// Per-program notes for the agent's system prompt.
     agent_notes: Option<String>,
+    /// What the agent's history calls the user (mailbox #22).
+    agent_user: Option<String>,
     crt: honeycrisp::crt::Monitor,
     crt_age: honeycrisp::crt::Age,
     crt_faults: Vec<(honeycrisp::crt::Fault, f32)>,
@@ -99,7 +114,7 @@ struct Args {
 }
 
 fn parse_args() -> Result<Args, String> {
-    let mut a = Args { rom: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None, writeback: false, joystick: false, pythia: false, agent: None, agent_steps: 40, agent_dma: false, agent_revise: false, agent_keyboard: false, agent_palimpsest: false, agent_notes: None, crt: Default::default(), crt_age: Default::default(), crt_faults: Vec::new(), audio_faults: Vec::new(), board: None, fullscreen: false, self_test: false, adb_rom: None };
+    let mut a = Args { rom: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None, writeback: false, joystick: false, pythia: false, agent: None, agent_steps: 40, agent_dma: false, agent_revise: false, agent_keyboard: false, agent_palimpsest: false, agent_debug: false, agent_notes: None, agent_user: None, crt: Default::default(), crt_age: Default::default(), crt_faults: Vec::new(), audio_faults: Vec::new(), board: None, fullscreen: false, self_test: false, adb_rom: None };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         let mut val = || it.next().ok_or(format!("{arg} needs a value"));
@@ -120,7 +135,9 @@ fn parse_args() -> Result<Args, String> {
             "--agent-revise" => a.agent_revise = true,
             "--agent-keyboard" => a.agent_keyboard = true,
             "--agent-palimpsest" => a.agent_palimpsest = true,
+            "--agent-debug" => { a.agent_debug = true; a.agent_palimpsest = true; a.pythia = true; }
             "--agent-notes" => a.agent_notes = Some(val()?),
+            "--agent-user" => a.agent_user = Some(val()?),
             "--fullscreen" => a.fullscreen = true,
             "--self-test" => a.self_test = true,
             "--adb-rom" => a.adb_rom = Some(val()?),
@@ -194,7 +211,7 @@ fn build_machine(args: &Args) -> Result<Machine, String> {
         }
         m.sys.set_board(p);
     }
-    if args.pythia && args.agent.is_none() {
+    if args.pythia && args.agent.is_none() && !args.agent_debug {
         m.sys.insert_card(4, Box::new(honeycrisp::slot::pythia::Pythia::new(4)));
     }
     for (i, d) in args.disks.iter().enumerate() {
@@ -372,6 +389,12 @@ fn write_wav(path: &str, samples: &[f32]) -> Result<(), String> {
     Ok(())
 }
 
+/// What the guest wrote to the serial ports, for stderr: its lines kept,
+/// every other control byte escaped, so it can't drive the terminal.
+fn serial_line(bytes: &[u8]) -> String {
+    format!("serial out: {}", honeycrisp::slot::pythia::guest_lines(bytes))
+}
+
 fn run_headless(m: &mut Machine, args: &Args, frames: u64) -> Result<(), String> {
     let mut typist = Typist { queue: args.typed.bytes().collect(), wait: args.type_delay };
     let mut self_test = SelfTest::new(args.self_test);
@@ -393,7 +416,7 @@ fn run_headless(m: &mut Machine, args: &Args, frames: u64) -> Result<(), String>
     );
     let serial: Vec<u8> = m.sys.scc.a.tx.iter().chain(&m.sys.scc.b.tx).copied().collect();
     if !serial.is_empty() {
-        eprintln!("serial out: {}", String::from_utf8_lossy(&serial));
+        eprintln!("{}", serial_line(&serial));
     }
     if let Some(p) = &args.screenshot {
         write_png(p, &m.sys.fb)?;
@@ -402,9 +425,29 @@ fn run_headless(m: &mut Machine, args: &Args, frames: u64) -> Result<(), String>
     Ok(())
 }
 
+/// F4 or the panel's button: take over from the agent (it stops after
+/// what it's doing; the input becomes the user's once it holds), or resume
+/// it (the input goes back first, and the agent looks again).
+fn toggle_take_over(m: &mut Machine, switch: &honeycrisp::slot::pythia::http::TakeOver, held: &mut bool,
+    target: honeycrisp::pythia_host::Target, panel: &mut honeycrisp::agent_panel::Panel, win_h: usize) {
+    use honeycrisp::agent_panel::Kind;
+    if !switch.wanted() {
+        switch.set(true);
+        eprintln!("[pythia] taken over by the user");
+        panel.push(Kind::Info, "taking over: the agent stops after what it's doing", win_h);
+    } else {
+        if std::mem::take(held) { honeycrisp::pythia_host::hand_back(m, target); }
+        switch.set(false);
+        eprintln!("[pythia] resumed");
+        panel.push(Kind::Info, "resumed: the agent looks again", win_h);
+    }
+}
+
 fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
     // Agent mode: the agent's log in a panel to the right of the screen.
-    let panel_w = if args.agent.is_some() { 460 } else { 0 };
+    // The debugger has one too, with no session until F6.
+    let agent_ui = args.agent.is_some() || args.agent_debug;
+    let panel_w = if agent_ui { 460 } else { 0 };
     let win_w = FB_W + panel_w;
     let win_h = FB_H * 2;
     let mut window = Window::new(
@@ -427,6 +470,15 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
     let font = honeycrisp::video::Font::load();
     let mut panel = honeycrisp::agent_panel::Panel::new(panel_w.max(100));
     let mut agent_log: Option<honeycrisp::agent_panel::AgentLog> = None;
+    // Where the user's words to a running session go (P7): host-only.
+    let mut agent_said: Option<honeycrisp::slot::pythia::http::Interjections> = None;
+    // The user's take-over (P7): asked for with F4 or the button; the input
+    // is theirs once the machine holds (agent_held), and goes back on resume.
+    let mut agent_take: Option<honeycrisp::slot::pythia::http::TakeOver> = None;
+    let mut agent_held = false;
+    let agent_target = if args.agent_palimpsest { honeycrisp::pythia_host::Target::Palimpsest }
+        else if args.agent_keyboard { honeycrisp::pythia_host::Target::Keyboard }
+        else { honeycrisp::pythia_host::Target::Applesoft };
     let mut joystick = args.joystick;
     let mut crt = honeycrisp::crt::Crt::new(args.crt).with_age(args.crt_age).with_faults(&args.crt_faults);
     // Full screen is asked for once the window is on screen.
@@ -445,7 +497,11 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
     // watched, and the session's end comes from the backend.
     let mut palimpsest_watch: Option<honeycrisp::pythia_host::AttachWatch> = None;
     let mut session_end = None;
-    if let Some(goal) = &args.agent {
+    // The guest's pause (P6), for the panel and F6, and whether F6 has
+    // explained it yet (after that, F6 takes the user's message: mailbox #16).
+    let mut pause_watch = honeycrisp::pythia_host::PauseWatch::default();
+    let mut pause_explained = false;
+    if agent_ui {
         use honeycrisp::pythia_host as host;
         if args.agent_palimpsest && args.rom.is_some() {
             return Err("--agent-palimpsest runs on the built-in Palimpsest ROM: leave out --rom".into());
@@ -465,43 +521,54 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
         if let Ok(effort) = std::env::var("PYTHIA_REASONING") { backend = backend.with_reasoning(effort); }
         if args.agent_dma { backend = backend.with_dma(); }
         if args.agent_revise { backend = backend.with_goal_revision(); }
+        if let Some(name) = &args.agent_user { backend = backend.with_user_name(name.clone()); }
         if let Some(path) = &args.agent_notes {
             let notes = std::fs::read_to_string(path).map_err(|e| format!("--agent-notes {path}: {e}"))?;
             backend = backend.with_notes(notes);
         }
         agent_log = Some(backend.log());
+        agent_said = Some(backend.interjections());
+        agent_take = Some(backend.take_over());
         session_end = Some(backend.session_end());
-        panel.push(honeycrisp::agent_panel::Kind::Info, &format!("goal: {goal}"), win_h);
-        m.sys.insert_card(4, Box::new(honeycrisp::slot::pythia::Pythia::with_backend(4, Box::new(backend))));
-        if args.agent_palimpsest {
-            // Full control needs no grant; nothing is typed (mailbox #54).
-            eprintln!("[pythia] full control: the agent runs code on Palimpsest; model {model} at {url}");
-            panel.push(honeycrisp::agent_panel::Kind::Info, "full control: the agent runs code on this machine", win_h);
-            palimpsest_watch = Some(host::start_palimpsest(m, 4, goal));
-        } else {
-            eprintln!("[pythia] CAP_INPUT granted (code-equivalent: the agent can type anything); model {model} at {url}");
-            if args.agent_dma {
-                // The physical arm edge and the grant, both inside the trust window.
-                host::arm_dma(m, 4);
-                let caps = host::grant(m, 4, honeycrisp::slot::pythia::CAP_INPUT | honeycrisp::slot::pythia::CAP_DMA)
-                    .unwrap_or_else(|e| { eprintln!("[pythia] grant refused: {e}"); 0 });
-                eprintln!("[pythia] DMA switch on, CAP_DMA granted (caps {caps:02X}): the agent may poke any bank-0 memory outside $C000-$CFFF");
-                panel.push(honeycrisp::agent_panel::Kind::Info, "DMA on: the agent can peek and poke memory", win_h);
-            } else {
-                if let Err(e) = host::grant_input(m, 4) { eprintln!("[pythia] grant refused: {e}"); }
-            }
-            if args.agent_keyboard {
-                host::use_hardware_keyboard(m);
-                eprintln!("[pythia] agent keys go to the ADB keyboard: it can answer any prompt");
-            } else {
-                host::declare_driver_memory(m, 4);
-            }
-            host::request(m, 4, honeycrisp::slot::pythia::op::PROMPT, goal.as_bytes());
-            host::request(m, 4, honeycrisp::slot::pythia::op::AGENT, b"");
-            panel.push(honeycrisp::agent_panel::Kind::Info, "the agent has the mouse; KILL or end the session to take it back", win_h);
+        let card = honeycrisp::slot::pythia::Pythia::with_backend(4, Box::new(backend)).with_debugger(args.agent_debug);
+        m.sys.insert_card(4, Box::new(card));
+        if args.agent_debug {
+            eprintln!("[pythia] debugger on: an uncaught error at >>> pauses; F6 brings in the agent (model {model} at {url})");
+            panel.push(honeycrisp::agent_panel::Kind::Info, "debugger on: an error a program doesn't catch pauses; F6 then brings in Pythia", win_h);
         }
-        agent_slot = Some(4u8);
-        panel.push(honeycrisp::agent_panel::Kind::Info, "F5 = KILL: stops the agent at once", win_h);
+        // The debugger alone: no session, and no model call, until F6.
+        if let Some(goal) = &args.agent {
+            panel.push(honeycrisp::agent_panel::Kind::Info, &format!("goal: {goal}"), win_h);
+            if args.agent_palimpsest {
+                // Full control needs no grant; nothing is typed (mailbox #54).
+                eprintln!("[pythia] full control: the agent runs code on Palimpsest; model {model} at {url}");
+                panel.push(honeycrisp::agent_panel::Kind::Info, "full control: the agent runs code on this machine", win_h);
+                palimpsest_watch = Some(host::start_palimpsest(m, 4, goal));
+            } else {
+                eprintln!("[pythia] CAP_INPUT granted (code-equivalent: the agent can type anything); model {model} at {url}");
+                if args.agent_dma {
+                    // The physical arm edge and the grant, both inside the trust window.
+                    host::arm_dma(m, 4);
+                    let caps = host::grant(m, 4, honeycrisp::slot::pythia::CAP_INPUT | honeycrisp::slot::pythia::CAP_DMA)
+                        .unwrap_or_else(|e| { eprintln!("[pythia] grant refused: {e}"); 0 });
+                    eprintln!("[pythia] DMA switch on, CAP_DMA granted (caps {caps:02X}): the agent may poke any bank-0 memory outside $C000-$CFFF");
+                    panel.push(honeycrisp::agent_panel::Kind::Info, "DMA on: the agent can peek and poke memory", win_h);
+                } else {
+                    if let Err(e) = host::grant_input(m, 4) { eprintln!("[pythia] grant refused: {e}"); }
+                }
+                if args.agent_keyboard {
+                    host::use_hardware_keyboard(m);
+                    eprintln!("[pythia] agent keys go to the ADB keyboard: it can answer any prompt");
+                } else {
+                    host::declare_driver_memory(m, 4);
+                }
+                host::request(m, 4, honeycrisp::slot::pythia::op::PROMPT, goal.as_bytes());
+                host::request(m, 4, honeycrisp::slot::pythia::op::AGENT, b"");
+                panel.push(honeycrisp::agent_panel::Kind::Info, "the agent has the mouse; KILL or end the session to take it back", win_h);
+            }
+            agent_slot = Some(4u8);
+            panel.push(honeycrisp::agent_panel::Kind::Info, "F5 = KILL: stops the agent at once", win_h);
+        }
     }
     // What the agent is doing, for the window title: keys typed so far, the
     // last one, and how long since the model last acted (it thinks between).
@@ -536,8 +603,10 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
         // key-up would otherwise repeat them forever.
         for k in window.get_keys_pressed(KeyRepeat::No) {
             match k {
-                // KILL: the pump reports the end on its next look.
+                // KILL: the pump reports the end on its next look. It beats
+                // a pause too, session or not (the card resets the machine).
                 Key::F5 if agent_slot.is_some() => honeycrisp::pythia_host::kill(m, agent_slot.unwrap()),
+                Key::F5 if pause_watch.open().is_some() => honeycrisp::pythia_host::kill(m, 4),
                 // A reset never leaves a live worker: kill first.
                 Key::F12 if agent_slot.is_some() => {
                     honeycrisp::pythia_host::reset(m, agent_slot.take());
@@ -547,8 +616,33 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
                 }
                 Key::F12 => m.reset(),
                 Key::F7 => self_test.trigger(),
-                // A KILLED card refuses work until /RST.
-                Key::F6 if args.agent.is_some() && agent_slot.is_none() && !honeycrisp::pythia_host::killed(m, 4) => panel.start_input(),
+                // A KILLED card refuses work until /RST. At a pause, F6
+                // first brings in the agent to explain it (P6 (b)); after
+                // that, and otherwise, it writes the agent a message.
+                // Take over from the agent and resume it (P7); KILL still works meanwhile.
+                Key::F4 if agent_slot.is_some() && agent_take.is_some() => {
+                    toggle_take_over(m, agent_take.as_ref().unwrap(), &mut agent_held, agent_target, &mut panel, win_h);
+                }
+                // During a session F6 writes into it; nothing is cancelled (P7).
+                Key::F6 if agent_slot.is_some() && agent_said.is_some() => panel.start_input(),
+                Key::F6 if agent_ui && agent_slot.is_none() && !honeycrisp::pythia_host::killed(m, 4) => {
+                    if let Some(p) = pause_watch.open().cloned().filter(|_| !pause_explained) {
+                        use honeycrisp::pythia_host as host;
+                        eprintln!("[pythia] F6 at the pause: {}", p.summary());
+                        panel.push(honeycrisp::agent_panel::Kind::Info, &format!("you: F6 at the pause ({})", p.at()), win_h);
+                        if let Some(n) = host::carried_notice(m, 4) {
+                            panel.push(honeycrisp::agent_panel::Kind::Problem, n, win_h);
+                        }
+                        palimpsest_watch = Some(host::start_pause_session(m, 4, &p, None));
+                        last_goal = host::pause_goal(&p, None);
+                        pause_explained = true;
+                        agent_slot = Some(4u8);
+                        agent_end = None;
+                        agent_since = Instant::now();
+                    } else if args.agent.is_some() || pause_watch.open().is_some() {
+                        panel.start_input();
+                    }
+                }
                 Key::F11 => joystick = !joystick,
                 Key::F10 => {
                     let all = honeycrisp::crt::Monitor::ALL;
@@ -571,7 +665,7 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
             fullscreen::toggle(&window);
         }
         for k in window.get_keys_pressed(KeyRepeat::Yes) {
-            if matches!(k, Key::F5 | Key::F6 | Key::F7 | Key::F8 | Key::F9 | Key::F10 | Key::F11 | Key::F12) {
+            if matches!(k, Key::F4 | Key::F5 | Key::F6 | Key::F7 | Key::F8 | Key::F9 | Key::F10 | Key::F11 | Key::F12) {
                 continue;
             }
             // Typing a message to the agent: the keys are the panel's.
@@ -580,6 +674,25 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
                     Key::Enter | Key::NumPadEnter => {
                         if let Some(msg) = panel.take_input() {
                             use honeycrisp::pythia_host as host;
+                            if let (Some(_), Some(said)) = (agent_slot, &agent_said) {
+                                // Queued for the agent's next look (P7).
+                                said.push(msg.clone());
+                                panel.push(honeycrisp::agent_panel::Kind::Info, &format!("you: {msg} (read at the agent's next look)"), win_h);
+                                eprintln!("[pythia] interjection: {msg}");
+                                continue;
+                            }
+                            if let Some(p) = pause_watch.open().cloned() {
+                                // The user's words about the pause: the only way a
+                                // steer is asked for (mailbox #16).
+                                palimpsest_watch = Some(host::start_pause_session(m, 4, &p, Some(&msg)));
+                                panel.push(honeycrisp::agent_panel::Kind::Info, &format!("you: {msg}"), win_h);
+                                eprintln!("[pythia] at the pause: {msg}");
+                                last_goal = host::pause_goal(&p, Some(&msg));
+                                agent_slot = Some(4u8);
+                                agent_end = None;
+                                agent_since = Instant::now();
+                                continue;
+                            }
                             use honeycrisp::slot::pythia::{CAP_DMA, CAP_INPUT};
                             let outcome = agent_end.clone().unwrap_or_default();
                             let prompt = host::follow_up_prompt(&msg, &last_goal, &outcome);
@@ -640,7 +753,7 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
             m.sys.paddles[0] = 128;
             m.sys.paddles[1] = 128;
         }
-        let agent = if args.agent.is_none() {
+        let agent = if !agent_ui {
             String::new()
         } else if let Some(end) = &agent_end {
             let end: String = end.chars().take(80).collect();
@@ -679,19 +792,29 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
                 if let Some((_, dy)) = window.get_scroll_wheel() {
                     panel.scroll(-(dy / 6.0).round() as isize, win_h);
                 }
-                if button && !panel_click_was && panel.on_kill(bx - FB_W, by) {
+                if button && !panel_click_was && panel.on_take_over(bx - FB_W, by) {
+                    if let Some(switch) = &agent_take {
+                        toggle_take_over(m, switch, &mut agent_held, agent_target, &mut panel, win_h);
+                    }
+                } else if button && !panel_click_was && panel.on_kill(bx - FB_W, by) {
                     // The panel's KILL button (F5 needs fn on a Mac laptop);
                     // the pump reports the end on its next look.
                     if let Some(slot) = agent_slot { honeycrisp::pythia_host::kill(m, slot); }
                 } else if button && panel.on_bar(bx - FB_W, panel_w) {
                     panel.drag_to(by.min(win_h - 1), win_h);
-                } else if button && !panel_click_was && args.agent.is_some() && agent_slot.is_none() && !honeycrisp::pythia_host::killed(m, 4) {
-                    // A click in the log after the agent has ended: write to it.
+                } else if button && !panel_click_was && agent_slot.is_some() && agent_said.is_some() {
+                    // A click in the log during a session: write into it (P7).
+                    panel.start_input();
+                } else if button && !panel_click_was && (args.agent.is_some() || pause_watch.open().is_some())
+                    && agent_slot.is_none() && !honeycrisp::pythia_host::killed(m, 4) {
+                    // A click in the log after the agent has ended, or at a
+                    // pause: write to it.
                     panel.start_input();
                 }
-            } else if agent_slot.is_none() {
+            } else if agent_slot.is_none() || agent_held {
                 // While the agent runs, the pointer is its: a resting host
-                // pointer would pull the guest's back every frame.
+                // pointer would pull the guest's back every frame. Taken
+                // over, it's the user's.
                 m.mouse_to(bx as i32, (by / 2) as i32, button);
             }
             panel_click_was = button;
@@ -699,7 +822,21 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
             window.set_cursor_visibility(!(inside && m.guest_pointer().is_some()));
         }
         typist.tick(m);
-        if let Some(slot) = agent_slot {
+        if let (Some(_), Some(switch)) = (agent_slot, &agent_take) {
+            // Taken over: once the machine holds, nothing is in flight and
+            // the keyboard and mouse are the user's.
+            if switch.wanted() && switch.held() && !agent_held {
+                honeycrisp::pythia_host::take_over(m);
+                agent_held = true;
+                panel.push(honeycrisp::agent_panel::Kind::Info, "You have the keyboard and mouse. [ RESUME AGENT ] (F4) or [ KILL ].", win_h);
+            }
+        }
+        if agent_slot.is_none() && (agent_held || agent_take.as_ref().is_some_and(|s| s.wanted())) {
+            // The session ended: a take-over ends with it.
+            if let Some(s) = &agent_take { s.set(false); }
+            agent_held = false;
+        }
+        if let (Some(slot), false) = (agent_slot, agent_held) {
             honeycrisp::pythia_host::feed_keyboard(m, slot);
             honeycrisp::pythia_host::feed_mouse(m, slot);
         }
@@ -715,6 +852,30 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
         // The agent's vision tap has already read `fb` inside run_frame;
         // the monitor look is for the window only.
         crt.render(&m.sys.fb, FB_W, FB_H, &mut screen, win_w);
+        if args.agent_debug || args.agent_palimpsest {
+            // The guest's pause (P6): offered with no session running, only
+            // noted during one (the agent sees it itself). No model call.
+            use honeycrisp::agent_panel::Kind;
+            use honeycrisp::pythia_host::{killed, paused_offer, PauseChange, KILLED_AT_PAUSE};
+            match pause_watch.tick(m, 4) {
+                Some(PauseChange::Opened(p)) => {
+                    pause_explained = false;
+                    eprintln!("[pythia] paused: {}", p.summary());
+                    if agent_slot.is_none() {
+                        panel.push(Kind::Problem, &paused_offer(&p), win_h);
+                    } else {
+                        panel.push(Kind::Info, &format!("paused: {}", p.summary()), win_h);
+                    }
+                }
+                // A KILL at a pause resets the machine; a running session
+                // reports its own KILL.
+                Some(PauseChange::Closed) if killed(m, 4) => {
+                    if agent_slot.is_none() { panel.push(Kind::End, KILLED_AT_PAUSE, win_h); }
+                }
+                Some(PauseChange::Closed) => panel.push(Kind::Info, "the pause closed", win_h),
+                None => {}
+            }
+        }
         if let (Some(slot), true) = (agent_slot, args.agent_palimpsest) {
             // The guest's driver owns the mailbox (#61 P4-b): a KILL from
             // the card, the end from the backend, and the attach watched.
@@ -736,7 +897,16 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
             if let Some((kind, line, end)) = ended {
                 eprintln!("[pythia] {line}");
                 panel.push(kind, &line, win_h);
-                panel.push(Kind::Info, "F6 or click here to send the agent a message", win_h);
+                // Offer only what works (mailbox #16): a pause still open
+                // takes the user's message; with no --agent there is nothing else.
+                match pause_watch.open().filter(|_| !host::killed(m, slot)) {
+                    Some(p) => {
+                        panel.push(Kind::Problem, &host::paused_offer(p), win_h);
+                        panel.push(Kind::Info, host::PAUSE_MESSAGE_HINT, win_h);
+                    }
+                    None if args.agent.is_some() => panel.push(Kind::Info, "F6 or click here to send the agent a message", win_h),
+                    None => {}
+                }
                 agent_slot = None;
                 agent_end = Some(end);
                 palimpsest_watch = None;
@@ -789,6 +959,7 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
                 for (kind, text) in log.lock().unwrap().drain(..) { panel.push(kind, &text, win_h); }
             }
             panel.set_killable(agent_slot.is_some());
+            panel.set_take_over(agent_take.as_ref().filter(|_| agent_slot.is_some()).map(|s| s.wanted()));
             panel.draw(&mut screen, win_w, FB_W, panel_w, win_h, &font);
         }
         window.update_with_buffer(&screen, win_w, win_h).map_err(|e| e.to_string())?;
@@ -844,6 +1015,14 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn serial_output_reaches_the_terminal_with_no_raw_control_bytes() {
+        // A guest writing ESC to the serial port can't drive the terminal.
+        let l = serial_line(b"hi\x1b[2J\r\nok\n");
+        assert!(!l.contains('\x1b') && !l.contains('\r'), "{l:?}");
+        assert_eq!(l, "serial out: hi\\x1B[2J\\x0D\nok\n");
+    }
 
     #[test]
     fn the_numeric_keypad_types_its_characters() {

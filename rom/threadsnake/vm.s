@@ -217,15 +217,24 @@ vm_poll:
         M8
         sta f:kqhead
         M16
-@break: lda #$0000              ; (never a Pythia EXEC's error: no result (T3-HOOK)
-        sta f:py_inexec         ; for it, mailbox #52)
-        ldx #e_interrupt & $FFFF
+@break: lda f:py_inexec         ; the user's Ctrl-C in an agent's code is a
+        beq @drv                ; hard stop (EXF_HARD, U3), and again at
+        lda #1                  ; every poll from a quarter second on,
+        sta f:py_stop           ; until >>> (#37); never that EXEC's
+        lda #$0000              ; error: no result for it (mailbox #52)
+        sta f:py_inexec
+        bra @hard
+@drv:   lda f:py_live           ; in a session, anywhere else (the driver
+        beq @int                ; serving an EXEC, before its code or after
+@hard:  lda #EXF_HARD+EXF_NOPAUSE ; it: #65) hard too, so serve()'s except
+        sta f:ex_mkf            ; never takes it for the EXEC's error
+@int:   ldx #e_interrupt & $FFFF
         jmp ts_raise
 ; Nothing typed after a KILL has any effect beyond stopping the
 ; program. vm_poll only ever takes a Ctrl-C; if it ever takes another
 ; key, it must take it, then check KILLED, as KEYIN does (#77).
 @x:     lda f:py_live           ; a Pythia session (pythia.s): the card's
-        beq @rx                 ; KILL stops the program as Ctrl-C does,
+        beq @nol                ; KILL stops the program as Ctrl-C does,
         M8                      ; even one that masks the keyboard, and
         lda f:PY_STATUS         ; the agent's queued keys go (#72; the
         lsr a                   ; only one taken here is a Ctrl-C, which
@@ -233,27 +242,60 @@ vm_poll:
         lda f:kqtail
         sta f:kqhead
         M16
-        bra @break
+        lda #$0000              ; (a hard stop at every frame until the
+        sta f:py_inexec         ; reset)
+        bra @hard
 @live:  M16
+        lda f:py_stop           ; the user's Ctrl-C stopped its code: its
+        bne @stop               ; finallys have a quarter second
         lda f:py_inexec         ; an EXEC's or EVAL's code: 30 s at most
         beq @rx                 ; (PY_LIMIT frames, counted as VBL starts,
-        M8                      ; mailbox #61). Its gate moves with T3's
-        lda f:$00C019           ; hook.
-        M16
-        and #$0080
-        cmp f:py_vbl
-        beq @rx
-        sta f:py_vbl
-        tax
-        beq @rx
+        jsr vm_vbl              ; mailbox #61). Its gate moves with T3's
+        bcc @rx                 ; hook.
         lda f:py_ticks
         inc a
         sta f:py_ticks
-        cmp #PY_LIMIT
-        bcs @late
+        cmp #PY_LIMIT           ; 30 s: a TimeoutError, which its code may
+        beq @late               ; catch; a second later, a hard stop at
+        bcc @rx                 ; every frame (EXF_HARD)
+        cmp #PY_LIMIT+PY_GRACE
+        bcc @rx
+        dec a                   ; (py_ticks stays there)
+        sta f:py_ticks
+        lda #EXF_HARD+EXF_NOPAUSE
+        sta f:ex_mkf
+        bra @late
 @rx:    rts
+@nol:   lda f:py_stop           ; no session: an agent's code a pause let
+        bne @stop               ; go (pause.s px_letgo, #43) stops the same
+        rts
 @late:  ldx #e_timeout & $FFFF  ; (its result: ts_err_end's hook)
         jmp ts_raise
+@stop:  cmp #PY_STOPG
+        bcs @hard
+        jsr vm_vbl
+        bcc @rx
+        lda f:py_stop
+        inc a
+        sta f:py_stop
+        rts
+
+; Carry set when a frame (a VBL) has started since the last call.
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+vm_vbl:
+        M8
+        lda f:$00C019
+        M16
+        and #$0080
+        cmp f:py_vbl
+        beq @no
+        sta f:py_vbl
+        tax
+        beq @no
+        sec
+        rts
+@no:    clc
+        rts
 
 ; vm_k and vm_bc for the code object vm_co.
 ; Entry A16 I16; exit A16 I16. A, Y clobbered.
@@ -310,6 +352,11 @@ vm_ops: .word op_load_const & $FFFF, op_load_global & $FFFF
         .word op_delete_deref & $FFFF, op_make_cells & $FFFF
         .word op_pydone & $FFFF, op_yield_value & $FFFF
         .word op_genret & $FFFF, op_send & $FFFF
+        .word op_raise & $FFFF, op_reraise & $FFFF      ; (unwind.s)
+        .word op_push_exc & $FFFF, op_pop_except & $FFFF
+        .word op_exc_match & $FFFF, op_finally & $FFFF
+        .word op_end_finally & $FFFF, op_pop_finally & $FFFF
+        .word op_frame_in & $FFFF, op_frame_out & $FFFF
         .assert * - vm_ops = OP_COUNT * 2, "an opcode without a handler"
 
 ; Advance vm_ip by 1, 2 or 3 and dispatch.
@@ -789,7 +836,11 @@ vm_call_obj:                    ; (gens.s: a redirected call's function)
 ; Calling another type (C_TYPEX): NoneType() is None; the rest are
 ; "cannot create 'list_iterator' instances".
 tx_call:
-        cmp #C_TYPEX+4*TX_NONE
+        cmp #C_EXC              ; an exception class: an exception (exc.s)
+        bcc @nexc
+        jsl bi_excall_l
+        jmp vm_done
+@nexc:  cmp #C_TYPEX+4*TX_NONE
         bne @no
         lda #C_NONE
         sta r0
@@ -834,14 +885,14 @@ vm_done:
         jsr vm_push_r0
         jmp vm_next
 
-; The program's frames are being discarded (an error message, the
-; prompt, run()): whatever native state lives on beyond them is put
-; right. The one place for it, so no path can forget (mailbox #42):
-; today, the sorts in progress put their lists back.
+; The program's frames are being discarded (the prompt, an uncaught
+; error, a pause's end): whatever native state lives on beyond them is
+; put right. The one place for it, so no path can forget (mailbox #42):
+; today, the running generators are finished. (A sort's list goes back
+; in <sort>'s finally: every exit unwinds, U3.)
 ; Entry A16 I16; exit A16 I16. A, X, Y, t0, t1, p2 clobbered.
 vm_discard:
-        jsr gen_discard         ; (gens.s: they are all finished)
-        jmp ds_restore
+        jmp gen_discard         ; (gens.s: they are all finished)
 
 ; A builtin's tail call (mailbox #23): the function tc_fn, called with the
 ; one argument r0, in the builtin's place (or a code object, called with
@@ -1162,9 +1213,9 @@ op_delete_subscr:
         sta vm_sp
         jmp vm_next1
 
-; del NAME, a global: NameError unless bound. A builtin's name the
-; program bound again goes back to the builtin; the builtin itself can't
-; be deleted (it is not a global), as CPython's.
+; del NAME, a global: NameError unless bound. A builtin's name (or an
+; exception class's) the program bound again goes back to the builtin;
+; the builtin itself can't be deleted (it is not a global), as CPython's.
 op_delete_global:
         ldy #1
         lda [vm_ip],y
@@ -1179,11 +1230,20 @@ op_delete_global:
         sec
         sbc #KW_N
         cmp #BI_N
-        bcs @clear
+        bcs @nbi
         asl a                   ; its cell: C_BUILTIN + 4k
         asl a
         adc #C_BUILTIN
-        sta t3
+        bra @bi
+@nbi:   lda err_name            ; an exception class's? (C_EXC + 4k)
+        sec
+        sbc f:ex_first
+        cmp #EX_N
+        bcs @clear
+        asl a
+        asl a
+        adc #C_EXC
+@bi:    sta t3
         cmp f:nm_globals,x
         bne @back
         lda f:nm_globals+2,x
@@ -1367,11 +1427,20 @@ s_and:  .byte "and ",0
 ; The code a Pythia EXEC or EVAL ran is done (pythia.s): no more capture,
 ; and its errors are no longer its result.
 op_pydone:
-        lda ts_flags
+        lda f:pz_mode           ; a steer's run: the paused EXEC's code is
+        beq @n                  ; done (pause.s)
+        lda vm_fp
+        cmp f:pz_bnd
+        bne @n
+        lda vm_fp+2
+        cmp f:pz_bnd+2
+        bne @n
+        jml px_trap_done
+@n:     lda ts_flags
         and #$FFFF-TSF_PYCAP
         sta ts_flags
         lda #$0000
-        sta f:py_inexec  ; T3-HOOK
+        sta f:py_inexec
         jmp vm_next1
 
 ; ---- comprehensions' appends (compiled by comprehensions.s) -----------------

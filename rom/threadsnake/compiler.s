@@ -36,10 +36,10 @@ BP_POW     = 12             ; ** (right to left; its right side may be unary)
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 cp_compile:
         pha
-        and #CU_PYDONE  ; T3-HOOK
+        and #CU_PYDONE|CU_PYVAL
         sta f:cp_pyflag
         pla
-        and #$FFFF-CU_PYDONE
+        and #$FFFF-CU_PYDONE-CU_PYVAL
         sta cu_kind
         lda ts_flags            ; the capture is in bank 4 too (defs.s)
         and #TSF_CAPTURE
@@ -59,6 +59,14 @@ cp_compile:
         jsr lx_init
         stz cu_code0
         stz cu_code
+        lda #CP_CODE_END        ; no line marks (cp_line)
+        sta f:ln_top
+        sta f:ln_base
+        lda #$0000              ; no blocks (trys.s)
+        sta f:fb_top
+        sta f:fb_base
+        lda #$FFFF              ; nothing scanned (trys.s cp_bound_now)
+        sta f:cp_scan
         lda #cp_consts & $FFFF
         sta cu_k0
         stz cu_nk
@@ -84,6 +92,7 @@ cp_compile:
         sta cu_cont
         lda #cp_units & $FFFF
         sta cp_us
+        jsr cp_frame_begin      ; (an EXEC in a pause's frame: trys.s)
         jsr lx_next
         lda cu_kind             ; eval: one expression list, returned
         cmp #CU_EVAL
@@ -93,15 +102,18 @@ cp_compile:
         bne @ev
         jsr lx_next
         bra @nl
-@ev:    lda f:cp_pyflag         ; a Pythia EVAL: repr(<expr>), inside the (T3-HOOK)
-        beq @evx0               ; window (an error in the repr is its
-        lda #C_BUILTIN+4*BI_REPR ; result too: mailbox #52)
+@ev:    jsr cp_line             ; (its line)
+        lda f:cp_pyflag         ; a Pythia EVAL: repr(<expr>), inside the
+        cmp #CU_PYDONE          ; window (an error in the repr is its
+        bne @evx0               ; result too: mailbox #52; a steer's value:
+        lda #C_BUILTIN+4*BI_REPR ; itself, CU_PYVAL)
         sta t0
         stz t0+2
         jsr cp_load_const
 @evx0:  jsr cp_exprlist
         lda f:cp_pyflag
-        beq @nl2
+        cmp #CU_PYDONE
+        bne @nl2
         lda #OP_CALL
         ldx #1
         jsr cp_emit_op8
@@ -127,7 +139,8 @@ cp_compile:
         bra @stmts
 @end:   jsr cp_pydone
         jsr cp_return_none
-@fin:   jsr cp_finish
+@fin:   jsr cp_frame_end
+        jsr cp_finish
         lda ts_flags
         and #$FFFF-TSF_COMPILING
         sta ts_flags
@@ -139,6 +152,7 @@ cp_compile:
 ; Entry A16 I16; exit A16 I16.
 cp_stmt:
         jsr cp_stack_check
+        jsr cp_line
         lda tk
         cmp #T_KW+KW_IF
         bne @k1
@@ -153,8 +167,11 @@ cp_stmt:
         bne @kfor
         jmp cp_decorated
 @kfor:  cmp #T_KW+KW_FOR
-        bne @k3
+        bne @ktry
         jmp cp_for
+@ktry:  cmp #T_KW+KW_TRY
+        bne @k3
+        jmp cp_try              ; (trys.s)
 @k3:     cmp #T_INDENT
         bne @k4
         ldx #e_indent & $FFFF
@@ -185,6 +202,9 @@ CP_SK_ELSE = 4
 CP_SK_WHILE = 6
 CP_SK_DEF  = 8
 CP_SK_FOR  = 10
+CP_SK_TRY  = 12
+CP_SK_EXCEPT = 14
+CP_SK_FINALLY = 16
 
 ; Note the statement (A = CP_SK_*) whose suite comes next, on this line.
 ; Entry A16 I16; exit A16 I16.
@@ -232,6 +252,7 @@ cp_suite:
 cp_sk_names:
         .word s_sk_if & $FFFF, s_sk_elif & $FFFF, s_sk_else & $FFFF
         .word s_sk_while & $FFFF, s_sk_def & $FFFF, s_sk_for & $FFFF
+        .word s_sk_try & $FFFF, s_sk_except & $FFFF, s_sk_finally & $FFFF
 s_block: .byte "IndentationError: expected an indented block after ",0
 s_sk_if: .byte "'if' statement",0
 s_sk_elif: .byte "'elif' statement",0
@@ -239,11 +260,15 @@ s_sk_else: .byte "'else' statement",0
 s_sk_while: .byte "'while' statement",0
 s_sk_def: .byte "function definition",0
 s_sk_for: .byte "'for' statement",0
+s_sk_try: .byte "'try' statement",0
+s_sk_except: .byte "'except' statement",0
+s_sk_finally: .byte "'finally' statement",0
 s_online: .byte " on line ",0
 
 ; One simple statement.
 ; Entry A16 I16; exit A16 I16.
 cp_simple:
+        jsr cp_line
         lda tk
         cmp #T_KW+KW_PASS
         bne @nopass
@@ -254,10 +279,8 @@ cp_simple:
         lda cu_cont
         cmp #$FFFF
         beq @outside
-        lda #OP_JUMP            ; chained onto cu_brk
-        ldx cu_brk
-        jsr cp_emit_op16
-        sta cu_brk
+        lda #EW_BRK             ; (through the blocks it leaves: trys.s)
+        jsr cp_exit
         jmp lx_next
 @outside:
         ldx #e_break & $FFFF
@@ -270,7 +293,8 @@ cp_simple:
         bne @cont
         ldx #e_continue & $FFFF
         jml ts_raise_l
-@cont:  jsr cp_jump_back
+@cont:  lda #EW_CONT
+        jsr cp_exit
         jmp lx_next
 @nocont:
         cmp #T_KW+KW_GLOBAL
@@ -285,6 +309,14 @@ cp_simple:
         bne @nodel
         jmp cp_del
 @nodel:
+        cmp #T_KW+KW_RAISE
+        bne @noraise
+        jmp cp_raise            ; (trys.s)
+@noraise:
+        cmp #T_KW+KW_ASSERT
+        bne @noassert
+        jmp cp_assert
+@noassert:
         cmp #T_KW+KW_RETURN
         beq @return
         jmp cp_exprstmt
@@ -297,10 +329,11 @@ cp_simple:
 @ret:   jsr lx_next
         jsr cp_at_end
         bcc @value
-        jmp cp_return_none
+        jsr cp_none_load
+        bra @exit
 @value: jsr cp_exprlist
-        lda #OP_RETURN
-        jsr cp_emit
+@exit:  lda #EW_RET             ; (through the blocks it leaves: trys.s)
+        jsr cp_exit
         lda #-1
         jmp cp_stack
 
@@ -1025,6 +1058,7 @@ cp_if:
         bne @else
         lda #CP_SK_ELIF
         jsr cp_header
+        jsr cp_line
         bra @cond
 @else:  lda #CP_SK_ELSE
         jsr cp_header
@@ -1055,7 +1089,10 @@ cp_while:
         pha                     ; the exit jump
         lda #-1
         jsr cp_stack
+        lda #FBK_WHILE          ; (a block: trys.s)
+        jsr cp_fb_push
         jsr cp_suite
+        jsr cp_fb_pop
         lda cu_cont
         jsr cp_jump_back
         pla
@@ -1138,7 +1175,10 @@ cp_for:
         plx
         pla
         jsr lx_seek
+        lda #FBK_FOR            ; (a block: trys.s)
+        jsr cp_fb_push
         jsr cp_suite
+        jsr cp_fb_pop
         lda cu_cont
         jsr cp_jump_back
         pla
@@ -3817,8 +3857,14 @@ cp_del_name:
 cp_fixup:
         ldx cu_kind
         cpx #CU_FUNC
-        bne @x
-        ldx cu_fix
+        beq @fn
+        pha                     ; (or in a pause's frame: trys.s)
+        lda f:cp_frame+2
+        tax
+        pla
+        cpx #0
+        beq @x
+@fn:    ldx cu_fix
         cpx #CP_FIXUPS_END
         bcs @full
         sta f:(cp_fixups & $FF0000)+2,x
@@ -3877,8 +3923,11 @@ cp_add_local:
 ; Emit the byte in A.
 ; Entry A16 I16; exit A16 I16. A preserved, X clobbered.
 cp_emit:
-        ldx cu_code
-        cpx #CP_CODE_END
+        ldx cu_code             ; (the line marks are above it: cp_line)
+        pha
+        txa
+        cmp f:ln_top
+        pla
         bcc @fits
         jmp cp_toolong
 @fits:
@@ -3887,6 +3936,47 @@ cp_emit:
         M16
         inc cu_code
         rts
+
+; Mark that the code from here on is line lx_tokl's, for the unit's line
+; table (cp_finish): a stack of marks (code offset, line) down from
+; CP_CODE_END (ln_top; each unit's from ln_base[cp_lvl]). Nothing new
+; when the unit's last mark has that line; a last mark with no code
+; after it takes the new line instead.
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+cp_line:
+        lda f:cp_lvl
+        asl a
+        tax
+        lda f:ln_base,x
+        cmp f:ln_top
+        beq @push               ; none yet in this unit
+        lda f:ln_top
+        tax
+        lda f:cp_code & $FF0000,x
+        cmp #$FFFF
+        beq @push               ; (an exception entry: trys.s cp_ex_add)
+        lda f:(cp_code & $FF0000)+2,x
+        cmp f:lx_tokl
+        beq @x                  ; the same line
+        lda f:cp_code & $FF0000,x
+        cmp cu_code
+        bne @push
+        lda f:lx_tokl           ; no code since: this line instead
+        sta f:(cp_code & $FF0000)+2,x
+@x:     rts
+@push:  lda f:ln_top
+        sec
+        sbc #4
+        cmp cu_code             ; (room above the code?)
+        bcc @full
+        sta f:ln_top
+        tax
+        lda cu_code
+        sta f:cp_code & $FF0000,x
+        lda f:lx_tokl
+        sta f:(cp_code & $FF0000)+2,x
+        rts
+@full:  jmp cp_toolong
 
 ; Emit opcode A with the 16-bit operand X. Returns A = where the operand is.
 ; Entry A16 I16; exit A16 I16. X clobbered.
@@ -4015,12 +4105,19 @@ cp_toolong:
         ldx #e_toolong & $FFFF
         jml ts_raise_l
 
-; Emit PYDONE when the unit is a Pythia EXEC's or EVAL's (CU_PYDONE). (T3-HOOK)
+; Emit PYDONE when the unit is a Pythia EXEC's or EVAL's (CU_PYDONE).
 ; Entry A16 I16; exit A16 I16. A, X clobbered.
 cp_pydone:
         lda f:cp_pyflag
         beq @x
-        lda #OP_PYDONE
+        lda f:cp_frame+2        ; (in a pause's frame: its locals back
+        beq @pd                 ; first, trys.s)
+        lda #OP_FRAME_OUT
+        jsr cp_emit
+        jsr cp_bound_now
+        lda cu_code
+        sta f:cp_fspan+2
+@pd:    lda #OP_PYDONE
         jmp cp_emit
 @x:     rts
 
@@ -4186,7 +4283,40 @@ cp_unit_push:
         bcc @pushok
         ldx #e_nesting & $FFFF  ; (52: the assert below)
         jml ts_raise_l
+@full:  jmp cp_toolong
 @pushok:
+        pha                     ; (cp_us)
+        lda f:ln_top            ; the blocks open here wait on the line
+        sec                     ; marks' stack while it compiles, and it
+        sbc f:fb_top            ; starts with none: the limit is per code
+        bcc @full               ; unit, as CPython's (trys.s, #59)
+        cmp cu_code
+        bcc @full
+        sta f:ln_top
+        sta p2
+        lda #^cp_code
+        sta p2+2
+        lda f:fb_top
+        tay
+@sv:    dey
+        dey
+        bmi @svd
+        tyx
+        lda f:fb_stk,x
+        sta [p2],y
+        bra @sv
+@svd:   lda f:cp_lvl            ; its line marks start below them
+        asl a                   ; (cp_line); fb_base: how many bytes
+        tax                     ; they are
+        lda f:ln_top
+        sta f:ln_base,x
+        lda f:fb_top
+        sta f:fb_base,x
+        lda #$0000
+        sta f:fb_top
+        lda #$FFFF              ; (nothing scanned in it yet)
+        sta f:cp_scan,x
+        pla
         sta p2
         lda #^cp_units
         sta p2+2
@@ -4233,12 +4363,154 @@ cp_unit_push:
         sta cu_cont
         lda #CU_FUNC
         sta cu_kind
+        jmp cp_line             ; (its first line: the def's, a lambda's)
+
+; The unit's line table (CO_LINES, from its marks: cp_line): with A = 0,
+; A = its size in bytes; with A = 1, it is also written at [p2]. An
+; offset step over 255 takes steps of 255 first; a line step past a
+; signed byte takes steps with no offset after.
+; Entry A16 I16; exit A16 I16. A, X, Y, t0-t3, m0, m1 clobbered.
+cp_lines:
+        sta m0                  ; 0: count, 1: write too
+        stz t2                  ; entries so far
+        stz t0                  ; the offset so far
+        lda f:cp_lvl
+        asl a
+        tax
+        lda f:ln_base,x
+        sta t3                  ; the next mark is just below t3
+        cmp f:ln_top
+        bne @first
+        lda f:lx_tokl           ; no marks: one line for all
+        bra @fl
+@first: sec
+        sbc #4
+        tax
+        lda f:(cp_code & $FF0000)+2,x
+@fl:    sta t1                  ; the line so far: the first
+        ldx m0
+        beq @m
+        ldy #2
+        sta [p2],y
+@m:     ldy t2                  ; (Y: where the next entry goes)
+        tya
+        asl a
+        adc #4
+        tay
+        lda t3
+        cmp f:ln_top
+        beq @end
+        tax
+        lda f:(cp_code & $FF0000)-2,x
+        cmp #$FFFF
+        bne @mark
+        txa                     ; an exception entry (trys.s): not a line
+        sec
+        sbc #12
+        sta t3
+        bra @m
+@mark:  txa
+        sec
+        sbc #4
+        sta t3
+        tax
+        lda f:cp_code & $FF0000,x
+        sec
+        sbc cu_code0
+        pha                     ; (its offset)
+        sec
+        sbc t0
+        sta m1                  ; the offset's step
+        pla
+        sta t0
+        lda f:(cp_code & $FF0000)+2,x
+        pha
+        sec
+        sbc t1
+        sta m1+2                ; the line's step (signed)
+        pla
+        sta t1
+@off:   lda m1                  ; steps of 255 first, the line kept
+        cmp #256
+        bcc @ln
+        sbc #255
+        sta m1
+        lda #$00FF
+        jsr @ent
+        bra @off
+@ln:    jsr @clamp              ; the offset's rest, the line's first part
+        xba
+        ora m1
+        jsr @ent
+@more:  lda m1+2                ; the line's rest, at no offset
+        beq @m
+        jsr @clamp
+        xba
+        jsr @ent
+        bra @more
+@end:   ldx m0
+        beq @size
+        lda t2
+        sta [p2]
+@size:  lda t2
+        asl a
+        clc
+        adc #4
+        rts
+; An entry A at Y.
+@ent:   ldx m0
+        beq @cnt
+        sta [p2],y
+@cnt:   iny
+        iny
+        inc t2
+        rts
+; A = the part of the line step m1+2 that fits a signed byte (as a
+; byte), taken from it.
+@clamp: lda m1+2
+        cmp #$8000
+        bcs @cneg
+        cmp #128
+        bcc @cfit
+        lda #127
+        bra @cfit
+@cneg:  cmp #$FF80
+        bcs @cfit
+        lda #$FF80
+@cfit:  pha
+        eor #$FFFF
+        sec
+        adc m1+2
+        sta m1+2
+        pla
+        and #$00FF
         rts
 
 ; Back to the saved unit.
 ; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
 cp_unit_pop:
         jsr cp_kr_clear         ; (the nested unit's code is gone)
+        lda f:cp_lvl            ; (and its line marks; the blocks open
+        asl a                   ; around it come back from their stack,
+        tax                     ; and the line marks above them are the
+        lda f:ln_base,x         ; unit's again)
+        sta p2
+        lda #^cp_code
+        sta p2+2
+        lda f:fb_base,x
+        sta f:fb_top
+        tay
+        clc
+        adc p2
+        sta f:ln_top
+@rs:    dey
+        dey
+        bmi @rsd
+        tyx
+        lda [p2],y
+        sta f:fb_stk,x
+        bra @rs
+@rsd:
         lda f:cp_lvl
         dec a
         sta f:cp_lvl
@@ -4273,7 +4545,8 @@ cp_finish:
         beq @fn
         lda #$0000
         sta f:cp_posonly
-        bra @size
+        lda f:cp_frame+2        ; (in a pause's frame: its locals, too)
+        beq @size
 @fn:
         jsr cp_resolve          ; its names: local, cell, free, global
 @size:  jsr cp_quals             ; bytecode offset = CO_CONSTS + 4k + 2l
@@ -4288,6 +4561,14 @@ cp_finish:
         adc f:cp_nc
         adc #CO_CONSTS
         sta cp_t
+        lda #0                  ; the line and exception tables' size
+        jsr cp_lines
+        sta f:ln_n
+        lda #0
+        jsr cp_extab            ; (trys.s)
+        clc
+        adc f:ln_n
+        sta f:ln_n
         lda cu_code
         sec
         sbc cu_code0
@@ -4295,6 +4576,8 @@ cp_finish:
         clc
         adc cp_t
         bcs @big2
+        adc f:ln_n              ; then the line table, and the exception
+        bcs @big2               ; table
         adc #3
         bcs @big2
         and #$FFFC
@@ -4333,7 +4616,10 @@ cp_finish:
         lsr a
         lsr a
         lsr a
-        sta [p0],y
+        bit ts_flags            ; (TSF_DRIVER: the driver's code)
+        bpl @nd
+        ora #CF_DRIVER
+@nd:    sta [p0],y
         M16
         lda f:cp_nf             ; CO_NFREE << 8 | CO_NCELL
         xba
@@ -4355,6 +4641,7 @@ cp_finish:
         sta [p0],y
         ldy #CO_NAME
         ldx cu_kind
+        lda #$0000              ; (module code: 0, as CO_NAME says)
         cpx #CU_FUNC
         bne @noname
         lda cu_name
@@ -4448,6 +4735,27 @@ cp_finish:
         sta p1+2
         lda cp_n
         jsl ts_copy_l
-        rts
+        lda cp_t                ; the line table, after the bytecode
+        clc
+        adc cp_n
+        ldy #CO_LINES
+        sta [p0],y
+        clc
+        adc p0
+        sta p2
+        lda p0+2
+        sta p2+2
+        lda #1
+        jsr cp_lines
+        clc                     ; the exception table, after it
+        ldy #CO_LINES
+        adc [p0],y
+        ldy #CO_EXTAB
+        sta [p0],y
+        clc
+        adc p0
+        sta p2
+        lda #1
+        jmp cp_extab
 @big:   jmp cp_toolong
 

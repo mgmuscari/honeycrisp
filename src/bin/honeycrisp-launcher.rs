@@ -54,6 +54,18 @@ struct AgentSettings {
     /// The agent may revise its own goal.
     #[serde(default)]
     revise: bool,
+    /// Palimpsest only: Pythia is the debugger (an uncaught error pauses,
+    /// F6 brings the agent in). With no goal, no session starts.
+    #[serde(default)]
+    debug: bool,
+    /// What the agent's history calls you when you type into a session or
+    /// take over ("<name> says: ..."). Never built in (mailbox #22).
+    #[serde(default = "default_user_name")]
+    user_name: String,
+}
+
+fn default_user_name() -> String {
+    "User".into()
 }
 
 impl AgentSettings {
@@ -61,7 +73,7 @@ impl AgentSettings {
         AgentSettings {
             goal, input: AgentInput::Applesoft, dma: false, notes: None,
             endpoint: LMSTUDIO.0.into(), model: LMSTUDIO.1.into(), key_var: String::new(),
-            reasoning: String::new(), max_tokens: 4000, steps: 40, revise: false,
+            reasoning: String::new(), max_tokens: 4000, steps: 40, revise: false, debug: false, user_name: default_user_name(),
         }
     }
 }
@@ -82,7 +94,14 @@ fn token_from(file: &str, var: &str) -> Option<String> {
 /// The emulator flags and environment for an agent. The key goes only in
 /// the environment (never on the command line, which `ps` shows).
 fn agent_launch(a: &AgentSettings, tokens: &str) -> Result<(Vec<String>, Vec<(String, String)>), String> {
-    let mut args = vec!["--agent".to_string(), a.goal.clone(), "--agent-steps".into(), a.steps.to_string()];
+    let debug = a.debug && a.input == AgentInput::Palimpsest;
+    let mut args = vec!["--agent-steps".to_string(), a.steps.to_string()];
+    // The debugger alone starts no session: nothing happens until F6.
+    if !(debug && a.goal.trim().is_empty()) {
+        args.splice(0..0, ["--agent".to_string(), a.goal.clone()]);
+    }
+    if debug { args.push("--agent-debug".into()); }
+    args.extend(["--agent-user".to_string(), a.user_name.clone()]);
     match a.input {
         AgentInput::Keyboard => args.push("--agent-keyboard".into()),
         AgentInput::Palimpsest => args.push("--agent-palimpsest".into()),
@@ -801,6 +820,11 @@ impl App {
                     changed = true;
                 }
                 let Some(a) = &mut cfg.agent else { return };
+                ui.horizontal(|ui| {
+                    ui.label("Your name");
+                    if ui.add(egui::TextEdit::singleline(&mut a.user_name).desired_width(160.0))
+                        .on_hover_text("What the agent's history calls you when you type into a session or take over.").changed() { changed = true; }
+                });
                 ui.label("Goal");
                 if ui.add(egui::TextEdit::multiline(&mut a.goal).desired_rows(3).desired_width(420.0)).changed() { changed = true; }
                 ui.horizontal(|ui| {
@@ -818,6 +842,8 @@ impl App {
                 if a.input == AgentInput::Palimpsest && cfg.rom.is_some() {
                     ui.colored_label(egui::Color32::from_rgb(220, 120, 60), "Palimpsest runs on the built-in ROM: clear the ROM above.");
                 }
+                if a.input == AgentInput::Palimpsest && ui.checkbox(&mut a.debug, "Debugger: an error a program doesn't catch pauses")
+                    .on_hover_text("The paused program keeps every frame. F6 brings in Pythia to look at it; Ctrl-C lets it go. No model call until F6. With no goal, no session starts.").changed() { changed = true; }
                 if ui.checkbox(&mut a.dma, "DMA: may read and write memory (never $C000-$CFFF)").changed() { changed = true; }
                 if ui.checkbox(&mut a.revise, "May revise its own goal (yours stays in view)")
                     .on_hover_text("The agent can restate the goal: sharper, or a nearer target. Done still answers to your goal.").changed() { changed = true; }
@@ -885,7 +911,7 @@ impl App {
 
         ui.add_space(10.0);
         ui.collapsing("Keys inside the emulator", |ui| {
-            ui.label("F12: Reset    F11: joystick mode on/off    F10: monitor look    F9: tube condition    F8: full screen    F7: ROM self-test    F6: message the agent (after it finishes)");
+            ui.label("F12: Reset    F11: joystick mode on/off    F10: monitor look    F9: tube condition    F8: full screen    F7: ROM self-test    F6: type into a running session (with none: Pythia to a pause, or a follow-up)    F5: KILL    F4: take over from the agent / resume it");
             ui.label("Control+Command: capture / release the mouse");
             ui.label("Command = Open-Apple, Option = Option (joystick buttons 0 / 1)");
         });
@@ -978,10 +1004,10 @@ mod tests {
             goal: "write an OS".into(), input: AgentInput::Keyboard, dma: true,
             notes: Some("/n/palimpsest.txt".into()), endpoint: "https://openrouter.ai/api/v1".into(),
             model: "deepseek/deepseek-v4.1-flash".into(), key_var: "OPENROUTER_TOKEN".into(),
-            reasoning: "medium".into(), max_tokens: 32000, steps: 400, revise: true,
+            reasoning: "medium".into(), max_tokens: 32000, steps: 400, revise: true, debug: false, user_name: default_user_name(),
         };
         let (args, env) = agent_launch(&a, "OPENROUTER_TOKEN=sk-or-secret\n").unwrap();
-        assert_eq!(args, ["--agent", "write an OS", "--agent-steps", "400", "--agent-keyboard", "--agent-dma", "--agent-revise", "--agent-notes", "/n/palimpsest.txt"]);
+        assert_eq!(args, ["--agent", "write an OS", "--agent-steps", "400", "--agent-user", "User", "--agent-keyboard", "--agent-dma", "--agent-revise", "--agent-notes", "/n/palimpsest.txt"]);
         let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
         assert_eq!(get("PYTHIA_URL"), Some("https://openrouter.ai/api/v1"));
         assert_eq!(get("PYTHIA_MODEL"), Some("deepseek/deepseek-v4.1-flash"));
@@ -1006,6 +1032,38 @@ mod tests {
         assert!(args.contains(&"--agent-palimpsest".to_string()), "{args:?}");
         assert!(!args.contains(&"--agent-keyboard".to_string()));
         assert!(!args.contains(&"--agent-dma".to_string()), "full control has no DMA option: {args:?}");
+    }
+
+    #[test]
+    fn the_debugger_toggle_launches_palimpsest_with_or_without_a_goal() {
+        // Design P6 (b): --agent-debug, a launcher toggle.
+        let mut a = AgentSettings { input: AgentInput::Palimpsest, debug: true, ..AgentSettings::new("find the bug".into()) };
+        let (args, _) = agent_launch(&a, "").unwrap();
+        assert!(args.contains(&"--agent-debug".to_string()) && args.contains(&"--agent-palimpsest".to_string()), "{args:?}");
+        assert!(args.contains(&"--agent".to_string()), "a goal starts a session too: {args:?}");
+        a.goal = "  ".into();
+        let (args, _) = agent_launch(&a, "").unwrap();
+        assert!(args.contains(&"--agent-debug".to_string()), "{args:?}");
+        assert!(!args.contains(&"--agent".to_string()), "no goal: the debugger alone, no session until F6: {args:?}");
+        // Only Palimpsest has a debugger.
+        let other = AgentSettings { input: AgentInput::Keyboard, debug: true, ..AgentSettings::new("x".into()) };
+        assert!(!agent_launch(&other, "").unwrap().0.contains(&"--agent-debug".to_string()));
+        // Settings saved before the toggle existed load with it off.
+        let old = r#"{"goal":"g","input":"Palimpsest","dma":false,"notes":null,"endpoint":"e","model":"m","key_var":"","reasoning":"","max_tokens":1,"steps":1}"#;
+        assert!(!serde_json::from_str::<AgentSettings>(old).unwrap().debug);
+    }
+
+    #[test]
+    fn the_users_name_is_a_setting_that_defaults_to_user() {
+        // Mailbox #22: no person's name is built in.
+        let a = AgentSettings::new("g".into());
+        assert_eq!(a.user_name, "User");
+        let args = agent_launch(&a, "").unwrap().0;
+        assert!(args.windows(2).any(|w| w == ["--agent-user", "User"]), "{args:?}");
+        let ada = AgentSettings { user_name: "Ada".into(), ..AgentSettings::new("g".into()) };
+        assert!(agent_launch(&ada, "").unwrap().0.windows(2).any(|w| w == ["--agent-user", "Ada"]));
+        let old = r#"{"goal":"g","input":"Palimpsest","dma":false,"notes":null,"endpoint":"e","model":"m","key_var":"","reasoning":"","max_tokens":1,"steps":1}"#;
+        assert_eq!(serde_json::from_str::<AgentSettings>(old).unwrap().user_name, "User", "saved settings load with the default");
     }
 
     #[test]

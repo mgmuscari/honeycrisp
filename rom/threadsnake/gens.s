@@ -4,7 +4,9 @@
 ; running it: TY_GEN, laid out as an iterator (kind IT_GEN, so ts_next
 ; dispatches it), a = the frame (0: finished), b = the next running
 ; generator, c = its code, d = next()'s default while it is resumed;
-; +6 its state (GS_*) and the mode it was resumed in (GM_*, high byte).
+; +6 its state (GS_*) and the mode it was resumed in (GM_*, high byte);
+; then the exception it handles while suspended (0: none) and, while it
+; runs, its resumer's (vm_exc: CPython's exc_info is per generator).
 ;
 ; A generator runs in the same dispatch loop: FOR_ITER, next(), send()
 ; and SEND (yield from) resume it by switching vm_fp to its frame, the
@@ -23,12 +25,18 @@ GN_NEXT    = 12
 GN_CODE    = 16
 GN_DFLT    = 20
 GN_STATE   = 6              ; GS_* | GM_* << 8
+GN_OWN     = 24
+GN_OUTER   = 28
+GN_SIZE    = 32
 GS_RUNNING = $01
 GS_STARTED = $02
 GM_FOR     = 0              ; FOR_ITER: done, the iterator goes and it jumps
 GM_NEXT    = 2              ; next(g), g.send(v): done, StopIteration
 GM_NEXTD   = 4              ; next(g, default): done, the default
 GM_SEND    = 6              ; SEND: done, the value returned, and a jump
+GM_CLOSE   = 8              ; close(): done, the value returned; a yield
+                            ; is RuntimeError, GeneratorExit out None
+GM_THROW   = $80            ; (with one: the resume throws r0, not sends)
 
 ; vm_push's end for a generator function: its frame p0 (bound, cells
 ; made) becomes a new generator's, which is the call's result.
@@ -49,7 +57,7 @@ gen_make:
         ldy #FR_SP
         sta [p0],y
         jsr gc_hold             ; (the frame)
-        lda #24
+        lda #GN_SIZE
         ldx #TY_GEN
         jsr ts_alloc
         lda #IT_GEN
@@ -62,7 +70,7 @@ gen_make:
 @z:     sta [p0],y
         iny
         iny
-        cpy #24
+        cpy #GN_SIZE
         bcc @z
         ldy #GN_CODE
         lda p1
@@ -181,6 +189,7 @@ gen_resume:
         pha                     ; (was it?)
         ora #GS_RUNNING|GS_STARTED
         ora t3
+        and #$FFFF-GM_THROW*256
         sta [t0],y
         ldy #GN_NEXT            ; on the chain of running ones
         lda f:vm_gens
@@ -193,7 +202,22 @@ gen_resume:
         sta f:vm_gens
         lda t0+2
         sta f:vm_gens+2
-        ldy #GN_FRAME           ; p2 = its frame, the resumer its FR_PREV
+        ldy #GN_OUTER           ; the resumer's exc_info kept; its own, if
+        lda f:vm_exc            ; it handles one, is the VM's
+        sta [t0],y
+        iny
+        iny
+        lda f:vm_exc+2
+        sta [t0],y
+        ldy #GN_OWN+2
+        lda [t0],y
+        beq @outer
+        sta f:vm_exc+2
+        dey
+        dey
+        lda [t0],y
+        sta f:vm_exc
+@outer: ldy #GN_FRAME           ; p2 = its frame, the resumer its FR_PREV
         lda [t0],y
         sta p2
         iny
@@ -215,12 +239,21 @@ gen_resume:
         jsr gen_into
         pla
         beq @first
+        bit t3                  ; (throw(), close(): raised where it is:
+        bmi @thr                ; exc.s gen_throw_in)
+        .assert GM_THROW = $80, "gen_resume's bmi"
         lda t1                  ; the yield's value: what was sent
         sta r0
         lda t1+2
         sta r0+2
         jsr vm_push_r0
 @first: jmp vm_next
+@thr:   jml gen_throw_in
+; gen_resume for exc.s ($FC): DBR = $FE. Never returns.
+gen_resume_l:
+        phk
+        plb
+        jmp gen_resume
 
 ; Run the frame vm_fp from where it saved itself (FR_IP, FR_SP).
 ; Entry A16 I16; exit A16 I16. A, Y clobbered.
@@ -275,8 +308,46 @@ gen_leave:
         lda [p2],y
         and #$FFFF-GS_RUNNING
         sta [p2],y
+        ldy #GN_OUTER           ; exc_info: the resumer's again; the one
+        lda [p2],y              ; it handles is its own (none if that's
+        tax                     ; the resumer's)
+        cmp f:vm_exc
+        bne @own
+        ldy #GN_OUTER+2
+        lda [p2],y
+        cmp f:vm_exc+2
+        bne @own
+        lda #$0000
+        ldy #GN_OWN
+        sta [p2],y
+        iny
+        iny
+        sta [p2],y
+        bra @exc
+@own:   ldy #GN_OWN
+        lda f:vm_exc
+        sta [p2],y
+        iny
+        iny
+        lda f:vm_exc+2
+        sta [p2],y
+@exc:   txa
+        sta f:vm_exc
+        ldy #GN_OUTER+2
+        lda [p2],y
+        sta f:vm_exc+2
+        lda #$0000
+        sta [p2],y
+        dey
+        dey
+        sta [p2],y
         pla
         bne @susp
+        ldy #GN_OWN             ; finished: nothing of its own
+        sta [p2],y
+        iny
+        iny
+        sta [p2],y
         ldy #GN_FRAME           ; finished
         sta [p2],y
         iny
@@ -316,12 +387,19 @@ op_yield_value:
         sta [vm_fp],y
         lda #1
         jsr gen_leave
+        ldy #GN_STATE           ; close()'s: it ignored GeneratorExit
+        lda [p2],y
+        and #$FF00
+        cmp #GM_CLOSE*256
+        beq @ign
         lda t0
         sta r0
         lda t0+2
         sta r0+2
         jsr vm_push_r0
         jmp vm_next
+@ign:   ldx #e_genignored & $FFFF
+        jmp ts_raise
 
 ; [v] -> the generator has returned v: it is finished.
 op_genret:
@@ -339,6 +417,13 @@ gen_end:
         tax
         jmp (@how,x)
 @how:   .word @for & $FFFF, @next & $FFFF, @dflt & $FFFF, @send & $FFFF
+        .word @close & $FFFF
+@close: lda t0                  ; close(): what it returned
+        sta r0
+        lda t0+2
+        sta r0+2
+        jsr vm_push_r0
+        jmp vm_next
 @for:   lda vm_ip               ; FOR_ITER's end: the iterator goes, and
         sec                     ; to its target
         sbc #3
@@ -376,10 +461,12 @@ gen_end:
         bne @val
         ldx #e_stop & $FFFF
         jmp ts_raise
-@val:   lda t0                  ; (as tx_call's: printed piece by piece)
-        sta err_b
+@val:   lda t0                  ; (as tx_call's: printed piece by piece;
+        sta err_b               ; the value is the exception's args[0])
+        sta f:ex_arg
         lda t0+2
         sta err_b+2
+        sta f:ex_arg+2
         jsr ts_err_begin
         ldx #s_stopval & $FFFF
         jsr ts_puts
@@ -454,6 +541,12 @@ gen_discard:
         iny
         cpy #GN_CODE
         bcc @z
+        ldy #GN_OWN             ; (and its exc_info's)
+@z2:    sta [p2],y
+        iny
+        iny
+        cpy #GN_SIZE
+        bcc @z2
         bra @l
 @x:     lda #$0000
         sta f:vm_gens
@@ -505,18 +598,11 @@ gm_go:  sta f:gn_mode
         sta f:tc_fn+2
         rts
 
-; generator.close() / throw(): they raise into it, which needs T3.
-gm_close:
-        ldx #e_genclose & $FFFF
-        jmp ts_raise
-gm_throw:
-        ldx #e_genthrow & $FFFF
-        jmp ts_raise
-
 e_genrunning: .byte "ValueError: generator already executing",0
 e_gensend: .byte "TypeError: can't send non-None value to a just-started generator",0
-e_genclose: .byte "TypeError: generator.close() comes with exceptions (Threadsnake Tier 3)",0
-e_genthrow: .byte "TypeError: generator.throw() comes with exceptions (Threadsnake Tier 3)",0
+e_genignored: .byte "RuntimeError: generator ignored GeneratorExit",0
+e_genstop: .byte "RuntimeError: generator raised StopIteration",0
+e_throwtype: .byte "TypeError: exceptions must be classes or instances deriving from BaseException, not ",2,0
 
 ; ---- generators met by native consumers (mailbox #7 T2-b, #30, #71 C) -------
 ;
@@ -554,6 +640,7 @@ bi_genpl:
         .byte 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0           ; .. type
         .byte PL_VIA                                                ; <fromkeys>
         .byte 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0                      ; .. filter
+        .byte 0                                                     ; breakpoint
         .assert * - bi_genpl = BI_N, "a builtin without its generator entry"
         .assert BI_ZIP = 18 && BI_FROMKEYS = 39, "bi_genpl's order"
 

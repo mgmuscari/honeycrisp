@@ -3,7 +3,7 @@
 
 use honeycrisp::cpu::Bus;
 use honeycrisp::slot::pythia::backend::{Echo, Event};
-use honeycrisp::slot::pythia::{status, Action, AuditEntry, AuditLog, Pythia, KILL_KEY};
+use honeycrisp::slot::pythia::{status, Action, AuditEntry, AuditLog, Pythia, GLOBALS, KILL_KEY};
 use honeycrisp::threadsnake::{screen, Repl};
 
 /// A machine at >>> with a card proposing `actions`; `k = 1` set first.
@@ -82,7 +82,7 @@ fn kill_resets(r: &mut Repl, audit: &AuditLog, frames: u64) {
 /// machine, whatever the code does: masking the keyboard, ...
 #[test]
 fn kill_resets_a_session_whose_code_masks_the_keyboard() {
-    let (mut r, audit) = rig(vec![Action::Exec { source: b"while True: poke(0xC010, 0)".to_vec() }]);
+    let (mut r, audit) = rig(vec![Action::Exec { frame: GLOBALS, source: b"while True: poke(0xC010, 0)".to_vec() }]);
     run_typed(&mut r, "while True: poke(0xC010, 0)");
     assert!(audit.entries().iter().any(|e| matches!(e, AuditEntry::Code { kind: 7, .. })), "posted");
     kill_resets(&mut r, &audit, 30);
@@ -91,7 +91,7 @@ fn kill_resets_a_session_whose_code_masks_the_keyboard() {
 /// ... forging the old KILL_ACK (ce02f0b's, now gone) ...
 #[test]
 fn kill_resets_a_session_whose_code_forges_an_ack() {
-    let (mut r, audit) = rig(vec![Action::Exec { source: b"x".to_vec() }]);
+    let (mut r, audit) = rig(vec![Action::Exec { frame: GLOBALS, source: b"x".to_vec() }]);
     run_typed(&mut r, "while True: poke(0xC010, 0); poke(0xC0C9, 0x5A)");
     kill_resets(&mut r, &audit, 30);
 }
@@ -99,7 +99,7 @@ fn kill_resets_a_session_whose_code_forges_an_ack() {
 /// ... or nothing pending at all: an idle full-control session.
 #[test]
 fn kill_resets_an_idle_full_control_session() {
-    let (mut r, audit) = rig(vec![Action::Eval { source: b"1".to_vec() }]);
+    let (mut r, audit) = rig(vec![Action::Eval { frame: GLOBALS, source: b"1".to_vec() }]);
     r.frames(2);
     // the driver's answer (a RESULT for seq 1), written as the driver would
     let s = &mut r.m.sys;
@@ -183,10 +183,10 @@ fn run_until(r: &mut Repl, frames: u64, mut done: impl FnMut(&mut Repl) -> bool)
 }
 
 fn exec(s: &str) -> Action {
-    Action::Exec { source: s.as_bytes().to_vec() }
+    Action::Exec { frame: GLOBALS, source: s.as_bytes().to_vec() }
 }
 fn eval(s: &str) -> Action {
-    Action::Eval { source: s.as_bytes().to_vec() }
+    Action::Eval { frame: GLOBALS, source: s.as_bytes().to_vec() }
 }
 
 /// docs/design/pythia-palimpsest.md, Verification 2: EXEC x = 6*7 then EVAL
@@ -585,4 +585,1181 @@ fn monitor_inside_an_exec_is_an_error() {
     let res = results(&seen);
     assert_eq!(ExecResult::decode(&res[0].2).unwrap().error, b"RuntimeError: monitor() needs the keyboard: not inside an agent's exec");
     assert_eq!(ExecResult::decode(&res[1].2).unwrap().repr, b"1");
+}
+
+// ---- P6a: a pause on the agent's uncaught error ---------------------------------
+
+use honeycrisp::slot::pythia::{FramesResult, Pause, PauseFrame, SteerAct};
+
+/// A backend as Script, keeping every PAUSED note the card hands it.
+struct Pausing {
+    script: Script,
+    pauses: Arc<Mutex<Vec<Option<Pause>>>>,
+}
+
+impl Backend for Pausing {
+    fn submit(&mut self, req: Request) { self.script.submit(req) }
+    fn poll(&mut self) -> Option<Event> { self.script.poll() }
+    fn pause(&mut self, p: Option<&Pause>) { self.pauses.lock().unwrap().push(p.cloned()); }
+    fn reset(&mut self) {}
+}
+
+type Pauses = Arc<Mutex<Vec<Option<Pause>>>>;
+
+/// As `driving`, keeping the PAUSED notes too.
+fn pausing(events: Vec<Event>, line: &str) -> (Repl, Seen, Pauses) {
+    let mut r = Repl::boot().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let pauses = Arc::new(Mutex::new(Vec::new()));
+    let script = Script { out: events.into_iter().collect(), answer: b"forty-two".to_vec(), seen: seen.clone() };
+    let card = Pythia::with_backend(4, Box::new(Pausing { script, pauses: pauses.clone() }));
+    r.m.sys.insert_card(4, Box::new(card));
+    r.type_line(line);
+    (r, seen, pauses)
+}
+
+fn unwind() -> Action {
+    Action::Steer { act: SteerAct::Unwind, frame: 0, source: vec![] }
+}
+
+const ZDIV: &[u8] = b"ZeroDivisionError: integer division or modulo by zero";
+
+fn exec_at(frame: u16, s: &str) -> Action {
+    Action::Exec { frame, source: s.as_bytes().to_vec() }
+}
+fn eval_at(frame: u16, s: &str) -> Action {
+    Action::Eval { frame, source: s.as_bytes().to_vec() }
+}
+
+/// Verification 5 (a): an EXEC calling f(0), where f divides by its
+/// argument, pauses: the host hears PAUSED before the EXEC's RESULT,
+/// which says PAUSED with the output so far and the error's line; FRAMES
+/// lists f (x = 0) and <module>; EVAL x in frame 0 gives 0, and an EXEC
+/// there changes f's locals (FRAMES shows it); a name that isn't f's is
+/// a global; frames past the last are refused; unwind closes the pause
+/// and gets the ZeroDivisionError line; serve() carries on, and a frame
+/// with no pause is refused.
+#[test]
+fn an_uncaught_error_in_an_exec_pauses_and_unwinds() {
+    let ev = [exec("def f(x):\n    y = 'local'\n    return 1 // x\n"), exec("print('before')\nf(0)"),
+        Action::Frames, eval_at(0, "x"), exec_at(0, "x = 5\ny = y + '!'\nz = 'global'"), eval_at(0, "(x, y, z)"),
+        eval_at(1, "x"), eval_at(2, "1"), Action::Frames, unwind(), eval("6 * 7"), eval_at(0, "1"), eval("z")];
+    let (mut r, seen, pauses) = pausing(ev.into_iter().map(Event::Propose).collect(), "pythia().serve()");
+    run_until(&mut r, 9000, |_| results(&seen).len() >= 13);
+    let res: Vec<(u16, u8, u8, Vec<u8>)> = seen.lock().unwrap().iter().filter_map(|q| match q {
+        Request::Result { seq, verdict, value, data } => Some((*seq, *verdict, *value, data.clone())),
+        _ => None,
+    }).collect();
+    let get = |seq: u16| res.iter().find(|r| r.0 == seq).unwrap_or_else(|| panic!("no result for {seq}: {res:?}")).clone();
+    let er = |seq: u16| ExecResult::decode(&get(seq).3).unwrap_or_else(|| panic!("{seq}: {:?}", get(seq)));
+    let (_, verdict, value, _) = get(2);
+    assert_eq!((verdict, value), (0, honeycrisp::slot::pythia::PAUSED), "the EXEC's RESULT says PAUSED");
+    assert_eq!((er(2).output.as_slice(), er(2).error.as_slice()), (&b"before\n"[..], ZDIV));
+    let p = pauses.lock().unwrap().clone();
+    let opened = Pause { trigger: 0, frames: 2, line: 3, class: b"ZeroDivisionError".to_vec(),
+        message: b"integer division or modulo by zero".to_vec(), function: b"f".to_vec() };
+    assert_eq!(p, [Some(opened), None], "opened, then closed by the unwind");
+    let fr = FramesResult::decode(&get(3).3).unwrap_or_else(|| panic!("FRAMES: {:?}", get(3)));
+    assert_eq!(fr.class, b"ZeroDivisionError");
+    assert_eq!((fr.trigger, fr.total), (0, 2));
+    assert_eq!(fr.frames, [
+        PauseFrame { function: b"f".to_vec(), line: 3, flags: 0, total: 2,
+            locals: vec![(b"x".to_vec(), b"int".to_vec(), b"0".to_vec()), (b"y".to_vec(), b"str".to_vec(), b"'local'".to_vec())] },
+        PauseFrame { function: b"<module>".to_vec(), line: 2, flags: 2, total: 0, locals: vec![] },
+    ]);
+    assert_eq!(er(4).repr, b"0", "EVAL x in frame 0");
+    assert_eq!(er(5), ExecResult::default(), "an EXEC in frame 0");
+    assert_eq!(er(6).repr, b"(5, 'local!', 'global')", "f's x and y changed; z a global");
+    assert_eq!(er(7).error, b"NameError: name 'x' is not defined", "frame 1's names are <module>'s");
+    assert_eq!((get(8).1, get(8).2), (1, 5), "no frame 2: NO_SUCH_FRAME");
+    let fr = FramesResult::decode(&get(9).3).unwrap();
+    assert_eq!(fr.frames[0].locals[0], (b"x".to_vec(), b"int".to_vec(), b"5".to_vec()), "FRAMES sees the change");
+    let (_, verdict, value, _) = get(10);
+    assert_eq!((verdict, value), (0, 0), "the unwind's RESULT: the EXEC's end");
+    assert_eq!(er(10), ExecResult { output: vec![], repr: vec![], error: ZDIV.to_vec() }, "#30: no repr");
+    assert_eq!(get(10).3.len(), 6 + ZDIV.len(), "#30: the three fields exactly");
+    assert_eq!(er(11).repr, b"42", "serve() carried on");
+    assert_eq!((get(12).1, get(12).2), (1, 4), "no pause: NO_PAUSE");
+    assert_eq!(er(13).repr, b"'global'");
+}
+
+/// Ctrl-C at a pause lets it go (the user wins): the parked raise unwinds
+/// to >>>, its line printed, and the host hears the pause close.
+#[test]
+fn ctrl_c_at_a_pause_unwinds_it() {
+    let ev = [exec("def f(x):\n    try:\n        return 1 // x\n    finally:\n        print('finally ran')\n"), exec("f(0)")];
+    let (mut r, seen, pauses) = pausing(ev.into_iter().map(Event::Propose).collect(), "pythia().serve()");
+    run_until(&mut r, 4000, |_| results(&seen).len() >= 2);
+    r.frames(30);
+    assert!(!screen(&r.m).iter().any(|l| l.contains("finally ran")), "nothing unwound yet");
+    r.press(3);
+    run_until(&mut r, 400, |r| screen(&r.m).iter().any(|l| l.contains("ZeroDivisionError")));
+    let s = screen(&r.m).join("\n");
+    assert!(s.contains("KeyboardInterrupt") && s.contains("finally ran"), "{s}");
+    assert_eq!(pauses.lock().unwrap().last(), Some(&None), "closed");
+    run_until(&mut r, 200, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
+    r.sync();
+    assert_eq!(r.exec("print(6 * 7)", 200).unwrap().text, "42\n");
+}
+
+/// An error raised inside a try that catches it doesn't pause, nor one in
+/// the agent's code while a pause is open (an EVAL, which leaves the
+/// pause open: it's that code's result).
+#[test]
+fn caught_errors_and_errors_during_a_pause_dont_pause() {
+    let ev = [exec("try:\n    1 // 0\nexcept ZeroDivisionError:\n    print('caught')"), exec("[][1]"), eval("{}['k']"), unwind()];
+    let (mut r, seen, pauses) = pausing(ev.into_iter().map(Event::Propose).collect(), "pythia().serve()");
+    run_until(&mut r, 6000, |_| results(&seen).len() >= 4);
+    let res: Vec<(u16, u8, Vec<u8>)> = seen.lock().unwrap().iter().filter_map(|q| match q {
+        Request::Result { seq, value, data, .. } => Some((*seq, *value, data.clone())),
+        _ => None,
+    }).collect();
+    assert_eq!(res[0].1, 0);
+    assert_eq!(ExecResult::decode(&res[0].2).unwrap().output, b"caught\n");
+    assert_eq!(res[1].1, 1, "the IndexError pauses");
+    assert_eq!((res[2].1, ExecResult::decode(&res[2].2).unwrap().error), (0, b"KeyError: 'k'".to_vec()), "not during the pause");
+    assert_eq!(ExecResult::decode(&res[3].2).unwrap().error, b"IndexError: list index out of range".to_vec());
+    assert_eq!(pauses.lock().unwrap().iter().filter(|p| p.is_some()).count(), 1);
+}
+
+/// Verification 5: 1,000 suspended generators in a parked chain survive
+/// collections made while it is parked (the pause's context is a root,
+/// its frames down the chain): collected at every allocation meanwhile
+/// (torture), they run on after.
+#[test]
+fn a_parked_chain_keeps_its_generators_through_collections() {
+    let ev = [exec("def g(i):\n    while True:\n        yield i\n        i += 1\ndef f(n):\n    gens = [g(i) for i in range(n)]\n    for x in gens:\n        next(x)\n    return 1 // 0\n"),
+        exec("f(1000)"),
+        eval("len([str(k) * 3 for k in range(20)])"),
+        eval_at(0, "sum(next(x) for x in gens)")];
+    let (mut r, seen, _) = pausing(ev.into_iter().map(Event::Propose).collect(), "pythia().serve()");
+    let count = |r: &mut Repl| (0..4).map(|i| (r.m.sys.read(0x03A844 + i) as u32) << (8 * i)).sum::<u32>();
+    run_until(&mut r, 20000, |_| results(&seen).len() >= 2);
+    r.torture();
+    let c0 = count(&mut r);
+    run_until(&mut r, 60000, |_| results(&seen).len() >= 4);
+    assert!(count(&mut r) > c0 + 20, "collections while it was parked");
+    let res = results(&seen);
+    assert_eq!(ExecResult::decode(&res[2].2).unwrap().repr, b"20");
+    let e = ExecResult::decode(&res[3].2).unwrap();
+    assert_eq!(e.repr, b"500500", "each generator yields its i + 1: {e:?}");
+}
+
+/// Verification 5: the native stack is flat across 100 pause-and-steer
+/// cycles (a pause restarts serve() on a fresh native stack; a steer's
+/// run goes back to the VM's).
+#[test]
+fn a_hundred_pauses_and_unwinds_leave_the_native_stack_flat() {
+    // The lowest native-mode S sampled at every frame's end, over n
+    // pause-and-unwind cycles: one cycle's against a hundred's (#30).
+    let lowest = |n: usize| {
+        let mut ev = vec![exec("def f(x):\n    return 1 // x\n")];
+        for _ in 0..n {
+            ev.push(exec("f(0)"));
+            ev.push(unwind());
+        }
+        ev.push(eval("6 * 7"));
+        let (mut r, seen, pauses) = pausing(ev.into_iter().map(Event::Propose).collect(), "pythia().serve()");
+        let mut low = 0xFFFFu16;
+        for _ in 0..60000 {
+            r.m.run_frame();
+            if !r.m.cpu.e && r.m.cpu.s >= 0x0900 {
+                low = low.min(r.m.cpu.s); // (Threadsnake's stack: not the bridge's 6502 page 1)
+            }
+            if results(&seen).len() >= 2 * n + 2 {
+                break;
+            }
+        }
+        let res = results(&seen);
+        assert_eq!(ExecResult::decode(&res[2 * n + 1].2).unwrap().repr, b"42");
+        assert_eq!(pauses.lock().unwrap().iter().filter(|p| p.is_some()).count(), n);
+        low
+    };
+    let (one, hundred) = (lowest(1), lowest(100));
+    assert!(hundred + 16 >= one, "lowest S: {one:04X} after one cycle, {hundred:04X} after a hundred");
+}
+
+/// Mailbox #28: Ctrl-C during a steer's run (a finally that loops) leaves
+/// no parked context rooting a dead driver chain: after two such sessions
+/// the heap's free space after a collection is what it was after one.
+#[test]
+fn ctrl_c_during_a_steers_run_leaves_nothing_parked() {
+    let f = exec("def f(x):\n    try:\n        return 1 // x\n    finally:\n        while x == 0:\n            pass\n");
+    let ev = [f, exec("f(0)"), unwind(), exec("f(0)"), unwind()];
+    let (mut r, seen, _) = pausing(ev.into_iter().map(Event::Propose).collect(), "pythia().serve()");
+    let free = |r: &mut Repl| (0..4).map(|i| (r.m.sys.read(0x03A840 + i) as u32) << (8 * i)).sum::<u32>();
+    let mut session = |r: &mut Repl, n: usize| {
+        run_until(r, 6000, |_| results(&seen).len() >= n);
+        r.frames(60); // the unwind's run: its finally loops
+        r.press(3);
+        run_until(r, 400, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
+        r.sync();
+        let img = honeycrisp::asm::assemble(honeycrisp::rom::SOURCE, honeycrisp::rom::ROM_BASE, honeycrisp::rom::ROM_SIZE, 0xFF).unwrap();
+        let (px, cells, size) = (img.symbols["px_old"], img.symbols["CX_CELLS"], img.symbols["CX_SIZE"]);
+        let parked: Vec<u8> = (0..cells).chain(size..size + cells).map(|i| r.m.sys.read(px + i)).collect();
+        assert!(parked.iter().all(|&b| b == 0), "nothing parked (px_old's and px_new's cells) at >>>: {parked:?}");
+        r.load_program("").unwrap();
+        r.exec("run()", 600).unwrap();
+        free(r)
+    };
+    let f1 = session(&mut r, 2);
+    r.type_line("pythia().serve()");
+    let f2 = session(&mut r, 3);
+    assert!(f2 + 256 >= f1, "free heap {f1} after one session, {f2} after two");
+}
+
+/// A pinned deviation (mailbox #28, docs/threadsnake-deviations.md): in
+/// a frame paused inside a list comprehension, the comprehension's
+/// variable (a hidden local, PEP 709's inlining) is neither listed by
+/// FRAMES nor seen by an EVAL there; the function's own locals are.
+#[test]
+fn a_comprehensions_variable_is_hidden_in_a_paused_frame() {
+    let ev = [exec("def f(xs):\n    n = len(xs)\n    return [10 // x for x in xs]\n"), exec("f([5, 0])"),
+        Action::Frames, eval_at(0, "x"), eval_at(0, "n"), unwind()];
+    let (mut r, seen, _) = pausing(ev.into_iter().map(Event::Propose).collect(), "pythia().serve()");
+    run_until(&mut r, 6000, |_| results(&seen).len() >= 6);
+    let res = results(&seen);
+    let fr = FramesResult::decode(&res[2].2).unwrap();
+    let names: Vec<&[u8]> = fr.frames[0].locals.iter().map(|l| l.0.as_slice()).collect();
+    assert_eq!(names, [&b"xs"[..], b"n"], "no x");
+    assert_eq!(ExecResult::decode(&res[3].2).unwrap().error, b"NameError: name 'x' is not defined");
+    assert_eq!(ExecResult::decode(&res[4].2).unwrap().repr, b"2");
+}
+
+/// U3: the user's Ctrl-C beats the agent's code: no except clause in an
+/// EXEC catches it (its finally runs), and the session ends as before.
+#[test]
+fn an_execs_except_never_catches_the_users_ctrl_c() {
+    let (mut r, seen, _audit) = driving(vec![exec("k = 1"),
+        exec("try:\n    while True:\n        pass\nexcept BaseException:\n    print('caught')\nfinally:\n    print('finally ran')")],
+        "pythia().serve()");
+    run_until(&mut r, 2000, |_| !results(&seen).is_empty());
+    r.frames(30);
+    r.press(3);
+    run_until(&mut r, 200, |r| screen(&r.m).iter().any(|l| l.contains("KeyboardInterrupt")));
+    let s = screen(&r.m).join("\n");
+    assert!(s.contains("finally ran") && !s.contains("caught"), "{s}");
+    assert_eq!(results(&seen).len(), 1, "no result for the interrupted EXEC");
+    assert!(seen.lock().unwrap().contains(&Request::Cancel));
+}
+
+/// U3: an EXEC's TimeoutError is caught once (its handler runs); code
+/// still running a second later is stopped for good, whatever it catches.
+#[test]
+fn a_caught_timeout_stops_the_exec_a_second_later() {
+    let (mut r, seen, _audit) = driving(vec![exec("k = 1"),
+        exec("try:\n    while True:\n        pass\nexcept TimeoutError:\n    print('late')\nwhile True:\n    try:\n        while True:\n            pass\n    except BaseException:\n        pass"),
+        eval("k")], "pythia().serve()");
+    run_until(&mut r, 2000, |_| !results(&seen).is_empty());
+    let mut n = 0;
+    run_until(&mut r, 2300, |_| { n += 1; results(&seen).len() >= 2 });
+    assert!((1800..1960).contains(&n), "stopped after {n} frames");
+    let er = ExecResult::decode(&results(&seen)[1].2).unwrap();
+    assert_eq!((er.output.as_slice(), er.error.as_slice()), (&b"late\n"[..], &b"TimeoutError: the exec ran past 30 s and was stopped"[..]));
+    run_until(&mut r, 2000, |_| results(&seen).len() >= 3);
+    assert_eq!(ExecResult::decode(&results(&seen)[2].2).unwrap().repr, b"1");
+}
+
+/// Mailbox #28.3: a frame-mode EXEC stopped by its TimeoutError, or by
+/// Ctrl-C, keeps the assignments it made (FRAME_OUT's cleanup runs):
+/// FRAMES shows them, and so does the paused frame's finally.
+#[test]
+fn a_stopped_frame_exec_keeps_its_assignments() {
+    let f = exec("def f(x):\n    try:\n        return 1 // x\n    finally:\n        print('x is', x)\n");
+    let ev = [f, exec("f(0)"), exec_at(0, "x = 5\nwhile True:\n    pass"), Action::Frames, exec_at(0, "x = 7\nwhile True:\n    pass")];
+    let (mut r, seen, _) = pausing(ev.into_iter().map(Event::Propose).collect(), "pythia().serve()");
+    run_until(&mut r, 6000, |_| results(&seen).len() >= 4);
+    let res = results(&seen);
+    assert!(ExecResult::decode(&res[2].2).unwrap().error.starts_with(b"TimeoutError"), "{:?}", res[2]);
+    let fr = FramesResult::decode(&res[3].2).unwrap();
+    assert_eq!(fr.frames[0].locals[0], (b"x".to_vec(), b"int".to_vec(), b"5".to_vec()), "after the TimeoutError");
+    r.frames(60);
+    r.press(3);
+    run_until(&mut r, 400, |r| screen(&r.m).iter().any(|l| l.contains("ZeroDivisionError")));
+    let s = screen(&r.m).join("\n");
+    assert!(s.contains("x is 7"), "after Ctrl-C: {s}");
+}
+
+/// Mailbox #37: the user's Ctrl-C in the agent's code stays a hard stop
+/// at every poll until >>>, so a finally that loops on (`continue`) can't
+/// swallow it: >>> within a second, without KILL.
+#[test]
+fn the_users_ctrl_c_is_sticky_in_an_exec() {
+    let (mut r, seen, _audit) = driving(vec![exec("k = 1"),
+        exec("while True:\n    try:\n        pass\n    finally:\n        continue")], "pythia().serve()");
+    run_until(&mut r, 2000, |_| !results(&seen).is_empty());
+    r.frames(30);
+    r.press(3);
+    run_until(&mut r, 60, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
+    assert_eq!(results(&seen).len(), 1, "no result for the interrupted EXEC");
+}
+
+/// Mailbox #65: in a session the user's Ctrl-C is hard wherever it lands,
+/// not only in the agent's code: one pressed during a long native
+/// operation can be taken after the code's PYDONE (or before the code
+/// starts), in the driver's try around <py>(EXEC), and serve()'s except
+/// must not make it the EXEC's result. The verifier's three, each
+/// released, stepped k instructions, then Ctrl-C: >>>, with no RESULT for
+/// the EXEC.
+#[test]
+fn the_users_ctrl_c_while_an_exec_is_served_is_hard() {
+    let mut wrong = Vec::new();
+    for (code, k) in [("x = 'ab' * 30000", 100_000u64), ("x = ','.join(['ab'] * 6000)", 1_400_000), ("x = {1<<6, 8+0}", 30_000)] {
+        let (mut r, seen, audit) = driving(vec![exec("k = 1"), exec(code)], "pythia().serve()");
+        run_until(&mut r, 3000, |_| audit.entries().iter().filter(|e| matches!(e, AuditEntry::Code { .. })).count() == 2);
+        for _ in 0..k {
+            r.m.cpu.step(&mut r.m.sys);
+        }
+        r.press(3);
+        run_until(&mut r, 600, |r| r.m.sys.scc.b.tx.ends_with(b">>> ") || results(&seen).len() >= 2);
+        r.frames(10);
+        let late = results(&seen).into_iter().find(|q| q.0 == 2);
+        if late.is_some() || !seen.lock().unwrap().contains(&Request::Cancel) {
+            wrong.push(format!("{code} at {k}: {late:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "a RESULT, not >>>: {wrong:#?}");
+}
+
+/// Mailbox #67 (docs/threadsnake-deviations.md): while a session runs,
+/// Ctrl-C is a hard stop; outside one, KeyboardInterrupt is catchable.
+/// (1) An agent EXEC whose last statement is a long native operation,
+/// Ctrl-C during it: >>>, no RESULT, the card not busy. (2) A user
+/// program's try around pythia().agent(): its finally runs, its except
+/// doesn't, >>>, and the card isn't left busy (the next F6 isn't refused). (3) No session,
+/// the debugger on: the except catches it.
+#[test]
+fn ctrl_c_in_a_session_is_hard_and_outside_one_catchable() {
+    let (mut r, seen, audit) = driving(vec![exec("k = 1"), exec("x = sorted(range(20000))")], "pythia().serve()");
+    run_until(&mut r, 3000, |_| audit.entries().iter().filter(|e| matches!(e, AuditEntry::Code { .. })).count() == 2);
+    r.frames(4);
+    r.press(3);
+    run_until(&mut r, 120, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
+    r.frames(5);
+    assert!(results(&seen).iter().all(|q| q.0 != 2), "no RESULT for the EXEC: {:?}", results(&seen));
+    r.m.sys.write(0x00_C02D, r.m.sys.mem.slotromsel | 0x10);
+    assert_eq!(r.m.sys.read(0x00_C0C0) & status::BUSY, 0, "the card isn't busy");
+
+    let (mut r, _seen, audit) = driving(vec![], "");
+    r.load_program("try:\n    pythia().agent('wait')\nexcept KeyboardInterrupt:\n    print('caught')\nfinally:\n    print('fin')\n").unwrap();
+    for c in b"run()\r" {
+        r.press(*c);
+    }
+    run_until(&mut r, 600, |r| r.m.sys.read(0x00_C02D) & 0x10 != 0);
+    r.frames(10);
+    r.press(3);
+    run_until(&mut r, 200, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
+    let tx = String::from_utf8_lossy(&r.m.sys.scc.b.tx).into_owned();
+    assert!(tx.ends_with("fin\nKeyboardInterrupt\n>>> ") && !tx.contains("caught"), "{tx:?}");
+    r.frames(5);
+    r.m.sys.write(0x00_C02D, r.m.sys.mem.slotromsel | 0x10);
+    assert_eq!(r.m.sys.read(0x00_C0C0) & status::BUSY, 0, "not busy: the next F6 isn't refused");
+    assert!(!audit.entries().iter().any(|e| matches!(e, AuditEntry::BusyRefused { .. })), "{:?}", audit.entries());
+
+    let (mut r, _seen, pauses) = debugging(vec![]);
+    run_program(&mut r, "try:\n    while True:\n        pass\nexcept KeyboardInterrupt:\n    print('caught')\n");
+    r.press(3);
+    run_until(&mut r, 200, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
+    assert!(String::from_utf8_lossy(&r.m.sys.scc.b.tx).ends_with("caught\n>>> "));
+    assert!(pauses.lock().unwrap().is_empty());
+}
+
+/// Mailbox #38: during the Ctrl-C grace (#37) the agent's finally is still
+/// the agent's code: its run() is refused, so the user's Ctrl-C reaches
+/// >>> and the program doesn't run.
+#[test]
+fn an_agents_finally_cant_run_the_program_after_ctrl_c() {
+    let (mut r, seen, _audit) = driving(vec![exec("k = 1"),
+        exec("try:\n    while True:\n        pass\nfinally:\n    run()")], "pythia().serve()");
+    r.load_program("print('PROGRAM' + ' RAN')\n").unwrap();
+    run_until(&mut r, 2000, |_| !results(&seen).is_empty());
+    r.frames(30);
+    r.press(3);
+    run_until(&mut r, 120, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
+    r.frames(30);
+    assert!(!screen(&r.m).iter().any(|l| l.contains("PROGRAM RAN")), "{}", screen(&r.m).join("\n"));
+}
+
+/// Mailbox #46, Gate 1: agent code can't reach the driver. Every <py>
+/// call while py_agent_code holds is a RuntimeError, so ask(), agent()
+/// and serve() from an EXEC fail at once: no model request reaches the
+/// card, and the session goes on.
+#[test]
+fn agent_code_cant_call_the_driver() {
+    let tried = |call: &str| exec(&format!("try:\n    {call}\nexcept RuntimeError as e:\n    print(e)"));
+    let (mut r, seen, _audit) = driving(vec![tried("pythia().ask('x')"), tried("pythia().agent('g')"),
+        tried("pythia().serve()"), eval("6 * 7")], "pythia().serve()");
+    run_until(&mut r, 4000, |_| results(&seen).len() >= 4);
+    let res = results(&seen);
+    for i in 0..3 {
+        let e = ExecResult::decode(&res[i].2).unwrap();
+        assert_eq!((res[i].1, e.output.as_slice()), (0, &b"pythia() drives the session: not inside an agent's exec\n"[..]), "{i}: {e:?}");
+    }
+    assert_eq!(ExecResult::decode(&res[3].2).unwrap().repr, b"42", "the session went on");
+    let reqs = seen.lock().unwrap().clone();
+    assert!(!reqs.iter().any(|q| matches!(q, Request::Prompt(_) | Request::Generate | Request::Agent)), "{reqs:?}");
+}
+
+fn cont() -> Action {
+    Action::Steer { act: SteerAct::Continue, frame: 0, source: vec![] }
+}
+
+/// P6b (c): breakpoint() in code an EXEC calls pauses there (trigger 2,
+/// no exception): PAUSED, then the EXEC's RESULT says PAUSED; FRAMES
+/// shows the caller's locals; unwind isn't offered, continue is:
+/// breakpoint() returns None and the EXEC runs to its end, which is the
+/// STEER's result; serve() carries on. While paused, breakpoint() does
+/// nothing; continue at an error's pause isn't offered.
+#[test]
+fn a_breakpoint_in_an_exec_pauses_and_continue_resumes_it() {
+    let ev = [exec("def g():\n    x = 41\n    breakpoint()\n    return x + 1\n"), exec("print('before')\nprint(g())"),
+        Action::Frames, unwind(), eval_at(0, "breakpoint() or x"), exec_at(0, "x = 99"), cont(), eval("6 * 7"),
+        exec("def h(y):\n    return 1 // y\n"), exec("h(0)"), cont(), unwind()];
+    let (mut r, seen, pauses) = pausing(ev.into_iter().map(Event::Propose).collect(), "pythia().serve()");
+    run_until(&mut r, 9000, |_| results(&seen).len() >= 12);
+    let res: Vec<(u16, u8, u8, Vec<u8>)> = seen.lock().unwrap().iter().filter_map(|q| match q {
+        Request::Result { seq, verdict, value, data } => Some((*seq, *verdict, *value, data.clone())),
+        _ => None,
+    }).collect();
+    let get = |seq: u16| res.iter().find(|r| r.0 == seq).unwrap_or_else(|| panic!("no result for {seq}: {res:?}")).clone();
+    let er = |seq: u16| ExecResult::decode(&get(seq).3).unwrap_or_else(|| panic!("{seq}: {:?}", get(seq)));
+    assert_eq!((get(2).1, get(2).2), (0, honeycrisp::slot::pythia::PAUSED));
+    assert_eq!((er(2).output.as_slice(), er(2).error.as_slice()), (&b"before\n"[..], &b""[..]));
+    let p = pauses.lock().unwrap().clone();
+    assert_eq!(p[0], Some(Pause { trigger: 2, frames: 2, line: 3, class: vec![], message: vec![], function: b"g".to_vec() }));
+    let fr = FramesResult::decode(&get(3).3).unwrap_or_else(|| panic!("FRAMES: {:?}", get(3)));
+    assert_eq!((fr.trigger, fr.total, fr.class.as_slice()), (2, 2, &b""[..]));
+    assert_eq!(fr.frames[0].locals, vec![(b"x".to_vec(), b"int".to_vec(), b"41".to_vec())]);
+    assert_eq!((get(4).1, get(4).2), (1, 6), "unwind: NOT_OFFERED at a breakpoint");
+    assert_eq!(er(5).repr, b"41", "breakpoint() while paused: nothing");
+    assert_eq!((get(7).1, get(7).2), (0, 0), "continue: the EXEC's end");
+    assert_eq!(er(7).output, b"100\n", "x changed in frame 0, then g returned");
+    assert_eq!(er(8).repr, b"42", "serve() carried on");
+    assert_eq!((get(10).1, get(10).2), (0, honeycrisp::slot::pythia::PAUSED), "h(0) pauses");
+    assert_eq!((get(11).1, get(11).2), (1, 6), "continue: NOT_OFFERED at an error");
+    assert_eq!(er(12).error, ZDIV);
+}
+
+/// Mailbox #44.1: continue into code that reaches breakpoint() again
+/// (a loop at the EXEC's top level, a comprehension, a sort's key) pauses
+/// again: the STEER's RESULT says PAUSED, with the output so far as its
+/// ExecResult; the next continue ends the EXEC, every breakpoint() gave
+/// None, and the session goes on.
+#[test]
+fn continue_into_a_second_breakpoint_pauses_again() {
+    for (code, want) in [("r = []\nfor i in range(2):\n    print(i)\n    r.append(breakpoint())", "[None, None]"),
+        ("r = [breakpoint() for i in range(2)]", "[None, None]"),
+        ("r = sorted([2, 1], key=lambda x: (breakpoint(), x)[1])", "[1, 2]")] {
+        let ev = [exec(code), cont(), cont(), eval("r"), eval("6 * 7")];
+        let (mut r, seen, pauses) = pausing(ev.into_iter().map(Event::Propose).collect(), "pythia().serve()");
+        run_until(&mut r, 6000, |_| results(&seen).len() >= 5);
+        let res: Vec<(u16, u8, u8, Vec<u8>)> = seen.lock().unwrap().iter().filter_map(|q| match q {
+            Request::Result { seq, verdict, value, data } => Some((*seq, *verdict, *value, data.clone())),
+            _ => None,
+        }).collect();
+        let er = |i: usize| ExecResult::decode(&res[i].3).unwrap_or_else(|| panic!("{code}: {i}: {:?}", res[i]));
+        assert_eq!((res[0].1, res[0].2), (0, honeycrisp::slot::pythia::PAUSED), "{code}");
+        assert_eq!((res[1].1, res[1].2), (0, honeycrisp::slot::pythia::PAUSED), "{code}: continue, then paused again");
+        assert_eq!(er(1).error, b"", "{code}: a breakpoint's pause has no error");
+        if code.contains("print") {
+            assert_eq!((er(0).output.as_slice(), er(1).output.as_slice()), (&b"0\n"[..], &b"1\n"[..]), "{code}");
+        }
+        assert_eq!((res[2].1, res[2].2, er(2)), (0, 0, ExecResult::default()), "{code}: continue to the end");
+        assert_eq!(er(3).repr, want.as_bytes(), "{code}");
+        assert_eq!(er(4).repr, b"42", "{code}: the session went on");
+        let p = pauses.lock().unwrap().clone();
+        assert_eq!(p.iter().map(|p| p.as_ref().map(|p| p.trigger)).collect::<Vec<_>>(), [Some(2), None, Some(2), None], "{code}");
+    }
+}
+
+/// Mailbox #50.3: the same outside a session, the debugger on: a program's
+/// loop reaches breakpoint() twice; F6's continue runs it on, it pauses
+/// again, and a second F6's continue finishes it with both Nones.
+#[test]
+fn a_programs_second_breakpoint_pauses_again() {
+    let (mut r, seen, pauses) = debugging(vec![Event::Propose(cont()), Event::Propose(cont())]);
+    run_program(&mut r, "r = []\nfor i in range(2):\n    r.append(breakpoint())\nprint(r)\n");
+    assert_eq!(pauses.lock().unwrap().len(), 1);
+    r.m.sys.slots[4].as_mut().unwrap().request_attach();
+    run_until(&mut r, 3000, |_| pauses.lock().unwrap().len() >= 3);
+    r.frames(30);
+    let tx = String::from_utf8_lossy(&r.m.sys.scc.b.tx).into_owned();
+    assert_eq!(tx.matches("Paused: breakpoint() in <module>, line 3").count(), 2, "{tx:?}");
+    r.m.sys.slots[4].as_mut().unwrap().request_attach();
+    run_until(&mut r, 3000, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
+    let tx = String::from_utf8_lossy(&r.m.sys.scc.b.tx).into_owned();
+    assert!(tx.ends_with("[None, None]\n>>> "), "{tx:?}");
+    assert_eq!(results(&seen).len(), 2);
+    assert_eq!(pauses.lock().unwrap().last(), Some(&None));
+}
+
+/// P6b (c), #16: Ctrl-C at a breakpoint() pause raises KeyboardInterrupt
+/// from the call: the frame's finally runs, then >>>.
+#[test]
+fn ctrl_c_at_a_breakpoint_raises_keyboardinterrupt_from_it() {
+    let ev = [exec("def g():\n    try:\n        breakpoint()\n        print('went on')\n    finally:\n        print('finally ran')\n"), exec("g()")];
+    let (mut r, seen, pauses) = pausing(ev.into_iter().map(Event::Propose).collect(), "pythia().serve()");
+    run_until(&mut r, 4000, |_| results(&seen).len() >= 2);
+    r.frames(30);
+    r.press(3);
+    run_until(&mut r, 400, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
+    let tx = String::from_utf8_lossy(&r.m.sys.scc.b.tx).into_owned();
+    assert!(tx.ends_with("finally ran\nKeyboardInterrupt\n>>> ") && !tx.contains("went on"), "{tx:?}");
+    assert_eq!(tx.matches("KeyboardInterrupt").count(), 1, "printed once, after the finally (#44.2): {tx:?}");
+    assert_eq!(pauses.lock().unwrap().last(), Some(&None), "closed");
+}
+
+/// Mailbox #43, #50.2: a pause of an agent's code let go by the user's
+/// Ctrl-C stops that code HARD, as the user's Ctrl-C in an EXEC does (#37):
+/// the breakpoint's KeyboardInterrupt passes an except clause, and the
+/// quiet unwind of an error's pause can't be swallowed by a finally that
+/// loops on. >>> within half a second, both ways.
+#[test]
+fn ctrl_c_at_an_agents_pause_stops_its_code_hard() {
+    for code in ["try:\n    breakpoint()\nexcept KeyboardInterrupt:\n    pass\nwhile True:\n    pass",
+        "def f():\n    while True:\n        try:\n            1 // 0\n        finally:\n            continue\nf()"] {
+        let (mut r, seen, pauses) = pausing(vec![Event::Propose(exec(code))], "pythia().serve()");
+        run_until(&mut r, 4000, |_| results(&seen).len() >= 1);
+        assert_eq!(results(&seen)[0].1, 0);
+        assert!(pauses.lock().unwrap()[0].is_some(), "{code}: paused");
+        r.frames(10);
+        r.press(3);
+        run_until(&mut r, 30, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
+        assert_eq!(pauses.lock().unwrap().last(), Some(&None), "{code}: closed");
+    }
+}
+
+/// Mailbox #55.1: leaving an EXEC's code demotes only a hard TimeoutError.
+/// Any other hard stop (here the next error made hard through ex_mkf, as
+/// vm_poll makes its, while py_inexec is 1 and py_stop 0) stays hard: no
+/// except catches it, serve()'s neither, no RESULT goes out, its line
+/// prints at >>>.
+#[test]
+fn a_hard_stop_leaving_an_exec_is_never_demoted() {
+    let (mut r, seen, _audit) = driving(vec![exec("k = 1"),
+        exec("while True:\n    try:\n        [][0]\n    except IndexError:\n        pass")], "pythia().serve()");
+    run_until(&mut r, 2000, |_| !results(&seen).is_empty());
+    r.frames(30);
+    let img = honeycrisp::asm::assemble(honeycrisp::rom::SOURCE, honeycrisp::rom::ROM_BASE, honeycrisp::rom::ROM_SIZE, 0xFF).unwrap();
+    let flags = img.symbols["EXF_HARD"] | img.symbols["EXF_NOPAUSE"];
+    r.m.sys.write(img.symbols["ex_mkf"], flags as u8);
+    run_until(&mut r, 60, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
+    let tx = String::from_utf8_lossy(&r.m.sys.scc.b.tx).into_owned();
+    assert!(tx.ends_with("IndexError: list index out of range\n>>> "), "{tx:?}");
+    assert_eq!(results(&seen).len(), 1, "no RESULT for it");
+}
+
+/// Mailbox #43: the same when the session ends with the pause open (its
+/// last TOKENS: the driver's done() lets it go): the agent's finally that
+/// loops on is stopped within half a second, and the session ends.
+#[test]
+fn a_session_ending_at_an_agents_pause_stops_its_code_hard() {
+    let f = "def f():\n    while True:\n        try:\n            1 // 0\n        finally:\n            continue\n";
+    let (mut r, seen, pauses) = pausing(vec![Event::Propose(exec(f)), Event::Propose(exec("f()")),
+        Event::Tokens { text: b"bye".to_vec(), last: true }], "pythia().serve()");
+    run_until(&mut r, 4000, |r| String::from_utf8_lossy(&r.m.sys.scc.b.tx).contains("bye"));
+    run_until(&mut r, 40, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
+    let paused = seen.lock().unwrap().iter().any(|q| matches!(q, Request::Result { seq: 2, value, .. } if *value == honeycrisp::slot::pythia::PAUSED));
+    assert!(paused, "f() paused");
+    assert_eq!(pauses.lock().unwrap().last(), Some(&None), "closed");
+    r.sync();
+    assert_eq!(r.exec("print(6 * 7)", 200).unwrap().text, "42\n");
+}
+
+/// Mailbox #50.2: a user's own program paused outside a session keeps an
+/// ordinary KeyboardInterrupt at Ctrl-C (R2 is the user against the agent):
+/// its except clause catches it, and the program goes on.
+#[test]
+fn ctrl_c_at_a_programs_breakpoint_is_catchable() {
+    let (mut r, _seen, pauses) = debugging(vec![]);
+    run_program(&mut r, "try:\n    breakpoint()\nexcept KeyboardInterrupt:\n    print('caught')\nprint('on')\n");
+    assert_eq!(pauses.lock().unwrap().len(), 1);
+    r.press(3);
+    run_until(&mut r, 200, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
+    let tx = String::from_utf8_lossy(&r.m.sys.scc.b.tx).into_owned();
+    assert!(tx.ends_with("let it go)\ncaught\non\n>>> "), "{tx:?}");
+}
+
+/// P6b (c): without Pythia attached, breakpoint() does nothing (a pinned
+/// deviation: CPython's starts pdb).
+#[test]
+fn breakpoint_without_pythia_does_nothing() {
+    let mut r = Repl::boot().unwrap();
+    assert_eq!(r.exec("breakpoint(); print(1)", 200).unwrap().text, "1\n");
+}
+
+fn catch(names: &str) -> Action {
+    Action::Catch { names: names.as_bytes().to_vec() }
+}
+
+/// P6b (c): a CATCH filter pauses at the raise of a matching class (or a
+/// subclass) even when a handler would catch it (trigger 3); unwind hands
+/// it to that handler. Once per exception object (a re-raise of it
+/// doesn't fire); an empty filter clears it; an unknown name is refused.
+#[test]
+fn a_catch_filter_pauses_at_the_raise_and_unwind_hands_it_on() {
+    let f = exec("def f(x):\n    try:\n        return 1 // x\n    except ZeroDivisionError:\n        return 'handled'\n");
+    let again = exec("try:\n    1 // 0\nexcept ZeroDivisionError as e:\n    err = e\ntry:\n    raise err\nexcept ZeroDivisionError:\n    print('again')");
+    let ev = [f, catch("ZeroDivisionError"), exec("print(f(0))"), Action::Frames, unwind(), catch("Nope"),
+        catch(""), exec("print(f(0))"), catch("KeyError ArithmeticError"), again, unwind()];
+    let (mut r, seen, pauses) = pausing(ev.into_iter().map(Event::Propose).collect(), "pythia().serve()");
+    run_until(&mut r, 9000, |_| results(&seen).len() >= 11);
+    let res: Vec<(u16, u8, u8, Vec<u8>)> = seen.lock().unwrap().iter().filter_map(|q| match q {
+        Request::Result { seq, verdict, value, data } => Some((*seq, *verdict, *value, data.clone())),
+        _ => None,
+    }).collect();
+    let get = |seq: u16| res.iter().find(|r| r.0 == seq).unwrap_or_else(|| panic!("no result for {seq}: {res:?}")).clone();
+    let er = |seq: u16| ExecResult::decode(&get(seq).3).unwrap_or_else(|| panic!("{seq}: {:?}", get(seq)));
+    assert_eq!((get(2).1, get(2).2), (0, 0), "CATCH set");
+    assert_eq!((get(3).1, get(3).2), (0, honeycrisp::slot::pythia::PAUSED), "paused at the raise");
+    let p = pauses.lock().unwrap().clone();
+    assert_eq!(p[0], Some(Pause { trigger: 3, frames: 2, line: 3, class: b"ZeroDivisionError".to_vec(),
+        message: b"integer division or modulo by zero".to_vec(), function: b"f".to_vec() }));
+    let fr = FramesResult::decode(&get(4).3).unwrap();
+    assert_eq!((fr.trigger, fr.total), (3, 2));
+    assert_eq!((get(5).1, get(5).2), (0, 0));
+    assert_eq!(er(5).output, b"handled\n", "unwind: the handler caught it");
+    assert_eq!((get(6).1, get(6).2), (1, 7), "an unknown class: refused");
+    assert_eq!((get(7).1, get(7).2), (0, 0), "cleared");
+    assert_eq!((get(8).1, get(8).2, er(8).output.as_slice()), (0, 0, &b"handled\n"[..]), "no pause once cleared");
+    assert_eq!((get(10).1, get(10).2), (0, honeycrisp::slot::pythia::PAUSED), "ArithmeticError's subclass pauses");
+    assert_eq!(er(11).output, b"again\n", "the re-raise of the same object didn't pause");
+    assert_eq!(pauses.lock().unwrap().iter().filter(|p| p.is_some()).count(), 2);
+}
+
+/// Boot with a debugging card (DEBUG b0, `--agent-debug`) proposing
+/// `events` when attached; nothing attached yet.
+fn debugging(events: Vec<Event>) -> (Repl, Seen, Pauses) {
+    let mut r = Repl::boot().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let pauses = Arc::new(Mutex::new(Vec::new()));
+    let script = Script { out: events.into_iter().collect(), answer: vec![], seen: seen.clone() };
+    let card = Pythia::with_backend(4, Box::new(Pausing { script, pauses: pauses.clone() })).with_debugger(true);
+    r.m.sys.insert_card(4, Box::new(card));
+    r.exec("", 100).unwrap();
+    (r, seen, pauses)
+}
+
+const FIN_ZDIV: &str = "def f(x):\n    try:\n        return 1 // x\n    finally:\n        print('fin')\nf(0)\n";
+
+fn run_program(r: &mut Repl, src: &str) {
+    r.load_program(src).unwrap();
+    for c in b"run()\r" {
+        r.press(*c);
+    }
+    r.frames(60);
+}
+
+/// P6b (b), #41: with the debugger on and no session, a program's uncaught
+/// error pauses: the host hears PAUSED (trigger 1), the screen says so,
+/// and the guest waits (not at >>>), nothing unwound. Ctrl-C lets it go:
+/// the finally runs once, the error's line prints, >>>, and the pause
+/// closes. With the debugger off, the error just prints.
+#[test]
+fn an_uncaught_error_pauses_for_the_debugger_and_ctrl_c_lets_it_go() {
+    let (mut r, _seen, pauses) = debugging(vec![]);
+    run_program(&mut r, FIN_ZDIV);
+    let s = String::from_utf8_lossy(&r.m.sys.scc.b.tx).into_owned();
+    assert!(s.ends_with("Paused: ZeroDivisionError: integer division or modulo by zero in f, line 3 (F6: Pythia, Ctrl-C: let it go)\n"), "{s:?}");
+    assert!(!s.contains("fin"), "{s:?}");
+    assert_eq!(pauses.lock().unwrap().clone(), [Some(Pause { trigger: 1, frames: 2, line: 3,
+        class: b"ZeroDivisionError".to_vec(), message: b"integer division or modulo by zero".to_vec(), function: b"f".to_vec() })]);
+    r.press(3);
+    run_until(&mut r, 200, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
+    let tx = String::from_utf8_lossy(&r.m.sys.scc.b.tx).into_owned();
+    assert!(tx.ends_with("fin\nZeroDivisionError: integer division or modulo by zero\n>>> "), "{tx:?}");
+    assert_eq!(pauses.lock().unwrap().last(), Some(&None), "closed");
+    r.sync();
+    assert_eq!(r.exec("print(6 * 7)", 200).unwrap().text, "42\n");
+
+    let mut off = Repl::boot().unwrap();
+    off.m.sys.insert_card(4, Box::new(Pythia::new(4)));
+    off.exec("", 100).unwrap();
+    off.load_program(FIN_ZDIV).unwrap();
+    assert_eq!(off.exec("run()", 300).unwrap().text, "fin\nZeroDivisionError: integer division or modulo by zero\n");
+}
+
+/// P6b (b), #41, #15: F6 starts a session with the pause open (FRAMES, an
+/// EVAL in its frame); a session that ends leaves it open and the guest
+/// waits again; the next F6's unwind answers the STEER with empty data,
+/// closes the pause and ends the session, and the program's raise runs
+/// on to its line and >>>.
+#[test]
+fn f6_sessions_at_a_debugger_pause_and_an_unwind_that_ends_it() {
+    let ev = vec![Event::Propose(Action::Frames), Event::Propose(eval_at(0, "x")), Event::Propose(exec("y = 5")),
+        Event::Tokens { text: b"looked".to_vec(), last: true }, Event::Propose(unwind())];
+    let (mut r, seen, pauses) = debugging(ev);
+    run_program(&mut r, FIN_ZDIV);
+    r.m.sys.slots[4].as_mut().unwrap().request_attach();
+    run_until(&mut r, 3000, |r| String::from_utf8_lossy(&r.m.sys.scc.b.tx).contains("looked"));
+    r.frames(60);
+    let res = results(&seen);
+    let fr = FramesResult::decode(&res[0].2).unwrap();
+    assert_eq!((fr.trigger, fr.total, fr.frames[0].function.as_slice()), (1, 2, &b"f"[..]));
+    assert_eq!(ExecResult::decode(&res[1].2).unwrap().repr, b"0");
+    assert_eq!(ExecResult::decode(&res[2].2).unwrap(), ExecResult::default(), "an EXEC at the globals: the pause stays");
+    assert!(pauses.lock().unwrap().last().unwrap().is_some(), "still open after the session");
+    let tx = String::from_utf8_lossy(&r.m.sys.scc.b.tx).into_owned();
+    assert_eq!(tx.matches("(F6: Pythia, Ctrl-C: let it go)").count(), 2, "waiting again: {tx:?}");
+    assert!(!tx.ends_with(">>> ") && !tx.contains("fin\n"), "{tx:?}");
+    r.m.sys.slots[4].as_mut().unwrap().request_attach();
+    run_until(&mut r, 3000, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
+    let res = results(&seen);
+    assert_eq!((res[3].1, res[3].2.as_slice()), (0, &b""[..]), "the STEER: empty data, the program went on");
+    assert!(seen.lock().unwrap().contains(&Request::Cancel));
+    assert_eq!(pauses.lock().unwrap().last(), Some(&None));
+    let tx = String::from_utf8_lossy(&r.m.sys.scc.b.tx).into_owned();
+    assert!(tx.ends_with("fin\nZeroDivisionError: integer division or modulo by zero\n>>> "), "{tx:?}");
+    r.sync();
+    assert_eq!(r.exec("print(y)", 200).unwrap().text, "5\n");
+}
+
+/// P6b (c) outside a session, the debugger on: breakpoint() in a program
+/// pauses and waits (trigger 2); F6's continue answers the STEER with
+/// empty data, ends the session, and the program goes on from the call
+/// with what the agent changed. Debugger off: breakpoint() does nothing.
+#[test]
+fn a_programs_breakpoint_waits_for_f6_and_continue_goes_on() {
+    let prog = "def g():\n    x = 41\n    breakpoint()\n    print('after', x)\ng()\n";
+    let (mut r, seen, pauses) = debugging(vec![Event::Propose(eval_at(0, "x")), Event::Propose(exec_at(0, "x = 1")),
+        Event::Propose(cont())]);
+    run_program(&mut r, prog);
+    let tx = String::from_utf8_lossy(&r.m.sys.scc.b.tx).into_owned();
+    assert!(tx.ends_with("Paused: breakpoint() in g, line 3 (F6: Pythia, Ctrl-C: let it go)\n"), "{tx:?}");
+    assert_eq!(pauses.lock().unwrap()[0].as_ref().map(|p| p.trigger), Some(2));
+    r.m.sys.slots[4].as_mut().unwrap().request_attach();
+    run_until(&mut r, 3000, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
+    let res = results(&seen);
+    assert_eq!(ExecResult::decode(&res[0].2).unwrap().repr, b"41");
+    assert_eq!((res[2].1, res[2].2.as_slice()), (0, &b""[..]), "continue: empty data, the program went on");
+    assert!(seen.lock().unwrap().contains(&Request::Cancel));
+    assert_eq!(pauses.lock().unwrap().last(), Some(&None));
+    let tx = String::from_utf8_lossy(&r.m.sys.scc.b.tx).into_owned();
+    assert!(tx.ends_with("after 1\n>>> "), "{tx:?}");
+
+    let mut off = Repl::boot().unwrap();
+    off.m.sys.insert_card(4, Box::new(Pythia::new(4)));
+    off.exec("", 100).unwrap();
+    off.load_program(prog).unwrap();
+    assert_eq!(off.exec("run()", 300).unwrap().text, "after 41\n");
+}
+
+/// P6b (c) outside a session: Ctrl-C at a program's breakpoint raises
+/// KeyboardInterrupt from the call (#16): its finally runs, the line
+/// prints, >>>.
+#[test]
+fn ctrl_c_at_a_programs_breakpoint_raises_keyboardinterrupt() {
+    let (mut r, _seen, pauses) = debugging(vec![]);
+    run_program(&mut r, "def g():\n    try:\n        breakpoint()\n        print('went on')\n    finally:\n        print('fin')\ng()\n");
+    r.press(3);
+    run_until(&mut r, 200, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
+    let tx = String::from_utf8_lossy(&r.m.sys.scc.b.tx).into_owned();
+    assert!(tx.ends_with("(F6: Pythia, Ctrl-C: let it go)\nfin\nKeyboardInterrupt\n>>> "), "{tx:?}");
+    assert_eq!(pauses.lock().unwrap().last(), Some(&None));
+}
+
+/// Mailbox #51: a CATCH filter lasts only for the session that set it. Set
+/// in one session, it's gone when that session ends: at >>> with the
+/// debugger on, a later program's raise of that class, caught by its
+/// handler, doesn't pause.
+#[test]
+fn a_catch_filter_ends_with_its_session() {
+    let (mut r, seen, pauses) = debugging(vec![Event::Propose(catch("KeyError ZeroDivisionError")),
+        Event::Tokens { text: b"set".to_vec(), last: true }]);
+    r.m.sys.slots[4].as_mut().unwrap().request_attach();
+    run_until(&mut r, 3000, |r| String::from_utf8_lossy(&r.m.sys.scc.b.tx).contains("set"));
+    run_until(&mut r, 200, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
+    assert_eq!(results(&seen)[0].1, 0, "CATCH set");
+    run_program(&mut r, "try:\n    {}['x']\nexcept KeyError:\n    print('handled')\n");
+    run_until(&mut r, 200, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
+    let tx = String::from_utf8_lossy(&r.m.sys.scc.b.tx).into_owned();
+    assert!(tx.ends_with("handled\n>>> "), "{tx:?}");
+    assert!(pauses.lock().unwrap().is_empty(), "no pause: {:?}", pauses.lock().unwrap());
+}
+
+/// Mailbox #43.2, #50.1: the driver's code is marked (CF_DRIVER) and hidden
+/// from pauses, as the prelude's is: at >>> with the debugger on, an error
+/// inside the driver (its state() calling a peek the user rebound) prints
+/// as it is and never pauses.
+#[test]
+fn an_error_in_the_drivers_code_never_pauses() {
+    let (mut r, _seen, pauses) = debugging(vec![]);
+    r.exec("peek = 0", 100).unwrap();
+    let out = r.exec("pythia().state()", 1200).unwrap().text;
+    assert_eq!(out, "TypeError: 'int' object is not callable\n");
+    assert!(pauses.lock().unwrap().is_empty(), "no pause: {:?}", pauses.lock().unwrap());
+}
+
+/// A backend as Pausing whose one log keeps the order of what it hears:
+/// "open", "close", "result <seq>", "cancel".
+struct Ordered {
+    script: Script,
+    log: Arc<Mutex<Vec<String>>>,
+}
+
+impl Backend for Ordered {
+    fn submit(&mut self, req: Request) {
+        match &req {
+            Request::Result { seq, .. } => self.log.lock().unwrap().push(format!("result {seq}")),
+            Request::Cancel => self.log.lock().unwrap().push("cancel".into()),
+            _ => {}
+        }
+        self.script.submit(req)
+    }
+    fn poll(&mut self) -> Option<Event> { self.script.poll() }
+    fn pause(&mut self, p: Option<&Pause>) { self.log.lock().unwrap().push(if p.is_some() { "open" } else { "close" }.into()); }
+    fn reset(&mut self) {}
+}
+
+/// Mailbox #49, #50.4: a steer of a pause outside a session ends it in one
+/// order, the general rule's: the PAUSED close, then the STEER's RESULT
+/// (empty), then CANCEL. For unwind and continue alike.
+#[test]
+fn a_steer_outside_a_session_closes_then_answers_then_cancels() {
+    for (prog, steer) in [(FIN_ZDIV, unwind()), ("breakpoint()\nprint('on')\n", cont())] {
+        let mut r = Repl::boot().unwrap();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let script = Script { out: [Event::Propose(Action::Frames), Event::Propose(steer)].into_iter().collect(),
+            answer: vec![], seen: Arc::new(Mutex::new(Vec::new())) };
+        let card = Pythia::with_backend(4, Box::new(Ordered { script, log: log.clone() })).with_debugger(true);
+        r.m.sys.insert_card(4, Box::new(card));
+        r.exec("", 100).unwrap();
+        run_program(&mut r, prog);
+        r.m.sys.slots[4].as_mut().unwrap().request_attach();
+        run_until(&mut r, 3000, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
+        assert_eq!(log.lock().unwrap().clone(), ["open", "result 1", "close", "result 2", "cancel"], "{prog:?}");
+    }
+}
+
+/// Mailbox #68.1: px_hidden's CF_DRIVER itself: with the debugger on and
+/// peek rebound to breakpoint, pythia().state() calls breakpoint() from
+/// the driver's mode(), and it doesn't pause there (a driver frame); the
+/// error that follows is the driver's own and doesn't pause either.
+#[test]
+fn breakpoint_in_the_drivers_code_never_pauses() {
+    let (mut r, _seen, pauses) = debugging(vec![]);
+    r.exec("peek = breakpoint", 100).unwrap();
+    let out = r.exec("pythia().state()", 1200).unwrap().text;
+    assert!(out.starts_with("TypeError"), "{out:?}");
+    assert!(pauses.lock().unwrap().is_empty(), "no pause: {:?}", pauses.lock().unwrap());
+}
+
+/// Mailbox #68.2: py_endsess clears the CATCH filter too (the F6 session
+/// that a steer outside a session ends): CATCH KeyError set at a (b)
+/// pause, unwind ends the session and the program runs on; then at >>>
+/// a caught {}['x'] doesn't pause.
+#[test]
+fn a_catch_filter_ends_with_an_f6_session_a_steer_ends() {
+    let (mut r, seen, pauses) = debugging(vec![Event::Propose(catch("KeyError")), Event::Propose(unwind())]);
+    run_program(&mut r, FIN_ZDIV);
+    r.m.sys.slots[4].as_mut().unwrap().request_attach();
+    run_until(&mut r, 3000, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
+    assert_eq!(results(&seen)[0].1, 0, "CATCH set");
+    run_program(&mut r, "try:\n    {}['x']\nexcept KeyError:\n    print('handled')\n");
+    run_until(&mut r, 200, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
+    assert!(String::from_utf8_lossy(&r.m.sys.scc.b.tx).ends_with("handled\n>>> "));
+    assert_eq!(pauses.lock().unwrap().iter().filter(|p| p.is_some()).count(), 1, "only the program's first pause");
+}
+
+/// Mailbox #50.5: px_agent writes nothing, and a pause's boundary outside
+/// an EXEC is the base whatever py_drv still says: after an F6 session
+/// whose EXEC set it, a program's breakpoint() pauses (trigger 2, frames
+/// counted to the program's base), and Ctrl-C lets it go.
+#[test]
+fn a_past_sessions_driver_frame_never_bounds_a_programs_pause() {
+    let (mut r, seen, pauses) = debugging(vec![Event::Propose(exec("q = 1")), Event::Tokens { text: b"ok".to_vec(), last: true }]);
+    r.m.sys.slots[4].as_mut().unwrap().request_attach();
+    run_until(&mut r, 3000, |r| String::from_utf8_lossy(&r.m.sys.scc.b.tx).contains("ok"));
+    run_until(&mut r, 200, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
+    assert_eq!(results(&seen).len(), 1, "the EXEC ran (py_drv set)");
+    run_program(&mut r, "def g():\n    breakpoint()\ng()\n");
+    let p = pauses.lock().unwrap().clone();
+    assert_eq!(p.last().unwrap().as_ref().map(|p| (p.trigger, p.frames)), Some((2, 2)), "{p:?}");
+    r.press(3);
+    run_until(&mut r, 200, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
+    assert_eq!(pauses.lock().unwrap().last(), Some(&None));
+}
+
+/// Mailbox #17: a session cut short at a (b) pause lets it go and the
+/// host hears it close (the card's pause is None at >>>): the user's
+/// Ctrl-C while the driver still loads, and while the session runs (an
+/// error in the driver's own code takes that path too).
+#[test]
+fn a_session_cut_short_at_a_debugger_pause_closes_it() {
+    let (mut r, _seen, pauses) = debugging(vec![]);
+    for live in [false, true] {
+        r.sync();
+        run_program(&mut r, FIN_ZDIV);
+        assert!(pauses.lock().unwrap().last().unwrap().is_some());
+        r.m.sys.slots[4].as_mut().unwrap().request_attach();
+        if live {
+            run_until(&mut r, 3000, |r| r.m.sys.read(0x00_C02D) & 0x10 != 0);
+            r.frames(10);
+        } else {
+            r.frames(5);
+        }
+        r.press(3);
+        run_until(&mut r, 3000, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
+        let tx = String::from_utf8_lossy(&r.m.sys.scc.b.tx).into_owned();
+        assert!(tx.ends_with("fin\nZeroDivisionError: integer division or modulo by zero\n>>> "), "{live}: {tx:?}");
+        assert_eq!(pauses.lock().unwrap().last(), Some(&None), "{live}");
+    }
+}
+
+/// U4: serve() catches an EXEC's error itself (try/except around
+/// <py>(EXEC)) and goes on, never restarted: each of 100 failing EXECs
+/// (a raise caught by nothing in its code, a SyntaxError, a MemoryError's
+/// cousin never pausing) is its error's line, and the lowest native S is
+/// one failure's.
+#[test]
+fn serve_catches_each_execs_error_and_goes_on() {
+    let lowest = |n: usize| {
+        let mut ev = vec![catch("")];
+        for i in 0..n {
+            ev.push(match i % 2 { 0 => exec("[][0]"), _ => exec("1 +") });
+        }
+        ev.push(eval("6 * 7"));
+        let (mut r, seen, _) = pausing(ev.into_iter().map(Event::Propose).collect(), "pythia().serve()");
+        let mut low = 0xFFFFu16;
+        for _ in 0..60000 {
+            r.m.run_frame();
+            if !r.m.cpu.e && r.m.cpu.s >= 0x0900 {
+                low = low.min(r.m.cpu.s);
+            }
+            if results(&seen).len() >= n + 2 {
+                break;
+            }
+        }
+        let res = results(&seen);
+        assert_eq!(ExecResult::decode(&res[n + 1].2).unwrap().repr, b"42");
+        low
+    };
+    let (one, hundred) = (lowest(2), lowest(100));
+    assert!(hundred + 16 >= one, "lowest S: {one:04X} after two, {hundred:04X} after a hundred");
+}
+
+// ---- P6c: steering (return, raise, retry) ------------------------------------
+
+use honeycrisp::slot::pythia::{NOT_APPLIED, STEER_CANCELLED};
+
+fn steer(act: SteerAct, frame: u16, src: &str) -> Action {
+    Action::Steer { act, frame, source: src.as_bytes().to_vec() }
+}
+
+/// Run `ev` under serve(); (seq, verdict, value, data) of every RESULT.
+fn steered(ev: Vec<Action>, n: usize) -> (Vec<(u16, u8, u8, Vec<u8>)>, Pauses, Repl) {
+    let (mut r, seen, pauses) = pausing(ev.into_iter().map(Event::Propose).collect(), "pythia().serve()");
+    run_until(&mut r, 12000, |_| results(&seen).len() >= n);
+    let res = seen.lock().unwrap().iter().filter_map(|q| match q {
+        Request::Result { seq, verdict, value, data } => Some((*seq, *verdict, *value, data.clone())),
+        _ => None,
+    }).collect();
+    (res, pauses, r)
+}
+
+fn er(res: &[(u16, u8, u8, Vec<u8>)], seq: u16) -> ExecResult {
+    let r = res.iter().find(|r| r.0 == seq).unwrap_or_else(|| panic!("no result for {seq}: {res:?}"));
+    ExecResult::decode(&r.3).unwrap_or_else(|| panic!("{seq}: {r:?}"))
+}
+
+fn value(res: &[(u16, u8, u8, Vec<u8>)], seq: u16) -> (u8, u8) {
+    let r = res.iter().find(|r| r.0 == seq).unwrap_or_else(|| panic!("no result for {seq}: {res:?}"));
+    (r.1, r.2)
+}
+
+const F_DIV: &str = "def f(x):\n    return 1 // x\n";
+
+/// Verification 5, steering: `return 0 1` makes the call give 1;
+/// `exec x = 5` in frame 0 then `retry 0` makes f give 1 // 5; `raise 1
+/// ValueError('no')` is caught by the try around the call (frame 1, the
+/// EXEC's code). Each STEER's RESULT is the resumed EXEC's end (value 0),
+/// the pause closes, and the session goes on. (With an except clause
+/// around the call, the ZeroDivisionError isn't uncaught in f, so it
+/// pauses at its raise through a catch filter: Definitions 1. Uncaught, it
+/// would pause at the except's re-raise, with f already gone.)
+#[test]
+fn p6c_return_retry_and_raise_land_in_their_frames() {
+    let ev = vec![exec(F_DIV), exec("r = f(0)"), steer(SteerAct::Return, 0, "1"), eval("r"),
+        exec("r = f(0)"), exec_at(0, "x = 5"), steer(SteerAct::Retry, 0, ""), eval("r"),
+        catch("ZeroDivisionError"),
+        exec("try:\n    r = f(0)\nexcept ValueError as e:\n    r = 'caught ' + str(e)"), steer(SteerAct::Raise, 1, "ValueError('no')"), eval("r"),
+        catch(""), eval("6 * 7")];
+    let (res, pauses, _) = steered(ev, 14);
+    assert_eq!(value(&res, 3), (0, 0), "return 0 1: the EXEC's end");
+    assert_eq!(er(&res, 4).repr, b"1");
+    assert_eq!(value(&res, 7), (0, 0), "retry 0");
+    assert_eq!(er(&res, 8).repr, b"0", "1 // 5");
+    assert_eq!(value(&res, 10), (0, honeycrisp::slot::pythia::PAUSED), "paused at the raise in f (the filter)");
+    assert_eq!(value(&res, 11), (0, 0), "raise 1");
+    assert_eq!(er(&res, 12).repr, b"'caught no'");
+    assert_eq!(er(&res, 14).repr, b"42");
+    let p = pauses.lock().unwrap().clone();
+    assert_eq!(p.iter().filter(|p| p.is_some()).count(), 3);
+    assert_eq!(p.last(), Some(&None));
+}
+
+/// Verification 5 and #63: finallys in discarded frames run exactly once,
+/// frame N's own finally runs before its return, and retry runs N's own
+/// finally before it starts again (and again when the retried run
+/// returns).
+#[test]
+fn p6c_finallys_run_once_and_ns_own_before_return_and_retry() {
+    let ev = vec![exec("log = []\ndef f(x):\n    try:\n        return 1 // x\n    finally:\n        log.append('f')\ndef g(x):\n    try:\n        return f(x) + 100\n    finally:\n        log.append('g')\n"),
+        exec("r = g(0)"), steer(SteerAct::Return, 1, "9"), eval("(r, log)"),
+        exec("log = []\nr = f(0)"), exec_at(0, "x = 5"), steer(SteerAct::Retry, 0, ""), eval("(r, log)")];
+    let (res, _, _) = steered(ev, 8);
+    assert_eq!(er(&res, 4).repr, b"(9, ['f', 'g'])");
+    assert_eq!(er(&res, 8).repr, b"(0, ['f', 'f'])");
+}
+
+/// Mailbox #56 (a): a bare raise in a discarded frame's finally continues
+/// the steer: `return 1 9` still lands, and the finally ran once.
+/// (b): a raise of a different exception there replaces it: ordinary
+/// handlers apply, its context is the original, and the original's flags
+/// are as they were (it can be raised and caught, and later, raised
+/// bare, it pauses). (c): a StopIteration paused in a generator's body,
+/// returned past from the frame above: no RuntimeError (PEP 479 lets the
+/// token through).
+#[test]
+fn p6c_the_token_through_finallys_and_generators() {
+    let ev = vec![exec("log = []\ndef f():\n    try:\n        1 // 0\n    finally:\n        log.append(1)\n        raise\ndef g():\n    return f() + 100\n"),
+        exec("r = g()"), steer(SteerAct::Return, 1, "9"), eval("(r, log)"),
+        exec("def f2():\n    try:\n        1 // 0\n    finally:\n        raise ValueError('v')\ndef g2():\n    global c\n    try:\n        f2()\n    except ValueError as v:\n        c = v.__context__\n        return 7\n"),
+        catch("ZeroDivisionError"), exec("r = g2()"), steer(SteerAct::Return, 1, "9"),
+        exec("try:\n    raise c\nexcept ZeroDivisionError:\n    ok = 1"), eval("(r, ok)"),
+        catch(""), exec("raise c"), unwind(),
+        exec("def gen():\n    raise StopIteration\n    yield 1\ndef h():\n    return next(gen())\n"), exec("r = h()"),
+        steer(SteerAct::Return, 1, "5"), eval("r")];
+    let (res, pauses, _) = steered(ev, 17);
+    assert_eq!(er(&res, 4).repr, b"(9, [1])", "#56 (a)");
+    assert_eq!(value(&res, 7), (0, honeycrisp::slot::pythia::PAUSED), "the filter's pause");
+    assert_eq!(value(&res, 8), (0, 0), "#56 (b): replaced, the code went on");
+    assert_eq!(er(&res, 10).repr, b"(7, 1)");
+    assert_eq!(value(&res, 12), (0, honeycrisp::slot::pythia::PAUSED), "raise c pauses: no flag left on it");
+    assert_eq!(er(&res, 13).error, b"ZeroDivisionError: integer division or modulo by zero");
+    assert_eq!(value(&res, 15), (0, honeycrisp::slot::pythia::PAUSED), "a StopIteration in gen()");
+    assert_eq!(value(&res, 16), (0, 0), "#56 (c)");
+    assert_eq!(er(&res, 17).repr, b"5", "no RuntimeError");
+    assert_eq!(pauses.lock().unwrap().last(), Some(&None));
+}
+
+/// Mailbox #70.1: an explicit `raise obj` is fresh, even of the paused
+/// object: once a finally has replaced the steer, `raise v.__context__`
+/// (the token itself) doesn't bring it back; h's own except catches it.
+#[test]
+fn p6c_an_explicit_raise_of_the_token_is_fresh() {
+    let ev = vec![exec("def f():\n    try:\n        1 // 0\n    finally:\n        raise ValueError('v')\ndef g():\n    try:\n        f()\n    except ValueError as v:\n        raise v.__context__\ndef h():\n    try:\n        return g()\n    except ZeroDivisionError:\n        return 'fresh'\n"),
+        catch("ZeroDivisionError"), exec("r = h()"), steer(SteerAct::Return, 2, "9"), eval("r")];
+    let (res, _, _) = steered(ev, 5);
+    assert_eq!(value(&res, 3), (0, honeycrisp::slot::pythia::PAUSED), "paused at the raise in f");
+    assert_eq!(value(&res, 4), (0, 0));
+    assert_eq!(er(&res, 5).repr, b"'fresh'", "not the steered 9");
+}
+
+/// Mailbox #74: an exception raised and caught inside a discarded frame's
+/// finally (there, or in a callee of it) doesn't end the steer: the
+/// finally's end carries the token on, and `return 1 9` lands.
+#[test]
+fn p6c_an_exception_handled_inside_a_finally_leaves_the_steer_going() {
+    let ev = vec![exec("log = []\ndef f():\n    try:\n        1 // 0\n    finally:\n        try:\n            {}['k']\n        except KeyError:\n            log.append('k')\n        log.append('f')\ndef g():\n    return f() + 100\n"),
+        exec("r = g()"), steer(SteerAct::Return, 1, "9"), eval("(r, log)"),
+        exec("log = []\ndef k():\n    try:\n        {}['k']\n    except KeyError:\n        log.append('k')\ndef f():\n    try:\n        1 // 0\n    finally:\n        k()\n        log.append('f')\n"),
+        exec("r = g()"), steer(SteerAct::Return, 1, "9"), eval("(r, log)")];
+    let (res, _, _) = steered(ev, 8);
+    assert_eq!(value(&res, 2), (0, honeycrisp::slot::pythia::PAUSED));
+    assert_eq!(value(&res, 3), (0, 0));
+    assert_eq!(er(&res, 4).repr, b"(9, ['k', 'f'])", "in the finally");
+    assert_eq!(value(&res, 7), (0, 0));
+    assert_eq!(er(&res, 8).repr, b"(9, ['k', 'f'])", "in a callee of it");
+}
+
+/// Reviewer on #70: retry of a frame paused inside an except body
+/// restarts it with the exception state of its entry. The token passes
+/// N's own cleanups first, which give back what the handler was handling,
+/// so a bare raise at the retried entry has nothing to re-raise.
+#[test]
+fn p6c_retry_from_inside_an_except_body_restores_the_handled_exception() {
+    let ev = vec![exec("def f(x):\n    if x:\n        raise\n    try:\n        1 // 0\n    except ZeroDivisionError:\n        return 1 // x\n"),
+        exec("r = f(0)"), exec_at(0, "x = 1"), steer(SteerAct::Retry, 0, ""), unwind()];
+    let (res, _, _) = steered(ev, 5);
+    assert_eq!(value(&res, 2), (0, honeycrisp::slot::pythia::PAUSED), "paused in the except body");
+    assert_eq!(value(&res, 4), (0, honeycrisp::slot::pythia::PAUSED), "the retried f raised again");
+    assert_eq!(er(&res, 4).error, b"RuntimeError: No active exception to reraise");
+    assert_eq!(er(&res, 5).error, b"RuntimeError: No active exception to reraise");
+}
+
+/// #70.2, reachable: landing tests the token's identity, not only that it
+/// is armed. A generator resumed from a discarded finally runs with its
+/// own handled exception (here a KeyError), so a fresh raise there isn't
+/// raised while the token is the exception being handled: nothing
+/// disarms it. With an except clause (of another class) around the call,
+/// the ValueError isn't uncaught at its raise, so it unwinds: it escapes
+/// the finally with the token still armed and reaches N, where it must
+/// go past as itself (it pauses at the clause's re-raise), not land
+/// `return 1 9`. (f pauses at its raise through a catch filter, as the
+/// except clause would keep it from being uncaught.)
+#[test]
+fn p6c_an_exception_from_a_generator_in_a_finally_never_lands() {
+    let ev = vec![exec("def gen():\n    try:\n        raise KeyError('g')\n    except KeyError:\n        yield 1\n        raise ValueError('v')\nit = gen()\nnext(it)\ndef f():\n    try:\n        1 // 0\n    finally:\n        next(it)\ndef g():\n    return f() + 100\n"),
+        catch("ZeroDivisionError"), exec("try:\n    s = g()\nexcept KeyError:\n    pass"), steer(SteerAct::Return, 1, "9"), eval("s")];
+    let (res, _, _) = steered(ev, 5);
+    assert_eq!(value(&res, 3), (0, honeycrisp::slot::pythia::PAUSED), "the filter's pause in f");
+    assert_eq!(value(&res, 4), (0, honeycrisp::slot::pythia::PAUSED), "the ValueError went past g and paused");
+    assert_eq!(er(&res, 4).error, b"ValueError: v");
+    assert_eq!(er(&res, 5).error, b"NameError: name 's' is not defined", "no landing: s never set");
+}
+
+/// Mailbox #62, #63: a steer whose expression raises is NOT_APPLIED (b0 and
+/// b2: the pause stays open, nothing discarded, no finally run), its data
+/// the expression's error; a finally that returns in a discarded frame
+/// CANCELS the steer (b1), and the code goes on from there.
+#[test]
+fn p6c_not_applied_and_cancelled() {
+    let ev = vec![exec("log = []\ndef f(x):\n    log.append(0)\n    try:\n        return 1 // x\n    finally:\n        log.append('f')\n"),
+        exec("r = f(0)"), steer(SteerAct::Return, 0, "undefined_name"), eval("log"), unwind(),
+        exec("def f3():\n    try:\n        1 // 0\n    finally:\n        return 42\ndef g3():\n    return f3() + 100\n"),
+        exec("r = g3()"), steer(SteerAct::Return, 1, "9"), eval("r")];
+    let (res, pauses, _) = steered(ev, 9);
+    assert_eq!(value(&res, 3), (0, honeycrisp::slot::pythia::PAUSED | NOT_APPLIED));
+    assert_eq!(er(&res, 3).error, b"NameError: name 'undefined_name' is not defined");
+    assert_eq!(er(&res, 4).repr, b"[0]", "f's finally hasn't run");
+    assert_eq!(er(&res, 5).error, ZDIV, "the pause was still open: unwind");
+    assert_eq!(value(&res, 8), (0, STEER_CANCELLED));
+    assert_eq!(er(&res, 9).repr, b"142");
+    assert_eq!(pauses.lock().unwrap().iter().filter(|p| p.is_some()).count(), 2);
+}
+
+/// P6c refusals: at a breakpoint, return/raise/retry are NOT_OFFERED (6);
+/// retry of the base frame or a generator's frame is NOT_OFFERED; a frame
+/// past the last is NO_SUCH_FRAME (5); raise of something that isn't an
+/// exception is NOT_APPLIED (its TypeError), the pause still open.
+#[test]
+fn p6c_refusals() {
+    let ev = vec![exec("def b():\n    breakpoint()\n"), exec("b()"), steer(SteerAct::Return, 0, "1"), cont(),
+        exec(F_DIV), exec("r = f(0)"), steer(SteerAct::Retry, 1, ""), steer(SteerAct::Return, 2, "1"),
+        steer(SteerAct::Raise, 0, "5"), unwind(),
+        exec("def gen():\n    yield 1 // 0\n"), exec("r = list(gen())"), steer(SteerAct::Retry, 0, ""), unwind()];
+    let (res, _, _) = steered(ev, 14);
+    assert_eq!(value(&res, 3), (1, 6), "return at a breakpoint");
+    assert_eq!(value(&res, 7), (1, 6), "retry of the base frame");
+    assert_eq!(value(&res, 8), (1, 5), "no frame 2");
+    assert_eq!(value(&res, 9), (0, honeycrisp::slot::pythia::PAUSED | NOT_APPLIED));
+    assert_eq!(er(&res, 9).error, b"TypeError: exceptions must derive from BaseException");
+    assert_eq!(er(&res, 10).error, ZDIV, "still open");
+    assert_eq!(value(&res, 13), (1, 6), "retry of a generator's frame");
+}
+
+/// P6c outside a session: at a program's (b) pause, F6's `return 0 7`
+/// makes f give 7 (its finally runs), the STEER is answered with empty
+/// data, and the program goes on.
+#[test]
+fn p6c_a_steer_of_a_programs_pause() {
+    let (mut r, seen, pauses) = debugging(vec![Event::Propose(steer(SteerAct::Return, 0, "7"))]);
+    run_program(&mut r, "def f(x):\n    try:\n        return 1 // x\n    finally:\n        print('fin')\nprint(f(0))\n");
+    r.m.sys.slots[4].as_mut().unwrap().request_attach();
+    run_until(&mut r, 3000, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
+    let tx = String::from_utf8_lossy(&r.m.sys.scc.b.tx).into_owned();
+    assert!(tx.ends_with("let it go)\nfin\n7\n>>> "), "{tx:?}");
+    assert_eq!((results(&seen)[0].1, results(&seen)[0].2.as_slice()), (0, &b""[..]));
+    assert_eq!(pauses.lock().unwrap().last(), Some(&None));
 }

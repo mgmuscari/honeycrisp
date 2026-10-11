@@ -13,10 +13,4 @@ CP_BANK    = $FD
 
 ; cp_compile for $FE's callers (the REPL, run()).
 ; Entry A16 I16; exit A16 I16; as cp_compile.
-cp_compile_l:
-        phb
-        phk
-        plb
-        jsr cp_compile
-        plb
-        rtl
+        LONG cp_compile_l, cp_compile

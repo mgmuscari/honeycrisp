@@ -12,9 +12,9 @@
 ; (py_live) selects the card in $C02D and has vm_poll watch its KILLED
 ; bit, so KILL stops any running code as Ctrl-C does. While an EXEC's or
 ; EVAL's code runs (py_inexec, from <py>(EXEC) to its PYDONE), what it
-; prints is also kept (the capture, pl_tab's PL_PYBUF) and an error in it
-; becomes its result (py_report), after which serve() starts again: the
-; one hook, until T3's try/except.
+; prints is also kept (the capture, pl_tab's PL_PYBUF). An error that
+; leaves its code ends the EXEC there (unwind.s ex_leftexec), and
+; serve()'s except makes it the result (<py>(PY_EXERR)).
 ;
 ; Like strings.s it runs with DBR = $FC, reaches $FE through seam.s's
 ; long veneers, and keeps its messages in $FE (calls.s).
@@ -110,7 +110,7 @@ ex_code:
 @str:   pla                     ; (the message)
         stz m1                  ; m1: leading blanks to skip (eval strips
         lda 1,s                 ; spaces and tabs, as CPython's does)
-        and #$7FFF
+        and #$FFFF-CU_PYDONE-CU_PYVAL
         cmp #CU_EVAL
         bne @cp
         ldy #4
@@ -280,9 +280,24 @@ PY_SEND    = 9              ; (op, payload) a request
 PY_GLOBALS = 10             ; () [(name, value)] of the session's globals
 PY_LASTOUT = 11             ; () what the last EXEC printed
 PY_REPR    = 12             ; (value) its repr, cut at 60 characters (STATE's)
-PY_OPS     = 13
+PY_PAUSE   = 13             ; () None, or the open pause (pause.s)
+PY_FRAME   = 14             ; (i) its frame i
+PY_STEER   = 15             ; (act, seq, frame, value) steer it: (value, ExecResult)
+PY_CATCH   = 16             ; (names) the CATCH filter: True, or None
+PY_EXERR   = 17             ; (e) the ExecResult of an EXEC e ended
+PY_EVALV   = 18             ; (source, seq, frame) as PY_EVAL, but its value
+                            ; (a steer's <expr>, P6c), not its repr
+PY_OPS     = 19
 
-bi_py:  lda bi_argc
+; Gate 1 (mailbox #46): while an agent's code runs (builtins.s
+; py_agent_code), every <py> call is refused, so its code can't reach the
+; driver (ask(), agent(), serve(), state() or any later one) by any path.
+bi_py:  jsl py_agent_code_l     ; (A survives the veneer; Z doesn't)
+        cmp #0
+        beq @ok
+        ldx #e_pydrv & $FFFF
+        jml ts_raise_l
+@ok:    lda bi_argc
         beq @bad
         lda #0
         jsr fc_arg
@@ -302,7 +317,9 @@ py_ops: .word py_ns & $FFFF, py_load & $FFFF, py_set & $FFFF
         .word py_attach & $FFFF, py_detach & $FFFF, py_ex & $FFFF
         .word py_ev & $FFFF, py_result & $FFFF, py_wait & $FFFF
         .word py_send & $FFFF, py_globals & $FFFF, py_lastout & $FFFF
-        .word py_repr & $FFFF
+        .word py_repr & $FFFF, py_pause & $FFFF, py_frame & $FFFF
+        .word py_steer & $FFFF, py_catch & $FFFF, py_exerr & $FFFF
+        .word py_evv & $FFFF
         .assert * - py_ops = PY_OPS * 2, "a <py> op without its routine"
 
 py_ns:  lda f:pl_tab+PL_PYNS*4+2
@@ -318,8 +335,8 @@ py_none:
         rts
 
 py_load:
-        lda ts_flags            ; (its <names> are names)
-        ora #TSF_PRELUDE
+        lda ts_flags            ; (its <names> are names; its code is the
+        ora #TSF_PRELUDE|TSF_DRIVER ; driver's, CF_DRIVER: pause.s)
         sta ts_flags
         lda #py_driver & $FFFF
         sta p1
@@ -328,7 +345,7 @@ py_load:
         lda #CU_MODULE
         jsl cp_compile_l
         lda ts_flags
-        and #$FFFF-TSF_PRELUDE
+        and #$FFFF-TSF_PRELUDE-TSF_DRIVER
         sta ts_flags
         jmp ex_tail
 
@@ -385,8 +402,12 @@ py_detach:
         bne @on
         jmp py_none
 @on:
+        lda #1                  ; (a pause outside a session waits again:
+        sta f:pz_back           ; repl.s py_atprompt)
         lda #$0000
         sta f:py_live
+        sta f:py_cmask          ; (a CATCH filter ends with its session:
+        sta f:py_cmask+2        ; mailbox #51)
         M8
         lda f:py_c2d
         sta f:PY_C02D
@@ -394,10 +415,24 @@ py_detach:
         jmp py_none
 
 ; (source, seq): run it, its output captured, an error in it its result.
-py_ex:  lda #CU_MODULE|CU_PYDONE  ; T3-HOOK
+; Its code is compiled before py_inexec is set: a compile error is the
+; driver's to catch (Gate 1). That rests on "the compile never polls"
+; (mailbox #60, pinned by rom.rs the_compile_never_polls): nothing in
+; $FD or the constant folder reaches vm_poll, so a Ctrl-C pressed during
+; the compile is taken at the code's first poll, in a session hard anyway
+; (vm_poll, #65).
+py_ex:  lda #CU_MODULE|CU_PYDONE
         bra pe_go
 py_ev:  lda #CU_EVAL|CU_PYDONE
+        bra pe_go
+py_evv: lda #CU_EVAL|CU_PYDONE|CU_PYVAL
 pe_go:  pha
+        and #$FFFF-CU_PYDONE-CU_PYVAL ; (its kind, and the frame that called: a
+        sta f:py_kind           ; pause's boundary is the code's frame,
+        lda vm_fp               ; this one's callee: pause.s)
+        sta f:py_drv
+        lda vm_fp+2
+        sta f:py_drv+2
         lda #2                  ; the proposal's seq (an int cell)
         jsr fc_arg
         lda t0+2
@@ -412,18 +447,44 @@ pe_go:  pha
         lda #$0000
         ldy #4
         sta [p2],y
-        lda #$0000              ; (30 s from here: vm_poll)
+        lda #$0000              ; (30 s from its code's start: vm_poll)
         sta f:py_ticks
-        lda #$0001              ; from here to PYDONE
-        sta f:py_inexec  ; T3-HOOK
-        lda ts_flags
-        ora #TSF_PYCAP
-        sta ts_flags
-        lda #1
+        lda bi_argc             ; a pause's frame (P6: pause.s), or
+        cmp #4                  ; the session's globals
+        bcc @glob
+        lda #3
+        jsr fc_arg
+        lda t0+2                ; (an int up to 65535)
+        lsr a
+        lda t0
+        ror a
+        cmp #$FFFF
+        beq @glob
+        jsr px_frame
+        bcc @glob               ; (the driver asks only for one there is)
+        lda p1
+        sta f:py_tfr
+        lda p1+2
+        sta f:py_tfr+2
+        ldy #FR_CODE
+        lda [p1],y
+        sta f:cp_frame
+        ldy #FR_CODE+2
+        lda [p1],y
+        sta f:cp_frame+2
+@glob:  lda #1
         jsr fc_arg
         pla
         ldx #e_execarg1 & $FFFF
         jsr ex_code
+        lda #$0000              ; (compiled: no frame for the next)
+        sta f:cp_frame
+        sta f:cp_frame+2
+        lda #$0001              ; its code runs from here to PYDONE (a
+        sta f:py_inexec         ; compile error is the driver's to catch,
+        lda ts_flags            ; with <py> open to it: Gate 1, #46)
+        ora #TSF_PYCAP
+        sta ts_flags
         jmp ex_tail
 
 ; (repr or None): the result's data, an ExecResult: the capture (cut to
@@ -905,96 +966,6 @@ pg_list:
 
 ; ---- an error in an EXEC's code: its result -------------------------------
 
-; Entered from ts_err_end (jml; the stack is left as it is, and nothing
-; returns here): the RESULT for the proposal py_seq, executed, with the
-; output before the error and the error's line, straight from the
-; capture into the mailbox. Then ts_resume: serve() again, or >>> when
-; the card was KILLed.
-py_report:  ; T3-HOOK
-        phk
-        plb
-        lda ts_flags
-        and #$FFFF-TSF_PYCAP
-        sta ts_flags
-        lda #$0000
-        sta f:py_inexec  ; T3-HOOK
-        jsr pc_ptr
-        jsr mb_begin
-        lda f:py_seq            ; seq, verdict 0 (executed), value 0
-        jsr mb_put
-        lda f:py_seq
-        xba
-        jsr mb_put
-        lda #0
-        jsr mb_put
-        lda #0
-        jsr mb_put
-        jsr pc_len              ; the error's line: errat .. the end
-        sec
-        sbc f:py_errat
-        bcs @el
-        lda #0
-@el:    pha                     ; 3,s: its length
-        lda #PY_PAYLOAD-4-6     ; the output before it, as much as fits
-        sec
-        sbc 1,s
-        bcs @room
-        lda #0
-@room:  cmp f:py_errat
-        bcc @cut
-        lda f:py_errat
-@cut:   pha                     ; 1,s: the output's length
-        jsr rp_word
-        ldx #0
-        jsr rp_bytes
-        lda #0                  ; no repr
-        jsr rp_word
-        lda 3,s                 ; the error
-        sta 1,s
-        jsr rp_word
-        lda f:py_errat
-        tax
-        jsr rp_bytes
-        pla
-        pla
-        lda #4                  ; RESULT
-        jsr mb_end
-        jml ts_resume  ; T3-HOOK
-
-; The word A into the request (low byte first).
-; Entry A16 I16; exit A16 I16. A clobbered.
-rp_word:
-        pha
-        jsr mb_put
-        pla
-        xba
-        jmp mb_put
-
-; 3,s bytes of the capture from X into the request. (3,s: under the
-; return address, the caller's 1,s.)
-; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
-rp_bytes:
-        lda 3,s
-        tay
-@c:     tya
-        beq @x
-        phy
-        txy
-        iny
-        iny
-        iny
-        iny
-        iny
-        iny
-        lda [p2],y
-        and #$00FF
-        jsr mb_put
-        ply
-        inx
-        dey
-        bra @c
-@x:     rts
-
 ; ---- the driver -----------------------------------------------------------
 ; Compiled the first time pythia() is called, with <names> lexing as
 ; names (TSF_PRELUDE): <drv> builds the namespace from its own nested
@@ -1008,19 +979,62 @@ py_driver:
         .byte "def <drv>():",10
         .byte "    def send(op, data):",10
         .byte "        <py>(9, op, data)",10
-        .byte "    def reply(seq, verdict, data):",10
-        .byte "        send(4, chr(seq & 255) + chr(seq >> 8) + chr(verdict) + chr(0) + data)",10
+        .byte "    def reply(seq, verdict, data, value=0):",10
+        .byte "        send(4, chr(seq & 255) + chr(seq >> 8) + chr(verdict) + chr(value) + data)",10
         .byte "    def handle(f):",10
         .byte "        seq, op, flags, p = f",10
         .byte "        if op == 130:",10
         .byte "            k = ord(p[0])",10
-        .byte "            if k == 7:",10
-        .byte "                <py>(5, p[3:], seq)",10
-        .byte "                reply(seq, 0, <py>(7, None))",10
-        .byte "            elif k == 8:",10
-        .byte "                reply(seq, 0, <py>(7, <py>(6, p[3:], seq)))",10
+        .byte "            if k == 7 or k == 8:",10
+        .byte "                fr = ord(p[1]) + 256 * ord(p[2])",10
+        .byte "                if fr != 65535 and not <py>(13):",10
+        .byte "                    reply(seq, 1, '', 4)",10
+        .byte "                elif fr != 65535 and <py>(14, fr) is None:",10
+        .byte "                    reply(seq, 1, '', 5)",10
+        .byte "                else:",10
+        .byte "                    if k == 7 and fr == 65535 and <py>(13) and not <py>(13)[4]:",10
+        .byte "                        <py>(15, 0, seq)",10
+        .byte "                    try:",10           ; no finally here, nor anything owed
+        .byte "                        if k == 7:",10 ; after <py>(EXEC/EVAL): a steer's run
+        .byte "                            <py>(5, p[5:], seq, fr)",10  ; drops this serve()
+        .byte "                            r = <py>(7, None)",10        ; (mailbox #28)
+        .byte "                        else:",10
+        .byte "                            r = <py>(7, <py>(6, p[5:], seq, fr))",10
+        .byte "                    except BaseException as e:",10
+        .byte "                        r = <py>(17, e)",10
+        .byte "                    reply(seq, 0, r)",10
         .byte "            elif k == 9:",10
         .byte "                reply(seq, 0, state())",10
+        .byte "            elif k == 10:",10
+        .byte "                if <py>(13):",10
+        .byte "                    reply(seq, 0, frames())",10
+        .byte "                else:",10
+        .byte "                    reply(seq, 1, '', 4)",10
+        .byte "            elif k == 11:",10
+        .byte "                a = ord(p[1])",10
+        .byte "                fr = ord(p[2]) + 256 * ord(p[3])",10
+        .byte "                z = <py>(13)",10
+        .byte "                n = <py>(14, fr) if z and a > 1 else 0",10
+        .byte "                if not z:",10
+        .byte "                    reply(seq, 1, '', 4)",10
+        .byte "                elif a > 4 or (a == 1) != (z[2] == 2):",10
+        .byte "                    reply(seq, 1, '', 6)",10
+        .byte "                elif n is None:",10
+        .byte "                    reply(seq, 1, '', 5)",10
+        .byte "                elif a == 4 and n[2]:",10
+        .byte "                    reply(seq, 1, '', 6)",10
+        .byte "                else:",10           ; (return, raise: <expr> in frame N
+        .byte "                    try:",10        ; first; if it raises, nothing is
+        .byte "                        x = <py>(18, p[6:], seq, fr) if a == 2 or a == 3 else None",10
+        .byte "                        v, d = <py>(15, a, seq, fr, x)",10   ; done: b0|b2, #62)
+        .byte "                    except BaseException as e:",10
+        .byte "                        v, d = 5, <py>(17, e)",10
+        .byte "                    reply(seq, 0, d, v)",10
+        .byte "            elif k == 12:",10
+        .byte "                if <py>(16, p[3:]):",10
+        .byte "                    reply(seq, 0, '')",10
+        .byte "                else:",10
+        .byte "                    reply(seq, 1, '', 7)",10
         .byte "            else:",10
         .byte "                reply(seq, 1, '')",10
         .byte "        elif op == 129:",10
@@ -1061,6 +1075,34 @@ py_driver:
         .byte "                room -= len(e)",10
         .byte "                n += 1",10
         .byte "        return chr(total & 255) + chr(total >> 8) + chr(n & 255) + chr(n >> 8) + g + rest",10
+        .byte "    def frames():",10
+        .byte "        cls, msg, trig, total, out = <py>(13)",10
+        .byte "        head = f16(cls) + f16(msg) + chr(trig) + chr(total & 255) + chr(total >> 8)",10
+        .byte "        room = 2031 - len(head)",10
+        .byte "        body = ''",10
+        .byte "        n = 0",10
+        .byte "        while n < total:",10
+        .byte "            fn, line, fl, locs = <py>(14, n)",10
+        .byte "            e = f16(fn) + chr(line & 255) + chr(line >> 8) + chr(fl) + chr(len(locs) & 255) + chr(len(locs) >> 8)",10
+        .byte "            if len(e) + 2 > room:",10
+        .byte "                break",10
+        .byte "            room -= len(e) + 2",10
+        .byte "            lb = ''",10
+        .byte "            g = 0",10
+        .byte "            for name, v in locs:",10
+        .byte "                le = f16(name) + f16(repr(type(v))[8:-2]) + f16(<py>(12, v))",10
+        .byte "                if len(le) > room:",10
+        .byte "                    break",10
+        .byte "                lb += le",10
+        .byte "                room -= len(le)",10
+        .byte "                g += 1",10
+        .byte "            body += e + chr(g & 255) + chr(g >> 8) + lb",10
+        .byte "            n += 1",10
+        .byte "        return head + chr(n & 255) + chr(n >> 8) + body",10
+        .byte "    def done():",10
+        .byte "        if <py>(13) and not <py>(13)[4]:",10
+        .byte "            <py>(15, 255, 0)",10
+        .byte "        <py>(4)",10
         .byte "    def serve():",10
         .byte "        <py>(3)",10
         .byte "        poke(0xC0CA, 0)",10
@@ -1070,7 +1112,7 @@ py_driver:
         .byte "            if f[1] == 131 or f[1] == 129 and f[2] & 1:",10
         .byte "                if f[1] == 129:",10
         .byte "                    print()",10
-        .byte "                <py>(4)",10
+        .byte "                done()",10
         .byte "                return",10
         .byte "    def ask(prompt):",10
         .byte "        <py>(3)",10
@@ -1100,7 +1142,7 @@ py_driver:
         .byte "                print('pythia: card error', ord(f[3][0]))",10
         .byte "                break",10
         .byte "            handle(f)",10
-        .byte "        <py>(4)",10
+        .byte "        done()",10
         .byte "    def ns():",10
         .byte "        return serve()",10
         .byte "    ns.serve = serve",10

@@ -789,7 +789,7 @@ dm_popitem:
 
 s_vopen: .byte "([",0
 s_vclose: .byte "])",0
-e_popitem: .byte "KeyError: 'popitem(): dictionary is empty'",0
+e_popitem: .byte "KeyError: popitem(): dictionary is empty",0  ; (str(e): its repr)
 
 ; ---- dict | dict ------------------------------------------------------------
 

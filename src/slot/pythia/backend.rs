@@ -54,6 +54,9 @@ pub trait Backend: Send {
     fn video_mode(&mut self, _mode: u8) {}
     /// Once a frame: whether any drive motor runs.
     fn drive_busy(&mut self, _on: bool) {}
+    /// The guest's pause, each time it changes (its PAUSED notes, a reset,
+    /// a KILL): the one truth of whether one is open (mailbox #15).
+    fn pause(&mut self, _p: Option<&crate::slot::pythia::Pause>) {}
     /// The card was reset: nothing from before it may reach the card after.
     /// Required, so no backend can forget it (mailbox #51): a backend that
     /// still sends what a job before the reset produced ends the next

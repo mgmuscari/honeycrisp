@@ -46,6 +46,8 @@ struct Job {
     revise: bool,
     /// Drive Threadsnake (the Palimpsest profile) instead of the keyboard.
     palimpsest: bool,
+    /// The user's name in the history (mailbox #22); empty means "User".
+    user: String,
     cancel: Arc<AtomicBool>,
     /// The generation `start` gave this job; its events carry it.
     generation: u64,
@@ -81,6 +83,45 @@ struct Shared {
     end: Arc<Mutex<Option<SessionEnd>>>,
     /// A drive motor runs (published each frame).
     busy: Arc<AtomicBool>,
+    /// The guest's open pause, as the card last told it (P6).
+    pause: Arc<Mutex<Option<super::Pause>>>,
+    /// The user's messages to the running session (P7), from the host only.
+    said: Interjections,
+    /// The user's take-over (P7).
+    take_over: TakeOver,
+}
+
+/// The host's take-over (design P7 (3)): it asks with `set`, and the machine
+/// says with `held` when it has stopped, nothing in flight, so the host
+/// hands the keyboard and mouse over then. Host-only, as `Interjections`.
+#[derive(Clone, Default)]
+pub struct TakeOver {
+    want: Arc<AtomicBool>,
+    held: Arc<AtomicBool>,
+}
+
+impl TakeOver {
+    pub fn set(&self, on: bool) { self.want.store(on, Ordering::Relaxed); }
+    pub fn wanted(&self) -> bool { self.want.load(Ordering::Relaxed) }
+    /// The machine is holding: the keyboard and mouse can be the user's.
+    pub fn held(&self) -> bool { self.held.load(Ordering::Relaxed) }
+    fn hold(&self, on: bool) { self.held.store(on, Ordering::Relaxed); }
+}
+
+/// The host's handle for typing into a running session (design P7): the
+/// machine takes what's queued at its next Observe. Host-only: nothing on
+/// the bus reaches it, so guest code can't speak for the user.
+#[derive(Clone, Default)]
+pub struct Interjections(Arc<Mutex<std::collections::VecDeque<String>>>);
+
+impl Interjections {
+    pub fn push(&self, message: impl Into<String>) {
+        self.0.lock().unwrap().push_back(message.into());
+    }
+
+    fn drain(&self) -> Vec<String> {
+        self.0.lock().unwrap().drain(..).collect()
+    }
 }
 
 /// How an agent session ended: the host's way to know when it can't read
@@ -96,8 +137,9 @@ pub enum SessionEnd {
 }
 
 /// Print an agent event, and log it for the side panel.
+/// Through model_text: no escape sequence reaches the panel or stderr.
 fn note(sh: &Shared, kind: crate::agent_panel::Kind, text: impl Into<String>) {
-    let text = text.into();
+    let text = super::machine::model_text(&text.into());
     eprintln!("[pythia] {text}");
     sh.log.lock().unwrap().push_back((kind, text));
 }
@@ -122,6 +164,8 @@ pub struct Http {
     revise: bool,
     /// The Palimpsest profile: EXEC/EVAL/STATE through the guest's driver.
     palimpsest: bool,
+    /// The user's name for the history (`with_user_name`).
+    user: String,
     /// The display mode of the next frame, kept with it once stored.
     next_mode: u8,
     /// Work for the network thread.
@@ -143,7 +187,7 @@ impl Http {
         let (jobs, job_rx) = channel::<Job>();
         let (results, result_rx) = channel::<(u8, u8, Vec<u8>)>();
         let url = url.trim_end_matches('/').to_string();
-        let shared = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default(), end: Arc::default(), busy: Arc::default() };
+        let shared = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default(), end: Arc::default(), busy: Arc::default(), pause: Arc::default(), said: Interjections::default(), take_over: TakeOver::default() };
         let worker_shared = shared.clone();
         // One long-lived worker: GENERATE on the emulation thread is just a
         // channel send (spawning a thread there can be preempted for >1 ms).
@@ -178,6 +222,7 @@ impl Http {
             reasoning: String::new(),
             revise: false,
             palimpsest: false,
+            user: String::new(),
             next_mode: 0,
             jobs,
             results,
@@ -216,6 +261,13 @@ impl Http {
         self
     }
 
+    /// What the user is called when they type into a session or take over
+    /// ("<name> says: ..."): a setting, never built in (mailbox #22).
+    pub fn with_user_name(mut self, name: impl Into<String>) -> Self {
+        self.user = name.into();
+        self
+    }
+
     /// A bearer key for a hosted OpenAI-compatible API (OpenRouter, say).
     pub fn with_api_key(mut self, key: impl Into<String>) -> Self {
         self.api_key = key.into();
@@ -249,6 +301,16 @@ impl Http {
         self.shared.end.clone()
     }
 
+    /// Where the host takes over from the running session and resumes it.
+    pub fn take_over(&self) -> TakeOver {
+        self.shared.take_over.clone()
+    }
+
+    /// Where the host queues the user's messages to the running session.
+    pub fn interjections(&self) -> Interjections {
+        self.shared.said.clone()
+    }
+
     /// The agent's running log (thoughts, actions, problems) for a UI.
     pub fn log(&self) -> crate::agent_panel::AgentLog {
         self.shared.log.clone()
@@ -280,9 +342,10 @@ impl Http {
         self.cancel.store(true, Ordering::Relaxed);
         self.cancel = Arc::new(AtomicBool::new(false));
         self.generation += 1;
-        let prompt = String::from_utf8_lossy(&std::mem::take(&mut self.prompt)).into_owned();
-        let context = String::from_utf8_lossy(&std::mem::take(&mut self.context)).into_owned();
-        let _ = self.jobs.send(Job { model: self.model.clone(), max_tokens: self.max_tokens, max_steps: self.max_steps, listing: self.listing, line_mode: self.line_mode || self.listing, dma: self.dma, notes: self.notes.clone(), api_key: self.api_key.clone(), reasoning: self.reasoning.clone(), prompt, context, agent, revise: self.revise, palimpsest: self.palimpsest, cancel: self.cancel.clone(), generation: self.generation });
+        // Through the card: the guest's bytes, as every one is (mailbox #32).
+        let prompt = super::guest_lines(&std::mem::take(&mut self.prompt));
+        let context = super::guest_lines(&std::mem::take(&mut self.context));
+        let _ = self.jobs.send(Job { model: self.model.clone(), max_tokens: self.max_tokens, max_steps: self.max_steps, listing: self.listing, line_mode: self.line_mode || self.listing, dma: self.dma, notes: self.notes.clone(), api_key: self.api_key.clone(), reasoning: self.reasoning.clone(), prompt, context, agent, revise: self.revise, palimpsest: self.palimpsest, user: self.user.clone(), cancel: self.cancel.clone(), generation: self.generation });
     }
 }
 
@@ -332,12 +395,19 @@ impl Backend for Http {
         self.shared.busy.store(on, Ordering::Relaxed);
     }
 
+    fn pause(&mut self, p: Option<&super::Pause>) {
+        *self.shared.pause.lock().unwrap() = p.cloned();
+    }
+
     /// Stop the job in flight and move to a new generation: whatever it
     /// still sends is stale, whether or not a new job follows.
     fn reset(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
         self.generation += 1;
         while self.rx.try_recv().is_ok() {}
+        self.shared.said.drain(); // the user's words were for the session that's gone
+        self.shared.take_over.set(false);
+        self.shared.take_over.hold(false);
     }
 }
 
@@ -461,7 +531,7 @@ fn chat(url: &str, job: &Job, sh: &Shared, tx: &Out) -> Result<(), String> {
     want_fresh(sh, &job.cancel);
     let user = if job.context.is_empty() { job.prompt.clone() } else { format!("{}\n{}", job.context, job.prompt) };
     let body = request_body(&job.model, job.max_tokens, None, &user, latest(sh).as_ref(), None);
-    stream(url, &job.api_key, &body, &job.cancel, &mut |c, _r| { tx.send(Event::Tokens { text: to_ascii(c), last: false }); })?;
+    stream(url, &job.api_key, &body, &job.cancel, &mut |c, _r| { tx.send(Event::Tokens { text: chat_bytes(c), last: false }); })?;
     if !job.cancel.load(Ordering::Relaxed) {
         tx.send(Event::Tokens { text: Vec::new(), last: true });
     }
@@ -852,10 +922,13 @@ pub(super) fn text_rows(main: &[u8], aux: Option<&[u8]>, page2: bool) -> Vec<Str
 }
 
 /// Rows as a block: leading and trailing blank rows dropped, the rest kept.
+/// The screen's rows from the first used to the last, each set off by
+/// "  |", so no row starts a line of the prompt: a program PRINTing at
+/// column 0 can't pass for the user's words (mailbox #32).
 pub(super) fn text_block(rows: &[String]) -> String {
     let first = rows.iter().position(|r| !r.is_empty()).unwrap_or(rows.len());
     let last = rows.iter().rposition(|r| !r.is_empty()).map_or(0, |i| i + 1);
-    rows.get(first..last).map(|r| r.join("\n")).unwrap_or_default()
+    rows.get(first..last).map(|r| r.iter().map(|l| format!("  |{l}")).collect::<Vec<_>>().join("\n")).unwrap_or_default()
 }
 
 /// The display mode in words.
@@ -964,13 +1037,8 @@ impl Env for HttpEnv<'_> {
     fn propose(&mut self, a: crate::slot::pythia::Action) -> Result<Verdict, String> {
         if self.cancelled() { return Err("cancelled".into()); }
         self.tx.send(Event::Propose(a));
-        // Wait in slices, so a cancel or KILL is seen within one.
-        let t = std::time::Instant::now();
-        while t.elapsed() < Duration::from_secs(60) {
-            if let Ok(v) = self.results.recv_timeout(Duration::from_millis(20)) { return Ok(v); }
-            if self.cancelled() { return Err("cancelled".into()); }
-        }
-        Err("no verdict from the driver".into())
+        let cancel = &self.job.cancel;
+        await_verdict(self.results, &|| cancel.load(Ordering::Relaxed), VERDICT_SLICES)
     }
 
     fn complete(&mut self, system: &str, user: &str, frame: Option<&Frame>, schema: &serde_json::Value) -> Result<(String, String), String> {
@@ -992,11 +1060,33 @@ impl Env for HttpEnv<'_> {
 
     fn busy(&self) -> bool { self.sh.busy.load(Ordering::Relaxed) }
 
+    fn pause(&self) -> Option<super::Pause> { self.sh.pause.lock().unwrap().clone() }
+
+    fn interjections(&mut self) -> Vec<String> { self.sh.said.drain() }
+
+    fn taken_over(&self) -> bool { self.sh.take_over.wanted() }
+
+    fn holding(&mut self, on: bool) { self.sh.take_over.hold(on) }
+
     fn sleep(&mut self, d: Duration) {
         // In slices: KILL beats a long wait.
         let t = std::time::Instant::now();
         while t.elapsed() < d && !self.cancelled() { std::thread::sleep((d - t.elapsed()).min(Duration::from_millis(50))); }
     }
+}
+
+/// A verdict wait looks for a cancel or KILL once per slice: 60 s in all.
+const VERDICT_SLICE: Duration = Duration::from_millis(20);
+const VERDICT_SLICES: u32 = 3000;
+
+/// Wait for the driver's verdict, in slices, so a cancel or KILL is seen at
+/// the next look (one slice), never after the whole wait.
+fn await_verdict(results: &Receiver<(u8, u8, Vec<u8>)>, cancelled: &dyn Fn() -> bool, slices: u32) -> Result<Verdict, String> {
+    for _ in 0..slices {
+        if let Ok(v) = results.recv_timeout(VERDICT_SLICE) { return Ok(v); }
+        if cancelled() { return Err("cancelled".into()); }
+    }
+    Err("no verdict from the driver".into())
 }
 
 /// AGENT: look, decide one action, propose it, wait for the driver's
@@ -1006,7 +1096,7 @@ impl Env for HttpEnv<'_> {
 fn agent(url: &str, job: &Job, sh: &Shared, tx: &Out, results: &Receiver<(u8, u8, Vec<u8>)>) -> Result<(), String> {
     let cfg = Config {
         goal: job.prompt.clone(), context: job.context.clone(), max_steps: job.max_steps, max_tokens: job.max_tokens,
-        line_mode: job.line_mode, dma: job.dma, revise: job.revise, notes: job.notes.clone(),
+        line_mode: job.line_mode, dma: job.dma, revise: job.revise, notes: job.notes.clone(), user: job.user.clone(),
     };
     let mut env = HttpEnv { url, job, sh, tx, results };
     let mut m = Machine::new(cfg);
@@ -1017,7 +1107,8 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Out, results: &Receiver<(u8, u8
     } else {
         m.run(&mut env, &mut Keyboard::default())
     };
-    let why = m.transitions.last().map(|t| t.why.clone()).unwrap_or_default();
+    // The host prints and shows it: through model_text, as every line is (#33).
+    let why = super::machine::model_text(&m.transitions.last().map(|t| t.why.clone()).unwrap_or_default());
     *sh.end.lock().unwrap() = Some(match m.state {
         State::Done => SessionEnd::Done(why),
         State::Interrupted => SessionEnd::Interrupted,
@@ -1057,6 +1148,13 @@ fn base64(data: &[u8]) -> String {
 }
 
 /// The IIgs text screen is 7-bit: keep ASCII, turn anything else into '?'.
+/// A chat answer for the guest's screen: printable ASCII and newlines;
+/// a \r\n is one newline, and anything else is '?' (mailbox #34).
+fn chat_bytes(s: &str) -> Vec<u8> {
+    s.replace("\r\n", "\n").chars()
+        .map(|c| if c == '\n' || (' '..='~').contains(&c) { c as u8 } else { b'?' }).collect()
+}
+
 pub(super) fn to_ascii(s: &str) -> Vec<u8> {
     s.chars().map(|c| if c.is_ascii() { c as u8 } else { b'?' }).collect()
 }
@@ -1191,6 +1289,45 @@ impl<R: BufRead> Read for Chunked<R> {
 mod tests {
     use super::*;
 
+
+    #[test]
+    fn nothing_reaches_the_panel_or_the_terminal_with_a_raw_escape() {
+        // Mailbox #33: note() is where every Http line to the panel and
+        // stderr passes (a server's error text too).
+        let h = Http::new("http://localhost:1", "m");
+        note(&h.shared, crate::agent_panel::Kind::Problem, "failed: \x1b[2J\u{2028}x");
+        let (_, t) = h.shared.log.lock().unwrap().pop_back().unwrap();
+        assert!(!t.contains('\x1b') && !t.contains('\u{2028}'), "{t:?}");
+        assert!(t.contains(r"\x1B[2J"), "{t:?}");
+    }
+
+    #[test]
+    fn the_take_over_switch_is_the_hosts_and_a_reset_clears_it() {
+        // Design P7 (3).
+        let mut h = Http::new("http://localhost:1", "m");
+        let switch = h.take_over();
+        assert!(!switch.held());
+        switch.set(true);
+        assert!(h.shared.take_over.wanted());
+        h.shared.take_over.hold(true);
+        assert!(switch.held(), "the host sees the machine holding");
+        h.reset();
+        assert!(!switch.wanted() && !switch.held(), "a reset ends the take-over with the session");
+    }
+
+    #[test]
+    fn interjections_are_drained_once_and_none_cross_a_reset() {
+        // Design P7 (1); nothing from before a reset reaches the next session (#51).
+        let mut h = Http::new("http://localhost:1", "m");
+        let said = h.interjections();
+        said.push("look at line 3");
+        said.push("then stop");
+        assert_eq!(h.shared.said.drain(), ["look at line 3", "then stop"]);
+        assert!(h.shared.said.drain().is_empty(), "once");
+        said.push("stale");
+        h.reset();
+        assert!(h.shared.said.drain().is_empty(), "a reset drops it");
+    }
     #[test]
     fn input_is_a_list_of_lines() {
         // One string made the model invent a separator ("10 ... | 20 ...").
@@ -1350,7 +1487,7 @@ mod tests {
     fn the_system_prompt_is_one_core_plus_what_this_run_offers() {
         let job = |listing, line_mode, dma, notes: &str| Job {
             model: "m".into(), max_tokens: 1, max_steps: 1, listing, line_mode, dma, notes: notes.into(), api_key: String::new(), reasoning: String::new(),
-            prompt: String::new(), context: String::new(), agent: true, revise: false, palimpsest: false, cancel: Arc::default(), generation: 1,
+            prompt: String::new(), context: String::new(), agent: true, revise: false, palimpsest: false, user: String::new(), cancel: Arc::default(), generation: 1,
         };
         let plain = system_prompt(&job(false, true, false, ""));
         assert!(!plain.contains("do \"revise\""), "revision is opt-in");
@@ -1441,7 +1578,7 @@ mod tests {
     fn without_vision_settling_is_a_short_fixed_wait() {
         // With no frame to compare, settle_on never saw two alike and ran
         // to its cap: 32 x 250 ms, 8 s a step.
-        let sh = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default(), end: Arc::default(), busy: Arc::default() };
+        let sh = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default(), end: Arc::default(), busy: Arc::default(), pause: Arc::default(), said: Interjections::default(), take_over: TakeOver::default() };
         let t = std::time::Instant::now();
         settle(&sh, &Arc::default());
         assert!(t.elapsed() < Duration::from_millis(500), "{:?}", t.elapsed());
@@ -1562,6 +1699,12 @@ mod tests {
     }
 
     #[test]
+    fn a_chat_answer_reaches_the_guest_as_printable_ascii_and_newlines() {
+        // Mailbox #34 (cosmetic: it reaches only the guest's screen).
+        assert_eq!(chat_bytes("a\x1b[2J\u{2028}b\r\nc\n"), b"a?[2J?b\nc\n");
+    }
+
+    #[test]
     fn non_ascii_becomes_question_marks() {
         assert_eq!(to_ascii("caf\u{e9} ok"), b"caf? ok");
     }
@@ -1570,9 +1713,9 @@ mod tests {
     fn kill_while_awaiting_a_verdict_is_seen_within_one_poll() {
         let job = Job {
             model: "m".into(), max_tokens: 1, max_steps: 1, listing: false, line_mode: false, dma: false, notes: String::new(), api_key: String::new(),
-            reasoning: String::new(), prompt: String::new(), context: String::new(), agent: true, revise: false, palimpsest: false, cancel: Arc::default(), generation: 1,
+            reasoning: String::new(), prompt: String::new(), context: String::new(), agent: true, revise: false, palimpsest: false, user: String::new(), cancel: Arc::default(), generation: 1,
         };
-        let sh = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default(), end: Arc::default(), busy: Arc::default() };
+        let sh = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default(), end: Arc::default(), busy: Arc::default(), pause: Arc::default(), said: Interjections::default(), take_over: TakeOver::default() };
         let (tx, events) = channel();
         let tx = Out { tx, generation: 1 };
         let (_verdicts, results) = channel();
@@ -1582,9 +1725,30 @@ mod tests {
         let t = std::time::Instant::now();
         assert_eq!(env.propose(crate::slot::pythia::Action::KeyInject(b'A')), Err("cancelled".into()));
         killer.join().unwrap();
-        assert!(t.elapsed() < Duration::from_millis(100 + 2 * 20 + 30), "not the 60 s verdict wait: {:?}", t.elapsed());
+        // Only "not the 60 s wait" by the clock (it once failed a 170 ms
+        // bound under load, mailbox #66); within one poll is counted in
+        // a_verdict_wait_sees_a_cancel_at_the_next_poll.
+        assert!(t.elapsed() < Duration::from_secs(5), "not the 60 s verdict wait: {:?}", t.elapsed());
         assert_eq!(env.propose(crate::slot::pythia::Action::KeyInject(b'B')), Err("cancelled".into()));
         assert_eq!(events.try_iter().count(), 1, "nothing proposed once cancelled");
+    }
+
+    #[test]
+    fn a_verdict_wait_sees_a_cancel_at_the_next_poll() {
+        // Counted, not timed (mailbox #66): cancel turns true at the 4th
+        // look, and the wait ends at that look, not a slice later.
+        let (_verdicts, results) = channel::<(u8, u8, Vec<u8>)>();
+        let polls = std::cell::Cell::new(0);
+        let cancelled = || { polls.set(polls.get() + 1); polls.get() >= 4 };
+        assert_eq!(await_verdict(&results, &cancelled, 10), Err("cancelled".into()));
+        assert_eq!(polls.get(), 4);
+        // A verdict waiting is taken before cancel is looked at.
+        let (verdicts, results) = channel();
+        verdicts.send((0, 0, vec![])).unwrap();
+        assert_eq!(await_verdict(&results, &|| true, 3000), Ok((0, 0, vec![])));
+        // And the wait has an end.
+        let (_verdicts, results) = channel::<(u8, u8, Vec<u8>)>();
+        assert_eq!(await_verdict(&results, &|| false, 2), Err("no verdict from the driver".into()));
     }
 
     #[test]

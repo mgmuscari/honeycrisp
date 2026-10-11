@@ -29,6 +29,7 @@ op_len: .byte 3, 3, 3, 3, 3, 1, 1, 1, 1, 2   ; LOAD_CONST .. BINARY
         .byte 3, 1, 2, 3, 3, 3, 2, 2, 2, 3   ; UNPACK_SEQUENCE .. LOAD_ATTR
         .byte 3, 2, 2, 2, 3, 3, 1, 1, 1, 2   ; LOAD_METHOD .. CALL_EX
         .byte 2, 2, 3, 3, 3, 3, 1, 1, 1, 3   ; STAR_EXTEND .. SEND
+        .byte 2, 1, 1, 2, 1, 4, 1, 2, 1, 1   ; RAISE .. FRAME_OUT
         .assert * - op_len = OP_COUNT, "an opcode without its length"
 
 ; A generator function's RETURNs become GENRETs (cp_finish): its code
@@ -72,6 +73,7 @@ cp_resolve:
         lda #$0000
         sta f:cp_nf
         sta f:cp_nc
+        jsr cp_frame_cells      ; (an EXEC in a pause's frame: its cells)
         jsr cp_hasenc
         lda #$0000
         rol a

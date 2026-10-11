@@ -9,16 +9,16 @@
 ; <sorted> / <sort>: (list, key, reverse). The keys are computed once
 ; each, in order, before any comparison; <keysort> then sorts natively.
 ; <sort> takes the items out of the list first (<detach>), as
-; listobject.c does: the key sees it empty, and <keysort> puts them back;
-; an error on the way puts them back too (iters.s ds_restore).
+; listobject.c does: the key sees it empty; its finally puts them back,
+; on every way out (T3 U3: every exit runs finallys).
 ; <minmax>: (iterable, key, max?, default as (d,) or ()), as CPython's
 ; min_max: the first best item by key, val < best (max: >).
 ; The generator helpers (<via> ... <callit>, gens.s) are below it, each
 ; its own source, compiled when first needed (gens.s gn_load).
 ; <pythia>: pythia()'s: the Pythia driver's namespace, compiled and run
 ; the first time (pythia.s). <reserve>: serve(), loading the driver if
-; need be: after an error in an EXEC's code (repl.s ts_resume), and when
-; the card asks for the driver at >>> (bridge.s br_attkey).
+; need be: when the card asks for the driver at >>> (bridge.s
+; br_attkey), and afresh above a pause's parked chain (pause.s).
 ; =====================================================================
 
 ts_prelude:
@@ -28,8 +28,14 @@ ts_prelude:
         .byte "    return lst",10
         .byte "def <sort>(a):",10
         .byte "    lst, key, rev = a",10
-        .byte "    items = <detach>(lst)",10
-        .byte "    <keysort>(lst, items, [key(x) for x in items], rev)",10
+        .byte "    items = <detach>(lst)",10    ; nothing may raise between this and try:
+        .byte "    done = False",10              ; (no call, poll or allocation), or a raise
+                                                ; leaves the list empty (#39)
+        .byte "    try:",10
+        .byte "        <keysort>(items, items, [key(x) for x in items], rev)",10
+        .byte "        done = True",10
+        .byte "    finally:",10
+        .byte "        <detach>(lst, items, done)",10
         .byte "def <minmax>(a):",10
         .byte "    it, key, big, dflt = a",10
         .byte "    first = True",10

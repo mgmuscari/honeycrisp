@@ -223,7 +223,7 @@ impl Profile for Keyboard {
     type Act = KeyAct;
 
     fn system_prompt(&self, cfg: &Config) -> String {
-        system_prompt_for(false, cfg.line_mode, cfg.dma, cfg.revise, &cfg.notes, true)
+        system_prompt_for(false, cfg.line_mode, cfg.dma, cfg.revise, &cfg.notes, true) + super::context::IIGS
     }
 
     fn schema(&self, cfg: &Config) -> serde_json::Value {
@@ -272,7 +272,7 @@ impl Profile for Applesoft {
     type Act = KeyAct;
 
     fn system_prompt(&self, cfg: &Config) -> String {
-        system_prompt_for(true, cfg.line_mode, cfg.dma, cfg.revise, &cfg.notes, false)
+        system_prompt_for(true, cfg.line_mode, cfg.dma, cfg.revise, &cfg.notes, false) + super::context::APPLESOFT
     }
 
     fn schema(&self, cfg: &Config) -> serde_json::Value {
@@ -441,4 +441,20 @@ fn typed_text(keys: &[u8]) -> String {
         0x20..=0x7E => (k as char).to_string(),
         _ => format!("<{}>", key_name(k)),
     }).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::slot::pythia::context;
+
+    #[test]
+    fn each_mediated_profile_says_what_machine_it_drives() {
+        // Design P7 (2): a short note on the machine, after everything else.
+        let cfg = Config { notes: "Infocom parser.".into(), ..Config::default() };
+        let k = Keyboard::default().system_prompt(&cfg);
+        assert!(k.ends_with(context::IIGS), "{k}");
+        let a = Applesoft::default().system_prompt(&cfg);
+        assert!(a.ends_with(context::APPLESOFT), "{a}");
+    }
 }

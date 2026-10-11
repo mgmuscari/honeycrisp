@@ -196,6 +196,258 @@ Process, from T1's review:
   unwinder restores only the entries it unwinds, or
   T3 rewrites `<sort>` with try/finally and deletes the mechanism.
 
+#### T3 plan (2026-10-10, after T2's review)
+
+T3 lands with Pythia's P6 (exceptions to the agent,
+`docs/design/pythia-palimpsest.md`). Maddy wants the runtime to hand
+control back to the agent for exceptional flow and stack analysis. The units
+below build the exception machinery so P6's pause and steering are a use of
+it, not a second mechanism.
+
+**Units:**
+- **T3-0. The bank move.** `iters.s`'s builtins move to `$FC` with the
+  THUNK/LONG macros, with benchmarks before and after (#31, #85). The hot
+  core (VM, dicts, hash, `ts_next`) stays in `$FE`. As built: see Banks
+  (`iters_fc.s`).
+- **U1. Exception objects.**
+  - Every error becomes an instance of CPython's class, with `args`, `str()`
+    and `repr()`.
+  - The built-in hierarchy is data, read by one `isinstance`-style walk
+    (T1's T4 note). It covers BaseException, Exception, ArithmeticError,
+    ZeroDivisionError, OverflowError, LookupError, IndexError, KeyError,
+    ValueError, TypeError, NameError, AttributeError, RuntimeError,
+    RecursionError, NotImplementedError, StopIteration, AssertionError,
+    MemoryError, KeyboardInterrupt, SyntaxError, EOFError, and TimeoutError
+    (P3's EXEC limit), plus UnboundLocalError (under NameError),
+    IndentationError (under SyntaxError), SystemError, and GeneratorExit
+    (under BaseException, not Exception, for U3's `close()`).
+  - StopIteration carries `.value`.
+  - RED tests include `except NameError` catching an unbound local
+    (mailbox #11).
+  - As built (`exc.s`, in `$FC`): an exception is a heap object
+    (TY_EXC: class, args, `__context__`, `__cause__`, traceback, flags);
+    a class is an immediate, C_EXC + 4k, bound as a builtin name, its
+    name and base data in `$FE` (`repl.s` ex_cname, ex_parent). OSError
+    is in the list too, as TimeoutError's base. While an error's message
+    prints (TSF_ERRMSG) it goes to `ex_buf` (`$04:C000`, above the
+    capture `int()`'s ValueError reads), and `ts_err_end` makes the
+    object from it: the class the text before ':' names, args the
+    message after ": ", or the key (KeyError) or value (StopIteration)
+    the site gives (`ex_arg`). The uncaught line is printed from the
+    object, so line and object agree; a raise while one is being made
+    raises the MemoryError made at boot. Boot 50 to 51 frames; 238
+    names at boot (206 before).
+  - **Every error site** makes the object: the `ts_raise` jumps, and also
+    the 13 sites that print piecewise through `ts_err_begin`…`ts_err_end`.
+    Those include binding TypeErrors, `int()`'s ValueError, attribute
+    errors, StopIteration with a value, and IndentationError (the
+    verifier's list, mailbox #8). The printed line stays exactly as slice
+    1's.
+- **U1b. Line numbers at run time.**
+  - Each code object gets a compact line table (bytecode offset to line,
+    as deltas), so a frame's current line can be found. P6's FRAMES and
+    the panel need it, and so will tracebacks later.
+  - TS_BC_VERSION goes up; bytecode is private until T6.
+  - Measure what it costs in ROM, in heap per code object and in compile
+    time, and put the numbers in the commit.
+  - As built: CO_LINES and CO_EXTAB (U2's exception table, empty until
+    then) in the header, CO_CONSTS 24 to 28; the line table after the
+    bytecode: its entries, the first line, then per entry the offset's
+    step (u8) and the line's (s8). The compiler marks each statement's
+    start (and each `elif`) on a stack down from `cp_code`'s end, one
+    unit's after another's; `cp_finish` turns a unit's marks into its
+    table. A frame's line: the running one's at `vm_ip`, the others' at
+    FR_IP less one (a return address is the call's next byte). Cost:
+    `$FD` +413 bytes; per code object 10 bytes plus 2 per line; compile
+    time +4% on 4,097 constants (759 to 791 frames), +3% on 1,000 lines
+    (567 to 583); boot 51 to 52 frames; running code unchanged.
+- **U2. try/except/else/finally, raise, raise … from, bare raise,
+  assert.** It's built on CPython 3.11-style static exception tables, not a
+  runtime block stack (mailbox #19, the reviewer's conditions):
+  - **Entries:** (start, end, handler, depth, kind, parent), where kind is
+    except, finally or cleanup, and parent is the enclosing entry.
+    Compiler-made regions (the `as e` delete-and-reraise, restoring the
+    exception state) are cleanup-kind.
+  - **Lookup:** by the instruction in progress (a suspended caller's or a
+    yielding generator's next_ip − 1), over half-open spans of whole
+    instructions.
+  - **RERAISE** restores the frame's original IP (3.11's lasti), so lines
+    in tracebacks and FRAMES stay the raise's.
+  - **One place each** for RERAISE, reading the exception state, and
+    setting `__context__`, so P6c's token adds a branch rather than a
+    rewrite.
+  - **Measured:** nothing on the hot path. while/for/call/append are
+    unchanged. TS_BC_VERSION goes up, and the GC marks the tables.
+  - The block-stack wording below describes the semantics, which are the
+    same.
+  - A block stack in each frame records handlers.
+  - A raise unwinds heap frames in the dispatch loop, never the native
+    stack. It runs `finally` on return/break/continue/raise.
+  - `except E as e` deletes `e` at the end of the block.
+  - `__context__` and `__cause__` are set. The printed chaining line
+    ("During handling…") is pinned as a deviation, since uncaught errors
+    still print one line.
+  - `ts_raise` becomes "find a handler, else print and go to `>>>`". The
+    restart record, `ts_clear_native` and the DBR rule still apply on
+    every unwind (Banks rules (a)/(b)).
+  - As built (`trys.s` in `$FD`, `unwind.s` in `$FE`):
+    - **Opcodes:** RAISE n, RERAISE, PUSH_EXC, POP_EXCEPT k,
+      EXC_MATCH, FINALLY (normal, exc, return, jump, with a stub),
+      END_FINALLY, POP_FINALLY k. No SETUP ops: nothing runs on entry
+      to a `try`.
+    - **Tables:** entries (start, end, handler, depth, kind, parent);
+      kinds except, finally, cleanup (the handlers' and a finally's own
+      regions give the exception state back; an `as` name's region
+      deletes the name). The compiler keeps them on the line marks'
+      stack, tagged; `cp_finish` writes them, the parents found by
+      range.
+    - **Lookup:** the running frame's instruction is `vm_ip`: at the
+      instruction, or just past a CALL whose builtin raised. A frame
+      left in a call (or a resumer in FOR_ITER, next(), SEND) is looked
+      up at FR_IP - 1. The two agree because no region starts or ends
+      right after a call: a body's last instruction is a statement's
+      last (POP_TOP, a store, a jump, RAISE), and a region's first
+      follows one.
+    - **return, break, continue** through a `finally`: the compiler is
+      one pass, so a `finally` body can't be copied to each exit before
+      it's read. Each exit enters the one finally body with FINALLY
+      (return or jump) and a stub, the way an exception enters it;
+      END_FINALLY then jumps to the stub, which goes on from the try's
+      place (the next finally out, the loop, RETURN). On the way out
+      each exit gives back the exception state of the handlers and
+      finallys it leaves (POP_EXCEPT, POP_FINALLY) and drops a for
+      loop's iterator. A try with no finally that an exit left gets a
+      bare END_FINALLY and its stubs. A `return` in a `finally` wins,
+      dropping what was pending, as CPython's.
+    - **vm_exc** (CPython's exc_info) is one root; PUSH_EXC saves the
+      one before on the value stack. ex_raise is the one place a
+      `__context__` is set, ex_reraise the one place a re-raise starts.
+    - **The unwinder** (`ex_unwind`) leaves frames as op_return does,
+      finishing a generator whose frame it leaves (gen_leave), and puts
+      each frame left on the exception's traceback, (frame, line)
+      tuples, latest first. Uncaught: `vm_discard` (all generators,
+      all sorts), the line, `>>>` (or the Pythia hook). A caught raise
+      runs nothing of `vm_discard`; the native stack is the VM's again
+      (`vm_s0`; `ts_abandon` resets to it while a frame runs).
+    - **Until U3,** KeyboardInterrupt, RecursionError, MemoryError and
+      TimeoutError are never caught, and a raise caught outside a
+      keyed `list.sort` leaves its list taken out.
+    - Measured: while 322, for 273, call 177, append 185 frames, as
+      before; `$FE` +1,530 bytes, `$FD` +1,932, `$FC` +322.
+- **U3. What a caught raise must restore.**
+  - Sorts detached by `<detach>` record the frame (`vm_fp`, #73). A caught
+    raise restores only the entries it unwinds.
+    - **As built (#14 option (b)):** `<sort>` is try/finally instead.
+      `<detach>(lst, items, done)`, in its finally, puts the items back on
+      every way out, and raises "list modified during sort" only when
+      `done`. `ds_list`, `ds_pop`, `ds_restore`, `vm_discard`'s hook and
+      the parked context's `CX_DS` are gone. A caught raise puts back
+      exactly the sorts it unwinds. Pinned by `sort_key_caught.py`.
+  - Generators gain `throw()` and `close()`. StopIteration raised inside a
+    generator becomes RuntimeError (PEP 479).
+    - **As built:** both resume the generator in a mode with `GM_THROW`
+      set, and the resume raises the exception where the generator
+      stopped (`gen_throw_in`). If it stopped in a `yield from` over a
+      generator, the throw goes to that generator instead, and so on
+      inward, as CPython's `gen_throw` does.
+      - `close()` throws GeneratorExit in mode `GM_CLOSE`. A yield then
+        is RuntimeError. A return gives `close()` its value (3.13). A
+        GeneratorExit coming out gives None (`gen_raised`, in the
+        unwinder's generator branch).
+      - PEP 479 is `gen_raised` too. The RuntimeError's cause is the
+        StopIteration, through `ex_mkf`'s `EXM_CAUSE`. The prelude's
+        generators are left out, because CPython's equivalents are
+        native code and let StopIteration through.
+      - Only the one-argument `throw()` is supported (a deviation).
+    - **exc_info per generator:** a generator keeps the exception it
+      handles while suspended (`GN_OWN`), and while it runs, its
+      resumer's (`GN_OUTER`). `gen_resume` swaps its own in, and
+      `gen_leave` swaps it back out. The one gap is when it handles the
+      very object its resumer handles: that is recorded as none, which
+      exc_info can't tell apart.
+    - A caught raise already finishes only the generators it unwinds,
+      since `ex_unwind` finishes each generator frame it leaves.
+      `vm_discard` runs only on the uncaught path. Pinned by
+      `gen_caught_raise.py`.
+  - KeyboardInterrupt, RecursionError, MemoryError and TimeoutError become
+    catchable.
+    - **As built:** all four are caught like any other exception, with one
+      exception: a **hard stop** (`EXF_HARD`, set by `vm_poll` through
+      `ex_mkf`), which `ex_find` lets pass every except clause while
+      finallys and cleanups still run. Hard stops are KILL; the user's
+      Ctrl-C inside an agent's EXEC, EVAL or steer's run (the user wins
+      over the agent's `except:`); and an EXEC still running a second
+      (`PY_GRACE`) after its catchable 30 s TimeoutError, at every frame
+      from then on. The user's Ctrl-C is sticky (#37): after a quarter
+      second (`PY_STOPG`, for its finallys), a hard KeyboardInterrupt at
+      every poll until >>>. A hard stop never pauses. The user's Ctrl-C in a
+      steer's run is never the steer's result (`px_trap_err`): `>>>`.
+    - A frame-mode EXEC stopped by its TimeoutError or by Ctrl-C keeps its
+      assignments, since FRAME_OUT's cleanup runs (#28.3).
+  - **#14's precondition, as built:** two exits leave by a *silent exit*
+    through the unwinder (`ts_exit`): `run()` inside a program, and
+    `monitor()`'s Y back to >>>. The silent exit is `EXF_SILENT`; it is
+    hard, never printed, and passes a steer's trap. Every finally on the
+    way runs once. Then `ex_uncaught` goes on as `ex_then` says: >>>, or
+    `ts_rerun`, which runs the program as the base frame. `run()` inside
+    an agent's EXEC is refused, as `monitor()` is. Only KILL's reset
+    skips finallys now.
+  - `vm_discard` stays the one place that finishes generators on an
+    unwind. **A caught raise finishes only the generators whose frames it
+    unwinds,** chosen by `vm_fp`, just as it restores only the sorts it
+    unwinds. Abandoning to `>>>` still finishes them all. Pin: a raise
+    caught inside the body of a for-loop over a generator leaves that
+    generator running.
+- **U4. The interim error hook goes.** The hook's reroute of errors to the
+  RESULT goes, and `serve()` wraps each exec in `try`/`except`.
+  - **`py_inexec` stays:** it means "inside an agent's EXEC or EVAL".
+    `monitor()`'s refusal (#93, `bi_monitor_c`) and the 30 s EXEC limit's
+    gate (`vm.s`) both depend on it, and so will P6's frame EXEC.
+  - Retag those sites so a grep for `T3-HOOK` finds only what U4 removes.
+  - **As built:** an error that leaves the EXEC's code frame (the
+    unwinder's not-found branch, at the frame whose caller is `py_drv`)
+    ends the EXEC there (`ex_leftexec`: no capture, no 30 s). A hard
+    TimeoutError becomes an ordinary one to `serve()`; the user's Ctrl-C
+    ended the EXEC at its raise and stays hard, so it ends the session.
+    `serve()`'s `except BaseException` makes the result with
+    `<py>(PY_EXERR, e)`, the one error-result builder (`px_exres_err`,
+    shared with a steer's run). `py_report`, `ts_resume` and
+    `ex_uncaught`'s reroute are gone, and nothing is tagged T3-HOOK.
+    Pin: `serve_catches_each_execs_error_and_goes_on`.
+  - Pins after U4: `monitor()` inside an exec is still refused, and
+    `while True: pass` in an EXEC still stops at 30 s. P6a then replaces the
+  wrapper's plain report with a pause (see Pythia's P6).
+- **U5. Limits, deviations, torture.**
+  - The deviations doc drops "errors can't be caught".
+  - `with` stays for T4, as does exceptions being real classes for user
+    code (subclassing).
+  - The whole corpus runs under torture.
+
+**Rules carried from T1/T2 (binding):**
+- No Python inside a native helper.
+- "Needs a frame" travels by return.
+- One list of native state.
+- Generators move frames between depths, so anything that names a frame
+  uses `vm_fp`.
+- **A raise's unwinder is the one routine** that walks frames for
+  handlers. P6's "unwind to frame N" uses it with a target, never a
+  second walker.
+- **A frame is never freed while an exception holds it.** The exception
+  object keeps its traceback as (frame, line) pairs, recorded as the
+  exception arrives in each frame; a re-raise adds none (mailbox #20). It's never an FR_PREV walk at read time:
+  FR_PREV is zeroed on yield and finish, and IPs move after a catch. That's
+  what lets P6 inspect a stack after it unwound.
+- **`vm_discard` takes a target frame.** A caught raise discards only to
+  its handler's frame; abandoning to `>>>` discards everything. P6's pause
+  parks a whole VM context and never calls `ts_vmreset` on it (Pythia's
+  P6, definitions 2).
+
+**Acceptance, the T3 row plus:**
+- `try`/`except` matches CPython on the corpus.
+- `finally` runs on every exit.
+- A caught raise inside a sort's key restores nothing outside it.
+- The native stack is flat across a 500-deep raise-and-catch chain.
+
 ### T4. Classes
 
 - **Definitions:** `class` statements, instances with attribute dicts,
@@ -355,7 +607,7 @@ since T1 (mailbox #22, #31).
 | `$FF` | Palimpsest: reset, the monitor, the disk boot, the Apple II entry points, the vectors; `bridge.s` at `$FF:F000` | 0, as Palimpsest's 8-bit code expects |
 | `$FE` | Threadsnake's runtime: `repl.s`, `objects.s`, `gc.s`, `vm.s`, `calls.s`, `builtins.s`, `containers.s`, `slices.s`, `hash.s`, `methods.s`, `dicts.s`, `sets.s`, `iters.s`, and the `$FE` side of `seam.s` | `$FE` |
 | `$FD` | Threadsnake's lexer and compiler: `lexer.s`, `compiler.s`, `comprehensions.s` (the compiling half; its append opcodes run in `vm.s`), `closures.s` (scope resolution), and `seam_fd.s` | `$FD` |
-| `$FC` | the str methods: `strings.s` (T2, mailbox #17/#18); Pythia's driver and `exec`/`eval`/`compile`: `pythia.s` (P3); with the `$FC` side of `seam.s` | `$FC` |
+| `$FC` | the str methods: `strings.s` (T2, mailbox #17/#18); Pythia's driver and `exec`/`eval`/`compile`: `pythia.s` (P3); the builtins over iterables: `iters_fc.s` (T3-0); with the `$FC` side of `seam.s` | `$FC` |
 
 - **Crossings.** Code in one bank reaches the other only through the long
   veneers in `seam.s`: `jsl` to a stub in the callee's bank that pushes the
@@ -414,7 +666,18 @@ since T1 (mailbox #22, #31).
   import machinery.
 - **Before the next move,** THUNK and LONG macros (as `defs.s`'s) replace
   the hand-written stubs in `seam.s`, so a move is a list, not ninety
-  edits.
+  edits. Done in T3-0 (the image byte for byte the same).
+- **`$FC`: the builtins over iterables (T3-0).** `iters_fc.s` holds
+  sorted, reversed, enumerate, zip, min, max, sum, any, all and the
+  prelude's hidden `<keysort>`, `<detach>`, `<mmempty>`, `<prelude>`;
+  `iters.s` keeps what `$FE` steps or calls (the `nx_*` iterator steps,
+  the hold helpers, `ds_restore`), and the messages and keyword lists.
+  The loops' hold leaves (`hd_t0`, `hd_set`) are `LEAF_*` instances in
+  both banks. It moved 1,987 bytes out of `$FE` (55,696 to 53,709).
+  Cost (frames, before/after): 2,000 `sorted()` 429/442; a round of
+  min/max/sum/zip/enumerate/reversed/any/all 1,490/1,536; 300 keyed
+  sorts 438/451; while, for, calls, kw calls, append, str methods and
+  `dict.get` unchanged (322, 273, 176, 268, 185, 540, 168).
 - **Shadowing:** on a ROM 03 board, `$C035` bit 5 clear shadows text page 2
   (`$0800-$0BFF`, Threadsnake's direct page and stack) into 1 MHz memory.
   Palimpsest writes `$28` (mailbox #33). With a 256 KB ROM the emulator

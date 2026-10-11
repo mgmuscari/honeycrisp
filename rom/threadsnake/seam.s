@@ -20,55 +20,13 @@
 ; ---- into $FE, for the compiler -----------------------------------------------
 
 ; Entry A16 I16; exit A16 I16; as the routine each calls.
-ts_alloc_l:
-        phb
-        phk
-        plb
-        jsr ts_alloc
-        plb
-        rtl
-tp_new_l:
-        phb
-        phk
-        plb
-        jsr tp_new
-        plb
-        rtl
-ts_intern_l:
-        phb
-        phk
-        plb
-        jsr ts_intern
-        plb
-        rtl
-ts_putdec_l:
-        phb
-        phk
-        plb
-        jsr ts_putdec
-        plb
-        rtl
-ts_err_begin_l:
-        phb
-        phk
-        plb
-        jsr ts_err_begin
-        plb
-        rtl
-ts_copy_l:
-        phb
-        phk
-        plb
-        jsr ts_copy
-        plb
-        rtl
-nm_str_l:
-        phb
-        phk
-        plb
-        jsr nm_str
-        plb
-        rtl
+        LONG ts_alloc_l, ts_alloc
+        LONG tp_new_l, tp_new
+        LONG ts_intern_l, ts_intern
+        LONG ts_putdec_l, ts_putdec
+        LONG ts_err_begin_l, ts_err_begin
+        LONG ts_copy_l, ts_copy
+        LONG nm_str_l, nm_str
 ; Fold an int operation for the compiler (compiler.s cp_fold): A = B_*
 ; (t0 op t1) or FO_NEG/FO_POS/FO_INV (op t0). r0 = the result, carry
 ; clear; or carry set when it would raise (a zero divisor, a negative
@@ -127,146 +85,79 @@ ts_puts_fd:
 
 ; Entry A16 I16; exit A16 I16; as the routine each calls (but N and Z:
 ; only C and the registers carry a result across).
-bi_int_l:
-        phb
-        phk
-        plb
-        jsr bi_int
-        plb
-        rtl
-cl_reverse_l:
-        phb
-        phk
-        plb
-        jsr cl_reverse
-        plb
-        rtl
-int_tag_l:
-        phb
-        phk
-        plb
-        jsr int_tag
-        plb
-        rtl
-int_untag0_l:
-        phb
-        phk
-        plb
-        jsr int_untag0
-        plb
-        rtl
-kw_get_l:
-        phb
-        phk
-        plb
-        jsr kw_get
-        plb
-        rtl
-kw_only_l:
-        phb
-        phk
-        plb
-        jsr kw_only
-        plb
-        rtl
-ls_append_l:
-        phb
-        phk
-        plb
-        jsr ls_append
-        plb
-        rtl
-ls_extend_l:
-        phb
-        phk
-        plb
-        jsr ls_extend
-        plb
-        rtl
-ls_new_l:
-        phb
-        phk
-        plb
-        jsr ls_new
-        plb
-        rtl
-mt_none_l:
-        phb
-        phk
-        plb
-        jsr mt_none
-        plb
-        rtl
-mt_one_l:
-        phb
-        phk
-        plb
-        jsr mt_one
-        plb
-        rtl
-mt_range_l:
-        phb
-        phk
-        plb
-        jsr mt_range
-        plb
-        rtl
-sq_cells_l:
-        phb
-        phk
-        plb
-        jsr sq_cells
-        plb
-        rtl
-ts_brepr_l:
-        phb
-        phk
-        plb
-        jsr ts_brepr
-        plb
-        rtl
-str_new_l:
-        phb
-        phk
-        plb
-        jsr str_new
-        plb
-        rtl
-str_put_l:
-        phb
-        phk
-        plb
-        jsr str_put
-        plb
-        rtl
-ts_iter_m_l:
-        phb
-        phk
-        plb
-        jsr ts_iter_m
-        plb
-        rtl
-ts_type_l:
-        phb
-        phk
-        plb
-        jsr ts_type
-        plb
-        rtl
-umul32_l:
-        phb
-        phk
-        plb
-        jsr umul32
-        plb
-        rtl
-vm_poll_l:
-        phb
-        phk
-        plb
-        jsr vm_poll
-        plb
-        rtl
+        LONG bi_int_l, bi_int
+        LONG cl_reverse_l, cl_reverse
+        LONG int_tag_l, int_tag
+        LONG int_untag0_l, int_untag0
+        LONG kw_get_l, kw_get
+        LONG kw_only_l, kw_only
+        LONG ls_append_l, ls_append
+        LONG ls_extend_l, ls_extend
+        LONG ls_new_l, ls_new
+        LONG mt_none_l, mt_none
+        LONG mt_one_l, mt_one
+        LONG mt_range_l, mt_range
+        LONG sq_cells_l, sq_cells
+        LONG ts_brepr_l, ts_brepr
+        LONG str_new_l, str_new
+        LONG str_put_l, str_put
+        LONG ts_iter_m_l, ts_iter_m
+        LONG ts_type_l, ts_type
+        LONG umul32_l, umul32
+        LONG vm_poll_l, vm_poll
+; ---- into $FE, for iters_fc.s (bank $FC, T3-0) ---------------------------------
+
+; Entry A16 I16; exit A16 I16; as the routine each calls (N and Z don't
+; carry across).
+        LONG bi_arg0_l, bi_arg0
+        LONG bi_atmost_l, bi_atmost
+        LONG bi_key_l, bi_key
+        LONG bi_nargs_l, bi_nargs
+        LONG bi_one_l, bi_one
+        LONG bi_tail_l, bi_tail
+        LONG ds_put_back_l, ds_put_back
+        LONG hd_next_l, hd_next
+        LONG int_untag1_l, int_untag1
+        LONG is_same_l, is_same
+        LONG it_hold_l, it_hold
+        LONG it_new_l, it_new
+        LONG ms_a_item_l, ms_a_item
+        LONG ms_copy_l, ms_copy
+        LONG ms_rev_a_l, ms_rev_a
+        LONG ms_sort_l, ms_sort
+        LONG ret_none_l, ret_none
+        LONG rg_len_l, rg_len
+        LONG rs_clear_l, rs_clear
+        LONG rs_set_l, rs_set
+        LONG srt_kw_l, srt_kw
+        LONG srt_list_l, srt_list
+        LONG srt_tail_l, srt_tail
+        LONG st_newest_l, st_newest
+        LONG ts_binary_l, ts_binary
+        LONG ts_cmp_l, ts_cmp
+        LONG ts_iter_l, ts_iter
+        LONG vw_kind_l, vw_kind
+; ---- into $FE, for exc.s (bank $FC, T3) ------------------------------------------
+
+; Entry A16 I16; exit A16 I16; as the routine each calls.
+        LONG ts_print_value_l, ts_print_value
+        LONG ts_print_repr_l, ts_print_repr
+        LONG ts_putc_l, ts_putc
+        LONG ts_puts_l, ts_puts
+        LONG ex_hidden_l, ex_hidden
+        LONG ts_clear_native_l, ts_clear_native
+; ---- into $FE, for pause.s (bank $FC, P6) -----------------------------------------
+
+; Entry A16 I16; exit A16 I16; as the routine each calls.
+        LONG gen_into_l, gen_into
+        LONG vm_push_r0_l, vm_push_r0
+        LONG vm_vbl_l, vm_vbl
+        LONG py_endsess_l, py_endsess
+        LONG vm_discard_l, vm_discard
+        LONG ts_putname_l, ts_putname
+        LONG str_cstr_l, str_cstr
+        LONG ts_str_cap_l, ts_str_cap
+        LONG py_agent_code_l, py_agent_code
 ; ts_truth's answer is Z: A = 0 and Z set when false, A = 1 when true.
 ts_truth_l:
         phb
@@ -284,112 +175,66 @@ ts_truth_l:
 ; mt_tab's entries for the str methods in $FC (a dispatch table and its
 ; targets live in one bank): each a thunk to its long entry there.
 ; Entry A16 I16; exit A16 I16; as the method.
-sxv_rsplit:
-        jsl sx_rsplit_l
-        rts
-sxv_split:
-        jsl sx_split_l
-        rts
-sxv_join:
-        jsl sx_join_l
-        rts
-sxv_strip:
-        jsl sx_strip_l
-        rts
-sxv_lstrip:
-        jsl sx_lstrip_l
-        rts
-sxv_rstrip:
-        jsl sx_rstrip_l
-        rts
-sxv_startswith:
-        jsl sx_startswith_l
-        rts
-sxv_endswith:
-        jsl sx_endswith_l
-        rts
-sxv_find:
-        jsl sx_find_l
-        rts
-sxv_rfind:
-        jsl sx_rfind_l
-        rts
-sxv_rindex:
-        jsl sx_rindex_l
-        rts
-sxv_index:
-        jsl sx_index_l
-        rts
-sxv_count:
-        jsl sx_count_l
-        rts
-sxv_replace:
-        jsl sx_replace_l
-        rts
-sxv_upper:
-        jsl sx_upper_l
-        rts
-sxv_lower:
-        jsl sx_lower_l
-        rts
-sxv_isdigit:
-        jsl sx_isdigit_l
-        rts
-sxv_isalpha:
-        jsl sx_isalpha_l
-        rts
-sxv_isspace:
-        jsl sx_isspace_l
-        rts
-sxv_isalnum:
-        jsl sx_isalnum_l
-        rts
-sxv_isupper:
-        jsl sx_isupper_l
-        rts
-sxv_islower:
-        jsl sx_islower_l
-        rts
-sxv_splitlines:
-        jsl sx_splitlines_l
-        rts
-sxv_partition:
-        jsl sx_partition_l
-        rts
-sxv_rpartition:
-        jsl sx_rpartition_l
-        rts
-sxv_zfill:
-        jsl sx_zfill_l
-        rts
-sxv_ljust:
-        jsl sx_ljust_l
-        rts
-sxv_rjust:
-        jsl sx_rjust_l
-        rts
-sxv_center:
-        jsl sx_center_l
-        rts
-sxv_capitalize:
-        jsl sx_capitalize_l
-        rts
-sxv_title:
-        jsl sx_title_l
-        rts
+        THUNK sxv_rsplit, sx_rsplit_l
+        THUNK sxv_split, sx_split_l
+        THUNK sxv_join, sx_join_l
+        THUNK sxv_strip, sx_strip_l
+        THUNK sxv_lstrip, sx_lstrip_l
+        THUNK sxv_rstrip, sx_rstrip_l
+        THUNK sxv_startswith, sx_startswith_l
+        THUNK sxv_endswith, sx_endswith_l
+        THUNK sxv_find, sx_find_l
+        THUNK sxv_rfind, sx_rfind_l
+        THUNK sxv_rindex, sx_rindex_l
+        THUNK sxv_index, sx_index_l
+        THUNK sxv_count, sx_count_l
+        THUNK sxv_replace, sx_replace_l
+        THUNK sxv_upper, sx_upper_l
+        THUNK sxv_lower, sx_lower_l
+        THUNK sxv_isdigit, sx_isdigit_l
+        THUNK sxv_isalpha, sx_isalpha_l
+        THUNK sxv_isspace, sx_isspace_l
+        THUNK sxv_isalnum, sx_isalnum_l
+        THUNK sxv_isupper, sx_isupper_l
+        THUNK sxv_islower, sx_islower_l
+        THUNK sxv_splitlines, sx_splitlines_l
+        THUNK sxv_partition, sx_partition_l
+        THUNK sxv_rpartition, sx_rpartition_l
+        THUNK sxv_zfill, sx_zfill_l
+        THUNK sxv_ljust, sx_ljust_l
+        THUNK sxv_rjust, sx_rjust_l
+        THUNK sxv_center, sx_center_l
+        THUNK sxv_capitalize, sx_capitalize_l
+        THUNK sxv_title, sx_title_l
 
 ; bi_table's entries for pythia.s's builtins (in $FC): thunks to their
 ; long entries there. Entry A16 I16; exit A16 I16; as the builtin.
-bxv_exec: jsl bi_exec_l
-        rts
-bxv_eval: jsl bi_eval_l
-        rts
-bxv_compile: jsl bi_compile_l
-        rts
-bxv_pythia: jsl bi_pythia_l
-        rts
-bxv_py: jsl bi_py_l
-        rts
+        THUNK bxv_exec, bi_exec_l
+        THUNK bxv_eval, bi_eval_l
+        THUNK bxv_compile, bi_compile_l
+        THUNK bxv_pythia, bi_pythia_l
+        THUNK bxv_py, bi_py_l
+        THUNK bxv_breakpoint, bi_breakpoint_l
+
+; bi_table's entries for iters_fc.s's builtins (in $FC): thunks to their
+; long entries there. Entry A16 I16; exit A16 I16; as the builtin.
+        THUNK bxv_sorted, bi_sorted_l
+        THUNK bxv_reversed, bi_reversed_l
+        THUNK bxv_enumerate, bi_enumerate_l
+        THUNK bxv_zip, bi_zip_l
+        THUNK bxv_min, bi_min_l
+        THUNK bxv_max, bi_max_l
+        THUNK bxv_sum, bi_sum_l
+        THUNK bxv_any, bi_any_l
+        THUNK bxv_all, bi_all_l
+        THUNK bxv_keysort, bi_keysort_l
+        THUNK bxv_mmempty, bi_mmempty_l
+        THUNK bxv_prelude, bi_prelude_l
+        THUNK bxv_detach, bi_detach_l
+
+; mt_tab's entries for a generator's throw() and close() (in $FC, exc.s).
+        THUNK gmv_throw, gm_throw_l
+        THUNK gmv_close, gm_close_l
 
 ; ---- bank $FC: strings.s, the str methods ------------------------------------
 
@@ -400,262 +245,82 @@ bxv_py: jsl bi_py_l
 
 ; Long entries into $FC: each sets DBR = $FC and puts the caller's back.
 ; Entry A16 I16; exit A16 I16; as the routine each calls.
-sx_rsplit_l:
-        phb
-        phk
-        plb
-        jsr sx_rsplit
-        plb
-        rtl
-sx_split_l:
-        phb
-        phk
-        plb
-        jsr sx_split
-        plb
-        rtl
-sx_join_l:
-        phb
-        phk
-        plb
-        jsr sx_join
-        plb
-        rtl
-sx_strip_l:
-        phb
-        phk
-        plb
-        jsr sx_strip
-        plb
-        rtl
-sx_lstrip_l:
-        phb
-        phk
-        plb
-        jsr sx_lstrip
-        plb
-        rtl
-sx_rstrip_l:
-        phb
-        phk
-        plb
-        jsr sx_rstrip
-        plb
-        rtl
-sx_startswith_l:
-        phb
-        phk
-        plb
-        jsr sx_startswith
-        plb
-        rtl
-sx_endswith_l:
-        phb
-        phk
-        plb
-        jsr sx_endswith
-        plb
-        rtl
-sx_find_l:
-        phb
-        phk
-        plb
-        jsr sx_find
-        plb
-        rtl
-sx_rfind_l:
-        phb
-        phk
-        plb
-        jsr sx_rfind
-        plb
-        rtl
-sx_rindex_l:
-        phb
-        phk
-        plb
-        jsr sx_rindex
-        plb
-        rtl
-sx_index_l:
-        phb
-        phk
-        plb
-        jsr sx_index
-        plb
-        rtl
-sx_count_l:
-        phb
-        phk
-        plb
-        jsr sx_count
-        plb
-        rtl
-sx_replace_l:
-        phb
-        phk
-        plb
-        jsr sx_replace
-        plb
-        rtl
-sx_upper_l:
-        phb
-        phk
-        plb
-        jsr sx_upper
-        plb
-        rtl
-sx_lower_l:
-        phb
-        phk
-        plb
-        jsr sx_lower
-        plb
-        rtl
-sx_isdigit_l:
-        phb
-        phk
-        plb
-        jsr sx_isdigit
-        plb
-        rtl
-sx_isalpha_l:
-        phb
-        phk
-        plb
-        jsr sx_isalpha
-        plb
-        rtl
-sx_isspace_l:
-        phb
-        phk
-        plb
-        jsr sx_isspace
-        plb
-        rtl
-sx_isalnum_l:
-        phb
-        phk
-        plb
-        jsr sx_isalnum
-        plb
-        rtl
-sx_isupper_l:
-        phb
-        phk
-        plb
-        jsr sx_isupper
-        plb
-        rtl
-sx_islower_l:
-        phb
-        phk
-        plb
-        jsr sx_islower
-        plb
-        rtl
-sx_splitlines_l:
-        phb
-        phk
-        plb
-        jsr sx_splitlines
-        plb
-        rtl
-sx_partition_l:
-        phb
-        phk
-        plb
-        jsr sx_partition
-        plb
-        rtl
-sx_rpartition_l:
-        phb
-        phk
-        plb
-        jsr sx_rpartition
-        plb
-        rtl
-sx_zfill_l:
-        phb
-        phk
-        plb
-        jsr sx_zfill
-        plb
-        rtl
-sx_ljust_l:
-        phb
-        phk
-        plb
-        jsr sx_ljust
-        plb
-        rtl
-sx_rjust_l:
-        phb
-        phk
-        plb
-        jsr sx_rjust
-        plb
-        rtl
-sx_center_l:
-        phb
-        phk
-        plb
-        jsr sx_center
-        plb
-        rtl
-sx_capitalize_l:
-        phb
-        phk
-        plb
-        jsr sx_capitalize
-        plb
-        rtl
-sx_title_l:
-        phb
-        phk
-        plb
-        jsr sx_title
-        plb
-        rtl
-ss_isspace_l:
-        phb
-        phk
-        plb
-        jsr ss_isspace
-        plb
-        rtl
-bi_exec_l:
-        phb
-        phk
-        plb
-        jsr bi_exec
-        plb
-        rtl
-bi_eval_l:
-        phb
-        phk
-        plb
-        jsr bi_eval
-        plb
-        rtl
-bi_compile_l:
-        phb
-        phk
-        plb
-        jsr bi_compile
-        plb
-        rtl
-bi_pythia_l:
-        phb
-        phk
-        plb
-        jsr bi_pythia
-        plb
-        rtl
-bi_py_l:
-        phb
-        phk
-        plb
-        jsr bi_py
-        plb
-        rtl
+        LONG sx_rsplit_l, sx_rsplit
+        LONG sx_split_l, sx_split
+        LONG sx_join_l, sx_join
+        LONG sx_strip_l, sx_strip
+        LONG sx_lstrip_l, sx_lstrip
+        LONG sx_rstrip_l, sx_rstrip
+        LONG sx_startswith_l, sx_startswith
+        LONG sx_endswith_l, sx_endswith
+        LONG sx_find_l, sx_find
+        LONG sx_rfind_l, sx_rfind
+        LONG sx_rindex_l, sx_rindex
+        LONG sx_index_l, sx_index
+        LONG sx_count_l, sx_count
+        LONG sx_replace_l, sx_replace
+        LONG sx_upper_l, sx_upper
+        LONG sx_lower_l, sx_lower
+        LONG sx_isdigit_l, sx_isdigit
+        LONG sx_isalpha_l, sx_isalpha
+        LONG sx_isspace_l, sx_isspace
+        LONG sx_isalnum_l, sx_isalnum
+        LONG sx_isupper_l, sx_isupper
+        LONG sx_islower_l, sx_islower
+        LONG sx_splitlines_l, sx_splitlines
+        LONG sx_partition_l, sx_partition
+        LONG sx_rpartition_l, sx_rpartition
+        LONG sx_zfill_l, sx_zfill
+        LONG sx_ljust_l, sx_ljust
+        LONG sx_rjust_l, sx_rjust
+        LONG sx_center_l, sx_center
+        LONG sx_capitalize_l, sx_capitalize
+        LONG sx_title_l, sx_title
+        LONG ss_isspace_l, ss_isspace
+        LONG bi_exec_l, bi_exec
+        LONG bi_eval_l, bi_eval
+        LONG bi_compile_l, bi_compile
+        LONG bi_pythia_l, bi_pythia
+        LONG bi_py_l, bi_py
+        LONG bi_breakpoint_l, bi_breakpoint
+        LONG bi_sorted_l, bi_sorted
+        LONG bi_reversed_l, bi_reversed
+        LONG bi_enumerate_l, bi_enumerate
+        LONG bi_zip_l, bi_zip
+        LONG bi_min_l, bi_min
+        LONG bi_max_l, bi_max
+        LONG bi_sum_l, bi_sum
+        LONG bi_any_l, bi_any
+        LONG bi_all_l, bi_all
+        LONG bi_keysort_l, bi_keysort
+        LONG bi_mmempty_l, bi_mmempty
+        LONG bi_prelude_l, bi_prelude
+        LONG bi_detach_l, bi_detach
+        LONG gm_throw_l, gm_throw
+        LONG gm_close_l, gm_close
+        LONG gen_raised_l, gen_raised
+        LONG ex_make_l, ex_make
+        LONG ex_print_line_l, ex_print_line
+        LONG ex_print_str_l, ex_print_str
+        LONG ex_print_repr_l, ex_print_repr
+        LONG ex_getattr_l, ex_getattr
+        LONG ex_subclass_l, ex_subclass
+        LONG ex_boot_l, ex_boot
+        LONG bi_excall_l, bi_excall
+        LONG ex_inst_l, ex_inst
+        LONG ex_match_l, ex_match
+        LONG co_line_l, co_line
+        LONG px_scan_l, px_scan
+        LONG px_close_note_l, px_close_note
+        LONG px_filter_l, px_filter
+        LONG px_debug_l, px_debug
+        LONG px_close_out_l, px_close_out
+        LONG px_frame_in_l, px_frame_in
+        LONG px_frame_out_l, px_frame_out
+        LONG px_ki_once_l, px_ki_once
+        LONG px_arrive_l, px_arrive
+        LONG px_land_l, px_land
+        LONG px_replaced_l, px_replaced
+        LONG px_rearm_l, px_rearm
+        LONG px_swallow_l, px_swallow
+        LONG px_tok_end_l, px_tok_end

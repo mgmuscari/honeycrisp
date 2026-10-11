@@ -1253,7 +1253,7 @@ st_selfin:
         sta t3+2
         jmp st_has
 
-e_setpop: .byte "KeyError: 'pop from an empty set'",0
+e_setpop: .byte "KeyError: pop from an empty set",0  ; (str(e): its repr)
 
 ; ---- the set operators -------------------------------------------------------
 

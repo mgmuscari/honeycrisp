@@ -45,6 +45,7 @@ pub mod http;
 pub mod machine;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod profile;
+pub mod context;
 /// The Palimpsest target: Threadsnake through EXEC, EVAL and STATE (P4).
 #[cfg(not(target_arch = "wasm32"))]
 pub mod palimpsest;
@@ -120,7 +121,8 @@ fn mandatory_denied(a: &Action) -> bool {
         Action::KeyInject(_) | Action::MouseTo { .. } | Action::ToolboxCall { .. } => false,
         // Full control (docs/design/pythia-palimpsest.md): the code runs in
         // the driver's language, which has no deny set of its own.
-        Action::Exec { .. } | Action::Eval { .. } | Action::State => false,
+        Action::Exec { .. } | Action::Eval { .. } | Action::State
+        | Action::Frames | Action::Steer { .. } | Action::Catch { .. } => false,
     }
 }
 /// Why the card refused a proposal: the `value` of the denied verdict it
@@ -151,6 +153,10 @@ pub mod reg {
     pub const CAPS: u8 = 8;
     pub const KILL: u8 = 9;
     pub const ATTACH: u8 = 0xA;
+    /// b0 = 1: the host turned the debugger on (`--agent-debug`), so an
+    /// uncaught error at `>>>` pauses (P6, trigger (b)). Bus writes are
+    /// ignored; KILLED reads 0.
+    pub const DEBUG: u8 = 0xB;
     pub const VERSION: u8 = 0xE;
     pub const ID: u8 = 0xF;
 }
@@ -199,6 +205,9 @@ pub mod op {
     /// Driver declares its protected regions and writable data buffers.
     /// Accepted only before the grant latch closes.
     pub const DECLARE: u8 = 0x0A;
+    /// The guest opened a pause (a `Pause` note) or, empty, closed it (P6).
+    /// Kept for the host; never reaches the backend, so no model call.
+    pub const PAUSED: u8 = 0x0B;
     pub const TOKENS: u8 = 0x81;
     pub const PROPOSE: u8 = 0x82;
     pub const ERROR: u8 = 0x83;
@@ -233,6 +242,8 @@ pub mod error {
     /// The session ended because it was cancelled (CANCEL, or the host):
     /// the backend's `CANCELLED` end, as its own code (mailbox #35).
     pub const CANCELLED: u8 = 10;
+    /// A request whose payload doesn't parse (a PAUSED note).
+    pub const MALFORMED: u8 = 11;
 }
 
 /// The action vocabulary of agent mode. Closed for the mediated targets
@@ -250,15 +261,119 @@ pub enum Action {
     ToolboxCall { call: u16, params: Vec<u8> },
     /// Move the pointer to (x, y) in display pixels, button state.
     MouseTo { x: u16, y: u16, button: bool },
-    /// Run Threadsnake statements in the session's globals; the verdict's
-    /// data is an `ExecResult`.
-    Exec { source: Vec<u8> },
-    /// Evaluate a Threadsnake expression; `ExecResult::repr` has its repr.
-    Eval { source: Vec<u8> },
+    /// Run Threadsnake statements in the session's globals (`frame` =
+    /// `GLOBALS`) or in an open pause's frame (P6); the verdict's data is
+    /// an `ExecResult`.
+    Exec { frame: u16, source: Vec<u8> },
+    /// Evaluate a Threadsnake expression, as EXEC; `ExecResult::repr` has
+    /// its repr.
+    Eval { frame: u16, source: Vec<u8> },
     /// The session's state: its globals with their types and reprs, the
     /// last output, the display mode, the text page; the verdict's data is
     /// a `StateResult`.
     State,
+    /// The open pause's frame chain (P6); the verdict's data is a
+    /// `FramesResult`.
+    Frames,
+    /// How a paused raise goes on, at `frame` (0 innermost; u16, as every
+    /// frame index: a stack can be 900 deep, mailbox #7), with the
+    /// expression `source` where the action takes one (P6). The verdict's
+    /// data is the resumed code's `ExecResult`.
+    Steer { act: SteerAct, frame: u16, source: Vec<u8> },
+    /// Pause at a raise of these classes (space-separated; empty clears),
+    /// even one a handler would catch (P6, trigger (c)).
+    Catch { names: Vec<u8> },
+}
+
+/// A STEER's action byte (design P6; return, raise and retry are P6c's,
+/// signed off as a one-way door: Definitions 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SteerAct {
+    /// The raise continues exactly as if there had been no pause.
+    Unwind = 0,
+    /// At a `breakpoint()` only: it returns None.
+    Continue = 1,
+    /// Frames 0 to N-1 are discarded (their finallys run); frame N
+    /// returns the value of `source`, evaluated in N first.
+    Return = 2,
+    /// Frames 0 to N-1 are discarded; frame N raises `source`'s exception.
+    Raise = 3,
+    /// Frames 0 to N-1 are discarded; frame N starts again at its entry,
+    /// its locals as they are now. Not for a generator or the base frame.
+    Retry = 4,
+}
+
+/// What opened a pause (FRAMES's and PAUSED's trigger byte).
+pub mod trigger {
+    /// An uncaught error in the agent's own EXEC or EVAL: (a).
+    pub const AGENT: u8 = 0;
+    /// An uncaught error at `>>>`, with the debugger on: (b).
+    pub const UNCAUGHT: u8 = 1;
+    /// `breakpoint()`: (c).
+    pub const BREAKPOINT: u8 = 2;
+    /// A raise matching the CATCH filter: (c).
+    pub const CATCH: u8 = 3;
+}
+
+/// A paused frame's flags.
+pub mod frame_flag {
+    pub const GENERATOR: u8 = 0x01;
+    /// The chain's base frame (the EXEC's code, or the program's).
+    pub const BASE: u8 = 0x02;
+}
+
+/// EXEC's and EVAL's frame index for the session's globals (P6: frame
+/// indexes are u16, mailbox #7).
+pub const GLOBALS: u16 = 0xFFFF;
+
+/// A RESULT's value is a bitset, for EXEC, EVAL and STEER (mailbox #62).
+/// b0: a pause is open after this (the code raised and is parked; its
+/// `ExecResult` holds the error line and the output so far).
+pub const PAUSED: u8 = 1;
+
+/// b1: a `finally` in a frame the steer discarded returned or broke out,
+/// swallowing it; the code went on from there (P6c).
+pub const STEER_CANCELLED: u8 = 2;
+
+/// b2: the steer's expression raised: nothing was discarded, no `finally`
+/// ran, and the pause stays open (b0 is set too); the data is the
+/// expression's error (P6c, #62).
+pub const NOT_APPLIED: u8 = 4;
+
+/// Driver refusals of P6's kinds (a denied verdict's value).
+pub mod pause_refusal {
+    pub const NO_PAUSE: u8 = 4;
+    pub const NO_SUCH_FRAME: u8 = 5;
+    pub const NOT_OFFERED: u8 = 6;
+    /// A CATCH named something that isn't an exception class (P6b-2).
+    pub const NO_SUCH_CLASS: u8 = 7;
+}
+
+/// Reads u8s, u16s (little-endian) and u16-length fields off a payload.
+struct Fields<'a>(&'a [u8]);
+
+impl Fields<'_> {
+    fn byte(&mut self) -> Option<u8> {
+        let (&b, rest) = self.0.split_first()?;
+        self.0 = rest;
+        Some(b)
+    }
+
+    fn word(&mut self) -> Option<u16> {
+        Some(u16::from_le_bytes([self.byte()?, self.byte()?]))
+    }
+
+    fn field(&mut self) -> Option<Vec<u8>> {
+        let n = self.word()? as usize;
+        let f = self.0.get(..n)?.to_vec();
+        self.0 = &self.0[n..];
+        Some(f)
+    }
+}
+
+fn put_field(v: &mut Vec<u8>, f: &[u8]) {
+    v.extend((f.len() as u16).to_le_bytes());
+    v.extend(f);
 }
 
 impl Action {
@@ -266,7 +381,8 @@ impl Action {
     /// 1 READ_MEM addr24 len16 · 2 WRITE_MEM addr24 len16 data ·
     /// 3 SOFT_SWITCH addr16 rw(0 read, 1 write) value · 4 KEY_INJECT key ·
     /// 5 TOOLBOX_CALL call16 params · 6 MOUSE_TO x16 y16 button ·
-    /// 7 EXEC len16 source · 8 EVAL len16 source · 9 STATE
+    /// 7 EXEC frame16 len16 source · 8 EVAL frame16 len16 source · 9 STATE ·
+    /// 10 FRAMES · 11 STEER act frame16 len16 source · 12 CATCH len16 names
     pub fn encode(&self) -> Vec<u8> {
         let a24 = |a: u32| [a as u8, (a >> 8) as u8, (a >> 16) as u8];
         match self {
@@ -283,18 +399,184 @@ impl Action {
             Action::MouseTo { x, y, button } => {
                 [&[6][..], &x.to_le_bytes(), &y.to_le_bytes(), &[*button as u8]].concat()
             }
-            Action::Exec { source } => [&[7][..], &(source.len() as u16).to_le_bytes(), source].concat(),
-            Action::Eval { source } => [&[8][..], &(source.len() as u16).to_le_bytes(), source].concat(),
+            Action::Exec { frame, source } => {
+                [&[7][..], &frame.to_le_bytes(), &(source.len() as u16).to_le_bytes(), source].concat()
+            }
+            Action::Eval { frame, source } => {
+                [&[8][..], &frame.to_le_bytes(), &(source.len() as u16).to_le_bytes(), source].concat()
+            }
             Action::State => vec![9],
+            Action::Frames => vec![10],
+            Action::Steer { act, frame, source } => {
+                [&[11, *act as u8][..], &frame.to_le_bytes(), &(source.len() as u16).to_le_bytes(), source].concat()
+            }
+            Action::Catch { names } => [&[12][..], &(names.len() as u16).to_le_bytes(), names].concat(),
         }
     }
 
     /// The source an EXEC or EVAL runs.
     pub fn source(&self) -> Option<&[u8]> {
         match self {
-            Action::Exec { source } | Action::Eval { source } => Some(source),
+            Action::Exec { source, .. } | Action::Eval { source, .. } => Some(source),
             _ => None,
         }
+    }
+
+    /// What the audit log digests before the driver can act on it: the
+    /// source of an EXEC or EVAL, the whole of a STEER or CATCH after its
+    /// kind (mailbox #12).
+    fn audited(&self) -> Option<Vec<u8>> {
+        match self {
+            Action::Steer { .. } | Action::Catch { .. } => Some(self.encode()[1..].to_vec()),
+            _ => self.source().map(<[u8]>::to_vec),
+        }
+    }
+
+    /// Only Palimpsest's driver answers these: a session that posts one is
+    /// full control.
+    fn is_code(&self) -> bool {
+        matches!(self, Action::Exec { .. } | Action::Eval { .. } | Action::State
+            | Action::Frames | Action::Steer { .. } | Action::Catch { .. })
+    }
+}
+
+/// A paused frame, as FRAMES gives it: the function, its line, its flags
+/// (`frame_flag`), the count of its locals and those given, each given
+/// one's name, type and bounded repr.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PauseFrame {
+    pub function: Vec<u8>,
+    pub line: u16,
+    pub flags: u8,
+    pub total: u16,
+    pub locals: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)>,
+}
+
+/// What a FRAMES left, in its verdict's data (P6), fields as STATE's
+/// (mailbox #63): the exception's class and message, the trigger, the
+/// count of frames and of those given, then each given frame, innermost
+/// first: function, line u16, flags u8, locals total u16 and given u16,
+/// and each given local's name, type and repr. A driver short of room
+/// gives fewer frames or locals.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FramesResult {
+    pub class: Vec<u8>,
+    pub message: Vec<u8>,
+    pub trigger: u8,
+    pub total: u16,
+    pub frames: Vec<PauseFrame>,
+}
+
+impl FramesResult {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut v = Vec::new();
+        put_field(&mut v, &self.class);
+        put_field(&mut v, &self.message);
+        v.push(self.trigger);
+        v.extend(self.total.to_le_bytes());
+        v.extend((self.frames.len() as u16).to_le_bytes());
+        for f in &self.frames {
+            put_field(&mut v, &f.function);
+            v.extend(f.line.to_le_bytes());
+            v.push(f.flags);
+            v.extend(f.total.to_le_bytes());
+            v.extend((f.locals.len() as u16).to_le_bytes());
+            for (n, t, r) in &f.locals {
+                for x in [n, t, r] { put_field(&mut v, x); }
+            }
+        }
+        v
+    }
+
+    /// None unless `d` is exactly one FramesResult.
+    pub fn decode(d: &[u8]) -> Option<FramesResult> {
+        let mut d = Fields(d);
+        let (class, message, trigger, total) = (d.field()?, d.field()?, d.byte()?, d.word()?);
+        let mut frames = vec![];
+        for _ in 0..d.word()? {
+            let (function, line, flags, total) = (d.field()?, d.word()?, d.byte()?, d.word()?);
+            let mut locals = vec![];
+            for _ in 0..d.word()? {
+                locals.push((d.field()?, d.field()?, d.field()?));
+            }
+            frames.push(PauseFrame { function, line, flags, total, locals });
+        }
+        d.0.is_empty().then_some(FramesResult { class, message, trigger, total, frames })
+    }
+}
+
+impl FramesResult {
+    /// Where it stopped, as the guest's PAUSED note says it.
+    pub fn pause(&self) -> Pause {
+        let (function, line) = self.frames.first().map_or((b"?".to_vec(), 0), |f| (f.function.clone(), f.line));
+        Pause { trigger: self.trigger, frames: self.total, line, class: self.class.clone(), message: self.message.clone(), function }
+    }
+}
+
+/// The one way bytes from the card or guest memory become text (mailbox
+/// #32): printable ASCII as it is, every other byte as \xNN. The IIgs's
+/// text is 7-bit, so nothing real is lost; and with no UTF-8 decode, no
+/// newline, U+2028 or ESC from the guest reaches a prompt, the panel or
+/// the terminal.
+pub fn guest_text(b: &[u8]) -> String {
+    let mut s = String::with_capacity(b.len());
+    for &c in b {
+        if (0x20..=0x7E).contains(&c) { s.push(c as char) } else { s.push_str(&format!("\\x{c:02X}")) }
+    }
+    s
+}
+
+/// `guest_text` line by line, for text that keeps its lines (a goal sent
+/// with PROMPT): each line is escaped, and the lines stay lines.
+pub fn guest_lines(b: &[u8]) -> String {
+    b.split(|&c| c == b'\n').map(guest_text).collect::<Vec<_>>().join("\n")
+}
+
+/// The guest's PAUSED note (P6): where a pause stopped, for the host's
+/// panel. Trigger u8, frames u16, line u16, then class, message and
+/// function as u16-length fields.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pause {
+    pub trigger: u8,
+    pub frames: u16,
+    pub line: u16,
+    pub class: Vec<u8>,
+    pub message: Vec<u8>,
+    pub function: Vec<u8>,
+}
+
+impl Pause {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut v = vec![self.trigger];
+        v.extend(self.frames.to_le_bytes());
+        v.extend(self.line.to_le_bytes());
+        for f in [&self.class, &self.message, &self.function] { put_field(&mut v, f); }
+        v
+    }
+
+    /// None unless `d` is exactly one note.
+    pub fn decode(d: &[u8]) -> Option<Pause> {
+        let mut d = Fields(d);
+        let p = Pause { trigger: d.byte()?, frames: d.word()?, line: d.word()?,
+            class: d.field()?, message: d.field()?, function: d.field()? };
+        d.0.is_empty().then_some(p)
+    }
+
+    /// "ZeroDivisionError in f, line 3" ("breakpoint() in f, line 3").
+    pub fn at(&self) -> String {
+        let what = if self.trigger == trigger::BREAKPOINT { "breakpoint()".into() } else { guest_text(&self.class) };
+        format!("{what} in {}, line {}", guest_text(&self.function), self.line)
+    }
+
+    /// "ZeroDivisionError: division by zero in f, line 3 (2 frames)".
+    pub fn summary(&self) -> String {
+        let what = match (self.trigger, self.message.is_empty()) {
+            (trigger::BREAKPOINT, _) => "breakpoint()".into(),
+            (_, true) => guest_text(&self.class),
+            (_, false) => format!("{}: {}", guest_text(&self.class), guest_text(&self.message)),
+        };
+        let k = if self.frames == 1 { "frame" } else { "frames" };
+        format!("{what} in {}, line {} ({} {k})", guest_text(&self.function), self.line, self.frames)
     }
 }
 
@@ -443,6 +725,10 @@ pub enum AuditEntry {
     Code { seq: u16, kind: u8, len: u16, hash: u32 },
     /// The card pulled /RES: a KILL in a full-control session.
     KillReset,
+    /// A PROMPT, GENERATE or AGENT arrived while a session ran: refused
+    /// with no frame and nothing submitted (mailbox #46 (a)); only code
+    /// poking the card does this.
+    BusyRefused { op: u8 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -611,6 +897,10 @@ pub struct Pythia {
     audit: AuditLog,
     /// Seqs of proposals posted and not yet answered.
     outstanding: Vec<u16>,
+    /// Proposals a soft reset dropped mid-session: their late RESULTs are
+    /// swallowed, not answered with an ERROR the next session would read
+    /// as its end (mailbox #52).
+    orphaned: Vec<u16>,
     /// KILL latched: only /RST clears it.
     killed: bool,
     /// The physical switch in series with the /DMA and RDY drivers.
@@ -651,8 +941,9 @@ pub struct Pythia {
     link: bool,
     /// When (tick time) a KILL in a full-control session becomes /RES.
     reset_at: Option<u64>,
-    /// The card has posted EXEC, EVAL or STATE since the last external
-    /// /RST: a full-control session, where any code may run, so a KILL
+    /// The card has posted a full-control kind (EXEC, EVAL, STATE, FRAMES,
+    /// STEER, CATCH) or heard a pause open since the last external /RST:
+    /// a full-control session, where any code may run, so a KILL
     /// always resets (no software ack could be trusted: the code can
     /// write anything the driver can). Mediated profiles never set it.
     code_posted: bool,
@@ -664,6 +955,11 @@ pub struct Pythia {
     /// The host asks the IIgs to start its driver (ATTACH b0), until the
     /// IIgs takes it (mailbox #54).
     attach_req: bool,
+    /// The host turned the debugger on (DEBUG b0, P6).
+    debugger: bool,
+    /// The pause the guest last said it opened (op::PAUSED), until it says
+    /// it closed, or a reset or KILL ends it.
+    pause: Option<Pause>,
 }
 
 /// Slot ROM. Every byte the ROMs and GS/OS read at startup is chosen
@@ -724,6 +1020,7 @@ impl Pythia {
             busy: false,
             audit: AuditLog::default(),
             outstanding: Vec::new(),
+            orphaned: Vec::new(),
             killed: false,
             dma_switch: false,
             dma_armed: false,
@@ -753,6 +1050,8 @@ impl Pythia {
             reset_req: false,
             now: 0,
             attach_req: false,
+            debugger: false,
+            pause: None,
         }
     }
 
@@ -803,6 +1102,20 @@ impl Pythia {
     pub fn with_dma_switch(mut self, on: bool) -> Self {
         self.dma_switch = on;
         self
+    }
+
+    /// The debugger toggle (`--agent-debug`, the launcher's): DEBUG b0
+    /// tells Palimpsest to pause at an uncaught error at `>>>` (P6 (b)).
+    /// The host's setting: no bus write or reset changes it.
+    pub fn with_debugger(mut self, on: bool) -> Self {
+        self.debugger = on;
+        self
+    }
+
+    /// The pause the guest has open, by its last PAUSED note. For the host
+    /// only, as `code_posted`.
+    pub fn pause(&self) -> Option<&Pause> {
+        self.pause.as_ref()
     }
 
     /// Throw the physical switch (host/UI only). An off->on edge after /RST
@@ -980,8 +1293,16 @@ impl Pythia {
         self.caps = 0;
         self.dma_queue.clear();
         self.history.quarantined = true; // kept for forensics, out of prompts
+        self.set_pause(None); // nothing resumes a chain after KILL
         self.backend.submit(Request::Cancel);
         self.audit.push(AuditEntry::Killed);
+    }
+
+    /// The card's pause, told to the backend as it changes.
+    fn set_pause(&mut self, p: Option<Pause>) {
+        if p == self.pause { return; }
+        self.backend.pause(p.as_ref());
+        self.pause = p;
     }
 
     /// DOORBELL: decode the request frame in page 0 and act on it.
@@ -996,6 +1317,10 @@ impl Pythia {
         let payload = self.mailbox[HEADER..HEADER + len].to_vec();
         if crc16(&payload) != crc { return self.error(error::CRC); }
         match rang {
+            // While a session runs, these would cancel it or start an
+            // unasked model call: refused silently, as an ERROR frame would
+            // end the guest's serve() (mailbox #46 (a)).
+            op::PROMPT | op::GENERATE | op::AGENT if self.busy => self.audit.push(AuditEntry::BusyRefused { op: rang }),
             op::PROMPT => { self.goal = payload.clone(); self.backend.submit(Request::Prompt(payload)) }
             op::GENERATE => {
                 self.busy = true;
@@ -1010,6 +1335,10 @@ impl Pythia {
                 self.backend.submit(Request::Agent);
             }
             op::CANCEL => { self.busy = false; self.backend.submit(Request::Cancel) }
+            op::RESULT if payload.len() >= 4 && self.orphaned.contains(&u16::from_le_bytes([payload[0], payload[1]])) => {
+                let seq = u16::from_le_bytes([payload[0], payload[1]]);
+                self.orphaned.retain(|&s| s != seq);
+            }
             op::RESULT if payload.len() >= 4 => {
                 let seq = u16::from_le_bytes([payload[0], payload[1]]);
                 let Some(i) = self.outstanding.iter().position(|&s| s == seq) else {
@@ -1049,6 +1378,13 @@ impl Pythia {
                 self.audit.push(AuditEntry::DeclareRefused);
                 self.error(error::LATCHED);
             }
+            op::PAUSED if payload.is_empty() => self.set_pause(None),
+            op::PAUSED => match Pause::decode(&payload) {
+                // A parked chain is code the card can't trust to stop: a
+                // KILL now resets, session or not (mailbox #12).
+                Some(p) => { self.set_pause(Some(p)); self.code_posted = true; }
+                None => self.error(error::MALFORMED),
+            },
             op::DECLARE => {
                 // Records: [kind(0=protect,1=writable), lo u16 LE, hi u16 LE].
                 for r in payload.chunks(5).filter(|r| r.len() == 5) {
@@ -1081,6 +1417,7 @@ impl Pythia {
                 AuditEntry::DmaRefused { addr, why, .. } => (5, *addr, *why as u8),
                 AuditEntry::Code { seq, hash, .. } => (10, *seq, *hash as u8),
                 AuditEntry::KillReset => (11, 0, 0),
+                AuditEntry::BusyRefused { op } => (12, 0, *op),
             };
             [kind, seq as u8, (seq >> 8) as u8, detail]
         }).collect()
@@ -1111,6 +1448,8 @@ impl Pythia {
                     Frame { op: op::PROPOSE, flags: 0, payload: a.encode(), action: Some(a) }
                 }
                 Event::Error(msg) => {
+                    // A session's end, as a last TOKENS is (mailbox #46).
+                    self.busy = false;
                     let payload = if msg == backend::CANCELLED {
                         vec![error::CANCELLED]
                     } else {
@@ -1144,11 +1483,11 @@ impl Pythia {
                 frame_hash: self.last_frame_hash,
                 ..Default::default()
             }));
-            if matches!(action, Action::Exec { .. } | Action::Eval { .. } | Action::State) {
+            if action.is_code() {
                 self.code_posted = true;
             }
-            if let Some(src) = action.source() {
-                let (kind, len, hash) = (action.encode()[0], src.len() as u16, fnv1a(src));
+            if let Some(src) = action.audited() {
+                let (kind, len, hash) = (action.encode()[0], src.len() as u16, fnv1a(&src));
                 self.audit.push(AuditEntry::Proposed { seq: self.seq, action });
                 self.audit.push(AuditEntry::Code { seq: self.seq, kind, len, hash });
             } else {
@@ -1189,8 +1528,20 @@ impl SlotCard for Pythia {
             (reg::CONTROL, None) => self.control,
             (reg::CONTROL, Some(v)) => {
                 if v & control::SOFT_RESET != 0 {
+                    // It ends the session as a reset does: nothing the old
+                    // one produces reaches the next (mailbox #46, #51).
+                    let was_busy = self.busy;
+                    if was_busy { self.backend.submit(Request::Cancel); }
+                    self.backend.reset();
+                    let dropped = std::mem::take(&mut self.outstanding);
                     // IRQ stays disabled: enable it with a separate write.
                     self.soft_reset();
+                    if was_busy {
+                        // The backend's own CANCELLED went with its reset:
+                        // the card tells the guest's serve() itself (#52).
+                        self.orphaned = dropped;
+                        self.outbox.push_back(Frame { op: op::ERROR, flags: 0, payload: vec![error::CANCELLED], action: None });
+                    }
                     return 0;
                 }
                 if v & control::ACK != 0 { self.cause = 0; }
@@ -1210,6 +1561,7 @@ impl SlotCard for Pythia {
             (reg::CAPS, Some(v)) => { if !self.killed { self.write_caps(v) } 0 }
             (reg::ATTACH, None) => (self.attach_req && !self.killed) as u8,
             (reg::ATTACH, Some(_)) => { self.attach_req = false; 0 }
+            (reg::DEBUG, None) => (self.debugger && !self.killed) as u8,
             (reg::ID, None) => b'P',
             (reg::VERSION, None) => VERSION,
             _ => 0,
@@ -1288,6 +1640,8 @@ impl SlotCard for Pythia {
         // leaves KILLED latched, and the session full control: only an
         // external /RST (Ctrl-Reset, power) clears them.
         self.attach_req = false;
+        self.orphaned.clear();
+        self.set_pause(None); // the machine starts over
         if !std::mem::take(&mut self.reset_req) {
             self.killed = false;
             self.code_posted = false;
@@ -1572,18 +1926,20 @@ mod tests {
     #[test]
     fn exec_eval_and_state_encode_and_need_no_capability() {
         // docs/design/pythia-palimpsest.md P2: full control, no grant.
-        assert_eq!(Action::Exec { source: b"x = 6*7".to_vec() }.encode(), [&[7, 7, 0][..], b"x = 6*7"].concat());
-        assert_eq!(Action::Eval { source: b"x".to_vec() }.encode(), vec![8, 1, 0, b'x']);
+        assert_eq!(Action::Exec { frame: GLOBALS, source: b"x = 6*7".to_vec() }.encode(), [&[7, 0xFF, 0xFF, 7, 0][..], b"x = 6*7"].concat());
+        assert_eq!(Action::Eval { frame: GLOBALS, source: b"x".to_vec() }.encode(), vec![8, 0xFF, 0xFF, 1, 0, b'x']);
+        // P6: a pause's frame, u16 (mailbox #7)
+        assert_eq!(Action::Eval { frame: 0x0102, source: b"x".to_vec() }.encode(), vec![8, 2, 1, 1, 0, b'x']);
         assert_eq!(Action::State.encode(), vec![9]);
         let mut s = System::new(vec![0xEE; 0x2_0000], 2);
         s.reset();
-        let echo = Echo::scripted([Event::Propose(Action::Exec { source: b"print(1)".to_vec() })]);
+        let echo = Echo::scripted([Event::Propose(Action::Exec { frame: GLOBALS, source: b"print(1)".to_vec() })]);
         s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(echo))));
         s.write(0x00_C02D, 0x10);
         s.write(0x00_C0C4, 0xFF);
         s.slots[4].as_mut().unwrap().tick(0);
         let f = page1(&mut s);
-        assert_eq!((f[2], f[HEADER], f[HEADER + 1]), (op::PROPOSE, 7, 8), "posted with no CAPS grant");
+        assert_eq!((f[2], f[HEADER], f[HEADER + 3]), (op::PROPOSE, 7, 8), "posted with no CAPS grant");
     }
 
     #[test]
@@ -1615,7 +1971,7 @@ mod tests {
         let mut s = System::new(vec![0xEE; 0x2_0000], 2);
         s.reset();
         let src = b"while True: pass".to_vec();
-        let echo = Echo::scripted([Event::Propose(Action::Eval { source: src.clone() })]);
+        let echo = Echo::scripted([Event::Propose(Action::Eval { frame: GLOBALS, source: src.clone() })]);
         let card = Pythia::with_backend(4, Box::new(echo));
         let audit = card.audit();
         s.insert_card(4, Box::new(card));
@@ -1645,7 +2001,7 @@ mod tests {
         for (pending, forge) in [(true, false), (true, true), (false, false)] {
             let mut s = System::new(vec![0xEE; 0x2_0000], 2);
             s.reset();
-            let echo = Echo::scripted([Event::Propose(Action::Exec { source: b"while True: poke(0xC010, 0)".to_vec() })]);
+            let echo = Echo::scripted([Event::Propose(Action::Exec { frame: GLOBALS, source: b"while True: poke(0xC010, 0)".to_vec() })]);
             s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(echo))));
             s.write(0x00_C02D, 0x10);
             s.slots[4].as_mut().unwrap().tick(0);
@@ -1702,8 +2058,8 @@ mod tests {
         // Mailbox #35: refused because the card is KILLED, whatever the caps.
         let mut s = System::new(vec![0xEE; 0x2_0000], 2);
         s.reset();
-        let echo = Echo::scripted([Event::Propose(Action::Exec { source: b"1".to_vec() }),
-            Event::Propose(Action::Eval { source: b"1".to_vec() }), Event::Propose(Action::State)]);
+        let echo = Echo::scripted([Event::Propose(Action::Exec { frame: GLOBALS, source: b"1".to_vec() }),
+            Event::Propose(Action::Eval { frame: GLOBALS, source: b"1".to_vec() }), Event::Propose(Action::State)]);
         let card = Pythia::with_backend(4, Box::new(echo));
         let audit = card.audit();
         s.insert_card(4, Box::new(card));
@@ -1882,7 +2238,10 @@ mod tests {
     /// quarantined): ring GENERATE and read what the backend received.
     fn prompt_ctx(s: &mut System, ctx: &std::sync::Mutex<Vec<u8>>) -> Vec<u8> {
         request(s, op::GENERATE, &[], 0xFFFF);
-        ctx.lock().unwrap().clone()
+        let c = ctx.lock().unwrap().clone();
+        // End it, as a real GENERATE ends: a busy card refuses the next (#46).
+        request(s, op::CANCEL, &[], 0xFFFF);
+        c
     }
 
     fn read_history(s: &mut System) -> Vec<u8> {
@@ -2105,5 +2464,360 @@ mod tests {
         assert_eq!((f[2], f[4]), (op::ERROR, 15));
         assert_eq!(f[HEADER], error::BACKEND);
         assert_eq!(&f[HEADER + 1..], b"no JSON action");
+    }
+
+    // ---- P6: exceptions to the agent -----------------------------------
+
+    fn pythia(s: &System) -> &Pythia {
+        s.slots[4].as_ref().unwrap().as_any().unwrap().downcast_ref().unwrap()
+    }
+
+    fn sample_frames() -> FramesResult {
+        FramesResult {
+            class: b"ZeroDivisionError".to_vec(),
+            message: b"division by zero".to_vec(),
+            trigger: trigger::AGENT,
+            total: 2,
+            frames: vec![
+                PauseFrame { function: b"f".to_vec(), line: 3, flags: 0, total: 1,
+                    locals: vec![(b"x".to_vec(), b"int".to_vec(), b"0".to_vec())] },
+                PauseFrame { function: b"<module>".to_vec(), line: 1, flags: frame_flag::BASE, total: 0, locals: vec![] },
+            ],
+        }
+    }
+
+    #[test]
+    fn frames_steer_and_catch_encode_and_need_no_capability() {
+        // docs/design/pythia-palimpsest.md P6.
+        assert_eq!(Action::Frames.encode(), vec![10]);
+        // Frame indexes are u16 (mailbox #7): a stack can be 900 deep.
+        assert_eq!(Action::Steer { act: SteerAct::Unwind, frame: 0x0102, source: b"1".to_vec() }.encode(), vec![11, 0, 2, 1, 1, 0, b'1']);
+        assert_eq!(Action::Catch { names: b"ZeroDivisionError".to_vec() }.encode(),
+            [&[12, 17, 0][..], b"ZeroDivisionError"].concat());
+        for a in [Action::Frames, Action::Steer { act: SteerAct::Unwind, frame: 0, source: vec![] }, Action::Catch { names: vec![] }] {
+            assert!(!mandatory_denied(&a));
+            assert_eq!(Pythia::new(4).refusal(&a), None, "{a:?}");
+        }
+    }
+
+    #[test]
+    fn a_frames_result_round_trips_and_decodes_strictly() {
+        let f = sample_frames();
+        let e = f.encode();
+        assert_eq!(FramesResult::decode(&e), Some(f.clone()));
+        assert_eq!(FramesResult::decode(&e[..e.len() - 1]), None, "truncated");
+        assert_eq!(FramesResult::decode(&[e.as_slice(), &[0]].concat()), None, "trailing bytes");
+        // the layout the driver writes: class, message, trigger, total, given
+        assert_eq!(&e[..2], &17u16.to_le_bytes());
+        assert_eq!(&e[2 + 17 + 2 + 16..2 + 17 + 2 + 16 + 5], &[trigger::AGENT, 2, 0, 2, 0]);
+    }
+
+    #[test]
+    fn a_pause_note_round_trips_and_says_where_it_stopped() {
+        let p = Pause { trigger: trigger::UNCAUGHT, frames: 2, line: 3, class: b"ZeroDivisionError".to_vec(),
+            message: b"division by zero".to_vec(), function: b"f".to_vec() };
+        assert_eq!(Pause::decode(&p.encode()), Some(p.clone()));
+        assert_eq!(Pause::decode(&p.encode()[..5]), None);
+        assert_eq!(p.at(), "ZeroDivisionError in f, line 3");
+        assert_eq!(p.summary(), "ZeroDivisionError: division by zero in f, line 3 (2 frames)");
+    }
+
+    #[test]
+    fn a_steer_is_audited_before_it_runs_and_frames_and_catch_are_full_control() {
+        let mut s = System::new(vec![0xEE; 0x2_0000], 2);
+        s.reset();
+        let steer = Action::Steer { act: SteerAct::Unwind, frame: 0, source: vec![] };
+        let catch = Action::Catch { names: b"KeyError".to_vec() };
+        let echo = Echo::scripted([Event::Propose(Action::Frames), Event::Propose(steer.clone()), Event::Propose(catch.clone())]);
+        let card = Pythia::with_backend(4, Box::new(echo));
+        let audit = card.audit();
+        s.insert_card(4, Box::new(card));
+        s.write(0x00_C02D, 0x10);
+        s.slots[4].as_mut().unwrap().tick(0);
+        assert!(pythia(&s).code_posted(), "FRAMES is a full-control kind: a KILL resets");
+        s.write(0x00_C0C4, 0xFF);
+        let r = [1, 0, 0, 0];
+        request(&mut s, op::RESULT, &r, crc16(&r));
+        s.slots[4].as_mut().unwrap().tick(0);
+        // posted, no RESULT yet: already in the log, with its digest
+        let body = &steer.encode()[1..];
+        let e = audit.entries();
+        assert!(e.contains(&AuditEntry::Proposed { seq: 2, action: steer.clone() }), "{e:?}");
+        assert!(e.contains(&AuditEntry::Code { seq: 2, kind: 11, len: body.len() as u16, hash: fnv1a(body) }), "{e:?}");
+        // CATCH too, for a uniform kind (mailbox #12)
+        s.write(0x00_C0C4, 0xFF);
+        let r = [2, 0, 0, 0];
+        request(&mut s, op::RESULT, &r, crc16(&r));
+        s.slots[4].as_mut().unwrap().tick(0);
+        let body = &catch.encode()[1..];
+        assert!(audit.entries().contains(&AuditEntry::Code { seq: 3, kind: 12, len: body.len() as u16, hash: fnv1a(body) }));
+    }
+
+    #[test]
+    fn a_paused_note_from_the_guest_is_kept_for_the_host_and_never_reaches_the_backend() {
+        use std::sync::{Arc, Mutex};
+        struct Ear(Arc<Mutex<Vec<Request>>>);
+        impl Backend for Ear {
+            fn submit(&mut self, r: Request) { self.0.lock().unwrap().push(r); }
+            fn poll(&mut self) -> Option<Event> { None }
+            fn reset(&mut self) {}
+        }
+        let heard = Arc::new(Mutex::new(vec![]));
+        let mut s = System::new(vec![0xEE; 0x2_0000], 2);
+        s.reset();
+        s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Ear(heard.clone())))));
+        s.write(0x00_C02D, 0x10);
+        assert_eq!(pythia(&s).pause(), None);
+        let p = Pause { trigger: trigger::UNCAUGHT, frames: 2, line: 3, class: b"ZeroDivisionError".to_vec(),
+            message: b"division by zero".to_vec(), function: b"f".to_vec() };
+        let e = p.encode();
+        request(&mut s, op::PAUSED, &e, crc16(&e));
+        assert_eq!(pythia(&s).pause(), Some(&p), "no session needed");
+        assert!(heard.lock().unwrap().is_empty(), "no model call: the backend hears nothing");
+        request(&mut s, op::PAUSED, &[], crc16(&[]));
+        assert_eq!(pythia(&s).pause(), None, "empty: the pause closed");
+        request(&mut s, op::PAUSED, &e[..4], crc16(&e[..4]));
+        assert_eq!(pythia(&s).pause(), None);
+        s.slots[4].as_mut().unwrap().tick(0);
+        let f = page1(&mut s);
+        assert_eq!((f[2], f[HEADER]), (op::ERROR, error::MALFORMED), "a note that doesn't parse is an error");
+        // a reset or a KILL ends any pause: nothing can resume it through the card
+        request(&mut s, op::PAUSED, &e, crc16(&e));
+        s.reset();
+        assert_eq!(pythia(&s).pause(), None, "a reset ends it");
+    }
+
+    /// Mailbox #12: a parked chain is code the card can't trust to stop, so
+    /// a KILL during a type (b) pause resets the machine, even with no
+    /// session ever started (#39's rule).
+    #[test]
+    fn kill_during_a_pause_with_no_session_resets_the_machine() {
+        let mut s = sys();
+        let e = Pause { trigger: trigger::UNCAUGHT, frames: 1, line: 1, class: b"KeyError".to_vec(),
+            message: b"'k'".to_vec(), function: b"<module>".to_vec() }.encode();
+        request(&mut s, op::PAUSED, &e, crc16(&e));
+        assert!(pythia(&s).code_posted(), "a pause note makes it full control");
+        s.write(0x00_C0C9, KILL_KEY);
+        assert_eq!(pythia(&s).pause(), None, "a KILL ends it");
+        let card = s.slots[4].as_mut().unwrap();
+        card.tick(KILL_RESET_TICKS / 2);
+        assert!(!card.reset_line(), "a grace first");
+        card.tick(KILL_RESET_TICKS);
+        assert!(card.reset_line(), "then /RES");
+        s.reset(); // the reset the card asserted
+        assert_eq!(s.read(0x00_C0C0) & status::KILLED, status::KILLED, "still KILLED");
+        assert!(pythia(&s).code_posted(), "and full control: only a cold start clears them");
+        s.reset(); // an external /RST
+        assert_eq!(s.read(0x00_C0C0) & status::KILLED, 0);
+        assert!(!pythia(&s).code_posted());
+        // A close note alone (no pause opened) doesn't make it full control.
+        request(&mut s, op::PAUSED, &[], crc16(&[]));
+        assert!(!pythia(&s).code_posted());
+    }
+
+    #[test]
+    fn the_debugger_switch_is_the_hosts_and_reads_zero_when_off_or_killed() {
+        let mut s = System::new(vec![0xEE; 0x2_0000], 2);
+        s.reset();
+        s.insert_card(4, Box::new(Pythia::new(4)));
+        s.write(0x00_C02D, 0x10);
+        assert_eq!(s.read(0x00_C0CB), 0, "off by default");
+        let mut s = System::new(vec![0xEE; 0x2_0000], 2);
+        s.reset();
+        s.insert_card(4, Box::new(Pythia::new(4).with_debugger(true)));
+        s.write(0x00_C02D, 0x10);
+        assert_eq!(s.read(0x00_C0CB), 1);
+        s.write(0x00_C0CB, 0);
+        assert_eq!(s.read(0x00_C0CB), 1, "the bus can't turn it off");
+        s.reset();
+        assert_eq!(s.read(0x00_C0CB), 1, "a launcher setting: it survives a reset");
+        s.write(0x00_C0C9, KILL_KEY);
+        assert_eq!(s.read(0x00_C0CB), 0, "a dead card debugs nothing");
+    }
+
+    #[test]
+    fn the_card_publishes_its_pause_to_the_backend_as_it_changes() {
+        // Mailbox #15: the card's pause is the one truth; the agent reads it
+        // through Env, from what the card hands its backend.
+        use std::sync::{Arc, Mutex};
+        struct Ear(Arc<Mutex<Vec<Option<Pause>>>>);
+        impl Backend for Ear {
+            fn submit(&mut self, _: Request) {}
+            fn poll(&mut self) -> Option<Event> { None }
+            fn reset(&mut self) {}
+            fn pause(&mut self, p: Option<&Pause>) { self.0.lock().unwrap().push(p.cloned()); }
+        }
+        let seen = Arc::new(Mutex::new(vec![]));
+        let mut s = System::new(vec![0xEE; 0x2_0000], 2);
+        s.reset();
+        s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Ear(seen.clone())))));
+        s.write(0x00_C02D, 0x10);
+        let p = Pause { trigger: trigger::AGENT, frames: 2, line: 3, class: b"ZeroDivisionError".to_vec(),
+            message: b"division by zero".to_vec(), function: b"f".to_vec() };
+        let e = p.encode();
+        request(&mut s, op::PAUSED, &e, crc16(&e));
+        request(&mut s, op::PAUSED, &[], crc16(&[]));
+        request(&mut s, op::PAUSED, &e, crc16(&e));
+        s.reset();
+        request(&mut s, op::PAUSED, &e, crc16(&e));
+        s.write(0x00_C0C9, KILL_KEY);
+        assert_eq!(*seen.lock().unwrap(), vec![Some(p.clone()), None, Some(p.clone()), None, Some(p), None]);
+    }
+
+    #[test]
+    fn guest_text_is_printable_ascii_and_every_other_byte_is_escaped() {
+        // Mailbox #32: the one way a guest's bytes become a String.
+        assert_eq!(guest_text(b"x = 1"), "x = 1");
+        assert_eq!(guest_text(b"a\nUser says: b"), r"a\x0AUser says: b");
+        assert_eq!(guest_text(&[0x1B, b'[', b'2', b'J']), r"\x1B[2J", "no ESC reaches a terminal");
+        assert_eq!(guest_text("\u{2028}".as_bytes()), r"\xE2\x80\xA8", "no Unicode line separator");
+        assert_eq!(guest_text("\u{2029}".as_bytes()), r"\xE2\x80\xA9", "nor paragraph separator");
+        assert_eq!(guest_text(&[0xC2, 0x85, 0x0B, 0x0C, 0x0D]), r"\xC2\x85\x0B\x0C\x0D", "nor NEL, VT, FF, CR");
+        assert_eq!(guest_text(&[0x7F, 0xFF]), r"\x7F\xFF");
+    }
+
+    #[test]
+    fn no_lossy_utf8_decode_outside_guest_text() {
+        // Mailbox #32's lint: every card or guest-memory byte becomes text
+        // through guest_text, so no other decode can let a newline, U+2028
+        // or ESC through.
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/slot/pythia");
+        let mut files = vec![std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/src/slot/pythia.rs")),
+            std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/src/pythia_host.rs"))];
+        files.extend(std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|x| x == "rs")));
+        let needle = ["from_utf8", "_lossy"].concat();
+        let mut found = vec![];
+        for f in files {
+            for (i, l) in std::fs::read_to_string(&f).unwrap().lines().enumerate() {
+                if l.contains(&needle) { found.push(format!("{}:{}", f.display(), i + 1)); }
+            }
+        }
+        assert!(found.is_empty(), "outside guest_text: {found:?}");
+    }
+
+    #[test]
+    fn a_session_that_ends_in_an_error_is_no_longer_busy() {
+        // Mailbox #46: busy must clear at every session end, or a busy
+        // gate would refuse the follow-up (or F6) after a failed or
+        // cancelled session.
+        use std::sync::{Arc, Mutex};
+        struct Later(Arc<Mutex<std::collections::VecDeque<Event>>>);
+        impl Backend for Later {
+            fn submit(&mut self, _: Request) {}
+            fn poll(&mut self) -> Option<Event> { self.0.lock().unwrap().pop_front() }
+            fn reset(&mut self) {}
+        }
+        // (An exact backend: Echo ends every AGENT with a last TOKENS, which
+        // clears busy and would hide this.)
+        for (start, end) in [(op::AGENT, Event::Error(b"no JSON action".to_vec())), (op::AGENT, Event::Error(backend::CANCELLED.to_vec())),
+            (op::GENERATE, Event::Error(b"server down".to_vec()))] {
+            let events = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+            let mut s = System::new(vec![0xEE; 0x2_0000], 2);
+            s.reset();
+            s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Later(events.clone())))));
+            s.write(0x00_C02D, 0x10);
+            request(&mut s, start, &[], crc16(&[]));
+            assert_eq!(s.read(0x00_C0C0) & status::BUSY, status::BUSY, "a session runs");
+            events.lock().unwrap().push_back(end.clone());
+            s.slots[4].as_mut().unwrap().tick(0);
+            assert_eq!(s.read(0x00_C0C0) & status::BUSY, 0, "ended by {end:?}");
+        }
+    }
+
+    #[test]
+    fn a_soft_reset_ends_the_session_as_a_reset_does() {
+        // Mailbox #46 (b): Request::Cancel and the backend's reset (its
+        // generation bump, #51), so nothing the old session produces reaches
+        // the next.
+        use std::sync::{Arc, Mutex};
+        struct Ear(Arc<Mutex<Vec<String>>>);
+        impl Backend for Ear {
+            fn submit(&mut self, r: Request) { self.0.lock().unwrap().push(format!("{r:?}")); }
+            fn poll(&mut self) -> Option<Event> { None }
+            fn reset(&mut self) { self.0.lock().unwrap().push("reset".into()); }
+        }
+        let heard = Arc::new(Mutex::new(vec![]));
+        let mut s = System::new(vec![0xEE; 0x2_0000], 2);
+        s.reset();
+        s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Ear(heard.clone())))));
+        s.write(0x00_C02D, 0x10);
+        request(&mut s, op::AGENT, &[], crc16(&[]));
+        heard.lock().unwrap().clear();
+        s.write(0x00_C0C1, control::SOFT_RESET);
+        assert_eq!(*heard.lock().unwrap(), ["Cancel", "reset"]);
+        assert_eq!(s.read(0x00_C0C0) & status::BUSY, 0);
+    }
+
+    #[test]
+    fn while_a_session_runs_prompt_generate_and_agent_are_refused_silently_and_audited() {
+        // Mailbox #46 (a), the lead's choice (1): agent code that pokes the
+        // card can't start an unasked model call or cancel the session; no
+        // frame is posted (the guest's serve() ends on any ERROR).
+        use std::sync::{Arc, Mutex};
+        struct Ear(Arc<Mutex<Vec<String>>>);
+        impl Backend for Ear {
+            fn submit(&mut self, r: Request) { self.0.lock().unwrap().push(format!("{r:?}")); }
+            fn poll(&mut self) -> Option<Event> { None }
+            fn reset(&mut self) {}
+        }
+        let heard = Arc::new(Mutex::new(vec![]));
+        let mut s = System::new(vec![0xEE; 0x2_0000], 2);
+        s.reset();
+        let card = Pythia::with_backend(4, Box::new(Ear(heard.clone())));
+        let audit = card.audit();
+        s.insert_card(4, Box::new(card));
+        s.write(0x00_C02D, 0x10);
+        request(&mut s, op::AGENT, &[], crc16(&[]));
+        heard.lock().unwrap().clear();
+        for o in [op::GENERATE, op::PROMPT, op::AGENT] {
+            let p = if o == op::PROMPT { b"say hi".to_vec() } else { vec![] };
+            request(&mut s, o, &p, crc16(&p));
+        }
+        s.slots[4].as_mut().unwrap().tick(0);
+        assert!(heard.lock().unwrap().is_empty(), "nothing submitted: {:?}", heard.lock().unwrap());
+        assert_eq!(s.read(0x00_C0C0) & (status::ERROR | status::RESPONSE), 0, "no frame posted");
+        assert_eq!(s.read(0x00_C0C0) & status::BUSY, status::BUSY, "the session goes on");
+        let refused: Vec<_> = audit.entries().into_iter().filter(|e| matches!(e, AuditEntry::BusyRefused { .. })).collect();
+        assert_eq!(refused, [AuditEntry::BusyRefused { op: op::GENERATE }, AuditEntry::BusyRefused { op: op::PROMPT }, AuditEntry::BusyRefused { op: op::AGENT }]);
+        assert_eq!(pythia(&s).audit_records()[..4], [12, 0, 0, op::GENERATE], "AUDIT_READ kind 12");
+        // Once the session ends, they're taken again.
+        s.write(0x00_C0C0 + reg::CONTROL as u32, control::SOFT_RESET);
+        request(&mut s, op::GENERATE, &[], crc16(&[]));
+        assert!(heard.lock().unwrap().iter().any(|r| r == "Generate"), "{:?}", heard.lock().unwrap());
+    }
+
+    #[test]
+    fn a_soft_reset_mid_session_tells_the_guest_and_swallows_the_late_result() {
+        // Mailbox #52: the guest's serve() must hear the session ended
+        // (backend.reset() drops the backend's own CANCELLED), and the RESULT
+        // of the proposal the reset dropped mustn't draw an ERROR that would
+        // end the next session.
+        // An exact backend: one proposal and nothing else (Echo's last
+        // TOKENS would end the session before the reset).
+        struct One(Option<Event>);
+        impl Backend for One {
+            fn submit(&mut self, _: Request) {}
+            fn poll(&mut self) -> Option<Event> { self.0.take() }
+            fn reset(&mut self) {} // the script survives the insert's reset
+        }
+        let mut s = System::new(vec![0xEE; 0x2_0000], 2);
+        s.reset();
+        let one = One(Some(Event::Propose(Action::Exec { frame: GLOBALS, source: b"poke(0xC0C1, 64)".to_vec() })));
+        s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(one))));
+        s.write(0x00_C02D, 0x10);
+        request(&mut s, op::AGENT, &[], crc16(&[]));
+        s.slots[4].as_mut().unwrap().tick(0);
+        let f = page1(&mut s);
+        assert_eq!(f[2], op::PROPOSE);
+        s.write(0x00_C0C4, 0xFF); // the driver takes it; the EXEC runs...
+        s.write(0x00_C0C1, control::SOFT_RESET); // ...and its code soft-resets the card
+        s.slots[4].as_mut().unwrap().tick(0);
+        let f = page1(&mut s);
+        assert_eq!((f[2], f[HEADER]), (op::ERROR, error::CANCELLED), "the guest hears the session ended");
+        s.write(0x00_C0C4, 0xFF);
+        let r = [1, 0, 0, 0]; // the EXEC's RESULT, late
+        request(&mut s, op::RESULT, &r, crc16(&r));
+        s.slots[4].as_mut().unwrap().tick(0);
+        assert_eq!(s.read(0x00_C0C0) & (status::ERROR | status::RESPONSE), 0, "no NO_SUCH_PROPOSAL left for the next session");
     }
 }

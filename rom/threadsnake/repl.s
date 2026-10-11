@@ -26,9 +26,24 @@ ts_enter:
         jsr ts_native
         lda ts_magic
         cmp #TS_MAGIC
-        beq ts_repl
+        bne ts_init
+        lda f:ts_inmon          ; back from monitor() in a program: its
+        beq @repl               ; frames unwind first, every finally run
+        lda #$0000
+        sta f:ts_inmon
+        lda vm_fp+2
+        beq @repl
+        lda #EXT_REPL
+        jmp ts_exit
+@repl:  jmp ts_repl
 ts_init:
-        jsl BR_RAMSIZE
+        lda ts_magic            ; set up before, without the card's /RES
+        cmp #TS_MAGIC           ; (which clears its note): a pause open
+        bne @ram0               ; then is gone, and the host hears it
+        lda f:pz_open           ; close (#17)
+        beq @ram0
+        jsl px_close_out_l
+@ram0:  jsl BR_RAMSIZE
         and #$00FF
         cmp #HEAP_BANK+1        ; banks 2-4 for tables, and a heap bank
         bcs @ram
@@ -38,11 +53,39 @@ ts_init:
 @ram:   jsr hp_init             ; (A: the RAM's banks)
         lda #$0000              ; (no Pythia session)
         sta f:py_live
-        sta f:py_inexec  ; T3-HOOK
+        sta f:py_inexec
         sta f:py_attreq
+        sta f:ts_inmon
+        sta f:py_cmask          ; (no CATCH filter)
+        sta f:py_cmask+2
         sta f:vm_gens           ; (no generator runs)
         sta f:vm_gens+2
+        sta f:ex_making         ; (no exception being made)
+        sta f:ex_arg
+        sta f:ex_arg+2
+        sta f:ex_mem            ; (exc.s's roots: none yet)
+        sta f:ex_mem+2
+        sta f:ex_cur
+        sta f:ex_cur+2
+        sta f:vm_exc+2
+        sta f:st_act            ; (no steer in flight, nothing held)
+        sta f:st_cncl
+        sta f:st_arm
+        sta f:st_exc
+        sta f:st_exc+2
+        sta f:st_val
+        sta f:st_val+2
+        sta f:pz_open           ; (no pause, nothing parked: pause.s)
+        sta f:pz_mode
+        sta f:pz_back
+        ldx #0
+        jsr cx_clear
+        ldx #CX_SIZE
+        jsr cx_clear
+        lda #C_NONE
+        sta f:vm_exc
         jsr nm_init
+        jsl ex_boot_l           ; (the MemoryError for when there's no room)
         jsr ts_prelude_run
         lda #TS_MAGIC
         sta ts_magic
@@ -133,6 +176,37 @@ ts_repl:
         jsr vm_run
         brl ts_repl
 
+; Leave the program by a silent exit (EXF_SILENT: hard, never printed),
+; so every finally on the way runs; then A (EXT_*: ex_uncaught).
+; Entry A16 I16. Never returns.
+ts_exit:
+        sta f:ex_then
+        lda #EXF_HARD+EXF_NOPAUSE+EXF_SILENT
+        sta f:ex_mkf
+        ldx #e_interrupt & $FFFF
+        jmp ts_raise
+
+; run()'s end, its silent exit done: the program, compiled fresh with
+; new globals, runs as the base frame. Never returns.
+ts_rerun:
+        lda #ts_stack
+        tcs
+        phk
+        plb
+        jsr ts_vmreset
+        jsr nm_reset_globals
+        jsr gc_collect          ; the old program's objects go (gc_free)
+        lda #ts_program & $FFFF
+        sta p1
+        lda #^ts_program
+        sta p1+2
+        lda #CU_MODULE
+        jsl cp_compile_l
+        lda #RECURSION_LIMIT
+        sta vm_limit
+        jsr vm_run
+        brl ts_repl
+
 ; No program runs: no frames, no holds, no builder, no compile or
 ; capture going on (the prompt, and pythia.s's serve() again).
 ; Entry A16 I16; exit A16 I16. A, X, Y, t0, t1, p2 clobbered.
@@ -144,28 +218,44 @@ ts_vmreset:
         lda #$FFFF              ; (no builder runs: hash.s)
         sta f:ht_hbase
         lda ts_flags
-        and #$FFFF-TSF_COMPILING-TSF_CAPTURE-TSF_PRELUDE-TSF_PYCAP
+        and #$FFFF-TSF_COMPILING-TSF_CAPTURE-TSF_PRELUDE-TSF_PYCAP-TSF_ERRMSG-TSF_DRIVER
         sta ts_flags
         lda #$0000              ; (no Pythia EXEC runs)
-        sta f:py_inexec  ; T3-HOOK
+        sta f:py_inexec
+        sta f:ex_making         ; (no exception being made, no args given,
+        sta f:ex_mkf            ; none being raised or handled)
+        sta f:py_stop
+        sta f:ex_then
+        sta f:ex_arg
+        sta f:ex_arg+2
+        sta f:ex_cur
+        sta f:ex_cur+2
+        sta f:vm_exc+2
+        sta f:pz_mode           ; (no steer runs)
+        lda #C_NONE
+        sta f:vm_exc
+        jsl px_tok_end_l        ; (no steer in flight: pause.s, P6c)
+        ldx #CX_SIZE            ; no driver waits for a steer's run (a
+        jsr cx_clear            ; Ctrl-C ended it), and nothing is parked
+        lda f:pz_open           ; but an open pause (pause.s)
+        bne @x
+        ldx #0
+        jsr cx_clear
+@x:     rts
+
+; Empty the parked context at px_old + X (pause.s): none of its cells
+; roots anything.
+; Entry A16 I16; exit A16 I16. A, Y clobbered.
+cx_clear:
+        ldy #CX_CELLS/2
+        lda #$0000
+@c:     sta f:px_old,x
+        inx
+        inx
+        dey
+        bne @c
         rts
 
-; After an error in a Pythia EXEC's code, its result sent (pythia.s
-; py_report): the error's newline, then serve() again, unless the card
-; was KILLed (then >>>, and the card resets the machine). Never returns.
-ts_resume:  ; T3-HOOK
-        phk
-        plb
-        lda #10
-        jsr ts_putc
-        lda f:py_live
-        beq @repl
-        M8
-        lda f:PY_STATUS
-        M16
-        lsr a
-        bcc ts_serve
-@repl:  jmp ts_repl
 ; serve(): prelude.s's <reserve>() as the base frame (it loads the driver
 ; the first time). Never returns.
 ts_serve:
@@ -196,6 +286,38 @@ ts_serve:
 py_atprompt:
         lda f:py_live
         beq @x
+        lda f:pz_open           ; a pause open: the host hears it close
+        beq @np                 ; (pause.s), and it unwinds below
+        jsl px_close_note_l
+@np:    jsr py_endsess
+        lda f:pz_open           ; (Ctrl-C, the driver's error: any pause
+        beq @r                  ; is let go)
+        jml px_endunwind
+@x:     lda f:pz_open           ; a pause the session left open: one in
+        beq @r                  ; an EXEC is closed and unwinds now,
+        lda f:px_old+CX_DRV+2   ; quietly, then >>>; one outside a session
+        bne @go                 ; waits again when the session ended as it
+        lda f:pz_back           ; should (pz_back: py_detach), else (Ctrl-C
+        beq @go                 ; while the driver loads) it's let go (#41,
+        lda #$0000              ; #17)
+        sta f:pz_back
+        jml px_rewait
+@r:     lda #$0000              ; (pz_back counts once)
+        sta f:pz_back
+        rts
+@go:    jsl px_close_out_l
+        lda #$0000
+        sta f:pz_back
+        jml px_endunwind
+
+; The return address that lands at >>> (rts, in $FE): the base frame's,
+; for a parked program run on outside a session (pause.s).
+ts_repl_ret: .word (ts_repl & $FFFF)-1
+
+; The session ends: the card hears CANCEL (so the host reports the end),
+; $C02D is put back as the session found it, and its CATCH filter goes.
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+py_endsess:
         M8
         lda f:PY_IOSEL          ; (the window: slot 4's)
         lda #0                  ; page 0: the request
@@ -218,7 +340,9 @@ py_atprompt:
         M16
         lda #$0000
         sta f:py_live
-@x:     rts
+        sta f:py_cmask          ; (a CATCH filter ends with its session:
+        sta f:py_cmask+2        ; mailbox #51)
+        rts
 ; CANCEL's frame: seq, op 3, flags (header version 1), no payload, the
 ; empty payload's CRC ($FFFF).
 py_cancel: .word $FFFF, $1003, 0, $FFFF
@@ -258,18 +382,6 @@ py_putc:
         pla
         ply
         rts
-
-; A = the Pythia EXEC capture's length.
-; Entry A16 I16; exit A16 I16. Y, p2 clobbered.
-py_caplen:
-        lda f:pl_tab+PL_PYBUF*4
-        sta p2
-        lda f:pl_tab+PL_PYBUF*4+2
-        beq @x
-        sta p2+2
-        ldy #4
-        lda [p2],y
-@x:     rts
 
 ; Compile and run prelude.s (its <name>s lex as names), which hands its
 ; functions to <prelude> (pl_tab); then the globals it bound go, so a
@@ -379,6 +491,12 @@ ts_raise:
         jsr ts_abandon
         tyx
         jsr ts_err_begin
+        cpx #e_keyerror & $FFFF ; (a KeyError's args[0] is its key, not the
+        bne @l                  ; text: exc.s)
+        lda err_b
+        sta f:ex_arg
+        lda err_b+2
+        sta f:ex_arg+2
 @l:     lda a:0,x
         and #$00FF
         beq @end
@@ -444,10 +562,14 @@ ts_raise:
 ; Entry A16 I16; exit A16 I16, S = ts_stack less the return address.
 ; A, X clobbered (Y kept).
 ts_abandon:
-        pla                     ; the return address survives the new S
-        tax
-        lda #ts_stack
-        tcs
+        pla                     ; the return address survives the new S:
+        tax                     ; the VM's, while a frame runs (a handler
+        lda vm_fp+2             ; may go on in it: unwind.s), else the top
+        beq @top
+        lda vm_s0
+        bra @s
+@top:   lda #ts_stack
+@s:     tcs
         phx
 ; ...and the native state alone, the native stack left as it is (gens.s
 ; gen_opcall: an op handing its work to a prelude function).
@@ -460,47 +582,86 @@ ts_clear_native:
         sta f:bin_inpl
         sta f:rs_op
         sta f:bi_kwc
-        sta f:tc_fn             ; (no tail call, no keyed sort)
-        sta f:tc_fn+2
+        sta f:tc_fn             ; (no tail call, no keyed sort, no compile
+        sta f:tc_fn+2           ; in a pause's frame)
+        sta f:cp_frame
+        sta f:cp_frame+2
         sta f:srt_kp
         sta f:srt_kp+2
         stz cap_n
         lda #$FFFF              ; no builder (hash.s)
         sta f:ht_hbase
         lda ts_flags
-        and #$FFFF-TSF_CAPTURE
+        and #$FFFF-TSF_CAPTURE-TSF_ERRMSG
         sta ts_flags
         rts
 
-; Start an error message that is printed piece by piece: output goes to
-; the screen and the serial port again, not to a str being captured.
+; Start an error message that is printed piece by piece: it goes to
+; ex_buf (TSF_ERRMSG), not to a str being captured, and ts_err_end makes
+; the exception from it.
 ; Entry A16 I16; exit A16 I16. A clobbered.
 ts_err_begin:
-        lda ts_flags
-        and #$FFFF-TSF_CAPTURE
+        lda ts_flags            ; (and the compiler's constants, under
+        and #$FFFF-TSF_CAPTURE-TSF_COMPILING  ; ex_buf, are no longer roots)
+        ora #TSF_ERRMSG
         sta ts_flags
-        lda f:py_inexec           ; (a Pythia EXEC's error: its line starts (T3-HOOK)
-        beq @np                 ; here in the capture)
-        jsr py_caplen
-        sta f:py_errat
-@np:
-        phx                     ; (sorts in progress: their items go
-        phy                     ; back; X, Y kept for the callers)
-        jsr vm_discard
-        ply
-        plx
+        lda #$0000
+        sta f:ex_n
         rts
 
-; End an error message: newline, back to the prompt.
+; End an error message: the exception it describes is made (exc.s
+; ex_make, the native work abandoned first) and raised (unwind.s). A
+; raise while one is being made (no room for it) raises the MemoryError
+; made at boot instead.
 ; Entry A16 I16. Never returns.
 ts_err_end:
-        lda f:py_inexec           ; an error in a Pythia EXEC's code: its (T3-HOOK)
-        beq @plain              ; result (pythia.s), then serve() again
-        jml py_report
-@plain: lda #10
-        jsr ts_putc
-        jmp ts_repl
-
+        lda ts_flags
+        and #$FFFF-TSF_ERRMSG
+        sta ts_flags
+        lda f:ex_making
+        bne @mem
+        inc a
+        sta f:ex_making
+        jsr ts_abandon
+        jsl ex_make_l
+        lda #$0000
+        sta f:ex_making
+        lda f:ex_mkf            ; its flags (vm_poll's hard stops), and
+        beq @raise              ; its cause (EXM_CAUSE: gens.s)
+        tax
+        lda #$0000
+        sta f:ex_mkf
+        lda r0
+        sta p2
+        lda r0+2
+        sta p2+2
+        txa
+        bpl @flags
+        .assert EXM_CAUSE = $8000, "ts_err_end's bpl"
+        ldy #EX_CAUSE
+        lda f:ex_cur
+        sta [p2],y
+        iny
+        iny
+        lda f:ex_cur+2
+        sta [p2],y
+        txa
+        and #$FFFF-EXM_CAUSE
+        ora #EXF_SUPPRESS
+@flags: ldy #EX_FLAGS
+        sta [p2],y
+@raise: jmp ex_raise            ; (unwind.s)
+@mem:   lda #$0000
+        sta f:ex_making
+        sta f:ex_mkf
+        sta f:ex_arg
+        sta f:ex_arg+2
+        jsr ts_abandon
+        lda f:ex_mem
+        sta r0
+        lda f:ex_mem+2
+        sta r0+2
+        jmp ex_raise            ; (unwind.s)
 ; Print A (0-65535) in decimal.
 ; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
 ts_putdec:
@@ -551,6 +712,61 @@ op_le:  .byte "<=",0
 op_gt:  .byte ">",0
 op_ge:  .byte ">=",0
 
+; ---- the exception classes (exc.s): their names, here where
+; ts_typename hands them out, and their bases ($FF: none) ----
+ex_cname:
+        .word exn_base & $FFFF, exn_exc & $FFFF, exn_arith & $FFFF
+        .word exn_zdiv & $FFFF, exn_ovf & $FFFF, exn_lookup & $FFFF
+        .word exn_index & $FFFF, exn_key & $FFFF, exn_value & $FFFF
+        .word exn_type & $FFFF, exn_name & $FFFF, exn_unbound & $FFFF
+        .word exn_attr & $FFFF, exn_runtime & $FFFF, exn_recursion & $FFFF
+        .word exn_notimpl & $FFFF, exn_stop & $FFFF, exn_assert & $FFFF
+        .word exn_memory & $FFFF, exn_kbint & $FFFF, exn_syntax & $FFFF
+        .word exn_indent & $FFFF, exn_eof & $FFFF, exn_os & $FFFF
+        .word exn_timeout & $FFFF, exn_system & $FFFF, exn_genexit & $FFFF
+        .assert * - ex_cname = EX_N * 2, "an exception class without a name"
+ex_parent:
+        .byte $FF, EX_BASE, EX_EXCEPTION, EX_ARITH, EX_ARITH, EX_EXCEPTION
+        .byte EX_LOOKUP, EX_LOOKUP, EX_EXCEPTION, EX_EXCEPTION, EX_EXCEPTION
+        .byte EX_NAME, EX_EXCEPTION, EX_EXCEPTION, EX_RUNTIME, EX_RUNTIME
+        .byte EX_EXCEPTION, EX_EXCEPTION, EX_EXCEPTION, EX_BASE, EX_EXCEPTION
+        .byte EX_SYNTAX, EX_EXCEPTION, EX_EXCEPTION, EX_OS, EX_EXCEPTION
+        .byte EX_BASE
+        .assert * - ex_parent = EX_N, "an exception class without its base"
+        .assert EX_GENEXIT = 26 && EX_SYSTEM = 25 && EX_TIMEOUT = 24, "ex_parent's order"
+exn_base: .byte "BaseException",0
+exn_exc: .byte "Exception",0
+exn_arith: .byte "ArithmeticError",0
+exn_zdiv: .byte "ZeroDivisionError",0
+exn_ovf: .byte "OverflowError",0
+exn_lookup: .byte "LookupError",0
+exn_index: .byte "IndexError",0
+exn_key: .byte "KeyError",0
+exn_value: .byte "ValueError",0
+exn_type: .byte "TypeError",0
+exn_name: .byte "NameError",0
+exn_unbound: .byte "UnboundLocalError",0
+exn_attr: .byte "AttributeError",0
+exn_runtime: .byte "RuntimeError",0
+exn_recursion: .byte "RecursionError",0
+exn_notimpl: .byte "NotImplementedError",0
+exn_stop: .byte "StopIteration",0
+exn_assert: .byte "AssertionError",0
+exn_memory: .byte "MemoryError",0
+exn_kbint: .byte "KeyboardInterrupt",0
+exn_syntax: .byte "SyntaxError",0
+exn_indent: .byte "IndentationError",0
+exn_eof: .byte "EOFError",0
+exn_os: .byte "OSError",0
+exn_timeout: .byte "TimeoutError",0
+exn_system: .byte "SystemError",0
+exn_genexit: .byte "GeneratorExit",0
+; ...and the attribute names they have (EA_*)
+ea_names: .byte 4,"args", 5,"value", 11,"__context__", 9,"__cause__"
+        .byte 13,"__traceback__", 20,"__suppress_context__"
+e_exkw: .byte "TypeError: ",1,"() takes no keyword arguments",0
+s_module: .byte "<module>",0     ; (module code's name: pause.s)
+
 e_memory: .byte "MemoryError",0
 e_locals: .byte "SyntaxError: a function has more than 255 local variables (Threadsnake's limit)",0
 e_freevars: .byte "SyntaxError: a function uses more than 127 free variables (Threadsnake's limit)",0
@@ -565,6 +781,10 @@ e_nonlocal_before: .byte "SyntaxError: name '",1,"' is assigned to before nonloc
 e_star2: .byte "SyntaxError: multiple starred expressions in assignment",0
 e_targets: .byte "SyntaxError: too many chained assignment targets (more than 32)",0
 e_capcompile: .byte "SystemError: compiling during a capture",0
+e_bound: .byte "SystemError: a try region next to a call (a compiler defect)",0
+e_nested: .byte "SyntaxError: too many statically nested blocks",0
+e_tryblock: .byte "SyntaxError: expected 'except' or 'finally' block",0
+e_baremust: .byte "SyntaxError: default 'except:' must be last",0
 e_held: .byte "SystemError: too many objects held",0
 e_longline: .byte "SyntaxError: line too long (more than 253 characters)",0
 e_interrupt: .byte "KeyboardInterrupt",0
@@ -641,7 +861,7 @@ ts_putc:
         phx                     ; the bridge returns COUT's 8-bit X
         pha
         lda ts_flags
-        bit #TSF_CAPTURE
+        bit #TSF_CAPTURE|TSF_ERRMSG
         bne @cap
         bit #TSF_PYCAP          ; (a Pythia EXEC's: a copy too)
         beq @out
@@ -667,7 +887,9 @@ ts_putc:
 @x:     pla
         plx
         rts
-@cap:   ldx cap_n               ; captured
+@cap:   bit #TSF_CAPTURE
+        beq @err
+        ldx cap_n               ; captured
         cpx #CAP_END
         bcs @full
         lda 1,s
@@ -681,3 +903,14 @@ ts_putc:
         jmp br_cut
 @mem:   ldx #e_memory & $FFFF
         jmp ts_raise
+@err:   lda f:ex_n              ; an error's message (exc.s): to ex_buf, as
+        cmp #EX_BUF_END-(ex_buf & $FFFF)  ; much as fits
+        bcs @x
+        tax
+        inc a
+        sta f:ex_n
+        lda 1,s
+        M8
+        sta f:ex_buf,x
+        M16
+        bra @x

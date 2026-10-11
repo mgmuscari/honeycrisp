@@ -42,6 +42,7 @@ nm_init:
         lda #9
         jsr ts_intern
         sta f:nm_genexpr
+        jsr ex_intern
         bra nm_bind_builtins
 @one:   inc p1
         jsr ts_intern
@@ -52,7 +53,8 @@ nm_init:
         adc p1
         sta p1
         bra @next
-; Bind builtin k to the global named KW_N + k.
+; Bind builtin k to the global named KW_N + k, and exception class k
+; (C_EXC + 4k) to the one named ex_first + k.
 ; Entry A16 I16; exit A16 I16. A, X clobbered.
 nm_bind_builtins:
         ldx #KW_N*4
@@ -70,6 +72,71 @@ nm_bind_builtins:
         inx
         cpx #(KW_N+BI_N)*4
         bne @b
+        lda f:ex_first          ; and the exception classes theirs
+        asl a
+        asl a
+        tax
+        lda #C_EXC
+@e:     sta f:nm_globals,x
+        pha
+        lda #$0000
+        sta f:nm_globals+2,x
+        pla
+        clc
+        adc #4
+        inx
+        inx
+        inx
+        inx
+        cmp #C_EXC+EX_N*4
+        bne @e
+        rts
+
+; Intern the exception classes' names (exc.s), one after another from
+; ex_first, and the names of their attributes (ex_anames).
+; Entry A16 I16; exit A16 I16. A, X, Y, p1, p2 clobbered.
+ex_intern:
+        lda nm_count            ; the exception classes (exc.s), one after
+        sta f:ex_first          ; another from ex_first
+        lda #^ex_cname
+        sta p1+2
+        ldx #$0000
+@ex:    phx
+        lda ex_cname,x          ; (zero-terminated)
+        sta p1
+        ldy #$0000
+@el:    lda [p1],y
+        and #$00FF
+        beq @eln
+        iny
+        bra @el
+@eln:   tya
+        jsr ts_intern
+        plx
+        inx
+        inx
+        cpx #EX_N*2
+        bne @ex
+        lda #ea_names & $FFFF   ; and the names of their attributes (EA_*)
+        sta p1
+        ldx #$0000
+@ea:    phx
+        lda [p1]
+        and #$00FF
+        pha                     ; (its length)
+        inc p1
+        jsr ts_intern
+        ply
+        plx
+        sta f:ex_anames,x
+        tya
+        clc
+        adc p1
+        sta p1
+        inx
+        inx
+        cpx #EA_N*2
+        bne @ea
         rts
 
 ; Clear every global, then bind the builtins again (run() starts afresh).
@@ -81,7 +148,7 @@ nm_reset_globals:
         dex
         dex
         bpl @c
-        bra nm_bind_builtins
+        brl nm_bind_builtins
 
 ; The name of A bytes at [p1] -> A = its index, interned if new.
 ; Entry A16 I16; exit A16 I16. X, Y, p2 clobbered.
@@ -236,7 +303,7 @@ bi_names:
         .byte 4,"iter", 4,"next", 4,"type", 10,"<fromkeys>" ; (prelude.s's: no program can spell them)
         .byte 4,"exec", 4,"eval", 7,"compile", 6,"pythia", 4,"<py>" ; (pythia.s)
         .byte 6,"<orig>", 7,"<isgen>", 11,"<unpackerr>", 8,"<ziperr>" ; (gens.s)
-        .byte 3,"map", 6,"filter"
+        .byte 3,"map", 6,"filter", 10,"breakpoint"
 ; ...then the names of methods and of the attributes and keyword arguments
 ; builtins know (methods.s: MT_FIRST + j is the j-th).
 mt_names:
@@ -1444,11 +1511,16 @@ ts_typename:
         beq @iter
         cmp #TY_VIEW
         beq @view
+        cmp #TY_EXC
+        beq @exc
         asl a
         tax
         lda ty_heap,x
         tax
         rts
+@exc:   ldy #EX_CLASS           ; an exception: its class's
+        lda [p2],y
+        jmp ex_name_x
 @iter:  ldy #4                  ; an iterator: by its kind
         lda [p2],y
         asl a
@@ -1464,12 +1536,23 @@ ts_typename:
         tax
         rts
 
+; X = the name ($FE) of the exception class A (a C_EXC cell).
+; Entry A16 I16; exit A16 I16. A clobbered.
+ex_name_x:
+        sec
+        sbc #C_EXC
+        lsr a
+        tax
+        lda ex_cname,x
+        tax
+        rts
+
 ty_heap: .word ty_free & $FFFF, ty_str & $FFFF, ty_code & $FFFF
         .word ty_function & $FFFF, ty_frame & $FFFF, ty_range & $FFFF
         .word 0, ty_list & $FFFF, ty_cells & $FFFF, ty_tuple & $FFFF
         .word ty_slice & $FFFF, ty_dict & $FFFF, ty_set & $FFFF
         .word ty_frozenset & $FFFF, ty_htab & $FFFF, ty_builtin & $FFFF
-        .word 0, ty_cell & $FFFF, 0
+        .word 0, ty_cell & $FFFF, 0, 0
         .assert * - ty_heap = TY_N * 2, "a heap type without a name"
 ty_cell: .byte "cell",0
 vw_names: .word ty_dkeys & $FFFF, ty_dvalues & $FFFF, ty_ditems & $FFFF
@@ -1524,6 +1607,8 @@ str_cstr:
 ; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
 pr_immediate:
         lda t0
+        cmp #C_EXC
+        bcs @exc
         cmp #C_TYPEX
         bcs @tx
         cmp #C_METHOD
@@ -1548,6 +1633,11 @@ pr_immediate:
         jsr ts_puts
 @close: ldx #s_class1 & $FFFF
         jmp ts_puts
+@exc:   jsr pr_class0           ; an exception class
+        lda t0
+        jsr ex_name_x
+        jsr ts_puts
+        bra @close
 @meth:  ldx #s_method0 & $FFFF  ; <method 'lower' of 'str' objects>
         jsr ts_puts
         lda t0
@@ -1670,8 +1760,12 @@ ts_print_value:
 @seq:   jmp seq_print
 @nseq:
         cmp #TY_GEN
-        bne @ngen
+        bne @nexc
         jmp gen_print           ; (gens.s)
+@nexc:  cmp #TY_EXC
+        bne @ngen
+        jsl ex_print_str_l      ; (exc.s)
+        rts
 @ngen:  cmp #TY_FUNC
         bne @gen
         ldx #s_function & $FFFF ; <function QUALNAME>
@@ -1707,7 +1801,12 @@ ts_print_value:
 ts_print_repr:
         jsr str_t0
         bcs @str
+        jsr ts_type
+        cmp #TY_EXC
+        beq @exc
         jmp ts_print_value
+@exc:   jsl ex_print_repr_l     ; (exc.s)
+        rts
 @str:   ldy #4                  ; which quotes does it hold?
         lda [p2],y
         sta m0+2                ; the length

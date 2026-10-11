@@ -274,6 +274,79 @@ fn leaving_mid_sort_puts_the_list_back_once() {
     assert_eq!(r.exec("print(lst)", 200).unwrap().text, "[3, 1, 2, 5]\n");
 }
 
+/// U3: Ctrl-C raises a KeyboardInterrupt like any other: an except clause
+/// catches it and the program goes on; uncaught, every finally on the
+/// way runs once, then >>>.
+#[test]
+fn ctrl_c_is_caught_and_runs_every_finally_once() {
+    let mut r = Repl::boot().unwrap();
+    let press = |r: &mut Repl| {
+        for c in b"run()\r" {
+            r.press(*c);
+        }
+        r.frames(30);
+        r.press(3);
+        r.frames(10);
+    };
+    r.load_program("try:\n    while True:\n        pass\nexcept KeyboardInterrupt:\n    print('caught')\nprint('after')\n").unwrap();
+    press(&mut r);
+    assert_eq!(r.exec("print(1)", 400).unwrap().text, "caught\nafter\n>>> 1\n");
+    r.load_program("log = []\ndef f():\n    try:\n        while True:\n            pass\n    finally:\n        log.append('f')\ntry:\n    f()\nfinally:\n    log.append('module')\n").unwrap();
+    press(&mut r);
+    assert_eq!(r.exec("print(log)", 400).unwrap().text, "KeyboardInterrupt\n>>> ['f', 'module']\n");
+}
+
+/// U3 (#14's precondition): run() inside a program, and monitor()'s Y
+/// back to >>>, leave by a silent exit through the unwinder, so every
+/// finally on the way runs, once; then the program, or >>>.
+#[test]
+fn run_and_monitors_y_run_every_finally_once() {
+    let mut r = Repl::boot().unwrap();
+    r.load_program("if peek(0x0300) == 0:\n    poke(0x0300, 1)\n    try:\n        run()\n    finally:\n        print('finally')\nelse:\n    print('second run')\n").unwrap();
+    r.exec("poke(0x0300, 0)", 200).unwrap();
+    assert_eq!(r.exec("run()", 600).unwrap().text, "finally\nsecond run\n");
+    r.load_program("log = []\ndef f():\n    try:\n        monitor()\n    finally:\n        log.append(1)\nf()\n").unwrap();
+    for c in b"run()\r" {
+        r.press(*c);
+    }
+    r.frames(60);
+    for c in b"Y\r" {
+        r.press(*c);
+    }
+    r.frames(60);
+    assert_eq!(r.exec("print(log)", 200).unwrap().text, ">>> [1]\n");
+}
+
+/// T3 acceptance: the native stack is flat across a 500-deep chain of
+/// raises, each caught and raised anew a frame up: the lowest native S
+/// sampled at each frame's end is the 5-deep chain's.
+#[test]
+fn a_500_deep_raise_and_catch_chain_leaves_the_native_stack_flat() {
+    let lowest = |n: u32| {
+        let mut r = Repl::boot().unwrap();
+        r.load_program(&format!("def f(n):\n    try:\n        if n == 0:\n            raise ValueError(0)\n        f(n - 1)\n    except ValueError as e:\n        raise ValueError(e.args[0] + 1)\ntry:\n    f({n})\nexcept ValueError as e:\n    print(e)\n")).unwrap();
+        r.sync();
+        for c in b"run()\r" {
+            r.press(*c);
+        }
+        let mut low = 0xFFFFu16;
+        for _ in 0..3000 {
+            r.m.run_frame();
+            if !r.m.cpu.e && r.m.cpu.s >= 0x0900 {
+                low = low.min(r.m.cpu.s);
+            }
+            if String::from_utf8_lossy(&r.m.sys.scc.b.tx).ends_with(&format!("{}\n>>> ", n + 1)) {
+                break;
+            }
+        }
+        let tx = String::from_utf8_lossy(&r.m.sys.scc.b.tx).into_owned();
+        assert!(tx.ends_with(&format!("{}\n>>> ", n + 1)), "{n} deep: {tx:?}");
+        low
+    };
+    let (five, deep) = (lowest(5), lowest(500));
+    assert!(deep + 16 >= five, "lowest S: {five:04X} 5 deep, {deep:04X} 500 deep");
+}
+
 /// A SyntaxError's text is compared by type only in the corpus, so the
 /// ones whose words matter (mailbox #40) are pinned here, word for word,
 /// as CPython 3.13 prints them.
@@ -296,4 +369,176 @@ fn some_syntax_errors_word_for_word() {
         let (got, _) = iigs(src, 300, false).unwrap();
         assert_eq!(got, format!("{line}\n"), "{src:?}");
     }
+}
+
+/// T3 U1b: each code object carries a line table (CO_LINES: entries,
+/// first line, then per entry the bytecode offset's step and the line's,
+/// signed), so the line a frame stands at can be found: here, frames
+/// stopped in monitor(), the running one at vm_ip, the rest at their
+/// saved FR_IP (a return address: the call's last byte).
+#[test]
+fn every_frame_knows_its_line() {
+    let img = honeycrisp::asm::assemble(honeycrisp::rom::SOURCE, honeycrisp::rom::ROM_BASE, honeycrisp::rom::ROM_SIZE, 0xFF).unwrap();
+    let sym = |s: &str| img.symbols[s];
+    let dp = sym("ts_dp");
+    let mut r = Repl::boot().unwrap();
+    let prog = "def f(x):\n    y = x + 1\n    monitor()\n    return y\n\ndef g():\n    z = 0\n\n\n    return f(\n        z)\n\ng()\n";
+    r.load_program(prog).unwrap();
+    for c in b"run()\r" {
+        r.press(*c);
+    }
+    r.frames(60);
+    let rd16 = |r: &mut Repl, a: u32| -> u32 { r.m.sys.read(a) as u32 | (r.m.sys.read(a + 1) as u32) << 8 };
+    let line_at = |r: &mut Repl, code: u32, off: u32| -> u32 {
+        let t = code + rd16(r, code + sym("CO_LINES"));
+        let (n, mut line) = (rd16(r, t), rd16(r, t + 2));
+        let mut at = 0;
+        for i in 0..n {
+            let e = rd16(r, t + 4 + 2 * i);
+            if at + (e & 0xFF) > off {
+                break;
+            }
+            at += e & 0xFF;
+            line = (line as i32 + (e >> 8) as u8 as i8 as i32) as u32;
+        }
+        line
+    };
+    let mut fp = peek32(&mut r, dp + sym("vm_fp"));
+    let ip = peek32(&mut r, dp + sym("vm_ip"));
+    let mut lines = Vec::new();
+    let mut first = true;
+    while fp != 0 {
+        let code = peek32(&mut r, fp + sym("FR_CODE"));
+        let off = if first { ip - code - rd16(&mut r, code + sym("CO_BC")) } else { rd16(&mut r, fp + sym("FR_IP")) - rd16(&mut r, code + sym("CO_BC")) - 1 };
+        lines.push(line_at(&mut r, code, off));
+        first = false;
+        fp = peek32(&mut r, fp + sym("FR_PREV"));
+    }
+    // (U3: run() leaves the >>> line that called it first, by a silent
+    // exit, so the program's frame is the base)
+    assert_eq!(lines, [3, 10, 13], "f, g, <module>");
+}
+
+/// Mailbox #26: line numbers are per statement (a pinned deviation): a
+/// call inside a display spanning lines reports the statement's first
+/// line, where CPython reports the call's.
+#[test]
+fn a_frame_line_is_its_statements_first() {
+    let img = honeycrisp::asm::assemble(honeycrisp::rom::SOURCE, honeycrisp::rom::ROM_BASE, honeycrisp::rom::ROM_SIZE, 0xFF).unwrap();
+    let sym = |s: &str| img.symbols[s];
+    let mut r = Repl::boot().unwrap();
+    r.load_program("x = 0\ny = [\n    1,\n    monitor(),\n]\n").unwrap();
+    for c in b"run()\r" {
+        r.press(*c);
+    }
+    r.frames(60);
+    let rd16 = |r: &mut Repl, a: u32| -> u32 { r.m.sys.read(a) as u32 | (r.m.sys.read(a + 1) as u32) << 8 };
+    let fp = peek32(&mut r, sym("ts_dp") + sym("vm_fp"));
+    let code = peek32(&mut r, fp + sym("FR_CODE"));
+    let off = peek32(&mut r, sym("ts_dp") + sym("vm_ip")) - code - rd16(&mut r, code + sym("CO_BC"));
+    let t = code + rd16(&mut r, code + sym("CO_LINES"));
+    let (n, mut line) = (rd16(&mut r, t), rd16(&mut r, t + 2));
+    let mut at = 0;
+    for i in 0..n {
+        let e = rd16(&mut r, t + 4 + 2 * i);
+        if at + (e & 0xFF) > off {
+            break;
+        }
+        at += e & 0xFF;
+        line = (line as i32 + (e >> 8) as u8 as i8 as i32) as u32;
+    }
+    assert_eq!(line, 2, "the statement's first line (CPython: 4)");
+}
+
+/// T3 U2: an uncaught error raised while another was handled (or with
+/// `raise ... from`) prints its own line alone; CPython's chain of
+/// "During handling..." is a pinned deviation (docs/threadsnake-
+/// deviations.md), which the oracle can't see (it compares the last line).
+#[test]
+fn a_chained_error_prints_one_line() {
+    for (src, line) in [
+        ("try:\n    1 // 0\nexcept ZeroDivisionError:\n    raise ValueError('later')\n", "ValueError: later\n"),
+        ("try:\n    [][1]\nexcept IndexError as e:\n    raise KeyError('k') from e\n", "KeyError: 'k'\n"),
+        ("try:\n    1 // 0\nfinally:\n    print('ran')\n", "ran\nZeroDivisionError: integer division or modulo by zero\n"),
+    ] {
+        let (got, _) = iigs(src, 300, false).unwrap();
+        assert_eq!(got, line, "{src:?}");
+    }
+}
+
+/// Mailbox #20: an exception's traceback (EX_TB: (frame, line, rest),
+/// the latest first) records each frame as the exception ARRIVES in it,
+/// at the raise or at the call it went through; a re-raise (a finally's
+/// end) adds nothing, so a frame a finally ran in keeps the raise's line.
+#[test]
+fn a_traceback_keeps_the_lines_where_the_exception_arrived() {
+    let img = honeycrisp::asm::assemble(honeycrisp::rom::SOURCE, honeycrisp::rom::ROM_BASE, honeycrisp::rom::ROM_SIZE, 0xFF).unwrap();
+    let sym = |s: &str| img.symbols[s];
+    let mut r = Repl::boot().unwrap();
+    let prog = "def f():\n    try:\n        1 // 0\n    finally:\n        x = 1\n        y = 2\nerr = None\ntry:\n    f()\nexcept ZeroDivisionError as e:\n    err = e\nprint(id(err))\n";
+    r.load_program(prog).unwrap();
+    let out = r.exec("run()", 600).unwrap().text;
+    let mut tb = peek32(&mut r, out.trim().parse::<u32>().unwrap_or_else(|_| panic!("{out}")) + sym("EX_TB"));
+    let mut lines = Vec::new();
+    while tb >> 16 >= 5 {
+        lines.push(peek32(&mut r, tb + 12) >> 1);
+        tb = peek32(&mut r, tb + 16);
+    }
+    assert_eq!(lines, [9, 3], "<module> at the call, f at the raise (not its finally's lines)");
+}
+
+/// Mailbox #20: an exception table entry's parent comes after it in the
+/// table (an outer try's entries follow its inner ones'), so no entry is
+/// its own ancestor, even where two regions have the same span (empty
+/// bodies: `pass` compiles to nothing).
+#[test]
+fn exception_table_parents_come_later() {
+    let mut r = Repl::boot().unwrap();
+    let prog = "src = 'try:\\n    try:\\n        pass\\n    except KeyError:\\n        pass\\nexcept ValueError:\\n    pass\\n'\nprint(id(compile(src, 'x', 'exec')))\n";
+    r.load_program(prog).unwrap();
+    let out = r.exec("run()", 600).unwrap().text;
+    let code = out.trim().parse::<u32>().unwrap_or_else(|_| panic!("{out}"));
+    let rd16 = |r: &mut Repl, a: u32| r.m.sys.read(a) as u32 | (r.m.sys.read(a + 1) as u32) << 8;
+    let t = code + rd16(&mut r, code + 26);
+    let n = rd16(&mut r, t);
+    assert!(n >= 4, "{n} entries");
+    for i in 0..n {
+        let parent = rd16(&mut r, t + 2 + 10 * i + 8);
+        assert!(parent == 0xFFFF || parent > i, "entry {i}'s parent {parent}");
+    }
+}
+
+/// Mailbox #29: prelude frames (<sort>, <via>, ...) are hidden from a
+/// traceback, as from P6's frames: a raise in a sorted() key records the
+/// key and the call to sorted(), CPython's [5, 2].
+#[test]
+fn a_traceback_skips_prelude_frames() {
+    let img = honeycrisp::asm::assemble(honeycrisp::rom::SOURCE, honeycrisp::rom::ROM_BASE, honeycrisp::rom::ROM_SIZE, 0xFF).unwrap();
+    let mut r = Repl::boot().unwrap();
+    let prog = "def k(x):\n    return 1 // x\nerr = None\ntry:\n    sorted([1, 0], key=k)\nexcept ZeroDivisionError as e:\n    err = e\nprint(id(err))\n";
+    r.load_program(prog).unwrap();
+    let out = r.exec("run()", 600).unwrap().text;
+    let mut tb = peek32(&mut r, out.trim().parse::<u32>().unwrap_or_else(|_| panic!("{out}")) + img.symbols["EX_TB"]);
+    let mut lines = Vec::new();
+    while tb >> 16 >= 5 {
+        lines.push(peek32(&mut r, tb + 12) >> 1);
+        tb = peek32(&mut r, tb + 16);
+    }
+    assert_eq!(lines, [5, 2]);
+}
+
+/// Mailbox #29: compiling stays linear with many try statements (the
+/// region-bound check scans each unit's bytecode once, not per region):
+/// 300 take about twice what 150 take.
+#[test]
+fn many_try_statements_compile_in_linear_time() {
+    let frames = |n: usize| {
+        let mut r = Repl::boot().unwrap();
+        let body = "try:\n    x = f(1)\nexcept KeyError as e:\n    y = 2\nfinally:\n    z = 3\n";
+        r.load_program(&format!("def f(a):\n    return a\n{}", body.repeat(n))).unwrap();
+        r.exec("run()", 20000).unwrap().frames as f64
+    };
+    let (a, b) = (frames(150), frames(300));
+    eprintln!("150 trys: {a} frames, 300: {b}");
+    assert!(b / a < 2.2, "150 trys: {a} frames, 300: {b}");
 }

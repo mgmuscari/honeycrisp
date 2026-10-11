@@ -48,7 +48,8 @@ One more item or character than that is `MemoryError`; CPython goes on.
 
 Pinned by `tests/threadsnake/memory.py`, `tests/threadsnake/strmax.py`,
 `tests/threadsnake/list_16383.py`, `tests/threadsnake/dict_5461.py`,
-`tests/threadsnake/repr_over_64k.py` and `tests/threadsnake/str_over_64k.py`.
+`tests/threadsnake/repr_over_64k.py`, `tests/threadsnake/str_over_64k.py` and
+`tests/threadsnake/try_memory.py` (a `MemoryError` caught).
 
 ## Strings are bytes
 
@@ -130,15 +131,18 @@ sum). Seeing a function's locals waits for a later slice. Pinned by
 `tests/threadsnake/exec_locals_1.py` and
 `tests/threadsnake/exec_locals_2.py`.
 
-## A generator's close() and throw() come in Tier 3
+## A generator's throw() takes one argument
 
-Both raise an exception inside the generator (GeneratorExit, or the one
-given), which needs Tier 3's exceptions. Until then they stop with
-`TypeError: generator.close() comes with exceptions (Threadsnake Tier
-3)` (and `throw()`'s likewise). `next()`, `send()`, `for` and `yield
-from` are CPython's.
+`throw(e)` with an exception class or instance is CPython's; the two-
+and three-argument forms (deprecated since 3.12) are a TypeError. Not
+pinned by the oracle.
 
-Pinned by `tests/threadsnake/gen_close.py`.
+## breakpoint() pauses only for Pythia
+
+`breakpoint()` pauses only for the Pythia agent (P6), in code its EXEC
+or EVAL runs. Anywhere else it does nothing, as CPython's does with
+`PYTHONBREAKPOINT=0`; CPython's default starts pdb. Pinned by
+`breakpoint_without_pythia_does_nothing` (tests/threadsnake_pythia.rs).
 
 ## Consumers take all of a generator's items first
 
@@ -157,13 +161,16 @@ CPython's do (stopping where CPython stops).
 (`<class 'generator'>`), where CPython's are zip and enumerate objects;
 so are `map()`, `filter()` and `iter(f, sentinel)` always (CPython's:
 map, filter and callable_iterator objects). They are as lazy as
-CPython's, and check their arguments when made, as CPython's do.
+CPython's, and check their arguments when made, as CPython's do. Being
+generators, they have `send()`, `throw()` and `close()`; CPython's
+iterator objects have none of them (mailbox #48).
 Being Python, they cost about ten times a plain loop: `map()` over
 10,000 items takes 2,824 frames where a `for` loop doing the same work
 takes 275 (mailbox #84).
 
 Pinned by `tests/threadsnake/gen_drains.py`,
-`tests/threadsnake/gen_zip_type.py` and `tests/threadsnake/map_type.py`.
+`tests/threadsnake/gen_zip_type.py`, `tests/threadsnake/map_type.py` and
+`tests/threadsnake/map_throw.py`.
 
 ## No * or ** inside displays yet
 
@@ -195,7 +202,42 @@ error the corpus exercises (`tests/threadsnake/errors_*.py`), except:
 - Likewise CPython 3.13 ends "got an unexpected keyword argument 'colour'"
   with `. Did you mean 'color'?`; Threadsnake stops after the name.
   Pinned by `tests/threadsnake/errors_kw_suggest.py`.
-- There are no tracebacks: the error line is all that is printed.
+- There are no tracebacks: the error line is all that is printed. That
+  holds for chained errors too (one raised while another was handled, or
+  `raise ... from`): CPython prints each with "During handling of the
+  above exception, another exception occurred:" or "The above exception
+  was the direct cause of the following exception:" between them;
+  Threadsnake prints the last line alone. `__context__` and `__cause__`
+  are set as CPython's. Pinned by `tests/threadsnake_oracle.rs`
+  `a_chained_error_prints_one_line` (the oracle compares only the last
+  line).
+
+## A paused comprehension's variable is hidden from Pythia
+
+A list, set or dict comprehension runs inline in its function (PEP 709),
+its variable a hidden local. When Pythia pauses inside one (P6), FRAMES
+doesn't list that variable and an EVAL or EXEC in the frame doesn't see
+it (CPython 3.13's `frame.f_locals` shows it). The function's own locals
+are seen as usual. Pinned by `tests/threadsnake_pythia.rs`
+`a_comprehensions_variable_is_hidden_in_a_paused_frame`.
+
+## Line numbers are per statement
+
+A frame's line (what Pythia's FRAMES and PAUSED show, and an exception's
+traceback records) is the line its statement starts on. Inside a
+statement spanning lines, CPython reports the line of the part running:
+a call on line 4 of a list display begun on line 2 is line 4 there, line
+2 here. Pinned by `tests/threadsnake_oracle.rs`
+`a_frame_line_is_its_statements_first`.
+
+## An exception's __traceback__ is None; a SyntaxError's str() is its message
+
+An exception's traceback is kept (the frames it went through, for
+Pythia's pauses), but there is no traceback type for programs yet:
+`e.__traceback__` reads None. A SyntaxError's `str()` (and its `args`)
+is the message alone; CPython adds the file and line,
+`'(' was never closed (<string>, line 1)`. Pinned by
+`tests/threadsnake/exc_internals.py`.
 
 ## SyntaxError: raised where CPython raises it, message may differ
 
@@ -270,10 +312,10 @@ which works as before. Pinned by `src/rom.rs`
 
 Every distinct identifier a session has seen (variables, functions,
 parameters, in programs and at the REPL) takes a slot in a table of 1024;
-names are never forgotten until the machine restarts. 206 are taken at
+names are never forgotten until the machine restarts. 238 are taken at
 boot: the keywords, the builtins, the names of the methods, attributes
-and keyword arguments the builtin types know, and the prelude's (its generator helpers' too, though they compile
-only when first needed). The next new name stops compilation with
+and keyword arguments the builtin types know, the prelude's (its generator helpers' too, though they compile
+only when first needed), and the exception classes and their attributes. The next new name stops compilation with
 `MemoryError: too many names`. CPython has no such limit. (Tier 1 will
 size this table for libraries; the bytecode operand already allows
 65536.)
@@ -299,3 +341,10 @@ given to `run()` have no line limit. Pinned by `src/rom.rs`
   or from the type-ahead queue only when it is at the queue's head: if
   the Pythia agent has typed ahead, its Ctrl-C waits until the keys before
   it are consumed (which a program that never reads keys does not do).
+  Outside a Pythia session an `except` clause catches it, as CPython's
+  does. While a session runs (`pythia().agent()`, `ask()`, `serve()`,
+  or an F6 session), Ctrl-C is a hard stop: no `except` clause catches
+  it (a `finally` still runs) and the session ends at `>>>`, because the
+  session is torn down there (mailbox #65, #67). KILL is a hard stop
+  everywhere. Pinned by `tests/threadsnake_pythia.rs`
+  `ctrl_c_in_a_session_is_hard_and_outside_one_catchable`.

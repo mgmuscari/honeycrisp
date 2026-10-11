@@ -33,16 +33,21 @@ rom_files!(
     "threadsnake/dicts.s",
     "threadsnake/sets.s",
     "threadsnake/iters.s",
+    "threadsnake/unwind.s",
     "threadsnake/seam.s",
     // bank $FC
     "threadsnake/strings.s",
     "threadsnake/pythia.s",
+    "threadsnake/iters_fc.s",
+    "threadsnake/exc.s",
+    "threadsnake/pause.s",
     "threadsnake/seam_fd.s",
     // bank $FD
     "threadsnake/lexer.s",
     "threadsnake/compiler.s",
     "threadsnake/comprehensions.s",
     "threadsnake/closures.s",
+    "threadsnake/trys.s",
     "threadsnake/prelude.s",
 );
 
@@ -195,10 +200,12 @@ mod tests {
             assert_eq!(img.symbols[s] >> 16, 0xFE, "{s}");
         }
         // the str methods: bank $FC (mailbox #17, #18), entered through $FE's thunks
-        for s in ["sx_split", "ss_self", "sx_split_l", "ss_isspace_l", "bi_exec", "py_driver", "py_report"] {
+        for s in ["sx_split", "ss_self", "sx_split_l", "ss_isspace_l", "bi_exec", "py_driver", "py_exerr",
+            "bi_sorted", "bi_min", "bi_keysort", "bi_detach", "bi_sorted_l"] {
             assert_eq!(img.symbols[s] >> 16, 0xFC, "{s}");
         }
-        for s in ["sxv_split", "str_new_l", "ts_truth_l"] {
+        // the builtins over iterables: $FC (T3-0); the iterators they make step in $FE
+        for s in ["sxv_split", "str_new_l", "ts_truth_l", "bxv_sorted", "nx_zip", "nx_enum", "ds_put_back", "hd_next"] {
             assert_eq!(img.symbols[s] >> 16, 0xFE, "{s}");
         }
     }
@@ -232,6 +239,9 @@ mod tests {
                 }
                 let (mn, operand) = code.split_once(char::is_whitespace).map_or((code, ""), |(m, o)| (m, o.trim()));
                 let mn = mn.to_ascii_lowercase();
+                // THUNK thunk, entry (defs.s): the thunk is this bank's, the
+                // entry another's, called long.
+                let operand = if mn == "thunk" { operand.split(',').next().unwrap() } else { operand };
                 // ts_raise reads its message from $FE, whoever raises.
                 if let Some(msg) = operand.strip_prefix('#').filter(|o| o.starts_with("e_")) {
                     let id: String = msg.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
@@ -268,6 +278,99 @@ mod tests {
         assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 
+    /// The compile never polls (mailbox #60): nothing in $FD, and nothing
+    /// the constant folder reaches (ts_fold_l, cp_set_fold), gets to
+    /// vm_poll. An agent's EXEC is compiled before py_inexec is set
+    /// (pythia.s pe_go), so a Ctrl-C taken there would be the driver's,
+    /// and inside folding fo_s would turn its raise into "not foldable".
+    /// The routines are a graph: a global label's jumps, calls, branches,
+    /// pushed addresses (pea, per) and `.word` entries, LONG and THUNK
+    /// veneers, and a fall into the next label. A raise ends a compile (it never comes back), so the
+    /// walk stops at ts_raise and ts_err_end.
+    #[test]
+    fn the_compile_never_polls() {
+        use std::collections::{HashMap, HashSet, VecDeque};
+        let img = assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF).unwrap();
+        let mut next: HashMap<String, Vec<String>> = HashMap::new();
+        let ident = |s: &str| -> Vec<String> {
+            s.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '@'))
+                .filter(|w| !w.is_empty() && !w.starts_with('@') && !w.starts_with(|c: char| c.is_ascii_digit()))
+                .map(str::to_string).collect()
+        };
+        for (_, text) in FILES.iter().filter(|(n, _)| n.starts_with("threadsnake/")) {
+            let mut cur: Option<String> = None;
+            let mut falls = false;
+            for raw in text.lines() {
+                let code = raw.split(';').next().unwrap();
+                let mut body = code.trim();
+                if let Some((l, rest)) = code.split_once(':') {
+                    if !l.is_empty() && !l.starts_with(char::is_whitespace) && !l.contains(' ') && !["f", "a", "z"].contains(&l) {
+                        if !l.starts_with('@') {
+                            if let (Some(c), true) = (&cur, falls) {
+                                next.entry(c.clone()).or_default().push(l.to_string());
+                            }
+                            cur = Some(l.to_string());
+                            falls = true;
+                        }
+                        body = rest.trim();
+                    }
+                }
+                if body.is_empty() || body.contains('=') && !body.starts_with('.') {
+                    continue;
+                }
+                let (mn, operand) = body.split_once(char::is_whitespace).map_or((body, ""), |(m, o)| (m, o.trim()));
+                let mn = mn.to_ascii_lowercase();
+                if mn == "long" || mn == "thunk" {
+                    let mut it = operand.split(',').map(str::trim);
+                    let (a, b) = (it.next().unwrap(), it.next().unwrap());
+                    next.entry(a.to_string()).or_default().push(b.to_string());
+                    cur = None;
+                    continue;
+                }
+                let Some(c) = &cur else { continue };
+                // (pea/per: an address pushed for an rts or rtl to go to, #69.)
+        let jumps = ["jsr", "jsl", "jmp", "jml", "bra", "brl", "beq", "bne", "bcc", "bcs", "bmi", "bpl", "bvc", "bvs", "pea", "per"];
+                if jumps.contains(&mn.as_str()) || mn == ".word" {
+                    next.entry(c.clone()).or_default().extend(ident(operand));
+                }
+                if !mn.starts_with('.') && !["m8", "m16", "x8", "x16", "mx8", "mx16"].contains(&mn.as_str()) {
+                    falls = !["rts", "rtl", "rti", "jmp", "jml", "bra", "brl"].contains(&mn.as_str());
+                }
+            }
+        }
+        let stop = ["ts_raise", "ts_raise_l", "ts_err_end", "ts_err_end_l"];
+        let mut roots: Vec<String> = img.symbols.iter()
+            .filter(|(k, v)| **v >> 16 == 0xFD && !k.starts_with('@') && next.contains_key(k.as_str()))
+            .map(|(k, _)| k.clone()).collect();
+        roots.extend(["ts_fold_l", "cp_set_fold"].map(String::from));
+        assert!(roots.len() > 100, "the $FD routines: {}", roots.len());
+        let mut from: HashMap<String, String> = HashMap::new();
+        let mut seen: HashSet<String> = roots.iter().cloned().collect();
+        let mut todo: VecDeque<String> = roots.into_iter().collect();
+        while let Some(r) = todo.pop_front() {
+            if stop.contains(&r.as_str()) {
+                continue;
+            }
+            for n in next.get(&r).into_iter().flatten() {
+                if seen.insert(n.clone()) {
+                    from.insert(n.clone(), r.clone());
+                    todo.push_back(n.clone());
+                }
+            }
+        }
+        for target in ["vm_poll", "vm_poll_l"] {
+            if seen.contains(target) {
+                let mut path = vec![target.to_string()];
+                while let Some(p) = from.get(path.last().unwrap()) {
+                    path.push(p.clone());
+                }
+                path.reverse();
+                panic!("the compile reaches {target}: {}", path.join(" -> "));
+            }
+        }
+        assert!(seen.contains("ts_binary") || seen.contains("int_add"), "the walk reached the folder's routines");
+    }
+
     /// $FC's copies of $FE's leaf routines (strings.s fc_*) come from one
     /// source (defs.s LEAF_*): both instances assemble to the same bytes,
     /// up to the next label (mailbox #33).
@@ -282,11 +385,42 @@ mod tests {
             &img.bytes[off..off + (next - at) as usize]
         };
         for (fe, fc) in [("gc_hold", "fc_hold"), ("gc_drop", "fc_drop"), ("mt_arg", "fc_arg"), ("p0_r0", "fc_p0_r0"),
-            ("ret_bool", "fc_ret_bool"), ("str_tp2", "fc_str_tp2")] {
+            ("ret_bool", "fc_ret_bool"), ("str_tp2", "fc_str_tp2"), ("hd_t0", "fc_hd_t0"), ("hd_set", "fc_hd_set")] {
             let (a, b) = (img.symbols[fe], img.symbols[fc]);
             assert_eq!((a >> 16, b >> 16), (0xFE, 0xFC), "{fe}, {fc}");
             assert_eq!(span(a), span(b), "{fe} and {fc}");
         }
+    }
+
+    /// Every error is an exception of the class its message names
+    /// (exc.s ex_make reads the word before the ':'), so every message
+    /// (e_*) starts with one of repl.s's class names, and so does every
+    /// other string that starts an error printed piece by piece.
+    #[test]
+    fn every_error_message_names_an_exception_class() {
+        let repl = FILES.iter().find(|(n, _)| *n == "threadsnake/repl.s").unwrap().1;
+        let classes: Vec<&str> = repl.lines().filter_map(|l| l.strip_prefix("exn_"))
+            .filter_map(|l| l.split('"').nth(1)).collect();
+        assert_eq!(classes.len(), 27, "{classes:?}");
+        let mut bad = Vec::new();
+        let mut checked = 0;
+        for (name, text) in FILES.iter().filter(|(n, _)| n.starts_with("threadsnake/")) {
+            for (n, line) in text.lines().enumerate() {
+                let Some(s) = line.split(".byte \"").nth(1) else { continue };
+                let word: String = s.chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
+                let is_msg = line.starts_with("e_");
+                let looks = ["Error", "Interrupt", "Iteration", "Exit", "Exception"].iter().any(|e| word.ends_with(e))
+                    && s[word.len()..].starts_with([':', '"']);
+                if is_msg || looks {
+                    checked += 1;
+                    if !classes.contains(&word.as_str()) || !s[word.len()..].starts_with([':', '"']) {
+                        bad.push(format!("{name}:{}: {}", n + 1, line.trim()));
+                    }
+                }
+            }
+        }
+        assert!(checked > 200, "only {checked} messages");
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 
     #[test]

@@ -1,0 +1,70 @@
+REFERENCE: THREADSNAKE AND PALIMPSEST (what this machine is; trust it over what you know of CPython)
+
+Threadsnake is a subset of Python 3 that runs on the IIgs itself, compiled to bytecode in ROM. CPython 3.13 is
+its oracle: what it has behaves as CPython's, except where noted here. One session, one table of globals.
+
+Has: int, bool, None, str, list, tuple, dict, set, frozenset, range, slice; if/elif/else, while and for (with
+else), break, continue, pass, def (defaults, keyword arguments, *args, **kwargs), return, lambda, closures,
+global, nonlocal, del, decorators, comprehensions (list, dict, set, generator), generators (yield, yield
+from, send()), unpacking (a, *rest = ...), chained comparisons, `in`, `is`, try/except/else/finally,
+raise, raise ... from, bare raise, assert, `except E as e`.
+
+Not yet: classes, imports and modules, floats (no 1.5; `/` is a syntax error, use //), f-strings, % or
+.format() on strings (build text with + and str()), `with`, `match`, `:=`, `*` or `**` inside a display
+([*a, 2]), the @ operator (a decorator only).
+
+Deviations that matter:
+- ints are 31 bits: -1073741824 to 1073741823; past that, OverflowError. There are no floats.
+- a str holds bytes and the character set is ASCII; chr() takes 0-255.
+- exec() and eval() inside a function use the session's globals, not the function's locals; giving
+  them a dict is a TypeError.
+- an uncaught error prints its last line only, no traceback; e.__traceback__ is None.
+- a generator's throw() takes one argument (an exception class or instance).
+- A paused comprehension's variable isn't in its frame: frames doesn't list it, and eval_in/exec_in
+  there don't see it.
+- a frame's line is the line its statement starts on.
+- consumers (list(), sum(), sorted() ...) take all of a generator's items first; map(), filter(), zip()
+  and enumerate() over a generator are generators.
+- memory is the IIgs's: about 830 KB of heap; a list holds at most 16,382 items, a dict or set 5,460, a
+  str 64 KB; past that, MemoryError. Containers nest a few hundred deep before RecursionError.
+- at most 1024 names; a REPL line is at most 253 characters.
+
+Exceptions (each catchable by its own name or a base): BaseException, Exception, ArithmeticError,
+ZeroDivisionError, OverflowError, LookupError, IndexError, KeyError, ValueError, TypeError, NameError,
+UnboundLocalError, AttributeError, RuntimeError, RecursionError, NotImplementedError, StopIteration,
+AssertionError, MemoryError, KeyboardInterrupt, SyntaxError, IndentationError, EOFError, OSError,
+TimeoutError, SystemError, GeneratorExit. Calling a class makes one: raise ValueError("bad").
+
+Builtins: print, len, str, int, bool, repr, ord, chr, id, hash, abs, min, max, sum, any, all, range, list,
+tuple, dict, set, frozenset, slice, sorted, reversed, enumerate, zip, map, filter, iter, next, type,
+isinstance, exec, eval, compile, breakpoint (in code your exec runs, it pauses there for you).
+Methods: str: split rsplit join strip lstrip rstrip startswith endswith find rfind index rindex count
+replace upper lower capitalize title isdigit isalpha isspace isalnum isupper islower splitlines
+partition rpartition zfill ljust rjust center. list: append extend insert pop remove index count reverse
+sort copy clear. dict: keys values items get setdefault update pop popitem copy clear fromkeys. set: add
+discard remove pop union intersection difference symmetric_difference issubset issuperset isdisjoint
+intersection_update difference_update symmetric_difference_update. A generator: send close throw.
+Keyword arguments: print(sep=, end=, flush=), sorted() and list.sort(key=, reverse=), min() and
+max(key=, default=), str.split(sep=, maxsplit=), zip(strict=), int(base=). Attributes: a slice's start,
+stop and step; an int's real, imag, numerator and denominator.
+
+The machine's own builtins:
+- peek(address) reads a byte at a 24-bit address; poke(address, byte) writes one.
+- run() compiles and runs the program buffer (bank $02); it clears the globals first.
+- monitor, called with no arguments, goes to Palimpsest's * monitor; it needs the keyboard, so inside
+  your exec it is refused (RuntimeError).
+- pythia() is this driver, the one serving you: leave it alone.
+- breakpoint() pauses the program there, with every frame kept (a pause you resume with continue);
+  without Pythia attached it does nothing. With the user's debugger on, a program the user runs at >>>
+  pauses at it too, and the user can bring you in.
+- A catch filter you set lasts only for your session: it's cleared when the session ends.
+
+Palimpsest, the ROM: no Applesoft, no ProDOS, no disk writes. It boots to Threadsnake's >>> prompt.
+Screen: the 40-column text page is $0400-$07FF (interleaved rows); hi-res pages $2000-$3FFF and
+$4000-$5FFF; super hi-res $E1:2000-$E1:9FFF. Memory you may poke: bank 0 $6000-$BFFF, and the screens.
+Don't poke: zero page, $0100-$03FF and $0800-$1FFF (the stacks, the input line, the VM's registers), banks $02-$04 and $05 up
+(Threadsnake's program, names, compiler and heap), or the I/O page $C000-$CFFF unless you mean to touch
+hardware ($C0C0-$C0CF and $C800-$CFFF are this card: never).
+Limits: an exec or eval has 30 seconds, then TimeoutError stops it and you get that line back. Ctrl-C
+(the user's) stops code with KeyboardInterrupt and keeps the globals. KILL (the user's) resets the
+machine: every global is lost, and the session ends.

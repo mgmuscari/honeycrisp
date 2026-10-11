@@ -13,8 +13,7 @@
 ; for marked objects and marks their contents again. A collection that
 ; starts always finishes.
 ;
-; Roots: the globals, the prelude's functions (pl_tab), the sorts in
-; progress (ds_list), gc_root (a code object about to get its first
+; Roots: the globals, the prelude's functions (pl_tab), gc_root (a code object about to get its first
 ; frame), gc_tmp (objects a builtin is building), the frames from vm_fp (each up to its stack top: vm_sp for the
 ; running one, FR_SP for the others) and, while compiling, the constants
 ; in cp_consts and a str token in tk_val. Code that holds an object across
@@ -310,16 +309,70 @@ gc_roots:
         jsr gc_mark
         plx
         bra @pl
-@root1: lda f:ds_list           ; the sorts in progress (iters.s)
-        sta t0
-        lda f:ds_list+2
-        sta t0+2
-        jsr gc_mark
-        lda f:vm_gens           ; the running generators (gens.s)
+@root1: lda f:vm_gens           ; the running generators (gens.s)
         sta t0
         lda f:vm_gens+2
         sta t0+2
         jsr gc_mark
+        ldx #EXR_N*4            ; exc.s's (defs.s ex_roots)
+@exr:   dex
+        dex
+        dex
+        dex
+        bmi @exd
+        lda f:ex_roots,x
+        sta t0
+        lda f:ex_roots+2,x
+        sta t0+2
+        phx
+        jsr gc_mark
+        plx
+        bra @exr
+@exd:   ldx #$0000              ; the parked contexts (pause.s): their
+@px:    phx                     ; cells, and their frames down the chain
+        ldy #CX_CELLS
+@pxc:   dey
+        dey
+        dey
+        dey
+        bmi @pxf
+        phy
+        tya
+        clc
+        adc 3,s
+        tax
+        lda f:px_old,x
+        sta t0
+        lda f:px_old+2,x
+        sta t0+2
+        jsr gc_mark
+        ply
+        bra @pxc
+@pxf:   lda 1,s
+        tax
+        lda f:px_old+CX_FP,x
+        sta t0
+        lda f:px_old+CX_FP+2,x
+@pxl:   beq @pxn
+        sta t0+2
+        sta p1+2
+        lda t0
+        sta p1
+        jsr gc_mark             ; (a frame: its code, its cells to FR_SP)
+        ldy #FR_PREV
+        lda [p1],y
+        sta t0
+        ldy #FR_PREV+2
+        lda [p1],y
+        bra @pxl
+@pxn:   pla
+        clc
+        adc #CX_SIZE
+        cmp #CX_SIZE*2
+        bcs @pxd
+        tax
+        bra @px
+@pxd:
         lda gc_root
         sta t0
         lda gc_root+2
@@ -482,7 +535,7 @@ gc_drain:
 @x:     rts
 
 ; Per heap type: 1 when gc_contents has something to mark inside it.
-gc_scans: .byte 0, 0, 1, 1, 1, 0, 1, 1, 0, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1
+gc_scans: .byte 0, 0, 1, 1, 1, 0, 1, 1, 0, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1
         .assert * - gc_scans = TY_N, "a heap type the collector does not know"
 
 ; Mark the contents of the object at p1 (a type gc_scans says has some).
@@ -517,11 +570,14 @@ gc_contents:
         asl a
         adc #CO_CONSTS
         ldy #CO_CONSTS
-        bra gc_cells
+        brl gc_cells
 @iter:  cmp #TY_ITER
         beq @it
         cmp #TY_GEN             ; (a generator: its frame, the next running
-        bne @list               ; one, its code, a default)
+        bne @list               ; one, its code, a default, its exc_info's)
+        ldy #8
+        lda #GN_SIZE
+        bra gc_cells
 @it:
         ldy #8                  ; an iterator: a, b, c, d
         lda #24
@@ -567,10 +623,15 @@ gc_contents:
 @bound: cmp #TY_BOUND
         beq @two
         cmp #TY_VIEW
-        bne @ht
+        bne @exc
 @two:   ldy #4                  ; a bound method: its method and self; a
                                 ; view: its kind and dict
         lda #12
+        bra gc_cells
+@exc:   cmp #TY_EXC
+        bne @ht
+        ldy #EX_CLASS           ; an exception: its class, args, context,
+        lda #EX_FLAGS           ; cause and traceback
         bra gc_cells
 @ht:    jmp gc_ht
 @x:     rts

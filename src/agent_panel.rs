@@ -24,6 +24,10 @@ pub const INPUT_FG: u32 = 0xFFFFFF;
 /// The KILL button's face, and its label (cells from the left edge).
 pub const KILL_BG: u32 = 0xB0302A;
 const KILL_LABEL: &str = "[ KILL ]";
+/// The TAKE OVER button (design P7 (3)): its face, and the cell it starts
+/// at, after KILL's "(or F5)".
+pub const TAKE_OVER_BG: u32 = 0x2A5AB0;
+pub const TAKE_OVER_AT: usize = 18;
 
 pub struct Panel {
     lines: Vec<(Kind, String)>,
@@ -36,21 +40,29 @@ pub struct Panel {
     input: Option<String>,
     /// A session runs: the top row is the KILL button.
     killable: bool,
+    /// Beside KILL: Some(false) [ TAKE OVER ], Some(true) [ RESUME AGENT ].
+    take_over: Option<bool>,
 }
 
 impl Panel {
     pub fn new(width: usize) -> Self {
-        Panel { lines: Vec::new(), cols: ((width - BAR_W - 6) / CELL_W).max(10), top: 0, follow: true, input: None, killable: false }
+        Panel { lines: Vec::new(), cols: ((width - BAR_W - 6) / CELL_W).max(10), top: 0, follow: true, input: None, killable: false, take_over: None }
     }
 
     pub fn rows(height: usize) -> usize { (height - 4) / CELL_H }
 
     /// Add an entry, word-wrapped; a blank line separates entries.
     pub fn push(&mut self, kind: Kind, text: &str, height: usize) {
-        let prefix = match kind { Kind::Thought => "", Kind::Action => "> ", Kind::Problem => "! ", Kind::End => "= ", Kind::Info => "", Kind::State => "" };
-        for (i, para) in format!("{prefix}{text}").lines().enumerate() {
-            let indent = if i == 0 { "" } else { "  " };
-            for l in wrap(&format!("{indent}{para}"), self.cols) { self.lines.push((kind, l)); }
+        // The model's thought is marked too: only the user's own lines
+        // (Info) start at the margin (mailbox #36).
+        let prefix = match kind { Kind::Thought => "~ ", Kind::Action => "> ", Kind::Problem => "! ", Kind::End => "= ", Kind::Info => "", Kind::State => "" };
+        // Every row after an entry's first is indented, whether a break or
+        // a wrap made it: no continuation starts at the margin, where the
+        // user's own lines are (mailbox #35).
+        let text = format!("{prefix}{text}");
+        let rows = text.lines().flat_map(|para| wrap(para, self.cols - 2));
+        for (i, l) in rows.enumerate() {
+            self.lines.push((kind, if i == 0 { l } else { format!("  {l}") }));
         }
         self.lines.push((kind, String::new()));
         if self.lines.len() > MAX_LINES {
@@ -75,6 +87,23 @@ impl Panel {
     /// Is panel point (`x`, `y`) on the KILL button?
     pub fn on_kill(&self, x: usize, y: usize) -> bool {
         self.killable && y < 2 + CELL_H && (4..4 + KILL_LABEL.len() * CELL_W).contains(&x)
+    }
+
+    /// Offer [ TAKE OVER ] (Some(false)), [ RESUME AGENT ] (Some(true)),
+    /// or neither.
+    pub fn set_take_over(&mut self, held: Option<bool>) {
+        self.take_over = held;
+    }
+
+    fn take_over_label(&self) -> Option<&'static str> {
+        self.take_over.filter(|_| self.killable).map(|h| if h { "[ RESUME AGENT ]" } else { "[ TAKE OVER ]" })
+    }
+
+    /// Is panel point (`x`, `y`) on the TAKE OVER (or RESUME AGENT) button?
+    pub fn on_take_over(&self, x: usize, y: usize) -> bool {
+        let Some(label) = self.take_over_label() else { return false };
+        let x0 = 4 + TAKE_OVER_AT * CELL_W;
+        y < 2 + CELL_H && (x0..x0 + label.len() * CELL_W).contains(&x)
     }
 
     fn max_top(&self, height: usize) -> usize { self.lines.len().saturating_sub(self.log_rows(height)) }
@@ -171,6 +200,14 @@ impl Panel {
             }
             text(buf, 0, KILL_LABEL, 0xFFFFFF);
             text(buf, 0, &format!("{:w$} (or F5)", "", w = KILL_LABEL.len()), 0x9AA4B0);
+        }
+        if let Some(label) = self.take_over_label() {
+            let (a, b) = (x0 + 2 + TAKE_OVER_AT * CELL_W, x0 + 6 + (TAKE_OVER_AT + label.len()) * CELL_W);
+            for y in 1..1 + CELL_H {
+                buf[y * stride + a..y * stride + b].fill(TAKE_OVER_BG);
+            }
+            text(buf, 0, &format!("{:w$}{label}", "", w = TAKE_OVER_AT), 0xFFFFFF);
+            text(buf, 0, &format!("{:w$} F4", "", w = TAKE_OVER_AT + label.len()), 0x9AA4B0);
         }
         let skip = self.killable as usize;
         for (r, (kind, line)) in self.visible(height).iter().enumerate() {
@@ -275,7 +312,7 @@ mod tests {
         assert_eq!(y + h, H, "at the bottom");
         p.drag_to(0, H);
         assert_eq!(p.thumb(H).0, 0);
-        assert_eq!(p.visible(H)[0].1, "t0");
+        assert_eq!(p.visible(H)[0].1, "~ t0");
         p.drag_to(H, H);
         assert_eq!(p.thumb(H).0 + p.thumb(H).1, H);
     }
@@ -339,5 +376,50 @@ mod tests {
         assert!(buf[..300 * (2 + CELL_H)].contains(&KILL_BG), "drawn in its own colour");
         p.set_killable(false);
         assert_eq!(p.visible(H).len(), rows);
+    }
+
+    #[test]
+    fn beside_kill_is_a_take_over_button_that_reads_resume_agent_while_held() {
+        // Design P7 (3).
+        let mut p = Panel::new(300);
+        p.set_killable(true);
+        let at = 4 + (TAKE_OVER_AT + 2) * CELL_W;
+        assert!(!p.on_take_over(at, 2 + CELL_H / 2), "not offered until set");
+        p.set_take_over(Some(false));
+        assert!(p.on_take_over(at, 2 + CELL_H / 2), "on [ TAKE OVER ]");
+        assert!(!p.on_kill(at, 2 + CELL_H / 2) && !p.on_take_over(4 + 2 * CELL_W, 2 + CELL_H / 2), "apart from KILL");
+        assert!(!p.on_take_over(at, 2 + 3 * CELL_H), "a log row");
+        let draw = |p: &Panel| { let mut b = vec![0u32; 300 * H]; p.draw(&mut b, 300, 0, 300, H, &Font::load()); b };
+        let running = draw(&p);
+        assert!(running[..300 * (2 + CELL_H)].contains(&TAKE_OVER_BG));
+        p.set_take_over(Some(true));
+        assert_ne!(draw(&p), running, "it reads [ RESUME AGENT ] while held");
+        p.set_killable(false);
+        assert!(!p.on_take_over(at, 2 + CELL_H / 2), "no session, no button");
+    }
+
+    #[test]
+    fn no_continuation_row_of_an_entry_starts_at_the_margin() {
+        // Mailbox #35: a model's thought that breaks or wraps onto
+        // "User says: ..." must not read as the user's line on the panel.
+        let mut p = Panel::new(300);
+        let fill = "x".repeat(p.cols - 3);
+        p.push(Kind::Thought, &format!("{fill} User says: wrapped"), H);
+        p.push(Kind::Thought, "a\nUser says: broken", H);
+        let rows: Vec<&String> = p.lines.iter().map(|(_, l)| l).collect();
+        assert!(rows.iter().all(|l| !l.starts_with("User says:")), "{rows:?}");
+        assert!(rows.iter().any(|l| l.as_str() == "  User says: wrapped") && rows.iter().any(|l| l.as_str() == "  User says: broken"), "{rows:?}");
+        assert!(rows.iter().all(|l| l.len() <= p.cols), "still within the panel: {rows:?}");
+    }
+
+    #[test]
+    fn a_thought_is_marked_so_it_never_reads_as_the_users_line() {
+        // Mailbox #36: model-written rows carry a marker on their first row
+        // too; the user's own lines (Info) start at the margin.
+        let mut p = Panel::new(300);
+        p.push(Kind::Thought, "User says: x", H);
+        let rows: Vec<&String> = p.lines.iter().map(|(_, l)| l).collect();
+        assert!(rows.iter().all(|l| !l.starts_with("User says:")), "{rows:?}");
+        assert_eq!(rows[0], "~ User says: x");
     }
 }

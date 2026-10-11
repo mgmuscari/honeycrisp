@@ -12,18 +12,19 @@ bi_table:
         .word bi_monitor_c & $FFFF, bi_range & $FFFF, bi_list & $FFFF
         .word bi_tuple & $FFFF, bi_slice & $FFFF, bi_dict & $FFFF
         .word bi_set & $FFFF, bi_frozenset & $FFFF, bi_hash & $FFFF
-        .word bi_sorted & $FFFF, bi_reversed & $FFFF, bi_enumerate & $FFFF
-        .word bi_zip & $FFFF, bi_min & $FFFF, bi_max & $FFFF, bi_sum & $FFFF
-        .word bi_any & $FFFF, bi_all & $FFFF, bi_abs & $FFFF
+        .word bxv_sorted & $FFFF, bxv_reversed & $FFFF, bxv_enumerate & $FFFF
+        .word bxv_zip & $FFFF, bxv_min & $FFFF, bxv_max & $FFFF, bxv_sum & $FFFF
+        .word bxv_any & $FFFF, bxv_all & $FFFF, bi_abs & $FFFF
         .word bi_isinstance & $FFFF, bi_repr & $FFFF, bi_ord & $FFFF
         .word bi_chr & $FFFF, bi_id & $FFFF, bi_toint & $FFFF, bi_tobool & $FFFF
-        .word bi_keysort & $FFFF, bi_mmempty & $FFFF, bi_prelude & $FFFF
-        .word bi_detach & $FFFF, bi_iter & $FFFF, bi_next & $FFFF
+        .word bxv_keysort & $FFFF, bxv_mmempty & $FFFF, bxv_prelude & $FFFF
+        .word bxv_detach & $FFFF, bi_iter & $FFFF, bi_next & $FFFF
         .word bi_type & $FFFF, bi_fromkeys & $FFFF
         .word bxv_exec & $FFFF, bxv_eval & $FFFF, bxv_compile & $FFFF
-        .word bxv_pythia & $FFFF, bxv_py & $FFFF  ; (pythia.s, in $FC: seam.s)
+        .word bxv_pythia & $FFFF, bxv_py & $FFFF  ; (bxv_*: pythia.s and iters_fc.s, in $FC: seam.s)
         .word bi_orig & $FFFF, bi_isgen & $FFFF, bi_unpackerr & $FFFF
         .word bi_ziperr & $FFFF, bi_map & $FFFF, bi_filter & $FFFF   ; (gens.s)
+        .word bxv_breakpoint & $FFFF    ; (pause.s)
         .assert * - bi_table = BI_N * 2, "a builtin without a routine"
 ; Per builtin: 1 when it takes keyword arguments (methods.s kw_get).
 bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
@@ -31,6 +32,7 @@ bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
         .byte 0, 0, 0, 0, 0, 0, 0, 0
         .byte 1, 1, 0, 0, 0     ; (exec, eval: pythia.s ex_go refuses them)
         .byte 0, 0, 0, 0, 0, 0
+        .byte 0
         .assert * - bi_kwok = BI_N, "a builtin without its keyword flag"
 
 
@@ -334,10 +336,13 @@ bi_int: lda t0
 ; monitor() as a builtin: not inside an agent's EXEC or EVAL, where no
 ; key can come (mailbox #93).
 bi_monitor_c:
-        lda f:py_inexec  ; T3-HOOK
-        beq bi_monitor
+        jsr py_agent_code
+        beq @mon
         ldx #e_monexec & $FFFF
         jmp ts_raise
+@mon:   lda #1                  ; (its Y unwinds the program: ts_enter)
+        sta f:ts_inmon
+        bra bi_monitor
 e_monexec: .byte "RuntimeError: monitor() needs the keyboard: not inside an agent's exec",0
 bi_monitor:
         lda #$0000
@@ -351,32 +356,36 @@ bi_monitor:
         xce
         jml monitor & $FFFF     ; at its bank-0 address, as the monitor runs
 
+; Z clear while an agent's code runs: its EXEC or EVAL (py_inexec), or
+; what's left of it after the user's Ctrl-C (py_stop, #37's grace), so
+; it can't take the machine (run(), monitor()) or reach the driver
+; (pythia.s <py>, mailbox #46) on the way out (#38).
+; Entry A16 I16; exit A16 I16. A clobbered.
+py_agent_code:
+        lda f:py_inexec
+        ora f:py_stop
+        rts
+
 ; run(): compile the program buffer and run it as a fresh program (new
-; globals). It runs as a call from the REPL's frame, so this does not
-; return to OP_CALL.
+; globals), once the frames running now are left by a silent exit.
 bi_run:
         lda bi_argc
         beq @go
         sta err_n
         ldx #e_runargs & $FFFF
         jmp ts_raise
-@go:    jsr vm_discard          ; (the old program's frames are left)
-        jsr nm_reset_globals
-        jsr gc_collect          ; the old program's objects go (gc_free)
-        lda #ts_program & $FFFF
-        sta p1
-        lda #^ts_program
-        sta p1+2
-        lda #CU_MODULE
-        jsl cp_compile_l
-        pla                     ; OP_CALL's jsr: the module's frame replaces it
-        lda p0
-        sta p1
-        lda p0+2
-        sta p1+2
-        lda #RECURSION_LIMIT+1  ; the REPL's frame is not the program's
-        sta vm_limit
-        jmp vm_push
+@go:    jsr py_agent_code
+        beq @exit
+        ldx #e_runexec & $FFFF
+        jmp ts_raise
+@exit:  lda ts_flags            ; (compiling during a capture: refused
+        and #TSF_CAPTURE        ; now, not after the exit)
+        beq @run
+        ldx #e_capcompile & $FFFF
+        jmp ts_raise
+@run:   lda #EXT_RUN            ; every frame unwinds (their finallys run),
+        jmp ts_exit             ; then the program (repl.s ts_rerun)
+e_runexec: .byte "RuntimeError: run() ends the session: not inside an agent's exec",0
 
 ; ---- abs, isinstance, repr, ord, chr, id, int, bool --------------------------
 
@@ -447,7 +456,14 @@ is_check:
         lda r0
         cmp t1
         beq @yes
-        cmp #C_BUILTIN+4*BI_BOOL ; (a bool is an int)
+        cmp #C_EXC              ; an exception: of t1 or a class under it
+        bcc @nexc
+        ldx t1
+        cpx #C_EXC
+        bcc @no
+        jsl ex_subclass_l       ; (exc.s)
+        rts
+@nexc:  cmp #C_BUILTIN+4*BI_BOOL ; (a bool is an int)
         bne @no
         lda t1
         cmp #C_BUILTIN+4*BI_INT
@@ -507,6 +523,8 @@ is_check:
 ; that is one (is_types), or C_TYPEX + 4k.
 ; Entry A16 I16; exit A16 I16. A, X clobbered.
 ty_is_type:
+        cmp #C_EXC
+        bcs @exc
         cmp #C_TYPEX
         bcs @tx
         sec
@@ -526,7 +544,11 @@ ty_is_type:
         bcs @no
         sec
         rts
+@exc:   cmp #C_EXC+EX_N*4       ; an exception class
+        bcc @yes
 @no:    clc
+        rts
+@yes:   sec
         rts
 
 ; r0 = the type of t0, as a cell: a builtin type's (int, bool, str,
@@ -565,6 +587,8 @@ ts_typecell:
 @r:     sta r0
         rts
 @heap:  jsr ts_type
+        cmp #TY_EXC
+        beq @exc
         cmp #TY_ITER
         beq @iter
         cmp #TY_GEN
@@ -590,6 +614,9 @@ ts_typecell:
         asl a
         adc #C_TYPEX
         bra @r
+@exc:   ldy #EX_CLASS           ; an exception: its class
+        lda [p2],y
+        bra @r
 
 ; Per heap type: its type cell.
 ty_tcells:
@@ -597,7 +624,7 @@ ty_tcells:
         .word 0, C_BUILTIN+4*BI_RANGE, 0, C_BUILTIN+4*BI_LIST, 0
         .word C_BUILTIN+4*BI_TUPLE, C_BUILTIN+4*BI_SLICE, C_BUILTIN+4*BI_DICT
         .word C_BUILTIN+4*BI_SET, C_BUILTIN+4*BI_FROZENSET, 0
-        .word C_TYPEX+4*TX_BUILTIN, 0, 0, 0
+        .word C_TYPEX+4*TX_BUILTIN, 0, 0, 0, 0
         .assert * - ty_tcells = TY_N * 2, "a heap type without its type cell"
 ; Per iterator kind: its type cell (enumerate, zip and reversed are
 ; builtins).
@@ -810,6 +837,7 @@ is_types:
         .byte 0, 0, 0, 0, 0, 0, IS_TYPE, 0
         .byte 0, 0, 0, 0, 0
         .byte 0, 0, 0, 0, 0, 0
+        .byte 0
         .assert * - is_types = BI_N, "a builtin without its isinstance type"
 
 ; repr(x): a new str of what printing x's repr prints. restartable, as
@@ -1204,6 +1232,22 @@ in_bad: jsr ts_abandon
         ora #TSF_CAPTURE
         sta ts_flags
         jsr ts_print_repr
+        lda cap_n               ; its first 200 characters, onto the native
+        cmp #200                ; stack (last first): the message goes to
+        bcc @n                  ; ex_buf, which is cap_buf (defs.s)
+        lda #200
+@n:     tax
+@p:     dex
+        bmi @pd
+        lda f:cap_buf,x
+        and #$00FF
+        pha
+        bra @p
+@pd:    lda cap_n
+        cmp #200
+        bcc @cnt
+        lda #200
+@cnt:   pha                     ; (how many)
         jsr ts_err_begin        ; (the capture ends)
         ldx #s_intlit & $FFFF
         jsr ts_puts
@@ -1213,20 +1257,12 @@ in_bad: jsr ts_abandon
         jsr ts_putc
         lda #' '
         jsr ts_putc
-        lda cap_n
-        cmp #200
-        bcc @n
-        lda #200
-@n:     sta cap_n
-        ldx #$0000
-@l:     cpx cap_n
-        beq @x
-        lda f:cap_buf,x
-        and #$00FF
-        phx
-        jsr ts_putc
         plx
-        inx
+@l:     txa
+        beq @x
+        pla
+        jsr ts_putc
+        dex
         bra @l
 @x:     jmp ts_err_end
 

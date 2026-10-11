@@ -1985,3 +1985,761 @@ fn p4_a_follow_up_session_attaches_again_after_the_first_ends() {
     let mut second = start_palimpsest(&mut m, 4, "is x still set?");
     assert_eq!(session(&mut m, &mut second), (true, Some(SessionEnd::Done("x is still 1.".into()))), "the follow-up's attach was taken and served");
 }
+
+/// Design P6, Verification 5 (a), through the real ROM and the Palimpsest
+/// profile (a scripted model): an EXEC calling f(0), where f divides by its
+/// argument, pauses; FRAMES lists f with x = 0 and <module>; EVAL x in
+/// frame 0 gives 0; unwind returns the ZeroDivisionError line; serve()
+/// carries on.
+#[test]
+fn p6a_an_agents_uncaught_error_pauses_and_the_agent_inspects_and_unwinds_it() {
+    let _serial = serial();
+    use honeycrisp::pythia_host::{killed, start_palimpsest, Attach};
+    use honeycrisp::slot::pythia::http::{Http, SessionEnd};
+    let reply = |d: &str, input: &[&str]| serde_json::json!({"thought": "t", "do": d, "input": input}).to_string();
+    let (url, got) = scripted_server(vec![
+        reply("exec", &["def f(x):", "    return 1 // x"]),
+        reply("exec", &["f(0)"]),
+        reply("frames", &[]),
+        reply("eval_in", &["0", "x"]),
+        reply("unwind", &[]),
+        reply("eval", &["6 * 7"]),
+        reply("done", &["f(0) divides by zero."]),
+    ]);
+    let http = Http::new(&url, "m").with_palimpsest();
+    let end = http.session_end();
+    let mut m = Machine::new(honeycrisp::rom::image().unwrap(), 18);
+    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http))));
+    m.reset();
+    let mut watch = start_palimpsest(&mut m, 4, "find out what f(0) does");
+    let t = std::time::Instant::now();
+    while end.lock().unwrap().is_none() {
+        assert!(t.elapsed().as_secs() < 90, "no end:\n{}", honeycrisp::threadsnake::screen(&m).join("\n"));
+        m.run_frame();
+        assert!(!killed(&mut m, 4));
+        assert_ne!(watch.tick(&mut m, 4), Attach::Abandoned);
+    }
+    assert_eq!(*end.lock().unwrap(), Some(SessionEnd::Done("f(0) divides by zero.".into())));
+    let asked: Vec<String> = got.try_iter().map(|b| b["messages"][1]["content"].as_str().unwrap_or_default().to_string()).collect();
+    assert_eq!(asked.len(), 7);
+    let a = &asked[2];
+    assert!(a.contains("exec \"f(0)\": raised ZeroDivisionError"), "{a}");
+    assert!(a.contains("and paused there"), "{a}");
+    assert!(a.contains("Paused: ZeroDivisionError"), "{a}");
+    let fr = &asked[3];
+    assert!(fr.contains("frames: ZeroDivisionError"), "{fr}");
+    assert!(fr.contains("  0 f, line 2"), "{fr}");
+    assert!(fr.contains("x: int = \"0\""), "{fr}");
+    assert!(fr.contains("<module>"), "{fr}");
+    assert!(asked[4].contains("eval in frame 0 x: = 0"), "{}", asked[4]);
+    assert!(asked[5].contains("unwind: raised ZeroDivisionError"), "{}", asked[5]);
+    assert!(!asked[5].contains("Paused:"), "{}", asked[5]);
+    assert!(asked[6].contains("eval 6 * 7: = 42"), "serve() carried on: {}", asked[6]);
+}
+
+// ---- P6b: types (b) and (c), end to end (design P6, Verification 5) ----
+
+/// Palimpsest with Pythia as its debugger (DEBUG on, `--agent-debug`), the
+/// Http backend in the Palimpsest profile on a scripted model, booted to
+/// `>>>`. No session runs.
+fn debugger_machine(replies: Vec<String>) -> (Machine, std::sync::mpsc::Receiver<serde_json::Value>,
+    std::sync::Arc<std::sync::Mutex<Option<honeycrisp::slot::pythia::http::SessionEnd>>>) {
+    use honeycrisp::slot::pythia::http::Http;
+    let (url, got) = scripted_server(replies);
+    let http = Http::new(&url, "m").with_palimpsest();
+    let end = http.session_end();
+    let mut m = Machine::new(honeycrisp::rom::image().unwrap(), 18);
+    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http)).with_debugger(true)));
+    m.reset();
+    for _ in 0..600 {
+        m.run_frame();
+        if honeycrisp::threadsnake::screen(&m).iter().any(|l| l.starts_with(">>>")) { return (m, got, end); }
+    }
+    panic!("no >>>:\n{}", honeycrisp::threadsnake::screen(&m).join("\n"));
+}
+
+/// Type on the ADB keyboard as the desktop's typist does: one key once the
+/// last is taken, control characters with Control held.
+fn type_keys(m: &mut Machine, s: &str) {
+    for c in s.bytes() {
+        for _ in 0..240 {
+            if m.sys.adb.kbd & 0x80 == 0 { break; }
+            m.run_frame();
+        }
+        if (1..0x1B).contains(&c) && c != b'\r' && c != b'\t' && c != 8 {
+            m.sys.adb.modifiers |= honeycrisp::adb::modkey::CONTROL;
+        }
+        m.sys.adb.key_down(c);
+        m.sys.adb.key_up();
+        m.run_frame();
+        m.run_frame();
+        m.sys.adb.modifiers = 0;
+    }
+}
+
+/// Run until the card's pause changes, at most `frames`.
+fn until_pause(m: &mut Machine, watch: &mut honeycrisp::pythia_host::PauseWatch, frames: u32) -> Option<honeycrisp::pythia_host::PauseChange> {
+    for _ in 0..frames {
+        m.run_frame();
+        if let Some(c) = watch.tick(m, 4) { return Some(c); }
+    }
+    None
+}
+
+/// Run the session the host just started until the backend says it ended.
+fn finish(m: &mut Machine, watch: &mut honeycrisp::pythia_host::AttachWatch,
+    end: &std::sync::Mutex<Option<honeycrisp::slot::pythia::http::SessionEnd>>) -> honeycrisp::slot::pythia::http::SessionEnd {
+    use honeycrisp::pythia_host::{killed, Attach};
+    let t = std::time::Instant::now();
+    loop {
+        assert!(t.elapsed().as_secs() < 90, "no end:\n{}", honeycrisp::threadsnake::screen(m).join("\n"));
+        m.run_frame();
+        assert!(!killed(m, 4));
+        assert_ne!(watch.tick(m, 4), Attach::Abandoned);
+        if let Some(e) = end.lock().unwrap().take() { return e; }
+    }
+}
+
+fn asked(got: &std::sync::mpsc::Receiver<serde_json::Value>) -> Vec<String> {
+    got.try_iter().map(|b| b["messages"][1]["content"].as_str().unwrap_or_default().to_string()).collect()
+}
+
+fn reply(d: &str, input: &[&str]) -> String {
+    serde_json::json!({"thought": "t", "do": d, "input": input}).to_string()
+}
+
+/// (b): an uncaught error at >>> pauses with the debugger on; no model is
+/// called until F6; F6 explains (frames, eval in the frame) and leaves the
+/// pause open; Ctrl-C then lets it go, and the error prints as ever.
+#[test]
+fn p6b_an_uncaught_error_at_the_prompt_pauses_f6_explains_and_ctrl_c_lets_it_go() {
+    let _serial = serial();
+    use honeycrisp::pythia_host::{start_pause_session, PauseChange, PauseWatch};
+    use honeycrisp::slot::pythia::{http::SessionEnd, trigger};
+    let (mut m, got, end) = debugger_machine(vec![
+        reply("frames", &[]),
+        reply("eval_in", &["0", "x"]),
+        reply("done", &["f divides by its argument, and x is 0."]),
+    ]);
+    let mut watch = PauseWatch::default();
+    type_keys(&mut m, "def f(x):\r    return 1 // x\r\rf(0)\r");
+    let Some(PauseChange::Opened(p)) = until_pause(&mut m, &mut watch, 600) else {
+        panic!("no pause:\n{}", honeycrisp::threadsnake::screen(&m).join("\n"));
+    };
+    assert_eq!((p.trigger, p.class.as_slice(), p.function.as_slice()), (trigger::UNCAUGHT, &b"ZeroDivisionError"[..], &b"f"[..]));
+    for _ in 0..120 { m.run_frame(); }
+    assert!(asked(&got).is_empty(), "no model call before F6");
+    // Mailbox #41: outside a session the guest waits, not at >>>, and says so.
+    // (40 columns: the line wraps, and the rows end to end are the text.)
+    let screen = honeycrisp::threadsnake::screen(&m);
+    let text = screen.concat();
+    assert!(text.contains("Paused: ZeroDivisionError: integer division or modulo by zero in f, line"), "{}", screen.join("\n"));
+    assert!(text.contains("(F6: Pythia, Ctrl-C: let it go)"), "{}", screen.join("\n"));
+    // F6: a session about the pause, explain only.
+    let mut attach = start_pause_session(&mut m, 4, &p, None);
+    assert_eq!(finish(&mut m, &mut attach, &end), SessionEnd::Done("f divides by its argument, and x is 0.".into()));
+    let a = asked(&got);
+    assert_eq!(a.len(), 3);
+    assert!(a[0].contains("Paused: ZeroDivisionError: integer division or modulo by zero in f, line"), "{}", a[0]);
+    assert!(a[0].contains("didn't catch") && a[0].contains("Leave the pause open"), "{}", a[0]);
+    assert!(a[1].contains("x: int = \"0\""), "{}", a[1]);
+    assert!(a[2].contains("eval in frame 0 x: = 0"), "{}", a[2]);
+    for _ in 0..60 { m.run_frame(); }
+    assert!(watch.tick(&m, 4).is_none() && watch.open().is_some(), "a (b) pause stays open after the session");
+    // Ctrl-C: the user lets it go.
+    type_keys(&mut m, "\x03");
+    assert_eq!(until_pause(&mut m, &mut watch, 300), Some(PauseChange::Closed));
+    for _ in 0..60 { m.run_frame(); }
+    let screen = honeycrisp::threadsnake::screen(&m);
+    assert!(screen.concat().contains("ZeroDivisionError: integer division or modulo by zero"), "{}", screen.join("\n"));
+    assert!(screen.iter().rev().find(|l| !l.trim().is_empty()).is_some_and(|l| l.starts_with(">>>")), "{}", screen.join("\n"));
+}
+
+/// (b) with the user's typed message: it may steer. An unwind of a (b)
+/// pause answers the STEER with no data and ends the session: no request
+/// after it; the pause closes and the error prints.
+#[test]
+fn p6b_a_typed_message_steers_and_an_empty_data_steer_ends_the_session() {
+    let _serial = serial();
+    use honeycrisp::pythia_host::{start_pause_session, PauseChange, PauseWatch};
+    use honeycrisp::slot::pythia::http::SessionEnd;
+    let (mut m, got, end) = debugger_machine(vec![reply("unwind", &[]), reply("done", &["never asked"])]);
+    let mut watch = PauseWatch::default();
+    type_keys(&mut m, "1 // 0\r");
+    let Some(PauseChange::Opened(p)) = until_pause(&mut m, &mut watch, 600) else { panic!("no pause") };
+    let mut attach = start_pause_session(&mut m, 4, &p, Some("let it go"));
+    assert_eq!(finish(&mut m, &mut attach, &end), SessionEnd::Done("the program went on".into()));
+    let a = asked(&got);
+    assert_eq!(a.len(), 1, "no request after the STEER");
+    assert!(a[0].contains("The user asks: let it go") && !a[0].contains("Leave the pause open"), "{}", a[0]);
+    for _ in 0..60 { m.run_frame(); }
+    assert!(watch.open().is_none() || until_pause(&mut m, &mut watch, 60) == Some(PauseChange::Closed), "the pause closed");
+    let screen = honeycrisp::threadsnake::screen(&m);
+    assert!(screen.concat().contains("ZeroDivisionError: integer division or modulo by zero"), "{}", screen.join("\n"));
+}
+
+/// (c): breakpoint() pauses; F6, and continue resumes it: breakpoint()
+/// returns None and the program goes on (the session ends: an empty-data
+/// steer).
+#[test]
+fn p6b_breakpoint_pauses_and_continue_resumes_it() {
+    let _serial = serial();
+    use honeycrisp::pythia_host::{start_pause_session, PauseChange, PauseWatch};
+    use honeycrisp::slot::pythia::{http::SessionEnd, trigger};
+    let (mut m, got, end) = debugger_machine(vec![reply("continue", &[])]);
+    let mut watch = PauseWatch::default();
+    type_keys(&mut m, "def g():\r    n = 7\r    breakpoint()\r    print('after', n)\r\rg()\r");
+    let Some(PauseChange::Opened(p)) = until_pause(&mut m, &mut watch, 600) else {
+        panic!("no pause:\n{}", honeycrisp::threadsnake::screen(&m).join("\n"));
+    };
+    assert_eq!(p.trigger, trigger::BREAKPOINT);
+    let mut attach = start_pause_session(&mut m, 4, &p, None);
+    assert_eq!(finish(&mut m, &mut attach, &end), SessionEnd::Done("the program went on".into()));
+    let a = asked(&got);
+    assert!(a[0].contains("Paused: breakpoint() in g, line") && a[0].contains("Show the state there"), "{}", a[0]);
+    for _ in 0..60 { m.run_frame(); }
+    let screen = honeycrisp::threadsnake::screen(&m);
+    assert!(screen.iter().any(|l| l.contains("after 7")), "{}", screen.join("\n"));
+}
+
+/// (c): the agent's catch filter pauses at a raise a handler would catch;
+/// unwind hands it to that handler. Inside the agent's EXEC, so the steer's
+/// result is the EXEC's.
+#[test]
+fn p6b_a_catch_filter_pauses_at_a_caught_raise_and_unwind_hands_it_to_the_handler() {
+    let _serial = serial();
+    use honeycrisp::pythia_host::start_palimpsest;
+    use honeycrisp::slot::pythia::http::{Http, SessionEnd};
+    let (url, got) = scripted_server(vec![
+        reply("catch", &["ZeroDivisionError"]),
+        reply("exec", &["try:", "    1 // 0", "except ZeroDivisionError:", "    print('handled')"]),
+        reply("unwind", &[]),
+        reply("done", &["The handler took it."]),
+    ]);
+    let http = Http::new(&url, "m").with_palimpsest();
+    let end = http.session_end();
+    let mut m = Machine::new(honeycrisp::rom::image().unwrap(), 18);
+    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http))));
+    m.reset();
+    let mut watch = start_palimpsest(&mut m, 4, "see where 1 // 0 is caught");
+    assert_eq!(finish(&mut m, &mut watch, &end), SessionEnd::Done("The handler took it.".into()));
+    let a = asked(&got);
+    assert!(a[1].contains("catch ZeroDivisionError: a raise of one of these now pauses"), "{}", a[1]);
+    assert!(a[2].contains("and paused there") && a[2].contains("Paused: ZeroDivisionError"), "{}", a[2]);
+    assert!(a[3].contains(r#"unwind: printed "handled\x0A""#), "the handler ran: {}", a[3]);
+    assert!(!a[3].contains("Paused:"), "{}", a[3]);
+}
+
+/// Mailbox #46 (a), end to end through the guest's serve(): during an
+/// EXEC, the agent's code pokes a GENERATE frame into the mailbox and rings
+/// it. The busy card refuses it silently: no model call starts, the
+/// session goes on, and the audit log holds the refusal.
+#[test]
+fn p6_agent_code_that_pokes_the_card_cannot_start_a_model_call_mid_session() {
+    let _serial = serial();
+    use honeycrisp::pythia_host::start_palimpsest;
+    use honeycrisp::slot::pythia::{http::{Http, SessionEnd}, op};
+    let (url, got) = scripted_server(vec![
+        reply("exec", &[
+            "peek(0xC400)",
+            "poke(0xC0C3, 0)",
+            "for i, b in enumerate([1, 0, 2, 16, 0, 0, 255, 255]):",
+            "    poke(0xC800 + i, b)",
+            "poke(0xC0C2, 2)",
+            "peek(0xCFFF)",
+        ]),
+        reply("eval", &["6 * 7"]),
+        reply("done", &["The card refused it."]),
+    ]);
+    let http = Http::new(&url, "m").with_palimpsest();
+    let end = http.session_end();
+    let card = Pythia::with_backend(4, Box::new(http));
+    let audit = card.audit();
+    let mut m = Machine::new(honeycrisp::rom::image().unwrap(), 18);
+    m.sys.insert_card(4, Box::new(card));
+    m.reset();
+    let mut watch = start_palimpsest(&mut m, 4, "poke the card");
+    assert_eq!(finish(&mut m, &mut watch, &end), SessionEnd::Done("The card refused it.".into()));
+    let a = asked(&got);
+    assert_eq!(a.len(), 3, "no other model call: {a:?}");
+    assert!(a[2].contains("eval 6 * 7: = 42"), "the session went on: {}", a[2]);
+    assert!(audit.entries().contains(&AuditEntry::BusyRefused { op: op::GENERATE }), "{:?}", audit.entries());
+}
+
+/// Mailbox #52: agent code that soft-resets the card mid-EXEC ends the
+/// session for both sides. The card queues its own ERROR CANCELLED, so the
+/// guest's serve() hears it and returns to >>>; the host's session ends
+/// Interrupted; and the EXEC's late RESULT leaves nothing behind that
+/// would end the next session.
+#[test]
+fn p6_a_soft_reset_from_agent_code_ends_the_session_on_both_sides() {
+    let _serial = serial();
+    use honeycrisp::pythia_host::{card_pause, start_palimpsest};
+    use honeycrisp::slot::pythia::http::{Http, SessionEnd};
+    let (url, got) = scripted_server(vec![
+        reply("exec", &["poke(0xC0C1, 64)"]),
+        reply("exec", &["y = 2"]),
+        reply("done", &["y is set."]),
+    ]);
+    let http = Http::new(&url, "m").with_palimpsest();
+    let end = http.session_end();
+    let mut m = Machine::new(honeycrisp::rom::image().unwrap(), 18);
+    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http))));
+    m.reset();
+    let mut watch = start_palimpsest(&mut m, 4, "soft-reset the card");
+    assert_eq!(finish(&mut m, &mut watch, &end), SessionEnd::Interrupted);
+    // The guest is back at >>>, not stuck in serve(): a line typed there runs.
+    type_keys(&mut m, "print(6 * 7)\r");
+    let mut ran = false;
+    for _ in 0..60 {
+        m.run_frame();
+        if honeycrisp::threadsnake::screen(&m).iter().any(|l| l.trim_end() == "42") { ran = true; break; }
+    }
+    assert!(ran, "the REPL takes a line within 1 s of typing:\n{}", honeycrisp::threadsnake::screen(&m).join("\n"));
+    // Back because the card said the session was cancelled, not by accident:
+    // the EXEC's late RESULT once drew a NO_SUCH_PROPOSAL (error 6) that
+    // serve() took for an end.
+    let screen = honeycrisp::threadsnake::screen(&m).concat();
+    assert!(!screen.contains("card error 6"), "{screen}");
+    assert_eq!(card_pause(&m, 4), None);
+    assert_eq!(asked(&got).len(), 1, "one model call, then the soft reset");
+    // The next session isn't ended by anything the first one left behind.
+    let mut next = start_palimpsest(&mut m, 4, "set y");
+    assert_eq!(finish(&mut m, &mut next, &end), SessionEnd::Done("y is set.".into()));
+}
+
+/// Holds a session's final frame (its last TOKENS) back from the card until
+/// let go: the moment of mailbox #53's race, made certain (#61).
+struct HoldLast {
+    inner: honeycrisp::slot::pythia::http::Http,
+    held: Option<Event>,
+    go: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl honeycrisp::slot::pythia::backend::Backend for HoldLast {
+    fn submit(&mut self, r: honeycrisp::slot::pythia::backend::Request) { self.inner.submit(r) }
+    fn poll(&mut self) -> Option<Event> {
+        if self.go.load(std::sync::atomic::Ordering::Relaxed) { if let Some(e) = self.held.take() { return Some(e); } }
+        match self.inner.poll() {
+            Some(e @ Event::Tokens { last: true, .. }) if !self.go.load(std::sync::atomic::Ordering::Relaxed) => { self.held = Some(e); None }
+            e => e,
+        }
+    }
+    fn wants_frame(&self) -> bool { self.inner.wants_frame() }
+    fn frame(&mut self, px: &[u32], w: usize, h: usize) { self.inner.frame(px, w, h) }
+    fn video_mode(&mut self, mode: u8) { self.inner.video_mode(mode) }
+    fn drive_busy(&mut self, on: bool) { self.inner.drive_busy(on) }
+    fn pause(&mut self, p: Option<&honeycrisp::slot::pythia::Pause>) { self.inner.pause(p) }
+    fn reset(&mut self) { self.inner.reset() }
+}
+
+/// Mailbox #53, #61: a follow-up started in the frame the last session's end
+/// is seen, while the card hasn't taken that session's last frame (still
+/// busy), waits for the card, then serves within a few frames; it's never
+/// refused.
+#[test]
+fn p6_a_follow_up_started_the_frame_a_session_ends_is_served() {
+    let _serial = serial();
+    use honeycrisp::pythia_host::{card_busy, start_palimpsest, Attach};
+    use honeycrisp::slot::pythia::http::{Http, SessionEnd};
+    let (url, _got) = scripted_server(vec![
+        reply("exec", &["x = 1"]),
+        reply("done", &["x is set."]),
+        reply("eval", &["x"]),
+        reply("done", &["x is still 1."]),
+    ]);
+    let http = Http::new(&url, "m").with_palimpsest();
+    let end = http.session_end();
+    let go = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let card = Pythia::with_backend(4, Box::new(HoldLast { inner: http, held: None, go: go.clone() }));
+    let audit = card.audit();
+    let mut m = Machine::new(honeycrisp::rom::image().unwrap(), 18);
+    m.sys.insert_card(4, Box::new(card));
+    m.reset();
+    let mut first = start_palimpsest(&mut m, 4, "set x to 1");
+    assert_eq!(finish(&mut m, &mut first, &end), SessionEnd::Done("x is set.".into()));
+    assert!(card_busy(&mut m, 4), "the race: the card hasn't taken the last frame");
+    // In this same frame the follow-up starts; the held frame then goes.
+    let mut second = start_palimpsest(&mut m, 4, "is x still set?");
+    go.store(true, std::sync::atomic::Ordering::Relaxed);
+    // (Serving counts the guest finishing the old serve(), its return to
+    // >>>, the attach and the first answer: about 200 frames, measured.)
+    let serving_at = (1..=600).find(|_| { m.run_frame(); second.tick(&mut m, 4) == Attach::Serving });
+    assert!(serving_at.is_some_and(|n| n <= 300), "serves, not abandoned: {serving_at:?}");
+    assert_eq!(finish(&mut m, &mut second, &end), SessionEnd::Done("x is still 1.".into()));
+    assert!(!audit.entries().iter().any(|e| matches!(e, AuditEntry::BusyRefused { .. })), "{:?}", audit.entries());
+}
+
+/// Mailbox #58, #61: an EXEC sets py_inexec (and the capture) only after
+/// its code compiles, so a SyntaxError in an agent's EXEC is a normal
+/// error result, not refused by Gate 1 and not a pause; the session goes
+/// on.
+#[test]
+fn p6_a_syntax_error_in_an_agents_exec_is_a_normal_result() {
+    let _serial = serial();
+    let (a, e) = steering_session(vec![
+        reply("exec", &["x = ("]),
+        reply("eval", &["6 * 7"]),
+        reply("done", &["It said so."]),
+    ]);
+    let l = line_of(&a, 0, "exec \"x = (\"");
+    assert!(l.contains("raised SyntaxError: '(' was never closed"), "{l}");
+    assert!(!l.contains("paused") && !a[1].contains("Paused:"), "{}", a[1]);
+    assert!(line_of(&a, 1, "eval 6 * 7").contains("= 42"), "{}", a[2]);
+    assert_eq!(e, honeycrisp::slot::pythia::http::SessionEnd::Done("It said so.".into()));
+}
+
+// ---- P6c: steering, end to end (design P6 Verification 5, mailbox #56) ----
+
+/// A Palimpsest session on a scripted model: the requests it made, and how
+/// it ended.
+fn steering_session(replies: Vec<String>) -> (Vec<String>, honeycrisp::slot::pythia::http::SessionEnd) {
+    use honeycrisp::pythia_host::start_palimpsest;
+    use honeycrisp::slot::pythia::http::Http;
+    let (url, got) = scripted_server(replies);
+    // (The default 8 steps is too few for the longer programs: #72.)
+    let http = Http::new(&url, "m").with_palimpsest().with_max_steps(30);
+    let end = http.session_end();
+    let mut m = Machine::new(honeycrisp::rom::image().unwrap(), 18);
+    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http))));
+    m.reset();
+    let mut watch = start_palimpsest(&mut m, 4, "steer it");
+    let e = finish(&mut m, &mut watch, &end);
+    (asked(&got), e)
+}
+
+/// The history line a step left, from the request after it.
+fn line_of<'a>(asked: &'a [String], step: usize, starts: &str) -> &'a str {
+    let a = &asked[step + 1];
+    let i = a.rfind(&format!("- t -> {starts}")).unwrap_or_else(|| panic!("no {starts:?} line in:\n{a}"));
+    a[i..].lines().next().unwrap()
+}
+
+const F: &[&str] = &["def f(x):", "    return 1 // x"];
+
+/// The request's look begins with the pause the steer is meant for: its
+/// class, frame 0's function and the frame count (#72: a pause in the wrong
+/// frame once hid behind NOT_OFFERED).
+fn paused_in(request: &str, class: &str, func: &str, frames: usize) {
+    let l = request.lines().find(|l| l.starts_with("Paused: ")).unwrap_or_else(|| panic!("no pause:\n{request}"));
+    let count = if frames == 1 { "(1 frame)".to_string() } else { format!("({frames} frames)") };
+    assert!(l.starts_with(&format!("Paused: {class}")) && l.contains(&format!(" in {func}, line ")) && l.ends_with(&count),
+        "want {class} in {func} with {frames} frames: {l}");
+}
+
+/// Verification 5: `return 0 1` makes the paused call give 1.
+#[test]
+fn p6c_return_0_1_makes_the_call_give_1() {
+    let _serial = serial();
+    let (a, e) = steering_session(vec![
+        reply("exec", F), reply("exec", &["r = f(0)"]), reply("return", &["0", "1"]),
+        reply("eval", &["r"]), reply("done", &["r is 1."]),
+    ]);
+    paused_in(&a[2], "ZeroDivisionError", "f", 2);
+    let l = line_of(&a, 2, "return 0 1");
+    assert!(!l.contains("not offered") && !l.contains("refused"), "{l}");
+    assert!(!a[3].contains("Paused:"), "{}", a[3]);
+    assert!(line_of(&a, 3, "eval r").contains("= 1"), "{}", a[4]);
+    assert_eq!(e, honeycrisp::slot::pythia::http::SessionEnd::Done("r is 1.".into()));
+}
+
+/// Verification 5: `exec x = 5` in frame 0, then `retry 0`: f returns
+/// 1 // 5, which is 0.
+#[test]
+fn p6c_retry_after_exec_in_runs_the_frame_again_with_its_locals() {
+    let _serial = serial();
+    let (a, _) = steering_session(vec![
+        reply("exec", F), reply("exec", &["r = f(0)"]), reply("exec_in", &["0", "x = 5"]), reply("retry", &["0"]),
+        reply("eval", &["r"]), reply("done", &["r is 0."]),
+    ]);
+    paused_in(&a[3], "ZeroDivisionError", "f", 2);
+    let l = line_of(&a, 3, "retry 0");
+    assert!(!l.contains("not offered") && !l.contains("refused"), "{l}");
+    assert!(line_of(&a, 4, "eval r").contains("= 0"), "{}", a[5]);
+}
+
+/// Verification 5: `raise 1 ValueError('no')`: a try/except ValueError
+/// around the call (in frame 1) catches it.
+#[test]
+fn p6c_raise_1_is_caught_by_the_try_around_the_call() {
+    let _serial = serial();
+    let (a, _) = steering_session(vec![
+        reply("exec", F),
+        // The try around the call means 1 // 0 isn't uncaught (Definitions
+        // 1): the catch filter pauses it in f (#72).
+        reply("catch", &["ZeroDivisionError"]),
+        reply("exec", &["try:", "    r = f(0)", "except ValueError as e:", "    r = 'caught ' + str(e)"]),
+        reply("raise", &["1", "ValueError('no')"]),
+        reply("eval", &["r"]), reply("done", &["It was caught."]),
+    ]);
+    paused_in(&a[3], "ZeroDivisionError", "f", 2);
+    let l = line_of(&a, 3, "raise 1 ValueError('no')");
+    assert!(!l.contains("not offered") && !l.contains("refused") && !l.contains("raised"), "{l}");
+    assert!(line_of(&a, 4, "eval r").contains("= 'caught no'"), "{}", a[5]);
+}
+
+/// Verification 5: finally blocks in discarded frames run exactly once, and
+/// frame N's own finally runs.
+#[test]
+fn p6c_finallys_in_discarded_frames_run_exactly_once() {
+    let _serial = serial();
+    let (a, _) = steering_session(vec![
+        reply("exec", &["log = []", "def f(x):", "    try:", "        return 1 // x", "    finally:", "        log.append('f')",
+            "def g(x):", "    try:", "        return f(x) + 100", "    finally:", "        log.append('g')"]),
+        reply("exec", &["r = g(0)"]),
+        reply("return", &["1", "9"]),
+        reply("eval", &["(r, log)"]), reply("done", &["Each finally ran once."]),
+    ]);
+    paused_in(&a[2], "ZeroDivisionError", "f", 3);
+    let l = line_of(&a, 2, "return 1 9");
+    assert!(!l.contains("not offered") && !l.contains("refused"), "{l}");
+    assert!(line_of(&a, 3, "eval (r, log)").contains("= (9, ['f', 'g'])"), "{}", a[4]);
+}
+
+/// Mailbox #56 (a): a bare raise in a discarded frame's finally continues
+/// the steer: `return 1 9` still lands, the finally ran once, and the
+/// session goes on.
+#[test]
+fn p6c_a_bare_raise_in_a_discarded_finally_continues_the_steer() {
+    let _serial = serial();
+    let (a, e) = steering_session(vec![
+        reply("exec", &["log = []", "def f():", "    try:", "        1 // 0", "    finally:", "        log.append(1)", "        raise",
+            "def g():", "    return f() + 100"]),
+        reply("exec", &["r = g()"]),
+        reply("return", &["1", "9"]),
+        reply("eval", &["(r, log)"]), reply("done", &["r is 9."]),
+    ]);
+    paused_in(&a[2], "ZeroDivisionError", "f", 3);
+    let l = line_of(&a, 2, "return 1 9");
+    assert!(!l.contains("not offered") && !l.contains("refused") && !l.contains("cancelled"), "{l}");
+    assert!(line_of(&a, 3, "eval (r, log)").contains("= (9, [1])"), "{}", a[4]);
+    assert_eq!(e, honeycrisp::slot::pythia::http::SessionEnd::Done("r is 9.".into()));
+}
+
+/// Mailbox #56 (b): a raise in a discarded frame's finally replaces the
+/// steer; ordinary handlers apply, with the original as its context, and
+/// the token's flags are cleared (the context can be raised and caught).
+#[test]
+fn p6c_a_raise_in_a_discarded_finally_replaces_the_steer_and_clears_the_token() {
+    let _serial = serial();
+    let (a, _) = steering_session(vec![
+        reply("exec", &["def f():", "    try:", "        1 // 0", "    finally:", "        raise ValueError('v')",
+            "def g():", "    global c", "    try:", "        f()", "    except ValueError as v:", "        c = v.__context__",
+            "        return 7"]),
+        // g's except ValueError means 1 // 0 isn't uncaught: the catch filter pauses at it.
+        reply("catch", &["ZeroDivisionError"]),
+        reply("exec", &["r = g()"]),
+        reply("return", &["1", "9"]),
+        reply("exec", &["try:", "    raise c", "except ZeroDivisionError:", "    ok = 1"]),
+        reply("eval", &["(r, ok)"]),
+        // #63 (0): with the filter cleared, c raised bare and uncaught
+        // pauses as any error does (its token, no-pause and hard flags all
+        // cleared), and unwinding it lets the session go on.
+        reply("catch", &[]),
+        reply("exec", &["raise c"]),
+        reply("unwind", &[]),
+        reply("eval", &["6 * 7"]),
+        reply("done", &["r is 7."]),
+    ]);
+    paused_in(&a[3], "ZeroDivisionError", "f", 3);
+    let l = line_of(&a, 3, "return 1 9");
+    assert!(!l.contains("not offered") && !l.contains("refused"), "{l}");
+    assert!(line_of(&a, 5, "eval (r, ok)").contains("= (7, 1)"), "{}", a[6]);
+    assert!(line_of(&a, 6, "catch").contains("cleared"), "{}", a[7]);
+    assert!(line_of(&a, 7, "exec \"raise c\"").contains("and paused there"), "{}", a[8]);
+    paused_in(&a[8], "ZeroDivisionError", "<module>", 1);
+    assert!(line_of(&a, 8, "unwind").contains("raised ZeroDivisionError"), "{}", a[9]);
+    assert!(line_of(&a, 9, "eval 6 * 7").contains("= 42"), "{}", a[10]);
+}
+
+/// Mailbox #56 (c): a pause on a StopIteration raised uncaught in a
+/// generator's body; `return 1 5` to the frame above the generator returns
+/// 5, with no RuntimeError (PEP 479 doesn't touch the token).
+#[test]
+fn p6c_return_above_a_generator_paused_on_stopiteration_has_no_runtimeerror() {
+    let _serial = serial();
+    let (a, _) = steering_session(vec![
+        reply("exec", &["def gen():", "    raise StopIteration", "    yield 1", "def h():", "    return next(gen())"]),
+        reply("exec", &["r = h()"]),
+        reply("return", &["1", "5"]),
+        reply("eval", &["r"]), reply("done", &["r is 5."]),
+    ]);
+    paused_in(&a[2], "StopIteration", "gen", 3);
+    let l = line_of(&a, 2, "return 1 5");
+    assert!(!l.contains("not offered") && !l.contains("refused") && !l.contains("RuntimeError"), "{l}");
+    assert!(line_of(&a, 3, "eval r").contains("= 5"), "{}", a[4]);
+}
+
+/// Mailbox #62: a steer whose expression raises does nothing: "not done",
+/// the pause stays open (the next look still begins Paused), and the
+/// finally of the frame it would have discarded hasn't run.
+#[test]
+fn p6c_a_steer_whose_expression_raises_is_not_done_and_the_pause_stays() {
+    let _serial = serial();
+    let (a, _) = steering_session(vec![
+        reply("exec", &["log = []", "def f(x):", "    log.append(0)", "    try:", "        return 1 // x", "    finally:",
+            "        log.append('f')"]),
+        reply("exec", &["r = f(0)"]),
+        reply("return", &["0", "undefined_name"]),
+        reply("eval", &["log"]),
+        reply("unwind", &[]),
+        reply("done", &["The return wasn't done."]),
+    ]);
+    paused_in(&a[2], "ZeroDivisionError", "f", 2);
+    let l = line_of(&a, 2, "return 0 undefined_name");
+    assert!(l.contains("not done: the expression raised NameError: name 'undefined_name' is not defined; the pause is still open"), "{l}");
+    assert!(a[3].contains("Paused: ZeroDivisionError"), "still paused: {}", a[3]);
+    assert!(line_of(&a, 3, "eval log").contains("= [0]"), "f's finally hasn't run: {}", a[4]);
+    assert!(!line_of(&a, 4, "unwind").contains("not offered"), "{}", a[5]);
+}
+
+/// Mailbox #63 (2): a finally in a discarded frame that returns cancels the
+/// steer, and the code goes on from there: f's finally returns 42, so g
+/// gives 142, not the steered 9.
+#[test]
+fn p6c_a_finally_that_returns_cancels_the_steer() {
+    let _serial = serial();
+    let (a, _) = steering_session(vec![
+        reply("exec", &["def f():", "    try:", "        1 // 0", "    finally:", "        return 42",
+            "def g():", "    return f() + 100"]),
+        reply("exec", &["r = g()"]),
+        reply("return", &["1", "9"]),
+        reply("eval", &["r"]), reply("done", &["r is 142."]),
+    ]);
+    // (An error a finally: return would swallow still pauses: a pinned deviation.)
+    paused_in(&a[2], "ZeroDivisionError", "f", 3);
+    let l = line_of(&a, 2, "return 1 9");
+    assert!(l.contains("cancelled: a finally in a frame it discarded returned or broke out"), "{l}");
+    assert!(line_of(&a, 3, "eval r").contains("= 142"), "{}", a[4]);
+}
+
+/// Mailbox #63 (3): retry runs frame N's own finally before it starts
+/// again, and again when the retried run returns.
+#[test]
+fn p6c_retry_runs_the_frames_own_finally_first() {
+    let _serial = serial();
+    let (a, _) = steering_session(vec![
+        reply("exec", &["log = []", "def f(x):", "    try:", "        return 1 // x", "    finally:", "        log.append('f')"]),
+        reply("exec", &["r = f(0)"]),
+        reply("exec_in", &["0", "x = 5"]),
+        reply("retry", &["0"]),
+        reply("eval", &["(r, log)"]), reply("done", &["It ran twice."]),
+    ]);
+    paused_in(&a[3], "ZeroDivisionError", "f", 2);
+    let l = line_of(&a, 3, "retry 0");
+    assert!(!l.contains("not offered") && !l.contains("refused"), "{l}");
+    assert!(line_of(&a, 4, "eval (r, log)").contains("= (0, ['f', 'f'])"), "{}", a[5]);
+}
+
+/// Mailbox #70.3 (the reviewer's program): raise N's value is checked
+/// before anything is discarded: `raise 1 42` is not done, the pause stays,
+/// f's finally hasn't run; an unwind then runs it.
+#[test]
+fn p6c_raise_of_a_non_exception_is_not_done_before_anything_is_discarded() {
+    let _serial = serial();
+    let (a, _) = steering_session(vec![
+        reply("exec", &["log = []", "def f(x):", "    try:", "        return 1 // x", "    finally:", "        log.append('f')"]),
+        reply("exec", &["r = f(0)"]),
+        reply("raise", &["1", "42"]),
+        reply("eval", &["log"]),
+        reply("unwind", &[]),
+        reply("eval", &["log"]),
+        reply("done", &["42 isn't an exception."]),
+    ]);
+    paused_in(&a[2], "ZeroDivisionError", "f", 2);
+    let l = line_of(&a, 2, "raise 1 42");
+    assert!(l.contains("raise 1 42: not done: the expression raised TypeError: exceptions must derive from BaseException; \
+the pause is still open"), "{l}");
+    assert!(a[3].contains("Paused: ZeroDivisionError"), "still paused: {}", a[3]);
+    assert!(line_of(&a, 3, "eval log").contains("= []"), "nothing discarded: {}", a[4]);
+    assert!(line_of(&a, 4, "unwind").contains("raised ZeroDivisionError"), "{}", a[5]);
+    assert!(line_of(&a, 5, "eval log").contains("= ['f']"), "{}", a[6]);
+}
+
+/// Mailbox #70.1 (the reviewer's program): a steer replaced in a finally
+/// can't come back. g re-raises the old exception explicitly: an ordinary
+/// ZeroDivisionError its own except catches (r == 8), not a re-armed steer
+/// that would skip it and land at g with 9.
+#[test]
+fn p6c_a_replaced_steer_cant_come_back_through_an_explicit_raise() {
+    let _serial = serial();
+    let (a, _) = steering_session(vec![
+        reply("exec", &["def f():", "    try:", "        1 // 0", "    finally:", "        raise ValueError('v')",
+            "def g():", "    try:", "        return f()", "    except ValueError as v:", "        try:",
+            "            raise v.__context__", "        except ZeroDivisionError:", "            return 8"]),
+        // g's except makes 1 // 0 not uncaught: the filter pauses it.
+        reply("catch", &["ZeroDivisionError"]),
+        reply("exec", &["r = g()"]),
+        reply("return", &["1", "9"]),
+        reply("eval", &["r"]),
+        reply("done", &["r is 8."]),
+    ]);
+    paused_in(&a[3], "ZeroDivisionError", "f", 3);
+    let l = line_of(&a, 3, "return 1 9");
+    assert!(!l.contains("not offered") && !l.contains("refused") && !l.contains("cancelled"), "{l}");
+    assert!(line_of(&a, 4, "eval r").contains("= 8"), "{}", a[5]);
+}
+
+/// Mailbox #70.2 (the reviewer's program): a steer lands only on its own
+/// exception, and a second steer after the run paused again lands. The
+/// first steer is replaced by f's ValueError, which is uncaught and pauses;
+/// the second steers that new exception: g returns 7 directly.
+#[test]
+fn p6c_a_second_steer_after_the_run_paused_again_lands_on_the_new_exception() {
+    let _serial = serial();
+    let (a, _) = steering_session(vec![
+        reply("exec", &["def f():", "    try:", "        1 // 0", "    finally:", "        raise ValueError('v')",
+            "def g():", "    return f() + 100"]),
+        reply("exec", &["r = g()"]),
+        reply("return", &["1", "9"]),
+        reply("return", &["1", "7"]),
+        reply("eval", &["r"]),
+        reply("done", &["r is 7."]),
+    ]);
+    paused_in(&a[2], "ZeroDivisionError", "f", 3);
+    let l = line_of(&a, 2, "return 1 9");
+    assert!(l.contains("raised ValueError: v, and paused there"), "the replacing ValueError goes on, not \"= 9\": {l}");
+    paused_in(&a[3], "ValueError: v", "f", 3);
+    let l = line_of(&a, 3, "return 1 7");
+    assert!(!l.contains("not offered") && !l.contains("refused"), "{l}");
+    assert!(line_of(&a, 4, "eval r").contains("= 7"), "not 107, not 9: {}", a[5]);
+}
+
+/// Mailbox #74 (the reviewer's pin): an exception raised and handled inside
+/// a discarded frame's finally doesn't end the steer: return 1 9 still
+/// lands, and the finally ran whole.
+#[test]
+fn p6c_an_exception_handled_inside_a_discarded_finally_doesnt_end_the_steer() {
+    let _serial = serial();
+    let (a, _) = steering_session(vec![
+        reply("exec", &["log = []", "def f():", "    try:", "        1 // 0", "    finally:", "        try:",
+            "            {}['k']", "        except KeyError:", "            log.append('k')", "        log.append('f')",
+            "def g():", "    return f() + 100"]),
+        reply("exec", &["r = g()"]),
+        reply("return", &["1", "9"]),
+        reply("eval", &["(r, log)"]), reply("done", &["r is 9."]),
+    ]);
+    paused_in(&a[2], "ZeroDivisionError", "f", 3);
+    let l = line_of(&a, 2, "return 1 9");
+    assert!(!l.contains("not offered") && !l.contains("refused") && !l.contains("cancelled"), "{l}");
+    assert!(line_of(&a, 3, "eval (r, log)").contains("= (9, ['k', 'f'])"), "{}", a[4]);
+}
+
+/// Mailbox #74, the callee variant: the handled exception is raised and
+/// caught in a function the discarded finally calls.
+#[test]
+fn p6c_an_exception_handled_in_a_callee_of_a_discarded_finally_doesnt_end_the_steer() {
+    let _serial = serial();
+    let (a, _) = steering_session(vec![
+        reply("exec", &["log = []", "def h():", "    try:", "        {}['k']", "    except KeyError:", "        log.append('k')",
+            "def f():", "    try:", "        1 // 0", "    finally:", "        h()", "        log.append('f')",
+            "def g():", "    return f() + 100"]),
+        reply("exec", &["r = g()"]),
+        reply("return", &["1", "9"]),
+        reply("eval", &["(r, log)"]), reply("done", &["r is 9."]),
+    ]);
+    paused_in(&a[2], "ZeroDivisionError", "f", 3);
+    let l = line_of(&a, 2, "return 1 9");
+    assert!(!l.contains("not offered") && !l.contains("refused") && !l.contains("cancelled"), "{l}");
+    assert!(line_of(&a, 3, "eval (r, log)").contains("= (9, ['k', 'f'])"), "{}", a[4]);
+}

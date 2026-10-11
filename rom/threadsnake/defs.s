@@ -37,7 +37,7 @@ NM_TEXT_END = $8000
 rp_src     = $038000        ; the REPL's source lines, to $039FFF
 RP_SRC_END = $A000
 lx_indents = $03A000        ; indentation stack: 2 bytes per level
-LX_MAX_INDENT = 100
+LX_MAX_INDENT = 99         ; (CPython 3.13's most; 100 is IndentationError: #68)
 cp_units   = $03A100        ; saved outer compile units (cu_size each)
 CP_UNITS_END = $A800
 cp_fixups  = $03B000        ; name references in functions: code offset, name
@@ -147,9 +147,7 @@ pl_tab     = tc_fn + 4              ; registered at boot, and pythia.s's
 srt_kp     = pl_tab + PL_N*4        ; <keysort>: the keys' first cell (0: none)
 srt_key    = srt_kp + 4             ; srt_kw, mm_go: the key= given,
 bi_keyf    = srt_key + 4            ; and 1 when there is one (not None)
-ds_list    = bi_keyf + 2            ; iters.s: the sorts in progress (a hidden
-                                    ; list of list, saved pairs; 0: none yet)
-srt_fast   = ds_list + 4            ; methods.s ms_lt: 1 all ints, 2 all strs
+srt_fast   = bi_keyf + 2            ; methods.s ms_lt: 1 all ints, 2 all strs
 srt_pv     = srt_fast + 2           ; ms_small: binary insertion's pivot (4)
 bo_args    = srt_pv + 4             ; dicts.s dict_or: the operands as arguments (8)
 cp_kr0     = bo_args + 8            ; compiler.s cp_fold: a run of int LOAD_CONSTs
@@ -176,13 +174,14 @@ cp_nc      = cp_nf + 2              ; and cells (cp_fcells) so far, in bytes
 cp_cmk     = cp_nc + 2              ; comprehensions.s: its MAKE_CELLS' operand
 cp_posonly = cp_cmk + 2             ; cp_finish: the unit's positional-only
                                     ; parameters (cp_def keeps it meanwhile)
-cp_pyflag  = cp_posonly + 2         ; cp_compile: CU_PYDONE was given (T3-HOOK)
+cp_pyflag  = cp_posonly + 2         ; cp_compile: CU_PYDONE was given
 py_live    = cp_pyflag + 2          ; pythia.s: a session is attached (vm_poll
                                     ; watches the card's KILLED)
-py_inexec    = py_live + 2            ; an EXEC/EVAL's code runs: an error in it (T3-HOOK)
-                                    ; is its result (ts_err_end's hook)
+py_inexec    = py_live + 2            ; an agent's EXEC/EVAL's code runs (its
+                                    ; capture, its 30 s; an error leaving it
+                                    ; ends it: unwind.s ex_leftexec)
 py_seq     = py_inexec + 2            ; that proposal's seq
-py_errat   = py_seq + 2             ; where the error's line starts in the capture (T3-HOOK)
+py_errat   = py_seq + 2             ; where the error's line starts in the capture
 py_c2d     = py_errat + 2           ; $C02D as the session found it
 py_mseq    = py_c2d + 2             ; the driver's own request seq
 py_crc     = py_mseq + 2            ; pythia.s: a request's CRC so far,
@@ -203,7 +202,104 @@ gn_orig    = gn_mode + 2            ; gens.s: a redirected call's callee (a
 nm_genexpr = gn_orig + 4            ; the name index of "<genexpr>"
 cp_gi      = nm_genexpr + 2         ; comprehensions.s cp_genexp: where its first
                                     ; iterable ends (lx_mark: 6 bytes)
-TS_STATE_END = cp_gi + 6
+ex_first   = cp_gi + 6              ; exc.s: the name index of the first
+                                    ; exception class (the rest follow)
+ex_anames  = ex_first + 2           ; and of each EA_* attribute name
+ex_n       = ex_anames + EA_N*2     ; ex_buf: the message's characters so far
+ex_making  = ex_n + 2               ; nonzero: ts_err_end is making one (a
+                                    ; raise meanwhile is a MemoryError)
+ex_roots   = ex_making + 2          ; exc.s's roots (gc.s), EXR_N cells:
+ex_mem     = ex_roots               ; the MemoryError made at boot, raised
+                                    ; when there's no room to make one;
+ex_arg     = ex_mem + 4             ; an error's args[0] when it isn't the
+                                    ; message's text (KeyError's key,
+                                    ; StopIteration's value; 0: none);
+vm_exc     = ex_arg + 4             ; unwind.s: the exception being handled
+                                    ; (None: none), CPython's exc_info;
+ex_cur     = vm_exc + 4             ; and the one being raised, while the
+                                    ; unwinder looks for its handler
+st_exc     = ex_cur + 4             ; pause.s: a steer's token, the paused
+                                    ; exception itself (P6c), while it runs;
+st_val     = st_exc + 4             ; and its value (return N v: v; raise N
+                                    ; e: e)
+EXR_N      = 6
+ln_top     = ex_roots + EXR_N*4     ; compiler.s cp_line: the line marks, a
+                                    ; stack down from CP_CODE_END in bank 4
+                                    ; (code offset, line: 4 bytes each), the
+                                    ; code below them; where they end,
+ln_base    = ln_top + 2             ; and per unit (cp_lvl) where its start
+LN_UNITS   = 53                     ; (the module and 52 nested units)
+ln_n       = ln_base + LN_UNITS*2   ; cp_finish: the line table's size
+fb_top     = ln_n + 2               ; trys.s: the unit's blocks a return,
+                                    ; break or continue leaves (FB_SIZE bytes
+                                    ; each, in fb_stk), in bytes; and per
+fb_base    = fb_top + 2             ; unit (cp_lvl) how many bytes of its
+                                    ; parent's wait on the line marks' stack
+fb_stk     = fb_base + LN_UNITS*2
+FB_MAX     = 21                     ; (CPython 3.13's "statically nested blocks":
+                                    ; 21 compile, 22 don't)
+FB_SIZE    = 14
+; Pythia's pauses (P6, pause.s): the paused chain's context (px_old) and,
+; while a steer runs it, the driver's (px_new): CX_* each
+py_drv     = fb_stk + FB_MAX*FB_SIZE ; the frame that called <py>(EXEC): the
+                                    ; EXEC code frame's caller (pythia.s)
+py_kind    = py_drv + 4             ; and the code's kind (CU_MODULE, CU_EVAL)
+pz_open    = py_kind + 2            ; a pause is open: its trigger + 1
+pz_mode    = pz_open + 2            ; PZM_*: what leaving the paused EXEC does
+pz_bnd     = pz_mode + 2            ; the paused EXEC's code frame (its last)
+px_old     = pz_bnd + 4
+px_new     = px_old + CX_SIZE
+CX_FP      = 0                      ; its top frame (FR_IP, FR_SP saved there)
+CX_GENS    = 4                      ; vm_gens
+CX_EXC     = 8                      ; the exception it paused at
+CX_VMEXC   = 12                     ; vm_exc
+CX_DRV     = 16                     ; py_drv
+CX_CELLS   = 20                     ; (the cells above: roots, gc.s)
+CX_DEPTH   = 20                     ; vm_depth
+CX_LIMIT   = 22                     ; vm_limit
+CX_INEXEC  = 24                     ; py_inexec
+CX_FLAGS   = 26                     ; TSF_PYCAP
+CX_ERRAT   = 28                     ; py_errat
+CX_SEQ     = 30                     ; py_seq
+CX_BASE    = 32                     ; px_new: the <py> call's slot (offset)
+CX_KIND    = 34                     ; py_kind
+CX_SIZE    = 36
+py_tfr     = px_new + CX_SIZE       ; an EXEC's or EVAL's pause frame (P6)
+cp_frame   = py_tfr + 4             ; compiler: that frame's code (0: none),
+cp_fspan   = cp_frame + 4           ; and the region FRAME_OUT covers (2 words)
+PZM_RET    = 1                      ; a steer runs: back to px_new with its end
+PZM_QUIET  = 2                      ; the session ended: then >>>
+PZM_END    = 3                      ; the session ends (done()): as PZM_RET,
+                                    ; but nothing pauses again (as PZM_QUIET)
+        .assert PZM_RET < PZM_QUIET && PZM_QUIET < PZM_END, "pz_mode's order (bcs tests)"
+cp_scan    = cp_fspan + 4           ; trys.s cp_bound_now: per unit (cp_lvl),
+                                    ; the last instruction it scanned to
+                                    ; ($FFFF: none yet)
+ex_mkf     = cp_scan + LN_UNITS*2   ; repl.s ts_err_end: the next exception
+                                    ; made gets these EXF_* flags (vm_poll's
+                                    ; hard stops), and with EXM_CAUSE ex_cur
+                                    ; as its cause (gens.s, PEP 479)
+py_stop    = ex_mkf + 2             ; vm_poll: the user's Ctrl-C stopped an
+                                    ; agent's code: frames since + 1; a hard
+                                    ; stop at every poll from PY_STOPG on,
+                                    ; until >>> (#37)
+ex_then    = py_stop + 2            ; a silent exit's end (EXF_SILENT):
+EXT_REPL   = 0                      ; >>> (monitor()'s Y),
+EXT_RUN    = 2                      ; or run()'s program (repl.s ts_rerun)
+ts_inmon   = ex_then + 2            ; monitor() left a program for the
+                                    ; monitor (its Y unwinds it: ts_enter)
+py_cmask   = ts_inmon + 2           ; pause.s: the CATCH filter, a bit per
+                                    ; exception class (EX_*; 0: none)
+pz_back    = py_cmask + 4           ; the session ended by py_detach: a pause
+                                    ; outside one waits again (py_atprompt)
+st_act     = pz_back + 2            ; pause.s: a steer in flight (P6c): its
+                                    ; STEER_* (0: none); its frame N;
+st_frame   = st_act + 2
+st_flags   = st_frame + 4           ; the token's own EX_FLAGS, given back
+                                    ; when the flight ends; and whether a
+st_cncl    = st_flags + 2           ; finally swallowed it (RESULT b1);
+st_arm     = st_cncl + 2            ; and whether it's armed (it flies)
+TS_STATE_END = st_arm + 2
         .assert mt_grid + MR_ROWS*MT_NAMES <= cp_kwtop, "the method grid runs into cp_kwn"
         .assert TS_STATE_END <= nm_text, "Tier 1's state runs into the name text"
         .assert nm_next + NM_MAX*2 <= lx_tok0, "the name chains run into Tier 1's state"
@@ -216,6 +312,11 @@ cp_consts  = $04C000        ; constants, 4 bytes each, to $04FFFF
 ; built whole, up to the longest str there can be
 cap_buf    = $040000
 CAP_END    = HEAP_BANK_END - 16   ; = STR_MAX (objects.s)
+; ...and while an error's message is printed (exc.s), its text, up to
+; the longest str there can be (no capture runs then: int()'s ValueError
+; keeps the part of a repr it shows on the native stack meanwhile)
+ex_buf     = cap_buf
+EX_BUF_END = CAP_END
 HEAP_BANK  = $05            ; the heap: bank $05 up to the top of RAM
 HEAP_BANK_END = $FFFC       ; objects end at or below this in every bank
 
@@ -228,6 +329,10 @@ TSF_TORTURE = $08           ; collect at every allocation, poison what is freed
 TSF_PRELUDE = $10           ; compiling prelude.s: <name> is a name
 TSF_PYCAP  = $20            ; a Pythia EXEC/EVAL runs: output is copied to
                             ; its capture (pythia.s)
+TSF_ERRMSG = $40            ; an error's message is being printed: it goes
+                            ; to ex_buf, from which ts_err_end makes the
+                            ; exception (exc.s)
+TSF_DRIVER = $80            ; compiling Pythia's driver: its code is CF_DRIVER
 ; the VM's registers (24-bit pointers in 4 bytes, top byte 0)
 vm_ip      = $04            ; next bytecode
 vm_sp      = $08            ; next free cell of the value stack
@@ -289,7 +394,9 @@ CU_MODULE  = 0
 CU_SINGLE  = 1              ; a REPL line: expression statements echo
 CU_FUNC    = 2
 CU_EVAL    = 3              ; one expression, returned (eval())
-CU_PYDONE  = $8000          ; cp_compile: end the code with PYDONE (pythia.s) (T3-HOOK)
+CU_PYDONE  = $8000          ; cp_compile: end the code with PYDONE (pythia.s)
+CU_PYVAL   = $4000          ; (with CU_PYDONE and CU_EVAL) its value, not its
+                            ; repr: a steer's <expr> (pythia.s PY_EVALV)
 cp_us      = $90            ; next free byte of cp_units
 cp_bare    = $92            ; name index of an expression that was a bare name
 cp_bare_at = $94            ; where its load was emitted
@@ -371,7 +478,8 @@ TY_BOUND   = 15             ; +4 a method cell, +8 its self: [].append
 TY_VIEW    = 16             ; +4 kind (int: 0 keys, 1 values, 2 items), +8 the dict
 TY_CELL    = 17             ; +4 a closure's variable (0: unbound)
 TY_GEN     = 18             ; gens.s: laid out as TY_ITER, kind IT_GEN
-TY_N       = 19
+TY_EXC     = 19             ; exc.s: an exception (EX_* below)
+TY_N       = 20
 ; code object fields
 CO_VERSION = 4              ; bytecode format version (byte)
 CO_NARGS   = 5
@@ -392,10 +500,18 @@ CO_NQUAL   = 20             ; the enclosing functions' names (2 bytes
                             ; each): its __qualname__
 CO_POSONLY = 21             ; positional-only parameters (the first ones)
 CO_BCLEN   = 22             ; the bytecode's length
-CO_CONSTS  = 24             ; then: the constants (4 bytes each), the
+CO_LINES   = 24             ; where its line table is (after the bytecode):
+                            ; its entries (2), the first line (2), then per
+                            ; entry the bytecode offset's step (u8) and the
+                            ; line's (s8): from there on, that line
+CO_EXTAB   = 26             ; where its exception table is (after the line
+                            ; table): its entries (2), then 8 bytes each
+                            ; (T3 U2; none before)
+CO_CONSTS  = 28             ; then: the constants (4 bytes each), the
                             ; local names (2), the qualname's (2), the free
-                            ; variables (4), the cells (2), the bytecode
-TS_BC_VERSION = 2
+                            ; variables (4), the cells (2), the bytecode,
+                            ; the line table, the exception table
+TS_BC_VERSION = 3
 CO_SPARE   = 2              ; cells a frame's stack has past its deepest
                             ; (cp_finish): a callee shifted under its
                             ; arguments (mt_call_bound, gens.s gen_opcall)
@@ -403,6 +519,8 @@ CF_VARARGS = $01            ; a *args parameter (local CO_NARGS + CO_KWONLY)
 CF_VARKW   = $02            ; a **kwargs parameter (the local after it)
 CF_GEN     = $04            ; a generator function (it yields): a call
                             ; makes a generator (gens.s)
+CF_DRIVER  = $08            ; Pythia's driver (pythia.s, TSF_DRIVER): hidden
+                            ; from pauses (pause.s px_hidden, mailbox #43)
 ; function object fields
 FN_CODE    = 4
 FN_ATTRS   = 8              ; a dict of attributes (0: none)
@@ -494,11 +612,17 @@ KW_IN      = 17
 KW_IS      = 18
 KW_LAMBDA  = 19
 KW_FROM    = 22
+KW_TRY     = 23
+KW_EXCEPT  = 24
+KW_FINALLY = 25
+KW_RAISE   = 26
+KW_AS      = 28
+KW_ASSERT  = 29
 KW_DEL     = 30
 KW_YIELD   = 31
 KW_NONLOCAL = 32
 KW_N       = 35             ; every Python keyword is reserved
-BI_N       = 51             ; builtins, named after the keywords
+BI_N       = 52             ; builtins, named after the keywords
 ; builtins that are also types (isinstance, <class '...'>)
 BI_STR     = 2
 BI_RANGE   = 7
@@ -524,6 +648,62 @@ BI_TYPE    = 38
 BI_FROMKEYS = 39
 C_TYPEX    = $0800          ; any other type (NoneType, function, an
                             ; iterator's...) is C_TYPEX + 4 * its TX_* code
+C_EXC      = $0A00          ; exception class k (exc.s EX_*) is C_EXC + 4k
+; the exception classes (exc.s ex_cnames, ex_parent: the hierarchy)
+EX_BASE    = 0              ; BaseException
+EX_EXCEPTION = 1
+EX_ARITH   = 2              ; ArithmeticError
+EX_ZERODIV = 3
+EX_OVERFLOW = 4
+EX_LOOKUP  = 5
+EX_INDEX   = 6
+EX_KEY     = 7
+EX_VALUE   = 8
+EX_TYPE    = 9
+EX_NAME    = 10
+EX_UNBOUND = 11             ; UnboundLocalError
+EX_ATTR    = 12
+EX_RUNTIME = 13
+EX_RECURSION = 14
+EX_NOTIMPL = 15
+EX_STOP    = 16             ; StopIteration
+EX_ASSERT  = 17
+EX_MEMORY  = 18
+EX_KBINT   = 19             ; KeyboardInterrupt
+EX_SYNTAX  = 20
+EX_INDENT  = 21
+EX_EOF     = 22
+EX_OS      = 23             ; OSError (TimeoutError's base)
+EX_TIMEOUT = 24
+EX_SYSTEM  = 25             ; SystemError
+EX_GENEXIT = 26             ; GeneratorExit
+EX_N       = 27
+; an exception's fields
+EX_CLASS   = 4              ; its class (C_EXC + 4k)
+EX_ARGS    = 8              ; a tuple
+EX_CONTEXT = 12             ; __context__ (None: none)
+EX_CAUSE   = 16             ; __cause__
+EX_TB      = 20             ; its traceback (None: none yet)
+EX_FLAGS   = 24             ; EXF_* (not a cell)
+EX_SIZE    = 28             ; (a heap object's size is a multiple of 4)
+EXF_SUPPRESS = $0001        ; __suppress_context__
+EXF_NOPAUSE = $0002         ; let go from a pause: it never pauses again
+EXM_CAUSE  = $8000          ; (ex_mkf only: the cause is ex_cur)
+EXF_FIRED  = $0010          ; a CATCH filter paused at its raise (once)
+EXF_SILENT = $0008          ; a silent exit (run(), monitor()'s Y): hard,
+                            ; never printed; then what ex_then says
+EXF_HARD   = $0004          ; a hard stop: no except clause catches it (a
+                            ; finally runs): KILL, the user's Ctrl-C in an
+                            ; agent's code, an EXEC still running 1 s past
+                            ; its TimeoutError
+; the attribute names exceptions have (ex_anames)
+EA_ARGS    = 0
+EA_VALUE   = 1
+EA_CONTEXT = 2
+EA_CAUSE   = 3
+EA_TB      = 4
+EA_SUPPRESS = 5
+EA_N       = 6
 ; binary operations (OP_BINARY's operand)
 B_ADD      = 0
 B_SUB      = 1
@@ -610,14 +790,32 @@ OP_STORE_DEREF = 53         ; u16 slot: [v] -> [], into the cell
 OP_DELETE_DEREF = 54        ; u16 slot
 OP_MAKE_CELLS = 55          ; u16: a tuple constant's slots get new cells
                             ; ($FFFF: none)
-OP_PYDONE  = 56             ; the code a Pythia EXEC/EVAL ran is done (T3-HOOK)
-                            ; (pythia.s): its capture and error hook end
+OP_PYDONE  = 56             ; the code a Pythia EXEC/EVAL ran is done
+                            ; (pythia.s): its capture and 30 s end
 OP_YIELD_VALUE = 57         ; [v] -> (suspended); resumed: [the sent value]
 OP_GENRET  = 58             ; [v] -> a generator's return (cp_finish
                             ; makes its RETURNs these): it is finished
 OP_SEND    = 59             ; u16: [it v] -> [it it.send(v)], or [the
                             ; value it returned] and a jump (yield from)
-OP_COUNT   = 60
+; T3 (unwind.s): try/except/finally on exception tables (CO_EXTAB)
+OP_RAISE   = 60             ; u8 n: raise (0), raise x (1), raise x from y (2)
+OP_RERAISE = 61             ; [e] -> e raised again, as it was
+OP_PUSH_EXC = 62            ; [e] -> [prev e]: e is being handled (vm_exc)
+OP_POP_EXCEPT = 63          ; u8 k: the prev k cells under the top goes
+                            ; back to vm_exc, out of the stack
+OP_EXC_MATCH = 64           ; [e E] -> [bool]: an except clause's test
+OP_FINALLY = 65             ; u8 FW_*, u16 a stub: into a finally block
+                            ; with [prev X W] (W: how it was entered)
+OP_END_FINALLY = 66         ; [prev X W] -> on as W says
+OP_POP_FINALLY = 67         ; u8 k: [prev X W] k cells under the top go,
+                            ; prev back to vm_exc (a return out of one)
+OP_FRAME_IN = 68            ; P6 (pause.s): a pause's frame's locals into
+OP_FRAME_OUT = 69           ; this one's / back (an EXEC or EVAL in it)
+OP_COUNT   = 70
+FW_NORMAL  = 0              ; OP_FINALLY: [] -> [prev None False]
+FW_EXC     = 1              ; [e] -> [prev e True], e being handled
+FW_RETURN  = 2              ; [v] -> [prev v stub]
+FW_JUMP    = 3              ; [] -> [prev None stub] (break, continue)
 CX_DICT    = $01            ; CALL_EX: keyword arguments in a dict
 CX_METHOD  = $02            ; [m self list ...], as LOAD_METHOD leaves them
 CX_PAIR    = $04            ; DICT_MERGE: one keyword k=v (k a str)
@@ -629,6 +827,9 @@ MF_INDEX   = $0FFF          ; (the code object's constant index)
 PY_DEV     = $00C0C0        ; Pythia's registers, slot 4 (pythia.s)
 PY_STATUS  = PY_DEV         ; (b0: KILLED)
 PY_LIMIT   = 1800           ; an EXEC/EVAL's frames: 30 s (mailbox #61)
+PY_GRACE   = 60             ; then 1 s for its handlers, then a hard stop
+PY_STOPG   = 16             ; the user's Ctrl-C in its code: a quarter
+                            ; second for its finallys (#37)
 PY_MBOX    = $00C800        ; the mailbox window (slot 4 owns it after $C400)
 PY_IOSEL   = $00C400
 scc_bcmd   = $00C038        ; SCC channel B command (RR0 on read)
@@ -648,6 +849,27 @@ SCC_TXEMPTY = $04           ; RR0: transmit buffer empty
 .macro M16
         rep #$20
         .a16
+.endmacro
+
+; ---- the seam's veneers (seam.s): one source for each shape (#85) ----
+; LONG entry, routine: a long entry into the routine's bank, for code in
+; another: DBR set to this bank, the caller's put back after (the plb
+; changes N and Z: only C and the registers carry a result across).
+; Entry A16 I16; exit A16 I16; as the routine.
+.macro LONG entry, routine
+entry:  phb
+        phk
+        plb
+        jsr routine
+        plb
+        rtl
+.endmacro
+; THUNK thunk, entry: a routine in this bank that calls another bank's
+; long entry: a dispatch table's target here, whose routine is there.
+; Entry A16 I16; exit A16 I16; as the routine.
+.macro THUNK thunk, entry
+thunk:  jsl entry
+        rts
 .endmacro
 
 ; ---- leaf routines that run in two banks (mailbox #33) ----
@@ -690,6 +912,36 @@ SCC_TXEMPTY = $04           ; RR0: transmit buffer empty
         iny
         lda [bi_args],y
         sta t0+2
+        rts
+.endmacro
+.macro LEAF_HD_T0
+        asl a                   ; (X = hold A back's gc_tmp offset)
+        asl a
+        eor #$FFFF
+        sec
+        adc f:gc_tmpn
+        sec
+        sbc #4
+        tax
+        lda f:gc_tmp,x
+        sta t0
+        lda f:gc_tmp+2,x
+        sta t0+2
+        rts
+.endmacro
+.macro LEAF_HD_SET
+        asl a
+        asl a
+        eor #$FFFF
+        sec
+        adc f:gc_tmpn
+        sec
+        sbc #4
+        tax
+        lda r0
+        sta f:gc_tmp,x
+        lda r0+2
+        sta f:gc_tmp+2,x
         rts
 .endmacro
 .macro LEAF_P0_R0
