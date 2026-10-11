@@ -265,6 +265,8 @@ cp_frame   = py_tfr + 4             ; compiler: that frame's code (0: none),
 cp_fspan   = cp_frame + 4           ; and the region FRAME_OUT covers (2 words)
 PZM_RET    = 1                      ; a steer runs: back to px_new with its end
 PZM_QUIET  = 2                      ; the session ended: then >>>
+PZM_END    = 3                      ; the session ends (done()): as PZM_RET,
+                                    ; but nothing pauses again (as PZM_QUIET)
 cp_scan    = cp_fspan + 4           ; trys.s cp_bound_now: per unit (cp_lvl),
                                     ; the last instruction it scanned to
                                     ; ($FFFF: none yet)

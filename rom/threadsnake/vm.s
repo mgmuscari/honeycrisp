@@ -234,7 +234,7 @@ vm_poll:
 ; program. vm_poll only ever takes a Ctrl-C; if it ever takes another
 ; key, it must take it, then check KILLED, as KEYIN does (#77).
 @x:     lda f:py_live           ; a Pythia session (pythia.s): the card's
-        beq @rx                 ; KILL stops the program as Ctrl-C does,
+        beq @nol                ; KILL stops the program as Ctrl-C does,
         M8                      ; even one that masks the keyboard, and
         lda f:PY_STATUS         ; the agent's queued keys go (#72; the
         lsr a                   ; only one taken here is a Ctrl-C, which
@@ -266,6 +266,9 @@ vm_poll:
         sta f:ex_mkf
         bra @late
 @rx:    rts
+@nol:   lda f:py_stop           ; no session: an agent's code a pause let
+        bne @stop               ; go (pause.s px_letgo, #43) stops the same
+        rts
 @late:  ldx #e_timeout & $FFFF  ; (its result: ts_err_end's hook)
         jmp ts_raise
 @stop:  cmp #PY_STOPG

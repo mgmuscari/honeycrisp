@@ -1085,7 +1085,7 @@ py_driver:
         .byte "        return head + chr(n & 255) + chr(n >> 8) + body",10
         .byte "    def done():",10
         .byte "        if <py>(13) and not <py>(13)[4]:",10
-        .byte "            <py>(15, 0, 0)",10
+        .byte "            <py>(15, 255, 0)",10
         .byte "        <py>(4)",10
         .byte "    def serve():",10
         .byte "        <py>(3)",10

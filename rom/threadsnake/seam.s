@@ -317,3 +317,4 @@ ts_truth_l:
         LONG px_close_out_l, px_close_out
         LONG px_frame_in_l, px_frame_in
         LONG px_frame_out_l, px_frame_out
+        LONG px_ki_once_l, px_ki_once

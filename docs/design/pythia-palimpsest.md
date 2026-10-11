@@ -646,9 +646,9 @@ hooks in `unwind.s`, `vm.s`, `repl.s`, `gc.s`; the driver in
 held batch after it: mailbox #43, #44, #46, #49, #50, #51, #55).
 *Landing commit by commit (#64): at 7e675ec the batch was written but not
 committed. Committed so far: Gate 1 (6939fc3); hidden frames and #51
-(fac22a2); a second pause in a steer's run (#44.1, the commit after
-b34879e). Until a commit names a line below, read that line as
-pending.*
+(fac22a2); a second pause in a steer's run (5ee0576); let go, not
+steered (#43, the commit after 5ee0576). Until a commit names a line
+below, read that line as pending.*
 - **Where a pause may happen:** `px_agent` is the one test, used by
   `breakpoint()` and the CATCH filter. It holds in code an agent's EXEC
   runs, or with no session and the card's DEBUG b0 on, and writes
@@ -680,8 +680,9 @@ pending.*
   ExecResult)`: the run's output so far and the error's line, as the
   paused EXEC's RESULT has (#44.1).
 - **Let go, not steered** (#43, #50.2): when the user's Ctrl-C or the
-  session's end (`done()`'s `<py>(15, 255, 0)`, `px_endunwind` at `>>>`)
-  lets an agent's pause go, `px_letgo` sets `py_stop`: the agent's code
+  session's end (`done()`'s `<py>(15, 255, 0)`, whose run never pauses
+  again: PZM_END; `px_endunwind` at `>>>`) lets an agent's pause go,
+  `px_letgo` sets `py_stop`: the agent's code
   stops hard, as after the user's Ctrl-C in an EXEC (#37), and a
   breakpoint's KeyboardInterrupt is `EXF_HARD`. `vm_poll` checks
   `py_stop` with no session too. A user's own program's pause keeps an

@@ -1103,9 +1103,81 @@ fn ctrl_c_at_a_breakpoint_raises_keyboardinterrupt_from_it() {
     r.frames(30);
     r.press(3);
     run_until(&mut r, 400, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
-    let s = screen(&r.m).join("\n");
-    assert!(s.contains("finally ran") && s.contains("KeyboardInterrupt") && !s.contains("went on"), "{s}");
+    let tx = String::from_utf8_lossy(&r.m.sys.scc.b.tx).into_owned();
+    assert!(tx.ends_with("finally ran\nKeyboardInterrupt\n>>> ") && !tx.contains("went on"), "{tx:?}");
+    assert_eq!(tx.matches("KeyboardInterrupt").count(), 1, "printed once, after the finally (#44.2): {tx:?}");
     assert_eq!(pauses.lock().unwrap().last(), Some(&None), "closed");
+}
+
+/// Mailbox #43, #50.2: a pause of an agent's code let go by the user's
+/// Ctrl-C stops that code HARD, as the user's Ctrl-C in an EXEC does (#37):
+/// the breakpoint's KeyboardInterrupt passes an except clause, and the
+/// quiet unwind of an error's pause can't be swallowed by a finally that
+/// loops on. >>> within half a second, both ways.
+#[test]
+fn ctrl_c_at_an_agents_pause_stops_its_code_hard() {
+    for code in ["try:\n    breakpoint()\nexcept KeyboardInterrupt:\n    pass\nwhile True:\n    pass",
+        "def f():\n    while True:\n        try:\n            1 // 0\n        finally:\n            continue\nf()"] {
+        let (mut r, seen, pauses) = pausing(vec![Event::Propose(exec(code))], "pythia().serve()");
+        run_until(&mut r, 4000, |_| results(&seen).len() >= 1);
+        assert_eq!(results(&seen)[0].1, 0);
+        assert!(pauses.lock().unwrap()[0].is_some(), "{code}: paused");
+        r.frames(10);
+        r.press(3);
+        run_until(&mut r, 30, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
+        assert_eq!(pauses.lock().unwrap().last(), Some(&None), "{code}: closed");
+    }
+}
+
+/// Mailbox #55.1: leaving an EXEC's code demotes only a hard TimeoutError.
+/// Any other hard stop (here the next error made hard through ex_mkf, as
+/// vm_poll makes its, while py_inexec is 1 and py_stop 0) stays hard: no
+/// except catches it, serve()'s neither, no RESULT goes out, its line
+/// prints at >>>.
+#[test]
+fn a_hard_stop_leaving_an_exec_is_never_demoted() {
+    let (mut r, seen, _audit) = driving(vec![exec("k = 1"),
+        exec("while True:\n    try:\n        [][0]\n    except IndexError:\n        pass")], "pythia().serve()");
+    run_until(&mut r, 2000, |_| !results(&seen).is_empty());
+    r.frames(30);
+    let img = honeycrisp::asm::assemble(honeycrisp::rom::SOURCE, honeycrisp::rom::ROM_BASE, honeycrisp::rom::ROM_SIZE, 0xFF).unwrap();
+    let flags = img.symbols["EXF_HARD"] | img.symbols["EXF_NOPAUSE"];
+    r.m.sys.write(img.symbols["ex_mkf"], flags as u8);
+    run_until(&mut r, 60, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
+    let tx = String::from_utf8_lossy(&r.m.sys.scc.b.tx).into_owned();
+    assert!(tx.ends_with("IndexError: list index out of range\n>>> "), "{tx:?}");
+    assert_eq!(results(&seen).len(), 1, "no RESULT for it");
+}
+
+/// Mailbox #43: the same when the session ends with the pause open (its
+/// last TOKENS: the driver's done() lets it go): the agent's finally that
+/// loops on is stopped within half a second, and the session ends.
+#[test]
+fn a_session_ending_at_an_agents_pause_stops_its_code_hard() {
+    let f = "def f():\n    while True:\n        try:\n            1 // 0\n        finally:\n            continue\n";
+    let (mut r, seen, pauses) = pausing(vec![Event::Propose(exec(f)), Event::Propose(exec("f()")),
+        Event::Tokens { text: b"bye".to_vec(), last: true }], "pythia().serve()");
+    run_until(&mut r, 4000, |r| String::from_utf8_lossy(&r.m.sys.scc.b.tx).contains("bye"));
+    run_until(&mut r, 40, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
+    let paused = seen.lock().unwrap().iter().any(|q| matches!(q, Request::Result { seq: 2, value, .. } if *value == honeycrisp::slot::pythia::PAUSED));
+    assert!(paused, "f() paused");
+    assert_eq!(pauses.lock().unwrap().last(), Some(&None), "closed");
+    r.sync();
+    assert_eq!(r.exec("print(6 * 7)", 200).unwrap().text, "42\n");
+}
+
+/// Mailbox #50.2: a user's own program paused outside a session keeps an
+/// ordinary KeyboardInterrupt at Ctrl-C (R2 is the user against the agent):
+/// its except clause catches it, and the program goes on.
+#[test]
+fn ctrl_c_at_a_programs_breakpoint_is_catchable() {
+    let (mut r, _seen, pauses) = debugging(vec![]);
+    run_program(&mut r, "try:\n    breakpoint()\nexcept KeyboardInterrupt:\n    print('caught')\nprint('on')\n");
+    assert_eq!(pauses.lock().unwrap().len(), 1);
+    r.press(3);
+    run_until(&mut r, 200, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
+    let tx = String::from_utf8_lossy(&r.m.sys.scc.b.tx).into_owned();
+    assert!(tx.ends_with("let it go)\ncaught\non\n>>> "), "{tx:?}");
 }
 
 /// P6b (c): without Pythia attached, breakpoint() does nothing (a pinned

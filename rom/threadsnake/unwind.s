@@ -181,9 +181,9 @@ ex_pausing:
         bne @x
         lda vm_fp+2             ; (no frame: compiling at >>>)
         beq @x
-        lda f:pz_mode
+        lda f:pz_mode           ; (a session's end: PZM_QUIET, PZM_END)
         cmp #PZM_QUIET
-        beq @x
+        bcs @x
         jsr ex_class
         cmp #C_EXC+4*EX_MEMORY
         beq @x
@@ -249,9 +249,10 @@ ex_atexec:
 @x:     rts
 ; ex_cur leaves the code of an agent's EXEC or EVAL for the driver,
 ; whose serve() catches it (pythia.s): the EXEC is over (no capture, no
-; 30 s), and a hard stop it had (the EXEC's time ran out twice) is an
-; ordinary TimeoutError to serve(). (The user's Ctrl-C ended the EXEC
-; at its raise, so it stays hard and ends the session.)
+; 30 s), and a hard TimeoutError (the EXEC's time ran out twice) is an
+; ordinary one to serve(). Nothing else is demoted (mailbox #55): a hard
+; KeyboardInterrupt (the user's Ctrl-C, a pause let go: py_stop) or a
+; silent exit stays hard, passes serve()'s except, and ends the session.
 ; Entry A16 I16; exit A16 I16. A, Y, p2 clobbered.
 ex_leftexec:
         lda #$0000
@@ -259,12 +260,16 @@ ex_leftexec:
         lda ts_flags
         and #$FFFF-TSF_PYCAP
         sta ts_flags
+        lda f:py_stop
+        bne @x
         jsr ex_class
+        cmp #C_EXC+4*EX_TIMEOUT
+        bne @x
         ldy #EX_FLAGS
         lda [p2],y
         and #$FFFF-EXF_HARD
         sta [p2],y
-        rts
+@x:     rts
 
 ; A = the class of the exception ex_cur.
 ; Entry A16 I16; exit A16 I16. A, Y, p2 clobbered.
@@ -461,7 +466,8 @@ ex_uncaught:
         beq @repl
         jmp ts_rerun
 @repl:  jmp ts_repl
-@loud:
+@loud:  jsl px_ki_once_l         ; (pause.s: a breakpoint's let go prints
+        bcs @repl               ; its own)
         lda f:ex_cur
         sta t0
         lda f:ex_cur+2

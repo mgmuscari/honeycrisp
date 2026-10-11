@@ -1156,7 +1156,14 @@ py_steer:
         sta f:px_old+CX_SEQ
         pla
         cmp #1
-        bne px_unwind
+        beq px_cont
+        cmp #STEER_END          ; the driver's done(): the session's end
+        bne px_unwind           ; lets the pause go (#43), and its run
+        jsr px_letgo            ; never pauses again
+        lda #PZM_END
+        sta f:pz_mode
+        bra px_unwind
+STEER_END  = 255
 ; continue: the paused chain restored, None breakpoint()'s result.
 px_cont:
         jsr px_resume
@@ -1185,8 +1192,12 @@ px_unwind:
         jsr px_resume
         jml ex_unwind           ; (unwind.s: from the top frame's IP)
 @bp:    jsr px_resume           ; a breakpoint's: KeyboardInterrupt from
-        lda #EXF_NOPAUSE        ; its call, never to pause (#16)
-        sta f:ex_mkf
+        lda f:py_stop           ; its call, never to pause (#16); hard when
+        beq @ord                ; an agent's pause is let go (#43)
+        lda #EXF_NOPAUSE+EXF_HARD
+        bra @mk
+@ord:   lda #EXF_NOPAUSE
+@mk:    sta f:ex_mkf
         ldx #e_interrupt & $FFFF
         jml ts_raise_l
 
@@ -1218,9 +1229,9 @@ px_resume:
 bi_breakpoint:
         lda f:pz_open
         bne @none
-        lda f:pz_mode
+        lda f:pz_mode           ; (a session's end: nothing pauses)
         cmp #PZM_QUIET
-        beq @none
+        bcs @none
         jsr px_agent            ; (the agent's code, or the debugger's)
         bcc @none
         lda vm_fp
@@ -1575,9 +1586,9 @@ px_filter:
 @nr:    rts
 @on:    lda f:pz_open
         bne @nr
-        lda f:pz_mode
+        lda f:pz_mode           ; (a session's end: nothing pauses)
         cmp #PZM_QUIET
-        beq @nr
+        bcs @nr
         jsr px_agent
         bcc @nr
         lda f:ex_cur
@@ -1682,6 +1693,7 @@ px_bound:
 px_endunwind:
         phk
         plb
+        jsr px_letgo
         lda #$0000
         sta f:pz_open
         lda #PZM_QUIET
@@ -1689,6 +1701,45 @@ px_endunwind:
         tsc
         sta vm_s0
         brl px_unwind
+
+; A pause of an agent's code (CX_DRV: its EXEC's driver) let go by the
+; user's Ctrl-C or by its session's end, anything but a steer (mailbox
+; #43): that code stops hard, as after the user's Ctrl-C in an EXEC (#37):
+; py_stop, a hard KeyboardInterrupt at every poll after the grace, and a
+; breakpoint's KeyboardInterrupt hard (px_unwind). A user's own program's
+; pause (no EXEC: CX_DRV 0) keeps an ordinary one (#50.2).
+; Entry A16 I16; exit A16 I16. A clobbered.
+px_letgo:
+        lda f:px_old+CX_DRV+2
+        beq @x
+        lda #1
+        sta f:py_stop
+@x:     rts
+
+; Carry set when ex_cur, uncaught, is the user's KeyboardInterrupt that
+; ends a session at a breakpoint() pause: its line isn't printed, since
+; the pause, let go, raises its own from the call (#44.2: printed once).
+; Entry A16 I16 (from $FE: unwind.s ex_uncaught); exit A16 I16. A, Y, p2
+; clobbered.
+px_ki_once:
+        lda f:py_live
+        beq @no
+        lda f:pz_open
+        beq @no
+        lda f:px_old+CX_EXC+2   ; (a breakpoint's: no exception)
+        bne @no
+        lda f:ex_cur
+        sta p2
+        lda f:ex_cur+2
+        sta p2+2
+        ldy #EX_CLASS
+        lda [p2],y
+        cmp #C_EXC+4*EX_KBINT
+        bne @no
+        sec
+        rts
+@no:    clc
+        rts
 
 ; ---- the run's end ------------------------------------------------------------------
 
@@ -1801,7 +1852,8 @@ px_back:
         lda #$0000
         sta f:py_inexec
         sta f:pz_mode
-        lda #2                  ; (value, ExecResult)
+        sta f:py_stop           ; (the session's end let it go: its driver
+        lda #2                  ; goes on to <py>(4)) (value, ExecResult)
         jsl tp_new_l
         pla
         ldy #8

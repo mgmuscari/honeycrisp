@@ -286,19 +286,19 @@ py_atprompt:
         beq @r                  ; is let go)
         jml px_endunwind
 @x:     lda f:pz_open           ; a pause the session left open: one in
-        beq @r                  ; an EXEC unwinds now, quietly, then >>>;
-        lda f:px_old+CX_DRV+2   ; one outside a session waits again when
-        bne @un                 ; the session ended as it should (pz_back:
-        lda f:pz_back           ; py_detach), else (Ctrl-C while the
-        beq @go                 ; driver loads) it's let go (#41, #17)
-        lda #$0000
+        beq @r                  ; an EXEC is closed and unwinds now,
+        lda f:px_old+CX_DRV+2   ; quietly, then >>>; one outside a session
+        bne @go                 ; waits again when the session ended as it
+        lda f:pz_back           ; should (pz_back: py_detach), else (Ctrl-C
+        beq @go                 ; while the driver loads) it's let go (#41,
+        lda #$0000              ; #17)
         sta f:pz_back
         jml px_rewait
 @r:     lda #$0000              ; (pz_back counts once)
         sta f:pz_back
         rts
 @go:    jsl px_close_out_l
-@un:    lda #$0000
+        lda #$0000
         sta f:pz_back
         jml px_endunwind
 
