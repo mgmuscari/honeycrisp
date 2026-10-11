@@ -282,6 +282,110 @@ use the mouse". P5 finishes it end to end:
   gsos604_System.Disk.po) clicks System.Disk to select it, double-clicks to
   open its window, and opens a menu; the screen shows each.
 
+### P6. Exceptions to the agent (Maddy, 2026-10-10)
+
+Threadsnake's frames live in the heap. An exception can stop before it
+unwinds, with the whole frame chain intact. The agent can then read every
+frame and its locals, run code inside any frame, and decide how execution
+goes on. Maddy chose all three triggers and full steering.
+
+**The pause.**
+- A raise that triggers a pause stops before unwinding.
+- The chain from the raising frame to the base frame is detached, like a
+  suspended generator's frame (the same detach and relink), and parked in
+  a pause object along with the exception.
+- Control then goes to the driver's `serve()` as a new base frame. There's
+  no VM re-entry: the driver is ordinary Python running above a parked
+  chain, as after T2's `ts_resume`.
+- One pause exists at a time. An error in the agent's own code during a
+  pause comes back as that code's result and never pauses again.
+- While parked, the pause object is a GC root.
+
+**Triggers.**
+- **(a) The agent's own code.** An uncaught error in an EXEC or EVAL
+  pauses. This replaces the interim hook.
+- **(b) The user's programs, with Pythia attached as a debugger** (a
+  launcher toggle, `--agent-debug`). An uncaught error at `>>>` pauses, and
+  the panel says "Paused at ZeroDivisionError in f, line 3: F6 brings in
+  Pythia, Ctrl-C lets it go".
+  - **Pythia isn't called on its own:** a pause never spends a model call
+    unasked. F6 starts a session whose subject is the pause.
+- **(c) Breakpoints and raise-time pauses.**
+  - `breakpoint()` pauses, as CPython's calls pdb.
+  - `pythia.catch(ExcClass, …)`, or the agent's `catch` action, sets a
+    filter. A raise of a matching class pauses at the raise itself, even
+    when a handler would catch it.
+  - Without Pythia attached, `breakpoint()` does nothing (as with
+    `PYTHONBREAKPOINT=0`). That's a pinned deviation, and uncaught errors
+    print as always.
+
+**What the agent sees.** A FRAMES request, structured like STATE (fields,
+not text, #63), returns for each frame, innermost first:
+- the function name and line;
+- each local's name, type and bounded repr;
+- whether it's a generator frame.
+It also returns the exception's class, its message, and the trigger.
+
+**Inspection.**
+- EXEC and EVAL take a frame index (`$FF` means the session's globals, as
+  today).
+- In frame N, names resolve as they would in N's code: its locals, cells,
+  then globals.
+- An assignment to one of N's locals changes that frame. Any other name is
+  a global.
+- The bounded native repr (#63) is used for every value shown.
+
+**Steering: the semantics, a one-way door.** Frames are numbered 0
+(innermost, where the raise happened) to the base frame. Exactly these
+actions exist:
+- **`unwind`** (the default): the raise continues exactly as if there had
+  been no pause. Handlers in the frames get it; if none does, it's printed.
+  - Any new top-level EXEC from the agent first unwinds an open pause.
+  - Ctrl-C during a pause unwinds it: the user wins, as in R2.
+- **`continue`** (breakpoints only): `breakpoint()` returns None.
+- **`return N <expr>`:**
+  1. Frames 0 to N-1 are discarded. Their `except` clauses are skipped, but
+     their `finally` blocks run, with the exception as context.
+  2. Frame N then runs `return <value>` from where it stands, and its own
+     `finally` blocks run.
+  3. If a `finally` raises or returns, that wins, as in CPython.
+- **`raise N <expr>`:** frames 0 to N-1 are discarded as for `return`. Then
+  frame N raises the new exception from where it stands, and its own
+  handlers apply.
+- **`retry N`:** frames 0 to N-1 are discarded as above. Frame N restarts at
+  its entry, with its locals as they are now, so the agent can fix an
+  argument and retry.
+  - Not offered for a generator frame or the base frame.
+- **Not offered:** "swallow the error and continue after the failing
+  statement". That isn't well defined inside an expression.
+
+Discarding frames uses T3's one unwinder, with a target frame. Generator
+frames among the discarded ones are finished by `vm_discard`. A steer
+resumes the relinked chain in the dispatch loop.
+
+**Card and profile.**
+- New request kinds:
+  - FRAMES;
+  - STEER {action, frame, source};
+  - CATCH {class names};
+  - a frame index on EXEC and EVAL;
+  - a guest-to-host PAUSED event, so the host learns of a type (b) pause
+    with no session running.
+- The Palimpsest profile gains these actions: frames, eval and exec in a
+  frame, unwind, continue, return, raise, retry and catch. The observation
+  begins "Paused: <class>: <message> in <function>, line <n>
+  (<k> frames)" whenever a pause is open.
+- KILL beats a pause: the card's reset. Every STEER is audited before it
+  runs, like an EXEC.
+
+**Order.**
+1. **P6a, after T3 U2:** trigger (a), FRAMES, eval/exec in a frame, and
+   unwind.
+2. **P6b, after U3:** triggers (b) and (c), PAUSED, CATCH and F6.
+3. **P6c, last:** steering. **It's gated:** the reviewer signs off this
+   section's semantics against the unwinder as built before any steering
+   code lands.
+
 ### Order, interleaved with T2
 
 1. **P1 runs in parallel with T2 U1-U2.** It touches only Rust files under
@@ -334,6 +438,16 @@ use the mouse". P5 finishes it end to end:
 - **ROM:** the driver lives in `$FC` as source, not as code in `$FE`.
 - **The web build is untouched.** Pythia on the web is increment 2's,
   through `fetch`.
+- **P6 adds no new risk class, but steering changes results:** an agent can
+  make a function return what it chooses. That's within the accepted full
+  control, and every STEER is audited and shown in the panel.
+  - Type (b) pauses act only when Maddy turns the debugger toggle on.
+  - They never call the model unasked.
+- **A pause never frees a frame the agent can still name,** and nothing
+  can resume a chain after KILL. The card's reset cold-starts the machine.
+- **P6's steering semantics are a one-way door.** Programs and prompts will
+  come to depend on what `return N` and `retry N` mean. Change them only
+  with Maddy.
 
 ## Verification
 
@@ -356,6 +470,27 @@ use the mouse". P5 finishes it end to end:
    (ignored by default) gives a real model the goal "define fib and print
    fib(15)".
 4. **Every Threadsnake test** passes, and the web parity check still holds.
+5. **P6,** in the emulator with a scripted backend:
+   - **(a)** an EXEC calling `f(0)`, where `f` divides by its argument,
+     pauses. FRAMES lists `f` (with `x = 0`) and `<module>`. EVAL `x` in
+     frame 0 gives `0`. `unwind` then returns the ZeroDivisionError line,
+     and `serve()` carries on.
+   - **Steering:**
+     - `return 0 1`: the EXEC's call gives 1.
+     - `exec x = 5` in frame 0, then `retry 0`: `f` returns 1/5's result
+       (`//`: 0).
+     - `raise 1 ValueError('no')`: a `try`/`except ValueError` around the
+       call catches it.
+     - `finally` blocks in discarded frames run exactly once.
+   - **(b)** with `--agent-debug`, a user program's uncaught error pauses
+     and the panel offers F6. Ctrl-C unwinds it and prints the error line.
+     No model call happens without F6.
+   - **(c)** `breakpoint()` pauses, and `continue` resumes it. A
+     `catch ZeroDivisionError` filter pauses at a raise that a `try` would
+     catch, and `unwind` hands it to that handler.
+   - KILL during a pause resets the machine. The native stack is flat
+     across 100 pause-and-steer cycles. 1,000 suspended generators in a
+     parked chain survive a collection.
 
 ## Open
 

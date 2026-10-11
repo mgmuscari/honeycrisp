@@ -196,6 +196,79 @@ Process, from T1's review:
   unwinder restores only the entries it unwinds, or
   T3 rewrites `<sort>` with try/finally and deletes the mechanism.
 
+#### T3 plan (2026-10-10, after T2's review)
+
+T3 lands with Pythia's P6 (exceptions to the agent,
+`docs/design/pythia-palimpsest.md`). Maddy wants the runtime to hand
+control back to the agent for exceptional flow and stack analysis. The units
+below build the exception machinery so P6's pause and steering are a use of
+it, not a second mechanism.
+
+**Units:**
+- **T3-0. The bank move.** `iters.s`'s builtins move to `$FC` with the
+  THUNK/LONG macros, with benchmarks before and after (#31, #85). The hot
+  core (VM, dicts, hash, `ts_next`) stays in `$FE`.
+- **U1. Exception objects.**
+  - Every error becomes an instance of CPython's class, with `args`, `str()`
+    and `repr()`.
+  - The built-in hierarchy is data, read by one `isinstance`-style walk
+    (T1's T4 note). It covers BaseException, Exception, ArithmeticError,
+    ZeroDivisionError, OverflowError, LookupError, IndexError, KeyError,
+    ValueError, TypeError, NameError, AttributeError, RuntimeError,
+    RecursionError, NotImplementedError, StopIteration, AssertionError,
+    MemoryError, KeyboardInterrupt, SyntaxError, EOFError, and TimeoutError
+    (P3's EXEC limit).
+  - Every `ts_raise` site makes the object. The printed line stays exactly
+    as slice 1's.
+- **U2. try/except/else/finally, raise, raise … from, bare raise,
+  assert.**
+  - A block stack in each frame records handlers.
+  - A raise unwinds heap frames in the dispatch loop, never the native
+    stack. It runs `finally` on return/break/continue/raise.
+  - `except E as e` deletes `e` at the end of the block.
+  - `__context__` and `__cause__` are set. The printed chaining line
+    ("During handling…") is pinned as a deviation, since uncaught errors
+    still print one line.
+  - `ts_raise` becomes "find a handler, else print and go to `>>>`". The
+    restart record, `ts_clear_native` and the DBR rule still apply on
+    every unwind (Banks rules (a)/(b)).
+- **U3. What a caught raise must restore.**
+  - Sorts detached by `<detach>` record the frame (`vm_fp`, #73). A caught
+    raise restores only the entries it unwinds.
+  - Generators gain `throw()` and `close()`. StopIteration raised inside a
+    generator becomes RuntimeError (PEP 479).
+  - KeyboardInterrupt, RecursionError, MemoryError and TimeoutError become
+    catchable.
+  - `vm_discard` stays the one place that finishes generators on an
+    unwind.
+- **U4. The interim error hook goes.** Every `; T3-HOOK` site is removed,
+  and `serve()` wraps each exec in `try`/`except`. P6a then replaces the
+  wrapper's plain report with a pause (see Pythia's P6).
+- **U5. Limits, deviations, torture.**
+  - The deviations doc drops "errors can't be caught".
+  - `with` stays for T4, as does exceptions being real classes for user
+    code (subclassing).
+  - The whole corpus runs under torture.
+
+**Rules carried from T1/T2 (binding):**
+- No Python inside a native helper.
+- "Needs a frame" travels by return.
+- One list of native state.
+- Generators move frames between depths, so anything that names a frame
+  uses `vm_fp`.
+- **A raise's unwinder is the one routine** that walks frames for
+  handlers. P6's "unwind to frame N" uses it with a target, never a
+  second walker.
+- **A frame is never freed while an exception holds it:** the exception
+  object keeps its traceback, the frame chain from the raise up. That's
+  what lets P6 inspect a stack after it unwound.
+
+**Acceptance, the T3 row plus:**
+- `try`/`except` matches CPython on the corpus.
+- `finally` runs on every exit.
+- A caught raise inside a sort's key restores nothing outside it.
+- The native stack is flat across a 500-deep raise-and-catch chain.
+
 ### T4. Classes
 
 - **Definitions:** `class` statements, instances with attribute dicts,
