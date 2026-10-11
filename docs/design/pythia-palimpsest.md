@@ -421,8 +421,17 @@ override the looser wording above).**
      - generator frames among 0 to N-1 are finished one by one as they
        unwind.
    - **`retry N`:** the frame keeps its locals and cells as they are now (a
-     parameter the body reassigned stays reassigned). Its block stack and
-     value stack are emptied.
+     parameter the body reassigned stays reassigned). Its value stack is
+     emptied.
+   - **On T3's exception tables** (mailbox #19):
+     - In frame N, the token keeps passing N's own `finally` and cleanup
+       handlers, skipping its excepts. The action applies when it leaves
+       N's outermost active handler.
+     - So N's `finally` blocks run before `return N`, and also before
+       `retry N` restarts the frame: `finally` runs on every exit.
+     - They see the original exception as their context, unlike a
+       syntactic return. That's pinned.
+     - `raise N e` applies at N's current IP through the ordinary lookup.
    - **The base frame:** `return base v` is an EVAL's result, or ends an
      EXEC or statement with nothing printed.
 4. **Lifecycle.**

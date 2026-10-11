@@ -251,7 +251,24 @@ it, not a second mechanism.
   - Measure what it costs in ROM, in heap per code object and in compile
     time, and put the numbers in the commit.
 - **U2. try/except/else/finally, raise, raise … from, bare raise,
-  assert.**
+  assert.** It's built on CPython 3.11-style static exception tables, not a
+  runtime block stack (mailbox #19, the reviewer's conditions):
+  - **Entries:** (start, end, handler, depth, kind, parent), where kind is
+    except, finally or cleanup, and parent is the enclosing entry.
+    Compiler-made regions (the `as e` delete-and-reraise, restoring the
+    exception state) are cleanup-kind.
+  - **Lookup:** by the instruction in progress (a suspended caller's or a
+    yielding generator's next_ip − 1), over half-open spans of whole
+    instructions.
+  - **RERAISE** restores the frame's original IP (3.11's lasti), so lines
+    in tracebacks and FRAMES stay the raise's.
+  - **One place each** for RERAISE, reading the exception state, and
+    setting `__context__`, so P6c's token adds a branch rather than a
+    rewrite.
+  - **Measured:** nothing on the hot path. while/for/call/append are
+    unchanged. TS_BC_VERSION goes up, and the GC marks the tables.
+  - The block-stack wording below describes the semantics, which are the
+    same.
   - A block stack in each frame records handlers.
   - A raise unwinds heap frames in the dispatch loop, never the native
     stack. It runs `finally` on return/break/continue/raise.
