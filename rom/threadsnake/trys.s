@@ -251,6 +251,10 @@ cp_none_load:
 ; $FFFF at either end (no line mark has it at either).
 ; Entry A16 I16; exit A16 I16. A, X clobbered.
 cp_ex_add:
+        lda t0                  ; (its bounds: never right after a call)
+        jsr cp_bound_check
+        lda t0+2
+        jsr cp_bound_check
         lda f:ln_top
         sec
         sbc #12
@@ -271,6 +275,56 @@ cp_ex_add:
         lda t1+2
         sta f:(cp_code & $FF0000)+8,x
         rts
+
+; SystemError (a compiler defect) when the instruction before code
+; address A is call-like: a call's vm_ip, a suspended frame's FR_IP - 1,
+; the line table and throw() all take the instruction in progress to be
+; where the call is, so no region may start or end just after one
+; (mailbox #19 condition 2, #20).
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+cp_bound_check:
+        pha                     ; 3,s: the bound
+        lda #$FFFF
+        pha                     ; 1,s: the opcode before it ($FFFF: none)
+        ldy cu_code0
+@w:     tya
+        cmp 3,s
+        bcs @at
+        tyx
+        lda f:cp_code,x
+        and #$00FF
+        sta 1,s
+        tax
+        lda op_len,x
+        and #$00FF
+        pha
+        tya
+        clc
+        adc 1,s
+        tay
+        pla
+        bra @w
+@at:    pla
+        ply
+        cmp #OP_COUNT
+        bcs @x
+        tax
+        lda cp_calllike,x
+        and #$00FF
+        bne @bad
+@x:     rts
+@bad:   ldx #e_bound & $FFFF
+        jml ts_raise_l
+; Per opcode: 1 when it is call-like (a call, FOR_ITER, SEND, a yield,
+; and the ops that hand their work to a prelude function: gens.s
+; gen_opcall).
+cp_calllike:
+        .byte 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0
+        .byte 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1
+        .byte 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 1, 1
+        .byte 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0
+        .assert * - cp_calllike = OP_COUNT, "an opcode without its call-like flag"
+        .assert OP_CALL = 17 && OP_SEND = 59 && OP_STAR_EXTEND = 50, "cp_calllike's order"
 
 ; ---- try ----------------------------------------------------------------------
 
@@ -807,7 +861,8 @@ cp_extab:
         rts
 
 ; Each entry's parent in the table at [p2], t3 bytes long: the smallest
-; entry around it (the later of two the same size).
+; entry after it that is around it (an outer try's entries come after
+; its inner ones', so no entry is its own ancestor).
 ; Entry A16 I16; exit A16 I16. A, X, Y, t0, t1, m1 clobbered.
 cp_parents:
         lda #2
@@ -825,6 +880,7 @@ cp_parents:
         cmp t3
         bcs @set
         cmp t0
+        bcc @nj                 ; (only later ones)
         beq @nj
         tay                     ; around i? start_j <= start_i,
         lda [p2],y

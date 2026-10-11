@@ -660,6 +660,7 @@ e_nonlocal_before: .byte "SyntaxError: name '",1,"' is assigned to before nonloc
 e_star2: .byte "SyntaxError: multiple starred expressions in assignment",0
 e_targets: .byte "SyntaxError: too many chained assignment targets (more than 32)",0
 e_capcompile: .byte "SystemError: compiling during a capture",0
+e_bound: .byte "SystemError: a try region next to a call (a compiler defect)",0
 e_nested: .byte "SyntaxError: too many statically nested blocks",0
 e_tryblock: .byte "SyntaxError: expected 'except' or 'finally' block",0
 e_baremust: .byte "SyntaxError: default 'except:' must be last",0

@@ -359,3 +359,45 @@ fn a_chained_error_prints_one_line() {
         assert_eq!(got, line, "{src:?}");
     }
 }
+
+/// Mailbox #20: an exception's traceback (EX_TB: (frame, line, rest),
+/// the latest first) records each frame as the exception ARRIVES in it,
+/// at the raise or at the call it went through; a re-raise (a finally's
+/// end) adds nothing, so a frame a finally ran in keeps the raise's line.
+#[test]
+fn a_traceback_keeps_the_lines_where_the_exception_arrived() {
+    let img = honeycrisp::asm::assemble(honeycrisp::rom::SOURCE, honeycrisp::rom::ROM_BASE, honeycrisp::rom::ROM_SIZE, 0xFF).unwrap();
+    let sym = |s: &str| img.symbols[s];
+    let mut r = Repl::boot().unwrap();
+    let prog = "def f():\n    try:\n        1 // 0\n    finally:\n        x = 1\n        y = 2\nerr = None\ntry:\n    f()\nexcept ZeroDivisionError as e:\n    err = e\nprint(id(err))\n";
+    r.load_program(prog).unwrap();
+    let out = r.exec("run()", 600).unwrap().text;
+    let mut tb = peek32(&mut r, out.trim().parse::<u32>().unwrap_or_else(|_| panic!("{out}")) + sym("EX_TB"));
+    let mut lines = Vec::new();
+    while tb >> 16 >= 5 {
+        lines.push(peek32(&mut r, tb + 12) >> 1);
+        tb = peek32(&mut r, tb + 16);
+    }
+    assert_eq!(lines, [9, 3], "<module> at the call, f at the raise (not its finally's lines)");
+}
+
+/// Mailbox #20: an exception table entry's parent comes after it in the
+/// table (an outer try's entries follow its inner ones'), so no entry is
+/// its own ancestor, even where two regions have the same span (empty
+/// bodies: `pass` compiles to nothing).
+#[test]
+fn exception_table_parents_come_later() {
+    let mut r = Repl::boot().unwrap();
+    let prog = "src = 'try:\\n    try:\\n        pass\\n    except KeyError:\\n        pass\\nexcept ValueError:\\n    pass\\n'\nprint(id(compile(src, 'x', 'exec')))\n";
+    r.load_program(prog).unwrap();
+    let out = r.exec("run()", 600).unwrap().text;
+    let code = out.trim().parse::<u32>().unwrap_or_else(|_| panic!("{out}"));
+    let rd16 = |r: &mut Repl, a: u32| r.m.sys.read(a) as u32 | (r.m.sys.read(a + 1) as u32) << 8;
+    let t = code + rd16(&mut r, code + 26);
+    let n = rd16(&mut r, t);
+    assert!(n >= 4, "{n} entries");
+    for i in 0..n {
+        let parent = rd16(&mut r, t + 2 + 10 * i + 8);
+        assert!(parent == 0xFFFF || parent > i, "entry {i}'s parent {parent}");
+    }
+}

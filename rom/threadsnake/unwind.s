@@ -26,13 +26,25 @@
 ; ---- raising -----------------------------------------------------------------
 
 ; Raise the exception r0, fresh: its __context__ is the one being
-; handled (if another); then the unwind. The one place a context is set.
+; handled (if another), its traceback gets the running frame (where it
+; arrives first); then the unwind. The one place a context is set.
 ; Entry A16 I16, DBR = $FE. Never returns.
 ex_raise:
         lda r0
         sta f:ex_cur
         lda r0+2
         sta f:ex_cur+2
+        lda vm_fp+2             ; (on the traceback: the running frame,
+        beq @ctx0               ; at vm_ip)
+        lda vm_ip
+        sec
+        sbc vm_bc
+        sta m0
+        jsr ex_tb_add
+@ctx0:  lda f:ex_cur
+        sta r0
+        lda f:ex_cur+2
+        sta r0+2
         lda f:vm_exc+2          ; one is being handled (an object: not
         beq ex_unwind           ; None)
         cmp r0+2
@@ -83,7 +95,6 @@ ex_unwind:
         beq @unc                ; (no frame: compiling at >>>)
         jsr ex_find
         bcs @catch
-        jsr ex_tb_add           ; left: on the traceback
         ldy #FR_PREV+2
         lda [vm_fp],y
         beq @unc                ; the base frame: uncaught
@@ -104,10 +115,13 @@ ex_unwind:
         jsr gen_leave           ; (gens.s: and its resumer runs again)
         bra @next
 @plain: jsr ex_leave
-@next:  lda vm_ip               ; a caller: in its call
-        sec
+@next:  lda vm_ip               ; a caller: in its call, where the
+        sec                     ; exception arrives (on the traceback)
         sbc vm_bc
         dec a
+        sta m0
+        jsr ex_tb_add
+        lda m0
         bra @frame
 @unc:   jmp ex_uncaught
 @catch: ldy #6                  ; the entry's depth: the stack cut there
@@ -215,9 +229,11 @@ ex_leave:
         jmp gen_into            ; (gens.s: its registers, from FR_IP, FR_SP)
 
 ; The running frame, at instruction m0, onto ex_cur's traceback (a
-; tuple: (frame, line, the rest), the latest first): it is kept alive
-; while the exception is. Not for the MemoryError made at boot (there
-; may be no room).
+; tuple: (frame, line, the rest), the latest first), as the exception
+; arrives in it (CPython's rule: a re-raise adds nothing, so a frame's
+; line stays the raise's, not a finally's): it is kept alive while the
+; exception is. Not for the MemoryError made at boot (there may be no
+; room).
 ; Entry A16 I16; exit A16 I16. A, X, Y, t0, p0, p1, p2 clobbered.
 ex_tb_add:
         lda f:ex_cur
