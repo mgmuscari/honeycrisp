@@ -217,7 +217,12 @@ it, not a second mechanism.
     ValueError, TypeError, NameError, AttributeError, RuntimeError,
     RecursionError, NotImplementedError, StopIteration, AssertionError,
     MemoryError, KeyboardInterrupt, SyntaxError, EOFError, and TimeoutError
-    (P3's EXEC limit).
+    (P3's EXEC limit), plus UnboundLocalError (under NameError),
+    IndentationError (under SyntaxError), SystemError, and GeneratorExit
+    (under BaseException, not Exception, for U3's `close()`).
+  - StopIteration carries `.value`.
+  - RED tests include `except NameError` catching an unbound local
+    (mailbox #11).
   - **Every error site** makes the object: the `ts_raise` jumps, and also
     the 13 sites that print piecewise through `ts_err_begin`…`ts_err_end`.
     Those include binding TypeErrors, `int()`'s ValueError, attribute
