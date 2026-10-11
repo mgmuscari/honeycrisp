@@ -2130,6 +2130,10 @@ fn p6b_an_uncaught_error_at_the_prompt_pauses_f6_explains_and_ctrl_c_lets_it_go(
     assert_eq!((p.trigger, p.class.as_slice(), p.function.as_slice()), (trigger::UNCAUGHT, &b"ZeroDivisionError"[..], &b"f"[..]));
     for _ in 0..120 { m.run_frame(); }
     assert!(asked(&got).is_empty(), "no model call before F6");
+    // Mailbox #41: outside a session the guest waits, not at >>>, and says so.
+    let screen = honeycrisp::threadsnake::screen(&m);
+    assert!(screen.iter().any(|l| l.contains("Paused: ZeroDivisionError: division by zero in f, line")), "{}", screen.join("\n"));
+    assert!(screen.join(" ").contains("(F6: Pythia, Ctrl-C: let it go)"), "{}", screen.join("\n"));
     // F6: a session about the pause, explain only.
     let mut attach = start_pause_session(&mut m, 4, &p, None);
     assert_eq!(finish(&mut m, &mut attach, &end), SessionEnd::Done("f divides by its argument, and x is 0.".into()));
