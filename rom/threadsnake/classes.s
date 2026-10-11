@@ -2308,6 +2308,160 @@ cl_print_bound:
         sta t0+2
         rts
 
+; ---- getattr, hasattr, setattr, delattr (U4b, #18) -----------------------------
+
+; err_name = the name the str argument A of a builtin spells (interned:
+; a name no program has used yet becomes one); TypeError: attribute
+; name must be string, not 'int', when it isn't a str. t0 = it.
+; Entry A16 I16; exit A16 I16. A, X, Y, p1, p2 clobbered.
+ga_name:
+        jsr fc_arg
+        jsr fc_str_t0
+        bcs @str
+        lda t0
+        sta err_a
+        lda t0+2
+        sta err_a+2
+        ldx #ec_attrname & $FFFF
+        jml ts_raise_fc_l
+@str:   lda t0                  ; (its characters: +6)
+        clc
+        adc #6
+        sta p1
+        lda t0+2
+        sta p1+2
+        ldy #4
+        lda [t0],y
+        jsl ts_intern_l
+        sta err_name
+        rts
+
+; r0 = the attribute err_name of t0, as LOAD_ATTR gives it: a builtin
+; type's method bound to it, else its data (methods.s mt_data: an
+; instance's, a class's, a function's, ...; AttributeError).
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+ga_get:
+        lda err_name
+        jsl mt_find_l
+        cmp #$0000
+        bne @meth
+        jsl mt_data_l
+        rts
+@meth:  dec a                   ; the method cell, bound (op_load_attr's)
+        asl a
+        asl a
+        adc #C_METHOD
+        sta r0
+        stz r0+2
+        jmp cl_bind
+
+; The prelude function A (gn_load: compiled on first use) tail-called
+; with the tuple of this builtin's arguments (prelude.s <getattr3>,
+; <hasattr>).
+ga_tail:
+        pha
+        jsl gn_load_l
+        lda bi_argc
+        jsl tp_new_l
+        ldy #0                  ; the arguments, copied
+@c:     tya
+        lsr a
+        lsr a
+        cmp bi_argc
+        bcs @done
+        lda [bi_args],y
+        pha
+        tya
+        clc
+        adc #8
+        tax
+        pla
+        phy
+        txy
+        sta [p0],y
+        ply
+        iny
+        iny
+        lda [bi_args],y
+        pha
+        tya
+        clc
+        adc #8
+        tax
+        pla
+        phy
+        txy
+        sta [p0],y
+        ply
+        iny
+        iny
+        bra @c
+@done:  lda p0
+        sta r0
+        lda p0+2
+        sta r0+2
+        pla
+        jsl bi_tail_l
+        rts
+
+; getattr(o, name[, default]).
+bi_getattr:
+        ldx #2
+        ldy #3
+        jsl bi_nargs_l
+        lda #1
+        jsr ga_name
+        lda bi_argc
+        cmp #3
+        bne @two
+        lda #PL_GETATTR3        ; with a default: AttributeError caught,
+        jmp ga_tail             ; in bytecode (prelude.s)
+@two:   lda #0
+        jsr fc_arg
+        jmp ga_get
+
+; hasattr(o, name): getattr's AttributeError caught (prelude.s).
+bi_hasattr:
+        ldx #2
+        ldy #2
+        jsl bi_nargs_l
+        lda #1
+        jsr ga_name
+        lda #PL_HASATTR
+        jmp ga_tail
+
+; setattr(o, name, value).
+bi_setattr:
+        ldx #3
+        ldy #3
+        jsl bi_nargs_l
+        lda #1
+        jsr ga_name
+        lda #2
+        jsr fc_arg
+        lda t0
+        sta t1
+        lda t0+2
+        sta t1+2
+        lda #0
+        jsr fc_arg
+        jsl ts_setattr_l
+        jsl ret_none_l
+        rts
+
+; delattr(o, name).
+bi_delattr:
+        ldx #2
+        ldy #2
+        jsl bi_nargs_l
+        lda #1
+        jsr ga_name
+        lda #0
+        jsr fc_arg
+        jsl ts_delattr_l
+        jsl ret_none_l
+        rts
+
 ; ---- its messages (#13: in $FC, raised through ts_raise_fc_l, printed
 ; through ts_puts_fc) -------------------------------------------------------
 ec_clsattr: .byte "AttributeError: type object ",7," has no attribute '",1,"'",0
@@ -2343,3 +2497,4 @@ ec_main: .byte "__main__.",0
 ec_objat: .byte " object at 0x",0
 ec_bound: .byte "<bound method ",0
 ec_of:  .byte " of ",0
+ec_attrname: .byte "TypeError: attribute name must be string, not '",2,"'",0

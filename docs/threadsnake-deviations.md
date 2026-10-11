@@ -354,6 +354,14 @@ gets CPython's own TypeError). Pinned by
 `TypeError: a class has at most 63 bases in Threadsnake`. CPython has no
 such limit. Not pinned by the oracle (a test would need 64 classes).
 
+## getattr() and its kin intern the name they're given
+
+`getattr`, `hasattr`, `setattr` and `delattr` make the str they're given
+a name (as the compiler does for `x.name`), so each distinct attribute
+name a program spells at run time takes a place among the 1,024 names
+("At most 1024 names" above). CPython has no such table. Not pinned
+by the oracle (a test would need a thousand names).
+
 ## Not pinned by the oracle (the REPL, not the language)
 
 - The REPL continues with `...` after a line ending in `:` (until an

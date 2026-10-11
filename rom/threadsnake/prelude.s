@@ -84,6 +84,7 @@ gl_src:
         .word gl_filter & $FFFF
         .word gl_callit & $FFFF
         .word gl_mro & $FFFF
+        .word gl_getattr3 & $FFFF, gl_hasattr & $FFFF
         .assert * - gl_src = (PL_LAST + 1 - PL_VIA) * 2, "a generator helper without its source"
 gl_via:
         .byte "def <via>(*a, **k):",10
@@ -186,6 +187,23 @@ gl_filter:
 gl_mro:                         ; (classes.s: C.mro(), bound to C)
         .byte "def <mro>(v):",10
         .byte "    return [x for x in v.__mro__]",10
+        .byte 0
+gl_getattr3:                    ; (classes.s: getattr(o, n, default))
+        .byte "def <getattr3>(a):",10
+        .byte "    v, n, s = a",10
+        .byte "    try:",10
+        .byte "        return getattr(v, n)",10
+        .byte "    except AttributeError:",10
+        .byte "        return s",10
+        .byte 0
+gl_hasattr:                     ; (hasattr(o, n))
+        .byte "def <hasattr>(a):",10
+        .byte "    v, n = a",10
+        .byte "    try:",10
+        .byte "        getattr(v, n)",10
+        .byte "    except AttributeError:",10
+        .byte "        return False",10
+        .byte "    return True",10
         .byte 0
 gl_callit:
         .byte "def <callit>(a):",10

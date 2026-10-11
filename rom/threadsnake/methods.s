@@ -804,13 +804,26 @@ op_store_attr:
         ldy #1
         lda [vm_ip],y
         sta err_name
+        jsr ts_setattr
+        lda vm_sp
+        sec
+        sbc #8
+        sta vm_sp
+        jmp vm_next3
+
+; x.name = v: t0 = x, t1 = v, name err_name (both rooted by the caller:
+; STORE_ATTR's stack, setattr()'s arguments). A class and an instance:
+; classes.s; a function keeps it in its own dict; the builtin types
+; refuse, in CPython's words.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+ts_setattr:
         jsr ts_type
         cmp #TY_CLASS
         beq @cs
         cmp #TY_INST
         bne @nc
 @cs:    jsl cl_setattr_l        ; (classes.s; t1 = v)
-        bra @done
+        rts
 @nc:    cmp #TY_FUNC
         bne @no
         lda err_name            ; __name__ must be a str
@@ -821,21 +834,18 @@ op_store_attr:
         cmp #TY_STR
         bne @nstr
         jsr ts_swap01
-@any:   jsr fn_dict             ; (t3 = its dict)
+@any:   lda t1+2                ; (the value, kept)
+        pha
+        lda t1
+        pha
+        jsr fn_dict             ; (t3 = its dict)
         jsr fn_key              ; t0 = the name as a str, held
-        jsr vm_peek2            ; t1 = v
-        lda t0                  ; (vm_peek2: t0 = v, t1 = x)
+        pla
         sta t1
-        lda t0+2
+        pla
         sta t1+2
-        jsr fn_held_key
         jsr ht_add
-        jsr gc_drop
-@done:  lda vm_sp
-        sec
-        sbc #8
-        sta vm_sp
-        jmp vm_next3
+        jmp gc_drop
 @no:    jmp mt_noset
 @nstr:  ldx #e_namestr & $FFFF
         jmp ts_raise
@@ -846,14 +856,20 @@ op_delete_attr:
         ldy #1
         lda [vm_ip],y
         sta err_name
+        jsr ts_delattr
+        jsr vm_drop
+        jmp vm_next3
+
+; del x.name: t0 = x (rooted by the caller), name err_name.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+ts_delattr:
         jsr ts_type
         cmp #TY_CLASS
         beq @cd
         cmp #TY_INST
         bne @nc
 @cd:    jsl cl_delattr_l        ; (classes.s)
-        jsr vm_drop
-        jmp vm_next3
+        rts
 @nc:    cmp #TY_FUNC
         bne @no
         lda err_name            ; (__name__ cannot go)
@@ -872,9 +888,7 @@ op_delete_attr:
         jsr fn_key
         jsr ht_del
         bcc @none
-        jsr gc_drop
-        jsr vm_drop
-        jmp vm_next3
+        jmp gc_drop
 @none:  ldx #e_noattr & $FFFF
         jmp ts_raise
 @no:    jmp mt_noset

@@ -836,6 +836,18 @@ the lead.
       to the class (PL_MRO; the helpers now end at PL_LAST).
     - Builtin bases other than object stay a TypeError until U15 and
       U17.
+- **U4b. getattr, hasattr, setattr, delattr (#18), as built:**
+  - `setattr` and `delattr` call the writers STORE_ATTR and DELETE_ATTR
+    use, factored out of the handlers (methods.s `ts_setattr`,
+    `ts_delattr`). So #15.2's epoch bump at the class-dict writers covers
+    them.
+  - Two-argument `getattr` is LOAD_ATTR's lookup (`ga_get`: a builtin
+    type's method bound, else `mt_data`).
+  - `getattr` with a default, and `hasattr`, need AttributeError caught,
+    so they tail-call prelude.s's `<getattr3>` and `<hasattr>`, compiled
+    on first use, with their arguments as one tuple (`bi_tail`).
+  - The name a program passes is interned (a deviations-doc line).
+  - Pins: `class_getattr.py`, and the verifier's u3_inst.py.
 - **U5. `super()`.**
   - Zero-argument `super()` uses an implicit `__class__` cell. Any
     function in a class body that names `super` or `__class__` gets it as

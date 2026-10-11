@@ -192,6 +192,13 @@ ts_puts_fd:
         THUNK bxv_mkclass, bi_mkclass_l
         THUNK bxv_object, bi_object_l
         THUNK bxv_issubclass, bi_issubclass_l
+        THUNK bxv_getattr, bi_getattr_l
+        THUNK bxv_hasattr, bi_hasattr_l
+        THUNK bxv_setattr, bi_setattr_l
+        THUNK bxv_delattr, bi_delattr_l
+        LONG mt_find_l, mt_find
+        LONG ts_setattr_l, ts_setattr
+        LONG ts_delattr_l, ts_delattr
         LONG ty_is_type_l, ty_is_type
         LONG gn_load_l, gn_load
         LONG dm_copy_l, dm_copy
@@ -381,3 +388,7 @@ ts_truth_l:
         LONG cl_isa_l, cl_isa
         LONG bi_issubclass_l, bi_issubclass
         LONG bi_type3_l, bi_type3
+        LONG bi_getattr_l, bi_getattr
+        LONG bi_hasattr_l, bi_hasattr
+        LONG bi_setattr_l, bi_setattr
+        LONG bi_delattr_l, bi_delattr

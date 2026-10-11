@@ -335,6 +335,7 @@ bi_names:
         .byte 6,"<orig>", 7,"<isgen>", 11,"<unpackerr>", 8,"<ziperr>" ; (gens.s)
         .byte 3,"map", 6,"filter", 10,"breakpoint"
         .byte 6,"object", 9,"<mkclass>", 10,"issubclass" ; (classes.s)
+        .byte 7,"getattr", 7,"hasattr", 7,"setattr", 7,"delattr"
 ; ...then the names of methods and of the attributes and keyword arguments
 ; builtins know (methods.s: MT_FIRST + j is the j-th).
 mt_names:
@@ -363,7 +364,7 @@ mt_names:
 ; (mailbox #87)
         .byte 5,"<all>", 5,"<any>", 8,"<callit>", 11,"<enumerate>", 8,"<filter>", 4,"<in>"
         .byte 6,"<list>", 5,"<map>", 7,"<notin>", 8,"<unpack>", 5,"<via>", 5,"<zip>"
-        .byte 5,"<mro>"
+        .byte 5,"<mro>", 10,"<getattr3>", 9,"<hasattr>"
         .byte 4,"args", 1,"f", 1,"i", 3,"its", 1,"j", 1,"n"
         .byte 3,"out", 3,"row", 1,"s", 1,"v"
         .byte 0

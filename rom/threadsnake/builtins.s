@@ -27,6 +27,8 @@ bi_table:
         .word bxv_breakpoint & $FFFF    ; (pause.s)
         .word bxv_object & $FFFF, bxv_mkclass & $FFFF ; (classes.s)
         .word bxv_issubclass & $FFFF
+        .word bxv_getattr & $FFFF, bxv_hasattr & $FFFF, bxv_setattr & $FFFF
+        .word bxv_delattr & $FFFF
         .assert * - bi_table = BI_N * 2, "a builtin without a routine"
 ; Per builtin: 1 when it takes keyword arguments (methods.s kw_get).
 bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
@@ -36,6 +38,7 @@ bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
         .byte 0, 0, 0, 0, 0, 0
         .byte 0
         .byte 0, 0, 0           ; object, <mkclass>, issubclass
+        .byte 0, 0, 0, 0        ; getattr, hasattr, setattr, delattr
         .assert * - bi_kwok = BI_N, "a builtin without its keyword flag"
 
 
@@ -857,6 +860,7 @@ is_types:
         .byte 0, 0, 0, 0, 0, 0
         .byte 0
         .byte IS_OBJECT, 0, 0   ; object, <mkclass>, issubclass
+        .byte 0, 0, 0, 0        ; getattr, hasattr, setattr, delattr
         .assert * - is_types = BI_N, "a builtin without its isinstance type"
 
 ; repr(x): a new str of what printing x's repr prints. restartable, as
