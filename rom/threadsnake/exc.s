@@ -679,3 +679,193 @@ co_line:
         bra @l
 @x:     lda m1+2
         rts
+
+; ---- generators: throw() and close() (T3 U3; here, cold, from gens.s:
+; mailbox #40) ------------------------------------------------------------------
+
+; The generator just resumed (vm_fp) is thrown the exception t1. Stopped
+; in a yield from over a generator (at its jump back to the SEND), that
+; one is thrown it instead, as CPython's gen_throw does, and so on
+; inward; else it is raised here.
+; Entry A16 I16 (from gens.s gen_resume); exit: to vm_next (or a raise).
+gen_throw_in:
+        lda [vm_ip]
+        and #$00FF
+        cmp #OP_JUMP
+        bne @here
+        ldy #1
+        lda [vm_ip],y
+        clc
+        adc vm_bc
+        sta p2
+        lda vm_ip+2
+        sta p2+2
+        lda [p2]
+        and #$00FF
+        cmp #OP_SEND
+        bne @here
+        lda p2
+        pha
+        lda vm_sp               ; [it]: a generator?
+        sec
+        sbc #4
+        sta p0
+        lda vm_sp+2
+        sta p0+2
+        lda [p0]
+        sta t0
+        ldy #2
+        lda [p0],y
+        sta t0+2
+        jsl ts_type_l
+        ply
+        cmp #TY_GEN
+        bne @here
+        tya                     ; at the SEND, as op_send leaves it
+        sta vm_ip
+        clc
+        adc #3
+        sec
+        sbc vm_co
+        ldy #FR_IP
+        sta [vm_fp],y
+        lda vm_sp
+        sec
+        sbc vm_fp
+        ldy #FR_SP
+        sta [vm_fp],y
+        ldy #GN_FRAME+2         ; (it's suspended there, so started)
+        lda [t0],y
+        beq @here
+        lda #GM_SEND|GM_THROW
+        jml gen_resume_l
+@here:  lda t1
+        sta r0
+        lda t1+2
+        sta r0+2
+        jml ex_raise_l
+
+; The unwinder (unwind.s) left the generator p2, finished, for its
+; resumer (vm_fp now), by the exception ex_cur. Resumed by close() and
+; that's the GeneratorExit: close() returns None. A StopIteration out
+; of it is RuntimeError, from it (PEP 479), but out of the prelude's
+; (CPython's are native, and let it through). Else nothing.
+; Entry A16 I16; exit A16 I16 (or on: vm_next, a raise). A, X, Y, p1,
+; p2 clobbered.
+gen_raised:
+        ldy #GN_CODE
+        lda [p2],y
+        sta p1
+        iny
+        iny
+        lda [p2],y
+        sta p1+2
+        ldy #GN_STATE
+        lda [p2],y
+        and #$FF00
+        pha
+        lda f:ex_cur
+        sta p2
+        lda f:ex_cur+2
+        sta p2+2
+        ldy #EX_CLASS
+        lda [p2],y
+        ply
+        cpy #GM_CLOSE*256
+        bne @stop
+        cmp #C_EXC+4*EX_GENEXIT
+        bne @x
+        lda #$0000              ; close() returns None
+        sta f:ex_cur
+        sta f:ex_cur+2
+        lda vm_s0
+        tcs
+        lda #C_NONE
+        sta r0
+        stz r0+2
+        jsl vm_push_r0_l
+        jml vm_next_l
+@stop:  cmp #C_EXC+4*EX_STOP
+        bne @x
+        jsl ex_hidden_l         ; (unwind.s)
+        bcs @x
+        lda #EXM_CAUSE
+        sta f:ex_mkf
+        ldx #e_genstop & $FFFF
+        jml ts_raise_l
+@x:     rts
+
+; generator.throw(e): e (a class: called) raised where the generator
+; stopped (gen_throw_in); for one not started or finished, here, the
+; generator finished. (Only the one-argument form: the others are
+; deprecated.)
+gm_throw:
+        jsl mt_one_l
+        lda #1
+        jsr fc_arg
+        jsr ex_inst             ; (r0 = it)
+        bcs @exc
+        lda t0
+        sta err_a
+        lda t0+2
+        sta err_a+2
+        ldx #e_throwtype & $FFFF
+        jml ts_raise_l
+@exc:   lda #GM_NEXT
+        jsr gm_thrown
+        bcs @x
+        jsl ts_clear_native_l   ; not running: raised here (the native
+        lda vm_s0               ; work abandoned, the VM's stack)
+        tcs
+        jml ex_raise_l
+@x:     rts
+
+; generator.close(): GeneratorExit raised where it stopped; None, or what
+; it returned (3.13). One not started or finished is finished: None.
+gm_close:
+        jsl mt_none_l
+        lda #C_EXC+4*EX_GENEXIT
+        sta t0
+        stz t0+2
+        jsr ex_inst
+        lda #GM_CLOSE
+        jsr gm_thrown
+        bcs @x
+        jsl ret_none_l
+@x:     rts
+
+; Resume the generator (argument 0) in mode A to be thrown r0 (vm_tail
+; resumes it: gen_call), carry set; carry clear when it isn't suspended
+; (not started: finished now; or finished). Running: ValueError.
+; Entry A16 I16; exit A16 I16. A, Y, t0 clobbered.
+gm_thrown:
+        ora #GM_THROW
+        sta f:gn_mode
+        lda #0
+        jsr fc_arg
+        ldy #GN_FRAME+2
+        lda [t0],y
+        beq @no
+        ldy #GN_STATE
+        lda [t0],y
+        bit #GS_RUNNING
+        beq @idle
+        ldx #e_genrunning & $FFFF
+        jml ts_raise_l
+@idle:  bit #GS_STARTED
+        beq @fin
+        lda t0                  ; (vm_done: vm_tail resumes it)
+        sta f:tc_fn
+        lda t0+2
+        sta f:tc_fn+2
+        sec
+        rts
+@fin:   lda #$0000              ; not started: its frame goes
+        ldy #GN_FRAME
+        sta [t0],y
+        iny
+        iny
+        sta [t0],y
+@no:    clc
+        rts
+

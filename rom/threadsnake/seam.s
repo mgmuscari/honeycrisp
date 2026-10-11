@@ -144,6 +144,8 @@ ts_puts_fd:
         LONG ts_print_repr_l, ts_print_repr
         LONG ts_putc_l, ts_putc
         LONG ts_puts_l, ts_puts
+        LONG ex_hidden_l, ex_hidden
+        LONG ts_clear_native_l, ts_clear_native
 ; ---- into $FE, for pause.s (bank $FC, P6) -----------------------------------------
 
 ; Entry A16 I16; exit A16 I16; as the routine each calls.
@@ -229,6 +231,10 @@ ts_truth_l:
         THUNK bxv_prelude, bi_prelude_l
         THUNK bxv_detach, bi_detach_l
 
+; mt_tab's entries for a generator's throw() and close() (in $FC, exc.s).
+        THUNK gmv_throw, gm_throw_l
+        THUNK gmv_close, gm_close_l
+
 ; ---- bank $FC: strings.s, the str methods ------------------------------------
 
         .org $FC0000
@@ -289,6 +295,9 @@ ts_truth_l:
         LONG bi_mmempty_l, bi_mmempty
         LONG bi_prelude_l, bi_prelude
         LONG bi_detach_l, bi_detach
+        LONG gm_throw_l, gm_throw
+        LONG gm_close_l, gm_close
+        LONG gen_raised_l, gen_raised
         LONG ex_make_l, ex_make
         LONG ex_print_line_l, ex_print_line
         LONG ex_print_str_l, ex_print_str

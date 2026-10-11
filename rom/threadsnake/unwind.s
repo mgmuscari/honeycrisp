@@ -67,6 +67,11 @@ ex_raise:
         bra @go
 @go:    jsl px_filter_l         ; (pause.s: a CATCH filter's pause)
         jmp ex_unwind
+; ex_raise for $FC (exc.s): DBR = $FE. Never returns.
+ex_raise_l:
+        phk
+        plb
+        jmp ex_raise
 ; Raise the exception r0 again, as it is (RERAISE, a bare raise, a
 ; finally's end): no new context. The one place a re-raise starts.
 ; Entry A16 I16. Never returns.
@@ -123,7 +128,7 @@ ex_unwind:
         bne @plain
         lda #0
         jsr gen_leave           ; (gens.s: and its resumer runs again)
-        jsr gen_raised          ; (close()'s end, PEP 479)
+        jsl gen_raised_l        ; (exc.s: close()'s end, PEP 479)
         bra @next
 @plain: jsr ex_leave
 @next:  lda vm_ip               ; a caller: in its call, where the

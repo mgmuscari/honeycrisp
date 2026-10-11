@@ -294,9 +294,9 @@ mt_tab: .byte MR_LIST, J_APPEND
         .byte MR_GEN, J_SEND
         .word gm_send & $FFFF
         .byte MR_GEN, J_CLOSE
-        .word gm_close & $FFFF
+        .word gmv_close & $FFFF
         .byte MR_GEN, J_THROW
-        .word gm_throw & $FFFF
+        .word gmv_throw & $FFFF
 mt_tab_end:
 MT_K       = (mt_tab_end - mt_tab) / 4
 
