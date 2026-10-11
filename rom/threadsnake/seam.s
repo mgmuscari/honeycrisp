@@ -157,6 +157,7 @@ ts_puts_fd:
         LONG ts_putname_l, ts_putname
         LONG str_cstr_l, str_cstr
         LONG ts_str_cap_l, ts_str_cap
+        LONG py_agent_code_l, py_agent_code
 ; ts_truth's answer is Z: A = 0 and Z set when false, A = 1 when true.
 ts_truth_l:
         phb

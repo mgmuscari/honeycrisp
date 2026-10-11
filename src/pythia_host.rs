@@ -250,12 +250,18 @@ pub fn reset(m: &mut Machine, session: Option<u8>) {
 /// the host never reads the mailbox; the session's end comes from the
 /// backend, a KILL from `killed`. Watch the attach with the returned
 /// `AttachWatch`, once a frame.
+///
+/// A card still busy with the last session (its final frame not taken
+/// yet) would refuse the start silently (mailbox #46): the start then
+/// waits, checked each tick, up to BUSY_WAIT_FRAMES (mailbox #53).
 pub fn start_palimpsest(m: &mut Machine, slot: u8, goal: &str) -> AttachWatch {
-    request(m, slot, op::PROMPT, goal.as_bytes());
-    request(m, slot, op::AGENT, b"");
-    if let Some(c) = m.sys.slots[slot as usize].as_mut() { c.request_attach(); }
-    AttachWatch::default()
+    let mut w = AttachWatch { pending: Some((goal.to_string(), 0)), ..AttachWatch::default() };
+    w.start_if_free(m, slot);
+    w
 }
+
+/// Frames a start waits for the card to finish the last session (~2 s).
+pub const BUSY_WAIT_FRAMES: u32 = 120;
 
 /// Frames the driver has, once the attach is taken, to answer its first
 /// proposal (the agent's first look is posted at once). The first use
@@ -279,6 +285,8 @@ pub enum Attach {
 /// Follows an attach from request to a serving driver.
 #[derive(Default)]
 pub struct AttachWatch {
+    /// A start waiting for the card to be free: its goal, and frames waited.
+    pending: Option<(String, u32)>,
     /// Frames since the request was taken, and the verdicts the card had
     /// logged by then.
     taken: Option<(u32, usize)>,
@@ -286,9 +294,28 @@ pub struct AttachWatch {
 }
 
 impl AttachWatch {
+    /// Send the start (PROMPT, AGENT, the attach request) once the card
+    /// isn't busy with a session.
+    fn start_if_free(&mut self, m: &mut Machine, slot: u8) {
+        let Some((goal, _)) = &self.pending else { return };
+        if card_busy(m, slot) { return; }
+        request(m, slot, op::PROMPT, goal.as_bytes());
+        request(m, slot, op::AGENT, b"");
+        if let Some(c) = m.sys.slots[slot as usize].as_mut() { c.request_attach(); }
+        self.pending = None;
+    }
+
     /// Call once a frame while the session runs.
     pub fn tick(&mut self, m: &mut Machine, slot: u8) -> Attach {
         if self.serving { return Attach::Serving; }
+        if self.pending.is_some() {
+            self.start_if_free(m, slot);
+            if let Some((_, waited)) = &mut self.pending {
+                *waited += 1;
+                return if *waited >= BUSY_WAIT_FRAMES { Attach::Abandoned } else { Attach::Waiting };
+            }
+            return Attach::Waiting;
+        }
         let dev = 0xC080 + 0x10 * slot as u32;
         let verdicts = card(m, slot).map_or(0, |p| p.audit().entries().iter()
             .filter(|e| matches!(e, crate::slot::pythia::AuditEntry::Verdict { .. })).count());
@@ -526,6 +553,12 @@ pub fn grant(m: &mut Machine, slot: u8, caps: u8) -> Result<u8, String> {
         m.sys.write(dev + 8, caps);
         m.sys.read(dev + 8)
     }))
+}
+
+/// Whether `slot`'s card says a session runs (STATUS b5 BUSY).
+pub fn card_busy(m: &mut Machine, slot: u8) -> bool {
+    let dev = 0xC080 + 0x10 * slot as u32;
+    with_card(m, slot, |m| m.sys.read(dev)) & crate::slot::pythia::status::BUSY != 0
 }
 
 /// The pause `slot`'s card holds (the guest's last PAUSED note), if any.
@@ -1823,5 +1856,27 @@ mod tests {
         hand_back(&mut m, Target::Palimpsest);
         assert!(m.agent_keys.is_none(), "Palimpsest's driver needs no host input");
     }
-}
 
+    #[test]
+    fn a_start_waits_while_the_card_is_busy_then_goes_or_gives_up() {
+        // Mailbox #53: a busy card would refuse it silently (#46).
+        use crate::slot::pythia::backend::Request;
+        let (mut m, got) = debug_machine();
+        request(&mut m, 4, op::AGENT, b""); // the last session, not yet over
+        got.lock().unwrap().clear();
+        let mut w = start_palimpsest(&mut m, 4, "next");
+        assert!(got.lock().unwrap().is_empty(), "held while busy");
+        assert_eq!(w.tick(&mut m, 4), Attach::Waiting);
+        request(&mut m, 4, op::CANCEL, b""); // the last session ends
+        got.lock().unwrap().clear();
+        assert_eq!(w.tick(&mut m, 4), Attach::Waiting);
+        let asked = got.lock().unwrap().clone();
+        assert!(asked.contains(&Request::Prompt(b"next".to_vec())) && asked.contains(&Request::Agent), "{asked:?}");
+        // A card that stays busy: given up after the cap.
+        let (mut m, _) = debug_machine();
+        request(&mut m, 4, op::AGENT, b"");
+        let mut w = start_palimpsest(&mut m, 4, "never");
+        let n = (0..BUSY_WAIT_FRAMES + 5).position(|_| w.tick(&mut m, 4) == Attach::Abandoned);
+        assert_eq!(n, Some(BUSY_WAIT_FRAMES as usize - 1));
+    }
+}

@@ -287,7 +287,15 @@ PY_CATCH   = 16             ; (names) the CATCH filter: True, or None
 PY_EXERR   = 17             ; (e) the ExecResult of an EXEC e ended
 PY_OPS     = 18
 
-bi_py:  lda bi_argc
+; Gate 1 (mailbox #46): while an agent's code runs (builtins.s
+; py_agent_code), every <py> call is refused, so its code can't reach the
+; driver (ask(), agent(), serve(), state() or any later one) by any path.
+bi_py:  jsl py_agent_code_l     ; (A survives the veneer; Z doesn't)
+        cmp #0
+        beq @ok
+        ldx #e_pydrv & $FFFF
+        jml ts_raise_l
+@ok:    lda bi_argc
         beq @bad
         lda #0
         jsr fc_arg
@@ -426,13 +434,8 @@ pe_go:  pha
         lda #$0000
         ldy #4
         sta [p2],y
-        lda #$0000              ; (30 s from here: vm_poll)
+        lda #$0000              ; (30 s from its code's start: vm_poll)
         sta f:py_ticks
-        lda #$0001              ; from here to PYDONE
-        sta f:py_inexec
-        lda ts_flags
-        ora #TSF_PYCAP
-        sta ts_flags
         lda bi_argc             ; a pause's frame (P6: pause.s), or
         cmp #4                  ; the session's globals
         bcc @glob
@@ -464,6 +467,11 @@ pe_go:  pha
         lda #$0000              ; (compiled: no frame for the next)
         sta f:cp_frame
         sta f:cp_frame+2
+        lda #$0001              ; its code runs from here to PYDONE (a
+        sta f:py_inexec         ; compile error is the driver's to catch,
+        lda ts_flags            ; with <py> open to it: Gate 1, #46)
+        ora #TSF_PYCAP
+        sta ts_flags
         jmp ex_tail
 
 ; (repr or None): the result's data, an ExecResult: the capture (cut to

@@ -2307,3 +2307,46 @@ fn p6_a_soft_reset_from_agent_code_ends_the_session_on_both_sides() {
     let mut next = start_palimpsest(&mut m, 4, "set y");
     assert_eq!(finish(&mut m, &mut next, &end), SessionEnd::Done("y is set.".into()));
 }
+
+/// Mailbox #53: a follow-up started in the frame the last session's end is
+/// seen (the card may not have taken that session's final frame yet, so it's
+/// still busy) waits for the card, then serves; it's never refused.
+#[test]
+fn p6_a_follow_up_started_the_frame_a_session_ends_is_served() {
+    let _serial = serial();
+    use honeycrisp::pythia_host::start_palimpsest;
+    use honeycrisp::slot::pythia::http::{Http, SessionEnd};
+    let (url, _got) = scripted_server(vec![
+        reply("exec", &["x = 1"]),
+        reply("done", &["x is set."]),
+        reply("eval", &["x"]),
+        reply("done", &["x is still 1."]),
+    ]);
+    let http = Http::new(&url, "m").with_palimpsest();
+    let end = http.session_end();
+    let card = Pythia::with_backend(4, Box::new(http));
+    let audit = card.audit();
+    let mut m = Machine::new(honeycrisp::rom::image().unwrap(), 18);
+    m.sys.insert_card(4, Box::new(card));
+    m.reset();
+    let mut first = start_palimpsest(&mut m, 4, "set x to 1");
+    // Wait between frames, so the session's end is seen while its last
+    // frame (TOKENS) still waits to be pumped: the card is still busy.
+    let t = std::time::Instant::now();
+    loop {
+        assert!(t.elapsed().as_secs() < 60, "no end");
+        m.run_frame();
+        let _ = first.tick(&mut m, 4);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        if let Some(e) = end.lock().unwrap().take() { assert_eq!(e, SessionEnd::Done("x is set.".into())); break; }
+    }
+    // Usually the card is still busy here (the race this covers; before #53
+    // the follow-up was refused and abandoned). Timing may let the last
+    // frame through first; either way the follow-up must serve. The waiting
+    // itself is pinned exactly in pythia_host's
+    // a_start_waits_while_the_card_is_busy_then_goes_or_gives_up.
+    // No frame between: the follow-up starts at once.
+    let mut second = start_palimpsest(&mut m, 4, "is x still set?");
+    assert_eq!(finish(&mut m, &mut second, &end), SessionEnd::Done("x is still 1.".into()));
+    assert!(!audit.entries().iter().any(|e| matches!(e, AuditEntry::BusyRefused { .. })), "{:?}", audit.entries());
+}

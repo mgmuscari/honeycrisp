@@ -910,6 +910,26 @@ fn an_agents_finally_cant_run_the_program_after_ctrl_c() {
     assert!(!screen(&r.m).iter().any(|l| l.contains("PROGRAM RAN")), "{}", screen(&r.m).join("\n"));
 }
 
+/// Mailbox #46, Gate 1: agent code can't reach the driver. Every <py>
+/// call while py_agent_code holds is a RuntimeError, so ask(), agent()
+/// and serve() from an EXEC fail at once: no model request reaches the
+/// card, and the session goes on.
+#[test]
+fn agent_code_cant_call_the_driver() {
+    let tried = |call: &str| exec(&format!("try:\n    {call}\nexcept RuntimeError as e:\n    print(e)"));
+    let (mut r, seen, _audit) = driving(vec![tried("pythia().ask('x')"), tried("pythia().agent('g')"),
+        tried("pythia().serve()"), eval("6 * 7")], "pythia().serve()");
+    run_until(&mut r, 4000, |_| results(&seen).len() >= 4);
+    let res = results(&seen);
+    for i in 0..3 {
+        let e = ExecResult::decode(&res[i].2).unwrap();
+        assert_eq!((res[i].1, e.output.as_slice()), (0, &b"pythia() drives the session: not inside an agent's exec\n"[..]), "{i}: {e:?}");
+    }
+    assert_eq!(ExecResult::decode(&res[3].2).unwrap().repr, b"42", "the session went on");
+    let reqs = seen.lock().unwrap().clone();
+    assert!(!reqs.iter().any(|q| matches!(q, Request::Prompt(_) | Request::Generate | Request::Agent)), "{reqs:?}");
+}
+
 fn cont() -> Action {
     Action::Steer { act: SteerAct::Continue, frame: 0, source: vec![] }
 }

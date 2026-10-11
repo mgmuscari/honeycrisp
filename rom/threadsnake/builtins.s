@@ -358,7 +358,8 @@ bi_monitor:
 
 ; Z clear while an agent's code runs: its EXEC or EVAL (py_inexec), or
 ; what's left of it after the user's Ctrl-C (py_stop, #37's grace), so
-; it can't take the machine (run(), monitor()) on the way out (#38).
+; it can't take the machine (run(), monitor()) or reach the driver
+; (pythia.s <py>, mailbox #46) on the way out (#38).
 ; Entry A16 I16; exit A16 I16. A clobbered.
 py_agent_code:
         lda f:py_inexec

@@ -2010,3 +2010,4 @@ e_comparg1: .byte "TypeError: compile() arg 1 must be a string, bytes or AST obj
 e_pythiaargs: .byte "TypeError: pythia() takes no arguments (",5," given)",0
 e_pyop: .byte "SystemError: <py>: no such operation",0
 e_nocard: .byte "RuntimeError: no Pythia card in slot 4",0
+e_pydrv: .byte "RuntimeError: pythia() drives the session: not inside an agent's exec",0
