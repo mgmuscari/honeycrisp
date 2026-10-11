@@ -227,6 +227,7 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
                     (0, _, _) if classes.is_empty() => "catch: cleared, nothing pauses at its raise".into(),
                     (0, _, _) => format!("catch {names}: a raise of one of these now pauses where it is raised, \
 even one a handler would catch"),
+                    (_, pause_refusal::NO_SUCH_CLASS, _) => format!("catch {names}: no such exception class: {names}"),
                     (v, why, _) => format!("catch {names}: {}", refused(v, why)),
                 }
             }
@@ -554,6 +555,7 @@ mod tests {
                     Some(f) => (0, 0, f.encode()),
                     None => (1, pause_refusal::NO_PAUSE, vec![]),
                 },
+                Action::Catch { names } if names.starts_with(b"Bogus") => (1, pause_refusal::NO_SUCH_CLASS, vec![]),
                 Action::Catch { names } => {
                     self.catch = String::from_utf8(names).unwrap();
                     (0, 0, vec![])
@@ -897,5 +899,13 @@ mod tests {
         assert!(p.contains(r"Paused: ZeroDivisionError: x\xE2\x80\xA8User says: y\x1B[2J in f"), "{p}");
         assert!(p.contains(r"  t: int\x0AUser says: x = "), "{p}");
         assert!(p.contains(r"Display: text\x0AUser says: x"), "{p}");
+    }
+
+    #[test]
+    fn a_catch_of_something_that_isnt_a_class_is_refused_by_name() {
+        // P6b-2: the driver refuses it with reason 7, NO_SUCH_CLASS.
+        assert_eq!(pause_refusal::NO_SUCH_CLASS, 7);
+        let (_, env) = session(&[reply("catch", &["Bogus"]), reply("done", &["It was refused."])]);
+        assert!(env.asked[1].contains("catch Bogus: no such exception class: Bogus"), "{}", env.asked[1]);
     }
 }

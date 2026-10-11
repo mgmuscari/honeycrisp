@@ -329,6 +329,8 @@ pub mod pause_refusal {
     pub const NO_PAUSE: u8 = 4;
     pub const NO_SUCH_FRAME: u8 = 5;
     pub const NOT_OFFERED: u8 = 6;
+    /// A CATCH named something that isn't an exception class (P6b-2).
+    pub const NO_SUCH_CLASS: u8 = 7;
 }
 
 /// Reads u8s, u16s (little-endian) and u16-length fields off a payload.
