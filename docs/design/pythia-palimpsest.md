@@ -539,7 +539,8 @@ stack can be 900 deep; `GLOBALS` = `$FFFF`.
   3 a catch filter.
 - RESULT value 1 = PAUSED, for EXEC, EVAL and STEER.
 - Driver refusals (a denied verdict's value): 4 NO_PAUSE, 5
-  NO_SUCH_FRAME, 6 NOT_OFFERED.
+  NO_SUCH_FRAME, 6 NOT_OFFERED, 7 NO_SUCH_CLASS (a CATCH naming
+  something that isn't an exception class).
 - Full control: FRAMES, STEER and CATCH set `code_posted`, as EXEC, EVAL
   and STATE do. STEER and CATCH are Code-audited before they run, hashed
   over their whole payload after the kind byte.
