@@ -1414,6 +1414,8 @@ impl Pythia {
                     Frame { op: op::PROPOSE, flags: 0, payload: a.encode(), action: Some(a) }
                 }
                 Event::Error(msg) => {
+                    // A session's end, as a last TOKENS is (mailbox #46).
+                    self.busy = false;
                     let payload = if msg == backend::CANCELLED {
                         vec![error::CANCELLED]
                     } else {
@@ -1492,6 +1494,10 @@ impl SlotCard for Pythia {
             (reg::CONTROL, None) => self.control,
             (reg::CONTROL, Some(v)) => {
                 if v & control::SOFT_RESET != 0 {
+                    // It ends the session as a reset does: nothing the old
+                    // one produces reaches the next (mailbox #46, #51).
+                    if self.busy { self.backend.submit(Request::Cancel); }
+                    self.backend.reset();
                     // IRQ stays disabled: enable it with a separate write.
                     self.soft_reset();
                     return 0;
@@ -2641,5 +2647,55 @@ mod tests {
             }
         }
         assert!(found.is_empty(), "outside guest_text: {found:?}");
+    }
+
+    #[test]
+    fn a_session_that_ends_in_an_error_is_no_longer_busy() {
+        // Mailbox #46: busy must clear at every session end, or a busy
+        // gate would refuse the follow-up (or F6) after a failed or
+        // cancelled session.
+        use std::sync::{Arc, Mutex};
+        struct Later(Arc<Mutex<std::collections::VecDeque<Event>>>);
+        impl Backend for Later {
+            fn submit(&mut self, _: Request) {}
+            fn poll(&mut self) -> Option<Event> { self.0.lock().unwrap().pop_front() }
+            fn reset(&mut self) {}
+        }
+        for end in [Event::Error(b"no JSON action".to_vec()), Event::Error(backend::CANCELLED.to_vec())] {
+            let events = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+            let mut s = System::new(vec![0xEE; 0x2_0000], 2);
+            s.reset();
+            s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Later(events.clone())))));
+            s.write(0x00_C02D, 0x10);
+            request(&mut s, op::AGENT, &[], crc16(&[]));
+            assert_eq!(s.read(0x00_C0C0) & status::BUSY, status::BUSY, "a session runs");
+            events.lock().unwrap().push_back(end.clone());
+            s.slots[4].as_mut().unwrap().tick(0);
+            assert_eq!(s.read(0x00_C0C0) & status::BUSY, 0, "ended by {end:?}");
+        }
+    }
+
+    #[test]
+    fn a_soft_reset_ends_the_session_as_a_reset_does() {
+        // Mailbox #46 (b): Request::Cancel and the backend's reset (its
+        // generation bump, #51), so nothing the old session produces reaches
+        // the next.
+        use std::sync::{Arc, Mutex};
+        struct Ear(Arc<Mutex<Vec<String>>>);
+        impl Backend for Ear {
+            fn submit(&mut self, r: Request) { self.0.lock().unwrap().push(format!("{r:?}")); }
+            fn poll(&mut self) -> Option<Event> { None }
+            fn reset(&mut self) { self.0.lock().unwrap().push("reset".into()); }
+        }
+        let heard = Arc::new(Mutex::new(vec![]));
+        let mut s = System::new(vec![0xEE; 0x2_0000], 2);
+        s.reset();
+        s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Ear(heard.clone())))));
+        s.write(0x00_C02D, 0x10);
+        request(&mut s, op::AGENT, &[], crc16(&[]));
+        heard.lock().unwrap().clear();
+        s.write(0x00_C0C1, control::SOFT_RESET);
+        assert_eq!(*heard.lock().unwrap(), ["Cancel", "reset"]);
+        assert_eq!(s.read(0x00_C0C0) & status::BUSY, 0);
     }
 }
