@@ -141,7 +141,7 @@ ss_n       = ss_en + 2              ; and a count
 ss_pc      = ss_n + 2               ; ss_poll's countdown
 tc_fn      = ss_pc + 2              ; vm.s: a builtin's tail call: the function
                                     ; vm_done calls instead of pushing r0 (0: none)
-PL_N       = 19                      ; the prelude's functions (prelude.s),
+PL_N       = 20                      ; the prelude's functions (prelude.s),
 pl_tab     = tc_fn + 4              ; registered at boot, and pythia.s's
                                     ; roots after them (all: gc.s)
 srt_kp     = pl_tab + PL_N*4        ; <keysort>: the keys' first cell (0: none)
@@ -306,7 +306,15 @@ ts_mbank   = cn_first + 2           ; repl.s ts_raise: the bank its message
 fr_knext   = ts_mbank + 2           ; vm_push: the kind (FRK_*) its caller
                                     ; waits with, written once the push has
                                     ; succeeded (#14.1; 0: none)
-TS_STATE_END = fr_knext + 2
+c3_n       = fr_knext + 2           ; classes.s cl_c3 (a class's MRO, C3):
+c3_k       = c3_n + 2               ; the bases, the MRO's items so far, a
+c3_i       = c3_k + 2               ; sequence and an item being looked at,
+c3_j       = c3_i + 2               ; a candidate (4), and per sequence its
+c3_c       = c3_j + 2               ; head (C3_MAX + 1 words)
+c3_h       = c3_c + 4               ; (where its holds start in gc_tmp)
+c3_head    = c3_h + 2
+C3_MAX     = 63                     ; (bases at most: a deviation)
+TS_STATE_END = c3_head + (C3_MAX+1)*2
         .assert mt_grid + MR_ROWS*MT_NAMES <= cp_kwtop, "the method grid runs into cp_kwn"
         .assert TS_STATE_END <= nm_text, "Tier 1's state runs into the name text"
         .assert nm_next + NM_MAX*2 <= lx_tok0, "the name chains run into Tier 1's state"
@@ -658,7 +666,7 @@ KW_DEL     = 30
 KW_YIELD   = 31
 KW_NONLOCAL = 32
 KW_N       = 35             ; every Python keyword is reserved
-BI_N       = 54             ; builtins, named after the keywords
+BI_N       = 55             ; builtins, named after the keywords
 ; builtins that are also types (isinstance, <class '...'>)
 BI_STR     = 2
 BI_RANGE   = 7
@@ -684,6 +692,7 @@ BI_TYPE    = 38
 BI_FROMKEYS = 39
 BI_OBJECT  = 52
 BI_MKCLASS = 53             ; <mkclass>(name, bases, ns, code): a class
+BI_ISSUBCLASS = 54
 C_TYPEX    = $0800          ; any other type (NoneType, function, an
                             ; iterator's...) is C_TYPEX + 4 * its TX_* code
 C_EXC      = $0A00          ; exception class k (exc.s EX_*) is C_EXC + 4k
@@ -758,7 +767,8 @@ CN_CLASS   = 8              ; "__class__"
 CN_DICT    = 9              ; "__dict__"
 CN_SELF    = 10             ; "__self__" (a bound method's)
 CN_FUNC    = 11             ; "__func__"
-CN_N       = 12
+CN_MROF    = 12             ; "mro" (a class's method: prelude.s <mro>)
+CN_N       = 13
 ; the attribute names exceptions have (ex_anames)
 EA_ARGS    = 0
 EA_VALUE   = 1

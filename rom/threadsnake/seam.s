@@ -191,6 +191,10 @@ ts_puts_fd:
         LONG mt_data_l, mt_data
         THUNK bxv_mkclass, bi_mkclass_l
         THUNK bxv_object, bi_object_l
+        THUNK bxv_issubclass, bi_issubclass_l
+        LONG ty_is_type_l, ty_is_type
+        LONG gn_load_l, gn_load
+        LONG dm_copy_l, dm_copy
 ; ts_truth's answer is Z: A = 0 and Z set when false, A = 1 when true.
 ts_truth_l:
         phb
@@ -374,3 +378,6 @@ ts_truth_l:
         LONG cl_print_bound_l, cl_print_bound
         LONG cl_puttype_l, cl_puttype
         LONG bi_object_l, bi_object
+        LONG cl_isa_l, cl_isa
+        LONG bi_issubclass_l, bi_issubclass
+        LONG bi_type3_l, bi_type3

@@ -194,16 +194,22 @@ cl_classderef:
 ; ---- making one ---------------------------------------------------------------
 
 ; <mkclass>(name, bases, ns, code): the class named name (a str), with
-; the bases (a tuple of classes; () is (object,)), its namespace ns (the
-; dict its body filled) and its __qualname__ from the body's code (the
-; functions and classes around it). Until U4, at most one base.
+; the bases (a tuple of classes or object, no two the same; () is
+; (object,)), its namespace ns (the dict its body filled), its MRO by C3
+; (cl_c3) and its __qualname__ from the body's code (the functions and
+; classes around it), or its name when there is no code (type(), three
+; arguments: bi_type3).
 bi_mkclass:
         lda #1                  ; the bases: each a class, or object
         jsr fc_arg
         ldy #4
         lda [t0],y
         sta m1                  ; how many
-        ldy #8
+        cmp #C3_MAX+1
+        bcc @nok
+        ldx #ec_bases & $FFFF
+        jml ts_raise_fc_l
+@nok:   ldy #8
 @b:     tya
         lsr a
         lsr a
@@ -211,6 +217,7 @@ bi_mkclass:
         dec a
         cmp m1
         bcs @bok
+        jsr cl_dupbase          ; (the same as one before it?)
         lda [t0],y
         sta p2
         iny
@@ -234,12 +241,7 @@ bi_mkclass:
         cmp #TY_CLASS
         bne @bad
         bra @b
-@bok:   lda m1
-        cmp #2
-        bcc @one
-        ldx #ec_clsmulti & $FFFF
-        jml ts_raise_fc_l
-@one:   lda #CL_SIZE            ; the class
+@bok:   lda #CL_SIZE            ; the class
         ldx #TY_CLASS
         jsl ts_alloc_l
         ldy #CL_NAME
@@ -273,54 +275,58 @@ bi_mkclass:
         lda #$0000
         ldy #10
         sta [p0],y
+        jsr fc_hd_t1_class
         lda p0
         sta t0
         lda p0+2
         sta t0+2
-@given: lda #0
-        jsr fc_hd_t1_class
         ldy #CL_BASES
         jsr cl_put_t0
-        ldy #8                  ; its MRO: itself, then its base's (or
-        lda [t0],y              ; object)
-        sta t2
-        ldy #10
-        lda [t0],y
-        sta t2+2
-        beq @obj
-        ldy #CL_MRO             ; a class: its MRO after it
-        lda [t2],y
-        tax
-        ldy #CL_MRO+2
-        lda [t2],y
-        sta t2+2
-        stx t2
-        ldy #4
-        lda [t2],y
-        inc a
-        bra @mro
-@obj:   lda #2
-@mro:   pha
-        jsl tp_new_l            ; (t2 is reachable from the bases: held)
-        pla
-        jsr cl_mro_fill
-        lda #0
+        lda #2                  ; its MRO: itself, object
+        jsl tp_new_l
         jsr fc_hd_t1_class
+        ldy #8
+        lda t1
+        sta [p0],y
+        ldy #10
+        lda t1+2
+        sta [p0],y
+        lda #C_BUILTIN+4*BI_OBJECT
+        ldy #12
+        sta [p0],y
+        lda #$0000
+        ldy #14
+        sta [p0],y
+        bra @mro
+@given: jsr fc_hd_t1_class
+        ldy #CL_BASES
+        jsr cl_put_t0
+        jsr cl_c3               ; its MRO: C3
+@mro:   jsr fc_hd_t1_class
         lda p0
         sta t0
         lda p0+2
         sta t0+2
         ldy #CL_MRO
         jsr cl_put_t0
-        lda #3                  ; its __qualname__, from the body's code
+        lda bi_argc             ; its __qualname__: the body's code's, or
+        cmp #4                  ; (type()) its name
+        bcs @code
+        ldy #CL_NAME
+        lda [t1],y
+        sta r0
+        ldy #CL_NAME+2
+        lda [t1],y
+        sta r0+2
+        bra @qual
+@code:  lda #3
         jsr fc_arg
         lda t0
         sta p1
         lda t0+2
         sta p1+2
         jsr cl_qualstr
-        lda #0
-        jsr fc_hd_t1_class
+@qual:  jsr fc_hd_t1_class
         lda r0
         sta t0
         lda r0+2
@@ -332,6 +338,802 @@ bi_mkclass:
         lda t1+2
         sta r0+2
         jmp fc_drop
+
+; TypeError: duplicate base class A, when the base at offset Y of the
+; bases t0 is one before it. Y, t0 kept.
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+cl_dupbase:
+        phy
+        ldx #8
+@l:     txa
+        cmp 1,s
+        bcs @x
+        phx
+        txy
+        lda [t0],y
+        tax
+        lda 3,s
+        tay
+        txa
+        cmp [t0],y
+        bne @n
+        lda 1,s
+        tay
+        iny
+        iny
+        lda [t0],y
+        tax
+        lda 3,s
+        tay
+        iny
+        iny
+        txa
+        cmp [t0],y
+        beq @dup
+@n:     plx
+        inx
+        inx
+        inx
+        inx
+        bra @l
+@x:     ply
+        rts
+@dup:   lda 3,s                 ; (A, the base)
+        tay
+        lda [t0],y
+        sta p2
+        iny
+        iny
+        lda [t0],y
+        sta p2+2
+        jsl ts_err_begin_l
+        ldx #ec_dupbase & $FFFF
+        jsl ts_puts_fc
+        jsr cl_putcls
+        jml ts_err_end_l
+
+; Print the name of the class (or object) p2.
+; Entry A16 I16; exit A16 I16. A, X, Y, t0, p2 clobbered.
+cl_putcls:
+        lda p2+2
+        bne @heap
+        ldx #ec_object & $FFFF
+        jsl ts_puts_fc
+        rts
+@heap:  ldy #CL_NAME
+        lda [p2],y
+        sta t0
+        ldy #CL_NAME+2
+        lda [p2],y
+        sta t0+2
+        jsl ts_print_value_l
+        rts
+
+; ---- the MRO: C3 (U4) ---------------------------------------------------------
+
+; p0 = the MRO of the class being made (the newest hold), whose bases
+; (n >= 1: classes or object, no two the same) are in its CL_BASES: C3,
+; as CPython's mro(). It merges the bases' MROs (object's: (object,))
+; and the bases themselves, each from its head (c3_head): the first head
+; in no sequence's tail goes next; none: TypeError, "Cannot create a
+; consistent method resolution order (MRO) for bases ...".
+; Its holds: the class (c3_h), the sequences T (one tuple of them), the
+; MRO R. Everything but the VM registers clobbered.
+cl_c3:
+        lda f:gc_tmpn
+        sec
+        sbc #4
+        sta f:c3_h
+        lda #0
+        jsr c3_get              ; t0 = the class, t1 = its bases
+        jsr c3_bases
+        ldy #4
+        lda [t1],y
+        sta f:c3_n
+        inc a
+        jsl tp_new_l            ; T
+        jsr fc_hold
+        lda #$0000
+        sta f:c3_i
+@f:     lda f:c3_i              ; T[i]: base i's MRO
+        cmp f:c3_n
+        bcs @fb
+        lda #0
+        jsr c3_get
+        jsr c3_bases
+        lda f:c3_i
+        asl a
+        asl a
+        adc #8
+        tay
+        lda [t1],y
+        sta t2
+        iny
+        iny
+        lda [t1],y
+        sta t2+2
+        bne @cls
+        lda #1                  ; object: (object,)
+        jsl tp_new_l
+        lda #C_BUILTIN+4*BI_OBJECT
+        ldy #8
+        sta [p0],y
+        lda #$0000
+        ldy #10
+        sta [p0],y
+        lda p0
+        sta t2
+        lda p0+2
+        sta t2+2
+        bra @put
+@cls:   ldy #CL_MRO
+        lda [t2],y
+        tax
+        ldy #CL_MRO+2
+        lda [t2],y
+        sta t2+2
+        stx t2
+@put:   lda f:c3_i
+        jsr c3_tput
+        lda f:c3_i
+        inc a
+        sta f:c3_i
+        bra @f
+@fb:    lda #0                  ; T[n]: the bases
+        jsr c3_get
+        jsr c3_bases
+        lda t1
+        sta t2
+        lda t1+2
+        sta t2+2
+        lda f:c3_n
+        jsr c3_tput
+        lda #1                  ; R: room for all of them, and the class
+        sta f:c3_k
+        lda #$0000
+        sta f:c3_i
+@cap:   lda f:c3_i
+        cmp f:c3_n
+        bcs @alloc
+        jsr c3_seq
+        ldy #4
+        lda [p2],y
+        clc
+        adc f:c3_k
+        sta f:c3_k
+        lda f:c3_i
+        inc a
+        sta f:c3_i
+        bra @cap
+@alloc: lda f:c3_k
+        jsl tp_new_l
+        jsr fc_hold
+        lda #0                  ; R[0]: the class
+        jsr c3_get
+        lda t0
+        sta t2
+        lda t0+2
+        sta t2+2
+        lda #2
+        jsr c3_hold
+        ldy #8
+        lda t2
+        sta [p2],y
+        ldy #10
+        lda t2+2
+        sta [p2],y
+        lda #1
+        sta f:c3_k
+        ldx #$0000              ; every head at its sequence's start
+        lda f:c3_n
+        asl a
+        tay
+@hz:    lda #$0000
+        sta f:c3_head,x
+        inx
+        inx
+        dey
+        dey
+        bpl @hz
+@round: lda #$0000
+        sta f:c3_i
+        sta f:c3_j              ; (any sequence left?)
+@ci:    lda f:c3_i
+        cmp f:c3_n
+        beq @try
+        bcs @end
+@try:   jsr c3_head_cand        ; carry: c3_c = its head
+        bcc @next
+        lda #1
+        sta f:c3_j
+        jsr c3_intail
+        bcs @next
+        lda #2                  ; R[k] = it
+        jsr c3_hold
+        lda f:c3_k
+        asl a
+        asl a
+        adc #8
+        tay
+        lda f:c3_c
+        sta [p2],y
+        iny
+        iny
+        lda f:c3_c+2
+        sta [p2],y
+        lda f:c3_k
+        inc a
+        sta f:c3_k
+        jsr c3_advance
+        bra @round
+@next:  lda f:c3_i
+        inc a
+        sta f:c3_i
+        bra @ci
+@end:   lda f:c3_j
+        beq @done
+        jmp c3_error
+@done:  lda #2                  ; R's length: what it holds
+        jsr c3_hold
+        ldy #4
+        lda f:c3_k
+        sta [p2],y
+        lda p2
+        sta p0
+        lda p2+2
+        sta p0+2
+        jsr fc_drop             ; (R and T: the caller stores R at once)
+        jmp fc_drop
+
+; t0 = the class, t1 = its bases.
+; Entry A16 I16; exit A16 I16. A, Y clobbered.
+c3_bases:
+        ldy #CL_BASES
+        lda [t0],y
+        sta t1
+        ldy #CL_BASES+2
+        lda [t0],y
+        sta t1+2
+        rts
+
+; t0 = p2 = cl_c3's hold A (0: the class, 1: T, 2: R).
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+c3_get:
+c3_hold:
+        asl a
+        asl a
+        clc
+        adc f:c3_h
+        tax
+        lda f:gc_tmp,x
+        sta t0
+        sta p2
+        lda f:gc_tmp+2,x
+        sta t0+2
+        sta p2+2
+        rts
+
+; T[A] = t2.
+; Entry A16 I16; exit A16 I16. A, X, Y, t0, p2 clobbered.
+c3_tput:
+        pha
+        lda #1
+        jsr c3_hold
+        pla
+        asl a
+        asl a
+        adc #8
+        tay
+        lda t2
+        sta [p2],y
+        iny
+        iny
+        lda t2+2
+        sta [p2],y
+        rts
+
+; p2 = T[A] (a sequence).
+; Entry A16 I16; exit A16 I16. A, X, Y, t0 clobbered.
+c3_seq:
+        pha
+        lda #1
+        jsr c3_hold
+        pla
+        asl a
+        asl a
+        adc #8
+        tay
+        lda [t0],y
+        sta p2
+        iny
+        iny
+        lda [t0],y
+        sta p2+2
+        rts
+
+; Carry set and c3_c = sequence c3_i's head, when it has one left.
+; Entry A16 I16; exit A16 I16. A, X, Y, t0, t2, p2 clobbered.
+c3_head_cand:
+        lda f:c3_i
+        jsr c3_headat
+        bcc @x
+        lda t2
+        sta f:c3_c
+        lda t2+2
+        sta f:c3_c+2
+@x:     rts
+; Carry set and t2 = sequence A's head, when it has one left.
+; Entry A16 I16; exit A16 I16. A, X, Y, t0, p2 clobbered.
+c3_headat:
+        pha
+        jsr c3_seq
+        pla
+        asl a
+        tax
+        lda f:c3_head,x
+        ldy #4
+        cmp [p2],y
+        bcs @no
+        asl a
+        asl a
+        adc #8
+        tay
+        lda [p2],y
+        sta t2
+        iny
+        iny
+        lda [p2],y
+        sta t2+2
+        sec
+        rts
+@no:    clc
+        rts
+
+; Carry set when c3_c is in some sequence's tail (past its head).
+; Entry A16 I16; exit A16 I16. A, X, Y, t0, p2, m0 clobbered.
+c3_intail:
+        lda #$0000
+@s:     cmp f:c3_n
+        beq @go
+        bcs @no
+@go:    pha
+        jsr c3_seq
+        lda 1,s
+        asl a
+        tax
+        lda f:c3_head,x
+        inc a                   ; m0: past the head
+        sta m0
+@m:     lda m0
+        ldy #4
+        cmp [p2],y
+        bcs @nexts
+        asl a
+        asl a
+        adc #8
+        tay
+        lda [p2],y
+        cmp f:c3_c
+        bne @nm
+        iny
+        iny
+        lda [p2],y
+        cmp f:c3_c+2
+        beq @yes
+@nm:    inc m0
+        bra @m
+@nexts: pla
+        inc a
+        bra @s
+@yes:   pla
+        sec
+        rts
+@no:    clc
+        rts
+
+; Each sequence whose head is c3_c moves past it.
+; Entry A16 I16; exit A16 I16. A, X, Y, t0, p2 clobbered.
+c3_advance:
+        lda #$0000
+@s:     cmp f:c3_n
+        beq @go
+        bcs @x
+@go:    pha
+        jsr c3_seq
+        lda 1,s
+        asl a
+        tax
+        lda f:c3_head,x
+        ldy #4
+        cmp [p2],y
+        bcs @n
+        asl a
+        asl a
+        adc #8
+        tay
+        lda [p2],y
+        cmp f:c3_c
+        bne @n
+        iny
+        iny
+        lda [p2],y
+        cmp f:c3_c+2
+        bne @n
+        lda 1,s
+        asl a
+        tax
+        lda f:c3_head,x
+        inc a
+        sta f:c3_head,x
+@n:     pla
+        inc a
+        bra @s
+@x:     rts
+
+; TypeError: Cannot create a consistent method resolution order (MRO)
+; for bases A, B: the heads left, each once, in order. Never returns.
+c3_error:
+        jsl ts_err_begin_l
+        ldx #ec_mro & $FFFF
+        jsl ts_puts_fc
+        lda #$0000
+        sta f:c3_i
+        sta f:c3_j              ; (names printed so far)
+@h:     lda f:c3_i
+        cmp f:c3_n
+        beq @go
+        bcs @x
+@go:    jsr c3_head_cand        ; c3_c: its head
+        bcc @next
+        lda #$0000              ; a sequence before it with that head?
+        pha
+@b:     lda 1,s
+        cmp f:c3_i
+        beq @new
+        jsr c3_headat
+        bcc @bn
+        lda t2
+        cmp f:c3_c
+        bne @bn
+        lda t2+2
+        cmp f:c3_c+2
+        bne @bn
+        pla                     ; (printed already)
+        bra @next
+@bn:    lda 1,s
+        inc a
+        sta 1,s
+        bra @b
+@new:   pla
+        lda f:c3_j
+        beq @first
+        ldx #ec_comma & $FFFF
+        jsl ts_puts_fc
+@first: lda #1
+        sta f:c3_j
+        lda f:c3_c
+        sta p2
+        lda f:c3_c+2
+        sta p2+2
+        jsr cl_putcls
+@next:  lda f:c3_i
+        inc a
+        sta f:c3_i
+        bra @h
+@x:     jml ts_err_end_l
+
+; ---- isinstance, issubclass, type() (U4) --------------------------------------
+
+; Carry set when the class r0 is the class t1 or under it: object is
+; everything's; a class's MRO says; a builtin type's chain is data
+; (cl_bparent). t0, t1 kept.
+; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
+cl_isa:
+        lda t1+2
+        bne @hb
+        lda t1
+        cmp #C_BUILTIN+4*BI_OBJECT
+        beq @yes
+@hb:    lda r0+2
+        bne @heap
+        lda t1+2                ; a builtin type: not under a class
+        bne @no
+        lda r0
+@w:     cmp t1
+        beq @yes
+        jsr cl_bparent
+        bne @w
+@no:    clc
+        rts
+@yes:   sec
+        rts
+@heap:  sta p2+2                ; a class: its MRO
+        lda r0
+        sta p2
+        ldy #CL_MRO
+        lda [p2],y
+        tax
+        ldy #CL_MRO+2
+        lda [p2],y
+        sta p2+2
+        stx p2
+        ldy #4
+        lda [p2],y
+        asl a
+        asl a
+        adc #8
+        sta m0                  ; (the end)
+        ldy #8
+@m:     cpy m0
+        bcs @no
+        lda [p2],y
+        cmp t1
+        bne @n
+        iny
+        iny
+        lda [p2],y
+        cmp t1+2
+        beq @yes
+        dey
+        dey
+@n:     iny
+        iny
+        iny
+        iny
+        bra @m
+
+; A = the builtin type A's base (the hierarchy as data: an exception
+; class's ex_parent, BaseException's object; bool's int; every other
+; type's object); object's: 0, Z set.
+; Entry A16 I16; exit A16 I16, Z as A. X clobbered.
+cl_bparent:
+        cmp #C_BUILTIN+4*BI_OBJECT
+        beq @none
+        cmp #C_EXC
+        bcc @nexc
+        cmp #C_EXC+EX_N*4
+        bcs @obj
+        sec
+        sbc #C_EXC
+        lsr a
+        lsr a
+        tax
+        lda f:ex_parent,x
+        and #$00FF
+        cmp #$00FF
+        beq @obj
+        asl a
+        asl a
+        adc #C_EXC
+        rts
+@nexc:  cmp #C_BUILTIN+4*BI_BOOL
+        bne @obj
+        lda #C_BUILTIN+4*BI_INT
+        rts
+@obj:   lda #C_BUILTIN+4*BI_OBJECT
+        rts
+@none:  lda #$0000
+        rts
+
+; Carry set when t0 is a class: a TY_CLASS, or a type cell.
+; Entry A16 I16; exit A16 I16. A, X, p2 clobbered.
+cl_isclass:
+        lda t0+2
+        bne @heap
+        lda t0
+        jsl ty_is_type_l
+        rts
+@heap:  sta p2+2
+        lda t0
+        sta p2
+        and #$0003
+        bne @no
+        lda [p2]
+        and #$00FF
+        cmp #TY_CLASS
+        beq @y
+@no:    clc
+        rts
+@y:     sec
+        rts
+
+; issubclass(cls, classinfo): classinfo a class or a tuple of them,
+; nested; CPython's TypeErrors.
+bi_issubclass:
+        ldx #2
+        ldy #2
+        jsl bi_nargs_l
+        lda #0
+        jsr fc_arg
+        jsr cl_isclass
+        bcs @ok
+        ldx #ec_sub1 & $FFFF
+        jml ts_raise_fc_l
+@ok:    lda t0
+        sta r0
+        lda t0+2
+        sta r0+2
+        lda #1
+        jsr fc_arg
+        lda t0
+        sta t1
+        lda t0+2
+        sta t1+2
+        jsr cl_subcheck
+        jmp fc_ret_bool
+; Carry set when the class r0 is t1 (a class, or a tuple of them,
+; nested) or under it. Recursive (RecursionError when too deep).
+cl_subcheck:
+        tsc
+        cmp #TS_STACK_LOW
+        bcs @room
+        ldx #e_isdepth & $FFFF
+        jml ts_raise_l
+@room:  lda t1
+        sta t0
+        lda t1+2
+        sta t0+2
+        jsr cl_isclass
+        bcc @tup
+        jmp cl_isa
+@tup:   lda t1+2
+        beq @bad
+        sta p2+2
+        lda t1
+        sta p2
+        and #$0003
+        bne @bad
+        lda [p2]
+        and #$00FF
+        cmp #TY_TUPLE
+        beq @t
+@bad:   ldx #ec_sub2 & $FFFF
+        jml ts_raise_fc_l
+@t:     lda t1+2
+        pha
+        lda t1
+        pha                     ; 3,s: the tuple
+        lda #$0000
+        pha                     ; 1,s: the index
+@l:     lda 3,s
+        sta p2
+        lda 5,s
+        sta p2+2
+        ldy #4
+        lda [p2],y
+        cmp 1,s
+        beq @none
+        lda 1,s
+        asl a
+        asl a
+        adc #8
+        tay
+        lda [p2],y
+        sta t1
+        iny
+        iny
+        lda [p2],y
+        sta t1+2
+        jsr cl_subcheck
+        bcs @found
+        lda 1,s
+        inc a
+        sta 1,s
+        bra @l
+@found: pla
+        pla
+        pla
+        sec
+        rts
+@none:  pla
+        pla
+        pla
+        clc
+        rts
+
+; type(name, bases, dict): a class, as a class statement makes one: the
+; dict copied (and '__module__' '__main__' when it has none), its
+; __qualname__ its name.
+bi_type3:
+        lda #0                  ; CPython's checks, in order
+        ldx #TY_STR
+        jsr t3_check
+        lda #1
+        ldx #TY_TUPLE
+        jsr t3_check
+        lda #2
+        ldx #TY_DICT
+        jsr t3_check
+        lda bi_args             ; the dict copied (dict.copy, its one
+        pha                     ; argument the dict)
+        clc
+        adc #8
+        sta bi_args
+        lda #1
+        sta bi_argc
+        jsl dm_copy_l
+        pla
+        sta bi_args
+        lda #3
+        sta bi_argc
+        ldy #8                  ; (in the dict's place: rooted)
+        lda r0
+        sta [bi_args],y
+        ldy #10
+        lda r0+2
+        sta [bi_args],y
+        lda f:cn_first          ; '__module__' there?
+        clc
+        adc #CN_MODULE
+        sta err_name
+        lda #2
+        jsr fc_arg
+        lda t0
+        sta t1
+        lda t0+2
+        sta t1+2
+        lda err_name
+        jsl nm_str_l
+        jsr fc_hold
+        lda p0
+        sta t0
+        lda p0+2
+        sta t0+2
+        jsr cl_dget
+        bcs @has
+        lda f:cn_first          ; t2 = '__main__'
+        clc
+        adc #CN_MAIN
+        jsl nm_str_l
+        lda p0
+        sta t2
+        lda p0+2
+        sta t2+2
+        jsr fc_hold
+        lda #2
+        jsr fc_arg              ; t0 = the dict, t1 = the key
+        lda f:gc_tmpn
+        tax
+        lda f:gc_tmp-8,x
+        sta t1
+        lda f:gc_tmp-6,x
+        sta t1+2
+        jsl dict_set_l
+        jsr fc_drop
+@has:   jsr fc_drop
+        jmp bi_mkclass
+; TypeError: type.__new__() argument A+1 must be X, not Y, unless
+; argument A is of heap type X.
+t3_check:
+        phx
+        pha
+        jsr fc_arg
+        lda t0+2
+        beq @bad
+        lda t0
+        and #$0003
+        bne @bad
+        lda [t0]
+        and #$00FF
+        cmp 3,s
+        bne @bad
+        pla
+        plx
+        rts
+@bad:   lda t0
+        sta err_a
+        lda t0+2
+        sta err_a+2
+        pla
+        cmp #1
+        bcc @a1
+        beq @a2
+        ldx #ec_t3c & $FFFF
+        jml ts_raise_fc_l
+@a1:    ldx #ec_t3a & $FFFF
+        jml ts_raise_fc_l
+@a2:    ldx #ec_t3b & $FFFF
+        jml ts_raise_fc_l
 
 ; r0 = a new str, the __qualname__ of the code p1 (calls.s fn_qual's,
 ; printed into the capture: no capture is open when a frame runs, #5.2).
@@ -347,63 +1149,6 @@ cl_qualstr:
         sta ts_flags
         jsl ts_str_cap_l
         rts
-
-; The new MRO tuple p0 of A items: the class (the newest hold) first,
-; then object (A = 2, no class base), or the base's MRO, t2.
-; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
-cl_mro_fill:
-        pha
-        lda f:gc_tmpn           ; the class: [0]
-        tax
-        lda f:gc_tmp-4,x
-        ldy #8
-        sta [p0],y
-        lda f:gc_tmp-2,x
-        ldy #10
-        sta [p0],y
-        pla
-        lda t2+2                ; no class base: object
-        bne @copy
-        lda #C_BUILTIN+4*BI_OBJECT
-        ldy #12
-        sta [p0],y
-        lda #$0000
-        ldy #14
-        sta [p0],y
-        rts
-@copy:  ldy #4                  ; the base's MRO, from [1]
-        lda [t2],y
-        sta m0
-        ldx #$0000              ; X: item i's offset from the first
-@c:     txa
-        lsr a
-        lsr a
-        cmp m0
-        bcs @x
-        txa
-        clc
-        adc #8
-        tay
-        lda [t2],y
-        pha
-        iny
-        iny
-        lda [t2],y
-        iny
-        iny
-        iny
-        iny
-        sta [p0],y
-        dey
-        dey
-        pla
-        sta [p0],y
-        inx
-        inx
-        inx
-        inx
-        bra @c
-@x:     rts
 
 ; t1 = the newest hold (A back: hd_t0's way), the class being made.
 ; Entry A16 I16; exit A16 I16. A, X clobbered.
@@ -523,7 +1268,19 @@ cl_getattr:
         rts
 @mro:   jsr cl_find
         bcs @x
-        lda f:cn_first          ; __doc__: None, as type's
+        lda f:cn_first          ; mro(): prelude.s <mro>, bound to it
+        clc
+        adc #CN_MROF
+        cmp err_name
+        bne @ndoc
+        lda #PL_MRO
+        jsl gn_load_l
+        lda f:pl_tab+PL_MRO*4
+        sta r0
+        lda f:pl_tab+PL_MRO*4+2
+        sta r0+2
+        jmp cl_bind
+@ndoc:  lda f:cn_first          ; __doc__: None, as type's
         clc
         adc #CN_DOC
         cmp err_name
@@ -1469,7 +2226,15 @@ cl_print_bound:
 ec_clsattr: .byte "AttributeError: type object ",7," has no attribute '",1,"'",0
 ec_clsro: .byte "AttributeError: readonly attribute",0
 ec_clsbase: .byte "TypeError: bases must be classes",0
-ec_clsmulti: .byte "TypeError: more than one base comes with T4 U4",0
+ec_bases: .byte "TypeError: a class has at most 63 bases in Threadsnake",0
+ec_dupbase: .byte "TypeError: duplicate base class ",0
+ec_mro: .byte "TypeError: Cannot create a consistent method resolution order (MRO) for bases ",0
+ec_comma: .byte ", ",0
+ec_sub1: .byte "TypeError: issubclass() arg 1 must be a class",0
+ec_sub2: .byte "TypeError: issubclass() arg 2 must be a class, a tuple of classes, or a union",0
+ec_t3a: .byte "TypeError: type.__new__() argument 1 must be str, not ",2,0
+ec_t3b: .byte "TypeError: type.__new__() argument 2 must be tuple, not ",2,0
+ec_t3c: .byte "TypeError: type.__new__() argument 3 must be dict, not ",2,0
 ec_cnas0: .byte "TypeError: can only assign string to ",0
 ec_cnas1: .byte ".__name__, not '",0
 ec_cnas2: .byte ".__qualname__, not '",0

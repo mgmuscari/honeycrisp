@@ -166,7 +166,7 @@ cn_intern:
 cn_names:
         .byte 4,"<ns>", 10,"__module__", 12,"__qualname__", 9,"__bases__"
         .byte 7,"__mro__", 7,"__doc__", 8,"__main__", 8,"__init__"
-        .byte 9,"__class__", 8,"__dict__", 8,"__self__", 8,"__func__"
+        .byte 9,"__class__", 8,"__dict__", 8,"__self__", 8,"__func__", 3,"mro"
         .byte 0
 
 ; Clear every global, then bind the builtins again (run() starts afresh).
@@ -334,7 +334,7 @@ bi_names:
         .byte 4,"exec", 4,"eval", 7,"compile", 6,"pythia", 4,"<py>" ; (pythia.s)
         .byte 6,"<orig>", 7,"<isgen>", 11,"<unpackerr>", 8,"<ziperr>" ; (gens.s)
         .byte 3,"map", 6,"filter", 10,"breakpoint"
-        .byte 6,"object", 9,"<mkclass>" ; (classes.s)
+        .byte 6,"object", 9,"<mkclass>", 10,"issubclass" ; (classes.s)
 ; ...then the names of methods and of the attributes and keyword arguments
 ; builtins know (methods.s: MT_FIRST + j is the j-th).
 mt_names:
@@ -363,6 +363,7 @@ mt_names:
 ; (mailbox #87)
         .byte 5,"<all>", 5,"<any>", 8,"<callit>", 11,"<enumerate>", 8,"<filter>", 4,"<in>"
         .byte 6,"<list>", 5,"<map>", 7,"<notin>", 8,"<unpack>", 5,"<via>", 5,"<zip>"
+        .byte 5,"<mro>"
         .byte 4,"args", 1,"f", 1,"i", 3,"its", 1,"j", 1,"n"
         .byte 3,"out", 3,"row", 1,"s", 1,"v"
         .byte 0

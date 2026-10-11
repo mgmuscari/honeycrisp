@@ -83,7 +83,8 @@ gl_src:
         .word gl_map & $FFFF
         .word gl_filter & $FFFF
         .word gl_callit & $FFFF
-        .assert * - gl_src = (PL_CALLIT + 1 - PL_VIA) * 2, "a generator helper without its source"
+        .word gl_mro & $FFFF
+        .assert * - gl_src = (PL_LAST + 1 - PL_VIA) * 2, "a generator helper without its source"
 gl_via:
         .byte "def <via>(*a, **k):",10
         .byte "    f = <orig>()",10
@@ -181,6 +182,10 @@ gl_filter:
         .byte "                yield x",10
         .byte "        elif f(x):",10
         .byte "            yield x",10
+        .byte 0
+gl_mro:                         ; (classes.s: C.mro(), bound to C)
+        .byte "def <mro>(v):",10
+        .byte "    return [x for x in v.__mro__]",10
         .byte 0
 gl_callit:
         .byte "def <callit>(a):",10

@@ -26,6 +26,7 @@ bi_table:
         .word bi_ziperr & $FFFF, bi_map & $FFFF, bi_filter & $FFFF   ; (gens.s)
         .word bxv_breakpoint & $FFFF    ; (pause.s)
         .word bxv_object & $FFFF, bxv_mkclass & $FFFF ; (classes.s)
+        .word bxv_issubclass & $FFFF
         .assert * - bi_table = BI_N * 2, "a builtin without a routine"
 ; Per builtin: 1 when it takes keyword arguments (methods.s kw_get).
 bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
@@ -34,7 +35,7 @@ bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
         .byte 1, 1, 0, 0, 0     ; (exec, eval: pythia.s ex_go refuses them)
         .byte 0, 0, 0, 0, 0, 0
         .byte 0
-        .byte 0, 0              ; object, <mkclass>
+        .byte 0, 0, 0           ; object, <mkclass>, issubclass
         .assert * - bi_kwok = BI_N, "a builtin without its keyword flag"
 
 
@@ -446,7 +447,7 @@ is_check:
 @imm:   lda t1
         jsr ty_is_type          ; a type?
         bcc @bad
-        lda t1+2                ; t0's type
+@leaf:  lda t1+2                ; t0's type
         pha
         lda t1
         pha
@@ -455,31 +456,13 @@ is_check:
         sta t1
         pla
         sta t1+2
-        lda r0
-        cmp t1
-        beq @yes
-        ldx t1                  ; everything is an object
-        cpx #C_BUILTIN+4*BI_OBJECT
-        beq @yes
-        cmp #C_EXC              ; an exception: of t1 or a class under it
-        bcc @nexc
-        ldx t1
-        cpx #C_EXC
-        bcc @no
-        jsl ex_subclass_l       ; (exc.s)
-        rts
-@nexc:  cmp #C_BUILTIN+4*BI_BOOL ; (a bool is an int)
-        bne @no
-        lda t1
-        cmp #C_BUILTIN+4*BI_INT
-        beq @yes
-@no:    clc
-        rts
-@yes:   sec
-        rts
+        jsl cl_isa_l            ; is it t1, or under it? (classes.s: the
+        rts                     ; builtin hierarchy as data, a class's MRO)
 @tuple: jsr ts_type1
         cmp #TY_TUPLE
         beq @tup
+        cmp #TY_CLASS
+        beq @leaf
         brl @bad
 @tup:
         lda t1+2                ; each item in turn
@@ -693,12 +676,16 @@ tx_names: .word ty_none & $FFFF, ty_function & $FFFF, ty_builtin & $FFFF
         .word ty_desc & $FFFF, ty_code & $FFFF
 ty_desc: .byte "method_descriptor",0
 
-; type(x): x's type. (type(name, bases, dict) comes with classes, T4.)
+; type(x): x's type; type(name, bases, dict): a class (classes.s).
 bi_type:
         lda bi_argc
         cmp #1
         beq @one
-        ldx #e_typeargs & $FFFF
+        cmp #3
+        bne @n3
+        jsl bi_type3_l
+        rts
+@n3:    ldx #e_typeargs & $FFFF
         jmp ts_raise
 @one:   jsr bi_arg0
         jmp ts_typecell
@@ -854,7 +841,7 @@ is_types:
         .byte 0, 0, 0, 0, 0
         .byte 0, 0, 0, 0, 0, 0
         .byte 0
-        .byte IS_OBJECT, 0      ; object, <mkclass>
+        .byte IS_OBJECT, 0, 0   ; object, <mkclass>, issubclass
         .assert * - is_types = BI_N, "a builtin without its isinstance type"
 
 ; repr(x): a new str of what printing x's repr prints. restartable, as

@@ -785,6 +785,23 @@ the lead.
   - Builtin bases other than `object` and the exception classes: U17.
   - RED: `class_mro_diamond.py` (Verification: MRO on a diamond, plus a
     C3 failure and isinstance/issubclass across it).
+  - **As built:**
+    - `cl_c3` (classes.s) merges the bases' MROs (object's: `(object,)`)
+      and the bases themselves, each from its head (bank `$03` `c3_*`),
+      into a tuple sized for all of them, then trimmed.
+    - "duplicate base class A" comes first, and more than 63 bases is a
+      TypeError (`C3_MAX`).
+    - `cl_isa` is the one walk for both isinstance and issubclass: object
+      is everything's, a class's MRO says, and a builtin type's chain is
+      data (`cl_bparent`: `ex_parent`, bool → int, the rest → object).
+      `is_check`'s leaf in `$FE` is now one `jsl`.
+    - `issubclass` is a builtin.
+    - `type(name, bases, dict)` copies the dict, adds `__module__`, and
+      takes its name as its `__qualname__`.
+    - `C.mro()` is prelude.s's `<mro>`, compiled on first use and bound
+      to the class (PL_MRO; the helpers now end at PL_LAST).
+    - Builtin bases other than object stay a TypeError until U15 and
+      U17.
 - **U5. `super()`.**
   - Zero-argument `super()` uses an implicit `__class__` cell. Any
     function in a class body that names `super` or `__class__` gets it as
