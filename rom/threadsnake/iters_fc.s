@@ -200,8 +200,8 @@ bi_reversed:
         sta err_a
         lda t0+2
         sta err_a+2
-        ldx #e_notrev & $FFFF
-        jml ts_raise_l
+        ldx #ec_notrev & $FFFF
+        jml ts_raise_fc_l
 @str:   ldy #4                  ; a str: its length
         lda [t0],y
         bra @len
@@ -404,8 +404,8 @@ bi_enumerate:
         jsr en_kw
         lda bi_argc
         bne @arg
-        ldx #e_enumarg & $FFFF
-        jml ts_raise_l
+        ldx #ec_enumarg & $FFFF
+        jml ts_raise_fc_l
 @arg:   lda #$0001              ; the start: 0, or the second argument,
         sta t2                  ; or start=
         stz t2+2
@@ -470,8 +470,8 @@ en_kw:  lda f:bi_kwt
         iny
         bra @l
 @bad:   sta err_n
-        ldx #e_enumkw & $FFFF
-        jml ts_raise_l
+        ldx #ec_enumkw & $FFFF
+        jml ts_raise_fc_l
 @x:     rts
 
 ; ---- zip ---------------------------------------------------------------------
@@ -483,8 +483,8 @@ bi_zip:
         cmp #2
         bcc @kw
         sta err_n
-        ldx #e_zipkw & $FFFF
-        jml ts_raise_l
+        ldx #ec_zipkw & $FFFF
+        jml ts_raise_fc_l
 @kw:    ldx #kw_zip & $FFFF
         jsl kw_only_l
         lda #C_FALSE
@@ -610,8 +610,8 @@ mm_go:  pha                     ; 3,s: the comparison
         cmp #3
         bcc @kwn
         sta err_n
-        ldx #e_mmkw & $FFFF
-        jml ts_raise_l
+        ldx #ec_mmkw & $FFFF
+        jml ts_raise_fc_l
 @kwn:   ldx #kw_mm & $FFFF
         jsl kw_only_l
         jsl bi_key_l
@@ -621,8 +621,8 @@ mm_go:  pha                     ; 3,s: the comparison
         lda #MT_FIRST+J_DEFAULT
         jsl kw_get_l
         bcc @args
-        ldx #e_mmdefault & $FFFF
-        jml ts_raise_l
+        ldx #ec_mmdefault & $FFFF
+        jml ts_raise_fc_l
 @args:  lda bi_argc             ; (a tuple of them, iterated)
         jsl tp_new_l
         lda bi_argc
@@ -720,8 +720,8 @@ mm_go:  pha                     ; 3,s: the comparison
         lda t0+2
         sta r0+2
         bra @x
-@none:  ldx #e_mmempty & $FFFF
-        jml ts_raise_l
+@none:  ldx #ec_mmempty & $FFFF
+        jml ts_raise_fc_l
 
 ; A = BI_MIN for the comparison A = B_LT, else BI_MAX.
 ; Entry A16 I16; exit A16 I16.
@@ -820,8 +820,8 @@ bi_sum:
         lda bi_argc
         bne @some
         sta err_n
-        ldx #e_sumargs & $FFFF
-        jml ts_raise_l
+        ldx #ec_sumargs & $FFFF
+        jml ts_raise_fc_l
 @some:  lda #2
         jsl bi_atmost_l
         ldx #kw_sum & $FFFF
@@ -839,8 +839,8 @@ bi_sum:
         jsl kw_get_l
 @st:    jsr fc_str_t0
         bcc @nstr
-        ldx #e_sumstr & $FFFF
-        jml ts_raise_l
+        ldx #ec_sumstr & $FFFF
+        jml ts_raise_fc_l
 @nstr:  lda t0+2
         pha
         lda t0
@@ -1097,8 +1097,8 @@ bi_detach:
         bne @x
         txa
         beq @x
-        ldx #e_sortmod & $FFFF
-        jml ts_raise_l
+        ldx #ec_sortmod & $FFFF
+        jml ts_raise_fc_l
 @x:     jsl ret_none_l
         rts
 
@@ -1112,8 +1112,8 @@ bi_mmempty:
         bne @n
         lda #KW_N+BI_MAX
 @n:     sta err_name
-        ldx #e_mmempty & $FFFF
-        jml ts_raise_l
+        ldx #ec_mmempty & $FFFF
+        jml ts_raise_fc_l
 
 ; <prelude>(sorted, sort, minmax): prelude.s's functions, kept (roots).
 bi_prelude:

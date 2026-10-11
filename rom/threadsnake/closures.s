@@ -344,8 +344,8 @@ cp_isclasscell:
 ; SyntaxError: no binding for nonlocal 'A' found. Never returns.
 cp_nobinding:
         sta err_name
-        ldx #e_nonlocal_none & $FFFF
-        jml ts_raise_l
+        ldx #ec_nonlocal_none & $FFFF
+        jml ts_raise_fc_l
 
 ; A = the opcode reaching through a cell for name reference A
 ; (LOAD_GLOBAL, STORE_GLOBAL, DELETE_GLOBAL).
@@ -410,8 +410,8 @@ cp_addfree:
         bra @ix
 @new:   cpx #$00FE
         bcc @room
-        ldx #e_freevars & $FFFF
-        jml ts_raise_l
+        ldx #ec_freevars & $FFFF
+        jml ts_raise_fc_l
 @room:  lda 1,s
         sta f:cp_fnames,x
         txa
@@ -432,8 +432,8 @@ cp_addcell:
         lda f:cp_nc
         cmp #$00FE
         bcc @room
-        ldx #e_cellvars & $FFFF
-        jml ts_raise_l
+        ldx #ec_cellvars & $FFFF
+        jml ts_raise_fc_l
 @room:  tax
         pla
         sta f:cp_fcells,x
@@ -875,10 +875,10 @@ cp_nonlocal:
         bcc @mod
         lda tk_val
         sta err_name
-        ldx #e_nonlocal_before & $FFFF
-        jml ts_raise_l
-@mod:   ldx #e_nonlocal_mod & $FFFF
-        jml ts_raise_l
+        ldx #ec_nonlocal_before & $FFFF
+        jml ts_raise_fc_l
+@mod:   ldx #ec_nonlocal_mod & $FFFF
+        jml ts_raise_fc_l
 @l:     jsr lx_next
         lda tk
         cmp #T_NAME
@@ -888,8 +888,8 @@ cp_nonlocal:
         jsr cp_is_global        ; (global too: CPython refuses)
         bcc @ng
         sta err_name
-        ldx #e_nonlocal_global & $FFFF
-        jml ts_raise_l
+        ldx #ec_nonlocal_global & $FFFF
+        jml ts_raise_fc_l
 @ng:    jsr cp_find_local       ; (bound already: CPython refuses: a
         bcc @new                ; parameter, or assigned before)
         lda tk_val
@@ -899,10 +899,10 @@ cp_nonlocal:
         cmp cp_t
         beq @asg
         bcc @asg
-        ldx #e_nonlocal_param & $FFFF
-        jml ts_raise_l
-@asg:   ldx #e_nonlocal_before & $FFFF
-        jml ts_raise_l
+        ldx #ec_nonlocal_param & $FFFF
+        jml ts_raise_fc_l
+@asg:   ldx #ec_nonlocal_before & $FFFF
+        jml ts_raise_fc_l
 @new:   lda cu_nglob
         asl a
         clc

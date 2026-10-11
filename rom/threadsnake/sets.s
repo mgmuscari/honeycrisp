@@ -639,8 +639,8 @@ sm_pop: jsr mt_none
         ldy #4
         lda [t3],y
         bne @some
-        ldx #e_setpop & $FFFF
-        jmp ts_raise
+        ldx #ec_setpop & $FFFF
+        jmp ts_raise_fc
 @some:  ldy #10                 ; slot: finger & mask
         lda [t3],y
         beq @some               ; (a live item means a table)
@@ -1253,7 +1253,6 @@ st_selfin:
         sta t3+2
         jmp st_has
 
-e_setpop: .byte "KeyError: pop from an empty set",0  ; (str(e): its repr)
 
 ; ---- the set operators -------------------------------------------------------
 
@@ -1477,8 +1476,8 @@ set_binary:
         bcc @nop
         cmp #B_GE+1
         bcs @nop
-        ldx #e_compare & $FFFF
-        jmp ts_raise
+        ldx #ec_compare & $FFFF
+        jmp ts_raise_fc
 @nop:   jmp bin_err
 
 ; < <= > >= of two sets (t0, t1): A = err_op. r0 = True or False; the

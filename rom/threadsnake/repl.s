@@ -120,8 +120,8 @@ ts_repl:
         and #$007F              ; rest of the line is still to come; take
         cmp #13                 ; it all, through its Return, so no tail
         bne @drop               ; runs as a line of its own
-        ldx #e_longline & $FFFF
-        jmp ts_raise
+        ldx #ec_longline & $FFFF
+        jmp ts_raise_fc
 @short: stx cp_n
         lda rp_block            ; in a block, an empty line ends it
         beq @add
@@ -132,8 +132,8 @@ ts_repl:
         adc cp_n
         cmp #RP_SRC_END-(rp_src & $FFFF)-2
         bcc @fits
-        ldx #e_toolong & $FFFF
-        jmp ts_raise
+        ldx #ec_toolong & $FFFF
+        jmp ts_raise_fc
 @fits:  ldx #$0000
         ldy rp_len
         stz rp_q                ; the last character that counts, quotes
@@ -189,8 +189,8 @@ ts_exit:
         sta f:ex_then
         lda #EXF_HARD+EXF_NOPAUSE+EXF_SILENT
         sta f:ex_mkf
-        ldx #e_interrupt & $FFFF
-        jmp ts_raise
+        ldx #ec_interrupt & $FFFF
+        jmp ts_raise_fc
 
 ; run()'s end, its silent exit done: the program, compiled fresh with
 ; new globals, runs as the base frame. Never returns.
@@ -495,6 +495,13 @@ ts_raise:
         MX16
         lda #$00FE
         sta f:ts_mbank
+        bra ts_raise_m
+; ts_raise for a message in $FC (messages_fc.s, U6b): $FE's raises of the
+; ec_* messages.
+ts_raise_fc:
+        MX16
+        lda #$00FC
+        sta f:ts_mbank
 ts_raise_m:
         lda f:fo_s              ; folding a constant: not an error yet, but
         beq @raise              ; run time's (seam.s ts_fold_l)
@@ -794,81 +801,16 @@ exn_genexit: .byte "GeneratorExit",0
 ; ...and the attribute names they have (EA_*)
 ea_names: .byte 4,"args", 5,"value", 11,"__context__", 9,"__cause__"
         .byte 13,"__traceback__", 20,"__suppress_context__"
-e_exkw: .byte "TypeError: ",1,"() takes no keyword arguments",0
 s_module: .byte "<module>",0     ; (module code's name: pause.s)
 
-e_memory: .byte "MemoryError",0
-e_locals: .byte "SyntaxError: a function has more than 255 local variables (Threadsnake's limit)",0
-e_freevars: .byte "SyntaxError: a function uses more than 127 free variables (Threadsnake's limit)",0
-e_cellvars: .byte "SyntaxError: a function has more than 127 variables its inner functions use (Threadsnake's limit)",0
 e_nesting: .byte "SyntaxError: functions nest more than 52 deep (Threadsnake's limit)",0
-e_stackcells: .byte "SyntaxError: an expression needs more than 252 stack cells (Threadsnake's limit)",0
-e_nonlocal_mod: .byte "SyntaxError: nonlocal declaration not allowed at module level",0
-e_nonlocal_none: .byte "SyntaxError: no binding for nonlocal '",1,"' found",0
-e_nonlocal_param: .byte "SyntaxError: name '",1,"' is parameter and nonlocal",0
-e_nonlocal_global: .byte "SyntaxError: name '",1,"' is nonlocal and global",0
-e_nonlocal_before: .byte "SyntaxError: name '",1,"' is assigned to before nonlocal declaration",0
-e_star2: .byte "SyntaxError: multiple starred expressions in assignment",0
-e_targets: .byte "SyntaxError: too many chained assignment targets (more than 32)",0
-e_capcompile: .byte "SystemError: compiling during a capture",0
-e_bound: .byte "SystemError: a try region next to a call (a compiler defect)",0
-e_nested: .byte "SyntaxError: too many statically nested blocks",0
-e_tryblock: .byte "SyntaxError: expected 'except' or 'finally' block",0
-e_baremust: .byte "SyntaxError: default 'except:' must be last",0
-e_held: .byte "SystemError: too many objects held",0
-e_longline: .byte "SyntaxError: line too long (more than 253 characters)",0
-e_interrupt: .byte "KeyboardInterrupt",0
-e_timeout: .byte "TimeoutError: the exec ran past 30 s and was stopped",0
-e_names: .byte "MemoryError: too many names",0
-e_toolong: .byte "MemoryError: the program is too big to compile",0
-e_overflow: .byte "OverflowError: integer out of range (31 bits)",0
-e_syntax: .byte "SyntaxError: invalid syntax",0
-e_assign: .byte "SyntaxError: cannot assign to expression",0
-e_unterminated: .byte "SyntaxError: unterminated string literal (detected at line ",5,")",0
-e_xescape: .byte "SyntaxError: (unicode error) truncated \\xXX escape",0
-e_zeros: .byte "SyntaxError: leading zeros in decimal integer literals are not permitted; use an 0o prefix for octal integers",0
-e_unclosed: .byte "SyntaxError: '(' was never closed",0
-e_unmatched: .byte "SyntaxError: unmatched ')'",0
-e_colon: .byte "SyntaxError: expected ':'",0
-e_parens: .byte "SyntaxError: too many nested parentheses",0
-e_break: .byte "SyntaxError: 'break' outside loop",0
-e_continue: .byte "SyntaxError: 'continue' not properly in loop",0
-e_return: .byte "SyntaxError: 'return' outside function",0
-e_yieldout: .byte "SyntaxError: 'yield' outside function",0
 e_yieldlist: .byte "SyntaxError: 'yield' inside list comprehension",0
 e_yieldset: .byte "SyntaxError: 'yield' inside set comprehension",0
 e_yielddict: .byte "SyntaxError: 'yield' inside dict comprehension",0
 e_yieldgen: .byte "SyntaxError: 'yield' inside generator expression",0
-e_dupparam: .byte "SyntaxError: duplicate argument '",1,"' in function definition",0
-e_indent: .byte "IndentationError: unexpected indent",0
-e_dedent: .byte "IndentationError: unindent does not match any outer indentation level",0
-e_toodeep: .byte "IndentationError: too many levels of indentation",0
-e_compiler_depth: .byte "RecursionError: maximum recursion depth exceeded during compilation",0
-e_recursion: .byte "RecursionError: maximum recursion depth exceeded",0
-e_name: .byte "NameError: name '",1,"' is not defined",0
-e_freeunb: .byte "NameError: cannot access free variable '",1,"' where it is not associated with a value in enclosing scope",0
-e_unbound: .byte "UnboundLocalError: cannot access local variable '",1,"' where it is not associated with a value",0
 e_notcallable: .byte "TypeError: '",2,"' object is not callable",0
-e_binop: .byte "TypeError: unsupported operand type(s) for ",4,": '",2,"' and '",3,"'",0
-e_compare: .byte "TypeError: '",4,"' not supported between instances of '",2,"' and '",3,"'",0
-e_invert: .byte "TypeError: bad operand type for unary ~: '",2,"'",0
-e_negshift: .byte "ValueError: negative shift count",0
-e_negpow: .byte "ValueError: a negative exponent needs floats, which Threadsnake does not have yet",0
-e_neg:  .byte "TypeError: bad operand type for unary -: '",2,"'",0
-e_pos:  .byte "TypeError: bad operand type for unary +: '",2,"'",0
 e_zdiv: .byte "ZeroDivisionError: integer division or modulo by zero",0
 e_zmod: .byte "ZeroDivisionError: integer modulo by zero",0
-e_concat: .byte "TypeError: can only concatenate str (not ",34,3,34,") to str",0
-e_mulseq: .byte "TypeError: can't multiply sequence by non-int of type '",3,"'",0
-e_nolen: .byte "TypeError: object of type '",2,"' has no len()",0
-e_lenargs: .byte "TypeError: len() takes exactly one argument (",5," given)",0
-e_strargs: .byte "TypeError: str() takes at most 1 argument (",5," given)",0
-e_runargs: .byte "TypeError: run() takes 0 positional arguments but ",5," were given",0
-e_peekargs: .byte "TypeError: peek() takes exactly one argument (",5," given)",0
-e_pokeargs: .byte "TypeError: poke() takes exactly 2 arguments (",5," given)",0
-e_address: .byte "ValueError: address must be in range(0, 0x1000000)",0
-e_byte: .byte "ValueError: byte must be in range(0, 256)",0
-e_notint: .byte "TypeError: '",2,"' object cannot be interpreted as an integer",0
 
 ; ---- output ------------------------------------------------------------
 
@@ -931,8 +873,8 @@ ts_putc:
 @full:  lda f:py_brep            ; (a bounded repr's stop: calls.s)
         beq @mem
         jmp br_cut
-@mem:   ldx #e_memory & $FFFF
-        jmp ts_raise
+@mem:   ldx #ec_memory & $FFFF
+        jmp ts_raise_fc
 @err:   lda f:ex_n              ; an error's message (exc.s): to ex_buf, as
         cmp #EX_BUF_END-(ex_buf & $FFFF)  ; much as fits
         bcs @x

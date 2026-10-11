@@ -44,8 +44,8 @@ cp_compile:
         lda ts_flags            ; the capture is in bank 4 too (defs.s)
         and #TSF_CAPTURE
         beq @free
-        ldx #e_capcompile & $FFFF
-        jml ts_raise_l
+        ldx #ec_capcompile & $FFFF
+        jml ts_raise_fc_l
 @free:  lda #$0000              ; no comprehension names (an error may have
         sta f:cp_cmapn          ; left some), no line index yet
         jsr li_clear
@@ -179,8 +179,8 @@ cp_stmt:
         jmp cp_try              ; (trys.s)
 @k3:     cmp #T_INDENT
         bne @k4
-        ldx #e_indent & $FFFF
-        jml ts_raise_l
+        ldx #ec_indent & $FFFF
+        jml ts_raise_fc_l
 @k4:     cmp #T_NEWLINE
         bne cp_simple_line
         jmp lx_next
@@ -226,8 +226,8 @@ cp_suite:
         lda tk
         cmp #T_COLON
         beq @colon
-        ldx #e_colon & $FFFF
-        jml ts_raise_l
+        ldx #ec_colon & $FFFF
+        jml ts_raise_fc_l
 @colon: jsr lx_next
         lda tk
         cmp #T_NEWLINE
@@ -291,16 +291,16 @@ cp_simple:
         jsr cp_exit
         jmp lx_next
 @outside:
-        ldx #e_break & $FFFF
-        jml ts_raise_l
+        ldx #ec_break & $FFFF
+        jml ts_raise_fc_l
 @nobreak:
         cmp #T_KW+KW_CONTINUE
         bne @nocont
         lda cu_cont
         cmp #$FFFF
         bne @cont
-        ldx #e_continue & $FFFF
-        jml ts_raise_l
+        ldx #ec_continue & $FFFF
+        jml ts_raise_fc_l
 @cont:  lda #EW_CONT
         jsr cp_exit
         jmp lx_next
@@ -332,8 +332,8 @@ cp_simple:
         lda cu_kind
         cmp #CU_FUNC
         beq @ret
-        ldx #e_return & $FFFF
-        jml ts_raise_l
+        ldx #ec_return & $FFFF
+        jml ts_raise_fc_l
 @ret:   jsr lx_next
         jsr cp_at_end
         bcc @value
@@ -359,8 +359,8 @@ cp_global:
         bcc @ok
         and #$3FFF
         sta err_name
-        ldx #e_nonlocal_global & $FFFF
-        jml ts_raise_l
+        ldx #ec_nonlocal_global & $FFFF
+        jml ts_raise_fc_l
 @ok:    lda cu_nglob
         asl a
         clc
@@ -624,8 +624,8 @@ cp_scan_assign:
         lda f:cp_nmark
         cmp #CP_MARKS_END-cp_marks
         bcc @room
-        ldx #e_targets & $FFFF
-        jml ts_raise_l
+        ldx #ec_targets & $FFFF
+        jml ts_raise_fc_l
 @room:  jsr lx_mark
         phx
         pha
@@ -772,8 +772,8 @@ cp_has_comma:
 @item:  lda 1,s
         and #$FFFE
         bra @set
-@two:   ldx #e_star2 & $FFFF
-        jml ts_raise_l
+@two:   ldx #ec_star2 & $FFFF
+        jml ts_raise_fc_l
 @comma: lda 1,s
         ora #$0001
         inc a
@@ -931,8 +931,8 @@ cp_primary:
 
 ; SyntaxError: cannot assign to expression.
 cp_syntax_assign:
-        ldx #e_assign & $FFFF
-        jml ts_raise_l
+        ldx #ec_assign & $FFFF
+        jml ts_raise_fc_l
 
 ; del TARGET, ...: names, subscripts, bracketed lists of them.
 ; Entry A16 I16, tk = del; exit A16 I16.
@@ -1016,8 +1016,8 @@ cp_isbare:
 cp_retract:
         jsr cp_isbare
         bcs @ok
-        ldx #e_assign & $FFFF
-        jml ts_raise_l
+        ldx #ec_assign & $FFFF
+        jml ts_raise_fc_l
 @ok:    lda cp_bare_at
         sta cu_code
         dec cu_depth
@@ -2013,8 +2013,8 @@ cp_param_add:
         bcs @dup
         jmp cp_add_local
 @dup:   sta err_name
-        ldx #e_dupparam & $FFFF
-        jml ts_raise_l
+        ldx #ec_dupparam & $FFFF
+        jml ts_raise_fc_l
 
 ; ---- expressions --------------------------------------------------------
 
@@ -3974,8 +3974,8 @@ cp_starters_end:
 
 ; SyntaxError: invalid syntax.
 cp_syntax:
-        ldx #e_syntax & $FFFF
-        jml ts_raise_l
+        ldx #ec_syntax & $FFFF
+        jml ts_raise_fc_l
 
 ; tk_val = -tk_val (a literal after unary minus).
 ; Entry A16 I16; exit A16 I16. A clobbered.
@@ -4270,8 +4270,8 @@ cp_add_local:
         sta f:cp_locals & $FF0000,x
         inc cu_nloc
         rts
-@many:  ldx #e_locals & $FFFF
-        jml ts_raise_l
+@many:  ldx #ec_locals & $FFFF
+        jml ts_raise_fc_l
 @full:  jmp cp_toolong
 
 ; ---- emitting -------------------------------------------------------------
@@ -4458,8 +4458,8 @@ cp_add_const:
 
 ; MemoryError: the program is too big for the compiler's tables.
 cp_toolong:
-        ldx #e_toolong & $FFFF
-        jml ts_raise_l
+        ldx #ec_toolong & $FFFF
+        jml ts_raise_fc_l
 
 ; Emit PYDONE when the unit is a Pythia EXEC's or EVAL's (CU_PYDONE).
 ; Entry A16 I16; exit A16 I16. A, X clobbered.
@@ -4488,8 +4488,8 @@ cp_yield:
         lda cu_kind
         cmp #CU_FUNC
         beq @fn
-        ldx #e_yieldout & $FFFF
-        jml ts_raise_l
+        ldx #ec_yieldout & $FFFF
+        jml ts_raise_fc_l
 @fn:    lda f:cp_cmapn          ; in a comprehension of this unit's?
         beq @gen
         tax
@@ -4579,8 +4579,8 @@ cp_stack_check:
         cmp #TS_STACK_LOW
         bcc @deep
         rts
-@deep:  ldx #e_compiler_depth & $FFFF
-        jml ts_raise_l
+@deep:  ldx #ec_compiler_depth & $FFFF
+        jml ts_raise_fc_l
 
 ; ---- units -----------------------------------------------------------------
 
@@ -4954,8 +4954,8 @@ cp_finish:
         ldx cu_max              ; stack: the deepest, plus cells to spare
         cpx #256-CO_SPARE-1     ; (in a byte: CO_STACK)
         bcc @nb
-        ldx #e_stackcells & $FFFF
-        jml ts_raise_l
+        ldx #ec_stackcells & $FFFF
+        jml ts_raise_fc_l
 @big2:  jmp cp_toolong
 @nb:
         ldx #TY_CODE

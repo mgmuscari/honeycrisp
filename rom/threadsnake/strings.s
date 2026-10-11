@@ -118,8 +118,8 @@ ss_bound:
 @int:   lda t0
         lsr a
         bcs @isint
-        ldx #e_sliceidx & $FFFF
-        jml ts_raise_l
+        ldx #ec_sliceidx & $FFFF
+        jml ts_raise_fc_l
 @isint: jsl int_untag0_l
         lda m0+2
         bpl @pos
@@ -253,8 +253,8 @@ sx_find:
 sx_index:
         jsr sx_search
         bcs @x
-        ldx #e_substr & $FFFF
-        jml ts_raise_l
+        ldx #ec_substr & $FFFF
+        jml ts_raise_fc_l
 @x:     jsl int_tag_l
         rts
 
@@ -272,8 +272,8 @@ sx_rfind:
 sx_rindex:
         jsr sx_rsearch
         bcs @x
-        ldx #e_substr & $FFFF
-        jml ts_raise_l
+        ldx #ec_substr & $FFFF
+        jml ts_raise_fc_l
 @x:     jsl int_tag_l
         rts
 
@@ -879,8 +879,8 @@ ss_split:
         sta err_n
         lda #2
         sta err_b
-        ldx #e_splitargs & $FFFF
-        jml ts_raise_l
+        ldx #ec_splitargs & $FFFF
+        jml ts_raise_fc_l
 @n:     ldx #kw_split & $FFFF
         jsl kw_only_l
         lda #$0000              ; t1 = sep (0: whitespace)
@@ -908,13 +908,13 @@ ss_split:
         sta err_a
         lda t0+2
         sta err_a+2
-        ldx #e_mustnone & $FFFF
-        jml ts_raise_l
+        ldx #ec_mustnone & $FFFF
+        jml ts_raise_fc_l
 @sok:   ldy #4
         lda [t0],y
         bne @sne
-        ldx #e_emptysep & $FFFF
-        jml ts_raise_l
+        ldx #ec_emptysep & $FFFF
+        jml ts_raise_fc_l
 @sne:   lda t0
         sta t1
         lda t0+2
@@ -1262,8 +1262,8 @@ sx_join:
         sta err_b
         lda t0+2
         sta err_b+2
-        ldx #e_joinitem & $FFFF
-        jml ts_raise_l
+        ldx #ec_joinitem & $FFFF
+        jml ts_raise_fc_l
 @ok:    ldy #4
         lda [t0],y
         clc
@@ -1353,14 +1353,14 @@ sx_replace:
         bcs @two
         dec a
         sta err_n
-        ldx #e_replace2 & $FFFF
-        jml ts_raise_l
+        ldx #ec_replace2 & $FFFF
+        jml ts_raise_fc_l
 @two:   cmp #5
         bcc @n
         dec a
         sta err_n
-        ldx #e_replace3 & $FFFF
-        jml ts_raise_l
+        ldx #ec_replace3 & $FFFF
+        jml ts_raise_fc_l
 @n:     lda #1
         ldx #e_rarg & $FFFF
         jsr ss_str
@@ -1465,8 +1465,8 @@ sx_replace:
         lda mp
         cmp #STR_MAX+1
         bcc @fits
-@bigx:  ldx #e_memory & $FFFF
-        jml ts_raise_l
+@bigx:  ldx #ec_memory & $FFFF
+        jml ts_raise_fc_l
 @fits:  jsl str_new_l
         jsr fc_p0_r0               ; r0: the result
         pla
@@ -1590,8 +1590,8 @@ ss_part:
         ldy #4
         lda [t0],y
         bne @ok
-        ldx #e_emptysep & $FFFF
-        jml ts_raise_l
+        ldx #ec_emptysep & $FFFF
+        jml ts_raise_fc_l
 @ok:    lda #2                  ; (find wants the range: the whole str)
         sta bi_argc
         lda 1,s
@@ -1716,8 +1716,8 @@ sx_splitlines:
         bcc @n
         dec a
         sta err_n
-        ldx #e_slargs & $FFFF
-        jml ts_raise_l
+        ldx #ec_slargs & $FFFF
+        jml ts_raise_fc_l
 @n:     lda #$0000              ; ss_n: keep the ends?
         sta f:ss_n
         lda bi_argc
@@ -1887,8 +1887,8 @@ ss_width:
         rts
 @zero:  lda #$0000
         rts
-@big:   ldx #e_memory & $FFFF
-        jml ts_raise_l
+@big:   ldx #ec_memory & $FFFF
+        jml ts_raise_fc_l
 
 ; str.ljust(width[, fillchar]) / rjust / center
 sx_ljust:
@@ -1917,14 +1917,14 @@ ss_just:
         sta err_a
         lda t0+2
         sta err_a+2
-        ldx #e_fillchr & $FFFF
-        jml ts_raise_l
+        ldx #ec_fillchr & $FFFF
+        jml ts_raise_fc_l
 @s:     ldy #4
         lda [t0],y
         cmp #1
         beq @c1
-        ldx #e_fill1 & $FFFF
-        jml ts_raise_l
+        ldx #ec_fill1 & $FFFF
+        jml ts_raise_fc_l
 @c1:    ldy #6
         lda [t0],y
         and #$00FF

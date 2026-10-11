@@ -90,8 +90,8 @@ cl_load_name:
         sta r0+2
         ora r0
         bne @x
-        ldx #e_name & $FFFF
-        jml ts_raise_l
+        ldx #ec_name & $FFFF
+        jml ts_raise_fc_l
 @x:     rts
 
 ; STORE_NAME (u16 name): the top of the stack (left there) into the
@@ -142,8 +142,8 @@ cl_delete_name:
         ldy #1
         lda [vm_ip],y
         sta err_name
-        ldx #e_name & $FFFF
-        jml ts_raise_l
+        ldx #ec_name & $FFFF
+        jml ts_raise_fc_l
 @x:     rts
 
 ; LOAD_CLASSDEREF (u16 free slot): carry set and r0 = the namespace's
@@ -1137,8 +1137,8 @@ cl_subcheck:
         tsc
         cmp #TS_STACK_LOW
         bcs @room
-        ldx #e_isdepth & $FFFF
-        jml ts_raise_l
+        ldx #ec_isdepth & $FFFF
+        jml ts_raise_fc_l
 @room:  lda t1
         sta t0
         lda t1+2
@@ -2123,8 +2123,8 @@ cl_instattr:
         sta err_a
         lda t0+2
         sta err_a+2
-        ldx #e_noattr & $FFFF
-        jml ts_raise_l
+        ldx #ec_noattr & $FFFF
+        jml ts_raise_fc_l
 @inst:  jsr cl_method
         bcc @x
         jmp cl_bind             ; a function: bound to it
@@ -2637,8 +2637,8 @@ cl_inoattr:
         sta err_a
         lda t0+2
         sta err_a+2
-        ldx #e_noattr & $FFFF
-        jml ts_raise_l
+        ldx #ec_noattr & $FFFF
+        jml ts_raise_fc_l
 
 ; r0 = a new bound method: the function r0 bound to the instance t0.
 ; Entry A16 I16; exit A16 I16. A, X, Y, p0 clobbered.
@@ -3739,8 +3739,8 @@ cl_superfind:
         sta err_a
         pla
         sta err_a+2
-        ldx #e_noattr & $FFFF
-        jml ts_raise_l
+        ldx #ec_noattr & $FFFF
+        jml ts_raise_fc_l
 
 ; Carry set and r0 = attribute err_name in the class t0's own namespace
 ; (not its MRO). t0 kept.
@@ -3924,8 +3924,8 @@ cl_descattr:
         sta err_a
         lda t0+2
         sta err_a+2
-        ldx #e_noattr & $FFFF
-        jml ts_raise_l
+        ldx #ec_noattr & $FFFF
+        jml ts_raise_fc_l
 
 ; p0 = a new descriptor of kind A (DS_*), its functions and doc None.
 ; Entry A16 I16; exit A16 I16. A, X, Y clobbered.

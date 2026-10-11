@@ -919,6 +919,16 @@ the lead.
       delattr look names up only (`nm_find`).
     - The harness's `Repl::boot` waits two frames after `>>>` shows, so
       the prompt's last space never opens the first output.
+- **U6b. The bank move (#26), as built:** 172 of `$FE`'s 219 error
+  messages move to `$FC`, to `messages_fc.s`, as `ec_*`. These are the
+  ones raised only by `ldx #e_x & $FFFF` followed at once by
+  `jmp ts_raise` / `jml ts_raise_l`.
+  - Their raises become `jmp ts_raise_fc` (a new `$FE` entry that sets
+    `ts_mbank`) or `jml ts_raise_fc_l`, the same size.
+  - The 47 that are passed around, tabled or compared stay.
+  - The bank lint allows an `ec_` message in any bank, only with an
+    `$FC` reader.
+  - `$FE` 59,260 → 50,167 (−9,093). Benchmarks unchanged; torture green.
 - **U7. Arithmetic dunders.**
   - `NotImplemented` becomes a builtin (an immediate).
   - `op_binary`'s slow path meets an instance and runs `__add__` … `__or__`
@@ -1236,7 +1246,7 @@ since T1 (mailbox #22, #31).
 | `$FF` | Palimpsest: reset, the monitor, the disk boot, the Apple II entry points, the vectors; `bridge.s` at `$FF:F000` | 0, as Palimpsest's 8-bit code expects |
 | `$FE` | Threadsnake's runtime: `repl.s`, `objects.s`, `gc.s`, `vm.s`, `calls.s`, `builtins.s`, `containers.s`, `slices.s`, `hash.s`, `methods.s`, `dicts.s`, `sets.s`, `iters.s`, and the `$FE` side of `seam.s` | `$FE` |
 | `$FD` | Threadsnake's lexer and compiler: `lexer.s`, `compiler.s`, `comprehensions.s` (the compiling half; its append opcodes run in `vm.s`), `closures.s` (scope resolution), and `seam_fd.s` | `$FD` |
-| `$FC` | the str methods: `strings.s` (T2, mailbox #17/#18); Pythia's driver and `exec`/`eval`/`compile`: `pythia.s` (P3); the builtins over iterables: `iters_fc.s` (T3-0); with the `$FC` side of `seam.s` | `$FC` |
+| `$FC` | the str methods: `strings.s` (T2, mailbox #17/#18); Pythia's driver and `exec`/`eval`/`compile`: `pythia.s` (P3); the builtins over iterables: `iters_fc.s` (T3-0); exceptions and pauses: `exc.s`, `pause.s` (T3); classes: `classes.s` (T4); most error messages: `messages_fc.s` (T4 U6b); with the `$FC` side of `seam.s` | `$FC` |
 
 - **Crossings.** Code in one bank reaches the other only through the long
   veneers in `seam.s`: `jsl` to a stub in the callee's bank that pushes the

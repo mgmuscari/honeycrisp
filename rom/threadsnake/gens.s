@@ -186,8 +186,8 @@ gen_resume:
         lda [t0],y
         bit #GS_RUNNING
         beq @idle
-        ldx #e_genrunning & $FFFF
-        jmp ts_raise
+        ldx #ec_genrunning & $FFFF
+        jmp ts_raise_fc
 @idle:  bit #GS_STARTED
         bne @depth
         lda t1+2                ; just started: only None can be sent
@@ -196,13 +196,13 @@ gen_resume:
         cmp #C_NONE
         beq @depth
 @nonone:
-        ldx #e_gensend & $FFFF
-        jmp ts_raise
+        ldx #ec_gensend & $FFFF
+        jmp ts_raise_fc
 @depth: lda vm_depth
         cmp vm_limit
         bcc @go
-        ldx #e_recursion & $FFFF
-        jmp ts_raise
+        ldx #ec_recursion & $FFFF
+        jmp ts_raise_fc
 @go:    ldy #GN_STATE
         lda [t0],y
         and #GS_STARTED
@@ -418,8 +418,8 @@ op_yield_value:
         sta r0+2
         jsr vm_push_r0
         jmp vm_next
-@ign:   ldx #e_genignored & $FFFF
-        jmp ts_raise
+@ign:   ldx #ec_genignored & $FFFF
+        jmp ts_raise_fc
 
 ; [v] -> the generator has returned v: it is finished.
 op_genret:
@@ -479,8 +479,8 @@ gen_end:
         lda t0
         cmp #C_NONE
         bne @val
-        ldx #e_stop & $FFFF
-        jmp ts_raise
+        ldx #ec_stop & $FFFF
+        jmp ts_raise_fc
 @val:   lda t0                  ; (as tx_call's: printed piece by piece;
         sta err_b               ; the value is the exception's args[0])
         sta f:ex_arg
@@ -618,11 +618,6 @@ gm_go:  sta f:gn_mode
         sta f:tc_fn+2
         rts
 
-e_genrunning: .byte "ValueError: generator already executing",0
-e_gensend: .byte "TypeError: can't send non-None value to a just-started generator",0
-e_genignored: .byte "RuntimeError: generator ignored GeneratorExit",0
-e_genstop: .byte "RuntimeError: generator raised StopIteration",0
-e_throwtype: .byte "TypeError: exceptions must be classes or instances deriving from BaseException, not ",2,0
 
 ; ---- generators met by native consumers (mailbox #7 T2-b, #30, #71 C) -------
 ;
@@ -1153,8 +1148,8 @@ bi_map:
         lda bi_argc
         cmp #2
         bcs @ok
-        ldx #e_mapargs & $FFFF
-        jmp ts_raise
+        ldx #ec_mapargs & $FFFF
+        jmp ts_raise_fc
 @ok:    lda #1
         jsr gn_iterables
         lda #PL_MAP
@@ -1166,8 +1161,8 @@ bi_filter:
         cmp #2
         beq @ok
         sta err_n
-        ldx #e_filterargs & $FFFF
-        jmp ts_raise
+        ldx #ec_filterargs & $FFFF
+        jmp ts_raise_fc
 @ok:    lda #1
         jsr gn_iterables
         lda #PL_FILTER
@@ -1184,8 +1179,8 @@ bi_callit:
         lda t0
         cmp #C_BUILTIN
         bcs @ok
-@no:    ldx #e_callit & $FFFF
-        jmp ts_raise
+@no:    ldx #ec_callit & $FFFF
+        jmp ts_raise_fc
 @heap:  jsr ts_type
         cmp #TY_FUNC
         beq @ok
@@ -1246,6 +1241,3 @@ gn_tailargs:
         pla
         jmp bi_tail
 
-e_mapargs: .byte "TypeError: map() must have at least two arguments.",0
-e_filterargs: .byte "TypeError: filter expected 2 arguments, got ",5,0
-e_callit: .byte "TypeError: iter(v, w): v must be callable",0

@@ -103,8 +103,8 @@ ts_hash:
         sta err_a
         lda t0+2
         sta err_a+2
-        ldx #e_unhashable & $FFFF
-        jmp ts_raise
+        ldx #ec_unhashable & $FFFF
+        jmp ts_raise_fc
 
 ; m0 = m0 * 33 ^ A: one step of the hashes below (32 bits).
 ; Entry A16 I16; exit A16 I16. A, X, m1 clobbered.
@@ -193,8 +193,8 @@ hs_cells:
         tsc
         cmp #TS_STACK_LOW
         bcs @room
-        ldx #e_hashdepth & $FFFF
-        jmp ts_raise
+        ldx #ec_hashdepth & $FFFF
+        jmp ts_raise_fc
 @room:  lda t0+2
         pha
         lda t0
@@ -928,8 +928,8 @@ ht_add_h:
         ldy #8
         cmp [p1],y
         bcc @refind
-        ldx #e_memory & $FFFF
-        jmp ts_raise
+        ldx #ec_memory & $FFFF
+        jmp ts_raise_fc
 @refind:
         jsr ht_find             ; (not there: where it goes now)
 @room:  ldy #6                  ; entry fill, in slot ht_free
@@ -1115,8 +1115,8 @@ nx_dict:
         iny
         lda [t0],y
         bne @more
-        ldx #e_dictkeys & $FFFF
-        jmp ts_raise
+        ldx #ec_dictkeys & $FFFF
+        jmp ts_raise_fc
 @more:  ldy #20
         lda [t0],y
         sec
@@ -1253,8 +1253,8 @@ ht_print:
         tsc
         cmp #TS_STACK_LOW
         bcs @room
-        ldx #e_reprdepth & $FFFF
-        jmp ts_raise
+        ldx #ec_reprdepth & $FFFF
+        jmp ts_raise_fc
 @room:  jsr ts_type
         cmp #TY_DICT
         beq @dict
@@ -1421,8 +1421,8 @@ ht_print:
 ht_eq2: tsc
         cmp #TS_STACK_LOW
         bcs @room
-        ldx #e_cmpdepth & $FFFF
-        jmp ts_raise
+        ldx #ec_cmpdepth & $FFFF
+        jmp ts_raise_fc
 @room:  ldy #4                  ; the same size?
         lda [t0],y
         cmp [t1],y
@@ -1620,8 +1620,8 @@ bi_dict:
         cmp #2
         bcc @ok
         sta err_n
-        ldx #e_dictargs & $FFFF
-        jmp ts_raise
+        ldx #ec_dictargs & $FFFF
+        jmp ts_raise_fc
 @ok:    lda #TY_DICT
         jsr ht_new
         lda bi_argc
@@ -1771,8 +1771,8 @@ hd_merge:
         sta err_b
         lda 3,s
         sta err_n
-        ldx #e_dictlen & $FFFF
-        jmp ts_raise
+        ldx #ec_dictlen & $FFFF
+        jmp ts_raise_fc
 @add:   lda [p2]                ; key and value
         sta t0
         ldy #2
@@ -1814,8 +1814,8 @@ hb_idle:
         cmp #$FFFF
         bne @no
         rts
-@no:    ldx #e_builder & $FFFF
-        jmp ts_raise
+@no:    ldx #ec_builder & $FFFF
+        jmp ts_raise_fc
 
 ; The newest hold is a builder's again (ht_hbase = its slot); refused,
 ; as hb_begin, unless no builder is going.
@@ -2239,8 +2239,8 @@ bi_hash:
         cmp #1
         beq @one
         sta err_n
-        ldx #e_hashargs & $FFFF
-        jmp ts_raise
+        ldx #ec_hashargs & $FFFF
+        jmp ts_raise_fc
 @one:   jsr bi_arg0
         jmp ts_hash
 
@@ -2498,16 +2498,9 @@ s_fset0: .byte "frozenset()",0
 s_fset: .byte "frozenset(",0
 s_dictdots: .byte "{...}",0
 s_colon: .byte ": ",0
-e_unhashable: .byte "TypeError: unhashable type: '",2,"'",0
-e_hashdepth: .byte "RecursionError: maximum recursion depth exceeded",0
 e_keyerror: .byte "KeyError: ",7,0
 e_dictsize: .byte "RuntimeError: dictionary changed size during iteration",0
 e_setsize: .byte "RuntimeError: Set changed size during iteration",0
-e_builder: .byte "SystemError: a builder started inside another",0
-e_dictkeys: .byte "RuntimeError: dictionary keys changed during iteration",0
 e_dictseq: .byte "TypeError: cannot convert dictionary update sequence element #",5," to a sequence",0
-e_dictlen: .byte "ValueError: dictionary update sequence element #",5," has length ",6,"; 2 is required",0
-e_dictargs: .byte "TypeError: dict expected at most 1 argument, got ",5,0
 e_setargs: .byte "TypeError: set expected at most 1 argument, got ",5,0
 e_fsargs: .byte "TypeError: frozenset expected at most 1 argument, got ",5,0
-e_hashargs: .byte "TypeError: hash() takes exactly one argument (",5," given)",0

@@ -76,8 +76,8 @@ cp_fb_push:
         lda f:fb_top
         cmp #FB_MAX*FB_SIZE
         bcc @room
-        ldx #e_nested & $FFFF
-        jml ts_raise_l
+        ldx #ec_nested & $FFFF
+        jml ts_raise_fc_l
 @room:  tax
         clc
         adc #FB_SIZE
@@ -324,8 +324,8 @@ cp_bound_now:
         plx
         pla
         rts
-@bad:   ldx #e_bound & $FFFF
-        jml ts_raise_l
+@bad:   ldx #ec_bound_m & $FFFF
+        jml ts_raise_fc_l
 ; Per opcode: 1 when it is call-like (a call, FOR_ITER, SEND, a yield,
 ; and the ops that hand their work to a prelude function: gens.s
 ; gen_opcall).
@@ -382,8 +382,8 @@ cp_try:
         beq @exc
         cmp #T_KW+KW_FINALLY
         beq @fin
-        ldx #e_tryblock & $FFFF
-        jml ts_raise_l
+        ldx #ec_tryblock & $FFFF
+        jml ts_raise_fc_l
 @exc:   jsr cp_excepts
 @fin:
 ; The finally, if there is one (tk = finally), else a bare END_FINALLY
@@ -577,8 +577,8 @@ cp_excepts:
 @cl:    jsr cp_fb_cur
         lda f:fb_stk+FB_BARE,x
         beq @ok
-        ldx #e_baremust & $FFFF
-        jml ts_raise_l
+        ldx #ec_baremust & $FFFF
+        jml ts_raise_fc_l
 @ok:    lda #CP_SK_EXCEPT
         jsr cp_header
         jsr lx_next

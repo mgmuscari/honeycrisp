@@ -43,8 +43,8 @@ vm_push:
         lda vm_depth
         cmp vm_limit
         bcc @ok
-        ldx #e_recursion & $FFFF
-        jmp ts_raise
+        ldx #ec_recursion & $FFFF
+        jmp ts_raise_fc
 @ok:    jsr vm_poll
         lda p1                  ; a root while its frame is allocated
         sta gc_root
@@ -243,8 +243,8 @@ vm_poll:
         beq @int                ; serving an EXEC, before its code or after
 @hard:  lda #EXF_HARD+EXF_NOPAUSE ; it: #65) hard too, so serve()'s except
         sta f:ex_mkf            ; never takes it for the EXEC's error
-@int:   ldx #e_interrupt & $FFFF
-        jmp ts_raise
+@int:   ldx #ec_interrupt & $FFFF
+        jmp ts_raise_fc
 ; Nothing typed after a KILL has any effect beyond stopping the
 ; program. vm_poll only ever takes a Ctrl-C; if it ever takes another
 ; key, it must take it, then check KILLED, as KEYIN does (#77).
@@ -284,8 +284,8 @@ vm_poll:
 @nol:   lda f:py_stop           ; no session: an agent's code a pause let
         bne @stop               ; go (pause.s px_letgo, #43) stops the same
         rts
-@late:  ldx #e_timeout & $FFFF  ; (its result: ts_err_end's hook)
-        jmp ts_raise
+@late:  ldx #ec_timeout & $FFFF  ; (its result: ts_err_end's hook)
+        jmp ts_raise_fc
 @stop:  cmp #PY_STOPG
         bcs @hard
         jsr vm_vbl
@@ -475,8 +475,8 @@ op_load_global:
         sta r0+2
         ora r0
         bne vm_push_r0_3
-        ldx #e_name & $FFFF
-        jmp ts_raise
+        ldx #ec_name & $FFFF
+        jmp ts_raise_fc
 
 op_store_global:
         jsr vm_pop_t0
@@ -522,8 +522,8 @@ op_load_fast:
         lda [vm_co],y
         and #$7FFF              ; (a comprehension's hidden local: bit 15)
         sta err_name
-        ldx #e_unbound & $FFFF
-        jmp ts_raise
+        ldx #ec_unbound & $FFFF
+        jmp ts_raise_fc
 
 op_store_fast:
         jsr vm_pop_t0
@@ -829,8 +829,8 @@ vm_call_cell:                   ; (methods.s: a bound builtin, its vm_ip past)
         clc
         adc #KW_N
         sta err_name
-        ldx #e_nokw & $FFFF
-        jmp ts_raise
+        ldx #ec_nokw & $FFFF
+        jmp ts_raise_fc
 @call:  txa                     ; err_name: the builtin, for its messages
         lsr a
         tay
@@ -1304,8 +1304,8 @@ op_delete_global:
         sta f:nm_globals,x
         sta f:nm_globals+2,x
         jmp vm_next3
-@unb:   ldx #e_name & $FFFF
-        jmp ts_raise
+@unb:   ldx #ec_name & $FFFF
+        jmp ts_raise_fc
 
 ; del NAME, a local: UnboundLocalError unless bound.
 op_delete_fast:

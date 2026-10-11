@@ -1016,8 +1016,8 @@ thunk:  jsl entry
         lda f:gc_tmpn
         cmp #GC_TMP_N*4
         bcc @room
-        ldx #e_held & $FFFF     ; (a defect: holds nest too deep)
-        jml ts_raise_l
+        ldx #ec_held & $FFFF     ; (a defect: holds nest too deep)
+        jml ts_raise_fc_l
 @room:  tax
         lda p0
         sta f:gc_tmp,x

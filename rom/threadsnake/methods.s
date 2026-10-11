@@ -564,8 +564,8 @@ mt_data:
         lda [p2],y
         sta r0+2
         rts
-@no:    ldx #e_noattr & $FFFF
-        jmp ts_raise
+@no:    ldx #ec_noattr & $FFFF
+        jmp ts_raise_fc
 
 ; A = which of an int's attributes err_name is when t0 is an int or a
 ; bool (J_REAL - J_REAL .. J_DENOMINATOR - J_REAL), carry set; carry clear
@@ -880,8 +880,8 @@ ts_setattr:
         jsr ht_add
         jmp gc_drop
 @no:    jmp mt_noset
-@nstr:  ldx #e_namestr & $FFFF
-        jmp ts_raise
+@nstr:  ldx #ec_namestr & $FFFF
+        jmp ts_raise_fc
 
 ; [x] -> [], del x.name (u16 name).
 op_delete_attr:
@@ -913,8 +913,8 @@ ts_delattr:
         lda err_name            ; (__name__ cannot go)
         cmp f:nm_xname
         bne @nn
-        ldx #e_namestr & $FFFF
-        jmp ts_raise
+        ldx #ec_namestr & $FFFF
+        jmp ts_raise_fc
 @nn:    lda t0
         sta err_a
         lda t0+2
@@ -927,8 +927,8 @@ ts_delattr:
         jsr ht_del
         bcc @none
         jmp gc_drop
-@none:  ldx #e_noattr & $FFFF
-        jmp ts_raise
+@none:  ldx #ec_noattr & $FFFF
+        jmp ts_raise_fc
 @no:    jmp mt_noset
 
 ; AttributeError for setting or deleting attribute err_name of the
@@ -943,8 +943,8 @@ mt_noset:
         sta err_a+2
         jsr int_attr
         bcc @ni
-        ldx #e_notw & $FFFF
-        jmp ts_raise
+        ldx #ec_notw & $FFFF
+        jmp ts_raise_fc
 @ni:    jsr ts_type
         cmp #TY_RANGE
         beq @rs
@@ -955,15 +955,15 @@ mt_noset:
         sbc #MT_FIRST+J_START
         cmp #3
         bcs @meth
-        ldx #e_roattr & $FFFF
-        jmp ts_raise
+        ldx #ec_roattr & $FFFF
+        jmp ts_raise_fc
 @meth:  lda err_name
         jsr mt_find
         beq @nod
-        ldx #e_mro & $FFFF
-        jmp ts_raise
-@nod:   ldx #e_nodict & $FFFF
-        jmp ts_raise
+        ldx #ec_mro_m & $FFFF
+        jmp ts_raise_fc
+@nod:   ldx #ec_nodict_m & $FFFF
+        jmp ts_raise_fc
 
 ; t3 = the attribute dict of the function t0 (made when it has none;
 ; t0 is a root).
@@ -1079,8 +1079,8 @@ fn_getattr:
         lsr a
         lsr a
         jmp nm_str
-@no:    ldx #e_noattr & $FFFF
-        jmp ts_raise
+@no:    ldx #ec_noattr & $FFFF
+        jmp ts_raise_fc
 
 ; Print the bound method t0: <built-in method NAME of TYPE object>.
 ; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered (t0 kept).
@@ -1254,8 +1254,8 @@ mt_call:
         lda mt_tab,x
         and #MK_KW
         bne @call
-        ldx #e_mnokw & $FFFF
-        jmp ts_raise
+        ldx #ec_mnokw & $FFFF
+        jmp ts_raise_fc
 @call:  lda mt_tab,x            ; a generator among its iterables:
         and #MK_GEN             ; prelude.s's <via> drains it (gens.s)
         beq @run
@@ -1403,8 +1403,8 @@ kw_only:
         bra @k
 @bad:   pla
         sta err_n
-        ldx #e_kwunexp & $FFFF
-        jmp ts_raise
+        ldx #ec_kwunexp & $FFFF
+        jmp ts_raise_fc
 @x:     rts
 
 ; ---- argument counts, for the messages --------------------------------------
@@ -1423,8 +1423,8 @@ mt_one: jsr mt_n
         bne @err
         rts
 @err:   sta err_n
-        ldx #e_mone & $FFFF
-        jmp ts_raise
+        ldx #ec_mone & $FFFF
+        jmp ts_raise_fc
 
 ; ... no argument after self: "list.copy() takes no arguments (1 given)".
 mt_none:
@@ -1432,8 +1432,8 @@ mt_none:
         bne @err
         rts
 @err:   sta err_n
-        ldx #e_mnone & $FFFF
-        jmp ts_raise
+        ldx #ec_mnone & $FFFF
+        jmp ts_raise_fc
 
 ; ... between X and Y arguments after self, in Argument Clinic's words:
 ; "pop expected at most 1 argument, got 2", "insert expected 2
@@ -1620,8 +1620,8 @@ lm_pop: ldx #0
         lda [t0],y
         sta m1
         bne @some
-        ldx #e_popempty & $FFFF
-        jmp ts_raise
+        ldx #ec_popempty & $FFFF
+        jmp ts_raise_fc
 @some:  lda m0+2                ; negative: from the end
         bpl @pos
         lda m0
@@ -1653,8 +1653,8 @@ lm_pop: ldx #0
         sta r0+2
         pla
         jmp ls_take
-@out:   ldx #e_popindex & $FFFF
-        jmp ts_raise
+@out:   ldx #ec_popindex & $FFFF
+        jmp ts_raise_fc
 
 ; Take item A out of the list t0 (p2 = its cells): the ones after it
 ; move down, the length drops by one.
@@ -1701,8 +1701,8 @@ lm_remove:
         pha                     ; to the end
         jsr sm_find
         bcs @found
-        ldx #e_remove & $FFFF
-        jmp ts_raise
+        ldx #ec_remove & $FFFF
+        jmp ts_raise_fc
 @found: pha
         jsr lm_self
         jsr ts_type
@@ -1878,8 +1878,8 @@ sm_bound:
         bcc @x
         lda m1
 @x:     rts
-@bad:   ldx #e_idxint & $FFFF
-        jmp ts_raise
+@bad:   ldx #ec_idxint & $FFFF
+        jmp ts_raise_fc
 @int:   jsr int_untag0
         jmp lm_clamp
 
@@ -1958,8 +1958,8 @@ rm_index:
         sta err_b
         lda t0+2
         sta err_b+2
-        ldx #e_rgindex & $FFFF
-        jmp ts_raise
+        ldx #ec_rgindex & $FFFF
+        jmp ts_raise_fc
 @in:    lda #1                  ; (an int, or a bool: it is in the range)
         jsr mt_arg
         jsr ts_bool2int
@@ -2017,8 +2017,8 @@ rg_t1_start:
 lm_sort:
         jsr mt_n
         beq @nopos
-        ldx #e_sortpos & $FFFF
-        jmp ts_raise
+        ldx #ec_sortpos & $FFFF
+        jmp ts_raise_fc
 @nopos: jsr srt_kw
         pha
         lda f:bi_keyf
@@ -2041,8 +2041,8 @@ srt_kw: lda f:bi_kwc
         cmp #3
         bcc @kwn
         sta err_n
-        ldx #e_sortkw & $FFFF
-        jmp ts_raise
+        ldx #ec_sortkw & $FFFF
+        jmp ts_raise_fc
 @kwn:   lda #MT_FIRST+J_SORT
         sta err_name
         ldx #kw_sort & $FFFF
@@ -2849,26 +2849,8 @@ s_atleast: .byte "at least ",0
 s_atmost: .byte "at most ",0
 s_argument: .byte " argument",0
 s_got:  .byte ", got ",0
-e_noattr: .byte "AttributeError: '",2,"' object has no attribute '",1,"'",0
-e_notw: .byte "AttributeError: attribute '",1,"' of 'int' objects is not writable",0
-e_namestr: .byte "TypeError: __name__ must be set to a string object",0
-e_roattr: .byte "AttributeError: readonly attribute",0
-e_mro:  .byte "AttributeError: '",2,"' object attribute '",1,"' is read-only",0
-e_nodict: .byte "AttributeError: '",2,"' object has no attribute '",1,"' and no __dict__ for setting new attributes",0
-e_nokw: .byte "TypeError: ",1,"() takes no keyword arguments",0
-e_mnokw: .byte "TypeError: ",2,".",1,"() takes no keyword arguments",0
-e_kwunexp: .byte "TypeError: ",1,"() got an unexpected keyword argument '",8,"'",0
-e_mone: .byte "TypeError: ",2,".",1,"() takes exactly one argument (",5," given)",0
-e_mnone: .byte "TypeError: ",2,".",1,"() takes no arguments (",5," given)",0
-e_popempty: .byte "IndexError: pop from empty list",0
-e_popindex: .byte "IndexError: pop index out of range",0
-e_remove: .byte "ValueError: list.remove(x): x not in list",0
 e_lsindex: .byte "ValueError: ",7," is not in list",0
 e_tpindex: .byte "ValueError: tuple.index(x): x not in tuple",0
-e_rgindex: .byte "ValueError: ",7," is not in range",0
-e_idxint: .byte "TypeError: slice indices must be integers or have an __index__ method",0
-e_sortpos: .byte "TypeError: sort() takes no positional arguments",0
-e_sortkw: .byte "TypeError: sort() takes at most 2 keyword arguments (",5," given)",0
 e_prsep: .byte "TypeError: sep must be None or a string, not ",2,0
 e_prend: .byte "TypeError: end must be None or a string, not ",2,0
 
@@ -2878,19 +2860,9 @@ kw_split: .word MT_FIRST+J_SEP, MT_FIRST+J_MAXSPLIT, 0
 e_argstr: .byte "TypeError: ",1,"() argument ",5," must be str, not ",2,0
 e_rarg: .byte "TypeError: replace() argument ",5," must be str, not ",2,0
 e_mustbe: .byte "TypeError: must be str, not ",2,0
-e_mustnone: .byte "TypeError: must be str or None, not ",2,0
-e_substr: .byte "ValueError: substring not found",0
-e_emptysep: .byte "ValueError: empty separator",0
-e_splitargs: .byte "TypeError: ",1,"() takes at most 2 arguments (",5," given)",0
-e_slargs: .byte "TypeError: splitlines() takes at most 1 argument (",5," given)",0
-e_replace2: .byte "TypeError: replace() takes at least 2 positional arguments (",5," given)",0
-e_replace3: .byte "TypeError: replace() takes at most 3 arguments (",5," given)",0
 e_withtype: .byte "TypeError: ",1," first arg must be str or a tuple of str, not ",2,0
 e_withtuple: .byte "TypeError: tuple for ",1," must only contain str, not ",2,0
-e_joinitem: .byte "TypeError: sequence item ",5,": expected str instance, ",3," found",0
 e_joiniter: .byte "TypeError: can only join an iterable",0
 e_strip: .byte "TypeError: strip arg must be None or str",0
 e_stripl: .byte "TypeError: lstrip arg must be None or str",0
 e_stripr: .byte "TypeError: rstrip arg must be None or str",0
-e_fill1: .byte "TypeError: The fill character must be exactly one character long",0
-e_fillchr: .byte "TypeError: The fill character must be a unicode character, not ",2,0

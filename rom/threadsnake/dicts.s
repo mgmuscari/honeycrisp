@@ -149,8 +149,8 @@ vw_print:
         tsc
         cmp #TS_STACK_LOW
         bcs @room
-        ldx #e_reprdepth & $FFFF
-        jmp ts_raise
+        ldx #ec_reprdepth & $FFFF
+        jmp ts_raise_fc
 @room:  jsr ts_typename
         jsr ts_puts
         ldx #s_vopen & $FFFF
@@ -729,8 +729,8 @@ dm_popitem:
         ldy #4
         lda [t3],y
         bne @some
-        ldx #e_popitem & $FFFF
-        jmp ts_raise
+        ldx #ec_popitem & $FFFF
+        jmp ts_raise_fc
 @some:  ldy #6                  ; the last live entry
         lda [t3],y
         sta t1
@@ -789,7 +789,6 @@ dm_popitem:
 
 s_vopen: .byte "([",0
 s_vclose: .byte "])",0
-e_popitem: .byte "KeyError: popitem(): dictionary is empty",0  ; (str(e): its repr)
 
 ; ---- dict | dict ------------------------------------------------------------
 

@@ -61,8 +61,8 @@ ex_go:  phx
         beq @e0
         ldx #e_evalnone & $FFFF
 @e0:    jml ts_raise_l
-@more:  ldx #e_execglobals & $FFFF
-        jml ts_raise_l
+@more:  ldx #ec_execglobals & $FFFF
+        jml ts_raise_fc_l
 @one:   lda #0
         jsr fc_arg
         pla
@@ -210,8 +210,8 @@ bi_compile:
         ldx #CU_SINGLE
         bcs @ok
 @badmode:
-        ldx #e_compmodev & $FFFF
-        jml ts_raise_l
+        ldx #ec_compmodev & $FFFF
+        jml ts_raise_fc_l
 @ok:    phx
         lda #0
         jsr fc_arg
@@ -254,8 +254,8 @@ bi_pythia:
         lda bi_argc
         beq @go
         sta err_n
-        ldx #e_pythiaargs & $FFFF
-        jml ts_raise_l
+        ldx #ec_pythiaargs & $FFFF
+        jml ts_raise_fc_l
 @go:    lda #C_NONE
         sta r0
         stz r0+2
@@ -295,8 +295,8 @@ PY_OPS     = 19
 bi_py:  jsl py_agent_code_l     ; (A survives the veneer; Z doesn't)
         cmp #0
         beq @ok
-        ldx #e_pydrv & $FFFF
-        jml ts_raise_l
+        ldx #ec_pydrv & $FFFF
+        jml ts_raise_fc_l
 @ok:    lda bi_argc
         beq @bad
         lda #0
@@ -311,8 +311,8 @@ bi_py:  jsl py_agent_code_l     ; (A survives the veneer; Z doesn't)
         asl a
         tax
         jmp (py_ops,x)
-@bad:   ldx #e_pyop & $FFFF
-        jml ts_raise_l
+@bad:   ldx #ec_pyop & $FFFF
+        jml ts_raise_fc_l
 py_ops: .word py_ns & $FFFF, py_load & $FFFF, py_set & $FFFF
         .word py_attach & $FFFF, py_detach & $FFFF, py_ex & $FFFF
         .word py_ev & $FFFF, py_result & $FFFF, py_wait & $FFFF
@@ -376,8 +376,8 @@ py_attach:
         M8
         sta f:PY_C02D
         M16
-        ldx #e_nocard & $FFFF
-        jml ts_raise_l
+        ldx #ec_nocard & $FFFF
+        jml ts_raise_fc_l
 @card:  lda f:pl_tab+PL_PYBUF*4+2 ; the capture, once
         bne @buf
         lda #PY_CAP

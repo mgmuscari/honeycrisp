@@ -494,13 +494,13 @@ str_char:
 bi_range:
         lda bi_argc
         bne @some
-        ldx #e_range0 & $FFFF
-        jmp ts_raise
+        ldx #ec_range0 & $FFFF
+        jmp ts_raise_fc
 @some:  cmp #4
         bcc @ok
         sta err_n
-        ldx #e_range4 & $FFFF
-        jmp ts_raise
+        ldx #ec_range4 & $FFFF
+        jmp ts_raise_fc
 @ok:    lda #16
         ldx #TY_RANGE
         jsr ts_alloc            ; (the arguments are roots on the stack)
@@ -541,8 +541,8 @@ bi_range:
         lda [p0],y
         cmp #$0001
         bne @fine
-        ldx #e_rangestep & $FFFF
-        jmp ts_raise
+        ldx #ec_rangestep & $FFFF
+        jmp ts_raise_fc
 @fine:  jmp p0_r0
 
 ; The argument at [bi_args]+Y, an int, to the range p0 at +X.
@@ -688,9 +688,6 @@ rg_print:
 s_range: .byte "range(",0
 s_comma: .byte ", ",0
 e_notiter: .byte "TypeError: '",2,"' object is not iterable",0
-e_range0: .byte "TypeError: range expected at least 1 argument, got 0",0
-e_range4: .byte "TypeError: range expected at most 3 arguments, got ",5,0
-e_rangestep: .byte "ValueError: range() arg 3 must not be zero",0
 
 ; ---- lists and tuples -------------------------------------------------------
 
@@ -733,8 +730,8 @@ sq_cells:
 ; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
 tp_new: cmp #TP_MAX+1
         bcc @ok
-        ldx #e_memory & $FFFF
-        jmp ts_raise
+        ldx #ec_memory & $FFFF
+        jmp ts_raise_fc
 @ok:    pha
         asl a
         asl a
@@ -794,8 +791,8 @@ ls_new: pha                     ; the room
 ls_grow:
         cmp #LS_MAX+1
         bcc @ok
-        ldx #e_memory & $FFFF
-        jmp ts_raise
+        ldx #ec_memory & $FFFF
+        jmp ts_raise_fc
 @ok:    asl a
         asl a
         adc #4
@@ -1118,8 +1115,8 @@ seq_binary:
         cmp 1,s
         beq @lex
         pla
-        ldx #e_compare & $FFFF
-        jmp ts_raise
+        ldx #ec_compare & $FFFF
+        jmp ts_raise_fc
 @lex:   pla
         jmp seq_lex
 @err:   jmp bin_err
@@ -1138,8 +1135,8 @@ seq_binary:
         cmp 1,s
         beq @same
         pla
-        ldx #e_seqcat & $FFFF
-        jmp ts_raise
+        ldx #ec_seqcat & $FFFF
+        jmp ts_raise_fc
 @same:  pla
         jmp seq_concat
 @mul:   lda t1
@@ -1319,8 +1316,8 @@ seq_lex:
         tsc
         cmp #TS_STACK_LOW
         bcs @room
-        ldx #e_cmpdepth & $FFFF
-        jmp ts_raise
+        ldx #ec_cmpdepth & $FFFF
+        jmp ts_raise_fc
 @room:  lda #$0000
         pha                     ; 1,s: the index
 @l:     jsr ts_type
@@ -1524,8 +1521,8 @@ seq_eq: pha
         tsc
         cmp #TS_STACK_LOW
         bcs @room
-        ldx #e_cmpdepth & $FFFF
-        jmp ts_raise
+        ldx #ec_cmpdepth & $FFFF
+        jmp ts_raise_fc
 @room:  pla
         jsr sq_cells
         pha                     ; the length
@@ -1678,8 +1675,8 @@ ts_subscr:
         bcc @rgi
         jmp rg_slice
 @rgi:   jmp rg_index
-@not:   ldx #e_notsub & $FFFF
-        jmp ts_raise
+@not:   ldx #ec_notsub & $FFFF
+        jmp ts_raise_fc
 @sl:    jmp sq_slice
 @seq:   jsr sq_cells
         tax
@@ -1688,13 +1685,13 @@ ts_subscr:
         bcs @sint
         jsr is_slice
         bcs @sl
-        ldx #e_seqidx & $FFFF
-        jmp ts_raise
+        ldx #ec_seqidx & $FFFF
+        jmp ts_raise_fc
 @sint:  txa
         jsr ix_norm
         bcs @sok
-        ldx #e_seqrange & $FFFF
-        jmp ts_raise
+        ldx #ec_seqrange & $FFFF
+        jmp ts_raise_fc
 @sok:   asl a
         asl a
         tay
@@ -1710,14 +1707,14 @@ ts_subscr:
         bcs @tint
         jsr is_slice
         bcs @sl
-        ldx #e_stridx & $FFFF
-        jmp ts_raise
+        ldx #ec_stridx & $FFFF
+        jmp ts_raise_fc
 @tint:  ldy #4
         lda [p2],y
         jsr ix_norm
         bcs @tok
-        ldx #e_strrange & $FFFF
-        jmp ts_raise
+        ldx #ec_strrange & $FFFF
+        jmp ts_raise_fc
 @tok:   clc
         adc #6
         tay
@@ -1762,8 +1759,8 @@ rg_index:
         lda t1
         lsr a
         bcs @int
-        ldx #e_seqidx & $FFFF
-        jmp ts_raise
+        ldx #ec_seqidx & $FFFF
+        jmp ts_raise_fc
 @int:   jsr rg_len              ; m0 = the length
         lda m0
         sta m1
@@ -1822,8 +1819,8 @@ rg_index:
         lda [p2],y
         sta t1+2
         jmp int_add
-@out:   ldx #e_rangeidx & $FFFF
-        jmp ts_raise
+@out:   ldx #ec_rangeidx & $FFFF
+        jmp ts_raise_fc
 
 ; ---- printing ----------------------------------------------------------------
 
@@ -1839,8 +1836,8 @@ seq_print:
         tsc
         cmp #TS_STACK_LOW
         bcs @room
-        ldx #e_reprdepth & $FFFF
-        jmp ts_raise
+        ldx #ec_reprdepth & $FFFF
+        jmp ts_raise_fc
 @room:  lda f:rp_head
 @find:  beq @new
         tax
@@ -1932,8 +1929,8 @@ bi_list:
         cmp #2
         bcc @ok
         sta err_n
-        ldx #e_listargs & $FFFF
-        jmp ts_raise
+        ldx #ec_listargs & $FFFF
+        jmp ts_raise_fc
 @ok:    lda #0
         jsr ls_new
         lda bi_argc
@@ -1960,8 +1957,8 @@ bi_tuple:
         cmp #2
         bcc @ok
         sta err_n
-        ldx #e_tupleargs & $FFFF
-        jmp ts_raise
+        ldx #ec_tupleargs & $FFFF
+        jmp ts_raise_fc
 @ok:    lda bi_argc
         bne @arg
         lda #0
@@ -2005,19 +2002,8 @@ bi_tuple:
         jmp p0_r0
 
 s_dots: .byte "...",0
-e_seqcat: .byte "TypeError: can only concatenate ",2," (not ",34,3,34,") to ",2,0
-e_notsub: .byte "TypeError: '",2,"' object is not subscriptable",0
-e_seqidx: .byte "TypeError: ",2," indices must be integers or slices, not ",3,0
-e_seqrange: .byte "IndexError: ",2," index out of range",0
-e_stridx: .byte "TypeError: string indices must be integers, not '",3,"'",0
-e_strrange: .byte "IndexError: string index out of range",0
-e_rangeidx: .byte "IndexError: range object index out of range",0
-e_reprdepth: .byte "RecursionError: maximum recursion depth exceeded while getting the repr of an object",0
-e_cmpdepth: .byte "RecursionError: maximum recursion depth exceeded in comparison",0
 e_frame: .byte "SystemError: a Python frame is needed here",0
 e_frame0: .byte "SystemError: a Python frame is needed outside a restartable operation",0
-e_listargs: .byte "TypeError: list expected at most 1 argument, got ",5,0
-e_tupleargs: .byte "TypeError: tuple expected at most 1 argument, got ",5,0
 
 ; ---- is, in --------------------------------------------------------------------
 
@@ -2088,8 +2074,8 @@ ts_contains:
         cmp #TY_FROZENSET+1
         bcs @not
         jmp ht_contains
-@not:   ldx #e_innotiter & $FFFF
-        jmp ts_raise
+@not:   ldx #ec_innotiter & $FFFF
+        jmp ts_raise_fc
 @seq:   lda #$0000              ; restartable: it only reads
         pha                     ; 9,s: the index
         lda t1+2
@@ -2144,8 +2130,8 @@ ts_contains:
 str_contains:
         jsr str_t0
         bcs @ok
-        ldx #e_instr & $FFFF
-        jmp ts_raise
+        ldx #ec_instr & $FFFF
+        jmp ts_raise_fc
 @ok:    jsr str_lens            ; m0 = the needle's length, m1 the str's
         lda m1
         sec
@@ -2317,8 +2303,8 @@ ts_setitem:
         cmp #TY_DICT
         bne @nd
         jmp dict_set
-@nd:    ldx #e_setitem & $FFFF
-        jmp ts_raise
+@nd:    ldx #ec_setitem & $FFFF
+        jmp ts_raise_fc
 @list:  jsr is_slice
         bcc @item
         jmp ls_setslice
@@ -2429,14 +2415,14 @@ ls_index:
         lda t1
         lsr a
         bcs @int
-        ldx #e_seqidx & $FFFF
-        jmp ts_raise
+        ldx #ec_seqidx & $FFFF
+        jmp ts_raise_fc
 @int:   jsr ts_type
         jsr sq_cells
         jsr ix_norm
         bcs @x
-        ldx #e_setrange & $FFFF
-        jmp ts_raise
+        ldx #ec_setrange & $FFFF
+        jmp ts_raise_fc
 @x:     rts
 
 ; Replace the top of the VM stack, t0, with its A items, the first on
@@ -2634,8 +2620,8 @@ ts_unpack_ex:
         sta err_n
         lda t3
         sta err_b
-        ldx #e_unpackleast & $FFFF
-        jmp ts_raise
+        ldx #ec_unpackleast & $FFFF
+        jmp ts_raise_fc
 @fits:  lda t3                  ; the starred list: what is left between
         sec
         sbc t2
@@ -2799,13 +2785,8 @@ cl_reverse:
         bra @l
 @x:     rts
 
-e_innotiter: .byte "TypeError: argument of type '",3,"' is not iterable",0
-e_instr: .byte "TypeError: 'in <string>' requires string as left operand, not ",2,0
-e_setitem: .byte "TypeError: '",2,"' object does not support item assignment",0
-e_setrange: .byte "IndexError: list assignment index out of range",0
 e_delseq: .byte "TypeError: '",2,"' object doesn't support item deletion",0
 e_delitem: .byte "TypeError: '",2,"' object does not support item deletion",0
 e_unpacktype: .byte "TypeError: cannot unpack non-iterable ",2," object",0
 e_unpackfew: .byte "ValueError: not enough values to unpack (expected ",5,", got ",6,")",0
-e_unpackleast: .byte "ValueError: not enough values to unpack (expected at least ",5,", got ",6,")",0
 e_unpackmany: .byte "ValueError: too many values to unpack (expected ",5,")",0

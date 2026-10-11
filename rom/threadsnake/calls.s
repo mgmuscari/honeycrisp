@@ -1835,8 +1835,8 @@ dr_unbound:
         tay
         lda [p1],y
         sta err_name
-        ldx #e_unbound & $FFFF
-        jmp ts_raise
+        ldx #ec_unbound & $FFFF
+        jmp ts_raise_fc
 @free:  asl a                   ; a free variable: its name in the table
         asl a
         sta t0
@@ -1848,8 +1848,8 @@ dr_unbound:
         lda [p1],y
         and #$3FFF
         sta err_name
-        ldx #e_freeunb & $FFFF
-        jmp ts_raise
+        ldx #ec_freeunb & $FFFF
+        jmp ts_raise_fc
 
 ; [v] -> [], v into the cell in slot u16.
 op_store_deref:
@@ -2011,12 +2011,6 @@ e_execarg1: .byte "TypeError: exec() arg 1 must be a string, bytes or code objec
 e_evalarg1: .byte "TypeError: eval() arg 1 must be a string, bytes or code object",0
 e_execnone: .byte "TypeError: exec() takes at least 1 positional argument (0 given)",0
 e_evalnone: .byte "TypeError: eval() takes at least 1 positional argument (0 given)",0
-e_execglobals: .byte "TypeError: exec() and eval() run in the session's globals until Threadsnake's modules (T6)",0
 e_compfile: .byte "TypeError: compile() missing required argument 'filename' (pos 2)",0
 e_compmode: .byte "TypeError: compile() missing required argument 'mode' (pos 3)",0
-e_compmodev: .byte "ValueError: compile() mode must be 'exec', 'eval' or 'single'",0
 e_comparg1: .byte "TypeError: compile() arg 1 must be a string, bytes or AST object",0
-e_pythiaargs: .byte "TypeError: pythia() takes no arguments (",5," given)",0
-e_pyop: .byte "SystemError: <py>: no such operation",0
-e_nocard: .byte "RuntimeError: no Pythia card in slot 4",0
-e_pydrv: .byte "RuntimeError: pythia() drives the session: not inside an agent's exec",0

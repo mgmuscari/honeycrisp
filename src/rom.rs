@@ -42,6 +42,7 @@ rom_files!(
     "threadsnake/exc.s",
     "threadsnake/pause.s",
     "threadsnake/classes.s",
+    "threadsnake/messages_fc.s",
     "threadsnake/seam_fd.s",
     // bank $FD
     "threadsnake/lexer.s",
@@ -251,7 +252,7 @@ mod tests {
                     last_x = operand.trim_start_matches('#').to_string();
                 }
                 if ["jml", "jsl", "jmp", "jsr"].contains(&mn.as_str()) {
-                    let fc_reader = ["ts_raise_fc_l", "ts_puts_fc"].contains(&operand);
+                    let fc_reader = ["ts_raise_fc_l", "ts_raise_fc", "ts_puts_fc"].contains(&operand);
                     let fe_reader = ["ts_raise_l", "ts_raise", "ts_puts_l", "ts_puts"].contains(&operand);
                     let ec = last_x.starts_with("ec_");
                     if (fc_reader && !ec) || (fe_reader && ec) {
@@ -261,8 +262,8 @@ mod tests {
                 }
                 if let Some(msg) = operand.strip_prefix('#').filter(|o| o.starts_with("ec_")) {
                     let id: String = msg.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
-                    if label_bank(&id) != Some(0xFC) || bank != Some(0xFC) {
-                        bad.push(format!("{name}:{}: {}  (an ec_ message is $FC's, used in $FC)", n + 1, raw.trim()));
+                    if label_bank(&id) != Some(0xFC) {
+                        bad.push(format!("{name}:{}: {}  (an ec_ message is $FC's)", n + 1, raw.trim()));
                     }
                 }
                 // ts_raise reads its message from $FE, whoever raises.

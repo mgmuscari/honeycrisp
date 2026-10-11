@@ -180,8 +180,8 @@ bi_len: lda bi_argc
         cmp #1
         beq @one
         sta err_n
-        ldx #e_lenargs & $FFFF
-        jmp ts_raise
+        ldx #ec_lenargs & $FFFF
+        jmp ts_raise_fc
 @one:   jsr bi_arg0
         jsr ts_len
         bcc @nolen
@@ -190,8 +190,8 @@ bi_len: lda bi_argc
         sta err_a
         lda t0+2
         sta err_a+2
-        ldx #e_nolen & $FFFF
-        jmp ts_raise
+        ldx #ec_nolen & $FFFF
+        jmp ts_raise_fc
 
 ; t0 = the first argument.
 ; Entry A16 I16; exit A16 I16. A, Y clobbered.
@@ -212,8 +212,8 @@ bi_str: lda bi_argc
 @arg:   cmp #1
         beq @one
         sta err_n
-        ldx #e_strargs & $FFFF
-        jmp ts_raise
+        ldx #ec_strargs & $FFFF
+        jmp ts_raise_fc
 @one:   jsr bi_arg0
         jsr str_t0
         bcs @same
@@ -263,8 +263,8 @@ bi_peek:
         cmp #1
         beq @one
         sta err_n
-        ldx #e_peekargs & $FFFF
-        jmp ts_raise
+        ldx #ec_peekargs & $FFFF
+        jmp ts_raise_fc
 @one:   jsr bi_arg0
         jsr bi_address
         M8                      ; one byte: the next may be a soft switch
@@ -283,8 +283,8 @@ bi_poke:
         cmp #2
         beq @two
         sta err_n
-        ldx #e_pokeargs & $FFFF
-        jmp ts_raise
+        ldx #ec_pokeargs & $FFFF
+        jmp ts_raise_fc
 @two:   jsr bi_arg0
         jsr bi_address
         ldy #4                  ; the byte
@@ -304,8 +304,8 @@ bi_poke:
         sta [p0]
         M16
         jmp ret_none
-@range: ldx #e_byte & $FFFF
-        jmp ts_raise
+@range: ldx #ec_byte & $FFFF
+        jmp ts_raise_fc
 
 ; p0 = the address in t0: an int from 0 to $FFFFFF.
 ; Entry A16 I16; exit A16 I16. A, X, Y, m0 clobbered.
@@ -314,8 +314,8 @@ bi_address:
         lda m0+2
         cmp #$0100
         bcc @ok
-        ldx #e_address & $FFFF
-        jmp ts_raise
+        ldx #ec_address & $FFFF
+        jmp ts_raise_fc
 @ok:    sta p0+2
         lda m0
         sta p0
@@ -339,8 +339,8 @@ bi_int: lda t0
         lda t0
         lsr a
         bcs @int
-        ldx #e_notint & $FFFF
-        jmp ts_raise
+        ldx #ec_notint & $FFFF
+        jmp ts_raise_fc
 @int:   jmp int_untag0
 
 ; monitor(): to Palimpsest's * monitor (its Y command comes back).
@@ -349,12 +349,11 @@ bi_int: lda t0
 bi_monitor_c:
         jsr py_agent_code
         beq @mon
-        ldx #e_monexec & $FFFF
-        jmp ts_raise
+        ldx #ec_monexec & $FFFF
+        jmp ts_raise_fc
 @mon:   lda #1                  ; (its Y unwinds the program: ts_enter)
         sta f:ts_inmon
         bra bi_monitor
-e_monexec: .byte "RuntimeError: monitor() needs the keyboard: not inside an agent's exec",0
 bi_monitor:
         lda #$0000
         tcd
@@ -383,20 +382,19 @@ bi_run:
         lda bi_argc
         beq @go
         sta err_n
-        ldx #e_runargs & $FFFF
-        jmp ts_raise
+        ldx #ec_runargs & $FFFF
+        jmp ts_raise_fc
 @go:    jsr py_agent_code
         beq @exit
-        ldx #e_runexec & $FFFF
-        jmp ts_raise
+        ldx #ec_runexec & $FFFF
+        jmp ts_raise_fc
 @exit:  lda ts_flags            ; (compiling during a capture: refused
         and #TSF_CAPTURE        ; now, not after the exit)
         beq @run
-        ldx #e_capcompile & $FFFF
-        jmp ts_raise
+        ldx #ec_capcompile & $FFFF
+        jmp ts_raise_fc
 @run:   lda #EXT_RUN            ; every frame unwinds (their finallys run),
         jmp ts_exit             ; then the program (repl.s ts_rerun)
-e_runexec: .byte "RuntimeError: run() ends the session: not inside an agent's exec",0
 
 ; ---- abs, isinstance, repr, ord, chr, id, int, bool --------------------------
 
@@ -416,8 +414,8 @@ bi_abs: jsr bi_one
         sta err_a
         lda t0+2
         sta err_a+2
-        ldx #e_abs & $FFFF
-        jmp ts_raise
+        ldx #ec_abs & $FFFF
+        jmp ts_raise_fc
 
 ; isinstance(obj, classinfo): classinfo a builtin type (or enumerate,
 ; zip, reversed), or a tuple of them, nested; CPython's TypeError at the
@@ -445,10 +443,10 @@ is_check:
         tsc
         cmp #TS_STACK_LOW
         bcs @room
-        ldx #e_isdepth & $FFFF
-        jmp ts_raise
-@bad:   ldx #e_isarg & $FFFF
-        jmp ts_raise
+        ldx #ec_isdepth & $FFFF
+        jmp ts_raise_fc
+@bad:   ldx #ec_isarg & $FFFF
+        jmp ts_raise_fc
 @room:  lda t1+2
         beq @imm
         brl @tuple
@@ -728,8 +726,8 @@ bi_type:
         bne @n3
         jsl bi_type3_l
         rts
-@n3:    ldx #e_typeargs & $FFFF
-        jmp ts_raise
+@n3:    ldx #ec_typeargs & $FFFF
+        jmp ts_raise_fc
 @one:   jsr bi_arg0
         jmp ts_typecell
 
@@ -762,8 +760,8 @@ bi_next:
         sta err_a
         lda t0+2
         sta err_a+2
-        ldx #e_notiter2 & $FFFF
-        jmp ts_raise
+        ldx #ec_notiter2 & $FFFF
+        jmp ts_raise_fc
 @gen:   lda t0                  ; a generator: vm_done resumes it (gens.s)
         sta f:tc_fn
         lda t0+2
@@ -801,8 +799,8 @@ bi_next:
 @end:   lda bi_argc
         cmp #2
         beq @dflt
-        ldx #e_stop & $FFFF
-        jmp ts_raise
+        ldx #ec_stop & $FFFF
+        jmp ts_raise_fc
 @dflt:  lda #1
         jsr mt_arg
         lda t0
@@ -865,9 +863,6 @@ bi_fromkeys:
         jsr st_newest
         jmp gc_drop
 
-e_typeargs: .byte "TypeError: type() takes 1 or 3 arguments",0
-e_notiter2: .byte "TypeError: '",2,"' object is not an iterator",0
-e_stop: .byte "StopIteration",0
 
 IS_INT     = $80
 IS_BOOL    = $81
@@ -926,14 +921,14 @@ bi_ord: jsr bi_one
         stz r0+2
         rts
 @len:   sta err_n
-        ldx #e_ordlen & $FFFF
-        jmp ts_raise
+        ldx #ec_ordlen & $FFFF
+        jmp ts_raise_fc
 @nstr:  lda t0
         sta err_a
         lda t0+2
         sta err_a+2
-        ldx #e_ordtype & $FFFF
-        jmp ts_raise
+        ldx #ec_ordtype & $FFFF
+        jmp ts_raise_fc
 
 ; chr(i): the one-byte str i, 0..255 (strs are bytes: a pinned
 ; deviation); CPython's ValueError outside its own range.
@@ -950,10 +945,10 @@ bi_chr: jsr bi_one
         bmi @cpy
         cmp #$0011
         bcs @cpy
-        ldx #e_chr256 & $FFFF
-        jmp ts_raise
-@cpy:   ldx #e_chrrange & $FFFF
-        jmp ts_raise
+        ldx #ec_chr256 & $FFFF
+        jmp ts_raise_fc
+@cpy:   ldx #ec_chrrange & $FFFF
+        jmp ts_raise_fc
 
 ; id(x): an object's address; an int is its own id (a pinned deviation).
 bi_id:  jsr bi_one
@@ -1030,12 +1025,12 @@ bi_toint:
         sta err_a
         lda t0+2
         sta err_a+2
-        ldx #e_inttype & $FFFF
-        jmp ts_raise
+        ldx #ec_inttype & $FFFF
+        jmp ts_raise_fc
 @base:  lda bi_argc
         bne @hasx
-        ldx #e_intmissing & $FFFF
-        jmp ts_raise
+        ldx #ec_intmissing & $FFFF
+        jmp ts_raise_fc
 @hasx:  jsr bi_int              ; the base: an int, 0 or 2..36
         lda m0+2
         bne @badb
@@ -1049,12 +1044,12 @@ bi_toint:
         jsr bi_arg0
         jsr str_t0
         bcs @parse
-        ldx #e_intbase & $FFFF
-        jmp ts_raise
+        ldx #ec_intbase & $FFFF
+        jmp ts_raise_fc
 @parse: pla
         jmp in_parse
-@badb:  ldx #e_intbadbase & $FFFF
-        jmp ts_raise
+@badb:  ldx #ec_intbadbase & $FFFF
+        jmp ts_raise_fc
 
 kw_int: .word MT_FIRST+J_BASE, 0
 
@@ -1236,8 +1231,8 @@ in_parse:
         cmp #$4000
         bcs @ovf
         jmp int_tag
-@ovf:   ldx #e_overflow & $FFFF
-        jmp ts_raise
+@ovf:   ldx #ec_overflow & $FFFF
+        jmp ts_raise_fc
 @bad1:  pla
 @bad:   jmp in_bad
 
@@ -1317,14 +1312,3 @@ in_bad: jsr ts_abandon
 @x:     jmp ts_err_end
 
 s_intlit: .byte "ValueError: invalid literal for int() with base ",0
-e_abs:  .byte "TypeError: bad operand type for abs(): '",2,"'",0
-e_isarg: .byte "TypeError: isinstance() arg 2 must be a type, a tuple of types, or a union",0
-e_isdepth: .byte "RecursionError: maximum recursion depth exceeded in __instancecheck__",0
-e_ordlen: .byte "TypeError: ord() expected a character, but string of length ",5," found",0
-e_ordtype: .byte "TypeError: ord() expected string of length 1, but ",2," found",0
-e_chr256: .byte "ValueError: chr() arg not in range(256)",0
-e_chrrange: .byte "ValueError: chr() arg not in range(0x110000)",0
-e_inttype: .byte "TypeError: int() argument must be a string, a bytes-like object or a real number, not '",2,"'",0
-e_intmissing: .byte "TypeError: int() missing string argument",0
-e_intbase: .byte "TypeError: int() can't convert non-string with explicit base",0
-e_intbadbase: .byte "ValueError: int() base must be >= 2 and <= 36, or 0",0

@@ -62,8 +62,8 @@ sl_cell:
         sta m0
         clc
         rts
-@bad:   ldx #e_sliceidx & $FFFF
-        jmp ts_raise
+@bad:   ldx #ec_sliceidx & $FFFF
+        jmp ts_raise_fc
 
 ; The slice t1 over sl_len items: sl_step (None: 1; ValueError for 0),
 ; sl_start and sl_stop (None: the ends, by the step's sign; negative:
@@ -79,8 +79,8 @@ sl_indices:
 @st:    lda m0
         ora m0+2
         bne @nz
-        ldx #e_slicestep & $FFFF
-        jmp ts_raise
+        ldx #ec_slicestep & $FFFF
+        jmp ts_raise_fc
 @nz:    lda m0
         sta f:sl_step
         lda m0+2
@@ -556,8 +556,8 @@ ls_setslice:
         sta err_b
         lda t3
         sta err_n
-        ldx #e_slicesize & $FFFF
-        jmp ts_raise
+        ldx #ec_slicesize & $FFFF
+        jmp ts_raise_fc
 @each:  lda f:sl_start
         sta m0                  ; the index in the list
         stz m1                  ; the item's offset in t2
@@ -849,13 +849,13 @@ sl_print:
 bi_slice:
         lda bi_argc
         bne @some
-        ldx #e_slice0 & $FFFF
-        jmp ts_raise
+        ldx #ec_slice0 & $FFFF
+        jmp ts_raise_fc
 @some:  cmp #4
         bcc @ok
         sta err_n
-        ldx #e_slice4 & $FFFF
-        jmp ts_raise
+        ldx #ec_slice4 & $FFFF
+        jmp ts_raise_fc
 @ok:    lda #16
         ldx #TY_SLICE
         jsr ts_alloc            ; (the arguments are roots on the stack)
@@ -909,9 +909,4 @@ bi_slice:
 @x:     jmp p0_r0
 
 s_slice: .byte "slice(",0
-e_slice0: .byte "TypeError: slice expected at least 1 argument, got 0",0
-e_slice4: .byte "TypeError: slice expected at most 3 arguments, got ",5,0
-e_sliceidx: .byte "TypeError: slice indices must be integers or None or have an __index__ method",0
-e_slicestep: .byte "ValueError: slice step cannot be zero",0
 e_sliceiter: .byte "TypeError: must assign iterable to extended slice",0
-e_slicesize: .byte "ValueError: attempt to assign sequence of size ",5," to extended slice of size ",6,0

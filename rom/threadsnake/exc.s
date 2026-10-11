@@ -206,8 +206,8 @@ bi_excall:
         clc
         adc f:ex_first
         sta err_name
-        ldx #e_exkw & $FFFF
-        jml ts_raise_l
+        ldx #ec_exkw & $FFFF
+        jml ts_raise_fc_l
 @ok:    lda t0
         pha                     ; 1,s: the class
         lda bi_argc
@@ -380,8 +380,8 @@ ex_getattr:
         sta err_a
         lda t0+2
         sta err_a+2
-        ldx #e_noattr & $FFFF
-        jml ts_raise_l
+        ldx #ec_noattr & $FFFF
+        jml ts_raise_fc_l
 @is:    txa
         lsr a
         cmp #EA_VALUE
@@ -796,8 +796,8 @@ gen_raised:
         bcs @x
         lda #EXM_CAUSE
         sta f:ex_mkf
-        ldx #e_genstop & $FFFF
-        jml ts_raise_l
+        ldx #ec_genstop & $FFFF
+        jml ts_raise_fc_l
 @x:     rts
 
 ; generator.throw(e): e (a class: called) raised where the generator
@@ -814,8 +814,8 @@ gm_throw:
         sta err_a
         lda t0+2
         sta err_a+2
-        ldx #e_throwtype & $FFFF
-        jml ts_raise_l
+        ldx #ec_throwtype & $FFFF
+        jml ts_raise_fc_l
 @exc:   lda #GM_NEXT
         jsr gm_thrown
         bcs @x
@@ -855,8 +855,8 @@ gm_thrown:
         lda [t0],y
         bit #GS_RUNNING
         beq @idle
-        ldx #e_genrunning & $FFFF
-        jml ts_raise_l
+        ldx #ec_genrunning & $FFFF
+        jml ts_raise_fc_l
 @idle:  bit #GS_STARTED
         beq @fin
         lda t0                  ; (vm_done: vm_tail resumes it)

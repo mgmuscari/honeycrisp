@@ -286,8 +286,8 @@ ts_intern:
         inc nm_count
         lda nm_i
         rts
-@full:  ldx #e_names & $FFFF
-        jmp ts_raise
+@full:  ldx #ec_names & $FFFF
+        jmp ts_raise_fc
 
 ; Print the name with index A.
 ; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
@@ -415,8 +415,8 @@ int_tag:
         rol a
         sta r0+2
         rts
-@ovf:   ldx #e_overflow & $FFFF
-        jmp ts_raise
+@ovf:   ldx #ec_overflow & $FFFF
+        jmp ts_raise_fc
 
 ; m0 = -m0 (32 bits).
 ; Entry A16 I16; exit A16 I16. A clobbered.
@@ -663,8 +663,8 @@ ts_binary:
         lda err_op
         cmp #B_ADD
         bne @smul
-        ldx #e_concat & $FFFF
-        jmp ts_raise
+        ldx #ec_concat & $FFFF
+        jmp ts_raise_fc
 @smul:  cmp #B_MUL
         bne @generic
         lda t1
@@ -721,8 +721,8 @@ ts_binary:
         bcs @cmperr
 @noop:  jmp bin_err
 @cmperr:
-        ldx #e_compare & $FFFF
-        jmp ts_raise
+        ldx #ec_compare & $FFFF
+        jmp ts_raise_fc
 @eq:    jsr ts_eq
         jmp ret_bool
 @ne:    jsr ts_eq
@@ -730,12 +730,12 @@ ts_binary:
 
 ; TypeError: unsupported operand type(s).
 bin_err:
-        ldx #e_binop & $FFFF
-        jmp ts_raise
+        ldx #ec_binop & $FFFF
+        jmp ts_raise_fc
 ; TypeError: can't multiply sequence by non-int (err_b's type).
 bin_mulseq:
-        ldx #e_mulseq & $FFFF
-        jmp ts_raise
+        ldx #ec_mulseq & $FFFF
+        jmp ts_raise_fc
 
 str_ops: .word str_concat & $FFFF, bin_err & $FFFF, bin_mulseq & $FFFF
         .word bin_err & $FFFF, bin_err & $FFFF, str_eq & $FFFF
@@ -887,8 +887,8 @@ int_shiftn:
 @big:   lda #31
 @n:     tax
         jmp int_untag0
-@neg:   ldx #e_negshift & $FFFF
-        jmp ts_raise
+@neg:   ldx #ec_negshift & $FFFF
+        jmp ts_raise_fc
 
 ; a ** n by squaring, each product through int_mul (OverflowError past
 ; 31 bits). A negative n would give a float: a pinned deviation.
@@ -896,8 +896,8 @@ int_shiftn:
 int_pow:
         lda t1+2
         bpl @ok
-        ldx #e_negpow & $FFFF
-        jmp ts_raise
+        ldx #ec_negpow & $FFFF
+        jmp ts_raise_fc
 @ok:    pha                     ; 7,s 5,s: n (an int cell, halved each step)
         lda t1
         pha
@@ -981,8 +981,8 @@ ts_invert:
         eor #$FFFF
         sta r0+2
         rts
-@err:   ldx #e_invert & $FFFF
-        jmp ts_raise
+@err:   ldx #ec_invert & $FFFF
+        jmp ts_raise_fc
 
 ; True/False in t0 and t1 become the ints 1/0 (bool is an int subclass).
 ; Entry A16 I16; exit A16 I16. A clobbered.
@@ -1037,8 +1037,8 @@ int_add:
         sta r0+2
         rts
 int_ovf:
-        ldx #e_overflow & $FFFF
-        jmp ts_raise
+        ldx #ec_overflow & $FFFF
+        jmp ts_raise_fc
 
 int_sub:
         lda t1
@@ -1212,8 +1212,8 @@ ts_neg:
 @ok:
         sta r0+2
         rts
-@err:   ldx #e_neg & $FFFF
-        jmp ts_raise
+@err:   ldx #ec_neg & $FFFF
+        jmp ts_raise_fc
 
 ; r0 = +t0.
 ; Entry A16 I16; exit A16 I16. A, X clobbered.
@@ -1230,8 +1230,8 @@ ts_pos:
         lda t0
         lsr a
         bcs @x
-        ldx #e_pos & $FFFF
-        jmp ts_raise
+        ldx #ec_pos & $FFFF
+        jmp ts_raise_fc
 @x:     rts
 
 ; ---- strings -----------------------------------------------------------------
@@ -1275,8 +1275,8 @@ STR_MAX = HEAP_BANK_END - 16
 str_new:
         cmp #STR_MAX+1
         bcc @ok
-        ldx #e_memory & $FFFF
-        jmp ts_raise
+        ldx #ec_memory & $FFFF
+        jmp ts_raise_fc
 @ok:    pha
         clc
         adc #6+3

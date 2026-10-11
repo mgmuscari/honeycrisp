@@ -74,8 +74,8 @@ ts_alloc:
         bcs @init
         jsr hp_bump
         bcs @init
-        ldx #e_memory & $FFFF
-        jmp ts_raise
+        ldx #ec_memory & $FFFF
+        jmp ts_raise_fc
 @init:  lda hp_ty               ; type, and mark 0
         sta [p0]
         ldy #2

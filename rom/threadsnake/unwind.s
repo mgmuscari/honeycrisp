@@ -544,8 +544,8 @@ op_raise:
         beq @x
 @cobj:  jsl ex_inst_l           ; (exc.s: a class made one)
         bcs @cset
-        ldx #e_causetype & $FFFF
-        jmp ts_raise
+        ldx #ec_causetype & $FFFF
+        jmp ts_raise_fc
 @cset:  jsr vm_top_p2           ; (in its cell)
         ldy #2
         lda t0
@@ -577,8 +577,8 @@ op_raise:
         bcc @type
         jsr vm_drop
         jmp ex_raise
-@type:  ldx #e_raisetype & $FFFF
-        jmp ts_raise
+@type:  ldx #ec_raisetype & $FFFF
+        jmp ts_raise_fc
 @again: lda f:vm_exc+2          ; raise: the one being handled
         beq @none
         sta r0+2
@@ -588,8 +588,8 @@ op_raise:
         beq @rr
         jsl px_rearm_l
 @rr:    jmp ex_reraise
-@none:  ldx #e_noactive & $FFFF
-        jmp ts_raise
+@none:  ldx #ec_noactive & $FFFF
+        jmp ts_raise_fc
 ; (op_raise: the cause stays above x, pushed back.)
 ; Entry A16 I16; exit A16 I16. A clobbered.
 vm_put_back:
@@ -700,8 +700,8 @@ op_exc_match:
         jsr vm_pop_t0
         jsl ex_match_l          ; (exc.s)
         bcs @bool
-        ldx #e_catchtype & $FFFF
-        jmp ts_raise
+        ldx #ec_catchtype & $FFFF
+        jmp ts_raise_fc
 @bool:  jsr ret_bool_a
         jmp vm_push_r0_1
 
@@ -832,7 +832,3 @@ ret_bool_a:
         cmp #$0001
         jmp ret_bool
 
-e_raisetype: .byte "TypeError: exceptions must derive from BaseException",0
-e_causetype: .byte "TypeError: exception causes must derive from BaseException",0
-e_noactive: .byte "RuntimeError: No active exception to reraise",0
-e_catchtype: .byte "TypeError: catching classes that do not inherit from BaseException is not allowed",0

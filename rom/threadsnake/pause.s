@@ -1220,8 +1220,8 @@ px_unwind:
         bra @mk
 @ord:   lda #EXF_NOPAUSE
 @mk:    sta f:ex_mkf
-        ldx #e_interrupt & $FFFF
-        jml ts_raise_l
+        ldx #ec_interrupt & $FFFF
+        jml ts_raise_fc_l
 
 ; The paused chain back as the VM's (px_old), on the VM's native stack,
 ; with an empty capture and 30 s.
@@ -1827,8 +1827,8 @@ px_tok_set:
         bne @v
         jsr ex_inst             ; (exc.s: an exception, a class made one)
         bcs @v
-        ldx #e_raisetype & $FFFF
-        jml ts_raise_l
+        ldx #ec_raisetype & $FFFF
+        jml ts_raise_fc_l
 @v:     lda t0
         sta f:st_val
         lda t0+2
