@@ -26,7 +26,7 @@ use super::Action;
 pub type Verdict = (u8, u8, Vec<u8>);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum State { Idle, Observe, Think, Act, Await, Done, Failed, Interrupted }
+pub enum State { Idle, Observe, Think, Act, Await, Paused, Done, Failed, Interrupted }
 
 /// One move of the machine and why it was made.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -74,7 +74,17 @@ pub trait Env {
     /// oldest first (design P7). Only the host can queue these; nothing on
     /// the bus reaches them.
     fn interjections(&mut self) -> Vec<String> { Vec::new() }
+    /// Maddy has paused the agent (design P7 (3)): checked where cancel
+    /// is, so it stops at its next transition and calls no model.
+    fn paused(&self) -> bool { false }
+    /// The machine is holding for a pause (true), or has stopped (false):
+    /// the host hands the keyboard and mouse over only once nothing is in
+    /// flight.
+    fn holding(&mut self, _on: bool) {}
 }
+
+/// What the history says after a pause, so the agent looks before acting.
+pub const TAKEOVER: &str = "Maddy took over between steps; look again";
 
 /// What a session is configured with, whatever the profile.
 #[derive(Clone, Debug, Default)]
@@ -225,6 +235,10 @@ impl Machine {
         let mut why = String::from("goal set");
         while self.steps < self.cfg.max_steps {
             if env.cancelled() { return Ok(self.interrupted(env)); }
+            if env.paused() {
+                if self.hold(env).is_err() { return Ok(self.interrupted(env)); }
+                why = "resumed".into();
+            }
             self.go(env, State::Observe, &why);
             self.steps += 1;
             match self.step(env, profile) {
@@ -237,6 +251,20 @@ impl Machine {
         }
         self.go(env, State::Failed, "step limit");
         env.emit(Event::Tokens { text: b"STEP LIMIT".to_vec(), last: true });
+        Ok(())
+    }
+
+    /// Paused: the keyboard and mouse are Maddy's until she resumes (or
+    /// KILLs: Err). Nothing is proposed and no model is called meanwhile.
+    fn hold(&mut self, env: &mut dyn Env) -> Result<(), String> {
+        self.go(env, State::Paused, "Maddy paused the agent");
+        env.holding(true);
+        while env.paused() && !env.cancelled() {
+            env.sleep(WAIT_SLICE);
+        }
+        env.holding(false);
+        if env.cancelled() { return Err("cancelled".into()); }
+        self.history.note(TAKEOVER);
         Ok(())
     }
 
@@ -282,6 +310,12 @@ impl Machine {
         let cfg = &self.cfg;
         let (content, reasoning) = env.complete(&profile.system_prompt(cfg), &user, obs.frame.as_ref(), &profile.schema(cfg))?;
         if env.cancelled() { return Err("cancelled".into()); }
+        if env.paused() {
+            // Paused while it thought: the decision is about a screen she
+            // is about to change, so it's dropped and the agent looks again.
+            self.hold(env)?;
+            return Ok(Flow::Again("resumed".into()));
+        }
         let reply = answer_text(&content, &reasoning).to_string();
         eprintln!("[pythia] raw: {}", reply.chars().take(600).collect::<String>().replace('\n', " "));
         if reply.trim().is_empty() {
@@ -449,6 +483,15 @@ mod tests {
         looks: usize,
         /// Maddy's messages, each typed once this many model calls are done.
         interject: Vec<(usize, String)>,
+        /// Maddy pauses the agent when the n'th proposal is made...
+        pause_at_proposal: Option<usize>,
+        /// ...or once the n'th reply is given (while the model "thinks")...
+        pause_at_reply: Option<usize>,
+        /// ...and resumes it after this many 50 ms slices.
+        resume_at_sleep: Option<usize>,
+        paused: bool,
+        /// What the machine said of holding, in order.
+        held: Vec<bool>,
     }
 
     impl Script {
@@ -463,8 +506,10 @@ mod tests {
         fn emit(&mut self, ev: Event) { self.events.push(ev); }
         fn propose(&mut self, a: Action) -> Result<Verdict, String> {
             assert!(!self.cancelled, "proposed {a:?} after cancel");
+            assert!(!self.paused || self.pause_at_proposal == Some(self.proposals.len()), "proposed {a:?} while paused");
             self.proposals.push(a.clone());
             self.proposed_at.push(self.sleeps);
+            if self.pause_at_proposal == Some(self.proposals.len()) { self.paused = true; }
             if self.kill_at_proposal == Some(self.proposals.len()) {
                 self.cancelled = true;
                 return Err("cancelled".into());
@@ -476,10 +521,12 @@ mod tests {
             })
         }
         fn complete(&mut self, _s: &str, user: &str, f: Option<&Frame>, _sc: &serde_json::Value) -> Result<(String, String), String> {
+            assert!(!self.paused, "the model called while paused");
             let r = self.replies.pop_front().ok_or("the script ran out")?;
             self.asked.push(user.to_string());
             self.framed.push(f.is_some());
             if self.cancel_after_replies == Some(self.asked.len()) { self.cancelled = true; }
+            if self.pause_at_reply == Some(self.asked.len()) { self.paused = true; }
             Ok((r, String::new()))
         }
         fn summarize(&mut self, _g: &str, _o: &str) -> Result<String, String> { Ok("summary".into()) }
@@ -498,8 +545,11 @@ mod tests {
         fn sleep(&mut self, _d: Duration) {
             self.sleeps += 1;
             if self.kill_at_sleep == Some(self.sleeps) { self.cancelled = true; }
+            if self.resume_at_sleep == Some(self.sleeps) { self.paused = false; }
         }
         fn busy(&self) -> bool { self.busy_until.is_some_and(|n| self.sleeps < n) }
+        fn paused(&self) -> bool { self.paused }
+        fn holding(&mut self, on: bool) { self.held.push(on); }
     }
 
     fn cfg() -> Config {
@@ -568,6 +618,51 @@ mod tests {
         assert!(a.find("Maddy says: try the menu") < a.find("Maddy says: and hurry"), "in order: {a}");
         assert_eq!(env.asked[2].matches("Maddy says: try the menu").count(), 1, "kept in the history, not delivered twice");
         assert!(env.log.iter().any(|(k, t)| *k == Kind::Info && t == "Maddy says: try the menu"), "the panel shows it");
+    }
+
+    #[test]
+    fn pause_lets_the_action_in_flight_finish_then_holds_until_resume_and_looks_again() {
+        // Design P7 (3).
+        let mut env = Script::new(&[KEY_I, DONE]);
+        env.pause_at_proposal = Some(1);
+        env.resume_at_sleep = Some(40);
+        env.interject = vec![(1, "I moved the window".into())];
+        let mut m = Machine::new(cfg());
+        assert_eq!(m.run(&mut env, &mut Keyboard::default()), Ok(()));
+        assert_eq!(env.proposals, [Action::KeyInject(b'I')], "the key in flight finished; nothing while paused");
+        assert_eq!(env.sleeps, 40, "held until resumed");
+        assert_eq!(env.held, [true, false], "it says when it holds (the host hands input over then) and when it stops");
+        assert_eq!(m.steps, 2, "the pause spends no step");
+        assert!(path(&m).contains(&(Await, Paused)) && path(&m).contains(&(Paused, Observe)), "{:?}", m.transitions);
+        let a = &env.asked[1];
+        assert_eq!(a.matches("Maddy took over between steps; look again").count(), 1, "{a}");
+        assert!(a.contains("Maddy says: I moved the window"), "what she typed meanwhile arrives at the resume: {a}");
+        assert_eq!(m.state, Done);
+    }
+
+    #[test]
+    fn a_pause_while_the_model_thinks_drops_its_decision_and_looks_again() {
+        let mut env = Script::new(&[KEY_I, DONE]);
+        env.pause_at_reply = Some(1);
+        env.resume_at_sleep = Some(5);
+        let mut m = Machine::new(cfg());
+        assert_eq!(m.run(&mut env, &mut Keyboard::default()), Ok(()));
+        assert!(env.proposals.is_empty(), "the decision was about a screen she then changed: {:?}", env.proposals);
+        assert!(path(&m).contains(&(Think, Paused)), "{:?}", m.transitions);
+        assert!(env.asked[1].contains(TAKEOVER), "{}", env.asked[1]);
+        assert_eq!(m.state, Done);
+    }
+
+    #[test]
+    fn kill_while_paused_still_interrupts() {
+        let mut env = Script::new(&[KEY_I, DONE]);
+        env.pause_at_proposal = Some(1);
+        env.kill_at_sleep = Some(10);
+        let mut m = Machine::new(cfg());
+        assert_eq!(m.run(&mut env, &mut Keyboard::default()), Ok(()));
+        assert_eq!(m.state, Interrupted);
+        assert_eq!(path(&m).last(), Some(&(Paused, Interrupted)));
+        assert_eq!(env.asked.len(), 1);
     }
 
     #[test]

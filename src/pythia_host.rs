@@ -306,6 +306,32 @@ impl AttachWatch {
     }
 }
 
+/// What an agent session drives, for handing its input back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// Keys through the KSW hook's queue.
+    Applesoft,
+    /// Keys through the ADB keyboard.
+    Keyboard,
+    /// The guest's own driver: no host input to take.
+    Palimpsest,
+}
+
+/// Maddy pauses the agent (design P7 (3)): once the machine holds, the
+/// keyboard and mouse are hers, as at a session's end.
+pub fn take_over(m: &mut Machine) {
+    release_input(m);
+}
+
+/// Resume: the agent's way to type, back as the session had it.
+pub fn hand_back(m: &mut Machine, target: Target) {
+    match target {
+        Target::Applesoft => install_input_hook(m),
+        Target::Keyboard => use_hardware_keyboard(m),
+        Target::Palimpsest => {}
+    }
+}
+
 /// What the panel says when an attach is abandoned.
 pub const ATTACH_ABANDONED: &str = "the attach was taken but no driver answered; F12 for a clean start";
 
@@ -1769,6 +1795,25 @@ mod tests {
         assert!(g.contains("ZeroDivisionError: division by zero in f, line 3 (2 frames)"), "{g}");
         assert!(g.contains("The user asks: fix it and retry"), "{g}");
         assert!(!g.contains("Leave the pause open"), "her words decide: {g}");
+    }
+
+    #[test]
+    fn taking_over_hands_maddy_the_input_and_handing_back_returns_it() {
+        // Design P7 (3): as at a session's end, and back on resume.
+        let (mut m, _) = mouse_machine(vec![]);
+        install_input_hook(&mut m);
+        m.agent_mouse.push_back((1, 10, 10, false));
+        take_over(&mut m);
+        assert!(m.agent_mouse.is_empty() && m.agent_keys.is_none(), "the agent's queues are empty");
+        assert_ne!((m.sys.mem.fast[0x38], m.sys.mem.fast[0x39]), (HOOK as u8, (HOOK >> 8) as u8), "KSW is the ROM's");
+        hand_back(&mut m, Target::Applesoft);
+        assert_eq!((m.sys.mem.fast[0x38], m.sys.mem.fast[0x39]), (HOOK as u8, (HOOK >> 8) as u8), "the hook again");
+        take_over(&mut m);
+        hand_back(&mut m, Target::Keyboard);
+        assert!(m.agent_keys.is_some(), "agent keys to the ADB keyboard again");
+        take_over(&mut m);
+        hand_back(&mut m, Target::Palimpsest);
+        assert!(m.agent_keys.is_none(), "Palimpsest's driver needs no host input");
     }
 }
 

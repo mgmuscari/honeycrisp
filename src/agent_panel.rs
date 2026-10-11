@@ -24,6 +24,10 @@ pub const INPUT_FG: u32 = 0xFFFFFF;
 /// The KILL button's face, and its label (cells from the left edge).
 pub const KILL_BG: u32 = 0xB0302A;
 const KILL_LABEL: &str = "[ KILL ]";
+/// The PAUSE button (design P7 (3)): its face, and the cell it starts at,
+/// after KILL's "(or F5)".
+pub const PAUSE_BG: u32 = 0x2A5AB0;
+pub const PAUSE_AT: usize = 18;
 
 pub struct Panel {
     lines: Vec<(Kind, String)>,
@@ -36,11 +40,13 @@ pub struct Panel {
     input: Option<String>,
     /// A session runs: the top row is the KILL button.
     killable: bool,
+    /// Beside KILL: Some(false) [ PAUSE ], Some(true) [ RESUME ].
+    pause: Option<bool>,
 }
 
 impl Panel {
     pub fn new(width: usize) -> Self {
-        Panel { lines: Vec::new(), cols: ((width - BAR_W - 6) / CELL_W).max(10), top: 0, follow: true, input: None, killable: false }
+        Panel { lines: Vec::new(), cols: ((width - BAR_W - 6) / CELL_W).max(10), top: 0, follow: true, input: None, killable: false, pause: None }
     }
 
     pub fn rows(height: usize) -> usize { (height - 4) / CELL_H }
@@ -75,6 +81,22 @@ impl Panel {
     /// Is panel point (`x`, `y`) on the KILL button?
     pub fn on_kill(&self, x: usize, y: usize) -> bool {
         self.killable && y < 2 + CELL_H && (4..4 + KILL_LABEL.len() * CELL_W).contains(&x)
+    }
+
+    /// Offer [ PAUSE ] (Some(false)), [ RESUME ] (Some(true)), or neither.
+    pub fn set_pause(&mut self, pause: Option<bool>) {
+        self.pause = pause;
+    }
+
+    fn pause_label(&self) -> Option<&'static str> {
+        self.pause.filter(|_| self.killable).map(|p| if p { "[ RESUME ]" } else { "[ PAUSE ]" })
+    }
+
+    /// Is panel point (`x`, `y`) on the PAUSE (or RESUME) button?
+    pub fn on_pause(&self, x: usize, y: usize) -> bool {
+        let Some(label) = self.pause_label() else { return false };
+        let x0 = 4 + PAUSE_AT * CELL_W;
+        y < 2 + CELL_H && (x0..x0 + label.len() * CELL_W).contains(&x)
     }
 
     fn max_top(&self, height: usize) -> usize { self.lines.len().saturating_sub(self.log_rows(height)) }
@@ -171,6 +193,14 @@ impl Panel {
             }
             text(buf, 0, KILL_LABEL, 0xFFFFFF);
             text(buf, 0, &format!("{:w$} (or F5)", "", w = KILL_LABEL.len()), 0x9AA4B0);
+        }
+        if let Some(label) = self.pause_label() {
+            let (a, b) = (x0 + 2 + PAUSE_AT * CELL_W, x0 + 6 + (PAUSE_AT + label.len()) * CELL_W);
+            for y in 1..1 + CELL_H {
+                buf[y * stride + a..y * stride + b].fill(PAUSE_BG);
+            }
+            text(buf, 0, &format!("{:w$}{label}", "", w = PAUSE_AT), 0xFFFFFF);
+            text(buf, 0, &format!("{:w$} F4", "", w = PAUSE_AT + label.len()), 0x9AA4B0);
         }
         let skip = self.killable as usize;
         for (r, (kind, line)) in self.visible(height).iter().enumerate() {
@@ -339,5 +369,25 @@ mod tests {
         assert!(buf[..300 * (2 + CELL_H)].contains(&KILL_BG), "drawn in its own colour");
         p.set_killable(false);
         assert_eq!(p.visible(H).len(), rows);
+    }
+
+    #[test]
+    fn beside_kill_is_a_pause_button_that_reads_resume_while_paused() {
+        // Design P7 (3).
+        let mut p = Panel::new(300);
+        p.set_killable(true);
+        let at = 4 + (PAUSE_AT + 2) * CELL_W;
+        assert!(!p.on_pause(at, 2 + CELL_H / 2), "no pause offered until set");
+        p.set_pause(Some(false));
+        assert!(p.on_pause(at, 2 + CELL_H / 2), "on [ PAUSE ]");
+        assert!(!p.on_kill(at, 2 + CELL_H / 2) && !p.on_pause(4 + 2 * CELL_W, 2 + CELL_H / 2), "apart from KILL");
+        assert!(!p.on_pause(at, 2 + 3 * CELL_H), "a log row");
+        let draw = |p: &Panel| { let mut b = vec![0u32; 300 * H]; p.draw(&mut b, 300, 0, 300, H, &Font::load()); b };
+        let running = draw(&p);
+        assert!(running[..300 * (2 + CELL_H)].contains(&PAUSE_BG));
+        p.set_pause(Some(true));
+        assert_ne!(draw(&p), running, "it reads [ RESUME ] while paused");
+        p.set_killable(false);
+        assert!(!p.on_pause(at, 2 + CELL_H / 2), "no session, no button");
     }
 }

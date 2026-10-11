@@ -897,7 +897,7 @@ impl App {
 
         ui.add_space(10.0);
         ui.collapsing("Keys inside the emulator", |ui| {
-            ui.label("F12: Reset    F11: joystick mode on/off    F10: monitor look    F9: tube condition    F8: full screen    F7: ROM self-test    F6: message the agent (after it finishes), or bring it in at a pause");
+            ui.label("F12: Reset    F11: joystick mode on/off    F10: monitor look    F9: tube condition    F8: full screen    F7: ROM self-test    F6: message the agent (or, at a pause, bring it in)    F5: KILL    F4: pause the agent");
             ui.label("Control+Command: capture / release the mouse");
             ui.label("Command = Open-Apple, Option = Option (joystick buttons 0 / 1)");
         });

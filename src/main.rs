@@ -67,6 +67,7 @@ const USAGE: &str = "usage: honeycrisp [--rom FILE] [--disk FILE] [--disk2 FILE]
 
 Keys: F12 = Reset, Cmd = Open-Apple, Option = Option.
 F5 = KILL the agent: it stops at once and the keyboard and mouse are yours (the card stays dead until F12).
+F4 = pause the agent after what it's doing (the keyboard and mouse are yours; F4 again resumes and it looks again).
 F6 = message the agent (while it works it reads it at its next look; at a pause, F6 brings it in), F7 = ROM self-test, F8 = full screen, F9 = tube condition, F10 = monitor look.
 F11 = joystick mode: arrows move the stick, Open-Apple/Option are buttons 0/1.
 Control+Command = capture/release the mouse (raw relative movement).";
@@ -411,6 +412,24 @@ fn run_headless(m: &mut Machine, args: &Args, frames: u64) -> Result<(), String>
     Ok(())
 }
 
+/// F4 or the panel's button: pause the agent (it stops after what it's
+/// doing; the input becomes hers once it holds), or resume it (the input
+/// goes back first, and the agent looks again).
+fn toggle_pause(m: &mut Machine, switch: &honeycrisp::slot::pythia::http::PauseSwitch, held: &mut bool,
+    target: honeycrisp::pythia_host::Target, panel: &mut honeycrisp::agent_panel::Panel, win_h: usize) {
+    use honeycrisp::agent_panel::Kind;
+    if !switch.wanted() {
+        switch.set(true);
+        eprintln!("[pythia] paused by the user");
+        panel.push(Kind::Info, "pausing: the agent stops after what it's doing", win_h);
+    } else {
+        if std::mem::take(held) { honeycrisp::pythia_host::hand_back(m, target); }
+        switch.set(false);
+        eprintln!("[pythia] resumed");
+        panel.push(Kind::Info, "resumed: the agent looks again", win_h);
+    }
+}
+
 fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
     // Agent mode: the agent's log in a panel to the right of the screen.
     // The debugger has one too, with no session until F6.
@@ -440,6 +459,13 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
     let mut agent_log: Option<honeycrisp::agent_panel::AgentLog> = None;
     // Where Maddy's words to a running session go (P7): host-only.
     let mut agent_said: Option<honeycrisp::slot::pythia::http::Interjections> = None;
+    // Her pause (P7): asked for with F4 or the button; the input is hers
+    // once the machine holds (agent_held), and goes back on resume.
+    let mut agent_pause: Option<honeycrisp::slot::pythia::http::PauseSwitch> = None;
+    let mut agent_held = false;
+    let agent_target = if args.agent_palimpsest { honeycrisp::pythia_host::Target::Palimpsest }
+        else if args.agent_keyboard { honeycrisp::pythia_host::Target::Keyboard }
+        else { honeycrisp::pythia_host::Target::Applesoft };
     let mut joystick = args.joystick;
     let mut crt = honeycrisp::crt::Crt::new(args.crt).with_age(args.crt_age).with_faults(&args.crt_faults);
     // Full screen is asked for once the window is on screen.
@@ -488,6 +514,7 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
         }
         agent_log = Some(backend.log());
         agent_said = Some(backend.interjections());
+        agent_pause = Some(backend.pause_switch());
         session_end = Some(backend.session_end());
         let card = honeycrisp::slot::pythia::Pythia::with_backend(4, Box::new(backend)).with_debugger(args.agent_debug);
         m.sys.insert_card(4, Box::new(card));
@@ -578,6 +605,10 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
                 // A KILLED card refuses work until /RST. At a pause, F6
                 // first brings in the agent to explain it (P6 (b)); after
                 // that, and otherwise, it writes the agent a message.
+                // Pause and resume the agent (P7); KILL still works meanwhile.
+                Key::F4 if agent_slot.is_some() && agent_pause.is_some() => {
+                    toggle_pause(m, agent_pause.as_ref().unwrap(), &mut agent_held, agent_target, &mut panel, win_h);
+                }
                 // During a session F6 writes into it; nothing is cancelled (P7).
                 Key::F6 if agent_slot.is_some() && agent_said.is_some() => panel.start_input(),
                 Key::F6 if agent_ui && agent_slot.is_none() && !honeycrisp::pythia_host::killed(m, 4) => {
@@ -620,7 +651,7 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
             fullscreen::toggle(&window);
         }
         for k in window.get_keys_pressed(KeyRepeat::Yes) {
-            if matches!(k, Key::F5 | Key::F6 | Key::F7 | Key::F8 | Key::F9 | Key::F10 | Key::F11 | Key::F12) {
+            if matches!(k, Key::F4 | Key::F5 | Key::F6 | Key::F7 | Key::F8 | Key::F9 | Key::F10 | Key::F11 | Key::F12) {
                 continue;
             }
             // Typing a message to the agent: the keys are the panel's.
@@ -747,7 +778,11 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
                 if let Some((_, dy)) = window.get_scroll_wheel() {
                     panel.scroll(-(dy / 6.0).round() as isize, win_h);
                 }
-                if button && !panel_click_was && panel.on_kill(bx - FB_W, by) {
+                if button && !panel_click_was && panel.on_pause(bx - FB_W, by) {
+                    if let Some(switch) = &agent_pause {
+                        toggle_pause(m, switch, &mut agent_held, agent_target, &mut panel, win_h);
+                    }
+                } else if button && !panel_click_was && panel.on_kill(bx - FB_W, by) {
                     // The panel's KILL button (F5 needs fn on a Mac laptop);
                     // the pump reports the end on its next look.
                     if let Some(slot) = agent_slot { honeycrisp::pythia_host::kill(m, slot); }
@@ -762,9 +797,10 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
                     // pause: write to it.
                     panel.start_input();
                 }
-            } else if agent_slot.is_none() {
+            } else if agent_slot.is_none() || agent_held {
                 // While the agent runs, the pointer is its: a resting host
-                // pointer would pull the guest's back every frame.
+                // pointer would pull the guest's back every frame. Paused,
+                // it's hers.
                 m.mouse_to(bx as i32, (by / 2) as i32, button);
             }
             panel_click_was = button;
@@ -772,7 +808,21 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
             window.set_cursor_visibility(!(inside && m.guest_pointer().is_some()));
         }
         typist.tick(m);
-        if let Some(slot) = agent_slot {
+        if let (Some(_), Some(switch)) = (agent_slot, &agent_pause) {
+            // Paused: once the machine holds, nothing is in flight and the
+            // keyboard and mouse are hers.
+            if switch.wanted() && switch.held() && !agent_held {
+                honeycrisp::pythia_host::take_over(m);
+                agent_held = true;
+                panel.push(honeycrisp::agent_panel::Kind::Info, "Paused: you have the keyboard and mouse. [ RESUME ] (F4) or [ KILL ].", win_h);
+            }
+        }
+        if agent_slot.is_none() && (agent_held || agent_pause.as_ref().is_some_and(|s| s.wanted())) {
+            // The session ended: a pause ends with it.
+            if let Some(s) = &agent_pause { s.set(false); }
+            agent_held = false;
+        }
+        if let (Some(slot), false) = (agent_slot, agent_held) {
             honeycrisp::pythia_host::feed_keyboard(m, slot);
             honeycrisp::pythia_host::feed_mouse(m, slot);
         }
@@ -895,6 +945,7 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
                 for (kind, text) in log.lock().unwrap().drain(..) { panel.push(kind, &text, win_h); }
             }
             panel.set_killable(agent_slot.is_some());
+            panel.set_pause(agent_pause.as_ref().filter(|_| agent_slot.is_some()).map(|s| s.wanted()));
             panel.draw(&mut screen, win_w, FB_W, panel_w, win_h, &font);
         }
         window.update_with_buffer(&screen, win_w, win_h).map_err(|e| e.to_string())?;
