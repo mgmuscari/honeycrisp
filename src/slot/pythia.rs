@@ -481,6 +481,13 @@ impl FramesResult {
     }
 }
 
+/// The program's text on one line: control characters escaped, so a
+/// message or name can't start a line of a prompt or the panel.
+fn one_line(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).chars()
+        .map(|c| if c.is_control() { c.escape_default().to_string() } else { c.to_string() }).collect()
+}
+
 /// The guest's PAUSED note (P6): where a pause stopped, for the host's
 /// panel. Trigger u8, frames u16, line u16, then class, message and
 /// function as u16-length fields.
@@ -513,13 +520,13 @@ impl Pause {
 
     /// "ZeroDivisionError in f, line 3".
     pub fn at(&self) -> String {
-        let t = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        let t = one_line;
         format!("{} in {}, line {}", t(&self.class), t(&self.function), self.line)
     }
 
     /// "ZeroDivisionError: division by zero in f, line 3 (2 frames)".
     pub fn summary(&self) -> String {
-        let t = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        let t = one_line;
         let k = if self.frames == 1 { "frame" } else { "frames" };
         format!("{}: {} in {}, line {} ({} {k})", t(&self.class), t(&self.message), t(&self.function), self.line, self.frames)
     }

@@ -217,13 +217,7 @@ impl Palimpsest {
 /// "ZeroDivisionError: division by zero in f, line 3 (2 frames)", with
 /// what the program controls (its message, its names) on one line.
 fn paused_at(f: &FramesResult) -> String {
-    one_line(&f.pause().summary())
-}
-
-/// Control characters escaped: a program's text can't start a line, so it
-/// can't pass for a section of the prompt.
-fn one_line(s: &str) -> String {
-    s.chars().map(|c| if c.is_control() { c.escape_default().to_string() } else { c.to_string() }).collect()
+    f.pause().summary()
 }
 
 /// FRAMES's fields for the prompt, innermost first; reprs quoted as in
@@ -232,7 +226,7 @@ fn render_frames(data: &[u8]) -> String {
     let Some(f) = FramesResult::decode(data) else {
         return format!("(the driver's FRAMES couldn't be read: {} bytes)", data.len());
     };
-    let t = |b: &[u8]| one_line(&String::from_utf8_lossy(b));
+    let t = super::one_line;
     let q = |b: &[u8]| format!("{:?}", String::from_utf8_lossy(b));
     let by = match f.trigger {
         trigger::AGENT => "your exec or eval",

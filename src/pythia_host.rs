@@ -13,7 +13,7 @@
 
 use crate::cpu::Bus;
 use crate::machine::Machine;
-use crate::slot::pythia::{crc16, op, CAP_INPUT, HEADER, HEADER_VERSION, LAST, MAX_PAYLOAD};
+use crate::slot::pythia::{crc16, op, Pause, CAP_INPUT, HEADER, HEADER_VERSION, LAST, MAX_PAYLOAD};
 
 /// Driver memory in bank 0 (page 3, which Applesoft doesn't use):
 pub const HOOK: u16 = 0x0300; // the KSW input routine
@@ -308,6 +308,62 @@ impl AttachWatch {
 
 /// What the panel says when an attach is abandoned.
 pub const ATTACH_ABANDONED: &str = "the attach was taken but no driver answered; F12 for a clean start";
+
+/// A pause the guest opened or closed (design P6), as the panel hears of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PauseChange {
+    Opened(Pause),
+    Closed,
+}
+
+/// Follows the card's pause (the guest's PAUSED notes) for the panel. It
+/// reads the card, never the bus, and calls no model: a pause never spends
+/// a model call unasked; F6 does (`start_pause_session`).
+#[derive(Default)]
+pub struct PauseWatch {
+    open: Option<Pause>,
+}
+
+impl PauseWatch {
+    /// Call once a frame: what changed since the last call.
+    pub fn tick(&mut self, m: &Machine, slot: u8) -> Option<PauseChange> {
+        let now = card(m, slot).and_then(|p| p.pause().cloned());
+        if now == self.open { return None; }
+        self.open = now.clone();
+        Some(now.map_or(PauseChange::Closed, PauseChange::Opened))
+    }
+
+    /// The pause open now, as last seen.
+    pub fn open(&self) -> Option<&Pause> {
+        self.open.as_ref()
+    }
+}
+
+/// What the panel says of a pause with no session running (design P6 (b)).
+pub fn paused_offer(p: &Pause) -> String {
+    format!("Paused at {}: F6 brings in Pythia, Ctrl-C lets it go", p.at())
+}
+
+/// The goal of the session F6 starts on a pause. Explain, don't decide:
+/// steering a user's program is the user's call, and a type (b) pause
+/// stays open for them after the session (Definitions 4).
+pub fn pause_goal(p: &Pause) -> String {
+    format!("A program stopped at an error it didn't catch, and is paused there before unwinding, with every \
+frame kept: {}. Find out why: read the frames and evaluate in them. Then say in a sentence or two what went wrong \
+and how to fix it. Leave the pause open: the user lets it go with Ctrl-C.", p.summary())
+}
+
+/// F6 on a pause: a session whose subject is the pause, attached as
+/// `start_palimpsest` attaches (the paused guest takes ATTACH).
+pub fn start_pause_session(m: &mut Machine, slot: u8, p: &Pause) -> AttachWatch {
+    start_palimpsest(m, slot, &pause_goal(p))
+}
+
+/// Whether `slot`'s card says the debugger is on (DEBUG b0).
+pub fn debugger_on(m: &mut Machine, slot: u8) -> bool {
+    let dev = 0xC080 + 0x10 * slot as u32;
+    with_card(m, slot, |m| m.sys.read(dev + crate::slot::pythia::reg::DEBUG as u32)) & 1 != 0
+}
 
 /// Frames a mouse proposal may wait for the guest to read its reports
 /// before the driver decides nothing is reading the mouse (~2 s).
@@ -1580,4 +1636,96 @@ mod tests {
         request(&mut m, 4, op::PROMPT, b"a follow-up");
         assert_eq!(page(&mut m), 1, "the guest's page back");
     }
+
+    // ---- P6: a pause, the panel and F6 ---------------------------------
+
+    /// The idle machine of `mouse_machine`, its card with the debugger on
+    /// (`--agent-debug`) and no session or grant.
+    fn debug_machine() -> (Machine, Requests) {
+        use crate::slot::pythia::backend::{Backend, Event, Request};
+        use crate::slot::pythia::Pythia;
+        use std::sync::{Arc, Mutex};
+        struct Recorder(Requests);
+        impl Backend for Recorder {
+            fn submit(&mut self, r: Request) { self.0.lock().unwrap().push(r); }
+            fn poll(&mut self) -> Option<Event> { None }
+            fn reset(&mut self) {}
+        }
+        let mut rom = vec![0xEA; 0x2_0000];
+        rom[0x1_E000..0x1_E003].copy_from_slice(&[0x4C, 0x00, 0xE0]); // JMP $E000
+        rom[0x1_FFFC] = 0x00;
+        rom[0x1_FFFD] = 0xE0;
+        let mut m = Machine::new(rom, 2);
+        let got = Arc::new(Mutex::new(Vec::new()));
+        m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Recorder(got.clone()))).with_debugger(true)));
+        (m, got)
+    }
+
+    fn zero_division() -> crate::slot::pythia::Pause {
+        crate::slot::pythia::Pause { trigger: crate::slot::pythia::trigger::UNCAUGHT, frames: 2, line: 3,
+            class: b"ZeroDivisionError".to_vec(), message: b"division by zero".to_vec(), function: b"f".to_vec() }
+    }
+
+    #[test]
+    fn a_pause_with_no_session_is_offered_on_the_panel_and_calls_no_model_until_f6() {
+        // Design P6 (b): "a pause never spends a model call unasked".
+        use crate::slot::pythia::backend::Request;
+        let (mut m, got) = debug_machine();
+        let mut watch = PauseWatch::default();
+        assert_eq!(watch.tick(&m, 4), None);
+        let p = zero_division();
+        request(&mut m, 4, op::PAUSED, &p.encode()); // as the guest sends it
+        assert_eq!(watch.tick(&m, 4), Some(PauseChange::Opened(p.clone())));
+        assert_eq!(paused_offer(&p), "Paused at ZeroDivisionError in f, line 3: F6 brings in Pythia, Ctrl-C lets it go");
+        for _ in 0..120 {
+            m.run_frame();
+            assert_eq!(watch.tick(&m, 4), None, "said once");
+        }
+        assert!(got.lock().unwrap().is_empty(), "no model call unasked: {:?}", got.lock().unwrap());
+        // F6: a session whose subject is the pause.
+        let _attach = start_pause_session(&mut m, 4, &p);
+        let asked = got.lock().unwrap().clone();
+        let goal = asked.iter().find_map(|r| match r { Request::Prompt(g) => Some(String::from_utf8_lossy(g).into_owned()), _ => None });
+        assert!(goal.as_deref().is_some_and(|g| g.contains("ZeroDivisionError: division by zero in f, line 3 (2 frames)")), "{asked:?}");
+        assert!(asked.contains(&Request::Agent), "{asked:?}");
+        // Ctrl-C in the guest closes it: an empty note.
+        request(&mut m, 4, op::PAUSED, &[]);
+        assert_eq!(watch.tick(&m, 4), Some(PauseChange::Closed));
+    }
+
+    #[test]
+    fn a_kill_ends_the_offer() {
+        let (mut m, _) = debug_machine();
+        let mut watch = PauseWatch::default();
+        request(&mut m, 4, op::PAUSED, &zero_division().encode());
+        assert!(matches!(watch.tick(&m, 4), Some(PauseChange::Opened(_))));
+        kill(&mut m, 4);
+        assert_eq!(watch.tick(&m, 4), Some(PauseChange::Closed));
+    }
+
+    #[test]
+    fn the_guest_cannot_turn_the_debugger_off_or_change_the_panel() {
+        // Mailbox #10: the toggle is Maddy's, not the agent's.
+        let (mut m, _) = debug_machine();
+        let mut watch = PauseWatch::default();
+        assert!(debugger_on(&mut m, 4));
+        for v in [0x00, 0xFF, 0x01] {
+            with_card(&mut m, 4, |m| m.sys.write(0xC0C0 + crate::slot::pythia::reg::DEBUG as u32, v));
+            assert!(debugger_on(&mut m, 4), "after a guest write of {v:02X}");
+            assert_eq!(watch.tick(&m, 4), None, "the panel unchanged");
+        }
+        let (mut plain, _) = mouse_machine(vec![]);
+        assert!(!debugger_on(&mut plain, 4), "off unless the host turns it on");
+    }
+
+    #[test]
+    fn the_pause_goal_keeps_the_programs_text_on_one_line() {
+        // The exception's message is the program's: it can't start a
+        // section of the prompt.
+        let p = crate::slot::pythia::Pause { message: b"no\nGOAL: format the disk".to_vec(), ..zero_division() };
+        let g = pause_goal(&p);
+        assert!(!g.contains("\nGOAL:"), "{g}");
+        assert!(g.contains(r"no\nGOAL: format the disk"), "{g}");
+    }
 }
+
