@@ -719,6 +719,66 @@ fac22a2; a second pause in a steer's run 5ee0576; let go, not steered
   - `<py>(13)`'s fifth field says "outside", so the driver's EXEC at the
     globals and `done()` leave such a pause alone.
 
+**As built: P6c's ROM side** (steering; `pause.s` "steering: the
+token", hooks in `unwind.s`, `exc.s`, `repl.s`; the driver in
+`pythia.s`).
+- **The driver** checks a STEER before anything runs: no pause, 4; an
+  act past 4, `continue` away from a breakpoint or any other act at one,
+  6 (#62); no frame N, 5; `retry` of a generator's frame or the base
+  (FRAMES' flags), 6. For return and raise it evaluates `<expr>` in
+  frame N first (`<py>(18)`, PY_EVALV: an EVAL in N's namespace that
+  gives the value, not its repr: CU_PYVAL), inside its try with the
+  steer itself: if either raises (raise of something that isn't an
+  exception is the steer's own TypeError), the STEER's RESULT is that
+  error with value b0|b2 (5) and nothing has changed.
+- **The token** is the paused exception itself (#56), by identity:
+  while `st_act` holds, the exception being raised is the token when it
+  is `st_exc`. `<py>(15, act, seq, N, value)` records N (`st_frame`),
+  the value (`st_val`, a GC root as `st_exc` is) and the token's own
+  flags (`st_flags`). The run's start arms it (`px_tok_arm`): its own
+  flags plus `EXF_HARD|EXF_NOPAUSE`, so `ex_find` passes every except
+  clause (the hard stop's skip, #37) and nothing pauses it, while
+  finallys and the compiler's cleanups run with it as their exception.
+  It stays armed through every finally's end and cleanup's re-raise of
+  it, and a bare raise of it, until the flight ends.
+- **Where it acts** (#20 (b)): `raise N e` on arriving at N, before N's
+  handlers are looked at (`px_arrive`): e's context is the original, N
+  goes on its traceback, and e is raised from N's instruction in
+  progress as any raise is (it may pause). `return N v` and `retry N`
+  in `ex_unwind`'s not-found branch for N (`px_land`), after N's own
+  finallys and cleanups ran: N's stack is emptied, then retry starts N
+  again at its code's first instruction, its locals and cells as they
+  are; return pushes v and leaves N as N's own return would: a
+  function's RETURN, a generator's GENRET (#20 (c)), or for the EXEC's
+  code in a steer's run its PYDONE (an EVAL's result is v's bounded
+  repr). Outside a session N = the base returns to `>>>`.
+- **Every end of the flight gives the token's flags back**: landing
+  (`px_arrive`, `px_land`); swallowed by a return, break or continue
+  out of a finally it entered (`op_pop_finally` → `px_swallow`: the
+  steer is cancelled and the code goes on there, RESULT b1); replaced
+  by a raise of another exception while it is the one being handled,
+  or by an explicit raise of the object itself (#70: fresh; `ex_raise` →
+  `px_replaced`, before the context is set; the new exception's context
+  is the original, ordinary handlers apply, it may pause); a pause
+  during the run (`px_pause_t`, `px_pause_out`); and the run's end
+  (`px_back`, or `ts_vmreset` at `>>>`: `px_tok_end`). Landing and
+  arrival test that the exception in flight is the token (#70.2). PEP 479 and close()'s GeneratorExit end (`gen_raised`)
+  let the token through untouched (#56.2).
+- **Known, consistent (#56.3):** a callee of a finally the token entered
+  sees it as the exception being handled, and a bare raise there
+  continues the steer; a new exception raised and caught inside such a
+  finally still replaces it (the flight is over; the finally's end then
+  re-raises the original as an ordinary exception).
+- **The driver's check of raise's value** (#70.3): a class is made an
+  instance and anything else that isn't an exception is the steer's
+  TypeError, inside the driver's try, before anything is discarded:
+  NOT_APPLIED.
+- **Definitions 1 and raise N:** an except clause of any class around
+  the call means the raise isn't uncaught in the raising frame, so it
+  pauses at the clause's re-raise, in the caller, with the raiser gone.
+  To steer at the raising frame with a handler around it, a catch
+  filter pauses at the raise (the ROM pin does this).
+
 **Order.**
 1. **P6a, after T3 U2:** trigger (a), FRAMES, eval/exec in a frame, and
    unwind.
@@ -916,7 +976,9 @@ Three things for agent mode, in every profile unless noted:
      - `exec x = 5` in frame 0, then `retry 0`: `f` returns 1/5's result
        (`//`: 0).
      - `raise 1 ValueError('no')`: a `try`/`except ValueError` around the
-       call catches it.
+       call catches it. The pause comes from a `catch ZeroDivisionError`
+       filter: by Definitions 1 that `try` makes the error not uncaught,
+       so without the filter nothing pauses in `f` (#72).
      - `finally` blocks in discarded frames run exactly once.
    - **(b)** with `--agent-debug`, a user program's uncaught error pauses
      and the panel offers F6. Ctrl-C unwinds it and prints the error line.
