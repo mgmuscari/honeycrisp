@@ -1189,3 +1189,35 @@ fn a_session_cut_short_at_a_debugger_pause_closes_it() {
         assert_eq!(pauses.lock().unwrap().last(), Some(&None), "{live}");
     }
 }
+
+/// U4: serve() catches an EXEC's error itself (try/except around
+/// <py>(EXEC)) and goes on, never restarted: each of 100 failing EXECs
+/// (a raise caught by nothing in its code, a SyntaxError, a MemoryError's
+/// cousin never pausing) is its error's line, and the lowest native S is
+/// one failure's.
+#[test]
+fn serve_catches_each_execs_error_and_goes_on() {
+    let lowest = |n: usize| {
+        let mut ev = vec![catch("")];
+        for i in 0..n {
+            ev.push(match i % 2 { 0 => exec("[][0]"), _ => exec("1 +") });
+        }
+        ev.push(eval("6 * 7"));
+        let (mut r, seen, _) = pausing(ev.into_iter().map(Event::Propose).collect(), "pythia().serve()");
+        let mut low = 0xFFFFu16;
+        for _ in 0..60000 {
+            r.m.run_frame();
+            if !r.m.cpu.e && r.m.cpu.s >= 0x0900 {
+                low = low.min(r.m.cpu.s);
+            }
+            if results(&seen).len() >= n + 2 {
+                break;
+            }
+        }
+        let res = results(&seen);
+        assert_eq!(ExecResult::decode(&res[n + 1].2).unwrap().repr, b"42");
+        low
+    };
+    let (one, hundred) = (lowest(2), lowest(100));
+    assert!(hundred + 16 >= one, "lowest S: {one:04X} after two, {hundred:04X} after a hundred");
+}

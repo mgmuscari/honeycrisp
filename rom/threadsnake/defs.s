@@ -174,13 +174,14 @@ cp_nc      = cp_nf + 2              ; and cells (cp_fcells) so far, in bytes
 cp_cmk     = cp_nc + 2              ; comprehensions.s: its MAKE_CELLS' operand
 cp_posonly = cp_cmk + 2             ; cp_finish: the unit's positional-only
                                     ; parameters (cp_def keeps it meanwhile)
-cp_pyflag  = cp_posonly + 2         ; cp_compile: CU_PYDONE was given (T3-HOOK)
+cp_pyflag  = cp_posonly + 2         ; cp_compile: CU_PYDONE was given
 py_live    = cp_pyflag + 2          ; pythia.s: a session is attached (vm_poll
                                     ; watches the card's KILLED)
-py_inexec    = py_live + 2            ; an EXEC/EVAL's code runs: an error in it (T3-HOOK)
-                                    ; is its result (ts_err_end's hook)
+py_inexec    = py_live + 2            ; an agent's EXEC/EVAL's code runs (its
+                                    ; capture, its 30 s; an error leaving it
+                                    ; ends it: unwind.s ex_leftexec)
 py_seq     = py_inexec + 2            ; that proposal's seq
-py_errat   = py_seq + 2             ; where the error's line starts in the capture (T3-HOOK)
+py_errat   = py_seq + 2             ; where the error's line starts in the capture
 py_c2d     = py_errat + 2           ; $C02D as the session found it
 py_mseq    = py_c2d + 2             ; the driver's own request seq
 py_crc     = py_mseq + 2            ; pythia.s: a request's CRC so far,
@@ -376,7 +377,7 @@ CU_MODULE  = 0
 CU_SINGLE  = 1              ; a REPL line: expression statements echo
 CU_FUNC    = 2
 CU_EVAL    = 3              ; one expression, returned (eval())
-CU_PYDONE  = $8000          ; cp_compile: end the code with PYDONE (pythia.s) (T3-HOOK)
+CU_PYDONE  = $8000          ; cp_compile: end the code with PYDONE (pythia.s)
 cp_us      = $90            ; next free byte of cp_units
 cp_bare    = $92            ; name index of an expression that was a bare name
 cp_bare_at = $94            ; where its load was emitted
@@ -768,8 +769,8 @@ OP_STORE_DEREF = 53         ; u16 slot: [v] -> [], into the cell
 OP_DELETE_DEREF = 54        ; u16 slot
 OP_MAKE_CELLS = 55          ; u16: a tuple constant's slots get new cells
                             ; ($FFFF: none)
-OP_PYDONE  = 56             ; the code a Pythia EXEC/EVAL ran is done (T3-HOOK)
-                            ; (pythia.s): its capture and error hook end
+OP_PYDONE  = 56             ; the code a Pythia EXEC/EVAL ran is done
+                            ; (pythia.s): its capture and 30 s end
 OP_YIELD_VALUE = 57         ; [v] -> (suspended); resumed: [the sent value]
 OP_GENRET  = 58             ; [v] -> a generator's return (cp_finish
                             ; makes its RETURNs these): it is finished

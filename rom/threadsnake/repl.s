@@ -53,7 +53,7 @@ ts_init:
 @ram:   jsr hp_init             ; (A: the RAM's banks)
         lda #$0000              ; (no Pythia session)
         sta f:py_live
-        sta f:py_inexec  ; T3-HOOK
+        sta f:py_inexec
         sta f:py_attreq
         sta f:ts_inmon
         sta f:py_cmask          ; (no CATCH filter)
@@ -214,7 +214,7 @@ ts_vmreset:
         and #$FFFF-TSF_COMPILING-TSF_CAPTURE-TSF_PRELUDE-TSF_PYCAP-TSF_ERRMSG
         sta ts_flags
         lda #$0000              ; (no Pythia EXEC runs)
-        sta f:py_inexec  ; T3-HOOK
+        sta f:py_inexec
         sta f:ex_making         ; (no exception being made, no args given,
         sta f:ex_mkf            ; none being raised or handled)
         sta f:py_stop
@@ -248,22 +248,6 @@ cx_clear:
         bne @c
         rts
 
-; After an error in a Pythia EXEC's code, its result sent (pythia.s
-; py_report): the error's newline, then serve() again, unless the card
-; was KILLed (then >>>, and the card resets the machine). Never returns.
-ts_resume:  ; T3-HOOK
-        phk
-        plb
-        lda #10
-        jsr ts_putc
-        lda f:py_live
-        beq @repl
-        M8
-        lda f:PY_STATUS
-        M16
-        lsr a
-        bcc ts_serve
-@repl:  jmp ts_repl
 ; serve(): prelude.s's <reserve>() as the base frame (it loads the driver
 ; the first time). Never returns.
 ts_serve:
@@ -388,18 +372,6 @@ py_putc:
         pla
         ply
         rts
-
-; A = the Pythia EXEC capture's length.
-; Entry A16 I16; exit A16 I16. Y, p2 clobbered.
-py_caplen:
-        lda f:pl_tab+PL_PYBUF*4
-        sta p2
-        lda f:pl_tab+PL_PYBUF*4+2
-        beq @x
-        sta p2+2
-        ldy #4
-        lda [p2],y
-@x:     rts
 
 ; Compile and run prelude.s (its <name>s lex as names), which hands its
 ; functions to <prelude> (pl_tab); then the globals it bound go, so a

@@ -17,8 +17,8 @@
 ; its own source, compiled when first needed (gens.s gn_load).
 ; <pythia>: pythia()'s: the Pythia driver's namespace, compiled and run
 ; the first time (pythia.s). <reserve>: serve(), loading the driver if
-; need be: after an error in an EXEC's code (repl.s ts_resume), and when
-; the card asks for the driver at >>> (bridge.s br_attkey).
+; need be: when the card asks for the driver at >>> (bridge.s
+; br_attkey), and afresh above a pause's parked chain (pause.s).
 ; =====================================================================
 
 ts_prelude:

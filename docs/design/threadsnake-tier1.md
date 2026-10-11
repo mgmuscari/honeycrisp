@@ -404,6 +404,16 @@ it, not a second mechanism.
     `monitor()`'s refusal (#93, `bi_monitor_c`) and the 30 s EXEC limit's
     gate (`vm.s`) both depend on it, and so will P6's frame EXEC.
   - Retag those sites so a grep for `T3-HOOK` finds only what U4 removes.
+  - **As built:** an error that leaves the EXEC's code frame (the
+    unwinder's not-found branch, at the frame whose caller is `py_drv`)
+    ends the EXEC there (`ex_leftexec`: no capture, no 30 s). A hard
+    TimeoutError becomes an ordinary one to `serve()`; the user's Ctrl-C
+    ended the EXEC at its raise and stays hard, so it ends the session.
+    `serve()`'s `except BaseException` makes the result with
+    `<py>(PY_EXERR, e)`, the one error-result builder (`px_exres_err`,
+    shared with a steer's run). `py_report`, `ts_resume` and
+    `ex_uncaught`'s reroute are gone, and nothing is tagged T3-HOOK.
+    Pin: `serve_catches_each_execs_error_and_goes_on`.
   - Pins after U4: `monitor()` inside an exec is still refused, and
     `while True: pass` in an EXEC still stops at 30 s. P6a then replaces the
   wrapper's plain report with a pause (see Pythia's P6).

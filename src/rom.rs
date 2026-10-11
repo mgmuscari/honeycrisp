@@ -200,7 +200,7 @@ mod tests {
             assert_eq!(img.symbols[s] >> 16, 0xFE, "{s}");
         }
         // the str methods: bank $FC (mailbox #17, #18), entered through $FE's thunks
-        for s in ["sx_split", "ss_self", "sx_split_l", "ss_isspace_l", "bi_exec", "py_driver", "py_report",
+        for s in ["sx_split", "ss_self", "sx_split_l", "ss_isspace_l", "bi_exec", "py_driver", "py_exerr",
             "bi_sorted", "bi_min", "bi_keysort", "bi_detach", "bi_sorted_l"] {
             assert_eq!(img.symbols[s] >> 16, 0xFC, "{s}");
         }

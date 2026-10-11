@@ -361,7 +361,7 @@ bi_monitor:
 ; it can't take the machine (run(), monitor()) on the way out (#38).
 ; Entry A16 I16; exit A16 I16. A clobbered.
 py_agent_code:
-        lda f:py_inexec  ; T3-HOOK
+        lda f:py_inexec
         ora f:py_stop
         rts
 

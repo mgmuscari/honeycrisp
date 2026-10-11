@@ -12,9 +12,9 @@
 ; (py_live) selects the card in $C02D and has vm_poll watch its KILLED
 ; bit, so KILL stops any running code as Ctrl-C does. While an EXEC's or
 ; EVAL's code runs (py_inexec, from <py>(EXEC) to its PYDONE), what it
-; prints is also kept (the capture, pl_tab's PL_PYBUF) and an error in it
-; becomes its result (py_report), after which serve() starts again: the
-; one hook, until T3's try/except.
+; prints is also kept (the capture, pl_tab's PL_PYBUF). An error that
+; leaves its code ends the EXEC there (unwind.s ex_leftexec), and
+; serve()'s except makes it the result (<py>(PY_EXERR)).
 ;
 ; Like strings.s it runs with DBR = $FC, reaches $FE through seam.s's
 ; long veneers, and keeps its messages in $FE (calls.s).
@@ -284,7 +284,8 @@ PY_PAUSE   = 13             ; () None, or the open pause (pause.s)
 PY_FRAME   = 14             ; (i) its frame i
 PY_STEER   = 15             ; (act, seq) steer it: (value, ExecResult)
 PY_CATCH   = 16             ; (names) the CATCH filter: True, or None
-PY_OPS     = 17
+PY_EXERR   = 17             ; (e) the ExecResult of an EXEC e ended
+PY_OPS     = 18
 
 bi_py:  lda bi_argc
         beq @bad
@@ -307,7 +308,7 @@ py_ops: .word py_ns & $FFFF, py_load & $FFFF, py_set & $FFFF
         .word py_ev & $FFFF, py_result & $FFFF, py_wait & $FFFF
         .word py_send & $FFFF, py_globals & $FFFF, py_lastout & $FFFF
         .word py_repr & $FFFF, py_pause & $FFFF, py_frame & $FFFF
-        .word py_steer & $FFFF, py_catch & $FFFF
+        .word py_steer & $FFFF, py_catch & $FFFF, py_exerr & $FFFF
         .assert * - py_ops = PY_OPS * 2, "a <py> op without its routine"
 
 py_ns:  lda f:pl_tab+PL_PYNS*4+2
@@ -401,7 +402,7 @@ py_detach:
         jmp py_none
 
 ; (source, seq): run it, its output captured, an error in it its result.
-py_ex:  lda #CU_MODULE|CU_PYDONE  ; T3-HOOK
+py_ex:  lda #CU_MODULE|CU_PYDONE
         bra pe_go
 py_ev:  lda #CU_EVAL|CU_PYDONE
 pe_go:  pha
@@ -428,7 +429,7 @@ pe_go:  pha
         lda #$0000              ; (30 s from here: vm_poll)
         sta f:py_ticks
         lda #$0001              ; from here to PYDONE
-        sta f:py_inexec  ; T3-HOOK
+        sta f:py_inexec
         lda ts_flags
         ora #TSF_PYCAP
         sta ts_flags
@@ -944,96 +945,6 @@ pg_list:
 
 ; ---- an error in an EXEC's code: its result -------------------------------
 
-; Entered from ts_err_end (jml; the stack is left as it is, and nothing
-; returns here): the RESULT for the proposal py_seq, executed, with the
-; output before the error and the error's line, straight from the
-; capture into the mailbox. Then ts_resume: serve() again, or >>> when
-; the card was KILLed.
-py_report:  ; T3-HOOK
-        phk
-        plb
-        lda ts_flags
-        and #$FFFF-TSF_PYCAP
-        sta ts_flags
-        lda #$0000
-        sta f:py_inexec  ; T3-HOOK
-        jsr pc_ptr
-        jsr mb_begin
-        lda f:py_seq            ; seq, verdict 0 (executed), value 0
-        jsr mb_put
-        lda f:py_seq
-        xba
-        jsr mb_put
-        lda #0
-        jsr mb_put
-        lda #0
-        jsr mb_put
-        jsr pc_len              ; the error's line: errat .. the end
-        sec
-        sbc f:py_errat
-        bcs @el
-        lda #0
-@el:    pha                     ; 3,s: its length
-        lda #PY_PAYLOAD-4-6     ; the output before it, as much as fits
-        sec
-        sbc 1,s
-        bcs @room
-        lda #0
-@room:  cmp f:py_errat
-        bcc @cut
-        lda f:py_errat
-@cut:   pha                     ; 1,s: the output's length
-        jsr rp_word
-        ldx #0
-        jsr rp_bytes
-        lda #0                  ; no repr
-        jsr rp_word
-        lda 3,s                 ; the error
-        sta 1,s
-        jsr rp_word
-        lda f:py_errat
-        tax
-        jsr rp_bytes
-        pla
-        pla
-        lda #4                  ; RESULT
-        jsr mb_end
-        jml ts_resume  ; T3-HOOK
-
-; The word A into the request (low byte first).
-; Entry A16 I16; exit A16 I16. A clobbered.
-rp_word:
-        pha
-        jsr mb_put
-        pla
-        xba
-        jmp mb_put
-
-; 3,s bytes of the capture from X into the request. (3,s: under the
-; return address, the caller's 1,s.)
-; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
-rp_bytes:
-        lda 3,s
-        tay
-@c:     tya
-        beq @x
-        phy
-        txy
-        iny
-        iny
-        iny
-        iny
-        iny
-        iny
-        lda [p2],y
-        and #$00FF
-        jsr mb_put
-        ply
-        inx
-        dey
-        bra @c
-@x:     rts
-
 ; ---- the driver -----------------------------------------------------------
 ; Compiled the first time pythia() is called, with <names> lexing as
 ; names (TSF_PRELUDE): <drv> builds the namespace from its own nested
@@ -1059,13 +970,18 @@ py_driver:
         .byte "                    reply(seq, 1, '', 4)",10
         .byte "                elif fr != 65535 and <py>(14, fr) is None:",10
         .byte "                    reply(seq, 1, '', 5)",10
-        .byte "                elif k == 7:",10
-        .byte "                    if fr == 65535 and <py>(13) and not <py>(13)[4]:",10
-        .byte "                        <py>(15, 0, seq)",10
-        .byte "                    <py>(5, p[5:], seq, fr)",10
-        .byte "                    reply(seq, 0, <py>(7, None))",10
         .byte "                else:",10
-        .byte "                    reply(seq, 0, <py>(7, <py>(6, p[5:], seq, fr)))",10
+        .byte "                    if k == 7 and fr == 65535 and <py>(13) and not <py>(13)[4]:",10
+        .byte "                        <py>(15, 0, seq)",10
+        .byte "                    try:",10           ; no finally here, nor anything owed
+        .byte "                        if k == 7:",10 ; after <py>(EXEC/EVAL): a steer's run
+        .byte "                            <py>(5, p[5:], seq, fr)",10  ; drops this serve()
+        .byte "                            r = <py>(7, None)",10        ; (mailbox #28)
+        .byte "                        else:",10
+        .byte "                            r = <py>(7, <py>(6, p[5:], seq, fr))",10
+        .byte "                    except BaseException as e:",10
+        .byte "                        r = <py>(17, e)",10
+        .byte "                    reply(seq, 0, r)",10
         .byte "            elif k == 9:",10
         .byte "                reply(seq, 0, state())",10
         .byte "            elif k == 10:",10

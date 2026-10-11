@@ -222,7 +222,7 @@ vm_poll:
         lda #1                  ; every poll from a quarter second on,
         sta f:py_stop           ; until >>> (#37); never that EXEC's
         lda #$0000              ; error: no result for it (mailbox #52)
-        sta f:py_inexec         ; (T3-HOOK)
+        sta f:py_inexec
 @hard:  lda #EXF_HARD+EXF_NOPAUSE
         sta f:ex_mkf
 @int:   ldx #e_interrupt & $FFFF
@@ -1434,7 +1434,7 @@ op_pydone:
         and #$FFFF-TSF_PYCAP
         sta ts_flags
         lda #$0000
-        sta f:py_inexec  ; T3-HOOK
+        sta f:py_inexec
         jmp vm_next1
 
 ; ---- comprehensions' appends (compiled by comprehensions.s) -----------------

@@ -107,6 +107,7 @@ ex_unwind:
 @nt:    ldy #FR_PREV+2
         lda [vm_fp],y
         beq @unc                ; the base frame: uncaught
+        jsr ex_atexec           ; (leaving an agent's EXEC's code?)
         lda f:vm_gens+2         ; a generator's frame: it is finished
         beq @plain
         sta p2+2
@@ -225,6 +226,40 @@ ts_serve_l:
         phk
         plb
         jmp ts_serve
+
+; Leaving the running frame (its caller's bank in A) for its caller:
+; when that's the driver, which called <py>(EXEC), ex_leftexec.
+; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
+ex_atexec:
+        tax
+        lda f:py_inexec
+        beq @x
+        txa
+        cmp f:py_drv+2
+        bne @x
+        ldy #FR_PREV
+        lda [vm_fp],y
+        cmp f:py_drv
+        beq ex_leftexec
+@x:     rts
+; ex_cur leaves the code of an agent's EXEC or EVAL for the driver,
+; whose serve() catches it (pythia.s): the EXEC is over (no capture, no
+; 30 s), and a hard stop it had (the EXEC's time ran out twice) is an
+; ordinary TimeoutError to serve(). (The user's Ctrl-C ended the EXEC
+; at its raise, so it stays hard and ends the session.)
+; Entry A16 I16; exit A16 I16. A, Y, p2 clobbered.
+ex_leftexec:
+        lda #$0000
+        sta f:py_inexec
+        lda ts_flags
+        and #$FFFF-TSF_PYCAP
+        sta ts_flags
+        jsr ex_class
+        ldy #EX_FLAGS
+        lda [p2],y
+        and #$FFFF-EXF_HARD
+        sta [p2],y
+        rts
 
 ; A = the class of the exception ex_cur.
 ; Entry A16 I16; exit A16 I16. A, Y, p2 clobbered.
@@ -405,8 +440,8 @@ ex_hidden:
         rts
 
 ; Nothing caught ex_cur: the program's frames go (vm_discard: generators
-; finished, sorts put back), its line is printed, and the REPL goes on
-; (or, in a Pythia EXEC, it is the EXEC's result: the hook, T3-HOOK).
+; finished), its line is printed, and the REPL goes on. (An agent's
+; EXEC's error is caught by serve(): ex_leftexec.)
 ; Never returns.
 ex_uncaught:
         phk
@@ -426,18 +461,11 @@ ex_uncaught:
         sta t0
         lda f:ex_cur+2
         sta t0+2
-        lda f:py_inexec         ; an error in a Pythia EXEC's code: its (T3-HOOK)
-        beq @line               ; line starts here in the capture
-        jsr py_caplen
-        sta f:py_errat
-@line:  jsl ex_print_line_l
+        jsl ex_print_line_l
         lda #$0000
         sta f:ex_cur
         sta f:ex_cur+2
-        lda f:py_inexec         ; ...and is its result (pythia.s), then (T3-HOOK)
-        beq @plain              ; serve() again
-        jml py_report
-@plain: lda #10
+        lda #10
         jsr ts_putc
         jmp ts_repl
 

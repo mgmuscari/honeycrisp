@@ -403,7 +403,7 @@ px_errline:
 
 ; The paused EXEC's RESULT: its seq, executed, PAUSED, and an ExecResult
 ; of the output so far (the capture), no repr, and the error's line
-; (cap_buf), cut to fit as py_report cuts them.
+; (cap_buf), cut to fit.
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 px_result_paused:
         jsr mb_begin
@@ -1682,6 +1682,30 @@ px_trap_err:
         lda #10
         jsl ts_putc_l
         jml ts_repl
+
+; <py>(17, e): the ExecResult of an EXEC or EVAL its error e ended
+; (serve()'s except, U4): the output so far, no repr, and e's line, as it
+; prints uncaught (on the screen too, its newline the screen's alone).
+; The EXEC is over (no capture, no 30 s).
+py_exerr:
+        lda #1
+        jsr fc_arg
+        lda #$0000
+        sta f:py_inexec
+        lda ts_flags            ; (the line: captured too)
+        ora #TSF_PYCAP
+        sta ts_flags
+        jsr pc_len
+        sta f:py_errat
+        jsr ex_print_line
+        lda ts_flags
+        and #$FFFF-TSF_PYCAP
+        sta ts_flags
+        lda #10
+        jsl ts_putc_l
+        stz t0                  ; (no repr)
+        stz t0+2
+        jmp px_exres_err
 
 ; The steer's run ended the EXEC's code (PYDONE: an EVAL's repr on the
 ; stack): its ExecResult, the output and the repr.

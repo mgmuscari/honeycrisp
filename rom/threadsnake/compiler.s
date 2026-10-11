@@ -36,7 +36,7 @@ BP_POW     = 12             ; ** (right to left; its right side may be unary)
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 cp_compile:
         pha
-        and #CU_PYDONE  ; T3-HOOK
+        and #CU_PYDONE
         sta f:cp_pyflag
         pla
         and #$FFFF-CU_PYDONE
@@ -103,7 +103,7 @@ cp_compile:
         jsr lx_next
         bra @nl
 @ev:    jsr cp_line             ; (its line)
-        lda f:cp_pyflag         ; a Pythia EVAL: repr(<expr>), inside the (T3-HOOK)
+        lda f:cp_pyflag         ; a Pythia EVAL: repr(<expr>), inside the
         beq @evx0               ; window (an error in the repr is its
         lda #C_BUILTIN+4*BI_REPR ; result too: mailbox #52)
         sta t0
@@ -4103,7 +4103,7 @@ cp_toolong:
         ldx #e_toolong & $FFFF
         jml ts_raise_l
 
-; Emit PYDONE when the unit is a Pythia EXEC's or EVAL's (CU_PYDONE). (T3-HOOK)
+; Emit PYDONE when the unit is a Pythia EXEC's or EVAL's (CU_PYDONE).
 ; Entry A16 I16; exit A16 I16. A, X clobbered.
 cp_pydone:
         lda f:cp_pyflag
