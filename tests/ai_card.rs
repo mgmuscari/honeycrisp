@@ -2545,3 +2545,24 @@ fn p6c_return_above_a_generator_paused_on_stopiteration_has_no_runtimeerror() {
     assert!(!l.contains("not offered") && !l.contains("refused") && !l.contains("RuntimeError"), "{l}");
     assert!(line_of(&a, 3, "eval r").contains("= 5"), "{}", a[4]);
 }
+
+/// Mailbox #62: a steer whose expression raises does nothing: "not done",
+/// the pause stays open (the next look still begins Paused), and the
+/// finally of the frame it would have discarded hasn't run.
+#[test]
+#[ignore = "awaits implementer2 P6c ROM"]
+fn p6c_a_steer_whose_expression_raises_is_not_done_and_the_pause_stays() {
+    let _serial = serial();
+    let (a, _) = steering_session(vec![
+        reply("exec", &["log = []", "def f(x):", "    try:", "        return 1 // x", "    finally:", "        log.append(1)"]),
+        reply("exec", &["r = f(0)"]),
+        reply("return", &["0", "undefined_name"]),
+        reply("eval", &["log"]),
+        reply("unwind", &[]),
+        reply("done", &["The return wasn't done."]),
+    ]);
+    let l = line_of(&a, 2, "return 0 undefined_name");
+    assert!(l.contains("not done: the expression raised NameError: name 'undefined_name' is not defined; the pause is still open"), "{l}");
+    assert!(a[3].contains("Paused: ZeroDivisionError"), "still paused: {}", a[3]);
+    assert!(line_of(&a, 3, "eval log").contains("= []"), "f's finally hasn't run: {}", a[4]);
+}
