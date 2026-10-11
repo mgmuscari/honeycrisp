@@ -496,6 +496,23 @@ it, not a second mechanism.
   becomes data that the MRO walk reads, not a special case. Heap class
   objects and builtin type cells must both be accepted wherever a class
   is expected: bases, isinstance's second argument, and `type()`.
+- **REPL line history (Maddy, 2026-10-11).** At `>>>` and `...`, Up
+  ($8B) recalls the previous entered line and Down ($8A) goes forward
+  again, like CPython's readline:
+  - It keeps the last **10** lines, oldest dropped, in RAM (not the ROM,
+    not the heap: a fixed ring outside the GC).
+  - A recalled line replaces the line being typed and can be edited
+    before Return. Down past the newest gives back an empty line.
+  - The lines of a block are recalled one at a time, as CPython does.
+  - Blank lines and immediate repeats aren't stored.
+  - What goes in: every line entered at the prompt through GETLN
+    (`palimpsest.s` `getln`, reached by `bridge.s` `br_getlnp`). That
+    includes keys an agent types in Keyboard mode. A Pythia EXEC never
+    goes through GETLN, so it doesn't.
+  - The ring survives an error and a Ctrl-C, but not a reset.
+  - Verification: type 12 lines, then Up ×10 recalls them newest first,
+    and an 11th Up stays on the oldest. Up, edit, Return runs the edited
+    line. A headless test drives it with `--type` and `\x8B`.
 
 ### T5. Formatting
 
