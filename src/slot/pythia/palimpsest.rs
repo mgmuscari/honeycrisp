@@ -226,7 +226,7 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
                 match env.propose(Action::Catch { names: names.clone().into_bytes() })? {
                     (0, _, _) if classes.is_empty() => "catch: cleared, nothing pauses at its raise".into(),
                     (0, _, _) => format!("catch {names}: a raise of one of these now pauses where it is raised, \
-even one a handler would catch"),
+even one a handler would catch, until this session ends"),
                     (_, pause_refusal::NO_SUCH_CLASS, _) => format!("catch {names}: no such exception class: {names}"),
                     (v, why, _) => format!("catch {names}: {}", refused(v, why)),
                 }
@@ -396,7 +396,7 @@ paused frame: names are its locals, then the globals; assigning one of its local
 as the error line. A pause stays open until then.\n\
 - do \"continue\": at a breakpoint() only: it returns None and the program goes on.\n\
 - do \"catch\": input is exception class names; a raise of one of them pauses where it is raised, even one a \
-handler would catch (then unwind hands it to that handler). No names clears the filter.\n";
+handler would catch (then unwind hands it to that handler). No names clears the filter; it ends with the session.\n";
 
 const ACTIONS: &str = "- do \"wait\": input is seconds to let the machine run, 1-30.\n\
 - do \"note\": input is a note for your notebook. The notebook is shown to you every turn; your thoughts are \
@@ -785,7 +785,7 @@ mod tests {
             reply("catch", &[]),
             reply("done", &["It is set and cleared."]),
         ]);
-        assert!(env.asked[1].contains("catch ZeroDivisionError KeyError: a raise of one of these now pauses where it is raised, even one a handler would catch"), "{}", env.asked[1]);
+        assert!(env.asked[1].contains("catch ZeroDivisionError KeyError: a raise of one of these now pauses where it is raised, even one a handler would catch, until this session ends"), "{}", env.asked[1]);
         assert!(env.asked[2].contains("catch: cleared, nothing pauses at its raise"), "{}", env.asked[2]);
         assert_eq!(env.catch, "");
         let catches: Vec<_> = env.proposals.iter().filter(|a| matches!(a, Action::Catch { .. })).collect();
