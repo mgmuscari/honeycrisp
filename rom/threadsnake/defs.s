@@ -231,7 +231,8 @@ fb_top     = ln_n + 2               ; trys.s: the blocks a return, break or
                                     ; in fb_stk), in bytes; and per unit
 fb_base    = fb_top + 2             ; (cp_lvl) where its own start
 fb_stk     = fb_base + LN_UNITS*2
-FB_MAX     = 20                     ; (CPython's "statically nested blocks")
+FB_MAX     = 21                     ; (CPython 3.13's "statically nested blocks":
+                                    ; 21 compile, 22 don't)
 FB_SIZE    = 14
 ; Pythia's pauses (P6, pause.s): the paused chain's context (px_old) and,
 ; while a steer runs it, the driver's (px_new): CX_* each

@@ -1,0 +1,66 @@
+# 21 statically nested blocks: CPython 3.13's most, and Threadsnake's.
+try:
+    try:
+        try:
+            try:
+                try:
+                    try:
+                        try:
+                            try:
+                                try:
+                                    try:
+                                        try:
+                                            try:
+                                                try:
+                                                    try:
+                                                        try:
+                                                            try:
+                                                                try:
+                                                                    try:
+                                                                        try:
+                                                                            try:
+                                                                                try:
+                                                                                    x = 1
+                                                                                finally:
+                                                                                    pass
+                                                                            finally:
+                                                                                pass
+                                                                        finally:
+                                                                            pass
+                                                                    finally:
+                                                                        pass
+                                                                finally:
+                                                                    pass
+                                                            finally:
+                                                                pass
+                                                        finally:
+                                                            pass
+                                                    finally:
+                                                        pass
+                                                finally:
+                                                    pass
+                                            finally:
+                                                pass
+                                        finally:
+                                            pass
+                                    finally:
+                                        pass
+                                finally:
+                                    pass
+                            finally:
+                                pass
+                        finally:
+                            pass
+                    finally:
+                        pass
+                finally:
+                    pass
+            finally:
+                pass
+        finally:
+            pass
+    finally:
+        pass
+finally:
+    pass
+print(x)
