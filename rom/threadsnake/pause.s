@@ -1849,7 +1849,13 @@ px_tok_set:
         rts
 
 ; Carry set when ex_cur is the token, armed (a steer in flight: st_exc
-; is set).
+; is set). Both tests are needed (#70.2): an armed token doesn't mean
+; the exception in flight is it. A fresh raise disarms the token only
+; when the token is the exception being handled (px_replaced), and a
+; generator resumed from a finally the token entered runs with its own
+; handled exception, so a raise there leaves the token armed and can
+; reach N as itself (pinned: p6c_an_exception_from_a_generator_in_a_
+; finally_never_lands).
 ; Entry A16 I16; exit A16 I16. A clobbered.
 px_is_token:
         lda f:st_arm

@@ -1688,6 +1688,27 @@ fn p6c_retry_from_inside_an_except_body_restores_the_handled_exception() {
     assert_eq!(er(&res, 5).error, b"RuntimeError: No active exception to reraise");
 }
 
+/// #70.2, reachable: landing tests the token's identity, not only that it
+/// is armed. A generator resumed from a discarded finally runs with its
+/// own handled exception (here a KeyError), so a fresh raise there isn't
+/// raised while the token is the exception being handled: nothing
+/// disarms it. With an except clause (of another class) around the call,
+/// the ValueError isn't uncaught at its raise, so it unwinds: it escapes
+/// the finally with the token still armed and reaches N, where it must
+/// go past as itself (it pauses at the clause's re-raise), not land
+/// `return 1 9`. (f pauses at its raise through a catch filter, as the
+/// except clause would keep it from being uncaught.)
+#[test]
+fn p6c_an_exception_from_a_generator_in_a_finally_never_lands() {
+    let ev = vec![exec("def gen():\n    try:\n        raise KeyError('g')\n    except KeyError:\n        yield 1\n        raise ValueError('v')\nit = gen()\nnext(it)\ndef f():\n    try:\n        1 // 0\n    finally:\n        next(it)\ndef g():\n    return f() + 100\n"),
+        catch("ZeroDivisionError"), exec("try:\n    s = g()\nexcept KeyError:\n    pass"), steer(SteerAct::Return, 1, "9"), eval("s")];
+    let (res, _, _) = steered(ev, 5);
+    assert_eq!(value(&res, 3), (0, honeycrisp::slot::pythia::PAUSED), "the filter's pause in f");
+    assert_eq!(value(&res, 4), (0, honeycrisp::slot::pythia::PAUSED), "the ValueError went past g and paused");
+    assert_eq!(er(&res, 4).error, b"ValueError: v");
+    assert_eq!(er(&res, 5).error, b"NameError: name 's' is not defined", "no landing: s never set");
+}
+
 /// Mailbox #62, #63: a steer whose expression raises is NOT_APPLIED (b0 and
 /// b2: the pause stays open, nothing discarded, no finally run), its data
 /// the expression's error; a finally that returns in a discarded frame
