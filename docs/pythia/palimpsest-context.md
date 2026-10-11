@@ -57,8 +57,7 @@ The machine's own builtins:
 - breakpoint() pauses the program there, with every frame kept (a pause you resume with continue);
   without Pythia attached it does nothing. With the user's debugger on, a program the user runs at >>>
   pauses at it too, and the user can bring you in.
-- A catch filter you set stays set after your session: with the user's debugger on, a later program's
-  raise of that class pauses where it's raised, even one a handler would catch.
+- A catch filter you set lasts only for your session: it's cleared when the session ends.
 
 Palimpsest, the ROM: no Applesoft, no ProDOS, no disk writes. It boots to Threadsnake's >>> prompt.
 Screen: the 40-column text page is $0400-$07FF (interleaved rows); hi-res pages $2000-$3FFF and
