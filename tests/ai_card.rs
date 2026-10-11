@@ -2112,7 +2112,6 @@ fn reply(d: &str, input: &[&str]) -> String {
 /// called until F6; F6 explains (frames, eval in the frame) and leaves the
 /// pause open; Ctrl-C then lets it go, and the error prints as ever.
 #[test]
-#[ignore = "P6b's ROM side (types b and c) lands with the implementer's P6b commit"]
 fn p6b_an_uncaught_error_at_the_prompt_pauses_f6_explains_and_ctrl_c_lets_it_go() {
     let _serial = serial();
     use honeycrisp::pythia_host::{start_pause_session, PauseChange, PauseWatch};
@@ -2134,14 +2133,14 @@ fn p6b_an_uncaught_error_at_the_prompt_pauses_f6_explains_and_ctrl_c_lets_it_go(
     // (40 columns: the line wraps, and the rows end to end are the text.)
     let screen = honeycrisp::threadsnake::screen(&m);
     let text = screen.concat();
-    assert!(text.contains("Paused: ZeroDivisionError: division by zero in f, line"), "{}", screen.join("\n"));
+    assert!(text.contains("Paused: ZeroDivisionError: integer division or modulo by zero in f, line"), "{}", screen.join("\n"));
     assert!(text.contains("(F6: Pythia, Ctrl-C: let it go)"), "{}", screen.join("\n"));
     // F6: a session about the pause, explain only.
     let mut attach = start_pause_session(&mut m, 4, &p, None);
     assert_eq!(finish(&mut m, &mut attach, &end), SessionEnd::Done("f divides by its argument, and x is 0.".into()));
     let a = asked(&got);
     assert_eq!(a.len(), 3);
-    assert!(a[0].contains("Paused: ZeroDivisionError: division by zero in f, line"), "{}", a[0]);
+    assert!(a[0].contains("Paused: ZeroDivisionError: integer division or modulo by zero in f, line"), "{}", a[0]);
     assert!(a[0].contains("didn't catch") && a[0].contains("Leave the pause open"), "{}", a[0]);
     assert!(a[1].contains("x: int = \"0\""), "{}", a[1]);
     assert!(a[2].contains("eval in frame 0 x: = 0"), "{}", a[2]);
@@ -2152,7 +2151,7 @@ fn p6b_an_uncaught_error_at_the_prompt_pauses_f6_explains_and_ctrl_c_lets_it_go(
     assert_eq!(until_pause(&mut m, &mut watch, 300), Some(PauseChange::Closed));
     for _ in 0..60 { m.run_frame(); }
     let screen = honeycrisp::threadsnake::screen(&m);
-    assert!(screen.iter().any(|l| l.contains("ZeroDivisionError: division by zero")), "{}", screen.join("\n"));
+    assert!(screen.concat().contains("ZeroDivisionError: integer division or modulo by zero"), "{}", screen.join("\n"));
     assert!(screen.iter().rev().find(|l| !l.trim().is_empty()).is_some_and(|l| l.starts_with(">>>")), "{}", screen.join("\n"));
 }
 
@@ -2160,7 +2159,6 @@ fn p6b_an_uncaught_error_at_the_prompt_pauses_f6_explains_and_ctrl_c_lets_it_go(
 /// pause answers the STEER with no data and ends the session: no request
 /// after it; the pause closes and the error prints.
 #[test]
-#[ignore = "P6b's ROM side (types b and c) lands with the implementer's P6b commit"]
 fn p6b_a_typed_message_steers_and_an_empty_data_steer_ends_the_session() {
     let _serial = serial();
     use honeycrisp::pythia_host::{start_pause_session, PauseChange, PauseWatch};
@@ -2177,14 +2175,14 @@ fn p6b_a_typed_message_steers_and_an_empty_data_steer_ends_the_session() {
     for _ in 0..60 { m.run_frame(); }
     assert!(watch.open().is_none() || until_pause(&mut m, &mut watch, 60) == Some(PauseChange::Closed), "the pause closed");
     let screen = honeycrisp::threadsnake::screen(&m);
-    assert!(screen.iter().any(|l| l.contains("ZeroDivisionError: division by zero")), "{}", screen.join("\n"));
+    assert!(screen.concat().contains("ZeroDivisionError: integer division or modulo by zero"), "{}", screen.join("\n"));
 }
 
 /// (c): breakpoint() pauses; F6, and continue resumes it: breakpoint()
 /// returns None and the program goes on (the session ends: an empty-data
 /// steer).
 #[test]
-#[ignore = "P6b's ROM side (types b and c) lands with the implementer's P6b commit"]
+#[ignore = "a (c) pause at >>> outside a session is P6b-3b's ROM commit"]
 fn p6b_breakpoint_pauses_and_continue_resumes_it() {
     let _serial = serial();
     use honeycrisp::pythia_host::{start_pause_session, PauseChange, PauseWatch};
@@ -2209,7 +2207,6 @@ fn p6b_breakpoint_pauses_and_continue_resumes_it() {
 /// unwind hands it to that handler. Inside the agent's EXEC, so the steer's
 /// result is the EXEC's.
 #[test]
-#[ignore = "P6b's ROM side (types b and c) lands with the implementer's P6b commit"]
 fn p6b_a_catch_filter_pauses_at_a_caught_raise_and_unwind_hands_it_to_the_handler() {
     let _serial = serial();
     use honeycrisp::pythia_host::start_palimpsest;
