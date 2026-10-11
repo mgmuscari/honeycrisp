@@ -526,7 +526,8 @@ TY_GEN     = 18             ; gens.s: laid out as TY_ITER, kind IT_GEN
 TY_EXC     = 19             ; exc.s: an exception (EX_* below)
 TY_CLASS   = 20             ; classes.s: a class (CL_* below)
 TY_INST    = 21             ; classes.s: an instance (IN_* below)
-TY_N       = 22
+TY_SUPER   = 22             ; classes.s: super(C, x): +4 C, +8 x
+TY_N       = 23
 ; code object fields
 CO_VERSION = 4              ; bytecode format version (byte)
 CO_NARGS   = 5
@@ -680,7 +681,7 @@ KW_DEL     = 30
 KW_YIELD   = 31
 KW_NONLOCAL = 32
 KW_N       = 35             ; every Python keyword is reserved
-BI_N       = 59             ; builtins, named after the keywords
+BI_N       = 61             ; builtins, named after the keywords
 ; builtins that are also types (isinstance, <class '...'>)
 BI_STR     = 2
 BI_RANGE   = 7
@@ -708,6 +709,8 @@ BI_OBJECT  = 52
 BI_MKCLASS = 53             ; <mkclass>(name, bases, ns, code): a class
 BI_ISSUBCLASS = 54
 BI_GETATTR = 55             ; (getattr, hasattr, setattr, delattr: U4b)
+BI_SUPER   = 59             ; (U5)
+BI_OBJINIT = 60             ; <objinit>: object.__init__
 C_TYPEX    = $0800          ; any other type (NoneType, function, an
                             ; iterator's...) is C_TYPEX + 4 * its TX_* code
 C_EXC      = $0A00          ; exception class k (exc.s EX_*) is C_EXC + 4k
@@ -764,7 +767,9 @@ CL_QUAL    = 8              ; its __qualname__ (a str)
 CL_BASES   = 12             ; a tuple
 CL_MRO     = 16             ; a tuple: itself first, object last
 CL_DICT    = 20             ; its namespace (a dict)
-CL_SIZE    = 24
+CL_MODULE  = 24             ; its __module__ (its namespace's, kept here
+                            ; for printing it, which allocates nothing)
+CL_SIZE    = 28
 ; an instance's fields (TY_INST, classes.s)
 IN_CLASS   = 4              ; its class (a TY_CLASS, or object's cell)
 IN_DICT    = 8              ; its attributes (a dict; 0: none yet)
@@ -783,7 +788,8 @@ CN_DICT    = 9              ; "__dict__"
 CN_SELF    = 10             ; "__self__" (a bound method's)
 CN_FUNC    = 11             ; "__func__"
 CN_MROF    = 12             ; "mro" (a class's method: prelude.s <mro>)
-CN_N       = 13
+CN_CELL    = 13             ; "__classcell__" (U5: the __class__ cell)
+CN_N       = 14
 ; the attribute names exceptions have (ex_anames)
 EA_ARGS    = 0
 EA_VALUE   = 1

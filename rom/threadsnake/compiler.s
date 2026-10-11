@@ -1334,6 +1334,7 @@ cp_class_fn:
         jsr cp_store_name
         jsr cp_docstart
         jsr cp_suite
+        jsr cp_class_cell       ; (its __class__ cell, when a method wants it)
         lda #OP_LOAD_FAST       ; the namespace, returned
         ldx #0
         jsr cp_emit_op16
@@ -1560,6 +1561,81 @@ cp_make_function:
         jsr cp_emit_op16
         lda #-2
         jsr cp_stack
+@x:     rts
+
+; A function in a class that names super gets the class's __class__ cell,
+; as CPython's: a reference to __class__ that never runs (JUMP over it),
+; so the closure machinery makes it a free name (closures.s).
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+cp_super_cell:
+        lda cu_kind
+        cmp #CU_FUNC
+        bne @x
+        ldx #cp_units & $FFFF   ; a class around it?
+@l:     cpx cp_us
+        bcs @x
+        lda f:(cp_units & $FF0000)+cu_kind-cu_first,x
+        cmp #CU_CLASS
+        beq @in
+        txa
+        clc
+        adc #cu_size
+        tax
+        bra @l
+@in:    lda #OP_JUMP            ; JUMP L; LOAD __class__; POP_TOP; L:
+        ldx #$FFFF
+        jsr cp_emit_op16
+        pha
+        lda f:cn_first
+        clc
+        adc #CN_CLASS
+        jsr cp_load_name
+        lda #OP_POP_TOP
+        jsr cp_emit
+        lda #-1
+        jsr cp_stack
+        pla
+        jmp cp_patch_here
+@x:     rts
+
+; At a class body's end: when a function in it took __class__ (a free
+; name it passed up), the class gets a hidden local __class__, a cell
+; (closures.s), and stores the cell itself in its namespace as
+; __classcell__, for <mkclass> to fill (classes.s).
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+cp_class_cell:
+        lda f:cn_first
+        clc
+        adc #CN_CLASS
+        sta cp_t
+        ldx cu_fix0
+@l:     cpx cu_fix
+        bcs @x
+        lda f:cp_fixups & $FF0000,x
+        cmp #$C000
+        bcc @n
+        lda f:(cp_fixups & $FF0000)+2,x
+        and #$3FFF
+        cmp cp_t
+        beq @take
+@n:     inx
+        inx
+        inx
+        inx
+        bra @l
+@take:  lda cp_t
+        jsr cp_add_local
+        lda cu_nloc
+        dec a
+        tax
+        lda #OP_LOAD_FAST       ; (the cell itself: never a fixup)
+        jsr cp_emit_op16
+        lda #1
+        jsr cp_stack
+        lda f:cn_first
+        clc
+        adc #CN_CELL
+        jmp cp_store_name
 @x:     rts
 
 ; The docstring of the def or class whose body starts now would start
@@ -4048,7 +4124,11 @@ cp_kr_clear:
 ; Load the name with index A.
 ; Entry A16 I16; exit A16 I16.
 cp_load_name:
-        jsr cp_cmap_find        ; a comprehension's hidden local?
+        cmp #KW_N+BI_SUPER      ; super in a function in a class: it needs
+        bne @ns                 ; the class's __class__ cell (U5)
+        jsr cp_super_cell
+        lda #KW_N+BI_SUPER
+@ns:    jsr cp_cmap_find        ; a comprehension's hidden local?
         bcc @named
         lda #OP_LOAD_FAST
         jsr cp_emit_op16

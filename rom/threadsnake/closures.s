@@ -90,9 +90,18 @@ cp_resolve:
         bcs @a2
         brl @anext
 @a2:    phx                     ; 1,s: the entry, 3,s: the flag
-        lda cu_kind             ; (a class body's names are never theirs)
-        cmp #CU_CLASS
-        beq @anl
+        lda cu_kind             ; (a class body's names are never theirs,
+        cmp #CU_CLASS           ; but for its __class__ cell: U5)
+        bne @aloc
+        lda f:(cp_fixups & $FF0000)+2,x
+        and #$3FFF
+        sec
+        sbc f:cn_first
+        cmp #CN_CLASS
+        bne @anl
+        lda 1,s
+        tax
+@aloc:
         lda f:(cp_fixups & $FF0000)+2,x
         and #$3FFF
         jsr cp_find_local
@@ -123,7 +132,12 @@ cp_resolve:
 @afree: lda 1,s                 ; free here too: theirs comes from our
         tax                     ; free slot (after the locals), when
         lda 3,s                 ; something around could bind it; else
-        bne @af1                ; a global (mailbox #22)
+        bne @af1                ; a global (mailbox #22; __class__: a
+        lda f:(cp_fixups & $FF0000)+2,x ; class around, U5)
+        jsr cp_isclasscell
+        lda 1,s
+        tax
+        bcs @af1
         lda f:(cp_fixups & $FF0000)+2,x
         bpl @anext2
         and #$3FFF
@@ -186,10 +200,13 @@ cp_resolve:
         jsr cp_is_global
         bcs @bfree
         and #$3FFF              ; anything else: free, when something
-        pha                     ; around could bind it
-        lda 5,s
-        beq @bglob
-        pla
+        pha                     ; around could bind it (__class__: a
+        lda 5,s                 ; class around, U5)
+        bne @bf1
+        lda 1,s
+        jsr cp_isclasscell
+        bcc @bglob
+@bf1:   pla
         jsr cp_addfree
         bra @bnext2
 @bglob: pla
@@ -297,6 +314,32 @@ cp_class_ref:
         bcs @x
         jsr cp_addfree
 @x:     rts
+
+; Carry set when name A (bit 15 ignored) is __class__ and a class's unit
+; is around this one: its cell is the class's (compiler.s
+; cp_class_cell), whatever else is around.
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+cp_isclasscell:
+        and #$3FFF
+        sec
+        sbc f:cn_first
+        cmp #CN_CLASS
+        bne @no
+        ldx #cp_units & $FFFF
+@l:     cpx cp_us
+        bcs @no
+        lda f:(cp_units & $FF0000)+cu_kind-cu_first,x
+        cmp #CU_CLASS
+        beq @yes
+        txa
+        clc
+        adc #cu_size
+        tax
+        bra @l
+@yes:   sec
+        rts
+@no:    clc
+        rts
 
 ; SyntaxError: no binding for nonlocal 'A' found. Never returns.
 cp_nobinding:

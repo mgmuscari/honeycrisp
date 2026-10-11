@@ -29,6 +29,7 @@ bi_table:
         .word bxv_issubclass & $FFFF
         .word bxv_getattr & $FFFF, bxv_hasattr & $FFFF, bxv_setattr & $FFFF
         .word bxv_delattr & $FFFF
+        .word bxv_super & $FFFF, bxv_objinit & $FFFF
         .assert * - bi_table = BI_N * 2, "a builtin without a routine"
 ; Per builtin: 1 when it takes keyword arguments (methods.s kw_get).
 bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
@@ -39,6 +40,7 @@ bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
         .byte 0
         .byte 0, 0, 0           ; object, <mkclass>, issubclass
         .byte 0, 0, 0, 0        ; getattr, hasattr, setattr, delattr
+        .byte 0, 0              ; super, <objinit>
         .assert * - bi_kwok = BI_N, "a builtin without its keyword flag"
 
 
@@ -643,6 +645,7 @@ ty_tcells:
         .word C_TYPEX+4*TX_BUILTIN, 0, 0, 0, 0
         .word C_BUILTIN+4*BI_TYPE                   ; a class: type
         .word 0                                     ; (an instance: its class)
+        .word C_BUILTIN+4*BI_SUPER
         .assert * - ty_tcells = TY_N * 2, "a heap type without its type cell"
 ; Per iterator kind: its type cell (enumerate, zip and reversed are
 ; builtins).
@@ -869,6 +872,7 @@ is_types:
         .byte 0
         .byte IS_OBJECT, 0, 0   ; object, <mkclass>, issubclass
         .byte 0, 0, 0, 0        ; getattr, hasattr, setattr, delattr
+        .byte TY_SUPER, 0       ; super (a type), <objinit>
         .assert * - is_types = BI_N, "a builtin without its isinstance type"
 
 ; repr(x): a new str of what printing x's repr prints. restartable, as

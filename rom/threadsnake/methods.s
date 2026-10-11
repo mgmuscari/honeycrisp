@@ -125,7 +125,7 @@ bi_mrow: .byte $FF, $FF, MR_STR, $FF, $FF, $FF, $FF, MR_RANGE, MR_LIST
 ; Per heap type: its row, or $FF.
 ty_mrow: .byte $FF, MR_STR, $FF, $FF, $FF, MR_RANGE, $FF, MR_LIST, $FF
         .byte MR_TUPLE, $FF, MR_DICT, MR_SET, MR_FROZENSET, $FF, $FF, $FF, $FF
-        .byte MR_GEN, $FF, $FF, $FF
+        .byte MR_GEN, $FF, $FF, $FF, $FF
         .assert * - ty_mrow = TY_N, "a heap type without a method row"
 
 ; The methods: type row (| MK_KW), name j, routine.
@@ -448,8 +448,11 @@ op_load_method:
         sta r0+2
         jmp vm_push_r0_3
 @data:  jsr ts_type             ; an instance's method: [f x], unbound
-        cmp #TY_INST
+        cmp #TY_INST            ; (super's: [f its x])
+        beq @in
+        cmp #TY_SUPER
         bne @d
+@in:
         jsl cl_method_l         ; (carry: r0 = f, found on its class;
         bcc @d1                 ; else r0 = the attribute; t0 kept)
         jsr vm_drop
@@ -522,6 +525,8 @@ mt_data:
         jsl cl_getattr_l        ; (classes.s)
         rts
 @ninst: cmp #TY_INST
+        beq @cl
+        cmp #TY_SUPER
         beq @cl
         cmp #TY_BOUND
         bne @nf
@@ -605,6 +610,18 @@ ty_attr:
 @exn:   jsr ex_name_x           ; an exception class's
         jmp str_cstr
 @meth:  lda t0
+        cmp #C_BUILTIN+4*BI_OBJECT ; object.__init__ (classes.s <objinit>)
+        bne @nobj
+        lda f:cn_first
+        clc
+        adc #CN_INIT
+        cmp err_name
+        bne @no
+        lda #C_BUILTIN+4*BI_OBJINIT
+        sta r0
+        stz r0+2
+        rts
+@nobj:  lda t0
         cmp #C_TYPEX
         bcs @no
         sec
@@ -1283,7 +1300,11 @@ mt_call_bound:
         lda t0+2
         beq @cell
         jmp vm_call_obj
-@cell:  jmp mt_call
+@cell:  lda t0                  ; (a builtin, bound: object.__init__)
+        cmp #C_METHOD
+        bcs @mt
+        jmp vm_call_cell
+@mt:    jmp mt_call
 
 ; ---- keyword arguments ------------------------------------------------------
 

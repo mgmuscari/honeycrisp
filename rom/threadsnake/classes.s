@@ -333,11 +333,176 @@ bi_mkclass:
         sta t0+2
         ldy #CL_QUAL
         jsr cl_put_t0
+        jsr cl_fillcell         ; (its methods' __class__ cell: U5)
+        jsr cl_moddoc           ; (its __module__ kept, its own __doc__)
+        jsr fc_hd_t1_class
         lda t1                  ; r0 = the class
         sta r0
         lda t1+2
         sta r0+2
         jmp fc_drop
+
+; The class being made (the newest hold): CL_MODULE = its namespace's
+; __module__, and __doc__ None there when its body gave none (every class
+; has its own, as CPython's: #24).
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+cl_moddoc:
+        lda f:cn_first
+        clc
+        adc #CN_MODULE
+        jsr cl_nsget            ; (carry: r0 = it)
+        bcc @nm
+        jsr fc_hd_t1_class
+        lda r0
+        sta t0
+        lda r0+2
+        sta t0+2
+        ldy #CL_MODULE
+        jsr cl_put_t0
+@nm:    lda f:cn_first
+        clc
+        adc #CN_DOC
+        jsr cl_nsget
+        bcs @x
+        lda f:cn_first          ; none: None
+        clc
+        adc #CN_DOC
+        jsl nm_str_l
+        jsr fc_hold             ; (the key)
+        jsr fc_hd_t1_class_1    ; t0 = the namespace, t1 = the key, t2 None
+        ldy #CL_DICT
+        lda [t1],y
+        sta t0
+        ldy #CL_DICT+2
+        lda [t1],y
+        sta t0+2
+        jsr fc_hd_t0_t1key
+        lda #C_NONE
+        sta t2
+        stz t2+2
+        jsl dict_set_l
+        jsr fc_drop
+@x:     rts
+; t1 = the newest hold (the key).
+fc_hd_t0_t1key:
+        lda f:gc_tmpn
+        tax
+        lda f:gc_tmp-4,x
+        sta t1
+        lda f:gc_tmp-2,x
+        sta t1+2
+        rts
+; Carry set and r0 = name A in the namespace of the class being made
+; (the newest hold).
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+cl_nsget:
+        sta err_name
+        jsl nm_str_l
+        jsr fc_hold
+        jsr fc_hd_t1_class_1
+        ldy #CL_DICT
+        lda [t1],y
+        tax
+        ldy #CL_DICT+2
+        lda [t1],y
+        sta t1+2
+        stx t1
+        jsr fc_hd_t0_key
+        jsr cl_dget
+        php
+        jsr fc_drop
+        plp
+        rts
+
+; Print the class p2's __module__ (a str) and '.' (nothing when it isn't
+; one). p2 clobbered; t0 kept.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+cl_putmod:
+        lda t0+2
+        pha
+        lda t0
+        pha
+        ldy #CL_MODULE
+        lda [p2],y
+        sta t0
+        ldy #CL_MODULE+2
+        lda [p2],y
+        sta t0+2
+        jsr fc_str_t0
+        bcc @x
+        jsl ts_print_value_l
+        lda #'.'
+        jsl ts_putc_l
+@x:     pla
+        sta t0
+        pla
+        sta t0+2
+        rts
+
+; The class t1's namespace's __classcell__ (a cell, compiler.s
+; cp_class_cell) gets the class, and leaves the namespace, as CPython's
+; type.__new__ does.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+cl_fillcell:
+        lda f:cn_first
+        clc
+        adc #CN_CELL
+        sta err_name
+        jsl nm_str_l
+        jsr fc_hold             ; (the key)
+        jsr fc_hd_t1_class_1    ; t1 = the class: its namespace
+        ldy #CL_DICT
+        lda [t1],y
+        tax
+        ldy #CL_DICT+2
+        lda [t1],y
+        sta t1+2
+        stx t1
+        lda p0
+        sta t0
+        lda p0+2
+        sta t0+2
+        jsr cl_dget
+        bcc @no
+        lda r0                  ; the cell: the class into it
+        sta p2
+        lda r0+2
+        sta p2+2
+        jsr fc_hd_t1_class_1
+        ldy #4
+        lda t1
+        sta [p2],y
+        iny
+        iny
+        lda t1+2
+        sta [p2],y
+        ldy #CL_DICT            ; and the key out of the namespace
+        lda [t1],y
+        sta t3
+        ldy #CL_DICT+2
+        lda [t1],y
+        sta t3+2
+        jsr fc_hd_t0_key
+        jsl ht_del_l
+@no:    jmp fc_drop
+; t1 = the class being made, the hold before the newest.
+fc_hd_t1_class_1:
+        lda f:gc_tmpn
+        tax
+        lda f:gc_tmp-8,x
+        sta t1
+        lda f:gc_tmp-6,x
+        sta t1+2
+        rts
+; t0 = the newest hold.
+fc_hd_t0_key:
+        lda f:gc_tmpn
+        tax
+        lda f:gc_tmp-4,x
+        sta t0
+        lda f:gc_tmp-2,x
+        sta t0+2
+        rts
 
 ; TypeError: duplicate base class A, when the base at offset Y of the
 ; bases t0 is one before it. Y, t0 kept.
@@ -1395,7 +1560,19 @@ cl_setattr:
         jsl ts_typename_l
         jsl ts_puts_l
         jml ts_err_end_l
-@ns:    lda t1                  ; t2 = the value, t1 = the key, t0 = its
+@ns:    lda f:cn_first          ; __module__: kept for printing too
+        clc
+        adc #CN_MODULE
+        cmp err_name
+        bne @nmod
+        ldy #CL_MODULE
+        lda t1
+        sta [t0],y
+        iny
+        iny
+        lda t1+2
+        sta [t0],y
+@nmod:  lda t1                  ; t2 = the value, t1 = the key, t0 = its
         sta t2                  ; namespace
         lda t1+2
         sta t2+2
@@ -1861,7 +2038,13 @@ dn_ret:
 cl_instattr:
         lda [t0]
         and #$00FF
-        cmp #TY_BOUND
+        cmp #TY_SUPER
+        bne @nsup
+        jsr cl_superfind        ; super's: a function bound to its object
+        bcs @bsup
+        rts
+@bsup:  jmp cl_bind
+@nsup:  cmp #TY_BOUND
         bne @inst
         lda f:cn_first
         clc
@@ -1907,7 +2090,12 @@ cl_instattr:
 ; with t0 first, unbound: methods.s); else carry clear and r0 = the
 ; attribute (cl_instattr's). t0 kept. AttributeError when there is none.
 cl_method:
-        lda f:cn_first
+        lda [t0]                ; super's: [f its object] (t0 = it)
+        and #$00FF
+        cmp #TY_SUPER
+        bne @inst
+        jmp cl_superfind
+@inst:  lda f:cn_first
         clc
         adc #CN_CLASS
         cmp err_name
@@ -2201,7 +2389,12 @@ cl_puttype:
 ; Print the instance t0: <__main__.C object at 0x...> (object's:
 ; <object object at 0x...>), its address in hex, 6 digits. t0 kept.
 cl_print_inst:
-        lda t0+2
+        lda [t0]
+        and #$00FF
+        cmp #TY_SUPER
+        bne @inst
+        jmp cl_print_super
+@inst:  lda t0+2
         pha
         lda t0
         pha
@@ -2210,8 +2403,11 @@ cl_print_inst:
         ldy #IN_CLASS+2
         lda [t0],y
         beq @obj
-        ldx #ec_main & $FFFF
-        jsl ts_puts_fc
+        sta p2+2
+        ldy #IN_CLASS
+        lda [t0],y
+        sta p2
+        jsr cl_putmod
         ldy #IN_CLASS
         lda [t0],y
         tax
@@ -2462,6 +2658,482 @@ bi_delattr:
         jsl ret_none_l
         rts
 
+; ---- super() (U5) -------------------------------------------------------------
+
+; super(): the running frame's (the caller's: a builtin runs in none)
+; __class__ cell's class and its first argument; super(C, x): C a class,
+; x an instance of it or a class under it. A new TY_SUPER (+4 C, +8 x).
+bi_super:
+        lda bi_argc
+        bne @args
+        jsr su_zero             ; t1 = the class, t0 = the object
+        bra @make
+@args:  cmp #2
+        beq @two
+        ldx #ec_suargs & $FFFF
+        jml ts_raise_fc_l
+@two:   lda #0
+        jsr fc_arg
+        jsr cl_isclass
+        bcs @c
+        lda t0
+        sta err_a
+        lda t0+2
+        sta err_a+2
+        ldx #ec_su1 & $FFFF
+        jml ts_raise_fc_l
+@c:     lda t0
+        sta t1
+        lda t0+2
+        sta t1+2
+        lda #1
+        jsr fc_arg
+        jsr su_check            ; (TypeError when it isn't)
+@make:  lda t0+2
+        pha
+        lda t0
+        pha
+        lda t1+2
+        pha
+        lda t1
+        pha
+        lda #12
+        ldx #TY_SUPER
+        jsl ts_alloc_l          ; (both rooted: the frame's, or arguments)
+        ldy #4
+        pla
+        sta [p0],y
+        iny
+        iny
+        pla
+        sta [p0],y
+        iny
+        iny
+        pla
+        sta [p0],y
+        iny
+        iny
+        pla
+        sta [p0],y
+        lda p0
+        sta r0
+        lda p0+2
+        sta r0+2
+        rts
+
+; super()'s two: t1 = the class in the running frame's __class__ cell, t0
+; = its first argument. RuntimeErrors as CPython's.
+su_zero:
+        lda vm_fp+2
+        bne @fr
+@noarg: ldx #ec_su0 & $FFFF
+        jml ts_raise_fc_l
+@fr:    lda vm_co
+        sta p1
+        lda vm_co+2
+        sta p1+2
+        ldy #CO_NARGS           ; a first argument? (positional, or *args)
+        lda [p1],y
+        and #$00FF
+        bne @has
+        ldy #CO_FLAGS
+        lda [p1],y
+        and #CF_VARARGS
+        beq @noarg
+@has:   ldy #CO_NCONSTS         ; its free table: is __class__ in it?
+        lda [p1],y
+        asl a
+        asl a
+        clc
+        adc #CO_CONSTS
+        sta m0
+        ldy #CO_NLOCALS
+        lda [p1],y
+        and #$00FF
+        sta m1
+        ldy #CO_NQUAL
+        lda [p1],y
+        and #$00FF
+        clc
+        adc m1
+        asl a
+        adc m0
+        sta m0                  ; (the table)
+        ldy #CO_NFREE
+        lda [p1],y
+        and #$00FF
+        sta m1+2                ; (its entries)
+        lda f:cn_first
+        clc
+        adc #CN_CLASS
+        sta t3
+        ldx #$0000
+@f:     cpx m1+2
+        bcs @nocell
+        txa
+        asl a
+        asl a
+        adc m0
+        tay
+        lda [p1],y
+        and #$3FFF
+        cmp t3
+        beq @found
+        inx
+        bra @f
+@nocell:
+        ldx #ec_sucell & $FFFF
+        jml ts_raise_fc_l
+@found: ldy #CO_NLOCALS         ; its cell: frame slot locals + X
+        lda [p1],y
+        and #$00FF
+        stx m1
+        clc
+        adc m1
+        asl a
+        asl a
+        adc #FR_LOCALS
+        tay
+        lda [vm_fp],y
+        sta p2
+        iny
+        iny
+        lda [vm_fp],y
+        sta p2+2
+        ldy #4
+        lda [p2],y
+        sta t1
+        iny
+        iny
+        lda [p2],y
+        sta t1+2
+        ora t1
+        bne @cls
+        ldx #ec_suempty & $FFFF
+        jml ts_raise_fc_l
+@cls:   ldy #FR_LOCALS          ; its first argument (a cell's value, when
+        lda [vm_fp],y           ; a function inside it took it)
+        sta t0
+        ldy #FR_LOCALS+2
+        lda [vm_fp],y
+        sta t0+2
+        jsr su_iscell0
+        bcc @x
+        ldy #4
+        lda [t0],y
+        tax
+        ldy #6
+        lda [t0],y
+        sta t0+2
+        stx t0
+@x:     rts
+
+; Carry set when local 0 of the code p1 is a cell (its cells' slots).
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+su_iscell0:
+        ldy #CO_NCELL
+        lda [p1],y
+        and #$00FF
+        beq @no
+        tax                     ; (the cells' slots: after the free table,
+        ldy #CO_NFREE           ; 4 bytes an entry)
+        lda [p1],y
+        and #$00FF
+        asl a
+        asl a
+        adc m0
+        tay
+@l:     lda [p1],y
+        beq @yes
+        iny
+        iny
+        dex
+        bne @l
+@no:    clc
+        rts
+@yes:   sec
+        rts
+
+; super(C, x)'s check: x (t0) an instance of the class t1, or a class
+; under it; TypeError: super(type, obj): obj (instance of int) is not an
+; instance or subtype of type (A). t0, t1 kept.
+su_check:
+        jsr cl_isclass          ; a class: under C?
+        bcc @inst
+        lda t0
+        sta r0
+        lda t0+2
+        sta r0+2
+        jsr cl_isa
+        bcs @x
+@inst:  lda t1+2                ; (ts_typecell keeps t0, not t1)
+        pha
+        lda t1
+        pha
+        jsl ts_typecell_l
+        pla
+        sta t1
+        pla
+        sta t1+2
+        jsr cl_isa
+        bcs @x
+        jsl ts_err_begin_l
+        ldx #ec_su2a & $FFFF
+        jsl ts_puts_fc
+        jsl ts_typename_l       ; (an instance: its class's)
+        jsl cl_puttype_l
+        bcs @n
+        jsl ts_puts_l
+@n:     ldx #ec_su2b & $FFFF
+        jsl ts_puts_fc
+        lda t1
+        sta p2
+        lda t1+2
+        sta p2+2
+        jsr cl_putcls
+        ldx #ec_su2c & $FFFF
+        jsl ts_puts_fc
+        jml ts_err_end_l
+@x:     rts
+
+; Carry set and r0 = the attribute err_name of the super object t0 (its C
+; and its object x): the first class after C in the MRO of x's type (x
+; itself when x is a class) that has it; object's __init__ is <objinit>.
+; t0 = x then (a function: cl_bind binds it, LOAD_METHOD pushes [f x]).
+; Carry clear and r0 = a value found that isn't a function. AttributeError
+; when none has it.
+cl_superfind:
+        ldy #8                  ; x's MRO
+        lda [t0],y
+        sta t1
+        ldy #10
+        lda [t0],y
+        sta t1+2
+        lda t0+2
+        pha
+        lda t0
+        pha                     ; 3,s: the super object
+        lda t1
+        sta t0
+        lda t1+2
+        sta t0+2
+        jsr cl_isclass
+        bcs @cls
+        jsl ts_typecell_l
+        lda r0
+        sta t0
+        lda r0+2
+        sta t0+2
+@cls:   lda t0+2
+        bne @mro                ; (a builtin type: object's alone)
+@nn:    jmp @none
+@mro:   ldy #CL_MRO
+        lda [t0],y
+        sta p1
+        ldy #CL_MRO+2
+        lda [t0],y
+        sta p1+2
+        lda 1,s                 ; C, in it
+        sta p2
+        lda 3,s
+        sta p2+2
+        ldy #4
+        lda [p2],y
+        sta t3
+        ldy #6
+        lda [p2],y
+        sta t3+2
+        ldy #4
+        lda [p1],y
+        asl a
+        asl a
+        adc #8
+        sta m0                  ; (the MRO's end)
+        ldy #8
+@c:     cpy m0
+        bcs @nn
+        lda [p1],y
+        cmp t3
+        bne @cn
+        iny
+        iny
+        lda [p1],y
+        dey
+        dey
+        cmp t3+2
+        beq @after
+@cn:    iny
+        iny
+        iny
+        iny
+        bra @c
+@after: iny                     ; the classes after it
+        iny
+        iny
+        iny
+@k:     cpy m0
+        bcs @nn
+        phy
+        lda [p1],y
+        sta t0
+        iny
+        iny
+        lda [p1],y
+        sta t0+2
+        bne @heap
+        lda t0                  ; object: __init__ is <objinit>
+        cmp #C_BUILTIN+4*BI_OBJECT
+        bne @next
+        lda f:cn_first
+        clc
+        adc #CN_INIT
+        cmp err_name
+        bne @next
+        ply
+        lda #C_BUILTIN+4*BI_OBJINIT
+        sta r0
+        stz r0+2
+        bra @func
+@heap:  lda p1+2                ; (cl_find's: p1, m0 ours meanwhile)
+        pha
+        lda p1
+        pha
+        lda m0
+        pha
+        jsr cl_find_one         ; in this class's own dict?
+        pla
+        sta m0
+        pla
+        sta p1
+        pla
+        sta p1+2
+        bcs @got
+@next:  ply
+        iny
+        iny
+        iny
+        iny
+        bra @k
+@got:   ply
+        lda r0
+        sta t2
+        lda r0+2
+        sta t2+2
+        jsr cl_isfunc
+        bcs @func
+        pla                     ; a value, as it is
+        pla
+        clc
+        rts
+@func:  pla                     ; x, to bind to
+        sta p2
+        pla
+        sta p2+2
+        ldy #10
+        lda [p2],y
+        sta t0+2
+        ldy #8
+        lda [p2],y
+        sta t0
+        sec
+        rts
+@none:  pla
+        sta err_a
+        pla
+        sta err_a+2
+        ldx #e_noattr & $FFFF
+        jml ts_raise_l
+
+; Carry set and r0 = attribute err_name in the class t0's own namespace
+; (not its MRO). t0 kept.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+cl_find_one:
+        lda t0+2
+        pha
+        lda t0
+        pha
+        lda err_name
+        jsl nm_str_l
+        jsr fc_hold
+        lda 1,s
+        sta p2
+        lda 3,s
+        sta p2+2
+        ldy #CL_DICT
+        lda [p2],y
+        sta t1
+        ldy #CL_DICT+2
+        lda [p2],y
+        sta t1+2
+        lda p0
+        sta t0
+        lda p0+2
+        sta t0+2
+        jsr cl_dget
+        php
+        jsr fc_drop
+        plp
+        pla
+        sta t0
+        pla
+        sta t0+2
+        rts
+
+; Print the super object t0: <super: <class 'C'>, <X object>>. t0 kept.
+cl_print_super:
+        lda t0+2
+        pha
+        lda t0
+        pha
+        ldx #ec_suprint & $FFFF ; (C by its __name__ alone, as CPython's)
+        jsl ts_puts_fc
+        ldy #4
+        lda [t0],y
+        sta p2
+        ldy #6
+        lda [t0],y
+        sta p2+2
+        jsr cl_putcls
+        ldx #ec_suclass & $FFFF
+        jsl ts_puts_fc
+        ldx #ec_comma & $FFFF
+        jsl ts_puts_fc
+        lda 1,s
+        sta p2
+        lda 3,s
+        sta p2+2
+        ldy #8                  ; <X object>: its type's name
+        lda [p2],y
+        sta t0
+        ldy #10
+        lda [p2],y
+        sta t0+2
+        lda #'<'
+        jsl ts_putc_l
+        jsl cl_puttype_l
+        bcs @n
+        jsl ts_typename_l
+        jsl ts_puts_l
+@n:     ldx #ec_suobj & $FFFF
+        jsl ts_puts_fc
+        pla
+        sta t0
+        pla
+        sta t0+2
+        rts
+
+; object.__init__(self): None; any more arguments: CPython's TypeError.
+bi_objinit:
+        lda bi_argc
+        cmp #1
+        bne @bad
+        lda f:bi_kwc
+        bne @bad
+        jsl ret_none_l
+        rts
+@bad:   ldx #ec_objinit & $FFFF
+        jml ts_raise_fc_l
+
 ; ---- its messages (#13: in $FC, raised through ts_raise_fc_l, printed
 ; through ts_puts_fc) -------------------------------------------------------
 ec_clsattr: .byte "AttributeError: type object ",7," has no attribute '",1,"'",0
@@ -2493,8 +3165,19 @@ ec_initnone: .byte "TypeError: __init__() should return None, not '",3,"'",0
 ec_initfn: .byte "TypeError: __init__ is not a function (T4 U6)",0
 ec_nodict: .byte "AttributeError: '",2,"' object has no attribute '",1,"' and no __dict__ for setting new attributes",0
 ec_objargs: .byte "TypeError: object() takes no arguments",0
-ec_main: .byte "__main__.",0
 ec_objat: .byte " object at 0x",0
 ec_bound: .byte "<bound method ",0
 ec_of:  .byte " of ",0
 ec_attrname: .byte "TypeError: attribute name must be string, not '",2,"'",0
+ec_su0: .byte "RuntimeError: super(): no arguments",0
+ec_sucell: .byte "RuntimeError: super(): __class__ cell not found",0
+ec_suempty: .byte "RuntimeError: super(): empty __class__ cell",0
+ec_suargs: .byte "TypeError: super() takes no arguments or two in Threadsnake",0
+ec_su1: .byte "TypeError: super() argument 1 must be a type, not ",2,0
+ec_su2a: .byte "TypeError: super(type, obj): obj (instance of ",0
+ec_su2b: .byte ") is not an instance or subtype of type (",0
+ec_su2c: .byte ").",0
+ec_suprint: .byte "<super: <class '",0
+ec_suclass: .byte "'>",0
+ec_suobj: .byte " object>>",0
+ec_objinit: .byte "TypeError: object.__init__() takes exactly one argument (the instance to initialize)",0

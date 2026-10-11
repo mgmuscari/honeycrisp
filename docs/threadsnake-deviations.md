@@ -362,6 +362,12 @@ CPython's words come from looking for a metaclass ("metaclass conflict:
 no metaclasses, says `TypeError: bases must be classes`. Wording only;
 not pinned by the oracle.
 
+## super() takes no arguments or two
+
+`super()` and `super(C, x)` work as CPython's. `super(C)` alone (an
+unbound super object, used through descriptors) is `TypeError: super()
+takes no arguments or two in Threadsnake`. Not pinned by the oracle.
+
 ## getattr() and its kin intern the name they're given
 
 `getattr`, `hasattr`, `setattr` and `delattr` make the str they're given

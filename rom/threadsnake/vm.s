@@ -799,6 +799,7 @@ vm_call:
 vm_call_t0:
         inc vm_ip               ; the caller resumes after the call
         inc vm_ip
+vm_call_cell:                   ; (methods.s: a bound builtin, its vm_ip past)
         lda t0+2
         bne @obj
         lda t0

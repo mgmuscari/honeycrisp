@@ -167,6 +167,7 @@ cn_names:
         .byte 4,"<ns>", 10,"__module__", 12,"__qualname__", 9,"__bases__"
         .byte 7,"__mro__", 7,"__doc__", 8,"__main__", 8,"__init__"
         .byte 9,"__class__", 8,"__dict__", 8,"__self__", 8,"__func__", 3,"mro"
+        .byte 13,"__classcell__"
         .byte 0
 
 ; Clear every global, then bind the builtins again (run() starts afresh).
@@ -336,6 +337,7 @@ bi_names:
         .byte 3,"map", 6,"filter", 10,"breakpoint"
         .byte 6,"object", 9,"<mkclass>", 10,"issubclass" ; (classes.s)
         .byte 7,"getattr", 7,"hasattr", 7,"setattr", 7,"delattr"
+        .byte 5,"super", 9,"<objinit>"
 ; ...then the names of methods and of the attributes and keyword arguments
 ; builtins know (methods.s: MT_FIRST + j is the j-th).
 mt_names:
@@ -1595,9 +1597,11 @@ ty_heap: .word ty_free & $FFFF, ty_str & $FFFF, ty_code & $FFFF
         .word ty_frozenset & $FFFF, ty_htab & $FFFF, ty_builtin & $FFFF
         .word 0, ty_cell & $FFFF, 0, 0, ty_type & $FFFF
         .word ty_object & $FFFF ; (an instance: its class's name, ts_raise)
+        .word ty_super & $FFFF
         .assert * - ty_heap = TY_N * 2, "a heap type without a name"
 ty_cell: .byte "cell",0
 ty_object: .byte "object",0
+ty_super: .byte "super",0
 vw_names: .word ty_dkeys & $FFFF, ty_dvalues & $FFFF, ty_ditems & $FFFF
 ty_dkeys: .byte "dict_keys",0
 ty_dvalues: .byte "dict_values",0
@@ -1810,8 +1814,10 @@ ts_print_value:
         jsl ex_print_str_l      ; (exc.s)
         rts
 @ncls:  cmp #TY_INST
+        beq @inst
+        cmp #TY_SUPER
         bne @ncls2
-        jsl cl_print_inst_l     ; (classes.s)
+@inst:  jsl cl_print_inst_l     ; (classes.s: and super's)
         rts
 @ncls2: cmp #TY_CLASS
         bne @ngen
@@ -1820,8 +1826,11 @@ ts_print_value:
         lda t0
         pha
         jsr pr_class0
-        ldx #s_main & $FFFF
-        jsr ts_puts
+        lda 1,s
+        sta p2
+        lda 3,s
+        sta p2+2
+        jsl cl_putmod_l         ; (its __module__, '.')
         lda 1,s
         sta p2
         lda 3,s

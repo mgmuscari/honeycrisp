@@ -859,6 +859,33 @@ the lead.
     not found".
   - RED: `class_super.py`: a cooperative diamond `__init__` chain
     printing its order.
+  - **As built:**
+    - A function in a class that names `super` gets a `__class__`
+      reference that never runs, jumped over (compiler.s
+      `cp_super_cell`). The closure machinery then makes `__class__`
+      free, and `cp_isclasscell` (closures.s) keeps it free whenever a
+      class is around.
+    - At the end of the class body, `cp_class_cell` gives the class a
+      hidden local `__class__`, which becomes a cell, and stores that cell
+      as `__classcell__`. `<mkclass>` fills it and removes it
+      (`cl_fillcell`).
+    - `super()` (`su_zero`) reads the running frame: its `__class__` free
+      cell, and its first argument (a cell's value when a function inside
+      took it). CPython's RuntimeErrors.
+    - `super(C, x)` checks that `x` is an instance or a subclass of C
+      (`su_check`, CPython's TypeError).
+    - TY_SUPER (+4 C, +8 x): `cl_superfind` looks along x's type's MRO
+      after C, a cell answering only `object.__init__` (`<objinit>`).
+      LOAD_METHOD pushes [f x], and LOAD_ATTR binds.
+    - A bound builtin (`super().__init__` on object) calls through
+      `vm_call_cell`.
+    - `super(C)` alone is a TypeError (a deviations line).
+    - **Folded in (#24):**
+      - Every class has its own `__doc__` (None stored in its namespace
+        when the body gives none).
+      - A class and its instances print by the class's `__module__`, kept
+        in a new field CL_MODULE so printing allocates nothing
+        (`cl_putmod`). Pin: `class_ro_attrs.py`.
 - **U6. Decorators on classes and methods.**
   - `cp_decorated` accepts `class`.
   - `staticmethod`, `classmethod` and `property` (with `.setter` and

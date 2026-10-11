@@ -538,6 +538,7 @@ gc_drain:
 gc_scans: .byte 0, 0, 1, 1, 1, 0, 1, 1, 0, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1
         .byte 1     ; TY_CLASS
         .byte 1     ; TY_INST
+        .byte 1     ; TY_SUPER
         .assert * - gc_scans = TY_N, "a heap type the collector does not know"
 
 ; Mark the contents of the object at p1 (a type gc_scans says has some).
@@ -592,7 +593,9 @@ gc_contents:
         iny
         iny
         lda [p1],y
-        beq @x
+        bne @lcells
+        brl @x
+@lcells:
         sta t0+2
         ldy #4
         lda [p1],y
@@ -635,15 +638,18 @@ gc_contents:
         ldy #EX_CLASS           ; an exception: its class, args, context,
         lda #EX_FLAGS           ; cause and traceback
         bra gc_cells
-@cls:   cmp #TY_INST
+@cls:   cmp #TY_SUPER
+        beq @inst
+        cmp #TY_INST
         bne @cls2
+@inst:
         ldy #IN_CLASS           ; an instance: its class and dict
         lda #IN_SIZE
         bra gc_cells
 @cls2:  cmp #TY_CLASS
         bne @ht
         ldy #CL_NAME            ; a class: its name, qualname, bases, MRO
-        lda #CL_DICT+4          ; and dict
+        lda #CL_MODULE+4        ; dict and __module__
         bra gc_cells
 @ht:    jmp gc_ht
 @x:     rts

@@ -196,6 +196,9 @@ ts_puts_fd:
         THUNK bxv_hasattr, bi_hasattr_l
         THUNK bxv_setattr, bi_setattr_l
         THUNK bxv_delattr, bi_delattr_l
+        THUNK bxv_super, bi_super_l
+        THUNK bxv_objinit, bi_objinit_l
+        LONG ts_typecell_l, ts_typecell
         LONG mt_find_l, mt_find
         LONG ts_setattr_l, ts_setattr
         LONG ts_delattr_l, ts_delattr
@@ -392,3 +395,6 @@ ts_truth_l:
         LONG bi_hasattr_l, bi_hasattr
         LONG bi_setattr_l, bi_setattr
         LONG bi_delattr_l, bi_delattr
+        LONG bi_super_l, bi_super
+        LONG bi_objinit_l, bi_objinit
+        LONG cl_putmod_l, cl_putmod
