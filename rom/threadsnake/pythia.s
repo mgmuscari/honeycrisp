@@ -390,6 +390,8 @@ py_detach:
         bne @on
         jmp py_none
 @on:
+        lda #1                  ; (a pause outside a session waits again:
+        sta f:pz_back           ; repl.s py_atprompt)
         lda #$0000
         sta f:py_live
         M8

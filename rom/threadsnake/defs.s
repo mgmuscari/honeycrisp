@@ -280,7 +280,9 @@ ts_inmon   = ex_then + 2            ; monitor() left a program for the
                                     ; monitor (its Y unwinds it: ts_enter)
 py_cmask   = ts_inmon + 2           ; pause.s: the CATCH filter, a bit per
                                     ; exception class (EX_*; 0: none)
-TS_STATE_END = py_cmask + 4
+pz_back    = py_cmask + 4           ; the session ended by py_detach: a pause
+                                    ; outside one waits again (py_atprompt)
+TS_STATE_END = pz_back + 2
         .assert mt_grid + MR_ROWS*MT_NAMES <= cp_kwtop, "the method grid runs into cp_kwn"
         .assert TS_STATE_END <= nm_text, "Tier 1's state runs into the name text"
         .assert nm_next + NM_MAX*2 <= lx_tok0, "the name chains run into Tier 1's state"

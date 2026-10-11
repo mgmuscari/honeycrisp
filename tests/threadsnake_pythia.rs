@@ -1098,3 +1098,94 @@ fn f6_sessions_at_a_debugger_pause_and_an_unwind_that_ends_it() {
     r.sync();
     assert_eq!(r.exec("print(y)", 200).unwrap().text, "5\n");
 }
+
+/// P6b (c) outside a session, the debugger on: breakpoint() in a program
+/// pauses and waits (trigger 2); F6's continue answers the STEER with
+/// empty data, ends the session, and the program goes on from the call
+/// with what the agent changed. Debugger off: breakpoint() does nothing.
+#[test]
+fn a_programs_breakpoint_waits_for_f6_and_continue_goes_on() {
+    let prog = "def g():\n    x = 41\n    breakpoint()\n    print('after', x)\ng()\n";
+    let (mut r, seen, pauses) = debugging(vec![Event::Propose(eval_at(0, "x")), Event::Propose(exec_at(0, "x = 1")),
+        Event::Propose(cont())]);
+    run_program(&mut r, prog);
+    let tx = String::from_utf8_lossy(&r.m.sys.scc.b.tx).into_owned();
+    assert!(tx.ends_with("Paused: breakpoint() in g, line 3 (F6: Pythia, Ctrl-C: let it go)\n"), "{tx:?}");
+    assert_eq!(pauses.lock().unwrap()[0].as_ref().map(|p| p.trigger), Some(2));
+    r.m.sys.slots[4].as_mut().unwrap().request_attach();
+    run_until(&mut r, 3000, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
+    let res = results(&seen);
+    assert_eq!(ExecResult::decode(&res[0].2).unwrap().repr, b"41");
+    assert_eq!((res[2].1, res[2].2.as_slice()), (0, &b""[..]), "continue: empty data, the program went on");
+    assert!(seen.lock().unwrap().contains(&Request::Cancel));
+    assert_eq!(pauses.lock().unwrap().last(), Some(&None));
+    let tx = String::from_utf8_lossy(&r.m.sys.scc.b.tx).into_owned();
+    assert!(tx.ends_with("after 1\n>>> "), "{tx:?}");
+
+    let mut off = Repl::boot().unwrap();
+    off.m.sys.insert_card(4, Box::new(Pythia::new(4)));
+    off.exec("", 100).unwrap();
+    off.load_program(prog).unwrap();
+    assert_eq!(off.exec("run()", 300).unwrap().text, "after 41\n");
+}
+
+/// P6b (c) outside a session: Ctrl-C at a program's breakpoint raises
+/// KeyboardInterrupt from the call (#16): its finally runs, the line
+/// prints, >>>.
+#[test]
+fn ctrl_c_at_a_programs_breakpoint_raises_keyboardinterrupt() {
+    let (mut r, _seen, pauses) = debugging(vec![]);
+    run_program(&mut r, "def g():\n    try:\n        breakpoint()\n        print('went on')\n    finally:\n        print('fin')\ng()\n");
+    r.press(3);
+    run_until(&mut r, 200, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
+    let tx = String::from_utf8_lossy(&r.m.sys.scc.b.tx).into_owned();
+    assert!(tx.ends_with("(F6: Pythia, Ctrl-C: let it go)\nfin\nKeyboardInterrupt\n>>> "), "{tx:?}");
+    assert_eq!(pauses.lock().unwrap().last(), Some(&None));
+}
+
+/// P6b (c) outside a session: a CATCH filter set in one session pauses a
+/// later program at the raise, though a handler catches it; Ctrl-C lets
+/// it go to that handler and the program goes on.
+#[test]
+fn a_catch_filter_pauses_a_program_and_ctrl_c_hands_it_on() {
+    let (mut r, seen, pauses) = debugging(vec![Event::Propose(catch("ZeroDivisionError")),
+        Event::Tokens { text: b"set".to_vec(), last: true }]);
+    r.m.sys.slots[4].as_mut().unwrap().request_attach();
+    run_until(&mut r, 3000, |r| String::from_utf8_lossy(&r.m.sys.scc.b.tx).contains("set"));
+    run_until(&mut r, 200, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
+    assert_eq!(results(&seen)[0].1, 0);
+    run_program(&mut r, "try:\n    1 // 0\nexcept ZeroDivisionError:\n    print('handled')\n");
+    let tx = String::from_utf8_lossy(&r.m.sys.scc.b.tx).into_owned();
+    assert!(tx.ends_with("in <module>, line 2 (F6: Pythia, Ctrl-C: let it go)\n"), "{tx:?}");
+    assert_eq!(pauses.lock().unwrap()[0].as_ref().map(|p| p.trigger), Some(3));
+    r.press(3);
+    run_until(&mut r, 200, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
+    let tx = String::from_utf8_lossy(&r.m.sys.scc.b.tx).into_owned();
+    assert!(tx.ends_with("let it go)\nhandled\n>>> "), "{tx:?}");
+}
+
+/// Mailbox #17: a session cut short at a (b) pause lets it go and the
+/// host hears it close (the card's pause is None at >>>): the user's
+/// Ctrl-C while the driver still loads, and while the session runs (an
+/// error in the driver's own code takes that path too).
+#[test]
+fn a_session_cut_short_at_a_debugger_pause_closes_it() {
+    let (mut r, _seen, pauses) = debugging(vec![]);
+    for live in [false, true] {
+        r.sync();
+        run_program(&mut r, FIN_ZDIV);
+        assert!(pauses.lock().unwrap().last().unwrap().is_some());
+        r.m.sys.slots[4].as_mut().unwrap().request_attach();
+        if live {
+            run_until(&mut r, 3000, |r| r.m.sys.read(0x00_C02D) & 0x10 != 0);
+            r.frames(10);
+        } else {
+            r.frames(5);
+        }
+        r.press(3);
+        run_until(&mut r, 3000, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
+        let tx = String::from_utf8_lossy(&r.m.sys.scc.b.tx).into_owned();
+        assert!(tx.ends_with("fin\nZeroDivisionError: integer division or modulo by zero\n>>> "), "{live}: {tx:?}");
+        assert_eq!(pauses.lock().unwrap().last(), Some(&None), "{live}");
+    }
+}

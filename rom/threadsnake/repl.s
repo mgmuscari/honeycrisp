@@ -37,7 +37,13 @@ ts_enter:
         jmp ts_exit
 @repl:  jmp ts_repl
 ts_init:
-        jsl BR_RAMSIZE
+        lda ts_magic            ; set up before, without the card's /RES
+        cmp #TS_MAGIC           ; (which clears its note): a pause open
+        bne @ram0               ; then is gone, and the host hears it
+        lda f:pz_open           ; close (#17)
+        beq @ram0
+        jsl px_close_out_l
+@ram0:  jsl BR_RAMSIZE
         and #$00FF
         cmp #HEAP_BANK+1        ; banks 2-4 for tables, and a heap bank
         bcs @ram
@@ -64,6 +70,7 @@ ts_init:
         sta f:vm_exc+2
         sta f:pz_open           ; (no pause, nothing parked: pause.s)
         sta f:pz_mode
+        sta f:pz_back
         ldx #0
         jsr cx_clear
         ldx #CX_SIZE
@@ -296,11 +303,20 @@ py_atprompt:
         jml px_endunwind
 @x:     lda f:pz_open           ; a pause the session left open: one in
         beq @r                  ; an EXEC unwinds now, quietly, then >>>;
-        lda f:px_old+CX_DRV+2   ; one outside a session waits again (#41)
-        bne @un
+        lda f:px_old+CX_DRV+2   ; one outside a session waits again when
+        bne @un                 ; the session ended as it should (pz_back:
+        lda f:pz_back           ; py_detach), else (Ctrl-C while the
+        beq @go                 ; driver loads) it's let go (#41, #17)
+        lda #$0000
+        sta f:pz_back
         jml px_rewait
-@un:    jml px_endunwind
-@r:     rts
+@r:     lda #$0000              ; (pz_back counts once)
+        sta f:pz_back
+        rts
+@go:    jsl px_close_out_l
+@un:    lda #$0000
+        sta f:pz_back
+        jml px_endunwind
 
 ; The return address that lands at >>> (rts, in $FE): the base frame's,
 ; for a parked program run on outside a session (pause.s).

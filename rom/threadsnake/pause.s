@@ -1169,13 +1169,13 @@ px_resume:
 ; call: the chain parked with the call's slot its stack top, so
 ; continue's None is the call's result. Else None.
 bi_breakpoint:
-        lda f:py_inexec
-        beq @none
         lda f:pz_open
         bne @none
         lda f:pz_mode
         cmp #PZM_QUIET
         beq @none
+        jsr px_agent            ; (the agent's code, or the debugger's)
+        bcc @none
         lda vm_fp
         sta p1
         lda vm_fp+2
@@ -1194,9 +1194,40 @@ bi_breakpoint:
         sta f:px_old+CX_EXC
         sta f:px_old+CX_EXC+2
         lda #3                  ; trigger 2 + 1
-        jmp px_pause_t
+        jmp px_paused
 @none:  jsl ret_none_l
         rts
+
+; Carry set when a breakpoint() or a filter's raise may pause here: in
+; code an agent's EXEC runs, or, with no session, when the debugger is
+; on (then py_drv 0: the boundary is the >>> statement's frame).
+; Entry A16 I16; exit A16 I16. A clobbered.
+px_agent:
+        lda f:py_inexec
+        bne @yes
+        lda f:py_live
+        bne @no
+        jsr px_debug
+        bcc @no
+        lda #$0000
+        sta f:py_drv
+        sta f:py_drv+2
+@yes:   sec
+        rts
+@no:    clc
+        rts
+
+; Pause with trigger A - 1, the chain parked (px_old, CX_EXC set): in a
+; session, as an EXEC's code's pause; outside one, the wait (#41).
+; Entry A16 I16. Never returns.
+px_paused:
+        tax
+        lda f:px_old+CX_DRV+2
+        bne @in
+        txa
+        jmp px_pause_out
+@in:    txa
+        jmp px_pause_t
 
 ; ---- outside a session: (b), and (c) with the debugger on ---------------------------
 
@@ -1220,6 +1251,19 @@ px_debug:
         M16
         rts
 PY_DEBUG   = $B
+
+; A pause the machine left without the card's /RES (repl.s ts_init):
+; the host hears it close, if the card is there (#17).
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+px_close_out:
+        jsr px_card_on
+        M8
+        lda f:PY_DEV+$F         ; ID: 'P'
+        cmp #'P'
+        M16
+        bne @x
+        jsr px_close_note
+@x:     jmp px_card_off
 
 ; Slot 4 the card's for a mailbox request outside a session, and back.
 ; Entry A16 I16; exit A16 I16. A clobbered.
@@ -1482,13 +1526,13 @@ px_filter:
         ora f:py_cmask+2
         bne @on
 @nr:    rts
-@on:    lda f:py_inexec
-        beq @nr
-        lda f:pz_open
+@on:    lda f:pz_open
         bne @nr
         lda f:pz_mode
         cmp #PZM_QUIET
         beq @nr
+        jsr px_agent
+        bcc @nr
         lda f:ex_cur
         sta p2
         lda f:ex_cur+2
@@ -1547,7 +1591,7 @@ px_filter:
         sta f:ex_cur
         sta f:ex_cur+2
         lda #4                  ; trigger 3 + 1
-        jmp px_pause_t
+        jmp px_paused
 @no:    rts
 
 ; Carry set and pz_bnd = the running chain's EXEC code frame (the one

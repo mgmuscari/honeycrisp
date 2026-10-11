@@ -304,5 +304,6 @@ ts_truth_l:
         LONG px_close_note_l, px_close_note
         LONG px_filter_l, px_filter
         LONG px_debug_l, px_debug
+        LONG px_close_out_l, px_close_out
         LONG px_frame_in_l, px_frame_in
         LONG px_frame_out_l, px_frame_out
