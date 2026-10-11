@@ -145,6 +145,12 @@ impl Emulator {
         self.m.sys.adb.key_up();
     }
 
+    /// The last key is still in the latch, unread by the guest: the next
+    /// would replace it (a phone's burst of typing waits on this).
+    pub fn key_waiting(&self) -> bool {
+        self.m.sys.adb.kbd & 0x80 != 0
+    }
+
     /// `adb::modkey` bits held now (KEYPAD included while a keypad key is).
     pub fn set_modifiers(&mut self, bits: u8) {
         self.mods = bits;
@@ -306,6 +312,35 @@ mod tests {
         assert_eq!(key_event("a", "KeyA", 0), 0x61);
         assert_eq!(key_event("8", "Numpad8", 0), 0x138);
         assert_eq!(key_event("Shift", "ShiftLeft", 0), -1);
+    }
+
+    #[test]
+    fn a_key_waits_until_the_guest_reads_it() {
+        // The keyboard is one latch: a second key before the guest reads
+        // the first would replace it. The page sends the next only once
+        // this says the last was taken.
+        let mut e = palimpsest();
+        assert!(!e.key_waiting());
+        e.key(b'A');
+        assert!(e.key_waiting(), "the strobe is up until the guest reads it");
+        e.m.sys.adb.read_c010();
+        assert!(!e.key_waiting(), "read: the latch is free for the next key");
+    }
+
+    #[test]
+    fn typed_text_reaches_threadsnake_whole_when_paced() {
+        // A burst (paste, autocomplete) fed one key per frame, each sent
+        // only once the last was read, arrives whole.
+        let mut e = palimpsest();
+        e.run(120);
+        let mut q: std::collections::VecDeque<u8> = b"print(6*7)\r".iter().copied().collect();
+        for _ in 0..600 {
+            if !q.is_empty() && !e.key_waiting() { e.key(q.pop_front().unwrap()); }
+            e.run(1);
+        }
+        assert!(q.is_empty(), "all sent");
+        let text: String = honeycrisp::threadsnake::screen(&e.m).join("\n");
+        assert!(text.contains(">>> print(6*7)") && text.contains("\n42"), "{text}");
     }
 
     #[test]
