@@ -317,6 +317,36 @@ fn run_and_monitors_y_run_every_finally_once() {
     assert_eq!(r.exec("print(log)", 200).unwrap().text, ">>> [1]\n");
 }
 
+/// T3 acceptance: the native stack is flat across a 500-deep chain of
+/// raises, each caught and raised anew a frame up: the lowest native S
+/// sampled at each frame's end is the 5-deep chain's.
+#[test]
+fn a_500_deep_raise_and_catch_chain_leaves_the_native_stack_flat() {
+    let lowest = |n: u32| {
+        let mut r = Repl::boot().unwrap();
+        r.load_program(&format!("def f(n):\n    try:\n        if n == 0:\n            raise ValueError(0)\n        f(n - 1)\n    except ValueError as e:\n        raise ValueError(e.args[0] + 1)\ntry:\n    f({n})\nexcept ValueError as e:\n    print(e)\n")).unwrap();
+        r.sync();
+        for c in b"run()\r" {
+            r.press(*c);
+        }
+        let mut low = 0xFFFFu16;
+        for _ in 0..3000 {
+            r.m.run_frame();
+            if !r.m.cpu.e && r.m.cpu.s >= 0x0900 {
+                low = low.min(r.m.cpu.s);
+            }
+            if String::from_utf8_lossy(&r.m.sys.scc.b.tx).ends_with(&format!("{}\n>>> ", n + 1)) {
+                break;
+            }
+        }
+        let tx = String::from_utf8_lossy(&r.m.sys.scc.b.tx).into_owned();
+        assert!(tx.ends_with(&format!("{}\n>>> ", n + 1)), "{n} deep: {tx:?}");
+        low
+    };
+    let (five, deep) = (lowest(5), lowest(500));
+    assert!(deep + 16 >= five, "lowest S: {five:04X} 5 deep, {deep:04X} 500 deep");
+}
+
 /// A SyntaxError's text is compared by type only in the corpus, so the
 /// ones whose words matter (mailbox #40) are pinned here, word for word,
 /// as CPython 3.13 prints them.
