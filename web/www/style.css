@@ -174,3 +174,55 @@ input[type=range] { width: calc(46 * var(--u)); accent-color: #000; }
 .fault .row { flex-wrap: wrap; }
 .fault .where { opacity: .7; margin: var(--u) 0 0; }
 .btn.small { min-width: 0; padding: 0 calc(4 * var(--u)); }
+
+/* ---------- Phones: one column, the machine first --------------------- */
+
+.menu-toggle, .keyrow, #softkb { display: none; }
+/* The phone's keyboard types into this; it is on screen (iOS raises no
+   keyboard for a field off it) but invisible, at 16px so iOS doesn't zoom. */
+#softkb {
+  position: fixed; left: 0; bottom: 0; width: 1px; height: 1px; opacity: 0;
+  font-size: 16px; border: 0; padding: 0; resize: none; pointer-events: none;
+}
+body.mobile { --u: 2px; }
+body.mobile #softkb { display: block; }
+body.mobile #canvas { touch-action: none; }
+body.mobile button, body.mobile .menu li { touch-action: manipulation; }
+body.mobile .icons, body.mobile .hint, body.mobile #win-machine > .titlebar, body.mobile #btn-capture { display: none; }
+body.mobile #desktop { background: #fff; overflow-y: auto; padding-bottom: env(safe-area-inset-bottom); }
+body.mobile #win-machine {
+  position: static; border: 0; box-shadow: none; min-width: 0; width: 100%;
+}
+body.mobile .screen { padding-top: env(safe-area-inset-top, 0); }
+body.mobile .strip { justify-content: center; }
+body.mobile .keyrow { display: flex; flex-wrap: wrap; justify-content: center; gap: calc(3 * var(--u)); padding: calc(4 * var(--u)); border-top: var(--u) solid #000; }
+body.mobile .keyrow .btn { min-width: calc(22 * var(--u)); height: calc(20 * var(--u)); padding: 0 calc(4 * var(--u)); }
+body.mobile .keyrow .btn.wide { min-width: calc(60 * var(--u)); }
+#win-machine:not(.running) .keyrow .btn { opacity: .35; pointer-events: none; }
+body.mobile.typing .strip { display: none; }
+
+/* The menu bar becomes one Menu button; its menus open as one sheet. */
+body.mobile .menu-toggle { display: flex; align-items: center; padding: 0 calc(5 * var(--u)); }
+body.mobile #menubar.sheet .menu-toggle { background: #000; }
+body.mobile #menubar.sheet .menu-toggle canvas.px { filter: invert(1); }
+body.mobile #menubar .menu { display: none; }
+body.mobile #menubar { padding-left: env(safe-area-inset-left, 0); }
+body.mobile #menubar.sheet {
+  height: auto; max-height: 100dvh; overflow-y: auto; flex-direction: column; align-items: stretch;
+  box-shadow: 0 var(--u) 0 #000;
+}
+body.mobile #menubar.sheet > * { flex: none; }
+body.mobile #menubar.sheet .menu-toggle { height: calc(16 * var(--u)); }
+body.mobile #menubar.sheet .menu { display: block; border-top: var(--u) solid #000; }
+body.mobile #menubar.sheet .menu > .title { height: calc(14 * var(--u)); background: #fff; }
+body.mobile #menubar.sheet .menu > .title canvas.px { filter: none; }
+body.mobile #menubar.sheet .menu > ul { display: block; position: static; border: 0; box-shadow: none; min-width: 0; }
+body.mobile #menubar.sheet .menu li:not(.sep) { height: calc(18 * var(--u)); }
+
+/* Other windows open as full-width sheets. */
+body.mobile .window:not(#win-machine) {
+  position: fixed; left: 0 !important; right: 0; top: calc(12 * var(--u)) !important; min-width: 0;
+  max-height: calc(100dvh - 12 * var(--u)); overflow-y: auto; border-left: 0; border-right: 0;
+}
+body.mobile .modal { padding: calc(8 * var(--u)) calc(2 * var(--u)) 0; }
+body.mobile .dialog { max-width: 100%; }

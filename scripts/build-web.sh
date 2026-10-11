@@ -33,6 +33,7 @@ stamp dist/web/index.html "s|href=\"style.css\"|href=\"style.css?v=$V\"|g" "styl
 stamp dist/web/main.js "s|\"\./pkg/honeycrisp_web.js\"|\"./pkg/honeycrisp_web.js?v=$V\"|g" "the wasm glue"
 stamp dist/web/main.js "s|\"\./ui.js\"|\"./ui.js?v=$V\"|g" "ui.js"
 stamp dist/web/main.js "s|\"\./store.js\"|\"./store.js?v=$V\"|g" "store.js"
+stamp dist/web/main.js "s|\"\./softkb.js\"|\"./softkb.js?v=$V\"|g" "softkb.js"
 stamp dist/web/main.js "s|addModule\(\"audio.js\"\)|addModule(\"audio.js?v=$V\")|g" "audio.js"
 stamp dist/web/pkg/honeycrisp_web.js "s|'honeycrisp_web_bg.wasm'|'honeycrisp_web_bg.wasm?v=$V'|g" "the wasm"
 # No Apple ROM ships: nothing in dist/web may be a 128 or 256 KB file.

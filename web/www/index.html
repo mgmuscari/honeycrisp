@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <!-- Local-only by policy: no request leaves for any other origin. Links
      out are navigation, not connections. -->
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; img-src 'self' blob:; style-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
@@ -15,6 +15,7 @@
 <body>
 
 <nav id="menubar" role="menubar" aria-label="Menu bar">
+  <button class="menu-toggle" id="menu-toggle" aria-label="Menus" aria-expanded="false"><span class="t b">Menu</span></button>
   <div class="menu" data-menu="app"><span class="title t b">Honeycrisp</span>
     <ul role="menu">
       <li data-act="about"><span class="t">About Honeycrisp...</span></li>
@@ -126,6 +127,22 @@
       <button class="btn" data-act="power"><span class="t">Power Off</span></button>
     </div>
     <p class="hint t">Command-W, -T and -Q belong to the browser. Esc releases a captured mouse.</p>
+    <!-- Phones: what their keyboards lack, and a way to raise the keyboard.
+         The keys keep the phone's keyboard open (they never take focus). -->
+    <div class="keyrow" id="keyrow" aria-label="Keys">
+      <button class="btn key" data-key="esc"><span class="t">esc</span></button>
+      <button class="btn key" data-key="tab"><span class="t">tab</span></button>
+      <button class="btn key toggle" data-key="ctrl"><span class="t">ctrl</span></button>
+      <button class="btn key toggle" data-key="cmd" aria-label="Open-Apple"><span class="t">open-apple</span></button>
+      <button class="btn key" data-key="left" aria-label="Left"><span class="t">&lt;</span></button>
+      <button class="btn key" data-key="up" aria-label="Up"><span class="t">^</span></button>
+      <button class="btn key" data-key="down" aria-label="Down"><span class="t">v</span></button>
+      <button class="btn key" data-key="right" aria-label="Right"><span class="t">&gt;</span></button>
+      <button class="btn key" data-key="ctrlc"><span class="t">ctrl-c</span></button>
+      <button class="btn key" data-key="ret"><span class="t">return</span></button>
+      <button class="btn key wide" id="kb-toggle"><span class="t">keyboard</span></button>
+    </div>
+    <textarea id="softkb" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="enter" aria-label="Type to the machine"></textarea>
   </section>
 
   <section class="window hidden" id="win-links" aria-label="Where to get ROMs and software">
