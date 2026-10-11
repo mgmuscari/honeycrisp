@@ -894,6 +894,33 @@ fn the_users_ctrl_c_is_sticky_in_an_exec() {
     assert_eq!(results(&seen).len(), 1, "no result for the interrupted EXEC");
 }
 
+/// Mailbox #65: in a session the user's Ctrl-C is hard wherever it lands,
+/// not only in the agent's code: one pressed during a long native
+/// operation can be taken after the code's PYDONE (or before the code
+/// starts), in the driver's try around <py>(EXEC), and serve()'s except
+/// must not make it the EXEC's result. The verifier's three, each
+/// released, stepped k instructions, then Ctrl-C: >>>, with no RESULT for
+/// the EXEC.
+#[test]
+fn the_users_ctrl_c_while_an_exec_is_served_is_hard() {
+    let mut wrong = Vec::new();
+    for (code, k) in [("x = 'ab' * 30000", 100_000u64), ("x = ','.join(['ab'] * 6000)", 1_400_000), ("x = {1<<6, 8+0}", 30_000)] {
+        let (mut r, seen, audit) = driving(vec![exec("k = 1"), exec(code)], "pythia().serve()");
+        run_until(&mut r, 3000, |_| audit.entries().iter().filter(|e| matches!(e, AuditEntry::Code { .. })).count() == 2);
+        for _ in 0..k {
+            r.m.cpu.step(&mut r.m.sys);
+        }
+        r.press(3);
+        run_until(&mut r, 600, |r| r.m.sys.scc.b.tx.ends_with(b">>> ") || results(&seen).len() >= 2);
+        r.frames(10);
+        let late = results(&seen).into_iter().find(|q| q.0 == 2);
+        if late.is_some() || !seen.lock().unwrap().contains(&Request::Cancel) {
+            wrong.push(format!("{code} at {k}: {late:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "a RESULT, not >>>: {wrong:#?}");
+}
+
 /// Mailbox #38: during the Ctrl-C grace (#37) the agent's finally is still
 /// the agent's code: its run() is refused, so the user's Ctrl-C reaches
 /// >>> and the program doesn't run.
@@ -1252,3 +1279,5 @@ fn serve_catches_each_execs_error_and_goes_on() {
     let (one, hundred) = (lowest(2), lowest(100));
     assert!(hundred + 16 >= one, "lowest S: {one:04X} after two, {hundred:04X} after a hundred");
 }
+
+

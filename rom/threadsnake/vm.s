@@ -218,13 +218,16 @@ vm_poll:
         sta f:kqhead
         M16
 @break: lda f:py_inexec         ; the user's Ctrl-C in an agent's code is a
-        beq @int                ; hard stop (EXF_HARD, U3), and again at
+        beq @drv                ; hard stop (EXF_HARD, U3), and again at
         lda #1                  ; every poll from a quarter second on,
         sta f:py_stop           ; until >>> (#37); never that EXEC's
         lda #$0000              ; error: no result for it (mailbox #52)
         sta f:py_inexec
-@hard:  lda #EXF_HARD+EXF_NOPAUSE
-        sta f:ex_mkf
+        bra @hard
+@drv:   lda f:py_live           ; in a session, anywhere else (the driver
+        beq @int                ; serving an EXEC, before its code or after
+@hard:  lda #EXF_HARD+EXF_NOPAUSE ; it: #65) hard too, so serve()'s except
+        sta f:ex_mkf            ; never takes it for the EXEC's error
 @int:   ldx #e_interrupt & $FFFF
         jmp ts_raise
 ; Nothing typed after a KILL has any effect beyond stopping the
