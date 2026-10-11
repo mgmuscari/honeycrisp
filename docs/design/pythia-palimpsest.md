@@ -434,6 +434,20 @@ override the looser wording above).**
        sequence number.
    - Only an EXEC at frame $FFFF unwinds an open pause; an EVAL at $FFFF
      doesn't.
+   - **A steer of a (b) or (c) pause ends that F6 session** (mailbox #15).
+     The driver answers the STEER (empty data), sends the PAUSED close,
+     then ends the session as `serve()` does at `>>>`. The profile treats
+     an empty-data steer result as terminal: Done, "the program went on".
+     If the program pauses again, the panel offers F6 again. For (a)
+     pauses this doesn't arise: an unwind resumes the old `serve()`.
+   - **Ordering:** the driver sends the PAUSED open before the RESULT that
+     says PAUSED, and the PAUSED close before the RESULT of whatever ended
+     the pause. The host's pause state (the card's, from PAUSED) is then
+     never stale at the next look.
+   - **The card's pause state is the one truth on the host,** as KILLED
+     is. The profile reads it through Env and never infers it. The
+     "Paused:" line comes from the PAUSED note. FRAMES is sent only for
+     the agent's `frames` action.
    - While paused, `breakpoint()` is a no-op and filters are off.
    - **MemoryError never pauses** (pinned): a pause keeps the whole heap,
      and the driver must allocate.
