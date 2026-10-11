@@ -197,13 +197,10 @@ ex_pausing:
         lda [p2],y              ; card's DEBUG), not the user's own Ctrl-C:
         cmp #C_EXC+4*EX_KBINT
         beq @x                  ; uncaught to the >>> statement's frame
-        lda f:py_live           ; (py_drv 0: the boundary is the base)
+        lda f:py_live           ; (no EXEC: the boundary is the base)
         bne @x
         jsl px_debug_l
         bcc @x
-        lda #$0000
-        sta f:py_drv
-        sta f:py_drv+2
         jsl px_scan_l
         bcc @x
         jml px_pause_b

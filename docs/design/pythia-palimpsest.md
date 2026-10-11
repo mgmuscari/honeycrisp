@@ -644,12 +644,10 @@ hooks in `unwind.s`, `vm.s`, `repl.s`, `gc.s`; the driver in
 
 **As built: P6b's ROM side** (d5991ba, 6608690, 2318bf6, 5a90396; the
 held batch after it: mailbox #43, #44, #46, #49, #50, #51, #55).
-*Landing commit by commit (#64): at 7e675ec the batch was written but not
-committed. Committed so far: Gate 1 (6939fc3); hidden frames and #51
-(fac22a2); a second pause in a steer's run (5ee0576); let go, not
-steered (2c2a693); a steer's end outside a session, px_steer_end (#49,
-the commit after 2c2a693). Until a commit names a line below, read
-that line as pending.*
+*Landed commit by commit (#64): Gate 1 6939fc3; hidden frames and #51
+fac22a2; a second pause in a steer's run 5ee0576; let go, not steered
+2c2a693; px_steer_end cc07b5d; px_drv and CX_DRV the discriminator
+(#50.5) in the commit after cc07b5d. Every line below is built.*
 - **Where a pause may happen:** `px_agent` is the one test, used by
   `breakpoint()` and the CATCH filter. It holds in code an agent's EXEC
   runs, or with no session and the card's DEBUG b0 on, and writes

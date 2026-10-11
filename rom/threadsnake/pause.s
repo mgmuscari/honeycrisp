@@ -37,8 +37,9 @@
 ; code frame: pz_bnd = that frame. Carry clear when an except clause
 ; stands in the way, when the driver's code is on the way (its error is
 ; its own: mailbox #50), or when the chain has no such frame.
-; Entry A16 I16; exit A16 I16. A, X, Y, m0, p0-p2 clobbered.
+; Entry A16 I16; exit A16 I16. A, X, Y, m0, m1, t3, p0-p2 clobbered.
 px_scan:
+        jsr px_drv              ; t3: the boundary's caller
         lda vm_fp
         sta p0
         lda vm_fp+2
@@ -65,15 +66,15 @@ px_scan:
         ldy #FR_PREV+2
         lda [p0],y
         beq @base
-        cmp f:py_drv+2
+        cmp t3+2
         bne @up
         txa
-        cmp f:py_drv
+        cmp t3
         beq @bnd
         lda [p0],y
         bra @up
-@base:  lda f:py_drv+2          ; the base: the boundary when there's no
-        bne @no                 ; EXEC ((b): py_drv 0), else none
+@base:  lda t3+2                ; the base: the boundary when there's no
+        bne @no                 ; EXEC ((b)), else none
 @bnd:   lda p0                  ; the boundary
         sta f:pz_bnd
         lda p0+2
@@ -1262,7 +1263,7 @@ bi_breakpoint:
 
 ; Carry set when a breakpoint() or a filter's raise may pause here: in
 ; code an agent's EXEC runs, or, with no session, when the debugger is
-; on (then py_drv 0: the boundary is the >>> statement's frame).
+; on (then the boundary is the >>> statement's frame: px_drv).
 ; Entry A16 I16; exit A16 I16. A clobbered.
 px_agent:
         lda f:py_inexec
@@ -1271,20 +1272,17 @@ px_agent:
         bne @no
         jsr px_debug
         bcc @no
-        lda #$0000
-        sta f:py_drv
-        sta f:py_drv+2
 @yes:   sec
         rts
 @no:    clc
         rts
 
-; Pause with trigger A - 1, the chain parked (px_old, CX_EXC set): in a
-; session, as an EXEC's code's pause; outside one, the wait (#41).
+; Pause with trigger A - 1, the chain parked (px_old, CX_EXC set): in an
+; agent's EXEC, as its code's pause; outside one, the wait (#41).
 ; Entry A16 I16. Never returns.
 px_paused:
         tax
-        lda f:px_old+CX_DRV+2
+        lda f:px_old+CX_INEXEC
         bne @in
         txa
         jmp px_pause_out
@@ -1365,6 +1363,11 @@ px_pause_b:
 ; the wait (#41).
 px_pause_out:
         sta f:pz_open
+        lda #$0000              ; no EXEC: CX_DRV 0 says so, to py_pause,
+        sta f:py_drv            ; py_steer and py_atprompt (the one
+        sta f:py_drv+2          ; discriminator: a past session's py_drv
+        sta f:px_old+CX_DRV     ; was parked with the chain, #50.5)
+        sta f:px_old+CX_DRV+2
         lda #ts_stack
         tcs
         jsr px_card_on
@@ -1657,9 +1660,11 @@ px_filter:
 @no:    rts
 
 ; Carry set and pz_bnd = the running chain's EXEC code frame (the one
-; whose caller called <py>(EXEC): py_drv); carry clear when none is.
-; Entry A16 I16; exit A16 I16. A, X, Y, p0 clobbered.
+; whose caller called <py>(EXEC): py_drv), or with no EXEC the base;
+; carry clear when none is.
+; Entry A16 I16; exit A16 I16. A, X, Y, t3, p0 clobbered.
 px_bound:
+        jsr px_drv              ; t3: the boundary's caller
         lda vm_fp
         sta p0
         lda vm_fp+2
@@ -1670,16 +1675,16 @@ px_bound:
         ldy #FR_PREV+2
         lda [p0],y
         beq @base
-        cmp f:py_drv+2
+        cmp t3+2
         bne @up
         txa
-        cmp f:py_drv
+        cmp t3
         beq @bnd
         lda [p0],y
 @up:    sta p0+2
         stx p0
         bra @l
-@base:  lda f:py_drv+2          ; (as px_scan's)
+@base:  lda t3+2                ; (as px_scan's)
         bne @no
 @bnd:   lda p0
         sta f:pz_bnd
@@ -1688,6 +1693,22 @@ px_bound:
         sec
         rts
 @no:    clc
+        rts
+
+; t3 = the frame whose callee is a pause's boundary: in an agent's EXEC
+; (py_inexec), the driver's that called <py>(EXEC) (py_drv); with none,
+; 0: the boundary is the base, the >>> statement's frame. (py_drv
+; outside an EXEC is a past session's: never read, mailbox #50.5.)
+; Entry A16 I16; exit A16 I16. A clobbered.
+px_drv: lda f:py_inexec
+        beq @base
+        lda f:py_drv
+        sta t3
+        lda f:py_drv+2
+        sta t3+2
+        rts
+@base:  stz t3
+        stz t3+2
         rts
 
 ; A session ended with a pause open (py_atprompt, at >>>): it unwinds

@@ -1461,6 +1461,25 @@ fn a_catch_filter_ends_with_an_f6_session_a_steer_ends() {
     assert_eq!(pauses.lock().unwrap().iter().filter(|p| p.is_some()).count(), 1, "only the program's first pause");
 }
 
+/// Mailbox #50.5: px_agent writes nothing, and a pause's boundary outside
+/// an EXEC is the base whatever py_drv still says: after an F6 session
+/// whose EXEC set it, a program's breakpoint() pauses (trigger 2, frames
+/// counted to the program's base), and Ctrl-C lets it go.
+#[test]
+fn a_past_sessions_driver_frame_never_bounds_a_programs_pause() {
+    let (mut r, seen, pauses) = debugging(vec![Event::Propose(exec("q = 1")), Event::Tokens { text: b"ok".to_vec(), last: true }]);
+    r.m.sys.slots[4].as_mut().unwrap().request_attach();
+    run_until(&mut r, 3000, |r| String::from_utf8_lossy(&r.m.sys.scc.b.tx).contains("ok"));
+    run_until(&mut r, 200, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
+    assert_eq!(results(&seen).len(), 1, "the EXEC ran (py_drv set)");
+    run_program(&mut r, "def g():\n    breakpoint()\ng()\n");
+    let p = pauses.lock().unwrap().clone();
+    assert_eq!(p.last().unwrap().as_ref().map(|p| (p.trigger, p.frames)), Some((2, 2)), "{p:?}");
+    r.press(3);
+    run_until(&mut r, 200, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
+    assert_eq!(pauses.lock().unwrap().last(), Some(&None));
+}
+
 /// Mailbox #17: a session cut short at a (b) pause lets it go and the
 /// host hears it close (the card's pause is None at >>>): the user's
 /// Ctrl-C while the driver still loads, and while the session runs (an
@@ -1518,5 +1537,3 @@ fn serve_catches_each_execs_error_and_goes_on() {
     let (one, hundred) = (lowest(2), lowest(100));
     assert!(hundred + 16 >= one, "lowest S: {one:04X} after two, {hundred:04X} after a hundred");
 }
-
-
