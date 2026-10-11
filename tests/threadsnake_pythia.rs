@@ -893,3 +893,19 @@ fn the_users_ctrl_c_is_sticky_in_an_exec() {
     run_until(&mut r, 60, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
     assert_eq!(results(&seen).len(), 1, "no result for the interrupted EXEC");
 }
+
+/// Mailbox #38: during the Ctrl-C grace (#37) the agent's finally is still
+/// the agent's code: its run() is refused, so the user's Ctrl-C reaches
+/// >>> and the program doesn't run.
+#[test]
+fn an_agents_finally_cant_run_the_program_after_ctrl_c() {
+    let (mut r, seen, _audit) = driving(vec![exec("k = 1"),
+        exec("try:\n    while True:\n        pass\nfinally:\n    run()")], "pythia().serve()");
+    r.load_program("print('PROGRAM' + ' RAN')\n").unwrap();
+    run_until(&mut r, 2000, |_| !results(&seen).is_empty());
+    r.frames(30);
+    r.press(3);
+    run_until(&mut r, 120, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
+    r.frames(30);
+    assert!(!screen(&r.m).iter().any(|l| l.contains("PROGRAM RAN")), "{}", screen(&r.m).join("\n"));
+}

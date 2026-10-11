@@ -334,7 +334,7 @@ bi_int: lda t0
 ; monitor() as a builtin: not inside an agent's EXEC or EVAL, where no
 ; key can come (mailbox #93).
 bi_monitor_c:
-        lda f:py_inexec  ; T3-HOOK
+        jsr py_agent_code
         beq @mon
         ldx #e_monexec & $FFFF
         jmp ts_raise
@@ -354,6 +354,15 @@ bi_monitor:
         xce
         jml monitor & $FFFF     ; at its bank-0 address, as the monitor runs
 
+; Z clear while an agent's code runs: its EXEC or EVAL (py_inexec), or
+; what's left of it after the user's Ctrl-C (py_stop, #37's grace), so
+; it can't take the machine (run(), monitor()) on the way out (#38).
+; Entry A16 I16; exit A16 I16. A clobbered.
+py_agent_code:
+        lda f:py_inexec  ; T3-HOOK
+        ora f:py_stop
+        rts
+
 ; run(): compile the program buffer and run it as a fresh program (new
 ; globals), once the frames running now are left by a silent exit.
 bi_run:
@@ -362,7 +371,7 @@ bi_run:
         sta err_n
         ldx #e_runargs & $FFFF
         jmp ts_raise
-@go:    lda f:py_inexec  ; T3-HOOK
+@go:    jsr py_agent_code
         beq @exit
         ldx #e_runexec & $FFFF
         jmp ts_raise
