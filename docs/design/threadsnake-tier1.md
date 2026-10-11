@@ -280,9 +280,15 @@ it, not a second mechanism.
 - **A raise's unwinder is the one routine** that walks frames for
   handlers. P6's "unwind to frame N" uses it with a target, never a
   second walker.
-- **A frame is never freed while an exception holds it:** the exception
-  object keeps its traceback, the frame chain from the raise up. That's
+- **A frame is never freed while an exception holds it.** The exception
+  object keeps its traceback as (frame, line) pairs, recorded as the
+  unwinder leaves each frame. It's never an FR_PREV walk at read time:
+  FR_PREV is zeroed on yield and finish, and IPs move after a catch. That's
   what lets P6 inspect a stack after it unwound.
+- **`vm_discard` takes a target frame.** A caught raise discards only to
+  its handler's frame; abandoning to `>>>` discards everything. P6's pause
+  parks a whole VM context and never calls `ts_vmreset` on it (Pythia's
+  P6, definitions 2).
 
 **Acceptance, the T3 row plus:**
 - `try`/`except` matches CPython on the corpus.

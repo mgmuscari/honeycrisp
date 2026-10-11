@@ -363,6 +363,85 @@ Discarding frames uses T3's one unwinder, with a target frame. Generator
 frames among the discarded ones are finished by `vm_discard`. A steer
 resumes the relinked chain in the dispatch loop.
 
+**Definitions (reviewer's design read, mailbox #9; binding, and they
+override the looser wording above).**
+1. **When an error counts as uncaught.**
+   - "Uncaught" is decided by a non-executing scan of the block stacks:
+     no active `except` block in any frame between the raise and the
+     *boundary*. If there is one, unwinding proceeds, and the scan runs
+     again at each unmatched `except` and each `finally` that re-raises.
+   - So frame 0 is the innermost frame still live, which may not be the
+     raiser. Dead frames show in the traceback, read-only.
+   - Pinned deviation: an error that a `finally: return` would swallow
+     still pauses.
+   - **The boundary:** for (a), the EXEC's code frame; for (b), the
+     `>>>` statement's frame. Frames beyond it (the old `serve()`, the
+     driver's frames, user frames that called `pythia.agent()`) are parked
+     but never numbered, inspected or targeted.
+   - **Hidden frames:** prelude frames (`<via>`, `<sort>`, `<any>`…) are
+     hidden and can't be targets.
+   - `breakpoint()` and catch filters never fire in driver or prelude code.
+     A catch filter fires once per exception object, at its first raise;
+     re-raises don't fire it.
+2. **What's parked is a VM context, not just a chain.**
+   - The pause object holds a context record: the chain top (IP/SP),
+     `vm_gens`, `ds_list`, `vm_depth`/`vm_limit`, the EXEC's capture state
+     (`py_inexec`, TSF_PYCAP, `py_errat`) and the exception.
+   - It's a named list, "one list of per-chain state", the sibling of
+     `ts_clear_native`. It's parked and restored as a unit, and the GC
+     roots it.
+   - The pausing `serve()` starts from an empty context through its own
+     entry, never `ts_vmreset`, which would finish every generator and
+     restore every sort in the parked chain.
+   - `vm_discard` takes a target frame (U3 needs it anyway).
+   - Parked generators keep GS_RUNNING, so the agent's `next(g)` refuses.
+3. **Steering is a control token carried by T3's one unwinder.**
+   - `return N v`, `raise N e` and `retry N` unwind a token targeted at
+     frame N. No `except` matches the token, not even bare `except:` or
+     `except BaseException`. `finally` blocks run with the original
+     exception as their context. At N, the token becomes `return v`,
+     `raise e` or a restart.
+   - **A `finally` in a discarded frame k:**
+     - a return, break or continue there swallows the token. The steer is
+       cancelled, execution goes on normally in k, and the STEER result
+       says so;
+     - a raise there starts a fresh exception from k. Ordinary handlers
+       apply, its context is the original, and it may pause again under
+       rule 1.
+   - **`<expr>` is evaluated in frame N's namespace before anything is
+     discarded.** If it raises, nothing happens: the error is the STEER's
+     result and the pause stays open.
+   - **`raise N e`:** e's context is the original exception, and its
+     traceback starts at N. Uncaught, it's a new pause; the old one is
+     closed.
+   - **A generator frame as N:**
+     - `return N v` acts as its return: the resumer sees the end, and v
+       becomes StopIteration.value or the `yield from` result;
+     - `raise N` finishes it and propagates to the resumer;
+     - generator frames among 0 to N-1 are finished one by one as they
+       unwind.
+   - **`retry N`:** the frame keeps its locals and cells as they are now (a
+     parameter the body reassigned stays reassigned). Its block stack and
+     value stack are emptied.
+   - **The base frame:** `return base v` is an EVAL's result, or ends an
+     EXEC or statement with nothing printed.
+4. **Lifecycle.**
+   - An (a) pause unwinds when its session ends. A (b) or (c) pause stays
+     open for another F6, until Ctrl-C or a steer.
+   - Request accounting:
+     - the paused EXEC's RESULT says PAUSED at pause time;
+     - a steer's RESULT is the resumed EXEC's outcome, under the STEER's
+       sequence number.
+   - Only an EXEC at frame $FFFF unwinds an open pause; an EVAL at $FFFF
+     doesn't.
+   - While paused, `breakpoint()` is a no-op and filters are off.
+   - **MemoryError never pauses** (pinned): a pause keeps the whole heap,
+     and the driver must allocate.
+5. **Tracebacks are recorded, not walked.** A traceback is (frame, line)
+   pairs recorded as the unwinder leaves each frame, never an FR_PREV walk
+   at read time: FR_PREV is zeroed on yield and finish, and IPs move after
+   a catch.
+
 **Card and profile.**
 - New request kinds:
   - FRAMES;
@@ -491,6 +570,15 @@ resumes the relinked chain in the dispatch loop.
    - KILL during a pause resets the machine. The native stack is flat
      across 100 pause-and-steer cycles. 1,000 suspended generators in a
      parked chain survive a collection.
+   - **From the definitions:**
+     - A raise inside a generator body in an EXEC pauses. FRAMES shows the
+       generator frame, EVAL reads its local, `unwind` reaches an outer
+       handler, and the generator is then finished.
+     - An inner frame with a non-matching `except`: the pause's frame 0 is
+       the outer live frame, and the traceback still names the inner one.
+     - A steer through a frame whose `finally` returns is cancelled there,
+       and that `finally` ran exactly once.
+     - MemoryError never pauses.
 
 ## Open
 
