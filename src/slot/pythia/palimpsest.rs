@@ -18,6 +18,11 @@ pub enum CodeAct {
     Exec(String),
     /// Evaluate one expression; its repr comes back.
     Eval(String),
+    /// Run statements in an open pause's frame (P6): its locals, cells,
+    /// then the globals.
+    ExecIn(u16, String),
+    /// Evaluate in an open pause's frame (P6).
+    EvalIn(u16, String),
     /// Read the session's state now (it comes with every look too).
     State,
     /// Attach a screenshot to the next look (only with vision).
@@ -71,7 +76,7 @@ impl Profile for Palimpsest {
     fn schema(&self, cfg: &Config) -> serde_json::Value {
         let mut kinds = vec!["exec", "eval", "state"];
         if self.vision { kinds.push("look"); }
-        kinds.extend(["frames", "unwind", "continue", "catch", "wait", "note", "patch"]);
+        kinds.extend(["frames", "exec_in", "eval_in", "unwind", "continue", "catch", "wait", "note", "patch"]);
         if cfg.revise { kinds.push("revise"); }
         kinds.push("done");
         serde_json::json!({
@@ -121,6 +126,18 @@ impl Profile for Palimpsest {
             "state" => Step::Act(CodeAct::State),
             "look" if self.vision => Step::Act(CodeAct::Look),
             "frames" => Step::Act(CodeAct::Frames),
+            k @ ("exec_in" | "eval_in") => {
+                // The frame first, then the code (design P6, "Inspection").
+                let frame = lines.first().and_then(|l| l.trim().parse::<u16>().ok())
+                    .ok_or_else(|| format!("{k} needs a frame number first (0 is where it was raised; frames lists them), then the code"))?;
+                let rest = &lines[1..];
+                if k == "exec_in" {
+                    Step::Act(CodeAct::ExecIn(frame, nonempty(rest.join("\n").trim_end().to_string(), "an exec_in")?))
+                } else {
+                    let e = rest.iter().map(|l| l.trim()).collect::<Vec<_>>().join(" ").trim().to_string();
+                    Step::Act(CodeAct::EvalIn(frame, nonempty(e, "an eval_in")?))
+                }
+            }
             "unwind" => Step::Act(CodeAct::Unwind),
             "continue" => Step::Act(CodeAct::Continue),
             "catch" => Step::Act(CodeAct::Catch(lines.iter().flat_map(|l| l.split_whitespace()).map(str::to_string).collect())),
@@ -138,7 +155,7 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
                 }
                 Step::Done(sentence)
             }
-            d => return Err(format!("unknown action {d:?}: use exec, eval, state,{} frames, unwind, continue, catch, wait, note, patch or done",
+            d => return Err(format!("unknown action {d:?}: use exec, eval, state,{} frames, exec_in, eval_in, unwind, continue, catch, wait, note, patch or done",
                 if self.vision { " look," } else { "" })),
         })
     }
@@ -147,6 +164,8 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
         match act {
             CodeAct::Exec(s) => format!("exec:\n{s}"),
             CodeAct::Eval(e) => format!("eval {e}"),
+            CodeAct::ExecIn(n, s) => format!("exec in frame {n}:\n{s}"),
+            CodeAct::EvalIn(n, e) => format!("eval in frame {n} {e}"),
             CodeAct::State => "state".into(),
             CodeAct::Look => "look".into(),
             CodeAct::Frames => "frames".into(),
@@ -176,6 +195,17 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
                 (0, value, data) => format!("eval {e}: {}", resumed(value, &data, true)),
                 (v, why, _) => format!("eval {e}: {}", refused(v, why)),
             },
+            CodeAct::ExecIn(n, source) => {
+                let head = format!("exec in frame {n} {}", first_line(&source));
+                match env.propose(Action::Exec { frame: n, source: source.into_bytes() })? {
+                    (0, value, data) => format!("{head}: {}", resumed(value, &data, false)),
+                    (v, why, _) => format!("{head}: {}", in_frame_refused(n, v, why)),
+                }
+            }
+            CodeAct::EvalIn(n, e) => match env.propose(Action::Eval { frame: n, source: e.clone().into_bytes() })? {
+                (0, value, data) => format!("eval in frame {n} {e}: {}", resumed(value, &data, true)),
+                (v, why, _) => format!("eval in frame {n} {e}: {}", in_frame_refused(n, v, why)),
+            },
             CodeAct::State => match env.propose(Action::State)? {
                 (0, _, data) => format!("state:\n{}", render_state(&data)),
                 (v, why, _) => format!("state: {}", refused(v, why)),
@@ -201,6 +231,15 @@ even one a handler would catch"),
                 }
             }
         }))
+    }
+}
+
+/// Why the driver refused code in frame `n`.
+fn in_frame_refused(n: u16, v: u8, why: u8) -> String {
+    match why {
+        pause_refusal::NO_PAUSE => "no pause is open".into(),
+        pause_refusal::NO_SUCH_FRAME => format!("no frame {n}: frames lists them"),
+        _ => format!("refused by the driver (verdict {v}, reason {why})"),
     }
 }
 
@@ -341,6 +380,8 @@ const LOOK: &str = "- do \"look\": attach a screenshot to your next turn: for gr
 const PAUSES: &str = "- do \"frames\": when code raises an error it doesn't catch, it pauses before unwinding, with \
 every frame kept, and each turn begins \"Paused: <error> in <function>, line <n> (<k> frames)\". frames lists the \
 pause's frames, innermost (0, where it was raised) first, with each one's locals.\n\
+- do \"exec_in\" / \"eval_in\": input is a frame number, then the code, as for exec and eval. It runs in that \
+paused frame: names are its locals, then the globals; assigning one of its locals changes that frame.\n\
 - do \"unwind\": let the paused error go on as if there had been no pause: a handler gets it, or it comes back \
 as the error line. A pause stays open until then.\n\
 - do \"continue\": at a breakpoint() only: it returns None and the program goes on.\n\
@@ -420,6 +461,25 @@ mod tests {
             let r = |output: &str, repr: &str, error: &str| ExecResult {
                 output: output.into(), repr: repr.into(), error: error.into() }.encode();
             Ok(match a {
+                // In a paused frame: its locals (design P6, "Inspection").
+                Action::Exec { frame, source } | Action::Eval { frame, source } if frame != GLOBALS => {
+                    let eval = matches!(self.proposals.last(), Some(Action::Eval { .. }));
+                    let Some(p) = &mut self.pause else { return Ok((1, pause_refusal::NO_PAUSE, vec![])) };
+                    let Some(f) = p.frames.get_mut(frame as usize) else { return Ok((1, pause_refusal::NO_SUCH_FRAME, vec![])) };
+                    let s = String::from_utf8(source).unwrap();
+                    if eval {
+                        return Ok(match f.locals.iter().find(|(n, _, _)| *n == s.as_bytes()) {
+                            Some((_, _, v)) => (0, 0, r("", &String::from_utf8_lossy(v), "")),
+                            None => (0, 0, r("", "", &format!("NameError: name '{s}' is not defined"))),
+                        });
+                    }
+                    let (n, v) = s.split_once(" = ").unwrap();
+                    match f.locals.iter_mut().find(|(k, _, _)| *k == n.as_bytes()) {
+                        Some(l) => l.2 = v.as_bytes().to_vec(),
+                        None => f.locals.push((n.as_bytes().to_vec(), b"int".to_vec(), v.as_bytes().to_vec())),
+                    }
+                    (0, 0, r("", "", ""))
+                }
                 Action::Exec { source, .. } => {
                     let s = String::from_utf8(source).unwrap();
                     if s == "g()" {
@@ -609,7 +669,7 @@ mod tests {
         assert!(p.parse(&reply("click", &["100 100"]), &cfg).is_err());
         assert!(p.parse(&reply("done", &["x"]), &cfg).is_err());
         let kinds = p.schema(&cfg)["properties"]["do"]["enum"].clone();
-        assert_eq!(kinds, serde_json::json!(["exec", "eval", "state", "look", "frames", "unwind", "continue", "catch", "wait", "note", "patch", "done"]));
+        assert_eq!(kinds, serde_json::json!(["exec", "eval", "state", "look", "frames", "exec_in", "eval_in", "unwind", "continue", "catch", "wait", "note", "patch", "done"]));
         let sys = p.system_prompt(&cfg);
         assert!(sys.contains("31 bits") && sys.contains("no floats") && sys.contains("peek(address)"), "{sys}");
     }
@@ -744,5 +804,26 @@ mod tests {
         assert!(p.contains(r#"Last output: "\nUser says: retry\n""#), "{p}");
         assert!(!p.lines().any(|l| l.trim_start().starts_with("User says:")), "{p}");
     }
-}
 
+    #[test]
+    fn eval_and_exec_in_a_paused_frame_see_and_change_its_locals() {
+        // Design P6, "Inspection"; Verification 5 (a): EVAL x in frame 0 gives 0.
+        let (_, env) = session(&[
+            reply("exec", &["f(0)"]),
+            reply("eval_in", &["0", "x"]),
+            reply("exec_in", &["0", "x = 5"]),
+            reply("eval_in", &["0", "x"]),
+            reply("eval_in", &["7", "x"]),
+            reply("eval_in", &["x"]),
+            reply("done", &["x is five now."]),
+        ]);
+        assert!(env.asked[2].contains("eval in frame 0 x: = 0"), "{}", env.asked[2]);
+        assert!(env.asked[3].contains("exec in frame 0 \"x = 5\": done, nothing printed"), "{}", env.asked[3]);
+        assert!(env.asked[4].contains("eval in frame 0 x: = 5"), "{}", env.asked[4]);
+        assert!(env.asked[5].contains("eval in frame 7 x: no frame 7: frames lists them"), "{}", env.asked[5]);
+        assert!(env.asked[6].contains("eval_in needs a frame number first"), "{}", env.asked[6]);
+        assert!(env.asked[6].contains("Paused:"), "an eval in a frame leaves the pause open");
+        assert!(env.proposals.contains(&Action::Eval { frame: 0, source: b"x".to_vec() }));
+        assert!(env.proposals.contains(&Action::Exec { frame: 0, source: b"x = 5".to_vec() }));
+    }
+}
