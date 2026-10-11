@@ -81,3 +81,31 @@ export class Chord {
   /** Hold a key down, or let it go; true if it's held now. */
   holdToggle(k) { if (this.held.has(k)) { this.held.delete(k); return false; } this.held.add(k); return true; }
 }
+
+/** Keystrokes to the IIgs keyboard, whose latch holds one key. A burst
+ * (autocomplete, a paste) waits for each key to be read before the next,
+ * so none is lost. But as on a real keyboard, a key isn't held back
+ * forever: Ctrl-C goes straight in (a running program only looks for
+ * that), and a key left unread for `patience` frames is overwritten. */
+export class KeyFeeder {
+  constructor(patience = 30) { this.q = []; this.patience = patience; this.since = null; this.mods = null; }
+  push(b, m) { this.q.push({ b, m }); }
+  clear() { this.q.length = 0; this.since = null; this.mods = null; }
+  /** The next key to put in the latch now, if any. `waiting`: the last
+   *  one is still unread; `now`: a frame count. */
+  next(waiting, now) {
+    if (!this.q.length) return null;
+    const head = this.q[0];
+    const stale = this.since !== null && now - this.since >= this.patience;
+    if (waiting && head.b !== 0x03 && !stale) return null;
+    this.q.shift();
+    this.since = now;
+    this.mods = head.m;
+    return head;
+  }
+  /** The modifiers to hold for the key in the latch, or null once read. */
+  latchMods(waiting) {
+    if (!waiting) this.mods = null;
+    return this.mods;
+  }
+}

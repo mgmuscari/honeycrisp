@@ -20,7 +20,7 @@ cat > dist/web/RELEASE.md <<EOF
 
 ## What this is
 
-A static site: \`index.html\`, five ES-module scripts, a stylesheet, a favicon,
+A static site: \`index.html\`, six ES-module scripts, a stylesheet, a favicon,
 and \`pkg/\` (the emulator compiled to WebAssembly plus its JS glue). No server
 code, no build step on the host, no external requests: a Content-Security-Policy
 meta tag limits the page to its own origin. Visitors' ROMs and disk images are
@@ -53,6 +53,10 @@ firmware, assembled inside the wasm at startup. No Apple ROM is shipped.
   without clicking the screen first.
 - The console shows no errors; the network panel shows only the site itself.
 - Help → Where to Get ROMs and Software: the links open in new tabs.
+- On a phone: one column, the screen first, a key row under it. Tap
+  **keyboard**, type \`print(6*7)\` and Return: \`42\`. Tap ctrl then c at
+  the prompt: Threadsnake's KeyboardInterrupt. The Menu button opens the
+  menus as one sheet.
 
 ## Files (SHA-256)
 

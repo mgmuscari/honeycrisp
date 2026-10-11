@@ -217,8 +217,7 @@ async function powerOn() {
 }
 
 async function powerOff() {
-  keyq.length = 0;
-  inLatch = null;
+  keys.clear();
   if (!emu) return;
   for (const d of [0, 1]) if (!(await offerSave(d))) return;
   cancelAnimationFrame(raf);
@@ -753,23 +752,19 @@ function paintKeys() {
  * keyboard is a one-byte latch, so a burst (autocomplete, a paste) goes
  * out one key at a time as the guest reads them. The chord's modifiers
  * go with the key, and the one-shot ones let go after it. */
-const keyq = [];
-let inLatch = null; // the modifiers of the key the guest hasn't read yet
+const keys = new softkb.KeyFeeder();
 function sendKey(b) {
   if (!emu) return;
-  keyq.push({ b, m: chord.bits() });
+  keys.push(b, chord.bits());
   chord.resolve();
   paintKeys();
 }
 function feedKeys() {
-  if (inLatch !== null && !emu.key_waiting()) inLatch = null;
-  if (inLatch !== null) return;
-  if (keyq.length) {
-    const { b, m } = keyq.shift();
-    inLatch = m;
-    emu.set_modifiers(mods | m);
-    emu.key(b);
-  } else emu.set_modifiers(mods | chord.bits()); // armed and locked ones are held
+  const k = keys.next(emu.key_waiting(), stats.total);
+  if (k) { emu.set_modifiers(mods | k.m); emu.key(k.b); return; }
+  const held = keys.latchMods(emu.key_waiting());
+  // The latch's key keeps its modifiers until read; else the chord's are held.
+  emu.set_modifiers(mods | (held ?? chord.bits()));
 }
 /** Reset with the chord held through it (Control-Open-Apple-Reset). */
 function chordReset() {

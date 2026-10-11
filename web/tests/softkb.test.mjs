@@ -103,3 +103,37 @@ test("a long-pressed key is held down until tapped", () => {
 test("the modifier bits are the ADB's", () => {
   assert.deepEqual(MOD, { shift: 0x01, ctrl: 0x02, option: 0x40, cmd: 0x80 });
 });
+
+import { KeyFeeder } from "../www/softkb.js";
+
+test("a burst goes out one key at a time, each once the last was read", () => {
+  const f = new KeyFeeder();
+  f.push(0x41, 0); f.push(0x42, 0);
+  assert.deepEqual(f.next(false, 0), { b: 0x41, m: 0 });
+  assert.equal(f.next(true, 1), null, "A not read yet: B waits");
+  assert.deepEqual(f.next(false, 2), { b: 0x42, m: 0 });
+  assert.equal(f.next(false, 3), null, "empty");
+});
+
+test("Ctrl-C never waits: it goes straight to the latch, as a real keyboard's would", () => {
+  const f = new KeyFeeder();
+  f.push(0x0D, 0); f.push(0x03, 0x02);
+  f.next(false, 0); // Return, which a running program never reads
+  assert.deepEqual(f.next(true, 1), { b: 0x03, m: 0x02 }, "over the unread Return");
+});
+
+test("a key left unread is overwritten after a while, so nothing starves", () => {
+  const f = new KeyFeeder(30);
+  f.push(0x41, 0); f.push(0x42, 0);
+  f.next(false, 0);
+  assert.equal(f.next(true, 29), null, "still waiting");
+  assert.deepEqual(f.next(true, 30), { b: 0x42, m: 0 }, "a real keyboard would have replaced it by now");
+});
+
+test("the modifiers of the key in the latch are held until it's read", () => {
+  const f = new KeyFeeder();
+  f.push(0x41, 0x80);
+  f.next(false, 0);
+  assert.equal(f.latchMods(true), 0x80, "unread: Open-Apple still held");
+  assert.equal(f.latchMods(false), null, "read: let go");
+});
