@@ -1011,3 +1011,90 @@ fn a_catch_filter_pauses_at_the_raise_and_unwind_hands_it_on() {
     assert_eq!(er(11).output, b"again\n", "the re-raise of the same object didn't pause");
     assert_eq!(pauses.lock().unwrap().iter().filter(|p| p.is_some()).count(), 2);
 }
+
+/// Boot with a debugging card (DEBUG b0, `--agent-debug`) proposing
+/// `events` when attached; nothing attached yet.
+fn debugging(events: Vec<Event>) -> (Repl, Seen, Pauses) {
+    let mut r = Repl::boot().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let pauses = Arc::new(Mutex::new(Vec::new()));
+    let script = Script { out: events.into_iter().collect(), answer: vec![], seen: seen.clone() };
+    let card = Pythia::with_backend(4, Box::new(Pausing { script, pauses: pauses.clone() })).with_debugger(true);
+    r.m.sys.insert_card(4, Box::new(card));
+    r.exec("", 100).unwrap();
+    (r, seen, pauses)
+}
+
+const FIN_ZDIV: &str = "def f(x):\n    try:\n        return 1 // x\n    finally:\n        print('fin')\nf(0)\n";
+
+fn run_program(r: &mut Repl, src: &str) {
+    r.load_program(src).unwrap();
+    for c in b"run()\r" {
+        r.press(*c);
+    }
+    r.frames(60);
+}
+
+/// P6b (b), #41: with the debugger on and no session, a program's uncaught
+/// error pauses: the host hears PAUSED (trigger 1), the screen says so,
+/// and the guest waits (not at >>>), nothing unwound. Ctrl-C lets it go:
+/// the finally runs once, the error's line prints, >>>, and the pause
+/// closes. With the debugger off, the error just prints.
+#[test]
+fn an_uncaught_error_pauses_for_the_debugger_and_ctrl_c_lets_it_go() {
+    let (mut r, _seen, pauses) = debugging(vec![]);
+    run_program(&mut r, FIN_ZDIV);
+    let s = String::from_utf8_lossy(&r.m.sys.scc.b.tx).into_owned();
+    assert!(s.ends_with("Paused: ZeroDivisionError: integer division or modulo by zero in f, line 3 (F6: Pythia, Ctrl-C: let it go)\n"), "{s:?}");
+    assert!(!s.contains("fin"), "{s:?}");
+    assert_eq!(pauses.lock().unwrap().clone(), [Some(Pause { trigger: 1, frames: 2, line: 3,
+        class: b"ZeroDivisionError".to_vec(), message: b"integer division or modulo by zero".to_vec(), function: b"f".to_vec() })]);
+    r.press(3);
+    run_until(&mut r, 200, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
+    let tx = String::from_utf8_lossy(&r.m.sys.scc.b.tx).into_owned();
+    assert!(tx.ends_with("fin\nZeroDivisionError: integer division or modulo by zero\n>>> "), "{tx:?}");
+    assert_eq!(pauses.lock().unwrap().last(), Some(&None), "closed");
+    r.sync();
+    assert_eq!(r.exec("print(6 * 7)", 200).unwrap().text, "42\n");
+
+    let mut off = Repl::boot().unwrap();
+    off.m.sys.insert_card(4, Box::new(Pythia::new(4)));
+    off.exec("", 100).unwrap();
+    off.load_program(FIN_ZDIV).unwrap();
+    assert_eq!(off.exec("run()", 300).unwrap().text, "fin\nZeroDivisionError: integer division or modulo by zero\n");
+}
+
+/// P6b (b), #41, #15: F6 starts a session with the pause open (FRAMES, an
+/// EVAL in its frame); a session that ends leaves it open and the guest
+/// waits again; the next F6's unwind answers the STEER with empty data,
+/// closes the pause and ends the session, and the program's raise runs
+/// on to its line and >>>.
+#[test]
+fn f6_sessions_at_a_debugger_pause_and_an_unwind_that_ends_it() {
+    let ev = vec![Event::Propose(Action::Frames), Event::Propose(eval_at(0, "x")), Event::Propose(exec("y = 5")),
+        Event::Tokens { text: b"looked".to_vec(), last: true }, Event::Propose(unwind())];
+    let (mut r, seen, pauses) = debugging(ev);
+    run_program(&mut r, FIN_ZDIV);
+    r.m.sys.slots[4].as_mut().unwrap().request_attach();
+    run_until(&mut r, 3000, |r| String::from_utf8_lossy(&r.m.sys.scc.b.tx).contains("looked"));
+    r.frames(60);
+    let res = results(&seen);
+    let fr = FramesResult::decode(&res[0].2).unwrap();
+    assert_eq!((fr.trigger, fr.total, fr.frames[0].function.as_slice()), (1, 2, &b"f"[..]));
+    assert_eq!(ExecResult::decode(&res[1].2).unwrap().repr, b"0");
+    assert_eq!(ExecResult::decode(&res[2].2).unwrap(), ExecResult::default(), "an EXEC at the globals: the pause stays");
+    assert!(pauses.lock().unwrap().last().unwrap().is_some(), "still open after the session");
+    let tx = String::from_utf8_lossy(&r.m.sys.scc.b.tx).into_owned();
+    assert_eq!(tx.matches("(F6: Pythia, Ctrl-C: let it go)").count(), 2, "waiting again: {tx:?}");
+    assert!(!tx.ends_with(">>> ") && !tx.contains("fin\n"), "{tx:?}");
+    r.m.sys.slots[4].as_mut().unwrap().request_attach();
+    run_until(&mut r, 3000, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
+    let res = results(&seen);
+    assert_eq!((res[3].1, res[3].2.as_slice()), (0, &b""[..]), "the STEER: empty data, the program went on");
+    assert!(seen.lock().unwrap().contains(&Request::Cancel));
+    assert_eq!(pauses.lock().unwrap().last(), Some(&None));
+    let tx = String::from_utf8_lossy(&r.m.sys.scc.b.tx).into_owned();
+    assert!(tx.ends_with("fin\nZeroDivisionError: integer division or modulo by zero\n>>> "), "{tx:?}");
+    r.sync();
+    assert_eq!(r.exec("print(y)", 200).unwrap().text, "5\n");
+}

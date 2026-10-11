@@ -1058,7 +1058,7 @@ py_driver:
         .byte "                elif fr != 65535 and <py>(14, fr) is None:",10
         .byte "                    reply(seq, 1, '', 5)",10
         .byte "                elif k == 7:",10
-        .byte "                    if fr == 65535 and <py>(13):",10
+        .byte "                    if fr == 65535 and <py>(13) and not <py>(13)[4]:",10
         .byte "                        <py>(15, 0, seq)",10
         .byte "                    <py>(5, p[5:], seq, fr)",10
         .byte "                    reply(seq, 0, <py>(7, None))",10
@@ -1126,7 +1126,7 @@ py_driver:
         .byte "                n += 1",10
         .byte "        return chr(total & 255) + chr(total >> 8) + chr(n & 255) + chr(n >> 8) + g + rest",10
         .byte "    def frames():",10
-        .byte "        cls, msg, trig, total = <py>(13)",10
+        .byte "        cls, msg, trig, total, out = <py>(13)",10
         .byte "        head = f16(cls) + f16(msg) + chr(trig) + chr(total & 255) + chr(total >> 8)",10
         .byte "        room = 2031 - len(head)",10
         .byte "        body = ''",10
@@ -1150,7 +1150,7 @@ py_driver:
         .byte "            n += 1",10
         .byte "        return head + chr(n & 255) + chr(n >> 8) + body",10
         .byte "    def done():",10
-        .byte "        if <py>(13):",10
+        .byte "        if <py>(13) and not <py>(13)[4]:",10
         .byte "            <py>(15, 0, 0)",10
         .byte "        <py>(4)",10
         .byte "    def serve():",10

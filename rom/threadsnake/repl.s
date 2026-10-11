@@ -290,7 +290,27 @@ py_atprompt:
         lda f:pz_open           ; a pause open: the host hears it close
         beq @np                 ; (pause.s), and it unwinds below
         jsl px_close_note_l
-@np:    M8
+@np:    jsr py_endsess
+        lda f:pz_open           ; (Ctrl-C, the driver's error: any pause
+        beq @r                  ; is let go)
+        jml px_endunwind
+@x:     lda f:pz_open           ; a pause the session left open: one in
+        beq @r                  ; an EXEC unwinds now, quietly, then >>>;
+        lda f:px_old+CX_DRV+2   ; one outside a session waits again (#41)
+        bne @un
+        jml px_rewait
+@un:    jml px_endunwind
+@r:     rts
+
+; The return address that lands at >>> (rts, in $FE): the base frame's,
+; for a parked program run on outside a session (pause.s).
+ts_repl_ret: .word (ts_repl & $FFFF)-1
+
+; The session ends: the card hears CANCEL (so the host reports the end),
+; and $C02D is put back as the session found it.
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+py_endsess:
+        M8
         lda f:PY_IOSEL          ; (the window: slot 4's)
         lda #0                  ; page 0: the request
         sta f:PY_DEV+3
@@ -312,10 +332,7 @@ py_atprompt:
         M16
         lda #$0000
         sta f:py_live
-@x:     lda f:pz_open           ; a pause the session left open: it
-        beq @r                  ; unwinds now, quietly, then >>>
-        jml px_endunwind
-@r:     rts
+        rts
 ; CANCEL's frame: seq, op 3, flags (header version 1), no payload, the
 ; empty payload's CRC ($FFFF).
 py_cancel: .word $FFFF, $1003, 0, $FFFF

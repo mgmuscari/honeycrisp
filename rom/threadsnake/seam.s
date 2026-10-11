@@ -149,6 +149,8 @@ ts_puts_fd:
 ; Entry A16 I16; exit A16 I16; as the routine each calls.
         LONG gen_into_l, gen_into
         LONG vm_push_r0_l, vm_push_r0
+        LONG vm_vbl_l, vm_vbl
+        LONG py_endsess_l, py_endsess
         LONG vm_discard_l, vm_discard
         LONG ts_putname_l, ts_putname
         LONG str_cstr_l, str_cstr
@@ -301,5 +303,6 @@ ts_truth_l:
         LONG px_scan_l, px_scan
         LONG px_close_note_l, px_close_note
         LONG px_filter_l, px_filter
+        LONG px_debug_l, px_debug
         LONG px_frame_in_l, px_frame_in
         LONG px_frame_out_l, px_frame_out

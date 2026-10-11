@@ -59,7 +59,7 @@ px_scan:
         tax
         ldy #FR_PREV+2
         lda [p0],y
-        beq @no                 ; (the base: none)
+        beq @base
         cmp f:py_drv+2
         bne @up
         txa
@@ -67,6 +67,8 @@ px_scan:
         beq @bnd
         lda [p0],y
         bra @up
+@base:  lda f:py_drv+2          ; the base: the boundary when there's no
+        bne @no                 ; EXEC ((b): py_drv 0), else none
 @bnd:   lda p0                  ; the boundary
         sta f:pz_bnd
         lda p0+2
@@ -359,6 +361,20 @@ px_note:
         lda #PY_OP_PAUSED
         jmp mb_end
 PY_OP_PAUSED = $0B
+
+; A STEER's RESULT with no data (A: its seq): executed, value 0 (#15).
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+px_result_empty:
+        pha
+        jsr mb_begin
+        pla
+        jsr px_putw
+        lda #0
+        jsr mb_put
+        lda #0
+        jsr mb_put
+        lda #4                  ; RESULT
+        jmp mb_end
 
 ; The PAUSED note with no payload: the pause has closed.
 ; Entry A16 I16; exit A16 I16. A, X clobbered.
@@ -680,7 +696,8 @@ px_line:
 
 ; ---- <py>(PY_PAUSE) and <py>(PY_FRAME, i) ------------------------------------------
 
-; () None, or the open pause: (class, message, trigger, frames).
+; () None, or the open pause: (class, message, trigger, frames, outside
+; a session).
 py_pause:
         lda f:pz_open
         bne @open
@@ -723,7 +740,7 @@ py_pause:
         jsr px_hold_r0
         jsl ts_str_cap_l
         jsr px_hold_r0
-@tup:        lda #4
+@tup:        lda #5
         jsl tp_new_l
         jsr px_put2             ; (class, message: the two holds)
         lda f:pz_open
@@ -733,6 +750,16 @@ py_pause:
         jsr px_count
         ldy #20
         jsr px_tint
+        lda f:px_old+CX_DRV+2   ; outside a session ((b), (c): no EXEC)?
+        beq @out
+        lda #C_FALSE
+        bra @in
+@out:   lda #C_TRUE
+@in:    ldy #24
+        sta [p0],y
+        lda #$0000
+        ldy #26
+        sta [p0],y
         pla
         sta f:gc_tmpn
         jmp fc_p0_r0
@@ -1046,7 +1073,28 @@ py_steer:
         lda t0
         ror a
         pha
-        jsr px_close_note       ; PAUSED (closed), before any result
+        lda f:px_old+CX_DRV+2   ; a pause outside a session ((b), (c))?
+        bne @in
+        lda 1,s
+        jsr px_result_empty     ; the STEER's answer, empty: the program
+        jsr px_close_note       ; goes on; closed; the session ends
+        lda #$0000              ; (#15)
+        sta f:pz_open
+        sta f:pz_mode
+        jsl py_endsess_l
+        pla
+        pla
+        tax
+        lda #ts_stack           ; the program's run: its base frame's
+        tcs                     ; return lands at >>>
+        lda f:ts_repl_ret
+        pha
+        tsc
+        sta vm_s0
+        cpx #1
+        beq px_cont
+        brl px_unwind
+@in:        jsr px_close_note       ; PAUSED (closed), before any result
         lda #$0000
         sta f:pz_open
         lda f:bi_base           ; the driver's chain waits for the run's
@@ -1063,6 +1111,7 @@ py_steer:
         cmp #1
         bne px_unwind
 ; continue: the paused chain restored, None breakpoint()'s result.
+px_cont:
         jsr px_resume
         lda #C_NONE
         sta r0
@@ -1148,6 +1197,198 @@ bi_breakpoint:
         jmp px_pause_t
 @none:  jsl ret_none_l
         rts
+
+; ---- outside a session: (b), and (c) with the debugger on ---------------------------
+
+; Carry set when the card in slot 4 has the debugger on (DEBUG b0).
+; Entry A16 I16; exit A16 I16. A clobbered.
+px_debug:
+        M8
+        lda f:PY_C02D           ; (slot 4: the card, for the look)
+        pha
+        ora #$10
+        sta f:PY_C02D
+        lda f:PY_DEV+$F         ; ID: 'P'
+        cmp #'P'
+        bne @no
+        lda f:PY_DEV+PY_DEBUG
+        lsr a
+        bra @x
+@no:    clc
+@x:     pla
+        sta f:PY_C02D
+        M16
+        rts
+PY_DEBUG   = $B
+
+; Slot 4 the card's for a mailbox request outside a session, and back.
+; Entry A16 I16; exit A16 I16. A clobbered.
+px_card_on:
+        M8
+        lda f:PY_C02D
+        sta f:py_c2d
+        ora #$10
+        sta f:PY_C02D
+        M16
+        rts
+px_card_off:
+        M8
+        lda f:py_c2d
+        sta f:PY_C02D
+        M16
+        rts
+
+; Uncaught to the >>> statement's frame, the debugger on, no session
+; (trigger (b), unwind.s ex_pausing): the chain parked, then the wait.
+; Entry A16 I16 (from $FE). Never returns.
+px_pause_b:
+        phk
+        plb
+        ldx #$0000
+        jsr cx_park
+        lda f:ex_cur
+        sta f:px_old+CX_EXC
+        lda f:ex_cur+2
+        sta f:px_old+CX_EXC+2
+        lda #$0000
+        sta f:ex_cur
+        sta f:ex_cur+2
+        lda #2                  ; trigger 1 + 1
+; ...and a breakpoint() or a filter's raise outside a session (A: its
+; trigger + 1, the chain parked): the host told (PAUSED), the line, and
+; the wait (#41).
+px_pause_out:
+        sta f:pz_open
+        lda #ts_stack
+        tcs
+        jsr px_card_on
+        jsr px_note
+        jsr px_card_off
+; The pause's line on the screen, then the wait: Ctrl-C lets it go (the
+; raise carried on: its line, >>>); the card's attach request (F6) starts
+; serve() with the pause open; a session that ends with it still open
+; comes back here (repl.s py_atprompt). KILL resets the machine.
+; Entry A16 I16 (DBR = $FC). Never returns.
+px_rewait:
+        phk
+        plb
+        lda #ts_stack
+        tcs
+        jsr px_pline
+px_wait:
+        M8
+        lda f:$00C000           ; a key: Ctrl-C lets it go; the rest are
+        bpl @q                  ; dropped
+        sta f:$00C010
+        cmp #$83
+        beq @stop
+@q:     M16
+        lda f:kqhead            ; (the type-ahead queue: its head)
+        tay
+        and #$00FF
+        tax
+        tya
+        xba
+        and #$00FF
+        sta t3
+        cpx t3
+        beq @vbl
+        lda f:kqbuf,x
+        and #$007F
+        pha
+        txa
+        inc a
+        and #$000F
+        M8
+        sta f:kqhead
+        M16
+        pla
+        cmp #3
+        beq @stop16
+@vbl:   jsl vm_vbl_l            ; once a frame, the card: an attach?
+        bcc px_wait
+        M8
+        lda f:PY_C02D
+        pha
+        ora #$10
+        sta f:PY_C02D
+        lda f:PY_DEV+$A         ; ATTACH
+        lsr a
+        bcc @no
+        lda #0                  ; taken
+        sta f:PY_DEV+$A
+        pla
+        sta f:PY_C02D
+        M16
+        jml ts_serve_l          ; (unwind.s: serve() with the pause open)
+@no:    pla
+        sta f:PY_C02D
+        M16
+        bra px_wait
+@stop:  M16
+@stop16:
+        jsr px_card_on          ; let go: closed, then the raise runs on,
+        jsr px_close_note       ; quietly to its line, then >>> (the base
+        jsr px_card_off         ; frame's return lands there)
+        lda #ts_stack
+        tcs
+        lda f:ts_repl_ret
+        pha
+        jmp px_endunwind
+
+; "Paused: <class>: <message> in <function>, line <n> (F6: Pythia,
+; Ctrl-C: let it go)", or "Paused: breakpoint() in ..." (#41).
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+px_pline:
+        lda #s_paused-px_strs
+        jsr px_puts
+        lda f:px_old+CX_EXC
+        sta t0
+        lda f:px_old+CX_EXC+2
+        sta t0+2
+        bne @exc
+        lda #s_bp-px_strs
+        jsr px_puts
+        bra @in
+@exc:   jsr ex_print_line       ; (exc.s)
+@in:    lda #s_in-px_strs
+        jsr px_puts
+        lda #0
+        jsr px_frame
+        jsr px_fname
+        cmp #$FFFF
+        bne @nm
+        lda #s_mod-px_strs
+        jsr px_puts
+        bra @ln
+@nm:    jsl ts_putname_l
+@ln:    lda #s_line-px_strs
+        jsr px_puts
+        lda #0
+        jsr px_frame
+        jsr px_line
+        jsl ts_putdec_l
+        lda #s_keys-px_strs
+; The string at px_strs + A, to the screen.
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+px_puts:
+        tax
+@l:     lda f:px_strs,x
+        and #$00FF
+        beq @x
+        phx
+        jsl ts_putc_l
+        plx
+        inx
+        bra @l
+@x:     rts
+px_strs:
+s_paused: .byte "Paused: ",0
+s_bp:   .byte "breakpoint()",0
+s_in:   .byte " in ",0
+s_mod:  .byte "<module>",0
+s_line: .byte ", line ",0
+s_keys: .byte " (F6: Pythia, Ctrl-C: let it go)",10,0
 
 ; ---- CATCH filters (trigger 3) -------------------------------------------------------
 
@@ -1322,7 +1563,7 @@ px_bound:
         tax
         ldy #FR_PREV+2
         lda [p0],y
-        beq @no
+        beq @base
         cmp f:py_drv+2
         bne @up
         txa
@@ -1332,6 +1573,8 @@ px_bound:
 @up:    sta p0+2
         stx p0
         bra @l
+@base:  lda f:py_drv+2          ; (as px_scan's)
+        bne @no
 @bnd:   lda p0
         sta f:pz_bnd
         lda p0+2

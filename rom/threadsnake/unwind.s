@@ -171,10 +171,10 @@ ex_unwind:
 ; chain is parked and serve() runs on (px_pause). Else nothing.
 ; Entry A16 I16; exit A16 I16 (or never). A, X, Y, p2 clobbered.
 ex_pausing:
-        lda f:py_inexec
-        beq @x
         lda f:pz_open
         bne @x
+        lda vm_fp+2             ; (no frame: compiling at >>>)
+        beq @x
         lda f:pz_mode
         cmp #PZM_QUIET
         beq @x
@@ -185,7 +185,23 @@ ex_pausing:
         lda [p2],y
         and #EXF_NOPAUSE
         bne @x
-        jsl px_scan_l           ; (pause.s)
+        lda f:py_inexec
+        bne @a
+        ldy #EX_CLASS           ; (b): no session, the debugger on (the
+        lda [p2],y              ; card's DEBUG), not the user's own Ctrl-C:
+        cmp #C_EXC+4*EX_KBINT
+        beq @x                  ; uncaught to the >>> statement's frame
+        lda f:py_live           ; (py_drv 0: the boundary is the base)
+        bne @x
+        jsl px_debug_l
+        bcc @x
+        lda #$0000
+        sta f:py_drv
+        sta f:py_drv+2
+        jsl px_scan_l
+        bcc @x
+        jml px_pause_b
+@a:     jsl px_scan_l           ; (pause.s)
         bcc @x
         jml px_pause
 @x:     rts
