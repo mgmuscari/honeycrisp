@@ -422,6 +422,9 @@ override the looser wording above).**
    - **`<expr>` is evaluated in frame N's namespace before anything is
      discarded.** If it raises, nothing happens: the error is the STEER's
      result and the pause stays open.
+   - **Time:** each STEER starts a fresh 30 s EXEC limit, as each EXEC
+     does (mailbox #37). A steer is still bounded: every one is an audited
+     step within max_steps.
    - **`raise N e`:** e's context is the original exception, and its
      traceback starts at N. Uncaught, it's a new pause; the old one is
      closed.
