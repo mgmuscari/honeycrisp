@@ -1091,13 +1091,16 @@ px_endunwind:
 ; ---- the run's end ------------------------------------------------------------------
 
 ; The steer's run left the EXEC's code frame by a raise (ex_cur): its
-; line, printed (and so captured), ends the ExecResult.
+; line, printed (and so captured), ends the ExecResult. The user's
+; Ctrl-C (or KILL) is no result: the line, then >>> (vm_poll).
 ; Entry A16 I16 (from $FE). Never returns.
 px_trap_err:
         phk
         plb
         lda f:pz_mode
         cmp #PZM_QUIET
+        beq @quiet
+        lda f:py_inexec
         beq @quiet
         jsr pc_len              ; the error's line starts here
         sta f:py_errat

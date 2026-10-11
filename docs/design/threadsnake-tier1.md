@@ -341,6 +341,17 @@ it, not a second mechanism.
     generator becomes RuntimeError (PEP 479).
   - KeyboardInterrupt, RecursionError, MemoryError and TimeoutError become
     catchable.
+    - **As built:** all four are caught like any other exception, with one
+      exception: a **hard stop** (`EXF_HARD`, set by `vm_poll` through
+      `ex_hard`), which `ex_find` lets pass every except clause while
+      finallys and cleanups still run. Hard stops are KILL; the user's
+      Ctrl-C inside an agent's EXEC, EVAL or steer's run (the user wins
+      over the agent's `except:`); and an EXEC still running a second
+      (`PY_GRACE`) after its catchable 30 s TimeoutError, at every frame
+      from then on. A hard stop never pauses. The user's Ctrl-C in a
+      steer's run is never the steer's result (`px_trap_err`): `>>>`.
+    - A frame-mode EXEC stopped by its TimeoutError or by Ctrl-C keeps its
+      assignments, since FRAME_OUT's cleanup runs (#28.3).
   - `vm_discard` stays the one place that finishes generators on an
     unwind. **A caught raise finishes only the generators whose frames it
     unwinds,** chosen by `vm_fp`, just as it restores only the sorts it

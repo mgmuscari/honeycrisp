@@ -217,9 +217,11 @@ vm_poll:
         M8
         sta f:kqhead
         M16
-@break: lda #$0000              ; (never a Pythia EXEC's error: no result (T3-HOOK)
-        sta f:py_inexec         ; for it, mailbox #52)
-        ldx #e_interrupt & $FFFF
+@break: lda f:py_inexec         ; the user's Ctrl-C in an agent's code is a
+        sta f:ex_hard           ; hard stop (EXF_HARD, U3); never that (T3-HOOK)
+        lda #$0000              ; EXEC's error: no result for it (mailbox
+        sta f:py_inexec         ; #52)
+@int:   ldx #e_interrupt & $FFFF
         jmp ts_raise
 ; Nothing typed after a KILL has any effect beyond stopping the
 ; program. vm_poll only ever takes a Ctrl-C; if it ever takes another
@@ -233,7 +235,11 @@ vm_poll:
         lda f:kqtail
         sta f:kqhead
         M16
-        bra @break
+        lda #$0000              ; (a hard stop at every frame until the
+        sta f:py_inexec         ; reset)
+        inc a
+        sta f:ex_hard
+        bra @int
 @live:  M16
         lda f:py_inexec         ; an EXEC's or EVAL's code: 30 s at most
         beq @rx                 ; (PY_LIMIT frames, counted as VBL starts,
@@ -249,8 +255,15 @@ vm_poll:
         lda f:py_ticks
         inc a
         sta f:py_ticks
-        cmp #PY_LIMIT
-        bcs @late
+        cmp #PY_LIMIT           ; 30 s: a TimeoutError, which its code may
+        beq @late               ; catch; a second later, a hard stop at
+        bcc @rx                 ; every frame (EXF_HARD)
+        cmp #PY_LIMIT+PY_GRACE
+        bcc @rx
+        sta f:ex_hard
+        dec a                   ; (py_ticks stays there)
+        sta f:py_ticks
+        bra @late
 @rx:    rts
 @late:  ldx #e_timeout & $FFFF  ; (its result: ts_err_end's hook)
         jmp ts_raise

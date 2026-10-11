@@ -166,7 +166,8 @@ ts_vmreset:
         lda #$0000              ; (no Pythia EXEC runs)
         sta f:py_inexec  ; T3-HOOK
         sta f:ex_making         ; (no exception being made, no args given,
-        sta f:ex_arg            ; none being raised or handled)
+        sta f:ex_hard           ; none being raised or handled)
+        sta f:ex_arg
         sta f:ex_arg+2
         sta f:ex_cur
         sta f:ex_cur+2
@@ -565,9 +566,21 @@ ts_err_end:
         jsl ex_make_l
         lda #$0000
         sta f:ex_making
-        jmp ex_raise            ; (unwind.s)
+        lda f:ex_hard           ; a hard stop (vm_poll): marked so
+        beq @raise
+        lda #$0000
+        sta f:ex_hard
+        lda r0
+        sta p2
+        lda r0+2
+        sta p2+2
+        ldy #EX_FLAGS
+        lda #EXF_HARD+EXF_NOPAUSE
+        sta [p2],y
+@raise: jmp ex_raise            ; (unwind.s)
 @mem:   lda #$0000
         sta f:ex_making
+        sta f:ex_hard
         sta f:ex_arg
         sta f:ex_arg+2
         jsr ts_abandon

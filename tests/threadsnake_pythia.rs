@@ -825,3 +825,57 @@ fn a_comprehensions_variable_is_hidden_in_a_paused_frame() {
     assert_eq!(ExecResult::decode(&res[3].2).unwrap().error, b"NameError: name 'x' is not defined");
     assert_eq!(ExecResult::decode(&res[4].2).unwrap().repr, b"2");
 }
+
+/// U3: the user's Ctrl-C beats the agent's code: no except clause in an
+/// EXEC catches it (its finally runs), and the session ends as before.
+#[test]
+fn an_execs_except_never_catches_the_users_ctrl_c() {
+    let (mut r, seen, _audit) = driving(vec![exec("k = 1"),
+        exec("try:\n    while True:\n        pass\nexcept BaseException:\n    print('caught')\nfinally:\n    print('finally ran')")],
+        "pythia().serve()");
+    run_until(&mut r, 2000, |_| !results(&seen).is_empty());
+    r.frames(30);
+    r.press(3);
+    run_until(&mut r, 200, |r| screen(&r.m).iter().any(|l| l.contains("KeyboardInterrupt")));
+    let s = screen(&r.m).join("\n");
+    assert!(s.contains("finally ran") && !s.contains("caught"), "{s}");
+    assert_eq!(results(&seen).len(), 1, "no result for the interrupted EXEC");
+    assert!(seen.lock().unwrap().contains(&Request::Cancel));
+}
+
+/// U3: an EXEC's TimeoutError is caught once (its handler runs); code
+/// still running a second later is stopped for good, whatever it catches.
+#[test]
+fn a_caught_timeout_stops_the_exec_a_second_later() {
+    let (mut r, seen, _audit) = driving(vec![exec("k = 1"),
+        exec("try:\n    while True:\n        pass\nexcept TimeoutError:\n    print('late')\nwhile True:\n    try:\n        while True:\n            pass\n    except BaseException:\n        pass"),
+        eval("k")], "pythia().serve()");
+    run_until(&mut r, 2000, |_| !results(&seen).is_empty());
+    let mut n = 0;
+    run_until(&mut r, 2300, |_| { n += 1; results(&seen).len() >= 2 });
+    assert!((1800..1960).contains(&n), "stopped after {n} frames");
+    let er = ExecResult::decode(&results(&seen)[1].2).unwrap();
+    assert_eq!((er.output.as_slice(), er.error.as_slice()), (&b"late\n"[..], &b"TimeoutError: the exec ran past 30 s and was stopped"[..]));
+    run_until(&mut r, 2000, |_| results(&seen).len() >= 3);
+    assert_eq!(ExecResult::decode(&results(&seen)[2].2).unwrap().repr, b"1");
+}
+
+/// Mailbox #28.3: a frame-mode EXEC stopped by its TimeoutError, or by
+/// Ctrl-C, keeps the assignments it made (FRAME_OUT's cleanup runs):
+/// FRAMES shows them, and so does the paused frame's finally.
+#[test]
+fn a_stopped_frame_exec_keeps_its_assignments() {
+    let f = exec("def f(x):\n    try:\n        return 1 // x\n    finally:\n        print('x is', x)\n");
+    let ev = [f, exec("f(0)"), exec_at(0, "x = 5\nwhile True:\n    pass"), Action::Frames, exec_at(0, "x = 7\nwhile True:\n    pass")];
+    let (mut r, seen, _) = pausing(ev.into_iter().map(Event::Propose).collect(), "pythia().serve()");
+    run_until(&mut r, 6000, |_| results(&seen).len() >= 4);
+    let res = results(&seen);
+    assert!(ExecResult::decode(&res[2].2).unwrap().error.starts_with(b"TimeoutError"), "{:?}", res[2]);
+    let fr = FramesResult::decode(&res[3].2).unwrap();
+    assert_eq!(fr.frames[0].locals[0], (b"x".to_vec(), b"int".to_vec(), b"5".to_vec()), "after the TimeoutError");
+    r.frames(60);
+    r.press(3);
+    run_until(&mut r, 400, |r| screen(&r.m).iter().any(|l| l.contains("ZeroDivisionError")));
+    let s = screen(&r.m).join("\n");
+    assert!(s.contains("x is 7"), "after Ctrl-C: {s}");
+}

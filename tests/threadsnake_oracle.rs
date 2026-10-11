@@ -274,6 +274,28 @@ fn leaving_mid_sort_puts_the_list_back_once() {
     assert_eq!(r.exec("print(lst)", 200).unwrap().text, "[3, 1, 2, 5]\n");
 }
 
+/// U3: Ctrl-C raises a KeyboardInterrupt like any other: an except clause
+/// catches it and the program goes on; uncaught, every finally on the
+/// way runs once, then >>>.
+#[test]
+fn ctrl_c_is_caught_and_runs_every_finally_once() {
+    let mut r = Repl::boot().unwrap();
+    let press = |r: &mut Repl| {
+        for c in b"run()\r" {
+            r.press(*c);
+        }
+        r.frames(30);
+        r.press(3);
+        r.frames(10);
+    };
+    r.load_program("try:\n    while True:\n        pass\nexcept KeyboardInterrupt:\n    print('caught')\nprint('after')\n").unwrap();
+    press(&mut r);
+    assert_eq!(r.exec("print(1)", 400).unwrap().text, "caught\nafter\n>>> 1\n");
+    r.load_program("log = []\ndef f():\n    try:\n        while True:\n            pass\n    finally:\n        log.append('f')\ntry:\n    f()\nfinally:\n    log.append('module')\n").unwrap();
+    press(&mut r);
+    assert_eq!(r.exec("print(log)", 400).unwrap().text, "KeyboardInterrupt\n>>> ['f', 'module']\n");
+}
+
 /// A SyntaxError's text is compared by type only in the corpus, so the
 /// ones whose words matter (mailbox #40) are pinned here, word for word,
 /// as CPython 3.13 prints them.

@@ -48,7 +48,8 @@ One more item or character than that is `MemoryError`; CPython goes on.
 
 Pinned by `tests/threadsnake/memory.py`, `tests/threadsnake/strmax.py`,
 `tests/threadsnake/list_16383.py`, `tests/threadsnake/dict_5461.py`,
-`tests/threadsnake/repr_over_64k.py` and `tests/threadsnake/str_over_64k.py`.
+`tests/threadsnake/repr_over_64k.py`, `tests/threadsnake/str_over_64k.py` and
+`tests/threadsnake/try_memory.py` (a `MemoryError` caught).
 
 ## Strings are bytes
 
@@ -334,3 +335,8 @@ given to `run()` have no line limit. Pinned by `src/rom.rs`
   or from the type-ahead queue only when it is at the queue's head: if
   the Pythia agent has typed ahead, its Ctrl-C waits until the keys before
   it are consumed (which a program that never reads keys does not do).
+  An `except` clause catches it, as CPython's does, except inside a
+  Pythia agent's EXEC or EVAL (or a steer's run): there the user's
+  Ctrl-C is a hard stop that no `except` clause catches (a `finally`
+  still runs), and the session ends at `>>>`. KILL is a hard stop
+  everywhere.

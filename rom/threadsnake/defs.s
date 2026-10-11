@@ -268,7 +268,9 @@ PZM_QUIET  = 2                      ; the session ended: then >>>
 cp_scan    = cp_fspan + 4           ; trys.s cp_bound_now: per unit (cp_lvl),
                                     ; the last instruction it scanned to
                                     ; ($FFFF: none yet)
-TS_STATE_END = cp_scan + LN_UNITS*2
+ex_hard    = cp_scan + LN_UNITS*2   ; unwind.s: the next exception made is
+                                    ; a hard stop (EXF_HARD: vm_poll)
+TS_STATE_END = ex_hard + 2
         .assert mt_grid + MR_ROWS*MT_NAMES <= cp_kwtop, "the method grid runs into cp_kwn"
         .assert TS_STATE_END <= nm_text, "Tier 1's state runs into the name text"
         .assert nm_next + NM_MAX*2 <= lx_tok0, "the name chains run into Tier 1's state"
@@ -652,6 +654,10 @@ EX_FLAGS   = 24             ; EXF_* (not a cell)
 EX_SIZE    = 28             ; (a heap object's size is a multiple of 4)
 EXF_SUPPRESS = $0001        ; __suppress_context__
 EXF_NOPAUSE = $0002         ; let go from a pause: it never pauses again
+EXF_HARD   = $0004          ; a hard stop: no except clause catches it (a
+                            ; finally runs): KILL, the user's Ctrl-C in an
+                            ; agent's code, an EXEC still running 1 s past
+                            ; its TimeoutError
 ; the attribute names exceptions have (ex_anames)
 EA_ARGS    = 0
 EA_VALUE   = 1
@@ -783,6 +789,7 @@ MF_INDEX   = $0FFF          ; (the code object's constant index)
 PY_DEV     = $00C0C0        ; Pythia's registers, slot 4 (pythia.s)
 PY_STATUS  = PY_DEV         ; (b0: KILLED)
 PY_LIMIT   = 1800           ; an EXEC/EVAL's frames: 30 s (mailbox #61)
+PY_GRACE   = 60             ; then 1 s for its handlers, then a hard stop
 PY_MBOX    = $00C800        ; the mailbox window (slot 4 owns it after $C400)
 PY_IOSEL   = $00C400
 scc_bcmd   = $00C038        ; SCC channel B command (RR0 on read)

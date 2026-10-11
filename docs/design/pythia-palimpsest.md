@@ -183,7 +183,11 @@ As built (T2, after U3; `rom/threadsnake/pythia.s`, in bank `$FC`):
   and when `ask()` or `agent()` returns. While it runs, `vm_poll` reads
   the card's `KILLED` bit at every jump and call, so a KILL stops any
   code as Ctrl-C does (KeyboardInterrupt), even code that masks the
-  keyboard; the card then resets the machine (P2).
+  keyboard; the card then resets the machine (P2). Since U3 a KILL, and
+  the user's Ctrl-C in the agent's code, is a hard stop (`EXF_HARD`): no
+  `except` clause catches it, though a `finally` runs. An EXEC's 30 s
+  TimeoutError can be caught; code still running a second later gets a
+  hard one at every frame.
 - **EXEC/EVAL.** Their code is compiled with a closing `PYDONE`. From
   `<py>(EXEC)` to it, what the code prints is shown and also copied to a
   2,000-byte capture, and an error in it (its compile included) is its

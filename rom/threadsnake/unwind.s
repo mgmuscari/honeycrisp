@@ -19,8 +19,9 @@
 ; handler's PUSH_EXC saves the one before on the value stack and
 ; POP_EXCEPT puts it back, so every way out of a handler (the compiler's
 ; cleanup entries included) gives it back. A fresh raise's __context__
-; is it. Until U3, KeyboardInterrupt, RecursionError, MemoryError and
-; TimeoutError are never caught (they go straight to the uncaught end).
+; is it. A hard stop (EXF_HARD: KILL, the user's Ctrl-C in an agent's
+; code, an EXEC past its time) is caught by no except clause; finallys
+; and the compiler's cleanups still run.
 ; =====================================================================
 
 ; ---- raising -----------------------------------------------------------------
@@ -79,15 +80,6 @@ ex_unwind:
         phk
         plb
         jsr ex_pausing          ; (an agent's EXEC: a pause, P6)
-        jsr ex_class            ; (U3 makes these catchable)
-        cmp #C_EXC+4*EX_KBINT
-        beq @unc
-        cmp #C_EXC+4*EX_RECURSION
-        beq @unc
-        cmp #C_EXC+4*EX_MEMORY
-        beq @unc
-        cmp #C_EXC+4*EX_TIMEOUT
-        beq @unc
         lda vm_ip               ; the running frame's instruction
         sec
         sbc vm_bc
@@ -223,9 +215,16 @@ ex_class:
 
 ; Carry set and p2 = the entry of vm_co's exception table that the
 ; first is around instruction m0 (start <= m0 < end); t3 = where the
-; frame's stack starts (an offset in it). Carry clear when none is.
+; frame's stack starts (an offset in it). Carry clear when none is. A
+; hard stop (EXF_HARD) passes the except clauses by: the next entry
+; around m0 is the one around them (regions nest, the inner first).
 ; Entry A16 I16; exit A16 I16. A, X, Y, p2, t3 clobbered.
 ex_find:
+        jsr ex_class            ; (p2: ex_cur)
+        ldy #EX_FLAGS
+        lda [p2],y
+        and #EXF_HARD
+        pha                     ; 1,s: a hard stop
         ldy #CO_NLOCALS         ; the stack: after the locals and free
         lda [vm_co],y           ; variables
         and #$00FF
@@ -265,9 +264,18 @@ ex_find:
         adc #10
         sta p2
         bra @l
-@yes:   sec
+@yes:   lda 1,s
+        beq @hit
+        ldy #6                  ; its kind
+        lda [p2],y
+        and #$FF00
+        .assert EXK_EXCEPT = 0, "ex_find's kind test"
+        beq @n
+@hit:   pla
+        sec
         rts
-@no:    clc
+@no:    pla
+        clc
         rts
 
 ; Leave the running frame (not a generator's) for its caller, as
