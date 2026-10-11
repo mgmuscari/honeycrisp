@@ -439,6 +439,10 @@ override the looser wording above).**
        object itself (#70): once a `finally` has replaced the steer, a
        later `raise v.__context__` must not resurrect it. Ordinary
        handlers apply, its context is the original, and it may pause.
+     - An exception raised AND caught inside such a `finally` (or in a
+       callee of it) leaves the steer going, as in CPython a handled
+       exception doesn't disturb the one a `finally` runs for. Only an
+       exception that leaves the `finally` replaces the steer (#74).
      - The steer applies only to the token: landing (return/retry) and
        arrival (raise N) test that the exception in flight IS the token,
        so a replacing exception uncaught through N propagates as itself
@@ -766,9 +770,11 @@ token", hooks in `unwind.s`, `exc.s`, `repl.s`; the driver in
   let the token through untouched (#56.2).
 - **Known, consistent (#56.3):** a callee of a finally the token entered
   sees it as the exception being handled, and a bare raise there
-  continues the steer; a new exception raised and caught inside such a
-  finally still replaces it (the flight is over; the finally's end then
-  re-raises the original as an ordinary exception).
+  continues the steer. *Pending implementer2's P6c commit (#74):* a new
+  exception raised and caught inside such a finally leaves the steer
+  going. A fresh raise gives the token's flags back but keeps `st_act`;
+  END_FINALLY re-raising the token re-arms it; an explicit raise never
+  re-arms.
 - **The driver's check of raise's value** (#70.3): a class is made an
   instance and anything else that isn't an exception is the steer's
   TypeError, inside the driver's try, before anything is discarded:
