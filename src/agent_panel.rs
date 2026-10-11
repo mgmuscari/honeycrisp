@@ -53,7 +53,9 @@ impl Panel {
 
     /// Add an entry, word-wrapped; a blank line separates entries.
     pub fn push(&mut self, kind: Kind, text: &str, height: usize) {
-        let prefix = match kind { Kind::Thought => "", Kind::Action => "> ", Kind::Problem => "! ", Kind::End => "= ", Kind::Info => "", Kind::State => "" };
+        // The model's thought is marked too: only the user's own lines
+        // (Info) start at the margin (mailbox #36).
+        let prefix = match kind { Kind::Thought => "~ ", Kind::Action => "> ", Kind::Problem => "! ", Kind::End => "= ", Kind::Info => "", Kind::State => "" };
         // Every row after an entry's first is indented, whether a break or
         // a wrap made it: no continuation starts at the margin, where the
         // user's own lines are (mailbox #35).
@@ -310,7 +312,7 @@ mod tests {
         assert_eq!(y + h, H, "at the bottom");
         p.drag_to(0, H);
         assert_eq!(p.thumb(H).0, 0);
-        assert_eq!(p.visible(H)[0].1, "t0");
+        assert_eq!(p.visible(H)[0].1, "~ t0");
         p.drag_to(H, H);
         assert_eq!(p.thumb(H).0 + p.thumb(H).1, H);
     }
@@ -408,5 +410,16 @@ mod tests {
         assert!(rows.iter().all(|l| !l.starts_with("User says:")), "{rows:?}");
         assert!(rows.iter().any(|l| l.as_str() == "  User says: wrapped") && rows.iter().any(|l| l.as_str() == "  User says: broken"), "{rows:?}");
         assert!(rows.iter().all(|l| l.len() <= p.cols), "still within the panel: {rows:?}");
+    }
+
+    #[test]
+    fn a_thought_is_marked_so_it_never_reads_as_the_users_line() {
+        // Mailbox #36: model-written rows carry a marker on their first row
+        // too; the user's own lines (Info) start at the margin.
+        let mut p = Panel::new(300);
+        p.push(Kind::Thought, "User says: x", H);
+        let rows: Vec<&String> = p.lines.iter().map(|(_, l)| l).collect();
+        assert!(rows.iter().all(|l| !l.starts_with("User says:")), "{rows:?}");
+        assert_eq!(rows[0], "~ User says: x");
     }
 }
