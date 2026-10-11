@@ -48,3 +48,58 @@ test("the key row's keys are the desktop's bytes", () => {
   assert.deepEqual([SPECIAL.left, SPECIAL.right, SPECIAL.up, SPECIAL.down], [0x08, 0x15, 0x0B, 0x0A]);
   assert.equal(SPECIAL.ctrlc, 0x03);
 });
+
+import { Chord, MOD } from "../www/softkb.js";
+
+test("a tapped modifier is armed for the next key, then released", () => {
+  const c = new Chord();
+  c.tap("ctrl");
+  assert.equal(c.state("ctrl"), "once");
+  assert.equal(c.bits(), MOD.ctrl);
+  c.resolve(); // a key went out with it
+  assert.equal(c.state("ctrl"), "off");
+  assert.equal(c.bits(), 0);
+});
+
+test("tapped modifiers stack into one chord", () => {
+  const c = new Chord();
+  c.tap("ctrl"); c.tap("cmd");
+  assert.equal(c.bits(), MOD.ctrl | MOD.cmd, "Control-Open-Apple, for Reset or Esc");
+  c.resolve();
+  assert.equal(c.bits(), 0);
+});
+
+test("tapping an armed modifier again disarms it", () => {
+  const c = new Chord();
+  c.tap("option"); c.tap("option");
+  assert.equal(c.state("option"), "off");
+});
+
+test("a long-pressed modifier stays held across keys until tapped", () => {
+  const c = new Chord();
+  c.long("shift");
+  assert.equal(c.state("shift"), "locked");
+  c.resolve(); c.resolve();
+  assert.equal(c.bits(), MOD.shift, "still held");
+  c.tap("shift");
+  assert.equal(c.state("shift"), "off");
+});
+
+test("a locked modifier and a one-shot one: the key releases only the one-shot", () => {
+  const c = new Chord();
+  c.long("cmd"); c.tap("ctrl");
+  c.resolve();
+  assert.equal(c.bits(), MOD.cmd);
+});
+
+test("a long-pressed key is held down until tapped", () => {
+  const c = new Chord();
+  assert.equal(c.holdToggle("left"), true, "now held");
+  assert.deepEqual([...c.held], ["left"]);
+  assert.equal(c.holdToggle("left"), false, "released");
+  assert.deepEqual([...c.held], []);
+});
+
+test("the modifier bits are the ADB's", () => {
+  assert.deepEqual(MOD, { shift: 0x01, ctrl: 0x02, option: 0x40, cmd: 0x80 });
+});

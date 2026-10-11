@@ -200,6 +200,12 @@ body.mobile .keyrow .btn { min-width: calc(22 * var(--u)); height: calc(20 * var
 body.mobile .keyrow .btn.wide { min-width: calc(60 * var(--u)); }
 #win-machine:not(.running) .keyrow .btn { opacity: .35; pointer-events: none; }
 body.mobile.typing .strip { display: none; }
+/* Chords: armed for the next key (inverted), or locked/held down (inverted,
+   ringed). Long-press shows it's being held before it locks. */
+body.mobile .keyrow .btn { -webkit-touch-callout: none; }
+.keyrow .btn.locked { background: #000; box-shadow: 0 0 0 var(--u) #fff, 0 0 0 calc(2.5 * var(--u)) #000; }
+.keyrow .btn.locked canvas.px { filter: invert(1); }
+.keyrow .btn.pressing { outline: var(--u) dashed #000; outline-offset: calc(2 * var(--u)); }
 
 /* The menu bar becomes one Menu button; its menus open as one sheet. */
 body.mobile .menu-toggle { display: flex; align-items: center; padding: 0 calc(5 * var(--u)); }
