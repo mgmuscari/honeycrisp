@@ -440,6 +440,18 @@ override the looser wording above).**
      an empty-data steer result as terminal: Done, "the program went on".
      If the program pauses again, the panel offers F6 again. For (a)
      pauses this doesn't arise: an unwind resumes the old `serve()`.
+   - **Breakpoints:** Ctrl-C at a `breakpoint()` pause raises
+     KeyboardInterrupt from the `breakpoint()` call (R2: the user wins).
+     `unwind` isn't offered for a breakpoint pause, since there's no raise
+     to continue; `continue` is the steer there.
+   - **What F6 asks:** the pause session's goal depends on the trigger.
+     For an uncaught error: explain it. For a breakpoint: show the state
+     there. For a catch-filter raise: explain the raise a handler would
+     catch.
+     - F6's default is explain-only, and the pause stays open for Ctrl-C.
+     - While a pause is open, the panel's message path stays open too. Her
+       typed message joins the pause summary as the goal, so "fix it and
+       retry" steers when she asks for it, and only then (mailbox #16).
    - **Ordering:** the driver sends the PAUSED open before the RESULT that
      says PAUSED, and the PAUSED close before the RESULT of whatever ended
      the pause. The host's pause state (the card's, from PAUSED) is then
