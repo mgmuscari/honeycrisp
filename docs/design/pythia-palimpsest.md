@@ -458,8 +458,10 @@ override the looser wording above).**
    - Only an EXEC at frame $FFFF unwinds an open pause; an EVAL at $FFFF
      doesn't.
    - **A steer of a (b) or (c) pause ends that F6 session** (mailbox #15).
-     The driver answers the STEER (empty data), sends the PAUSED close,
-     then ends the session as `serve()` does at `>>>`. The profile treats
+     The driver sends the PAUSED close, answers the STEER (empty data),
+     then ends the session as `serve()` does at `>>>`. That follows the
+     general ordering rule: the close always comes before the RESULT that
+     ends the pause (mailbox #49). The profile treats
      an empty-data steer result as terminal: Done, "the program went on".
      If the program pauses again, the panel offers F6 again. For (a)
      pauses this doesn't arise: an unwind resumes the old `serve()`.
