@@ -1901,6 +1901,51 @@ fn p4_the_agent_defines_and_calls_a_function_on_palimpsest() {
     assert!(asked[2].contains("eval f(21): = 42"), "{}", asked[2]);
 }
 
+/// The training log (agent logging) on a real Palimpsest run: one JSONL
+/// file per run whose calls are the model's exact turns, ready to train on
+/// (system, user, assistant), ending with how the run ended. The API key
+/// is in the backend for every request and never reaches the log.
+#[test]
+fn an_agent_run_writes_a_training_log_without_the_api_key() {
+    let _serial = serial();
+    use honeycrisp::pythia_host::{start_palimpsest, Attach};
+    use honeycrisp::slot::pythia::http::Http;
+    let reply = |d: &str, input: &[&str]| serde_json::json!({"thought": "t", "do": d, "input": input}).to_string();
+    let replies = vec![reply("exec", &["print(6 * 7)"]), reply("done", &["It printed 42."])];
+    let (url, _got) = scripted_server(replies.clone());
+    let dir = std::env::temp_dir().join(format!("honeycrisp-training-log-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let http = Http::new(&url, "some/model").with_palimpsest().with_api_key("sk-or-v1-SECRET-KEY").with_log_dir(&dir);
+    let end = http.session_end();
+    let mut m = Machine::new(honeycrisp::rom::image().unwrap(), 18);
+    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http))));
+    m.reset();
+    let mut watch = start_palimpsest(&mut m, 4, "print six times seven");
+    let t = std::time::Instant::now();
+    while end.lock().unwrap().is_none() {
+        assert!(t.elapsed().as_secs() < 60, "no end");
+        m.run_frame();
+        assert!(!matches!(watch.tick(&mut m, 4), Attach::Abandoned));
+    }
+    let logs: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|x| x == "jsonl")).collect();
+    assert_eq!(logs.len(), 1, "one run, one file: {logs:?}");
+    let text = std::fs::read_to_string(&logs[0]).unwrap();
+    assert!(!text.contains("SECRET"), "the API key never reaches the log");
+    let lines: Vec<serde_json::Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let kinds: Vec<&str> = lines.iter().map(|v| v["type"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["start", "call", "call", "end"]);
+    assert_eq!((lines[0]["model"].as_str(), lines[0]["target"].as_str(), lines[0]["goal"].as_str()), (Some("some/model"), Some("palimpsest"), Some("print six times seven")));
+    for (call, want) in lines[1..3].iter().zip(&replies) {
+        let msgs = call["messages"].as_array().unwrap();
+        assert_eq!(msgs.iter().map(|m| m["role"].as_str().unwrap()).collect::<Vec<_>>(), ["system", "user", "assistant"]);
+        assert_eq!(msgs[2]["content"].as_str(), Some(want.as_str()), "the model's turn, exactly");
+        assert!(msgs[1]["content"].as_str().unwrap().contains("print six times seven"), "the user turn carries the goal");
+    }
+    assert!(lines[2]["messages"][1]["content"].as_str().unwrap().contains("42"), "the second turn saw the first one's output");
+    assert_eq!((lines[3]["state"].as_str(), lines[3]["why"].as_str()), (Some("Done"), Some("It printed 42.")));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// P4 live (design Verification 3): a real model on Palimpsest, given "define
 /// fib and print fib(15)". PYTHIA_URL / PYTHIA_MODEL / PYTHIA_API_KEY as for
 /// the desktop.
