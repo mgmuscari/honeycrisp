@@ -466,10 +466,11 @@ it, not a second mechanism.
   arrives when that frame returns. Native helpers (`ts_binary`,
   `ts_print_value`, `str()`) never call Python code. Printing and `str()` of
   an instance go through a bytecode path that calls `__str__`/`__repr__` as a
-  frame. The `cap_buf` capture becomes a stack of capture regions so that
-  nested `str()` works. The capture shares bank `$04` with the compiler, so
-  a `__repr__` that calls `run()` (or, in T6, imports) while a capture is
-  open stops with a SystemError rather than compile over it.
+  frame. **No frame ever runs with a capture open** (mailbox #5.2, option
+  (a); this replaces the capture stack first written here): printing or
+  `str()` of a container holding an instance goes wholly to a prelude
+  slow path that builds the string in bytecode, so nested `str()` needs
+  no stack, and nothing can compile over an open capture.
 - **STATE's bounded repr (from Pythia P3, mailbox #63):** `calls.s`
   `ts_brepr` prints natively into the capture's last 60 bytes and leaves
   by resetting S (`br_cut`), so it can never run a frame: an instance
@@ -482,12 +483,20 @@ it, not a second mechanism.
   tuple at `bi_base`+4, `calls.s`), so a T4 restart of a builtin called
   through it must accept that shape, and the restart record's X is
   CALL_EX's operand length, not `bi_rs_set`'s hard-coded 2.
-- **Inside native loops:** the same instance check is in `ts_binary`'s
-  generic path, because `ts_eq` and `ts_cmp` call it from native loops
-  (`seq_lex`, `seq_eq`, sorting) where no opcode handler is involved. There
-  it leaves through `ts_frame_needed`, which abandons the native work, runs
-  the method as a frame, and reruns the recorded operation on a slow path
-  (the choke points and the restart record, `rom/threadsnake/containers.s`).
+- **Inside native loops** (mailbox #4.1): native callers reach equality
+  through `ts_eq` directly, not through `ts_binary`. They are `seq_eq`,
+  hash lookup (`hash.s`), `dicts.s` and the list methods. So the instance
+  checks sit at the choke points (containers.s's header):
+  - `ts_eq`/`eq_other` for equality;
+  - `ts_binary` for ordering (`ts_cmp`) and arithmetic;
+  - `ts_hash` (hash.s);
+  - `ts_print_repr` (objects.s).
+
+  There an instance leaves through `ts_frame_needed`. It runs no dunder:
+  it abandons the native work and **redirects** the operation recorded at
+  `rs_ip` to a prelude function that does the whole operation in bytecode
+  and calls the dunders itself, as `gen_opcall` (gens.s) does (mailbox
+  #5.1).
 - **Builtin types in the hierarchy (from T1 U11c):** builtin types are
   type cells today (immediates: `int`, `list`, ... and `C_TYPEX` cells),
   and `isinstance` special-cases bool as an int. With classes, isinstance
@@ -497,8 +506,9 @@ it, not a second mechanism.
   objects and builtin type cells must both be accepted wherever a class
   is expected: bases, isinstance's second argument, and `type()`.
 - **REPL line history (Maddy, 2026-10-11).** At `>>>` and `...`, Up
-  ($8B) recalls the previous entered line and Down ($8A) goes forward
-  again, like CPython's readline:
+  ($8B as GETLN reads it) recalls the previous entered line and Down
+  ($8A) goes forward again, like CPython's readline. GETLN drops both
+  today (`cmp #$A0`/`bcc @key`, rom/palimpsest.s `getln1`).
   - It keeps the last **10** lines, oldest dropped, in RAM (not the ROM,
     not the heap: a fixed ring outside the GC).
   - A recalled line replaces the line being typed and can be edited
@@ -506,13 +516,356 @@ it, not a second mechanism.
   - The lines of a block are recalled one at a time, as CPython does.
   - Blank lines and immediate repeats aren't stored.
   - What goes in: every line entered at the prompt through GETLN
-    (`palimpsest.s` `getln`, reached by `bridge.s` `br_getlnp`). That
+    (`rom/palimpsest.s` `getln`, reached by `bridge.s` `br_getlnp`). That
     includes keys an agent types in Keyboard mode. A Pythia EXEC never
     goes through GETLN, so it doesn't.
   - The ring survives an error and a Ctrl-C, but not a reset.
   - Verification: type 12 lines, then Up ×10 recalls them newest first,
     and an 11th Up stays on the oldest. Up, edit, Return runs the edited
-    line. A headless test drives it with `--type` and `\x8B`.
+    line. A headless test drives it with `--type` and `\x0B` (Up) and
+    `\x0A` (Down): `--type` sends UTF-8, so `\x8B` would type $C2 first,
+    and the key path ORs in $80 (mailbox #4.2).
+
+#### T4 plan (2026-10-11, after T3's review)
+
+**How a dunder runs, as T4 builds it.** Two paths, and no third:
+
+1. **At an opcode** (`a + b`, `x.p` for a property, `for x in obj`,
+   `if obj:`, `obj[i]`, `C(...)`): the handler finds the method on the
+   operand's class and pushes its frame with the operands as its
+   arguments. A new frame field, **FR_KIND**, says how that frame's
+   return is delivered (FRK_*): plain (push it), INIT (it must be None;
+   the instance already sits in the callee's slot), BINOP (NotImplemented
+   goes on to the reflected method, then TypeError), BOOL, STR, ITER (the
+   result's type is checked), NEXT (a value for FOR_ITER; a StopIteration
+   leaving the frame ends the loop) and DROP (`__setitem__`'s None goes).
+   The operands a continuation needs stay on the caller's stack, and the
+   caller's FR_IP stays at the op for the kinds that continue it, as
+   `gen_opcall` (gens.s) does. **No helper frame on these paths:** a
+   dunder costs one Python frame, as in CPython, so the recursion limit
+   counts the same (a 500-deep `__add__` chain is 500 frames, not 1,000).
+   - **One place post-processes a dunder's result** (mailbox #5.1):
+     `dn_ret` (dunders.s), which `op_return` reaches when FR_KIND isn't
+     zero. It handles:
+     - NotImplemented going on to the reflected op;
+     - `!=` falling back to `__eq__`;
+     - the type checks on what `__bool__`, `__len__`, `__hash__`,
+       `__str__`/`__repr__` and `__iter__` return;
+     - `__init__` returning None.
+
+     A P6 `return N v` steer delivers through it too.
+   - `vm_push` zeroes FR_KIND (or sets the one asked for), `op_return`
+     tests it. It is the only hot-path change, measured in U3.
+   - A dunder that is a generator function (`__iter__` with `yield`)
+     returns its generator through `gen_make`, which delivers by the
+     same kind.
+   - The unwinder (`ex_unwind`, unwind.s) leaves a NEXT frame as it
+     leaves a generator's (`gen_leave`): a StopIteration there ends the
+     caller's loop.
+   - Pythia's `return N v` on a dunder frame delivers through its kind;
+     `retry N` reruns the frame. Both are pinned in the unit that adds
+     the kind.
+2. **Inside a native loop:** the choke points (mailbox #4.1) are:
+   - `ts_eq`/`eq_other` for equality, which `seq_eq`, hash lookup,
+     `dicts.s` and the list methods reach directly;
+   - `ts_binary` for ordering and arithmetic;
+   - `ts_hash`;
+   - `ts_print_repr`.
+
+   An instance there leaves through `ts_frame_needed` (containers.s),
+   which runs no dunder (mailbox #5.1):
+   - It abandons the native work (`ts_abandon`, which also drops the
+     capture).
+   - It **redirects** the op recorded at `rs_ip` to a prelude function,
+     compiled on first use (`gn_load`, mailbox #78), on the operands in
+     their place (`gen_opcall`'s shape, gens.s). That function does the
+     whole operation in bytecode, so its `x == y` and `str(x)` run by
+     path 1.
+   - **One table** maps `rs_op` to PL_*. An `.assert` checks that every
+     `rs_set` site has an entry, as `bi_genpl`'s does.
+   - An operation that isn't restartable either becomes restartable (U9
+     makes `print` build all its output in the capture first), or
+     classifies at entry. What is left meets the loud SystemError
+     (`e_frame0`), and each such case is a pinned deviation.
+
+**Lookups.** A dunder is found by its class. Each class keeps a mask of
+the dunders its MRO defines, so a native "does type(a) have `__add__`?"
+is a bit test. Assigning or deleting a dunder attribute on any class
+bumps a global epoch, and a mask older than the epoch is recomputed when
+next read. The dunder names are interned at boot, in a fixed order (like
+`mt_names`, objects.s).
+
+**No frame runs with a capture open** (mailbox #5.2, option (a)).
+Path 1 never opens a capture (TSF_CAPTURE, cap_buf), and path 2 drops it
+when it abandons. Printing or `str()` of a container holding an instance
+goes wholly to a prelude function that builds the string in bytecode. So
+nested `str()` needs no capture stack, and the capture-during-compile
+guard is moot. A capture open when a dunder's frame is pushed is a
+SystemError, checked in the dunder call, not in `vm_push`. `ts_brepr` is
+untouched: an instance with `__repr__` shows there as `<C object>`
+(calls.s, mailbox #63/#69).
+
+**Bank budget.** In `$FE` go only FR_KIND (`vm_push`, `op_return`), the
+instance checks in the handlers' slow paths, and instance attribute
+hits (a dict lookup: the hot core stays in `$FE`, Banks). Everything
+else is new cold code in `$FC` (`classes.s`, `dunders.s`), behind
+THUNK/LONG. A unit that would take `$FE` past 61,440 bytes stops and asks
+the lead.
+
+**Units:**
+- **T4-0. Baselines.** Measured at `d6b24a2`, before any T4 code. Frames
+  for: while, for, call, kw call, append, str methods, `dict.get`,
+  `sorted`, keyed sort, and the min/max/… round, plus boot frames and
+  `$FE`/`$FD`/`$FC` bytes. One docs commit adds them as a table under
+  this plan. Every later unit's commit gives its change against it.
+- **U1. REPL line history.**
+  - A GETLN with history, `getlnh`, in `bridge.s`'s free span. `br_atline`
+    uses it on both of its paths (with a card, and without). `getln1`
+    stays as it is for the monitor's `*`.
+  - Up ($8B) and Down ($8A): erase the typed line (`getln1`'s own
+    backspace sequence), copy the ring's line into `inbuf`, echo it, go on
+    editing.
+  - Return stores the line unless it is blank or the same as the newest.
+  - The ring holds 10 lines of up to 254 bytes, plus its head, count and
+    cursor, in a bank `$00` span. The unit proves nothing else uses that
+    span (palimpsest.s, the bridge, Threadsnake's map, `rom.rs`) and
+    asserts it.
+  - It's cleared at `ts_cold` (reset), not at `ts_repl`.
+  - RED: `repl_history_recalls_the_last_ten_lines_newest_first` (Rust,
+    `Repl::type_line` with `\x0B` and `\x0A`, which KEYIN reads as $8B and
+    $8A, mailbox #4.2): 12 lines, 10 Ups, an 11th Up stays on the oldest. Plus `an_edited_recall_runs_as_edited` and
+    `history_survives_an_error_and_ctrl_c`.
+- **U2. The class statement.**
+  - `class C:` / `class C(B):` compile like CPython's `__build_class__`.
+    The bases are evaluated first. The body is a function unit of a new
+    kind, CU_CLASS, called with a fresh dict as its namespace. Its names
+    go through three new opcodes, LOAD_NAME, STORE_NAME and DELETE_NAME:
+    the namespace, then globals, then builtins.
+  - `__module__` and `__qualname__` are stored first. The body returns
+    the namespace, and a hidden builtin, `<mkclass>(name, bases, ns)`,
+    makes the class.
+  - Functions nested in a class body don't see its names (closures.s
+    skips CU_CLASS scopes). `__qualname__` is `C.f`, without `<locals>`
+    (`fn_qual`).
+  - A new heap type, TY_CLASS: name, bases, MRO (a tuple), dict, dunder
+    mask and epoch. The GC marks it (`gc_scans`).
+  - `object` becomes a builtin.
+  - `C.x`, `C.x = v` and `del C.x`. `repr(C)` is `<class '__main__.C'>`.
+    `type(C)` is `type`. `C.__name__`, `C.__qualname__`, `C.__bases__`.
+  - A REPL `class` block ends as a `def` block does.
+  - TS_BC_VERSION goes up.
+  - RED: `class_basic.py`'s first half: a class with attributes and a
+    body that loops and deletes a name.
+- **U3. Instances, methods, `__init__`.**
+  - A new heap type, TY_INST: its class and its attribute dict (0 until
+    the first attribute).
+  - LOAD_ATTR, STORE_ATTR, DELETE_ATTR and LOAD_METHOD on an instance:
+    the instance dict, then the MRO's dicts. A function found on the class
+    binds: TY_BOUND with a function at +4 (`mt_call_bound` pushes its
+    frame).
+  - Calling a class makes the instance in the callee's slot and runs
+    `__init__` with kind INIT. This lands FR_KIND, and the call and return
+    benchmarks are measured against T4-0.
+  - CPython's errors word for word:
+    - `'C' object has no attribute 'z'`
+    - `C() takes no arguments`
+    - `__init__() should return None, not 'int'`
+    - the bound method's binding errors
+  - `<__main__.C object at 0x…>` (an address, as CPython's; corpus
+    programs don't print one).
+  - RED: `class_basic.py` (the Verification table's first test):
+    `class P: def __init__…`, methods, attribute errors.
+- **U4. Inheritance.**
+  - C3 linearization in `<mkclass>`, with CPython's "Cannot create a
+    consistent method resolution order (MRO)" TypeError. `__mro__` and
+    `C.mro()`.
+  - The builtin hierarchy becomes data (bool → int → object, every
+    builtin → object, the exception classes' `ex_parent`), read by the one
+    walk `is_check` and `ex_subclass` share.
+  - `issubclass` becomes a builtin. Heap classes and type cells are
+    accepted as bases, as isinstance's second argument (and in tuples),
+    and from `type()`.
+  - `type(name, bases, dict)` goes through `<mkclass>`.
+  - Builtin bases other than `object` and the exception classes: U17.
+  - RED: `class_mro_diamond.py` (Verification: MRO on a diamond, plus a
+    C3 failure and isinstance/issubclass across it).
+- **U5. `super()`.**
+  - Zero-argument `super()` uses an implicit `__class__` cell. Any
+    function in a class body that names `super` or `__class__` gets it as
+    a free variable (closures.s). The class unit makes the cell, passes it
+    in the namespace (`__classcell__`), and `<mkclass>` fills it.
+  - `super(C, obj)` takes two arguments. A new type, TY_SUPER, follows
+    the MRO past C for LOAD_ATTR and LOAD_METHOD.
+  - CPython's errors: "super(): no arguments", "super(): __class__ cell
+    not found".
+  - RED: `class_super.py`: a cooperative diamond `__init__` chain
+    printing its order.
+- **U6. Decorators on classes and methods.**
+  - `cp_decorated` accepts `class`.
+  - `staticmethod`, `classmethod` and `property` (with `.setter` and
+    `.deleter`) are builtins making a descriptor object (one heap type,
+    TY_DESCR, with a kind).
+  - A property's getter runs as a plain-kind frame from LOAD_ATTR, its
+    setter with DROP from STORE_ATTR.
+  - Data descriptors win over the instance dict, as in CPython.
+  - RED: `class_decorators.py`.
+- **U7. Arithmetic dunders.**
+  - `NotImplemented` becomes a builtin (an immediate).
+  - `op_binary`'s slow path meets an instance and runs `__add__` … `__or__`
+    (B_ADD..B_MOD, B_POW..B_OR) with kind BINOP:
+    - the reflected method next on NotImplemented;
+    - a subclass's reflected method first, when it overrides;
+    - `__iadd__` and the rest for the augmented forms, falling back to
+      the plain ones;
+    - CPython's "unsupported operand type(s)" when all decline.
+  - `__neg__`, `__pos__` and `__invert__`.
+  - RED: `dunder_add.py` (`__add__`/`__radd__`, NotImplemented, the
+    subclass rule, `+=`), and
+    `a_500_deep_add_chain_leaves_the_native_stack_flat` in
+    `threadsnake_oracle.rs`, after the 500-deep raise test (Verification:
+    the native stack the same as without).
+- **U8. Comparisons and `in`.**
+  - `__eq__`, `__ne__`, `__lt__`, `__le__`, `__gt__` and `__ge__`, with
+    CPython's reflection (lt ↔ gt). Default `__eq__` is identity, and
+    default `__ne__` inverts `__eq__`.
+  - Comparing two instances that don't order gives CPython's "'<' not
+    supported between instances of 'A' and 'B'".
+  - `in` and `not in`: `__contains__`, else `__iter__` (path 1 through
+    `<in>`/`<notin>`, which gens.s already has).
+  - RED: `dunder_compare.py`.
+- **U9. `__str__` and `__repr__`.**
+  - `str(x)`, `repr(x)` and the REPL's echo run them with kind STR (a
+    non-str result is a TypeError). Defaults: `__str__` is `__repr__`.
+  - **`print` becomes restartable** (RS_CALL+BI_PRINT): it builds all its
+    output, separators and end included, in the capture, then writes it
+    out. So an argument that needs a frame abandons it before anything
+    shows, and it is redirected to a prelude `<print>` (#5.1).
+  - Nested `str()` inside `__str__` works, with no capture stack (#5.2).
+  - RED: `dunder_str.py` (Verification: `__str__` in print and nested
+    `str()`), with #5.2's pins: a `__repr__` that catches `int('x')`
+    inside, and `print(str([A(), 1]))` printing `[A, 1]`.
+- **U10. The iteration protocol.**
+  - GET_ITER runs `__iter__` (ITER kind). FOR_ITER over an instance
+    iterator runs `__next__` (NEXT kind). `iter()` and `next()` too.
+  - A native consumer given an instance iterable goes through `<via>`
+    as a generator does: `gs_scan`'s test becomes "not natively
+    iterable". That covers `list(x)`, `tuple(x)`, `sorted(x)`, `sum(x)`,
+    unpacking, `*x` and `yield from`.
+  - RED: `dunder_iter.py` (Verification: `__iter__` in `for`), including
+    an `__iter__` that is a generator function and a StopIteration from
+    `__next__` mid-loop.
+- **U11. The container and call protocols.**
+  - `__len__` (`len()`, truth). `__bool__` (BOOL kind, CPython's
+    "__bool__ should return bool"). `__getitem__`, `__setitem__` and
+    `__delitem__` (SUBSCR, STORE_SUBSCR and DELETE_SUBSCR; DROP for the
+    last two). `__call__`.
+  - Truth in native loops (`any`, `all`, `filter`) goes through path 2.
+  - RED: `dunder_container.py`.
+- **U12. Path 2 for comparisons and reprs.**
+  - Each runs as a prelude function:
+    - list and tuple `==`/`<`… holding instances (`<seqeq>`, `<seqcmp>`)
+    - `repr()`/`str()` of a container holding an instance with
+      `__repr__` (`<repr>`, with the `[...]` self-reference rule
+      `rp_head` keeps natively)
+    - `list.index`, `list.count`, `list.remove`
+    - dict `==` with instance values
+  - RED: `dunder_in_containers.py`: `print([P(1)])`, `[P(1)] == [P(1)]`,
+    `P(1) in [P(0), P(1)]`, `[P(1)].index(P(1))`. #5.1's pins: with a
+    printing `__eq__`, `[A()]==[A()]`, `A() in [A()]` and
+    `[1,[A()]].index(...)` print as many lines as CPython's.
+- **U13. Path 2 for ordering.**
+  - `list.sort()` and `sorted()` (with or without `key=`), and
+    `min`/`max` over instances, sort through a prelude sort that
+    compares at the op. It is CPython's `count_run` and binary insertion
+    below 64 items, so the order of `__lt__` calls matches. From 64 items
+    the result matches, and the call order is a pinned deviation unless
+    the reviewer wants timsort's merges ported (T1's note, "timsort order
+    from 64 items").
+  - `sum()` of instances runs through `<sum>`.
+  - RED: `dunder_sort.py`, with #5.1's pins: a printing
+    `__lt__`/`__add__` through `sorted([A(),A()])` and
+    `sum([A(),A()], A())` prints as many lines as CPython's.
+- **U14. `__hash__` and `__eq__` in dicts and sets.**
+  - An instance hashes by identity, natively, unless its class defines
+    `__hash__`. A class that defines `__eq__` without `__hash__` is
+    unhashable, as CPython's.
+  - A Python `__hash__` or `__eq__` met in `ts_hash` or `ht_find` goes
+    by path 2. A native probe primitive gives the next slot whose stored
+    hash matches. Prelude functions do the rest in Python, so `__eq__`
+    runs only on equal hashes, after identity, as in CPython:
+    - `d[k]`, `d[k] = v`, `del d[k]`, `in`
+    - `get`, `pop` and `setdefault`
+    - set `add`/`in`/`remove`/`discard`
+    - dict and set displays, and `dict()`/`set()` from instances
+  - `hash(x)` checks that the result is an int.
+  - Any other hash-table operation that meets one is the pinned
+    SystemError.
+  - RED: `dunder_hash_dict.py` (Verification: `__eq__`/`__hash__` in a
+    dict).
+- **U15. Exceptions are classes.**
+  - The C_EXC classes can be subclassed. An instance of a user exception
+    class is a TY_EXC whose EX_CLASS is the heap class, with an attribute
+    dict (EX_SIZE grows by one cell).
+  - **EX_CLASS becomes a 32-bit class behind one class/name accessor**
+    (mailbox #5.3). Every site that reads it today uses the accessor:
+    exc.s:128 and 337, objects.s:101 and 1546, pause.s:385, 518, 535 and
+    776.
+  - `ex_match` and `ex_subclass` use U4's one MRO walk.
+    `class E(ValueError)` works with `except`, Pythia's CATCH filter and
+    FRAMES.
+  - `__init__` overrides and `super().__init__(msg)` set `args`.
+  - The uncaught line is `__main__.E: msg`, as CPython prints a
+    non-builtin class.
+  - **A user `__str__` on an uncaught exception is a pinned deviation**
+    (#5.3, the lead's scope call). The uncaught printer and the pause
+    RESULT print `E: <str of args>` natively and never run a frame. An
+    explicit `str(e)` or `print(e)` does run `__str__`. Both behaviours
+    are pinned, with a deviation line.
+  - RED: `exc_subclass.py`.
+- **U16. `with`.**
+  - `with a as x, b:` compiles on trys.s's machinery. A new BEFORE_WITH
+    loads `__exit__` and runs `__enter__` (plain kind).
+  - The body is a finally region:
+    - every non-exception exit (return, break, continue and the end,
+      through the FINALLY stubs) calls `__exit__(None, None, None)`;
+    - an exception calls `__exit__(type, e, tb)` and is swallowed when
+      the result is true.
+  - CPython's TypeError for an object that lacks the protocol.
+  - RED: `with_exit.py` (Verification: `with` runs `__exit__` on an
+    exception, and on return and break).
+- **U17. Builtin types as bases (`class L(list)`).**
+  - The design allows it. Built in full, it touches every native list,
+    dict and str path (an override has to be seen there).
+  - The lead decides before U17: build it (instance = the builtin object
+    plus a class and a dict), or refuse with a pinned TypeError deviation.
+  - **Escalated now, not decided here.**
+- **U18. Limits, deviations, torture.**
+  - The deviations doc.
+  - The corpus and the oracle under torture.
+  - The benchmark table against T4-0.
+  - The Consequences check.
+
+**Not in T4** (each AttributeError or TypeError as now, with a deviation
+line if a test meets it):
+- `__getattr__`/`__setattr__`/`__getattribute__`
+- `__slots__` and `__new__`
+- metaclasses
+- `__init_subclass__` and `__set_name__`
+- dataclasses
+- 3.13's `__static_attributes__` and `__firstlineno__` in a class dict
+
+**Rules carried (binding):**
+- T3's rules, and slice 1's: no Python inside a native helper; "needs a
+  frame" travels by return; one list of native state; anything that
+  names a frame uses `vm_fp`; one unwinder.
+- **A dunder is one frame.** No helper frame on path 1.
+- New native state goes on `ts_abandon`'s list (`ts_clear_native`).
+- Prelude helpers are compiled on first use, never at boot.
+
+**Acceptance, the T4 row plus:**
+- Every T3 test keeps its output.
+- Boot stays within 2 frames of T4-0.
+- The call and return benchmarks stay within 5% of T4-0.
 
 ### T5. Formatting
 
