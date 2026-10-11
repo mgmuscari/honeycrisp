@@ -1911,11 +1911,11 @@ fn an_agent_run_writes_a_training_log_without_the_api_key() {
     use honeycrisp::pythia_host::{start_palimpsest, Attach};
     use honeycrisp::slot::pythia::http::Http;
     let reply = |d: &str, input: &[&str]| serde_json::json!({"thought": "t", "do": d, "input": input}).to_string();
-    let replies = vec![reply("exec", &["print(6 * 7)"]), reply("done", &["It printed 42."])];
+    let replies = vec![reply("look", &[]), reply("exec", &["print(6 * 7)"]), reply("done", &["It printed 42."])];
     let (url, _got) = scripted_server(replies.clone());
     let dir = std::env::temp_dir().join(format!("honeycrisp-training-log-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let http = Http::new(&url, "some/model").with_palimpsest().with_api_key("sk-or-v1-SECRET-KEY").with_log_dir(&dir);
+    let http = Http::new(&url, "some/model").with_vision().with_palimpsest().with_api_key("sk-or-v1-SECRET-KEY").with_log_dir(&dir);
     let end = http.session_end();
     let mut m = Machine::new(honeycrisp::rom::image().unwrap(), 18);
     m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http))));
@@ -1933,16 +1933,32 @@ fn an_agent_run_writes_a_training_log_without_the_api_key() {
     assert!(!text.contains("SECRET"), "the API key never reaches the log");
     let lines: Vec<serde_json::Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     let kinds: Vec<&str> = lines.iter().map(|v| v["type"].as_str().unwrap()).collect();
-    assert_eq!(kinds, ["start", "call", "call", "end"]);
+    assert_eq!(kinds, ["start", "call", "result", "call", "result", "call", "end"]);
     assert_eq!((lines[0]["model"].as_str(), lines[0]["target"].as_str(), lines[0]["goal"].as_str()), (Some("some/model"), Some("palimpsest"), Some("print six times seven")));
-    for (call, want) in lines[1..3].iter().zip(&replies) {
+    let calls: Vec<&serde_json::Value> = lines.iter().filter(|v| v["type"] == "call").collect();
+    // The user turn's text, whether or not a frame went with it.
+    let text = |c: &serde_json::Value| match &c["messages"][1]["content"] {
+        serde_json::Value::String(t) => t.clone(),
+        v => v[0]["text"].as_str().unwrap().to_string(),
+    };
+    for (call, want) in calls.iter().zip(&replies) {
         let msgs = call["messages"].as_array().unwrap();
         assert_eq!(msgs.iter().map(|m| m["role"].as_str().unwrap()).collect::<Vec<_>>(), ["system", "user", "assistant"]);
         assert_eq!(msgs[2]["content"].as_str(), Some(want.as_str()), "the model's turn, exactly");
-        assert!(msgs[1]["content"].as_str().unwrap().contains("print six times seven"), "the user turn carries the goal");
+        assert!(text(call).contains("print six times seven"), "the user turn carries the goal");
+        // The machine state the driver reported, read into this very turn.
+        let obs = call["observation"].as_str().unwrap();
+        assert!(obs.contains("STATE") && text(call).contains(obs), "{obs}");
     }
-    assert!(lines[2]["messages"][1]["content"].as_str().unwrap().contains("42"), "the second turn saw the first one's output");
-    assert_eq!((lines[3]["state"].as_str(), lines[3]["why"].as_str()), (Some("Done"), Some("It printed 42.")));
+    // After `look`, the screen went with the next call: a base64 PNG, as sent.
+    assert!(calls[0]["messages"][1]["content"].is_string(), "no frame before a look");
+    let url = calls[1]["messages"][1]["content"][1]["image_url"]["url"].as_str().unwrap();
+    assert!(url.starts_with("data:image/png;base64,iVBOR"), "{}", &url[..40]);
+    assert!(text(calls[2]).contains("42"), "the third turn saw the exec's output");
+    let results: Vec<&str> = lines.iter().filter(|v| v["type"] == "result").map(|v| v["outcome"].as_str().unwrap()).collect();
+    assert!(results[1].contains("42"), "the exec's result is recorded: {results:?}");
+    let end = lines.last().unwrap();
+    assert_eq!((end["state"].as_str(), end["why"].as_str()), (Some("Done"), Some("It printed 42.")));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

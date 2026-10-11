@@ -46,6 +46,12 @@ impl History {
         self.entries.push(Entry { thought: String::new(), act: text.into(), count: 1 });
     }
 
+    /// The latest entry's act and how many times it ran (a repeat folds
+    /// into it), to tell whether a step added one.
+    pub fn last(&self) -> Option<(String, u32)> {
+        self.entries.last().map(|e| (e.act.clone(), e.count))
+    }
+
     /// Drop entries pushed since `mark` (a rewound step).
     pub fn mark(&self) -> usize { self.entries.len() }
     pub fn truncate(&mut self, mark: usize) { self.entries.truncate(mark); }
