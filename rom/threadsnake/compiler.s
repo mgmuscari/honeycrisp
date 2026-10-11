@@ -167,7 +167,11 @@ cp_stmt:
         bne @kfor
         jmp cp_decorated
 @kfor:  cmp #T_KW+KW_FOR
+        bne @kcls
+        jmp cp_for
+@kcls:  cmp #T_KW+KW_CLASS
         bne @ktry
+        jmp cp_class
         jmp cp_for
 @ktry:  cmp #T_KW+KW_TRY
         bne @k3
@@ -205,6 +209,7 @@ CP_SK_FOR  = 10
 CP_SK_TRY  = 12
 CP_SK_EXCEPT = 14
 CP_SK_FINALLY = 16
+CP_SK_CLASS = 18
 
 ; Note the statement (A = CP_SK_*) whose suite comes next, on this line.
 ; Entry A16 I16; exit A16 I16.
@@ -253,6 +258,7 @@ cp_sk_names:
         .word s_sk_if & $FFFF, s_sk_elif & $FFFF, s_sk_else & $FFFF
         .word s_sk_while & $FFFF, s_sk_def & $FFFF, s_sk_for & $FFFF
         .word s_sk_try & $FFFF, s_sk_except & $FFFF, s_sk_finally & $FFFF
+        .word s_sk_class & $FFFF
 s_block: .byte "IndentationError: expected an indented block after ",0
 s_sk_if: .byte "'if' statement",0
 s_sk_elif: .byte "'elif' statement",0
@@ -263,6 +269,7 @@ s_sk_for: .byte "'for' statement",0
 s_sk_try: .byte "'try' statement",0
 s_sk_except: .byte "'except' statement",0
 s_sk_finally: .byte "'finally' statement",0
+s_sk_class: .byte "class definition",0
 s_online: .byte " on line ",0
 
 ; One simple statement.
@@ -1227,6 +1234,141 @@ cp_for:
 cp_def:
         jsr cp_def_fn
         jmp cp_store_name
+
+; class NAME [(BASES)]: SUITE, as CPython's __build_class__ (T4 U2): the
+; bases first, then the body, a function of its namespace (CU_CLASS,
+; local 0) that returns it, then <mkclass>(name, bases, namespace, the
+; body's code), whose __qualname__ comes from that code's.
+;   LOAD <mkclass>  LOAD_CONST 'NAME'  BASES.. BUILD_TUPLE n
+;   MAKE_FUNCTION body  BUILD_MAP 0  CALL 1  LOAD_CONST body  CALL 4
+; Entry A16 I16, tk = class; exit A16 I16.
+cp_class:
+        jsr cp_class_fn
+        jmp cp_store_name
+; ...the class left on the stack; A = its name.
+cp_class_fn:
+        lda #CP_SK_CLASS
+        jsr cp_header
+        jsr lx_next
+        lda tk
+        cmp #T_NAME
+        beq @name
+        jmp cp_syntax
+@name:  lda tk_val
+        pha                     ; 3,s: the class's name
+        jsr lx_next
+        lda #KW_N+BI_MKCLASS
+        jsr cp_load_name
+        lda 1,s
+        jsl nm_str_l
+        lda r0
+        sta t0
+        lda r0+2
+        sta t0+2
+        jsr cp_load_const
+        lda #0
+        pha                     ; 1,s: the bases
+        lda tk
+        cmp #T_LPAR
+        bne @bend
+        jsr lx_next
+@base:  lda tk
+        cmp #T_RPAR
+        beq @bclose
+        lda #0
+        jsr cp_expr
+        lda 1,s
+        inc a
+        sta 1,s
+        lda tk
+        cmp #T_COMMA
+        bne @bclose
+        jsr lx_next
+        bra @base
+@bclose:
+        lda #T_RPAR
+        jsr cp_expect
+@bend:  lda 1,s
+        tax
+        lda #OP_BUILD_TUPLE
+        jsr cp_emit_op16
+        lda #1
+        sec
+        sbc 1,s
+        jsr cp_stack
+        pla
+        lda f:cp_posonly
+        pha                     ; (its unit has none)
+        jsr cp_unit_push
+        lda #CU_CLASS
+        sta cu_kind
+        lda 3,s
+        sta cu_name
+        lda f:cn_first          ; local 0: its namespace, the argument
+        clc
+        adc #CN_NS
+        jsr cp_add_local
+        lda #1
+        sta cu_nargs
+        lda #$0000
+        sta f:cp_posonly
+        lda f:cn_first          ; __module__ = '__main__'
+        clc
+        adc #CN_MAIN
+        jsl nm_str_l
+        lda r0
+        sta t0
+        lda r0+2
+        sta t0+2
+        jsr cp_load_const
+        lda f:cn_first
+        clc
+        adc #CN_MODULE
+        jsr cp_store_name
+        jsr cp_suite
+        lda #OP_LOAD_FAST       ; the namespace, returned
+        ldx #0
+        jsr cp_emit_op16
+        lda #1
+        jsr cp_stack
+        lda #OP_RETURN
+        jsr cp_emit
+        lda #-1
+        jsr cp_stack
+        lda f:cp_pntop
+        tax
+        lda #0
+        jsr cp_make_function
+        pla
+        sta f:cp_posonly
+        ldx cu_code             ; the body's code: MAKE_FUNCTION's constant
+        dex
+        dex
+        lda f:cp_code & $FF0000,x
+        and #MF_INDEX
+        pha
+        lda #OP_BUILD_MAP
+        ldx #0
+        jsr cp_emit_op16
+        lda #1
+        jsr cp_stack
+        lda #OP_CALL
+        ldx #1
+        jsr cp_emit_op8
+        lda #-1
+        jsr cp_stack
+        plx
+        lda #OP_LOAD_CONST
+        jsr cp_emit_op16
+        lda #1
+        jsr cp_stack
+        lda #OP_CALL
+        ldx #4
+        jsr cp_emit_op8
+        lda #-4
+        jsr cp_stack
+        pla
+        rts
 
 ; @EXPR NEWLINE ... then a def: the decorators' values first, top to
 ; bottom, then the function, then each applied to it, the last first,
@@ -3858,6 +4000,8 @@ cp_fixup:
         ldx cu_kind
         cpx #CU_FUNC
         beq @fn
+        cpx #CU_CLASS           ; (a class body: closures.s makes them
+        beq @fn                 ; its namespace's)
         pha                     ; (or in a pause's frame: trys.s)
         lda f:cp_frame+2
         tax
@@ -4228,8 +4372,8 @@ cp_stack_check:
 
 ; ---- units -----------------------------------------------------------------
 
-; A = how many functions enclose this unit (their units are saved in
-; cp_units): the start of its __qualname__, f.<locals>.g.<locals>.
+; A = how many functions and classes enclose this unit (their units are
+; saved in cp_units): the start of its __qualname__, f.<locals>.C.g.
 ; Entry A16 I16; exit A16 I16. X, Y clobbered.
 cp_quals:
         ldy #$0000
@@ -4238,8 +4382,10 @@ cp_quals:
         bcs @x
         lda f:(cp_units & $FF0000)+cu_kind-cu_first,x
         cmp #CU_FUNC
+        beq @q
+        cmp #CU_CLASS
         bne @n
-        iny
+@q:     iny
 @n:     txa
         clc
         adc #cu_size
@@ -4248,8 +4394,8 @@ cp_quals:
 @x:     tya
         rts
 
-; Write the names of the functions that enclose this unit at [p2], 2
-; bytes each, the outermost first.
+; Write the names of the functions and classes that enclose this unit
+; at [p2], 2 bytes each, the outermost first; a class's with bit 15.
 ; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
 cp_put_quals:
         ldx #cp_units & $FFFF
@@ -4258,10 +4404,16 @@ cp_put_quals:
         bcs @x
         lda f:(cp_units & $FF0000)+cu_kind-cu_first,x
         cmp #CU_FUNC
+        beq @f
+        cmp #CU_CLASS
         bne @n
         lda f:(cp_units & $FF0000)+cu_name-cu_first,x
         and #$03FF
-        sta [p2],y
+        ora #$8000              ; (a class's: no ".<locals>" after it)
+        bra @put
+@f:     lda f:(cp_units & $FF0000)+cu_name-cu_first,x
+        and #$03FF
+@put:   sta [p2],y
         iny
         iny
 @n:     txa
@@ -4543,6 +4695,8 @@ cp_finish:
         lda cu_kind
         cmp #CU_FUNC
         beq @fn
+        cmp #CU_CLASS
+        beq @fn
         lda #$0000
         sta f:cp_posonly
         lda f:cp_frame+2        ; (in a pause's frame: its locals, too)
@@ -4643,8 +4797,10 @@ cp_finish:
         ldx cu_kind
         lda #$0000              ; (module code: 0, as CO_NAME says)
         cpx #CU_FUNC
+        beq @named
+        cpx #CU_CLASS
         bne @noname
-        lda cu_name
+@named: lda cu_name
         and #$03FF
         asl a
         asl a

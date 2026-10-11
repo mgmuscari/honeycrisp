@@ -335,6 +335,7 @@ cp_calllike:
         .byte 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 1, 1
         .byte 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0
         .byte 0, 0
+        .byte 0, 0, 0, 0        ; LOAD_NAME .. LOAD_CLASSDEREF
         .assert * - cp_calllike = OP_COUNT, "an opcode without its call-like flag"
         .assert OP_CALL = 17 && OP_SEND = 59 && OP_STAR_EXTEND = 50, "cp_calllike's order"
 

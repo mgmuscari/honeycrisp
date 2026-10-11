@@ -536,6 +536,7 @@ gc_drain:
 
 ; Per heap type: 1 when gc_contents has something to mark inside it.
 gc_scans: .byte 0, 0, 1, 1, 1, 0, 1, 1, 0, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1
+        .byte 1     ; TY_CLASS
         .assert * - gc_scans = TY_N, "a heap type the collector does not know"
 
 ; Mark the contents of the object at p1 (a type gc_scans says has some).
@@ -577,11 +578,11 @@ gc_contents:
         bne @list               ; one, its code, a default, its exc_info's)
         ldy #8
         lda #GN_SIZE
-        bra gc_cells
+        brl gc_cells
 @it:
         ldy #8                  ; an iterator: a, b, c, d
         lda #24
-        bra gc_cells
+        brl gc_cells
 @list:  cmp #TY_LIST
         bne @tuple
         ldy #8                  ; a list: its cells object, and the cells in
@@ -629,9 +630,14 @@ gc_contents:
         lda #12
         bra gc_cells
 @exc:   cmp #TY_EXC
-        bne @ht
+        bne @cls
         ldy #EX_CLASS           ; an exception: its class, args, context,
         lda #EX_FLAGS           ; cause and traceback
+        bra gc_cells
+@cls:   cmp #TY_CLASS
+        bne @ht
+        ldy #CL_NAME            ; a class: its name, qualname, bases, MRO
+        lda #CL_DICT+4          ; and dict
         bra gc_cells
 @ht:    jmp gc_ht
 @x:     rts

@@ -158,6 +158,12 @@ ts_puts_fd:
         LONG str_cstr_l, str_cstr
         LONG ts_str_cap_l, ts_str_cap
         LONG py_agent_code_l, py_agent_code
+        LONG ht_contains_l, ht_contains     ; (classes.s)
+        LONG dict_set_l, dict_set
+        LONG ht_del_l, ht_del
+        LONG fn_qual_l, fn_qual
+        LONG ts_typename_l, ts_typename
+        THUNK bxv_mkclass, bi_mkclass_l
 ; ts_truth's answer is Z: A = 0 and Z set when false, A = 1 when true.
 ts_truth_l:
         phb
@@ -324,3 +330,12 @@ ts_truth_l:
         LONG px_rearm_l, px_rearm
         LONG px_swallow_l, px_swallow
         LONG px_tok_end_l, px_tok_end
+        LONG cl_load_name_l, cl_load_name   ; (classes.s)
+        LONG cl_store_name_l, cl_store_name
+        LONG cl_delete_name_l, cl_delete_name
+        LONG cl_classderef_l, cl_classderef
+        LONG cl_getattr_l, cl_getattr
+        LONG cl_setattr_l, cl_setattr
+        LONG cl_delattr_l, cl_delattr
+        LONG bi_mkclass_l, bi_mkclass
+        LONG cl_qualstr_l, cl_qualstr

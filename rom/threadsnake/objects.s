@@ -43,6 +43,7 @@ nm_init:
         jsr ts_intern
         sta f:nm_genexpr
         jsr ex_intern
+        jsr cn_intern
         bra nm_bind_builtins
 @one:   inc p1
         jsr ts_intern
@@ -138,6 +139,34 @@ ex_intern:
         cpx #EA_N*2
         bne @ea
         rts
+
+; Intern the names classes use (CN_*), one after another from cn_first:
+; none is a name before (a keyword's, a builtin's, a method's).
+; Entry A16 I16; exit A16 I16. A, X, Y, p1 clobbered.
+cn_intern:
+        lda nm_count
+        sta f:cn_first
+        lda #cn_names & $FFFF
+        sta p1
+        lda #^cn_names
+        sta p1+2
+@n:     lda [p1]
+        and #$00FF
+        beq @x
+        pha                     ; (its length)
+        inc p1
+        jsr ts_intern
+        pla
+        clc
+        adc p1
+        sta p1
+        bra @n
+@x:     rts
+; In CN_* order: length-prefixed, a 0 ends the list.
+cn_names:
+        .byte 4,"<ns>", 10,"__module__", 12,"__qualname__", 9,"__bases__"
+        .byte 7,"__mro__", 7,"__doc__", 8,"__main__"
+        .byte 0
 
 ; Clear every global, then bind the builtins again (run() starts afresh).
 ; Entry A16 I16; exit A16 I16. A, X, Y, p1 clobbered.
@@ -304,6 +333,7 @@ bi_names:
         .byte 4,"exec", 4,"eval", 7,"compile", 6,"pythia", 4,"<py>" ; (pythia.s)
         .byte 6,"<orig>", 7,"<isgen>", 11,"<unpackerr>", 8,"<ziperr>" ; (gens.s)
         .byte 3,"map", 6,"filter", 10,"breakpoint"
+        .byte 6,"object", 9,"<mkclass>" ; (classes.s)
 ; ...then the names of methods and of the attributes and keyword arguments
 ; builtins know (methods.s: MT_FIRST + j is the j-th).
 mt_names:
@@ -1552,7 +1582,7 @@ ty_heap: .word ty_free & $FFFF, ty_str & $FFFF, ty_code & $FFFF
         .word 0, ty_list & $FFFF, ty_cells & $FFFF, ty_tuple & $FFFF
         .word ty_slice & $FFFF, ty_dict & $FFFF, ty_set & $FFFF
         .word ty_frozenset & $FFFF, ty_htab & $FFFF, ty_builtin & $FFFF
-        .word 0, ty_cell & $FFFF, 0, 0
+        .word 0, ty_cell & $FFFF, 0, 0, ty_type & $FFFF
         .assert * - ty_heap = TY_N * 2, "a heap type without a name"
 ty_cell: .byte "cell",0
 vw_names: .word ty_dkeys & $FFFF, ty_dvalues & $FFFF, ty_ditems & $FFFF
@@ -1763,9 +1793,35 @@ ts_print_value:
         bne @nexc
         jmp gen_print           ; (gens.s)
 @nexc:  cmp #TY_EXC
-        bne @ngen
+        bne @ncls
         jsl ex_print_str_l      ; (exc.s)
         rts
+@ncls:  cmp #TY_CLASS
+        bne @ngen
+        lda t0+2                ; <class '__main__.QUALNAME'> (t0 kept)
+        pha
+        lda t0
+        pha
+        jsr pr_class0
+        ldx #s_main & $FFFF
+        jsr ts_puts
+        lda 1,s
+        sta p2
+        lda 3,s
+        sta p2+2
+        ldy #CL_QUAL
+        lda [p2],y
+        sta t0
+        ldy #CL_QUAL+2
+        lda [p2],y
+        sta t0+2
+        jsr ts_print_value
+        pla
+        sta t0
+        pla
+        sta t0+2
+        ldx #s_class1 & $FFFF
+        jmp ts_puts
 @ngen:  cmp #TY_FUNC
         bne @gen
         ldx #s_function & $FFFF ; <function QUALNAME>

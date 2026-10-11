@@ -29,8 +29,20 @@ use honeycrisp::threadsnake::Repl;
 
 const DEFAULT_FRAMES: u64 = 3000;
 
+/// The CPython interpreter, resolved once: running pyenv's `python3` shim
+/// per program costs several shell processes each (mailbox #11).
+fn python() -> Option<&'static Path> {
+    static EXE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    EXE.get_or_init(|| {
+        let out = Command::new("python3").arg("-c").arg("import sys; print(sys.executable)").output().ok()?;
+        let exe = String::from_utf8(out.stdout).ok()?.trim().to_string();
+        (out.status.success() && !exe.is_empty()).then(|| PathBuf::from(exe))
+    })
+    .as_deref()
+}
+
 fn cpython(path: &Path) -> Option<String> {
-    let out = Command::new("python3").arg("-I").arg(path).output().ok()?;
+    let out = Command::new(python()?).arg("-I").arg(path).output().ok()?;
     let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
@@ -132,7 +144,7 @@ fn every_program_survives_collection_at_every_allocation() {
 }
 
 fn run_corpus(torture: bool) {
-    if Command::new("python3").arg("--version").output().is_err() {
+    if python().is_none() {
         eprintln!("skipped: no python3 on PATH");
         return;
     }
@@ -146,10 +158,23 @@ fn run_corpus(torture: bool) {
         .collect();
     files.sort();
     assert!(!files.is_empty(), "no tests/threadsnake/*.py");
-    let results: Vec<Result<String, String>> = std::thread::scope(|s| {
-        let hs: Vec<_> = files.iter().map(|f| s.spawn(|| check(f, &deviations, torture))).collect();
-        hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("panicked".into()))).collect()
+    // A fixed pool of workers (TS_ORACLE_JOBS, default 4), not a thread
+    // per program: ~500 at once took the Mac's load to 178 (mailbox #11).
+    let jobs = std::env::var("TS_ORACLE_JOBS").ok().and_then(|v| v.parse().ok()).filter(|&n: &usize| n > 0).unwrap_or(4);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let slots: Vec<std::sync::Mutex<Option<Result<String, String>>>> = files.iter().map(|_| std::sync::Mutex::new(None)).collect();
+    std::thread::scope(|s| {
+        for _ in 0..jobs.min(files.len()) {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(f) = files.get(i) else { break };
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(f, &deviations, torture)))
+                    .unwrap_or_else(|_| Err(format!("{}: panicked", f.display())));
+                *slots[i].lock().unwrap() = Some(r);
+            });
+        }
     });
+    let results: Vec<Result<String, String>> = slots.into_iter().map(|m| m.into_inner().unwrap().unwrap()).collect();
     let mut failed = Vec::new();
     for r in results {
         match r {
@@ -365,6 +390,10 @@ fn some_syntax_errors_word_for_word() {
         ("def f():\n    return {x: (yield x) for x in range(3)}\n", "SyntaxError: 'yield' inside dict comprehension"),
         ("def f():\n    return [x for x in range(3) if (yield x)]\n", "SyntaxError: 'yield' inside list comprehension"),
         ("def f():\n    return ((yield) for x in range(3) for y in (yield))\n", "SyntaxError: 'yield' inside generator expression"),
+        // T4 U2: a class body is no function
+        ("class C:\npass\n", "IndentationError: expected an indented block after class definition on line 1"),
+        ("class C:\n    return 1\n", "SyntaxError: 'return' outside function"),
+        ("class C:\n    yield 1\n", "SyntaxError: 'yield' outside function"),
     ] {
         let (got, _) = iigs(src, 300, false).unwrap();
         assert_eq!(got, format!("{line}\n"), "{src:?}");

@@ -125,7 +125,7 @@ bi_mrow: .byte $FF, $FF, MR_STR, $FF, $FF, $FF, $FF, MR_RANGE, MR_LIST
 ; Per heap type: its row, or $FF.
 ty_mrow: .byte $FF, MR_STR, $FF, $FF, $FF, MR_RANGE, $FF, MR_LIST, $FF
         .byte MR_TUPLE, $FF, MR_DICT, MR_SET, MR_FROZENSET, $FF, $FF, $FF, $FF
-        .byte MR_GEN, $FF
+        .byte MR_GEN, $FF, $FF
         .assert * - ty_mrow = TY_N, "a heap type without a method row"
 
 ; The methods: type row (| MK_KW), name j, routine.
@@ -502,8 +502,12 @@ mt_data:
         bne @nexc
         jmp fn_getattr
 @nexc:  cmp #TY_EXC
-        bne @nf
+        bne @ncls
         jsl ex_getattr_l        ; (exc.s)
+        rts
+@ncls:  cmp #TY_CLASS
+        bne @nf
+        jsl cl_getattr_l        ; (classes.s)
         rts
 @nf:    cmp #TY_RANGE
         beq @rs
@@ -783,7 +787,11 @@ op_store_attr:
         lda [vm_ip],y
         sta err_name
         jsr ts_type
-        cmp #TY_FUNC
+        cmp #TY_CLASS
+        bne @nc
+        jsl cl_setattr_l        ; (classes.s; t1 = v)
+        bra @done
+@nc:    cmp #TY_FUNC
         bne @no
         lda err_name            ; __name__ must be a str
         cmp f:nm_xname
@@ -803,7 +811,7 @@ op_store_attr:
         jsr fn_held_key
         jsr ht_add
         jsr gc_drop
-        lda vm_sp
+@done:  lda vm_sp
         sec
         sbc #8
         sta vm_sp
@@ -819,7 +827,12 @@ op_delete_attr:
         lda [vm_ip],y
         sta err_name
         jsr ts_type
-        cmp #TY_FUNC
+        cmp #TY_CLASS
+        bne @nc
+        jsl cl_delattr_l        ; (classes.s)
+        jsr vm_drop
+        jmp vm_next3
+@nc:    cmp #TY_FUNC
         bne @no
         lda err_name            ; (__name__ cannot go)
         cmp f:nm_xname
@@ -958,7 +971,20 @@ fn_getattr:
         sta t0
         lda err_a+2
         sta t0+2
-@name:  lda err_name
+@name:  lda f:cn_first          ; __qualname__: its code's (classes.s)
+        clc
+        adc #CN_QUAL
+        cmp err_name
+        bne @nq
+        ldy #FN_CODE
+        lda [t0],y
+        sta p1
+        ldy #FN_CODE+2
+        lda [t0],y
+        sta p1+2
+        jsl cl_qualstr_l
+        rts
+@nq:    lda err_name
         cmp f:nm_xname
         bne @no
         ldy #4                  ; __name__: its code's name
@@ -2730,6 +2756,15 @@ s_atmost: .byte "at most ",0
 s_argument: .byte " argument",0
 s_got:  .byte ", got ",0
 e_noattr: .byte "AttributeError: '",2,"' object has no attribute '",1,"'",0
+; classes.s's (it runs in $FC; ts_raise reads $FE)
+e_clsattr: .byte "AttributeError: type object ",7," has no attribute '",1,"'",0
+e_clsro: .byte "AttributeError: readonly attribute",0
+e_clsbase: .byte "TypeError: bases must be classes",0
+e_clsmulti: .byte "TypeError: more than one base comes with T4 U4",0
+e_objnew: .byte "TypeError: object() comes with T4 U3",0
+s_cnas0: .byte "TypeError: can only assign string to ",0
+s_cnas1: .byte ".__name__, not '",0
+s_cnas2: .byte ".__qualname__, not '",0
 e_notw: .byte "AttributeError: attribute '",1,"' of 'int' objects is not writable",0
 e_namestr: .byte "TypeError: __name__ must be set to a string object",0
 e_roattr: .byte "AttributeError: readonly attribute",0

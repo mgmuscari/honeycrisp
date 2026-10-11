@@ -25,6 +25,7 @@ bi_table:
         .word bi_orig & $FFFF, bi_isgen & $FFFF, bi_unpackerr & $FFFF
         .word bi_ziperr & $FFFF, bi_map & $FFFF, bi_filter & $FFFF   ; (gens.s)
         .word bxv_breakpoint & $FFFF    ; (pause.s)
+        .word bi_object & $FFFF, bxv_mkclass & $FFFF ; (classes.s)
         .assert * - bi_table = BI_N * 2, "a builtin without a routine"
 ; Per builtin: 1 when it takes keyword arguments (methods.s kw_get).
 bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
@@ -33,8 +34,14 @@ bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
         .byte 1, 1, 0, 0, 0     ; (exec, eval: pythia.s ex_go refuses them)
         .byte 0, 0, 0, 0, 0, 0
         .byte 0
+        .byte 0, 0              ; object, <mkclass>
         .assert * - bi_kwok = BI_N, "a builtin without its keyword flag"
 
+
+; object(): until T4 U3 (instances), a TypeError.
+bi_object:
+        ldx #e_objnew & $FFFF
+        jmp ts_raise
 
 ; print(*args, sep=' ', end='\n', flush=False): str() of each, sep
 ; between them, then end. The keywords are checked first, so a bad one
@@ -456,6 +463,9 @@ is_check:
         lda r0
         cmp t1
         beq @yes
+        ldx t1                  ; everything is an object
+        cpx #C_BUILTIN+4*BI_OBJECT
+        beq @yes
         cmp #C_EXC              ; an exception: of t1 or a class under it
         bcc @nexc
         ldx t1
@@ -625,6 +635,7 @@ ty_tcells:
         .word C_BUILTIN+4*BI_TUPLE, C_BUILTIN+4*BI_SLICE, C_BUILTIN+4*BI_DICT
         .word C_BUILTIN+4*BI_SET, C_BUILTIN+4*BI_FROZENSET, 0
         .word C_TYPEX+4*TX_BUILTIN, 0, 0, 0, 0
+        .word C_BUILTIN+4*BI_TYPE                   ; a class: type
         .assert * - ty_tcells = TY_N * 2, "a heap type without its type cell"
 ; Per iterator kind: its type cell (enumerate, zip and reversed are
 ; builtins).
@@ -827,6 +838,7 @@ e_stop: .byte "StopIteration",0
 IS_INT     = $80
 IS_BOOL    = $81
 IS_TYPE    = $82            ; (type: the type of types)
+IS_OBJECT  = $83            ; (object: everything is one)
 IS_ITER    = $40            ; + the iterator kind
 ; Per builtin: the type isinstance tests for it (0: not a type).
 is_types:
@@ -838,6 +850,7 @@ is_types:
         .byte 0, 0, 0, 0, 0
         .byte 0, 0, 0, 0, 0, 0
         .byte 0
+        .byte IS_OBJECT, 0      ; object, <mkclass>
         .assert * - is_types = BI_N, "a builtin without its isinstance type"
 
 ; repr(x): a new str of what printing x's repr prints. restartable, as

@@ -299,7 +299,9 @@ st_flags   = st_frame + 4           ; the token's own EX_FLAGS, given back
                                     ; when the flight ends; and whether a
 st_cncl    = st_flags + 2           ; finally swallowed it (RESULT b1);
 st_arm     = st_cncl + 2            ; and whether it's armed (it flies)
-TS_STATE_END = st_arm + 2
+cn_first   = st_arm + 2             ; objects.s: the name index of the first
+                                    ; of the names classes use (CN_*)
+TS_STATE_END = cn_first + 2
         .assert mt_grid + MR_ROWS*MT_NAMES <= cp_kwtop, "the method grid runs into cp_kwn"
         .assert TS_STATE_END <= nm_text, "Tier 1's state runs into the name text"
         .assert nm_next + NM_MAX*2 <= lx_tok0, "the name chains run into Tier 1's state"
@@ -412,6 +414,9 @@ CU_MODULE  = 0
 CU_SINGLE  = 1              ; a REPL line: expression statements echo
 CU_FUNC    = 2
 CU_EVAL    = 3              ; one expression, returned (eval())
+CU_CLASS   = 4              ; a class body (T4): its names are its
+                            ; namespace's (LOAD_NAME ...), local 0 that
+                            ; dict; the functions in it don't see them
 CU_PYDONE  = $8000          ; cp_compile: end the code with PYDONE (pythia.s)
 CU_PYVAL   = $4000          ; (with CU_PYDONE and CU_EVAL) its value, not its
                             ; repr: a steer's <expr> (pythia.s PY_EVALV)
@@ -497,7 +502,8 @@ TY_VIEW    = 16             ; +4 kind (int: 0 keys, 1 values, 2 items), +8 the d
 TY_CELL    = 17             ; +4 a closure's variable (0: unbound)
 TY_GEN     = 18             ; gens.s: laid out as TY_ITER, kind IT_GEN
 TY_EXC     = 19             ; exc.s: an exception (EX_* below)
-TY_N       = 20
+TY_CLASS   = 20             ; classes.s: a class (CL_* below)
+TY_N       = 21
 ; code object fields
 CO_VERSION = 4              ; bytecode format version (byte)
 CO_NARGS   = 5
@@ -529,7 +535,7 @@ CO_CONSTS  = 28             ; then: the constants (4 bytes each), the
                             ; local names (2), the qualname's (2), the free
                             ; variables (4), the cells (2), the bytecode,
                             ; the line table, the exception table
-TS_BC_VERSION = 3
+TS_BC_VERSION = 4
 CO_SPARE   = 2              ; cells a frame's stack has past its deepest
                             ; (cp_finish): a callee shifted under its
                             ; arguments (mt_call_bound, gens.s gen_opcall)
@@ -629,6 +635,7 @@ KW_FOR     = 16
 KW_IN      = 17
 KW_IS      = 18
 KW_LAMBDA  = 19
+KW_CLASS   = 20
 KW_FROM    = 22
 KW_TRY     = 23
 KW_EXCEPT  = 24
@@ -640,7 +647,7 @@ KW_DEL     = 30
 KW_YIELD   = 31
 KW_NONLOCAL = 32
 KW_N       = 35             ; every Python keyword is reserved
-BI_N       = 52             ; builtins, named after the keywords
+BI_N       = 54             ; builtins, named after the keywords
 ; builtins that are also types (isinstance, <class '...'>)
 BI_STR     = 2
 BI_RANGE   = 7
@@ -664,6 +671,8 @@ BI_INT     = 30
 BI_BOOL    = 31
 BI_TYPE    = 38
 BI_FROMKEYS = 39
+BI_OBJECT  = 52
+BI_MKCLASS = 53             ; <mkclass>(name, bases, ns, code): a class
 C_TYPEX    = $0800          ; any other type (NoneType, function, an
                             ; iterator's...) is C_TYPEX + 4 * its TX_* code
 C_EXC      = $0A00          ; exception class k (exc.s EX_*) is C_EXC + 4k
@@ -714,6 +723,22 @@ EXF_HARD   = $0004          ; a hard stop: no except clause catches it (a
                             ; finally runs): KILL, the user's Ctrl-C in an
                             ; agent's code, an EXEC still running 1 s past
                             ; its TimeoutError
+; a class's fields (TY_CLASS, classes.s)
+CL_NAME    = 4              ; its __name__ (a str)
+CL_QUAL    = 8              ; its __qualname__ (a str)
+CL_BASES   = 12             ; a tuple
+CL_MRO     = 16             ; a tuple: itself first, object last
+CL_DICT    = 20             ; its namespace (a dict)
+CL_SIZE    = 24
+; the names classes use (objects.s cn_names: name cn_first + CN_*)
+CN_NS      = 0              ; "<ns>": a class body's local 0
+CN_MODULE  = 1
+CN_QUAL    = 2
+CN_BASES   = 3
+CN_MRO     = 4
+CN_DOC     = 5
+CN_MAIN    = 6              ; "__main__": a class's __module__ (until T6)
+CN_N       = 7
 ; the attribute names exceptions have (ex_anames)
 EA_ARGS    = 0
 EA_VALUE   = 1
@@ -829,7 +854,13 @@ OP_POP_FINALLY = 67         ; u8 k: [prev X W] k cells under the top go,
                             ; prev back to vm_exc (a return out of one)
 OP_FRAME_IN = 68            ; P6 (pause.s): a pause's frame's locals into
 OP_FRAME_OUT = 69           ; this one's / back (an EXEC or EVAL in it)
-OP_COUNT   = 70
+; T4 (classes.s): a class body's names, in its namespace (local 0)
+OP_LOAD_NAME = 70           ; u16 name: the namespace's, else a global
+OP_STORE_NAME = 71          ; u16 name
+OP_DELETE_NAME = 72         ; u16 name
+OP_LOAD_CLASSDEREF = 73     ; u16 free slot: the namespace's, else the
+                            ; cell's (a class in a function: closures.s)
+OP_COUNT   = 74
 FW_NORMAL  = 0              ; OP_FINALLY: [] -> [prev None False]
 FW_EXC     = 1              ; [e] -> [prev e True], e being handled
 FW_RETURN  = 2              ; [v] -> [prev v stub]

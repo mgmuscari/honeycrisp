@@ -205,7 +205,13 @@ getlnh: lda rh_magic            ; set up since the last reset? (a disk
         bne @init
         lda rh_magic+1
         cmp #>RH_MAGIC
-        beq @ok
+        bne @init
+        lda rh_head             ; (and its state in range: a store never
+        cmp #RH_N               ; goes past the ring, #12)
+        bcs @init
+        lda rh_count
+        cmp #RH_N+1
+        bcc @ok
 @init:  lda #<RH_MAGIC
         sta rh_magic
         lda #>RH_MAGIC

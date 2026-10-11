@@ -753,8 +753,8 @@ vb_missing:
 s_reqpos: .byte " required positional argument",0
 s_reqkwo: .byte " required keyword-only argument",0
 
-; Print the code p1's __qualname__: the functions around it, each then
-; ".<locals>.", then its name.
+; Print the code p1's __qualname__: the functions and classes around
+; it, each then ".<locals>." (a class: "."), then its name.
 ; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered (p1 kept).
 fn_qual:
         ldy #CO_NQUAL
@@ -781,9 +781,14 @@ fn_qual:
         adc #2
         sta 1,s
         lda [p1],y
+        pha
+        and #$3FFF
         jsr ts_putname
         ldx #s_locals & $FFFF
-        jsr ts_puts
+        pla
+        bpl @f
+        ldx #s_dot & $FFFF      ; (a class around it: C.f)
+@f:     jsr ts_puts
         bra @l
 @x:     pla
         pla
@@ -793,6 +798,7 @@ fn_qual:
         lsr a
         jmp ts_putname
 s_locals: .byte ".<locals>.",0
+s_dot:  .byte ".",0
 
 ; Print what CPython calls the callee t0 in "f() argument after ...":
 ; a function's __module__.__qualname__ (__main__.f), a builtin's name, a

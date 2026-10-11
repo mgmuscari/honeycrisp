@@ -30,6 +30,7 @@ op_len: .byte 3, 3, 3, 3, 3, 1, 1, 1, 1, 2   ; LOAD_CONST .. BINARY
         .byte 3, 2, 2, 2, 3, 3, 1, 1, 1, 2   ; LOAD_METHOD .. CALL_EX
         .byte 2, 2, 3, 3, 3, 3, 1, 1, 1, 3   ; STAR_EXTEND .. SEND
         .byte 2, 1, 1, 2, 1, 4, 1, 2, 1, 1   ; RAISE .. FRAME_OUT
+        .byte 3, 3, 3, 3                     ; LOAD_NAME .. LOAD_CLASSDEREF
         .assert * - op_len = OP_COUNT, "an opcode without its length"
 
 ; A generator function's RETURNs become GENRETs (cp_finish): its code
@@ -88,6 +89,9 @@ cp_resolve:
         bcs @a2
         brl @anext
 @a2:    phx                     ; 1,s: the entry, 3,s: the flag
+        lda cu_kind             ; (a class body's names are never theirs)
+        cmp #CU_CLASS
+        beq @anl
         lda f:(cp_fixups & $FF0000)+2,x
         and #$3FFF
         jsr cp_find_local
@@ -148,7 +152,12 @@ cp_resolve:
         bcc @b2
         brl @bnext
 @b2:    phx                     ; 1,s: the entry, 3,s: the flag
-        lda f:(cp_fixups & $FF0000)+2,x
+        lda cu_kind
+        cmp #CU_CLASS
+        bne @bfn
+        jsr cp_class_ref
+        bra @bnext2
+@bfn:   lda f:(cp_fixups & $FF0000)+2,x
         jsr cp_find_local
         bcc @bnl
         txa                     ; a local: LOAD_FAST, or LOAD_DEREF for a
@@ -245,6 +254,42 @@ cp_resolve:
         sta f:cp_freew
         rts
 
+; A class body's own reference at entry X (cp_resolve): to a name
+; declared global, it stays a global's; else it is its namespace's
+; (LOAD_NAME, STORE_NAME, DELETE_NAME); and a load, with a function
+; around, is a free name too: if that function binds it, cp_patchfree
+; makes it LOAD_CLASSDEREF (the namespace's, else the cell's), as
+; CPython's LOAD_FROM_DICT_OR_DEREF. 5,s: cp_resolve's flag.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+cp_class_ref:
+        lda f:(cp_fixups & $FF0000)+2,x
+        jsr cp_is_global
+        bcs @x
+        lda 3,s                 ; (the entry)
+        tax
+        lda f:cp_fixups & $FF0000,x
+        tax
+        lda f:cp_code,x
+        and #$00FF
+        ldy #OP_LOAD_NAME
+        cmp #OP_LOAD_GLOBAL
+        beq @put
+        ldy #OP_STORE_NAME
+        cmp #OP_STORE_GLOBAL
+        beq @put
+        ldy #OP_DELETE_NAME
+@put:   tya
+        M8
+        sta f:cp_code,x
+        M16
+        cmp #OP_LOAD_NAME
+        bne @x
+        lda 5,s                 ; a load, a function around: free
+        beq @x
+        lda f:cp_code+1,x
+        jsr cp_addfree
+@x:     rts
+
 ; SyntaxError: no binding for nonlocal 'A' found. Never returns.
 cp_nobinding:
         sta err_name
@@ -256,8 +301,12 @@ cp_nobinding:
 ; Entry A16 I16; exit A16 I16.
 cp_derefop:
         cmp #OP_LOAD_GLOBAL
-        bne @s
+        bne @c
         lda #OP_LOAD_DEREF
+        rts
+@c:     cmp #OP_LOAD_NAME
+        bne @s
+        lda #OP_LOAD_CLASSDEREF
         rts
 @s:     cmp #OP_STORE_GLOBAL
         bne @d
@@ -498,6 +547,8 @@ cp_patchfree:
         cmp #OP_COUNT
         bcs @kids
         cmp #OP_LOAD_GLOBAL
+        beq @name
+        cmp #OP_LOAD_NAME       ; (a class body's: LOAD_CLASSDEREF)
         beq @name
         cmp #OP_STORE_GLOBAL
         beq @name
@@ -871,8 +922,10 @@ cp_freeup:
         bra @e
 @end:   lda cu_kind
         cmp #CU_FUNC
+        beq @fn
+        cmp #CU_CLASS           ; (a class body passes them on: cp_resolve)
         bne @mod
-        lda 1,s
+@fn:    lda 1,s
         sta cu_fix
         bra @x
 @mod:   ldx cu_fix              ; at the module: globals (no nonlocal)

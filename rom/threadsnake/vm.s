@@ -357,7 +357,25 @@ vm_ops: .word op_load_const & $FFFF, op_load_global & $FFFF
         .word op_exc_match & $FFFF, op_finally & $FFFF
         .word op_end_finally & $FFFF, op_pop_finally & $FFFF
         .word op_frame_in & $FFFF, op_frame_out & $FFFF
+        .word op_load_name & $FFFF, op_store_name & $FFFF   ; (classes.s)
+        .word op_delete_name & $FFFF, op_load_classderef & $FFFF
         .assert * - vm_ops = OP_COUNT * 2, "an opcode without a handler"
+
+; A class body's names (T4 U2): the work is classes.s's.
+op_load_name:
+        jsl cl_load_name_l
+        jmp vm_push_r0_3
+op_store_name:
+        jsl cl_store_name_l     ; (the value stays on the stack meanwhile)
+        jmp vm_pop_next3
+op_delete_name:
+        jsl cl_delete_name_l
+        jmp vm_next3
+op_load_classderef:
+        jsl cl_classderef_l     ; the namespace's?
+        bcc @cell
+        jmp vm_push_r0_3
+@cell:  jmp op_load_deref       ; else the cell's
 
 ; Advance vm_ip by 1, 2 or 3 and dispatch.
 vm_next1:

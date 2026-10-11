@@ -9,7 +9,8 @@ global, nonlocal, del, decorators, comprehensions (list, dict, set, generator), 
 from, send()), unpacking (a, *rest = ...), chained comparisons, `in`, `is`, try/except/else/finally,
 raise, raise ... from, bare raise, assert, `except E as e`.
 
-Not yet: classes, imports and modules, floats (no 1.5; `/` is a syntax error, use //), f-strings, % or
+Classes are coming (T4): a class statement, class attributes and inheritance from one base work; no
+instances yet. Not yet: imports and modules, floats (no 1.5; `/` is a syntax error, use //), f-strings, % or
 .format() on strings (build text with + and str()), `with`, `match`, `:=`, `*` or `**` inside a display
 ([*a, 2]), the @ operator (a decorator only).
 
@@ -37,7 +38,7 @@ TimeoutError, SystemError, GeneratorExit. Calling a class makes one: raise Value
 
 Builtins: print, len, str, int, bool, repr, ord, chr, id, hash, abs, min, max, sum, any, all, range, list,
 tuple, dict, set, frozenset, slice, sorted, reversed, enumerate, zip, map, filter, iter, next, type,
-isinstance, exec, eval, compile, breakpoint (in code your exec runs, it pauses there for you).
+isinstance, object, exec, eval, compile, breakpoint (in code your exec runs, it pauses there for you).
 Methods: str: split rsplit join strip lstrip rstrip startswith endswith find rfind index rindex count
 replace upper lower capitalize title isdigit isalpha isspace isalnum isupper islower splitlines
 partition rpartition zfill ljust rjust center. list: append extend insert pop remove index count reverse

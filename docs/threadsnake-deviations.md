@@ -331,6 +331,15 @@ characters)`; none of it runs. CPython's REPL takes any length. Programs
 given to `run()` have no line limit. Pinned by `src/rom.rs`
 `an_overlong_repl_line_is_rejected_whole`.
 
+## A comprehension in a class body sees the class's names
+
+A comprehension is compiled inline in the unit around it (T1), and in a
+class body (T4) that unit's names are its namespace's: so `x` in
+`[x for _ in range(2)]` inside `class A:` is `A`'s `x` if it has one.
+CPython 3.13 gives a class-level comprehension a scope of its own past
+its first iterable, where the class's names aren't seen (the global
+`x`, or a NameError). Pinned by `tests/threadsnake/class_comp_scope.py`.
+
 ## Not pinned by the oracle (the REPL, not the language)
 
 - The REPL continues with `...` after a line ending in `:` (until an

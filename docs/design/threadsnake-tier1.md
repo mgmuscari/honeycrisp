@@ -700,6 +700,29 @@ the lead.
   - TS_BC_VERSION goes up.
   - RED: `class_basic.py`'s first half: a class with attributes and a
     body that loops and deletes a name.
+  - **As built:**
+    - `cp_class` (compiler.s) emits
+      `<mkclass>('C', bases, body(ns), body's code)`.
+    - The body's own name references are recorded as a function's are
+      (`cp_fixup`). `cp_resolve`'s `cp_class_ref` (closures.s) makes them
+      LOAD_NAME, STORE_NAME or DELETE_NAME, and keeps a `global` one a
+      global's.
+    - A load with a function around the class is also a free name.
+      `cp_patchfree` turns it into LOAD_CLASSDEREF (the namespace, then
+      the cell) if that function binds the name. Its children's free
+      names pass through the class unit, never resolved there
+      (`cp_freeup` keeps them).
+    - CO_NQUAL now lists the classes around a unit too (bit 15), and
+      `fn_qual` prints `C.f`. Functions gained `__qualname__`.
+    - `classes.s` (`$FC`) holds `bi_mkclass`, the name ops, and the
+      class attributes (`cl_getattr`: `__name__`, `__qualname__`,
+      `__bases__` and `__mro__` are fields; `__doc__` is None when
+      absent).
+    - The names classes use are interned at boot from `cn_first`
+      (objects.s `cn_names`).
+    - Until U4, a second base is a TypeError.
+    - A class-level comprehension sees the class's names, a pinned
+      deviation (`class_comp_scope.py`).
 - **U3. Instances, methods, `__init__`.**
   - A new heap type, TY_INST: its class and its attribute dict (0 until
     the first attribute).

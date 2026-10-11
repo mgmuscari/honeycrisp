@@ -41,6 +41,7 @@ rom_files!(
     "threadsnake/iters_fc.s",
     "threadsnake/exc.s",
     "threadsnake/pause.s",
+    "threadsnake/classes.s",
     "threadsnake/seam_fd.s",
     // bank $FD
     "threadsnake/lexer.s",
@@ -907,6 +908,43 @@ mod tests {
         r.type_line("\x0B\x0B"); // at ..., its body
         assert_eq!(r.exec("", 100).unwrap().text, "... ... ");
         assert_eq!(r.exec("f()", 100).unwrap().text, "7\n");
+    }
+
+    /// A reset clears the history (#12); and a ring whose state is out of
+    /// range, its magic intact, is set up afresh, never stored past.
+    #[test]
+    fn a_reset_clears_the_history_and_a_bad_ring_starts_afresh() {
+        use crate::cpu::Bus;
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        assert_eq!(r.exec("41", 100).unwrap().text, "41\n");
+        r.m.reset();
+        for _ in 0..600 {
+            r.m.run_frame();
+            if crate::threadsnake::screen(&r.m).iter().any(|l| l.starts_with(">>>")) {
+                break;
+            }
+        }
+        r.m.sys.write(TS_FLAGS as u32, TS_SERIAL);
+        r.sync();
+        assert_eq!(r.exec("\x0B", 100).unwrap().text, "", "nothing to recall after a reset");
+        assert_eq!(r.exec("42", 100).unwrap().text, "42\n");
+        r.m.sys.write(0x6A02, 200); // rh_head out of range
+        assert_eq!(r.exec("\x0B", 100).unwrap().text, "", "a bad ring: empty");
+        assert_eq!(r.exec("43", 100).unwrap().text, "43\n");
+        assert_eq!((r.m.sys.read(0x6A02), r.m.sys.read(0x6A03)), (1, 1), "afresh, one line kept");
+        assert_eq!(r.exec("\x0B", 100).unwrap().text, "43\n");
+    }
+
+    /// T4 U2: a class statement typed at the REPL is a block, as a def is.
+    #[test]
+    fn a_class_block_at_the_repl() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.type_line("class C:");
+        r.type_line("    x = 41");
+        r.type_line("    def f():");
+        r.type_line("        return C.x + 1");
+        assert_eq!(r.exec("", 100).unwrap().text, "... ... ... ... ");
+        assert_eq!(r.exec("C.f(), C", 100).unwrap().text, "(42, <class '__main__.C'>)\n");
     }
 
     /// F9: Ctrl-C stops a running program with KeyboardInterrupt, from the
