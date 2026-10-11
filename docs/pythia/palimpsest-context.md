@@ -41,7 +41,10 @@ replace upper lower capitalize title isdigit isalpha isspace isalnum isupper isl
 partition rpartition zfill ljust rjust center. list: append extend insert pop remove index count reverse
 sort copy clear. dict: keys values items get setdefault update pop popitem copy clear fromkeys. set: add
 discard remove pop union intersection difference symmetric_difference issubset issuperset isdisjoint
-and the _update forms.
+intersection_update difference_update symmetric_difference_update. A generator: send close throw.
+Keyword arguments: print(sep=, end=, flush=), sorted() and list.sort(key=, reverse=), min() and
+max(key=, default=), str.split(sep=, maxsplit=), zip(strict=), int(base=). Attributes: a slice's start,
+stop and step; an int's real, imag, numerator and denominator.
 
 The machine's own builtins:
 - peek(address) reads a byte at a 24-bit address; poke(address, byte) writes one.

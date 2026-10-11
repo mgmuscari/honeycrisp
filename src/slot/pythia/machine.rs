@@ -426,6 +426,9 @@ impl Machine {
                     if env.cancelled() { return Err("cancelled".into()); }
                     env.sleep(WAIT_SLICE);
                     if env.cancelled() { return Err("cancelled".into()); }
+                    // A take-over ends the wait at once: the step's end
+                    // holds, and the input is the user's (mailbox #27).
+                    if env.taken_over() { ended = Some((i, "the user took over")); break; }
                     if i < WAIT_MIN_SLICES { continue; }
                     // A drive running is never settled; once it stops, the
                     // target's own rule starts afresh (mailbox #88).
@@ -504,6 +507,10 @@ mod tests {
         /// ...and resumes it after this many 50 ms slices.
         resume_at_sleep: Option<usize>,
         taken: bool,
+        /// The user takes over during the n'th 50 ms slice of a wait.
+        take_at_sleep: Option<usize>,
+        /// The slice at which the machine first said it holds.
+        held_at: Option<usize>,
         /// What the machine said of holding, in order.
         held: Vec<bool>,
     }
@@ -560,10 +567,14 @@ mod tests {
             self.sleeps += 1;
             if self.kill_at_sleep == Some(self.sleeps) { self.cancelled = true; }
             if self.resume_at_sleep == Some(self.sleeps) { self.taken = false; }
+            if self.take_at_sleep == Some(self.sleeps) { self.taken = true; }
         }
         fn busy(&self) -> bool { self.busy_until.is_some_and(|n| self.sleeps < n) }
         fn taken_over(&self) -> bool { self.taken }
-        fn holding(&mut self, on: bool) { self.held.push(on); }
+        fn holding(&mut self, on: bool) {
+            if on && self.held_at.is_none() { self.held_at = Some(self.sleeps); }
+            self.held.push(on);
+        }
     }
 
     fn cfg() -> Config {
@@ -679,6 +690,21 @@ mod tests {
         assert!(path(&m).contains(&(Think, Held)), "{:?}", m.transitions);
         assert_eq!(m.steps, 1, "the re-look after resuming costs no step (mailbox #23)");
         assert!(env.asked[1].contains("User took over between steps; look again"), "{}", env.asked[1]);
+        assert_eq!(m.state, Done);
+    }
+
+    #[test]
+    fn a_take_over_during_a_wait_holds_at_once() {
+        // Mailbox #27: a wait checked only cancel, so F4 during `wait 10`
+        // handed input over after the full 10 s.
+        let wait = r#"{"screen":"s","thought":"t","do":"wait","input":["10"]}"#;
+        let mut env = Script::new(&[wait, DONE]);
+        env.take_at_sleep = Some(2);
+        env.resume_at_sleep = Some(20);
+        let mut m = Machine::new(cfg());
+        assert_eq!(m.run(&mut env, &mut Keyboard::default()), Ok(()));
+        assert!(env.held_at.is_some_and(|n| n <= 3), "held at slice {:?}", env.held_at);
+        assert!(env.asked[1].contains("the user took over"), "{}", env.asked[1]);
         assert_eq!(m.state, Done);
     }
 

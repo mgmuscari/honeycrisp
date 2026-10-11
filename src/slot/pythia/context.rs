@@ -55,6 +55,15 @@ mod tests {
     }
 
     #[test]
+    fn the_reference_names_every_method_attribute_and_keyword() {
+        // Mailbox #27: "and the _update forms" hid three methods.
+        let names = table(include_str!("../../../rom/threadsnake/objects.s"), "mt_names");
+        assert!(names.contains(&"append".to_string()) && names.contains(&"symmetric_difference_update".to_string()), "{names:?}");
+        let missing: Vec<_> = names.iter().filter(|n| !named(PALIMPSEST, n)).collect();
+        assert!(missing.is_empty(), "methods, attributes and keywords the reference doesn't name: {missing:?}");
+    }
+
+    #[test]
     fn the_reference_names_every_exception_class() {
         let src = include_str!("../../../rom/threadsnake/repl.s");
         let classes: Vec<&str> = src.lines().filter(|l| l.starts_with("exn_"))
