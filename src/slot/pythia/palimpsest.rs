@@ -9,7 +9,7 @@
 //! an action (`look`), for graphics.
 
 use super::machine::{Config, Env, Observation, Outcome, Profile, Step};
-use super::{Action, ExecResult, StateResult};
+use super::{Action, ExecResult, FramesResult, StateResult, SteerAct, PAUSED, frame_flag, pause_refusal, trigger};
 
 /// What only the Palimpsest target does.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,19 +22,25 @@ pub enum CodeAct {
     State,
     /// Attach a screenshot to the next look (only with vision).
     Look,
+    /// The open pause's frames and their locals (P6).
+    Frames,
+    /// Let the paused raise go on as if there had been no pause (P6).
+    Unwind,
 }
 
-#[derive(Default)]
 pub struct Palimpsest {
     /// The backend can see the screen: `look` is offered.
     vision: bool,
     /// A `look` asked for the screenshot with the next observation.
     look: bool,
+    /// A pause may be open: the next look asks FRAMES. True at the start
+    /// (an F6 session begins at one), then only while the driver says so.
+    pause_open: bool,
 }
 
 impl Palimpsest {
     pub fn new(vision: bool) -> Self {
-        Palimpsest { vision, look: false }
+        Palimpsest { vision, look: false, pause_open: true }
     }
 }
 
@@ -48,6 +54,7 @@ impl Profile for Palimpsest {
         p.push_str("- NOTEBOOK:");
         p.push_str(rest);
         if self.vision { p.push_str(LOOK); }
+        p.push_str(PAUSES);
         p.push_str(ACTIONS);
         if cfg.revise { p.push_str(REVISE); }
         p.push_str(RULES);
@@ -61,7 +68,7 @@ impl Profile for Palimpsest {
     fn schema(&self, cfg: &Config) -> serde_json::Value {
         let mut kinds = vec!["exec", "eval", "state"];
         if self.vision { kinds.push("look"); }
-        kinds.extend(["wait", "note", "patch"]);
+        kinds.extend(["frames", "unwind", "wait", "note", "patch"]);
         if cfg.revise { kinds.push("revise"); }
         kinds.push("done");
         serde_json::json!({
@@ -79,6 +86,15 @@ impl Profile for Palimpsest {
     fn observe(&mut self, env: &mut dyn Env, _cfg: &Config, _settle: bool) -> Result<Observation, String> {
         let mut text = String::new();
         let frame = if std::mem::take(&mut self.look) { env.look().0 } else { None };
+        if self.pause_open {
+            match env.propose(Action::Frames)? {
+                (0, _, data) => match FramesResult::decode(&data) {
+                    Some(f) => text.push_str(&format!("Paused: {}\n\n", paused_at(&f))),
+                    None => text.push_str("Paused (the driver's FRAMES couldn't be read: use frames)\n\n"),
+                },
+                _ => self.pause_open = false,
+            }
+        }
         if frame.is_some() { text.push_str("SCREEN: the attached image, as the display shows it now.\n\n"); }
         let state = match env.propose(Action::State)? {
             (0, _, data) => render_state(&data),
@@ -105,6 +121,8 @@ impl Profile for Palimpsest {
             "eval" => Step::Act(CodeAct::Eval(nonempty(sentence.clone(), "an eval")?)),
             "state" => Step::Act(CodeAct::State),
             "look" if self.vision => Step::Act(CodeAct::Look),
+            "frames" => Step::Act(CodeAct::Frames),
+            "unwind" => Step::Act(CodeAct::Unwind),
             "wait" => Step::Wait(sentence.split(|c: char| !c.is_ascii_digit()).find(|t| !t.is_empty())
                 .and_then(|t| t.parse::<u64>().ok()).unwrap_or(2).clamp(1, 30)),
             "note" => Step::Note(nonempty(code.trim().to_string(), "a note")?),
@@ -119,7 +137,7 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
                 }
                 Step::Done(sentence)
             }
-            d => return Err(format!("unknown action {d:?}: use exec, eval, state,{} wait, note, patch or done",
+            d => return Err(format!("unknown action {d:?}: use exec, eval, state,{} frames, unwind, wait, note, patch or done",
                 if self.vision { " look," } else { "" })),
         })
     }
@@ -130,6 +148,8 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
             CodeAct::Eval(e) => format!("eval {e}"),
             CodeAct::State => "state".into(),
             CodeAct::Look => "look".into(),
+            CodeAct::Frames => "frames".into(),
+            CodeAct::Unwind => "unwind".into(),
         }
     }
 
@@ -144,12 +164,12 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
             CodeAct::Exec(source) => {
                 let head = first_line(&source);
                 match env.propose(Action::Exec { source: source.into_bytes() })? {
-                    (0, _, data) => format!("exec {head}: {}", result_line(&data, false)),
+                    (0, value, data) => format!("exec {head}: {}", self.resumed(value, &data, false)),
                     (v, why, _) => format!("exec {head}: {}", refused(v, why)),
                 }
             }
             CodeAct::Eval(e) => match env.propose(Action::Eval { source: e.clone().into_bytes() })? {
-                (0, _, data) => format!("eval {e}: {}", result_line(&data, true)),
+                (0, value, data) => format!("eval {e}: {}", self.resumed(value, &data, true)),
                 (v, why, _) => format!("eval {e}: {}", refused(v, why)),
             },
             CodeAct::State => match env.propose(Action::State)? {
@@ -160,8 +180,79 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
                 self.look = true;
                 "look: the screenshot comes with your next turn".into()
             }
+            CodeAct::Frames => match env.propose(Action::Frames)? {
+                (0, _, data) => {
+                    self.pause_open = true;
+                    format!("frames: {}", render_frames(&data))
+                }
+                (_, pause_refusal::NO_PAUSE, _) => { self.pause_open = false; "frames: no pause is open".into() }
+                (v, why, _) => format!("frames: {}", refused(v, why)),
+            },
+            CodeAct::Unwind => match env.propose(Action::Steer { act: SteerAct::Unwind, frame: 0, source: vec![] })? {
+                // The paused EXEC or EVAL finishes: its result is the unwind's.
+                (0, value, data) => format!("unwind: {}", self.resumed(value, &data, false)),
+                (_, pause_refusal::NO_PAUSE, _) => { self.pause_open = false; "unwind: no pause is open".into() }
+                (v, why, _) => format!("unwind: {}", refused(v, why)),
+            },
         }))
     }
+}
+
+impl Palimpsest {
+    /// The result of code that ran, or ran on after a pause: it may have
+    /// paused (again).
+    fn resumed(&mut self, value: u8, data: &[u8], eval: bool) -> String {
+        self.pause_open = value == PAUSED;
+        let line = result_line(data, eval);
+        if self.pause_open { format!("{line}, and paused there: its frames are kept until you unwind") } else { line }
+    }
+}
+
+/// "ZeroDivisionError: division by zero in f, line 3 (2 frames)", with
+/// what the program controls (its message, its names) on one line.
+fn paused_at(f: &FramesResult) -> String {
+    one_line(&f.pause().summary())
+}
+
+/// Control characters escaped: a program's text can't start a line, so it
+/// can't pass for a section of the prompt.
+fn one_line(s: &str) -> String {
+    s.chars().map(|c| if c.is_control() { c.escape_default().to_string() } else { c.to_string() }).collect()
+}
+
+/// FRAMES's fields for the prompt, innermost first; reprs quoted as in
+/// STATE (mailbox #63).
+fn render_frames(data: &[u8]) -> String {
+    let Some(f) = FramesResult::decode(data) else {
+        return format!("(the driver's FRAMES couldn't be read: {} bytes)", data.len());
+    };
+    let t = |b: &[u8]| one_line(&String::from_utf8_lossy(b));
+    let q = |b: &[u8]| format!("{:?}", String::from_utf8_lossy(b));
+    let by = match f.trigger {
+        trigger::AGENT => "your exec or eval",
+        trigger::UNCAUGHT => "an error the user's program didn't catch",
+        trigger::BREAKPOINT => "breakpoint()",
+        trigger::CATCH => "your catch filter",
+        _ => "the driver",
+    };
+    let mut out = format!("{}: {}, opened by {by}", t(&f.class), t(&f.message));
+    for (i, fr) in f.frames.iter().enumerate() {
+        let mut kind = vec![];
+        if fr.flags & frame_flag::GENERATOR != 0 { kind.push("generator"); }
+        if fr.flags & frame_flag::BASE != 0 { kind.push("base"); }
+        let kind = if kind.is_empty() { String::new() } else { format!(" ({})", kind.join(", ")) };
+        out.push_str(&format!("\n  {i} {}, line {}{kind}", t(&fr.function), fr.line));
+        for (n, ty, r) in &fr.locals {
+            out.push_str(&format!("\n    {}: {} = {}", t(n), t(ty), q(r)));
+        }
+        if fr.total as usize > fr.locals.len() {
+            out.push_str(&format!("\n    ({} more locals not shown)", fr.total as usize - fr.locals.len()));
+        }
+    }
+    if f.total as usize > f.frames.len() {
+        out.push_str(&format!("\n  ({} more frames not shown)", f.total as usize - f.frames.len()));
+    }
+    out
 }
 
 /// STATE's fields for the prompt (mailbox #63). Everything the program
@@ -231,6 +322,13 @@ An exec or eval has 30 seconds: past that it is stopped with an error line.\n\
 const SCREEN: &str = "- SCREEN: a screenshot, only on the turn after you asked for one with do \"look\".\n";
 const LOOK: &str = "- do \"look\": attach a screenshot to your next turn: for graphics, which STATE can't show.\n";
 
+/// Pauses (P6).
+const PAUSES: &str = "- do \"frames\": when code raises an error it doesn't catch, it pauses before unwinding, with \
+every frame kept, and each turn begins \"Paused: <error> in <function>, line <n> (<k> frames)\". frames lists the \
+pause's frames, innermost (0, where it was raised) first, with each one's locals.\n\
+- do \"unwind\": let the paused error go on as if there had been no pause: a handler gets it, or it comes back \
+as the error line. A pause stays open until then.\n";
+
 const ACTIONS: &str = "- do \"wait\": input is seconds to let the machine run, 1-30.\n\
 - do \"note\": input is a note for your notebook. The notebook is shown to you every turn; your thoughts are \
 not, so write down anything you will need later.\n\
@@ -258,6 +356,7 @@ mod tests {
     use crate::agent_panel::Kind;
     use crate::slot::pythia::backend::Event;
     use crate::slot::pythia::http::Frame;
+    use crate::slot::pythia::PauseFrame;
     use crate::slot::pythia::machine::{Machine, State, Verdict};
     use std::collections::VecDeque;
     use std::time::Duration;
@@ -275,6 +374,22 @@ mod tests {
         output: String,
         settles: usize,
         looks: usize,
+        /// The pause `f(0)` opens (P6), until unwound.
+        pause: Option<FramesResult>,
+    }
+
+    fn zero_division() -> FramesResult {
+        FramesResult {
+            class: b"ZeroDivisionError".to_vec(),
+            message: b"division by zero".to_vec(),
+            trigger: trigger::AGENT,
+            total: 2,
+            frames: vec![
+                PauseFrame { function: b"f".to_vec(), line: 3, flags: 0, total: 1,
+                    locals: vec![(b"x".to_vec(), b"int".to_vec(), b"0".to_vec())] },
+                PauseFrame { function: b"<module>".to_vec(), line: 1, flags: frame_flag::BASE, total: 0, locals: vec![] },
+            ],
+        }
     }
 
     impl Env for Driver {
@@ -288,6 +403,10 @@ mod tests {
             Ok(match a {
                 Action::Exec { source } => {
                     let s = String::from_utf8(source).unwrap();
+                    if s == "f(0)" {
+                        self.pause = Some(zero_division());
+                        return Ok((0, PAUSED, r("", "", "ZeroDivisionError: division by zero")));
+                    }
                     match s.split_once(" = ") {
                         Some((n, v)) => { self.globals.push((n.trim().into(), v.trim().into())); (0, 0, r("", "", "")) }
                         None if s.starts_with("print(") => {
@@ -311,6 +430,14 @@ mod tests {
                     let st = StateResult { total: self.globals.len() as u16, globals, output: self.output.clone().into_bytes(), mode: b"text".to_vec(), rows };
                     (0, 0, st.encode())
                 }
+                Action::Frames => match &self.pause {
+                    Some(f) => (0, 0, f.encode()),
+                    None => (1, pause_refusal::NO_PAUSE, vec![]),
+                },
+                Action::Steer { act: SteerAct::Unwind, frame: 0, .. } => match self.pause.take() {
+                    Some(_) => (0, 0, r("", "", "ZeroDivisionError: division by zero")),
+                    None => (1, pause_refusal::NO_PAUSE, vec![]),
+                },
                 _ => (1, 0, vec![]),
             })
         }
@@ -435,8 +562,61 @@ mod tests {
         assert!(p.parse(&reply("click", &["100 100"]), &cfg).is_err());
         assert!(p.parse(&reply("done", &["x"]), &cfg).is_err());
         let kinds = p.schema(&cfg)["properties"]["do"]["enum"].clone();
-        assert_eq!(kinds, serde_json::json!(["exec", "eval", "state", "look", "wait", "note", "patch", "done"]));
+        assert_eq!(kinds, serde_json::json!(["exec", "eval", "state", "look", "frames", "unwind", "wait", "note", "patch", "done"]));
         let sys = p.system_prompt(&cfg);
         assert!(sys.contains("31 bits") && sys.contains("no floats") && sys.contains("peek(address)"), "{sys}");
     }
+
+    // ---- P6: exceptions to the agent -----------------------------------
+
+    #[test]
+    fn an_exec_that_raises_pauses_and_every_look_then_begins_with_the_pause() {
+        let (_, env) = session(&[
+            reply("exec", &["f(0)"]),
+            reply("frames", &[]),
+            reply("unwind", &[]),
+            reply("done", &["It divided by zero."]),
+        ]);
+        let a = &env.asked;
+        assert!(!a[0].contains("Paused:"), "{}", a[0]);
+        assert!(a[1].contains("exec \"f(0)\": raised ZeroDivisionError: division by zero, and paused there"), "{}", a[1]);
+        let obs = &a[1][a[1].find("Paused:").expect("a pause is open")..];
+        assert!(obs.starts_with("Paused: ZeroDivisionError: division by zero in f, line 3 (2 frames)\n"), "{obs}");
+        assert!(a[1].find("Paused:") < a[1].find("STATE ("), "the observation begins with it");
+        assert!(a[2].contains("Paused: ZeroDivisionError"), "still open: {}", a[2]);
+        assert!(a[2].contains("frames: ZeroDivisionError: division by zero, opened by your exec or eval\n  0 f, line 3\n    x: int = \"0\"\n  1 <module>, line 1 (base)"), "{}", a[2]);
+        assert!(a[3].contains("unwind: raised ZeroDivisionError: division by zero"), "{}", a[3]);
+        assert!(!a[3].contains("Paused:"), "unwound: {}", a[3]);
+        let unwinds: Vec<_> = env.proposals.iter().filter(|p| matches!(p, Action::Steer { .. })).collect();
+        assert_eq!(unwinds, [&Action::Steer { act: SteerAct::Unwind, frame: 0, source: vec![] }]);
+    }
+
+    #[test]
+    fn without_a_pause_frames_and_unwind_say_so_and_looks_cost_no_frames_request() {
+        let (_, env) = session(&[reply("frames", &[]), reply("unwind", &[]), reply("exec", &["x = 1"]), reply("done", &["Nothing paused."])]);
+        assert!(env.asked[1].contains("frames: no pause is open"), "{}", env.asked[1]);
+        assert!(env.asked[2].contains("unwind: no pause is open"), "{}", env.asked[2]);
+        // The first look asks once (a session can start at a pause: F6);
+        // after that only a paused result, or a frames or unwind, opens the question.
+        let frames = env.proposals.iter().filter(|a| matches!(a, Action::Frames)).count();
+        assert_eq!(frames, 2, "the first look's and the frames action's: {:?}", env.proposals);
+    }
+
+    #[test]
+    fn a_session_that_starts_at_a_pause_sees_it_first() {
+        // F6 on a type (b) pause: the pause is open before the first look.
+        let mut env = Driver { replies: [reply("done", &["It is a zero."])].into_iter().collect(), ..Driver::default() };
+        env.pause = Some(FramesResult { trigger: trigger::UNCAUGHT, ..zero_division() });
+        let mut m = Machine::new(Config { goal: "why?".into(), max_steps: 4, max_tokens: 100, ..Config::default() });
+        assert_eq!(m.run(&mut env, &mut Palimpsest::new(false)), Ok(()));
+        assert!(env.asked[0].contains("Paused: ZeroDivisionError: division by zero in f, line 3 (2 frames)"), "{}", env.asked[0]);
+    }
+
+    #[test]
+    fn the_prompt_explains_pauses() {
+        let sys = Palimpsest::new(false).system_prompt(&Config::default());
+        assert!(sys.contains("do \"frames\"") && sys.contains("do \"unwind\""), "{sys}");
+        assert!(sys.contains("Paused:"), "{sys}");
+    }
 }
+

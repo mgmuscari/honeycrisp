@@ -471,6 +471,14 @@ impl FramesResult {
     }
 }
 
+impl FramesResult {
+    /// Where it stopped, as the guest's PAUSED note says it.
+    pub fn pause(&self) -> Pause {
+        let (function, line) = self.frames.first().map_or((b"?".to_vec(), 0), |f| (f.function.clone(), f.line));
+        Pause { trigger: self.trigger, frames: self.total, line, class: self.class.clone(), message: self.message.clone(), function }
+    }
+}
+
 /// The guest's PAUSED note (P6): where a pause stopped, for the host's
 /// panel. Trigger u8, frames u16, line u16, then class, message and
 /// function as u16-length fields.
