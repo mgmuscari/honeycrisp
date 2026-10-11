@@ -4576,7 +4576,10 @@ cp_finish:
         lsr a
         lsr a
         lsr a
-        sta [p0],y
+        bit ts_flags            ; (TSF_DRIVER: the driver's code)
+        bpl @nd
+        ora #CF_DRIVER
+@nd:    sta [p0],y
         M16
         lda f:cp_nf             ; CO_NFREE << 8 | CO_NCELL
         xba

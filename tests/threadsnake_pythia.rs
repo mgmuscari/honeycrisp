@@ -1163,25 +1163,36 @@ fn ctrl_c_at_a_programs_breakpoint_raises_keyboardinterrupt() {
     assert_eq!(pauses.lock().unwrap().last(), Some(&None));
 }
 
-/// P6b (c) outside a session: a CATCH filter set in one session pauses a
-/// later program at the raise, though a handler catches it; Ctrl-C lets
-/// it go to that handler and the program goes on.
+/// Mailbox #51: a CATCH filter lasts only for the session that set it. Set
+/// in one session, it's gone when that session ends: at >>> with the
+/// debugger on, a later program's raise of that class, caught by its
+/// handler, doesn't pause.
 #[test]
-fn a_catch_filter_pauses_a_program_and_ctrl_c_hands_it_on() {
-    let (mut r, seen, pauses) = debugging(vec![Event::Propose(catch("ZeroDivisionError")),
+fn a_catch_filter_ends_with_its_session() {
+    let (mut r, seen, pauses) = debugging(vec![Event::Propose(catch("KeyError ZeroDivisionError")),
         Event::Tokens { text: b"set".to_vec(), last: true }]);
     r.m.sys.slots[4].as_mut().unwrap().request_attach();
     run_until(&mut r, 3000, |r| String::from_utf8_lossy(&r.m.sys.scc.b.tx).contains("set"));
     run_until(&mut r, 200, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
-    assert_eq!(results(&seen)[0].1, 0);
-    run_program(&mut r, "try:\n    1 // 0\nexcept ZeroDivisionError:\n    print('handled')\n");
-    let tx = String::from_utf8_lossy(&r.m.sys.scc.b.tx).into_owned();
-    assert!(tx.ends_with("in <module>, line 2 (F6: Pythia, Ctrl-C: let it go)\n"), "{tx:?}");
-    assert_eq!(pauses.lock().unwrap()[0].as_ref().map(|p| p.trigger), Some(3));
-    r.press(3);
+    assert_eq!(results(&seen)[0].1, 0, "CATCH set");
+    run_program(&mut r, "try:\n    {}['x']\nexcept KeyError:\n    print('handled')\n");
     run_until(&mut r, 200, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
     let tx = String::from_utf8_lossy(&r.m.sys.scc.b.tx).into_owned();
-    assert!(tx.ends_with("let it go)\nhandled\n>>> "), "{tx:?}");
+    assert!(tx.ends_with("handled\n>>> "), "{tx:?}");
+    assert!(pauses.lock().unwrap().is_empty(), "no pause: {:?}", pauses.lock().unwrap());
+}
+
+/// Mailbox #43.2, #50.1: the driver's code is marked (CF_DRIVER) and hidden
+/// from pauses, as the prelude's is: at >>> with the debugger on, an error
+/// inside the driver (its state() calling a peek the user rebound) prints
+/// as it is and never pauses.
+#[test]
+fn an_error_in_the_drivers_code_never_pauses() {
+    let (mut r, _seen, pauses) = debugging(vec![]);
+    r.exec("peek = 0", 100).unwrap();
+    let out = r.exec("pythia().state()", 1200).unwrap().text;
+    assert_eq!(out, "TypeError: 'int' object is not callable\n");
+    assert!(pauses.lock().unwrap().is_empty(), "no pause: {:?}", pauses.lock().unwrap());
 }
 
 /// Mailbox #17: a session cut short at a (b) pause lets it go and the

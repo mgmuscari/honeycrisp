@@ -332,8 +332,8 @@ py_none:
         rts
 
 py_load:
-        lda ts_flags            ; (its <names> are names)
-        ora #TSF_PRELUDE
+        lda ts_flags            ; (its <names> are names; its code is the
+        ora #TSF_PRELUDE|TSF_DRIVER ; driver's, CF_DRIVER: pause.s)
         sta ts_flags
         lda #py_driver & $FFFF
         sta p1
@@ -342,7 +342,7 @@ py_load:
         lda #CU_MODULE
         jsl cp_compile_l
         lda ts_flags
-        and #$FFFF-TSF_PRELUDE
+        and #$FFFF-TSF_PRELUDE-TSF_DRIVER
         sta ts_flags
         jmp ex_tail
 
@@ -403,6 +403,8 @@ py_detach:
         sta f:pz_back           ; repl.s py_atprompt)
         lda #$0000
         sta f:py_live
+        sta f:py_cmask          ; (a CATCH filter ends with its session:
+        sta f:py_cmask+2        ; mailbox #51)
         M8
         lda f:py_c2d
         sta f:PY_C02D

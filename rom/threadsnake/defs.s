@@ -317,6 +317,7 @@ TSF_PYCAP  = $20            ; a Pythia EXEC/EVAL runs: output is copied to
 TSF_ERRMSG = $40            ; an error's message is being printed: it goes
                             ; to ex_buf, from which ts_err_end makes the
                             ; exception (exc.s)
+TSF_DRIVER = $80            ; compiling Pythia's driver: its code is CF_DRIVER
 ; the VM's registers (24-bit pointers in 4 bytes, top byte 0)
 vm_ip      = $04            ; next bytecode
 vm_sp      = $08            ; next free cell of the value stack
@@ -501,6 +502,8 @@ CF_VARARGS = $01            ; a *args parameter (local CO_NARGS + CO_KWONLY)
 CF_VARKW   = $02            ; a **kwargs parameter (the local after it)
 CF_GEN     = $04            ; a generator function (it yields): a call
                             ; makes a generator (gens.s)
+CF_DRIVER  = $08            ; Pythia's driver (pythia.s, TSF_DRIVER): hidden
+                            ; from pauses (pause.s px_hidden, mailbox #43)
 ; function object fields
 FN_CODE    = 4
 FN_ATTRS   = 8              ; a dict of attributes (0: none)

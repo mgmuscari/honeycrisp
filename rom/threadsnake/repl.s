@@ -211,7 +211,7 @@ ts_vmreset:
         lda #$FFFF              ; (no builder runs: hash.s)
         sta f:ht_hbase
         lda ts_flags
-        and #$FFFF-TSF_COMPILING-TSF_CAPTURE-TSF_PRELUDE-TSF_PYCAP-TSF_ERRMSG
+        and #$FFFF-TSF_COMPILING-TSF_CAPTURE-TSF_PRELUDE-TSF_PYCAP-TSF_ERRMSG-TSF_DRIVER
         sta ts_flags
         lda #$0000              ; (no Pythia EXEC runs)
         sta f:py_inexec
@@ -307,7 +307,7 @@ py_atprompt:
 ts_repl_ret: .word (ts_repl & $FFFF)-1
 
 ; The session ends: the card hears CANCEL (so the host reports the end),
-; and $C02D is put back as the session found it.
+; $C02D is put back as the session found it, and its CATCH filter goes.
 ; Entry A16 I16; exit A16 I16. A, X clobbered.
 py_endsess:
         M8
@@ -332,6 +332,8 @@ py_endsess:
         M16
         lda #$0000
         sta f:py_live
+        sta f:py_cmask          ; (a CATCH filter ends with its session:
+        sta f:py_cmask+2        ; mailbox #51)
         rts
 ; CANCEL's frame: seq, op 3, flags (header version 1), no payload, the
 ; empty payload's CRC ($FFFF).

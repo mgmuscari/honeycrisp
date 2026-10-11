@@ -35,7 +35,8 @@
 
 ; Carry set when nothing would catch ex_cur before it leaves the EXEC's
 ; code frame: pz_bnd = that frame. Carry clear when an except clause
-; stands in the way (or the chain has no such frame).
+; stands in the way, when the driver's code is on the way (its error is
+; its own: mailbox #50), or when the chain has no such frame.
 ; Entry A16 I16; exit A16 I16. A, X, Y, m0, p0-p2 clobbered.
 px_scan:
         lda vm_fp
@@ -52,6 +53,10 @@ px_scan:
         ldy #FR_CODE+2
         lda [p0],y
         sta p1+2
+        ldy #CO_FLAGS
+        lda [p1],y
+        and #CF_DRIVER
+        bne @no
         jsr px_excepted
         bcs @no
         ldy #FR_PREV            ; its caller's: the one that called <py>?
@@ -590,12 +595,22 @@ px_frame:
 @no:    clc
         rts
 
-; Carry set when frame p1's code is the prelude's (hidden): its name
-; starts with '<' and is not <lambda> or <genexpr>. A = its name index
-; ($FFFF: none, module code).
+; Carry set when frame p1's code is hidden: the driver's (CF_DRIVER,
+; mailbox #43, #50), or the prelude's (its name starts with '<' and is not
+; <lambda> or <genexpr>). A pause never numbers, targets or fires in one.
+; A = its name index ($FFFF: none, module code).
 ; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
 px_hidden:
         jsr px_fname
+        pha
+        ldy #CO_FLAGS
+        lda [p2],y
+        and #CF_DRIVER
+        beq @nd
+        pla
+        sec
+        rts
+@nd:    pla
         cmp #$FFFF
         beq @vis
         cmp f:nm_lambda
