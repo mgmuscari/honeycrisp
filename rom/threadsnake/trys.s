@@ -251,10 +251,6 @@ cp_none_load:
 ; $FFFF at either end (no line mark has it at either).
 ; Entry A16 I16; exit A16 I16. A, X clobbered.
 cp_ex_add:
-        lda t0                  ; (its bounds: never right after a call)
-        jsr cp_bound_check
-        lda t0+2
-        jsr cp_bound_check
         lda f:ln_top
         sec
         sbc #12
@@ -276,43 +272,60 @@ cp_ex_add:
         sta f:(cp_code & $FF0000)+8,x
         rts
 
-; SystemError (a compiler defect) when the instruction before code
-; address A is call-like: a call's vm_ip, a suspended frame's FR_IP - 1,
-; the line table and throw() all take the instruction in progress to be
-; where the call is, so no region may start or end just after one
-; (mailbox #19 condition 2, #20).
-; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
-cp_bound_check:
-        pha                     ; 3,s: the bound
-        lda #$FFFF
-        pha                     ; 1,s: the opcode before it ($FFFF: none)
-        ldy cu_code0
-@w:     tya
-        cmp 3,s
-        bcs @at
+; SystemError (a compiler defect) when the last instruction emitted is
+; call-like, at a region's bound (each is checked as it is reached): a
+; call's vm_ip, a suspended frame's FR_IP - 1, the line table and
+; throw() all take the instruction in progress to be where the call is,
+; so no region may start or end just after one (mailbox #19 condition 2,
+; #20). The unit's bytecode is scanned from where the last check got to
+; (cp_scan, per unit), so compiling stays linear (#29); from its start
+; again only when code was taken back past that point.
+; Entry A16 I16; exit A16 I16. All registers kept.
+cp_bound_now:
+        pha
+        phx
+        phy
+        lda f:cp_lvl
+        asl a
+        tax
+        lda f:cp_scan,x
+        tay                     ; Y: the last instruction scanned
+        cmp cu_code0
+        bcc @re
+        cmp cu_code
+        bcc @w
+@re:    ldy cu_code0            ; (none yet, or taken back: afresh)
+        cpy cu_code
+        beq @x                  ; (no instruction yet)
+@w:     phx
         tyx
-        lda f:cp_code,x
+        lda f:cp_code,x         ; Y + its length: the next
         and #$00FF
-        sta 1,s
         tax
         lda op_len,x
         and #$00FF
-        pha
+        sta cp_t
         tya
         clc
-        adc 1,s
+        adc cp_t
+        plx
+        cmp cu_code
+        bcs @last
         tay
-        pla
         bra @w
-@at:    pla
-        ply
-        cmp #OP_COUNT
-        bcs @x
+@last:  tya
+        sta f:cp_scan,x
+        tyx
+        lda f:cp_code,x
+        and #$00FF
         tax
         lda cp_calllike,x
         and #$00FF
         bne @bad
-@x:     rts
+@x:     ply
+        plx
+        pla
+        rts
 @bad:   ldx #e_bound & $FFFF
         jml ts_raise_l
 ; Per opcode: 1 when it is call-like (a call, FOR_ITER, SEND, a yield,
@@ -359,6 +372,7 @@ cp_try:
         lda #CP_SK_TRY
         jsr cp_header
         jsr lx_next
+        jsr cp_bound_now        ; (its body starts: a region's bound)
         lda #FBK_TRY            ; (its depth: d)
         jsr cp_fb_push
         lda cu_code
@@ -399,6 +413,7 @@ cp_finally:
         brl @stubs
 @real:  lda #CP_SK_FINALLY
         jsr cp_header
+        jsr cp_bound_now
         lda cu_code
         pha                     ; the region the finally covers ends here
         lda #OP_FINALLY         ; the normal way in: [prev None False]
@@ -411,6 +426,7 @@ cp_finally:
         jsr cp_fb_cur           ; FF: the finally's body (the jumps to it
         lda f:fb_stk+FB_JF,x    ; land here)
         jsr cp_patch_here
+        jsr cp_bound_now
         lda cu_code
         pha                     ; 1,s: FF, 3,s: the region's end
         jsr cp_fb_cur           ; in its body, the try's record stands for
@@ -418,6 +434,7 @@ cp_finally:
         sta f:fb_stk+FB_KIND,x  ; state back (its chains are kept)
         jsr lx_next
         jsr cp_suite
+        jsr cp_bound_now
         lda 1,s                 ; its cleanup's region: FF .. here
         sta t0
         lda cu_code
@@ -527,6 +544,7 @@ cp_dset:
 ; Entry A16 I16; exit A16 I16.
 cp_excepts:
         jsr cp_fb_cur           ; the body's entry: its start .. here
+        jsr cp_bound_now
         lda f:fb_stk+FB_START,x
         sta t0
         lda cu_code
@@ -537,6 +555,7 @@ cp_excepts:
         ldx #$FFFF
         jsr cp_emit_op16
         pha                     ; 1,s: that jump, 3,s: d
+        jsr cp_bound_now
         lda cu_code             ; X: [e]
         sta t1
         lda 3,s
@@ -613,9 +632,11 @@ cp_excepts:
         jsr cp_emit
         lda #-1
         jsr cp_stack
-@body:  lda cu_code
+@body:  jsr cp_bound_now
+        lda cu_code
         pha                     ; its start
         jsr cp_suite
+        jsr cp_bound_now
         lda cu_code
         pha                     ; 1,s its end, 3,s its start, 5,s the test's
         lda #OP_POP_EXCEPT      ; jump, 7,s the jump to the else, 9,s d
@@ -685,6 +706,7 @@ cp_excepts:
         lda #OP_RERAISE
         jsr cp_emit
 @nore:  jsr cp_fb_pop
+        jsr cp_bound_now
         lda f:fb_stk+FB_X,x     ; C: the handlers' cleanup, X .. here
         sta t0
         lda cu_code
@@ -861,72 +883,87 @@ cp_extab:
 @x:     lda t3
         rts
 
-; Each entry's parent in the table at [p2], t3 bytes long: the smallest
-; entry after it that is around it (an outer try's entries come after
-; its inner ones', so no entry is its own ancestor).
+; Each entry's parent in the table at [p2] (t2 entries): the smallest
+; entry after it that is around it. The entries come in the order the
+; compiler finished them, inner tries' before outer ones', so the
+; entries still without a parent form a stack (linked through their
+; parent fields), and each entry is the parent of those on top of it
+; that it is around: one pass, linear (#29). A parent comes later than
+; its child, so no entry is its own ancestor (#20).
 ; Entry A16 I16; exit A16 I16. A, X, Y, t0, t1, m1 clobbered.
 cp_parents:
-        lda #2
-        sta t0                  ; entry i
-@i:     lda t0
-        cmp t3
-        bcs @x
         lda #$FFFF
-        sta m1                  ; the smallest span so far
-        sta m1+2                ; and its index
-        lda #2
-        sta t1                  ; entry j
-        ldx #$0000              ; (its index)
+        sta m1                  ; the stack's top ($FFFF: empty)
+        stz t1                  ; entry j
 @j:     lda t1
-        cmp t3
-        bcs @set
-        cmp t0
-        bcc @nj                 ; (only later ones)
-        beq @nj
-        tay                     ; around i? start_j <= start_i,
+        cmp t2
+        bcs @rest
+        jsr @off
+        sta t0                  ; (j's offset)
+@pop:   lda m1
+        cmp #$FFFF
+        beq @push
+        jsr @off                ; i = the top: is j around it?
+        tax
+        txy                     ; start_j <= start_i
         lda [p2],y
         ldy t0
         cmp [p2],y
-        beq @s
-        bcs @nj
-@s:     ldy t0                  ; end_i <= end_j
+        bcc @push
+        txy                     ; end_i <= end_j
         iny
         iny
         lda [p2],y
-        ldy t1
+        ldy t0
         iny
         iny
         cmp [p2],y
-        beq @e
-        bcs @nj
-@e:     lda [p2],y              ; its span
-        dey
-        dey
-        sec
-        sbc [p2],y
-        cmp m1
-        beq @best
-        bcs @nj
-@best:  sta m1
-        stx m1+2
-@nj:    inx
-        lda t1
-        clc
-        adc #10
-        sta t1
-        bra @j
-@set:   lda t0
+        beq @in
+        bcs @push
+@in:    txa                     ; yes: off the stack, j its parent
         clc
         adc #8
         tay
-        lda m1+2
+        lda [p2],y
+        pha
+        lda t1
         sta [p2],y
-        lda t0
+        pla
+        sta m1
+        bra @pop
+@push:  lda t0                  ; j onto the stack
         clc
-        adc #10
-        sta t0
-        bra @i
+        adc #8
+        tay
+        lda m1
+        sta [p2],y
+        lda t1
+        sta m1
+        inc t1
+        bra @j
+@rest:  lda m1                  ; those left: no parent
+@r:     cmp #$FFFF
+        beq @x
+        jsr @off
+        clc
+        adc #8
+        tay
+        lda [p2],y
+        pha
+        lda #$FFFF
+        sta [p2],y
+        pla
+        bra @r
 @x:     rts
+; A = the offset of entry A: 2 + 10A.
+@off:   sta m1+2
+        asl a
+        asl a
+        adc m1+2
+        asl a
+        inc a
+        inc a
+        rts
 
 ; ---- an EXEC or EVAL in a pause's frame (P6, pythia.s) ----------------------------
 
@@ -984,6 +1021,7 @@ cp_frame_begin:
         bra @f
 @in:    lda #OP_FRAME_IN
         jsr cp_emit
+        jsr cp_bound_now
         lda cu_code
         sta f:cp_fspan
 @x:     rts

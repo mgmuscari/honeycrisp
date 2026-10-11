@@ -432,3 +432,38 @@ fn exception_table_parents_come_later() {
         assert!(parent == 0xFFFF || parent > i, "entry {i}'s parent {parent}");
     }
 }
+
+/// Mailbox #29: prelude frames (<sort>, <via>, ...) are hidden from a
+/// traceback, as from P6's frames: a raise in a sorted() key records the
+/// key and the call to sorted(), CPython's [5, 2].
+#[test]
+fn a_traceback_skips_prelude_frames() {
+    let img = honeycrisp::asm::assemble(honeycrisp::rom::SOURCE, honeycrisp::rom::ROM_BASE, honeycrisp::rom::ROM_SIZE, 0xFF).unwrap();
+    let mut r = Repl::boot().unwrap();
+    let prog = "def k(x):\n    return 1 // x\nerr = None\ntry:\n    sorted([1, 0], key=k)\nexcept ZeroDivisionError as e:\n    err = e\nprint(id(err))\n";
+    r.load_program(prog).unwrap();
+    let out = r.exec("run()", 600).unwrap().text;
+    let mut tb = peek32(&mut r, out.trim().parse::<u32>().unwrap_or_else(|_| panic!("{out}")) + img.symbols["EX_TB"]);
+    let mut lines = Vec::new();
+    while tb >> 16 >= 5 {
+        lines.push(peek32(&mut r, tb + 12) >> 1);
+        tb = peek32(&mut r, tb + 16);
+    }
+    assert_eq!(lines, [5, 2]);
+}
+
+/// Mailbox #29: compiling stays linear with many try statements (the
+/// region-bound check scans each unit's bytecode once, not per region):
+/// 300 take about twice what 150 take.
+#[test]
+fn many_try_statements_compile_in_linear_time() {
+    let frames = |n: usize| {
+        let mut r = Repl::boot().unwrap();
+        let body = "try:\n    x = f(1)\nexcept KeyError as e:\n    y = 2\nfinally:\n    z = 3\n";
+        r.load_program(&format!("def f(a):\n    return a\n{}", body.repeat(n))).unwrap();
+        r.exec("run()", 20000).unwrap().frames as f64
+    };
+    let (a, b) = (frames(150), frames(300));
+    eprintln!("150 trys: {a} frames, 300: {b}");
+    assert!(b / a < 2.2, "150 trys: {a} frames, 300: {b}");
+}

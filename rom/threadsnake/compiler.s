@@ -65,6 +65,8 @@ cp_compile:
         lda #$0000              ; no blocks (trys.s)
         sta f:fb_top
         sta f:fb_base
+        lda #$FFFF              ; nothing scanned (trys.s cp_bound_now)
+        sta f:cp_scan
         lda #cp_consts & $FFFF
         sta cu_k0
         stz cu_nk
@@ -4110,6 +4112,7 @@ cp_pydone:
         beq @pd                 ; first, trys.s)
         lda #OP_FRAME_OUT
         jsr cp_emit
+        jsr cp_bound_now
         lda cu_code
         sta f:cp_fspan+2
 @pd:    lda #OP_PYDONE
@@ -4289,6 +4292,8 @@ cp_unit_push:
         sta f:ln_base,x
         lda f:fb_top
         sta f:fb_base,x
+        lda #$FFFF              ; (nothing scanned in it yet)
+        sta f:cp_scan,x
         ldx #$0000
 @l:     txy
         lda cu_first,x

@@ -265,7 +265,10 @@ cp_frame   = py_tfr + 4             ; compiler: that frame's code (0: none),
 cp_fspan   = cp_frame + 4           ; and the region FRAME_OUT covers (2 words)
 PZM_RET    = 1                      ; a steer runs: back to px_new with its end
 PZM_QUIET  = 2                      ; the session ended: then >>>
-TS_STATE_END = cp_fspan + 4
+cp_scan    = cp_fspan + 4           ; trys.s cp_bound_now: per unit (cp_lvl),
+                                    ; the last instruction it scanned to
+                                    ; ($FFFF: none yet)
+TS_STATE_END = cp_scan + LN_UNITS*2
         .assert mt_grid + MR_ROWS*MT_NAMES <= cp_kwtop, "the method grid runs into cp_kwn"
         .assert TS_STATE_END <= nm_text, "Tier 1's state runs into the name text"
         .assert nm_next + NM_MAX*2 <= lx_tok0, "the name chains run into Tier 1's state"

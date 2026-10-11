@@ -298,8 +298,28 @@ ex_tb_add:
         bne @add
         lda f:ex_cur+2
         cmp f:ex_mem+2
-        beq @x
-@add:   lda vm_co               ; the line
+        bne @add
+        rts
+@add:   ldy #CO_NAME            ; not a prelude frame (<sort>, <via>: a
+        lda [vm_co],y           ; name starting with '<', but <lambda>
+        beq @rec                ; and <genexpr>): hidden, as P6's frames
+        lsr a
+        lsr a
+        cmp f:nm_lambda
+        beq @rec
+        cmp f:nm_genexpr
+        beq @rec
+        asl a
+        asl a
+        tax
+        lda f:nm_entries,x
+        tax
+        lda f:nm_text & $FF0000,x
+        and #$00FF
+        cmp #'<'
+        bne @rec
+        rts
+@rec:   lda vm_co               ; the line
         sta p1
         lda vm_co+2
         sta p1+2
