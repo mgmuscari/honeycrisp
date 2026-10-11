@@ -44,6 +44,20 @@ impl std::fmt::Display for Transition {
     }
 }
 
+/// What a run records for the training log (`trajectory.rs`): every model
+/// call exactly as the model saw it and answered, bracketed by the run's
+/// start and how it ended. The model's words here are raw (before
+/// `model_text`): the log keeps what the model actually produced.
+pub enum Trace<'a> {
+    Start { goal: &'a str, max_steps: usize },
+    /// One agent model call. `step` counts passes through Observe, so a
+    /// retry shares its step's number with the call before it.
+    Call { step: usize, system: &'a str, user: &'a str, frame: Option<&'a Frame>, schema: &'a serde_json::Value, content: &'a str, reasoning: &'a str },
+    /// History compaction: the aged-out history and the summary written.
+    Summary { goal: &'a str, old: &'a str, summary: &'a str },
+    End { state: State, why: &'a str, steps: usize },
+}
+
 /// Everything outside the machine: the model, the card and its driver, the
 /// screen, the clock. `HttpEnv` in http.rs is the real one.
 pub trait Env {
@@ -81,6 +95,8 @@ pub trait Env {
     /// the host hands the keyboard and mouse over only once nothing is in
     /// flight.
     fn holding(&mut self, _on: bool) {}
+    /// A record for the training log; nothing by default.
+    fn trace(&mut self, _t: Trace) {}
 }
 
 /// What the history says after a take-over, so the agent looks before acting.
@@ -302,6 +318,7 @@ impl Machine {
     /// hear about; an interrupted session ends with an ERROR carrying
     /// `CANCELLED`, so the host hears that it ended.
     pub fn run<P: Profile>(&mut self, env: &mut dyn Env, profile: &mut P) -> Result<(), String> {
+        env.trace(Trace::Start { goal: &self.cfg.goal, max_steps: self.cfg.max_steps });
         let mut why = String::from("goal set");
         while self.steps < self.cfg.max_steps {
             if env.cancelled() { return Ok(self.interrupted(env)); }
@@ -348,6 +365,9 @@ impl Machine {
         env.panel(Kind::State, t.to_string());
         self.transitions.push(t);
         self.state = to;
+        if matches!(to, State::Done | State::Failed | State::Interrupted) {
+            env.trace(Trace::End { state: to, why, steps: self.steps });
+        }
     }
 
     /// One step from Observe: look, think, act, await; or a retry.
@@ -356,7 +376,7 @@ impl Machine {
             env.panel(Kind::Info, "compacting history into a summary".into());
             let goal = self.goal.clone();
             // The summary is the model's words: through model_text (#33).
-            self.history.compact(|old| env.summarize(&goal, old).map(|s| model_text(&s)));
+            self.history.compact(|old| env.summarize(&goal, old).map(|s| { env.trace(Trace::Summary { goal: &goal, old, summary: &s }); model_text(&s) }));
         }
         // The user's words, ahead of the next model call; they spend no step.
         for m in env.interjections() {
@@ -386,8 +406,11 @@ impl Machine {
         self.go(env, State::Think, "");
         let cfg = &self.cfg;
         let system = profile.system_prompt(cfg) + &whose_words(cfg.user_name());
-        let (content, reasoning) = env.complete(&system, &user, obs.frame.as_ref(), &profile.schema(cfg))?;
-        // The model's words enter here, and only through model_text (#33).
+        let schema = profile.schema(cfg);
+        // The model's words enter here, and only through model_text (#33);
+        // the training log keeps them raw, as the model produced them.
+        let (content, reasoning) = env.complete(&system, &user, obs.frame.as_ref(), &schema)?;
+        env.trace(Trace::Call { step: self.steps, system: &system, user: &user, frame: obs.frame.as_ref(), schema: &schema, content: &content, reasoning: &reasoning });
         let (content, reasoning) = (model_text(&content), model_text(&reasoning));
         if env.cancelled() { return Err("cancelled".into()); }
         if env.taken_over() {
@@ -597,6 +620,8 @@ mod tests {
         text_page: Option<Vec<u8>>,
         /// What the machine said of holding, in order.
         held: Vec<bool>,
+        /// What the machine traced for the training log, one line each.
+        traced: Vec<String>,
     }
 
     impl Script {
@@ -666,6 +691,16 @@ mod tests {
             if on && self.held_at.is_none() { self.held_at = Some(self.sleeps); }
             self.held.push(on);
         }
+        fn trace(&mut self, t: Trace) {
+            self.traced.push(match t {
+                Trace::Start { goal, max_steps } => format!("start {goal} {max_steps}"),
+                Trace::Call { step, system, user, frame, content, reasoning, .. } => format!(
+                    "call {step} sys={} user={} frame={} content={content} reasoning={reasoning}",
+                    !system.is_empty(), user.contains("GOAL"), frame.is_some()),
+                Trace::Summary { summary, .. } => format!("summary {summary}"),
+                Trace::End { state, why, steps } => format!("end {state:?} {why} {steps}"),
+            });
+        }
     }
 
     fn cfg() -> Config {
@@ -697,6 +732,33 @@ mod tests {
         let (asked, framed) = keyboard_prompts();
         assert_eq!(asked, golden(include_str!("testdata/keyboard_prompts.json")));
         assert_eq!(framed, [true, true], "the frame goes with each request");
+    }
+
+    #[test]
+    fn a_session_traces_its_start_every_model_call_as_given_and_its_end() {
+        // The training log (agent logging): every model call exactly as
+        // the model saw it and answered, bracketed by the run's start and end.
+        let mut env = Script::new(&[KEY_I, DONE]);
+        let mut m = Machine::new(cfg());
+        m.run(&mut env, &mut Keyboard::default()).unwrap();
+        assert_eq!(env.traced, [
+            "start show system information 8".to_string(),
+            format!("call 1 sys=true user=true frame=false content={KEY_I} reasoning="),
+            format!("call 2 sys=true user=true frame=false content={DONE} reasoning="),
+            "end Done Shown on screen. 2".to_string(),
+        ]);
+    }
+
+    #[test]
+    fn a_failed_or_interrupted_session_traces_how_it_ended() {
+        let mut env = Script::new(&[KEY_I]);
+        let mut m = Machine::new(Config { max_steps: 1, ..cfg() });
+        m.run(&mut env, &mut Keyboard::default()).unwrap();
+        assert_eq!(env.traced.last().map(String::as_str), Some("end Failed step limit 1"));
+        let mut env = Script { cancel_after_replies: Some(1), ..Script::new(&[KEY_I, DONE]) };
+        let mut m = Machine::new(cfg());
+        m.run(&mut env, &mut Keyboard::default()).unwrap();
+        assert_eq!(env.traced.last().map(String::as_str), Some("end Interrupted cancelled 1"));
     }
 
     #[test]
