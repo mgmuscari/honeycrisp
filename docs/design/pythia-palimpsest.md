@@ -612,6 +612,33 @@ hooks in `unwind.s`, `vm.s`, `repl.s`, `gc.s`; the driver in
   on to its line, quietly). An error in the agent's code while a pause is
   open is that code's result.
 
+**As built: P6b's ROM side** (d5991ba, 6608690, 2318bf6, 5a90396).
+- **Where a pause may happen:** `px_agent` is the one test, used by
+  `breakpoint()` and the CATCH filter. It holds in code an agent's EXEC
+  runs, or with no session and the card's DEBUG b0 on. Then `py_drv` is
+  0 and the boundary is the `>>>` statement's frame. Trigger (b) also
+  needs uncaught, the user's own Ctrl-C excepted, and is decided in
+  `ex_pausing` with `px_scan`, as (a) is.
+- **`breakpoint()`:** parks the chain with the call's slot as its stack
+  top. CX_EXC is 0, so the class and message are empty. `continue`
+  pushes None there. Ctrl-C, or an EXEC's session ending, raises
+  KeyboardInterrupt from the call (never pausing).
+- **CATCH:** `<py>(16, names)` sets a bit per class (`py_cmask`). A
+  name that isn't a class is refused (reason 7). `ex_raise` checks the
+  filter on fresh raises only (`px_filter`): a class or a base, once per
+  object (`EXF_FIRED`), never a hard stop or a MemoryError.
+- **Outside a session:** the PAUSED note goes out with the card selected
+  for the moment. Then come the Paused line and `px_wait`:
+  - Ctrl-C lets it go (`px_endunwind`: the raise, or a breakpoint's
+    KeyboardInterrupt, runs on; the base frame's return lands at `>>>`);
+  - the card's attach starts `serve()` with the pause open.
+  - A session that ends by `py_detach` (`pz_back`) waits again; any other
+    way to `>>>` lets the pause go and closes it (#17).
+  - A steer answers with empty data, closes, ends the session
+    (`py_endsess`), and runs the program on (#15).
+  - `<py>(13)`'s fifth field says "outside", so the driver's EXEC at the
+    globals and `done()` leave such a pause alone.
+
 **Order.**
 1. **P6a, after T3 U2:** trigger (a), FRAMES, eval/exec in a frame, and
    unwind.
