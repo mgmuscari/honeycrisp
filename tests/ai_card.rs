@@ -2036,3 +2036,194 @@ fn p6a_an_agents_uncaught_error_pauses_and_the_agent_inspects_and_unwinds_it() {
     assert!(!asked[5].contains("Paused:"), "{}", asked[5]);
     assert!(asked[6].contains("eval 6 * 7: = 42"), "serve() carried on: {}", asked[6]);
 }
+
+// ---- P6b: types (b) and (c), end to end (design P6, Verification 5) ----
+
+/// Palimpsest with Pythia as its debugger (DEBUG on, `--agent-debug`), the
+/// Http backend in the Palimpsest profile on a scripted model, booted to
+/// `>>>`. No session runs.
+fn debugger_machine(replies: Vec<String>) -> (Machine, std::sync::mpsc::Receiver<serde_json::Value>,
+    std::sync::Arc<std::sync::Mutex<Option<honeycrisp::slot::pythia::http::SessionEnd>>>) {
+    use honeycrisp::slot::pythia::http::Http;
+    let (url, got) = scripted_server(replies);
+    let http = Http::new(&url, "m").with_palimpsest();
+    let end = http.session_end();
+    let mut m = Machine::new(honeycrisp::rom::image().unwrap(), 18);
+    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http)).with_debugger(true)));
+    m.reset();
+    for _ in 0..600 {
+        m.run_frame();
+        if honeycrisp::threadsnake::screen(&m).iter().any(|l| l.starts_with(">>>")) { return (m, got, end); }
+    }
+    panic!("no >>>:\n{}", honeycrisp::threadsnake::screen(&m).join("\n"));
+}
+
+/// Type on the ADB keyboard as the desktop's typist does: one key once the
+/// last is taken, control characters with Control held.
+fn type_keys(m: &mut Machine, s: &str) {
+    for c in s.bytes() {
+        for _ in 0..240 {
+            if m.sys.adb.kbd & 0x80 == 0 { break; }
+            m.run_frame();
+        }
+        if (1..0x1B).contains(&c) && c != b'\r' && c != b'\t' && c != 8 {
+            m.sys.adb.modifiers |= honeycrisp::adb::modkey::CONTROL;
+        }
+        m.sys.adb.key_down(c);
+        m.sys.adb.key_up();
+        m.run_frame();
+        m.run_frame();
+        m.sys.adb.modifiers = 0;
+    }
+}
+
+/// Run until the card's pause changes, at most `frames`.
+fn until_pause(m: &mut Machine, watch: &mut honeycrisp::pythia_host::PauseWatch, frames: u32) -> Option<honeycrisp::pythia_host::PauseChange> {
+    for _ in 0..frames {
+        m.run_frame();
+        if let Some(c) = watch.tick(m, 4) { return Some(c); }
+    }
+    None
+}
+
+/// Run the session the host just started until the backend says it ended.
+fn finish(m: &mut Machine, watch: &mut honeycrisp::pythia_host::AttachWatch,
+    end: &std::sync::Mutex<Option<honeycrisp::slot::pythia::http::SessionEnd>>) -> honeycrisp::slot::pythia::http::SessionEnd {
+    use honeycrisp::pythia_host::{killed, Attach};
+    let t = std::time::Instant::now();
+    loop {
+        assert!(t.elapsed().as_secs() < 90, "no end:\n{}", honeycrisp::threadsnake::screen(m).join("\n"));
+        m.run_frame();
+        assert!(!killed(m, 4));
+        assert_ne!(watch.tick(m, 4), Attach::Abandoned);
+        if let Some(e) = end.lock().unwrap().take() { return e; }
+    }
+}
+
+fn asked(got: &std::sync::mpsc::Receiver<serde_json::Value>) -> Vec<String> {
+    got.try_iter().map(|b| b["messages"][1]["content"].as_str().unwrap_or_default().to_string()).collect()
+}
+
+fn reply(d: &str, input: &[&str]) -> String {
+    serde_json::json!({"thought": "t", "do": d, "input": input}).to_string()
+}
+
+/// (b): an uncaught error at >>> pauses with the debugger on; no model is
+/// called until F6; F6 explains (frames, eval in the frame) and leaves the
+/// pause open; Ctrl-C then lets it go, and the error prints as ever.
+#[test]
+#[ignore = "P6b's ROM side (types b and c) lands with the implementer's P6b commit"]
+fn p6b_an_uncaught_error_at_the_prompt_pauses_f6_explains_and_ctrl_c_lets_it_go() {
+    let _serial = serial();
+    use honeycrisp::pythia_host::{start_pause_session, PauseChange, PauseWatch};
+    use honeycrisp::slot::pythia::{http::SessionEnd, trigger};
+    let (mut m, got, end) = debugger_machine(vec![
+        reply("frames", &[]),
+        reply("eval_in", &["0", "x"]),
+        reply("done", &["f divides by its argument, and x is 0."]),
+    ]);
+    let mut watch = PauseWatch::default();
+    type_keys(&mut m, "def f(x):\r    return 1 // x\r\rf(0)\r");
+    let Some(PauseChange::Opened(p)) = until_pause(&mut m, &mut watch, 600) else {
+        panic!("no pause:\n{}", honeycrisp::threadsnake::screen(&m).join("\n"));
+    };
+    assert_eq!((p.trigger, p.class.as_slice(), p.function.as_slice()), (trigger::UNCAUGHT, &b"ZeroDivisionError"[..], &b"f"[..]));
+    for _ in 0..120 { m.run_frame(); }
+    assert!(asked(&got).is_empty(), "no model call before F6");
+    // F6: a session about the pause, explain only.
+    let mut attach = start_pause_session(&mut m, 4, &p, None);
+    assert_eq!(finish(&mut m, &mut attach, &end), SessionEnd::Done("f divides by its argument, and x is 0.".into()));
+    let a = asked(&got);
+    assert_eq!(a.len(), 3);
+    assert!(a[0].contains("Paused: ZeroDivisionError: division by zero in f, line"), "{}", a[0]);
+    assert!(a[0].contains("didn't catch") && a[0].contains("Leave the pause open"), "{}", a[0]);
+    assert!(a[1].contains("x: int = \"0\""), "{}", a[1]);
+    assert!(a[2].contains("eval in frame 0 x: = 0"), "{}", a[2]);
+    for _ in 0..60 { m.run_frame(); }
+    assert!(watch.tick(&m, 4).is_none() && watch.open().is_some(), "a (b) pause stays open after the session");
+    // Ctrl-C: the user lets it go.
+    type_keys(&mut m, "\x03");
+    assert_eq!(until_pause(&mut m, &mut watch, 300), Some(PauseChange::Closed));
+    for _ in 0..60 { m.run_frame(); }
+    let screen = honeycrisp::threadsnake::screen(&m);
+    assert!(screen.iter().any(|l| l.contains("ZeroDivisionError: division by zero")), "{}", screen.join("\n"));
+    assert!(screen.iter().rev().find(|l| !l.trim().is_empty()).is_some_and(|l| l.starts_with(">>>")), "{}", screen.join("\n"));
+}
+
+/// (b) with the user's typed message: it may steer. An unwind of a (b)
+/// pause answers the STEER with no data and ends the session: no request
+/// after it; the pause closes and the error prints.
+#[test]
+#[ignore = "P6b's ROM side (types b and c) lands with the implementer's P6b commit"]
+fn p6b_a_typed_message_steers_and_an_empty_data_steer_ends_the_session() {
+    let _serial = serial();
+    use honeycrisp::pythia_host::{start_pause_session, PauseChange, PauseWatch};
+    use honeycrisp::slot::pythia::http::SessionEnd;
+    let (mut m, got, end) = debugger_machine(vec![reply("unwind", &[]), reply("done", &["never asked"])]);
+    let mut watch = PauseWatch::default();
+    type_keys(&mut m, "1 // 0\r");
+    let Some(PauseChange::Opened(p)) = until_pause(&mut m, &mut watch, 600) else { panic!("no pause") };
+    let mut attach = start_pause_session(&mut m, 4, &p, Some("let it go"));
+    assert_eq!(finish(&mut m, &mut attach, &end), SessionEnd::Done("the program went on".into()));
+    let a = asked(&got);
+    assert_eq!(a.len(), 1, "no request after the STEER");
+    assert!(a[0].contains("The user asks: let it go") && !a[0].contains("Leave the pause open"), "{}", a[0]);
+    for _ in 0..60 { m.run_frame(); }
+    assert!(watch.open().is_none() || until_pause(&mut m, &mut watch, 60) == Some(PauseChange::Closed), "the pause closed");
+    let screen = honeycrisp::threadsnake::screen(&m);
+    assert!(screen.iter().any(|l| l.contains("ZeroDivisionError: division by zero")), "{}", screen.join("\n"));
+}
+
+/// (c): breakpoint() pauses; F6, and continue resumes it: breakpoint()
+/// returns None and the program goes on (the session ends: an empty-data
+/// steer).
+#[test]
+#[ignore = "P6b's ROM side (types b and c) lands with the implementer's P6b commit"]
+fn p6b_breakpoint_pauses_and_continue_resumes_it() {
+    let _serial = serial();
+    use honeycrisp::pythia_host::{start_pause_session, PauseChange, PauseWatch};
+    use honeycrisp::slot::pythia::{http::SessionEnd, trigger};
+    let (mut m, got, end) = debugger_machine(vec![reply("continue", &[])]);
+    let mut watch = PauseWatch::default();
+    type_keys(&mut m, "def g():\r    n = 7\r    breakpoint()\r    print('after', n)\r\rg()\r");
+    let Some(PauseChange::Opened(p)) = until_pause(&mut m, &mut watch, 600) else {
+        panic!("no pause:\n{}", honeycrisp::threadsnake::screen(&m).join("\n"));
+    };
+    assert_eq!(p.trigger, trigger::BREAKPOINT);
+    let mut attach = start_pause_session(&mut m, 4, &p, None);
+    assert_eq!(finish(&mut m, &mut attach, &end), SessionEnd::Done("the program went on".into()));
+    let a = asked(&got);
+    assert!(a[0].contains("Paused: breakpoint() in g, line") && a[0].contains("Show the state there"), "{}", a[0]);
+    for _ in 0..60 { m.run_frame(); }
+    let screen = honeycrisp::threadsnake::screen(&m);
+    assert!(screen.iter().any(|l| l.contains("after 7")), "{}", screen.join("\n"));
+}
+
+/// (c): the agent's catch filter pauses at a raise a handler would catch;
+/// unwind hands it to that handler. Inside the agent's EXEC, so the steer's
+/// result is the EXEC's.
+#[test]
+#[ignore = "P6b's ROM side (types b and c) lands with the implementer's P6b commit"]
+fn p6b_a_catch_filter_pauses_at_a_caught_raise_and_unwind_hands_it_to_the_handler() {
+    let _serial = serial();
+    use honeycrisp::pythia_host::start_palimpsest;
+    use honeycrisp::slot::pythia::http::{Http, SessionEnd};
+    let (url, got) = scripted_server(vec![
+        reply("catch", &["ZeroDivisionError"]),
+        reply("exec", &["try:", "    1 // 0", "except ZeroDivisionError:", "    print('handled')"]),
+        reply("unwind", &[]),
+        reply("done", &["The handler took it."]),
+    ]);
+    let http = Http::new(&url, "m").with_palimpsest();
+    let end = http.session_end();
+    let mut m = Machine::new(honeycrisp::rom::image().unwrap(), 18);
+    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http))));
+    m.reset();
+    let mut watch = start_palimpsest(&mut m, 4, "see where 1 // 0 is caught");
+    assert_eq!(finish(&mut m, &mut watch, &end), SessionEnd::Done("The handler took it.".into()));
+    let a = asked(&got);
+    assert!(a[1].contains("catch ZeroDivisionError: a raise of one of these now pauses"), "{}", a[1]);
+    assert!(a[2].contains("and paused there") && a[2].contains("Paused: ZeroDivisionError"), "{}", a[2]);
+    assert!(a[3].contains(r#"unwind: printed "handled\x0A""#), "the handler ran: {}", a[3]);
+    assert!(!a[3].contains("Paused:"), "{}", a[3]);
+}
