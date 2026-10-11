@@ -318,7 +318,7 @@ pub enum Target {
 }
 
 /// The user takes over (design P7 (3)): once the machine holds, the
-/// keyboard and mouse are hers, as at a session's end.
+/// keyboard and mouse are the user's, as at a session's end.
 pub fn take_over(m: &mut Machine) {
     release_input(m);
 }
@@ -371,8 +371,8 @@ pub fn paused_offer(p: &Pause) -> String {
 }
 
 /// The goal of the session F6 starts on a pause. Alone, F6 explains, by
-/// what opened the pause, and leaves it open for Ctrl-C; her typed message
-/// joins the pause as the goal, so a steer happens on her words and only
+/// what opened the pause, and leaves it open for Ctrl-C; the user's typed
+/// message joins the pause as the goal, so a steer happens on their words and only
 /// then (mailbox #16).
 pub fn pause_goal(p: &Pause, message: Option<&str>) -> String {
     use crate::slot::pythia::trigger;
@@ -390,11 +390,12 @@ in a sentence or two."),
 frame kept: {at}. Find out why: read the frames and evaluate in them. Then say in a sentence or two what went wrong \
 and how to fix it."),
     };
-    format!("{ask} Leave the pause open: the user lets it go with Ctrl-C.")
+    // What the user types into the session counts as their words (#23).
+    format!("{ask} Leave the pause open, unless the user says otherwise: they let it go with Ctrl-C.")
 }
 
-/// F6 on a pause: a session whose subject is the pause (and her message,
-/// if she wrote one), attached as `start_palimpsest` attaches (the paused
+/// F6 on a pause: a session whose subject is the pause (and the user's
+/// message, if they wrote one), attached as `start_palimpsest` attaches (the paused
 /// guest takes ATTACH).
 pub fn start_pause_session(m: &mut Machine, slot: u8, p: &Pause, message: Option<&str>) -> AttachWatch {
     start_palimpsest(m, slot, &pause_goal(p, message))
@@ -1776,7 +1777,7 @@ mod tests {
     }
 
     #[test]
-    fn f6_alone_explains_by_trigger_and_only_her_words_steer() {
+    fn f6_alone_explains_by_trigger_and_only_the_users_words_steer() {
         // Mailbox #16: F6's default is explain-only; a typed message joins
         // the pause summary as the goal.
         use crate::slot::pythia::{trigger, Pause};
@@ -1785,6 +1786,7 @@ mod tests {
         assert!(g.contains("ZeroDivisionError: division by zero in f, line 3 (2 frames)"), "{g}");
         assert!(g.contains("didn't catch") && g.contains("what went wrong"), "{g}");
         assert!(g.contains("Leave the pause open"), "{g}");
+        assert!(g.contains("unless the user says otherwise"), "their interjection may steer (mailbox #23): {g}");
         let b = Pause { trigger: trigger::BREAKPOINT, class: vec![], message: vec![], ..zero_division() };
         let g = pause_goal(&b, None);
         assert!(g.contains("breakpoint() in f, line 3") && g.contains("Show the state there"), "{g}");
@@ -1794,7 +1796,7 @@ mod tests {
         let g = pause_goal(&p, Some("fix it and retry"));
         assert!(g.contains("ZeroDivisionError: division by zero in f, line 3 (2 frames)"), "{g}");
         assert!(g.contains("The user asks: fix it and retry"), "{g}");
-        assert!(!g.contains("Leave the pause open"), "her words decide: {g}");
+        assert!(!g.contains("Leave the pause open"), "their words decide: {g}");
     }
 
     #[test]

@@ -88,22 +88,22 @@ struct Shared {
     /// The user's messages to the running session (P7), from the host only.
     said: Interjections,
     /// The user's take-over (P7).
-    pause_switch: PauseSwitch,
+    take_over: TakeOver,
 }
 
-/// The host's pause (design P7 (3)): it asks with `set`, and the machine
+/// The host's take-over (design P7 (3)): it asks with `set`, and the machine
 /// says with `held` when it has stopped, nothing in flight, so the host
 /// hands the keyboard and mouse over then. Host-only, as `Interjections`.
 #[derive(Clone, Default)]
-pub struct PauseSwitch {
+pub struct TakeOver {
     want: Arc<AtomicBool>,
     held: Arc<AtomicBool>,
 }
 
-impl PauseSwitch {
+impl TakeOver {
     pub fn set(&self, on: bool) { self.want.store(on, Ordering::Relaxed); }
     pub fn wanted(&self) -> bool { self.want.load(Ordering::Relaxed) }
-    /// The machine is holding: the keyboard and mouse can be hers.
+    /// The machine is holding: the keyboard and mouse can be the user's.
     pub fn held(&self) -> bool { self.held.load(Ordering::Relaxed) }
     fn hold(&self, on: bool) { self.held.store(on, Ordering::Relaxed); }
 }
@@ -186,7 +186,7 @@ impl Http {
         let (jobs, job_rx) = channel::<Job>();
         let (results, result_rx) = channel::<(u8, u8, Vec<u8>)>();
         let url = url.trim_end_matches('/').to_string();
-        let shared = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default(), end: Arc::default(), busy: Arc::default(), pause: Arc::default(), said: Interjections::default(), pause_switch: PauseSwitch::default() };
+        let shared = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default(), end: Arc::default(), busy: Arc::default(), pause: Arc::default(), said: Interjections::default(), take_over: TakeOver::default() };
         let worker_shared = shared.clone();
         // One long-lived worker: GENERATE on the emulation thread is just a
         // channel send (spawning a thread there can be preempted for >1 ms).
@@ -300,9 +300,9 @@ impl Http {
         self.shared.end.clone()
     }
 
-    /// Where the host pauses and resumes the running session.
-    pub fn pause_switch(&self) -> PauseSwitch {
-        self.shared.pause_switch.clone()
+    /// Where the host takes over from the running session and resumes it.
+    pub fn take_over(&self) -> TakeOver {
+        self.shared.take_over.clone()
     }
 
     /// Where the host queues the user's messages to the running session.
@@ -403,9 +403,9 @@ impl Backend for Http {
         self.cancel.store(true, Ordering::Relaxed);
         self.generation += 1;
         while self.rx.try_recv().is_ok() {}
-        self.shared.said.drain(); // her words were for the session that's gone
-        self.shared.pause_switch.set(false);
-        self.shared.pause_switch.hold(false);
+        self.shared.said.drain(); // the user's words were for the session that's gone
+        self.shared.take_over.set(false);
+        self.shared.take_over.hold(false);
     }
 }
 
@@ -1064,9 +1064,9 @@ impl Env for HttpEnv<'_> {
 
     fn interjections(&mut self) -> Vec<String> { self.sh.said.drain() }
 
-    fn paused(&self) -> bool { self.sh.pause_switch.wanted() }
+    fn taken_over(&self) -> bool { self.sh.take_over.wanted() }
 
-    fn holding(&mut self, on: bool) { self.sh.pause_switch.hold(on) }
+    fn holding(&mut self, on: bool) { self.sh.take_over.hold(on) }
 
     fn sleep(&mut self, d: Duration) {
         // In slices: KILL beats a long wait.
@@ -1269,17 +1269,17 @@ mod tests {
 
 
     #[test]
-    fn the_pause_switch_is_the_hosts_and_a_reset_clears_it() {
+    fn the_take_over_switch_is_the_hosts_and_a_reset_clears_it() {
         // Design P7 (3).
         let mut h = Http::new("http://localhost:1", "m");
-        let switch = h.pause_switch();
+        let switch = h.take_over();
         assert!(!switch.held());
         switch.set(true);
-        assert!(h.shared.pause_switch.wanted());
-        h.shared.pause_switch.hold(true);
+        assert!(h.shared.take_over.wanted());
+        h.shared.take_over.hold(true);
         assert!(switch.held(), "the host sees the machine holding");
         h.reset();
-        assert!(!switch.wanted() && !switch.held(), "a reset ends the pause with the session");
+        assert!(!switch.wanted() && !switch.held(), "a reset ends the take-over with the session");
     }
 
     #[test]
@@ -1545,7 +1545,7 @@ mod tests {
     fn without_vision_settling_is_a_short_fixed_wait() {
         // With no frame to compare, settle_on never saw two alike and ran
         // to its cap: 32 x 250 ms, 8 s a step.
-        let sh = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default(), end: Arc::default(), busy: Arc::default(), pause: Arc::default(), said: Interjections::default(), pause_switch: PauseSwitch::default() };
+        let sh = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default(), end: Arc::default(), busy: Arc::default(), pause: Arc::default(), said: Interjections::default(), take_over: TakeOver::default() };
         let t = std::time::Instant::now();
         settle(&sh, &Arc::default());
         assert!(t.elapsed() < Duration::from_millis(500), "{:?}", t.elapsed());
@@ -1676,7 +1676,7 @@ mod tests {
             model: "m".into(), max_tokens: 1, max_steps: 1, listing: false, line_mode: false, dma: false, notes: String::new(), api_key: String::new(),
             reasoning: String::new(), prompt: String::new(), context: String::new(), agent: true, revise: false, palimpsest: false, user: String::new(), cancel: Arc::default(), generation: 1,
         };
-        let sh = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default(), end: Arc::default(), busy: Arc::default(), pause: Arc::default(), said: Interjections::default(), pause_switch: PauseSwitch::default() };
+        let sh = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default(), end: Arc::default(), busy: Arc::default(), pause: Arc::default(), said: Interjections::default(), take_over: TakeOver::default() };
         let (tx, events) = channel();
         let tx = Out { tx, generation: 1 };
         let (_verdicts, results) = channel();
