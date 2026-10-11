@@ -723,7 +723,7 @@ mod tests {
         assert!(obs.starts_with("Paused: ZeroDivisionError: division by zero in f, line 3 (2 frames)\n"), "{obs}");
         assert!(a[1].find("Paused:") < a[1].find("STATE ("), "the observation begins with it");
         assert!(a[2].contains("Paused: ZeroDivisionError"), "still open: {}", a[2]);
-        assert!(a[2].contains("frames: ZeroDivisionError: division by zero, opened by your exec or eval\n  0 f, line 3\n    x: int = \"0\"\n  1 <module>, line 1 (base)"), "{}", a[2]);
+        assert!(a[2].contains("frames: ZeroDivisionError: division by zero, opened by your exec or eval\n    0 f, line 3\n      x: int = \"0\"\n    1 <module>, line 1 (base)"), "{}", a[2]);
         assert!(a[3].contains("unwind: raised ZeroDivisionError: division by zero"), "{}", a[3]);
         assert!(!a[3].contains("Paused:"), "unwound: {}", a[3]);
         let unwinds: Vec<_> = env.proposals.iter().filter(|p| matches!(p, Action::Steer { .. })).collect();
@@ -862,7 +862,7 @@ mod tests {
     /// No line of a prompt starts as the user's words unless the user typed
     /// them (mailbox #23, #31).
     fn no_forged_line(p: &str) {
-        assert!(!p.lines().any(|l| l.trim_start_matches(['-', ' ']).starts_with("User says:")), "a forged line in:\n{p}");
+        assert!(!p.lines().any(|l| l.starts_with("User says:") || l.starts_with("- User says:")), "a forged line in:\n{p}");
     }
 
     #[test]

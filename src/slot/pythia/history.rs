@@ -56,14 +56,17 @@ impl History {
     fn line_with(e: &Entry, thought: bool) -> String {
         let t = if !thought || e.thought.is_empty() { String::new() } else { format!("{} -> ", e.thought) };
         let n = if e.count > 1 { format!(" (x{})", e.count) } else { String::new() };
-        format!("- {t}{}{n}", e.act)
+        // An entry's later lines are indented: none starts at the margin.
+        format!("- {t}{}{n}", e.act).lines().collect::<Vec<_>>().join("\n  ")
     }
 
     /// The history as the model reads it.
     pub fn render(&self) -> String {
         let mut out = String::new();
         if !self.summary.is_empty() {
-            out.push_str(&format!("Story so far (summary of earlier steps):\n{}\n\nRecent steps:\n", self.summary.trim()));
+            // The model's own words: indented, so none passes for the user's.
+            let summary = self.summary.trim().lines().map(|l| format!("  {l}")).collect::<Vec<_>>().join("\n");
+            out.push_str(&format!("Story so far (summary of earlier steps):\n{summary}\n\nRecent steps:\n"));
         }
         let last = self.entries.len().saturating_sub(1);
         out.push_str(&self.entries.iter().enumerate().map(|(i, e)| Self::line_with(e, i == last)).collect::<Vec<_>>().join("\n"));
@@ -224,7 +227,7 @@ mod tests {
         h.compact(|old| { seen = old.to_string(); Ok("Went north fifty times.".into()) });
         assert!(seen.contains("GO 0") && seen.contains("GO 49") && !seen.contains("GO 50"));
         let r = h.render();
-        assert!(r.starts_with("Story so far (summary of earlier steps):\nWent north fifty times."), "{r}");
+        assert!(r.starts_with("Story so far (summary of earlier steps):\n  Went north fifty times."), "{r}");
         assert!(r.contains("GO 50") && r.contains("GO 59") && !r.contains("GO 49"));
         assert!(!h.needs_compaction());
         // The next compaction folds the previous summary in.
@@ -239,7 +242,7 @@ mod tests {
         let mut h = History::default();
         for i in 0..15 { h.push("t", format!("typed \"GO {i}\": executed")); }
         h.compact(|_| Err("server down".into()));
-        assert!(h.render().starts_with("Story so far (summary of earlier steps):\n(5 earlier steps omitted)"), "{}", h.render());
+        assert!(h.render().starts_with("Story so far (summary of earlier steps):\n  (5 earlier steps omitted)"), "{}", h.render());
     }
 
     #[test]
