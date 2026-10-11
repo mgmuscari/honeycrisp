@@ -19,8 +19,10 @@ Deviations that matter:
 - exec() and eval() inside a function use the session's globals, not the function's locals; giving
   them a dict is a TypeError.
 - an uncaught error prints its last line only, no traceback; e.__traceback__ is None.
-- KeyboardInterrupt, RecursionError, MemoryError and TimeoutError can't be caught yet, and a generator's
-  close() and throw() aren't there yet (both stop with a TypeError that says so).
+- a generator's throw() takes one argument (an exception class or instance).
+- A paused comprehension's variable isn't in its frame: frames doesn't list it, and eval_in/exec_in
+  there don't see it.
+- a frame's line is the line its statement starts on.
 - consumers (list(), sum(), sorted() ...) take all of a generator's items first; map(), filter(), zip()
   and enumerate() over a generator are generators.
 - memory is the IIgs's: about 830 KB of heap; a list holds at most 16,382 items, a dict or set 5,460, a
@@ -35,7 +37,7 @@ TimeoutError, SystemError, GeneratorExit. Calling a class makes one: raise Value
 
 Builtins: print, len, str, int, bool, repr, ord, chr, id, hash, abs, min, max, sum, any, all, range, list,
 tuple, dict, set, frozenset, slice, sorted, reversed, enumerate, zip, map, filter, iter, next, type,
-isinstance, exec, eval, compile.
+isinstance, exec, eval, compile, breakpoint (in code your exec runs, it pauses there for you).
 Methods: str: split rsplit join strip lstrip rstrip startswith endswith find rfind index rindex count
 replace upper lower capitalize title isdigit isalpha isspace isalnum isupper islower splitlines
 partition rpartition zfill ljust rjust center. list: append extend insert pop remove index count reverse
@@ -52,6 +54,8 @@ The machine's own builtins:
 - monitor, called with no arguments, goes to Palimpsest's * monitor; it needs the keyboard, so inside
   your exec it is refused (RuntimeError).
 - pythia() is this driver, the one serving you: leave it alone.
+- breakpoint() pauses the program there, with every frame kept (a pause you resume with continue);
+  without Pythia attached it does nothing.
 
 Palimpsest, the ROM: no Applesoft, no ProDOS, no disk writes. It boots to Threadsnake's >>> prompt.
 Screen: the 40-column text page is $0400-$07FF (interleaved rows); hi-res pages $2000-$3FFF and

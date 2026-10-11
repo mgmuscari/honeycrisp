@@ -681,7 +681,11 @@ mod tests {
         assert!(sys.contains("`/` is a syntax error"), "{sys}");
         assert!(sys.contains("exec() and eval() inside a function use the session's globals"), "{sys}");
         assert!(!sys.contains("no yield"), "generators have landed (#81): {sys}");
-        assert!(sys.contains("close() and throw() aren't there yet"), "{sys}");
+        // U3 landed: every exception can be caught, and generators have
+        // close() and throw(); the reference mustn't say otherwise.
+        assert!(!sys.contains("can't be caught yet") && !sys.contains("aren't there yet"), "{sys}");
+        assert!(sys.contains("a generator's throw() takes one argument"), "{sys}");
+        assert!(sys.contains("A paused comprehension's variable isn't in its frame"), "{sys}");
         // Mailbox #93: monitor() needs the keyboard, which an agent's
         // exec doesn't have: not offered.
         assert!(!sys.contains("monitor()"), "{sys}");
