@@ -10,7 +10,7 @@ Branch `feature/threadsnake-t3`, 2026-10-10/11. Rulings:
 
 ## Outcome
 
-T3 and Pythia P6–P7 are complete: 117 commits since T2's merge (`52b8fa0`).
+T3 and Pythia P6–P7 are complete: 119 commits since T2's merge (`52b8fa0`). `0e38634` doesn't build on its own (`d38984f` fixes it); it was left unsquashed, because a squash would rewrite the ~90 later hashes these documents cite.
 
 **Threadsnake gained:**
 - **Exceptions:** `try`/`except`/`else`/`finally`, `raise`, `raise from`
