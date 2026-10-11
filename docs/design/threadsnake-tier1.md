@@ -373,7 +373,7 @@ it, not a second mechanism.
   second walker.
 - **A frame is never freed while an exception holds it.** The exception
   object keeps its traceback as (frame, line) pairs, recorded as the
-  unwinder leaves each frame. It's never an FR_PREV walk at read time:
+  exception arrives in each frame; a re-raise adds none (mailbox #20). It's never an FR_PREV walk at read time:
   FR_PREV is zeroed on yield and finish, and IPs move after a catch. That's
   what lets P6 inspect a stack after it unwound.
 - **`vm_discard` takes a target frame.** A caught raise discards only to

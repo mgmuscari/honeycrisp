@@ -473,9 +473,12 @@ override the looser wording above).**
    - **MemoryError never pauses** (pinned): a pause keeps the whole heap,
      and the driver must allocate.
 5. **Tracebacks are recorded, not walked.** A traceback is (frame, line)
-   pairs recorded as the unwinder leaves each frame, never an FR_PREV walk
-   at read time: FR_PREV is zeroed on yield and finish, and IPs move after
-   a catch.
+   pairs, one recorded as the exception ARRIVES in each frame (the fresh
+   raise in frame 0, then each caller at its suspended call IP); a re-raise
+   adds none (mailbox #20). It's never an FR_PREV walk at read time:
+   FR_PREV is zeroed on yield and finish, and IPs move after a catch.
+   FRAMES gives a frame's line from its traceback entry if it has one,
+   else from FR_IP − 1.
 
 **Card and profile.**
 - New request kinds:
