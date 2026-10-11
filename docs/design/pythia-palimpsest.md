@@ -395,6 +395,13 @@ override the looser wording above).**
      restore every sort in the parked chain.
    - `vm_discard` takes a target frame (U3 needs it anyway).
    - Parked generators keep GS_RUNNING, so the agent's `next(g)` refuses.
+   - **As built (84a19e6), a steer's run ends at the boundary** and
+     switches back to a parked driver chain. The frames beyond the
+     boundary (the old `serve()`, mid-EXEC) are dropped, and none of their
+     code runs. So the driver holds no `finally` or other obligation
+     around an EXEC or EVAL. Whatever must happen after one (the capture
+     state, the `$C800` window) lives in the per-context record or in the
+     new driver's path (mailbox #28).
 3. **Steering is a control token carried by T3's one unwinder.**
    - `return N v`, `raise N e` and `retry N` unwind a token targeted at
      frame N. No `except` matches the token, not even bare `except:` or
