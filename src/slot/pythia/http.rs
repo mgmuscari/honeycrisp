@@ -531,7 +531,7 @@ fn chat(url: &str, job: &Job, sh: &Shared, tx: &Out) -> Result<(), String> {
     want_fresh(sh, &job.cancel);
     let user = if job.context.is_empty() { job.prompt.clone() } else { format!("{}\n{}", job.context, job.prompt) };
     let body = request_body(&job.model, job.max_tokens, None, &user, latest(sh).as_ref(), None);
-    stream(url, &job.api_key, &body, &job.cancel, &mut |c, _r| { tx.send(Event::Tokens { text: to_ascii(c), last: false }); })?;
+    stream(url, &job.api_key, &body, &job.cancel, &mut |c, _r| { tx.send(Event::Tokens { text: chat_bytes(c), last: false }); })?;
     if !job.cancel.load(Ordering::Relaxed) {
         tx.send(Event::Tokens { text: Vec::new(), last: true });
     }
@@ -1139,6 +1139,13 @@ fn base64(data: &[u8]) -> String {
 }
 
 /// The IIgs text screen is 7-bit: keep ASCII, turn anything else into '?'.
+/// A chat answer for the guest's screen: printable ASCII and newlines;
+/// a \r\n is one newline, and anything else is '?' (mailbox #34).
+fn chat_bytes(s: &str) -> Vec<u8> {
+    s.replace("\r\n", "\n").chars()
+        .map(|c| if c == '\n' || (' '..='~').contains(&c) { c as u8 } else { b'?' }).collect()
+}
+
 pub(super) fn to_ascii(s: &str) -> Vec<u8> {
     s.chars().map(|c| if c.is_ascii() { c as u8 } else { b'?' }).collect()
 }
@@ -1680,6 +1687,12 @@ mod tests {
         for (i, o) in [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foobar", "Zm9vYmFy")] {
             assert_eq!(base64(i.as_bytes()), o);
         }
+    }
+
+    #[test]
+    fn a_chat_answer_reaches_the_guest_as_printable_ascii_and_newlines() {
+        // Mailbox #34 (cosmetic: it reaches only the guest's screen).
+        assert_eq!(chat_bytes("a\x1b[2J\u{2028}b\r\nc\n"), b"a?[2J?b\nc\n");
     }
 
     #[test]

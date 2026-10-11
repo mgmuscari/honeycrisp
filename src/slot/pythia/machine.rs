@@ -872,6 +872,32 @@ mod tests {
     }
 
     #[test]
+    fn the_model_is_called_only_where_model_text_wraps_it() {
+        // Mailbox #34: model_text's entry points, checked rather than
+        // audited. Outside tests, src/slot/pythia/ calls an Env's
+        // complete and summarize once each, here, through model_text.
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/slot/pythia");
+        let mut files = vec![std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/src/slot/pythia.rs"))];
+        files.extend(std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|x| x == "rs")));
+        let mut calls = vec![];
+        for f in files {
+            let src = std::fs::read_to_string(&f).unwrap();
+            let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap();
+            let lines: Vec<&str> = code.lines().collect();
+            for (i, l) in lines.iter().enumerate() {
+                for call in [".complete(", ".summarize("] {
+                    if l.contains(call) {
+                        // Wrapped on its line, or by the next statement (a comment may sit between).
+                        let wrapped = l.contains("model_text") || lines[i + 1..].iter().take(2).any(|n| n.contains("model_text(&content)"));
+                        calls.push((f.file_name().unwrap().to_string_lossy().into_owned(), call, wrapped));
+                    }
+                }
+            }
+        }
+        assert_eq!(calls, [("machine.rs".into(), ".summarize(", true), ("machine.rs".into(), ".complete(", true)], "{calls:?}");
+    }
+
+    #[test]
     fn kill_while_held_still_interrupts() {
         let mut env = Script::new(&[KEY_I, DONE]);
         env.take_at_proposal = Some(1);
