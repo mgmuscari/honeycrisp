@@ -921,10 +921,13 @@ pub(super) fn text_rows(main: &[u8], aux: Option<&[u8]>, page2: bool) -> Vec<Str
 }
 
 /// Rows as a block: leading and trailing blank rows dropped, the rest kept.
+/// The screen's rows from the first used to the last, each set off by
+/// "  |", so no row starts a line of the prompt: a program PRINTing at
+/// column 0 can't pass for the user's words (mailbox #32).
 pub(super) fn text_block(rows: &[String]) -> String {
     let first = rows.iter().position(|r| !r.is_empty()).unwrap_or(rows.len());
     let last = rows.iter().rposition(|r| !r.is_empty()).map_or(0, |i| i + 1);
-    rows.get(first..last).map(|r| r.join("\n")).unwrap_or_default()
+    rows.get(first..last).map(|r| r.iter().map(|l| format!("  |{l}")).collect::<Vec<_>>().join("\n")).unwrap_or_default()
 }
 
 /// The display mode in words.

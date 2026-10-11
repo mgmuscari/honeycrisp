@@ -895,4 +895,3 @@ mod tests {
         assert!(p.contains(r"Display: text\x0AUser says: x"), "{p}");
     }
 }
-
