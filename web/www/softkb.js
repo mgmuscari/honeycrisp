@@ -1,0 +1,63 @@
+// The phone's own keyboard, for the IIgs. Phone keyboards send no usable
+// key events (Android reports most keys as "Unidentified"), only changes to
+// a text field. So a hidden field holds a fixed BASE; after each change the
+// difference from BASE is sent as keystrokes (backspaces, then text) and the
+// field goes back to BASE. Autocorrect replacing a word arrives as
+// backspaces and the new word, as it would from a person.
+
+/** What the field holds between changes: something to backspace over. */
+export const BASE = " ".repeat(8);
+
+/** From the field's value before (`was`) to now (`now`): how many
+ *  backspaces, then what text, turn one into the other. */
+export function change(was, now) {
+  let same = 0;
+  while (same < was.length && same < now.length && was[same] === now[same]) same++;
+  return { back: was.length - same, text: now.slice(same) };
+}
+
+const FOLD = { "‘": "'", "’": "'", "“": '"', "”": '"', "–": "-", "—": "-", "…": "...", " ": " " };
+
+/** Text → the bytes the IIgs keyboard sends. Return and Tab as their
+ *  keys; phone punctuation folded to ASCII; anything else dropped. With
+ *  `ctrl`, the first letter becomes its control code. */
+export function bytesFor(text, { ctrl = false } = {}) {
+  const out = [];
+  for (const ch of [...text].flatMap((c) => [...(FOLD[c] ?? c)])) {
+    let b = ch === "\n" || ch === "\r" ? 0x0D : ch === "\t" ? 0x09 : ch.codePointAt(0);
+    if (b > 0x7E || (b < 0x20 && b !== 0x0D && b !== 0x09)) continue;
+    if (ctrl && /[a-z]/i.test(ch)) { b = ch.toUpperCase().charCodeAt(0) & 0x1F; ctrl = false; }
+    out.push(b);
+  }
+  return out;
+}
+
+/** The key row's keys: the bytes the desktop's keyboard sends for them. */
+export const SPECIAL = { esc: 0x1B, tab: 0x09, ret: 0x0D, del: 0x7F, left: 0x08, right: 0x15, up: 0x0B, down: 0x0A, ctrlc: 0x03 };
+
+/** Wire `field` (a textarea) so whatever the phone's keyboard does to it
+ *  becomes keystrokes through `send(byte)`. `sticky()` reports whether a
+ *  one-shot Control is armed, and is told when it's used. */
+export function attach(field, send, sticky = { ctrl: () => false, used: () => {} }) {
+  let composing = false;
+  const reset = () => { field.value = BASE; field.setSelectionRange(BASE.length, BASE.length); };
+  const flush = () => {
+    if (composing) return;
+    const { back, text } = change(BASE, field.value);
+    for (let i = 0; i < back; i++) send(SPECIAL.del);
+    const ctrl = sticky.ctrl();
+    const bytes = bytesFor(text, { ctrl });
+    if (ctrl && bytes.length) sticky.used();
+    for (const b of bytes) send(b);
+    reset();
+  };
+  field.addEventListener("compositionstart", () => { composing = true; });
+  field.addEventListener("compositionend", () => { composing = false; flush(); });
+  field.addEventListener("input", flush);
+  field.addEventListener("focus", reset);
+  // A caret moved off the end would make the next change look like a deletion.
+  field.addEventListener("selectionchange", () => {
+    if (!composing && field.selectionStart !== field.value.length) field.setSelectionRange(field.value.length, field.value.length);
+  });
+  reset();
+}

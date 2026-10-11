@@ -4,6 +4,7 @@
 import init, { Emulator, board_catalog, board_describe, board_random, catalog, font, keyEvent } from "./pkg/honeycrisp_web.js";
 import * as ui from "./ui.js";
 import * as store from "./store.js";
+import * as softkb from "./softkb.js";
 
 const $ = (id) => document.getElementById(id);
 const wasm = await init();
@@ -216,6 +217,7 @@ async function powerOn() {
 }
 
 async function powerOff() {
+  keyq.length = 0;
   if (!emu) return;
   for (const d of [0, 1]) if (!(await offerSave(d))) return;
   cancelAnimationFrame(raf);
@@ -247,6 +249,7 @@ function tick(t) {
   const dt = last === null ? 1000 / 60 : t - last;
   last = t;
   feedInput();
+  feedKeys();
   // Audio is the clock only while the context plays; suspended (autoplay,
   // a backgrounded phone, a device change) it drains nothing, so the wall
   // clock takes over and the samples are dropped, not queued stale.
@@ -271,8 +274,33 @@ function tick(t) {
   raf = requestAnimationFrame(tick);
 }
 
+// Phones get one column: the screen, its buttons, a key row, and the phone's
+// own keyboard (softkb.js). A touch screen up to 900px wide, or any up to 600.
+const PHONE = matchMedia("(pointer: coarse) and (max-width: 900px), (max-width: 600px)");
+const phone = () => PHONE.matches;
+function applyPhone() {
+  document.body.classList.toggle("mobile", phone());
+  if (!phone()) $("menubar").classList.remove("sheet");
+  fit();
+}
+PHONE.addEventListener("change", applyPhone);
+
+/** On a phone: the picture as wide as the screen, and short enough that
+ * the key row stays above the phone's keyboard (the visual viewport). */
+function fitPhone() {
+  const vv = visualViewport;
+  const w = vv?.width ?? innerWidth, h = vv?.height ?? innerHeight;
+  // Everything under the picture down to the key row's last line, as laid out.
+  const top = canvas.getBoundingClientRect().top;
+  const below = $("keyrow").getBoundingClientRect().bottom - canvas.getBoundingClientRect().bottom;
+  const s = Math.max(0.3, Math.min(w / 704, (h - Math.max(top, 0) - below - 4) / 464));
+  canvas.style.width = `${704 * s}px`;
+  canvas.style.height = `${464 * s}px`;
+}
+
 /** The picture at the largest whole scale that fits (any scale if none does). */
 function fit() {
+  if (phone() && !document.fullscreenElement) return fitPhone();
   const fs = document.fullscreenElement === $("screen");
   const desk = $("desktop").getBoundingClientRect();
   const icons = document.querySelector(".icons").getBoundingClientRect().width;
@@ -285,6 +313,7 @@ function fit() {
   canvas.style.height = `${464 * s}px`;
 }
 addEventListener("resize", fit);
+visualViewport?.addEventListener("resize", fit);
 // A suspended context can only be restarted from a user gesture or on return.
 for (const ev of ["pointerdown", "keydown"]) addEventListener(ev, () => audio?.resume(), true);
 document.addEventListener("visibilitychange", () => { if (!document.hidden) audio?.resume(); });
@@ -650,7 +679,8 @@ function beforeMenu(m) {
  * screen: a focused button would keep the arrows from joystick mode. */
 async function fromControl(name) {
   await action(name);
-  if (emu && !document.querySelector("#modal:not(.hidden)")) canvas.focus();
+  // Not on a phone: the screen taking focus would close the phone's keyboard.
+  if (emu && !phone() && !document.querySelector("#modal:not(.hidden)")) canvas.focus();
 }
 
 ui.initMenus(fromControl, beforeMenu);
@@ -703,8 +733,69 @@ desk.addEventListener("pointerdown", (e) => {
   if (e.target === desk) document.querySelectorAll(".icon.selected").forEach((i) => i.classList.remove("selected"));
 });
 
+// ---------- Phones ------------------------------------------------------
+
+const sticky = { ctrl: false, cmd: false };
+const keyBtn = (k) => document.querySelector(`#keyrow [data-key="${k}"]`);
+function arm(k, on) { sticky[k] = on; keyBtn(k).classList.toggle("on", on); }
+/** One keystroke from the key row or the phone's keyboard, queued: the
+ * keyboard is a one-byte latch, so a burst (autocomplete, a paste) goes
+ * out one key at a time as the guest reads them. A one-shot Open-Apple
+ * goes with its key. */
+const keyq = [];
+let keyMods = false;
+function sendKey(b) {
+  if (!emu) return;
+  keyq.push({ b, cmd: sticky.cmd });
+  if (sticky.cmd) arm("cmd", false);
+}
+function feedKeys() {
+  if (keyMods && !emu.key_waiting()) { emu.set_modifiers(mods); keyMods = false; }
+  if (!keyq.length || emu.key_waiting()) return;
+  const { b, cmd } = keyq.shift();
+  if (cmd) { emu.set_modifiers(mods | COMMAND); keyMods = true; } // held until the guest reads it
+  emu.key(b);
+}
+const field = $("softkb");
+softkb.attach(field, sendKey, { ctrl: () => sticky.ctrl, used: () => arm("ctrl", false) });
+// A tablet's hardware keys arrive in the field too: the ones that change no text.
+const FIELD_KEYS = { Escape: "esc", Tab: "tab", ArrowLeft: "left", ArrowRight: "right", ArrowUp: "up", ArrowDown: "down" };
+field.addEventListener("keydown", (e) => {
+  const k = FIELD_KEYS[e.key];
+  if (k) { e.preventDefault(); sendKey(softkb.SPECIAL[k]); }
+});
+for (const b of document.querySelectorAll("#keyrow [data-key]")) {
+  // pointerdown, kept from taking focus: the phone's keyboard stays up.
+  b.addEventListener("pointerdown", (e) => {
+    e.preventDefault();
+    const k = b.dataset.key;
+    if (k === "ctrl" || k === "cmd") return arm(k, !sticky[k]);
+    if (sticky.ctrl && k !== "ctrlc") arm("ctrl", false);
+    sendKey(softkb.SPECIAL[k]);
+  });
+}
+$("kb-toggle").addEventListener("click", () => {
+  if (document.activeElement === field) field.blur(); else field.focus();
+});
+// While the phone's keyboard is up the machine's buttons step aside, so the
+// screen and the key row share what's left.
+field.addEventListener("focus", () => { $("kb-toggle").classList.add("on"); document.body.classList.add("typing"); fit(); });
+field.addEventListener("blur", () => { $("kb-toggle").classList.remove("on"); document.body.classList.remove("typing"); setTimeout(fit, 300); });
+
+$("menu-toggle").addEventListener("click", () => {
+  const open = $("menubar").classList.toggle("sheet");
+  $("menu-toggle").setAttribute("aria-expanded", open);
+  if (open) for (const m of document.querySelectorAll("#menubar .menu")) beforeMenu(m);
+});
+$("menubar").addEventListener("click", (e) => {
+  if (e.target.closest("li:not(.sep):not(.disabled)")) $("menubar").classList.remove("sheet");
+});
+document.addEventListener("pointerdown", (e) => {
+  if (!e.target.closest("#menubar")) $("menubar").classList.remove("sheet");
+});
+
 refresh();
-fit();
+applyPhone();
 ui.openWindow($("win-machine"), { x: 16, y: 16 });
 // Remembered files arrive when IndexedDB answers (it may not, in private modes).
 if (S.remember) store.loadFiles().then((f) => { if (!emu) { Object.assign(files, f); refresh(); } });
