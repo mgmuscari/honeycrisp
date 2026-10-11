@@ -276,9 +276,13 @@ cx_restore:
         and #$FFFF-TSF_PYCAP
         ora f:px_old+CX_FLAGS,x
         sta ts_flags
-        lda #$0000              ; (the record: empty)
-        sta f:px_old+CX_FP,x
-        sta f:px_old+CX_FP+2,x
+        ldy #CX_CELLS/2         ; (the record: empty, rooting nothing)
+        lda #$0000
+@z:     sta f:px_old,x
+        inx
+        inx
+        dey
+        bne @z
         jsl gen_into_l          ; (gens.s: vm_co, vm_ip, vm_sp from the frame)
         rts
 

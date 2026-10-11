@@ -763,3 +763,50 @@ fn a_hundred_pauses_and_unwinds_leave_the_native_stack_flat() {
     let s = r.m.cpu.s;
     assert!(s >= 0x1F00, "the native stack at {s:04X}");
 }
+
+/// Mailbox #28: Ctrl-C during a steer's run (a finally that loops) leaves
+/// no parked context rooting a dead driver chain: after two such sessions
+/// the heap's free space after a collection is what it was after one.
+#[test]
+fn ctrl_c_during_a_steers_run_leaves_nothing_parked() {
+    let f = exec("def f(x):\n    try:\n        return 1 // x\n    finally:\n        while x == 0:\n            pass\n");
+    let ev = [f, exec("f(0)"), unwind(), exec("f(0)"), unwind()];
+    let (mut r, seen, _) = pausing(ev.into_iter().map(Event::Propose).collect(), "pythia().serve()");
+    let free = |r: &mut Repl| (0..4).map(|i| (r.m.sys.read(0x03A840 + i) as u32) << (8 * i)).sum::<u32>();
+    let mut session = |r: &mut Repl, n: usize| {
+        run_until(r, 6000, |_| results(&seen).len() >= n);
+        r.frames(60); // the unwind's run: its finally loops
+        r.press(3);
+        run_until(r, 400, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
+        r.sync();
+        let img = honeycrisp::asm::assemble(honeycrisp::rom::SOURCE, honeycrisp::rom::ROM_BASE, honeycrisp::rom::ROM_SIZE, 0xFF).unwrap();
+        let (px, cells, size) = (img.symbols["px_old"], img.symbols["CX_CELLS"], img.symbols["CX_SIZE"]);
+        let parked: Vec<u8> = (0..cells).chain(size..size + cells).map(|i| r.m.sys.read(px + i)).collect();
+        assert!(parked.iter().all(|&b| b == 0), "nothing parked (px_old's and px_new's cells) at >>>: {parked:?}");
+        r.load_program("").unwrap();
+        r.exec("run()", 600).unwrap();
+        free(r)
+    };
+    let f1 = session(&mut r, 2);
+    r.type_line("pythia().serve()");
+    let f2 = session(&mut r, 3);
+    assert!(f2 + 256 >= f1, "free heap {f1} after one session, {f2} after two");
+}
+
+/// A pinned deviation (mailbox #28, docs/threadsnake-deviations.md): in
+/// a frame paused inside a list comprehension, the comprehension's
+/// variable (a hidden local, PEP 709's inlining) is neither listed by
+/// FRAMES nor seen by an EVAL there; the function's own locals are.
+#[test]
+fn a_comprehensions_variable_is_hidden_in_a_paused_frame() {
+    let ev = [exec("def f(xs):\n    n = len(xs)\n    return [10 // x for x in xs]\n"), exec("f([5, 0])"),
+        Action::Frames, eval_at(0, "x"), eval_at(0, "n"), unwind()];
+    let (mut r, seen, _) = pausing(ev.into_iter().map(Event::Propose).collect(), "pythia().serve()");
+    run_until(&mut r, 6000, |_| results(&seen).len() >= 6);
+    let res = results(&seen);
+    let fr = FramesResult::decode(&res[2].2).unwrap();
+    let names: Vec<&[u8]> = fr.frames[0].locals.iter().map(|l| l.0.as_slice()).collect();
+    assert_eq!(names, [&b"xs"[..], b"n"], "no x");
+    assert_eq!(ExecResult::decode(&res[3].2).unwrap().error, b"NameError: name 'x' is not defined");
+    assert_eq!(ExecResult::decode(&res[4].2).unwrap().repr, b"2");
+}

@@ -52,8 +52,10 @@ ts_init:
         sta f:vm_exc+2
         sta f:pz_open           ; (no pause, nothing parked: pause.s)
         sta f:pz_mode
-        sta f:px_old+CX_FP+2
-        sta f:px_new+CX_FP+2
+        ldx #0
+        jsr cx_clear
+        ldx #CX_SIZE
+        jsr cx_clear
         lda #C_NONE
         sta f:vm_exc
         jsr nm_init
@@ -172,6 +174,25 @@ ts_vmreset:
         sta f:pz_mode           ; (no steer runs)
         lda #C_NONE
         sta f:vm_exc
+        ldx #CX_SIZE            ; no driver waits for a steer's run (a
+        jsr cx_clear            ; Ctrl-C ended it), and nothing is parked
+        lda f:pz_open           ; but an open pause (pause.s)
+        bne @x
+        ldx #0
+        jsr cx_clear
+@x:     rts
+
+; Empty the parked context at px_old + X (pause.s): none of its cells
+; roots anything.
+; Entry A16 I16; exit A16 I16. A, Y clobbered.
+cx_clear:
+        ldy #CX_CELLS/2
+        lda #$0000
+@c:     sta f:px_old,x
+        inx
+        inx
+        dey
+        bne @c
         rts
 
 ; After an error in a Pythia EXEC's code, its result sent (pythia.s

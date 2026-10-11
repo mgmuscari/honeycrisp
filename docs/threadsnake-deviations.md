@@ -205,6 +205,15 @@ error the corpus exercises (`tests/threadsnake/errors_*.py`), except:
   `a_chained_error_prints_one_line` (the oracle compares only the last
   line).
 
+## A paused comprehension's variable is hidden from Pythia
+
+A list, set or dict comprehension runs inline in its function (PEP 709),
+its variable a hidden local. When Pythia pauses inside one (P6), FRAMES
+doesn't list that variable and an EVAL or EXEC in the frame doesn't see
+it (CPython 3.13's `frame.f_locals` shows it). The function's own locals
+are seen as usual. Pinned by `tests/threadsnake_pythia.rs`
+`a_comprehensions_variable_is_hidden_in_a_paused_frame`.
+
 ## Line numbers are per statement
 
 A frame's line (what Pythia's FRAMES and PAUSED show, and an exception's
