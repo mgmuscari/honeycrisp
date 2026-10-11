@@ -335,9 +335,12 @@ bi_int: lda t0
 ; key can come (mailbox #93).
 bi_monitor_c:
         lda f:py_inexec  ; T3-HOOK
-        beq bi_monitor
+        beq @mon
         ldx #e_monexec & $FFFF
         jmp ts_raise
+@mon:   lda #1                  ; (its Y unwinds the program: ts_enter)
+        sta f:ts_inmon
+        bra bi_monitor
 e_monexec: .byte "RuntimeError: monitor() needs the keyboard: not inside an agent's exec",0
 bi_monitor:
         lda #$0000
@@ -352,31 +355,25 @@ bi_monitor:
         jml monitor & $FFFF     ; at its bank-0 address, as the monitor runs
 
 ; run(): compile the program buffer and run it as a fresh program (new
-; globals). It runs as a call from the REPL's frame, so this does not
-; return to OP_CALL.
+; globals), once the frames running now are left by a silent exit.
 bi_run:
         lda bi_argc
         beq @go
         sta err_n
         ldx #e_runargs & $FFFF
         jmp ts_raise
-@go:    jsr vm_discard          ; (the old program's frames are left)
-        jsr nm_reset_globals
-        jsr gc_collect          ; the old program's objects go (gc_free)
-        lda #ts_program & $FFFF
-        sta p1
-        lda #^ts_program
-        sta p1+2
-        lda #CU_MODULE
-        jsl cp_compile_l
-        pla                     ; OP_CALL's jsr: the module's frame replaces it
-        lda p0
-        sta p1
-        lda p0+2
-        sta p1+2
-        lda #RECURSION_LIMIT+1  ; the REPL's frame is not the program's
-        sta vm_limit
-        jmp vm_push
+@go:    lda f:py_inexec  ; T3-HOOK
+        beq @exit
+        ldx #e_runexec & $FFFF
+        jmp ts_raise
+@exit:  lda ts_flags            ; (compiling during a capture: refused
+        and #TSF_CAPTURE        ; now, not after the exit)
+        beq @run
+        ldx #e_capcompile & $FFFF
+        jmp ts_raise
+@run:   lda #EXT_RUN            ; every frame unwinds (their finallys run),
+        jmp ts_exit             ; then the program (repl.s ts_rerun)
+e_runexec: .byte "RuntimeError: run() ends the session: not inside an agent's exec",0
 
 ; ---- abs, isinstance, repr, ord, chr, id, int, bool --------------------------
 

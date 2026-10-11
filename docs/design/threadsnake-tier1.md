@@ -378,6 +378,14 @@ it, not a second mechanism.
       steer's run is never the steer's result (`px_trap_err`): `>>>`.
     - A frame-mode EXEC stopped by its TimeoutError or by Ctrl-C keeps its
       assignments, since FRAME_OUT's cleanup runs (#28.3).
+  - **#14's precondition, as built:** two exits leave by a *silent exit*
+    through the unwinder (`ts_exit`): `run()` inside a program, and
+    `monitor()`'s Y back to >>>. The silent exit is `EXF_SILENT`; it is
+    hard, never printed, and passes a steer's trap. Every finally on the
+    way runs once. Then `ex_uncaught` goes on as `ex_then` says: >>>, or
+    `ts_rerun`, which runs the program as the base frame. `run()` inside
+    an agent's EXEC is refused, as `monitor()` is. Only KILL's reset
+    skips finallys now.
   - `vm_discard` stays the one place that finishes generators on an
     unwind. **A caught raise finishes only the generators whose frames it
     unwinds,** chosen by `vm_fp`, just as it restores only the sorts it

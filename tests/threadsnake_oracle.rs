@@ -296,6 +296,27 @@ fn ctrl_c_is_caught_and_runs_every_finally_once() {
     assert_eq!(r.exec("print(log)", 400).unwrap().text, "KeyboardInterrupt\n>>> ['f', 'module']\n");
 }
 
+/// U3 (#14's precondition): run() inside a program, and monitor()'s Y
+/// back to >>>, leave by a silent exit through the unwinder, so every
+/// finally on the way runs, once; then the program, or >>>.
+#[test]
+fn run_and_monitors_y_run_every_finally_once() {
+    let mut r = Repl::boot().unwrap();
+    r.load_program("if peek(0x0300) == 0:\n    poke(0x0300, 1)\n    try:\n        run()\n    finally:\n        print('finally')\nelse:\n    print('second run')\n").unwrap();
+    r.exec("poke(0x0300, 0)", 200).unwrap();
+    assert_eq!(r.exec("run()", 600).unwrap().text, "finally\nsecond run\n");
+    r.load_program("log = []\ndef f():\n    try:\n        monitor()\n    finally:\n        log.append(1)\nf()\n").unwrap();
+    for c in b"run()\r" {
+        r.press(*c);
+    }
+    r.frames(60);
+    for c in b"Y\r" {
+        r.press(*c);
+    }
+    r.frames(60);
+    assert_eq!(r.exec("print(log)", 200).unwrap().text, ">>> [1]\n");
+}
+
 /// A SyntaxError's text is compared by type only in the corpus, so the
 /// ones whose words matter (mailbox #40) are pinned here, word for word,
 /// as CPython 3.13 prints them.
@@ -363,7 +384,9 @@ fn every_frame_knows_its_line() {
         first = false;
         fp = peek32(&mut r, fp + sym("FR_PREV"));
     }
-    assert_eq!(lines, [3, 10, 13, 1], "f, g, <module>, and the >>> line that called run()");
+    // (U3: run() leaves the >>> line that called it first, by a silent
+    // exit, so the program's frame is the base)
+    assert_eq!(lines, [3, 10, 13], "f, g, <module>");
 }
 
 /// Mailbox #26: line numbers are per statement (a pinned deviation): a

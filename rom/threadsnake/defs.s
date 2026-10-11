@@ -276,7 +276,12 @@ py_stop    = ex_mkf + 2             ; vm_poll: the user's Ctrl-C stopped an
                                     ; agent's code: frames since + 1; a hard
                                     ; stop at every poll from PY_STOPG on,
                                     ; until >>> (#37)
-TS_STATE_END = py_stop + 2
+ex_then    = py_stop + 2            ; a silent exit's end (EXF_SILENT):
+EXT_REPL   = 0                      ; >>> (monitor()'s Y),
+EXT_RUN    = 2                      ; or run()'s program (repl.s ts_rerun)
+ts_inmon   = ex_then + 2            ; monitor() left a program for the
+                                    ; monitor (its Y unwinds it: ts_enter)
+TS_STATE_END = ts_inmon + 2
         .assert mt_grid + MR_ROWS*MT_NAMES <= cp_kwtop, "the method grid runs into cp_kwn"
         .assert TS_STATE_END <= nm_text, "Tier 1's state runs into the name text"
         .assert nm_next + NM_MAX*2 <= lx_tok0, "the name chains run into Tier 1's state"
@@ -661,6 +666,8 @@ EX_SIZE    = 28             ; (a heap object's size is a multiple of 4)
 EXF_SUPPRESS = $0001        ; __suppress_context__
 EXF_NOPAUSE = $0002         ; let go from a pause: it never pauses again
 EXM_CAUSE  = $8000          ; (ex_mkf only: the cause is ex_cur)
+EXF_SILENT = $0008          ; a silent exit (run(), monitor()'s Y): hard,
+                            ; never printed; then what ex_then says
 EXF_HARD   = $0004          ; a hard stop: no except clause catches it (a
                             ; finally runs): KILL, the user's Ctrl-C in an
                             ; agent's code, an EXEC still running 1 s past

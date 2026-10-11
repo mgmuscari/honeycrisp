@@ -26,7 +26,16 @@ ts_enter:
         jsr ts_native
         lda ts_magic
         cmp #TS_MAGIC
-        beq ts_repl
+        bne ts_init
+        lda f:ts_inmon          ; back from monitor() in a program: its
+        beq @repl               ; frames unwind first, every finally run
+        lda #$0000
+        sta f:ts_inmon
+        lda vm_fp+2
+        beq @repl
+        lda #EXT_REPL
+        jmp ts_exit
+@repl:  jmp ts_repl
 ts_init:
         jsl BR_RAMSIZE
         and #$00FF
@@ -40,6 +49,7 @@ ts_init:
         sta f:py_live
         sta f:py_inexec  ; T3-HOOK
         sta f:py_attreq
+        sta f:ts_inmon
         sta f:vm_gens           ; (no generator runs)
         sta f:vm_gens+2
         sta f:ex_making         ; (no exception being made)
@@ -150,6 +160,37 @@ ts_repl:
         jsr vm_run
         brl ts_repl
 
+; Leave the program by a silent exit (EXF_SILENT: hard, never printed),
+; so every finally on the way runs; then A (EXT_*: ex_uncaught).
+; Entry A16 I16. Never returns.
+ts_exit:
+        sta f:ex_then
+        lda #EXF_HARD+EXF_NOPAUSE+EXF_SILENT
+        sta f:ex_mkf
+        ldx #e_interrupt & $FFFF
+        jmp ts_raise
+
+; run()'s end, its silent exit done: the program, compiled fresh with
+; new globals, runs as the base frame. Never returns.
+ts_rerun:
+        lda #ts_stack
+        tcs
+        phk
+        plb
+        jsr ts_vmreset
+        jsr nm_reset_globals
+        jsr gc_collect          ; the old program's objects go (gc_free)
+        lda #ts_program & $FFFF
+        sta p1
+        lda #^ts_program
+        sta p1+2
+        lda #CU_MODULE
+        jsl cp_compile_l
+        lda #RECURSION_LIMIT
+        sta vm_limit
+        jsr vm_run
+        brl ts_repl
+
 ; No program runs: no frames, no holds, no builder, no compile or
 ; capture going on (the prompt, and pythia.s's serve() again).
 ; Entry A16 I16; exit A16 I16. A, X, Y, t0, t1, p2 clobbered.
@@ -168,6 +209,7 @@ ts_vmreset:
         sta f:ex_making         ; (no exception being made, no args given,
         sta f:ex_mkf            ; none being raised or handled)
         sta f:py_stop
+        sta f:ex_then
         sta f:ex_arg
         sta f:ex_arg+2
         sta f:ex_cur

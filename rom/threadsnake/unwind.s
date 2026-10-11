@@ -96,6 +96,11 @@ ex_unwind:
         lda vm_fp+2
         cmp f:pz_bnd+2
         bne @nt
+        jsr ex_class            ; (p2: ex_cur) a silent exit goes on
+        ldy #EX_FLAGS
+        lda [p2],y
+        and #EXF_SILENT
+        bne @nt
         jml px_trap_err
 @nt:    ldy #FR_PREV+2
         lda [vm_fp],y
@@ -389,6 +394,16 @@ ex_uncaught:
         phk
         plb
         jsr vm_discard
+        jsr ex_class            ; (p2: ex_cur) a silent exit: no line, and
+        ldy #EX_FLAGS           ; on as ex_then says
+        lda [p2],y
+        and #EXF_SILENT
+        beq @loud
+        lda f:ex_then
+        beq @repl
+        jmp ts_rerun
+@repl:  jmp ts_repl
+@loud:
         lda f:ex_cur
         sta t0
         lda f:ex_cur+2
