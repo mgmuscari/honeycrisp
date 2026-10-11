@@ -138,6 +138,13 @@ ts_puts_fd:
         LONG ts_cmp_l, ts_cmp
         LONG ts_iter_l, ts_iter
         LONG vw_kind_l, vw_kind
+; ---- into $FE, for exc.s (bank $FC, T3) ------------------------------------------
+
+; Entry A16 I16; exit A16 I16; as the routine each calls.
+        LONG ts_print_value_l, ts_print_value
+        LONG ts_print_repr_l, ts_print_repr
+        LONG ts_putc_l, ts_putc
+        LONG ts_puts_l, ts_puts
 ; ts_truth's answer is Z: A = 0 and Z set when false, A = 1 when true.
 ts_truth_l:
         phb
@@ -270,3 +277,11 @@ ts_truth_l:
         LONG bi_mmempty_l, bi_mmempty
         LONG bi_prelude_l, bi_prelude
         LONG bi_detach_l, bi_detach
+        LONG ex_make_l, ex_make
+        LONG ex_print_line_l, ex_print_line
+        LONG ex_print_str_l, ex_print_str
+        LONG ex_print_repr_l, ex_print_repr
+        LONG ex_getattr_l, ex_getattr
+        LONG ex_subclass_l, ex_subclass
+        LONG ex_boot_l, ex_boot
+        LONG bi_excall_l, bi_excall

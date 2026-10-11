@@ -789,7 +789,11 @@ vm_call_obj:                    ; (gens.s: a redirected call's function)
 ; Calling another type (C_TYPEX): NoneType() is None; the rest are
 ; "cannot create 'list_iterator' instances".
 tx_call:
-        cmp #C_TYPEX+4*TX_NONE
+        cmp #C_EXC              ; an exception class: an exception (exc.s)
+        bcc @nexc
+        jsl bi_excall_l
+        jmp vm_done
+@nexc:  cmp #C_TYPEX+4*TX_NONE
         bne @no
         lda #C_NONE
         sta r0
@@ -1162,9 +1166,9 @@ op_delete_subscr:
         sta vm_sp
         jmp vm_next1
 
-; del NAME, a global: NameError unless bound. A builtin's name the
-; program bound again goes back to the builtin; the builtin itself can't
-; be deleted (it is not a global), as CPython's.
+; del NAME, a global: NameError unless bound. A builtin's name (or an
+; exception class's) the program bound again goes back to the builtin;
+; the builtin itself can't be deleted (it is not a global), as CPython's.
 op_delete_global:
         ldy #1
         lda [vm_ip],y
@@ -1179,11 +1183,20 @@ op_delete_global:
         sec
         sbc #KW_N
         cmp #BI_N
-        bcs @clear
+        bcs @nbi
         asl a                   ; its cell: C_BUILTIN + 4k
         asl a
         adc #C_BUILTIN
-        sta t3
+        bra @bi
+@nbi:   lda err_name            ; an exception class's? (C_EXC + 4k)
+        sec
+        sbc f:ex_first
+        cmp #EX_N
+        bcs @clear
+        asl a
+        asl a
+        adc #C_EXC
+@bi:    sta t3
         cmp f:nm_globals,x
         bne @back
         lda f:nm_globals+2,x

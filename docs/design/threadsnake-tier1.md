@@ -224,6 +224,19 @@ it, not a second mechanism.
   - StopIteration carries `.value`.
   - RED tests include `except NameError` catching an unbound local
     (mailbox #11).
+  - As built (`exc.s`, in `$FC`): an exception is a heap object
+    (TY_EXC: class, args, `__context__`, `__cause__`, traceback, flags);
+    a class is an immediate, C_EXC + 4k, bound as a builtin name, its
+    name and base data in `$FE` (`repl.s` ex_cname, ex_parent). OSError
+    is in the list too, as TimeoutError's base. While an error's message
+    prints (TSF_ERRMSG) it goes to `ex_buf` (`$04:C000`, above the
+    capture `int()`'s ValueError reads), and `ts_err_end` makes the
+    object from it: the class the text before ':' names, args the
+    message after ": ", or the key (KeyError) or value (StopIteration)
+    the site gives (`ex_arg`). The uncaught line is printed from the
+    object, so line and object agree; a raise while one is being made
+    raises the MemoryError made at boot. Boot 50 to 51 frames; 238
+    names at boot (206 before).
   - **Every error site** makes the object: the `ts_raise` jumps, and also
     the 13 sites that print piecewise through `ts_err_begin`…`ts_err_end`.
     Those include binding TypeErrors, `int()`'s ValueError, attribute

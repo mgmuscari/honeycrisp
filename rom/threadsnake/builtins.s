@@ -447,7 +447,14 @@ is_check:
         lda r0
         cmp t1
         beq @yes
-        cmp #C_BUILTIN+4*BI_BOOL ; (a bool is an int)
+        cmp #C_EXC              ; an exception: of t1 or a class under it
+        bcc @nexc
+        ldx t1
+        cpx #C_EXC
+        bcc @no
+        jsl ex_subclass_l       ; (exc.s)
+        rts
+@nexc:  cmp #C_BUILTIN+4*BI_BOOL ; (a bool is an int)
         bne @no
         lda t1
         cmp #C_BUILTIN+4*BI_INT
@@ -507,6 +514,8 @@ is_check:
 ; that is one (is_types), or C_TYPEX + 4k.
 ; Entry A16 I16; exit A16 I16. A, X clobbered.
 ty_is_type:
+        cmp #C_EXC
+        bcs @exc
         cmp #C_TYPEX
         bcs @tx
         sec
@@ -526,7 +535,11 @@ ty_is_type:
         bcs @no
         sec
         rts
+@exc:   cmp #C_EXC+EX_N*4       ; an exception class
+        bcc @yes
 @no:    clc
+        rts
+@yes:   sec
         rts
 
 ; r0 = the type of t0, as a cell: a builtin type's (int, bool, str,
@@ -565,6 +578,8 @@ ts_typecell:
 @r:     sta r0
         rts
 @heap:  jsr ts_type
+        cmp #TY_EXC
+        beq @exc
         cmp #TY_ITER
         beq @iter
         cmp #TY_GEN
@@ -590,6 +605,9 @@ ts_typecell:
         asl a
         adc #C_TYPEX
         bra @r
+@exc:   ldy #EX_CLASS           ; an exception: its class
+        lda [p2],y
+        bra @r
 
 ; Per heap type: its type cell.
 ty_tcells:
@@ -597,7 +615,7 @@ ty_tcells:
         .word 0, C_BUILTIN+4*BI_RANGE, 0, C_BUILTIN+4*BI_LIST, 0
         .word C_BUILTIN+4*BI_TUPLE, C_BUILTIN+4*BI_SLICE, C_BUILTIN+4*BI_DICT
         .word C_BUILTIN+4*BI_SET, C_BUILTIN+4*BI_FROZENSET, 0
-        .word C_TYPEX+4*TX_BUILTIN, 0, 0, 0
+        .word C_TYPEX+4*TX_BUILTIN, 0, 0, 0, 0
         .assert * - ty_tcells = TY_N * 2, "a heap type without its type cell"
 ; Per iterator kind: its type cell (enumerate, zip and reversed are
 ; builtins).

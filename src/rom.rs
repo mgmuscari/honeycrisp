@@ -38,6 +38,7 @@ rom_files!(
     "threadsnake/strings.s",
     "threadsnake/pythia.s",
     "threadsnake/iters_fc.s",
+    "threadsnake/exc.s",
     "threadsnake/seam_fd.s",
     // bank $FD
     "threadsnake/lexer.s",
@@ -293,6 +294,37 @@ mod tests {
             assert_eq!((a >> 16, b >> 16), (0xFE, 0xFC), "{fe}, {fc}");
             assert_eq!(span(a), span(b), "{fe} and {fc}");
         }
+    }
+
+    /// Every error is an exception of the class its message names
+    /// (exc.s ex_make reads the word before the ':'), so every message
+    /// (e_*) starts with one of repl.s's class names, and so does every
+    /// other string that starts an error printed piece by piece.
+    #[test]
+    fn every_error_message_names_an_exception_class() {
+        let repl = FILES.iter().find(|(n, _)| *n == "threadsnake/repl.s").unwrap().1;
+        let classes: Vec<&str> = repl.lines().filter_map(|l| l.strip_prefix("exn_"))
+            .filter_map(|l| l.split('"').nth(1)).collect();
+        assert_eq!(classes.len(), 27, "{classes:?}");
+        let mut bad = Vec::new();
+        let mut checked = 0;
+        for (name, text) in FILES.iter().filter(|(n, _)| n.starts_with("threadsnake/")) {
+            for (n, line) in text.lines().enumerate() {
+                let Some(s) = line.split(".byte \"").nth(1) else { continue };
+                let word: String = s.chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
+                let is_msg = line.starts_with("e_");
+                let looks = ["Error", "Interrupt", "Iteration", "Exit", "Exception"].iter().any(|e| word.ends_with(e))
+                    && s[word.len()..].starts_with([':', '"']);
+                if is_msg || looks {
+                    checked += 1;
+                    if !classes.contains(&word.as_str()) || !s[word.len()..].starts_with([':', '"']) {
+                        bad.push(format!("{name}:{}: {}", n + 1, line.trim()));
+                    }
+                }
+            }
+        }
+        assert!(checked > 200, "only {checked} messages");
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 
     #[test]

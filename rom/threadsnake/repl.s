@@ -42,7 +42,13 @@ ts_init:
         sta f:py_attreq
         sta f:vm_gens           ; (no generator runs)
         sta f:vm_gens+2
+        sta f:ex_making         ; (no exception being made)
+        sta f:ex_arg
+        sta f:ex_arg+2
+        sta f:ex_mem            ; (exc.s's roots: none yet)
+        sta f:ex_mem+2
         jsr nm_init
+        jsl ex_boot_l           ; (the MemoryError for when there's no room)
         jsr ts_prelude_run
         lda #TS_MAGIC
         sta ts_magic
@@ -144,10 +150,13 @@ ts_vmreset:
         lda #$FFFF              ; (no builder runs: hash.s)
         sta f:ht_hbase
         lda ts_flags
-        and #$FFFF-TSF_COMPILING-TSF_CAPTURE-TSF_PRELUDE-TSF_PYCAP
+        and #$FFFF-TSF_COMPILING-TSF_CAPTURE-TSF_PRELUDE-TSF_PYCAP-TSF_ERRMSG
         sta ts_flags
         lda #$0000              ; (no Pythia EXEC runs)
         sta f:py_inexec  ; T3-HOOK
+        sta f:ex_making         ; (no exception being made, no args given)
+        sta f:ex_arg
+        sta f:ex_arg+2
         rts
 
 ; After an error in a Pythia EXEC's code, its result sent (pythia.s
@@ -379,6 +388,12 @@ ts_raise:
         jsr ts_abandon
         tyx
         jsr ts_err_begin
+        cpx #e_keyerror & $FFFF ; (a KeyError's args[0] is its key, not the
+        bne @l                  ; text: exc.s)
+        lda err_b
+        sta f:ex_arg
+        lda err_b+2
+        sta f:ex_arg+2
 @l:     lda a:0,x
         and #$00FF
         beq @end
@@ -468,22 +483,21 @@ ts_clear_native:
         lda #$FFFF              ; no builder (hash.s)
         sta f:ht_hbase
         lda ts_flags
-        and #$FFFF-TSF_CAPTURE
+        and #$FFFF-TSF_CAPTURE-TSF_ERRMSG
         sta ts_flags
         rts
 
-; Start an error message that is printed piece by piece: output goes to
-; the screen and the serial port again, not to a str being captured.
+; Start an error message that is printed piece by piece: it goes to
+; ex_buf (TSF_ERRMSG), not to a str being captured, and ts_err_end makes
+; the exception from it.
 ; Entry A16 I16; exit A16 I16. A clobbered.
 ts_err_begin:
-        lda ts_flags
-        and #$FFFF-TSF_CAPTURE
+        lda ts_flags            ; (and the compiler's constants, under
+        and #$FFFF-TSF_CAPTURE-TSF_COMPILING  ; ex_buf, are no longer roots)
+        ora #TSF_ERRMSG
         sta ts_flags
-        lda f:py_inexec           ; (a Pythia EXEC's error: its line starts (T3-HOOK)
-        beq @np                 ; here in the capture)
-        jsr py_caplen
-        sta f:py_errat
-@np:
+        lda #$0000
+        sta f:ex_n
         phx                     ; (sorts in progress: their items go
         phy                     ; back; X, Y kept for the callers)
         jsr vm_discard
@@ -491,11 +505,53 @@ ts_err_begin:
         plx
         rts
 
-; End an error message: newline, back to the prompt.
+; End an error message: the exception it describes is made (exc.s
+; ex_make, the native work abandoned first) and raised. A raise while
+; one is being made (no room for it) raises the MemoryError made at
+; boot instead.
 ; Entry A16 I16. Never returns.
 ts_err_end:
-        lda f:py_inexec           ; an error in a Pythia EXEC's code: its (T3-HOOK)
-        beq @plain              ; result (pythia.s), then serve() again
+        lda ts_flags
+        and #$FFFF-TSF_ERRMSG
+        sta ts_flags
+        lda f:ex_making
+        bne @mem
+        inc a
+        sta f:ex_making
+        jsr ts_abandon
+        jsl ex_make_l
+        lda #$0000
+        sta f:ex_making
+        bra ex_raise
+@mem:   lda #$0000
+        sta f:ex_making
+        sta f:ex_arg
+        sta f:ex_arg+2
+        jsr ts_abandon
+        lda f:ex_mem
+        sta r0
+        lda f:ex_mem+2
+        sta r0+2
+; The exception r0 is raised. Nothing catches one yet (T3 U2): its line,
+; CPython's last ("ZeroDivisionError: integer division or modulo by
+; zero"), printed from the object, then back to the prompt.
+; Entry A16 I16. Never returns.
+ex_raise:
+        lda r0
+        sta t0
+        lda r0+2
+        sta t0+2
+        lda f:py_inexec         ; an error in a Pythia EXEC's code: its (T3-HOOK)
+        beq @line               ; line starts here in the capture
+        jsr py_caplen
+        sta f:py_errat
+        lda r0
+        sta t0
+        lda r0+2
+        sta t0+2
+@line:  jsl ex_print_line_l
+        lda f:py_inexec         ; ...and is its result (pythia.s), then (T3-HOOK)
+        beq @plain              ; serve() again
         jml py_report
 @plain: lda #10
         jsr ts_putc
@@ -550,6 +606,60 @@ op_lt:  .byte "<",0
 op_le:  .byte "<=",0
 op_gt:  .byte ">",0
 op_ge:  .byte ">=",0
+
+; ---- the exception classes (exc.s): their names, here where
+; ts_typename hands them out, and their bases ($FF: none) ----
+ex_cname:
+        .word exn_base & $FFFF, exn_exc & $FFFF, exn_arith & $FFFF
+        .word exn_zdiv & $FFFF, exn_ovf & $FFFF, exn_lookup & $FFFF
+        .word exn_index & $FFFF, exn_key & $FFFF, exn_value & $FFFF
+        .word exn_type & $FFFF, exn_name & $FFFF, exn_unbound & $FFFF
+        .word exn_attr & $FFFF, exn_runtime & $FFFF, exn_recursion & $FFFF
+        .word exn_notimpl & $FFFF, exn_stop & $FFFF, exn_assert & $FFFF
+        .word exn_memory & $FFFF, exn_kbint & $FFFF, exn_syntax & $FFFF
+        .word exn_indent & $FFFF, exn_eof & $FFFF, exn_os & $FFFF
+        .word exn_timeout & $FFFF, exn_system & $FFFF, exn_genexit & $FFFF
+        .assert * - ex_cname = EX_N * 2, "an exception class without a name"
+ex_parent:
+        .byte $FF, EX_BASE, EX_EXCEPTION, EX_ARITH, EX_ARITH, EX_EXCEPTION
+        .byte EX_LOOKUP, EX_LOOKUP, EX_EXCEPTION, EX_EXCEPTION, EX_EXCEPTION
+        .byte EX_NAME, EX_EXCEPTION, EX_EXCEPTION, EX_RUNTIME, EX_RUNTIME
+        .byte EX_EXCEPTION, EX_EXCEPTION, EX_EXCEPTION, EX_BASE, EX_EXCEPTION
+        .byte EX_SYNTAX, EX_EXCEPTION, EX_EXCEPTION, EX_OS, EX_EXCEPTION
+        .byte EX_BASE
+        .assert * - ex_parent = EX_N, "an exception class without its base"
+        .assert EX_GENEXIT = 26 && EX_SYSTEM = 25 && EX_TIMEOUT = 24, "ex_parent's order"
+exn_base: .byte "BaseException",0
+exn_exc: .byte "Exception",0
+exn_arith: .byte "ArithmeticError",0
+exn_zdiv: .byte "ZeroDivisionError",0
+exn_ovf: .byte "OverflowError",0
+exn_lookup: .byte "LookupError",0
+exn_index: .byte "IndexError",0
+exn_key: .byte "KeyError",0
+exn_value: .byte "ValueError",0
+exn_type: .byte "TypeError",0
+exn_name: .byte "NameError",0
+exn_unbound: .byte "UnboundLocalError",0
+exn_attr: .byte "AttributeError",0
+exn_runtime: .byte "RuntimeError",0
+exn_recursion: .byte "RecursionError",0
+exn_notimpl: .byte "NotImplementedError",0
+exn_stop: .byte "StopIteration",0
+exn_assert: .byte "AssertionError",0
+exn_memory: .byte "MemoryError",0
+exn_kbint: .byte "KeyboardInterrupt",0
+exn_syntax: .byte "SyntaxError",0
+exn_indent: .byte "IndentationError",0
+exn_eof: .byte "EOFError",0
+exn_os: .byte "OSError",0
+exn_timeout: .byte "TimeoutError",0
+exn_system: .byte "SystemError",0
+exn_genexit: .byte "GeneratorExit",0
+; ...and the attribute names they have (EA_*)
+ea_names: .byte 4,"args", 5,"value", 11,"__context__", 9,"__cause__"
+        .byte 13,"__traceback__", 20,"__suppress_context__"
+e_exkw: .byte "TypeError: ",1,"() takes no keyword arguments",0
 
 e_memory: .byte "MemoryError",0
 e_locals: .byte "SyntaxError: a function has more than 255 local variables (Threadsnake's limit)",0
@@ -641,7 +751,7 @@ ts_putc:
         phx                     ; the bridge returns COUT's 8-bit X
         pha
         lda ts_flags
-        bit #TSF_CAPTURE
+        bit #TSF_CAPTURE|TSF_ERRMSG
         bne @cap
         bit #TSF_PYCAP          ; (a Pythia EXEC's: a copy too)
         beq @out
@@ -667,7 +777,9 @@ ts_putc:
 @x:     pla
         plx
         rts
-@cap:   ldx cap_n               ; captured
+@cap:   bit #TSF_CAPTURE
+        beq @err
+        ldx cap_n               ; captured
         cpx #CAP_END
         bcs @full
         lda 1,s
@@ -681,3 +793,14 @@ ts_putc:
         jmp br_cut
 @mem:   ldx #e_memory & $FFFF
         jmp ts_raise
+@err:   lda f:ex_n              ; an error's message (exc.s): to ex_buf, as
+        cmp #EX_BUF_END-(ex_buf & $FFFF)  ; much as fits
+        bcs @x
+        tax
+        inc a
+        sta f:ex_n
+        lda 1,s
+        M8
+        sta f:ex_buf,x
+        M16
+        bra @x

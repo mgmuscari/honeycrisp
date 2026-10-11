@@ -320,6 +320,21 @@ gc_roots:
         lda f:vm_gens+2
         sta t0+2
         jsr gc_mark
+        ldx #EXR_N*4            ; exc.s's (defs.s ex_roots)
+@exr:   dex
+        dex
+        dex
+        dex
+        bmi @exd
+        lda f:ex_roots,x
+        sta t0
+        lda f:ex_roots+2,x
+        sta t0+2
+        phx
+        jsr gc_mark
+        plx
+        bra @exr
+@exd:
         lda gc_root
         sta t0
         lda gc_root+2
@@ -482,7 +497,7 @@ gc_drain:
 @x:     rts
 
 ; Per heap type: 1 when gc_contents has something to mark inside it.
-gc_scans: .byte 0, 0, 1, 1, 1, 0, 1, 1, 0, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1
+gc_scans: .byte 0, 0, 1, 1, 1, 0, 1, 1, 0, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1
         .assert * - gc_scans = TY_N, "a heap type the collector does not know"
 
 ; Mark the contents of the object at p1 (a type gc_scans says has some).
@@ -517,7 +532,7 @@ gc_contents:
         asl a
         adc #CO_CONSTS
         ldy #CO_CONSTS
-        bra gc_cells
+        brl gc_cells
 @iter:  cmp #TY_ITER
         beq @it
         cmp #TY_GEN             ; (a generator: its frame, the next running
@@ -567,10 +582,15 @@ gc_contents:
 @bound: cmp #TY_BOUND
         beq @two
         cmp #TY_VIEW
-        bne @ht
+        bne @exc
 @two:   ldy #4                  ; a bound method: its method and self; a
                                 ; view: its kind and dict
         lda #12
+        bra gc_cells
+@exc:   cmp #TY_EXC
+        bne @ht
+        ldy #EX_CLASS           ; an exception: its class, args, context,
+        lda #EX_FLAGS           ; cause and traceback
         bra gc_cells
 @ht:    jmp gc_ht
 @x:     rts

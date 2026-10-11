@@ -203,7 +203,20 @@ gn_orig    = gn_mode + 2            ; gens.s: a redirected call's callee (a
 nm_genexpr = gn_orig + 4            ; the name index of "<genexpr>"
 cp_gi      = nm_genexpr + 2         ; comprehensions.s cp_genexp: where its first
                                     ; iterable ends (lx_mark: 6 bytes)
-TS_STATE_END = cp_gi + 6
+ex_first   = cp_gi + 6              ; exc.s: the name index of the first
+                                    ; exception class (the rest follow)
+ex_anames  = ex_first + 2           ; and of each EA_* attribute name
+ex_n       = ex_anames + EA_N*2     ; ex_buf: the message's characters so far
+ex_making  = ex_n + 2               ; nonzero: ts_err_end is making one (a
+                                    ; raise meanwhile is a MemoryError)
+ex_roots   = ex_making + 2          ; exc.s's roots (gc.s), EXR_N cells:
+ex_mem     = ex_roots               ; the MemoryError made at boot, raised
+                                    ; when there's no room to make one;
+ex_arg     = ex_mem + 4             ; an error's args[0] when it isn't the
+                                    ; message's text (KeyError's key,
+                                    ; StopIteration's value; 0: none)
+EXR_N      = 2
+TS_STATE_END = ex_roots + EXR_N*4
         .assert mt_grid + MR_ROWS*MT_NAMES <= cp_kwtop, "the method grid runs into cp_kwn"
         .assert TS_STATE_END <= nm_text, "Tier 1's state runs into the name text"
         .assert nm_next + NM_MAX*2 <= lx_tok0, "the name chains run into Tier 1's state"
@@ -216,6 +229,11 @@ cp_consts  = $04C000        ; constants, 4 bytes each, to $04FFFF
 ; built whole, up to the longest str there can be
 cap_buf    = $040000
 CAP_END    = HEAP_BANK_END - 16   ; = STR_MAX (objects.s)
+; ...and while an error's message is printed (exc.s), its text, kept
+; apart from the capture below it (int()'s ValueError reads a repr it
+; captured while it prints its message)
+ex_buf     = $04C000
+EX_BUF_END = CAP_END
 HEAP_BANK  = $05            ; the heap: bank $05 up to the top of RAM
 HEAP_BANK_END = $FFFC       ; objects end at or below this in every bank
 
@@ -228,6 +246,9 @@ TSF_TORTURE = $08           ; collect at every allocation, poison what is freed
 TSF_PRELUDE = $10           ; compiling prelude.s: <name> is a name
 TSF_PYCAP  = $20            ; a Pythia EXEC/EVAL runs: output is copied to
                             ; its capture (pythia.s)
+TSF_ERRMSG = $40            ; an error's message is being printed: it goes
+                            ; to ex_buf, from which ts_err_end makes the
+                            ; exception (exc.s)
 ; the VM's registers (24-bit pointers in 4 bytes, top byte 0)
 vm_ip      = $04            ; next bytecode
 vm_sp      = $08            ; next free cell of the value stack
@@ -371,7 +392,8 @@ TY_BOUND   = 15             ; +4 a method cell, +8 its self: [].append
 TY_VIEW    = 16             ; +4 kind (int: 0 keys, 1 values, 2 items), +8 the dict
 TY_CELL    = 17             ; +4 a closure's variable (0: unbound)
 TY_GEN     = 18             ; gens.s: laid out as TY_ITER, kind IT_GEN
-TY_N       = 19
+TY_EXC     = 19             ; exc.s: an exception (EX_* below)
+TY_N       = 20
 ; code object fields
 CO_VERSION = 4              ; bytecode format version (byte)
 CO_NARGS   = 5
@@ -524,6 +546,53 @@ BI_TYPE    = 38
 BI_FROMKEYS = 39
 C_TYPEX    = $0800          ; any other type (NoneType, function, an
                             ; iterator's...) is C_TYPEX + 4 * its TX_* code
+C_EXC      = $0A00          ; exception class k (exc.s EX_*) is C_EXC + 4k
+; the exception classes (exc.s ex_cnames, ex_parent: the hierarchy)
+EX_BASE    = 0              ; BaseException
+EX_EXCEPTION = 1
+EX_ARITH   = 2              ; ArithmeticError
+EX_ZERODIV = 3
+EX_OVERFLOW = 4
+EX_LOOKUP  = 5
+EX_INDEX   = 6
+EX_KEY     = 7
+EX_VALUE   = 8
+EX_TYPE    = 9
+EX_NAME    = 10
+EX_UNBOUND = 11             ; UnboundLocalError
+EX_ATTR    = 12
+EX_RUNTIME = 13
+EX_RECURSION = 14
+EX_NOTIMPL = 15
+EX_STOP    = 16             ; StopIteration
+EX_ASSERT  = 17
+EX_MEMORY  = 18
+EX_KBINT   = 19             ; KeyboardInterrupt
+EX_SYNTAX  = 20
+EX_INDENT  = 21
+EX_EOF     = 22
+EX_OS      = 23             ; OSError (TimeoutError's base)
+EX_TIMEOUT = 24
+EX_SYSTEM  = 25             ; SystemError
+EX_GENEXIT = 26             ; GeneratorExit
+EX_N       = 27
+; an exception's fields
+EX_CLASS   = 4              ; its class (C_EXC + 4k)
+EX_ARGS    = 8              ; a tuple
+EX_CONTEXT = 12             ; __context__ (None: none)
+EX_CAUSE   = 16             ; __cause__
+EX_TB      = 20             ; its traceback (None: none yet)
+EX_FLAGS   = 24             ; EXF_* (not a cell)
+EX_SIZE    = 28             ; (a heap object's size is a multiple of 4)
+EXF_SUPPRESS = $0001        ; __suppress_context__
+; the attribute names exceptions have (ex_anames)
+EA_ARGS    = 0
+EA_VALUE   = 1
+EA_CONTEXT = 2
+EA_CAUSE   = 3
+EA_TB      = 4
+EA_SUPPRESS = 5
+EA_N       = 6
 ; binary operations (OP_BINARY's operand)
 B_ADD      = 0
 B_SUB      = 1

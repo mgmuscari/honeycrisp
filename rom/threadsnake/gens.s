@@ -376,10 +376,12 @@ gen_end:
         bne @val
         ldx #e_stop & $FFFF
         jmp ts_raise
-@val:   lda t0                  ; (as tx_call's: printed piece by piece)
-        sta err_b
+@val:   lda t0                  ; (as tx_call's: printed piece by piece;
+        sta err_b               ; the value is the exception's args[0])
+        sta f:ex_arg
         lda t0+2
         sta err_b+2
+        sta f:ex_arg+2
         jsr ts_err_begin
         ldx #s_stopval & $FFFF
         jsr ts_puts

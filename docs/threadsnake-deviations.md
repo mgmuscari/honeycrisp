@@ -270,10 +270,10 @@ which works as before. Pinned by `src/rom.rs`
 
 Every distinct identifier a session has seen (variables, functions,
 parameters, in programs and at the REPL) takes a slot in a table of 1024;
-names are never forgotten until the machine restarts. 206 are taken at
+names are never forgotten until the machine restarts. 238 are taken at
 boot: the keywords, the builtins, the names of the methods, attributes
-and keyword arguments the builtin types know, and the prelude's (its generator helpers' too, though they compile
-only when first needed). The next new name stops compilation with
+and keyword arguments the builtin types know, the prelude's (its generator helpers' too, though they compile
+only when first needed), and the exception classes and their attributes. The next new name stops compilation with
 `MemoryError: too many names`. CPython has no such limit. (Tier 1 will
 size this table for libraries; the bytecode operand already allows
 65536.)

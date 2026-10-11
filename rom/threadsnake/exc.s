@@ -1,0 +1,506 @@
+; =====================================================================
+; Exceptions (T3, docs/design/threadsnake-tier1.md "T3. Exceptions"), in
+; bank $FC: exception objects, made from every error Threadsnake raises
+; and by calling a class; str(), repr() and the attributes of one; and
+; the class hierarchy's walk.
+;
+; An exception (TY_EXC) holds its class (C_EXC + 4k, an immediate until
+; T4 makes classes real), its args (a tuple), __context__, __cause__, its
+; traceback and EXF_* flags. The classes, their names and their bases
+; are data in $FE (repl.s ex_cname, ex_parent), where ts_typename hands
+; out the names; this code reads them long.
+;
+; Every error is printed, as before, through ts_err_begin ... ts_err_end
+; (ts_raise's messages, and the sites that print piece by piece); while
+; it is (TSF_ERRMSG), the text goes to ex_buf, and ts_err_end makes the
+; exception from it here (ex_make): the class its first word names, the
+; rest its message. What is printed for an uncaught one comes from the
+; object (repl.s ex_raise), so the line and the object always agree.
+;
+; Like strings.s, this runs with DBR = $FC and reaches $FE through
+; seam.s's long veneers; its messages live in $FE (repl.s).
+; =====================================================================
+
+; ---- making one ----------------------------------------------------------------
+
+; r0 = a new exception from the message in ex_buf (ex_n characters):
+; the class the text before its ':' names (or the whole text, for one
+; with no message), args = (ex_arg,) when an error gave one, else
+; (the message after ": ",), else (). Text that names no class is a
+; defect: SystemError, with the whole text as its message.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+ex_make:
+        lda f:gc_tmpn
+        pha                     ; 1,s: the holds at entry
+        lda f:ex_arg+2          ; an args[0] given: held
+        ora f:ex_arg
+        beq @nag
+        lda f:ex_arg
+        sta p0
+        lda f:ex_arg+2
+        sta p0+2
+        jsr fc_hold
+@nag:   ldx #$0000              ; X: the name's length
+@nl:    txa
+        cmp f:ex_n
+        beq @nend
+        lda f:ex_buf,x
+        and #$00FF
+        cmp #':'
+        beq @nend
+        inx
+        bra @nl
+@nend:  stx m0                  ; m0: where the name ends
+        jsr ex_lookup           ; A = the class, carry set when found
+        bcs @found
+        stz m0                  ; (a defect: all of it the message)
+        lda #C_EXC+4*EX_SYSTEM
+        bra @cls
+@found: lda m0                  ; ": " after the name: skip it
+        inc a
+        inc a
+        sta m0
+        lda m1
+@cls:   pha                     ; 1,s: the class (3,s the holds)
+        lda f:ex_arg+2          ; args: (ex_arg,)
+        ora f:ex_arg
+        bne @one
+        lda m0                  ; (the message, after the name)
+        cmp f:ex_n
+        bcs @none
+        lda f:ex_n
+        sec
+        sbc m0
+        jsl str_new_l
+        ldx m0                  ; copy it in
+        ldy #6
+@cp:    txa
+        cmp f:ex_n
+        beq @copied
+        lda f:ex_buf,x
+        M8
+        sta [p0],y
+        M16
+        inx
+        iny
+        bra @cp
+@copied:
+        jsr fc_hold
+@one:   lda #1
+        bra @tup
+@none:  lda #0
+@tup:   pha
+        jsl tp_new_l
+        pla
+        beq @mk
+        lda f:gc_tmpn           ; its item: the newest hold
+        tax
+        lda f:gc_tmp-4,x
+        ldy #8
+        sta [p0],y
+        lda f:gc_tmp-2,x
+        ldy #10
+        sta [p0],y
+@mk:    lda #$0000
+        sta f:ex_arg
+        sta f:ex_arg+2
+        lda p0
+        sta t0
+        lda p0+2
+        sta t0+2
+        jsr fc_hold             ; (the args)
+        pla
+        jsr ex_new
+        pla                     ; the holds go
+        sta f:gc_tmpn
+        rts
+
+; Carry set and m1 = C_EXC + 4k when the m0 characters at ex_buf name
+; class k; carry clear when they name none.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+ex_lookup:
+        lda #$0000
+@k:     cmp #EX_N
+        bcs @no
+        pha
+        asl a
+        tax
+        lda f:ex_cname,x        ; its name, at $FE:X
+        tax
+        ldy #$0000
+@c:     lda f:ex_cname & $FF0000,x
+        and #$00FF
+        beq @end
+        cpy m0
+        beq @next               ; (the text is shorter)
+        sta m1
+        phx
+        tyx
+        lda f:ex_buf,x
+        plx
+        and #$00FF
+        cmp m1
+        bne @next
+        inx
+        iny
+        bra @c
+@end:   cpy m0
+        bne @next
+        pla
+        asl a
+        asl a
+        adc #C_EXC
+        sta m1
+        sec
+        rts
+@next:  pla
+        inc a
+        bra @k
+@no:    clc
+        rts
+
+; r0 = p0 = a new exception of class A (a C_EXC cell), its args the tuple
+; t0 (rooted by the caller); no context, cause or traceback yet.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+ex_new: pha
+        lda #EX_SIZE
+        ldx #TY_EXC
+        jsl ts_alloc_l
+        pla
+        ldy #EX_CLASS
+        sta [p0],y
+        lda #$0000
+        ldy #EX_CLASS+2
+        sta [p0],y
+        ldy #EX_ARGS
+        lda t0
+        sta [p0],y
+        iny
+        iny
+        lda t0+2
+        sta [p0],y
+        ldy #EX_CONTEXT         ; None, None, None
+@n:     lda #C_NONE
+        sta [p0],y
+        iny
+        iny
+        lda #$0000
+        sta [p0],y
+        iny
+        iny
+        cpy #EX_FLAGS
+        bne @n
+        sta [p0],y              ; no flags
+        jmp fc_p0_r0
+
+; A class called: ValueError('x', 1) is an exception with those args.
+; Keyword arguments: TypeError, as CPython's. t0 = the class.
+bi_excall:
+        lda f:bi_kwc
+        beq @ok
+        lda t0                  ; (its name, for the message)
+        sec
+        sbc #C_EXC
+        lsr a
+        lsr a
+        clc
+        adc f:ex_first
+        sta err_name
+        ldx #e_exkw & $FFFF
+        jml ts_raise_l
+@ok:    lda t0
+        pha                     ; 1,s: the class
+        lda bi_argc
+        jsl tp_new_l
+        ldx #$0000              ; X: the argument's offset
+@c:     txa
+        lsr a
+        lsr a
+        cmp bi_argc
+        beq @made
+        txy
+        lda [bi_args],y
+        pha
+        iny
+        iny
+        lda [bi_args],y
+        pha
+        txa
+        clc
+        adc #10
+        tay
+        pla
+        sta [p0],y
+        dey
+        dey
+        pla
+        sta [p0],y
+        inx
+        inx
+        inx
+        inx
+        bra @c
+@made:  lda p0
+        sta t0
+        lda p0+2
+        sta t0+2
+        jsr fc_hold
+        pla
+        jsr ex_new
+        jmp fc_drop
+
+; ---- what one shows ----------------------------------------------------------
+
+; Print str(t0), the exception: nothing for no args, str(args[0]) for
+; one (KeyError: repr(args[0])), repr(args) for more.
+; Entry A16 I16; exit A16 I16. A, X, Y, p2, m0 clobbered.
+ex_print_str:
+        jsr ex_nargs
+        beq @x
+        cmp #1
+        bne @many
+        lda t0
+        pha
+        lda t0+2
+        pha
+        ldy #EX_CLASS
+        lda [t0],y
+        pha
+        jsr ex_arg0
+        pla
+        cmp #C_EXC+4*EX_KEY
+        beq @key
+        jsl ts_print_value_l
+        bra @back
+@key:   jsl ts_print_repr_l
+@back:  pla
+        sta t0+2
+        pla
+        sta t0
+@x:     rts
+@many:  jmp ex_print_args
+
+; Print repr(t0), the exception: its class's name, then (repr(args[0]))
+; for one argument, repr(args) for none or more.
+; Entry A16 I16; exit A16 I16. A, X, Y, p2, m0 clobbered.
+ex_print_repr:
+        jsr ex_putname
+        jsr ex_nargs
+        cmp #1
+        bne ex_print_args
+        lda t0
+        pha
+        lda t0+2
+        pha
+        lda #'('
+        jsl ts_putc_l
+        jsr ex_arg0
+        jsl ts_print_repr_l
+        lda #')'
+        jsl ts_putc_l
+        pla
+        sta t0+2
+        pla
+        sta t0
+        rts
+; Print repr(t0's args) (t0 kept).
+ex_print_args:
+        lda t0
+        pha
+        lda t0+2
+        pha
+        ldy #EX_ARGS
+        lda [t0],y
+        tax
+        ldy #EX_ARGS+2
+        lda [t0],y
+        sta t0+2
+        stx t0
+        jsl ts_print_repr_l
+        pla
+        sta t0+2
+        pla
+        sta t0
+        rts
+
+; Print the name of the exception t0's class.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+ex_putname:
+        ldy #EX_CLASS
+        lda [t0],y
+; ...of the class A (a C_EXC cell).
+ex_putcname:
+        sec
+        sbc #C_EXC
+        lsr a
+        tax
+        lda f:ex_cname,x
+        tax
+        jsl ts_puts_l
+        rts
+
+; A = how many args the exception t0 has (Z by A).
+; Entry A16 I16; exit A16 I16. A, Y, p2 clobbered.
+ex_nargs:
+        ldy #EX_ARGS
+        lda [t0],y
+        sta p2
+        ldy #EX_ARGS+2
+        lda [t0],y
+        sta p2+2
+        ldy #4
+        lda [p2],y
+        rts
+; t0 = the exception t0's args[0] (p2: its args, from ex_nargs).
+; Entry A16 I16; exit A16 I16. A, Y clobbered.
+ex_arg0:
+        ldy #8
+        lda [p2],y
+        sta t0
+        ldy #10
+        lda [p2],y
+        sta t0+2
+        rts
+
+; ---- its attributes ------------------------------------------------------------
+
+; r0 = the attribute err_name of the exception t0: args, __context__,
+; __cause__, __traceback__, __suppress_context__, and a StopIteration's
+; value (args[0], or None). AttributeError otherwise, as CPython's.
+ex_getattr:
+        ldx #$0000              ; which one? (ex_anames)
+@k:     lda f:ex_anames,x
+        cmp err_name
+        beq @is
+        inx
+        inx
+        cpx #EA_N*2
+        bne @k
+@no:    lda t0
+        sta err_a
+        lda t0+2
+        sta err_a+2
+        ldx #e_noattr & $FFFF
+        jml ts_raise_l
+@is:    txa
+        lsr a
+        cmp #EA_VALUE
+        beq @value
+        cmp #EA_SUPPRESS
+        beq @supp
+        tax
+        lda ea_field,x          ; a field
+        and #$00FF
+        tay
+@get:   lda [t0],y
+        sta r0
+        iny
+        iny
+        lda [t0],y
+        sta r0+2
+        rts
+@value: ldy #EX_CLASS           ; StopIteration's alone
+        lda [t0],y
+        cmp #C_EXC+4*EX_STOP
+        bne @no
+        jsr ex_nargs
+        bne @a0
+        jsl ret_none_l
+        rts
+@a0:    lda p2
+        sta t0
+        lda p2+2
+        sta t0+2
+        ldy #8
+        bra @get
+@supp:  ldy #EX_FLAGS
+        lda [t0],y
+        and #EXF_SUPPRESS
+        cmp #EXF_SUPPRESS       ; (carry: set)
+        jmp fc_ret_bool
+; Per EA_*: its field (EA_VALUE and EA_SUPPRESS are worked out).
+ea_field: .byte EX_ARGS, 0, EX_CONTEXT, EX_CAUSE, EX_TB, 0
+        .assert * - ea_field = EA_N, "an exception attribute without its field"
+
+; ---- the hierarchy ---------------------------------------------------------------
+
+; Carry set when class A is class X or derives from it (C_EXC cells).
+; Entry A16 I16; exit A16 I16. A, Y clobbered.
+ex_subclass:
+        stx m1
+@l:     cmp m1
+        beq @yes
+        sec
+        sbc #C_EXC
+        lsr a
+        lsr a
+        tay
+        tyx
+        lda f:ex_parent,x
+        and #$00FF
+        cmp #$00FF
+        beq @no
+        asl a
+        asl a
+        adc #C_EXC
+        bra @l
+@yes:   sec
+        rts
+@no:    clc
+        rts
+
+; ---- printing an uncaught one, and the one made at boot ------------------------
+
+; Print the line CPython ends an uncaught exception's traceback with:
+; its class's name, then ": " and str(t0) unless that is empty (no
+; args, or one empty str).
+; Entry A16 I16; exit A16 I16. A, X, Y, p2, m0 clobbered.
+ex_print_line:
+        jsr ex_putname
+        jsr ex_nargs
+        beq @x
+        cmp #1
+        bne @str
+        ldy #EX_CLASS           ; (KeyError's str is a repr: never empty)
+        lda [t0],y
+        cmp #C_EXC+4*EX_KEY
+        beq @str
+        lda t0                  ; one empty str: nothing
+        pha
+        lda t0+2
+        pha
+        jsr ex_arg0
+        jsr fc_str_t0
+        pla
+        sta t0+2
+        pla
+        sta t0
+        bcc @str
+        ldy #4
+        lda [p2],y
+        beq @x
+@str:   lda #':'
+        jsl ts_putc_l
+        lda #' '
+        jsl ts_putc_l
+        jmp ex_print_str
+@x:     rts
+
+; At boot: ex_mem = MemoryError(), raised when there is no room to make
+; the exception an error describes (repl.s ts_err_end).
+; Entry A16 I16; exit A16 I16. A, X, Y, t0, p0, r0 clobbered.
+ex_boot:
+        lda #0
+        jsl tp_new_l
+        lda p0
+        sta t0
+        lda p0+2
+        sta t0+2
+        jsr fc_hold
+        lda #C_EXC+4*EX_MEMORY
+        jsr ex_new
+        lda p0
+        sta f:ex_mem
+        lda p0+2
+        sta f:ex_mem+2
+        jmp fc_drop

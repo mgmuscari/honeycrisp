@@ -125,7 +125,7 @@ bi_mrow: .byte $FF, $FF, MR_STR, $FF, $FF, $FF, $FF, MR_RANGE, MR_LIST
 ; Per heap type: its row, or $FF.
 ty_mrow: .byte $FF, MR_STR, $FF, $FF, $FF, MR_RANGE, $FF, MR_LIST, $FF
         .byte MR_TUPLE, $FF, MR_DICT, MR_SET, MR_FROZENSET, $FF, $FF, $FF, $FF
-        .byte MR_GEN
+        .byte MR_GEN, $FF
         .assert * - ty_mrow = TY_N, "a heap type without a method row"
 
 ; The methods: type row (| MK_KW), name j, routine.
@@ -499,8 +499,12 @@ mt_data:
 @x:     rts
 @ni:    jsr ts_type
         cmp #TY_FUNC
-        bne @nf
+        bne @nexc
         jmp fn_getattr
+@nexc:  cmp #TY_EXC
+        bne @nf
+        jsl ex_getattr_l        ; (exc.s)
+        rts
 @nf:    cmp #TY_RANGE
         beq @rs
         cmp #TY_SLICE
@@ -559,6 +563,8 @@ ty_attr:
         cmp f:nm_xname
         bne @meth
         lda t0                  ; __name__
+        cmp #C_EXC
+        bcs @exn
         cmp #C_TYPEX
         bcs @txn
         sec
@@ -573,6 +579,8 @@ ty_attr:
         lsr a
         lsr a
         jsr tx_name
+        jmp str_cstr
+@exn:   jsr ex_name_x           ; an exception class's
         jmp str_cstr
 @meth:  lda t0
         cmp #C_TYPEX
@@ -629,9 +637,14 @@ ty_attr:
         ldx #s_tyattr0 & $FFFF
         jsr ts_puts
         lda t0
+        cmp #C_EXC
+        bcs @exe
         cmp #C_TYPEX
         bcs @txe
         jsr pr_biname
+        bra @rest
+@exe:   jsr ex_name_x
+        jsr ts_puts
         bra @rest
 @txe:   sec
         sbc #C_TYPEX
