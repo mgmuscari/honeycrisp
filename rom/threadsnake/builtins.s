@@ -577,6 +577,9 @@ ts_typecell:
         beq @rx
         cmp #C_TRUE
         beq @rx
+        ldx #C_TYPEX+4*TX_NOTIMPL
+        cmp #C_NOTIMPL
+        beq @rx
         ldx #C_TYPEX+4*TX_DESC
         cmp #C_TYPEX
         bcs @tytype
@@ -683,15 +686,18 @@ TX_CODE    = 4
 TX_VIEW    = 5              ; + the view's kind: dict_keys, _values, _items
 TX_ITER    = 8              ; + the iterator's kind
 TX_METHOD  = TX_ITER + IT_N ; a bound method of a Python function (T4)
-TX_N       = TX_METHOD + 1
+TX_NOTIMPL = TX_METHOD + 1  ; NotImplementedType (T4 U7)
+TX_N       = TX_NOTIMPL + 1
 ; Name of type cell C_TYPEX + 4A.
 ; Entry A16 I16; exit A16 I16. X = the name ($FE). A clobbered.
 tx_name:
-        cmp #TX_METHOD
-        bne @nm
         ldx #ty_method & $FFFF
-        rts
-@nm:    cmp #TX_ITER
+        cmp #TX_METHOD
+        beq @x
+        ldx #ty_notimpl & $FFFF
+        cmp #TX_NOTIMPL
+        beq @x
+        cmp #TX_ITER
         bcs @it
         cmp #TX_VIEW
         bcs @vw
@@ -699,7 +705,7 @@ tx_name:
         tax
         lda tx_names,x
         tax
-        rts
+@x:     rts
 @it:    sec
         sbc #TX_ITER
         asl a
@@ -718,6 +724,7 @@ tx_names: .word ty_none & $FFFF, ty_function & $FFFF, ty_builtin & $FFFF
         .word ty_desc & $FFFF, ty_code & $FFFF
 ty_desc: .byte "method_descriptor",0
 ty_method: .byte "method",0
+ty_notimpl: .byte "NotImplementedType",0
 
 ; type(x): x's type; type(name, bases, dict): a class (classes.s).
 bi_type:

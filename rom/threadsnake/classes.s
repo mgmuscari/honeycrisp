@@ -2037,7 +2037,10 @@ dn_ret:
         tax
         lda #$0000
         sta [vm_fp],y
-        cpx #FRK_PROPM          ; LOAD_METHOD's property: its value, then
+        cpx #FRK_BINI           ; BINARY's (dunders.s; carry set: the next
+        bcc @nbin               ; dunder's frame is ready)
+        jmp dn_binret
+@nbin:  cpx #FRK_PROPM          ; LOAD_METHOD's property: its value, then
         bne @np                 ; a NULL self
         lda t0
         sta [vm_sp]
@@ -2053,15 +2056,18 @@ dn_ret:
         clc
         adc #8
         sta vm_sp
+        clc
         rts
 @np:    cpx #FRK_DROPA          ; a setter's or deleter's: it goes
         bne @init
+        clc
         rts
 @init:  lda t0+2                ; FRK_INIT: None, and nothing to push
         bne @notnone
         lda t0
         cmp #C_NONE
         bne @notnone
+        clc
         rts
 @notnone:
         lda vm_ip               ; (the call's start: every call op is
@@ -2226,10 +2232,10 @@ cl_method:
 @desc:  jmp cl_descbind
 
 ; Carry set when the attribute err_name may be a property along the MRO
-; of the instance t0's class (#31.1), worked out once per cl_epoch
-; (CL_EPOCH) into CL_HASP: 0 when there is none; $8000 + n when n is the
-; one property name; else a bit per property name (cl_bits). A name it
-; rules out takes the instance's own dict first. t0 kept.
+; of the instance t0's class (#31.1): CL_HASP (cl_fresh) is 0 when there
+; is none; $8000 + n when n is the one property name; else a bit per
+; property name (cl_bits). A name it rules out takes the instance's own
+; dict first. t0 kept.
 ; Entry A16 I16; exit A16 I16. A, X, Y, t1, p1, p2, m0, m1 clobbered.
 cl_hasprop:
         ldy #IN_CLASS+2
@@ -2241,48 +2247,8 @@ cl_hasprop:
         ldy #IN_CLASS
         lda [t0],y
         sta p1
-        ldy #CL_EPOCH
-        lda [p1],y
-        cmp f:cl_epoch
-        beq @known
-        lda f:cl_epoch          ; worked out now
-        sta [p1],y
-        lda #$0000
+        jsr cl_fresh
         ldy #CL_HASP
-        sta [p1],y
-        ldy #CL_MRO
-        lda [p1],y
-        sta p2
-        ldy #CL_MRO+2
-        lda [p1],y
-        sta p2+2
-        ldy #4
-        lda [p2],y
-        asl a
-        asl a
-        adc #8
-        sta m1                  ; (the MRO's end)
-        ldy #8
-@m:     cpy m1
-        bcs @put
-        phy
-        lda [p2],y
-        sta t1
-        iny
-        iny
-        lda [p2],y
-        beq @mn                 ; (object)
-        sta t1+2
-        lda #$0000
-        jsr cl_dictprop
-@mn:    ply
-        iny
-        iny
-        iny
-        iny
-        bra @m
-@put:
-@known: ldy #CL_HASP
         lda [p1],y
         beq @no
         bpl @bits
@@ -2306,15 +2272,67 @@ cl_hasprop:
 cl_bits: .word $0001, $0002, $0004, $0008, $0010, $0020, $0040, $0080
         .word $0100, $0200, $0400, $0800, $1000, $2000, $4000, $4000
 
-; Each property in the namespace of the class t1: when A is 0 on entry,
-; its key goes into the class p1's CL_HASP (cl_hasprop's; a key not a
-; name: every bit); when A is 1, the property gets its key as its name
-; (DS_NAME; the last key wins: CPython's __set_name__ as a class is made,
-; #33.1).
+; Bring the class p1's CL_HASP and CL_DMASK up to cl_epoch (#15.2, #31.1;
+; worked out along its MRO by cl_dictprop, once per epoch). p1, t0 kept.
+; Entry A16 I16; exit A16 I16. A, X, Y, t1, p2, m0, m1 clobbered.
+cl_fresh:
+        ldy #CL_EPOCH
+        lda [p1],y
+        cmp f:cl_epoch
+        beq @x
+        lda f:cl_epoch          ; worked out now
+        sta [p1],y
+        lda #$0000
+        ldy #CL_HASP
+        sta [p1],y
+        ldy #CL_DMASK
+        sta [p1],y
+        iny
+        iny
+        sta [p1],y
+        ldy #CL_MRO
+        lda [p1],y
+        sta p2
+        ldy #CL_MRO+2
+        lda [p1],y
+        sta p2+2
+        ldy #4
+        lda [p2],y
+        asl a
+        asl a
+        adc #8
+        sta m1                  ; (the MRO's end)
+        ldy #8
+@m:     cpy m1
+        bcs @x
+        phy
+        lda [p2],y
+        sta t1
+        iny
+        iny
+        lda [p2],y
+        beq @mn                 ; (object)
+        sta t1+2
+        lda #$0000
+        jsr cl_dictprop
+@mn:    ply
+        iny
+        iny
+        iny
+        iny
+        bra @m
+@x:     rts
+
+; The namespace of the class t1, key by key. When A is 0 on entry, into
+; the class p1: each property's key goes into CL_HASP (cl_hasprop's; a
+; key not a name: every bit), and each dunder's family into CL_DMASK
+; (dunders.s dn_kbit). When A is 1, each property gets its key as its
+; name (DS_NAME; the last key wins: CPython's __set_name__ as a class is
+; made, #33.1).
 ; Entry A16 I16; exit A16 I16. A, X, Y, t1, m0 clobbered; t0, p1, p2, m1
 ; kept.
 cl_dictprop:
-        pha                     ; 21,s: A on entry
+        pha                     ; 19,s: A on entry
         lda p2+2
         pha
         lda p2
@@ -2329,7 +2347,6 @@ cl_dictprop:
         pha
         lda t0
         pha
-        pea $0000               ; 5,s: the bits
         ldy #CL_DICT            ; t1 = its namespace
         lda [t1],y
         tax
@@ -2359,29 +2376,6 @@ cl_dictprop:
         brl @done
 @more:  dec a
         sta 3,s
-        lda 1,s
-        tay
-        lda [t1],y              ; a property?
-        and #$0003
-        bne @nx
-        iny
-        iny
-        lda [t1],y
-        cmp #HEAP_BANK
-        bcc @nx
-        sta p2+2
-        dey
-        dey
-        lda [t1],y
-        sta p2
-        lda [p2]
-        and #$00FF
-        cmp #TY_DESCR
-        bne @nx
-        ldy #DS_KIND
-        lda [p2],y
-        cmp #DS_PROP*2+1
-        bne @nx
         lda 1,s                 ; its key (0: a deleted entry)
         sec
         sbc #4
@@ -2394,7 +2388,41 @@ cl_dictprop:
         sta t0+2
         ora t0
         beq @nx
-        lda p2+2
+        lda 1,s                 ; a property?
+        tay
+        lda [t1],y
+        and #$0003
+        bne @np
+        iny
+        iny
+        lda [t1],y
+        dey
+        dey
+        cmp #HEAP_BANK
+        bcc @np
+        sta p2+2
+        lda [t1],y
+        sta p2
+        lda [p2]
+        and #$00FF
+        cmp #TY_DESCR
+        bne @np
+        ldy #DS_KIND
+        lda [p2],y
+        cmp #DS_PROP*2+1
+        bne @np
+        lda #$0001
+        bra @isp
+@np:    lda #$0000
+@isp:   pha                     ; (1,s: a property; the rest 2 deeper)
+        bne @find
+        lda 21,s                ; else, for the bits only: a dunder's key?
+        bne @skip
+        jsr cl_isdkey
+        bcs @find
+@skip:  pla
+        bra @nx
+@find:  lda p2+2
         pha
         lda p2
         pha
@@ -2408,16 +2436,20 @@ cl_dictprop:
         sta p1
         lda 15,s
         sta p1+2
+        pla                     ; (A: a property; carry: a name)
         bcs @nm
-        lda 21,s                ; (not a name: every bit)
-        bne @n
+        beq @n2
+        lda 19,s                ; (a property under no name: every bit)
+        bne @n2
         lda #$7FFF
         ldy #CL_HASP
         sta [p1],y
-        brl @n
-@nm:    lda 21,s
-        beq @bit
-        txa
+@n2:    brl @n
+@nm:    tay
+        beq @dun
+        lda 19,s
+        beq @hasp
+        txa                     ; its name
         asl a
         ora #$0001
         ldy #DS_NAME
@@ -2426,23 +2458,39 @@ cl_dictprop:
         iny
         lda #$0000
         sta [p2],y
-        brl @n
-@bit:   ldy #CL_HASP            ; none yet: this one
+        bra @n
+@hasp:  ldy #CL_HASP            ; none yet: this one
         lda [p1],y
         bne @two
         txa
         ora #$8000
         sta [p1],y
-        brl @n
+        bra @dun
 @two:   bpl @add
         and #$7FFF              ; one: the same, or both as bits
         stx m0
         cmp m0
-        beq @n
+        beq @dun
         jsr @bitof
         sta [p1],y
 @add:   txa
         jsr @bitof
+        ora [p1],y
+        sta [p1],y
+@dun:   lda 19,s                ; a dunder's family (dunders.s)
+        bne @n
+        txa
+        sec
+        sbc f:cn_first
+        sec
+        sbc #DN_FWD
+        cmp #DN_N-1
+        bcs @n
+        jsr dn_kbit
+        asl a
+        tax
+        lda f:cl_bits,x
+        ldy #CL_DMASK
         ora [p1],y
         sta [p1],y
 @n:     lda 1,s
@@ -2452,8 +2500,6 @@ cl_dictprop:
         brl @e
 @done:  pla
         pla
-        pla
-        tax                     ; (the bits)
         pla
         sta t0
         pla
@@ -2476,6 +2522,30 @@ cl_dictprop:
         tax
         lda f:cl_bits,x
         plx
+        rts
+
+; Carry set when the str t0 is a dunder's name: __x__. t0 kept.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+cl_isdkey:
+        ldy #4
+        lda [t0],y
+        cmp #5
+        bcc @no
+        tax
+        ldy #6
+        lda [t0],y
+        cmp #$5F5F
+        bne @no
+        txa
+        clc
+        adc #4
+        tay
+        lda [t0],y
+        cmp #$5F5F
+        bne @no
+        sec
+        rts
+@no:    clc
         rts
 
 ; The epoch is bumped only when a class-namespace write can change a
@@ -4326,10 +4396,15 @@ ds_one: pha
 ; property(fget=None, fset=None, fdel=None, doc=None), by position or
 ; by keyword (#29.2).
 bi_property:
-        ldx #0
-        ldy #4
-        jsl bi_nargs_l
-        lda #DS_PROP
+        lda bi_argc             ; at most 4, by position and keyword
+        clc
+        adc f:bi_kwc
+        cmp #5
+        bcc @n
+        sta err_n
+        ldx #ec_prop4 & $FFFF
+        jml ts_raise_fc_l
+@n:     lda #DS_PROP
         jsr ds_new
         lda #0
         ldy #DS_FUNC
@@ -4721,6 +4796,7 @@ ec_typeobj: .byte "AttributeError: type object '",0
 ec_attrq: .byte "AttributeError: '",0
 ec_object0: .byte "' object",0
 ec_noattr1: .byte " has no attribute '",0
+ec_prop4: .byte "TypeError: property() takes at most 4 arguments (",5," given)",0
 ec_propboth: .byte "TypeError: argument for property() given by name ('",8,"') and position (",6,")",0
 ec_vars: .byte "TypeError: vars() argument must have __dict__ attribute",0
 ec_vars0: .byte "TypeError: vars() needs an argument in Threadsnake",0

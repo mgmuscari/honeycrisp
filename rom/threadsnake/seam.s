@@ -413,4 +413,6 @@ ts_truth_l:
         LONG bi_pgetter_l, bi_pgetter
         LONG bi_psetter_l, bi_psetter
         LONG bi_vars_l, bi_vars
+        LONG dn_binop_l, dn_binop
+        LONG dn_unary_l, dn_unary
         LONG bi_pdeleter_l, bi_pdeleter

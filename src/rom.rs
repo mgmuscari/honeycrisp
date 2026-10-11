@@ -42,6 +42,7 @@ rom_files!(
     "threadsnake/exc.s",
     "threadsnake/pause.s",
     "threadsnake/classes.s",
+    "threadsnake/dunders.s",
     "threadsnake/messages_fc.s",
     "threadsnake/seam_fd.s",
     // bank $FD

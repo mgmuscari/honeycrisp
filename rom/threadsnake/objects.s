@@ -91,6 +91,16 @@ nm_bind_builtins:
         inx
         cmp #C_EXC+EX_N*4
         bne @e
+        lda f:cn_first          ; and NotImplemented (T4 U7)
+        clc
+        adc #DN_NOTIMPL
+        asl a
+        asl a
+        tax
+        lda #C_NOTIMPL
+        sta f:nm_globals,x
+        lda #$0000
+        sta f:nm_globals+2,x
         rts
 
 ; Intern the exception classes' names (exc.s), one after another from
@@ -150,6 +160,13 @@ cn_intern:
         sta p1
         lda #^cn_names
         sta p1+2
+        jsr nm_list
+        lda #dn_names & $FFFF   ; then the dunders' (dunders.s: DN_*)
+        sta p1
+        lda #^dn_names
+        sta p1+2
+; Intern the names listed at p1 (length-prefixed, a 0 ends the list).
+nm_list:
 @n:     lda [p1]
         and #$00FF
         beq @x
@@ -700,15 +717,18 @@ ts_binary:
 @t1seq: lda err_op              ; int * list, int * tuple
         cmp #B_MUL
         bne @generic
-        lda t0
-        lsr a
-        bcc @generic
         jsr ts_type1
         cmp #TY_LIST
         beq @rep
         cmp #TY_TUPLE
         bne @generic
-@rep:   jsr ts_swap01
+@rep:   lda t0
+        lsr a
+        bcs @int1
+        lda t0+2                ; an object * a list: CPython's message
+        beq @generic            ; names the object (T4 U7)
+        bra @nonint0
+@int1:  jsr ts_swap01
         jmp seq_repeat
 @generic:
         lda err_op
@@ -1528,6 +1548,9 @@ ts_typename:
         beq @x
         cmp #C_TRUE
         beq @x
+        ldx #ty_notimpl & $FFFF
+        cmp #C_NOTIMPL
+        beq @x
         ldx #ty_desc & $FFFF    ; a method
         cmp #C_TYPEX
         bcs @type
@@ -1764,7 +1787,13 @@ ts_print_value:
         ldx #s_true & $FFFF
         cmp #C_TRUE
         beq @puts
-        jmp pr_immediate
+        cmp #C_NOTIMPL          ; NotImplemented: its name (T4 U7)
+        bne @nni
+        lda f:cn_first
+        clc
+        adc #DN_NOTIMPL
+        jmp ts_putname
+@nni:   jmp pr_immediate
 @puts:  jmp ts_puts
 @obj:   lda t0
         sta p2

@@ -372,6 +372,78 @@ fn a_500_deep_raise_and_catch_chain_leaves_the_native_stack_flat() {
     assert!(deep + 16 >= five, "lowest S: {five:04X} 5 deep, {deep:04X} 500 deep");
 }
 
+/// T4 U6c/U7 (#29.1, #34.1): which writes to a class's namespace bump
+/// cl_epoch (every class's CL_HASP and CL_DMASK then stale): a dunder's
+/// key, or a descriptor going in or out; a plain value's never does.
+#[test]
+fn only_writes_that_can_change_a_cached_answer_bump_the_epoch() {
+    let img = honeycrisp::asm::assemble(honeycrisp::rom::SOURCE, honeycrisp::rom::ROM_BASE, honeycrisp::rom::ROM_SIZE, 0xFF).unwrap();
+    let epoch = img.symbols["cl_epoch"];
+    let mut r = Repl::boot().unwrap();
+    r.load_program("class C:\n    n = 0\ndef f(self, o):\n    return o\ndef g(self):\n    return 1\n").unwrap();
+    r.exec("run()", 600).unwrap();
+    let mut last = peek32(&mut r, epoch) & 0xFFFF;
+    for (stmt, bumps) in [
+        ("C.n += 1", false),
+        ("C.n = 'x'", false),
+        ("C.m = f", false),
+        ("del C.m", false),
+        ("setattr(C, 'k', 3)", false),
+        ("C.__add__ = f", true),
+        ("C.__add__ = f", true),
+        ("setattr(C, '__radd__', f)", true),
+        ("del C.__add__", true),
+        ("C.p = property(g)", true),
+        ("C.p = 5", true),
+        ("C.p = property(g)", true),
+        ("del C.p", true),
+        ("C.s = staticmethod(f)", true),
+        ("delattr(C, 's')", true),
+    ] {
+        let out = r.exec(stmt, 300).unwrap();
+        assert_eq!(out.text, "", "{stmt}");
+        let now = peek32(&mut r, epoch) & 0xFFFF;
+        assert_eq!(now != last, bumps, "{stmt}: epoch {last} -> {now}");
+        last = now;
+    }
+}
+
+/// T4 U7 (mailbox #1, the Verification row): a dunder costs one Python
+/// frame and no native stack, as a call does, so a 500-deep chain of
+/// `__add__` (each one's `+` pushing the next's frame) leaves the native
+/// stack as low as a 5-deep one.
+#[test]
+fn a_500_deep_add_chain_leaves_the_native_stack_flat() {
+    let lowest = |n: u32| {
+        let mut r = Repl::boot().unwrap();
+        r.load_program(&format!("class N:\n    def __init__(self, k):\n        self.k = k\n    def __add__(self, o):\n        if self.k == 0:\n            return o\n        return N(self.k - 1) + (o + 1)\nprint(N({n}) + 1)\n")).unwrap();
+        r.sync();
+        for c in b"run()\r" {
+            r.press(*c);
+        }
+        // (S at every instruction, not once a frame: a longer run would
+        // catch more of the native stack's passing dips.)
+        let mut low = 0xFFFFu16;
+        for _ in 0..3000 {
+            r.m.sys.frame_done = false;
+            while !r.m.sys.frame_done {
+                r.m.cpu.step(&mut r.m.sys);
+                if !r.m.cpu.e && r.m.cpu.s >= 0x0900 {
+                    low = low.min(r.m.cpu.s);
+                }
+            }
+            if String::from_utf8_lossy(&r.m.sys.scc.b.tx).ends_with(&format!("{}\n>>> ", n + 1)) {
+                break;
+            }
+        }
+        let tx = String::from_utf8_lossy(&r.m.sys.scc.b.tx).into_owned();
+        assert!(tx.ends_with(&format!("{}\n>>> ", n + 1)), "{n} deep: {tx:?}");
+        low
+    };
+    let (five, deep) = (lowest(5), lowest(500));
+    assert!(deep + 16 >= five, "lowest S: {five:04X} 5 deep, {deep:04X} 500 deep");
+}
+
 /// A SyntaxError's text is compared by type only in the corpus, so the
 /// ones whose words matter (mailbox #40) are pinned here, word for word,
 /// as CPython 3.13 prints them.

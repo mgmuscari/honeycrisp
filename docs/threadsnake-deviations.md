@@ -388,6 +388,15 @@ Threadsnake`, and `vars()` of anything but a class or an instance is
 CPython's "must have __dict__ attribute" TypeError. Pinned by
 `tests/threadsnake/class_dict_snapshot.py`.
 
+## A dunder is a Python function
+
+An operator meeting an instance runs the dunder its class has (`__add__`,
+`__radd__`, `__iadd__`, `__neg__` ...) when that is a Python function (a
+`def` or a lambda), as CPython does. Anything else there (a builtin such
+as `__add__ = len`, a staticmethod, a bound method) is `TypeError: a
+dunder must be a Python function in Threadsnake`; CPython runs it through
+the descriptor protocol. Pinned by `tests/threadsnake/dunder_func_dev.py`.
+
 ## setattr() interns the name it's given
 
 `setattr` makes the str it's given a name (as the compiler does for

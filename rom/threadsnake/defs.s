@@ -324,7 +324,9 @@ cp_docix   = cp_doclv + 2           ; unit, a function's docstring's constant
                                     ; + 1 (0: none), for its __doc__
 cl_epoch   = cp_docix + LN_UNITS*2  ; classes.s: bumped by every write to a
                                     ; class's namespace (#15.2; never 0)
-TS_STATE_END = cl_epoch + 2
+dn_skip    = cl_epoch + 2           ; dunders.s: BINARY runs natively once
+                                    ; (its dunders declined: T4 U7)
+TS_STATE_END = dn_skip + 2
         .assert mt_grid + MR_ROWS*MT_NAMES <= cp_kwtop, "the method grid runs into cp_kwn"
         .assert TS_STATE_END <= nm_text, "Tier 1's state runs into the name text"
         .assert nm_next + NM_MAX*2 <= lx_tok0, "the name chains run into Tier 1's state"
@@ -500,6 +502,7 @@ gc_root    = $F4            ; a code object about to get its first frame
 C_NONE     = $04
 C_FALSE    = $08
 C_TRUE     = $0C
+C_NOTIMPL  = $10            ; NotImplemented (T4 U7: dunders.s)
 C_BUILTIN  = $40            ; builtin k is C_BUILTIN + 4k
 C_METHOD   = $200           ; method k (methods.s mt_tab) is C_METHOD + 4k
 INT_MAX    = $3FFFFFFF
@@ -604,6 +607,10 @@ FRK_DROPA  = 3              ; STORE_ATTR, DELETE_ATTR met a property: its
 OPL_CALL   = 2
 OPL_ATTR   = 3              ; LOAD_METHOD, STORE_ATTR, DELETE_ATTR's length
                             ; (FRK_PROPM's, FRK_DROPA's)
+FRK_BINI   = 4              ; BINARY met an instance (T4 U7, dunders.s):
+FRK_BINF   = 5              ; its __iadd__, its __add__ (a's), its
+FRK_BINR   = 6              ; __radd__ (b's: a copy of a above [a b])
+OPL_BIN    = 2              ; BINARY's length (FRK_BIN*'s)
 
 ; ---- tokens ----
 T_EOF      = 0
@@ -786,9 +793,10 @@ CL_MRO     = 16             ; a tuple: itself first, object last
 CL_DICT    = 20             ; its namespace (a dict)
 CL_MODULE  = 24             ; its __module__ (its namespace's, kept here
                             ; for printing it, which allocates nothing)
-CL_EPOCH   = 28             ; (not cells:) cl_epoch when CL_HASP was
-CL_HASP    = 30             ; worked out: 1 when its MRO has a property
-CL_SIZE    = 32
+CL_EPOCH   = 28             ; (not cells:) cl_epoch when CL_HASP and
+CL_HASP    = 30             ; CL_DMASK were worked out (classes.s
+CL_DMASK   = 32             ; cl_fresh): its MRO's property names; a bit
+CL_SIZE    = 36             ; per dunder family it has (dunders.s DB_*)
 ; an instance's fields (TY_INST, classes.s)
 IN_CLASS   = 4              ; its class (a TY_CLASS, or object's cell)
 IN_DICT    = 8              ; its attributes (a dict; 0: none yet)
@@ -827,6 +835,17 @@ CN_SETTER  = 18
 CN_DELETER = 19
 CN_DOCKW   = 20             ; "doc": property()'s keyword (#29.2)
 CN_N       = 21
+; ...then the dunders' (dunders.s dn_names, in $FC: T4 U7), from
+; cn_first + CN_N: NotImplemented's name, the binary op families' (DF_*)
+; __f__, then their __rf__, their __if__, then the unary ones.
+DF_N       = 11             ; the binary op families: B_ADD..B_MOD, then
+                            ; B_POW..B_OR (B_* - 10)
+DN_NOTIMPL = CN_N
+DN_FWD     = CN_N + 1       ; + DF_*: __add__ ...
+DN_REFL    = DN_FWD + DF_N  ; + DF_*: __radd__ ...
+DN_INPL    = DN_REFL + DF_N ; + DF_*: __iadd__ ...
+DN_UNARY   = DN_INPL + DF_N ; + 0, 1, 2: __neg__, __pos__, __invert__
+DN_N       = DF_N * 3 + 4   ; (NotImplemented's name included)
 ; the attribute names exceptions have (ex_anames)
 EA_ARGS    = 0
 EA_VALUE   = 1

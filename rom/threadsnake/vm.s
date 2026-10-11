@@ -646,7 +646,35 @@ op_binary:
         tax
         jsr (int_ops,x)
         bra @done
-@slow:  lda 1,s                 ; restartable: it makes a new object, or
+@slow:  lda t0+2                 ; an instance either side: its dunder's
+        beq @t1                 ; frame (T4 U7: dunders.s; carry clear:
+        lda t0                  ; none to run)
+        and #$0003
+        bne @t1
+        lda [t0]
+        and #$00FF
+        cmp #TY_INST
+        beq @inst
+@t1:    lda t1+2
+        beq @nat
+        lda t1
+        and #$0003
+        bne @nat
+        lda [t1]
+        and #$00FF
+        cmp #TY_INST
+        bne @nat
+@inst:  lda f:dn_skip           ; (unless its dunders declined: natively,
+        beq @dn                 ; once)
+        lda #$0000
+        sta f:dn_skip
+        bra @nat
+@dn:    pla
+        jsl dn_binop_l
+        bcc @n2
+        jmp vm_push
+@n2:    pha
+@nat:   lda 1,s                 ; restartable: it makes a new object, or
         cmp #B_INPLACE          ; compares. Augmented ops are not (a list's
         bcs @aug                ; += changes it): classify-at-entry
         lda #OP_BINARY+1
@@ -661,20 +689,39 @@ op_binary:
         sta vm_sp
         jmp vm_push_r0_2
 
-op_neg:
-        jsr vm_pop_t0
-        jsr ts_neg
-        jmp vm_push_r0_1
-
-op_pos:
-        jsr vm_pop_t0
-        jsr ts_pos
-        jmp vm_push_r0_1
-
+op_neg: lda #0
+        bra op_unary
+op_pos: lda #2
+        bra op_unary
 op_invert:
+        lda #4
+op_unary:
+        pha
         jsr vm_pop_t0
-        jsr ts_invert
+        lda t0+2                ; an instance: its dunder's frame (T4 U7:
+        beq @nat                ; dunders.s; carry clear: none to run)
+        lda t0
+        and #$0003
+        bne @nat
+        lda [t0]
+        and #$00FF
+        cmp #TY_INST
+        bne @nat
+        lda vm_sp               ; (x back on the stack: a root again)
+        clc
+        adc #4
+        sta vm_sp
+        pla
+        jsl dn_unary_l
+        bcc @n2
+        jmp vm_push
+@n2:    pha
+        jsr vm_pop_t0
+@nat:   plx
+        jsr (@ops,x)
         jmp vm_push_r0_1
+@ops:   .word ts_neg & $FFFF, ts_pos & $FFFF, ts_invert & $FFFF
+
 
 ; [list] -> [tuple of its items] (a display too big to build at once).
 op_list_to_tuple:
@@ -1064,8 +1111,10 @@ op_return:
         sta r0+2
         jsr vm_push_r0
         jmp vm_next
-@kind:  jsl dn_ret_l            ; (classes.s: t0 the value)
+@kind:  jsl dn_ret_l            ; (classes.s: t0 the value; carry set: a
+        bcs @push               ; dunder's frame next, dunders.s)
         jmp vm_next
+@push:  jmp vm_push
 
 op_print_expr:                  ; the REPL's echo: repr, unless None
         jsr vm_pop_t0

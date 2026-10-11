@@ -978,6 +978,46 @@ the lead.
     `a_500_deep_add_chain_leaves_the_native_stack_flat` in
     `threadsnake_oracle.rs`, after the 500-deep raise test (Verification:
     the native stack the same as without).
+- **U7, as built:**
+  - `dunders.s` ($FC). In `$FE`, BINARY's slow path and NEG/POS/INVERT
+    test each operand for TY_INST inline, then make one `jsl`
+    (`dn_binop_l`, `dn_unary_l`). Carry set means a frame is ready for
+    `vm_push`.
+  - The frame layouts use CO_SPARE's two cells:
+    - `__add__`/`__iadd__` get `[a b f]`, arguments a, b.
+    - `__radd__` gets `[a b a f]`, arguments b, a.
+    - The caller keeps `[a b]` (and the copy of a) for what follows.
+  - `dn_step` orders the methods as CPython's binary_op1/slot_nb_* do:
+    - `__iadd__` first for an augmented op;
+    - then a's `__add__` and b's `__radd__`;
+    - b's goes first when its class is under a's and overrides it
+      (method_is_overloaded);
+    - b's runs only when its class isn't a's.
+  - `dn_binret` (from `dn_ret`, kinds FRK_BINI/BINF/BINR) handles the
+    result:
+    - a value replaces the operands;
+    - NotImplemented goes to the next method, carry set, and `op_return`
+      pushes it.
+  - When none is left, the op runs again natively (`dn_skip`, once), at
+    its start (#10):
+    - its own TypeError comes out ("unsupported operand", "can only
+      concatenate str", "can't multiply sequence by non-int");
+    - or the native result, e.g. a list's `+=` of an iterable.
+  - The native ops also fixed `obj * list`'s message.
+  - Unary dunders return plainly (kind 0); a class without one gets the
+    native TypeError.
+  - `NotImplemented` is the immediate C_NOTIMPL. Its name, and the 36
+    dunder names, are interned after `cn_names` (`dn_names`, DN_*).
+  - CL_DMASK (on the shared epoch, `cl_fresh`) has a bit per dunder
+    family along the MRO, so a lookup that can't succeed isn't made.
+    Every class-namespace writer bumps the epoch for a dunder key
+    (#29.1, `cl_bumpk`), so a dunder added after instances exist is
+    seen.
+  - A dunder must be a Python function (a pinned deviation,
+    `dunder_func_dev.py`).
+  - The 500-deep test samples S at every instruction. A once-a-frame
+    sample let a longer run catch more of the native stack's passing
+    dips.
 - **U8. Comparisons and `in`.**
   - `__eq__`, `__ne__`, `__lt__`, `__le__`, `__gt__` and `__ge__`, with
     CPython's reflection (lt ↔ gt). Default `__eq__` is identity, and

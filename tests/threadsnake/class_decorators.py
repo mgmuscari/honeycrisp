@@ -152,7 +152,8 @@ pk.x = 5
 print(pk.x, PK.x.__doc__, pk.y, PK.y.fset, PK.z.__doc__)
 pk.z = 9
 print(pk.z, PK.z.fset is PK.s, PK.z.fdel)
-for bad in [lambda: property(x=1), lambda: property(1, fget=2), lambda: property(1, 2, fset=3)]:
+for bad in [lambda: property(x=1), lambda: property(1, fget=2), lambda: property(1, 2, fset=3),
+            lambda: property(1, 2, 3, 4, 5), lambda: property(1, 2, 3, 4, fdel=5)]:
     try:
         bad()
     except TypeError as e:

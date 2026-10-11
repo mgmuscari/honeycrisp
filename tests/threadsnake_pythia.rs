@@ -1801,3 +1801,41 @@ fn p6c_steering_around_an_init() {
     assert_eq!(er(&res, 19).repr, b"4", "an ordinary call after the unwind");
     assert_eq!(er(&res, 21).repr, b"42");
 }
+
+/// T4 U7, mailbox #14's pins for a BINOP dunder: paused inside __add__,
+/// `return 1 v` and `retry 1` on its caller land as on any frame; `return
+/// 0 v` on __add__ itself delivers v through the kind, and `return 0
+/// NotImplemented` goes on as __add__'s own would (here to the TypeError,
+/// at the op, #10); an EXEC in the waiting caller, then an unwind, leaves
+/// nothing behind.
+#[test]
+fn p6c_steering_around_an_add() {
+    let ev = vec![
+        exec("class P:\n    def __init__(self, v):\n        self.v = v\n    def __add__(self, o):\n        return P(self.v + 1 // o)\ndef add(p, n):\n    return p + n\ndef three():\n    return 3\n"),
+        catch("ZeroDivisionError"),
+        exec("r = add(P(1), 0)"), steer(SteerAct::Return, 1, "7"), eval("r"),
+        exec("r = add(P(1), 0)"), exec_at(1, "n = 2"), steer(SteerAct::Retry, 1, ""), eval("r.v"),
+        exec("r = P(1) + 0"), steer(SteerAct::Return, 0, "5"), eval("r"),
+        exec("try:\n    r = P(1) + 0\nexcept TypeError as e:\n    r = str(e)"), steer(SteerAct::Return, 0, "NotImplemented"), eval("r"),
+        exec("r = add(P(1), 0)"), exec_at(1, "q = n * 10"), unwind(), eval("three() + 1"),
+        catch(""), eval("6 * 7"),
+    ];
+    let (res, _, _) = steered(ev, 21);
+    let paused = (0, honeycrisp::slot::pythia::PAUSED);
+    assert_eq!(value(&res, 3), paused, "paused in __add__ (the filter)");
+    assert_eq!(value(&res, 4), (0, 0), "return 1 7");
+    assert_eq!(er(&res, 5).repr, b"7");
+    assert_eq!(value(&res, 6), paused);
+    assert_eq!(value(&res, 8), (0, 0), "retry 1");
+    assert_eq!(er(&res, 9).repr, b"1", "add(P(1), 2): 1 + 1 // 2");
+    assert_eq!(value(&res, 10), paused);
+    assert_eq!(value(&res, 11), (0, 0), "return 0 5");
+    assert_eq!(er(&res, 12).repr, b"5", "through the kind");
+    assert_eq!(value(&res, 13), paused);
+    assert_eq!(value(&res, 14), (0, 0), "return 0 NotImplemented");
+    assert_eq!(er(&res, 15).repr, b"\"unsupported operand type(s) for +: 'P' and 'int'\"", "the TypeError, at the op");
+    assert_eq!(value(&res, 16), paused);
+    assert_eq!(er(&res, 17), ExecResult::default(), "an EXEC in the waiting caller");
+    assert_eq!(er(&res, 19).repr, b"4", "an ordinary call after the unwind");
+    assert_eq!(er(&res, 21).repr, b"42");
+}
