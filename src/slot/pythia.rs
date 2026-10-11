@@ -326,15 +326,19 @@ pub mod frame_flag {
 /// indexes are u16, mailbox #7).
 pub const GLOBALS: u16 = 0xFFFF;
 
-/// A RESULT's value byte for EXEC, EVAL and STEER: the code raised and is
-/// parked in a pause; its `ExecResult` holds the error line and the output
-/// so far.
+/// A RESULT's value is a bitset, for EXEC, EVAL and STEER (mailbox #62).
+/// b0: a pause is open after this (the code raised and is parked; its
+/// `ExecResult` holds the error line and the output so far).
 pub const PAUSED: u8 = 1;
 
-/// A STEER RESULT's value byte: a `finally` in a frame the steer discarded
-/// returned or broke out, swallowing it; the code went on from there, and
-/// the data is its ExecResult as usual (P6c).
+/// b1: a `finally` in a frame the steer discarded returned or broke out,
+/// swallowing it; the code went on from there (P6c).
 pub const STEER_CANCELLED: u8 = 2;
+
+/// b2: the steer's expression raised: nothing was discarded, no `finally`
+/// ran, and the pause stays open (b0 is set too); the data is the
+/// expression's error (P6c, #62).
+pub const NOT_APPLIED: u8 = 4;
 
 /// Driver refusals of P6's kinds (a denied verdict's value).
 pub mod pause_refusal {

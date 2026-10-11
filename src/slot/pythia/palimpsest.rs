@@ -9,7 +9,7 @@
 //! an action (`look`), for graphics.
 
 use super::machine::{Config, Env, Observation, Outcome, Profile, Step};
-use super::{Action, ExecResult, FramesResult, StateResult, SteerAct, GLOBALS, PAUSED, STEER_CANCELLED, frame_flag, pause_refusal, trigger};
+use super::{Action, ExecResult, FramesResult, StateResult, SteerAct, GLOBALS, NOT_APPLIED, PAUSED, STEER_CANCELLED, frame_flag, pause_refusal, trigger};
 
 /// What only the Palimpsest target does.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -284,17 +284,27 @@ fn steer(env: &mut dyn Env, act: SteerAct, frame: u16, source: String) -> Result
         SteerAct::Raise => format!("raise {frame} {source}"),
         SteerAct::Retry => format!("retry {frame}"),
     };
+    // At a breakpoint there's no exception to be the token (#62).
+    let at_breakpoint = env.pause().is_some_and(|p| p.trigger == trigger::BREAKPOINT);
     Ok(Outcome::Record(match env.propose(Action::Steer { act, frame, source: source.into_bytes() })? {
         (0, _, data) if data.is_empty() => return Ok(Outcome::End(WENT_ON.into())),
-        // A finally in a discarded frame returned or broke out (P6c).
-        (0, STEER_CANCELLED, data) => format!("{verb}: cancelled: a finally in a frame it discarded returned or broke out, \
-so the steer didn't happen and the code went on; {}", result_line(&data, has_repr(&data))),
-        (0, value, data) => format!("{verb}: {}", resumed(value, &data, has_repr(&data))),
+        // The value is a bitset (#62); each bit set is said.
+        (0, value, data) if value & NOT_APPLIED != 0 => {
+            format!("{verb}: not done: the expression {}; the pause is still open", result_line(&data, false))
+        }
+        (0, value, data) => {
+            let cancelled = if value & STEER_CANCELLED != 0 {
+                "cancelled: a finally in a frame it discarded returned or broke out, so the steer didn't happen and the \
+code went on; "
+            } else { "" };
+            format!("{verb}: {cancelled}{}", resumed(value, &data, has_repr(&data)))
+        }
         (_, pause_refusal::NO_PAUSE, _) => format!("{verb}: no pause is open"),
         (_, pause_refusal::NO_SUCH_FRAME, _) => format!("{verb}: no frame {frame}: frames lists them"),
         (_, pause_refusal::NOT_OFFERED, _) => format!("{verb}: not offered here: {}", match act {
             SteerAct::Continue => "continue resumes only a breakpoint(); use unwind",
             SteerAct::Unwind => "a breakpoint() has no raise to go on with; use continue",
+            SteerAct::Return | SteerAct::Raise | SteerAct::Retry if at_breakpoint => "not at a breakpoint: use continue",
             SteerAct::Retry => "retry isn't for a generator frame or the base frame",
             SteerAct::Return | SteerAct::Raise => "not for this frame",
         }),
@@ -311,7 +321,7 @@ fn has_repr(data: &[u8]) -> bool {
 /// paused (again).
 fn resumed(value: u8, data: &[u8], eval: bool) -> String {
     let line = result_line(data, eval);
-    if value == PAUSED { format!("{line}, and paused there: its frames are kept until you unwind") } else { line }
+    if value & PAUSED != 0 { format!("{line}, and paused there: its frames are kept until you unwind") } else { line }
 }
 
 /// FRAMES's fields for the prompt, innermost first; reprs quoted as in
@@ -435,11 +445,15 @@ paused frame: names are its locals, then the globals; assigning one of its local
 as the error line. A pause stays open until then.\n\
 - do \"continue\": at a breakpoint() only: it returns None and the program goes on.\n\
 - do \"return\": input is a frame number N, then an expression. Frames 0 to N-1 are discarded (their finally \
-blocks run; their except clauses don't), and frame N returns the expression's value, evaluated in N first.\n\
+blocks run; their except clauses don't), and frame N returns the expression's value, evaluated in N first; \
+N's own finally blocks run before it returns.\n\
 - do \"raise\": input is N, then an exception (ValueError('no')): the same discarding, then frame N raises it, and \
 its own handlers apply.\n\
-- do \"retry\": input is N: the same discarding, then frame N starts again at its entry with its locals as they \
-are now (fix one with exec_in first). Not for a generator frame or the base frame.\n\
+- do \"retry\": input is N: the same discarding, then N's finally blocks run, then it starts again at its entry \
+with its locals as they are now (fix one with exec_in first). Not for a generator frame or the base frame.\n\
+  Return, raise and retry: a finally in a discarded frame that returns, breaks or continues cancels the steer \
+(the code goes on from there); one that raises something else replaces it (that error goes on, and may pause \
+again). If the expression raises, nothing is done and the pause stays open. At a breakpoint, only continue.\n\
 - do \"catch\": input is exception class names; a raise of one of them pauses where it is raised, even one a \
 handler would catch (then unwind hands it to that handler). No names clears the filter; it ends with the session.\n";
 
@@ -612,8 +626,13 @@ mod tests {
                     let base = p.frames[frame as usize].flags & frame_flag::BASE != 0;
                     let src = String::from_utf8(source).unwrap();
                     let act = match &self.proposals.last() { Some(Action::Steer { act, .. }) => *act, _ => unreachable!() };
+                    if p.trigger == trigger::BREAKPOINT { return Ok((1, pause_refusal::NOT_OFFERED, vec![])); }
                     if act == SteerAct::Retry && base { return Ok((1, pause_refusal::NOT_OFFERED, vec![])); }
                     if src == "swallowed" { self.pause = None; return Ok((0, 2, r("", "7", ""))); }
+                    // #62: the expression raised: nothing done, the pause stays open (b0|b2).
+                    if src == "undefined_name" { return Ok((0, 5, r("", "", "NameError: name 'undefined_name' is not defined"))); }
+                    // #62: cancelled, and the code then paused again (b0|b1).
+                    if src == "both" { return Ok((0, 3, r("", "", "ZeroDivisionError: integer division or modulo by zero"))); }
                     self.pause = None;
                     match act {
                         SteerAct::Return => (0, 0, r("", &src, "")),
@@ -1017,5 +1036,42 @@ so the steer didn't happen and the code went on; = 7"), "{}", a[2]);
         for k in ["return", "raise", "retry"] { assert!(kinds.as_array().unwrap().contains(&serde_json::json!(k)), "{kinds}"); }
         let sys = p.system_prompt(&cfg);
         assert!(sys.contains("do \"return\"") && sys.contains("do \"raise\"") && sys.contains("do \"retry\""), "{sys}");
+    }
+
+    #[test]
+    fn a_steers_value_is_a_bitset_and_each_bit_is_said() {
+        // Mailbox #62: b0 PAUSED, b1 CANCELLED, b2 NOT_APPLIED; they combine.
+        let (_, env) = session(&[
+            reply("exec", &["f(0)"]), reply("return", &["0", "undefined_name"]),
+            reply("return", &["0", "both"]),
+            reply("done", &["Said both."]),
+        ]);
+        let a = &env.asked;
+        assert!(a[2].contains("return 0 undefined_name: not done: the expression raised NameError: name 'undefined_name' \
+is not defined; the pause is still open"), "{}", a[2]);
+        assert!(a[2].contains("Paused: ZeroDivisionError"), "still open: {}", a[2]);
+        assert!(a[3].contains("return 0 both: cancelled: a finally in a frame it discarded returned or broke out"), "{}", a[3]);
+        assert!(a[3].contains("raised ZeroDivisionError: integer division or modulo by zero, and paused there"), "{}", a[3]);
+    }
+
+    #[test]
+    fn return_raise_and_retry_at_a_breakpoint_say_use_continue() {
+        // Mailbox #62: at a breakpoint there's no exception to steer with.
+        let mut env = Driver { replies: [reply("return", &["0", "1"]), reply("retry", &["0"]), reply("done", &["Both were refused."])].into_iter().collect(), ..Driver::default() };
+        env.pause = Some(FramesResult { trigger: trigger::BREAKPOINT, class: vec![], message: vec![], ..zero_division() });
+        let mut m = Machine::new(Config { goal: "steer".into(), max_steps: 5, max_tokens: 100, ..Config::default() });
+        assert_eq!(m.run(&mut env, &mut Palimpsest::new(false)), Ok(()));
+        assert!(env.asked[1].contains("return 0 1: not offered here: not at a breakpoint: use continue"), "{}", env.asked[1]);
+        assert!(env.asked[2].contains("retry 0: not offered here: not at a breakpoint: use continue"), "{}", env.asked[2]);
+    }
+
+    #[test]
+    fn the_prompt_says_what_a_steer_does_to_finallys_and_a_failing_expression() {
+        // Mailbox #62 (3).
+        let sys = Palimpsest::new(false).system_prompt(&Config::default());
+        assert!(sys.contains("N's own finally blocks run before it returns"), "{sys}");
+        assert!(sys.contains("N's finally blocks run, then it starts again"), "{sys}");
+        assert!(sys.contains("cancels the steer") && sys.contains("replaces it"), "{sys}");
+        assert!(sys.contains("If the expression raises, nothing is done and the pause stays open"), "{sys}");
     }
 }
