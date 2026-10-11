@@ -218,8 +218,19 @@ it, not a second mechanism.
     RecursionError, NotImplementedError, StopIteration, AssertionError,
     MemoryError, KeyboardInterrupt, SyntaxError, EOFError, and TimeoutError
     (P3's EXEC limit).
-  - Every `ts_raise` site makes the object. The printed line stays exactly
-    as slice 1's.
+  - **Every error site** makes the object: the `ts_raise` jumps, and also
+    the 13 sites that print piecewise through `ts_err_begin`…`ts_err_end`.
+    Those include binding TypeErrors, `int()`'s ValueError, attribute
+    errors, StopIteration with a value, and IndentationError (the
+    verifier's list, mailbox #8). The printed line stays exactly as slice
+    1's.
+- **U1b. Line numbers at run time.**
+  - Each code object gets a compact line table (bytecode offset to line,
+    as deltas), so a frame's current line can be found. P6's FRAMES and
+    the panel need it, and so will tracebacks later.
+  - TS_BC_VERSION goes up; bytecode is private until T6.
+  - Measure what it costs in ROM, in heap per code object and in compile
+    time, and put the numbers in the commit.
 - **U2. try/except/else/finally, raise, raise … from, bare raise,
   assert.**
   - A block stack in each frame records handlers.
@@ -240,9 +251,19 @@ it, not a second mechanism.
   - KeyboardInterrupt, RecursionError, MemoryError and TimeoutError become
     catchable.
   - `vm_discard` stays the one place that finishes generators on an
-    unwind.
-- **U4. The interim error hook goes.** Every `; T3-HOOK` site is removed,
-  and `serve()` wraps each exec in `try`/`except`. P6a then replaces the
+    unwind. **A caught raise finishes only the generators whose frames it
+    unwinds,** chosen by `vm_fp`, just as it restores only the sorts it
+    unwinds. Abandoning to `>>>` still finishes them all. Pin: a raise
+    caught inside the body of a for-loop over a generator leaves that
+    generator running.
+- **U4. The interim error hook goes.** The hook's reroute of errors to the
+  RESULT goes, and `serve()` wraps each exec in `try`/`except`.
+  - **`py_inexec` stays:** it means "inside an agent's EXEC or EVAL".
+    `monitor()`'s refusal (#93, `bi_monitor_c`) and the 30 s EXEC limit's
+    gate (`vm.s`) both depend on it, and so will P6's frame EXEC.
+  - Retag those sites so a grep for `T3-HOOK` finds only what U4 removes.
+  - Pins after U4: `monitor()` inside an exec is still refused, and
+    `while True: pass` in an EXEC still stops at 30 s. P6a then replaces the
   wrapper's plain report with a pause (see Pythia's P6).
 - **U5. Limits, deviations, torture.**
   - The deviations doc drops "errors can't be caught".
