@@ -13,6 +13,12 @@
 ; an error on the way puts them back too (iters.s ds_restore).
 ; <minmax>: (iterable, key, max?, default as (d,) or ()), as CPython's
 ; min_max: the first best item by key, val < best (max: >).
+; The generator helpers (<via> ... <callit>, gens.s) are below it, each
+; its own source, compiled when first needed (gens.s gn_load).
+; <pythia>: pythia()'s: the Pythia driver's namespace, compiled and run
+; the first time (pythia.s). <reserve>: serve(), loading the driver if
+; need be: after an error in an EXEC's code (repl.s ts_resume), and when
+; the card asks for the driver at >>> (bridge.s br_attkey).
 ; =====================================================================
 
 ts_prelude:
@@ -45,5 +51,137 @@ ts_prelude:
         .byte "            return dflt[0]",10
         .byte "        <mmempty>(big)",10
         .byte "    return best",10
-        .byte "<prelude>(<sorted>, <sort>, <minmax>)",10
+        .byte "def <pythia>(a):",10
+        .byte "    if <py>(0) is None:",10
+        .byte "        <py>(1)",10
+        .byte "    return <py>(0)",10
+        .byte "def <reserve>():",10
+        .byte "    if <py>(0) is None:",10
+        .byte "        <py>(1)",10
+        .byte "    <py>(0).serve()",10
+        .byte "<prelude>(<sorted>, <sort>, <minmax>, <pythia>, <reserve>)",10
+        .byte 0
+
+; The generator helpers (gens.s, PL_VIA on), one source each, compiled
+; the first time one is needed (gens.s gn_load, mailbox #78): not at boot.
+gl_src:
+        .word gl_via & $FFFF
+        .word gl_any & $FFFF
+        .word gl_all & $FFFF
+        .word gl_in & $FFFF
+        .word gl_notin & $FFFF
+        .word gl_list & $FFFF
+        .word gl_unpack & $FFFF
+        .word gl_enumerate & $FFFF
+        .word gl_zip & $FFFF
+        .word gl_map & $FFFF
+        .word gl_filter & $FFFF
+        .word gl_callit & $FFFF
+        .assert * - gl_src = (PL_CALLIT + 1 - PL_VIA) * 2, "a generator helper without its source"
+gl_via:
+        .byte "def <via>(*a, **k):",10
+        .byte "    f = <orig>()",10
+        .byte "    return f(*[[x for x in v] if <isgen>(v) else v for v in a], **k)",10
+        .byte 0
+gl_any:
+        .byte "def <any>(it):",10
+        .byte "    for x in it:",10
+        .byte "        if x:",10
+        .byte "            return True",10
+        .byte "    return False",10
+        .byte 0
+gl_all:
+        .byte "def <all>(it):",10
+        .byte "    for x in it:",10
+        .byte "        if not x:",10
+        .byte "            return False",10
+        .byte "    return True",10
+        .byte 0
+gl_in:
+        .byte "def <in>(v, it):",10
+        .byte "    for x in it:",10
+        .byte "        if x is v or x == v:",10
+        .byte "            return True",10
+        .byte "    return False",10
+        .byte 0
+gl_notin:
+        .byte "def <notin>(v, it):",10
+        .byte "    for x in it:",10
+        .byte "        if x is v or x == v:",10
+        .byte "            return False",10
+        .byte "    return True",10
+        .byte 0
+gl_list:
+        .byte "def <list>(it):",10
+        .byte "    return [x for x in it]",10
+        .byte 0
+gl_unpack:
+        .byte "def <unpack>(it, n):",10
+        .byte "    out = []",10
+        .byte "    for x in it:",10
+        .byte "        if len(out) == n:",10
+        .byte "            <unpackerr>(n, -1)",10
+        .byte "        out.append(x)",10
+        .byte "    if len(out) < n:",10
+        .byte "        <unpackerr>(n, len(out))",10
+        .byte "    return out",10
+        .byte 0
+gl_enumerate:
+        .byte "def <enumerate>(it, start=0):",10
+        .byte "    for x in it:",10
+        .byte "        yield start, x",10
+        .byte "        start += 1",10
+        .byte 0
+gl_zip:
+        .byte "def <zip>(*its, strict=False):",10
+        .byte "    its = [iter(x) for x in its]",10
+        .byte "    n = len(its)",10
+        .byte "    while n:",10
+        .byte "        row = []",10
+        .byte "        for i in range(n):",10
+        .byte "            for x in its[i]:",10
+        .byte "                row.append(x)",10
+        .byte "                break",10
+        .byte "            else:",10
+        .byte "                if strict:",10
+        .byte "                    if i:",10
+        .byte "                        <ziperr>(i, 0)",10
+        .byte "                    for j in range(1, n):",10
+        .byte "                        for x in its[j]:",10
+        .byte "                            <ziperr>(j, 1)",10
+        .byte "                return",10
+        .byte "        yield tuple(row)",10
+        .byte 0
+gl_map:
+        .byte "def <map>(a):",10
+        .byte "    f = a[0]",10
+        .byte "    its = [iter(x) for x in a[1:]]",10
+        .byte "    while True:",10
+        .byte "        args = []",10
+        .byte "        for it in its:",10
+        .byte "            for x in it:",10
+        .byte "                args.append(x)",10
+        .byte "                break",10
+        .byte "            else:",10
+        .byte "                return",10
+        .byte "        yield f(*args)",10
+        .byte 0
+gl_filter:
+        .byte "def <filter>(a):",10
+        .byte "    f, it = a",10
+        .byte "    for x in it:",10
+        .byte "        if f is None:",10
+        .byte "            if x:",10
+        .byte "                yield x",10
+        .byte "        elif f(x):",10
+        .byte "            yield x",10
+        .byte 0
+gl_callit:
+        .byte "def <callit>(a):",10
+        .byte "    f, s = a",10
+        .byte "    while True:",10
+        .byte "        v = f()",10
+        .byte "        if v == s:",10
+        .byte "            return",10
+        .byte "        yield v",10
         .byte 0

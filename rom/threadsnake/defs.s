@@ -31,7 +31,7 @@ nm_entries = $030000        ; per name: text offset in bank 3, length
 nm_globals = $031000        ; per name: its global value (0 = unbound)
 nm_heads   = $032000        ; 256 hash buckets: name index + 1 (0 = empty)
 nm_next    = $032200        ; per name: next name index + 1 in its bucket
-nm_text    = $033000        ; name characters, to $037FFF
+nm_text    = $033400        ; name characters, to $037FFF
 NM_MAX     = 1024
 NM_TEXT_END = $8000
 rp_src     = $038000        ; the REPL's source lines, to $039FFF
@@ -69,9 +69,14 @@ li_n       = li_hi + 2      ; entries, in bytes
 li_ovf     = li_n + 2       ; nonzero: it overflowed (cp_find_if scans instead)
 li_dmax    = li_ovf + 2     ; the deepest depth with entries (cleared from it)
         .assert li_tab + LI_MAX*6 <= li_head, "the line index runs into its heads"
-; $03EE00-$03FFFF: free
         .assert li_dmax + 2 <= $03EE00, "the line index runs past its space"
-; bank $03, $2A00-$2FFF: Tier 1's interpreter state (the direct page is
+cp_pnames  = $03EE00        ; cp_params: parameter names being read, 2 bytes
+CP_PN_END  = $F200          ; each (kind << 14 | name; nested lambdas' after)
+ca_stk     = $03F200        ; cp_args: per call being compiled, where its
+CA_END     = $FD00          ; arguments start (CA_SIZE bytes, nested ones after)
+cp_fnames  = $03FD00        ; cp_finish: a unit's free names (2 bytes each)
+cp_fcells  = $03FF00        ; and its cells' slots (2 bytes each, 128)
+; bank $03, $2A00-$33FF: Tier 1's interpreter state (the direct page is
 ; full), reached with long addressing
 lx_tok0    = $032A00        ; where the current token starts (lx_mark),
 lx_tokl    = $032A02        ; its line,
@@ -106,10 +111,10 @@ cp_ncl     = $032B42        ; its for clauses
 cp_cbase   = $032B44        ; its names' first entry in cp_cmap (bytes)
 cp_cbind   = $032B46        ; nonzero: a target store binds a hidden name
 cp_cmapn   = $032B48        ; entries in cp_cmap, in bytes
-cp_cmap    = $032B4C        ; comprehension names: name, hidden slot (2 + 2)
-                            ; (T2: a nested unit compiled while it is open
-                            ; must look here first, to capture these as
-                            ; cells: no name lookup finds a hidden local)
+cp_cmap    = $032B4C        ; comprehension names: name, hidden slot | the
+                            ; unit's level (cp_lvl) << 8 | bit 15 once a
+                            ; function inside uses it (then it is a cell:
+                            ; closures.s cp_freeup, cp_comp_cells)
 CP_CMAP_END = $032C4C       ; (64 of them)
 ht_hbase   = $032C4C        ; hash.s: the gc_tmp slot a builder's holds start at
 bi_kwc     = $032C4E        ; a call's keyword arguments (after the positional)
@@ -119,8 +124,8 @@ srt_b      = $032C58        ; the other run buffer (4),
 srt_n      = $032C5C        ; how many, the width merged,
 srt_w      = $032C5E
 srt_i      = $032C60        ; and where each merge is (6 words)
-MR_ROWS    = 7              ; methods.s: types with methods (MR_*)
-MT_NAMES   = 75             ; and the names they use (objects.s mt_names)
+MR_ROWS    = 8              ; methods.s: types with methods (MR_*)
+MT_NAMES   = 78             ; and the names they use (objects.s mt_names)
 mt_grid    = $032C70        ; methods.s: per type row, per method name: entry + 1
 cp_kwtop   = mt_grid + MR_ROWS*MT_NAMES ; cp_args: keyword names in cp_kwn (nested calls'
 cp_kwn     = cp_kwtop + 2   ; after their caller's), 2 bytes each
@@ -136,8 +141,9 @@ ss_n       = ss_en + 2              ; and a count
 ss_pc      = ss_n + 2               ; ss_poll's countdown
 tc_fn      = ss_pc + 2              ; vm.s: a builtin's tail call: the function
                                     ; vm_done calls instead of pushing r0 (0: none)
-PL_N       = 3                      ; the prelude's functions (prelude.s),
-pl_tab     = tc_fn + 4              ; registered at boot (roots: gc.s)
+PL_N       = 19                      ; the prelude's functions (prelude.s),
+pl_tab     = tc_fn + 4              ; registered at boot, and pythia.s's
+                                    ; roots after them (all: gc.s)
 srt_kp     = pl_tab + PL_N*4        ; <keysort>: the keys' first cell (0: none)
 srt_key    = srt_kp + 4             ; srt_kw, mm_go: the key= given,
 bi_keyf    = srt_key + 4            ; and 1 when there is one (not None)
@@ -146,7 +152,58 @@ ds_list    = bi_keyf + 2            ; iters.s: the sorts in progress (a hidden
 srt_fast   = ds_list + 4            ; methods.s ms_lt: 1 all ints, 2 all strs
 srt_pv     = srt_fast + 2           ; ms_small: binary insertion's pivot (4)
 bo_args    = srt_pv + 4             ; dicts.s dict_or: the operands as arguments (8)
-TS_STATE_END = bo_args + 8
+cp_kr0     = bo_args + 8            ; compiler.s cp_fold: a run of int LOAD_CONSTs
+cp_kr1     = cp_kr0 + 2             ; from cp_kr0 to cp_kr1 ($FFFF: none)
+fo_s       = cp_kr1 + 2             ; seam.s ts_fold_l: S while folding (0: not)
+bi_base    = fo_s + 2               ; vm.s: a call's callee slot on the VM stack
+                                    ; (its arguments: bi_args, there or in a tuple)
+nm_lambda  = bi_base + 4            ; the name index of "<lambda>"
+cp_pntop   = nm_lambda + 2          ; compiler.s cp_params: cp_pnames in use (bytes)
+ca_top     = cp_pntop + 2           ; compiler.s cp_args: ca_stk in use (bytes)
+vb_fr      = ca_top + 2             ; vm.s vm_bind: the frame (4),
+vb_n       = vb_fr + 4              ; its positional parameters,
+vb_tot     = vb_n + 2               ; with the keyword-only ones,
+vb_fl      = vb_tot + 2             ; the code's CF_* flags,
+vb_i       = vb_fl + 2              ; and a count; for its messages:
+vb_m       = vb_i + 2               ; how many,
+vb_s       = vb_m + 2               ; the first local,
+vb_e       = vb_s + 2               ; the end,
+vb_k       = vb_e + 2               ; and how many so far
+vb_cx      = vb_k + 2               ; calls.s op_call_ex: the callee (4)
+cp_lvl     = vb_cx + 4              ; compiler.s: units saved (cp_units)
+cp_nf      = cp_lvl + 2             ; cp_finish: free names (cp_fnames)
+cp_nc      = cp_nf + 2              ; and cells (cp_fcells) so far, in bytes
+cp_cmk     = cp_nc + 2              ; comprehensions.s: its MAKE_CELLS' operand
+cp_posonly = cp_cmk + 2             ; cp_finish: the unit's positional-only
+                                    ; parameters (cp_def keeps it meanwhile)
+cp_pyflag  = cp_posonly + 2         ; cp_compile: CU_PYDONE was given (T3-HOOK)
+py_live    = cp_pyflag + 2          ; pythia.s: a session is attached (vm_poll
+                                    ; watches the card's KILLED)
+py_inexec    = py_live + 2            ; an EXEC/EVAL's code runs: an error in it (T3-HOOK)
+                                    ; is its result (ts_err_end's hook)
+py_seq     = py_inexec + 2            ; that proposal's seq
+py_errat   = py_seq + 2             ; where the error's line starts in the capture (T3-HOOK)
+py_c2d     = py_errat + 2           ; $C02D as the session found it
+py_mseq    = py_c2d + 2             ; the driver's own request seq
+py_crc     = py_mseq + 2            ; pythia.s: a request's CRC so far,
+py_len     = py_crc + 2             ; and its payload so far
+py_attreq  = py_len + 2             ; bridge.s br_attkey: the card asked for
+                                    ; its driver while ts_repl waited (byte)
+py_ticks   = py_attreq + 2          ; vm_poll: an EXEC/EVAL's frames so far
+py_vbl     = py_ticks + 2           ; and $C019 bit 7 as last seen (#61)
+py_brep    = py_vbl + 2             ; calls.s ts_brepr: a full capture is its stop
+py_brs     = py_brep + 2            ; and its S, gc_tmpn and rp_head to go
+py_brg     = py_brs + 2             ; back to
+py_brh     = py_brg + 2
+vm_gens    = py_brh + 2             ; gens.s: the running generators, the
+                                    ; innermost first (linked by their b cell)
+gn_mode    = vm_gens + 4            ; gens.s: how a builtin's resume ends (GM_*)
+gn_orig    = gn_mode + 2            ; gens.s: a redirected call's callee (a
+                                    ; builtin or method cell), for <orig>()
+nm_genexpr = gn_orig + 4            ; the name index of "<genexpr>"
+cp_gi      = nm_genexpr + 2         ; comprehensions.s cp_genexp: where its first
+                                    ; iterable ends (lx_mark: 6 bytes)
+TS_STATE_END = cp_gi + 6
         .assert mt_grid + MR_ROWS*MT_NAMES <= cp_kwtop, "the method grid runs into cp_kwn"
         .assert TS_STATE_END <= nm_text, "Tier 1's state runs into the name text"
         .assert nm_next + NM_MAX*2 <= lx_tok0, "the name chains run into Tier 1's state"
@@ -169,6 +226,8 @@ TSF_CAPTURE = $02           ; output goes to cap_buf instead (str(), repr())
 TSF_COMPILING = $04         ; the compiler's constants are roots (gc.s)
 TSF_TORTURE = $08           ; collect at every allocation, poison what is freed
 TSF_PRELUDE = $10           ; compiling prelude.s: <name> is a name
+TSF_PYCAP  = $20            ; a Pythia EXEC/EVAL runs: output is copied to
+                            ; its capture (pythia.s)
 ; the VM's registers (24-bit pointers in 4 bytes, top byte 0)
 vm_ip      = $04            ; next bytecode
 vm_sp      = $08            ; next free cell of the value stack
@@ -216,19 +275,21 @@ cu_fix0    = $76            ; its name fixups (offset in bank 3)
 cu_fix     = $78            ; end of them
 cu_loc0    = $7A            ; its local names (offset in bank 3)
 cu_nloc    = $7C            ; local count
-cu_nargs   = $7E
+cu_nargs   = $7E            ; positional parameters | keyword-only ones << 8
 cu_depth   = $80            ; value stack depth here
 cu_max     = $82            ; deepest it gets
 cu_brk     = $84            ; chain of break jumps to patch ($FFFF: none)
 cu_cont    = $86            ; continue target ($FFFF: not in a loop)
 cu_kind    = $88            ; CU_* below
-cu_name    = $8A            ; function's name index
+cu_name    = $8A            ; function's name index | its CF_* << 12
 cu_glob0   = $8C            ; its `global` names (offset in bank 3)
 cu_nglob   = $8E            ; how many
 cu_size    = $90 - cu_first
 CU_MODULE  = 0
 CU_SINGLE  = 1              ; a REPL line: expression statements echo
 CU_FUNC    = 2
+CU_EVAL    = 3              ; one expression, returned (eval())
+CU_PYDONE  = $8000          ; cp_compile: end the code with PYDONE (pythia.s) (T3-HOOK)
 cp_us      = $90            ; next free byte of cp_units
 cp_bare    = $92            ; name index of an expression that was a bare name
 cp_bare_at = $94            ; where its load was emitted
@@ -294,7 +355,7 @@ INT_MAX    = $3FFFFFFF
 TY_FREE    = 0              ; +4 the next free block (when 8 bytes or more)
 TY_STR     = 1              ; +4 length (2), +6 characters
 TY_CODE    = 2              ; see compiler.s cp_finish
-TY_FUNC    = 3              ; +4 code object, +8 its attributes (a dict; 0: none)
+TY_FUNC    = 3              ; FN_* below
 TY_FRAME   = 4              ; see vm.s
 TY_RANGE   = 5              ; +4 start, +8 stop, +12 step (int cells)
 TY_ITER    = 6              ; +4 kind (IT_*), +8 a, +12 b, +16 c, +20 d (cells)
@@ -308,7 +369,9 @@ TY_FROZENSET = 13
 TY_HTAB    = 14             ; +4 mask, +6 the fill to resize at, +8 the slots
 TY_BOUND   = 15             ; +4 a method cell, +8 its self: [].append
 TY_VIEW    = 16             ; +4 kind (int: 0 keys, 1 values, 2 items), +8 the dict
-TY_N       = 17
+TY_CELL    = 17             ; +4 a closure's variable (0: unbound)
+TY_GEN     = 18             ; gens.s: laid out as TY_ITER, kind IT_GEN
+TY_N       = 19
 ; code object fields
 CO_VERSION = 4              ; bytecode format version (byte)
 CO_NARGS   = 5
@@ -317,8 +380,38 @@ CO_STACK   = 7
 CO_NAME    = 8              ; name cell, 0 for module code
 CO_NCONSTS = 12
 CO_BC      = 14             ; offset of the bytecode
-CO_CONSTS  = 16
-TS_BC_VERSION = 1
+CO_KWONLY  = 16             ; keyword-only parameters (after the CO_NARGS)
+CO_FLAGS   = 17             ; CF_*
+CO_NCELL   = 18             ; locals that are cells (a nested function's
+                            ; free variables): their slots, 2 bytes each
+CO_NFREE   = 19             ; free variables: per one, its name and the
+                            ; slot of the enclosing frame its cell comes
+                            ; from ($FFFF: none, a global), 4 bytes; their
+                            ; cells follow the locals in a frame
+CO_NQUAL   = 20             ; the enclosing functions' names (2 bytes
+                            ; each): its __qualname__
+CO_POSONLY = 21             ; positional-only parameters (the first ones)
+CO_BCLEN   = 22             ; the bytecode's length
+CO_CONSTS  = 24             ; then: the constants (4 bytes each), the
+                            ; local names (2), the qualname's (2), the free
+                            ; variables (4), the cells (2), the bytecode
+TS_BC_VERSION = 2
+CO_SPARE   = 2              ; cells a frame's stack has past its deepest
+                            ; (cp_finish): a callee shifted under its
+                            ; arguments (mt_call_bound, gens.s gen_opcall)
+CF_VARARGS = $01            ; a *args parameter (local CO_NARGS + CO_KWONLY)
+CF_VARKW   = $02            ; a **kwargs parameter (the local after it)
+CF_GEN     = $04            ; a generator function (it yields): a call
+                            ; makes a generator (gens.s)
+; function object fields
+FN_CODE    = 4
+FN_ATTRS   = 8              ; a dict of attributes (0: none)
+FN_DEFAULTS = 12            ; a tuple: the last positional parameters' (0: none)
+FN_KWDEFAULTS = 16          ; a tuple: per keyword-only parameter, its default
+                            ; or 0 (0: none at all)
+FN_CLOSURE = 20             ; a tuple of the cells of its free variables
+                            ; (0 for one that is a global), or 0: none
+FN_SIZE    = 24
 ; frame fields
 FR_CODE    = 4
 FR_PREV    = 8
@@ -375,6 +468,8 @@ T_AMPEQ    = 44
 T_CARETEQ  = 45
 T_PIPEEQ   = 46
 T_TILDE    = 47
+T_SLASH    = 48             ; a lone '/': positional-only parameters before it
+T_AT       = 49             ; '@': a decorator (the operator comes with T4)
 T_BOP0     = T_DSTAR - B_POW
 T_KW       = 64             ; keyword k (name index k) is T_KW + k
 ; keywords: the first names interned (objects.s kw_names)
@@ -397,9 +492,13 @@ KW_GLOBAL  = 15
 KW_FOR     = 16
 KW_IN      = 17
 KW_IS      = 18
+KW_LAMBDA  = 19
+KW_FROM    = 22
 KW_DEL     = 30
+KW_YIELD   = 31
+KW_NONLOCAL = 32
 KW_N       = 35             ; every Python keyword is reserved
-BI_N       = 40             ; builtins, named after the keywords
+BI_N       = 51             ; builtins, named after the keywords
 ; builtins that are also types (isinstance, <class '...'>)
 BI_STR     = 2
 BI_RANGE   = 7
@@ -448,6 +547,9 @@ B_AND      = 18
 B_XOR      = 19
 B_OR       = 20
 B_INPLACE  = 32             ; + B_ADD..B_MOD, B_POW..B_OR: augmented (+= ...)
+FO_NEG     = B_OR + 1       ; seam.s ts_fold_l's unary operations: - + ~
+FO_POS     = B_OR + 2
+FO_INV     = B_OR + 3
 
 ; ---- bytecode ----
 OP_LOAD_CONST = 0           ; u16 constant index
@@ -499,9 +601,36 @@ OP_DELETE_ATTR = 45         ; u16 name: [x] -> [], del x.name
 OP_INVERT  = 46             ; [x] -> [~x]
 OP_LIST_TO_TUPLE = 47       ; [list] -> [tuple] (a big tuple display)
 OP_SET_CONSTS = 48          ; [tuple] -> [set] (a big constant set display)
-OP_COUNT   = 49
+OP_CALL_EX = 49             ; u8 CX_*: [f list (dict)] -> [f(*list, **dict)]
+OP_STAR_EXTEND = 50         ; u8 CX_METHOD: [f list x] -> [f list], list += x
+OP_DICT_MERGE = 51          ; u8 CX_*: [f list dict x] -> [f list dict], the
+                            ; mapping x into dict; CX_PAIR: [.. dict k v]
+OP_LOAD_DEREF = 52          ; u16 slot: [] -> [the cell's value]
+OP_STORE_DEREF = 53         ; u16 slot: [v] -> [], into the cell
+OP_DELETE_DEREF = 54        ; u16 slot
+OP_MAKE_CELLS = 55          ; u16: a tuple constant's slots get new cells
+                            ; ($FFFF: none)
+OP_PYDONE  = 56             ; the code a Pythia EXEC/EVAL ran is done (T3-HOOK)
+                            ; (pythia.s): its capture and error hook end
+OP_YIELD_VALUE = 57         ; [v] -> (suspended); resumed: [the sent value]
+OP_GENRET  = 58             ; [v] -> a generator's return (cp_finish
+                            ; makes its RETURNs these): it is finished
+OP_SEND    = 59             ; u16: [it v] -> [it it.send(v)], or [the
+                            ; value it returned] and a jump (yield from)
+OP_COUNT   = 60
+CX_DICT    = $01            ; CALL_EX: keyword arguments in a dict
+CX_METHOD  = $02            ; [m self list ...], as LOAD_METHOD leaves them
+CX_PAIR    = $04            ; DICT_MERGE: one keyword k=v (k a str)
+MF_DEFAULTS = $4000         ; MAKE_FUNCTION: [defaults (kwdefaults)] under it
+MF_KWDEFAULTS = $2000
+MF_INDEX   = $0FFF          ; (the code object's constant index)
 
 ; ---- hardware ----
+PY_DEV     = $00C0C0        ; Pythia's registers, slot 4 (pythia.s)
+PY_STATUS  = PY_DEV         ; (b0: KILLED)
+PY_LIMIT   = 1800           ; an EXEC/EVAL's frames: 30 s (mailbox #61)
+PY_MBOX    = $00C800        ; the mailbox window (slot 4 owns it after $C400)
+PY_IOSEL   = $00C400
 scc_bcmd   = $00C038        ; SCC channel B command (RR0 on read)
 scc_bdata  = $00C03A        ; SCC channel B data
 SCC_TXEMPTY = $04           ; RR0: transmit buffer empty
@@ -519,4 +648,77 @@ SCC_TXEMPTY = $04           ; RR0: transmit buffer empty
 .macro M16
         rep #$20
         .a16
+.endmacro
+
+; ---- leaf routines that run in two banks (mailbox #33) ----
+; $FC's code (strings.s) calls these in its inner loops, where a veneer
+; would cost more than they do, so each bank has its own instance of one
+; source: gc_hold and the rest in $FE, fc_hold and the rest in $FC
+; (rom.rs checks that both assemble to the same bytes). Entry A16 I16;
+; exit A16 I16; each as its $FE instance says.
+.macro LEAF_GC_HOLD
+        lda f:gc_tmpn
+        cmp #GC_TMP_N*4
+        bcc @room
+        ldx #e_held & $FFFF     ; (a defect: holds nest too deep)
+        jml ts_raise_l
+@room:  tax
+        lda p0
+        sta f:gc_tmp,x
+        lda p0+2
+        sta f:gc_tmp+2,x
+        txa
+        clc
+        adc #4
+        sta f:gc_tmpn
+        rts
+.endmacro
+.macro LEAF_GC_DROP
+        lda f:gc_tmpn
+        sec
+        sbc #4
+        sta f:gc_tmpn
+        rts
+.endmacro
+.macro LEAF_MT_ARG
+        asl a
+        asl a
+        tay
+        lda [bi_args],y
+        sta t0
+        iny
+        iny
+        lda [bi_args],y
+        sta t0+2
+        rts
+.endmacro
+.macro LEAF_P0_R0
+        lda p0
+        sta r0
+        lda p0+2
+        sta r0+2
+        rts
+.endmacro
+.macro LEAF_RET_BOOL
+        lda #C_TRUE
+        bcs @t
+        lda #C_FALSE
+@t:     sta r0
+        stz r0+2
+        rts
+.endmacro
+.macro LEAF_STR_TP2
+        beq @no                 ; an int, a name or an immediate
+        sta p2+2
+        lda p2
+        and #$0003
+        bne @no
+        lda [p2]
+        and #$00FF
+        cmp #TY_STR
+        bne @no
+        sec
+        rts
+@no:    clc
+        rts
 .endmacro

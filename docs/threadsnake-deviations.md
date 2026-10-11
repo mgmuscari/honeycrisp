@@ -96,34 +96,93 @@ Pinned by `tests/threadsnake/sort_order_64.py`.
 
 ## Objects print without their address
 
-`print(f)` and `str(f)` give `<function f>`; CPython adds
-` at 0x...`, an address that differs from run to run anyway. The same
+`print(f)` and `str(f)` give `<function f>` (a nested function or a
+lambda: its `__qualname__`, `<function outer.<locals>.inner>`); CPython
+adds ` at 0x...`, an address that differs from run to run anyway. The same
 holds for every object CPython prints with an address: iterators
-(`<list_iterator object>`), bound methods of the builtin types
-(`<built-in method append of list object>`), and the rest.
+(`<list_iterator object>`), generators (`<generator object
+outer.<locals>.g>`), bound methods of the builtin types (`<built-in
+method append of list object>`), and the rest.
 
-Pinned by `tests/threadsnake/funcrepr.py` and
-`tests/threadsnake/methodrepr.py`.
+A code object (`compile()`'s) prints as `<code object>`, without the
+name, address, file and line CPython gives it.
 
-## Keyword arguments to Python functions come in Tier 2
+Pinned by `tests/threadsnake/funcrepr.py`,
+`tests/threadsnake/qualname_repr.py`, `tests/threadsnake/methodrepr.py`,
+`tests/threadsnake/coderepr.py`, `tests/threadsnake/gen_repr.py` and
+`tests/threadsnake/genexp_repr.py`.
 
-Builtins and methods take the keyword arguments they document in T1
-(`print(sep=, end=)`, `list.sort(reverse=)`, ...). A function written
-in Python takes none yet: `f(a=1)` stops with `TypeError: f() got
-keyword arguments, which Threadsnake does not support yet`, where
-CPython calls it. Tier 2 (T2) brings defaults and keyword arguments.
+## exec() and eval() run in the session's globals
 
-Pinned by `tests/threadsnake/kwargs_function.py`.
+Until modules (Tier 1's T6), a session has one table of globals, and
+`exec()` and `eval()` run there. Giving them a dict of globals (or
+locals) stops with `TypeError: exec() and eval() run in the session's
+globals until Threadsnake's modules (T6)`, where CPython runs the code in
+that dict, by position or by keyword. Pinned by
+`tests/threadsnake/exec_globals.py` and
+`tests/threadsnake/errors_exec_14.py`.
 
-## iter(callable, sentinel) comes in Tier 2
+Inside a function, too, they use the session's globals, where CPython
+uses the function's locals: `exec("q = 5")` in a function makes `q` a
+global (CPython's `return q` after it is a NameError), and `eval("a + 1")`
+there doesn't see the parameter `a` (a NameError where CPython gives the
+sum). Seeing a function's locals waits for a later slice. Pinned by
+`tests/threadsnake/exec_locals_1.py` and
+`tests/threadsnake/exec_locals_2.py`.
 
-`iter(f, sentinel)` calls `f` once per item, which needs a call from
-bytecode for each (Tier 2's generators and the prelude's tail calls
-carry that). Until then it stops with `TypeError: iter(callable,
-sentinel) comes in Threadsnake Tier 2`. One-argument `iter()` and
-`next()` are CPython's.
+## A generator's close() and throw() come in Tier 3
 
-Pinned by `tests/threadsnake/iter_sentinel.py`.
+Both raise an exception inside the generator (GeneratorExit, or the one
+given), which needs Tier 3's exceptions. Until then they stop with
+`TypeError: generator.close() comes with exceptions (Threadsnake Tier
+3)` (and `throw()`'s likewise). `next()`, `send()`, `for` and `yield
+from` are CPython's.
+
+Pinned by `tests/threadsnake/gen_close.py`.
+
+## Consumers take all of a generator's items first
+
+A native routine can't run a generator's frame, so a builtin or method
+given one hands the work to a prelude function. `list()`, `tuple()`,
+`set()`, `frozenset()`, `dict()`, `sorted()`, `sum()`, `min()`, `max()`,
+`str.join()`, `list.extend()`, `dict.update()`, `dict.fromkeys()`, the
+set methods and `*g` take all of its items first, then do their work on
+them. CPython goes item by item, so an error part-way (an item `sum()`
+can't add) comes before the rest are made: what the generator prints
+on the way differs. The results are CPython's. `any()`, `all()`,
+`in`, unpacking, `zip()` and `enumerate()` take items one at a time, as
+CPython's do (stopping where CPython stops).
+
+`zip()` and `enumerate()` over a generator are generators themselves
+(`<class 'generator'>`), where CPython's are zip and enumerate objects;
+so are `map()`, `filter()` and `iter(f, sentinel)` always (CPython's:
+map, filter and callable_iterator objects). They are as lazy as
+CPython's, and check their arguments when made, as CPython's do.
+Being Python, they cost about ten times a plain loop: `map()` over
+10,000 items takes 2,824 frames where a `for` loop doing the same work
+takes 275 (mailbox #84).
+
+Pinned by `tests/threadsnake/gen_drains.py`,
+`tests/threadsnake/gen_zip_type.py` and `tests/threadsnake/map_type.py`.
+
+## No * or ** inside displays yet
+
+`[*a, 2]`, `(*a, 2)`, `a = *b, 2`, `{*a}` and `{**d, k: v}` are a
+`SyntaxError: invalid syntax`, where CPython unpacks them into the new
+list, tuple, set or dict. Calls take `*a` and `**d`, and assignment
+targets take `*rest`.
+
+Pinned by `tests/threadsnake/star_display.py`.
+
+## The @ operator comes in Tier 4
+
+`@` is a decorator only. As an operator (matrix multiplication), it waits
+for Tier 4's `__matmul__`, since no built-in type has it. Until then
+`1 @ 2` is a `SyntaxError: invalid syntax` when compiled, where CPython
+raises `TypeError: unsupported operand type(s) for @: 'int' and 'int'`
+when it runs.
+
+Pinned by `tests/threadsnake/matmul.py`.
 
 ## Error messages: the same line, minus CPython's extras
 
@@ -133,6 +192,9 @@ error the corpus exercises (`tests/threadsnake/errors_*.py`), except:
 - CPython 3.13 ends a NameError with `. Did you mean: 'print'?` when a
   similar name exists. Threadsnake stops after `is not defined`. Pinned by
   `tests/threadsnake/errors_suggest.py`.
+- Likewise CPython 3.13 ends "got an unexpected keyword argument 'colour'"
+  with `. Did you mean 'color'?`; Threadsnake stops after the name.
+  Pinned by `tests/threadsnake/errors_kw_suggest.py`.
 - There are no tracebacks: the error line is all that is printed.
 
 ## SyntaxError: raised where CPython raises it, message may differ
@@ -173,12 +235,27 @@ that, `MemoryError: the program is too big to compile`. A module's top
 level has no name-reference limit. A display (list, tuple, set or dict)
 may be as long as those allow: big ones build in chunks of 16 items, as
 CPython's do, and a big set of simple constants folds into one constant
-as CPython's does (its order then is CPython's). A call takes at most 252
-arguments (`SyntaxError: a call has more than 252 arguments`) until
-Tier 2's `*args`.
+as CPython's does (its order then is CPython's). An expression may hold at most 252 values on a frame's stack at once
+(its depth is one byte). Calls never come near it (past 30 arguments a
+call collects them in a list, as CPython's CALL_FUNCTION_EX), but a
+chain of 300 `**`, which groups right to left, does: `SyntaxError: an
+expression needs more than 252 stack cells (Threadsnake's limit)`,
+before any of the program runs.
 
-Pinned by `tests/threadsnake/toobig.py`, `tests/threadsnake/consts_4097.py`
-and `tests/threadsnake/args_253.py`.
+A function has at most 255 locals (its parameters included), uses at
+most 127 free variables, and has at most 127 variables its inner
+functions use; functions nest at most 52 deep (the compiler keeps each
+enclosing unit). One more is a SyntaxError that names the limit, before
+any of the program runs: `SyntaxError: a function has more than 255
+local variables (Threadsnake's limit)`, `... uses more than 127 free
+variables ...`, `... has more than 127 variables its inner functions
+use ...`, `SyntaxError: functions nest more than 52 deep (Threadsnake's
+limit)`.
+
+Pinned by `tests/threadsnake/toobig.py`, `tests/threadsnake/consts_4097.py`,
+`tests/threadsnake/stack_cells_pow.py`, `tests/threadsnake/locals_256.py`,
+`tests/threadsnake/free_128.py`, `tests/threadsnake/cells_128.py` and
+`tests/threadsnake/nest_53.py`.
 
 ## 384 KB or more
 
@@ -189,29 +266,14 @@ which works as before. Pinned by `src/rom.rs`
 `a_machine_too_small_for_threadsnake_boots_to_the_monitor` and
 `y_on_a_256k_machine_refuses_and_stays_at_the_monitor`.
 
-## No closures yet
-
-A function defined inside another may read globals, builtins and its own
-locals, but not a local of the function around it: that needs a closure
-(Tier 1). The compiler stops with `SyntaxError: closures are not
-supported yet ('x' is a local of an enclosing function)` rather than
-quietly reading a global of the same name. CPython runs these programs.
-
-Pinned by `tests/threadsnake/closure.py`, `tests/threadsnake/closure_late.py`
-(the local is assigned after the nested `def`),
-`tests/threadsnake/closure_deep.py` (two levels down) and
-`tests/threadsnake/closure_recursive.py`: a nested function that calls
-itself by name reads its own name from the enclosing function, so it is
-rejected too. Workaround: define the helper at top level.
-`tests/threadsnake/nested.py` shows what keeps working.
-
 ## At most 1024 names
 
 Every distinct identifier a session has seen (variables, functions,
 parameters, in programs and at the REPL) takes a slot in a table of 1024;
-names are never forgotten until the machine restarts. 160 are taken at
+names are never forgotten until the machine restarts. 206 are taken at
 boot: the keywords, the builtins, the names of the methods, attributes
-and keyword arguments the builtin types know, and the prelude's. The next new name stops compilation with
+and keyword arguments the builtin types know, and the prelude's (its generator helpers' too, though they compile
+only when first needed). The next new name stops compilation with
 `MemoryError: too many names`. CPython has no such limit. (Tier 1 will
 size this table for libraries; the bytecode operand already allows
 65536.)

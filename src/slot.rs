@@ -46,11 +46,32 @@ pub trait SlotCard {
     /// A physical control on the card the host/UI can throw (the DMA switch).
     /// Not reachable from the bus; no register maps to it.
     fn set_dma_switch(&mut self, _on: bool) {}
+    /// The host asks the guest to start the card's driver (Pythia's ATTACH
+    /// register; Palimpsest's prompt takes it: mailbox #54). Like the
+    /// switch, not reachable from the bus.
+    fn request_attach(&mut self) {}
+    /// Once a frame: whether any drive motor runs (a load or a save that
+    /// no screen shows). Not bus-visible. NOT-FROM-SCHEMATIC: an emulator
+    /// signal, read by the host from the IWM; nothing on the slot bus
+    /// carries it, so a physical card has no such input.
+    fn drive_busy(&mut self, _on: bool) {}
     /// /RST.
     fn reset(&mut self) {}
+    /// The card pulls /RES low (a slot's /RES is bidirectional on the IIgs
+    /// bus): the machine resets as from Ctrl-Reset. Pythia does after a KILL
+    /// nobody acknowledged. NOT-FROM-SCHEMATIC: the emulator samples it once
+    /// per frame.
+    fn reset_line(&self) -> bool {
+        false
+    }
     /// One-line internal state for debugging tools (not bus-visible).
     fn debug_state(&self) -> String {
         String::new()
+    }
+    /// The card itself, for host code that knows its type (downcast). Not
+    /// bus-visible; a card opts in.
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
     }
 }
 

@@ -32,6 +32,16 @@ nm_init:
         lda #8
         jsr ts_intern
         sta f:nm_xname
+        lda #s_lambda & $FFFF   ; and "<lambda>" (no program can spell it)
+        sta p1
+        lda #8
+        jsr ts_intern
+        sta f:nm_lambda
+        lda #s_genexpr & $FFFF  ; and "<genexpr>" (likewise)
+        sta p1
+        lda #9
+        jsr ts_intern
+        sta f:nm_genexpr
         bra nm_bind_builtins
 @one:   inc p1
         jsr ts_intern
@@ -203,6 +213,8 @@ ts_putname:
 @x:     rts
 
 s_xname: .byte "__name__"
+s_lambda: .byte "<lambda>"
+s_genexpr: .byte "<genexpr>"
 
 ; Keywords, then builtins: length-prefixed, a 0 ends the list.
 kw_names:
@@ -222,6 +234,9 @@ bi_names:
         .byte 2,"id", 3,"int", 4,"bool"
         .byte 9,"<keysort>", 9,"<mmempty>", 9,"<prelude>", 8,"<detach>"
         .byte 4,"iter", 4,"next", 4,"type", 10,"<fromkeys>" ; (prelude.s's: no program can spell them)
+        .byte 4,"exec", 4,"eval", 7,"compile", 6,"pythia", 4,"<py>" ; (pythia.s)
+        .byte 6,"<orig>", 7,"<isgen>", 11,"<unpackerr>", 8,"<ziperr>" ; (gens.s)
+        .byte 3,"map", 6,"filter"
 ; ...then the names of methods and of the attributes and keyword arguments
 ; builtins know (methods.s: MT_FIRST + j is the j-th).
 mt_names:
@@ -244,6 +259,14 @@ mt_names:
         .byte 19,"intersection_update", 17,"difference_update"
         .byte 27,"symmetric_difference_update"
         .byte 6,"strict", 4,"base", 6,"rsplit", 8,"fromkeys"
+        .byte 4,"send", 5,"close", 5,"throw"
+; ...then the names gens.s's helpers use (compiled on first use, prelude.s
+; gl_src), interned at boot so a program's names can't crowd them out
+; (mailbox #87)
+        .byte 5,"<all>", 5,"<any>", 8,"<callit>", 11,"<enumerate>", 8,"<filter>", 4,"<in>"
+        .byte 6,"<list>", 5,"<map>", 7,"<notin>", 8,"<unpack>", 5,"<via>", 5,"<zip>"
+        .byte 4,"args", 1,"f", 1,"i", 3,"its", 1,"j", 1,"n"
+        .byte 3,"out", 3,"row", 1,"s", 1,"v"
         .byte 0
 
 ; ---- integers -------------------------------------------------------------
@@ -887,19 +910,15 @@ ts_bool2int:
 
 ; r0 = True when carry is set, else False.
 ; Entry A16 I16; exit A16 I16. A clobbered.
-ret_bool:
-        lda #C_TRUE
-        bcs ret_a
-        lda #C_FALSE
-ret_a:  sta r0
-        stz r0+2
-        rts
+ret_bool: LEAF_RET_BOOL
 ; r0 = False when carry is set, else True.
 ret_notbool:
         lda #C_FALSE
         bcs ret_a
         lda #C_TRUE
-        bra ret_a
+ret_a:  sta r0
+        stz r0+2
+        rts
 
 int_add:
         lda t1
@@ -1121,20 +1140,7 @@ str_t0: lda t0
 str_t1: lda t1
         sta p2
         lda t1+2
-str_tp2:
-        beq @no                 ; an int, a name or an immediate
-        sta p2+2
-        lda p2
-        and #$0003
-        bne @no
-        lda [p2]
-        and #$00FF
-        cmp #TY_STR
-        bne @no
-        sec
-        rts
-@no:    clc
-        rts
+str_tp2: LEAF_STR_TP2
 
 ; Swap t0 and t1, and err_a and err_b.
 ; Entry A16 I16; exit A16 I16. A clobbered.
@@ -1434,6 +1440,8 @@ ts_typename:
         and #$00FF
         cmp #TY_ITER
         beq @iter
+        cmp #TY_GEN
+        beq @iter
         cmp #TY_VIEW
         beq @view
         asl a
@@ -1461,8 +1469,9 @@ ty_heap: .word ty_free & $FFFF, ty_str & $FFFF, ty_code & $FFFF
         .word 0, ty_list & $FFFF, ty_cells & $FFFF, ty_tuple & $FFFF
         .word ty_slice & $FFFF, ty_dict & $FFFF, ty_set & $FFFF
         .word ty_frozenset & $FFFF, ty_htab & $FFFF, ty_builtin & $FFFF
-        .word 0
+        .word 0, ty_cell & $FFFF, 0
         .assert * - ty_heap = TY_N * 2, "a heap type without a name"
+ty_cell: .byte "cell",0
 vw_names: .word ty_dkeys & $FFFF, ty_dvalues & $FFFF, ty_ditems & $FFFF
 ty_dkeys: .byte "dict_keys",0
 ty_dvalues: .byte "dict_values",0
@@ -1660,22 +1669,28 @@ ts_print_value:
         bne @nseq
 @seq:   jmp seq_print
 @nseq:
-        cmp #TY_FUNC
+        cmp #TY_GEN
+        bne @ngen
+        jmp gen_print           ; (gens.s)
+@ngen:  cmp #TY_FUNC
         bne @gen
-        ldx #s_function & $FFFF ; <function NAME>
+        ldx #s_function & $FFFF ; <function QUALNAME>
         jsr ts_puts
-        ldy #4
+        lda p1+2
+        pha
+        lda p1
+        pha
+        ldy #FN_CODE
         lda [p2],y
-        tax
-        ldy #6
+        sta p1
+        ldy #FN_CODE+2
         lda [p2],y
-        sta p2+2
-        stx p2
-        ldy #CO_NAME
-        lda [p2],y
-        lsr a
-        lsr a
-        jsr ts_putname
+        sta p1+2
+        jsr fn_qual
+        pla
+        sta p1
+        pla
+        sta p1+2
         lda #'>'
         jmp ts_putc
 @gen:   lda #'<'                ; <TYPE object>

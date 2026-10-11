@@ -37,6 +37,10 @@ pub enum Event {
     Dma { addr: u16, data: Vec<u8> },
 }
 
+/// The cause an agent session's ERROR carries when it was cancelled (or
+/// KILLed): the host hears that the session ended, and why.
+pub const CANCELLED: &[u8] = b"cancelled";
+
 pub trait Backend: Send {
     fn submit(&mut self, req: Request);
     fn poll(&mut self) -> Option<Event>;
@@ -48,6 +52,13 @@ pub trait Backend: Send {
     fn frame(&mut self, _px: &[u32], _w: usize, _h: usize) {}
     /// The display mode of the next frame (`slot::vmode` bits).
     fn video_mode(&mut self, _mode: u8) {}
+    /// Once a frame: whether any drive motor runs.
+    fn drive_busy(&mut self, _on: bool) {}
+    /// The card was reset: nothing from before it may reach the card after.
+    /// Required, so no backend can forget it (mailbox #51): a backend that
+    /// still sends what a job before the reset produced ends the next
+    /// session with it.
+    fn reset(&mut self);
 }
 
 /// Deterministic backend for tests: GENERATE streams the prompt back, one
@@ -95,6 +106,9 @@ impl Backend for Echo {
     fn poll(&mut self) -> Option<Event> {
         self.out.pop_front()
     }
+
+    /// Nothing runs behind a script, and tests queue it before resetting.
+    fn reset(&mut self) {}
 }
 
 #[cfg(test)]

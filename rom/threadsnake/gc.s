@@ -48,31 +48,11 @@ gc_tmp_clear:
 ; Keep p0 alive (a root) until gc_drop: for an object a builtin is still
 ; building, or holding across an allocation. Holds nest, at most GC_TMP_N.
 ; Entry A16 I16; exit A16 I16. A, X clobbered.
-gc_hold:
-        lda f:gc_tmpn
-        cmp #GC_TMP_N*4
-        bcc @room
-        ldx #e_held & $FFFF     ; (a defect: holds nest too deep)
-        jmp ts_raise
-@room:  tax
-        lda p0
-        sta f:gc_tmp,x
-        lda p0+2
-        sta f:gc_tmp+2,x
-        txa
-        clc
-        adc #4
-        sta f:gc_tmpn
-        rts
+gc_hold: LEAF_GC_HOLD
 
 ; Let go of the newest hold.
 ; Entry A16 I16; exit A16 I16. A clobbered.
-gc_drop:
-        lda f:gc_tmpn
-        sec
-        sbc #4
-        sta f:gc_tmpn
-        rts
+gc_drop: LEAF_GC_DROP
 
 ; Allocate an object of A bytes (a multiple of 4, header included, at
 ; most HEAP_BANK_END) and type X. Returns p0 = its address, with type,
@@ -335,6 +315,11 @@ gc_roots:
         lda f:ds_list+2
         sta t0+2
         jsr gc_mark
+        lda f:vm_gens           ; the running generators (gens.s)
+        sta t0
+        lda f:vm_gens+2
+        sta t0+2
+        jsr gc_mark
         lda gc_root
         sta t0
         lda gc_root+2
@@ -497,7 +482,7 @@ gc_drain:
 @x:     rts
 
 ; Per heap type: 1 when gc_contents has something to mark inside it.
-gc_scans: .byte 0, 0, 1, 1, 0, 0, 1, 1, 0, 1, 1, 1, 1, 1, 0, 1, 1
+gc_scans: .byte 0, 0, 1, 1, 1, 0, 1, 1, 0, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1
         .assert * - gc_scans = TY_N, "a heap type the collector does not know"
 
 ; Mark the contents of the object at p1 (a type gc_scans says has some).
@@ -507,10 +492,24 @@ gc_contents:
         and #$00FF
         cmp #TY_FUNC
         bne @code
-        ldy #4                  ; a function: its code object, its
-        lda #12                 ; attributes
+        ldy #FN_CODE            ; a function: its code object, its
+        lda #FN_SIZE            ; attributes, defaults and closure
         jmp gc_cells
-@code:  cmp #TY_CODE
+@code:  cmp #TY_FRAME
+        bne @ncode
+        ldy #FR_CODE            ; a frame off the running chain (being
+        lda #FR_CODE+4          ; built, or T2's suspended generator): its
+        jsr gc_cells            ; code, and its cells up to FR_SP
+        ldy #FR_SP
+        lda [p1],y
+        ldy #FR_LOCALS
+        jmp gc_cells
+@ncode: cmp #TY_CELL
+        bne @ncell
+        ldy #4                  ; a cell: its value
+        lda #8
+        jmp gc_cells
+@ncell: cmp #TY_CODE
         bne @iter
         ldy #CO_NCONSTS         ; a code object: its constants
         lda [p1],y
@@ -520,7 +519,10 @@ gc_contents:
         ldy #CO_CONSTS
         bra gc_cells
 @iter:  cmp #TY_ITER
-        bne @list
+        beq @it
+        cmp #TY_GEN             ; (a generator: its frame, the next running
+        bne @list               ; one, its code, a default)
+@it:
         ldy #8                  ; an iterator: a, b, c, d
         lda #24
         bra gc_cells

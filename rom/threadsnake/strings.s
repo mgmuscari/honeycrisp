@@ -2,24 +2,46 @@
 ; str methods. A str is bytes (the deviations doc's "Strings are bytes"),
 ; so case and character classes are ASCII's. Each method takes self in
 ; bi_args[0] (methods.s) and the messages are CPython's for each.
+;
+; This layer runs in bank $FC (DBR = $FC), the first to move out of $FE
+; (mailbox #17, #18): methods.s's mt_tab reaches each method through a
+; thunk in $FE and an entry here (seam.s), and everything of $FE's it
+; uses it calls through seam.s's long veneers (X_l); its messages live in
+; $FE (methods.s), where ts_raise reads them.
 ; =====================================================================
 
 ; ---- helpers -----------------------------------------------------------------
+
+; $FE's smallest leaf routines, instances of their one source (defs.s
+; LEAF_*): called in every method's inner loops, they'd cost more
+; through a veneer than they do.
+; Entry A16 I16; exit A16 I16; as gc_hold, gc_drop, mt_arg, p0_r0,
+; ret_bool and str_t0.
+fc_arg: LEAF_MT_ARG
+fc_p0_r0: LEAF_P0_R0
+fc_ret_bool: LEAF_RET_BOOL
+fc_hold: LEAF_GC_HOLD
+fc_drop: LEAF_GC_DROP
+fc_str_t0:
+        lda t0
+        sta p2
+        lda t0+2
+fc_str_tp2: LEAF_STR_TP2
 
 ; t0 = argument A, which must be a str: TypeError (the message X, \2 its
 ; type, \5 = A) otherwise. p2 = it.
 ; Entry A16 I16; exit A16 I16. A, Y clobbered.
 ss_str: sta err_n
         phx
-        jsr mt_arg
+        jsr fc_arg
         plx
-        jsr str_t0
+        jsr fc_str_t0
         bcs @x
         lda t0
         sta err_a
         lda t0+2
         sta err_a+2
-        jmp ts_raise
+        jml ts_raise_l
 @x:     rts
 
 ; m1 = the length of self, p1 = its first character.
@@ -76,7 +98,7 @@ ss_bound:
         sec
         rts
 @given: pha
-        jsr mt_arg
+        jsr fc_arg
         pla
         lda t0+2
         bne @int
@@ -97,8 +119,8 @@ ss_bound:
         lsr a
         bcs @isint
         ldx #e_sliceidx & $FFFF
-        jmp ts_raise
-@isint: jsr int_untag0
+        jml ts_raise_l
+@isint: jsl int_untag0_l
         lda m0+2
         bpl @pos
         lda m0                  ; from the end
@@ -185,7 +207,7 @@ ss_sep: lda t3
 ss_piece:
         phx
         pha
-        jsr str_new
+        jsl str_new_l
         jsr ss_self
         pla                     ; (the count)
         plx
@@ -212,7 +234,8 @@ ss_piece:
         iny
         bra @c
 @x:     M16
-        jmp p0_r0
+        jsr fc_p0_r0
+        rts
 
 ; ---- find, rfind, index, count, startswith, endswith ---------------------------
 
@@ -223,15 +246,17 @@ sx_find:
         lda #$FFFF              ; -1
         sta m0
         sta m0+2
-@x:     jmp int_tag
+@x:     jsl int_tag_l
+        rts
 
 ; str.index(sub[, start[, end]])
 sx_index:
         jsr sx_search
         bcs @x
         ldx #e_substr & $FFFF
-        jmp ts_raise
-@x:     jmp int_tag
+        jml ts_raise_l
+@x:     jsl int_tag_l
+        rts
 
 ; str.rfind(sub[, start[, end]])
 sx_rfind:
@@ -240,15 +265,17 @@ sx_rfind:
         lda #$FFFF
         sta m0
         sta m0+2
-@x:     jmp int_tag
+@x:     jsl int_tag_l
+        rts
 
 ; str.rindex(sub[, start[, end]])
 sx_rindex:
         jsr sx_rsearch
         bcs @x
         ldx #e_substr & $FFFF
-        jmp ts_raise
-@x:     jmp int_tag
+        jml ts_raise_l
+@x:     jsl int_tag_l
+        rts
 
 ; Search self for argument 1 from its start..end (arguments 2, 3): carry
 ; set and m0 = where it is first, as a 32-bit int.
@@ -310,7 +337,7 @@ sx_rsearch:
 sx_args:
         ldx #1
         ldy #3
-        jsr mt_range
+        jsl mt_range_l
         lda #1
         ldx #e_argstr & $FFFF
         jsr ss_str
@@ -366,7 +393,8 @@ sx_count:
 @end:   lda f:ss_n
         sta m0
         stz m0+2
-        jmp int_tag
+        jsl int_tag_l
+        rts
 
 ; str.startswith(prefix[, start[, end]]) / endswith: prefix a str or a
 ; tuple of strs (any of them).
@@ -379,15 +407,17 @@ sx_with:
         pha                     ; 1,s: 0 starts, 1 ends
         ldx #1
         ldy #3
-        jsr mt_range
+        jsl mt_range_l
         jsr ss_self
         lda #2
         jsr ss_range
         lda #1
-        jsr mt_arg
-        jsr str_t0
-        bcs @one
-        jsr ts_type             ; a tuple of strs?
+        jsr fc_arg
+        jsr fc_str_t0
+        bcc @n1one
+        brl @one
+@n1one:
+        jsl ts_type_l             ; a tuple of strs?
         cmp #TY_TUPLE
         bne @bad
         lda t0
@@ -419,7 +449,7 @@ sx_with:
         sta t0
         lda t1+2
         sta t0+2
-        jsr str_t0
+        jsr fc_str_t0
         bcc @tbad
         lda 5,s
         jsr sx_with1
@@ -428,12 +458,14 @@ sx_with:
         pla
         pla
         sec
-        jmp ret_bool
+        jsr fc_ret_bool
+        rts
 @tno:   pla
         pla
         pla
         clc
-        jmp ret_bool
+        jsr fc_ret_bool
+        rts
 @tbad:  ldx #e_withtuple & $FFFF
         lda 5,s                 ; (the side, for the name)
         bra @tb
@@ -451,14 +483,15 @@ sx_with:
         beq @nm
         lda #MT_FIRST+J_ENDSWITH
 @nm:    sta err_name
-        jmp ts_raise
+        jml ts_raise_l
 @one:   lda t0
         sta t1
         lda t0+2
         sta t1+2
         pla
         jsr sx_with1
-        jmp ret_bool
+        jsr fc_ret_bool
+        rts
 
 ; Carry set when the str t1 is at the start (A = 0) or end (A = 1) of
 ; self's range ss_st .. ss_en.
@@ -492,10 +525,10 @@ sx_with1:
 ; r0 = a copy of self with each character mapped by X: 0 upper, 2
 ; lower, 4 swap-free capitalize (first upper, the rest lower), 6 title.
 ss_map: phx
-        jsr mt_none
+        jsl mt_none_l
         jsr ss_self
         lda m1
-        jsr str_new
+        jsl str_new_l
         jsr ss_self
         lda #$0001              ; (title: at a word's start)
         sta m0
@@ -525,7 +558,8 @@ ss_map: phx
         iny
         bra @c
 @x:     pla
-        jmp p0_r0
+        jsr fc_p0_r0
+        rts
 ss_maps: .word ss_up & $FFFF, ss_low & $FFFF, ss_cap & $FFFF, ss_tit & $FFFF
 sx_upper:
         ldx #0
@@ -622,7 +656,7 @@ ss_isalnum:
 
 ; True when self is not empty and each character passes the test X.
 ss_all: phx
-        jsr mt_none
+        jsl mt_none_l
         jsr ss_self
         lda m1
         beq @no
@@ -643,10 +677,12 @@ ss_all: phx
         bra @c
 @yes:   pla
         sec
-        jmp ret_bool
+        jsr fc_ret_bool
+        rts
 @no:    pla
         clc
-        jmp ret_bool
+        jsr fc_ret_bool
+        rts
 ss_tests: .word ss_isdigit & $FFFF, ss_isalpha & $FFFF, ss_isspace & $FFFF
         .word ss_isalnum & $FFFF
 sx_isdigit:
@@ -671,7 +707,7 @@ sx_islower:
         lda #'A'
 ss_cased:
         pha                     ; 1,s: the first letter of the wrong case
-        jsr mt_none
+        jsl mt_none_l
         jsr ss_self
         stz m0                  ; a cased one seen
         ldy #$0000
@@ -690,10 +726,12 @@ ss_cased:
 @end:   pla
         lda m0
         cmp #1
-        jmp ret_bool
+        jsr fc_ret_bool
+        rts
 @no:    pla
         clc
-        jmp ret_bool
+        jsr fc_ret_bool
+        rts
 
 ; ---- strip ---------------------------------------------------------------------
 
@@ -711,7 +749,7 @@ ss_strip:
         pha                     ; 1,s: bit 0 left, bit 1 right
         ldx #0
         ldy #1
-        jsr mt_range
+        jsl mt_range_l
         lda #$0000              ; t1 = chars, or 0 for whitespace
         sta t1
         sta t1+2
@@ -719,13 +757,13 @@ ss_strip:
         cmp #2
         bcc @go
         lda #1
-        jsr mt_arg
+        jsr fc_arg
         lda t0+2
         bne @s
         lda t0
         cmp #C_NONE
         beq @go
-@s:     jsr str_t0
+@s:     jsr fc_str_t0
         bcs @chars
         lda 1,s                 ; "strip arg must be None or str"
         tay
@@ -736,7 +774,7 @@ ss_strip:
         cpy #2
         beq @e
         ldx #e_strip & $FFFF
-@e:     jmp ts_raise
+@e:     jml ts_raise_l
 @chars: lda t0
         sta t1
         lda t0+2
@@ -842,9 +880,9 @@ ss_split:
         lda #2
         sta err_b
         ldx #e_splitargs & $FFFF
-        jmp ts_raise
+        jml ts_raise_l
 @n:     ldx #kw_split & $FFFF
-        jsr kw_only
+        jsl kw_only_l
         lda #$0000              ; t1 = sep (0: whitespace)
         sta t1
         sta t1+2
@@ -854,29 +892,29 @@ ss_split:
         cmp #2
         bcc @kwsep
         lda #1
-        jsr mt_arg
+        jsr fc_arg
         bra @sep
 @kwsep: lda #MT_FIRST+J_SEP
-        jsr kw_get
+        jsl kw_get_l
         bcc @max
 @sep:   lda t0+2
         bne @ssep
         lda t0
         cmp #C_NONE
         beq @max
-@ssep:  jsr str_t0
+@ssep:  jsr fc_str_t0
         bcs @sok
         lda t0
         sta err_a
         lda t0+2
         sta err_a+2
         ldx #e_mustnone & $FFFF
-        jmp ts_raise
+        jml ts_raise_l
 @sok:   ldy #4
         lda [t0],y
         bne @sne
         ldx #e_emptysep & $FFFF
-        jmp ts_raise
+        jml ts_raise_l
 @sne:   lda t0
         sta t1
         lda t0+2
@@ -885,12 +923,12 @@ ss_split:
         cmp #3
         bcc @kwmax
         lda #2
-        jsr mt_arg
+        jsr fc_arg
         bra @mx
 @kwmax: lda #MT_FIRST+J_MAXSPLIT
-        jsr kw_get
+        jsl kw_get_l
         bcc @go
-@mx:    jsr bi_int
+@mx:    jsl bi_int_l
         lda m0+2
         bmi @go                 ; negative: all
         bne @big
@@ -900,8 +938,8 @@ ss_split:
 @big:   lda #$FFFE
 @mset:  sta f:ss_n
 @go:    lda #0                  ; the result list, held
-        jsr ls_new
-        jsr gc_hold
+        jsl ls_new_l
+        jsr fc_hold
         pla
         cmp #MT_FIRST+J_RSPLIT
         beq @r
@@ -914,7 +952,6 @@ ss_split:
         jmp ss_rwsplit
 @rsep:  jmp ss_rssplit
 
-kw_split: .word MT_FIRST+J_SEP, MT_FIRST+J_MAXSPLIT, 0
 
 ; Append self[X:Y] (a new str) to the held list.
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers and the
@@ -940,9 +977,9 @@ ss_add: phx
         sta p0
         lda r0+2
         sta p0+2
-        jsr gc_hold
-        jsr ls_append
-        jsr gc_drop
+        jsr fc_hold
+        jsl ls_append_l
+        jsr fc_drop
         ply
         plx
         rts
@@ -992,7 +1029,8 @@ ss_wsplit:
         sta r0
         lda f:gc_tmp-2,x
         sta r0+2
-        jmp gc_drop
+        jsr fc_drop
+        rts
 
 ; The held list = self split at each sep (t1), at most ss_n splits.
 ss_ssplit:
@@ -1044,7 +1082,8 @@ ss_ssplit:
         sta r0
         lda f:gc_tmp-2,x
         sta r0+2
-        jmp gc_drop
+        jsr fc_drop
+        rts
 
 ; The held list = self split at runs of whitespace from the right, at
 ; most ss_n splits (the rest one piece, right-stripped), as CPython's
@@ -1095,16 +1134,17 @@ ss_rdone:
         lda f:gc_tmp-2,x
         sta r0+2
         sta t0+2
-        jsr ts_type
-        jsr sq_cells
+        jsl ts_type_l
+        jsl sq_cells_l
         pha
         lda p2
         sta p1
         lda p2+2
         sta p1+2
         pla
-        jsr cl_reverse
-        jmp gc_drop
+        jsl cl_reverse_l
+        jsr fc_drop
+        rts
 
 ; Carry set when self's character before X (p1) is whitespace.
 ; Entry A16 I16; exit A16 I16. A clobbered (X, Y kept).
@@ -1167,26 +1207,26 @@ ss_rssplit:
 ; str.join(iterable): its items (strs only) with self between them.
 ; classify-at-entry: the items are taken into a list first.
 sx_join:
-        jsr mt_one
+        jsl mt_one_l
         lda #1
-        jsr mt_arg
+        jsr fc_arg
         lda #e_joiniter & $FFFF ; (not iterable: "can only join an iterable")
         sta f:it_msg
-        jsr ts_iter_m
+        jsl ts_iter_m_l
         lda #0                  ; the items, in a list, held
-        jsr ls_new
-        jsr gc_hold
+        jsl ls_new_l
+        jsr fc_hold
         lda p0
         sta p1
         lda p0+2
         sta p1+2
         lda #1
-        jsr mt_arg
+        jsr fc_arg
         lda t0
         sta t1
         lda t0+2
         sta t1+2
-        jsr ls_extend
+        jsl ls_extend_l
         lda p1                  ; t2 = the list; each a str? the total
         sta t2
         lda p1+2
@@ -1199,8 +1239,8 @@ sx_join:
         sta t0
         lda t2+2
         sta t0+2
-        jsr ts_type
-        jsr sq_cells
+        jsl ts_type_l
+        jsl sq_cells_l
         cmp f:ss_st
         beq @sum
         bcc @sum
@@ -1214,7 +1254,7 @@ sx_join:
         iny
         lda [p2],y
         sta t0+2
-        jsr str_t0
+        jsr fc_str_t0
         bcs @ok
         lda f:ss_st
         sta err_n
@@ -1223,7 +1263,7 @@ sx_join:
         lda t0+2
         sta err_b+2
         ldx #e_joinitem & $FFFF
-        jmp ts_raise
+        jml ts_raise_l
 @ok:    ldy #4
         lda [t0],y
         clc
@@ -1245,7 +1285,7 @@ sx_join:
 @big:   lda #$FFFF
         sta f:ss_n
 @sum:   lda f:ss_n
-        jsr str_new             ; (MemoryError past the limit)
+        jsl str_new_l             ; (MemoryError past the limit)
         lda #$0000
         sta f:ss_st             ; the item
         sta f:ss_en             ; where it goes
@@ -1253,8 +1293,8 @@ sx_join:
         sta t0
         lda t2+2
         sta t0+2
-        jsr ts_type
-        jsr sq_cells
+        jsl ts_type_l
+        jsl sq_cells_l
         cmp f:ss_st
         beq @done
         bcc @done
@@ -1267,7 +1307,7 @@ sx_join:
         sta p1+2
         lda f:ss_en
         pha
-        jsr str_put
+        jsl str_put_l
         jsr ss_self
         pla
         clc
@@ -1277,8 +1317,8 @@ sx_join:
         sta t0
         lda t2+2
         sta t0+2
-        jsr ts_type
-        jsr sq_cells
+        jsl ts_type_l
+        jsl sq_cells_l
 @item:  lda f:ss_st
         asl a
         asl a
@@ -1293,7 +1333,7 @@ sx_join:
         lda [p1],y
         pha
         lda f:ss_en
-        jsr str_put
+        jsl str_put_l
         pla
         clc
         adc f:ss_en
@@ -1301,9 +1341,10 @@ sx_join:
         lda f:ss_st
         inc a
         sta f:ss_st
-        bra @put
-@done:  jsr p0_r0
-        jmp gc_drop
+        brl @put
+@done:  jsr fc_p0_r0
+        jsr fc_drop
+        rts
 
 ; str.replace(old, new[, count])
 sx_replace:
@@ -1313,13 +1354,13 @@ sx_replace:
         dec a
         sta err_n
         ldx #e_replace2 & $FFFF
-        jmp ts_raise
+        jml ts_raise_l
 @two:   cmp #5
         bcc @n
         dec a
         sta err_n
         ldx #e_replace3 & $FFFF
-        jmp ts_raise
+        jml ts_raise_l
 @n:     lda #1
         ldx #e_rarg & $FFFF
         jsr ss_str
@@ -1340,8 +1381,8 @@ sx_replace:
         cmp #4
         bcc @go
         lda #3
-        jsr mt_arg
-        jsr bi_int
+        jsr fc_arg
+        jsl bi_int_l
         lda m0+2
         bmi @go
         bne @go
@@ -1392,7 +1433,7 @@ sx_replace:
         bne @some
         jmp ss_selfr
 @some:  lda #2                  ; ss_n = len(new)
-        jsr mt_arg
+        jsr fc_arg
         ldy #4
         lda [t0],y
         sta f:ss_n
@@ -1406,14 +1447,14 @@ sx_replace:
         stz m1+2
         lda 1,s
         sta m1
-        jsr umul32
+        jsl umul32_l
         lda 3,s
         sec
         sbc mp
         pha                     ; (1,s: what is left of self)
         lda f:ss_n
         sta m1
-        jsr umul32
+        jsl umul32_l
         pla
         clc
         adc mp
@@ -1425,9 +1466,9 @@ sx_replace:
         cmp #STR_MAX+1
         bcc @fits
 @bigx:  ldx #e_memory & $FFFF
-        jmp ts_raise
-@fits:  jsr str_new
-        jsr p0_r0               ; r0: the result
+        jml ts_raise_l
+@fits:  jsl str_new_l
+        jsr fc_p0_r0               ; r0: the result
         pla
         sta m0
         pla
@@ -1439,21 +1480,21 @@ sx_replace:
         lda p0+2
         sta t2+2
         lda #2                  ; t0: new's characters
-        jsr mt_arg
+        jsr fc_arg
         lda t0
         clc
         adc #6
         sta t0
         jsr ss_self
         lda #1
-        jsr mt_arg
+        jsr fc_arg
         lda t0                  ; (mt_arg took t0: new's again after)
         sta t1
         lda t0+2
         sta t1+2
         jsr ss_sub
         lda #2
-        jsr mt_arg
+        jsr fc_arg
         lda t0
         clc
         adc #6
@@ -1529,7 +1570,8 @@ ss_poll:
         sta f:ss_pc
         and #$00FF
         bne @x
-        jmp vm_poll
+        jsl vm_poll_l
+        rts
 @x:     rts
 
 ; str.partition(sep) / rpartition: (before, sep, after) at the first /
@@ -1541,7 +1583,7 @@ sx_rpartition:
         lda #1
 ss_part:
         pha
-        jsr mt_one
+        jsl mt_one_l
         lda #1
         ldx #e_mustbe & $FFFF
         jsr ss_str
@@ -1549,7 +1591,7 @@ ss_part:
         lda [t0],y
         bne @ok
         ldx #e_emptysep & $FFFF
-        jmp ts_raise
+        jml ts_raise_l
 @ok:    lda #2                  ; (find wants the range: the whole str)
         sta bi_argc
         lda 1,s
@@ -1559,7 +1601,7 @@ ss_part:
 @r:     jsr sx_rsearch
 @got:   php                     ; the tuple, held (its items None until
         lda #3                  ; they are filled in)
-        jsr tp_new
+        jsl tp_new_l
         ldy #8
 @none:  lda #C_NONE
         sta [p0],y
@@ -1571,7 +1613,7 @@ ss_part:
         iny
         cpy #20
         bne @none
-        jsr gc_hold
+        jsr fc_hold
         plp
         bcs @found
         jsr ss_empty            ; not there
@@ -1599,7 +1641,7 @@ ss_part:
         lda #0
         jsr ss_tput
         lda #1                  ; sep: the argument
-        jsr mt_arg
+        jsr fc_arg
         lda t0
         sta r0
         lda t0+2
@@ -1608,7 +1650,7 @@ ss_part:
         jsr ss_tput
         jsr ss_self             ; after: self[where + len(sep):]
         lda #1
-        jsr mt_arg
+        jsr fc_arg
         ldy #4
         lda [t0],y
         clc
@@ -1629,13 +1671,15 @@ ss_part:
         sta r0
         lda f:gc_tmp-2,x
         sta r0+2
-        jmp gc_drop
+        jsr fc_drop
+        rts
 
 ; r0 = a new empty str.
 ss_empty:
         lda #0
-        jsr str_new
-        jmp p0_r0
+        jsl str_new_l
+        jsr fc_p0_r0
+        rts
 
 ; The held tuple's item at +8+A = r0 / = self.
 ; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
@@ -1673,21 +1717,21 @@ sx_splitlines:
         dec a
         sta err_n
         ldx #e_slargs & $FFFF
-        jmp ts_raise
+        jml ts_raise_l
 @n:     lda #$0000              ; ss_n: keep the ends?
         sta f:ss_n
         lda bi_argc
         cmp #2
         bcc @go
         lda #1
-        jsr mt_arg
-        jsr ts_truth
+        jsr fc_arg
+        jsl ts_truth_l
         beq @go
         lda #$0001
         sta f:ss_n
 @go:    lda #0
-        jsr ls_new
-        jsr gc_hold
+        jsl ls_new_l
+        jsr fc_hold
         jsr ss_self
         ldx #$0000              ; X: the line's start
         txy
@@ -1732,7 +1776,8 @@ sx_splitlines:
         sta r0
         lda f:gc_tmp-2,x
         sta r0+2
-        jmp gc_drop
+        jsr fc_drop
+        rts
 
 ; Carry set when A breaks a line (splitlines).
 ; Entry A16 I16; exit A16 I16, A kept.
@@ -1754,10 +1799,10 @@ ss_isbreak:
 
 ; str.zfill(width)
 sx_zfill:
-        jsr mt_one
+        jsl mt_one_l
         lda #1
-        jsr mt_arg
-        jsr bi_int
+        jsr fc_arg
+        jsl bi_int_l
         jsr ss_self
         jsr ss_width            ; A = the padding (0: self)
         bne @pad
@@ -1765,7 +1810,7 @@ sx_zfill:
 @pad:   pha
         clc
         adc m1
-        jsr str_new
+        jsl str_new_l
         jsr ss_self
         pla
         sta m0                  ; zeros to add
@@ -1796,7 +1841,8 @@ sx_zfill:
         jsr ss_putc
         inx
         bra @rl
-@x:     jmp p0_r0
+@x:     jsr fc_p0_r0
+        rts
 
 ; The character A at Y of the new str p0; Y on one.
 ; Entry A16 I16; exit A16 I16. A clobbered.
@@ -1842,7 +1888,7 @@ ss_width:
 @zero:  lda #$0000
         rts
 @big:   ldx #e_memory & $FFFF
-        jmp ts_raise
+        jml ts_raise_l
 
 ; str.ljust(width[, fillchar]) / rjust / center
 sx_ljust:
@@ -1857,35 +1903,35 @@ ss_just:
         pha                     ; 1,s: 0 left, 1 right, 2 center
         ldx #1
         ldy #2
-        jsr mt_range
+        jsl mt_range_l
         lda #' '                ; the fill character
         sta f:ss_n
         lda bi_argc
         cmp #3
         bcc @w
         lda #2
-        jsr mt_arg
-        jsr str_t0
+        jsr fc_arg
+        jsr fc_str_t0
         bcs @s
         lda t0
         sta err_a
         lda t0+2
         sta err_a+2
         ldx #e_fillchr & $FFFF
-        jmp ts_raise
+        jml ts_raise_l
 @s:     ldy #4
         lda [t0],y
         cmp #1
         beq @c1
         ldx #e_fill1 & $FFFF
-        jmp ts_raise
+        jml ts_raise_l
 @c1:    ldy #6
         lda [t0],y
         and #$00FF
         sta f:ss_n
 @w:     lda #1
-        jsr mt_arg
-        jsr bi_int
+        jsr fc_arg
+        jsl bi_int_l
         jsr ss_self
         jsr ss_width
         bne @pad
@@ -1912,7 +1958,7 @@ ss_just:
         lda f:ss_en
         clc
         adc m1
-        jsr str_new
+        jsl str_new_l
         jsr ss_self
         ldy #$0000              ; left fill, self, the right fill
         lda f:ss_st
@@ -1934,7 +1980,8 @@ ss_just:
         tax
         jsr @fill
         pla
-        jmp p0_r0
+        jsr fc_p0_r0
+        rts
 @fill:  cpx #$0000
         beq @fx
         lda f:ss_n
@@ -1956,22 +2003,3 @@ ss_just:
         iny
         rts
 
-e_argstr: .byte "TypeError: ",1,"() argument ",5," must be str, not ",2,0
-e_rarg: .byte "TypeError: replace() argument ",5," must be str, not ",2,0
-e_mustbe: .byte "TypeError: must be str, not ",2,0
-e_mustnone: .byte "TypeError: must be str or None, not ",2,0
-e_substr: .byte "ValueError: substring not found",0
-e_emptysep: .byte "ValueError: empty separator",0
-e_splitargs: .byte "TypeError: ",1,"() takes at most 2 arguments (",5," given)",0
-e_slargs: .byte "TypeError: splitlines() takes at most 1 argument (",5," given)",0
-e_replace2: .byte "TypeError: replace() takes at least 2 positional arguments (",5," given)",0
-e_replace3: .byte "TypeError: replace() takes at most 3 arguments (",5," given)",0
-e_withtype: .byte "TypeError: ",1," first arg must be str or a tuple of str, not ",2,0
-e_withtuple: .byte "TypeError: tuple for ",1," must only contain str, not ",2,0
-e_joinitem: .byte "TypeError: sequence item ",5,": expected str instance, ",3," found",0
-e_joiniter: .byte "TypeError: can only join an iterable",0
-e_strip: .byte "TypeError: strip arg must be None or str",0
-e_stripl: .byte "TypeError: lstrip arg must be None or str",0
-e_stripr: .byte "TypeError: rstrip arg must be None or str",0
-e_fill1: .byte "TypeError: The fill character must be exactly one character long",0
-e_fillchr: .byte "TypeError: The fill character must be a unicode character, not ",2,0

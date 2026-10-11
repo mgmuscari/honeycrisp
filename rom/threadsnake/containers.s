@@ -75,7 +75,10 @@ IT_REVLIST = 11             ; a = the list, b = the next index + 1
 IT_RDICT   = 12             ; a = the dict, b = the next entry + 1, c = its size then
 IT_RDVALUES = 13            ; as IT_RDICT, giving the values
 IT_RDITEMS = 14             ; as IT_RDICT, giving (key, value) tuples
-IT_N       = 15
+IT_GEN     = 15             ; a generator (TY_GEN, gens.s): a = its frame
+                            ; (0: finished), b = the next running one, c =
+                            ; its code, d = next()'s default while resumed
+IT_N       = 16
 
 ; A = the heap type (TY_*) of t0, with p2 = t0; or $FFFF when t0 is not
 ; a heap object (an int, a name or an immediate).
@@ -96,11 +99,7 @@ ts_type:
 
 ; r0 = p0.
 ; Entry A16 I16; exit A16 I16. A clobbered.
-p0_r0:  lda p0
-        sta r0
-        lda p0+2
-        sta r0+2
-        rts
+p0_r0:  LEAF_P0_R0
 
 ; m0 = len(t0) (32 bits), carry set; carry clear when t0 has no len().
 ; Entry A16 I16; exit A16 I16. A, X, Y, p2, m1, mp clobbered (t0 kept).
@@ -172,8 +171,11 @@ ts_iter:
 ts_iter_m:
         jsr ts_type
         cmp #TY_ITER
-        beq @self
-        cmp #TY_RANGE
+        beq @self0
+        cmp #TY_GEN
+        bne @ngen
+@self0: brl @self
+@ngen:  cmp #TY_RANGE
         bne @nrg
         brl @range
 @nrg:   ldx #IT_LIST
@@ -293,6 +295,7 @@ it_next: .word nx_range & $FFFF, nx_seq & $FFFF, nx_seq & $FFFF
         .word nx_dict & $FFFF, nx_dict & $FFFF, nx_enum & $FFFF
         .word nx_zip & $FFFF, nx_revseq & $FFFF, nx_revlist & $FFFF
         .word nx_rdict & $FFFF, nx_rdict & $FFFF, nx_rdict & $FFFF
+        .word nx_gen & $FFFF
         .assert * - it_next = IT_N * 2, "an iterator kind without a next"
 
 ; range: a is the value, until it reaches stop (from either side).
@@ -454,7 +457,9 @@ it_names: .word ty_rangeit & $FFFF, ty_listit & $FFFF, ty_tupleit & $FFFF
         .word ty_dvalit & $FFFF, ty_ditemit & $FFFF, ty_enum & $FFFF
         .word ty_zip & $FFFF, ty_reversed & $FFFF, ty_listrevit & $FFFF
         .word ty_rdictit & $FFFF, ty_rdvalit & $FFFF, ty_rditemit & $FFFF
+        .word ty_generator & $FFFF
         .assert * - it_names = IT_N * 2, "an iterator kind without a name"
+ty_generator: .byte "generator",0
 ty_enum: .byte "enumerate",0
 ty_zip: .byte "zip",0
 ty_reversed: .byte "reversed",0
@@ -1123,6 +1128,7 @@ seq_binary:
         bne @cat
         lda f:bin_inpl
         beq @cat
+        jsr gen_iadd            ; (a generator: gens.s)
         jsr t0_p1               ; list += iterable: extend it, in place
         jsr ls_extend
         jmp p1_r0
@@ -2036,9 +2042,13 @@ is_same:
         rts
 
 ; r0 = t0 in t1 / t0 not in t1.
-bin_in: jsr ts_contains
+bin_in: lda #PL_IN               ; (a generator: prelude.s's, gens.s)
+        jsr gen_in
+        jsr ts_contains
         jmp ret_bool
 bin_notin:
+        lda #PL_NOTIN
+        jsr gen_in
         jsr ts_contains
         jmp ret_notbool
 

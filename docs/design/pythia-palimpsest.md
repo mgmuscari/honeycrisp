@@ -1,0 +1,371 @@
+# Pythia and Palimpsest: full control, a structured agent
+
+**Status:** DRAFT · **Weight:** hard · **Test command:** `cargo test --release --workspace` (with `roms/` present)
+
+## Situation
+
+Pythia (`src/slot/pythia.rs`, `src/slot/pythia/http.rs`, `src/pythia_host.rs`;
+design `docs/inquiry/ai-card.md`) is the AI card in slot 4:
+- **The card:** registers at `$C0C0`, a 2 KB mailbox page mapped at
+  `$C800` (`reg::PAGE`), a framed protocol (`op::PROMPT`, `AGENT`, `RESULT`,
+  `PROPOSE`, `HISTORY_READ`…), capabilities (`CAP_INPUT`, `CAP_DMA`…), a KILL
+  key and an audit log.
+- **The agent loop** (`agent()` in `http.rs`, about 220 lines) operates
+  Applesoft or any program through the keyboard. It looks at a screenshot,
+  reads the text page and the Applesoft program over `READ_MEM`, asks the
+  model for one JSON action, proposes it, waits for the driver's verdict, and
+  repeats.
+- **The driver** is 6502 code the host places in RAM (`pythia_host.rs`:
+  the input hook at `$0300`, the queue, `grant`, `DECLARE`).
+- **The design's rule** (§4, Maddy, 2026-10-06): "There is no 'run arbitrary
+  code'". Every action is mediated by a policy checked against what it
+  physically touches, because screen text could steer the model.
+
+Threadsnake makes a far better target than keystrokes. Pythia could run code,
+evaluate expressions and read the program's state directly, instead of typing
+and reading the screen.
+
+Maddy's direction (2026-10-10):
+- Palimpsest gives Pythia **full control** of the computer.
+- Pythia gets a well-structured agent loop and state machine for working with
+  Palimpsest.
+- The card support is written in Threadsnake (Python) to keep ROM small.
+- It interleaves with the Threadsnake slices from T2.
+- **Always full control:** no per-session grant. KILL and the audit log stay.
+
+## Proposal
+
+### P1. The agent as a state machine (Rust only, independent of Threadsnake)
+
+`agent()` becomes an explicit machine in a new
+`src/slot/pythia/machine.rs`, driven by the existing worker thread:
+
+```
+Idle -> Observe -> Think -> Act -> Await -> Observe -> ... -> Done | Failed | Interrupted
+```
+
+- **Observe:** builds an `Observation`. That's whatever the profile provides:
+  a screenshot, the text page, the Applesoft listing and state, and in P4
+  Threadsnake's state.
+- **Think:** one model call. An empty or invalid reply goes back to Observe
+  with a retry note in the history, as today's loop does: a fresh look, and
+  one step of the budget spent. The machine counts retries; `max_steps` is
+  the only limit.
+- **Act:** turns the parsed `Step` into card proposals.
+- **Await:** waits for verdicts, with the rewind and turned-back rules of
+  today's loop as transitions.
+- **Wait:** `wait n` waits up to n s, or until the target settles
+  (`Profile::settled`, polled every 50 ms after 250 ms): Keyboard, the
+  screen unchanged for a second; Applesoft, its KSW hook waiting for a key;
+  Palimpsest, at once. Never while a drive motor runs (`Env::busy`,
+  mailbox #79, #88). That signal is the emulator's (the host reads the
+  IWM's enable line, `System::drive_busy`; a 3.5" drive's own motor flag
+  stays up once GS/OS has used it, so it isn't used, #92); a real card
+  has no such input and falls back to the stillness rule.
+- **Interrupted:** on cancel or KILL. Cancel is checked at every transition
+  and before each proposal, and verdict waits poll it rather than blocking
+  for 60 s, so nothing more is proposed after a cancel or KILL. This is P1's
+  one intended behaviour change; today's loop checked only after the model
+  call. An interrupted session ends with an ERROR whose cause is
+  `CANCELLED` (not quietly, as P1 first had it), so the host hears the end
+  and hands input back (mailbox #28). On the host, the card's KILLED bit is
+  the one truth: the pump reports `Killed` whoever fired it, and the
+  keyboard and mouse feeds drop what's queued.
+
+The **profile** (a trait) holds what differs between targets: the system
+prompt and the action schema, how to observe (settling, the screenshot if
+any, and everything shown of the target), and how the target's own steps
+parse and execute (keys, peek and poke today; exec, eval, state and look in
+P4), each returning an outcome: record a history line, rewind, or retry with
+a note. The machine keeps the steps every target shares (done, note, patch,
+revise, wait) and the turned-back-done rule, which reads only the
+observation's blocking error, worded by the profile. A new profile needs no change to the machine.
+Two profiles exist today, `Applesoft` and `Keyboard` (src/slot/pythia/profile.rs);
+`Palimpsest` comes in P4.
+
+Every transition is logged, both to the agent panel and in a `transitions`
+record that tests can read. Behaviour is unchanged: every `tests/ai_card.rs`
+test passes as it is.
+
+### P2. Card protocol: execute and evaluate
+
+Two new action kinds a backend can propose (`Action` in `pythia.rs`):
+- `EXEC { source }`: run Threadsnake statements in the session's globals.
+- `EVAL { source }`: evaluate an expression and return its repr.
+
+Their verdicts carry a result frame: the captured output, the expression's
+repr, and an error line if one was raised (CPython's last line).
+`STATE` is a new request the backend makes. The driver answers with:
+- the names in the session's globals and the type of each (values summarised
+  to a byte budget)
+- the last output
+- the display mode and the text page as text
+
+The audit log records every EXEC and EVAL (its hash, length and verdict)
+before it runs. KILL stops a running exec through the same path as Ctrl-C,
+and sets the card's `KILLED` flag as today.
+
+As built (T2, after U3):
+- **Encoding.** PROPOSE kinds 7 EXEC and 8 EVAL (`len16`, then the
+  source) and 9 STATE. None needs a capability: full control. The driver
+  answers with RESULT as for every proposal; for EXEC and EVAL its data is
+  an `ExecResult` (three fields, each `len16` and bytes: the output, the
+  repr, the error line), for STATE the state as text.
+- **Audit.** When the card posts an EXEC or EVAL it logs `Code { seq,
+  kind, len, hash }` (FNV-1a of the source) beside `Proposed`; AUDIT_READ
+  shows it as kind 10. The verdict follows as for every proposal.
+- **KILL in full control always resets** (mailbox #5 R1, #9, #39). Code
+  can mask the keyboard (`while True: poke(0xC010, 0)`), and in full
+  control it can write anything the driver can (a forged ack, its own
+  RESULT), so no software signal from the machine can be trusted. The
+  card sets a sticky `code_posted` the first time it posts an EXEC, EVAL
+  or STATE; only an external /RST clears it, and the mediated profiles
+  never set it. A KILL with `code_posted` set pulls /RES after a short
+  grace (`KILL_RESET_TICKS`, a quarter second, for the driver's
+  cooperative stop to print KeyboardInterrupt), whatever is pending
+  (`SlotCard::reset_line`; the emulator samples it once a frame, marked
+  NOT-FROM-SCHEMATIC), and logs `KillReset`. A reset the card caused
+  leaves `KILLED` (and `code_posted`) latched; only an external /RST
+  (Ctrl-Reset, power) clears them.
+- **The cost:** a KILL cold-starts Threadsnake: the session's globals
+  are lost. Ctrl-C stays the cooperative stop that keeps them.
+
+### P3. The driver, in Threadsnake: a `pythia` module
+
+The driver is Threadsnake source in ROM bank `$FC`, compiled once, when it's
+first used (`import pythia`, or the `pythia()` builtin). It isn't compiled at
+boot, so boot time doesn't grow. It drives the card with `peek`/`poke` on
+`$C0C0`-`$C0CF` and the mailbox at `$C800`.
+
+- `pythia.serve()` is the full-control loop: wait for a proposal, then run it
+  and send the result (EXEC through a new `exec(source, globals)` builtin,
+  EVAL through `eval(source, globals)`, STATE through `pythia.state()`).
+  Output is captured through T1's capture buffer.
+- `pythia.ask(prompt)` gives a plain completion, as `op::GENERATE` does
+  today.
+- `pythia.agent(goal)` starts the agent on this machine, and `serve()`
+  hands it control.
+- New native builtins: `exec`, `eval`, and `compile`, which `exec` and `eval`
+  need. They tail-call the compiled code, as T1's prelude does: no VM
+  re-entry.
+
+**Errors before T3.** Until exceptions exist, an error in agent code
+abandons to `>>>`. While a Pythia session is attached, the REPL's error path
+(`vm_discard`'s callers) reports the error line to the card as the EXEC's
+result, and then re-enters `pythia.serve()` instead of prompting. One native
+hook, removed in T3, when `serve()` wraps each exec in `try`/`except`.
+Its sites are tagged `; T3-HOOK` in the source (mailbox #53):
+`ts_err_end`'s branch, `ts_err_begin`'s `py_errat`, `ts_resume`
+(repl.s); `py_report`, and the `py_inexec` set in `<py>`'s EXEC/EVAL
+(pythia.s); `py_inexec`'s clears in `op_pydone` and `vm_poll` (vm.s) and
+in `ts_vmreset`/`ts_init` (repl.s); `CU_PYDONE`, `cp_pyflag`, `OP_PYDONE`
+and the EVAL's repr wrapping (defs.s, compiler.s). `vm_poll`'s read of
+the card's `KILLED` bit is not part of it.
+
+As built (T2, after U3; `rom/threadsnake/pythia.s`, in bank `$FC`):
+- **Loading.** `pythia()` compiles the driver source (in `$FC`) the
+  first time and returns its namespace: a function with attributes,
+  `pythia().serve()`, `.ask(prompt)`, `.agent(goal)`, `.state()`
+  (`import pythia` waits for T6's modules). The driver's functions are
+  closures of one loader function, so nothing it needs is a global that
+  `run()` would clear. Its natives are one hidden builtin, `<py>(op,
+  ...)`: the mailbox (wait for a frame, send a request, with the CRC),
+  the session, EXEC/EVAL, the result frame, the globals.
+- **Builtins.** `exec(source)` and `eval(source)` (a str, or a code
+  object) and `compile(source, filename, mode)`, in `$FC`. exec and
+  eval tail-call the compiled code (a code object as `tc_fn`: `vm_tail`
+  runs it with no arguments), never re-entering the VM. They run in the
+  session's globals; a globals dict is refused until T6 (a pinned
+  deviation).
+- **A session** selects the card in `$C02D` (slot 4 is the mouse's
+  firmware on a IIgs) and puts `$C02D` back as it found it when the
+  session ends: at `>>>` (Ctrl-C, an error in the driver's own code),
+  and when `ask()` or `agent()` returns. While it runs, `vm_poll` reads
+  the card's `KILLED` bit at every jump and call, so a KILL stops any
+  code as Ctrl-C does (KeyboardInterrupt), even code that masks the
+  keyboard; the card then resets the machine (P2).
+- **EXEC/EVAL.** Their code is compiled with a closing `PYDONE`. From
+  `<py>(EXEC)` to it, what the code prints is shown and also copied to a
+  2,000-byte capture, and an error in it (its compile included) is its
+  result: `ts_err_end`'s one hook sends the RESULT (output, error line)
+  from the capture and starts `serve()` again (prelude.s's `<reserve>`
+  as a new base frame). KeyboardInterrupt never does (`vm_poll` clears
+  the hook first). T3's `try`/`except` replaces the hook.
+- **STATE** is `state()`'s, as fields (`StateResult`, mailbox #63): the
+  count of globals and of those given, each given one's name, type and
+  repr, then the last EXEC's output (500 bytes at most), the display mode
+  and the text page's 24 rows, each a `len16` and its bytes, so nothing
+  a program prints can pass for another section. The reprs are native
+  (`<py>(PY_REPR)`, calls.s `ts_brepr`): cut at 60 characters, ending
+  `...`, they run no code and stop a deep list at its 60th level. The
+  globals that don't fit in the frame are left out (the count says how
+  many).
+- **Attach (mailbox #54).** The host starts the driver without typing:
+  `SlotCard::request_attach` sets the card's `ATTACH` register (`$A`,
+  b0; any write takes it). At `>>>` the REPL's GETLN reads keys through
+  a KSW hook (bridge.s `br_attkey`) that, while no key waits, selects
+  slot 4 for an instant, looks for the card's ID and `ATTACH`, and puts
+  `$C02D` back. On a request it takes it, empties the type-ahead and
+  ends the line; `ts_repl` drops the line and starts prelude.s's
+  `<reserve>` (the ROM's own driver, loaded if need be; rebinding
+  `pythia` doesn't intercept it). A request made while a program runs
+  waits for `>>>`. KILLED hides it; a reset drops it. The user's Ctrl-C
+  wins: `serve()` takes `ATTACH` as it starts, and the session's end at
+  `>>>` takes it again, so a request made during a session doesn't
+  restart it (mailbox #62). The prompt selects slot 4 once as it starts,
+  to see whether a Pythia is there, and only then once a frame (at VBL's
+  start), so a card inserted while `>>>` waits is seen at the next
+  prompt. `serve()` returns when its session ends (the last TOKENS, or
+  an ERROR), back to `>>>` with `$C02D` as found; every session, a
+  follow-up's too, starts by attach from there (mailbox #74).
+- **KILL and the agent's keys (mailbox #72, #77).** KEYIN, the one
+  routine that takes a key from the type-ahead queue (palimpsest.s, in
+  both builds), takes it, then looks at slot 4: if a Pythia is there
+  (its ID, looked at each time, so a card inserted at any moment counts)
+  and KILLED, the key goes, and so does the rest of the queue. So no
+  queued key is taken after a KILL, whoever reads keys: the REPL, the
+  monitor, a future `input()`. The keyboard's own keys are KEYIN's as
+  ever. `vm_poll` checks KILLED before it takes a Ctrl-C from the queue.
+- **30 s per EXEC (mailbox #61).** `serve()` can't answer while an EXEC
+  or EVAL runs, so `vm_poll` counts its frames (VBL starts, while
+  `py_inexec`) and at 1,800 stops it with `TimeoutError: the exec ran
+  past 30 s and was stopped`, which is its result; `serve()` carries on.
+  The gate is `py_inexec`, a T3-HOOK: T3 gives the limit its own.
+
+### P4. The Palimpsest profile (Rust)
+
+- **Observation:** a STATE request instead of screenshot reading. The
+  screenshot remains available as an action (`look`) for graphics.
+- **Actions:** `exec`, `eval`, `state`, `look`, `key` (a fallback through the
+  keyboard queue), `note`/`patch` (the notebook, as today), `done`.
+- **Prompt:** written for a Python REPL on a 1987 machine. It names the
+  `iigs` builtins, the deviations that matter (31-bit ints, no floats yet)
+  and the ROM's own documentation strings.
+- **Launcher and CLI:** `--agent-palimpsest` (and a launcher choice) boots
+  the 256 KB Palimpsest, attaches the card and starts the profile.
+
+As built (after P3; `src/slot/pythia/palimpsest.rs`):
+- **Actions:** exec, eval, state, and look (only with vision: mailbox #64),
+  plus the machine's wait, note, patch, revise and done. There is no `key`:
+  `serve()` can't answer while an EXEC runs, so driving a running program
+  (a game, input()) is a later design (mailbox #61). The prompt says an
+  exec or eval has 30 seconds.
+- **Not done yet:** the prompt names the deviations and peek, poke, run
+  and monitor, but not the ROM's own documentation strings.
+
+### P5. The mouse (Maddy, 2026-10-10)
+
+The card already has `Action::MouseTo { x, y, button }` (kind 6, CAP_INPUT),
+but nothing carries it out and the system prompt says the agent "cannot …
+use the mouse". P5 finishes it end to end:
+- **Driver (`pythia_host.rs`).** A verdicted MouseTo steers the pointer with
+  `Machine::mouse_to` (absolute, in framebuffer pixels). Button edges are
+  queued and delivered one per mouse report, as the web build's
+  `mouse_button` queue does (the fix that made double-clicks reach the
+  Finder). The mediated policy for Applesoft/Keyboard stays as it is:
+  MouseTo needs CAP_INPUT, as KEY_INJECT does.
+- **Agent actions,** in the Keyboard profile (and Palimpsest's in P4):
+  `move x y`, `click x y`, `double x y`, `drag x1 y1 x2 y2`, `down`/`up`,
+  in the coordinates of the screenshot the model sees (the frame with
+  scanlines doubled). Only the picture counts: a point in the border
+  (outside x 32-671, y 32-431) is refused with a note naming those bounds,
+  which the prompt states too. The Applesoft profile doesn't offer the
+  mouse: outside super hi-res a MOUSE_TO can't place the pointer. The profile converts to framebuffer pixels. Each one
+  expands to MouseTo proposals with the right button sequence and the frame
+  gaps a guest needs (a double-click inside the Finder's double-click time).
+- **Observation:** where the guest's pointer is (`Machine::guest_pointer`)
+  in the same coordinates, so the model can see where it pointed. The
+  prompt drops "cannot use the mouse" and says what a click is for (menus,
+  icons, buttons, windows).
+- **Tests:** unit tests for the coordinate mapping and the button sequences.
+  With roms/ present, a scripted session on GS/OS (ROM 01 and
+  gsos604_System.Disk.po) clicks System.Disk to select it, double-clicks to
+  open its window, and opens a menu; the screen shows each.
+
+### Order, interleaved with T2
+
+1. **P1 runs in parallel with T2 U1-U2.** It touches only Rust files under
+   `src/slot/pythia/`; a second implementer commits with explicit paths.
+2. **P2 and P3 follow T2 U3 (closures),** because the driver uses functions
+   and dicts.
+3. **P4 follows P3.**
+4. **In T3,** the error hook gives way to `try`/`except`.
+
+## Consequences
+
+- **Accepted risk, written down:** in Palimpsest mode the model runs
+  arbitrary code without per-action checks. Text on screen or in program
+  output could steer it into running harmful code. Maddy accepted this on
+  2026-10-10. What limits the damage:
+  - The ROM is read-only.
+  - There are no disk writes in Tier 1.
+  - KILL always works.
+  - The audit log records every exec.
+  - The Applesoft and Keyboard profiles keep the mediated policy unchanged.
+  - Full control applies only with the Palimpsest profile and Palimpsest's
+    driver.
+  - Code planted by pokes in one session (the prelude table, an interrupt
+    handler) can stand in for the driver in the next session started
+    without a reset. KILL or a reset clears it, and the audit log still
+    records every EXEC. The panel says so when a session starts in such a
+    machine ("continuing in a machine the agent had full control of",
+    mailbox #59).
+  - It also gives up the ai-card review's KILL history quarantine
+    (finding #6): planted code can survive /RST and ring KEEP, because in
+    Palimpsest mode the code-equivalent capability is always granted
+    (mailbox #5 R3).
+- **Hardware uncertainty (the card's /RES):** on a real IIgs the $FFFC
+  vector pull and the first opcode at $00:D000 need /RES to return the
+  language card to ROM reads. That is believed true (the Mega II and FPI
+  as on a IIe) but not checked against a schematic; the emulator's reset
+  does it (mailbox #9). `drive_busy` is likewise emulator-only
+  (NOT-FROM-SCHEMATIC): the host reads the IWM, and no slot signal carries
+  it.
+- **P1 changes no behaviour except the one named in P1** (cancel and KILL
+  checked at every transition). It's a refactor: every existing ai_card
+  test and agent behaviour stays as it is, and the transitions record is
+  added, not substituted.
+- **No VM re-entry:** `exec`, `eval` and the driver loop follow Threadsnake's
+  rule. Python never runs inside a native helper.
+- **KILL beats everything:** a running exec, a busy `serve()`, and the error
+  hook all stop on KILL: within a frame for cooperative code (the driver's
+  `KILLED` check), within a quarter second for any code (the card's
+  reset). The card shows `KILLED`.
+- **ROM:** the driver lives in `$FC` as source, not as code in `$FE`.
+- **The web build is untouched.** Pythia on the web is increment 2's,
+  through `fetch`.
+
+## Verification
+
+1. **P1:** the whole `tests/ai_card.rs` suite passes unchanged. New unit tests
+   drive the machine with a scripted backend (canned replies, no network):
+   - the transition sequence for a two-step session
+   - an invalid reply goes back to Observe (a fresh look, with the retry note
+     in the next request) and spends a step
+   - cancel goes to Interrupted
+   - KILL goes to Interrupted with nothing more proposed, and a verdict wait
+     sees it within one poll interval
+2. **P2 and P3,** in the emulator, with a scripted backend:
+   - EXEC `x = 6*7` then EVAL `x` gives `42`
+   - STATE lists `x: int`
+   - an EXEC that raises returns the error line, and `serve()` carries on
+   - KILL during `while True: pass` stops it
+   - the audit log holds each exec
+3. **P4:** a scripted session (the model's replies canned) defines a
+   function, calls it, and reads the result through STATE. A live test
+   (ignored by default) gives a real model the goal "define fib and print
+   fib(15)".
+4. **Every Threadsnake test** passes, and the web parity check still holds.
+
+## Open
+
+- **Pythia on the 128 KB build:** none. Without Threadsnake, the existing
+  Applesoft and Keyboard profiles apply.
+- **Out of scope:** Pythia on the web (increment 2); writing to disk;
+  toolbox calls from Threadsnake.
+- **When `input()` arrives** (mailbox #65), it must (a) read through
+  plain `BR_GETLN`, never `BR_GETLNP`, so a program waiting for input can
+  never be attached into, and (b) raise `EOFError: EOF when reading a
+  line` inside an EXEC or EVAL (CPython with no stdin), since `serve()`
+  can't answer meanwhile. Driving a running program (games, `input()`)
+  is a later design.

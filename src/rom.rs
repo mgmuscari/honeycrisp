@@ -23,6 +23,8 @@ rom_files!(
     "threadsnake/objects.s",
     "threadsnake/gc.s",
     "threadsnake/vm.s",
+    "threadsnake/calls.s",
+    "threadsnake/gens.s",
     "threadsnake/builtins.s",
     "threadsnake/containers.s",
     "threadsnake/slices.s",
@@ -30,13 +32,17 @@ rom_files!(
     "threadsnake/methods.s",
     "threadsnake/dicts.s",
     "threadsnake/sets.s",
-    "threadsnake/strings.s",
     "threadsnake/iters.s",
     "threadsnake/seam.s",
+    // bank $FC
+    "threadsnake/strings.s",
+    "threadsnake/pythia.s",
+    "threadsnake/seam_fd.s",
     // bank $FD
     "threadsnake/lexer.s",
     "threadsnake/compiler.s",
     "threadsnake/comprehensions.s",
+    "threadsnake/closures.s",
     "threadsnake/prelude.s",
 );
 
@@ -176,8 +182,9 @@ mod tests {
         assert_eq!(rom[FF + 0xFDED], 0x4C, "COUT entry is a JMP");
     }
 
-    /// Threadsnake spans two code banks: the lexer and compiler in $FD,
-    /// everything else in $FE, joined by the long veneers in seam.s.
+    /// Threadsnake spans three code banks: the lexer and compiler in $FD,
+    /// the str methods in $FC, everything else in $FE, joined by the long
+    /// veneers in seam.s.
     #[test]
     fn the_compiler_runs_from_its_own_bank() {
         let img = assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF).unwrap();
@@ -187,13 +194,22 @@ mod tests {
         for s in ["vm_push", "ts_alloc", "ts_raise", "op_list_append", "ts_alloc_l"] {
             assert_eq!(img.symbols[s] >> 16, 0xFE, "{s}");
         }
+        // the str methods: bank $FC (mailbox #17, #18), entered through $FE's thunks
+        for s in ["sx_split", "ss_self", "sx_split_l", "ss_isspace_l", "bi_exec", "py_driver", "py_report"] {
+            assert_eq!(img.symbols[s] >> 16, 0xFC, "{s}");
+        }
+        for s in ["sxv_split", "str_new_l", "ts_truth_l"] {
+            assert_eq!(img.symbols[s] >> 16, 0xFE, "{s}");
+        }
     }
 
     /// Code in one bank names another bank's label only through a long
     /// operand (jsl/jml, f:) or as an immediate: a jsr/jmp, a branch, an
     /// absolute data operand or a .word dispatch entry would land in its own
     /// bank instead. The assembler ignores bank bits there, so this checks.
-    /// And an error message (e_*) lives in $FE, where ts_raise reads it.
+    /// And an error message (e_*) lives in $FE, where ts_raise reads it, and
+    /// no X or Y immediate is a $FC address ($FE's routines that take a
+    /// pointer there read it with DBR = $FE).
     #[test]
     fn threadsnake_never_names_another_banks_label_short() {
         let img = assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF).unwrap();
@@ -223,6 +239,17 @@ mod tests {
                         bad.push(format!("{name}:{}: {}  (a message outside $FE)", n + 1, raw.trim()));
                     }
                 }
+                // A $FC address in X or Y: $FE's routines that take a pointer
+                // there (ts_raise, ts_puts, kw_only) read it with DBR = $FE.
+                // ($FC code's own data pointers in A, read by $FC code or
+                // long, are fine.)
+                if let (Some(imm), true) = (operand.strip_prefix('#'), ["ldx", "ldy"].contains(&mn.as_str())) {
+                    for ident in imm.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|s| !s.is_empty()) {
+                        if label_bank(ident) == Some(0xFC) {
+                            bad.push(format!("{name}:{}: {}  (a $FC address in X or Y)", n + 1, raw.trim()));
+                        }
+                    }
+                }
                 if operand.is_empty() || ["jsl", "jml"].contains(&mn.as_str()) || operand.starts_with(['#', '[']) || operand.starts_with("f:") {
                     continue;
                 }
@@ -239,6 +266,27 @@ mod tests {
             }
         }
         assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    /// $FC's copies of $FE's leaf routines (strings.s fc_*) come from one
+    /// source (defs.s LEAF_*): both instances assemble to the same bytes,
+    /// up to the next label (mailbox #33).
+    #[test]
+    fn leaf_routines_are_the_same_in_both_banks() {
+        let img = assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF).unwrap();
+        let mut globals: Vec<u32> = img.symbols.iter().filter(|(k, _)| !k.contains('@')).map(|(_, &v)| v).collect();
+        globals.sort();
+        let span = |at: u32| -> &[u8] {
+            let next = globals.iter().copied().find(|&v| v > at).unwrap();
+            let off = (at - ROM_BASE) as usize;
+            &img.bytes[off..off + (next - at) as usize]
+        };
+        for (fe, fc) in [("gc_hold", "fc_hold"), ("gc_drop", "fc_drop"), ("mt_arg", "fc_arg"), ("p0_r0", "fc_p0_r0"),
+            ("ret_bool", "fc_ret_bool"), ("str_tp2", "fc_str_tp2")] {
+            let (a, b) = (img.symbols[fe], img.symbols[fc]);
+            assert_eq!((a >> 16, b >> 16), (0xFE, 0xFC), "{fe}, {fc}");
+            assert_eq!(span(a), span(b), "{fe} and {fc}");
+        }
     }
 
     #[test]
@@ -399,6 +447,145 @@ mod tests {
         type_line(&mut m, "");
         let s: Vec<String> = screen(&m).iter().map(|l| l.trim_end().to_string()).collect();
         assert!(s.iter().any(|l| l == "'four'"), "{s:#?}");
+    }
+
+    /// Mailbox #77: KEYIN takes a queued key, then keeps it only if a
+    /// Pythia in slot 4 isn't KILLED, so whoever reads keys (here the
+    /// monitor's GETLN), no queued key is taken after a KILL at any of
+    /// 1,500 instruction offsets. `300:EA` and a Return queued at `*`.
+    fn monitor_kill_sweep(rom: Vec<u8>, from_repl: bool) {
+        use crate::slot::pythia::{backend::Echo, Pythia, KILL_KEY};
+        use crate::cpu::Bus;
+        let mut m = Machine::new(rom, 18);
+        run(&mut m, 120);
+        if from_repl {
+            type_line(&mut m, "monitor()");
+        }
+        let line = b"300:EA\r";
+        for k in 0..1500u32 {
+            m.sys.mem.fast[0x300] = 0;
+            m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Echo::default()))));
+            let tail = m.sys.read(KEYQ_TAIL as u32) as u16;
+            for (i, &c) in line.iter().enumerate() {
+                m.sys.write((KEYQ_BUF + (tail + i as u16) % 16) as u32, c);
+            }
+            let head0 = m.sys.read(KEYQ_HEAD as u32) as u16;
+            m.sys.write(KEYQ_TAIL as u32, ((tail + line.len() as u16) % 16) as u8);
+            for _ in 0..k {
+                m.cpu.step(&mut m.sys);
+            }
+            let taken = (m.sys.read(KEYQ_HEAD as u32) as u16 + 16 - head0) % 16;
+            let sel = m.sys.mem.slotromsel;
+            m.sys.write(0x00_C02D, sel | 0x10);
+            m.sys.write(0x00_C0C9, KILL_KEY);
+            m.sys.write(0x00_C02D, sel);
+            run(&mut m, 5);
+            assert_eq!(m.sys.read(KEYQ_HEAD as u32), m.sys.read(KEYQ_TAIL as u32), "k={k}: the queue is dropped");
+            let landed = m.sys.mem.fast[0x300] == 0xEA;
+            assert!(!landed || taken == line.len() as u16, "k={k}: {taken} taken, yet the line ran");
+            if !landed {
+                let sc = screen(&m);
+                let typed = sc.iter().rev().find(|l| l.starts_with('*')).unwrap()[1..].trim_end_matches(['`', ' ', '_']).len();
+                assert!(typed as u16 <= taken, "k={k}: {taken} taken before the KILL, {typed} landed");
+            }
+            type_line(&mut m, ""); // (the user's Return ends what was typed)
+        }
+    }
+
+    #[test]
+    fn no_queued_key_reaches_the_monitor_after_kill() {
+        monitor_kill_sweep(image().unwrap(), true);
+    }
+
+    #[test]
+    fn no_queued_key_reaches_the_128k_monitor_after_kill() {
+        monitor_kill_sweep(image_128k().unwrap(), false);
+    }
+
+    /// Mailbox #77: a card inserted while >>> already waits is looked for
+    /// at each key, so its KILL drops the queue too.
+    #[test]
+    fn a_card_inserted_at_a_waiting_prompt_is_killed_too() {
+        use crate::slot::pythia::{backend::Echo, Pythia, KILL_KEY};
+        use crate::cpu::Bus;
+        let mut m = boot();
+        run(&mut m, 120);
+        m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Echo::default()))));
+        let sel = m.sys.mem.slotromsel;
+        m.sys.write(0x00_C02D, sel | 0x10);
+        m.sys.write(0x00_C0C9, KILL_KEY);
+        m.sys.write(0x00_C02D, sel);
+        for (i, &c) in b"print(6*7)\r".iter().enumerate() {
+            m.sys.write(KEYQ_BUF as u32 + i as u32, c);
+        }
+        m.sys.write(KEYQ_TAIL as u32, 11);
+        run(&mut m, 30);
+        assert_eq!(m.sys.read(KEYQ_HEAD as u32), m.sys.read(KEYQ_TAIL as u32), "dropped");
+        let s = screen(&m);
+        assert!(!s.iter().any(|l| l.contains("print") || l.trim() == "42"), "{s:#?}");
+    }
+
+    /// Mailbox #71 A3: a generator runs in the dispatch loop, so a
+    /// 500-deep `yield from` chain takes no more native stack than a
+    /// 5-deep one (the lowest S seen in Threadsnake's banks).
+    #[test]
+    fn a_deep_yield_from_chain_keeps_the_native_stack_flat() {
+        use crate::cpu::Bus;
+        let lowest = |depth: u32| -> u16 {
+            let mut m = boot();
+            run(&mut m, 120);
+            for l in ["def c(n):", "    if n:", "        yield from c(n - 1)", "    else:", "        yield 7", ""] {
+                type_line(&mut m, l);
+            }
+            let line = format!("x=list(c({depth}))\r"); // (the queue holds 15)
+            for (i, &b) in line.as_bytes().iter().enumerate() {
+                m.sys.write(KEYQ_BUF as u32 + i as u32, b);
+            }
+            m.sys.write(KEYQ_TAIL as u32, line.len() as u8);
+            let mut low = u16::MAX;
+            for n in 0..20_000_000u32 {
+                m.cpu.step(&mut m.sys);
+                if (0xFC..=0xFE).contains(&m.cpu.pbr) {
+                    low = low.min(m.cpu.s);
+                }
+                if n % 100_000 == 0 && m.sys.read(KEYQ_HEAD as u32) == m.sys.read(KEYQ_TAIL as u32)
+                    && screen(&m).iter().rev().find(|l| l.starts_with(">>>")).is_some_and(|l| l.trim_end_matches(['`', ' ']) == ">>>") {
+                    break;
+                }
+            }
+            type_line(&mut m, "x");
+            assert_eq!(reply(&m, "x"), ["[7]"], "depth {depth}");
+            low
+        };
+        assert_eq!(lowest(5), lowest(500));
+    }
+
+    /// Mailbox #7 T2-a: an error inside a generator finishes it, so the
+    /// next resume (at the next prompt) is StopIteration.
+    #[test]
+    fn a_generator_that_raised_is_finished() {
+        let mut m = boot();
+        run(&mut m, 120);
+        for l in ["def g():", "    yield 1", "    1 // 0", "", "x = g()", "next(x)"] {
+            type_line(&mut m, l);
+        }
+        assert_eq!(reply(&m, "next(x)"), ["1"]);
+        type_line(&mut m, "next(x)");
+        assert_eq!(reply_text(&m, "next(x)"), "ZeroDivisionError: integer division or modulo by zero");
+        type_line(&mut m, "next(x)");
+        assert_eq!(reply(&m, "next(x)"), ["StopIteration"]);
+    }
+
+    #[test]
+    fn a_decorator_line_starts_a_block() {
+        let mut m = boot();
+        run(&mut m, 120);
+        type_line(&mut m, "@print");
+        assert!(screen(&m).iter().any(|l| l.starts_with("... ")), "{:#?}", screen(&m));
+        type_line(&mut m, "def f(): pass");
+        type_line(&mut m, "");
+        let s: Vec<String> = screen(&m).iter().map(|l| l.trim_end().to_string()).collect();
+        assert!(s.iter().any(|l| l.starts_with("<function f")), "{s:#?}");
     }
 
     #[test]

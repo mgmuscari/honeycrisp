@@ -4,6 +4,7 @@
 //!   cargo run --release --example tsrun -- -e 'LINE' [FRAMES]   (type a line)
 //! TS_TORTURE=1 collects at every allocation (Repl::torture).
 //! TS_TRACE=N traces the first N instructions after the line is queued.
+//! TS_BOOT=1 prints the frames from power-on to the >>> prompt.
 use honeycrisp::cpu::Bus;
 use honeycrisp::threadsnake::{screen, Repl};
 
@@ -12,6 +13,16 @@ fn main() {
     let (line, src) = if a[1] == "-e" { (a[2].clone(), None) } else { ("run()".to_string(), Some(std::fs::read_to_string(&a[1]).unwrap())) };
     let fi = if a[1] == "-e" { 3 } else { 2 };
     let frames: u64 = a.get(fi).map_or(3000, |s| s.parse().unwrap());
+    if std::env::var("TS_BOOT").is_ok() {
+        let mut m = honeycrisp::machine::Machine::new(honeycrisp::rom::image().unwrap(), 18);
+        for f in 1..=600 {
+            m.run_frame();
+            if screen(&m).iter().any(|l| l.starts_with(">>>")) {
+                println!("[boot: {f} frames]");
+                return;
+            }
+        }
+    }
     if let Ok(n) = std::env::var("TS_BOOT_TRACE") {
         boot_trace(n.parse().unwrap());
         return;

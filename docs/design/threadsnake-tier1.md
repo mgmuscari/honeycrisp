@@ -90,7 +90,93 @@ measurement.
   Generator expressions come with them.
 - **Decorators:** `@f` applied to `def` (and to `class` in T4).
 
+#### T2 plan (2026-10-10, after T1's review)
+
+The units, in order. Each is RED -> GREEN -> commit, as in T1:
+
+1. **T1's two carried fixes.**
+   - Compile-time folding of int unary and binary operators on literal
+     operands, as CPython's AST optimizer does. Results past 31 bits stay
+     runtime errors. Then `{8 + 0, 1 << 6}` prints in CPython's order.
+   - A specific compile error when an expression needs more stack cells than
+     `CO_STACK` can hold, replacing "the program is too big to compile".
+     Calls nested inside calls then fail with a message that says why.
+     Pinned.
+2. **Arguments.**
+   - defaults, keyword arguments, keyword-only parameters, `*args`,
+     `**kwargs`
+   - `*`/`**` at call sites, in CPython's binding order, with CPython's
+     TypeError texts
+   - `lambda`, which also adds `:` to the ternary stop set
+   - T1's "keyword arguments to Python functions" deviation goes away.
+3. **Closures.**
+   - cells, LOAD_DEREF/STORE_DEREF, `nonlocal`
+   - names resolve through `cp_cmap`, so a comprehension's hidden target is
+     captured as a cell
+   - slice 1's closure rejection and its deviation entries (including the
+     recursive nested helper) go away
+4. **Decorators** on `def`. As built: any expression (PEP 614), values
+   taken top to bottom before the function is made, applied bottom to
+   top, the name bound once (`cp_decorated`); a line starting with `@`
+   opens a block at the REPL. `@` as an operator waits for T4 (a pinned
+   deviation), and so does `@` before `class`.
+5. **Generators.**
+   - `yield` and `yield from` (the return value passed through), generator
+     expressions, `next()`, `send()`.
+   - A generator is a suspended heap frame, resumed in the dispatch loop,
+     never by re-entering the VM.
+   - The GC marks a suspended frame's cells up to `FR_SP`, because it's off
+     the `vm_fp` chain.
+   - The generator iterator kind is non-native in `it_natv`. Every native
+     consumer that meets one goes through `ts_next`'s third outcome to a
+     bytecode path: a prelude function by tail call (`list`, `tuple`,
+     `sum`, `min`/`max`, `sorted`, `zip`, `enumerate`, `join`, `any`/`all`,
+     unpacking, `in`).
+   - `close()`/`throw()` need T3; they get a pinned deviation until then.
+   - As built (`rom/threadsnake/gens.s`): a generator is its own heap type
+     (TY_GEN, laid out as an iterator of kind IT_GEN, so it has methods);
+     the resumer saves where its yield comes back, and the mode (for,
+     next, next with a default, yield from's SEND) says what the end
+     does; a generator function's RETURNs are GENRETs (cp_finish), so
+     no hot path tests for one. Consumers decide at entry: a builtin or
+     method with a generator among its iterables is sent, arguments as
+     they are, to a prelude function (`<via>` drains and calls the
+     original; `<any>`, `<all>`, `<zip>`, `<enumerate>` are lazy; tables
+     `bi_genpl`, `MK_GEN`); an opcode calls one in its place (`in`,
+     unpacking, `*g`, `+=`), its operands moved up into CO_STACK's two
+     spare cells. A generator expression is its own `<genexpr>`
+     function (`cp_genexp`), its first iterable evaluated outside.
+   - Boot: 49 frames before U5b, 76 with the generator helpers in the
+     boot prelude (3c17346, measured; its message gave only the "before"),
+     50 since #78: each helper is compiled the first time a decision
+     point needs it (gens.s `gn_load`, before anything is held, #81),
+     its function made natively from the def's code object, so no
+     bytecode runs. The decision is made at run time, so a first use
+     from inside `exec()` or `eval()` is covered the same way
+     (`gen_lazy_exec.py`).
+6. **`map`, `filter` and `iter(callable, sentinel)`,** as prelude
+   functions.
+7. **Limits, deviations, torture,** as in T1's U10.
+
+Acceptance (the design's T2 row) also requires:
+- 1,000 suspended generators survive a collection;
+- `[lambda: i for i in range(3)]` matches CPython;
+- every T1 consumer gives CPython's output over a generator.
+
+Process, from T1's review:
+- The mailbox file and its "applied through #N" acknowledgements from the
+  first minute.
+- The resource limits (`nice`, `-j4`/`--test-threads=4`, one heavy job
+  through a shared lock, `ulimit -t`) in every agent's brief.
+- `roms/` linked in the verifier's exports.
+- Measured by wall clock.
+
 ### T3. Exceptions
+
+- **T3-0, first (mailbox #85):** bank `$FE` ended T2 at 55,491 bytes, past
+  the 55 KB line. Before T3 adds to it, move `iters.s`'s builtins to
+  `$FC` as their own unit, with the THUNK and LONG macros and the Banks
+  rules (#31), benchmarks before and after.
 
 - `try`/`except`/`else`/`finally`, `raise`, `raise … from`, `assert`.
 - Every error slice 1 prints becomes a real exception object of CPython's
@@ -104,8 +190,10 @@ measurement.
   (`<detach>`), and every error message (`ts_err_begin`) puts back every
   detached list: a native `finally`. Once exceptions are catchable that
   is wrong, since a raise caught inside a key must not restore the outer
-  sort. Either each `ds_list` entry records the frame (`vm_depth`) that
-  detached it and the unwinder restores only the entries it unwinds, or
+  sort. Either each `ds_list` entry records the frame (`vm_fp`, not
+  `vm_depth`: a generator's frame has a different depth at each resume,
+  so a depth can't name a frame; mailbox #73) that detached it and the
+  unwinder restores only the entries it unwinds, or
   T3 rewrites `<sort>` with try/finally and deletes the mechanism.
 
 ### T4. Classes
@@ -130,6 +218,18 @@ measurement.
   nested `str()` works. The capture shares bank `$04` with the compiler, so
   a `__repr__` that calls `run()` (or, in T6, imports) while a capture is
   open stops with a SystemError rather than compile over it.
+- **STATE's bounded repr (from Pythia P3, mailbox #63):** `calls.s`
+  `ts_brepr` prints natively into the capture's last 60 bytes and leaves
+  by resetting S (`br_cut`), so it can never run a frame: an instance
+  with `__repr__` shows there as `<Class object>`, and anything T4 adds to
+  what printing leaves behind (a capture region) goes in `br_cut` too.
+  If `__repr__` frames ever run during a capture, `ts_brepr` must save
+  and restore `cap_n` and `TSF_CAPTURE` (mailbox #69).
+- **Restarts through CALL_EX (from T2, mailbox #17 U2-c):** CALL_EX
+  rewrites its stack cells in place (the list becomes the arguments'
+  tuple at `bi_base`+4, `calls.s`), so a T4 restart of a builtin called
+  through it must accept that shape, and the restart record's X is
+  CALL_EX's operand length, not `bi_rs_set`'s hard-coded 2.
 - **Inside native loops:** the same instance check is in `ts_binary`'s
   generic path, because `ts_eq` and `ts_cmp` call it from native loops
   (`seq_lex`, `seq_eq`, sorting) where no opcode handler is involved. There
@@ -253,9 +353,9 @@ since T1 (mailbox #22, #31).
 | Bank | Holds | DBR while its code runs |
 |---|---|---|
 | `$FF` | Palimpsest: reset, the monitor, the disk boot, the Apple II entry points, the vectors; `bridge.s` at `$FF:F000` | 0, as Palimpsest's 8-bit code expects |
-| `$FE` | Threadsnake's runtime: `repl.s`, `objects.s`, `gc.s`, `vm.s`, `builtins.s`, `containers.s`, `slices.s`, `hash.s`, `methods.s`, `dicts.s`, `sets.s`, `strings.s`, `iters.s`, and the `$FE` half of `seam.s` | `$FE` |
-| `$FD` | Threadsnake's lexer and compiler: `lexer.s`, `compiler.s`, `comprehensions.s` (the compiling half; its append opcodes run in `vm.s`), and the `$FD` half of `seam.s` | `$FD` |
-| `$FC` | empty (a signature) | |
+| `$FE` | Threadsnake's runtime: `repl.s`, `objects.s`, `gc.s`, `vm.s`, `calls.s`, `builtins.s`, `containers.s`, `slices.s`, `hash.s`, `methods.s`, `dicts.s`, `sets.s`, `iters.s`, and the `$FE` side of `seam.s` | `$FE` |
+| `$FD` | Threadsnake's lexer and compiler: `lexer.s`, `compiler.s`, `comprehensions.s` (the compiling half; its append opcodes run in `vm.s`), `closures.s` (scope resolution), and `seam_fd.s` | `$FD` |
+| `$FC` | the str methods: `strings.s` (T2, mailbox #17/#18); Pythia's driver and `exec`/`eval`/`compile`: `pythia.s` (P3); with the `$FC` side of `seam.s` | `$FC` |
 
 - **Crossings.** Code in one bank reaches the other only through the long
   veneers in `seam.s`: `jsl` to a stub in the callee's bank that pushes the
@@ -284,12 +384,37 @@ since T1 (mailbox #22, #31).
   bank's label, since the assembler ignores bank bits there, and no `e_*`
   outside `$FE`), and `the_compiler_runs_from_its_own_bank`.
 - **Cost:** the veneers' stack bytes take one level of unary nesting (887
-  minus signs, was 888). Runtime is unchanged: the VM never crosses.
-- **The next move,** when `$FE` fills again, is another self-contained
-  layer behind veneers of its own, into `$FC`. The methods and their
-  helpers (`methods.s` through `iters.s`) are the likely one; they call
-  the core often, so their veneers will cost time where the compiler's
-  don't.
+  minus signs, was 888). The VM itself never crosses; a str method's call
+  does, and its cost is in the `$FC` paragraph below.
+- **`$FC`: the str methods (T2).** `strings.s` calls 27 of `$FE`'s
+  routines, each through a long veneer in `seam.s` (`X_l`: DBR set, `jsr`,
+  DBR back, `rtl`; a tail `jmp X` became `jsl X_l` + `rts`, so nothing
+  strands a veneer frame; `ts_truth_l` hands Z back in A). `mt_tab`'s
+  entries name `$FE` thunks (`sxv_*`) that `jsl` the methods' long entries
+  in `$FC`. Its messages and the keyword list `kw_only` reads stay in
+  `$FE`; the lint also refuses a `$FC` address as an immediate (a pointer
+  `$FE` code would read with DBR = `$FE`). Cost (frames, before/after):
+  3,000 `s.split()` 842/932, 2,000 rounds of three str methods 413/433;
+  while, for, calls and 3,000 `l.append` unchanged (319, 127, 240, 241).
+  It moved 3.6 KB out of `$FE`.
+- **Rules for code in `$FC`** (mailbox #31):
+  - Whoever resumes the VM sets DBR = `$FE` itself: `ts_raise` and
+    `ts_repl` do, and so must T3's handler resume and any path out of
+    `ts_frame_needed`.
+  - `$FC` code keeps no state outside the native stack, except what
+    `ts_abandon` resets or what is set again at every entry; new state of
+    that kind goes on `ts_abandon`'s list.
+  - The leaf routines it needs in its loops are instances of one source
+    (`defs.s` `LEAF_*`), checked byte for byte (rom.rs).
+- **The hot core never crosses banks:** the VM, `dicts.s`, `hash.s`,
+  `ts_next` and the `IT_*` table stay in `$FE`; T6's module dicts depend on
+  it. The next candidates are cold, per-call layers (the builtins of
+  `iters.s`), and new cold code is born in `$FC`: P3's
+  `exec`/`eval`/`compile` glue, T5's formatting, T6's ProDOS reader and
+  import machinery.
+- **Before the next move,** THUNK and LONG macros (as `defs.s`'s) replace
+  the hand-written stubs in `seam.s`, so a move is a list, not ninety
+  edits.
 - **Shadowing:** on a ROM 03 board, `$C035` bit 5 clear shadows text page 2
   (`$0800-$0BFF`, Threadsnake's direct page and stack) into 1 MHz memory.
   Palimpsest writes `$28` (mailbox #33). With a 256 KB ROM the emulator
@@ -367,8 +492,8 @@ Per slice, the RED test that starts it, and its acceptance:
 - **Module dicts make `LOAD_GLOBAL` much slower** (over 25%). Then globals
   need a cache, such as a per-code-object global slot cache, before T6
   merges.
-- **Bank `$FE` passes 56 KB before T6.** Then the language doesn't all fit in
-  ROM, and disk-loaded code becomes part of the design.
+- **Banks `$FC`-`$FE` fill before T6.** Then the language doesn't all fit
+  in ROM, and disk-loaded code becomes part of the design.
 - **The dunder-as-frame rule can't express something** (for example
   `sorted(key=…)` calling user code from native sorting). Then those builtins
   are written as bytecode-driven loops, the same way `str()` of an instance

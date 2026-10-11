@@ -35,7 +35,13 @@ ts_init:
         ldx #s_small & $FFFF    ; too little RAM: the monitor, as before
         jsr ts_puts
         jmp bi_monitor
-@ram:   jsr hp_init
+@ram:   jsr hp_init             ; (A: the RAM's banks)
+        lda #$0000              ; (no Pythia session)
+        sta f:py_live
+        sta f:py_inexec  ; T3-HOOK
+        sta f:py_attreq
+        sta f:vm_gens           ; (no generator runs)
+        sta f:vm_gens+2
         jsr nm_init
         jsr ts_prelude_run
         lda #TS_MAGIC
@@ -46,20 +52,19 @@ ts_repl:
         tcs
         phk                     ; DBR = $FE, whoever came here
         plb
-        stz vm_fp
-        stz vm_fp+2
-        jsr gc_tmp_clear        ; what an error abandoned
-        jsr vm_discard          ; (the program's frames are gone)
-        lda #$FFFF              ; (no builder runs: hash.s)
-        sta f:ht_hbase
-        lda ts_flags
-        and #$FFFF-TSF_COMPILING-TSF_CAPTURE
-        sta ts_flags
+        jsr ts_vmreset
+        jsr py_atprompt         ; (a Pythia session KILLed: its ack)
         stz rp_len              ; a new statement
         stz rp_block
         ldx #s_prompt & $FFFF
 @read:  jsr ts_puts
-        jsl BR_GETLN            ; X = the length
+        jsl BR_GETLNP           ; X = the length (the bridge: the card may
+        lda f:py_attreq         ; ask for its driver meanwhile, mailbox #54)
+        beq @line
+        lda #$0000              ; it did: the line goes, serve()
+        sta f:py_attreq
+        jmp ts_serve
+@line:
         cpx #RP_LINE_MAX+1
         bcc @short
 @drop:  jsl BR_RDKEY            ; GETLN stopped at its buffer's end: the
@@ -104,15 +109,19 @@ ts_repl:
         M16
         iny
         sty rp_len
-        lda rp_block            ; does a block start here?
-        bne @more
+        lda rp_block            ; does a block start here? (a ':' last,
+        bne @more               ; or a decorator first)
         lda rp_q
         and #$00FF
         cmp #':'
+        beq @blk
+        lda f:rp_src
+        and #$00FF
+        cmp #'@'
         bne @run
-        inc rp_block
+@blk:   inc rp_block
 @more:  ldx #s_more & $FFFF
-        bra @read
+        brl @read
 @run:   lda #rp_src & $FFFF
         sta p1
         lda #^rp_src
@@ -124,11 +133,155 @@ ts_repl:
         jsr vm_run
         brl ts_repl
 
+; No program runs: no frames, no holds, no builder, no compile or
+; capture going on (the prompt, and pythia.s's serve() again).
+; Entry A16 I16; exit A16 I16. A, X, Y, t0, t1, p2 clobbered.
+ts_vmreset:
+        stz vm_fp
+        stz vm_fp+2
+        jsr gc_tmp_clear        ; what an error abandoned
+        jsr vm_discard          ; (the program's frames are gone)
+        lda #$FFFF              ; (no builder runs: hash.s)
+        sta f:ht_hbase
+        lda ts_flags
+        and #$FFFF-TSF_COMPILING-TSF_CAPTURE-TSF_PRELUDE-TSF_PYCAP
+        sta ts_flags
+        lda #$0000              ; (no Pythia EXEC runs)
+        sta f:py_inexec  ; T3-HOOK
+        rts
+
+; After an error in a Pythia EXEC's code, its result sent (pythia.s
+; py_report): the error's newline, then serve() again, unless the card
+; was KILLed (then >>>, and the card resets the machine). Never returns.
+ts_resume:  ; T3-HOOK
+        phk
+        plb
+        lda #10
+        jsr ts_putc
+        lda f:py_live
+        beq @repl
+        M8
+        lda f:PY_STATUS
+        M16
+        lsr a
+        bcc ts_serve
+@repl:  jmp ts_repl
+; serve(): prelude.s's <reserve>() as the base frame (it loads the driver
+; the first time). Never returns.
+ts_serve:
+        lda #ts_stack
+        tcs
+        jsr ts_vmreset
+        lda f:pl_tab+PL_RESERVE*4
+        sta t0
+        lda f:pl_tab+PL_RESERVE*4+2
+        sta t0+2
+        ldy #FN_CODE
+        lda [t0],y
+        sta p0
+        iny
+        iny
+        lda [t0],y
+        sta p0+2
+        lda #RECURSION_LIMIT
+        sta vm_limit
+        jsr vm_run
+        jmp ts_repl
+
+; At >>>: a Pythia session ends (Ctrl-C, an error in serve()'s own code,
+; a KILL). The card hears it (CANCEL, so the host reports the end rather
+; than waiting out a timeout: mailbox #52), and $C02D is put back as the
+; session found it (slot 4 is the mouse's firmware on a IIgs: #38).
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+py_atprompt:
+        lda f:py_live
+        beq @x
+        M8
+        lda f:PY_IOSEL          ; (the window: slot 4's)
+        lda #0                  ; page 0: the request
+        sta f:PY_DEV+3
+        M16
+        ldx #6
+@h:     lda f:py_cancel,x
+        sta f:PY_MBOX,x
+        dex
+        dex
+        bpl @h
+        M8
+        lda #3                  ; CANCEL
+        sta f:PY_DEV+2
+        lda f:$00CFFF           ; (the $C800 window back to the ROM: #93)
+        lda #0                  ; and an attach asked for meanwhile is
+        sta f:PY_DEV+$A         ; taken: the user's Ctrl-C wins (#62)
+        lda f:py_c2d
+        sta f:$00C02D
+        M16
+        lda #$0000
+        sta f:py_live
+@x:     rts
+; CANCEL's frame: seq, op 3, flags (header version 1), no payload, the
+; empty payload's CRC ($FFFF).
+py_cancel: .word $FFFF, $1003, 0, $FFFF
+
+; The character A into the Pythia EXEC's capture (pythia.s), if there is
+; room: PY_CAP characters are kept.
+; Entry A16 I16; exit A16 I16. All registers and p2 kept.
+py_putc:
+        phy
+        pha
+        lda p2+2
+        pha
+        lda p2
+        pha
+        lda f:pl_tab+PL_PYBUF*4
+        sta p2
+        lda f:pl_tab+PL_PYBUF*4+2
+        beq @x
+        sta p2+2
+        ldy #4
+        lda [p2],y              ; its length
+        cmp #PY_CAP
+        bcs @x
+        inc a
+        sta [p2],y
+        clc
+        adc #5                  ; (the new character's offset)
+        tay
+        lda 5,s
+        M8
+        sta [p2],y
+        M16
+@x:     pla
+        sta p2
+        pla
+        sta p2+2
+        pla
+        ply
+        rts
+
+; A = the Pythia EXEC capture's length.
+; Entry A16 I16; exit A16 I16. Y, p2 clobbered.
+py_caplen:
+        lda f:pl_tab+PL_PYBUF*4
+        sta p2
+        lda f:pl_tab+PL_PYBUF*4+2
+        beq @x
+        sta p2+2
+        ldy #4
+        lda [p2],y
+@x:     rts
+
 ; Compile and run prelude.s (its <name>s lex as names), which hands its
 ; functions to <prelude> (pl_tab); then the globals it bound go, so a
 ; program starts with the builtins alone.
 ; Entry A16 I16; exit A16 I16. Everything clobbered.
 ts_prelude_run:
+        ldx #PL_N*4-2           ; (pl_tab: nothing yet, nor pythia.s's)
+        lda #$0000
+@z:     sta f:pl_tab,x
+        dex
+        dex
+        bpl @z
         lda ts_flags
         ora #TSF_PRELUDE
         sta ts_flags
@@ -190,6 +343,8 @@ ts_native:
         tcd
         phk
         plb                     ; DBR = $FE
+        lda #$0000              ; (not folding: seam.s ts_fold_l)
+        sta f:fo_s
         rts
 
 s_prompt: .byte ">>> ",0
@@ -206,7 +361,15 @@ s_more: .byte "... ",0
 ; Entry A16 I16 (I16 needed: X is the message). Never returns.
 ts_raise:
         MX16
-        phk                     ; DBR = $FE: the message is read here, from
+        lda f:fo_s              ; folding a constant: not an error yet, but
+        beq @raise              ; run time's (seam.s ts_fold_l)
+        tcs
+        lda #$0000
+        sta f:fo_s
+        plb
+        sec
+        rtl
+@raise: phk                     ; DBR = $FE: the message is read here, from
         plb                     ; whichever bank raised (seam.s)
         lda f:bin_inpl          ; (the message may name "+=": keep that)
         beq @plain
@@ -286,9 +449,14 @@ ts_abandon:
         lda #ts_stack
         tcs
         phx
+; ...and the native state alone, the native stack left as it is (gens.s
+; gen_opcall: an op handing its work to a prelude function).
+; Entry A16 I16; exit A16 I16. A clobbered (X, Y kept).
+ts_clear_native:
         lda #$0000
         sta f:gc_tmpn
         sta f:rp_head
+        sta f:py_brep
         sta f:bin_inpl
         sta f:rs_op
         sta f:bi_kwc
@@ -311,6 +479,11 @@ ts_err_begin:
         lda ts_flags
         and #$FFFF-TSF_CAPTURE
         sta ts_flags
+        lda f:py_inexec           ; (a Pythia EXEC's error: its line starts (T3-HOOK)
+        beq @np                 ; here in the capture)
+        jsr py_caplen
+        sta f:py_errat
+@np:
         phx                     ; (sorts in progress: their items go
         phy                     ; back; X, Y kept for the callers)
         jsr vm_discard
@@ -321,7 +494,10 @@ ts_err_begin:
 ; End an error message: newline, back to the prompt.
 ; Entry A16 I16. Never returns.
 ts_err_end:
-        lda #10
+        lda f:py_inexec           ; an error in a Pythia EXEC's code: its (T3-HOOK)
+        beq @plain              ; result (pythia.s), then serve() again
+        jml py_report
+@plain: lda #10
         jsr ts_putc
         jmp ts_repl
 
@@ -376,14 +552,23 @@ op_gt:  .byte ">",0
 op_ge:  .byte ">=",0
 
 e_memory: .byte "MemoryError",0
-e_manyargs: .byte "SyntaxError: a call has more than 252 arguments (Threadsnake's limit until Tier 2)",0
-e_closure: .byte "SyntaxError: closures are not supported yet ('",1,"' is a local of an enclosing function)",0
+e_locals: .byte "SyntaxError: a function has more than 255 local variables (Threadsnake's limit)",0
+e_freevars: .byte "SyntaxError: a function uses more than 127 free variables (Threadsnake's limit)",0
+e_cellvars: .byte "SyntaxError: a function has more than 127 variables its inner functions use (Threadsnake's limit)",0
+e_nesting: .byte "SyntaxError: functions nest more than 52 deep (Threadsnake's limit)",0
+e_stackcells: .byte "SyntaxError: an expression needs more than 252 stack cells (Threadsnake's limit)",0
+e_nonlocal_mod: .byte "SyntaxError: nonlocal declaration not allowed at module level",0
+e_nonlocal_none: .byte "SyntaxError: no binding for nonlocal '",1,"' found",0
+e_nonlocal_param: .byte "SyntaxError: name '",1,"' is parameter and nonlocal",0
+e_nonlocal_global: .byte "SyntaxError: name '",1,"' is nonlocal and global",0
+e_nonlocal_before: .byte "SyntaxError: name '",1,"' is assigned to before nonlocal declaration",0
 e_star2: .byte "SyntaxError: multiple starred expressions in assignment",0
 e_targets: .byte "SyntaxError: too many chained assignment targets (more than 32)",0
 e_capcompile: .byte "SystemError: compiling during a capture",0
 e_held: .byte "SystemError: too many objects held",0
 e_longline: .byte "SyntaxError: line too long (more than 253 characters)",0
 e_interrupt: .byte "KeyboardInterrupt",0
+e_timeout: .byte "TimeoutError: the exec ran past 30 s and was stopped",0
 e_names: .byte "MemoryError: too many names",0
 e_toolong: .byte "MemoryError: the program is too big to compile",0
 e_overflow: .byte "OverflowError: integer out of range (31 bits)",0
@@ -399,6 +584,11 @@ e_parens: .byte "SyntaxError: too many nested parentheses",0
 e_break: .byte "SyntaxError: 'break' outside loop",0
 e_continue: .byte "SyntaxError: 'continue' not properly in loop",0
 e_return: .byte "SyntaxError: 'return' outside function",0
+e_yieldout: .byte "SyntaxError: 'yield' outside function",0
+e_yieldlist: .byte "SyntaxError: 'yield' inside list comprehension",0
+e_yieldset: .byte "SyntaxError: 'yield' inside set comprehension",0
+e_yielddict: .byte "SyntaxError: 'yield' inside dict comprehension",0
+e_yieldgen: .byte "SyntaxError: 'yield' inside generator expression",0
 e_dupparam: .byte "SyntaxError: duplicate argument '",1,"' in function definition",0
 e_indent: .byte "IndentationError: unexpected indent",0
 e_dedent: .byte "IndentationError: unindent does not match any outer indentation level",0
@@ -406,6 +596,7 @@ e_toodeep: .byte "IndentationError: too many levels of indentation",0
 e_compiler_depth: .byte "RecursionError: maximum recursion depth exceeded during compilation",0
 e_recursion: .byte "RecursionError: maximum recursion depth exceeded",0
 e_name: .byte "NameError: name '",1,"' is not defined",0
+e_freeunb: .byte "NameError: cannot access free variable '",1,"' where it is not associated with a value in enclosing scope",0
 e_unbound: .byte "UnboundLocalError: cannot access local variable '",1,"' where it is not associated with a value",0
 e_notcallable: .byte "TypeError: '",2,"' object is not callable",0
 e_binop: .byte "TypeError: unsupported operand type(s) for ",4,": '",2,"' and '",3,"'",0
@@ -450,9 +641,13 @@ ts_putc:
         phx                     ; the bridge returns COUT's 8-bit X
         pha
         lda ts_flags
-        and #TSF_CAPTURE
+        bit #TSF_CAPTURE
         bne @cap
+        bit #TSF_PYCAP          ; (a Pythia EXEC's: a copy too)
+        beq @out
         lda 1,s
+        jsr py_putc
+@out:   lda 1,s
         and #$00FF
         cmp #$000A
         bne @vis
@@ -481,5 +676,8 @@ ts_putc:
         M16
         inc cap_n
         bra @x
-@full:  ldx #e_memory & $FFFF
+@full:  lda f:py_brep            ; (a bounded repr's stop: calls.s)
+        beq @mem
+        jmp br_cut
+@mem:   ldx #e_memory & $FFFF
         jmp ts_raise

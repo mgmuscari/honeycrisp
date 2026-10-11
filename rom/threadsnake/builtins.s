@@ -9,7 +9,7 @@
 bi_table:
         .word bi_print & $FFFF, bi_len & $FFFF, bi_str & $FFFF
         .word bi_peek & $FFFF, bi_poke & $FFFF, bi_run & $FFFF
-        .word bi_monitor & $FFFF, bi_range & $FFFF, bi_list & $FFFF
+        .word bi_monitor_c & $FFFF, bi_range & $FFFF, bi_list & $FFFF
         .word bi_tuple & $FFFF, bi_slice & $FFFF, bi_dict & $FFFF
         .word bi_set & $FFFF, bi_frozenset & $FFFF, bi_hash & $FFFF
         .word bi_sorted & $FFFF, bi_reversed & $FFFF, bi_enumerate & $FFFF
@@ -20,11 +20,17 @@ bi_table:
         .word bi_keysort & $FFFF, bi_mmempty & $FFFF, bi_prelude & $FFFF
         .word bi_detach & $FFFF, bi_iter & $FFFF, bi_next & $FFFF
         .word bi_type & $FFFF, bi_fromkeys & $FFFF
+        .word bxv_exec & $FFFF, bxv_eval & $FFFF, bxv_compile & $FFFF
+        .word bxv_pythia & $FFFF, bxv_py & $FFFF  ; (pythia.s, in $FC: seam.s)
+        .word bi_orig & $FFFF, bi_isgen & $FFFF, bi_unpackerr & $FFFF
+        .word bi_ziperr & $FFFF, bi_map & $FFFF, bi_filter & $FFFF   ; (gens.s)
         .assert * - bi_table = BI_N * 2, "a builtin without a routine"
 ; Per builtin: 1 when it takes keyword arguments (methods.s kw_get).
 bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
         .byte 1, 0, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0
         .byte 0, 0, 0, 0, 0, 0, 0, 0
+        .byte 1, 1, 0, 0, 0     ; (exec, eval: pythia.s ex_go refuses them)
+        .byte 0, 0, 0, 0, 0, 0
         .assert * - bi_kwok = BI_N, "a builtin without its keyword flag"
 
 
@@ -325,6 +331,14 @@ bi_int: lda t0
 @int:   jmp int_untag0
 
 ; monitor(): to Palimpsest's * monitor (its Y command comes back).
+; monitor() as a builtin: not inside an agent's EXEC or EVAL, where no
+; key can come (mailbox #93).
+bi_monitor_c:
+        lda f:py_inexec  ; T3-HOOK
+        beq bi_monitor
+        ldx #e_monexec & $FFFF
+        jmp ts_raise
+e_monexec: .byte "RuntimeError: monitor() needs the keyboard: not inside an agent's exec",0
 bi_monitor:
         lda #$0000
         tcd
@@ -553,6 +567,8 @@ ts_typecell:
 @heap:  jsr ts_type
         cmp #TY_ITER
         beq @iter
+        cmp #TY_GEN
+        beq @iter
         cmp #TY_VIEW
         beq @view
         asl a
@@ -581,7 +597,7 @@ ty_tcells:
         .word 0, C_BUILTIN+4*BI_RANGE, 0, C_BUILTIN+4*BI_LIST, 0
         .word C_BUILTIN+4*BI_TUPLE, C_BUILTIN+4*BI_SLICE, C_BUILTIN+4*BI_DICT
         .word C_BUILTIN+4*BI_SET, C_BUILTIN+4*BI_FROZENSET, 0
-        .word C_TYPEX+4*TX_BUILTIN, 0
+        .word C_TYPEX+4*TX_BUILTIN, 0, 0, 0
         .assert * - ty_tcells = TY_N * 2, "a heap type without its type cell"
 ; Per iterator kind: its type cell (enumerate, zip and reversed are
 ; builtins).
@@ -593,7 +609,7 @@ it_tcell:
         .word C_BUILTIN+4*BI_ENUMERATE, C_BUILTIN+4*BI_ZIP
         .word C_BUILTIN+4*BI_REVERSED, C_TYPEX+4*(TX_ITER+IT_REVLIST)
         .word C_TYPEX+4*(TX_ITER+IT_RDICT), C_TYPEX+4*(TX_ITER+IT_RDVALUES)
-        .word C_TYPEX+4*(TX_ITER+IT_RDITEMS)
+        .word C_TYPEX+4*(TX_ITER+IT_RDITEMS), C_TYPEX+4*(TX_ITER+IT_GEN)
         .assert * - it_tcell = IT_N * 2, "an iterator kind without its type cell"
 
 ; The other types (C_TYPEX + 4k): their names.
@@ -646,8 +662,7 @@ bi_type:
         jmp ts_typecell
 
 ; iter(x): an iterator over x (itself, for an iterator). iter(f,
-; sentinel) needs a call per item, from bytecode: Tier 2, a pinned
-; deviation.
+; sentinel): a generator calling f until it gives the sentinel (gens.s).
 bi_iter:
         ldx #1
         ldy #2
@@ -655,8 +670,7 @@ bi_iter:
         lda bi_argc
         cmp #2
         bne @one
-        ldx #e_iter2 & $FFFF
-        jmp ts_raise
+        jmp bi_callit
 @one:   jsr bi_arg0
         jmp ts_iter
 
@@ -670,12 +684,43 @@ bi_next:
         jsr ts_type
         cmp #TY_ITER
         beq @it
+        cmp #TY_GEN
+        beq @gen
         lda t0
         sta err_a
         lda t0+2
         sta err_a+2
         ldx #e_notiter2 & $FFFF
         jmp ts_raise
+@gen:   lda t0                  ; a generator: vm_done resumes it (gens.s)
+        sta f:tc_fn
+        lda t0+2
+        sta f:tc_fn+2
+        lda #C_NONE             ; (it is sent None)
+        sta r0
+        stz r0+2
+        lda #GM_NEXT
+        ldx bi_argc
+        cpx #2
+        bne @mode
+        lda #1                  ; its default, kept in it meanwhile
+        jsr mt_arg
+        lda t0
+        sta t1
+        lda t0+2
+        sta t1+2
+        lda #0
+        jsr mt_arg              ; (t0: the generator again)
+        ldy #GN_DFLT
+        lda t1
+        sta [t0],y
+        iny
+        iny
+        lda t1+2
+        sta [t0],y
+        lda #GM_NEXTD
+@mode:  sta f:gn_mode
+        rts
 @it:    jsr ts_next
         bcs @x
         tax
@@ -749,7 +794,6 @@ bi_fromkeys:
         jmp gc_drop
 
 e_typeargs: .byte "TypeError: type() takes 1 or 3 arguments",0
-e_iter2: .byte "TypeError: iter(callable, sentinel) comes in Threadsnake Tier 2",0
 e_notiter2: .byte "TypeError: '",2,"' object is not an iterator",0
 e_stop: .byte "StopIteration",0
 
@@ -764,6 +808,8 @@ is_types:
         .byte 0, IS_ITER+IT_REVSEQ, IS_ITER+IT_ENUM, IS_ITER+IT_ZIP
         .byte 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, IS_INT, IS_BOOL
         .byte 0, 0, 0, 0, 0, 0, IS_TYPE, 0
+        .byte 0, 0, 0, 0, 0
+        .byte 0, 0, 0, 0, 0, 0
         .assert * - is_types = BI_N, "a builtin without its isinstance type"
 
 ; repr(x): a new str of what printing x's repr prints. restartable, as
@@ -1123,7 +1169,7 @@ in_ws:  cpy t2
         beq @x
         lda [p1],y
         and #$00FF
-        jsr ss_isspace
+        jsl ss_isspace_l        ; (strings.s: bank $FC)
         bcc @x
         iny
         bra in_ws

@@ -820,7 +820,7 @@ lx_operator:
         sta tk
         rts
 @other1:
-        lda #T_OTHER
+        lda #T_SLASH            ; (only a parameter list has one)
         sta tk
         rts
 @dbl:   lda [lx_pos]            ; the same character again: the doubled
@@ -884,4 +884,5 @@ lx_ops: .byte '(', T_LPAR, 0
         .byte '|', T_PIPE, T_PIPEEQ
         .byte '^', T_CARET, T_CARETEQ
         .byte '~', T_TILDE, 0
+        .byte '@', T_AT, 0
         .byte 0

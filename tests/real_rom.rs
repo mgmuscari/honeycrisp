@@ -93,6 +93,29 @@ fn rom03_boots_diagnostic_and_passes_automatic_tests() {
     diagnostic_passes("roms/rom03.bin");
 }
 
+/// Mailbox #92: idle at the Finder, no drive is busy within a few
+/// seconds (the 3.5" drive's own motor flag stays up once GS/OS has used
+/// it, so it can't be the signal).
+#[test]
+fn gsos_idle_at_the_finder_is_not_drive_busy() {
+    let Some(m) = load("roms/rom01.bin", "roms/gsos604_System.Disk.po") else { return };
+    let mut m = reaches_finder(m);
+    let mut idle = false;
+    for _ in 0..300 {
+        m.run_frame();
+        if !m.sys.drive_busy() { idle = true; break; }
+    }
+    assert!(idle, "still busy 5 s after the Finder came up");
+}
+
+/// ...and while the diagnostic boots from the 3.5" drive, it is busy.
+#[test]
+fn a_3_5_boot_is_drive_busy() {
+    let Some(mut m) = load("roms/rom01.bin", "roms/diag30.po") else { return };
+    let busy = (0..1800).any(|_| { m.run_frame(); m.sys.drive_busy() });
+    assert!(busy, "never busy while booting");
+}
+
 #[test]
 fn rom01_boots_gsos_to_finder() {
     gsos_reaches_finder("roms/rom01.bin");

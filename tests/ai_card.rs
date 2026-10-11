@@ -1288,7 +1288,7 @@ fn the_agent_sees_the_basic_program_and_steps_in_its_history() {
     let http = Http::new(&url, "vlm").with_vision().with_applesoft_listing();
     let log = http.log();
     m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http))));
-    grant_input(&mut m, 4);
+    grant_input(&mut m, 4).unwrap();
     declare_driver_memory(&mut m, 4);
     request(&mut m, 4, op::PROMPT, b"draw");
     request(&mut m, 4, op::AGENT, b"");
@@ -1335,7 +1335,7 @@ fn the_agent_is_told_of_errors_hidden_behind_graphics() {
     boot_rom01_to_applesoft(&mut m);
     let http = Http::new(&url, "vlm").with_vision().with_applesoft_listing();
     m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http))));
-    grant_input(&mut m, 4);
+    grant_input(&mut m, 4).unwrap();
     declare_driver_memory(&mut m, 4);
     request(&mut m, 4, op::PROMPT, b"draw");
     request(&mut m, 4, op::AGENT, b"");
@@ -1380,7 +1380,7 @@ fn with_dma_the_agent_pokes_memory_and_sees_refusals() {
     let http = Http::new(&url, "vlm").with_vision().with_dma();
     m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http))));
     arm_dma(&mut m, 4);
-    assert_eq!(grant(&mut m, 4, CAP_INPUT | CAP_DMA), CAP_INPUT | CAP_DMA);
+    assert_eq!(grant(&mut m, 4, CAP_INPUT | CAP_DMA), Ok(CAP_INPUT | CAP_DMA));
     declare_driver_memory(&mut m, 4);
     request(&mut m, 4, op::PROMPT, b"poke");
     request(&mut m, 4, op::AGENT, b"");
@@ -1417,7 +1417,7 @@ fn keyboard_turn(prep: impl FnOnce(&mut Machine)) -> Option<Vec<String>> {
     prep(&mut m);
     let http = Http::new(&url, "vlm").with_vision().with_line_mode();
     m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http))));
-    grant_input(&mut m, 4);
+    grant_input(&mut m, 4).unwrap();
     use_hardware_keyboard(&mut m);
     request(&mut m, 4, op::PROMPT, b"look");
     request(&mut m, 4, op::AGENT, b"");
@@ -1560,4 +1560,428 @@ fn sec_planted_code_cannot_self_grant_dma_after_the_latch() {
     assert_eq!(m.sys.read(0xC0C8) & CAP_DMA, 0, "planted code granted itself DMA");
     assert_eq!(m.sys.read(0xC0C0) & 0x02, 0, "STATUS reports DMA live");
     assert!(audit.entries().contains(&AuditEntry::GrantRefused));
+}
+
+/// MOUSE_TO needs CAP_INPUT, as KEY_INJECT does: without the grant the card
+/// refuses it with NO_CAPABILITY, and still answers, so the agent learns
+/// instead of waiting.
+#[test]
+fn sec_mouse_to_without_cap_input_is_refused_with_no_capability() {
+    use honeycrisp::slot::pythia::backend::{Backend, Request};
+    use honeycrisp::slot::pythia::refusal;
+    use std::sync::{Arc, Mutex};
+    struct Recorder(std::collections::VecDeque<Event>, Arc<Mutex<Vec<Request>>>);
+    impl Backend for Recorder {
+        fn submit(&mut self, r: Request) { self.1.lock().unwrap().push(r); }
+        fn poll(&mut self) -> Option<Event> { self.0.pop_front() }
+        fn reset(&mut self) {}
+    }
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let rec = Recorder([Event::Propose(Action::MouseTo { x: 100, y: 50, button: true })].into(), seen.clone());
+    let mut s = honeycrisp::system::System::new(vec![0xEE; 0x2_0000], 2);
+    s.reset();
+    s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(rec))));
+    s.slots[4].as_mut().unwrap().tick(0); // no CAP_INPUT granted
+    let got = seen.lock().unwrap().clone();
+    assert!(got.iter().any(|r| matches!(r, Request::Result { verdict: 1, value: refusal::NO_CAPABILITY, .. })), "{got:?}");
+}
+
+/// An OpenAI-compatible server that answers request i with `contents[i]`,
+/// but only once the test opens gate i: the model's turns wait for the
+/// machine (a GS/OS boot, say). Each request body goes to the test as it
+/// arrives.
+fn gated_server(contents: Vec<String>) -> (String, std::sync::mpsc::Receiver<serde_json::Value>, std::sync::mpsc::Sender<()>) {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", l.local_addr().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (gate, gates) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        for content in contents {
+            let Ok((mut c, _)) = l.accept() else { return };
+            let mut req = Vec::new();
+            let mut buf = [0u8; 65536];
+            let body = loop {
+                let n = c.read(&mut buf).unwrap();
+                req.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&req).to_string();
+                if let Some(h) = text.find("\r\n\r\n") {
+                    let len = text[..h].lines()
+                        .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap()))
+                        .unwrap_or(0);
+                    if req.len() >= h + 4 + len { break text[h + 4..].to_string(); }
+                }
+                if n == 0 { return; }
+            };
+            if tx.send(serde_json::from_str(&body).unwrap()).is_err() || gates.recv().is_err() { return; }
+            let delta = format!("data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{}}}}}]}}\n\ndata: [DONE]\n\n",
+                serde_json::to_string(&content).unwrap());
+            let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{delta}", delta.len());
+        }
+    });
+    (url, rx, gate)
+}
+
+/// Dark pixels in a framebuffer rectangle.
+fn dark(m: &Machine, xs: std::ops::Range<usize>, ys: std::ops::Range<usize>) -> usize {
+    let w = honeycrisp::video::FB_W;
+    ys.flat_map(|y| xs.clone().map(move |x| (x, y))).filter(|&(x, y)| {
+        let p = m.sys.fb[y * w + x];
+        (p >> 16 & 0xFF) + (p >> 8 & 0xFF) + (p & 0xFF) < 0x180
+    }).count()
+}
+
+/// P5 on the real thing: GS/OS 6.0.4 on ROM 01, launched as `--agent-keyboard`
+/// launches (card granted before boot), a scripted model working the Finder
+/// with the mouse in screenshot pixels. GS/OS boots with System.Disk
+/// selected, so it clicks the desktop (deselected), then System.Disk
+/// (selected), double-clicks it (its window opens) and finishes; a
+/// follow-up message
+/// (a grant mid-session, which must leave the mouse with GS/OS) then holds
+/// the File menu open and lets go away from it.
+#[test]
+fn p5_the_agent_works_the_finder_with_the_mouse() {
+    let _serial = serial();
+    use honeycrisp::pythia_host::{feed_keyboard, feed_mouse, follow_up, follow_up_prompt, grant_input, pump, release_input, request, use_hardware_keyboard, Step};
+    use honeycrisp::slot::pythia::{http::Http, op, CAP_INPUT};
+    let reply = |d: &str, input: &str| serde_json::json!({"screen":"the Finder","thought":"t","do":d,"input":[input]}).to_string();
+    let (url, got, gate) = gated_server(vec![
+        reply("click", "300 300"),
+        reply("click", "601 97"),
+        reply("double", "601 97"),
+        reply("done", "System.Disk is open."),
+        reply("down", "89 45"),
+        reply("up", "400 300"),
+        reply("done", "Looked at the File menu."),
+    ]);
+    let (Ok(r), Ok(d)) = (std::fs::read("roms/rom01.bin"), std::fs::read("roms/gsos604_System.Disk.po")) else {
+        eprintln!("skipped: needs roms/rom01.bin and roms/gsos604_System.Disk.po");
+        return;
+    };
+    let mut m = Machine::new(normalize_rom(r), 18);
+    m.insert_disk(0, &d, "gsos604_System.Disk.po").unwrap();
+    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Http::new(&url, "vlm").with_vision().with_line_mode()))));
+    grant_input(&mut m, 4).unwrap();
+    use_hardware_keyboard(&mut m);
+    request(&mut m, 4, op::PROMPT, b"open System.Disk");
+    request(&mut m, 4, op::AGENT, b"");
+    // Framebuffer rectangles: the System.Disk icon (dark when selected),
+    // the window's interior (white once open; the desktop is half dark),
+    // the File title (inverted while its menu is held).
+    // Calibrated from screenshots of this very setup: ROM 01, GS/OS 6.0.4's
+    // System.Disk at its default desktop (palette, pattern, icon places),
+    // read from the raw framebuffer, before any CRT look. Another ROM, GS/OS
+    // version or Finder layout needs them measured again.
+    let icon = |m: &Machine| dark(m, 588..616, 42..56);
+    let window = |m: &Machine| dark(m, 60..380, 60..110);
+    let file_title = |m: &Machine| dark(m, 76..104, 18..27);
+    let (mut asked, mut pending, mut frames, mut ends) = (Vec::<String>::new(), None, 0usize, 0);
+    let (mut icon0, mut light, mut window0, mut title0) = (0, 0, 0, 0);
+    // The double-click through the real loop: its MOUSE_TOs (five round
+    // trips: propose, card, pump, feed, read, verdict) and the frames at
+    // which the guest was sent each press.
+    let (mut doubles, mut presses, mut button) = (0, Vec::new(), false);
+    let t = std::time::Instant::now();
+    while ends < 2 {
+        assert!(t.elapsed().as_secs() < 120, "stalled after {} requests, {ends} ends", asked.len());
+        m.run_frame();
+        frames += 1;
+        feed_keyboard(&mut m, 4);
+        feed_mouse(&mut m, 4);
+        if asked.len() == 3 && m.sys.adb.mouse_button() && !button { presses.push(frames); }
+        button = m.sys.adb.mouse_button();
+        let step = pump(&mut m, 4);
+        if asked.len() == 3 && matches!(step, Step::Pointed(..)) { doubles += 1; }
+        match step {
+            Step::Done(_) => {
+                ends += 1;
+                release_input(&mut m);
+                if ends == 1 {
+                    let p = follow_up_prompt("show me the File menu", "open System.Disk", "System.Disk is open.");
+                    follow_up(&mut m, 4, CAP_INPUT, true, &p).unwrap();
+                }
+            }
+            Step::Failed(e) => panic!("{e}"),
+            _ => {}
+        }
+        // The user text of each request (beside it, the screenshot).
+        if pending.is_none() { pending = got.try_recv().ok().map(|b| b["messages"][1]["content"][0]["text"].as_str().unwrap_or_default().to_string()); }
+        let Some(text) = pending.take() else { continue };
+        // The pointer the model is told is the one the driver steers by
+        // (the observation reads $00:047C through the bus, guest_pointer
+        // reads physical memory: mailbox #43).
+        if let Some(told) = text.lines().find_map(|l| l.strip_prefix("Mouse pointer: ")) {
+            let (gx, gy) = m.guest_pointer().expect("super hi-res");
+            let x = if m.sys.mem.slow[0x1_9D00 + gy as usize] & 0x80 != 0 { gx } else { 2 * gx };
+            let steered = format!("x {}, y {}", 32 + x, 2 * (16 + gy));
+            assert_eq!(told, steered, "request {}", asked.len());
+        }
+        // Each request comes after the last action has played out: check it.
+        match asked.len() {
+            // The first look is at power-on: the model waits for the Finder.
+            0 if frames < 9000 => { pending = Some(text); continue }
+            0 => (icon0, window0) = (icon(&m), window(&m)),
+            1 => {
+                assert!(text.contains("click 300 300: executed"), "{text}");
+                light = icon(&m);
+                assert!(light + 50 < icon0, "System.Disk deselected: {icon0} -> {light} dark");
+            }
+            2 => {
+                assert!(text.contains("click 601 97: executed"), "{text}");
+                assert!(text.contains("Mouse pointer: x 601, y 96"), "the pointer, in screenshot pixels: {text}");
+                assert!(icon(&m) > light + 50, "System.Disk selected: {light} -> {} dark", icon(&m));
+            }
+            3 => {
+                assert!(window(&m) < window0 / 4, "its window opened: {window0} -> {} dark", window(&m));
+                assert_eq!(doubles, 5, "move, down, up, down, up: each through the loop");
+                assert_eq!(presses.len(), 2, "two presses: {presses:?}");
+                // Against the Finder's double-click time: it took these as
+                // one double-click (the window opened). 30 frames is a loose
+                // bound on the driver's gap, not the Finder's setting.
+                let gap = presses[1] - presses[0];
+                eprintln!("double-click: presses {gap} frames apart");
+                assert!(gap <= 30, "presses {gap} frames apart");
+            }
+            4 => title0 = file_title(&m), // a new session, after a grant mid-session
+            5 => {
+                assert!(text.contains("down 89 45: executed"), "the mouse still works after the follow-up's grant: {text}");
+                assert!(file_title(&m) > title0 + 60, "the File menu is held open: {} -> {} dark", title0, file_title(&m));
+            }
+            6 => {
+                assert!(file_title(&m) < title0 + 30, "let go away from it: closed, nothing chosen");
+                assert!(window(&m) < window0 / 4, "and the window is still open");
+            }
+            n => panic!("request {n}: the script has ended"),
+        }
+        asked.push(text);
+        gate.send(()).unwrap();
+    }
+    assert_eq!(asked.len(), 7);
+}
+
+/// The verifier's reproduction (mailbox #37, #42): the one worker and channel
+/// carried events with no job identity, so a killed job blocked in its model
+/// call sent its CANCELLED end later, and after a reset and a follow-up it
+/// ended the NEW session. An OpenAI-compatible server whose request 1 is
+/// held until `release` fires; later requests answer at once.
+fn held_server(replies: Vec<&'static str>) -> (String, std::sync::mpsc::Receiver<String>, std::sync::mpsc::Sender<()>) {
+    use std::io::{Read, Write};
+    use std::sync::mpsc::channel;
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", l.local_addr().unwrap());
+    let (seen_tx, seen) = channel();
+    let (release, release_rx) = channel::<()>();
+    std::thread::spawn(move || {
+        for (i, content) in replies.into_iter().enumerate() {
+            let Ok((mut c, _)) = l.accept() else { return };
+            let mut req = Vec::new(); let mut buf = [0u8; 65536];
+            let body = loop {
+                let n = c.read(&mut buf).unwrap_or(0);
+                req.extend_from_slice(&buf[..n]);
+                let t = String::from_utf8_lossy(&req).to_string();
+                if let Some(h) = t.find("\r\n\r\n") {
+                    let len = t[..h].lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap())).unwrap_or(0);
+                    if req.len() >= h + 4 + len { break t[h + 4..].to_string(); }
+                }
+                if n == 0 { return; }
+            };
+            let goal = if body.contains("OLD GOAL") { "old" } else if body.contains("NEW GOAL") { "new" } else { "?" };
+            let _ = seen_tx.send(format!("request {i} for the {goal} goal"));
+            if i == 0 { let _ = release_rx.recv(); }
+            let delta = format!("data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{}}}}}]}}\n\ndata: [DONE]\n\n", serde_json::to_string(content).unwrap());
+            let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{delta}", delta.len());
+        }
+    });
+    (url, seen, release)
+}
+
+#[test]
+fn a_killed_jobs_late_cancel_does_not_end_the_next_session() {
+    let _serial = serial();
+    use honeycrisp::pythia_host::{feed_keyboard, follow_up, grant_input, kill, killed, pump, request, reset, Step};
+    use honeycrisp::slot::pythia::{http::Http, op, CAP_INPUT};
+    let (url, seen, release) = held_server(vec![
+        r#"{"action":"key","key":"Z"}"#, // the old job's reply, held
+        r#"{"action":"key","key":"Q"}"#, // the new job's first step
+        r#"{"action":"done","answer":"new done"}"#,
+    ]);
+    let http = Http::new(&url, "m");
+    let log = http.log();
+    let mut m = Machine::new(honeycrisp::rom::image().unwrap(), 2);
+    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http))));
+    m.reset();
+    for _ in 0..120 { m.run_frame(); }
+    assert_eq!(grant_input(&mut m, 4), Ok(CAP_INPUT));
+    honeycrisp::pythia_host::use_hardware_keyboard(&mut m);
+    request(&mut m, 4, op::PROMPT, b"OLD GOAL");
+    request(&mut m, 4, op::AGENT, b"");
+    // 1. pump until the old job is inside its (held) model call
+    let t = std::time::Instant::now();
+    loop {
+        m.run_frame(); feed_keyboard(&mut m, 4); pump(&mut m, 4);
+        if let Ok(s) = seen.try_recv() { println!("{s}"); break; }
+        assert!(t.elapsed().as_secs() < 20, "old job never called the model");
+    }
+    // 2. kill
+    kill(&mut m, 4);
+    for _ in 0..5 { m.run_frame(); assert_eq!(pump(&mut m, 4), Step::Killed); }
+    // 3. reset as F12 without a session
+    reset(&mut m, None);
+    for _ in 0..120 { m.run_frame(); }
+    println!("after reset: killed = {}", killed(&mut m, 4));
+    // 4. follow-up: a new session
+    follow_up(&mut m, 4, CAP_INPUT, true, "NEW GOAL").unwrap();
+    for _ in 0..10 { m.run_frame(); feed_keyboard(&mut m, 4); let s = pump(&mut m, 4); if s != Step::Idle { println!("before release: {s:?}"); } }
+    // 5. release the old job's model call
+    release.send(()).unwrap();
+    // 6. pump; record every non-idle step
+    let mut steps = Vec::new();
+    let t = std::time::Instant::now();
+    while t.elapsed().as_secs() < 15 {
+        m.run_frame(); feed_keyboard(&mut m, 4);
+        let s = pump(&mut m, 4);
+        while let Ok(r) = seen.try_recv() { println!("{r}"); }
+        if s != Step::Idle { println!("step: {s:?}"); steps.push(s.clone()); }
+        if matches!(s, Step::Done(_) | Step::Failed(_) | Step::Cancelled | Step::Killed) { break; }
+    }
+    for (k, s) in log.lock().unwrap().iter() { println!("panel: {k:?} {s}"); }
+    assert!(!steps.contains(&Step::Cancelled), "the old job's CANCELLED ended the new session: {steps:?}");
+    assert!(steps.iter().any(|s| matches!(s, Step::Typed(b'Q'))), "the new job's first proposal was never pumped: {steps:?}");
+    assert!(steps.iter().any(|s| matches!(s, Step::Done(a) if a == "new done")), "the new session didn't finish: {steps:?}");
+}
+
+/// P4 on the real thing (design Verification 3, mailbox #61 P4-b):
+/// Palimpsest's Threadsnake with the guest's own driver, started by the
+/// attach request (nothing typed), the real Http backend in the Palimpsest
+/// profile, and a scripted model that defines a function, calls it and
+/// reads the result back. The host runs it as the desktop does: it never
+/// reads the mailbox, learns the end from the backend, and every proposal is
+/// answered by the guest, none refused.
+#[test]
+fn p4_the_agent_defines_and_calls_a_function_on_palimpsest() {
+    let _serial = serial();
+    use honeycrisp::pythia_host::{killed, start_palimpsest, Attach};
+    use honeycrisp::slot::pythia::http::{Http, SessionEnd};
+    let reply = |d: &str, input: &[&str]| serde_json::json!({"thought": "t", "do": d, "input": input}).to_string();
+    let (url, got) = scripted_server(vec![
+        reply("exec", &["def f(n):", "    return n * 2"]),
+        reply("eval", &["f(21)"]),
+        reply("done", &["f(21) gives 42."]),
+    ]);
+    // As the desktop launches it: the card in from power-on, then Palimpsest
+    // boots to its prompt.
+    let http = Http::new(&url, "m").with_palimpsest();
+    let end = http.session_end();
+    let card = Pythia::with_backend(4, Box::new(http));
+    let audit = card.audit();
+    let mut m = Machine::new(honeycrisp::rom::image().unwrap(), 18);
+    m.sys.insert_card(4, Box::new(card));
+    m.reset();
+    let mut watch = start_palimpsest(&mut m, 4, "define f, doubling, and call it on 21");
+    let t = std::time::Instant::now();
+    let mut serving = false;
+    while end.lock().unwrap().is_none() {
+        assert!(t.elapsed().as_secs() < 60, "no end ({:?}):\n{}\naudit {:?}", watch.tick(&mut m, 4), honeycrisp::threadsnake::screen(&m).join("\n"), audit.entries());
+        m.run_frame();
+        assert!(!killed(&mut m, 4));
+        match watch.tick(&mut m, 4) {
+            Attach::Abandoned => panic!("the attach was given up"),
+            Attach::Serving => serving = true,
+            Attach::Waiting => {}
+        }
+    }
+    assert!(serving, "the guest's driver took the attach and answered");
+    assert_eq!(*end.lock().unwrap(), Some(SessionEnd::Done("f(21) gives 42.".into())));
+    let verdicts: Vec<_> = audit.entries().into_iter().filter_map(|e| match e { AuditEntry::Verdict { verdict, .. } => Some(verdict), _ => None }).collect();
+    assert_eq!(verdicts, vec![Verdict::Executed; 5], "3 STATEs and 2 code actions, each served by the guest");
+    let asked: Vec<String> = got.try_iter().map(|b| b["messages"][1]["content"].as_str().unwrap_or_default().to_string()).collect();
+    assert_eq!(asked.len(), 3);
+    assert!(asked[1].contains(r#"exec "def f(n):" (+1 lines): done, nothing printed"#), "{}", asked[1]);
+    assert!(asked[1].contains("f: function"), "STATE lists the new function: {}", asked[1]);
+    assert!(asked[2].contains("eval f(21): = 42"), "{}", asked[2]);
+}
+
+/// P4 live (design Verification 3): a real model on Palimpsest, given "define
+/// fib and print fib(15)". PYTHIA_URL / PYTHIA_MODEL / PYTHIA_API_KEY as for
+/// the desktop.
+#[test]
+#[ignore = "needs a model: set PYTHIA_URL and PYTHIA_MODEL (and PYTHIA_API_KEY for a hosted one)"]
+fn p4_live_a_model_defines_fib_and_prints_fib_15() {
+    let _serial = serial();
+    use honeycrisp::pythia_host::{killed, start_palimpsest, Attach};
+    use honeycrisp::slot::pythia::http::{Http, SessionEnd};
+    let url = std::env::var("PYTHIA_URL").expect("PYTHIA_URL");
+    let model = std::env::var("PYTHIA_MODEL").expect("PYTHIA_MODEL");
+    let mut http = Http::new(url.trim_end_matches("/chat/completions"), &model).with_palimpsest().with_max_steps(20);
+    if let Ok(k) = std::env::var("PYTHIA_API_KEY") { http = http.with_api_key(k); }
+    let (end, log) = (http.session_end(), http.log());
+    let mut m = Machine::new(honeycrisp::rom::image().unwrap(), 18);
+    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http))));
+    m.reset();
+    let mut watch = start_palimpsest(&mut m, 4, "define fib and print fib(15)");
+    let t = std::time::Instant::now();
+    while end.lock().unwrap().is_none() {
+        assert!(t.elapsed().as_secs() < 900, "no end in 15 minutes");
+        m.run_frame();
+        assert!(!killed(&mut m, 4));
+        assert_ne!(watch.tick(&mut m, 4), Attach::Abandoned);
+    }
+    let e = end.lock().unwrap().clone();
+    let log: Vec<String> = log.lock().unwrap().iter().map(|(_, l)| l.clone()).collect();
+    assert!(matches!(e, Some(SessionEnd::Done(_))), "{e:?}\n{log:?}");
+    // What an exec prints shows on the screen too (and the answer may say it).
+    let screen = honeycrisp::threadsnake::screen(&m);
+    assert!(screen.iter().any(|l| l.contains("610")) || matches!(&e, Some(SessionEnd::Done(a)) if a.contains("610")),
+        "fib(15) = 610 never showed:\n{}", screen.join("\n"));
+}
+
+/// Mailbox #74: two Palimpsest sessions back to back, as the desktop runs
+/// them. The first ends (done), serve() returns to >>>, and a follow-up's
+/// attach starts the driver again: it answers (AttachWatch Serving) and the
+/// second session ends too.
+#[test]
+fn p4_a_follow_up_session_attaches_again_after_the_first_ends() {
+    let _serial = serial();
+    use honeycrisp::pythia_host::{start_palimpsest, Attach, AttachWatch};
+    use honeycrisp::slot::pythia::http::{Http, SessionEnd};
+    let reply = |d: &str, input: &[&str]| serde_json::json!({"thought": "t", "do": d, "input": input}).to_string();
+    let (url, _got) = scripted_server(vec![
+        reply("exec", &["x = 1"]),
+        reply("done", &["x is set."]),
+        reply("eval", &["x"]),
+        reply("done", &["x is still 1."]),
+    ]);
+    let http = Http::new(&url, "m").with_palimpsest();
+    let end = http.session_end();
+    let mut m = Machine::new(honeycrisp::rom::image().unwrap(), 18);
+    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http))));
+    m.reset();
+    let session = |m: &mut Machine, watch: &mut AttachWatch| -> (bool, Option<SessionEnd>) {
+        let (t, mut serving) = (std::time::Instant::now(), false);
+        loop {
+            assert!(t.elapsed().as_secs() < 60, "no end:\n{}", honeycrisp::threadsnake::screen(m).join("\n"));
+            m.run_frame();
+            match watch.tick(m, 4) {
+                Attach::Abandoned => panic!("the attach was given up"),
+                Attach::Serving => serving = true,
+                Attach::Waiting => {}
+            }
+            if let Some(e) = end.lock().unwrap().take() { return (serving, Some(e)); }
+        }
+    };
+    let mut first = start_palimpsest(&mut m, 4, "set x to 1");
+    assert_eq!(session(&mut m, &mut first), (true, Some(SessionEnd::Done("x is set.".into()))));
+    // serve() returns: >>> comes back before the follow-up.
+    // (The answer is printed and its line ended, then the prompt: >>> on
+    // its own line, after the answer's; mailbox #86.)
+    let at_prompt = |m: &Machine| {
+        let s = honeycrisp::threadsnake::screen(m);
+        let used: Vec<&String> = s.iter().filter(|l| !l.trim().is_empty()).collect();
+        used.len() >= 2 && used[used.len() - 1].starts_with(">>>") && used[used.len() - 2].trim_end() == "x is set."
+    };
+    let mut back = false;
+    for _ in 0..300 { m.run_frame(); if at_prompt(&m) { back = true; break; } }
+    assert!(back, ">>> between the sessions:\n{}", honeycrisp::threadsnake::screen(&m).join("\n"));
+    let mut second = start_palimpsest(&mut m, 4, "is x still set?");
+    assert_eq!(session(&mut m, &mut second), (true, Some(SessionEnd::Done("x is still 1.".into()))), "the follow-up's attach was taken and served");
 }

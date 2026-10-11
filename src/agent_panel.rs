@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 /// What a log entry is; it picks the colour.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind { Thought, Action, Problem, End, Info }
+pub enum Kind { Thought, Action, Problem, End, Info, State }
 
 /// Entries the agent thread appends and the window drains.
 pub type AgentLog = Arc<Mutex<VecDeque<(Kind, String)>>>;
@@ -21,6 +21,9 @@ const MAX_LINES: usize = 5000;
 /// Rows the input line takes from the log while composing: a rule and the text.
 const INPUT_ROWS: usize = 2;
 pub const INPUT_FG: u32 = 0xFFFFFF;
+/// The KILL button's face, and its label (cells from the left edge).
+pub const KILL_BG: u32 = 0xB0302A;
+const KILL_LABEL: &str = "[ KILL ]";
 
 pub struct Panel {
     lines: Vec<(Kind, String)>,
@@ -31,18 +34,20 @@ pub struct Panel {
     follow: bool,
     /// Some = the user is typing a message to the agent.
     input: Option<String>,
+    /// A session runs: the top row is the KILL button.
+    killable: bool,
 }
 
 impl Panel {
     pub fn new(width: usize) -> Self {
-        Panel { lines: Vec::new(), cols: ((width - BAR_W - 6) / CELL_W).max(10), top: 0, follow: true, input: None }
+        Panel { lines: Vec::new(), cols: ((width - BAR_W - 6) / CELL_W).max(10), top: 0, follow: true, input: None, killable: false }
     }
 
     pub fn rows(height: usize) -> usize { (height - 4) / CELL_H }
 
     /// Add an entry, word-wrapped; a blank line separates entries.
     pub fn push(&mut self, kind: Kind, text: &str, height: usize) {
-        let prefix = match kind { Kind::Thought => "", Kind::Action => "> ", Kind::Problem => "! ", Kind::End => "= ", Kind::Info => "" };
+        let prefix = match kind { Kind::Thought => "", Kind::Action => "> ", Kind::Problem => "! ", Kind::End => "= ", Kind::Info => "", Kind::State => "" };
         for (i, para) in format!("{prefix}{text}").lines().enumerate() {
             let indent = if i == 0 { "" } else { "  " };
             for l in wrap(&format!("{indent}{para}"), self.cols) { self.lines.push((kind, l)); }
@@ -56,9 +61,20 @@ impl Panel {
         if self.follow { self.top = self.max_top(height); }
     }
 
-    /// Rows left for the log (fewer while a message is being typed).
+    /// Rows left for the log (fewer while a message is being typed, or
+    /// while the KILL button is up).
     fn log_rows(&self, height: usize) -> usize {
-        Self::rows(height).saturating_sub(if self.input.is_some() { INPUT_ROWS } else { 0 })
+        Self::rows(height).saturating_sub(if self.input.is_some() { INPUT_ROWS } else { 0 } + self.killable as usize)
+    }
+
+    /// Show the KILL button (a session runs) or take it away.
+    pub fn set_killable(&mut self, on: bool) {
+        self.killable = on;
+    }
+
+    /// Is panel point (`x`, `y`) on the KILL button?
+    pub fn on_kill(&self, x: usize, y: usize) -> bool {
+        self.killable && y < 2 + CELL_H && (4..4 + KILL_LABEL.len() * CELL_W).contains(&x)
     }
 
     fn max_top(&self, height: usize) -> usize { self.lines.len().saturating_sub(self.log_rows(height)) }
@@ -134,27 +150,40 @@ impl Panel {
             buf[y * stride + x0..y * stride + x0 + width].fill(BG);
             buf[y * stride + x0] = 0x3A4048; // divider
         }
-        for (r, (kind, line)) in self.visible(height).iter().enumerate() {
-            let fg = match kind {
-                Kind::Thought => 0x9AA4B0,
-                Kind::Action => 0x6EE07A,
-                Kind::Problem => 0xFF7A6E,
-                Kind::End => 0xFFD25E,
-                Kind::Info => 0x6EB4FF,
-            };
-            for (c, ch) in line.bytes().enumerate() {
+        // The text cells of row `r` at column 0, in `fg`.
+        let text = |buf: &mut [u32], r: usize, s: &str, fg: u32| {
+            for (c, ch) in s.bytes().enumerate() {
                 for gy in 0..8 {
                     let bits = font.row(ch, gy);
                     for gx in 0..CELL_W {
                         if bits & (0x40 >> gx) != 0 {
-                            let x = x0 + 4 + c * CELL_W + gx;
-                            let y = 2 + r * CELL_H + gy * 2;
+                            let (x, y) = (x0 + 4 + c * CELL_W + gx, 2 + r * CELL_H + gy * 2);
                             buf[y * stride + x] = fg;
                             buf[(y + 1) * stride + x] = fg;
                         }
                     }
                 }
             }
+        };
+        if self.killable {
+            for y in 1..1 + CELL_H {
+                buf[y * stride + x0 + 2..y * stride + x0 + 6 + KILL_LABEL.len() * CELL_W].fill(KILL_BG);
+            }
+            text(buf, 0, KILL_LABEL, 0xFFFFFF);
+            text(buf, 0, &format!("{:w$} (or F5)", "", w = KILL_LABEL.len()), 0x9AA4B0);
+        }
+        let skip = self.killable as usize;
+        for (r, (kind, line)) in self.visible(height).iter().enumerate() {
+            let r = r + skip;
+            let fg = match kind {
+                Kind::Thought => 0x9AA4B0,
+                Kind::Action => 0x6EE07A,
+                Kind::Problem => 0xFF7A6E,
+                Kind::End => 0xFFD25E,
+                Kind::Info => 0x6EB4FF,
+                Kind::State => 0x5A6470,
+            };
+            text(buf, r, line, fg);
         }
         if let Some(text) = &self.input {
             let rule = height - INPUT_ROWS * CELL_H + CELL_H / 2;
@@ -290,5 +319,25 @@ mod tests {
         p.draw(&mut buf, 300, 0, 300, H, &Font::load());
         let bottom = &buf[(H - CELL_H) * 300..];
         assert!(bottom.iter().any(|&px| px == INPUT_FG), "the typed text is on the bottom row");
+    }
+
+    #[test]
+    fn while_a_session_runs_the_top_row_is_a_kill_button() {
+        // Mailbox #36: on a Mac laptop the F-keys need fn; a click target
+        // stops the agent too.
+        let mut p = Panel::new(300);
+        for i in 0..30 { p.push(Kind::Action, &format!("step {i}"), H); }
+        assert!(!p.on_kill(10, 5), "no session, no button");
+        let rows = p.visible(H).len();
+        p.set_killable(true);
+        assert!(p.on_kill(4 + 2 * CELL_W, 2 + CELL_H / 2), "on the button");
+        assert!(!p.on_kill(4 + 30 * CELL_W, 2 + CELL_H / 2), "beside it");
+        assert!(!p.on_kill(10, 2 + 3 * CELL_H), "a log row");
+        assert_eq!(p.visible(H).len(), rows - 1, "the button takes a row from the log");
+        let mut buf = vec![0u32; 300 * H];
+        p.draw(&mut buf, 300, 0, 300, H, &Font::load());
+        assert!(buf[..300 * (2 + CELL_H)].contains(&KILL_BG), "drawn in its own colour");
+        p.set_killable(false);
+        assert_eq!(p.visible(H).len(), rows);
     }
 }

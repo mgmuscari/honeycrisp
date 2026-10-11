@@ -126,6 +126,9 @@ pub fn install_input_hook(m: &mut Machine) {
 /// next key read comes from the real keyboard, not the agent's queue.
 pub fn release_input(m: &mut Machine) {
     m.agent_keys = None;
+    m.agent_mouse.clear();
+    m.agent_mouse_wait = 0;
+    m.agent_mouse_steer = (u32::MAX, 0);
     // Only if our hook is installed: disk software owns KSW otherwise.
     if m.sys.mem.fast[0x38] == HOOK as u8 && m.sys.mem.fast[0x39] == (HOOK >> 8) as u8 {
         m.sys.mem.fast[0x38] = m.sys.mem.fast[KSW_SAVED as usize];
@@ -165,6 +168,7 @@ pub fn use_hardware_keyboard(m: &mut Machine) {
 /// withdrawn and fails as not-reading-input. Call once a frame.
 pub fn feed_keyboard(m: &mut Machine, slot: u8) {
     if m.agent_keys.is_none() { return; }
+    if killed(m, slot) { return drop_agent_input(m); }
     // The agent has no Command or Option key: while its key is on the latch
     // (or about to be), none is held, whatever the host's keyboard says
     // (a Command stuck by Cmd-Tab turned S into Apple-S, Save).
@@ -199,6 +203,168 @@ pub fn feed_keyboard(m: &mut Machine, slot: u8) {
     m.sys.adb.key_up();
     m.agent_key_inflight = Some((seq, 0));
     m.agent_key_wait = 2;
+}
+
+/// KILL, the one way the host stops an agent: the card latches KILLED and
+/// cancels its backend (the worker stops at its next transition), and
+/// nothing queued is delivered: the type-ahead, the keyboard feed and the
+/// mouse moves are dropped, and the keyboard and mouse are the user's
+/// again. The card refuses all work until /RST.
+pub fn kill(m: &mut Machine, slot: u8) {
+    use crate::slot::pythia::{reg, KILL_KEY};
+    let dev = 0xC080 + 0x10 * slot as u32;
+    with_card(m, slot, |m| m.sys.write(dev + reg::KILL as u32, KILL_KEY));
+    drop_agent_input(m);
+}
+
+/// Nothing the agent queued is delivered: after a KILL or a cancel.
+fn drop_agent_input(m: &mut Machine) {
+    // (Palimpsest's own queue, KEYQ, is the guest's: KEYIN takes a key,
+    // then checks KILLED, mailbox #77. A host write races its reader.)
+    // The hook's queue is ours only while the hook is installed.
+    if m.sys.mem.fast[0x38] == HOOK as u8 && m.sys.mem.fast[0x39] == (HOOK >> 8) as u8 {
+        m.sys.mem.fast[HEAD as usize] = m.sys.mem.fast[TAIL as usize];
+    }
+    // An agent key still on the latch must not land after the KILL.
+    if m.agent_key_inflight.take().is_some() { m.sys.adb.kbd &= 0x7F; }
+    (m.agent_key_wait, m.key_hold) = (0, 0);
+    release_input(m);
+}
+
+/// Whether `slot`'s card has latched KILLED (STATUS bit 0).
+pub fn killed(m: &mut Machine, slot: u8) -> bool {
+    let dev = 0xC080 + 0x10 * slot as u32;
+    with_card(m, slot, |m| m.sys.read(dev) & crate::slot::pythia::status::KILLED != 0)
+}
+
+/// The Reset key: a live agent session (`session`) is killed first, so a
+/// reset never leaves a worker running against a machine starting over.
+pub fn reset(m: &mut Machine, session: Option<u8>) {
+    if let Some(slot) = session { kill(m, slot); }
+    m.reset();
+}
+
+/// Start an agent session on Palimpsest (design P4). The guest's own
+/// driver serves it: the host asks the card for an attach, and Palimpsest's
+/// prompt starts the driver (mailbox #54). Nothing is typed, and from here
+/// the host never reads the mailbox; the session's end comes from the
+/// backend, a KILL from `killed`. Watch the attach with the returned
+/// `AttachWatch`, once a frame.
+pub fn start_palimpsest(m: &mut Machine, slot: u8, goal: &str) -> AttachWatch {
+    request(m, slot, op::PROMPT, goal.as_bytes());
+    request(m, slot, op::AGENT, b"");
+    if let Some(c) = m.sys.slots[slot as usize].as_mut() { c.request_attach(); }
+    AttachWatch::default()
+}
+
+/// Frames the driver has, once the attach is taken, to answer its first
+/// proposal (the agent's first look is posted at once). The first use
+/// compiles the driver: measured 182 frames from taken to the first
+/// answer, so 10 s leaves room (mailbox #60 guessed about 60).
+pub const ATTACH_ANSWER_FRAMES: u32 = 600;
+
+/// Where an attach stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Attach {
+    /// Requested, not taken yet (Palimpsest takes it at its prompt), or
+    /// taken and the driver's answer not due yet.
+    Waiting,
+    /// The driver has answered a proposal.
+    Serving,
+    /// Taken, but no driver answered within ATTACH_ANSWER_FRAMES: guest
+    /// code wrote ATTACH (mailbox #60). Stop waiting.
+    Abandoned,
+}
+
+/// Follows an attach from request to a serving driver.
+#[derive(Default)]
+pub struct AttachWatch {
+    /// Frames since the request was taken, and the verdicts the card had
+    /// logged by then.
+    taken: Option<(u32, usize)>,
+    serving: bool,
+}
+
+impl AttachWatch {
+    /// Call once a frame while the session runs.
+    pub fn tick(&mut self, m: &mut Machine, slot: u8) -> Attach {
+        if self.serving { return Attach::Serving; }
+        let dev = 0xC080 + 0x10 * slot as u32;
+        let verdicts = card(m, slot).map_or(0, |p| p.audit().entries().iter()
+            .filter(|e| matches!(e, crate::slot::pythia::AuditEntry::Verdict { .. })).count());
+        let Some((frames, before)) = &mut self.taken else {
+            let requested = with_card(m, slot, |m| m.sys.read(dev + crate::slot::pythia::reg::ATTACH as u32)) & 1 != 0;
+            if !requested { self.taken = Some((0, verdicts)); }
+            return Attach::Waiting;
+        };
+        if verdicts > *before {
+            self.serving = true;
+            return Attach::Serving;
+        }
+        *frames += 1;
+        if *frames >= ATTACH_ANSWER_FRAMES { Attach::Abandoned } else { Attach::Waiting }
+    }
+}
+
+/// What the panel says when an attach is abandoned.
+pub const ATTACH_ABANDONED: &str = "the attach was taken but no driver answered; F12 for a clean start";
+
+/// Frames a mouse proposal may wait for the guest to read its reports
+/// before the driver decides nothing is reading the mouse (~2 s).
+pub const MOUSE_HOLD: u32 = 120;
+/// A move that gets no closer over this many reports the guest has read
+/// ends as DID_NOT_ARRIVE. (No reads at all is MOUSE_HOLD's; a slow reader
+/// whose moves arrive is never cut off: mailbox #58.)
+pub const MOUSE_STALL_REPORTS: u32 = 64;
+
+/// Carry out the agent's MOUSE_TO proposals, oldest first: steer the
+/// pointer there with the button as it is, then send the new button state
+/// as a report of its own, and answer "executed" once the guest has read
+/// it. So a press never lands before the pointer arrives, and each button
+/// edge is its own report (a click or double-click inside one frame is
+/// never lost). Outside super hi-res only the button passes. A report the
+/// guest leaves unread for MOUSE_HOLD frames fails the proposal as not
+/// reading input (a slow reader still gets a long move). Call once a frame.
+pub fn feed_mouse(m: &mut Machine, slot: u8) {
+    let Some(&(seq, x, y, button)) = m.agent_mouse.front() else { return };
+    if killed(m, slot) { return drop_agent_input(m); }
+    let mut verdict = None;
+    if m.sys.adb.mouse_idle() {
+        // The guest has read every report: the hold counts unread frames.
+        m.agent_mouse_wait = 0;
+        let off = match (m.guest_pointer(), m.guest_target(x, y)) {
+            (Some((gx, gy)), Some((tx, ty))) => Some(((gx as i32 - tx).abs(), (gy as i32 - ty).abs())),
+            _ => None,
+        };
+        let arrived = off.is_none_or(|(dx, dy)| dx <= 1 && dy <= 1);
+        if !arrived {
+            // Getting no closer (a bounded drag, a scaled or recentred
+            // mouse): end it rather than steer forever, and press nothing.
+            let d = off.map_or(0, |(dx, dy)| (dx + dy) as u32);
+            let (best, stalls) = &mut m.agent_mouse_steer;
+            if d < *best { (*best, *stalls) = (d, 0) } else { *stalls += 1 }
+            if *stalls >= MOUSE_STALL_REPORTS {
+                verdict = Some((3, DID_NOT_ARRIVE));
+            } else {
+                let held = m.sys.adb.mouse_button();
+                m.mouse_to(x, y, held);
+            }
+        } else if button != m.sys.adb.mouse_button() {
+            m.mouse_to(x, y, button);
+        } else {
+            verdict = Some((0, 0));
+        }
+    }
+    if verdict.is_none() {
+        m.agent_mouse_wait += 1;
+        if m.agent_mouse_wait < MOUSE_HOLD { return; }
+        verdict = Some((3, NOT_READING_INPUT));
+    }
+    let (v, why) = verdict.unwrap();
+    m.agent_mouse.pop_front();
+    m.agent_mouse_wait = 0;
+    m.agent_mouse_steer = (u32::MAX, 0);
+    request(m, slot, op::RESULT, &[seq as u8, (seq >> 8) as u8, v, why]);
 }
 
 /// True when the agent's input path (KSW queue or keyboard feed) is full.
@@ -238,22 +404,43 @@ pub fn arm_dma(m: &mut Machine, slot: u8) {
 }
 
 /// Grant `caps` through the challenge handshake; returns CAPS read back.
-pub fn grant(m: &mut Machine, slot: u8, caps: u8) -> u8 {
+/// $C02D is left as found: on a IIgs slot 4's internal firmware is the
+/// mouse, and switched to the card GS/OS stops reading the ADB mouse.
+/// The trust window closes at a session's first proposal until /RST, and a
+/// caps write into a closed window revokes. So then nothing is written:
+/// caps the card already holds are Ok, more are an Err that needs a reset.
+pub fn grant(m: &mut Machine, slot: u8, caps: u8) -> Result<u8, String> {
     let dev = 0xC080 + 0x10 * slot as u32;
-    m.sys.write(0xC02D, m.sys.mem.slotromsel | 1 << slot);
-    let challenge = m.sys.read(dev + 7);
-    m.sys.write(dev + 8, challenge ^ 0xFF);
-    m.sys.write(dev + 8, caps);
-    m.sys.read(dev + 8)
+    let open = card(m, slot).is_some_and(|p| p.trust_window_open());
+    if !open {
+        let have = with_card(m, slot, |m| m.sys.read(dev + 8));
+        return if have & caps == caps { Ok(have) } else { Err("needs a reset: capabilities widen only after /RST".into()) };
+    }
+    Ok(with_card(m, slot, |m| {
+        let challenge = m.sys.read(dev + 7);
+        m.sys.write(dev + 8, challenge ^ 0xFF);
+        m.sys.write(dev + 8, caps);
+        m.sys.read(dev + 8)
+    }))
 }
 
-pub fn grant_input(m: &mut Machine, slot: u8) -> u8 {
-    let dev = 0xC080 + 0x10 * slot as u32;
-    m.sys.write(0xC02D, m.sys.mem.slotromsel | 1 << slot);
-    let challenge = m.sys.read(dev + 7);
-    m.sys.write(dev + 8, challenge ^ 0xFF);
-    m.sys.write(dev + 8, CAP_INPUT);
-    m.sys.read(dev + 8)
+/// `slot`'s card, if it is a Pythia: host access, never through the bus.
+fn card(m: &Machine, slot: u8) -> Option<&crate::slot::pythia::Pythia> {
+    m.sys.slots[slot as usize].as_ref()?.as_any()?.downcast_ref()
+}
+
+/// What the panel says when a session starts in a machine a full-control
+/// session ran in since the last reset (mailbox #59).
+pub const CARRIED_FULL_CONTROL: &str = "continuing in a machine the agent had full control of (F12 for a clean one)";
+
+/// `CARRIED_FULL_CONTROL` when it applies: the card has posted code since
+/// the last external /RST. It informs; it doesn't force a reset.
+pub fn carried_notice(m: &Machine, slot: u8) -> Option<&'static str> {
+    card(m, slot).is_some_and(|p| p.code_posted()).then_some(CARRIED_FULL_CONTROL)
+}
+
+pub fn grant_input(m: &mut Machine, slot: u8) -> Result<u8, String> {
+    grant(m, slot, CAP_INPUT)
 }
 
 /// The user's message after a session ended, framed so the agent knows what
@@ -263,13 +450,16 @@ pub fn follow_up_prompt(message: &str, goal: &str, outcome: &str) -> String {
 }
 
 /// Start another agent session on `slot`'s card after the last one ended:
-/// grant `caps` again, give the agent back its way to type (the Applesoft
-/// key hook, or the ADB keyboard), and send `prompt`.
-pub fn follow_up(m: &mut Machine, slot: u8, caps: u8, keyboard: bool, prompt: &str) {
-    grant(m, slot, caps);
+/// make sure it holds `caps` (`grant`: a closed trust window keeps what the
+/// card has and can't add more), give the agent back its way to type (the
+/// Applesoft key hook, or the ADB keyboard), and send `prompt`. Err, and no
+/// session, when the card lacks caps it could only get after a reset.
+pub fn follow_up(m: &mut Machine, slot: u8, caps: u8, keyboard: bool, prompt: &str) -> Result<(), String> {
+    grant(m, slot, caps)?;
     if keyboard { use_hardware_keyboard(m) } else { install_input_hook(m) }
     request(m, slot, op::PROMPT, prompt.as_bytes());
     request(m, slot, op::AGENT, b"");
+    Ok(())
 }
 
 /// Tell the card which memory the agent must never touch (the hook + queue).
@@ -305,6 +495,9 @@ pub fn request(m: &mut Machine, slot: u8, o: u8, payload: &[u8]) {
 
 fn write_request(m: &mut Machine, slot: u8, o: u8, payload: &[u8]) {
     let dev = 0xC080 + 0x10 * slot as u32;
+    // A live driver in the guest may be between its own PAGE writes: give
+    // its page back afterwards (mailbox #74).
+    let page = m.sys.read(dev + 3);
     m.sys.write(dev + 3, 0); // page 0
     let mut f = vec![1, 0, o, HEADER_VERSION << 4, payload.len() as u8, (payload.len() >> 8) as u8];
     f.extend(crc16(payload).to_le_bytes());
@@ -313,6 +506,7 @@ fn write_request(m: &mut Machine, slot: u8, o: u8, payload: &[u8]) {
         m.sys.write(0xC800 + i as u32, *b);
     }
     m.sys.write(dev + 2, o);
+    m.sys.write(dev + 3, page);
 }
 
 /// Progress of the agent loop.
@@ -329,10 +523,20 @@ pub enum Step {
     Busy(u8),
     /// A READ_MEM was answered with `len` bytes from `addr`.
     Read(u32, usize),
+    /// A MOUSE_TO was queued for `feed_mouse`: framebuffer x, y, button.
+    Pointed(u16, u16, bool),
+    /// The card is KILLED (by the host or anything else): the session is
+    /// over and nothing it queued is delivered.
+    Killed,
+    /// The session was cancelled and said so; nothing it queued lands.
+    Cancelled,
 }
 
 /// Why a key failed (the `value` of a failed verdict).
 pub const NOT_READING_INPUT: u8 = 4;
+/// Why a mouse move failed: the guest read its reports but the pointer
+/// stopped short of the target (a bounded drag, a scaled or recentred mouse).
+pub const DID_NOT_ARRIVE: u8 = 5;
 /// CTRL-C: the one key the driver puts on the hardware keyboard latch,
 /// because Applesoft checks for a break there, never through KSW.
 pub const CTRL_C: u8 = 0x03;
@@ -361,6 +565,11 @@ pub fn pump(m: &mut Machine, slot: u8) -> Step {
 
 fn pump_selected(m: &mut Machine, slot: u8) -> Step {
     let dev = 0xC080 + 0x10 * slot as u32;
+    // KILLED is the one truth, whoever fired it.
+    if m.sys.read(dev) & crate::slot::pythia::status::KILLED != 0 {
+        drop_agent_input(m);
+        return Step::Killed;
+    }
     let cause = m.sys.read(dev + 4);
     if cause & 0x07 == 0 {
         return Step::Idle;
@@ -396,7 +605,8 @@ fn pump_selected(m: &mut Machine, slot: u8) -> Step {
             if flags & LAST != 0 { Step::Done(answer) } else { Step::Idle }
         }
         op::PROPOSE => {
-            // This demo driver performs only KEY_INJECT (kind 4, key byte).
+            // This demo driver performs KEY_INJECT (kind 4, key byte) and
+            // MOUSE_TO (kind 6).
             // READ_MEM (kind 1): plain memory only, as much as one RESULT holds.
             if let [1, a0, a1, a2, l0, l1, ..] = payload.as_slice() {
                 let addr = u32::from_le_bytes([*a0, *a1, *a2, 0]);
@@ -406,6 +616,12 @@ fn pump_selected(m: &mut Machine, slot: u8) -> Step {
                 if !io { r.extend((0..len as u32).map(|i| m.sys.read((addr + i) & 0xFF_FFFF))); }
                 request(m, slot, op::RESULT, &r);
                 return if io { Step::Refused } else { Step::Read(addr, len) };
+            }
+            // MOUSE_TO (kind 6): answered by feed_mouse once delivered.
+            if let [6, x0, x1, y0, y1, b, ..] = payload.as_slice() {
+                let (x, y) = (u16::from_le_bytes([*x0, *x1]), u16::from_le_bytes([*y0, *y1]));
+                m.agent_mouse.push_back((seq, x as i32, y as i32, *b != 0));
+                return Step::Pointed(x, y, *b != 0);
             }
             let (verdict, value, step) = match payload.as_slice() {
                 [4, k, ..] if m.agent_keys.is_some() && input_full(m) => {
@@ -442,6 +658,10 @@ fn pump_selected(m: &mut Machine, slot: u8) -> Step {
             };
             request(m, slot, op::RESULT, &[seq as u8, (seq >> 8) as u8, verdict, value]);
             step
+        }
+        op::ERROR if payload == [crate::slot::pythia::error::CANCELLED] => {
+            drop_agent_input(m);
+            Step::Cancelled
         }
         op::ERROR => Step::Failed(match payload.split_first() {
             Some((&crate::slot::pythia::error::BACKEND, msg)) => String::from_utf8_lossy(msg).into_owned(),
@@ -498,7 +718,7 @@ mod tests {
         }
         boot_rom01_to_applesoft(&mut m); // card absent during boot
         m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Echo::scripted(events)))));
-        assert_eq!(grant_input(&mut m, 4), CAP_INPUT);
+        assert_eq!(grant_input(&mut m, 4), Ok(CAP_INPUT));
         declare_driver_memory(&mut m, 4);
         request(&mut m, 4, op::PROMPT, b"compute 2+2");
         request(&mut m, 4, op::AGENT, b"");
@@ -527,7 +747,7 @@ mod tests {
         let mt = std::env::var("PYTHIA_MAX_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(4000);
         let backend = Http::new(&url, &model).with_vision().with_applesoft_listing().with_max_tokens(mt).with_max_steps(40);
         m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(backend))));
-        grant_input(&mut m, 4);
+        grant_input(&mut m, 4).unwrap();
         declare_driver_memory(&mut m, 4);
         request(&mut m, 4, op::PROMPT,
             b"This is an Apple II Applesoft BASIC prompt (]). Make it display the number 4. \
@@ -557,7 +777,7 @@ mod tests {
         let events: Vec<Event> = prog.iter().map(|k| Event::Propose(Action::KeyInject(*k))).collect();
         boot_rom01_to_applesoft(&mut m);
         m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Echo::scripted(events)))));
-        grant_input(&mut m, 4);
+        grant_input(&mut m, 4).unwrap();
         declare_driver_memory(&mut m, 4);
         request(&mut m, 4, op::PROMPT, b"type fast");
         request(&mut m, 4, op::AGENT, b"");
@@ -583,7 +803,7 @@ mod tests {
         let events: Vec<Event> = keys.iter().map(|k| Event::Propose(Action::KeyInject(*k))).collect();
         boot_rom01_to_applesoft(&mut m);
         m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Echo::scripted(events)))));
-        grant_input(&mut m, 4);
+        grant_input(&mut m, 4).unwrap();
         declare_driver_memory(&mut m, 4);
         request(&mut m, 4, op::PROMPT, b"scripted");
         request(&mut m, 4, op::AGENT, b"");
@@ -696,6 +916,7 @@ mod tests {
         impl Backend for Recorder {
             fn submit(&mut self, r: Request) { self.1.lock().unwrap().push(r); }
             fn poll(&mut self) -> Option<Event> { self.0.pop_front() }
+            fn reset(&mut self) {}
         }
         let Some(mut m) = rom01() else {
             eprintln!("skipped: needs roms/rom01.bin");
@@ -791,6 +1012,7 @@ mod tests {
         impl Backend for Recorder {
             fn submit(&mut self, r: Request) { self.1.lock().unwrap().push(r); }
             fn poll(&mut self) -> Option<Event> { self.0.pop_front() }
+            fn reset(&mut self) {}
         }
         let Some(mut m) = rom01() else {
             eprintln!("skipped: needs roms/rom01.bin");
@@ -806,7 +1028,7 @@ mod tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let out = [Event::Propose(Action::KeyInject(b'X'))].into();
         m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Recorder(out, seen.clone())))));
-        grant_input(&mut m, 4);
+        grant_input(&mut m, 4).unwrap();
         use_hardware_keyboard(&mut m);
         for _ in 0..(KEY_HOLD + 60) {
             m.run_frame();
@@ -857,7 +1079,7 @@ mod tests {
         let events: Vec<Event> = keys.iter().map(|k| Event::Propose(Action::KeyInject(*k))).collect();
         boot_rom01_to_applesoft(&mut m);
         m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Echo::scripted(events)))));
-        grant_input(&mut m, 4);
+        grant_input(&mut m, 4).unwrap();
         declare_driver_memory(&mut m, 4);
         request(&mut m, 4, op::PROMPT, b"type a lot");
         request(&mut m, 4, op::AGENT, b"");
@@ -887,7 +1109,7 @@ mod tests {
         let events: Vec<Event> = prog.iter().map(|k| Event::Propose(Action::KeyInject(*k))).collect();
         boot_rom01_to_applesoft(&mut m);
         m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Echo::scripted(events)))));
-        grant_input(&mut m, 4);
+        grant_input(&mut m, 4).unwrap();
         declare_driver_memory(&mut m, 4);
         request(&mut m, 4, op::PROMPT, b"type a program");
         request(&mut m, 4, op::AGENT, b"");
@@ -957,7 +1179,7 @@ mod tests {
         };
         assert!(run(&mut m).is_some(), "the first session ends");
         release_input(&mut m);
-        follow_up(&mut m, 4, CAP_INPUT, false, &follow_up_prompt("write a second program", "compute 2+2", "done"));
+        follow_up(&mut m, 4, CAP_INPUT, false, &follow_up_prompt("write a second program", "compute 2+2", "done")).unwrap();
         assert!(run(&mut m).is_some(), "and a follow-up runs to its own end");
     }
 
@@ -965,5 +1187,397 @@ mod tests {
     fn a_follow_up_reminds_the_agent_what_came_before() {
         let p = follow_up_prompt("now make it print 5", "print 4", "printed 4");
         assert!(p.contains("now make it print 5") && p.contains("print 4") && p.contains("printed 4"), "{p}");
+    }
+
+    /// A machine that idles in a loop (no firmware reads the mouse), the
+    /// card in slot 4 proposing `events`, CAP_INPUT granted; super hi-res
+    /// in 640 mode with the pointer at (0, 0). Returns what the card asked
+    /// of its backend.
+    fn mouse_machine(events: Vec<crate::slot::pythia::backend::Event>) -> (Machine, Requests) {
+        use crate::slot::pythia::backend::{Backend, Event, Request};
+        use crate::slot::pythia::Pythia;
+        use std::sync::{Arc, Mutex};
+        struct Recorder(std::collections::VecDeque<Event>, Requests);
+        impl Backend for Recorder {
+            fn submit(&mut self, r: Request) { self.1.lock().unwrap().push(r); }
+            fn poll(&mut self) -> Option<Event> { self.0.pop_front() }
+            fn reset(&mut self) {}
+        }
+        let mut rom = vec![0xEA; 0x2_0000];
+        rom[0x1_E000..0x1_E003].copy_from_slice(&[0x4C, 0x00, 0xE0]); // JMP $E000
+        rom[0x1_FFFC] = 0x00;
+        rom[0x1_FFFD] = 0xE0;
+        let mut m = Machine::new(rom, 2);
+        m.sys.video.newvideo |= 0x80;
+        m.sys.mem.slow[0x1_9D00..0x1_9D00 + 200].fill(0x80); // every line 640 mode
+        let got = Arc::new(Mutex::new(Vec::new()));
+        m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Recorder(events.into(), got.clone())))));
+        assert_eq!(grant_input(&mut m, 4), Ok(CAP_INPUT));
+        (m, got)
+    }
+
+    type Requests = std::sync::Arc<std::sync::Mutex<Vec<crate::slot::pythia::backend::Request>>>;
+
+    /// The verdicts (verdict, value) among the requests.
+    fn results(got: &Requests) -> Vec<(u8, u8)> {
+        use crate::slot::pythia::backend::Request;
+        got.lock().unwrap().iter().filter_map(|r| match r { Request::Result { verdict, value, .. } => Some((*verdict, *value)), _ => None }).collect()
+    }
+
+    /// One report the guest's mouse firmware read: where the pointer was
+    /// after it, and the button.
+    type Report = (u16, u16, bool);
+
+    /// Play the guest's mouse firmware: read every waiting ADB report and
+    /// move the pointer in the screen holes, as GS/OS keeps it.
+    fn firmware(m: &mut Machine, seen: &mut Vec<Report>) {
+        scaled_firmware(m, seen, 1);
+    }
+
+    /// `firmware` for a guest that scales each delta (acceleration, say).
+    fn scaled_firmware(m: &mut Machine, seen: &mut Vec<Report>, scale: i32) {
+        let d = |b: u8| scale * ((b << 1) as i8 >> 1) as i32; // 7-bit two's complement
+        while !m.sys.adb.mouse_idle() {
+            let (x, y) = (m.sys.adb.read_mouse(), m.sys.adb.read_mouse());
+            let (gx, gy) = m.guest_pointer().unwrap();
+            let (gx, gy) = ((gx as i32 + d(x)).clamp(0, 639) as u16, (gy as i32 + d(y)).clamp(0, 199) as u16);
+            let f = &mut m.sys.mem.fast;
+            [f[0x047C], f[0x057C]] = gx.to_le_bytes();
+            [f[0x04FC], f[0x05FC]] = gy.to_le_bytes();
+            seen.push((gx, gy, y & 0x80 == 0));
+        }
+    }
+
+    fn drive_mouse(m: &mut Machine, frames: usize, guest_reads: bool) -> Vec<Report> {
+        let mut seen = Vec::new();
+        for _ in 0..frames {
+            m.run_frame();
+            feed_mouse(m, 4);
+            pump(m, 4);
+            if guest_reads { firmware(m, &mut seen); }
+        }
+        seen
+    }
+
+    /// The button states in the order the guest saw them change.
+    fn edges(seen: &[Report]) -> Vec<bool> {
+        let mut e: Vec<bool> = Vec::new();
+        for &(_, _, b) in seen { if e.last().copied().unwrap_or(false) != b { e.push(b); } }
+        e
+    }
+
+    fn mouse_to(x: u16, y: u16, button: bool) -> crate::slot::pythia::backend::Event {
+        crate::slot::pythia::backend::Event::Propose(crate::slot::pythia::Action::MouseTo { x, y, button })
+    }
+
+    #[test]
+    fn a_click_moves_the_pointer_there_first_then_presses_and_releases() {
+        // Framebuffer (232, 116) is guest (200, 100): the border is 32 x 16.
+        let (mut m, got) = mouse_machine(vec![mouse_to(232, 116, false), mouse_to(232, 116, true), mouse_to(232, 116, false)]);
+        let seen = drive_mouse(&mut m, 60, true);
+        assert_eq!(m.guest_pointer(), Some((200, 100)));
+        assert_eq!(edges(&seen), [true, false], "{seen:?}");
+        let down = seen.iter().position(|r| r.2).unwrap();
+        assert_eq!((seen[down].0, seen[down].1), (200, 100), "pressed only once there: {seen:?}");
+        assert_eq!(results(&got), [(0, 0); 3], "each executed once the guest read it");
+    }
+
+    #[test]
+    fn a_double_click_is_two_clicks_close_together() {
+        let mut ev = vec![mouse_to(132, 66, false)];
+        for b in [true, false, true, false] { ev.push(mouse_to(132, 66, b)); }
+        let (mut m, got) = mouse_machine(ev);
+        let mut seen = Vec::new();
+        let (mut first, mut last) = (None, None);
+        for f in 0..60 {
+            m.run_frame();
+            feed_mouse(&mut m, 4);
+            pump(&mut m, 4);
+            let before = edges(&seen).len();
+            firmware(&mut m, &mut seen);
+            if edges(&seen).len() > before { first.get_or_insert(f); last = Some(f); }
+        }
+        assert_eq!(edges(&seen), [true, false, true, false], "one edge per report: {seen:?}");
+        assert!(last.unwrap() - first.unwrap() <= 20, "inside a double-click time: frames {first:?}..{last:?}");
+        assert_eq!(results(&got).len(), 5);
+    }
+
+    #[test]
+    fn a_drag_holds_the_button_all_the_way() {
+        let ev = vec![mouse_to(132, 66, false), mouse_to(132, 66, true), mouse_to(432, 166, true), mouse_to(432, 166, false)];
+        let (mut m, _) = mouse_machine(ev);
+        let seen = drive_mouse(&mut m, 90, true);
+        assert_eq!(edges(&seen), [true, false], "{seen:?}");
+        let (down, up) = (seen.iter().position(|r| r.2).unwrap(), seen.iter().rposition(|r| r.2).unwrap() + 1);
+        assert_eq!((seen[down].0, seen[down].1), (100, 50));
+        assert_eq!((seen[up].0, seen[up].1), (400, 150), "released at the far end: {seen:?}");
+    }
+
+    #[test]
+    fn a_mouse_nothing_reads_fails_instead_of_hanging() {
+        let (mut m, got) = mouse_machine(vec![mouse_to(232, 116, true)]);
+        drive_mouse(&mut m, MOUSE_HOLD as usize + 30, false);
+        assert_eq!(results(&got), [(3, NOT_READING_INPUT)]);
+        assert!(m.agent_mouse.is_empty());
+    }
+
+    #[test]
+    fn release_input_drops_pending_mouse_moves() {
+        let (mut m, _) = mouse_machine(vec![mouse_to(232, 116, true)]);
+        for _ in 0..5 { m.run_frame(); pump(&mut m, 4); }
+        assert_eq!(m.agent_mouse.len(), 1);
+        release_input(&mut m);
+        assert!(m.agent_mouse.is_empty());
+    }
+
+    #[test]
+    fn kill_stops_the_session_and_hands_back_the_keyboard_and_mouse() {
+        use crate::slot::pythia::Action;
+        use crate::slot::pythia::backend::Event;
+        let ev = vec![Event::Propose(Action::KeyInject(b'A')), mouse_to(232, 116, true), mouse_to(132, 66, true),
+            Event::Propose(Action::KeyInject(b'B')), mouse_to(432, 166, false)];
+        let (mut m, got) = mouse_machine(ev);
+        use_hardware_keyboard(&mut m);
+        for _ in 0..3 { m.run_frame(); pump(&mut m, 4); } // queued, not yet delivered
+        assert!(!m.agent_mouse.is_empty() && m.agent_keys.as_ref().is_some_and(|q| !q.is_empty()));
+        kill(&mut m, 4);
+        assert!(killed(&mut m, 4), "the card latched KILLED");
+        assert!(m.agent_mouse.is_empty() && m.agent_keys.is_none() && m.agent_key_inflight.is_none());
+        assert!(got.lock().unwrap().contains(&crate::slot::pythia::backend::Request::Cancel), "the backend was cancelled");
+        let mut seen = Vec::new();
+        for _ in 0..30 {
+            m.run_frame();
+            feed_keyboard(&mut m, 4);
+            feed_mouse(&mut m, 4);
+            assert_eq!(pump(&mut m, 4), Step::Killed, "nothing proposed after KILL");
+            firmware(&mut m, &mut seen);
+        }
+        assert!(seen.is_empty(), "nothing delivered after KILL: {seen:?}");
+        // The host's pointer steers the guest again.
+        for _ in 0..10 { m.mouse_to(332, 116, false); firmware(&mut m, &mut seen); }
+        assert_eq!(m.guest_pointer(), Some((300, 100)));
+    }
+
+    #[test]
+    fn a_reset_during_a_session_kills_it_first() {
+        let (mut m, got) = mouse_machine(vec![mouse_to(232, 116, true)]);
+        for _ in 0..3 { m.run_frame(); pump(&mut m, 4); }
+        reset(&mut m, Some(4));
+        assert!(got.lock().unwrap().contains(&crate::slot::pythia::backend::Request::Cancel), "no live worker survives a reset");
+        assert!(m.agent_mouse.is_empty());
+        assert!(!killed(&mut m, 4), "and /RST releases the card, as on the real machine");
+    }
+
+    #[test]
+    fn a_kill_from_anywhere_mid_drag_stops_the_pointer_and_ends_the_session() {
+        let ev = vec![mouse_to(132, 66, false), mouse_to(132, 66, true), mouse_to(632, 216, true), mouse_to(632, 216, false)];
+        let (mut m, _) = mouse_machine(ev);
+        let mut seen = Vec::new();
+        while !seen.last().is_some_and(|r: &Report| r.2) { // until the button is down
+            m.run_frame();
+            feed_mouse(&mut m, 4);
+            assert_eq!(pump(&mut m, 4) == Step::Killed, false);
+            firmware(&mut m, &mut seen);
+        }
+        // Not the host's kill(): code in the guest selects the card and fires it.
+        let sel = m.sys.mem.slotromsel;
+        m.sys.write(0xC02D, sel | 0x10);
+        m.sys.write(0xC0C0 + crate::slot::pythia::reg::KILL as u32, crate::slot::pythia::KILL_KEY);
+        m.sys.write(0xC02D, sel);
+        let at = m.guest_pointer();
+        m.run_frame();
+        feed_mouse(&mut m, 4);
+        firmware(&mut m, &mut seen);
+        assert_eq!(pump(&mut m, 4), Step::Killed);
+        assert!(m.agent_mouse.is_empty(), "the rest of the drag is dropped");
+        for _ in 0..30 { m.run_frame(); feed_mouse(&mut m, 4); firmware(&mut m, &mut seen); }
+        assert_eq!(m.guest_pointer(), at, "the pointer goes no further");
+        for _ in 0..10 { m.mouse_to(332, 116, false); firmware(&mut m, &mut seen); }
+        assert_eq!(m.guest_pointer(), Some((300, 100)), "the host's pointer steers it again");
+    }
+
+    #[test]
+    fn a_cancelled_session_reports_its_end_and_hands_input_back() {
+        use crate::slot::pythia::backend::{Backend, Event, Request, CANCELLED};
+        use crate::slot::pythia::Pythia;
+        /// Ends as the agent machine does when cancelled: with the cancel cause.
+        struct Ends(Option<Event>);
+        impl Backend for Ends {
+            fn submit(&mut self, r: Request) { if r == Request::Cancel { self.0 = Some(Event::Error(CANCELLED.to_vec())); } }
+            fn poll(&mut self) -> Option<Event> { self.0.take() }
+            fn reset(&mut self) {}
+        }
+        let (mut m, _) = mouse_machine(vec![]);
+        m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Ends(None)))));
+        use_hardware_keyboard(&mut m);
+        m.agent_keys.as_mut().unwrap().push_back((1, b'X'));
+        m.agent_mouse.push_back((2, 100, 100, true));
+        request(&mut m, 4, op::CANCEL, b"");
+        let mut end = None;
+        for _ in 0..10 {
+            m.run_frame();
+            match pump(&mut m, 4) { Step::Idle => {} s => { end = Some(s); break } }
+        }
+        assert_eq!(end, Some(Step::Cancelled));
+        assert!(m.agent_keys.is_none() && m.agent_mouse.is_empty(), "nothing queued lands after a cancel");
+    }
+
+    #[test]
+    fn granting_leaves_the_slot_switches_as_found() {
+        // On a IIgs slot 4's internal firmware is the mouse: left switched to
+        // the card, GS/OS stops reading ADB mouse reports.
+        let (mut m, _) = mouse_machine(vec![]);
+        m.sys.write(0xC02D, 0x80);
+        let before = m.sys.mem.slotromsel;
+        assert_eq!(grant(&mut m, 4, CAP_INPUT), Ok(CAP_INPUT));
+        assert_eq!(grant_input(&mut m, 4), Ok(CAP_INPUT));
+        assert_eq!(m.sys.mem.slotromsel, before);
+    }
+
+    #[test]
+    fn a_guest_that_reads_slowly_still_gets_the_whole_move() {
+        // NOT_READING_INPUT means MOUSE_HOLD frames with no read at all, not
+        // a long move read slowly: here one report every 20 frames.
+        let (mut m, got) = mouse_machine(vec![mouse_to(671, 215, false)]);
+        let mut seen = Vec::new();
+        for f in 0..600 {
+            m.run_frame();
+            feed_mouse(&mut m, 4);
+            pump(&mut m, 4);
+            if f % 20 == 0 { firmware(&mut m, &mut seen); }
+        }
+        assert!(seen.len() >= 10, "a long move: {} reports", seen.len());
+        assert_eq!(results(&got), [(0, 0)]);
+        assert_eq!(m.guest_pointer(), Some((639, 199)));
+    }
+
+    #[test]
+    fn a_follow_up_keeps_the_capabilities_the_session_had() {
+        // The trust window closes at the first proposal until /RST; against
+        // a closed window a grant's caps write revokes. Re-granting for a
+        // follow-up left the new session with no CAP_INPUT at all.
+        let (mut m, got) = mouse_machine(vec![mouse_to(232, 116, false)]);
+        let mut seen = Vec::new();
+        for _ in 0..30 { m.run_frame(); feed_mouse(&mut m, 4); pump(&mut m, 4); firmware(&mut m, &mut seen); }
+        assert_eq!(results(&got), [(0, 0)], "the first session's proposal closed the window");
+        assert_eq!(follow_up(&mut m, 4, CAP_INPUT, true, "and now?"), Ok(()));
+        let dev = 0xC0C0;
+        assert_eq!(with_card(&mut m, 4, |m| m.sys.read(dev + 8)), CAP_INPUT, "still granted");
+    }
+
+    #[test]
+    fn a_closed_trust_window_is_never_granted_into() {
+        // Against a closed window the card counts a caps write as a revoke:
+        // asking for more must write nothing and say a reset is needed.
+        use crate::slot::pythia::CAP_DMA;
+        let (mut m, got) = mouse_machine(vec![mouse_to(232, 116, false)]);
+        let mut seen = Vec::new();
+        for _ in 0..30 { m.run_frame(); feed_mouse(&mut m, 4); pump(&mut m, 4); firmware(&mut m, &mut seen); }
+        assert_eq!(results(&got), [(0, 0)], "a proposal closed the window");
+        let caps = |m: &mut Machine| with_card(m, 4, |m| m.sys.read(0xC0C8));
+        let e = follow_up(&mut m, 4, CAP_INPUT | CAP_DMA, true, "and poke too").unwrap_err();
+        assert!(e.contains("needs a reset"), "{e}");
+        assert_eq!(caps(&mut m), CAP_INPUT, "untouched: not revoked");
+        // A session revoked mid-session (caps 0, window closed) says so too,
+        // instead of running with nothing and being denied at every step.
+        with_card(&mut m, 4, |m| m.sys.write(0xC0C8, 0));
+        assert_eq!(caps(&mut m), 0);
+        assert!(follow_up(&mut m, 4, CAP_INPUT, true, "again").unwrap_err().contains("needs a reset"));
+    }
+
+    #[test]
+    fn the_mediated_driver_refuses_code() {
+        // Full control is Palimpsest's alone (mailbox #41): this driver runs
+        // no code, so a posted EXEC, EVAL or STATE gets verdict 1.
+        use crate::slot::pythia::{backend::Event, Action};
+        let ev = vec![Event::Propose(Action::Exec { source: b"x = 1".to_vec() }),
+            Event::Propose(Action::Eval { source: b"x".to_vec() }), Event::Propose(Action::State)];
+        let (mut m, got) = mouse_machine(ev);
+        let mut steps = Vec::new();
+        for _ in 0..20 { m.run_frame(); steps.push(pump(&mut m, 4)); }
+        assert_eq!(results(&got), [(1, 0); 3]);
+        assert_eq!(steps.iter().filter(|s| **s == Step::Refused).count(), 3, "and nothing else happened: {steps:?}");
+    }
+
+    #[test]
+    fn a_move_that_never_arrives_ends_and_presses_nothing() {
+        // A guest that doubles every delta reflects the pointer around the
+        // target forever (the verifier's stand-in for a bounded drag or a
+        // scaled mouse). The move must end, without its button edge.
+        let (mut m, got) = mouse_machine(vec![mouse_to(232, 116, false), mouse_to(232, 116, true)]);
+        let mut seen = Vec::new();
+        for _ in 0..400 {
+            m.run_frame();
+            feed_mouse(&mut m, 4);
+            pump(&mut m, 4);
+            scaled_firmware(&mut m, &mut seen, 2);
+        }
+        let r = results(&got);
+        assert_eq!(r.first(), Some(&(3, DID_NOT_ARRIVE)), "{r:?}");
+        assert!(seen.iter().all(|s| !s.2), "no press while it hadn't arrived: {seen:?}");
+    }
+
+    #[test]
+    fn a_very_slow_reader_still_gets_a_move_that_arrives() {
+        // Mailbox #58: the moves arrive, one read per 30 frames; only reads
+        // that make no progress (or no reads at all) may end a move.
+        let (mut m, got) = mouse_machine(vec![mouse_to(671, 215, false)]);
+        let mut seen = Vec::new();
+        for f in 0..900 {
+            m.run_frame();
+            feed_mouse(&mut m, 4);
+            pump(&mut m, 4);
+            if f % 30 == 0 { firmware(&mut m, &mut seen); }
+        }
+        assert_eq!(results(&got), [(0, 0)]);
+        assert_eq!(m.guest_pointer(), Some((639, 199)));
+    }
+
+    #[test]
+    fn a_machine_that_carries_a_full_control_session_says_so() {
+        // Mailbox #59: code planted in one session can stand in for the
+        // driver in the next one started without a reset: tell the user.
+        use crate::slot::pythia::{backend::Event, Action};
+        let (mut m, _) = mouse_machine(vec![Event::Propose(Action::Exec { source: b"x = 1".to_vec() })]);
+        assert_eq!(carried_notice(&m, 4), None, "nothing posted yet");
+        for _ in 0..5 { m.run_frame(); pump(&mut m, 4); }
+        assert_eq!(carried_notice(&m, 4), Some(CARRIED_FULL_CONTROL), "a session posted code");
+        reset(&mut m, None); // F12
+        assert_eq!(carried_notice(&m, 4), None, "a reset clears it");
+    }
+
+    #[test]
+    fn an_attach_taken_without_a_driver_is_given_up() {
+        // Mailbox #60: guest code that writes $C0CA swallows the request;
+        // the host must not wait forever for a driver that isn't coming.
+        let (mut m, _) = mouse_machine(vec![]);
+        let mut watch = start_palimpsest(&mut m, 4, "a goal");
+        m.run_frame();
+        assert_eq!(watch.tick(&mut m, 4), Attach::Waiting, "requested, not yet taken");
+        let sel = m.sys.mem.slotromsel;
+        m.sys.write(0xC02D, sel | 0x10);
+        m.sys.write(0xC0C0 + crate::slot::pythia::reg::ATTACH as u32, 0); // taken: no driver
+        m.sys.write(0xC02D, sel);
+        let mut frames = 0;
+        let mut got = Attach::Waiting;
+        while got != Attach::Abandoned && frames < ATTACH_ANSWER_FRAMES + 50 {
+            m.run_frame();
+            got = watch.tick(&mut m, 4);
+            frames += 1;
+        }
+        assert_eq!(got, Attach::Abandoned);
+        assert!((ATTACH_ANSWER_FRAMES..ATTACH_ANSWER_FRAMES + 5).contains(&frames), "{frames} frames");
+    }
+
+    #[test]
+    fn a_host_request_leaves_the_page_register_as_it_found_it() {
+        // Mailbox #74: a live serve() may be between its own PAGE writes
+        // when the host writes a request (a follow-up's PROMPT and AGENT).
+        let (mut m, _) = mouse_machine(vec![]);
+        let page = |m: &mut Machine| with_card(m, 4, |m| m.sys.read(0xC0C0 + crate::slot::pythia::reg::PAGE as u32));
+        with_card(&mut m, 4, |m| m.sys.write(0xC0C0 + crate::slot::pythia::reg::PAGE as u32, 1));
+        assert_eq!(page(&mut m), 1);
+        request(&mut m, 4, op::PROMPT, b"a follow-up");
+        assert_eq!(page(&mut m), 1, "the guest's page back");
     }
 }

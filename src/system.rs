@@ -69,6 +69,15 @@ pub struct System {
 }
 
 impl System {
+    /// A drive is running (the Pythia's `wait` doesn't end on a pause
+    /// while one does): the IWM's enable line, which drops when the
+    /// software stops the drive. A 3.5" drive's own motor flag stays up
+    /// once GS/OS has used it, so it isn't the signal (mailbox #92).
+    /// NOT-FROM-SCHEMATIC: the emulator's signal.
+    pub fn drive_busy(&self) -> bool {
+        self.iwm.motor_on()
+    }
+
     pub fn new(rom: Vec<u8>, ram_banks: usize) -> Self {
         System {
             mem: Memory::new(ram_banks, rom),
@@ -296,7 +305,9 @@ impl System {
             // Vision tap (pull-based): copy the finished frame only to cards
             // that ask, so an idle card costs nothing on the hot path.
             let mode = self.video_mode();
+            let busy = self.drive_busy();
             for card in self.slots.iter_mut().flatten() {
+                card.drive_busy(busy);
                 if card.wants_frame() {
                     card.video_mode(mode);
                     card.video_frame(&self.fb, FB_W, FB_H);

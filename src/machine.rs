@@ -68,12 +68,20 @@ pub struct Machine {
     pub agent_key_inflight: Option<(u16, u32)>,
     /// Frames until the keyboard feed may type again.
     pub agent_key_wait: u32,
+    /// Host-driver state: verdicted MOUSE_TO proposals not yet delivered,
+    /// (seq, framebuffer x, y, button), and frames the first has waited
+    /// (see `pythia_host::feed_mouse`).
+    pub agent_mouse: std::collections::VecDeque<(u16, i32, i32, bool)>,
+    pub agent_mouse_wait: u32,
+    /// Steering the first toward its target: the closest it has come
+    /// (guest pixels, x + y), and reports since it came closer.
+    pub agent_mouse_steer: (u32, u32),
 }
 
 impl Machine {
     /// `ram_banks` counts all fast RAM banks (2 = the stock 128 KB board).
     pub fn new(rom: Vec<u8>, ram_banks: usize) -> Self {
-        let mut m = Machine { cpu: Cpu::new(), sys: System::new(rom, ram_banks), mouse_button: false, key_hold: 0, agent_keys: None, agent_key_inflight: None, agent_key_wait: 0 };
+        let mut m = Machine { cpu: Cpu::new(), sys: System::new(rom, ram_banks), mouse_button: false, key_hold: 0, agent_keys: None, agent_key_inflight: None, agent_key_wait: 0, agent_mouse: Default::default(), agent_mouse_wait: 0, agent_mouse_steer: (u32::MAX, 0) };
         m.reset();
         m
     }
@@ -88,6 +96,11 @@ impl Machine {
         self.sys.frame_done = false;
         while !self.sys.frame_done {
             self.cpu.step(&mut self.sys);
+        }
+        // A card pulling /RES (slot::SlotCard::reset_line): a reset, as
+        // from Ctrl-Reset, once per frame.
+        if self.sys.slots.iter().flatten().any(|c| c.reset_line()) {
+            self.reset();
         }
         // A worn audio stage hears the video circuit's current draw.
         if self.sys.sound.aging.wants_load() {
@@ -108,10 +121,27 @@ impl Machine {
     /// Where the guest's mouse firmware has the pointer: the slot 4 mouse
     /// screen holes ($047C/$057C X, $04FC/$05FC Y), which GS/OS keeps in
     /// super hi-res pixels (0-639 x 0-199 in 640 mode). None outside SHR.
+    /// Read from physical bank 0. The agent's observation (profile.rs) reads
+    /// the same bytes through the bus (READ_MEM), where 80STORE/PAGE2 or
+    /// RAMRD could redirect page 4 to aux; on the GS/OS desktop they don't,
+    /// and the P5 Finder test asserts the two agree at every look.
     pub fn guest_pointer(&self) -> Option<(u16, u16)> {
         if self.sys.video.newvideo & 0x80 == 0 { return None; }
         let f = &self.sys.mem.fast;
         Some((u16::from_le_bytes([f[0x047C], f[0x057C]]), u16::from_le_bytes([f[0x04FC], f[0x05FC]])))
+    }
+
+    /// Framebuffer position (`x`, `y`) in the guest pointer's units (super
+    /// hi-res pixels: 320-pixel units on a 320-mode line), clamped to the
+    /// picture. None outside super hi-res.
+    pub fn guest_target(&self, x: i32, y: i32) -> Option<(i32, i32)> {
+        use crate::video::{ACTIVE_H, ACTIVE_W, BORDER_X, BORDER_Y};
+        self.guest_pointer()?;
+        let ty = (y - BORDER_Y as i32).clamp(0, ACTIVE_H as i32 - 1);
+        let line = self.sys.mem.slow[0x1_9D00 + ty as usize];
+        let mut tx = (x - BORDER_X as i32).clamp(0, ACTIVE_W as i32 - 1);
+        if line & 0x80 == 0 { tx /= 2; } // 320 mode: pointer in 320-pixel units
+        Some((tx, ty))
     }
 
     /// Steer the guest pointer toward framebuffer position (`x`, `y`): send
@@ -119,18 +149,13 @@ impl Machine {
     /// so nothing overshoots. Outside super hi-res there is no known guest
     /// position, so only the button is passed through.
     pub fn mouse_to(&mut self, x: i32, y: i32, button: bool) {
-        use crate::video::{ACTIVE_H, ACTIVE_W, BORDER_X, BORDER_Y};
         if !self.sys.adb.mouse_idle() { return; }
         let pressed_changed = button != self.mouse_button;
         self.mouse_button = button;
-        let Some((gx, gy)) = self.guest_pointer() else {
+        let (Some((gx, gy)), Some((tx, ty))) = (self.guest_pointer(), self.guest_target(x, y)) else {
             if pressed_changed { self.sys.adb.mouse_move(0, 0, button); }
             return;
         };
-        let ty = (y - BORDER_Y as i32).clamp(0, ACTIVE_H as i32 - 1);
-        let line = self.sys.mem.slow[0x1_9D00 + ty as usize];
-        let mut tx = (x - BORDER_X as i32).clamp(0, ACTIVE_W as i32 - 1);
-        if line & 0x80 == 0 { tx /= 2; } // 320 mode: pointer in 320-pixel units
         let (dx, dy) = (tx - gx as i32, ty - gy as i32);
         if dx != 0 || dy != 0 || pressed_changed {
             self.sys.adb.mouse_move(dx, dy, button);

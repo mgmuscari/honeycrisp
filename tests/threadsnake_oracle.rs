@@ -191,6 +191,26 @@ fn gc_stress_gives_the_heap_back() {
     assert!(after.abs_diff(before) * 20 <= before, "before {before}, after {after}");
 }
 
+/// Mailbox #71 F14, #75: 1,000 suspended generators survive collections
+/// made while all of them are suspended (their frames are marked through
+/// the generators, off the running chain), and give the right values on.
+#[test]
+fn a_thousand_suspended_generators_survive_collections() {
+    let prog = "def gen(i):\n    data = [i, i + 1, str(i)]\n    total = 0\n    while True:\n        total += data[0]\n        got = yield total\n        if got is not None:\n            data = [got] * 2 + [str(got)]\n\
+gens = [gen(i) for i in range(1000)]\nfor gg in gens:\n    next(gg)\n\
+def gcs():\n    return peek(0x03A844) + 256 * peek(0x03A845)\n\
+c0 = gcs()\nk = 0\nwhile k < 200000 and gcs() - c0 < 3:\n    junk = [str(k) + 'garbage'] * 10\n    k += 1\n\
+print(gcs() - c0)\ns = 0\nfor gg in gens:\n    s += next(gg)\nprint(s)\n\
+print(gens[999].send(7), gens[0].send(1), next(gens[500]), gens[3].send(None))\n";
+    let mut r = Repl::boot().unwrap();
+    r.load_program(prog).unwrap();
+    let out = r.exec("run()", 60_000).unwrap().text;
+    let lines: Vec<&str> = out.lines().collect();
+    let gcs: u32 = lines[0].parse().unwrap_or_else(|_| panic!("{out}"));
+    assert!(gcs >= 1, "no collection while they were suspended: {out}");
+    assert_eq!(&lines[1..], ["999000", "2005 1 1500 9"], "{out}");
+}
+
 /// list.sort(key=) takes the items out of the list (mailbox #39, #40); an
 /// error on the way puts them back, innermost sort first, and nothing is
 /// left held: an aborted sort leaves its list as it was, and the heap too.
@@ -252,4 +272,28 @@ fn leaving_mid_sort_puts_the_list_back_once() {
     let out = r.exec("1 // 0", 200).unwrap();
     assert!(out.text.contains("ZeroDivisionError"), "{}", out.text);
     assert_eq!(r.exec("print(lst)", 200).unwrap().text, "[3, 1, 2, 5]\n");
+}
+
+/// A SyntaxError's text is compared by type only in the corpus, so the
+/// ones whose words matter (mailbox #40) are pinned here, word for word,
+/// as CPython 3.13 prints them.
+#[test]
+fn some_syntax_errors_word_for_word() {
+    for (src, line) in [
+        ("def f(a):\n    def g(a):\n        nonlocal a\n", "SyntaxError: name 'a' is parameter and nonlocal"),
+        ("def f(a, *, b):\n    nonlocal b\n", "SyntaxError: name 'b' is parameter and nonlocal"),
+        ("def f(*a, **k):\n    nonlocal k\n", "SyntaxError: name 'k' is parameter and nonlocal"),
+        ("def f():\n    y = 2\n    nonlocal y\n", "SyntaxError: name 'y' is assigned to before nonlocal declaration"),
+        ("x = 1\nnonlocal x\n", "SyntaxError: name 'x' is assigned to before nonlocal declaration"),
+        ("nonlocal x\n", "SyntaxError: nonlocal declaration not allowed at module level"),
+        // mailbox #80: yield in a comprehension, by its kind; a genexp too
+        ("def f():\n    return ((yield x) for x in range(3))\n", "SyntaxError: 'yield' inside generator expression"),
+        ("def f():\n    return {(yield x) for x in range(3)}\n", "SyntaxError: 'yield' inside set comprehension"),
+        ("def f():\n    return {x: (yield x) for x in range(3)}\n", "SyntaxError: 'yield' inside dict comprehension"),
+        ("def f():\n    return [x for x in range(3) if (yield x)]\n", "SyntaxError: 'yield' inside list comprehension"),
+        ("def f():\n    return ((yield) for x in range(3) for y in (yield))\n", "SyntaxError: 'yield' inside generator expression"),
+    ] {
+        let (got, _) = iigs(src, 300, false).unwrap();
+        assert_eq!(got, format!("{line}\n"), "{src:?}");
+    }
 }

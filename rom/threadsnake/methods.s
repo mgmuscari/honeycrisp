@@ -94,6 +94,9 @@ J_STRICT   = 71
 J_BASE     = 72
 J_RSPLIT   = 73
 J_FROMKEYS = 74
+J_SEND     = 75
+J_CLOSE    = 76
+J_THROW    = 77
 ; type rows
 MR_LIST    = 0
 MR_TUPLE   = 1
@@ -102,12 +105,16 @@ MR_DICT    = 3
 MR_SET     = 4
 MR_FROZENSET = 5
 MR_RANGE   = 6
+MR_GEN     = 7
 MK_KW      = $80            ; (mt_tab: the method takes keyword arguments)
+MK_GEN     = $40            ; (mt_tab: it takes iterables; a generator among
+                            ; them sends the call to prelude.s's <via>)
+MK_ROW     = $3F
 
 ; Per row: the type's name (<method 'x' of 'TYPE' objects>, errors).
 mr_names: .word ty_list & $FFFF, ty_tuple & $FFFF, ty_str & $FFFF
         .word ty_dict & $FFFF, ty_set & $FFFF, ty_frozenset & $FFFF
-        .word ty_range & $FFFF
+        .word ty_range & $FFFF, ty_generator & $FFFF
         .assert * - mr_names = MR_ROWS * 2, "a method row without a name"
 ; Per builtin: the row of the type it is, or $FF (str.lower, dict.get).
 bi_mrow: .byte $FF, $FF, MR_STR, $FF, $FF, $FF, $FF, MR_RANGE, MR_LIST
@@ -117,13 +124,14 @@ bi_mrow: .byte $FF, $FF, MR_STR, $FF, $FF, $FF, $FF, MR_RANGE, MR_LIST
 
 ; Per heap type: its row, or $FF.
 ty_mrow: .byte $FF, MR_STR, $FF, $FF, $FF, MR_RANGE, $FF, MR_LIST, $FF
-        .byte MR_TUPLE, $FF, MR_DICT, MR_SET, MR_FROZENSET, $FF, $FF, $FF
+        .byte MR_TUPLE, $FF, MR_DICT, MR_SET, MR_FROZENSET, $FF, $FF, $FF, $FF
+        .byte MR_GEN
         .assert * - ty_mrow = TY_N, "a heap type without a method row"
 
 ; The methods: type row (| MK_KW), name j, routine.
 mt_tab: .byte MR_LIST, J_APPEND
         .word lm_append & $FFFF
-        .byte MR_LIST, J_EXTEND
+        .byte MR_LIST|MK_GEN, J_EXTEND
         .word lm_extend & $FFFF
         .byte MR_LIST, J_INSERT
         .word lm_insert & $FFFF
@@ -163,7 +171,7 @@ mt_tab: .byte MR_LIST, J_APPEND
         .word dm_pop & $FFFF
         .byte MR_DICT, J_SETDEFAULT
         .word dm_setdefault & $FFFF
-        .byte MR_DICT|MK_KW, J_UPDATE
+        .byte MR_DICT|MK_KW|MK_GEN, J_UPDATE
         .word dm_update & $FFFF
         .byte MR_DICT, J_COPY
         .word dm_copy & $FFFF
@@ -181,108 +189,114 @@ mt_tab: .byte MR_LIST, J_APPEND
         .word sm_pop & $FFFF
         .byte MR_SET, J_CLEAR
         .word sm_clear & $FFFF
-        .byte MR_SET, J_UPDATE
+        .byte MR_SET|MK_GEN, J_UPDATE
         .word sm_update & $FFFF
         .byte MR_SET, J_COPY
         .word sm_copy & $FFFF
         .byte MR_FROZENSET, J_COPY
         .word sm_copy & $FFFF
-        .byte MR_SET, J_UNION
+        .byte MR_SET|MK_GEN, J_UNION
         .word sm_union & $FFFF
-        .byte MR_FROZENSET, J_UNION
+        .byte MR_FROZENSET|MK_GEN, J_UNION
         .word sm_union & $FFFF
-        .byte MR_SET, J_INTERSECTION
+        .byte MR_SET|MK_GEN, J_INTERSECTION
         .word sm_intersection & $FFFF
-        .byte MR_FROZENSET, J_INTERSECTION
+        .byte MR_FROZENSET|MK_GEN, J_INTERSECTION
         .word sm_intersection & $FFFF
-        .byte MR_SET, J_DIFFERENCE
+        .byte MR_SET|MK_GEN, J_DIFFERENCE
         .word sm_difference & $FFFF
-        .byte MR_FROZENSET, J_DIFFERENCE
+        .byte MR_FROZENSET|MK_GEN, J_DIFFERENCE
         .word sm_difference & $FFFF
-        .byte MR_SET, J_SYMDIFF
+        .byte MR_SET|MK_GEN, J_SYMDIFF
         .word sm_symdiff & $FFFF
-        .byte MR_FROZENSET, J_SYMDIFF
+        .byte MR_FROZENSET|MK_GEN, J_SYMDIFF
         .word sm_symdiff & $FFFF
-        .byte MR_SET, J_ISSUBSET
+        .byte MR_SET|MK_GEN, J_ISSUBSET
         .word sm_issubset & $FFFF
-        .byte MR_FROZENSET, J_ISSUBSET
+        .byte MR_FROZENSET|MK_GEN, J_ISSUBSET
         .word sm_issubset & $FFFF
-        .byte MR_SET, J_ISSUPERSET
+        .byte MR_SET|MK_GEN, J_ISSUPERSET
         .word sm_issuperset & $FFFF
-        .byte MR_FROZENSET, J_ISSUPERSET
+        .byte MR_FROZENSET|MK_GEN, J_ISSUPERSET
         .word sm_issuperset & $FFFF
-        .byte MR_SET, J_ISDISJOINT
+        .byte MR_SET|MK_GEN, J_ISDISJOINT
         .word sm_isdisjoint & $FFFF
-        .byte MR_FROZENSET, J_ISDISJOINT
+        .byte MR_FROZENSET|MK_GEN, J_ISDISJOINT
         .word sm_isdisjoint & $FFFF
-        .byte MR_SET, J_INTERSECTION_UPDATE
+        .byte MR_SET|MK_GEN, J_INTERSECTION_UPDATE
         .word sm_intersection_update & $FFFF
-        .byte MR_SET, J_DIFFERENCE_UPDATE
+        .byte MR_SET|MK_GEN, J_DIFFERENCE_UPDATE
         .word sm_difference_update & $FFFF
-        .byte MR_SET, J_SYMDIFF_UPDATE
+        .byte MR_SET|MK_GEN, J_SYMDIFF_UPDATE
         .word sm_symdiff_update & $FFFF
         .byte MR_STR|MK_KW, J_RSPLIT
-        .word sx_rsplit & $FFFF
+        .word sxv_rsplit & $FFFF
         .byte MR_STR|MK_KW, J_SPLIT
-        .word sx_split & $FFFF
-        .byte MR_STR, J_JOIN
-        .word sx_join & $FFFF
+        .word sxv_split & $FFFF
+        .byte MR_STR|MK_GEN, J_JOIN
+        .word sxv_join & $FFFF
         .byte MR_STR, J_STRIP
-        .word sx_strip & $FFFF
+        .word sxv_strip & $FFFF
         .byte MR_STR, J_LSTRIP
-        .word sx_lstrip & $FFFF
+        .word sxv_lstrip & $FFFF
         .byte MR_STR, J_RSTRIP
-        .word sx_rstrip & $FFFF
+        .word sxv_rstrip & $FFFF
         .byte MR_STR, J_STARTSWITH
-        .word sx_startswith & $FFFF
+        .word sxv_startswith & $FFFF
         .byte MR_STR, J_ENDSWITH
-        .word sx_endswith & $FFFF
+        .word sxv_endswith & $FFFF
         .byte MR_STR, J_FIND
-        .word sx_find & $FFFF
+        .word sxv_find & $FFFF
         .byte MR_STR, J_RFIND
-        .word sx_rfind & $FFFF
+        .word sxv_rfind & $FFFF
         .byte MR_STR, J_RINDEX
-        .word sx_rindex & $FFFF
+        .word sxv_rindex & $FFFF
         .byte MR_STR, J_INDEX
-        .word sx_index & $FFFF
+        .word sxv_index & $FFFF
         .byte MR_STR, J_COUNT
-        .word sx_count & $FFFF
+        .word sxv_count & $FFFF
         .byte MR_STR, J_REPLACE
-        .word sx_replace & $FFFF
+        .word sxv_replace & $FFFF
         .byte MR_STR, J_UPPER
-        .word sx_upper & $FFFF
+        .word sxv_upper & $FFFF
         .byte MR_STR, J_LOWER
-        .word sx_lower & $FFFF
+        .word sxv_lower & $FFFF
         .byte MR_STR, J_ISDIGIT
-        .word sx_isdigit & $FFFF
+        .word sxv_isdigit & $FFFF
         .byte MR_STR, J_ISALPHA
-        .word sx_isalpha & $FFFF
+        .word sxv_isalpha & $FFFF
         .byte MR_STR, J_ISSPACE
-        .word sx_isspace & $FFFF
+        .word sxv_isspace & $FFFF
         .byte MR_STR, J_ISALNUM
-        .word sx_isalnum & $FFFF
+        .word sxv_isalnum & $FFFF
         .byte MR_STR, J_ISUPPER
-        .word sx_isupper & $FFFF
+        .word sxv_isupper & $FFFF
         .byte MR_STR, J_ISLOWER
-        .word sx_islower & $FFFF
+        .word sxv_islower & $FFFF
         .byte MR_STR, J_SPLITLINES
-        .word sx_splitlines & $FFFF
+        .word sxv_splitlines & $FFFF
         .byte MR_STR, J_PARTITION
-        .word sx_partition & $FFFF
+        .word sxv_partition & $FFFF
         .byte MR_STR, J_RPARTITION
-        .word sx_rpartition & $FFFF
+        .word sxv_rpartition & $FFFF
         .byte MR_STR, J_ZFILL
-        .word sx_zfill & $FFFF
+        .word sxv_zfill & $FFFF
         .byte MR_STR, J_LJUST
-        .word sx_ljust & $FFFF
+        .word sxv_ljust & $FFFF
         .byte MR_STR, J_RJUST
-        .word sx_rjust & $FFFF
+        .word sxv_rjust & $FFFF
         .byte MR_STR, J_CENTER
-        .word sx_center & $FFFF
+        .word sxv_center & $FFFF
         .byte MR_STR, J_CAPITALIZE
-        .word sx_capitalize & $FFFF
+        .word sxv_capitalize & $FFFF
         .byte MR_STR, J_TITLE
-        .word sx_title & $FFFF
+        .word sxv_title & $FFFF
+        .byte MR_GEN, J_SEND
+        .word gm_send & $FFFF
+        .byte MR_GEN, J_CLOSE
+        .word gm_close & $FFFF
+        .byte MR_GEN, J_THROW
+        .word gm_throw & $FFFF
 mt_tab_end:
 MT_K       = (mt_tab_end - mt_tab) / 4
 
@@ -301,7 +315,7 @@ mt_init:
 @e:     cpy #MT_K*4
         beq @x
         lda mt_tab,y            ; row * MT_NAMES + j
-        and #$007F
+        and #MK_ROW
         asl a
         tax
         lda mr_base,x
@@ -327,8 +341,8 @@ mt_init:
 
 ; Where each row starts in mt_grid: row * MT_NAMES.
 mr_base: .word 0, MT_NAMES, 2*MT_NAMES, 3*MT_NAMES, 4*MT_NAMES, 5*MT_NAMES
-        .word 6*MT_NAMES
-        .assert MR_ROWS = 7, "mr_base has a word per row"
+        .word 6*MT_NAMES, 7*MT_NAMES
+        .assert MR_ROWS = 8, "mr_base has a word per row"
 
 ; A = entry k's routine; X = its row byte (row | MK_KW). k in A.
 ; Entry A16 I16; exit A16 I16. Y clobbered.
@@ -669,7 +683,7 @@ mt_call_unbound:
         lda 5,s
         tax
         lda mt_tab,x
-        and #$007F
+        and #MK_ROW
         cmp m0
         bne @bad
         pla
@@ -732,7 +746,7 @@ mu_name:
         jmp ts_putname
 mu_row: tax
         lda mt_tab,x
-        and #$007F
+        and #MK_ROW
         asl a
         tax
         lda mr_names,x
@@ -1118,7 +1132,14 @@ mt_call:
         bne @call
         ldx #e_mnokw & $FFFF
         jmp ts_raise
-@call:  jsr (mt_tab+2,x)
+@call:  lda mt_tab,x            ; a generator among its iterables:
+        and #MK_GEN             ; prelude.s's <via> drains it (gens.s)
+        beq @run
+        jsr gen_mtcheck
+        bcc @run
+        lda #PL_VIA
+        jmp gen_redirect
+@run:   jsr (mt_tab+2,x)
         jmp vm_done
 
 ; Call the bound method t0 (p2): its self goes in front of the
@@ -1348,16 +1369,7 @@ ar_check:
 
 ; t0 = argument A (0 = self).
 ; Entry A16 I16; exit A16 I16. A, Y clobbered.
-mt_arg: asl a
-        asl a
-        tay
-        lda [bi_args],y
-        sta t0
-        iny
-        iny
-        lda [bi_args],y
-        sta t0+2
-        rts
+mt_arg: LEAF_MT_ARG
 
 ; ---- list methods -----------------------------------------------------------
 
@@ -2712,7 +2724,6 @@ e_mro:  .byte "AttributeError: '",2,"' object attribute '",1,"' is read-only",0
 e_nodict: .byte "AttributeError: '",2,"' object has no attribute '",1,"' and no __dict__ for setting new attributes",0
 e_nokw: .byte "TypeError: ",1,"() takes no keyword arguments",0
 e_mnokw: .byte "TypeError: ",2,".",1,"() takes no keyword arguments",0
-e_fnkw: .byte "TypeError: ",1,"() got keyword arguments, which Threadsnake does not support yet",0
 e_kwunexp: .byte "TypeError: ",1,"() got an unexpected keyword argument '",8,"'",0
 e_mone: .byte "TypeError: ",2,".",1,"() takes exactly one argument (",5," given)",0
 e_mnone: .byte "TypeError: ",2,".",1,"() takes no arguments (",5," given)",0
@@ -2727,3 +2738,26 @@ e_sortpos: .byte "TypeError: sort() takes no positional arguments",0
 e_sortkw: .byte "TypeError: sort() takes at most 2 keyword arguments (",5," given)",0
 e_prsep: .byte "TypeError: sep must be None or a string, not ",2,0
 e_prend: .byte "TypeError: end must be None or a string, not ",2,0
+
+; strings.s's messages and keyword lists (it runs in $FC; ts_raise and
+; kw_only read $FE)
+kw_split: .word MT_FIRST+J_SEP, MT_FIRST+J_MAXSPLIT, 0
+e_argstr: .byte "TypeError: ",1,"() argument ",5," must be str, not ",2,0
+e_rarg: .byte "TypeError: replace() argument ",5," must be str, not ",2,0
+e_mustbe: .byte "TypeError: must be str, not ",2,0
+e_mustnone: .byte "TypeError: must be str or None, not ",2,0
+e_substr: .byte "ValueError: substring not found",0
+e_emptysep: .byte "ValueError: empty separator",0
+e_splitargs: .byte "TypeError: ",1,"() takes at most 2 arguments (",5," given)",0
+e_slargs: .byte "TypeError: splitlines() takes at most 1 argument (",5," given)",0
+e_replace2: .byte "TypeError: replace() takes at least 2 positional arguments (",5," given)",0
+e_replace3: .byte "TypeError: replace() takes at most 3 arguments (",5," given)",0
+e_withtype: .byte "TypeError: ",1," first arg must be str or a tuple of str, not ",2,0
+e_withtuple: .byte "TypeError: tuple for ",1," must only contain str, not ",2,0
+e_joinitem: .byte "TypeError: sequence item ",5,": expected str instance, ",3," found",0
+e_joiniter: .byte "TypeError: can only join an iterable",0
+e_strip: .byte "TypeError: strip arg must be None or str",0
+e_stripl: .byte "TypeError: lstrip arg must be None or str",0
+e_stripr: .byte "TypeError: rstrip arg must be None or str",0
+e_fill1: .byte "TypeError: The fill character must be exactly one character long",0
+e_fillchr: .byte "TypeError: The fill character must be a unicode character, not ",2,0
