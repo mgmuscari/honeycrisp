@@ -580,7 +580,10 @@ gc_contents:
 @iter:  cmp #TY_ITER
         beq @it
         cmp #TY_GEN             ; (a generator: its frame, the next running
-        bne @list               ; one, its code, a default)
+        bne @list               ; one, its code, a default, its exc_info's)
+        ldy #8
+        lda #GN_SIZE
+        bra gc_cells
 @it:
         ldy #8                  ; an iterator: a, b, c, d
         lda #24

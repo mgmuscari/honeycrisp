@@ -131,15 +131,11 @@ sum). Seeing a function's locals waits for a later slice. Pinned by
 `tests/threadsnake/exec_locals_1.py` and
 `tests/threadsnake/exec_locals_2.py`.
 
-## A generator's close() and throw() come in Tier 3
+## A generator's throw() takes one argument
 
-Both raise an exception inside the generator (GeneratorExit, or the one
-given), which needs Tier 3's exceptions. Until then they stop with
-`TypeError: generator.close() comes with exceptions (Threadsnake Tier
-3)` (and `throw()`'s likewise). `next()`, `send()`, `for` and `yield
-from` are CPython's.
-
-Pinned by `tests/threadsnake/gen_close.py`.
+`throw(e)` with an exception class or instance is CPython's; the two-
+and three-argument forms (deprecated since 3.12) are a TypeError. Not
+pinned by the oracle.
 
 ## Consumers take all of a generator's items first
 

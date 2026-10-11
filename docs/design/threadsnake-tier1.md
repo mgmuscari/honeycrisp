@@ -339,16 +339,42 @@ it, not a second mechanism.
     raise restores only the entries it unwinds.
   - Generators gain `throw()` and `close()`. StopIteration raised inside a
     generator becomes RuntimeError (PEP 479).
+    - **As built:** both resume the generator in a mode with `GM_THROW`
+      set, and the resume raises the exception where the generator
+      stopped (`gen_throw_in`). If it stopped in a `yield from` over a
+      generator, the throw goes to that generator instead, and so on
+      inward, as CPython's `gen_throw` does.
+      - `close()` throws GeneratorExit in mode `GM_CLOSE`. A yield then
+        is RuntimeError. A return gives `close()` its value (3.13). A
+        GeneratorExit coming out gives None (`gen_raised`, in the
+        unwinder's generator branch).
+      - PEP 479 is `gen_raised` too. The RuntimeError's cause is the
+        StopIteration, through `ex_mkf`'s `EXM_CAUSE`. The prelude's
+        generators are left out, because CPython's equivalents are
+        native code and let StopIteration through.
+      - Only the one-argument `throw()` is supported (a deviation).
+    - **exc_info per generator:** a generator keeps the exception it
+      handles while suspended (`GN_OWN`), and while it runs, its
+      resumer's (`GN_OUTER`). `gen_resume` swaps its own in, and
+      `gen_leave` swaps it back out. The one gap is when it handles the
+      very object its resumer handles: that is recorded as none, which
+      exc_info can't tell apart.
+    - A caught raise already finishes only the generators it unwinds,
+      since `ex_unwind` finishes each generator frame it leaves.
+      `vm_discard` runs only on the uncaught path. Pinned by
+      `gen_caught_raise.py`.
   - KeyboardInterrupt, RecursionError, MemoryError and TimeoutError become
     catchable.
     - **As built:** all four are caught like any other exception, with one
       exception: a **hard stop** (`EXF_HARD`, set by `vm_poll` through
-      `ex_hard`), which `ex_find` lets pass every except clause while
+      `ex_mkf`), which `ex_find` lets pass every except clause while
       finallys and cleanups still run. Hard stops are KILL; the user's
       Ctrl-C inside an agent's EXEC, EVAL or steer's run (the user wins
       over the agent's `except:`); and an EXEC still running a second
       (`PY_GRACE`) after its catchable 30 s TimeoutError, at every frame
-      from then on. A hard stop never pauses. The user's Ctrl-C in a
+      from then on. The user's Ctrl-C is sticky (#37): after a quarter
+      second (`PY_STOPG`, for its finallys), a hard KeyboardInterrupt at
+      every poll until >>>. A hard stop never pauses. The user's Ctrl-C in a
       steer's run is never the steer's result (`px_trap_err`): `>>>`.
     - A frame-mode EXEC stopped by its TimeoutError or by Ctrl-C keeps its
       assignments, since FRAME_OUT's cleanup runs (#28.3).

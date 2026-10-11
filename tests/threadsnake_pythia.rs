@@ -879,3 +879,17 @@ fn a_stopped_frame_exec_keeps_its_assignments() {
     let s = screen(&r.m).join("\n");
     assert!(s.contains("x is 7"), "after Ctrl-C: {s}");
 }
+
+/// Mailbox #37: the user's Ctrl-C in the agent's code stays a hard stop
+/// at every poll until >>>, so a finally that loops on (`continue`) can't
+/// swallow it: >>> within a second, without KILL.
+#[test]
+fn the_users_ctrl_c_is_sticky_in_an_exec() {
+    let (mut r, seen, _audit) = driving(vec![exec("k = 1"),
+        exec("while True:\n    try:\n        pass\n    finally:\n        continue")], "pythia().serve()");
+    run_until(&mut r, 2000, |_| !results(&seen).is_empty());
+    r.frames(30);
+    r.press(3);
+    run_until(&mut r, 60, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
+    assert_eq!(results(&seen).len(), 1, "no result for the interrupted EXEC");
+}

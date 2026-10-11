@@ -115,6 +115,7 @@ ex_unwind:
         bne @plain
         lda #0
         jsr gen_leave           ; (gens.s: and its resumer runs again)
+        jsr gen_raised          ; (close()'s end, PEP 479)
         bra @next
 @plain: jsr ex_leave
 @next:  lda vm_ip               ; a caller: in its call, where the
@@ -308,30 +309,14 @@ ex_tb_add:
         cmp f:ex_mem+2
         bne @add
         rts
-@add:   ldy #CO_NAME            ; not a prelude frame (<sort>, <via>: a
-        lda [vm_co],y           ; name starting with '<', but <lambda>
-        beq @rec                ; and <genexpr>): hidden, as P6's frames
-        lsr a
-        lsr a
-        cmp f:nm_lambda
-        beq @rec
-        cmp f:nm_genexpr
-        beq @rec
-        asl a
-        asl a
-        tax
-        lda f:nm_entries,x
-        tax
-        lda f:nm_text & $FF0000,x
-        and #$00FF
-        cmp #'<'
-        bne @rec
-        rts
-@rec:   lda vm_co               ; the line
+@add:   lda vm_co
         sta p1
         lda vm_co+2
         sta p1+2
-        ldx m0
+        jsr ex_hidden           ; not a prelude frame, as P6's frames
+        bcc @rec
+        rts
+@rec:   ldx m0                  ; the line
         jsl co_line_l           ; (exc.s)
         sec
         rol a
@@ -367,6 +352,34 @@ ex_tb_add:
         lda p0+2
         sta [p2],y
 @x:     rts
+
+; Carry set when the code p1 is the prelude's (<sort>, <via>: a name
+; starting with '<', but <lambda> and <genexpr>): hidden, as CPython's
+; native routines are.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+ex_hidden:
+        ldy #CO_NAME
+        lda [p1],y
+        beq @no
+        lsr a
+        lsr a
+        cmp f:nm_lambda
+        beq @no
+        cmp f:nm_genexpr
+        beq @no
+        asl a
+        asl a
+        tax
+        lda f:nm_entries,x
+        tax
+        lda f:nm_text & $FF0000,x
+        and #$00FF
+        cmp #'<'
+        bne @no
+        sec
+        rts
+@no:    clc
+        rts
 
 ; Nothing caught ex_cur: the program's frames go (vm_discard: generators
 ; finished, sorts put back), its line is printed, and the REPL goes on

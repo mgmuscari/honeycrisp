@@ -218,9 +218,13 @@ vm_poll:
         sta f:kqhead
         M16
 @break: lda f:py_inexec         ; the user's Ctrl-C in an agent's code is a
-        sta f:ex_hard           ; hard stop (EXF_HARD, U3); never that (T3-HOOK)
-        lda #$0000              ; EXEC's error: no result for it (mailbox
-        sta f:py_inexec         ; #52)
+        beq @int                ; hard stop (EXF_HARD, U3), and again at
+        lda #1                  ; every poll from a quarter second on,
+        sta f:py_stop           ; until >>> (#37); never that EXEC's
+        lda #$0000              ; error: no result for it (mailbox #52)
+        sta f:py_inexec         ; (T3-HOOK)
+@hard:  lda #EXF_HARD+EXF_NOPAUSE
+        sta f:ex_mkf
 @int:   ldx #e_interrupt & $FFFF
         jmp ts_raise
 ; Nothing typed after a KILL has any effect beyond stopping the
@@ -237,21 +241,14 @@ vm_poll:
         M16
         lda #$0000              ; (a hard stop at every frame until the
         sta f:py_inexec         ; reset)
-        inc a
-        sta f:ex_hard
-        bra @int
+        bra @hard
 @live:  M16
+        lda f:py_stop           ; the user's Ctrl-C stopped its code: its
+        bne @stop               ; finallys have a quarter second
         lda f:py_inexec         ; an EXEC's or EVAL's code: 30 s at most
         beq @rx                 ; (PY_LIMIT frames, counted as VBL starts,
-        M8                      ; mailbox #61). Its gate moves with T3's
-        lda f:$00C019           ; hook.
-        M16
-        and #$0080
-        cmp f:py_vbl
-        beq @rx
-        sta f:py_vbl
-        tax
-        beq @rx
+        jsr vm_vbl              ; mailbox #61). Its gate moves with T3's
+        bcc @rx                 ; hook.
         lda f:py_ticks
         inc a
         sta f:py_ticks
@@ -260,13 +257,39 @@ vm_poll:
         bcc @rx                 ; every frame (EXF_HARD)
         cmp #PY_LIMIT+PY_GRACE
         bcc @rx
-        sta f:ex_hard
         dec a                   ; (py_ticks stays there)
         sta f:py_ticks
+        lda #EXF_HARD+EXF_NOPAUSE
+        sta f:ex_mkf
         bra @late
 @rx:    rts
 @late:  ldx #e_timeout & $FFFF  ; (its result: ts_err_end's hook)
         jmp ts_raise
+@stop:  cmp #PY_STOPG
+        bcs @hard
+        jsr vm_vbl
+        bcc @rx
+        lda f:py_stop
+        inc a
+        sta f:py_stop
+        rts
+
+; Carry set when a frame (a VBL) has started since the last call.
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+vm_vbl:
+        M8
+        lda f:$00C019
+        M16
+        and #$0080
+        cmp f:py_vbl
+        beq @no
+        sta f:py_vbl
+        tax
+        beq @no
+        sec
+        rts
+@no:    clc
+        rts
 
 ; vm_k and vm_bc for the code object vm_co.
 ; Entry A16 I16; exit A16 I16. A, Y clobbered.
