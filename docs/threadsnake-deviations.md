@@ -195,7 +195,24 @@ error the corpus exercises (`tests/threadsnake/errors_*.py`), except:
 - Likewise CPython 3.13 ends "got an unexpected keyword argument 'colour'"
   with `. Did you mean 'color'?`; Threadsnake stops after the name.
   Pinned by `tests/threadsnake/errors_kw_suggest.py`.
-- There are no tracebacks: the error line is all that is printed.
+- There are no tracebacks: the error line is all that is printed. That
+  holds for chained errors too (one raised while another was handled, or
+  `raise ... from`): CPython prints each with "During handling of the
+  above exception, another exception occurred:" or "The above exception
+  was the direct cause of the following exception:" between them;
+  Threadsnake prints the last line alone. `__context__` and `__cause__`
+  are set as CPython's. Pinned by `tests/threadsnake_oracle.rs`
+  `a_chained_error_prints_one_line` (the oracle compares only the last
+  line).
+
+## An exception's __traceback__ is None; a SyntaxError's str() is its message
+
+An exception's traceback is kept (the frames it went through, for
+Pythia's pauses), but there is no traceback type for programs yet:
+`e.__traceback__` reads None. A SyntaxError's `str()` (and its `args`)
+is the message alone; CPython adds the file and line,
+`'(' was never closed (<string>, line 1)`. Pinned by
+`tests/threadsnake/exc_internals.py`.
 
 ## SyntaxError: raised where CPython raises it, message may differ
 

@@ -62,6 +62,9 @@ cp_compile:
         lda #CP_CODE_END        ; no line marks (cp_line)
         sta f:ln_top
         sta f:ln_base
+        lda #$0000              ; no blocks (trys.s)
+        sta f:fb_top
+        sta f:fb_base
         lda #cp_consts & $FFFF
         sta cu_k0
         stz cu_nk
@@ -158,8 +161,11 @@ cp_stmt:
         bne @kfor
         jmp cp_decorated
 @kfor:  cmp #T_KW+KW_FOR
-        bne @k3
+        bne @ktry
         jmp cp_for
+@ktry:  cmp #T_KW+KW_TRY
+        bne @k3
+        jmp cp_try              ; (trys.s)
 @k3:     cmp #T_INDENT
         bne @k4
         ldx #e_indent & $FFFF
@@ -190,6 +196,9 @@ CP_SK_ELSE = 4
 CP_SK_WHILE = 6
 CP_SK_DEF  = 8
 CP_SK_FOR  = 10
+CP_SK_TRY  = 12
+CP_SK_EXCEPT = 14
+CP_SK_FINALLY = 16
 
 ; Note the statement (A = CP_SK_*) whose suite comes next, on this line.
 ; Entry A16 I16; exit A16 I16.
@@ -237,6 +246,7 @@ cp_suite:
 cp_sk_names:
         .word s_sk_if & $FFFF, s_sk_elif & $FFFF, s_sk_else & $FFFF
         .word s_sk_while & $FFFF, s_sk_def & $FFFF, s_sk_for & $FFFF
+        .word s_sk_try & $FFFF, s_sk_except & $FFFF, s_sk_finally & $FFFF
 s_block: .byte "IndentationError: expected an indented block after ",0
 s_sk_if: .byte "'if' statement",0
 s_sk_elif: .byte "'elif' statement",0
@@ -244,6 +254,9 @@ s_sk_else: .byte "'else' statement",0
 s_sk_while: .byte "'while' statement",0
 s_sk_def: .byte "function definition",0
 s_sk_for: .byte "'for' statement",0
+s_sk_try: .byte "'try' statement",0
+s_sk_except: .byte "'except' statement",0
+s_sk_finally: .byte "'finally' statement",0
 s_online: .byte " on line ",0
 
 ; One simple statement.
@@ -260,10 +273,8 @@ cp_simple:
         lda cu_cont
         cmp #$FFFF
         beq @outside
-        lda #OP_JUMP            ; chained onto cu_brk
-        ldx cu_brk
-        jsr cp_emit_op16
-        sta cu_brk
+        lda #EW_BRK             ; (through the blocks it leaves: trys.s)
+        jsr cp_exit
         jmp lx_next
 @outside:
         ldx #e_break & $FFFF
@@ -276,7 +287,8 @@ cp_simple:
         bne @cont
         ldx #e_continue & $FFFF
         jml ts_raise_l
-@cont:  jsr cp_jump_back
+@cont:  lda #EW_CONT
+        jsr cp_exit
         jmp lx_next
 @nocont:
         cmp #T_KW+KW_GLOBAL
@@ -291,6 +303,14 @@ cp_simple:
         bne @nodel
         jmp cp_del
 @nodel:
+        cmp #T_KW+KW_RAISE
+        bne @noraise
+        jmp cp_raise            ; (trys.s)
+@noraise:
+        cmp #T_KW+KW_ASSERT
+        bne @noassert
+        jmp cp_assert
+@noassert:
         cmp #T_KW+KW_RETURN
         beq @return
         jmp cp_exprstmt
@@ -303,10 +323,11 @@ cp_simple:
 @ret:   jsr lx_next
         jsr cp_at_end
         bcc @value
-        jmp cp_return_none
+        jsr cp_none_load
+        bra @exit
 @value: jsr cp_exprlist
-        lda #OP_RETURN
-        jsr cp_emit
+@exit:  lda #EW_RET             ; (through the blocks it leaves: trys.s)
+        jsr cp_exit
         lda #-1
         jmp cp_stack
 
@@ -1062,7 +1083,10 @@ cp_while:
         pha                     ; the exit jump
         lda #-1
         jsr cp_stack
+        lda #FBK_WHILE          ; (a block: trys.s)
+        jsr cp_fb_push
         jsr cp_suite
+        jsr cp_fb_pop
         lda cu_cont
         jsr cp_jump_back
         pla
@@ -1145,7 +1169,10 @@ cp_for:
         plx
         pla
         jsr lx_seek
+        lda #FBK_FOR            ; (a block: trys.s)
+        jsr cp_fb_push
         jsr cp_suite
+        jsr cp_fb_pop
         lda cu_cont
         jsr cp_jump_back
         pla
@@ -3913,6 +3940,9 @@ cp_line:
         beq @push               ; none yet in this unit
         lda f:ln_top
         tax
+        lda f:cp_code & $FF0000,x
+        cmp #$FFFF
+        beq @push               ; (an exception entry: trys.s cp_ex_add)
         lda f:(cp_code & $FF0000)+2,x
         cmp f:lx_tokl
         beq @x                  ; the same line
@@ -4238,11 +4268,13 @@ cp_unit_push:
         sta p2
         lda #^cp_units
         sta p2+2
-        lda f:cp_lvl            ; its line marks start here (cp_line)
-        asl a
+        lda f:cp_lvl            ; its line marks start here (cp_line),
+        asl a                   ; and its blocks (trys.s)
         tax
         lda f:ln_top
         sta f:ln_base,x
+        lda f:fb_top
+        sta f:fb_base,x
         ldx #$0000
 @l:     txy
         lda cu_first,x
@@ -4323,6 +4355,16 @@ cp_lines:
         lda t3
         cmp f:ln_top
         beq @end
+        tax
+        lda f:(cp_code & $FF0000)-2,x
+        cmp #$FFFF
+        bne @mark
+        txa                     ; an exception entry (trys.s): not a line
+        sec
+        sbc #12
+        sta t3
+        bra @m
+@mark:  txa
         sec
         sbc #4
         sta t3
@@ -4403,11 +4445,13 @@ cp_lines:
 ; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
 cp_unit_pop:
         jsr cp_kr_clear         ; (the nested unit's code is gone)
-        lda f:cp_lvl            ; (and its line marks)
+        lda f:cp_lvl            ; (and its line marks and blocks)
         asl a
         tax
         lda f:ln_base,x
         sta f:ln_top
+        lda f:fb_base,x
+        sta f:fb_top
         lda f:cp_lvl
         dec a
         sta f:cp_lvl
@@ -4457,8 +4501,13 @@ cp_finish:
         adc f:cp_nc
         adc #CO_CONSTS
         sta cp_t
-        lda #0                  ; the line table's size
+        lda #0                  ; the line and exception tables' size
         jsr cp_lines
+        sta f:ln_n
+        lda #0
+        jsr cp_extab            ; (trys.s)
+        clc
+        adc f:ln_n
         sta f:ln_n
         lda cu_code
         sec
@@ -4468,9 +4517,7 @@ cp_finish:
         adc cp_t
         bcs @big2
         adc f:ln_n              ; then the line table, and the exception
-        bcs @big2               ; table (its count: none yet)
-        adc #2
-        bcs @big2
+        bcs @big2               ; table
         adc #3
         bcs @big2
         and #$FFFC
@@ -4636,14 +4683,15 @@ cp_finish:
         sta p2+2
         lda #1
         jsr cp_lines
-        clc                     ; the exception table, after it: empty
+        clc                     ; the exception table, after it
         ldy #CO_LINES
         adc [p0],y
         ldy #CO_EXTAB
         sta [p0],y
-        tay
-        lda #$0000
-        sta [p0],y
-        rts
+        clc
+        adc p0
+        sta p2
+        lda #1
+        jmp cp_extab
 @big:   jmp cp_toolong
 

@@ -47,6 +47,11 @@ ts_init:
         sta f:ex_arg+2
         sta f:ex_mem            ; (exc.s's roots: none yet)
         sta f:ex_mem+2
+        sta f:ex_cur
+        sta f:ex_cur+2
+        sta f:vm_exc+2
+        lda #C_NONE
+        sta f:vm_exc
         jsr nm_init
         jsl ex_boot_l           ; (the MemoryError for when there's no room)
         jsr ts_prelude_run
@@ -154,9 +159,14 @@ ts_vmreset:
         sta ts_flags
         lda #$0000              ; (no Pythia EXEC runs)
         sta f:py_inexec  ; T3-HOOK
-        sta f:ex_making         ; (no exception being made, no args given)
-        sta f:ex_arg
+        sta f:ex_making         ; (no exception being made, no args given,
+        sta f:ex_arg            ; none being raised or handled)
         sta f:ex_arg+2
+        sta f:ex_cur
+        sta f:ex_cur+2
+        sta f:vm_exc+2
+        lda #C_NONE
+        sta f:vm_exc
         rts
 
 ; After an error in a Pythia EXEC's code, its result sent (pythia.s
@@ -459,10 +469,14 @@ ts_raise:
 ; Entry A16 I16; exit A16 I16, S = ts_stack less the return address.
 ; A, X clobbered (Y kept).
 ts_abandon:
-        pla                     ; the return address survives the new S
-        tax
-        lda #ts_stack
-        tcs
+        pla                     ; the return address survives the new S:
+        tax                     ; the VM's, while a frame runs (a handler
+        lda vm_fp+2             ; may go on in it: unwind.s), else the top
+        beq @top
+        lda vm_s0
+        bra @s
+@top:   lda #ts_stack
+@s:     tcs
         phx
 ; ...and the native state alone, the native stack left as it is (gens.s
 ; gen_opcall: an op handing its work to a prelude function).
@@ -498,17 +512,12 @@ ts_err_begin:
         sta ts_flags
         lda #$0000
         sta f:ex_n
-        phx                     ; (sorts in progress: their items go
-        phy                     ; back; X, Y kept for the callers)
-        jsr vm_discard
-        ply
-        plx
         rts
 
 ; End an error message: the exception it describes is made (exc.s
-; ex_make, the native work abandoned first) and raised. A raise while
-; one is being made (no room for it) raises the MemoryError made at
-; boot instead.
+; ex_make, the native work abandoned first) and raised (unwind.s). A
+; raise while one is being made (no room for it) raises the MemoryError
+; made at boot instead.
 ; Entry A16 I16. Never returns.
 ts_err_end:
         lda ts_flags
@@ -522,7 +531,7 @@ ts_err_end:
         jsl ex_make_l
         lda #$0000
         sta f:ex_making
-        bra ex_raise
+        jmp ex_raise            ; (unwind.s)
 @mem:   lda #$0000
         sta f:ex_making
         sta f:ex_arg
@@ -532,31 +541,7 @@ ts_err_end:
         sta r0
         lda f:ex_mem+2
         sta r0+2
-; The exception r0 is raised. Nothing catches one yet (T3 U2): its line,
-; CPython's last ("ZeroDivisionError: integer division or modulo by
-; zero"), printed from the object, then back to the prompt.
-; Entry A16 I16. Never returns.
-ex_raise:
-        lda r0
-        sta t0
-        lda r0+2
-        sta t0+2
-        lda f:py_inexec         ; an error in a Pythia EXEC's code: its (T3-HOOK)
-        beq @line               ; line starts here in the capture
-        jsr py_caplen
-        sta f:py_errat
-        lda r0
-        sta t0
-        lda r0+2
-        sta t0+2
-@line:  jsl ex_print_line_l
-        lda f:py_inexec         ; ...and is its result (pythia.s), then (T3-HOOK)
-        beq @plain              ; serve() again
-        jml py_report
-@plain: lda #10
-        jsr ts_putc
-        jmp ts_repl
-
+        jmp ex_raise            ; (unwind.s)
 ; Print A (0-65535) in decimal.
 ; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
 ts_putdec:
@@ -675,6 +660,9 @@ e_nonlocal_before: .byte "SyntaxError: name '",1,"' is assigned to before nonloc
 e_star2: .byte "SyntaxError: multiple starred expressions in assignment",0
 e_targets: .byte "SyntaxError: too many chained assignment targets (more than 32)",0
 e_capcompile: .byte "SystemError: compiling during a capture",0
+e_nested: .byte "SyntaxError: too many statically nested blocks",0
+e_tryblock: .byte "SyntaxError: expected 'except' or 'finally' block",0
+e_baremust: .byte "SyntaxError: default 'except:' must be last",0
 e_held: .byte "SystemError: too many objects held",0
 e_longline: .byte "SyntaxError: line too long (more than 253 characters)",0
 e_interrupt: .byte "KeyboardInterrupt",0

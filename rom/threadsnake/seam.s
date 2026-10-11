@@ -285,3 +285,6 @@ ts_truth_l:
         LONG ex_subclass_l, ex_subclass
         LONG ex_boot_l, ex_boot
         LONG bi_excall_l, bi_excall
+        LONG ex_inst_l, ex_inst
+        LONG ex_match_l, ex_match
+        LONG co_line_l, co_line

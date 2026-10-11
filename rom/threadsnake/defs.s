@@ -214,8 +214,12 @@ ex_mem     = ex_roots               ; the MemoryError made at boot, raised
                                     ; when there's no room to make one;
 ex_arg     = ex_mem + 4             ; an error's args[0] when it isn't the
                                     ; message's text (KeyError's key,
-                                    ; StopIteration's value; 0: none)
-EXR_N      = 2
+                                    ; StopIteration's value; 0: none);
+vm_exc     = ex_arg + 4             ; unwind.s: the exception being handled
+                                    ; (None: none), CPython's exc_info;
+ex_cur     = vm_exc + 4             ; and the one being raised, while the
+                                    ; unwinder looks for its handler
+EXR_N      = 4
 ln_top     = ex_roots + EXR_N*4     ; compiler.s cp_line: the line marks, a
                                     ; stack down from CP_CODE_END in bank 4
                                     ; (code offset, line: 4 bytes each), the
@@ -223,7 +227,14 @@ ln_top     = ex_roots + EXR_N*4     ; compiler.s cp_line: the line marks, a
 ln_base    = ln_top + 2             ; and per unit (cp_lvl) where its start
 LN_UNITS   = 53                     ; (the module and 52 nested units)
 ln_n       = ln_base + LN_UNITS*2   ; cp_finish: the line table's size
-TS_STATE_END = ln_n + 2
+fb_top     = ln_n + 2               ; trys.s: the blocks a return, break or
+                                    ; continue leaves (FB_SIZE bytes each,
+                                    ; in fb_stk), in bytes; and per unit
+fb_base    = fb_top + 2             ; (cp_lvl) where its own start
+fb_stk     = fb_base + LN_UNITS*2
+FB_MAX     = 20                     ; (CPython's "statically nested blocks")
+FB_SIZE    = 14
+TS_STATE_END = fb_stk + FB_MAX*FB_SIZE
         .assert mt_grid + MR_ROWS*MT_NAMES <= cp_kwtop, "the method grid runs into cp_kwn"
         .assert TS_STATE_END <= nm_text, "Tier 1's state runs into the name text"
         .assert nm_next + NM_MAX*2 <= lx_tok0, "the name chains run into Tier 1's state"
@@ -531,6 +542,12 @@ KW_IN      = 17
 KW_IS      = 18
 KW_LAMBDA  = 19
 KW_FROM    = 22
+KW_TRY     = 23
+KW_EXCEPT  = 24
+KW_FINALLY = 25
+KW_RAISE   = 26
+KW_AS      = 28
+KW_ASSERT  = 29
 KW_DEL     = 30
 KW_YIELD   = 31
 KW_NONLOCAL = 32
@@ -701,7 +718,23 @@ OP_GENRET  = 58             ; [v] -> a generator's return (cp_finish
                             ; makes its RETURNs these): it is finished
 OP_SEND    = 59             ; u16: [it v] -> [it it.send(v)], or [the
                             ; value it returned] and a jump (yield from)
-OP_COUNT   = 60
+; T3 (unwind.s): try/except/finally on exception tables (CO_EXTAB)
+OP_RAISE   = 60             ; u8 n: raise (0), raise x (1), raise x from y (2)
+OP_RERAISE = 61             ; [e] -> e raised again, as it was
+OP_PUSH_EXC = 62            ; [e] -> [prev e]: e is being handled (vm_exc)
+OP_POP_EXCEPT = 63          ; u8 k: the prev k cells under the top goes
+                            ; back to vm_exc, out of the stack
+OP_EXC_MATCH = 64           ; [e E] -> [bool]: an except clause's test
+OP_FINALLY = 65             ; u8 FW_*, u16 a stub: into a finally block
+                            ; with [prev X W] (W: how it was entered)
+OP_END_FINALLY = 66         ; [prev X W] -> on as W says
+OP_POP_FINALLY = 67         ; u8 k: [prev X W] k cells under the top go,
+                            ; prev back to vm_exc (a return out of one)
+OP_COUNT   = 68
+FW_NORMAL  = 0              ; OP_FINALLY: [] -> [prev None False]
+FW_EXC     = 1              ; [e] -> [prev e True], e being handled
+FW_RETURN  = 2              ; [v] -> [prev v stub]
+FW_JUMP    = 3              ; [] -> [prev None stub] (break, continue)
 CX_DICT    = $01            ; CALL_EX: keyword arguments in a dict
 CX_METHOD  = $02            ; [m self list ...], as LOAD_METHOD leaves them
 CX_PAIR    = $04            ; DICT_MERGE: one keyword k=v (k a str)

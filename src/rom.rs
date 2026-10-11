@@ -33,6 +33,7 @@ rom_files!(
     "threadsnake/dicts.s",
     "threadsnake/sets.s",
     "threadsnake/iters.s",
+    "threadsnake/unwind.s",
     "threadsnake/seam.s",
     // bank $FC
     "threadsnake/strings.s",
@@ -45,6 +46,7 @@ rom_files!(
     "threadsnake/compiler.s",
     "threadsnake/comprehensions.s",
     "threadsnake/closures.s",
+    "threadsnake/trys.s",
     "threadsnake/prelude.s",
 );
 

@@ -343,3 +343,19 @@ fn every_frame_knows_its_line() {
     }
     assert_eq!(lines, [3, 10, 13, 1], "f, g, <module>, and the >>> line that called run()");
 }
+
+/// T3 U2: an uncaught error raised while another was handled (or with
+/// `raise ... from`) prints its own line alone; CPython's chain of
+/// "During handling..." is a pinned deviation (docs/threadsnake-
+/// deviations.md), which the oracle can't see (it compares the last line).
+#[test]
+fn a_chained_error_prints_one_line() {
+    for (src, line) in [
+        ("try:\n    1 // 0\nexcept ZeroDivisionError:\n    raise ValueError('later')\n", "ValueError: later\n"),
+        ("try:\n    [][1]\nexcept IndexError as e:\n    raise KeyError('k') from e\n", "KeyError: 'k'\n"),
+        ("try:\n    1 // 0\nfinally:\n    print('ran')\n", "ran\nZeroDivisionError: integer division or modulo by zero\n"),
+    ] {
+        let (got, _) = iigs(src, 300, false).unwrap();
+        assert_eq!(got, line, "{src:?}");
+    }
+}

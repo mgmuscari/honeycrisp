@@ -388,7 +388,11 @@ ex_getattr:
         beq @value
         cmp #EA_SUPPRESS
         beq @supp
-        tax
+        cmp #EA_TB              ; (its traceback is the unwinder's, of
+        bne @fld                ; frames: not for programs yet)
+        jsl ret_none_l
+        rts
+@fld:   tax
         lda ea_field,x          ; a field
         and #$00FF
         tay
@@ -504,3 +508,174 @@ ex_boot:
         lda p0+2
         sta f:ex_mem+2
         jmp fc_drop
+
+; ---- raising one (unwind.s) ----------------------------------------------------
+
+; t0 = r0 = the exception t0 is (itself), or makes (a class: called with
+; no arguments); carry set. Carry clear when it is neither.
+; Entry A16 I16; exit A16 I16. A, X, Y, p0 clobbered.
+ex_inst:
+        lda t0+2
+        bne @obj
+        lda t0
+        cmp #C_EXC
+        bcc @no
+        cmp #C_EXC+EX_N*4
+        bcs @no
+        pha                     ; a class
+        lda #0
+        jsl tp_new_l
+        lda p0
+        sta t0
+        lda p0+2
+        sta t0+2
+        jsr fc_hold
+        pla
+        jsr ex_new
+        jsr fc_drop
+        lda r0
+        sta t0
+        lda r0+2
+        sta t0+2
+        sec
+        rts
+@obj:   lda t0
+        and #$0003
+        bne @no
+        lda [t0]
+        and #$00FF
+        cmp #TY_EXC
+        bne @no
+        lda t0
+        sta r0
+        lda t0+2
+        sta r0+2
+        sec
+        rts
+@no:    clc
+        rts
+
+; An except clause's test: does the exception t0 match t1, a class or a
+; tuple of classes? Carry set and A = 1 (it does) or 0; carry clear when
+; t1 (or an item of it) is not an exception class.
+; Entry A16 I16; exit A16 I16. A, X, Y, m0, m1 clobbered.
+ex_match:
+        ldy #EX_CLASS
+        lda [t0],y
+        sta m0                  ; its class
+        lda t1+2
+        bne @tup
+        lda t1
+        jsr @valid
+        bcc @x
+        lda t1
+        bra @is
+@tup:   lda t1
+        and #$0003
+        bne @bad
+        lda [t1]
+        and #$00FF
+        cmp #TY_TUPLE
+        bne @bad
+        ldy #4                  ; every item a class (as CPython checks,
+        lda [t1],y              ; before matching any)
+        asl a
+        asl a
+        adc #8
+        sta m1+2                ; (the end)
+        ldy #8
+@v:     cpy m1+2
+        beq @all
+        iny
+        iny
+        lda [t1],y
+        bne @bad
+        dey
+        dey
+        lda [t1],y
+        jsr @valid
+        bcc @x
+        iny
+        iny
+        iny
+        iny
+        bra @v
+@all:   ldy #8                  ; then any it matches
+@m:     cpy m1+2
+        beq @nom
+        lda [t1],y
+        phy
+        jsr @is
+        ply
+        cmp #1
+        beq @x                  ; (carry set)
+        iny
+        iny
+        iny
+        iny
+        bra @m
+@nom:   lda #0
+        sec
+@x:     rts
+@bad:   clc
+        rts
+; carry set when A (an immediate) is an exception class.
+@valid: cmp #C_EXC
+        bcc @vno
+        cmp #C_EXC+EX_N*4
+        bcs @vno
+        sec
+        rts
+@vno:   clc
+        rts
+; A = 1 when class m0 is class A or under it, else 0; carry set.
+@is:    tax
+        lda m0
+        jsr ex_subclass
+        lda #0
+        rol a
+        sec
+        rts
+
+; A = the line of code object p1 at bytecode offset X: its line table's
+; (CO_LINES): from the first line, each entry's steps while its offset
+; step stays at or below X.
+; Entry A16 I16; exit A16 I16. A, X, Y, m0, m1 clobbered.
+co_line:
+        stx m0                  ; the offset wanted
+        ldy #CO_LINES
+        lda [p1],y
+        tay
+        lda [p1],y              ; its entries
+        sta m1
+        iny
+        iny
+        lda [p1],y              ; the first line
+        sta m1+2
+        ldx #$0000              ; the offset so far
+@l:     lda m1
+        beq @x
+        dec m1
+        iny
+        iny
+        lda [p1],y
+        and #$00FF
+        stx m0+2
+        clc
+        adc m0+2
+        cmp m0
+        beq @take
+        bcs @x                  ; past it
+@take:  tax
+        lda [p1],y              ; the line's step, signed
+        xba
+        and #$00FF
+        cmp #$0080
+        bcc @pos
+        ora #$FF00
+@pos:   clc
+        adc m1+2
+        sta m1+2
+        bra @l
+@x:     lda m1+2
+        rts

@@ -310,6 +310,10 @@ vm_ops: .word op_load_const & $FFFF, op_load_global & $FFFF
         .word op_delete_deref & $FFFF, op_make_cells & $FFFF
         .word op_pydone & $FFFF, op_yield_value & $FFFF
         .word op_genret & $FFFF, op_send & $FFFF
+        .word op_raise & $FFFF, op_reraise & $FFFF      ; (unwind.s)
+        .word op_push_exc & $FFFF, op_pop_except & $FFFF
+        .word op_exc_match & $FFFF, op_finally & $FFFF
+        .word op_end_finally & $FFFF, op_pop_finally & $FFFF
         .assert * - vm_ops = OP_COUNT * 2, "an opcode without a handler"
 
 ; Advance vm_ip by 1, 2 or 3 and dispatch.

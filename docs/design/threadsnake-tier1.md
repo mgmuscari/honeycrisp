@@ -290,6 +290,50 @@ it, not a second mechanism.
   - `ts_raise` becomes "find a handler, else print and go to `>>>`". The
     restart record, `ts_clear_native` and the DBR rule still apply on
     every unwind (Banks rules (a)/(b)).
+  - As built (`trys.s` in `$FD`, `unwind.s` in `$FE`):
+    - **Opcodes:** RAISE n, RERAISE, PUSH_EXC, POP_EXCEPT k,
+      EXC_MATCH, FINALLY (normal, exc, return, jump, with a stub),
+      END_FINALLY, POP_FINALLY k. No SETUP ops: nothing runs on entry
+      to a `try`.
+    - **Tables:** entries (start, end, handler, depth, kind, parent);
+      kinds except, finally, cleanup (the handlers' and a finally's own
+      regions give the exception state back; an `as` name's region
+      deletes the name). The compiler keeps them on the line marks'
+      stack, tagged; `cp_finish` writes them, the parents found by
+      range.
+    - **Lookup:** the running frame's instruction is `vm_ip`: at the
+      instruction, or just past a CALL whose builtin raised. A frame
+      left in a call (or a resumer in FOR_ITER, next(), SEND) is looked
+      up at FR_IP - 1. The two agree because no region starts or ends
+      right after a call: a body's last instruction is a statement's
+      last (POP_TOP, a store, a jump, RAISE), and a region's first
+      follows one.
+    - **return, break, continue** through a `finally`: the compiler is
+      one pass, so a `finally` body can't be copied to each exit before
+      it's read. Each exit enters the one finally body with FINALLY
+      (return or jump) and a stub, the way an exception enters it;
+      END_FINALLY then jumps to the stub, which goes on from the try's
+      place (the next finally out, the loop, RETURN). On the way out
+      each exit gives back the exception state of the handlers and
+      finallys it leaves (POP_EXCEPT, POP_FINALLY) and drops a for
+      loop's iterator. A try with no finally that an exit left gets a
+      bare END_FINALLY and its stubs. A `return` in a `finally` wins,
+      dropping what was pending, as CPython's.
+    - **vm_exc** (CPython's exc_info) is one root; PUSH_EXC saves the
+      one before on the value stack. ex_raise is the one place a
+      `__context__` is set, ex_reraise the one place a re-raise starts.
+    - **The unwinder** (`ex_unwind`) leaves frames as op_return does,
+      finishing a generator whose frame it leaves (gen_leave), and puts
+      each frame left on the exception's traceback, (frame, line)
+      tuples, latest first. Uncaught: `vm_discard` (all generators,
+      all sorts), the line, `>>>` (or the Pythia hook). A caught raise
+      runs nothing of `vm_discard`; the native stack is the VM's again
+      (`vm_s0`; `ts_abandon` resets to it while a frame runs).
+    - **Until U3,** KeyboardInterrupt, RecursionError, MemoryError and
+      TimeoutError are never caught, and a raise caught outside a
+      keyed `list.sort` leaves its list taken out.
+    - Measured: while 322, for 273, call 177, append 185 frames, as
+      before; `$FE` +1,530 bytes, `$FD` +1,932, `$FC` +322.
 - **U3. What a caught raise must restore.**
   - Sorts detached by `<detach>` record the frame (`vm_fp`, #73). A caught
     raise restores only the entries it unwinds.
