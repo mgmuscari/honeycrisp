@@ -2233,3 +2233,39 @@ fn p6b_a_catch_filter_pauses_at_a_caught_raise_and_unwind_hands_it_to_the_handle
     assert!(a[3].contains(r#"unwind: printed "handled\x0A""#), "the handler ran: {}", a[3]);
     assert!(!a[3].contains("Paused:"), "{}", a[3]);
 }
+
+/// Mailbox #46 (a), end to end through the guest's serve(): during an
+/// EXEC, the agent's code pokes a GENERATE frame into the mailbox and rings
+/// it. The busy card refuses it silently: no model call starts, the
+/// session goes on, and the audit log holds the refusal.
+#[test]
+fn p6_agent_code_that_pokes_the_card_cannot_start_a_model_call_mid_session() {
+    let _serial = serial();
+    use honeycrisp::pythia_host::start_palimpsest;
+    use honeycrisp::slot::pythia::{http::{Http, SessionEnd}, op};
+    let (url, got) = scripted_server(vec![
+        reply("exec", &[
+            "peek(0xC400)",
+            "poke(0xC0C3, 0)",
+            "for i, b in enumerate([1, 0, 2, 16, 0, 0, 255, 255]):",
+            "    poke(0xC800 + i, b)",
+            "poke(0xC0C2, 2)",
+            "peek(0xCFFF)",
+        ]),
+        reply("eval", &["6 * 7"]),
+        reply("done", &["The card refused it."]),
+    ]);
+    let http = Http::new(&url, "m").with_palimpsest();
+    let end = http.session_end();
+    let card = Pythia::with_backend(4, Box::new(http));
+    let audit = card.audit();
+    let mut m = Machine::new(honeycrisp::rom::image().unwrap(), 18);
+    m.sys.insert_card(4, Box::new(card));
+    m.reset();
+    let mut watch = start_palimpsest(&mut m, 4, "poke the card");
+    assert_eq!(finish(&mut m, &mut watch, &end), SessionEnd::Done("The card refused it.".into()));
+    let a = asked(&got);
+    assert_eq!(a.len(), 3, "no other model call: {a:?}");
+    assert!(a[2].contains("eval 6 * 7: = 42"), "the session went on: {}", a[2]);
+    assert!(audit.entries().contains(&AuditEntry::BusyRefused { op: op::GENERATE }), "{:?}", audit.entries());
+}

@@ -709,6 +709,10 @@ pub enum AuditEntry {
     Code { seq: u16, kind: u8, len: u16, hash: u32 },
     /// The card pulled /RES: a KILL in a full-control session.
     KillReset,
+    /// A PROMPT, GENERATE or AGENT arrived while a session ran: refused
+    /// with no frame and nothing submitted (mailbox #46 (a)); only code
+    /// poking the card does this.
+    BusyRefused { op: u8 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1292,6 +1296,10 @@ impl Pythia {
         let payload = self.mailbox[HEADER..HEADER + len].to_vec();
         if crc16(&payload) != crc { return self.error(error::CRC); }
         match rang {
+            // While a session runs, these would cancel it or start an
+            // unasked model call: refused silently, as an ERROR frame would
+            // end the guest's serve() (mailbox #46 (a)).
+            op::PROMPT | op::GENERATE | op::AGENT if self.busy => self.audit.push(AuditEntry::BusyRefused { op: rang }),
             op::PROMPT => { self.goal = payload.clone(); self.backend.submit(Request::Prompt(payload)) }
             op::GENERATE => {
                 self.busy = true;
@@ -1384,6 +1392,7 @@ impl Pythia {
                 AuditEntry::DmaRefused { addr, why, .. } => (5, *addr, *why as u8),
                 AuditEntry::Code { seq, hash, .. } => (10, *seq, *hash as u8),
                 AuditEntry::KillReset => (11, 0, 0),
+                AuditEntry::BusyRefused { op } => (12, 0, *op),
             };
             [kind, seq as u8, (seq >> 8) as u8, detail]
         }).collect()
@@ -2195,7 +2204,10 @@ mod tests {
     /// quarantined): ring GENERATE and read what the backend received.
     fn prompt_ctx(s: &mut System, ctx: &std::sync::Mutex<Vec<u8>>) -> Vec<u8> {
         request(s, op::GENERATE, &[], 0xFFFF);
-        ctx.lock().unwrap().clone()
+        let c = ctx.lock().unwrap().clone();
+        // End it, as a real GENERATE ends: a busy card refuses the next (#46).
+        request(s, op::CANCEL, &[], 0xFFFF);
+        c
     }
 
     fn read_history(s: &mut System) -> Vec<u8> {
@@ -2661,13 +2673,16 @@ mod tests {
             fn poll(&mut self) -> Option<Event> { self.0.lock().unwrap().pop_front() }
             fn reset(&mut self) {}
         }
-        for end in [Event::Error(b"no JSON action".to_vec()), Event::Error(backend::CANCELLED.to_vec())] {
+        // (An exact backend: Echo ends every AGENT with a last TOKENS, which
+        // clears busy and would hide this.)
+        for (start, end) in [(op::AGENT, Event::Error(b"no JSON action".to_vec())), (op::AGENT, Event::Error(backend::CANCELLED.to_vec())),
+            (op::GENERATE, Event::Error(b"server down".to_vec()))] {
             let events = Arc::new(Mutex::new(std::collections::VecDeque::new()));
             let mut s = System::new(vec![0xEE; 0x2_0000], 2);
             s.reset();
             s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Later(events.clone())))));
             s.write(0x00_C02D, 0x10);
-            request(&mut s, op::AGENT, &[], crc16(&[]));
+            request(&mut s, start, &[], crc16(&[]));
             assert_eq!(s.read(0x00_C0C0) & status::BUSY, status::BUSY, "a session runs");
             events.lock().unwrap().push_back(end.clone());
             s.slots[4].as_mut().unwrap().tick(0);
@@ -2697,5 +2712,43 @@ mod tests {
         s.write(0x00_C0C1, control::SOFT_RESET);
         assert_eq!(*heard.lock().unwrap(), ["Cancel", "reset"]);
         assert_eq!(s.read(0x00_C0C0) & status::BUSY, 0);
+    }
+
+    #[test]
+    fn while_a_session_runs_prompt_generate_and_agent_are_refused_silently_and_audited() {
+        // Mailbox #46 (a), the lead's choice (1): agent code that pokes the
+        // card can't start an unasked model call or cancel the session; no
+        // frame is posted (the guest's serve() ends on any ERROR).
+        use std::sync::{Arc, Mutex};
+        struct Ear(Arc<Mutex<Vec<String>>>);
+        impl Backend for Ear {
+            fn submit(&mut self, r: Request) { self.0.lock().unwrap().push(format!("{r:?}")); }
+            fn poll(&mut self) -> Option<Event> { None }
+            fn reset(&mut self) {}
+        }
+        let heard = Arc::new(Mutex::new(vec![]));
+        let mut s = System::new(vec![0xEE; 0x2_0000], 2);
+        s.reset();
+        let card = Pythia::with_backend(4, Box::new(Ear(heard.clone())));
+        let audit = card.audit();
+        s.insert_card(4, Box::new(card));
+        s.write(0x00_C02D, 0x10);
+        request(&mut s, op::AGENT, &[], crc16(&[]));
+        heard.lock().unwrap().clear();
+        for o in [op::GENERATE, op::PROMPT, op::AGENT] {
+            let p = if o == op::PROMPT { b"say hi".to_vec() } else { vec![] };
+            request(&mut s, o, &p, crc16(&p));
+        }
+        s.slots[4].as_mut().unwrap().tick(0);
+        assert!(heard.lock().unwrap().is_empty(), "nothing submitted: {:?}", heard.lock().unwrap());
+        assert_eq!(s.read(0x00_C0C0) & (status::ERROR | status::RESPONSE), 0, "no frame posted");
+        assert_eq!(s.read(0x00_C0C0) & status::BUSY, status::BUSY, "the session goes on");
+        let refused: Vec<_> = audit.entries().into_iter().filter(|e| matches!(e, AuditEntry::BusyRefused { .. })).collect();
+        assert_eq!(refused, [AuditEntry::BusyRefused { op: op::GENERATE }, AuditEntry::BusyRefused { op: op::PROMPT }, AuditEntry::BusyRefused { op: op::AGENT }]);
+        assert_eq!(pythia(&s).audit_records()[..4], [12, 0, 0, op::GENERATE], "AUDIT_READ kind 12");
+        // Once the session ends, they're taken again.
+        s.write(0x00_C0C0 + reg::CONTROL as u32, control::SOFT_RESET);
+        request(&mut s, op::GENERATE, &[], crc16(&[]));
+        assert!(heard.lock().unwrap().iter().any(|r| r == "Generate"), "{:?}", heard.lock().unwrap());
     }
 }
