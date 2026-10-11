@@ -26,6 +26,10 @@ pub enum CodeAct {
     Frames,
     /// Let the paused raise go on as if there had been no pause (P6).
     Unwind,
+    /// Resume a `breakpoint()`: it returns None (P6).
+    Continue,
+    /// Pause at a raise of these classes, even a caught one; none clears.
+    Catch(Vec<String>),
 }
 
 pub struct Palimpsest {
@@ -68,7 +72,7 @@ impl Profile for Palimpsest {
     fn schema(&self, cfg: &Config) -> serde_json::Value {
         let mut kinds = vec!["exec", "eval", "state"];
         if self.vision { kinds.push("look"); }
-        kinds.extend(["frames", "unwind", "wait", "note", "patch"]);
+        kinds.extend(["frames", "unwind", "continue", "catch", "wait", "note", "patch"]);
         if cfg.revise { kinds.push("revise"); }
         kinds.push("done");
         serde_json::json!({
@@ -123,6 +127,8 @@ impl Profile for Palimpsest {
             "look" if self.vision => Step::Act(CodeAct::Look),
             "frames" => Step::Act(CodeAct::Frames),
             "unwind" => Step::Act(CodeAct::Unwind),
+            "continue" => Step::Act(CodeAct::Continue),
+            "catch" => Step::Act(CodeAct::Catch(lines.iter().flat_map(|l| l.split_whitespace()).map(str::to_string).collect())),
             "wait" => Step::Wait(sentence.split(|c: char| !c.is_ascii_digit()).find(|t| !t.is_empty())
                 .and_then(|t| t.parse::<u64>().ok()).unwrap_or(2).clamp(1, 30)),
             "note" => Step::Note(nonempty(code.trim().to_string(), "a note")?),
@@ -137,7 +143,7 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
                 }
                 Step::Done(sentence)
             }
-            d => return Err(format!("unknown action {d:?}: use exec, eval, state,{} frames, unwind, wait, note, patch or done",
+            d => return Err(format!("unknown action {d:?}: use exec, eval, state,{} frames, unwind, continue, catch, wait, note, patch or done",
                 if self.vision { " look," } else { "" })),
         })
     }
@@ -150,6 +156,9 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
             CodeAct::Look => "look".into(),
             CodeAct::Frames => "frames".into(),
             CodeAct::Unwind => "unwind".into(),
+            CodeAct::Continue => "continue".into(),
+            CodeAct::Catch(c) if c.is_empty() => "catch: clear".into(),
+            CodeAct::Catch(c) => format!("catch {}", c.join(" ")),
         }
     }
 
@@ -198,6 +207,23 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
                 (_, pause_refusal::NO_PAUSE, _) => { self.pause_open = false; "unwind: no pause is open".into() }
                 (v, why, _) => format!("unwind: {}", refused(v, why)),
             },
+            CodeAct::Continue => match env.propose(Action::Steer { act: SteerAct::Continue, frame: 0, source: vec![] })? {
+                (0, _, _) => "continue: breakpoint() returned None and the program goes on".into(),
+                (_, pause_refusal::NO_PAUSE, _) => { self.pause_open = false; "continue: no pause is open".into() }
+                (_, pause_refusal::NOT_OFFERED, _) => {
+                    "continue: not offered here: continue resumes only a breakpoint(); use unwind".into()
+                }
+                (v, why, _) => format!("continue: {}", refused(v, why)),
+            },
+            CodeAct::Catch(classes) => {
+                let names = classes.join(" ");
+                match env.propose(Action::Catch { names: names.clone().into_bytes() })? {
+                    (0, _, _) if classes.is_empty() => "catch: cleared, nothing pauses at its raise".into(),
+                    (0, _, _) => format!("catch {names}: a raise of one of these now pauses where it is raised, \
+even one a handler would catch"),
+                    (v, why, _) => format!("catch {names}: {}", refused(v, why)),
+                }
+            }
         }))
     }
 }
@@ -327,7 +353,10 @@ const PAUSES: &str = "- do \"frames\": when code raises an error it doesn't catc
 every frame kept, and each turn begins \"Paused: <error> in <function>, line <n> (<k> frames)\". frames lists the \
 pause's frames, innermost (0, where it was raised) first, with each one's locals.\n\
 - do \"unwind\": let the paused error go on as if there had been no pause: a handler gets it, or it comes back \
-as the error line. A pause stays open until then.\n";
+as the error line. A pause stays open until then.\n\
+- do \"continue\": at a breakpoint() only: it returns None and the program goes on.\n\
+- do \"catch\": input is exception class names; a raise of one of them pauses where it is raised, even one a \
+handler would catch (then unwind hands it to that handler). No names clears the filter.\n";
 
 const ACTIONS: &str = "- do \"wait\": input is seconds to let the machine run, 1-30.\n\
 - do \"note\": input is a note for your notebook. The notebook is shown to you every turn; your thoughts are \
@@ -376,6 +405,8 @@ mod tests {
         looks: usize,
         /// The pause `f(0)` opens (P6), until unwound.
         pause: Option<FramesResult>,
+        /// The last CATCH's class names.
+        catch: String,
     }
 
     fn zero_division() -> FramesResult {
@@ -435,6 +466,15 @@ mod tests {
                 }
                 Action::Frames => match &self.pause {
                     Some(f) => (0, 0, f.encode()),
+                    None => (1, pause_refusal::NO_PAUSE, vec![]),
+                },
+                Action::Catch { names } => {
+                    self.catch = String::from_utf8(names).unwrap();
+                    (0, 0, vec![])
+                }
+                Action::Steer { act: SteerAct::Continue, .. } => match &self.pause {
+                    Some(p) if p.trigger == trigger::BREAKPOINT => { self.pause = None; (0, 0, vec![]) }
+                    Some(_) => (1, pause_refusal::NOT_OFFERED, vec![]),
                     None => (1, pause_refusal::NO_PAUSE, vec![]),
                 },
                 Action::Steer { act: SteerAct::Unwind, frame: 0, .. } => match self.pause.take() {
@@ -567,7 +607,7 @@ mod tests {
         assert!(p.parse(&reply("click", &["100 100"]), &cfg).is_err());
         assert!(p.parse(&reply("done", &["x"]), &cfg).is_err());
         let kinds = p.schema(&cfg)["properties"]["do"]["enum"].clone();
-        assert_eq!(kinds, serde_json::json!(["exec", "eval", "state", "look", "frames", "unwind", "wait", "note", "patch", "done"]));
+        assert_eq!(kinds, serde_json::json!(["exec", "eval", "state", "look", "frames", "unwind", "continue", "catch", "wait", "note", "patch", "done"]));
         let sys = p.system_prompt(&cfg);
         assert!(sys.contains("31 bits") && sys.contains("no floats") && sys.contains("peek(address)"), "{sys}");
     }
@@ -636,6 +676,34 @@ mod tests {
         ]);
         assert!(env.asked[2].contains("Paused: ZeroDivisionError"), "an eval leaves it open: {}", env.asked[2]);
         assert!(!env.asked[3].contains("Paused:"), "an exec unwound it: {}", env.asked[3]);
+    }
+
+    #[test]
+    fn catch_sets_the_filter_and_an_empty_one_clears_it() {
+        let (_, env) = session(&[
+            reply("catch", &["ZeroDivisionError", "KeyError"]),
+            reply("catch", &[]),
+            reply("done", &["It is set and cleared."]),
+        ]);
+        assert!(env.asked[1].contains("catch ZeroDivisionError KeyError: a raise of one of these now pauses where it is raised, even one a handler would catch"), "{}", env.asked[1]);
+        assert!(env.asked[2].contains("catch: cleared, nothing pauses at its raise"), "{}", env.asked[2]);
+        assert_eq!(env.catch, "");
+        let catches: Vec<_> = env.proposals.iter().filter(|a| matches!(a, Action::Catch { .. })).collect();
+        assert_eq!(catches, [&Action::Catch { names: b"ZeroDivisionError KeyError".to_vec() }, &Action::Catch { names: vec![] }]);
+    }
+
+    #[test]
+    fn continue_resumes_a_breakpoint_and_is_refused_elsewhere() {
+        let mut env = Driver { replies: [reply("continue", &[]), reply("done", &["It went on."])].into_iter().collect(), ..Driver::default() };
+        env.pause = Some(FramesResult { trigger: trigger::BREAKPOINT, class: vec![], message: vec![], ..zero_division() });
+        let mut m = Machine::new(Config { goal: "go on".into(), max_steps: 4, max_tokens: 100, ..Config::default() });
+        assert_eq!(m.run(&mut env, &mut Palimpsest::new(false)), Ok(()));
+        assert!(env.asked[0].contains("Paused: breakpoint() in f, line 3 (2 frames)"), "{}", env.asked[0]);
+        assert!(env.asked[1].contains("continue: breakpoint() returned None and the program goes on"), "{}", env.asked[1]);
+        assert!(!env.asked[1].contains("Paused:"), "{}", env.asked[1]);
+        let (_, env) = session(&[reply("exec", &["f(0)"]), reply("continue", &[]), reply("done", &["It is refused."])]);
+        assert!(env.asked[2].contains("continue: not offered here: continue resumes only a breakpoint(); use unwind"), "{}", env.asked[2]);
+        assert!(env.asked[2].contains("Paused: ZeroDivisionError"), "still open: {}", env.asked[2]);
     }
 }
 

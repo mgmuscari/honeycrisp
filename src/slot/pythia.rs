@@ -289,6 +289,8 @@ pub enum Action {
 pub enum SteerAct {
     /// The raise continues exactly as if there had been no pause.
     Unwind = 0,
+    /// At a `breakpoint()` only: it returns None.
+    Continue = 1,
 }
 
 /// What opened a pause (FRAMES's and PAUSED's trigger byte).
@@ -518,17 +520,21 @@ impl Pause {
         d.0.is_empty().then_some(p)
     }
 
-    /// "ZeroDivisionError in f, line 3".
+    /// "ZeroDivisionError in f, line 3" ("breakpoint() in f, line 3").
     pub fn at(&self) -> String {
-        let t = one_line;
-        format!("{} in {}, line {}", t(&self.class), t(&self.function), self.line)
+        let what = if self.trigger == trigger::BREAKPOINT { "breakpoint()".into() } else { one_line(&self.class) };
+        format!("{what} in {}, line {}", one_line(&self.function), self.line)
     }
 
     /// "ZeroDivisionError: division by zero in f, line 3 (2 frames)".
     pub fn summary(&self) -> String {
-        let t = one_line;
+        let what = match (self.trigger, self.message.is_empty()) {
+            (trigger::BREAKPOINT, _) => "breakpoint()".into(),
+            (_, true) => one_line(&self.class),
+            (_, false) => format!("{}: {}", one_line(&self.class), one_line(&self.message)),
+        };
         let k = if self.frames == 1 { "frame" } else { "frames" };
-        format!("{}: {} in {}, line {} ({} {k})", t(&self.class), t(&self.message), t(&self.function), self.line, self.frames)
+        format!("{what} in {}, line {} ({} {k})", one_line(&self.function), self.line, self.frames)
     }
 }
 
