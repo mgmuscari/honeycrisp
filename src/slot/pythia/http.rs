@@ -1037,13 +1037,8 @@ impl Env for HttpEnv<'_> {
     fn propose(&mut self, a: crate::slot::pythia::Action) -> Result<Verdict, String> {
         if self.cancelled() { return Err("cancelled".into()); }
         self.tx.send(Event::Propose(a));
-        // Wait in slices, so a cancel or KILL is seen within one.
-        let t = std::time::Instant::now();
-        while t.elapsed() < Duration::from_secs(60) {
-            if let Ok(v) = self.results.recv_timeout(Duration::from_millis(20)) { return Ok(v); }
-            if self.cancelled() { return Err("cancelled".into()); }
-        }
-        Err("no verdict from the driver".into())
+        let cancel = &self.job.cancel;
+        await_verdict(self.results, &|| cancel.load(Ordering::Relaxed), VERDICT_SLICES)
     }
 
     fn complete(&mut self, system: &str, user: &str, frame: Option<&Frame>, schema: &serde_json::Value) -> Result<(String, String), String> {
@@ -1078,6 +1073,20 @@ impl Env for HttpEnv<'_> {
         let t = std::time::Instant::now();
         while t.elapsed() < d && !self.cancelled() { std::thread::sleep((d - t.elapsed()).min(Duration::from_millis(50))); }
     }
+}
+
+/// A verdict wait looks for a cancel or KILL once per slice: 60 s in all.
+const VERDICT_SLICE: Duration = Duration::from_millis(20);
+const VERDICT_SLICES: u32 = 3000;
+
+/// Wait for the driver's verdict, in slices, so a cancel or KILL is seen at
+/// the next look (one slice), never after the whole wait.
+fn await_verdict(results: &Receiver<(u8, u8, Vec<u8>)>, cancelled: &dyn Fn() -> bool, slices: u32) -> Result<Verdict, String> {
+    for _ in 0..slices {
+        if let Ok(v) = results.recv_timeout(VERDICT_SLICE) { return Ok(v); }
+        if cancelled() { return Err("cancelled".into()); }
+    }
+    Err("no verdict from the driver".into())
 }
 
 /// AGENT: look, decide one action, propose it, wait for the driver's
@@ -1716,9 +1725,30 @@ mod tests {
         let t = std::time::Instant::now();
         assert_eq!(env.propose(crate::slot::pythia::Action::KeyInject(b'A')), Err("cancelled".into()));
         killer.join().unwrap();
-        assert!(t.elapsed() < Duration::from_millis(100 + 2 * 20 + 30), "not the 60 s verdict wait: {:?}", t.elapsed());
+        // Only "not the 60 s wait" by the clock (it once failed a 170 ms
+        // bound under load, mailbox #66); within one poll is counted in
+        // a_verdict_wait_sees_a_cancel_at_the_next_poll.
+        assert!(t.elapsed() < Duration::from_secs(5), "not the 60 s verdict wait: {:?}", t.elapsed());
         assert_eq!(env.propose(crate::slot::pythia::Action::KeyInject(b'B')), Err("cancelled".into()));
         assert_eq!(events.try_iter().count(), 1, "nothing proposed once cancelled");
+    }
+
+    #[test]
+    fn a_verdict_wait_sees_a_cancel_at_the_next_poll() {
+        // Counted, not timed (mailbox #66): cancel turns true at the 4th
+        // look, and the wait ends at that look, not a slice later.
+        let (_verdicts, results) = channel::<(u8, u8, Vec<u8>)>();
+        let polls = std::cell::Cell::new(0);
+        let cancelled = || { polls.set(polls.get() + 1); polls.get() >= 4 };
+        assert_eq!(await_verdict(&results, &cancelled, 10), Err("cancelled".into()));
+        assert_eq!(polls.get(), 4);
+        // A verdict waiting is taken before cancel is looked at.
+        let (verdicts, results) = channel();
+        verdicts.send((0, 0, vec![])).unwrap();
+        assert_eq!(await_verdict(&results, &|| true, 3000), Ok((0, 0, vec![])));
+        // And the wait has an end.
+        let (_verdicts, results) = channel::<(u8, u8, Vec<u8>)>();
+        assert_eq!(await_verdict(&results, &|| false, 2), Err("no verdict from the driver".into()));
     }
 
     #[test]
