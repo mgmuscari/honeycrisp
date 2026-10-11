@@ -232,6 +232,9 @@ mod tests {
                 }
                 let (mn, operand) = code.split_once(char::is_whitespace).map_or((code, ""), |(m, o)| (m, o.trim()));
                 let mn = mn.to_ascii_lowercase();
+                // THUNK thunk, entry (defs.s): the thunk is this bank's, the
+                // entry another's, called long.
+                let operand = if mn == "thunk" { operand.split(',').next().unwrap() } else { operand };
                 // ts_raise reads its message from $FE, whoever raises.
                 if let Some(msg) = operand.strip_prefix('#').filter(|o| o.starts_with("e_")) {
                     let id: String = msg.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();

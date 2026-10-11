@@ -650,6 +650,27 @@ SCC_TXEMPTY = $04           ; RR0: transmit buffer empty
         .a16
 .endmacro
 
+; ---- the seam's veneers (seam.s): one source for each shape (#85) ----
+; LONG entry, routine: a long entry into the routine's bank, for code in
+; another: DBR set to this bank, the caller's put back after (the plb
+; changes N and Z: only C and the registers carry a result across).
+; Entry A16 I16; exit A16 I16; as the routine.
+.macro LONG entry, routine
+entry:  phb
+        phk
+        plb
+        jsr routine
+        plb
+        rtl
+.endmacro
+; THUNK thunk, entry: a routine in this bank that calls another bank's
+; long entry: a dispatch table's target here, whose routine is there.
+; Entry A16 I16; exit A16 I16; as the routine.
+.macro THUNK thunk, entry
+thunk:  jsl entry
+        rts
+.endmacro
+
 ; ---- leaf routines that run in two banks (mailbox #33) ----
 ; $FC's code (strings.s) calls these in its inner loops, where a veneer
 ; would cost more than they do, so each bank has its own instance of one
