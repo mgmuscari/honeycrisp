@@ -528,6 +528,11 @@ pub fn grant(m: &mut Machine, slot: u8, caps: u8) -> Result<u8, String> {
     }))
 }
 
+/// The pause `slot`'s card holds (the guest's last PAUSED note), if any.
+pub fn card_pause(m: &Machine, slot: u8) -> Option<Pause> {
+    card(m, slot).and_then(|p| p.pause().cloned())
+}
+
 /// `slot`'s card, if it is a Pythia: host access, never through the bus.
 fn card(m: &Machine, slot: u8) -> Option<&crate::slot::pythia::Pythia> {
     m.sys.slots[slot as usize].as_ref()?.as_any()?.downcast_ref()

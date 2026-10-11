@@ -881,6 +881,10 @@ pub struct Pythia {
     audit: AuditLog,
     /// Seqs of proposals posted and not yet answered.
     outstanding: Vec<u16>,
+    /// Proposals a soft reset dropped mid-session: their late RESULTs are
+    /// swallowed, not answered with an ERROR the next session would read
+    /// as its end (mailbox #52).
+    orphaned: Vec<u16>,
     /// KILL latched: only /RST clears it.
     killed: bool,
     /// The physical switch in series with the /DMA and RDY drivers.
@@ -1000,6 +1004,7 @@ impl Pythia {
             busy: false,
             audit: AuditLog::default(),
             outstanding: Vec::new(),
+            orphaned: Vec::new(),
             killed: false,
             dma_switch: false,
             dma_armed: false,
@@ -1314,6 +1319,10 @@ impl Pythia {
                 self.backend.submit(Request::Agent);
             }
             op::CANCEL => { self.busy = false; self.backend.submit(Request::Cancel) }
+            op::RESULT if payload.len() >= 4 && self.orphaned.contains(&u16::from_le_bytes([payload[0], payload[1]])) => {
+                let seq = u16::from_le_bytes([payload[0], payload[1]]);
+                self.orphaned.retain(|&s| s != seq);
+            }
             op::RESULT if payload.len() >= 4 => {
                 let seq = u16::from_le_bytes([payload[0], payload[1]]);
                 let Some(i) = self.outstanding.iter().position(|&s| s == seq) else {
@@ -1505,10 +1514,18 @@ impl SlotCard for Pythia {
                 if v & control::SOFT_RESET != 0 {
                     // It ends the session as a reset does: nothing the old
                     // one produces reaches the next (mailbox #46, #51).
-                    if self.busy { self.backend.submit(Request::Cancel); }
+                    let was_busy = self.busy;
+                    if was_busy { self.backend.submit(Request::Cancel); }
                     self.backend.reset();
+                    let dropped = std::mem::take(&mut self.outstanding);
                     // IRQ stays disabled: enable it with a separate write.
                     self.soft_reset();
+                    if was_busy {
+                        // The backend's own CANCELLED went with its reset:
+                        // the card tells the guest's serve() itself (#52).
+                        self.orphaned = dropped;
+                        self.outbox.push_back(Frame { op: op::ERROR, flags: 0, payload: vec![error::CANCELLED], action: None });
+                    }
                     return 0;
                 }
                 if v & control::ACK != 0 { self.cause = 0; }
@@ -1607,6 +1624,7 @@ impl SlotCard for Pythia {
         // leaves KILLED latched, and the session full control: only an
         // external /RST (Ctrl-Reset, power) clears them.
         self.attach_req = false;
+        self.orphaned.clear();
         self.set_pause(None); // the machine starts over
         if !std::mem::take(&mut self.reset_req) {
             self.killed = false;
@@ -2750,5 +2768,40 @@ mod tests {
         s.write(0x00_C0C0 + reg::CONTROL as u32, control::SOFT_RESET);
         request(&mut s, op::GENERATE, &[], crc16(&[]));
         assert!(heard.lock().unwrap().iter().any(|r| r == "Generate"), "{:?}", heard.lock().unwrap());
+    }
+
+    #[test]
+    fn a_soft_reset_mid_session_tells_the_guest_and_swallows_the_late_result() {
+        // Mailbox #52: the guest's serve() must hear the session ended
+        // (backend.reset() drops the backend's own CANCELLED), and the RESULT
+        // of the proposal the reset dropped mustn't draw an ERROR that would
+        // end the next session.
+        // An exact backend: one proposal and nothing else (Echo's last
+        // TOKENS would end the session before the reset).
+        struct One(Option<Event>);
+        impl Backend for One {
+            fn submit(&mut self, _: Request) {}
+            fn poll(&mut self) -> Option<Event> { self.0.take() }
+            fn reset(&mut self) {} // the script survives the insert's reset
+        }
+        let mut s = System::new(vec![0xEE; 0x2_0000], 2);
+        s.reset();
+        let one = One(Some(Event::Propose(Action::Exec { frame: GLOBALS, source: b"poke(0xC0C1, 64)".to_vec() })));
+        s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(one))));
+        s.write(0x00_C02D, 0x10);
+        request(&mut s, op::AGENT, &[], crc16(&[]));
+        s.slots[4].as_mut().unwrap().tick(0);
+        let f = page1(&mut s);
+        assert_eq!(f[2], op::PROPOSE);
+        s.write(0x00_C0C4, 0xFF); // the driver takes it; the EXEC runs...
+        s.write(0x00_C0C1, control::SOFT_RESET); // ...and its code soft-resets the card
+        s.slots[4].as_mut().unwrap().tick(0);
+        let f = page1(&mut s);
+        assert_eq!((f[2], f[HEADER]), (op::ERROR, error::CANCELLED), "the guest hears the session ended");
+        s.write(0x00_C0C4, 0xFF);
+        let r = [1, 0, 0, 0]; // the EXEC's RESULT, late
+        request(&mut s, op::RESULT, &r, crc16(&r));
+        s.slots[4].as_mut().unwrap().tick(0);
+        assert_eq!(s.read(0x00_C0C0) & (status::ERROR | status::RESPONSE), 0, "no NO_SUCH_PROPOSAL left for the next session");
     }
 }

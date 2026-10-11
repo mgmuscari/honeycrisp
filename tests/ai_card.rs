@@ -2265,3 +2265,45 @@ fn p6_agent_code_that_pokes_the_card_cannot_start_a_model_call_mid_session() {
     assert!(a[2].contains("eval 6 * 7: = 42"), "the session went on: {}", a[2]);
     assert!(audit.entries().contains(&AuditEntry::BusyRefused { op: op::GENERATE }), "{:?}", audit.entries());
 }
+
+/// Mailbox #52: agent code that soft-resets the card mid-EXEC ends the
+/// session for both sides. The card queues its own ERROR CANCELLED, so the
+/// guest's serve() hears it and returns to >>>; the host's session ends
+/// Interrupted; and the EXEC's late RESULT leaves nothing behind that
+/// would end the next session.
+#[test]
+fn p6_a_soft_reset_from_agent_code_ends_the_session_on_both_sides() {
+    let _serial = serial();
+    use honeycrisp::pythia_host::{card_pause, start_palimpsest};
+    use honeycrisp::slot::pythia::http::{Http, SessionEnd};
+    let (url, got) = scripted_server(vec![
+        reply("exec", &["poke(0xC0C1, 64)"]),
+        reply("exec", &["y = 2"]),
+        reply("done", &["y is set."]),
+    ]);
+    let http = Http::new(&url, "m").with_palimpsest();
+    let end = http.session_end();
+    let mut m = Machine::new(honeycrisp::rom::image().unwrap(), 18);
+    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http))));
+    m.reset();
+    let mut watch = start_palimpsest(&mut m, 4, "soft-reset the card");
+    assert_eq!(finish(&mut m, &mut watch, &end), SessionEnd::Interrupted);
+    // The guest is back at >>>, not stuck in serve(): a line typed there runs.
+    type_keys(&mut m, "print(6 * 7)\r");
+    let mut ran = false;
+    for _ in 0..60 {
+        m.run_frame();
+        if honeycrisp::threadsnake::screen(&m).iter().any(|l| l.trim_end() == "42") { ran = true; break; }
+    }
+    assert!(ran, "the REPL takes a line within 1 s of typing:\n{}", honeycrisp::threadsnake::screen(&m).join("\n"));
+    // Back because the card said the session was cancelled, not by accident:
+    // the EXEC's late RESULT once drew a NO_SUCH_PROPOSAL (error 6) that
+    // serve() took for an end.
+    let screen = honeycrisp::threadsnake::screen(&m).concat();
+    assert!(!screen.contains("card error 6"), "{screen}");
+    assert_eq!(card_pause(&m, 4), None);
+    assert_eq!(asked(&got).len(), 1, "one model call, then the soft reset");
+    // The next session isn't ended by anything the first one left behind.
+    let mut next = start_palimpsest(&mut m, 4, "set y");
+    assert_eq!(finish(&mut m, &mut next, &end), SessionEnd::Done("y is set.".into()));
+}
