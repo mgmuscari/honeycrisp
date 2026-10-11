@@ -1297,6 +1297,18 @@ line if a test meets it):
 - **Built-in modules:** `sys` (`modules`, `path`, `version`), `iigs` (the
   machine builtins), and small `math` and `string` modules with their integer
   and constant parts.
+- **`iigs`, the machine (Maddy, 2026-10-11):** all four are in T6.
+  - **Super Hi-Res:** 320×200 and 640×200, palettes and the per-line
+    scan-line control bytes, plotting, lines, rectangles and fills.
+  - **Classic hi-res:** HGR, 280×192, plotting and lines in its 6-colour
+    artifact palette.
+  - **The mouse:** position and button from the ADB mouse, for interactive
+    programs (Pythia already drives it, design P5).
+  - **Sound:** tones through to the Ensoniq DOC.
+
+  `peek` and `poke` stay as the escape hatch. The API is designed in T6's
+  plan; how its drawing primitives split between native code and the
+  prelude is decided there, by measurement, against the bank budget.
 - **ProDOS, read-only, in ROM:** block reads, the volume directory and
   subdirectories, and reading a file by path. The 5.25" (140 KB) driver comes
   first, on Palimpsest's existing `readsec`; 3.5" (800 KB) after that, as its
