@@ -483,6 +483,51 @@ override the looser wording above).**
 - KILL beats a pause: the card's reset. Every STEER is audited before it
   runs, like an EXEC.
 
+**As built: the encodings (mailbox #7, #12, #15, #17).** In
+`src/slot/pythia.rs`. Every frame index is u16, little-endian, because a
+stack can be 900 deep; `GLOBALS` = `$FFFF`.
+- PROPOSE kinds:
+  - 7 EXEC and 8 EVAL: `frame16 len16 source`. The frame index lands in
+    the implementer's P6a commit, together with `serve()` reading the
+    source at `p[5:]`.
+  - 10 FRAMES carries no fields. Its data is a `FramesResult`, fields as
+    STATE's are (#63): `class`, `message`, `trigger u8`, `total u16`,
+    `given u16`. Then, for each given frame, innermost first:
+    `function`, `line u16`, `flags u8` (b0 generator, b1 base),
+    `locals total u16` and `given u16`, then each given local's `name`,
+    `type` and `repr`. `decode` takes exactly one.
+  - 11 STEER: `act u8, frame16, len16, source`. Acts so far: 0 unwind,
+    1 continue. P6c adds return, raise and retry once the reviewer signs
+    off.
+  - 12 CATCH: `len16 names`, the class names space-separated; empty
+    clears the filter.
+- Triggers: 0 the agent's code, 1 uncaught at `>>>`, 2 `breakpoint()`,
+  3 a catch filter.
+- RESULT value 1 = PAUSED, for EXEC, EVAL and STEER.
+- Driver refusals (a denied verdict's value): 4 NO_PAUSE, 5
+  NO_SUCH_FRAME, 6 NOT_OFFERED.
+- Full control: FRAMES, STEER and CATCH set `code_posted`, as EXEC, EVAL
+  and STATE do. STEER and CATCH are Code-audited before they run, hashed
+  over their whole payload after the kind byte.
+- The guest's op `$0B` PAUSED carries a `Pause` note: `trigger u8,
+  frames u16, line u16`, then `class`, `message` and `function`. An empty
+  payload means the pause closed; a malformed note posts ERROR 11.
+  - An open note sets `code_posted`, so a KILL at a pause with no session
+    still resets the machine (#12).
+  - The card keeps the note, and a reset or a KILL clears it. It hands
+    every change to its backend (`Backend::pause`), and the profile reads
+    it through `Env::pause`. That is the one truth of whether a pause is
+    open (#15). The note never reaches the model.
+- Register `$B` DEBUG: b0 is the host's debugger toggle. Bus writes are
+  ignored, and it reads 0 when KILLED (#10).
+- Profile:
+  - The "Paused:" line is `Pause::summary()`, with control characters
+    escaped. No look sends FRAMES.
+  - Every steer goes through one helper, decided by the data it returns
+    (#17). Empty data (a pause outside an EXEC) ends the session, "the
+    program went on". Otherwise the resumed EXEC's result is recorded,
+    and it may pause again.
+
 **Order.**
 1. **P6a, after T3 U2:** trigger (a), FRAMES, eval/exec in a frame, and
    unwind.
