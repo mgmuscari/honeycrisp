@@ -136,3 +136,43 @@ setattr(Late, 'q', property(lambda self: 'base property'))
 print(s2.q)
 delattr(Late, 'q')
 print(s2.q)
+# property() by keyword (#29.2)
+class PK:
+    def __init__(self):
+        self._v = 1
+    def g(self):
+        return self._v
+    def s(self, v):
+        self._v = v
+    x = property(g, s, doc='d')
+    y = property(fget=g)
+    z = property(doc='only', fset=s, fget=g)
+pk = PK()
+pk.x = 5
+print(pk.x, PK.x.__doc__, pk.y, PK.y.fset, PK.z.__doc__)
+pk.z = 9
+print(pk.z, PK.z.fset is PK.s, PK.z.fdel)
+for bad in [lambda: property(x=1), lambda: property(1, fget=2), lambda: property(1, 2, fset=3)]:
+    try:
+        bad()
+    except TypeError as e:
+        print('TypeError', e)
+# a class attribute written in a loop beside a property; then the property
+# replaced by a plain value, and a plain value by a property (#29.1)
+class Cnt:
+    n = 0
+    @property
+    def p(self):
+        return 'p' + str(Cnt.n)
+cn = Cnt()
+for i in range(3):
+    Cnt.n += 1
+    print(cn.p, end=' ')
+Cnt.p = 'plain'
+print(cn.p)
+cn.p = 'own'
+print(cn.p)
+Cnt.p = property(lambda self: 'again')
+print(cn.p)
+Cnt.__doc__ = 'doc'
+print(cn.p, Cnt.__doc__)

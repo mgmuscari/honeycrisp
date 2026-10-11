@@ -67,3 +67,37 @@ class G:
         super_ = super
         return super_().__init__()
 print(G().g())
+# super(T, cls): a class as the second argument binds only classmethods (#30.1)
+class SA:
+    def f(self):
+        return 'A.f'
+    @classmethod
+    def cm(cls):
+        return 'cm ' + cls.__name__
+    @staticmethod
+    def sm():
+        return 'sm'
+class SB(SA):
+    def f(self):
+        return 'B.f'
+    @classmethod
+    def make(cls):
+        return super(SB, cls).cm() + ' ' + super().cm()
+class SC(SB):
+    pass
+sc = SC()
+print(super(SB, SC).f(sc), super(SB, SC).cm(), super(SB, SC).sm(), SC.make())
+print(super(SB, SC).f is SA.f, super(SB, sc).f is SA.f)
+# zero-argument super() checks its first argument as super(C, x) does (#30.2)
+class SD(SA):
+    def gen(self):
+        return list(super().f() for _ in range(1))
+    def nest(self):
+        def inner(o):
+            return super().f()
+        return inner(5)
+for t in [lambda: SD().gen(), lambda: SD().nest()]:
+    try:
+        print(t())
+    except TypeError as e:
+        print('TypeError', e)

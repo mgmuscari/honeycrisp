@@ -823,7 +823,8 @@ CN_FDEL    = 16
 CN_GETTER  = 17             ; and its getter, setter, deleter
 CN_SETTER  = 18
 CN_DELETER = 19
-CN_N       = 20
+CN_DOCKW   = 20             ; "doc": property()'s keyword (#29.2)
+CN_N       = 21
 ; the attribute names exceptions have (ex_anames)
 EA_ARGS    = 0
 EA_VALUE   = 1

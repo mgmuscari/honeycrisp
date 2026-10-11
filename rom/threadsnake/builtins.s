@@ -43,7 +43,7 @@ bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
         .byte 0, 0, 0           ; object, <mkclass>, issubclass
         .byte 0, 0, 0, 0        ; getattr, hasattr, setattr, delattr
         .byte 0, 0              ; super, <objinit>
-        .byte 0, 0, 0, 0, 0, 0  ; staticmethod .. <pdeleter>
+        .byte 0, 0, 1, 0, 0, 0  ; staticmethod .. <pdeleter> (property: #29.2)
         .assert * - bi_kwok = BI_N, "a builtin without its keyword flag"
 
 

@@ -929,6 +929,22 @@ the lead.
   - The bank lint allows an `ec_` message in any bank, only with an
     `$FC` reader.
   - `$FE` 59,260 → 50,167 (−9,093). Benchmarks unchanged; torture green.
+- **U6c. Before U7 (#29, #30), as built:**
+  - The epoch bumps only when a class-namespace write can change a
+    cached answer (`cl_bumpk`, `cl_bumpw`): the key is a dunder, or the
+    old or new value is a descriptor. `C.n += 1` doesn't bump. A store
+    finds the old value in the one lookup it does anyway (`cl_nsset`
+    replaces an existing key's value in its entry), so a class-attribute
+    store costs what it did. The epoch stays 16 bits; the wrap argument
+    is at `cl_bump`.
+  - `property()` takes `fget`, `fset`, `fdel` and `doc` by keyword
+    (`pr_kw`, with CPython's two TypeErrors). `doc` is a `cn_names` name.
+  - `op_len` gives LOAD_METHOD, STORE_ATTR and DELETE_ATTR as `OPL_ATTR`,
+    asserted.
+  - `super(T, C)` with a class `C` binds only classmethods (to `C`); a
+    staticmethod gives its function; anything else is as it is.
+  - Zero-argument `super()` checks its first argument through
+    `su_check`, as `super(C, x)` does.
 - **U7. Arithmetic dunders.**
   - `NotImplemented` becomes a builtin (an immediate).
   - `op_binary`'s slow path meets an instance and runs `__add__` … `__or__`

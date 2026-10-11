@@ -368,11 +368,10 @@ not pinned by the oracle.
 unbound super object, used through descriptors) is `TypeError: super()
 takes no arguments or two in Threadsnake`. Not pinned by the oracle.
 
-## property() takes its four arguments by position only
+## A property's functions are Python functions
 
-`property(fget, fset, fdel, doc)` works, and so do `@property` and its
-`setter`, `getter` and `deleter`. `property(fget=...)` with keywords is
-`TypeError: property() takes no keyword arguments`, and a property's
+`property(fget, fset, fdel, doc)`, by position or by keyword, works, and
+so do `@property` and its `setter`, `getter` and `deleter`. A property's
 functions must be Python functions (a builtin as a getter is a
 TypeError). Not pinned by the oracle.
 

@@ -1603,22 +1603,11 @@ cl_setattr:
         lda err_name
         jsl nm_str_l
         jsr fc_hold
-        lda p0
-        sta t1
-        lda p0+2
-        sta t1+2
         pla
-        sta p2
+        sta t3
         pla
-        sta p2+2
-        ldy #CL_DICT
-        lda [p2],y
-        sta t0
-        ldy #CL_DICT+2
-        lda [p2],y
-        sta t0+2
-        jsl dict_set_l
-        jsr cl_bump             ; (a class's namespace written: #15.2)
+        sta t3+2
+        jsr cl_nsset            ; (the epoch: #15.2, #29.1)
         jmp fc_drop
 
 ; AttributeError: attribute '__mro__' of 'type' objects is not writable.
@@ -1719,6 +1708,13 @@ cl_delattr:
         jsl nm_str_l
         jsr fc_hold
         lda 1,s
+        sta t3
+        lda 3,s
+        sta t3+2
+        stz t2                  ; (no new value)
+        stz t2+2
+        jsr cl_bumpw            ; (a class's namespace written: #15.2, #29.1)
+        lda 1,s
         sta p2
         lda 3,s
         sta p2+2
@@ -1733,7 +1729,6 @@ cl_delattr:
         lda p0+2
         sta t0+2
         jsl ht_del_l
-        jsr cl_bump             ; (a class's namespace written: #15.2)
         pla
         sta t0
         pla
@@ -2351,8 +2346,129 @@ cl_dictprop:
         clc
         rts
 
-; A class's namespace changed (C.x = v, del C.x, setattr, delattr): every
-; class's CL_HASP is stale (#15.2: the writers bump the one epoch).
+; The epoch is bumped only when a class-namespace write can change a
+; cached answer (#29.1): the key is a dunder (U7's mask), or the old or
+; the new value is a descriptor (CL_HASP). `C.n += 1` does not bump.
+
+; Bump when the key p0 (a str) is a dunder or t2 a descriptor. p0, t2,
+; t3 kept.
+; Entry A16 I16; exit A16 I16. A, X, Y, r0, p2 clobbered.
+cl_bumpk:
+        ldy #4                  ; __*__?
+        lda [p0],y
+        cmp #4
+        bcc @nd
+        tax
+        ldy #6
+        lda [p0],y
+        cmp #$5F5F
+        bne @nd
+        txa
+        clc
+        adc #4
+        tay
+        lda [p0],y
+        cmp #$5F5F
+        beq @b
+@nd:    lda t2                  ; a descriptor in?
+        sta r0
+        lda t2+2
+        sta r0+2
+        jsr cl_isd
+        bcs @b
+        rts
+@b:     jmp cl_bump
+
+; del: the class t3's key p0 (a str, held) is about to go; t2 = 0.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers, t2, t3
+; and p0 clobbered.
+cl_bumpw:
+        jsr cl_bumpk
+        ldy #CL_DICT            ; a descriptor out?
+        lda [t3],y
+        sta t1
+        ldy #CL_DICT+2
+        lda [t3],y
+        sta t1+2
+        lda p0
+        sta t0
+        lda p0+2
+        sta t0+2
+        lda t2+2
+        pha
+        lda t2
+        pha
+        lda p0+2
+        pha
+        lda p0
+        pha
+        jsr cl_dget
+        bcc @no
+        jsr cl_isd
+@no:    pla                     ; (pla keeps the carry)
+        sta p0
+        pla
+        sta p0+2
+        pla
+        sta t2
+        pla
+        sta t2+2
+        bcs cl_bump
+        rts
+
+; A write: the class t3's key p0 (a str, held) = t2, in one lookup (an
+; existing key's value replaced in its entry).
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+cl_nsset:
+        jsr cl_bumpk
+        ldy #CL_DICT
+        lda [t3],y
+        sta t1
+        ldy #CL_DICT+2
+        lda [t3],y
+        sta t1+2
+        lda p0
+        sta t0
+        lda p0+2
+        sta t0+2
+        lda t2+2
+        pha
+        lda t2
+        pha
+        jsl ht_contains_l       ; (t2 kept: ht_find's)
+        tax                     ; (its entry; pla keeps the carry)
+        pla
+        sta t2
+        pla
+        sta t2+2
+        bcc @new
+        txa
+        jsr cl_entval           ; r0 = the old value; Y = its high word
+        lda t2+2
+        sta [p2],y
+        dey
+        dey
+        lda t2
+        sta [p2],y
+        jsr cl_isd              ; a descriptor out?
+        bcs cl_bump
+        rts
+@new:   lda t1                  ; dict_set: t0 the dict, t1 the key
+        sta t0
+        lda t1+2
+        sta t0+2
+        lda p0
+        sta t1
+        lda p0+2
+        sta t1+2
+        jsl dict_set_l
+        rts
+
+; A class's namespace changed so that a cached answer may have (C.x =
+; property(...), del C.x of one, a dunder): every class's CL_HASP is
+; stale (#15.2: one epoch). 16 bits: a stale CL_HASP would need 65,535
+; such writes between one class's look and its next, out of reach now
+; that a plain value's write doesn't count (#29.1).
 ; Entry A16 I16; exit A16 I16. A clobbered.
 cl_bump:
         lda f:cl_epoch
@@ -2485,6 +2601,22 @@ cl_owndict:
         pla
         sta t0+2
         rts
+
+; Carry set when r0 is a descriptor of any kind.
+; Entry A16 I16; exit A16 I16. A, p2 clobbered.
+cl_isd: lda r0+2
+        beq @no
+        sta p2+2
+        lda r0
+        sta p2
+        and #$0003
+        bne @no
+        lda [p2]
+        and #$00FF
+        cmp #TY_DESCR
+        beq @x
+@no:    clc
+@x:     rts
 
 ; Carry set when r0 is a descriptor of kind A (cl_isprop: a property).
 ; Entry A16 I16; exit A16 I16. A, Y, p2 clobbered.
@@ -3368,6 +3500,7 @@ bi_super:
         lda bi_argc
         bne @args
         jsr su_zero             ; t1 = the class, t0 = the object
+        jsr su_check            ; (as super(C, x)'s: #30.2)
         bra @make
 @args:  cmp #2
         beq @two
@@ -3722,7 +3855,15 @@ cl_superfind:
         ldy #8
         lda [p2],y
         sta t0
-        jmp cl_descbind
+        jsr cl_isclass          ; x a class: only a classmethod binds, a
+        bcc @bind               ; staticmethod gives its function, the rest
+        lda #DS_CLASS*2+1       ; are as they are (#30.1)
+        jsr cl_isdesc
+        bcs @bind
+        lda #DS_STATIC*2+1
+        jsr cl_isdesc
+        bcc @raw
+@bind:  jmp cl_descbind
 @func:  pla                     ; x, to bind to
         sta p2
         pla
@@ -3733,7 +3874,11 @@ cl_superfind:
         ldy #8
         lda [p2],y
         sta t0
-        sec
+        jsr cl_isclass          ; (a class: nothing to bind to)
+        bcc @bf
+@raw:   clc
+        rts
+@bf:    sec
         rts
 @none:  pla
         sta err_a
@@ -3986,7 +4131,8 @@ ds_one: pha
         jsr ds_arg
         jmp fc_p0_r0
 
-; property(fget=None, fset=None, fdel=None, doc=None), positionally.
+; property(fget=None, fset=None, fdel=None, doc=None), by position or
+; by keyword (#29.2).
 bi_property:
         ldx #0
         ldy #4
@@ -4005,7 +4151,73 @@ bi_property:
         lda #3
         ldy #DS_DOC
         jsr ds_arg
-        jmp fc_p0_r0
+        lda f:bi_kwc
+        beq @x
+        jsr pp_kw
+@x:     jmp fc_p0_r0
+
+; property()'s keywords, each into its field of the new property p0:
+; CPython's TypeErrors for any other, or for one given by position too.
+; Entry A16 I16; exit A16 I16. A, X, Y, p2, m0 clobbered.
+pp_kw:  lda f:bi_kwt
+        sta p2
+        lda f:bi_kwt+2
+        sta p2+2
+        ldx #$0000              ; keyword X
+@k:     txa
+        cmp f:bi_kwc
+        bcs @x
+        asl a
+        asl a
+        adc #8
+        tay
+        lda [p2],y
+        lsr a
+        lsr a
+        sta err_n               ; (its name, for the messages)
+        sec
+        sbc f:cn_first
+        cmp #CN_DOCKW
+        beq @doc
+        sec                     ; fget, fset, fdel: 0, 1, 2
+        sbc #CN_FGET
+        cmp #3
+        bcc @f
+        ldx #ec_kwunexp & $FFFF
+        jml ts_raise_fc_l
+@doc:   lda #3
+@f:     cmp bi_argc
+        bcc @both
+        asl a
+        asl a
+        adc #DS_FUNC
+        sta m0                  ; (its field)
+        txa
+        clc
+        adc bi_argc
+        asl a
+        asl a
+        tay
+        lda [bi_args],y
+        pha
+        iny
+        iny
+        lda [bi_args],y
+        ldy m0
+        iny
+        iny
+        sta [p0],y
+        dey
+        dey
+        pla
+        sta [p0],y
+        inx
+        bra @k
+@x:     rts
+@both:  inc a                   ; argument for property() given by name
+        sta err_b               ; ('fget') and position (1)
+        ldx #ec_propboth & $FFFF
+        jml ts_raise_fc_l
 
 ; <pgetter>(p, f), <psetter>(p, f), <pdeleter>(p, f): a copy of the
 ; property p with its getter, setter or deleter f (p.getter(f) ...).
@@ -4196,3 +4408,4 @@ ec_typeobj: .byte "AttributeError: type object '",0
 ec_attrq: .byte "AttributeError: '",0
 ec_object0: .byte "' object",0
 ec_noattr1: .byte " has no attribute '",0
+ec_propboth: .byte "TypeError: argument for property() given by name ('",8,"') and position (",6,")",0

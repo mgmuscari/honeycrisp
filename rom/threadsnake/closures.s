@@ -27,12 +27,13 @@ op_len: .byte 3, 3, 3, 3, 3, 1, 1, 1, 1, 2   ; LOAD_CONST .. BINARY
         .byte 1, 1, 1, 3, 3, 3, 3, OPL_CALL, 1, 1   ; NEG .. PRINT_EXPR
         .byte 3, 1, 3, 3, 3, 1, 1, 3, 1, 3   ; MAKE_FUNCTION .. DELETE_FAST
         .byte 3, 1, 2, 3, 3, 3, 2, 2, 2, 3   ; UNPACK_SEQUENCE .. LOAD_ATTR
-        .byte 3, OPL_CALL, OPL_CALL, OPL_CALL, 3, 3, 1, 1, 1, OPL_CALL ; LOAD_METHOD .. CALL_EX
+        .byte OPL_ATTR, OPL_CALL, OPL_CALL, OPL_CALL, OPL_ATTR, OPL_ATTR, 1, 1, 1, OPL_CALL ; LOAD_METHOD .. CALL_EX
         .byte 2, 2, 3, 3, 3, 3, 1, 1, 1, 3   ; STAR_EXTEND .. SEND
         .byte 2, 1, 1, 2, 1, 4, 1, 2, 1, 1   ; RAISE .. FRAME_OUT
         .byte 3, 3, 3, 3                     ; LOAD_NAME .. LOAD_CLASSDEREF
         .assert * - op_len = OP_COUNT, "an opcode without its length"
         .assert OP_CALL = 17 && OP_CALL_KW = 41 && OP_CALL_METHOD = 42 && OP_CALL_METHOD_KW = 43 && OP_CALL_EX = 49, "op_len's calls (OPL_CALL: FRK_INIT's)"
+        .assert OP_LOAD_METHOD = 40 && OP_STORE_ATTR = 44 && OP_DELETE_ATTR = 45, "op_len's attribute ops (OPL_ATTR: FRK_PROPM's, FRK_DROPA's)"
 
 ; A generator function's RETURNs become GENRETs (cp_finish): its code
 ; is known to be one only once a yield has been read.
