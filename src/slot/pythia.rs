@@ -1242,9 +1242,16 @@ impl Pythia {
         self.caps = 0;
         self.dma_queue.clear();
         self.history.quarantined = true; // kept for forensics, out of prompts
-        self.pause = None; // nothing resumes a chain after KILL
+        self.set_pause(None); // nothing resumes a chain after KILL
         self.backend.submit(Request::Cancel);
         self.audit.push(AuditEntry::Killed);
+    }
+
+    /// The card's pause, told to the backend as it changes.
+    fn set_pause(&mut self, p: Option<Pause>) {
+        if p == self.pause { return; }
+        self.backend.pause(p.as_ref());
+        self.pause = p;
     }
 
     /// DOORBELL: decode the request frame in page 0 and act on it.
@@ -1312,11 +1319,11 @@ impl Pythia {
                 self.audit.push(AuditEntry::DeclareRefused);
                 self.error(error::LATCHED);
             }
-            op::PAUSED if payload.is_empty() => self.pause = None,
+            op::PAUSED if payload.is_empty() => self.set_pause(None),
             op::PAUSED => match Pause::decode(&payload) {
                 // A parked chain is code the card can't trust to stop: a
                 // KILL now resets, session or not (mailbox #12).
-                Some(p) => { self.pause = Some(p); self.code_posted = true; }
+                Some(p) => { self.set_pause(Some(p)); self.code_posted = true; }
                 None => self.error(error::MALFORMED),
             },
             op::DECLARE => {
@@ -1559,7 +1566,7 @@ impl SlotCard for Pythia {
         // leaves KILLED latched, and the session full control: only an
         // external /RST (Ctrl-Reset, power) clears them.
         self.attach_req = false;
-        self.pause = None; // the machine starts over
+        self.set_pause(None); // the machine starts over
         if !std::mem::take(&mut self.reset_req) {
             self.killed = false;
             self.code_posted = false;
@@ -2546,5 +2553,34 @@ mod tests {
         assert_eq!(s.read(0x00_C0CB), 1, "a launcher setting: it survives a reset");
         s.write(0x00_C0C9, KILL_KEY);
         assert_eq!(s.read(0x00_C0CB), 0, "a dead card debugs nothing");
+    }
+
+    #[test]
+    fn the_card_publishes_its_pause_to_the_backend_as_it_changes() {
+        // Mailbox #15: the card's pause is the one truth; the agent reads it
+        // through Env, from what the card hands its backend.
+        use std::sync::{Arc, Mutex};
+        struct Ear(Arc<Mutex<Vec<Option<Pause>>>>);
+        impl Backend for Ear {
+            fn submit(&mut self, _: Request) {}
+            fn poll(&mut self) -> Option<Event> { None }
+            fn reset(&mut self) {}
+            fn pause(&mut self, p: Option<&Pause>) { self.0.lock().unwrap().push(p.cloned()); }
+        }
+        let seen = Arc::new(Mutex::new(vec![]));
+        let mut s = System::new(vec![0xEE; 0x2_0000], 2);
+        s.reset();
+        s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Ear(seen.clone())))));
+        s.write(0x00_C02D, 0x10);
+        let p = Pause { trigger: trigger::AGENT, frames: 2, line: 3, class: b"ZeroDivisionError".to_vec(),
+            message: b"division by zero".to_vec(), function: b"f".to_vec() };
+        let e = p.encode();
+        request(&mut s, op::PAUSED, &e, crc16(&e));
+        request(&mut s, op::PAUSED, &[], crc16(&[]));
+        request(&mut s, op::PAUSED, &e, crc16(&e));
+        s.reset();
+        request(&mut s, op::PAUSED, &e, crc16(&e));
+        s.write(0x00_C0C9, KILL_KEY);
+        assert_eq!(*seen.lock().unwrap(), vec![Some(p.clone()), None, Some(p.clone()), None, Some(p), None]);
     }
 }

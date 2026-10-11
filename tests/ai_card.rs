@@ -1893,10 +1893,7 @@ fn p4_the_agent_defines_and_calls_a_function_on_palimpsest() {
     assert!(serving, "the guest's driver took the attach and answered");
     assert_eq!(*end.lock().unwrap(), Some(SessionEnd::Done("f(21) gives 42.".into())));
     let verdicts: Vec<_> = audit.entries().into_iter().filter_map(|e| match e { AuditEntry::Verdict { verdict, .. } => Some(verdict), _ => None }).collect();
-    // The first look asks FRAMES too (a session can start at a pause, P6):
-    // with none open the driver denies it.
-    assert_eq!(verdicts[0], Verdict::Denied, "the first look's FRAMES: no pause open");
-    assert_eq!(verdicts[1..], vec![Verdict::Executed; 5], "3 STATEs and 2 code actions, each served by the guest");
+    assert_eq!(verdicts, vec![Verdict::Executed; 5], "3 STATEs and 2 code actions, each served by the guest");
     let asked: Vec<String> = got.try_iter().map(|b| b["messages"][1]["content"].as_str().unwrap_or_default().to_string()).collect();
     assert_eq!(asked.len(), 3);
     assert!(asked[1].contains(r#"exec "def f(n):" (+1 lines): done, nothing printed"#), "{}", asked[1]);

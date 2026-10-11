@@ -67,6 +67,9 @@ pub trait Env {
     /// The machine is busy with something no screen shows: a drive motor
     /// runs (a load, a save). A wait never counts as settled while it is.
     fn busy(&self) -> bool { false }
+    /// The guest's open pause, as the card last heard (design P6): the one
+    /// truth, never inferred.
+    fn pause(&self) -> Option<crate::slot::pythia::Pause> { None }
 }
 
 /// What a session is configured with, whatever the profile.
@@ -133,6 +136,9 @@ pub enum Outcome {
     Rewind(String),
     /// The model should choose again: this note goes into the history.
     Retry(String),
+    /// The target ended the session with this answer (a steer of a pause
+    /// outside an EXEC: the driver has gone back to `>>>`, mailbox #15).
+    End(String),
 }
 
 /// What differs between targets.
@@ -382,6 +388,11 @@ impl Machine {
                     Outcome::Record(line) => { self.history.push(thought, line); again("done by the target") }
                     Outcome::Rewind(why) => again(&why),
                     Outcome::Retry(note) => { self.history.note(note); again("refused by the target") }
+                    Outcome::End(answer) => {
+                        self.go(env, State::Done, &answer);
+                        env.emit(Event::Tokens { text: to_ascii(&answer), last: true });
+                        Ok(Flow::End)
+                    }
                 }
             }
         }

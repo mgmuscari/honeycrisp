@@ -32,19 +32,17 @@ pub enum CodeAct {
     Catch(Vec<String>),
 }
 
+#[derive(Default)]
 pub struct Palimpsest {
     /// The backend can see the screen: `look` is offered.
     vision: bool,
     /// A `look` asked for the screenshot with the next observation.
     look: bool,
-    /// A pause may be open: the next look asks FRAMES. True at the start
-    /// (an F6 session begins at one), then only while the driver says so.
-    pause_open: bool,
 }
 
 impl Palimpsest {
     pub fn new(vision: bool) -> Self {
-        Palimpsest { vision, look: false, pause_open: true }
+        Palimpsest { vision, look: false }
     }
 }
 
@@ -90,14 +88,10 @@ impl Profile for Palimpsest {
     fn observe(&mut self, env: &mut dyn Env, _cfg: &Config, _settle: bool) -> Result<Observation, String> {
         let mut text = String::new();
         let frame = if std::mem::take(&mut self.look) { env.look().0 } else { None };
-        if self.pause_open {
-            match env.propose(Action::Frames)? {
-                (0, _, data) => match FramesResult::decode(&data) {
-                    Some(f) => text.push_str(&format!("Paused: {}\n\n", paused_at(&f))),
-                    None => text.push_str("Paused (the driver's FRAMES couldn't be read: use frames)\n\n"),
-                },
-                _ => self.pause_open = false,
-            }
+        // The card's pause, from the guest's PAUSED note: the one truth
+        // (mailbox #15), so no look asks FRAMES.
+        if let Some(p) = env.pause() {
+            text.push_str(&format!("Paused: {}\n\n", p.summary()));
         }
         if frame.is_some() { text.push_str("SCREEN: the attached image, as the display shows it now.\n\n"); }
         let state = match env.propose(Action::State)? {
@@ -173,12 +167,12 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
             CodeAct::Exec(source) => {
                 let head = first_line(&source);
                 match env.propose(Action::Exec { source: source.into_bytes() })? {
-                    (0, value, data) => format!("exec {head}: {}", self.resumed(value, &data, false)),
+                    (0, value, data) => format!("exec {head}: {}", resumed(value, &data, false)),
                     (v, why, _) => format!("exec {head}: {}", refused(v, why)),
                 }
             }
             CodeAct::Eval(e) => match env.propose(Action::Eval { source: e.clone().into_bytes() })? {
-                (0, value, data) => format!("eval {e}: {}", self.resumed(value, &data, true)),
+                (0, value, data) => format!("eval {e}: {}", resumed(value, &data, true)),
                 (v, why, _) => format!("eval {e}: {}", refused(v, why)),
             },
             CodeAct::State => match env.propose(Action::State)? {
@@ -190,26 +184,23 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
                 "look: the screenshot comes with your next turn".into()
             }
             CodeAct::Frames => match env.propose(Action::Frames)? {
-                (0, _, data) => {
-                    self.pause_open = true;
-                    format!("frames: {}", render_frames(&data))
-                }
-                (_, pause_refusal::NO_PAUSE, _) => { self.pause_open = false; "frames: no pause is open".into() }
+                (0, _, data) => format!("frames: {}", render_frames(&data)),
+                (_, pause_refusal::NO_PAUSE, _) => "frames: no pause is open".into(),
                 (v, why, _) => format!("frames: {}", refused(v, why)),
             },
             CodeAct::Unwind => match env.propose(Action::Steer { act: SteerAct::Unwind, frame: 0, source: vec![] })? {
                 // The paused EXEC or EVAL finishes: its result is the unwind's.
-                // A type (b) or (c) pause has no EXEC to finish (mailbox #7).
-                (0, _, data) if data.is_empty() => {
-                    "unwind: the error went on from the pause (to a handler, or printed at >>>)".into()
-                }
-                (0, value, data) => format!("unwind: {}", self.resumed(value, &data, false)),
-                (_, pause_refusal::NO_PAUSE, _) => { self.pause_open = false; "unwind: no pause is open".into() }
+                // A type (b) or (c) pause has no EXEC to finish: the driver
+                // has ended the session (mailbox #7, #15).
+                (0, _, data) if data.is_empty() => return Ok(Outcome::End(WENT_ON.into())),
+                (0, value, data) => format!("unwind: {}", resumed(value, &data, false)),
+                (_, pause_refusal::NO_PAUSE, _) => "unwind: no pause is open".into(),
                 (v, why, _) => format!("unwind: {}", refused(v, why)),
             },
             CodeAct::Continue => match env.propose(Action::Steer { act: SteerAct::Continue, frame: 0, source: vec![] })? {
-                (0, _, _) => "continue: breakpoint() returned None and the program goes on".into(),
-                (_, pause_refusal::NO_PAUSE, _) => { self.pause_open = false; "continue: no pause is open".into() }
+                // A breakpoint is never inside an EXEC's result: the session ends (#15).
+                (0, _, _) => return Ok(Outcome::End(WENT_ON.into())),
+                (_, pause_refusal::NO_PAUSE, _) => "continue: no pause is open".into(),
                 (_, pause_refusal::NOT_OFFERED, _) => {
                     "continue: not offered here: continue resumes only a breakpoint(); use unwind".into()
                 }
@@ -228,22 +219,14 @@ even one a handler would catch"),
     }
 }
 
-impl Palimpsest {
-    /// The result of code that ran, or ran on after a pause: it may have
-    /// paused (again). Whether one that was open still is (an EVAL leaves
-    /// it, an EXEC in the globals unwinds it: Definitions 4) the next
-    /// look's FRAMES says.
-    fn resumed(&mut self, value: u8, data: &[u8], eval: bool) -> String {
-        self.pause_open |= value == PAUSED;
-        let line = result_line(data, eval);
-        if value == PAUSED { format!("{line}, and paused there: its frames are kept until you unwind") } else { line }
-    }
-}
+/// How a session ends when a steer let the user's program go on.
+const WENT_ON: &str = "the program went on";
 
-/// "ZeroDivisionError: division by zero in f, line 3 (2 frames)", with
-/// what the program controls (its message, its names) on one line.
-fn paused_at(f: &FramesResult) -> String {
-    f.pause().summary()
+/// The result of code that ran, or ran on after a pause: it may have
+/// paused (again).
+fn resumed(value: u8, data: &[u8], eval: bool) -> String {
+    let line = result_line(data, eval);
+    if value == PAUSED { format!("{line}, and paused there: its frames are kept until you unwind") } else { line }
 }
 
 /// FRAMES's fields for the prompt, innermost first; reprs quoted as in
@@ -385,7 +368,7 @@ mod tests {
     use crate::agent_panel::Kind;
     use crate::slot::pythia::backend::Event;
     use crate::slot::pythia::http::Frame;
-    use crate::slot::pythia::PauseFrame;
+    use crate::slot::pythia::{Pause, PauseFrame};
     use crate::slot::pythia::machine::{Machine, State, Verdict};
     use std::collections::VecDeque;
     use std::time::Duration;
@@ -407,6 +390,7 @@ mod tests {
         pause: Option<FramesResult>,
         /// The last CATCH's class names.
         catch: String,
+        events: Vec<Event>,
     }
 
     fn zero_division() -> FramesResult {
@@ -426,7 +410,8 @@ mod tests {
     impl Env for Driver {
         fn cancelled(&self) -> bool { false }
         fn panel(&mut self, _k: Kind, _t: String) {}
-        fn emit(&mut self, _e: Event) {}
+        fn emit(&mut self, e: Event) { self.events.push(e); }
+        fn pause(&self) -> Option<Pause> { self.pause.as_ref().map(FramesResult::pause) }
         fn propose(&mut self, a: Action) -> Result<Verdict, String> {
             self.proposals.push(a.clone());
             let r = |output: &str, repr: &str, error: &str| ExecResult {
@@ -634,28 +619,28 @@ mod tests {
         assert!(!a[3].contains("Paused:"), "unwound: {}", a[3]);
         let unwinds: Vec<_> = env.proposals.iter().filter(|p| matches!(p, Action::Steer { .. })).collect();
         assert_eq!(unwinds, [&Action::Steer { act: SteerAct::Unwind, frame: 0, source: vec![] }]);
+        // The Paused line is the card's pause (the PAUSED note): no look asks FRAMES (mailbox #15).
+        assert_eq!(env.proposals.iter().filter(|a| matches!(a, Action::Frames)).count(), 1, "only the frames action's");
     }
 
     #[test]
-    fn without_a_pause_frames_and_unwind_say_so_and_looks_cost_no_frames_request() {
+    fn without_a_pause_frames_and_unwind_say_so_and_looks_never_ask_frames() {
         let (_, env) = session(&[reply("frames", &[]), reply("unwind", &[]), reply("exec", &["x = 1"]), reply("done", &["Nothing paused."])]);
         assert!(env.asked[1].contains("frames: no pause is open"), "{}", env.asked[1]);
         assert!(env.asked[2].contains("unwind: no pause is open"), "{}", env.asked[2]);
-        // The first look asks once (a session can start at a pause: F6);
-        // after that only a paused result, or a frames or unwind, opens the question.
         let frames = env.proposals.iter().filter(|a| matches!(a, Action::Frames)).count();
-        assert_eq!(frames, 2, "the first look's and the frames action's: {:?}", env.proposals);
+        assert_eq!(frames, 1, "the frames action's only: {:?}", env.proposals);
     }
 
     #[test]
     fn a_session_that_starts_at_a_pause_sees_it_first() {
         // F6 on a type (b) pause: the pause is open before the first look.
-        let mut env = Driver { replies: [reply("unwind", &[]), reply("done", &["It is a zero."])].into_iter().collect(), ..Driver::default() };
+        let mut env = Driver { replies: [reply("frames", &[]), reply("done", &["It is a zero."])].into_iter().collect(), ..Driver::default() };
         env.pause = Some(FramesResult { trigger: trigger::UNCAUGHT, ..zero_division() });
         let mut m = Machine::new(Config { goal: "why?".into(), max_steps: 4, max_tokens: 100, ..Config::default() });
         assert_eq!(m.run(&mut env, &mut Palimpsest::new(false)), Ok(()));
         assert!(env.asked[0].contains("Paused: ZeroDivisionError: division by zero in f, line 3 (2 frames)"), "{}", env.asked[0]);
-        assert!(env.asked[1].contains("unwind: the error went on from the pause (to a handler, or printed at >>>)"), "{}", env.asked[1]);
+        assert!(env.asked[1].contains("opened by an error the user's program didn't catch"), "{}", env.asked[1]);
     }
 
     #[test]
@@ -699,11 +684,26 @@ mod tests {
         let mut m = Machine::new(Config { goal: "go on".into(), max_steps: 4, max_tokens: 100, ..Config::default() });
         assert_eq!(m.run(&mut env, &mut Palimpsest::new(false)), Ok(()));
         assert!(env.asked[0].contains("Paused: breakpoint() in f, line 3 (2 frames)"), "{}", env.asked[0]);
-        assert!(env.asked[1].contains("continue: breakpoint() returned None and the program goes on"), "{}", env.asked[1]);
-        assert!(!env.asked[1].contains("Paused:"), "{}", env.asked[1]);
+        // Steering a (b) or (c) pause ends the session (mailbox #15).
+        assert_eq!(env.asked.len(), 1, "no model call after the steer");
+        assert_eq!(m.state, State::Done);
         let (_, env) = session(&[reply("exec", &["f(0)"]), reply("continue", &[]), reply("done", &["It is refused."])]);
         assert!(env.asked[2].contains("continue: not offered here: continue resumes only a breakpoint(); use unwind"), "{}", env.asked[2]);
         assert!(env.asked[2].contains("Paused: ZeroDivisionError"), "still open: {}", env.asked[2]);
     }
-}
 
+    #[test]
+    fn steering_a_pause_outside_an_exec_ends_the_session_with_no_request_after_it() {
+        // Mailbox #15: a (b) pause, F6, unwind: the driver answers the STEER
+        // with no data and ends the session; the profile treats that as
+        // terminal.
+        let mut env = Driver { replies: [reply("unwind", &[]), reply("done", &["never asked"])].into_iter().collect(), ..Driver::default() };
+        env.pause = Some(FramesResult { trigger: trigger::UNCAUGHT, ..zero_division() });
+        let mut m = Machine::new(Config { goal: "why?".into(), max_steps: 4, max_tokens: 100, ..Config::default() });
+        assert_eq!(m.run(&mut env, &mut Palimpsest::new(false)), Ok(()));
+        assert_eq!(m.state, State::Done);
+        assert_eq!(env.asked.len(), 1, "one model call, before the steer");
+        assert!(matches!(env.proposals.last(), Some(Action::Steer { act: SteerAct::Unwind, .. })), "nothing after the STEER: {:?}", env.proposals);
+        assert_eq!(env.events.last(), Some(&Event::Tokens { text: b"the program went on".to_vec(), last: true }));
+    }
+}
