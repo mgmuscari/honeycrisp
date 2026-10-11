@@ -218,6 +218,7 @@ async function powerOn() {
 
 async function powerOff() {
   keyq.length = 0;
+  inLatch = null;
   if (!emu) return;
   for (const d of [0, 1]) if (!(await offerSave(d))) return;
   cancelAnimationFrame(raf);
@@ -641,7 +642,7 @@ async function action(act) {
     case "eject-1": return eject(1);
     case "forget": return forget();
     case "power": return emu ? powerOff() : powerOn();
-    case "reset": return emu?.reset();
+    case "reset": return chord.bits() ? chordReset() : emu?.reset();
     case "self-test": return emu?.self_test();
     case "joystick": S.joystick = !S.joystick; save(); return note(S.joystick ? "Joystick: arrows, Open-Apple, Option" : "Joystick off");
     case "capture": if (!emu) return; return document.pointerLockElement ? document.exitPointerLock() : canvas.requestPointerLock();
@@ -735,44 +736,97 @@ desk.addEventListener("pointerdown", (e) => {
 
 // ---------- Phones ------------------------------------------------------
 
-const sticky = { ctrl: false, cmd: false };
-const keyBtn = (k) => document.querySelector(`#keyrow [data-key="${k}"]`);
-function arm(k, on) { sticky[k] = on; keyBtn(k).classList.toggle("on", on); }
+// Chords without holding anything (softkb.Chord): tap a modifier to arm it
+// for the next key (they stack), long-press to lock it; long-press any other
+// key to hold it down. Tap again to let go.
+const chord = new softkb.Chord();
+const MODKEYS = new Set(Object.keys(softkb.MOD));
+const HOLD_CODE = { left: "ArrowLeft", right: "ArrowRight", up: "ArrowUp", down: "ArrowDown" };
+function paintKeys() {
+  for (const b of document.querySelectorAll("#keyrow [data-key]")) {
+    const k = b.dataset.key, st = chord.state(k);
+    b.classList.toggle("on", MODKEYS.has(k) && st === "once");
+    b.classList.toggle("locked", MODKEYS.has(k) ? st === "locked" : chord.held.has(k));
+  }
+}
 /** One keystroke from the key row or the phone's keyboard, queued: the
  * keyboard is a one-byte latch, so a burst (autocomplete, a paste) goes
- * out one key at a time as the guest reads them. A one-shot Open-Apple
- * goes with its key. */
+ * out one key at a time as the guest reads them. The chord's modifiers
+ * go with the key, and the one-shot ones let go after it. */
 const keyq = [];
-let keyMods = false;
+let inLatch = null; // the modifiers of the key the guest hasn't read yet
 function sendKey(b) {
   if (!emu) return;
-  keyq.push({ b, cmd: sticky.cmd });
-  if (sticky.cmd) arm("cmd", false);
+  keyq.push({ b, m: chord.bits() });
+  chord.resolve();
+  paintKeys();
 }
 function feedKeys() {
-  if (keyMods && !emu.key_waiting()) { emu.set_modifiers(mods); keyMods = false; }
-  if (!keyq.length || emu.key_waiting()) return;
-  const { b, cmd } = keyq.shift();
-  if (cmd) { emu.set_modifiers(mods | COMMAND); keyMods = true; } // held until the guest reads it
-  emu.key(b);
+  if (inLatch !== null && !emu.key_waiting()) inLatch = null;
+  if (inLatch !== null) return;
+  if (keyq.length) {
+    const { b, m } = keyq.shift();
+    inLatch = m;
+    emu.set_modifiers(mods | m);
+    emu.key(b);
+  } else emu.set_modifiers(mods | chord.bits()); // armed and locked ones are held
+}
+/** Reset with the chord held through it (Control-Open-Apple-Reset). */
+function chordReset() {
+  if (!emu) return;
+  emu.set_modifiers(mods | chord.bits());
+  emu.reset();
+  // The ROM reads the modifiers while it resets: let go of the one-shots after.
+  setTimeout(() => { chord.resolve(); paintKeys(); }, 600);
 }
 const field = $("softkb");
-softkb.attach(field, sendKey, { ctrl: () => sticky.ctrl, used: () => arm("ctrl", false) });
+softkb.attach(field, sendKey, { ctrl: () => chord.bits() & softkb.MOD.ctrl, used: () => {} });
 // A tablet's hardware keys arrive in the field too: the ones that change no text.
 const FIELD_KEYS = { Escape: "esc", Tab: "tab", ArrowLeft: "left", ArrowRight: "right", ArrowUp: "up", ArrowDown: "down" };
 field.addEventListener("keydown", (e) => {
   const k = FIELD_KEYS[e.key];
   if (k) { e.preventDefault(); sendKey(softkb.SPECIAL[k]); }
 });
+const LONG_MS = 450;
+function keyTap(k) {
+  if (MODKEYS.has(k)) chord.tap(k);
+  else if (chord.held.has(k)) release(k);
+  else if (k === "reset") chordReset();
+  else sendKey(softkb.SPECIAL[k]);
+  paintKeys();
+}
+function keyLong(k) {
+  if (MODKEYS.has(k)) chord.long(k);
+  else if (k !== "reset" && chord.holdToggle(k)) {
+    if (HOLD_CODE[k]) held.set(HOLD_CODE[k], true); // joystick mode's arrows read these
+    sendKey(softkb.SPECIAL[k]);
+    emu?.set_keys_down(held.size + chord.held.size);
+  }
+  paintKeys();
+}
+function release(k) {
+  chord.holdToggle(k);
+  if (HOLD_CODE[k]) held.delete(HOLD_CODE[k]);
+  emu?.set_keys_down(held.size + chord.held.size);
+}
 for (const b of document.querySelectorAll("#keyrow [data-key]")) {
+  let timer = 0, long = false;
   // pointerdown, kept from taking focus: the phone's keyboard stays up.
   b.addEventListener("pointerdown", (e) => {
     e.preventDefault();
-    const k = b.dataset.key;
-    if (k === "ctrl" || k === "cmd") return arm(k, !sticky[k]);
-    if (sticky.ctrl && k !== "ctrlc") arm("ctrl", false);
-    sendKey(softkb.SPECIAL[k]);
+    long = false;
+    b.classList.add("pressing");
+    timer = setTimeout(() => { long = true; b.classList.remove("pressing"); keyLong(b.dataset.key); }, LONG_MS);
   });
+  const end = (fire) => () => {
+    clearTimeout(timer);
+    b.classList.remove("pressing");
+    if (fire && !long) keyTap(b.dataset.key);
+    long = true; // one press, one action
+  };
+  b.addEventListener("pointerup", end(true));
+  b.addEventListener("pointercancel", end(false));
+  b.addEventListener("contextmenu", (e) => e.preventDefault());
 }
 $("kb-toggle").addEventListener("click", () => {
   if (document.activeElement === field) field.blur(); else field.focus();

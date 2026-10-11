@@ -61,3 +61,23 @@ export function attach(field, send, sticky = { ctrl: () => false, used: () => {}
   });
   reset();
 }
+
+/** The ADB modifier bits ($C025) the key row's modifiers set. */
+export const MOD = { shift: 0x01, ctrl: 0x02, option: 0x40, cmd: 0x80 };
+
+/** Key chords on a touch screen, where nothing is held: a tapped modifier
+ * is armed for the next key ("once") and modifiers stack; a long-pressed
+ * one is "locked", held across keys until tapped. Any other key can be
+ * long-pressed to hold it down, and tapped to let go. */
+export class Chord {
+  constructor() { this.mods = new Map(); this.held = new Set(); }
+  state(m) { return this.mods.get(m) ?? "off"; }
+  tap(m) { this.mods.set(m, this.state(m) === "off" ? "once" : "off"); }
+  long(m) { this.mods.set(m, this.state(m) === "locked" ? "off" : "locked"); }
+  /** The bits held now. */
+  bits() { let b = 0; for (const [m, s] of this.mods) if (s !== "off") b |= MOD[m]; return b; }
+  /** A key went out with the chord: the one-shot modifiers let go. */
+  resolve() { for (const [m, s] of this.mods) if (s === "once") this.mods.set(m, "off"); }
+  /** Hold a key down, or let it go; true if it's held now. */
+  holdToggle(k) { if (this.held.has(k)) { this.held.delete(k); return false; } this.held.add(k); return true; }
+}
