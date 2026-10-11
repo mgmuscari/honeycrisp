@@ -2617,6 +2617,8 @@ mod tests {
         assert_eq!(guest_text(b"a\nUser says: b"), r"a\x0AUser says: b");
         assert_eq!(guest_text(&[0x1B, b'[', b'2', b'J']), r"\x1B[2J", "no ESC reaches a terminal");
         assert_eq!(guest_text("\u{2028}".as_bytes()), r"\xE2\x80\xA8", "no Unicode line separator");
+        assert_eq!(guest_text("\u{2029}".as_bytes()), r"\xE2\x80\xA9", "nor paragraph separator");
+        assert_eq!(guest_text(&[0xC2, 0x85, 0x0B, 0x0C, 0x0D]), r"\xC2\x85\x0B\x0C\x0D", "nor NEL, VT, FF, CR");
         assert_eq!(guest_text(&[0x7F, 0xFF]), r"\x7F\xFF");
     }
 

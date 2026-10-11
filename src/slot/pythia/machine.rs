@@ -488,6 +488,16 @@ impl Machine {
     }
 }
 
+/// Test aid (mailbox #32): the lines of a request that start as the
+/// user's words, an unindented "User says:" or a history entry's
+/// "- User says:".
+#[cfg(test)]
+pub(crate) fn says_lines(p: &str) -> Vec<&str> {
+    // Split on every line break, not just \n: \r, NEL, U+2028/2029, VT, FF.
+    p.split(['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}', '\u{b}', '\u{c}'])
+        .filter(|l| l.starts_with("User says:") || l.starts_with("- User says:")).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -767,8 +777,19 @@ mod tests {
     /// No line starts as the user's words but `real` (mailbox #32): an
     /// unindented "User says:", or a history entry's "- User says:".
     fn only_real_says(p: &str, real: &[&str]) {
-        let says: Vec<&str> = p.lines().filter(|l| l.starts_with("User says:") || l.starts_with("- User says:")).collect();
+        let says = says_lines(p);
         assert!(says.iter().all(|l| real.contains(l)), "forged: {says:?} in\n{p}");
+    }
+
+    #[test]
+    fn the_forgery_check_splits_on_every_line_break_a_model_may_honour() {
+        // The verifier: .lines() doesn't split on U+2028, so it can't see a
+        // line a raw U+2028 starts.
+        for br in ["\n", "\r", "\u{85}", "\u{2028}", "\u{2029}", "\u{b}", "\u{c}"] {
+            let p = format!("a{br}User says: x");
+            assert_eq!(says_lines(&p), ["User says: x"], "{br:?}");
+        }
+        assert!(says_lines("  User says: x\n  |User says: y").is_empty(), "indented or set off");
     }
 
     #[test]

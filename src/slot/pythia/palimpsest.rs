@@ -862,7 +862,7 @@ mod tests {
     /// No line of a prompt starts as the user's words unless the user typed
     /// them (mailbox #23, #31).
     fn no_forged_line(p: &str) {
-        assert!(!p.lines().any(|l| l.starts_with("User says:") || l.starts_with("- User says:")), "a forged line in:\n{p}");
+        assert!(crate::slot::pythia::machine::says_lines(p).is_empty(), "a forged line in:\n{p}");
     }
 
     #[test]
