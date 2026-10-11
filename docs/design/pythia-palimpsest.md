@@ -419,6 +419,21 @@ override the looser wording above).**
      - a raise there starts a fresh exception from k. Ordinary handlers
        apply, its context is the original, and it may pause again under
        rule 1.
+   - **The token is the paused exception object itself** (mailbox #56),
+     flagged for the steer, so a `finally` sees the original as its
+     exception and context with no special case.
+     - In a discarded frame's `finally`, a bare `raise` (or raising the
+       paused exception object itself) continues the steer: CPython's
+       "keep propagating what was propagating".
+     - Only a raise of a DIFFERENT exception starts a fresh one.
+       Ordinary handlers apply, its context is the original, and it may
+       pause.
+     - A return, break or continue there swallows the steer.
+     - The token flags are cleared at every end of the flight: on
+       landing, on being swallowed, on being replaced (before it becomes
+       a context), and at the boundary. Hooks that replace the in-flight
+       exception (PEP 479's gen_raised, close()'s GeneratorExit handling)
+       pass a token through untouched.
    - **`<expr>` is evaluated in frame N's namespace before anything is
      discarded.** If it raises, nothing happens: the error is the STEER's
      result and the pause stays open.
