@@ -68,6 +68,13 @@ ts_init:
         sta f:ex_cur
         sta f:ex_cur+2
         sta f:vm_exc+2
+        sta f:st_act            ; (no steer in flight, nothing held)
+        sta f:st_cncl
+        sta f:st_arm
+        sta f:st_exc
+        sta f:st_exc+2
+        sta f:st_val
+        sta f:st_val+2
         sta f:pz_open           ; (no pause, nothing parked: pause.s)
         sta f:pz_mode
         sta f:pz_back
@@ -227,6 +234,7 @@ ts_vmreset:
         sta f:pz_mode           ; (no steer runs)
         lda #C_NONE
         sta f:vm_exc
+        jsl px_tok_end_l        ; (no steer in flight: pause.s, P6c)
         ldx #CX_SIZE            ; no driver waits for a steer's run (a
         jsr cx_clear            ; Ctrl-C ended it), and nothing is parked
         lda f:pz_open           ; but an open pause (pause.s)

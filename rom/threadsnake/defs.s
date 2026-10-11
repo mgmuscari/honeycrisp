@@ -218,7 +218,11 @@ vm_exc     = ex_arg + 4             ; unwind.s: the exception being handled
                                     ; (None: none), CPython's exc_info;
 ex_cur     = vm_exc + 4             ; and the one being raised, while the
                                     ; unwinder looks for its handler
-EXR_N      = 4
+st_exc     = ex_cur + 4             ; pause.s: a steer's token, the paused
+                                    ; exception itself (P6c), while it runs;
+st_val     = st_exc + 4             ; and its value (return N v: v; raise N
+                                    ; e: e)
+EXR_N      = 6
 ln_top     = ex_roots + EXR_N*4     ; compiler.s cp_line: the line marks, a
                                     ; stack down from CP_CODE_END in bank 4
                                     ; (code offset, line: 4 bytes each), the
@@ -267,6 +271,7 @@ PZM_RET    = 1                      ; a steer runs: back to px_new with its end
 PZM_QUIET  = 2                      ; the session ended: then >>>
 PZM_END    = 3                      ; the session ends (done()): as PZM_RET,
                                     ; but nothing pauses again (as PZM_QUIET)
+        .assert PZM_RET < PZM_QUIET && PZM_QUIET < PZM_END, "pz_mode's order (bcs tests)"
 cp_scan    = cp_fspan + 4           ; trys.s cp_bound_now: per unit (cp_lvl),
                                     ; the last instruction it scanned to
                                     ; ($FFFF: none yet)
@@ -287,7 +292,14 @@ py_cmask   = ts_inmon + 2           ; pause.s: the CATCH filter, a bit per
                                     ; exception class (EX_*; 0: none)
 pz_back    = py_cmask + 4           ; the session ended by py_detach: a pause
                                     ; outside one waits again (py_atprompt)
-TS_STATE_END = pz_back + 2
+st_act     = pz_back + 2            ; pause.s: a steer in flight (P6c): its
+                                    ; STEER_* (0: none); its frame N;
+st_frame   = st_act + 2
+st_flags   = st_frame + 4           ; the token's own EX_FLAGS, given back
+                                    ; when the flight ends; and whether a
+st_cncl    = st_flags + 2           ; finally swallowed it (RESULT b1);
+st_arm     = st_cncl + 2            ; and whether it's armed (it flies)
+TS_STATE_END = st_arm + 2
         .assert mt_grid + MR_ROWS*MT_NAMES <= cp_kwtop, "the method grid runs into cp_kwn"
         .assert TS_STATE_END <= nm_text, "Tier 1's state runs into the name text"
         .assert nm_next + NM_MAX*2 <= lx_tok0, "the name chains run into Tier 1's state"
@@ -383,6 +395,8 @@ CU_SINGLE  = 1              ; a REPL line: expression statements echo
 CU_FUNC    = 2
 CU_EVAL    = 3              ; one expression, returned (eval())
 CU_PYDONE  = $8000          ; cp_compile: end the code with PYDONE (pythia.s)
+CU_PYVAL   = $4000          ; (with CU_PYDONE and CU_EVAL) its value, not its
+                            ; repr: a steer's <expr> (pythia.s PY_EVALV)
 cp_us      = $90            ; next free byte of cp_units
 cp_bare    = $92            ; name index of an expression that was a bare name
 cp_bare_at = $94            ; where its load was emitted

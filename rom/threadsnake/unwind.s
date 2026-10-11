@@ -46,7 +46,10 @@ ex_raise:
         sta r0
         lda f:ex_cur+2
         sta r0+2
-        lda f:vm_exc+2          ; one is being handled (an object: not
+        lda f:st_act            ; (a steer's token replaced, or raised
+        beq @nst                ; afresh: its flags back first, pause.s,
+        jsl px_replaced_l       ; P6c)
+@nst:   lda f:vm_exc+2          ; one is being handled (an object: not
         beq @go           ; None)
         cmp r0+2
         bne @ctx
@@ -92,10 +95,23 @@ ex_unwind:
         sbc vm_bc
 @frame: sta m0                  ; m0: the instruction looked up
         lda vm_fp+2
-        beq @unc                ; (no frame: compiling at >>>)
-        jsr ex_find
-        bcs @catch
-        lda f:pz_mode           ; a steer's run leaving the paused EXEC's
+        bne @fr
+        jmp ex_uncaught         ; (no frame: compiling at >>>)
+@fr:    lda f:st_act            ; raise N, arriving at N: e from here,
+        beq @find               ; on its traceback, and from the top (it
+        jsl px_arrive_l         ; may pause)
+        bcc @find
+        jsr ex_tb_add
+        bra ex_unwind
+@find:  jsr ex_find
+        bcc @nf
+        brl @catch
+@nf:    lda f:st_act            ; return N, retry N: leaving N's last
+        beq @nl                 ; handler
+        jsl px_land_l
+        cmp #0
+        bne @land
+@nl:    lda f:pz_mode           ; a steer's run leaving the paused EXEC's
         beq @nt                 ; code: its end (pause.s)
         lda vm_fp
         cmp f:pz_bnd
@@ -138,8 +154,36 @@ ex_unwind:
         sta m0
         jsr ex_tb_add
         lda m0
-        bra @frame
+        brl @frame
 @unc:   jmp ex_uncaught
+@land:  tax                     ; (px_land's A) N's stack emptied, the
+        lda vm_s0               ; native stack the VM's
+        tcs
+        lda t3
+        sta vm_sp
+        lda vm_fp+2
+        sta vm_sp+2
+        dex
+        bne @lret
+        lda vm_bc               ; 1: retry, from N's entry, its locals
+        sta vm_ip               ; and cells as they are
+        lda vm_bc+2
+        sta vm_ip+2
+        jmp vm_next
+@lret:  phx                     ; return st_val, as N's own return would
+        lda f:st_val
+        sta r0
+        lda f:st_val+2
+        sta r0+2
+        jsr vm_push_r0
+        plx
+        dex
+        bne @lgen
+        jmp op_return           ; 2: a function's
+@lgen:  dex
+        bne @lpd
+        jmp op_genret           ; 3: a generator's
+@lpd:   jmp op_pydone           ; 4: the EXEC's code's (a steer's run)
 @catch: ldy #6                  ; the entry's depth: the stack cut there
         lda [p2],y
         and #$00FF
@@ -537,7 +581,10 @@ op_raise:
         sta r0+2
         lda f:vm_exc
         sta r0
-        jmp ex_reraise
+        lda f:st_act            ; (a steer's token: armed again, pause.s)
+        beq @rr
+        jsl px_rearm_l
+@rr:    jmp ex_reraise
 @none:  ldx #e_noactive & $FFFF
         jmp ts_raise
 ; (op_raise: the cause stays above x, pushed back.)
@@ -625,7 +672,10 @@ op_pop_finally:
         sta p2
         lda vm_sp+2
         sta p2+2
-        lda [p2]
+        lda f:st_act            ; (a steer's token swallowed here: pause.s
+        beq @nst                ; px_swallow, P6c)
+        jsl px_swallow_l
+@nst:   lda [p2]
         sta f:vm_exc
         ldy #2
         lda [p2],y
@@ -736,7 +786,10 @@ op_end_finally:
         sta r0
         lda t0+2
         sta r0+2
-        jmp ex_reraise
+        lda f:st_act            ; (a steer's token: armed again, pause.s)
+        beq @rr
+        jsl px_rearm_l
+@rr:    jmp ex_reraise
 @stub:  lda t0
         sta r0
         lda t0+2

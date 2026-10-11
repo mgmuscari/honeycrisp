@@ -1537,3 +1537,193 @@ fn serve_catches_each_execs_error_and_goes_on() {
     let (one, hundred) = (lowest(2), lowest(100));
     assert!(hundred + 16 >= one, "lowest S: {one:04X} after two, {hundred:04X} after a hundred");
 }
+
+// ---- P6c: steering (return, raise, retry) ------------------------------------
+
+use honeycrisp::slot::pythia::{NOT_APPLIED, STEER_CANCELLED};
+
+fn steer(act: SteerAct, frame: u16, src: &str) -> Action {
+    Action::Steer { act, frame, source: src.as_bytes().to_vec() }
+}
+
+/// Run `ev` under serve(); (seq, verdict, value, data) of every RESULT.
+fn steered(ev: Vec<Action>, n: usize) -> (Vec<(u16, u8, u8, Vec<u8>)>, Pauses, Repl) {
+    let (mut r, seen, pauses) = pausing(ev.into_iter().map(Event::Propose).collect(), "pythia().serve()");
+    run_until(&mut r, 12000, |_| results(&seen).len() >= n);
+    let res = seen.lock().unwrap().iter().filter_map(|q| match q {
+        Request::Result { seq, verdict, value, data } => Some((*seq, *verdict, *value, data.clone())),
+        _ => None,
+    }).collect();
+    (res, pauses, r)
+}
+
+fn er(res: &[(u16, u8, u8, Vec<u8>)], seq: u16) -> ExecResult {
+    let r = res.iter().find(|r| r.0 == seq).unwrap_or_else(|| panic!("no result for {seq}: {res:?}"));
+    ExecResult::decode(&r.3).unwrap_or_else(|| panic!("{seq}: {r:?}"))
+}
+
+fn value(res: &[(u16, u8, u8, Vec<u8>)], seq: u16) -> (u8, u8) {
+    let r = res.iter().find(|r| r.0 == seq).unwrap_or_else(|| panic!("no result for {seq}: {res:?}"));
+    (r.1, r.2)
+}
+
+const F_DIV: &str = "def f(x):\n    return 1 // x\n";
+
+/// Verification 5, steering: `return 0 1` makes the call give 1;
+/// `exec x = 5` in frame 0 then `retry 0` makes f give 1 // 5; `raise 1
+/// ValueError('no')` is caught by the try around the call (frame 1, the
+/// EXEC's code). Each STEER's RESULT is the resumed EXEC's end (value 0),
+/// the pause closes, and the session goes on. (With an except clause
+/// around the call, the ZeroDivisionError isn't uncaught in f, so it
+/// pauses at its raise through a catch filter: Definitions 1. Uncaught, it
+/// would pause at the except's re-raise, with f already gone.)
+#[test]
+fn p6c_return_retry_and_raise_land_in_their_frames() {
+    let ev = vec![exec(F_DIV), exec("r = f(0)"), steer(SteerAct::Return, 0, "1"), eval("r"),
+        exec("r = f(0)"), exec_at(0, "x = 5"), steer(SteerAct::Retry, 0, ""), eval("r"),
+        catch("ZeroDivisionError"),
+        exec("try:\n    r = f(0)\nexcept ValueError as e:\n    r = 'caught ' + str(e)"), steer(SteerAct::Raise, 1, "ValueError('no')"), eval("r"),
+        catch(""), eval("6 * 7")];
+    let (res, pauses, _) = steered(ev, 14);
+    assert_eq!(value(&res, 3), (0, 0), "return 0 1: the EXEC's end");
+    assert_eq!(er(&res, 4).repr, b"1");
+    assert_eq!(value(&res, 7), (0, 0), "retry 0");
+    assert_eq!(er(&res, 8).repr, b"0", "1 // 5");
+    assert_eq!(value(&res, 10), (0, honeycrisp::slot::pythia::PAUSED), "paused at the raise in f (the filter)");
+    assert_eq!(value(&res, 11), (0, 0), "raise 1");
+    assert_eq!(er(&res, 12).repr, b"'caught no'");
+    assert_eq!(er(&res, 14).repr, b"42");
+    let p = pauses.lock().unwrap().clone();
+    assert_eq!(p.iter().filter(|p| p.is_some()).count(), 3);
+    assert_eq!(p.last(), Some(&None));
+}
+
+/// Verification 5 and #63: finallys in discarded frames run exactly once,
+/// frame N's own finally runs before its return, and retry runs N's own
+/// finally before it starts again (and again when the retried run
+/// returns).
+#[test]
+fn p6c_finallys_run_once_and_ns_own_before_return_and_retry() {
+    let ev = vec![exec("log = []\ndef f(x):\n    try:\n        return 1 // x\n    finally:\n        log.append('f')\ndef g(x):\n    try:\n        return f(x) + 100\n    finally:\n        log.append('g')\n"),
+        exec("r = g(0)"), steer(SteerAct::Return, 1, "9"), eval("(r, log)"),
+        exec("log = []\nr = f(0)"), exec_at(0, "x = 5"), steer(SteerAct::Retry, 0, ""), eval("(r, log)")];
+    let (res, _, _) = steered(ev, 8);
+    assert_eq!(er(&res, 4).repr, b"(9, ['f', 'g'])");
+    assert_eq!(er(&res, 8).repr, b"(0, ['f', 'f'])");
+}
+
+/// Mailbox #56 (a): a bare raise in a discarded frame's finally continues
+/// the steer: `return 1 9` still lands, and the finally ran once.
+/// (b): a raise of a different exception there replaces it: ordinary
+/// handlers apply, its context is the original, and the original's flags
+/// are as they were (it can be raised and caught, and later, raised
+/// bare, it pauses). (c): a StopIteration paused in a generator's body,
+/// returned past from the frame above: no RuntimeError (PEP 479 lets the
+/// token through).
+#[test]
+fn p6c_the_token_through_finallys_and_generators() {
+    let ev = vec![exec("log = []\ndef f():\n    try:\n        1 // 0\n    finally:\n        log.append(1)\n        raise\ndef g():\n    return f() + 100\n"),
+        exec("r = g()"), steer(SteerAct::Return, 1, "9"), eval("(r, log)"),
+        exec("def f2():\n    try:\n        1 // 0\n    finally:\n        raise ValueError('v')\ndef g2():\n    global c\n    try:\n        f2()\n    except ValueError as v:\n        c = v.__context__\n        return 7\n"),
+        catch("ZeroDivisionError"), exec("r = g2()"), steer(SteerAct::Return, 1, "9"),
+        exec("try:\n    raise c\nexcept ZeroDivisionError:\n    ok = 1"), eval("(r, ok)"),
+        catch(""), exec("raise c"), unwind(),
+        exec("def gen():\n    raise StopIteration\n    yield 1\ndef h():\n    return next(gen())\n"), exec("r = h()"),
+        steer(SteerAct::Return, 1, "5"), eval("r")];
+    let (res, pauses, _) = steered(ev, 17);
+    assert_eq!(er(&res, 4).repr, b"(9, [1])", "#56 (a)");
+    assert_eq!(value(&res, 7), (0, honeycrisp::slot::pythia::PAUSED), "the filter's pause");
+    assert_eq!(value(&res, 8), (0, 0), "#56 (b): replaced, the code went on");
+    assert_eq!(er(&res, 10).repr, b"(7, 1)");
+    assert_eq!(value(&res, 12), (0, honeycrisp::slot::pythia::PAUSED), "raise c pauses: no flag left on it");
+    assert_eq!(er(&res, 13).error, b"ZeroDivisionError: integer division or modulo by zero");
+    assert_eq!(value(&res, 15), (0, honeycrisp::slot::pythia::PAUSED), "a StopIteration in gen()");
+    assert_eq!(value(&res, 16), (0, 0), "#56 (c)");
+    assert_eq!(er(&res, 17).repr, b"5", "no RuntimeError");
+    assert_eq!(pauses.lock().unwrap().last(), Some(&None));
+}
+
+/// Mailbox #70.1: an explicit `raise obj` is fresh, even of the paused
+/// object: once a finally has replaced the steer, `raise v.__context__`
+/// (the token itself) doesn't bring it back; h's own except catches it.
+#[test]
+fn p6c_an_explicit_raise_of_the_token_is_fresh() {
+    let ev = vec![exec("def f():\n    try:\n        1 // 0\n    finally:\n        raise ValueError('v')\ndef g():\n    try:\n        f()\n    except ValueError as v:\n        raise v.__context__\ndef h():\n    try:\n        return g()\n    except ZeroDivisionError:\n        return 'fresh'\n"),
+        catch("ZeroDivisionError"), exec("r = h()"), steer(SteerAct::Return, 2, "9"), eval("r")];
+    let (res, _, _) = steered(ev, 5);
+    assert_eq!(value(&res, 3), (0, honeycrisp::slot::pythia::PAUSED), "paused at the raise in f");
+    assert_eq!(value(&res, 4), (0, 0));
+    assert_eq!(er(&res, 5).repr, b"'fresh'", "not the steered 9");
+}
+
+/// Mailbox #74: an exception raised and caught inside a discarded frame's
+/// finally (there, or in a callee of it) doesn't end the steer: the
+/// finally's end carries the token on, and `return 1 9` lands.
+#[test]
+fn p6c_an_exception_handled_inside_a_finally_leaves_the_steer_going() {
+    let ev = vec![exec("log = []\ndef f():\n    try:\n        1 // 0\n    finally:\n        try:\n            {}['k']\n        except KeyError:\n            log.append('k')\n        log.append('f')\ndef g():\n    return f() + 100\n"),
+        exec("r = g()"), steer(SteerAct::Return, 1, "9"), eval("(r, log)"),
+        exec("log = []\ndef k():\n    try:\n        {}['k']\n    except KeyError:\n        log.append('k')\ndef f():\n    try:\n        1 // 0\n    finally:\n        k()\n        log.append('f')\n"),
+        exec("r = g()"), steer(SteerAct::Return, 1, "9"), eval("(r, log)")];
+    let (res, _, _) = steered(ev, 8);
+    assert_eq!(value(&res, 2), (0, honeycrisp::slot::pythia::PAUSED));
+    assert_eq!(value(&res, 3), (0, 0));
+    assert_eq!(er(&res, 4).repr, b"(9, ['k', 'f'])", "in the finally");
+    assert_eq!(value(&res, 7), (0, 0));
+    assert_eq!(er(&res, 8).repr, b"(9, ['k', 'f'])", "in a callee of it");
+}
+
+/// Mailbox #62, #63: a steer whose expression raises is NOT_APPLIED (b0 and
+/// b2: the pause stays open, nothing discarded, no finally run), its data
+/// the expression's error; a finally that returns in a discarded frame
+/// CANCELS the steer (b1), and the code goes on from there.
+#[test]
+fn p6c_not_applied_and_cancelled() {
+    let ev = vec![exec("log = []\ndef f(x):\n    log.append(0)\n    try:\n        return 1 // x\n    finally:\n        log.append('f')\n"),
+        exec("r = f(0)"), steer(SteerAct::Return, 0, "undefined_name"), eval("log"), unwind(),
+        exec("def f3():\n    try:\n        1 // 0\n    finally:\n        return 42\ndef g3():\n    return f3() + 100\n"),
+        exec("r = g3()"), steer(SteerAct::Return, 1, "9"), eval("r")];
+    let (res, pauses, _) = steered(ev, 9);
+    assert_eq!(value(&res, 3), (0, honeycrisp::slot::pythia::PAUSED | NOT_APPLIED));
+    assert_eq!(er(&res, 3).error, b"NameError: name 'undefined_name' is not defined");
+    assert_eq!(er(&res, 4).repr, b"[0]", "f's finally hasn't run");
+    assert_eq!(er(&res, 5).error, ZDIV, "the pause was still open: unwind");
+    assert_eq!(value(&res, 8), (0, STEER_CANCELLED));
+    assert_eq!(er(&res, 9).repr, b"142");
+    assert_eq!(pauses.lock().unwrap().iter().filter(|p| p.is_some()).count(), 2);
+}
+
+/// P6c refusals: at a breakpoint, return/raise/retry are NOT_OFFERED (6);
+/// retry of the base frame or a generator's frame is NOT_OFFERED; a frame
+/// past the last is NO_SUCH_FRAME (5); raise of something that isn't an
+/// exception is NOT_APPLIED (its TypeError), the pause still open.
+#[test]
+fn p6c_refusals() {
+    let ev = vec![exec("def b():\n    breakpoint()\n"), exec("b()"), steer(SteerAct::Return, 0, "1"), cont(),
+        exec(F_DIV), exec("r = f(0)"), steer(SteerAct::Retry, 1, ""), steer(SteerAct::Return, 2, "1"),
+        steer(SteerAct::Raise, 0, "5"), unwind(),
+        exec("def gen():\n    yield 1 // 0\n"), exec("r = list(gen())"), steer(SteerAct::Retry, 0, ""), unwind()];
+    let (res, _, _) = steered(ev, 14);
+    assert_eq!(value(&res, 3), (1, 6), "return at a breakpoint");
+    assert_eq!(value(&res, 7), (1, 6), "retry of the base frame");
+    assert_eq!(value(&res, 8), (1, 5), "no frame 2");
+    assert_eq!(value(&res, 9), (0, honeycrisp::slot::pythia::PAUSED | NOT_APPLIED));
+    assert_eq!(er(&res, 9).error, b"TypeError: exceptions must derive from BaseException");
+    assert_eq!(er(&res, 10).error, ZDIV, "still open");
+    assert_eq!(value(&res, 13), (1, 6), "retry of a generator's frame");
+}
+
+/// P6c outside a session: at a program's (b) pause, F6's `return 0 7`
+/// makes f give 7 (its finally runs), the STEER is answered with empty
+/// data, and the program goes on.
+#[test]
+fn p6c_a_steer_of_a_programs_pause() {
+    let (mut r, seen, pauses) = debugging(vec![Event::Propose(steer(SteerAct::Return, 0, "7"))]);
+    run_program(&mut r, "def f(x):\n    try:\n        return 1 // x\n    finally:\n        print('fin')\nprint(f(0))\n");
+    r.m.sys.slots[4].as_mut().unwrap().request_attach();
+    run_until(&mut r, 3000, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
+    let tx = String::from_utf8_lossy(&r.m.sys.scc.b.tx).into_owned();
+    assert!(tx.ends_with("let it go)\nfin\n7\n>>> "), "{tx:?}");
+    assert_eq!((results(&seen)[0].1, results(&seen)[0].2.as_slice()), (0, &b""[..]));
+    assert_eq!(pauses.lock().unwrap().last(), Some(&None));
+}

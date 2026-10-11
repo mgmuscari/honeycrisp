@@ -308,6 +308,7 @@ px_pause:
 ; ...and from a breakpoint() (A: its trigger + 1; CX_EXC 0: none).
 px_pause_t:
         sta f:pz_open
+        jsr px_tok_end          ; (a steer in flight is over: #70)
         jsr px_note
         jsr px_errline          ; (the error's line in cap_buf: cap_n)
         lda f:pz_mode
@@ -483,6 +484,7 @@ px_result_paused:
         lda #4                  ; RESULT
         jmp mb_end
 PAUSED_VALUE = 1
+STEER_CANCELLED = 2
 
 ; A = how much of the capture fits in a RESULT with the line in cap_buf.
 ; Entry A16 I16; exit A16 I16. Y, p2 clobbered.
@@ -1111,9 +1113,11 @@ px_tint:
 
 ; ---- steering ---------------------------------------------------------------------
 
-; (act, seq) a steer of the open pause: act 0, unwind (the only one until
-; P6c). Returns (value, ExecResult) when the run is over (see above); the
-; driver answers the STEER with them.
+; (act, seq, frame, value) a steer of the open pause: 0 unwind, 1
+; continue, 2 return, 3 raise, 4 retry (P6c: frame N, return's value or
+; raise's exception), 255 the session's end. Returns (value, ExecResult)
+; when the run is over (see above); the driver answers the STEER with
+; them.
 py_steer:
         lda #1                  ; the act: 1 continue (the driver offers it
         jsr fc_arg              ; only at a breakpoint), else unwind
@@ -1127,7 +1131,13 @@ py_steer:
         lda t0
         ror a
         pha
-        lda f:px_old+CX_DRV+2   ; a pause outside a session ((b), (c))?
+        lda 3,s                 ; return, raise, retry: the token (P6c)
+        cmp #STEER_RETURN
+        bcc @tk
+        cmp #STEER_END
+        beq @tk
+        jsr px_tok_set
+@tk:    lda f:px_old+CX_DRV+2   ; a pause outside a session ((b), (c))?
         bne @in
         lda 1,s
         jsr px_steer_end        ; closed, answered (empty: the program goes
@@ -1169,6 +1179,9 @@ py_steer:
         sta f:pz_mode
         bra px_unwind
 STEER_END  = 255
+STEER_RETURN = 2
+STEER_RAISE = 3
+STEER_RETRY = 4
 ; continue: the paused chain restored, None breakpoint()'s result.
 px_cont:
         jsr px_resume
@@ -1190,11 +1203,15 @@ px_unwind:
         lda f:px_old+CX_EXC+2
         sta f:ex_cur+2
         sta t0+2
+        lda f:st_act            ; (a steer's token: armed as it goes, and
+        bne @tok                ; its flags given back at its end, P6c)
         ldy #EX_FLAGS
         lda [t0],y
         ora #EXF_NOPAUSE
         sta [t0],y
-        jsr px_resume
+        bra @run
+@tok:   jsr px_tok_arm
+@run:   jsr px_resume
         jml ex_unwind           ; (unwind.s: from the top frame's IP)
 @bp:    jsr px_resume           ; a breakpoint's: KeyboardInterrupt from
         lda f:py_stop           ; its call, never to pause (#16); hard when
@@ -1363,6 +1380,7 @@ px_pause_b:
 ; the wait (#41).
 px_pause_out:
         sta f:pz_open
+        jsr px_tok_end          ; (a steer in flight is over: #70)
         lda #$0000              ; no EXEC: CX_DRV 0 says so, to py_pause,
         sta f:py_drv            ; py_steer and py_atprompt (the one
         sta f:py_drv+2          ; discriminator: a past session's py_drv
@@ -1766,6 +1784,325 @@ px_ki_once:
 @no:    clc
         rts
 
+; ---- steering: the token (P6c) ---------------------------------------------------------
+;
+; return N v, raise N e and retry N carry the paused exception itself
+; through T3's one unwinder as a token (Definitions 3, mailbox #56): no
+; except clause takes it (EXF_HARD's skip in ex_find), it never pauses,
+; and every finally and cleanup on its way runs with it as their
+; exception. raise N switches to e on arriving at N (px_arrive); return
+; and retry apply when it leaves N's last handler (px_land). A finally
+; that returns, breaks or continues swallows it (px_swallow: cancelled).
+; The token is armed (st_arm: the token's flags on its own, st_flags)
+; from the run's start; a fresh raise while it is the exception being
+; handled, or of the object itself, disarms it (px_replaced: its own
+; flags, before it can be a context), and only a finally's end or a bare
+; raise of it arms it again (px_rearm, #70, #74). So an exception raised
+; and handled inside a finally leaves the steer going, and one that
+; escapes it ends the steer by itself: the token is dropped with that
+; finally's stack, and landing tests an armed token. It is the token
+; while st_act holds, st_arm is set and ex_cur is st_exc.
+
+; Act 3,s (return, raise, retry): the target N (argument 3, a frame
+; index the driver checked), the value (argument 4: return's v, raise's
+; exception, a class made one: TypeError for anything else, with nothing
+; changed yet) and the token: st_*.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+px_tok_set:
+        lda #3
+        jsr fc_arg
+        lda t0+2
+        lsr a
+        lda t0
+        ror a
+        jsr px_frame            ; p1: frame N
+        lda p1
+        sta f:st_frame
+        lda p1+2
+        sta f:st_frame+2
+        lda #4
+        jsr fc_arg              ; t0: the value
+        lda 5,s
+        cmp #STEER_RAISE
+        bne @v
+        jsr ex_inst             ; (exc.s: an exception, a class made one)
+        bcs @v
+        ldx #e_raisetype & $FFFF
+        jml ts_raise_l
+@v:     lda t0
+        sta f:st_val
+        lda t0+2
+        sta f:st_val+2
+        lda f:px_old+CX_EXC     ; the token: the paused exception
+        sta f:st_exc
+        sta t2
+        lda f:px_old+CX_EXC+2
+        sta f:st_exc+2
+        sta t2+2
+        ldy #EX_FLAGS
+        lda [t2],y
+        sta f:st_flags
+        lda #$0000
+        sta f:st_cncl
+        lda 5,s
+        sta f:st_act
+        rts
+
+; Carry set when ex_cur is the token, armed (a steer in flight: st_exc
+; is set).
+; Entry A16 I16; exit A16 I16. A clobbered.
+px_is_token:
+        lda f:st_arm
+        beq @no
+        lda f:ex_cur
+        cmp f:st_exc
+        bne @no
+        lda f:ex_cur+2
+        cmp f:st_exc+2
+        bne @no
+        sec
+        rts
+@no:    clc
+        rts
+
+; The token's own flags back (disarmed, or the flight's end).
+; Entry A16 I16; exit A16 I16. A, Y, t2 clobbered.
+px_tok_off:
+        lda #$0000
+        sta f:st_arm
+        lda f:st_exc
+        sta t2
+        lda f:st_exc+2
+        sta t2+2
+        lda f:st_flags
+        ldy #EX_FLAGS
+        sta [t2],y
+        rts
+
+; The token's flags for its flight (px_unwind, the run's start): its own,
+; hard (no except clause) and never pausing. They stay so while it flies,
+; through every finally's and cleanup's re-raise of it and a bare raise
+; (#70), until the flight ends.
+; Entry A16 I16; exit A16 I16. A, Y, t2 clobbered.
+px_tok_arm:
+        lda #1
+        sta f:st_arm
+        lda f:st_exc
+        sta t2
+        lda f:st_exc+2
+        sta t2+2
+        lda f:st_flags
+        ora #EXF_HARD+EXF_NOPAUSE
+        ldy #EX_FLAGS
+        sta [t2],y
+        rts
+
+; A finally's end re-raising X, or a bare raise of the exception being
+; handled (unwind.s: r0, about to be raised again): the token is armed
+; again if r0 is it (#74).
+; Entry A16 I16 (DBR = $FC); exit A16 I16. A, Y, t2 clobbered (r0 kept).
+px_rearm:
+        lda r0
+        cmp f:st_exc
+        bne @x
+        lda r0+2
+        cmp f:st_exc+2
+        bne @x
+        jmp px_tok_arm
+@x:     rts
+
+; Carry set when the token arrives at frame N for raise N (unwind.s,
+; before N's handlers are looked at): the flight is over and ex_cur is e,
+; its context the original (unless e is the original), to be raised from
+; N's instruction in progress.
+; Entry A16 I16 (DBR = $FC); exit A16 I16. A, Y, t2 clobbered (m0, t3
+; kept).
+px_arrive:
+        lda f:st_act
+        cmp #STEER_RAISE
+        bne @no
+        jsr px_at_n
+        bcc @no
+        jsr px_tok_off
+        lda #$0000
+        sta f:st_act
+        lda f:st_val
+        sta f:ex_cur
+        sta t2
+        lda f:st_val+2
+        sta f:ex_cur+2
+        sta t2+2
+        lda t2
+        cmp f:st_exc
+        bne @ctx
+        lda t2+2
+        cmp f:st_exc+2
+        beq @y
+@ctx:   ldy #EX_CONTEXT
+        lda f:st_exc
+        sta [t2],y
+        iny
+        iny
+        lda f:st_exc+2
+        sta [t2],y
+@y:     sec
+        rts
+@no:    clc
+        rts
+
+; Carry set when ex_cur is the token and the running frame is N.
+; Entry A16 I16; exit A16 I16. A clobbered.
+px_at_n:
+        jsr px_is_token
+        bcc @no
+        lda vm_fp
+        cmp f:st_frame
+        bne @no
+        lda vm_fp+2
+        cmp f:st_frame+2
+        bne @no
+        sec
+        rts
+@no:    clc
+        rts
+
+; The token leaves N's last handler for return N or retry N (unwind.s,
+; nothing found in N): the flight is over. A = what N does now: 1
+; restart at its entry (retry); return st_val as 2 a function's return,
+; 3 a generator's (its resumer sees the end), 4 the EXEC's code's end
+; (a steer's run: PYDONE; an EVAL's repr of it); 0: not here.
+; Entry A16 I16 (DBR = $FC); exit A16 I16. A, X, Y, t0, t2, r0 clobbered
+; (m0, t3 kept).
+px_land:
+        lda f:st_act
+        cmp #STEER_RETURN
+        beq @act
+        cmp #STEER_RETRY
+        beq @act
+@no:    lda #0
+        rts
+@act:   jsr px_at_n
+        bcc @no
+        jsr px_tok_off
+        lda #$0000
+        sta f:ex_cur
+        sta f:ex_cur+2
+        lda f:st_act
+        tax
+        lda #$0000
+        sta f:st_act
+        cpx #STEER_RETRY
+        bne @ret
+        lda #1
+        rts
+@ret:   lda f:pz_mode           ; the EXEC's code itself (a steer's run)?
+        beq @gen
+        lda vm_fp
+        cmp f:pz_bnd
+        bne @gen
+        lda vm_fp+2
+        cmp f:pz_bnd+2
+        bne @gen
+        lda f:py_kind           ; an EVAL's result: v's repr (STATE's)
+        cmp #CU_EVAL
+        bne @pd
+        lda f:st_val
+        sta t0
+        lda f:st_val+2
+        sta t0+2
+        jsl ts_brepr_l
+        lda r0
+        sta f:st_val
+        lda r0+2
+        sta f:st_val+2
+@pd:    lda #4
+        rts
+@gen:   lda f:vm_gens+2         ; a generator's frame?
+        beq @fn
+        sta t2+2
+        lda f:vm_gens
+        sta t2
+        ldy #GN_FRAME
+        lda [t2],y
+        cmp vm_fp
+        bne @fn
+        ldy #GN_FRAME+2
+        lda [t2],y
+        cmp vm_fp+2
+        bne @fn
+        lda #3
+        rts
+@fn:    lda #2
+        rts
+
+; A fresh raise (unwind.s ex_raise, before the context is set) disarms
+; the token when the token is the exception being handled (in a finally
+; it entered, or a callee of one: the new one may replace it, #56, #74),
+; or when it raises the object itself (an explicit raise is fresh, even of
+; it, #70): its own flags back. The flight goes on: if the new exception
+; is handled inside the finally, the finally's end arms it again.
+; Entry A16 I16 (DBR = $FC); exit A16 I16. A, Y, t2 clobbered (r0 kept).
+px_replaced:
+        lda r0
+        cmp f:st_exc
+        bne @h
+        lda r0+2
+        cmp f:st_exc+2
+        beq @y
+@h:     lda f:vm_exc
+        cmp f:st_exc
+        bne @x
+        lda f:vm_exc+2
+        cmp f:st_exc+2
+        bne @x
+@y:     jmp px_tok_off
+@x:     rts
+
+; A return, break or continue out of a finally the token entered (unwind.s
+; op_pop_finally, p2 = its [prev X W], W True and X the token): the steer
+; is swallowed, cancelled (RESULT b1), and the code goes on from there.
+; Entry A16 I16 (DBR = $FC); exit A16 I16. A, Y, t2 clobbered (p2, t0
+; kept).
+px_swallow:
+        ldy #8
+        lda [p2],y
+        cmp #C_TRUE
+        bne @x
+        ldy #10
+        lda [p2],y
+        bne @x
+        ldy #4
+        lda [p2],y
+        cmp f:st_exc
+        bne @x
+        ldy #6
+        lda [p2],y
+        cmp f:st_exc+2
+        bne @x
+        jsr px_tok_off
+        lda #$0000
+        sta f:st_act
+        lda #1
+        sta f:st_cncl
+@x:     rts
+
+; The steer's run is over (px_back, or >>>: repl.s ts_vmreset): a flight
+; still going ends (the token's flags back), and nothing is held.
+; Entry A16 I16; exit A16 I16. A, Y, t2 clobbered.
+px_tok_end:
+        lda f:st_arm
+        beq @c
+        jsr px_tok_off
+@c:     lda #$0000
+        sta f:st_arm
+        sta f:st_act
+        sta f:st_cncl
+        sta f:st_exc
+        sta f:st_exc+2
+        sta f:st_val
+        sta f:st_val+2
+        rts
+
 ; ---- the run's end ------------------------------------------------------------------
 
 ; The steer's run left the EXEC's code frame by a raise (ex_cur): its
@@ -1878,7 +2215,13 @@ px_back:
         sta f:py_inexec
         sta f:pz_mode
         sta f:py_stop           ; (the session's end let it go: its driver
-        lda #2                  ; goes on to <py>(4)) (value, ExecResult)
+        lda f:st_cncl           ; goes on to <py>(4)); a steer a finally
+        beq @nc                 ; swallowed: b1 (P6c, #62)
+        pla
+        ora #STEER_CANCELLED
+        pha
+@nc:    jsr px_tok_end          ; (no steer in flight now)
+        lda #2                  ; (value, ExecResult)
         jsl tp_new_l
         pla
         ldy #8

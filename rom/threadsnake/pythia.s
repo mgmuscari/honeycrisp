@@ -110,7 +110,7 @@ ex_code:
 @str:   pla                     ; (the message)
         stz m1                  ; m1: leading blanks to skip (eval strips
         lda 1,s                 ; spaces and tabs, as CPython's does)
-        and #$7FFF
+        and #$FFFF-CU_PYDONE-CU_PYVAL
         cmp #CU_EVAL
         bne @cp
         ldy #4
@@ -282,10 +282,12 @@ PY_LASTOUT = 11             ; () what the last EXEC printed
 PY_REPR    = 12             ; (value) its repr, cut at 60 characters (STATE's)
 PY_PAUSE   = 13             ; () None, or the open pause (pause.s)
 PY_FRAME   = 14             ; (i) its frame i
-PY_STEER   = 15             ; (act, seq) steer it: (value, ExecResult)
+PY_STEER   = 15             ; (act, seq, frame, value) steer it: (value, ExecResult)
 PY_CATCH   = 16             ; (names) the CATCH filter: True, or None
 PY_EXERR   = 17             ; (e) the ExecResult of an EXEC e ended
-PY_OPS     = 18
+PY_EVALV   = 18             ; (source, seq, frame) as PY_EVAL, but its value
+                            ; (a steer's <expr>, P6c), not its repr
+PY_OPS     = 19
 
 ; Gate 1 (mailbox #46): while an agent's code runs (builtins.s
 ; py_agent_code), every <py> call is refused, so its code can't reach the
@@ -317,6 +319,7 @@ py_ops: .word py_ns & $FFFF, py_load & $FFFF, py_set & $FFFF
         .word py_send & $FFFF, py_globals & $FFFF, py_lastout & $FFFF
         .word py_repr & $FFFF, py_pause & $FFFF, py_frame & $FFFF
         .word py_steer & $FFFF, py_catch & $FFFF, py_exerr & $FFFF
+        .word py_evv & $FFFF
         .assert * - py_ops = PY_OPS * 2, "a <py> op without its routine"
 
 py_ns:  lda f:pl_tab+PL_PYNS*4+2
@@ -421,8 +424,10 @@ py_detach:
 py_ex:  lda #CU_MODULE|CU_PYDONE
         bra pe_go
 py_ev:  lda #CU_EVAL|CU_PYDONE
+        bra pe_go
+py_evv: lda #CU_EVAL|CU_PYDONE|CU_PYVAL
 pe_go:  pha
-        and #$FFFF-CU_PYDONE    ; (its kind, and the frame that called: a
+        and #$FFFF-CU_PYDONE-CU_PYVAL ; (its kind, and the frame that called: a
         sta f:py_kind           ; pause's boundary is the code's frame,
         lda vm_fp               ; this one's callee: pause.s)
         sta f:py_drv
@@ -1007,12 +1012,23 @@ py_driver:
         .byte "                    reply(seq, 1, '', 4)",10
         .byte "            elif k == 11:",10
         .byte "                a = ord(p[1])",10
-        .byte "                if not <py>(13):",10
+        .byte "                fr = ord(p[2]) + 256 * ord(p[3])",10
+        .byte "                z = <py>(13)",10
+        .byte "                n = <py>(14, fr) if z and a > 1 else 0",10
+        .byte "                if not z:",10
         .byte "                    reply(seq, 1, '', 4)",10
-        .byte "                elif a > 1 or (a == 1) != (<py>(13)[2] == 2):",10
+        .byte "                elif a > 4 or (a == 1) != (z[2] == 2):",10
         .byte "                    reply(seq, 1, '', 6)",10
-        .byte "                else:",10
-        .byte "                    v, d = <py>(15, a, seq)",10
+        .byte "                elif n is None:",10
+        .byte "                    reply(seq, 1, '', 5)",10
+        .byte "                elif a == 4 and n[2]:",10
+        .byte "                    reply(seq, 1, '', 6)",10
+        .byte "                else:",10           ; (return, raise: <expr> in frame N
+        .byte "                    try:",10        ; first; if it raises, nothing is
+        .byte "                        x = <py>(18, p[6:], seq, fr) if a == 2 or a == 3 else None",10
+        .byte "                        v, d = <py>(15, a, seq, fr, x)",10   ; done: b0|b2, #62)
+        .byte "                    except BaseException as e:",10
+        .byte "                        v, d = 5, <py>(17, e)",10
         .byte "                    reply(seq, 0, d, v)",10
         .byte "            elif k == 12:",10
         .byte "                if <py>(16, p[3:]):",10

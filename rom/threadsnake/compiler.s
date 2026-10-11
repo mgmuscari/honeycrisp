@@ -36,10 +36,10 @@ BP_POW     = 12             ; ** (right to left; its right side may be unary)
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 cp_compile:
         pha
-        and #CU_PYDONE
+        and #CU_PYDONE|CU_PYVAL
         sta f:cp_pyflag
         pla
-        and #$FFFF-CU_PYDONE
+        and #$FFFF-CU_PYDONE-CU_PYVAL
         sta cu_kind
         lda ts_flags            ; the capture is in bank 4 too (defs.s)
         and #TSF_CAPTURE
@@ -104,14 +104,16 @@ cp_compile:
         bra @nl
 @ev:    jsr cp_line             ; (its line)
         lda f:cp_pyflag         ; a Pythia EVAL: repr(<expr>), inside the
-        beq @evx0               ; window (an error in the repr is its
-        lda #C_BUILTIN+4*BI_REPR ; result too: mailbox #52)
+        cmp #CU_PYDONE          ; window (an error in the repr is its
+        bne @evx0               ; result too: mailbox #52; a steer's value:
+        lda #C_BUILTIN+4*BI_REPR ; itself, CU_PYVAL)
         sta t0
         stz t0+2
         jsr cp_load_const
 @evx0:  jsr cp_exprlist
         lda f:cp_pyflag
-        beq @nl2
+        cmp #CU_PYDONE
+        bne @nl2
         lda #OP_CALL
         ldx #1
         jsr cp_emit_op8

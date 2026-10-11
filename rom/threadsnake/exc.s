@@ -753,7 +753,12 @@ gen_throw_in:
 ; Entry A16 I16; exit A16 I16 (or on: vm_next, a raise). A, X, Y, p1,
 ; p2 clobbered.
 gen_raised:
-        ldy #GN_CODE
+        lda f:st_act            ; a steer's token passes as it is (#56.2:
+        beq @g                  ; no RuntimeError, no close() end)
+        jsr px_is_token
+        bcc @g
+        rts
+@g:     ldy #GN_CODE
         lda [p2],y
         sta p1
         iny

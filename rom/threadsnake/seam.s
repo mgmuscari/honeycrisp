@@ -318,3 +318,9 @@ ts_truth_l:
         LONG px_frame_in_l, px_frame_in
         LONG px_frame_out_l, px_frame_out
         LONG px_ki_once_l, px_ki_once
+        LONG px_arrive_l, px_arrive
+        LONG px_land_l, px_land
+        LONG px_replaced_l, px_replaced
+        LONG px_rearm_l, px_rearm
+        LONG px_swallow_l, px_swallow
+        LONG px_tok_end_l, px_tok_end

@@ -736,15 +736,25 @@ token", hooks in `unwind.s`, `exc.s`, `repl.s`; the driver in
   exception is the steer's own TypeError), the STEER's RESULT is that
   error with value b0|b2 (5) and nothing has changed.
 - **The token** is the paused exception itself (#56), by identity:
-  while `st_act` holds, the exception being raised is the token when it
-  is `st_exc`. `<py>(15, act, seq, N, value)` records N (`st_frame`),
-  the value (`st_val`, a GC root as `st_exc` is) and the token's own
-  flags (`st_flags`). The run's start arms it (`px_tok_arm`): its own
-  flags plus `EXF_HARD|EXF_NOPAUSE`, so `ex_find` passes every except
-  clause (the hard stop's skip, #37) and nothing pauses it, while
-  finallys and the compiler's cleanups run with it as their exception.
-  It stays armed through every finally's end and cleanup's re-raise of
-  it, and a bare raise of it, until the flight ends.
+  while `st_act` holds and it is armed (`st_arm`), the exception being
+  raised is the token when it is `st_exc`. `<py>(15, act, seq, N,
+  value)` records N (`st_frame`), the value (`st_val`, a GC root as
+  `st_exc` is) and the token's own flags (`st_flags`). The run's start
+  arms it (`px_tok_arm`): its own flags plus `EXF_HARD|EXF_NOPAUSE`, so
+  `ex_find` passes every except clause (the hard stop's skip, #37) and
+  nothing pauses it, while finallys and the compiler's cleanups run with
+  it as their exception.
+- **Disarmed and armed again** (#70, #74): a fresh raise while the
+  token is the exception being handled (in a finally it entered, or a
+  callee of one), or an explicit raise of the object itself, disarms it
+  (`ex_raise` → `px_replaced`: its own flags back before it can be the
+  new exception's context) but keeps `st_act`. Only a finally's end
+  re-raising it (END_FINALLY) or a bare raise of it arms it again
+  (`px_rearm`); an explicit raise never does. So an exception raised and
+  handled inside a finally leaves the steer going, and one that escapes
+  it ends the steer by itself: the token goes with that finally's
+  stack, and landing and arrival test an armed token (#70.2), so the
+  escaping exception propagates as itself through N.
 - **Where it acts** (#20 (b)): `raise N e` on arriving at N, before N's
   handlers are looked at (`px_arrive`): e's context is the original, N
   goes on its traceback, and e is raised from N's instruction in
@@ -759,22 +769,14 @@ token", hooks in `unwind.s`, `exc.s`, `repl.s`; the driver in
 - **Every end of the flight gives the token's flags back**: landing
   (`px_arrive`, `px_land`); swallowed by a return, break or continue
   out of a finally it entered (`op_pop_finally` → `px_swallow`: the
-  steer is cancelled and the code goes on there, RESULT b1); replaced
-  by a raise of another exception while it is the one being handled,
-  or by an explicit raise of the object itself (#70: fresh; `ex_raise` →
-  `px_replaced`, before the context is set; the new exception's context
-  is the original, ordinary handlers apply, it may pause); a pause
+  steer is cancelled and the code goes on there, RESULT b1); a pause
   during the run (`px_pause_t`, `px_pause_out`); and the run's end
-  (`px_back`, or `ts_vmreset` at `>>>`: `px_tok_end`). Landing and
-  arrival test that the exception in flight is the token (#70.2). PEP 479 and close()'s GeneratorExit end (`gen_raised`)
-  let the token through untouched (#56.2).
+  (`px_back`, or `ts_vmreset` at `>>>`: `px_tok_end`). PEP 479 and
+  close()'s GeneratorExit end (`gen_raised`) let an armed token through
+  untouched (#56.2).
 - **Known, consistent (#56.3):** a callee of a finally the token entered
   sees it as the exception being handled, and a bare raise there
-  continues the steer. *Pending implementer2's P6c commit (#74):* a new
-  exception raised and caught inside such a finally leaves the steer
-  going. A fresh raise gives the token's flags back but keeps `st_act`;
-  END_FINALLY re-raising the token re-arms it; an explicit raise never
-  re-arms.
+  continues the steer.
 - **The driver's check of raise's value** (#70.3): a class is made an
   instance and anything else that isn't an exception is the steer's
   TypeError, inside the driver's try, before anything is discarded:
