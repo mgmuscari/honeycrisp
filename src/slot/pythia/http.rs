@@ -1118,7 +1118,7 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Out, results: &Receiver<(u8, u8
 }
 
 /// The frame as the display shows it: each scanline twice (4:3 aspect).
-fn frame_png(px: &[u32], w: usize, h: usize) -> Vec<u8> {
+pub(super) fn frame_png(px: &[u32], w: usize, h: usize) -> Vec<u8> {
     let doubled: Vec<u32> = px.chunks(w).flat_map(|row| row.iter().chain(row.iter()).copied().collect::<Vec<_>>()).collect();
     png(&doubled, w, 2 * h)
 }
