@@ -796,7 +796,8 @@ CL_MODULE  = 24             ; its __module__ (its namespace's, kept here
 CL_EPOCH   = 28             ; (not cells:) cl_epoch when CL_HASP and
 CL_HASP    = 30             ; CL_DMASK were worked out (classes.s
 CL_DMASK   = 32             ; cl_fresh): its MRO's property names; a bit
-CL_SIZE    = 36             ; per dunder family it has (dunders.s DB_*)
+CL_SIZE    = 36             ; per dunder family it has (dunders.s dn_kbit)
+DM_RAWKEY  = $8000          ; (CL_DMASK+2:) a key along the MRO no name spells
 ; an instance's fields (TY_INST, classes.s)
 IN_CLASS   = 4              ; its class (a TY_CLASS, or object's cell)
 IN_DICT    = 8              ; its attributes (a dict; 0: none yet)

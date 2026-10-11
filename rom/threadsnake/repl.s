@@ -625,6 +625,7 @@ ts_clear_native:
         sta f:srt_kp
         sta f:srt_kp+2
         sta f:fr_knext          ; (a dunder's kind not yet written: #14.1)
+        sta f:dn_skip           ; (BINARY's dunders declined: #36.1)
         stz cap_n
         lda #$FFFF              ; no builder (hash.s)
         sta f:ht_hbase

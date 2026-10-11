@@ -2325,8 +2325,8 @@ cl_fresh:
 
 ; The namespace of the class t1, key by key. When A is 0 on entry, into
 ; the class p1: each property's key goes into CL_HASP (cl_hasprop's; a
-; key not a name: every bit), and each dunder's family into CL_DMASK
-; (dunders.s dn_kbit). When A is 1, each property gets its key as its
+; key not a name: every bit), each dunder's family into CL_DMASK
+; (dunders.s dn_kbit), and a key no name spells sets DM_RAWKEY. When A is 1, each property gets its key as its
 ; name (DS_NAME; the last key wins: CPython's __set_name__ as a class is
 ; made, #33.1).
 ; Entry A16 I16; exit A16 I16. A, X, Y, t1, m0 clobbered; t0, p1, p2, m1
@@ -2416,11 +2416,9 @@ cl_dictprop:
 @np:    lda #$0000
 @isp:   pha                     ; (1,s: a property; the rest 2 deeper)
         bne @find
-        lda 21,s                ; else, for the bits only: a dunder's key?
-        bne @skip
-        jsr cl_isdkey
-        bcs @find
-@skip:  pla
+        lda 21,s                ; else, for the bits only (every key: is it
+        beq @find               ; a name? a dunder's?)
+        pla
         bra @nx
 @find:  lda p2+2
         pha
@@ -2438,10 +2436,16 @@ cl_dictprop:
         sta p1+2
         pla                     ; (A: a property; carry: a name)
         bcs @nm
-        beq @n2
-        lda 19,s                ; (a property under no name: every bit)
+        tax
+        lda 19,s
         bne @n2
-        lda #$7FFF
+        ldy #CL_DMASK+2         ; a key no name spells (type()'s dict:
+        lda [p1],y              ; ga_rt looks for it, #35)
+        ora #DM_RAWKEY
+        sta [p1],y
+        txa
+        beq @n2
+        lda #$7FFF              ; (a property under no name: every bit)
         ldy #CL_HASP
         sta [p1],y
 @n2:    brl @n
@@ -3410,10 +3414,14 @@ ga_name:
         sta err_name
         rts
 
-; getattr's and delattr's name (argument A), only looked up (#28.4): one
-; no program has used can't be an attribute: AttributeError, with the
-; object (argument 0) and the str's text, as CPython's. err_name = it.
-; Entry A16 I16; exit A16 I16. A, X, Y, t0, t1, p1, p2 clobbered.
+; getattr's and delattr's name (argument A), only looked up (#28.4):
+; carry set and err_name = it. A str no program has spelled is still a
+; key the object (argument 0) may hold (#35): one along its class's MRO
+; is interned then (as its class's namespace bounds them); one in an
+; instance's own dict only gives carry clear, r0 = its value, t3 = that
+; dict and t1 = the key, never interned. Else AttributeError, with the
+; str's text, as CPython's.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 ga_find:
         jsr fc_arg
         jsr fc_str_t0
@@ -3427,11 +3435,15 @@ ga_find:
 @str:   jsr nm_find
         bcc @no
         sta err_name
+        sec
         rts
 @no:    lda t0                  ; t1 = the name
         sta t1
         lda t0+2
         sta t1+2
+        jsr ga_rt               ; (a key all the same?)
+        bcs @x
+        bvs @x
         lda #0
         jsr fc_arg
         jsl ts_err_begin_l
@@ -3472,6 +3484,202 @@ ga_find:
         lda #$27
         jsl ts_putc_l
         jml ts_err_end_l
+@x:     rts
+
+; ga_find's for the str t1 no name spells: carry set and err_name = it
+; interned, when the MRO of argument 0's class (itself, a class) has it
+; as a key; else V set, carry clear, r0 = the value and t3 = the dict,
+; when argument 0's own dict has it; else neither, t1 kept.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+ga_rt:
+        lda #0
+        jsr fc_arg
+        lda t0+2
+        beq @none
+        lda t0
+        and #$0003
+        bne @none
+        lda [t0]
+        and #$00FF
+        cmp #TY_CLASS
+        beq @cls
+        cmp #TY_INST
+        bne @none
+        lda t0+2                ; an instance: its class's MRO first
+        pha
+        lda t0
+        pha
+        ldy #IN_CLASS+2
+        lda [t0],y
+        beq @own
+        tax
+        ldy #IN_CLASS
+        lda [t0],y
+        sta t0
+        stx t0+2
+        jsr ga_rawk
+        bcs @in2
+@own:   pla                     ; then its own dict
+        sta t0
+        pla
+        sta t0+2
+        ldy #IN_DICT+2
+        lda [t0],y
+        beq @none
+        sta t3+2
+        ldy #IN_DICT
+        lda [t0],y
+        sta t3
+        lda t1+2                ; (the key, kept)
+        pha
+        lda t1
+        pha
+        sta t0
+        lda 3,s
+        sta t0+2
+        lda t3+2
+        pha
+        lda t3
+        pha
+        sta t1
+        lda 3,s
+        sta t1+2
+        jsr cl_dget             ; (t0 the key, t1 the dict)
+        pla
+        sta t3
+        pla
+        sta t3+2
+        pla
+        sta t1
+        pla
+        sta t1+2
+        bcc @none
+        sep #$40                ; (V: its own)
+        clc
+        rts
+@in2:   pla
+        pla
+        bra @intern
+@cls:   jsr ga_rawk
+        bcs @intern
+@none:  clv
+        clc
+        rts
+@intern:
+        lda t1                  ; (its characters: +6)
+        clc
+        adc #6
+        sta p1
+        lda t1+2
+        sta p1+2
+        ldy #4
+        lda [t1],y
+        jsl ts_intern_l
+        sta err_name
+        sec
+        rts
+
+; ga_mro, when a key no name spells is along the MRO at all (DM_RAWKEY:
+; only type()'s dict puts one there).
+ga_rawk:
+        lda t0
+        sta p1
+        lda t0+2
+        sta p1+2
+        lda t1+2                ; (the key: cl_fresh's t1)
+        pha
+        lda t1
+        pha
+        jsr cl_fresh
+        pla
+        sta t1
+        pla
+        sta t1+2
+        ldy #CL_DMASK+2
+        lda [p1],y
+        and #DM_RAWKEY
+        bne ga_mro
+        clc
+        rts
+; Carry set when a namespace along the MRO of the class t0 has the key t1
+; (a str). t1 kept.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers and t1
+; clobbered.
+ga_mro:
+        ldy #CL_MRO
+        lda [t0],y
+        sta p2
+        ldy #CL_MRO+2
+        lda [t0],y
+        sta p2+2
+        ldy #4
+        lda [p2],y
+        asl a
+        asl a
+        adc #8
+        pha                     ; 5,s: the MRO's end
+        lda p2+2
+        pha                     ; 3,s: the MRO
+        lda p2
+        pha
+        ldy #8
+@m:     tya
+        cmp 5,s
+        bcs @no
+        phy                     ; (the rest 2 deeper)
+        lda 3,s
+        sta p2
+        lda 5,s
+        sta p2+2
+        lda [p2],y
+        tax
+        iny
+        iny
+        lda [p2],y
+        beq @nx                 ; (object)
+        sta p2+2
+        stx p2
+        ldy #CL_DICT
+        lda [p2],y
+        tax
+        ldy #CL_DICT+2
+        lda [p2],y
+        sta p2+2
+        stx p2
+        lda t1+2                ; (the key, kept)
+        pha
+        lda t1
+        pha
+        sta t0
+        lda 3,s
+        sta t0+2
+        lda p2
+        sta t1
+        lda p2+2
+        sta t1+2
+        jsr cl_dget
+        pla
+        sta t1
+        pla
+        sta t1+2
+        bcs @yes
+@nx:    ply
+        iny
+        iny
+        iny
+        iny
+        bra @m
+@yes:   ply
+        pla
+        pla
+        pla
+        sec
+        rts
+@no:    pla
+        pla
+        pla
+        clc
+        rts
 
 ; Carry set and A = the name the str t0 spells, when it is one (the name
 ; table read as ts_intern reads it: hash h = h * 9 + c, 8 bits; a
@@ -3626,9 +3834,11 @@ bi_getattr:
         jmp ga_tail
 @two:   lda #1
         jsr ga_find
+        bcc @own
         lda #0
         jsr fc_arg
-        jmp ga_get              ; (a property: its getter, tail-called:
+        jmp ga_get
+@own:   rts                     ; (a key in its own dict only: r0)              ; (a property: its getter, tail-called:
                                 ; tc_fn, vm_done, #28.3)
 
 ; hasattr(o, name): getattr's AttributeError caught (prelude.s).
@@ -3681,7 +3891,15 @@ bi_delattr:
         jsl bi_nargs_l
         lda #1
         jsr ga_find
-        lda #0
+        bcs @name
+        lda t1                  ; (a key in its own dict only: it goes)
+        sta t0
+        lda t1+2
+        sta t0+2
+        jsl ht_del_l
+        jsl ret_none_l
+        rts
+@name:  lda #0
         jsr fc_arg
         jsl ts_delattr_l
         lda #0

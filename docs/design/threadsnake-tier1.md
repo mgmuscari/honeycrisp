@@ -963,6 +963,16 @@ the lead.
     (DS_NAME, the last key wins). Without one, its getter's `__name__`
     is used; with neither, the message has no name.
   - `super().__class__` falls back to the super object's own type.
+- **U6e. Two fixes (#35), as built:** `getattr`, `hasattr` and `delattr`
+  given a str that names nothing interned look for it as a key (`ga_rt`):
+  - Along the class's MRO, only when some key there isn't a name. That
+    can only come from `type()`'s dict: CL_DMASK's DM_RAWKEY, set by
+    `cl_fresh`. Found there, the name is interned, and the lookup goes
+    on as for any name.
+  - In the instance's own dict: read, or deleted, there, never interned.
+  - `vars(o)` of a fresh instance was right all along. The pin failed
+    only on the name lookup above.
+  - `dn_skip` joins `ts_clear_native`'s list (#36.1).
 - **U7. Arithmetic dunders.**
   - `NotImplemented` becomes a builtin (an immediate).
   - `op_binary`'s slow path meets an instance and runs `__add__` … `__or__`

@@ -402,8 +402,11 @@ the descriptor protocol. Pinned by `tests/threadsnake/dunder_func_dev.py`.
 `setattr` makes the str it's given a name (as the compiler does for
 `x.name = v`), so each distinct attribute name a program sets at run time
 takes a place among the 1,024 names ("At most 1024 names" above).
-`getattr`, `hasattr` and `delattr` only look the name up: one no program
-has used can't be an attribute (#28.4). An empty name is an
+`getattr`, `hasattr` and `delattr` only look the name up (#28.4). A
+str no program has spelled is still found as a key in an instance's own
+dict (read or deleted there, not interned) or a class's namespace (one
+`type(name, bases, dict)` put there: interned when first met), as in
+CPython (#35). An empty name is an
 AttributeError for all four. CPython has no such table. Not pinned by the
 oracle (a test would need a thousand names).
 
