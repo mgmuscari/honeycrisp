@@ -21,17 +21,28 @@ object per line:
 | `type` | When | Fields |
 |---|---|---|
 | `start` | the run begins | `model`, `target` (`palimpsest`, `applesoft` or `keyboard`), `goal`, `max_steps` |
-| `call` | each model call | `step`, `call`, `messages`, `reasoning`, `image`, `schema` |
+| `call` | each model call | `step`, `call`, `messages`, `observation`, `reasoning`, `schema` |
+| `result` | the step's action has run | `step`, `outcome` |
 | `summary` | the history is compacted | `history` (what aged out), `summary` |
 | `end` | the run ends | `state` (`Done`, `Failed` or `Interrupted`), `why`, `steps`, `calls` |
 
-A `call`'s `messages` is ready to train on: the system prompt, the user turn
-(goal, notebook, screen or REPL state, the user's own messages, history),
-and the assistant's answer exactly as the model gave it, before any
-cleaning. `reasoning` is the model's free-form thinking, when it gave some
-apart from its answer. `image` is the PNG the model was shown, saved beside
-the log as `<run>/call-NNN.png`, or null. A retry shares its step's `step`
-number; `call` counts every call.
+A `call`'s `messages` is exactly what the model was sent and gave back,
+ready to train on:
+
+- **system:** the system prompt.
+- **user:** the goal, notebook, machine state, the user's own messages and
+  the history. When the model was shown the screen, the content is the
+  request's own two parts: the text, then the frame as a base64 PNG
+  (`{"type": "image_url", "image_url": {"url": "data:image/png;base64,…"}}`).
+- **assistant:** the answer exactly as the model gave it, before any cleaning.
+
+`observation` is the machine state the target read into that user turn: in
+Palimpsest, the driver's `STATE` (and `Paused:` when a pause is open); for the
+keyboard, the screen text. `reasoning` is the model's free-form thinking,
+when it gave some apart from its answer. A `result` follows each step's
+action with what it did, as the next call's history says (an exec's output,
+an error, a refusal). A retry shares its step's `step` number; `call` counts
+every call. Everything is in the one file.
 
 The API key is never in the log; a test checks that end to end
 (`an_agent_run_writes_a_training_log_without_the_api_key`).
@@ -49,5 +60,10 @@ done > train.jsonl
 ```
 
 That's the chat format most fine-tuning tools take (OpenAI's, Hugging Face
-TRL's SFT trainer, Unsloth, MLX-LM). Drop the `and .state == "Done"` to keep
-failed runs as well. For a vision model, add `image` to the selection.
+TRL's SFT trainer, Unsloth, MLX-LM), images included for a vision model.
+Drop the `and .state == "Done"` to keep failed runs as well. For a text-only
+model, flatten each user turn to its text:
+
+```sh
+jq -c '.messages |= map(if (.content | type) == "array" then .content = .content[0].text else . end)' train.jsonl > train-text.jsonl
+```

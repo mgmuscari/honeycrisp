@@ -52,7 +52,12 @@ pub enum Trace<'a> {
     Start { goal: &'a str, max_steps: usize },
     /// One agent model call. `step` counts passes through Observe, so a
     /// retry shares its step's number with the call before it.
-    Call { step: usize, system: &'a str, user: &'a str, frame: Option<&'a Frame>, schema: &'a serde_json::Value, content: &'a str, reasoning: &'a str },
+    /// `observation` is the machine state the target read into the
+    /// prompt this step (its part of `user`); `frame` the screen shown.
+    Call { step: usize, system: &'a str, user: &'a str, observation: &'a str, frame: Option<&'a Frame>, schema: &'a serde_json::Value, content: &'a str, reasoning: &'a str },
+    /// What the step's action did, as the history records it for the
+    /// next call (absent for a step that ends the run).
+    Result { step: usize, outcome: &'a str },
     /// History compaction: the aged-out history and the summary written.
     Summary { goal: &'a str, old: &'a str, summary: &'a str },
     End { state: State, why: &'a str, steps: usize },
@@ -410,7 +415,7 @@ impl Machine {
         // The model's words enter here, and only through model_text (#33);
         // the training log keeps them raw, as the model produced them.
         let (content, reasoning) = env.complete(&system, &user, obs.frame.as_ref(), &schema)?;
-        env.trace(Trace::Call { step: self.steps, system: &system, user: &user, frame: obs.frame.as_ref(), schema: &schema, content: &content, reasoning: &reasoning });
+        env.trace(Trace::Call { step: self.steps, system: &system, user: &user, observation: &obs.text, frame: obs.frame.as_ref(), schema: &schema, content: &content, reasoning: &reasoning });
         let (content, reasoning) = (model_text(&content), model_text(&reasoning));
         if env.cancelled() { return Err("cancelled".into()); }
         if env.taken_over() {
@@ -463,7 +468,12 @@ impl Machine {
         };
         self.go(env, State::Act, action.lines().next().unwrap_or(""));
         env.panel(Kind::Action, action);
-        self.act(env, profile, step, &thought)
+        let before = self.history.last();
+        let flow = self.act(env, profile, step, &thought);
+        if let Some((outcome, _)) = self.history.last().filter(|l| before.as_ref() != Some(l)) {
+            env.trace(Trace::Result { step: self.steps, outcome: &outcome });
+        }
+        flow
     }
 
     /// Carry out one step: the shared ones here, the target's by its profile.
@@ -694,9 +704,10 @@ mod tests {
         fn trace(&mut self, t: Trace) {
             self.traced.push(match t {
                 Trace::Start { goal, max_steps } => format!("start {goal} {max_steps}"),
-                Trace::Call { step, system, user, frame, content, reasoning, .. } => format!(
-                    "call {step} sys={} user={} frame={} content={content} reasoning={reasoning}",
-                    !system.is_empty(), user.contains("GOAL"), frame.is_some()),
+                Trace::Call { step, system, user, observation, frame, content, reasoning, .. } => format!(
+                    "call {step} sys={} user={} obs={} frame={} content={content} reasoning={reasoning}",
+                    !system.is_empty(), user.contains("GOAL"), user.contains(observation), frame.is_some()),
+                Trace::Result { step, outcome } => format!("result {step} {outcome}"),
                 Trace::Summary { summary, .. } => format!("summary {summary}"),
                 Trace::End { state, why, steps } => format!("end {state:?} {why} {steps}"),
             });
@@ -743,8 +754,9 @@ mod tests {
         m.run(&mut env, &mut Keyboard::default()).unwrap();
         assert_eq!(env.traced, [
             "start show system information 8".to_string(),
-            format!("call 1 sys=true user=true frame=false content={KEY_I} reasoning="),
-            format!("call 2 sys=true user=true frame=false content={DONE} reasoning="),
+            format!("call 1 sys=true user=true obs=true frame=false content={KEY_I} reasoning="),
+            r#"result 1 typed "I": executed"#.to_string(),
+            format!("call 2 sys=true user=true obs=true frame=false content={DONE} reasoning="),
             "end Done Shown on screen. 2".to_string(),
         ]);
     }

@@ -2,10 +2,12 @@
 //! into fine-tuning data. One line per record:
 //!
 //! - `start`: the run's goal, model and target.
-//! - `call`: one agent model call. `messages` is ready to train on:
-//!   system, user, and the assistant's answer exactly as the model gave it.
-//!   `reasoning` is its free-form thinking, if any; `image` names the PNG
-//!   it was shown, saved beside the log (`<run>/call-NNN.png`).
+//! - `call`: one agent model call. `messages` is ready to train on, and is
+//!   exactly what the model was sent and gave back: system, user (with the
+//!   screen it was shown, as a base64 PNG `image_url` part, as sent), and
+//!   the assistant's answer. `observation` is the machine state the target
+//!   read into that user turn; `reasoning` the model's free-form thinking.
+//! - `result`: what the step's action did, as the next call's history says.
 //! - `summary`: a history compaction (the aged-out history and the summary).
 //! - `end`: how the run ended (Done, Failed, Interrupted) and why, so runs
 //!   can be filtered by outcome.
@@ -21,7 +23,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::json;
 
-use super::http::{answer_text, frame_png};
+use super::http::{answer_text, base64, frame_png};
 use super::machine::Trace;
 
 pub struct Recorder {
@@ -53,15 +55,16 @@ impl Recorder {
                 "type": "start", "run": self.run, "time": now(), "model": self.model, "target": self.target,
                 "goal": goal, "max_steps": max_steps, "honeycrisp": env!("CARGO_PKG_VERSION"),
             }),
-            Trace::Call { step, system, user, frame, schema, content, reasoning } => {
+            Trace::Call { step, system, user, observation, frame, schema, content, reasoning } => {
                 self.calls += 1;
-                let image = frame.and_then(|(px, w, h)| {
-                    let rel = format!("{}/call-{:03}.png", self.run, self.calls);
-                    let path = self.dir.join(&rel);
-                    std::fs::create_dir_all(path.parent()?).ok()?;
-                    std::fs::write(&path, frame_png(px, *w, *h)).ok()?;
-                    Some(rel)
-                });
+                // The user turn as the request sent it (http.rs request_body).
+                let user = match frame {
+                    None => json!(user),
+                    Some((px, w, h)) => json!([
+                        { "type": "text", "text": user },
+                        { "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{}", base64(&frame_png(px, *w, *h))) } },
+                    ]),
+                };
                 json!({
                     "type": "call", "run": self.run, "time": now(), "step": step, "call": self.calls,
                     "messages": [
@@ -69,11 +72,14 @@ impl Recorder {
                         { "role": "user", "content": user },
                         { "role": "assistant", "content": answer_text(content, reasoning) },
                     ],
+                    "observation": observation,
                     "reasoning": if content.trim().is_empty() { "" } else { reasoning },
-                    "image": image,
                     "schema": schema,
                 })
             }
+            Trace::Result { step, outcome } => json!({
+                "type": "result", "run": self.run, "time": now(), "step": step, "outcome": outcome,
+            }),
             Trace::Summary { goal, old, summary } => json!({
                 "type": "summary", "run": self.run, "time": now(), "goal": goal, "history": old, "summary": summary,
             }),
@@ -141,29 +147,36 @@ mod tests {
         let schema = json!({ "type": "object" });
         let frame = (vec![0x00FF_0000u32; 4], 2usize, 2usize);
         r.record(&Trace::Start { goal: "print 42", max_steps: 40 });
-        r.record(&Trace::Call { step: 1, system: "SYS", user: "GOAL: print 42", frame: Some(&frame), schema: &schema,
+        r.record(&Trace::Call { step: 1, system: "SYS", user: "GOAL: print 42\nSTATE: x = 1", observation: "STATE: x = 1", frame: Some(&frame), schema: &schema,
             content: r#"{"do":"exec","input":["print(42)"]}"#, reasoning: "think" });
+        r.record(&Trace::Result { step: 1, outcome: "exec print(42): printed 42" });
         // A model that put its whole answer in the reasoning field (LM Studio does).
-        r.record(&Trace::Call { step: 2, system: "SYS", user: "GOAL again", frame: None, schema: &schema,
+        r.record(&Trace::Call { step: 2, system: "SYS", user: "GOAL again", observation: "", frame: None, schema: &schema,
             content: "", reasoning: r#"{"do":"done","input":["42"]}"# });
         r.record(&Trace::Summary { goal: "print 42", old: "step 1", summary: "printed" });
         r.record(&Trace::End { state: State::Done, why: "42", steps: 2 });
         let l = lines(&r.path());
-        assert_eq!(l.iter().map(|v| v["type"].as_str().unwrap()).collect::<Vec<_>>(), ["start", "call", "call", "summary", "end"]);
+        assert_eq!(l.iter().map(|v| v["type"].as_str().unwrap()).collect::<Vec<_>>(), ["start", "call", "result", "call", "summary", "end"]);
         assert_eq!((l[0]["model"].as_str(), l[0]["target"].as_str(), l[0]["goal"].as_str()), (Some("some/model"), Some("palimpsest"), Some("print 42")));
+        // The user turn exactly as sent: its text, then the frame as a base64 PNG.
+        let png = format!("data:image/png;base64,{}", base64(&frame_png(&frame.0, 2, 2)));
         assert_eq!(l[1]["messages"], json!([
             { "role": "system", "content": "SYS" },
-            { "role": "user", "content": "GOAL: print 42" },
+            { "role": "user", "content": [
+                { "type": "text", "text": "GOAL: print 42\nSTATE: x = 1" },
+                { "type": "image_url", "image_url": { "url": png } },
+            ] },
             { "role": "assistant", "content": r#"{"do":"exec","input":["print(42)"]}"# },
         ]));
+        assert!(png.starts_with("data:image/png;base64,iVBOR"), "a PNG: {}", &png[..40]);
+        assert_eq!(l[1]["observation"], "STATE: x = 1", "the machine state read into the prompt");
         assert_eq!(l[1]["reasoning"], "think");
-        assert_eq!(l[2]["messages"][2]["content"], r#"{"do":"done","input":["42"]}"#, "the answer, wherever the server put it");
-        assert_eq!(l[2]["reasoning"], "", "not counted twice");
-        // The frame shown is saved beside the log, as a PNG.
-        let img = l[1]["image"].as_str().unwrap();
-        assert!(std::fs::read(dir.join(img)).unwrap().starts_with(b"\x89PNG"), "{img}");
-        assert!(l[2]["image"].is_null());
-        assert_eq!((l[4]["state"].as_str(), l[4]["why"].as_str(), l[4]["steps"].as_u64(), l[4]["calls"].as_u64()), (Some("Done"), Some("42"), Some(2), Some(2)));
+        assert_eq!((l[2]["step"].as_u64(), l[2]["outcome"].as_str()), (Some(1), Some("exec print(42): printed 42")));
+        assert_eq!(l[3]["messages"][1]["content"], "GOAL again", "no frame shown: plain text");
+        assert_eq!(l[3]["messages"][2]["content"], r#"{"do":"done","input":["42"]}"#, "the answer, wherever the server put it");
+        assert_eq!(l[3]["reasoning"], "", "not counted twice");
+        assert_eq!((l[5]["state"].as_str(), l[5]["why"].as_str(), l[5]["steps"].as_u64(), l[5]["calls"].as_u64()), (Some("Done"), Some("42"), Some(2), Some(2)));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "one file per run: the frames are inside it");
         assert!(l.iter().all(|v| v["run"] == l[0]["run"]));
         std::fs::remove_dir_all(&dir).unwrap();
     }
