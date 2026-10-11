@@ -1945,7 +1945,7 @@ fn p4_a_follow_up_session_attaches_again_after_the_first_ends() {
     use honeycrisp::pythia_host::{start_palimpsest, Attach, AttachWatch};
     use honeycrisp::slot::pythia::http::{Http, SessionEnd};
     let reply = |d: &str, input: &[&str]| serde_json::json!({"thought": "t", "do": d, "input": input}).to_string();
-    let (url, got) = scripted_server(vec![
+    let (url, _got) = scripted_server(vec![
         reply("exec", &["x = 1"]),
         reply("done", &["x is set."]),
         reply("eval", &["x"]),
@@ -2422,13 +2422,13 @@ const F: &[&str] = &["def f(x):", "    return 1 // x"];
 /// frame once hid behind NOT_OFFERED).
 fn paused_in(request: &str, class: &str, func: &str, frames: usize) {
     let l = request.lines().find(|l| l.starts_with("Paused: ")).unwrap_or_else(|| panic!("no pause:\n{request}"));
-    assert!(l.starts_with(&format!("Paused: {class}")) && l.contains(&format!(" in {func}, line ")) && l.ends_with(&format!("({frames} frames)")),
+    let count = if frames == 1 { "(1 frame)".to_string() } else { format!("({frames} frames)") };
+    assert!(l.starts_with(&format!("Paused: {class}")) && l.contains(&format!(" in {func}, line ")) && l.ends_with(&count),
         "want {class} in {func} with {frames} frames: {l}");
 }
 
 /// Verification 5: `return 0 1` makes the paused call give 1.
 #[test]
-#[ignore = "awaits implementer2 P6c ROM"]
 fn p6c_return_0_1_makes_the_call_give_1() {
     let _serial = serial();
     let (a, e) = steering_session(vec![
@@ -2446,7 +2446,6 @@ fn p6c_return_0_1_makes_the_call_give_1() {
 /// Verification 5: `exec x = 5` in frame 0, then `retry 0`: f returns
 /// 1 // 5, which is 0.
 #[test]
-#[ignore = "awaits implementer2 P6c ROM"]
 fn p6c_retry_after_exec_in_runs_the_frame_again_with_its_locals() {
     let _serial = serial();
     let (a, _) = steering_session(vec![
@@ -2462,7 +2461,6 @@ fn p6c_retry_after_exec_in_runs_the_frame_again_with_its_locals() {
 /// Verification 5: `raise 1 ValueError('no')`: a try/except ValueError
 /// around the call (in frame 1) catches it.
 #[test]
-#[ignore = "awaits implementer2 P6c ROM"]
 fn p6c_raise_1_is_caught_by_the_try_around_the_call() {
     let _serial = serial();
     let (a, _) = steering_session(vec![
@@ -2483,7 +2481,6 @@ fn p6c_raise_1_is_caught_by_the_try_around_the_call() {
 /// Verification 5: finally blocks in discarded frames run exactly once, and
 /// frame N's own finally runs.
 #[test]
-#[ignore = "awaits implementer2 P6c ROM"]
 fn p6c_finallys_in_discarded_frames_run_exactly_once() {
     let _serial = serial();
     let (a, _) = steering_session(vec![
@@ -2503,7 +2500,6 @@ fn p6c_finallys_in_discarded_frames_run_exactly_once() {
 /// the steer: `return 1 9` still lands, the finally ran once, and the
 /// session goes on.
 #[test]
-#[ignore = "awaits implementer2 P6c ROM"]
 fn p6c_a_bare_raise_in_a_discarded_finally_continues_the_steer() {
     let _serial = serial();
     let (a, e) = steering_session(vec![
@@ -2524,7 +2520,6 @@ fn p6c_a_bare_raise_in_a_discarded_finally_continues_the_steer() {
 /// steer; ordinary handlers apply, with the original as its context, and
 /// the token's flags are cleared (the context can be raised and caught).
 #[test]
-#[ignore = "awaits implementer2 P6c ROM"]
 fn p6c_a_raise_in_a_discarded_finally_replaces_the_steer_and_clears_the_token() {
     let _serial = serial();
     let (a, _) = steering_session(vec![
@@ -2561,7 +2556,6 @@ fn p6c_a_raise_in_a_discarded_finally_replaces_the_steer_and_clears_the_token() 
 /// generator's body; `return 1 5` to the frame above the generator returns
 /// 5, with no RuntimeError (PEP 479 doesn't touch the token).
 #[test]
-#[ignore = "awaits implementer2 P6c ROM"]
 fn p6c_return_above_a_generator_paused_on_stopiteration_has_no_runtimeerror() {
     let _serial = serial();
     let (a, _) = steering_session(vec![
@@ -2580,7 +2574,6 @@ fn p6c_return_above_a_generator_paused_on_stopiteration_has_no_runtimeerror() {
 /// the pause stays open (the next look still begins Paused), and the
 /// finally of the frame it would have discarded hasn't run.
 #[test]
-#[ignore = "awaits implementer2 P6c ROM"]
 fn p6c_a_steer_whose_expression_raises_is_not_done_and_the_pause_stays() {
     let _serial = serial();
     let (a, _) = steering_session(vec![
@@ -2604,7 +2597,6 @@ fn p6c_a_steer_whose_expression_raises_is_not_done_and_the_pause_stays() {
 /// steer, and the code goes on from there: f's finally returns 42, so g
 /// gives 142, not the steered 9.
 #[test]
-#[ignore = "awaits implementer2 P6c ROM"]
 fn p6c_a_finally_that_returns_cancels_the_steer() {
     let _serial = serial();
     let (a, _) = steering_session(vec![
@@ -2624,7 +2616,6 @@ fn p6c_a_finally_that_returns_cancels_the_steer() {
 /// Mailbox #63 (3): retry runs frame N's own finally before it starts
 /// again, and again when the retried run returns.
 #[test]
-#[ignore = "awaits implementer2 P6c ROM"]
 fn p6c_retry_runs_the_frames_own_finally_first() {
     let _serial = serial();
     let (a, _) = steering_session(vec![
@@ -2644,7 +2635,6 @@ fn p6c_retry_runs_the_frames_own_finally_first() {
 /// before anything is discarded: `raise 1 42` is not done, the pause stays,
 /// f's finally hasn't run; an unwind then runs it.
 #[test]
-#[ignore = "awaits implementer2 P6c ROM"]
 fn p6c_raise_of_a_non_exception_is_not_done_before_anything_is_discarded() {
     let _serial = serial();
     let (a, _) = steering_session(vec![
@@ -2671,7 +2661,6 @@ the pause is still open"), "{l}");
 /// ZeroDivisionError its own except catches (r == 8), not a re-armed steer
 /// that would skip it and land at g with 9.
 #[test]
-#[ignore = "awaits implementer2 P6c ROM"]
 fn p6c_a_replaced_steer_cant_come_back_through_an_explicit_raise() {
     let _serial = serial();
     let (a, _) = steering_session(vec![
@@ -2696,7 +2685,6 @@ fn p6c_a_replaced_steer_cant_come_back_through_an_explicit_raise() {
 /// first steer is replaced by f's ValueError, which is uncaught and pauses;
 /// the second steers that new exception: g returns 7 directly.
 #[test]
-#[ignore = "awaits implementer2 P6c ROM"]
 fn p6c_a_second_steer_after_the_run_paused_again_lands_on_the_new_exception() {
     let _serial = serial();
     let (a, _) = steering_session(vec![
@@ -2721,7 +2709,6 @@ fn p6c_a_second_steer_after_the_run_paused_again_lands_on_the_new_exception() {
 /// a discarded frame's finally doesn't end the steer: return 1 9 still
 /// lands, and the finally ran whole.
 #[test]
-#[ignore = "awaits implementer2 P6c ROM"]
 fn p6c_an_exception_handled_inside_a_discarded_finally_doesnt_end_the_steer() {
     let _serial = serial();
     let (a, _) = steering_session(vec![
@@ -2741,7 +2728,6 @@ fn p6c_an_exception_handled_inside_a_discarded_finally_doesnt_end_the_steer() {
 /// Mailbox #74, the callee variant: the handled exception is raised and
 /// caught in a function the discarded finally calls.
 #[test]
-#[ignore = "awaits implementer2 P6c ROM"]
 fn p6c_an_exception_handled_in_a_callee_of_a_discarded_finally_doesnt_end_the_steer() {
     let _serial = serial();
     let (a, _) = steering_session(vec![
