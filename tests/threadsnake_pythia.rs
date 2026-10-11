@@ -676,7 +676,8 @@ fn an_uncaught_error_in_an_exec_pauses_and_unwinds() {
     assert_eq!(fr.frames[0].locals[0], (b"x".to_vec(), b"int".to_vec(), b"5".to_vec()), "FRAMES sees the change");
     let (_, verdict, value, _) = get(10);
     assert_eq!((verdict, value), (0, 0), "the unwind's RESULT: the EXEC's end");
-    assert_eq!(er(10).error, ZDIV);
+    assert_eq!(er(10), ExecResult { output: vec![], repr: vec![], error: ZDIV.to_vec() }, "#30: no repr");
+    assert_eq!(get(10).3.len(), 6 + ZDIV.len(), "#30: the three fields exactly");
     assert_eq!(er(11).repr, b"42", "serve() carried on");
     assert_eq!((get(12).1, get(12).2), (1, 4), "no pause: NO_PAUSE");
     assert_eq!(er(13).repr, b"'global'");
@@ -749,19 +750,33 @@ fn a_parked_chain_keeps_its_generators_through_collections() {
 /// run goes back to the VM's).
 #[test]
 fn a_hundred_pauses_and_unwinds_leave_the_native_stack_flat() {
-    let mut ev = vec![exec("def f(x):\n    return 1 // x\n")];
-    for _ in 0..100 {
-        ev.push(exec("f(0)"));
-        ev.push(unwind());
-    }
-    ev.push(eval("6 * 7"));
-    let (mut r, seen, pauses) = pausing(ev.into_iter().map(Event::Propose).collect(), "pythia().serve()");
-    run_until(&mut r, 60000, |_| results(&seen).len() >= 202);
-    let res = results(&seen);
-    assert_eq!(ExecResult::decode(&res[201].2).unwrap().repr, b"42");
-    assert_eq!(pauses.lock().unwrap().iter().filter(|p| p.is_some()).count(), 100);
-    let s = r.m.cpu.s;
-    assert!(s >= 0x1F00, "the native stack at {s:04X}");
+    // The lowest native-mode S sampled at every frame's end, over n
+    // pause-and-unwind cycles: one cycle's against a hundred's (#30).
+    let lowest = |n: usize| {
+        let mut ev = vec![exec("def f(x):\n    return 1 // x\n")];
+        for _ in 0..n {
+            ev.push(exec("f(0)"));
+            ev.push(unwind());
+        }
+        ev.push(eval("6 * 7"));
+        let (mut r, seen, pauses) = pausing(ev.into_iter().map(Event::Propose).collect(), "pythia().serve()");
+        let mut low = 0xFFFFu16;
+        for _ in 0..60000 {
+            r.m.run_frame();
+            if !r.m.cpu.e && r.m.cpu.s >= 0x0900 {
+                low = low.min(r.m.cpu.s); // (Threadsnake's stack: not the bridge's 6502 page 1)
+            }
+            if results(&seen).len() >= 2 * n + 2 {
+                break;
+            }
+        }
+        let res = results(&seen);
+        assert_eq!(ExecResult::decode(&res[2 * n + 1].2).unwrap().repr, b"42");
+        assert_eq!(pauses.lock().unwrap().iter().filter(|p| p.is_some()).count(), n);
+        low
+    };
+    let (one, hundred) = (lowest(1), lowest(100));
+    assert!(hundred + 16 >= one, "lowest S: {one:04X} after one cycle, {hundred:04X} after a hundred");
 }
 
 /// Mailbox #28: Ctrl-C during a steer's run (a finally that loops) leaves

@@ -1109,6 +1109,8 @@ px_trap_err:
         lda #$0000
         sta f:ex_cur
         sta f:ex_cur+2
+        sta t0                  ; (no repr: t0 held the exception)
+        sta t0+2
         jsr px_exres_err
         lda #10                 ; (its newline: on the screen only)
         jsr px_putc_out
