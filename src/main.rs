@@ -389,6 +389,12 @@ fn write_wav(path: &str, samples: &[f32]) -> Result<(), String> {
     Ok(())
 }
 
+/// What the guest wrote to the serial ports, for stderr: its lines kept,
+/// every other control byte escaped, so it can't drive the terminal.
+fn serial_line(bytes: &[u8]) -> String {
+    format!("serial out: {}", honeycrisp::slot::pythia::guest_lines(bytes))
+}
+
 fn run_headless(m: &mut Machine, args: &Args, frames: u64) -> Result<(), String> {
     let mut typist = Typist { queue: args.typed.bytes().collect(), wait: args.type_delay };
     let mut self_test = SelfTest::new(args.self_test);
@@ -410,7 +416,7 @@ fn run_headless(m: &mut Machine, args: &Args, frames: u64) -> Result<(), String>
     );
     let serial: Vec<u8> = m.sys.scc.a.tx.iter().chain(&m.sys.scc.b.tx).copied().collect();
     if !serial.is_empty() {
-        eprintln!("serial out: {}", String::from_utf8_lossy(&serial));
+        eprintln!("{}", serial_line(&serial));
     }
     if let Some(p) = &args.screenshot {
         write_png(p, &m.sys.fb)?;
@@ -1009,6 +1015,14 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn serial_output_reaches_the_terminal_with_no_raw_control_bytes() {
+        // A guest writing ESC to the serial port can't drive the terminal.
+        let l = serial_line(b"hi\x1b[2J\r\nok\n");
+        assert!(!l.contains('\x1b') && !l.contains('\r'), "{l:?}");
+        assert_eq!(l, "serial out: hi\\x1B[2J\\x0D\nok\n");
+    }
 
     #[test]
     fn the_numeric_keypad_types_its_characters() {
