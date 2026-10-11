@@ -338,8 +338,10 @@ given to `run()` have no line limit. Pinned by `src/rom.rs`
   or from the type-ahead queue only when it is at the queue's head: if
   the Pythia agent has typed ahead, its Ctrl-C waits until the keys before
   it are consumed (which a program that never reads keys does not do).
-  An `except` clause catches it, as CPython's does, except inside a
-  Pythia agent's EXEC or EVAL (or a steer's run): there the user's
-  Ctrl-C is a hard stop that no `except` clause catches (a `finally`
-  still runs), and the session ends at `>>>`. KILL is a hard stop
-  everywhere.
+  Outside a Pythia session an `except` clause catches it, as CPython's
+  does. While a session runs (`pythia().agent()`, `ask()`, `serve()`,
+  or an F6 session), Ctrl-C is a hard stop: no `except` clause catches
+  it (a `finally` still runs) and the session ends at `>>>`, because the
+  session is torn down there (mailbox #65, #67). KILL is a hard stop
+  everywhere. Pinned by `tests/threadsnake_pythia.rs`
+  `ctrl_c_in_a_session_is_hard_and_outside_one_catchable`.

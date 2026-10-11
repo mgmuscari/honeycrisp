@@ -921,6 +921,49 @@ fn the_users_ctrl_c_while_an_exec_is_served_is_hard() {
     assert!(wrong.is_empty(), "a RESULT, not >>>: {wrong:#?}");
 }
 
+/// Mailbox #67 (docs/threadsnake-deviations.md): while a session runs,
+/// Ctrl-C is a hard stop; outside one, KeyboardInterrupt is catchable.
+/// (1) An agent EXEC whose last statement is a long native operation,
+/// Ctrl-C during it: >>>, no RESULT, the card not busy. (2) A user
+/// program's try around pythia().agent(): its finally runs, its except
+/// doesn't, >>>, and the card isn't left busy (the next F6 isn't refused). (3) No session,
+/// the debugger on: the except catches it.
+#[test]
+fn ctrl_c_in_a_session_is_hard_and_outside_one_catchable() {
+    let (mut r, seen, audit) = driving(vec![exec("k = 1"), exec("x = sorted(range(20000))")], "pythia().serve()");
+    run_until(&mut r, 3000, |_| audit.entries().iter().filter(|e| matches!(e, AuditEntry::Code { .. })).count() == 2);
+    r.frames(4);
+    r.press(3);
+    run_until(&mut r, 120, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
+    r.frames(5);
+    assert!(results(&seen).iter().all(|q| q.0 != 2), "no RESULT for the EXEC: {:?}", results(&seen));
+    r.m.sys.write(0x00_C02D, r.m.sys.mem.slotromsel | 0x10);
+    assert_eq!(r.m.sys.read(0x00_C0C0) & status::BUSY, 0, "the card isn't busy");
+
+    let (mut r, _seen, audit) = driving(vec![], "");
+    r.load_program("try:\n    pythia().agent('wait')\nexcept KeyboardInterrupt:\n    print('caught')\nfinally:\n    print('fin')\n").unwrap();
+    for c in b"run()\r" {
+        r.press(*c);
+    }
+    run_until(&mut r, 600, |r| r.m.sys.read(0x00_C02D) & 0x10 != 0);
+    r.frames(10);
+    r.press(3);
+    run_until(&mut r, 200, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
+    let tx = String::from_utf8_lossy(&r.m.sys.scc.b.tx).into_owned();
+    assert!(tx.ends_with("fin\nKeyboardInterrupt\n>>> ") && !tx.contains("caught"), "{tx:?}");
+    r.frames(5);
+    r.m.sys.write(0x00_C02D, r.m.sys.mem.slotromsel | 0x10);
+    assert_eq!(r.m.sys.read(0x00_C0C0) & status::BUSY, 0, "not busy: the next F6 isn't refused");
+    assert!(!audit.entries().iter().any(|e| matches!(e, AuditEntry::BusyRefused { .. })), "{:?}", audit.entries());
+
+    let (mut r, _seen, pauses) = debugging(vec![]);
+    run_program(&mut r, "try:\n    while True:\n        pass\nexcept KeyboardInterrupt:\n    print('caught')\n");
+    r.press(3);
+    run_until(&mut r, 200, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
+    assert!(String::from_utf8_lossy(&r.m.sys.scc.b.tx).ends_with("caught\n>>> "));
+    assert!(pauses.lock().unwrap().is_empty());
+}
+
 /// Mailbox #38: during the Ctrl-C grace (#37) the agent's finally is still
 /// the agent's code: its run() is refused, so the user's Ctrl-C reaches
 /// >>> and the program doesn't run.
