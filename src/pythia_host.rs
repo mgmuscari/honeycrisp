@@ -317,7 +317,7 @@ pub enum Target {
     Palimpsest,
 }
 
-/// Maddy pauses the agent (design P7 (3)): once the machine holds, the
+/// The user takes over (design P7 (3)): once the machine holds, the
 /// keyboard and mouse are hers, as at a session's end.
 pub fn take_over(m: &mut Machine) {
     release_input(m);
@@ -1752,7 +1752,7 @@ mod tests {
 
     #[test]
     fn the_guest_cannot_turn_the_debugger_off_or_change_the_panel() {
-        // Mailbox #10: the toggle is Maddy's, not the agent's.
+        // Mailbox #10: the toggle is the user's, not the agent's.
         let (mut m, _) = debug_machine();
         let mut watch = PauseWatch::default();
         assert!(debugger_on(&mut m, 4));
@@ -1798,7 +1798,7 @@ mod tests {
     }
 
     #[test]
-    fn taking_over_hands_maddy_the_input_and_handing_back_returns_it() {
+    fn taking_over_hands_the_user_the_input_and_handing_back_returns_it() {
         // Design P7 (3): as at a session's end, and back on resume.
         let (mut m, _) = mouse_machine(vec![]);
         install_input_hook(&mut m);

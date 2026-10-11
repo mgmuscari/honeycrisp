@@ -62,6 +62,8 @@ const USAGE: &str = "usage: honeycrisp [--rom FILE] [--disk FILE] [--disk2 FILE]
                     hints), added to the agent's system prompt; see notes/
   --agent-dma       throw the card's DMA switch and grant DMA: the agent
                     gets peek/poke (memory only; never $C000-$CFFF)
+  --agent-user NAME what the agent's history calls you when you type into a
+                    session or take over (default User)
   --agent-revise    let the agent revise its own goal (sharpen it, or aim at
                     a nearer target); the original stays in every prompt
 
@@ -97,6 +99,8 @@ struct Args {
     agent_debug: bool,
     /// Per-program notes for the agent's system prompt.
     agent_notes: Option<String>,
+    /// What the agent's history calls the user (mailbox #22).
+    agent_user: Option<String>,
     crt: honeycrisp::crt::Monitor,
     crt_age: honeycrisp::crt::Age,
     crt_faults: Vec<(honeycrisp::crt::Fault, f32)>,
@@ -108,7 +112,7 @@ struct Args {
 }
 
 fn parse_args() -> Result<Args, String> {
-    let mut a = Args { rom: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None, writeback: false, joystick: false, pythia: false, agent: None, agent_steps: 40, agent_dma: false, agent_revise: false, agent_keyboard: false, agent_palimpsest: false, agent_debug: false, agent_notes: None, crt: Default::default(), crt_age: Default::default(), crt_faults: Vec::new(), audio_faults: Vec::new(), board: None, fullscreen: false, self_test: false, adb_rom: None };
+    let mut a = Args { rom: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None, writeback: false, joystick: false, pythia: false, agent: None, agent_steps: 40, agent_dma: false, agent_revise: false, agent_keyboard: false, agent_palimpsest: false, agent_debug: false, agent_notes: None, agent_user: None, crt: Default::default(), crt_age: Default::default(), crt_faults: Vec::new(), audio_faults: Vec::new(), board: None, fullscreen: false, self_test: false, adb_rom: None };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         let mut val = || it.next().ok_or(format!("{arg} needs a value"));
@@ -131,6 +135,7 @@ fn parse_args() -> Result<Args, String> {
             "--agent-palimpsest" => a.agent_palimpsest = true,
             "--agent-debug" => { a.agent_debug = true; a.agent_palimpsest = true; a.pythia = true; }
             "--agent-notes" => a.agent_notes = Some(val()?),
+            "--agent-user" => a.agent_user = Some(val()?),
             "--fullscreen" => a.fullscreen = true,
             "--self-test" => a.self_test = true,
             "--adb-rom" => a.adb_rom = Some(val()?),
@@ -457,7 +462,7 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
     let font = honeycrisp::video::Font::load();
     let mut panel = honeycrisp::agent_panel::Panel::new(panel_w.max(100));
     let mut agent_log: Option<honeycrisp::agent_panel::AgentLog> = None;
-    // Where Maddy's words to a running session go (P7): host-only.
+    // Where the user's words to a running session go (P7): host-only.
     let mut agent_said: Option<honeycrisp::slot::pythia::http::Interjections> = None;
     // Her pause (P7): asked for with F4 or the button; the input is hers
     // once the machine holds (agent_held), and goes back on resume.
@@ -508,6 +513,7 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
         if let Ok(effort) = std::env::var("PYTHIA_REASONING") { backend = backend.with_reasoning(effort); }
         if args.agent_dma { backend = backend.with_dma(); }
         if args.agent_revise { backend = backend.with_goal_revision(); }
+        if let Some(name) = &args.agent_user { backend = backend.with_user_name(name.clone()); }
         if let Some(path) = &args.agent_notes {
             let notes = std::fs::read_to_string(path).map_err(|e| format!("--agent-notes {path}: {e}"))?;
             backend = backend.with_notes(notes);

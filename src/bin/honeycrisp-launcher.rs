@@ -58,6 +58,14 @@ struct AgentSettings {
     /// F6 brings the agent in). With no goal, no session starts.
     #[serde(default)]
     debug: bool,
+    /// What the agent's history calls you when you type into a session or
+    /// take over ("<name> says: ..."). Never built in (mailbox #22).
+    #[serde(default = "default_user_name")]
+    user_name: String,
+}
+
+fn default_user_name() -> String {
+    "User".into()
 }
 
 impl AgentSettings {
@@ -65,7 +73,7 @@ impl AgentSettings {
         AgentSettings {
             goal, input: AgentInput::Applesoft, dma: false, notes: None,
             endpoint: LMSTUDIO.0.into(), model: LMSTUDIO.1.into(), key_var: String::new(),
-            reasoning: String::new(), max_tokens: 4000, steps: 40, revise: false, debug: false,
+            reasoning: String::new(), max_tokens: 4000, steps: 40, revise: false, debug: false, user_name: default_user_name(),
         }
     }
 }
@@ -93,6 +101,7 @@ fn agent_launch(a: &AgentSettings, tokens: &str) -> Result<(Vec<String>, Vec<(St
         args.splice(0..0, ["--agent".to_string(), a.goal.clone()]);
     }
     if debug { args.push("--agent-debug".into()); }
+    args.extend(["--agent-user".to_string(), a.user_name.clone()]);
     match a.input {
         AgentInput::Keyboard => args.push("--agent-keyboard".into()),
         AgentInput::Palimpsest => args.push("--agent-palimpsest".into()),
@@ -811,6 +820,11 @@ impl App {
                     changed = true;
                 }
                 let Some(a) = &mut cfg.agent else { return };
+                ui.horizontal(|ui| {
+                    ui.label("Your name");
+                    if ui.add(egui::TextEdit::singleline(&mut a.user_name).desired_width(160.0))
+                        .on_hover_text("What the agent's history calls you when you type into a session or take over.").changed() { changed = true; }
+                });
                 ui.label("Goal");
                 if ui.add(egui::TextEdit::multiline(&mut a.goal).desired_rows(3).desired_width(420.0)).changed() { changed = true; }
                 ui.horizontal(|ui| {
@@ -990,10 +1004,10 @@ mod tests {
             goal: "write an OS".into(), input: AgentInput::Keyboard, dma: true,
             notes: Some("/n/palimpsest.txt".into()), endpoint: "https://openrouter.ai/api/v1".into(),
             model: "deepseek/deepseek-v4.1-flash".into(), key_var: "OPENROUTER_TOKEN".into(),
-            reasoning: "medium".into(), max_tokens: 32000, steps: 400, revise: true, debug: false,
+            reasoning: "medium".into(), max_tokens: 32000, steps: 400, revise: true, debug: false, user_name: default_user_name(),
         };
         let (args, env) = agent_launch(&a, "OPENROUTER_TOKEN=sk-or-secret\n").unwrap();
-        assert_eq!(args, ["--agent", "write an OS", "--agent-steps", "400", "--agent-keyboard", "--agent-dma", "--agent-revise", "--agent-notes", "/n/palimpsest.txt"]);
+        assert_eq!(args, ["--agent", "write an OS", "--agent-steps", "400", "--agent-user", "User", "--agent-keyboard", "--agent-dma", "--agent-revise", "--agent-notes", "/n/palimpsest.txt"]);
         let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
         assert_eq!(get("PYTHIA_URL"), Some("https://openrouter.ai/api/v1"));
         assert_eq!(get("PYTHIA_MODEL"), Some("deepseek/deepseek-v4.1-flash"));
@@ -1037,6 +1051,19 @@ mod tests {
         // Settings saved before the toggle existed load with it off.
         let old = r#"{"goal":"g","input":"Palimpsest","dma":false,"notes":null,"endpoint":"e","model":"m","key_var":"","reasoning":"","max_tokens":1,"steps":1}"#;
         assert!(!serde_json::from_str::<AgentSettings>(old).unwrap().debug);
+    }
+
+    #[test]
+    fn the_users_name_is_a_setting_that_defaults_to_user() {
+        // Mailbox #22: no person's name is built in.
+        let a = AgentSettings::new("g".into());
+        assert_eq!(a.user_name, "User");
+        let args = agent_launch(&a, "").unwrap().0;
+        assert!(args.windows(2).any(|w| w == ["--agent-user", "User"]), "{args:?}");
+        let ada = AgentSettings { user_name: "Ada".into(), ..AgentSettings::new("g".into()) };
+        assert!(agent_launch(&ada, "").unwrap().0.windows(2).any(|w| w == ["--agent-user", "Ada"]));
+        let old = r#"{"goal":"g","input":"Palimpsest","dma":false,"notes":null,"endpoint":"e","model":"m","key_var":"","reasoning":"","max_tokens":1,"steps":1}"#;
+        assert_eq!(serde_json::from_str::<AgentSettings>(old).unwrap().user_name, "User", "saved settings load with the default");
     }
 
     #[test]

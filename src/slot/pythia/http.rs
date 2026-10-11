@@ -46,6 +46,8 @@ struct Job {
     revise: bool,
     /// Drive Threadsnake (the Palimpsest profile) instead of the keyboard.
     palimpsest: bool,
+    /// The user's name in the history (mailbox #22); empty means "User".
+    user: String,
     cancel: Arc<AtomicBool>,
     /// The generation `start` gave this job; its events carry it.
     generation: u64,
@@ -83,9 +85,9 @@ struct Shared {
     busy: Arc<AtomicBool>,
     /// The guest's open pause, as the card last told it (P6).
     pause: Arc<Mutex<Option<super::Pause>>>,
-    /// Maddy's messages to the running session (P7), from the host only.
+    /// The user's messages to the running session (P7), from the host only.
     said: Interjections,
-    /// Maddy's pause (P7).
+    /// The user's take-over (P7).
     pause_switch: PauseSwitch,
 }
 
@@ -108,7 +110,7 @@ impl PauseSwitch {
 
 /// The host's handle for typing into a running session (design P7): the
 /// machine takes what's queued at its next Observe. Host-only: nothing on
-/// the bus reaches it, so guest code can't speak for Maddy.
+/// the bus reaches it, so guest code can't speak for the user.
 #[derive(Clone, Default)]
 pub struct Interjections(Arc<Mutex<std::collections::VecDeque<String>>>);
 
@@ -161,6 +163,8 @@ pub struct Http {
     revise: bool,
     /// The Palimpsest profile: EXEC/EVAL/STATE through the guest's driver.
     palimpsest: bool,
+    /// The user's name for the history (`with_user_name`).
+    user: String,
     /// The display mode of the next frame, kept with it once stored.
     next_mode: u8,
     /// Work for the network thread.
@@ -217,6 +221,7 @@ impl Http {
             reasoning: String::new(),
             revise: false,
             palimpsest: false,
+            user: String::new(),
             next_mode: 0,
             jobs,
             results,
@@ -252,6 +257,13 @@ impl Http {
     /// takes `lines`, each entered with RETURN, and there is a `wait`.
     pub fn with_line_mode(mut self) -> Self {
         self.line_mode = true;
+        self
+    }
+
+    /// What the user is called when they type into a session or take over
+    /// ("<name> says: ..."): a setting, never built in (mailbox #22).
+    pub fn with_user_name(mut self, name: impl Into<String>) -> Self {
+        self.user = name.into();
         self
     }
 
@@ -293,7 +305,7 @@ impl Http {
         self.shared.pause_switch.clone()
     }
 
-    /// Where the host queues Maddy's messages to the running session.
+    /// Where the host queues the user's messages to the running session.
     pub fn interjections(&self) -> Interjections {
         self.shared.said.clone()
     }
@@ -331,7 +343,7 @@ impl Http {
         self.generation += 1;
         let prompt = String::from_utf8_lossy(&std::mem::take(&mut self.prompt)).into_owned();
         let context = String::from_utf8_lossy(&std::mem::take(&mut self.context)).into_owned();
-        let _ = self.jobs.send(Job { model: self.model.clone(), max_tokens: self.max_tokens, max_steps: self.max_steps, listing: self.listing, line_mode: self.line_mode || self.listing, dma: self.dma, notes: self.notes.clone(), api_key: self.api_key.clone(), reasoning: self.reasoning.clone(), prompt, context, agent, revise: self.revise, palimpsest: self.palimpsest, cancel: self.cancel.clone(), generation: self.generation });
+        let _ = self.jobs.send(Job { model: self.model.clone(), max_tokens: self.max_tokens, max_steps: self.max_steps, listing: self.listing, line_mode: self.line_mode || self.listing, dma: self.dma, notes: self.notes.clone(), api_key: self.api_key.clone(), reasoning: self.reasoning.clone(), prompt, context, agent, revise: self.revise, palimpsest: self.palimpsest, user: self.user.clone(), cancel: self.cancel.clone(), generation: self.generation });
     }
 }
 
@@ -1070,7 +1082,7 @@ impl Env for HttpEnv<'_> {
 fn agent(url: &str, job: &Job, sh: &Shared, tx: &Out, results: &Receiver<(u8, u8, Vec<u8>)>) -> Result<(), String> {
     let cfg = Config {
         goal: job.prompt.clone(), context: job.context.clone(), max_steps: job.max_steps, max_tokens: job.max_tokens,
-        line_mode: job.line_mode, dma: job.dma, revise: job.revise, notes: job.notes.clone(),
+        line_mode: job.line_mode, dma: job.dma, revise: job.revise, notes: job.notes.clone(), user: job.user.clone(),
     };
     let mut env = HttpEnv { url, job, sh, tx, results };
     let mut m = Machine::new(cfg);
@@ -1442,7 +1454,7 @@ mod tests {
     fn the_system_prompt_is_one_core_plus_what_this_run_offers() {
         let job = |listing, line_mode, dma, notes: &str| Job {
             model: "m".into(), max_tokens: 1, max_steps: 1, listing, line_mode, dma, notes: notes.into(), api_key: String::new(), reasoning: String::new(),
-            prompt: String::new(), context: String::new(), agent: true, revise: false, palimpsest: false, cancel: Arc::default(), generation: 1,
+            prompt: String::new(), context: String::new(), agent: true, revise: false, palimpsest: false, user: String::new(), cancel: Arc::default(), generation: 1,
         };
         let plain = system_prompt(&job(false, true, false, ""));
         assert!(!plain.contains("do \"revise\""), "revision is opt-in");
@@ -1662,7 +1674,7 @@ mod tests {
     fn kill_while_awaiting_a_verdict_is_seen_within_one_poll() {
         let job = Job {
             model: "m".into(), max_tokens: 1, max_steps: 1, listing: false, line_mode: false, dma: false, notes: String::new(), api_key: String::new(),
-            reasoning: String::new(), prompt: String::new(), context: String::new(), agent: true, revise: false, palimpsest: false, cancel: Arc::default(), generation: 1,
+            reasoning: String::new(), prompt: String::new(), context: String::new(), agent: true, revise: false, palimpsest: false, user: String::new(), cancel: Arc::default(), generation: 1,
         };
         let sh = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default(), end: Arc::default(), busy: Arc::default(), pause: Arc::default(), said: Interjections::default(), pause_switch: PauseSwitch::default() };
         let (tx, events) = channel();

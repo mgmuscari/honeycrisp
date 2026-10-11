@@ -70,11 +70,11 @@ pub trait Env {
     /// The guest's open pause, as the card last heard (design P6): the one
     /// truth, never inferred.
     fn pause(&self) -> Option<crate::slot::pythia::Pause> { None }
-    /// What Maddy typed into the running session since the last call,
+    /// What the user typed into the running session since the last call,
     /// oldest first (design P7). Only the host can queue these; nothing on
     /// the bus reaches them.
     fn interjections(&mut self) -> Vec<String> { Vec::new() }
-    /// Maddy has paused the agent (design P7 (3)): checked where cancel
+    /// The user has paused the agent (design P7 (3)): checked where cancel
     /// is, so it stops at its next transition and calls no model.
     fn paused(&self) -> bool { false }
     /// The machine is holding for a pause (true), or has stopped (false):
@@ -84,7 +84,9 @@ pub trait Env {
 }
 
 /// What the history says after a pause, so the agent looks before acting.
-pub const TAKEOVER: &str = "Maddy took over between steps; look again";
+pub fn takeover_note(user: &str) -> String {
+    format!("{user} took over between steps; look again")
+}
 
 /// What a session is configured with, whatever the profile.
 #[derive(Clone, Debug, Default)]
@@ -103,6 +105,16 @@ pub struct Config {
     pub revise: bool,
     /// Per-program notes for the system prompt.
     pub notes: String,
+    /// What the user is called in the history ("<name> says: ..."):
+    /// configured, never built in (mailbox #22); empty means "User".
+    pub user: String,
+}
+
+impl Config {
+    /// The user's name as the history writes it.
+    pub fn user_name(&self) -> &str {
+        match self.user.trim() { "" => "User", n => n }
+    }
 }
 
 /// What the model is shown of the target this step.
@@ -254,17 +266,17 @@ impl Machine {
         Ok(())
     }
 
-    /// Paused: the keyboard and mouse are Maddy's until she resumes (or
+    /// Paused: the keyboard and mouse are the user's until they resume (or
     /// KILLs: Err). Nothing is proposed and no model is called meanwhile.
     fn hold(&mut self, env: &mut dyn Env) -> Result<(), String> {
-        self.go(env, State::Paused, "Maddy paused the agent");
+        self.go(env, State::Paused, "the user paused the agent");
         env.holding(true);
         while env.paused() && !env.cancelled() {
             env.sleep(WAIT_SLICE);
         }
         env.holding(false);
         if env.cancelled() { return Err("cancelled".into()); }
-        self.history.note(TAKEOVER);
+        self.history.note(takeover_note(self.cfg.user_name()));
         Ok(())
     }
 
@@ -287,9 +299,9 @@ impl Machine {
             let goal = self.goal.clone();
             self.history.compact(|old| env.summarize(&goal, old));
         }
-        // Maddy's words, ahead of the next model call; they spend no step.
+        // The user's words, ahead of the next model call; they spend no step.
         for m in env.interjections() {
-            let line = format!("Maddy says: {}", m.trim());
+            let line = format!("{} says: {}", self.cfg.user_name(), m.trim());
             env.panel(Kind::Info, line.clone());
             self.history.note(line);
         }
@@ -481,9 +493,9 @@ mod tests {
         /// Frames the looks see, one per look; the last one stays.
         frames: VecDeque<Frame>,
         looks: usize,
-        /// Maddy's messages, each typed once this many model calls are done.
+        /// The user's messages, each typed once this many model calls are done.
         interject: Vec<(usize, String)>,
-        /// Maddy pauses the agent when the n'th proposal is made...
+        /// The user pauses the agent when the n'th proposal is made...
         pause_at_proposal: Option<usize>,
         /// ...or once the n'th reply is given (while the model "thinks")...
         pause_at_reply: Option<usize>,
@@ -612,12 +624,26 @@ mod tests {
         assert_eq!(m.run(&mut env, &mut Keyboard::default()), Ok(()));
         assert_eq!(m.state, Done, "nothing cancelled");
         assert_eq!(m.steps, 3, "no step spent on it");
-        assert!(!env.asked[0].contains("Maddy says"), "{}", env.asked[0]);
+        assert!(!env.asked[0].contains(" says:"), "{}", env.asked[0]);
         let a = &env.asked[1];
-        assert_eq!(a.matches("Maddy says: try the menu").count(), 1, "{a}");
-        assert!(a.find("Maddy says: try the menu") < a.find("Maddy says: and hurry"), "in order: {a}");
-        assert_eq!(env.asked[2].matches("Maddy says: try the menu").count(), 1, "kept in the history, not delivered twice");
-        assert!(env.log.iter().any(|(k, t)| *k == Kind::Info && t == "Maddy says: try the menu"), "the panel shows it");
+        assert_eq!(a.matches("User says: try the menu").count(), 1, "the default name: {a}");
+        assert!(a.find("User says: try the menu") < a.find("User says: and hurry"), "in order: {a}");
+        assert_eq!(env.asked[2].matches("User says: try the menu").count(), 1, "kept in the history, not delivered twice");
+        assert!(env.log.iter().any(|(k, t)| *k == Kind::Info && t == "User says: try the menu"), "the panel shows it");
+    }
+
+    #[test]
+    fn the_users_name_is_configured_never_built_in() {
+        // Mailbox #22.
+        let mut env = Script::new(&[KEY_I, DONE]);
+        env.interject = vec![(1, "try the menu".into())];
+        env.pause_at_proposal = Some(1);
+        env.resume_at_sleep = Some(3);
+        let mut m = Machine::new(Config { user: "Ada".into(), ..cfg() });
+        assert_eq!(m.run(&mut env, &mut Keyboard::default()), Ok(()));
+        assert!(env.asked[1].contains("Ada says: try the menu"), "{}", env.asked[1]);
+        assert!(env.asked[1].contains("Ada took over between steps; look again"), "{}", env.asked[1]);
+        assert!(!env.asked[1].contains("User "), "{}", env.asked[1]);
     }
 
     #[test]
@@ -635,8 +661,8 @@ mod tests {
         assert_eq!(m.steps, 2, "the pause spends no step");
         assert!(path(&m).contains(&(Await, Paused)) && path(&m).contains(&(Paused, Observe)), "{:?}", m.transitions);
         let a = &env.asked[1];
-        assert_eq!(a.matches("Maddy took over between steps; look again").count(), 1, "{a}");
-        assert!(a.contains("Maddy says: I moved the window"), "what she typed meanwhile arrives at the resume: {a}");
+        assert_eq!(a.matches("User took over between steps; look again").count(), 1, "{a}");
+        assert!(a.contains("User says: I moved the window"), "what was typed meanwhile arrives at the resume: {a}");
         assert_eq!(m.state, Done);
     }
 
@@ -649,7 +675,7 @@ mod tests {
         assert_eq!(m.run(&mut env, &mut Keyboard::default()), Ok(()));
         assert!(env.proposals.is_empty(), "the decision was about a screen she then changed: {:?}", env.proposals);
         assert!(path(&m).contains(&(Think, Paused)), "{:?}", m.transitions);
-        assert!(env.asked[1].contains(TAKEOVER), "{}", env.asked[1]);
+        assert!(env.asked[1].contains("User took over between steps; look again"), "{}", env.asked[1]);
         assert_eq!(m.state, Done);
     }
 
