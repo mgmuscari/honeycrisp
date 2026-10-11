@@ -161,13 +161,16 @@ CPython's do (stopping where CPython stops).
 (`<class 'generator'>`), where CPython's are zip and enumerate objects;
 so are `map()`, `filter()` and `iter(f, sentinel)` always (CPython's:
 map, filter and callable_iterator objects). They are as lazy as
-CPython's, and check their arguments when made, as CPython's do.
+CPython's, and check their arguments when made, as CPython's do. Being
+generators, they have `send()`, `throw()` and `close()`; CPython's
+iterator objects have none of them (mailbox #48).
 Being Python, they cost about ten times a plain loop: `map()` over
 10,000 items takes 2,824 frames where a `for` loop doing the same work
 takes 275 (mailbox #84).
 
 Pinned by `tests/threadsnake/gen_drains.py`,
-`tests/threadsnake/gen_zip_type.py` and `tests/threadsnake/map_type.py`.
+`tests/threadsnake/gen_zip_type.py`, `tests/threadsnake/map_type.py` and
+`tests/threadsnake/map_throw.py`.
 
 ## No * or ** inside displays yet
 
