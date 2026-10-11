@@ -43,6 +43,7 @@ pub mod http;
 /// The agent loop as a state machine, and its keyboard targets.
 #[cfg(not(target_arch = "wasm32"))]
 pub mod machine;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod trajectory;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod profile;
