@@ -1673,6 +1673,21 @@ fn p6c_an_exception_handled_inside_a_finally_leaves_the_steer_going() {
     assert_eq!(er(&res, 8).repr, b"(9, ['k', 'f'])", "in a callee of it");
 }
 
+/// Reviewer on #70: retry of a frame paused inside an except body
+/// restarts it with the exception state of its entry. The token passes
+/// N's own cleanups first, which give back what the handler was handling,
+/// so a bare raise at the retried entry has nothing to re-raise.
+#[test]
+fn p6c_retry_from_inside_an_except_body_restores_the_handled_exception() {
+    let ev = vec![exec("def f(x):\n    if x:\n        raise\n    try:\n        1 // 0\n    except ZeroDivisionError:\n        return 1 // x\n"),
+        exec("r = f(0)"), exec_at(0, "x = 1"), steer(SteerAct::Retry, 0, ""), unwind()];
+    let (res, _, _) = steered(ev, 5);
+    assert_eq!(value(&res, 2), (0, honeycrisp::slot::pythia::PAUSED), "paused in the except body");
+    assert_eq!(value(&res, 4), (0, honeycrisp::slot::pythia::PAUSED), "the retried f raised again");
+    assert_eq!(er(&res, 4).error, b"RuntimeError: No active exception to reraise");
+    assert_eq!(er(&res, 5).error, b"RuntimeError: No active exception to reraise");
+}
+
 /// Mailbox #62, #63: a steer whose expression raises is NOT_APPLIED (b0 and
 /// b2: the pause stays open, nothing discarded, no finally run), its data
 /// the expression's error; a finally that returns in a discarded frame
