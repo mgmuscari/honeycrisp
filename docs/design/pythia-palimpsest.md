@@ -646,7 +646,8 @@ hooks in `unwind.s`, `vm.s`, `repl.s`, `gc.s`; the driver in
 held batch after it: mailbox #43, #44, #46, #49, #50, #51, #55).
 *Landing commit by commit (#64): at 7e675ec the batch was written but not
 committed. Committed so far: Gate 1 (6939fc3); hidden frames and #51
-(fac22a2). Until a commit names a line below, read that line as
+(fac22a2); a second pause in a steer's run (#44.1, the commit after
+b34879e). Until a commit names a line below, read that line as
 pending.*
 - **Where a pause may happen:** `px_agent` is the one test, used by
   `breakpoint()` and the CATCH filter. It holds in code an agent's EXEC

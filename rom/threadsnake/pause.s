@@ -316,8 +316,40 @@ px_pause_t:
         jml ts_serve_l          ; (unwind.s)
 @ret:   lda #$0000              ; (the steer's run is over: its context
         sta f:pz_mode           ; is parked again, and the driver's back)
-        lda #1                  ; (PAUSED, ExecResult)
+        jsr px_cap_line         ; (PAUSED, the ExecResult so far: the run's
+        stz t0                  ; output and the error's line, as the
+        stz t0+2                ; paused EXEC's RESULT has; mailbox #44)
+        jsr px_exres_err
+        lda #1
         jmp px_back
+
+; The error's line in cap_buf onto the capture, after its output
+; (py_errat: where it starts), as much as there's room for.
+; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
+px_cap_line:
+        jsr pc_len
+        sta f:py_errat
+        jsr pc_ptr
+        lda p2+2
+        beq @x
+        ldx #0
+@c:     cpx cap_n
+        bcs @x
+        ldy #4                  ; its length
+        lda [p2],y
+        cmp #PY_CAP
+        bcs @x
+        inc a
+        sta [p2],y
+        adc #5                  ; (carry clear: 6 + the old length)
+        tay
+        lda f:cap_buf,x
+        M8
+        sta [p2],y
+        M16
+        inx
+        bra @c
+@x:     rts
 
 ; The PAUSED note for the pause just opened: trigger, frames, the line
 ; and function of frame 0, the class and the message.

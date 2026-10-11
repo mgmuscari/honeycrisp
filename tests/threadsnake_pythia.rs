@@ -1040,6 +1040,59 @@ fn a_breakpoint_in_an_exec_pauses_and_continue_resumes_it() {
     assert_eq!(er(12).error, ZDIV);
 }
 
+/// Mailbox #44.1: continue into code that reaches breakpoint() again
+/// (a loop at the EXEC's top level, a comprehension, a sort's key) pauses
+/// again: the STEER's RESULT says PAUSED, with the output so far as its
+/// ExecResult; the next continue ends the EXEC, every breakpoint() gave
+/// None, and the session goes on.
+#[test]
+fn continue_into_a_second_breakpoint_pauses_again() {
+    for (code, want) in [("r = []\nfor i in range(2):\n    print(i)\n    r.append(breakpoint())", "[None, None]"),
+        ("r = [breakpoint() for i in range(2)]", "[None, None]"),
+        ("r = sorted([2, 1], key=lambda x: (breakpoint(), x)[1])", "[1, 2]")] {
+        let ev = [exec(code), cont(), cont(), eval("r"), eval("6 * 7")];
+        let (mut r, seen, pauses) = pausing(ev.into_iter().map(Event::Propose).collect(), "pythia().serve()");
+        run_until(&mut r, 6000, |_| results(&seen).len() >= 5);
+        let res: Vec<(u16, u8, u8, Vec<u8>)> = seen.lock().unwrap().iter().filter_map(|q| match q {
+            Request::Result { seq, verdict, value, data } => Some((*seq, *verdict, *value, data.clone())),
+            _ => None,
+        }).collect();
+        let er = |i: usize| ExecResult::decode(&res[i].3).unwrap_or_else(|| panic!("{code}: {i}: {:?}", res[i]));
+        assert_eq!((res[0].1, res[0].2), (0, honeycrisp::slot::pythia::PAUSED), "{code}");
+        assert_eq!((res[1].1, res[1].2), (0, honeycrisp::slot::pythia::PAUSED), "{code}: continue, then paused again");
+        assert_eq!(er(1).error, b"", "{code}: a breakpoint's pause has no error");
+        if code.contains("print") {
+            assert_eq!((er(0).output.as_slice(), er(1).output.as_slice()), (&b"0\n"[..], &b"1\n"[..]), "{code}");
+        }
+        assert_eq!((res[2].1, res[2].2, er(2)), (0, 0, ExecResult::default()), "{code}: continue to the end");
+        assert_eq!(er(3).repr, want.as_bytes(), "{code}");
+        assert_eq!(er(4).repr, b"42", "{code}: the session went on");
+        let p = pauses.lock().unwrap().clone();
+        assert_eq!(p.iter().map(|p| p.as_ref().map(|p| p.trigger)).collect::<Vec<_>>(), [Some(2), None, Some(2), None], "{code}");
+    }
+}
+
+/// Mailbox #50.3: the same outside a session, the debugger on: a program's
+/// loop reaches breakpoint() twice; F6's continue runs it on, it pauses
+/// again, and a second F6's continue finishes it with both Nones.
+#[test]
+fn a_programs_second_breakpoint_pauses_again() {
+    let (mut r, seen, pauses) = debugging(vec![Event::Propose(cont()), Event::Propose(cont())]);
+    run_program(&mut r, "r = []\nfor i in range(2):\n    r.append(breakpoint())\nprint(r)\n");
+    assert_eq!(pauses.lock().unwrap().len(), 1);
+    r.m.sys.slots[4].as_mut().unwrap().request_attach();
+    run_until(&mut r, 3000, |_| pauses.lock().unwrap().len() >= 3);
+    r.frames(30);
+    let tx = String::from_utf8_lossy(&r.m.sys.scc.b.tx).into_owned();
+    assert_eq!(tx.matches("Paused: breakpoint() in <module>, line 3").count(), 2, "{tx:?}");
+    r.m.sys.slots[4].as_mut().unwrap().request_attach();
+    run_until(&mut r, 3000, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
+    let tx = String::from_utf8_lossy(&r.m.sys.scc.b.tx).into_owned();
+    assert!(tx.ends_with("[None, None]\n>>> "), "{tx:?}");
+    assert_eq!(results(&seen).len(), 2);
+    assert_eq!(pauses.lock().unwrap().last(), Some(&None));
+}
+
 /// P6b (c), #16: Ctrl-C at a breakpoint() pause raises KeyboardInterrupt
 /// from the call: the frame's finally runs, then >>>.
 #[test]
