@@ -303,6 +303,24 @@ TS_STATE_END = st_arm + 2
         .assert mt_grid + MR_ROWS*MT_NAMES <= cp_kwtop, "the method grid runs into cp_kwn"
         .assert TS_STATE_END <= nm_text, "Tier 1's state runs into the name text"
         .assert nm_next + NM_MAX*2 <= lx_tok0, "the name chains run into Tier 1's state"
+; bank $00, $6000-$6A08: the REPL's line history (bridge.s getlnh, T4 U1):
+; a fixed ring outside the heap, which nothing else in the ROM uses, and
+; which no shadowing copies ($6000-$9FFF shadows only odd banks). Cleared
+; at ts_init (a reset), kept across errors and Ctrl-C. Palimpsest's code
+; reads it in emulation mode with DBR = 0; Threadsnake's, long.
+rh_ring    = $6000          ; RH_N slots of 256 bytes: a length, the line
+RH_N       = 10             ; (high bits set, as GETLN keeps it)
+rh_magic   = $6A00          ; RH_MAGIC once ts_init has set it up
+RH_MAGIC   = $4852
+rh_head    = $6A02          ; the slot the next line goes in
+rh_count   = $6A03          ; lines kept (to RH_N)
+rh_cur     = $6A04          ; while a line is read: how far back it is (0:
+                            ; the new line)
+rh_col     = $6A05          ; and the column it started at
+rh_t       = $6A06          ; scratch
+rh_r       = $6A07
+rh_t2      = $6A08
+        .assert rh_ring + RH_N*256 <= rh_magic && rh_t2 < $6A10, "the history ring's span"
 ; bank $04: bytecode being compiled, and its constants
 cp_code    = $040000        ; bytecode, to $04BFFF
 CP_CODE_END = $C000

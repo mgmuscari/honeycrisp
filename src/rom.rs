@@ -831,6 +831,84 @@ mod tests {
         assert_eq!(r.exec("x", 100).unwrap().text, "125\n");
     }
 
+    /// T4 U1: at >>> and ..., Up ($0B, KEYIN's $8B) recalls the lines
+    /// entered before, newest first, the last 10 kept; an Up past the
+    /// oldest stays on it; Down ($0A) goes forward, to an empty line past
+    /// the newest.
+    #[test]
+    fn repl_history_recalls_the_last_ten_lines_newest_first() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        for n in 1..=12 {
+            assert_eq!(r.exec(&n.to_string(), 100).unwrap().text, format!("{n}\n"));
+        }
+        assert_eq!(r.exec("\x0B", 100).unwrap().text, "12\n");
+        assert_eq!(r.exec(&"\x0B".repeat(10), 200).unwrap().text, "3\n");
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        for n in 1..=12 {
+            r.exec(&n.to_string(), 100).unwrap();
+        }
+        assert_eq!(r.exec(&"\x0B".repeat(11), 200).unwrap().text, "3\n", "an 11th Up stays on the oldest");
+        assert_eq!(r.exec("\x0B\x0B\x0B\x0A", 100).unwrap().text, "12\n"); // (3, 12, 11, then 12)
+        assert_eq!(r.exec("\x0B\x0A", 100).unwrap().text, "", "Down past the newest: an empty line");
+        assert_eq!(r.exec("\x0A\x0A2", 100).unwrap().text, "2\n", "Down at the new line does nothing");
+    }
+
+    /// A recalled line can be edited before Return, and runs as edited; the
+    /// screen shows only it, even over a longer line that wrapped.
+    #[test]
+    fn an_edited_recall_runs_as_edited() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        assert_eq!(r.exec("12", 100).unwrap().text, "12\n");
+        assert_eq!(r.exec("\x0B+1", 100).unwrap().text, "13\n");
+        assert_eq!(r.exec("\x0B\x08\x08\x08\x087", 100).unwrap().text, "7\n");
+        let long = format!("{}1", "1+".repeat(30)); // 61 characters: it wraps
+        assert_eq!(r.exec(&long, 200).unwrap().text, "31\n");
+        assert_eq!(r.exec("2", 100).unwrap().text, "2\n");
+        for k in [0x0B, 0x0B, 0x0A] {
+            r.press(k);
+        }
+        r.frames(20);
+        let s = crate::threadsnake::screen(&r.m);
+        let at = s.iter().rposition(|l| l.starts_with(">>> ")).unwrap();
+        assert_eq!(s[at].trim_end().trim_end_matches('`'), ">>> 2", "(` is the cursor) {s:#?}");
+        assert!(s[at + 1..].iter().all(|l| l.trim().is_empty()), "the long line's tail is erased: {s:#?}");
+        r.press(0x0B);
+        r.frames(10);
+        let s = crate::threadsnake::screen(&r.m);
+        let at = s.iter().rposition(|l| l.starts_with(">>> ")).unwrap();
+        assert_eq!(format!("{}{}", s[at], s[at + 1]).trim_end().trim_end_matches('`'), format!(">>> {long}"), "{s:#?}");
+        assert_eq!(r.exec("", 200).unwrap().text, "31\n");
+    }
+
+    /// Blank lines and immediate repeats aren't stored; a block's lines are
+    /// recalled one at a time; the ring survives an error and a Ctrl-C.
+    #[test]
+    fn history_survives_an_error_and_ctrl_c() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.exec("5", 100).unwrap();
+        r.exec("   ", 100).unwrap();
+        r.exec("5", 100).unwrap();
+        r.exec("6", 100).unwrap();
+        assert_eq!(r.exec("\x0B\x0B\x0B", 100).unwrap().text, "5\n");
+        assert_eq!(r.exec("1//0", 100).unwrap().text, "ZeroDivisionError: integer division or modulo by zero\n");
+        r.load_program("while True:\n    pass\n").unwrap();
+        for c in b"run()\r" {
+            r.press(*c);
+        }
+        r.frames(30);
+        r.press(3);
+        // (run(), 1//0, then 5)
+        assert_eq!(r.exec("\x0B\x0B\x0B", 100).unwrap().text, "KeyboardInterrupt\n>>> 5\n");
+        r.type_line("def f():");
+        r.type_line("    return 7");
+        assert_eq!(r.exec("", 100).unwrap().text, "... ... ", "(the block's prompts)");
+        assert_eq!(r.exec("\x0B", 100).unwrap().text, "IndentationError: unexpected indent\n", "a block's last line, alone");
+        r.type_line("\x0B\x0B"); // def f(): (the repeat wasn't stored)
+        r.type_line("\x0B\x0B"); // at ..., its body
+        assert_eq!(r.exec("", 100).unwrap().text, "... ... ");
+        assert_eq!(r.exec("f()", 100).unwrap().text, "7\n");
+    }
+
     /// F9: Ctrl-C stops a running program with KeyboardInterrupt, from the
     /// type-ahead queue (the agent's way) or the keyboard; the REPL and the
     /// program's globals survive.

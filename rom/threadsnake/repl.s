@@ -51,6 +51,10 @@ ts_init:
         jsr ts_puts
         jmp bi_monitor
 @ram:   jsr hp_init             ; (A: the RAM's banks)
+        lda #RH_MAGIC           ; an empty line history (bridge.s getlnh)
+        sta f:rh_magic
+        lda #$0000
+        sta f:rh_head           ; (and rh_count)
         lda #$0000              ; (no Pythia session)
         sta f:py_live
         sta f:py_inexec
