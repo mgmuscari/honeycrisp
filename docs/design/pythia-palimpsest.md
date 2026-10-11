@@ -362,6 +362,15 @@ actions exist:
   - Not offered for a generator frame or the base frame.
 - **Not offered:** "swallow the error and continue after the failing
   statement". That isn't well defined inside an expression.
+- **At a breakpoint pause** only `continue` (and Ctrl-C) apply in P6c:
+  `return`, `raise` and `retry` are NOT_OFFERED there ("not at a
+  breakpoint: use continue"), since there's no paused exception to be the
+  token (#56). Offering them later is an extension, not a change to this
+  door (#62).
+- **`<expr>` is evaluated in frame N before anything is discarded.** If it
+  raises, nothing happens: no frame is discarded, no `finally` runs, and
+  the pause stays open. The STEER's RESULT then has NOT_APPLIED (and
+  PAUSED) set, with the expression's error as its ExecResult (#62).
 
 Discarding frames uses T3's one unwinder, with a target frame. Generator
 frames among the discarded ones are finished by `vm_discard`. A steer
@@ -548,13 +557,18 @@ stack can be 900 deep; `GLOBALS` = `$FFFF`.
     `locals total u16` and `given u16`, then each given local's `name`,
     `type` and `repr`. `decode` takes exactly one.
   - 11 STEER: `act u8, frame16, len16, source`. Acts so far: 0 unwind,
-    1 continue. P6c adds return, raise and retry once the reviewer signs
-    off.
+    1 continue, 2 return, 3 raise, 4 retry (P6c; signed off in #56).
   - 12 CATCH: `len16 names`, the class names space-separated; empty
     clears the filter.
 - Triggers: 0 the agent's code, 1 uncaught at `>>>`, 2 `breakpoint()`,
   3 a catch filter.
-- RESULT value 1 = PAUSED, for EXEC, EVAL and STEER.
+- RESULT value is a bitset, for EXEC, EVAL and STEER (#62): b0 PAUSED (a
+  pause is open after this), b1 CANCELLED (a `finally` in a discarded
+  frame returned or broke out, so the steer didn't happen and the code
+  went on), b2 NOT_APPLIED (the steer's `<expr>` raised; nothing was
+  discarded; b0 is also set). They combine: a cancelled steer whose
+  code then pauses again is b0|b1 = 3. Value 1 keeps meaning PAUSED, so
+  P6a's answers are unchanged.
 - Driver refusals (a denied verdict's value): 4 NO_PAUSE, 5
   NO_SUCH_FRAME, 6 NOT_OFFERED, 7 NO_SUCH_CLASS (a CATCH naming
   something that isn't an exception class).
@@ -627,21 +641,54 @@ hooks in `unwind.s`, `vm.s`, `repl.s`, `gc.s`; the driver in
   on to its line, quietly). An error in the agent's code while a pause is
   open is that code's result.
 
-**As built: P6b's ROM side** (d5991ba, 6608690, 2318bf6, 5a90396).
+**As built: P6b's ROM side** (d5991ba, 6608690, 2318bf6, 5a90396; the
+held batch after it: mailbox #43, #44, #46, #49, #50, #51, #55).
 - **Where a pause may happen:** `px_agent` is the one test, used by
   `breakpoint()` and the CATCH filter. It holds in code an agent's EXEC
-  runs, or with no session and the card's DEBUG b0 on. Then `py_drv` is
-  0 and the boundary is the `>>>` statement's frame. Trigger (b) also
-  needs uncaught, the user's own Ctrl-C excepted, and is decided in
-  `ex_pausing` with `px_scan`, as (a) is.
+  runs, or with no session and the card's DEBUG b0 on, and writes
+  nothing. The boundary's caller comes from `px_drv`: `py_drv` inside an
+  agent's EXEC (`py_inexec`), else none, so the boundary is the `>>>`
+  statement's frame (a past session's `py_drv` is never read, #50.5).
+  Trigger (b) also needs uncaught, the user's own Ctrl-C excepted, and
+  is decided in `ex_pausing` with `px_scan`, as (a) is.
+- **Whose chain it is: `CX_DRV`.** The parked record's `CX_DRV` is the
+  one discriminator (#50.6): nonzero, an agent's chain (its EXEC's driver
+  frame); 0, a user's program paused outside a session. `px_pause_out`
+  zeroes it. `py_pause`'s fifth field, `py_steer`, `py_atprompt` and
+  `px_letgo` read it. (`px_paused` picks the in-session path by
+  `CX_INEXEC`, before that.)
+- **Hidden frames:** the driver's code is marked when `py_load` compiles
+  it (`TSF_DRIVER` → `CF_DRIVER` in CO_FLAGS). `px_hidden` is "the
+  prelude's name, or `CF_DRIVER`", for `breakpoint()`, the filter and
+  FRAMES' numbering; `px_scan` refuses a chain with driver code on the
+  way, so an error in the driver's own code never pauses (#43.2, #50.1).
+- **Gate 1** (#46): `bi_py` refuses every `<py>` call while
+  `py_agent_code` holds. An EXEC sets `py_inexec` only once its code is
+  compiled, so a compile error is the driver's to catch.
 - **`breakpoint()`:** parks the chain with the call's slot as its stack
   top. CX_EXC is 0, so the class and message are empty. `continue`
   pushes None there. Ctrl-C, or an EXEC's session ending, raises
   KeyboardInterrupt from the call (never pausing).
+- **A second pause in a steer's run** (continue into another
+  `breakpoint()`, or a fresh uncaught raise) gives the STEER `(PAUSED,
+  ExecResult)`: the run's output so far and the error's line, as the
+  paused EXEC's RESULT has (#44.1).
+- **Let go, not steered** (#43, #50.2): when the user's Ctrl-C or the
+  session's end (`done()`'s `<py>(15, 255, 0)`, `px_endunwind` at `>>>`)
+  lets an agent's pause go, `px_letgo` sets `py_stop`: the agent's code
+  stops hard, as after the user's Ctrl-C in an EXEC (#37), and a
+  breakpoint's KeyboardInterrupt is `EXF_HARD`. `vm_poll` checks
+  `py_stop` with no session too. A user's own program's pause keeps an
+  ordinary, catchable KeyboardInterrupt. The driver's own
+  KeyboardInterrupt line isn't printed when the session ends at a
+  breakpoint's pause, whose own prints after its finallys (#44.2).
+  Leaving an EXEC's code demotes only a hard TimeoutError (#55.1).
 - **CATCH:** `<py>(16, names)` sets a bit per class (`py_cmask`). A
   name that isn't a class is refused (reason 7). `ex_raise` checks the
   filter on fresh raises only (`px_filter`): a class or a base, once per
-  object (`EXF_FIRED`), never a hard stop or a MemoryError.
+  object (`EXF_FIRED`), never a hard stop or a MemoryError. The filter is
+  cleared at every session end (`py_detach`, `py_endsess`) and at a cold
+  start (#51), so it never fires outside a session.
 - **Outside a session:** the PAUSED note goes out with the card selected
   for the moment. Then come the Paused line and `px_wait`:
   - Ctrl-C lets it go (`px_endunwind`: the raise, or a breakpoint's
@@ -649,8 +696,9 @@ hooks in `unwind.s`, `vm.s`, `repl.s`, `gc.s`; the driver in
   - the card's attach starts `serve()` with the pause open.
   - A session that ends by `py_detach` (`pz_back`) waits again; any other
     way to `>>>` lets the pause go and closes it (#17).
-  - A steer answers with empty data, closes, ends the session
-    (`py_endsess`), and runs the program on (#15).
+  - A steer ends it through one routine, `px_steer_end`: the PAUSED
+    close, the STEER's RESULT (empty data), then CANCEL (#49, #50.4);
+    then the program runs on (#15).
   - `<py>(13)`'s fifth field says "outside", so the driver's EXEC at the
     globals and `done()` leave such a pause alone.
 
