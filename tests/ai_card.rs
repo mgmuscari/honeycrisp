@@ -1985,3 +1985,54 @@ fn p4_a_follow_up_session_attaches_again_after_the_first_ends() {
     let mut second = start_palimpsest(&mut m, 4, "is x still set?");
     assert_eq!(session(&mut m, &mut second), (true, Some(SessionEnd::Done("x is still 1.".into()))), "the follow-up's attach was taken and served");
 }
+
+/// Design P6, Verification 5 (a), through the real ROM and the Palimpsest
+/// profile (a scripted model): an EXEC calling f(0), where f divides by its
+/// argument, pauses; FRAMES lists f with x = 0 and <module>; EVAL x in
+/// frame 0 gives 0; unwind returns the ZeroDivisionError line; serve()
+/// carries on.
+#[test]
+fn p6a_an_agents_uncaught_error_pauses_and_the_agent_inspects_and_unwinds_it() {
+    let _serial = serial();
+    use honeycrisp::pythia_host::{killed, start_palimpsest, Attach};
+    use honeycrisp::slot::pythia::http::{Http, SessionEnd};
+    let reply = |d: &str, input: &[&str]| serde_json::json!({"thought": "t", "do": d, "input": input}).to_string();
+    let (url, got) = scripted_server(vec![
+        reply("exec", &["def f(x):", "    return 1 // x"]),
+        reply("exec", &["f(0)"]),
+        reply("frames", &[]),
+        reply("eval_in", &["0", "x"]),
+        reply("unwind", &[]),
+        reply("eval", &["6 * 7"]),
+        reply("done", &["f(0) divides by zero."]),
+    ]);
+    let http = Http::new(&url, "m").with_palimpsest();
+    let end = http.session_end();
+    let mut m = Machine::new(honeycrisp::rom::image().unwrap(), 18);
+    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http))));
+    m.reset();
+    let mut watch = start_palimpsest(&mut m, 4, "find out what f(0) does");
+    let t = std::time::Instant::now();
+    while end.lock().unwrap().is_none() {
+        assert!(t.elapsed().as_secs() < 90, "no end:\n{}", honeycrisp::threadsnake::screen(&m).join("\n"));
+        m.run_frame();
+        assert!(!killed(&mut m, 4));
+        assert_ne!(watch.tick(&mut m, 4), Attach::Abandoned);
+    }
+    assert_eq!(*end.lock().unwrap(), Some(SessionEnd::Done("f(0) divides by zero.".into())));
+    let asked: Vec<String> = got.try_iter().map(|b| b["messages"][1]["content"].as_str().unwrap_or_default().to_string()).collect();
+    assert_eq!(asked.len(), 7);
+    let a = &asked[2];
+    assert!(a.contains("exec \"f(0)\": raised ZeroDivisionError"), "{a}");
+    assert!(a.contains("and paused there"), "{a}");
+    assert!(a.contains("Paused: ZeroDivisionError"), "{a}");
+    let fr = &asked[3];
+    assert!(fr.contains("frames: ZeroDivisionError"), "{fr}");
+    assert!(fr.contains("  0 f, line 2"), "{fr}");
+    assert!(fr.contains("x: int = \"0\""), "{fr}");
+    assert!(fr.contains("<module>"), "{fr}");
+    assert!(asked[4].contains("eval in frame 0 x: = 0"), "{}", asked[4]);
+    assert!(asked[5].contains("unwind: raised ZeroDivisionError"), "{}", asked[5]);
+    assert!(!asked[5].contains("Paused:"), "{}", asked[5]);
+    assert!(asked[6].contains("eval 6 * 7: = 42"), "serve() carried on: {}", asked[6]);
+}
