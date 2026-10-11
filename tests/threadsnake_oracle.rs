@@ -344,6 +344,37 @@ fn every_frame_knows_its_line() {
     assert_eq!(lines, [3, 10, 13, 1], "f, g, <module>, and the >>> line that called run()");
 }
 
+/// Mailbox #26: line numbers are per statement (a pinned deviation): a
+/// call inside a display spanning lines reports the statement's first
+/// line, where CPython reports the call's.
+#[test]
+fn a_frame_line_is_its_statements_first() {
+    let img = honeycrisp::asm::assemble(honeycrisp::rom::SOURCE, honeycrisp::rom::ROM_BASE, honeycrisp::rom::ROM_SIZE, 0xFF).unwrap();
+    let sym = |s: &str| img.symbols[s];
+    let mut r = Repl::boot().unwrap();
+    r.load_program("x = 0\ny = [\n    1,\n    monitor(),\n]\n").unwrap();
+    for c in b"run()\r" {
+        r.press(*c);
+    }
+    r.frames(60);
+    let rd16 = |r: &mut Repl, a: u32| -> u32 { r.m.sys.read(a) as u32 | (r.m.sys.read(a + 1) as u32) << 8 };
+    let fp = peek32(&mut r, sym("ts_dp") + sym("vm_fp"));
+    let code = peek32(&mut r, fp + sym("FR_CODE"));
+    let off = peek32(&mut r, sym("ts_dp") + sym("vm_ip")) - code - rd16(&mut r, code + sym("CO_BC"));
+    let t = code + rd16(&mut r, code + sym("CO_LINES"));
+    let (n, mut line) = (rd16(&mut r, t), rd16(&mut r, t + 2));
+    let mut at = 0;
+    for i in 0..n {
+        let e = rd16(&mut r, t + 4 + 2 * i);
+        if at + (e & 0xFF) > off {
+            break;
+        }
+        at += e & 0xFF;
+        line = (line as i32 + (e >> 8) as u8 as i8 as i32) as u32;
+    }
+    assert_eq!(line, 2, "the statement's first line (CPython: 4)");
+}
+
 /// T3 U2: an uncaught error raised while another was handled (or with
 /// `raise ... from`) prints its own line alone; CPython's chain of
 /// "During handling..." is a pinned deviation (docs/threadsnake-

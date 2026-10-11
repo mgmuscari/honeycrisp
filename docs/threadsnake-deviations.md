@@ -205,6 +205,15 @@ error the corpus exercises (`tests/threadsnake/errors_*.py`), except:
   `a_chained_error_prints_one_line` (the oracle compares only the last
   line).
 
+## Line numbers are per statement
+
+A frame's line (what Pythia's FRAMES and PAUSED show, and an exception's
+traceback records) is the line its statement starts on. Inside a
+statement spanning lines, CPython reports the line of the part running:
+a call on line 4 of a list display begun on line 2 is line 4 there, line
+2 here. Pinned by `tests/threadsnake_oracle.rs`
+`a_frame_line_is_its_statements_first`.
+
 ## An exception's __traceback__ is None; a SyntaxError's str() is its message
 
 An exception's traceback is kept (the frames it went through, for

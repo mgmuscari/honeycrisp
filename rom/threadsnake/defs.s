@@ -278,10 +278,10 @@ cp_consts  = $04C000        ; constants, 4 bytes each, to $04FFFF
 ; built whole, up to the longest str there can be
 cap_buf    = $040000
 CAP_END    = HEAP_BANK_END - 16   ; = STR_MAX (objects.s)
-; ...and while an error's message is printed (exc.s), its text, kept
-; apart from the capture below it (int()'s ValueError reads a repr it
-; captured while it prints its message)
-ex_buf     = $04C000
+; ...and while an error's message is printed (exc.s), its text, up to
+; the longest str there can be (no capture runs then: int()'s ValueError
+; keeps the part of a repr it shows on the native stack meanwhile)
+ex_buf     = cap_buf
 EX_BUF_END = CAP_END
 HEAP_BANK  = $05            ; the heap: bank $05 up to the top of RAM
 HEAP_BANK_END = $FFFC       ; objects end at or below this in every bank

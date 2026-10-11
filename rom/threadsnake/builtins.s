@@ -1222,6 +1222,22 @@ in_bad: jsr ts_abandon
         ora #TSF_CAPTURE
         sta ts_flags
         jsr ts_print_repr
+        lda cap_n               ; its first 200 characters, onto the native
+        cmp #200                ; stack (last first): the message goes to
+        bcc @n                  ; ex_buf, which is cap_buf (defs.s)
+        lda #200
+@n:     tax
+@p:     dex
+        bmi @pd
+        lda f:cap_buf,x
+        and #$00FF
+        pha
+        bra @p
+@pd:    lda cap_n
+        cmp #200
+        bcc @cnt
+        lda #200
+@cnt:   pha                     ; (how many)
         jsr ts_err_begin        ; (the capture ends)
         ldx #s_intlit & $FFFF
         jsr ts_puts
@@ -1231,20 +1247,12 @@ in_bad: jsr ts_abandon
         jsr ts_putc
         lda #' '
         jsr ts_putc
-        lda cap_n
-        cmp #200
-        bcc @n
-        lda #200
-@n:     sta cap_n
-        ldx #$0000
-@l:     cpx cap_n
-        beq @x
-        lda f:cap_buf,x
-        and #$00FF
-        phx
-        jsr ts_putc
         plx
-        inx
+@l:     txa
+        beq @x
+        pla
+        jsr ts_putc
+        dex
         bra @l
 @x:     jmp ts_err_end
 
