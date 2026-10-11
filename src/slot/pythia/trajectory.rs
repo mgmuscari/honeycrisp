@@ -1,0 +1,193 @@
+//! The training log: each agent run as one JSONL file, for gathering runs
+//! into fine-tuning data. One line per record:
+//!
+//! - `start`: the run's goal, model and target.
+//! - `call`: one agent model call. `messages` is ready to train on:
+//!   system, user, and the assistant's answer exactly as the model gave it.
+//!   `reasoning` is its free-form thinking, if any; `image` names the PNG
+//!   it was shown, saved beside the log (`<run>/call-NNN.png`).
+//! - `summary`: a history compaction (the aged-out history and the summary).
+//! - `end`: how the run ended (Done, Failed, Interrupted) and why, so runs
+//!   can be filtered by outcome.
+//!
+//! The recorder is given only what the model saw and said: never the API
+//! key, which lives in the backend's job. Logging never stops an agent: the
+//! first write that fails is reported once and the log goes quiet.
+
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use serde_json::json;
+
+use super::http::{answer_text, frame_png};
+use super::machine::Trace;
+
+pub struct Recorder {
+    run: String,
+    dir: PathBuf,
+    out: Option<BufWriter<File>>,
+    model: String,
+    target: String,
+    calls: usize,
+}
+
+impl Recorder {
+    /// A new run's log, `<dir>/<run>.jsonl`; the directory is made if need be.
+    pub fn create(dir: &Path, model: &str, target: &str) -> std::io::Result<Self> {
+        std::fs::create_dir_all(dir)?;
+        let run = run_id();
+        let out = BufWriter::new(File::create(dir.join(format!("{run}.jsonl")))?);
+        Ok(Recorder { run, dir: dir.to_path_buf(), out: Some(out), model: model.into(), target: target.into(), calls: 0 })
+    }
+
+    pub fn path(&self) -> PathBuf {
+        self.dir.join(format!("{}.jsonl", self.run))
+    }
+
+    pub fn record(&mut self, t: &Trace) {
+        if self.out.is_none() { return; }
+        let line = match *t {
+            Trace::Start { goal, max_steps } => json!({
+                "type": "start", "run": self.run, "time": now(), "model": self.model, "target": self.target,
+                "goal": goal, "max_steps": max_steps, "honeycrisp": env!("CARGO_PKG_VERSION"),
+            }),
+            Trace::Call { step, system, user, frame, schema, content, reasoning } => {
+                self.calls += 1;
+                let image = frame.and_then(|(px, w, h)| {
+                    let rel = format!("{}/call-{:03}.png", self.run, self.calls);
+                    let path = self.dir.join(&rel);
+                    std::fs::create_dir_all(path.parent()?).ok()?;
+                    std::fs::write(&path, frame_png(px, *w, *h)).ok()?;
+                    Some(rel)
+                });
+                json!({
+                    "type": "call", "run": self.run, "time": now(), "step": step, "call": self.calls,
+                    "messages": [
+                        { "role": "system", "content": system },
+                        { "role": "user", "content": user },
+                        { "role": "assistant", "content": answer_text(content, reasoning) },
+                    ],
+                    "reasoning": if content.trim().is_empty() { "" } else { reasoning },
+                    "image": image,
+                    "schema": schema,
+                })
+            }
+            Trace::Summary { goal, old, summary } => json!({
+                "type": "summary", "run": self.run, "time": now(), "goal": goal, "history": old, "summary": summary,
+            }),
+            Trace::End { state, why, steps } => json!({
+                "type": "end", "run": self.run, "time": now(), "state": format!("{state:?}"), "why": why,
+                "steps": steps, "calls": self.calls,
+            }),
+        };
+        let ok = self.out.as_mut().is_some_and(|o| writeln!(o, "{line}").and_then(|_| o.flush()).is_ok());
+        if !ok {
+            eprintln!("[pythia] training log: can't write {}; logging stops for this run", self.path().display());
+            self.out = None;
+        }
+    }
+}
+
+/// `YYYYMMDD-HHMMSS-<pid>-<n>`: sortable, and unique within a process.
+fn run_id() -> String {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let t = now();
+    format!("{}{}{}-{}{}{}-{}-{}", &t[0..4], &t[5..7], &t[8..10], &t[11..13], &t[14..16], &t[17..19],
+        std::process::id(), N.fetch_add(1, Ordering::Relaxed))
+}
+
+/// UTC now, ISO 8601 to the second.
+fn now() -> String {
+    let s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    iso(s)
+}
+
+fn iso(secs: u64) -> String {
+    let (days, rem) = (secs / 86_400, secs % 86_400);
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3600, rem % 3600 / 60, rem % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::slot::pythia::machine::State;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("honeycrisp-trajectory-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    fn lines(path: &Path) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(path).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+    }
+
+    #[test]
+    fn a_run_is_one_jsonl_file_whose_calls_are_ready_to_train_on() {
+        let dir = temp_dir("run");
+        let mut r = Recorder::create(&dir, "some/model", "palimpsest").unwrap();
+        let schema = json!({ "type": "object" });
+        let frame = (vec![0x00FF_0000u32; 4], 2usize, 2usize);
+        r.record(&Trace::Start { goal: "print 42", max_steps: 40 });
+        r.record(&Trace::Call { step: 1, system: "SYS", user: "GOAL: print 42", frame: Some(&frame), schema: &schema,
+            content: r#"{"do":"exec","input":["print(42)"]}"#, reasoning: "think" });
+        // A model that put its whole answer in the reasoning field (LM Studio does).
+        r.record(&Trace::Call { step: 2, system: "SYS", user: "GOAL again", frame: None, schema: &schema,
+            content: "", reasoning: r#"{"do":"done","input":["42"]}"# });
+        r.record(&Trace::Summary { goal: "print 42", old: "step 1", summary: "printed" });
+        r.record(&Trace::End { state: State::Done, why: "42", steps: 2 });
+        let l = lines(&r.path());
+        assert_eq!(l.iter().map(|v| v["type"].as_str().unwrap()).collect::<Vec<_>>(), ["start", "call", "call", "summary", "end"]);
+        assert_eq!((l[0]["model"].as_str(), l[0]["target"].as_str(), l[0]["goal"].as_str()), (Some("some/model"), Some("palimpsest"), Some("print 42")));
+        assert_eq!(l[1]["messages"], json!([
+            { "role": "system", "content": "SYS" },
+            { "role": "user", "content": "GOAL: print 42" },
+            { "role": "assistant", "content": r#"{"do":"exec","input":["print(42)"]}"# },
+        ]));
+        assert_eq!(l[1]["reasoning"], "think");
+        assert_eq!(l[2]["messages"][2]["content"], r#"{"do":"done","input":["42"]}"#, "the answer, wherever the server put it");
+        assert_eq!(l[2]["reasoning"], "", "not counted twice");
+        // The frame shown is saved beside the log, as a PNG.
+        let img = l[1]["image"].as_str().unwrap();
+        assert!(std::fs::read(dir.join(img)).unwrap().starts_with(b"\x89PNG"), "{img}");
+        assert!(l[2]["image"].is_null());
+        assert_eq!((l[4]["state"].as_str(), l[4]["why"].as_str(), l[4]["steps"].as_u64(), l[4]["calls"].as_u64()), (Some("Done"), Some("42"), Some(2), Some(2)));
+        assert!(l.iter().all(|v| v["run"] == l[0]["run"]));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn two_runs_never_share_a_file() {
+        let dir = temp_dir("two");
+        let (a, b) = (Recorder::create(&dir, "m", "t").unwrap(), Recorder::create(&dir, "m", "t").unwrap());
+        assert_ne!(a.path(), b.path());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_log_that_cant_be_made_is_an_error_not_a_panic() {
+        let file = temp_dir("blocked");
+        std::fs::write(&file, b"a file where the directory would go").unwrap();
+        assert!(Recorder::create(&file, "m", "t").is_err());
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
+    fn times_are_utc_iso_8601() {
+        assert_eq!(iso(0), "1970-01-01T00:00:00Z");
+        assert_eq!(iso(951_782_400), "2000-02-29T00:00:00Z");
+        assert_eq!(iso(1_791_712_861), "2026-10-11T10:01:01Z"); // checked against Python's datetime
+    }
+}

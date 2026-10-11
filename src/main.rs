@@ -66,6 +66,9 @@ const USAGE: &str = "usage: honeycrisp [--rom FILE] [--disk FILE] [--disk2 FILE]
                     session or take over (default User)
   --agent-revise    let the agent revise its own goal (sharpen it, or aim at
                     a nearer target); the original stays in every prompt
+  --agent-log DIR   log each agent run for training: one JSONL file per run
+                    (every model call as chat messages, the frames shown
+                    beside it as PNGs); PYTHIA_LOG_DIR does the same
 
 Keys: F12 = Reset, Cmd = Open-Apple, Option = Option.
 F5 = KILL the agent: it stops at once and the keyboard and mouse are yours (the card stays dead until F12).
@@ -103,6 +106,7 @@ struct Args {
     agent_notes: Option<String>,
     /// What the agent's history calls the user (mailbox #22).
     agent_user: Option<String>,
+    agent_log: Option<String>,
     crt: honeycrisp::crt::Monitor,
     crt_age: honeycrisp::crt::Age,
     crt_faults: Vec<(honeycrisp::crt::Fault, f32)>,
@@ -113,8 +117,18 @@ struct Args {
     adb_rom: Option<String>,
 }
 
+/// The training log's directory: `--agent-log` wins over PYTHIA_LOG_DIR; a
+/// leading `~/` is the home directory. None: no log.
+fn log_dir(flag: Option<&str>, env: Option<&str>) -> Option<std::path::PathBuf> {
+    let d = flag.or(env).map(str::trim).filter(|d| !d.is_empty())?;
+    match (d.strip_prefix("~/"), std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) => Some(std::path::Path::new(&home).join(rest)),
+        _ => Some(d.into()),
+    }
+}
+
 fn parse_args() -> Result<Args, String> {
-    let mut a = Args { rom: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None, writeback: false, joystick: false, pythia: false, agent: None, agent_steps: 40, agent_dma: false, agent_revise: false, agent_keyboard: false, agent_palimpsest: false, agent_debug: false, agent_notes: None, agent_user: None, crt: Default::default(), crt_age: Default::default(), crt_faults: Vec::new(), audio_faults: Vec::new(), board: None, fullscreen: false, self_test: false, adb_rom: None };
+    let mut a = Args { rom: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None, writeback: false, joystick: false, pythia: false, agent: None, agent_steps: 40, agent_dma: false, agent_revise: false, agent_keyboard: false, agent_palimpsest: false, agent_debug: false, agent_notes: None, agent_user: None, agent_log: None, crt: Default::default(), crt_age: Default::default(), crt_faults: Vec::new(), audio_faults: Vec::new(), board: None, fullscreen: false, self_test: false, adb_rom: None };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         let mut val = || it.next().ok_or(format!("{arg} needs a value"));
@@ -138,6 +152,7 @@ fn parse_args() -> Result<Args, String> {
             "--agent-debug" => { a.agent_debug = true; a.agent_palimpsest = true; a.pythia = true; }
             "--agent-notes" => a.agent_notes = Some(val()?),
             "--agent-user" => a.agent_user = Some(val()?),
+            "--agent-log" => a.agent_log = Some(val()?),
             "--fullscreen" => a.fullscreen = true,
             "--self-test" => a.self_test = true,
             "--adb-rom" => a.adb_rom = Some(val()?),
@@ -529,6 +544,10 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
         if args.agent_dma { backend = backend.with_dma(); }
         if args.agent_revise { backend = backend.with_goal_revision(); }
         if let Some(name) = &args.agent_user { backend = backend.with_user_name(name.clone()); }
+        if let Some(dir) = log_dir(args.agent_log.as_deref(), std::env::var("PYTHIA_LOG_DIR").ok().as_deref()) {
+            eprintln!("[pythia] logging agent runs for training to {}", dir.display());
+            backend = backend.with_log_dir(dir);
+        }
         if let Some(path) = &args.agent_notes {
             let notes = std::fs::read_to_string(path).map_err(|e| format!("--agent-notes {path}: {e}"))?;
             backend = backend.with_notes(notes);
@@ -1022,6 +1041,16 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_training_log_dir_comes_from_the_flag_else_the_environment() {
+        assert_eq!(log_dir(None, None), None, "off unless asked for");
+        assert_eq!(log_dir(Some("/a"), Some("/b")), Some("/a".into()), "the flag wins");
+        assert_eq!(log_dir(None, Some("/b")), Some("/b".into()));
+        assert_eq!(log_dir(None, Some("  ")), None, "an empty setting is no log");
+        let home = std::env::var("HOME").unwrap();
+        assert_eq!(log_dir(Some("~/runs"), None), Some(std::path::Path::new(&home).join("runs")));
+    }
 
     #[test]
     fn a_focused_window_passes_its_modifiers_on_macos() {

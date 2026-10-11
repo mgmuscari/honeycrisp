@@ -48,6 +48,8 @@ struct Job {
     palimpsest: bool,
     /// The user's name in the history (mailbox #22); empty means "User".
     user: String,
+    /// Where each agent run's training log goes (`trajectory.rs`), if anywhere.
+    log_dir: Option<std::path::PathBuf>,
     cancel: Arc<AtomicBool>,
     /// The generation `start` gave this job; its events carry it.
     generation: u64,
@@ -166,6 +168,8 @@ pub struct Http {
     palimpsest: bool,
     /// The user's name for the history (`with_user_name`).
     user: String,
+    /// The training log's directory (`with_log_dir`).
+    log_dir: Option<std::path::PathBuf>,
     /// The display mode of the next frame, kept with it once stored.
     next_mode: u8,
     /// Work for the network thread.
@@ -223,6 +227,7 @@ impl Http {
             revise: false,
             palimpsest: false,
             user: String::new(),
+            log_dir: None,
             next_mode: 0,
             jobs,
             results,
@@ -332,6 +337,13 @@ impl Http {
         self
     }
 
+    /// Log each agent run for training (`trajectory.rs`): one JSONL file per
+    /// run in `dir`, with the frames it was shown beside it.
+    pub fn with_log_dir(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
+        self.log_dir = Some(dir.into());
+        self
+    }
+
     /// Cap on agent-loop steps before it gives up.
     pub fn with_max_steps(mut self, n: usize) -> Self {
         self.max_steps = n;
@@ -345,7 +357,7 @@ impl Http {
         // Through the card: the guest's bytes, as every one is (mailbox #32).
         let prompt = super::guest_lines(&std::mem::take(&mut self.prompt));
         let context = super::guest_lines(&std::mem::take(&mut self.context));
-        let _ = self.jobs.send(Job { model: self.model.clone(), max_tokens: self.max_tokens, max_steps: self.max_steps, listing: self.listing, line_mode: self.line_mode || self.listing, dma: self.dma, notes: self.notes.clone(), api_key: self.api_key.clone(), reasoning: self.reasoning.clone(), prompt, context, agent, revise: self.revise, palimpsest: self.palimpsest, user: self.user.clone(), cancel: self.cancel.clone(), generation: self.generation });
+        let _ = self.jobs.send(Job { model: self.model.clone(), max_tokens: self.max_tokens, max_steps: self.max_steps, listing: self.listing, line_mode: self.line_mode || self.listing, dma: self.dma, notes: self.notes.clone(), api_key: self.api_key.clone(), reasoning: self.reasoning.clone(), prompt, context, agent, revise: self.revise, palimpsest: self.palimpsest, user: self.user.clone(), log_dir: self.log_dir.clone(), cancel: self.cancel.clone(), generation: self.generation });
     }
 }
 
@@ -1025,6 +1037,8 @@ struct HttpEnv<'a> {
     sh: &'a Shared,
     tx: &'a Out,
     results: &'a Receiver<(u8, u8, Vec<u8>)>,
+    /// This run's training log, when the backend has a log directory.
+    log: Option<super::trajectory::Recorder>,
 }
 
 impl Env for HttpEnv<'_> {
@@ -1068,6 +1082,10 @@ impl Env for HttpEnv<'_> {
 
     fn holding(&mut self, on: bool) { self.sh.take_over.hold(on) }
 
+    fn trace(&mut self, t: super::machine::Trace) {
+        if let Some(r) = self.log.as_mut() { r.record(&t); }
+    }
+
     fn sleep(&mut self, d: Duration) {
         // In slices: KILL beats a long wait.
         let t = std::time::Instant::now();
@@ -1098,7 +1116,12 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Out, results: &Receiver<(u8, u8
         goal: job.prompt.clone(), context: job.context.clone(), max_steps: job.max_steps, max_tokens: job.max_tokens,
         line_mode: job.line_mode, dma: job.dma, revise: job.revise, notes: job.notes.clone(), user: job.user.clone(),
     };
-    let mut env = HttpEnv { url, job, sh, tx, results };
+    let target = if job.palimpsest { "palimpsest" } else if job.listing { "applesoft" } else { "keyboard" };
+    let log = job.log_dir.as_deref().and_then(|dir| match super::trajectory::Recorder::create(dir, &job.model, target) {
+        Ok(r) => { eprintln!("[pythia] training log: {}", r.path().display()); Some(r) }
+        Err(e) => { eprintln!("[pythia] training log: can't create one in {}: {e}; this run isn't logged", dir.display()); None }
+    });
+    let mut env = HttpEnv { url, job, sh, tx, results, log };
     let mut m = Machine::new(cfg);
     let r = if job.palimpsest {
         m.run(&mut env, &mut super::palimpsest::Palimpsest::new(sh.vision.load(Ordering::Relaxed)))
@@ -1118,7 +1141,7 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Out, results: &Receiver<(u8, u8
 }
 
 /// The frame as the display shows it: each scanline twice (4:3 aspect).
-fn frame_png(px: &[u32], w: usize, h: usize) -> Vec<u8> {
+pub(super) fn frame_png(px: &[u32], w: usize, h: usize) -> Vec<u8> {
     let doubled: Vec<u32> = px.chunks(w).flat_map(|row| row.iter().chain(row.iter()).copied().collect::<Vec<_>>()).collect();
     png(&doubled, w, 2 * h)
 }
@@ -1487,7 +1510,7 @@ mod tests {
     fn the_system_prompt_is_one_core_plus_what_this_run_offers() {
         let job = |listing, line_mode, dma, notes: &str| Job {
             model: "m".into(), max_tokens: 1, max_steps: 1, listing, line_mode, dma, notes: notes.into(), api_key: String::new(), reasoning: String::new(),
-            prompt: String::new(), context: String::new(), agent: true, revise: false, palimpsest: false, user: String::new(), cancel: Arc::default(), generation: 1,
+            prompt: String::new(), context: String::new(), agent: true, revise: false, palimpsest: false, user: String::new(), log_dir: None, cancel: Arc::default(), generation: 1,
         };
         let plain = system_prompt(&job(false, true, false, ""));
         assert!(!plain.contains("do \"revise\""), "revision is opt-in");
@@ -1713,13 +1736,13 @@ mod tests {
     fn kill_while_awaiting_a_verdict_is_seen_within_one_poll() {
         let job = Job {
             model: "m".into(), max_tokens: 1, max_steps: 1, listing: false, line_mode: false, dma: false, notes: String::new(), api_key: String::new(),
-            reasoning: String::new(), prompt: String::new(), context: String::new(), agent: true, revise: false, palimpsest: false, user: String::new(), cancel: Arc::default(), generation: 1,
+            reasoning: String::new(), prompt: String::new(), context: String::new(), agent: true, revise: false, palimpsest: false, user: String::new(), log_dir: None, cancel: Arc::default(), generation: 1,
         };
         let sh = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default(), end: Arc::default(), busy: Arc::default(), pause: Arc::default(), said: Interjections::default(), take_over: TakeOver::default() };
         let (tx, events) = channel();
         let tx = Out { tx, generation: 1 };
         let (_verdicts, results) = channel();
-        let mut env = HttpEnv { url: "http://127.0.0.1:9/v1", job: &job, sh: &sh, tx: &tx, results: &results };
+        let mut env = HttpEnv { url: "http://127.0.0.1:9/v1", job: &job, sh: &sh, tx: &tx, results: &results, log: None };
         let cancel = job.cancel.clone();
         let killer = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(100)); cancel.store(true, Ordering::Relaxed); });
         let t = std::time::Instant::now();
