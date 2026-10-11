@@ -59,6 +59,9 @@ cp_compile:
         jsr lx_init
         stz cu_code0
         stz cu_code
+        lda #CP_CODE_END        ; no line marks (cp_line)
+        sta f:ln_top
+        sta f:ln_base
         lda #cp_consts & $FFFF
         sta cu_k0
         stz cu_nk
@@ -93,7 +96,8 @@ cp_compile:
         bne @ev
         jsr lx_next
         bra @nl
-@ev:    lda f:cp_pyflag         ; a Pythia EVAL: repr(<expr>), inside the (T3-HOOK)
+@ev:    jsr cp_line             ; (its line)
+        lda f:cp_pyflag         ; a Pythia EVAL: repr(<expr>), inside the (T3-HOOK)
         beq @evx0               ; window (an error in the repr is its
         lda #C_BUILTIN+4*BI_REPR ; result too: mailbox #52)
         sta t0
@@ -139,6 +143,7 @@ cp_compile:
 ; Entry A16 I16; exit A16 I16.
 cp_stmt:
         jsr cp_stack_check
+        jsr cp_line
         lda tk
         cmp #T_KW+KW_IF
         bne @k1
@@ -244,6 +249,7 @@ s_online: .byte " on line ",0
 ; One simple statement.
 ; Entry A16 I16; exit A16 I16.
 cp_simple:
+        jsr cp_line
         lda tk
         cmp #T_KW+KW_PASS
         bne @nopass
@@ -1025,6 +1031,7 @@ cp_if:
         bne @else
         lda #CP_SK_ELIF
         jsr cp_header
+        jsr cp_line
         bra @cond
 @else:  lda #CP_SK_ELSE
         jsr cp_header
@@ -3877,8 +3884,11 @@ cp_add_local:
 ; Emit the byte in A.
 ; Entry A16 I16; exit A16 I16. A preserved, X clobbered.
 cp_emit:
-        ldx cu_code
-        cpx #CP_CODE_END
+        ldx cu_code             ; (the line marks are above it: cp_line)
+        pha
+        txa
+        cmp f:ln_top
+        pla
         bcc @fits
         jmp cp_toolong
 @fits:
@@ -3887,6 +3897,44 @@ cp_emit:
         M16
         inc cu_code
         rts
+
+; Mark that the code from here on is line lx_tokl's, for the unit's line
+; table (cp_finish): a stack of marks (code offset, line) down from
+; CP_CODE_END (ln_top; each unit's from ln_base[cp_lvl]). Nothing new
+; when the unit's last mark has that line; a last mark with no code
+; after it takes the new line instead.
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+cp_line:
+        lda f:cp_lvl
+        asl a
+        tax
+        lda f:ln_base,x
+        cmp f:ln_top
+        beq @push               ; none yet in this unit
+        lda f:ln_top
+        tax
+        lda f:(cp_code & $FF0000)+2,x
+        cmp f:lx_tokl
+        beq @x                  ; the same line
+        lda f:cp_code & $FF0000,x
+        cmp cu_code
+        bne @push
+        lda f:lx_tokl           ; no code since: this line instead
+        sta f:(cp_code & $FF0000)+2,x
+@x:     rts
+@push:  lda f:ln_top
+        sec
+        sbc #4
+        cmp cu_code             ; (room above the code?)
+        bcc @full
+        sta f:ln_top
+        tax
+        lda cu_code
+        sta f:cp_code & $FF0000,x
+        lda f:lx_tokl
+        sta f:(cp_code & $FF0000)+2,x
+        rts
+@full:  jmp cp_toolong
 
 ; Emit opcode A with the 16-bit operand X. Returns A = where the operand is.
 ; Entry A16 I16; exit A16 I16. X clobbered.
@@ -4190,6 +4238,11 @@ cp_unit_push:
         sta p2
         lda #^cp_units
         sta p2+2
+        lda f:cp_lvl            ; its line marks start here (cp_line)
+        asl a
+        tax
+        lda f:ln_top
+        sta f:ln_base,x
         ldx #$0000
 @l:     txy
         lda cu_first,x
@@ -4233,12 +4286,128 @@ cp_unit_push:
         sta cu_cont
         lda #CU_FUNC
         sta cu_kind
+        jmp cp_line             ; (its first line: the def's, a lambda's)
+
+; The unit's line table (CO_LINES, from its marks: cp_line): with A = 0,
+; A = its size in bytes; with A = 1, it is also written at [p2]. An
+; offset step over 255 takes steps of 255 first; a line step past a
+; signed byte takes steps with no offset after.
+; Entry A16 I16; exit A16 I16. A, X, Y, t0-t3, m0, m1 clobbered.
+cp_lines:
+        sta m0                  ; 0: count, 1: write too
+        stz t2                  ; entries so far
+        stz t0                  ; the offset so far
+        lda f:cp_lvl
+        asl a
+        tax
+        lda f:ln_base,x
+        sta t3                  ; the next mark is just below t3
+        cmp f:ln_top
+        bne @first
+        lda f:lx_tokl           ; no marks: one line for all
+        bra @fl
+@first: sec
+        sbc #4
+        tax
+        lda f:(cp_code & $FF0000)+2,x
+@fl:    sta t1                  ; the line so far: the first
+        ldx m0
+        beq @m
+        ldy #2
+        sta [p2],y
+@m:     ldy t2                  ; (Y: where the next entry goes)
+        tya
+        asl a
+        adc #4
+        tay
+        lda t3
+        cmp f:ln_top
+        beq @end
+        sec
+        sbc #4
+        sta t3
+        tax
+        lda f:cp_code & $FF0000,x
+        sec
+        sbc cu_code0
+        pha                     ; (its offset)
+        sec
+        sbc t0
+        sta m1                  ; the offset's step
+        pla
+        sta t0
+        lda f:(cp_code & $FF0000)+2,x
+        pha
+        sec
+        sbc t1
+        sta m1+2                ; the line's step (signed)
+        pla
+        sta t1
+@off:   lda m1                  ; steps of 255 first, the line kept
+        cmp #256
+        bcc @ln
+        sbc #255
+        sta m1
+        lda #$00FF
+        jsr @ent
+        bra @off
+@ln:    jsr @clamp              ; the offset's rest, the line's first part
+        xba
+        ora m1
+        jsr @ent
+@more:  lda m1+2                ; the line's rest, at no offset
+        beq @m
+        jsr @clamp
+        xba
+        jsr @ent
+        bra @more
+@end:   ldx m0
+        beq @size
+        lda t2
+        sta [p2]
+@size:  lda t2
+        asl a
+        clc
+        adc #4
+        rts
+; An entry A at Y.
+@ent:   ldx m0
+        beq @cnt
+        sta [p2],y
+@cnt:   iny
+        iny
+        inc t2
+        rts
+; A = the part of the line step m1+2 that fits a signed byte (as a
+; byte), taken from it.
+@clamp: lda m1+2
+        cmp #$8000
+        bcs @cneg
+        cmp #128
+        bcc @cfit
+        lda #127
+        bra @cfit
+@cneg:  cmp #$FF80
+        bcs @cfit
+        lda #$FF80
+@cfit:  pha
+        eor #$FFFF
+        sec
+        adc m1+2
+        sta m1+2
+        pla
+        and #$00FF
         rts
 
 ; Back to the saved unit.
 ; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
 cp_unit_pop:
         jsr cp_kr_clear         ; (the nested unit's code is gone)
+        lda f:cp_lvl            ; (and its line marks)
+        asl a
+        tax
+        lda f:ln_base,x
+        sta f:ln_top
         lda f:cp_lvl
         dec a
         sta f:cp_lvl
@@ -4288,12 +4457,19 @@ cp_finish:
         adc f:cp_nc
         adc #CO_CONSTS
         sta cp_t
+        lda #0                  ; the line table's size
+        jsr cp_lines
+        sta f:ln_n
         lda cu_code
         sec
         sbc cu_code0
         sta cp_n                ; bytecode length
         clc
         adc cp_t
+        bcs @big2
+        adc f:ln_n              ; then the line table, and the exception
+        bcs @big2               ; table (its count: none yet)
+        adc #2
         bcs @big2
         adc #3
         bcs @big2
@@ -4448,6 +4624,26 @@ cp_finish:
         sta p1+2
         lda cp_n
         jsl ts_copy_l
+        lda cp_t                ; the line table, after the bytecode
+        clc
+        adc cp_n
+        ldy #CO_LINES
+        sta [p0],y
+        clc
+        adc p0
+        sta p2
+        lda p0+2
+        sta p2+2
+        lda #1
+        jsr cp_lines
+        clc                     ; the exception table, after it: empty
+        ldy #CO_LINES
+        adc [p0],y
+        ldy #CO_EXTAB
+        sta [p0],y
+        tay
+        lda #$0000
+        sta [p0],y
         rts
 @big:   jmp cp_toolong
 

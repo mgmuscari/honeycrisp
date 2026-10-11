@@ -250,6 +250,17 @@ it, not a second mechanism.
   - TS_BC_VERSION goes up; bytecode is private until T6.
   - Measure what it costs in ROM, in heap per code object and in compile
     time, and put the numbers in the commit.
+  - As built: CO_LINES and CO_EXTAB (U2's exception table, empty until
+    then) in the header, CO_CONSTS 24 to 28; the line table after the
+    bytecode: its entries, the first line, then per entry the offset's
+    step (u8) and the line's (s8). The compiler marks each statement's
+    start (and each `elif`) on a stack down from `cp_code`'s end, one
+    unit's after another's; `cp_finish` turns a unit's marks into its
+    table. A frame's line: the running one's at `vm_ip`, the others' at
+    FR_IP less one (a return address is the call's next byte). Cost:
+    `$FD` +413 bytes; per code object 10 bytes plus 2 per line; compile
+    time +4% on 4,097 constants (759 to 791 frames), +3% on 1,000 lines
+    (567 to 583); boot 51 to 52 frames; running code unchanged.
 - **U2. try/except/else/finally, raise, raise … from, bare raise,
   assert.** It's built on CPython 3.11-style static exception tables, not a
   runtime block stack (mailbox #19, the reviewer's conditions):

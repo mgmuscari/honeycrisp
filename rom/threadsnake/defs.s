@@ -216,7 +216,14 @@ ex_arg     = ex_mem + 4             ; an error's args[0] when it isn't the
                                     ; message's text (KeyError's key,
                                     ; StopIteration's value; 0: none)
 EXR_N      = 2
-TS_STATE_END = ex_roots + EXR_N*4
+ln_top     = ex_roots + EXR_N*4     ; compiler.s cp_line: the line marks, a
+                                    ; stack down from CP_CODE_END in bank 4
+                                    ; (code offset, line: 4 bytes each), the
+                                    ; code below them; where they end,
+ln_base    = ln_top + 2             ; and per unit (cp_lvl) where its start
+LN_UNITS   = 53                     ; (the module and 52 nested units)
+ln_n       = ln_base + LN_UNITS*2   ; cp_finish: the line table's size
+TS_STATE_END = ln_n + 2
         .assert mt_grid + MR_ROWS*MT_NAMES <= cp_kwtop, "the method grid runs into cp_kwn"
         .assert TS_STATE_END <= nm_text, "Tier 1's state runs into the name text"
         .assert nm_next + NM_MAX*2 <= lx_tok0, "the name chains run into Tier 1's state"
@@ -414,10 +421,18 @@ CO_NQUAL   = 20             ; the enclosing functions' names (2 bytes
                             ; each): its __qualname__
 CO_POSONLY = 21             ; positional-only parameters (the first ones)
 CO_BCLEN   = 22             ; the bytecode's length
-CO_CONSTS  = 24             ; then: the constants (4 bytes each), the
+CO_LINES   = 24             ; where its line table is (after the bytecode):
+                            ; its entries (2), the first line (2), then per
+                            ; entry the bytecode offset's step (u8) and the
+                            ; line's (s8): from there on, that line
+CO_EXTAB   = 26             ; where its exception table is (after the line
+                            ; table): its entries (2), then 8 bytes each
+                            ; (T3 U2; none before)
+CO_CONSTS  = 28             ; then: the constants (4 bytes each), the
                             ; local names (2), the qualname's (2), the free
-                            ; variables (4), the cells (2), the bytecode
-TS_BC_VERSION = 2
+                            ; variables (4), the cells (2), the bytecode,
+                            ; the line table, the exception table
+TS_BC_VERSION = 3
 CO_SPARE   = 2              ; cells a frame's stack has past its deepest
                             ; (cp_finish): a callee shifted under its
                             ; arguments (mt_call_bound, gens.s gen_opcall)

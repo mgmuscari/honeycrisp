@@ -297,3 +297,49 @@ fn some_syntax_errors_word_for_word() {
         assert_eq!(got, format!("{line}\n"), "{src:?}");
     }
 }
+
+/// T3 U1b: each code object carries a line table (CO_LINES: entries,
+/// first line, then per entry the bytecode offset's step and the line's,
+/// signed), so the line a frame stands at can be found: here, frames
+/// stopped in monitor(), the running one at vm_ip, the rest at their
+/// saved FR_IP (a return address: the call's last byte).
+#[test]
+fn every_frame_knows_its_line() {
+    let img = honeycrisp::asm::assemble(honeycrisp::rom::SOURCE, honeycrisp::rom::ROM_BASE, honeycrisp::rom::ROM_SIZE, 0xFF).unwrap();
+    let sym = |s: &str| img.symbols[s];
+    let dp = sym("ts_dp");
+    let mut r = Repl::boot().unwrap();
+    let prog = "def f(x):\n    y = x + 1\n    monitor()\n    return y\n\ndef g():\n    z = 0\n\n\n    return f(\n        z)\n\ng()\n";
+    r.load_program(prog).unwrap();
+    for c in b"run()\r" {
+        r.press(*c);
+    }
+    r.frames(60);
+    let rd16 = |r: &mut Repl, a: u32| -> u32 { r.m.sys.read(a) as u32 | (r.m.sys.read(a + 1) as u32) << 8 };
+    let line_at = |r: &mut Repl, code: u32, off: u32| -> u32 {
+        let t = code + rd16(r, code + sym("CO_LINES"));
+        let (n, mut line) = (rd16(r, t), rd16(r, t + 2));
+        let mut at = 0;
+        for i in 0..n {
+            let e = rd16(r, t + 4 + 2 * i);
+            if at + (e & 0xFF) > off {
+                break;
+            }
+            at += e & 0xFF;
+            line = (line as i32 + (e >> 8) as u8 as i8 as i32) as u32;
+        }
+        line
+    };
+    let mut fp = peek32(&mut r, dp + sym("vm_fp"));
+    let ip = peek32(&mut r, dp + sym("vm_ip"));
+    let mut lines = Vec::new();
+    let mut first = true;
+    while fp != 0 {
+        let code = peek32(&mut r, fp + sym("FR_CODE"));
+        let off = if first { ip - code - rd16(&mut r, code + sym("CO_BC")) } else { rd16(&mut r, fp + sym("FR_IP")) - rd16(&mut r, code + sym("CO_BC")) - 1 };
+        lines.push(line_at(&mut r, code, off));
+        first = false;
+        fp = peek32(&mut r, fp + sym("FR_PREV"));
+    }
+    assert_eq!(lines, [3, 10, 13, 1], "f, g, <module>, and the >>> line that called run()");
+}
