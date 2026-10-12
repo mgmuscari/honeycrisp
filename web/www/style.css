@@ -48,7 +48,7 @@ canvas.px { display: inline-block; vertical-align: middle; image-rendering: pixe
 }
 .icon { display: flex; flex-direction: column; align-items: center; gap: var(--u); outline: none; }
 .icon svg { width: calc(32 * var(--u)); height: calc(32 * var(--u)); }
-.icon .label { background: #fff; padding: 0 var(--u); }
+.icon .label { background: #fff; padding: 0 var(--u); white-space: nowrap; }
 .icon.selected svg, .icon.over svg { filter: invert(1); }
 .icon.selected .label, .icon.over .label { background: #000; }
 .icon.selected .label canvas.px, .icon.over .label canvas.px { filter: invert(1); }
@@ -274,3 +274,6 @@ body.mobile input[type=range] { flex: 1 1 100%; min-width: 0; width: 100%; heigh
 body.mobile .list { max-height: 30vh; }
 body.mobile .list > div { min-height: calc(16 * var(--u)); }
 body.mobile input[type=text] { font-size: 16px; }
+
+/* Phone-only items (the tutorial) aren't on the desktop's menus. */
+body:not(.mobile) .phone-only { display: none !important; }

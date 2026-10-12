@@ -5,6 +5,7 @@ import init, { Emulator, board_catalog, board_describe, board_random, catalog, f
 import * as ui from "./ui.js";
 import * as store from "./store.js";
 import * as softkb from "./softkb.js";
+import { STEPS } from "./tutorial.js";
 
 const $ = (id) => document.getElementById(id);
 const wasm = await init();
@@ -649,6 +650,7 @@ async function action(act) {
     case "cycle-monitor": return setLook({ monitor: cycle(CAT.monitors, S.monitor) });
     case "cycle-age": return setLook({ age: cycle(CAT.ages, S.age) });
     case "prefs": return preferences();
+    case "tutorial": return tutorial();
     case "board": return boardEditor();
     default:
       if (act?.startsWith("monitor:")) return setLook({ monitor: act.slice(8) });
@@ -843,8 +845,33 @@ document.addEventListener("pointerdown", (e) => {
   if (!e.target.closest("#menubar")) $("menubar").classList.remove("sheet");
 });
 
+/** The phone tutorial: a few steps, Back and Next, Skip any time. */
+async function tutorial() {
+  let i = 0;
+  S.tutorialSeen = true;
+  save();
+  for (;;) {
+    const go = await ui.dialog((inner, done) => {
+      const s = STEPS[i], last = i === STEPS.length - 1;
+      inner.append(
+        ui.el("h2", {}, ui.t(s.title, "b")),
+        ...s.lines.map((l) => ui.el("p", {}, ui.t(l))),
+        ui.el("p", { class: "note" }, ui.t(`${i + 1} of ${STEPS.length}`)),
+        ui.el("div", { class: "buttons" },
+          ui.button(i ? "Back" : "Skip", () => done(i ? -1 : null), "spacer"),
+          ui.button(last ? "Done" : "Next", () => done(last ? null : 1), "default")),
+      );
+      return { defaultValue: last ? null : 1, cancelValue: null };
+    });
+    if (go === null) break;
+    i += go;
+  }
+}
+
 refresh();
 applyPhone();
+// A phone's first visit starts with the tutorial.
+if (phone() && !S.tutorialSeen) tutorial();
 ui.openWindow($("win-machine"), { x: 16, y: 16 });
 // Remembered files arrive when IndexedDB answers (it may not, in private modes).
 if (S.remember) store.loadFiles().then((f) => { if (!emu) { Object.assign(files, f); refresh(); } });
