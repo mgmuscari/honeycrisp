@@ -91,6 +91,7 @@ gl_src:
         .word gl_binop & $FFFF, gl_lindex & $FFFF, gl_lcount & $FFFF, gl_lremove & $FFFF
         .word gl_ksort & $FFFF, gl_sortedn & $FFFF, gl_lsort & $FFFF
         .word gl_min & $FFFF, gl_max & $FFFF, gl_sum & $FFFF
+        .word gl_hash & $FFFF, gl_hfind & $FFFF, gl_hop & $FFFF
         .assert * - gl_src = (PL_LAST + 1 - PL_VIA) * 2, "a generator helper without its source"
 gl_via:
         .byte "def <via>(*a, **k):",10
@@ -572,6 +573,105 @@ gl_sum:                         ; (U13: sum(), result + item)
         .byte "    for x in it:",10
         .byte "        r = r + x",10
         .byte "    return r",10
+        .byte 0
+; <hash>(x): hash() of an instance whose class has __hash__, or of a
+; tuple or slice holding one (U14): __hash__'s int (CPython's TypeError
+; else; -1 is -2), a tuple's from its items' by ts_thash (<ht> 7).
+gl_hash:
+        .byte "def <hash>(x):",10
+        .byte "    t = type(x)",10
+        .byte "    if t is tuple:",10
+        .byte "        return <ht>(7, x, tuple([hash(y) for y in x]))",10
+        .byte "    if t is slice:",10
+        .byte "        return <ht>(7, x, (hash(x.start), hash(x.stop), hash(x.step)))",10
+        .byte "    h = t.__hash__(x)",10
+        .byte "    if not isinstance(h, int):",10
+        .byte "        raise TypeError('__hash__ method should return an integer')",10
+        .byte "    h = int(h)",10
+        .byte "    return -2 if h == -1 else h",10
+        .byte 0
+; <hfind>((8, t, k, h)): the entry of the key k, its hash h, in the dict
+; or set t, or -1: lookdict's way. The entries whose stored hash is h,
+; in probe order (<ht> 0); each the same object, or ==, the stored key
+; first (startkey == key). An __eq__ that changed the table or the entry
+; starts it again (#8.5). Called as <ht>(8, t, k, h) (a tail call).
+gl_hfind:
+        .byte "def <hfind>(a):",10
+        .byte "    o, t, k, h = a",10
+        .byte "    while True:",10
+        .byte "        g = <ht>(6, t)",10
+        .byte "        r = -1",10
+        .byte "        for i in <ht>(0, t, h):",10
+        .byte "            kk = <ht>(1, t, i)",10
+        .byte "            if kk is k:",10
+        .byte "                return i",10
+        .byte "            e = False",10
+        .byte "            if kk == k:",10
+        .byte "                e = True",10
+        .byte "            if <ht>(6, t) != g or <ht>(1, t, i) is not kk:",10
+        .byte "                r = -2",10
+        .byte "                break",10
+        .byte "            if e:",10
+        .byte "                return i",10
+        .byte "        if r == -1:",10
+        .byte "            return -1",10
+        .byte 0
+; <hop>(*a): a dict's or set's operation on one key, the one dn_hop
+; names (dunders.s HOP_*: <ht>(9), first), when the key's (or a stored
+; key's) __hash__ or __eq__ must run: hash(k) once, <hfind>, then the
+; entry read, written, added or deleted natively (<ht> 2-5). dict.pop
+; of an empty dict hashes nothing, as CPython 3.13's.
+gl_hop:
+        .byte "def <hop>(*a):",10
+        .byte "    o = <ht>(9)",10
+        .byte "    if o == 3 or o == 4:",10
+        .byte "        k, t = a",10
+        .byte "        return (<ht>(8, t, k, hash(k)) >= 0) == (o == 3)",10
+        .byte "    if o == 1:",10
+        .byte "        v, t, k = a",10
+        .byte "    else:",10
+        .byte "        t = a[0]",10
+        .byte "        k = a[1]",10
+        .byte "    if o == 6 and not t:",10
+        .byte "        if len(a) > 2:",10
+        .byte "            return a[2]",10
+        .byte "        raise KeyError(k)",10
+        .byte "    h = hash(k)",10
+        .byte "    i = <ht>(8, t, k, h)",10
+        .byte "    if o == 0:",10
+        .byte "        if i < 0:",10
+        .byte "            raise KeyError(k)",10
+        .byte "        return <ht>(2, t, i)",10
+        .byte "    if o == 1:",10
+        .byte "        if i < 0:",10
+        .byte "            <ht>(4, t, h, k, v)",10
+        .byte "        else:",10
+        .byte "            <ht>(3, t, i, v)",10
+        .byte "        return",10
+        .byte "    if o == 5:",10
+        .byte "        if i >= 0:",10
+        .byte "            return <ht>(2, t, i)",10
+        .byte "        return a[2] if len(a) > 2 else None",10
+        .byte "    if o == 7:",10
+        .byte "        if i >= 0:",10
+        .byte "            return <ht>(2, t, i)",10
+        .byte "        v = a[2] if len(a) > 2 else None",10
+        .byte "        <ht>(4, t, h, k, v)",10
+        .byte "        return v",10
+        .byte "    if o == 8:",10
+        .byte "        if i < 0:",10
+        .byte "            <ht>(4, t, h, k, None)",10
+        .byte "        return",10
+        .byte "    if i < 0:",10
+        .byte "        if o == 6 and len(a) > 2:",10
+        .byte "            return a[2]",10
+        .byte "        if o == 10:",10
+        .byte "            return",10
+        .byte "        raise KeyError(k)",10
+        .byte "    v = <ht>(2, t, i)",10
+        .byte "    <ht>(5, t, i)",10
+        .byte "    if o == 6:",10
+        .byte "        return v",10
         .byte 0
 gl_callit:
         .byte "def <callit>(a):",10

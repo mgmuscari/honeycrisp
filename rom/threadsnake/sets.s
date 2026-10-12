@@ -594,6 +594,9 @@ st_subset:
 
 ; set.add(x)
 sm_add: jsr mt_one
+        lda #RS_HMETH+J_ADD       ; (an instance's __hash__: <hop>, U14)
+        ldx #2
+        jsr rs_set
         jsr st_self3
         lda #1
         jsr mt_arg
@@ -610,6 +613,9 @@ st_self3:
 ; set.remove(x): KeyError: x when it is not there.
 sm_remove:
         jsr mt_one
+        lda #RS_HMETH+J_REMOVE       ; (an instance's __hash__: <hop>, U14)
+        ldx #2
+        jsr rs_set
         jsr st_self3
         lda #1
         jsr mt_arg
@@ -626,6 +632,9 @@ sm_remove:
 ; set.discard(x)
 sm_discard:
         jsr mt_one
+        lda #RS_HMETH+J_DISCARD       ; (an instance's __hash__: <hop>, U14)
+        ldx #2
+        jsr rs_set
         jsr st_self3
         lda #1
         jsr mt_arg

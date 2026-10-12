@@ -94,6 +94,8 @@ rs_ip      = $032A52        ; the opcode's offset in the code object
 rs_sp      = $032A54        ; the frame's stack top then (offset in the frame)
 RS_CALL    = $0100
 RS_METH    = $0200            ; + J_*: a method called by name (T4 U12)
+RS_HMETH   = $0300            ; + J_*: a dict's or set's (U14: list.remove
+                                ; and set.remove are two records)
 cp_subat   = $032A56        ; where the compiler emitted its last SUBSCR
 cp_nmark   = $032A58        ; an assignment's '=' signs, in bytes of cp_marks
 it_msg     = $032A5A        ; ts_iter_m: the message when it can't iterate
@@ -142,19 +144,12 @@ ss_n       = ss_en + 2              ; and a count
 ss_pc      = ss_n + 2               ; ss_poll's countdown
 tc_fn      = ss_pc + 2              ; vm.s: a builtin's tail call: the function
                                     ; vm_done calls instead of pushing r0 (0: none)
-PL_N       = 42                      ; the prelude's functions (prelude.s),
+PL_N       = 45                      ; the prelude's functions (prelude.s),
 pl_tab     = tc_fn + 4              ; registered at boot, and pythia.s's
                                     ; roots after them (all: gc.s)
-                                    ; (the sort's state: below dn_opq, U13)
-cp_kr0     = pl_tab + PL_N*4        ; compiler.s cp_fold: a run of int LOAD_CONSTs
-cp_kr1     = cp_kr0 + 2             ; from cp_kr0 to cp_kr1 ($FFFF: none)
-fo_s       = cp_kr1 + 2             ; seam.s ts_fold_l: S while folding (0: not)
-bi_base    = fo_s + 2               ; vm.s: a call's callee slot on the VM stack
-                                    ; (its arguments: bi_args, there or in a tuple)
-nm_lambda  = bi_base + 4            ; the name index of "<lambda>"
-cp_pntop   = nm_lambda + 2          ; compiler.s cp_params: cp_pnames in use (bytes)
-ca_top     = cp_pntop + 2           ; compiler.s cp_args: ca_stk in use (bytes)
-vb_fr      = ca_top + 2             ; vm.s vm_bind: the frame (4),
+                                    ; (the sort's state, cp_kr0 .. ca_top:
+                                    ; below gc_work, U13, U14)
+vb_fr      = pl_tab + PL_N*4        ; vm.s vm_bind: the frame (4),
 vb_n       = vb_fr + 4              ; its positional parameters,
 vb_tot     = vb_n + 2               ; with the keyword-only ones,
 vb_fl      = vb_tot + 2             ; the code's CF_* flags,
@@ -346,7 +341,24 @@ bo_args    = srt_pv + 4             ; dicts.s dict_or: the operands as arguments
                                     ; (moved here from after pl_tab when
                                     ; U13's prelude functions filled Tier 1's
                                     ; block)
-        .assert bo_args + 8 <= gc_work, "T4's dunder state runs into gc_work"
+ht_noeq    = bo_args + 8            ; hash.s ht_find: 1 when a hash-equal key
+                                    ; that isn't the same object counts as
+                                    ; different (<ht>'s put and delete: the
+                                    ; prelude has compared, U14)
+dn_hop     = ht_noeq + 2            ; dunders.s dn_redirect: the HOP_* the
+                                    ; redirect's record names (<ht>(9), U14)
+cp_kr0     = dn_hop + 2             ; compiler.s cp_fold: a run of int LOAD_CONSTs
+cp_kr1     = cp_kr0 + 2             ; from cp_kr0 to cp_kr1 ($FFFF: none)
+fo_s       = cp_kr1 + 2             ; seam.s ts_fold_l: S while folding (0: not)
+bi_base    = fo_s + 2               ; vm.s: a call's callee slot on the VM stack
+                                    ; (its arguments: bi_args, there or in a tuple)
+nm_lambda  = bi_base + 4            ; the name index of "<lambda>"
+cp_pntop   = nm_lambda + 2          ; compiler.s cp_params: cp_pnames in use (bytes)
+ca_top     = cp_pntop + 2           ; compiler.s cp_args: ca_stk in use (bytes)
+                                    ; (moved here from after pl_tab when
+                                    ; U14's prelude functions filled Tier 1's
+                                    ; block)
+        .assert ca_top + 2 <= gc_work, "T4's dunder state runs into gc_work"
 TS_STATE_END = cl_epoch + 2
         .assert mt_grid + MR_ROWS*MT_NAMES <= cp_kwtop, "the method grid runs into cp_kwn"
         .assert TS_STATE_END <= nm_text, "Tier 1's state runs into the name text"
@@ -657,10 +669,15 @@ FRK_LEN    = 25             ; len(x)'s __len__ (a call)
 FRK_GETI   = 26             ; SUBSCR's __getitem__, STORE_SUBSCR's
 FRK_SETI   = 27             ; __setitem__ and DELETE_SUBSCR's __delitem__
 FRK_DELI   = 28             ; (each 1 long)
+FRK_POP    = 29             ; gen_opcall's: the op is done, what came
+                            ; back is dropped (STORE_SUBSCR, DELETE_SUBSCR
+                            ; on a dict, U14)
 OPL_BIN    = 2              ; BINARY's length (FRK_BIN*'s, FRK_REDO2's)
 OPL_PRINT  = 1              ; PRINT_EXPR's (FRK_REDO1's: the echo)
 OPL_STAREXT = 2             ; STAR_EXTEND's (FRK_REDO2's)
 OPL_UNPACK = 3              ; UNPACK_SEQUENCE's, UNPACK_EX's (FRK_REDO3's)
+OPL_SUBSCR = 1              ; SUBSCR's, STORE_SUBSCR's, DELETE_SUBSCR's
+                            ; (dunders.s dn_redirect's <hop>, U14)
 OPL_NOT    = 1              ; NOT's (FRK_TRB1's, FRK_TRL1's, #47.2)
 OPL_JUMP   = 3              ; the conditional jumps' (FRK_TRB3's, FRK_TRL3's)
 
@@ -750,7 +767,7 @@ KW_DEL     = 30
 KW_YIELD   = 31
 KW_NONLOCAL = 32
 KW_N       = 35             ; every Python keyword is reserved
-BI_N       = 74             ; builtins, named after the keywords
+BI_N       = 76             ; builtins, named after the keywords
 ; builtins that are also types (isinstance, <class '...'>)
 BI_PRINT   = 0              ; (U9: its restart record)
 BI_STR     = 2
@@ -766,6 +783,7 @@ BI_MIN     = 19
 BI_MAX     = 20
 BI_SUM     = 21
 BI_KEYSORT = 32             ; (<keysort>: U13's record)
+BI_HASH    = 14             ; (hash(): U14's)
 BI_ANY     = 22
 BI_ALL     = 23
 BI_REVERSED = 16
@@ -795,6 +813,9 @@ BI_OBJREPR = 70
 BI_OBJSTR  = 71
 BI_RSET    = 72             ; <rset>(): the objects being repr'd (U9b)
 BI_CALLABLE = 73            ; callable() (U12, #48)
+BI_HT      = 74             ; <ht>(op, ...): the prelude's hash-table
+                            ; primitives (U14)
+BI_OBJHASH = 75             ; object.__hash__ (U14, #36.3)
 C_TYPEX    = $0800          ; any other type (NoneType, function, an
                             ; iterator's...) is C_TYPEX + 4 * its TX_* code
 C_EXC      = $0A00          ; exception class k (exc.s EX_*) is C_EXC + 4k
@@ -920,7 +941,8 @@ DN_SETITEM = DN_GETITEM + 1
 DN_DELITEM = DN_SETITEM + 1
 DN_CALL    = DN_DELITEM + 1
 DN_REVERSED = DN_CALL + 1   ; __reversed__ (#45.2)
-DN_N       = DN_REVERSED + 1 - CN_N ; (NotImplemented's name included)
+DN_HASH    = DN_REVERSED + 1 ; __hash__ (U14)
+DN_N       = DN_HASH + 1 - CN_N ; (NotImplemented's name included)
 ; the attribute names exceptions have (ex_anames)
 EA_ARGS    = 0
 EA_VALUE   = 1

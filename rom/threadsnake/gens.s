@@ -669,7 +669,10 @@ PL_LSORT   = 35             ; sum() over instances)
 PL_MIN     = 36
 PL_MAX     = 37
 PL_SUM     = 38
-PL_LAST    = PL_SUM         ; the last helper compiled on first use
+PL_HASH    = 39             ; (U14: hash() of an instance with __hash__,
+PL_HFIND   = 40             ; or a tuple holding one; a key's entry; the
+PL_HOP     = 41             ; dict and set operations, by dn_hop)
+PL_LAST    = PL_HOP         ; the last helper compiled on first use
 GP_ONE     = $80            ; bi_genpl: only when given one positional argument
 
 ; Per builtin: where a call with a generator among its positional
@@ -690,6 +693,7 @@ bi_genpl:
         .byte 0                                                     ; vars
         .byte 0, 0, 0, 0                                            ; <objeq> .. <objstr>
         .byte 0, 0                                                  ; <rset>, callable
+        .byte 0, 0                                                  ; <ht>, <objhash>
         .assert * - bi_genpl = BI_N, "a builtin without its generator entry"
         .assert BI_ZIP = 18 && BI_FROMKEYS = 39, "bi_genpl's order"
 
@@ -799,7 +803,8 @@ gen_redirect:
 ; Run prelude function A on the top X cells of the stack in an op's
 ; place: they move up a cell (one of CO_SPARE) for it to go under
 ; them, and what it returns takes their place. vm_ip says what follows:
-; past it, it is done; at the op with fr_knext a FRK_REDO* (the op's
+; past it, it is done (fr_knext FRK_POP: what came back is dropped,
+; U14); at the op with fr_knext a FRK_REDO* (the op's
 ; length), the caller's FR_IP goes past it all the same, and dn_ret
 ; brings vm_ip back so the op runs again on what came back (#9, #42). The
 ; native stack is the dispatcher's again (#30: nothing below it is
@@ -816,6 +821,8 @@ gen_opcall:
         lda m1
         beq @nk
         sta f:fr_knext
+        cmp #FRK_REDO3+1        ; (another kind, FRK_POP: vm_ip is past
+        bcs @nk                 ; the op already, U14)
         sec
         sbc #FRK_REDO1-1
         clc
@@ -1072,6 +1079,7 @@ gl_dflt:
         .byte 0                 ; <rev>
         .byte 0, 0, 0, 0        ; <binop>, <lindex>, <lcount>, <lremove>
         .byte 0, 0, 0, 0, 0, 0  ; <ksort>, <sortedn>, <lsort>, <min>, <max>, <sum>
+        .byte 0, 0, 0           ; <hash>, <hfind>, <hop>
         .assert * - gl_dflt = PL_LAST + 1 - PL_VIA, "a generator helper without its defaults"
         .assert PL_ENUM - PL_VIA = 7 && PL_ZIP - PL_VIA = 8, "gl_dflt's order"
 

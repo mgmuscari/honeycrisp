@@ -440,7 +440,7 @@ mod tests {
         use std::collections::{HashMap, HashSet, VecDeque};
         let TsGraph { next, refs } = ts_graph();
         let exits = [("eq", "dn_eqother"), ("repr", "dn_prinst"), ("truth", "dn_truth"), ("item", "dn_item"),
-            ("hash", "ts_hash"), ("order", "dn_cmpother"), ("arith", "dn_arother")];
+            ("hash", "dn_hashinst"), ("order", "dn_cmpother"), ("arith", "dn_arother")];
         let cuts: &[(&str, &str)] = &[
             ("cl_dget", "a namespace's dict (a class's, an instance's): str keys; a key put through __dict__ meets one only on a hash collision, then loud (U14: re-read once instances hash)"),
             ("cl_store_name", "the same: a class body's namespace"),
@@ -475,16 +475,18 @@ mod tests {
             ("cx_add", "ts_print_repr", "TypeError's message: the str name (TSF_ERRMSG)"),
             ("bi_objrepr", "bi_repr_l", "object.__repr__: pr_nofr (never the class's __repr__)"),
             ("bi_delattr", "ht_del_l", "an instance's __dict__ by a str name"),
+            ("ht_put", "ht_add_h_l", "ht_noeq: <hfind> compared, the native add compares nothing"),
+            ("ht_delent", "ht_del_h_l", "ht_noeq: by its stored hash and itself, no __eq__"),
+            ("dm_popitem", "ht_del_h", "ht_noeq: by its stored hash and itself (CPython hashes nothing)"),
         ];
-        // (a dict's or set's keys: ht_find's ts_eq, ts_hash)
-        const KEYS: &[&str] = &["op_subscr", "op_store_subscr", "op_delete_subscr", "op_build_map", "op_build_set",
-            "op_set_add", "op_map_add", "op_set_consts", "op_dict_merge", "bi_dict", "bi_set", "bi_frozenset", "bi_type",
-            "bi_fromkeys", "dm_get", "dm_pop", "dm_setdefault", "dm_update", "dm_copy", "dm_popitem", "sm_add",
-            "sm_remove", "sm_discard", "sm_update", "sm_copy", "sm_union", "sm_intersection", "sm_difference",
-            "sm_symdiff", "sm_issubset", "sm_issuperset", "sm_isdisjoint", "sm_intersection_update",
-            "sm_difference_update", "sm_symdiff_update"];
-        const HASHES: &[&str] = &["op_binary", "bi_hash", "bxv_sorted", "bxv_min", "bxv_max", "bxv_sum", "bxv_keysort",
-            "lm_remove", "sm_index", "sm_count", "lm_sort"];
+        // (a dict's or set's keys: ht_find's ts_eq, ts_hash; U14b's)
+        const KEYS: &[&str] = &["op_build_map", "op_build_set", "op_set_add", "op_map_add", "op_set_consts",
+            "op_dict_merge", "bi_dict", "bi_set", "bi_frozenset", "bi_type", "bi_fromkeys", "dm_update", "dm_copy",
+            "sm_update", "sm_copy", "sm_union", "sm_intersection", "sm_difference", "sm_symdiff", "sm_issubset",
+            "sm_issuperset", "sm_isdisjoint", "sm_intersection_update", "sm_difference_update", "sm_symdiff_update"];
+        // (U14's single-key operations: <hop>)
+        const HOP: &[&str] = &["op_subscr", "op_store_subscr", "op_delete_subscr", "dm_get", "dm_pop",
+            "dm_setdefault", "sm_add", "sm_remove", "sm_discard"];
         let table: &[(&str, &str, &[&str])] = &[
             ("eq", "PL_BINOP", &["op_binary"]),
             ("eq", "PL_LINDEX", &["sm_index"]),
@@ -496,6 +498,7 @@ mod tests {
             ("eq", "PL_MIN", &["bxv_min"]),
             ("eq", "PL_MAX", &["bxv_max"]),
             ("eq", "PL_SUM", &["bxv_sum"]),
+            ("eq", "PL_HOP", HOP),
             ("eq", "NOPL hash", KEYS),
             ("order", "PL_BINOP", &["op_binary"]),
             ("order", "PL_SORTEDN", &["bxv_sorted"]),
@@ -532,7 +535,20 @@ mod tests {
             ("item", "FRK_GETI", &["op_subscr"]),
             ("item", "FRK_SETI", &["op_store_subscr"]),
             ("item", "FRK_DELI", &["op_delete_subscr"]),
-            ("hash", "NOPL hash", &[KEYS, HASHES].concat().leak()),
+            ("hash", "NOPL hash", KEYS),
+            ("hash", "PL_HOP", HOP),
+            ("hash", "PL_HASH", &["bi_hash"]),
+            ("hash", "PL_BINOP", &["op_binary"]),
+            // (the records U12 and U13 made: their bytecode hashes as it goes)
+            ("hash", "PL_SORTEDN", &["bxv_sorted"]),
+            ("hash", "PL_KSORT", &["bxv_keysort"]),
+            ("hash", "PL_LSORT", &["lm_sort"]),
+            ("hash", "PL_MIN", &["bxv_min"]),
+            ("hash", "PL_MAX", &["bxv_max"]),
+            ("hash", "PL_SUM", &["bxv_sum"]),
+            ("hash", "PL_LINDEX", &["sm_index"]),
+            ("hash", "PL_LCOUNT", &["sm_count"]),
+            ("hash", "PL_LREMOVE", &["lm_remove"]),
         ];
         let deviations = include_str!("../docs/threadsnake-deviations.md");
         let words = |t: &str| -> Vec<String> {
@@ -605,7 +621,8 @@ mod tests {
             .map_while(|l| l.trim().strip_prefix(".word "))
             .map(|l| {
                 let (rec, pl) = l.split(';').next().unwrap().split_once(',').unwrap();
-                (rec.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|w| !w.is_empty() && !w.starts_with(|c: char| c.is_ascii_digit())).collect(), pl.trim())
+                (rec.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|w| !w.is_empty() && !w.starts_with(|c: char| c.is_ascii_digit())).collect(),
+                    pl.split('+').next().unwrap().trim())
             }).collect();
         assert!(rtab.len() >= 10, "dn_rtab: {}", rtab.len());
         for ((r, e), how) in &listed {

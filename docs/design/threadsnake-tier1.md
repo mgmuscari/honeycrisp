@@ -1360,6 +1360,36 @@ the lead.
     dict), with #8 Root 2's pin: class P with `__eq__`/`__hash__` over
     (x, y); `{P(1,2)} | {P(1,2)}`, `d[(P(1,2),0)]` after storing it, and
     `hash((P(1,2),))` all match CPython.
+- **U14a, as built** (U14 in two commits: a dict's and set's one-key
+  operations first, the rest in U14b):
+  - A class that defines `__eq__` and not `__hash__` gets `__hash__ =
+    None` in its namespace (classes.s cl_moddoc, as CPython's type_new):
+    unhashable. `object.__hash__` is a builtin (#36.3).
+  - `ts_hash` asks `dn_hashinst` about an instance: no `__hash__` (or
+    object's), the identity hash, at the cost of one look at the class's
+    mask; None, TypeError; a Python function, a frame.
+  - Records: `hash()` → `<hash>` (`__hash__`'s int, -1 as -2; a tuple or
+    slice holding an instance from its items' hashes, natively mixed:
+    `<ht>` 7). A dict's SUBSCR, STORE_SUBSCR, DELETE_SUBSCR (vm_hrec),
+    `get`, `pop`, `setdefault`, a set's `add`, `remove`, `discard`
+    (RS_HMETH: their records apart from list.remove's), and `in`/`not
+    in` on a dict, set or frozenset → `<hop>`, one prelude function for
+    all of them: dn_rtab's high byte names the operation (dn_hop, read as
+    `<ht>(9)`), so U14 adds three prelude functions, not eleven (Tier 1's
+    state block is full; cp_kr0 .. ca_top moved below gc_work).
+  - `<hop>` hashes the key once and finds it with `<hfind>`: the entries
+    whose stored hash is equal, in probe order (`ht_cands`), identity
+    then `==` (the stored key first), starting again when an `__eq__`
+    changed the table or the entry (#8.5: the 50-key pin matches
+    CPython). Reads, writes, adds and deletes go back to native code
+    with `ht_noeq` set, so nothing is compared twice. #50.4's call-count
+    pin matches.
+  - `dict.popitem` deletes by the stored hash, no `__hash__` or `__eq__`.
+  - STORE_SUBSCR's and DELETE_SUBSCR's prelude call drops its result:
+    FRK_POP, a gen_opcall kind that isn't a REDO.
+  - Everything else a dict or set does with such a key is loud until
+    U14b (the `(NOPL hash)` line; dn_redirect refuses a set's operators
+    rather than loop).
 - **U15. Exceptions are classes.**
   - The C_EXC classes can be subclassed. An instance of a user exception
     class is a TY_EXC whose EX_CLASS is the heap class, with an attribute

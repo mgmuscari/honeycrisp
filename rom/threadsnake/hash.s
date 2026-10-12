@@ -98,7 +98,11 @@ ts_hash:
         cmp #TY_DICT
         beq @no
         cmp #TY_SET
-        bne @id
+        beq @no
+        cmp #TY_INST            ; an instance: its class's __hash__ (U14:
+        bne @id                 ; dunders.s, back here when it has none)
+        jsl dn_hashinst_l
+        bra @id
 @no:    lda t0
         sta err_a
         lda t0+2
@@ -502,7 +506,9 @@ ht_find:
         beq @found
         dey
         dey
-@eq:    jsr ht_eq               ; equal?
+@eq:    lda f:ht_noeq           ; (<ht>'s: the prelude compared, U14)
+        bne @next
+        jsr ht_eq               ; equal?
         bcs @found
         jsr ht_ptrs
 @next:  lda ht_n
@@ -523,6 +529,104 @@ ht_find:
         jsr ht_slotval
         sec
         rts
+
+; r0 = a tuple of the entries (their indices, as ints) whose stored hash
+; is the cell t2, in the order t2's probes meet them in the dict or set
+; t3, up to the first empty slot: the keys a lookup would compare, for
+; the prelude's <hfind> (dunders.s <ht>, U14). Two passes: count, then
+; fill (tp_new's cells before anything else allocates).
+; Entry A16 I16; exit A16 I16. A, X, Y, p0, p1, p2, mp clobbered.
+ht_cands:
+        stz mp+2                ; counting
+        jsr @scan
+        lda mp
+        jsr tp_new
+        lda p0
+        sta r0
+        lda p0+2
+        sta r0+2
+        lda #$0001              ; filling
+        sta mp+2
+@scan:  stz mp
+        ldy #10                 ; no table: none
+        lda [t3],y
+        bne @t
+        rts
+@t:     jsr ht_ptrs
+        jsr ht_start
+@run:   jsr ht_run
+@probe: jsr ht_slotval
+        cmp #$FFFF
+        beq @x
+        cmp #HT_DUMMY
+        bcs @next
+        pha                     ; 1,s: the entry
+        jsr ent_off
+        tay
+        lda [p2],y
+        cmp t2
+        bne @nm
+        iny
+        iny
+        lda [p2],y
+        cmp t2+2
+        bne @nm
+        lda mp+2
+        beq @cnt
+        lda mp                  ; tuple cell mp = the entry, an int
+        asl a
+        asl a
+        adc #8
+        tay
+        lda 1,s
+        asl a
+        ora #$0001
+        sta [r0],y
+        iny
+        iny
+        lda #$0000
+        sta [r0],y
+@cnt:   inc mp
+@nm:    pla
+@next:  lda ht_n
+        beq @step
+        dec ht_n
+        inc ht_slot
+        bra @probe
+@step:  jsr ht_step
+        bra @run
+@x:     rts
+
+; r0 = the hash of the tuple or slice t0 from its items' hashes, the
+; ints in the tuple t1: tp_hash's mix, the hashes given (<ht>'s: a frame
+; computed them, U14).
+; Entry A16 I16; exit A16 I16. A, X, Y, m0, m1, mp clobbered.
+ts_thash:
+        lda #$5678
+        sta m0
+        lda #$0034
+        sta m0+2
+        ldy #4
+        lda [t1],y
+        sta mp
+        lda #8
+        sta mp+2
+@l:     lda mp
+        beq @end
+        dec mp
+        ldy mp+2
+        lda [t1],y
+        sta r0
+        iny
+        iny
+        lda [t1],y
+        sta r0+2
+        iny
+        iny
+        sty mp+2
+        jsr hs_mix_r0
+        bra @l
+@end:   jmp hs_done
 
 ; Carry set when the key t0 equals the key at [p2]+Y (ts_eq), with the
 ; caller's t0-p0 and probing state as they were.
@@ -2241,7 +2345,10 @@ bi_hash:
         sta err_n
         ldx #ec_hashargs & $FFFF
         jmp ts_raise_fc
-@one:   jsr bi_arg0
+@one:   lda #RS_CALL+BI_HASH    ; (an instance's __hash__: <hash>, U14)
+        ldx #2
+        jsr rs_set
+        jsr bi_arg0
         jmp ts_hash
 
 ; [k1 v1 ... kn vn] -> [{k1: v1, ...}] (BUILD_MAP n): the items stay

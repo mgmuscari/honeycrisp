@@ -352,7 +352,8 @@ bi_mkclass:
 
 ; The class being made (the newest hold): CL_MODULE = its namespace's
 ; __module__, and __doc__ None there when its body gave none (every class
-; has its own, as CPython's: #24).
+; has its own, as CPython's: #24); __hash__ None when it gave __eq__ but
+; no __hash__ (unhashable, as CPython's type_new makes it: U14, #50.3).
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 cl_moddoc:
         lda f:cn_first
@@ -370,11 +371,25 @@ cl_moddoc:
 @nm:    lda f:cn_first
         clc
         adc #CN_DOC
-        jsr cl_nsget
-        bcs @x
-        lda f:cn_first          ; none: None
+        jsr cl_nsnone
+        lda f:cn_first          ; __eq__ without __hash__
         clc
-        adc #CN_DOC
+        adc #DN_CMP
+        jsr cl_nsget
+        bcc @x
+        lda f:cn_first
+        clc
+        adc #DN_HASH
+        jmp cl_nsnone
+@x:     rts
+; The name A in the namespace of the class being made: None there when
+; it isn't.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+cl_nsnone:
+        pha
+        jsr cl_nsget
+        pla
+        bcs @x
         jsl nm_str_l
         jsr fc_hold             ; (the key)
         jsr fc_hd_t1_class_1    ; t0 = the namespace, t1 = the key, t2 None

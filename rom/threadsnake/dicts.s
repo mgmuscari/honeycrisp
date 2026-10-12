@@ -475,6 +475,9 @@ vw_eq:  jsr ts_type             ; (t0 the view)
 dm_get: ldx #1
         ldy #2
         jsr mt_range
+        lda #RS_HMETH+J_GET       ; (an instance's __hash__: <hop>, U14)
+        ldx #2
+        jsr rs_set
         jsr dm_find
         bcs @x
         lda #C_NONE             ; the default
@@ -524,6 +527,9 @@ dm_find:
 dm_pop: ldx #1
         ldy #2
         jsr mt_range
+        lda #RS_HMETH+J_POP       ; (an instance's __hash__: <hop>, U14)
+        ldx #2
+        jsr rs_set
         jsr dm_find
         bcc @miss
         lda r0                  ; (the value, held while the key goes)
@@ -564,6 +570,9 @@ dm_setdefault:
         ldx #1
         ldy #2
         jsr mt_range
+        lda #RS_HMETH+J_SETDEFAULT       ; (an instance's __hash__: <hop>, U14)
+        ldx #2
+        jsr rs_set
         jsr dm_find
         bcs @x
         lda #C_NONE             ; t1 = the default
@@ -844,9 +853,9 @@ dm_popitem:
         bne @c
         jsr p0_r0
         jsr p0_hold             ; (held while its entry goes)
-        lda r0                  ; t0 = the key: delete it
-        sta p2
-        lda r0+2
+        lda r0                  ; t0 = the key: delete it, by its stored
+        sta p2                  ; hash and itself (CPython hashes nothing
+        lda r0+2                ; here, and no __eq__ runs: U14)
         sta p2+2
         ldy #8
         lda [p2],y
@@ -854,7 +863,22 @@ dm_popitem:
         ldy #10
         lda [p2],y
         sta t0+2
-        jsr ht_del
+        jsr dt_entry
+        tya
+        sec
+        sbc #8
+        tay
+        lda [p2],y
+        sta t2
+        iny
+        iny
+        lda [p2],y
+        sta t2+2
+        lda #$0001
+        sta f:ht_noeq
+        jsr ht_del_h
+        lda #$0000
+        sta f:ht_noeq
         lda t1                  ; and the entries end there (nentries)
         ldy #6
         sta [t3],y

@@ -31,7 +31,7 @@ dn_names:
         .byte 7,"__str__", 8,"__repr__"
         .byte 8,"__iter__", 8,"__next__"
         .byte 7,"__len__", 8,"__bool__", 11,"__getitem__", 11,"__setitem__"
-        .byte 11,"__delitem__", 8,"__call__", 12,"__reversed__"
+        .byte 11,"__delitem__", 8,"__call__", 12,"__reversed__", 8,"__hash__"
         .byte 0
 
 ; A = the CL_DMASK bit of dunder A (DN_FWD + A): a binary family's three
@@ -880,7 +880,13 @@ dn_redirect:
         ldx #e_frame & $FFFF
         jml ts_raise_l
 @f:     lda f:dn_rtab+2,x
+        pha
+        and #$00FF
         sta t2                  ; t2: the prelude function
+        pla                     ; (and dn_hop: <hop>'s operation, U14)
+        xba
+        and #$00FF
+        sta f:dn_hop
         lda f:rs_op
         sta t2+2                ; (and what recorded)
         lda f:rs_ip
@@ -917,8 +923,27 @@ dn_redirect:
         lda t2
         ldx #1
         jml gen_opcall
-@nec:   cmp #OP_BINARY+1
-        bne @nbin
+@nec:   cmp #OP_SUBSCR+1        ; a dict's d[k], d[k] = v, del d[k] (U14):
+        beq @sub                ; <hop> in the op's place, past it
+        cmp #OP_STORE_SUBSCR+1
+        beq @sto
+        cmp #OP_DELETE_SUBSCR+1
+        bne @nsub
+        lda #FRK_POP            ; (nothing goes back)
+        sta f:fr_knext
+@sub:   ldx #2
+        bra @hop
+@sto:   lda #FRK_POP
+        sta f:fr_knext
+        ldx #3
+@hop:   inc vm_ip
+        lda t2
+        jml gen_opcall
+        .assert OPL_SUBSCR = 1, "dn_redirect's subscripts: 1 long"
+@nsub:  cmp #OP_BINARY+1
+        beq @bin
+        brl @nbin
+@bin:
         lda vm_ip               ; BINARY (U12): done in the prelude, its
         clc                     ; result in [a b]'s place, past the op
         adc #OPL_BIN
@@ -932,16 +957,48 @@ dn_redirect:
         sta p2+2
         lda [p2],y
         and #$00FF
-        cmp #B_IN               ; in, not in: <in>(v, it), <notin>(v, it)
+        cmp #B_IN               ; in, not in: <in>(v, it), <notin>(v, it);
+        beq @in                 ; a dict's, a set's: <hop> (U14)
+        cmp #B_NOTIN
+        bne @k
+@in:    pha
+        ldx #4                  ; (b: the container)
+        jsr dn_hcont
+        pla
+        bcc @iter
+        sbc #B_IN-HOP_IN        ; (carry set)
+        sta f:dn_hop
+        lda #PL_HOP
+        bra @two
+@iter:  cmp #B_IN
         bne @nin
         lda #PL_IN
         bra @two
-@nin:   cmp #B_NOTIN
-        bne @k
-        lda #PL_NOTIN
+@nin:   lda #PL_NOTIN
 @two:   ldx #2
         jml gen_opcall
-@k:     asl a                   ; the rest: <binop>(a, b, k)
+@k:     pha                     ; a set's or frozenset's other ops, a
+        ldx #8                  ; dict's but ==, !=: U14b's (loud now)
+        jsr dn_hcont
+        bcs @kh
+        ldx #4
+        jsr dn_hcont
+        bcc @kok
+@kh:    cmp #TY_DICT
+        bne @kno
+        lda 1,s
+        cmp #B_EQ
+        beq @kok
+        cmp #B_NE
+        beq @kok
+@kno:   lda vm_ip               ; (raised at the op, #10)
+        sec
+        sbc #OPL_BIN
+        sta vm_ip
+        ldx #e_frame & $FFFF
+        jml ts_raise_l
+@kok:   pla
+        asl a                   ; the rest: <binop>(a, b, k)
         ora #$0001
         sta [vm_sp]
         lda #$0000
@@ -994,7 +1051,41 @@ dn_redirect:
         ldy #2
         sta [t3],y
         jml vm_next
-; rs_op -> the prelude function that does the op in bytecode.
+; Carry set and A = its type when BINARY's operand X bytes below vm_sp
+; (4: b, 8: a) is a dict, a set or a frozenset (U14).
+; Entry A16 I16; exit A16 I16. A, Y, p2 clobbered.
+dn_hcont:
+        stx p2
+        lda vm_sp
+        sec
+        sbc p2
+        sta p2
+        lda vm_sp+2
+        sta p2+2
+        ldy #2
+        lda [p2],y
+        beq @no
+        tax
+        lda [p2]
+        bit #$0003
+        bne @no
+        sta p2
+        stx p2+2
+        lda [p2]
+        and #$00FF
+        cmp #TY_DICT
+        beq @y
+        cmp #TY_SET
+        beq @y
+        cmp #TY_FROZENSET
+        beq @y
+@no:    clc
+        rts
+@y:     sec
+        rts
+
+; rs_op -> the prelude function that does the op in bytecode (its low
+; byte; the high: <hop>'s HOP_*, dn_hop).
 dn_rtab:
         .word RS_CALL+BI_ANY, PL_ANY      ; (U11: their truth in bytecode)
         .word RS_CALL+BI_ALL, PL_ALL
@@ -1012,7 +1103,31 @@ dn_rtab:
         .word RS_CALL+BI_MIN, PL_MIN
         .word RS_CALL+BI_MAX, PL_MAX
         .word RS_CALL+BI_SUM, PL_SUM
-DN_RTAB_N  = 16
+        .word RS_CALL+BI_HASH, PL_HASH ; (U14: hash() of an instance, and a
+        .word OP_SUBSCR+1, PL_HOP+HOP_SUB*256 ; dict's and set's operations
+        .word OP_STORE_SUBSCR+1, PL_HOP+HOP_STO*256 ; meeting one)
+        .word OP_DELETE_SUBSCR+1, PL_HOP+HOP_DEL*256
+        .word RS_HMETH+J_GET, PL_HOP+HOP_GET*256
+        .word RS_HMETH+J_POP, PL_HOP+HOP_POP*256
+        .word RS_HMETH+J_SETDEFAULT, PL_HOP+HOP_SETD*256
+        .word RS_HMETH+J_ADD, PL_HOP+HOP_ADD*256
+        .word RS_HMETH+J_REMOVE, PL_HOP+HOP_REM*256
+        .word RS_HMETH+J_DISCARD, PL_HOP+HOP_DISC*256
+DN_RTAB_N  = 26
+; <hop>'s operations (prelude.s, its `o == ...` in this order; dn_hop)
+HOP_SUB    = 0              ; (d, k): d[k]
+HOP_STO    = 1              ; (v, d, k): d[k] = v
+HOP_DEL    = 2              ; (d, k): del d[k]
+HOP_IN     = 3              ; (k, t): k in t
+HOP_NOTIN  = 4              ; (k, t): k not in t
+HOP_GET    = 5              ; (d, k, *a): d.get(k, ...)
+HOP_POP    = 6              ; (d, k, *a): d.pop(k, ...)
+HOP_SETD   = 7              ; (d, k, *a): d.setdefault(k, ...)
+HOP_ADD    = 8              ; (s, k): s.add(k)
+HOP_REM    = 9              ; (s, k): s.remove(k)
+HOP_DISC   = 10             ; (s, k): s.discard(k)
+        .assert HOP_NOTIN = HOP_IN + 1 && B_NOTIN = B_IN + 1, "dn_redirect's in, not in"
+        .assert PL_LAST < 256, "dn_rtab's prelude functions: a byte"
 
 ; ---- iteration (U10) --------------------------------------------------------------
 
@@ -1988,7 +2103,11 @@ dn_u11ret:
         lda #$0001
         sta t0
 @lp:    jmp dn_pusht0
-@item:  cpx #FRK_GETI           ; __getitem__'s: in [x i]'s place
+@item:  cpx #FRK_POP            ; gen_opcall's STORE_SUBSCR, DELETE_SUBSCR
+        bne @gi                 ; on a dict (U14): nothing goes back
+        clc
+        rts
+@gi:    cpx #FRK_GETI           ; __getitem__'s: in [x i]'s place
         bne @ni
         jsr dn_drop
         jsr dn_drop
@@ -2226,6 +2345,315 @@ bi_callable:
         rts
         .assert C_METHOD < C_TYPEX && C_TYPEX < C_EXC, "callable()'s immediates: methods, types, exception classes in one run"
 
+; ---- __hash__ (U14) -------------------------------------------------------------
+
+DM_HASH    = 1 << (DN_HASH - DN_LEN + 19 - 16) ; (CL_DMASK+2: __hash__'s bit)
+        .assert DN_HASH - DN_LEN + 19 >= 16 && DN_HASH - DN_LEN + 19 < 31, "__hash__'s CL_DMASK bit: dn_kbit's"
+
+; ts_hash (hash.s) met the instance t0: its class's __hash__. None of its
+; own, or object's (the builtin): back, to the identity hash. None:
+; TypeError, unhashable (a class with __eq__ but no __hash__ has it:
+; classes.s cl_moddoc). A Python function: a frame (path 2: the record's
+; op again in the prelude, which calls hash() there). A class whose mask
+; has no __hash__ costs a look at it, no more.
+; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered; t0-t3, p0, p1,
+; err_name kept.
+dn_hashinst:
+        ldy #IN_CLASS+2
+        lda [t0],y
+        beq @rts                ; (object's own instance)
+        sta p2+2
+        ldy #IN_CLASS
+        lda [t0],y
+        sta p2
+        ldy #CL_EPOCH
+        lda [p2],y
+        cmp f:cl_epoch
+        bne @look
+        ldy #CL_DMASK+2
+        lda [p2],y
+        and #DM_HASH
+        bne @look
+@rts:   rts
+@look:  ldx #$12                ; t0 .. p0, p1, err_name: kept
+@sv:    lda t0,x
+        pha
+        dex
+        dex
+        bpl @sv
+        lda p1+2
+        pha
+        lda p1
+        pha
+        lda err_name
+        pha
+        jsr dn_icls
+        bcc @back
+        lda #DN_HASH-DN_FWD
+        jsr dn_findt
+        bcc @back
+        lda r0+2
+        bne @fn
+        lda r0
+        cmp #C_BUILTIN+4*BI_OBJHASH
+        beq @back               ; (object.__hash__ by name: the identity)
+        cmp #C_NONE
+        bne @bad
+        lda 7,s                 ; None: unhashable
+        sta err_a
+        lda 9,s
+        sta err_a+2
+        ldx #ec_unhashable & $FFFF
+        jml ts_raise_fc_l
+@fn:    sta t2+2
+        lda r0
+        sta t2
+        jsr cl_isfunc
+        bcc @bad
+        jml ts_frame_needed
+@bad:   ldx #ec_dnfunc & $FFFF
+        jml ts_raise_fc_l
+@back:  pla
+        sta err_name
+        pla
+        sta p1
+        pla
+        sta p1+2
+        ldx #$0000
+@rs:    pla
+        sta t0,x
+        inx
+        inx
+        cpx #$14
+        bne @rs
+        rts
+
+; object.__hash__(x): x's identity hash (ts_hash's for an instance without
+; __hash__), through super() and object.X (#36.3).
+bi_objhash:
+        ldx #1
+        ldy #1
+        jsl bi_nargs_l
+        lda [bi_args]
+        ora #$0001
+        sta r0
+        ldy #2
+        lda [bi_args],y
+        sta r0+2
+        rts
+
+; <ht>(op, ...): the hash-table primitives of the prelude's dict and set
+; functions, which run when an instance's __hash__ or __eq__ must (U14):
+;   0 (t, h): ht_cands' tuple of the entries a lookup of hash h compares;
+;   1 (t, i): entry i's key, or t itself when i is no live entry (a key
+;     can't be t: the prelude sees its probe was overtaken, #8.5);
+;   2 (t, i): entry i's value; 3 (t, i, v): its value made v;
+;   4 (t, h, k, v): k put in with hash h, unlooked-for (the prelude found
+;     it absent); 5 (t, i): entry i deleted, by its stored hash;
+;   6 (t): its table's address, an int (it changes when the table is
+;     remade); 7 (x, hs): ts_thash, x's hash from its items' hashes hs;
+;   8 (t, k, h): the prelude's <hfind>, tail-called (one prelude function
+;     can't call another); 9 (): dn_hop, the HOP_* the redirect to <hop>
+;     named (read first thing there).
+; The prelude's, which no program can spell: no checks.
+bi_ht:  lda [bi_args]
+        and #$00FE              ; (the int's value, doubled)
+        tax
+        jmp (ht_ops,x)
+ht_ops: .word ht_cand & $FFFF, ht_key & $FFFF, ht_val & $FFFF, ht_setv & $FFFF
+        .word ht_put & $FFFF, ht_delent & $FFFF, ht_sig & $FFFF, ht_thash & $FFFF
+        .word ht_findp & $FFFF, ht_hop & $FFFF
+ht_cand:
+        jsr ht_t3
+        lda #2
+        jsr fc_arg
+        lda t0
+        sta t2
+        lda t0+2
+        sta t2+2
+        jsl ht_cands_l
+        rts
+ht_key: jsr ht_ent
+        bcc @dead
+        iny
+        iny
+        iny
+        iny
+        lda [p2],y
+        sta r0
+        iny
+        iny
+        lda [p2],y
+        sta r0+2
+        rts
+@dead:  lda t3                  ; (no live entry: t itself)
+        sta r0
+        lda t3+2
+        sta r0+2
+        rts
+ht_val: jsr ht_ent
+        bcc ht_none
+        tya
+        clc
+        adc #8
+        tay
+        lda [p2],y
+        sta r0
+        iny
+        iny
+        lda [p2],y
+        sta r0+2
+        rts
+ht_setv:
+        jsr ht_ent
+        bcc ht_none
+        tya
+        clc
+        adc #8
+        pha
+        lda #3
+        jsr fc_arg
+        ply
+        lda t0
+        sta [p2],y
+        iny
+        iny
+        lda t0+2
+        sta [p2],y
+ht_none:
+        lda #C_NONE
+        sta r0
+        stz r0+2
+        rts
+ht_put: jsr ht_t3
+        lda #2
+        jsr fc_arg
+        lda t0
+        sta t2
+        lda t0+2
+        sta t2+2
+        lda #4
+        jsr fc_arg
+        lda t0
+        sta t1
+        lda t0+2
+        sta t1+2
+        lda #3
+        jsr fc_arg
+        lda #$0001
+        sta f:ht_noeq
+        jsl ht_add_h_l
+        bra ht_eqback
+ht_delent:
+        jsr ht_ent
+        bcc ht_none
+        lda [p2],y              ; t2 = its hash, t0 = its key
+        sta t2
+        iny
+        iny
+        lda [p2],y
+        sta t2+2
+        iny
+        iny
+        lda [p2],y
+        sta t0
+        iny
+        iny
+        lda [p2],y
+        sta t0+2
+        lda #$0001
+        sta f:ht_noeq
+        jsl ht_del_h_l
+ht_eqback:
+        lda #$0000
+        sta f:ht_noeq
+        bra ht_none
+ht_sig: jsr ht_t3
+        ldy #8                  ; the table's address, 2a + 1 (0: none)
+        lda [t3],y
+        asl a
+        ora #$0001
+        sta r0
+        ldy #10
+        lda [t3],y
+        rol a
+        sta r0+2
+        rts
+ht_thash:
+        lda #2
+        jsr fc_arg
+        lda t0
+        sta t1
+        lda t0+2
+        sta t1+2
+        lda #1
+        jsr fc_arg
+        jsl ts_thash_l
+        rts
+ht_findp:
+        lda #PL_HFIND
+        jmp ga_tail
+ht_hop: lda f:dn_hop
+        asl a
+        ora #$0001
+        sta r0
+        stz r0+2
+        rts
+; t3 = argument 1, the dict or set.
+ht_t3:  lda #1
+        jsr fc_arg
+        lda t0
+        sta t3
+        lda t0+2
+        sta t3+2
+        rts
+; t3 = argument 1, the dict or set; argument 2, an entry's index: carry
+; set and Y = its offset in the entries [p2] when it is a live entry.
+ht_ent: jsr ht_t3
+        lda #2
+        jsr fc_arg
+        ldy #10                 ; no table: none
+        lda [t3],y
+        beq @no
+        lda t0
+        lsr a
+        ldy #6                  ; past the fill: none
+        cmp [t3],y
+        bcs @no
+        asl a                   ; 4 + 12i
+        asl a
+        sta m0
+        asl a
+        adc m0
+        adc #4
+        pha
+        ldy #12
+        lda [t3],y
+        sta p2
+        ldy #14
+        lda [t3],y
+        sta p2+2
+        ply
+        iny                     ; a deleted entry's key is 0
+        iny
+        iny
+        iny
+        lda [p2],y
+        iny
+        iny
+        ora [p2],y
+        beq @no
+        dey
+        dey
+        dey
+        dey
+        dey
+        dey
+        sec
+        rts
+@no:    clc
+        rts
+
 ; ---- object's own dunders (U9, #40.2) ------------------------------------------
 
 ; Carry set and A = the builtin that is object's attribute err_name:
@@ -2257,7 +2685,8 @@ dn_objtab:
         .word DN_CMP+1, C_BUILTIN+4*BI_OBJNE
         .word DN_REPR, C_BUILTIN+4*BI_OBJREPR
         .word DN_STR, C_BUILTIN+4*BI_OBJSTR
-DN_OBJ_N   = 5
+        .word DN_HASH, C_BUILTIN+4*BI_OBJHASH
+DN_OBJ_N   = 6
 
 ; object.__eq__(a, b): True when they are the same object, else
 ; NotImplemented.

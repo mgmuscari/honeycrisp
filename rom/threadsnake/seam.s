@@ -186,6 +186,10 @@ ts_puts_fd:
         LONG ht_contains_l, ht_contains     ; (classes.s)
         LONG dict_set_l, dict_set
         LONG ht_del_l, ht_del
+        LONG ht_cands_l, ht_cands     ; (dunders.s <ht>, U14)
+        LONG ts_thash_l, ts_thash
+        LONG ht_add_h_l, ht_add_h
+        LONG ht_del_h_l, ht_del_h
         LONG fn_qual_l, fn_qual
         LONG ts_typename_l, ts_typename
         LONG ht_new_l, ht_new
@@ -212,6 +216,8 @@ ts_puts_fd:
         THUNK bxv_objstr, bi_objstr_l
         THUNK bxv_rset, bi_rset_l
         THUNK bxv_callable, bi_callable_l
+        THUNK bxv_ht, bi_ht_l
+        THUNK bxv_objhash, bi_objhash_l
         LONG ts_typecell_l, ts_typecell
         LONG mt_find_l, mt_find
         LONG ts_setattr_l, ts_setattr
@@ -429,10 +435,13 @@ ts_truth_l:
         LONG bi_objstr_l, bi_objstr
         LONG bi_rset_l, bi_rset
         LONG bi_callable_l, bi_callable
+        LONG bi_ht_l, bi_ht
+        LONG bi_objhash_l, bi_objhash
         LONG dn_objattr_l, dn_objattr
         LONG dn_eqother_l, dn_eqother
         LONG dn_cmpother_l, dn_cmpother
         LONG dn_arother_l, dn_arother
+        LONG dn_hashinst_l, dn_hashinst
         LONG dn_isiter_l, dn_isiter
         LONG dn_getiter_l, dn_getiter
         LONG dn_fornext_l, dn_fornext

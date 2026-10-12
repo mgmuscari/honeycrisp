@@ -638,6 +638,7 @@ ts_clear_native:
         sta f:pr_nofr           ; (object.__repr__'s natively: U9)
         sta f:dn_opq+2          ; (BINARY's re-run: #41)
         sta f:dn_opq+6
+        sta f:ht_noeq           ; (<ht>'s put and delete: U14)
         stz cap_n
         lda #$FFFF              ; no builder (hash.s)
         sta f:ht_hbase

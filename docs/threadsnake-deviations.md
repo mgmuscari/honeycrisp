@@ -433,16 +433,18 @@ CPython prints it all. Pinned by
 Native work that meets an instance either sends its operation to
 bytecode, where the dunder runs (U12: `==`, `<` and the rest, `in`,
 `list.index`, `.count`, `.remove` over containers holding instances; U13:
-`sorted()`, `list.sort()`, `min()`, `max()`, `sum()`), or is listed in
+`sorted()`, `list.sort()`, `min()`, `max()`, `sum()`; U14a: a dict's and
+a set's one-key operations, `hash()`), or is listed in
 `src/rom.rs` `every_path_to_an_instance_exit_is_in_the_dispatch_table`
 under one of these lines. CPython calls the dunder in every case.
 
-- (NOPL hash) A dict's keys and a set's members: an instance hashes by
-  identity, so its class's `__hash__` isn't called and two equal
-  instances are two keys (U14). A class with `__eq__` but no `__hash__`
-  is hashable here, where CPython makes it unhashable (`TypeError:
-  unhashable type`). Where two hashes meet, an instance's `__eq__` is
-  `SystemError: a Python frame is needed ...`.
+- (NOPL hash) A dict or set meeting an instance whose class has
+  `__hash__`, other than through `d[k]`, `d[k] = v`, `del d[k]`, `in`,
+  `get`, `pop`, `setdefault`, `add`, `remove`, `discard` and `hash()`
+  (U14a: those run as CPython's): displays, comprehensions, `dict()`,
+  `set()`, `frozenset()`, `fromkeys`, `update`, `copy`, the set methods
+  and operators are `SystemError: a Python frame is needed ...` until
+  U14b, loud rather than a wrong answer.
 - (NOPL argument truth) The truth of a keyword argument that is an
   instance whose class has `__bool__` or `__len__` (`zip()`'s `strict=`,
   `str.splitlines()`'s `keepends`): the SystemError, loud rather than a

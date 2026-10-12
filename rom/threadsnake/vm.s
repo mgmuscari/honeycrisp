@@ -1316,7 +1316,9 @@ vm_items:
 ; [x i] -> [x[i]]
 op_subscr:
         jsr vm_peek2
+        jsr vm_hrec             ; (a dict: restartable, U14)
         jsr ts_subscr
+        jsr rs_clear
         jsr vm_drop
         jsr vm_drop
         jmp vm_push_r0_1
@@ -1335,7 +1337,9 @@ op_store_subscr:
         lda [p2],y
         sta t2+2
         jsr vm_peek2
+        jsr vm_hrec
         jsr ts_setitem
+        jsr rs_clear
         lda vm_sp
         sec
         sbc #12
@@ -1345,12 +1349,37 @@ op_store_subscr:
 ; [x i] -> [], del x[i]
 op_delete_subscr:
         jsr vm_peek2
+        jsr vm_hrec
         jsr ts_delitem
+        jsr rs_clear
         lda vm_sp
         sec
         sbc #8
         sta vm_sp
         jmp vm_next1
+
+; A subscript op on a dict (t0) notes its restart record: an instance's
+; __hash__ or __eq__ met in it runs the op as the prelude's <hop> (U14,
+; dunders.s dn_redirect). Anything else records nothing (it may change
+; the container before it could need a frame: a list's slice).
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered; t0, t1 kept.
+vm_hrec:
+        lda t0+2
+        beq @x
+        lda t0
+        bit #$0003
+        bne @x
+        lda [t0]
+        and #$00FF
+        cmp #TY_DICT
+        bne @x
+        lda [vm_ip]             ; (the opcode + 1)
+        and #$00FF
+        inc a
+        ldx #$0000
+        jmp rs_set
+        .assert OP_STORE_SUBSCR = OP_SUBSCR + 1 && OP_DELETE_SUBSCR = OP_SUBSCR + 3, "vm_hrec's records: OP_SUBSCR+1, OP_STORE_SUBSCR+1, OP_DELETE_SUBSCR+1"
+@x:     rts
 
 ; del NAME, a global: NameError unless bound. A builtin's name (or an
 ; exception class's) the program bound again goes back to the builtin;

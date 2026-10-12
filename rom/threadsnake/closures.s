@@ -25,7 +25,7 @@
 ; comprehension's cells).
 op_len: .byte 3, 3, 3, 3, 3, 1, 1, 1, 1, OPL_BIN ; LOAD_CONST .. BINARY
         .byte 1, 1, OPL_NOT, 3, OPL_JUMP, OPL_JUMP, OPL_JUMP, OPL_CALL, 1, OPL_PRINT ; NEG .. PRINT_EXPR
-        .byte 3, 1, 3, 3, 3, 1, 1, 3, 1, 3   ; MAKE_FUNCTION .. DELETE_FAST
+        .byte 3, 1, 3, 3, 3, OPL_SUBSCR, OPL_SUBSCR, 3, OPL_SUBSCR, 3 ; MAKE_FUNCTION .. DELETE_FAST
         .byte OPL_UNPACK, 1, 2, OPL_UNPACK, 3, 3, 2, 2, 2, 3 ; UNPACK_SEQUENCE .. LOAD_ATTR
         .byte OPL_ATTR, OPL_CALL, OPL_CALL, OPL_CALL, OPL_ATTR, OPL_ATTR, 1, 1, 1, OPL_CALL ; LOAD_METHOD .. CALL_EX
         .byte OPL_STAREXT, 2, 3, 3, 3, 3, 1, 1, 1, 3 ; STAR_EXTEND .. SEND
@@ -35,6 +35,7 @@ op_len: .byte 3, 3, 3, 3, 3, 1, 1, 1, 1, OPL_BIN ; LOAD_CONST .. BINARY
         .assert OP_CALL = 17 && OP_CALL_KW = 41 && OP_CALL_METHOD = 42 && OP_CALL_METHOD_KW = 43 && OP_CALL_EX = 49, "op_len's calls (OPL_CALL: FRK_INIT's)"
         .assert OP_LOAD_METHOD = 40 && OP_STORE_ATTR = 44 && OP_DELETE_ATTR = 45, "op_len's attribute ops (OPL_ATTR: FRK_PROPM's, FRK_DROPA's)"
         .assert OP_BINARY = 9 && OP_PRINT_EXPR = 19 && OP_UNPACK_SEQUENCE = 30 && OP_UNPACK_EX = 33 && OP_STAR_EXTEND = 50, "op_len's REDO ops (OPL_BIN, OPL_PRINT, OPL_UNPACK, OPL_STAREXT: FRK_BIN*'s, FRK_REDO*'s, #45.1)"
+        .assert OP_SUBSCR = 25 && OP_STORE_SUBSCR = 26 && OP_DELETE_SUBSCR = 28, "op_len's subscripts (OPL_SUBSCR: dn_redirect's <hop>, U14)"
         .assert OP_NOT = 12 && OP_POP_JUMP_IF_FALSE = 14 && OP_JUMP_IF_FALSE_OR_POP = 15 && OP_JUMP_IF_TRUE_OR_POP = 16, "op_len's truth ops (OPL_NOT, OPL_JUMP: FRK_TR*1's, FRK_TR*3's, #47.2)"
 
 ; A generator function's RETURNs become GENRETs (cp_finish): its code
