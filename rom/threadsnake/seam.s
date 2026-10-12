@@ -432,6 +432,7 @@ ts_truth_l:
         LONG dn_objattr_l, dn_objattr
         LONG dn_eqother_l, dn_eqother
         LONG dn_cmpother_l, dn_cmpother
+        LONG dn_arother_l, dn_arother
         LONG dn_isiter_l, dn_isiter
         LONG dn_getiter_l, dn_getiter
         LONG dn_fornext_l, dn_fornext

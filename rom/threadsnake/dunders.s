@@ -1006,7 +1006,13 @@ dn_rtab:
         .word RS_METH+J_INDEX, PL_LINDEX  ; holding instances; list/tuple
         .word RS_METH+J_COUNT, PL_LCOUNT  ; .index, .count, list.remove)
         .word RS_METH+J_REMOVE, PL_LREMOVE
-DN_RTAB_N  = 10
+        .word RS_CALL+BI_KEYSORT, PL_KSORT ; (U13: ordering and sum() over
+        .word RS_CALL+BI_SORTED, PL_SORTEDN ; instances)
+        .word RS_METH+J_SORT, PL_LSORT
+        .word RS_CALL+BI_MIN, PL_MIN
+        .word RS_CALL+BI_MAX, PL_MAX
+        .word RS_CALL+BI_SUM, PL_SUM
+DN_RTAB_N  = 16
 
 ; ---- iteration (U10) --------------------------------------------------------------
 
@@ -2373,22 +2379,13 @@ dn_opother:
 @hx:    rts
 
 ; ts_binary's "'<' not supported" (objects.s) met an instance: one whose
-; class has the comparison (t0's), or its reflection (t1's: __gt__ for <),
-; needs a frame, as dn_opother (U12: [A()] < [A()]'s items in <binop>;
-; sorted(), min(), max(): U13). err_op, err_a, err_b kept for the message.
-; Entry A16 I16; exit A16 I16. A, X, Y, p1, p2, m0, m1 clobbered.
+; class has the comparison (the left's), or its reflection (the right's:
+; __gt__ for <), needs a frame, as dn_opother (U12: [A()] < [A()]'s items
+; in <binop>; U13: sorted(), min(), max()). Else back, to the TypeError.
+; Entry A16 I16; exit A16 I16. A, X, Y, t0, t1, p1, p2, m0, m1 clobbered.
 dn_cmpother:
-        lda err_a
-        pha
-        lda err_a+2
-        pha
-        lda err_b
-        pha
-        lda err_b+2
-        pha
-        lda err_op
-        pha
-        sec                     ; B_LT .. B_GE: their dunders
+        lda err_op              ; B_LT .. B_GE: their dunders
+        sec
         sbc #B_EQ
         tax
         cpx #B_GT-B_EQ          ; the reflection: < >, <= >=
@@ -2406,6 +2403,48 @@ dn_cmpother:
         adc #DN_CMP-DN_FWD
         tax
         pla
+        bra dn_errother
+        .assert B_LE = B_LT + 1 && B_GT = B_LT + 2 && B_GE = B_LT + 3, "dn_cmpother's reflection: < >, <= >="
+
+; ts_binary's "unsupported operand type(s)" (objects.s bin_err) met an
+; instance: one whose class has the operation's dunder (the left's), or
+; its reflection (the right's: __radd__ for +), needs a frame, as
+; dn_opother (U13: sum(); a BINARY's own operands never get here but in
+; its native re-run, which dn_opother passes by). Else back, to the
+; TypeError.
+; Entry A16 I16; exit A16 I16. A, X, Y, t0, t1, p1, p2, m0, m1 clobbered.
+dn_arother:
+        lda err_op
+        jsr dn_family
+        bcs @f
+        rts                     ; (no dunders: is, in)
+@f:     pha
+        clc
+        adc #DF_N
+        tax
+        pla
+; dn_opother on the operands as given (err_a, err_b), with err_op, err_a
+; and err_b kept for the message.
+dn_errother:
+        pha                     ; the left's dunder, the right's
+        phx
+        lda err_a
+        sta t0
+        pha
+        lda err_a+2
+        sta t0+2
+        pha
+        lda err_b
+        sta t1
+        pha
+        lda err_b+2
+        sta t1+2
+        pha
+        lda err_op
+        pha                     ; 1,s .. 9,s: them; 11,s: X, 13,s: A
+        lda 11,s
+        tax
+        lda 13,s
         jsr dn_opother
         pla
         sta err_op
@@ -2417,8 +2456,9 @@ dn_cmpother:
         sta err_a+2
         pla
         sta err_a
+        pla
+        pla
         rts
-        .assert B_LE = B_LT + 1 && B_GT = B_LT + 2 && B_GE = B_LT + 3, "dn_cmpother's reflection: < >, <= >="
 
 ; ---- NEG, POS, INVERT ----------------------------------------------------------
 

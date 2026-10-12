@@ -663,7 +663,13 @@ PL_BINOP   = 29             ; (U12: ==, != and ordering of containers that
 PL_LINDEX  = 30             ; hold instances; list/tuple .index, .count,
 PL_LCOUNT  = 31             ; list.remove over them)
 PL_LREMOVE = 32
-PL_LAST    = PL_LREMOVE     ; the last helper compiled on first use
+PL_KSORT   = 33             ; (U13: <keysort> in bytecode; sorted(),
+PL_SORTEDN = 34             ; list.sort() without key=, min(), max() and
+PL_LSORT   = 35             ; sum() over instances)
+PL_MIN     = 36
+PL_MAX     = 37
+PL_SUM     = 38
+PL_LAST    = PL_SUM         ; the last helper compiled on first use
 GP_ONE     = $80            ; bi_genpl: only when given one positional argument
 
 ; Per builtin: where a call with a generator among its positional
@@ -1065,6 +1071,7 @@ gl_dflt:
         .byte 0, 0              ; <seqiter>, <bool>
         .byte 0                 ; <rev>
         .byte 0, 0, 0, 0        ; <binop>, <lindex>, <lcount>, <lremove>
+        .byte 0, 0, 0, 0, 0, 0  ; <ksort>, <sortedn>, <lsort>, <min>, <max>, <sum>
         .assert * - gl_dflt = PL_LAST + 1 - PL_VIA, "a generator helper without its defaults"
         .assert PL_ENUM - PL_VIA = 7 && PL_ZIP - PL_VIA = 8, "gl_dflt's order"
 

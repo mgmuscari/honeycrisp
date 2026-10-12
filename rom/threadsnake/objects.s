@@ -754,6 +754,7 @@ ts_binary:
 
 ; TypeError: unsupported operand type(s).
 bin_err:
+        jsl dn_arother_l        ; (an instance's __add__ ...: a frame, U13)
         ldx #ec_binop & $FFFF
         jmp ts_raise_fc
 ; TypeError: can't multiply sequence by non-int (err_b's type).

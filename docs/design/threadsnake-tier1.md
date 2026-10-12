@@ -1304,6 +1304,30 @@ the lead.
   - RED: `dunder_sort.py`, with #5.1's pins: a printing
     `__lt__`/`__add__` through `sorted([A(),A()])` and
     `sum([A(),A()], A())` prints as many lines as CPython's.
+- **U13, as built:**
+  - The native sorts, min, max and sum keep their native speed. When a
+    compare or an addition meets an instance whose class has the dunder
+    (`dn_cmpother`, and `dn_arother` at ts_binary's "unsupported operand"),
+    a frame is needed, and the call re-runs in bytecode from its record.
+    The native sort only reads until it writes back (a copy), so the
+    re-run starts clean.
+    - `sorted(x)` → `<sortedn>`, `list.sort()` → `<lsort>` (with
+      `<sort>`'s detach), both through `<keysort>`.
+    - `<keysort>` (sorted/sort with `key=`, and the two above) →
+      `<ksort>`: methods.s ms_sort ported line for line. Below 64 items
+      that is CPython's count_run and binary insertion, so the `__lt__`
+      calls are CPython's; from 64 it is the native merge, a pinned
+      deviation (`sort_calls_64_dev.py`). Stable both ways.
+    - `min()`/`max()` → `<min>`/`<max>` (val < best, val > best, as
+      min_max); `sum()` → `<sum>` (result + item).
+    - A sort's `reverse=` that is an instance with `__bool__` now runs in
+      bytecode too (its truth is taken after the record is set).
+  - `<binop>` does the record's arithmetic as well (the lint's `arith`
+    exit names op_binary).
+  - The sort's state (srt_kp ... bo_args) moved below gc_work with T4's,
+    as the six new prelude functions filled Tier 1's block.
+  - #50's two text fixes; `(NOPL hash)` now says an `__eq__`-only class
+    is hashable here (U14 makes it unhashable).
 - **U14. `__hash__` and `__eq__` in dicts and sets.**
   - An instance hashes by identity, natively, unless its class defines
     `__hash__`. A class that defines `__eq__` without `__hash__` is

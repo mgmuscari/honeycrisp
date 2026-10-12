@@ -2020,6 +2020,9 @@ rg_t1_start:
 ; sorted in a copy and written back at the end, so the list changes all
 ; at once: restartable (T4 can run it again after a __lt__ frame).
 lm_sort:
+        lda #RS_METH+J_SORT     ; an instance's __lt__: the call again as
+        ldx #2                  ; prelude.s <lsort> (U13)
+        jsr rs_set
         jsr mt_n
         beq @nopos
         ldx #ec_sortpos & $FFFF

@@ -142,16 +142,11 @@ ss_n       = ss_en + 2              ; and a count
 ss_pc      = ss_n + 2               ; ss_poll's countdown
 tc_fn      = ss_pc + 2              ; vm.s: a builtin's tail call: the function
                                     ; vm_done calls instead of pushing r0 (0: none)
-PL_N       = 36                      ; the prelude's functions (prelude.s),
+PL_N       = 42                      ; the prelude's functions (prelude.s),
 pl_tab     = tc_fn + 4              ; registered at boot, and pythia.s's
                                     ; roots after them (all: gc.s)
-srt_kp     = pl_tab + PL_N*4        ; <keysort>: the keys' first cell (0: none)
-srt_key    = srt_kp + 4             ; srt_kw, mm_go: the key= given,
-bi_keyf    = srt_key + 4            ; and 1 when there is one (not None)
-srt_fast   = bi_keyf + 2            ; methods.s ms_lt: 1 all ints, 2 all strs
-srt_pv     = srt_fast + 2           ; ms_small: binary insertion's pivot (4)
-bo_args    = srt_pv + 4             ; dicts.s dict_or: the operands as arguments (8)
-cp_kr0     = bo_args + 8            ; compiler.s cp_fold: a run of int LOAD_CONSTs
+                                    ; (the sort's state: below dn_opq, U13)
+cp_kr0     = pl_tab + PL_N*4        ; compiler.s cp_fold: a run of int LOAD_CONSTs
 cp_kr1     = cp_kr0 + 2             ; from cp_kr0 to cp_kr1 ($FFFF: none)
 fo_s       = cp_kr1 + 2             ; seam.s ts_fold_l: S while folding (0: not)
 bi_base    = fo_s + 2               ; vm.s: a call's callee slot on the VM stack
@@ -342,7 +337,16 @@ pr_mark    = pr_nofr + 2            ; print: where in the capture the
 dn_opq     = pr_mark + 2            ; BINARY's native re-run: its two
                                     ; operands, opaque to eq_other (#41;
                                     ; +2 0: none)
-        .assert dn_opq + 8 <= gc_work, "T4's dunder state runs into gc_work"
+srt_kp     = dn_opq + 8             ; <keysort>: the keys' first cell (0: none)
+srt_key    = srt_kp + 4             ; srt_kw, mm_go: the key= given,
+bi_keyf    = srt_key + 4            ; and 1 when there is one (not None)
+srt_fast   = bi_keyf + 2            ; methods.s ms_lt: 1 all ints, 2 all strs
+srt_pv     = srt_fast + 2           ; ms_small: binary insertion's pivot (4)
+bo_args    = srt_pv + 4             ; dicts.s dict_or: the operands as arguments (8)
+                                    ; (moved here from after pl_tab when
+                                    ; U13's prelude functions filled Tier 1's
+                                    ; block)
+        .assert bo_args + 8 <= gc_work, "T4's dunder state runs into gc_work"
 TS_STATE_END = cl_epoch + 2
         .assert mt_grid + MR_ROWS*MT_NAMES <= cp_kwtop, "the method grid runs into cp_kwn"
         .assert TS_STATE_END <= nm_text, "Tier 1's state runs into the name text"
@@ -761,6 +765,7 @@ BI_SORTED  = 15             ; (the restart record names these)
 BI_MIN     = 19
 BI_MAX     = 20
 BI_SUM     = 21
+BI_KEYSORT = 32             ; (<keysort>: U13's record)
 BI_ANY     = 22
 BI_ALL     = 23
 BI_REVERSED = 16

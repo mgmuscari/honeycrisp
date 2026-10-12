@@ -418,10 +418,10 @@ mod tests {
     /// and method (vm_ops, bi_table, mt_tab) that reaches an instance's
     /// exit from native code says how it gets there. An exit is where a
     /// choke point meets an instance: ts_eq's (dn_eqother), ts_cmp's
-    /// (dn_cmpother), ts_print_repr's (dn_prinst), ts_truth's (dn_truth),
-    /// ts_subscr's (dn_item); and ts_hash, which calls no dunder yet (U14:
-    /// every path to it is listed now). (ts_binary's arithmetic has no
-    /// exit: sum() is U13's.) Each
+    /// (dn_cmpother), ts_binary's arithmetic (dn_arother), ts_print_repr's
+    /// (dn_prinst), ts_truth's (dn_truth), ts_subscr's (dn_item); and
+    /// ts_hash, which calls no dunder yet (U14: every path to it is listed
+    /// now). Each
     /// (root, exit) is one of:
     /// - `PL_*`: the op again in bytecode, the prelude function named: a
     ///   restart record (rs_set, then dunders.s dn_rtab) or a call the
@@ -431,7 +431,8 @@ mod tests {
     ///   deviations.md names `(NOPL tag)`.
     /// A path found that the table lacks fails, and so does an entry the
     /// graph no longer finds (a stale line hides the next one). The walk
-    /// is ts_graph's, stopping at a raise, at the dispatch tables (their
+    /// is ts_graph's, stopping at a raise (its message prints an instance
+    /// natively, TSF_ERRMSG: U9's dn_prinst), at the dispatch tables (their
     /// entries are roots of their own), and at the cuts below: each a place
     /// the graph can't see that no instance gets through, with why.
     #[test]
@@ -439,16 +440,16 @@ mod tests {
         use std::collections::{HashMap, HashSet, VecDeque};
         let TsGraph { next, refs } = ts_graph();
         let exits = [("eq", "dn_eqother"), ("repr", "dn_prinst"), ("truth", "dn_truth"), ("item", "dn_item"),
-            ("hash", "ts_hash"), ("order", "dn_cmpother")];
+            ("hash", "ts_hash"), ("order", "dn_cmpother"), ("arith", "dn_arother")];
         let cuts: &[(&str, &str)] = &[
-            ("cl_dget", "a namespace's dict (a class's, an instance's): its keys are str names"),
+            ("cl_dget", "a namespace's dict (a class's, an instance's): str keys; a key put through __dict__ meets one only on a hash collision, then loud (U14: re-read once instances hash)"),
             ("cl_store_name", "the same: a class body's namespace"),
             ("cl_delete_name", "the same"),
             ("cl_fillcell", "the same: __classcell__ out of a class's namespace"),
             ("cl_moddoc", "the same: __module__ and __doc__ into it"),
             ("cl_dsnap", "the same: vars(C) copies str keys"),
             ("fn_getattr", "a function's __dict__: str keys"),
-            ("ts_setattr", "an instance's __dict__: str keys"),
+            ("ts_setattr", "an instance's __dict__: str keys; a key put through __dict__ meets one only on a hash collision, then loud (U14: re-read)"),
             ("ts_delattr", "the same"),
             ("hd_kwargs", "keyword arguments: str keys"),
             ("vm_push", "a new frame: its own ops are roots, binding str keyword names"),
@@ -484,14 +485,34 @@ mod tests {
             "sm_difference_update", "sm_symdiff_update"];
         const HASHES: &[&str] = &["op_binary", "bi_hash", "bxv_sorted", "bxv_min", "bxv_max", "bxv_sum", "bxv_keysort",
             "lm_remove", "sm_index", "sm_count", "lm_sort"];
-        const ORDER: &[&str] = &["bxv_sorted", "bxv_min", "bxv_max", "bxv_sum", "bxv_keysort", "lm_sort"];
         let table: &[(&str, &str, &[&str])] = &[
             ("eq", "PL_BINOP", &["op_binary"]),
             ("eq", "PL_LINDEX", &["sm_index"]),
             ("eq", "PL_LCOUNT", &["sm_count"]),
             ("eq", "PL_LREMOVE", &["lm_remove"]),
+            ("eq", "PL_SORTEDN", &["bxv_sorted"]),
+            ("eq", "PL_KSORT", &["bxv_keysort"]),
+            ("eq", "PL_LSORT", &["lm_sort"]),
+            ("eq", "PL_MIN", &["bxv_min"]),
+            ("eq", "PL_MAX", &["bxv_max"]),
+            ("eq", "PL_SUM", &["bxv_sum"]),
             ("eq", "NOPL hash", KEYS),
-            ("eq", "NOPL order", ORDER),
+            ("order", "PL_BINOP", &["op_binary"]),
+            ("order", "PL_SORTEDN", &["bxv_sorted"]),
+            ("order", "PL_KSORT", &["bxv_keysort"]),
+            ("order", "PL_LSORT", &["lm_sort"]),
+            ("order", "PL_MIN", &["bxv_min"]),
+            ("order", "PL_MAX", &["bxv_max"]),
+            ("order", "PL_SUM", &["bxv_sum"]),
+            ("arith", "PL_BINOP", &["op_binary"]),
+            ("arith", "PL_SUM", &["bxv_sum"]),
+            // (the sorts' and min/max's ts_cmp is ts_binary's: the graph
+            // can't tell a compare never takes its arithmetic exit)
+            ("arith", "PL_SORTEDN", &["bxv_sorted"]),
+            ("arith", "PL_KSORT", &["bxv_keysort"]),
+            ("arith", "PL_LSORT", &["lm_sort"]),
+            ("arith", "PL_MIN", &["bxv_min"]),
+            ("arith", "PL_MAX", &["bxv_max"]),
             ("repr", "PL_ECHO", &["op_print_expr"]),
             ("repr", "PL_PRINT", &["bi_print"]),
             ("repr", "PL_STRC", &["bi_str", "bi_repr", "bxv_objstr"]),
@@ -500,16 +521,18 @@ mod tests {
             ("truth", "PL_ANY", &["bxv_any"]),
             ("truth", "PL_ALL", &["bxv_all"]),
             ("truth", "PL_BOOL", &["bi_tobool"]),
+            // a sort's reverse= (srt_kw, <keysort>'s rev): their records
+            ("truth", "PL_SORTEDN", &["bxv_sorted"]),
+            ("truth", "PL_KSORT", &["bxv_keysort"]),
+            ("truth", "PL_LSORT", &["lm_sort"]),
             // dn_binret's: __contains__'s answer, the != made from __eq__'s
             ("truth", "NOPL result truth", &["op_return"]),
-            // zip(strict=), sorted()/list.sort()'s reverse=, splitlines()
-            ("truth", "NOPL argument truth", &["bxv_zip", "bxv_sorted", "bxv_keysort", "lm_sort", "sxv_splitlines"]),
+            // zip(strict=), splitlines()
+            ("truth", "NOPL argument truth", &["bxv_zip", "sxv_splitlines"]),
             ("item", "FRK_GETI", &["op_subscr"]),
             ("item", "FRK_SETI", &["op_store_subscr"]),
             ("item", "FRK_DELI", &["op_delete_subscr"]),
             ("hash", "NOPL hash", &[KEYS, HASHES].concat().leak()),
-            ("order", "PL_BINOP", &["op_binary"]),
-            ("order", "NOPL order", ORDER),
         ];
         let deviations = include_str!("../docs/threadsnake-deviations.md");
         let words = |t: &str| -> Vec<String> {

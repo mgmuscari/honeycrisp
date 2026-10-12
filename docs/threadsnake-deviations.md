@@ -91,10 +91,12 @@ Below 64 items `list.sort()` and `sorted()` do what CPython 3.13 does
 they merge runs of 1, 2, 4, ... where CPython's timsort finds natural
 runs and gallops, so the result is the same but the comparisons are not:
 an unorderable pair can be met in the other order (`'int' and 'str'`
-for CPython's `'str' and 'int'`), and T4's `__lt__` would be called in
-another sequence.
+for CPython's `'str' and 'int'`), and a class's `__lt__` is called in
+another sequence and another number of times (the result is the same,
+and as stable).
 
-Pinned by `tests/threadsnake/sort_order_64.py`.
+Pinned by `tests/threadsnake/sort_order_64.py` and
+`tests/threadsnake/sort_calls_64_dev.py`.
 
 ## Objects print without their address
 
@@ -430,30 +432,26 @@ CPython prints it all. Pinned by
 
 Native work that meets an instance either sends its operation to
 bytecode, where the dunder runs (U12: `==`, `<` and the rest, `in`,
-`list.index`, `.count`, `.remove` over containers holding instances), or
-is listed in
+`list.index`, `.count`, `.remove` over containers holding instances; U13:
+`sorted()`, `list.sort()`, `min()`, `max()`, `sum()`), or is listed in
 `src/rom.rs` `every_path_to_an_instance_exit_is_in_the_dispatch_table`
 under one of these lines. CPython calls the dunder in every case.
 
 - (NOPL hash) A dict's keys and a set's members: an instance hashes by
   identity, so its class's `__hash__` isn't called and two equal
-  instances are two keys (U14). Where two hashes meet, an instance's
-  `__eq__` is `SystemError: a Python frame is needed ...`.
-- (NOPL order) Ordering and summing in native code: `sorted()`,
-  `list.sort()`, `min()` and `max()` over instances whose class has
-  `__lt__` and the rest (or `__eq__` met there) are `SystemError: a
-  Python frame is needed here` (U13 sorts in bytecode), and `sum()`
-  doesn't call `__add__` or `__radd__` (`TypeError: unsupported operand
-  type(s) for +`).
+  instances are two keys (U14). A class with `__eq__` but no `__hash__`
+  is hashable here, where CPython makes it unhashable (`TypeError:
+  unhashable type`). Where two hashes meet, an instance's `__eq__` is
+  `SystemError: a Python frame is needed ...`.
 - (NOPL argument truth) The truth of a keyword argument that is an
-  instance whose class has `__bool__` or `__len__` (`sorted()`'s and
-  `list.sort()`'s `reverse=`, `zip()`'s `strict=`, `str.splitlines()`'s
-  `keepends`): the SystemError, loud rather than a wrong answer.
+  instance whose class has `__bool__` or `__len__` (`zip()`'s `strict=`,
+  `str.splitlines()`'s `keepends`): the SystemError, loud rather than a
+  wrong answer. (A sort's `reverse=` runs in bytecode, U13.)
 - (NOPL result truth) A dunder's answer taken as a truth, when it is such
   an instance: `__contains__`'s for `in`, and `__eq__`'s for a `!=` made
   from it: the SystemError.
 
-Pinned by `tests/threadsnake/nopl_hash_order_dev.py` and
+Pinned by `tests/threadsnake/nopl_hash_dev.py` and
 `tests/threadsnake/nopl_truth_dev.py`.
 
 ## setattr() interns the name it's given

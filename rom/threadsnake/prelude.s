@@ -89,6 +89,8 @@ gl_src:
         .word gl_objne & $FFFF, gl_next2 & $FFFF
         .word gl_seqit & $FFFF, gl_bool & $FFFF, gl_rev & $FFFF
         .word gl_binop & $FFFF, gl_lindex & $FFFF, gl_lcount & $FFFF, gl_lremove & $FFFF
+        .word gl_ksort & $FFFF, gl_sortedn & $FFFF, gl_lsort & $FFFF
+        .word gl_min & $FFFF, gl_max & $FFFF, gl_sum & $FFFF
         .assert * - gl_src = (PL_LAST + 1 - PL_VIA) * 2, "a generator helper without its source"
 gl_via:
         .byte "def <via>(*a, **k):",10
@@ -303,10 +305,37 @@ gl_rev:                         ; (#45.2: reversed() of __len__ and
         .byte "    n = len(o)",10
         .byte "    return (o[i] for i in range(n - 1, -1, -1))",10
         .byte 0
-gl_binop:                       ; (U12: BINARY's ==, !=, ordering of two
-        .byte "def <binop>(a, b, k):",10 ; lists, tuples or dicts holding
-        .byte "    if type(a) is dict:",10  ; instances: CPython's way, an
-        .byte "        r = len(a) == len(b)",10 ; item's own == first)
+; <binop>(a, b, k): BINARY's op k again, in bytecode (dunders.s
+; dn_redirect, U12): ==, != and ordering of two lists, tuples or dicts
+; holding instances, CPython's way (an item's own == first); U13: the
+; record's arithmetic too (a + b ...), so every op it names has its
+; bytecode.
+gl_binop:
+        .byte "def <binop>(a, b, k):",10
+        .byte "    if k < 5 or k > 10:",10
+        .byte "        if k == 0:",10
+        .byte "            return a + b",10
+        .byte "        if k == 1:",10
+        .byte "            return a - b",10
+        .byte "        if k == 2:",10
+        .byte "            return a * b",10
+        .byte "        if k == 3:",10
+        .byte "            return a // b",10
+        .byte "        if k == 4:",10
+        .byte "            return a % b",10
+        .byte "        if k == 15:",10
+        .byte "            return a ** b",10
+        .byte "        if k == 16:",10
+        .byte "            return a << b",10
+        .byte "        if k == 17:",10
+        .byte "            return a >> b",10
+        .byte "        if k == 18:",10
+        .byte "            return a & b",10
+        .byte "        if k == 19:",10
+        .byte "            return a ^ b",10
+        .byte "        return a | b",10
+        .byte "    if type(a) is dict:",10
+        .byte "        r = len(a) == len(b)",10
         .byte "        if r:",10
         .byte "            for key in a:",10
         .byte "                if key not in b:",10
@@ -384,6 +413,165 @@ gl_lremove:                     ; (U12: list.remove over instances)
         .byte "            return",10
         .byte "        i += 1",10
         .byte "    raise ValueError('list.remove(x): x not in list')",10
+        .byte 0
+gl_ksort:                       ; (U13: <keysort>(lst, items, keys, rev) in
+                                ; bytecode, methods.s ms_sort's way, compare
+                                ; for compare: CPython's below 64 items)
+        .byte "def <ksort>(lst, items, keys, rev):",10
+        .byte "    n = len(keys)",10
+        .byte "    a = [i for i in range(n)]",10
+        .byte "    rev = bool(rev)",10
+        .byte "    if rev:",10
+        .byte "        a.reverse()",10
+        .byte "    if n < 64:",10
+        .byte "        i = 1",10
+        .byte "        while i < n and not keys[a[i]] < keys[a[i - 1]]:",10
+        .byte "            i += 1",10
+        .byte "        if i < n:",10
+        .byte "            up = False",10
+        .byte "            if i >= 2:",10
+        .byte "                if keys[a[0]] < keys[a[i - 1]]:",10
+        .byte "                    up = True",10
+        .byte "                else:",10
+        .byte "                    lo = 0",10
+        .byte "                    hi = i - 1",10
+        .byte "                    while lo < hi:",10
+        .byte "                        a[lo], a[hi] = a[hi], a[lo]",10
+        .byte "                        lo += 1",10
+        .byte "                        hi -= 1",10
+        .byte "            if not up:",10
+        .byte "                i += 1",10
+        .byte "                q = 0",10
+        .byte "                while i <= n:",10
+        .byte "                    if i == n:",10
+        .byte "                        e = True",10
+        .byte "                    elif keys[a[i]] < keys[a[i - 1]]:",10
+        .byte "                        e = False",10
+        .byte "                    elif keys[a[i - 1]] < keys[a[i]]:",10
+        .byte "                        e = True",10
+        .byte "                    else:",10
+        .byte "                        q += 1",10
+        .byte "                        i += 1",10
+        .byte "                        continue",10
+        .byte "                    if q:",10
+        .byte "                        lo = i - q - 1",10
+        .byte "                        hi = i - 1",10
+        .byte "                        while lo < hi:",10
+        .byte "                            a[lo], a[hi] = a[hi], a[lo]",10
+        .byte "                            lo += 1",10
+        .byte "                            hi -= 1",10
+        .byte "                        q = 0",10
+        .byte "                    if e:",10
+        .byte "                        break",10
+        .byte "                    i += 1",10
+        .byte "                lo = 0",10
+        .byte "                hi = i - 1",10
+        .byte "                while lo < hi:",10
+        .byte "                    a[lo], a[hi] = a[hi], a[lo]",10
+        .byte "                    lo += 1",10
+        .byte "                    hi -= 1",10
+        .byte "                while i < n and not keys[a[i]] < keys[a[i - 1]]:",10
+        .byte "                    i += 1",10
+        .byte "            while i < n:",10
+        .byte "                lo = 0",10
+        .byte "                hi = i",10
+        .byte "                p = keys[a[i]]",10
+        .byte "                while lo < hi:",10
+        .byte "                    m = (lo + hi) // 2",10
+        .byte "                    if p < keys[a[m]]:",10
+        .byte "                        hi = m",10
+        .byte "                    else:",10
+        .byte "                        lo = m + 1",10
+        .byte "                a.insert(lo, a.pop(i))",10
+        .byte "                i += 1",10
+        .byte "    else:",10
+        .byte "        w = 1",10
+        .byte "        b = [0] * n",10
+        .byte "        while w < n:",10
+        .byte "            lo = 0",10
+        .byte "            while lo < n:",10
+        .byte "                mid = min(lo + w, n)",10
+        .byte "                hi = min(mid + w, n)",10
+        .byte "                i = lo",10
+        .byte "                j = mid",10
+        .byte "                k = lo",10
+        .byte "                while i < mid and j < hi:",10
+        .byte "                    if keys[a[j]] < keys[a[i]]:",10
+        .byte "                        b[k] = a[j]",10
+        .byte "                        j += 1",10
+        .byte "                    else:",10
+        .byte "                        b[k] = a[i]",10
+        .byte "                        i += 1",10
+        .byte "                    k += 1",10
+        .byte "                while i < mid:",10
+        .byte "                    b[k] = a[i]",10
+        .byte "                    i += 1",10
+        .byte "                    k += 1",10
+        .byte "                while j < hi:",10
+        .byte "                    b[k] = a[j]",10
+        .byte "                    j += 1",10
+        .byte "                    k += 1",10
+        .byte "                lo = hi",10
+        .byte "            a, b = b, a",10
+        .byte "            w *= 2",10
+        .byte "    if rev:",10
+        .byte "        a.reverse()",10
+        .byte "    old = [x for x in items]",10
+        .byte "    k = 0",10
+        .byte "    while k < n:",10
+        .byte "        items[k] = old[a[k]]",10
+        .byte "        k += 1",10
+        .byte 0
+gl_sortedn:                     ; (U13: sorted(x) without key=)
+        .byte "def <sortedn>(it, **k):",10
+        .byte "    lst = [x for x in it]",10
+        .byte "    <keysort>(lst, lst, lst, k.get('reverse', False))",10
+        .byte "    return lst",10
+        .byte 0
+gl_lsort:                       ; (U13: list.sort() without key=: <sort>'s
+                                ; detach)
+        .byte "def <lsort>(lst, **k):",10
+        .byte "    items = <detach>(lst)",10
+        .byte "    done = False",10
+        .byte "    try:",10
+        .byte "        <keysort>(items, items, items, k.get('reverse', False))",10
+        .byte "        done = True",10
+        .byte "    finally:",10
+        .byte "        <detach>(lst, items, done)",10
+        .byte 0
+gl_min:                         ; (U13: min(), max() without key=: val <
+                                ; best, val > best, as CPython's min_max)
+        .byte "def <min>(*a, **k):",10
+        .byte "    first = True",10
+        .byte "    for x in (a[0] if len(a) == 1 else a):",10
+        .byte "        if first:",10
+        .byte "            first = False",10
+        .byte "            best = x",10
+        .byte "        elif x < best:",10
+        .byte "            best = x",10
+        .byte "    if first:",10
+        .byte "        return k['default']",10
+        .byte "    return best",10
+        .byte 0
+gl_max:
+        .byte "def <max>(*a, **k):",10
+        .byte "    first = True",10
+        .byte "    for x in (a[0] if len(a) == 1 else a):",10
+        .byte "        if first:",10
+        .byte "            first = False",10
+        .byte "            best = x",10
+        .byte "        elif x > best:",10
+        .byte "            best = x",10
+        .byte "    if first:",10
+        .byte "        return k['default']",10
+        .byte "    return best",10
+        .byte 0
+gl_sum:                         ; (U13: sum(), result + item)
+        .byte "def <sum>(it, *s, **k):",10
+        .byte "    r = s[0] if s else k.get('start', 0)",10
+        .byte "    for x in it:",10
+        .byte "        r = r + x",10
+        .byte "    return r",10
         .byte 0
 gl_callit:
         .byte "def <callit>(a):",10

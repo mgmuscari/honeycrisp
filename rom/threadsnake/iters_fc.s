@@ -927,6 +927,8 @@ aa_go:  pha                     ; 1,s: 0 any, 1 all
 ; listobject.c). The sort runs over item indices (srt_kp: the keys); it
 ; only reads until the items are written (restartable).
 bi_keysort:
+        lda #BI_KEYSORT         ; an instance's __lt__: the call again as
+        jsr bi_rs_set           ; prelude.s <ksort> (U13)
         lda #2                  ; srt_kp = the keys' cells
         jsr fc_arg
         jsl ts_type_l
