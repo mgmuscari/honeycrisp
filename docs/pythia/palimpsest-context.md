@@ -38,7 +38,7 @@ TimeoutError, SystemError, GeneratorExit. Calling a class makes one: raise Value
 
 Builtins: print, len, str, int, bool, repr, ord, chr, id, hash, abs, min, max, sum, any, all, range, list,
 tuple, dict, set, frozenset, slice, sorted, reversed, enumerate, zip, map, filter, iter, next, type,
-isinstance, issubclass, object, getattr, hasattr, setattr, delattr, vars, super, staticmethod, classmethod, property, exec, eval, compile, breakpoint (in code your exec runs, it pauses there for you).
+isinstance, issubclass, object, getattr, hasattr, setattr, delattr, vars, callable, super, staticmethod, classmethod, property, exec, eval, compile, breakpoint (in code your exec runs, it pauses there for you).
 Methods: str: split rsplit join strip lstrip rstrip startswith endswith find rfind index rindex count
 replace upper lower capitalize title isdigit isalpha isspace isalnum isupper islower splitlines
 partition rpartition zfill ljust rjust center. list: append extend insert pop remove index count reverse

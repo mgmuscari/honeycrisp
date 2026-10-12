@@ -88,6 +88,7 @@ gl_src:
         .word gl_strc & $FFFF, gl_print & $FFFF, gl_echo & $FFFF
         .word gl_objne & $FFFF, gl_next2 & $FFFF
         .word gl_seqit & $FFFF, gl_bool & $FFFF, gl_rev & $FFFF
+        .word gl_binop & $FFFF, gl_lindex & $FFFF, gl_lcount & $FFFF, gl_lremove & $FFFF
         .assert * - gl_src = (PL_LAST + 1 - PL_VIA) * 2, "a generator helper without its source"
 gl_via:
         .byte "def <via>(*a, **k):",10
@@ -301,6 +302,88 @@ gl_rev:                         ; (#45.2: reversed() of __len__ and
         .byte "def <rev>(o):",10     ; __getitem__: its len() at once)
         .byte "    n = len(o)",10
         .byte "    return (o[i] for i in range(n - 1, -1, -1))",10
+        .byte 0
+gl_binop:                       ; (U12: BINARY's ==, !=, ordering of two
+        .byte "def <binop>(a, b, k):",10 ; lists, tuples or dicts holding
+        .byte "    if type(a) is dict:",10  ; instances: CPython's way, an
+        .byte "        r = len(a) == len(b)",10 ; item's own == first)
+        .byte "        if r:",10
+        .byte "            for key in a:",10
+        .byte "                if key not in b:",10
+        .byte "                    r = False",10
+        .byte "                    break",10
+        .byte "                x = a[key]",10
+        .byte "                y = b[key]",10
+        .byte "                if not (x is y or x == y):",10
+        .byte "                    r = False",10
+        .byte "                    break",10
+        .byte "        return r if k == 5 else not r",10
+        .byte "    n = len(a)",10
+        .byte "    m = len(b)",10
+        .byte "    if (k == 5 or k == 6) and n != m:",10
+        .byte "        return k == 6",10
+        .byte "    i = 0",10
+        .byte "    while i < n and i < m:",10
+        .byte "        x = a[i]",10
+        .byte "        y = b[i]",10
+        .byte "        if not (x is y or x == y):",10
+        .byte "            break",10
+        .byte "        i += 1",10
+        .byte "    if i >= n or i >= m:",10
+        .byte "        x = n",10
+        .byte "        y = m",10
+        .byte "    elif k == 5:",10
+        .byte "        return False",10
+        .byte "    elif k == 6:",10
+        .byte "        return True",10
+        .byte "    if k == 5:",10
+        .byte "        return x == y",10
+        .byte "    if k == 6:",10
+        .byte "        return x != y",10
+        .byte "    if k == 7:",10
+        .byte "        return x < y",10
+        .byte "    if k == 8:",10
+        .byte "        return x <= y",10
+        .byte "    if k == 9:",10
+        .byte "        return x > y",10
+        .byte "    return x >= y",10
+        .byte 0
+gl_lindex:                      ; (U12: list/tuple .index over instances)
+        .byte "def <lindex>(s, v, *a):",10
+        .byte "    n = len(s)",10
+        .byte "    i = a[0] if a else 0",10
+        .byte "    e = a[1] if len(a) > 1 else n",10
+        .byte "    if i < 0:",10
+        .byte "        i = max(i + n, 0)",10
+        .byte "    if e < 0:",10
+        .byte "        e = max(e + n, 0)",10
+        .byte "    while i < e and i < len(s):",10
+        .byte "        x = s[i]",10
+        .byte "        if x is v or x == v:",10
+        .byte "            return i",10
+        .byte "        i += 1",10
+        .byte "    if type(s) is tuple:",10
+        .byte "        raise ValueError('tuple.index(x): x not in tuple')",10
+        .byte "    raise ValueError(repr(v) + ' is not in list')",10
+        .byte 0
+gl_lcount:                      ; (U12: list/tuple .count over instances)
+        .byte "def <lcount>(s, v):",10
+        .byte "    c = 0",10
+        .byte "    for x in s:",10
+        .byte "        if x is v or x == v:",10
+        .byte "            c += 1",10
+        .byte "    return c",10
+        .byte 0
+gl_lremove:                     ; (U12: list.remove over instances)
+        .byte "def <lremove>(s, v):",10
+        .byte "    i = 0",10
+        .byte "    while i < len(s):",10
+        .byte "        x = s[i]",10
+        .byte "        if x is v or x == v:",10
+        .byte "            del s[i]",10
+        .byte "            return",10
+        .byte "        i += 1",10
+        .byte "    raise ValueError('list.remove(x): x not in list')",10
         .byte 0
 gl_callit:
         .byte "def <callit>(a):",10

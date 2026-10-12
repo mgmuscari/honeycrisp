@@ -426,15 +426,35 @@ CPython prints it all. Pinned by
 `print_writes_out_a_full_capture_then_cant_restart` in
 `tests/threadsnake_oracle.rs`.
 
-## An instance's __eq__ inside a container is a SystemError (until U12)
+## Dunders native code can't call yet (the dispatch table's NOPL lines)
 
-`==` between instances met inside native work (a tuple's or list's items,
-`list.index`, `x in a list`, a dict's keys) would need the class's
-`__eq__` run from native code. Until U12 sends that work through
-bytecode, an instance whose class defines `__eq__` there is `SystemError:
-a Python frame is needed here` (or "... outside a restartable operation"),
-loud rather than a wrong answer (#40.1). CPython calls `__eq__`. Pinned by
-`tests/threadsnake/eq_inside_dev.py`.
+Native work that meets an instance either sends its operation to
+bytecode, where the dunder runs (U12: `==`, `<` and the rest, `in`,
+`list.index`, `.count`, `.remove` over containers holding instances), or
+is listed in
+`src/rom.rs` `every_path_to_an_instance_exit_is_in_the_dispatch_table`
+under one of these lines. CPython calls the dunder in every case.
+
+- (NOPL hash) A dict's keys and a set's members: an instance hashes by
+  identity, so its class's `__hash__` isn't called and two equal
+  instances are two keys (U14). Where two hashes meet, an instance's
+  `__eq__` is `SystemError: a Python frame is needed ...`.
+- (NOPL order) Ordering and summing in native code: `sorted()`,
+  `list.sort()`, `min()` and `max()` over instances whose class has
+  `__lt__` and the rest (or `__eq__` met there) are `SystemError: a
+  Python frame is needed here` (U13 sorts in bytecode), and `sum()`
+  doesn't call `__add__` or `__radd__` (`TypeError: unsupported operand
+  type(s) for +`).
+- (NOPL argument truth) The truth of a keyword argument that is an
+  instance whose class has `__bool__` or `__len__` (`sorted()`'s and
+  `list.sort()`'s `reverse=`, `zip()`'s `strict=`, `str.splitlines()`'s
+  `keepends`): the SystemError, loud rather than a wrong answer.
+- (NOPL result truth) A dunder's answer taken as a truth, when it is such
+  an instance: `__contains__`'s for `in`, and `__eq__`'s for a `!=` made
+  from it: the SystemError.
+
+Pinned by `tests/threadsnake/nopl_hash_order_dev.py` and
+`tests/threadsnake/nopl_truth_dev.py`.
 
 ## setattr() interns the name it's given
 

@@ -360,7 +360,7 @@ bi_names:
         .byte 9,"<pgetter>", 9,"<psetter>", 10,"<pdeleter>"
         .byte 4,"vars"
         .byte 7,"<objeq>", 7,"<objne>", 9,"<objrepr>", 8,"<objstr>"
-        .byte 6,"<rset>"
+        .byte 6,"<rset>", 8,"callable"
 ; ...then the names of methods and of the attributes and keyword arguments
 ; builtins know (methods.s: MT_FIRST + j is the j-th).
 mt_names:
@@ -744,6 +744,7 @@ ts_binary:
         bcs @cmperr
 @noop:  jmp bin_err
 @cmperr:
+        jsl dn_cmpother_l       ; (an instance's __lt__ ...: a frame, U12)
         ldx #ec_compare & $FFFF
         jmp ts_raise_fc
 @eq:    jsr ts_eq

@@ -1688,6 +1688,9 @@ ls_take:
 ; list.remove(x): the first item equal to x, taken out. restartable up
 ; to the taking: the search only reads.
 lm_remove:
+        lda #RS_METH+J_REMOVE   ; restartable: it finds before it removes
+        ldx #2                  ; (an instance's __eq__: prelude.s, U12)
+        jsr rs_set
         jsr mt_one
         jsr lm_self
         lda #0
@@ -1801,6 +1804,9 @@ sm_find:
 ; list.index(x[, start[, stop]]) / tuple.index(...): the first index of
 ; an item equal to x, from start up to stop (slice-clamped).
 sm_index:
+        lda #RS_METH+J_INDEX    ; restartable: it only reads (U12)
+        ldx #2
+        jsr rs_set
         ldx #1
         ldy #3
         jsr mt_range
@@ -1881,6 +1887,9 @@ sm_bound:
 
 ; list.count(x) / tuple.count(x): how many items equal x. restartable.
 sm_count:
+        lda #RS_METH+J_COUNT    ; restartable: it only reads (U12)
+        ldx #2
+        jsr rs_set
         jsr mt_one
         lda #$0000
         pha                     ; 3,s: the count

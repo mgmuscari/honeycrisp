@@ -889,6 +889,7 @@ aa_go:  pha                     ; 1,s: 0 any, 1 all
         clc
         adc #BI_ANY
         jsr bi_rs
+        .assert BI_ALL = BI_ANY + 1, "aa_go's record: BI_ANY, BI_ALL"
         jsl it_hold_l
 @l:     lda #0
         jsl hd_next_l

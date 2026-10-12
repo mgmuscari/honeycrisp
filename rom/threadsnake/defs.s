@@ -93,6 +93,7 @@ rs_op      = $032A50        ; opcode + 1, or RS_CALL + builtin index
 rs_ip      = $032A52        ; the opcode's offset in the code object
 rs_sp      = $032A54        ; the frame's stack top then (offset in the frame)
 RS_CALL    = $0100
+RS_METH    = $0200            ; + J_*: a method called by name (T4 U12)
 cp_subat   = $032A56        ; where the compiler emitted its last SUBSCR
 cp_nmark   = $032A58        ; an assignment's '=' signs, in bytes of cp_marks
 it_msg     = $032A5A        ; ts_iter_m: the message when it can't iterate
@@ -141,7 +142,7 @@ ss_n       = ss_en + 2              ; and a count
 ss_pc      = ss_n + 2               ; ss_poll's countdown
 tc_fn      = ss_pc + 2              ; vm.s: a builtin's tail call: the function
                                     ; vm_done calls instead of pushing r0 (0: none)
-PL_N       = 32                      ; the prelude's functions (prelude.s),
+PL_N       = 36                      ; the prelude's functions (prelude.s),
 pl_tab     = tc_fn + 4              ; registered at boot, and pythia.s's
                                     ; roots after them (all: gc.s)
 srt_kp     = pl_tab + PL_N*4        ; <keysort>: the keys' first cell (0: none)
@@ -324,7 +325,9 @@ cp_docix   = cp_doclv + 2           ; unit, a function's docstring's constant
                                     ; + 1 (0: none), for its __doc__
 cl_epoch   = cp_docix + LN_UNITS*2  ; classes.s: bumped by every write to a
                                     ; class's namespace (#15.2; never 0)
-dn_skip    = cl_epoch + 2           ; dunders.s: BINARY runs natively once
+dn_skip    = $03A860                ; (T4's dunder state: in the gap below
+                                    ; gc_work, the state block above being
+                                    ; full) dunders.s: BINARY runs natively once
                                     ; (its dunders declined: T4 U7)
 nm_cache   = dn_skip + 2            ; dicts.s nm_str: a tuple of NM_CLINES
                                     ; lines [a name's str, 2n + 1] (a root;
@@ -339,7 +342,8 @@ pr_mark    = pr_nofr + 2            ; print: where in the capture the
 dn_opq     = pr_mark + 2            ; BINARY's native re-run: its two
                                     ; operands, opaque to eq_other (#41;
                                     ; +2 0: none)
-TS_STATE_END = dn_opq + 8
+        .assert dn_opq + 8 <= gc_work, "T4's dunder state runs into gc_work"
+TS_STATE_END = cl_epoch + 2
         .assert mt_grid + MR_ROWS*MT_NAMES <= cp_kwtop, "the method grid runs into cp_kwn"
         .assert TS_STATE_END <= nm_text, "Tier 1's state runs into the name text"
         .assert nm_next + NM_MAX*2 <= lx_tok0, "the name chains run into Tier 1's state"
@@ -653,6 +657,8 @@ OPL_BIN    = 2              ; BINARY's length (FRK_BIN*'s, FRK_REDO2's)
 OPL_PRINT  = 1              ; PRINT_EXPR's (FRK_REDO1's: the echo)
 OPL_STAREXT = 2             ; STAR_EXTEND's (FRK_REDO2's)
 OPL_UNPACK = 3              ; UNPACK_SEQUENCE's, UNPACK_EX's (FRK_REDO3's)
+OPL_NOT    = 1              ; NOT's (FRK_TRB1's, FRK_TRL1's, #47.2)
+OPL_JUMP   = 3              ; the conditional jumps' (FRK_TRB3's, FRK_TRL3's)
 
 ; ---- tokens ----
 T_EOF      = 0
@@ -740,7 +746,7 @@ KW_DEL     = 30
 KW_YIELD   = 31
 KW_NONLOCAL = 32
 KW_N       = 35             ; every Python keyword is reserved
-BI_N       = 73             ; builtins, named after the keywords
+BI_N       = 74             ; builtins, named after the keywords
 ; builtins that are also types (isinstance, <class '...'>)
 BI_PRINT   = 0              ; (U9: its restart record)
 BI_STR     = 2
@@ -783,6 +789,7 @@ BI_OBJNE   = 69             ; through super() and object.X (U9, #40.2)
 BI_OBJREPR = 70
 BI_OBJSTR  = 71
 BI_RSET    = 72             ; <rset>(): the objects being repr'd (U9b)
+BI_CALLABLE = 73            ; callable() (U12, #48)
 C_TYPEX    = $0800          ; any other type (NoneType, function, an
                             ; iterator's...) is C_TYPEX + 4 * its TX_* code
 C_EXC      = $0A00          ; exception class k (exc.s EX_*) is C_EXC + 4k

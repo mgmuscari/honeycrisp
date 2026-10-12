@@ -34,7 +34,7 @@ bi_table:
         .word bxv_pgetter & $FFFF, bxv_psetter & $FFFF, bxv_pdeleter & $FFFF
         .word bxv_vars & $FFFF
         .word bxv_objeq & $FFFF, bxv_objne & $FFFF, bxv_objrepr & $FFFF, bxv_objstr & $FFFF
-        .word bxv_rset & $FFFF
+        .word bxv_rset & $FFFF, bxv_callable & $FFFF
         .assert * - bi_table = BI_N * 2, "a builtin without a routine"
 ; Per builtin: 1 when it takes keyword arguments (methods.s kw_get).
 bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
@@ -49,7 +49,7 @@ bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
         .byte 0, 0, 1, 0, 0, 0  ; staticmethod .. <pdeleter> (property: #29.2)
         .byte 0                 ; vars
         .byte 0, 0, 0, 0        ; <objeq> .. <objstr>
-        .byte 0                 ; <rset>
+        .byte 0, 0              ; <rset>, callable
         .assert * - bi_kwok = BI_N, "a builtin without its keyword flag"
 
 
@@ -965,7 +965,7 @@ is_types:
         .byte TY_DESCR, TY_DESCR, TY_DESCR, 0, 0, 0 ; (types) .. <pdeleter>
         .byte 0                 ; vars
         .byte 0, 0, 0, 0        ; <objeq> .. <objstr>
-        .byte 0                 ; <rset>
+        .byte 0, 0              ; <rset>, callable
         .assert * - is_types = BI_N, "a builtin without its isinstance type"
 
 ; repr(x): a new str of what printing x's repr prints. restartable, as

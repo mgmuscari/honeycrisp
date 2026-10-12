@@ -303,20 +303,19 @@ mod tests {
         assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 
-    /// The compile never polls (mailbox #60): nothing in $FD, and nothing
-    /// the constant folder reaches (ts_fold_l, cp_set_fold), gets to
-    /// vm_poll. An agent's EXEC is compiled before py_inexec is set
-    /// (pythia.s pe_go), so a Ctrl-C taken there would be the driver's,
-    /// and inside folding fo_s would turn its raise into "not foldable".
-    /// The routines are a graph: a global label's jumps, calls, branches,
-    /// pushed addresses (pea, per) and `.word` entries, LONG and THUNK
-    /// veneers, and a fall into the next label. A raise ends a compile (it never comes back), so the
-    /// walk stops at ts_raise and ts_err_end.
-    #[test]
-    fn the_compile_never_polls() {
-        use std::collections::{HashMap, HashSet, VecDeque};
-        let img = assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF).unwrap();
+    /// Threadsnake's routines as a graph (the lints below): a global
+    /// label's jumps, calls, branches, pushed addresses (pea, per) and
+    /// `.word` entries, LONG and THUNK veneers, and a fall into the next
+    /// label; and, per label, every name its operands spell (`refs`).
+    struct TsGraph {
+        next: std::collections::HashMap<String, Vec<String>>,
+        refs: std::collections::HashMap<String, std::collections::HashSet<String>>,
+    }
+
+    fn ts_graph() -> TsGraph {
+        use std::collections::{HashMap, HashSet};
         let mut next: HashMap<String, Vec<String>> = HashMap::new();
+        let mut refs: HashMap<String, HashSet<String>> = HashMap::new();
         let ident = |s: &str| -> Vec<String> {
             s.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '@'))
                 .filter(|w| !w.is_empty() && !w.starts_with('@') && !w.starts_with(|c: char| c.is_ascii_digit()))
@@ -353,6 +352,7 @@ mod tests {
                     continue;
                 }
                 let Some(c) = &cur else { continue };
+                refs.entry(c.clone()).or_default().extend(ident(operand));
                 // (pea/per: an address pushed for an rts or rtl to go to, #69.)
         let jumps = ["jsr", "jsl", "jmp", "jml", "bra", "brl", "beq", "bne", "bcc", "bcs", "bmi", "bpl", "bvc", "bvs", "pea", "per"];
                 if jumps.contains(&mn.as_str()) || mn == ".word" {
@@ -363,6 +363,21 @@ mod tests {
                 }
             }
         }
+        TsGraph { next, refs }
+    }
+
+    /// The compile never polls (mailbox #60): nothing in $FD, and nothing
+    /// the constant folder reaches (ts_fold_l, cp_set_fold), gets to
+    /// vm_poll. An agent's EXEC is compiled before py_inexec is set
+    /// (pythia.s pe_go), so a Ctrl-C taken there would be the driver's,
+    /// and inside folding fo_s would turn its raise into "not foldable".
+    /// The routines are ts_graph's. A raise ends a compile (it never comes back), so the
+    /// walk stops at ts_raise and ts_err_end.
+    #[test]
+    fn the_compile_never_polls() {
+        use std::collections::{HashMap, HashSet, VecDeque};
+        let img = assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF).unwrap();
+        let next = ts_graph().next;
         // (A raise ends the compile, by any of its entries: the message it
         // prints can't need a frame, TSF_ERRMSG, though the graph can't
         // tell: T4 U9's dn_prinst.)
@@ -397,6 +412,192 @@ mod tests {
             }
         }
         assert!(seen.contains("ts_binary") || seen.contains("int_add"), "the walk reached the folder's routines");
+    }
+
+    /// The dispatch table (mailbox #7.1, #8 Root 2): every opcode, builtin
+    /// and method (vm_ops, bi_table, mt_tab) that reaches an instance's
+    /// exit from native code says how it gets there. An exit is where a
+    /// choke point meets an instance: ts_eq's (dn_eqother), ts_cmp's
+    /// (dn_cmpother), ts_print_repr's (dn_prinst), ts_truth's (dn_truth),
+    /// ts_subscr's (dn_item); and ts_hash, which calls no dunder yet (U14:
+    /// every path to it is listed now). (ts_binary's arithmetic has no
+    /// exit: sum() is U13's.) Each
+    /// (root, exit) is one of:
+    /// - `PL_*`: the op again in bytecode, the prelude function named: a
+    ///   restart record (rs_set, then dunders.s dn_rtab) or a call the
+    ///   root makes itself (bool()'s <bool>);
+    /// - `FRK_*`: path 1, the dunder's frame pushed by the op, that kind;
+    /// - `NOPL tag`: not redirected, a deviation: docs/threadsnake-
+    ///   deviations.md names `(NOPL tag)`.
+    /// A path found that the table lacks fails, and so does an entry the
+    /// graph no longer finds (a stale line hides the next one). The walk
+    /// is ts_graph's, stopping at a raise, at the dispatch tables (their
+    /// entries are roots of their own), and at the cuts below: each a place
+    /// the graph can't see that no instance gets through, with why.
+    #[test]
+    fn every_path_to_an_instance_exit_is_in_the_dispatch_table() {
+        use std::collections::{HashMap, HashSet, VecDeque};
+        let TsGraph { next, refs } = ts_graph();
+        let exits = [("eq", "dn_eqother"), ("repr", "dn_prinst"), ("truth", "dn_truth"), ("item", "dn_item"),
+            ("hash", "ts_hash"), ("order", "dn_cmpother")];
+        let cuts: &[(&str, &str)] = &[
+            ("cl_dget", "a namespace's dict (a class's, an instance's): its keys are str names"),
+            ("cl_store_name", "the same: a class body's namespace"),
+            ("cl_delete_name", "the same"),
+            ("cl_fillcell", "the same: __classcell__ out of a class's namespace"),
+            ("cl_moddoc", "the same: __module__ and __doc__ into it"),
+            ("cl_dsnap", "the same: vars(C) copies str keys"),
+            ("fn_getattr", "a function's __dict__: str keys"),
+            ("ts_setattr", "an instance's __dict__: str keys"),
+            ("ts_delattr", "the same"),
+            ("hd_kwargs", "keyword arguments: str keys"),
+            ("vm_push", "a new frame: its own ops are roots, binding str keyword names"),
+            ("vm_bind", "the same"),
+            ("dn_pushgo", "path 1: the dunder's frame (its ops are roots)"),
+            ("vm_run", "a nested run: its ops are roots"),
+            ("ts_repl", "the same: the REPL (a pause, a session)"),
+            ("ex_unwind", "an exception's handler: bytecode; its text is ex_pstr's"),
+            ("ex_pstr", "an exception's text: native (py_brep), #5.3"),
+            ("ts_brepr", "native repr (py_brep): an instance as <C object>, #5.3"),
+            ("in_bad", "int()'s message prints the str it couldn't parse"),
+            ("cl_putname", "a class's name: a str"),
+            ("cl_puttype", "the same"),
+            ("cl_putcls", "the same"),
+            ("gn_load", "compiling the prelude: str names"),
+            ("gen_opcall", "the op already sent to bytecode"),
+            ("ts_frame_needed", "the exit itself: the record's op in bytecode (dn_redirect)"),
+        ];
+        let cut_edges: &[(&str, &str, &str)] = &[
+            ("gen_end", "ts_print_whole", "StopIteration's message (TSF_ERRMSG: dn_prinst prints natively)"),
+            ("ga_find", "ts_print_value_l", "AttributeError's message: str names (TSF_ERRMSG)"),
+            ("cx_add", "ht_find", "a keyword's name: str_t0 has checked it is a str"),
+            ("cx_add", "ts_print_repr", "TypeError's message: the str name (TSF_ERRMSG)"),
+            ("bi_objrepr", "bi_repr_l", "object.__repr__: pr_nofr (never the class's __repr__)"),
+            ("bi_delattr", "ht_del_l", "an instance's __dict__ by a str name"),
+        ];
+        // (a dict's or set's keys: ht_find's ts_eq, ts_hash)
+        const KEYS: &[&str] = &["op_subscr", "op_store_subscr", "op_delete_subscr", "op_build_map", "op_build_set",
+            "op_set_add", "op_map_add", "op_set_consts", "op_dict_merge", "bi_dict", "bi_set", "bi_frozenset", "bi_type",
+            "bi_fromkeys", "dm_get", "dm_pop", "dm_setdefault", "dm_update", "dm_copy", "dm_popitem", "sm_add",
+            "sm_remove", "sm_discard", "sm_update", "sm_copy", "sm_union", "sm_intersection", "sm_difference",
+            "sm_symdiff", "sm_issubset", "sm_issuperset", "sm_isdisjoint", "sm_intersection_update",
+            "sm_difference_update", "sm_symdiff_update"];
+        const HASHES: &[&str] = &["op_binary", "bi_hash", "bxv_sorted", "bxv_min", "bxv_max", "bxv_sum", "bxv_keysort",
+            "lm_remove", "sm_index", "sm_count", "lm_sort"];
+        const ORDER: &[&str] = &["bxv_sorted", "bxv_min", "bxv_max", "bxv_sum", "bxv_keysort", "lm_sort"];
+        let table: &[(&str, &str, &[&str])] = &[
+            ("eq", "PL_BINOP", &["op_binary"]),
+            ("eq", "PL_LINDEX", &["sm_index"]),
+            ("eq", "PL_LCOUNT", &["sm_count"]),
+            ("eq", "PL_LREMOVE", &["lm_remove"]),
+            ("eq", "NOPL hash", KEYS),
+            ("eq", "NOPL order", ORDER),
+            ("repr", "PL_ECHO", &["op_print_expr"]),
+            ("repr", "PL_PRINT", &["bi_print"]),
+            ("repr", "PL_STRC", &["bi_str", "bi_repr", "bxv_objstr"]),
+            ("truth", "FRK_TRB1", &["op_not"]),
+            ("truth", "FRK_TRB3", &["op_pop_jump_if_false", "op_jump_if_false_or_pop", "op_jump_if_true_or_pop"]),
+            ("truth", "PL_ANY", &["bxv_any"]),
+            ("truth", "PL_ALL", &["bxv_all"]),
+            ("truth", "PL_BOOL", &["bi_tobool"]),
+            // dn_binret's: __contains__'s answer, the != made from __eq__'s
+            ("truth", "NOPL result truth", &["op_return"]),
+            // zip(strict=), sorted()/list.sort()'s reverse=, splitlines()
+            ("truth", "NOPL argument truth", &["bxv_zip", "bxv_sorted", "bxv_keysort", "lm_sort", "sxv_splitlines"]),
+            ("item", "FRK_GETI", &["op_subscr"]),
+            ("item", "FRK_SETI", &["op_store_subscr"]),
+            ("item", "FRK_DELI", &["op_delete_subscr"]),
+            ("hash", "NOPL hash", &[KEYS, HASHES].concat().leak()),
+            ("order", "PL_BINOP", &["op_binary"]),
+            ("order", "NOPL order", ORDER),
+        ];
+        let deviations = include_str!("../docs/threadsnake-deviations.md");
+        let words = |t: &str| -> Vec<String> {
+            refs[t].iter().filter(|w| next.contains_key(*w) || refs.contains_key(*w)).cloned().collect()
+        };
+        let mut roots: Vec<String> = Vec::new();
+        for t in ["vm_ops", "bi_table", "mt_tab"] {
+            let mut w = words(t);
+            w.sort();
+            roots.extend(w.into_iter().filter(|w| !roots.contains(w) && !["vm_ops", "bi_table", "mt_tab"].contains(&w.as_str()))
+                .collect::<Vec<_>>());
+        }
+        assert!(roots.len() > 200, "the roots: {}", roots.len());
+        for (c, _) in cuts {
+            assert!(next.contains_key(*c), "the cut {c} is no routine");
+        }
+        for (a, b, _) in cut_edges {
+            assert!(next.get(*a).is_some_and(|n| n.iter().any(|x| x == b)), "the cut {a} -> {b} is no edge");
+        }
+        let stop: HashSet<&str> = ["ts_raise", "ts_raise_l", "ts_raise_fc", "ts_raise_fc_l", "ts_raise_m", "ts_err_end",
+            "ts_err_end_l", "vm_ops", "bi_table", "mt_tab"].into_iter().chain(cuts.iter().map(|c| c.0)).collect();
+        let mut found: HashMap<(String, &str), String> = HashMap::new();
+        let mut reached: HashMap<String, HashSet<String>> = HashMap::new();
+        for r in &roots {
+            let mut from: HashMap<String, String> = HashMap::new();
+            let mut seen: HashSet<String> = HashSet::from([r.clone()]);
+            let mut todo = VecDeque::from([r.clone()]);
+            while let Some(x) = todo.pop_front() {
+                if x != *r && stop.contains(x.as_str()) {
+                    continue;
+                }
+                for n in next.get(&x).into_iter().flatten() {
+                    if cut_edges.iter().any(|(a, b, _)| *a == x && b == n) {
+                        continue;
+                    }
+                    if seen.insert(n.clone()) {
+                        from.insert(n.clone(), x.clone());
+                        todo.push_back(n.clone());
+                    }
+                }
+            }
+            for (e, label) in exits {
+                if seen.contains(label) {
+                    let mut path = vec![label.to_string()];
+                    while let Some(p) = from.get(path.last().unwrap()) {
+                        path.push(p.clone());
+                    }
+                    path.reverse();
+                    found.insert((r.clone(), e), path.join(" -> "));
+                }
+            }
+            reached.insert(r.clone(), seen);
+        }
+        let mut listed: HashMap<(String, &str), &str> = HashMap::new();
+        for (e, how, rs) in table {
+            for r in *rs {
+                assert!(listed.insert((r.to_string(), *e), how).is_none(), "{r} ({e}) is in the table twice");
+            }
+        }
+        let mut missing: Vec<String> = found.iter().filter(|(k, _)| !listed.contains_key(*k))
+            .map(|((r, e), p)| format!("{r} ({e}): {p}")).collect();
+        missing.sort();
+        assert!(missing.is_empty(), "paths to an instance's exit the dispatch table lacks:\n{}", missing.join("\n"));
+        let mut stale: Vec<String> = listed.keys().filter(|k| !found.contains_key(*k)).map(|(r, e)| format!("{r} ({e})")).collect();
+        stale.sort();
+        assert!(stale.is_empty(), "table entries the graph no longer finds: {}", stale.join(", "));
+        // dn_rtab's pairs: the record's names (RS_METH + J_REMOVE ...) -> PL_*
+        let dunders = FILES.iter().find(|(n, _)| *n == "threadsnake/dunders.s").unwrap().1;
+        let rtab: Vec<(Vec<&str>, &str)> = dunders.split_once("\ndn_rtab:").unwrap().1.lines().skip(1)
+            .map_while(|l| l.trim().strip_prefix(".word "))
+            .map(|l| {
+                let (rec, pl) = l.split(';').next().unwrap().split_once(',').unwrap();
+                (rec.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|w| !w.is_empty() && !w.starts_with(|c: char| c.is_ascii_digit())).collect(), pl.trim())
+            }).collect();
+        assert!(rtab.len() >= 10, "dn_rtab: {}", rtab.len());
+        for ((r, e), how) in &listed {
+            let seen = &reached[r];
+            let names = |w: &str| seen.iter().any(|l| refs.get(l).is_some_and(|f| f.contains(w)));
+            if let Some(tag) = how.strip_prefix("NOPL ") {
+                assert!(deviations.contains(&format!("(NOPL {tag})")), "{r} ({e}): no deviation line names (NOPL {tag})");
+            } else if how.starts_with("PL_") {
+                let by_record = (seen.contains("rs_set") || seen.contains("rs_set_l"))
+                    && rtab.iter().any(|(rec, pl)| pl == how && rec.iter().all(|w| names(w)));
+                assert!(by_record || names(how), "{r} ({e}): neither a restart record for {how} nor a call of it");
+            } else {
+                assert!(how.starts_with("FRK_") && names(how), "{r} ({e}): reaches no {how}");
+            }
+        }
     }
 
     /// $FC's copies of $FE's leaf routines (strings.s fc_*) come from one

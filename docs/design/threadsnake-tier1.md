@@ -1227,7 +1227,10 @@ the lead.
     protocol: GET_ITER and `iter()` give the prelude's `<seqiter>`.
   - `reversed(x)`: `__reversed__`, tail-called; else, with `__getitem__`,
     the prelude's `<rev>` (its `len()` at once, as CPython's) (#45.2).
-  - #46: `vm_discard` drops `<rset>` (remade empty when next asked);
+  - #46: `vm_discard` drops `<rset>` (remade empty when next asked: a
+    harmless guard with no reachable case, #49. KILL skips finallys but
+    then cold-resets the machine, and no path discards frames, skips
+    `<strc>`'s finally and keeps the session; untested, not pinned);
     CALL_EX's invariant is written at both ends (`cp_call_op`,
     `op_call_ex`); `__getattr__` will go after `dn_objattr`.
   - errors_gen_19.py's torture budget moves 5,000 → 5,500 frames. It
@@ -1245,6 +1248,46 @@ the lead.
     `P(1) in [P(0), P(1)]`, `[P(1)].index(P(1))`. #5.1's pins: with a
     printing `__eq__`, `[A()]==[A()]`, `A() in [A()]` and
     `[1,[A()]].index(...)` print as many lines as CPython's.
+- **U12, as built:**
+  - The comparisons go to bytecode whole. When native work meets an
+    instance at ts_eq (`dn_eqother`: the class has `__eq__`) or at ts_cmp
+    (`dn_cmpother`: `__lt__` and the rest, or t1's reflection), a frame
+    is needed. op_binary's record (OP_BINARY+1) re-runs the BINARY as
+    the prelude's `<binop>(a, b, k)`, past the op. `<binop>` does dict
+    `==` by length, key and value, and list and tuple comparisons item by
+    item with CPython's identity shortcut, each item's own `==` or `<`
+    running as bytecode (path 1). `in`/`not in` go to `<in>`/`<notin>`.
+  - `list.index`, `.count`, `list.remove` (and tuple's) record
+    RS_METH+J_*, so CALL_METHOD's call is re-run as `<lindex>`,
+    `<lcount>`, `<lremove>`, with CPython's messages. Any other way of
+    calling them is loud.
+  - BINARY's native re-run after its dunders declined records nothing.
+    Its two operands are opaque to `dn_eqother`/`dn_cmpother` (#36.2,
+    #41).
+  - The dispatch table is `src/rom.rs`
+    `every_path_to_an_instance_exit_is_in_the_dispatch_table`.
+    - It covers every opcode, builtin and method that reaches an
+      instance's exit (eq, order, repr, truth, item, and hash for U14).
+    - Each path is a PL_* (the record and dn_rtab, or a call it makes), a
+      path-1 FRK_*, or a NOPL line in the deviations.
+    - Cuts where the graph can't see that no instance gets through (str
+      keys, error messages, new frames) are named, with a reason.
+    - A missing or stale entry fails, and so does a PL whose record is
+      gone (checked by mutation: dropping `lm_remove`'s rs_set, or
+      giving it J_INDEX's record).
+  - #47.3's native truths show up there as `NOPL result truth`
+    (`dn_binret`: `__contains__`'s answer, `!=` from `__eq__`) and `NOPL
+    argument truth` (zip's `strict=`, sort's `reverse=`, `splitlines`).
+    `any`/`all` are PL.
+  - OPL_NOT and OPL_JUMP are named in op_len and asserted (#47.2).
+    `truth_raise_at_jump.py` is #10's first pin that fails when
+    `dn_truthret`'s @start is dropped (#47.1, #49).
+  - `callable()` (#48).
+  - The T4 dunder state moved out of bank 3's Tier 1 block, which it had
+    filled, to $03A860 (asserted below gc_work).
+  - Still to come, all in the table: sorted/min/max (SystemError) and
+    sum (TypeError) over instances are U13's, and keys' `__hash__` is
+    U14's.
 - **U13. Path 2 for ordering.**
   - `list.sort()` and `sorted()` (with or without `key=`), and
     `min`/`max` over instances, sort through a prelude sort that

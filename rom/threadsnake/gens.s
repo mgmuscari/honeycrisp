@@ -659,7 +659,11 @@ PL_NEXT2   = 25             ; (U10: next(it, default) of an instance)
 PL_SEQIT   = 26             ; (U11: the old protocol's iterator; bool(x))
 PL_BOOL    = 27
 PL_REV     = 28             ; (#45.2: reversed() of __len__ + __getitem__)
-PL_LAST    = PL_REV         ; the last helper compiled on first use
+PL_BINOP   = 29             ; (U12: ==, != and ordering of containers that
+PL_LINDEX  = 30             ; hold instances; list/tuple .index, .count,
+PL_LCOUNT  = 31             ; list.remove over them)
+PL_LREMOVE = 32
+PL_LAST    = PL_LREMOVE     ; the last helper compiled on first use
 GP_ONE     = $80            ; bi_genpl: only when given one positional argument
 
 ; Per builtin: where a call with a generator among its positional
@@ -679,7 +683,7 @@ bi_genpl:
         .byte 0, 0, 0, 0, 0, 0                                      ; staticmethod .. <pdeleter>
         .byte 0                                                     ; vars
         .byte 0, 0, 0, 0                                            ; <objeq> .. <objstr>
-        .byte 0                                                     ; <rset>
+        .byte 0, 0                                                  ; <rset>, callable
         .assert * - bi_genpl = BI_N, "a builtin without its generator entry"
         .assert BI_ZIP = 18 && BI_FROMKEYS = 39, "bi_genpl's order"
 
@@ -1060,6 +1064,7 @@ gl_dflt:
         .byte 0                 ; <next2>
         .byte 0, 0              ; <seqiter>, <bool>
         .byte 0                 ; <rev>
+        .byte 0, 0, 0, 0        ; <binop>, <lindex>, <lcount>, <lremove>
         .assert * - gl_dflt = PL_LAST + 1 - PL_VIA, "a generator helper without its defaults"
         .assert PL_ENUM - PL_VIA = 7 && PL_ZIP - PL_VIA = 8, "gl_dflt's order"
 

@@ -911,16 +911,66 @@ dn_redirect:
         plb
         lda t2+2
         cmp #OP_PRINT_EXPR+1
-        bne @call
+        bne @nec
         lda #FRK_REDO1          ; the echo: <echo>(x) in its place, then
         sta f:fr_knext          ; PRINT_EXPR again on its None (1 long)
         lda t2
         ldx #1
         jml gen_opcall
+@nec:   cmp #OP_BINARY+1
+        bne @nbin
+        lda vm_ip               ; BINARY (U12): done in the prelude, its
+        clc                     ; result in [a b]'s place, past the op
+        adc #OPL_BIN
+        sta vm_ip
+        ldy #1                  ; (its B_* at the op's start)
+        lda vm_ip
+        sec
+        sbc #OPL_BIN
+        sta p2
+        lda vm_ip+2
+        sta p2+2
+        lda [p2],y
+        and #$00FF
+        cmp #B_IN               ; in, not in: <in>(v, it), <notin>(v, it)
+        bne @nin
+        lda #PL_IN
+        bra @two
+@nin:   cmp #B_NOTIN
+        bne @k
+        lda #PL_NOTIN
+@two:   ldx #2
+        jml gen_opcall
+@k:     asl a                   ; the rest: <binop>(a, b, k)
+        ora #$0001
+        sta [vm_sp]
+        lda #$0000
+        ldy #2
+        sta [vm_sp],y
+        lda vm_sp
+        clc
+        adc #4
+        sta vm_sp
+        lda #PL_BINOP
+        ldx #3
+        jml gen_opcall
+@nbin:  cmp #RS_METH            ; a method's: only as CALL_METHOD calls it
+        bcc @call               ; (self in its place); any other way loud
+        lda [vm_ip]
+        and #$00FF
+        cmp #OP_CALL_METHOD
+        beq @call
+        cmp #OP_CALL_METHOD_KW
+        beq @call
+        ldx #e_frame & $FFFF
+        jml ts_raise_l
 @call:  lda [vm_ip]             ; a call: CALL_KW's names back on the stack
         and #$00FF
         cmp #OP_CALL_KW
+        beq @kw
+        cmp #OP_CALL_METHOD_KW
         bne @nkw
+@kw:
         lda vm_sp
         clc
         adc #4
@@ -952,7 +1002,11 @@ dn_rtab:
         .word RS_CALL+BI_REPR, PL_STRC
         .word RS_CALL+BI_PRINT, PL_PRINT
         .word OP_PRINT_EXPR+1, PL_ECHO
-DN_RTAB_N  = 6
+        .word OP_BINARY+1, PL_BINOP       ; (U12: ==, in ... over containers
+        .word RS_METH+J_INDEX, PL_LINDEX  ; holding instances; list/tuple
+        .word RS_METH+J_COUNT, PL_LCOUNT  ; .index, .count, list.remove)
+        .word RS_METH+J_REMOVE, PL_LREMOVE
+DN_RTAB_N  = 10
 
 ; ---- iteration (U10) --------------------------------------------------------------
 
@@ -1462,6 +1516,7 @@ dn_truth:
         lda #$0001
         rts
 @frame: sta m0                  ; m0: the kind (NOT's; +2 for a jump)
+        .assert FRK_TRB3 = FRK_TRB1 + 2 && FRK_TRL3 = FRK_TRL1 + 2, "a jump's truth kinds: NOT's + 2"
         pla
         sta t0
         pla
@@ -1597,6 +1652,7 @@ dn_item:
         clc
         adc #FRK_GETI
         sta f:fr_knext
+        .assert FRK_SETI = FRK_GETI + 1 && FRK_DELI = FRK_GETI + 2, "the item kinds: dn_itemops' order"
         lda m0                  ; [x i] f: args (x, i); [v x i] v f: args
         cmp #1                  ; (x, i, v)
         bne @two
@@ -2044,9 +2100,9 @@ dn_truthret:
         stz t0+2
         jsr dn_drop
         jmp dn_pusht0
-@jump:  lda vm_ip               ; p2: the op (3 back)
+@jump:  lda vm_ip               ; p2: the op (OPL_JUMP back)
         sec
-        sbc #3
+        sbc #OPL_JUMP
         sta p2
         lda vm_ip+2
         sta p2+2
@@ -2077,16 +2133,17 @@ dn_truthret:
         sta vm_ip+2
         clc
         rts
-@start: txa                     ; vm_ip at the op's start: 1 or 3 back
-        cmp #FRK_TRB3
-        lda #1
+@start: txa                     ; vm_ip at the op's start: OPL_NOT or
+        cmp #FRK_TRB3           ; OPL_JUMP back
+        lda #OPL_NOT
         bcc @s1
-        lda #3
+        lda #OPL_JUMP
 @s1:    eor #$FFFF
         sec
         adc vm_ip
         sta vm_ip
         rts
+        .assert FRK_TRB1 + 1 = FRK_TRL1 && FRK_TRB3 = FRK_TRL1 + 1 && FRK_TRL3 = FRK_TRB3 + 1, "the truth kinds: NOT's two below the jumps' (#47.2)"
 
 ; <rset>(): the objects whose repr is being built, across frames: prelude.s
 ; <strc>'s guard ([...]), CPython's Py_ReprEnter (U9b, #44.4). One list
@@ -2106,6 +2163,62 @@ bi_rset:
         lda f:pl_tab+PL_RSET*4+2
         sta r0+2
         rts
+
+; callable(x) (#48): a builtin, a builtin type's method, a type, an
+; exception class; a function, a bound method, a class, a staticmethod;
+; an instance whose class has __call__ (its own __call__ doesn't count).
+bi_callable:
+        lda bi_argc
+        cmp #1
+        beq @a
+        sta err_n
+        ldx #ec_bione & $FFFF
+        jml ts_raise_fc_l
+@a:     lda [bi_args]
+        sta t0
+        ldy #2
+        lda [bi_args],y
+        sta t0+2
+        bne @heap
+        lda t0                  ; immediates: builtins, methods, types
+        cmp #C_BUILTIN
+        bcc @no
+        cmp #C_BUILTIN+BI_N*4
+        bcc @yes
+        cmp #C_METHOD
+        bcc @no
+        cmp #C_EXC+EX_N*4
+        bcc @yes
+@no:    lda #C_FALSE
+        bra @r
+@heap:  lda t0
+        and #$0003
+        bne @no
+        lda [t0]
+        and #$00FF
+        cmp #TY_FUNC
+        beq @yes
+        cmp #TY_BOUND
+        beq @yes
+        cmp #TY_CLASS
+        beq @yes
+        cmp #TY_DESCR
+        bne @ni
+        ldy #DS_KIND            ; staticmethod's (an int cell, 0)
+        lda [t0],y
+        cmp #1
+        beq @yes
+        bra @no
+@ni:    jsr dn_icls
+        bcc @no
+        lda #DN_CALL-DN_FWD
+        jsr dn_findt
+        bcc @no
+@yes:   lda #C_TRUE
+@r:     sta r0
+        stz r0+2
+        rts
+        .assert C_METHOD < C_TYPEX && C_TYPEX < C_EXC, "callable()'s immediates: methods, types, exception classes in one run"
 
 ; ---- object's own dunders (U9, #40.2) ------------------------------------------
 
@@ -2185,11 +2298,17 @@ bi_objstr:
         rts
 
 ; eq_other met an instance (t0 or t1): one whose class has __eq__ needs a
-; frame (ts_frame_needed: a SystemError until U12 redirects it, #40.1),
-; unless the two are BINARY's own operands in its native re-run (#41).
-; t0, t1 kept.
+; frame (ts_frame_needed: the op in the restart record again in bytecode,
+; U12; a SystemError without one), unless the two are BINARY's own
+; operands in its native re-run (#41). t0, t1 kept.
 ; Entry A16 I16; exit A16 I16. A, X, Y, p1, p2, m0, m1 clobbered.
 dn_eqother:
+        lda #DN_CMP-DN_FWD
+        tax
+; The same for dunder A on t0's class, X on t1's (both - DN_FWD).
+dn_opother:
+        pha                     ; (t0's dunder, t1's: under what @look
+        phx                     ; pushes)
         lda f:dn_opq+2          ; the re-run's operands, either way round
         ora f:dn_opq+6          ; (none: both high words 0; one may be an
         beq @look               ; int's, U9b)
@@ -2217,19 +2336,21 @@ dn_eqother:
         lda t0+2
         cmp f:dn_opq+6
         beq @x
-@look:  lda t1+2                ; each side's class: an __eq__?
+@look:  lda t1+2                ; each side's class: its dunder?
         pha
         lda t1
         pha
         lda t0+2
         pha
         lda t0
-        pha
+        pha                     ; 1-7,s: t0, t1; 9,s t1's, 11,s t0's
+        lda 11,s
         jsr @has
         lda 5,s
         sta t0
         lda 7,s
         sta t0+2
+        lda 9,s
         jsr @has
         pla
         sta t0
@@ -2239,14 +2360,65 @@ dn_eqother:
         sta t1
         pla
         sta t1+2
-@x:     rts
-@has:   jsr dn_icls             ; (t0: an instance's class)
+@x:     pla
+        pla
+        rts
+@has:   pha
+        jsr dn_icls             ; (t0: an instance's class)
+        pla
         bcc @hx
-        lda #DN_CMP-DN_FWD
         jsr dn_findt
         bcc @hx
         jml ts_frame_needed
 @hx:    rts
+
+; ts_binary's "'<' not supported" (objects.s) met an instance: one whose
+; class has the comparison (t0's), or its reflection (t1's: __gt__ for <),
+; needs a frame, as dn_opother (U12: [A()] < [A()]'s items in <binop>;
+; sorted(), min(), max(): U13). err_op, err_a, err_b kept for the message.
+; Entry A16 I16; exit A16 I16. A, X, Y, p1, p2, m0, m1 clobbered.
+dn_cmpother:
+        lda err_a
+        pha
+        lda err_a+2
+        pha
+        lda err_b
+        pha
+        lda err_b+2
+        pha
+        lda err_op
+        pha
+        sec                     ; B_LT .. B_GE: their dunders
+        sbc #B_EQ
+        tax
+        cpx #B_GT-B_EQ          ; the reflection: < >, <= >=
+        bcs @dn
+        inx
+        inx
+        bra @go
+@dn:    dex
+        dex
+@go:    clc
+        adc #DN_CMP-DN_FWD
+        pha
+        txa
+        clc
+        adc #DN_CMP-DN_FWD
+        tax
+        pla
+        jsr dn_opother
+        pla
+        sta err_op
+        pla
+        sta err_b+2
+        pla
+        sta err_b
+        pla
+        sta err_a+2
+        pla
+        sta err_a
+        rts
+        .assert B_LE = B_LT + 1 && B_GT = B_LT + 2 && B_GE = B_LT + 3, "dn_cmpother's reflection: < >, <= >="
 
 ; ---- NEG, POS, INVERT ----------------------------------------------------------
 
