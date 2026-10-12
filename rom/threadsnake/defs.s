@@ -347,7 +347,10 @@ ht_noeq    = bo_args + 8            ; hash.s ht_find: 1 when a hash-equal key
                                     ; prelude has compared, U14)
 dn_hop     = ht_noeq + 2            ; dunders.s dn_redirect: the HOP_* the
                                     ; redirect's record names (<ht>(9), U14)
-cp_kr0     = dn_hop + 2             ; compiler.s cp_fold: a run of int LOAD_CONSTs
+mc_null    = dn_hop + 2             ; methods.s mc_self: this CALL_METHOD's self
+                                    ; was NULL (the values moved over it: no
+                                    ; method's record runs it again, #51.2)
+cp_kr0     = mc_null + 2            ; compiler.s cp_fold: a run of int LOAD_CONSTs
 cp_kr1     = cp_kr0 + 2             ; from cp_kr0 to cp_kr1 ($FFFF: none)
 fo_s       = cp_kr1 + 2             ; seam.s ts_fold_l: S while folding (0: not)
 bi_base    = fo_s + 2               ; vm.s: a call's callee slot on the VM stack

@@ -1012,14 +1012,16 @@ dn_redirect:
         ldx #3
         jml gen_opcall
 @nbin:  cmp #RS_METH            ; a method's: only as CALL_METHOD calls it
-        bcc @call               ; (self in its place); any other way loud
+        bcc @call               ; with self in its place (mc_self: not
+        lda f:mc_null           ; list.sort(l), whose NULL self it closed
+        bne @mloud              ; over, #51.2); any other way loud
         lda [vm_ip]
         and #$00FF
         cmp #OP_CALL_METHOD
         beq @call
         cmp #OP_CALL_METHOD_KW
         beq @call
-        ldx #e_frame & $FFFF
+@mloud: ldx #e_frame & $FFFF
         jml ts_raise_l
 @call:  lda [vm_ip]             ; a call: CALL_KW's names back on the stack
         and #$00FF

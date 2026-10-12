@@ -1170,6 +1170,8 @@ mc_self:
         ldy #2
         ora [p2],y
         bne @self
+        lda #$0001              ; (no method's record can run it again:
+        sta f:mc_null           ; dunders.s dn_redirect, #51.2)
         ldy #4                  ; none: the values move down over it
 @mv:    tya
         clc
@@ -1195,7 +1197,9 @@ mc_self:
         sta vm_sp
         pla
         bra @go
-@self:  pla
+@self:  lda #$0000
+        sta f:mc_null
+        pla
         inc a
 @go:    sec
         sbc f:bi_kwc

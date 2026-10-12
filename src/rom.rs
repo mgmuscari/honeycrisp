@@ -429,6 +429,9 @@ mod tests {
     /// - `FRK_*`: path 1, the dunder's frame pushed by the op, that kind;
     /// - `NOPL tag`: not redirected, a deviation: docs/threadsnake-
     ///   deviations.md names `(NOPL tag)`.
+    /// The lint checks that a root CAN record, not that every argument
+    /// type or call form does (an iterator any() may leave half taken,
+    /// list.sort(l): those are deviation lines and pins, #51).
     /// A path found that the table lacks fails, and so does an entry the
     /// graph no longer finds (a stale line hides the next one). The walk
     /// is ts_graph's, stopping at a raise (its message prints an instance

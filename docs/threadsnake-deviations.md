@@ -417,6 +417,18 @@ its args prints there as `<__main__.P object at 0x...>`, whatever
 an uncaught exception's line, a pause's RESULT and a KeyError's key.
 CPython runs them. Pinned by `tests/threadsnake/exc_text_inst_dev.py`.
 
+## A sort that raises leaves the list as it was
+
+`list.sort()` sorts a copy and writes it back at the end (which is what
+lets T4 run it again in bytecode when an instance's `__lt__` must run),
+so a `__lt__` that raises part-way leaves the list unchanged. CPython
+sorts in place and leaves it partly sorted, which Python's documentation
+allows ("likely be left in a partially modified state", #52). And
+`min()`, `max()` and `sum()` given a native iterator take all of it
+first (as `sorted()` does in CPython, #51.1), so an `__lt__` that changes
+the dict being iterated doesn't stop them with CPython's "changed size
+during iteration". Pinned by `tests/threadsnake/sort_raise_dev.py`.
+
 ## print over 65,516 characters isn't restartable from there
 
 `print` builds what it prints in the capture first, so an instance whose
@@ -445,6 +457,12 @@ under one of these lines. CPython calls the dunder in every case.
   `set()`, `frozenset()`, `fromkeys`, `update`, `copy`, the set methods
   and operators are `SystemError: a Python frame is needed ...` until
   U14b, loud rather than a wrong answer.
+- (NOPL method call) A list's `sort()`, `index()`, `count()`, `remove()`
+  and a dict's or set's one-key methods meet an instance's dunder in
+  bytecode only when called as `x.m(...)`: the prelude takes that call
+  again. Called another way (`list.sort(l)`, `f = l.sort; f()`,
+  `l.sort(**opts)`) they are the SystemError (#51.2). Pinned by
+  `tests/threadsnake/method_call_dev.py`.
 - (NOPL argument truth) The truth of a keyword argument that is an
   instance whose class has `__bool__` or `__len__` (`zip()`'s `strict=`,
   `str.splitlines()`'s `keepends`): the SystemError, loud rather than a

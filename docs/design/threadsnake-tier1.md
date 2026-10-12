@@ -1360,6 +1360,16 @@ the lead.
     dict), with #8 Root 2's pin: class P with `__eq__`/`__hash__` over
     (x, y); `{P(1,2)} | {P(1,2)}`, `d[(P(1,2),0)]` after storing it, and
     `hash((P(1,2),))` all match CPython.
+- **U13b, as built** (#51, #52):
+  - `bi_rs` drains a native iterator given to `sorted()`, `min()`,
+    `max()` or `sum()` into a list that takes its place among the
+    arguments, then records as for a list (`any()`/`all()` don't: they
+    may leave it part-taken; nor arguments in CALL_EX's tuple).
+  - A CALL_METHOD whose self was NULL (`list.sort(l)`) closes the stack
+    over it, so no method's record may run it again: `mc_null`, and
+    dn_redirect is loud there, the `(NOPL method call)` line.
+  - Deviation lines: a raising sort leaves the list as it was;
+    min/max/sum drain first.
 - **U14a, as built** (U14 in two commits: a dict's and set's one-key
   operations first, the rest in U14b):
   - A class that defines `__eq__` and not `__hash__` gets `__hash__ =

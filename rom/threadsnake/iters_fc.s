@@ -33,12 +33,54 @@ fc_hd_set: LEAF_HD_SET
 
 ; Note in the restart record that builtin A, about to iterate t0, can be
 ; run again from the start: only when t0 is a builtin container that
-; iterates afresh each time (rs_rerun). Anything else (an iterator, and
-; whatever later tiers add) is rs_clear, so a frame needed there is a
-; loud SystemError rather than a rerun that has lost items.
-; Entry A16 I16; exit A16 I16. A, X, p2 clobbered.
+; iterates afresh each time (rs_rerun). A native iterator given to
+; sorted(), min(), max() or sum(), which take all of it anyway, is
+; drained first into a list that takes its place among the arguments
+; (t0 = it), CPython's sorted() exactly (#51.1). Anything else (an
+; iterator any() or all() may leave partly taken, an instance's,
+; arguments in a tuple: CALL_EX's) is rs_clear, so a frame needed there
+; is a loud SystemError rather than a rerun that has lost items.
+; Entry A16 I16; exit A16 I16. A, X, Y, t1, t2, p0, p1, p2 clobbered.
 bi_rs:  pha
         jsl ts_type_l
+        cmp #TY_ITER
+        bne @t
+        lda 1,s                 ; any(), all(): no
+        cmp #BI_ANY
+        bcs @no
+        ldy #4                  ; an instance's: no
+        lda [t0],y
+        lsr a
+        cmp #IT_INST
+        beq @no
+        lda f:bi_base           ; its arguments not on the stack: no
+        clc
+        adc #4
+        cmp bi_args
+        bne @no
+        lda #0                  ; the list
+        jsl ls_new_l
+        jsr fc_hold
+        lda t0
+        sta t1
+        lda t0+2
+        sta t1+2
+        lda p0
+        sta p1
+        lda p0+2
+        sta p1+2
+        jsl ls_extend_l
+        lda p1                  ; in the iterator's place
+        sta t0
+        sta [bi_args]
+        lda p1+2
+        sta t0+2
+        ldy #2
+        sta [bi_args],y
+        jsr fc_drop
+        bra @yes
+        .assert BI_SORTED < BI_ANY && BI_MIN < BI_ANY && BI_MAX < BI_ANY && BI_SUM < BI_ANY && BI_ALL > BI_ANY, "bi_rs: any() and all() never drain"
+@t:
         cmp #TY_N
         bcs @no
         tax
