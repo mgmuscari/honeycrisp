@@ -86,7 +86,7 @@ gl_src:
         .word gl_mro & $FFFF
         .word gl_getattr3 & $FFFF, gl_hasattr & $FFFF, gl_callp & $FFFF
         .word gl_strc & $FFFF, gl_print & $FFFF, gl_echo & $FFFF
-        .word gl_objne & $FFFF
+        .word gl_objne & $FFFF, gl_next2 & $FFFF
         .assert * - gl_src = (PL_LAST + 1 - PL_VIA) * 2, "a generator helper without its source"
 gl_via:
         .byte "def <via>(*a, **k):",10
@@ -272,6 +272,14 @@ gl_objne:                       ; (U9: object.__ne__: the class's __eq__,
         .byte "    if r is NotImplemented:",10
         .byte "        return r",10
         .byte "    return not r",10
+        .byte 0
+gl_next2:                       ; (U10: next(it, d) of an instance)
+        .byte "def <next2>(a):",10
+        .byte "    it, d = a",10
+        .byte "    try:",10
+        .byte "        return next(it)",10
+        .byte "    except StopIteration:",10
+        .byte "        return d",10
         .byte 0
 gl_callit:
         .byte "def <callit>(a):",10

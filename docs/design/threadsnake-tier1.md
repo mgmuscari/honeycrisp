@@ -1146,6 +1146,34 @@ the lead.
   - RED: `dunder_iter.py` (Verification: `__iter__` in `for`), including
     an `__iter__` that is a generator function and a StopIteration from
     `__next__` mid-loop.
+- **U10, as built:**
+  - GET_ITER on an instance runs `__iter__` (FRK_ITER), and `iter(x)`
+    tail-calls it (FRK_ITERC). Each checks for an iterator: native, a
+    generator, or an instance with `__next__`.
+  - GET_ITER wraps an instance iterator in a native one of kind IT_INST.
+    Its step is "a frame is needed", as a generator's is, so FOR_ITER and
+    SEND meet instances only in their slow branch, and the hot loop pays
+    nothing. There `dn_fornext` runs `__next__` (FRK_NEXT, FRK_SENDN),
+    the iterator staying under it.
+  - `next(x)` tail-calls `__next__`; with a default it goes through the
+    prelude's `<next2>`.
+  - A StopIteration (or one under it) leaving `__next__` for a FOR_ITER
+    caller ends its loop; for a SEND caller it ends the `yield from`, its
+    value in the iterator's place (`dn_stopnext`, from `ex_unwind`'s
+    `@next`, with ex_cur cleared as `@catch` does).
+  - "Not natively iterable" is now a generator or an instance whose class
+    has `__iter__` (CL_DMASK's own bit, exact): `gen_t0`, `gs_scan` and
+    `gen_t3` (`in`, `+=`) send it the generators' way through the
+    prelude: list(), sorted(), sum(), unpacking, `*x` and the rest.
+  - An instance without `__iter__` keeps the native messages. One with
+    `__iter__` met natively elsewhere is a frame needed (loud).
+  - Pins: `dunder_iter.py` (normal and torture), and the `for` line in
+    FRAMES on a caller paused in `__next__`.
+  - #9's REDO kind, built late (#42): `gen_opcall` saves the caller's
+    FR_IP past the op, as every caller's, and records FRK_REDO1/2/3 (the
+    op's length). `dn_redoret` brings `vm_ip` back so the op runs again on
+    what the prelude gave: PRINT_EXPR 1, `+=` and STAR_EXTEND 2, the
+    unpacks 3. `in` already resumed past its op.
 - **U11. The container and call protocols.**
   - `__len__` (`len()`, truth). `__bool__` (BOOL kind, CPython's
     "__bool__ should return bool"). `__getitem__`, `__setitem__` and

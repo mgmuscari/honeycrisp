@@ -110,7 +110,8 @@ ex_unwind:
         beq @nl                 ; handler
         jsl px_land_l
         cmp #0
-        bne @land
+        beq @nl
+        brl @land
 @nl:    lda f:pz_mode           ; a steer's run leaving the paused EXEC's
         beq @nt                 ; code: its end (pause.s)
         lda vm_fp
@@ -147,7 +148,14 @@ ex_unwind:
         jsl gen_raised_l        ; (exc.s: close()'s end, PEP 479)
         bra @next
 @plain: jsr ex_leave
-@next:  lda #$0000              ; (the call it waited in is over: no kind,
+@next:  ldy #FR_KIND            ; a caller in FOR_ITER or SEND over an
+        lda [vm_fp],y           ; instance's __next__: a StopIteration
+        cmp #FRK_NEXT           ; ends its loop (dunders.s: no return then)
+        bcc @nk
+        cmp #FRK_SENDN+1
+        bcs @nk
+        jsl dn_stopnext_l
+@nk:    lda #$0000              ; (the call it waited in is over: no kind,
         ldy #FR_KIND            ; before ex_find and px_land, #14.2)
         sta [vm_fp],y
         lda vm_ip               ; a caller: in its call, where the

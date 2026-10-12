@@ -1220,6 +1220,8 @@ op_star_extend:
         jsr vm_peek_t0
         jsr gen_t0              ; a generator: <list>(it) in its place, and
         bcc @ng                 ; this again (gens.s)
+        lda #FRK_REDO2          ; (STAR_EXTEND: 2, #42)
+        sta f:fr_knext
         lda #PL_LIST
         ldx #1
         jmp gen_opcall          ; (1 spare cell: the function)

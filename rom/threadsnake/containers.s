@@ -78,7 +78,9 @@ IT_RDITEMS = 14             ; as IT_RDICT, giving (key, value) tuples
 IT_GEN     = 15             ; a generator (TY_GEN, gens.s): a = its frame
                             ; (0: finished), b = the next running one, c =
                             ; its code, d = next()'s default while resumed
-IT_N       = 16
+IT_INST    = 16             ; GET_ITER's for an instance iterator (U10): a = it;
+                            ; its step is __next__'s frame (dunders.s)
+IT_N       = 17
 
 ; A = the heap type (TY_*) of t0, with p2 = t0; or $FFFF when t0 is not
 ; a heap object (an int, a name or an immediate).
@@ -199,7 +201,12 @@ ts_iter_m:
         bne @nview
         jmp vw_iter
 @nview:
-        lda t0
+        cmp #TY_INST            ; an instance with __iter__, met natively:
+        bne @nit                ; a frame needed (U10)
+        jsl dn_isiter_l
+        bcc @nit
+        jmp ts_frame_needed
+@nit:   lda t0
         sta err_a
         lda t0+2
         sta err_a+2
@@ -295,7 +302,7 @@ it_next: .word nx_range & $FFFF, nx_seq & $FFFF, nx_seq & $FFFF
         .word nx_dict & $FFFF, nx_dict & $FFFF, nx_enum & $FFFF
         .word nx_zip & $FFFF, nx_revseq & $FFFF, nx_revlist & $FFFF
         .word nx_rdict & $FFFF, nx_rdict & $FFFF, nx_rdict & $FFFF
-        .word nx_gen & $FFFF
+        .word nx_gen & $FFFF, nx_gen & $FFFF ; (IT_INST: a frame too)
         .assert * - it_next = IT_N * 2, "an iterator kind without a next"
 
 ; range: a is the value, until it reaches stop (from either side).
@@ -457,9 +464,10 @@ it_names: .word ty_rangeit & $FFFF, ty_listit & $FFFF, ty_tupleit & $FFFF
         .word ty_dvalit & $FFFF, ty_ditemit & $FFFF, ty_enum & $FFFF
         .word ty_zip & $FFFF, ty_reversed & $FFFF, ty_listrevit & $FFFF
         .word ty_rdictit & $FFFF, ty_rdvalit & $FFFF, ty_rditemit & $FFFF
-        .word ty_generator & $FFFF
+        .word ty_generator & $FFFF, ty_iterator & $FFFF
         .assert * - it_names = IT_N * 2, "an iterator kind without a name"
 ty_generator: .byte "generator",0
+ty_iterator: .byte "iterator",0
 ty_enum: .byte "enumerate",0
 ty_zip: .byte "zip",0
 ty_reversed: .byte "reversed",0

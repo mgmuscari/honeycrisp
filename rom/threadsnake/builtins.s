@@ -725,6 +725,7 @@ it_tcell:
         .word C_BUILTIN+4*BI_REVERSED, C_TYPEX+4*(TX_ITER+IT_REVLIST)
         .word C_TYPEX+4*(TX_ITER+IT_RDICT), C_TYPEX+4*(TX_ITER+IT_RDVALUES)
         .word C_TYPEX+4*(TX_ITER+IT_RDITEMS), C_TYPEX+4*(TX_ITER+IT_GEN)
+        .word C_TYPEX+4*(TX_ITER+IT_INST)
         .assert * - it_tcell = IT_N * 2, "an iterator kind without its type cell"
 
 ; The other types (C_TYPEX + 4k): their names.
@@ -801,7 +802,15 @@ bi_iter:
         bne @one
         jmp bi_callit
 @one:   jsr bi_arg0
-        jmp ts_iter
+        jsr ts_type             ; an instance: its __iter__, tail-called
+        cmp #TY_INST            ; (dunders.s, U10)
+        bne @nat
+        lda #FRK_ITERC
+        jsl dn_itercall_l
+        bcc @nat0
+        rts
+@nat0:  jsr bi_arg0
+@nat:   jmp ts_iter
 
 ; next(iterator[, default]): its next item; at the end the default, or
 ; StopIteration. An iterator only: "'list' object is not an iterator".
@@ -815,7 +824,11 @@ bi_next:
         beq @it
         cmp #TY_GEN
         beq @gen
-        lda t0
+        cmp #TY_INST            ; an instance: its __next__, tail-called;
+        bne @nit                ; with a default, prelude.s <next2> (U10)
+        jsl dn_nextcall_l
+        rts
+@nit:   lda t0
         sta err_a
         lda t0+2
         sta err_a+2

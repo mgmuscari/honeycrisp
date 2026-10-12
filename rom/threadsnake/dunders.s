@@ -29,6 +29,7 @@ dn_names:
         .byte 6,"__eq__", 6,"__ne__", 6,"__lt__", 6,"__le__", 6,"__gt__", 6,"__ge__"
         .byte 12,"__contains__"
         .byte 7,"__str__", 8,"__repr__"
+        .byte 8,"__iter__", 8,"__next__"
         .byte 0
 
 ; A = the CL_DMASK bit of dunder A (DN_FWD + A): a binary family's three
@@ -36,6 +37,10 @@ dn_names:
 ; share 14, __contains__ has 15, __str__ and __repr__ share 16.
 ; Entry A16 I16; exit A16 I16.
 dn_kbit:
+        cmp #DN_NEXT-DN_FWD
+        bcs @nx
+        cmp #DN_ITER-DN_FWD
+        bcs @it
         cmp #DN_STR-DN_FWD
         bcs @s
         cmp #DN_CONTAINS-DN_FWD
@@ -55,6 +60,10 @@ dn_kbit:
 @c:     lda #15
         rts
 @s:     lda #16
+        rts
+@it:    lda #17
+        rts
+@nx:    lda #18
         rts
 ; A = CL_DMASK's bit A as a word, Y = its word's offset in a class.
 ; Entry A16 I16; exit A16 I16. X clobbered.
@@ -228,7 +237,13 @@ dn_binop:
 ; for !=, inverted). On NotImplemented, the next method's frame (carry
 ; set), or the op once more, natively (dn_skip; carry clear).
 dn_binret:
-        cpx #FRK_STR            ; (str(), repr(): their own)
+        cpx #FRK_REDO1          ; (gen_opcall's re-runs: #42)
+        bcc @nre
+        jmp dn_redoret
+@nre:   cpx #FRK_ITER           ; (iteration's: their own)
+        bcc @nit
+        jmp dn_iterret
+@nit:   cpx #FRK_STR            ; (str(), repr(): their own)
         bcc @bin
         jmp dn_strret
 @bin:   lda f:dn_rkinds-FRK_BINI,x ; (b's left a copy of a above [a b])
@@ -866,8 +881,10 @@ dn_redirect:
         lda t2+2
         cmp #OP_PRINT_EXPR+1
         bne @call
-        lda t2                  ; the echo: <echo>(x) in its place, then
-        ldx #1                  ; PRINT_EXPR again on its None
+        lda #FRK_REDO1          ; the echo: <echo>(x) in its place, then
+        sta f:fr_knext          ; PRINT_EXPR again on its None (1 long)
+        lda t2
+        ldx #1
         jml gen_opcall
 @call:  lda [vm_ip]             ; a call: CALL_KW's names back on the stack
         and #$00FF
@@ -903,6 +920,426 @@ dn_rtab:
         .word RS_CALL+BI_PRINT, PL_PRINT
         .word OP_PRINT_EXPR+1, PL_ECHO
 DN_RTAB_N  = 4
+
+; ---- iteration (U10) --------------------------------------------------------------
+
+; Carry set when the cell t0 is an instance whose class has __iter__: not
+; natively iterable, so a native consumer goes the generators' way (gens.s
+; gen_t0, gs_scan: the prelude, in bytecode). t0, t1, p1, m0, m1 kept.
+; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
+dn_isiter:
+        lda t0+2
+        beq @no
+        lda t0
+        and #$0003
+        bne @no
+        lda [t0]
+        and #$00FF
+        cmp #TY_INST
+        bne @no
+        ldy #IN_CLASS+2
+        lda [t0],y
+        beq @no
+        lda t1+2
+        pha
+        lda t1
+        pha
+        lda m0
+        pha
+        lda m1
+        pha
+        lda p1+2
+        pha
+        lda p1
+        pha
+        ldy #IN_CLASS+2
+        lda [t0],y
+        sta p1+2
+        ldy #IN_CLASS
+        lda [t0],y
+        sta p1
+        jsr cl_fresh
+        lda #17                 ; (__iter__'s own bit: exact)
+        jsr dn_mbit
+        and [p1],y
+        cmp #$0001              ; (carry: it has one)
+        pla
+        sta p1
+        pla
+        sta p1+2
+        pla
+        sta m1
+        pla
+        sta m0
+        pla
+        sta t1
+        pla
+        sta t1+2
+        rts
+@no:    clc
+        rts
+
+; GET_ITER met the instance x (vm.s op_get_iter: [x] on the stack, vm_ip
+; at the op): carry set and its __iter__'s frame ready ([f x], kind
+; FRK_ITER); carry clear when its class has none (natively: not
+; iterable).
+dn_getiter:
+        ldx #4
+        jsr dn_cls
+        bcc @x
+        lda #DN_ITER-DN_FWD
+        jsr dn_findt
+        bcc @x
+        lda #FRK_ITER
+        sta f:fr_knext
+        jsr dn_code
+        jsr dn_up1              ; [x] -> [f x]
+        inc vm_ip
+        sec
+@x:     rts
+
+; [x] -> [f x], f = t2, its call x alone (a unary dunder's, an __iter__'s).
+; Entry A16 I16; exit A16 I16. A, Y, p2 clobbered.
+dn_up1:
+        lda #1
+        sta bi_argc
+        lda vm_sp+2
+        sta bi_args+2
+        sta f:bi_base+2
+        sta p2+2
+        lda vm_sp
+        sec
+        sbc #4
+        sta p2
+        sta f:bi_base
+        lda [p2]
+        sta [vm_sp]
+        ldy #2
+        lda [p2],y
+        sta [vm_sp],y
+        lda t2
+        sta [p2]
+        lda t2+2
+        sta [p2],y
+        lda vm_sp
+        sta bi_args
+        clc
+        adc #4
+        sta vm_sp
+        rts
+
+; FOR_ITER (A = FRK_NEXT) or SEND (FRK_SENDN) met the IT_INST iterator on
+; the stack's top: its instance's __next__'s frame ready ([it f i]: the
+; iterator stays for the loop), vm_ip past the op. TypeError, at the op,
+; when its class has no __next__ any more.
+dn_fornext:
+        sta f:fr_knext
+        lda vm_sp               ; t0 = the instance in it
+        sec
+        sbc #4
+        sta p2
+        lda vm_sp+2
+        sta p2+2
+        lda [p2]
+        sta t3
+        ldy #2
+        lda [p2],y
+        sta t3+2
+        ldy #8
+        lda [t3],y
+        sta t0
+        ldy #10
+        lda [t3],y
+        sta t0+2
+        lda t0+2
+        pha
+        lda t0
+        pha
+        jsr dn_icls
+        bcc @bad
+        lda #DN_NEXT-DN_FWD
+        jsr dn_findt
+        bcc @bad
+        jsr dn_code
+        lda #1
+        sta bi_argc
+        lda vm_sp+2
+        sta bi_args+2
+        sta f:bi_base+2
+        sta p2+2
+        lda vm_sp
+        sta p2
+        sta f:bi_base
+        lda t2                  ; [it f i]
+        sta [p2]
+        ldy #2
+        lda t2+2
+        sta [p2],y
+        pla
+        ldy #4
+        sta [p2],y
+        pla
+        ldy #6
+        sta [p2],y
+        lda p2
+        clc
+        adc #4
+        sta bi_args
+        adc #4
+        sta vm_sp
+        lda vm_ip
+        clc
+        adc #3
+        sta vm_ip
+        sec
+        rts
+@bad:   lda #$0000
+        sta f:fr_knext
+        pla
+        sta err_a
+        pla
+        sta err_a+2
+        ldx #ec_notiter2 & $FFFF
+        jml ts_raise_fc_l
+
+; iter(x) (A = FRK_ITERC) of the instance t0 (builtins.s bi_iter): carry
+; set and its __iter__ tail-called (checked: an iterator); carry clear
+; when its class has none. next(x) of one (A = 0): its __next__ tail-
+; called, carry set; TypeError ("not an iterator") without one.
+dn_itercall:
+        pha                     ; 5,s: the kind
+        lda t0+2
+        pha                     ; 3,s: x
+        lda t0
+        pha
+        jsr dn_icls
+        bcc @none
+        lda 5,s
+        beq @next
+        lda #DN_ITER-DN_FWD
+        jsr dn_findt
+        bcc @none
+        bra @call
+@next:  lda #DN_NEXT-DN_FWD
+        jsr dn_findt
+        bcc @none
+@call:  jsr dn_code             ; (a Python function: TypeError else)
+        lda r0
+        sta f:tc_fn
+        lda r0+2
+        sta f:tc_fn+2
+        pla
+        sta r0
+        pla
+        sta r0+2
+        pla
+        sta f:fr_knext
+        sec
+        rts
+@none:  pla
+        sta t0
+        pla
+        sta t0+2
+        pla
+        bne @nc                 ; iter(): natively (not iterable)
+        lda t0
+        sta err_a
+        lda t0+2
+        sta err_a+2
+        ldx #ec_notiter2 & $FFFF
+        jml ts_raise_fc_l
+@nc:    clc
+        rts
+
+; dn_ret's for FRK_REDO1..3 (X; t0 = what the prelude gave): it takes
+; the cells' place, and vm_ip goes back to the op's start, 1, 2 or 3
+; (the kind), so the op runs again on it (gens.s gen_opcall, #42).
+dn_redoret:
+        lda t0
+        sta [vm_sp]
+        ldy #2
+        lda t0+2
+        sta [vm_sp],y
+        lda vm_sp
+        clc
+        adc #4
+        sta vm_sp
+        txa
+        sec
+        sbc #FRK_REDO1-1
+        eor #$FFFF
+        sec
+        adc vm_ip
+        sta vm_ip
+        clc
+        rts
+        .assert OP_PRINT_EXPR = 19 && OP_UNPACK_SEQUENCE = 30 && OP_UNPACK_EX = 33 && OP_STAR_EXTEND = 50 && OP_BINARY = 9, "the REDO kinds' opcodes (closures.s op_len: 1, 3, 3, 2, 2)"
+
+; next(x) of the instance t0 (builtins.s bi_next): its __next__
+; tail-called, or with a default, prelude.s <next2>((x, default)).
+dn_nextcall:
+        lda bi_argc
+        cmp #2
+        bne @one
+        lda #PL_NEXT2
+        jmp ga_tail
+@one:   lda #0
+        jmp dn_itercall
+
+; dn_ret's for FRK_ITER .. FRK_SENDN (X; t0 = the result). __next__'s
+; value: pushed (FOR_ITER's body, SEND's YIELD_VALUE next). __iter__'s:
+; an iterator (native, a generator, or an instance with __next__: GET_ITER
+; wraps that one, IT_INST) takes the call's place; else CPython's
+; TypeError, at the op.
+dn_iterret:
+        cpx #FRK_NEXT
+        bcc @iter
+        jmp @push
+@iter:  phx
+        jsl ts_type_l
+        plx
+        cmp #TY_ITER
+        beq @push
+        cmp #TY_GEN
+        beq @push
+        cmp #TY_INST
+        bne @bad
+        phx
+        lda t0+2
+        pha
+        lda t0
+        pha
+        jsr dn_icls             ; (t0: its class) an __next__?
+        bcc @nn
+        lda #DN_NEXT-DN_FWD
+        jsr dn_findt
+@nn:    pla
+        sta t0
+        pla
+        sta t0+2
+        plx
+        bcc @bad
+        cpx #FRK_ITER           ; GET_ITER's: wrapped (it held meanwhile:
+        bne @push               ; the wrapper allocates)
+        lda t0
+        sta p0
+        lda t0+2
+        sta p0+2
+        jsr fc_hold
+        lda #IT_INST
+        jsl it_new_l
+        jsr fc_hd_t0_key
+        ldy #8
+        lda t0
+        sta [p0],y
+        ldy #10
+        lda t0+2
+        sta [p0],y
+        jsr fc_drop
+        lda p0
+        sta t0
+        lda p0+2
+        sta t0+2
+@push:  lda t0
+        sta [vm_sp]
+        ldy #2
+        lda t0+2
+        sta [vm_sp],y
+        lda vm_sp
+        clc
+        adc #4
+        sta vm_sp
+        clc
+        rts
+@bad:   lda #1                  ; (the op's start: GET_ITER 1, a call 2)
+        cpx #FRK_ITER
+        beq @len
+        inc a
+@len:   eor #$FFFF
+        sec
+        adc vm_ip
+        sta vm_ip
+        lda t0
+        sta err_a
+        lda t0+2
+        sta err_a+2
+        ldx #ec_iterret & $FFFF
+        jml ts_raise_fc_l
+
+; The unwinder (unwind.s) leaving a frame for a caller waiting in FOR_ITER
+; (FRK_NEXT) or SEND (FRK_SENDN): a StopIteration (or one under it) from
+; __next__ ends the loop (the iterator dropped, on to FOR_ITER's target)
+; or the yield from (its value, args[0] or None, in the iterator's place,
+; on to SEND's); never returns then. Anything else: carry clear.
+; Entry A16 I16, A = the kind, vm_ip past the op.
+dn_stopnext:
+        pha
+        lda f:ex_cur
+        sta t0
+        lda f:ex_cur+2
+        sta t0+2
+        ldy #EX_CLASS
+        lda [t0],y
+        ldx #C_EXC+4*EX_STOP
+        jsr ex_subclass
+        bcs @stop
+        pla
+        clc
+        rts
+@stop:  ldy #FR_KIND            ; (no kind: the call is over)
+        lda #$0000
+        sta [vm_fp],y
+        plx                     ; (the kind, kept in X: the stack goes)
+        lda vm_s0               ; the VM's native stack
+        tcs
+        jsl ts_clear_native_l
+        ldy #FR_SP              ; the caller's stack: [it]
+        lda [vm_fp],y
+        clc
+        adc vm_fp
+        sta vm_sp
+        lda vm_fp+2
+        sta vm_sp+2
+        lda vm_ip               ; at the op again
+        sec
+        sbc #3
+        sta vm_ip
+        cpx #FRK_SENDN
+        beq @send
+        lda vm_sp               ; FOR_ITER: the iterator goes
+        sec
+        sbc #4
+        sta vm_sp
+        bra @jump
+@send:  lda f:ex_cur            ; SEND: the value replaces it
+        sta t0
+        lda f:ex_cur+2
+        sta t0+2
+        jsr ex_nargs
+        bne @arg
+        lda #C_NONE
+        sta t0
+        stz t0+2
+        bra @put
+@arg:   jsr ex_arg0
+@put:   lda vm_sp
+        sec
+        sbc #4
+        sta p2
+        lda vm_sp+2
+        sta p2+2
+        lda t0
+        sta [p2]
+        ldy #2
+        lda t0+2
+        sta [p2],y
+@jump:  lda #$0000              ; (no exception in flight: ex_unwind's
+        sta f:ex_cur            ; @catch's way)
+        sta f:ex_cur+2
+        pea $FEFE               ; ($FE's code next)
+        plb
+        plb
+        jml op_jump
 
 ; ---- object's own dunders (U9, #40.2) ------------------------------------------
 
@@ -1093,3 +1530,4 @@ dn_unary:
 ec_dnfunc: .byte "TypeError: a dunder must be a Python function in Threadsnake",0
 ec_strret: .byte "TypeError: __str__ returned non-string (type ",2,")",0
 ec_reprret: .byte "TypeError: __repr__ returned non-string (type ",2,")",0
+ec_iterret: .byte "TypeError: iter() returned non-iterator of type '",2,"'",0

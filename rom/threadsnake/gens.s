@@ -515,7 +515,11 @@ op_send:
         jsr ts_next             ; (no generator inside: it steps natively)
         bcc @done
         jmp vm_push_r0_3
-@done:  lda #C_NONE
+@done:  beq @end                ; (an instance iterator: its __next__, U10)
+        lda #FRK_SENDN
+        jsl dn_fornext_l
+        jmp vm_push
+@end:   lda #C_NONE
         sta r0
         stz r0+2
         jsr vm_drop
@@ -651,7 +655,8 @@ PL_STRC    = 21             ; (U9, dunders.s dn_redirect: str()/repr() of a
 PL_PRINT   = 22             ; container holding an instance, print, the
 PL_ECHO    = 23             ; REPL's echo)
 PL_OBJNE   = 24             ; (U9, #40.2: object.__ne__)
-PL_LAST    = PL_OBJNE       ; the last helper compiled on first use
+PL_NEXT2   = 25             ; (U10: next(it, default) of an instance)
+PL_LAST    = PL_NEXT2       ; the last helper compiled on first use
 GP_ONE     = $80            ; bi_genpl: only when given one positional argument
 
 ; Per builtin: where a call with a generator among its positional
@@ -716,6 +721,26 @@ gs_scan:
         and #$00FF
         cmp #TY_GEN
         beq @yes
+        cmp #TY_INST            ; (an instance with __iter__ too, U10)
+        bne @next
+        phx
+        phy
+        lda t0+2
+        pha
+        lda t0
+        pha
+        lda t3
+        sta t0
+        lda t3+2
+        sta t0+2
+        jsl dn_isiter_l
+        pla
+        sta t0
+        pla
+        sta t0+2
+        ply
+        plx
+        bcs @yes
 @next:  iny
         iny
         iny
@@ -760,17 +785,29 @@ gen_redirect:
 ; Run prelude function A on the top X cells of the stack in an op's
 ; place: they move up a cell (one of CO_SPARE) for it to go under
 ; them, and what it returns takes their place. vm_ip says what follows:
-; at the op, it runs again (on what came back); past it, it is done. The
+; past it, it is done; at the op with fr_knext a FRK_REDO* (the op's
+; length), the caller's FR_IP goes past it all the same, and dn_ret
+; brings vm_ip back so the op runs again on what came back (#9, #42). The
 ; native stack is the dispatcher's again (#30: nothing below it is
 ; resumed), and the native state an op can have set is cleared.
 ; Entry A16 I16; exit: to the function's frame.
         .assert CO_SPARE >= 2, "UNPACK_SEQUENCE's gen_opcall needs two spare cells"
 gen_opcall:
         tay
+        lda f:fr_knext          ; (a re-run, FRK_REDO*: the caller's FR_IP
+        sta m1                  ; goes past the op, as every caller's, #42)
         lda vm_s0
         tcs
         jsr ts_clear_native     ; (repl.s: the one list of native state)
-        tya
+        lda m1
+        beq @nk
+        sta f:fr_knext
+        sec
+        sbc #FRK_REDO1-1
+        clc
+        adc vm_ip
+        sta vm_ip
+@nk:    tya
         phx
         jsr gn_load             ; (compiled the first time: mailbox #78)
         plx
@@ -1016,6 +1053,7 @@ gl_dflt:
         .byte 0, 0, 0, 0        ; <mro>, <getattr3>, <hasattr>, <callp>
         .byte 0, 0, 0           ; <strc>, <print>, <echo>
         .byte 0                 ; <objne>
+        .byte 0                 ; <next2>
         .assert * - gl_dflt = PL_LAST + 1 - PL_VIA, "a generator helper without its defaults"
         .assert PL_ENUM - PL_VIA = 7 && PL_ZIP - PL_VIA = 8, "gl_dflt's order"
 
@@ -1024,7 +1062,11 @@ gl_dflt:
 gen_t0: jsr ts_type
         cmp #TY_GEN
         beq @y
-        clc
+        cmp #TY_INST            ; (an instance with __iter__: the same way,
+        bne @n                  ; U10)
+        jsl dn_isiter_l
+        rts
+@n:     clc
         rts
 @y:     sec
         rts
@@ -1041,10 +1083,8 @@ gen_in: tay
         sta t3
         lda t1+2
         sta t3+2
-        lda [t3]
-        and #$00FF
-        cmp #TY_GEN
-        bne @x
+        jsr gen_t3
+        bcc @x
         lda vm_ip
         clc
         adc #2
@@ -1068,14 +1108,44 @@ gen_iadd:
         sta t3
         lda t1+2
         sta t3+2
-        lda [t3]
-        and #$00FF
-        cmp #TY_GEN
-        bne @x
+        jsr gen_t3
+        bcc @x
+        lda #FRK_REDO2          ; (BINARY: 2, #42)
+        sta f:fr_knext
         tya
         ldx #1
         jmp gen_opcall          ; (1 spare cell: the function)
 @x:     rts
+
+; Carry set when the object t3 is a generator, or an instance with
+; __iter__ (U10: the generators' way). t0, Y kept.
+; Entry A16 I16; exit A16 I16. A, X, p2 clobbered.
+gen_t3: lda [t3]
+        and #$00FF
+        cmp #TY_GEN
+        beq @y
+        cmp #TY_INST
+        bne @n
+        phy
+        lda t0+2
+        pha
+        lda t0
+        pha
+        lda t3
+        sta t0
+        lda t3+2
+        sta t0+2
+        jsl dn_isiter_l
+        pla
+        sta t0
+        pla
+        sta t0+2
+        ply
+        rts
+@n:     clc
+        rts
+@y:     sec
+        rts
 
 ; <orig>(): the callee gen_redirect sent to <via>.
 bi_orig:

@@ -1802,6 +1802,25 @@ fn p6c_steering_around_an_init() {
     assert_eq!(er(&res, 21).repr, b"42");
 }
 
+/// T4 U10 (#8 Root 1): a caller paused while its FOR_ITER waits on an
+/// instance's __next__ reports the `for` line (its FR_IP is past the op,
+/// as every caller's is), and __next__ its own.
+#[test]
+fn frames_on_a_caller_in_next_report_the_for_line() {
+    let ev = vec![
+        exec("class It:\n    def __iter__(self):\n        return self\n    def __next__(self):\n        return 1 // 0\ndef loop():\n    t = 0\n    for v in It():\n        t += v\n    return t\n"),
+        catch("ZeroDivisionError"),
+        exec("loop()"), Action::Frames, unwind(), catch(""), eval("6 * 7"),
+    ];
+    let (res, _, _) = steered(ev, 7);
+    assert_eq!(value(&res, 3), (0, honeycrisp::slot::pythia::PAUSED), "paused in __next__");
+    let r = res.iter().find(|r| r.0 == 4).unwrap();
+    let fr = FramesResult::decode(&r.3).unwrap_or_else(|| panic!("FRAMES: {r:?}"));
+    assert_eq!((fr.frames[0].function.as_slice(), fr.frames[0].line), (&b"__next__"[..], 5));
+    assert_eq!((fr.frames[1].function.as_slice(), fr.frames[1].line), (&b"loop"[..], 8), "the for line");
+    assert_eq!(er(&res, 7).repr, b"42");
+}
+
 /// T4 U7, mailbox #14's pins for a BINOP dunder: paused inside __add__,
 /// `return 1 v` and `retry 1` on its caller land as on any frame; `return
 /// 0 v` on __add__ itself delivers v through the kind, and `return 0

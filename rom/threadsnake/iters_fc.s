@@ -97,6 +97,7 @@ IN_D       = 2              ; it_natv: as its d cell says
 ; Per iterator kind: 1 native, 0 not, IN_D by the d cell (enumerate, zip).
 it_natv:
         .byte 1, 1, 1, 1, 1, 1, 1, 1, IN_D, IN_D, 1, 1, 1, 1, 1, 0
+        .byte 0                 ; IT_INST
         .assert * - it_natv = IT_N, "an iterator kind without its native flag"
         .assert IT_ENUM = 8, "it_natv's order"
         .assert IT_ZIP = 9, "it_natv's order"

@@ -141,7 +141,7 @@ ss_n       = ss_en + 2              ; and a count
 ss_pc      = ss_n + 2               ; ss_poll's countdown
 tc_fn      = ss_pc + 2              ; vm.s: a builtin's tail call: the function
                                     ; vm_done calls instead of pushing r0 (0: none)
-PL_N       = 27                      ; the prelude's functions (prelude.s),
+PL_N       = 28                      ; the prelude's functions (prelude.s),
 pl_tab     = tc_fn + 4              ; registered at boot, and pythia.s's
                                     ; roots after them (all: gc.s)
 srt_kp     = pl_tab + PL_N*4        ; <keysort>: the keys' first cell (0: none)
@@ -630,6 +630,17 @@ FRK_CMPRN  = 10             ; b's __eq__ for !=, inverted (a's copy above)
 FRK_CONT   = 11             ; b's __contains__ for in, not in (a's copy)
 FRK_STR    = 12             ; str(x)'s __str__ (or its __repr__): a str (U9;
 FRK_REPR   = 13             ; repr(x)'s __repr__: a call, OPL_CALL long)
+FRK_ITER   = 14             ; GET_ITER's __iter__: an iterator (U10), an
+                            ; instance's wrapped (IT_INST)
+FRK_ITERC  = 15             ; iter(x)'s __iter__: an iterator (a call)
+FRK_NEXT   = 16             ; FOR_ITER's __next__ (its StopIteration ends the
+                            ; loop: unwind.s)
+FRK_SENDN  = 17             ; SEND's (yield from's) __next__ (its
+                            ; StopIteration's value ends it)
+FRK_REDO1  = 18             ; gens.s gen_opcall's (#9, #42): the op runs
+FRK_REDO2  = 19             ; again on what the prelude gave, its length
+FRK_REDO3  = 20             ; 1, 2 or 3 back from the caller's FR_IP: the
+                            ; echo (PRINT_EXPR); +=, STAR_EXTEND; the unpacks
 OPL_BIN    = 2              ; BINARY's length (FRK_BIN*'s)
 
 ; ---- tokens ----
@@ -876,7 +887,9 @@ DN_CMP     = DN_UNARY + 3   ; + B_* - B_EQ: __eq__, __ne__, __lt__, __le__,
 DN_CONTAINS = DN_CMP + 6    ; __contains__ (U8)
 DN_STR     = DN_CONTAINS + 1 ; __str__, __repr__ (U9)
 DN_REPR    = DN_STR + 1
-DN_N       = DN_REPR + 1 - CN_N ; (NotImplemented's name included)
+DN_ITER    = DN_REPR + 1    ; __iter__, __next__ (U10)
+DN_NEXT    = DN_ITER + 1
+DN_N       = DN_NEXT + 1 - CN_N ; (NotImplemented's name included)
 ; the attribute names exceptions have (ex_anames)
 EA_ARGS    = 0
 EA_VALUE   = 1

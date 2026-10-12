@@ -427,4 +427,10 @@ ts_truth_l:
         LONG bi_objstr_l, bi_objstr
         LONG dn_objattr_l, dn_objattr
         LONG dn_eqother_l, dn_eqother
+        LONG dn_isiter_l, dn_isiter
+        LONG dn_getiter_l, dn_getiter
+        LONG dn_fornext_l, dn_fornext
+        LONG dn_itercall_l, dn_itercall
+        LONG dn_nextcall_l, dn_nextcall
+        LONG dn_stopnext_l, dn_stopnext
         LONG bi_pdeleter_l, bi_pdeleter

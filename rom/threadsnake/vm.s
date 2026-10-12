@@ -1209,7 +1209,14 @@ mf_pop: phy
 ; [x] -> [iter(x)]
 op_get_iter:
         jsr vm_peek_t0          ; (x stays a root until its iterator replaces it)
-        jsr ts_iter
+        jsr ts_type             ; an instance: its __iter__'s frame (U10:
+        cmp #TY_INST            ; dunders.s; carry clear: none to run)
+        bne @n
+        jsl dn_getiter_l
+        bcc @n0
+        jmp vm_push
+@n0:    jsr vm_peek_t0
+@n:     jsr ts_iter
         jsr vm_drop
         jmp vm_push_r0_1
 
@@ -1222,7 +1229,14 @@ op_for_iter:
 @nov:   bne @frame
         jsr vm_drop             ; done
         jmp op_jump
-@frame: jmp gen_for             ; (a generator: its frame runs, gens.s)
+@frame: ldy #4                  ; a generator: its frame runs (gens.s); an
+        lda [t0],y              ; instance iterator: its __next__'s (U10)
+        cmp #IT_INST
+        bne @gen
+        lda #FRK_NEXT
+        jsl dn_fornext_l
+        jmp vm_push
+@gen:   jmp gen_for
 
 ; [a b ... n] -> [[a, b, ... n]]; the items stay roots until then.
 op_build_list:
@@ -1405,6 +1419,8 @@ op_unpack_sequence:
         sta r0
         stz r0+2
         jsr vm_push_r0
+        lda #FRK_REDO3          ; (UNPACK_SEQUENCE: 3, #42)
+        sta f:fr_knext
         lda #PL_UNPACK
         ldx #2
         jmp gen_opcall          ; (2 spare cells: n, the function)
@@ -1468,6 +1484,8 @@ op_unpack_ex:
         jsr vm_peek_t0          ; (x stays a root meanwhile)
         jsr gen_t0              ; a generator: <list>(it), then this again
         bcc @ng
+        lda #FRK_REDO3          ; (UNPACK_EX: 3, #42)
+        sta f:fr_knext
         lda #PL_LIST
         ldx #1
         jmp gen_opcall          ; (1 spare cell: the function)
