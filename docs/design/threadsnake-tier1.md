@@ -528,6 +528,41 @@ it, not a second mechanism.
 
 #### T4 plan (2026-10-11, after T3's review)
 
+**RESUME (2026-10-12: the team paused after U14b, mailbox #54).**
+The branch is `feature/threadsnake-t4`. The mailbox
+(`/private/tmp/claude-501/ts-t4/MAILBOX.md`, #1-#54) is binding.
+- **Committed and green in a clean export:** U1-U12, U13 (6a3b871),
+  U13b (4781c17), U14a (2b7cb81) and U14b (27a690e). Each unit's "as
+  built" note is below, under its plan entry.
+- **Next:** U15 (exceptions are classes), U16 (`with`), U17 (builtin
+  bases refused), U18 (limits, deviations, torture), then the close. T4
+  isn't offered for merge before then (#53: U14b had to be in first).
+- **Still binding:**
+  - #19 at U15: `cl_c3` takes a builtin cell base's MRO from the
+    cl_bparent chain. Every MRO walk (attribute lookup, LOAD_METHOD,
+    super(), the dunder mask) treats any cell in it as "no dict here".
+    Pin: `class E(ValueError): pass`, with `E('x').args`, `str(E('x'))`
+    and `E.__mro__` as CPython's. #8.4 is also U15's: the builtin-identity
+    EX_CLASS tests become ex_isa, and `class S(StopIteration)` ends a for
+    loop.
+  - #43 at U16: #9's with-unpack pin in both forms (an instance whose
+    `__iter__` raises, a generator that raises). A mutation that reverts
+    gen_opcall to an at-op FR_IP must fail it, or REDO is dead code and
+    is said to be.
+  - U18: the deviations to finish, all NOPL lines in
+    docs/threadsnake-deviations.md, each with its pin:
+    - `(NOPL hash)`: a view's set operators, isdisjoint/issuperset given
+      an iterator, and type()'s namespace;
+    - `(NOPL method call)`: bound method objects, `**opts`;
+    - `(NOPL argument truth)`: zip's `strict=`, splitlines;
+    - `(NOPL result truth)`: `__contains__`'s answer and the `!=` made
+      from `__eq__`.
+  - #53's note: the probe's restart test is address-based (ABA-prone in
+    theory); a per-table version word is the fix if it ever bites.
+- **Watch:** $FD is at 40K (U14b's prelude sources). $FE is at 52.5K;
+  its growth needs a reason each unit (#16.8).
+
+
 **How a dunder runs, as T4 builds it.** Two paths, and no third:
 
 1. **At an opcode** (`a + b`, `x.p` for a property, `for x in obj`,
