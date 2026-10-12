@@ -944,7 +944,42 @@ op_call_ex:
         bra @callee
 @plain:
 @callee:
-        lda f:bi_base           ; t0 = the callee
+        lda [p1]                ; run again (a builtin it called redirected
+        and #$00FF              ; to the prelude, dunders.s, U9b): the list
+        cmp #TY_TUPLE           ; is already the arguments' tuple, the
+        bne @first              ; dict the names' (CALL_EX made them)
+        lda p1
+        clc
+        adc #8
+        sta bi_args
+        lda p1+2
+        sta bi_args+2
+        lda #$0000
+        sta f:bi_kwc
+        lda t3+2
+        beq @nk
+        sta f:bi_kwt+2
+        lda t3
+        sta f:bi_kwt
+        ldy #4
+        lda [t3],y
+        sta f:bi_kwc
+@nk:    ldy #4
+        lda [p1],y
+        sec
+        sbc f:bi_kwc
+        sta bi_argc
+        lda f:bi_base
+        sta p2
+        lda f:bi_base+2
+        sta p2+2
+        lda [p2]
+        sta t0
+        ldy #2
+        lda [p2],y
+        sta t0+2
+        jmp vm_call_t0
+@first: lda f:bi_base           ; t0 = the callee
         sta p2
         lda f:bi_base+2
         sta p2+2
@@ -981,6 +1016,7 @@ op_call_ex:
         lda [p1],y
         sta f:vb_n
         sta bi_argc
+
         lda t2
         ora t2+2
         beq @ns

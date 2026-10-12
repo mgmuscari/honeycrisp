@@ -1478,8 +1478,13 @@ cl_getattr:
 @ndict: clc                     ; __dict__: a snapshot (#31.2)
         adc #CN_DICT-CN_DOC
         cmp err_name
-        bne cl_noattr
+        bne @nod
         jmp cl_dsnap
+@nod:   jsr dn_objattr          ; object's own __eq__ ... (U9b)
+        bcc cl_noattr
+        sta r0
+        stz r0+2
+        rts
 ; AttributeError: type object 'C' has no attribute 'x' (t0, err_name).
 cl_noattr:
         ldy #CL_NAME
@@ -2228,7 +2233,13 @@ cl_method:
         sta r0+2
         pla
         bne @desc
+        jsr dn_objattr          ; none: object's own __eq__ ... (U9b), bound
+        bcs @obj
         jmp cl_inoattr
+@obj:   sta r0
+        stz r0+2
+        sec
+        rts
 @desc:  jmp cl_descbind
 
 ; Carry set when the attribute err_name may be a property along the MRO

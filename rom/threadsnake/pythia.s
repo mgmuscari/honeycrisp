@@ -27,7 +27,8 @@ PL_PYTHIA  = 3              ; prelude.s's <pythia> and <reserve> (pl_tab),
 PL_RESERVE = 4
 PL_PYNS    = PL_LAST + 1    ; then the driver's namespace (0: not loaded)
 PL_PYBUF   = PL_LAST + 2    ; and the capture (a str, PY_CAP long; 0: none)
-        .assert PL_PYBUF + 1 = PL_N, "pl_tab's size"
+PL_RSET    = PL_LAST + 3    ; dunders.s <rset>(): the objects being repr'd
+        .assert PL_RSET + 1 = PL_N, "pl_tab's size"
 
 ; ---- exec, eval, compile, pythia ------------------------------------------
 

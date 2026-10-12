@@ -1132,6 +1132,25 @@ the lead.
     message (TSF_ERRMSG) and the bounded repr (`py_brep`) print an
     instance natively, never as a frame (#5.3, #7.2). The deviation is
     pinned.
+- **U9b, the verifier's six (#44), as built:**
+  - A redirected call through CALL_EX: CALL_EX rewrites its list slot to
+    the arguments' tuple and its dict slot to the names'. Run again, it
+    finds the tuple there (the compiler only ever puts a list) and calls
+    from the two tuples as they are (calls.s `@callee`).
+  - `repr()` of an instance without `__repr__` is object's default
+    (`dn_strof` sets `pr_nofr`, `bi_repr` clears it). Inside a container,
+    an element needs a frame only for its own `__repr__` (`dn_prinst`,
+    by `rp_head`).
+  - BINARY's opaque operands: "none" is both high words zero, since an
+    operand may be a small int.
+  - `<strc>`'s `[...]` guard is one list for the session (`<rset>()`, a
+    pl_tab root), CPython's Py_ReprEnter across frames: a repr recursing
+    through an instance's `__repr__` stops.
+  - object's `__eq__`, `__ne__`, `__repr__` and `__str__` are a class's
+    and an instance's last resort (`dn_objattr` at `cl_getattr`'s and
+    `cl_method`'s misses).
+  - #45.1: the REDO lengths are named in `op_len` (OPL_PRINT, OPL_UNPACK,
+    OPL_STAREXT, OPL_BIN) and asserted against the kinds.
 - **U10. The iteration protocol.**
   - GET_ITER runs `__iter__` (ITER kind). FOR_ITER over an instance
     iterator runs `__next__` (NEXT kind). `iter()` and `next()` too.

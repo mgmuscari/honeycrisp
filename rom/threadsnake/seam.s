@@ -210,6 +210,7 @@ ts_puts_fd:
         THUNK bxv_objne, bi_objne_l
         THUNK bxv_objrepr, bi_objrepr_l
         THUNK bxv_objstr, bi_objstr_l
+        THUNK bxv_rset, bi_rset_l
         LONG ts_typecell_l, ts_typecell
         LONG mt_find_l, mt_find
         LONG ts_setattr_l, ts_setattr
@@ -425,6 +426,7 @@ ts_truth_l:
         LONG bi_objne_l, bi_objne
         LONG bi_objrepr_l, bi_objrepr
         LONG bi_objstr_l, bi_objstr
+        LONG bi_rset_l, bi_rset
         LONG dn_objattr_l, dn_objattr
         LONG dn_eqother_l, dn_eqother
         LONG dn_isiter_l, dn_isiter

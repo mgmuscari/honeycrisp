@@ -762,7 +762,11 @@ dn_strof:
         pla
         sta t0+2
         pla
-        clc
+        cmp #FRK_REPR           ; repr() without __repr__: object's, the
+        bne @nr                 ; default, never __str__ (bi_repr clears
+        lda #$0001              ; it after, U9b)
+        sta f:pr_nofr
+@nr:    clc
         rts
 
 ; dn_ret's for FRK_STR, FRK_REPR (X; t0 = the result): a str takes the
@@ -826,7 +830,24 @@ dn_prinst:
         lda ts_flags
         and #TSF_ERRMSG
         bne @no
-        jml ts_frame_needed
+        lda f:rp_head           ; inside a container: as repr(), so its
+        beq @top                ; __repr__ alone counts (U9b, #44.2)
+        lda t0+2
+        pha
+        lda t0
+        pha
+        lda p1
+        sta t0
+        lda p1+2
+        sta t0+2
+        lda #DN_REPR-DN_FWD
+        jsr dn_findt
+        pla
+        sta t0
+        pla
+        sta t0+2
+        bcc @no
+@top:   jml ts_frame_needed
 @no:    clc
         rts
 
@@ -1173,7 +1194,7 @@ dn_redoret:
         sta vm_ip
         clc
         rts
-        .assert OP_PRINT_EXPR = 19 && OP_UNPACK_SEQUENCE = 30 && OP_UNPACK_EX = 33 && OP_STAR_EXTEND = 50 && OP_BINARY = 9, "the REDO kinds' opcodes (closures.s op_len: 1, 3, 3, 2, 2)"
+        .assert FRK_REDO1 + OPL_PRINT - 1 = FRK_REDO1 && FRK_REDO1 + OPL_BIN - 1 = FRK_REDO2 && FRK_REDO1 + OPL_STAREXT - 1 = FRK_REDO2 && FRK_REDO1 + OPL_UNPACK - 1 = FRK_REDO3, "a REDO kind is its op's length (closures.s op_len, #45.1)"
 
 ; next(x) of the instance t0 (builtins.s bi_next): its __next__
 ; tail-called, or with a default, prelude.s <next2>((x, default)).
@@ -1341,6 +1362,25 @@ dn_stopnext:
         plb
         jml op_jump
 
+; <rset>(): the objects whose repr is being built, across frames: prelude.s
+; <strc>'s guard ([...]), CPython's Py_ReprEnter (U9b, #44.4). One list
+; for the session, a root (pl_tab), each <strc> taking out what it put in
+; (a finally).
+bi_rset:
+        lda f:pl_tab+PL_RSET*4+2
+        bne @have
+        lda #0
+        jsl ls_new_l
+        lda p0
+        sta f:pl_tab+PL_RSET*4
+        lda p0+2
+        sta f:pl_tab+PL_RSET*4+2
+@have:  lda f:pl_tab+PL_RSET*4
+        sta r0
+        lda f:pl_tab+PL_RSET*4+2
+        sta r0+2
+        rts
+
 ; ---- object's own dunders (U9, #40.2) ------------------------------------------
 
 ; Carry set and A = the builtin that is object's attribute err_name:
@@ -1423,7 +1463,8 @@ bi_objstr:
 ; Entry A16 I16; exit A16 I16. A, X, Y, p1, p2, m0, m1 clobbered.
 dn_eqother:
         lda f:dn_opq+2          ; the re-run's operands, either way round
-        beq @look
+        ora f:dn_opq+6          ; (none: both high words 0; one may be an
+        beq @look               ; int's, U9b)
         lda t0
         cmp f:dn_opq
         bne @swap

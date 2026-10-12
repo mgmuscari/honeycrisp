@@ -242,7 +242,7 @@ gl_strc:                        ; (U9: str()/repr() of a container that
         .byte "        if n == 'dict_keys' or n == 'dict_values' or n == 'dict_items':",10
         .byte "            return n + '(' + r(list(v), o) + ')'",10
         .byte "        return repr(v)",10
-        .byte "    return r(x, [])",10
+        .byte "    return r(x, <rset>())",10
         .byte 0
 gl_print:                       ; (U9: print, its arguments str()'d and
         .byte "def <print>(*a, **k):",10 ; written one by one, as CPython's;

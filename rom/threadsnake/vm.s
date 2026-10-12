@@ -645,7 +645,11 @@ op_binary:
         asl a
         tax
         jsr (int_ops,x)
-        bra @done
+        lda vm_sp               ; (@done's, here: the hot path)
+        sec
+        sbc #8
+        sta vm_sp
+        jmp vm_push_r0_2
 @slow:  lda t0+2                 ; an instance either side: its dunder's
         beq @t1                 ; frame (T4 U7: dunders.s; carry clear:
         lda t0                  ; none to run)
@@ -680,6 +684,7 @@ op_binary:
         jsr ts_binary
         lda #$0000
         sta f:dn_opq+2
+        sta f:dn_opq+6
         bra @done
 @dn:    pla
         jsl dn_binop_l
