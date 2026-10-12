@@ -558,6 +558,9 @@ The branch is `feature/threadsnake-t4`. The mailbox
     - `(NOPL argument truth)`: zip's `strict=`, splitlines;
     - `(NOPL result truth)`: `__contains__`'s answer and the `!=` made
       from `__eq__`.
+- **Watch:** try_hard_classes's torture run is at 58,416 of 60,000
+  frames (2.6% headroom at U14b, losing ~30-60 a unit). Expect U15 or
+  U16 to need its budget raised, or the program split; say which.
   - #53's note: the probe's restart test is address-based (ABA-prone in
     theory); a per-table version word is the fix if it ever bites.
 - **Watch:** $FD is at 40K (U14b's prelude sources). $FE is at 52.5K;
