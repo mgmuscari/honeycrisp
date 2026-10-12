@@ -12,10 +12,12 @@ const plain = (s) => s.replace(/[‘’]/g, "'").replace(/[“”]/g, '"')
 // running text they drop one row, as descenders.
 const DESCENDERS = "gjpqy";
 
-/** A canvas showing `text` in the pixel font, one font pixel per --u. */
-export function pixels(text, bold = false) {
+/** A canvas showing `text` in the pixel font, one font pixel per --u.
+ * `last`: the string ends here (its final column is dropped, as a word
+ * followed by another keeps it so the two butt up exactly). */
+export function pixels(text, bold = false, last = true) {
   const s = plain(text), adv = bold ? 7 : 6;
-  const w = Math.max(1, s.length * adv - 1), h = 9;
+  const w = Math.max(1, s.length * adv - (last ? 1 : 0)), h = 9;
   const c = document.createElement("canvas");
   c.className = "px";
   c.width = w; c.height = h;
@@ -38,11 +40,21 @@ export function pixels(text, bold = false) {
   return c;
 }
 
-/** Set an element's text, drawn in the pixel font (`.b` = bold). */
+/** Set an element's text, drawn in the pixel font (`.b` = bold): a canvas
+ * per word (with its space), joined by zero-width break points, so text
+ * wraps where its box lets it (a phone) and looks as one string where it
+ * can't (`white-space: nowrap`). */
 export function setText(el, text) {
   el.dataset.text = text;
   el.setAttribute("aria-label", text);
-  el.replaceChildren(pixels(text, el.classList.contains("b")));
+  const bold = el.classList.contains("b");
+  const words = String(text).match(/\S*\s*/g).filter((w) => w.length);
+  const kids = [];
+  words.forEach((w, i) => {
+    if (i) kids.push("\u200b");
+    kids.push(pixels(w, bold, i === words.length - 1));
+  });
+  el.replaceChildren(...(kids.length ? kids : [pixels("", bold)]));
 }
 
 /** Draw every `.t` under `root` that isn't drawn yet. */
