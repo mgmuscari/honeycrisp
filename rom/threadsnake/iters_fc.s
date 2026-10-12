@@ -67,19 +67,24 @@ bi_rs_set:
         jsl rs_set_l
         rts
 ; The argument t0, X bytes into bi_args (0: the first; a method's self
-; is 0), a native iterator, drained into a list that takes its place
-; there (t0 = it): a builtin or method that takes all of it anyway can
-; then be run again (#51.1, U14b). Not an instance's iterator (it needs
-; frames), nor arguments in CALL_EX's tuple (not the stack's to change).
+; is 0), a native iterator over what can hold an instance (bd_kinds),
+; drained into a list that takes its place there (t0 = it): a builtin or
+; method that takes all of it anyway can then be run again (#51.1, U14b).
+; Not a range's or a str's (no instance there, and sum(iter(range(n)))
+; stays O(1) in memory), nor an enumerate's or zip's, nor an instance's
+; (it needs frames), nor arguments in CALL_EX's tuple (not the stack's).
 ; Entry A16 I16; exit A16 I16. A, X, Y, t1, t2, p0, p1, p2 clobbered.
 bi_drain:
         jsl ts_type_l
         cmp #TY_ITER
         bne @x
-        ldy #4                  ; an instance's: no
-        lda [t0],y
-        lsr a
-        cmp #IT_INST
+        ldy #4                  ; only one over what can hold an instance
+        lda [t0],y              ; (a range's, a str's: never one, and a
+        asl a                   ; list of them could be huge; an
+        tay                     ; instance's: it needs frames; the kind
+        cpy #IT_N*2             ; raw, as it_new puts it)
+        bcs @x
+        lda bd_kinds,y
         beq @x
         lda f:bi_base           ; its arguments not on the stack: no
         clc
@@ -110,6 +115,13 @@ bi_drain:
         sta [bi_args],y
         jmp fc_drop
 @x:     rts
+
+; Per iterator kind (IT_*): nonzero when bi_drain takes it: a list's,
+; tuple's, dict's, set's, view's, and their reversed forms.
+bd_kinds:
+        .word 0, 1, 1, 0, 1, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 0, 0
+        .assert * - bd_kinds = IT_N * 2, "an iterator kind without its drain flag"
+        .assert IT_RANGE = 0 && IT_STR = 3 && IT_ENUM = 8 && IT_ZIP = 9 && IT_GEN = 15 && IT_INST = 16, "bd_kinds' order"
 
 ; Per heap type: 1 when iterating it starts afresh each time (str, range,
 ; list, tuple, dict, set, frozenset, a dict's view).

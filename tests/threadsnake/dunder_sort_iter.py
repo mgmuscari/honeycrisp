@@ -20,3 +20,6 @@ it = iter([B(1), B(0)])
 print(sorted(it), list(it))
 d = {B(1): 1, B(0): 0}
 print(sorted(d), min(d.keys()), max(iter(d)))
+# a range's or a str's iterator is never drained: no instance can be in it,
+# and the list could be huge (U14c)
+print(sum(iter(range(20000))) == 199990000, max(iter('threadsnake')), sorted(reversed(range(3))))

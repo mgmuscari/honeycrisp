@@ -427,7 +427,11 @@ allows ("likely be left in a partially modified state", #52). And
 `min()`, `max()` and `sum()` given a native iterator take all of it
 first (as `sorted()` does in CPython, #51.1), so an `__lt__` that changes
 the dict being iterated doesn't stop them with CPython's "changed size
-during iteration". Pinned by `tests/threadsnake/sort_raise_dev.py`.
+during iteration". Only an iterator over a list, tuple, dict, set or view
+(or their reversed forms) is taken first; over an `enumerate()` or
+`zip()` whose items' `__lt__` or `__add__` must run, they are
+`SystemError: a Python frame is needed ...` (a range's or a str's never
+holds an instance, and stays native). Pinned by `tests/threadsnake/sort_raise_dev.py`.
 
 ## print over 65,516 characters isn't restartable from there
 

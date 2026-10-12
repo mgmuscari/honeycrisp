@@ -532,8 +532,9 @@ it, not a second mechanism.
 The branch is `feature/threadsnake-t4`. The mailbox
 (`/private/tmp/claude-501/ts-t4/MAILBOX.md`, #1-#54) is binding.
 - **Committed and green in a clean export:** U1-U12, U13 (6a3b871),
-  U13b (4781c17), U14a (2b7cb81) and U14b (27a690e). Each unit's "as
-  built" note is below, under its plan entry.
+  U13b (4781c17), U14a (2b7cb81), U14b (27a690e) and U14c (the drain
+  fix and U14a's frame costs explained). Each unit's "as built" note is
+  below, under its plan entry.
 - **Next:** U15 (exceptions are classes), U16 (`with`), U17 (builtin
   bases refused), U18 (limits, deviations, torture), then the close. T4
   isn't offered for merge before then (#53: U14b had to be in first).
@@ -1467,6 +1468,19 @@ the lead.
     through the type) re-runs as the CALL it became (`mc_rerun`), so
     those now work; a bound method object called later stays loud.
   - Tier 1's block: PL_N 47.
+- **U14c, as built** (the lead's two checks before the pause):
+  - `bi_drain` takes only an iterator over a list, tuple, dict, set or
+    view (and their reversed forms): `sum(iter(range(20000)))` stays
+    native, as before U13b. It also reads the iterator's kind raw, as
+    it_new stores it (U13b halved it, so a list's iterator was never
+    drained, and its IT_INST test looked at the wrong kind).
+  - U14a's cost, measured on fresh builds: raise_keyerror 209 → 212 is
+    vm_hrec's record on every dict subscript (209 without it).
+    class_basic 222 → 231 is 1 frame of cl_moddoc's `__eq__` look and 8
+    of name layout: with "__hash__" the dunder names shift every later
+    name's index by one, and class_basic is 223 both without it and with
+    a second dummy name. It's a placement artifact, not work, so it's
+    left as it is.
 - **U15. Exceptions are classes.**
   - The C_EXC classes can be subclassed. An instance of a user exception
     class is a TY_EXC whose EX_CLASS is the heap class, with an attribute
