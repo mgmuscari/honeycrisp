@@ -1691,7 +1691,11 @@ ts_subscr:
         bcc @rgi
         jmp rg_slice
 @rgi:   jmp rg_index
-@not:   ldx #ec_notsub & $FFFF
+@not:   cmp #TY_INST            ; an instance: its __getitem__ (U11)
+        bne @nsub
+        lda #0
+        jsl dn_item_l
+@nsub:  ldx #ec_notsub & $FFFF
         jmp ts_raise_fc
 @sl:    jmp sq_slice
 @seq:   jsr sq_cells
@@ -2319,7 +2323,11 @@ ts_setitem:
         cmp #TY_DICT
         bne @nd
         jmp dict_set
-@nd:    ldx #ec_setitem & $FFFF
+@nd:    cmp #TY_INST            ; an instance: its __setitem__ (U11)
+        bne @nset
+        lda #1
+        jsl dn_item_l
+@nset:  ldx #ec_setitem & $FFFF
         jmp ts_raise_fc
 @list:  jsr is_slice
         bcc @item
@@ -2336,6 +2344,17 @@ ts_setitem:
         sta [p2],y
         rts
 
+; ts_delitem's instance t0: its __delitem__ (dunders.s, U11); without
+; one, CPython's words for an object ("doesn't").
+di_inst: jsr ts_type
+        cmp #TY_INST
+        bne @x
+        lda #2
+        jsl dn_item_l
+        ldx #e_delseq & $FFFF
+        jmp ts_raise
+@x:     rts
+
 ; del t0[t1].
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 ts_delitem:
@@ -2351,6 +2370,7 @@ ts_delitem:
         bne @noslice
         jmp ls_delslice
 @noslice:
+        jsr di_inst             ; (an instance: its __delitem__, U11)
         ldx #e_delitem & $FFFF  ; (by slice: "does not", for every type)
         jmp ts_raise
 @index: jsr ts_type
@@ -2364,7 +2384,10 @@ ts_delitem:
         cmp #TY_RANGE
         beq @err
         ldx #e_delitem & $FFFF
-@err:   jmp ts_raise
+@err:   phx
+        jsr di_inst
+        plx
+        jmp ts_raise
 @list:  jsr ls_index            ; the cells after it move down one
         asl a
         asl a

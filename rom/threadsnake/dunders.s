@@ -30,6 +30,8 @@ dn_names:
         .byte 12,"__contains__"
         .byte 7,"__str__", 8,"__repr__"
         .byte 8,"__iter__", 8,"__next__"
+        .byte 7,"__len__", 8,"__bool__", 11,"__getitem__", 11,"__setitem__"
+        .byte 11,"__delitem__", 8,"__call__", 12,"__reversed__"
         .byte 0
 
 ; A = the CL_DMASK bit of dunder A (DN_FWD + A): a binary family's three
@@ -37,7 +39,12 @@ dn_names:
 ; share 14, __contains__ has 15, __str__ and __repr__ share 16.
 ; Entry A16 I16; exit A16 I16.
 dn_kbit:
-        cmp #DN_NEXT-DN_FWD
+        cmp #DN_LEN-DN_FWD      ; (U11's: their own bits, 19 on)
+        bcc @u10
+        sec
+        sbc #DN_LEN-DN_FWD-19
+        rts
+@u10:   cmp #DN_NEXT-DN_FWD
         bcs @nx
         cmp #DN_ITER-DN_FWD
         bcs @it
@@ -237,7 +244,10 @@ dn_binop:
 ; for !=, inverted). On NotImplemented, the next method's frame (carry
 ; set), or the op once more, natively (dn_skip; carry clear).
 dn_binret:
-        cpx #FRK_REDO1          ; (gen_opcall's re-runs: #42)
+        cpx #FRK_TRB1           ; (U11's: their own)
+        bcc @nu
+        jmp dn_u11ret
+@nu:    cpx #FRK_REDO1          ; (gen_opcall's re-runs: #42)
         bcc @nre
         jmp dn_redoret
 @nre:   cpx #FRK_ITER           ; (iteration's: their own)
@@ -936,11 +946,13 @@ dn_redirect:
         jml vm_next
 ; rs_op -> the prelude function that does the op in bytecode.
 dn_rtab:
+        .word RS_CALL+BI_ANY, PL_ANY      ; (U11: their truth in bytecode)
+        .word RS_CALL+BI_ALL, PL_ALL
         .word RS_CALL+BI_STR, PL_STRC
         .word RS_CALL+BI_REPR, PL_STRC
         .word RS_CALL+BI_PRINT, PL_PRINT
         .word OP_PRINT_EXPR+1, PL_ECHO
-DN_RTAB_N  = 4
+DN_RTAB_N  = 6
 
 ; ---- iteration (U10) --------------------------------------------------------------
 
@@ -983,7 +995,11 @@ dn_isiter:
         lda #17                 ; (__iter__'s own bit: exact)
         jsr dn_mbit
         and [p1],y
-        cmp #$0001              ; (carry: it has one)
+        bne @has
+        lda #21                 ; (or __getitem__'s: the old protocol, U11)
+        jsr dn_mbit
+        and [p1],y
+@has:   cmp #$0001              ; (carry: it has one)
         pla
         sta p1
         pla
@@ -1008,9 +1024,30 @@ dn_getiter:
         ldx #4
         jsr dn_cls
         bcc @x
+        lda t0+2                ; (its class, for __getitem__ after)
+        pha
+        lda t0
+        pha
         lda #DN_ITER-DN_FWD
         jsr dn_findt
-        bcc @x
+        pla
+        sta t0
+        pla
+        sta t0+2
+        bcs @it
+        lda #DN_GETITEM-DN_FWD  ; none: __getitem__ alone is the old
+        jsr dn_findt            ; protocol, prelude.s <seqiter>(x) in its
+        bcc @x                  ; place, GET_ITER done (U11)
+        inc vm_ip
+        lda #$0000
+        sta f:fr_knext
+        pea $FEFE
+        plb
+        plb
+        lda #PL_SEQIT
+        ldx #1
+        jml gen_opcall
+@it:
         lda #FRK_ITER
         sta f:fr_knext
         jsr dn_code
@@ -1162,7 +1199,7 @@ dn_itercall:
         pla
         sta t0+2
         pla
-        bne @nc                 ; iter(): natively (not iterable)
+        bne @seq                ; iter(): __getitem__? (U11)
         lda t0
         sta err_a
         lda t0+2
@@ -1170,6 +1207,29 @@ dn_itercall:
         ldx #ec_notiter2 & $FFFF
         jml ts_raise_fc_l
 @nc:    clc
+        rts
+@seq:   lda t0+2                ; iter() of __getitem__ alone, the old
+        pha                     ; protocol: prelude.s <seqiter>(x), tail-
+        lda t0                  ; called; natively else (not iterable)
+        pha
+        jsr dn_icls
+        bcc @sq0
+        lda #DN_GETITEM-DN_FWD
+        jsr dn_findt
+@sq0:   pla
+        sta t0
+        pla
+        sta t0+2
+        bcc @nc
+        lda #PL_SEQIT
+        jsl gn_load_l
+        lda t0
+        sta r0
+        lda t0+2
+        sta r0+2
+        lda #PL_SEQIT
+        jsl bi_tail_l
+        sec
         rts
 
 ; dn_ret's for FRK_REDO1..3 (X; t0 = what the prelude gave): it takes
@@ -1362,6 +1422,672 @@ dn_stopnext:
         plb
         jml op_jump
 
+; ---- truth, len(), items, calls (U11) -----------------------------------------------
+
+; Native truth (objects.s ts_truth) met the instance t0. Its class has
+; neither __bool__ nor __len__: true (A = 1, Z clear). Else a frame: at a
+; truth op (NOT, POP_JUMP_IF_FALSE, JUMP_IF_*_OR_POP), the only caller
+; then, it runs as that op's (path 1: __bool__, else __len__; the kind
+; finishes the op); anywhere else a frame is needed (ts_frame_needed:
+; any()/all() redirected, else loud).
+; Entry A16 I16; exit A16 I16, Z as ts_truth's (or never). Everything
+; but the VM registers and t0 clobbered.
+dn_truth:
+        lda t0+2
+        pha
+        lda t0
+        pha
+        jsr dn_icls
+        bcc @true
+        lda t0+2
+        pha
+        lda t0
+        pha
+        lda #DN_BOOL-DN_FWD
+        jsr dn_findt
+        pla
+        sta t0
+        pla
+        sta t0+2
+        lda #FRK_TRB1
+        bcs @frame
+        lda #DN_LEN-DN_FWD
+        jsr dn_findt
+        lda #FRK_TRL1
+        bcs @frame
+@true:  pla
+        sta t0
+        pla
+        sta t0+2
+        lda #$0001
+        rts
+@frame: sta m0                  ; m0: the kind (NOT's; +2 for a jump)
+        pla
+        sta t0
+        pla
+        sta t0+2
+        lda vm_fp+2
+        beq @far
+        lda [vm_ip]
+        and #$00FF
+        cmp #OP_NOT
+        beq @not
+        cmp #OP_POP_JUMP_IF_FALSE
+        beq @pop
+        cmp #OP_JUMP_IF_FALSE_OR_POP
+        beq @jmp
+        cmp #OP_JUMP_IF_TRUE_OR_POP
+        beq @jmp
+@far:   jml ts_frame_needed
+@not:   lda #1                  ; m1: the op's length
+        bra @popd
+@pop:   inc m0
+        inc m0
+        lda #3
+@popd:  sta m1                  ; (x was popped: back on the stack)
+        lda vm_sp
+        clc
+        adc #4
+        sta vm_sp
+        bra @go
+@jmp:   inc m0
+        inc m0
+        lda #3
+        sta m1
+@go:    jsr dn_code             ; t2, p1: r0's (a Python function)
+        lda vm_s0               ; the native stack the VM's
+        tcs
+        jsl ts_clear_native_l
+        lda m0
+        sta f:fr_knext
+        jsr dn_xup              ; [x] -> [x f x]
+        lda m1                  ; vm_ip past the op
+        clc
+        adc vm_ip
+        sta vm_ip
+dn_pushgo:
+        pea $FEFE               ; ($FE's vm_push next)
+        plb
+        plb
+        jml vm_push
+
+; [x] -> [x f x], f = t2: its call of x alone, the caller keeping [x].
+; Entry A16 I16; exit A16 I16. A, Y, p2 clobbered.
+dn_xup:
+        lda #1
+        sta bi_argc
+        lda vm_sp+2
+        sta bi_args+2
+        sta f:bi_base+2
+        sta p2+2
+        lda vm_sp
+        sta f:bi_base
+        sec
+        sbc #4
+        sta p2
+        lda [p2]                ; x above f
+        ldy #4
+        sta [vm_sp],y
+        ldy #2
+        lda [p2],y
+        ldy #6
+        sta [vm_sp],y
+        lda t2                  ; f
+        sta [vm_sp]
+        ldy #2
+        lda t2+2
+        sta [vm_sp],y
+        lda vm_sp
+        clc
+        adc #4
+        sta bi_args
+        adc #4
+        sta vm_sp
+        rts
+
+; The native item ops (containers.s ts_subscr, ts_setitem, ts_delitem:
+; A = 0, 1, 2) met the instance t0 without a native way: at the op's own
+; SUBSCR, STORE_SUBSCR, DELETE_SUBSCR its __getitem__, __setitem__,
+; __delitem__ runs (path 1, never returning here); returns when its class
+; has none (the native TypeError follows), or elsewhere a frame is needed.
+; Entry A16 I16, t0 x, t1 the key (t2 the value).
+dn_item:
+        pha                     ; 9,s: which (cl_find's m0 goes)
+        lda t2+2
+        pha
+        lda t2
+        pha
+        lda t0+2
+        pha
+        lda t0
+        pha
+        jsr dn_icls
+        bcc @none0
+        lda 9,s
+        clc
+        adc #DN_GETITEM-DN_FWD
+        jsr dn_findt
+        bcs @has
+@none0: brl @none
+@has:   pla
+        sta t0
+        pla
+        sta t0+2
+        pla
+        sta t2
+        pla
+        sta t2+2
+        pla
+        sta m0
+        lda vm_fp+2
+        beq @far
+        lda m0
+        asl a
+        tax
+        lda [vm_ip]
+        and #$00FF
+        cmp f:dn_itemops,x
+        beq @here
+@far:   jml ts_frame_needed
+@here:  jsr dn_code             ; t2: the function (the value: on the stack)
+        lda vm_s0
+        tcs
+        jsl ts_clear_native_l
+        lda m0
+        clc
+        adc #FRK_GETI
+        sta f:fr_knext
+        lda m0                  ; [x i] f: args (x, i); [v x i] v f: args
+        cmp #1                  ; (x, i, v)
+        bne @two
+        lda vm_sp               ; (v copied above i)
+        sec
+        sbc #12
+        sta p2
+        lda vm_sp+2
+        sta p2+2
+        lda [p2]
+        sta [vm_sp]
+        ldy #2
+        lda [p2],y
+        sta [vm_sp],y
+        lda vm_sp
+        clc
+        adc #4
+        sta vm_sp
+        lda #3
+        sta bi_argc
+        lda #12
+        bra @f
+@two:   lda #2
+        sta bi_argc
+        lda #8
+@f:     eor #$FFFF              ; bi_args: back that many bytes
+        sec
+        adc vm_sp
+        sta bi_args
+        lda vm_sp+2
+        sta bi_args+2
+        sta f:bi_base+2
+        lda vm_sp               ; f above them
+        sta f:bi_base
+        lda t2
+        sta [vm_sp]
+        ldy #2
+        lda t2+2
+        sta [vm_sp],y
+        lda vm_sp
+        clc
+        adc #4
+        sta vm_sp
+        inc vm_ip
+        jmp dn_pushgo
+@none:  pla
+        sta t0
+        pla
+        sta t0+2
+        pla
+        sta t2
+        pla
+        sta t2+2
+        pla
+        rts
+dn_itemops: .word OP_SUBSCR, OP_STORE_SUBSCR, OP_DELETE_SUBSCR
+
+; len(x) of the instance t0 (builtins.s bi_len): carry set and its
+; __len__ tail-called (FRK_LEN checks it); carry clear when its class has
+; none (the native TypeError).
+dn_lencall:
+        lda t0+2
+        pha
+        lda t0
+        pha
+        jsr dn_icls
+        bcc @no
+        lda #DN_LEN-DN_FWD
+        jsr dn_findt
+        bcc @no
+        lda r0
+        sta t2
+        lda r0+2
+        sta t2+2
+        jsr cl_isfunc
+        bcs @fn
+        ldx #ec_dnfunc & $FFFF
+        jml ts_raise_fc_l
+@fn:    lda r0
+        sta f:tc_fn
+        lda r0+2
+        sta f:tc_fn+2
+        pla
+        sta r0
+        pla
+        sta r0+2
+        lda #FRK_LEN
+        sta f:fr_knext
+        sec
+        rts
+@no:    pla
+        sta t0
+        pla
+        sta t0+2
+        clc
+        rts
+
+; bool(x) of the instance t0 (builtins.s bi_bool): carry set and prelude
+; <bool>(x) tail-called, when its class has __bool__ or __len__ (its `if`
+; is a truth op: path 1); carry clear else (True).
+dn_boolcall:
+        lda t0+2
+        pha
+        lda t0
+        pha
+        jsr dn_icls
+        bcc @no
+        lda t0
+        sta p1
+        lda t0+2
+        sta p1+2
+        jsr cl_fresh
+        lda #19                 ; (__len__'s bit, __bool__'s next to it)
+        jsr dn_mbit
+        and [p1],y
+        bne @yes
+        lda #20
+        jsr dn_mbit
+        and [p1],y
+        beq @no
+@yes:   lda #PL_BOOL
+        jsl gn_load_l
+        pla
+        sta r0
+        pla
+        sta r0+2
+        lda #PL_BOOL
+        jsl bi_tail_l
+        sec
+        rts
+@no:    pla
+        sta t0
+        pla
+        sta t0+2
+        clc
+        rts
+
+; Calling the instance t0 (vm.s vm_call_obj): carry set and t0 = its
+; class's __call__ bound to it, in the callee's slot (vm_call_obj calls
+; that); carry clear when its class has none (not callable).
+dn_callinst:
+        lda t0+2
+        pha
+        lda t0
+        pha
+        jsr dn_icls
+        bcc @no
+        lda #DN_CALL-DN_FWD
+        jsr dn_findt
+        bcc @no
+        lda r0
+        sta t2
+        lda r0+2
+        sta t2+2
+        jsr cl_isfunc
+        bcs @fn
+        ldx #ec_dnfunc & $FFFF
+        jml ts_raise_fc_l
+@fn:    pla
+        sta t0
+        pla
+        sta t0+2
+        jsr cl_bind             ; r0: bound (the instance is in its slot)
+        lda f:bi_base
+        sta p2
+        lda f:bi_base+2
+        sta p2+2
+        lda r0
+        sta [p2]
+        sta t0
+        ldy #2
+        lda r0+2
+        sta [p2],y
+        sta t0+2
+        sec
+        rts
+@no:    pla
+        sta t0
+        pla
+        sta t0+2
+        clc
+        rts
+
+; reversed(x) of the instance t0 (iters_fc.s bi_reversed): carry set and
+; its __reversed__ tail-called, or prelude.s <rev>(x) when its class has
+; __getitem__ (its __len__ asked there, #45.2); carry clear else
+; (TypeError), t0 kept.
+dn_reversed:
+        lda t0+2
+        pha
+        lda t0
+        pha
+        jsr dn_icls
+        bcc @no
+        lda t0+2
+        pha
+        lda t0
+        pha
+        lda #DN_REVERSED-DN_FWD
+        jsr dn_findt
+        pla
+        sta t0
+        pla
+        sta t0+2
+        bcc @seq
+        lda r0                  ; __reversed__: tail-called
+        sta f:tc_fn
+        lda r0+2
+        sta f:tc_fn+2
+        bra @x
+@seq:   lda t0                  ; __getitem__ (its len() then fails as
+        sta p1                  ; CPython's does without __len__)
+        lda t0+2
+        sta p1+2
+        jsr cl_fresh
+        lda #21
+        jsr dn_mbit
+        and [p1],y
+        beq @no
+        lda #PL_REV
+        jsl gn_load_l
+        pla
+        sta r0
+        pla
+        sta r0+2
+        lda #PL_REV
+        jsl bi_tail_l
+        sec
+        rts
+@x:     pla
+        sta r0
+        pla
+        sta r0+2
+        sec
+        rts
+@no:    pla
+        sta t0
+        pla
+        sta t0+2
+        clc
+        rts
+
+; CALL_EX calling the instance t0 (calls.s): carry set and r0 = its
+; class's __call__ (a Python function), t0 kept; carry clear when it has
+; none. CALL_EX's t1, t2, t3, p1 kept.
+dn_callfn:
+        lda p1+2
+        pha
+        lda p1
+        pha
+        lda t3+2
+        pha
+        lda t3
+        pha
+        lda t2+2
+        pha
+        lda t2
+        pha
+        lda t1+2
+        pha
+        lda t1
+        pha
+        lda t0+2
+        pha
+        lda t0
+        pha
+        jsr dn_icls
+        bcc @x
+        lda #DN_CALL-DN_FWD
+        jsr dn_findt
+        bcc @x
+        lda r0
+        sta t2
+        lda r0+2
+        sta t2+2
+        jsr cl_isfunc
+        bcs @x
+        ldx #ec_dnfunc & $FFFF
+        jml ts_raise_fc_l
+@x:     pla                     ; (pla keeps the carry)
+        sta t0
+        pla
+        sta t0+2
+        pla
+        sta t1
+        pla
+        sta t1+2
+        pla
+        sta t2
+        pla
+        sta t2+2
+        pla
+        sta t3
+        pla
+        sta t3+2
+        pla
+        sta p1
+        pla
+        sta p1+2
+        rts
+
+; dn_ret's for U11's kinds (X; t0 = the result).
+dn_u11ret:
+        cpx #FRK_LEN
+        bcs @nt
+        jmp dn_truthret
+@nt:    bne @item
+        jsr dn_lenof            ; len(): an int >= 0, in the call's place
+        bcs @lok
+        pha
+        lda vm_ip               ; (raised at the call)
+        sec
+        sbc #OPL_CALL
+        sta vm_ip
+        pla
+        jmp dn_lenerr
+@lok:   lda t0+2                ; (a bool: as an int)
+        bne @lp
+        lda t0
+        cmp #C_TRUE
+        bne @lf
+        lda #$0003
+        sta t0
+        bra @lp
+@lf:    cmp #C_FALSE
+        bne @lp
+        lda #$0001
+        sta t0
+@lp:    jmp dn_pusht0
+@item:  cpx #FRK_GETI           ; __getitem__'s: in [x i]'s place
+        bne @ni
+        jsr dn_drop
+        jsr dn_drop
+        jmp dn_pusht0
+@ni:    cpx #FRK_SETI           ; __setitem__'s: [v x i v] go
+        bne @del
+        jsr dn_drop
+        jsr dn_drop
+@del:   jsr dn_drop             ; __delitem__'s: [x i] go
+        jsr dn_drop
+        clc
+        rts
+dn_pusht0:
+        lda t0
+        sta [vm_sp]
+        ldy #2
+        lda t0+2
+        sta [vm_sp],y
+        lda vm_sp
+        clc
+        adc #4
+        sta vm_sp
+        clc
+        rts
+
+; Carry set when t0 is an int >= 0 (a bool too); A = 1 when it isn't 0.
+; Carry clear else, A = 0 for "not an int", 1 for negative.
+; Entry A16 I16; exit A16 I16.
+dn_lenof:
+        lda t0+2                ; a bool: as an int
+        bne @int
+        lda t0
+        cmp #C_TRUE
+        beq @one
+        cmp #C_FALSE
+        beq @zero
+@int:   lda t0
+        lsr a
+        bcc @nint
+        lda t0+2
+        bmi @neg
+        ora t0
+        cmp #$0001              ; (0 is the cell 1)
+        beq @zero
+@one:   lda #1
+        sec
+        rts
+@zero:  lda #0
+        sec
+        rts
+@nint:  lda #0
+        clc
+        rts
+@neg:   lda #1
+        clc
+        rts
+; The TypeError or ValueError for a bad __len__ result t0 (A: dn_lenof's).
+dn_lenerr:
+        cmp #0
+        bne @neg
+        lda t0
+        sta err_a
+        lda t0+2
+        sta err_a+2
+        ldx #ec_lenint & $FFFF
+        jml ts_raise_fc_l
+@neg:   ldx #ec_lenneg & $FFFF
+        jml ts_raise_fc_l
+
+; FRK_TRB*/TRL*: the truth from __bool__ (a bool, CPython's TypeError
+; else) or __len__ (an int >= 0), then the op it was asked for: NOT gives
+; the other bool; POP_JUMP_IF_FALSE drops x and jumps when false;
+; JUMP_IF_FALSE_OR_POP / JUMP_IF_TRUE_OR_POP keep x and jump, or drop it
+; and go on. A raise is at the op (#10).
+dn_truthret:
+        txa
+        and #$0001              ; (TRB1, TRB3: odd)
+        beq @len
+        lda t0+2
+        bne @badb
+        lda t0
+        cmp #C_TRUE
+        beq @t
+        cmp #C_FALSE
+        beq @f
+@badb:  jsr @start
+        lda t0
+        sta err_a
+        lda t0+2
+        sta err_a+2
+        ldx #ec_boolret & $FFFF
+        jml ts_raise_fc_l
+@len:   phx
+        jsr dn_lenof
+        plx
+        bcs @lt
+        pha
+        jsr @start
+        pla
+        jmp dn_lenerr
+@lt:    cmp #0
+        bne @t
+@f:     lda #0
+        bra @op
+@t:     lda #1
+@op:    sta m0                  ; m0: the truth
+        cpx #FRK_TRB3
+        bcs @jump
+        lda m0                  ; NOT: [x] -> [not x]
+        beq @nf
+        lda #C_FALSE
+        bra @nr
+@nf:    lda #C_TRUE
+@nr:    sta t0
+        stz t0+2
+        jsr dn_drop
+        jmp dn_pusht0
+@jump:  lda vm_ip               ; p2: the op (3 back)
+        sec
+        sbc #3
+        sta p2
+        lda vm_ip+2
+        sta p2+2
+        lda [p2]
+        and #$00FF
+        cmp #OP_POP_JUMP_IF_FALSE
+        bne @orp
+        jsr dn_drop             ; pop; jump when false
+        lda m0
+        bne @on
+        bra @go
+@orp:   cmp #OP_JUMP_IF_TRUE_OR_POP
+        bne @iff
+        lda m0                  ; true: keep and jump
+        bne @go
+        bra @dr
+@iff:   lda m0                  ; JUMP_IF_FALSE_OR_POP: false: keep, jump
+        beq @go
+@dr:    jsr dn_drop
+@on:    clc
+        rts
+@go:    ldy #1                  ; the jump's target
+        lda [p2],y
+        clc
+        adc vm_bc
+        sta vm_ip
+        lda vm_bc+2
+        sta vm_ip+2
+        clc
+        rts
+@start: txa                     ; vm_ip at the op's start: 1 or 3 back
+        cmp #FRK_TRB3
+        lda #1
+        bcc @s1
+        lda #3
+@s1:    eor #$FFFF
+        sec
+        adc vm_ip
+        sta vm_ip
+        rts
+
 ; <rset>(): the objects whose repr is being built, across frames: prelude.s
 ; <strc>'s guard ([...]), CPython's Py_ReprEnter (U9b, #44.4). One list
 ; for the session, a root (pl_tab), each <strc> taking out what it put in
@@ -1385,7 +2111,9 @@ bi_rset:
 
 ; Carry set and A = the builtin that is object's attribute err_name:
 ; __init__, __eq__, __ne__, __repr__, __str__ (methods.s ty_attr's
-; object.X, classes.s cl_superfind's super().X).
+; object.X, classes.s cl_superfind's super().X, and the last resort of
+; a class's or an instance's lookup). A __getattr__, when it comes (after
+; T4), goes after this (#46.3).
 ; Entry A16 I16; exit A16 I16. X clobbered.
 dn_objattr:
         lda err_name
@@ -1572,3 +2300,6 @@ ec_dnfunc: .byte "TypeError: a dunder must be a Python function in Threadsnake",
 ec_strret: .byte "TypeError: __str__ returned non-string (type ",2,")",0
 ec_reprret: .byte "TypeError: __repr__ returned non-string (type ",2,")",0
 ec_iterret: .byte "TypeError: iter() returned non-iterator of type '",2,"'",0
+ec_boolret: .byte "TypeError: __bool__ should return bool, returned ",2,0
+ec_lenint: .byte "TypeError: '",2,"' object cannot be interpreted as an integer",0
+ec_lenneg: .byte "ValueError: __len__() should return >= 0",0

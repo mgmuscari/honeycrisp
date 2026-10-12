@@ -233,7 +233,13 @@ bi_len: lda bi_argc
         jsr ts_len
         bcc @nolen
         jmp int_tag             ; (m0)
-@nolen: lda t0
+@nolen: jsr ts_type             ; an instance: its __len__ (dunders.s, U11)
+        cmp #TY_INST
+        bne @nl
+        jsl dn_lencall_l
+        bcc @nl
+        rts
+@nl:    lda t0
         sta err_a
         lda t0+2
         sta err_a+2
@@ -1061,7 +1067,14 @@ bi_tobool:
         lda bi_argc
         beq @f
         jsr bi_arg0
-        jsr ts_truth
+        jsr ts_type             ; an instance with __bool__ or __len__:
+        cmp #TY_INST            ; prelude.s <bool>(x) (dunders.s, U11)
+        bne @t
+        jsl dn_boolcall_l
+        bcc @tt
+        rts
+@tt:    jsr bi_arg0
+@t:     jsr ts_truth
         beq @f
         sec
         jmp ret_bool

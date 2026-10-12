@@ -656,7 +656,10 @@ PL_PRINT   = 22             ; container holding an instance, print, the
 PL_ECHO    = 23             ; REPL's echo)
 PL_OBJNE   = 24             ; (U9, #40.2: object.__ne__)
 PL_NEXT2   = 25             ; (U10: next(it, default) of an instance)
-PL_LAST    = PL_NEXT2       ; the last helper compiled on first use
+PL_SEQIT   = 26             ; (U11: the old protocol's iterator; bool(x))
+PL_BOOL    = 27
+PL_REV     = 28             ; (#45.2: reversed() of __len__ + __getitem__)
+PL_LAST    = PL_REV         ; the last helper compiled on first use
 GP_ONE     = $80            ; bi_genpl: only when given one positional argument
 
 ; Per builtin: where a call with a generator among its positional
@@ -1055,6 +1058,8 @@ gl_dflt:
         .byte 0, 0, 0           ; <strc>, <print>, <echo>
         .byte 0                 ; <objne>
         .byte 0                 ; <next2>
+        .byte 0, 0              ; <seqiter>, <bool>
+        .byte 0                 ; <rev>
         .assert * - gl_dflt = PL_LAST + 1 - PL_VIA, "a generator helper without its defaults"
         .assert PL_ENUM - PL_VIA = 7 && PL_ZIP - PL_VIA = 8, "gl_dflt's order"
 

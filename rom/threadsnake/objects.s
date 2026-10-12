@@ -1524,7 +1524,13 @@ ts_truth:
         rts
 @false: lda #$0000
         rts
-@obj:   jsr ts_len              ; heap object: false when its len() is 0
+@obj:   jsr ts_type             ; an instance: its __bool__ or __len__
+        cmp #TY_INST            ; (dunders.s: a frame, or true), U11
+        bne @len
+        jsl dn_truth_l
+        tax                     ; (Z: the veneer's plb took it)
+        rts
+@len:   jsr ts_len              ; heap object: false when its len() is 0
         bcc @true
         lda m0
         ora m0+2

@@ -1802,6 +1802,23 @@ fn p6c_steering_around_an_init() {
     assert_eq!(er(&res, 21).repr, b"42");
 }
 
+/// T4 U11 (#46.1): the recursive-repr guard (<rset>) holds what a repr
+/// in progress has open; frames discarded without its finally (an unwind
+/// from a pause inside __repr__) must not leave L in it, or every later
+/// repr(L) would print [...]. vm_discard drops it.
+#[test]
+fn a_repr_abandoned_mid_way_leaves_no_guard_behind() {
+    let ev = vec![
+        exec("class A:\n    def __repr__(self):\n        return 1 // 0\nL = [A()]\n"),
+        catch("ZeroDivisionError"),
+        exec("repr(L)"), unwind(), catch(""),
+        exec("A.__repr__ = lambda s: 'a'"), eval("repr(L)"),
+    ];
+    let (res, _, _) = steered(ev, 7);
+    assert_eq!(value(&res, 3), (0, honeycrisp::slot::pythia::PAUSED), "paused in __repr__");
+    assert_eq!(er(&res, 7).repr, b"'[a]'", "no [...] left behind");
+}
+
 /// T4 U10 (#8 Root 1): a caller paused while its FOR_ITER waits on an
 /// instance's __next__ reports the `for` line (its FR_IP is past the op,
 /// as every caller's is), and __next__ its own.

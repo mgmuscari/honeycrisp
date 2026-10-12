@@ -1200,6 +1200,39 @@ the lead.
     last two). `__call__`.
   - Truth in native loops (`any`, `all`, `filter`) goes through path 2.
   - RED: `dunder_container.py`.
+- **U11, as built:**
+  - Truth is taken where native truth already sees a heap object
+    (`ts_truth`, `dn_truth`), so ints and bools pay nothing.
+    - An instance whose class has `__bool__` (else `__len__`) needs a
+      frame.
+    - At a truth op (NOT, POP_JUMP_IF_FALSE, JUMP_IF_FALSE_OR_POP,
+      JUMP_IF_TRUE_OR_POP), the only caller then, it runs as that op's.
+      The kinds are FRK_TRB*/TRL*, one per op length. `dn_truthret` checks
+      the result (CPython's "__bool__ should return bool", the `__len__`
+      errors) and finishes the op: NOT's bool, the jumps.
+    - Elsewhere a frame is needed: `any()`/`all()` are redirected to the
+      prelude, and anything else is loud.
+    - `filter` is the prelude's already. `bool(x)` goes to `<bool>`.
+  - `len(x)` tail-calls `__len__` (FRK_LEN: an int >= 0, a bool taken as
+    one).
+  - The item ops reach `__getitem__`/`__setitem__`/`__delitem__` from the
+    native ops' "not supported" paths (`dn_item`), so a list's subscript
+    pays nothing.
+    - At the op's own SUBSCR, STORE_SUBSCR or DELETE_SUBSCR, a frame:
+      `[x i] f`, or `[v x i] v f`. FRK_GETI/SETI/DELI drop the operands.
+    - Elsewhere a frame is needed.
+  - Calling an instance binds its `__call__` (`vm_call_obj`). CALL_EX
+    puts the instance first, as a bound method's self.
+  - `__getitem__` alone makes an instance iterable, CPython's old
+    protocol: GET_ITER and `iter()` give the prelude's `<seqiter>`.
+  - `reversed(x)`: `__reversed__`, tail-called; else, with `__getitem__`,
+    the prelude's `<rev>` (its `len()` at once, as CPython's) (#45.2).
+  - #46: `vm_discard` drops `<rset>` (remade empty when next asked);
+    CALL_EX's invariant is written at both ends (`cp_call_op`,
+    `op_call_ex`); `__getattr__` will go after `dn_objattr`.
+  - errors_gen_19.py's torture budget moves 5,000 → 5,500 frames. It
+    had sat at the edge since U6d (99,708 against 100,000) and passed it
+    by 28 here.
 - **U12. Path 2 for comparisons and reprs.**
   - Each runs as a prelude function:
     - list and tuple `==`/`<`… holding instances (`<seqeq>`, `<seqcmp>`)

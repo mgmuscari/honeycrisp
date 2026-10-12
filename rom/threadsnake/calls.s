@@ -947,7 +947,9 @@ op_call_ex:
         lda [p1]                ; run again (a builtin it called redirected
         and #$00FF              ; to the prelude, dunders.s, U9b): the list
         cmp #TY_TUPLE           ; is already the arguments' tuple, the
-        bne @first              ; dict the names' (CALL_EX made them)
+        bne @first              ; dict the names' (CALL_EX made them; the
+                                ; compiler only ever puts a list there,
+                                ; compiler.s cp_call_op, #46.2)
         lda p1
         clc
         adc #8
@@ -993,8 +995,21 @@ op_call_ex:
         bne @count
         jsr ts_type
         cmp #TY_BOUND
+        beq @bnd
+        cmp #TY_INST            ; an instance: its __call__, it first (U11)
         bne @count
-        ldy #8
+        jsl dn_callfn_l
+        bcc @count
+        lda t0
+        sta t2
+        lda t0+2
+        sta t2+2
+        lda r0
+        sta t0
+        lda r0+2
+        sta t0+2
+        bra @count
+@bnd:   ldy #8
         lda [t0],y
         sta t2
         iny

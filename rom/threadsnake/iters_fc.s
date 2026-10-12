@@ -197,7 +197,12 @@ bi_reversed:
         beq @dict
         cmp #TY_VIEW
         beq @view
-        lda t0
+        cmp #TY_INST            ; an instance: __reversed__, or __len__ and
+        bne @nrev               ; __getitem__ (dunders.s, #45.2)
+        jsr dn_reversed
+        bcc @nrev
+        rts
+@nrev:  lda t0
         sta err_a
         lda t0+2
         sta err_a+2

@@ -435,4 +435,10 @@ ts_truth_l:
         LONG dn_itercall_l, dn_itercall
         LONG dn_nextcall_l, dn_nextcall
         LONG dn_stopnext_l, dn_stopnext
+        LONG dn_truth_l, dn_truth
+        LONG dn_item_l, dn_item
+        LONG dn_lencall_l, dn_lencall
+        LONG dn_boolcall_l, dn_boolcall
+        LONG dn_callinst_l, dn_callinst
+        LONG dn_callfn_l, dn_callfn
         LONG bi_pdeleter_l, bi_pdeleter

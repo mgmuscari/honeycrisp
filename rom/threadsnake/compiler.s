@@ -2800,6 +2800,10 @@ cp_postfix:
 ; callee, A = 1 when keyword names are loaded after them (then the _KW
 ; form), 2 when they are a list and maybe a dict (X = 1 or 2: CALL_EX).
 ; The callee, the values and the names become the result.
+; CALL_EX's invariant (#46.2): its first operand is always a list built
+; here, never the program's own tuple; op_call_ex (calls.s) reads a
+; tuple there as its own rewrite, run again. A shortcut passing f(*t)'s
+; tuple straight through would break that: don't.
 ; Entry A16 I16; exit A16 I16.
 cp_call_op:
         cmp #2

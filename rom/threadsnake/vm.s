@@ -937,7 +937,12 @@ vm_call_obj:                    ; (gens.s: a redirected call's function)
         jmp vm_push
 @made:  jmp vm_done
 @heapnc:
-        jmp vm_notcall          ; ('list' object is not callable)
+        cmp #TY_INST            ; an instance: its __call__, bound (U11)
+        bne @nc2
+        jsl dn_callinst_l
+        bcc @nc2
+        jmp vm_call_obj
+@nc2:   jmp vm_notcall          ; ('list' object is not callable)
 @notcall:
 ; Calling another type (C_TYPEX): NoneType() is None; the rest are
 ; "cannot create 'list_iterator' instances".
@@ -998,6 +1003,9 @@ vm_done:
 ; in <sort>'s finally: every exit unwinds, U3.)
 ; Entry A16 I16; exit A16 I16. A, X, Y, t0, t1, p2 clobbered.
 vm_discard:
+        lda #$0000              ; (the recursive-repr guard, dunders.s
+        sta f:pl_tab+PL_RSET*4  ; <rset>: remade empty when next asked,
+        sta f:pl_tab+PL_RSET*4+2 ; #46.1)
         jmp gen_discard         ; (gens.s: they are all finished)
 
 ; A builtin's tail call (mailbox #23): the function tc_fn, called with the

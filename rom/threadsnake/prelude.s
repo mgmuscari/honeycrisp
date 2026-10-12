@@ -87,6 +87,7 @@ gl_src:
         .word gl_getattr3 & $FFFF, gl_hasattr & $FFFF, gl_callp & $FFFF
         .word gl_strc & $FFFF, gl_print & $FFFF, gl_echo & $FFFF
         .word gl_objne & $FFFF, gl_next2 & $FFFF
+        .word gl_seqit & $FFFF, gl_bool & $FFFF, gl_rev & $FFFF
         .assert * - gl_src = (PL_LAST + 1 - PL_VIA) * 2, "a generator helper without its source"
 gl_via:
         .byte "def <via>(*a, **k):",10
@@ -280,6 +281,26 @@ gl_next2:                       ; (U10: next(it, d) of an instance)
         .byte "        return next(it)",10
         .byte "    except StopIteration:",10
         .byte "        return d",10
+        .byte 0
+gl_seqit:                       ; (U11: __getitem__ alone, iterated)
+        .byte "def <seqiter>(o):",10
+        .byte "    i = 0",10
+        .byte "    while True:",10
+        .byte "        try:",10
+        .byte "            v = o[i]",10
+        .byte "        except IndexError:",10
+        .byte "            return",10
+        .byte "        yield v",10
+        .byte "        i += 1",10
+        .byte 0
+gl_bool:                        ; (U11: bool(x), its `if` a truth op)
+        .byte "def <bool>(x):",10
+        .byte "    return True if x else False",10
+        .byte 0
+gl_rev:                         ; (#45.2: reversed() of __len__ and
+        .byte "def <rev>(o):",10     ; __getitem__: its len() at once)
+        .byte "    n = len(o)",10
+        .byte "    return (o[i] for i in range(n - 1, -1, -1))",10
         .byte 0
 gl_callit:
         .byte "def <callit>(a):",10
