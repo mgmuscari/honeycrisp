@@ -92,6 +92,7 @@ gl_src:
         .word gl_ksort & $FFFF, gl_sortedn & $FFFF, gl_lsort & $FFFF
         .word gl_min & $FFFF, gl_max & $FFFF, gl_sum & $FFFF
         .word gl_hash & $FFFF, gl_hfind & $FFFF, gl_hop & $FFFF
+        .word gl_hmap & $FFFF, gl_hset & $FFFF
         .assert * - gl_src = (PL_LAST + 1 - PL_VIA) * 2, "a generator helper without its source"
 gl_via:
         .byte "def <via>(*a, **k):",10
@@ -338,15 +339,19 @@ gl_binop:
         .byte "    if type(a) is dict:",10
         .byte "        r = len(a) == len(b)",10
         .byte "        if r:",10
-        .byte "            for key in a:",10
-        .byte "                if key not in b:",10
+        .byte "            e = <ht>(10, a)",10
+        .byte "            i = 0",10
+        .byte "            while i < len(e):",10
+        .byte "                j = <ht>(8, b, e[i + 1], e[i])",10
+        .byte "                if j < 0:",10
         .byte "                    r = False",10
         .byte "                    break",10
-        .byte "                x = a[key]",10
-        .byte "                y = b[key]",10
+        .byte "                x = e[i + 2]",10
+        .byte "                y = <ht>(2, b, j)",10
         .byte "                if not (x is y or x == y):",10
         .byte "                    r = False",10
         .byte "                    break",10
+        .byte "                i += 3",10
         .byte "        return r if k == 5 else not r",10
         .byte "    n = len(a)",10
         .byte "    m = len(b)",10
@@ -617,7 +622,8 @@ gl_hfind:
         .byte "            return -1",10
         .byte 0
 ; <hop>(*a): a dict's or set's operation on one key, the one dn_hop
-; names (dunders.s HOP_*: <ht>(9), first), when the key's (or a stored
+; names (dunders.s HOP_*: <ht>(9), read first, never later: the next
+; redirect overwrites it, #53; <hmap> and <hset> the same), when the key's (or a stored
 ; key's) __hash__ or __eq__ must run: hash(k) once, <hfind>, then the
 ; entry read, written, added or deleted natively (<ht> 2-5). dict.pop
 ; of an empty dict hashes nothing, as CPython 3.13's.
@@ -626,7 +632,26 @@ gl_hop:
         .byte "    o = <ht>(9)",10
         .byte "    if o == 3 or o == 4:",10
         .byte "        k, t = a",10
-        .byte "        return (<ht>(8, t, k, hash(k)) >= 0) == (o == 3)",10
+        .byte "        y = type(t)",10
+        .byte "        if y is dict or y is set or y is frozenset:",10
+        .byte "            r = <ht>(8, t, k, hash(k)) >= 0",10
+        .byte "        else:",10
+        .byte "            w, t = <ht>(12, t)",10
+        .byte "            r = False",10
+        .byte "            if w == 0:",10
+        .byte "                r = <ht>(8, t, k, hash(k)) >= 0",10
+        .byte "            elif w == 2:",10
+        .byte "                if type(k) is tuple and len(k) == 2:",10
+        .byte "                    i = <ht>(8, t, k[0], hash(k[0]))",10
+        .byte "                    if i >= 0:",10
+        .byte "                        v = <ht>(2, t, i)",10
+        .byte "                        r = v is k[1] or v == k[1]",10
+        .byte "            else:",10
+        .byte "                for v in t.values():",10
+        .byte "                    if v is k or v == k:",10
+        .byte "                        r = True",10
+        .byte "                        break",10
+        .byte "        return r == (o == 3)",10
         .byte "    if o == 1:",10
         .byte "        v, t, k = a",10
         .byte "    else:",10
@@ -672,6 +697,339 @@ gl_hop:
         .byte "    <ht>(5, t, i)",10
         .byte "    if o == 6:",10
         .byte "        return v",10
+        .byte 0
+; <hmap>(*a, **kw): a dict's many-key operations (dn_hop: dunders.s
+; HOP_*), when an instance's __hash__ or __eq__ must run (U14b): each
+; key through d[k] = v (its own redirect, <hop>), or with the stored
+; hash CPython reuses (<ht> 10) put in after <hfind> (<ht> 8, 3, 4); a
+; dict copied into an empty one from a clean one compares nothing (a
+; clone in CPython).
+gl_hmap:
+        .byte "def <hmap>(*a, **kw):",10
+        .byte "    o = <ht>(9)",10
+        .byte "    def upd(d, a, kw):",10
+        .byte "        if a:",10
+        .byte "            m = a[0]",10
+        .byte "            if type(m) is dict:",10
+        .byte "                e = <ht>(10, m)",10
+        .byte "                c = len(d) == 0 and <ht>(14, m) == len(m)",10
+        .byte "                i = 0",10
+        .byte "                while i < len(e):",10
+        .byte "                    h = e[i]",10
+        .byte "                    k = e[i + 1]",10
+        .byte "                    v = e[i + 2]",10
+        .byte "                    j = -1 if c else <ht>(8, d, k, h)",10
+        .byte "                    if j < 0:",10
+        .byte "                        <ht>(4, d, h, k, v)",10
+        .byte "                    else:",10
+        .byte "                        <ht>(3, d, j, v)",10
+        .byte "                    i += 3",10
+        .byte "            elif hasattr(m, 'keys'):",10
+        .byte "                for k in m.keys():",10
+        .byte "                    d[k] = m[k]",10
+        .byte "            else:",10
+        .byte "                n = 0",10
+        .byte "                for p in m:",10
+        .byte "                    try:",10
+        .byte "                        q = [x for x in p]",10
+        .byte "                    except TypeError:",10
+        .byte "                        raise TypeError('cannot convert dictionary update sequence element #' + str(n) + ' to a sequence')",10
+        .byte "                    if len(q) != 2:",10
+        .byte "                        raise ValueError('dictionary update sequence element #' + str(n) + ' has length ' + str(len(q)) + '; 2 is required')",10
+        .byte "                    d[q[0]] = q[1]",10
+        .byte "                    n += 1",10
+        .byte "        for k in kw:",10
+        .byte "            d[k] = kw[k]",10
+        .byte "    if o == 12:",10
+        .byte "        d = {}",10
+        .byte "        i = 0",10
+        .byte "        while i < len(a):",10
+        .byte "            d[a[i]] = a[i + 1]",10
+        .byte "            i += 2",10
+        .byte "        return d",10
+        .byte "    if o == 13:",10
+        .byte "        a[1].add(a[0])",10
+        .byte "        return",10
+        .byte "    if o == 14:",10
+        .byte "        a[2][a[0]] = a[1]",10
+        .byte "        return",10
+        .byte "    if o == 17:",10
+        .byte "        d = {}",10
+        .byte "        v = a[1] if len(a) > 1 else None",10
+        .byte "        m = a[0]",10
+        .byte "        if type(m) is dict or type(m) is set or type(m) is frozenset:",10
+        .byte "            e = <ht>(10, m)",10
+        .byte "            s = 3 if type(m) is dict else 2",10
+        .byte "            i = 0",10
+        .byte "            while i < len(e):",10
+        .byte "                j = <ht>(8, d, e[i + 1], e[i])",10
+        .byte "                if j < 0:",10
+        .byte "                    <ht>(4, d, e[i], e[i + 1], v)",10
+        .byte "                else:",10
+        .byte "                    <ht>(3, d, j, v)",10
+        .byte "                i += s",10
+        .byte "        else:",10
+        .byte "            for k in m:",10
+        .byte "                d[k] = v",10
+        .byte "        return d",10
+        .byte "    if o == 11:",10
+        .byte "        x, y, k = a",10
+        .byte "        if k == 52:",10
+        .byte "            upd(x, (y,), {})",10
+        .byte "            return x",10
+        .byte "        d = {}",10
+        .byte "        upd(d, (x,), {})",10
+        .byte "        upd(d, (y,), {})",10
+        .byte "        return d",10
+        .byte "    if o == 15 or o == 32:",10
+        .byte "        d = {}",10
+        .byte "        upd(d, a, kw)",10
+        .byte "        return d",10
+        .byte "    upd(a[0], a[1:], kw)",10
+        .byte 0
+; <hset>(*a): a set's many-key operations and operators (dn_hop),
+; setobject.c's algorithms: a set's stored hashes reused, an iterable's
+; items hashed, the smaller set walked, a set merged into an empty one
+; the native copy (set(x): nothing compared, its layout CPython's)
+; swapped in (<ht> 11), a set or dict merged in sized first as set_merge
+; does (<ht> 13), &= a swap of bodies (U14b).
+gl_hset:
+        .byte "def <hset>(*a):",10
+        .byte "    o = <ht>(9)",10
+        .byte "    def isset(x):",10
+        .byte "        return type(x) is set or type(x) is frozenset",10
+        .byte "    def new(t):",10
+        .byte "        return set() if type(t) is set else frozenset()",10
+        .byte "    def has(t, k, h):",10
+        .byte "        return <ht>(8, t, k, h) >= 0",10
+        .byte "    def add(t, k, h):",10
+        .byte "        if <ht>(8, t, k, h) < 0:",10
+        .byte "            <ht>(4, t, h, k, None)",10
+        .byte "    def cp(t):",10
+        .byte "        r = new(t)",10
+        .byte "        <ht>(11, r, set(t))",10
+        .byte "        return r",10
+        .byte "    def upd(r, x):",10
+        .byte "        if isset(x):",10
+        .byte "            if len(r) == 0:",10
+        .byte "                <ht>(11, r, set(x))",10
+        .byte "                return",10
+        .byte "            <ht>(13, r, len(x))",10
+        .byte "            e = <ht>(10, x)",10
+        .byte "            i = 0",10
+        .byte "            while i < len(e):",10
+        .byte "                add(r, e[i + 1], e[i])",10
+        .byte "                i += 2",10
+        .byte "        elif type(x) is dict:",10
+        .byte "            <ht>(13, r, len(x))",10
+        .byte "            e = <ht>(10, x)",10
+        .byte "            i = 0",10
+        .byte "            while i < len(e):",10
+        .byte "                add(r, e[i + 1], e[i])",10
+        .byte "                i += 3",10
+        .byte "        else:",10
+        .byte "            for k in x:",10
+        .byte "                add(r, k, hash(k))",10
+        .byte "    def inter(so, x):",10
+        .byte "        r = new(so)",10
+        .byte "        if isset(x):",10
+        .byte "            if len(x) > len(so):",10
+        .byte "                so, x = x, so",10
+        .byte "            e = <ht>(10, x)",10
+        .byte "            i = 0",10
+        .byte "            while i < len(e):",10
+        .byte "                if has(so, e[i + 1], e[i]):",10
+        .byte "                    add(r, e[i + 1], e[i])",10
+        .byte "                i += 2",10
+        .byte "        else:",10
+        .byte "            for k in x:",10
+        .byte "                h = hash(k)",10
+        .byte "                if has(so, k, h):",10
+        .byte "                    add(r, k, h)",10
+        .byte "                    if len(r) >= len(so):",10
+        .byte "                        break",10
+        .byte "        return r",10
+        .byte "    def diffu(so, x):",10
+        .byte "        if so is x:",10
+        .byte "            so.clear()",10
+        .byte "        elif isset(x):",10
+        .byte "            e = <ht>(10, x)",10
+        .byte "            i = 0",10
+        .byte "            while i < len(e):",10
+        .byte "                j = <ht>(8, so, e[i + 1], e[i])",10
+        .byte "                if j >= 0:",10
+        .byte "                    <ht>(5, so, j)",10
+        .byte "                i += 2",10
+        .byte "        else:",10
+        .byte "            for k in x:",10
+        .byte "                j = <ht>(8, so, k, hash(k))",10
+        .byte "                if j >= 0:",10
+        .byte "                    <ht>(5, so, j)",10
+        .byte "    def diff(so, x):",10
+        .byte "        if isset(x) or type(x) is dict:",10
+        .byte "            if (len(so) >> 2) <= len(x):",10
+        .byte "                r = new(so)",10
+        .byte "                e = <ht>(10, so)",10
+        .byte "                i = 0",10
+        .byte "                while i < len(e):",10
+        .byte "                    if not has(x, e[i + 1], e[i]):",10
+        .byte "                        add(r, e[i + 1], e[i])",10
+        .byte "                    i += 2",10
+        .byte "                return r",10
+        .byte "        r = cp(so)",10
+        .byte "        diffu(r, x)",10
+        .byte "        return r",10
+        .byte "    def symu(so, x):",10
+        .byte "        if so is x:",10
+        .byte "            so.clear()",10
+        .byte "            return",10
+        .byte "        if not (isset(x) or type(x) is dict):",10
+        .byte "            y = new(so)",10
+        .byte "            upd(y, x)",10
+        .byte "            x = y",10
+        .byte "        e = <ht>(10, x)",10
+        .byte "        s = 3 if type(x) is dict else 2",10
+        .byte "        i = 0",10
+        .byte "        while i < len(e):",10
+        .byte "            j = <ht>(8, so, e[i + 1], e[i])",10
+        .byte "            if j >= 0:",10
+        .byte "                <ht>(5, so, j)",10
+        .byte "            else:",10
+        .byte "                add(so, e[i + 1], e[i])",10
+        .byte "            i += s",10
+        .byte "    def symd(so, x):",10
+        .byte "        y = new(so)",10
+        .byte "        upd(y, x)",10
+        .byte "        symu(y, so)",10
+        .byte "        return y",10
+        .byte "    def sub(so, x):",10
+        .byte "        if not isset(x):",10
+        .byte "            return len(inter(so, x)) == len(so)",10
+        .byte "        if len(so) > len(x):",10
+        .byte "            return False",10
+        .byte "        e = <ht>(10, so)",10
+        .byte "        i = 0",10
+        .byte "        while i < len(e):",10
+        .byte "            if not has(x, e[i + 1], e[i]):",10
+        .byte "                return False",10
+        .byte "            i += 2",10
+        .byte "        return True",10
+        .byte "    def sup(so, x):",10
+        .byte "        if isset(x):",10
+        .byte "            return sub(x, so)",10
+        .byte "        for k in x:",10
+        .byte "            if not has(so, k, hash(k)):",10
+        .byte "                return False",10
+        .byte "        return True",10
+        .byte "    def disj(so, x):",10
+        .byte "        if so is x:",10
+        .byte "            return len(so) == 0",10
+        .byte "        if isset(x):",10
+        .byte "            if len(x) > len(so):",10
+        .byte "                so, x = x, so",10
+        .byte "            e = <ht>(10, x)",10
+        .byte "            i = 0",10
+        .byte "            while i < len(e):",10
+        .byte "                if has(so, e[i + 1], e[i]):",10
+        .byte "                    return False",10
+        .byte "                i += 2",10
+        .byte "            return True",10
+        .byte "        for k in x:",10
+        .byte "            if has(so, k, hash(k)):",10
+        .byte "                return False",10
+        .byte "        return True",10
+        .byte "    def union(so, xs):",10
+        .byte "        r = cp(so)",10
+        .byte "        for x in xs:",10
+        .byte "            upd(r, x)",10
+        .byte "        return r",10
+        .byte "    def inters(so, xs):",10
+        .byte "        if not xs:",10
+        .byte "            return cp(so)",10
+        .byte "        r = so",10
+        .byte "        for x in xs:",10
+        .byte "            r = inter(r, x)",10
+        .byte "        return r",10
+        .byte "    def diffs(so, xs):",10
+        .byte "        if not xs:",10
+        .byte "            return cp(so)",10
+        .byte "        r = diff(so, xs[0])",10
+        .byte "        for x in xs[1:]:",10
+        .byte "            diffu(r, x)",10
+        .byte "        return r",10
+        .byte "    if o == 18:",10
+        .byte "        s = set()",10
+        .byte "        for x in a:",10
+        .byte "            s.add(x)",10
+        .byte "        return s",10
+        .byte "    if o == 19 or o == 20:",10
+        .byte "        s = set() if o == 19 else frozenset()",10
+        .byte "        if a:",10
+        .byte "            if o == 20 and type(a[0]) is frozenset:",10
+        .byte "                return a[0]",10
+        .byte "            upd(s, a[0])",10
+        .byte "        return s",10
+        .byte "    if o == 11:",10
+        .byte "        x, y, k = a",10
+        .byte "        if k >= 32 and type(x) is set:",10
+        .byte "            k -= 32",10
+        .byte "            if k == 20:",10
+        .byte "                upd(x, y)",10
+        .byte "            elif k == 18:",10
+        .byte "                <ht>(11, x, inter(x, y))",10
+        .byte "            elif k == 1:",10
+        .byte "                diffu(x, y)",10
+        .byte "            else:",10
+        .byte "                symu(x, y)",10
+        .byte "            return x",10
+        .byte "        if k >= 32:",10
+        .byte "            k -= 32",10
+        .byte "        if k == 20:",10
+        .byte "            return union(x, (y,))",10
+        .byte "        if k == 18:",10
+        .byte "            return inter(x, y)",10
+        .byte "        if k == 1:",10
+        .byte "            return diff(x, y)",10
+        .byte "        if k == 19:",10
+        .byte "            return symd(x, y)",10
+        .byte "        if k == 5 or k == 6:",10
+        .byte "            r = len(x) == len(y) and sub(x, y)",10
+        .byte "            return r if k == 5 else not r",10
+        .byte "        if k == 8:",10
+        .byte "            return sub(x, y)",10
+        .byte "        if k == 7:",10
+        .byte "            return len(x) < len(y) and sub(x, y)",10
+        .byte "        if k == 10:",10
+        .byte "            return sup(x, y)",10
+        .byte "        return len(x) > len(y) and sup(x, y)",10
+        .byte "    s = a[0]",10
+        .byte "    xs = a[1:]",10
+        .byte "    if o == 21:",10
+        .byte "        for x in xs:",10
+        .byte "            upd(s, x)",10
+        .byte "        return",10
+        .byte "    if o == 22:",10
+        .byte "        return union(s, xs)",10
+        .byte "    if o == 23:",10
+        .byte "        return inters(s, xs)",10
+        .byte "    if o == 24:",10
+        .byte "        return diffs(s, xs)",10
+        .byte "    if o == 25:",10
+        .byte "        return symd(s, xs[0])",10
+        .byte "    if o == 26:",10
+        .byte "        return sub(s, xs[0])",10
+        .byte "    if o == 27:",10
+        .byte "        return sup(s, xs[0])",10
+        .byte "    if o == 28:",10
+        .byte "        return disj(s, xs[0])",10
+        .byte "    if o == 29:",10
+        .byte "        <ht>(11, s, inters(s, xs))",10
+        .byte "        return",10
+        .byte "    if o == 30:",10
+        .byte "        for x in xs:",10
+        .byte "            diffu(s, x)",10
+        .byte "        return",10
+        .byte "    symu(s, xs[0])",10
         .byte 0
 gl_callit:
         .byte "def <callit>(a):",10

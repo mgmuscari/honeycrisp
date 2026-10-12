@@ -899,6 +899,9 @@ bi_fromkeys:
         ldx #1
         ldy #2
         jsr bi_nargs
+        jsr bi_arg0             ; (an instance's __hash__: <hmap>, U14b;
+        lda #BI_FROMKEYS        ; an iterator drained first)
+        jsl bi_rs_l
         lda #TY_DICT            ; the dict, held
         jsr ht_new
         jsr p0_hold

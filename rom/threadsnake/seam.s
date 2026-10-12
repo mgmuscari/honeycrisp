@@ -190,6 +190,7 @@ ts_puts_fd:
         LONG ts_thash_l, ts_thash
         LONG ht_add_h_l, ht_add_h
         LONG ht_del_h_l, ht_del_h
+        LONG hs_room_l, hs_room
         LONG fn_qual_l, fn_qual
         LONG ts_typename_l, ts_typename
         LONG ht_new_l, ht_new
@@ -442,6 +443,8 @@ ts_truth_l:
         LONG dn_cmpother_l, dn_cmpother
         LONG dn_arother_l, dn_arother
         LONG dn_hashinst_l, dn_hashinst
+        LONG bi_rs_l, bi_rs
+        LONG bi_drain_l, bi_drain
         LONG dn_isiter_l, dn_isiter
         LONG dn_getiter_l, dn_getiter
         LONG dn_fornext_l, dn_fornext

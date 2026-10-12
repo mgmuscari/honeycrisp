@@ -923,7 +923,70 @@ dn_redirect:
         lda t2
         ldx #1
         jml gen_opcall
-@nec:   cmp #OP_SUBSCR+1        ; a dict's d[k], d[k] = v, del d[k] (U14):
+@nec:   cmp #OP_BUILD_MAP+1     ; displays (U14b): <hmap> on the items,
+        beq @bld                ; in the op's place, past it
+        cmp #OP_BUILD_SET+1
+        bne @nbl
+@bld:   pha
+        ldy #1
+        lda [vm_ip],y
+        and #$7FFF
+        plx
+        cpx #OP_BUILD_MAP+1
+        bne @bn
+        asl a                   ; (a map's: two each)
+@bn:    tax
+        lda vm_ip
+        clc
+        adc #OPL_BUILD
+        sta vm_ip
+        lda t2
+        jml gen_opcall
+@nbl:   cmp #OP_SET_ADD+1       ; a comprehension's add (U14b): <hmap> on
+        beq @add                ; the item(s) and the container, pushed
+        cmp #OP_MAP_ADD+1       ; (nothing goes back)
+        bne @nadd
+@add:   pha
+        ldy #1                  ; the container: d cells under the item(s)
+        lda [vm_ip],y
+        and #$00FF
+        inc a
+        inc a
+        plx
+        cpx #OP_MAP_ADD+1
+        bne @a1
+        inc a
+@a1:    asl a
+        asl a
+        eor #$FFFF
+        sec
+        adc vm_sp
+        sta p2
+        lda vm_sp+2
+        sta p2+2
+        lda [p2]
+        sta [vm_sp]
+        ldy #2
+        lda [p2],y
+        sta [vm_sp],y
+        lda vm_sp
+        clc
+        adc #4
+        sta vm_sp
+        lda #FRK_POP
+        sta f:fr_knext
+        lda vm_ip
+        clc
+        adc #OPL_ADDC
+        sta vm_ip
+        txa                     ; X: SET_ADD's (x, s), MAP_ADD's (k, v, d)
+        sec
+        sbc #OP_SET_ADD-1
+        tax
+        lda t2
+        jml gen_opcall
+        .assert OP_MAP_ADD = OP_SET_ADD + 1 && CO_SPARE >= 2, "dn_redirect's comprehension adds: 2 and 3 arguments, a spare cell for the container"
+@nadd:  cmp #OP_SUBSCR+1        ; a dict's d[k], d[k] = v, del d[k] (U14):
         beq @sub                ; <hop> in the op's place, past it
         cmp #OP_STORE_SUBSCR+1
         beq @sto
@@ -977,28 +1040,44 @@ dn_redirect:
 @nin:   lda #PL_NOTIN
 @two:   ldx #2
         jml gen_opcall
-@k:     pha                     ; a set's or frozenset's other ops, a
-        ldx #8                  ; dict's but ==, !=: U14b's (loud now)
-        jsr dn_hcont
-        bcs @kh
+@k:     pha                     ; a set's or frozenset's: <hset>(a, b, k);
+        ldx #8                  ; a dict's | and |=: <hmap>(a, b, k); its
+        jsr dn_hcont            ; == and !=: <binop>; a view's, a dict's
+        bcs @kh                 ; others: loud (U14b)
         ldx #4
         jsr dn_hcont
         bcc @kok
-@kh:    cmp #TY_DICT
-        bne @kno
-        lda 1,s
+@kh:    cmp #TY_VIEW
+        beq @kno
+        cmp #TY_DICT
+        beq @kd
+        lda #HOP_BIN            ; (either a set or a frozenset)
+        sta f:dn_hop
+        lda #PL_HSET
+        bra @kp
+@kd:    lda 1,s
         cmp #B_EQ
         beq @kok
         cmp #B_NE
         beq @kok
+        cmp #B_OR
+        beq @kdo
+        cmp #B_INPLACE+B_OR
+        bne @kno
+@kdo:   lda #HOP_BIN
+        sta f:dn_hop
+        lda #PL_HMAP
+        bra @kp
 @kno:   lda vm_ip               ; (raised at the op, #10)
         sec
         sbc #OPL_BIN
         sta vm_ip
         ldx #e_frame & $FFFF
         jml ts_raise_l
-@kok:   pla
-        asl a                   ; the rest: <binop>(a, b, k)
+@kok:   lda #PL_BINOP           ; the rest: <binop>(a, b, k)
+@kp:    sta t2
+        pla
+        asl a
         ora #$0001
         sta [vm_sp]
         lda #$0000
@@ -1008,14 +1087,12 @@ dn_redirect:
         clc
         adc #4
         sta vm_sp
-        lda #PL_BINOP
+        lda t2
         ldx #3
         jml gen_opcall
 @nbin:  cmp #RS_METH            ; a method's: only as CALL_METHOD calls it
-        bcc @call               ; with self in its place (mc_self: not
-        lda f:mc_null           ; list.sort(l), whose NULL self it closed
-        bne @mloud              ; over, #51.2); any other way loud
-        lda [vm_ip]
+        bcc @call               ; (self in its place, or list.sort(l):
+        lda [vm_ip]             ; mc_rerun, below); any other way loud
         and #$00FF
         cmp #OP_CALL_METHOD
         beq @call
@@ -1052,9 +1129,18 @@ dn_redirect:
         lda f:pl_tab+2,x
         ldy #2
         sta [t3],y
-        jml vm_next
+        lda [vm_ip]             ; a CALL_METHOD whose self was NULL closed
+        and #$00FF              ; the stack over it (methods.s mc_self): a
+        cmp #OP_CALL_METHOD     ; CALL's now, run as one (#51.2, U14b)
+        beq @cm
+        cmp #OP_CALL_METHOD_KW
+        bne @next
+@cm:    lda f:mc_null
+        beq @next
+        jml mc_rerun
+@next:  jml vm_next
 ; Carry set and A = its type when BINARY's operand X bytes below vm_sp
-; (4: b, 8: a) is a dict, a set or a frozenset (U14).
+; (4: b, 8: a) is a dict, a set, a frozenset (U14) or a dict's view.
 ; Entry A16 I16; exit A16 I16. A, Y, p2 clobbered.
 dn_hcont:
         stx p2
@@ -1080,6 +1166,8 @@ dn_hcont:
         cmp #TY_SET
         beq @y
         cmp #TY_FROZENSET
+        beq @y
+        cmp #TY_VIEW            ; (a dict's view: U14b)
         beq @y
 @no:    clc
         rts
@@ -1115,7 +1203,28 @@ dn_rtab:
         .word RS_HMETH+J_ADD, PL_HOP+HOP_ADD*256
         .word RS_HMETH+J_REMOVE, PL_HOP+HOP_REM*256
         .word RS_HMETH+J_DISCARD, PL_HOP+HOP_DISC*256
-DN_RTAB_N  = 26
+        .word OP_BUILD_MAP+1, PL_HMAP+HOP_BMAP*256 ; (U14b: displays,
+        .word OP_SET_ADD+1, PL_HMAP+HOP_SADD*256   ; comprehensions,
+        .word OP_MAP_ADD+1, PL_HMAP+HOP_MADD*256   ; constructors, a
+        .word RS_CALL+BI_DICT, PL_HMAP+HOP_DICT*256 ; dict's and a set's
+        .word RS_HMETH+J_UPDATE, PL_HMAP+HOP_UPD*256 ; many-key methods)
+        .word RS_CALL+BI_FROMKEYS, PL_HMAP+HOP_FROMK*256
+        .word OP_BUILD_SET+1, PL_HSET+HOP_BSET*256
+        .word RS_CALL+BI_SET, PL_HSET+HOP_SNEW*256
+        .word RS_CALL+BI_FROZENSET, PL_HSET+HOP_FSNEW*256
+        .word RS_SMETH+J_UPDATE, PL_HSET+HOP_SUPD*256
+        .word RS_SMETH+J_UNION, PL_HSET+HOP_UNION*256
+        .word RS_SMETH+J_INTERSECTION, PL_HSET+HOP_INTER*256
+        .word RS_SMETH+J_DIFFERENCE, PL_HSET+HOP_DIFF*256
+        .word RS_SMETH+J_SYMDIFF, PL_HSET+HOP_SYMD*256
+        .word RS_SMETH+J_ISSUBSET, PL_HSET+HOP_ISSUB*256
+        .word RS_SMETH+J_ISSUPERSET, PL_HSET+HOP_ISSUP*256
+        .word RS_SMETH+J_ISDISJOINT, PL_HSET+HOP_DISJ*256
+        .word RS_SMETH+J_INTERSECTION_UPDATE, PL_HSET+HOP_INTERU*256
+        .word RS_SMETH+J_DIFFERENCE_UPDATE, PL_HSET+HOP_DIFFU*256
+        .word RS_SMETH+J_SYMDIFF_UPDATE, PL_HSET+HOP_SYMDU*256
+        .word RS_HMETH+J_COPY, PL_HMAP+HOP_DCOPY*256
+DN_RTAB_N  = 47
 ; <hop>'s operations (prelude.s, its `o == ...` in this order; dn_hop)
 HOP_SUB    = 0              ; (d, k): d[k]
 HOP_STO    = 1              ; (v, d, k): d[k] = v
@@ -1128,6 +1237,29 @@ HOP_SETD   = 7              ; (d, k, *a): d.setdefault(k, ...)
 HOP_ADD    = 8              ; (s, k): s.add(k)
 HOP_REM    = 9              ; (s, k): s.remove(k)
 HOP_DISC   = 10             ; (s, k): s.discard(k)
+; U14b's (<hmap>, <hset>: the many-key operations)
+HOP_BIN    = 11             ; (a, b, k): BINARY's op k, a set's or a dict's
+HOP_BMAP   = 12             ; <hmap> (*kv): BUILD_MAP
+HOP_SADD   = 13             ; (x, s): SET_ADD
+HOP_MADD   = 14             ; (k, v, d): MAP_ADD
+HOP_DICT   = 15             ; (*a, **kw): dict()
+HOP_UPD    = 16             ; (d, *a, **kw): dict.update()
+HOP_FROMK  = 17             ; (it, *v): dict.fromkeys()
+HOP_BSET   = 18             ; <hset> (*items): BUILD_SET
+HOP_SNEW   = 19             ; (*a): set()
+HOP_FSNEW  = 20             ; (*a): frozenset()
+HOP_SUPD   = 21             ; (s, *others): set.update()
+HOP_UNION  = 22             ; (s, *others): union()
+HOP_INTER  = 23             ; (s, *others): intersection()
+HOP_DIFF   = 24             ; (s, *others): difference()
+HOP_SYMD   = 25             ; (s, o): symmetric_difference()
+HOP_ISSUB  = 26             ; (s, o): issubset()
+HOP_ISSUP  = 27             ; (s, o): issuperset()
+HOP_DISJ   = 28             ; (s, o): isdisjoint()
+HOP_INTERU = 29             ; (s, *others): intersection_update()
+HOP_DIFFU  = 30             ; (s, *others): difference_update()
+HOP_SYMDU  = 31             ; (s, o): symmetric_difference_update()
+HOP_DCOPY  = 32             ; <hmap> (d): dict.copy()
         .assert HOP_NOTIN = HOP_IN + 1 && B_NOTIN = B_IN + 1, "dn_redirect's in, not in"
         .assert PL_LAST < 256, "dn_rtab's prelude functions: a byte"
 
@@ -2456,7 +2588,15 @@ bi_objhash:
 ;     remade); 7 (x, hs): ts_thash, x's hash from its items' hashes hs;
 ;   8 (t, k, h): the prelude's <hfind>, tail-called (one prelude function
 ;     can't call another); 9 (): dn_hop, the HOP_* the redirect to <hop>
-;     named (read first thing there).
+;     named (read first thing there); 10 (t): a tuple of its live entries
+;     in the order iteration meets them, each (hash, key) for a set and
+;     (hash, key, value) for a dict, flat: their stored hashes, which
+;     CPython reuses (U14b); 11 (a, b): the two sets' bodies swapped
+;     (set_swap_bodies, as sm_intersection_update's); 12 (v): a dict's
+;     view's (kind, dict): VK_* 0 keys, 1 values, 2 items; 13 (s, n):
+;     the set s sized for n more first, as set_merge (hash.s hs_room);
+;     14 (t): its entries' fill, the deleted ones counted (a dict's clean
+;     when that is its len: CPython clones it).
 ; The prelude's, which no program can spell: no checks.
 bi_ht:  lda [bi_args]
         and #$00FE              ; (the int's value, doubled)
@@ -2464,7 +2604,8 @@ bi_ht:  lda [bi_args]
         jmp (ht_ops,x)
 ht_ops: .word ht_cand & $FFFF, ht_key & $FFFF, ht_val & $FFFF, ht_setv & $FFFF
         .word ht_put & $FFFF, ht_delent & $FFFF, ht_sig & $FFFF, ht_thash & $FFFF
-        .word ht_findp & $FFFF, ht_hop & $FFFF
+        .word ht_findp & $FFFF, ht_hop & $FFFF, ht_ents & $FFFF, ht_swap & $FFFF
+        .word ht_view & $FFFF, ht_room & $FFFF, ht_fill & $FFFF
 ht_cand:
         jsr ht_t3
         lda #2
@@ -2595,6 +2736,185 @@ ht_thash:
 ht_findp:
         lda #PL_HFIND
         jmp ga_tail
+ht_ents:
+        jsr ht_t3
+        stz mp+2                ; counting
+        jsr @scan
+        lda mp
+        asl a
+        ldx mp+4
+        cpx #3
+        bne @two
+        clc
+        adc mp
+@two:   jsl tp_new_l
+        lda p0
+        sta r0
+        lda p0+2
+        sta r0+2
+        lda #$0001              ; filling
+        sta mp+2
+@scan:  stz mp
+        lda #2
+        sta mp+4                ; cells per entry: a set's 2
+        ldy #10
+        lda [t3],y
+        bne @tab
+        rts                     ; (no table: none)
+@tab:   sta p1+2
+        ldy #8
+        lda [t3],y
+        sta p1
+        ldy #12
+        lda [t3],y
+        sta p2
+        ldy #14
+        lda [t3],y
+        sta p2+2
+        stz mp+6
+        lda [t3]
+        and #$00FF
+        cmp #TY_DICT
+        bne @s
+        lda #3                  ; a dict: its entries in order, 3 cells
+        sta mp+4
+@d:     lda mp+6
+        ldy #6
+        cmp [t3],y
+        bcs @x
+        jsr @ent
+        inc mp+6
+        bra @d
+@s:     ldy #4                  ; a set: slot by slot
+        lda [p1],y
+        cmp mp+6
+        bcc @x
+        lda mp+6
+        asl a
+        adc #HT_SLOTS
+        tay
+        lda [p1],y
+        cmp #HT_DUMMY           ; (empty, or a dummy)
+        bcs @sn
+        jsr @ent
+@sn:    inc mp+6
+        bra @s
+@x:     rts
+@ent:   asl a                   ; m0: entry A's offset (4 + 12A)
+        asl a
+        sta m0
+        asl a
+        adc m0
+        adc #4
+        sta m0
+        tay
+        iny
+        iny
+        iny
+        iny
+        lda [p2],y              ; deleted?
+        iny
+        iny
+        ora [p2],y
+        bne @live
+        rts
+@live:  lda mp+2
+        beq @cnt
+        lda mp                  ; m1: where it goes (8 + 4 * cells)
+        ldx mp+4
+        cpx #3
+        bne @c2
+        asl a
+        adc mp
+        bra @c3
+@c2:    asl a
+@c3:    asl a
+        asl a
+        adc #8
+        sta m1
+        ldx mp+4                ; its cells, one by one
+@c:     ldy m0
+        lda [p2],y
+        ldy m1
+        sta [r0],y
+        ldy m0
+        iny
+        iny
+        lda [p2],y
+        ldy m1
+        iny
+        iny
+        sta [r0],y
+        lda m0
+        clc
+        adc #4
+        sta m0
+        lda m1
+        clc
+        adc #4
+        sta m1
+        dex
+        bne @c
+@cnt:   inc mp
+        rts
+ht_swap:
+        jsr ht_t3               ; t3 = a
+        lda #2
+        jsr fc_arg              ; t0 = b
+        ldy #4
+@w:     lda [t3],y
+        tax
+        lda [t0],y
+        sta [t3],y
+        txa
+        sta [t0],y
+        iny
+        iny
+        cpy #16
+        bne @w
+        jmp ht_none
+ht_view:
+        lda #2                  ; (kind, dict)
+        jsl tp_new_l
+        lda #1
+        jsr fc_arg
+        ldy #4
+        lda [t0],y
+        ldy #8
+        sta [p0],y
+        lda #$0000
+        ldy #10
+        sta [p0],y
+        ldy #8
+        lda [t0],y
+        ldy #12
+        sta [p0],y
+        ldy #10
+        lda [t0],y
+        ldy #14
+        sta [p0],y
+        lda p0
+        sta r0
+        lda p0+2
+        sta r0+2
+        rts
+ht_room:
+        jsr ht_t3
+        lda #2
+        jsr fc_arg
+        lda t0
+        lsr a
+        jsl hs_room_l
+        jmp ht_none
+ht_fill:
+        jsr ht_t3
+        ldy #6
+        lda [t3],y
+        asl a
+        ora #$0001
+        sta r0
+        stz r0+2
+        rts
 ht_hop: lda f:dn_hop
         asl a
         ora #$0001

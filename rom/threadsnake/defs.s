@@ -94,6 +94,8 @@ rs_ip      = $032A52        ; the opcode's offset in the code object
 rs_sp      = $032A54        ; the frame's stack top then (offset in the frame)
 RS_CALL    = $0100
 RS_METH    = $0200            ; + J_*: a method called by name (T4 U12)
+RS_SMETH   = $0400            ; + J_*: a set's many-key ones (U14b: set.update
+                                ; and dict.update are two records)
 RS_HMETH   = $0300            ; + J_*: a dict's or set's (U14: list.remove
                                 ; and set.remove are two records)
 cp_subat   = $032A56        ; where the compiler emitted its last SUBSCR
@@ -144,7 +146,7 @@ ss_n       = ss_en + 2              ; and a count
 ss_pc      = ss_n + 2               ; ss_poll's countdown
 tc_fn      = ss_pc + 2              ; vm.s: a builtin's tail call: the function
                                     ; vm_done calls instead of pushing r0 (0: none)
-PL_N       = 45                      ; the prelude's functions (prelude.s),
+PL_N       = 47                      ; the prelude's functions (prelude.s),
 pl_tab     = tc_fn + 4              ; registered at boot, and pythia.s's
                                     ; roots after them (all: gc.s)
                                     ; (the sort's state, cp_kr0 .. ca_top:
@@ -680,6 +682,8 @@ OPL_PRINT  = 1              ; PRINT_EXPR's (FRK_REDO1's: the echo)
 OPL_STAREXT = 2             ; STAR_EXTEND's (FRK_REDO2's)
 OPL_UNPACK = 3              ; UNPACK_SEQUENCE's, UNPACK_EX's (FRK_REDO3's)
 OPL_SUBSCR = 1              ; SUBSCR's, STORE_SUBSCR's, DELETE_SUBSCR's
+OPL_BUILD  = 3              ; BUILD_MAP's, BUILD_SET's (u16 n), and
+OPL_ADDC   = 2              ; SET_ADD's, MAP_ADD's (u8 d): U14b's <hmap>
                             ; (dunders.s dn_redirect's <hop>, U14)
 OPL_NOT    = 1              ; NOT's (FRK_TRB1's, FRK_TRL1's, #47.2)
 OPL_JUMP   = 3              ; the conditional jumps' (FRK_TRB3's, FRK_TRL3's)

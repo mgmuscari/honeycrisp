@@ -481,12 +481,20 @@ mod tests {
             ("ht_put", "ht_add_h_l", "ht_noeq: <hfind> compared, the native add compares nothing"),
             ("ht_delent", "ht_del_h_l", "ht_noeq: by its stored hash and itself, no __eq__"),
             ("dm_popitem", "ht_del_h", "ht_noeq: by its stored hash and itself (CPython hashes nothing)"),
+            ("cx_add", "ts_hash", "a keyword's name: str_t0 has checked it is a str"),
+            ("cx_add", "ht_add", "the same, into the call's own keyword dict (str keys only)"),
+            ("op_set_consts", "ht_add", "a constant set display's items: constants, never instances"),
+            ("op_set_consts", "hs_add_entries", "the same"),
+            ("op_set_consts", "hs_update", "the same"),
+            ("sm_copy", "st_copy", "a set copied into an empty one: its stored hashes, inserted clean (ht_noeq)"),
         ];
-        // (a dict's or set's keys: ht_find's ts_eq, ts_hash; U14b's)
-        const KEYS: &[&str] = &["op_build_map", "op_build_set", "op_set_add", "op_map_add", "op_set_consts",
-            "op_dict_merge", "bi_dict", "bi_set", "bi_frozenset", "bi_type", "bi_fromkeys", "dm_update", "dm_copy",
-            "sm_update", "sm_copy", "sm_union", "sm_intersection", "sm_difference", "sm_symdiff", "sm_issubset",
-            "sm_issuperset", "sm_isdisjoint", "sm_intersection_update", "sm_difference_update", "sm_symdiff_update"];
+        // (U14b's: a dict's many-key operations, displays, comprehensions)
+        const HMAP: &[&str] = &["op_build_map", "op_set_add", "op_map_add", "bi_dict", "bi_fromkeys", "dm_update",
+            "dm_copy"];
+        // (and a set's)
+        const HSET: &[&str] = &["op_build_set", "bi_set", "bi_frozenset", "sm_update", "sm_union", "sm_intersection",
+            "sm_difference", "sm_symdiff", "sm_issubset", "sm_issuperset", "sm_isdisjoint", "sm_intersection_update",
+            "sm_difference_update", "sm_symdiff_update"];
         // (U14's single-key operations: <hop>)
         const HOP: &[&str] = &["op_subscr", "op_store_subscr", "op_delete_subscr", "dm_get", "dm_pop",
             "dm_setdefault", "sm_add", "sm_remove", "sm_discard"];
@@ -502,7 +510,9 @@ mod tests {
             ("eq", "PL_MAX", &["bxv_max"]),
             ("eq", "PL_SUM", &["bxv_sum"]),
             ("eq", "PL_HOP", HOP),
-            ("eq", "NOPL hash", KEYS),
+            ("eq", "PL_HMAP", HMAP),
+            ("eq", "NOPL hash", &["bi_type"]),
+            ("eq", "PL_HSET", HSET),
             ("order", "PL_BINOP", &["op_binary"]),
             ("order", "PL_SORTEDN", &["bxv_sorted"]),
             ("order", "PL_KSORT", &["bxv_keysort"]),
@@ -538,7 +548,9 @@ mod tests {
             ("item", "FRK_GETI", &["op_subscr"]),
             ("item", "FRK_SETI", &["op_store_subscr"]),
             ("item", "FRK_DELI", &["op_delete_subscr"]),
-            ("hash", "NOPL hash", KEYS),
+            ("hash", "PL_HMAP", HMAP),
+            ("hash", "NOPL hash", &["bi_type"]),
+            ("hash", "PL_HSET", HSET),
             ("hash", "PL_HOP", HOP),
             ("hash", "PL_HASH", &["bi_hash"]),
             ("hash", "PL_BINOP", &["op_binary"]),

@@ -1,10 +1,11 @@
 # The dispatch table's NOPL method-call line (#51.2): a list's sort(),
-# index(), count(), remove() and a dict's or set's one-key methods meet an
-# instance's dunder in bytecode only when called as x.m(...) (CALL_METHOD,
-# whose call the prelude takes again). Called another way (list.sort(l),
-# f = l.sort; f(), l.sort(**opts)) they are SystemError, loud rather than
-# a wrong answer. CPython runs them all.
-# iigs: loud loud loud loud loud
+# index(), count(), remove() and a dict's or set's methods meet an
+# instance's dunder in bytecode when called as x.m(...) or type.m(x, ...)
+# (CALL_METHOD, whose call the prelude takes again; U14b: list.sort(l)
+# too). Through a bound method object (f = l.sort; f()) or with **opts
+# they are SystemError, loud rather than a wrong answer. CPython runs
+# them all.
+# iigs: ok loud loud ok loud
 class A:
     def __init__(s, v):
         s.v = v

@@ -672,7 +672,9 @@ PL_SUM     = 38
 PL_HASH    = 39             ; (U14: hash() of an instance with __hash__,
 PL_HFIND   = 40             ; or a tuple holding one; a key's entry; the
 PL_HOP     = 41             ; dict and set operations, by dn_hop)
-PL_LAST    = PL_HOP         ; the last helper compiled on first use
+PL_HMAP    = 42             ; (U14b: a dict's many-key operations, and
+PL_HSET    = 43             ; a set's, by dn_hop)
+PL_LAST    = PL_HSET        ; the last helper compiled on first use
 GP_ONE     = $80            ; bi_genpl: only when given one positional argument
 
 ; Per builtin: where a call with a generator among its positional
@@ -1080,6 +1082,7 @@ gl_dflt:
         .byte 0, 0, 0, 0        ; <binop>, <lindex>, <lcount>, <lremove>
         .byte 0, 0, 0, 0, 0, 0  ; <ksort>, <sortedn>, <lsort>, <min>, <max>, <sum>
         .byte 0, 0, 0           ; <hash>, <hfind>, <hop>
+        .byte 0, 0              ; <hmap>, <hset>
         .assert * - gl_dflt = PL_LAST + 1 - PL_VIA, "a generator helper without its defaults"
         .assert PL_ENUM - PL_VIA = 7 && PL_ZIP - PL_VIA = 8, "gl_dflt's order"
 

@@ -1205,6 +1205,25 @@ mc_self:
         sbc f:bi_kwc
         jmp vm_call
 
+; dunders.s dn_redirect's re-run of a CALL_METHOD whose self was NULL
+; (mc_null): the values closed over it, the stack is a CALL's, so the
+; call runs as one, the prelude function in its callee's slot (#51.2).
+; Never returns.
+mc_rerun:
+        lda #$0000
+        sta f:bi_kwc
+        lda [vm_ip]
+        and #$00FF
+        cmp #OP_CALL_METHOD_KW
+        bne @n
+        jsr kw_pop
+@n:     ldy #1
+        lda [vm_ip],y
+        and #$00FF
+        sec
+        sbc f:bi_kwc
+        jmp vm_call
+
 ; bi_kwt = the tuple of keyword names on top of the VM stack (popped; it
 ; is a constant of the code), bi_kwc = how many.
 ; Entry A16 I16; exit A16 I16. A, Y, p2 clobbered.

@@ -731,8 +731,51 @@ mt_t0_r0:
         sta r0+2
         rts
 
+; Note set method A (J_*) in the restart record (RS_SMETH: an instance's
+; __hash__ or __eq__ met in it runs it as the prelude's <hset>, U14b),
+; when X is nonzero its arguments' native iterators drained first (it
+; takes all of each anyway: bi_drain); when X is 0 (issuperset,
+; isdisjoint: they may stop part-way) not at all if one is an iterator.
+; Entry A16 I16; exit A16 I16. A, X, Y, t0-t2, p0-p2 clobbered.
+sm_rec: pha
+        phx
+        lda #1
+        pha                     ; 1,s: the argument; 3,s: drain?
+@l:     lda 1,s
+        cmp bi_argc
+        bcs @d
+        jsr mt_arg
+        lda 3,s
+        beq @ty
+        lda 1,s
+        asl a
+        asl a
+        tax
+        jsl bi_drain_l
+@ty:    jsr ts_type
+        cmp #TY_ITER
+        bne @nx
+        pla                     ; an iterator, not drained (CALL_EX's, an
+        pla                     ; instance's): no record
+        pla
+        jmp rs_clear
+@nx:    lda 1,s
+        inc a
+        sta 1,s
+        bra @l
+@d:     pla
+        pla
+@r:     pla
+        clc
+        adc #RS_SMETH
+        ldx #2
+        jmp rs_set
+
 ; set.update(*others)
 sm_update:
+        lda #J_UPDATE
+        ldx #1
+        jsr sm_rec
         lda #0
         jsr mt_arg
         jsr mt_t0_r0
@@ -763,6 +806,9 @@ sm_update:
 
 ; set.union(*others): a copy, updated from each (not from itself).
 sm_union:
+        lda #J_UNION
+        ldx #1
+        jsr sm_rec
         lda #0
         jsr mt_arg
         jsr st_copy
@@ -805,6 +851,10 @@ st_newest:
 
 ; set.intersection(*others): each in turn, from self (none: a copy).
 sm_intersection:
+        lda #J_INTERSECTION
+        ldx #1
+        jsr sm_rec
+sm_inter_go:                    ; (intersection_update's, its record its own)
         lda #0
         jsr mt_arg
         lda bi_argc
@@ -846,6 +896,9 @@ sm_intersection:
 
 ; set.difference(*others): from self less the first, then less each.
 sm_difference:
+        lda #J_DIFFERENCE
+        ldx #1
+        jsr sm_rec
         lda #0
         jsr mt_arg
         lda bi_argc
@@ -888,6 +941,9 @@ sm_difference:
 
 ; set.symmetric_difference(other)
 sm_symdiff:
+        lda #J_SYMDIFF
+        ldx #1
+        jsr sm_rec
         jsr mt_one
         jsr st_args01
         jmp st_symdiff
@@ -896,7 +952,10 @@ sm_symdiff:
 ; self's swapped (set_swap_bodies: used, fill, table, entries; self's
 ; finger stays).
 sm_intersection_update:
-        jsr sm_intersection
+        lda #J_INTERSECTION_UPDATE
+        ldx #1
+        jsr sm_rec
+        jsr sm_inter_go
         lda #0
         jsr mt_arg
         ldy #4
@@ -914,6 +973,9 @@ sm_intersection_update:
 
 ; set.difference_update(*others): each taken from self in turn.
 sm_difference_update:
+        lda #J_DIFFERENCE_UPDATE
+        ldx #1
+        jsr sm_rec
         lda #1
         pha
 @l:     lda 1,s
@@ -939,6 +1001,9 @@ sm_difference_update:
 ; in when absent: a dict's in its order, a set's slot by slot, anything
 ; else's from a set made of it first.
 sm_symdiff_update:
+        lda #J_SYMDIFF_UPDATE
+        ldx #1
+        jsr sm_rec
         jsr mt_one
         jsr st_args01           ; t0 = self, t1 = other
         jsr is_same
@@ -971,7 +1036,18 @@ sm_symdiff_update:
         sta t0
         lda r0+2
         sta t0+2
-@src:   lda t0+2                ; 5,s 7,s: the source
+@src:   lda t0                  ; (an instance in self or the source:
+        sta t1                  ; in bytecode, U14b)
+        lda t0+2
+        sta t1+2
+        lda #0
+        jsr mt_arg
+        jsr st_xorscan
+        lda t1
+        sta t0
+        lda t1+2
+        sta t0+2
+        lda t0+2                ; 5,s 7,s: the source
         pha
         lda t0
         pha
@@ -1039,6 +1115,62 @@ sm_symdiff_update:
         jsr gc_drop
 @x:     jmp ret_none
 
+; ^= and symmetric_difference_update take keys out and put them in, in
+; place, so they can't be run again: when the set t0 or the set or dict
+; t1 holds an instance, a frame is needed before anything changes (the
+; record's op in bytecode, U14b), whatever its class (classify-at-entry).
+; Entry A16 I16; exit A16 I16. A, X, Y, t3, p2, m0 clobbered; t0, t1 kept.
+st_xorscan:
+        lda t0
+        sta t3
+        lda t0+2
+        sta t3+2
+        jsr @scan
+        lda t1
+        sta t3
+        lda t1+2
+        sta t3+2
+@scan:  ldy #12                 ; its entries' keys
+        lda [t3],y
+        sta p2
+        ldy #14
+        lda [t3],y
+        sta p2+2
+        ora p2
+        beq @x
+        ldy #6
+        lda [t3],y
+        tax                     ; X: entries left
+        ldy #10                 ; (the first's key, its high word)
+@l:     txa
+        beq @x
+        dex
+        lda [p2],y
+        beq @n                  ; (deleted, or an immediate)
+        pha
+        dey
+        dey
+        lda [p2],y
+        iny
+        iny
+        bit #$0003
+        bne @n1
+        sta m0
+        pla
+        sta m0+2
+        lda [m0]
+        and #$00FF
+        cmp #TY_INST
+        bne @n
+        jmp ts_frame_needed
+@n1:    pla
+@n:     tya
+        clc
+        adc #12
+        tay
+        bra @l
+@x:     rts
+
 ; Take the key t0 (hash t2) out of the builder's set, or put it in when
 ; it is absent.
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
@@ -1065,6 +1197,9 @@ st_args01:
 ; set.issubset(other): a set, item by item; anything else, through the
 ; intersection (as CPython's).
 sm_issubset:
+        lda #J_ISSUBSET
+        ldx #1
+        jsr sm_rec
         jsr mt_one
         jsr st_args01
         lda t0+2
@@ -1101,6 +1236,9 @@ sm_issubset:
 ; set.issuperset(other): other a set, other.issubset(self); else each
 ; of its items in self.
 sm_issuperset:
+        lda #J_ISSUPERSET
+        ldx #0
+        jsr sm_rec
         jsr mt_one
         jsr st_args01
         lda t1+2
@@ -1129,6 +1267,10 @@ sm_issuperset:
 
 ; set.isdisjoint(other): no item in both.
 sm_isdisjoint:
+        lda #J_ISDISJOINT
+        ldx #0
+        jsr sm_rec
+
         jsr mt_one
         jsr st_args01
         jsr is_same
@@ -1614,7 +1756,8 @@ sb_ixor:
         jsr is_same
         bcc @go
         jmp st_diff_update
-@go:    lda t1+2                ; 5,s 3,s: the source
+@go:    jsr st_xorscan          ; (an instance: in bytecode, U14b)
+        lda t1+2                ; 5,s 3,s: the source
         pha
         lda t1
         pha

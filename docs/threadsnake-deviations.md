@@ -445,23 +445,24 @@ CPython prints it all. Pinned by
 Native work that meets an instance either sends its operation to
 bytecode, where the dunder runs (U12: `==`, `<` and the rest, `in`,
 `list.index`, `.count`, `.remove` over containers holding instances; U13:
-`sorted()`, `list.sort()`, `min()`, `max()`, `sum()`; U14a: a dict's and
-a set's one-key operations, `hash()`), or is listed in
+`sorted()`, `list.sort()`, `min()`, `max()`, `sum()`; U14: `hash()`, and
+a dict's and a set's operations, displays and comprehensions), or is
+listed in
 `src/rom.rs` `every_path_to_an_instance_exit_is_in_the_dispatch_table`
 under one of these lines. CPython calls the dunder in every case.
 
-- (NOPL hash) A dict or set meeting an instance whose class has
-  `__hash__`, other than through `d[k]`, `d[k] = v`, `del d[k]`, `in`,
-  `get`, `pop`, `setdefault`, `add`, `remove`, `discard` and `hash()`
-  (U14a: those run as CPython's): displays, comprehensions, `dict()`,
-  `set()`, `frozenset()`, `fromkeys`, `update`, `copy`, the set methods
-  and operators are `SystemError: a Python frame is needed ...` until
-  U14b, loud rather than a wrong answer.
+- (NOPL hash) A dict's view in a set operator (`d.keys() & s`,
+  `d.items() | s`, `d.keys() == s` ...) with an instance whose class has
+  `__hash__`, `type(name, bases, ns)` whose `ns` holds one where a name's
+  hash meets it, and `isdisjoint()`/`issuperset()` given an iterator of
+  them (they may stop part-way, so the call can't be taken again): the
+  SystemError. Every other way a dict or set
+  takes such a key runs its `__hash__` and `__eq__` as CPython's (U14).
 - (NOPL method call) A list's `sort()`, `index()`, `count()`, `remove()`
-  and a dict's or set's one-key methods meet an instance's dunder in
-  bytecode only when called as `x.m(...)`: the prelude takes that call
-  again. Called another way (`list.sort(l)`, `f = l.sort; f()`,
-  `l.sort(**opts)`) they are the SystemError (#51.2). Pinned by
+  and a dict's or set's methods meet an instance's dunder in bytecode
+  when called as `x.m(...)` or `list.m(x, ...)`: the prelude takes that
+  call again. Through a bound method object (`f = l.sort; f()`) or with
+  `**opts` they are the SystemError (#51.2). Pinned by
   `tests/threadsnake/method_call_dev.py`.
 - (NOPL argument truth) The truth of a keyword argument that is an
   instance whose class has `__bool__` or `__len__` (`zip()`'s `strict=`,

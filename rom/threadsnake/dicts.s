@@ -601,7 +601,20 @@ dm_update:
         ldx #0
         ldy #1
         jsr mt_range
-        lda #0
+        lda bi_argc             ; (an instance's __hash__: <hmap>, U14b;
+        cmp #2                  ; an iterator drained first)
+        bcc @rec
+        lda #1
+        jsr mt_arg
+        ldx #4
+        jsl bi_drain_l
+        jsr ts_type             ; (still an iterator: CALL_EX's: no record)
+        cmp #TY_ITER
+        beq @nor
+@rec:   lda #RS_HMETH+J_UPDATE
+        ldx #2
+        jsr rs_set
+@nor:   lda #0
         jsr mt_arg
         lda t0
         sta r0
@@ -781,6 +794,9 @@ nm_str: pha                     ; 3,s: the name
 ; dict.copy(): a new dict with the same items, sized as dict_merge.
 dm_copy:
         jsr mt_none
+        lda #RS_HMETH+J_COPY    ; (an instance's __eq__ met copying a dict
+        ldx #2                  ; with deleted entries: <hmap>, U14b)
+        jsr rs_set
         lda #TY_DICT
         jsr ht_new
         jsr hb_begin

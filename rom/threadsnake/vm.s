@@ -693,8 +693,19 @@ op_binary:
 @n2:    pha
 @nat:   lda 1,s                 ; restartable: it makes a new object, or
         cmp #B_INPLACE          ; compares. Augmented ops are not (a list's
-        bcs @aug                ; += changes it): classify-at-entry
-        lda #OP_BINARY+1
+        bcc @rec                ; += changes it): classify-at-entry; but a
+        lda t0+2                ; set's and a dict's |= &= -= are (their
+        beq @aug                ; keys go in or out as often as asked, &=
+        lda t0                  ; swaps at the end) and ^= scans first
+        bit #$0003              ; (sets.s st_xorscan): U14b
+        bne @aug
+        lda [t0]
+        and #$00FF
+        cmp #TY_DICT
+        beq @rec
+        cmp #TY_SET
+        bne @aug
+@rec:   lda #OP_BINARY+1
         ldx #$0000
         jsr rs_set
 @aug:   pla
@@ -1625,6 +1636,9 @@ op_list_append:
         bra cm_done
 ; [set (d cells) v] -> [set (d cells)]: add v.
 op_set_add:
+        lda #OP_SET_ADD+1       ; (an instance's __hash__: <hmap>, U14b)
+        ldx #$0000
+        jsr rs_set
         jsr cm_target
         lda t0
         sta t3
@@ -1638,6 +1652,9 @@ op_set_add:
         bra cm_done
 ; [dict (d cells) k v] -> [dict (d cells)]: d[k] = v.
 op_map_add:
+        lda #OP_MAP_ADD+1       ; (an instance's __hash__: <hmap>, U14b)
+        ldx #$0000
+        jsr rs_set
         lda vm_sp               ; t0 = k, t1 = v
         sec
         sbc #8
@@ -1668,6 +1685,7 @@ op_map_add:
         jsr ht_add
         jsr vm_drop
 cm_done:
+        jsr rs_clear
         jsr vm_drop             ; (the value: a root until here)
         jmp vm_next2
 

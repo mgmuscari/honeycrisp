@@ -1726,7 +1726,12 @@ bi_dict:
         sta err_n
         ldx #ec_dictargs & $FFFF
         jmp ts_raise_fc
-@ok:    lda #TY_DICT
+@ok:    lda bi_argc             ; (an instance's __hash__ in it: <hmap>,
+        beq @nr                 ; U14b; an iterator drained first)
+        jsr bi_arg0
+        lda #BI_DICT
+        jsl bi_rs_l
+@nr:    lda #TY_DICT
         jsr ht_new
         lda bi_argc
         ora f:bi_kwc
@@ -1762,9 +1767,22 @@ hd_merge:
         jsr hd_arg
         jsr ts_type
         cmp #TY_DICT
-        bne @pairs
-        jsr hs_dsized           ; a dict: sized as CPython's dict_merge,
-        stz mp+6                ; then its entries, in order
+        beq @dict
+        brl @pairs
+@dict:  jsr hs_dsized           ; a dict: sized as CPython's dict_merge,
+        jsr held_t3             ; then its entries, in order: into an
+        ldy #4                  ; empty dict from a clean one (no deleted
+        lda [t3],y              ; entries), cloned in CPython, nothing
+        bne @cmp                ; compared (ht_noeq: U14b)
+        jsr hd_arg
+        ldy #4
+        lda [t0],y
+        ldy #6
+        cmp [t0],y
+        bne @cmp
+        lda #$0001
+        sta f:ht_noeq
+@cmp:   stz mp+6
 @de:    jsr hd_arg
         lda t0
         sta t3
@@ -1812,7 +1830,9 @@ hd_merge:
         pla
         sta mp+6
         bra @de
-@done:  rts
+@done:  lda #$0000
+        sta f:ht_noeq
+        rts
 @pairs: jsr ts_iter             ; anything else: pairs from an iterator
         lda r0
         sta p0
@@ -1999,6 +2019,13 @@ hs_build:
 @ok:    lda bi_argc
         beq @empty
         jsr bi_arg0
+        lda 1,s                 ; (an instance's __hash__ in it: <hset>,
+        cmp #TY_FROZENSET       ; U14b; an iterator drained first)
+        beq @fs
+        lda #BI_SET
+        bra @rs
+@fs:    lda #BI_FROZENSET
+@rs:    jsl bi_rs_l
         lda 1,s
         cmp #TY_FROZENSET
         bne @new
@@ -2269,7 +2296,16 @@ hs_add_entries:
         lda [t0],y
         bne @go
         rts
-@go:    lda t0+2
+@go:    lda [t0]                ; a set's into an empty one: inserted clean,
+        and #$00FF              ; nothing compared, as CPython's set_merge
+        cmp #TY_DICT            ; (ht_noeq: U14b)
+        beq @gd
+        ldy #6
+        lda [t3],y
+        bne @gd
+        lda #$0001
+        sta f:ht_noeq
+@gd:    lda t0+2
         pha
         lda t0
         pha                     ; 3,s: the source
@@ -2335,6 +2371,8 @@ hs_add_entries:
 @end:   pla
         pla
         pla
+        lda #$0000
+        sta f:ht_noeq
         rts
 
 ; hash(x)
@@ -2354,6 +2392,9 @@ bi_hash:
 ; [k1 v1 ... kn vn] -> [{k1: v1, ...}] (BUILD_MAP n): the items stay
 ; roots until the dict replaces them.
 op_build_map:
+        lda #OP_BUILD_MAP+1     ; (an instance's __hash__: <hmap>, U14b)
+        ldx #$0000
+        jsr rs_set
         lda #TY_DICT
         bra hs_op
 
@@ -2407,6 +2448,9 @@ op_set_consts:
 ; made from that, as CPython's compiler does it (a frozenset constant and
 ; SET_UPDATE): that is what lays out such a set.
 op_build_set:
+        lda #OP_BUILD_SET+1     ; (an instance's __hash__: <hmap>, U14b)
+        ldx #$0000
+        jsr rs_set
         jsr vm_items
         bmi @fold
         lda #TY_SET
@@ -2493,7 +2537,8 @@ hs_op:  pha
         jsr hs_again
         jsr hs_update
         jsr gc_drop
-@push:  jsr hb_end
+@push:  jsr rs_clear
+        jsr hb_end
         jsr gc_drop
         jmp vm_push_r0_3
 

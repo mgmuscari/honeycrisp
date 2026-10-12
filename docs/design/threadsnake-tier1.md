@@ -1400,6 +1400,38 @@ the lead.
   - Everything else a dict or set does with such a key is loud until
     U14b (the `(NOPL hash)` line; dn_redirect refuses a set's operators
     rather than loop).
+- **U14b, as built:**
+  - Every other dict and set operation records too, and re-runs as one
+    of two prelude functions by its record's dn_hop: `<hmap>` (BUILD_MAP,
+    SET_ADD, MAP_ADD, `dict()`, `update`, `fromkeys`, `copy`, `|`/`|=`)
+    and `<hset>` (BUILD_SET, `set()`, `frozenset()`, the set methods,
+    the operators and their in-place forms). Records: displays and
+    comprehension adds at the op (dn_redirect pushes the container for
+    SET_ADD/MAP_ADD and drops the result: FRK_POP); a set's many-key
+    methods RS_SMETH (set.update and dict.update are two records).
+  - setobject.c's and dictobject.c's ways: a set's or dict's stored
+    hashes reused (`<ht>` 10: the entries in iteration order), an
+    iterable's items hashed, the smaller set walked, 3.13's early stop in
+    an intersection with an iterable (and `issubset` through it), a set
+    merged into an empty one the native copy swapped in (its layout
+    CPython's), other merges sized first as set_merge (`<ht>` 13), `&=`
+    a swap of bodies (`<ht>` 11). dict `==` uses a's stored hashes.
+  - Natively, merging into an empty table from a clean dict or any set
+    compares nothing (ht_noeq), so copies never need a frame. (CPython
+    also requires a dict that small or dense to clone it; a sparse one's
+    equal-hash keys would be compared there and not here.)
+  - In-place `|=`, `&=`, `-=` on a set or dict record (they can be run
+    again); `^=` and `symmetric_difference_update` scan first and go to
+    bytecode before changing anything when an instance is in either side.
+  - The builtins and methods that take all of an iterator drain it first
+    (`bi_drain`); `isdisjoint`/`issuperset` don't, and record nothing
+    when given one (loud: the `(NOPL hash)` line). A view's `in` runs in
+    `<hop>` (`<ht>` 12: its kind and dict); a view's set operators stay
+    loud.
+  - A CALL_METHOD whose self was NULL (`list.sort(l)`, `dict.fromkeys`
+    through the type) re-runs as the CALL it became (`mc_rerun`), so
+    those now work; a bound method object called later stays loud.
+  - Tier 1's block: PL_N 47.
 - **U15. Exceptions are classes.**
   - The C_EXC classes can be subclassed. An instance of a user exception
     class is a TY_EXC whose EX_CLASS is the heap class, with an attribute
