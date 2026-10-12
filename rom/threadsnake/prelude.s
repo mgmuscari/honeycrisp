@@ -85,6 +85,8 @@ gl_src:
         .word gl_callit & $FFFF
         .word gl_mro & $FFFF
         .word gl_getattr3 & $FFFF, gl_hasattr & $FFFF, gl_callp & $FFFF
+        .word gl_strc & $FFFF, gl_print & $FFFF, gl_echo & $FFFF
+        .word gl_objne & $FFFF
         .assert * - gl_src = (PL_LAST + 1 - PL_VIA) * 2, "a generator helper without its source"
 gl_via:
         .byte "def <via>(*a, **k):",10
@@ -208,6 +210,68 @@ gl_hasattr:                     ; (hasattr(o, n))
 gl_callp:                       ; (classes.s: a property's setter or
         .byte "def <callp>(a):",10   ; deleter, for setattr/delattr)
         .byte "    a[0](*a[1:])",10
+        .byte 0
+gl_strc:                        ; (U9: str()/repr() of a container that
+        .byte "def <strc>(x):",10    ; holds an instance: in bytecode, its
+        .byte "    def r(v, o):",10  ; reprs by repr(), as CPython builds it)
+        .byte "        t = type(v)",10
+        .byte "        if t is list or t is tuple or t is dict or t is set or t is frozenset:",10
+        .byte "            for w in o:",10
+        .byte "                if w is v:",10
+        .byte "                    return '[...]' if t is list else '{...}' if t is dict else '(...)'",10
+        .byte "            o.append(v)",10
+        .byte "            try:",10
+        .byte "                if t is dict:",10
+        .byte "                    s = '{' + ', '.join([r(k, o) + ': ' + r(e, o) for k, e in v.items()]) + '}'",10
+        .byte "                else:",10
+        .byte "                    s = ', '.join([r(e, o) for e in v])",10
+        .byte "                    if t is list:",10
+        .byte "                        s = '[' + s + ']'",10
+        .byte "                    elif t is tuple:",10
+        .byte "                        s = '(' + s + (',)' if len(v) == 1 else ')')",10
+        .byte "                    elif not v:",10
+        .byte "                        s = t.__name__ + '()'",10
+        .byte "                    elif t is set:",10
+        .byte "                        s = '{' + s + '}'",10
+        .byte "                    else:",10
+        .byte "                        s = 'frozenset({' + s + '})'",10
+        .byte "            finally:",10
+        .byte "                o.pop()",10
+        .byte "            return s",10
+        .byte "        n = t.__name__",10
+        .byte "        if n == 'dict_keys' or n == 'dict_values' or n == 'dict_items':",10
+        .byte "            return n + '(' + r(list(v), o) + ')'",10
+        .byte "        return repr(v)",10
+        .byte "    return r(x, [])",10
+        .byte 0
+gl_print:                       ; (U9: print, its arguments str()'d and
+        .byte "def <print>(*a, **k):",10 ; written one by one, as CPython's;
+        .byte "    s = k.get('sep')",10  ; sep and end checked natively already)
+        .byte "    e = k.get('end')",10
+        .byte "    if s is None:",10
+        .byte "        s = ' '",10
+        .byte "    if e is None:",10
+        .byte "        e = chr(10)",10
+        .byte "    n = 0",10
+        .byte "    for x in a:",10
+        .byte "        if n:",10
+        .byte "            print(s, end='')",10
+        .byte "        print(str(x), end='')",10
+        .byte "        n = 1",10
+        .byte "    print(e, end='')",10
+        .byte 0
+gl_echo:                        ; (U9: the REPL's echo; PRINT_EXPR runs
+        .byte "def <echo>(x):",10    ; again on the None it gives)
+        .byte "    if x is not None:",10
+        .byte "        print(repr(x))",10
+        .byte 0
+gl_objne:                       ; (U9: object.__ne__: the class's __eq__,
+        .byte "def <objne>(a):",10   ; inverted, NotImplemented passed on)
+        .byte "    x, y = a",10
+        .byte "    r = type(x).__eq__(x, y)",10
+        .byte "    if r is NotImplemented:",10
+        .byte "        return r",10
+        .byte "    return not r",10
         .byte 0
 gl_callit:
         .byte "def <callit>(a):",10

@@ -41,9 +41,10 @@ further (in `memory.py`, to its recursion limit). A str is at most about
 Each object is under 64 KB (one bank), so:
 - a list holds at most 16,382 items;
 - a dict or set holds at most 5,460 entries;
-- a repr or str() is built whole, at most one 64 KB str: past that
-  `MemoryError`, with nothing of it printed (`print([x, x, x])` with x a
-  30,000-character str; `str([123456789] * 16000)`).
+- `repr()` or `str()` builds one str, at most 64 KB: past that
+  `MemoryError` (`repr([x, x, x])` with x a 30,000-character str;
+  `str([123456789] * 16000)`). `print` writes out what fills its capture,
+  so a print that long shows whole (T4 U9).
 One more item or character than that is `MemoryError`; CPython goes on.
 
 Pinned by `tests/threadsnake/memory.py`, `tests/threadsnake/strmax.py`,
@@ -405,6 +406,35 @@ builtin types have no such attributes: `AttributeError: 'dict' object has
 no attribute '__setitem__'`. The operators themselves (`d[k] = v`, `1 +
 2`) and a class's own dunders work (#37). Pinned by
 `tests/threadsnake/builtin_dunder_dev.py`.
+
+## An exception's text prints an instance natively
+
+An exception's text never runs a frame (#5.3, #7.2). An instance among
+its args prints there as `<__main__.P object at 0x...>`, whatever
+`__str__` or `__repr__` its class has. That covers `str(e)`, `print(e)`,
+an uncaught exception's line, a pause's RESULT and a KeyError's key.
+CPython runs them. Pinned by `tests/threadsnake/exc_text_inst_dev.py`.
+
+## print over 65,516 characters isn't restartable from there
+
+`print` builds what it prints in the capture first, so an instance whose
+`__str__` or `__repr__` must run sends the whole call to bytecode before
+anything shows (U9). When the capture fills (65,516 characters), what is
+in it is written out, and from there an instance that needs a frame is
+`SystemError: a Python frame is needed outside a restartable operation`.
+CPython prints it all. Pinned by
+`print_writes_out_a_full_capture_then_cant_restart` in
+`tests/threadsnake_oracle.rs`.
+
+## An instance's __eq__ inside a container is a SystemError (until U12)
+
+`==` between instances met inside native work (a tuple's or list's items,
+`list.index`, `x in a list`, a dict's keys) would need the class's
+`__eq__` run from native code. Until U12 sends that work through
+bytecode, an instance whose class defines `__eq__` there is `SystemError:
+a Python frame is needed here` (or "... outside a restartable operation"),
+loud rather than a wrong answer (#40.1). CPython calls `__eq__`. Pinned by
+`tests/threadsnake/eq_inside_dev.py`.
 
 ## setattr() interns the name it's given
 

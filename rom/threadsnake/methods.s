@@ -622,14 +622,10 @@ ty_attr:
 @exn:   jsr ex_name_x           ; an exception class's
         jmp str_cstr
 @meth:  lda t0
-        cmp #C_BUILTIN+4*BI_OBJECT ; object.__init__ (classes.s <objinit>)
-        bne @nobj
-        lda f:cn_first
-        clc
-        adc #CN_INIT
-        cmp err_name
-        bne @no
-        lda #C_BUILTIN+4*BI_OBJINIT
+        cmp #C_BUILTIN+4*BI_OBJECT ; object's __init__, __eq__, __ne__,
+        bne @nobj               ; __repr__, __str__ (dunders.s)
+        jsl dn_objattr_l
+        bcc @no
         sta r0
         stz r0+2
         rts

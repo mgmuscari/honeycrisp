@@ -359,6 +359,7 @@ bi_names:
         .byte 12,"staticmethod", 11,"classmethod", 8,"property"
         .byte 9,"<pgetter>", 9,"<psetter>", 10,"<pdeleter>"
         .byte 4,"vars"
+        .byte 7,"<objeq>", 7,"<objne>", 9,"<objrepr>", 8,"<objstr>"
 ; ...then the names of methods and of the attributes and keyword arguments
 ; builtins know (methods.s: MT_FIRST + j is the j-th).
 mt_names:

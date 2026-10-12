@@ -33,6 +33,7 @@ bi_table:
         .word bxv_staticm & $FFFF, bxv_classm & $FFFF, bxv_property & $FFFF
         .word bxv_pgetter & $FFFF, bxv_psetter & $FFFF, bxv_pdeleter & $FFFF
         .word bxv_vars & $FFFF
+        .word bxv_objeq & $FFFF, bxv_objne & $FFFF, bxv_objrepr & $FFFF, bxv_objstr & $FFFF
         .assert * - bi_table = BI_N * 2, "a builtin without a routine"
 ; Per builtin: 1 when it takes keyword arguments (methods.s kw_get).
 bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
@@ -46,6 +47,7 @@ bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
         .byte 0, 0              ; super, <objinit>
         .byte 0, 0, 1, 0, 0, 0  ; staticmethod .. <pdeleter> (property: #29.2)
         .byte 0                 ; vars
+        .byte 0, 0, 0, 0        ; <objeq> .. <objstr>
         .assert * - bi_kwok = BI_N, "a builtin without its keyword flag"
 
 
@@ -81,7 +83,16 @@ bi_print:
         sta f:pr_end
         lda t0+2
         sta f:pr_end+2
-@go:    lda #$0000
+@go:    lda #RS_CALL+BI_PRINT   ; restartable (U9): all of it, separators
+        ldx #2                  ; and end too, is built in the capture
+        jsr rs_set              ; first, so a frame needed part-way shows
+        stz cap_n               ; nothing; a full capture is written out
+        lda ts_flags            ; (ts_putc), and from there it isn't
+        ora #TSF_CAPTURE
+        sta ts_flags
+        lda #$0001
+        sta f:pr_flush
+        lda #$0000
         pha                     ; 1,s: the next argument
 @arg:   lda 1,s
         cmp bi_argc
@@ -93,7 +104,9 @@ bi_print:
         bcs @first
         lda #' '
         jsr ts_putc
-@first: lda 1,s
+@first: lda cap_n                ; (what is before it, CPython has written
+        sta f:pr_mark           ; when it fails: ts_raise_m)
+        lda 1,s
         asl a
         asl a
         tay
@@ -103,7 +116,7 @@ bi_print:
         iny
         lda [bi_args],y
         sta t0+2
-        jsr ts_print_whole
+        jsr ts_print_value
         lda 1,s
         inc a
         sta 1,s
@@ -111,14 +124,41 @@ bi_print:
 @nl:    pla
         ldx #$0004              ; the end
         jsr pr_cell
-        bcs ret_none
+        bcs @out
         lda #10
         jsr ts_putc
+@out:   lda #$0000
+        sta f:pr_flush
+        jsr pr_wout
+        jsr rs_clear
 ; r0 = None.
 ret_none:
         lda #C_NONE
         sta r0
         stz r0+2
+        rts
+
+; A raise in print: what CPython had written before the argument that
+; failed (pr_mark) is written out, the rest dropped.
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+pr_part:
+        lda f:pr_mark
+        sta cap_n
+        lda #$0000
+        sta f:pr_flush
+; Write out the capture, closing it (print's; ts_putc's when it fills).
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+pr_wout: lda ts_flags
+        and #$FFFF-TSF_CAPTURE
+        sta ts_flags
+        ldx #$0000
+@o:     cpx cap_n
+        beq @x
+        lda f:cap_buf,x
+        jsr ts_putc
+        inx
+        bra @o
+@x:     stz cap_n
         rts
 
 ; Print str(t0) (ts_print_whole) or repr(t0) (ts_print_whole_repr). A
@@ -131,7 +171,10 @@ ts_print_whole:
         bra pw_go
 ts_print_whole_repr:
         ldx #2
-pw_go:  phx
+pw_go:  lda ts_flags            ; a capture open already: into it (#8.3)
+        bit #TSF_CAPTURE
+        bne @into
+        phx
         jsr ts_type
         cmp #$FFFF
         beq @direct             ; an int or an immediate
@@ -156,7 +199,7 @@ pw_go:  phx
 @x:     rts
 @direct:
         plx
-        jmp (pw_how,x)
+@into:  jmp (pw_how,x)
 pw_how: .word ts_print_value & $FFFF, ts_print_repr & $FFFF
 
 ; Print print's separator (X = 0) or end (X = 4), a str: carry set; carry
@@ -219,7 +262,14 @@ bi_str: lda bi_argc
 @one:   jsr bi_arg0
         jsr str_t0
         bcs @same
-        lda #RS_CALL+BI_STR     ; restartable: it prints into the capture,
+        jsr ts_type             ; an instance: its __str__ (or __repr__),
+        cmp #TY_INST            ; tail-called (dunders.s, U9)
+        bne @nat
+        lda #FRK_STR
+        jsl dn_strof_l
+        bcc @nat
+        rts
+@nat:   lda #RS_CALL+BI_STR     ; restartable: it prints into the capture,
         ldx #2                  ; which abandoning discards
         jsr rs_set
         bra ts_str
@@ -893,6 +943,7 @@ is_types:
         .byte TY_SUPER, 0       ; super (a type), <objinit>
         .byte TY_DESCR, TY_DESCR, TY_DESCR, 0, 0, 0 ; (types) .. <pdeleter>
         .byte 0                 ; vars
+        .byte 0, 0, 0, 0        ; <objeq> .. <objstr>
         .assert * - is_types = BI_N, "a builtin without its isinstance type"
 
 ; repr(x): a new str of what printing x's repr prints. restartable, as
@@ -900,7 +951,14 @@ is_types:
 bi_repr:
         jsr bi_one
         jsr bi_arg0
-        lda #RS_CALL+BI_REPR
+        jsr ts_type             ; an instance: its __repr__, tail-called
+        cmp #TY_INST            ; (dunders.s, U9)
+        bne @nat
+        lda #FRK_REPR
+        jsl dn_strof_l
+        bcc @nat
+        rts
+@nat:   lda #RS_CALL+BI_REPR
         ldx #2
         jsr rs_set
         stz cap_n

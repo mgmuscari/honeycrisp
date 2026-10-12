@@ -1108,6 +1108,30 @@ the lead.
   - RED: `dunder_str.py` (Verification: `__str__` in print and nested
     `str()`), with #5.2's pins: a `__repr__` that catches `int('x')`
     inside, and `print(str([A(), 1]))` printing `[A, 1]`.
+- **U9, as built:**
+  - Path 1: `str(x)` and `repr(x)` of an instance tail-call its
+    `__str__` (else `__repr__`) or `__repr__` (`dn_strof`: tc_fn, with
+    kind FRK_STR/FRK_REPR). `dn_strret` takes a str into the call's
+    place; anything else is CPython's TypeError at the call.
+  - Path 2 is the first of `ts_frame_needed`'s redirects (`dn_redirect`,
+    `dn_rtab`). Printing natively meets an instance whose class has
+    `__str__` or `__repr__` at `cl_print_inst` (`dn_prinst`).
+    - The op in the restart record runs again from its start, in
+      bytecode: a call of `str()`, `repr()` or `print` gets the prelude's
+      `<strc>`/`<print>` in its callee's slot; the REPL's echo goes
+      through `gen_opcall` to `<echo>`, then PRINT_EXPR runs again on its
+      None.
+    - Any other record is still `e_frame` until U12.
+  - `<strc>` builds a container's repr in bytecode, `[...]` marker
+    included. `<print>` str()s each argument, then prints.
+  - `print` builds everything in the capture first: arguments, separators
+    and end. A full capture is written out (`ts_putc`, `pr_flush`) and
+    the call isn't restartable from there; that is a pinned deviation.
+  - `ts_print_whole` appends to a capture already open (#8.3).
+  - An exception's text (`ex_print_str`/`_repr`: `pr_nofr`), an error's
+    message (TSF_ERRMSG) and the bounded repr (`py_brep`) print an
+    instance natively, never as a frame (#5.3, #7.2). The deviation is
+    pinned.
 - **U10. The iteration protocol.**
   - GET_ITER runs `__iter__` (ITER kind). FOR_ITER over an instance
     iterator runs `__next__` (NEXT kind). `iter()` and `next()` too.

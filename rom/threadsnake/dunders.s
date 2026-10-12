@@ -28,13 +28,16 @@ dn_names:
         .byte 7,"__neg__", 7,"__pos__", 10,"__invert__"
         .byte 6,"__eq__", 6,"__ne__", 6,"__lt__", 6,"__le__", 6,"__gt__", 6,"__ge__"
         .byte 12,"__contains__"
+        .byte 7,"__str__", 8,"__repr__"
         .byte 0
 
 ; A = the CL_DMASK bit of dunder A (DN_FWD + A): a binary family's three
 ; share one (0-10), the unary ones have theirs (11-13), the comparisons
-; share 14, __contains__ has 15.
+; share 14, __contains__ has 15, __str__ and __repr__ share 16.
 ; Entry A16 I16; exit A16 I16.
 dn_kbit:
+        cmp #DN_STR-DN_FWD
+        bcs @s
         cmp #DN_CONTAINS-DN_FWD
         bcs @c
         cmp #DN_CMP-DN_FWD
@@ -50,6 +53,20 @@ dn_kbit:
 @r:     lda #14
         rts
 @c:     lda #15
+        rts
+@s:     lda #16
+        rts
+; A = CL_DMASK's bit A as a word, Y = its word's offset in a class.
+; Entry A16 I16; exit A16 I16. X clobbered.
+dn_mbit:
+        ldy #CL_DMASK
+        cmp #16
+        bcc @lo
+        sbc #16
+        ldy #CL_DMASK+2
+@lo:    asl a
+        tax
+        lda f:dn_bits,x
         rts
 ; CL_DMASK's bits, by dn_kbit.
 dn_bits: .word $0001, $0002, $0004, $0008, $0010, $0020, $0040, $0080
@@ -120,7 +137,13 @@ dn_icls:
 dn_find:
         pha
         jsr dn_cls
-        bcc @no
+        pla
+        bcs dn_findt
+        clc
+        rts
+; ...dunder A of the class t0 (t0 kept).
+dn_findt:
+        pha
         lda t0
         sta p1
         lda t0+2
@@ -128,11 +151,8 @@ dn_find:
         jsr cl_fresh
         lda 1,s
         jsr dn_kbit
-        asl a
-        tax
-        ldy #CL_DMASK
-        lda [p1],y
-        and f:dn_bits,x
+        jsr dn_mbit
+        and [p1],y
         beq @no
         pla
         clc
@@ -208,7 +228,10 @@ dn_binop:
 ; for !=, inverted). On NotImplemented, the next method's frame (carry
 ; set), or the op once more, natively (dn_skip; carry clear).
 dn_binret:
-        lda f:dn_rkinds-FRK_BINI,x ; (b's left a copy of a above [a b])
+        cpx #FRK_STR            ; (str(), repr(): their own)
+        bcc @bin
+        jmp dn_strret
+@bin:   lda f:dn_rkinds-FRK_BINI,x ; (b's left a copy of a above [a b])
         and #$00FF
         beq @n
         jsr dn_drop
@@ -670,6 +693,355 @@ dn_instep:
         sec
 @x:     rts
 
+; ---- str(), repr(), printing (U9) ---------------------------------------------
+
+; str(x) (A = FRK_STR) or repr(x) (FRK_REPR) of the instance t0 (bi_str,
+; bi_repr): carry set and its __str__ (or else __repr__) or __repr__ is
+; tail-called (tc_fn, r0 = t0, fr_knext = the kind, which checks it gives
+; a str); carry clear when its class has neither (the default, natively).
+dn_strof:
+        tax
+        lda f:pr_nofr           ; (object.__repr__'s: the default, natively)
+        beq @go
+        clc
+        rts
+@go:    txa
+        pha                     ; 5,s: the kind
+        lda t0+2
+        pha                     ; 3,s: x
+        lda t0
+        pha
+        jsr dn_icls             ; (t0 = its class)
+        bcc @no
+        lda 5,s
+        cmp #FRK_STR
+        bne @repr
+        lda #DN_STR-DN_FWD
+        jsr dn_findt
+        bcs @got
+@repr:  lda #DN_REPR-DN_FWD
+        jsr dn_findt
+        bcc @no
+@got:   lda r0                  ; a Python function only (a deviation)
+        sta t2
+        lda r0+2
+        sta t2+2
+        jsr cl_isfunc
+        bcs @fn
+        ldx #ec_dnfunc & $FFFF
+        jml ts_raise_fc_l
+@fn:    lda r0
+        sta f:tc_fn
+        lda r0+2
+        sta f:tc_fn+2
+        pla
+        sta r0
+        pla
+        sta r0+2
+        pla
+        sta f:fr_knext
+        sec
+        rts
+@no:    pla
+        sta t0
+        pla
+        sta t0+2
+        pla
+        clc
+        rts
+
+; dn_ret's for FRK_STR, FRK_REPR (X; t0 = the result): a str takes the
+; call's place; anything else is CPython's TypeError, at the call (#10).
+dn_strret:
+        phx                     ; (the kind)
+        jsl ts_type_l
+        plx
+        cmp #TY_STR
+        bne @bad
+        lda t0
+        sta [vm_sp]
+        ldy #2
+        lda t0+2
+        sta [vm_sp],y
+        lda vm_sp
+        clc
+        adc #4
+        sta vm_sp
+        clc
+        rts
+@bad:   lda vm_ip
+        sec
+        sbc #OPL_CALL
+        sta vm_ip
+        lda t0
+        sta err_a
+        lda t0+2
+        sta err_a+2
+        cpx #FRK_STR
+        beq @s
+        ldx #ec_reprret & $FFFF
+        bra @r
+@s:     ldx #ec_strret & $FFFF
+@r:     jml ts_raise_fc_l
+
+; The instance t0 is about to be printed natively (classes.s
+; cl_print_inst): carry clear to go on, when its class has neither
+; __str__ nor __repr__, or nothing may run a frame here (a bounded repr,
+; an error's message, an exception's text: printed natively, #5.3, #7.2).
+; Else a frame is needed (ts_frame_needed: the op redirected to the
+; prelude, or a SystemError). t0 kept.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers and t0
+; clobbered.
+dn_prinst:
+        ldy #IN_CLASS+2
+        lda [t0],y
+        beq @no
+        sta p1+2
+        ldy #IN_CLASS
+        lda [t0],y
+        sta p1
+        jsr cl_fresh
+        lda #16
+        jsr dn_mbit
+        and [p1],y
+        beq @no
+        lda f:py_brep
+        ora f:pr_nofr
+        bne @no
+        lda ts_flags
+        and #TSF_ERRMSG
+        bne @no
+        jml ts_frame_needed
+@no:    clc
+        rts
+
+; ts_frame_needed's (containers.s), with a restart record: the op that
+; recorded it runs again from its start, in bytecode (#5.1): a call of
+; str(), repr() or print with the prelude function in the callee's slot,
+; the REPL's echo through gen_opcall. Any other is still a SystemError
+; (U12's table).
+; Entry: A = rs_op. Never returns.
+dn_redirect:
+        ldx #$0000
+@l:     cmp f:dn_rtab,x
+        beq @f
+        inx
+        inx
+        inx
+        inx
+        cpx #DN_RTAB_N*4
+        bcc @l
+        ldx #e_frame & $FFFF
+        jml ts_raise_l
+@f:     lda f:dn_rtab+2,x
+        sta t2                  ; t2: the prelude function
+        lda f:rs_op
+        sta t2+2                ; (and what recorded)
+        lda f:rs_ip
+        sta t1
+        lda f:rs_sp
+        sta t1+2
+        lda f:bi_base
+        sta t3
+        lda f:bi_base+2
+        sta t3+2
+        lda vm_s0               ; the native work abandoned
+        tcs
+        jsl ts_clear_native_l
+        lda t1                  ; at the op again, its stack as it was
+        clc
+        adc vm_co
+        sta vm_ip
+        lda vm_co+2
+        sta vm_ip+2
+        lda t1+2
+        clc
+        adc vm_fp
+        sta vm_sp
+        lda vm_fp+2
+        sta vm_sp+2
+        pea $FEFE               ; ($FE's code next)
+        plb
+        plb
+        lda t2+2
+        cmp #OP_PRINT_EXPR+1
+        bne @call
+        lda t2                  ; the echo: <echo>(x) in its place, then
+        ldx #1                  ; PRINT_EXPR again on its None
+        jml gen_opcall
+@call:  lda [vm_ip]             ; a call: CALL_KW's names back on the stack
+        and #$00FF
+        cmp #OP_CALL_KW
+        bne @nkw
+        lda vm_sp
+        clc
+        adc #4
+        sta vm_sp
+@nkw:   lda t3+2                ; (the callee's slot: gn_load's t3)
+        pha
+        lda t3
+        pha
+        lda t2
+        jsl gn_load_l
+        asl a
+        asl a
+        tax
+        pla
+        sta t3
+        pla
+        sta t3+2
+        lda f:pl_tab,x
+        sta [t3]
+        lda f:pl_tab+2,x
+        ldy #2
+        sta [t3],y
+        jml vm_next
+; rs_op -> the prelude function that does the op in bytecode.
+dn_rtab:
+        .word RS_CALL+BI_STR, PL_STRC
+        .word RS_CALL+BI_REPR, PL_STRC
+        .word RS_CALL+BI_PRINT, PL_PRINT
+        .word OP_PRINT_EXPR+1, PL_ECHO
+DN_RTAB_N  = 4
+
+; ---- object's own dunders (U9, #40.2) ------------------------------------------
+
+; Carry set and A = the builtin that is object's attribute err_name:
+; __init__, __eq__, __ne__, __repr__, __str__ (methods.s ty_attr's
+; object.X, classes.s cl_superfind's super().X).
+; Entry A16 I16; exit A16 I16. X clobbered.
+dn_objattr:
+        lda err_name
+        sec
+        sbc f:cn_first
+        ldx #DN_OBJ_N*4-4
+@l:     cmp f:dn_objtab,x
+        beq @f
+        dex
+        dex
+        dex
+        dex
+        bpl @l
+        clc
+        rts
+@f:     lda f:dn_objtab+2,x
+        sec
+        rts
+dn_objtab:
+        .word CN_INIT, C_BUILTIN+4*BI_OBJINIT
+        .word DN_CMP, C_BUILTIN+4*BI_OBJEQ
+        .word DN_CMP+1, C_BUILTIN+4*BI_OBJNE
+        .word DN_REPR, C_BUILTIN+4*BI_OBJREPR
+        .word DN_STR, C_BUILTIN+4*BI_OBJSTR
+DN_OBJ_N   = 5
+
+; object.__eq__(a, b): True when they are the same object, else
+; NotImplemented.
+bi_objeq:
+        ldx #2
+        ldy #2
+        jsl bi_nargs_l
+        lda [bi_args]
+        ldy #4
+        cmp [bi_args],y
+        bne @ni
+        ldy #2
+        lda [bi_args],y
+        ldy #6
+        cmp [bi_args],y
+        bne @ni
+        lda #C_TRUE
+        bra @r
+@ni:    lda #C_NOTIMPL
+@r:     sta r0
+        stz r0+2
+        rts
+
+; object.__ne__(a, b): type(a).__eq__(a, b) inverted, NotImplemented
+; passed on (prelude.s <objne>).
+bi_objne:
+        ldx #2
+        ldy #2
+        jsl bi_nargs_l
+        lda #PL_OBJNE
+        jmp ga_tail
+
+; object.__repr__(a): the default, never a's own __repr__ (pr_nofr);
+; object.__str__(a): repr(a), its class's __repr__ included (CPython's).
+bi_objrepr:
+        lda #$0001
+        sta f:pr_nofr
+        jsl bi_repr_l
+        lda #$0000
+        sta f:pr_nofr
+        rts
+bi_objstr:
+        jsl bi_repr_l
+        rts
+
+; eq_other met an instance (t0 or t1): one whose class has __eq__ needs a
+; frame (ts_frame_needed: a SystemError until U12 redirects it, #40.1),
+; unless the two are BINARY's own operands in its native re-run (#41).
+; t0, t1 kept.
+; Entry A16 I16; exit A16 I16. A, X, Y, p1, p2, m0, m1 clobbered.
+dn_eqother:
+        lda f:dn_opq+2          ; the re-run's operands, either way round
+        beq @look
+        lda t0
+        cmp f:dn_opq
+        bne @swap
+        lda t0+2
+        cmp f:dn_opq+2
+        bne @swap
+        lda t1
+        cmp f:dn_opq+4
+        bne @swap
+        lda t1+2
+        cmp f:dn_opq+6
+        beq @x
+@swap:  lda t1
+        cmp f:dn_opq
+        bne @look
+        lda t1+2
+        cmp f:dn_opq+2
+        bne @look
+        lda t0
+        cmp f:dn_opq+4
+        bne @look
+        lda t0+2
+        cmp f:dn_opq+6
+        beq @x
+@look:  lda t1+2                ; each side's class: an __eq__?
+        pha
+        lda t1
+        pha
+        lda t0+2
+        pha
+        lda t0
+        pha
+        jsr @has
+        lda 5,s
+        sta t0
+        lda 7,s
+        sta t0+2
+        jsr @has
+        pla
+        sta t0
+        pla
+        sta t0+2
+        pla
+        sta t1
+        pla
+        sta t1+2
+@x:     rts
+@has:   jsr dn_icls             ; (t0: an instance's class)
+        bcc @hx
+        lda #DN_CMP-DN_FWD
+        jsr dn_findt
+        bcc @hx
+        jml ts_frame_needed
+@hx:    rts
+
 ; ---- NEG, POS, INVERT ----------------------------------------------------------
 
 ; A unary op met an instance (vm.s op_unary: [x] on the stack, vm_ip at
@@ -719,3 +1091,5 @@ dn_unary:
         rts
 
 ec_dnfunc: .byte "TypeError: a dunder must be a Python function in Threadsnake",0
+ec_strret: .byte "TypeError: __str__ returned non-string (type ",2,")",0
+ec_reprret: .byte "TypeError: __repr__ returned non-string (type ",2,")",0

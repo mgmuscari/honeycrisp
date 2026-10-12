@@ -665,10 +665,22 @@ op_binary:
         cmp #TY_INST
         bne @nat
 @inst:  lda f:dn_skip           ; (unless its dunders declined: natively,
-        beq @dn                 ; once)
-        lda #$0000
+        beq @dn                 ; once, with no restart record, its two
+        lda #$0000              ; operands opaque to eq_other: #41)
         sta f:dn_skip
-        bra @nat
+        lda t0
+        sta f:dn_opq
+        lda t0+2
+        sta f:dn_opq+2
+        lda t1
+        sta f:dn_opq+4
+        lda t1+2
+        sta f:dn_opq+6
+        pla
+        jsr ts_binary
+        lda #$0000
+        sta f:dn_opq+2
+        bra @done
 @dn:    pla
         jsl dn_binop_l
         bcc @n2
@@ -1117,6 +1129,9 @@ op_return:
 @push:  jmp vm_push
 
 op_print_expr:                  ; the REPL's echo: repr, unless None
+        lda #OP_PRINT_EXPR+1    ; (restartable: built whole first; an
+        ldx #$0000              ; instance's __repr__ redirects it, U9)
+        jsr rs_set
         jsr vm_pop_t0
         lda t0+2
         bne @show
@@ -1126,7 +1141,8 @@ op_print_expr:                  ; the REPL's echo: repr, unless None
 @show:  jsr ts_print_whole_repr
         lda #10
         jsr ts_putc
-@x:     jmp vm_next1
+@x:     jsr rs_clear
+        jmp vm_next1
 
 ; u16: the code object's constant (MF_INDEX), and MF_DEFAULTS /
 ; MF_KWDEFAULTS when its defaults' tuples are on the stack (in that

@@ -505,7 +505,12 @@ ts_raise_m:
         beq @plain
         lda #$8000
         tsb err_op
-@plain: txy
+@plain: lda f:pr_flush          ; (print's: what it had written, U9)
+        beq @np
+        phx
+        jsr pr_part
+        plx
+@np:    txy
         jsr ts_abandon
         tyx
         jsr ts_err_begin
@@ -629,6 +634,9 @@ ts_clear_native:
         sta f:srt_kp+2
         sta f:fr_knext          ; (a dunder's kind not yet written: #14.1)
         sta f:dn_skip           ; (BINARY's dunders declined: #36.1)
+        sta f:pr_flush          ; (print's capture: U9)
+        sta f:pr_nofr           ; (object.__repr__'s natively: U9)
+        sta f:dn_opq+2          ; (BINARY's re-run: #41)
         stz cap_n
         lda #$FFFF              ; no builder (hash.s)
         sta f:ht_hbase
@@ -875,8 +883,24 @@ ts_putc:
         inc cap_n
         bra @x
 @full:  lda f:py_brep            ; (a bounded repr's stop: calls.s)
-        beq @mem
+        beq @pf
         jmp br_cut
+@pf:    lda f:pr_flush          ; print's: written out so far, and from
+        beq @mem                ; here not restartable (U9)
+        jsr pr_wout
+        lda #$0000
+        sta f:rs_op
+        sta f:pr_mark           ; (all before it written)
+        lda ts_flags
+        ora #TSF_CAPTURE
+        sta ts_flags
+        ldx cap_n
+        lda 1,s
+        M8
+        sta f:cap_buf,x
+        M16
+        inc cap_n
+        bra @x
 @mem:   ldx #ec_memory & $FFFF
         jmp ts_raise_fc
 @err:   lda f:ex_n              ; an error's message (exc.s): to ex_buf, as

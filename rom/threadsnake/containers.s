@@ -19,20 +19,20 @@
 ;                        natively, before it changes anything
 ; =====================================================================
 
-; A Python frame is needed to go on. Nothing in T1 needs one. What T4
-; owes here: abandon the native work (ts_abandon), push the frame, and
-; when it returns run the operation in the restart record again from the
-; instruction's start (rs_ip; op_call has moved vm_ip 2 past it before a
-; builtin runs) on a slow path, bytecode or frame-driven: running the
+; A Python frame is needed to go on: the native work is abandoned and
+; the operation in the restart record runs again from the instruction's
+; start (rs_ip; op_call has moved vm_ip 2 past it before a builtin runs)
+; in bytecode, a prelude function (dunders.s dn_redirect, #5.1: U9's
+; str(), repr(), print and the REPL's echo; the rest U12's): running the
 ; same native code again would only come back here. With no record (a
-; classify-at-entry operation) it is a SystemError, in T1 and after.
+; classify-at-entry operation) it is a SystemError.
 ; Never returns.
 ts_frame_needed:
-        ldx #e_frame & $FFFF
         lda f:rs_op
-        bne @rec
-        ldx #e_frame0 & $FFFF
-@rec:   jmp ts_raise            ; (it abandons the native work)
+        beq @none
+        jml dn_redirect         ; (dunders.s: the op again, in bytecode; or
+@none:  ldx #e_frame0 & $FFFF   ; e_frame there)
+        jmp ts_raise            ; (it abandons the native work)
 
 ; Note a restartable operation in the restart record, before its first
 ; choke-point call: A = which (opcode + 1, or RS_CALL + builtin index),
@@ -1450,11 +1450,19 @@ eq_kind:
 @x:     rts
 
 ; ts_eq's last case: anything else equals only itself (t0 and t1 differ
-; here). T4 routes an instance with __eq__ from here to ts_frame_needed.
+; here). An instance whose class has __eq__ needs a frame (dunders.s:
+; loud until U12 redirects it, #40.1), unless it's BINARY's own operand
+; in its native re-run (#41).
 ; Entry A16 I16, ts_eq's type on the stack; exit A16 I16, carry clear.
 eq_other:
         pla
-        clc
+        cmp #TY_INST            ; (A: t1's kind)
+        beq @i
+        jsr ts_type
+        cmp #TY_INST
+        bne @n
+@i:     jsl dn_eqother_l
+@n:     clc
         rts
 
 ; Carry set when t0 == t1, as Python's ==: ints and bools by value, strs

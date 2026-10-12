@@ -141,7 +141,7 @@ ss_n       = ss_en + 2              ; and a count
 ss_pc      = ss_n + 2               ; ss_poll's countdown
 tc_fn      = ss_pc + 2              ; vm.s: a builtin's tail call: the function
                                     ; vm_done calls instead of pushing r0 (0: none)
-PL_N       = 23                      ; the prelude's functions (prelude.s),
+PL_N       = 27                      ; the prelude's functions (prelude.s),
 pl_tab     = tc_fn + 4              ; registered at boot, and pythia.s's
                                     ; roots after them (all: gc.s)
 srt_kp     = pl_tab + PL_N*4        ; <keysort>: the keys' first cell (0: none)
@@ -329,7 +329,17 @@ dn_skip    = cl_epoch + 2           ; dunders.s: BINARY runs natively once
 nm_cache   = dn_skip + 2            ; dicts.s nm_str: a tuple of NM_CLINES
                                     ; lines [a name's str, 2n + 1] (a root;
 NM_CLINES  = 64                     ; 0: none yet)
-TS_STATE_END = nm_cache + 4
+pr_flush   = nm_cache + 4           ; builtins.s print: a full capture is
+                                    ; written out, no longer restartable (U9)
+pr_nofr    = pr_flush + 2           ; exc.s: an exception's text is printed:
+                                    ; an instance natively, never a frame
+pr_mark    = pr_nofr + 2            ; print: where in the capture the
+                                    ; argument being printed starts (a raise
+                                    ; writes out what was before it)
+dn_opq     = pr_mark + 2            ; BINARY's native re-run: its two
+                                    ; operands, opaque to eq_other (#41;
+                                    ; +2 0: none)
+TS_STATE_END = dn_opq + 8
         .assert mt_grid + MR_ROWS*MT_NAMES <= cp_kwtop, "the method grid runs into cp_kwn"
         .assert TS_STATE_END <= nm_text, "Tier 1's state runs into the name text"
         .assert nm_next + NM_MAX*2 <= lx_tok0, "the name chains run into Tier 1's state"
@@ -618,6 +628,8 @@ FRK_CMPR   = 8              ; b's reflected one (a copy of a above [a b])
 FRK_CMPFN  = 9              ; a's __eq__ for !=, its answer inverted
 FRK_CMPRN  = 10             ; b's __eq__ for !=, inverted (a's copy above)
 FRK_CONT   = 11             ; b's __contains__ for in, not in (a's copy)
+FRK_STR    = 12             ; str(x)'s __str__ (or its __repr__): a str (U9;
+FRK_REPR   = 13             ; repr(x)'s __repr__: a call, OPL_CALL long)
 OPL_BIN    = 2              ; BINARY's length (FRK_BIN*'s)
 
 ; ---- tokens ----
@@ -706,8 +718,9 @@ KW_DEL     = 30
 KW_YIELD   = 31
 KW_NONLOCAL = 32
 KW_N       = 35             ; every Python keyword is reserved
-BI_N       = 68             ; builtins, named after the keywords
+BI_N       = 72             ; builtins, named after the keywords
 ; builtins that are also types (isinstance, <class '...'>)
+BI_PRINT   = 0              ; (U9: its restart record)
 BI_STR     = 2
 BI_RANGE   = 7
 BI_LIST    = 8
@@ -743,6 +756,10 @@ BI_PGETTER = 64             ; <pgetter>, <psetter>, <pdeleter>: a
 BI_PSETTER = 65             ; property's getter(), setter(), deleter()
 BI_PDELETER = 66
 BI_VARS    = 67             ; vars() (U6d)
+BI_OBJEQ   = 68             ; object's __eq__, __ne__, __repr__, __str__,
+BI_OBJNE   = 69             ; through super() and object.X (U9, #40.2)
+BI_OBJREPR = 70
+BI_OBJSTR  = 71
 C_TYPEX    = $0800          ; any other type (NoneType, function, an
                             ; iterator's...) is C_TYPEX + 4 * its TX_* code
 C_EXC      = $0A00          ; exception class k (exc.s EX_*) is C_EXC + 4k
@@ -857,7 +874,9 @@ DN_UNARY   = DN_INPL + DF_N ; + 0, 1, 2: __neg__, __pos__, __invert__
 DN_CMP     = DN_UNARY + 3   ; + B_* - B_EQ: __eq__, __ne__, __lt__, __le__,
                             ; __gt__, __ge__ (U8)
 DN_CONTAINS = DN_CMP + 6    ; __contains__ (U8)
-DN_N       = DN_CONTAINS + 1 - CN_N ; (NotImplemented's name included)
+DN_STR     = DN_CONTAINS + 1 ; __str__, __repr__ (U9)
+DN_REPR    = DN_STR + 1
+DN_N       = DN_REPR + 1 - CN_N ; (NotImplemented's name included)
 ; the attribute names exceptions have (ex_anames)
 EA_ARGS    = 0
 EA_VALUE   = 1

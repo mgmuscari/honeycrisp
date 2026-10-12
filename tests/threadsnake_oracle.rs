@@ -372,6 +372,43 @@ fn a_500_deep_raise_and_catch_chain_leaves_the_native_stack_flat() {
     assert!(deep + 16 >= five, "lowest S: {five:04X} 5 deep, {deep:04X} 500 deep");
 }
 
+/// T4 U9: the REPL's echo runs __repr__ (an instance's, or one inside a
+/// container, through the prelude's <echo>), and checks it gives a str.
+#[test]
+fn the_echo_runs_an_instances_repr() {
+    let mut r = Repl::boot().unwrap();
+    r.load_program("class A:\n    def __repr__(self):\n        return 'A'\nclass B:\n    def __repr__(self):\n        return 5\n").unwrap();
+    r.exec("run()", 600).unwrap();
+    for (line, want) in [("A()", "A\n"), ("[A(), (A(),)]", "[A, (A,)]\n"), ("None", ""), ("x = A()", ""), ("x", "A\n"), ("'s'", "'s'\n")] {
+        assert_eq!(r.exec(line, 300).unwrap().text, want, "{line}");
+    }
+    let out = r.exec("B()", 300).unwrap().text;
+    assert!(out.ends_with("TypeError: __repr__ returned non-string (type int)\n"), "{out:?}");
+    assert_eq!(r.exec("A()", 300).unwrap().text, "A\n", "after the error");
+}
+
+/// T4 U9 (#8.3, a pinned deviation): print builds all it prints in the
+/// capture; one that fills is written out, so a print longer than the
+/// capture still shows whole, and from there an instance that needs a
+/// frame is the SystemError (CPython prints it).
+#[test]
+fn print_writes_out_a_full_capture_then_cant_restart() {
+    let mut r = Repl::boot().unwrap();
+    r.load_program("class A:\n    def __repr__(self):\n        return 'A'\nprint('x' * 40000, 'y' * 40000)\ntry:\n    print('z' * 40000, 'z' * 40000, [A()])\nexcept SystemError as e:\n    print(e)\nprint([A()], 'z' * 30000, [A()])\n").unwrap();
+    let out = r.exec("run()", 200_000).unwrap().text;
+    let want0 = format!("{} {}\n", "x".repeat(40000), "y".repeat(40000));
+    assert!(out.starts_with(&want0), "the first print, whole");
+    let rest = &out[want0.len()..];
+    // (all that came before the argument that failed: both z strs and
+    // their separators, as CPython had written them when it failed)
+    let z = rest.chars().take_while(|&c| c == 'z' || c == ' ').count();
+    assert_eq!(z, 80002, "what was written before [A()] ({:?})", &rest[..rest.len().min(80)]);
+    let rest = &rest[z..];
+    assert!(rest.starts_with("a Python frame is needed outside a restartable operation\n"), "{:?}", &rest[..rest.len().min(80)]);
+    let last = &rest["a Python frame is needed outside a restartable operation\n".len()..];
+    assert_eq!(last, format!("[A] {} [A]\n", "z".repeat(30000)), "a print the capture holds: redirected whole");
+}
+
 /// T4 U6c/U7 (#29.1, #34.1): which writes to a class's namespace bump
 /// cl_epoch (every class's CL_HASP and CL_DMASK then stale): a dunder's
 /// key, or a descriptor going in or out; a plain value's never does.

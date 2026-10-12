@@ -363,7 +363,10 @@ mod tests {
                 }
             }
         }
-        let stop = ["ts_raise", "ts_raise_l", "ts_err_end", "ts_err_end_l"];
+        // (A raise ends the compile, by any of its entries: the message it
+        // prints can't need a frame, TSF_ERRMSG, though the graph can't
+        // tell: T4 U9's dn_prinst.)
+        let stop = ["ts_raise", "ts_raise_l", "ts_raise_fc", "ts_raise_fc_l", "ts_raise_m", "ts_err_end", "ts_err_end_l"];
         let mut roots: Vec<String> = img.symbols.iter()
             .filter(|(k, v)| **v >> 16 == 0xFD && !k.starts_with('@') && next.contains_key(k.as_str()))
             .map(|(k, _)| k.clone()).collect();

@@ -138,6 +138,7 @@ ts_puts_fd:
         LONG bi_key_l, bi_key
         LONG bi_nargs_l, bi_nargs
         LONG bi_one_l, bi_one
+        LONG bi_repr_l, bi_repr
         LONG bi_tail_l, bi_tail
         LONG ds_put_back_l, ds_put_back
         LONG hd_next_l, hd_next
@@ -205,6 +206,10 @@ ts_puts_fd:
         THUNK bxv_psetter, bi_psetter_l
         THUNK bxv_pdeleter, bi_pdeleter_l
         THUNK bxv_vars, bi_vars_l
+        THUNK bxv_objeq, bi_objeq_l
+        THUNK bxv_objne, bi_objne_l
+        THUNK bxv_objrepr, bi_objrepr_l
+        THUNK bxv_objstr, bi_objstr_l
         LONG ts_typecell_l, ts_typecell
         LONG mt_find_l, mt_find
         LONG ts_setattr_l, ts_setattr
@@ -415,4 +420,11 @@ ts_truth_l:
         LONG bi_vars_l, bi_vars
         LONG dn_binop_l, dn_binop
         LONG dn_unary_l, dn_unary
+        LONG dn_strof_l, dn_strof
+        LONG bi_objeq_l, bi_objeq
+        LONG bi_objne_l, bi_objne
+        LONG bi_objrepr_l, bi_objrepr
+        LONG bi_objstr_l, bi_objstr
+        LONG dn_objattr_l, dn_objattr
+        LONG dn_eqother_l, dn_eqother
         LONG bi_pdeleter_l, bi_pdeleter

@@ -2491,10 +2491,7 @@ cl_dictprop:
         cmp #DN_N-1
         bcs @n
         jsr dn_kbit
-        asl a
-        tax
-        lda f:dn_bits,x
-        ldy #CL_DMASK
+        jsr dn_mbit
         ora [p1],y
         sta [p1],y
 @n:     lda 1,s
@@ -3273,7 +3270,8 @@ cl_print_inst:
         cmp #TY_SUPER
         bne @inst
         jmp cl_print_super
-@inst:  lda t0+2
+@inst:  jsr dn_prinst           ; (its __str__/__repr__: a frame, U9)
+        lda t0+2
         pha
         lda t0
         pha
@@ -4373,16 +4371,12 @@ cl_superfind:
         lda [p1],y
         sta t0+2
         bne @heap
-        lda t0                  ; object: __init__ is <objinit>
-        cmp #C_BUILTIN+4*BI_OBJECT
+        lda t0                  ; object: its __init__, __eq__, __ne__,
+        cmp #C_BUILTIN+4*BI_OBJECT ; __repr__, __str__ (dunders.s)
         bne @next
-        lda f:cn_first
-        clc
-        adc #CN_INIT
-        cmp err_name
-        bne @next
+        jsr dn_objattr
+        bcc @next
         ply
-        lda #C_BUILTIN+4*BI_OBJINIT
         sta r0
         stz r0+2
         bra @func

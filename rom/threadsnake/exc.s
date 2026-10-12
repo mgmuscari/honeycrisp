@@ -252,9 +252,29 @@ bi_excall:
 ; ---- what one shows ----------------------------------------------------------
 
 ; Print str(t0), the exception: nothing for no args, str(args[0]) for
-; one (KeyError: repr(args[0])), repr(args) for more.
+; one (KeyError: repr(args[0])), repr(args) for more. An instance among
+; them prints natively, never running a frame (pr_nofr: #5.3, #7.2);
+; ex_print_repr the same.
 ; Entry A16 I16; exit A16 I16. A, X, Y, p2, m0 clobbered.
 ex_print_str:
+        lda f:pr_nofr
+        pha
+        lda #$0001
+        sta f:pr_nofr
+        jsr ex_pstr
+        pla
+        sta f:pr_nofr
+        rts
+ex_print_repr:
+        lda f:pr_nofr
+        pha
+        lda #$0001
+        sta f:pr_nofr
+        jsr ex_prepr
+        pla
+        sta f:pr_nofr
+        rts
+ex_pstr:
         jsr ex_nargs
         beq @x
         cmp #1
@@ -283,7 +303,7 @@ ex_print_str:
 ; Print repr(t0), the exception: its class's name, then (repr(args[0]))
 ; for one argument, repr(args) for none or more.
 ; Entry A16 I16; exit A16 I16. A, X, Y, p2, m0 clobbered.
-ex_print_repr:
+ex_prepr:
         jsr ex_putname
         jsr ex_nargs
         cmp #1
