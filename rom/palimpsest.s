@@ -61,6 +61,9 @@ inbuf   = $0200
 kqhead  = $03B0         ; next to read (KEYIN owns it)
 kqtail  = $03B1         ; next to write (the producer owns it)
 kqbuf   = $03B2         ; 16-byte ring
+kq_rewait = $03C2       ; nonzero while Threadsnake's prompt hook holds KSW:
+                        ; a key KEYIN drops waits again through it (setkbd
+                        ; clears it; every other KSW keeps KEYIN's own wait)
 
 ; ---- I/O ----
 kbd     = $C000
@@ -370,7 +373,8 @@ setvid: lda #<cout1
         sta cswh
         rts
 
-setkbd: lda #<keyin
+setkbd: stz kq_rewait
+        lda #<keyin
         sta kswl
         lda #>keyin
         sta kswh
@@ -596,8 +600,8 @@ kswjmp: jmp (kswl)
 ; A typed-ahead key (the AI card's) is taken, then kept only if the card
 ; isn't KILLED; if it is, it goes and so does the rest of the queue: no
 ; queued key is taken after a KILL, whoever reads it (mailbox #77). Then
-; the wait starts again through KSW, so a hook there (Threadsnake's
-; br_attkey, which polls the card at the prompt) waits, not KEYIN alone.
+; the wait starts again: through KSW while Threadsnake's prompt hook
+; (br_attkey, which polls the card) holds it (kq_rewait), else here.
 keyin:  sta kya
 @w:     lda kqhead          ; type-ahead first
         cmp kqtail
@@ -618,7 +622,9 @@ keyin:  sta kya
         plx
         jsr kq_killed
         bcc @got
-        lda kya                 ; (dropped: the wait again, KSW's)
+        lda kq_rewait           ; (dropped: the wait again; through KSW
+        beq @w                  ; while Threadsnake's prompt hook has it)
+        lda kya
         jmp (kswl)
 @got:   ldy ch
         lda kya

@@ -9,7 +9,7 @@ Branch `feature/threadsnake-t5`, from main at 2ee2f8d (T4 merged),
 ## Outcome
 
 T5 is built: the plan (3acaf04, 0efea9a), T5-0, U1-U5 with U3b, U5b,
-U5c and U5d, and U6 with U6b, U6c and U6d, one commit each. Merge waits for Maddy.
+U5c and U5d, and U6 with U6b, U6c, U6d and U6e, one commit each (U6d is 6cf1edd's test cleanup, then 0c3456f's KILL fix). Merge waits for Maddy.
 
 **Threadsnake gained:**
 - **`%`:** `%s %r %a %d %i %u %x %X %o %c %%`, the `- + space # 0`
@@ -113,6 +113,9 @@ These findings changed what shipped:
   statement, so the user's next Return can't run it (U6d). It touches
   `rom/palimpsest.s` (KEYIN's dropped key waits again through KSW): the
   Consequences check's "Palimpsest is untouched" holds through U6c only.
+  U6e (mailbox #34, #35) confines that re-wait to while Threadsnake's
+  prompt hook holds KSW (`kq_rewait`), so every other KSW hook keeps
+  KEYIN's own wait, pinned with a foreign hook that jsr's KEYIN.
 - **A raw f-string's `\\` before its quote (#28):** paired with the
   quote, so the text ran past it (U6c).
 
@@ -154,9 +157,10 @@ Found by the work itself:
 - **The pythia binary was missing from my exports** (lib and oracle
   only), so U5d's break of `no_queued_key_is_taken_after_kill` (its
   Return-per-iteration cleanup now continues at `...`) reached the
-  verifier first. U6d (Maddy's #30) made a KILL at the prompt cancel
-  the agent's statement, which also mended the test; every export runs
-  pythia since (78).
+  verifier first. 6cf1edd first mended only the test (a Ctrl-C
+  cleanup, option B); Maddy's #30 asked for option A, built in 0c3456f:
+  a KILL at the prompt cancels the agent's statement, which mends the
+  test too. Every export runs pythia since (79 with U6e's pin).
 - **A torture run killed and redone:** U6's first full torture run was
   stopped when #23 put U5d ahead of U6; it ran on U6's tree after, and
   again on U6b's and U6c's.
@@ -172,11 +176,17 @@ Found by the work itself:
 
 Checked against the code at 86c0f32, not the unit notes. Each line is the design's Consequence, then what holds it.
 
+U6, U6b, U6c and U6d were reviewed with it.
+- U6's `__class__` and `__format__` on builtin values go through mt_xattr. `__format__` is format(), bound by cl_bind, a pinned deviation.
+- U6b's Ctrl-C copies the attention path: rh_cc is tested after py_attreq, and the cancelled line isn't stored. The rp_scan backslash fix covers raw strings too.
+- U6c pairs a raw f-string's `\\`.
+- U6d (0c3456f) makes a KILL at the prompt cancel the agent's half-typed statement (mailbox #30).
+
 - **Slice 1's promises hold.**
   - Every T5 deviation has a line and a pin (the six above).
   - Python calls stay off the hardware stack. T5's dunders are frames: FRK_CVS/CVR/CVA/FMT/FMTS at CONVERT and FORMAT, and FRK_FMTC/ASCC by tail call. The one native recursion, a spec's nested fields, is bounded at two levels (fm_depth).
   - The width lint and `assembles_with_vectors_in_place` stand.
-  - Palimpsest is untouched: rom/palimpsest.s has no diff since 2ee2f8d. bridge.s changes only getlnh, whose one caller is the REPL's prompt. input() reads through getln1.
+  - Palimpsest changes only KEYIN's dropped-key wait (0c3456f and U6e, below); bridge.s changes getlnh and br_attkey.
 - **No Python runs inside a native helper.**
   - vm_run still has exactly four callers, all top-level (repl.s).
   - format.s reaches Python only by path 1, a frame pushed from the op, or by path 2, ts_frame_needed and then a prelude function.
@@ -197,6 +207,11 @@ Checked against the code at 86c0f32, not the unit notes. Each line is the design
   - T5 adds no heap type.
   - The format state's pointers aren't roots, but their objects are: op_binary's operands stay on the VM stack, and str.format's looked-up object is held in gc_tmp.
   - The full torture corpus is green on U6, U6b and U6c.
+- **The REPL's continuation state doesn't cross statements, and a KILL can't leave the agent's fragment behind.**
+  - rp_dep, rp_tq, rp_skip and rh_ag are zeroed only at ts_repl's head, beside rp_len and rp_block. Every exit to the prompt goes there.
+  - A KILL never ended the line being typed. Since U5d, an agent fragment with an open bracket was an open statement, which failed `no_queued_key_is_taken_after_kill`.
+  - 0c3456f: br_attkey's once-a-frame poll returns Ctrl-C to getlnh when the statement holds the agent's keys (rh_ag) and the card is KILLED. The pin `a_kill_mid_line_then_the_users_return_runs_nothing` is RED at a0d3b61 and green at 0c3456f, and pythia ran 78 three times.
+  - Palimpsest changed in one line for it: KEYIN waits again through KSW after dropping a KILLed key, only while br_attkey holds KSW (kq_rewait). Every other KSW hook keeps KEYIN's own wait.
 - **One thing the code relies on without saying so.** fm_opfmt's FORMAT 0 pushes a '' spec cell past the compiler's depth, which is one of CO_SPARE's two cells. Every other spare-cell user asserts CO_SPARE (dunders.s:1066, gens.s:825), and this one doesn't. Add the one-line .assert with the next format.s touch. *(Done in the close's commit: `.assert CO_SPARE >= 1` in fm_opfmt.)*
 - **Not pinned, accepted:** a live Pythia session cancelling a line with Ctrl-C. The type-ahead pin covers the agent's key path, and the deviation bullet states the behaviour.
 - **Forward, from the budget (#6, #7):**

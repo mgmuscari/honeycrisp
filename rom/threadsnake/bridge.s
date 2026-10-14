@@ -133,6 +133,8 @@ br_atline:
         sta kswl
         lda #>br_attkey
         sta kswh
+        lda #$01                ; (KEYIN's dropped key waits here again:
+        sta kq_rewait           ; setkbd clears it, T5 U6e)
         jsr getlnh
         pha
         jsr setkbd              ; (KEYIN again, for every other reader)

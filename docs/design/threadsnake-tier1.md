@@ -2437,8 +2437,9 @@ frames:
   `rf'{1}\\'` went on past its closing quote; it pairs with a backslash
   too. Pinned by `fstring_raw.py` (the verifier's r15, r18, r20).
 - **U6d. KILL at the prompt cancels the agent's statement (Maddy,
-  mailbox #30; it replaces the lead's test-only Ctrl-C cleanup, 6cf1edd),
-  as built:**
+  mailbox #30), as built in 0c3456f:** (6cf1edd before it, also called
+  U6d, only changed the sweep's cleanup to Ctrl-C, the lead's earlier
+  option B; it isn't the KILL fix, and 0c3456f's sweep drops it)
   - Why: since U5d a Return after the agent's half-typed `print(` goes
     on at `...`, as CPython's does, so the KILL sweep
     (`no_queued_key_is_taken_after_kill`) found no `>>> ` line at k=499;
@@ -2465,6 +2466,13 @@ frames:
     KILL text), the deviations' Ctrl-C bullet.
   - The pythia binary wasn't in my per-unit exports (lib and oracle
     only); it is in every export now.
+- **U6e. KEYIN's re-wait only under Threadsnake's hook (mailbox #34,
+  #35), as built:** `kq_rewait` ($03C2), set by `br_atline` as it
+  installs `br_attkey` and cleared by `setkbd`; KEYIN's dropped-key path
+  waits through KSW only while it is set, else in its own loop as before
+  T5. Pin: `a_foreign_ksw_hook_runs_once_when_a_killed_key_is_dropped`
+  (a hook at $0300 that counts its prologue and jsr's KEYIN; a KILLed
+  queued key is dropped): 2 at 0c3456f, 1 now.
 - **The close.** `docs/reviews/threadsnake-t5.md` with the mailbox
   beside it. Merging waits for Maddy.
 

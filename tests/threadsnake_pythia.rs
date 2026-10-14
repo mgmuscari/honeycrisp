@@ -578,6 +578,41 @@ fn a_kill_mid_line_then_the_users_return_runs_nothing() {
     }
 }
 
+/// T5 U6e (mailbox #34, #35): KEYIN's wait again through KSW after it
+/// drops a KILLed queued key is Threadsnake's prompt hook's alone
+/// (kq_rewait). Any other KSW hook that jsr's KEYIN (a DOS-style input
+/// intercept) keeps KEYIN's own wait: its prologue runs once.
+#[test]
+fn a_foreign_ksw_hook_runs_once_when_a_killed_key_is_dropped() {
+    use honeycrisp::rom::{KEYQ_BUF, KEYQ_TAIL, SOURCE, ROM_BASE, ROM_SIZE};
+    let syms = honeycrisp::asm::assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF).unwrap().symbols;
+    let keyin = (syms["keyin"] & 0xFFFF) as u16;
+    let mut r = Repl::boot().unwrap();
+    r.m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Echo::default()))));
+    r.type_line("monitor()");
+    r.frames(30); // (at the monitor's `*`, KSW = KEYIN)
+    // the hook at $0300: inc $0310; jsr KEYIN; rts
+    let hook = [0xEE, 0x10, 0x03, 0x20, keyin as u8, (keyin >> 8) as u8, 0x60];
+    for (i, b) in hook.iter().enumerate() {
+        r.m.sys.write(0x0300 + i as u32, *b);
+    }
+    r.m.sys.write(0x0310, 0);
+    r.m.sys.write(0x38, 0x00);
+    r.m.sys.write(0x39, 0x03);
+    r.press(b'A'); // (KEYIN, waiting under the old KSW, returns; the next read is the hook's)
+    r.frames(10);
+    assert_eq!(r.m.sys.read(0x0310), 1, "the hook waits");
+    let sel = r.m.sys.mem.slotromsel;
+    r.m.sys.write(0x00_C02D, sel | 0x10);
+    r.m.sys.write(0x00_C0C9, KILL_KEY);
+    r.m.sys.write(0x00_C02D, sel);
+    let tail = r.m.sys.read(KEYQ_TAIL as u32) as u16;
+    r.m.sys.write((KEYQ_BUF + tail % 16) as u32, b'B');
+    r.m.sys.write(KEYQ_TAIL as u32, ((tail + 1) % 16) as u8);
+    r.frames(10);
+    assert_eq!(r.m.sys.read(0x0310), 1, "the dropped key re-entered the hook");
+}
+
 /// Mailbox #74: serve() returns when its session ends (the last TOKENS,
 /// or an ERROR): back to >>>, $C02D as found; the next session starts by
 /// attach from there.
