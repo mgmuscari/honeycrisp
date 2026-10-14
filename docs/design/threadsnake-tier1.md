@@ -1907,6 +1907,12 @@ writing this plan.
   effect.
 - `ex_print_str` and `ts_brepr` are unchanged (#5.3, #63).
 
+**Ops (mailbox #2.1).** CONVERT and FORMAT u8 are CPython 3.13's
+CONVERT_VALUE and FORMAT_SIMPLE/FORMAT_WITH_SPEC folded into an
+operand, so every op an instance kind waits at is 2 bytes long. The
+prelude drivers hold no copy of the mini-language: each piece is
+formatted by the native core.
+
 **Floats (deviation).** `%e %E %f %F %g %G` in `%`, and the types
 `e E f F g G %` in a spec (for an int too, where CPython converts it:
 `'{:.2f}'.format(5)` is `'5.00'`), raise `ValueError: Threadsnake has
@@ -1986,6 +1992,14 @@ leading spaces. The lexer already takes a tab to the next multiple of
     for one argument, KeyError's own `__str__` gives the repr
     (`exc_str_keyerror.py`: `Exception.__str__(KeyError('k'))`,
     `str(KeyError('k'))`, `BaseException.__str__(KeyError('k'))`).
+  - The right operand's mode is classified natively, with no frame
+    (mailbox #2.2): a tuple is the arguments; otherwise anything with
+    `__getitem__` but a str (a dict, a list, an instance whose class's
+    mask has `__getitem__`) is also the mapping for `%(k)s`, and is
+    the single argument as well. So `'abc' % G()` is `'abc'` and
+    `'abc' % P()` is "not all arguments converted", with no frame;
+    `'%s' % G()` and `'%s' % P()` need `str()` and wait for U5 (pins
+    there, `'%s' % P()` giving `S` with P's `__rmod__` never called).
   - RED: `percent.py` (Verification's T5 row): `'%5d' % 42`, then the
     flag/width/precision grid over ints, negatives, 0, `INT_MAX` and
     strs. Before U1, `'%5d' % 42` is a TypeError.
@@ -2083,7 +2097,9 @@ leading spaces. The lexer already takes a tab to the next multiple of
   - An exception instance (TY_EXC) formats as an instance: `{}` of a
     `ValueError('x')` is `x`, `{!r}` is `ValueError('x')`, through its
     class's `__str__` when it has one.
-  - RED: `format_dunder.py` (a class with `__format__` in f-strings,
+  - RED: `format_dunder.py` (mailbox #2.2's pins: `'%s' % P()` is
+    `S` though P has `__rmod__`, `'%s' % G()` is `str(G())`; a class
+    with `__format__` in f-strings,
     `.format`, `format()`, `%s` of it, a `__format__` that returns an
     int, a `__str__` that returns an int, object's `__format__` with and
     without a spec, a container of instances in `%s` and `{}`, an
