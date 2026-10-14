@@ -47,11 +47,21 @@ from U15a on):
   with-unpack pin, so REDO is live.
 - A mutation for #59.2 (op_binary's TY_EXC sent elsewhere) fails the
   gate lint.
-- The verifier's 22 unseen U16c programs pass under torture.
+- The verifier's 22 unseen U16c programs pass under torture, but they
+  pass at f52c789 too, before #58.2's fix: #58.2 (a dunder's name str
+  in ROM) shipped as hardening with no failing test. U16c's commit
+  message calls them its RED; that was wrong. `the_rom_name_strs_are_whole`
+  checks the slots' format, not the exposure.
 
-The verifier's final pass and the reviewer's Consequences check are
-theirs to record. The implementer's Consequences check is in the plan's
-U18 note.
+The Consequences check (the plan's U18 note) was re-run for this close
+against the code, not the notes: the with ops push their dunders' frames
+with a NOP after each (trys.s cp_with_item); no new T4 code in dunders.s,
+exc.s or classes.s runs the VM; gc.s marks an exception's cells from
+EX_CLASS to EX_FLAGS, EX_DICT among them, and the ROM name strs are
+outside the heap; TS_BC_VERSION is 5. Its three lines first written
+as passed while open (#58.1, #58.2, #59.2) are marked with the commits
+that fixed them. The verifier's final pass and the reviewer's own
+Consequences check are theirs to record.
 
 ## What T4 cost
 
@@ -105,6 +115,7 @@ These findings changed what shipped:
   - Every dunder lookup could allocate its name's str. The names'
     strs now live in ROM, after the first fix (a rooted heap tuple)
     pushed boot +2 frames and try_hard_classes over its torture budget.
+    No program was found that fails without it: hardening.
 - **A U11 GC defect, found by U16's torture run:** NOT and the
   conditional jumps popped their operand before the dunder lookup.
   dn_truth holds it now.
@@ -147,5 +158,10 @@ These findings changed what shipped:
   restored with `rsync -a`, which kept an older mtime, so cargo didn't
   rebuild for one suite run. The run was discarded and redone. The
   export now syncs by checksum without times.
+- **Late messages.** Teammates' messages from U15 on reached the
+  implementer only after its last commit, in one batch; the mailbox
+  carried the binding ones (#56-#59) in time. U18c folded in the rest:
+  the gate lint's per-exemption counts, the Consequences marks, and the
+  `<raise>` cause/context pins.
 - **A truncated log, not a bug.** A runner script cut its output at 60
   lines and looked like a lost program end. The script was fixed.

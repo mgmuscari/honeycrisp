@@ -1736,7 +1736,9 @@ the lead.
       too) or its op sent whole to the prelude (path 2: `raise C` by
       `<raise>`), and dn_ret is the one place a result is seen to. The
       dispatch-table lint and every_instance_gate_takes_an_exception
-      hold the two paths' entries.
+      hold the two paths' entries. (Open when written: the with ops'
+      push failures, #58.1, fixed in d885f31; the gate lint's routing,
+      #59.2, fixed in 187ead6.)
     - Errors stay catchable and print as before: every T3 test keeps its
       output; an uncaught exception of a class's own prints its
       `__qualname__` line as CPython 3.13 does.
@@ -1744,7 +1746,9 @@ the lead.
     - The GC stays complete: TY_EXC's new field (EX_DICT) and its heap
       class sit inside the cells gc.s already marks (EX_CLASS ..
       EX_FLAGS); torture is green. One rooting defect from U11 (dn_truth's
-      popped x) was found by U16's torture run and fixed there.
+      popped x) was found by U16's torture run and fixed there. (Open
+      when written: dunder lookups that allocate, #58.2, fixed in
+      d885f31.)
 
 - **U18b, as built** (#59.4):
   - `raise X from C` follows CPython's do_raise order: X first. The
@@ -1762,6 +1766,19 @@ the lead.
     such attribute: its args, `__str__`, `__repr__` and (U17b)
     `__init__`, `__eq__`, `__ne__`, `__hash__` are what an exception
     class answers.
+
+- **U18c, as built** (the lead's and the reviewer's last items):
+  - every_instance_gate_takes_an_exception gives each named routine its
+    count of type tests, and fails when the count changes, so a new
+    gate inside mt_data or cl_call has to be routed or counted.
+  - The U18 Consequences lines written as passed while open are marked
+    with the commits that fixed them (#58.1, #58.2: d885f31; #59.2:
+    187ead6).
+  - Pins for `<raise>` (the lead's, U15b): `raise C from X`,
+    `raise C(...) from X`, `raise C` and `raise C from None` inside an
+    except keep __cause__, __context__ and __suppress_context__ as
+    CPython's; and a dunder given to an exception class after it is
+    made runs (the reviewer's). raise_class_cause.py.
 
 **Not in T4** (each AttributeError or TypeError as now, with a deviation
 line if a test meets it):

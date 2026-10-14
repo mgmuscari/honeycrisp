@@ -685,28 +685,30 @@ mod tests {
     /// a `bne`), where the class is asked (dn_icls and the rest read
     /// IN_CLASS, where EX_CLASS is); containers.s ty_inst's gates (`jsr
     /// ty_inst`) do it by construction. Any other test of either type is
-    /// named here with why (U15b, U16b).
+    /// named here with why, and how many type tests it holds, so a new
+    /// gate in a named routine fails until it's routed or counted (U15b,
+    /// U16b, U18c).
     #[test]
     fn every_instance_gate_takes_an_exception() {
-        let named: &[(&str, &str)] = &[
-            ("ty_inst", "the predicate itself"),
-            ("ts_typecell", "type(): TY_EXC is sent to the same @inst a few lines on"),
-            ("ts_typename", "a class's own exception is named as an instance is (object), a cell's by ex_name_x"),
-            ("ts_print_value", "TY_EXC has its own branch (exc.s ex_pval: the class asked for __str__)"),
-            ("ts_print_repr", "TY_EXC has its own branch (exc.s ex_prval: the class asked for __repr__)"),
-            ("mt_data", "TY_EXC has its own branch: ex_getattr's data fields, then cl_instattr, the instance's way"),
-            ("op_load_method", "an exception's method: mt_data's TY_EXC branch binds it"),
-            ("cl_setattr", "an exception's own fields first (ex_nofield), then the instance's cl_isetattr"),
-            ("cl_delattr", "the same, then cl_idelattr"),
-            ("cl_call", "the instance just made: an exception takes any arguments but keywords"),
-            ("cl_idict", "an exception always has a dict, a builtin one's too"),
-            ("cl_puttype", "a class's own exception is named as an instance is (the same @in)"),
-            ("ga_miss", "hasattr's quick miss: an exception's own fields aren't in its dict, so it takes the prelude's way"),
-            ("dn_strof", "str() of an exception: BaseException's __str__ stands before any __repr__"),
-            ("ex_methattr", "BaseException's methods, for an exception alone"),
-            ("bi_excinit", "BaseException.__init__'s self must be an exception"),
-            ("ex_inst", "raise: an exception is raised as it is"),
-            ("gc_contents", "marking: TY_EXC has its own branch (its cells, EX_CLASS to EX_FLAGS)"),
+        let named: &[(&str, usize, &str)] = &[
+            ("ty_inst", 3, "the predicate itself"),
+            ("ts_typecell", 2, "type(): TY_EXC is sent to the same @inst a few lines on"),
+            ("ts_typename", 1, "a class's own exception is named as an instance is (object), a cell's by ex_name_x"),
+            ("ts_print_value", 2, "TY_EXC has its own branch (exc.s ex_pval: the class asked for __str__)"),
+            ("ts_print_repr", 1, "TY_EXC has its own branch (exc.s ex_prval: the class asked for __repr__)"),
+            ("mt_data", 2, "TY_EXC has its own branch: ex_getattr's data fields, then cl_instattr, the instance's way"),
+            ("op_load_method", 1, "an exception's method: mt_data's TY_EXC branch binds it"),
+            ("cl_setattr", 2, "an exception's own fields first (ex_nofield), then the instance's cl_isetattr"),
+            ("cl_delattr", 2, "the same, then cl_idelattr"),
+            ("cl_call", 1, "the instance just made: an exception takes any arguments but keywords"),
+            ("cl_idict", 1, "an exception always has a dict, a builtin one's too"),
+            ("cl_puttype", 2, "a class's own exception is named as an instance is (the same @in)"),
+            ("ga_miss", 1, "hasattr's quick miss: an exception's own fields aren't in its dict, so it takes the prelude's way"),
+            ("dn_strof", 1, "str() of an exception: BaseException's __str__ stands before any __repr__"),
+            ("ex_methattr", 1, "BaseException's methods, for an exception alone"),
+            ("bi_excinit", 1, "BaseException.__init__'s self must be an exception"),
+            ("ex_inst", 1, "raise: an exception is raised as it is"),
+            ("gc_contents", 2, "marking: TY_EXC has its own branch (its cells, EX_CLASS to EX_FLAGS)"),
         ];
         // Where a type test sends its type: a beq's label, or what follows
         // a bne (its label, or the line itself).
@@ -725,7 +727,7 @@ mod tests {
             })
         }
         let mut bad = Vec::new();
-        let mut used = std::collections::HashSet::new();
+        let mut used: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
         for (name, text) in FILES.iter().filter(|(n, _)| n.starts_with("threadsnake/")) {
             let lines: Vec<&str> = text.lines().collect();
             let code = |l: &str| l.split(';').next().unwrap().to_string();
@@ -743,8 +745,8 @@ mod tests {
                 } else {
                     continue;
                 };
-                if named.iter().any(|(g, _)| *g == label) {
-                    used.insert(label);
+                if named.iter().any(|(g, _, _)| *g == label) {
+                    *used.entry(label).or_default() += 1;
                     continue;
                 }
                 let mine = target(&lines, n);
@@ -756,8 +758,8 @@ mod tests {
                 }
             }
         }
-        for (g, _) in named {
-            assert!(used.contains(g), "{g} is named but tests neither type");
+        for (g, n, _) in named {
+            assert_eq!(used.get(g).copied().unwrap_or(0), *n, "{g}: its count of type tests changed: route the new one, or count it with its reason");
         }
         assert!(bad.is_empty(), "type tests that don't send an exception of a class's own where an instance goes (#56, #59.2):\n{}", bad.join("\n"));
     }
