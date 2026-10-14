@@ -210,6 +210,13 @@ format specifier", and a str's `f` is still "Unknown format code".
 
 Pinned by `tests/threadsnake/fmt_float_dev.py`.
 
+## f-strings: no r prefix, none across lines
+
+An f-string is `f'...'` or `f"..."` (or `F`), on one line. `rf''` and
+`fr''` are a SyntaxError, as `r''` is (the lexer has no raw strings),
+and so is a triple-quoted `f'''...'''`, which CPython takes. Pinned by
+`tests/threadsnake/fstring_prefix_dev.py`.
+
 ## Error messages: the same line, minus CPython's extras
 
 The last line of an error is CPython's, word for word, for every runtime
@@ -550,7 +557,8 @@ under one of these lines. CPython calls the dunder in every case.
   them), or whose mapping is an instance (`'%(k)s' % G()`);
   `format()` of an instance or of a container holding one; and
   `str.format` whose field is such a value, or looks up an attribute or
-  an item of an instance (`'{0.x}'.format(P())`), is the
+  an item of an instance (`'{0.x}'.format(P())`); and an f-string's
+  field, `ascii()` and the conversions of such a value, is the
   SystemError, loud rather than wrong. Pinned by
   `tests/threadsnake/percent_inst_dev.py`. (T5 U5 removes this line.)
 

@@ -52,6 +52,7 @@ rom_files!(
     "threadsnake/comprehensions.s",
     "threadsnake/closures.s",
     "threadsnake/trys.s",
+    "threadsnake/fstrings.s",
     "threadsnake/prelude.s",
 );
 
@@ -537,7 +538,7 @@ mod tests {
             ("repr", "PL_PRINT", &["bi_print"]),
             ("repr", "PL_STRC", &["bi_str", "bi_repr", "bxv_objstr"]),
             // str % args and format() with an instance to print (until T5 U5)
-            ("repr", "NOPL format", &["op_binary", "bxv_format", "sxv_format"]),
+            ("repr", "NOPL format", &["op_binary", "bxv_format", "sxv_format", "op_convert", "op_format", "bxv_ascii"]),
             // str.format's field lookups: a dict's keys, an instance's items (until T5 U5)
             ("eq", "NOPL format", &["sxv_format"]),
             ("hash", "NOPL format", &["sxv_format"]),

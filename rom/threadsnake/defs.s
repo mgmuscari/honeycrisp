@@ -655,7 +655,7 @@ CO_CONSTS  = 28             ; then: the constants (4 bytes each), the
                             ; local names (2), the qualname's (2), the free
                             ; variables (4), the cells (2), the bytecode,
                             ; the line table, the exception table
-TS_BC_VERSION = 5
+TS_BC_VERSION = 6
 CO_SPARE   = 2              ; cells a frame's stack has past its deepest
                             ; (cp_finish): a callee shifted under its
                             ; arguments (mt_call_bound, gens.s gen_opcall)
@@ -792,6 +792,10 @@ T_PIPEEQ   = 46
 T_TILDE    = 47
 T_SLASH    = 48             ; a lone '/': positional-only parameters before it
 T_AT       = 49             ; '@': a decorator (the operator comes with T4)
+T_BANG     = 50             ; a lone '!': an f-string field's conversion (T5 U4)
+T_FSTR     = 51             ; an f-string: tk_val = where its text starts
+                            ; (after the quote), tk_val+2 = its bank, and the
+                            ; quote above it (lexer.s lx_fstring)
 T_BOP0     = T_DSTAR - B_POW
 T_KW       = 64             ; keyword k (name index k) is T_KW + k
 ; keywords: the first names interned (objects.s kw_names)
@@ -828,7 +832,7 @@ KW_DEL     = 30
 KW_YIELD   = 31
 KW_NONLOCAL = 32
 KW_N       = 35             ; every Python keyword is reserved
-BI_N       = 80             ; builtins, named after the keywords
+BI_N       = 81             ; builtins, named after the keywords
 ; builtins that are also types (isinstance, <class '...'>)
 BI_PRINT   = 0              ; (U9: its restart record)
 BI_STR     = 2
@@ -881,6 +885,7 @@ BI_EXCINIT = 76             ; <excinit>, <excstr>: BaseException's __init__
 BI_EXCSTR  = 77             ; and __str__, through super() (U15: exc.s)
 BI_KEYSTR  = 78             ; <keystr>: KeyError's own __str__ (T5 U1)
 BI_FORMAT  = 79             ; format() (T5 U2: format.s)
+BI_ASCII   = 80             ; ascii() (T5 U4)
 C_TYPEX    = $0800          ; any other type (NoneType, function, an
                             ; iterator's...) is C_TYPEX + 4 * its TX_* code
 C_EXC      = $0A00          ; exception class k (exc.s EX_*) is C_EXC + 4k
@@ -1138,7 +1143,12 @@ OP_WITH_EXIT = 75           ; [exit m prev X W] -> the same, exit(m, ...) called
                             ; (W True: X swallowed when its answer is true)
 OP_NOP     = 76             ; nothing: after each with op, so what the op's
                             ; own frame push raises is looked up at it (#58.1)
-OP_COUNT   = 77
+OP_CONVERT = 77             ; u8 's' 'r' 'a': [v] -> [str(v), repr(v) or
+                            ; ascii(v)] (T5 U4: format.s)
+OP_FORMAT  = 78             ; u8 0: [v] -> [format(v)]; 1: [v spec] ->
+                            ; [format(v, spec)]
+OP_BUILD_STRING = 79        ; u16 n: [s1 .. sn] -> [s1 + ... + sn] (strs)
+OP_COUNT   = 80
 FW_NORMAL  = 0              ; OP_FINALLY: [] -> [prev None False]
 FW_EXC     = 1              ; [e] -> [prev e True], e being handled
 FW_RETURN  = 2              ; [v] -> [prev v stub]

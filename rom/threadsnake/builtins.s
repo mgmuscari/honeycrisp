@@ -37,7 +37,7 @@ bi_table:
         .word bxv_rset & $FFFF, bxv_callable & $FFFF
         .word bxv_ht & $FFFF, bxv_objhash & $FFFF
         .word bxv_excinit & $FFFF, bxv_excstr & $FFFF ; (exc.s)
-        .word bxv_keystr & $FFFF, bxv_format & $FFFF
+        .word bxv_keystr & $FFFF, bxv_format & $FFFF, bxv_ascii & $FFFF
         .assert * - bi_table = BI_N * 2, "a builtin without a routine"
 ; Per builtin: 1 when it takes keyword arguments (methods.s kw_get).
 bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
@@ -55,7 +55,7 @@ bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
         .byte 0, 0              ; <rset>, callable
         .byte 0, 0              ; <ht>, <objhash>
         .byte 0, 0              ; <excinit>, <excstr>
-        .byte 0, 0              ; <keystr>, format
+        .byte 0, 0, 0           ; <keystr>, format, ascii
         .assert * - bi_kwok = BI_N, "a builtin without its keyword flag"
 
 
@@ -988,7 +988,7 @@ is_types:
         .byte 0, 0              ; <rset>, callable
         .byte 0, 0              ; <ht>, <objhash>
         .byte 0, 0              ; <excinit>, <excstr>
-        .byte 0, 0              ; <keystr>, format
+        .byte 0, 0, 0           ; <keystr>, format, ascii
         .assert * - is_types = BI_N, "a builtin without its isinstance type"
 
 ; repr(x): a new str of what printing x's repr prints. restartable, as

@@ -118,7 +118,7 @@ lx_next:
 @notdig:
         jsr lx_isident
         bcc @notid
-        jmp lx_name
+        jmp lx_fname            ; (f'...': an f-string, T5 U4)
 @notid: cmp #'<'                ; prelude.s's hidden names: <name>
         bne @notpl
         tax
@@ -490,6 +490,21 @@ lx_ovf: ldx #ec_overflow & $FFFF
 ; A name or keyword (or, compiling the prelude, a <name> with its
 ; brackets: a name no program can spell).
 ; Entry A16 I16; exit A16 I16. A, X, Y, p1, p2 clobbered.
+; A name, or f' or f" (F too): an f-string.
+; Entry A16 I16, A = the first character; exit A16 I16. A, X, Y, p1, p2
+; clobbered.
+lx_fname:
+        ora #$0020
+        cmp #'f'
+        bne lx_name
+        ldy #1
+        lda [lx_pos],y
+        and #$00FF
+        cmp #$27
+        beq @f
+        cmp #'"'
+        bne lx_name
+@f:     jmp lx_fstring
 lx_name:
         ldy #$0000
 @l:     iny
@@ -562,6 +577,111 @@ lx_string:
         lda #T_STR
         sta tk
         rts
+
+; An f-string at lx_pos (f, then its quote A): T_FSTR, tk_val = where
+; its text starts, tk_val+2 = the bank | the quote << 8; the lexer goes
+; on past its closing quote. Its fields are skipped here as the compiler
+; reads them (compiler.s cp_fstring): an expression's brackets and
+; strings (any quote: PEP 701's), then a spec's text and its own fields.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+lx_fstring:
+        sta lx_c
+        xba                     ; (f''' and f""": not built, a deviation)
+        ora lx_c
+        ldy #2
+        cmp [lx_pos],y
+        bne @one
+        ldx #ec_syntax & $FFFF
+        jml ts_raise_fc_l
+@one:   lda lx_c
+        xba
+        ora lx_pos+2
+        sta tk_val+2
+        lda lx_pos
+        clc
+        adc #2
+        sta tk_val
+        ldy #2
+@lit:   jsr @c                  ; the text
+        cmp lx_c
+        beq @end
+        cmp #'\\'
+        bne @nb
+        jsr @c                  ; (an escape: its character too)
+        bra @lit
+@nb:    cmp #'{'
+        bne @lit
+        jsr @c                  ; {{, else a field
+        cmp #'{'
+        beq @lit
+        dey
+        jsr @field
+        bra @lit
+@end:   tya
+        clc
+        adc lx_pos
+        sta lx_pos
+        lda #T_FSTR
+        sta tk
+        rts
+@field: ldx #$0000              ; X: brackets open in its expression
+@f:     jsr @c
+        cmp #$27
+        beq @str
+        cmp #'"'
+        beq @str
+        cmp #'('
+        beq @open
+        cmp #'['
+        beq @open
+        cmp #'{'
+        beq @open
+        cmp #')'
+        beq @shut
+        cmp #']'
+        beq @shut
+        cmp #'}'
+        bne @colon
+        cpx #$0000
+        beq @x
+@shut:  dex
+        bra @f
+@open:  inx
+        bra @f
+@colon: cmp #':'
+        bne @f
+        cpx #$0000
+        bne @f
+@spec:  jsr @c                  ; the spec: text, and fields of its own
+        cmp #'}'
+        beq @x
+        cmp #'{'
+        bne @spec
+        phx
+        jsr @field
+        plx
+        bra @spec
+@str:   sta lx_e                ; a string in the expression
+@s:     jsr @c
+        cmp #'\\'
+        bne @s1
+        jsr @c
+        bra @s
+@s1:    cmp lx_e
+        bne @s
+        bra @f
+@x:     rts
+@c:     lda [lx_pos],y          ; the next character (Y on); a newline or
+        iny                     ; the end is an unterminated literal
+        and #$00FF
+        beq @unt
+        cmp #10
+        beq @unt
+        rts
+@unt:   lda lx_line
+        sta err_n
+        ldx #ec_unterminated & $FFFF
+        jml ts_raise_fc_l
 
 ; Read the string literal at lx_pos (quote character lx_c), and any
 ; literals right after it (only spaces between, or inside brackets also
@@ -874,7 +994,7 @@ lx_ops: .byte '(', T_LPAR, 0
         .byte '=', T_ASSIGN, T_EQ
         .byte '<', T_LT, T_LE
         .byte '>', T_GT, T_GE
-        .byte '!', T_OTHER, T_NE
+        .byte '!', T_BANG, T_NE
         .byte '[', T_LBRACK, 0
         .byte ']', T_RBRACK, 0
         .byte '{', T_LBRACE, 0

@@ -376,6 +376,7 @@ vm_ops: .word op_load_const & $FFFF, op_load_global & $FFFF
         .word op_delete_name & $FFFF, op_load_classderef & $FFFF
         .word op_before_with & $FFFF, op_with_exit & $FFFF
         .word vm_next1 & $FFFF  ; (NOP)
+        .word op_convert & $FFFF, op_format & $FFFF, op_build_string & $FFFF ; (T5: format.s)
         .assert * - vm_ops = OP_COUNT * 2, "an opcode without a handler"
 
 ; A class body's names (T4 U2): the work is classes.s's.
@@ -402,6 +403,18 @@ op_before_with:
 op_with_exit:
         jsl dn_wexitcall_l
         jmp vm_push
+
+; CONVERT, FORMAT, BUILD_STRING (T5 U4): format.s's, which leaves the
+; result in r0 and the operands off the stack (roots until then).
+op_convert:
+        jsl fm_opconv_l
+        jmp vm_push_r0_2
+op_format:
+        jsl fm_opfmt_l
+        jmp vm_push_r0_2
+op_build_string:
+        jsl fm_opbstr_l
+        jmp vm_push_r0_3
 
 ; Advance vm_ip by 1, 2 or 3 and dispatch.
 vm_next1:

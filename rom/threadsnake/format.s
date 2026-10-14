@@ -2057,6 +2057,227 @@ fm_kwarg:
         ldx #e_keyerror & $FFFF
         jml ts_raise_l
 
+; ascii(x): repr(x) with every byte past $7F as \xNN, which a native
+; repr is already (an instance's __repr__: U5).
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+bi_ascii:
+        lda bi_argc
+        cmp #1
+        beq @one
+        sta err_n
+        ldx #ec_bione & $FFFF
+        jml ts_raise_fc_l
+@one:   lda #0
+        jsr fc_arg
+        jsr fm_isinst
+        jsr fm_open
+        jsl ts_print_repr_l
+        jmp fm_close
+
+; ---- the f-string ops (U4) ---------------------------------------------------------
+
+; t0 = the cell A bytes below vm_sp (4: the top), left there.
+; Entry A16 I16; exit A16 I16. A, Y, p2 clobbered.
+fm_cell: eor #$FFFF
+        sec
+        adc vm_sp
+        sta p2
+        lda vm_sp+2
+        sta p2+2
+        lda [p2]
+        sta t0
+        ldy #2
+        lda [p2],y
+        sta t0+2
+        rts
+
+; Open the capture; close it, r0 = its str.
+; Entry A16 I16; exit A16 I16. A clobbered (fm_close: everything).
+fm_open: stz cap_n
+        lda ts_flags
+        ora #TSF_CAPTURE
+        sta ts_flags
+        rts
+fm_close:
+        lda ts_flags
+        and #$FFFF-TSF_CAPTURE
+        sta ts_flags
+        jsl ts_str_cap_l
+        rts
+
+; CONVERT c: r0 = the top converted (c: 's' str, 'r' repr, 'a' ascii:
+; a native repr's own), and off the stack. A str's str is itself.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+fm_opconv:
+        lda #4
+        jsr fm_cell
+        ldy #1
+        lda [vm_ip],y
+        and #$00FF
+        pha
+        cmp #'s'
+        bne @conv
+        jsr fc_str_t0
+        bcc @conv
+        pla
+        lda t0
+        sta r0
+        lda t0+2
+        sta r0+2
+        lda #4
+        bra fm_drop
+@conv:  jsr fm_isinst           ; (an instance's __str__, __repr__: U5)
+        jsr fm_open
+        pla
+        jsr fm_conv
+        jsr fm_close
+        lda #4
+        bra fm_drop
+
+; FORMAT 0: r0 = format(the top); FORMAT 1: format(the cell under the
+; top, the top its spec: a str). They go off the stack. A str with no
+; spec is itself.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+fm_opfmt:
+        lda #$0000
+        sta f:fm_sn
+        ldy #1
+        lda [vm_ip],y
+        and #$00FF
+        beq @v
+        lda #4                  ; the spec
+        jsr fm_cell
+        lda t0
+        clc
+        adc #6
+        sta f:fm_sp
+        lda t0+2
+        sta f:fm_sp+2
+        ldy #4
+        lda [t0],y
+        sta f:fm_sn
+        lda #8
+        bra @get
+@v:     lda #4
+@get:   jsr fm_cell
+        lda f:fm_sn
+        bne @fmt
+        jsr fc_str_t0
+        bcc @fmt
+        lda t0
+        sta r0
+        lda t0+2
+        sta r0+2
+        bra @drop
+@fmt:   jsr fm_open
+        jsr fm_value
+        jsr fm_close
+@drop:  ldy #1                  ; one cell, or two
+        lda [vm_ip],y
+        and #$00FF
+        inc a
+        asl a
+        asl a
+; vm_sp less A: the operands off.
+; Entry A16 I16; exit A16 I16. A clobbered.
+fm_drop: eor #$FFFF
+        sec
+        adc vm_sp
+        sta vm_sp
+        rts
+
+; BUILD_STRING n: r0 = the n strs on top joined, and off the stack.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+fm_opbstr:
+        ldy #1
+        lda [vm_ip],y
+        asl a
+        asl a
+        sta m1                  ; (the cells' bytes)
+        jsr @first
+        stz m0                  ; their length
+        ldy #$0000
+@len:   cpy m1
+        bcs @alloc
+        lda [p1],y
+        sta p2
+        iny
+        iny
+        lda [p1],y
+        sta p2+2
+        iny
+        iny
+        phy
+        ldy #4
+        lda [p2],y
+        ply
+        clc
+        adc m0
+        sta m0
+        bcc @len
+        lda #$FFFF              ; (past the longest: MemoryError)
+        sta m0
+@alloc: lda m0
+        jsl str_new_l
+        jsr @first
+        stz m0                  ; where the next goes
+        ldy #$0000
+@cp:    cpy m1
+        bcs @done
+        lda [p1],y
+        sta t0
+        iny
+        iny
+        lda [p1],y
+        sta t0+2
+        iny
+        iny
+        phy
+        lda t0                  ; p2: its characters; t1: where they go
+        clc
+        adc #6
+        sta p2
+        lda t0+2
+        sta p2+2
+        lda p0
+        clc
+        adc #6
+        adc m0
+        sta t1
+        lda p0+2
+        sta t1+2
+        ldy #4
+        lda [t0],y
+        tax
+        clc
+        adc m0
+        sta m0
+        ldy #$0000
+        M8
+@b:     cpx #$0000
+        beq @bd
+        lda [p2],y
+        sta [t1],y
+        iny
+        dex
+        bra @b
+@bd:    M16
+        ply
+        bra @cp
+@done:  lda p0
+        sta r0
+        lda p0+2
+        sta r0+2
+        lda m1
+        jmp fm_drop
+@first: lda vm_sp               ; p1 = the first cell
+        sec
+        sbc m1
+        sta p1
+        lda vm_sp+2
+        sta p1+2
+        rts
+
 ; ---- errors with the conversion in them ------------------------------------------
 
 ; Raise the message A (bank $FC), where byte 1 is the conversion

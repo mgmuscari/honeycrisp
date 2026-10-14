@@ -199,6 +199,8 @@ ec_fmtunm: .byte "ValueError: unmatched '{' in format spec",0
 ec_fmtcolon: .byte "ValueError: expected ':' after conversion specifier",0
 ec_fmtindex: .byte "IndexError: Replacement index ",5," out of range for positional args tuple",0
 ec_fmtempty: .byte "ValueError: Empty attribute in format string",0
+ec_fsingle: .byte "SyntaxError: f-string: single '}' is not allowed",0
+ec_fexpect: .byte "SyntaxError: f-string: expecting '}'",0
 ec_fmtfollow: .byte "ValueError: Only '.' or '[' may follow ']' in format field specifier",0
 
 ; ---- dicts.s

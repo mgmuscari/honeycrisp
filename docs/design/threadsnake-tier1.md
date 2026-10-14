@@ -2232,6 +2232,25 @@ frames:
     function default and a comprehension (scopes: the field's names
     resolve as any expression's, closures included).
   - ROM: `$FD` +1.2K, `$FE` +80 (three handlers, the op table).
+  - **As built:**
+    - The lexer skips the f-string whole (`lx_fstring`: an
+      expression's brackets and strings of any quote, a spec's text and
+      its own fields), so the line's tokens and index never see inside
+      it; `f'''` is refused there.
+    - `fstrings.s` ($FD, a file of its own): `cp_fstring` joins a run
+      of str and f-string literals; `cp_fparts` walks the text with
+      lx_pos as its cursor (runs decoded as a str literal's escapes,
+      `{{ }}`); `cp_ffield` compiles a field's expression with
+      `cp_exprlist` with one bracket open, li_ovf set meanwhile so
+      `cp_find_if` scans (the line's index has none of its tokens).
+      `=` loads the expression's text and ROT_TWOs it under the value.
+    - The ops' work is format.s's (`fm_opconv`, `fm_opfmt`,
+      `fm_opbstr`): a str with no spec, and `!s` of a str, are
+      themselves. TS_BC_VERSION is 6. `ascii()` is BI_ASCII.
+    - Until U5: an instance at CONVERT, FORMAT or `ascii()` is the
+      (NOPL format) SystemError.
+    - ROM: `$FD` +1,016, `$FC` +533, `$FE` +44 (T5's `$FC` so far:
+      7,344).
 - **U5. Instances: `__format__`, `__str__`, `__repr__`.**
   - DN_FORMAT in the dunder names and masks. Path 1 for FORMAT,
     CONVERT and `format()` (the kinds above), with `dn_ret`'s str

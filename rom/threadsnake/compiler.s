@@ -2606,8 +2606,18 @@ cp_prefix:
         sta t0+2
         jsr cp_load_const
         jsr lx_next
-        brl cp_postfix
+        lda tk                  ; 'a' f'{x}': one str (fstrings.s)
+        cmp #T_FSTR
+        bne @pf
+        lda #1
+@fs:    jsr cp_fstring
+@pf:    brl cp_postfix
 @notstr:
+        cmp #T_FSTR
+        bne @notfs
+        lda #0
+        bra @fs
+@notfs:
         cmp #T_NAME
         bne @notname
         lda tk_val
@@ -3978,7 +3988,7 @@ cp_starts:
 cp_starters:
         .word T_INT, T_STR, T_NAME, T_LPAR, T_LBRACK, T_LBRACE, T_MINUS
         .word T_PLUS, T_KW+KW_NOT, T_KW+KW_NONE, T_KW+KW_TRUE, T_KW+KW_FALSE
-        .word T_TILDE, T_KW+KW_LAMBDA
+        .word T_TILDE, T_KW+KW_LAMBDA, T_FSTR
 cp_starters_end:
 
 ; SyntaxError: invalid syntax.
