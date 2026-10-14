@@ -15,10 +15,15 @@
 //! The recorder is given only what the model saw and said: never the API
 //! key, which lives in the backend's job. Logging never stops an agent: the
 //! first write that fails is reported once and the log goes quiet.
+//!
+//! The desktop writes a file; the browser keeps the lines in memory, takes
+//! the time from the page, and hands the lines out as they're made.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
-use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::json;
@@ -28,28 +33,59 @@ use super::machine::Trace;
 
 pub struct Recorder {
     run: String,
-    dir: PathBuf,
-    out: Option<BufWriter<File>>,
+    sink: Sink,
     model: String,
     target: String,
     calls: usize,
+    /// Unix seconds now.
+    clock: Box<dyn Fn() -> u64 + Send>,
+}
+
+/// Where the lines go.
+enum Sink {
+    /// `dir/<run>.jsonl`; None once a write has failed.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    File { dir: PathBuf, out: Option<BufWriter<File>> },
+    /// Kept until taken.
+    Memory(Vec<String>),
 }
 
 impl Recorder {
     /// A new run's log, `<dir>/<run>.jsonl`; the directory is made if need be.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn create(dir: &Path, model: &str, target: &str) -> std::io::Result<Self> {
         std::fs::create_dir_all(dir)?;
-        let run = run_id();
+        let run = run_id(system_secs(), &std::process::id().to_string());
         let out = BufWriter::new(File::create(dir.join(format!("{run}.jsonl")))?);
-        Ok(Recorder { run, dir: dir.to_path_buf(), out: Some(out), model: model.into(), target: target.into(), calls: 0 })
+        Ok(Recorder { run, sink: Sink::File { dir: dir.to_path_buf(), out: Some(out) }, model: model.into(), target: target.into(), calls: 0, clock: Box::new(system_secs) })
     }
 
+    /// A run kept in memory (the browser), named `<time>-<tag>-<n>`, with
+    /// the time from `clock` (unix seconds).
+    pub fn in_memory(model: &str, target: &str, tag: &str, clock: impl Fn() -> u64 + Send + 'static) -> Self {
+        let run = run_id(clock(), tag);
+        Recorder { run, sink: Sink::Memory(Vec::new()), model: model.into(), target: target.into(), calls: 0, clock: Box::new(clock) }
+    }
+
+    /// The file's path (empty for a run kept in memory).
     pub fn path(&self) -> PathBuf {
-        self.dir.join(format!("{}.jsonl", self.run))
+        match &self.sink {
+            Sink::File { dir, .. } => dir.join(format!("{}.jsonl", self.run)),
+            Sink::Memory(_) => PathBuf::new(),
+        }
+    }
+
+    /// The lines made since the last take (a run kept in memory).
+    pub fn take_lines(&mut self) -> Vec<String> {
+        match &mut self.sink {
+            Sink::Memory(l) => std::mem::take(l),
+            Sink::File { .. } => Vec::new(),
+        }
     }
 
     pub fn record(&mut self, t: &Trace) {
-        if self.out.is_none() { return; }
+        if matches!(self.sink, Sink::File { out: None, .. }) { return; }
+        let now = || iso((self.clock)());
         let line = match *t {
             Trace::Start { goal, max_steps } => json!({
                 "type": "start", "run": self.run, "time": now(), "model": self.model, "target": self.target,
@@ -88,26 +124,32 @@ impl Recorder {
                 "steps": steps, "calls": self.calls,
             }),
         };
-        let ok = self.out.as_mut().is_some_and(|o| writeln!(o, "{line}").and_then(|_| o.flush()).is_ok());
-        if !ok {
-            eprintln!("[pythia] training log: can't write {}; logging stops for this run", self.path().display());
-            self.out = None;
+        let path = self.path();
+        match &mut self.sink {
+            Sink::Memory(l) => l.push(line.to_string()),
+            Sink::File { out, .. } => {
+                if !out.as_mut().is_some_and(|o| writeln!(o, "{line}").and_then(|_| o.flush()).is_ok()) {
+                    eprintln!("[pythia] training log: can't write {}; logging stops for this run", path.display());
+                    *out = None;
+                }
+            }
         }
     }
 }
 
-/// `YYYYMMDD-HHMMSS-<pid>-<n>`: sortable, and unique within a process.
-fn run_id() -> String {
+/// `YYYYMMDD-HHMMSS-<tag>-<n>` (the tag is the pid on the desktop):
+/// sortable, and unique within a process.
+fn run_id(secs: u64, tag: &str) -> String {
     static N: AtomicUsize = AtomicUsize::new(0);
-    let t = now();
-    format!("{}{}{}-{}{}{}-{}-{}", &t[0..4], &t[5..7], &t[8..10], &t[11..13], &t[14..16], &t[17..19],
-        std::process::id(), N.fetch_add(1, Ordering::Relaxed))
+    let t = iso(secs);
+    format!("{}{}{}-{}{}{}-{tag}-{}", &t[0..4], &t[5..7], &t[8..10], &t[11..13], &t[14..16], &t[17..19],
+        N.fetch_add(1, Ordering::Relaxed))
 }
 
-/// UTC now, ISO 8601 to the second.
-fn now() -> String {
-    let s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    iso(s)
+/// Unix seconds now, from the system (the desktop; wasm has no clock).
+#[cfg(not(target_arch = "wasm32"))]
+fn system_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 fn iso(secs: u64) -> String {
@@ -178,6 +220,37 @@ mod tests {
         assert_eq!((l[5]["state"].as_str(), l[5]["why"].as_str(), l[5]["steps"].as_u64(), l[5]["calls"].as_u64()), (Some("Done"), Some("42"), Some(2), Some(2)));
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "one file per run: the frames are inside it");
         assert!(l.iter().all(|v| v["run"] == l[0]["run"]));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_run_kept_in_memory_matches_the_file_and_takes_its_time_from_its_caller() {
+        // The browser (pythia-web U4): no filesystem, no clock of its own.
+        // Its lines drain as they're made, for the page to keep.
+        let dir = temp_dir("mem");
+        let mut f = Recorder::create(&dir, "some/model", "palimpsest").unwrap();
+        let mut m = Recorder::in_memory("some/model", "palimpsest", "web", || 1_791_712_861);
+        let schema = json!({ "type": "object" });
+        let frame = (vec![0x00FF_0000u32; 4], 2usize, 2usize);
+        let traces = [
+            Trace::Start { goal: "print 42", max_steps: 40 },
+            Trace::Call { step: 1, system: "SYS", user: "GOAL", observation: "", frame: Some(&frame), schema: &schema, content: "{}", reasoning: "r" },
+            Trace::Result { step: 1, outcome: "printed 42" },
+        ];
+        for t in &traces { f.record(t); m.record(t); }
+        let first: Vec<serde_json::Value> = m.take_lines().iter().map(|l| serde_json::from_str(l).unwrap()).collect();
+        m.record(&Trace::End { state: State::Done, why: "42", steps: 1 });
+        f.record(&Trace::End { state: State::Done, why: "42", steps: 1 });
+        let rest: Vec<serde_json::Value> = m.take_lines().iter().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!((first.len(), rest.len()), (3, 1), "drained as made, each line once");
+        assert!(m.take_lines().is_empty());
+        let strip = |mut v: serde_json::Value| { v.as_object_mut().unwrap().remove("run"); v.as_object_mut().unwrap().remove("time"); v };
+        let mem: Vec<_> = first.into_iter().chain(rest).collect();
+        let file = lines(&f.path());
+        assert_eq!(mem.iter().cloned().map(strip).collect::<Vec<_>>(), file.into_iter().map(strip).collect::<Vec<_>>(), "the same records");
+        assert_eq!(mem[0]["time"], "2026-10-11T10:01:01Z", "the caller's clock");
+        assert!(mem[0]["run"].as_str().unwrap().starts_with("20261011-100101-web-"), "{}", mem[0]["run"]);
+        assert!(mem.iter().all(|v| v["run"] == mem[0]["run"]));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
