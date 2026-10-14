@@ -720,6 +720,7 @@ md_newmain:
         sta t2+2
         jsr ht_add_h
         jmp gc_drop
+        .align 4                ; (a cell: its low bits 00)
 s_prename: NAMESTR 9, "<prelude>"
 
 ; cp_gd = __main__'s dict / the prelude's: the module a compile binds.
@@ -860,3 +861,171 @@ s_module2: .byte " (built-in)>",0
 s_module3: .byte ">",0
 e_modattr: .byte "AttributeError: module ",7," has no attribute '",1,"'",0
 e_modattrd: .byte "AttributeError: 'module' object has no attribute '",1,"'",0
+
+; ---- open() (T6a U5) ------------------------------------------------------------
+
+; open(path, mode='r'): prelude.s's <open>(path, mode), a tail call (its
+; class is made, the first time, from prodos.s's source; the file is
+; read whole by <fread>).
+bi_open:
+        ldx #1
+        ldy #2
+        jsr bi_nargs
+        lda #PL_OPEN            ; (compiled the first time: gens.s)
+        jsr gn_load
+        lda #2                  ; r0 = (path, mode)
+        jsr tp_new
+        jsr gc_hold
+        jsr bi_arg0
+        ldy #8
+        lda t0
+        sta [p0],y
+        iny
+        iny
+        lda t0+2
+        sta [p0],y
+        lda bi_argc
+        cmp #2
+        bcc @r
+        ldy #4
+        lda [bi_args],y
+        tax
+        ldy #6
+        lda [bi_args],y
+        bra @m
+@r:     lda #s_moder & $FFFF    ; (a str in ROM: 'r')
+        tax
+        lda #^s_moder
+@m:     ldy #14
+        sta [p0],y
+        dey
+        dey
+        txa
+        sta [p0],y
+        jsr gc_drop
+        lda p0
+        sta r0
+        lda p0+2
+        sta r0+2
+        lda f:pl_tab+PL_OPEN*4
+        sta f:tc_fn
+        lda f:pl_tab+PL_OPEN*4+2
+        sta f:tc_fn+2
+        rts
+        .align 4                ; (a cell: its low bits 00)
+s_moder: NAMESTR 1, "r"
+
+; <fread>(path): the text of the file at the Python path, a str, read
+; whole (prodos.s), with CPython's newlines. FileNotFoundError when it
+; isn't there (no disk is the same: nothing is there), OSError for a
+; read that fails or a directory, MemoryError past a str's size.
+bi_fread:
+        ldx #1
+        ldy #1
+        jsr bi_nargs
+        jsr bi_arg0
+        jsr str_t0
+        bcs @str
+        lda t0
+        sta err_a
+        lda t0+2
+        sta err_a+2
+        ldx #ec_fname & $FFFF
+        jmp ts_raise_fc
+@str:   lda t0
+        sta err_b
+        lda t0+2
+        sta err_b+2
+        lda t0                  ; p1 = its characters
+        clc
+        adc #6
+        sta p1
+        lda t0+2
+        sta p1+2
+        ldy #4
+        lda [t0],y
+        jsl pd_find_l
+        bcs @found
+        pha
+        jsl pd_done_l
+        pla
+        ldx #e_fnf & $FFFF
+        cmp #$27
+        bne @raise
+@eio:   ldx #e_eio & $FFFF
+@raise: jmp ts_raise
+@found: lda f:pd_est            ; a directory: its own error
+        cmp #$000D
+        bne @file
+        jsl pd_done_l
+        ldx #e_isdir & $FFFF
+        jmp ts_raise
+@file:  lda f:pd_eeof+2         ; (past a str: MemoryError)
+        bne @big
+        lda f:pd_eeof
+        cmp #STR_MAX+1
+        bcc @fits
+@big:   jsl pd_done_l
+        ldx #ec_memory & $FFFF
+        jmp ts_raise_fc
+@fits:  jsr str_new             ; the str, then its characters
+        jsr gc_hold
+        lda p0
+        clc
+        adc #6
+        sta p0
+        jsl pd_read_l
+        php
+        jsl pd_done_l
+        plp
+        bcs @read
+        jsr gc_drop
+        bra @eio
+@read:  jsr gc_drop             ; (the str: its length, newlines made LF)
+        lda p0
+        sec
+        sbc #6
+        sta p0
+        sta r0
+        lda p0+2
+        sta r0+2
+        lda f:pd_left
+        ldy #4
+        sta [p0],y
+        rts
+
+; <filesrc>(): the source of open()'s file class (prodos.s fl_src), a str.
+bi_fsrc:
+        ldx #0
+        ldy #0
+        jsr bi_nargs
+        lda #fl_src & $FFFF     ; (its length: to its 0)
+        sta p1
+        lda #^fl_src
+        sta p1+2
+        ldy #$0000
+@n:     lda [p1],y
+        and #$00FF
+        beq @len
+        iny
+        bra @n
+@len:   tya
+        pha
+        jsr str_new
+        lda #fl_src & $FFFF
+        sta p1
+        lda #^fl_src
+        sta p1+2
+        lda p0
+        clc
+        adc #6
+        sta p2
+        lda p0+2
+        sta p2+2
+        pla
+        jsr ts_copy
+        jmp p0_r0
+
+e_fnf:  .byte "FileNotFoundError: [Errno 2] No such file or directory: ",7,0
+e_eio:  .byte "OSError: [Errno 5] Input/output error",0
+e_isdir: .byte "OSError: [Errno 21] Is a directory: ",7,0

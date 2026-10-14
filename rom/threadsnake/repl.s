@@ -767,6 +767,12 @@ ts_clear_native:
         sta f:gl_nob            ; (a module's new key: U3c)
         sta f:cp_gd             ; (a compile's module: T6a U2)
         sta f:cp_gd+2
+        lda f:pd_on             ; (the disk's motor, if a read was left:
+        and #$00FF              ; bridge.s pd_off, T6a U5 #5.2)
+        cmp #PD_ON
+        bne @motor
+        jsl BR_PDOFF
+@motor: lda #$0000
         stz cap_n
         lda #$FFFF              ; no builder (hash.s)
         sta f:ht_hbase
@@ -903,6 +909,7 @@ ex_cname:
         .word exn_memory & $FFFF, exn_kbint & $FFFF, exn_syntax & $FFFF
         .word exn_indent & $FFFF, exn_eof & $FFFF, exn_os & $FFFF
         .word exn_timeout & $FFFF, exn_system & $FFFF, exn_genexit & $FFFF
+        .word exn_fnf & $FFFF
         .assert * - ex_cname = EX_N * 2, "an exception class without a name"
 ex_parent:
         .byte $FF, EX_BASE, EX_EXCEPTION, EX_ARITH, EX_ARITH, EX_EXCEPTION
@@ -910,7 +917,7 @@ ex_parent:
         .byte EX_NAME, EX_EXCEPTION, EX_EXCEPTION, EX_RUNTIME, EX_RUNTIME
         .byte EX_EXCEPTION, EX_EXCEPTION, EX_EXCEPTION, EX_BASE, EX_EXCEPTION
         .byte EX_SYNTAX, EX_EXCEPTION, EX_EXCEPTION, EX_OS, EX_EXCEPTION
-        .byte EX_BASE
+        .byte EX_BASE, EX_OS
         .assert * - ex_parent = EX_N, "an exception class without its base"
         .assert EX_GENEXIT = 26 && EX_SYSTEM = 25 && EX_TIMEOUT = 24, "ex_parent's order"
 exn_base: .byte "BaseException",0
@@ -940,6 +947,7 @@ exn_os: .byte "OSError",0
 exn_timeout: .byte "TimeoutError",0
 exn_system: .byte "SystemError",0
 exn_genexit: .byte "GeneratorExit",0
+exn_fnf: .byte "FileNotFoundError",0
 ; ...and the attribute names they have (EA_*)
 ea_names: .byte 4,"args", 5,"value", 11,"__context__", 9,"__cause__"
         .byte 13,"__traceback__", 20,"__suppress_context__"

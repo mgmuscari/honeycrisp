@@ -182,7 +182,7 @@ nm_xname   = hd_src + 2             ; the name index of "__name__"
 cp_attrat  = nm_xname + 2           ; where the compiler emitted its last LOAD_ATTR
 tc_fn      = cp_attrat + 2          ; vm.s: a builtin's tail call: the function
                                     ; vm_done calls instead of pushing r0 (0: none)
-PL_N       = 51                      ; the prelude's functions (prelude.s),
+PL_N       = 52                      ; the prelude's functions (prelude.s),
 pl_tab     = tc_fn + 4              ; registered at boot, and pythia.s's
                                     ; roots after them (all: gc.s)
                                     ; (the sort's state, cp_kr0 .. ca_top:
@@ -928,7 +928,7 @@ KW_DEL     = 30
 KW_YIELD   = 31
 KW_NONLOCAL = 32
 KW_N       = 35             ; every Python keyword is reserved
-BI_N       = 86             ; builtins, named after the keywords
+BI_N       = 89             ; builtins, named after the keywords
 ; builtins that are also types (isinstance, <class '...'>)
 BI_PRINT   = 0              ; (U9: its restart record)
 BI_STR     = 2
@@ -989,6 +989,9 @@ BI_PMM     = 83             ; <pmm>(mode, f, v, strs): str % v's native
 BI_FSPLIT  = 84             ; <fsplit>(s): str.format's fields, parsed,
                             ; for <pformat>
 BI_GLOBALS = 85             ; globals() (T6a U2: modules.s)
+BI_OPEN    = 86             ; open(), <fread>, <filesrc> (T6a U5: modules.s,
+BI_FREAD   = 87             ; prodos.s)
+BI_FSRC    = 88
 C_TYPEX    = $0800          ; any other type (NoneType, function, an
                             ; iterator's...) is C_TYPEX + 4 * its TX_* code
 C_EXC      = $0A00          ; exception class k (exc.s EX_*) is C_EXC + 4k
@@ -1020,7 +1023,8 @@ EX_OS      = 23             ; OSError (TimeoutError's base)
 EX_TIMEOUT = 24
 EX_SYSTEM  = 25             ; SystemError
 EX_GENEXIT = 26             ; GeneratorExit
-EX_N       = 27
+EX_FNF     = 27             ; FileNotFoundError (T6a U5)
+EX_N       = 28
 ; an exception's fields
 EX_CLASS   = 4              ; its class: C_EXC + 4k, or (U15) a TY_CLASS
 EX_DICT    = 8              ; its attributes (a dict; 0: none yet)

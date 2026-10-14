@@ -22,6 +22,7 @@ ec_nonlocal_before: .byte "SyntaxError: name '",1,"' is assigned to before nonlo
 ec_star2: .byte "SyntaxError: multiple starred expressions in assignment",0
 ec_targets: .byte "SyntaxError: too many chained assignment targets (more than 32)",0
 ec_capcompile: .byte "SystemError: compiling during a capture",0
+ec_fname: .byte "TypeError: expected str, bytes or os.PathLike object, not ",2,0
 ec_nomodule: .byte "SystemError: compiling with no module (a defect)",0
 ec_bound_m: .byte "SystemError: a try region next to a call (a compiler defect)",0
 ec_nested: .byte "SyntaxError: too many statically nested blocks",0

@@ -3111,6 +3111,59 @@ names it would need 64K of its own until module dicts replace it.
     subdirectory).
   - ROM: `$FF` +400, `$FD` +1.6K (prodos.s 1.1K, the `<file>` source
     0.5K), `$FE` +60 (the class, `open`'s slot).
+  - **As built:**
+    - **The sector layer** is in `bridge.s` (`$FF:F30B`, 489 bytes),
+      Palimpsest's 8-bit code reached through `br_rdblk` / `br_pdoff`.
+      It shares `find_data`, `gcr_inv` and `recal`; `readsec` is
+      untouched.
+      - `rdblk` reads a block's two sectors by ProDOS's skew (#5b).
+      - The address search is bounded by its own polls (PD_POLLS):
+        no disk is `$28`. A sector is bounded by PD_FIELDS address
+        fields and PD_TRIES checksums, then `$27`.
+      - `sei` holds across the nibble loops.
+      - **The motor** stays on across a file's blocks, with a spin-up
+        wait only when it was off; the IWM's motor-off timer is off.
+        `pd_off` is the one way it goes off. The reader calls it when
+        done, and `ts_clear_native` calls it when an error leaves a
+        read, so the motor-detect slowdown ends with the read (#5.2).
+    - **`prodos.s`** (`$FF:0000-$08ED`, 2,286 bytes, through its LONG
+      veneers):
+      - `pd_find` walks a Python path from the root (a leading `/VOL`
+        is passed over). Each component goes through its directory's
+        PYNAMES, which alone decides, compared byte for byte, or with
+        no map the default spelling, case aside.
+      - `pd_read` reads a seedling or sapling into a str the caller
+        made, CR LF and a lone CR as LF.
+      - It also holds the source of open()'s file class.
+    - **`open(path, mode='r')`** is a builtin that tail-calls the
+      prelude helper `<open>`, compiled on first use (gens.s gn_load:
+      boot pays nothing).
+      - `<open>` checks the mode, then makes the class
+      `TextIOWrapper` in the prelude's module once (`exec` of
+      `<filesrc>()`, prodos.s's source), then returns
+      `TextIOWrapper(<fread>(path), path, mode)`.
+      - The class has `read`, `readline`, `readlines`, iteration,
+        `close`, `closed`, `name`, `mode` and `with`, and CPython's
+        repr.
+      - `<fread>` (modules.s) finds the file, makes its str and reads
+        into it.
+    - **Errors:**
+      - `FileNotFoundError` is a new class under OSError. It is also
+        what no disk gives, since nothing is there.
+      - `OSError: [Errno 5] Input/output error` for a failed read;
+        `[Errno 21] Is a directory`;
+      - MemoryError past 64 KB;
+      - CPython's TypeError for a path that isn't a str.
+    - **The oracle's `libs/` cases:** CPython runs `main.py` in the
+      folder (`-B -E -s`); the IIgs gets the folder as a disk.
+    - **Found here, U2's:** the ROM strs `<prelude>` and `<pythia>`
+      (NAMESTR) weren't 4-aligned, so their cells read as ints (the
+      two modules' `__name__`). Aligned.
+    - **RED:** `libs/open_read` (open() was a NameError at U3c).
+      Deviation pins: `open_mode_dev.py`, `libs/open_dir_dev`.
+      `a_failed_disk_read_ends_with_the_motor_off` (no disk, track 0's
+      checksums broken, a good read, and the while loop's frames after
+      each, unchanged) was written after the code: no RED.
 - **U6. `import`.**
   - **The compiler:**
     - `import x`, `import x as y`, `import a, b`, `from x import a, b`,
@@ -3346,6 +3399,7 @@ since T1 (mailbox #22, #31).
 | Bank | Holds | DBR while its code runs |
 |---|---|---|
 | `$FF` | Palimpsest: reset, the monitor, the disk boot, the Apple II entry points, the vectors; `bridge.s` at `$FF:F000` | 0, as Palimpsest's 8-bit code expects |
+| `$FF` below `$C100` | ProDOS, read-only (T6a U5): `prodos.s`, reached through its LONG veneers, and the source of open()'s file class; `$C100-$C5FF` stays fill (the slots' firmware space) | `$FF` (bank 0's I/O only through the bridge's `rdblk`) |
 | `$FE` | Threadsnake's runtime: `repl.s`, `objects.s`, `gc.s`, `vm.s`, `calls.s`, `builtins.s`, `containers.s`, `slices.s`, `hash.s`, `methods.s`, `dicts.s`, `sets.s`, `iters.s`, and the `$FE` side of `seam.s` | `$FE` |
 | `$FD` | Threadsnake's lexer and compiler: `lexer.s`, `compiler.s`, `comprehensions.s` (the compiling half; its append opcodes run in `vm.s`), `closures.s` (scope resolution), and `seam_fd.s` | `$FD` |
 | `$FC` | the str methods: `strings.s` (T2, mailbox #17/#18); Pythia's driver and `exec`/`eval`/`compile`: `pythia.s` (P3); the builtins over iterables: `iters_fc.s` (T3-0); exceptions and pauses: `exc.s`, `pause.s` (T3); classes: `classes.s` (T4); most error messages: `messages_fc.s` (T4 U6b); with the `$FC` side of `seam.s` | `$FC` |

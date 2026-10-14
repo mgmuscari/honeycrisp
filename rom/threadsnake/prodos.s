@@ -1,0 +1,684 @@
+; =====================================================================
+; ProDOS, read-only, for import and open() (T6a U5). Bank $FF's own
+; ROM below Palimpsest ($FF:0000-$C0FF, mailbox #3, #6.4), code reached
+; only through the LONG veneers here (DBR = $FF while it runs: bank 0's
+; I/O is never read with it, only through the bridge's rdblk).
+;
+; A path is Python's: components split by '/', from the volume's root
+; (a leading '/', and the volume's own name after it, are allowed). Each
+; component is found through its directory's name map, PYNAMES
+; (docs/threadsnake-disks.md): where a directory has one, it alone
+; decides, comparing the Python name byte for byte; a directory without
+; one is read by the default spelling (upper case, '_' as '.',
+; __init__.py as INIT.PY), compared without regard to case.
+; Blocks come from the bridge's rdblk (bridge.s) into PD_BUF ($00:6C00),
+; the motor left on until pd_done (pd_off) turns it off.
+; =====================================================================
+        .org $FF0000
+
+pd_dkey  = $030200          ; the directory being read: its key block
+pd_dblk  = $030202          ; and the block of it in PD_BUF
+pd_est   = $030204          ; the entry found: its storage type,
+pd_ekey  = $030206          ; key block,
+pd_eeof  = $030208          ; eof (3 bytes, then 0),
+pd_etyp  = $03020C          ; file type
+pd_cp    = $03020E          ; the path: where the component being found
+pd_ce    = $030210          ; starts and ends in it (offsets from p1)
+pd_pe    = $030212          ; and where the path ends
+pd_pn    = $030214          ; the ProDOS name sought: its length,
+pd_pnm   = $030216          ; and 15 characters
+pd_left  = $030226          ; pd_read: bytes still to put
+pd_put   = $030228          ; and where the next go (offset from p0)
+pd_ix    = $03022A          ; and which block of the file
+pd_mlen  = $03022C          ; the name map's length in pd_map
+pd_ferr  = $03022E          ; a ProDOS error met (0: none)
+pd_index = $030400          ; a sapling's index block (512)
+pd_map   = $036000          ; a directory's name map, read whole
+PD_MAP_MAX = $2000
+PD_BUF_L = $006C00          ; (bridge.s PD_BUF, long)
+        .assert pd_ferr + 2 <= pd_index && pd_index + 512 <= md_mods, "prodos.s's state in bank $03"
+        .assert pd_map >= nm_heads + (NM_HASH+1)*2 && pd_map + PD_MAP_MAX <= rp_src, "the name map's room in bank $03"
+
+        LONG pd_find_l, pd_find
+        LONG pd_read_l, pd_read
+        LONG pd_done_l, pd_done
+
+; Carry set: the file or directory the Python path at [p1] (A bytes)
+; names, its entry in pd_est, pd_ekey, pd_eeof, pd_etyp. Carry clear: A =
+; 0 when it isn't there, else ProDOS's error ($27 I/O, $28 no disk).
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered
+; (p1 kept).
+pd_find:
+        sta f:pd_pe
+        lda #$0000
+        sta f:pd_ferr
+        sta f:pd_cp
+        lda #2                  ; the volume's directory
+        sta f:pd_dkey
+        lda f:pd_pe             ; "/VOL/...": the volume's name, passed
+        beq @nf
+        lda [p1]
+        and #$00FF
+        cmp #'/'
+        bne @comp
+        lda #1
+        sta f:pd_cp
+        jsr pd_cend
+        jsr pd_isvol
+        bcc @comp
+        lda f:pd_ce             ; (past it and its '/')
+        inc a
+        sta f:pd_cp
+@comp:  jsr pd_cend             ; the next component: pd_cp .. pd_ce
+        lda f:pd_ce
+        cmp f:pd_cp
+        beq @nf                 ; (empty: "a//b", or a trailing '/')
+        jsr pd_spell            ; its ProDOS name (pd_pn)
+        bcc @nf2
+        jsr pd_entry            ; and its entry
+        bcc @nf2
+        lda f:pd_ce             ; the last?
+        cmp f:pd_pe
+        bcs @yes
+        lda f:pd_est            ; no: it must be a directory
+        cmp #$000D
+        bne @nf
+        lda f:pd_ekey
+        sta f:pd_dkey
+        lda f:pd_ce
+        inc a
+        sta f:pd_cp
+        bra @comp
+@yes:   sec
+        rts
+@nf2:   lda f:pd_ferr            ; (an error, or not there)
+        clc
+        rts
+@nf:    lda #$0000
+        clc
+        rts
+
+; pd_ce = where the component from pd_cp ends (a '/' or the path's end).
+; Entry A16 I16; exit A16 I16. A, Y clobbered.
+pd_cend:
+        lda f:pd_cp
+        tay
+@l:     tya
+        cmp f:pd_pe
+        bcs @x
+        lda [p1],y
+        and #$00FF
+        cmp #'/'
+        beq @x
+        iny
+        bra @l
+@x:     tya
+        sta f:pd_ce
+        rts
+
+; Carry set when the component pd_cp .. pd_ce is the volume's own name
+; (case aside), and a '/' or the end follows. Reads block 2.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+pd_isvol:
+        lda #2
+        jsr pd_block
+        bcs @no
+        lda f:PD_BUF_L+4        ; its length (low 4 bits)
+        and #$000F
+        sta f:pd_pn
+        lda f:pd_ce
+        sec
+        sbc f:pd_cp
+        cmp f:pd_pn
+        bne @no
+        ldx #$0000
+        lda f:pd_cp
+        tay
+@c:     txa
+        cmp f:pd_pn
+        bcs @yes
+        lda [p1],y
+        jsr pd_upper
+        sta f:pd_pnm            ; (scratch)
+        lda f:PD_BUF_L+5,x
+        and #$00FF
+        cmp f:pd_pnm
+        bne @no
+        inx
+        iny
+        bra @c
+@yes:   sec
+        rts
+@no:    clc
+        rts
+
+; A = the character A (low byte) upper-cased.
+; Entry A16 I16; exit A16 I16.
+pd_upper:
+        and #$00FF
+        cmp #'a'
+        bcc @x
+        cmp #'z'+1
+        bcs @x
+        sbc #$1F                ; (carry clear: - $20)
+@x:     rts
+
+; The ProDOS name of component pd_cp .. pd_ce of directory pd_dkey, in
+; pd_pn / pd_pnm: its name map's line for it, or, with no map, the
+; default spelling. Carry clear when it has none (a map without it, a
+; name no spelling fits, or an error: pd_ferr).
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+pd_spell:
+        jsr pd_loadmap          ; (pd_mlen: 0 when none)
+        bcs @sp0
+        rts
+@sp0:
+        lda f:pd_mlen
+        bne @map
+        brl pd_default
+@map:   ldx #$0000              ; each line: "python prodos" CR
+@line:  txa
+        cmp f:pd_mlen
+        bcc @ln0
+        brl @no
+@ln0:
+        lda f:pd_cp             ; the Python name first, byte for byte
+        tay
+@py:    lda f:pd_map,x
+        and #$00FF
+        cmp #' '
+        beq @sp
+        cmp #13
+        beq @skip
+        sta f:pd_pnm            ; (scratch)
+        tya
+        cmp f:pd_ce
+        bcs @skip
+        lda [p1],y
+        and #$00FF
+        cmp f:pd_pnm
+        bne @skip
+        inx
+        iny
+        bra @py
+@sp:    tya                     ; the whole component?
+        cmp f:pd_ce
+        bne @skip
+        inx                     ; then the ProDOS name after the space
+        lda #$0000
+        sta f:pd_pn
+@pn:    txa
+        cmp f:pd_mlen
+        bcs @got
+        lda f:pd_map,x
+        and #$00FF
+        cmp #13
+        beq @got
+        phx
+        pha
+        lda f:pd_pn
+        cmp #15
+        bcs @long
+        tax
+        pla
+        M8
+        sta f:pd_pnm,x
+        M16
+        plx
+        lda f:pd_pn
+        inc a
+        sta f:pd_pn
+        inx
+        bra @pn
+@long:  pla
+        plx
+        bra @no
+@got:   lda f:pd_pn
+        beq @no
+        sec
+        rts
+@skip:  txa                     ; to the next line
+        cmp f:pd_mlen
+        bcs @no
+        lda f:pd_map,x
+        and #$00FF
+        inx
+        cmp #13
+        bne @skip
+        brl @line
+@no:    clc
+@x:     rts
+
+; The default spelling of pd_cp .. pd_ce: upper case, '_' as '.',
+; __init__.py as INIT.PY. Carry clear when it isn't a ProDOS name (over
+; 15, or not a letter first).
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+pd_default:
+        lda f:pd_ce
+        sec
+        sbc f:pd_cp
+        cmp #11
+        bne @plain
+        ldx #$0000              ; __init__.py?
+        lda f:pd_cp
+        tay
+@i:     lda [p1],y
+        and #$00FF
+        cmp f:pd_init,x
+        bne @plain
+        inx
+        iny
+        cpx #11
+        bne @i
+        ldx #$0000
+@ic:    lda f:pd_initp,x
+        sta f:pd_pnm,x
+        inx
+        inx
+        cpx #8
+        bne @ic
+        lda #7
+        sta f:pd_pn
+        sec
+        rts
+@plain: cmp #16
+        bcs @no
+        sta f:pd_pn
+        ldx #$0000
+        lda f:pd_cp
+        tay
+@c:     txa
+        cmp f:pd_pn
+        bcs @first
+        lda [p1],y
+        jsr pd_upper
+        cmp #'_'
+        bne @k
+        lda #'.'
+@k:     M8
+        sta f:pd_pnm,x
+        M16
+        inx
+        iny
+        bra @c
+@first: lda f:pd_pnm            ; a letter first, then letters, digits, '.'
+        and #$00FF
+        cmp #'A'
+        bcc @no
+        cmp #'Z'+1
+        bcs @no
+        sec
+        rts
+@no:    clc
+        rts
+pd_init:  .byte "__init__.py"
+pd_initp: .byte "INIT.PY",0
+
+; pd_mlen = directory pd_dkey's name map, read whole into pd_map (0:
+; none). Carry clear on an error (pd_ferr) or a map too big for pd_map.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+pd_loadmap:
+        lda #$0000
+        sta f:pd_mlen
+        ldx #$0000              ; (its entry, by its ProDOS name)
+@n:     lda f:s_pynames,x
+        and #$00FF
+        beq @nd
+        M8
+        sta f:pd_pnm,x
+        M16
+        inx
+        bra @n
+@nd:    txa
+        sta f:pd_pn
+        jsr pd_entry
+        bcs @have
+        lda f:pd_ferr            ; none: fine, unless an error
+        beq @ok
+        clc
+        rts
+@have:  lda f:pd_eeof+2         ; (it must fit)
+        bne @big
+        lda f:pd_eeof
+        cmp #PD_MAP_MAX+1
+        bcs @big
+        sta f:pd_mlen
+        lda #pd_map & $FFFF     ; read it into pd_map
+        sta p0
+        lda #^pd_map
+        sta p0+2
+        lda p1+2                ; (p1: the path, kept)
+        pha
+        lda p1
+        pha
+        jsr pd_read
+        pla
+        sta p1
+        pla
+        sta p1+2
+        bcc @err
+        lda f:pd_left           ; (pd_read: the CRs are the map's own)
+@ok:    sec
+        rts
+@big:   lda #$0000              ; (a map too big: as if none was found)
+        sta f:pd_mlen
+        clc
+        rts
+@err:   lda #$0000
+        sta f:pd_mlen
+        clc
+        rts
+s_pynames: .byte "PYNAMES",0
+
+; Carry set: the entry named pd_pn / pd_pnm (case aside) in directory
+; pd_dkey, in pd_est, pd_ekey, pd_eeof, pd_etyp. Carry clear when there
+; is none, or on an error (pd_ferr).
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+pd_entry:
+        lda f:pd_dkey
+        sta f:pd_dblk
+        lda #$0001              ; (slot 0 of the key block: its header)
+        pha
+@blk:   lda f:pd_dblk
+        bne @blk0
+        brl @none
+@blk0:
+        jsr pd_block
+        bcc @blk1
+        brl @err
+@blk1:
+@slot:  lda 1,s
+        cmp #13
+        bcs @next
+        asl a                   ; 4 + 39 * slot
+        asl a
+        asl a
+        sta f:pd_left           ; (scratch: 8 * slot)
+        asl a
+        asl a
+        clc
+        adc f:pd_left           ; 40 * slot
+        sec
+        sbc 1,s                 ; 39 * slot
+        clc
+        adc #4
+        tax
+        lda f:PD_BUF_L,x        ; its storage type and name's length
+        and #$00FF
+        cmp #$10
+        bcc @skip               ; (deleted)
+        and #$000F
+        cmp f:pd_pn
+        bne @skip
+        phx
+        txa                     ; p2: its name, in PD_BUF
+        clc
+        adc #(PD_BUF_L & $FFFF)+1
+        sta p2
+        lda #^PD_BUF_L
+        sta p2+2
+        ldx #$0000
+@cmp:   txa
+        cmp f:pd_pn
+        bcs @found
+        txy
+        lda [p2],y
+        jsr pd_upper
+        sta f:pd_left           ; (scratch)
+        lda f:pd_pnm,x
+        jsr pd_upper
+        cmp f:pd_left
+        bne @ne
+        inx
+        bra @cmp
+@ne:    plx
+@skip:  lda 1,s
+        inc a
+        sta 1,s
+        bra @slot
+@next:  lda f:PD_BUF_L+2        ; the next block
+        sta f:pd_dblk
+        lda #$0000
+        sta 1,s
+        brl @blk
+@found: plx
+        pla
+        lda f:PD_BUF_L,x
+        and #$00FF
+        lsr a
+        lsr a
+        lsr a
+        lsr a
+        sta f:pd_est
+        lda f:PD_BUF_L+$10,x
+        and #$00FF
+        sta f:pd_etyp
+        lda f:PD_BUF_L+$11,x
+        sta f:pd_ekey
+        lda f:PD_BUF_L+$15,x
+        sta f:pd_eeof
+        lda f:PD_BUF_L+$17,x
+        and #$00FF
+        sta f:pd_eeof+2
+        sec
+        rts
+@none:  pla
+        clc
+        rts
+@err:   pla
+        clc
+        rts
+
+; Block A into PD_BUF; carry set on an error (pd_err = ProDOS's).
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+pd_block:
+        jsl BR_RDBLK
+        and #$00FF
+        beq @ok
+        sta f:pd_ferr
+        sec
+        rts
+@ok:    clc
+        rts
+
+; Put the file found (pd_est, pd_ekey, pd_eeof: a seedling or a sapling)
+; at [p0]: carry set and pd_left = its length, with CR LF and a lone CR
+; made LF (CPython's universal newlines) unless it is the name map (whose
+; lines end in CR: p0 = pd_map). Carry clear on an error (pd_ferr) or a
+; tree file.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered
+; (p0 kept).
+pd_read:
+        lda f:pd_eeof
+        sta f:pd_left
+        lda #$0000
+        sta f:pd_put
+        sta f:pd_ix
+        lda f:pd_est
+        cmp #1
+        beq @seed
+        cmp #2
+        beq @sap
+        lda #$27                ; (a tree file: past what a str holds)
+        sta f:pd_ferr
+        clc
+        rts
+@seed:  lda f:pd_ekey
+        jsr pd_block
+        bcs @err
+        jsr pd_copy
+        bra @done
+@sap:   lda f:pd_ekey           ; its index block, kept
+        jsr pd_block
+        bcs @err
+        ldx #$01FE
+@ix:    lda f:PD_BUF_L,x
+        sta f:pd_index,x
+        dex
+        dex
+        bpl @ix
+@sb:    lda f:pd_left
+        beq @done
+        lda f:pd_ix
+        tax
+        lda f:pd_index+256,x    ; (the block's number: low, high halves)
+        xba
+        and #$FF00
+        sta f:pd_dblk
+        lda f:pd_index,x
+        and #$00FF
+        ora f:pd_dblk
+        bne @rd
+        ldx #$01FE              ; (a hole: zeros)
+@z:     sta f:PD_BUF_L,x
+        dex
+        dex
+        bpl @z
+        bra @cp
+@rd:    jsr pd_block
+        bcs @err
+@cp:    jsr pd_copy
+        lda f:pd_ix
+        inc a
+        sta f:pd_ix
+        cmp #256
+        bcc @sb
+@done:  lda f:pd_eeof           ; its length; then the newlines
+        sta f:pd_left
+        lda p0
+        cmp #pd_map & $FFFF
+        bne @nl
+        lda p0+2
+        cmp #^pd_map
+        beq @x
+@nl:    jsr pd_newlines
+@x:     sec
+        rts
+@err:   clc
+        rts
+
+; PD_BUF's first min(pd_left, 512) bytes to [p0] + pd_put; both moved on.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+pd_copy:
+        lda f:pd_left
+        cmp #512
+        bcc @n
+        lda #512
+@n:     pha                     ; 1,s: how many
+        lda f:pd_put
+        tay
+        ldx #$0000
+@c:     txa
+        cmp 1,s
+        bcs @end
+        lda f:PD_BUF_L,x
+        M8
+        sta [p0],y
+        M16
+        inx
+        iny
+        bra @c
+@end:   tya
+        sta f:pd_put
+        lda f:pd_left
+        sec
+        sbc 1,s
+        sta f:pd_left
+        pla
+        rts
+
+; [p0], pd_left bytes: CR LF and a lone CR become LF; pd_left = the new
+; length.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+pd_newlines:
+        ldx #$0000              ; X reads, Y writes
+        ldy #$0000
+@l:     txa
+        cmp f:pd_left
+        bcs @end
+        phy
+        txy
+        lda [p0],y
+        ply
+        and #$00FF
+        inx
+        cmp #13
+        bne @put
+        txa                     ; CR: and an LF after it goes
+        cmp f:pd_left
+        bcs @lf
+        phy
+        txy
+        lda [p0],y
+        ply
+        and #$00FF
+        cmp #10
+        bne @lf
+        inx
+@lf:    lda #10
+@put:   M8
+        sta [p0],y
+        M16
+        iny
+        bra @l
+@end:   tya
+        sta f:pd_left
+        rts
+
+; The motor off (bridge.s pd_off: the read is over, or an error left it).
+; Entry A16 I16; exit A16 I16. A clobbered.
+pd_done:
+        jsl BR_PDOFF
+        rts
+
+; ---- open()'s file object (T6a U5) --------------------------------------------
+; The source of its class, compiled the first time open() is called, into
+; the prelude's module (prelude.s <open>, modules.s <filesrc>): a file's
+; text, read whole, and a place in it. Its repr is CPython's.
+fl_src: .byte "class TextIOWrapper:",10
+        .byte "\tdef __init__(self, text, name, mode):",10
+        .byte "\t\tself._t = text",10
+        .byte "\t\tself._p = 0",10
+        .byte "\t\tself.name = name",10
+        .byte "\t\tself.mode = mode",10
+        .byte "\t\tself.closed = False",10
+        .byte "\tdef _live(self):",10
+        .byte "\t\tif self.closed:",10
+        .byte "\t\t\traise ValueError('I/O operation on closed file.')",10
+        .byte "\tdef read(self, n=-1):",10
+        .byte "\t\tself._live()",10
+        .byte "\t\tt = self._t",10
+        .byte "\t\tp = self._p",10
+        .byte "\t\tif n is None or n < 0:",10
+        .byte "\t\t\tself._p = len(t)",10
+        .byte "\t\telse:",10
+        .byte "\t\t\tself._p = min(p + n, len(t))",10
+        .byte "\t\treturn t[p:self._p]",10
+        .byte "\tdef readline(self):",10
+        .byte "\t\tself._live()",10
+        .byte "\t\tt = self._t",10
+        .byte "\t\tp = self._p",10
+        .byte "\t\ti = t.find('\\n', p)",10
+        .byte "\t\tself._p = len(t) if i < 0 else i + 1",10
+        .byte "\t\treturn t[p:self._p]",10
+        .byte "\tdef readlines(self):",10
+        .byte "\t\treturn list(self)",10
+        .byte "\tdef __iter__(self):",10
+        .byte "\t\tself._live()",10
+        .byte "\t\treturn self",10
+        .byte "\tdef __next__(self):",10
+        .byte "\t\tline = self.readline()",10
+        .byte "\t\tif not line:",10
+        .byte "\t\t\traise StopIteration",10
+        .byte "\t\treturn line",10
+        .byte "\tdef close(self):",10
+        .byte "\t\tself.closed = True",10
+        .byte "\tdef __enter__(self):",10
+        .byte "\t\tself._live()",10
+        .byte "\t\treturn self",10
+        .byte "\tdef __exit__(self, *a):",10
+        .byte "\t\tself.close()",10
+        .byte "\tdef __repr__(self):",10
+        .byte "\t\treturn '<_io.TextIOWrapper name=%r mode=%r encoding=%r>' % (self.name, self.mode, 'UTF-8')",10
+        .byte 0
+        .assert * <= $FFC100, "prodos.s runs into the slots' firmware space ($FF:C100, #3)"

@@ -2,7 +2,6 @@
 # keys; every code object's slots are emptied then (gl_scrub), so none
 # reads a stale place. Reads before, across and after the wrap.
 # frames: 14000
-# torture: skip
 x = 1
 def rd():
     return x

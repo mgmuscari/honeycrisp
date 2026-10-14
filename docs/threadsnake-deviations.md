@@ -393,6 +393,30 @@ still a key of a dict, `globals()`'s included, and `getattr` and
 `tests/threadsnake/names_256_dev.py` (and `names_255.py`, the most that
 fits).
 
+## open() reads only, and its file object is a small one
+
+`open(path, mode='r')` (T6a) reads a file from the disk in slot 6 (ProDOS,
+through the folder's name map: docs/threadsnake-disks.md), whole, as
+text. Its bytes are a str's characters (Threadsnake's strs are bytes),
+and CR LF and a lone CR become LF, as CPython's universal newlines do.
+What differs from CPython:
+- A mode other than `'r'` or `'rt'` stops with `ValueError: Threadsnake's
+  open() only reads: mode 'w'`, before the path is looked at; CPython
+  writes or appends. Pinned by `tests/threadsnake/open_mode_dev.py`.
+- A directory is `OSError: [Errno 21] Is a directory: 'd'`, where CPython
+  raises its subclass `IsADirectoryError`. Pinned by
+  `tests/threadsnake/libs/open_dir_dev`.
+- A file of more than 64 KB (a str's most) is `MemoryError`.
+- No disk in the drive is `FileNotFoundError`, as a missing file is; a
+  read that fails after its retries is `OSError: [Errno 5]
+  Input/output error`.
+- The file object is a class of the prelude's, `TextIOWrapper`: `read`,
+  `readline`, `readlines`, iteration by lines, `close`, `closed`,
+  `name`, `mode`, and `with`. Its repr is CPython's; `type(f)` prints as
+  a class of the prelude's module; its exceptions have no `errno`,
+  `strerror` or `filename`; `encoding=`, `newline=` and the rest of
+  CPython's arguments aren't taken.
+
 ## A REPL line is at most 253 characters
 
 Palimpsest's GETLN holds 254 characters and ends a line there by itself.

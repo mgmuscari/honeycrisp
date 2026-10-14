@@ -20,6 +20,13 @@
 //! `# frames: N` raises a program's frame budget (default 3000).
 //! `# torture: skip` keeps a program out of the collect-every-allocation run.
 //! Skips, saying why, when `python3` is missing.
+//!
+//! A program with files (T6a): `tests/threadsnake/libs/CASE/main.py` and
+//! the rest of its folder. CPython runs `main.py` in that folder (`-B`: no
+//! `__pycache__` left in the tree); the IIgs gets the folder as a ProDOS
+//! disk in slot 6 (src/prodos.rs) and `main.py` in the program buffer.
+//! Its `# ...` lines are main.py's, and the deviations doc names
+//! `tests/threadsnake/libs/CASE`.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -42,7 +49,11 @@ fn python() -> Option<&'static Path> {
 }
 
 fn cpython(path: &Path) -> Option<String> {
-    let out = Command::new(python()?).arg("-I").arg(path).output().ok()?;
+    let out = if path.file_name().is_some_and(|n| n == "main.py") {
+        Command::new(python()?).args(["-B", "-E", "-s", "main.py"]).current_dir(path.parent()?).output().ok()?
+    } else {
+        Command::new(python()?).arg("-I").arg(path).output().ok()?
+    };
     let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
@@ -54,8 +65,11 @@ fn cpython(path: &Path) -> Option<String> {
     Some(s)
 }
 
-fn iigs(src: &str, frames: u64, torture: bool) -> Result<(String, u64), String> {
+fn iigs(src: &str, disk: Option<&[u8]>, frames: u64, torture: bool) -> Result<(String, u64), String> {
     let mut r = Repl::boot()?;
+    if let Some(img) = disk {
+        r.insert_disk(img)?;
+    }
     if torture {
         r.torture();
     }
@@ -89,7 +103,18 @@ fn first_difference(a: &str, b: &str) -> String {
 /// Check one program; Err describes the mismatch.
 fn check(path: &Path, deviations: &str, torture: bool) -> Result<String, String> {
     let src = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-    let name = path.file_name().unwrap().to_string_lossy().into_owned();
+    let lib = path.file_name().is_some_and(|n| n == "main.py");
+    let name = if lib {
+        format!("libs/{}", path.parent().unwrap().file_name().unwrap().to_string_lossy())
+    } else {
+        path.file_name().unwrap().to_string_lossy().into_owned()
+    };
+    let disk = if lib {
+        let nodes = honeycrisp::prodos::read_folder(path.parent().unwrap())?;
+        Some(honeycrisp::prodos::build(&nodes, "LIBS", honeycrisp::prodos::BLOCKS_140K)?)
+    } else {
+        None
+    };
     let frames = src
         .lines()
         .find_map(|l| l.trim().strip_prefix("# frames:"))
@@ -119,7 +144,7 @@ fn check(path: &Path, deviations: &str, torture: bool) -> Result<String, String>
         e
     };
     let frames = if torture { frames * 20 } else { frames };
-    let (got, used) = iigs(&src, frames, torture).map_err(|e| format!("{name}: {e}"))?;
+    let (got, used) = iigs(&src, disk.as_deref(), frames, torture).map_err(|e| format!("{name}: {e}"))?;
     let same = if deviation.is_empty() { same_output(&expected, &got) } else { got == expected };
     if !same {
         return Err(format!(
@@ -154,6 +179,8 @@ fn run_corpus(torture: bool) {
         .unwrap()
         .map(|e| e.unwrap().path())
         .filter(|p| p.extension().is_some_and(|x| x == "py"))
+        .chain(std::fs::read_dir(dir.join("tests/threadsnake/libs")).into_iter().flatten()
+            .map(|e| e.unwrap().path().join("main.py")))
         .filter(|p| !torture || !std::fs::read_to_string(p).unwrap().contains("# torture: skip"))
         .collect();
     files.sort();
@@ -504,7 +531,7 @@ fn some_syntax_errors_word_for_word() {
         ("class C:\n    return 1\n", "SyntaxError: 'return' outside function"),
         ("class C:\n    yield 1\n", "SyntaxError: 'yield' outside function"),
     ] {
-        let (got, _) = iigs(src, 300, false).unwrap();
+        let (got, _) = iigs(src, None, 300, false).unwrap();
         assert_eq!(got, format!("{line}\n"), "{src:?}");
     }
 }
@@ -599,7 +626,7 @@ fn a_chained_error_prints_one_line() {
         ("try:\n    [][1]\nexcept IndexError as e:\n    raise KeyError('k') from e\n", "KeyError: 'k'\n"),
         ("try:\n    1 // 0\nfinally:\n    print('ran')\n", "ran\nZeroDivisionError: integer division or modulo by zero\n"),
     ] {
-        let (got, _) = iigs(src, 300, false).unwrap();
+        let (got, _) = iigs(src, None, 300, false).unwrap();
         assert_eq!(got, line, "{src:?}");
     }
 }
@@ -679,6 +706,59 @@ fn many_try_statements_compile_in_linear_time() {
     let (a, b) = (frames(150), frames(300));
     eprintln!("150 trys: {a} frames, 300: {b}");
     assert!(b / a < 2.2, "150 trys: {a} frames, 300: {b}");
+}
+
+/// T6a U5 (#5.2): a disk read never hangs and always ends with the motor
+/// off. With no disk, open() is FileNotFoundError (nothing is there);
+/// with every sector of track 0 (the volume directory) unreadable, it is
+/// OSError: [Errno 5]; and after each, a loop runs as fast as on a
+/// machine that never touched the drive (the motor-detect slowdown would
+/// hold it at 1 MHz).
+#[test]
+fn a_failed_disk_read_ends_with_the_motor_off() {
+    const LOOP: &str = "i = 0\nwhile i < 10000:\n    i = i + 1\nprint(i)\n";
+    let base = {
+        let mut r = Repl::boot().unwrap();
+        r.load_program(LOOP).unwrap();
+        r.exec("run()", 2000).unwrap().frames
+    };
+    // No disk.
+    let mut r = Repl::boot().unwrap();
+    let out = r.exec("open('data.txt')", 2000).unwrap();
+    assert_eq!(out.text, "FileNotFoundError: [Errno 2] No such file or directory: 'data.txt'\n");
+    assert!(!r.m.sys.iwm.motor_on(), "the motor is off after the failed read");
+    r.load_program(LOOP).unwrap();
+    let after = r.exec("run()", 2000).unwrap();
+    assert_eq!(after.text, "10000\n");
+    assert!(after.frames <= base + 1, "the loop after a failed read: {} frames, {base} before", after.frames);
+    // Track 0's data fields corrupted: every checksum fails.
+    let nodes = vec![honeycrisp::prodos::Node::File("data.txt".into(), b"hello\n".to_vec())];
+    let img = honeycrisp::prodos::build(&nodes, "BAD", honeycrisp::prodos::BLOCKS_140K).unwrap();
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk(&img).unwrap();
+    let tr = &mut r.m.sys.iwm.disks[0].as_mut().unwrap().tracks[0];
+    let mut hits = 0;
+    for i in 0..tr.len() - 60 {
+        if tr[i] == 0xD5 && tr[i + 1] == 0xAA && tr[i + 2] == 0xAD {
+            tr[i + 3 + 40] = if tr[i + 3 + 40] == 0x96 { 0x97 } else { 0x96 };
+            hits += 1;
+        }
+    }
+    assert_eq!(hits, 16, "every sector of track 0");
+    let out = r.exec("open('data.txt')", 4000).unwrap();
+    assert_eq!(out.text, "OSError: [Errno 5] Input/output error\n");
+    assert!(!r.m.sys.iwm.motor_on(), "the motor is off after the failed read");
+    r.load_program(LOOP).unwrap();
+    let after = r.exec("run()", 2000).unwrap();
+    assert!(after.frames <= base + 1, "the loop after a failed read: {} frames, {base} before", after.frames);
+    // And a good read, the same.
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk(&img).unwrap();
+    assert_eq!(r.exec("print(open('data.txt').read())", 2000).unwrap().text, "hello\n\n");
+    assert!(!r.m.sys.iwm.motor_on(), "the motor is off after the read");
+    r.load_program(LOOP).unwrap();
+    let after = r.exec("run()", 2000).unwrap();
+    assert!(after.frames <= base + 1, "the loop after a read: {} frames, {base} before", after.frames);
 }
 
 /// T6a U3c: run() makes a new __main__, which may take the old one's

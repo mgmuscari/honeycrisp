@@ -21,6 +21,8 @@ BR_RDKEY = br_rdkey & $FFFF
 BR_GETLN = br_getln & $FFFF
 BR_RAMSIZE = br_ramsize & $FFFF
 BR_GETLNP = br_getlnp & $FFFF
+BR_RDBLK = br_rdblk & $FFFF
+BR_PDOFF = br_pdoff & $FFFF
 
         .org $FFF000
 
@@ -61,6 +63,18 @@ br_getlnp:                      ; GETLN at the REPL's prompt (br_atline)
         rep #$30
         sta f:br_a
         lda #$0008
+        bra br_go
+br_rdblk:                       ; ProDOS block A into PD_BUF: A = 0, or the
+        php                     ; ProDOS error (rdblk, T6a U5)
+        rep #$30
+        sta f:br_a
+        lda #$000A
+        bra br_go
+br_pdoff:                       ; the drive's motor off (pd_off)
+        php
+        rep #$30
+        sta f:br_a
+        lda #$000C
 ; A16 I16 here; the caller's P is on the stack.
 br_go:  sta f:br_fn
         phy
@@ -103,7 +117,7 @@ br_go:  sta f:br_fn
         lda f:br_a
         plp
         rtl
-br_tab: .word cout, rdkey, getln1, br_banks, br_atline
+br_tab: .word cout, rdkey, getln1, br_banks, br_atline, rdblk, pd_off
 
 ; GETLN for the REPL (Threadsnake's ts_repl): while it waits for a key, the
 ; Pythia card in slot 4 may ask for its driver (ATTACH, mailbox #54).
@@ -422,6 +436,275 @@ rh_keep:
         bcs @x
         inc rh_count
 @x:     ldx rh_r
+        rts
+
+; ---- ProDOS blocks from the 5.25" drive (T6a U5) ---------------------------
+; rdblk: the ProDOS block br_a from slot 6 drive 1 into PD_BUF (bank 0):
+; the motor on (if it was off: a spin-up wait), a seek, the block's two
+; sectors (ProDOS's skew: block k of a track is physical sectors 4k and
+; 4k+2, or 4(k-4)+1 and 4(k-4)+3 from k = 4). A = 0, or ProDOS's error:
+; $27 (I/O: a sector unread after PD_TRIES checksums or PD_FIELDS address
+; fields), $28 (no disk: no address field within the search's budget) or
+; $2D (a block past the disk). The motor stays on for the next block;
+; pd_off, the one way it goes off, is the caller's to call when it is
+; done, and repl.s ts_clear_native's when an error leaves a read (#5.2:
+; the motor-detect slowdown would hold the CPU at 1 MHz). The IWM's
+; motor-off timer is off meanwhile, so off is at once.
+; Palimpsest's readsec is untouched (the slot 6 boot's, a loop that never
+; returns): this shares its data-field search (find_data), its inverse
+; GCR table (gcr_inv) and its recal, and has its own bounded address
+; search. Interrupts are off for the nibble loops.
+; Emulation mode, A8 X8, D = 0, DBR = 0.
+PD_BUF   = $6C00            ; the block (512 bytes)
+pd_aux   = $6B00            ; the 86 two-bit groups of a sector
+pd_ht    = $6A10            ; the head's half track ($FF: not known)
+pd_tgt   = $6A11            ; the half track wanted
+pd_want  = $6A12            ; the physical sector wanted
+pd_try   = $6A13            ; checksums left for it
+pd_blo   = $6A14            ; the block (low, high)
+pd_bhi   = $6A15
+pd_trk   = $6A16            ; the address field's track and sector
+pd_sec   = $6A17
+pd_half  = $6A18            ; which half of the block (0, 1)
+pd_err   = $6A19
+pd_on    = $6A1A            ; PD_ON: the motor is on (rdblk); else off
+PD_ON    = $A5
+pd_fld   = $6A1B            ; address fields left for the sector
+PD_TRIES = 32
+PD_FIELDS = 200             ; (12 revolutions' worth)
+PD_POLLS = 140              ; the address search's budget: 140 * 256 polls
+                            ; of the data register (two revolutions and more)
+        .assert rh_ag + 2 <= pd_ht && pd_fld < pd_aux && pd_aux + 86 <= PD_BUF, "the disk's state in bank 0"
+rdblk:  php
+        sei
+        lda br_a
+        sta pd_blo
+        lda br_a+1
+        sta pd_bhi
+        ldx #$60
+        lda pd_on
+        cmp #PD_ON
+        beq @on
+        lda $C08D,x             ; IWM mode: the motor-off timer off (Q6H,
+        lda #$04                ; Q7H, a write with the motor off)
+        sta $C08F,x
+        lda $C08E,x             ; (Q7L)
+        lda $C08C,x             ; (Q6L)
+        lda $C08A,x             ; drive 1
+        lda $C089,x             ; motor on
+        lda #PD_ON
+        sta pd_on
+        lda #$FF                ; spin up (about 130 ms)
+        jsr wait
+        lda #$FF
+        jsr wait
+        ldx #$60
+@on:    lda $C08E,x             ; read mode
+        lda pd_bhi              ; a block past a 5.25" disk (280)
+        cmp #>280
+        bcc @in
+        bne @past
+        lda pd_blo
+        cmp #<280
+        bcc @in
+@past:  lda #$2D
+        bra @out
+@in:    lda pd_blo              ; the track: block / 8, as a half track
+        lsr pd_bhi
+        ror a
+        lsr a
+        lsr a
+        asl a
+        sta pd_tgt
+        stz pd_half
+        lda #<PD_BUF
+        sta bufl
+        lda #>PD_BUF
+        sta bufh
+@half:  lda pd_blo              ; the physical sector: k = block & 7
+        and #$07
+        asl a                   ; 4k (k < 4) / 4(k - 4) + 1
+        asl a
+        cmp #$10
+        bcc @lo
+        sbc #$0F
+@lo:    ldx pd_half             ; the second half: + 2
+        beq @w
+        clc
+        adc #$02
+@w:     sta pd_want
+        jsr pd_sector
+        bcs @out
+        inc bufh
+        inc pd_half
+        lda pd_half
+        cmp #2
+        bcc @half
+        lda #$00
+@out:   plp
+        rts
+
+; The motor off, at once, and the IWM's mode back (the one way off).
+pd_off: lda pd_on
+        cmp #PD_ON
+        bne @x
+        ldx #$60
+        lda $C088,x
+        lda $C08D,x
+        lda #$00
+        sta $C08F,x
+        lda $C08E,x
+        lda $C08C,x
+        stz pd_on
+@x:     rts
+
+; Sector pd_want of track pd_tgt into (bufl): carry clear; carry set, A =
+; the error, when it can't.
+pd_sector:
+        lda #PD_TRIES
+        sta pd_try
+        lda #PD_FIELDS
+        sta pd_fld
+@seek:  lda pd_ht               ; where the head is, if known
+        cmp #$FF
+        bne @known
+        jsr recal               ; (palimpsest.s: to track 0)
+        stz pd_ht
+@known: jsr pd_seek
+@try:   jsr pd_addr
+        bcs @nodisk
+        lda pd_trk              ; on the wrong track: find it again
+        asl a
+        cmp pd_tgt
+        beq @trk
+        lda #$FF
+        sta pd_ht
+        dec pd_try
+        bne @seek
+        bra @io
+@trk:   lda pd_sec
+        cmp pd_want
+        beq @hit
+        dec pd_fld              ; (a sector that never comes: bounded)
+        bne @try
+        bra @io
+@hit:
+        jsr find_data           ; (palimpsest.s: within a few nibbles)
+        bcs @bad
+        ldy #$00                ; 86 two-bit groups, then 256 six-bit
+        tya                     ; values, then the checksum (readsec's)
+@aux:   ldx iwmdata
+        bpl @aux
+        eor gcr_inv,x
+        sta pd_aux,y
+        iny
+        cpy #86
+        bne @aux
+        ldy #$00
+@main:  ldx iwmdata
+        bpl @main
+        eor gcr_inv,x
+        sta (bufl),y
+        iny
+        bne @main
+@ck:    ldx iwmdata
+        bpl @ck
+        eor gcr_inv,x
+        bne @bad
+        ldx #$00                ; the two-bit groups merged back in
+@merge: lda (bufl),y
+        lsr pd_aux,x
+        rol a
+        lsr pd_aux,x
+        rol a
+        sta (bufl),y
+        inx
+        cpx #86
+        bne @next
+        ldx #$00
+@next:  iny
+        bne @merge
+        clc
+        rts
+@bad:   dec pd_try
+        bne @try
+@io:    lda #$27
+        sec
+        rts
+@nodisk:
+        lda #$28
+        sec
+        rts
+
+; Step the head from pd_ht to pd_tgt, a half track at a time.
+pd_seek:
+@l:     lda pd_ht
+        cmp pd_tgt
+        beq @x
+        bcc @up
+        dec a
+        bra @go
+@up:    inc a
+@go:    sta pd_ht
+        and #$03
+        asl a
+        ora #$60
+        tax
+        lda $C081,x             ; that phase on
+        lda #$20
+        jsr wait
+        lda pd_ht
+        and #$03
+        asl a
+        ora #$60
+        tax
+        lda $C080,x             ; and off
+        bra @l
+@x:     ldx #$60
+        rts
+
+; The next address field: carry clear, its track and sector in pd_trk,
+; pd_sec; carry set when none comes within PD_POLLS * 256 looks at the
+; data register (no disk). Each nibble is 32 cycles at 1 MHz: the loops
+; stay short.
+pd_addr:
+        ldx #$00
+        ldy #PD_POLLS
+@d5:    dex
+        bne @r
+        dey
+        beq @none
+@r:     lda iwmdata
+        bpl @d5
+@isd5:  cmp #$D5
+        bne @d5
+@aa:    lda iwmdata
+        bpl @aa
+        cmp #$AA
+        bne @isd5
+@t96:   lda iwmdata
+        bpl @t96
+        cmp #$96
+        bne @isd5
+        jsr pd_44               ; the volume, the track, the sector
+        jsr pd_44
+        sta pd_trk
+        jsr pd_44
+        sta pd_sec
+        clc
+        rts
+@none:  sec
+        rts
+; A = the next 4-and-4 byte.
+pd_44:
+@a:     lda iwmdata
+        bpl @a
+        sec
+        rol a
+        sta tmp
+@b:     lda iwmdata
+        bpl @b
+        and tmp
         rts
 
 ; The banner's last line (palimpsest.s; the 128 KB build has its own).

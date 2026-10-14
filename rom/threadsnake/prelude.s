@@ -95,6 +95,7 @@ gl_src:
         .word gl_hmap & $FFFF, gl_hset & $FFFF
         .word gl_raise & $FFFF
         .word gl_pmod & $FFFF, gl_pformat & $FFFF, gl_ascii & $FFFF
+        .word gl_open & $FFFF
         .assert * - gl_src = (PL_LAST + 1 - PL_VIA) * 2, "a generator helper without its source"
 gl_pmod:                        ; (T5 U5: str % args when a value's str(),
         .byte "def <pmod>(f, v):",10 ; repr() or ascii() must run code: the
@@ -169,6 +170,15 @@ gl_pformat:                     ; (T5 U5: str.format when a field's value,
         .byte "\t\t\to.append(format(x, p))",10
         .byte "\t\treturn ''.join(o)",10
         .byte "\treturn r(s, 2)",10
+        .byte 0
+gl_open:                        ; (T6a U5: open(path, mode). Its file
+        .byte "def <open>(a):",10       ; object's class is compiled the first
+        .byte "\tpath, mode = a",10      ; time, into the prelude's module, from
+        .byte "\tif mode != 'r' and mode != 'rt':",10 ; prodos.s's source;
+        .byte "\t\traise ValueError(\"Threadsnake's open() only reads: mode \" + repr(mode))",10
+        .byte "\tif 'TextIOWrapper' not in globals():",10 ; the file's text is
+        .byte "\t\texec(<filesrc>())",10  ; read whole, <fread>)
+        .byte "\treturn TextIOWrapper(<fread>(path), path, mode)",10
         .byte 0
 gl_ascii:                       ; (T5 U5: ascii() of a container holding
         .byte "def <ascii>(x):",10 ; an instance)

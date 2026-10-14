@@ -340,6 +340,7 @@ bi_compile:
         sta f:cp_gd
         sta f:cp_gd+2
         jmp fc_p0_r0
+        .align 4                ; (a cell: its low bits 00)
 s_pyname: NAMESTR 8, "<pythia>"     ; (the driver's module's name, T6a U2)
 s_mexec: .byte 4,"exec"
 s_meval: .byte 4,"eval"
