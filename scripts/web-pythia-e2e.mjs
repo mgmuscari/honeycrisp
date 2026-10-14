@@ -78,6 +78,14 @@ const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: t
 const cdp = (method, params) => send(method, params, sessionId);
 const urls = [];
 listeners.push((m) => { if (m.method === "Network.requestWillBeSent") urls.push(m.params.request.url); });
+// Leave-page prompts: recorded, and answered by `stay` (true: stay on the page).
+const dialogs = [];
+let stay = false;
+listeners.push((m) => {
+  if (m.method !== "Page.javascriptDialogOpening") return;
+  dialogs.push(m.params.type);
+  cdp("Page.handleJavaScriptDialog", { accept: !stay }).catch(() => {});
+});
 await cdp("Network.enable");
 await cdp("Page.enable");
 await cdp("Runtime.enable");
@@ -168,6 +176,27 @@ try {
   check("run 1 is done", s1 === "done: It printed 42.", s1);
   const log = await page$(`async () => [...document.querySelectorAll("#pythia-log .line")].map((l) => l.textContent || [...l.querySelectorAll(".t")].map((t) => t.dataset.text).join(" "))`);
   check("the log shows the agent acting", log.some((l) => l.includes("exec")), JSON.stringify(log.slice(-8)));
+
+  // A key typed for one endpoint is cleared when the endpoint's origin
+  // changes in the same dialog, so it can't be saved with the new one.
+  await page$(`async () => e2e.act("pythia-settings")`);
+  await until("the settings dialog", `() => e2e.dialogOpen()`);
+  const cleared = await page$(`async (url) => {
+    e2e.field("API key", "sk-typed-for-the-mock");
+    e2e.field("URL", url);
+    const v = document.querySelector('#dialog input[aria-label="API key"]').value;
+    e2e.button("Cancel");
+    return v;
+  }`, other.url);
+  check("a change of endpoint origin clears the key field", cleared === "", JSON.stringify(cleared));
+
+  // Unsaved runs: leaving the page asks first, and staying keeps the machine.
+  stay = true;
+  await cdp("Page.reload").catch(() => {});
+  await waitFor("the leave-page prompt", () => dialogs.includes("beforeunload"), 5_000).catch(() => {});
+  stay = false;
+  check("with unsaved runs, a reload asks before leaving", dialogs.includes("beforeunload"), JSON.stringify(dialogs));
+  check("and staying keeps the machine running", await page$(`async () => window.honeycrisp.running`));
 
   // 3. Run again; KILL during the (held) model call.
   const before = mock.requests.length;

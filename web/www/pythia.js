@@ -117,6 +117,19 @@ export class Keyring {
   }
 }
 
+/** Whether two endpoint URLs share an origin (a key's binding). */
+export function sameOrigin(a, b) {
+  const o = originOf(a);
+  return !!o && o === originOf(b);
+}
+
+/** The key field's placeholder for `endpoint`: never the key itself. */
+export function keyHint(ring, endpoint) {
+  if (ring.keyFor(endpoint)) return "a key is set (blank keeps it)";
+  const local = LOCAL.has((() => { try { return new URL(endpoint.trim()).hostname; } catch { return ""; } })());
+  return local ? "none (a local server may need none)" : "paste your key";
+}
+
 /** A model call's fetch options: the core's body as is, the key only for
  *  its own origin, no cookies, no referrer, no redirects, no cache. */
 export function requestInit(body, ring, endpoint, signal) {
@@ -216,6 +229,9 @@ export class Runs {
   }
   text() { return this.parts.join(""); }
   count() { return this.runs; }
+  /** Saved as far as here: leaving the page then loses nothing. */
+  markSaved() { this.saved = this.parts.length; }
+  unsaved() { return this.parts.length > (this.saved ?? 0); }
 }
 
 export function runsFileName(d = new Date()) {

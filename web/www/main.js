@@ -686,10 +686,18 @@ function pythiaKill() {
   pythiaDrain();
 }
 
+// Leaving the page (a reload, a stray F5 off the screen) asks first while
+// runs aren't saved or an agent is running: the runs live only in this tab.
+addEventListener("beforeunload", (e) => {
+  if (emu && card) pythiaDrain();
+  if (runs.unsaved() || emu?.agent_running?.()) e.preventDefault();
+});
+
 function pythiaSave() {
   if (emu && card) pythiaDrain();
   if (!runs.count()) return note("No runs logged yet.");
   download(pythia.runsFileName(), new TextEncoder().encode(runs.text()));
+  runs.markSaved();
 }
 
 /** A text field, labelled. */
@@ -704,13 +712,22 @@ async function pythiaSettings() {
   const saved = await ui.dialog((inner, done) => {
     const url = textField("URL", d.endpoint);
     const model = textField("Model", d.model);
-    const held = ring.keyFor(d.endpoint);
-    const key = textField("API key", "", { type: "password", placeholder: held ? "a key is set (blank keeps it)" : "none (a local server)", autocomplete: "new-password" });
+    const key = textField("API key", "", { type: "password", placeholder: pythia.keyHint(ring, d.endpoint), autocomplete: "new-password" });
+    // A key typed for one endpoint is never saved with another: a change of
+    // origin (the preset or the URL) clears the field.
+    let shown = d.endpoint;
+    const retargeted = () => {
+      if (!pythia.sameOrigin(shown, url.input.value)) key.input.value = "";
+      shown = url.input.value;
+      key.input.placeholder = pythia.keyHint(ring, shown);
+    };
+    url.input.addEventListener("input", retargeted);
     let remember = ring.remembered();
     const preset = ui.popup([["openrouter", "OpenRouter"], ["custom", "Custom URL..."]], d.preset, (v) => {
       d.preset = v;
       if (v === "openrouter") { url.input.value = pythia.OPENROUTER.url; if (!model.input.value.trim()) model.input.value = pythia.OPENROUTER.model; }
       url.input.readOnly = v === "openrouter";
+      retargeted();
       if (v === "custom") url.input.focus();
     }, "Endpoint");
     url.input.readOnly = d.preset === "openrouter";
@@ -744,7 +761,7 @@ async function pythiaSettings() {
           ui.el("fieldset", {}, ui.el("legend", {}, ui.t("Key")), key.row,
             ui.check("Remember on this device", remember, (on) => { remember = on; }),
             ui.el("p", { class: "note" }, ui.t("Stored unencrypted in this browser. It goes to this endpoint only.")),
-            ui.el("div", { class: "row" }, ui.button("Forget Key", () => { ring.forget(); remember = false; key.input.placeholder = "none (a local server)"; note("Key forgotten."); })))),
+            ui.el("div", { class: "row" }, ui.button("Forget Key", () => { ring.forget(); remember = false; key.input.placeholder = pythia.keyHint(ring, url.input.value); note("Key forgotten."); })))),
         ui.el("div", {},
           ui.el("fieldset", {}, ui.el("legend", {}, ui.t("Parameters (off: the provider's)")), params),
           ui.el("fieldset", {}, ui.el("legend", {}, ui.t("Agent")), ui.el("div", { class: "row" }, ui.t("Reasoning"), reasoning), steps.row, user.row))),

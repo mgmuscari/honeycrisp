@@ -175,3 +175,30 @@ test("a late end from an old call never ends a new call that reuses its id", asy
   await second;
 });
 
+
+test("runs not yet saved are known, so leaving the page can ask first", () => {
+  const runs = new P.Runs();
+  assert.equal(runs.unsaved(), false);
+  runs.add('{"type":"start","run":"a"}\n');
+  assert.equal(runs.unsaved(), true);
+  runs.markSaved();
+  assert.equal(runs.unsaved(), false);
+  runs.add('{"type":"call","run":"a"}\n');
+  assert.equal(runs.unsaved(), true, "a line added since the save counts too");
+});
+
+test("the key field's hint fits the endpoint", () => {
+  const ring = new P.Keyring(memoryStorage());
+  assert.match(P.keyHint(ring, "https://openrouter.ai/api/v1"), /paste/i, "a hosted endpoint wants a key");
+  assert.match(P.keyHint(ring, "http://localhost:8080/v1"), /none/i, "a local one may not");
+  ring.set(KEY, "https://openrouter.ai/api/v1", false);
+  assert.match(P.keyHint(ring, "https://openrouter.ai/api/v1"), /is set/);
+  assert.ok(!P.keyHint(ring, "https://openrouter.ai/api/v1").includes(KEY));
+  assert.match(P.keyHint(ring, "https://other.example/v1"), /paste/i, "not for another origin");
+});
+
+test("a change of endpoint origin is told apart from an edit within one", () => {
+  assert.equal(P.sameOrigin("https://openrouter.ai/api/v1", "https://openrouter.ai/api/v2"), true);
+  assert.equal(P.sameOrigin("https://openrouter.ai/api/v1", "http://127.0.0.1:9/v1"), false);
+  assert.equal(P.sameOrigin("https://openrouter.ai/api/v1", "not a url"), false);
+});
