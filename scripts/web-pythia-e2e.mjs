@@ -50,7 +50,7 @@ const other = await mockOpenAI({ origin, script: [reply("done", ["Answered by th
 const profile = mkdtempSync(join(tmpdir(), "honeycrisp-e2e-"));
 const downloads = join(profile, "downloads");
 const chrome = spawn(CHROME, ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run",
-  "--no-default-browser-check", "--disable-gpu", "--autoplay-policy=no-user-gesture-required", "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
+  "--no-default-browser-check", "--disable-gpu", "--mute-audio", "--autoplay-policy=no-user-gesture-required", "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
 // Never hang, never leave a browser behind.
 process.on("exit", () => chrome.kill("SIGKILL"));
 setTimeout(() => { console.log("FAIL the whole run took over 8 minutes"); process.exit(1); }, 8 * 60_000).unref();
