@@ -132,8 +132,10 @@ dn_icls:
         lda [t0]
         and #$00FF
         cmp #TY_INST
+        beq @i
+        cmp #TY_EXC             ; (an exception of a class's own: U15)
         bne @no
-        ldy #IN_CLASS+2
+@i:     ldy #IN_CLASS+2
         lda [t0],y
         beq @no
         tax
@@ -744,6 +746,14 @@ dn_strof:
         lda #DN_STR-DN_FWD
         jsr dn_findt
         bcs @got
+        lda 3,s                 ; (an exception: BaseException's __str__
+        sta p2+2                ; stands before any __repr__, U15)
+        lda 1,s
+        sta p2
+        lda [p2]
+        and #$00FF
+        cmp #TY_EXC
+        beq @no
 @repr:  lda #DN_REPR-DN_FWD
         jsr dn_findt
         bcc @no
@@ -1665,13 +1675,11 @@ dn_iterret:
 dn_stopnext:
         pha
         lda f:ex_cur
-        sta t0
+        sta p2
         lda f:ex_cur+2
-        sta t0+2
-        ldy #EX_CLASS
-        lda [t0],y
+        sta p2+2
         ldx #C_EXC+4*EX_STOP
-        jsr ex_subclass
+        jsr ex_isa              ; (exc.s: a class under it too, #8.4)
         bcs @stop
         pla
         clc

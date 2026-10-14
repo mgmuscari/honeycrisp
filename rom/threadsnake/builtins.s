@@ -36,6 +36,7 @@ bi_table:
         .word bxv_objeq & $FFFF, bxv_objne & $FFFF, bxv_objrepr & $FFFF, bxv_objstr & $FFFF
         .word bxv_rset & $FFFF, bxv_callable & $FFFF
         .word bxv_ht & $FFFF, bxv_objhash & $FFFF
+        .word bxv_excinit & $FFFF, bxv_excstr & $FFFF ; (exc.s)
         .assert * - bi_table = BI_N * 2, "a builtin without a routine"
 ; Per builtin: 1 when it takes keyword arguments (methods.s kw_get).
 bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
@@ -52,6 +53,7 @@ bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
         .byte 0, 0, 0, 0        ; <objeq> .. <objstr>
         .byte 0, 0              ; <rset>, callable
         .byte 0, 0              ; <ht>, <objhash>
+        .byte 0, 0              ; <excinit>, <excstr>
         .assert * - bi_kwok = BI_N, "a builtin without its keyword flag"
 
 
@@ -273,7 +275,7 @@ bi_str: lda bi_argc
         jsr str_t0
         bcs @same
         jsr ts_type             ; an instance: its __str__ (or __repr__),
-        cmp #TY_INST            ; tail-called (dunders.s, U9)
+        jsr ty_inst             ; tail-called (dunders.s, U9)
         bne @nat
         lda #FRK_STR
         jsl dn_strof_l
@@ -675,8 +677,8 @@ ts_typecell:
         bra @r
 @nb0:   lda #TY_BOUND
 @nb:
-        cmp #TY_EXC
-        beq @exc
+        cmp #TY_EXC             ; an exception: its class, as an
+        beq @inst               ; instance's (EX_CLASS = IN_CLASS, U15)
         cmp #TY_ITER
         beq @iter
         cmp #TY_GEN
@@ -701,9 +703,6 @@ ts_typecell:
         asl a
         asl a
         adc #C_TYPEX
-        bra @r
-@exc:   ldy #EX_CLASS           ; an exception: its class
-        lda [p2],y
         bra @r
 @inst:  ldy #IN_CLASS+2         ; an instance: its class
         lda [p2],y
@@ -972,6 +971,7 @@ is_types:
         .byte 0, 0, 0, 0        ; <objeq> .. <objstr>
         .byte 0, 0              ; <rset>, callable
         .byte 0, 0              ; <ht>, <objhash>
+        .byte 0, 0              ; <excinit>, <excstr>
         .assert * - is_types = BI_N, "a builtin without its isinstance type"
 
 ; repr(x): a new str of what printing x's repr prints. restartable, as
@@ -980,7 +980,7 @@ bi_repr:
         jsr bi_one
         jsr bi_arg0
         jsr ts_type             ; an instance: its __repr__, tail-called
-        cmp #TY_INST            ; (dunders.s, U9)
+        jsr ty_inst             ; (dunders.s, U9)
         bne @nat
         lda #FRK_REPR
         jsl dn_strof_l

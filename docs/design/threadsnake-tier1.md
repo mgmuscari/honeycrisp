@@ -1515,6 +1515,48 @@ the lead.
   - RED: `exc_subclass.py`, with #8.4's pin: `class S(StopIteration)`
     raised from `__next__` ends a for loop, and inside a generator
     becomes RuntimeError.
+- **U15a, as built** (#56 splits U15: the instance gates, `raise C` by
+  REDO and the dunders are U15b):
+  - An exception's EX_CLASS and its new EX_DICT sit where an instance's
+    IN_CLASS and IN_DICT do (asserted), so classes.s's instance code
+    reads both alike. EX_CLASS is 32 bits: a C_EXC cell or a TY_CLASS.
+  - A class with an exception class among its bases (`cl_isexc`: a C_EXC
+    cell in its MRO) makes a TY_EXC when called (`cl_excargs`: args the
+    call's positional ones, as BaseException's `__new__`), then runs its
+    own `__init__` as an instance's (FRK_INIT). `super().__init__(...)`
+    and `super().__str__()` reach `<excinit>` and `<excstr>`
+    (`cl_superfind` at an exception cell; `ex_mattr`); `__repr__` is
+    `<objrepr>`, which prints an exception as BaseException's does.
+  - #19: a builtin base's MRO is its cl_bparent chain (`cl_cellmro`); every
+    MRO walk already skips cells (`cl_findk`, `cl_fresh`, `cl_superfind`).
+  - The accessors: `ex_isa` (exc.s, `ex_isa_l` from $FE) is the one
+    "under builtin class X" test: a cell walks ex_parent, a class's own
+    looks for X in its MRO. The identity tests (#8.4: StopIteration in
+    `dn_stopnext`, `gen_raised` and `.value`, GeneratorExit, KeyError's
+    repr, MemoryError, KeyboardInterrupt, TimeoutError in unwind.s and
+    pause.s) all go through it, so a heap class's low word can never
+    match a cell by accident. A builtin class meets a leaf X (one
+    `ex_kids` doesn't mark) by one compare, and unwind.s's
+    `ex_curisa` makes that compare in $FE: every raise asks MemoryError
+    and KeyboardInterrupt, and through the veneer raise_keyerror cost
+    223 frames; now 214 (U14c 212; the last 2 not traced).
+    `ex_putname`/`ex_putqual` print the name.
+    `ex_match` checks each class with `ex_valid` and matches with
+    `cl_isa`; the CATCH filter tests each builtin class in a heap class's
+    MRO.
+  - The uncaught line is the class's `__qualname__` (CPython 3.13 prints
+    `E: msg` and `f.<locals>.E: msg`, no `__main__.`: the plan's
+    `__main__.E` was wrong).
+  - Attributes: `ex_getattr` serves the data fields, then `cl_instattr`
+    (its dict, its class's MRO, BaseException's three, object's).
+    `ts_setattr`/`ts_delattr` take any exception (a builtin one's dict
+    too); its own fields are loud (`ex_nofield`, a deviation).
+  - `str()`/`repr()` treat one as an instance (`ty_inst`, containers.s:
+    the same 3 bytes as the `cmp` it replaces); printing asks
+    `ex_pneed` for `__str__` (or `__repr__`) alone, since
+    BaseException's own stands before any other.
+  - Loud until U15b: `raise C` when C has an `__init__` of its own, and
+    an exception class with another dunder in its MRO (`cl_excdn`).
 - **U16. `with`.**
   - `with a as x, b:` compiles on trys.s's machinery. A new BEFORE_WITH
     loads `__exit__` and runs `__enter__` (plain kind).

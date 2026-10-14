@@ -230,6 +230,10 @@ bi_mkclass:
         lda p2
         cmp #C_BUILTIN+4*BI_OBJECT
         beq @b
+        cmp #C_EXC              ; an exception class (U15)
+        bcc @bad
+        cmp #C_EXC+EX_N*4
+        bcc @b
 @bad:   ldx #ec_clsbase & $FFFF
         jml ts_raise_fc_l
 @heap:  sta p2+2
@@ -343,6 +347,8 @@ bi_mkclass:
         jsr fc_hd_t1_class      ; (its properties named: #33.1)
         lda #1
         jsr cl_dictprop
+        jsr fc_hd_t1_class
+        jsr cl_excdn            ; (U15a: loud until U15b)
         jsr fc_hd_t1_class
         lda t1                  ; r0 = the class
         sta r0
@@ -580,12 +586,16 @@ cl_dupbase:
         jsr cl_putcls
         jml ts_err_end_l
 
-; Print the name of the class (or object) p2.
+; Print the name of the class (or object, or an exception class) p2.
 ; Entry A16 I16; exit A16 I16. A, X, Y, t0, p2 clobbered.
 cl_putcls:
         lda p2+2
         bne @heap
-        ldx #ec_object & $FFFF
+        lda p2
+        cmp #C_EXC
+        bcc @obj
+        jmp ex_putcname         ; (exc.s)
+@obj:   ldx #ec_object & $FFFF
         jsl ts_puts_fc
         rts
 @heap:  ldy #CL_NAME
@@ -641,14 +651,7 @@ cl_c3:
         lda [t1],y
         sta t2+2
         bne @cls
-        lda #1                  ; object: (object,)
-        jsl tp_new_l
-        lda #C_BUILTIN+4*BI_OBJECT
-        ldy #8
-        sta [p0],y
-        lda #$0000
-        ldy #10
-        sta [p0],y
+        jsr cl_cellmro          ; a builtin: its chain (object's: (object,))
         lda p0
         sta t2
         lda p0+2
@@ -772,6 +775,33 @@ cl_c3:
         sta p0+2
         jsr fc_drop             ; (R and T: the caller stores R at once)
         jmp fc_drop
+
+; p0 = the MRO of the builtin type t2 (a cell): it, then each base
+; cl_bparent names (#19.1: ValueError's is ValueError, Exception,
+; BaseException, object).
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+cl_cellmro:
+        lda t2
+        ldy #$0000
+@n:     iny
+        jsr cl_bparent
+        bne @n
+        tya
+        jsl tp_new_l
+        lda t2
+        ldy #8
+@f:     sta [p0],y
+        tax
+        lda #$0000
+        iny
+        iny
+        sta [p0],y
+        iny
+        iny
+        txa
+        jsr cl_bparent
+        bne @f
+        rts
 
 ; t0 = the class, t1 = its bases.
 ; Entry A16 I16; exit A16 I16. A, Y clobbered.
@@ -1540,9 +1570,13 @@ cl_field:
 cl_setattr:
         lda [t0]
         and #$00FF
-        cmp #TY_INST
+        cmp #TY_EXC             ; an exception: into its dict, but its own
+        bne @ne                 ; fields (U15)
+        jsr ex_nofield
+        bra @in
+@ne:    cmp #TY_INST
         bne @cls
-        jmp cl_isetattr
+@in:    jmp cl_isetattr
 @cls:   jsr cl_field
         bcs @f
         jmp @ns
@@ -1700,9 +1734,13 @@ cl_namestr:
 cl_delattr:
         lda [t0]
         and #$00FF
-        cmp #TY_INST
+        cmp #TY_EXC             ; (as cl_setattr's)
+        bne @ne
+        jsr ex_nofield
+        bra @in
+@ne:    cmp #TY_INST
         bne @cls
-        jmp cl_idelattr
+@in:    jmp cl_idelattr
 @cls:   jsr cl_field
         bcc @nf
         cpy #CL_MRO
@@ -1778,18 +1816,17 @@ cl_delattr:
 ; Carry clear and r0 = the instance when there is none (no arguments,
 ; then: CPython's "C() takes no arguments").
 cl_call:
-        lda #IN_SIZE
+        jsr cl_callee           ; an exception class's: an exception, its
+        jsr cl_isexc            ; args the call's (U15)
+        bcc @inst
+        lda bi_argc
+        ldx #0
+        jsr cl_excargs
+        bra @made
+@inst:  lda #IN_SIZE
         ldx #TY_INST
-        jsl ts_alloc_l          ; (a collection clobbers t0: the class is
-        lda f:bi_base           ; in the callee's slot)
-        sta p2
-        lda f:bi_base+2
-        sta p2+2
-        lda [p2]
-        sta t0
-        ldy #2
-        lda [p2],y
-        sta t0+2
+        jsl ts_alloc_l
+        jsr cl_callee
         ldy #IN_CLASS
         lda t0
         sta [p0],y
@@ -1803,7 +1840,7 @@ cl_call:
         iny
         iny
         sta [p0],y
-        lda f:bi_base           ; the instance in the callee's slot (the
+@made:  lda f:bi_base           ; the instance in the callee's slot (the
         sta p2                  ; class: reached through it)
         lda f:bi_base+2
         sta p2+2
@@ -1828,7 +1865,14 @@ cl_call:
         sta r0
         pla
         sta r0+2
-        lda bi_argc             ; none: no arguments
+        lda [r0]                ; none: an exception takes any arguments
+        and #$00FF              ; but keywords (BaseException's)
+        cmp #TY_EXC
+        bne @ne
+        lda f:bi_kwc
+        beq @x
+        jmp cl_nokw
+@ne:    lda bi_argc             ; an instance no arguments
         ora f:bi_kwc
         beq @x
         jmp cl_noargs
@@ -2012,16 +2056,197 @@ cl_isfunc:
 @y:     sec
         rts
 
-; TypeError: C() takes no arguments (the instance r0's class). Never
-; returns.
+; TypeError: C() takes no arguments (the instance r0's class); cl_nokw:
+; C() takes no keyword arguments (U15). Never returns.
 cl_noargs:
-        jsl ts_err_begin_l
-        ldx #ec_typeerr & $FFFF
-        jsl ts_puts_fc
-        jsr cl_putname
+        jsr cl_cnot
         ldx #ec_noargs & $FFFF
         jsl ts_puts_fc
         jml ts_err_end_l
+cl_nokw:
+        jsr cl_cnot
+        ldx #ec_nokwc & $FFFF
+        jsl ts_puts_fc
+        jml ts_err_end_l
+cl_cnot:
+        jsl ts_err_begin_l
+        ldx #ec_typeerr & $FFFF
+        jsl ts_puts_fc
+        jmp cl_putname
+
+; U15a: an exception class t1 whose MRO has a dunder other than __init__,
+; __str__ and __repr__ is a TypeError until U15b runs them (loud, never
+; ignored). Anything else: nothing.
+; Entry A16 I16; exit A16 I16 (or never). Everything but the VM registers
+; clobbered.
+cl_excdn:
+        lda t1
+        sta p2
+        sta p1
+        lda t1+2
+        sta p2+2
+        sta p1+2
+        jsr cl_isexc
+        bcc @x
+        jsr cl_fresh
+        ldy #CL_DMASK
+        lda [p1],y
+        bne @no
+        iny
+        iny
+        lda [p1],y
+        and #$FFFF-$0001-DM_RAWKEY ; (bit 16: __str__, __repr__)
+        bne @no
+@x:     rts
+@no:    ldx #ec_excdn & $FFFF
+        jml ts_raise_fc_l
+
+; t0 = p2 = the class in the callee's slot (bi_base).
+; Entry A16 I16; exit A16 I16. A, Y clobbered.
+cl_callee:
+        lda f:bi_base
+        sta p2
+        lda f:bi_base+2
+        sta p2+2
+        lda [p2]
+        sta t0
+        ldy #2
+        lda [p2],y
+        sta t0+2
+        sta p2+2
+        lda t0
+        sta p2
+        rts
+
+; Carry set when the class p2 (a TY_CLASS) is an exception class: a
+; builtin one in its MRO (U15).
+; Entry A16 I16; exit A16 I16. A, X, Y, p2, m0 clobbered.
+cl_isexc:
+        ldy #CL_MRO
+        lda [p2],y
+        tax
+        ldy #CL_MRO+2
+        lda [p2],y
+        sta p2+2
+        stx p2
+        ldy #4
+        lda [p2],y
+        asl a
+        asl a
+        adc #8
+        sta m0                  ; (its end)
+        ldy #8
+@l:     cpy m0
+        bcs @no
+        iny
+        iny
+        lda [p2],y              ; (a class's own: not a builtin)
+        dey
+        dey
+        ora #$0000
+        bne @n
+        lda [p2],y
+        cmp #C_EXC
+        bcc @n
+        cmp #C_EXC+EX_N*4
+        bcc @yes
+@n:     iny
+        iny
+        iny
+        iny
+        bra @l
+@yes:   sec
+        rts
+@no:    clc
+        rts
+
+; p0 = a new exception of the class t0 (an exception class of its own),
+; its args the A cells at bi_args + X bytes, as BaseException's __new__
+; makes them from a call's positional arguments (U15). t0 kept.
+; Entry A16 I16; exit A16 I16. A, X, Y, r0, m0 clobbered.
+cl_excargs:
+        pha
+        lda t0+2
+        pha
+        lda t0
+        pha
+        lda 5,s
+        jsr cl_argtup
+        lda p0
+        sta t0
+        lda p0+2
+        sta t0+2
+        jsr fc_hold
+        lda 1,s                 ; the class (its low word, then its high)
+        jsr ex_new
+        pla
+        sta t0
+        pla
+        sta t0+2
+        ldy #EX_CLASS+2
+        sta [p0],y
+        pla
+        jmp fc_drop
+
+; p0 = a new tuple of the A cells at bi_args + X bytes.
+; Entry A16 I16; exit A16 I16. A, X, Y, m0 clobbered.
+cl_argtup:
+        phx
+        pha
+        jsl tp_new_l
+        pla
+        asl a
+        asl a
+        clc
+        adc 1,s
+        sta m0                  ; (where they end)
+        plx
+        ldy #8
+@c:     cpx m0
+        beq @x
+        phy
+        txy
+        lda [bi_args],y
+        ply
+        sta [p0],y
+        inx
+        inx
+        iny
+        iny
+        bra @c
+@x:     rts
+
+; t0 = r0 = a new exception of the class t0, raised as a class (exc.s
+; ex_inst: called with no arguments), carry set; carry clear when t0 is
+; no exception class. One with an __init__ of its own: TypeError, a
+; pinned deviation (only a call runs it).
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+cl_excraise:
+        lda t0
+        sta p2
+        lda t0+2
+        sta p2+2
+        jsr cl_isexc
+        bcc @x
+        lda f:cn_first
+        clc
+        adc #CN_INIT
+        sta err_name
+        jsr cl_find
+        bcc @mk
+        ldx #ec_excinit & $FFFF
+        jml ts_raise_fc_l
+@mk:    lda #0
+        tax
+        jsr cl_excargs
+        lda p0
+        sta t0
+        sta r0
+        lda p0+2
+        sta t0+2
+        sta r0+2
+        sec
+@x:     rts
 
 ; Print the name of r0's class (an instance's; object's: "object").
 ; Entry A16 I16; exit A16 I16. A, X, Y, t0, p2 clobbered.
@@ -2248,7 +2473,9 @@ cl_method:
         sta r0+2
         pla
         bne @desc
-        jsr dn_objattr          ; none: object's own __eq__ ... (U9b), bound
+        jsr ex_methattr         ; none: an exception's BaseException's
+        bcs @obj                ; (exc.s, U15), object's own __eq__ ...
+        jsr dn_objattr          ; (U9b), bound
         bcs @obj
         jmp cl_inoattr
 @obj:   sta r0
@@ -3086,12 +3313,17 @@ cl_bind:
         rts
 
 ; Carry set and t3 = the instance t0's dict (made when it has none);
-; carry clear when it can't have one (object's).
+; carry clear when it can't have one (object's). An exception always can
+; (U15).
 ; Entry A16 I16; exit A16 I16. A, X, Y, p0 clobbered.
 cl_idict:
         ldy #IN_CLASS+2
         lda [t0],y
         bne @ok
+        lda [t0]
+        and #$00FF
+        cmp #TY_EXC
+        beq @ok
         clc
         rts
 @ok:    ldy #IN_DICT+2
@@ -3276,9 +3508,15 @@ cl_puttype:
         jsl ts_putname_l
         sec
         rts
-@ni:    cmp #TY_INST
+@ni:    cmp #TY_EXC             ; an exception of a class's own: as an
+        bne @nx                 ; instance (U15)
+        ldy #EX_CLASS+2
+        lda [t0],y
+        beq @no
+        bra @in
+@nx:    cmp #TY_INST
         bne @no
-        lda t0
+@in:    lda t0
         sta r0
         lda t0+2
         sta r0+2
@@ -4399,9 +4637,15 @@ cl_superfind:
         bne @heap
         lda t0                  ; object: its __init__, __eq__, __ne__,
         cmp #C_BUILTIN+4*BI_OBJECT ; __repr__, __str__ (dunders.s)
-        bne @next
-        jsr dn_objattr
-        bcc @next
+        beq @obj
+        cmp #C_EXC              ; an exception class: BaseException's
+        bcc @next               ; __init__, __str__, __repr__ (exc.s, U15)
+        cmp #C_EXC+EX_N*4
+        bcs @next
+        jsr ex_mattr
+        bra @cell
+@obj:   jsr dn_objattr
+@cell:  bcc @next
         ply
         sta r0
         stz r0+2
@@ -5095,6 +5339,11 @@ ec_cnas1: .byte ".__name__, not '",0
 ec_cnas2: .byte ".__qualname__, not '",0
 ec_typeerr: .byte "TypeError: ",0
 ec_noargs: .byte "() takes no arguments",0
+ec_nokwc: .byte "() takes no keyword arguments",0
+ec_excinit: .byte "TypeError: raise C, a class with an __init__ of its own, runs from T4 U15b (raise C() runs now)",0
+ec_exfield: .byte "AttributeError: Threadsnake can't set or delete an exception's '",1,"'",0
+ec_excdn: .byte "TypeError: an exception class's dunders but __init__, __str__ and __repr__ run from T4 U15b",0
+ec_excself: .byte "TypeError: descriptor '__init__' requires a 'BaseException' object",0
 ec_object: .byte "object",0
 ec_initnone: .byte "TypeError: __init__() should return None, not '",3,"'",0
 ec_initfn: .byte "TypeError: __init__ is not a function (T4 U6)",0

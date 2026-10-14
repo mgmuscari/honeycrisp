@@ -1227,6 +1227,31 @@ fn a_catch_filter_pauses_at_the_raise_and_unwind_hands_it_on() {
     assert_eq!(pauses.lock().unwrap().iter().filter(|p| p.is_some()).count(), 2);
 }
 
+/// U15: an exception of a class of its own pauses a CATCH filter naming a
+/// builtin class it derives from (not one it doesn't), the pause names its
+/// own class, FRAMES counts its frames, and unwind hands it to the handler.
+#[test]
+fn a_catch_filter_pauses_for_a_class_of_its_own() {
+    let f = exec("class E(ValueError):\n    pass\ndef f(x):\n    try:\n        raise E('bad', x)\n    except E as e:\n        return e.args\n");
+    let ev = [f, catch("ArithmeticError"), exec("print(f(1))"), catch("ValueError"), exec("print(f(2))"), Action::Frames, unwind()];
+    let (mut r, seen, pauses) = pausing(ev.into_iter().map(Event::Propose).collect(), "pythia().serve()");
+    run_until(&mut r, 9000, |_| results(&seen).len() >= 7);
+    let res: Vec<(u16, u8, u8, Vec<u8>)> = seen.lock().unwrap().iter().filter_map(|q| match q {
+        Request::Result { seq, verdict, value, data } => Some((*seq, *verdict, *value, data.clone())),
+        _ => None,
+    }).collect();
+    let get = |seq: u16| res.iter().find(|r| r.0 == seq).unwrap_or_else(|| panic!("no result for {seq}: {res:?}")).clone();
+    let er = |seq: u16| ExecResult::decode(&get(seq).3).unwrap_or_else(|| panic!("{seq}: {:?}", get(seq)));
+    assert_eq!((get(3).1, get(3).2, er(3).output.as_slice()), (0, 0, &b"('bad', 1)\n"[..]), "not under ArithmeticError: no pause");
+    assert_eq!((get(5).1, get(5).2), (0, honeycrisp::slot::pythia::PAUSED), "under ValueError: paused at the raise");
+    let p = pauses.lock().unwrap().clone();
+    assert_eq!(p[0], Some(Pause { trigger: 3, frames: 2, line: 5, class: b"E".to_vec(),
+        message: b"('bad', 2)".to_vec(), function: b"f".to_vec() }));
+    let fr = FramesResult::decode(&get(6).3).unwrap();
+    assert_eq!((fr.trigger, fr.total), (3, 2));
+    assert_eq!((get(7).1, get(7).2, er(7).output.as_slice()), (0, 0, &b"('bad', 2)\n"[..]), "unwind: the handler caught it");
+}
+
 /// Boot with a debugging card (DEBUG b0, `--agent-debug`) proposing
 /// `events` when attached; nothing attached yet.
 fn debugging(events: Vec<Event>) -> (Repl, Seen, Pauses) {

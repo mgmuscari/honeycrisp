@@ -849,6 +849,8 @@ ts_setattr:
         jsr ts_type
         cmp #TY_CLASS
         beq @cs
+        cmp #TY_EXC             ; (an exception's dict: U15)
+        beq @cs
         cmp #TY_INST
         bne @nc
 @cs:    jsl cl_setattr_l        ; (classes.s; t1 = v)
@@ -899,6 +901,8 @@ op_delete_attr:
 ts_delattr:
         jsr ts_type
         cmp #TY_CLASS
+        beq @cd
+        cmp #TY_EXC
         beq @cd
         cmp #TY_INST
         bne @nc

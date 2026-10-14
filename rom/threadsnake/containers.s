@@ -98,6 +98,22 @@ ts_type:
         rts
 @no:    lda #$FFFF
         rts
+; Z set when A, ts_type's answer (p2 = t0), is TY_INST, or TY_EXC with a
+; class of its own (U15): an instance, to str() and repr(); A = TY_INST
+; then.
+; Entry A16 I16; exit A16 I16. A, Y clobbered.
+ty_inst:
+        cmp #TY_EXC
+        bne @t
+        ldy #EX_CLASS+2
+        lda [p2],y
+        beq @e
+        lda #TY_INST
+@t:     cmp #TY_INST
+        rts
+@e:     lda #TY_EXC
+        cmp #TY_INST
+        rts
 
 ; r0 = p0.
 ; Entry A16 I16; exit A16 I16. A clobbered.

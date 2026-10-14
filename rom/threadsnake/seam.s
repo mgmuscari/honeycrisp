@@ -139,6 +139,7 @@ ts_puts_fd:
         LONG bi_nargs_l, bi_nargs
         LONG bi_one_l, bi_one
         LONG bi_repr_l, bi_repr
+        LONG bi_str_l, bi_str
         LONG bi_tail_l, bi_tail
         LONG ds_put_back_l, ds_put_back
         LONG hd_next_l, hd_next
@@ -219,6 +220,8 @@ ts_puts_fd:
         THUNK bxv_callable, bi_callable_l
         THUNK bxv_ht, bi_ht_l
         THUNK bxv_objhash, bi_objhash_l
+        THUNK bxv_excinit, bi_excinit_l
+        THUNK bxv_excstr, bi_excstr_l
         LONG ts_typecell_l, ts_typecell
         LONG mt_find_l, mt_find
         LONG ts_setattr_l, ts_setattr
@@ -369,10 +372,10 @@ ts_truth_l:
         LONG gen_raised_l, gen_raised
         LONG ex_make_l, ex_make
         LONG ex_print_line_l, ex_print_line
-        LONG ex_print_str_l, ex_print_str
-        LONG ex_print_repr_l, ex_print_repr
+        LONG ex_pval_l, ex_pval
+        LONG ex_prval_l, ex_prval
         LONG ex_getattr_l, ex_getattr
-        LONG ex_subclass_l, ex_subclass
+        LONG ex_isa_l, ex_isa
         LONG ex_boot_l, ex_boot
         LONG bi_excall_l, bi_excall
         LONG ex_inst_l, ex_inst
@@ -438,6 +441,8 @@ ts_truth_l:
         LONG bi_callable_l, bi_callable
         LONG bi_ht_l, bi_ht
         LONG bi_objhash_l, bi_objhash
+        LONG bi_excinit_l, bi_excinit
+        LONG bi_excstr_l, bi_excstr
         LONG dn_objattr_l, dn_objattr
         LONG dn_eqother_l, dn_eqother
         LONG dn_cmpother_l, dn_cmpother

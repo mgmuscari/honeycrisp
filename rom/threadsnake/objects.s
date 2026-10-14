@@ -361,6 +361,7 @@ bi_names:
         .byte 4,"vars"
         .byte 7,"<objeq>", 7,"<objne>", 9,"<objrepr>", 8,"<objstr>"
         .byte 6,"<rset>", 8,"callable", 4,"<ht>", 9,"<objhash>"
+        .byte 9,"<excinit>", 8,"<excstr>"
 ; ...then the names of methods and of the attributes and keyword arguments
 ; builtins know (methods.s: MT_FIRST + j is the j-th).
 mt_names:
@@ -1598,9 +1599,14 @@ ts_typename:
         lda ty_heap,x
         tax
         rts
-@exc:   ldy #EX_CLASS           ; an exception: its class's
+@exc:   ldy #EX_CLASS+2         ; an exception: its class's (a class's
+        lda [p2],y              ; own: as an instance's, U15)
+        bne @inst
+        ldy #EX_CLASS
         lda [p2],y
         jmp ex_name_x
+@inst:  ldx #ty_object & $FFFF
+        rts
 @iter:  ldy #4                  ; an iterator: by its kind
         lda [p2],y
         asl a
@@ -1856,7 +1862,7 @@ ts_print_value:
         jmp gen_print           ; (gens.s)
 @nexc:  cmp #TY_EXC
         bne @ncls
-        jsl ex_print_str_l      ; (exc.s)
+        jsl ex_pval_l           ; (exc.s)
         rts
 @ncls:  cmp #TY_INST
         beq @inst
@@ -1932,7 +1938,7 @@ ts_print_repr:
         cmp #TY_EXC
         beq @exc
         jmp ts_print_value
-@exc:   jsl ex_print_repr_l     ; (exc.s)
+@exc:   jsl ex_prval_l          ; (exc.s)
         rts
 @str:   ldy #4                  ; which quotes does it hold?
         lda [p2],y

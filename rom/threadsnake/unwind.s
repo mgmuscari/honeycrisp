@@ -239,19 +239,19 @@ ex_pausing:
         lda f:pz_mode           ; (a session's end: PZM_QUIET, PZM_END)
         cmp #PZM_QUIET
         bcs @x
-        jsr ex_class
-        cmp #C_EXC+4*EX_MEMORY
-        beq @x
+        jsr ex_class            ; (p2: ex_cur; under the class: #8.4)
+        ldx #C_EXC+4*EX_MEMORY
+        jsr ex_curisa
+        bcs @x
         ldy #EX_FLAGS
         lda [p2],y
         and #EXF_NOPAUSE
         bne @x
         lda f:py_inexec
         bne @a
-        ldy #EX_CLASS           ; (b): no session, the debugger on (the
-        lda [p2],y              ; card's DEBUG), not the user's own Ctrl-C:
-        cmp #C_EXC+4*EX_KBINT
-        beq @x                  ; uncaught to the >>> statement's frame
+        ldx #C_EXC+4*EX_KBINT   ; (b): no session, the debugger on (the
+        jsr ex_curisa           ; card's DEBUG), not the user's own Ctrl-C:
+        bcs @x                  ; uncaught to the >>> statement's frame
         lda f:py_live           ; (no EXEC: the boundary is the base)
         bne @x
         jsl px_debug_l
@@ -315,23 +315,42 @@ ex_leftexec:
         lda f:py_stop
         bne @x
         jsr ex_class
-        cmp #C_EXC+4*EX_TIMEOUT
-        bne @x
+        ldx #C_EXC+4*EX_TIMEOUT
+        jsr ex_curisa
+        bcc @x
         ldy #EX_FLAGS
         lda [p2],y
         and #$FFFF-EXF_HARD
         sta [p2],y
 @x:     rts
 
-; A = the class of the exception ex_cur.
-; Entry A16 I16; exit A16 I16. A, Y, p2 clobbered.
+; Carry set when the exception p2 is an instance of X (exc.s ex_isa): X
+; is MemoryError, KeyboardInterrupt or TimeoutError here, which no
+; builtin class derives from, so a builtin class is compared on the spot
+; (every raise asks the first two: no veneer for them).
+; Entry A16 I16; exit A16 I16. A, X, Y (and ex_isa's m1) clobbered.
+ex_curisa:
+        ldy #EX_CLASS+2
+        lda [p2],y
+        bne @heap
+        txa
+        ldy #EX_CLASS
+        cmp [p2],y
+        beq @y
+        clc
+        rts
+@y:     sec
+        rts
+@heap:  jsl ex_isa_l
+        rts
+
+; p2 = the exception ex_cur (its class: exc.s ex_isa, U15).
+; Entry A16 I16; exit A16 I16. A clobbered.
 ex_class:
         lda f:ex_cur
         sta p2
         lda f:ex_cur+2
         sta p2+2
-        ldy #EX_CLASS
-        lda [p2],y
         rts
 
 ; Carry set and p2 = the entry of vm_co's exception table that the

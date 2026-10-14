@@ -467,6 +467,7 @@ mod tests {
             ("cl_putname", "a class's name: a str"),
             ("cl_puttype", "the same"),
             ("cl_putcls", "the same"),
+            ("ex_putn", "the same: an exception's class's name (U15)"),
             ("gn_load", "compiling the prelude: str names"),
             ("gen_opcall", "the op already sent to bytecode"),
             ("ts_frame_needed", "the exit itself: the record's op in bytecode (dn_redirect)"),
@@ -477,6 +478,7 @@ mod tests {
             ("cx_add", "ht_find", "a keyword's name: str_t0 has checked it is a str"),
             ("cx_add", "ts_print_repr", "TypeError's message: the str name (TSF_ERRMSG)"),
             ("bi_objrepr", "bi_repr_l", "object.__repr__: pr_nofr (never the class's __repr__)"),
+            ("bi_excstr", "bi_str_l", "BaseException.__str__: pr_nofr (never the class's __str__, U15)"),
             ("bi_delattr", "ht_del_l", "an instance's __dict__ by a str name"),
             ("ht_put", "ht_add_h_l", "ht_noeq: <hfind> compared, the native add compares nothing"),
             ("ht_delent", "ht_del_h_l", "ht_noeq: by its stored hash and itself, no __eq__"),
@@ -673,6 +675,19 @@ mod tests {
             let (a, b) = (img.symbols[fe], img.symbols[fc]);
             assert_eq!((a >> 16, b >> 16), (0xFE, 0xFC), "{fe}, {fc}");
             assert_eq!(span(a), span(b), "{fe} and {fc}");
+        }
+    }
+
+    /// exc.s ex_kids marks exactly the exception classes ex_parent names
+    /// as a base: ex_isa compares, without a walk, against one it doesn't
+    /// mark (U15).
+    #[test]
+    fn ex_kids_marks_every_base() {
+        let img = assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF).unwrap();
+        let at = |a: u32| img.bytes[(a - ROM_BASE) as usize] as u32;
+        let (parent, kids, n) = (img.symbols["ex_parent"], img.symbols["ex_kids"], img.symbols["EX_N"]);
+        for c in 0..n {
+            assert_eq!(at(kids + c) == 1, (0..n).any(|d| at(parent + d) == c), "exception class {c}");
         }
     }
 

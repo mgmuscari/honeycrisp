@@ -774,7 +774,7 @@ KW_DEL     = 30
 KW_YIELD   = 31
 KW_NONLOCAL = 32
 KW_N       = 35             ; every Python keyword is reserved
-BI_N       = 76             ; builtins, named after the keywords
+BI_N       = 78             ; builtins, named after the keywords
 ; builtins that are also types (isinstance, <class '...'>)
 BI_PRINT   = 0              ; (U9: its restart record)
 BI_STR     = 2
@@ -823,6 +823,8 @@ BI_CALLABLE = 73            ; callable() (U12, #48)
 BI_HT      = 74             ; <ht>(op, ...): the prelude's hash-table
                             ; primitives (U14)
 BI_OBJHASH = 75             ; object.__hash__ (U14, #36.3)
+BI_EXCINIT = 76             ; <excinit>, <excstr>: BaseException's __init__
+BI_EXCSTR  = 77             ; and __str__, through super() (U15: exc.s)
 C_TYPEX    = $0800          ; any other type (NoneType, function, an
                             ; iterator's...) is C_TYPEX + 4 * its TX_* code
 C_EXC      = $0A00          ; exception class k (exc.s EX_*) is C_EXC + 4k
@@ -856,13 +858,14 @@ EX_SYSTEM  = 25             ; SystemError
 EX_GENEXIT = 26             ; GeneratorExit
 EX_N       = 27
 ; an exception's fields
-EX_CLASS   = 4              ; its class (C_EXC + 4k)
-EX_ARGS    = 8              ; a tuple
-EX_CONTEXT = 12             ; __context__ (None: none)
-EX_CAUSE   = 16             ; __cause__
-EX_TB      = 20             ; its traceback (None: none yet)
-EX_FLAGS   = 24             ; EXF_* (not a cell)
-EX_SIZE    = 28             ; (a heap object's size is a multiple of 4)
+EX_CLASS   = 4              ; its class: C_EXC + 4k, or (U15) a TY_CLASS
+EX_DICT    = 8              ; its attributes (a dict; 0: none yet)
+EX_ARGS    = 12             ; a tuple
+EX_CONTEXT = 16             ; __context__ (None: none)
+EX_CAUSE   = 20             ; __cause__
+EX_TB      = 24             ; its traceback (None: none yet)
+EX_FLAGS   = 28             ; EXF_* (not a cell)
+EX_SIZE    = 32             ; (a heap object's size is a multiple of 4)
 EXF_SUPPRESS = $0001        ; __suppress_context__
 EXF_NOPAUSE = $0002         ; let go from a pause: it never pauses again
 EXM_CAUSE  = $8000          ; (ex_mkf only: the cause is ex_cur)
@@ -890,6 +893,7 @@ DM_RAWKEY  = $8000          ; (CL_DMASK+2:) a key along the MRO no name spells
 IN_CLASS   = 4              ; its class (a TY_CLASS, or object's cell)
 IN_DICT    = 8              ; its attributes (a dict; 0: none yet)
 IN_SIZE    = 12
+        .assert EX_CLASS = IN_CLASS && EX_DICT = IN_DICT, "an exception's class and dict where an instance's are (U15: classes.s reads both alike)"
 ; a descriptor's fields (TY_DESCR, classes.s)
 DS_KIND    = 4              ; an int cell: 0 static, 1 class, 2 property
 DS_STATIC  = 0

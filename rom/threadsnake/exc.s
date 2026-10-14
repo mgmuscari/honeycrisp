@@ -159,8 +159,9 @@ ex_lookup:
 @no:    clc
         rts
 
-; r0 = p0 = a new exception of class A (a C_EXC cell), its args the tuple
-; t0 (rooted by the caller); no context, cause or traceback yet.
+; r0 = p0 = a new exception of class A (a C_EXC cell; a class's own: its
+; caller writes EX_CLASS+2 next, U15), its args the tuple t0 (rooted by
+; the caller); no attributes, context, cause or traceback yet.
 ; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
 ex_new: pha
         lda #EX_SIZE
@@ -171,6 +172,11 @@ ex_new: pha
         sta [p0],y
         lda #$0000
         ldy #EX_CLASS+2
+        sta [p0],y
+        ldy #EX_DICT
+        sta [p0],y
+        iny
+        iny
         sta [p0],y
         ldy #EX_ARGS
         lda t0
@@ -283,13 +289,12 @@ ex_pstr:
         pha
         lda t0+2
         pha
-        ldy #EX_CLASS
-        lda [t0],y
-        pha
+        ldx #C_EXC+4*EX_KEY
+        jsr ex_tisa
+        php
         jsr ex_arg0
-        pla
-        cmp #C_EXC+4*EX_KEY
-        beq @key
+        plp
+        bcs @key
         jsl ts_print_value_l
         bra @back
 @key:   jsl ts_print_repr_l
@@ -299,6 +304,56 @@ ex_pstr:
         sta t0
 @x:     rts
 @many:  jmp ex_print_args
+
+; ts_print_value's and ts_print_repr's way to the two above (objects.s):
+; an exception of a class of its own that has __str__ (ex_prval:
+; __repr__) needs a frame, as an instance does (U15); BaseException's
+; own are native, so the other never stands in for it.
+; Entry A16 I16; exit A16 I16 (or never). Everything but the VM
+; registers and t0 clobbered.
+ex_pval:
+        lda #DN_STR-DN_FWD
+        jsr ex_pneed
+        jmp ex_print_str
+ex_prval:
+        lda #DN_REPR-DN_FWD
+        jsr ex_pneed
+        jmp ex_print_repr
+; ts_frame_needed (never returns) when the exception t0's class is its
+; own and has dunder A, unless nothing may run a frame here (dn_prinst's
+; reasons: a bounded repr, an error's message, an exception's text).
+ex_pneed:
+        tax
+        ldy #EX_CLASS+2
+        lda [t0],y
+        beq @no
+        lda f:py_brep
+        ora f:pr_nofr
+        bne @no
+        lda ts_flags
+        and #TSF_ERRMSG
+        bne @no
+        lda t0+2
+        pha
+        lda t0
+        pha
+        ldy #EX_CLASS+2
+        lda [t0],y
+        pha
+        ldy #EX_CLASS
+        lda [t0],y
+        sta t0
+        pla
+        sta t0+2
+        txa
+        jsr dn_findt            ; (dunders.s)
+        pla
+        sta t0
+        pla
+        sta t0+2
+        bcc @no
+        jml ts_frame_needed
+@no:    rts
 
 ; Print repr(t0), the exception: its class's name, then (repr(args[0]))
 ; for one argument, repr(args) for none or more.
@@ -343,11 +398,43 @@ ex_print_args:
         sta t0
         rts
 
-; Print the name of the exception t0's class.
-; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+; Print the name of the exception t0's class (ex_putqual: its
+; __qualname__, as CPython's uncaught line has it): a C_EXC cell's from
+; ex_cname, a class's own from its CL_NAME or CL_QUAL (U15). t0 kept.
+; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
 ex_putname:
+        ldx #CL_NAME
+        bra ex_putn
+ex_putqual:
+        ldx #CL_QUAL
+ex_putn:
+        ldy #EX_CLASS+2
+        lda [t0],y
+        bne @heap
         ldy #EX_CLASS
         lda [t0],y
+        bra ex_putcname
+@heap:  sta p2+2
+        ldy #EX_CLASS
+        lda [t0],y
+        sta p2
+        lda t0+2
+        pha
+        lda t0
+        pha
+        txy
+        lda [p2],y
+        sta t0
+        iny
+        iny
+        lda [p2],y
+        sta t0+2
+        jsl ts_print_value_l
+        pla
+        sta t0
+        pla
+        sta t0+2
+        rts
 ; ...of the class A (a C_EXC cell).
 ex_putcname:
         sec
@@ -386,7 +473,8 @@ ex_arg0:
 
 ; r0 = the attribute err_name of the exception t0: args, __context__,
 ; __cause__, __traceback__, __suppress_context__, and a StopIteration's
-; value (args[0], or None). AttributeError otherwise, as CPython's.
+; value (args[0], or None), as data descriptors are; then its own and its
+; class's, as an instance's (U15). AttributeError otherwise, as CPython's.
 ex_getattr:
         ldx #$0000              ; which one? (ex_anames)
 @k:     lda f:ex_anames,x
@@ -396,12 +484,7 @@ ex_getattr:
         inx
         cpx #EA_N*2
         bne @k
-@no:    lda t0
-        sta err_a
-        lda t0+2
-        sta err_a+2
-        ldx #ec_noattr & $FFFF
-        jml ts_raise_fc_l
+@no:    jmp cl_instattr         ; its own, its class's (U15; classes.s)
 @is:    txa
         lsr a
         cmp #EA_VALUE
@@ -423,10 +506,9 @@ ex_getattr:
         lda [t0],y
         sta r0+2
         rts
-@value: ldy #EX_CLASS           ; StopIteration's alone
-        lda [t0],y
-        cmp #C_EXC+4*EX_STOP
-        bne @no
+@value: ldx #C_EXC+4*EX_STOP    ; StopIteration's alone (and under it)
+        jsr ex_tisa
+        bcc @no
         jsr ex_nargs
         bne @a0
         jsl ret_none_l
@@ -442,11 +524,222 @@ ex_getattr:
         and #EXF_SUPPRESS
         cmp #EXF_SUPPRESS       ; (carry: set)
         jmp fc_ret_bool
+; x.name = v and del x.name on an exception (classes.s cl_setattr,
+; cl_delattr): its own fields (args, __context__, __cause__,
+; __traceback__, __suppress_context__) are Threadsnake's to set, a
+; deviation; anything else (value too) goes to its dict, as CPython's.
+; Entry A16 I16; exit A16 I16 (or never). A, X clobbered.
+ex_nofield:
+        ldx #$0000
+@k:     lda f:ex_anames,x
+        cmp err_name
+        beq @is
+        inx
+        inx
+        cpx #EA_N*2
+        bne @k
+@x:     rts
+@is:    cpx #EA_VALUE*2
+        beq @x
+        lda t0
+        sta err_a
+        lda t0+2
+        sta err_a+2
+        ldx #ec_exfield & $FFFF
+        jml ts_raise_fc_l
+
+; Carry set and A = the builtin that is BaseException's attribute
+; err_name, when t0 is an exception (classes.s cl_method's last resort but
+; object's; ex_mattr: cl_superfind's, at an exception class in an MRO):
+; __init__ (<excinit>), __str__ (<excstr>), __repr__ (object's, which
+; prints an exception as BaseException's does).
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+ex_methattr:
+        lda [t0]
+        and #$00FF
+        cmp #TY_EXC
+        beq ex_mattr
+        clc
+        rts
+ex_mattr:
+        lda err_name
+        sec
+        sbc f:cn_first
+        ldx #C_BUILTIN+4*BI_EXCINIT
+        cmp #CN_INIT
+        beq @y
+        ldx #C_BUILTIN+4*BI_EXCSTR
+        cmp #DN_STR
+        beq @y
+        ldx #C_BUILTIN+4*BI_OBJREPR
+        cmp #DN_REPR
+        beq @y
+        clc
+        rts
+@y:     txa
+        sec
+        rts
+
+; BaseException.__init__(self, *args) (<excinit>: super().__init__(...) in
+; a class's own __init__, U15): self's args are the rest; None. Keywords:
+; CPython's TypeError.
+bi_excinit:
+        lda bi_argc
+        beq @bad
+        lda [bi_args]
+        sta t0
+        ldy #2
+        lda [bi_args],y
+        sta t0+2
+        jsl ts_type_l
+        cmp #TY_EXC
+        bne @bad
+        lda f:bi_kwc
+        beq @ok
+        lda t0
+        sta r0
+        lda t0+2
+        sta r0+2
+        jmp cl_nokw             ; (classes.s)
+@ok:    lda bi_argc
+        dec a
+        ldx #4
+        jsr cl_argtup           ; (classes.s)
+        lda [bi_args]
+        sta p2
+        ldy #2
+        lda [bi_args],y
+        sta p2+2
+        ldy #EX_ARGS
+        lda p0
+        sta [p2],y
+        iny
+        iny
+        lda p0+2
+        sta [p2],y
+        jsl ret_none_l
+        rts
+@bad:   ldx #ec_excself & $FFFF
+        jml ts_raise_fc_l
+
+; BaseException.__str__(self) (<excstr>: super().__str__() in a class's
+; own, U15): str() natively (pr_nofr), never self's own __str__ again.
+bi_excstr:
+        lda #$0001
+        sta f:pr_nofr
+        jsl bi_str_l
+        lda #$0000
+        sta f:pr_nofr
+        rts
+
 ; Per EA_*: its field (EA_VALUE and EA_SUPPRESS are worked out).
 ea_field: .byte EX_ARGS, 0, EX_CONTEXT, EX_CAUSE, EX_TB, 0
         .assert * - ea_field = EA_N, "an exception attribute without its field"
 
 ; ---- the hierarchy ---------------------------------------------------------------
+
+; Carry set when the exception p2 is an instance of X, a C_EXC cell: its
+; class is X or under it; a class's own has X in its MRO, which holds all
+; its builtin bases (#19.1, #8.4). A builtin class is under an X no
+; other derives from (ex_kids) only when it is X: no walk, as every raise
+; asks MemoryError's and KeyboardInterrupt's (unwind.s ex_pausing). p2
+; kept.
+; Entry A16 I16; exit A16 I16. A, X, Y, m1 clobbered.
+ex_isa:
+        stx m1
+        ldy #EX_CLASS+2
+        lda [p2],y
+        bne @heap
+        ldy #EX_CLASS
+        lda [p2],y
+        cmp m1
+        beq @is
+        pha
+        txa
+        sec
+        sbc #C_EXC
+        lsr a
+        lsr a
+        tax
+        lda ex_kids,x
+        and #$00FF
+        bne @walk
+        pla
+        clc
+        rts
+@walk:  pla
+        ldx m1
+        jmp ex_subclass
+@is:    sec
+        rts
+@heap:
+        lda p2+2
+        pha
+        lda p2
+        pha
+        ldy #EX_CLASS
+        lda [p2],y
+        tax
+        ldy #EX_CLASS+2
+        lda [p2],y
+        sta p2+2
+        stx p2
+        ldy #CL_MRO
+        lda [p2],y
+        tax
+        ldy #CL_MRO+2
+        lda [p2],y
+        sta p2+2
+        stx p2
+        ldy #4
+        lda [p2],y
+        asl a
+        asl a
+        adc #8
+        sta m1+2                ; (the end)
+        ldy #8
+@m:     cpy m1+2
+        bcs @no
+        lda [p2],y
+        iny
+        iny
+        cmp m1
+        bne @n
+        lda [p2],y
+        beq @yes
+@n:     iny
+        iny
+        bra @m
+@no:    clc
+        bra @x
+@yes:   sec
+@x:     pla
+        sta p2
+        pla
+        sta p2+2
+        rts
+; Per exception class (EX_*): 1 when another derives from it (ex_parent
+; names it).
+ex_kids: .byte 1, 1, 1, 0, 0, 1, 0, 0, 0, 0     ; BaseException .. TypeError
+        .byte 1, 0, 0, 1, 0, 0, 0, 0, 0, 0      ; NameError .. KeyboardInterrupt
+        .byte 1, 0, 0, 1, 0, 0, 0               ; SyntaxError .. GeneratorExit
+        .assert * - ex_kids = EX_N, "an exception class without its ex_kids"
+; ...the exception t0. p2 kept.
+ex_tisa:
+        lda p2+2
+        pha
+        lda p2
+        pha
+        lda t0
+        sta p2
+        lda t0+2
+        sta p2+2
+        jsr ex_isa
+        pla
+        sta p2
+        pla
+        sta p2+2
+        rts
 
 ; Carry set when class A is class X or derives from it (C_EXC cells).
 ; Entry A16 I16; exit A16 I16. A, Y clobbered.
@@ -476,19 +769,20 @@ ex_subclass:
 ; ---- printing an uncaught one, and the one made at boot ------------------------
 
 ; Print the line CPython ends an uncaught exception's traceback with:
-; its class's name, then ": " and str(t0) unless that is empty (no
-; args, or one empty str).
-; Entry A16 I16; exit A16 I16. A, X, Y, p2, m0 clobbered.
+; its class's name (a class's own: its __qualname__), then ": " and
+; str(t0) unless that is empty (no args, or one empty str). A class's own
+; __str__ doesn't run here: the args are printed as BaseException's are
+; (#5.3, a deviation).
+; Entry A16 I16; exit A16 I16. A, X, Y, p2, m0, m1 clobbered.
 ex_print_line:
-        jsr ex_putname
+        jsr ex_putqual
         jsr ex_nargs
         beq @x
         cmp #1
         bne @str
-        ldy #EX_CLASS           ; (KeyError's str is a repr: never empty)
-        lda [t0],y
-        cmp #C_EXC+4*EX_KEY
-        beq @str
+        ldx #C_EXC+4*EX_KEY     ; (KeyError's str is a repr: never empty)
+        jsr ex_tisa
+        bcs @str
         lda t0                  ; one empty str: nothing
         pha
         lda t0+2
@@ -564,7 +858,10 @@ ex_inst:
         bne @no
         lda [t0]
         and #$00FF
-        cmp #TY_EXC
+        cmp #TY_CLASS
+        bne @nc
+        jmp cl_excraise         ; (classes.s: a class's own, U15)
+@nc:    cmp #TY_EXC
         bne @no
         lda t0
         sta r0
@@ -577,27 +874,28 @@ ex_inst:
 
 ; An except clause's test: does the exception t0 match t1, a class or a
 ; tuple of classes? Carry set and A = 1 (it does) or 0; carry clear when
-; t1 (or an item of it) is not an exception class.
-; Entry A16 I16; exit A16 I16. A, X, Y, m0, m1 clobbered.
+; t1 (or an item of it) is not an exception class. A class of its own is
+; one when it derives from one, and the match is U4's walk (cl_isa: its
+; MRO), U15.
+; Entry A16 I16; exit A16 I16. A, X, Y, t2, p2, r0, m0, m1 clobbered.
 ex_match:
-        ldy #EX_CLASS
-        lda [t0],y
-        sta m0                  ; its class
         lda t1+2
-        bne @tup
+        beq @one
         lda t1
-        jsr @valid
-        bcc @x
-        lda t1
-        bra @is
-@tup:   lda t1
         and #$0003
         bne @bad
         lda [t1]
         and #$00FF
         cmp #TY_TUPLE
-        bne @bad
-        ldy #4                  ; every item a class (as CPython checks,
+        beq @tup
+@one:   lda t1
+        sta t2
+        lda t1+2
+        sta t2+2
+        jsr ex_valid
+        bcc @x
+        jmp ex_is
+@tup:   ldy #4                  ; every item a class (as CPython checks,
         lda [t1],y              ; before matching any)
         asl a
         asl a
@@ -606,14 +904,10 @@ ex_match:
         ldy #8
 @v:     cpy m1+2
         beq @all
-        iny
-        iny
-        lda [t1],y
-        bne @bad
-        dey
-        dey
-        lda [t1],y
-        jsr @valid
+        jsr ex_item
+        phy
+        jsr ex_valid
+        ply
         bcc @x
         iny
         iny
@@ -623,9 +917,9 @@ ex_match:
 @all:   ldy #8                  ; then any it matches
 @m:     cpy m1+2
         beq @nom
-        lda [t1],y
+        jsr ex_item
         phy
-        jsr @is
+        jsr ex_is
         ply
         cmp #1
         beq @x                  ; (carry set)
@@ -639,20 +933,79 @@ ex_match:
 @x:     rts
 @bad:   clc
         rts
-; carry set when A (an immediate) is an exception class.
-@valid: cmp #C_EXC
-        bcc @vno
+
+; t2 = the cell at Y in the tuple t1.
+; Entry A16 I16; exit A16 I16. A clobbered.
+ex_item:
+        lda [t1],y
+        sta t2
+        iny
+        iny
+        lda [t1],y
+        sta t2+2
+        dey
+        dey
+        rts
+
+; Carry set when t2 is an exception class: a C_EXC cell, or a class of
+; its own under one (classes.s cl_isexc).
+; Entry A16 I16; exit A16 I16. A, X, Y, p2, m0 clobbered.
+ex_valid:
+        lda t2+2
+        bne @heap
+        lda t2
+        cmp #C_EXC
+        bcc @no
         cmp #C_EXC+EX_N*4
-        bcs @vno
+        bcs @no
         sec
         rts
-@vno:   clc
+@heap:  sta p2+2
+        lda t2
+        sta p2
+        and #$0003
+        bne @no
+        lda [p2]
+        and #$00FF
+        cmp #TY_CLASS
+        bne @no
+        jmp cl_isexc
+@no:    clc
         rts
-; A = 1 when class m0 is class A or under it, else 0; carry set.
-@is:    tax
-        lda m0
+
+; A = 1 when the exception t0's class is t2 or under it, else 0; carry
+; set. t0, t1 kept.
+; Entry A16 I16; exit A16 I16. A, X, Y, p2, r0, m0, m1 clobbered.
+ex_is:
+        ldy #EX_CLASS+2         ; two builtin classes: ex_parent's chain
+        lda [t0],y
+        ora t2+2
+        bne @mro
+        ldy #EX_CLASS
+        lda [t0],y
+        ldx t2
         jsr ex_subclass
-        lda #0
+        bra @x
+@mro:   ldy #EX_CLASS           ; else U4's walk
+        lda [t0],y
+        sta r0
+        ldy #EX_CLASS+2
+        lda [t0],y
+        sta r0+2
+        lda t1+2
+        pha
+        lda t1
+        pha
+        lda t2
+        sta t1
+        lda t2+2
+        sta t1+2
+        jsr cl_isa              ; (classes.s)
+        pla
+        sta t1
+        pla
+        sta t1+2
+@x:     lda #0
         rol a
         sec
         rts
@@ -793,13 +1146,12 @@ gen_raised:
         sta p2
         lda f:ex_cur+2
         sta p2+2
-        ldy #EX_CLASS
-        lda [p2],y
         ply
         cpy #GM_CLOSE*256
         bne @stop
-        cmp #C_EXC+4*EX_GENEXIT
-        bne @x
+        ldx #C_EXC+4*EX_GENEXIT
+        jsr ex_isa
+        bcc @x
         lda #$0000              ; close() returns None
         sta f:ex_cur
         sta f:ex_cur+2
@@ -810,8 +1162,9 @@ gen_raised:
         stz r0+2
         jsl vm_push_r0_l
         jml vm_next_l
-@stop:  cmp #C_EXC+4*EX_STOP
-        bne @x
+@stop:  ldx #C_EXC+4*EX_STOP     ; (or under it: #8.4)
+        jsr ex_isa
+        bcc @x
         jsl ex_hidden_l         ; (unwind.s)
         bcs @x
         lda #EXM_CAUSE

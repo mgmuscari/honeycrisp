@@ -417,6 +417,29 @@ its args prints there as `<__main__.P object at 0x...>`, whatever
 an uncaught exception's line, a pause's RESULT and a KeyError's key.
 CPython runs them. Pinned by `tests/threadsnake/exc_text_inst_dev.py`.
 
+## An exception of a class's own runs only some of its class
+
+`class E(ValueError)` and the like work as CPython's (U15): `except`,
+`isinstance`, `issubclass`, `__mro__`, `args`, `super().__init__(...)`,
+attributes set on it, its methods, and its `__str__` and `__repr__` when
+`str()`, `repr()` or `print` asks. What differs:
+
+- An uncaught one's line, and a Pythia pause's message, print its args
+  as BaseException's `str()` does, never its class's `__str__` (#5.3:
+  no frame runs mid-unwind). CPython runs it.
+- An exception's own fields (`args`, `__context__`, `__cause__`,
+  `__traceback__`, `__suppress_context__`) can't be set or deleted:
+  `AttributeError: Threadsnake can't set or delete an exception's
+  'args'`. Any other attribute (`value` too) goes in its dict, as
+  CPython's.
+- Until U15b (loud, never a wrong answer): `raise E` where E has an
+  `__init__` of its own is a TypeError (`raise E()` works), and so is
+  making an exception class whose MRO has a dunder other than
+  `__init__`, `__str__` and `__repr__` (`__eq__`, `__add__` ...).
+
+Bases CPython refuses for their layouts (`class E(OSError, StopIteration)`)
+are accepted. Pinned by `tests/threadsnake/exc_class_dev.py`.
+
 ## A sort that raises leaves the list as it was
 
 `list.sort()` sorts a copy and writes it back at the end (which is what
