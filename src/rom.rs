@@ -43,6 +43,7 @@ rom_files!(
     "threadsnake/pause.s",
     "threadsnake/classes.s",
     "threadsnake/dunders.s",
+    "threadsnake/format.s",
     "threadsnake/messages_fc.s",
     "threadsnake/seam_fd.s",
     // bank $FD
@@ -51,6 +52,7 @@ rom_files!(
     "threadsnake/comprehensions.s",
     "threadsnake/closures.s",
     "threadsnake/trys.s",
+    "threadsnake/fstrings.s",
     "threadsnake/prelude.s",
 );
 
@@ -478,7 +480,9 @@ mod tests {
             ("cx_add", "ht_find", "a keyword's name: str_t0 has checked it is a str"),
             ("cx_add", "ts_print_repr", "TypeError's message: the str name (TSF_ERRMSG)"),
             ("bi_objrepr", "bi_repr_l", "object.__repr__: pr_nofr (never the class's __repr__)"),
-            ("bi_excstr", "bi_str_l", "BaseException.__str__: pr_nofr (never the class's __str__, U15)"),
+            ("bi_fsplit", "fm_render", "<fsplit> splits (fm_pm 3): fm_render1 goes to fm_split1, never to a lookup or a value (T5 U5)"),
+            ("bi_keystr", "bi_str_l", "KeyError.__str__ and BaseException.__str__: pr_nofr (never the class's __str__, U15)"),
+            ("bi_excstr", "ts_str_l", "BaseException.__str__ of one argument: str(args[0]), pr_nofr (T5 U1)"),
             ("bi_delattr", "ht_del_l", "an instance's __dict__ by a str name"),
             ("ht_put", "ht_add_h_l", "ht_noeq: <hfind> compared, the native add compares nothing"),
             ("ht_delent", "ht_del_h_l", "ht_noeq: by its stored hash and itself, no __eq__"),
@@ -533,7 +537,21 @@ mod tests {
             ("arith", "PL_MAX", &["bxv_max"]),
             ("repr", "PL_ECHO", &["op_print_expr"]),
             ("repr", "PL_PRINT", &["bi_print"]),
-            ("repr", "PL_STRC", &["bi_str", "bi_repr", "bxv_objstr"]),
+            ("repr", "PL_STRC", &["bi_str", "bi_repr", "bxv_objstr", "bxv_format", "op_convert", "op_format", "bxv_objfmt"]),
+            // (T5 U5) str % args, str.format, and a container holding an
+            // instance at format(), ascii(), CONVERT and FORMAT
+            ("repr", "PL_PMOD", &["op_binary"]),
+            ("repr", "PL_PFORMAT", &["sxv_format"]),
+            ("repr", "PL_ASCII", &["bxv_ascii"]),
+            ("eq", "PL_PFORMAT", &["sxv_format"]),
+            ("hash", "PL_PFORMAT", &["sxv_format"]),
+            ("item", "PL_PFORMAT", &["sxv_format"]),
+            // <pmod>'s own passes (<pmm>): a mapping that is an instance, or
+            // an instance key it meets, is loud (a %s value is collected,
+            // never printed: the graph can't tell)
+            ("repr", "NOPL format", &["bxv_pmm"]),
+            ("eq", "NOPL format", &["bxv_pmm"]),
+            ("hash", "NOPL format", &["bxv_pmm"]),
             ("truth", "FRK_TRB1", &["op_not"]),
             ("truth", "FRK_TRB3", &["op_pop_jump_if_false", "op_jump_if_false_or_pop", "op_jump_if_true_or_pop"]),
             ("truth", "PL_ANY", &["bxv_any"]),
@@ -671,9 +689,10 @@ mod tests {
             &img.bytes[off..off + (next - at) as usize]
         };
         for (fe, fc) in [("gc_hold", "fc_hold"), ("gc_drop", "fc_drop"), ("mt_arg", "fc_arg"), ("p0_r0", "fc_p0_r0"),
-            ("ret_bool", "fc_ret_bool"), ("str_tp2", "fc_str_tp2"), ("hd_t0", "fc_hd_t0"), ("hd_set", "fc_hd_set")] {
+            ("ret_bool", "fc_ret_bool"), ("str_tp2", "fc_str_tp2"), ("hd_t0", "fc_hd_t0"), ("hd_set", "fc_hd_set"),
+            ("gc_hold", "fd_hold"), ("gc_drop", "fd_drop")] {
             let (a, b) = (img.symbols[fe], img.symbols[fc]);
-            assert_eq!((a >> 16, b >> 16), (0xFE, 0xFC), "{fe}, {fc}");
+            assert!(a >> 16 == 0xFE && [0xFC, 0xFD].contains(&(b >> 16)), "{fe}, {fc}");
             assert_eq!(span(a), span(b), "{fe} and {fc}");
         }
     }
@@ -707,6 +726,11 @@ mod tests {
             ("dn_strof", 1, "str() of an exception: BaseException's __str__ stands before any __repr__"),
             ("ex_methattr", 1, "BaseException's methods, for an exception alone"),
             ("bi_excinit", 1, "BaseException.__init__'s self must be an exception"),
+            ("fm_isinst", 2, "str.format's lookups: an instance and an exception of a class's own both go to @f; a builtin one is looked up natively (T5 U3)"),
+            ("fm_inst", 2, "the predicate itself (T5 U5)"),
+            ("fm_strdn", 1, "an exception's BaseException str stands before its __repr__, as dn_strof's (T5 U5)"),
+            ("fm_value", 2, "format(): an instance and an exception of a class's own both go to @inst; a builtin one is object's (T5 U2)"),
+            ("bi_excstr", 1, "BaseException.__str__'s args[0] is an exception's, a class's own too (T5 U1)"),
             ("ex_inst", 1, "raise: an exception is raised as it is"),
             ("gc_contents", 2, "marking: TY_EXC has its own branch (its cells, EX_CLASS to EX_FLAGS)"),
         ];
@@ -987,6 +1011,120 @@ mod tests {
         type_line(&mut m, "");
         let s: Vec<String> = screen(&m).iter().map(|l| l.trim_end().to_string()).collect();
         assert!(s.iter().any(|l| l == "'four'"), "{s:#?}");
+    }
+
+    /// U5d (mailbox #21, #23): the REPL goes on (`...`) while brackets or a
+    /// triple-quoted string are open, and a blank line inside one doesn't
+    /// end the block.
+    #[test]
+    fn the_repl_continues_inside_brackets_and_triple_quotes() {
+        let mut m = boot();
+        run(&mut m, 120);
+        for l in ["def f(x):", "    \"\"\"Doubles x.", "", "    Returns a number.", "    \"\"\"", "    return x * 2", ""] {
+            type_line(&mut m, l);
+        }
+        type_line(&mut m, "f(21), f.__doc__");
+        assert_eq!(reply_text(&m, "f(21), f.__doc__"), "(42, 'Doubles x.\\n\\nReturns a number.\\n')");
+        for l in ["max(1,", "  7,", "  3)"] {
+            type_line(&mut m, l);
+        }
+        assert_eq!(reply(&m, "max(1,"), ["...   7,", "...   3)", "7"]);
+        for l in ["d = {'a': 1,", "     'b': 2}"] {
+            type_line(&mut m, l);
+        }
+        type_line(&mut m, "sorted(d.items())");
+        assert_eq!(reply(&m, "sorted(d.items())"), ["[('a', 1), ('b', 2)]"]);
+        for l in ["s = '''one", "", "three'''"] {
+            type_line(&mut m, l);
+        }
+        type_line(&mut m, "s.split('\\n')");
+        assert_eq!(reply(&m, "s.split('\\n')"), ["['one', '', 'three']"]);
+    }
+
+    /// U5d: the same through the type-ahead queue, as Pythia's agent types
+    /// in Keyboard mode: a def with a multi-line docstring.
+    #[test]
+    fn a_multi_line_def_typed_ahead_runs() {
+        use crate::cpu::Bus;
+        let mut m = boot();
+        run(&mut m, 120);
+        let keys = b"def g():\r    '''a\r\r    b'''\r    return 5\r\rg() + len(g.__doc__)\r";
+        let mut sent = 0;
+        for _ in 0..600 {
+            let head = m.sys.read(KEYQ_HEAD as u32);
+            let tail = m.sys.read(KEYQ_TAIL as u32);
+            while sent < keys.len() && (tail.wrapping_add(1) as u16 % KEYQ_LEN) as u8 != head {
+                let t = m.sys.read(KEYQ_TAIL as u32);
+                if (t as u16 + 1) % KEYQ_LEN == head as u16 { break; }
+                m.sys.write((KEYQ_BUF + t as u16) as u32, keys[sent]);
+                m.sys.write(KEYQ_TAIL as u32, ((t as u16 + 1) % KEYQ_LEN) as u8);
+                sent += 1;
+            }
+            m.run_frame();
+            if sent == keys.len() && shows(&m, "9") { break; }
+        }
+        assert_eq!(reply(&m, "g() + len(g.__doc__)"), ["9"]);
+    }
+
+    /// Keys typed with no Return after them.
+    fn type_keys(m: &mut Machine, s: &str) {
+        for c in s.bytes() {
+            while m.sys.adb.kbd & 0x80 != 0 { m.run_frame(); }
+            m.sys.adb.key_down(c);
+            m.sys.adb.key_up();
+            m.run_frame();
+        }
+        for _ in 0..10 { m.run_frame(); }
+    }
+
+    /// U6b (mailbox #25, #26, #27): Ctrl-C at the prompt throws the
+    /// statement away (KeyboardInterrupt, a fresh `>>>`): half-typed, in a
+    /// triple, in a block; nothing of it runs, and no Ctrl-C is left for
+    /// the next statement to meet. A backslash in a one-line string keeps
+    /// its quote from closing it, so `(` there leaves no `...` waiting.
+    #[test]
+    fn ctrl_c_at_the_prompt_discards_the_statement() {
+        let mut m = boot();
+        run(&mut m, 120);
+        type_keys(&mut m, "y = 5\x03");
+        assert!(shows(&m, "KeyboardInterrupt"), "{:#?}", screen(&m));
+        type_line(&mut m, "print(y)");
+        assert_eq!(reply(&m, "print(y)"), ["NameError: name 'y' is not defined"]);
+        type_line(&mut m, "s = '''abc");
+        type_keys(&mut m, "def\x03");
+        type_line(&mut m, "print(1)");
+        assert_eq!(reply(&m, "print(1)"), ["1"]);
+        type_line(&mut m, "if True:");
+        type_line(&mut m, "    z = 3");
+        type_keys(&mut m, "\x03");
+        type_line(&mut m, "print(z)");
+        assert_eq!(reply(&m, "print(z)"), ["NameError: name 'z' is not defined"]);
+        type_line(&mut m, "(");
+        type_keys(&mut m, "\x03");
+        type_line(&mut m, "print(2)");
+        assert_eq!(reply(&m, "print(2)"), ["2"]);
+        type_line(&mut m, "x = '\\'('");
+        type_line(&mut m, "print(x)");
+        assert_eq!(reply(&m, "print(x)"), ["'("]);
+        type_line(&mut m, "print(\"a\\\"(\")");
+        assert_eq!(reply(&m, "print(\"a\\\"(\")"), ["a\"("]);
+    }
+
+    /// U6b: the same Ctrl-C through the type-ahead queue, as Pythia's
+    /// agent types it in Keyboard mode: `(`, Return, Ctrl-C, `print(1)`.
+    #[test]
+    fn ctrl_c_typed_ahead_at_the_prompt_discards_the_statement() {
+        use crate::cpu::Bus;
+        let mut m = boot();
+        run(&mut m, 120);
+        let keys = b"(\r\x83print(1)\r";
+        for (i, k) in keys.iter().enumerate() {
+            m.sys.write((KEYQ_BUF + i as u16) as u32, *k);
+        }
+        m.sys.write(KEYQ_TAIL as u32, keys.len() as u8);
+        run(&mut m, 60);
+        assert!(shows(&m, "KeyboardInterrupt"), "{:#?}", screen(&m));
+        assert_eq!(reply(&m, "print(1)"), ["1"]);
     }
 
     /// Mailbox #77: KEYIN takes a queued key, then keeps it only if a
@@ -1552,6 +1690,46 @@ mod tests {
         assert_eq!(img.symbols["kqhead"], KEYQ_HEAD as u32);
         assert_eq!(img.symbols["kqtail"], KEYQ_TAIL as u32);
         assert_eq!(img.symbols["kqbuf"], KEYQ_BUF as u32);
+    }
+
+    /// The Python source in ROM (the prelude, Pythia's driver) is indented
+    /// by tabs, one a level, which the lexer takes to the next multiple of
+    /// 8: four spaces a level cost 8.8K of `$FD` (T5-0).
+    #[test]
+    fn the_prelude_is_indented_by_tabs() {
+        for (name, text) in FILES.iter().filter(|(n, _)| n.ends_with("prelude.s") || n.ends_with("pythia.s")) {
+            for (n, line) in text.lines().enumerate() {
+                if let Some(src) = line.trim_start().strip_prefix(".byte \"") {
+                    assert!(!src.starts_with(' '), "{name}:{}: a source line indented by spaces", n + 1);
+                }
+            }
+        }
+    }
+
+    /// A method's name column (mt_tab+1) is read in one place each way
+    /// (methods.s mt_jname, and mt_init's grid): str.format's column holds
+    /// a placeholder whose real name is the builtin "format"'s, and a
+    /// reader of its own would print `<format>` (T5 U3b, mailbox #10).
+    /// mt_call reads it inline, on every method call's hot path (#22): no
+    /// message of str.format's prints that err_name (#12's n7).
+    #[test]
+    fn only_mt_jname_reads_a_methods_name() {
+        let mut bad = Vec::new();
+        for (name, text) in FILES.iter().filter(|(n, _)| n.starts_with("threadsnake/")) {
+            let mut label = "";
+            for (n, line) in text.lines().enumerate() {
+                let code = line.split(';').next().unwrap();
+                if let Some((l, _)) = code.split_once(':') {
+                    if !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                        label = l;
+                    }
+                }
+                if code.contains("mt_tab+1") && !["mt_jname", "mt_init", "mt_call"].contains(&label) {
+                    bad.push(format!("{name}:{}: in {label}", n + 1));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 
     #[test]

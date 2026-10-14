@@ -230,6 +230,17 @@ As built (T2, after U3; `rom/threadsnake/pythia.s`, in bank `$FC`):
   queued key is taken after a KILL, whoever reads keys: the REPL, the
   monitor, a future `input()`. The keyboard's own keys are KEYIN's as
   ever. `vm_poll` checks KILLED before it takes a Ctrl-C from the queue.
+  A key KEYIN drops waits again through KSW, so the REPL's prompt hook
+  (bridge.s `br_attkey`) goes on polling the card.
+- **KILL at the prompt cancels the agent's statement (Maddy, T5 U6d,
+  mailbox #30).** While the agent's keys are in the statement being
+  typed at `>>>` or `...` (`rh_ag`, set when the hook hands KEYIN a
+  queued key, cleared at each fresh `>>>`), the hook's once-a-frame poll
+  sees KILLED and hands GETLN a Ctrl-C: the statement goes,
+  `KeyboardInterrupt` prints, and a fresh `>>>` follows, where
+  `py_atprompt` acknowledges the KILL. The user's next Return never runs
+  the agent's fragment. A statement the user typed alone is left as it
+  is: KILLED stays latched, and the user goes on typing.
 - **30 s per EXEC (mailbox #61).** `serve()` can't answer while an EXEC
   or EVAL runs, so `vm_poll` counts its frames (VBL starts, while
   `py_inexec`) and at 1,800 stops it with `TimeoutError: the exec ran

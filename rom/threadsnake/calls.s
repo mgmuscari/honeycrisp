@@ -856,11 +856,7 @@ fn_desc:
         sec
         sbc #C_METHOD
         and #$FFFC
-        tax
-        lda mt_tab+1,x
-        and #$00FF
-        clc
-        adc #MT_FIRST
+        jsr mt_jname
         jmp ts_putname
 @other: jsr ts_typename
         jsr ts_puts

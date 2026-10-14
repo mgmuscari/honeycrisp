@@ -45,12 +45,15 @@ Each object is under 64 KB (one bank), so:
   `MemoryError` (`repr([x, x, x])` with x a 30,000-character str;
   `str([123456789] * 16000)`). `print` writes out what fills its capture,
   so a print that long shows whole (T4 U9).
+- a formatted str too (`'%99999d' % 1`, `format(1, '99999')`, an
+  f-string's or `.format`'s field that wide).
 One more item or character than that is `MemoryError`; CPython goes on.
 
 Pinned by `tests/threadsnake/memory.py`, `tests/threadsnake/strmax.py`,
 `tests/threadsnake/list_16383.py`, `tests/threadsnake/dict_5461.py`,
 `tests/threadsnake/repr_over_64k.py`, `tests/threadsnake/str_over_64k.py` and
-`tests/threadsnake/try_memory.py` (a `MemoryError` caught).
+`tests/threadsnake/try_memory.py` (a `MemoryError` caught) and
+`tests/threadsnake/fmt_huge_dev.py`.
 
 ## Strings are bytes
 
@@ -60,7 +63,11 @@ so `len("é")` is 2. A repr shows such bytes as `\xNN`. `chr(i)` makes
 the one byte i, so it takes 0..255 and raises `ValueError: chr() arg not
 in range(256)` above that, where CPython goes to 0x10FFFF.
 
-Pinned by `tests/threadsnake/unicode.py` and `tests/threadsnake/chr_bytes.py`.
+`'%c' % i` takes the same range: past 255 (and to 0x10FFFF, where
+CPython's `%c` goes) it is `OverflowError: %c arg not in range(256)`.
+
+Pinned by `tests/threadsnake/unicode.py`, `tests/threadsnake/chr_bytes.py`
+and `tests/threadsnake/percent_c_dev.py`.
 
 ## Sets of strs, tuples and frozensets iterate in another order
 
@@ -193,6 +200,37 @@ raises `TypeError: unsupported operand type(s) for @: 'int' and 'int'`
 when it runs.
 
 Pinned by `tests/threadsnake/matmul.py`.
+
+## Formatting has no float types
+
+There are no floats in Tier 1, so the float presentation types raise
+`ValueError: Threadsnake has no floats: format code 'f'` (with the type
+given) on an int, where CPython converts the int to a float: `e E f F g
+G %` in a format spec (`format(5, '.2f')`, `'{:.2f}'.format(5)`, and
+f-strings), and `%e %E %f %F %g %G` in `%`. CPython's own errors stay
+CPython's: `format(5, '.2')` is still "Precision not allowed in integer
+format specifier", and a str's `f` is still "Unknown format code".
+
+Pinned by `tests/threadsnake/fmt_float_dev.py`.
+
+## No TabError
+
+The lexer takes a tab to the next multiple of 8 and compares columns, so
+a block that mixes tabs and spaces runs where CPython 3.13 raises
+`TabError: inconsistent use of tabs and spaces in indentation`. (The
+prelude is all tabs: rom.rs `the_prelude_is_indented_by_tabs`.) The fix
+comes with T6a's importer, which first reads people's files. Pinned by
+`tests/threadsnake/taberror_dev.py`.
+
+## A builtin type's `__format__` is `format()`
+
+`int.__format__`, `str.__format__` and every builtin type's (and a
+builtin value's bound `__format__`) is the builtin `format()` itself,
+which does the same work: `int.__format__(5, 'x')` is `'5'`. Its repr
+is `<built-in function format>` where CPython's is `<method
+'__format__' of 'int' objects>`, and a spec that isn't a str says
+"format() argument 2 must be str" where CPython says "__format__()
+argument must be str". Pinned by `tests/threadsnake/format_method_dev.py`.
 
 ## Error messages: the same line, minus CPython's extras
 
@@ -529,6 +567,17 @@ under one of these lines. CPython calls the dunder in every case.
   an instance: `__contains__`'s for `in`, `__eq__`'s for a `!=` made
   from it, and `__exit__`'s for an exception in a `with` (U16): the
   SystemError.
+- (NOPL format) `str % args` whose mapping is an instance with
+  `__getitem__`, when the format looks a key up in it (`'%(k)s' % G()`;
+  `'abc' % G()` is fine), or a dict there whose key that collides is an
+  instance: the SystemError. And when a value's `__str__` changes the
+  mapping it came from, the key looked up after it sees the change
+  (`<pmod>`'s second pass looks every key up again): `'%(n)d %(x)s' % d`,
+  x's `__str__` setting `d['n'] = 2`, gives `2 m` where CPython gives
+  `1 m`. Pinned by `tests/threadsnake/percent_mutate_dev.py`. Every other way
+  `%`, `str.format`, f-strings, `format()` and `ascii()` meet an
+  instance runs its code as CPython's (T5 U5). Pinned by
+  `tests/threadsnake/percent_inst_dev.py`.
 
 Pinned by `tests/threadsnake/nopl_hash_dev.py` and
 `tests/threadsnake/nopl_truth_dev.py`.
@@ -549,9 +598,15 @@ oracle (a test would need a thousand names).
 ## Not pinned by the oracle (the REPL, not the language)
 
 - The REPL continues with `...` after a line ending in `:` (until an
-  empty line), but not inside unclosed brackets; there, the end of the
-  input is `SyntaxError: '(' was never closed`.
+  empty line), and while brackets or a triple-quoted string are open
+  (a blank line inside them doesn't end it: T5 U5d).
 - Output goes to the 40-column screen; long lines wrap.
+- Ctrl-C at the prompt (`>>>` or `...`) throws the statement being
+  typed away and prints `KeyboardInterrupt`, as CPython's REPL does; in
+  a Pythia session's Keyboard mode too, and the session goes on (T5
+  U6b). A KILL while the agent's keys are in the statement at the prompt
+  does the same (T5 U6d, Maddy's #30). The hard stop below is for
+  running code.
 - Ctrl-C stops a running program (`KeyboardInterrupt`) from the keyboard,
   or from the type-ahead queue only when it is at the queue's head: if
   the Pythia agent has typed ahead, its Ctrl-C waits until the keys before

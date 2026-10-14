@@ -177,6 +177,35 @@ ec_joinitem: .byte "TypeError: sequence item ",5,": expected str instance, ",3,"
 ec_fill1: .byte "TypeError: The fill character must be exactly one character long",0
 ec_fillchr: .byte "TypeError: The fill character must be a unicode character, not ",2,0
 
+; ---- format.s (T5)
+ec_fmtinc: .byte "ValueError: incomplete format",0
+ec_fmtkey: .byte "ValueError: incomplete format key",0
+ec_fmtnargs: .byte "TypeError: not enough arguments for format string",0
+ec_fmtnotall: .byte "TypeError: not all arguments converted during string formatting",0
+ec_fmtmap: .byte "TypeError: format requires a mapping",0
+ec_fmtstar: .byte "TypeError: * wants int",0
+ec_fmtchar: .byte "TypeError: %c requires int or char",0
+ec_fmtcover: .byte "OverflowError: %c arg not in range(0x110000)",0
+ec_fmtcrange: .byte "OverflowError: %c arg not in range(256)",0  ; (chr()'s: Strings are bytes)
+ec_fmtboth: .byte "ValueError: Cannot specify both ',' and '_'.",0
+ec_fmtnoprec: .byte "ValueError: Format specifier missing precision",0
+ec_fmtdigits: .byte "ValueError: Too many decimal digits in format string",0
+ec_fmtarg2n: .byte "TypeError: format() argument 2 must be str, not None",0
+ec_fmtdeep: .byte "ValueError: Max string recursion exceeded",0
+ec_fmtnoend: .byte "ValueError: expected '}' before end of string",0
+ec_fmtbrace: .byte "ValueError: unexpected '{' in field name",0
+ec_fmtconvend: .byte "ValueError: end of string while looking for conversion specifier",0
+ec_fmtunm: .byte "ValueError: unmatched '{' in format spec",0
+ec_fmtcolon: .byte "ValueError: expected ':' after conversion specifier",0
+ec_fmtindex: .byte "IndexError: Replacement index ",5," out of range for positional args tuple",0
+ec_fmtempty: .byte "ValueError: Empty attribute in format string",0
+ec_fmtret: .byte "TypeError: __format__ must return a str, not ",2,0
+ec_objfmtn: .byte "TypeError: object.__format__() takes exactly one argument (",5," given)",0
+ec_objfmtarg: .byte "TypeError: __format__() argument must be str, not ",2,0
+ec_fsingle: .byte "SyntaxError: f-string: single '}' is not allowed",0
+ec_fexpect: .byte "SyntaxError: f-string: expecting '}'",0
+ec_fmtfollow: .byte "ValueError: Only '.' or '[' may follow ']' in format field specifier",0
+
 ; ---- dicts.s
 ec_popitem: .byte "KeyError: popitem(): dictionary is empty",0  ; (str(e): its repr)
 
