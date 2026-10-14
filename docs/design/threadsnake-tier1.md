@@ -1633,6 +1633,12 @@ the lead.
     pin and a deviations line.
   - The exception classes are exempt: subclassing them must work (U15).
     `object` as a base is normal.
+- **U17, as built:** bi_mkclass sends an immediate base that isn't
+  object or an exception class to `cl_bibase`: a builtin type
+  (`ty_is_type`, a C_BUILTIN cell) is "TypeError: Threadsnake can't
+  subclass the builtin type 'list'"; anything else (a C_TYPEX type such
+  as NoneType, a builtin function) keeps "bases must be classes".
+  type()'s three-argument form goes the same way.
 - **U18. Limits, deviations, torture.**
   - The deviations doc.
   - The corpus and the oracle under torture.

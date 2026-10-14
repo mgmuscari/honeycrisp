@@ -231,9 +231,10 @@ bi_mkclass:
         cmp #C_BUILTIN+4*BI_OBJECT
         beq @b
         cmp #C_EXC              ; an exception class (U15)
-        bcc @bad
+        bcc @nexc
         cmp #C_EXC+EX_N*4
         bcc @b
+@nexc:  jsr cl_bibase           ; (a builtin type: refused, U17)
 @bad:   ldx #ec_clsbase & $FFFF
         jml ts_raise_fc_l
 @heap:  sta p2+2
@@ -530,6 +531,35 @@ fc_hd_t0_key:
         lda f:gc_tmp-2,x
         sta t0+2
         rts
+
+; The base p2, an immediate: when it is a builtin type (list, dict, str,
+; int ...), TypeError, a deviation (U17, #6 Q1: their native paths would
+; all need a subclass's dunders); else nothing (bi_mkclass's "bases must
+; be classes" next).
+; Entry A16 I16; exit A16 I16 (or never). A, X clobbered.
+cl_bibase:
+        lda p2
+        cmp #C_BUILTIN
+        bcc @x
+        cmp #C_METHOD
+        bcs @x
+        jsl ty_is_type_l
+        bcc @x
+        jsl ts_err_begin_l
+        ldx #ec_bibase & $FFFF
+        jsl ts_puts_fc
+        lda p2
+        sec
+        sbc #C_BUILTIN
+        lsr a
+        lsr a
+        clc
+        adc #KW_N
+        jsl ts_putname_l
+        ldx #ec_bibase1 & $FFFF
+        jsl ts_puts_fc
+        jml ts_err_end_l
+@x:     rts
 
 ; TypeError: duplicate base class A, when the base at offset Y of the
 ; bases t0 is one before it. Y, t0 kept.
@@ -5298,6 +5328,8 @@ ec_basese: .byte ".__bases__, not ()",0
 ec_del0: .byte "TypeError: cannot delete '",0
 ec_del1: .byte "' attribute of immutable type '",0
 ec_clsbase: .byte "TypeError: bases must be classes",0
+ec_bibase: .byte "TypeError: Threadsnake can't subclass the builtin type '",0
+ec_bibase1: .byte "'",0
 ec_bases: .byte "TypeError: a class has at most 63 bases in Threadsnake",0
 ec_dupbase: .byte "TypeError: duplicate base class ",0
 ec_mro: .byte "TypeError: Cannot create a consistent method resolution order (MRO) for bases ",0

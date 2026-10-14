@@ -365,6 +365,17 @@ gets CPython's own TypeError). Pinned by
 `TypeError: a class has at most 63 bases in Threadsnake`. CPython has no
 such limit. Not pinned by the oracle (a test would need 64 classes).
 
+## A builtin type can't be a base
+
+`class L(list)`, and the same for `dict`, `str`, `int`, `tuple`, `set`,
+`frozenset` and every other builtin type, is `TypeError: Threadsnake
+can't subclass the builtin type 'list'` (as is `type('L', (list,), {})`,
+and a builtin among several bases). CPython makes such classes (`bool`
+and `range` it refuses, in other words). A subclass's dunders would have
+to reach every native path of its type (#6 Q1). `object` and the
+exception classes are bases as in CPython (U15). Pinned by
+`tests/threadsnake/builtin_base_dev.py`.
+
 ## A class whose base isn't a class: a different message
 
 `class S(1): pass` and `type('X', (1,), {})` are TypeErrors in both, but
