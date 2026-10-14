@@ -6,6 +6,7 @@ import * as ui from "./ui.js";
 import * as store from "./store.js";
 import * as softkb from "./softkb.js";
 import { STEPS } from "./tutorial.js";
+import * as pythia from "./pythia.js";
 
 const $ = (id) => document.getElementById(id);
 const wasm = await init();
@@ -29,6 +30,8 @@ const files = { rom: null, disk0: null, disk1: null, board: null };
 const canvas = $("canvas"), ctx = canvas.getContext("2d");
 canvas.width = 704; canvas.height = 464;
 let emu = null, audio = null, raf = 0, last = null;
+// The Pythia card is in this machine (it goes in at power on).
+let card = false;
 const stats = { frames: 0, since: 0, fps: 0, total: 0, start: 0 };
 // The verifier's window into the loop: frames run and when it started.
 window.honeycrisp = { stats, get running() { return !!emu; }, get audio() { return audio && { state: audio.state(), queued: audio.queued() }; }, get context() { return audio?.context; } };
@@ -195,6 +198,9 @@ async function powerOn() {
   try { ac = new AudioContext({ sampleRate: CAT.rate }); } catch { try { ac = new AudioContext(); } catch { /* no audio */ } }
   try {
     emu = new Emulator(files.rom?.bytes, S.ram, Date.now() / 1000);
+    // Pythia's card goes in at power on, so the guest sees it at boot.
+    card = pythiaSetUp();
+    if (card) emu.insert_pythia();
   } catch (e) {
     ac?.close();
     await ui.alertBox("The machine won't start", String(e));
@@ -226,6 +232,7 @@ async function powerOff() {
   if (document.fullscreenElement) document.exitFullscreen();
   audio?.close();
   audio = null;
+  pythiaStop();
   emu.free();
   emu = null;
   held.clear();
@@ -263,6 +270,7 @@ function tick(t) {
     const ptr = emu.render();
     ctx.putImageData(new ImageData(new Uint8ClampedArray(wasm.memory.buffer, ptr, 704 * 464 * 4), 704, 464), 0, 0);
   }
+  if (card) pythiaTick();
   stats.frames += n;
   stats.total += n;
   if (t - stats.since >= 1000) {
@@ -334,7 +342,7 @@ function setMods(e) {
   emu?.set_modifiers(mods);
 }
 
-const FKEYS = { F12: "reset", F7: "self-test", F8: "fullscreen", F9: "cycle-age", F10: "cycle-monitor", F11: "joystick" };
+const FKEYS = { F12: "reset", F7: "self-test", F8: "fullscreen", F9: "cycle-age", F10: "cycle-monitor", F11: "joystick", F5: "pythia-kill" };
 
 canvas.addEventListener("keydown", (e) => {
   if (!emu) return;
@@ -625,6 +633,174 @@ function faultEditor(f, where, change) {
     ui.el("p", { class: "where note" }, ui.t(where ?? "")));
 }
 
+// ---------- Pythia, the AI card ------------------------------------------
+
+// The visitor's endpoint, model and parameters (no key: pythia.js keeps
+// that), this tab's runs, and the model calls in flight.
+const PY = pythia.loadSettings();
+const ring = new pythia.Keyring();
+const runs = new pythia.Runs();
+const caller = new pythia.Caller(ring, () => PY);
+const pythiaSetUp = () => localStorage.getItem(pythia.SETTINGS_STORE) !== null;
+const PYTHIA_LINES = 200;
+const MARK = { thought: "?", action: ">", problem: "!", end: "*", info: "-", state: " " };
+
+/** Once a frame: the calls the core wants, its new lines, the log. */
+function pythiaTick() {
+  emu.set_wall_clock(Date.now() / 1000);
+  caller.tick(() => emu);
+  pythiaDrain();
+}
+
+function pythiaDrain() {
+  const log = $("pythia-log");
+  const lines = JSON.parse(emu.agent_log());
+  for (const [kind, text] of lines) {
+    for (const l of String(text).split("\n")) {
+      log.append(ui.el("div", { class: `line k-${kind}` }, ui.el("span", { class: "k" }, ui.t(MARK[kind] ?? " ")), ui.t(l)));
+    }
+  }
+  while (log.childElementCount > PYTHIA_LINES) log.firstElementChild.remove();
+  if (lines.length) log.scrollTop = log.scrollHeight;
+  runs.add(emu.agent_jsonl());
+  const running = emu.agent_running();
+  ui.setText($("pythia-status"), running ? "The agent is running" : emu.agent_status() || "No agent running");
+  ui.setText($("pythia-runs"), runs.count() ? `${runs.count()} run${runs.count() === 1 ? "" : "s"} logged` : "");
+  $("btn-kill").disabled = !running;
+  $("btn-save-runs").disabled = !runs.count();
+}
+
+/** Before the machine goes: KILL a running agent (its run ends and is
+ *  logged), keep its lines, and drop the calls in flight. */
+function pythiaStop() {
+  if (!emu || !card) return;
+  emu.agent_kill();
+  pythiaDrain();
+  caller.abortAll();
+}
+
+function pythiaKill() {
+  if (!emu || !card || !emu.agent_running()) return;
+  emu.agent_kill();
+  pythiaDrain();
+}
+
+function pythiaSave() {
+  if (emu && card) pythiaDrain();
+  if (!runs.count()) return note("No runs logged yet.");
+  download(pythia.runsFileName(), new TextEncoder().encode(runs.text()));
+}
+
+/** A text field, labelled. */
+function textField(label, value, attrs = {}) {
+  const input = ui.el("input", { type: "text", spellcheck: "false", autocomplete: "off", autocapitalize: "off", value, "aria-label": label, ...attrs });
+  return { input, row: ui.el("div", { class: "field" }, ui.el("span", { class: "label" }, ui.t(label)), input) };
+}
+
+/** Endpoint, key, model and parameters; saved on this device (no key). */
+async function pythiaSettings() {
+  const d = structuredClone(PY);
+  const saved = await ui.dialog((inner, done) => {
+    const url = textField("URL", d.endpoint);
+    const model = textField("Model", d.model);
+    const held = ring.keyFor(d.endpoint);
+    const key = textField("API key", "", { type: "password", placeholder: held ? "a key is set (blank keeps it)" : "none (a local server)", autocomplete: "new-password" });
+    let remember = ring.remembered();
+    const preset = ui.popup([["openrouter", "OpenRouter"], ["custom", "Custom URL..."]], d.preset, (v) => {
+      d.preset = v;
+      if (v === "openrouter") { url.input.value = pythia.OPENROUTER.url; if (!model.input.value.trim()) model.input.value = pythia.OPENROUTER.model; }
+      url.input.readOnly = v === "openrouter";
+      if (v === "custom") url.input.focus();
+    }, "Endpoint");
+    url.input.readOnly = d.preset === "openrouter";
+    const problem = ui.el("p", { class: "note problem" });
+    const params = Object.entries({ temperature: "Temperature (0-2)", top_p: "Top P (0-1)", max_tokens: "Max tokens per call", seed: "Seed" }).map(([k, label]) => {
+      const p = d.params[k];
+      const input = ui.el("input", { type: "text", inputmode: "decimal", value: p.value, "aria-label": label, class: "num" });
+      input.disabled = !p.on;
+      input.addEventListener("input", () => { p.value = input.value; });
+      return ui.el("div", { class: "row" }, ui.check(label, p.on, (on) => { p.on = on; input.disabled = !on; }), input);
+    });
+    const steps = textField("Step limit", String(d.maxSteps), { inputmode: "numeric" });
+    const user = textField("Your name in its history", d.user, { placeholder: "User" });
+    const reasoning = ui.popup([["", "Model default"], ["low", "Low"], ["medium", "Medium"], ["high", "High"]], d.reasoning, (v) => { d.reasoning = v; }, "Reasoning effort");
+    const accept = () => {
+      const e = pythia.endpointProblem(url.input.value);
+      if (e) { ui.setText(problem, e); return; }
+      Object.assign(d, { endpoint: url.input.value.trim(), model: model.input.value.trim(), maxSteps: Number(steps.input.value) || 40, user: user.input.value.trim() });
+      ring.retarget(d.endpoint);
+      if (key.input.value.trim()) ring.set(key.input.value, d.endpoint, remember);
+      else if (ring.keyFor(d.endpoint)) ring.set(ring.keyFor(d.endpoint), d.endpoint, remember);
+      key.input.value = "";
+      done(d);
+    };
+    inner.append(
+      ui.el("h2", {}, ui.t("Pythia Settings", "b")),
+      ui.el("div", { class: "cols pythia-cols" },
+        ui.el("div", {},
+          ui.el("fieldset", {}, ui.el("legend", {}, ui.t("Endpoint")), ui.el("div", { class: "row" }, preset), url.row, model.row,
+            ui.el("p", { class: "note" }, ui.t("Any OpenAI-compatible API. A local server must allow this page (Help, Pythia Endpoints)."))),
+          ui.el("fieldset", {}, ui.el("legend", {}, ui.t("Key")), key.row,
+            ui.check("Remember on this device", remember, (on) => { remember = on; }),
+            ui.el("p", { class: "note" }, ui.t("Stored unencrypted in this browser. It goes to this endpoint only.")),
+            ui.el("div", { class: "row" }, ui.button("Forget Key", () => { ring.forget(); remember = false; key.input.placeholder = "none (a local server)"; note("Key forgotten."); })))),
+        ui.el("div", {},
+          ui.el("fieldset", {}, ui.el("legend", {}, ui.t("Parameters (off: the provider's)")), params),
+          ui.el("fieldset", {}, ui.el("legend", {}, ui.t("Agent")), ui.el("div", { class: "row" }, ui.t("Reasoning"), reasoning), steps.row, user.row))),
+      problem,
+      ui.el("div", { class: "buttons" }, ui.button("Cancel", () => done(null)), ui.button("Save", accept, "default")),
+    );
+    return { cancelValue: null };
+  });
+  if (!saved) return false;
+  Object.assign(PY, saved);
+  pythia.saveSettings(PY);
+  if (emu && !card) note("Pythia goes in at the next power on.");
+  return true;
+}
+
+/** Target and goal, then the run: the card is in from power on, so a
+ *  machine without it restarts first. */
+async function pythiaRun() {
+  if (!pythiaSetUp() && !(await pythiaSettings())) return;
+  if (emu?.agent_running()) return ui.alertBox("An agent is running", "KILL it first (F5, or the Pythia window).");
+  const go = await ui.dialog((inner, done) => {
+    const goal = textField("Goal", PY.goal, { placeholder: "print the first ten squares" });
+    let target = PY.target;
+    const apple = !!files.rom;
+    if (!apple) target = "palimpsest";
+    inner.append(
+      ui.el("h2", {}, ui.t("Run Agent", "b")),
+      ui.el("fieldset", {}, ui.el("legend", {}, ui.t("Target")),
+        ui.radio("pythia-target", "Palimpsest's Threadsnake (built in)", target === "palimpsest", () => { target = "palimpsest"; }),
+        ui.el("p", { class: "note" }, ui.t("Full control: its code runs unchecked. KILL and the audit log stay.")),
+        ui.radio("pythia-target", apple ? "Applesoft BASIC (your ROM)" : "Applesoft BASIC (choose Apple's ROM 01 first)", target === "applesoft", () => { if (apple) target = "applesoft"; })),
+      goal.row,
+      ui.el("p", { class: "note" }, ui.t(`${PY.model} at ${new URL(PY.endpoint).host}; each step is a paid call there.`)),
+      ui.el("div", { class: "buttons" }, ui.button("Cancel", () => done(null)), ui.button("Run", () => done({ target, goal: goal.input.value.trim() }), "default")),
+    );
+    return { cancelValue: null, defaultValue: () => ({ target, goal: goal.input.value.trim() }) };
+  });
+  if (!go || !go.goal) return;
+  Object.assign(PY, go);
+  pythia.saveSettings(PY);
+  if (emu && !card) {
+    const v = await ui.ask("Restart the machine?", ["Pythia's card goes in at power on."], [["Cancel", false], ["Restart", true]]);
+    if (!v) return;
+    await powerOff();
+    if (emu) return;
+  }
+  if (!emu) await powerOn();
+  if (!emu) return;
+  try {
+    emu.agent_start(go.target, go.goal, pythia.coreConfig(PY));
+  } catch (e) {
+    return ui.alertBox("The agent won't start", String(e));
+  }
+  pythiaDrain();
+  show("pythia");
+}
+
 // ---------- Actions -----------------------------------------------------
 
 function show(name) { ui.openWindow($(`win-${name}`), { x: 80 + Math.random() * 60, y: 50 + Math.random() * 40 }); }
@@ -651,6 +827,12 @@ async function action(act) {
     case "cycle-age": return setLook({ age: cycle(CAT.ages, S.age) });
     case "prefs": return preferences();
     case "tutorial": return tutorial();
+    case "pythia-settings": return pythiaSettings();
+    case "pythia-run": return pythiaRun();
+    case "pythia-kill": return pythiaKill();
+    case "pythia-log": return show("pythia");
+    case "pythia-save": return pythiaSave();
+    case "pythia-help": return show("pythia-help");
     case "board": return boardEditor();
     default:
       if (act?.startsWith("monitor:")) return setLook({ monitor: act.slice(8) });
@@ -669,7 +851,7 @@ function beforeMenu(m) {
   }
   for (const li of m.querySelectorAll("li[data-need]")) {
     const need = li.dataset.need;
-    li.classList.toggle("disabled", need === "running" ? !emu : !files[need]);
+    li.classList.toggle("disabled", need === "running" ? !emu : need === "agent" ? !emu?.agent_running?.() || !card : need === "runs" ? !runs.count() : !files[need]);
   }
   const j = m.querySelector('li[data-act="joystick"] .t');
   if (j) ui.setText(j, `${S.joystick ? "* " : ""}Joystick Mode`);
@@ -689,7 +871,7 @@ ui.initMenus(fromControl, beforeMenu);
 ui.initWindows((win) => {
   if (win.id === "win-machine") { if (emu) powerOff(); } else win.classList.add("hidden");
 });
-for (const b of document.querySelectorAll("#win-machine [data-act]")) b.addEventListener("click", () => fromControl(b.dataset.act));
+for (const b of document.querySelectorAll("#win-machine [data-act], #win-pythia [data-act]")) b.addEventListener("click", () => fromControl(b.dataset.act));
 $("power-on").addEventListener("click", powerOn);
 
 for (const icon of document.querySelectorAll(".icon")) {
@@ -698,13 +880,13 @@ for (const icon of document.querySelectorAll(".icon")) {
     document.querySelectorAll(".icon.selected").forEach((i) => i.classList.remove("selected"));
     icon.classList.add("selected");
   });
-  const open = () => slot === "board" ? boardEditor() : itemWindow(slot);
+  const open = () => slot === "board" ? boardEditor() : slot === "pythia" ? pythiaSettings() : itemWindow(slot);
   if (slot !== "trash") icon.addEventListener("dblclick", open);
   icon.addEventListener("keydown", (e) => { if (e.key === "Enter" && slot !== "trash") open(); });
   icon.addEventListener("dragstart", (e) => e.dataTransfer.setData("application/x-honeycrisp-slot", slot));
   icon.addEventListener("dragover", (e) => {
     const types = e.dataTransfer.types;
-    const ok = types.includes("Files") ? slot !== "trash" && slot !== "monitor" : slot === "trash" && types.includes("application/x-honeycrisp-slot");
+    const ok = types.includes("Files") ? !["trash", "monitor", "pythia"].includes(slot) : slot === "trash" && types.includes("application/x-honeycrisp-slot");
     if (!ok) return;
     e.preventDefault();
     e.stopPropagation();

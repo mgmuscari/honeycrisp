@@ -295,6 +295,11 @@ impl Emulator {
         };
         if settings.model.trim().is_empty() { return Err("No model: name one in Pythia Settings.".into()); }
         self.pythia.as_mut().expect("checked").configure(settings);
+        // A KILL leaves the card dead until a reset, as F12 on the desktop.
+        if honeycrisp::pythia_host::killed(&mut self.m, PYTHIA_SLOT) {
+            self.panel.push((Kind::Info, "the card was KILLED: a reset revives it".into()));
+            self.m.reset();
+        }
         self.panel.push((Kind::Info, format!("goal: {goal}")));
         self.status.clear();
         self.session = Some(Session::start(&mut self.m, PYTHIA_SLOT, target, goal)?);
@@ -541,6 +546,22 @@ mod tests {
         e.reset();
         assert!(!e.agent_running());
         assert!(e.agent_jsonl().lines().last().unwrap().contains("\"Interrupted\""));
+    }
+
+    #[test]
+    fn a_run_after_a_kill_revives_the_card_with_a_reset() {
+        // A KILL latches the card dead until /RST (the desktop's F12): the
+        // next Run resets first, or it would end KILLED at once.
+        let mut e = pythia();
+        e.agent_start("palimpsest", "print 6 times 7", CONFIG).unwrap();
+        for _ in 0..3000 { e.run(1); if e.agent_request() >= 0.0 { break; } }
+        e.agent_kill();
+        e.agent_start("palimpsest", "again", CONFIG).unwrap();
+        let log: Vec<(String, String)> = serde_json::from_str(&e.agent_log()).unwrap();
+        assert!(log.iter().any(|(_, t)| t.contains("reset")), "it says so: {log:?}");
+        let mut id = -1.0;
+        for _ in 0..3000 { e.run(1); id = e.agent_request(); if id >= 0.0 || !e.agent_running() { break; } }
+        assert!(id >= 0.0, "the new run asks the model: {}", e.agent_status());
     }
 
     #[test]
