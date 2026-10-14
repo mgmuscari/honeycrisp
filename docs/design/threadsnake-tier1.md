@@ -1995,6 +1995,24 @@ frames:
   `$FC`: T6's plan updates that line.)
 - The decoder (above) is the reserve: about 6.7K more, if a slice runs
   short.
+- **What T6a's plan starts from (mailbox #6, #7).** `$FD` takes the
+  slack only if runtime code can go there:
+  - `the_compile_never_polls` roots every `$FD` routine today. T6a's
+    first unit re-keys it to the compiler's own files (lexer.s,
+    compiler.s, comprehensions.s, closures.s, trys.s, seam_fd.s and
+    cp_fstring's file), in the commit that first puts runtime code in
+    `$FD`, with Banks' `$FD` row.
+  - Messages need a home in `$FD`: a `ts_raise_fd` (ts_raise_m already
+    takes its bank from `ts_mbank`) and the bank lint's allowance, in
+    T6a's first unit.
+  - `$FF`'s two spans total 8,538 bytes, no margin for the reader: the
+    reader goes in `$FD`, with `$FF` the overflow for its block layer;
+    T7 is `$FD` too.
+  - T6a counts its `$FE` sites (every `nm_*` access that turns long)
+    before its first unit.
+- **T5's tripwire (#7):** each unit's ROM trailer is compared with its
+  plan line, and a unit that takes T5's `$FC` past 10.5K stops and says
+  so (T6b's `$FC` share is then gone).
 
 **Units:**
 - **T5-0. The bank budget.**
@@ -2058,6 +2076,28 @@ frames:
     flag/width/precision grid over ints, negatives, 0, `INT_MAX` and
     strs. Before U1, `'%5d' % 42` is a TypeError.
   - ROM: `$FC` +2.4K, `$FE` +40 (op_binary's str test).
+  - **As built:**
+    - `format.s` ($FC): `fm_mod` builds the str whole in the capture.
+      `%s`/`%r` print where the piece lands (`ts_print_value`,
+      `ts_print_repr`); an int's digits go there LSB first (base 10
+      from `int_dec`'s dec_buf, 8 and 16 shifted out), with the
+      precision's zeros, then turned round; padding is put in after
+      (`fm_ins`), zeros after the sign and prefix for `0`.
+    - `%a` is `%r`: a native repr already shows every byte past $7F as
+      `\xNN` (an instance's `__repr__` is U5's, escaped there).
+    - The right operand's mode is classified with no frame: a tuple, or
+      one value, which is also the mapping when it is a dict, a list, a
+      range or an instance whose class has `__getitem__` (`dn_findt`).
+    - Errors with the conversion in them ("%x format: ...", "unsupported
+      format character 'q' (0x71) at index 1", the float deviation) go
+      through `fm_raise`'s own codes; the rest are `ec_fmt*`.
+    - The KeyError fix: `<keystr>` (BI_KEYSTR) is KeyError's own
+      `__str__`, which `ex_mattr` gives for KeyError (a cell, or an
+      exception under it); `<excstr>` gives `str(args[0])` for one
+      argument.
+    - Until U5: `(NOPL format)`, `percent_inst_dev.py`.
+    - ROM: `$FC` +2,533, `$FE` +67 (the str test, the builtin's slot
+      and name, three veneers).
 - **U2. The spec mini-language and `format()`.**
   - `fm_spec`: `[[fill]align][sign][z][#][0][width][grouping][.prec][type]`
     as CPython parses it (a fill is any character before an align;

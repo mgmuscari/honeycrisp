@@ -371,6 +371,24 @@ nm_dkeys   = c3_h + 2               ; dicts.s nm_str: the strs of the names
                                     ; CN_N + DN_N), made at boot (a root; 0:
                                     ; not yet), #58.2
         .assert nm_dkeys + 4 <= gc_work, "T4's dunder state runs into gc_work"
+fm_s       = nm_dkeys + 4           ; format.s (T5): the format str (4),
+fm_i       = fm_s + 4               ; the next character's index,
+fm_args    = fm_i + 2               ; %'s arguments: a tuple, or the one
+fm_argn    = fm_args + 4            ; value (4); how many ($FFFF: the one
+fm_argi    = fm_argn + 2            ; value), the next ($FFFE: the one
+                                    ; value, not yet taken; $FFFF: taken),
+fm_dict    = fm_argi + 2            ; the mapping for %(key) (4; 0: none),
+fm_fl      = fm_dict + 4            ; a conversion's FM_* flags,
+fm_wid     = fm_fl + 2              ; its width,
+fm_prec    = fm_wid + 2             ; its precision ($FFFF: none),
+fm_mark    = fm_prec + 2            ; where its piece starts in the capture,
+fm_ch      = fm_mark + 2            ; and its conversion character
+        .assert fm_ch + 2 <= gc_work, "format.s's state runs into gc_work"
+FM_LEFT    = $01                    ; - (fm_fl)
+FM_PLUS    = $02                    ; +
+FM_SPACE   = $04                    ; space
+FM_ALT     = $08                    ; #
+FM_ZERO    = $10                    ; 0
 TS_STATE_END = cl_epoch + 2
         .assert mt_grid + MR_ROWS*MT_NAMES <= cp_kwtop, "the method grid runs into cp_kwn"
         .assert TS_STATE_END <= nm_text, "Tier 1's state runs into the name text"
@@ -784,7 +802,7 @@ KW_DEL     = 30
 KW_YIELD   = 31
 KW_NONLOCAL = 32
 KW_N       = 35             ; every Python keyword is reserved
-BI_N       = 78             ; builtins, named after the keywords
+BI_N       = 79             ; builtins, named after the keywords
 ; builtins that are also types (isinstance, <class '...'>)
 BI_PRINT   = 0              ; (U9: its restart record)
 BI_STR     = 2
@@ -835,6 +853,7 @@ BI_HT      = 74             ; <ht>(op, ...): the prelude's hash-table
 BI_OBJHASH = 75             ; object.__hash__ (U14, #36.3)
 BI_EXCINIT = 76             ; <excinit>, <excstr>: BaseException's __init__
 BI_EXCSTR  = 77             ; and __str__, through super() (U15: exc.s)
+BI_KEYSTR  = 78             ; <keystr>: KeyError's own __str__ (T5 U1)
 C_TYPEX    = $0800          ; any other type (NoneType, function, an
                             ; iterator's...) is C_TYPEX + 4 * its TX_* code
 C_EXC      = $0A00          ; exception class k (exc.s EX_*) is C_EXC + 4k

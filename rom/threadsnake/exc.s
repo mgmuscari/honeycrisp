@@ -568,9 +568,8 @@ ex_mattr:
         ldx #C_BUILTIN+4*BI_EXCINIT
         cmp #CN_INIT
         beq @y
-        ldx #C_BUILTIN+4*BI_EXCSTR
         cmp #DN_STR
-        beq @y
+        beq @str
         ldx #C_BUILTIN+4*BI_OBJREPR
         cmp #DN_REPR
         beq @y
@@ -579,6 +578,19 @@ ex_mattr:
 @y:     txa
         sec
         rts
+@str:   ldx #C_BUILTIN+4*BI_KEYSTR ; (KeyError's own, under KeyError: T5
+        lda t0+2                ; U1; t0 a class cell, or an exception)
+        bne @inst
+        lda t0
+        cmp #C_EXC+4*EX_KEY
+        beq @y
+        bra @base
+@inst:  ldx #C_EXC+4*EX_KEY
+        jsr ex_tisa
+        ldx #C_BUILTIN+4*BI_KEYSTR
+        bcs @y
+@base:  ldx #C_BUILTIN+4*BI_EXCSTR
+        bra @y
 
 ; Carry set and A = the builtin that is attribute err_name of an exception
 ; class itself (a cell: ValueError.__init__ ...), reached as object.X is
@@ -636,6 +648,30 @@ bi_excinit:
 ; BaseException.__str__(self) (<excstr>: super().__str__() in a class's
 ; own, U15): str() natively (pr_nofr), never self's own __str__ again.
 bi_excstr:
+        lda bi_argc             ; one argument: str(args[0]), a KeyError's
+        cmp #1                  ; too (only KeyError's own __str__ is a
+        bne bi_keystr
+        lda [bi_args]           ; repr: <keystr>, T5 U1)
+        sta t0
+        ldy #2
+        lda [bi_args],y
+        sta t0+2
+        jsl ts_type_l
+        cmp #TY_EXC
+        bne bi_keystr
+        jsr ex_nargs
+        cmp #1
+        bne bi_keystr
+        jsr ex_arg0
+        lda #$0001
+        sta f:pr_nofr
+        jsl ts_str_l
+        lda #$0000
+        sta f:pr_nofr
+        rts
+; KeyError.__str__(self) (<keystr>): as str(self), natively, its one
+; argument a repr.
+bi_keystr:
         lda #$0001
         sta f:pr_nofr
         jsl bi_str_l

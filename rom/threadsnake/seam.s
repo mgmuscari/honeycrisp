@@ -183,6 +183,9 @@ ts_puts_fd:
         LONG ts_putname_l, ts_putname
         LONG str_cstr_l, str_cstr
         LONG ts_str_cap_l, ts_str_cap
+        LONG ts_str_l, ts_str           ; (format.s, exc.s: T5)
+        LONG int_dec_l, int_dec
+        LONG dict_get_l, dict_get
         LONG py_agent_code_l, py_agent_code
         LONG ht_contains_l, ht_contains     ; (classes.s)
         LONG dict_set_l, dict_set
@@ -222,6 +225,7 @@ ts_puts_fd:
         THUNK bxv_objhash, bi_objhash_l
         THUNK bxv_excinit, bi_excinit_l
         THUNK bxv_excstr, bi_excstr_l
+        THUNK bxv_keystr, bi_keystr_l
         LONG ts_typecell_l, ts_typecell
         LONG mt_find_l, mt_find
         LONG ts_setattr_l, ts_setattr
@@ -445,6 +449,8 @@ ts_truth_l:
         LONG bi_objhash_l, bi_objhash
         LONG bi_excinit_l, bi_excinit
         LONG bi_excstr_l, bi_excstr
+        LONG bi_keystr_l, bi_keystr
+        LONG fm_mod_l, fm_mod           ; (format.s: T5)
         LONG dn_objattr_l, dn_objattr
         LONG dn_eqother_l, dn_eqother
         LONG dn_cmpother_l, dn_cmpother

@@ -661,7 +661,16 @@ op_binary:
         sbc #8
         sta vm_sp
         jmp vm_push_r0_2
-@slow:  lda t0+2                 ; an instance either side: its dunder's
+@slow:  lda 1,s                 ; str % anything: str's own, before an
+        and #B_INPLACE-1        ; instance's dunder (CPython tries
+        cmp #B_MOD              ; str.__mod__ first: T5, format.s)
+        bne @gate
+        jsr str_t0
+        bcc @gate
+        pla
+        jsl fm_mod_l
+        brl @done
+@gate:  lda t0+2                 ; an instance either side: its dunder's
         beq @t1                 ; frame (T4 U7: dunders.s; carry clear:
         lda t0                  ; none to run)
         and #$0003

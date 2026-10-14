@@ -177,6 +177,17 @@ ec_joinitem: .byte "TypeError: sequence item ",5,": expected str instance, ",3,"
 ec_fill1: .byte "TypeError: The fill character must be exactly one character long",0
 ec_fillchr: .byte "TypeError: The fill character must be a unicode character, not ",2,0
 
+; ---- format.s (T5)
+ec_fmtinc: .byte "ValueError: incomplete format",0
+ec_fmtkey: .byte "ValueError: incomplete format key",0
+ec_fmtnargs: .byte "TypeError: not enough arguments for format string",0
+ec_fmtnotall: .byte "TypeError: not all arguments converted during string formatting",0
+ec_fmtmap: .byte "TypeError: format requires a mapping",0
+ec_fmtstar: .byte "TypeError: * wants int",0
+ec_fmtchar: .byte "TypeError: %c requires int or char",0
+ec_fmtcover: .byte "OverflowError: %c arg not in range(0x110000)",0
+ec_fmtcrange: .byte "OverflowError: %c arg not in range(256)",0  ; (chr()'s: Strings are bytes)
+
 ; ---- dicts.s
 ec_popitem: .byte "KeyError: popitem(): dictionary is empty",0  ; (str(e): its repr)
 

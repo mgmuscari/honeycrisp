@@ -60,7 +60,11 @@ so `len("é")` is 2. A repr shows such bytes as `\xNN`. `chr(i)` makes
 the one byte i, so it takes 0..255 and raises `ValueError: chr() arg not
 in range(256)` above that, where CPython goes to 0x10FFFF.
 
-Pinned by `tests/threadsnake/unicode.py` and `tests/threadsnake/chr_bytes.py`.
+`'%c' % i` takes the same range: past 255 (and to 0x10FFFF, where
+CPython's `%c` goes) it is `OverflowError: %c arg not in range(256)`.
+
+Pinned by `tests/threadsnake/unicode.py`, `tests/threadsnake/chr_bytes.py`
+and `tests/threadsnake/percent_c_dev.py`.
 
 ## Sets of strs, tuples and frozensets iterate in another order
 
@@ -529,6 +533,11 @@ under one of these lines. CPython calls the dunder in every case.
   an instance: `__contains__`'s for `in`, `__eq__`'s for a `!=` made
   from it, and `__exit__`'s for an exception in a `with` (U16): the
   SystemError.
+- (NOPL format) Until T5 U5 sends it to bytecode: `%` whose value an
+  instance's `__str__` or `__repr__` must print (`'%s' % P()`, a list of
+  them), or whose mapping is an instance (`'%(k)s' % G()`), is the
+  SystemError, loud rather than wrong. Pinned by
+  `tests/threadsnake/percent_inst_dev.py`. (T5 U5 removes this line.)
 
 Pinned by `tests/threadsnake/nopl_hash_dev.py` and
 `tests/threadsnake/nopl_truth_dev.py`.

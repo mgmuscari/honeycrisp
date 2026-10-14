@@ -43,6 +43,7 @@ rom_files!(
     "threadsnake/pause.s",
     "threadsnake/classes.s",
     "threadsnake/dunders.s",
+    "threadsnake/format.s",
     "threadsnake/messages_fc.s",
     "threadsnake/seam_fd.s",
     // bank $FD
@@ -478,7 +479,8 @@ mod tests {
             ("cx_add", "ht_find", "a keyword's name: str_t0 has checked it is a str"),
             ("cx_add", "ts_print_repr", "TypeError's message: the str name (TSF_ERRMSG)"),
             ("bi_objrepr", "bi_repr_l", "object.__repr__: pr_nofr (never the class's __repr__)"),
-            ("bi_excstr", "bi_str_l", "BaseException.__str__: pr_nofr (never the class's __str__, U15)"),
+            ("bi_keystr", "bi_str_l", "KeyError.__str__ and BaseException.__str__: pr_nofr (never the class's __str__, U15)"),
+            ("bi_excstr", "ts_str_l", "BaseException.__str__ of one argument: str(args[0]), pr_nofr (T5 U1)"),
             ("bi_delattr", "ht_del_l", "an instance's __dict__ by a str name"),
             ("ht_put", "ht_add_h_l", "ht_noeq: <hfind> compared, the native add compares nothing"),
             ("ht_delent", "ht_del_h_l", "ht_noeq: by its stored hash and itself, no __eq__"),
@@ -534,6 +536,8 @@ mod tests {
             ("repr", "PL_ECHO", &["op_print_expr"]),
             ("repr", "PL_PRINT", &["bi_print"]),
             ("repr", "PL_STRC", &["bi_str", "bi_repr", "bxv_objstr"]),
+            // str % args with an instance to print (until T5 U5's <pmod>)
+            ("repr", "NOPL format", &["op_binary"]),
             ("truth", "FRK_TRB1", &["op_not"]),
             ("truth", "FRK_TRB3", &["op_pop_jump_if_false", "op_jump_if_false_or_pop", "op_jump_if_true_or_pop"]),
             ("truth", "PL_ANY", &["bxv_any"]),
@@ -707,6 +711,7 @@ mod tests {
             ("dn_strof", 1, "str() of an exception: BaseException's __str__ stands before any __repr__"),
             ("ex_methattr", 1, "BaseException's methods, for an exception alone"),
             ("bi_excinit", 1, "BaseException.__init__'s self must be an exception"),
+            ("bi_excstr", 1, "BaseException.__str__'s args[0] is an exception's, a class's own too (T5 U1)"),
             ("ex_inst", 1, "raise: an exception is raised as it is"),
             ("gc_contents", 2, "marking: TY_EXC has its own branch (its cells, EX_CLASS to EX_FLAGS)"),
         ];
