@@ -678,22 +678,52 @@ mod tests {
         }
     }
 
-    /// #56: an exception of a class's own is an instance at every gate. A
-    /// `cmp #TY_INST` has TY_EXC tested within four lines (the gates whose
-    /// next step asks the class: dn_icls and the rest read IN_CLASS, where
-    /// EX_CLASS is), or the gate is containers.s ty_inst's (`jsr ty_inst`,
-    /// no cmp), or the place is named here with why it isn't a gate (U15b).
+    /// #56: an exception of a class's own is an instance at every gate,
+    /// and goes where an instance goes (#59.2). A `cmp #TY_INST` and a
+    /// `cmp #TY_EXC` within four lines of each other must send the two
+    /// types to the same place (the label a `beq` takes, or what follows
+    /// a `bne`), where the class is asked (dn_icls and the rest read
+    /// IN_CLASS, where EX_CLASS is); containers.s ty_inst's gates (`jsr
+    /// ty_inst`) do it by construction. Any other test of either type is
+    /// named here with why (U15b, U16b).
     #[test]
     fn every_instance_gate_takes_an_exception() {
-        let not_gates: &[(&str, &str)] = &[
+        let named: &[(&str, &str)] = &[
+            ("ty_inst", "the predicate itself"),
             ("ts_typecell", "type(): TY_EXC is sent to the same @inst a few lines on"),
-            ("cl_puttype", "an exception of a class's own is tested just before it"),
+            ("ts_typename", "a class's own exception is named as an instance is (object), a cell's by ex_name_x"),
+            ("ts_print_value", "TY_EXC has its own branch (exc.s ex_pval: the class asked for __str__)"),
+            ("ts_print_repr", "TY_EXC has its own branch (exc.s ex_prval: the class asked for __repr__)"),
+            ("mt_data", "TY_EXC has its own branch: ex_getattr's data fields, then cl_instattr, the instance's way"),
+            ("op_load_method", "an exception's method: mt_data's TY_EXC branch binds it"),
+            ("cl_setattr", "an exception's own fields first (ex_nofield), then the instance's cl_isetattr"),
+            ("cl_delattr", "the same, then cl_idelattr"),
+            ("cl_call", "the instance just made: an exception takes any arguments but keywords"),
+            ("cl_idict", "an exception always has a dict, a builtin one's too"),
+            ("cl_puttype", "a class's own exception is named as an instance is (the same @in)"),
             ("ga_miss", "hasattr's quick miss: an exception's own fields aren't in its dict, so it takes the prelude's way"),
+            ("dn_strof", "str() of an exception: BaseException's __str__ stands before any __repr__"),
+            ("ex_methattr", "BaseException's methods, for an exception alone"),
+            ("bi_excinit", "BaseException.__init__'s self must be an exception"),
+            ("ex_inst", "raise: an exception is raised as it is"),
             ("gc_contents", "marking: TY_EXC has its own branch (its cells, EX_CLASS to EX_FLAGS)"),
-            ("op_load_method", "an exception's method: mt_data's TY_EXC branch (ex_getattr, cl_instattr) binds it"),
-            ("mt_data", "TY_EXC has its own branch above (ex_getattr)"),
-            ("ts_print_value", "TY_EXC has its own branch above (exc.s ex_pval)"),
         ];
+        // Where a type test sends its type: a beq's label, or what follows
+        // a bne (its label, or the line itself).
+        fn target(lines: &[&str], n: usize) -> Option<String> {
+            let code = |l: &str| l.split(';').next().unwrap().trim().to_string();
+            let next = code(lines.get(n + 1)?);
+            let next = next.split_once(':').map_or(next.as_str(), |(a, b)| if a.starts_with('@') { b.trim() } else { next.as_str() }).to_string();
+            if let Some(l) = next.strip_prefix("beq ") {
+                return Some(l.trim().to_string());
+            }
+            next.strip_prefix("bne ")?;
+            let after = lines.get(n + 2)?;
+            Some(match after.split_once(':') {
+                Some((a, _)) if !a.is_empty() && !a.starts_with(char::is_whitespace) => a.to_string(),
+                _ => format!("line {}", n + 3),
+            })
+        }
         let mut bad = Vec::new();
         let mut used = std::collections::HashSet::new();
         for (name, text) in FILES.iter().filter(|(n, _)| n.starts_with("threadsnake/")) {
@@ -706,21 +736,30 @@ mod tests {
                         label = lab;
                     }
                 }
-                if !code(l).contains("cmp #TY_INST") {
+                let (me, other) = if code(l).contains("cmp #TY_INST") {
+                    ("cmp #TY_INST", "cmp #TY_EXC")
+                } else if code(l).contains("cmp #TY_EXC") {
+                    ("cmp #TY_EXC", "cmp #TY_INST")
+                } else {
+                    continue;
+                };
+                if named.iter().any(|(g, _)| *g == label) {
+                    used.insert(label);
                     continue;
                 }
-                let near = lines[n.saturating_sub(4)..(n + 5).min(lines.len())].iter().any(|x| code(x).contains("TY_EXC"));
-                if not_gates.iter().any(|(g, _)| *g == label) {
-                    used.insert(label);
-                } else if !near {
-                    bad.push(format!("{name}:{}: in {label}", n + 1));
+                let mine = target(&lines, n);
+                let routed = (n.saturating_sub(4)..(n + 5).min(lines.len()))
+                    .filter(|&k| code(lines[k]).contains(other))
+                    .any(|k| mine.is_some() && target(&lines, k) == mine);
+                if !routed {
+                    bad.push(format!("{name}:{}: {me} in {label}", n + 1));
                 }
             }
         }
-        for (g, _) in not_gates {
-            assert!(used.contains(g), "{g} is named but has no cmp #TY_INST");
+        for (g, _) in named {
+            assert!(used.contains(g), "{g} is named but tests neither type");
         }
-        assert!(bad.is_empty(), "instance gates that don't take an exception of a class's own (#56):\n{}", bad.join("\n"));
+        assert!(bad.is_empty(), "type tests that don't send an exception of a class's own where an instance goes (#56, #59.2):\n{}", bad.join("\n"));
     }
 
     /// dunders.s cn_strs (#58.2): every slot is a str object a lookup can

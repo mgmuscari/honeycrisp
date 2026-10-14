@@ -1633,6 +1633,17 @@ the lead.
     pin and a deviations line.
   - The exception classes are exempt: subclassing them must work (U15).
     `object` as a base is normal.
+- **U16b, as built** (#59.2):
+  - map() and filter() take an instance whose class has __iter__ or
+    __getitem__ (the verifier's repro): calls.s `ts_iterable` asks
+    dn_isiter, and their prelude functions iterate it in bytecode.
+    Pin: map_filter_inst.py.
+  - rom.rs `every_instance_gate_takes_an_exception` checks the routing
+    now: a `cmp #TY_INST` and a `cmp #TY_EXC` within four lines must
+    send both types to the same place (a beq's label, or what follows a
+    bne); every other test of either type is named there with why (18,
+    ts_print_repr's and mt_data's among them). Sending op_binary's
+    TY_EXC elsewhere fails it.
 - **U16c, as built** (#58, merge-blocking):
   - #58.1: a NOP (OP_NOP, 1 byte) after BEFORE_WITH and after
     WITH_EXIT, and cp_calllike total again (both 1). What the push of

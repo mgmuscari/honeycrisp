@@ -1543,8 +1543,10 @@ cx_add: jsr str_t0
         jmp ts_err_end
 @add:   jmp ht_add
 
-; Carry set when t0 can be iterated (ts_iter would take it).
-; Entry A16 I16; exit A16 I16. A, p2 clobbered.
+; Carry set when t0 can be iterated: ts_iter would take it, or it is an
+; instance whose class has __iter__ or __getitem__ (map(), filter(): their
+; prelude functions iterate it in bytecode, U16b).
+; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
 ts_iterable:
         jsr ts_type
         cmp #TY_ITER
@@ -1567,8 +1569,8 @@ ts_iterable:
         beq @yes
         cmp #TY_VIEW
         beq @yes
-        clc
-        rts
+        jsl dn_isiter_l         ; an instance with __iter__ or __getitem__
+        rts                     ; (dunders.s; its consumer is bytecode, U16b)
 @yes:   sec
         rts
 
