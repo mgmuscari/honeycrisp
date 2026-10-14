@@ -221,3 +221,47 @@ U6, U6b, U6c and U6d were reviewed with it.
   - TabError is T6a's.
 
 Verdict: T5 holds against its Consequences. There's one text fix (the CO_SPARE assert in fm_opfmt) and the forward items above for T6a's plan.
+
+## The verifier's final pass
+
+Every unit was verified in its own clean export (`git archive` of the commit, its own target dir), with the full suites each time. The last pass was at **bfe7c06** (U6e).
+- **Suites:** lib 461, oracle normal and torture (the whole corpus, collection at every allocation), oracle rest 19, pythia 79, and every other binary, all green.
+- **Keyboard paths at bfe7c06:**
+  - the KILL tests (8) pass in 3 of 3 runs;
+  - ai_card 54 (4 live-model tests ignored);
+  - the monitor and 128K-monitor KILL tests, Applesoft's hook and type-ahead tests, and Ctrl-C at the prompt (typed and typed-ahead);
+  - the foreign-KSW-hook pin.
+- At 0c3456f the torture run was cut off (exit 144, the run killed under load 26), so torture is verified at bfe7c06, not at 0c3456f.
+
+**Totals against T5-0 (70ce68a, k0 frames):**
+- while 322 → 323, append 187 → 188, lower().split() 213 → 214, dict.get 174 → 176 (+1.1%), sorted key 635 → 636.
+- for, call, call kw, split, sorted, iters, raise_keyerror and raise_hasattr are unchanged. Boot is 56 → 56.
+- U5 had pushed dict.get to 178 and append to 190; U6's mt_jname fix brought them back.
+- ROM (highest+1): $FC 51,979 → 61,277 (+9,298), $FD 34,322 → 38,095 (+3,773), $FE 52,710 → 53,337 (+627).
+- try_hard_classes under torture: 58,462 → 58,538 of 60,000. errors_gen_19: 100,160 → 100,216.
+
+**Unseen programs** (CPython 3.13.15 as the oracle; about 150 programs, normal and torture):
+- These match:
+  - `%`: the flag/width/precision grid, 18 errors, INT_MAX;
+  - the spec grid: 40 specs × 4 values plus 63 edge and error cases, word for word;
+  - str.format: 22 forms, 47 errors;
+  - f-strings: `=`, nesting three deep, PEP 701 quotes, scopes and closures;
+  - __format__, __str__ and __repr__ on instances through all four surfaces, with every dunder call counted in CPython's order (24 cases, `%`'s error ordering included after U5c);
+  - triple-quoted and raw literals, and the 3.13 docstring dedent;
+  - REPL pastes: brackets, triples, `'\'('`, comments, and Ctrl-C at `...` with no leftover names.
+- Line numbers after multi-line triples match CPython's (8, 4 and 7), checked via Pythia pauses.
+
+**What the running system decided:**
+- **Plan citations (#5):** `RS_BIN` didn't exist (one OP_BINARY+1 record). cp_compile_l has 6 call sites, not 3.
+- **REDs found by unseen probes, all fixed:**
+  - `str.<format>()` in an error message, and field `.attr`s interning names (MemoryError at the 671st), fixed in U3b;
+  - the `%` __str__/error ordering (#18), fixed in U5c;
+  - the cleandoc first line, fixed in U6;
+  - a raw f-string ending `\\` that hung the lexer, fixed in U6c.
+- **Not RED:** the str.format(1) messages were already right, so mt_call shipped as hardening.
+- **Mutation:** removing op_convert/op_format from the dispatch-table line fails the lint, naming both paths to dn_prinst.
+- **The pythia regression:** `no_queued_key_is_taken_after_kill` failed 3/3 from U5d (bisected: pass at 28df45c, fail at a0d3b61) through 5ac88ff. The cause, confirmed by instrumenting: half-typed `print(` fragments left the REPL in `...` until `>>>` scrolled off. Fixed by U6d/U6e, with Maddy's ruling (mailbox #30) that a KILL cancels the agent's half-typed line. The unit commits had reported lib counts, not the pythia binary; every export now runs it.
+
+**Open, minor, carried to T6a:** `C.__class__` on a user class raises AttributeError (CPython: `<class 'type'>`). It has no deviation line yet. `__class__` on builtin values and instances is right.
+
+**A process slip:** while checking the plan's citations, the verifier ran `git checkout -q 0efea9a --` in the main tree. That detached HEAD, and T5's commits sat off the branch until the lead moved it. Nothing was lost, since every verification ran from `git archive` of a hash.
