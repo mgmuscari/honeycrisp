@@ -311,6 +311,8 @@ bi_names:
         .byte 8,"<objfmt>", 5,"<asc>", 5,"<pmm>", 8,"<fsplit>"
         .byte 7,"globals"
         .byte 4,"open", 7,"<fread>", 10,"<filecode>" ; (T6a U5)
+        .byte 5,"<imp>", 9,"<impstar>", 9,"<sysmods>", 9,"<syspath>" ; (T6a U6)
+        .byte 9,"<tryread>", 8,"<newmod>", 9,"<compmod>", 10,"<modready>", 9,"<initing>"
 ; ...then the names of methods and of the attributes and keyword arguments
 ; builtins know (methods.s: MT_FIRST + j is the j-th).
 mt_names:
@@ -341,7 +343,7 @@ mt_names:
         .byte 5,"<all>", 5,"<any>", 8,"<callit>", 11,"<enumerate>", 8,"<filter>", 4,"<in>"
         .byte 6,"<list>", 5,"<map>", 7,"<notin>", 8,"<unpack>", 5,"<via>", 5,"<zip>"
         .byte 5,"<mro>", 10,"<getattr3>", 9,"<hasattr>", 7,"<callp>"
-        .byte 6,"<open>"
+        .byte 6,"<open>", 8,"<import>"
         .byte 4,"args", 1,"f", 1,"i", 3,"its", 1,"j", 1,"n"
         .byte 3,"out", 3,"row", 1,"s", 1,"v"
         .byte 0

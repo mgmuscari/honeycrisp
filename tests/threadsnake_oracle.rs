@@ -747,10 +747,10 @@ fn a_failed_disk_read_ends_with_the_motor_off() {
     assert_eq!(hits, 16, "every sector of track 0");
     let out = r.exec("open('data.txt')", 4000).unwrap();
     assert_eq!(out.text, "OSError: [Errno 5] Input/output error\n");
-    // U5b (#20.4): a block gives up within its one budget (PD_FIELDS
-    // address fields, PD_TRIES checksums: 104 frames, a good disk's open()
-    // of two blocks 73; it was 32 tries a sector before).
-    assert!(out.frames <= 120, "a block of bad checksums: open() {} frames", out.frames);
+    // U5b (#20.4), #23: a block gives up within its one budget
+    // (PD_FIELDS address fields, PD_TRIES checksums: 246 frames, a good
+    // disk's open() of two blocks 73; it was 32 tries a sector at U5).
+    assert!(out.frames <= 260, "a block of bad checksums: open() {} frames", out.frames);
     assert!(!r.m.sys.iwm.motor_on(), "the motor is off after the failed read");
     r.load_program(LOOP).unwrap();
     let after = r.exec("run()", 2000).unwrap();

@@ -3260,6 +3260,82 @@ names it would need 64K of its own until module dicts replace it.
       gone from `sys.modules`.
   - ROM: `$FD` +2.6K (the compiler 0.8K, `<import>`'s source 1.2K,
     natives 0.6K), `$FE` +300 (three ops, two classes).
+  - **As built:**
+    - **No new opcodes.** `import a.b [as c]` compiles to a call,
+      `<imp>('a.b', None, mode)`: mode 0 is the top module (bound to
+      `a`), mode 1 the module named (bound to `c`). `from m import x,
+      y as z` is `<imp>('m', ('x', 'y'), 2)`, a tuple unpacked into
+      `x` and `z`. `from m import *` is `<impstar>(<imp>('m', None,
+      1))`: native, into the caller's module (a function's or class's
+      is CPython's SyntaxError).
+      - The dotted name and the fromlist's names are str constants.
+      - `from . import` is a SyntaxError, a deviation.
+    - **`<imp>`** (modules.s) answers from sys.modules when the module
+      is there and done (MO_INIT 0), and a fromlist whose names it has.
+      Anything else tail-calls the prelude's `<import>` (gl_import,
+      Python, in `$FF`; gn_load reads `$FF` sources now, PL_FF0 on).
+    - **`<import>` is CPython's importlib, small:**
+      - each dotted part from sys.modules or `sys.path`'s directories
+        (`<tryread>(d + '/' + part + '.py')`);
+      - `<newmod>` puts the module in sys.modules before its code runs,
+        `__name__` and `__file__` set, MO_INIT 1;
+      - `<compmod>` compiles the source into the module's dict, and
+        `exec(code, vars(m))` runs it, a frame;
+      - on any exception the module comes out of sys.modules and the
+        error goes on;
+      - `<modready>` clears MO_INIT;
+      - a fromlist name it lacks is ImportError in 3.13's words, the
+        circular wording when MO_INIT is set (`<initing>`). That has
+        3.13's two forms (reviewer #20, measured by the verifier): when
+        the module's folder is sys.path[0], `cannot import name 'Y'
+        from 'c' (consider renaming '/c.py' if it has the same name as
+        a library you intended to import)`; elsewhere, `... from
+        partially initialized module 'c' (most likely due to a circular
+        import) (/pkg/c.py)`. The first is pinned here (import_dev); the
+        second needs a module outside sys.path[0], so U7 pins it.
+
+      No new frame kind and no unwinder hook: a frame running module
+      code is an ordinary one (#5.5, answered by #5's
+      "a plain try/except").
+    - **Inserts:** `<newmod>`'s and `<impstar>`'s go through
+      `md_putstr` (HTN_STR, by bytes: no `__eq__`, a lint cut with that
+      reason).
+    - **sys.path** is a list made with each `__main__` (`md_path`, a
+      root), `['/']`.
+    - **The block budget, raised (#23, in this commit):** 16
+      checksums, 240 address fields (15 revolutions) and 2
+      recalibrations a block, RWTS's patience for worn floppies, since
+      Ctrl-C now gets in between blocks. Measured: open() on a disk
+      whose first block is all bad checksums, 246 frames (73 for a good
+      disk's two blocks), so a bad block fails in about 3 s; with both
+      recals, about 4 s counted. A read on a real machine would settle
+      the number (a close note).
+    - **`<tryread>`** is `<fread>` with U5b's errors: None only where
+      the file isn't there (or no disk, or a directory); a damaged disk
+      is OSError [Errno 5] and a map past 8 KB is its OSError, so an
+      import never reads a broken disk as a missing module.
+    - **ImportError and ModuleNotFoundError** are classes 28 and 29
+      (EX_N 30 of the 32 `py_cmask` holds).
+    - **Pythia's reference** names import, open and the two classes. Its
+      stale lines ("one table of globals", "Not yet: imports", exec's
+      dict refused) went, so it stays under 6,000 bytes. One palimpsest.rs
+      assertion pinned the old exec wording; it now pins the new.
+    - **RED:** `libs/hello_import` (import was a SyntaxError):
+      - `import x`, `as`, `from` with brackets and a trailing comma;
+      - `*` with and without `__all__`;
+      - a second import that runs nothing;
+      - a circular pair;
+      - ModuleNotFoundError;
+      - a module that raises, taken out and run again;
+      - imports inside a function;
+      - `import greet.sub` on a module that isn't a package, uncaught.
+
+      Deviation pins: `libs/import_dev` (the disk's paths in repr and
+      ImportError, the circular wording), `relimport_dev.py`.
+      `import_star_func.py` is CPython's SyntaxError.
+    - **Found by the RED:** `cp_dotted_str` let `cp_nmtext` clobber X
+      in its length loop. One name got the right length by luck; a
+      dotted name got a short str and overran it.
 - **U7. Packages.**
   - `import a.b` imports `a` (its `__init__`), then `a.b` as an
     attribute of `a`. It binds `a`, or with `as` binds `a.b`.

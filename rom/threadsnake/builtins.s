@@ -41,6 +41,9 @@ bi_table:
         .word bxv_objfmt & $FFFF, bxv_asc & $FFFF, bxv_pmm & $FFFF, bxv_fsplit & $FFFF
         .word bi_globals & $FFFF        ; (modules.s)
         .word bi_open & $FFFF, bi_fread & $FFFF, bi_fcode & $FFFF ; (modules.s)
+        .word bi_imp & $FFFF, bi_impstar & $FFFF, bi_sysmods & $FFFF, bi_syspath & $FFFF
+        .word bi_tryread & $FFFF, bi_newmod & $FFFF, bi_compmod & $FFFF
+        .word bi_modready & $FFFF, bi_initing & $FFFF ; (modules.s, U6)
         .assert * - bi_table = BI_N * 2, "a builtin without a routine"
 ; Per builtin: 1 when it takes keyword arguments (methods.s kw_get).
 bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
@@ -62,6 +65,7 @@ bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
         .byte 0, 0, 0, 0        ; <objfmt>, <asc>, <pmm>, <fsplit>
         .byte 0                 ; globals
         .byte 0, 0, 0           ; open, <fread>, <filecode>
+        .byte 0, 0, 0, 0, 0, 0, 0, 0, 0 ; <imp> .. <initing>
         .assert * - bi_kwok = BI_N, "a builtin without its keyword flag"
 
 
@@ -1003,6 +1007,7 @@ is_types:
         .byte 0, 0, 0, 0        ; <objfmt>, <asc>, <pmm>, <fsplit>
         .byte 0                 ; globals
         .byte 0, 0, 0           ; open, <fread>, <filecode>
+        .byte 0, 0, 0, 0, 0, 0, 0, 0, 0 ; <imp> .. <initing>
         .assert * - is_types = BI_N, "a builtin without its isinstance type"
 
 ; repr(x): a new str of what printing x's repr prints. restartable, as

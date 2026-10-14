@@ -641,6 +641,13 @@ md_new: lda t1+2
         iny
         lda #$0000
         sta [p0],y
+        ldy #MO_INIT            ; (its code: not running, int 0)
+        lda #$0001
+        sta [p0],y
+        iny
+        iny
+        lda #$0000
+        sta [p0],y
         jmp gc_drop
 ; t3 = the newest hold.
 md_held:
@@ -719,9 +726,23 @@ md_newmain:
         lda r0+2
         sta t2+2
         jsr ht_add_h
-        jmp gc_drop
-        .align 4                ; (a cell: its low bits 00)
+        jsr gc_drop
+        lda #1                  ; sys.path: ['/'], the disk's root (U6)
+        jsr ls_new
+        lda p0
+        sta f:md_path
+        sta p1
+        lda p0+2
+        sta f:md_path+2
+        sta p1+2
+        lda #s_root & $FFFF
+        sta t1
+        lda #^s_root
+        sta t1+2
+        jmp ls_append
+        .align 4                ; (cells: their low bits 00)
 s_prename: NAMESTR 9, "<prelude>"
+s_root: NAMESTR 1, "/"
 
 ; cp_gd = __main__'s dict / the prelude's: the module a compile binds.
 ; Entry A16 I16; exit A16 I16. A clobbered.
@@ -920,6 +941,15 @@ s_moder: NAMESTR 1, "r"
 ; isn't there (no disk is the same: nothing is there), OSError for a
 ; read that fails or a directory, MemoryError past a str's size.
 bi_fread:
+        lda #$0000
+        bra fl_read
+; <tryread>(path): the same, but None when it isn't there (or is a
+; directory); and a 0 follows its text, for the compiler (the importer's:
+; prelude <import>, U6).
+bi_tryread:
+        lda #$0001
+fl_read:
+        pha                     ; 1,s: <tryread>'s
         ldx #1
         ldy #1
         jsr bi_nargs
@@ -949,15 +979,22 @@ bi_fread:
         pha
         jsl pd_done_l
         pla
-        beq @fnf                ; (not there; no disk is the same)
+        beq @nf                 ; (not there; no disk is the same)
         cmp #$28
-        beq @fnf
+        beq @nf
         cmp #PD_EMAP
         beq @map
 @eio:   ldx #e_eio & $FFFF      ; (a damaged disk or a failed read)
-        jmp ts_raise
-@fnf:   ldx #e_fnf & $FFFF
-        jmp ts_raise
+@raise: jmp ts_raise
+@nf:    lda 1,s                 ; not there: <tryread>'s None
+        bne @none
+        ldx #e_fnf & $FFFF
+        bra @raise
+@none:  pla
+        lda #C_NONE
+        sta r0
+        stz r0+2
+        rts
 @map:   lda f:pd_cp             ; (a name map past 8 KB: its folder, the
         beq @root               ; path before the component, its '/'
         dec a                   ; left off; or the root's)
@@ -988,22 +1025,25 @@ bi_fread:
         lda #^s_root
         sta err_b+2
 @mr:    ldx #e_bigmap & $FFFF
-        jmp ts_raise
+        bra @raise
 @found: lda f:pd_est            ; a directory: its own error
         cmp #$000D
         bne @file
         jsl pd_done_l
+        lda 1,s
+        bne @none
         ldx #e_isdir & $FFFF
-        jmp ts_raise
+        bra @raise
 @file:  lda f:pd_eeof+2         ; (past a str: MemoryError)
         bne @big
         lda f:pd_eeof
-        cmp #STR_MAX+1
+        cmp #STR_MAX
         bcc @fits
 @big:   jsl pd_done_l
         ldx #ec_memory & $FFFF
         jmp ts_raise_fc
-@fits:  jsr str_new             ; the str, then its characters
+@fits:  inc a                   ; the str (room for a 0 after), then its
+        jsr str_new             ; characters
         jsr gc_hold
         lda p0
         clc
@@ -1016,7 +1056,13 @@ bi_fread:
         bcs @read
         jsr gc_drop
         brl @eio
-@read:  jsr gc_drop             ; (the str: its length, newlines made LF)
+@read:  jsr gc_drop             ; (the str: its length, newlines made LF,
+        lda f:pd_left           ; and a 0 after)
+        tay
+        lda #$0000
+        M8
+        sta [p0],y
+        M16
         lda p0
         sec
         sbc #6
@@ -1027,6 +1073,7 @@ bi_fread:
         lda f:pd_left
         ldy #4
         sta [p0],y
+        pla
         rts
 
 ; <filecode>(): open()'s file class (prodos.s fl_src), compiled into the
@@ -1052,9 +1099,559 @@ bi_fcode:
         sta ts_flags
         jmp p0_r0
 
-        .align 4                ; (a cell: its low bits 00)
-s_root: NAMESTR 1, "/"
 e_fnf:  .byte "FileNotFoundError: [Errno 2] No such file or directory: ",7,0
 e_eio:  .byte "OSError: [Errno 5] Input/output error",0
 e_isdir: .byte "OSError: [Errno 21] Is a directory: ",7,0
 e_bigmap: .byte "OSError: the name map of folder ",7," is over 8 KB",0
+
+; ---- import (T6a U6) ------------------------------------------------------------
+; `import a.b`, `from m import x, y` and `from m import *` compile to calls
+; of <imp>(name, fromlist, mode) (and <impstar>(module)): compiler.s
+; cp_import. A module already in sys.modules, and done, is answered here;
+; anything else is the prelude's <import> (prodos.s gl_import), a tail
+; call: Python, which finds the source on the disk (<tryread>), makes the
+; module (<newmod>, into sys.modules before its code runs), compiles its
+; source into it (<compmod>) and runs it (exec), as CPython's importlib.
+
+; <imp>(name, fromlist, mode): mode 0, the top module of 'a.b.c'; 1, the
+; module named; 2, a tuple of fromlist's names' values.
+bi_imp: ldx #3
+        ldy #3
+        jsr bi_nargs
+        jsr bi_arg0             ; sys.modules[name], if done
+        jsr md_found
+        bcs @mode
+        brl @slow
+@mode:  ldy #8                  ; its mode
+        lda [bi_args],y
+        lsr a
+        bne @m12
+        brl @top
+@m12:   dec a
+        bne @m2
+        brl @x                  ; (1: the module itself)
+@m2:
+        lda p0                  ; 2: every name's value, or the slow way
+        sta t0
+        lda p0+2
+        sta t0+2
+        jsr mo_dict             ; (its dict, held; then the tuple)
+        lda t3
+        sta p0
+        lda t3+2
+        sta p0+2
+        jsr gc_hold
+        jsr im_list
+        ldy #4
+        lda [p1],y              ; (how many)
+        jsr tp_new
+        jsr gc_hold
+        ldx #$0000
+@n:     phx                     ; (1,s: the next)
+        jsr im_list
+        lda 1,s
+        ldy #4
+        cmp [p1],y
+        bcs @done
+        asl a
+        asl a
+        adc #8
+        tay
+        lda [p1],y              ; its name, a str
+        sta t0
+        iny
+        iny
+        lda [p1],y
+        sta t0+2
+        jsr md_held2            ; (t3: the module's dict)
+        jsr md_strkey
+        jsr gl_find
+        bcc @miss
+        jsr md_held             ; (t3: the tuple) its value
+        lda 1,s
+        asl a
+        asl a
+        adc #8
+        tay
+        lda r0
+        sta [t3],y
+        iny
+        iny
+        lda r0+2
+        sta [t3],y
+        plx
+        inx
+        bra @n
+@miss:  plx                     ; (a name it lacks: the slow way)
+        jsr gc_drop
+        jsr gc_drop
+        bra @slow
+@done:  plx
+        jsr md_held
+        lda t3
+        sta r0
+        lda t3+2
+        sta r0+2
+        jsr gc_drop
+        jmp gc_drop
+@top:   ldy #4                  ; 0: the top module, the name's first part
+        lda [t0],y              ; (dotted: the slow way)
+        tax
+        ldy #6
+        M8
+@dot:   cpx #$0000
+        beq @nodot
+        lda [t0],y
+        cmp #'.'
+        beq @dotted
+        iny
+        dex
+        bra @dot
+@dotted:
+        M16
+        bra @slow
+@nodot: M16
+@x:     lda p0
+        sta r0
+        lda p0+2
+        sta r0+2
+        rts
+@slow:  lda #PL_IMPORT          ; the prelude's <import>((name, fromlist,
+        jsr gn_load             ; mode)): a tail call
+        lda #3
+        jsr tp_new
+        ldx #$0000
+@c:     txa
+        tay
+        lda [bi_args],y
+        pha
+        txa
+        clc
+        adc #8
+        tay
+        pla
+        sta [p0],y
+        inx
+        inx
+        cpx #12
+        bne @c
+        jsr p0_r0
+        lda f:pl_tab+PL_IMPORT*4
+        sta f:tc_fn
+        lda f:pl_tab+PL_IMPORT*4+2
+        sta f:tc_fn+2
+        rts
+
+; p1 = <imp>'s fromlist (its second argument).
+; Entry A16 I16; exit A16 I16. A, Y clobbered.
+im_list:
+        ldy #4
+        lda [bi_args],y
+        sta p1
+        ldy #6
+        lda [bi_args],y
+        sta p1+2
+        rts
+
+; Carry set and p0 = sys.modules[t0] (a str), when it is there and its
+; code has run (MO_INIT 0).
+; Entry A16 I16; exit A16 I16. A, X, Y, t2, t3, p1, p2, m0, m1, mp, r0
+; clobbered; t0 kept.
+md_found:
+        lda f:md_mods
+        sta t3
+        lda f:md_mods+2
+        sta t3+2
+        jsr md_strkey
+        jsr gl_find
+        bcc @no
+        lda r0                  ; a module, done?
+        sta p0
+        lda r0+2
+        sta p0+2
+        beq @no
+        lda r0
+        and #$0003
+        bne @no
+        lda [p0]
+        and #$00FF
+        cmp #TY_MODULE
+        bne @no
+        ldy #MO_INIT
+        lda [p0],y
+        cmp #$0001
+        bne @no
+        sec
+        rts
+@no:    clc
+        rts
+
+; The str t0 as the key sought (gl_find's HTN_STR): gl_kp, gl_kn = its
+; characters, t2 = its hash. t0 kept (the same object is found first).
+; Entry A16 I16; exit A16 I16. A, X, Y, p2, m0, m1, mp clobbered.
+md_strkey:
+        lda t0
+        clc
+        adc #6
+        sta f:gl_kp
+        sta p2
+        lda t0+2
+        sta f:gl_kp+2
+        sta p2+2
+        ldy #4
+        lda [t0],y
+        sta f:gl_kn
+        jsr hs_bytes
+        lda r0
+        sta t2
+        lda r0+2
+        sta t2+2
+        rts
+
+; t3 = the hold under the newest.
+md_held2:
+        lda f:gc_tmpn
+        tax
+        lda f:gc_tmp-8,x
+        sta t3
+        lda f:gc_tmp-6,x
+        sta t3+2
+        rts
+
+; <impstar>(module): `from m import *` into the caller's module: the names
+; m's __all__ lists, else every name not starting with '_'.
+bi_impstar:
+        ldx #1
+        ldy #1
+        jsr bi_nargs
+        jsr bi_arg0
+        jsr mo_dict             ; t3: its dict, held
+        lda t3
+        sta p0
+        lda t3+2
+        sta p0+2
+        jsr gc_hold
+        lda #s_all & $FFFF      ; __all__?
+        sta f:gl_kp
+        sta p2
+        lda #^s_all
+        sta f:gl_kp+2
+        sta p2+2
+        lda #7
+        sta f:gl_kn
+        jsr hs_bytes
+        lda r0
+        sta t2
+        lda r0+2
+        sta t2+2
+        stz t0
+        stz t0+2
+        jsr gl_find
+        bcs @all
+        lda #$0000              ; no: every entry whose key doesn't start
+@e:     pha                     ; with '_' (1,s: the next entry)
+        jsr md_held
+        ldy #6
+        lda 1,s
+        cmp [t3],y
+        bcs @end
+        ldy #12                 ; (the entries)
+        lda [t3],y
+        sta p2
+        ldy #14
+        lda [t3],y
+        sta p2+2
+        lda 1,s
+        jsr ent_off
+        clc
+        adc #4
+        tay
+        lda [p2],y              ; its key
+        sta t0
+        iny
+        iny
+        lda [p2],y
+        sta t0+2
+        beq @skip               ; (deleted)
+        iny
+        iny
+        lda [p2],y              ; its value
+        sta t1
+        iny
+        iny
+        lda [p2],y
+        sta t1+2
+        jsr str_t0
+        bcc @skip
+        ldy #6                  ; (p2: the key) '_'?
+        lda [p2],y
+        and #$00FF
+        cmp #'_'
+        beq @skip
+        jsr is_put
+@skip:  pla
+        inc a
+        bra @e
+@end:   pla
+        bra @x
+@all:   lda r0                  ; __all__: a list or tuple of strs
+        sta p0
+        lda r0+2
+        sta p0+2
+        jsr gc_hold
+        lda #$0000
+@a:     pha                     ; (1,s: the next)
+        jsr md_held             ; (t3: __all__)
+        jsr sq_cells_t3         ; p2: its cells, A: how many
+        cmp 1,s
+        beq @aend
+        bcc @aend
+        lda 1,s
+        asl a
+        asl a
+        tay
+        lda [p2],y
+        sta t0
+        iny
+        iny
+        lda [p2],y
+        sta t0+2
+        jsr str_t0
+        bcc @anext              ; (CPython: a TypeError; here passed by)
+        jsr md_held2            ; (t3: the module's dict)
+        jsr md_strkey
+        jsr gl_find
+        bcc @nope
+        lda r0
+        sta t1
+        lda r0+2
+        sta t1+2
+        jsr is_put
+@anext: pla
+        inc a
+        bra @a
+@aend:  pla
+        jsr gc_drop
+@x:     jsr gc_drop
+        lda #C_NONE
+        sta r0
+        stz r0+2
+        rts
+@nope:  lda t0                  ; AttributeError: module 'm' has no
+        clc                     ; attribute 'y' (3.13's words)
+        adc #6
+        sta p1
+        lda t0+2
+        sta p1+2
+        ldy #4
+        lda [t0],y
+        jsr ts_intern
+        sta err_name
+        jsr bi_arg0
+        lda t0
+        sta p2
+        lda t0+2
+        sta p2+2
+        ldy #MO_NAME
+        lda [p2],y
+        sta err_b
+        iny
+        iny
+        lda [p2],y
+        sta err_b+2
+        ldx #e_modattr & $FFFF
+        jmp ts_raise
+
+; The caller's module's dict[t0] = t1 (a str key): <impstar>'s.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+is_put: jsr gl_dict             ; (the caller's code's: bi_impstar is
+        lda t1+2                ; called from it)
+        pha
+        lda t1
+        pha
+        jsr md_strkey
+        pla
+        sta t1
+        pla
+        sta t1+2
+; t3[t0] = t1, t0 a str (md_strkey's key: by its bytes, HTN_STR).
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+md_putstr:
+        lda #HTN_STR
+        sta f:ht_noeq
+        jsr ht_add_h
+        lda #$0000
+        sta f:ht_noeq
+        rts
+
+; p2 = the cells of the list or tuple t3, A = how many.
+; Entry A16 I16; exit A16 I16. A, Y clobbered.
+sq_cells_t3:
+        lda [t3]
+        and #$00FF
+        cmp #TY_LIST
+        bne @tup
+        ldy #8
+        lda [t3],y
+        sta p2
+        ldy #10
+        lda [t3],y
+        sta p2+2
+        lda p2+2
+        beq @empty
+        lda p2
+        clc
+        adc #4
+        sta p2
+        ldy #4
+        lda [t3],y
+        rts
+@empty: lda #$0000
+        rts
+@tup:   lda t3
+        clc
+        adc #8
+        sta p2
+        lda t3+2
+        sta p2+2
+        ldy #4
+        lda [t3],y
+        rts
+
+; <sysmods>(), <syspath>(): sys.modules, sys.path.
+bi_sysmods:
+        lda f:md_mods
+        sta r0
+        lda f:md_mods+2
+        sta r0+2
+        rts
+bi_syspath:
+        lda f:md_path
+        sta r0
+        lda f:md_path+2
+        sta r0+2
+        rts
+
+; <newmod>(name, file, pkg): a new module, into sys.modules, its code not
+; yet run (MO_INIT 1): __name__, __file__.
+bi_newmod:
+        ldx #3
+        ldy #3
+        jsr bi_nargs
+        jsr bi_arg0             ; (its name: an argument, rooted)
+        lda t0
+        sta t1
+        lda t0+2
+        sta t1+2
+        jsr md_new              ; p0: the module, t3 its dict
+        jsr gc_hold
+        ldy #4                  ; its file
+        lda [bi_args],y
+        sta t1
+        ldy #6
+        lda [bi_args],y
+        sta t1+2
+        ldy #MO_FILE
+        lda t1
+        sta [p0],y
+        iny
+        iny
+        lda t1+2
+        sta [p0],y
+        ldy #MO_INIT
+        lda #$0003
+        sta [p0],y
+        iny
+        iny
+        lda #$0000
+        sta [p0],y
+        lda #s_file & $FFFF     ; dict['__file__'] = file
+        sta t0
+        lda #^s_file
+        sta t0+2
+        jsr md_strkey
+        jsr md_putstr
+        lda f:md_mods           ; sys.modules[name] = it
+        sta t3
+        lda f:md_mods+2
+        sta t3+2
+        jsr md_held
+        lda t3
+        sta t1
+        lda t3+2
+        sta t1+2
+        lda f:md_mods
+        sta t3
+        lda f:md_mods+2
+        sta t3+2
+        jsr bi_arg0
+        jsr md_strkey
+        jsr md_putstr
+        jsr md_held
+        lda t3
+        sta r0
+        lda t3+2
+        sta r0+2
+        jmp gc_drop
+
+; <compmod>(src, module): the code of src (a str with a 0 after it:
+; <tryread>'s) compiled into the module's dict.
+bi_compmod:
+        ldx #2
+        ldy #2
+        jsr bi_nargs
+        ldy #4                  ; the module's dict: the compile's
+        lda [bi_args],y
+        sta t0
+        ldy #6
+        lda [bi_args],y
+        sta t0+2
+        jsr mo_dict
+        lda t3
+        sta f:cp_gd
+        lda t3+2
+        sta f:cp_gd+2
+        jsr bi_arg0             ; its source
+        lda t0
+        clc
+        adc #6
+        sta p1
+        lda t0+2
+        sta p1+2
+        lda #CU_MODULE
+        jsl cp_compile_l
+        jmp p0_r0
+
+; <modready>(m): its code has run. <initing>(m): has it not?
+bi_modready:
+        jsr bi_arg0
+        lda t0
+        sta p2
+        lda t0+2
+        sta p2+2
+        ldy #MO_INIT
+        lda #$0001
+        sta [p2],y
+        lda #C_NONE
+        sta r0
+        stz r0+2
+        rts
+bi_initing:
+        jsr bi_arg0
+        lda t0
+        sta p2
+        lda t0+2
+        sta p2+2
+        ldy #MO_INIT
+        lda [p2],y
+        ldx #C_TRUE
+        cmp #$0003
+        beq @r
+        ldx #C_FALSE
+@r:     stx r0
+        stz r0+2
+        rts
+
+        .align 4                ; (cells: their low bits 00)
+s_file: NAMESTR 8, "__file__"
+s_all:  .byte "__all__"

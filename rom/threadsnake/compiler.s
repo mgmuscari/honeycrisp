@@ -300,6 +300,13 @@ s_online: .byte " on line ",0
 cp_simple:
         jsr cp_line
         lda tk
+        cmp #T_KW+KW_IMPORT     ; (T6a U6)
+        bne @noimp
+        jmp cp_import
+@noimp: cmp #T_KW+KW_FROM
+        bne @nofrom
+        jmp cp_from
+@nofrom:
         cmp #T_KW+KW_PASS
         bne @nopass
         jmp lx_next
@@ -5495,3 +5502,306 @@ cp_finish:
         jmp cp_extab
 @big:   jmp cp_toolong
 
+
+; ---- import (T6a U6) --------------------------------------------------------------
+
+; import a.b.c [as d], ...: <imp>('a.b.c', None, 0), its top module, bound
+; to a; with as, <imp>('a.b.c', None, 1), the module named, bound to d
+; (modules.s bi_imp, prelude <import>).
+; Entry A16 I16, tk = import; exit A16 I16.
+cp_import:
+        jsr lx_next
+@one:   jsr cp_dotted           ; A: its first name
+        pha                     ; (1,s: the name it binds)
+        lda #C_BUILTIN+4*BI_IMP
+        jsr cp_const_imm
+        jsr cp_dotted_str
+        lda #C_NONE
+        jsr cp_const_imm
+        lda tk
+        cmp #T_KW+KW_AS
+        bne @top
+        jsr lx_next
+        lda tk
+        cmp #T_NAME
+        beq @as
+        jmp cp_syntax
+@as:    lda tk_val
+        sta 1,s
+        jsr lx_next
+        lda #1<<1|1             ; (mode 1)
+        bra @call
+@top:   lda #0<<1|1             ; (mode 0)
+@call:  jsr cp_const_imm
+        jsr cp_call3
+        pla
+        jsr cp_store_name
+        lda tk
+        cmp #T_COMMA
+        bne @x
+        jsr lx_next
+        bra @one
+@x:     rts
+
+; from a.b import x [as y], ... (or in brackets): <imp>('a.b', ('x', ...),
+; 2), a tuple of their values, unpacked into the names. from a.b import *:
+; <impstar>(<imp>('a.b', None, 1)), at module level only.
+; Entry A16 I16, tk = from; exit A16 I16.
+cp_from:
+        jsr lx_next
+        lda tk
+        cmp #T_DOT              ; (a relative import: a deviation)
+        bne @abs
+        ldx #ed_relimport & $FFFF
+        jml ts_raise_fd_l
+@abs:   jsr cp_dotted
+        lda tk
+        cmp #T_KW+KW_IMPORT
+        beq @imp
+        jmp cp_syntax
+@imp:   jsr lx_next
+        lda tk
+        cmp #T_STAR
+        bne @names
+        lda cu_kind             ; (module level: a module's, the REPL's)
+        cmp #CU_FUNC
+        beq @staro
+        cmp #CU_CLASS
+        bne @star
+@staro: ldx #ed_importstar & $FFFF
+        jml ts_raise_fd_l
+@star:  jsr lx_next
+        lda #C_BUILTIN+4*BI_IMPSTAR
+        jsr cp_const_imm
+        lda #C_BUILTIN+4*BI_IMP
+        jsr cp_const_imm
+        jsr cp_dotted_str
+        lda #C_NONE
+        jsr cp_const_imm
+        lda #1<<1|1
+        jsr cp_const_imm
+        jsr cp_call3
+        lda #OP_CALL
+        ldx #1
+        jsr cp_emit_op8
+        lda #-1
+        jsr cp_stack
+        lda #OP_POP_TOP
+        jsr cp_emit
+        lda #-1
+        jmp cp_stack
+@names: lda tk                  ; (in brackets?)
+        cmp #T_LPAR
+        bne @nb
+        jsr lx_next
+        lda #$0001
+        bra @nb1
+@nb:    lda #$0000
+@nb1:   pha                     ; 1,s: in brackets
+        lda #C_BUILTIN+4*BI_IMP
+        jsr cp_const_imm
+        jsr cp_dotted_str
+        lda #$0000
+        sta f:cp_imc
+@nm:    lda tk                  ; a name: its str, and the name it binds
+        cmp #T_NAME
+        beq @nm1
+        jmp cp_syntax
+@nm1:   lda f:cp_imc
+        cmp #CP_IM_MAX*2
+        bcc @room
+        jmp cp_syntax
+@room:  tax
+        lda tk_val
+        sta f:cp_imt,x
+        jsr cp_name_const
+        jsr lx_next
+        lda tk
+        cmp #T_KW+KW_AS
+        bne @next
+        jsr lx_next
+        lda tk
+        cmp #T_NAME
+        beq @asn
+        jmp cp_syntax
+@asn:   lda f:cp_imc
+        tax
+        lda tk_val
+        sta f:cp_imt,x
+        jsr lx_next
+@next:  lda f:cp_imc
+        inc a
+        inc a
+        sta f:cp_imc
+        lda tk
+        cmp #T_COMMA
+        bne @end
+        jsr lx_next
+        lda 1,s                 ; (a comma last: only in brackets)
+        beq @nm
+        lda tk
+        cmp #T_RPAR
+        bne @nm
+@end:   pla
+        beq @tuple
+        lda #T_RPAR
+        jsr cp_expect
+@tuple: lda f:cp_imc            ; their strs as a tuple, mode 2
+        lsr a
+        pha
+        tax
+        lda #OP_BUILD_TUPLE
+        jsr cp_emit_op16
+        lda #1
+        sec
+        sbc 1,s
+        jsr cp_stack
+        lda #2<<1|1
+        jsr cp_const_imm
+        jsr cp_call3
+        lda 1,s                 ; the values, into the names
+        tax
+        lda #OP_UNPACK_SEQUENCE
+        jsr cp_emit_op16
+        pla
+        dec a
+        jsr cp_stack
+        ldx #$0000
+@st:    txa
+        cmp f:cp_imc
+        bcs @x
+        phx
+        lda f:cp_imt,x
+        jsr cp_store_name
+        plx
+        inx
+        inx
+        bra @st
+@x:     rts
+
+; a.b.c: its names into cp_imb (cp_imn bytes); A = the first.
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+cp_dotted:
+        lda #$0000
+        sta f:cp_imn
+@n:     lda tk
+        cmp #T_NAME
+        beq @nm
+@syn:   jmp cp_syntax
+@nm:    lda f:cp_imn
+        cmp #CP_IM_MAX*2
+        bcs @syn
+        tax
+        lda tk_val
+        sta f:cp_imb,x
+        inx
+        inx
+        txa
+        sta f:cp_imn
+        jsr lx_next
+        lda tk
+        cmp #T_DOT
+        bne @x
+        jsr lx_next
+        bra @n
+@x:     lda f:cp_imb
+        rts
+
+; LOAD_CONST the str "a.b.c" of cp_imb's names.
+; Entry A16 I16; exit A16 I16.
+cp_dotted_str:
+        lda #$FFFF              ; (its length: theirs, a dot between)
+        pha
+        ldx #$0000
+@l:     txa
+        cmp f:cp_imn
+        bcs @len
+        phx
+        lda f:cp_imb,x
+        jsr cp_nmtext
+        lda f:nm_text,x
+        and #$00FF
+        sec
+        adc 3,s
+        sta 3,s
+        plx
+        inx
+        inx
+        bra @l
+@len:   pla
+        jsl str_new_l           ; p0: the str
+        ldy #6
+        ldx #$0000
+@c:     txa
+        cmp f:cp_imn
+        bcs @done
+        phx
+        cpx #$0000
+        beq @nd
+        lda #'.'
+        M8
+        sta [p0],y
+        M16
+        iny
+@nd:    lda f:cp_imb,x
+        jsr cp_nmtext
+        lda f:nm_text,x
+        and #$00FF
+        sta cp_n
+@ch:    lda cp_n
+        beq @nx
+        inx
+        lda f:nm_text,x
+        M8
+        sta [p0],y
+        M16
+        iny
+        dec cp_n
+        bra @ch
+@nx:    plx
+        inx
+        inx
+        bra @c
+@done:  lda p0
+        sta t0
+        lda p0+2
+        sta t0+2
+        jmp cp_load_const
+
+; X = where the name A's text is in nm_text's bank (its length byte).
+; Entry A16 I16; exit A16 I16. A clobbered.
+cp_nmtext:
+        asl a
+        tax
+        lda f:nm_ent,x
+        tax
+        rts
+
+; LOAD_CONST the immediate cell A.
+; Entry A16 I16; exit A16 I16.
+cp_const_imm:
+        sta t0
+        stz t0+2
+        jmp cp_load_const
+
+; LOAD_CONST the str of the name A.
+; Entry A16 I16; exit A16 I16.
+cp_name_const:
+        jsl nm_str_l
+        lda r0
+        sta t0
+        lda r0+2
+        sta t0+2
+        jmp cp_load_const
+
+; CALL 3, for <imp>'s three arguments.
+; Entry A16 I16; exit A16 I16.
+cp_call3:
+        lda #OP_CALL
+        ldx #3
+        jsr cp_emit_op8
+        lda #-3
+        jmp cp_stack
+
+ed_relimport: .byte "SyntaxError: relative imports aren't in Threadsnake",0
+ed_importstar: .byte "SyntaxError: import * only allowed at module level",0

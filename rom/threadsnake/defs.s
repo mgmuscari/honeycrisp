@@ -34,6 +34,12 @@ NM_MAX     = 16384          ; (an index fits a name cell's 14 bits: 4n + 2)
         .assert nm_ent + NM_MAX*2 <= nm_next && nm_next + NM_MAX*2 <= $060000, "the names' bank"
 ; bank $03: compiler tables, the REPL's source, the modules' state
 cp_cflags  = $030000        ; compiler.s: per unit (cp_lvl), its CF_* flags
+cp_imn     = $030300        ; compiler.s cp_import: a dotted name's parts
+cp_imb     = cp_imn + 2     ; (bytes) and their name indices (CP_IM_MAX);
+cp_imc     = cp_imb + CP_IM_MAX*2 ; `from`'s names to bind (bytes),
+cp_imt     = cp_imc + 2     ; and the names (CP_IM_MAX)
+CP_IM_MAX  = 60
+        .assert cp_cflags + LN_UNITS*2 <= cp_imn && cp_imt + CP_IM_MAX*2 <= $030400, "the import parser's state"
 ; $031000-$031FFF: the modules (T6a U2; nm_globals was here), each a
 ; root of the collector (gc.s):
 md_mods    = $031000        ; sys.modules: a dict (0 until boot makes it)
@@ -43,7 +49,8 @@ md_pre     = md_main + 4    ; the prelude's own dict (<prelude>: never in
 md_py      = md_pre + 4     ; Pythia's driver's own dict (0: not loaded)
 cp_gd      = md_py + 4      ; cp_compile_l's argument: the dict the code
                             ; binds (CO_GLOBALS; 0 between compiles)
-MD_END     = cp_gd + 4
+md_path    = cp_gd + 4      ; sys.path: a list the importer reads (U6)
+MD_END     = md_path + 4
 gl_epoch   = MD_END         ; the global sites' epoch (modules.s): bumped
                             ; by a module dict's change of keys or their
                             ; places (never 0)
@@ -182,7 +189,7 @@ nm_xname   = hd_src + 2             ; the name index of "__name__"
 cp_attrat  = nm_xname + 2           ; where the compiler emitted its last LOAD_ATTR
 tc_fn      = cp_attrat + 2          ; vm.s: a builtin's tail call: the function
                                     ; vm_done calls instead of pushing r0 (0: none)
-PL_N       = 52                      ; the prelude's functions (prelude.s),
+PL_N       = 53                      ; the prelude's functions (prelude.s),
 pl_tab     = tc_fn + 4              ; registered at boot, and pythia.s's
                                     ; roots after them (all: gc.s)
                                     ; (the sort's state, cp_kr0 .. ca_top:
@@ -753,7 +760,9 @@ CF_DRIVER  = $08            ; Pythia's driver (pythia.s, TSF_DRIVER): hidden
 MO_DICT    = 4              ; its namespace: a dict with __name__ in it
 MO_NAME    = 8              ; its name (a str) and file (a str, or None:
 MO_FILE    = 12             ; a built-in module), kept for its repr
-MO_SIZE    = 16
+MO_INIT    = 16             ; an int cell: 1 while its code first runs
+                            ; (the importer's: a circular import, U6)
+MO_SIZE    = 20
 ; function object fields
 FN_CODE    = 4
 FN_ATTRS   = 8              ; a dict of attributes (0: none)
@@ -916,6 +925,7 @@ KW_IN      = 17
 KW_IS      = 18
 KW_LAMBDA  = 19
 KW_CLASS   = 20
+KW_IMPORT  = 21
 KW_FROM    = 22
 KW_TRY     = 23
 KW_EXCEPT  = 24
@@ -928,7 +938,7 @@ KW_DEL     = 30
 KW_YIELD   = 31
 KW_NONLOCAL = 32
 KW_N       = 35             ; every Python keyword is reserved
-BI_N       = 89             ; builtins, named after the keywords
+BI_N       = 98             ; builtins, named after the keywords
 ; builtins that are also types (isinstance, <class '...'>)
 BI_PRINT   = 0              ; (U9: its restart record)
 BI_STR     = 2
@@ -992,6 +1002,15 @@ BI_GLOBALS = 85             ; globals() (T6a U2: modules.s)
 BI_OPEN    = 86             ; open(), <fread>, <filecode> (T6a U5: modules.s,
 BI_FREAD   = 87             ; prodos.s)
 BI_FSRC    = 88
+BI_IMP     = 89             ; import's (T6a U6, modules.s): <imp>, <impstar>,
+BI_IMPSTAR = 90             ; and the prelude's <import>'s natives
+BI_SYSMODS = 91
+BI_SYSPATH = 92
+BI_TRYREAD = 93
+BI_NEWMOD  = 94
+BI_COMPMOD = 95
+BI_MODREADY = 96
+BI_INITING = 97
 C_TYPEX    = $0800          ; any other type (NoneType, function, an
                             ; iterator's...) is C_TYPEX + 4 * its TX_* code
 C_EXC      = $0A00          ; exception class k (exc.s EX_*) is C_EXC + 4k
@@ -1024,7 +1043,9 @@ EX_TIMEOUT = 24
 EX_SYSTEM  = 25             ; SystemError
 EX_GENEXIT = 26             ; GeneratorExit
 EX_FNF     = 27             ; FileNotFoundError (T6a U5)
-EX_N       = 28
+EX_IMPORT  = 28             ; ImportError, ModuleNotFoundError (T6a U6)
+EX_MODNF   = 29
+EX_N       = 30
 ; an exception's fields
 EX_CLASS   = 4              ; its class: C_EXC + 4k, or (U15) a TY_CLASS
 EX_DICT    = 8              ; its attributes (a dict; 0: none yet)

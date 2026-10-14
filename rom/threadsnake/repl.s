@@ -909,7 +909,7 @@ ex_cname:
         .word exn_memory & $FFFF, exn_kbint & $FFFF, exn_syntax & $FFFF
         .word exn_indent & $FFFF, exn_eof & $FFFF, exn_os & $FFFF
         .word exn_timeout & $FFFF, exn_system & $FFFF, exn_genexit & $FFFF
-        .word exn_fnf & $FFFF
+        .word exn_fnf & $FFFF, exn_import & $FFFF, exn_modnf & $FFFF
         .assert * - ex_cname = EX_N * 2, "an exception class without a name"
 ex_parent:
         .byte $FF, EX_BASE, EX_EXCEPTION, EX_ARITH, EX_ARITH, EX_EXCEPTION
@@ -917,7 +917,7 @@ ex_parent:
         .byte EX_NAME, EX_EXCEPTION, EX_EXCEPTION, EX_RUNTIME, EX_RUNTIME
         .byte EX_EXCEPTION, EX_EXCEPTION, EX_EXCEPTION, EX_BASE, EX_EXCEPTION
         .byte EX_SYNTAX, EX_EXCEPTION, EX_EXCEPTION, EX_OS, EX_EXCEPTION
-        .byte EX_BASE, EX_OS
+        .byte EX_BASE, EX_OS, EX_EXCEPTION, EX_IMPORT
         .assert * - ex_parent = EX_N, "an exception class without its base"
         .assert EX_GENEXIT = 26 && EX_SYSTEM = 25 && EX_TIMEOUT = 24, "ex_parent's order"
 exn_base: .byte "BaseException",0
@@ -948,6 +948,8 @@ exn_timeout: .byte "TimeoutError",0
 exn_system: .byte "SystemError",0
 exn_genexit: .byte "GeneratorExit",0
 exn_fnf: .byte "FileNotFoundError",0
+exn_import: .byte "ImportError",0
+exn_modnf: .byte "ModuleNotFoundError",0
 ; ...and the attribute names they have (EA_*)
 ea_names: .byte 4,"args", 5,"value", 11,"__context__", 9,"__cause__"
         .byte 13,"__traceback__", 20,"__suppress_context__"

@@ -96,7 +96,7 @@ gl_src:
         .word gl_raise & $FFFF
         .word gl_pmod & $FFFF, gl_pformat & $FFFF, gl_ascii & $FFFF
         .word gl_open & $FFFF
-        .assert * - gl_src = (PL_LAST + 1 - PL_VIA) * 2, "a generator helper without its source"
+        .assert * - gl_src = (PL_FF0 - PL_VIA) * 2, "a generator helper without its source"
 gl_pmod:                        ; (T5 U5: str % args when a value's str(),
         .byte "def <pmod>(f, v):",10 ; repr() or ascii() must run code: the
         .byte "\tl = []",10      ; native % collects them, then takes them;

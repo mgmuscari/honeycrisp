@@ -736,4 +736,67 @@ fl_src: .byte "class TextIOWrapper:",10
         .byte "\tdef __repr__(self):",10
         .byte "\t\treturn '<_io.TextIOWrapper name=%r mode=%r encoding=%r>' % (self.name, self.mode, 'UTF-8')",10
         .byte 0
+
+; ---- the prelude's helpers whose sources are here (gens.s gn_load, PL_FF0
+; on) ---------------------------------------------------------------------------
+gl_srcff:
+        .word gl_import & $FFFF
+        .assert * - gl_srcff = (PL_LAST + 1 - PL_FF0) * 2, "a helper in $FF without its source"
+
+; <import>((name, fromlist, mode)): import's slow way (modules.s bi_imp),
+; as CPython's importlib: each part of a dotted name from sys.modules or
+; the disk (sys.path's directories, NAME.py), its module in sys.modules
+; before its code runs and out again if the code raises; then the top
+; module (mode 0), the one named (1) or fromlist's values (2).
+gl_import:
+        .byte "def <import>(a):",10
+        .byte "\tname, fromlist, mode = a",10
+        .byte "\tmods = <sysmods>()",10
+        .byte "\tparts = name.split('.')",10
+        .byte "\tparent = None",10
+        .byte "\ttop = None",10
+        .byte "\tfor i in range(len(parts)):",10
+        .byte "\t\tfull = '.'.join(parts[:i + 1])",10
+        .byte "\t\tm = mods.get(full)",10
+        .byte "\t\tif m is None:",10
+        .byte "\t\t\tif parent is not None:",10
+        .byte "\t\t\t\traise ModuleNotFoundError('No module named %r; %r is not a package' % (full, parent.__name__))",10
+        .byte "\t\t\tsrc = None",10
+        .byte "\t\t\tfor d in <syspath>():",10
+        .byte "\t\t\t\tf = d.rstrip('/') + '/' + parts[i] + '.py'",10
+        .byte "\t\t\t\tsrc = <tryread>(f)",10
+        .byte "\t\t\t\tif src is not None:",10
+        .byte "\t\t\t\t\tbreak",10
+        .byte "\t\t\tif src is None:",10
+        .byte "\t\t\t\traise ModuleNotFoundError('No module named %r' % full)",10
+        .byte "\t\t\tm = <newmod>(full, f, None)",10
+        .byte "\t\t\ttry:",10
+        .byte "\t\t\t\texec(<compmod>(src, m), vars(m))",10
+        .byte "\t\t\texcept BaseException:",10
+        .byte "\t\t\t\tif mods.get(full) is m:",10
+        .byte "\t\t\t\t\tdel mods[full]",10
+        .byte "\t\t\t\traise",10
+        .byte "\t\t\t<modready>(m)",10
+        .byte "\t\tif top is None:",10
+        .byte "\t\t\ttop = m",10
+        .byte "\t\tparent = m",10
+        .byte "\tif mode == 0:",10
+        .byte "\t\treturn top",10
+        .byte "\tif mode == 1:",10
+        .byte "\t\treturn parent",10
+        .byte "\tout = []",10
+        .byte "\tfor n in fromlist:",10
+        .byte "\t\ttry:",10
+        .byte "\t\t\tout.append(getattr(parent, n))",10
+        .byte "\t\texcept AttributeError:",10
+        .byte "\t\t\tif <initing>(parent):",10   ; (3.13's two words: by
+        .byte "\t\t\t\tf = parent.__file__",10         ; whether its folder
+        .byte "\t\t\t\tp = <syspath>()",10              ; is sys.path[0])
+        .byte "\t\t\t\tif p and f.rsplit('/', 1)[0].rstrip('/') == p[0].rstrip('/'):",10
+        .byte "\t\t\t\t\traise ImportError('cannot import name %r from %r (consider renaming %r if it has the same name as a library you intended to import)' % (n, name, f)) from None",10
+        .byte "\t\t\t\traise ImportError('cannot import name %r from partially initialized module %r (most likely due to a circular import) (%s)' % (n, name, f)) from None",10
+        .byte "\t\t\traise ImportError('cannot import name %r from %r (%s)' % (n, name, parent.__file__)) from None",10
+        .byte "\treturn tuple(out)",10
+        .byte 0
+
         .assert * <= $FFC100, "prodos.s runs into the slots' firmware space ($FF:C100, #3)"

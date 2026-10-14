@@ -417,6 +417,26 @@ What differs from CPython:
   `strerror` or `filename`; `encoding=`, `newline=` and the rest of
   CPython's arguments aren't taken.
 
+## Modules: their files are the disk's
+
+`import NAME` (T6a) reads `NAME.py` from the disk in slot 6, through each
+directory's name map (docs/threadsnake-disks.md); `sys.path` starts as
+`['/']`, the disk's root. It is CPython's import, by the same rules
+(sys.modules first, the module there before its code runs and out again
+if the code raises, `from m import *` by `__all__` or by `_`). What
+differs:
+- A module's `__file__` is its path on the disk (`'/greet.py'`), so its
+  repr (`<module 'greet' from '/greet.py'>`) and ImportError's text
+  (`cannot import name 'x' from 'greet' (/greet.py)`) name that, where
+  CPython names the host's file. Pinned by
+  `tests/threadsnake/libs/import_dev`.
+- Relative imports (`from . import x`) are a SyntaxError: `relative
+  imports aren't in Threadsnake`. Pinned by
+  `tests/threadsnake/relimport_dev.py`.
+- A module has `__name__` and `__file__` (and a package `__path__`), not
+  `__spec__`, `__loader__`, `__package__` or `__builtins__`; there is no
+  `importlib`, and no `.pyc` is written.
+
 ## A REPL line is at most 253 characters
 
 Palimpsest's GETLN holds 254 characters and ends a line there by itself.

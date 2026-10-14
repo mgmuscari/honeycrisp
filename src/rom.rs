@@ -588,6 +588,7 @@ mod tests {
             ("sm_copy", "st_copy", "a set copied into an empty one: its stored hashes, inserted clean (ht_noeq)"),
             ("op_store_global", "ht_add_h", "a module's dict by a name: HTN_STR, no __eq__ (T6a U2)"),
             ("op_delete_global", "ht_del_h", "the same"),
+            ("md_putstr", "ht_add_h", "a str key into a module's dict or sys.modules: HTN_STR, by its bytes (T6a U6)"),
         ];
         // (U14b's: a dict's many-key operations, displays, comprehensions)
         const HMAP: &[&str] = &["op_build_map", "op_set_add", "op_map_add", "bi_dict", "bi_fromkeys", "dm_update",
@@ -926,7 +927,7 @@ mod tests {
         let repl = FILES.iter().find(|(n, _)| *n == "threadsnake/repl.s").unwrap().1;
         let classes: Vec<&str> = repl.lines().filter_map(|l| l.strip_prefix("exn_"))
             .filter_map(|l| l.split('"').nth(1)).collect();
-        assert_eq!(classes.len(), 28, "{classes:?}");
+        assert_eq!(classes.len(), 30, "{classes:?}");
         let mut bad = Vec::new();
         let mut checked = 0;
         for (name, text) in FILES.iter().filter(|(n, _)| n.starts_with("threadsnake/")) {

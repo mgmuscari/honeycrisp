@@ -81,7 +81,8 @@ file's length past its one block, reads as a damaged disk: `OSError:
 [Errno 5] Input/output error`, as an unreadable sector does. The drive's
 motor is off after every read, however it ends. Ctrl-C (and Pythia's
 KILL) stops a long read between blocks: a block takes about 17 frames,
-and one that can't be read gives up in about a second.
+and one that can't be read gives up in about 3 seconds (as patient as
+Apple's RWTS, for worn floppies).
 
 ## Why PYNAMES
 
