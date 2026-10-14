@@ -201,3 +201,38 @@ Checked against the code at e92a96f, not against the unit notes. Each line is th
   - Recommendation: T5's plan opens with a bank budget per slice. It should look first at shrinking $FD's prelude source (tokenised or pre-compiled in ROM, which keeps the bytecode private) before any new native code.
 
 Verdict: T4 holds against its Consequences. There's one text fix (the capture guard's "by construction" line in the plan) and one forward risk (bank room for T5/T6).
+
+## The verifier's final pass
+
+Every code unit from U15a to U18c was verified in its own clean export (`git archive` of the commit, its own target dir), with the full suites run each time. The last full pass was at `52d9016`. The ROM is unchanged from there to `aa2e98a`: U18c touched only rom.rs's tests, docs and one corpus program. At `aa2e98a` the verifier re-ran lib (the gate lint) and the oracle, normal and torture, which covers raise_class_cause.py. All green. After the merge (`2ee2f8d`), the whole workspace passes on main.
+
+**Suites at the end:** lib 449, oracle normal and torture, oracle rest 19, pythia 77, and every other test binary.
+
+**Totals against T4-0:**
+- The close's bench table matches the verifier's numbers row for row: while 322, for 132, call 164, call kw 242, append 187, lower().split() 213, split 164, dict.get 174, sorted 227, iters 318, sorted key 635, raise_keyerror 214, raise_hasattr 80, boot 56.
+- ROM (highest+1): $FE 52,710, $FD 40,955, $FC 53,647.
+- try_hard_classes under torture is at 58,462 of its 60,000 budget. It was 58,416 when the team resumed; U15-U16 added 46, and nothing after U16 moved it. errors_gen_19 is at 100,160.
+
+**Unseen programs** (CPython 3.13.15 as the oracle; about 120 programs):
+- These match, normal and under torture:
+  - exception subclasses: args, str, repr, `__mro__`, except by base and tuple, KeyError's subclass str, mixins, cause and context, `raise C` with C's own `__init__`;
+  - `class S(StopIteration)` ending loops and every consumer;
+  - `with`: swallowing, return/break/continue, nested items, yield, throw;
+  - map/filter over instance iterators;
+  - explicit-base exception methods;
+  - CPython's exact refusals for bool/range/slice/NoneType/function/iterator/generator bases;
+  - the raise-from ordering (`raise 5 from Q` never calls Q's `__init__`; `raise Q from 5` calls it, then raises TypeError; `raise 5 from 6`).
+- Every NOPL probe is loud (SystemError) where its line says, and never a wrong answer.
+
+**What the running system decided:**
+- **Refuted a plan line before code (U15).** CPython 3.13 prints `E: msg` for an uncaught user exception, not `__main__.E: msg`; only 3.9 does that.
+- **Citation gaps (U15).** An 18th EX_CLASS reader (dn_stopnext), the CATCH filter's own ex_parent walk, and two KeyError identity tests. All were built through ex_isa.
+- **Bugs found by unseen programs:**
+  - map()/filter() rejected instance iterators (pre-existing; fixed in U16b);
+  - builtin exception classes had no methods (fixed in U17b);
+  - `Exception.__str__(KeyError('k'))` gives `'k'`; CPython gives `k`, because BaseException.__str__ is str(args[0]) and only KeyError.__str__ uses the repr. **Open: the first fix in T5 (T5 mailbox #1).**
+- **#58.1, the reviewer's prediction, confirmed.** A wrong-arity `__enter__` ran `__exit__`, which swallowed the error; a wrong-arity `__exit__` left a stale exception. Both were RED at f52c789 and GREEN at d885f31.
+- **#43, REDO is live.** With gen_opcall reverted to an at-op FR_IP, the with-unpack pin fails ("ValueError: iter raised" escapes and `__exit__` never runs).
+- **#58.2 had no RED.** The 22 first-lookup programs pass at f52c789, before the ROM-str fix, as well as after. The same 22 at 86eb620 catch exactly one bug, dn_truth's (fixed in U16), so the method can see such a bug. #58.2 shipped as hardening.
+
+**Untested:** a `with` at the recursion limit under torture (over a 300 s CPU cap; it matches in normal mode). Pythia's CATCH filter on a user class was tested only through the implementer's own pin.
