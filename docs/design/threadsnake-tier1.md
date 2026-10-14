@@ -2369,6 +2369,21 @@ frames:
   a raising or printing `__str__`), `percent_mutate_dev.py` (a mapping
   changed by a value's `__str__`: the deviation). Prelude source only,
   and `<pmm>` takes the list in both passes.
+- **U5d. The REPL continues inside open brackets and triple quotes
+  (mailbox #21, #23), as built:** `rp_scan` keeps, across a statement's
+  lines (bank $03 `rp_*`), the brackets open and an open triple's quote
+  (raw after an `r`; a backslash otherwise passes the next character),
+  found by looking two characters ahead in GETLN's line (its high bits
+  masked). The prompt goes on (`...`) while either is open, a blank line
+  inside one doesn't end a block, and a `:` at a line's end inside
+  brackets doesn't start one. Pins (rom.rs):
+  `the_repl_continues_inside_brackets_and_triple_quotes` (a def whose
+  docstring holds a blank line, a call over three lines, a dict display
+  over two, a triple-quoted string at the top level) and
+  `a_multi_line_def_typed_ahead_runs` (the same through the type-ahead
+  queue, as Pythia's agent types). The bracket deviation line went.
+  `$FE` +226 against #23's 100-150 (the lookahead, the masking and the
+  triple's own escapes).
 - **U6. Limits, torture, deviations.**
   - The T5 corpus under torture; frame budgets set where a test needs
     one, each with its reason.

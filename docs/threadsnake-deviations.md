@@ -576,8 +576,8 @@ oracle (a test would need a thousand names).
 ## Not pinned by the oracle (the REPL, not the language)
 
 - The REPL continues with `...` after a line ending in `:` (until an
-  empty line), but not inside unclosed brackets; there, the end of the
-  input is `SyntaxError: '(' was never closed`.
+  empty line), and while brackets or a triple-quoted string are open
+  (a blank line inside them doesn't end it: T5 U5d).
 - Output goes to the 40-column screen; long lines wrap.
 - Ctrl-C stops a running program (`KeyboardInterrupt`) from the keyboard,
   or from the type-ahead queue only when it is at the queue's head: if

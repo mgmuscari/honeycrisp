@@ -324,7 +324,12 @@ LXP_R      = $02
 LXP_T      = $04
 cd_end     = lx_pfx + 2             ; compiler.s cp_cleandoc: a docstring's
 cd_ind     = cd_end + 2             ; end, and its lines' common indent
-        .assert lx_indents + (LX_MAX_INDENT+1)*2 <= ss_st && cd_ind + 2 <= cp_units, "the moved state and the indentation stack"
+rp_dep     = cd_ind + 2             ; repl.s rp_scan (U5d), across a
+rp_tq      = rp_dep + 2             ; statement's lines: brackets open, an
+rp_tr      = rp_tq + 2              ; open triple's quote (0: none), it raw,
+rp_qn      = rp_tr + 2              ; its closing quotes so far, and
+rp_skip    = rp_qn + 2              ; characters still to pass over
+        .assert lx_indents + (LX_MAX_INDENT+1)*2 <= ss_st && rp_skip + 2 <= cp_units, "the moved state and the indentation stack"
 dn_skip    = $03A860                ; (T4's dunder state: in the gap below
                                     ; gc_work, the state block above being
                                     ; full) dunders.s: BINARY runs natively once

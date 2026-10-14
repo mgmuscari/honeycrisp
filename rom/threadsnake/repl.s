@@ -106,6 +106,10 @@ ts_repl:
         jsr py_atprompt         ; (a Pythia session KILLed: its ack)
         stz rp_len              ; a new statement
         stz rp_block
+        lda #$0000              ; (nothing open: U5d)
+        sta f:rp_dep
+        sta f:rp_tq
+        sta f:rp_skip
         ldx #s_prompt & $FFFF
 @read:  jsr ts_puts
         jsl BR_GETLNP           ; X = the length (the bridge: the card may
@@ -124,9 +128,11 @@ ts_repl:
         ldx #ec_longline & $FFFF
         jmp ts_raise_fc
 @short: stx cp_n
-        lda rp_block            ; in a block, an empty line ends it
-        beq @add
+        lda rp_block            ; in a block, an empty line ends it (but
+        beq @add                ; inside brackets or a triple: U5d)
         txa
+        bne @add
+        jsr rp_open
         beq @run
 @add:   lda rp_len              ; append the line, as ASCII, and a newline
         clc
@@ -160,7 +166,9 @@ ts_repl:
         iny
         sty rp_len
         lda rp_block            ; does a block start here? (a ':' last,
-        bne @more               ; or a decorator first)
+        bne @more               ; or a decorator first; not while brackets
+        jsr rp_open             ; or a triple are open: they go on, U5d)
+        bne @more
         lda rp_q
         and #$00FF
         cmp #':'
@@ -418,14 +426,51 @@ ts_prelude_run:
         jsr vm_run
         jmp nm_reset_globals
 
-; Note the character A of a REPL line in rp_q: its low byte is the last
-; character outside a string or comment that is not a space, its high
-; byte the open quote (or '#' in a comment).
+; Z clear when the statement read so far has brackets or a triple-quoted
+; string open (its next line goes on with it).
+; Entry A16 I16; exit A16 I16. A clobbered.
+rp_open:
+        lda f:rp_dep
+        ora f:rp_tq
+        and #$00FF
+        rts
+
+; Note the character A of a REPL line (inbuf's X) in rp_q: its low byte
+; is the last character outside a string or comment that is not a
+; space, its high byte the open quote (or '#' in a comment); and, across
+; lines (U5d), the brackets open and an open triple-quoted string.
 ; Entry A8 I16; exit A8 I16. A clobbered.
         .a8
 rp_scan:
         xba
-        lda rp_q+1
+        lda f:rp_skip           ; (a triple's opening quotes, an escaped
+        beq @nsk                ; character in one)
+        dec a
+        sta f:rp_skip
+        rts
+@nsk:   lda f:rp_tq             ; in a triple: until three of its quotes
+        beq @nt
+        xba
+        cmp #'\\'
+        bne @tq
+        lda f:rp_tr
+        bne @t0
+        lda #1
+        sta f:rp_skip
+        bra @t0
+@tq:    cmp f:rp_tq
+        bne @t0
+        lda f:rp_qn
+        inc a
+        sta f:rp_qn
+        cmp #3
+        bne @x
+        lda #0
+        sta f:rp_tq
+@t0:    lda #0
+        sta f:rp_qn
+        rts
+@nt:    lda rp_q+1
         beq @code
         cmp #'#'
         beq @x                  ; the rest of the line is a comment
@@ -437,15 +482,61 @@ rp_scan:
         rts
 @code:  xba
         cmp #'#'
-        beq @open
-        cmp #$27
-        beq @open
+        bne @nc
+        brl @open
+@nc:    cmp #$27
+        beq @quote
         cmp #'"'
-        beq @open
+        beq @quote
         cmp #' '
         beq @x
         sta rp_q
+        cmp #'('                ; brackets (X, Y: the caller's)
+        beq @in
+        cmp #'['
+        beq @in
+        cmp #'{'
+        beq @in
+        cmp #')'
+        beq @out
+        cmp #']'
+        beq @out
+        cmp #'}'
+        bne @x
+@out:   lda f:rp_dep            ; (no fewer than none)
+        beq @x
+        dec a
+        bra @dep
+@in:    lda f:rp_dep
+        inc a
+@dep:   sta f:rp_dep
 @x:     rts
+@quote: sta f:rp_qn             ; three: a triple, open across lines
+        lda f:inbuf+1,x         ; (inbuf: GETLN's, its high bits set)
+        and #$7F
+        cmp f:rp_qn
+        bne @q1
+        lda f:inbuf+2,x
+        and #$7F
+        cmp f:rp_qn
+        beq @tri
+@q1:    lda f:rp_qn
+        bra @open
+@tri:   lda f:rp_qn
+        sta f:rp_tq
+        sta rp_q
+        lda #2
+        sta f:rp_skip
+        lda #0
+        sta f:rp_qn
+        lda f:inbuf-1,x         ; (raw: after an r)
+        and #$7F
+        ora #$20
+        cmp #'r'
+        beq @raw
+        lda #0
+@raw:   sta f:rp_tr
+        rts
 @open:  sta rp_q+1
         sta rp_q                ; (a string is not a ':')
         rts

@@ -1013,6 +1013,59 @@ mod tests {
         assert!(s.iter().any(|l| l == "'four'"), "{s:#?}");
     }
 
+    /// U5d (mailbox #21, #23): the REPL goes on (`...`) while brackets or a
+    /// triple-quoted string are open, and a blank line inside one doesn't
+    /// end the block.
+    #[test]
+    fn the_repl_continues_inside_brackets_and_triple_quotes() {
+        let mut m = boot();
+        run(&mut m, 120);
+        for l in ["def f(x):", "    \"\"\"Doubles x.", "", "    Returns a number.", "    \"\"\"", "    return x * 2", ""] {
+            type_line(&mut m, l);
+        }
+        type_line(&mut m, "f(21), f.__doc__");
+        assert_eq!(reply_text(&m, "f(21), f.__doc__"), "(42, 'Doubles x.\\n\\nReturns a number.\\n')");
+        for l in ["max(1,", "  7,", "  3)"] {
+            type_line(&mut m, l);
+        }
+        assert_eq!(reply(&m, "max(1,"), ["...   7,", "...   3)", "7"]);
+        for l in ["d = {'a': 1,", "     'b': 2}"] {
+            type_line(&mut m, l);
+        }
+        type_line(&mut m, "sorted(d.items())");
+        assert_eq!(reply(&m, "sorted(d.items())"), ["[('a', 1), ('b', 2)]"]);
+        for l in ["s = '''one", "", "three'''"] {
+            type_line(&mut m, l);
+        }
+        type_line(&mut m, "s.split('\\n')");
+        assert_eq!(reply(&m, "s.split('\\n')"), ["['one', '', 'three']"]);
+    }
+
+    /// U5d: the same through the type-ahead queue, as Pythia's agent types
+    /// in Keyboard mode: a def with a multi-line docstring.
+    #[test]
+    fn a_multi_line_def_typed_ahead_runs() {
+        use crate::cpu::Bus;
+        let mut m = boot();
+        run(&mut m, 120);
+        let keys = b"def g():\r    '''a\r\r    b'''\r    return 5\r\rg() + len(g.__doc__)\r";
+        let mut sent = 0;
+        for _ in 0..600 {
+            let head = m.sys.read(KEYQ_HEAD as u32);
+            let tail = m.sys.read(KEYQ_TAIL as u32);
+            while sent < keys.len() && (tail.wrapping_add(1) as u16 % KEYQ_LEN) as u8 != head {
+                let t = m.sys.read(KEYQ_TAIL as u32);
+                if (t as u16 + 1) % KEYQ_LEN == head as u16 { break; }
+                m.sys.write((KEYQ_BUF + t as u16) as u32, keys[sent]);
+                m.sys.write(KEYQ_TAIL as u32, ((t as u16 + 1) % KEYQ_LEN) as u8);
+                sent += 1;
+            }
+            m.run_frame();
+            if sent == keys.len() && shows(&m, "9") { break; }
+        }
+        assert_eq!(reply(&m, "g() + len(g.__doc__)"), ["9"]);
+    }
+
     /// Mailbox #77: KEYIN takes a queued key, then keeps it only if a
     /// Pythia in slot 4 isn't KILLED, so whoever reads keys (here the
     /// monitor's GETLN), no queued key is taken after a KILL at any of
