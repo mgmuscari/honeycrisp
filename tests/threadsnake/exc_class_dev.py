@@ -5,7 +5,7 @@
 # __str__ (#5.3).
 # iigs: Threadsnake can't set or delete an exception's 'args'
 # iigs: ('a',)
-# iigs: throw() takes C() in Threadsnake when C has an __init__ of its own
+# iigs: Threadsnake takes C() here, not C, when C has an __init__ of its own
 # iigs: custom
 # iigs: U: a
 class E(Exception):

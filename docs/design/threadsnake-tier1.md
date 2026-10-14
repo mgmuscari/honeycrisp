@@ -1746,6 +1746,23 @@ the lead.
       EX_FLAGS); torture is green. One rooting defect from U11 (dn_truth's
       popped x) was found by U16's torture run and fixed there.
 
+- **U18b, as built** (#59.4):
+  - `raise X from C` follows CPython's do_raise order: X first. The
+    prelude's `<raise>` calls C only once X is an exception; op_raise,
+    finding the cause no exception, asks about X first (its own
+    `__init__` called by `<raise>`, or X no exception: that error, as
+    CPython's `raise 5 from 6` gives). Pin: raise_from_order.py.
+  - One wording for a class with an `__init__` of its own where only a
+    native call could run it, a generator's `throw(C)` and Pythia's
+    `raise N C` (ec_ownclass); pinned in exc_class_dev.py and
+    `p6c_raise_of_a_class_with_its_own_init_is_refused`.
+  - Deviation lines for what T4 doesn't build: `with_traceback()`,
+    `int.__mro__`, `list.__bases__` (exc_missing_dev.py). #19.2's list
+    of what "the native side" answers named with_traceback; there is no
+    such attribute: its args, `__str__`, `__repr__` and (U17b)
+    `__init__`, `__eq__`, `__ne__`, `__hash__` are what an exception
+    class answers.
+
 **Not in T4** (each AttributeError or TypeError as now, with a deviation
 line if a test meets it):
 - `__getattr__`/`__setattr__`/`__getattribute__`

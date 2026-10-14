@@ -5360,7 +5360,7 @@ ec_typeerr: .byte "TypeError: ",0
 ec_noargs: .byte "() takes no arguments",0
 ec_nokwc: .byte "() takes no keyword arguments",0
 ec_exfield: .byte "AttributeError: Threadsnake can't set or delete an exception's '",1,"'",0
-ec_throwown: .byte "TypeError: throw() takes C() in Threadsnake when C has an __init__ of its own",0
+ec_ownclass: .byte "TypeError: Threadsnake takes C() here, not C, when C has an __init__ of its own",0
 ec_excself: .byte "TypeError: descriptor '__init__' requires a 'BaseException' object",0
 ec_object: .byte "object",0
 ec_initnone: .byte "TypeError: __init__() should return None, not '",3,"'",0

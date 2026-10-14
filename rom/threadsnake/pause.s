@@ -1871,7 +1871,10 @@ px_tok_set:
         jsr ex_inst             ; (exc.s: an exception, a class made one)
         bcs @v
         ldx #ec_raisetype & $FFFF
-        jml ts_raise_fc_l
+        cmp #1                  ; (a class whose __init__ is its own: a
+        bne @rt                 ; deviation, U18b)
+        ldx #ec_ownclass & $FFFF
+@rt:    jml ts_raise_fc_l
 @v:     lda t0
         sta f:st_val
         lda t0+2

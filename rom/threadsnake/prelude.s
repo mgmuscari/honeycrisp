@@ -99,8 +99,9 @@ gl_raise:                       ; (U15b, unwind.s op_raise: a class with
         .byte "def <raise>(c, *f):",10   ; an __init__ of its own, raised as
         .byte "    if isinstance(c, type):",10 ; a class or as a cause, is
         .byte "        c = c()",10      ; called here: C's code runs in a
-        .byte "    if not f:",10        ; call, as CPython's raise calls it)
-        .byte "        raise c",10
+        .byte "    if not f or not isinstance(c, BaseException):",10 ; call, as
+        .byte "        raise c",10      ; CPython's raise calls it; the cause's
+                                        ; only once c is one, U18b)
         .byte "    f = f[0]",10
         .byte "    if isinstance(f, type):",10
         .byte "        f = f()",10

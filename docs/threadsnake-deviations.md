@@ -365,6 +365,14 @@ gets CPython's own TypeError). Pinned by
 `TypeError: a class has at most 63 bases in Threadsnake`. CPython has no
 such limit. Not pinned by the oracle (a test would need 64 classes).
 
+## A few attributes T4 doesn't build
+
+An exception's `with_traceback()` (its `__traceback__` is None anyway),
+and a builtin type's `__mro__` and `__bases__` (`int.__mro__`,
+`list.__bases__`: a builtin type has `__name__` alone) are
+AttributeErrors. A class's own `__mro__` and `__bases__` work, builtin
+bases in them included. Pinned by `tests/threadsnake/exc_missing_dev.py`.
+
 ## A builtin type can't be a base
 
 `class L(list)`, and the same for `dict`, `str`, `int`, `tuple`, `set`,
@@ -454,9 +462,10 @@ every dunder an instance's class can have. What differs:
   `AttributeError: Threadsnake can't set or delete an exception's
   'args'`. Any other attribute (`value` too) goes in its dict, as
   CPython's.
-- A generator's `throw(E)`, E a class with an `__init__` of its own, is
-  `TypeError: throw() takes C() in Threadsnake when C has an __init__ of
-  its own`; `throw(E())` works.
+- A generator's `throw(E)`, and Pythia's `raise N E`, E a class with an
+  `__init__` of its own, is `TypeError: Threadsnake takes C() here, not
+  C, when C has an __init__ of its own`; `throw(E())` works (a native
+  call can't run that `__init__`; `raise E` in a program does).
 
 Bases CPython refuses for their layouts (`class E(OSError, StopIteration)`)
 are accepted. Pinned by `tests/threadsnake/exc_class_dev.py`.

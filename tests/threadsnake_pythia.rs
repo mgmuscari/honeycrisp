@@ -1774,6 +1774,19 @@ fn p6c_refusals() {
     assert_eq!(value(&res, 13), (1, 6), "retry of a generator's frame");
 }
 
+/// U18b: `raise N C`, C a class whose __init__ is its own, is refused as
+/// a generator's throw(C) is (NOT_APPLIED, the pause still open): only a
+/// call from bytecode runs that __init__.
+#[test]
+fn p6c_raise_of_a_class_with_its_own_init_is_refused() {
+    let ev = vec![exec("class Q(Exception):\n    def __init__(self):\n        pass\n"), exec(F_DIV), exec("r = f(0)"),
+        steer(SteerAct::Raise, 0, "Q"), unwind()];
+    let (res, _, _) = steered(ev, 5);
+    assert_eq!(value(&res, 4), (0, honeycrisp::slot::pythia::PAUSED | NOT_APPLIED));
+    assert_eq!(er(&res, 4).error, b"TypeError: Threadsnake takes C() here, not C, when C has an __init__ of its own");
+    assert_eq!(er(&res, 5).error, ZDIV, "still open");
+}
+
 /// P6c outside a session: at a program's (b) pause, F6's `return 0 7`
 /// makes f give 7 (its finally runs), the STEER is answered with empty
 /// data, and the program goes on.

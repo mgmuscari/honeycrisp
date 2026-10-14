@@ -1199,7 +1199,7 @@ gm_throw:
         bcs @exc
         cmp #1                  ; (a class whose __init__ is its own: a
         bne @nexc               ; deviation, U15b)
-        ldx #ec_throwown & $FFFF
+        ldx #ec_ownclass & $FFFF
         jml ts_raise_fc_l
 @nexc:  lda t0
         sta err_a

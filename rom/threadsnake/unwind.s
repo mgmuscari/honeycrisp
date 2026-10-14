@@ -563,8 +563,9 @@ op_raise:
         bne @some
         brl @again
 @some:  cmp #2
-        bne @one
-        jsr vm_peek_t0          ; the cause: None, or an exception
+        beq @two
+        brl @one
+@two:   jsr vm_peek_t0          ; the cause: None, or an exception
         lda t0+2
         bne @cobj
         lda t0
@@ -575,7 +576,20 @@ op_raise:
         cmp #1
         bne @ncall
         brl @call
-@ncall: ldx #ec_causetype & $FFFF
+@ncall: lda vm_sp               ; no cause: x first, as CPython's do_raise
+        sec                     ; (an x whose __init__ is its own is
+        sbc #8                  ; called, x no exception is its error,
+        sta p2                  ; U18b)
+        lda vm_sp+2
+        sta p2+2
+        lda [p2]
+        sta t0
+        ldy #2
+        lda [p2],y
+        sta t0+2
+        jsl ex_inst_l
+        bcc @type
+        ldx #ec_causetype & $FFFF
         jmp ts_raise_fc
 @cset:  jsr vm_top_p2           ; (in its cell)
         ldy #2
