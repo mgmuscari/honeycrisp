@@ -262,6 +262,30 @@ mod tests {
         assert_eq!(r.exec("1+1", 100).unwrap().text, "2\n");
     }
 
+    /// #16 (T6a U3d): a dict becomes a module's namespace in one place,
+    /// modules.s md_flag, which also moves the epoch (a namespace may take
+    /// a freed one's address, and the name lines key on it). HT_MODNS is
+    /// written there and read in hash.s ht_mod, nowhere else.
+    #[test]
+    fn only_md_flag_makes_a_namespace() {
+        let mut at = Vec::new();
+        for (name, text) in FILES.iter().filter(|(n, _)| n.starts_with("threadsnake/")) {
+            let mut label = String::new();
+            for (n, raw) in text.lines().enumerate() {
+                let code = raw.split(';').next().unwrap();
+                if let Some((l, _)) = code.split_once(':') {
+                    if !l.is_empty() && !l.starts_with(char::is_whitespace) && !l.contains(' ') && !l.starts_with('@') {
+                        label = l.to_string();
+                    }
+                }
+                if code.contains("#HT_MODNS") && !["md_flag", "ht_mod"].contains(&label.as_str()) {
+                    at.push(format!("{name}:{}: {} (in {label})", n + 1, raw.trim()));
+                }
+            }
+        }
+        assert!(at.is_empty(), "HT_MODNS outside md_flag and ht_mod:\n{}", at.join("\n"));
+    }
+
     /// The bank lint over `files` (FILES, or a variant of it): its
     /// complaints. The image is always SOURCE's, for the labels' banks.
     fn bank_lint(files: &[(&str, &str)]) -> Vec<String> {

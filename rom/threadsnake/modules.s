@@ -403,9 +403,10 @@ gll_clear:
         plx
         rts
 
-; A dict made a module's namespace (exec's given dict: pythia.s): its
-; changes move the epoch from now on, and now, as it may have a freed
-; module dict's address (the name lines, U3c).
+; The dict t0 made a module's namespace (md_new's, exec's given dict:
+; pythia.s): its changes move the epoch from now on (hash.s ht_mod), and
+; now, as it may have a freed module dict's address (the name lines,
+; U3c). The one place HT_MODNS is written (#16; rom.rs checks).
 ; Entry A16 I16; exit A16 I16. A, Y clobbered.
 md_flag:
         ldy #HT_MODNS
@@ -599,11 +600,11 @@ md_new: lda t1+2
         pha
         lda #TY_DICT
         jsr ht_new
-        ldy #HT_MODNS           ; (a module's namespace: hash.s ht_mod)
-        lda #$0001
-        sta [p0],y
-        jsr gl_stale            ; (it may have a freed module dict's
-                                ; address: the name lines, U3c)
+        lda p0                  ; (a module's namespace: md_flag, the one
+        sta t0                  ; place a dict becomes one, #16)
+        lda p0+2
+        sta t0+2
+        jsr md_flag
         jsr gc_hold             ; (the dict)
         lda f:nm_xname          ; dict['__name__'] = the name
         jsr gl_key
