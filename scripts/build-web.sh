@@ -14,7 +14,7 @@ if [ "$HAVE" != "$WANT" ]; then
 fi
 cargo build -p honeycrisp-web --release --target wasm32-unknown-unknown
 rm -rf dist/web
-"$BINDGEN" --target web --no-typescript --out-dir dist/web/pkg target/wasm32-unknown-unknown/release/honeycrisp_web.wasm
+"$BINDGEN" --target web --no-typescript --out-dir dist/web/pkg "${CARGO_TARGET_DIR:-target}"/wasm32-unknown-unknown/release/honeycrisp_web.wasm
 if command -v wasm-opt >/dev/null; then
     # The features rustc enables by default for wasm32.
     wasm-opt -O3 --enable-bulk-memory --enable-sign-ext --enable-nontrapping-float-to-int --enable-mutable-globals --enable-reference-types --enable-multivalue dist/web/pkg/honeycrisp_web_bg.wasm -o dist/web/pkg/honeycrisp_web_bg.wasm
@@ -35,6 +35,7 @@ stamp dist/web/main.js "s|\"\./ui.js\"|\"./ui.js?v=$V\"|g" "ui.js"
 stamp dist/web/main.js "s|\"\./store.js\"|\"./store.js?v=$V\"|g" "store.js"
 stamp dist/web/main.js "s|\"\./softkb.js\"|\"./softkb.js?v=$V\"|g" "softkb.js"
 stamp dist/web/main.js "s|\"\./tutorial.js\"|\"./tutorial.js?v=$V\"|g" "tutorial.js"
+stamp dist/web/main.js "s|\"\./pythia.js\"|\"./pythia.js?v=$V\"|g" "pythia.js"
 stamp dist/web/main.js "s|addModule\(\"audio.js\"\)|addModule(\"audio.js?v=$V\")|g" "audio.js"
 stamp dist/web/pkg/honeycrisp_web.js "s|'honeycrisp_web_bg.wasm'|'honeycrisp_web_bg.wasm?v=$V'|g" "the wasm"
 # No Apple ROM ships: nothing in dist/web may be a 128 or 256 KB file.

@@ -75,35 +75,56 @@ out:
 /// to initialise, install the KSW hook, then re-enter at the warm start
 /// ($E003), which keeps our KSW so the next RDKEY reads the hook.
 pub fn boot_rom01_to_applesoft(m: &mut Machine) {
-    for _ in 0..1500 {
+    let mut boot = ToApplesoft::default();
+    loop {
         m.run_frame();
+        if boot.after_frame(m) { break; }
     }
-    m.cpu.e = true;
-    m.cpu.pbr = 0;
-    m.cpu.pc = 0xE000;
-    m.cpu.stopped = false;
-    for _ in 0..400 {
-        m.run_frame();
-    }
-    install_input_hook(m);
-    // Applesoft's cold start doesn't clear the screen, so the startup scan's
-    // "Check startup device!" would stay above the prompt and mislead a model
-    // reading the display. Clear the 24 visible rows (not the screen holes the
-    // firmware keeps state in) and home the cursor, as HOME would.
-    for row in 0..24 {
-        let base = crate::video::text_addr(false, row) as u32;
-        for col in 0..40 {
-            m.sys.write(base + col, 0xA0);
+}
+
+/// `boot_rom01_to_applesoft` a frame at a time, for a host that can't
+/// stop for ~1930 frames (the browser's frame loop): call `after_frame`
+/// after each frame until it says the prompt is up.
+#[derive(Default)]
+pub struct ToApplesoft {
+    stage: u8,
+    frames: u32,
+}
+
+impl ToApplesoft {
+    pub fn after_frame(&mut self, m: &mut Machine) -> bool {
+        self.frames += 1;
+        match (self.stage, self.frames) {
+            (0, 1500) => {
+                m.cpu.e = true;
+                m.cpu.pbr = 0;
+                m.cpu.pc = 0xE000;
+                m.cpu.stopped = false;
+            }
+            (1, 400) => {
+                install_input_hook(m);
+                // Applesoft's cold start doesn't clear the screen, so the startup scan's
+                // "Check startup device!" would stay above the prompt and mislead a model
+                // reading the display. Clear the 24 visible rows (not the screen holes the
+                // firmware keeps state in) and home the cursor, as HOME would.
+                for row in 0..24 {
+                    let base = crate::video::text_addr(false, row) as u32;
+                    for col in 0..40 {
+                        m.sys.write(base + col, 0xA0);
+                    }
+                }
+                for (zp, v) in [(0x24u32, 0u8), (0x25, 0), (0x28, 0x00), (0x29, 0x04)] {
+                    m.sys.write(zp, v); // CH, CV, BASL, BASH
+                }
+                m.cpu.pbr = 0;
+                m.cpu.pc = 0xE003;
+                m.cpu.stopped = false;
+            }
+            (2, 30) => return true,
+            _ => return false,
         }
-    }
-    for (zp, v) in [(0x24u32, 0u8), (0x25, 0), (0x28, 0x00), (0x29, 0x04)] {
-        m.sys.write(zp, v); // CH, CV, BASL, BASH
-    }
-    m.cpu.pbr = 0;
-    m.cpu.pc = 0xE003;
-    m.cpu.stopped = false;
-    for _ in 0..30 {
-        m.run_frame();
+        (self.stage, self.frames) = (self.stage + 1, 0);
+        false
     }
 }
 
@@ -812,6 +833,105 @@ fn pump_selected(m: &mut Machine, slot: u8) -> Step {
             None => "card error".into(),
         }),
         _ => Step::Idle,
+    }
+}
+
+
+/// What a session's frame came to, for the host's panel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Tick {
+    Running,
+    /// A line for the panel; the session goes on.
+    Note(crate::agent_panel::Kind, String),
+    /// The session is over: how, for the panel.
+    Ended(crate::agent_panel::Kind, String),
+}
+
+/// One agent session as a host without the desktop's extras runs it (the
+/// browser: no take-over, no interjections, no debugger): started on a
+/// target, ticked once a frame, until it says how it ended. The desktop's
+/// own loop (main.rs) does the same with those extras.
+pub struct Session {
+    slot: u8,
+    target: Target,
+    /// Palimpsest's attach, watched until the guest's driver serves it.
+    watch: Option<AttachWatch>,
+    /// Applesoft: booting to its prompt a frame at a time, and the goal to
+    /// send once it's up.
+    boot: Option<(ToApplesoft, String)>,
+}
+
+impl Session {
+    /// Start `goal` on `target`. Palimpsest: the attach (nothing typed).
+    /// Applesoft: boot the ROM to Applesoft's prompt with the input hook,
+    /// over the next frames (`booting`); then grant input
+    /// (code-equivalent), protect the driver's memory, PROMPT and AGENT.
+    /// Keyboard isn't offered here.
+    pub fn start(m: &mut Machine, slot: u8, target: Target, goal: &str) -> Result<Session, String> {
+        let (watch, boot) = match target {
+            Target::Palimpsest => (Some(start_palimpsest(m, slot, goal)), None),
+            Target::Applesoft => (None, Some((ToApplesoft::default(), goal.to_string()))),
+            Target::Keyboard => return Err("the keyboard target isn't offered here".into()),
+        };
+        Ok(Session { slot, target, watch, boot })
+    }
+
+    /// Still booting to Applesoft's prompt: no agent yet.
+    pub fn booting(&self) -> bool {
+        self.boot.is_some()
+    }
+
+    /// Before the frame runs: the agent's keys and mouse moves (Applesoft).
+    pub fn before_frame(&mut self, m: &mut Machine) {
+        if self.target == Target::Applesoft && self.boot.is_none() {
+            feed_keyboard(m, self.slot);
+            feed_mouse(m, self.slot);
+        }
+    }
+
+    /// After the frame: how the session ended, once it has. `end` is the
+    /// backend's word on it (Palimpsest's driver is the guest's, so the
+    /// host can't read the end from the mailbox).
+    pub fn after_frame(&mut self, m: &mut Machine, end: Option<crate::slot::pythia::wire::SessionEnd>) -> Tick {
+        use crate::agent_panel::Kind;
+        use crate::slot::pythia::wire::SessionEnd;
+        const KILLED: &str = "KILLED: keyboard and mouse are yours (Reset revives the card)";
+        if let Some((boot, goal)) = self.boot.as_mut() {
+            if killed(m, self.slot) { return Tick::Ended(Kind::End, KILLED.into()); }
+            if !boot.after_frame(m) { return Tick::Running; }
+            let goal = std::mem::take(goal);
+            self.boot = None;
+            if let Err(e) = grant_input(m, self.slot) { return Tick::Ended(Kind::Problem, format!("failed: {e}")); }
+            declare_driver_memory(m, self.slot);
+            request(m, self.slot, op::PROMPT, goal.as_bytes());
+            request(m, self.slot, op::AGENT, b"");
+            return Tick::Note(Kind::Info, "Applesoft is at its prompt: the agent starts".into());
+        }
+        if let Some(w) = self.watch.as_mut() {
+            return if killed(m, self.slot) {
+                Tick::Ended(Kind::End, KILLED.into())
+            } else if w.tick(m, self.slot) == Attach::Abandoned {
+                request(m, self.slot, op::CANCEL, b"");
+                Tick::Ended(Kind::Problem, ATTACH_ABANDONED.into())
+            } else {
+                match end {
+                    Some(SessionEnd::Done(a)) => Tick::Ended(Kind::End, format!("done: {a}")),
+                    Some(SessionEnd::Failed(e)) => Tick::Ended(Kind::Problem, format!("failed: {e}")),
+                    Some(SessionEnd::Interrupted) => Tick::Ended(Kind::End, "cancelled".into()),
+                    None => Tick::Running,
+                }
+            };
+        }
+        let ended = match pump(m, self.slot) {
+            Step::Done(a) => Tick::Ended(Kind::End, format!("done: {a}")),
+            Step::Failed(e) => Tick::Ended(Kind::Problem, format!("failed: {e}")),
+            Step::Killed => return Tick::Ended(Kind::End, KILLED.into()),
+            Step::Cancelled => Tick::Ended(Kind::End, "cancelled".into()),
+            Step::Refused => return Tick::Note(Kind::Problem, "a proposal was refused".into()),
+            _ => return Tick::Running,
+        };
+        release_input(m);
+        ended
     }
 }
 

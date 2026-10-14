@@ -20,10 +20,12 @@ cat > dist/web/RELEASE.md <<EOF
 
 ## What this is
 
-A static site: \`index.html\`, seven ES-module scripts, a stylesheet, a favicon,
+A static site: \`index.html\`, eight ES-module scripts, a stylesheet, a favicon,
 and \`pkg/\` (the emulator compiled to WebAssembly plus its JS glue). No server
-code, no build step on the host, no external requests: a Content-Security-Policy
-meta tag limits the page to its own origin. Visitors' ROMs and disk images are
+code, no build step on the host. A Content-Security-Policy meta tag limits
+scripts to the page's own origin, and connections to it plus the model endpoint
+a visitor names for Pythia (HTTPS, or localhost); with Pythia unused, the page
+makes no external requests. Visitors' ROMs and disk images are
 read from their own files and kept only in their browser (IndexedDB); nothing
 is uploaded. The only ROM inside is Palimpsest, the project's own homebrew
 firmware, assembled inside the wasm at startup. No Apple ROM is shipped.

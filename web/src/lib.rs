@@ -3,7 +3,11 @@
 pub mod keys;
 mod parity;
 
+use honeycrisp::agent_panel::Kind;
 use honeycrisp::crt::{Age, Crt, Monitor};
+use honeycrisp::pythia_host::{Session, Target, Tick};
+use honeycrisp::slot::pythia::link::{link, Driver, Settings};
+use honeycrisp::slot::pythia::wire::Params;
 use honeycrisp::frontend::{to_buffer, Pacer, SelfTest};
 use honeycrisp::machine::Machine;
 use honeycrisp::video::{FB_H, FB_W};
@@ -89,6 +93,28 @@ pub struct Emulator {
     pacer: Pacer,
     /// Button edges not yet sent to the guest (see `mouse_button`).
     buttons: std::collections::VecDeque<bool>,
+    /// The built-in ROM is running (Applesoft needs Apple's).
+    palimpsest: bool,
+    /// The Pythia card's agent, once the card is in (`insert_pythia`).
+    pythia: Option<Driver>,
+    /// The agent session running, if any.
+    session: Option<Session>,
+    /// Lines for the page's Pythia window, oldest first.
+    panel: Vec<(Kind, String)>,
+    /// How the last session ended ("" while none has).
+    status: String,
+    /// The model call the page took, until it reads the body.
+    body: Option<String>,
+}
+
+/// Frames run per tick, beyond the paced ones, while booting to Applesoft.
+const BOOT_FRAMES_PER_TICK: u32 = 32;
+
+/// The slot the Pythia card goes in, as on the desktop.
+const PYTHIA_SLOT: u8 = 4;
+
+fn kind_name(k: Kind) -> &'static str {
+    match k { Kind::Thought => "thought", Kind::Action => "action", Kind::Problem => "problem", Kind::End => "end", Kind::Info => "info", Kind::State => "state" }
 }
 
 #[wasm_bindgen]
@@ -97,11 +123,13 @@ impl Emulator {
     /// `unix_secs` sets the battery clock (wasm has no clock of its own).
     #[wasm_bindgen(constructor)]
     pub fn new(rom: Option<Vec<u8>>, ram_kb: u32, unix_secs: f64) -> Result<Emulator, String> {
+        let palimpsest = rom.is_none();
         let mut m = Machine::new(honeycrisp::frontend::rom_from_bytes(rom)?, (ram_kb as usize / 64).max(2));
         m.sys.rtc.set_unix_time(unix_secs as i64);
         Ok(Emulator {
             m, crt: Crt::new(Monitor::default()), screen: vec![0; FB_W * FB_H * 2], rgba: vec![255; FB_W * FB_H * 2 * 4],
             self_test: SelfTest::new(false), mods: 0, files: [None, None], frac: (0.0, 0.0), pacer: Pacer::default(), buttons: Default::default(),
+            palimpsest, pythia: None, session: None, panel: Vec::new(), status: String::new(), body: None,
         })
     }
 
@@ -130,7 +158,9 @@ impl Emulator {
         }
     }
 
+    /// Reset (F12): a running agent is killed first, as on the desktop.
     pub fn reset(&mut self) {
+        self.agent_kill();
         self.m.reset();
     }
 
@@ -227,8 +257,153 @@ impl Emulator {
         for _ in 0..frames {
             self.m.sys.adb.modifiers = self.mods;
             self.self_test.tick(&mut self.m);
+            if let Some(s) = self.session.as_mut() { s.before_frame(&mut self.m); }
             self.m.run_frame();
+            // The agent's clock is the machine's: one poll a frame.
+            if let Some(d) = self.pythia.as_mut() { d.frame(); }
+            self.agent_tick();
         }
+        // Booting to Applesoft for the agent (~1930 frames, 32 s of machine
+        // time): extra frames each tick, so it's up in about a second with
+        // the page never frozen. The boot's sound is dropped, not queued.
+        if self.session.as_ref().is_some_and(|s| s.booting()) {
+            let heard = self.m.sys.sound.samples.len();
+            for _ in 0..BOOT_FRAMES_PER_TICK {
+                if !self.session.as_ref().is_some_and(|s| s.booting()) { break; }
+                self.m.run_frame();
+                if let Some(d) = self.pythia.as_mut() { d.frame(); }
+                self.agent_tick();
+            }
+            self.m.sys.sound.samples.truncate(heard);
+        }
+    }
+
+    // ---- Pythia (docs/design/pythia-web.md) ------------------------------
+
+    /// Plug the Pythia card into slot 4 and reset, as at power on: the
+    /// guest finds a card at boot, not later (mailbox #6).
+    pub fn insert_pythia(&mut self) {
+        let (backend, driver) = link(Settings::default());
+        self.m.sys.insert_card(PYTHIA_SLOT as usize, Box::new(honeycrisp::slot::pythia::Pythia::with_backend(PYTHIA_SLOT, Box::new(backend))));
+        self.pythia = Some(driver);
+        self.m.reset();
+    }
+
+    /// Start the agent on `target` ("palimpsest" or "applesoft") toward
+    /// `goal`. `config` is JSON: model, reasoning, user (strings),
+    /// max_steps (a number), and temperature, top_p, max_tokens and seed as
+    /// text, "" for the provider's default.
+    pub fn agent_start(&mut self, target: &str, goal: &str, config: &str) -> Result<(), String> {
+        if self.pythia.is_none() { return Err("No Pythia card: it goes in at power on.".into()); }
+        if self.agent_running() { return Err("An agent is already running: KILL it first.".into()); }
+        let target = match target {
+            "palimpsest" => Target::Palimpsest,
+            "applesoft" if self.palimpsest => return Err("Applesoft needs Apple's ROM 01: choose it, then power on.".into()),
+            "applesoft" => Target::Applesoft,
+            t => return Err(format!("no target {t:?}")),
+        };
+        let c: serde_json::Value = serde_json::from_str(config).map_err(|e| format!("settings: {e}"))?;
+        let text = |k: &str| c[k].as_str().unwrap_or("").to_string();
+        let params = Params::parse(&text("temperature"), &text("top_p"), &text("max_tokens"), &text("seed"))?;
+        let settings = Settings {
+            model: text("model"), params, reasoning: text("reasoning"), user: text("user"),
+            max_steps: c["max_steps"].as_u64().unwrap_or(40).clamp(1, 5000) as usize, target, vision: true,
+        };
+        if settings.model.trim().is_empty() { return Err("No model: name one in Pythia Settings.".into()); }
+        self.pythia.as_mut().expect("checked").configure(settings);
+        // A KILL leaves the card dead until a reset, as F12 on the desktop.
+        if honeycrisp::pythia_host::killed(&mut self.m, PYTHIA_SLOT) {
+            self.panel.push((Kind::Info, "the card was KILLED: a reset revives it".into()));
+            self.m.reset();
+        }
+        self.panel.push((Kind::Info, format!("goal: {goal}")));
+        self.status.clear();
+        self.session = Some(Session::start(&mut self.m, PYTHIA_SLOT, target, goal)?);
+        Ok(())
+    }
+
+    /// After a frame: the session's end, once, and the agent's lines.
+    fn agent_tick(&mut self) {
+        let Some(d) = self.pythia.as_mut() else { return };
+        self.panel.extend(d.take_panel());
+        let Some(s) = self.session.as_mut() else { d.take_end(); return };
+        match s.after_frame(&mut self.m, d.take_end()) {
+            Tick::Running => {}
+            Tick::Note(k, t) => self.panel.push((k, t)),
+            Tick::Ended(k, t) => {
+                self.panel.extend(d.take_panel());
+                self.panel.push((k, t.clone()));
+                self.status = t;
+                self.session = None;
+            }
+        }
+    }
+
+    /// KILL: the card's, then the run ends at once (its log's end record
+    /// made), and its model call is dead (review #4.1).
+    pub fn agent_kill(&mut self) {
+        if self.session.is_none() { return; }
+        honeycrisp::pythia_host::kill(&mut self.m, PYTHIA_SLOT);
+        if let Some(d) = self.pythia.as_mut() { d.poll(); }
+        self.agent_tick();
+    }
+
+    pub fn agent_running(&self) -> bool {
+        self.session.is_some()
+    }
+
+    /// How the last session ended: "done: ...", "failed: ...", "KILLED...",
+    /// "cancelled"; "" before any has.
+    pub fn agent_status(&self) -> String {
+        self.status.clone()
+    }
+
+    /// The Pythia window's new lines, as JSON [[kind, text], ...].
+    pub fn agent_log(&mut self) -> String {
+        let lines: Vec<(&str, String)> = self.panel.drain(..).map(|(k, t)| (kind_name(k), t)).collect();
+        serde_json::to_string(&lines).expect("strings serialize")
+    }
+
+    /// The model call to make, if one waits: its id (-1: none). Its body
+    /// comes from `agent_body`.
+    pub fn agent_request(&mut self) -> f64 {
+        match self.pythia.as_mut().and_then(|d| d.request()) {
+            Some((id, body)) => { self.body = Some(body); id as f64 }
+            None => -1.0,
+        }
+    }
+
+    /// The request body of the call `agent_request` gave, exactly as built.
+    pub fn agent_body(&mut self) -> String {
+        self.body.take().unwrap_or_default()
+    }
+
+    /// Bytes of a call's response, as they arrive.
+    pub fn agent_chunk(&mut self, id: f64, bytes: &[u8]) {
+        if let Some(d) = self.pythia.as_mut() { d.chunk(id as u64, bytes); }
+    }
+
+    /// A call is over: its HTTP status (0: no response) and, for a failure,
+    /// the page's words (already free of the key).
+    pub fn agent_end(&mut self, id: f64, status: u16, error: &str) {
+        if let Some(d) = self.pythia.as_mut() { d.end(id as u64, status, error); }
+    }
+
+    /// Whether a call still wants its answer (false: abort the fetch).
+    pub fn agent_call_live(&self, id: f64) -> bool {
+        self.pythia.as_ref().is_some_and(|d| d.call_live(id as u64))
+    }
+
+    /// The training log's lines made since the last call, as JSONL. The
+    /// page keeps them (a run outlives Power Off).
+    pub fn agent_jsonl(&mut self) -> String {
+        let lines = self.pythia.as_mut().map(|d| d.take_lines()).unwrap_or_default();
+        lines.iter().map(|l| format!("{l}\n")).collect()
+    }
+
+    /// The page's clock, for the training log's times.
+    pub fn set_wall_clock(&mut self, unix_secs: f64) {
+        if let Some(d) = self.pythia.as_mut() { d.set_wall_clock(unix_secs as u64); }
     }
 
     /// The audio made since the last call, mono f32 at `sound::OUT_RATE`.
@@ -305,6 +480,145 @@ mod tests {
 
     fn palimpsest() -> Emulator {
         Emulator::new(None, 1152, 0.0).unwrap()
+    }
+
+    // ---- Pythia (design pythia-web U6): the tests play the page ----------
+
+    const CONFIG: &str = r#"{"model":"m","temperature":"0.3","top_p":"","max_tokens":"4000","seed":"","reasoning":"","max_steps":10,"user":""}"#;
+
+    fn reply(d: &str, input: &[&str]) -> String {
+        serde_json::json!({ "thought": "t", "do": d, "input": input }).to_string()
+    }
+
+    /// A streamed reply, as an OpenAI-compatible server sends it.
+    fn sse(reply: &str) -> Vec<u8> {
+        format!("data: {}\n\ndata: [DONE]\n\n", serde_json::json!({ "choices": [{ "delta": { "content": reply } }] })).into_bytes()
+    }
+
+    /// The page's part each tick: take the model call, if any, and answer
+    /// it from the script in pieces; keep what was asked.
+    fn serve(e: &mut Emulator, replies: &mut std::collections::VecDeque<String>, asked: &mut Vec<serde_json::Value>) {
+        let id = e.agent_request();
+        if id < 0.0 { return; }
+        asked.push(serde_json::from_str(&e.agent_body()).unwrap());
+        for piece in sse(&replies.pop_front().expect("the script ran out")).chunks(5) { e.agent_chunk(id, piece); }
+        e.agent_end(id, 200, "");
+    }
+
+    fn pythia() -> Emulator {
+        let mut e = palimpsest();
+        e.insert_pythia();
+        e.run(120);
+        e
+    }
+
+    #[test]
+    fn an_agent_run_on_palimpsest_reaches_done_and_its_log_goes_to_the_page() {
+        let mut e = pythia();
+        e.set_wall_clock(1_791_712_861.0);
+        e.agent_start("palimpsest", "print 6 times 7", CONFIG).unwrap();
+        assert!(e.agent_running());
+        let mut replies = [reply("exec", &["print(6*7)"]), reply("done", &["It printed 42."])].into_iter().collect();
+        let mut asked = vec![];
+        for _ in 0..6000 {
+            e.run(1);
+            serve(&mut e, &mut replies, &mut asked);
+            if !e.agent_running() { break; }
+        }
+        assert_eq!(e.agent_status(), "done: It printed 42.");
+        let log: Vec<(String, String)> = serde_json::from_str(&e.agent_log()).unwrap();
+        assert!(log.iter().any(|(k, t)| k == "action" && t.starts_with("exec")), "{log:?}");
+        assert_eq!(log.last().map(|(k, t)| (k.as_str(), t.as_str())), Some(("end", "done: It printed 42.")));
+        assert_eq!(e.agent_log(), "[]", "drained");
+        assert_eq!((asked[0]["temperature"].as_f64(), asked[0]["max_tokens"].as_u64()), (Some(0.3), Some(4000)));
+        assert!(asked[0].get("top_p").is_none() && asked[0].get("seed").is_none());
+        let jsonl = e.agent_jsonl();
+        let lines: Vec<serde_json::Value> = jsonl.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(lines.first().unwrap()["type"], "start");
+        assert_eq!(lines.first().unwrap()["time"], "2026-10-11T10:01:01Z", "the page's clock");
+        assert_eq!((lines.last().unwrap()["type"].as_str(), lines.last().unwrap()["state"].as_str()), (Some("end"), Some("Done")));
+        assert!(jsonl.ends_with('\n'));
+        assert_eq!(e.agent_jsonl(), "", "each line once: the page keeps them");
+    }
+
+    #[test]
+    fn kill_ends_the_run_at_once_and_reset_kills_first() {
+        let mut e = pythia();
+        e.agent_start("palimpsest", "print 6 times 7", CONFIG).unwrap();
+        let mut id = -1.0;
+        for _ in 0..3000 { e.run(1); id = e.agent_request(); if id >= 0.0 { break; } }
+        assert!(id >= 0.0 && e.agent_call_live(id), "a model call is in flight");
+        e.agent_kill();
+        assert!(!e.agent_running(), "over at once (review #4.1)");
+        assert!(!e.agent_call_live(id), "the page aborts its fetch");
+        assert!(e.agent_status().starts_with("KILLED"), "{}", e.agent_status());
+        let last = e.agent_jsonl().lines().last().map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()).unwrap();
+        assert_eq!((last["type"].as_str(), last["state"].as_str()), (Some("end"), Some("Interrupted")));
+        // Reset revives the card; a reset mid-run kills first.
+        e.reset();
+        e.run(120);
+        e.agent_start("palimpsest", "again", CONFIG).unwrap();
+        for _ in 0..3000 { e.run(1); if e.agent_request() >= 0.0 { break; } }
+        e.reset();
+        assert!(!e.agent_running());
+        assert!(e.agent_jsonl().lines().last().unwrap().contains("\"Interrupted\""));
+    }
+
+    #[test]
+    fn a_run_after_a_kill_revives_the_card_with_a_reset() {
+        // A KILL latches the card dead until /RST (the desktop's F12): the
+        // next Run resets first, or it would end KILLED at once.
+        let mut e = pythia();
+        e.agent_start("palimpsest", "print 6 times 7", CONFIG).unwrap();
+        for _ in 0..3000 { e.run(1); if e.agent_request() >= 0.0 { break; } }
+        e.agent_kill();
+        e.agent_start("palimpsest", "again", CONFIG).unwrap();
+        let log: Vec<(String, String)> = serde_json::from_str(&e.agent_log()).unwrap();
+        assert!(log.iter().any(|(_, t)| t.contains("reset")), "it says so: {log:?}");
+        let mut id = -1.0;
+        for _ in 0..3000 { e.run(1); id = e.agent_request(); if id >= 0.0 || !e.agent_running() { break; } }
+        assert!(id >= 0.0, "the new run asks the model: {}", e.agent_status());
+    }
+
+    #[test]
+    fn a_start_is_refused_with_a_reason() {
+        let mut bare = palimpsest();
+        assert!(bare.agent_start("palimpsest", "g", CONFIG).unwrap_err().contains("Pythia"), "no card: power on with it");
+        let mut e = pythia();
+        assert!(e.agent_start("applesoft", "g", CONFIG).unwrap_err().contains("ROM"), "Applesoft needs Apple's ROM");
+        assert!(e.agent_start("palimpsest", "g", &CONFIG.replace(r#""temperature":"0.3""#, r#""temperature":"3""#)).unwrap_err().contains("temperature"));
+        assert!(e.agent_start("palimpsest", "g", "{not json").is_err());
+        e.agent_start("palimpsest", "g", CONFIG).unwrap();
+        assert!(e.agent_start("palimpsest", "g", CONFIG).unwrap_err().contains("running"));
+    }
+
+    #[test]
+    fn an_agent_run_on_applesoft_types_and_reads_the_answer() {
+        let Ok(rom) = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../roms/rom01.bin")) else {
+            eprintln!("skipped: no roms/rom01.bin");
+            return;
+        };
+        let mut e = Emulator::new(Some(rom), 1152, 0.0).unwrap();
+        e.insert_pythia();
+        e.agent_start("applesoft", "print 6 times 7", CONFIG).unwrap();
+        // The ~1930 frames to Applesoft's prompt aren't run inside the call
+        // (a frozen page): they go a few dozen to a tick, sound dropped.
+        assert!(e.session.as_ref().unwrap().booting(), "booting, not booted, when agent_start returns");
+        e.run(1);
+        assert!(e.samples().len() < 3 * 800, "the boot's extra frames make no sound to queue");
+        let mut ticks = 1;
+        while e.session.as_ref().is_some_and(|s| s.booting()) { e.run(1); ticks += 1; }
+        assert!((40..=80).contains(&ticks), "{ticks} ticks to boot: about a second at 60 Hz");
+        let mut replies = [reply("type", &["PRINT 6*7"]), reply("done", &["It printed 42."])].into_iter().collect();
+        let mut asked = vec![];
+        for _ in 0..6000 {
+            e.run(1);
+            serve(&mut e, &mut replies, &mut asked);
+            if !e.agent_running() { break; }
+        }
+        assert_eq!(e.agent_status(), "done: It printed 42.");
+        let text = (0..24).map(|r| (0..40).map(|c| (e.m.sys.mem.fast[honeycrisp::video::text_addr(false, r) as usize + c] & 0x7F) as char).collect::<String>()).collect::<Vec<_>>().join("\n");
+        assert!(text.lines().any(|l| l.trim() == "42"), "{text}");
     }
 
     #[test]

@@ -10,6 +10,10 @@ for fine-tuning a small model on this architecture.
 - **Command line:** `--agent-log DIR`, or `PYTHIA_LOG_DIR=DIR`. The flag
   wins. Without either, nothing is logged.
 
+- **Browser:** every run is logged in the tab; Pythia → Save Run Logs
+  downloads them all as one JSONL file (`honeycrisp-runs-<time>.jsonl`). Run
+  ids there read `<YYYYMMDD-HHMMSS>-web-<n>`. See `docs/pythia/web.md`.
+
 Logging never stops an agent. If the log can't be written, the run goes on
 and the terminal says so once.
 

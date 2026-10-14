@@ -86,12 +86,12 @@ impl History {
     /// Fold all but the last KEEP entries into the summary. `summarize`
     /// gets the old summary plus the aged-out steps and returns the new
     /// summary; if it fails, the old steps are dropped with a count.
-    pub fn compact(&mut self, summarize: impl FnOnce(&str) -> Result<String, String>) {
+    pub async fn compact(&mut self, summarize: impl AsyncFnOnce(&str) -> Result<String, String>) {
         if self.entries.len() <= KEEP { return; }
         let old: Vec<Entry> = self.entries.drain(..self.entries.len() - KEEP).collect();
         let steps: u32 = old.iter().map(|e| e.count).sum();
         let text = format!("{}\n{}", self.summary, old.iter().map(Self::line).collect::<Vec<_>>().join("\n"));
-        self.summary = match summarize(text.trim()) {
+        self.summary = match summarize(text.trim()).await {
             Ok(s) if !s.trim().is_empty() => s.trim().to_string(),
             _ => format!("{}\n({steps} earlier steps omitted)", self.summary).trim().to_string(),
         };
@@ -165,6 +165,7 @@ impl Notebook {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::slot::pythia::machine::block_once;
 
     #[test]
     fn the_notebook_takes_unified_diff_patches() {
@@ -230,7 +231,7 @@ mod tests {
         for i in 0..60 { h.push("t", format!("typed \"GO {i} {}\": executed", "x".repeat(100))); }
         assert!(h.needs_compaction());
         let mut seen = String::new();
-        h.compact(|old| { seen = old.to_string(); Ok("Went north fifty times.".into()) });
+        block_once(h.compact(async |old: &str| { seen = old.to_string(); Ok("Went north fifty times.".into()) }));
         assert!(seen.contains("GO 0") && seen.contains("GO 49") && !seen.contains("GO 50"));
         let r = h.render();
         assert!(r.starts_with("Story so far (summary of earlier steps):\n  Went north fifty times."), "{r}");
@@ -239,7 +240,7 @@ mod tests {
         // The next compaction folds the previous summary in.
         for i in 60..120 { h.push("t", format!("typed \"GO {i} {}\": executed", "x".repeat(100))); }
         let mut seen2 = String::new();
-        h.compact(|old| { seen2 = old.to_string(); Ok("Went north a lot.".into()) });
+        block_once(h.compact(async |old: &str| { seen2 = old.to_string(); Ok("Went north a lot.".into()) }));
         assert!(seen2.starts_with("Went north fifty times."));
     }
 
@@ -247,7 +248,7 @@ mod tests {
     fn a_failed_summary_drops_old_steps_with_a_count() {
         let mut h = History::default();
         for i in 0..15 { h.push("t", format!("typed \"GO {i}\": executed")); }
-        h.compact(|_| Err("server down".into()));
+        block_once(h.compact(async |_: &str| Err("server down".into())));
         assert!(h.render().starts_with("Story so far (summary of earlier steps):\n  (5 earlier steps omitted)"), "{}", h.render());
     }
 

@@ -47,10 +47,16 @@ What works: the built-in Palimpsest ROM out of the box; your own ROM 01/03,
 sound (it starts with Power On); the monitor looks, tube ages and CRT and
 audio faults; joystick mode; full screen; mouse capture (Pointer Lock); and
 saving a changed disk as a download. Files are read in the browser and never
-uploaded: the page's Content-Security-Policy allows no connection to any
-other origin. By default they are remembered in this browser (IndexedDB);
+uploaded. By default they are remembered in this browser (IndexedDB);
 Preferences can forget them. The browser keeps Command-W, -T and -Q.
-Not yet: the Pythia card, gamepads, touch input.
+
+The Pythia card works too, with your own endpoint, key and model
+(OpenRouter; or a local llama.cpp, Ollama or LM Studio that allows the
+page, from a page served locally: a deployed page reaching a local model
+is unverified). The agent runs on Palimpsest or on Applesoft, KILL stops it, and its
+runs download as JSONL. The page connects nowhere except the endpoint you
+name; see `docs/pythia/web.md`. Browser test: `node scripts/web-pythia-e2e.mjs`
+(a mock server, a fake key). Not yet: gamepads, touch input.
 
 ## Run
 

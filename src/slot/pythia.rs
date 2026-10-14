@@ -41,16 +41,16 @@ pub mod history;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod http;
 /// The agent loop as a state machine, and its keyboard targets.
-#[cfg(not(target_arch = "wasm32"))]
 pub mod machine;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod trajectory;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod profile;
 pub mod context;
 /// The Palimpsest target: Threadsnake through EXEC, EVAL and STATE (P4).
-#[cfg(not(target_arch = "wasm32"))]
 pub mod palimpsest;
+/// Prompts, schemas, the request body and reply parsing: no transport.
+pub mod wire;
+/// The browser's backend: the agent polled per frame, the model called by the page.
+pub mod link;
 use backend::{Backend, Echo, Event, Request};
 
 pub const VERSION: u8 = 1;

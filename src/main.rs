@@ -46,6 +46,11 @@ const USAGE: &str = "usage: honeycrisp [--rom FILE] [--disk FILE] [--disk2 FILE]
                     (implies --pythia; Http backend via PYTHIA_URL/_MODEL/
                     _MAX_TOKENS/_API_KEY/_REASONING; CAP_INPUT granted at start = code-equivalent)
   --agent-steps N   agent step cap (default 40)
+  --agent-temperature X  sampling temperature, 0-2 (default: the provider's)
+  --agent-top-p X   nucleus sampling, 0-1 (default: the provider's)
+  --agent-max-tokens N  tokens per model call (default 4000, or
+                    PYTHIA_MAX_TOKENS); `default` leaves it to the provider
+  --agent-seed N    sampling seed, 0 to 2^53-1 (default: none sent)
   --agent-keyboard  boot the disk as usual; the agent types on the real (ADB)
                     keyboard, so it can answer any prompt (for games and
                     other disk software)
@@ -107,6 +112,8 @@ struct Args {
     /// What the agent's history calls the user (mailbox #22).
     agent_user: Option<String>,
     agent_log: Option<String>,
+    /// --agent-temperature, -top-p, -max-tokens, -seed, as given.
+    agent_params: [Option<String>; 4],
     crt: honeycrisp::crt::Monitor,
     crt_age: honeycrisp::crt::Age,
     crt_faults: Vec<(honeycrisp::crt::Fault, f32)>,
@@ -127,8 +134,19 @@ fn log_dir(flag: Option<&str>, env: Option<&str>) -> Option<std::path::PathBuf> 
     }
 }
 
+/// The agent's sampling parameters from `--agent-temperature`, `-top-p`,
+/// `-max-tokens` and `-seed` (in that order). Unset ones aren't sent, but
+/// max_tokens is 4000 unless the flag or PYTHIA_MAX_TOKENS says otherwise;
+/// `default` for any of them leaves it to the provider.
+fn agent_params(flags: [Option<&str>; 4], env_max: Option<&str>) -> Result<honeycrisp::slot::pythia::http::Params, String> {
+    let [t, p, m, s] = flags.map(|f| match f.map(str::trim) { Some("default") => Some(""), f => f });
+    let m = match m.or(env_max.map(str::trim)) { None => "4000", Some("default") => "", Some(v) => v };
+    honeycrisp::slot::pythia::http::Params::parse(t.unwrap_or(""), p.unwrap_or(""), m, s.unwrap_or(""))
+        .map_err(|e| format!("--agent-{}", e.replacen('_', "-", 1)))
+}
+
 fn parse_args() -> Result<Args, String> {
-    let mut a = Args { rom: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None, writeback: false, joystick: false, pythia: false, agent: None, agent_steps: 40, agent_dma: false, agent_revise: false, agent_keyboard: false, agent_palimpsest: false, agent_debug: false, agent_notes: None, agent_user: None, agent_log: None, crt: Default::default(), crt_age: Default::default(), crt_faults: Vec::new(), audio_faults: Vec::new(), board: None, fullscreen: false, self_test: false, adb_rom: None };
+    let mut a = Args { rom: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None, writeback: false, joystick: false, pythia: false, agent: None, agent_steps: 40, agent_dma: false, agent_revise: false, agent_keyboard: false, agent_palimpsest: false, agent_debug: false, agent_notes: None, agent_user: None, agent_log: None, agent_params: Default::default(), crt: Default::default(), crt_age: Default::default(), crt_faults: Vec::new(), audio_faults: Vec::new(), board: None, fullscreen: false, self_test: false, adb_rom: None };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         let mut val = || it.next().ok_or(format!("{arg} needs a value"));
@@ -153,6 +171,10 @@ fn parse_args() -> Result<Args, String> {
             "--agent-notes" => a.agent_notes = Some(val()?),
             "--agent-user" => a.agent_user = Some(val()?),
             "--agent-log" => a.agent_log = Some(val()?),
+            "--agent-temperature" => a.agent_params[0] = Some(val()?),
+            "--agent-top-p" => a.agent_params[1] = Some(val()?),
+            "--agent-max-tokens" => a.agent_params[2] = Some(val()?),
+            "--agent-seed" => a.agent_params[3] = Some(val()?),
             "--fullscreen" => a.fullscreen = true,
             "--self-test" => a.self_test = true,
             "--adb-rom" => a.adb_rom = Some(val()?),
@@ -535,8 +557,9 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
         let url = std::env::var("PYTHIA_URL").unwrap_or_else(|_| "http://localhost:1234/v1".into());
         let url = url.trim_end_matches("/chat/completions").to_string();
         let model = std::env::var("PYTHIA_MODEL").unwrap_or_else(|_| "qwen3.6-35b-a3b-ud-mlx".into());
-        let max_tokens = std::env::var("PYTHIA_MAX_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(4000);
-        let mut backend = honeycrisp::slot::pythia::http::Http::new(&url, &model).with_vision().with_max_tokens(max_tokens).with_max_steps(args.agent_steps);
+        let flags = [0, 1, 2, 3].map(|i| args.agent_params[i].as_deref());
+        let params = agent_params(flags, std::env::var("PYTHIA_MAX_TOKENS").ok().as_deref())?;
+        let mut backend = honeycrisp::slot::pythia::http::Http::new(&url, &model).with_vision().with_params(params).with_max_steps(args.agent_steps);
         backend = if args.agent_palimpsest { backend.with_palimpsest() }
             else if args.agent_keyboard { backend.with_line_mode() } else { backend.with_applesoft_listing() };
         if let Ok(key) = std::env::var("PYTHIA_API_KEY") { backend = backend.with_api_key(key); }
@@ -1041,6 +1064,21 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_agents_parameters_come_from_flags_with_max_tokens_4000_unless_unset() {
+        use honeycrisp::slot::pythia::http::Params;
+        assert_eq!(agent_params([None; 4], None), Ok(Params { max_tokens: Some(4000), ..Params::default() }), "as before: 4000, nothing else sent");
+        assert_eq!(agent_params([None; 4], Some("8000")).unwrap().max_tokens, Some(8000), "PYTHIA_MAX_TOKENS still counts");
+        assert_eq!(agent_params([None, None, Some("2000"), None], Some("8000")).unwrap().max_tokens, Some(2000), "the flag wins");
+        assert_eq!(agent_params([None, None, Some("default"), None], Some("8000")).unwrap().max_tokens, None, "`default`: the provider's");
+        assert_eq!(agent_params([Some("0.3"), Some("0.9"), None, Some("7")], None),
+            Ok(Params { temperature: Some(0.3), top_p: Some(0.9), max_tokens: Some(4000), seed: Some(7) }));
+        assert_eq!(agent_params([Some("default"), None, None, None], None).unwrap().temperature, None);
+        let e = agent_params([Some("3"), None, None, None], None).unwrap_err();
+        assert!(e.contains("--agent-temperature"), "names the flag: {e}");
+        assert!(agent_params([None, None, None, Some("-1")], None).unwrap_err().contains("--agent-seed"));
+    }
 
     #[test]
     fn the_training_log_dir_comes_from_the_flag_else_the_environment() {

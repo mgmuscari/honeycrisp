@@ -7,8 +7,10 @@ use std::time::Duration;
 use crate::agent_panel::Kind;
 use crate::slot::vmode;
 
-use super::http::{action_schema_mouse, display_name, parse_with, same_screen, screen_change, system_prompt_for, text_block, text_rows, Frame, Pointer, Step as Parsed};
-use super::machine::{Blocking, Config, Env, Observation, Outcome, Profile, Step};
+use super::wire::{action_schema_mouse, display_name, parse_with, same_screen, screen_change, system_prompt_for, text_block, text_rows, Frame, Pointer, Step as Parsed};
+use super::machine::{Blocking, Config, Env, Machine, Observation, Outcome, Profile, State, Step};
+use super::wire::SessionEnd;
+use crate::pythia_host::Target;
 use super::Action;
 
 /// What only a keyboard target does: everything else is the machine's.
@@ -92,7 +94,7 @@ impl Hands {
         })
     }
 
-    fn execute(&mut self, env: &mut dyn Env, act: KeyAct) -> Result<Outcome, String> {
+    async fn execute<E: Env>(&mut self, env: &mut E, act: KeyAct) -> Result<Outcome, String> {
         match act {
             KeyAct::Mouse(p) => {
                 let steps = match self.mouse_steps(&p) {
@@ -101,11 +103,11 @@ impl Hands {
                 };
                 let mut outcome = "executed".to_string();
                 for (x, y, button) in steps {
-                    let (verdict, why, _) = env.propose(Action::MouseTo { x, y, button })?;
+                    let (verdict, why, _) = env.propose(Action::MouseTo { x, y, button }).await?;
                     if verdict == 3 && why == crate::pythia_host::DID_NOT_ARRIVE {
                         // The pointer stopped short (an edge, a scaled mouse):
                         // say where, so the model can see it; nothing pressed.
-                        outcome = match guest_pointer(env, vmode::SHR) {
+                        outcome = match guest_pointer(env, vmode::SHR).await {
                             Some((px, py)) => format!("stopped at {px} {py}"),
                             None => "stopped short of it".into(),
                         };
@@ -123,7 +125,7 @@ impl Hands {
                 Ok(Outcome::Record(format!("{}: {outcome}", Self::describe(&KeyAct::Mouse(p)))))
             }
             KeyAct::Peek(addr, len) => {
-                let line = match read_mem(env, addr, len) {
+                let line = match read_mem(env, addr, len).await {
                     Ok(d) => format!("peek ${addr:06X} {len}: {}", hex(&d)),
                     Err(e) => format!("peek ${addr:06X} {len}: {e}"),
                 };
@@ -135,8 +137,8 @@ impl Hands {
                     format!("poke ${addr:06X}: not done: DMA reaches bank 0 only ($0000-$FFFF)")
                 } else {
                     env.emit(super::backend::Event::Dma { addr: addr as u16, data: data.clone() });
-                    env.sleep(Duration::from_millis(100)); // a few frames for the bus
-                    let now = read_mem(env, addr, data.len() as u16).unwrap_or_default();
+                    env.sleep(Duration::from_millis(100)).await; // a few frames for the bus
+                    let now = read_mem(env, addr, data.len() as u16).await.unwrap_or_default();
                     if now == data {
                         format!("poke ${addr:06X} {}: memory now holds it", hex(&data))
                     } else {
@@ -150,7 +152,7 @@ impl Hands {
                 let mut outcome = "executed".to_string();
                 let mut stuck = false;
                 for &k in &keys {
-                    let (verdict, why, _) = env.propose(Action::KeyInject(k))?;
+                    let (verdict, why, _) = env.propose(Action::KeyInject(k)).await?;
                     if verdict == 0 { continue; }
                     let v = match verdict { 1 => "denied", 2 => "declined by the user", _ => "failed" };
                     env.panel(Kind::Problem, format!("{v}: key {} (reason {why})", key_name(k)));
@@ -187,15 +189,15 @@ impl Sight {
     /// Settle (the last action plays out), one fresh look: the frame, its
     /// display mode, and the SCREEN section (with where the guest's mouse
     /// pointer is, when `pointer` and the guest keeps one).
-    fn look(&mut self, env: &mut dyn Env, settle: bool, pointer: bool) -> (Option<Frame>, u8, String) {
-        if settle { env.settle(); }
-        let (frame, mode) = env.look();
+    async fn look<E: Env>(&mut self, env: &mut E, settle: bool, pointer: bool) -> (Option<Frame>, u8, String) {
+        if settle { env.settle().await; }
+        let (frame, mode) = env.look().await;
         let change = frame.as_ref().and_then(|f| screen_change(self.last_frame.as_ref(), f));
         self.last_frame = frame.clone();
         let mut text = String::new();
         if frame.is_some() {
             text.push_str(&format!("SCREEN (the attached image, as it is now):\nDisplay: {}\n", display_name(mode)));
-            if let Some((x, y)) = pointer.then(|| guest_pointer(env, mode)).flatten() {
+            if let Some((x, y)) = if pointer { guest_pointer(env, mode).await } else { None } {
                 text.push_str(&format!("Mouse pointer: x {x}, y {y}\n"));
             }
             if let Some(c) = &change { text.push_str(&format!("{c}\n")); }
@@ -230,10 +232,10 @@ impl Profile for Keyboard {
         action_schema_mouse(cfg.dma, cfg.line_mode, cfg.revise, true)
     }
 
-    fn observe(&mut self, env: &mut dyn Env, _cfg: &Config, settle: bool) -> Result<Observation, String> {
-        let (frame, mode, mut text) = self.sight.look(env, settle, true);
+    async fn observe<E: Env>(&mut self, env: &mut E, _cfg: &Config, settle: bool) -> Result<Observation, String> {
+        let (frame, mode, mut text) = self.sight.look(env, settle, true).await;
         // Unreadable (a driver that refuses READ_MEM): left out, not fatal.
-        let rows = if shown(mode) { read_text_page(env, mode).ok() } else { None };
+        let rows = if shown(mode) { read_text_page(env, mode).await.ok() } else { None };
         text.push_str(&rows.map(|r| text_page_section(&r, mode)).unwrap_or_default());
         Ok(Observation { frame, text, blocking: None })
     }
@@ -244,14 +246,14 @@ impl Profile for Keyboard {
 
     fn describe(&self, act: &KeyAct) -> String { Hands::describe(act) }
 
-    fn execute(&mut self, env: &mut dyn Env, act: KeyAct) -> Result<Outcome, String> {
-        self.hands.execute(env, act)
+    async fn execute<E: Env>(&mut self, env: &mut E, act: KeyAct) -> Result<Outcome, String> {
+        self.hands.execute(env, act).await
     }
 
-    fn settled(&mut self, env: &mut dyn Env, first: bool) -> Option<&'static str> {
+    async fn settled<E: Env>(&mut self, env: &mut E, first: bool) -> Option<&'static str> {
         if first { self.still = (None, 0); }
         // Without vision there is no screen to watch: settled at once.
-        let Some(frame) = env.look().0 else { return Some("nothing to watch (no screen)") };
+        let Some(frame) = env.look().await.0 else { return Some("nothing to watch (no screen)") };
         let same = self.still.0.as_ref().is_some_and(|p| same_screen(p, &frame));
         self.still = (Some(frame), if same { self.still.1 + 1 } else { 1 });
         (self.still.1 > STILL_LOOKS).then_some("the screen settled")
@@ -279,26 +281,26 @@ impl Profile for Applesoft {
         action_schema_mouse(cfg.dma, cfg.line_mode, cfg.revise, false)
     }
 
-    fn observe(&mut self, env: &mut dyn Env, _cfg: &Config, settle: bool) -> Result<Observation, String> {
-        let (frame, mode, mut text) = self.sight.look(env, settle, false);
+    async fn observe<E: Env>(&mut self, env: &mut E, _cfg: &Config, settle: bool) -> Result<Observation, String> {
+        let (frame, mode, mut text) = self.sight.look(env, settle, false).await;
         // Messages print to the text page behind graphics, so it is read
         // unless super hi-res has left it stale.
-        let rows = if mode & vmode::SHR == 0 { read_text_page(env, mode).ok() } else { None };
+        let rows = if mode & vmode::SHR == 0 { read_text_page(env, mode).await.ok() } else { None };
         text.push_str(&rows.as_ref().map(|r| text_page_section(r, mode)).unwrap_or_default());
-        let p = applesoft_program(env)?;
+        let p = applesoft_program(env).await?;
         // Let what was just typed take effect: a program that stops
         // within ~2 s (an error, say) is reported stopped, not running.
-        let mut state = applesoft_state(env, rows.as_deref().unwrap_or(&[]))?;
+        let mut state = applesoft_state(env, rows.as_deref().unwrap_or(&[])).await?;
         for _ in 0..8 {
             if !state.starts_with("running") { break; }
-            env.sleep(Duration::from_millis(250));
-            let rows = read_text_page(env, mode)?;
-            state = applesoft_state(env, &rows)?;
+            env.sleep(Duration::from_millis(250)).await;
+            let rows = read_text_page(env, mode).await?;
+            state = applesoft_state(env, &rows).await?;
         }
         // An error counts only once the program has stopped: one left on
         // screen under a running program is stale.
         let blocking = if state.starts_with("running") { None } else {
-            let rows = read_text_page(env, mode)?;
+            let rows = read_text_page(env, mode).await?;
             rows.iter().rev().find(|l| l.contains("ERROR")).map(|l| l.trim()).map(|err| Blocking {
                 problem: format!("not done: the text screen shows {err}"),
                 note: format!("reported done, but not done: the text screen shows \"{err}\". Fix the program, RUN it, and check again."),
@@ -315,18 +317,18 @@ impl Profile for Applesoft {
 
     fn describe(&self, act: &KeyAct) -> String { Hands::describe(act) }
 
-    fn execute(&mut self, env: &mut dyn Env, act: KeyAct) -> Result<Outcome, String> {
-        self.hands.execute(env, act)
+    async fn execute<E: Env>(&mut self, env: &mut E, act: KeyAct) -> Result<Outcome, String> {
+        self.hands.execute(env, act).await
     }
 
-    fn settled(&mut self, env: &mut dyn Env, first: bool) -> Option<&'static str> {
+    async fn settled<E: Env>(&mut self, env: &mut E, first: bool) -> Option<&'static str> {
         // The input hook waiting for a key: at the ] prompt, or a program at
         // GET/INPUT, where the agent must act. Every 250 ms, one read: a
         // long wait mustn't bury the audit log (mailbox #88).
         if first { self.polls = 0; }
         self.polls += 1;
         if (self.polls - 1) % 5 != 0 { return None; }
-        let waiting = read_mem(env, crate::pythia_host::WAITING as u32, 1).ok()?;
+        let waiting = read_mem(env, crate::pythia_host::WAITING as u32, 1).await.ok()?;
         (waiting.first() == Some(&0xFF)).then_some("Applesoft is waiting for a key (KSW: at ], GET/INPUT or the monitor)")
     }
 }
@@ -335,13 +337,13 @@ impl Profile for Applesoft {
 /// keeps it in the slot 4 mouse screen holes ($047C/$057C X, $04FC/$05FC Y)
 /// in super hi-res pixels, 320-pixel units on a 320-mode line. None outside
 /// super hi-res, or when it can't be read.
-fn guest_pointer(env: &mut dyn Env, mode: u8) -> Option<(u16, u16)> {
+async fn guest_pointer<E: Env>(env: &mut E, mode: u8) -> Option<(u16, u16)> {
     use crate::video::{BORDER_X, BORDER_Y};
     if mode & vmode::SHR == 0 { return None; }
-    let lo = read_mem(env, 0x047C, 0x81).ok()?; // $047C X lo .. $04FC Y lo
-    let hi = read_mem(env, 0x057C, 0x81).ok()?;
+    let lo = read_mem(env, 0x047C, 0x81).await.ok()?; // $047C X lo .. $04FC Y lo
+    let hi = read_mem(env, 0x057C, 0x81).await.ok()?;
     let (x, y) = (u16::from_le_bytes([*lo.first()?, *hi.first()?]), u16::from_le_bytes([*lo.get(0x80)?, *hi.get(0x80)?]));
-    let scb = *read_mem(env, 0xE1_9D00 + y.min(199) as u32, 1).ok()?.first()?;
+    let scb = *read_mem(env, 0xE1_9D00 + y.min(199) as u32, 1).await.ok()?.first()?;
     let x = if scb & 0x80 != 0 { x } else { 2 * x };
     Some((BORDER_X as u16 + x, 2 * (BORDER_Y as u16 + y)))
 }
@@ -366,23 +368,23 @@ fn text_page_section(rows: &[String], mode: u8) -> String {
 }
 
 /// READ_MEM through the card and the driver; the bytes it returned.
-fn read_mem(env: &mut dyn Env, addr: u32, len: u16) -> Result<Vec<u8>, String> {
-    let (verdict, why, data) = env.propose(Action::ReadMem { addr, len })?;
+async fn read_mem<E: Env>(env: &mut E, addr: u32, len: u16) -> Result<Vec<u8>, String> {
+    let (verdict, why, data) = env.propose(Action::ReadMem { addr, len }).await?;
     if verdict != 0 { return Err(format!("READ_MEM {addr:06X} refused (verdict {verdict}, reason {why})")); }
     Ok(data)
 }
 
 /// The Applesoft program in memory, listed (empty if there is none).
-fn applesoft_program(env: &mut dyn Env) -> Result<String, String> {
+async fn applesoft_program<E: Env>(env: &mut E) -> Result<String, String> {
     use super::applesoft::{list, TXTTAB};
-    let p = read_mem(env, TXTTAB, 4)?;
+    let p = read_mem(env, TXTTAB, 4).await?;
     if p.len() < 4 { return Ok(String::new()); }
     let (start, end) = (u16::from_le_bytes([p[0], p[1]]), u16::from_le_bytes([p[2], p[3]]));
     if end <= start || end - start > 0x4000 { return Ok(String::new()); }
     let mut mem = Vec::new();
     while mem.len() < (end - start) as usize {
         let at = start as u32 + mem.len() as u32;
-        let chunk = read_mem(env, at, ((end - start) as usize - mem.len()).min(200) as u16)?;
+        let chunk = read_mem(env, at, ((end - start) as usize - mem.len()).min(200) as u16).await?;
         if chunk.is_empty() { break; }
         mem.extend(chunk);
     }
@@ -391,10 +393,10 @@ fn applesoft_program(env: &mut dyn Env) -> Result<String, String> {
 
 /// Applesoft's run state (CURLIN $75/$76: high byte $FF = direct mode) and
 /// text page 1 as text: it holds error messages even while HGR hides it.
-fn applesoft_state(env: &mut dyn Env, rows: &[String]) -> Result<String, String> {
-    let c = read_mem(env, 0x75, 2)?;
-    let waiting = read_mem(env, crate::pythia_host::WAITING as u32, 1)?.first() == Some(&0xFF);
-    let cv = read_mem(env, 0x25, 1)?.first().copied().unwrap_or(0) as usize; // cursor row
+async fn applesoft_state<E: Env>(env: &mut E, rows: &[String]) -> Result<String, String> {
+    let c = read_mem(env, 0x75, 2).await?;
+    let waiting = read_mem(env, crate::pythia_host::WAITING as u32, 1).await?.first() == Some(&0xFF);
+    let cv = read_mem(env, 0x25, 1).await?.first().copied().unwrap_or(0) as usize; // cursor row
     // CURLIN keeps the last line run until the next direct-mode line is
     // read, so "at the prompt" comes from the hook's waiting flag plus a
     // ] at the start of the cursor's row.
@@ -410,18 +412,18 @@ fn applesoft_state(env: &mut dyn Env, rows: &[String]) -> Result<String, String>
 /// The text page the display uses, as 24 rows (40 or 80 columns): from
 /// the video banks, aux ($E1) holding the even columns in 80-column mode.
 /// Page 2 only when text is on display: hidden messages print to page 1.
-fn read_text_page(env: &mut dyn Env, mode: u8) -> Result<Vec<String>, String> {
+async fn read_text_page<E: Env>(env: &mut E, mode: u8) -> Result<Vec<String>, String> {
     let page2 = mode & vmode::PAGE2 != 0 && mode & (vmode::TEXT | vmode::MIXED) != 0;
     let base = if page2 { 0x800 } else { 0x400 };
-    let mut read = |bank: u32| -> Result<Vec<u8>, String> {
+    async fn read<E: Env>(env: &mut E, bank: u32, base: usize) -> Result<Vec<u8>, String> {
         let mut page = Vec::new();
         while page.len() < 0x400 {
-            page.extend(read_mem(env, bank << 16 | (base + page.len()) as u32, (0x400 - page.len()).min(200) as u16)?);
+            page.extend(read_mem(env, bank << 16 | (base + page.len()) as u32, (0x400 - page.len()).min(200) as u16).await?);
         }
         Ok(page)
-    };
-    let main = read(0xE0)?;
-    let aux = if mode & vmode::COL80 != 0 { Some(read(0xE1)?) } else { None };
+    }
+    let main = read(env, 0xE0, base).await?;
+    let aux = if mode & vmode::COL80 != 0 { Some(read(env, 0xE1, base).await?) } else { None };
     Ok(text_rows(&main, aux.as_deref(), page2))
 }
 
@@ -441,6 +443,32 @@ fn typed_text(keys: &[u8]) -> String {
         0x20..=0x7E => (k as char).to_string(),
         _ => format!("<{}>", key_name(k)),
     }).collect()
+}
+
+
+/// Run a session on `target`'s profile, as every backend does.
+pub async fn run_target<E: Env>(m: &mut Machine, env: &mut E, target: Target, vision: bool) -> Result<(), String> {
+    match target {
+        Target::Palimpsest => m.run(env, &mut super::palimpsest::Palimpsest::new(vision)).await,
+        Target::Applesoft => m.run(env, &mut Applesoft::default()).await,
+        Target::Keyboard => m.run(env, &mut Keyboard::default()).await,
+    }
+}
+
+/// The training log's name for a target.
+pub fn target_name(target: Target) -> &'static str {
+    match target { Target::Palimpsest => "palimpsest", Target::Applesoft => "applesoft", Target::Keyboard => "keyboard" }
+}
+
+/// How a finished session ended, for the host. Its words go through
+/// model_text, as every line the host shows does (mailbox #33).
+pub fn session_end(m: &Machine) -> SessionEnd {
+    let why = super::machine::model_text(&m.transitions.last().map(|t| t.why.clone()).unwrap_or_default());
+    match m.state {
+        State::Done => SessionEnd::Done(why),
+        State::Interrupted => SessionEnd::Interrupted,
+        _ => SessionEnd::Failed(why),
+    }
 }
 
 #[cfg(test)]

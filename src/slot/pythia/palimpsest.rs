@@ -97,16 +97,16 @@ impl Profile for Palimpsest {
         })
     }
 
-    fn observe(&mut self, env: &mut dyn Env, _cfg: &Config, _settle: bool) -> Result<Observation, String> {
+    async fn observe<E: Env>(&mut self, env: &mut E, _cfg: &Config, _settle: bool) -> Result<Observation, String> {
         let mut text = String::new();
-        let frame = if std::mem::take(&mut self.look) { env.look().0 } else { None };
+        let frame = if std::mem::take(&mut self.look) { env.look().await.0 } else { None };
         // The card's pause, from the guest's PAUSED note: the one truth
         // (mailbox #15), so no look asks FRAMES.
         if let Some(p) = env.pause() {
             text.push_str(&format!("Paused: {}\n\n", p.summary()));
         }
         if frame.is_some() { text.push_str("SCREEN: the attached image, as the display shows it now.\n\n"); }
-        let state = match env.propose(Action::State)? {
+        let state = match env.propose(Action::State).await? {
             (0, _, data) => render_state(&data),
             (v, why, _) => format!("(unavailable: the driver answered {v}, reason {why})"),
         };
@@ -199,36 +199,36 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
     }
 
     /// serve() idle is already settled, and an EXEC can't overlap a wait.
-    fn settled(&mut self, _env: &mut dyn Env, _first: bool) -> Option<&'static str> {
+    async fn settled<E: Env>(&mut self, _env: &mut E, _first: bool) -> Option<&'static str> {
         Some("the session is idle")
     }
 
-    fn execute(&mut self, env: &mut dyn Env, act: CodeAct) -> Result<Outcome, String> {
+    async fn execute<E: Env>(&mut self, env: &mut E, act: CodeAct) -> Result<Outcome, String> {
         let refused = |v: u8, why: u8| format!("refused by the driver (verdict {v}, reason {why})");
         Ok(Outcome::Record(match act {
             CodeAct::Exec(source) => {
                 let head = first_line(&source);
-                match env.propose(Action::Exec { frame: GLOBALS, source: source.into_bytes() })? {
+                match env.propose(Action::Exec { frame: GLOBALS, source: source.into_bytes() }).await? {
                     (0, value, data) => format!("exec {head}: {}", resumed(value, &data, false)),
                     (v, why, _) => format!("exec {head}: {}", refused(v, why)),
                 }
             }
-            CodeAct::Eval(e) => match env.propose(Action::Eval { frame: GLOBALS, source: e.clone().into_bytes() })? {
+            CodeAct::Eval(e) => match env.propose(Action::Eval { frame: GLOBALS, source: e.clone().into_bytes() }).await? {
                 (0, value, data) => format!("eval {e}: {}", resumed(value, &data, true)),
                 (v, why, _) => format!("eval {e}: {}", refused(v, why)),
             },
             CodeAct::ExecIn(n, source) => {
                 let head = format!("exec in frame {n} {}", first_line(&source));
-                match env.propose(Action::Exec { frame: n, source: source.into_bytes() })? {
+                match env.propose(Action::Exec { frame: n, source: source.into_bytes() }).await? {
                     (0, value, data) => format!("{head}: {}", resumed(value, &data, false)),
                     (v, why, _) => format!("{head}: {}", in_frame_refused(n, v, why)),
                 }
             }
-            CodeAct::EvalIn(n, e) => match env.propose(Action::Eval { frame: n, source: e.clone().into_bytes() })? {
+            CodeAct::EvalIn(n, e) => match env.propose(Action::Eval { frame: n, source: e.clone().into_bytes() }).await? {
                 (0, value, data) => format!("eval in frame {n} {e}: {}", resumed(value, &data, true)),
                 (v, why, _) => format!("eval in frame {n} {e}: {}", in_frame_refused(n, v, why)),
             },
-            CodeAct::State => match env.propose(Action::State)? {
+            CodeAct::State => match env.propose(Action::State).await? {
                 (0, _, data) => format!("state:\n{}", render_state(&data)),
                 (v, why, _) => format!("state: {}", refused(v, why)),
             },
@@ -236,19 +236,19 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
                 self.look = true;
                 "look: the screenshot comes with your next turn".into()
             }
-            CodeAct::Frames => match env.propose(Action::Frames)? {
+            CodeAct::Frames => match env.propose(Action::Frames).await? {
                 (0, _, data) => format!("frames: {}", render_frames(&data)),
                 (_, pause_refusal::NO_PAUSE, _) => "frames: no pause is open".into(),
                 (v, why, _) => format!("frames: {}", refused(v, why)),
             },
-            CodeAct::Unwind => return steer(env, SteerAct::Unwind, 0, String::new()),
-            CodeAct::Continue => return steer(env, SteerAct::Continue, 0, String::new()),
-            CodeAct::Return(n, e) => return steer(env, SteerAct::Return, n, e),
-            CodeAct::Raise(n, e) => return steer(env, SteerAct::Raise, n, e),
-            CodeAct::Retry(n) => return steer(env, SteerAct::Retry, n, String::new()),
+            CodeAct::Unwind => return steer(env, SteerAct::Unwind, 0, String::new()).await,
+            CodeAct::Continue => return steer(env, SteerAct::Continue, 0, String::new()).await,
+            CodeAct::Return(n, e) => return steer(env, SteerAct::Return, n, e).await,
+            CodeAct::Raise(n, e) => return steer(env, SteerAct::Raise, n, e).await,
+            CodeAct::Retry(n) => return steer(env, SteerAct::Retry, n, String::new()).await,
             CodeAct::Catch(classes) => {
                 let names = classes.join(" ");
-                match env.propose(Action::Catch { names: names.clone().into_bytes() })? {
+                match env.propose(Action::Catch { names: names.clone().into_bytes() }).await? {
                     (0, _, _) if classes.is_empty() => "catch: cleared, nothing pauses at its raise".into(),
                     (0, _, _) => format!("catch {names}: a raise of one of these now pauses where it is raised, \
 even one a handler would catch, until this session ends"),
@@ -276,7 +276,7 @@ const WENT_ON: &str = "the program went on";
 /// action: a steer of a pause inside an EXEC answers with that EXEC's
 /// result (which may pause again); one outside an EXEC (types b and c)
 /// answers with no data, and the driver has ended the session (#7, #15).
-fn steer(env: &mut dyn Env, act: SteerAct, frame: u16, source: String) -> Result<Outcome, String> {
+async fn steer<E: Env>(env: &mut E, act: SteerAct, frame: u16, source: String) -> Result<Outcome, String> {
     let verb = match act {
         SteerAct::Unwind => "unwind".to_string(),
         SteerAct::Continue => "continue".to_string(),
@@ -286,7 +286,7 @@ fn steer(env: &mut dyn Env, act: SteerAct, frame: u16, source: String) -> Result
     };
     // At a breakpoint there's no exception to be the token (#62).
     let at_breakpoint = env.pause().is_some_and(|p| p.trigger == trigger::BREAKPOINT);
-    Ok(Outcome::Record(match env.propose(Action::Steer { act, frame, source: source.into_bytes() })? {
+    Ok(Outcome::Record(match env.propose(Action::Steer { act, frame, source: source.into_bytes() }).await? {
         (0, _, data) if data.is_empty() => return Ok(Outcome::End(WENT_ON.into())),
         // The value is a bitset (#62); each bit set is said.
         (0, value, data) if value & NOT_APPLIED != 0 => {
@@ -476,9 +476,10 @@ rather than assuming. When stuck, change approach rather than repeat.";
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::slot::pythia::machine::block_once;
     use crate::agent_panel::Kind;
     use crate::slot::pythia::backend::Event;
-    use crate::slot::pythia::http::Frame;
+    use crate::slot::pythia::wire::Frame;
     use crate::slot::pythia::{Pause, PauseFrame};
     use crate::slot::pythia::machine::{Machine, State, Verdict};
     use std::collections::VecDeque;
@@ -527,7 +528,7 @@ mod tests {
         fn panel(&mut self, _k: Kind, _t: String) {}
         fn emit(&mut self, e: Event) { self.events.push(e); }
         fn pause(&self) -> Option<Pause> { self.pause.as_ref().map(FramesResult::pause) }
-        fn propose(&mut self, a: Action) -> Result<Verdict, String> {
+        async fn propose(&mut self, a: Action) -> Result<Verdict, String> {
             self.proposals.push(a.clone());
             let r = |output: &str, repr: &str, error: &str| ExecResult {
                 output: output.into(), repr: repr.into(), error: error.into() }.encode();
@@ -658,16 +659,16 @@ mod tests {
                 _ => (1, 0, vec![]),
             })
         }
-        fn complete(&mut self, _s: &str, user: &str, f: Option<&Frame>, _sc: &serde_json::Value) -> Result<(String, String), String> {
+        async fn complete(&mut self, _s: &str, user: &str, f: Option<&Frame>, _sc: &serde_json::Value) -> Result<(String, String), String> {
             let r = self.replies.pop_front().ok_or("the script ran out")?;
             self.asked.push(user.to_string());
             self.framed.push(f.is_some());
             Ok((r, String::new()))
         }
-        fn summarize(&mut self, _g: &str, _o: &str) -> Result<String, String> { Ok(String::new()) }
-        fn settle(&mut self) { self.settles += 1; }
-        fn look(&mut self) -> (Option<Frame>, u8) { self.looks += 1; (Some((vec![0; 4], 2, 2)), 0) }
-        fn sleep(&mut self, _d: Duration) {}
+        async fn summarize(&mut self, _g: &str, _o: &str) -> Result<String, String> { Ok(String::new()) }
+        async fn settle(&mut self) { self.settles += 1; }
+        async fn look(&mut self) -> (Option<Frame>, u8) { self.looks += 1; (Some((vec![0; 4], 2, 2)), 0) }
+        async fn sleep(&mut self, _d: Duration) {}
     }
 
     fn reply(d: &str, input: &[&str]) -> String {
@@ -676,8 +677,8 @@ mod tests {
 
     fn session(replies: &[String]) -> (Machine, Driver) {
         let mut env = Driver { replies: replies.iter().cloned().collect(), ..Driver::default() };
-        let mut m = Machine::new(Config { goal: "work it out".into(), max_steps: 10, max_tokens: 100, ..Config::default() });
-        assert_eq!(m.run(&mut env, &mut Palimpsest::new(true)), Ok(()));
+        let mut m = Machine::new(Config { goal: "work it out".into(), max_steps: 10, max_tokens: Some(100), ..Config::default() });
+        assert_eq!(block_once(m.run(&mut env, &mut Palimpsest::new(true))), Ok(()));
         (m, env)
     }
 
@@ -832,8 +833,8 @@ mod tests {
         // F6 on a type (b) pause: the pause is open before the first look.
         let mut env = Driver { replies: [reply("frames", &[]), reply("done", &["It is a zero."])].into_iter().collect(), ..Driver::default() };
         env.pause = Some(FramesResult { trigger: trigger::UNCAUGHT, ..zero_division() });
-        let mut m = Machine::new(Config { goal: "why?".into(), max_steps: 4, max_tokens: 100, ..Config::default() });
-        assert_eq!(m.run(&mut env, &mut Palimpsest::new(false)), Ok(()));
+        let mut m = Machine::new(Config { goal: "why?".into(), max_steps: 4, max_tokens: Some(100), ..Config::default() });
+        assert_eq!(block_once(m.run(&mut env, &mut Palimpsest::new(false))), Ok(()));
         assert!(env.asked[0].contains("Paused: ZeroDivisionError: division by zero in f, line 3 (2 frames)"), "{}", env.asked[0]);
         assert!(env.asked[1].contains("opened by an error the user's program didn't catch"), "{}", env.asked[1]);
     }
@@ -876,8 +877,8 @@ mod tests {
     fn continue_resumes_a_breakpoint_and_is_refused_elsewhere() {
         let mut env = Driver { replies: [reply("continue", &[]), reply("done", &["It went on."])].into_iter().collect(), ..Driver::default() };
         env.pause = Some(FramesResult { trigger: trigger::BREAKPOINT, class: vec![], message: vec![], ..zero_division() });
-        let mut m = Machine::new(Config { goal: "go on".into(), max_steps: 4, max_tokens: 100, ..Config::default() });
-        assert_eq!(m.run(&mut env, &mut Palimpsest::new(false)), Ok(()));
+        let mut m = Machine::new(Config { goal: "go on".into(), max_steps: 4, max_tokens: Some(100), ..Config::default() });
+        assert_eq!(block_once(m.run(&mut env, &mut Palimpsest::new(false))), Ok(()));
         assert!(env.asked[0].contains("Paused: breakpoint() in f, line 3 (2 frames)"), "{}", env.asked[0]);
         // Steering a (b) or (c) pause ends the session (mailbox #15).
         assert_eq!(env.asked.len(), 1, "no model call after the steer");
@@ -894,8 +895,8 @@ mod tests {
         // terminal.
         let mut env = Driver { replies: [reply("unwind", &[]), reply("done", &["never asked"])].into_iter().collect(), ..Driver::default() };
         env.pause = Some(FramesResult { trigger: trigger::UNCAUGHT, ..zero_division() });
-        let mut m = Machine::new(Config { goal: "why?".into(), max_steps: 4, max_tokens: 100, ..Config::default() });
-        assert_eq!(m.run(&mut env, &mut Palimpsest::new(false)), Ok(()));
+        let mut m = Machine::new(Config { goal: "why?".into(), max_steps: 4, max_tokens: Some(100), ..Config::default() });
+        assert_eq!(block_once(m.run(&mut env, &mut Palimpsest::new(false))), Ok(()));
         assert_eq!(m.state, State::Done);
         assert_eq!(env.asked.len(), 1, "one model call, before the steer");
         assert!(matches!(env.proposals.last(), Some(Action::Steer { act: SteerAct::Unwind, .. })), "nothing after the STEER: {:?}", env.proposals);
@@ -1059,8 +1060,8 @@ is not defined; the pause is still open"), "{}", a[2]);
         // Mailbox #62: at a breakpoint there's no exception to steer with.
         let mut env = Driver { replies: [reply("return", &["0", "1"]), reply("retry", &["0"]), reply("done", &["Both were refused."])].into_iter().collect(), ..Driver::default() };
         env.pause = Some(FramesResult { trigger: trigger::BREAKPOINT, class: vec![], message: vec![], ..zero_division() });
-        let mut m = Machine::new(Config { goal: "steer".into(), max_steps: 5, max_tokens: 100, ..Config::default() });
-        assert_eq!(m.run(&mut env, &mut Palimpsest::new(false)), Ok(()));
+        let mut m = Machine::new(Config { goal: "steer".into(), max_steps: 5, max_tokens: Some(100), ..Config::default() });
+        assert_eq!(block_once(m.run(&mut env, &mut Palimpsest::new(false))), Ok(()));
         assert!(env.asked[1].contains("return 0 1: not offered here: not at a breakpoint: use continue"), "{}", env.asked[1]);
         assert!(env.asked[2].contains("retry 0: not offered here: not at a breakpoint: use continue"), "{}", env.asked[2]);
     }
