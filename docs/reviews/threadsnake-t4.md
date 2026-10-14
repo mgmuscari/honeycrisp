@@ -165,3 +165,39 @@ These findings changed what shipped:
   `<raise>` cause/context pins.
 - **A truncated log, not a bug.** A runner script cut its output at 60
   lines and looked like a lost program end. The script was fixed.
+
+## Consequences check (reviewer)
+
+Checked against the code at e92a96f, not against the unit notes. Each line is the design's Consequence, then what holds it.
+
+- **Slice 1's promises hold.**
+  - CPython is the oracle, and every T4 deviation has a line and a pin (U15-U18b, every NOPL line).
+  - Python calls stay off the hardware stack. `a_500_deep_add_chain_leaves_the_native_stack_flat` (tests/threadsnake_oracle.rs:453) samples S at every instruction.
+  - The width lint (`threadsnake_routines_are_assembled_at_their_declared_widths`) and `assembles_with_vectors_in_place` stand.
+  - Palimpsest is untouched (rom/palimpsest.s has no diff). bridge.s only adds `getlnh`, and `getln1` stays for the monitor's `*`.
+- **No Python runs inside a native helper. This holds by structure, not by tests.**
+  - `vm_run` has exactly four callers, all top-level: `ts_repl`, `ts_rerun`, `ts_serve`, and `ts_prelude_run` at boot. Nothing native re-enters the dispatch loop.
+  - Path 1 pushes a frame from the op handler and returns to dispatch.
+  - Path 2 (`ts_frame_needed`, `gen_opcall`) resets S to `vm_s0` through `ts_clear_native` before sending the op to the prelude. `raise C` goes through `<raise>` the same way.
+  - `dn_ret` is the one place a dunder's result is handled.
+  - The dispatch-table lint and `every_instance_gate_takes_an_exception` (routing, since U16b; the per-routine count since U18c) hold the entries.
+  - One plan line wasn't built as written: "a capture open when a dunder's frame is pushed is a SystemError, checked in the dunder call." There is no such check. The rule still holds by construction. Each of the 13 `ora #TSF_CAPTURE` sites closes its capture inside one native routine. `str()` tests for an instance and tail-calls before it opens one (builtins.s:276). Every redirect drops the capture in `ts_clear_native`.
+- **Errors stay catchable, and their uncaught text is unchanged.** The T3 corpus keeps its output (the verifier's final pass). An exception of a class's own prints its `__qualname__` line as 3.13 does. A user `__str__` on an uncaught exception is the pinned #5.3 deviation.
+- **The bytecode stays private.** TS_BC_VERSION is 5, and nothing writes bytecode out.
+- **The GC stays complete.**
+  - Every T4 heap type is in `gc_scans` and marked over exactly its cell fields:
+    - TY_CLASS: CL_NAME up to CL_MODULE+4; the epoch, property and mask words sit above that and aren't cells.
+    - TY_INST and TY_SUPER: +4 and +8.
+    - TY_DESCR: up to DS_SIZE.
+    - TY_EXC: EX_CLASS up to EX_FLAGS, which takes in EX_DICT.
+  - The ROM name strs (U16c) are safe as heap strs. `gc_mark`'s only bound is `>= HEAP_BANK`, and its mark write to $FC is dropped (mem.rs `Target::None`, and real ROM ignores writes). TY_STR has nothing inside to scan. No block move, hash field or in-place write touches a str.
+  - The rooting defect U16 found (dn_truth) was one case of a class: dunder lookups that allocate. U16c closed the class, not just the case: a dunder lookup now never allocates. That change shipped without a failing test of its own; the verifier's 22 first-lookup probes pass before it too.
+  - Native state: every word cleared on abandon is on `ts_clear_native`'s list. The words not on it (`mc_null`, `dn_hop`, `srt_key`/`bi_keyf`, `pr_mark`, `c3_*`, `bo_args`) are each written fresh by the operation that reads them.
+- **A forward risk, from the design's own "what would show the proposal wrong" ("banks $FC-$FE fill before T6").** From T4-0 to T4, measured as highest+1:
+  - $FC: 21.5K → 53.6K.
+  - $FD: 19.4K → 41.0K. That's 21.5K of prelude source text.
+  - $FE: 57.8K → 52.7K, after moving 172 messages to $FC; its own cap is 61,440.
+  - T4 took about 49K; roughly 45K is left for T5 and T6, which hold formatting, modules, the ProDOS reader and the `iigs` machine API.
+  - Recommendation: T5's plan opens with a bank budget per slice. It should look first at shrinking $FD's prelude source (tokenised or pre-compiled in ROM, which keeps the bytecode private) before any new native code.
+
+Verdict: T4 holds against its Consequences. There's one text fix (the capture guard's "by construction" line in the plan) and one forward risk (bank room for T5/T6).

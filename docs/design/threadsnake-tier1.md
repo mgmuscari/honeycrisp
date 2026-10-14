@@ -669,8 +669,12 @@ Path 1 never opens a capture (TSF_CAPTURE, cap_buf), and path 2 drops it
 when it abandons. Printing or `str()` of a container holding an instance
 goes wholly to a prelude function that builds the string in bytecode. So
 nested `str()` needs no capture stack, and the capture-during-compile
-guard is moot. A capture open when a dunder's frame is pushed is a
-SystemError, checked in the dunder call, not in `vm_push`. `ts_brepr` is
+guard is moot. (As built: no runtime check exists, and none is needed.
+The rule holds by construction. Each of the 13 `ora #TSF_CAPTURE` sites
+closes its capture inside one native routine, `str()` tests for an
+instance and tail-calls before it opens one (builtins.s:276), and every
+redirect drops the capture in `ts_clear_native`. The reviewer's T4 close.)
+`ts_brepr` is
 untouched: an instance with `__repr__` shows there as `<C object>`
 (calls.s, mailbox #63/#69).
 - **The uncaught printer and the pause RESULT take the same rule (#7.2).**
