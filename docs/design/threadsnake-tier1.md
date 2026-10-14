@@ -2436,16 +2436,35 @@ frames:
   built:** `cp_frun` paired a raw backslash only with a quote, so
   `rf'{1}\\'` went on past its closing quote; it pairs with a backslash
   too. Pinned by `fstring_raw.py` (the verifier's r15, r18, r20).
-- **U6d. Pythia's KILL sweep after U5d (lead, merge-blocking), as
-  built:** `no_queued_key_is_taken_after_kill` (tests/threadsnake_pythia.rs)
-  ended each of its 1,500 iterations with Return. Since U5d a Return
-  after a partial `print(` goes on at `...`, as CPython's does, so the
-  screen filled with `... print(` lines and the next iteration found no
-  `>>> ` line (k=499). The test now ends each iteration with Ctrl-C
-  (U6b's cancel), a fresh `>>> ` each time; both asserts unchanged.
-  Unchanged, the test passes at U5b (28df45c) and fails at U5d
-  (a0d3b61); with the fix it passes at HEAD. The pythia binary wasn't in
-  my per-unit exports (lib and oracle only); it is in every export now.
+- **U6d. KILL at the prompt cancels the agent's statement (Maddy,
+  mailbox #30; it replaces the lead's test-only Ctrl-C cleanup, 6cf1edd),
+  as built:**
+  - Why: since U5d a Return after the agent's half-typed `print(` goes
+    on at `...`, as CPython's does, so the KILL sweep
+    (`no_queued_key_is_taken_after_kill`) found no `>>> ` line at k=499;
+    and a KILL left the agent's fragment for the user's next Return to
+    run.
+  - `br_attkey` marks the statement as holding the agent's keys
+    (`rh_ag`) when it hands KEYIN a queued key; `ts_repl` clears it at
+    each fresh `>>>`. Its once-a-frame poll, seeing `rh_ag` and KILLED,
+    returns Ctrl-C to `getlnh`: U6b's cancel (KeyboardInterrupt, a fresh
+    `>>>`, `py_atprompt`'s acknowledgement).
+  - `rom/palimpsest.s` KEYIN: a queued key dropped as KILLED waits again
+    through KSW (`jmp (kswl)`), not in KEYIN's own loop; otherwise a KILL
+    landing between the hook's look and KEYIN's take left the REPL in
+    KEYIN, never polling (k=133). KEYIN stays the one routine that takes
+    a queued key (#77); with KSW = KEYIN (the monitor, the 128K build)
+    nothing changes.
+  - The sweep keeps both asserts; "typed <= taken" reads the killed `>>> `
+    line, the one above KeyboardInterrupt, when this iteration's
+    output has one, and the Return cleanup went. New pin:
+    `a_kill_mid_line_then_the_users_return_runs_nothing` (a line
+    half-typed at `>>>`, a block whose `...` line is empty).
+  - RED: both at 6cf1edd and at a0d3b61; green at HEAD. Docs:
+    pythia-palimpsest.md, docs/pythia/palimpsest-context.md (the agent's
+    KILL text), the deviations' Ctrl-C bullet.
+  - The pythia binary wasn't in my per-unit exports (lib and oracle
+    only); it is in every export now.
 - **The close.** `docs/reviews/threadsnake-t5.md` with the mailbox
   beside it. Merging waits for Maddy.
 

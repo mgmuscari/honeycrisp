@@ -604,7 +604,9 @@ oracle (a test would need a thousand names).
 - Ctrl-C at the prompt (`>>>` or `...`) throws the statement being
   typed away and prints `KeyboardInterrupt`, as CPython's REPL does; in
   a Pythia session's Keyboard mode too, and the session goes on (T5
-  U6b). The hard stop below is for running code.
+  U6b). A KILL while the agent's keys are in the statement at the prompt
+  does the same (T5 U6d, Maddy's #30). The hard stop below is for
+  running code.
 - Ctrl-C stops a running program (`KeyboardInterrupt`) from the keyboard,
   or from the type-ahead queue only when it is at the queue's head: if
   the Pythia agent has typed ahead, its Ctrl-C waits until the keys before

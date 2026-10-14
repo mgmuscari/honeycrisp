@@ -109,6 +109,10 @@ These findings changed what shipped:
   `...` waiting; Ctrl-C at the prompt discards the statement (the only
   way out of a `...` before was its closer).
 - **`__format__` and `__class__` on builtins (#17, #21).**
+- **KILL at the prompt (Maddy, #30):** cancels the agent's half-typed
+  statement, so the user's next Return can't run it (U6d). It touches
+  `rom/palimpsest.s` (KEYIN's dropped key waits again through KSW): the
+  Consequences check's "Palimpsest is untouched" holds through U6c only.
 - **A raw f-string's `\\` before its quote (#28):** paired with the
   quote, so the text ran past it (U6c).
 
@@ -150,8 +154,9 @@ Found by the work itself:
 - **The pythia binary was missing from my exports** (lib and oracle
   only), so U5d's break of `no_queued_key_is_taken_after_kill` (its
   Return-per-iteration cleanup now continues at `...`) reached the
-  verifier first. U6d fixed the test's cleanup (Ctrl-C); every export
-  runs pythia since (77).
+  verifier first. U6d (Maddy's #30) made a KILL at the prompt cancel
+  the agent's statement, which also mended the test; every export runs
+  pythia since (78).
 - **A torture run killed and redone:** U6's first full torture run was
   stopped when #23 put U5d ahead of U6; it ran on U6's tree after, and
   again on U6b's and U6c's.

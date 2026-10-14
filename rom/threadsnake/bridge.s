@@ -155,7 +155,11 @@ br_attkey:
         sta br_vbl
         ora #$00
         bpl @w
-        lda $C02D               ; the card in slot 4, selected for the look
+        lda rh_ag               ; KILLED with the agent's keys in the
+        beq @att                ; statement: it goes, as Ctrl-C's (T5 U6d,
+        jsr kq_killed           ; mailbox #30: the user's next Return
+        bcs @cancel             ; never runs the agent's fragment)
+@att:   lda $C02D               ; the card in slot 4, selected for the look
         pha
         ora #$10
         sta $C02D
@@ -182,8 +186,19 @@ br_attkey:
 @no:    pla
         sta $C02D
         bra @w
-@key:   lda kya
+@key:   lda kqhead              ; the agent's key (queued: KEYIN takes it,
+        cmp kqtail              ; or, the card KILLED, drops it and waits
+        beq @kin                ; here again, where the poll cancels) marks
+        lda #$01                ; the statement as holding its keys
+        sta rh_ag
+@kin:   lda kya
         jmp keyin
+@cancel:
+        ldy ch                  ; (the character under the cursor back, as
+        lda kya                 ; KEYIN leaves it)
+        sta (basl),y
+        lda #$83                ; Ctrl-C: getlnh cancels the line
+        rts
 
 ; Palimpsest's ramsize leaves the count of RAM banks in cnt.
 br_banks:

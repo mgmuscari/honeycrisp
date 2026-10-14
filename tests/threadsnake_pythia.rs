@@ -517,17 +517,64 @@ fn no_queued_key_is_taken_after_kill() {
         // taking it already sees KILLED: so 42 means all taken, not back)
         assert!(!out.contains("42") || taken == line.len() as u16, "k={k}: {taken} taken, then {out:?}");
         if !out.contains("42") {
+            // (a KILL throws away a line holding the agent's keys, T5 U6d,
+            // mailbox #30: then what landed is on the killed `>>> ` line,
+            // the one above KeyboardInterrupt, not the fresh prompt)
             let sc = screen(&r.m);
-            let typed = sc.iter().rev().find(|l| l.starts_with(">>> ")).unwrap()[4..].trim_end_matches(['`', ' ']).len();
-            assert!(typed as u16 <= taken, "k={k}: {taken} taken before the KILL, {typed} landed");
+            let killed = out.contains("KeyboardInterrupt");
+            let end = if killed {
+                sc.iter().rposition(|l| l.trim_end() == "KeyboardInterrupt").unwrap_or_else(|| panic!("k={k}: {sc:#?}"))
+            } else {
+                sc.len()
+            };
+            let at = sc[..end].iter().rposition(|l| l.starts_with(">>> ")).unwrap_or_else(|| panic!("k={k}: {sc:#?}"));
+            let typed = sc[at][4..].trim_end_matches(['`', ' ']).len();
+            assert!(typed as u16 <= taken, "k={k}: {taken} taken before the KILL, {typed} landed {out:?} {sc:#?}");
         }
-        // (the user's Ctrl-C throws what was typed away: since T5 U5d a
-        // Return after `print(` goes on at `...`, as CPython's does, and
-        // the next iteration would find no `>>> ` line; U6b's cancel
-        // gives a fresh one, U6d)
-        r.m.sys.adb.key_down(0x03);
+    }
+}
+
+/// T5 U6d (mailbox #30): a KILL while the agent is mid-statement at the
+/// prompt throws the statement away, as Ctrl-C does (KeyboardInterrupt,
+/// a fresh >>>), so the user's next Return runs nothing of it: a line
+/// half-typed at >>>, and a block whose `...` line is still empty.
+#[test]
+fn a_kill_mid_line_then_the_users_return_runs_nothing() {
+    use honeycrisp::rom::{KEYQ_BUF, KEYQ_TAIL};
+    for keys in [&[&b"print(77"[..]][..], &[b"if 1:\r", b"    print(78)\r"]] {
+        let mut r = Repl::boot().unwrap();
+        r.m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Echo::default()))));
+        r.exec("", 100).unwrap();
+        for part in keys {
+            // (the queue holds 15: a part at a time)
+            let tail = r.m.sys.read(KEYQ_TAIL as u32) as u16;
+            for (i, &c) in part.iter().enumerate() {
+                r.m.sys.write((KEYQ_BUF + (tail + i as u16) % 16) as u32, c);
+            }
+            r.m.sys.write(KEYQ_TAIL as u32, ((tail + part.len() as u16) % 16) as u8);
+            r.frames(30); // (all of it typed)
+        }
+        let tx0 = r.m.sys.scc.b.tx.len();
+        let sel = r.m.sys.mem.slotromsel;
+        r.m.sys.write(0x00_C02D, sel | 0x10);
+        r.m.sys.write(0x00_C0C9, KILL_KEY);
+        r.m.sys.write(0x00_C02D, sel);
+        r.frames(10);
+        r.m.sys.adb.key_down(b'\r'); // the user's Return
         r.m.sys.adb.key_up();
         r.frames(30);
+        let out = String::from_utf8_lossy(&r.m.sys.scc.b.tx[tx0..]).into_owned();
+        assert!(out.contains("KeyboardInterrupt"), "{out:?}");
+        assert!(!out.contains("77") && !out.contains("78"), "the agent's statement ran: {out:?}");
+        let tx1 = r.m.sys.scc.b.tx.len(); // (the REPL goes on, from the keyboard:
+        for &c in b"print(6*7)\r" {      // queued keys go while KILLED)
+            r.m.sys.adb.key_down(c);
+            r.m.sys.adb.key_up();
+            r.frames(2);
+        }
+        r.frames(30);
+        let out = String::from_utf8_lossy(&r.m.sys.scc.b.tx[tx1..]).into_owned();
+        assert!(out.contains("42"), "{out:?}");
     }
 }
 

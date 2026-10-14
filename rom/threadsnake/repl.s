@@ -106,10 +106,11 @@ ts_repl:
         jsr py_atprompt         ; (a Pythia session KILLed: its ack)
         stz rp_len              ; a new statement
         stz rp_block
-        lda #$0000              ; (nothing open: U5d)
-        sta f:rp_dep
+        lda #$0000              ; (nothing open: U5d; none of the agent's
+        sta f:rp_dep            ; keys in it yet: U6d)
         sta f:rp_tq
         sta f:rp_skip
+        sta f:rh_ag
         ldx #s_prompt & $FFFF
 @read:  jsr ts_puts
         jsl BR_GETLNP           ; X = the length (the bridge: the card may

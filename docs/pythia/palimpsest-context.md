@@ -68,4 +68,4 @@ Don't poke: zero page, $0100-$03FF and $0800-$1FFF (the stacks, the input line, 
 hardware ($C0C0-$C0CF and $C800-$CFFF are this card: never).
 Limits: an exec or eval has 30 seconds, then TimeoutError stops it and you get that line back. Ctrl-C
 (the user's) stops code with KeyboardInterrupt and keeps the globals. KILL (the user's) resets the
-machine: every global is lost, and the session ends.
+machine: every global is lost, and the session ends; at the prompt it drops your half-typed line.

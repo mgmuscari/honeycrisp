@@ -595,7 +595,9 @@ kswjmp: jmp (kswl)
 ; KEYIN: A = character under cursor on entry, restored before return.
 ; A typed-ahead key (the AI card's) is taken, then kept only if the card
 ; isn't KILLED; if it is, it goes and so does the rest of the queue: no
-; queued key is taken after a KILL, whoever reads it (mailbox #77).
+; queued key is taken after a KILL, whoever reads it (mailbox #77). Then
+; the wait starts again through KSW, so a hook there (Threadsnake's
+; br_attkey, which polls the card at the prompt) waits, not KEYIN alone.
 keyin:  sta kya
 @w:     lda kqhead          ; type-ahead first
         cmp kqtail
@@ -615,7 +617,9 @@ keyin:  sta kya
         sta kqhead
         plx
         jsr kq_killed
-        bcs @w
+        bcc @got
+        lda kya                 ; (dropped: the wait again, KSW's)
+        jmp (kswl)
 @got:   ldy ch
         lda kya
         sta (basl),y
