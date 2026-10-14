@@ -723,6 +723,27 @@ mod tests {
         assert!(bad.is_empty(), "instance gates that don't take an exception of a class's own (#56):\n{}", bad.join("\n"));
     }
 
+    /// dunders.s cn_strs (#58.2): every slot is a str object a lookup can
+    /// use as it is: TY_STR, its NS_SIZE, a length the characters fill
+    /// exactly (none 0 within it, only 0 after it), 4-aligned.
+    #[test]
+    fn the_rom_name_strs_are_whole() {
+        let img = assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF).unwrap();
+        let at = |a: u32| img.bytes[(a - ROM_BASE) as usize];
+        let (base, size) = (img.symbols["cn_strs"], img.symbols["NS_SIZE"]);
+        let n = img.symbols["CN_N"] + img.symbols["DN_N"];
+        assert_eq!(base % 4, 0, "cn_strs isn't 4-aligned");
+        for i in 0..n {
+            let s = base + i * size;
+            assert_eq!((at(s) as u32, at(s + 1)), (img.symbols["TY_STR"], 0), "slot {i}: not an unmarked str");
+            assert_eq!(at(s + 2) as u32 | (at(s + 3) as u32) << 8, size, "slot {i}: its size");
+            let len = at(s + 4) as u32 | (at(s + 5) as u32) << 8;
+            assert!((1..=size - 6).contains(&len), "slot {i}: length {len}");
+            assert!((0..len).all(|k| at(s + 6 + k) != 0), "slot {i}: a 0 within its length");
+            assert!((len..size - 6).all(|k| at(s + 6 + k) == 0), "slot {i}: characters past its length");
+        }
+    }
+
     /// exc.s ex_kids marks exactly the exception classes ex_parent names
     /// as a base: ex_isa compares, without a walk, against one it doesn't
     /// mark (U15).

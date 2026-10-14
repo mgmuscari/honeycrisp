@@ -328,14 +328,7 @@ cp_bound_now:
         jml ts_raise_fc_l
 ; Per opcode: 1 when it is call-like (a call, FOR_ITER, SEND, a yield,
 ; and the ops that hand their work to a prelude function: gens.s
-; gen_opcall). (*) BEFORE_WITH and WITH_EXIT call __enter__ and __exit__,
-; but a with's region starts right after the one (its target's store is
-; in it, so an error there reaches __exit__, #9) and its exit's cleanup
-; ends right after the other (END_FINALLY's re-raise mustn't meet it).
-; What their frames raise arrives at FR_IP - 1, the op's own byte (outside
-; the region, inside the cleanup); their own raises are made at the op
-; (#10: WITH_EXIT's answer's truth too); so nothing raises past them on
-; their behalf (U16).
+; gen_opcall).
 cp_calllike:
         .byte 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0
         .byte 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1
@@ -343,7 +336,7 @@ cp_calllike:
         .byte 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0
         .byte 0, 0
         .byte 0, 0, 0, 0        ; LOAD_NAME .. LOAD_CLASSDEREF
-        .byte 0, 0              ; BEFORE_WITH, WITH_EXIT (*)
+        .byte 1, 1, 0           ; BEFORE_WITH, WITH_EXIT, NOP
         .assert * - cp_calllike = OP_COUNT, "an opcode without its call-like flag"
         .assert OP_CALL = 17 && OP_SEND = 59 && OP_STAR_EXTEND = 50, "cp_calllike's order"
 
@@ -760,11 +753,11 @@ cp_excepts:
 ; with ITEM, ...: suite. Each item is a try whose finally calls its
 ; __exit__ (the next item inside it), on the machinery above:
 ;
-;       <E> BEFORE_WITH         [exit m v] (__enter__'s frame between)
+;       <E> BEFORE_WITH NOP     [exit m v] (__enter__'s frame between)
 ;       <store T> or POP_TOP    [FINALLY -> FX, depth d: exit m]
 ;       <suite, or the next item>
 ;       FINALLY normal          [exit m prev None False]
-;   FF: WITH_EXIT               [CLEANUP -> CF, depth d+1] exit(m, ...); an
+;   FF: WITH_EXIT NOP           [CLEANUP -> CF, depth d+1] exit(m, ...); an
 ;       END_FINALLY             exception it answers true is gone
 ;       JUMP out
 ;   CF: POP_EXCEPT 1  RERAISE
@@ -773,6 +766,11 @@ cp_excepts:
 ;  out: POP_TOP POP_TOP
 ;
 ; The exit's code has the with's line (CPython's traceback has it there).
+; Each with op is followed by a NOP (#58.1): the ops are call-like, and
+; what the push of their dunder's frame raises (RecursionError, an
+; argument's TypeError, the poll's) is looked up past the op, at the NOP:
+; outside the region for __enter__'s, inside the exit's cleanup (which
+; gives the exception state back) for __exit__'s.
 ; Entry A16 I16, tk = with; exit A16 I16.
 cp_with:
         lda #CP_SK_WITH
@@ -788,11 +786,13 @@ cp_with_item:
         jsr cp_expr
         lda #OP_BEFORE_WITH
         jsr cp_emit
+        lda #OP_NOP
+        jsr cp_emit
         lda #3                  ; [m] -> [exit m enter m] for its call,
         jsr cp_stack
         lda #-1                 ; then [exit m v]
         jsr cp_stack
-        jsr cp_bound_now        ; (the region starts: cp_calllike's (*))
+        jsr cp_bound_now        ; (the region starts)
         lda #FBK_TRY
         jsr cp_fb_push          ; (its depth d: [exit m], without v)
         lda f:fb_stk+FB_DEPTH,x
@@ -840,6 +840,8 @@ cp_with_item:
         lda cu_code
         pha                     ; 1,s: FF, 3,s: the end
         lda #OP_WITH_EXIT
+        jsr cp_emit
+        lda #OP_NOP
         jsr cp_emit
         lda #5                  ; ([exit m a b c] above, for its call)
         jsr cp_stack

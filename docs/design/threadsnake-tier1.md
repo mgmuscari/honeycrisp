@@ -1611,10 +1611,10 @@ the lead.
     error there reaches __exit__ (#9). Its stubs drop [exit m] before
     going on (a return's value under ROT_THREE). The exit's code has the
     with's line, as CPython's traceback does.
-  - cp_calllike: both ops are marked 0 with the reason written there
-    (the region starts right after BEFORE_WITH, the cleanup ends right
-    after WITH_EXIT; what their frames raise arrives at FR_IP - 1, the
-    op's own byte, and their own raises are made at the op, #10).
+  - cp_calllike: both ops were marked 0 with a reason (the region
+    starts right after BEFORE_WITH, the cleanup ends right after
+    WITH_EXIT). #58.1 found the hole in it: vm_push's own raises come
+    past the op. U16c replaced it with a NOP after each op.
   - #43: the with-unpack pin (`as (a, b)` of an instance whose
     __iter__ raises, and of a generator that raises) calls __exit__ as
     CPython; with gen_opcall reverted to an at-op FR_IP (no advance, no
@@ -1633,6 +1633,29 @@ the lead.
     pin and a deviations line.
   - The exception classes are exempt: subclassing them must work (U15).
     `object` as a base is normal.
+- **U16c, as built** (#58, merge-blocking):
+  - #58.1: a NOP (OP_NOP, 1 byte) after BEFORE_WITH and after
+    WITH_EXIT, and cp_calllike total again (both 1). What the push of
+    __enter__'s or __exit__'s frame raises (a wrong arity's TypeError,
+    RecursionError, the poll's) is looked up past the op, at the NOP:
+    outside the with's region for __enter__ (so __exit__ doesn't run and
+    can't swallow it), inside the exit's cleanup for __exit__ (so the
+    exception state goes back: no stale vm_exc, no wrong __context__ on
+    the next raise). Pins: with_push_raise.py, and the reviewer's rv_a
+    and rv_b (with_enter_arity.py, with_exit_stale.py).
+  - #58.2: a class's and a dunder's names (CN_*, DN_*: cn_first on)
+    have their strs in ROM: dunders.s `cn_strs`, a str object per name in
+    a 20-byte slot (defs.s NAMESTR), the one source the names are also
+    interned from (cn_names and dn_names are gone). nm_str hands those
+    out, so a dunder's lookup never allocates and an operand held only
+    in t0 survives it. Nothing sweeps them (not in the heap) and a mark
+    goes nowhere (ROM). rom.rs `the_rom_name_strs_are_whole` checks each
+    slot.
+  - Measured first with the strs made at boot in a rooted heap tuple:
+    boot 56 -> 58 frames and try_hard_classes under torture 58,462 ->
+    61,768 (over its 60,000), from marking ~80 more objects at every
+    collection (60,408 once they stopped evicting nm_cache's lines). In
+    ROM: boot 56, try_hard_classes 58,462, $FC +1,047, $FE -152.
 - **U17, as built:** bi_mkclass sends an immediate base that isn't
   object or an exception class to `cl_bibase`: a builtin type
   (`ty_is_type`, a C_BUILTIN cell) is "TypeError: Threadsnake can't

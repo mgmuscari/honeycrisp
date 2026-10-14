@@ -366,7 +366,11 @@ c3_head    = cp_pnames              ; (the heads: in the compiler's cp_pnames,
                                     ; which no compile uses while a class is
                                     ; made: <mkclass> never compiles)
         .assert c3_head + (C3_MAX+1)*2 <= CP_PN_END | $030000, "C3's heads overrun cp_pnames"
-        .assert c3_h + 2 <= gc_work, "T4's dunder state runs into gc_work"
+nm_dkeys   = c3_h + 2               ; dicts.s nm_str: the strs of the names
+                                    ; classes and dunders use (cn_first on,
+                                    ; CN_N + DN_N), made at boot (a root; 0:
+                                    ; not yet), #58.2
+        .assert nm_dkeys + 4 <= gc_work, "T4's dunder state runs into gc_work"
 TS_STATE_END = cl_epoch + 2
         .assert mt_grid + MR_ROWS*MT_NAMES <= cp_kwtop, "the method grid runs into cp_kwn"
         .assert TS_STATE_END <= nm_text, "Tier 1's state runs into the name text"
@@ -911,7 +915,7 @@ DS_FDEL    = 16             ; none)
 DS_DOC     = 20
 DS_NAME    = 24             ; its name, 2n + 1 for name n (None: none; #33.1)
 DS_SIZE    = 28
-; the names classes use (objects.s cn_names: name cn_first + CN_*)
+; the names classes use (dunders.s cn_strs: name cn_first + CN_*)
 CN_NS      = 0              ; "<ns>": a class body's local 0
 CN_MODULE  = 1
 CN_QUAL    = 2
@@ -936,7 +940,7 @@ CN_DOCKW   = 20             ; "doc": property()'s keyword (#29.2)
 CN_ENTER   = 21             ; "__enter__", "__exit__" (U16: with)
 CN_EXIT    = 22
 CN_N       = 23
-; ...then the dunders' (dunders.s dn_names, in $FC: T4 U7), from
+; ...then the dunders' (dunders.s cn_strs, in $FC: T4 U7), from
 ; cn_first + CN_N: NotImplemented's name, the binary op families' (DF_*)
 ; __f__, then their __rf__, their __if__, then the unary ones.
 DF_N       = 11             ; the binary op families: B_ADD..B_MOD, then
@@ -1086,7 +1090,9 @@ OP_LOAD_CLASSDEREF = 73     ; u16 free slot: the namespace's, else the
 OP_BEFORE_WITH = 74         ; [m] -> [exit m enter(m)]: a with's start (U16)
 OP_WITH_EXIT = 75           ; [exit m prev X W] -> the same, exit(m, ...) called
                             ; (W True: X swallowed when its answer is true)
-OP_COUNT   = 76
+OP_NOP     = 76             ; nothing: after each with op, so what the op's
+                            ; own frame push raises is looked up at it (#58.1)
+OP_COUNT   = 77
 FW_NORMAL  = 0              ; OP_FINALLY: [] -> [prev None False]
 FW_EXC     = 1              ; [e] -> [prev e True], e being handled
 FW_RETURN  = 2              ; [v] -> [prev v stub]
@@ -1142,6 +1148,19 @@ entry:  phb
 ; THUNK thunk, entry: a routine in this bank that calls another bank's
 ; long entry: a dispatch table's target here, whose routine is there.
 ; Entry A16 I16; exit A16 I16; as the routine.
+; NAMESTR n, "text": a str object in ROM (TY_STR; n <= 14 characters) in
+; an NS_SIZE-byte slot: a class's and a dunder's names (dunders.s
+; cn_strs), which dicts.s nm_str hands out without allocating (#58.2).
+; Nothing sweeps one (it isn't in the heap), and a mark goes nowhere
+; (ROM): the collector never needs to keep it.
+NS_SIZE    = 20
+.macro NAMESTR n, text
+        .byte TY_STR, 0
+        .word NS_SIZE
+        .word n
+        .byte text
+        .res NS_SIZE - 6 - n, 0
+.endmacro
 .macro THUNK thunk, entry
 thunk:  jsl entry
         rts

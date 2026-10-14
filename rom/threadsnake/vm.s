@@ -375,6 +375,7 @@ vm_ops: .word op_load_const & $FFFF, op_load_global & $FFFF
         .word op_load_name & $FFFF, op_store_name & $FFFF   ; (classes.s)
         .word op_delete_name & $FFFF, op_load_classderef & $FFFF
         .word op_before_with & $FFFF, op_with_exit & $FFFF
+        .word vm_next1 & $FFFF  ; (NOP)
         .assert * - vm_ops = OP_COUNT * 2, "an opcode without a handler"
 
 ; A class body's names (T4 U2): the work is classes.s's.

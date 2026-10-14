@@ -680,13 +680,35 @@ hd_kwargs:
 @x:     pla
         rts
 
-; r0 = p0 = the str of the name with index A. One str per name, kept in
-; a small cache (nm_cache: NM_CLINES lines of [str, 2n + 1], a root of
-; the collector), so a lookup by name allocates nothing once its str is
-; made (#38.3): an attribute's, a dunder's. A str never changes once
-; made, so sharing it is safe (CPython interns names too).
+; r0 = p0 = the str of the name with index A. A class's and a dunder's
+; names (CN_*, DN_*: cn_first on) have theirs in ROM (dunders.s cn_strs),
+; so a dunder's lookup never allocates and an operand held only in t0
+; survives it (#58.2). The rest: one str per name, kept in a small cache
+; (nm_cache: NM_CLINES lines of [str, 2n + 1], a root of the collector),
+; so a lookup by name allocates nothing once its str is made (#38.3). A
+; str never changes once made, so sharing it is safe (CPython interns
+; names too).
 ; Entry A16 I16; exit A16 I16. A, X, Y, p0, p1, p2 clobbered.
 nm_str: pha                     ; 3,s: the name
+        sec                     ; a class's or a dunder's: in ROM
+        sbc f:cn_first
+        cmp #CN_N+DN_N
+        bcs @cache
+        asl a                   ; (NS_SIZE: 20 = 16 + 4)
+        asl a
+        sta p0
+        asl a
+        asl a
+        clc
+        adc p0
+        adc #cn_strs & $FFFF
+        sta p0
+        lda #^cn_strs
+        sta p0+2
+        pla
+        jmp p0_r0
+        .assert NS_SIZE = 20, "nm_str's slot arithmetic"
+@cache: lda 1,s
         and #NM_CLINES-1
         asl a
         asl a

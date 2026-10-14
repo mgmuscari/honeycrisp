@@ -150,44 +150,37 @@ ex_intern:
         bne @ea
         rts
 
-; Intern the names classes use (CN_*), one after another from cn_first:
-; none is a name before (a keyword's, a builtin's, a method's).
+; Intern the names classes use (CN_*), then the dunders' (DN_*), one
+; after another from cn_first (none is a name before: a keyword's, a
+; builtin's, a method's), from their strs in ROM (dunders.s cn_strs:
+; NS_SIZE bytes each, the length at +4, the characters at +6).
 ; Entry A16 I16; exit A16 I16. A, X, Y, p1 clobbered.
 cn_intern:
         lda nm_count
         sta f:cn_first
-        lda #cn_names & $FFFF
+        lda #cn_strs & $FFFF
         sta p1
-        lda #^cn_names
+        lda #^cn_strs
         sta p1+2
-        jsr nm_list
-        lda #dn_names & $FFFF   ; then the dunders' (dunders.s: DN_*)
-        sta p1
-        lda #^dn_names
-        sta p1+2
-; Intern the names listed at p1 (length-prefixed, a 0 ends the list).
-nm_list:
-@n:     lda [p1]
-        and #$00FF
-        beq @x
-        pha                     ; (its length)
-        inc p1
-        jsr ts_intern
-        pla
+        lda #CN_N+DN_N
+@n:     pha                     ; (names left)
+        ldy #4
+        lda [p1],y              ; its length
+        tax
+        lda p1
         clc
-        adc p1
+        adc #6
         sta p1
-        bra @n
-@x:     rts
-; In CN_* order: length-prefixed, a 0 ends the list.
-cn_names:
-        .byte 4,"<ns>", 10,"__module__", 12,"__qualname__", 9,"__bases__"
-        .byte 7,"__mro__", 7,"__doc__", 8,"__main__", 8,"__init__"
-        .byte 9,"__class__", 8,"__dict__", 8,"__self__", 8,"__func__", 3,"mro"
-        .byte 13,"__classcell__", 4,"fget", 4,"fset", 4,"fdel"
-        .byte 6,"getter", 6,"setter", 7,"deleter", 3,"doc"
-        .byte 9,"__enter__", 8,"__exit__"
-        .byte 0
+        txa
+        jsr ts_intern
+        lda p1
+        clc
+        adc #NS_SIZE-6
+        sta p1
+        pla
+        dec a
+        bne @n
+        rts
 
 ; Clear every global, then bind the builtins again (run() starts afresh).
 ; Entry A16 I16; exit A16 I16. A, X, Y, p1 clobbered.

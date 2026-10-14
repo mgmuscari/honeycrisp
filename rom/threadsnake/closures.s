@@ -31,7 +31,7 @@ op_len: .byte 3, 3, 3, 3, 3, 1, 1, 1, 1, OPL_BIN ; LOAD_CONST .. BINARY
         .byte OPL_STAREXT, 2, 3, 3, 3, 3, 1, 1, 1, 3 ; STAR_EXTEND .. SEND
         .byte 2, 1, 1, 2, 1, 4, 1, 2, 1, 1   ; RAISE .. FRAME_OUT
         .byte 3, 3, 3, 3                     ; LOAD_NAME .. LOAD_CLASSDEREF
-        .byte OPL_WITH, OPL_WITH             ; BEFORE_WITH, WITH_EXIT
+        .byte OPL_WITH, OPL_WITH, 1          ; BEFORE_WITH, WITH_EXIT, NOP
         .assert * - op_len = OP_COUNT, "an opcode without its length"
         .assert OP_CALL = 17 && OP_CALL_KW = 41 && OP_CALL_METHOD = 42 && OP_CALL_METHOD_KW = 43 && OP_CALL_EX = 49, "op_len's calls (OPL_CALL: FRK_INIT's)"
         .assert OP_LOAD_METHOD = 40 && OP_STORE_ATTR = 44 && OP_DELETE_ATTR = 45, "op_len's attribute ops (OPL_ATTR: FRK_PROPM's, FRK_DROPA's)"
