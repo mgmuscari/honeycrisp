@@ -122,3 +122,23 @@ length.
   could move onto `pythia_host::Session`, so both hosts run one.
 - **Pre-existing, not this feature's:** `tests/ai_card.rs` c8 (a 1 ms
   card-call bound) fails about 2 runs in 10 under load, on main too.
+
+## Verification (verifier)
+
+**Verifier**, 2026-10-14. Every unit, and the tip 95b9a1d, was checked in a clean export (`git archive | tar -x -m`, its own CARGO_TARGET_DIR): the cargo workspace, `node --test web/tests/`, `scripts/build-web.sh`, `scripts/web-parity.mjs`, and from U8 on `web-pythia-e2e.mjs` (with `roms/` linked for Applesoft). Mailbox #3, #5–#8, #10–#13.
+
+**Tip 95b9a1d:** cargo 742/0, node 40/40, wasm, parity (fmath 92dc63a8). The e2e passed 28/28 in two of three runs. The third failed at the phone step's Cancel after measuring the Run sheet (web-pythia-e2e.mjs:294), a test timing issue; the e2e's dialog waits were fixed after this pass. c8 (`tests/ai_card.rs:678`) flakes 2/10 on main too, so it predates this feature.
+
+**Measured, not argued:**
+- *Before the design:* the shipped CSP blocked the endpoint. A same-origin Worker isn't bound by the page's meta CSP. Sync XHR delivers no partial stream. Those facts went into rejecting option (c). `http://[::1]:*` was an invalid CSP source and was dropped.
+- *Hot insert:* a card inserted at `>>>` is never served (Palimpsest checks for it as each prompt starts, bridge.s:111-114), so the card goes in at power on.
+- *Native unchanged by the async Env:* a native Palimpsest session at d65706e (pre-U3) and 3816728 gave byte-identical request bodies (exec, eval, look, wait, done), apart from the boot clock and the PNG bytes. The goldens are unchanged.
+- *What is sent:* parameters only when set (temperature 0.3 and seed 7 present, top_p and max_tokens absent), on the wire, in Chrome. Authorization goes only to the configured endpoint's origin; 0 requests to any other origin in any probe.
+- *What is stored:* without Remember, no key in localStorage, sessionStorage or IndexedDB, and gone after a reload. With Remember, `honeycrisp.pythia.key` only, as {origin, key}. A key saved for OpenRouter is forgotten when the endpoint moves to another origin. U10b: a key typed under one endpoint and saved with another in the same dialog isn't sent there; beforeunload fires only with unsaved runs.
+- *KILL and Power Off:* each aborts the streaming fetch within 2–4 ms (ERR_ABORTED). The run ends Interrupted in the JSONL, and runs append across Power Off.
+- *JSONL:* valid, no key, no "Bearer"; frames (image_url) appear when the agent used `look`.
+- *Main thread:* the worst agent frame (look + PNG + body) took 7.7 ms. Runs.count on a 1.15 MB log went from 0.49 ms per call to under timer resolution (U10); 60.2 fps either way. Applesoft's stepped boot: Run to first call 1.8 s, frames at worst 33.4 ms (1–2 dropped), none over 50 ms, plus one ~73–111 ms long task at the Run click.
+- *Endpoints:* OpenRouter's preflight allows any origin with Authorization. llama-server 0.4.1 works from the page with and without a key.
+- *One real OpenRouter run* (google/gemma-3-12b-it, max_tokens 300, 6 steps): it ran through the page and the agent acted (`exec print(6 * 7)` printed 42). The model then failed to use `done` and hit the step limit; the page behaved correctly. 6 calls, about $0.001. The key reached only openrouter.ai, and the JSONL holds no key.
+
+**Untested:** a deployed public page reaching a localhost model (Chrome's Local Network Access; headless denied it even with grants, so it needs a headed check); Firefox; Safari (including https-to-http-localhost); Ollama; LM Studio.
