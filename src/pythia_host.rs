@@ -815,6 +815,92 @@ fn pump_selected(m: &mut Machine, slot: u8) -> Step {
     }
 }
 
+
+/// What a session's frame came to, for the host's panel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Tick {
+    Running,
+    /// A line for the panel; the session goes on.
+    Note(crate::agent_panel::Kind, String),
+    /// The session is over: how, for the panel.
+    Ended(crate::agent_panel::Kind, String),
+}
+
+/// One agent session as a host without the desktop's extras runs it (the
+/// browser: no take-over, no interjections, no debugger): started on a
+/// target, ticked once a frame, until it says how it ended. The desktop's
+/// own loop (main.rs) does the same with those extras.
+pub struct Session {
+    slot: u8,
+    target: Target,
+    /// Palimpsest's attach, watched until the guest's driver serves it.
+    watch: Option<AttachWatch>,
+}
+
+impl Session {
+    /// Start `goal` on `target`. Palimpsest: the attach (nothing typed).
+    /// Applesoft: boot the ROM to Applesoft's prompt with the input hook,
+    /// grant input (code-equivalent), protect the driver's memory, then
+    /// PROMPT and AGENT. Keyboard isn't offered here.
+    pub fn start(m: &mut Machine, slot: u8, target: Target, goal: &str) -> Result<Session, String> {
+        let watch = match target {
+            Target::Palimpsest => Some(start_palimpsest(m, slot, goal)),
+            Target::Applesoft => {
+                boot_rom01_to_applesoft(m);
+                grant_input(m, slot)?;
+                declare_driver_memory(m, slot);
+                request(m, slot, op::PROMPT, goal.as_bytes());
+                request(m, slot, op::AGENT, b"");
+                None
+            }
+            Target::Keyboard => return Err("the keyboard target isn't offered here".into()),
+        };
+        Ok(Session { slot, target, watch })
+    }
+
+    /// Before the frame runs: the agent's keys and mouse moves (Applesoft).
+    pub fn before_frame(&mut self, m: &mut Machine) {
+        if self.target == Target::Applesoft {
+            feed_keyboard(m, self.slot);
+            feed_mouse(m, self.slot);
+        }
+    }
+
+    /// After the frame: how the session ended, once it has. `end` is the
+    /// backend's word on it (Palimpsest's driver is the guest's, so the
+    /// host can't read the end from the mailbox).
+    pub fn after_frame(&mut self, m: &mut Machine, end: Option<crate::slot::pythia::wire::SessionEnd>) -> Tick {
+        use crate::agent_panel::Kind;
+        use crate::slot::pythia::wire::SessionEnd;
+        const KILLED: &str = "KILLED: keyboard and mouse are yours (Reset revives the card)";
+        if let Some(w) = self.watch.as_mut() {
+            return if killed(m, self.slot) {
+                Tick::Ended(Kind::End, KILLED.into())
+            } else if w.tick(m, self.slot) == Attach::Abandoned {
+                request(m, self.slot, op::CANCEL, b"");
+                Tick::Ended(Kind::Problem, ATTACH_ABANDONED.into())
+            } else {
+                match end {
+                    Some(SessionEnd::Done(a)) => Tick::Ended(Kind::End, format!("done: {a}")),
+                    Some(SessionEnd::Failed(e)) => Tick::Ended(Kind::Problem, format!("failed: {e}")),
+                    Some(SessionEnd::Interrupted) => Tick::Ended(Kind::End, "cancelled".into()),
+                    None => Tick::Running,
+                }
+            };
+        }
+        let ended = match pump(m, self.slot) {
+            Step::Done(a) => Tick::Ended(Kind::End, format!("done: {a}")),
+            Step::Failed(e) => Tick::Ended(Kind::Problem, format!("failed: {e}")),
+            Step::Killed => return Tick::Ended(Kind::End, KILLED.into()),
+            Step::Cancelled => Tick::Ended(Kind::End, "cancelled".into()),
+            Step::Refused => return Tick::Note(Kind::Problem, "a proposal was refused".into()),
+            _ => return Tick::Running,
+        };
+        release_input(m);
+        ended
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
