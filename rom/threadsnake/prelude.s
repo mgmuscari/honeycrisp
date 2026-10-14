@@ -94,7 +94,81 @@ gl_src:
         .word gl_hash & $FFFF, gl_hfind & $FFFF, gl_hop & $FFFF
         .word gl_hmap & $FFFF, gl_hset & $FFFF
         .word gl_raise & $FFFF
+        .word gl_pmod & $FFFF, gl_pformat & $FFFF, gl_ascii & $FFFF
         .assert * - gl_src = (PL_LAST + 1 - PL_VIA) * 2, "a generator helper without its source"
+gl_pmod:                        ; (T5 U5: str % args when a value's str(),
+        .byte "def <pmod>(f, v):",10 ; repr() or ascii() must run code: the
+        .byte "\treturn <pmm>(1, f, v, [str(x) if c == 115 else repr(x) if c == 114 else ascii(x) for x, c in <pmm>(0, f, v, 0)])",10
+        .byte 0                 ; native % collects them, then takes them)
+gl_pformat:                     ; (T5 U5: str.format when a field's value,
+        .byte "def <pformat>(s, *a, **k):",10 ; attribute or item runs code)
+        .byte "\tm = [0, 0]",10
+        .byte "\tdef r(s, d):",10
+        .byte "\t\tif not d:",10
+        .byte "\t\t\traise ValueError('Max string recursion exceeded')",10
+        .byte "\t\to = []",10
+        .byte "\t\tfor t, n, c, p in <fsplit>(s):",10
+        .byte "\t\t\to.append(t)",10
+        .byte "\t\t\tif n is None:",10
+        .byte "\t\t\t\tcontinue",10
+        .byte "\t\t\ti = 0",10
+        .byte "\t\t\twhile i < len(n) and n[i] != '.' and n[i] != '[':",10
+        .byte "\t\t\t\ti += 1",10
+        .byte "\t\t\tf = n[:i]",10
+        .byte "\t\t\tif f == '':",10
+        .byte "\t\t\t\tif m[1] == 2:",10
+        .byte "\t\t\t\t\traise ValueError('cannot switch from manual field specification to automatic field numbering')",10
+        .byte "\t\t\t\tm[1] = 1",10
+        .byte "\t\t\t\tf = m[0]",10
+        .byte "\t\t\t\tm[0] += 1",10
+        .byte "\t\t\telif f.isdigit():",10
+        .byte "\t\t\t\tif m[1] == 1:",10
+        .byte "\t\t\t\t\traise ValueError('cannot switch from automatic field numbering to manual field specification')",10
+        .byte "\t\t\t\tm[1] = 2",10
+        .byte "\t\t\t\tf = int(f)",10
+        .byte "\t\t\tif type(f) is str:",10
+        .byte "\t\t\t\tx = k[f]",10
+        .byte "\t\t\telif f < len(a):",10
+        .byte "\t\t\t\tx = a[f]",10
+        .byte "\t\t\telse:",10
+        .byte "\t\t\t\traise IndexError('Replacement index %d out of range for positional args tuple' % f)",10
+        .byte "\t\t\twhile i < len(n):",10
+        .byte "\t\t\t\tif n[i] == '.':",10
+        .byte "\t\t\t\t\tj = i + 1",10
+        .byte "\t\t\t\t\twhile j < len(n) and n[j] != '.' and n[j] != '[':",10
+        .byte "\t\t\t\t\t\tj += 1",10
+        .byte "\t\t\t\t\ty = n[i + 1:j]",10
+        .byte "\t\t\t\t\tif not y:",10
+        .byte "\t\t\t\t\t\traise ValueError('Empty attribute in format string')",10
+        .byte "\t\t\t\t\tx = getattr(x, y)",10
+        .byte "\t\t\t\t\ti = j",10
+        .byte "\t\t\t\telse:",10
+        .byte "\t\t\t\t\tj = n.index(']', i)",10
+        .byte "\t\t\t\t\ty = n[i + 1:j]",10
+        .byte "\t\t\t\t\tif not y:",10
+        .byte "\t\t\t\t\t\traise ValueError('Empty attribute in format string')",10
+        .byte "\t\t\t\t\tx = x[int(y) if y.isdigit() else y]",10
+        .byte "\t\t\t\t\ti = j + 1",10
+        .byte "\t\t\t\t\tif i < len(n) and n[i] != '.' and n[i] != '[':",10
+        .byte "\t\t\t\t\t\traise ValueError(\"Only '.' or '[' may follow ']' in format field specifier\")",10
+        .byte "\t\t\tif c == 's':",10
+        .byte "\t\t\t\tx = str(x)",10
+        .byte "\t\t\telif c == 'r':",10
+        .byte "\t\t\t\tx = repr(x)",10
+        .byte "\t\t\telif c == 'a':",10
+        .byte "\t\t\t\tx = ascii(x)",10
+        .byte "\t\t\telif c:",10
+        .byte "\t\t\t\traise ValueError('Unknown conversion specifier ' + c)",10
+        .byte "\t\t\tif '{' in p:",10
+        .byte "\t\t\t\tp = r(p, d - 1)",10
+        .byte "\t\t\to.append(format(x, p))",10
+        .byte "\t\treturn ''.join(o)",10
+        .byte "\treturn r(s, 2)",10
+        .byte 0
+gl_ascii:                       ; (T5 U5: ascii() of a container holding
+        .byte "def <ascii>(x):",10 ; an instance)
+        .byte "\treturn <asc>(repr(x))",10
+        .byte 0
 gl_raise:                       ; (U15b, unwind.s op_raise: a class with
         .byte "def <raise>(c, *f):",10   ; an __init__ of its own, raised as
         .byte "\tif isinstance(c, type):",10   ; a class or as a cause, is
@@ -231,7 +305,7 @@ gl_callp:                       ; (classes.s: a property's setter or
         .byte "\ta[0](*a[1:])",10
         .byte 0
 gl_strc:                        ; (U9: str()/repr() of a container that
-        .byte "def <strc>(x):",10    ; holds an instance: in bytecode, its
+        .byte "def <strc>(x, *s):",10 ; holds an instance: in bytecode, its
         .byte "\tdef r(v, o):",10    ; reprs by repr(), as CPython builds it)
         .byte "\t\tt = type(v)",10
         .byte "\t\tif t is list or t is tuple or t is dict or t is set or t is frozenset:",10

@@ -99,6 +99,7 @@ dn_strs:                        ; (DN_NOTIMPL on)
         NAMESTR 8, "__call__"
         NAMESTR 12, "__reversed__"
         NAMESTR 8, "__hash__"
+        NAMESTR 10, "__format__"
         .assert * - cn_strs = (CN_N + DN_N) * NS_SIZE, "a class's or a dunder's name without its str"
 
 ; A = the CL_DMASK bit of dunder A (DN_FWD + A): a binary family's three
@@ -1080,7 +1081,39 @@ dn_redirect:
         lda t2
         jml gen_opcall
         .assert OPL_SUBSCR = 1, "dn_redirect's subscripts: 1 long"
-@nsub:  cmp #OP_BINARY+1
+@nsub:  cmp #RS_FMT              ; str % args (T5 U5): <pmod>(f, v) in
+        bne @nfmt               ; [f v]'s place, past the op
+        lda vm_ip
+        clc
+        adc #OPL_BIN
+        sta vm_ip
+        lda t2
+        ldx #2
+        jml gen_opcall
+@nfmt:  cmp #OP_CONVERT+1       ; CONVERT, FORMAT (T5 U5): str(), repr()
+        beq @cf                 ; (<strc>) or ascii() (<ascii>) of a
+        cmp #OP_FORMAT+1        ; container in the op's place, past it
+        bne @ncf                ; (FORMAT's spec is empty here, and
+@cf:    pha                     ; <strc> takes it)
+        ldy #1
+        lda [vm_ip],y
+        and #$00FF
+        plx
+        cpx #OP_FORMAT+1
+        beq @cfm
+        cmp #'a'
+        bne @cf1
+        lda #PL_ASCII
+        sta t2
+@cf1:   lda #0
+@cfm:   inc a
+        tax
+        inc vm_ip
+        inc vm_ip
+        lda t2
+        jml gen_opcall
+        .assert OP_FORMAT = OP_CONVERT + 1, "dn_redirect's CONVERT and FORMAT: both 2 long"
+@ncf:   cmp #OP_BINARY+1
         beq @bin
         brl @nbin
 @bin:
@@ -1301,7 +1334,13 @@ dn_rtab:
         .word RS_SMETH+J_DIFFERENCE_UPDATE, PL_HSET+HOP_DIFFU*256
         .word RS_SMETH+J_SYMDIFF_UPDATE, PL_HSET+HOP_SYMDU*256
         .word RS_HMETH+J_COPY, PL_HMAP+HOP_DCOPY*256
-DN_RTAB_N  = 47
+        .word RS_FMT, PL_PMOD             ; (T5 U5: str % args, str.format,
+        .word RS_METH+J_FORMAT, PL_PFORMAT ; format() and ascii(), CONVERT
+        .word RS_CALL+BI_FORMAT, PL_STRC  ; and FORMAT: an instance's code to
+        .word RS_CALL+BI_ASCII, PL_ASCII  ; run inside them, in bytecode;
+        .word OP_CONVERT+1, PL_STRC       ; CONVERT's !a: <ascii>)
+        .word OP_FORMAT+1, PL_STRC
+DN_RTAB_N  = 53
 ; <hop>'s operations (prelude.s, its `o == ...` in this order; dn_hop)
 HOP_SUB    = 0              ; (d, k): d[k]
 HOP_STO    = 1              ; (v, d, k): d[k] = v
@@ -2298,7 +2337,10 @@ dn_callfn:
 
 ; dn_ret's for U11's kinds (X; t0 = the result).
 dn_u11ret:
-        cpx #FRK_LEN
+        cpx #FRK_CVS            ; (T5's: format.s)
+        bcc @u11
+        jmp fm_kret
+@u11:   cpx #FRK_LEN
         bcs @nt
         jmp dn_truthret
 @nt:    bne @item
@@ -3098,7 +3140,8 @@ dn_objtab:
         .word DN_REPR, C_BUILTIN+4*BI_OBJREPR
         .word DN_STR, C_BUILTIN+4*BI_OBJSTR
         .word DN_HASH, C_BUILTIN+4*BI_OBJHASH
-DN_OBJ_N   = 6
+        .word DN_FORMAT, C_BUILTIN+4*BI_OBJFMT
+DN_OBJ_N   = 7
 
 ; object.__eq__(a, b): True when they are the same object, else
 ; NotImplemented.

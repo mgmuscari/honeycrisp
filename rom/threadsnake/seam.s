@@ -229,6 +229,10 @@ ts_puts_fd:
         THUNK bxv_keystr, bi_keystr_l
         THUNK bxv_format, bi_format_l
         THUNK bxv_ascii, bi_ascii_l
+        THUNK bxv_objfmt, bi_objfmt_l
+        THUNK bxv_asc, bi_asc_l
+        THUNK bxv_pmm, bi_pmm_l
+        THUNK bxv_fsplit, bi_fsplit_l
         LONG ts_typecell_l, ts_typecell
         LONG mt_find_l, mt_find
         LONG ts_setattr_l, ts_setattr
@@ -458,6 +462,10 @@ ts_truth_l:
         LONG fm_mod_l, fm_mod           ; (format.s: T5)
         LONG bi_format_l, bi_format
         LONG bi_ascii_l, bi_ascii
+        LONG bi_objfmt_l, bi_objfmt
+        LONG bi_asc_l, bi_asc
+        LONG bi_pmm_l, bi_pmm
+        LONG bi_fsplit_l, bi_fsplit
         LONG sx_format_l, sx_format
         LONG fm_opconv_l, fm_opconv
         LONG fm_opfmt_l, fm_opfmt

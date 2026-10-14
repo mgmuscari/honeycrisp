@@ -635,6 +635,7 @@ ts_clear_native:
         sta f:fr_knext          ; (a dunder's kind not yet written: #14.1)
         sta f:dn_skip           ; (BINARY's dunders declined: #36.1)
         sta f:pr_flush          ; (print's capture: U9)
+        sta f:fm_pm             ; (<pmm>'s, <fsplit>'s pass: T5 U5)
         sta f:pr_nofr           ; (object.__repr__'s natively: U9)
         sta f:dn_opq+2          ; (BINARY's re-run: #41)
         sta f:dn_opq+6

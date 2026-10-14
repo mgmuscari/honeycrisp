@@ -675,7 +675,10 @@ PL_HOP     = 41             ; dict and set operations, by dn_hop)
 PL_HMAP    = 42             ; (U14b: a dict's many-key operations, and
 PL_HSET    = 43             ; a set's, by dn_hop)
 PL_RAISE   = 44             ; (U15b: raise C when C's __init__ is its own)
-PL_LAST    = PL_RAISE       ; the last helper compiled on first use
+PL_PMOD    = 45             ; (T5 U5: str % args, str.format, ascii() of
+PL_PFORMAT = 46             ; a container, when an instance's code must
+PL_ASCII   = 47             ; run: in bytecode)
+PL_LAST    = PL_ASCII       ; the last helper compiled on first use
 GP_ONE     = $80            ; bi_genpl: only when given one positional argument
 
 ; Per builtin: where a call with a generator among its positional
@@ -699,6 +702,7 @@ bi_genpl:
         .byte 0, 0                                                  ; <ht>, <objhash>
         .byte 0, 0                                                  ; <excinit>, <excstr>
         .byte 0, 0, 0                                               ; <keystr>, format, ascii
+        .byte 0, 0, 0, 0                                            ; <objfmt>, <asc>, <pmm>, <fsplit>
         .assert * - bi_genpl = BI_N, "a builtin without its generator entry"
         .assert BI_ZIP = 18 && BI_FROMKEYS = 39, "bi_genpl's order"
 
@@ -1090,6 +1094,7 @@ gl_dflt:
         .byte 0, 0, 0           ; <hash>, <hfind>, <hop>
         .byte 0, 0              ; <hmap>, <hset>
         .byte 0                 ; <raise>
+        .byte 0, 0, 0           ; <pmod>, <pformat>, <ascii>
         .assert * - gl_dflt = PL_LAST + 1 - PL_VIA, "a generator helper without its defaults"
         .assert PL_ENUM - PL_VIA = 7 && PL_ZIP - PL_VIA = 8, "gl_dflt's order"
 

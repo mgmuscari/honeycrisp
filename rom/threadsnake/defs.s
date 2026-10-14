@@ -96,6 +96,7 @@ RS_CALL    = $0100
 RS_METH    = $0200            ; + J_*: a method called by name (T4 U12)
 RS_SMETH   = $0400            ; + J_*: a set's many-key ones (U14b: set.update
                                 ; and dict.update are two records)
+RS_FMT     = $0500            ; str % args (T5 U5): <pmod>
 RS_HMETH   = $0300            ; + J_*: a dict's or set's (U14: list.remove
                                 ; and set.remove are two records)
 cp_subat   = $032A56        ; where the compiler emitted its last SUBSCR
@@ -140,13 +141,9 @@ pr_end     = pr_sep + 4             ; the default)
 hd_src     = pr_end + 4             ; hash.s hd_merge: its source argument (bytes)
 nm_xname   = hd_src + 2             ; the name index of "__name__"
 cp_attrat  = nm_xname + 2           ; where the compiler emitted its last LOAD_ATTR
-ss_st      = cp_attrat + 2          ; strings.s: a search's start,
-ss_en      = ss_st + 2              ; its end,
-ss_n       = ss_en + 2              ; and a count
-ss_pc      = ss_n + 2               ; ss_poll's countdown
-tc_fn      = ss_pc + 2              ; vm.s: a builtin's tail call: the function
+tc_fn      = cp_attrat + 2          ; vm.s: a builtin's tail call: the function
                                     ; vm_done calls instead of pushing r0 (0: none)
-PL_N       = 48                      ; the prelude's functions (prelude.s),
+PL_N       = 51                      ; the prelude's functions (prelude.s),
 pl_tab     = tc_fn + 4              ; registered at boot, and pythia.s's
                                     ; roots after them (all: gc.s)
                                     ; (the sort's state, cp_kr0 .. ca_top:
@@ -299,13 +296,29 @@ ts_mbank   = cn_first + 2           ; repl.s ts_raise: the bank its message
 fr_knext   = ts_mbank + 2           ; vm_push: the kind (FRK_*) its caller
                                     ; waits with, written once the push has
                                     ; succeeded (#14.1; 0: none)
-cp_docat   = fr_knext + 2           ; compiler.s: where the docstring of the
+cp_docix   = fr_knext + 2           ; compiler.s: per unit, a function's
+                                    ; docstring's constant + 1 (0: none), for
+                                    ; its __doc__
+; (T5 U5: moved to the gap past the indentation stack, $03A0D0 on, for
+; the prelude's new functions: ss_*, cp_docat, cp_doclv, cl_epoch)
+ss_st      = $03A0D0                ; strings.s: a search's start,
+ss_en      = ss_st + 2              ; its end,
+ss_n       = ss_en + 2              ; and a count
+ss_pc      = ss_n + 2               ; ss_poll's countdown
+cp_docat   = ss_pc + 2              ; compiler.s: where the docstring of the
                                     ; def or class body begun last would start
-cp_doclv   = cp_docat + 2           ; and its unit (cp_lvl; $FFFF: none); per
-cp_docix   = cp_doclv + 2           ; unit, a function's docstring's constant
-                                    ; + 1 (0: none), for its __doc__
-cl_epoch   = cp_docix + LN_UNITS*2  ; classes.s: bumped by every write to a
+cp_doclv   = cp_docat + 2           ; and its unit (cp_lvl; $FFFF: none)
+cl_epoch   = cp_doclv + 2           ; classes.s: bumped by every write to a
                                     ; class's namespace (#15.2; never 0)
+fm_pm      = cl_epoch + 2           ; format.s (U5): str % args's pass: 0 the
+                                    ; str, 1 collect what needs str()/repr()
+                                    ; (fm_pl: a list), 2 take those strs
+                                    ; (fm_pl, from fm_pk); str.format's: 3
+                                    ; split its fields (<fsplit>: fm_pl)
+fm_pl      = fm_pm + 2              ; (4)
+fm_pk      = fm_pl + 4
+fm_lit     = fm_pk + 2              ; <fsplit>: where the literal starts
+        .assert lx_indents + (LX_MAX_INDENT+1)*2 <= ss_st && fm_lit + 2 <= cp_units, "the moved state and the indentation stack"
 dn_skip    = $03A860                ; (T4's dunder state: in the gap below
                                     ; gc_work, the state block above being
                                     ; full) dunders.s: BINARY runs natively once
@@ -415,7 +428,7 @@ FM_ZERO    = $10                    ; 0
 FM_MINUS   = $20                    ; a spec's - (an int's default; a str's error)
 FM_Z       = $40                    ; z
 FM_FILLS   = $80                    ; a fill was given (then 0 is the width's)
-TS_STATE_END = cl_epoch + 2
+TS_STATE_END = cp_docix + LN_UNITS*2
         .assert mt_grid + MR_ROWS*MT_NAMES <= cp_kwtop, "the method grid runs into cp_kwn"
         .assert TS_STATE_END <= nm_text, "Tier 1's state runs into the name text"
         .assert nm_next + NM_MAX*2 <= lx_tok0, "the name chains run into Tier 1's state"
@@ -726,6 +739,13 @@ FRK_GETI   = 26             ; SUBSCR's __getitem__, STORE_SUBSCR's
 FRK_SETI   = 27             ; __setitem__ and DELETE_SUBSCR's __delitem__
 FRK_DELI   = 28             ; (each 1 long)
 FRK_WEXIT  = 30             ; WITH_EXIT's __exit__ (U16: dunders.s dn_wexit)
+FRK_CVS    = 31             ; T5 U5 (format.s fm_kret): CONVERT's __str__,
+FRK_CVR    = 32             ; its __repr__, and !a's (escaped after);
+FRK_CVA    = 33
+FRK_FMT    = 34             ; FORMAT's __format__, and its __str__ for
+FRK_FMTS   = 35             ; object's with an empty spec (each 2 long);
+FRK_FMTC   = 36             ; format()'s __format__, ascii()'s __repr__
+FRK_ASCC   = 37             ; (a call, OPL_CALL long)
 FRK_POP    = 29             ; gen_opcall's: the op is done, what came
                             ; back is dropped (STORE_SUBSCR, DELETE_SUBSCR
                             ; on a dict, U14)
@@ -832,7 +852,7 @@ KW_DEL     = 30
 KW_YIELD   = 31
 KW_NONLOCAL = 32
 KW_N       = 35             ; every Python keyword is reserved
-BI_N       = 81             ; builtins, named after the keywords
+BI_N       = 85             ; builtins, named after the keywords
 ; builtins that are also types (isinstance, <class '...'>)
 BI_PRINT   = 0              ; (U9: its restart record)
 BI_STR     = 2
@@ -886,6 +906,12 @@ BI_EXCSTR  = 77             ; and __str__, through super() (U15: exc.s)
 BI_KEYSTR  = 78             ; <keystr>: KeyError's own __str__ (T5 U1)
 BI_FORMAT  = 79             ; format() (T5 U2: format.s)
 BI_ASCII   = 80             ; ascii() (T5 U4)
+BI_OBJFMT  = 81             ; <objfmt>: object.__format__ (T5 U5)
+BI_ASC     = 82             ; <asc>(s): s with bytes past $7F as \xNN
+BI_PMM     = 83             ; <pmm>(mode, f, v, strs): str % v's native
+                            ; passes for <pmod> (format.s fm_mod)
+BI_FSPLIT  = 84             ; <fsplit>(s): str.format's fields, parsed,
+                            ; for <pformat>
 C_TYPEX    = $0800          ; any other type (NoneType, function, an
                             ; iterator's...) is C_TYPEX + 4 * its TX_* code
 C_EXC      = $0A00          ; exception class k (exc.s EX_*) is C_EXC + 4k
@@ -1016,7 +1042,8 @@ DN_DELITEM = DN_SETITEM + 1
 DN_CALL    = DN_DELITEM + 1
 DN_REVERSED = DN_CALL + 1   ; __reversed__ (#45.2)
 DN_HASH    = DN_REVERSED + 1 ; __hash__ (U14)
-DN_N       = DN_HASH + 1 - CN_N ; (NotImplemented's name included)
+DN_FORMAT  = DN_HASH + 1    ; __format__ (T5 U5)
+DN_N       = DN_FORMAT + 1 - CN_N ; (NotImplemented's name included)
 ; the attribute names exceptions have (ex_anames)
 EA_ARGS    = 0
 EA_VALUE   = 1

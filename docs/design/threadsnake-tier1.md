@@ -2290,6 +2290,46 @@ frames:
     instance attribute and a `__getitem__` in a field, a property in
     `{0.p}`); `format_dunder_errors.py`.
   - ROM: `$FC` +1.2K, `$FD` +1.5K (prelude source), `$FE` +60.
+  - **As built:**
+    - **Path 1 at CONVERT and FORMAT** (`fm_opconv`, `fm_opfmt`): an
+      instance's `__str__`/`__repr__`/`__format__` frame on the op's
+      own cells (`dn_up1`, or `fm_go2`'s `[f x spec]`), kinds FRK_CVS,
+      FRK_CVR, FRK_CVA, FRK_FMT and FRK_FMTS (FORMAT 0 gets a `''` spec
+      pushed for `__format__`; object's empty spec drops it and runs
+      `__str__`). `fm_kret` (from `dn_u11ret`) checks the str, escapes
+      for `!a`, pushes; a non-str is CPython's TypeError at the op. An
+      instance with neither dunder prints natively.
+    - **Path 1 at `format()` and `ascii()`**: tail calls. `format()`'s
+      `__format__` takes both arguments (vm_tail keeps the arguments
+      the builtin left when r0 is 0: `''` is written for a missing
+      spec); FRK_FMTC, FRK_ASCC.
+    - **Held by pins, not by the lint (#15.1):** an instance at the top
+      of FORMAT or CONVERT never reaches an exit the graph sees, so
+      `format_dunder.py` and `format_dunder_errors.py` hold path 1.
+    - **Path 2:** records RS_FMT (`%` → `<pmod>`), RS_METH+J_FORMAT
+      (`<pformat>`), RS_CALL+BI_FORMAT and OP_CONVERT+1/OP_FORMAT+1
+      (`<strc>`, which now takes and drops a spec), RS_CALL+BI_ASCII and
+      CONVERT's `!a` (`<ascii>`). dn_redirect's CONVERT/FORMAT branch
+      runs the function in the op's place, past it (the result is the
+      op's: no REDO needed).
+    - **`<pmod>` holds no copy of `%`:** `<pmm>`, two passes of the
+      native `fm_mod` (fm_pm): the first collects each `%s`/`%r`/`%a`'s
+      value, the second takes their strs (computed in bytecode by
+      `str()`, `repr()`, `ascii()`), so every width, flag and error is
+      the native code's. `<pformat>` walks `<fsplit>`'s fields (the
+      native parser in a split mode) and does lookups, conversions and
+      nested specs in bytecode, through `format()`.
+    - `object.__format__` is `<objfmt>` (dn_objattr), so
+      `super().__format__(spec)` works. `__format__` is DN_FORMAT.
+    - (NOPL format) narrows to `%` looking a key up in an instance
+      mapping (`percent_inst_dev.py`).
+    - A U1 bug found here: `%`'s instance mapping test lost the mapping
+      across `dn_findt` (fm_dict got the class); `fm_dfind` keeps it.
+    - The bank-$03 state block had no room for three PL slots: ss_*,
+      cp_docat, cp_doclv and cl_epoch moved to the gap past the
+      indentation stack ($03A0D0, asserted).
+    - ROM: `$FC` +1,913, `$FD` +1,819 (the drivers' source), `$FE` +104
+      (T5's `$FC`: 9,331, under #7's 10.5K).
 - **U6. Limits, torture, deviations.**
   - The T5 corpus under torture; frame budgets set where a test needs
     one, each with its reason.

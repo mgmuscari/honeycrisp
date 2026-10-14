@@ -480,6 +480,7 @@ mod tests {
             ("cx_add", "ht_find", "a keyword's name: str_t0 has checked it is a str"),
             ("cx_add", "ts_print_repr", "TypeError's message: the str name (TSF_ERRMSG)"),
             ("bi_objrepr", "bi_repr_l", "object.__repr__: pr_nofr (never the class's __repr__)"),
+            ("bi_fsplit", "fm_render", "<fsplit> splits (fm_pm 3): fm_render1 goes to fm_split1, never to a lookup or a value (T5 U5)"),
             ("bi_keystr", "bi_str_l", "KeyError.__str__ and BaseException.__str__: pr_nofr (never the class's __str__, U15)"),
             ("bi_excstr", "ts_str_l", "BaseException.__str__ of one argument: str(args[0]), pr_nofr (T5 U1)"),
             ("bi_delattr", "ht_del_l", "an instance's __dict__ by a str name"),
@@ -536,13 +537,21 @@ mod tests {
             ("arith", "PL_MAX", &["bxv_max"]),
             ("repr", "PL_ECHO", &["op_print_expr"]),
             ("repr", "PL_PRINT", &["bi_print"]),
-            ("repr", "PL_STRC", &["bi_str", "bi_repr", "bxv_objstr"]),
-            // str % args and format() with an instance to print (until T5 U5)
-            ("repr", "NOPL format", &["op_binary", "bxv_format", "sxv_format", "op_convert", "op_format", "bxv_ascii"]),
-            // str.format's field lookups: a dict's keys, an instance's items (until T5 U5)
-            ("eq", "NOPL format", &["sxv_format"]),
-            ("hash", "NOPL format", &["sxv_format"]),
-            ("item", "NOPL format", &["sxv_format"]),
+            ("repr", "PL_STRC", &["bi_str", "bi_repr", "bxv_objstr", "bxv_format", "op_convert", "op_format", "bxv_objfmt"]),
+            // (T5 U5) str % args, str.format, and a container holding an
+            // instance at format(), ascii(), CONVERT and FORMAT
+            ("repr", "PL_PMOD", &["op_binary"]),
+            ("repr", "PL_PFORMAT", &["sxv_format"]),
+            ("repr", "PL_ASCII", &["bxv_ascii"]),
+            ("eq", "PL_PFORMAT", &["sxv_format"]),
+            ("hash", "PL_PFORMAT", &["sxv_format"]),
+            ("item", "PL_PFORMAT", &["sxv_format"]),
+            // <pmod>'s own passes (<pmm>): a mapping that is an instance, or
+            // an instance key it meets, is loud (a %s value is collected,
+            // never printed: the graph can't tell)
+            ("repr", "NOPL format", &["bxv_pmm"]),
+            ("eq", "NOPL format", &["bxv_pmm"]),
+            ("hash", "NOPL format", &["bxv_pmm"]),
             ("truth", "FRK_TRB1", &["op_not"]),
             ("truth", "FRK_TRB3", &["op_pop_jump_if_false", "op_jump_if_false_or_pop", "op_jump_if_true_or_pop"]),
             ("truth", "PL_ANY", &["bxv_any"]),
@@ -717,6 +726,8 @@ mod tests {
             ("ex_methattr", 1, "BaseException's methods, for an exception alone"),
             ("bi_excinit", 1, "BaseException.__init__'s self must be an exception"),
             ("fm_isinst", 2, "str.format's lookups: an instance and an exception of a class's own both go to @f; a builtin one is looked up natively (T5 U3)"),
+            ("fm_inst", 2, "the predicate itself (T5 U5)"),
+            ("fm_strdn", 1, "an exception's BaseException str stands before its __repr__, as dn_strof's (T5 U5)"),
             ("fm_value", 2, "format(): an instance and an exception of a class's own both go to @inst; a builtin one is object's (T5 U2)"),
             ("bi_excstr", 1, "BaseException.__str__'s args[0] is an exception's, a class's own too (T5 U1)"),
             ("ex_inst", 1, "raise: an exception is raised as it is"),

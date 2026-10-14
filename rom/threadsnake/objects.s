@@ -357,6 +357,7 @@ bi_names:
         .byte 6,"<rset>", 8,"callable", 4,"<ht>", 9,"<objhash>"
         .byte 9,"<excinit>", 8,"<excstr>"
         .byte 8,"<keystr>", 6,"format", 5,"ascii"
+        .byte 8,"<objfmt>", 5,"<asc>", 5,"<pmm>", 8,"<fsplit>"
 ; ...then the names of methods and of the attributes and keyword arguments
 ; builtins know (methods.s: MT_FIRST + j is the j-th).
 mt_names:

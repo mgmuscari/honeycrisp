@@ -374,8 +374,15 @@ fm_dput: pha
 ; PyUnicode_Format. vm.s op_binary calls it before any instance's
 ; dunder: CPython tries str.__mod__ first.
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
-fm_mod: lda #$0000              ; (no restart record yet: U5)
+fm_mod: lda f:fm_pm              ; restartable (U5: <pmod> in bytecode),
+        bne @nrec               ; unless <pmm>'s own passes
+        lda #RS_FMT
+        ldx #0
+        jsl rs_set_l
+        bra @rec
+@nrec:  lda #$0000
         sta f:rs_op
+@rec:   lda #$0000
         sta f:fm_i
         lda t0
         sta f:fm_s
@@ -417,11 +424,13 @@ fm_mod: lda #$0000              ; (no restart record yet: U5)
         beq @dict
         cmp #TY_RANGE
         beq @dict
-        jsr dn_icls             ; (an instance: its class's, dunders.s)
+        lda #DN_GETITEM-DN_FWD  ; (an instance: its class's, dunders.s;
+        jsr fm_dfind            ; t0 = it, kept)
         bcc @open
-        lda #DN_GETITEM-DN_FWD
-        jsr dn_findt
-        bcc @open
+        lda t0
+        sta t1
+        lda t0+2
+        sta t1+2
 @dict:  lda t1
         sta f:fm_dict
         lda t1+2
@@ -454,7 +463,15 @@ fm_mod: lda #$0000              ; (no restart record yet: U5)
 @done:  lda ts_flags
         and #$FFFF-TSF_CAPTURE
         sta ts_flags
+        lda f:fm_pm             ; (<pmm>'s collecting: its list)
+        cmp #1
+        beq @list
         jsl ts_str_cap_l
+        rts
+@list:  lda f:fm_pl
+        sta r0
+        lda f:fm_pl+2
+        sta r0+2
         rts
 @spec:  pha
         lda #$0000
@@ -561,15 +578,27 @@ fm_flbit: .byte FM_LEFT, 0, FM_PLUS, 0, FM_SPACE, 0, FM_ALT, 0, FM_ZERO
 ; past $7F as \xNN already, so %a's escaping has nothing left to do).
 ; Precision cuts it; then the padding.
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
-fm_s_s: jsr fm_pstr
+fm_s_s: lda #'s'
+        bra fm_sconv
+fm_s_r: lda f:fm_ch
+fm_sconv:
+        pha
+        jsr fm_pstr
         lda cap_n
         sta f:fm_mark
+        lda 1,s
+        jsr fm_pmval            ; (<pmm>'s passes)
+        pla
+        bcc @nat
+        lda f:fm_pm
+        cmp #1
+        bne fm_cut
+        rts
+@nat:   cmp #'s'
+        bne @r
         jsl ts_print_value_l
         bra fm_cut
-fm_s_r: jsr fm_pstr
-        lda cap_n
-        sta f:fm_mark
-        jsl ts_print_repr_l
+@r:     jsl ts_print_repr_l
 fm_cut: lda f:fm_prec
         cmp #$FFFF
         beq @pad
@@ -1329,6 +1358,14 @@ bi_format:
         sta f:fm_sn
 @one:   lda #0
         jsr fc_arg
+        jsr fm_fmtinst          ; an instance: its __format__ (path 1)
+        bcc @nat
+        rts
+@nat:   lda #RS_CALL+BI_FORMAT  ; (a container holding one: <strc>)
+        ldx #2
+        jsl rs_set_l
+        lda #0
+        jsr fc_arg
         stz cap_n
         lda ts_flags
         ora #TSF_CAPTURE
@@ -1349,8 +1386,10 @@ bi_format:
 ; fields, and formatted (fm_value). Built whole in the capture.
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 sx_format:
-        lda #$0000              ; (no restart record yet: U5)
-        sta f:rs_op
+        lda #RS_METH+J_FORMAT   ; restartable (U5: <pformat> in bytecode)
+        ldx #2
+        jsl rs_set_l
+        lda #$0000
         sta f:fm_mode
         sta f:fm_auto
         sta f:fm_i
@@ -1561,7 +1600,11 @@ fm_field:
 ; conversion's str formatted as a str's, or the object by fm_value.
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 fm_render1:
-        jsr fm_object           ; t0, held
+        lda f:fm_pm             ; (<fsplit>'s: the field as a tuple)
+        cmp #3
+        bne @r
+        jmp fm_split1
+@r:     jsr fm_object           ; t0, held
         lda cap_n
         pha                     ; 1,s: where its piece starts
         lda f:fm_cv
@@ -2104,7 +2147,27 @@ bi_ascii:
         jml ts_raise_fc_l
 @one:   lda #0
         jsr fc_arg
-        jsr fm_isinst
+        jsr fm_inst             ; an instance: its __repr__, tail-called,
+        bcc @nat                ; escaped after (FRK_ASCC)
+        lda #DN_REPR-DN_FWD
+        jsr fm_dfind
+        bcc @nat
+        lda r0
+        sta f:tc_fn
+        lda r0+2
+        sta f:tc_fn+2
+        lda t0
+        sta r0
+        lda t0+2
+        sta r0+2
+        lda #FRK_ASCC
+        sta f:fr_knext
+        rts
+@nat:   lda #RS_CALL+BI_ASCII   ; (a container holding one: <ascii>)
+        ldx #2
+        jsl rs_set_l
+        lda #0
+        jsr fc_arg
         jsr fm_open
         jsl ts_print_repr_l
         jmp fm_close
@@ -2149,25 +2212,45 @@ fm_opconv:
         ldy #1
         lda [vm_ip],y
         and #$00FF
-        pha
+        sta f:fm_cv
         cmp #'s'
         bne @conv
         jsr fc_str_t0
         bcc @conv
-        pla
         lda t0
         sta r0
         lda t0+2
         sta r0+2
         lda #4
-        bra fm_drop
-@conv:  jsr fm_isinst           ; (an instance's __str__, __repr__: U5)
-        jsr fm_open
+        jmp fm_drop
+@conv:  jsr fm_inst             ; an instance: its dunder's frame (path 1)
+        bcc @nat
+        lda f:fm_cv
+        cmp #'s'
+        bne @r
+        lda #FRK_CVS
+        jsr fm_strdn
+        bcc @nat
+        jmp fm_go1
+@r:     ldx #FRK_CVR
+        cmp #'r'
+        beq @rk
+        ldx #FRK_CVA
+@rk:    phx
+        lda #DN_REPR-DN_FWD
+        jsr fm_dfind
         pla
+        bcc @nat
+        jmp fm_go1
+@nat:   lda #OP_CONVERT+1       ; (a container holding one: <strc>,
+        ldx #0                  ; <ascii>, dn_redirect)
+        jsl rs_set_l
+        jsr fm_open
+        lda f:fm_cv
         jsr fm_conv
         jsr fm_close
         lda #4
-        bra fm_drop
+        jmp fm_drop
 
 ; FORMAT 0: r0 = format(the top); FORMAT 1: format(the cell under the
 ; top, the top its spec: a str). They go off the stack. A str with no
@@ -2203,8 +2286,55 @@ fm_opfmt:
         sta r0
         lda t0+2
         sta r0+2
+        brl @drop
+@fmt:   jsr fm_inst             ; an instance: its __format__'s frame
+        bcc @nat                ; (path 1)
+        lda #DN_FORMAT-DN_FWD
+        jsr fm_dfind
+        bcc @obj
+        ldy #1
+        lda [vm_ip],y
+        and #$00FF
+        bne @two
+        lda #0                  ; (FORMAT 0: its spec '')
+        jsl str_new_l
+        lda p0
+        sta [vm_sp]
+        ldy #2
+        lda p0+2
+        sta [vm_sp],y
+        lda vm_sp
+        clc
+        adc #4
+        sta vm_sp
+@two:   lda #FRK_FMT
+        jmp fm_go2
+@obj:   lda f:fm_sn             ; object's: '' is str(x), its __str__'s
+        beq @str                ; frame (the spec gone); else TypeError
+        lda #fm_mobject & $FFFF
+        jmp fm_raise
+@str:   lda #FRK_FMTS
+        jsr fm_strdn
+        bcc @plain
+        pha
+        ldy #1
+        lda [vm_ip],y
+        and #$00FF
+        beq @one
+        lda vm_sp
+        sec
+        sbc #4
+        sta vm_sp
+@one:   pla
+        jmp fm_go1
+@plain: jsr fm_open             ; (neither: natively)
+        jsl ts_print_value_l
+        jsr fm_close
         bra @drop
-@fmt:   jsr fm_open
+@nat:   lda #OP_FORMAT+1        ; (a container holding one: <strc>)
+        ldx #0
+        jsl rs_set_l
+        jsr fm_open
         jsr fm_value
         jsr fm_close
 @drop:  ldy #1                  ; one cell, or two
@@ -2219,6 +2349,7 @@ fm_drop: eor #$FFFF
         sec
         adc vm_sp
         sta vm_sp
+        clc
         rts
 
 ; BUILD_STRING n: r0 = the n strs on top joined, and off the stack.
@@ -2312,6 +2443,621 @@ fm_opbstr:
         lda vm_sp+2
         sta p1+2
         rts
+
+; ---- instances (U5) -----------------------------------------------------------------
+
+; Carry set when t0 is an instance (or an exception of a class's own).
+; Entry A16 I16; exit A16 I16. A, Y, p2 clobbered.
+fm_inst: jsl ts_type_l
+        cmp #TY_INST
+        beq @y
+        cmp #TY_EXC
+        bne @n
+        ldy #EX_CLASS+2
+        lda [p2],y
+        bne @y
+@n:     clc
+        rts
+@y:     sec
+        rts
+
+; Carry set and r0 = the dunder A (DN_FWD + A) of the instance t0's
+; class; carry clear when t0 is no instance or its class has none. t0
+; kept.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers and t0
+; clobbered.
+fm_dfind:
+        pha
+        lda t0+2
+        pha
+        lda t0
+        pha
+        jsr dn_icls
+        bcc @no
+        lda 5,s
+        jsr dn_findt
+@no:    pla
+        sta t0
+        pla
+        sta t0+2
+        pla
+        rts
+
+; What str() of the instance t0 runs: carry set, r0 = its __str__ (A =
+; the kind given), else, unless it is an exception (BaseException's str
+; stands), its __repr__ (A = FRK_CVR); carry clear: it prints natively.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers and t0
+; clobbered.
+fm_strdn:
+        pha
+        lda #DN_STR-DN_FWD
+        jsr fm_dfind
+        bcs @s
+        jsl ts_type_l
+        cmp #TY_EXC
+        beq @no
+        lda #DN_REPR-DN_FWD
+        jsr fm_dfind
+        bcc @no
+        pla
+        lda #FRK_CVR
+        sec
+        rts
+@s:     pla
+        sec
+        rts
+@no:    pla
+        clc
+        rts
+
+; Path 1 at CONVERT or FORMAT (2 long): the dunder r0's frame on [x]
+; (fm_go1) or [x spec] (fm_go2), kind A; carry set for vm_push.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+fm_go1: sta f:fr_knext
+        jsr dn_code
+        jsr dn_up1
+        bra fm_go
+fm_go2: sta f:fr_knext
+        jsr dn_code
+        lda #2                  ; [x spec] -> [f x spec]
+        sta bi_argc
+        lda vm_sp+2
+        sta bi_args+2
+        sta f:bi_base+2
+        sta p2+2
+        lda vm_sp
+        sec
+        sbc #8
+        sta p2
+        sta f:bi_base
+        ldy #6
+@up:    lda [p2],y
+        iny
+        iny
+        iny
+        iny
+        sta [p2],y
+        dey
+        dey
+        dey
+        dey
+        dey
+        dey
+        bpl @up
+        lda t2
+        sta [p2]
+        ldy #2
+        lda t2+2
+        sta [p2],y
+        lda p2
+        clc
+        adc #4
+        sta bi_args
+        lda vm_sp
+        clc
+        adc #4
+        sta vm_sp
+fm_go:  inc vm_ip
+        inc vm_ip
+        sec
+        rts
+
+; dn_ret's for the kinds above (X; t0 = the dunder's result): a str in
+; the op's (or the call's) place, !a's and ascii()'s escaped; anything
+; else is CPython's TypeError, at the op.
+; Entry A16 I16; exit A16 I16, carry clear.
+fm_kret:
+        phx
+        jsl ts_type_l
+        plx
+        cmp #TY_STR
+        bne @bad
+        cpx #FRK_CVA
+        beq @esc
+        cpx #FRK_ASCC
+        bne @push
+@esc:   jsr fm_esc
+@push:  jmp dn_pusht0
+@bad:   lda vm_ip               ; (the op's start: every kind's op, and the
+        dec a                   ; calls, are 2 long)
+        dec a
+        sta vm_ip
+        lda t0
+        sta err_a
+        lda t0+2
+        sta err_a+2
+        txa
+        ldx #ec_strret & $FFFF
+        cmp #FRK_CVS
+        beq @r
+        cmp #FRK_FMTS
+        beq @r
+        ldx #ec_fmtret & $FFFF
+        cmp #FRK_FMT
+        beq @r
+        cmp #FRK_FMTC
+        beq @r
+        ldx #ec_reprret & $FFFF
+@r:     jml ts_raise_fc_l
+        .assert OPL_CALL = 2, "fm_kret: a call is as long as CONVERT and FORMAT"
+
+; t0 = the str t0 with every byte past $7F as \xNN (ascii()'s), a new
+; str when there is one.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+fm_esc: lda t0
+        sta p2
+        lda t0+2
+        sta p2+2
+        ldy #4
+        lda [p2],y
+        sta m1                  ; its length
+        stz m0                  ; the bytes to escape
+        ldy #6
+        ldx m1
+@cnt:   beq @cx
+        lda [p2],y
+        and #$0080
+        beq @c1
+        inc m0
+@c1:    iny
+        dex
+        bra @cnt
+@cx:    lda m0
+        bne @some
+        rts
+@some:  asl a                   ; 3 more each
+        adc m0
+        adc m1
+        pha
+        lda t0
+        sta p0
+        lda t0+2
+        sta p0+2
+        jsr fc_hold
+        pla
+        jsl str_new_l           ; p0: the new one
+        jsr fm_held             ; t0: the old
+        lda t0
+        sta p2
+        lda t0+2
+        sta p2+2
+        lda p0
+        sta t1
+        lda p0+2
+        sta t1+2
+        ldy #4
+        lda [p2],y
+        tax
+        ldy #6                  ; Y: from; m0: to (an offset)
+        lda #6
+        sta m0
+@cp:    cpx #$0000
+        beq @done
+        lda [p2],y
+        and #$00FF
+        cmp #$80
+        bcc @plain
+        pha
+        lda #'\\'
+        jsr @put
+        lda #'x'
+        jsr @put
+        lda 1,s
+        lsr a
+        lsr a
+        lsr a
+        lsr a
+        jsr @hex
+        pla
+        jsr @hex
+        bra @nx
+@plain: jsr @put
+@nx:    iny
+        dex
+        bra @cp
+@done:  jsr fc_drop
+        lda t1
+        sta t0
+        lda t1+2
+        sta t0+2
+        rts
+@hex:   and #$000F
+        cmp #10
+        bcc @d
+        adc #'a'-'0'-10-1
+@d:     adc #'0'
+@put:   phy
+        ldy m0
+        M8
+        sta [t1],y
+        M16
+        ply
+        inc m0
+        rts
+
+; format(x, spec) of an instance (bi_format's): its class's __format__,
+; tail-called with both (FRK_FMTC); without one, object's: '' is str(x),
+; anything else a TypeError. Carry clear: x is no instance.
+; Entry A16 I16, t0 = x; exit A16 I16. Everything but the VM registers
+; clobbered.
+fm_fmtinst:
+        jsr fm_inst
+        bcs @inst
+        rts
+@inst:  lda #DN_FORMAT-DN_FWD
+        jsr fm_dfind
+        bcc @obj
+        lda r0
+        sta f:tc_fn
+        lda r0+2
+        sta f:tc_fn+2
+        lda bi_argc             ; the spec: as given, or ''
+        cmp #2
+        beq @two
+        lda #0
+        jsl str_new_l
+        bra @put
+@two:   lda #1
+        jsr fc_arg
+        lda t0
+        sta p0
+        lda t0+2
+        sta p0+2
+@put:   lda #0
+        jsr fc_arg              ; t0: x
+        lda f:bi_base           ; [f x spec] in the call's place
+        sta p2
+        lda f:bi_base+2
+        sta p2+2
+        ldy #4
+        lda t0
+        sta [p2],y
+        iny
+        iny
+        lda t0+2
+        sta [p2],y
+        iny
+        iny
+        lda p0
+        sta [p2],y
+        iny
+        iny
+        lda p0+2
+        sta [p2],y
+        lda p2
+        clc
+        adc #12
+        sta vm_sp
+        stz r0                  ; (r0 0: vm_tail keeps the arguments)
+        stz r0+2
+        lda #FRK_FMTC
+        sta f:fr_knext
+        sec
+        rts
+@obj:   jmp fm_objfmt
+; object.__format__(t0, the spec fm_sp/fm_sn): '' is str(t0), as str()
+; does it (bi_args[0] is t0); anything else a TypeError. Carry set.
+fm_objfmt:
+        lda f:fm_sn
+        beq @str
+        lda #fm_mobject & $FFFF
+        jmp fm_raise
+@str:   lda #1
+        sta bi_argc
+        jsl bi_str_l
+        sec
+        rts
+
+; <objfmt>: object.__format__(self, spec): '' is str(self), anything
+; else a TypeError.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+bi_objfmt:
+        lda bi_argc
+        cmp #2
+        beq @two
+        dec a
+        sta err_n
+        ldx #ec_objfmtn & $FFFF
+        jml ts_raise_fc_l
+@two:   lda #1
+        jsr fc_arg
+        jsr fc_str_t0
+        bcs @str
+        lda t0
+        sta err_a
+        lda t0+2
+        sta err_a+2
+        ldx #ec_objfmtarg & $FFFF
+        jml ts_raise_fc_l
+@str:   ldy #4
+        lda [p2],y
+        sta f:fm_sn
+        lda #0
+        jsr fc_arg
+        jmp fm_objfmt
+
+; <asc>(s): s escaped as ascii() escapes (<ascii>'s).
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+bi_asc: lda #0
+        jsr fc_arg
+        jsr fm_esc
+        lda t0
+        sta r0
+        lda t0+2
+        sta r0+2
+        rts
+
+; <pmm>(mode, f, v, strs): <pmod>'s two passes of str % v (fm_mod): mode
+; 0, a list of (x, ord(c)) for each %s, %r and %a's value; mode 1, the
+; str with strs's items, in order, for those.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+bi_pmm: lda #0
+        jsr fc_arg
+        lda t0
+        lsr a
+        inc a
+        sta f:fm_pm
+        cmp #1
+        bne @take
+        lda #4
+        jsl ls_new_l
+        lda p0
+        sta f:fm_pl
+        lda p0+2
+        sta f:fm_pl+2
+        jsr fc_hold
+        bra @go
+@take:  lda #3
+        jsr fc_arg
+        lda t0
+        sta f:fm_pl
+        lda t0+2
+        sta f:fm_pl+2
+        lda #0
+        sta f:fm_pk
+@go:    lda #2
+        jsr fc_arg
+        lda t0
+        sta t1
+        lda t0+2
+        sta t1+2
+        lda #1
+        jsr fc_arg
+        jsr fm_mod
+        lda f:fm_pm
+        cmp #1
+        bne @x
+        jsr fc_drop
+@x:     lda #0
+        sta f:fm_pm
+        rts
+
+; fm_mod's %s, %r, %a under <pmm> (A = the conversion, t0 the value):
+; collecting, (x, ord(c)) onto fm_pl; taking, the next str of fm_pl
+; printed (carry set). Carry clear: neither.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+fm_pmval:
+        tax
+        lda f:fm_pm
+        bne @pm
+        clc
+        rts
+@pm:    cmp #1
+        bne @take
+        phx
+        lda #2                  ; (x, ord(c))
+        jsl tp_new_l
+        ldy #8
+        lda t0
+        sta [p0],y
+        iny
+        iny
+        lda t0+2
+        sta [p0],y
+        iny
+        iny
+        pla
+        asl a
+        ora #$0001
+        sta [p0],y
+        iny
+        iny
+        lda #0
+        sta [p0],y
+        jsr fc_hold
+        lda p0
+        sta t1
+        lda p0+2
+        sta t1+2
+        lda f:fm_pl
+        sta p1
+        lda f:fm_pl+2
+        sta p1+2
+        jsl ls_append_l
+        jsr fc_drop
+        sec
+        rts
+@take:  lda f:fm_pl             ; strs[fm_pk] (a list: its cells at +8)
+        sta p2
+        lda f:fm_pl+2
+        sta p2+2
+        ldy #8
+        lda [p2],y
+        tax
+        ldy #10
+        lda [p2],y
+        sta p2+2
+        stx p2
+        lda f:fm_pk
+        inc a
+        sta f:fm_pk
+        asl a
+        asl a
+        tay
+        lda [p2],y
+        sta t0
+        iny
+        iny
+        lda [p2],y
+        sta t0+2
+        jsl ts_print_value_l
+        sec
+        rts
+
+; <fsplit>(s): str.format's fields, as CPython's formatter_parser finds
+; them (its errors too), for <pformat>: a list of (text, name, conversion,
+; spec): the text before each field, the field's name, its conversion
+; (a str of one, or None) and its spec ('' when none: as written, its
+; own fields not expanded); then (text, None, None, None) for the text
+; after the last, when there is some.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+bi_fsplit:
+        lda #0
+        jsr fc_arg
+        lda t0
+        sta f:fm_s
+        sta p2
+        lda t0+2
+        sta f:fm_s+2
+        sta p2+2
+        ldy #4
+        lda [p2],y
+        sta f:fm_e
+        lda #$0000
+        sta f:fm_i
+        sta f:fm_mode
+        sta f:rs_op
+        lda #2
+        sta f:fm_depth
+        lda #3
+        sta f:fm_pm
+        lda #4
+        jsl ls_new_l
+        lda p0
+        sta f:fm_pl
+        lda p0+2
+        sta f:fm_pl+2
+        jsr fc_hold
+        jsr fm_open
+        jsr fm_render
+        lda cap_n
+        beq @end
+        jsr fm_holdcap          ; (the text after the last field)
+        jsr fm_holdnone
+        jsr fm_holdnone
+        jsr fm_holdnone
+        jsr fm_tup4
+@end:   lda ts_flags
+        and #$FFFF-TSF_CAPTURE
+        sta ts_flags
+        lda #0
+        sta f:fm_pm
+        jsr fm_held
+        jsr fc_drop
+        lda t0
+        sta r0
+        lda t0+2
+        sta r0+2
+        rts
+
+; <fsplit>'s field (fm_render1's): (the text so far, its name, its
+; conversion, its spec) onto fm_pl; the capture emptied.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+fm_split1:
+        jsr fm_holdcap
+        lda f:fm_nhi            ; its name
+        sec
+        sbc f:fm_nlo
+        jsr fm_substr
+        jsr fc_hold
+        lda f:fm_cv             ; its conversion
+        beq @nc
+        lda #1
+        jsl str_new_l
+        lda f:fm_cv
+        ldy #6
+        M8
+        sta [p0],y
+        M16
+        jsr fc_hold
+        bra @spec
+@nc:    jsr fm_holdnone
+@spec:  lda f:fm_slo            ; its spec
+        and #$7FFF
+        beq @ns
+        sta f:fm_nlo
+        lda f:fm_shi
+        sec
+        sbc f:fm_nlo
+        bra @sp
+@ns:    lda #0
+@sp:    jsr fm_substr
+        jsr fc_hold
+; ...the four held, as a tuple, onto fm_pl.
+fm_tup4:
+        lda #4
+        jsl tp_new_l
+        lda f:gc_tmpn
+        sec
+        sbc #16
+        sta f:gc_tmpn
+        tax
+        ldy #8
+@c:     lda f:gc_tmp,x
+        sta [p0],y
+        inx
+        inx
+        iny
+        iny
+        cpy #24
+        bcc @c
+        jsr fc_hold
+        lda p0
+        sta t1
+        lda p0+2
+        sta t1+2
+        lda f:fm_pl
+        sta p1
+        lda f:fm_pl+2
+        sta p1+2
+        jsl ls_append_l
+        jmp fc_drop
+
+; Hold the capture's text as a new str, and empty the capture; hold None.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+fm_holdcap:
+        jsl ts_str_cap_l
+        stz cap_n
+        lda r0
+        sta p0
+        lda r0+2
+        sta p0+2
+        jmp fc_hold
+fm_holdnone:
+        lda #C_NONE
+        sta p0
+        stz p0+2
+        jmp fc_hold
 
 ; ---- errors with the conversion in them ------------------------------------------
 

@@ -552,15 +552,13 @@ under one of these lines. CPython calls the dunder in every case.
   an instance: `__contains__`'s for `in`, `__eq__`'s for a `!=` made
   from it, and `__exit__`'s for an exception in a `with` (U16): the
   SystemError.
-- (NOPL format) Until T5 U5 sends it to bytecode: `%` whose value an
-  instance's `__str__` or `__repr__` must print (`'%s' % P()`, a list of
-  them), or whose mapping is an instance (`'%(k)s' % G()`);
-  `format()` of an instance or of a container holding one; and
-  `str.format` whose field is such a value, or looks up an attribute or
-  an item of an instance (`'{0.x}'.format(P())`); and an f-string's
-  field, `ascii()` and the conversions of such a value, is the
-  SystemError, loud rather than wrong. Pinned by
-  `tests/threadsnake/percent_inst_dev.py`. (T5 U5 removes this line.)
+- (NOPL format) `str % args` whose mapping is an instance with
+  `__getitem__`, when the format looks a key up in it (`'%(k)s' % G()`;
+  `'abc' % G()` is fine), or a dict there whose key that collides is an
+  instance: the SystemError. Every other way
+  `%`, `str.format`, f-strings, `format()` and `ascii()` meet an
+  instance runs its code as CPython's (T5 U5). Pinned by
+  `tests/threadsnake/percent_inst_dev.py`.
 
 Pinned by `tests/threadsnake/nopl_hash_dev.py` and
 `tests/threadsnake/nopl_truth_dev.py`.

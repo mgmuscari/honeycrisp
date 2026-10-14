@@ -406,12 +406,16 @@ op_with_exit:
 
 ; CONVERT, FORMAT, BUILD_STRING (T5 U4): format.s's, which leaves the
 ; result in r0 and the operands off the stack (roots until then).
-op_convert:
+op_convert:                     ; (carry set: an instance's dunder's frame)
         jsl fm_opconv_l
+        bcs @f
         jmp vm_push_r0_2
+@f:     jmp vm_push
 op_format:
         jsl fm_opfmt_l
+        bcs @f
         jmp vm_push_r0_2
+@f:     jmp vm_push
 op_build_string:
         jsl fm_opbstr_l
         jmp vm_push_r0_3
@@ -1105,7 +1109,17 @@ vm_tail:
         sta bi_args
         lda p2+2
         sta bi_args+2
-        lda r0
+        lda r0                  ; (r0 0: the arguments as the builtin left
+        ora r0+2                ; them, up to vm_sp: format()'s, T5 U5)
+        bne @one
+        lda vm_sp
+        sec
+        sbc bi_args
+        lsr a
+        lsr a
+        sta bi_argc
+        bra @code
+@one:   lda r0
         sta [bi_args]
         lda r0+2
         sta [bi_args],y
@@ -1115,7 +1129,7 @@ vm_tail:
         clc
         adc #4
         sta vm_sp
-        ldy #4                  ; p1 = its code
+@code:  ldy #4                  ; p1 = its code
         lda [t0],y
         sta p1
         iny
