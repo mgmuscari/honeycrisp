@@ -698,7 +698,7 @@ bi_genpl:
         .byte 0, 0                                                  ; <rset>, callable
         .byte 0, 0                                                  ; <ht>, <objhash>
         .byte 0, 0                                                  ; <excinit>, <excstr>
-        .byte 0                                                     ; <keystr>
+        .byte 0, 0                                                  ; <keystr>, format
         .assert * - bi_genpl = BI_N, "a builtin without its generator entry"
         .assert BI_ZIP = 18 && BI_FROMKEYS = 39, "bi_genpl's order"
 

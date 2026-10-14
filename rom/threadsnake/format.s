@@ -95,8 +95,17 @@ fm_rev: tax
 
 ; ---- one piece's layout -----------------------------------------------------------
 
-; Pad the piece from fm_mark to fm_wid with spaces: on the right for -,
-; else on the left. A str's, %c's, and an int's without 0.
+; Put A characters of fm_fill into the capture at Y (fm_ins).
+; Entry A16 I16; exit A16 I16. A, X, Y, m0, m1 clobbered.
+fm_insf: pha
+        lda f:fm_fill
+        tax
+        pla
+        jmp fm_ins
+
+; Pad the piece from fm_mark to fm_wid with fm_fill, as fm_align says:
+; < after it, ^ the smaller half before and the rest after, anything
+; else before it.
 ; Entry A16 I16; exit A16 I16. A, X, Y, m0, m1 clobbered.
 fm_pad: lda cap_n
         sec
@@ -105,25 +114,62 @@ fm_pad: lda cap_n
         bcs @x
         eor #$FFFF
         sec
-        adc f:fm_wid            ; (how many)
-        ldx #' '
-        pha
-        lda f:fm_fl
-        and #FM_LEFT
-        beq @left
-        lda cap_n               ; (-: after it)
+        adc f:fm_wid
+        pha                     ; 1,s: how many
+        lda f:fm_align
+        cmp #'<'
+        beq @after
+        cmp #'^'
+        bne @before
+        lda 1,s
+        lsr a
+        pha                     ; 1,s: the half before
+        lda f:fm_mark
+        tay
+        lda 1,s
+        jsr fm_insf
+        pla
+        eor #$FFFF
+        sec
+        adc 1,s
+        sta 1,s
+@after: lda cap_n
         tay
         pla
-        jmp fm_ins
-@left:  lda f:fm_mark
+        jmp fm_insf
+@before: lda f:fm_mark
         tay
         pla
-        jmp fm_ins
+        jmp fm_insf
 @x:     rts
 
-; The int (or bool) cell t0 as %d, %x, %X or %o (fm_ch) lays it out:
-; its sign, # 's prefix, at least fm_prec digits, then padding to
-; fm_wid: zeros after the sign and prefix for 0 (unless -), else spaces.
+; %'s padding as a record: - on the right, else on the left; for an int,
+; 0 is zeros after the sign and prefix (fill '0', align '=').
+; Entry A16 I16; exit A16 I16. A clobbered.
+fm_pnum: lda f:fm_fl
+        and #FM_ZERO+FM_LEFT
+        cmp #FM_ZERO
+        bne fm_pstr
+        lda #'0'
+        sta f:fm_fill
+        lda #'='
+        bra fm_pal
+fm_pstr: lda #' '
+        sta f:fm_fill
+        lda f:fm_fl
+        and #FM_LEFT
+        beq @r
+        lda #'<'
+        bra fm_pal
+@r:     lda #'>'
+fm_pal: sta f:fm_align
+        rts
+
+; The int (or bool) cell t0 as fm_ch (d n b o x X) lays it out: its
+; sign, # 's prefix, its digits (grouped; at least fm_prec of them), then
+; the padding: for fill '0' and align '=', more digits, grouped as they
+; are (fm_digits); for another fill with '=', after the sign and prefix;
+; else fm_pad's.
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 fm_int: lda cap_n
         sta f:fm_mark
@@ -164,47 +210,65 @@ fm_int: lda cap_n
         beq @nsign
         lda #' '
 @sign:  jsr fm_putc
-@nsign: lda f:fm_ch             ; #: 0x, 0X, 0o
+@nsign: lda f:fm_fl             ; #: 0b, 0o, 0x, 0X
+        and #FM_ALT
+        beq @digits
+        lda f:fm_ch
         cmp #'d'
         beq @digits
-        lda f:fm_fl
-        and #FM_ALT
+        cmp #'n'
         beq @digits
         lda #'0'
         jsr fm_putc
         lda f:fm_ch
         jsr fm_putc
 @digits:
-        lda cap_n               ; where the digits start: the zeros' place
-        pha
+        lda cap_n
+        sta f:fm_dst
         jsr fm_digits
-        lda f:fm_fl             ; 0 (and not -): zeros after the prefix
-        and #FM_ZERO+FM_LEFT
-        cmp #FM_ZERO
-        bne @sp
+        lda f:fm_align
+        cmp #'='
+        bne @pad
+        lda f:fm_fill           ; (zeros: fm_digits's)
+        cmp #'0'
+        beq @x
         lda cap_n
         sec
         sbc f:fm_mark
         cmp f:fm_wid
-        bcs @sp
+        bcs @x
         eor #$FFFF
         sec
         adc f:fm_wid
-        ply
-        ldx #'0'
-        jmp fm_ins
-@sp:    pla
-        jmp fm_pad
+        pha
+        lda f:fm_dst
+        tay
+        pla
+        jmp fm_insf
+@pad:   jmp fm_pad
+@x:     rts
 
-; The digits of m0 (unsigned) in fm_ch's base, at least fm_prec of them
-; (zeros before): LSB first into the capture, then turned round. Base
-; 10 is int_dec's (dec_buf); 16 and 8 are shifted out.
+; The digits of m0 (unsigned) in fm_ch's base, LSB first into the
+; capture, then turned round: base 10 (d, n) is int_dec's (dec_buf, from
+; t0), 2, 8 and 16 are shifted out. A separator (fm_grp) goes between
+; groups of 3 (10) or 4; then zeros to fm_prec digits (%'s, ungrouped),
+; and for fill '0' with align '=', zeros (and separators) until the
+; piece is fm_wid long: a separator only ever stands before a digit.
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 fm_digits:
         lda cap_n
         pha                     ; 1,s: where they start
         lda f:fm_ch
+        ldx #3
         cmp #'d'
+        beq @g
+        cmp #'n'
+        beq @g
+        inx
+@g:     txa
+        sta f:fm_gw
+        sta f:fm_gn
+        cpx #3
         bne @pow2
         jsl int_dec_l           ; dec_buf: t0's digits, after a '-'
         ldx #$0000
@@ -222,10 +286,15 @@ fm_digits:
         lda f:dec_buf,x
         and #$00FF
         phy
-        jsr fm_putc
+        jsr fm_dput
         ply
         bra @dec
-@pow2:  ldx #3                  ; o: 3 bits a digit; x, X: 4
+@pow2:  ldx #1                  ; b: 1 bit a digit; o: 3; x, X: 4
+        ldy #$0001
+        lda f:fm_ch
+        cmp #'b'
+        beq @bits
+        ldx #3
         ldy #$0007
         cmp #'o'
         beq @bits
@@ -246,7 +315,7 @@ fm_digits:
         bra @p
 @l:     clc
         adc 1,s
-@p:     jsr fm_putc
+@p:     jsr fm_dput
         ldx m1
 @sh:    lsr m0+2
         ror m0
@@ -256,19 +325,48 @@ fm_digits:
         ora m0+2
         bne @d
         pla
-@prec:  lda f:fm_prec           ; then zeros, to the precision
+@prec:  lda f:fm_prec           ; zeros, to the precision (%'s)
         cmp #$FFFF
-        beq @rev
+        beq @zero
 @z:     lda cap_n
         sec
         sbc 1,s
         cmp f:fm_prec
+        bcs @zero
+        lda #'0'
+        jsr fm_dput
+        bra @z
+@zero:  lda f:fm_align          ; zeros, to the width
+        cmp #'='
+        bne @rev
+        lda f:fm_fill
+        cmp #'0'
+        bne @rev
+@zw:    lda cap_n
+        sec
+        sbc f:fm_mark
+        cmp f:fm_wid
         bcs @rev
         lda #'0'
-        jsr fm_putc
-        bra @z
+        jsr fm_dput
+        bra @zw
 @rev:   pla
         jmp fm_rev
+
+; Put the digit A (LSB first), after a separator when a group is full.
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+fm_dput: pha
+        lda f:fm_grp
+        beq @put
+        lda f:fm_gn
+        bne @dec
+        lda f:fm_grp
+        jsr fm_putc
+        lda f:fm_gw
+@dec:   dec a
+        sta f:fm_gn
+@put:   pla
+        jmp fm_putc
 
 ; ---- str % args ----------------------------------------------------------------
 
@@ -361,6 +459,7 @@ fm_mod: lda #$0000              ; (no restart record yet: U5)
 @spec:  pha
         lda #$0000
         sta f:fm_fl
+        sta f:fm_grp
         sta f:fm_wid
         dec a
         sta f:fm_prec
@@ -462,11 +561,13 @@ fm_flbit: .byte FM_LEFT, 0, FM_PLUS, 0, FM_SPACE, 0, FM_ALT, 0, FM_ZERO
 ; past $7F as \xNN already, so %a's escaping has nothing left to do).
 ; Precision cuts it; then the padding.
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
-fm_s_s: lda cap_n
+fm_s_s: jsr fm_pstr
+        lda cap_n
         sta f:fm_mark
         jsl ts_print_value_l
         bra fm_cut
-fm_s_r: lda cap_n
+fm_s_r: jsr fm_pstr
+        lda cap_n
         sta f:fm_mark
         jsl ts_print_repr_l
 fm_cut: lda f:fm_prec
@@ -485,19 +586,22 @@ fm_s_d: jsr fm_isint
         bcc @bad
         lda #'d'
         sta f:fm_ch
+        jsr fm_pnum
         jmp fm_int
 @bad:   lda #fm_mreal & $FFFF
         jmp fm_raise
 ; %x %X %o: the same, but its message.
 fm_s_x: jsr fm_isint
         bcc @bad
+        jsr fm_pnum
         jmp fm_int
 @bad:   lda #fm_mint & $FFFF
         jmp fm_raise
 
 ; %c: an int in 0..255 (chr()'s, a deviation past it) or a str of one
 ; character.
-fm_s_c: lda cap_n
+fm_s_c: jsr fm_pstr
+        lda cap_n
         sta f:fm_mark
         lda t0
         lsr a
@@ -513,12 +617,7 @@ fm_s_c: lda cap_n
         lda [p2],y
         and #$00FF
         bra @put
-@int:   lda t0+2                ; (0 .. 255: the cell's high word 0, its
-        bne @range              ; low below $200)
-        lda t0
-        cmp #$0200
-        bcs @range
-        lsr a
+@int:   jsr fm_cint
 @put:   jsr fm_putc
         jmp fm_pad
 @bad:   lda t0
@@ -532,6 +631,17 @@ fm_s_c: lda cap_n
         bra @put
 @nb:    ldx #ec_fmtchar & $FFFF
         jml ts_raise_fc_l
+
+; A = the int cell t0 as a character: 0 .. 255, chr()'s range (Strings
+; are bytes); OverflowError past it.
+; Entry A16 I16; exit A16 I16. X clobbered.
+fm_cint: lda t0+2                ; (0 .. 255: the cell's high word 0, its
+        bne @range              ; low below $200)
+        lda t0
+        cmp #$0200
+        bcs @range
+        lsr a
+        rts
 @range: ldx #ec_fmtcrange & $FFFF ; (below 0 or past 0x10FFFF: CPython's
         lda t0+2                ; words; between, chr()'s range: Strings
         bmi @neg                ; are bytes)
@@ -795,6 +905,425 @@ fm_key: lda f:fm_dict+2
 @inc:   ldx #ec_fmtkey & $FFFF
         jml ts_raise_fc_l
 
+; ---- the spec mini-language (U2) ---------------------------------------------------
+
+; Parse the spec at fm_sp (fm_sn characters) into the record, as
+; CPython's parse_internal_render_format_spec: [[fill]align][sign][z][#]
+; [0][width][grouping][.precision][type]. A = the type when none is
+; given: 'd' an int's (0 alone is then fill '0', align '='), 's' a str's
+; (0 alone is fill '0'). The grouping is checked against the type here;
+; the rest is the type's (fm_fint, fm_fstr).
+; Entry A16 I16; exit A16 I16. A, X, Y, p1, m0 clobbered.
+fm_spec:
+        sta f:fm_ch
+        lda #$0000
+        sta f:fm_fl
+        sta f:fm_wid
+        sta f:fm_align
+        sta f:fm_grp
+        dec a
+        sta f:fm_prec
+        lda #' '
+        sta f:fm_fill
+        lda f:fm_sp
+        sta p1
+        lda f:fm_sp+2
+        sta p1+2
+        ldy #1                  ; a fill, then an align
+        jsr @ch
+        jsr fm_isalign
+        bcc @a1
+        sta f:fm_align
+        ldy #0
+        jsr @ch
+        sta f:fm_fill
+        lda #FM_FILLS
+        sta f:fm_fl
+        ldy #2
+        bra @sign
+@a1:    ldy #0                  ; an align alone
+        jsr @ch
+        jsr fm_isalign
+        bcc @sign
+        sta f:fm_align
+        iny
+@sign:  jsr @ch
+        ldx #FM_PLUS
+        cmp #'+'
+        beq @sg
+        ldx #FM_SPACE
+        cmp #' '
+        beq @sg
+        ldx #FM_MINUS
+        cmp #'-'
+        bne @z
+@sg:    jsr @flag
+@z:     ldx #FM_Z
+        cmp #'z'
+        bne @alt
+        jsr @flag
+@alt:   ldx #FM_ALT
+        cmp #'#'
+        bne @zero
+        jsr @flag
+@zero:  cmp #'0'
+        bne @width
+        lda f:fm_fl
+        bit #FM_FILLS
+        bne @w0                 ; (a fill given: the 0 is the width's)
+        lda #'0'
+        sta f:fm_fill
+        lda f:fm_align
+        bne @z1
+        lda f:fm_ch
+        cmp #'s'
+        beq @z1
+        lda #'='
+        sta f:fm_align
+@z1:    iny
+@w0:    jsr @ch
+@width: jsr @num
+        sta f:fm_wid
+        jsr @ch
+        cmp #','
+        bne @us
+        sta f:fm_grp
+        iny
+        jsr @ch
+@us:    cmp #'_'
+        bne @cm
+        lda f:fm_grp
+        bne @both
+        lda #'_'
+        sta f:fm_grp
+        iny
+        jsr @ch
+@cm:    cmp #','
+        bne @dot
+        lda f:fm_grp
+        cmp #'_'
+        beq @both
+        lda #','
+@dot:   cmp #'.'
+        bne @type
+        iny
+        jsr @num
+        bcc @noprec
+        sta f:fm_prec
+@type:  tya                     ; what's left: one character, the type
+        eor #$FFFF
+        sec
+        adc f:fm_sn
+        beq @grp
+        cmp #1
+        bne @bad
+        jsr @ch
+        sta f:fm_ch
+@grp:   lda f:fm_grp            ; a grouping: d and the float types
+        beq @x                  ; take both, b o x X only '_'
+        lda f:fm_ch
+        ldx #fm_gtypes_n-2
+@gt:    cmp fm_gtypes,x
+        beq @gok
+        dex
+        dex
+        bpl @gt
+        bra @gbad
+@gok:   cpx #fm_g4*2
+        bcc @x
+        lda f:fm_grp
+        cmp #'_'
+        bne @gbad
+@x:     rts
+@gbad:  lda #fm_mgrp & $FFFF
+        jmp fm_raise
+@both:  ldx #ec_fmtboth & $FFFF
+        jml ts_raise_fc_l
+@noprec:
+        ldx #ec_fmtnoprec & $FFFF
+        jml ts_raise_fc_l
+@bad:   lda #fm_minvalid & $FFFF
+        jmp fm_raise
+@flag:  txa                     ; (a flag X: set, and the next character)
+        ora f:fm_fl
+        sta f:fm_fl
+        iny
+; A = the character at Y (carry set), or 0 past the spec (carry clear).
+@ch:    tya
+        cmp f:fm_sn
+        bcs @none
+        lda [p1],y
+        and #$00FF
+        sec
+        rts
+@none:  lda #$0000
+        clc
+        rts
+; A = the decimal number at Y (Y past it; carry set when there is a
+; digit): as big as there is past 65535, an error past 19 digits.
+@num:   stz m0
+        ldx #$0000
+@nl:    jsr @ch
+        bcc @nx
+        cmp #'0'
+        bcc @nx
+        cmp #'9'+1
+        bcs @nx
+        and #$000F
+        pha
+        lda m0
+        asl a
+        bcs @big
+        asl a
+        bcs @big
+        adc m0
+        bcs @big
+        asl a
+        bcs @big
+        adc 1,s
+        bcc @nd
+@big:   lda #$FFFF
+@nd:    sta m0
+        pla
+        iny
+        inx
+        cpx #20
+        bcc @nl
+        ldx #ec_fmtdigits & $FFFF
+        jml ts_raise_fc_l
+@nx:    lda m0
+        cpx #1
+        rts
+
+; The types a grouping goes with: , and _ (those up to fm_g4), then _
+; alone.
+fm_gtypes: .word 'd', 'e', 'E', 'f', 'F', 'g', 'G', '%'
+fm_g4 = (* - fm_gtypes) / 2
+        .word 'b', 'o', 'x', 'X'
+fm_gtypes_n = * - fm_gtypes
+
+; Carry set when A is an alignment: < > ^ =.
+; Entry A16 I16; exit A16 I16.
+fm_isalign:
+        cmp #'<'
+        beq @y
+        cmp #'>'
+        beq @y
+        cmp #'^'
+        beq @y
+        cmp #'='
+        beq @y
+        clc
+        rts
+@y:     sec
+        rts
+
+; The int (or bool) t0 by the record, as CPython's format_long_internal:
+; the float types are the deviation; an unknown type, a precision, z,
+; and a sign or # with c are ValueErrors, in that order. c is chr()'s.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+fm_fint:
+        lda f:fm_align          ; (a number's: on the right)
+        bne @al
+        lda #'>'
+        sta f:fm_align
+@al:    lda f:fm_ch
+        ldx #fm_itypes_n-2
+@t:     cmp fm_itypes,x
+        beq @known
+        dex
+        dex
+        bpl @t
+        lda #fm_munknown & $FFFF
+        jmp fm_raise
+@known: cpx #fm_ifloat*2
+        bcc @int
+        jmp fm_float
+@int:   lda f:fm_prec
+        cmp #$FFFF
+        beq @np
+        ldx #ec_fmtiprec & $FFFF
+        jml ts_raise_fc_l
+@np:    lda f:fm_fl
+        bit #FM_Z
+        beq @nz
+        ldx #ec_fmtizero & $FFFF
+        jml ts_raise_fc_l
+@nz:    lda f:fm_ch
+        cmp #'c'
+        beq @c
+        jmp fm_int
+@c:     lda f:fm_fl
+        bit #FM_PLUS+FM_SPACE+FM_MINUS
+        beq @cs
+        ldx #ec_fmtcsign & $FFFF
+        jml ts_raise_fc_l
+@cs:    bit #FM_ALT
+        beq @ca
+        ldx #ec_fmtcalt & $FFFF
+        jml ts_raise_fc_l
+@ca:    lda cap_n
+        sta f:fm_mark
+        lda t0                  ; (a bool: 1 or 0)
+        lsr a
+        bcs @ci
+        lda t0
+        lsr a
+        lsr a
+        and #$0001
+        bra @cp
+@ci:    jsr fm_cint
+@cp:    jsr fm_putc
+        jmp fm_pad
+; An int's types: then the float ones (fm_ifloat on).
+fm_itypes: .word 'd', 'n', 'b', 'o', 'x', 'X', 'c'
+fm_ifloat = (* - fm_itypes) / 2
+        .word 'e', 'E', 'f', 'F', 'g', 'G', '%'
+fm_itypes_n = * - fm_itypes
+
+; The str t0 by the record, as CPython's format_string_internal: s
+; alone, no sign, z, # or '=' (ValueErrors, in that order); the
+; precision cuts it, then the padding (on the right unless told).
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+fm_fstr:
+        lda f:fm_ch
+        cmp #'s'
+        beq @s
+        lda #fm_munknown & $FFFF
+        jmp fm_raise
+@s:     lda f:fm_fl
+        ldx #ec_fmtsspace & $FFFF
+        bit #FM_SPACE
+        bne @err
+        ldx #ec_fmtssign & $FFFF
+        bit #FM_PLUS+FM_MINUS
+        bne @err
+        ldx #ec_fmtszero & $FFFF
+        bit #FM_Z
+        bne @err
+        ldx #ec_fmtsalt & $FFFF
+        bit #FM_ALT
+        bne @err
+        lda f:fm_align
+        bne @al
+        lda #'<'
+        sta f:fm_align
+@al:    cmp #'='
+        bne @ok
+        ldx #ec_fmtseq & $FFFF
+@err:   jml ts_raise_fc_l
+@ok:    lda cap_n
+        sta f:fm_mark
+        lda t0
+        sta p2
+        lda t0+2
+        sta p2+2
+        ldy #4                  ; its characters, to the precision
+        lda [p2],y
+        cmp f:fm_prec
+        bcc @n
+        lda f:fm_prec
+@n:     tax
+        ldy #6
+@c:     cpx #$0000
+        beq @pad
+        lda [p2],y
+        and #$00FF
+        phx
+        jsr fm_putc
+        plx
+        iny
+        dex
+        bra @c
+@pad:   jmp fm_pad
+
+; Format t0 by the spec at fm_sp (fm_sn characters) into the capture,
+; as format(t0, spec) does: an int's and a str's own __format__; a bool
+; an int's but with an empty spec (str: True); an instance's is its
+; class's (U5: until then the SystemError); anything else object's:
+; str(t0) for an empty spec, TypeError otherwise.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+fm_value:
+        lda cap_n
+        sta f:fm_mark
+        jsr fm_isint
+        bcc @nint
+        lda t0
+        lsr a
+        bcs @int
+        lda f:fm_sn             ; (a bool, no spec: True)
+        beq @obj
+@int:   lda #'d'
+        jsr fm_spec
+        jmp fm_fint
+@nint:  jsl ts_type_l           ; (p2 = it)
+        cmp #TY_STR
+        bne @nstr
+        lda #'s'
+        jsr fm_spec
+        jmp fm_fstr
+@nstr:  cmp #TY_INST
+        beq @inst
+        cmp #TY_EXC
+        bne @nexc
+        ldy #EX_CLASS+2         ; (an exception of a class's own)
+        lda [p2],y
+        bne @inst
+@nexc:  lda f:fm_sn             ; object's
+        beq @obj
+        lda #fm_mobject & $FFFF
+        jmp fm_raise
+@obj:   jsl ts_print_value_l
+        rts
+@inst:  jml ts_frame_needed
+
+; format(value, spec=''): a new str (fm_value), built in the capture.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+bi_format:
+        lda #$0000              ; (no restart record yet: U5)
+        sta f:rs_op
+        sta f:fm_sn
+        ldx #1
+        ldy #2
+        jsl bi_nargs_l
+        lda bi_argc
+        cmp #2
+        bcc @one
+        lda #1
+        jsr fc_arg
+        jsr fc_str_t0
+        bcs @str
+        lda t0
+        cmp #C_NONE
+        bne @nn
+        lda t0+2
+        bne @nn
+        ldx #ec_fmtarg2n & $FFFF
+        jml ts_raise_fc_l
+@nn:    lda #fm_marg2 & $FFFF
+        jmp fm_raise
+@str:   lda p2
+        clc
+        adc #6
+        sta f:fm_sp
+        lda p2+2
+        sta f:fm_sp+2
+        ldy #4
+        lda [p2],y
+        sta f:fm_sn
+@one:   lda #0
+        jsr fc_arg
+        stz cap_n
+        lda ts_flags
+        ora #TSF_CAPTURE
+        sta ts_flags
+        jsr fm_value
+        lda ts_flags
+        and #$FFFF-TSF_CAPTURE
+        sta ts_flags
+        jsl ts_str_cap_l
+        rts
+
 ; ---- errors with the conversion in them ------------------------------------------
 
 ; Raise the message A (bank $FC), where byte 1 is the conversion
@@ -809,7 +1338,7 @@ fm_raise:
         and #$00FF
         beq @end
         phx
-        cmp #5
+        cmp #8
         bcs @c
         asl a
         tax
@@ -820,7 +1349,7 @@ fm_raise:
         inx
         bra @l
 @end:   jml ts_err_end_l
-@subs:  .word @ch, @type, @hex, @idx
+@subs:  .word @ch, @type, @hex, @idx, @spec, @tch, @grp
 @ch:    lda f:fm_ch
         cmp #' '
         bcc @q
@@ -853,8 +1382,41 @@ fm_raise:
         dec a
         jsl ts_putdec_l
         rts
+@spec:  lda f:fm_sp             ; (the spec's text)
+        sta p1
+        lda f:fm_sp+2
+        sta p1+2
+        ldy #$0000
+@sl:    tya
+        cmp f:fm_sn
+        bcs @tx
+        lda [p1],y
+        and #$00FF
+        jsl ts_putc_l
+        iny
+        bra @sl
+@grp:   lda f:fm_grp
+        jsl ts_putc_l
+        rts
+@tch:   lda f:fm_ch             ; (the type: as a repr shows it)
+        cmp #' '
+        bcc @tx16
+        cmp #$7F
+        bcs @tx16
+        jsl ts_putc_l
+        rts
+@tx16:  lda #'\\'
+        jsl ts_putc_l
+        lda #'x'
+        jsl ts_putc_l
+        jmp @hex
 
 fm_mreal: .byte "TypeError: %",1," format: a real number is required, not ",2,0
 fm_mint: .byte "TypeError: %",1," format: an integer is required, not ",2,0
 fm_mbadch: .byte "ValueError: unsupported format character '",1,"' (0x",3,") at index ",4,0
 fm_mfloat: .byte "ValueError: Threadsnake has no floats: format code '",1,"'",0
+fm_mgrp: .byte "ValueError: Cannot specify '",7,"' with '",6,"'.",0
+fm_minvalid: .byte "ValueError: Invalid format specifier '",5,"' for object of type '",2,"'",0
+fm_munknown: .byte "ValueError: Unknown format code '",6,"' for object of type '",2,"'",0
+fm_mobject: .byte "TypeError: unsupported format string passed to ",2,".__format__",0
+fm_marg2: .byte "TypeError: format() argument 2 must be str, not ",2,0

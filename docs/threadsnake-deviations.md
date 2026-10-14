@@ -198,6 +198,18 @@ when it runs.
 
 Pinned by `tests/threadsnake/matmul.py`.
 
+## Formatting has no float types
+
+There are no floats in Tier 1, so the float presentation types raise
+`ValueError: Threadsnake has no floats: format code 'f'` (with the type
+given) on an int, where CPython converts the int to a float: `e E f F g
+G %` in a format spec (`format(5, '.2f')`, `'{:.2f}'.format(5)`, and
+f-strings), and `%e %E %f %F %g %G` in `%`. CPython's own errors stay
+CPython's: `format(5, '.2')` is still "Precision not allowed in integer
+format specifier", and a str's `f` is still "Unknown format code".
+
+Pinned by `tests/threadsnake/fmt_float_dev.py`.
+
 ## Error messages: the same line, minus CPython's extras
 
 The last line of an error is CPython's, word for word, for every runtime
@@ -535,7 +547,8 @@ under one of these lines. CPython calls the dunder in every case.
   SystemError.
 - (NOPL format) Until T5 U5 sends it to bytecode: `%` whose value an
   instance's `__str__` or `__repr__` must print (`'%s' % P()`, a list of
-  them), or whose mapping is an instance (`'%(k)s' % G()`), is the
+  them), or whose mapping is an instance (`'%(k)s' % G()`), and
+  `format()` of an instance or of a container holding one, is the
   SystemError, loud rather than wrong. Pinned by
   `tests/threadsnake/percent_inst_dev.py`. (T5 U5 removes this line.)
 

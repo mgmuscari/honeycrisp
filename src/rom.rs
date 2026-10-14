@@ -536,8 +536,8 @@ mod tests {
             ("repr", "PL_ECHO", &["op_print_expr"]),
             ("repr", "PL_PRINT", &["bi_print"]),
             ("repr", "PL_STRC", &["bi_str", "bi_repr", "bxv_objstr"]),
-            // str % args with an instance to print (until T5 U5's <pmod>)
-            ("repr", "NOPL format", &["op_binary"]),
+            // str % args and format() with an instance to print (until T5 U5)
+            ("repr", "NOPL format", &["op_binary", "bxv_format"]),
             ("truth", "FRK_TRB1", &["op_not"]),
             ("truth", "FRK_TRB3", &["op_pop_jump_if_false", "op_jump_if_false_or_pop", "op_jump_if_true_or_pop"]),
             ("truth", "PL_ANY", &["bxv_any"]),
@@ -711,6 +711,7 @@ mod tests {
             ("dn_strof", 1, "str() of an exception: BaseException's __str__ stands before any __repr__"),
             ("ex_methattr", 1, "BaseException's methods, for an exception alone"),
             ("bi_excinit", 1, "BaseException.__init__'s self must be an exception"),
+            ("fm_value", 2, "format(): an instance and an exception of a class's own both go to @inst; a builtin one is object's (T5 U2)"),
             ("bi_excstr", 1, "BaseException.__str__'s args[0] is an exception's, a class's own too (T5 U1)"),
             ("ex_inst", 1, "raise: an exception is raised as it is"),
             ("gc_contents", 2, "marking: TY_EXC has its own branch (its cells, EX_CLASS to EX_FLAGS)"),

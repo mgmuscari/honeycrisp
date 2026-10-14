@@ -187,6 +187,19 @@ ec_fmtstar: .byte "TypeError: * wants int",0
 ec_fmtchar: .byte "TypeError: %c requires int or char",0
 ec_fmtcover: .byte "OverflowError: %c arg not in range(0x110000)",0
 ec_fmtcrange: .byte "OverflowError: %c arg not in range(256)",0  ; (chr()'s: Strings are bytes)
+ec_fmtboth: .byte "ValueError: Cannot specify both ',' and '_'.",0
+ec_fmtnoprec: .byte "ValueError: Format specifier missing precision",0
+ec_fmtdigits: .byte "ValueError: Too many decimal digits in format string",0
+ec_fmtiprec: .byte "ValueError: Precision not allowed in integer format specifier",0
+ec_fmtizero: .byte "ValueError: Negative zero coercion (z) not allowed in integer format specifier",0
+ec_fmtcsign: .byte "ValueError: Sign not allowed with integer format specifier 'c'",0
+ec_fmtcalt: .byte "ValueError: Alternate form (#) not allowed with integer format specifier 'c'",0
+ec_fmtsspace: .byte "ValueError: Space not allowed in string format specifier",0
+ec_fmtssign: .byte "ValueError: Sign not allowed in string format specifier",0
+ec_fmtszero: .byte "ValueError: Negative zero coercion (z) not allowed in string format specifier",0
+ec_fmtsalt: .byte "ValueError: Alternate form (#) not allowed in string format specifier",0
+ec_fmtseq: .byte "ValueError: '=' alignment not allowed in string format specifier",0
+ec_fmtarg2n: .byte "TypeError: format() argument 2 must be str, not None",0
 
 ; ---- dicts.s
 ec_popitem: .byte "KeyError: popitem(): dictionary is empty",0  ; (str(e): its repr)

@@ -2127,6 +2127,27 @@ frames:
   - RED: `format_spec.py`, the grid of fills, aligns, signs, widths,
     groupings and types over ints and strs; `format_spec_errors.py`.
   - ROM: `$FC` +1.8K, `$FE` +30 (the builtin's slot).
+  - **As built:**
+    - `fm_spec` parses a spec (a long pointer and a length, so U3 can
+      hand it a piece of the format str or of the capture) into the
+      record: fill, align, the sign flags (`-` too: a str's error), z,
+      #, the 0 rule, width (20 digits is CPython's "Too many decimal
+      digits"), grouping (checked against the type there), precision,
+      type.
+    - `%` and the spec share one layout: `fm_int` (sign, prefix,
+      `fm_digits`, padding) and `fm_pad` (< > ^ with a fill). `%`'s
+      flags become a record (`fm_pnum`, `fm_pstr`). Grouping goes in as
+      the digits are put out LSB first (`fm_dput`), so fill '0' with
+      '=' is more digits, grouped, until the width: a separator only
+      ever stands before a digit (`format(5, '08,')` is `'0,000,005'`).
+    - `fm_fint` and `fm_fstr` check in CPython's order (unknown type,
+      precision, z, c's sign and #; sign, z, #, '=' for a str).
+      `fm_value` is format(v, spec) into the capture, for U3 and U4:
+      bool's empty spec is `True`; an instance (or an exception of a
+      class's own) is U5's; anything else is object's.
+    - `format()` is BI_FORMAT. The float deviation has its section,
+      "Formatting has no float types" (`fmt_float_dev.py`).
+    - ROM: `$FC` +2,430, `$FE` +18 (T5's `$FC` so far: 4,963).
 - **U3. `str.format`.**
   - Fields: `{}` numbered automatically, `{0}`, `{name}`, then any
     chain of `.attr` and `[key]` (a key of digits is an int, else a
