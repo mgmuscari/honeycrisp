@@ -1,0 +1,36 @@
+# % formatting over ints and strs (T5 U1; the Verification table's T5 row).
+print('%5d' % 42)
+print('[%d] [%i] [%u]' % (7, -7, 0))
+for f in ('%d', '%5d', '%-5d', '%05d', '%+d', '% d', '%+5d', '%-+5d', '% 05d', '%+05d', '%.3d', '%5.3d', '%-8.3d', '%08.3d'):
+    print(f, '[' + f % 42 + ']', '[' + f % -42 + ']', '[' + f % 0 + ']')
+for f in ('%x', '%X', '%o', '%#x', '%#X', '%#o', '%8x', '%-8x', '%08x', '%#08x', '%#-8x', '%+x', '% x', '%.4x', '%#.4x', '%#10.4X'):
+    print(f, '[' + f % 255 + ']', '[' + f % -255 + ']', '[' + f % 0 + ']')
+print('%d %x %o' % (1073741823, 1073741823, 1073741823))
+print('%d %x %o' % (-1073741824, -1073741824, -1073741824))
+print('%d %d %x %s %r' % (True, False, True, True, False))
+for f in ('%s', '%5s', '%-5s', '%05s', '%.2s', '%5.1s', '%-6.3s', '%.0s', '%+s', '% s', '%#s'):
+    print(f, '[' + f % 'abcd' + ']', '[' + f % '' + ']')
+print('%r %r %r' % ('a', "b'c", 'd"e'))
+print('%5r|%-6r|%.2r' % ('a', 'b', 'xyz'))
+print('%s %s %s %s' % (None, [1, 'a'], (2,), {'k': 3}))
+print('%s' % ((1, 2),))
+print('%s' % [1, 2])
+print('%a %a' % ('a', 5))
+print('%c%c%c' % (72, 'i', 33))
+print('[%3c] [%-3c]' % ('a', 98))
+print('100%% sure, %d%%' % 5)
+print('%*d|%-*d|%*d' % (5, 1, 5, 2, -5, 3))
+print('%.*s|%*.*d' % (2, 'abc', 6, 3, 5))
+print('%.*d|' % (-2, 3))
+print('%(a)s and %(b)d, %(a)r' % {'a': 'x', 'b': 2})
+print('%(a(b))s' % {'a(b)': 1})
+print('%(n)05d' % {'n': 42})
+print('no args' % ())
+print('dict ignored' % {'a': 1})
+print('%s' % {'a': 1})
+print('%ld %hd %Ld' % (1, 2, 3))
+s = 'x=%d'
+s %= 5
+print(s)
+print('%s' % 'only')
+print('%d items' % 3)

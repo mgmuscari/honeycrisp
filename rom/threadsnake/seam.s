@@ -183,6 +183,11 @@ ts_puts_fd:
         LONG ts_putname_l, ts_putname
         LONG str_cstr_l, str_cstr
         LONG ts_str_cap_l, ts_str_cap
+        LONG ts_str_l, ts_str           ; (format.s, exc.s: T5)
+        LONG int_dec_l, int_dec
+        LONG dict_get_l, dict_get
+        LONG ts_subscr_l, ts_subscr
+        LONG str_concat_l, str_concat   ; (fstrings.s: U5b)
         LONG py_agent_code_l, py_agent_code
         LONG ht_contains_l, ht_contains     ; (classes.s)
         LONG dict_set_l, dict_set
@@ -222,12 +227,20 @@ ts_puts_fd:
         THUNK bxv_objhash, bi_objhash_l
         THUNK bxv_excinit, bi_excinit_l
         THUNK bxv_excstr, bi_excstr_l
+        THUNK bxv_keystr, bi_keystr_l
+        THUNK bxv_format, bi_format_l
+        THUNK bxv_ascii, bi_ascii_l
+        THUNK bxv_objfmt, bi_objfmt_l
+        THUNK bxv_asc, bi_asc_l
+        THUNK bxv_pmm, bi_pmm_l
+        THUNK bxv_fsplit, bi_fsplit_l
         LONG ts_typecell_l, ts_typecell
         LONG mt_find_l, mt_find
         LONG ts_setattr_l, ts_setattr
         LONG ts_delattr_l, ts_delattr
         LONG ty_is_type_l, ty_is_type
         LONG ty_putname_l, ty_putname
+        LONG ty_pname_l, ty_pname
         LONG gn_load_l, gn_load
         LONG dm_copy_l, dm_copy
 ; ts_truth's answer is Z: A = 0 and Z set when false, A = 1 when true.
@@ -278,6 +291,7 @@ ts_truth_l:
         THUNK sxv_center, sx_center_l
         THUNK sxv_capitalize, sx_capitalize_l
         THUNK sxv_title, sx_title_l
+        THUNK sxv_format, sx_format_l   ; (format.s: T5 U3)
 
 ; bi_table's entries for pythia.s's builtins (in $FC): thunks to their
 ; long entries there. Entry A16 I16; exit A16 I16; as the builtin.
@@ -445,6 +459,19 @@ ts_truth_l:
         LONG bi_objhash_l, bi_objhash
         LONG bi_excinit_l, bi_excinit
         LONG bi_excstr_l, bi_excstr
+        LONG bi_keystr_l, bi_keystr
+        LONG fm_mod_l, fm_mod           ; (format.s: T5)
+        LONG bi_format_l, bi_format
+        LONG bi_ascii_l, bi_ascii
+        LONG bi_objfmt_l, bi_objfmt
+        LONG bi_asc_l, bi_asc
+        LONG bi_pmm_l, bi_pmm
+        LONG bi_fsplit_l, bi_fsplit
+        LONG sx_format_l, sx_format
+        LONG cl_bind_l, cl_bind         ; (methods.s mt_xattr: T5 U6)
+        LONG fm_opconv_l, fm_opconv
+        LONG fm_opfmt_l, fm_opfmt
+        LONG fm_opbstr_l, fm_opbstr
         LONG dn_objattr_l, dn_objattr
         LONG dn_eqother_l, dn_eqother
         LONG dn_cmpother_l, dn_cmpother

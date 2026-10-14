@@ -517,14 +517,100 @@ fn no_queued_key_is_taken_after_kill() {
         // taking it already sees KILLED: so 42 means all taken, not back)
         assert!(!out.contains("42") || taken == line.len() as u16, "k={k}: {taken} taken, then {out:?}");
         if !out.contains("42") {
+            // (a KILL throws away a line holding the agent's keys, T5 U6d,
+            // mailbox #30: then what landed is on the killed `>>> ` line,
+            // the one above KeyboardInterrupt, not the fresh prompt)
             let sc = screen(&r.m);
-            let typed = sc.iter().rev().find(|l| l.starts_with(">>> ")).unwrap()[4..].trim_end_matches(['`', ' ']).len();
-            assert!(typed as u16 <= taken, "k={k}: {taken} taken before the KILL, {typed} landed");
+            let killed = out.contains("KeyboardInterrupt");
+            let end = if killed {
+                sc.iter().rposition(|l| l.trim_end() == "KeyboardInterrupt").unwrap_or_else(|| panic!("k={k}: {sc:#?}"))
+            } else {
+                sc.len()
+            };
+            let at = sc[..end].iter().rposition(|l| l.starts_with(">>> ")).unwrap_or_else(|| panic!("k={k}: {sc:#?}"));
+            let typed = sc[at][4..].trim_end_matches(['`', ' ']).len();
+            assert!(typed as u16 <= taken, "k={k}: {taken} taken before the KILL, {typed} landed {out:?} {sc:#?}");
         }
-        r.m.sys.adb.key_down(b'\r'); // (the user's Return ends what was typed)
+    }
+}
+
+/// T5 U6d (mailbox #30): a KILL while the agent is mid-statement at the
+/// prompt throws the statement away, as Ctrl-C does (KeyboardInterrupt,
+/// a fresh >>>), so the user's next Return runs nothing of it: a line
+/// half-typed at >>>, and a block whose `...` line is still empty.
+#[test]
+fn a_kill_mid_line_then_the_users_return_runs_nothing() {
+    use honeycrisp::rom::{KEYQ_BUF, KEYQ_TAIL};
+    for keys in [&[&b"print(77"[..]][..], &[b"if 1:\r", b"    print(78)\r"]] {
+        let mut r = Repl::boot().unwrap();
+        r.m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Echo::default()))));
+        r.exec("", 100).unwrap();
+        for part in keys {
+            // (the queue holds 15: a part at a time)
+            let tail = r.m.sys.read(KEYQ_TAIL as u32) as u16;
+            for (i, &c) in part.iter().enumerate() {
+                r.m.sys.write((KEYQ_BUF + (tail + i as u16) % 16) as u32, c);
+            }
+            r.m.sys.write(KEYQ_TAIL as u32, ((tail + part.len() as u16) % 16) as u8);
+            r.frames(30); // (all of it typed)
+        }
+        let tx0 = r.m.sys.scc.b.tx.len();
+        let sel = r.m.sys.mem.slotromsel;
+        r.m.sys.write(0x00_C02D, sel | 0x10);
+        r.m.sys.write(0x00_C0C9, KILL_KEY);
+        r.m.sys.write(0x00_C02D, sel);
+        r.frames(10);
+        r.m.sys.adb.key_down(b'\r'); // the user's Return
         r.m.sys.adb.key_up();
         r.frames(30);
+        let out = String::from_utf8_lossy(&r.m.sys.scc.b.tx[tx0..]).into_owned();
+        assert!(out.contains("KeyboardInterrupt"), "{out:?}");
+        assert!(!out.contains("77") && !out.contains("78"), "the agent's statement ran: {out:?}");
+        let tx1 = r.m.sys.scc.b.tx.len(); // (the REPL goes on, from the keyboard:
+        for &c in b"print(6*7)\r" {      // queued keys go while KILLED)
+            r.m.sys.adb.key_down(c);
+            r.m.sys.adb.key_up();
+            r.frames(2);
+        }
+        r.frames(30);
+        let out = String::from_utf8_lossy(&r.m.sys.scc.b.tx[tx1..]).into_owned();
+        assert!(out.contains("42"), "{out:?}");
     }
+}
+
+/// T5 U6e (mailbox #34, #35): KEYIN's wait again through KSW after it
+/// drops a KILLed queued key is Threadsnake's prompt hook's alone
+/// (kq_rewait). Any other KSW hook that jsr's KEYIN (a DOS-style input
+/// intercept) keeps KEYIN's own wait: its prologue runs once.
+#[test]
+fn a_foreign_ksw_hook_runs_once_when_a_killed_key_is_dropped() {
+    use honeycrisp::rom::{KEYQ_BUF, KEYQ_TAIL, SOURCE, ROM_BASE, ROM_SIZE};
+    let syms = honeycrisp::asm::assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF).unwrap().symbols;
+    let keyin = (syms["keyin"] & 0xFFFF) as u16;
+    let mut r = Repl::boot().unwrap();
+    r.m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Echo::default()))));
+    r.type_line("monitor()");
+    r.frames(30); // (at the monitor's `*`, KSW = KEYIN)
+    // the hook at $0300: inc $0310; jsr KEYIN; rts
+    let hook = [0xEE, 0x10, 0x03, 0x20, keyin as u8, (keyin >> 8) as u8, 0x60];
+    for (i, b) in hook.iter().enumerate() {
+        r.m.sys.write(0x0300 + i as u32, *b);
+    }
+    r.m.sys.write(0x0310, 0);
+    r.m.sys.write(0x38, 0x00);
+    r.m.sys.write(0x39, 0x03);
+    r.press(b'A'); // (KEYIN, waiting under the old KSW, returns; the next read is the hook's)
+    r.frames(10);
+    assert_eq!(r.m.sys.read(0x0310), 1, "the hook waits");
+    let sel = r.m.sys.mem.slotromsel;
+    r.m.sys.write(0x00_C02D, sel | 0x10);
+    r.m.sys.write(0x00_C0C9, KILL_KEY);
+    r.m.sys.write(0x00_C02D, sel);
+    let tail = r.m.sys.read(KEYQ_TAIL as u32) as u16;
+    r.m.sys.write((KEYQ_BUF + tail % 16) as u32, b'B');
+    r.m.sys.write(KEYQ_TAIL as u32, ((tail + 1) % 16) as u8);
+    r.frames(10);
+    assert_eq!(r.m.sys.read(0x0310), 1, "the dropped key re-entered the hook");
 }
 
 /// Mailbox #74: serve() returns when its session ends (the last TOKENS,

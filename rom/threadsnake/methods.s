@@ -97,6 +97,8 @@ J_FROMKEYS = 74
 J_SEND     = 75
 J_CLOSE    = 76
 J_THROW    = 77
+J_FORMAT   = 78             ; str.format (T5 U3): named "format", the builtin's
+                            ; name, which mt_find and mu_name map to it
 ; type rows
 MR_LIST    = 0
 MR_TUPLE   = 1
@@ -297,6 +299,8 @@ mt_tab: .byte MR_LIST, J_APPEND
         .word gmv_close & $FFFF
         .byte MR_GEN, J_THROW
         .word gmv_throw & $FFFF
+        .byte MR_STR|MK_KW, J_FORMAT
+        .word sxv_format & $FFFF
 mt_tab_end:
 MT_K       = (mt_tab_end - mt_tab) / 4
 
@@ -359,6 +363,7 @@ mt_entry:
 ; A = the method entry + 1 for name A on the object t0, or 0.
 ; Entry A16 I16; exit A16 I16. X, Y, p2 clobbered.
 mt_find:
+        jsr mt_fmap
         sec
         sbc #MT_FIRST
         bcc @no
@@ -564,8 +569,34 @@ mt_data:
         lda [p2],y
         sta r0+2
         rts
-@no:    ldx #ec_noattr & $FFFF
+@no:    jsr mt_xattr            ; (__class__, __format__: T5 U6)
+        bcs @x
+        ldx #ec_noattr & $FFFF
         jmp ts_raise_fc
+
+; Carry set and r0 = the attribute err_name of the builtin value t0 when
+; it is __class__ (its type) or __format__ (format(), bound to it: a
+; builtin type's __format__ is format()'s, T5 U6); carry clear else.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+mt_xattr:
+        lda err_name
+        sec
+        sbc f:cn_first
+        cmp #CN_CLASS
+        beq @cls
+        cmp #DN_FORMAT
+        bne @no
+        lda #C_BUILTIN+4*BI_FORMAT
+        sta r0
+        stz r0+2
+        jsl cl_bind_l
+        sec
+        rts
+@cls:   jsr ts_typecell
+        sec
+        rts
+@no:    clc
+        rts
 
 ; A = which of an int's attributes err_name is when t0 is an int or a
 ; bool (J_REAL - J_REAL .. J_DENOMINATOR - J_REAL), carry set; carry clear
@@ -660,6 +691,7 @@ ty_attr:
         beq @no
         pha                     ; the row's entry for the name
         lda err_name
+        jsr mt_fmap
         sec
         sbc #MT_FIRST
         bcc @no1
@@ -684,33 +716,48 @@ ty_attr:
         stz r0+2
         rts
 @no1:   pla
-@no:    jsr ts_typename         ; (a type: its own name, below)
+@no:    lda err_name            ; a builtin type's __format__: format()
+        sec                     ; (unbound); its __class__: type (T5 U6)
+        sbc f:cn_first
+        ldx #C_BUILTIN+4*BI_FORMAT
+        cmp #DN_FORMAT
+        beq @xr
+        ldx #C_BUILTIN+4*BI_TYPE
+        cmp #CN_CLASS
+        bne @nx
+@xr:    stx r0
+        stz r0+2
+        rts
+@nx:    jsr ts_typename         ; (a type: its own name, below)
         jsr ts_err_begin
         ldx #s_tyattr0 & $FFFF
         jsr ts_puts
-        lda t0
-        cmp #C_EXC
-        bcs @exe
-        cmp #C_TYPEX
-        bcs @txe
-        jsr pr_biname
-        bra @rest
-@exe:   jsr ex_name_x
-        jsr ts_puts
-        bra @rest
-@txe:   sec
-        sbc #C_TYPEX
-        lsr a
-        lsr a
-        jsr tx_name
-        jsr ts_puts
-@rest:  ldx #s_tyattr1 & $FFFF
+        jsr ty_pname
+        ldx #s_tyattr1 & $FFFF
         jsr ts_puts
         lda err_name
         jsr ts_putname
         lda #$27
         jsr ts_putc
         jmp ts_err_end
+; Print the name of the type cell t0: a builtin type's, an exception
+; class's, or C_TYPEX + 4k's (ty_attr's; classes.s ga_find's, T5 U3b).
+; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
+ty_pname:
+        lda t0
+        cmp #C_EXC
+        bcs @exe
+        cmp #C_TYPEX
+        bcs @txe
+        jmp pr_biname
+@exe:   jsr ex_name_x
+        jmp ts_puts
+@txe:   sec
+        sbc #C_TYPEX
+        lsr a
+        lsr a
+        jsr tx_name
+        jmp ts_puts
 s_tyattr0: .byte "AttributeError: type object '",0
 s_tyattr1: .byte "' has no attribute '",0
 
@@ -803,12 +850,32 @@ mu_noarg:
 ; Print the name / the type's name of method entry A (k * 4).
 ; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
 mu_name:
+        jsr mt_jname
+        jmp ts_putname
+
+; The two ways between a method's name and its entry, the one place each
+; that knows str.format's name is the builtin "format"'s (its column,
+; J_FORMAT, holds a placeholder, <format>: T5 U3). Lint: only these and
+; mt_init read mt_tab's name column (rom.rs).
+; A = the name of method entry A (k * 4).
+; Entry A16 I16; exit A16 I16. X clobbered.
+mt_jname:
         tax
         lda mt_tab+1,x
         and #$00FF
-        clc
+        cmp #J_FORMAT
+        bne @n
+        lda #KW_N+BI_FORMAT-MT_FIRST
+@n:     clc
         adc #MT_FIRST
-        jmp ts_putname
+        rts
+; A = the name A as mt_grid's columns have it.
+; Entry A16 I16; exit A16 I16.
+mt_fmap:
+        cmp #KW_N+BI_FORMAT
+        bne @x
+        lda #MT_FIRST+J_FORMAT
+@x:     rts
 mu_row: tax
         lda mt_tab,x
         and #MK_ROW
@@ -1109,16 +1176,8 @@ mt_print_bound:
         lda [p2],y
         sec
         sbc #C_METHOD
-        lsr a
-        lsr a
-        asl a
-        asl a
-        tax
-        lda mt_tab+1,x
-        and #$00FF
-        clc
-        adc #MT_FIRST
-        jsr ts_putname
+        and #$FFFC              ; (entry k * 4)
+        jsr mu_name
         ldx #s_of & $FFFF
         jsr ts_puts
         lda 1,s                 ; self's type
@@ -1272,9 +1331,9 @@ mt_call:
         ldy #2
         lda [bi_args],y
         sta err_a+2
-        lda mt_tab+1,x
-        and #$00FF
-        clc
+        lda mt_tab+1,x          ; (inline, not mt_jname: every method
+        and #$00FF              ; call's hot path, T5 U6 #22; no message
+        clc                     ; of str.format's prints this name, #12)
         adc #MT_FIRST
         sta err_name
         lda f:bi_kwc            ; keywords: only where MK_KW

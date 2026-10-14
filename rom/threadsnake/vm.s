@@ -376,6 +376,7 @@ vm_ops: .word op_load_const & $FFFF, op_load_global & $FFFF
         .word op_delete_name & $FFFF, op_load_classderef & $FFFF
         .word op_before_with & $FFFF, op_with_exit & $FFFF
         .word vm_next1 & $FFFF  ; (NOP)
+        .word op_convert & $FFFF, op_format & $FFFF, op_build_string & $FFFF ; (T5: format.s)
         .assert * - vm_ops = OP_COUNT * 2, "an opcode without a handler"
 
 ; A class body's names (T4 U2): the work is classes.s's.
@@ -402,6 +403,22 @@ op_before_with:
 op_with_exit:
         jsl dn_wexitcall_l
         jmp vm_push
+
+; CONVERT, FORMAT, BUILD_STRING (T5 U4): format.s's, which leaves the
+; result in r0 and the operands off the stack (roots until then).
+op_convert:                     ; (carry set: an instance's dunder's frame)
+        jsl fm_opconv_l
+        bcs @f
+        jmp vm_push_r0_2
+@f:     jmp vm_push
+op_format:
+        jsl fm_opfmt_l
+        bcs @f
+        jmp vm_push_r0_2
+@f:     jmp vm_push
+op_build_string:
+        jsl fm_opbstr_l
+        jmp vm_push_r0_3
 
 ; Advance vm_ip by 1, 2 or 3 and dispatch.
 vm_next1:
@@ -661,7 +678,16 @@ op_binary:
         sbc #8
         sta vm_sp
         jmp vm_push_r0_2
-@slow:  lda t0+2                 ; an instance either side: its dunder's
+@slow:  lda 1,s                 ; str % anything: str's own, before an
+        and #B_INPLACE-1        ; instance's dunder (CPython tries
+        cmp #B_MOD              ; str.__mod__ first: T5, format.s)
+        bne @gate
+        jsr str_t0
+        bcc @gate
+        pla
+        jsl fm_mod_l
+        brl @done
+@gate:  lda t0+2                 ; an instance either side: its dunder's
         beq @t1                 ; frame (T4 U7: dunders.s; carry clear:
         lda t0                  ; none to run)
         and #$0003
@@ -1083,7 +1109,17 @@ vm_tail:
         sta bi_args
         lda p2+2
         sta bi_args+2
-        lda r0
+        lda r0                  ; (r0 0: the arguments as the builtin left
+        ora r0+2                ; them, up to vm_sp: format()'s, T5 U5)
+        bne @one
+        lda vm_sp
+        sec
+        sbc bi_args
+        lsr a
+        lsr a
+        sta bi_argc
+        bra @code
+@one:   lda r0
         sta [bi_args]
         lda r0+2
         sta [bi_args],y
@@ -1093,7 +1129,7 @@ vm_tail:
         clc
         adc #4
         sta vm_sp
-        ldy #4                  ; p1 = its code
+@code:  ldy #4                  ; p1 = its code
         lda [t0],y
         sta p1
         iny

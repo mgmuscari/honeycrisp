@@ -10,8 +10,8 @@ from, send()), unpacking (a, *rest = ...), chained comparisons, `in`, `is`, try/
 raise, raise ... from, bare raise, assert, `except E as e`.
 
 Classes (T4, in progress): class statements, instances, __init__, methods, inheritance (C3), super(), @property and the
-arithmetic and comparison dunders (__add__/__radd__/__iadd__..., __neg__, __eq__/__lt__..., __contains__, NotImplemented) and __str__/__repr__ (print, str(), repr(), the echo) work, and __iter__/__next__, __len__/__bool__, __getitem__/__setitem__/__delitem__ and __call__. Not yet: imports and modules, floats (no 1.5; `/` is a syntax error, use //), f-strings, % or
-.format() on strings (build text with + and str()), `with`, `match`, `:=`, `*` or `**` inside a display
+arithmetic and comparison dunders (__add__/__radd__/__iadd__..., __neg__, __eq__/__lt__..., __contains__, NotImplemented) and __str__/__repr__ (print, str(), repr(), the echo) work, and __iter__/__next__, __len__/__bool__, __getitem__/__setitem__/__delitem__ and __call__. Formatting: f-strings, % and .format(), format(), ascii() (no float types: :.2f is an error). Not yet: imports,
+floats (no 1.5; `/` is a syntax error, use //), `match`, `:=`, `*` or `**` inside a display
 ([*a, 2]), the @ operator (a decorator only).
 
 Deviations that matter:
@@ -68,4 +68,4 @@ Don't poke: zero page, $0100-$03FF and $0800-$1FFF (the stacks, the input line, 
 hardware ($C0C0-$C0CF and $C800-$CFFF are this card: never).
 Limits: an exec or eval has 30 seconds, then TimeoutError stops it and you get that line back. Ctrl-C
 (the user's) stops code with KeyboardInterrupt and keeps the globals. KILL (the user's) resets the
-machine: every global is lost, and the session ends.
+machine: every global is lost, and the session ends; at the prompt it drops your half-typed line.

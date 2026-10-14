@@ -978,178 +978,178 @@ pg_list:
 ; PROPOSE $82, ERROR $83.
 py_driver:
         .byte "def <drv>():",10
-        .byte "    def send(op, data):",10
-        .byte "        <py>(9, op, data)",10
-        .byte "    def reply(seq, verdict, data, value=0):",10
-        .byte "        send(4, chr(seq & 255) + chr(seq >> 8) + chr(verdict) + chr(value) + data)",10
-        .byte "    def handle(f):",10
-        .byte "        seq, op, flags, p = f",10
-        .byte "        if op == 130:",10
-        .byte "            k = ord(p[0])",10
-        .byte "            if k == 7 or k == 8:",10
-        .byte "                fr = ord(p[1]) + 256 * ord(p[2])",10
-        .byte "                if fr != 65535 and not <py>(13):",10
-        .byte "                    reply(seq, 1, '', 4)",10
-        .byte "                elif fr != 65535 and <py>(14, fr) is None:",10
-        .byte "                    reply(seq, 1, '', 5)",10
-        .byte "                else:",10
-        .byte "                    if k == 7 and fr == 65535 and <py>(13) and not <py>(13)[4]:",10
-        .byte "                        <py>(15, 0, seq)",10
-        .byte "                    try:",10           ; no finally here, nor anything owed
-        .byte "                        if k == 7:",10 ; after <py>(EXEC/EVAL): a steer's run
-        .byte "                            <py>(5, p[5:], seq, fr)",10  ; drops this serve()
-        .byte "                            r = <py>(7, None)",10        ; (mailbox #28)
-        .byte "                        else:",10
-        .byte "                            r = <py>(7, <py>(6, p[5:], seq, fr))",10
-        .byte "                    except BaseException as e:",10
-        .byte "                        r = <py>(17, e)",10
-        .byte "                    reply(seq, 0, r)",10
-        .byte "            elif k == 9:",10
-        .byte "                reply(seq, 0, state())",10
-        .byte "            elif k == 10:",10
-        .byte "                if <py>(13):",10
-        .byte "                    reply(seq, 0, frames())",10
-        .byte "                else:",10
-        .byte "                    reply(seq, 1, '', 4)",10
-        .byte "            elif k == 11:",10
-        .byte "                a = ord(p[1])",10
-        .byte "                fr = ord(p[2]) + 256 * ord(p[3])",10
-        .byte "                z = <py>(13)",10
-        .byte "                n = <py>(14, fr) if z and a > 1 else 0",10
-        .byte "                if not z:",10
-        .byte "                    reply(seq, 1, '', 4)",10
-        .byte "                elif a > 4 or (a == 1) != (z[2] == 2):",10
-        .byte "                    reply(seq, 1, '', 6)",10
-        .byte "                elif n is None:",10
-        .byte "                    reply(seq, 1, '', 5)",10
-        .byte "                elif a == 4 and n[2]:",10
-        .byte "                    reply(seq, 1, '', 6)",10
-        .byte "                else:",10           ; (return, raise: <expr> in frame N
-        .byte "                    try:",10        ; first; if it raises, nothing is
-        .byte "                        x = <py>(18, p[6:], seq, fr) if a == 2 or a == 3 else None",10
-        .byte "                        v, d = <py>(15, a, seq, fr, x)",10   ; done: b0|b2, #62)
-        .byte "                    except BaseException as e:",10
-        .byte "                        v, d = 5, <py>(17, e)",10
-        .byte "                    reply(seq, 0, d, v)",10
-        .byte "            elif k == 12:",10
-        .byte "                if <py>(16, p[3:]):",10
-        .byte "                    reply(seq, 0, '')",10
-        .byte "                else:",10
-        .byte "                    reply(seq, 1, '', 7)",10
-        .byte "            else:",10
-        .byte "                reply(seq, 1, '')",10
-        .byte "        elif op == 129:",10
-        .byte "            print(p, end='')",10
-        .byte "        elif op == 131:",10
-        .byte "            print('pythia: card error', ord(p[0]))",10
-        .byte "    def mode():",10
-        .byte "        if peek(0xC029) & 128:",10
-        .byte "            return 'super hi-res'",10
-        .byte "        if peek(0xC01A) & 128:",10
-        .byte "            return 'text'",10
-        .byte "        m = 'hires' if peek(0xC01D) & 128 else 'lores'",10
-        .byte "        if peek(0xC01B) & 128:",10
-        .byte "            m += ', mixed'",10
-        .byte "        return m",10
-        .byte "    def f16(s):",10
-        .byte "        return chr(len(s) & 255) + chr(len(s) >> 8) + s",10
-        .byte "    def state():",10
-        .byte "        rest = f16(<py>(11)[:500]) + f16(mode())",10
-        .byte "        for row in range(24):",10
-        .byte "            a = 0xE00400 + 128 * (row % 8) + 40 * (row // 8)",10
-        .byte "            line = ''",10
-        .byte "            for c in range(40):",10
-        .byte "                b = peek(a + c) & 127",10
-        .byte "                if b < 32:",10
-        .byte "                    b += 64",10
-        .byte "                line += chr(b)",10
-        .byte "            rest += f16(line.rstrip())",10
-        .byte "        room = 2031 - len(rest)",10
-        .byte "        g = ''",10
-        .byte "        n = 0",10
-        .byte "        total = 0",10
-        .byte "        for name, v in <py>(10):",10
-        .byte "            total += 1",10
-        .byte "            e = f16(name) + f16(repr(type(v))[8:-2]) + f16(<py>(12, v))",10
-        .byte "            if len(e) <= room:",10
-        .byte "                g += e",10
-        .byte "                room -= len(e)",10
-        .byte "                n += 1",10
-        .byte "        return chr(total & 255) + chr(total >> 8) + chr(n & 255) + chr(n >> 8) + g + rest",10
-        .byte "    def frames():",10
-        .byte "        cls, msg, trig, total, out = <py>(13)",10
-        .byte "        head = f16(cls) + f16(msg) + chr(trig) + chr(total & 255) + chr(total >> 8)",10
-        .byte "        room = 2031 - len(head)",10
-        .byte "        body = ''",10
-        .byte "        n = 0",10
-        .byte "        while n < total:",10
-        .byte "            fn, line, fl, locs = <py>(14, n)",10
-        .byte "            e = f16(fn) + chr(line & 255) + chr(line >> 8) + chr(fl) + chr(len(locs) & 255) + chr(len(locs) >> 8)",10
-        .byte "            if len(e) + 2 > room:",10
-        .byte "                break",10
-        .byte "            room -= len(e) + 2",10
-        .byte "            lb = ''",10
-        .byte "            g = 0",10
-        .byte "            for name, v in locs:",10
-        .byte "                le = f16(name) + f16(repr(type(v))[8:-2]) + f16(<py>(12, v))",10
-        .byte "                if len(le) > room:",10
-        .byte "                    break",10
-        .byte "                lb += le",10
-        .byte "                room -= len(le)",10
-        .byte "                g += 1",10
-        .byte "            body += e + chr(g & 255) + chr(g >> 8) + lb",10
-        .byte "            n += 1",10
-        .byte "        return head + chr(n & 255) + chr(n >> 8) + body",10
-        .byte "    def done():",10
-        .byte "        if <py>(13) and not <py>(13)[4]:",10
-        .byte "            <py>(15, 255, 0)",10
-        .byte "        <py>(4)",10
-        .byte "    def serve():",10
-        .byte "        <py>(3)",10
-        .byte "        poke(0xC0CA, 0)",10
-        .byte "        while True:",10
-        .byte "            f = <py>(8)",10
-        .byte "            handle(f)",10
-        .byte "            if f[1] == 131 or f[1] == 129 and f[2] & 1:",10
-        .byte "                if f[1] == 129:",10
-        .byte "                    print()",10
-        .byte "                done()",10
-        .byte "                return",10
-        .byte "    def ask(prompt):",10
-        .byte "        <py>(3)",10
-        .byte "        send(1, prompt)",10
-        .byte "        send(2, '')",10
-        .byte "        text = ''",10
-        .byte "        while True:",10
-        .byte "            seq, op, flags, p = <py>(8)",10
-        .byte "            if op == 129:",10
-        .byte "                text += p",10
-        .byte "                if flags & 1:",10
-        .byte "                    break",10
-        .byte "            elif op == 131:",10
-        .byte "                break",10
-        .byte "        <py>(4)",10
-        .byte "        return text",10
-        .byte "    def agent(goal):",10
-        .byte "        <py>(3)",10
-        .byte "        send(1, goal)",10
-        .byte "        send(6, '')",10
-        .byte "        while True:",10
-        .byte "            f = <py>(8)",10
-        .byte "            if f[1] == 129 and f[2] & 1:",10
-        .byte "                print(f[3])",10
-        .byte "                break",10
-        .byte "            if f[1] == 131:",10
-        .byte "                print('pythia: card error', ord(f[3][0]))",10
-        .byte "                break",10
-        .byte "            handle(f)",10
-        .byte "        done()",10
-        .byte "    def ns():",10
-        .byte "        return serve()",10
-        .byte "    ns.serve = serve",10
-        .byte "    ns.ask = ask",10
-        .byte "    ns.agent = agent",10
-        .byte "    ns.state = state",10
-        .byte "    <py>(2, ns)",10
+        .byte "\tdef send(op, data):",10
+        .byte "\t\t<py>(9, op, data)",10
+        .byte "\tdef reply(seq, verdict, data, value=0):",10
+        .byte "\t\tsend(4, chr(seq & 255) + chr(seq >> 8) + chr(verdict) + chr(value) + data)",10
+        .byte "\tdef handle(f):",10
+        .byte "\t\tseq, op, flags, p = f",10
+        .byte "\t\tif op == 130:",10
+        .byte "\t\t\tk = ord(p[0])",10
+        .byte "\t\t\tif k == 7 or k == 8:",10
+        .byte "\t\t\t\tfr = ord(p[1]) + 256 * ord(p[2])",10
+        .byte "\t\t\t\tif fr != 65535 and not <py>(13):",10
+        .byte "\t\t\t\t\treply(seq, 1, '', 4)",10
+        .byte "\t\t\t\telif fr != 65535 and <py>(14, fr) is None:",10
+        .byte "\t\t\t\t\treply(seq, 1, '', 5)",10
+        .byte "\t\t\t\telse:",10
+        .byte "\t\t\t\t\tif k == 7 and fr == 65535 and <py>(13) and not <py>(13)[4]:",10
+        .byte "\t\t\t\t\t\t<py>(15, 0, seq)",10
+        .byte "\t\t\t\t\ttry:",10                     ; no finally here, nor anything owed
+        .byte "\t\t\t\t\t\tif k == 7:",10             ; after <py>(EXEC/EVAL): a steer's run
+        .byte "\t\t\t\t\t\t\t<py>(5, p[5:], seq, fr)",10                ; drops this serve()
+        .byte "\t\t\t\t\t\t\tr = <py>(7, None)",10                      ; (mailbox #28)
+        .byte "\t\t\t\t\t\telse:",10
+        .byte "\t\t\t\t\t\t\tr = <py>(7, <py>(6, p[5:], seq, fr))",10
+        .byte "\t\t\t\t\texcept BaseException as e:",10
+        .byte "\t\t\t\t\t\tr = <py>(17, e)",10
+        .byte "\t\t\t\t\treply(seq, 0, r)",10
+        .byte "\t\t\telif k == 9:",10
+        .byte "\t\t\t\treply(seq, 0, state())",10
+        .byte "\t\t\telif k == 10:",10
+        .byte "\t\t\t\tif <py>(13):",10
+        .byte "\t\t\t\t\treply(seq, 0, frames())",10
+        .byte "\t\t\t\telse:",10
+        .byte "\t\t\t\t\treply(seq, 1, '', 4)",10
+        .byte "\t\t\telif k == 11:",10
+        .byte "\t\t\t\ta = ord(p[1])",10
+        .byte "\t\t\t\tfr = ord(p[2]) + 256 * ord(p[3])",10
+        .byte "\t\t\t\tz = <py>(13)",10
+        .byte "\t\t\t\tn = <py>(14, fr) if z and a > 1 else 0",10
+        .byte "\t\t\t\tif not z:",10
+        .byte "\t\t\t\t\treply(seq, 1, '', 4)",10
+        .byte "\t\t\t\telif a > 4 or (a == 1) != (z[2] == 2):",10
+        .byte "\t\t\t\t\treply(seq, 1, '', 6)",10
+        .byte "\t\t\t\telif n is None:",10
+        .byte "\t\t\t\t\treply(seq, 1, '', 5)",10
+        .byte "\t\t\t\telif a == 4 and n[2]:",10
+        .byte "\t\t\t\t\treply(seq, 1, '', 6)",10
+        .byte "\t\t\t\telse:",10                   ; (return, raise: <expr> in frame N
+        .byte "\t\t\t\t\ttry:",10                  ; first; if it raises, nothing is
+        .byte "\t\t\t\t\t\tx = <py>(18, p[6:], seq, fr) if a == 2 or a == 3 else None",10
+        .byte "\t\t\t\t\t\tv, d = <py>(15, a, seq, fr, x)",10               ; done: b0|b2, #62)
+        .byte "\t\t\t\t\texcept BaseException as e:",10
+        .byte "\t\t\t\t\t\tv, d = 5, <py>(17, e)",10
+        .byte "\t\t\t\t\treply(seq, 0, d, v)",10
+        .byte "\t\t\telif k == 12:",10
+        .byte "\t\t\t\tif <py>(16, p[3:]):",10
+        .byte "\t\t\t\t\treply(seq, 0, '')",10
+        .byte "\t\t\t\telse:",10
+        .byte "\t\t\t\t\treply(seq, 1, '', 7)",10
+        .byte "\t\t\telse:",10
+        .byte "\t\t\t\treply(seq, 1, '')",10
+        .byte "\t\telif op == 129:",10
+        .byte "\t\t\tprint(p, end='')",10
+        .byte "\t\telif op == 131:",10
+        .byte "\t\t\tprint('pythia: card error', ord(p[0]))",10
+        .byte "\tdef mode():",10
+        .byte "\t\tif peek(0xC029) & 128:",10
+        .byte "\t\t\treturn 'super hi-res'",10
+        .byte "\t\tif peek(0xC01A) & 128:",10
+        .byte "\t\t\treturn 'text'",10
+        .byte "\t\tm = 'hires' if peek(0xC01D) & 128 else 'lores'",10
+        .byte "\t\tif peek(0xC01B) & 128:",10
+        .byte "\t\t\tm += ', mixed'",10
+        .byte "\t\treturn m",10
+        .byte "\tdef f16(s):",10
+        .byte "\t\treturn chr(len(s) & 255) + chr(len(s) >> 8) + s",10
+        .byte "\tdef state():",10
+        .byte "\t\trest = f16(<py>(11)[:500]) + f16(mode())",10
+        .byte "\t\tfor row in range(24):",10
+        .byte "\t\t\ta = 0xE00400 + 128 * (row % 8) + 40 * (row // 8)",10
+        .byte "\t\t\tline = ''",10
+        .byte "\t\t\tfor c in range(40):",10
+        .byte "\t\t\t\tb = peek(a + c) & 127",10
+        .byte "\t\t\t\tif b < 32:",10
+        .byte "\t\t\t\t\tb += 64",10
+        .byte "\t\t\t\tline += chr(b)",10
+        .byte "\t\t\trest += f16(line.rstrip())",10
+        .byte "\t\troom = 2031 - len(rest)",10
+        .byte "\t\tg = ''",10
+        .byte "\t\tn = 0",10
+        .byte "\t\ttotal = 0",10
+        .byte "\t\tfor name, v in <py>(10):",10
+        .byte "\t\t\ttotal += 1",10
+        .byte "\t\t\te = f16(name) + f16(repr(type(v))[8:-2]) + f16(<py>(12, v))",10
+        .byte "\t\t\tif len(e) <= room:",10
+        .byte "\t\t\t\tg += e",10
+        .byte "\t\t\t\troom -= len(e)",10
+        .byte "\t\t\t\tn += 1",10
+        .byte "\t\treturn chr(total & 255) + chr(total >> 8) + chr(n & 255) + chr(n >> 8) + g + rest",10
+        .byte "\tdef frames():",10
+        .byte "\t\tcls, msg, trig, total, out = <py>(13)",10
+        .byte "\t\thead = f16(cls) + f16(msg) + chr(trig) + chr(total & 255) + chr(total >> 8)",10
+        .byte "\t\troom = 2031 - len(head)",10
+        .byte "\t\tbody = ''",10
+        .byte "\t\tn = 0",10
+        .byte "\t\twhile n < total:",10
+        .byte "\t\t\tfn, line, fl, locs = <py>(14, n)",10
+        .byte "\t\t\te = f16(fn) + chr(line & 255) + chr(line >> 8) + chr(fl) + chr(len(locs) & 255) + chr(len(locs) >> 8)",10
+        .byte "\t\t\tif len(e) + 2 > room:",10
+        .byte "\t\t\t\tbreak",10
+        .byte "\t\t\troom -= len(e) + 2",10
+        .byte "\t\t\tlb = ''",10
+        .byte "\t\t\tg = 0",10
+        .byte "\t\t\tfor name, v in locs:",10
+        .byte "\t\t\t\tle = f16(name) + f16(repr(type(v))[8:-2]) + f16(<py>(12, v))",10
+        .byte "\t\t\t\tif len(le) > room:",10
+        .byte "\t\t\t\t\tbreak",10
+        .byte "\t\t\t\tlb += le",10
+        .byte "\t\t\t\troom -= len(le)",10
+        .byte "\t\t\t\tg += 1",10
+        .byte "\t\t\tbody += e + chr(g & 255) + chr(g >> 8) + lb",10
+        .byte "\t\t\tn += 1",10
+        .byte "\t\treturn head + chr(n & 255) + chr(n >> 8) + body",10
+        .byte "\tdef done():",10
+        .byte "\t\tif <py>(13) and not <py>(13)[4]:",10
+        .byte "\t\t\t<py>(15, 255, 0)",10
+        .byte "\t\t<py>(4)",10
+        .byte "\tdef serve():",10
+        .byte "\t\t<py>(3)",10
+        .byte "\t\tpoke(0xC0CA, 0)",10
+        .byte "\t\twhile True:",10
+        .byte "\t\t\tf = <py>(8)",10
+        .byte "\t\t\thandle(f)",10
+        .byte "\t\t\tif f[1] == 131 or f[1] == 129 and f[2] & 1:",10
+        .byte "\t\t\t\tif f[1] == 129:",10
+        .byte "\t\t\t\t\tprint()",10
+        .byte "\t\t\t\tdone()",10
+        .byte "\t\t\t\treturn",10
+        .byte "\tdef ask(prompt):",10
+        .byte "\t\t<py>(3)",10
+        .byte "\t\tsend(1, prompt)",10
+        .byte "\t\tsend(2, '')",10
+        .byte "\t\ttext = ''",10
+        .byte "\t\twhile True:",10
+        .byte "\t\t\tseq, op, flags, p = <py>(8)",10
+        .byte "\t\t\tif op == 129:",10
+        .byte "\t\t\t\ttext += p",10
+        .byte "\t\t\t\tif flags & 1:",10
+        .byte "\t\t\t\t\tbreak",10
+        .byte "\t\t\telif op == 131:",10
+        .byte "\t\t\t\tbreak",10
+        .byte "\t\t<py>(4)",10
+        .byte "\t\treturn text",10
+        .byte "\tdef agent(goal):",10
+        .byte "\t\t<py>(3)",10
+        .byte "\t\tsend(1, goal)",10
+        .byte "\t\tsend(6, '')",10
+        .byte "\t\twhile True:",10
+        .byte "\t\t\tf = <py>(8)",10
+        .byte "\t\t\tif f[1] == 129 and f[2] & 1:",10
+        .byte "\t\t\t\tprint(f[3])",10
+        .byte "\t\t\t\tbreak",10
+        .byte "\t\t\tif f[1] == 131:",10
+        .byte "\t\t\t\tprint('pythia: card error', ord(f[3][0]))",10
+        .byte "\t\t\t\tbreak",10
+        .byte "\t\t\thandle(f)",10
+        .byte "\t\tdone()",10
+        .byte "\tdef ns():",10
+        .byte "\t\treturn serve()",10
+        .byte "\tns.serve = serve",10
+        .byte "\tns.ask = ask",10
+        .byte "\tns.agent = agent",10
+        .byte "\tns.state = state",10
+        .byte "\t<py>(2, ns)",10
         .byte "<drv>()",10
         .byte 0
