@@ -3959,6 +3959,10 @@ ga_mro:
         clc
         rts
 
+; A = the hash of the A bytes at [p1] (defs.s LEAF_NM_HASH; objects.s
+; nm_hash is its twin, checked byte for byte).
+fc_nm_hash: LEAF_NM_HASH
+
 ; Carry set and A = the name the str t0 spells, when it is one (the name
 ; table read as ts_intern reads it: hash h = h * 9 + c, NM_HASH's bits;
 ; a bucket's chain); carry clear otherwise. t0 kept.
@@ -3967,6 +3971,8 @@ nm_find:
         ldy #4
         lda [t0],y
         beq @no
+        cmp #NM_LEN_MAX+1       ; (longer: no name, U1b)
+        bcs @no
         sta m0                  ; its length
         lda t0
         clc
@@ -3974,24 +3980,9 @@ nm_find:
         sta p1
         lda t0+2
         sta p1+2
-        stz m1                  ; the hash
-        ldy #$0000
-@h:     lda [p1],y
-        and #$00FF
-        pha
-        lda m1
-        asl a
-        asl a
-        asl a
-        clc
-        adc m1
-        adc 1,s
-        and #NM_HASH
+        lda m0                  ; the hash (ts_intern's own source)
+        jsr fc_nm_hash
         sta m1
-        pla
-        iny
-        cpy m0
-        bne @h
         lda #^nm_text
         sta p2+2
         lda m1

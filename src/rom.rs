@@ -759,7 +759,7 @@ mod tests {
         };
         for (fe, fc) in [("gc_hold", "fc_hold"), ("gc_drop", "fc_drop"), ("mt_arg", "fc_arg"), ("p0_r0", "fc_p0_r0"),
             ("ret_bool", "fc_ret_bool"), ("str_tp2", "fc_str_tp2"), ("hd_t0", "fc_hd_t0"), ("hd_set", "fc_hd_set"),
-            ("gc_hold", "fd_hold"), ("gc_drop", "fd_drop")] {
+            ("gc_hold", "fd_hold"), ("gc_drop", "fd_drop"), ("nm_hash", "fc_nm_hash")] {
             let (a, b) = (img.symbols[fe], img.symbols[fc]);
             assert!(a >> 16 == 0xFE && [0xFC, 0xFD].contains(&(b >> 16)), "{fe}, {fc}");
             assert_eq!(span(a), span(b), "{fe} and {fc}");

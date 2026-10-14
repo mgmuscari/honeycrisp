@@ -32,6 +32,7 @@ ec_longline: .byte "SyntaxError: line too long (more than 253 characters)",0
 ec_interrupt: .byte "KeyboardInterrupt",0
 ec_timeout: .byte "TimeoutError: the exec ran past 30 s and was stopped",0
 ec_names: .byte "MemoryError: too many names",0
+ec_namelong: .byte "MemoryError: name too long (more than 255 characters)",0
 ec_toolong: .byte "MemoryError: the program is too big to compile",0
 ec_overflow: .byte "OverflowError: integer out of range (31 bits)",0
 ec_syntax: .byte "SyntaxError: invalid syntax",0

@@ -154,24 +154,11 @@ cn_intern:
 ; nm_next (its bucket's chain); NM_HASH+1 buckets (nm_heads, bank $03).
 ; Entry A16 I16; exit A16 I16. X, Y, p2 clobbered.
 ts_intern:
-        sta nm_len
-        stz nm_h                ; hash: h = h*9 + c, 12 bits (classes.s
-        ldy #$0000              ; nm_find: the same rule)
-@h:     lda [p1],y
-        and #$00FF
-        sta nm_c
-        lda nm_h
-        asl a
-        asl a
-        asl a
-        clc
-        adc nm_h
-        adc nm_c
-        and #NM_HASH
-        sta nm_h
-        iny
-        cpy nm_len
-        bne @h
+        cmp #NM_LEN_MAX+1       ; (a name's length is a byte: #11, U1b)
+        bcc @len
+        ldx #ec_namelong & $FFFF
+        jmp ts_raise_fc
+@len:   jsr nm_hash             ; (classes.s nm_find: the same source)
         lda #^nm_text
         sta p2+2
         lda nm_h
@@ -257,6 +244,10 @@ ts_intern:
         rts
 @full:  ldx #ec_names & $FFFF
         jmp ts_raise_fc
+
+; A = the hash of the A bytes at [p1] (defs.s LEAF_NM_HASH; classes.s
+; fc_nm_hash is its twin, checked byte for byte).
+nm_hash: LEAF_NM_HASH
 
 ; Print the name with index A.
 ; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.

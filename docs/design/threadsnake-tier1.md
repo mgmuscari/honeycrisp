@@ -2744,6 +2744,23 @@ names it would need 64K of its own until module dicts replace it.
       named past the old 1,024): MemoryError at U2's tree.
     - **Cost:** the bench is unchanged; boot 57 to 58 (clearing 4,096
       buckets), 56 to 58 on T6a-0, the plan's limit.
+  - **U1b (#11, #12), as built:**
+    - **A name's length is a byte,** so `ts_intern` refuses one over
+      255: `MemoryError: name too long (more than 255 characters)`, as
+      a capacity limit, like "too many names".
+    - At U1 a longer name was silently cut. A 300-character attribute
+      was stored as 44 characters, and interning it again made a new
+      entry each time.
+    - Every name is made through `ts_intern` (the lexer, setattr,
+      `**kwargs` keys). `nm_find` (getattr, hasattr) answers "no name"
+      past 255 and looks the str up in the dict as before.
+      `globals()[k]` makes no name.
+    - **The name hash is one source,** `LEAF_NM_HASH`, with its
+      instances `nm_hash` (`$FE`) and `fc_nm_hash` (`$FC`) checked byte
+      for byte by `leaf_routines_are_the_same_in_both_banks`.
+    - **Pins:** `names_255.py` (source, setattr/getattr, `**kwargs`,
+      `globals()`; it matches CPython) and `names_256_dev.py` (RED at
+      U3b: nothing refused).
 - **U2. Modules and their namespaces.**
   - **The module type.** `TY_MODULE` (24) holds +4 its dict, +8
     `__name__` (a str), +12 its file (a str, or None). The GC marks all

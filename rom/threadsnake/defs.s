@@ -1314,6 +1314,34 @@ thunk:  jsl entry
 ; source: gc_hold and the rest in $FE, fc_hold and the rest in $FC
 ; (rom.rs checks that both assemble to the same bytes). Entry A16 I16;
 ; exit A16 I16; each as its $FE instance says.
+.macro LEAF_NM_HASH
+; A = the hash of the A bytes at [p1]: names' one rule (T6a U1b, #11),
+; h = h * 9 + c, NM_HASH's bits; nm_h = it, nm_len = the length. ts_intern
+; ($FE nm_hash) and nm_find ($FC fc_nm_hash) are its instances.
+; Entry A16 I16; exit A16 I16. Y, nm_c clobbered.
+        sta nm_len
+        stz nm_h
+        ldy #$0000
+@h:     cpy nm_len
+        bcs @x
+        lda [p1],y
+        and #$00FF
+        sta nm_c
+        lda nm_h
+        asl a
+        asl a
+        asl a
+        clc
+        adc nm_h
+        adc nm_c
+        and #NM_HASH
+        sta nm_h
+        iny
+        bra @h
+@x:     lda nm_h
+        rts
+.endmacro
+NM_LEN_MAX = 255            ; a name's characters (its length is a byte)
 .macro LEAF_GC_HOLD
         lda f:gc_tmpn
         cmp #GC_TMP_N*4

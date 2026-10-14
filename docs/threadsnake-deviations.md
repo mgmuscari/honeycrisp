@@ -382,6 +382,17 @@ the table held 1,024.)
 
 Pinned by `tests/threadsnake/names_full_dev.py`.
 
+## A name is at most 255 characters
+
+A name's length is a byte in the name table (T6a), so making a name of
+more than 255 characters stops with `MemoryError: name too long (more
+than 255 characters)`. That covers an identifier in source, `setattr`,
+and a `**kwargs` key. CPython has no such limit. A str of any length is
+still a key of a dict, `globals()`'s included, and `getattr` and
+`hasattr` look a longer one up without making it a name. Pinned by
+`tests/threadsnake/names_256_dev.py` (and `names_255.py`, the most that
+fits).
+
 ## A REPL line is at most 253 characters
 
 Palimpsest's GETLN holds 254 characters and ends a line there by itself.
