@@ -2330,6 +2330,15 @@ frames:
       indentation stack ($03A0D0, asserted).
     - ROM: `$FC` +1,913, `$FD` +1,819 (the drivers' source), `$FE` +104
       (T5's `$FC`: 9,331, under #7's 10.5K).
+- **U5c. `%`'s error order (mailbox #18, #19), as built:** `<pmod>`'s
+  first pass appends into a list it owns, inside try/except Exception,
+  so a native error part-way (%d of a str, too few or too many
+  arguments) leaves the values before it; their `__str__`s run in order,
+  and the second pass raises the same error at the same point, as
+  CPython does. Pins: `percent_order.py` (RED: the TypeError came before
+  a raising or printing `__str__`), `percent_mutate_dev.py` (a mapping
+  changed by a value's `__str__`: the deviation). Prelude source only,
+  and `<pmm>` takes the list in both passes.
 - **U6. Limits, torture, deviations.**
   - The T5 corpus under torture; frame budgets set where a test needs
     one, each with its reason.

@@ -2807,9 +2807,9 @@ bi_asc: lda #0
         sta r0+2
         rts
 
-; <pmm>(mode, f, v, strs): <pmod>'s two passes of str % v (fm_mod): mode
-; 0, a list of (x, ord(c)) for each %s, %r and %a's value; mode 1, the
-; str with strs's items, in order, for those.
+; <pmm>(mode, f, v, l): <pmod>'s two passes of str % v (fm_mod): mode
+; 0, (x, ord(c)) onto the list l for each %s, %r and %a's value, as far
+; as it gets; mode 1, the str with l's strs, in order, for those.
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 bi_pmm: lda #0
         jsr fc_arg
@@ -2817,17 +2817,7 @@ bi_pmm: lda #0
         lsr a
         inc a
         sta f:fm_pm
-        cmp #1
-        bne @take
-        lda #4
-        jsl ls_new_l
-        lda p0
-        sta f:fm_pl
-        lda p0+2
-        sta f:fm_pl+2
-        jsr fc_hold
-        bra @go
-@take:  lda #3
+        lda #3
         jsr fc_arg
         lda t0
         sta f:fm_pl
@@ -2844,11 +2834,7 @@ bi_pmm: lda #0
         lda #1
         jsr fc_arg
         jsr fm_mod
-        lda f:fm_pm
-        cmp #1
-        bne @x
-        jsr fc_drop
-@x:     lda #0
+        lda #0
         sta f:fm_pm
         rts
 

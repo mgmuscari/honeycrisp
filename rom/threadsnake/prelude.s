@@ -98,8 +98,13 @@ gl_src:
         .assert * - gl_src = (PL_LAST + 1 - PL_VIA) * 2, "a generator helper without its source"
 gl_pmod:                        ; (T5 U5: str % args when a value's str(),
         .byte "def <pmod>(f, v):",10 ; repr() or ascii() must run code: the
-        .byte "\treturn <pmm>(1, f, v, [str(x) if c == 115 else repr(x) if c == 114 else ascii(x) for x, c in <pmm>(0, f, v, 0)])",10
-        .byte 0                 ; native % collects them, then takes them)
+        .byte "\tl = []",10      ; native % collects them, then takes them;
+        .byte "\ttry:",10        ; an error the first pass meets is raised
+        .byte "\t\t<pmm>(0, f, v, l)",10 ; again by the second, after the
+        .byte "\texcept Exception:",10 ; values before it ran their code,
+        .byte "\t\tpass",10     ; where CPython raises it, U5c)
+        .byte "\treturn <pmm>(1, f, v, [str(x) if c == 115 else repr(x) if c == 114 else ascii(x) for x, c in l])",10
+        .byte 0
 gl_pformat:                     ; (T5 U5: str.format when a field's value,
         .byte "def <pformat>(s, *a, **k):",10 ; attribute or item runs code)
         .byte "\tm = [0, 0]",10

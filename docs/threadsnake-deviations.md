@@ -555,7 +555,11 @@ under one of these lines. CPython calls the dunder in every case.
 - (NOPL format) `str % args` whose mapping is an instance with
   `__getitem__`, when the format looks a key up in it (`'%(k)s' % G()`;
   `'abc' % G()` is fine), or a dict there whose key that collides is an
-  instance: the SystemError. Every other way
+  instance: the SystemError. And when a value's `__str__` changes the
+  mapping it came from, the key looked up after it sees the change
+  (`<pmod>`'s second pass looks every key up again): `'%(n)d %(x)s' % d`,
+  x's `__str__` setting `d['n'] = 2`, gives `2 m` where CPython gives
+  `1 m`. Pinned by `tests/threadsnake/percent_mutate_dev.py`. Every other way
   `%`, `str.format`, f-strings, `format()` and `ascii()` meet an
   instance runs its code as CPython's (T5 U5). Pinned by
   `tests/threadsnake/percent_inst_dev.py`.
