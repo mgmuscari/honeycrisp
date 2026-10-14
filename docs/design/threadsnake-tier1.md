@@ -2432,6 +2432,10 @@ frames:
   `ctrl_c_typed_ahead_at_the_prompt_discards_the_statement` (through the
   type-ahead queue, as the agent types). Not built: a test with a live
   Pythia session (the queue is the agent's own key path).
+- **U6c. A raw f-string's `\\` before its quote (mailbox #28), as
+  built:** `cp_frun` paired a raw backslash only with a quote, so
+  `rf'{1}\\'` went on past its closing quote; it pairs with a backslash
+  too. Pinned by `fstring_raw.py` (the verifier's r15, r18, r20).
 - **The close.** `docs/reviews/threadsnake-t5.md` with the mailbox
   beside it. Merging waits for Maddy.
 

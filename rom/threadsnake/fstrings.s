@@ -265,15 +265,17 @@ cp_frun:
         iny
         cmp #'\\'
         bne @put
-        lda f:lx_pfx            ; raw: the backslash, and a quote after it
-        bpl @cook               ; as it is
-        lda #'\\'
+        lda f:lx_pfx            ; raw: the backslash, and a quote or a
+        bpl @cook               ; backslash after it, as they are (so
+        lda #'\\'              ; rf'\\' ends at its quote: #28)
         jsr @store
         lda [lx_pos],y
         and #$00FF
         cmp lx_c
+        beq @pair
+        cmp #'\\'
         bne @l1
-        iny
+@pair:  iny
         bra @put
 @l1:    brl @l
 @cook:  lda [lx_pos],y
