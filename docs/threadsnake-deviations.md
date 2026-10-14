@@ -45,12 +45,15 @@ Each object is under 64 KB (one bank), so:
   `MemoryError` (`repr([x, x, x])` with x a 30,000-character str;
   `str([123456789] * 16000)`). `print` writes out what fills its capture,
   so a print that long shows whole (T4 U9).
+- a formatted str too (`'%99999d' % 1`, `format(1, '99999')`, an
+  f-string's or `.format`'s field that wide).
 One more item or character than that is `MemoryError`; CPython goes on.
 
 Pinned by `tests/threadsnake/memory.py`, `tests/threadsnake/strmax.py`,
 `tests/threadsnake/list_16383.py`, `tests/threadsnake/dict_5461.py`,
 `tests/threadsnake/repr_over_64k.py`, `tests/threadsnake/str_over_64k.py` and
-`tests/threadsnake/try_memory.py` (a `MemoryError` caught).
+`tests/threadsnake/try_memory.py` (a `MemoryError` caught) and
+`tests/threadsnake/fmt_huge_dev.py`.
 
 ## Strings are bytes
 
@@ -209,6 +212,25 @@ CPython's: `format(5, '.2')` is still "Precision not allowed in integer
 format specifier", and a str's `f` is still "Unknown format code".
 
 Pinned by `tests/threadsnake/fmt_float_dev.py`.
+
+## No TabError
+
+The lexer takes a tab to the next multiple of 8 and compares columns, so
+a block that mixes tabs and spaces runs where CPython 3.13 raises
+`TabError: inconsistent use of tabs and spaces in indentation`. (The
+prelude is all tabs: rom.rs `the_prelude_is_indented_by_tabs`.) The fix
+comes with T6a's importer, which first reads people's files. Pinned by
+`tests/threadsnake/taberror_dev.py`.
+
+## A builtin type's `__format__` is `format()`
+
+`int.__format__`, `str.__format__` and every builtin type's (and a
+builtin value's bound `__format__`) is the builtin `format()` itself,
+which does the same work: `int.__format__(5, 'x')` is `'5'`. Its repr
+is `<built-in function format>` where CPython's is `<method
+'__format__' of 'int' objects>`, and a spec that isn't a str says
+"format() argument 2 must be str" where CPython says "__format__()
+argument must be str". Pinned by `tests/threadsnake/format_method_dev.py`.
 
 ## Error messages: the same line, minus CPython's extras
 

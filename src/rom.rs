@@ -1649,6 +1649,8 @@ mod tests {
     /// (methods.s mt_jname, and mt_init's grid): str.format's column holds
     /// a placeholder whose real name is the builtin "format"'s, and a
     /// reader of its own would print `<format>` (T5 U3b, mailbox #10).
+    /// mt_call reads it inline, on every method call's hot path (#22): no
+    /// message of str.format's prints that err_name (#12's n7).
     #[test]
     fn only_mt_jname_reads_a_methods_name() {
         let mut bad = Vec::new();
@@ -1661,7 +1663,7 @@ mod tests {
                         label = l;
                     }
                 }
-                if code.contains("mt_tab+1") && !["mt_jname", "mt_init"].contains(&label) {
+                if code.contains("mt_tab+1") && !["mt_jname", "mt_init", "mt_call"].contains(&label) {
                     bad.push(format!("{name}:{}: in {label}", n + 1));
                 }
             }

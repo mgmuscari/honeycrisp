@@ -569,8 +569,34 @@ mt_data:
         lda [p2],y
         sta r0+2
         rts
-@no:    ldx #ec_noattr & $FFFF
+@no:    jsr mt_xattr            ; (__class__, __format__: T5 U6)
+        bcs @x
+        ldx #ec_noattr & $FFFF
         jmp ts_raise_fc
+
+; Carry set and r0 = the attribute err_name of the builtin value t0 when
+; it is __class__ (its type) or __format__ (format(), bound to it: a
+; builtin type's __format__ is format()'s, T5 U6); carry clear else.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+mt_xattr:
+        lda err_name
+        sec
+        sbc f:cn_first
+        cmp #CN_CLASS
+        beq @cls
+        cmp #DN_FORMAT
+        bne @no
+        lda #C_BUILTIN+4*BI_FORMAT
+        sta r0
+        stz r0+2
+        jsl cl_bind_l
+        sec
+        rts
+@cls:   jsr ts_typecell
+        sec
+        rts
+@no:    clc
+        rts
 
 ; A = which of an int's attributes err_name is when t0 is an int or a
 ; bool (J_REAL - J_REAL .. J_DENOMINATOR - J_REAL), carry set; carry clear
@@ -690,7 +716,19 @@ ty_attr:
         stz r0+2
         rts
 @no1:   pla
-@no:    jsr ts_typename         ; (a type: its own name, below)
+@no:    lda err_name            ; a builtin type's __format__: format()
+        sec                     ; (unbound); its __class__: type (T5 U6)
+        sbc f:cn_first
+        ldx #C_BUILTIN+4*BI_FORMAT
+        cmp #DN_FORMAT
+        beq @xr
+        ldx #C_BUILTIN+4*BI_TYPE
+        cmp #CN_CLASS
+        bne @nx
+@xr:    stx r0
+        stz r0+2
+        rts
+@nx:    jsr ts_typename         ; (a type: its own name, below)
         jsr ts_err_begin
         ldx #s_tyattr0 & $FFFF
         jsr ts_puts
@@ -1293,10 +1331,10 @@ mt_call:
         ldy #2
         lda [bi_args],y
         sta err_a+2
-        phx
-        txa
-        jsr mt_jname
-        plx
+        lda mt_tab+1,x          ; (inline, not mt_jname: every method
+        and #$00FF              ; call's hot path, T5 U6 #22; no message
+        clc                     ; of str.format's prints this name, #12)
+        adc #MT_FIRST
         sta err_name
         lda f:bi_kwc            ; keywords: only where MK_KW
         beq @call

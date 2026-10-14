@@ -468,6 +468,7 @@ ts_truth_l:
         LONG bi_pmm_l, bi_pmm
         LONG bi_fsplit_l, bi_fsplit
         LONG sx_format_l, sx_format
+        LONG cl_bind_l, cl_bind         ; (methods.s mt_xattr: T5 U6)
         LONG fm_opconv_l, fm_opconv
         LONG fm_opfmt_l, fm_opfmt
         LONG fm_opbstr_l, fm_opbstr

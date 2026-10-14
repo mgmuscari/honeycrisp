@@ -33,3 +33,13 @@ print(f"""{x!r:>3}
 {'''inner'''}""")
 print(rf'''{x}\d
 \n{y}''')
+def g():
+    '''   first
+       x
+    '''
+def h():
+    '''	tab first
+	y'''
+def k():
+    '''  x  '''
+print(repr(g.__doc__), repr(h.__doc__), repr(k.__doc__))

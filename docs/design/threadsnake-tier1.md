@@ -2397,6 +2397,29 @@ frames:
     today's behaviour; the fix is T6a's, with the importer.
   - Benchmarks against T5-0: `'%d %s' % (i, s)` and `f'{i} {s}'` in a
     loop, plus T4's while/for/call/append/split set, boot.
+  - **As built:**
+    - `__class__` on every builtin value is its type, and `__format__`
+      on one is `format()` bound to it; a builtin type's `__format__`
+      is `format()` (mt_xattr, ty_attr's miss): mailbox #17, #21, with
+      `object.__format__` from U5. Pins: `format_methods.py`;
+      `format_method_dev.py` for the repr and one message (a deviation
+      section).
+    - Deviation pins: `taberror_dev.py` (no TabError, #4),
+      `fmt_huge_dev.py` (a formatted str past 64 KB).
+    - A docstring's first line loses its leading spaces and tabs, as
+      3.13's (#21, reviewer): `cp_cleandoc`; pinned in
+      `strings_triple_raw.py`.
+    - **#22, the hot-path shift:** U3b's mt_jname call in mt_call (every
+      method call's err_name) cost about 2 frames on append and
+      dict.get; mt_call reads the name inline again (the lint allows it,
+      with why). Measured with it inline: append 190→188, dict.get
+      178→176, split 165→164, lower().split() 215→214.
+    - **Frames against T5-0 (70ce68a):** while 322→323, for 132, call
+      164, call_kw 242, append 187→188, lower().split() 213→214, split
+      164, dict.get 174→176 (+1.1%), sorted 227, iters 318, keyed sort
+      635→636, raise_keyerror 214, raise_hasattr 80; boot 56 → 56.
+      Formatting 1,000 times: `'%d %s' % (i, s)` 167 frames, `f'{i}
+      {s}'` 138.
 - **The close.** `docs/reviews/threadsnake-t5.md` with the mailbox
   beside it. Merging waits for Maddy.
 

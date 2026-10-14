@@ -1724,8 +1724,8 @@ cp_isdoc:
         sec
         rts
 
-; A docstring as CPython 3.13 compiles it: the lines after the first
-; lose the indent they all have (tabs to multiples of 8; lines of
+; A docstring as CPython 3.13 compiles it: the first line loses its
+; leading spaces and tabs, the lines after it the indent they all have (tabs to multiples of 8; lines of
 ; spaces alone count for none and become empty). p2 = the str, X its
 ; constant's place (cp_consts), which gets the new one.
 ; Entry A16 I16; exit A16 I16. A, X, Y, p0, p2 clobbered.
@@ -1766,7 +1766,14 @@ cp_cleandoc:
         bcs @count
         iny                     ; (past its newline)
         bra @line
-@none:  plx                     ; no second line: as it is
+@none:  ldy #6                  ; no second line: as it is, but for
+        lda [p2],y              ; its leading spaces and tabs
+        and #$00FF
+        cmp #' '
+        beq @count
+        cmp #9
+        beq @count
+        plx
         rts
 @count: lda f:cd_ind            ; (all blank: none)
         cmp #$FFFF
@@ -1796,7 +1803,18 @@ cp_cleandoc:
 @pass:  lda #6
         sta cp_t                ; where the next goes (p0 + it)
         ldy #6
-@p1:    tya                     ; the first line, as it is
+@lw:    tya                     ; the first line: its leading spaces and
+        cmp f:cd_end            ; tabs go (3.13's), the rest as it is
+        bcs @p1
+        lda [p2],y
+        and #$00FF
+        cmp #' '
+        beq @lw1
+        cmp #9
+        bne @p1
+@lw1:   iny
+        bra @lw
+@p1:    tya
         cmp f:cd_end
         bcs @pd
         lda [p2],y
