@@ -7,7 +7,7 @@ use std::time::Duration;
 use crate::agent_panel::Kind;
 use crate::slot::vmode;
 
-use super::http::{action_schema_mouse, display_name, parse_with, same_screen, screen_change, system_prompt_for, text_block, text_rows, Frame, Pointer, Step as Parsed};
+use super::wire::{action_schema_mouse, display_name, parse_with, same_screen, screen_change, system_prompt_for, text_block, text_rows, Frame, Pointer, Step as Parsed};
 use super::machine::{Blocking, Config, Env, Observation, Outcome, Profile, Step};
 use super::Action;
 

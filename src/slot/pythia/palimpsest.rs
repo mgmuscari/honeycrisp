@@ -478,7 +478,7 @@ mod tests {
     use super::*;
     use crate::agent_panel::Kind;
     use crate::slot::pythia::backend::Event;
-    use crate::slot::pythia::http::Frame;
+    use crate::slot::pythia::wire::Frame;
     use crate::slot::pythia::{Pause, PauseFrame};
     use crate::slot::pythia::machine::{Machine, State, Verdict};
     use std::collections::VecDeque;

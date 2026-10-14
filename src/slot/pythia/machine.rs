@@ -19,7 +19,7 @@ use crate::agent_panel::Kind;
 
 use super::backend::Event;
 use super::history::{History, Notebook};
-use super::http::{answer_text, thought_of, to_ascii, Frame};
+use super::wire::{answer_text, thought_of, to_ascii, Frame};
 use super::Action;
 
 /// The driver's answer to a proposal: verdict, reason/value, data read.

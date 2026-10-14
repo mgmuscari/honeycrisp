@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::json;
 
-use super::http::{answer_text, base64, frame_png};
+use super::wire::{answer_text, base64, frame_png};
 use super::machine::Trace;
 
 pub struct Recorder {
