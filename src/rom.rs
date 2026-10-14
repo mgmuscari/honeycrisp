@@ -1139,7 +1139,12 @@ mod tests {
                 sent += 1;
             }
             m.run_frame();
-            if sent == keys.len() && shows(&m, "9") { break; }
+            // (the reply itself, under its line: the banner's clock can
+            // show a '9')
+            let lines: Vec<String> = screen(&m).iter().map(|l| l.trim_end().to_string()).collect();
+            let done = lines.iter().rposition(|l| l == ">>> g() + len(g.__doc__)")
+                .is_some_and(|i| lines.get(i + 1).is_some_and(|n| n == "9"));
+            if sent == keys.len() && done { break; }
         }
         assert_eq!(reply(&m, "g() + len(g.__doc__)"), ["9"]);
     }
