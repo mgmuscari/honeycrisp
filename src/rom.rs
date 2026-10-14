@@ -1066,6 +1066,67 @@ mod tests {
         assert_eq!(reply(&m, "g() + len(g.__doc__)"), ["9"]);
     }
 
+    /// Keys typed with no Return after them.
+    fn type_keys(m: &mut Machine, s: &str) {
+        for c in s.bytes() {
+            while m.sys.adb.kbd & 0x80 != 0 { m.run_frame(); }
+            m.sys.adb.key_down(c);
+            m.sys.adb.key_up();
+            m.run_frame();
+        }
+        for _ in 0..10 { m.run_frame(); }
+    }
+
+    /// U6b (mailbox #25, #26, #27): Ctrl-C at the prompt throws the
+    /// statement away (KeyboardInterrupt, a fresh `>>>`): half-typed, in a
+    /// triple, in a block; nothing of it runs, and no Ctrl-C is left for
+    /// the next statement to meet. A backslash in a one-line string keeps
+    /// its quote from closing it, so `(` there leaves no `...` waiting.
+    #[test]
+    fn ctrl_c_at_the_prompt_discards_the_statement() {
+        let mut m = boot();
+        run(&mut m, 120);
+        type_keys(&mut m, "y = 5\x03");
+        assert!(shows(&m, "KeyboardInterrupt"), "{:#?}", screen(&m));
+        type_line(&mut m, "print(y)");
+        assert_eq!(reply(&m, "print(y)"), ["NameError: name 'y' is not defined"]);
+        type_line(&mut m, "s = '''abc");
+        type_keys(&mut m, "def\x03");
+        type_line(&mut m, "print(1)");
+        assert_eq!(reply(&m, "print(1)"), ["1"]);
+        type_line(&mut m, "if True:");
+        type_line(&mut m, "    z = 3");
+        type_keys(&mut m, "\x03");
+        type_line(&mut m, "print(z)");
+        assert_eq!(reply(&m, "print(z)"), ["NameError: name 'z' is not defined"]);
+        type_line(&mut m, "(");
+        type_keys(&mut m, "\x03");
+        type_line(&mut m, "print(2)");
+        assert_eq!(reply(&m, "print(2)"), ["2"]);
+        type_line(&mut m, "x = '\\'('");
+        type_line(&mut m, "print(x)");
+        assert_eq!(reply(&m, "print(x)"), ["'("]);
+        type_line(&mut m, "print(\"a\\\"(\")");
+        assert_eq!(reply(&m, "print(\"a\\\"(\")"), ["a\"("]);
+    }
+
+    /// U6b: the same Ctrl-C through the type-ahead queue, as Pythia's
+    /// agent types it in Keyboard mode: `(`, Return, Ctrl-C, `print(1)`.
+    #[test]
+    fn ctrl_c_typed_ahead_at_the_prompt_discards_the_statement() {
+        use crate::cpu::Bus;
+        let mut m = boot();
+        run(&mut m, 120);
+        let keys = b"(\r\x83print(1)\r";
+        for (i, k) in keys.iter().enumerate() {
+            m.sys.write((KEYQ_BUF + i as u16) as u32, *k);
+        }
+        m.sys.write(KEYQ_TAIL as u32, keys.len() as u8);
+        run(&mut m, 60);
+        assert!(shows(&m, "KeyboardInterrupt"), "{:#?}", screen(&m));
+        assert_eq!(reply(&m, "print(1)"), ["1"]);
+    }
+
     /// Mailbox #77: KEYIN takes a queued key, then keeps it only if a
     /// Pythia in slot 4 isn't KILLED, so whoever reads keys (here the
     /// monitor's GETLN), no queued key is taken after a KILL at any of

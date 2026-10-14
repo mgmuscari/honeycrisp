@@ -460,7 +460,8 @@ rh_col     = $6A05          ; and the column it started at
 rh_t       = $6A06          ; scratch
 rh_r       = $6A07
 rh_t2      = $6A08
-        .assert rh_ring + RH_N*256 <= rh_magic && rh_t2 < $6A10, "the history ring's span"
+rh_cc      = $6A09          ; nonzero: Ctrl-C cancelled the line (repl.s, T5 U6b)
+        .assert rh_ring + RH_N*256 <= rh_magic && rh_cc + 2 <= $6A10, "the history ring's span"
 ; bank $04: bytecode being compiled, and its constants
 cp_code    = $040000        ; bytecode, to $04BFFF
 CP_CODE_END = $C000

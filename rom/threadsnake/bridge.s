@@ -221,8 +221,11 @@ getlnh: lda rh_magic            ; set up since the last reset? (a disk
 @ok:    lda ch
         sta rh_col
         stz rh_cur
+        stz rh_cc
         ldx #$00
 @key:   jsr rdkey
+        cmp #$83                ; Ctrl-C: the line cancelled, not kept
+        beq @cc                 ; (ts_repl reads rh_cc: T5 U6b)
         cmp #$FF                ; delete
         beq @bs
         cmp #$88                ; backspace / left arrow
@@ -244,6 +247,11 @@ getlnh: lda rh_magic            ; set up since the last reset? (a disk
         sta inbuf,x
         jsr cout
         jmp rh_keep
+@cc:    inc rh_cc
+        ldx #$00
+        lda #$8D
+        sta inbuf,x
+        jmp cout
 @bs:    cpx #$00
         beq @key
         dex

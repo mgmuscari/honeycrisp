@@ -2420,6 +2420,18 @@ frames:
       635→636, raise_keyerror 214, raise_hasattr 80; boot 56 → 56.
       Formatting 1,000 times: `'%d %s' % (i, s)` 167 frames, `f'{i}
       {s}'` 138.
+- **U6b. #25-#27's REPL fixes, as built:** a backslash in a one-line
+  string passes the next character in `rp_scan` (so `x = '\'('` leaves
+  no `...` waiting); Ctrl-C at the prompt: `getlnh` sets `rh_cc` and
+  returns an empty line (not kept in the history), and `ts_repl`, after
+  any card attention, prints `KeyboardInterrupt` and starts over, the
+  statement's text and scan state discarded together. GETLN took the key,
+  so no Ctrl-C is left for the next statement. Pins (rom.rs):
+  `ctrl_c_at_the_prompt_discards_the_statement` (half-typed, in a
+  triple, in a block, an open bracket, the two backslash strings) and
+  `ctrl_c_typed_ahead_at_the_prompt_discards_the_statement` (through the
+  type-ahead queue, as the agent types). Not built: a test with a live
+  Pythia session (the queue is the agent's own key path).
 - **The close.** `docs/reviews/threadsnake-t5.md` with the mailbox
   beside it. Merging waits for Maddy.
 

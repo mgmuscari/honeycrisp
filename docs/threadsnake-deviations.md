@@ -601,6 +601,10 @@ oracle (a test would need a thousand names).
   empty line), and while brackets or a triple-quoted string are open
   (a blank line inside them doesn't end it: T5 U5d).
 - Output goes to the 40-column screen; long lines wrap.
+- Ctrl-C at the prompt (`>>>` or `...`) throws the statement being
+  typed away and prints `KeyboardInterrupt`, as CPython's REPL does; in
+  a Pythia session's Keyboard mode too, and the session goes on (T5
+  U6b). The hard stop below is for running code.
 - Ctrl-C stops a running program (`KeyboardInterrupt`) from the keyboard,
   or from the type-ahead queue only when it is at the queue's head: if
   the Pythia agent has typed ahead, its Ctrl-C waits until the keys before

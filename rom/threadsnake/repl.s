@@ -118,7 +118,15 @@ ts_repl:
         lda #$0000              ; it did: the line goes, serve()
         sta f:py_attreq
         jmp ts_serve
-@line:
+@line:  lda f:rh_cc             ; Ctrl-C at the prompt: the statement goes
+        and #$00FF              ; (bridge.s getlnh; T5 U6b, #26)
+        beq @nc
+        lda #$0000
+        sta f:rh_cc
+        ldx #s_kbint & $FFFF
+        jsr ts_puts
+        jmp ts_repl
+@nc:
         cpx #RP_LINE_MAX+1
         bcc @short
 @drop:  jsl BR_RDKEY            ; GETLN stopped at its buffer's end: the
@@ -474,8 +482,13 @@ rp_scan:
         beq @code
         cmp #'#'
         beq @x                  ; the rest of the line is a comment
-        xba                     ; in a string: until its quote
-        cmp rp_q+1
+        xba                     ; in a string: until its quote (a
+        cmp #'\\'              ; backslash passes the next character,
+        bne @sq                 ; in a raw one too: #25)
+        lda #1
+        sta f:rp_skip
+        rts
+@sq:    cmp rp_q+1
         bne @x
         lda #0
         sta rp_q+1
@@ -558,6 +571,7 @@ ts_native:
         rts
 
 s_prompt: .byte ">>> ",0
+s_kbint: .byte "KeyboardInterrupt",10,0
 s_small: .byte "THREADSNAKE NEEDS 384K",10,0
 s_more: .byte "... ",0
 
