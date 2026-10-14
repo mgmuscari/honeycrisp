@@ -421,8 +421,8 @@ CPython runs them. Pinned by `tests/threadsnake/exc_text_inst_dev.py`.
 
 `class E(ValueError)` and the like work as CPython's (U15): `except`,
 `isinstance`, `issubclass`, `__mro__`, `args`, `super().__init__(...)`,
-attributes set on it, its methods, and its `__str__` and `__repr__` when
-`str()`, `repr()` or `print` asks. What differs:
+attributes set on it, its methods, `raise E` (its `__init__` runs), and
+every dunder an instance's class can have. What differs:
 
 - An uncaught one's line, and a Pythia pause's message, print its args
   as BaseException's `str()` does, never its class's `__str__` (#5.3:
@@ -432,10 +432,9 @@ attributes set on it, its methods, and its `__str__` and `__repr__` when
   `AttributeError: Threadsnake can't set or delete an exception's
   'args'`. Any other attribute (`value` too) goes in its dict, as
   CPython's.
-- Until U15b (loud, never a wrong answer): `raise E` where E has an
-  `__init__` of its own is a TypeError (`raise E()` works), and so is
-  making an exception class whose MRO has a dunder other than
-  `__init__`, `__str__` and `__repr__` (`__eq__`, `__add__` ...).
+- A generator's `throw(E)`, E a class with an `__init__` of its own, is
+  `TypeError: throw() takes C() in Threadsnake when C has an __init__ of
+  its own`; `throw(E())` works.
 
 Bases CPython refuses for their layouts (`class E(OSError, StopIteration)`)
 are accepted. Pinned by `tests/threadsnake/exc_class_dev.py`.

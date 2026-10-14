@@ -1288,7 +1288,10 @@ dn_isiter:
         lda [t0]
         and #$00FF
         cmp #TY_INST
+        beq @i
+        cmp #TY_EXC             ; (an exception of a class's own, U15b)
         bne @no
+@i:
         ldy #IN_CLASS+2
         lda [t0],y
         beq @no
@@ -1603,8 +1606,10 @@ dn_iterret:
         cmp #TY_GEN
         beq @push
         cmp #TY_INST
+        beq @i
+        cmp #TY_EXC             ; (dn_icls asks its class)
         bne @bad
-        phx
+@i:     phx
         lda t0+2
         pha
         lda t0

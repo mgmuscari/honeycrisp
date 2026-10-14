@@ -996,7 +996,7 @@ op_call_ex:
         jsr ts_type
         cmp #TY_BOUND
         beq @bnd
-        cmp #TY_INST            ; an instance: its __call__, it first (U11)
+        jsr ty_inst             ; an instance: its __call__, it first (U11)
         bne @count
         jsl dn_callfn_l
         bcc @count

@@ -560,8 +560,9 @@ op_raise:
         ldy #1
         lda [vm_ip],y
         and #$00FF
-        beq @again
-        cmp #2
+        bne @some
+        brl @again
+@some:  cmp #2
         bne @one
         jsr vm_peek_t0          ; the cause: None, or an exception
         lda t0+2
@@ -571,7 +572,10 @@ op_raise:
         beq @x
 @cobj:  jsl ex_inst_l           ; (exc.s: a class made one)
         bcs @cset
-        ldx #ec_causetype & $FFFF
+        cmp #1
+        bne @ncall
+        brl @call
+@ncall: ldx #ec_causetype & $FFFF
         jmp ts_raise_fc
 @cset:  jsr vm_top_p2           ; (in its cell)
         ldy #2
@@ -604,7 +608,9 @@ op_raise:
         bcc @type
         jsr vm_drop
         jmp ex_raise
-@type:  ldx #ec_raisetype & $FFFF
+@type:  cmp #1                  ; a class whose __init__ is its own: the
+        beq @call               ; prelude calls it and raises (U15b)
+        ldx #ec_raisetype & $FFFF
         jmp ts_raise_fc
 @again: lda f:vm_exc+2          ; raise: the one being handled
         beq @none
@@ -617,6 +623,18 @@ op_raise:
 @rr:    jmp ex_reraise
 @none:  ldx #ec_noactive & $FFFF
         jmp ts_raise_fc
+@call:  ldy #1                  ; (its operands: the class, the cause)
+        lda [vm_ip],y
+        and #$00FF
+        tax
+        lda vm_ip               ; (past the op, as every call leaves it:
+        clc                     ; what <raise> raises arrives in it)
+        adc #2
+        sta vm_ip
+        lda #$0000
+        sta f:fr_knext
+        lda #PL_RAISE
+        jmp gen_opcall
 ; (op_raise: the cause stays above x, pushed back.)
 ; Entry A16 I16; exit A16 I16. A clobbered.
 vm_put_back:

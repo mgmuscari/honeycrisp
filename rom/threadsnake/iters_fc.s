@@ -265,7 +265,10 @@ bi_reversed:
         cmp #TY_VIEW
         beq @view
         cmp #TY_INST            ; an instance: __reversed__, or __len__ and
-        bne @nrev               ; __getitem__ (dunders.s, #45.2)
+        beq @inst               ; __getitem__ (dunders.s, #45.2); an
+        cmp #TY_EXC             ; exception: dn_reversed asks its class
+        bne @nrev
+@inst:
         jsr dn_reversed
         bcc @nrev
         rts

@@ -826,7 +826,9 @@ ex_boot:
 ; ---- raising one (unwind.s) ----------------------------------------------------
 
 ; t0 = r0 = the exception t0 is (itself), or makes (a class: called with
-; no arguments); carry set. Carry clear when it is neither.
+; no arguments); carry set. Carry clear when it is neither (A = 0), or a
+; class whose __init__ is its own must be called by bytecode (A = 1:
+; classes.s cl_excraise, U15b).
 ; Entry A16 I16; exit A16 I16. A, X, Y, p0 clobbered.
 ex_inst:
         lda t0+2
@@ -869,7 +871,8 @@ ex_inst:
         sta r0+2
         sec
         rts
-@no:    clc
+@no:    lda #0
+        clc
         rts
 
 ; An except clause's test: does the exception t0 match t1, a class or a
@@ -1183,7 +1186,11 @@ gm_throw:
         jsr fc_arg
         jsr ex_inst             ; (r0 = it)
         bcs @exc
-        lda t0
+        cmp #1                  ; (a class whose __init__ is its own: a
+        bne @nexc               ; deviation, U15b)
+        ldx #ec_throwown & $FFFF
+        jml ts_raise_fc_l
+@nexc:  lda t0
         sta err_a
         lda t0+2
         sta err_a+2

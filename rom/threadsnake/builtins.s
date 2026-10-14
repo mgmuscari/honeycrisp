@@ -238,7 +238,7 @@ bi_len: lda bi_argc
         bcc @nolen
         jmp int_tag             ; (m0)
 @nolen: jsr ts_type             ; an instance: its __len__ (dunders.s, U11)
-        cmp #TY_INST
+        jsr ty_inst
         bne @nl
         jsl dn_lencall_l
         bcc @nl
@@ -812,7 +812,7 @@ bi_iter:
         jmp bi_callit
 @one:   jsr bi_arg0
         jsr ts_type             ; an instance: its __iter__, tail-called
-        cmp #TY_INST            ; (dunders.s, U10)
+        jsr ty_inst             ; (dunders.s, U10)
         bne @nat
         lda #FRK_ITERC
         jsl dn_itercall_l
@@ -833,7 +833,7 @@ bi_next:
         beq @it
         cmp #TY_GEN
         beq @gen
-        cmp #TY_INST            ; an instance: its __next__, tail-called;
+        jsr ty_inst             ; an instance: its __next__, tail-called;
         bne @nit                ; with a default, prelude.s <next2> (U10)
         jsl dn_nextcall_l
         rts
@@ -1074,7 +1074,7 @@ bi_tobool:
         beq @f
         jsr bi_arg0
         jsr ts_type             ; an instance with __bool__ or __len__:
-        cmp #TY_INST            ; prelude.s <bool>(x) (dunders.s, U11)
+        jsr ty_inst             ; prelude.s <bool>(x) (dunders.s, U11)
         bne @t
         jsl dn_boolcall_l
         bcc @tt

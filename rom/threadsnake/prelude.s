@@ -93,7 +93,19 @@ gl_src:
         .word gl_min & $FFFF, gl_max & $FFFF, gl_sum & $FFFF
         .word gl_hash & $FFFF, gl_hfind & $FFFF, gl_hop & $FFFF
         .word gl_hmap & $FFFF, gl_hset & $FFFF
+        .word gl_raise & $FFFF
         .assert * - gl_src = (PL_LAST + 1 - PL_VIA) * 2, "a generator helper without its source"
+gl_raise:                       ; (U15b, unwind.s op_raise: a class with
+        .byte "def <raise>(c, *f):",10   ; an __init__ of its own, raised as
+        .byte "    if isinstance(c, type):",10 ; a class or as a cause, is
+        .byte "        c = c()",10      ; called here: C's code runs in a
+        .byte "    if not f:",10        ; call, as CPython's raise calls it)
+        .byte "        raise c",10
+        .byte "    f = f[0]",10
+        .byte "    if isinstance(f, type):",10
+        .byte "        f = f()",10
+        .byte "    raise c from f",10
+        .byte 0
 gl_via:
         .byte "def <via>(*a, **k):",10
         .byte "    f = <orig>()",10

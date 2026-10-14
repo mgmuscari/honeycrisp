@@ -348,8 +348,6 @@ bi_mkclass:
         lda #1
         jsr cl_dictprop
         jsr fc_hd_t1_class
-        jsr cl_excdn            ; (U15a: loud until U15b)
-        jsr fc_hd_t1_class
         lda t1                  ; r0 = the class
         sta r0
         lda t1+2
@@ -2074,33 +2072,6 @@ cl_cnot:
         jsl ts_puts_fc
         jmp cl_putname
 
-; U15a: an exception class t1 whose MRO has a dunder other than __init__,
-; __str__ and __repr__ is a TypeError until U15b runs them (loud, never
-; ignored). Anything else: nothing.
-; Entry A16 I16; exit A16 I16 (or never). Everything but the VM registers
-; clobbered.
-cl_excdn:
-        lda t1
-        sta p2
-        sta p1
-        lda t1+2
-        sta p2+2
-        sta p1+2
-        jsr cl_isexc
-        bcc @x
-        jsr cl_fresh
-        ldy #CL_DMASK
-        lda [p1],y
-        bne @no
-        iny
-        iny
-        lda [p1],y
-        and #$FFFF-$0001-DM_RAWKEY ; (bit 16: __str__, __repr__)
-        bne @no
-@x:     rts
-@no:    ldx #ec_excdn & $FFFF
-        jml ts_raise_fc_l
-
 ; t0 = p2 = the class in the callee's slot (bi_base).
 ; Entry A16 I16; exit A16 I16. A, Y clobbered.
 cl_callee:
@@ -2217,9 +2188,9 @@ cl_argtup:
 @x:     rts
 
 ; t0 = r0 = a new exception of the class t0, raised as a class (exc.s
-; ex_inst: called with no arguments), carry set; carry clear when t0 is
-; no exception class. One with an __init__ of its own: TypeError, a
-; pinned deviation (only a call runs it).
+; ex_inst: called with no arguments), carry set; carry clear and A = 0
+; when t0 is no exception class, A = 1 when its __init__ is its own (a
+; frame: unwind.s op_raise has the prelude call it, U15b).
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 cl_excraise:
         lda t0
@@ -2234,8 +2205,9 @@ cl_excraise:
         sta err_name
         jsr cl_find
         bcc @mk
-        ldx #ec_excinit & $FFFF
-        jml ts_raise_fc_l
+        lda #1
+        clc
+        rts
 @mk:    lda #0
         tax
         jsr cl_excargs
@@ -2246,7 +2218,9 @@ cl_excraise:
         sta t0+2
         sta r0+2
         sec
-@x:     rts
+        rts
+@x:     lda #0
+        rts
 
 ; Print the name of r0's class (an instance's; object's: "object").
 ; Entry A16 I16; exit A16 I16. A, X, Y, t0, p2 clobbered.
@@ -3756,18 +3730,14 @@ ga_find:
 ga_rt:
         lda #0
         jsr fc_arg
-        lda t0+2
-        beq @none
-        lda t0
-        and #$0003
-        bne @none
-        lda [t0]
-        and #$00FF
+        jsl ts_type_l           ; ($FFFF: no heap object)
         cmp #TY_CLASS
         beq @cls
+        cmp #TY_EXC             ; (an exception: as an instance, U15b)
+        beq @inst
         cmp #TY_INST
         bne @none
-        lda t0+2                ; an instance: its class's MRO first
+@inst:  lda t0+2                ; an instance: its class's MRO first
         pha
         lda t0
         pha
@@ -5170,8 +5140,11 @@ bi_vars:
         cmp #TY_CLASS
         bne @ni
         jmp cl_dsnap
-@ni:    cmp #TY_INST
+@ni:    cmp #TY_EXC             ; (an exception's dict: U15b)
+        beq @inst
+        cmp #TY_INST
         bne @bad
+@inst:
         jsr cl_idict
         bcc @bad
         lda t3
@@ -5340,9 +5313,8 @@ ec_cnas2: .byte ".__qualname__, not '",0
 ec_typeerr: .byte "TypeError: ",0
 ec_noargs: .byte "() takes no arguments",0
 ec_nokwc: .byte "() takes no keyword arguments",0
-ec_excinit: .byte "TypeError: raise C, a class with an __init__ of its own, runs from T4 U15b (raise C() runs now)",0
 ec_exfield: .byte "AttributeError: Threadsnake can't set or delete an exception's '",1,"'",0
-ec_excdn: .byte "TypeError: an exception class's dunders but __init__, __str__ and __repr__ run from T4 U15b",0
+ec_throwown: .byte "TypeError: throw() takes C() in Threadsnake when C has an __init__ of its own",0
 ec_excself: .byte "TypeError: descriptor '__init__' requires a 'BaseException' object",0
 ec_object: .byte "object",0
 ec_initnone: .byte "TypeError: __init__() should return None, not '",3,"'",0

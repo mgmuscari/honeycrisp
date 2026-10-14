@@ -146,7 +146,7 @@ ss_n       = ss_en + 2              ; and a count
 ss_pc      = ss_n + 2               ; ss_poll's countdown
 tc_fn      = ss_pc + 2              ; vm.s: a builtin's tail call: the function
                                     ; vm_done calls instead of pushing r0 (0: none)
-PL_N       = 47                      ; the prelude's functions (prelude.s),
+PL_N       = 48                      ; the prelude's functions (prelude.s),
 pl_tab     = tc_fn + 4              ; registered at boot, and pythia.s's
                                     ; roots after them (all: gc.s)
                                     ; (the sort's state, cp_kr0 .. ca_top:
@@ -299,18 +299,7 @@ ts_mbank   = cn_first + 2           ; repl.s ts_raise: the bank its message
 fr_knext   = ts_mbank + 2           ; vm_push: the kind (FRK_*) its caller
                                     ; waits with, written once the push has
                                     ; succeeded (#14.1; 0: none)
-c3_n       = fr_knext + 2           ; classes.s cl_c3 (a class's MRO, C3):
-c3_k       = c3_n + 2               ; the bases, the MRO's items so far, a
-c3_i       = c3_k + 2               ; sequence and an item being looked at,
-c3_j       = c3_i + 2               ; a candidate (4), and per sequence its
-c3_c       = c3_j + 2               ; head (C3_MAX + 1 words)
-c3_h       = c3_c + 4               ; (where its holds start in gc_tmp)
-C3_MAX     = 63                     ; (bases at most: a deviation)
-c3_head    = cp_pnames              ; (the heads: in the compiler's cp_pnames,
-                                    ; which no compile uses while a class is
-                                    ; made: <mkclass> never compiles)
-        .assert c3_head + (C3_MAX+1)*2 <= CP_PN_END | $030000, "C3's heads overrun cp_pnames"
-cp_docat   = c3_h + 2               ; compiler.s: where the docstring of the
+cp_docat   = fr_knext + 2           ; compiler.s: where the docstring of the
                                     ; def or class body begun last would start
 cp_doclv   = cp_docat + 2           ; and its unit (cp_lvl; $FFFF: none); per
 cp_docix   = cp_doclv + 2           ; unit, a function's docstring's constant
@@ -363,7 +352,21 @@ ca_top     = cp_pntop + 2           ; compiler.s cp_args: ca_stk in use (bytes)
                                     ; (moved here from after pl_tab when
                                     ; U14's prelude functions filled Tier 1's
                                     ; block)
-        .assert ca_top + 2 <= gc_work, "T4's dunder state runs into gc_work"
+c3_n       = ca_top + 2             ; classes.s cl_c3 (a class's MRO, C3):
+c3_k       = c3_n + 2               ; the bases, the MRO's items so far, a
+c3_i       = c3_k + 2               ; sequence and an item being looked at,
+c3_j       = c3_i + 2               ; a candidate (4), and per sequence its
+c3_c       = c3_j + 2               ; head (C3_MAX + 1 words)
+c3_h       = c3_c + 4               ; (where its holds start in gc_tmp)
+                                    ; (moved here from after fr_knext when
+                                    ; U15b's prelude function filled Tier 1's
+                                    ; block)
+C3_MAX     = 63                     ; (bases at most: a deviation)
+c3_head    = cp_pnames              ; (the heads: in the compiler's cp_pnames,
+                                    ; which no compile uses while a class is
+                                    ; made: <mkclass> never compiles)
+        .assert c3_head + (C3_MAX+1)*2 <= CP_PN_END | $030000, "C3's heads overrun cp_pnames"
+        .assert c3_h + 2 <= gc_work, "T4's dunder state runs into gc_work"
 TS_STATE_END = cl_epoch + 2
         .assert mt_grid + MR_ROWS*MT_NAMES <= cp_kwtop, "the method grid runs into cp_kwn"
         .assert TS_STATE_END <= nm_text, "Tier 1's state runs into the name text"

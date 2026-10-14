@@ -217,7 +217,7 @@ ts_iter_m:
         bne @nview
         jmp vw_iter
 @nview:
-        cmp #TY_INST            ; an instance with __iter__, met natively:
+        jsr ty_inst             ; an instance with __iter__, met natively:
         bne @nit                ; a frame needed (U10)
         jsl dn_isiter_l
         bcc @nit
@@ -1479,11 +1479,12 @@ eq_kind:
 ; in its native re-run (#41).
 ; Entry A16 I16, ts_eq's type on the stack; exit A16 I16, carry clear.
 eq_other:
-        pla
-        cmp #TY_INST            ; (A: t1's kind)
+        pla                     ; (ts_eq's kind: t1's, asked again)
+        jsr ts_type1
+        jsr ty_inst
         beq @i
         jsr ts_type
-        cmp #TY_INST
+        jsr ty_inst
         bne @n
 @i:     jsl dn_eqother_l
 @n:     clc
@@ -1707,7 +1708,7 @@ ts_subscr:
         bcc @rgi
         jmp rg_slice
 @rgi:   jmp rg_index
-@not:   cmp #TY_INST            ; an instance: its __getitem__ (U11)
+@not:   jsr ty_inst             ; an instance: its __getitem__ (U11)
         bne @nsub
         lda #0
         jsl dn_item_l
@@ -2339,7 +2340,7 @@ ts_setitem:
         cmp #TY_DICT
         bne @nd
         jmp dict_set
-@nd:    cmp #TY_INST            ; an instance: its __setitem__ (U11)
+@nd:    jsr ty_inst             ; an instance: its __setitem__ (U11)
         bne @nset
         lda #1
         jsl dn_item_l
@@ -2363,7 +2364,7 @@ ts_setitem:
 ; ts_delitem's instance t0: its __delitem__ (dunders.s, U11); without
 ; one, CPython's words for an object ("doesn't").
 di_inst: jsr ts_type
-        cmp #TY_INST
+        jsr ty_inst
         bne @x
         lda #2
         jsl dn_item_l

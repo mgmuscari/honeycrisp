@@ -674,7 +674,8 @@ PL_HFIND   = 40             ; or a tuple holding one; a key's entry; the
 PL_HOP     = 41             ; dict and set operations, by dn_hop)
 PL_HMAP    = 42             ; (U14b: a dict's many-key operations, and
 PL_HSET    = 43             ; a set's, by dn_hop)
-PL_LAST    = PL_HSET        ; the last helper compiled on first use
+PL_RAISE   = 44             ; (U15b: raise C when C's __init__ is its own)
+PL_LAST    = PL_RAISE       ; the last helper compiled on first use
 GP_ONE     = $80            ; bi_genpl: only when given one positional argument
 
 ; Per builtin: where a call with a generator among its positional
@@ -742,8 +743,11 @@ gs_scan:
         and #$00FF
         cmp #TY_GEN
         beq @yes
-        cmp #TY_INST            ; (an instance with __iter__ too, U10)
+        cmp #TY_INST            ; (an instance with __iter__ too, U10;
+        beq @inst               ; an exception: dn_isiter asks its class)
+        cmp #TY_EXC
         bne @next
+@inst:
         phx
         phy
         lda t0+2
@@ -1084,6 +1088,7 @@ gl_dflt:
         .byte 0, 0, 0, 0, 0, 0  ; <ksort>, <sortedn>, <lsort>, <min>, <max>, <sum>
         .byte 0, 0, 0           ; <hash>, <hfind>, <hop>
         .byte 0, 0              ; <hmap>, <hset>
+        .byte 0                 ; <raise>
         .assert * - gl_dflt = PL_LAST + 1 - PL_VIA, "a generator helper without its defaults"
         .assert PL_ENUM - PL_VIA = 7 && PL_ZIP - PL_VIA = 8, "gl_dflt's order"
 
@@ -1092,7 +1097,7 @@ gl_dflt:
 gen_t0: jsr ts_type
         cmp #TY_GEN
         beq @y
-        cmp #TY_INST            ; (an instance with __iter__: the same way,
+        jsr ty_inst             ; (an instance with __iter__: the same way,
         bne @n                  ; U10)
         jsl dn_isiter_l
         rts
@@ -1155,7 +1160,10 @@ gen_t3: lda [t3]
         cmp #TY_GEN
         beq @y
         cmp #TY_INST
+        beq @inst
+        cmp #TY_EXC             ; (dn_isiter asks its class)
         bne @n
+@inst:
         phy
         lda t0+2
         pha

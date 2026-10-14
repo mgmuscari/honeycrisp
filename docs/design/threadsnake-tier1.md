@@ -1555,8 +1555,28 @@ the lead.
     the same 3 bytes as the `cmp` it replaces); printing asks
     `ex_pneed` for `__str__` (or `__repr__`) alone, since
     BaseException's own stands before any other.
-  - Loud until U15b: `raise C` when C has an `__init__` of its own, and
-    an exception class with another dunder in its MRO (`cl_excdn`).
+  - Loud until U15b (gone there): `raise C` when C has an `__init__` of
+    its own, and an exception class with another dunder in its MRO.
+- **U15b, as built** (#56: an exception of a class's own is an instance):
+  - Every instance gate takes one: `jsr ty_inst` where the gate had just
+    asked ts_type (p2 the object; the same 3 bytes as `cmp #TY_INST`),
+    else a `cmp #TY_EXC` next to the `cmp #TY_INST` (op_binary's and
+    op_unary's inline tests, the [t3]/[m0] scans, dn_isiter, dn_iterret,
+    reversed()). What follows asks the class (dn_icls, IN_CLASS where
+    EX_CLASS is), so a builtin exception, whose class is a cell, has no
+    dunders there, as `object()`'s instances. getattr's raw-key path and
+    `vars()` take one too. rom.rs `every_instance_gate_takes_an_exception`
+    holds it: a `cmp #TY_INST` without TY_EXC within four lines must be
+    named there with why it isn't a gate.
+  - `raise C` (and `raise X from C`) when C's `__init__` is its own:
+    ex_inst says so (A = 1), and op_raise hands its operands to the
+    prelude's `<raise>` (PL_RAISE, gen_opcall, vm_ip past the op as every
+    call leaves it), which calls C and raises. Not a REDO (#56's plan): a
+    REDO puts one result in place of the top operands, and RAISE 2's class
+    sits under its cause. The prelude frame is hidden, as all are.
+  - A generator's `throw(C)` with such a C is a loud deviation.
+  - Tier 1's block took PL_RAISE's 4 bytes: cl_c3's state (c3_n .. c3_h)
+    moved below gc_work.
 - **U16. `with`.**
   - `with a as x, b:` compiles on trys.s's machinery. A new BEFORE_WITH
     loads `__exit__` and runs `__enter__` (plain kind).

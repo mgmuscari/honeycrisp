@@ -659,6 +659,8 @@ op_binary:
         and #$00FF
         cmp #TY_INST
         beq @inst
+        cmp #TY_EXC             ; (an exception: dn_binop asks its class,
+        beq @inst               ; U15b)
 @t1:    lda t1+2
         beq @nat
         lda t1
@@ -667,6 +669,8 @@ op_binary:
         lda [t1]
         and #$00FF
         cmp #TY_INST
+        beq @inst
+        cmp #TY_EXC
         bne @nat
 @inst:  lda f:dn_skip           ; (unless its dunders declined: natively,
         beq @dn                 ; once, with no restart record, its two
@@ -734,8 +738,10 @@ op_unary:
         lda [t0]
         and #$00FF
         cmp #TY_INST
+        beq @inst
+        cmp #TY_EXC             ; (dn_unary asks its class)
         bne @nat
-        lda vm_sp               ; (x back on the stack: a root again)
+@inst:  lda vm_sp               ; (x back on the stack: a root again)
         clc
         adc #4
         sta vm_sp
@@ -948,7 +954,7 @@ vm_call_obj:                    ; (gens.s: a redirected call's function)
         jmp vm_push
 @made:  jmp vm_done
 @heapnc:
-        cmp #TY_INST            ; an instance: its __call__, bound (U11)
+        jsr ty_inst             ; an instance: its __call__, bound (U11)
         bne @nc2
         jsl dn_callinst_l
         bcc @nc2
@@ -1234,7 +1240,7 @@ mf_pop: phy
 op_get_iter:
         jsr vm_peek_t0          ; (x stays a root until its iterator replaces it)
         jsr ts_type             ; an instance: its __iter__'s frame (U10:
-        cmp #TY_INST            ; dunders.s; carry clear: none to run)
+        jsr ty_inst             ; dunders.s; carry clear: none to run)
         bne @n
         jsl dn_getiter_l
         bcc @n0

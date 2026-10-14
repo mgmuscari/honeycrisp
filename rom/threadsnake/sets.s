@@ -1161,8 +1161,10 @@ st_xorscan:
         lda [m0]
         and #$00FF
         cmp #TY_INST
-        bne @n
-        jmp ts_frame_needed
+        beq @f
+        cmp #TY_EXC             ; (any exception: <hset> hashes it as
+        bne @n                  ; CPython does)
+@f:     jmp ts_frame_needed
 @n1:    pla
 @n:     tya
         clc

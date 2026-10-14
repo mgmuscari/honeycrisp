@@ -678,6 +678,51 @@ mod tests {
         }
     }
 
+    /// #56: an exception of a class's own is an instance at every gate. A
+    /// `cmp #TY_INST` has TY_EXC tested within four lines (the gates whose
+    /// next step asks the class: dn_icls and the rest read IN_CLASS, where
+    /// EX_CLASS is), or the gate is containers.s ty_inst's (`jsr ty_inst`,
+    /// no cmp), or the place is named here with why it isn't a gate (U15b).
+    #[test]
+    fn every_instance_gate_takes_an_exception() {
+        let not_gates: &[(&str, &str)] = &[
+            ("ts_typecell", "type(): TY_EXC is sent to the same @inst a few lines on"),
+            ("cl_puttype", "an exception of a class's own is tested just before it"),
+            ("ga_miss", "hasattr's quick miss: an exception's own fields aren't in its dict, so it takes the prelude's way"),
+            ("gc_contents", "marking: TY_EXC has its own branch (its cells, EX_CLASS to EX_FLAGS)"),
+            ("op_load_method", "an exception's method: mt_data's TY_EXC branch (ex_getattr, cl_instattr) binds it"),
+            ("mt_data", "TY_EXC has its own branch above (ex_getattr)"),
+            ("ts_print_value", "TY_EXC has its own branch above (exc.s ex_pval)"),
+        ];
+        let mut bad = Vec::new();
+        let mut used = std::collections::HashSet::new();
+        for (name, text) in FILES.iter().filter(|(n, _)| n.starts_with("threadsnake/")) {
+            let lines: Vec<&str> = text.lines().collect();
+            let code = |l: &str| l.split(';').next().unwrap().to_string();
+            let mut label = "";
+            for (n, l) in lines.iter().enumerate() {
+                if let Some((lab, _)) = l.split_once(':') {
+                    if !lab.is_empty() && lab.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                        label = lab;
+                    }
+                }
+                if !code(l).contains("cmp #TY_INST") {
+                    continue;
+                }
+                let near = lines[n.saturating_sub(4)..(n + 5).min(lines.len())].iter().any(|x| code(x).contains("TY_EXC"));
+                if not_gates.iter().any(|(g, _)| *g == label) {
+                    used.insert(label);
+                } else if !near {
+                    bad.push(format!("{name}:{}: in {label}", n + 1));
+                }
+            }
+        }
+        for (g, _) in not_gates {
+            assert!(used.contains(g), "{g} is named but has no cmp #TY_INST");
+        }
+        assert!(bad.is_empty(), "instance gates that don't take an exception of a class's own (#56):\n{}", bad.join("\n"));
+    }
+
     /// exc.s ex_kids marks exactly the exception classes ex_parent names
     /// as a base: ex_isa compares, without a walk, against one it doesn't
     /// mark (U15).

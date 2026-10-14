@@ -99,7 +99,7 @@ ts_hash:
         beq @no
         cmp #TY_SET
         beq @no
-        cmp #TY_INST            ; an instance: its class's __hash__ (U14:
+        jsr ty_inst             ; an instance: its class's __hash__ (U14:
         bne @id                 ; dunders.s, back here when it has none)
         jsl dn_hashinst_l
         bra @id
