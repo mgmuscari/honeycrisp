@@ -37,7 +37,7 @@ The host side is the reference driver in `src/pythia_host.rs` (in the
 library, wasm-clean): `boot_rom01_to_applesoft`, `grant_input`,
 `declare_driver_memory`, `request`, `pump`, `feed_keyboard`, `feed_mouse`,
 `start_palimpsest` + `AttachWatch`, `kill`. The desktop's per-frame session
-logic that calls them lives in `src/main.rs:860-1000`.
+logic that calls them lives in `src/main.rs ~495-988`.
 
 Blocking points, counted outside tests: `Env` has six blocking methods
 (`propose`, `complete`, `summarize`, `settle`, `look`, `sleep`), called from
@@ -171,7 +171,7 @@ keeps only the transport (TcpStream, rustls, the worker thread, `Http`,
 
 ### 3. The session on the web: `pythia_host::Session`
 
-The desktop's per-frame session logic (main.rs:860-1000) becomes a
+The desktop's per-frame session logic (main.rs ~495-988) becomes a
 library type for the web: `Session::start(m, target, goal)` and
 `Session::tick(m) -> Option<Ended>`.
 
@@ -295,7 +295,7 @@ within max_tokens N" reads "within the provider's limit" when it's unset.
 
 **CSP.**
 - `connect-src` widens from `'self'` to `'self' https:
-  http://localhost:* http://127.0.0.1:* http://[::1]:*`. Nothing else
+  http://localhost:* http://127.0.0.1:*` (not `[::1]`, which Chrome rejects: mailbox #5). Nothing else
   changes: `script-src` stays `'self' 'wasm-unsafe-eval'` (#2.4).
 - A meta CSP can't be widened at runtime to the one endpoint, so it allows
   any HTTPS origin and local plain HTTP. The control on *where* the key
@@ -488,3 +488,27 @@ Guessed, and needing human review:
   request (and its key) to another origin.
 - **The card is inserted at power on** (slot 4, an idle link backend), not
   at `agent_start`, so Palimpsest's probe at boot sees it.
+
+## As built (2026-10-14)
+
+- **Units:** U1 1407174, U2 d65706e, U3 3816728, U4 6d46009, U5 87e1660,
+  U6 ae92101, U7 ca592f5, U8 d68390a, U9 (docs).
+- **The page drives the call by id:** `agent_request()` returns the id
+  (-1 for none), and `agent_body()` returns the body exactly as built.
+- **Driver::poll:** a job started while one runs waits. The old job is
+  cancelled by the start and ends at the next poll.
+- **A Run after a KILL resets first.** The card latches KILLED until /RST,
+  so `agent_start` resets the machine and says so in the panel.
+- **The card goes in at power on** once Pythia has been set up
+  (`insert_pythia`). Before that, a Run offers to restart the machine.
+- **Applesoft's start runs about 1930 frames at once,** in `agent_start`
+  (`boot_rom01_to_applesoft`): a short pause on the page.
+- **Measurement 6** (the verifier, mailbox #7): the worst frame with a look
+  (PNG and body) took 7.7 ms in Chrome.
+- **Not done here:**
+  - the desktop's own loop (main.rs) still has its session logic and
+    could move onto `pythia_host::Session`;
+  - take-over, interjections and the debugger aren't on the web;
+  - a deployed page reaching a localhost model needs a check by hand;
+  - Ollama and LM Studio CORS are documented but untested;
+  - no real OpenRouter call has been made.

@@ -35,7 +35,8 @@ Decisions already made (2026-10-06 and 2026-10-08):
 - Built by the wasm-bindgen CLI from a shell script: no npm, no trunk.
 - Only the Palimpsest ROM ships; visitors load Apple ROMs and disks from their
   own files, which never leave the browser.
-- Pythia comes in increment 2 (fetch, bring your own key).
+- Pythia comes in increment 2 (fetch, bring your own key): built, see
+  docs/design/pythia-web.md.
 - The web build gets **its own launcher, with its own feel**, not a port of the
   egui window.
 
