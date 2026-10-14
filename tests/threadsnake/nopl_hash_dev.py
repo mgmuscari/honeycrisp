@@ -6,6 +6,7 @@
 # a wrong answer. Everything else a dict or set does with such a key runs
 # its __hash__ and __eq__ as CPython's.
 # iigs: loud loud loud loud loud loud
+# iigs: loud
 class P:
     def __init__(s, x): s.x = x
     def __hash__(s): return hash(s.x)
@@ -22,3 +23,9 @@ u = set()
 u.add(P(1))
 print(t(lambda: d.keys() & u), t(lambda: d.items() | {(P(2), 2)}), t(lambda: d.keys() - u), t(lambda: d.keys() ^ u),
       t(lambda: u.isdisjoint(iter([P(2)]))), t(lambda: u.issuperset(iter([P(1)]))))
+class K:
+    def __hash__(s):
+        return hash('__module__')
+    def __eq__(s, o):
+        return False
+print(t(lambda: type('X', (), {K(): 1})))

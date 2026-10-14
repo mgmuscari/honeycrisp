@@ -323,8 +323,8 @@ which works as before. Pinned by `src/rom.rs`
 
 Every distinct identifier a session has seen (variables, functions,
 parameters, in programs and at the REPL) takes a slot in a table of 1024;
-names are never forgotten until the machine restarts. 238 are taken at
-boot: the keywords, the builtins, the names of the methods, attributes
+names are never forgotten until the machine restarts. 349 are taken at
+boot (238 before T4's classes): the keywords, the builtins, the names of the methods, attributes
 and keyword arguments the builtin types know, the prelude's (its generator helpers' too, though they compile
 only when first needed), and the exception classes and their attributes. The next new name stops compilation with
 `MemoryError: too many names`. CPython has no such limit. (Tier 1 will
@@ -499,7 +499,7 @@ under one of these lines. CPython calls the dunder in every case.
 - (NOPL hash) A dict's view in a set operator (`d.keys() & s`,
   `d.items() | s`, `d.keys() == s` ...) with an instance whose class has
   `__hash__`, `type(name, bases, ns)` whose `ns` holds one where a name's
-  hash meets it, and `isdisjoint()`/`issuperset()` given an iterator of
+  hash meets it (`__module__`'s, say), and `isdisjoint()`/`issuperset()` given an iterator of
   them (they may stop part-way, so the call can't be taken again): the
   SystemError. Every other way a dict or set
   takes such a key runs its `__hash__` and `__eq__` as CPython's (U14).

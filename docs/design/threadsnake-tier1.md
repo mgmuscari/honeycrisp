@@ -1645,6 +1645,60 @@ the lead.
   - The benchmark table against T4-0.
   - The Consequences check.
 
+- **U18, as built** (no ROM change; at 295cdb4's ROM):
+  - The NOPL lines each have a pin: `type()`'s namespace (an instance
+    key whose hash is `'__module__'`'s) joins nopl_hash_dev.py, and
+    `__exit__`'s answer (U16) joins nopl_truth_dev.py. The names line is
+    349 at boot (238 before T4's classes).
+  - The corpus and the oracle run green under torture at every unit
+    (U15a to U17's suites), and again here.
+  - The benchmark table against T4-0 (frames, k0; T4-0's from the
+    verifier at d6b24a2):
+
+    | program | T4-0 | T4 | change |
+    |---|---|---|---|
+    | while | 324 | 322 | -0.6% |
+    | for | 132 | 132 | 0 |
+    | call | 157 | 164 | +4.5% |
+    | call kw | 243 | 242 | -0.4% |
+    | append | 186 | 187 | +0.5% |
+    | lower().split() | 212 | 213 | +0.5% |
+    | split | 163 | 164 | +0.6% |
+    | dict.get | 169 | 174 | +3.0% |
+    | sorted | 224 | 227 | +1.3% |
+    | iters | 340 | 318 | -6.5% |
+    | sorted key | 653 | 635 | -2.8% |
+    | raise_keyerror | 206 | 214 | +3.9% |
+    | raise_hasattr | 436 | 80 | -82% |
+    | boot | 54 | 56 | +2 frames |
+
+    Boot is within 2 frames and call within 5% (+4.5%, #17 traced 3.8
+    points of it to FR_KIND's test in op_return at U3), as the
+    acceptance asks.
+  - ROM (highest + 1) against T4-0: $FE 57,767 -> 52,784 (U6b's bank
+    move), $FD 19,428 -> 40,905 (the prelude's T4 sources), $FC 21,527
+    -> 52,488.
+  - The Consequences check, T4's lines:
+    - Slice 1's promises: CPython is the oracle; every T4 deviation is
+      a line in docs/threadsnake-deviations.md with a pin (U15 to U17's:
+      exc_class_dev, with_paren_dev, builtin_base_dev; every NOPL line);
+      a 500-deep `__add__` chain leaves the native stack flat
+      (`a_500_deep_add_chain_leaves_the_native_stack_flat`).
+    - No Python runs from inside a native helper: every dunder T4 calls
+      is a frame pushed at its op (path 1: BEFORE_WITH's and WITH_EXIT's
+      too) or its op sent whole to the prelude (path 2: `raise C` by
+      `<raise>`), and dn_ret is the one place a result is seen to. The
+      dispatch-table lint and every_instance_gate_takes_an_exception
+      hold the two paths' entries.
+    - Errors stay catchable and print as before: every T3 test keeps its
+      output; an uncaught exception of a class's own prints its
+      `__qualname__` line as CPython 3.13 does.
+    - The bytecode stays private (TS_BC_VERSION 5 for U16's two ops).
+    - The GC stays complete: TY_EXC's new field (EX_DICT) and its heap
+      class sit inside the cells gc.s already marks (EX_CLASS ..
+      EX_FLAGS); torture is green. One rooting defect from U11 (dn_truth's
+      popped x) was found by U16's torture run and fixed there.
+
 **Not in T4** (each AttributeError or TypeError as now, with a deviation
 line if a test meets it):
 - `__getattr__`/`__setattr__`/`__getattribute__`
