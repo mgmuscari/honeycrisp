@@ -235,6 +235,7 @@ ts_puts_fd:
         LONG ts_delattr_l, ts_delattr
         LONG ty_is_type_l, ty_is_type
         LONG ty_putname_l, ty_putname
+        LONG ty_pname_l, ty_pname
         LONG gn_load_l, gn_load
         LONG dm_copy_l, dm_copy
 ; ts_truth's answer is Z: A = 0 and Z set when false, A = 1 when true.

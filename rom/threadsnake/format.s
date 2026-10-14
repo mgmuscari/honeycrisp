@@ -1821,15 +1821,12 @@ fm_rest: lda f:fm_nlo
         beq fm_empty
         phx
         pha
-        lda f:fm_nlo
-        jsr fm_p1
+        jsr fm_isinst
         pla
-        jsl ts_intern_l
-        sta err_name
+        jsr fm_substr           ; (p0: the name, a str)
         pla
         sta f:fm_nlo
-        jsr fm_isinst
-        jsr ga_get
+        jsr fm_attr
         lda r0
         sta t0
         lda r0+2
@@ -1840,6 +1837,44 @@ fm_rest: lda f:fm_nlo
 fm_empty:
         ldx #ec_fmtempty & $FFFF
         jml ts_raise_fc_l
+
+; r0 = the attribute the str p0 names of the object held (fm_held), as
+; getattr finds it (classes.s ga_find, over a two-cell argument list on
+; the native stack: the name is looked up, never interned; a miss is
+; CPython's AttributeError), then ga_get.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+fm_attr:
+        lda bi_args+2           ; (put back after)
+        pha
+        lda bi_args
+        pha
+        jsr fm_held
+        lda p0+2                ; [the object, the name]
+        pha
+        lda p0
+        pha
+        lda t0+2
+        pha
+        lda t0
+        pha
+        tsc
+        inc a
+        sta bi_args
+        stz bi_args+2
+        lda #1
+        jsr ga_find
+        pla
+        pla
+        pla
+        pla
+        bcc @own                ; (r0: a key in its own dict)
+        jsr fm_held
+        jsr ga_get
+@own:   pla
+        sta bi_args
+        pla
+        sta bi_args+2
+        rts
 
 ; [key] at fm_nlo: a number when it is digits, else a str; then what
 ; follows must be . or [ or the end.

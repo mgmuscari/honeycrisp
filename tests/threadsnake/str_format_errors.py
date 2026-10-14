@@ -37,3 +37,9 @@ t('{ }', 1)
 t('{0 }', 1)
 t('{!r}')
 t('{:{}}', 1)
+t('{0.zz}', int)
+for f in (lambda: 'x'.format(*1), lambda: str.format(1), lambda: str.format()):
+    try:
+        f()
+    except TypeError as e:
+        print('TypeError:', e)

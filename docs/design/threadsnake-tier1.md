@@ -2201,6 +2201,24 @@ frames:
       err_b's); 13 `ec_fmt*` messages went.
     - ROM: `$FC` +1,848, `$FE` +26 (T5's `$FC` so far: 6,811; the
       sharing took back 571 bytes).
+- **U3b. Mailbox #10/#11, as built:**
+  - One routine each way for str.format's placeholder: `mt_jname`
+    (entry to name: mu_name, fn_desc, mt_call's err_name) and `mt_fmap`
+    (name to column: mt_find, ty_attr). Lint:
+    `only_mt_jname_reads_a_methods_name` (mt_tab's name column is read
+    in mt_jname and mt_init only).
+  - A field's `.attr` is found as getattr finds it (`fm_attr` runs
+    classes.s `ga_find` over a two-cell argument list on the native
+    stack): never interned, a miss in CPython's words. Its deviation
+    line went.
+  - That showed getattr's own miss on a type cell said `'type' object`;
+    `ga_find` now says `type object 'int'` (`ty_pname`, shared with
+    ty_attr).
+  - Pins (str_format_errors.py): `'x'.format(*1)` printed
+    `str.<format>()` (RED); `str.format(1)` and `str.format()` were
+    already right (mt_call's err_name: hardening); `'{0.zz}'.format(int)`.
+  - Not T5's: `(5).__class__` is an AttributeError (CPython: `<class
+    'int'>`), for the lead.
 - **U4. f-strings.**
   - The lexer: `f'` / `F'` (and `"`) is a new token, T_FSTR, whose
     value is the source position after the quote; `!` alone is a new

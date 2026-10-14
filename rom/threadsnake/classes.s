@@ -3720,14 +3720,24 @@ ga_find:
         lda t0+2
         sta t1+2
         jsr ga_rt               ; (a key all the same?)
-        bcs @x
-        bvs @x
-        lda #0
+        bcs @x0
+        bvc @miss
+@x0:    rts
+@miss:  lda #0
         jsr fc_arg
         jsl ts_err_begin_l
         lda t0+2                ; a class: "type object 'C' has no ..."
-        beq @obj
-        lda [t0]
+        bne @heap
+        lda t0                  ; (a type cell: its name, T5 U3b)
+        jsl ty_is_type_l
+        bcc @obj
+        ldx #ec_typeobj & $FFFF
+        jsl ts_puts_fc
+        jsl ty_pname_l
+        lda #$27
+        jsl ts_putc_l
+        bra @rest
+@heap:  lda [t0]
         and #$00FF
         cmp #TY_CLASS
         bne @obj

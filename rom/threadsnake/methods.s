@@ -363,10 +363,8 @@ mt_entry:
 ; A = the method entry + 1 for name A on the object t0, or 0.
 ; Entry A16 I16; exit A16 I16. X, Y, p2 clobbered.
 mt_find:
-        cmp #KW_N+BI_FORMAT     ; ("format": the builtin's name, str.format's)
-        bne @nf
-        lda #MT_FIRST+J_FORMAT
-@nf:    sec
+        jsr mt_fmap
+        sec
         sbc #MT_FIRST
         bcc @no
         cmp #MT_NAMES
@@ -667,10 +665,8 @@ ty_attr:
         beq @no
         pha                     ; the row's entry for the name
         lda err_name
-        cmp #KW_N+BI_FORMAT     ; ("format": str.format's, mt_find's way)
-        bne @nf
-        lda #MT_FIRST+J_FORMAT
-@nf:    sec
+        jsr mt_fmap
+        sec
         sbc #MT_FIRST
         bcc @no1
         cmp #MT_NAMES
@@ -698,29 +694,32 @@ ty_attr:
         jsr ts_err_begin
         ldx #s_tyattr0 & $FFFF
         jsr ts_puts
-        lda t0
-        cmp #C_EXC
-        bcs @exe
-        cmp #C_TYPEX
-        bcs @txe
-        jsr pr_biname
-        bra @rest
-@exe:   jsr ex_name_x
-        jsr ts_puts
-        bra @rest
-@txe:   sec
-        sbc #C_TYPEX
-        lsr a
-        lsr a
-        jsr tx_name
-        jsr ts_puts
-@rest:  ldx #s_tyattr1 & $FFFF
+        jsr ty_pname
+        ldx #s_tyattr1 & $FFFF
         jsr ts_puts
         lda err_name
         jsr ts_putname
         lda #$27
         jsr ts_putc
         jmp ts_err_end
+; Print the name of the type cell t0: a builtin type's, an exception
+; class's, or C_TYPEX + 4k's (ty_attr's; classes.s ga_find's, T5 U3b).
+; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
+ty_pname:
+        lda t0
+        cmp #C_EXC
+        bcs @exe
+        cmp #C_TYPEX
+        bcs @txe
+        jmp pr_biname
+@exe:   jsr ex_name_x
+        jmp ts_puts
+@txe:   sec
+        sbc #C_TYPEX
+        lsr a
+        lsr a
+        jsr tx_name
+        jmp ts_puts
 s_tyattr0: .byte "AttributeError: type object '",0
 s_tyattr1: .byte "' has no attribute '",0
 
@@ -813,15 +812,32 @@ mu_noarg:
 ; Print the name / the type's name of method entry A (k * 4).
 ; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
 mu_name:
+        jsr mt_jname
+        jmp ts_putname
+
+; The two ways between a method's name and its entry, the one place each
+; that knows str.format's name is the builtin "format"'s (its column,
+; J_FORMAT, holds a placeholder, <format>: T5 U3). Lint: only these and
+; mt_init read mt_tab's name column (rom.rs).
+; A = the name of method entry A (k * 4).
+; Entry A16 I16; exit A16 I16. X clobbered.
+mt_jname:
         tax
         lda mt_tab+1,x
         and #$00FF
-        cmp #J_FORMAT           ; (str.format: the builtin's name)
+        cmp #J_FORMAT
         bne @n
         lda #KW_N+BI_FORMAT-MT_FIRST
 @n:     clc
         adc #MT_FIRST
-        jmp ts_putname
+        rts
+; A = the name A as mt_grid's columns have it.
+; Entry A16 I16; exit A16 I16.
+mt_fmap:
+        cmp #KW_N+BI_FORMAT
+        bne @x
+        lda #MT_FIRST+J_FORMAT
+@x:     rts
 mu_row: tax
         lda mt_tab,x
         and #MK_ROW
@@ -1277,10 +1293,10 @@ mt_call:
         ldy #2
         lda [bi_args],y
         sta err_a+2
-        lda mt_tab+1,x
-        and #$00FF
-        clc
-        adc #MT_FIRST
+        phx
+        txa
+        jsr mt_jname
+        plx
         sta err_name
         lda f:bi_kwc            ; keywords: only where MK_KW
         beq @call

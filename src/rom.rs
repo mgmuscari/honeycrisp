@@ -1580,6 +1580,30 @@ mod tests {
         }
     }
 
+    /// A method's name column (mt_tab+1) is read in one place each way
+    /// (methods.s mt_jname, and mt_init's grid): str.format's column holds
+    /// a placeholder whose real name is the builtin "format"'s, and a
+    /// reader of its own would print `<format>` (T5 U3b, mailbox #10).
+    #[test]
+    fn only_mt_jname_reads_a_methods_name() {
+        let mut bad = Vec::new();
+        for (name, text) in FILES.iter().filter(|(n, _)| n.starts_with("threadsnake/")) {
+            let mut label = "";
+            for (n, line) in text.lines().enumerate() {
+                let code = line.split(';').next().unwrap();
+                if let Some((l, _)) = code.split_once(':') {
+                    if !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                        label = l;
+                    }
+                }
+                if code.contains("mt_tab+1") && !["mt_jname", "mt_init"].contains(&label) {
+                    bad.push(format!("{name}:{}: in {label}", n + 1));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
     #[test]
     fn every_rom_file_ends_with_a_newline() {
         // Otherwise concatenation joins its last line to the next file's first.
