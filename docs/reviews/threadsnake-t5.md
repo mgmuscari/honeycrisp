@@ -157,3 +157,42 @@ Found by the work itself:
   and U6c's (86c0f32) trees, about 2¼ minutes each at 4 jobs.
 - The Consequences check, the verifier's final pass and the reviewer's
   verdict are theirs to record.
+
+## Consequences check (reviewer)
+
+Checked against the code at 86c0f32, not the unit notes. Each line is the design's Consequence, then what holds it.
+
+- **Slice 1's promises hold.**
+  - Every T5 deviation has a line and a pin (the six above).
+  - Python calls stay off the hardware stack. T5's dunders are frames: FRK_CVS/CVR/CVA/FMT/FMTS at CONVERT and FORMAT, and FRK_FMTC/ASCC by tail call. The one native recursion, a spec's nested fields, is bounded at two levels (fm_depth).
+  - The width lint and `assembles_with_vectors_in_place` stand.
+  - Palimpsest is untouched: rom/palimpsest.s has no diff since 2ee2f8d. bridge.s changes only getlnh, whose one caller is the REPL's prompt. input() reads through getln1.
+- **No Python runs inside a native helper.**
+  - vm_run still has exactly four callers, all top-level (repl.s).
+  - format.s reaches Python only by path 1, a frame pushed from the op, or by path 2, ts_frame_needed and then a prelude function.
+  - <pmm> and <fsplit> are native builtins that bytecode calls. They call nothing back.
+  - The dispatch-table lint sees the $FE op handlers through their jsl into format.s. The verifier's mutation, deleting op_convert/op_format, failed it with both paths named.
+  - What the lint can't see is held by pins (format_dunder*.py): an instance at the top of FORMAT or CONVERT leaves through ts_frame_needed, which is a cut.
+- **No frame runs with a capture open.**
+  - Every T5 capture opens and closes in one routine, either inline or through the fm_open/fm_close pair: fm_mod, bi_format, bi_ascii, sx_format, fm_opconv, fm_opfmt, <fsplit>.
+  - Each tests for an instance, and pushes path 1's frame, before it opens a capture (e.g. bi_format's fm_fmtinst, fm_opfmt's fm_inst).
+  - A raise drops the capture in ts_err_begin, and a redirect drops it in ts_clear_native.
+  - A full capture during % is a MemoryError, never written to the screen, because pr_flush is print's alone. The verifier checked it, normal and torture.
+- **$FC's state rule holds.**
+  - The fm_* words are set again at each entry.
+  - The one word that a raise can leave set mid-pass, fm_pm (<pmm>'s pass), is on ts_clear_native's list (repl.s:743).
+- **Errors stay catchable, and the uncaught text is unchanged.** The T4 corpus keeps its output (the verifier's final pass).
+- **The bytecode stays private.** TS_BC_VERSION is 6, and nothing writes bytecode out.
+- **The GC stays complete.**
+  - T5 adds no heap type.
+  - The format state's pointers aren't roots, but their objects are: op_binary's operands stay on the VM stack, and str.format's looked-up object is held in gc_tmp.
+  - The full torture corpus is green on U6, U6b and U6c.
+- **One thing the code relies on without saying so.** fm_opfmt's FORMAT 0 pushes a '' spec cell past the compiler's depth, which is one of CO_SPARE's two cells. Every other spare-cell user asserts CO_SPARE (dunders.s:1066, gens.s:825), and this one doesn't. Add the one-line .assert with the next format.s touch. *(Done in the close's commit: `.assert CO_SPARE >= 1` in fm_opfmt.)*
+- **Not pinned, accepted:** a live Pythia session cancelling a line with Ctrl-C. The type-ahead pin covers the agent's key path, and the deviation bullet states the behaviour.
+- **Forward, from the budget (#6, #7):**
+  - $FC has 4,259 bytes left, so T6b's plan starts in $FD.
+  - T6a's first unit re-keys `the_compile_never_polls` to the compiler's files and gives messages a home in $FD before runtime code goes there.
+  - $FF's 8,538 bytes are the ProDOS reader's overflow, not its home.
+  - TabError is T6a's.
+
+Verdict: T5 holds against its Consequences. There's one text fix (the CO_SPARE assert in fm_opfmt) and the forward items above for T6a's plan.

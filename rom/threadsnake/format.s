@@ -2296,6 +2296,7 @@ fm_opfmt:
         lda [vm_ip],y
         and #$00FF
         bne @two
+        .assert CO_SPARE >= 1, "fm_opfmt's FORMAT 0 pushes a '' spec past the compiler's depth"
         lda #0                  ; (FORMAT 0: its spec '')
         jsl str_new_l
         lda p0
