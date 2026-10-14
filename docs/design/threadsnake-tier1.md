@@ -2436,6 +2436,16 @@ frames:
   built:** `cp_frun` paired a raw backslash only with a quote, so
   `rf'{1}\\'` went on past its closing quote; it pairs with a backslash
   too. Pinned by `fstring_raw.py` (the verifier's r15, r18, r20).
+- **U6d. Pythia's KILL sweep after U5d (lead, merge-blocking), as
+  built:** `no_queued_key_is_taken_after_kill` (tests/threadsnake_pythia.rs)
+  ended each of its 1,500 iterations with Return. Since U5d a Return
+  after a partial `print(` goes on at `...`, as CPython's does, so the
+  screen filled with `... print(` lines and the next iteration found no
+  `>>> ` line (k=499). The test now ends each iteration with Ctrl-C
+  (U6b's cancel), a fresh `>>> ` each time; both asserts unchanged.
+  Unchanged, the test passes at U5b (28df45c) and fails at U5d
+  (a0d3b61); with the fix it passes at HEAD. The pythia binary wasn't in
+  my per-unit exports (lib and oracle only); it is in every export now.
 - **The close.** `docs/reviews/threadsnake-t5.md` with the mailbox
   beside it. Merging waits for Maddy.
 

@@ -9,7 +9,7 @@ Branch `feature/threadsnake-t5`, from main at 2ee2f8d (T4 merged),
 ## Outcome
 
 T5 is built: the plan (3acaf04, 0efea9a), T5-0, U1-U5 with U3b, U5b,
-U5c and U5d, and U6 with U6b and U6c, one commit each. Merge waits for Maddy.
+U5c and U5d, and U6 with U6b, U6c and U6d, one commit each. Merge waits for Maddy.
 
 **Threadsnake gained:**
 - **`%`:** `%s %r %a %d %i %u %x %X %o %c %%`, the `- + space # 0`
@@ -147,6 +147,11 @@ Found by the work itself:
   ones. Trailers are measured in the export from then on.
 - **Over estimate, said so:** U5b ($FD +846 against 300-400) and U5d
   ($FE +226 against 100-150), each in its commit with why.
+- **The pythia binary was missing from my exports** (lib and oracle
+  only), so U5d's break of `no_queued_key_is_taken_after_kill` (its
+  Return-per-iteration cleanup now continues at `...`) reached the
+  verifier first. U6d fixed the test's cleanup (Ctrl-C); every export
+  runs pythia since (77).
 - **A torture run killed and redone:** U6's first full torture run was
   stopped when #23 put U5d ahead of U6; it ran on U6's tree after, and
   again on U6b's and U6c's.

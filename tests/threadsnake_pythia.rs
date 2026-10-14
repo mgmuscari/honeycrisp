@@ -521,7 +521,11 @@ fn no_queued_key_is_taken_after_kill() {
             let typed = sc.iter().rev().find(|l| l.starts_with(">>> ")).unwrap()[4..].trim_end_matches(['`', ' ']).len();
             assert!(typed as u16 <= taken, "k={k}: {taken} taken before the KILL, {typed} landed");
         }
-        r.m.sys.adb.key_down(b'\r'); // (the user's Return ends what was typed)
+        // (the user's Ctrl-C throws what was typed away: since T5 U5d a
+        // Return after `print(` goes on at `...`, as CPython's does, and
+        // the next iteration would find no `>>> ` line; U6b's cancel
+        // gives a fresh one, U6d)
+        r.m.sys.adb.key_down(0x03);
         r.m.sys.adb.key_up();
         r.frames(30);
     }
