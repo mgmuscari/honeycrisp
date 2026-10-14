@@ -1897,14 +1897,30 @@ writing this plan.
   spec, type)` for `%`), and the field-name split. Each formats a piece
   by calling `format()` or `'%' + spec % (v,)` on the converted value,
   so only conversion and lookup run in bytecode. The dispatch table
-  gains RS_BIN+B_MOD → PL_PMOD and RS_METH+J_FORMAT → PL_PFORMAT; the
-  call-graph lint covers both (the native passes reach `ts_print_repr`
+  gains `RS_FMT` → PL_PMOD (a record of its own, mailbox #5.1: `%`
+  with a str on the left records RS_FMT, not `OP_BINARY+1`, whose
+  `<binop>` would only run the same `%` again) and RS_METH+J_FORMAT →
+  PL_PFORMAT; the call-graph lint covers both (the native passes reach `ts_print_repr`
   and `ts_eq` through `str()` and dict lookups).
 - The native pass has no side effects before it can redirect: it only
   reads (dict lookups with str keys, list/tuple indexing, native
   attributes), and an attribute or index on an instance redirects
   before it reads. So redoing it in the prelude never repeats an
   effect.
+- **A container holding an instance at FORMAT, CONVERT, `format()`
+  and `ascii()` (mailbox #3).** Path 1 sees only an instance at the
+  top; `f'{[P()]}'` meets `ts_print_repr` natively. As T4's
+  PRINT_EXPR/`<echo>` does: FORMAT 0 and CONVERT on such a value go
+  through `gen_opcall` to `<strc>` (repr for `!r` and `!a`), and the op
+  runs again on the str (FRK_REDO2). `format()` and `ascii()` get
+  RS_CALL entries. `!a` and `ascii()` on an instance need a kind that
+  escapes `__repr__`'s str after the frame: FRK_CVA, and a call kind
+  for `ascii()`. `f'{[P()]:>12}'` is native: "unsupported format
+  string passed to list.__format__", no frame.
+- **Until U5, a temporary NOPL line.** U1-U4 each reach the repr exit
+  before path 2 exists, so each carries a NOPL table line and a
+  temporary deviation line (an instance there is the loud
+  SystemError), which U5 removes. The lint is green at every unit.
 - `ex_print_str` and `ts_brepr` are unchanged (#5.3, #63).
 
 **Ops (mailbox #2.1).** CONVERT and FORMAT u8 are CPython 3.13's
@@ -1926,20 +1942,59 @@ integer format specifier`), as it is without a float type.
 the same, the "Strings are bytes" section). `%c` takes 0..255 as
 `chr()` does (its deviation), and a 1-character str.
 
+**`ascii()`** is built with `!a` (U4), the same code.
+
 **Not in T5 (for the lead):** `hex()`, `oct()`, `bin()` would each be
-a few bytes over the core (`format(x, '#x')`), and `ascii()` is built
-anyway for `!a`; they aren't in mailbox #1's scope, so they're listed,
-not built. `rf''`/`fr''` and triple-quoted f-strings aren't built: the
+a few bytes over the core (`format(x, '#x')`); they aren't in mailbox
+#1's scope, so they're listed, not built. `rf''`/`fr''` and triple-quoted f-strings aren't built: the
 lexer has no `r` or `b` prefix and no multi-line literals today, so
 they are a SyntaxError with a deviation line (U4).
 
-**Bank budget (T5-0 replaces this with measurements).** Measured at
-2ee2f8d (`romsyms`, highest + 1): `$FC` 53,647 (11,889 free), `$FD`
-40,955 (24,581 free), `$FE` 52,710 (8,730 under its 61,440 cap). The
-prelude's source is 22,746 bytes in `$FD`, 8,844 of them leading
-spaces; Pythia's driver source is 5,732 in `$FC`, 2,224 of them
-leading spaces. The lexer already takes a tab to the next multiple of
-8, so a prelude indented by tabs is the same Python.
+**Bank budget (T5-0, measured).** `romsyms`, highest + 1, and boot
+frames:
+
+| | `$FC` | `$FD` | `$FE` | boot |
+|---|---|---|---|---|
+| base (2ee2f8d) | 53,647 | 40,955 | 52,710 | 56 |
+| T5-0 (sources indented by tabs) | 51,979 | 34,322 | 52,710 | 56 |
+| free after T5-0 | 13,557 | 31,214 | 8,730 (to 61,440) | |
+
+- **The re-indent** freed 6,633 bytes of `$FD` (the prelude: 22,746 to
+  16,113 bytes of source) and 1,668 of `$FC` (Pythia's driver: 5,732 to
+  4,064). Boot is unchanged at 56 frames. No code changed.
+- **A token decoder, measured and not built.** Keywords and the 64
+  most frequent names as bytes $80-$FF, and a newline with its tabs as
+  one byte, would free about 5.4K more of `$FD` and 1.3K of `$FC`.
+  - It needs a decoder (about 150 bytes), a heap buffer at each of the
+    compile sites that take ROM source (`cp_compile_l` has six
+    callers: repl.s's three, gens.s's `gn_load`, pythia.s's two;
+    mailbox #5.2), and a tokenizer that runs at assembly time
+    (an assembler directive, so the source stays readable), with a
+    round-trip test (mailbox #2.3).
+  - The budget below fits without it, with about 20K to spare. So it
+    waits until a slice's plan shows a bank short, and then it is the
+    first thing that slice measures.
+- **Pre-compiled bytecode is ruled out.** A code object holds interned
+  name indices and heap constants. Pre-compiling needs a second
+  compiler or an emulator bootstrap, and it binds the ROM to the name
+  table T6 moves (#2.3).
+
+**Per slice, by bank (estimates; each slice's plan re-measures):**
+
+| Slice | `$FC` | `$FD` | `$FE` | `$FF` | Notes |
+|---|---|---|---|---|---|
+| T5 formatting | 7.5K | 2.7K | 0.3K | | the core and `%`/`.format` native in `$FC`; `cp_fstring` and the prelude drivers in `$FD` |
+| T6a modules, disk | | 8K | 0.5K | 8.5K | import, module objects, `sys`/`math`/`string`, `open()`, constant-dedup hash in `$FD`; the 5.25" ProDOS reader in `$FF`'s two spans (5,810 + 2,728); LOAD_GLOBAL's module dict in `$FE` |
+| T6b `iigs` | 4K | 4K | | | the drawing and sound primitives, split by what the budget leaves |
+| T7 3.5" | | 3K | | | GCR, zones, sides; in `$FF` if T6a leaves room |
+| **left after T7** | about 2K | about 13K | about 8K | | |
+
+- **New cold code is born in `$FC` through T5, and in `$FD` from T6 on.**
+  `$FC` is too full for T6's import machinery; `$FD` already reaches
+  `$FE` through `seam.s`'s veneers, as the compiler does. (Banks says
+  `$FC`: T6's plan updates that line.)
+- The decoder (above) is the reserve: about 6.7K more, if a slice runs
+  short.
 
 **Units:**
 - **T5-0. The bank budget.**
@@ -1950,8 +2005,7 @@ leading spaces. The lexer already takes a tab to the next multiple of
     programs. Measure what it frees, and boot frames before and after.
   - Measure what a token decoder would free beyond that (keywords and
     the frequent names as bytes $80-$FF, expanded into a heap buffer
-    before `cp_compile_l` at its three sites: `ts_prelude_run`,
-    `gn_load`, Pythia's load), against its code and its compile-time
+    before `cp_compile_l` at the sites that compile ROM source), against its code and its compile-time
     cost. Pre-compiled bytecode in ROM is ruled out first: a code
     object holds interned name indices and heap constants, so it would
     need a relocation pass at load, which is a loader, not a shrink.
@@ -1965,7 +2019,7 @@ leading spaces. The lexer already takes a tab to the next multiple of
     the whole corpus green and a rom.rs test,
     `the_prelude_is_indented_by_tabs`, which fails on a leading space
     in any prelude or driver source line. Said so in the commit.
-  - ROM: `$FD` −6.6K, `$FC` −1.7K (estimated: 3/4 of the spaces).
+  - ROM: `$FD` −6,633, `$FC` −1,668 (measured, above).
 - **U1. `%` on ints and strs, and the layout core.**
   - `format.s` in `$FC`: the layout (`fm_int`, `fm_str`, the record in
     bank `$03`), and `%` over native values: the flags, width and
@@ -2113,6 +2167,10 @@ leading spaces. The lexer already takes a tab to the next multiple of
     MemoryError, as every other str (`fmt_huge.py`: `'%99999d' % 1`).
   - The deviations doc: "Formatting has no float types", the f-string
     prefixes, and any NOPL line U5 leaves.
+  - TabError (mailbox #4): the lexer accepts a block that mixes tabs
+    and spaces, where CPython raises `TabError: inconsistent use of
+    tabs and spaces in indentation`. A deviation line and a pin of
+    today's behaviour; the fix is T6a's, with the importer.
   - Benchmarks against T5-0: `'%d %s' % (i, s)` and `f'{i} {s}'` in a
     loop, plus T4's while/for/call/append/split set, boot.
 - **The close.** `docs/reviews/threadsnake-t5.md` with the mailbox

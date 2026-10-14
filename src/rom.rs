@@ -1554,6 +1554,20 @@ mod tests {
         assert_eq!(img.symbols["kqbuf"], KEYQ_BUF as u32);
     }
 
+    /// The Python source in ROM (the prelude, Pythia's driver) is indented
+    /// by tabs, one a level, which the lexer takes to the next multiple of
+    /// 8: four spaces a level cost 8.8K of `$FD` (T5-0).
+    #[test]
+    fn the_prelude_is_indented_by_tabs() {
+        for (name, text) in FILES.iter().filter(|(n, _)| n.ends_with("prelude.s") || n.ends_with("pythia.s")) {
+            for (n, line) in text.lines().enumerate() {
+                if let Some(src) = line.trim_start().strip_prefix(".byte \"") {
+                    assert!(!src.starts_with(' '), "{name}:{}: a source line indented by spaces", n + 1);
+                }
+            }
+        }
+    }
+
     #[test]
     fn every_rom_file_ends_with_a_newline() {
         // Otherwise concatenation joins its last line to the next file's first.
