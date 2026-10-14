@@ -2763,7 +2763,12 @@ Per slice, the RED test that starts it, and its acceptance:
   - bytecode files on disk (the deliberate one-way door)
   - floats and big integers
   - `async`
-  - the `re` module
+  - the `re` module, in ROM, in any tier (Maddy, 2026-10-14). CPython's
+    is tens of KB of C, more than the banks have. A subset `re`
+    (`. * + ?`, classes, `^ $`, groups, alternation; match, search,
+    findall, sub, split) can come later as a pure-Python library on disk,
+    imported through T6a, at no ROM cost and with a deviation line for
+    what it leaves out.
   - writing to disk
   - an on-machine editor
   - 80 columns (still wanted, still separate)
