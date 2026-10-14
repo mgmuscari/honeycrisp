@@ -9,8 +9,8 @@ entries).
 
 ## Outcome
 
-T4 is built: 46 commits since `main` (`1adae99`) before this close, U1 to
-U18 with their follow-up units. Merge waits for Maddy.
+T4 is built: 43 commits from `1adae99` (its base on `main`) before this
+close, U1 to U18 with their follow-up units. Merge waits for Maddy.
 
 **Threadsnake gained:**
 - **Classes:** the class statement, instances, `__init__`, methods, C3
