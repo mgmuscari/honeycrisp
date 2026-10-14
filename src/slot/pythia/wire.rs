@@ -578,19 +578,6 @@ pub(super) fn screen_char(b: u8) -> char {
     if (0x20..0x7F).contains(&c) { c as char } else { ' ' }
 }
 
-/// Poll `next` (a frame hash) until it repeats `stable` times in a row or
-/// `max` polls pass; returns the polls used.
-pub(super) fn settle_on<T>(mut next: impl FnMut() -> Option<T>, same_as: impl Fn(&T, &T) -> bool, stable: usize, max: usize) -> usize {
-    let (mut last, mut same): (Option<T>, usize) = (None, 0);
-    for n in 1..=max {
-        let h = next();
-        if matches!((&h, &last), (Some(a), Some(b)) if same_as(a, b)) { same += 1 } else { same = 1 }
-        if same >= stable { return n; }
-        last = h;
-    }
-    max
-}
-
 /// Pixels that may differ while the screen counts as unchanged: a flashing
 /// cursor (a 7x8 cell, ~56 px) must not read as "changed".
 pub(super) const SAME_SCREEN_PX: usize = 400;

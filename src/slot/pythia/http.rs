@@ -15,7 +15,7 @@ use std::time::Duration;
 use super::backend::{Backend, Event, Request};
 use super::wire::*;
 pub use super::wire::{Interjections, Params, Pointer, SessionEnd, TakeOver, PICTURE_X, PICTURE_Y, SHOT_H, SHOT_W};
-use super::machine::{Config, Env, Machine, State, Verdict};
+use super::machine::{block_once, Config, Env, Machine, State, Verdict};
 use super::profile::{Applesoft, Keyboard};
 #[cfg(test)]
 use super::machine::{goal_section, retry_note};
@@ -445,21 +445,6 @@ fn system_prompt(job: &Job) -> String {
     system_prompt_for(job.listing, job.line_mode, job.dma, job.revise, &job.notes, false)
 }
 
-/// After an action: let the machine finish typing and answering before
-/// the next look (screen still for ~1 s; at most 8 s). Without vision
-/// there is no screen to watch: one poll's wait for typing to land.
-fn settle(sh: &Shared, cancel: &Arc<AtomicBool>) {
-    if !sh.vision.load(Ordering::Relaxed) {
-        std::thread::sleep(Duration::from_millis(250));
-        return;
-    }
-    settle_on(|| {
-        std::thread::sleep(Duration::from_millis(250));
-        want_fresh(sh, cancel);
-        latest(sh)
-    }, same_screen, 4, 32);
-}
-
 /// Fold aged-out history into the running summary: a plain call to the
 /// same model, no image, no schema.
 fn summarize(url: &str, job: &Job, goal: &str, old: &str) -> Result<String, String> {
@@ -495,14 +480,14 @@ impl Env for HttpEnv<'_> {
 
     fn emit(&mut self, ev: Event) { self.tx.send(ev) }
 
-    fn propose(&mut self, a: crate::slot::pythia::Action) -> Result<Verdict, String> {
+    async fn propose(&mut self, a: crate::slot::pythia::Action) -> Result<Verdict, String> {
         if self.cancelled() { return Err("cancelled".into()); }
         self.tx.send(Event::Propose(a));
         let cancel = &self.job.cancel;
         await_verdict(self.results, &|| cancel.load(Ordering::Relaxed), VERDICT_SLICES)
     }
 
-    fn complete(&mut self, system: &str, user: &str, frame: Option<&Frame>, schema: &serde_json::Value) -> Result<(String, String), String> {
+    async fn complete(&mut self, system: &str, user: &str, frame: Option<&Frame>, schema: &serde_json::Value) -> Result<(String, String), String> {
         let job = self.job;
         let body = add_reasoning(request_body(&job.model, &job.params, Some(system), user, frame, Some(schema)), &job.reasoning);
         let (mut content, mut reasoning) = (String::new(), String::new());
@@ -510,11 +495,9 @@ impl Env for HttpEnv<'_> {
         Ok((content, reasoning))
     }
 
-    fn summarize(&mut self, goal: &str, old: &str) -> Result<String, String> { summarize(self.url, self.job, goal, old) }
+    async fn summarize(&mut self, goal: &str, old: &str) -> Result<String, String> { summarize(self.url, self.job, goal, old) }
 
-    fn settle(&mut self) { settle(self.sh, &self.job.cancel) }
-
-    fn look(&mut self) -> (Option<Frame>, u8) {
+    async fn look(&mut self) -> (Option<Frame>, u8) {
         want_fresh(self.sh, &self.job.cancel);
         (latest(self.sh), self.sh.mode.load(Ordering::Relaxed))
     }
@@ -533,7 +516,7 @@ impl Env for HttpEnv<'_> {
         if let Some(r) = self.log.as_mut() { r.record(&t); }
     }
 
-    fn sleep(&mut self, d: Duration) {
+    async fn sleep(&mut self, d: Duration) {
         // In slices: KILL beats a long wait.
         let t = std::time::Instant::now();
         while t.elapsed() < d && !self.cancelled() { std::thread::sleep((d - t.elapsed()).min(Duration::from_millis(50))); }
@@ -571,11 +554,11 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Out, results: &Receiver<(u8, u8
     let mut env = HttpEnv { url, job, sh, tx, results, log };
     let mut m = Machine::new(cfg);
     let r = if job.palimpsest {
-        m.run(&mut env, &mut super::palimpsest::Palimpsest::new(sh.vision.load(Ordering::Relaxed)))
+        block_once(m.run(&mut env, &mut super::palimpsest::Palimpsest::new(sh.vision.load(Ordering::Relaxed))))
     } else if job.listing {
-        m.run(&mut env, &mut Applesoft::default())
+        block_once(m.run(&mut env, &mut Applesoft::default()))
     } else {
-        m.run(&mut env, &mut Keyboard::default())
+        block_once(m.run(&mut env, &mut Keyboard::default()))
     };
     // The host prints and shows it: through model_text, as every line is (#33).
     let why = super::machine::model_text(&m.transitions.last().map(|t| t.why.clone()).unwrap_or_default());
@@ -994,24 +977,20 @@ mod tests {
 
     #[test]
     fn without_vision_settling_is_a_short_fixed_wait() {
-        // With no frame to compare, settle_on never saw two alike and ran
+        // With no frame to compare, settling never saw two alike and ran
         // to its cap: 32 x 250 ms, 8 s a step.
+        let job = Job {
+            model: "m".into(), params: Params::default(), max_steps: 1, listing: false, line_mode: false, dma: false, notes: String::new(), api_key: String::new(),
+            reasoning: String::new(), prompt: String::new(), context: String::new(), agent: true, revise: false, palimpsest: false, user: String::new(), log_dir: None, cancel: Arc::default(), generation: 1,
+        };
         let sh = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default(), end: Arc::default(), busy: Arc::default(), pause: Arc::default(), said: Interjections::default(), take_over: TakeOver::default() };
+        let (tx, _events) = channel();
+        let tx = Out { tx, generation: 1 };
+        let (_verdicts, results) = channel();
+        let mut env = HttpEnv { url: "http://127.0.0.1:9/v1", job: &job, sh: &sh, tx: &tx, results: &results, log: None };
         let t = std::time::Instant::now();
-        settle(&sh, &Arc::default());
+        block_once(env.settle());
         assert!(t.elapsed() < Duration::from_millis(500), "{:?}", t.elapsed());
-    }
-
-    #[test]
-    fn settling_waits_for_the_screen_to_hold_still() {
-        // Typing echoes, then the game thinks (disk), then answers: look
-        // only once the picture has held still for `stable` polls.
-        let seq = [1u64, 2, 3, 3, 4, 5, 5, 5, 5, 9];
-        let mut it = seq.iter().copied();
-        let polls = settle_on(|| it.next(), |a, b| a == b, 3, 20);
-        assert_eq!(polls, 8, "stopped once 5 was seen 3 polls running");
-        let mut busy = (0u64..).map(Some);
-        assert_eq!(settle_on(|| busy.next().flatten(), |a, b| a == b, 3, 20), 20, "an animation gives up at the cap");
     }
 
     #[test]
@@ -1141,13 +1120,13 @@ mod tests {
         let cancel = job.cancel.clone();
         let killer = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(100)); cancel.store(true, Ordering::Relaxed); });
         let t = std::time::Instant::now();
-        assert_eq!(env.propose(crate::slot::pythia::Action::KeyInject(b'A')), Err("cancelled".into()));
+        assert_eq!(block_once(env.propose(crate::slot::pythia::Action::KeyInject(b'A'))), Err("cancelled".into()));
         killer.join().unwrap();
         // Only "not the 60 s wait" by the clock (it once failed a 170 ms
         // bound under load, mailbox #66); within one poll is counted in
         // a_verdict_wait_sees_a_cancel_at_the_next_poll.
         assert!(t.elapsed() < Duration::from_secs(5), "not the 60 s verdict wait: {:?}", t.elapsed());
-        assert_eq!(env.propose(crate::slot::pythia::Action::KeyInject(b'B')), Err("cancelled".into()));
+        assert_eq!(block_once(env.propose(crate::slot::pythia::Action::KeyInject(b'B'))), Err("cancelled".into()));
         assert_eq!(events.try_iter().count(), 1, "nothing proposed once cancelled");
     }
 
