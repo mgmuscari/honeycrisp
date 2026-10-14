@@ -365,19 +365,22 @@ which works as before. Pinned by `src/rom.rs`
 `a_machine_too_small_for_threadsnake_boots_to_the_monitor` and
 `y_on_a_256k_machine_refuses_and_stays_at_the_monitor`.
 
-## At most 1024 names
+## At most 16,384 names, or 64 KB of their text
 
 Every distinct identifier a session has seen (variables, functions,
-parameters, in programs and at the REPL) takes a slot in a table of 1024;
-names are never forgotten until the machine restarts. 349 are taken at
-boot (238 before T4's classes): the keywords, the builtins, the names of the methods, attributes
-and keyword arguments the builtin types know, the prelude's (its generator helpers' too, though they compile
-only when first needed), and the exception classes and their attributes. The next new name stops compilation with
-`MemoryError: too many names`. CPython has no such limit. (Tier 1 will
-size this table for libraries; the bytecode operand already allows
-65536.)
+parameters, attribute names, in programs and at the REPL) takes a slot
+in the name table. Names are never forgotten until the machine restarts.
+About 360 are taken at boot: the keywords, the builtins, the names of
+the methods, attributes and keyword arguments the builtin types know,
+the prelude's, and the exception classes and their attributes.
 
-Pinned by `tests/threadsnake/names_full.py`.
+The table holds 16,384 names, or 64 KB of their text (each name's
+characters and a length byte), whichever fills first; at the usual
+length the text fills first, at about 7,000. The next new name stops
+with `MemoryError: too many names`. CPython has no such limit. (Until T6a
+the table held 1,024.)
+
+Pinned by `tests/threadsnake/names_full_dev.py`.
 
 ## A REPL line is at most 253 characters
 
@@ -594,7 +597,7 @@ Pinned by `tests/threadsnake/nopl_hash_dev.py` and
 
 `setattr` makes the str it's given a name (as the compiler does for
 `x.name = v`), so each distinct attribute name a program sets at run time
-takes a place among the 1,024 names ("At most 1024 names" above).
+takes a place among the names ("At most 16,384 names" above).
 `getattr`, `hasattr` and `delattr` only look the name up (#28.4). A
 str no program has spelled is still found as a key in an instance's own
 dict (read or deleted there, not interned) or a class's namespace (one

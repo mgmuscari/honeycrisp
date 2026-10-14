@@ -8,7 +8,7 @@
 ; has index k). (The builtins are found by name, modules.s bt_get.)
 ; Entry A16 I16; exit A16 I16. A, X, Y, p1 clobbered.
 nm_init:
-        ldx #$01FE
+        ldx #NM_HASH*2
 @clr:   lda #$0000
         sta f:nm_heads,x
         dex
@@ -132,12 +132,15 @@ cn_intern:
         bne @n
         rts
 
-; The name of A bytes at [p1] -> A = its index, interned if new.
+; The name of A bytes at [p1] -> A = its index, interned if new. The
+; names live in their own banks (T6a U1): nm_ent (per name, where its
+; text is in nm_text's bank: a length byte, then the characters) and
+; nm_next (its bucket's chain); NM_HASH+1 buckets (nm_heads, bank $03).
 ; Entry A16 I16; exit A16 I16. X, Y, p2 clobbered.
 ts_intern:
         sta nm_len
-        stz nm_h                ; hash: h = h*9 + c, 8 bits
-        ldy #$0000
+        stz nm_h                ; hash: h = h*9 + c, 12 bits (classes.s
+        ldy #$0000              ; nm_find: the same rule)
 @h:     lda [p1],y
         and #$00FF
         sta nm_c
@@ -148,7 +151,7 @@ ts_intern:
         clc
         adc nm_h
         adc nm_c
-        and #$00FF
+        and #NM_HASH
         sta nm_h
         iny
         cpy nm_len
@@ -163,12 +166,15 @@ ts_intern:
         dec a
         sta nm_i
         asl a
-        asl a
         tax
-        lda f:nm_entries+2,x
+        lda f:nm_ent,x          ; its text: the length, then the characters
+        tax
+        lda f:nm_text,x
+        and #$00FF
         cmp nm_len
         bne @nextc
-        lda f:nm_entries,x
+        txa
+        inc a
         sta p2
         ldy #$0000
         M8
@@ -187,25 +193,20 @@ ts_intern:
         tax
         lda f:nm_next,x
         bra @chain
-@new:   lda nm_count
-        cmp #NM_MAX
+@new:   lda nm_count            ; room: an index, and the length byte and
+        cmp #NM_MAX             ; the characters in nm_text's bank
         bcs @full
         lda nm_tp
-        clc
+        sec
         adc nm_len
-        bcs @full
-        cmp #NM_TEXT_END
         bcs @full
         lda nm_count
         sta nm_i
         asl a
-        asl a
         tax
         lda nm_tp
-        sta f:nm_entries,x
+        sta f:nm_ent,x
         sta p2
-        lda nm_len
-        sta f:nm_entries+2,x
         lda nm_h                ; link in at the head of the bucket
         asl a
         tax
@@ -218,6 +219,11 @@ ts_intern:
         tax
         pla
         sta f:nm_next-2,x
+        M8
+        lda nm_len              ; the length, then the characters
+        sta [p2]
+        M16
+        inc p2
         ldy #$0000
         M8
 @cp:    lda [p1],y
@@ -227,7 +233,7 @@ ts_intern:
         bne @cp
         M16
         lda nm_tp
-        clc
+        sec
         adc nm_len
         sta nm_tp
         inc nm_count
@@ -240,13 +246,15 @@ ts_intern:
 ; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
 ts_putname:
         asl a
-        asl a
         tax
-        lda f:nm_entries,x
+        lda f:nm_ent,x          ; its text: the length, then the characters
+        tax
+        inc a
         sta p2
         lda #^nm_text
         sta p2+2
-        lda f:nm_entries+2,x
+        lda f:nm_text,x
+        and #$00FF
         tax
         ldy #$0000
 @l:     cpx #$0000

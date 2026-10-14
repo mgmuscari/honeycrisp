@@ -507,11 +507,10 @@ ex_hidden:
         cmp f:nm_genexpr
         beq @no
         asl a
-        asl a
         tax
-        lda f:nm_entries,x
+        lda f:nm_ent,x
         tax
-        lda f:nm_text & $FF0000,x
+        lda f:nm_text+1,x       ; (its first character)
         and #$00FF
         cmp #'<'
         bne @no

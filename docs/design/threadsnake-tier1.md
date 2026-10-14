@@ -2715,6 +2715,35 @@ names it would need 64K of its own until module dicts replace it.
     `__name__` (the `$03FF` cap), and `names_full_dev.py`: the 16,385th
     name is the MemoryError, a deviation line.
   - ROM: `$FE` +60, `$FD` +40.
+  - **As built (after U2):**
+    - **Layout:**
+      - bank `$05`: `nm_ent` (a text offset per name) and `nm_next`;
+      - bank `$06`: `nm_text`, a length byte then the characters;
+      - bank `$03`: `nm_heads`, 4,096 buckets, at `$034000`;
+      - the heap from `$07`, and 512K the floor (`s_small`, and a pin
+        that 448K is refused).
+    - **The hash's 12 bits are `NM_HASH`,** one constant for both
+      readers of the rule: `ts_intern` and classes.s `nm_find`.
+    - **Every reader went through `nm_ent`:**
+      - the six that read a name's text (objects.s, dicts.s, format.s,
+        pause.s twice, unwind.s, classes.s);
+      - pythia.s's two were U2's, gone with `nm_globals`.
+    - **`cu_name`'s `CF_*` flags** moved to `cp_cflags`, per unit
+      (`cp_lvl`), through `cp_cflags_get` and `cp_cflag_set`. The
+      `and #$03FF` caps went from `cp_finish` and `cp_put_quals` (the
+      qualname's names keep bit 15 for a class).
+    - **The text fills first.** About 7,000 names at the usual length,
+      so the deviation is "16,384 names or 64 KB of their text"
+      (`names_full_dev.py`). `names_full.py`, a thousand globals,
+      matches CPython now.
+    - **#8:** `the_compile_never_polls` roots every `$FD` routine again,
+      but those of the files on a named runtime list (empty for now),
+      each with its reason. A new `$FD` file is the compiler's until
+      it is listed.
+    - **RED:** `names_many.py` (2,000 setattr names, then a function
+      named past the old 1,024): MemoryError at U2's tree.
+    - **Cost:** the bench is unchanged; boot 57 to 58 (clearing 4,096
+      buckets), 56 to 58 on T6a-0, the plan's limit.
 - **U2. Modules and their namespaces.**
   - **The module type.** `TY_MODULE` (24) holds +4 its dict, +8
     `__name__` (a str), +12 its file (a str, or None). The GC marks all

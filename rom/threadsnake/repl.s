@@ -45,7 +45,7 @@ ts_init:
         jsl px_close_out_l
 @ram0:  jsl BR_RAMSIZE
         and #$00FF
-        cmp #HEAP_BANK+1        ; banks 2-4 for tables, and a heap bank
+        cmp #HEAP_BANK+1        ; banks 2-6 for tables and names, a heap bank
         bcs @ram
         ldx #s_small & $FFFF    ; too little RAM: the monitor, as before
         jsr ts_puts
@@ -577,7 +577,7 @@ ts_native:
 
 s_prompt: .byte ">>> ",0
 s_kbint: .byte "KeyboardInterrupt",10,0
-s_small: .byte "THREADSNAKE NEEDS 384K",10,0
+s_small: .byte "THREADSNAKE NEEDS 512K",10,0
 s_more: .byte "... ",0
 
 ; ---- errors --------------------------------------------------------------

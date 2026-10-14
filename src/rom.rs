@@ -417,8 +417,8 @@ mod tests {
         TsGraph { next, refs }
     }
 
-    /// The compile never polls (mailbox #60): nothing the compiler's
-    /// files define (T6a-0: not every $FD routine), and nothing
+    /// The compile never polls (mailbox #60): no $FD routine but those of
+    /// the runtime files it names (T6a-0, #8), and nothing
     /// the constant folder reaches (ts_fold_l, cp_set_fold), gets to
     /// vm_poll. An agent's EXEC is compiled before py_inexec is set
     /// (pythia.s pe_go), so a Ctrl-C taken there would be the driver's,
@@ -434,16 +434,20 @@ mod tests {
         // prints can't need a frame, TSF_ERRMSG, though the graph can't
         // tell: T4 U9's dn_prinst.)
         let stop = ["ts_raise", "ts_raise_l", "ts_raise_fc", "ts_raise_fc_l", "ts_raise_fd_l", "ts_raise_m", "ts_err_end", "ts_err_end_l"];
-        // The roots are the compiler's own files' routines (T6a-0, T5 #6):
-        // runtime code may live in $FD too, and may poll.
-        let compiler = ["lexer.s", "compiler.s", "comprehensions.s", "closures.s", "trys.s", "fstrings.s", "seam_fd.s"];
-        let mut roots: Vec<String> = FILES.iter()
-            .filter(|(n, _)| compiler.iter().any(|c| n.strip_prefix("threadsnake/") == Some(*c)))
+        // The roots: every $FD routine but those of the files named here,
+        // runtime code that may poll, each with its reason (T6a-0, T5 #6;
+        // inverted in U1, #8: a new $FD file is the compiler's until it
+        // is listed).
+        let runtime: &[(&str, &str)] = &[];
+        let exempt: std::collections::HashSet<&str> = FILES.iter()
+            .filter(|(n, _)| runtime.iter().any(|(r, _)| n.strip_prefix("threadsnake/") == Some(*r)))
             .flat_map(|(_, t)| t.lines())
             .filter_map(|l| l.split(';').next().unwrap().split_once(':').map(|(lab, _)| lab))
-            .filter(|lab| !lab.is_empty() && !lab.starts_with(char::is_whitespace) && !lab.contains(' ') && !lab.starts_with('@'))
-            .filter(|lab| img.symbols.get(*lab).is_some_and(|v| v >> 16 == 0xFD) && next.contains_key(*lab))
-            .map(str::to_string).collect();
+            .filter(|lab| !lab.is_empty() && !lab.starts_with(char::is_whitespace) && !lab.contains(' '))
+            .collect();
+        let mut roots: Vec<String> = img.symbols.iter()
+            .filter(|(k, v)| **v >> 16 == 0xFD && !k.starts_with('@') && next.contains_key(k.as_str()) && !exempt.contains(k.as_str()))
+            .map(|(k, _)| k.clone()).collect();
         roots.extend(["ts_fold_l", "cp_set_fold"].map(String::from));
         assert!(roots.len() > 100, "the $FD routines: {}", roots.len());
         let mut from: HashMap<String, String> = HashMap::new();
@@ -985,12 +989,21 @@ mod tests {
         assert_eq!(m.sys.mem.fast[0x300], 0xEA, "the monitor still works");
     }
 
+    /// T6a U1: the names take banks $05 and $06, so the heap starts at
+    /// $07: 448K, enough before, is too small now.
+    #[test]
+    fn a_448k_machine_is_too_small_for_threadsnake() {
+        let mut m = Machine::new(image().unwrap(), 7);
+        run(&mut m, 120);
+        assert!(shows(&m, "THREADSNAKE NEEDS 512K"), "{:#?}", screen(&m));
+    }
+
     #[test]
     fn a_machine_too_small_for_threadsnake_boots_to_the_monitor() {
         let mut m = Machine::new(image().unwrap(), 2);
         run(&mut m, 120);
         let s = screen(&m);
-        assert!(shows(&m, "THREADSNAKE NEEDS 384K"), "{s:#?}");
+        assert!(shows(&m, "THREADSNAKE NEEDS 512K"), "{s:#?}");
         assert!(s.iter().any(|l| l.starts_with('*')), "{s:#?}");
     }
 
@@ -1002,7 +1015,7 @@ mod tests {
         run(&mut m, 120);
         type_line(&mut m, "Y");
         let s = screen(&m);
-        assert_eq!(s.iter().filter(|l| l.starts_with("THREADSNAKE NEEDS 384K")).count(), 2, "{s:#?}");
+        assert_eq!(s.iter().filter(|l| l.starts_with("THREADSNAKE NEEDS 512K")).count(), 2, "{s:#?}");
         assert!(s.iter().rev().find(|l| !l.trim().is_empty()).unwrap().starts_with('*'), "{s:#?}");
         type_line(&mut m, "300:EA");
         assert_eq!(m.sys.mem.fast[0x300], 0xEA, "the monitor still works");

@@ -26,8 +26,14 @@ ts_dp      = $0800          ; the interpreter's direct page (bank 0)
 ts_stack   = $1FFF          ; native stack top; it grows down to $0900
 TS_STACK_LOW = $0B00        ; recursive routines stop with an error below this
 ts_program = $020000        ; program buffer: zero-terminated source
-; bank $03: names and globals, compiler tables, the REPL's source
-nm_entries = $030000        ; per name: text offset in bank 3, length
+; banks $05, $06: the names (T6a U1): 16,384, or 64 KB of their text
+nm_ent     = $050000        ; per name: where its text is in nm_text's bank
+nm_next    = $058000        ; per name: the next name index + 1 in its bucket
+nm_text    = $060000        ; per name: its length (a byte), its characters
+NM_MAX     = 16384          ; (an index fits a name cell's 14 bits: 4n + 2)
+        .assert nm_ent + NM_MAX*2 <= nm_next && nm_next + NM_MAX*2 <= $060000, "the names' bank"
+; bank $03: compiler tables, the REPL's source, the modules' state
+cp_cflags  = $030000        ; compiler.s: per unit (cp_lvl), its CF_* flags
 ; $031000-$031FFF: the modules (T6a U2; nm_globals was here), each a
 ; root of the collector (gc.s):
 md_mods    = $031000        ; sys.modules: a dict (0 until boot makes it)
@@ -48,12 +54,11 @@ gl_epoch   = MD_END         ; the global cache's epoch (modules.s): bumped
 glc        = $031800
 GLC_N      = 128
 GLC_SIZE   = 16
-        .assert gl_epoch + 2 <= glc && glc + GLC_N*GLC_SIZE <= nm_heads, "the modules' state and the global cache"
-nm_heads   = $032000        ; 256 hash buckets: name index + 1 (0 = empty)
-nm_next    = $032200        ; per name: next name index + 1 in its bucket
-nm_text    = $033400        ; name characters, to $037FFF
-NM_MAX     = 1024
-NM_TEXT_END = $8000
+        .assert gl_epoch + 2 <= glc && glc + GLC_N*GLC_SIZE <= $032000, "the modules' state and the global cache"
+nm_heads   = $034000        ; NM_HASH+1 buckets: name index + 1 (0 = empty)
+NM_HASH    = $0FFF          ; a name's hash (objects.s ts_intern, classes.s
+                            ; nm_find: one rule, h = h * 9 + c, 12 bits)
+        .assert nm_heads + (NM_HASH+1)*2 <= rp_src, "the name heads run into the REPL's source"
 rp_src     = $038000        ; the REPL's source lines, to $039FFF
 RP_SRC_END = $A000
 lx_indents = $03A000        ; indentation stack: 2 bytes per level
@@ -463,8 +468,8 @@ FM_Z       = $40                    ; z
 FM_FILLS   = $80                    ; a fill was given (then 0 is the width's)
 TS_STATE_END = cp_docix + LN_UNITS*2
         .assert mt_grid + MR_ROWS*MT_NAMES <= cp_kwtop, "the method grid runs into cp_kwn"
-        .assert TS_STATE_END <= nm_text, "Tier 1's state runs into the name text"
-        .assert nm_next + NM_MAX*2 <= lx_tok0, "the name chains run into Tier 1's state"
+        .assert TS_STATE_END <= nm_heads, "Tier 1's state runs into the name heads"
+        .assert cp_cflags + LN_UNITS*2 <= md_mods && $032000 <= lx_tok0, "the compiler's flags and the modules' state"
 ; bank $00, $6000-$6A08: the REPL's line history (bridge.s getlnh, T4 U1):
 ; a fixed ring outside the heap, which nothing else in the ROM uses, and
 ; which no shadowing copies ($6000-$9FFF shadows only odd banks). Cleared
@@ -501,7 +506,8 @@ CAP_END    = HEAP_BANK_END - 16   ; = STR_MAX (objects.s)
 ; keeps the part of a repr it shows on the native stack meanwhile)
 ex_buf     = cap_buf
 EX_BUF_END = CAP_END
-HEAP_BANK  = $05            ; the heap: bank $05 up to the top of RAM
+HEAP_BANK  = $07            ; the heap: bank $07 up to the top of RAM (T6a
+                            ; U1: the names have $05 and $06)
 HEAP_BANK_END = $FFFC       ; objects end at or below this in every bank
 
 ; ---- direct page ($0800-$08F7; the bridge owns $08F8-$08FF) ----
@@ -570,7 +576,7 @@ cu_max     = $82            ; deepest it gets
 cu_brk     = $84            ; chain of break jumps to patch ($FFFF: none)
 cu_cont    = $86            ; continue target ($FFFF: not in a loop)
 cu_kind    = $88            ; CU_* below
-cu_name    = $8A            ; function's name index | its CF_* << 12
+cu_name    = $8A            ; function's name index (its CF_*: cp_cflags)
 cu_glob0   = $8C            ; its `global` names (offset in bank 3)
 cu_nglob   = $8E            ; how many
 cu_size    = $90 - cu_first

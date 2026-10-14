@@ -2077,16 +2077,19 @@ fm_kwarg:
         lsr a
         lsr a
         asl a
-        asl a
         tax
-        lda f:nm_entries+2,x    ; its length, then its text (bank 3)
+        lda f:nm_ent,x          ; its length, then its text (nm_text's bank)
+        tax
+        lda f:nm_text,x
+        and #$00FF
         sta m1
         lda 3,s
         sec
         sbc f:fm_nlo
         cmp m1
         bne @next
-        lda f:nm_entries,x
+        txa
+        inc a
         sta p2
         lda #^nm_text
         sta p2+2

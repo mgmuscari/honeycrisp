@@ -759,13 +759,15 @@ nm_str: pha                     ; 3,s: the name
         sta f:nm_cache+2
 @new:   lda 3,s                 ; a new str
         asl a
-        asl a
         tax
-        lda f:nm_entries,x
+        lda f:nm_ent,x          ; (its text: the length, then the characters)
+        tax
+        inc a
         sta p1
         lda #^nm_text
         sta p1+2
-        lda f:nm_entries+2,x
+        lda f:nm_text,x
+        and #$00FF
         pha
         jsr str_new
         pla

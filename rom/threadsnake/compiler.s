@@ -96,6 +96,7 @@ cp_compile:
         sta f:cp_pntop
         sta f:ca_top
         sta f:cp_lvl
+        sta f:cp_cflags         ; (the module's flags: none)
         lda #$FFFF
         sta cu_brk
         sta cu_cont
@@ -2189,16 +2190,14 @@ cp_param_locals:
         cmp #$FFFF
         beq @nva
         jsr cp_param_add
-        lda cu_name
-        ora #CF_VARARGS<<12
-        sta cu_name
+        lda #CF_VARARGS
+        jsr cp_cflag_set
 @nva:   lda 1,s
         cmp #$FFFF
         beq @nvk
         jsr cp_param_add
-        lda cu_name
-        ora #CF_VARKW<<12
-        sta cu_name
+        lda #CF_VARKW
+        jsr cp_cflag_set
 @nvk:   pla
         pla
         pla
@@ -4664,6 +4663,27 @@ cp_add_const:
         inc cu_nk
         rts
 
+; A = this unit's CF_* flags (cp_cflags: per unit, T6a U1; they were
+; cu_name's top bits, which capped a function's name at 1,024 names).
+; Entry A16 I16; exit A16 I16. X clobbered.
+cp_cflags_get:
+        lda f:cp_lvl
+        asl a
+        tax
+        lda f:cp_cflags,x
+        rts
+; This unit's flags |= A.
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+cp_cflag_set:
+        pha
+        lda f:cp_lvl
+        asl a
+        tax
+        pla
+        ora f:cp_cflags,x
+        sta f:cp_cflags,x
+        rts
+
 ; MemoryError: the program is too big for the compiler's tables.
 cp_toolong:
         ldx #ec_toolong & $FFFF
@@ -4718,9 +4738,8 @@ cp_yield:
         beq @yr
         ldx #ed_yieldgen & $FFFF
 @yr:    jml ts_raise_fd_l
-@gen:   lda cu_name
-        ora #CF_GEN<<12
-        sta cu_name
+@gen:   lda #CF_GEN
+        jsr cp_cflag_set
         jsr lx_next
         lda tk
         cmp #T_KW+KW_FROM
@@ -4828,11 +4847,9 @@ cp_put_quals:
         cmp #CU_CLASS
         bne @n
         lda f:(cp_units & $FF0000)+cu_name-cu_first,x
-        and #$03FF
         ora #$8000              ; (a class's: no ".<locals>" after it)
         bra @put
 @f:     lda f:(cp_units & $FF0000)+cu_name-cu_first,x
-        and #$03FF
 @put:   sta [p2],y
         iny
         iny
@@ -4850,6 +4867,10 @@ cp_unit_push:
         lda f:cp_lvl
         inc a
         sta f:cp_lvl
+        asl a                   ; (its CF_* flags: none yet)
+        tax
+        lda #$0000
+        sta f:cp_cflags,x
         lda cp_us
         cmp #CP_UNITS_END-cu_size
         bcc @pushok
@@ -5171,6 +5192,8 @@ cp_finish:
         pla
         ldx #TY_CODE
         jsl ts_alloc_l
+        jsr cp_cflags_get       ; (its CF_*: CO_FLAGS below)
+        pha
         M8
         ldy #CO_VERSION
         lda #TS_BC_VERSION
@@ -5190,16 +5213,13 @@ cp_finish:
         lda cu_nargs+1
         sta [p0],y
         iny
-        lda cu_name+1           ; CO_FLAGS
-        lsr a
-        lsr a
-        lsr a
-        lsr a
+        lda 1,s                 ; CO_FLAGS
         bit ts_flags            ; (TSF_DRIVER: the driver's code)
         bpl @nd
         ora #CF_DRIVER
 @nd:    sta [p0],y
         M16
+        pla                     ; (cp_cflags_get's)
         lda f:cp_nf             ; CO_NFREE << 8 | CO_NCELL
         xba
         ora f:cp_nc
@@ -5226,7 +5246,6 @@ cp_finish:
         cpx #CU_CLASS
         bne @noname
 @named: lda cu_name
-        and #$03FF
         asl a
         asl a
         ora #$0002

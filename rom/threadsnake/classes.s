@@ -3960,8 +3960,8 @@ ga_mro:
         rts
 
 ; Carry set and A = the name the str t0 spells, when it is one (the name
-; table read as ts_intern reads it: hash h = h * 9 + c, 8 bits; a
-; bucket's chain); carry clear otherwise. t0 kept.
+; table read as ts_intern reads it: hash h = h * 9 + c, NM_HASH's bits;
+; a bucket's chain); carry clear otherwise. t0 kept.
 ; Entry A16 I16; exit A16 I16. A, X, Y, p1, p2 clobbered.
 nm_find:
         ldy #4
@@ -3986,7 +3986,7 @@ nm_find:
         clc
         adc m1
         adc 1,s
-        and #$00FF
+        and #NM_HASH
         sta m1
         pla
         iny
@@ -4002,12 +4002,15 @@ nm_find:
         dec a
         sta m1
         asl a
-        asl a
         tax
-        lda f:nm_entries+2,x
+        lda f:nm_ent,x          ; its text: the length, then the characters
+        tax
+        lda f:nm_text,x
+        and #$00FF
         cmp m0
         bne @next
-        lda f:nm_entries,x
+        txa
+        inc a
         sta p2
         ldy #$0000
         M8

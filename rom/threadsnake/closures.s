@@ -46,8 +46,8 @@ op_len: .byte 3, 3, 3, 3, 3, 1, 1, 1, 1, OPL_BIN ; LOAD_CONST .. BINARY
 ; is known to be one only once a yield has been read.
 ; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
 cp_genret:
-        lda cu_name
-        and #CF_GEN<<12
+        jsr cp_cflags_get
+        and #CF_GEN
         beq @x
         ldy cu_code0
 @w:     cpy cu_code
@@ -1019,11 +1019,11 @@ cp_nparams:
         clc
         adc cp_n
         sta cp_n
-        lda cu_name
-        bit #CF_VARARGS<<12
+        jsr cp_cflags_get
+        bit #CF_VARARGS
         beq @nv
         inc cp_n
-@nv:    bit #CF_VARKW<<12
+@nv:    bit #CF_VARKW
         beq @nk
         inc cp_n
 @nk:    lda cp_n

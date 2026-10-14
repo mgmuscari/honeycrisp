@@ -1,6 +1,5 @@
-# The name table holds 1024 names per session (349 are taken at boot);
-# a program with more distinct names stops with a clear error.
-# iigs: MemoryError: too many names
+# A program with a thousand globals: past the 1,024 names the table held
+# until T6a U1 (16,384 since, or 64 KB of their text).
 v0 = 0
 v1 = 1
 v2 = 2

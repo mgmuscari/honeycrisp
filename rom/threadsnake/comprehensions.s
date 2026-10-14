@@ -356,8 +356,9 @@ cp_genexp:
         lda #$0000
         sta f:cp_posonly
         lda f:nm_genexpr
-        ora #CF_GEN<<12
         sta cu_name
+        lda #CF_GEN
+        jsr cp_cflag_set
         lda #$FFFE              ; .0, the iterator: no name finds it
         jsr cp_add_local
         lda #1
