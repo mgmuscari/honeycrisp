@@ -14,7 +14,7 @@ if [ "$HAVE" != "$WANT" ]; then
 fi
 cargo build -p honeycrisp-web --release --target wasm32-unknown-unknown
 rm -rf dist/web
-"$BINDGEN" --target web --no-typescript --out-dir dist/web/pkg target/wasm32-unknown-unknown/release/honeycrisp_web.wasm
+"$BINDGEN" --target web --no-typescript --out-dir dist/web/pkg "${CARGO_TARGET_DIR:-target}"/wasm32-unknown-unknown/release/honeycrisp_web.wasm
 if command -v wasm-opt >/dev/null; then
     # The features rustc enables by default for wasm32.
     wasm-opt -O3 --enable-bulk-memory --enable-sign-ext --enable-nontrapping-float-to-int --enable-mutable-globals --enable-reference-types --enable-multivalue dist/web/pkg/honeycrisp_web_bg.wasm -o dist/web/pkg/honeycrisp_web_bg.wasm

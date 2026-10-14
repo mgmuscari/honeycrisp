@@ -35,23 +35,31 @@ between. Design: `docs/design/pythia-web.md`.
 The browser asks the endpoint whether this page's origin may call it, with
 a CORS preflight, because the requests carry `Authorization` and JSON.
 
-- **OpenRouter** allows browser calls. Make a key at openrouter.ai.
-- **llama.cpp** (`llama-server`) allows any origin. Verified with 0.4.1, with
-  and without a key.
-- **Ollama**: start it with `OLLAMA_ORIGINS=<the page's origin>`, for
-  example `OLLAMA_ORIGINS=https://example.org ollama serve`. Use
-  `http://localhost:11434/v1`. Not yet tested here.
-- **LM Studio**: turn on *Enable CORS* in the server settings, and use
-  `http://localhost:1234/v1`. Not yet tested here.
+What has been tested, and what hasn't:
+
+- **OpenRouter: works.** Its preflight answers any origin, allowing
+  `Authorization` and `Content-Type` (checked 2026-10-14). Make a key at
+  openrouter.ai.
+- **A local server from a page served on this computer** (for example
+  `python3 -m http.server -d dist/web`, then http://localhost:8000): works.
+  - **llama.cpp** (`llama-server`) allows any origin by default. Verified
+    with 0.4.1, with and without a key.
+  - **Ollama**: start it with the page's origin allowed, for example
+    `OLLAMA_ORIGINS=http://localhost:8000 ollama serve`, and use
+    `http://localhost:11434/v1`. Not yet tested here.
+  - **LM Studio**: turn on *Enable CORS* in its server settings, and use
+    `http://localhost:1234/v1`. Not yet tested here.
+- **A deployed page (public HTTPS) reaching a model on your computer:
+  UNVERIFIED.** Chrome's Local Network Access may ask your permission, or
+  deny the request outright. Headless Chrome denied it even with the
+  permission granted, so whether a normal Chrome window prompts needs a
+  check by hand. Until then, use OpenRouter, or serve the page locally.
+- **Firefox and Safari: untested.** That includes Safari's handling of an
+  HTTPS page calling plain-HTTP localhost.
 
 The endpoint must be HTTPS, or plain HTTP to `localhost` or `127.0.0.1`.
 An HTTPS page can't reach other plain-HTTP addresses, and the key would
-travel in the clear.
-
-**A page on a public site reaching a model on your computer.** Chrome asks
-your permission first (Local Network Access). This case has not been
-checked automatically. Headless Chrome refuses it even when permission is
-granted. It needs a check by hand in a normal browser window.
+travel in the clear. IPv6 `[::1]` isn't accepted: use `localhost`.
 
 When a call fails with no response at all, the panel says so. The browser
 gives no detail, so the cause is either CORS or nothing listening at that

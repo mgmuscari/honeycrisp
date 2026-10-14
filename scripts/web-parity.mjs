@@ -10,15 +10,17 @@ import { join } from "node:path";
 
 const root = new URL("..", import.meta.url).pathname;
 const run = (cmd, args) => execFileSync(cmd, args, { cwd: root, stdio: ["ignore", "inherit", "inherit"] });
-const pkg = join(root, "target/parity-pkg");
+// Cargo's target directory: CARGO_TARGET_DIR if set (parity.rs agrees).
+const target = process.env.CARGO_TARGET_DIR ?? join(root, "target");
+const pkg = join(target, "parity-pkg");
 
 run("cargo", ["build", "-p", "honeycrisp-web", "--release", "--target", "wasm32-unknown-unknown"]);
 const bindgen = process.env.WASM_BINDGEN ?? (() => {
   try { execFileSync("wasm-bindgen", ["--version"]); return "wasm-bindgen"; } catch { return join(homedir(), ".cargo/bin/wasm-bindgen"); }
 })();
-run(bindgen, ["--target", "nodejs", "--out-dir", pkg, join(root, "target/wasm32-unknown-unknown/release/honeycrisp_web.wasm")]);
+run(bindgen, ["--target", "nodejs", "--out-dir", pkg, join(target, "wasm32-unknown-unknown/release/honeycrisp_web.wasm")]);
 run("cargo", ["test", "--release", "-p", "honeycrisp-web", "--test", "parity", "--", "--quiet"]);
-const native = readFileSync(join(root, "target/parity-report.txt"), "utf8");
+const native = readFileSync(join(target, "parity-report.txt"), "utf8");
 
 const { parity_report } = createRequire(import.meta.url)(join(pkg, "honeycrisp_web.js"));
 const wasm = parity_report();

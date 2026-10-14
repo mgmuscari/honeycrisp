@@ -142,3 +142,36 @@ test("a run's log text is JSONL, and the runs file is named by its time", () => 
   assert.equal(runs.text().split("\n").filter(Boolean).length, 3);
   assert.match(P.runsFileName(new Date(Date.UTC(2026, 9, 14, 9, 5, 7))), /^honeycrisp-runs-20261014-090507\.jsonl$/);
 });
+
+test("runs are counted as they're added; the text is joined only when asked", () => {
+  const runs = new P.Runs();
+  let joins = 0;
+  const join = Array.prototype.join;
+  runs.parts = new Proxy([], { get: (t, k) => (k === "join" ? (...a) => { joins++; return join.apply(t, a); } : Reflect.get(t, k)) });
+  for (let i = 0; i < 100; i++) { runs.add(`{"type":"start","run":"${i}"}\n`); runs.count(); }
+  assert.equal(runs.count(), 100);
+  assert.equal(joins, 0, "count() never rebuilds the log (review #9: it ran every frame)");
+  runs.text();
+  assert.equal(joins, 1);
+});
+
+test("a late end from an old call never ends a new call that reuses its id", async () => {
+  // Call ids restart with each Emulator; an aborted call's end must not
+  // touch the next machine's call 1 (review #9).
+  const ring = new P.Keyring(memoryStorage());
+  const caller = new P.Caller(ring, () => ({ endpoint: "http://localhost:9/v1" }));
+  const ended = [];
+  let release;
+  globalThis.fetch = (_u, init) => new Promise((_, reject) => { release = () => reject(new Error("aborted")); init.signal.addEventListener("abort", () => reject(new Error("aborted"))); });
+  const old = { agent_end: (id, s) => ended.push(["old", id, s]), agent_chunk() {} };
+  const first = caller.call(() => old, 1, "{}");
+  caller.abortAll();
+  const fresh = { agent_end: (id, s) => ended.push(["new", id, s]), agent_chunk() {} };
+  const second = caller.call(() => fresh, 1, "{}");
+  await first;
+  assert.ok(caller.calls.has(1), "the new call 1 is still tracked");
+  assert.deepEqual(ended.filter(([who]) => who === "new"), [], "the old call's end went nowhere new");
+  release();
+  await second;
+});
+

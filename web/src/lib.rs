@@ -107,6 +107,9 @@ pub struct Emulator {
     body: Option<String>,
 }
 
+/// Frames run per tick, beyond the paced ones, while booting to Applesoft.
+const BOOT_FRAMES_PER_TICK: u32 = 32;
+
 /// The slot the Pythia card goes in, as on the desktop.
 const PYTHIA_SLOT: u8 = 4;
 
@@ -259,6 +262,19 @@ impl Emulator {
             // The agent's clock is the machine's: one poll a frame.
             if let Some(d) = self.pythia.as_mut() { d.frame(); }
             self.agent_tick();
+        }
+        // Booting to Applesoft for the agent (~1930 frames, 32 s of machine
+        // time): extra frames each tick, so it's up in about a second with
+        // the page never frozen. The boot's sound is dropped, not queued.
+        if self.session.as_ref().is_some_and(|s| s.booting()) {
+            let heard = self.m.sys.sound.samples.len();
+            for _ in 0..BOOT_FRAMES_PER_TICK {
+                if !self.session.as_ref().is_some_and(|s| s.booting()) { break; }
+                self.m.run_frame();
+                if let Some(d) = self.pythia.as_mut() { d.frame(); }
+                self.agent_tick();
+            }
+            self.m.sys.sound.samples.truncate(heard);
         }
     }
 
@@ -585,6 +601,14 @@ mod tests {
         let mut e = Emulator::new(Some(rom), 1152, 0.0).unwrap();
         e.insert_pythia();
         e.agent_start("applesoft", "print 6 times 7", CONFIG).unwrap();
+        // The ~1930 frames to Applesoft's prompt aren't run inside the call
+        // (a frozen page): they go a few dozen to a tick, sound dropped.
+        assert!(e.session.as_ref().unwrap().booting(), "booting, not booted, when agent_start returns");
+        e.run(1);
+        assert!(e.samples().len() < 3 * 800, "the boot's extra frames make no sound to queue");
+        let mut ticks = 1;
+        while e.session.as_ref().is_some_and(|s| s.booting()) { e.run(1); ticks += 1; }
+        assert!((40..=80).contains(&ticks), "{ticks} ticks to boot: about a second at 60 Hz");
         let mut replies = [reply("type", &["PRINT 6*7"]), reply("done", &["It printed 42."])].into_iter().collect();
         let mut asked = vec![];
         for _ in 0..6000 {

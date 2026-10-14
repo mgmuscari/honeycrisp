@@ -51,8 +51,9 @@ uploaded. By default they are remembered in this browser (IndexedDB);
 Preferences can forget them. The browser keeps Command-W, -T and -Q.
 
 The Pythia card works too, with your own endpoint, key and model
-(OpenRouter, or a local llama.cpp, Ollama or LM Studio that allows the
-page). The agent runs on Palimpsest or on Applesoft, KILL stops it, and its
+(OpenRouter; or a local llama.cpp, Ollama or LM Studio that allows the
+page, from a page served locally: a deployed page reaching a local model
+is unverified). The agent runs on Palimpsest or on Applesoft, KILL stops it, and its
 runs download as JSONL. The page connects nowhere except the endpoint you
 name; see `docs/pythia/web.md`. Browser test: `node scripts/web-pythia-e2e.mjs`
 (a mock server, a fake key). Not yet: gamepads, touch input.

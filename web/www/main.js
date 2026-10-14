@@ -682,6 +682,7 @@ function pythiaStop() {
 function pythiaKill() {
   if (!emu || !card || !emu.agent_running()) return;
   emu.agent_kill();
+  caller.abortAll(); // in the same handler: no call outlives a KILL (review #4.1)
   pythiaDrain();
 }
 

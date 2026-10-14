@@ -171,7 +171,11 @@ export class Caller {
     const key = this.ring.keyFor(endpoint);
     const ctl = new AbortController();
     this.calls.set(id, ctl);
-    const end = (status, error) => { if (this.calls.delete(id)) emu()?.agent_end(id, status, redact(error, key)); };
+    // Only while this call is still the one tracked under its id: ids
+    // restart with each Emulator, so an old call's late end must not touch
+    // a new call 1 (review #9).
+    const mine = () => this.calls.get(id) === ctl;
+    const end = (status, error) => { if (mine()) { this.calls.delete(id); emu()?.agent_end(id, status, redact(error, key)); } };
     let res;
     try {
       res = await fetch(chatUrl(endpoint), requestInit(body, this.ring, endpoint, ctl.signal));
@@ -189,7 +193,7 @@ export class Caller {
         const { done, value } = await reader.read();
         if (done) break;
         const e = emu();
-        if (!e || !this.calls.has(id)) { ctl.abort(); return; }
+        if (!e || !mine()) { ctl.abort(); return; }
         e.agent_chunk(id, value);
       }
     } catch {
@@ -202,10 +206,16 @@ export class Caller {
 /** The training logs of this tab's runs, kept on the page: they outlive a
  *  Power Off, and leave only when the visitor saves them. */
 export class Runs {
-  constructor() { this.parts = []; }
-  add(jsonl) { if (jsonl) this.parts.push(jsonl); }
+  constructor() { this.parts = []; this.runs = 0; }
+  /** New lines; runs are counted here, once, not by rescanning (each call
+   *  record carries a PNG, so the whole log is megabytes). */
+  add(jsonl) {
+    if (!jsonl) return;
+    this.parts.push(jsonl);
+    this.runs += (jsonl.match(/"type":"start"/g) ?? []).length;
+  }
   text() { return this.parts.join(""); }
-  count() { return (this.text().match(/"type":"start"/g) ?? []).length; }
+  count() { return this.runs; }
 }
 
 export function runsFileName(d = new Date()) {
