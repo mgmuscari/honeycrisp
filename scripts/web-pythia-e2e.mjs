@@ -102,11 +102,20 @@ async function until(what, fn, ms = 60_000, ...args) {
   for (;;) {
     const v = await page$(fn, ...args).catch(() => null);
     if (v) return v;
-    if (Date.now() - t > ms) throw new Error(`timed out waiting for ${what}`);
+    if (Date.now() - t > ms) {
+      const state = await page$(`async () => ({ dialog: window.e2e?.title(), mobile: document.body.classList.contains("mobile"), modal: document.getElementById("dialog").innerText.slice(0, 200) })`).catch((e) => String(e));
+      throw new Error(`timed out waiting for ${what}: ${JSON.stringify(state)}`);
+    }
     await sleep(100);
   }
 }
 const waitFor = (what, cond, ms = 60_000) => (async () => { const t = Date.now(); while (!cond()) { if (Date.now() - t > ms) throw new Error(`timed out waiting for ${what}`); await sleep(50); } })();
+
+// The page is ready once main.js has run to its end: window.honeycrisp is
+// set near its top (before the wasm loads), the menus are wired near its
+// end, and its last step brings the machine's window to the front. A click
+// before that lands on a menu with no handler (the phone-step flake).
+const READY = `() => !!window.honeycrisp && document.getElementById("win-machine").classList.contains("front")`;
 
 // Page helpers: click a menu item, a button by its label, set a field.
 const HELPERS = `
@@ -138,12 +147,14 @@ const HELPERS = `
     },
     status() { return document.getElementById("pythia-status").dataset.text; },
     dialogOpen() { return !document.getElementById("modal").classList.contains("hidden"); },
+    /** The open dialog's title, or "" (a dialog is known by its title, not just by being open). */
+    title() { return this.dialogOpen() ? document.querySelector("#dialog h2 .t")?.dataset.text ?? "" : ""; },
   };
   true`;
 
 async function settings({ url, key, remember = false, params = {} }) {
   await page$(`async () => { e2e.act("pythia-settings"); }`);
-  await until("the settings dialog", `() => e2e.dialogOpen()`);
+  await until("the settings dialog", `() => e2e.title() === "Pythia Settings"`);
   await page$(`async (url, key, remember, params) => {
     e2e.popup("Endpoint", "Custom URL...");
     e2e.field("URL", url);
@@ -158,14 +169,14 @@ async function settings({ url, key, remember = false, params = {} }) {
 
 async function run(goal, target = null) {
   await page$(`async () => e2e.act("pythia-run")`);
-  await until("the run dialog", `() => e2e.dialogOpen()`);
+  await until("the run dialog", `() => e2e.title() === "Run Agent"`);
   await page$(`async (goal, target) => { if (target) e2e.radio(target); e2e.field("Goal", goal); e2e.button("Run"); }`, goal, target);
   await until("the run to start", `() => !e2e.dialogOpen() && e2e.status() === "The agent is running"`, 60_000);
 }
 
 try {
   await cdp("Page.navigate", { url: origin + "/" });
-  await until("the page", `() => !!window.honeycrisp`);
+  await until("the page", READY);
   await page$(`async () => { ${HELPERS} }`);
 
   // 1-2. Configure the mock, with parameters, and run on Palimpsest.
@@ -180,7 +191,7 @@ try {
   // A key typed for one endpoint is cleared when the endpoint's origin
   // changes in the same dialog, so it can't be saved with the new one.
   await page$(`async () => e2e.act("pythia-settings")`);
-  await until("the settings dialog", `() => e2e.dialogOpen()`);
+  await until("the settings dialog", `() => e2e.title() === "Pythia Settings"`);
   const cleared = await page$(`async (url) => {
     e2e.field("API key", "sk-typed-for-the-mock");
     e2e.field("URL", url);
@@ -188,6 +199,7 @@ try {
     e2e.button("Cancel");
     return v;
   }`, other.url);
+  await until("the dialog to close", `() => !e2e.dialogOpen()`);
   check("a change of endpoint origin clears the key field", cleared === "", JSON.stringify(cleared));
 
   // Unsaved runs: leaving the page asks first, and staying keeps the machine.
@@ -283,15 +295,20 @@ try {
   // 9. Phone: the sheets fit the screen.
   await cdp("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 3, mobile: true });
   await cdp("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 });
+  // A phone's first visit opens the tutorial (a dialog of its own) a moment
+  // after load; mark it seen so only the sheets under test open.
+  await page$(`async () => { const s = JSON.parse(localStorage.getItem("honeycrisp.settings") ?? "{}"); s.tutorialSeen = true; localStorage.setItem("honeycrisp.settings", JSON.stringify(s)); }`);
   await cdp("Page.reload");
-  await until("the page again", `() => !!window.honeycrisp && document.body.classList.contains("mobile")`);
+  await until("the page again", `() => (${READY})() && document.body.classList.contains("mobile")`);
   await page$(`async () => { ${HELPERS} }`);
   for (const act of ["pythia-settings", "pythia-run"]) {
+    await until("no dialog open", `() => !e2e.dialogOpen()`);
     await page$(`async (a) => e2e.act(a)`, act);
-    await until(`the ${act} sheet`, `() => e2e.dialogOpen()`);
+    await until(`the ${act} sheet`, `() => e2e.title() === ${JSON.stringify(act === "pythia-run" ? "Run Agent" : "Pythia Settings")}`);
     const fit = await page$(`async () => { const d = document.getElementById("dialog").getBoundingClientRect(); const b = [...document.querySelectorAll("#dialog .buttons .btn")].map((x) => x.getBoundingClientRect()); return { w: d.width, right: d.right, buttons: b.every((r) => r.right <= innerWidth + 1 && r.width > 0) }; }`);
     check(`phone: the ${act} sheet fits and its buttons are on screen`, fit.right <= 391 && fit.buttons, JSON.stringify(fit));
     await page$(`async () => e2e.button("Cancel")`);
+    await until("the sheet to close", `() => !e2e.dialogOpen()`);
   }
   await page$(`async () => e2e.act("pythia-log")`);
   const logFit = await page$(`async () => { const r = document.getElementById("win-pythia").getBoundingClientRect(); return r.right <= innerWidth + 1 && r.width > 300; }`);
