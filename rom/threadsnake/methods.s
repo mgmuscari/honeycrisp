@@ -622,11 +622,16 @@ ty_attr:
 @exn:   jsr ex_name_x           ; an exception class's
         jmp str_cstr
 @meth:  lda t0
-        cmp #C_BUILTIN+4*BI_OBJECT ; object's __init__, __eq__, __ne__,
+        cmp #C_EXC              ; an exception class's: BaseException's
+        bcc @nexc               ; __init__, __str__, __repr__, object's
+        jsl ex_cellattr_l       ; __eq__, __ne__, __hash__ (exc.s, #57)
+        bcc @no
+        bra @cell
+@nexc:  cmp #C_BUILTIN+4*BI_OBJECT ; object's __init__, __eq__, __ne__,
         bne @nobj               ; __repr__, __str__ (dunders.s)
         jsl dn_objattr_l
         bcc @no
-        sta r0
+@cell:  sta r0
         stz r0+2
         rts
 @nobj:  lda t0

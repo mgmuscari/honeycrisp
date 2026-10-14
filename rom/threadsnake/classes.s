@@ -532,32 +532,44 @@ fc_hd_t0_key:
         sta t0+2
         rts
 
-; The base p2, an immediate: when it is a builtin type (list, dict, str,
-; int ...), TypeError, a deviation (U17, #6 Q1: their native paths would
-; all need a subclass's dunders); else nothing (bi_mkclass's "bases must
-; be classes" next).
-; Entry A16 I16; exit A16 I16 (or never). A, X clobbered.
+; The base p2, an immediate: a builtin type is a TypeError. One CPython
+; won't subclass either (bool, range, slice, and the C_TYPEX types:
+; NoneType, function, the iterators ...) in CPython's words; the rest
+; (list, dict, str, int ...) in a deviation's (U17, #6 Q1: their native
+; paths would all need a subclass's dunders). Else nothing (bi_mkclass's
+; "bases must be classes" next).
+; Entry A16 I16; exit A16 I16 (or never). A, X, Y, t0 clobbered.
 cl_bibase:
         lda p2
         cmp #C_BUILTIN
         bcc @x
-        cmp #C_METHOD
+        cmp #C_EXC              ; (the exception classes: bases, U15)
         bcs @x
         jsl ty_is_type_l
         bcc @x
+        lda p2
+        sta t0
+        stz t0+2
         jsl ts_err_begin_l
+        lda p2
+        cmp #C_TYPEX
+        bcs @cpy
+        cmp #C_BUILTIN+4*BI_BOOL
+        beq @cpy
+        cmp #C_BUILTIN+4*BI_RANGE
+        beq @cpy
+        cmp #C_BUILTIN+4*BI_SLICE
+        beq @cpy
         ldx #ec_bibase & $FFFF
         jsl ts_puts_fc
-        lda p2
-        sec
-        sbc #C_BUILTIN
-        lsr a
-        lsr a
-        clc
-        adc #KW_N
-        jsl ts_putname_l
+        jsl ty_putname_l
         ldx #ec_bibase1 & $FFFF
+        bra @end
+@cpy:   ldx #ec_nbase0 & $FFFF  ; (CPython's own refusal)
         jsl ts_puts_fc
+        jsl ty_putname_l
+        ldx #ec_nbase1 & $FFFF
+@end:   jsl ts_puts_fc
         jml ts_err_end_l
 @x:     rts
 
@@ -5330,6 +5342,8 @@ ec_del1: .byte "' attribute of immutable type '",0
 ec_clsbase: .byte "TypeError: bases must be classes",0
 ec_bibase: .byte "TypeError: Threadsnake can't subclass the builtin type '",0
 ec_bibase1: .byte "'",0
+ec_nbase0: .byte "TypeError: type '",0
+ec_nbase1: .byte "' is not an acceptable base type",0
 ec_bases: .byte "TypeError: a class has at most 63 bases in Threadsnake",0
 ec_dupbase: .byte "TypeError: duplicate base class ",0
 ec_mro: .byte "TypeError: Cannot create a consistent method resolution order (MRO) for bases ",0

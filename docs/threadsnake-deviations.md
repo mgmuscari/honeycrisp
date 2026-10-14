@@ -368,12 +368,15 @@ such limit. Not pinned by the oracle (a test would need 64 classes).
 ## A builtin type can't be a base
 
 `class L(list)`, and the same for `dict`, `str`, `int`, `tuple`, `set`,
-`frozenset` and every other builtin type, is `TypeError: Threadsnake
-can't subclass the builtin type 'list'` (as is `type('L', (list,), {})`,
-and a builtin among several bases). CPython makes such classes (`bool`
-and `range` it refuses, in other words). A subclass's dunders would have
-to reach every native path of its type (#6 Q1). `object` and the
-exception classes are bases as in CPython (U15). Pinned by
+`frozenset`, `enumerate`, `zip`, `reversed`, `type`, `staticmethod`,
+`classmethod`, `property` and `super`, is `TypeError: Threadsnake can't
+subclass the builtin type 'list'` (as is `type('L', (list,), {})`, and
+such a builtin among several bases). CPython makes these classes. A
+subclass's dunders would have to reach every native path of its type
+(#6 Q1). The types CPython won't subclass either (`bool`, `range`,
+`slice`, `NoneType`, the iterators ...) are refused in its words, `type
+'bool' is not an acceptable base type`. `object` and the exception
+classes are bases as in CPython (U15). Pinned by
 `tests/threadsnake/builtin_base_dev.py`.
 
 ## A class whose base isn't a class: a different message

@@ -580,6 +580,17 @@ ex_mattr:
         sec
         rts
 
+; Carry set and A = the builtin that is attribute err_name of an exception
+; class itself (a cell: ValueError.__init__ ...), reached as object.X is
+; (methods.s ty_attr, #57): BaseException's __init__, __str__, __repr__,
+; then object's __eq__, __ne__, __hash__ (dunders.s dn_objattr).
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+ex_cellattr:
+        jsr ex_mattr
+        bcs @x
+        jsr dn_objattr
+@x:     rts
+
 ; BaseException.__init__(self, *args) (<excinit>: super().__init__(...) in
 ; a class's own __init__, U15): self's args are the rest; None. Keywords:
 ; CPython's TypeError.

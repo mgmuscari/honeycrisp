@@ -780,6 +780,20 @@ tx_name:
         lda vw_names,x
         tax
         rts
+; Print the name of the type cell t0: a builtin type's, or C_TYPEX + 4k's
+; (classes.s cl_bibase, U17b).
+; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
+ty_putname:
+        lda t0
+        cmp #C_TYPEX
+        bcs @tx
+        jmp pr_biname
+@tx:    sec
+        sbc #C_TYPEX
+        lsr a
+        lsr a
+        jsr tx_name
+        jmp ts_puts
 tx_names: .word ty_none & $FFFF, ty_function & $FFFF, ty_builtin & $FFFF
         .word ty_desc & $FFFF, ty_code & $FFFF
 ty_desc: .byte "method_descriptor",0

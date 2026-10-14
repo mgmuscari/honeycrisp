@@ -1679,6 +1679,19 @@ the lead.
   - The benchmark table against T4-0.
   - The Consequences check.
 
+- **U17b, as built** (#57, #59.3):
+  - An exception class's own methods, reached through it as object.X
+    is (methods.s ty_attr, exc.s `ex_cellattr`): BaseException's
+    `__init__` (`<excinit>`), `__str__` (`<excstr>`), `__repr__`
+    (`<objrepr>`), and object's `__eq__`, `__ne__`, `__hash__`. So
+    `Exception.__init__(self, msg)`, `ValueError.__str__(self)` and
+    `__hash__ = Exception.__hash__` work. Pin: exc_cell_methods.py.
+  - classes.s `cl_bibase`: a builtin type CPython won't subclass either
+    (bool, range, slice, and the C_TYPEX types: NoneType, function, the
+    iterators) is refused in CPython's words, "type 'bool' is not an
+    acceptable base type" (builtins.s `ty_putname` names it); the
+    deviation's words stay for the rest, which the deviation section
+    lists.
 - **U18, as built** (no ROM change; at 295cdb4's ROM):
   - The NOPL lines each have a pin: `type()`'s namespace (an instance
     key whose hash is `'__module__'`'s) joins nopl_hash_dev.py, and
