@@ -4,7 +4,6 @@
 //! dependencies). All network I/O happens on a worker thread; `poll` only
 //! drains a channel, so the emulation thread never waits on the network.
 
-use crate::slot::vmode;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,10 +12,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::backend::{Backend, Event, Request};
+#[cfg(test)]
+use crate::slot::vmode;
 use super::wire::*;
 pub use super::wire::{Interjections, Params, Pointer, SessionEnd, TakeOver, PICTURE_X, PICTURE_Y, SHOT_H, SHOT_W};
-use super::machine::{block_once, Config, Env, Machine, State, Verdict};
-use super::profile::{Applesoft, Keyboard};
+use super::machine::{block_once, Config, Env, Machine, Verdict};
+use super::profile::{run_target, session_end, target_name};
+use crate::pythia_host::Target;
 #[cfg(test)]
 use super::machine::{goal_section, retry_note};
 
@@ -448,16 +450,10 @@ fn system_prompt(job: &Job) -> String {
 /// Fold aged-out history into the running summary: a plain call to the
 /// same model, no image, no schema.
 fn summarize(url: &str, job: &Job, goal: &str, old: &str) -> Result<String, String> {
-    const SYSTEM: &str = "You keep the notes of an agent operating an Apple IIgs. \
-Rewrite the earlier summary plus the new steps into one concise summary (at most 200 words) \
-of what matters for the goal: what has been learned (places, items, facts, errors), what worked \
-and what did not, and the current situation. Plain text, no preamble.";
-    let user = format!("Goal: {goal}\n\nEarlier summary and new steps:\n{old}");
-    let body = request_body(&job.model, &job.params, Some(SYSTEM), &user, None, None);
+    let body = summary_body(&job.model, &job.params, goal, old);
     let (mut content, mut reasoning) = (String::new(), String::new());
     stream(url, &job.api_key, &body, &job.cancel, &mut |c, r| { content.push_str(c); reasoning.push_str(r); })?;
-    if content.trim().is_empty() { return Err("empty summary".into()); }
-    Ok(content.trim().chars().take(2000).collect())
+    summary_of(&content)
 }
 
 /// The machine's outside world over HTTP: the model through `stream`,
@@ -546,29 +542,18 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Out, results: &Receiver<(u8, u8
         goal: job.prompt.clone(), context: job.context.clone(), max_steps: job.max_steps, max_tokens: job.params.max_tokens,
         line_mode: job.line_mode, dma: job.dma, revise: job.revise, notes: job.notes.clone(), user: job.user.clone(),
     };
-    let target = if job.palimpsest { "palimpsest" } else if job.listing { "applesoft" } else { "keyboard" };
-    let log = job.log_dir.as_deref().and_then(|dir| match super::trajectory::Recorder::create(dir, &job.model, target) {
+    let target = if job.palimpsest { Target::Palimpsest } else if job.listing { Target::Applesoft } else { Target::Keyboard };
+    let log = job.log_dir.as_deref().and_then(|dir| match super::trajectory::Recorder::create(dir, &job.model, target_name(target)) {
         Ok(r) => { eprintln!("[pythia] training log: {}", r.path().display()); Some(r) }
         Err(e) => { eprintln!("[pythia] training log: can't create one in {}: {e}; this run isn't logged", dir.display()); None }
     });
     let mut env = HttpEnv { url, job, sh, tx, results, log };
     let mut m = Machine::new(cfg);
-    let r = if job.palimpsest {
-        block_once(m.run(&mut env, &mut super::palimpsest::Palimpsest::new(sh.vision.load(Ordering::Relaxed))))
-    } else if job.listing {
-        block_once(m.run(&mut env, &mut Applesoft::default()))
-    } else {
-        block_once(m.run(&mut env, &mut Keyboard::default()))
-    };
-    // The host prints and shows it: through model_text, as every line is (#33).
-    let why = super::machine::model_text(&m.transitions.last().map(|t| t.why.clone()).unwrap_or_default());
-    *sh.end.lock().unwrap() = Some(match m.state {
-        State::Done => SessionEnd::Done(why),
-        State::Interrupted => SessionEnd::Interrupted,
-        _ => SessionEnd::Failed(why),
-    });
+    let r = block_once(run_target(&mut m, &mut env, target, sh.vision.load(Ordering::Relaxed)));
+    *sh.end.lock().unwrap() = Some(session_end(&m));
     r
 }
+
 
 /// (https?, host, port, path to /chat/completions) from an API base URL.
 fn split_url(url: &str) -> Result<(bool, String, u16, String), String> {
@@ -644,12 +629,11 @@ fn stream(url: &str, key: &str, body: &str, cancel: &AtomicBool, on_delta: &mut 
     for l in body.lines() {
         if cancel.load(Ordering::Relaxed) { return Ok(()); }
         let l = l.map_err(|e| e.to_string())?;
-        let Some(data) = l.strip_prefix("data:").map(str::trim) else { continue };
-        if data == "[DONE]" { break; }
-        let v: serde_json::Value = serde_json::from_str(data).map_err(|e| format!("bad SSE JSON: {e}"))?;
-        let d = &v["choices"][0]["delta"];
-        let (c, r) = (d["content"].as_str().unwrap_or(""), d["reasoning_content"].as_str().unwrap_or(""));
-        if !c.is_empty() || !r.is_empty() { on_delta(c, r); }
+        match sse_line(&l)? {
+            SseLine::Delta(c, r) => on_delta(&c, &r),
+            SseLine::Done => break,
+            SseLine::Skip => {}
+        }
     }
     Ok(())
 }

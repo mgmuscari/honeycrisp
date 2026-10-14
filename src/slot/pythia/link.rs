@@ -1,0 +1,643 @@
+//! Pythia in the browser (design pythia-web §2): the card's backend and the
+//! agent share a `Link`; a `Driver` owns the one agent future and is
+//! polled once a frame; the model is called by the page.
+//!
+//! Nothing here blocks. Every wait (a verdict, a frame, a sleep, a model
+//! reply) is a condition the next poll checks again, cancel first, so a
+//! KILL ends the run at its next poll, through `interrupted`, never by
+//! dropping the future. Time is the emulated clock (60 frames a second):
+//! a background tab stops the machine and the agent together.
+//!
+//! The model call: the agent posts `{id, body}`; the page takes it
+//! (`Driver::request`), adds the endpoint and the key, fetches, and hands
+//! the response bytes back (`chunk`, then `end`). The key never enters
+//! here, so nothing here can log or show it.
+
+use std::collections::VecDeque;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use crate::agent_panel::Kind;
+use crate::pythia_host::Target;
+
+use super::backend::{Backend, Event, Request};
+use super::machine::{model_text, Config, Env, Machine, Trace, Verdict};
+use super::profile::{run_target, session_end, target_name};
+use super::trajectory::Recorder;
+use super::wire::{add_reasoning, chat_bytes, request_body, sse_line, summary_body, summary_of, Frame, Params, SessionEnd, SseLine};
+use super::{guest_lines, Pause};
+
+/// Emulated frames a second: the agent's clock.
+pub const FPS: u64 = 60;
+/// A verdict wait gives up after 60 s, as the desktop's does.
+const VERDICT_FRAMES: u64 = 60 * FPS;
+/// A look waits at most 5 s for its frame, as the desktop's does.
+const FRAME_FRAMES: u64 = 5 * FPS;
+
+/// What a run is set up with: the page's settings, applied at the next job.
+#[derive(Clone, Debug)]
+pub struct Settings {
+    pub model: String,
+    pub params: Params,
+    /// Reasoning effort ("" = the model's default).
+    pub reasoning: String,
+    pub max_steps: usize,
+    /// What the history calls the user (mailbox #22).
+    pub user: String,
+    pub target: Target,
+    /// Send the screen with each request.
+    pub vision: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { model: String::new(), params: Params::default(), reasoning: String::new(), max_steps: 40, user: String::new(), target: Target::Palimpsest, vision: true }
+    }
+}
+
+/// A job the card started (AGENT or GENERATE), waiting for the driver.
+struct Job {
+    agent: bool,
+    prompt: String,
+    context: String,
+    generation: u64,
+}
+
+/// The one model call in flight.
+struct Call {
+    id: u64,
+    body: String,
+    taken: bool,
+    /// Response bytes not yet a whole line.
+    partial: Vec<u8>,
+    content: String,
+    reasoning: String,
+    /// Content not yet handed to a streaming reader (GENERATE).
+    unread: String,
+    done: Option<Result<(), String>>,
+}
+
+#[derive(Default)]
+struct Shared {
+    // From the card.
+    prompt: Vec<u8>,
+    context: Vec<u8>,
+    job: Option<Job>,
+    generation: u64,
+    /// Jobs up to this generation are cancelled.
+    cancelled_through: u64,
+    results: VecDeque<Verdict>,
+    // To the card, tagged with their job's generation.
+    out: VecDeque<(u64, Event)>,
+    // The screen.
+    vision: bool,
+    want: bool,
+    latest: Option<Frame>,
+    mode: u8,
+    next_mode: u8,
+    busy: bool,
+    pause: Option<Pause>,
+    // For the page.
+    panel: VecDeque<(Kind, String)>,
+    lines: Vec<String>,
+    end: Option<SessionEnd>,
+    frames: u64,
+    wall_secs: u64,
+    // The model.
+    call: Option<Call>,
+    next_call: u64,
+}
+
+/// What the card's backend and the agent share.
+#[derive(Clone, Default)]
+pub struct Link(Arc<Mutex<Shared>>);
+
+impl Link {
+    fn with<R>(&self, f: impl FnOnce(&mut Shared) -> R) -> R {
+        f(&mut self.0.lock().unwrap())
+    }
+}
+
+/// The card's side: `Http`'s semantics, with no thread behind it.
+pub struct LinkBackend(Link);
+
+impl LinkBackend {
+    /// A new job: the one before it is cancelled, and whatever it still
+    /// sends is stale (its generation is past).
+    fn start(&mut self, agent: bool) {
+        self.0.with(|s| {
+            s.cancelled_through = s.generation;
+            s.generation += 1;
+            // Through the card: the guest's bytes, as every one is (mailbox #32).
+            let prompt = guest_lines(&std::mem::take(&mut s.prompt));
+            let context = guest_lines(&std::mem::take(&mut s.context));
+            s.job = Some(Job { agent, prompt, context, generation: s.generation });
+        });
+    }
+}
+
+impl Backend for LinkBackend {
+    fn submit(&mut self, req: Request) {
+        match req {
+            Request::Prompt(t) => self.0.with(|s| s.prompt.extend(t)),
+            Request::Generate => self.start(false),
+            Request::Agent => self.start(true),
+            Request::Cancel => self.0.with(|s| s.cancelled_through = s.generation),
+            Request::Result { verdict, value, data, .. } => self.0.with(|s| s.results.push_back((verdict, value, data))),
+            Request::History(c) => self.0.with(|s| s.context = c),
+        }
+    }
+
+    fn poll(&mut self) -> Option<Event> {
+        self.0.with(|s| {
+            // An older job's events are stale: drop them.
+            while let Some((generation, ev)) = s.out.pop_front() {
+                if generation == s.generation { return Some(ev); }
+            }
+            None
+        })
+    }
+
+    fn wants_frame(&self) -> bool {
+        self.0.with(|s| s.vision && s.want)
+    }
+
+    fn frame(&mut self, px: &[u32], w: usize, h: usize) {
+        self.0.with(|s| {
+            match &mut s.latest {
+                Some((buf, fw, fh)) if buf.len() == px.len() => { buf.copy_from_slice(px); (*fw, *fh) = (w, h); }
+                f => *f = Some((px.to_vec(), w, h)),
+            }
+            s.mode = s.next_mode;
+            s.want = false;
+        });
+    }
+
+    fn video_mode(&mut self, mode: u8) {
+        self.0.with(|s| s.next_mode = mode);
+    }
+
+    fn drive_busy(&mut self, on: bool) {
+        self.0.with(|s| s.busy = on);
+    }
+
+    fn pause(&mut self, p: Option<&Pause>) {
+        self.0.with(|s| s.pause = p.cloned());
+    }
+
+    /// Cancel the job in flight and move to a new generation.
+    fn reset(&mut self) {
+        self.0.with(|s| {
+            s.cancelled_through = s.generation;
+            s.generation += 1;
+            s.out.clear();
+            s.job = None;
+        });
+    }
+}
+
+/// The agent's side, owned by the host: the one job's future, polled once
+/// a frame, and the page's model calls.
+pub struct Driver {
+    link: Link,
+    settings: Settings,
+    running: Option<Pin<Box<dyn Future<Output = ()>>>>,
+}
+
+/// A card backend and the driver that serves it.
+pub fn link(settings: Settings) -> (LinkBackend, Driver) {
+    let link = Link::default();
+    link.with(|s| s.vision = settings.vision);
+    (LinkBackend(link.clone()), Driver { link, settings, running: None })
+}
+
+impl Driver {
+    /// Settings for the next job (a running one keeps its own).
+    pub fn configure(&mut self, settings: Settings) {
+        self.link.with(|s| s.vision = settings.vision);
+        self.settings = settings;
+    }
+
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    /// One emulated frame has run: advance the clock and poll.
+    pub fn frame(&mut self) {
+        self.link.with(|s| s.frames += 1);
+        self.poll();
+    }
+
+    /// The page's clock, for the training log's times.
+    pub fn set_wall_clock(&mut self, unix_secs: u64) {
+        self.link.with(|s| s.wall_secs = unix_secs);
+    }
+
+    /// Start a waiting job if none runs, then poll the running one once.
+    /// A job started while one runs waits: the old one, cancelled by the
+    /// start, ends at this poll.
+    pub fn poll(&mut self) {
+        if self.running.is_none() {
+            if let Some(job) = self.link.with(|s| s.job.take()) {
+                self.running = Some(if job.agent { Box::pin(agent(self.link.clone(), self.settings.clone(), job)) }
+                    else { Box::pin(chat(self.link.clone(), self.settings.clone(), job)) });
+            }
+        }
+        let Some(f) = self.running.as_mut() else { return };
+        if f.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())).is_ready() {
+            self.running = None;
+        }
+    }
+
+    /// A job is running (or waiting to).
+    pub fn running(&self) -> bool {
+        self.running.is_some() || self.link.with(|s| s.job.is_some())
+    }
+
+    /// The model call to make, once: (id, request body).
+    pub fn request(&mut self) -> Option<(u64, String)> {
+        self.link.with(|s| {
+            let c = s.call.as_mut().filter(|c| !c.taken && c.done.is_none())?;
+            c.taken = true;
+            Some((c.id, c.body.clone()))
+        })
+    }
+
+    /// Whether call `id` still wants its answer (false: abort the fetch).
+    pub fn call_live(&self, id: u64) -> bool {
+        self.link.with(|s| s.call.as_ref().is_some_and(|c| c.id == id && c.done.is_none()))
+    }
+
+    /// Bytes of call `id`'s response, as they arrive; split anywhere.
+    pub fn chunk(&mut self, id: u64, bytes: &[u8]) {
+        self.link.with(|s| {
+            let Some(c) = s.call.as_mut().filter(|c| c.id == id && c.done.is_none()) else { return };
+            c.partial.extend_from_slice(bytes);
+            while let Some(n) = c.partial.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = c.partial.drain(..=n).collect();
+                if !read_bytes(c, line) { break; }
+            }
+        });
+        self.poll();
+    }
+
+    /// Call `id` is over: HTTP `status` (0: no response at all), and the
+    /// page's words for a failure (already free of the key).
+    pub fn end(&mut self, id: u64, status: u16, error: &str) {
+        self.link.with(|s| {
+            let Some(c) = s.call.as_mut().filter(|c| c.id == id && c.done.is_none()) else { return };
+            c.done = Some(match status {
+                200 => {
+                    let rest = std::mem::take(&mut c.partial);
+                    if !rest.trim_ascii().is_empty() { read_bytes(c, rest); }
+                    c.done.take().unwrap_or(Ok(()))
+                }
+                0 => Err(error.to_string()),
+                n => Err(format!("HTTP status: {n} {}", error.trim()).trim_end().to_string()),
+            });
+        });
+        self.poll();
+    }
+
+    /// Lines for the agent panel, oldest first.
+    pub fn take_panel(&mut self) -> Vec<(Kind, String)> {
+        self.link.with(|s| s.panel.drain(..).collect())
+    }
+
+    /// Training-log lines made since the last take.
+    pub fn take_lines(&mut self) -> Vec<String> {
+        self.link.with(|s| std::mem::take(&mut s.lines))
+    }
+
+    /// How the last agent session ended, once (None while one runs).
+    pub fn take_end(&mut self) -> Option<SessionEnd> {
+        self.link.with(|s| s.end.take())
+    }
+}
+
+/// One SSE line into the call; false once the call is done (or broken).
+/// A line that isn't UTF-8 breaks the call, as it does the desktop's.
+fn read_bytes(c: &mut Call, line: Vec<u8>) -> bool {
+    let Ok(line) = String::from_utf8(line) else {
+        c.done = Some(Err("the reply was not UTF-8".into()));
+        return false;
+    };
+    match sse_line(line.trim_end_matches(['\r', '\n'])) {
+        Ok(SseLine::Delta(t, r)) => { c.content.push_str(&t); c.unread.push_str(&t); c.reasoning.push_str(&r); true }
+        Ok(SseLine::Skip) => true,
+        Ok(SseLine::Done) => { c.done = Some(Ok(())); false }
+        Err(e) => { c.done = Some(Err(e)); false }
+    }
+}
+
+/// Pending once: the frame loop polls again next frame.
+async fn next_poll() {
+    let mut yielded = false;
+    std::future::poll_fn(|_| if std::mem::replace(&mut yielded, true) { std::task::Poll::Ready(()) } else { std::task::Poll::Pending }).await
+}
+
+/// The machine's outside world in the browser.
+struct WebEnv {
+    link: Link,
+    settings: Settings,
+    generation: u64,
+    log: Recorder,
+}
+
+impl WebEnv {
+    /// Post a model call and wait for its whole answer: (content,
+    /// reasoning). `on_text` gets the content as it streams.
+    async fn call(&mut self, body: String, mut on_text: impl FnMut(&mut Self, &str)) -> Result<(String, String), String> {
+        let id = self.link.with(|s| {
+            s.next_call += 1;
+            let id = s.next_call;
+            s.call = Some(Call { id, body, taken: false, partial: Vec::new(), content: String::new(), reasoning: String::new(), unread: String::new(), done: None });
+            id
+        });
+        loop {
+            if self.cancelled() {
+                // Dead: the page aborts its fetch, and late bytes are ignored.
+                self.link.with(|s| if s.call.as_ref().is_some_and(|c| c.id == id) { s.call = None });
+                return Err("cancelled".into());
+            }
+            let (text, done) = self.link.with(|s| {
+                let c = s.call.as_mut().expect("the call is ours until it ends");
+                (std::mem::take(&mut c.unread), c.done.is_some())
+            });
+            if !text.is_empty() { on_text(self, &text); }
+            if done {
+                let c = self.link.with(|s| s.call.take()).expect("ours");
+                return c.done.expect("done").map(|_| (c.content, c.reasoning));
+            }
+            next_poll().await;
+        }
+    }
+
+    fn frames(&self) -> u64 {
+        self.link.with(|s| s.frames)
+    }
+}
+
+impl Env for WebEnv {
+    fn cancelled(&self) -> bool {
+        self.link.with(|s| self.generation <= s.cancelled_through)
+    }
+
+    fn panel(&mut self, kind: Kind, text: String) {
+        // Through model_text: no escape sequence reaches the page.
+        self.link.with(|s| s.panel.push_back((kind, model_text(&text))));
+    }
+
+    fn emit(&mut self, ev: Event) {
+        let g = self.generation;
+        self.link.with(|s| s.out.push_back((g, ev)));
+    }
+
+    async fn propose(&mut self, a: super::Action) -> Result<Verdict, String> {
+        if self.cancelled() { return Err("cancelled".into()); }
+        self.emit(Event::Propose(a));
+        let until = self.frames() + VERDICT_FRAMES;
+        loop {
+            if let Some(v) = self.link.with(|s| s.results.pop_front()) { return Ok(v); }
+            if self.cancelled() { return Err("cancelled".into()); }
+            if self.frames() >= until { return Err("no verdict from the driver".into()); }
+            next_poll().await;
+        }
+    }
+
+    async fn complete(&mut self, system: &str, user: &str, frame: Option<&Frame>, schema: &serde_json::Value) -> Result<(String, String), String> {
+        let st = &self.settings;
+        let body = add_reasoning(request_body(&st.model, &st.params, Some(system), user, frame, Some(schema)), &st.reasoning);
+        self.call(body, |_, _| {}).await
+    }
+
+    async fn summarize(&mut self, goal: &str, old: &str) -> Result<String, String> {
+        let body = summary_body(&self.settings.model, &self.settings.params, goal, old);
+        let (content, _) = self.call(body, |_, _| {}).await?;
+        summary_of(&content)
+    }
+
+    async fn look(&mut self) -> (Option<Frame>, u8) {
+        if !self.link.with(|s| s.vision) { return (None, self.link.with(|s| s.mode)); }
+        self.link.with(|s| s.want = true);
+        let until = self.frames() + FRAME_FRAMES;
+        while self.link.with(|s| s.want) && !self.cancelled() && self.frames() < until {
+            next_poll().await;
+        }
+        self.link.with(|s| (s.latest.clone(), s.mode))
+    }
+
+    async fn sleep(&mut self, d: Duration) {
+        let until = self.frames() + (d.as_millis() as u64 * FPS).div_ceil(1000);
+        while self.frames() < until && !self.cancelled() {
+            next_poll().await;
+        }
+    }
+
+    fn busy(&self) -> bool {
+        self.link.with(|s| s.busy)
+    }
+
+    fn pause(&self) -> Option<Pause> {
+        self.link.with(|s| s.pause.clone())
+    }
+
+    fn trace(&mut self, t: Trace) {
+        self.log.record(&t);
+        let lines = self.log.take_lines();
+        self.link.with(|s| s.lines.extend(lines));
+    }
+}
+
+fn env_for(link: Link, settings: Settings, generation: u64) -> WebEnv {
+    let clock = link.clone();
+    let log = Recorder::in_memory(&settings.model, target_name(settings.target), "web", move || clock.with(|s| s.wall_secs));
+    WebEnv { link, settings, generation, log }
+}
+
+/// AGENT: the machine on the target's profile, as `http::agent` runs it.
+async fn agent(link: Link, settings: Settings, job: Job) {
+    link.with(|s| { s.results.clear(); s.end = None; });
+    let cfg = Config {
+        goal: job.prompt, context: job.context, max_steps: settings.max_steps, max_tokens: settings.params.max_tokens,
+        line_mode: settings.target != Target::Palimpsest, user: settings.user.clone(), ..Config::default()
+    };
+    let (target, vision) = (settings.target, settings.vision);
+    let mut env = env_for(link.clone(), settings, job.generation);
+    let mut m = Machine::new(cfg);
+    let r = run_target(&mut m, &mut env, target, vision).await;
+    link.with(|s| s.end = Some(session_end(&m)));
+    if let Err(e) = r {
+        if !env.cancelled() { env.emit(Event::Error(e.into_bytes())); }
+    }
+}
+
+/// GENERATE: stream the answer back as TOKENS, as `http::chat` does.
+async fn chat(link: Link, settings: Settings, job: Job) {
+    let mut env = env_for(link, settings, job.generation);
+    let frame = env.look().await.0;
+    let user = if job.context.is_empty() { job.prompt } else { format!("{}\n{}", job.context, job.prompt) };
+    let body = request_body(&env.settings.model, &env.settings.params, None, &user, frame.as_ref(), None);
+    match env.call(body, |env, text| env.emit(Event::Tokens { text: chat_bytes(text), last: false })).await {
+        Ok(_) => env.emit(Event::Tokens { text: Vec::new(), last: true }),
+        Err(_) if env.cancelled() => {}
+        Err(e) => env.emit(Event::Error(e.into_bytes())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::machine::Machine as Iigs;
+    use crate::pythia_host::{kill, start_palimpsest, Attach, AttachWatch};
+    use crate::slot::pythia::Pythia;
+    use serde_json::json;
+
+    /// A streamed reply, as an OpenAI-compatible server sends it: some
+    /// reasoning first, then the answer, then [DONE].
+    fn sse(reply: &str) -> Vec<u8> {
+        let r = json!({ "choices": [{ "delta": { "reasoning_content": "hmm é" } }] });
+        let c = json!({ "choices": [{ "delta": { "content": reply } }] });
+        format!(": keep-alive\n\ndata: {r}\n\ndata: {c}\r\n\r\ndata: [DONE]\n\n").into_bytes()
+    }
+
+    /// The page: answers each call from a script, in odd-sized pieces (one
+    /// splits the é), and keeps what it was asked.
+    struct Page { replies: VecDeque<String>, asked: Vec<serde_json::Value>, hold: bool }
+
+    impl Page {
+        fn new(replies: &[String]) -> Self { Page { replies: replies.iter().cloned().collect(), asked: vec![], hold: false } }
+        fn serve(&mut self, d: &mut Driver) {
+            if self.hold { return; }
+            let Some((id, body)) = d.request() else { return };
+            self.asked.push(serde_json::from_str(&body).unwrap());
+            let bytes = sse(&self.replies.pop_front().expect("the script ran out"));
+            for piece in bytes.chunks(7) { d.chunk(id, piece); }
+            d.end(id, 200, "");
+        }
+    }
+
+    fn reply(d: &str, input: &[&str]) -> String {
+        json!({ "thought": "t", "do": d, "input": input }).to_string()
+    }
+
+    /// Palimpsest with the card in from power-on (mailbox #6), the page's
+    /// settings, and the attach requested.
+    fn palimpsest(goal: &str) -> (Iigs, Driver, AttachWatch) {
+        let settings = Settings { model: "m".into(), params: Params { temperature: Some(0.3), seed: Some(7), ..Params::default() }, ..Settings::default() };
+        let (backend, driver) = link(settings);
+        let mut m = Iigs::new(crate::rom::image().unwrap(), 18);
+        m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(backend))));
+        m.reset();
+        let watch = start_palimpsest(&mut m, 4, goal);
+        (m, driver, watch)
+    }
+
+    /// Frames until the session ends (or `stop` says so): the page's loop.
+    fn run(m: &mut Iigs, d: &mut Driver, w: &mut AttachWatch, page: &mut Page, mut stop: impl FnMut(&mut Iigs, &mut Driver) -> bool) -> Option<SessionEnd> {
+        for _ in 0..20_000 {
+            m.run_frame();
+            d.frame();
+            assert_ne!(w.tick(m, 4), Attach::Abandoned, "{}", crate::threadsnake::screen(m).join("\n"));
+            page.serve(d);
+            if let Some(e) = d.take_end() { return Some(e); }
+            if stop(m, d) { return None; }
+        }
+        panic!("no end:\n{}", crate::threadsnake::screen(m).join("\n"));
+    }
+
+    #[test]
+    fn the_agent_runs_on_palimpsest_with_the_model_called_by_the_page() {
+        let (mut m, mut d, mut w) = palimpsest("print 6 times 7");
+        let mut page = Page::new(&[reply("look", &[]), reply("exec", &["print(6*7)"]), reply("done", &["It printed 42."])]);
+        let end = run(&mut m, &mut d, &mut w, &mut page, |_, _| false);
+        assert_eq!(end, Some(SessionEnd::Done("It printed 42.".into())));
+        assert!(crate::threadsnake::screen(&m).iter().any(|l| l.trim() == "42"), "{}", crate::threadsnake::screen(&m).join("\n"));
+        // What the page was asked to send: the shared body, with the screen.
+        let b = &page.asked[0];
+        assert_eq!((b["model"].as_str(), b["temperature"].as_f64(), b["seed"].as_u64()), (Some("m"), Some(0.3), Some(7)));
+        assert!(b.get("top_p").is_none() && b.get("max_tokens").is_none(), "unset: not sent");
+        assert!(b["messages"][1]["content"].is_string(), "Palimpsest shows the screen only when asked to look");
+        assert_eq!(page.asked[1]["messages"][1]["content"][1]["type"], "image_url", "it looked: the screen goes with the next call");
+        assert!(page.asked[2]["messages"][1]["content"].as_str().unwrap().contains(r#"exec "print(6*7)": printed "42\x0A""#), "{}", page.asked[2]);
+        // The training log, made as it ran.
+        let lines: Vec<serde_json::Value> = d.take_lines().iter().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let kinds: Vec<&str> = lines.iter().map(|l| l["type"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["start", "call", "result", "call", "result", "call", "end"]);
+        assert_eq!(lines[1]["reasoning"], "hmm é", "the é arrived whole across a split");
+        assert_eq!(lines[3]["messages"][1]["content"][1]["type"], "image_url", "the frame is in the log");
+        assert_eq!((lines[0]["target"].as_str(), lines[6]["state"].as_str()), (Some("palimpsest"), Some("Done")));
+        assert!(d.take_panel().iter().any(|(_, t)| t.starts_with("exec")), "the panel shows the action");
+    }
+
+    #[test]
+    fn a_kill_during_a_model_call_ends_the_run_at_once_and_the_call_dead() {
+        let (mut m, mut d, mut w) = palimpsest("print 6 times 7");
+        let mut page = Page::new(&[reply("exec", &["print(6*7)"])]);
+        page.hold = true;
+        let mut call = None;
+        run(&mut m, &mut d, &mut w, &mut page, |_, d| { call = d.request(); call.is_some() });
+        let (id, _) = call.unwrap();
+        assert!(d.call_live(id));
+        // The page's KILL: the card's, then one poll ends the run (review #4.1).
+        kill(&mut m, 4);
+        d.poll();
+        assert!(!d.running(), "ended at that poll");
+        assert!(!d.call_live(id), "the page aborts its fetch");
+        assert_eq!(d.take_end(), Some(SessionEnd::Interrupted));
+        d.chunk(id, &sse(&reply("exec", &["print(1)"])));
+        d.end(id, 200, "");
+        assert!(d.request().is_none(), "late bytes went nowhere");
+        let last: serde_json::Value = serde_json::from_str(d.take_lines().last().unwrap()).unwrap();
+        assert_eq!((last["type"].as_str(), last["state"].as_str()), (Some("end"), Some("Interrupted")));
+    }
+
+    #[test]
+    fn a_failed_call_says_why_without_the_page_s_secrets_and_the_run_fails() {
+        let (mut m, mut d, mut w) = palimpsest("print 6 times 7");
+        let mut page = Page::new(&[]);
+        page.hold = true;
+        let mut call = None;
+        run(&mut m, &mut d, &mut w, &mut page, |_, d| { call = d.request(); call.is_some() });
+        let (id, _) = call.unwrap();
+        d.end(id, 401, "Unauthorized: bad key [key]");
+        page.hold = false;
+        let end = run(&mut m, &mut d, &mut w, &mut page, |_, _| false);
+        assert_eq!(end, Some(SessionEnd::Failed("HTTP status: 401 Unauthorized: bad key [key]".into())));
+    }
+
+    #[test]
+    fn a_new_job_drops_what_the_old_one_still_sends() {
+        let (mut backend, mut d) = link(Settings { vision: false, ..Settings::default() });
+        backend.submit(Request::Prompt(b"OLD".to_vec()));
+        backend.submit(Request::Agent);
+        d.poll(); // the old job looks: its first proposal is out
+        backend.submit(Request::Prompt(b"NEW".to_vec()));
+        backend.submit(Request::Agent);
+        assert_eq!(backend.poll(), None, "the old job's proposal is stale");
+        d.poll(); // the old job sees its cancel and ends; the new one starts
+        d.poll();
+        assert!(matches!(backend.poll(), Some(Event::Propose(_))), "the new job's proposal goes out");
+        backend.reset();
+        d.poll();
+        assert_eq!(backend.poll(), None, "nothing crosses a reset");
+        assert!(!d.running());
+    }
+
+    #[test]
+    fn waits_count_emulated_frames() {
+        let (_backend, d) = link(Settings::default());
+        let mut env = env_for(d.link.clone(), Settings::default(), 1);
+        let mut sleep = std::pin::pin!(env.sleep(Duration::from_millis(500)));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut polls = 0;
+        while sleep.as_mut().poll(&mut cx).is_pending() {
+            d.link.with(|s| s.frames += 1);
+            polls += 1;
+            assert!(polls < 100);
+        }
+        assert_eq!(polls, 30, "half a second is 30 frames");
+    }
+}

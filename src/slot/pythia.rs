@@ -49,6 +49,8 @@ pub mod context;
 pub mod palimpsest;
 /// Prompts, schemas, the request body and reply parsing: no transport.
 pub mod wire;
+/// The browser's backend: the agent polled per frame, the model called by the page.
+pub mod link;
 use backend::{Backend, Echo, Event, Request};
 
 pub const VERSION: u8 = 1;

@@ -8,7 +8,9 @@ use crate::agent_panel::Kind;
 use crate::slot::vmode;
 
 use super::wire::{action_schema_mouse, display_name, parse_with, same_screen, screen_change, system_prompt_for, text_block, text_rows, Frame, Pointer, Step as Parsed};
-use super::machine::{Blocking, Config, Env, Observation, Outcome, Profile, Step};
+use super::machine::{Blocking, Config, Env, Machine, Observation, Outcome, Profile, State, Step};
+use super::wire::SessionEnd;
+use crate::pythia_host::Target;
 use super::Action;
 
 /// What only a keyboard target does: everything else is the machine's.
@@ -441,6 +443,32 @@ fn typed_text(keys: &[u8]) -> String {
         0x20..=0x7E => (k as char).to_string(),
         _ => format!("<{}>", key_name(k)),
     }).collect()
+}
+
+
+/// Run a session on `target`'s profile, as every backend does.
+pub async fn run_target<E: Env>(m: &mut Machine, env: &mut E, target: Target, vision: bool) -> Result<(), String> {
+    match target {
+        Target::Palimpsest => m.run(env, &mut super::palimpsest::Palimpsest::new(vision)).await,
+        Target::Applesoft => m.run(env, &mut Applesoft::default()).await,
+        Target::Keyboard => m.run(env, &mut Keyboard::default()).await,
+    }
+}
+
+/// The training log's name for a target.
+pub fn target_name(target: Target) -> &'static str {
+    match target { Target::Palimpsest => "palimpsest", Target::Applesoft => "applesoft", Target::Keyboard => "keyboard" }
+}
+
+/// How a finished session ended, for the host. Its words go through
+/// model_text, as every line the host shows does (mailbox #33).
+pub fn session_end(m: &Machine) -> SessionEnd {
+    let why = super::machine::model_text(&m.transitions.last().map(|t| t.why.clone()).unwrap_or_default());
+    match m.state {
+        State::Done => SessionEnd::Done(why),
+        State::Interrupted => SessionEnd::Interrupted,
+        _ => SessionEnd::Failed(why),
+    }
 }
 
 #[cfg(test)]

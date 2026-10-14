@@ -23,6 +23,7 @@ impl TakeOver {
     pub fn wanted(&self) -> bool { self.want.load(Ordering::Relaxed) }
     /// The machine is holding: the keyboard and mouse can be the user's.
     pub fn held(&self) -> bool { self.held.load(Ordering::Relaxed) }
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(super) fn hold(&self, on: bool) { self.held.store(on, Ordering::Relaxed); }
 }
 
@@ -37,6 +38,7 @@ impl Interjections {
         self.0.lock().unwrap().push_back(message.into());
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(super) fn drain(&self) -> Vec<String> {
         self.0.lock().unwrap().drain(..).collect()
     }
@@ -647,6 +649,45 @@ pub(super) fn add_reasoning(body: String, effort: &str) -> String {
     let mut v: serde_json::Value = serde_json::from_str(&body).expect("own JSON");
     v["reasoning"] = serde_json::json!({ "effort": effort });
     v.to_string()
+}
+
+
+/// One line of a streamed reply (server-sent events), as both transports
+/// read it.
+#[derive(Debug, PartialEq)]
+pub(super) enum SseLine {
+    /// A delta: (content, reasoning_content); either may be empty.
+    Delta(String, String),
+    /// `data: [DONE]`: the stream is over.
+    Done,
+    /// Anything else (a comment, a blank, an event without text).
+    Skip,
+}
+
+pub(super) fn sse_line(line: &str) -> Result<SseLine, String> {
+    let Some(data) = line.strip_prefix("data:").map(str::trim) else { return Ok(SseLine::Skip) };
+    if data == "[DONE]" { return Ok(SseLine::Done); }
+    let v: serde_json::Value = serde_json::from_str(data).map_err(|e| format!("bad SSE JSON: {e}"))?;
+    let d = &v["choices"][0]["delta"];
+    let (c, r) = (d["content"].as_str().unwrap_or(""), d["reasoning_content"].as_str().unwrap_or(""));
+    Ok(if c.is_empty() && r.is_empty() { SseLine::Skip } else { SseLine::Delta(c.into(), r.into()) })
+}
+
+/// History compaction's request: a plain call to the same model, no image,
+/// no schema.
+pub(super) fn summary_body(model: &str, params: &Params, goal: &str, old: &str) -> String {
+    const SYSTEM: &str = "You keep the notes of an agent operating an Apple IIgs. \
+Rewrite the earlier summary plus the new steps into one concise summary (at most 200 words) \
+of what matters for the goal: what has been learned (places, items, facts, errors), what worked \
+and what did not, and the current situation. Plain text, no preamble.";
+    let user = format!("Goal: {goal}\n\nEarlier summary and new steps:\n{old}");
+    request_body(model, params, Some(SYSTEM), &user, None, None)
+}
+
+/// The summary from compaction's reply.
+pub(super) fn summary_of(content: &str) -> Result<String, String> {
+    if content.trim().is_empty() { return Err("empty summary".into()); }
+    Ok(content.trim().chars().take(2000).collect())
 }
 
 #[cfg(test)]
