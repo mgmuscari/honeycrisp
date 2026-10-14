@@ -1814,6 +1814,300 @@ line if a test meets it):
 - Floats are not in Tier 1 (see Open), so `%f` and `{:.2f}` raise
   `ValueError` with a deviation entry.
 
+#### T5 plan (2026-10-13, after T4's review)
+
+The branch is `feature/threadsnake-t5`, from main at 2ee2f8d. The mailbox
+(`/private/tmp/claude-501/ts-t5/MAILBOX.md`) is binding. The oracle is
+CPython 3.13; every message below is 3.13's, checked with it while
+writing this plan.
+
+**Scope (mailbox #1), which replaces the six lines above:**
+- `%`: `%s %r %a %d %i %x %X %o %c %%`, the `-` `0` `+` space `#` flags,
+  widths and precisions (precision cuts a str, pads digits), `*` for
+  either, and a single value, a tuple or a mapping (`%(name)s`) on the
+  right.
+- `str.format`: automatic (`{}`), numbered (`{0}`) and keyword (`{a}`)
+  fields, attribute and index fields (`{0.x}`, `{a[1]}`, chained),
+  `!s !r !a`, nested specs (`{:{w}}`, `{:{}{}}`), and `{{ }}`.
+- f-strings, compiled to ops (no runtime parse of the literal), with
+  `=` (`f'{x=}'`, `f'{ x = }'`), conversions, specs with nested fields,
+  and f-strings nested inside fields.
+- The spec mini-language for int (and bool) and str: fill, align
+  `< > ^ =`, sign `+ - space`, `#`, `0`, width, `,` and `_` grouping,
+  precision (str only), types `b c d o x X n` and `s`.
+- `format()`, `__format__`: object's `__format__` (empty spec is
+  `str(self)`, anything else a TypeError), and a class's own through T4's
+  dunder machinery, path 1 at an op and path 2 from native loops.
+  `__str__`/`__repr__` reached from `%s`, `%r`, `{}`, `{!r}` on
+  instances.
+- Floats: the float types (`e E f F g G %`, and `%f` ... in `%`) raise
+  ValueError, each with a deviation line and a pin.
+- Carried from T4: `Exception.__str__(KeyError('k'))` is `k`
+  (BaseException.__str__ is `str(args[0])`; only KeyError.__str__
+  uses repr). Fixed in U1, with a pin.
+
+**The core, and how each surface reaches it.** One formatting core in
+`$FC` (`format.s`, new), three surfaces on top:
+- **The core** is two layers. `fm_spec` parses a spec str into a
+  record (bank `$03` `fm_*`: fill, align, sign, alt, zero, width,
+  grouping, precision, type), with CPython's errors. `fm_int` and
+  `fm_str` lay out one value from a record: the digits (or the cut str),
+  then sign, prefix (`0x`), grouping and padding, into a new str. `%`
+  builds the same record from its flags, so `%-5d` and `{:<5d}` run the
+  same layout code.
+- **`format(v, spec)`** (a builtin, and the f-string op): int and bool
+  through `fm_int` (bool with an empty spec is `True`; with any other
+  spec it formats as an int, as 3.13's `format(True, '>5')` is
+  `'    1'`), str through `fm_str`, every other native value through
+  object's `__format__`: empty spec gives `str(v)`, anything else
+  `TypeError: unsupported format string passed to list.__format__`.
+- **`%`** is `op_binary`'s B_MOD with a str on the left, checked in its
+  slow path before the instance test: CPython calls `str.__mod__`
+  first, so `'%s' % obj` never asks `obj.__rmod__`. The int path is
+  untouched.
+- **`str.format`** is a str method (`mt_names` gains `format`), parsing
+  the fields natively and formatting each through the core.
+- **f-strings** compile to four new ops: `CONVERT u8` (1 `!s`, 2 `!r`,
+  3 `!a`), `FORMAT u8` (0: no spec, 1: spec on the stack above the
+  value), and `BUILD_STRING u16 n` (n strs joined, CPython's own name).
+  The literal is parsed at compile time only. TS_BC_VERSION goes up.
+
+**Instances (U5): the two paths, as T4 built them.**
+- **Path 1, at an op.** `FORMAT` on an instance whose class has
+  `__format__` (a new dunder, `DN_FORMAT`) pushes its frame with a new
+  kind, FRK_FMT; `dn_ret` checks the result is a str
+  (`__format__ must return a str, not int`) and replaces the value (and
+  the spec) with it. Without `__format__`, object's: an empty spec runs
+  `__str__` (kind FRK_FMTS, the same str check, CPython's
+  `__str__ returned non-string (type int)`), a non-empty one is
+  `TypeError: unsupported format string passed to C.__format__`.
+  `CONVERT` on an instance runs `__str__`/`__repr__` the same way
+  (kinds FRK_CVS, FRK_CVR). Each kind maps to exactly one op and one
+  length (2), asserted, as #16.6 requires. `format(obj, spec)` the
+  builtin is a call: kinds FRK_FMTC, FRK_FMTSC (OPL_CALL long).
+- **Path 2, from the native loops.** `%` and `str.format` meet an
+  instance (a value to format, an attribute or index on one, or a
+  container holding one that `str()`/`repr()` would print) inside a
+  native loop. They leave through `ts_frame_needed`, which redirects
+  the op to a prelude function that redoes the whole operation in
+  bytecode: `<pmod>(fmt, vals)` and `<pformat>(fmt, args, kw)`. They
+  are written over two native parsers the fast paths also use:
+  `<fsplit>(fmt, mode)` gives the pieces (`(literal, field, conv,
+  spec)` for `.format`, as `_string.formatter_parser`; `(literal, key,
+  spec, type)` for `%`), and the field-name split. Each formats a piece
+  by calling `format()` or `'%' + spec % (v,)` on the converted value,
+  so only conversion and lookup run in bytecode. The dispatch table
+  gains RS_BIN+B_MOD → PL_PMOD and RS_METH+J_FORMAT → PL_PFORMAT; the
+  call-graph lint covers both (the native passes reach `ts_print_repr`
+  and `ts_eq` through `str()` and dict lookups).
+- The native pass has no side effects before it can redirect: it only
+  reads (dict lookups with str keys, list/tuple indexing, native
+  attributes), and an attribute or index on an instance redirects
+  before it reads. So redoing it in the prelude never repeats an
+  effect.
+- `ex_print_str` and `ts_brepr` are unchanged (#5.3, #63).
+
+**Floats (deviation).** `%e %E %f %F %g %G` in `%`, and the types
+`e E f F g G %` in a spec (for an int too, where CPython converts it:
+`'{:.2f}'.format(5)` is `'5.00'`), raise `ValueError: Threadsnake has
+no floats: format code 'f'`. One deviation section, "Formatting has no
+float types", and a pin per surface (`fmt_float_dev.py`). A spec's
+precision on an int stays CPython's error (`Precision not allowed in
+integer format specifier`), as it is without a float type.
+
+**Strings are bytes.** `!a`, `%a` and `ascii()` escape bytes $80-$FF as
+`\xNN`, which matches CPython for text in Latin-1 (repr already does
+the same, the "Strings are bytes" section). `%c` takes 0..255 as
+`chr()` does (its deviation), and a 1-character str.
+
+**Not in T5 (for the lead):** `hex()`, `oct()`, `bin()` would each be
+a few bytes over the core (`format(x, '#x')`), and `ascii()` is built
+anyway for `!a`; they aren't in mailbox #1's scope, so they're listed,
+not built. `rf''`/`fr''` and triple-quoted f-strings aren't built: the
+lexer has no `r` or `b` prefix and no multi-line literals today, so
+they are a SyntaxError with a deviation line (U4).
+
+**Bank budget (T5-0 replaces this with measurements).** Measured at
+2ee2f8d (`romsyms`, highest + 1): `$FC` 53,647 (11,889 free), `$FD`
+40,955 (24,581 free), `$FE` 52,710 (8,730 under its 61,440 cap). The
+prelude's source is 22,746 bytes in `$FD`, 8,844 of them leading
+spaces; Pythia's driver source is 5,732 in `$FC`, 2,224 of them
+leading spaces. The lexer already takes a tab to the next multiple of
+8, so a prelude indented by tabs is the same Python.
+
+**Units:**
+- **T5-0. The bank budget.**
+  - Measure `$FC`/`$FD`/`$FE` free space and boot frames (56) at the
+    base.
+  - Re-indent the prelude and Pythia's driver with one tab per level
+    (`\t`, which the assembler takes): no code changes, the same
+    programs. Measure what it frees, and boot frames before and after.
+  - Measure what a token decoder would free beyond that (keywords and
+    the frequent names as bytes $80-$FF, expanded into a heap buffer
+    before `cp_compile_l` at its three sites: `ts_prelude_run`,
+    `gn_load`, Pythia's load), against its code and its compile-time
+    cost. Pre-compiled bytecode in ROM is ruled out first: a code
+    object holds interned name indices and heap constants, so it would
+    need a relocation pass at load, which is a loader, not a shrink.
+  - Write the per-slice budget into this plan: T5, T6a (modules and
+    the disk), T6b (the `iigs` module), T7, each bank's share and the
+    margin.
+  - Decide: tabs now (free), and the decoder only if the budget says
+    T6 doesn't fit without it. If either costs boot more than 2
+    frames, stop for the lead.
+  - RED: none possible for a re-indent (the same programs); the pin is
+    the whole corpus green and a rom.rs test,
+    `the_prelude_is_indented_by_tabs`, which fails on a leading space
+    in any prelude or driver source line. Said so in the commit.
+  - ROM: `$FD` −6.6K, `$FC` −1.7K (estimated: 3/4 of the spaces).
+- **U1. `%` on ints and strs, and the layout core.**
+  - `format.s` in `$FC`: the layout (`fm_int`, `fm_str`, the record in
+    bank `$03`), and `%` over native values: the flags, width and
+    precision, `*` (consuming tuple items in order), a tuple (a single
+    non-tuple value is a 1-tuple; a dict, or any non-tuple non-str
+    with `__getitem__` natively, is the mapping for `%(k)s`).
+  - `%s` and `%r` reach `str()`/`repr()` of the value through the
+    existing capture (`ts_print_value`/`ts_print_repr`); an instance
+    meets `ts_frame_needed` there and is, until U5, the loud SystemError
+    (`e_frame0`), never wrong output. `%a` is repr with $80-$FF escaped.
+  - `%d %i` take an int or bool; `%x %X %o` an int; `%c` an int in
+    0..255 or a 1-character str.
+  - CPython's errors, each pinned (`percent_errors.py`):
+    `not enough arguments for format string`,
+    `not all arguments converted during string formatting`,
+    `format requires a mapping`, `incomplete format`,
+    `unsupported format character 'q' (0x71) at index 1`,
+    `%d format: a real number is required, not str`,
+    `%x format: an integer is required, not str`,
+    `%c requires int or char`, `* wants int`, `incomplete format key`,
+    and `KeyError: 'k'`.
+  - `%f %e %g` (and upper): the float deviation.
+  - The carried KeyError fix: BaseException.__str__ gives `str(args[0])`
+    for one argument, KeyError's own `__str__` gives the repr
+    (`exc_str_keyerror.py`: `Exception.__str__(KeyError('k'))`,
+    `str(KeyError('k'))`, `BaseException.__str__(KeyError('k'))`).
+  - RED: `percent.py` (Verification's T5 row): `'%5d' % 42`, then the
+    flag/width/precision grid over ints, negatives, 0, `INT_MAX` and
+    strs. Before U1, `'%5d' % 42` is a TypeError.
+  - ROM: `$FC` +2.4K, `$FE` +40 (op_binary's str test).
+- **U2. The spec mini-language and `format()`.**
+  - `fm_spec`: `[[fill]align][sign][z][#][0][width][grouping][.prec][type]`
+    as CPython parses it (a fill is any character before an align;
+    `0` without an align is fill `0` with align `=` for an int, and
+    fill `0` with a str's own `<`: `format('ab','05')` is `'ab000'`).
+    The `z` flag is a float's: `Negative zero coercion (z) not allowed
+    in integer format specifier`.
+  - Ints: types `b c d o x X n` and none; `#` prefixes `0b 0o 0x 0X`;
+    `,` and `_` grouping (`_` every 4 digits for `b o x X`); `0` with
+    grouping groups the zeros (`format(5, '010,')` is `'00,000,005'`).
+    Strs: fill, align, width, precision, `s` and none.
+  - `format(v, spec='')`, a builtin. bool: `True` with an empty spec,
+    an int otherwise. Everything else native: object's `__format__`.
+  - Errors, word for word: `Unknown format code 'q' for object of type
+    'int'`, `Sign not allowed in string format specifier`, `Alternate
+    form (#) not allowed in string format specifier`, `'=' alignment
+    not allowed in string format specifier`, `Cannot specify ',' with
+    's'.`, `Cannot specify both ',' and '_'.`, `Cannot specify '_' with
+    '_'.`, `Precision not allowed in integer format specifier`, `Sign
+    not allowed with integer format specifier 'c'`, `Alternate form (#)
+    not allowed with integer format specifier 'c'`, `%c arg not in
+    range(0x110000)` (OverflowError; above 255 it is chr()'s deviation),
+    `Invalid format specifier '5x5' for object of type 'int'` for
+    trailing junk, `unsupported format string passed to
+    NoneType.__format__`.
+  - Floats: `e E f F g G %` are the deviation.
+  - RED: `format_spec.py`, the grid of fills, aligns, signs, widths,
+    groupings and types over ints and strs; `format_spec_errors.py`.
+  - ROM: `$FC` +1.8K, `$FE` +30 (the builtin's slot).
+- **U3. `str.format`.**
+  - Fields: `{}` numbered automatically, `{0}`, `{name}`, then any
+    chain of `.attr` and `[key]` (a key of digits is an int, else a
+    str, as CPython's), `!s !r !a`, `:` and a spec that may itself hold
+    fields (formatted first, sharing the automatic count, two levels
+    deep as CPython allows), and `{{`, `}}`.
+  - Attributes on native values go through LOAD_ATTR's lookup
+    (`ga_get`); indexes through `ts_subscr`'s native path. Either on an
+    instance is U5's redirect; until then the loud SystemError.
+  - Errors: `Single '{' encountered in format string`, `Single '}'
+    encountered in format string`, `cannot switch from manual field
+    specification to automatic field numbering` (and the reverse),
+    `Replacement index 2 out of range for positional args tuple`,
+    `KeyError: 'a'`, `Unknown conversion specifier q`, `expected '}'
+    before end of string`, `unmatched '{' in format spec`, `expected
+    ':' after conversion specifier`, `Empty attribute in format string`,
+    `Only '.' or '[' may follow ']' in format field specifier`, `Max
+    string recursion exceeded`, and the lookups' own (`'int' object has no attribute 'x'`, `list indices
+    must be integers or slices, not str`).
+  - RED: `str_format.py` and `str_format_errors.py`.
+  - ROM: `$FC` +1.6K.
+- **U4. f-strings.**
+  - The lexer: `f'` / `F'` (and `"`) is a new token, T_FSTR, whose
+    value is the source position after the quote; `!` alone is a new
+    token, T_BANG (`!=` stays T_NE).
+  - The compiler, `cp_fstring` (`$FD`): it walks the literal itself.
+    Literal runs (escapes as `lx_strscan`'s, `{{`, `}}`) become str
+    constants. At `{` it points the lexer at the expression with one
+    bracket open (`lx_paren`), so the `}` that ends it balances,
+    compiles it with `cp_expr`, and reads what ended it: `=` (the
+    expression's source text and the `=` become a constant, and the
+    conversion defaults to `!r` unless a spec or a conversion is
+    given), `!` and one of `s r a`, `:` and a spec (literal runs and
+    nested fields, built with BUILD_STRING), `}`. Then it resumes the
+    literal after the lexer's `}`.
+  - Ops: CONVERT, FORMAT, BUILD_STRING (above), in `vm.s`'s table,
+    each a thin handler in `$FE` that `jsl`s `format.s` (the core stays
+    out of `$FE`). An f-string with no fields is one constant.
+    Adjacent literals join: `'a' f'{x}' "b"` is one BUILD_STRING.
+  - A quote of the same kind inside a field (PEP 701's
+    `f'{d['k']}'`) works, because the lexer reads the field's
+    expression as code. A newline inside a single-quoted f-string is
+    the unterminated-string SyntaxError, as in a str.
+  - `rf''`, `fr''`, `f'''...'''`: a SyntaxError and a deviation line
+    (`fstring_prefix_dev.py`).
+  - Pythia's `exec`/`eval` and the REPL get f-strings for free (the
+    same compiler).
+  - RED: `fstring.py`: fields, `=`, conversions, specs, nested specs,
+    nested f-strings, `{{ }}`, adjacent literals, an f-string in a
+    function default and a comprehension (scopes: the field's names
+    resolve as any expression's, closures included).
+  - ROM: `$FD` +1.2K, `$FE` +80 (three handlers, the op table).
+- **U5. Instances: `__format__`, `__str__`, `__repr__`.**
+  - DN_FORMAT in the dunder names and masks. Path 1 for FORMAT,
+    CONVERT and `format()` (the kinds above), with `dn_ret`'s str
+    check.
+  - `object.__format__` reachable as itself (`object.__format__(x,
+    '')`, `super().__format__(spec)`), as `<objstr>` is (BI_OBJFMT).
+  - Path 2: `<pmod>` and `<pformat>` in the prelude, with `<fsplit>`
+    and the field-name split as hidden builtins; the dispatch table's
+    two entries; the lint green.
+  - An exception instance (TY_EXC) formats as an instance: `{}` of a
+    `ValueError('x')` is `x`, `{!r}` is `ValueError('x')`, through its
+    class's `__str__` when it has one.
+  - RED: `format_dunder.py` (a class with `__format__` in f-strings,
+    `.format`, `format()`, `%s` of it, a `__format__` that returns an
+    int, a `__str__` that returns an int, object's `__format__` with and
+    without a spec, a container of instances in `%s` and `{}`, an
+    instance attribute and a `__getitem__` in a field, a property in
+    `{0.p}`); `format_dunder_errors.py`.
+  - ROM: `$FC` +1.2K, `$FD` +1.5K (prelude source), `$FE` +60.
+- **U6. Limits, torture, deviations.**
+  - The T5 corpus under torture; frame budgets set where a test needs
+    one, each with its reason.
+  - Result size: a formatted str over the heap's 64 KB object limit is
+    MemoryError, as every other str (`fmt_huge.py`: `'%99999d' % 1`).
+  - The deviations doc: "Formatting has no float types", the f-string
+    prefixes, and any NOPL line U5 leaves.
+  - Benchmarks against T5-0: `'%d %s' % (i, s)` and `f'{i} {s}'` in a
+    loop, plus T4's while/for/call/append/split set, boot.
+- **The close.** `docs/reviews/threadsnake-t5.md` with the mailbox
+  beside it. Merging waits for Maddy.
+
+**Acceptance (the T5 row of Verification):** `percent.py` and its
+siblings (`format_spec*.py`, `str_format*.py`, `fstring*.py`,
+`format_dunder*.py`) match CPython, normal and under torture; every T4
+test keeps its output; boot within 2 frames of T5-0; call and return
+within 5% of T5-0.
+
 ### T6. Modules and the disk
 
 - **Namespaces.** Globals move from `nm_globals` to one dict per module, held
