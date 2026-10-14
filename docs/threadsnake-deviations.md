@@ -210,13 +210,6 @@ format specifier", and a str's `f` is still "Unknown format code".
 
 Pinned by `tests/threadsnake/fmt_float_dev.py`.
 
-## f-strings: no r prefix, none across lines
-
-An f-string is `f'...'` or `f"..."` (or `F`), on one line. `rf''` and
-`fr''` are a SyntaxError, as `r''` is (the lexer has no raw strings),
-and so is a triple-quoted `f'''...'''`, which CPython takes. Pinned by
-`tests/threadsnake/fstring_prefix_dev.py`.
-
 ## Error messages: the same line, minus CPython's extras
 
 The last line of an error is CPython's, word for word, for every runtime

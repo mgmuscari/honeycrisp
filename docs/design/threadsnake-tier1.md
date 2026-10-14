@@ -2242,7 +2242,7 @@ frames:
     expression as code. A newline inside a single-quoted f-string is
     the unterminated-string SyntaxError, as in a str.
   - `rf''`, `fr''`, `f'''...'''`: a SyntaxError and a deviation line
-    (`fstring_prefix_dev.py`).
+    (`fstring_prefix_dev.py`; U5b built them and the pin went).
   - Pythia's `exec`/`eval` and the REPL get f-strings for free (the
     same compiler).
   - RED: `fstring.py`: fields, `=`, conversions, specs, nested specs,
@@ -2330,6 +2330,36 @@ frames:
       indentation stack ($03A0D0, asserted).
     - ROM: `$FC` +1,913, `$FD` +1,819 (the drivers' source), `$FE` +104
       (T5's `$FC`: 9,331, under #7's 10.5K).
+- **U5b. Triple-quoted and raw strings, for every literal (mailbox
+  #15, #16), as built:**
+  - The lexer reads a prefix of `r`, `f` or both, either case
+    (`lx_fname`, into `lx_pfx`), and `'''`/`"""` (`lx_triple`):
+    a triple's newlines are its own (counted as lines), it ends at three
+    quotes; a raw one keeps its backslashes, and a quote after one
+    doesn't end it (so `r'abc\'` is the unterminated SyntaxError, as
+    CPython's).
+  - The lexer joins only plain one-quote literals itself; any run with
+    a triple or a prefix is joined by the compiler: plain ones into one
+    constant (`cp_sjoin`, so a docstring stays one), and with f-strings
+    by BUILD_STRING.
+  - f-strings: the T_FSTR token carries raw and triple beside its
+    quote; `cp_frun` keeps raw backslashes and reads a triple's
+    newlines; `cp_fstring` re-counts lines from the token's own and
+    puts the lexer's back after.
+  - Docstrings as CPython 3.13 compiles them (`cp_cleandoc`): the lines
+    after the first lose their common indent (tabs to multiples of 8),
+    and lines of whitespace become empty. `__doc__` shows it.
+  - Pins: `strings_triple_raw.py` (a module's, a def's and a class's
+    docstrings, `__doc__`, `r'\d+\n'`, `len(r'\n')`, joins, `rf''`,
+    `fr''`, `f'''` with fields on several lines), `strings_raw_end.py`.
+    Not pinned: an error inside a field on line 2 of an `f'''` (#15):
+    Threadsnake prints no traceback, so no line shows; the line table
+    is counted from the token's line.
+  - Not built: a REPL line that opens a triple-quoted string (the
+    REPL's continuation reads brackets and colons, not open strings).
+  - ROM: `$FD` +846 (mailbox #16's estimate was 300-400; the 3.13
+    docstring cleaning, about 300, and the compile-time join, about 60,
+    weren't in it), `$FE` +8.
 - **U5c. `%`'s error order (mailbox #18, #19), as built:** `<pmod>`'s
   first pass appends into a list it owns, inside try/except Exception,
   so a native error part-way (%d of a str, too few or too many

@@ -11,6 +11,49 @@
 ; BUILD_STRING: 'a' f'{x}' "b".
 ; =====================================================================
 
+; $FE's gc_hold and gc_drop, instances of one source (defs.s LEAF_*):
+; the compiler's joins hold what they make.
+; Entry A16 I16; exit A16 I16; as gc_hold, gc_drop.
+fd_hold: LEAF_GC_HOLD
+fd_drop: LEAF_GC_DROP
+
+; tk = T_STR: t0 = it joined with the plain literals right after it, as
+; CPython folds them into one constant ('a' '''b''' r'c': the lexer
+; joins only plain one-quote ones itself); tk past them.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+cp_sjoin:
+        lda tk_val
+        sta p0
+        lda tk_val+2
+        sta p0+2
+        jsr fd_hold             ; (the str so far)
+@l:     jsr lx_next
+        lda tk
+        cmp #T_STR
+        bne @x
+        jsr @held               ; (tk_val: a root while tk is T_STR)
+        lda tk_val
+        sta t1
+        lda tk_val+2
+        sta t1+2
+        jsl str_concat_l
+        lda f:gc_tmpn
+        tax
+        lda r0
+        sta f:gc_tmp-4,x
+        lda r0+2
+        sta f:gc_tmp-2,x
+        bra @l
+@x:     jsr @held
+        jmp fd_drop
+@held:  lda f:gc_tmpn
+        tax
+        lda f:gc_tmp-4,x
+        sta t0
+        lda f:gc_tmp-2,x
+        sta t0+2
+        rts
+
 ; Compile the run of str and f-string literals at tk, A pieces of it
 ; (a str's) already on the stack: one str.
 ; Entry A16 I16; exit A16 I16, past the run.
@@ -21,26 +64,39 @@ cp_fstring:
         beq @str
         cmp #T_FSTR
         bne @done
-        lda lx_pos+2            ; (where the lexer goes on after it)
+        lda lx_line             ; (where the lexer goes on after it: its
+        pha                     ; line too, the text's newlines counted
+        lda lx_pos+2            ; again below)
         pha
         lda lx_pos
         pha
+        lda f:lx_tokl
+        sta lx_line
         lda tk_val
         sta lx_pos
         lda tk_val+2
         and #$00FF
         sta lx_pos+2
-        lda tk_val+2
-        xba
+        lda tk_val+2            ; (its quote | $80 raw | $40 triple: as
+        xba                     ; the quote | $8000 | $4000)
         and #$00FF
+        pha
+        and #$003F
+        sta cp_t
+        pla
+        and #$00C0
+        xba
+        ora cp_t
         jsr cp_fparts           ; to its quote
         clc
-        adc 5,s
-        sta 5,s
+        adc 7,s
+        sta 7,s
         pla
         sta lx_pos
         pla
         sta lx_pos+2
+        pla
+        sta lx_line
         bra @next
 @str:   lda tk_val
         sta t0
@@ -85,7 +141,7 @@ cp_bstring:
 ; A = how many.
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 cp_fparts:
-        pha                     ; 3,s: where it ends
+        pha                     ; 3,s: where it ends (| $8000 raw, $4000 triple)
         lda #0
         pha                     ; 1,s: the pieces
 @run:   lda 3,s
@@ -98,8 +154,12 @@ cp_fparts:
         pla
 @nrun:  jsr cp_fat              ; what stopped it: the end, a field, a }
         inc lx_pos
-        cmp 3,s
+        sta cp_t
+        lda 3,s
+        and #$00FF
+        cmp cp_t
         beq @end
+        lda cp_t
         cmp #'{'
         bne @close
         jsr cp_ffield
@@ -125,6 +185,11 @@ cp_fat: lda [lx_pos]
 ; a str literal's. lx_pos is left at what stopped it.
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 cp_frun:
+        pha
+        and #$C000              ; (raw, triple)
+        sta f:lx_pfx
+        pla
+        and #$00FF
         sta lx_c
         stz lx_st               ; count, then (lx_st) store
         jsr @scan
@@ -151,8 +216,31 @@ cp_frun:
 @l:     lda [lx_pos],y
         and #$00FF
         cmp lx_c
+        bne @nq
+        lda f:lx_pfx            ; (a triple's end: three)
+        bit #$4000
         beq @x
-        cmp #'{'
+        lda lx_c
+        xba
+        ora lx_c
+        sta cp_t
+        iny
+        lda [lx_pos],y
+        dey
+        cmp cp_t
+        bne @q1
+        rts
+@q1:    lda lx_c                ; (a quote inside)
+        iny
+        bra @put
+@nq:    cmp #10                 ; (a triple's newline: a line)
+        bne @nnl
+        iny
+        ldx lx_st
+        beq @put
+        inc lx_line
+        bra @put
+@nnl:   cmp #'{'
         bne @nopen
         lda lx_c                ; (a spec's: a field)
         cmp #'}'
@@ -177,15 +265,26 @@ cp_frun:
         iny
         cmp #'\\'
         bne @put
+        lda f:lx_pfx            ; raw: the backslash, and a quote after it
+        bpl @cook               ; as it is
+        lda #'\\'
+        jsr @store
         lda [lx_pos],y
+        and #$00FF
+        cmp lx_c
+        bne @l1
+        iny
+        bra @put
+@l1:    brl @l
+@cook:  lda [lx_pos],y
         and #$00FF
         iny
         jsr cp_fesc
 @put:   jsr @store
-        bra @l
+        brl @l
 @emit:  iny
         jsr @store
-        bra @l
+        brl @l
 @store: ldx lx_st               ; (count, or store at [p0]+6+lx_n)
         beq @count
         phy

@@ -1701,6 +1701,7 @@ cp_isdoc:
         and #$00FF
         cmp #TY_STR
         bne @no1
+        jsr cp_cleandoc         ; (3.13's: its lines' common indent goes)
         lda cu_kind
         cmp #CU_CLASS
         beq @cls
@@ -1721,6 +1722,164 @@ cp_isdoc:
         adc #CN_DOC
         jsr cp_store_name
         sec
+        rts
+
+; A docstring as CPython 3.13 compiles it: the lines after the first
+; lose the indent they all have (tabs to multiples of 8; lines of
+; spaces alone count for none and become empty). p2 = the str, X its
+; constant's place (cp_consts), which gets the new one.
+; Entry A16 I16; exit A16 I16. A, X, Y, p0, p2 clobbered.
+cp_cleandoc:
+        phx                     ; 1,s: the constant's place
+        lda #$FFFF
+        sta f:cd_ind            ; the common indent
+        ldy #4
+        lda [p2],y
+        clc
+        adc #6
+        sta f:cd_end            ; the end (an offset)
+        ldy #6                  ; the first line: as it is
+@f:     tya
+        cmp f:cd_end
+        bcs @none
+        lda [p2],y
+        iny
+        and #$00FF
+        cmp #10
+        bne @f
+@line:  jsr @ind                ; each line after: its indent
+        bcs @blank
+        cmp f:cd_ind
+        bcs @skip
+        sta f:cd_ind
+@skip:  tya                     ; (to the next line)
+        cmp f:cd_end
+        bcs @count
+        lda [p2],y
+        iny
+        and #$00FF
+        cmp #10
+        bne @skip
+        bra @line
+@blank: tya
+        cmp f:cd_end
+        bcs @count
+        iny                     ; (past its newline)
+        bra @line
+@none:  plx                     ; no second line: as it is
+        rts
+@count: lda f:cd_ind            ; (all blank: none)
+        cmp #$FFFF
+        bne @m
+        lda #0
+        sta f:cd_ind
+@m:     stz cp_n                ; count, then (p0) build
+        jsr @pass
+        lda cp_n
+        jsl str_new_l
+        lda 1,s                 ; (p2 again: the old one, a constant)
+        tax
+        lda f:cp_consts & $FF0000,x
+        sta p2
+        lda f:(cp_consts & $FF0000)+2,x
+        sta p2+2
+        lda #1
+        sta cp_n
+        jsr @pass
+        plx
+        lda p0
+        sta f:cp_consts & $FF0000,x
+        lda p0+2
+        sta f:(cp_consts & $FF0000)+2,x
+        rts
+; One pass (cp_n 0: count, the length into cp_n; else build in p0).
+@pass:  lda #6
+        sta cp_t                ; where the next goes (p0 + it)
+        ldy #6
+@p1:    tya                     ; the first line, as it is
+        cmp f:cd_end
+        bcs @pd
+        lda [p2],y
+        iny
+        jsr @put
+        and #$00FF
+        cmp #10
+        bne @p1
+@pl:    jsr @ind                ; a line: its indent less the common one
+        bcs @pb
+        sec
+        sbc f:cd_ind
+        tax
+@sx:    dex
+        bmi @rest
+        lda #' '
+        jsr @put
+        bra @sx
+@pb:    tya                     ; (a blank one: its newline, if any)
+        cmp f:cd_end
+        bcs @pd
+        iny
+        lda #10
+        jsr @put
+        bra @pl
+@rest:  tya                     ; then the rest, to its newline
+        cmp f:cd_end
+        bcs @pd
+        lda [p2],y
+        iny
+        jsr @put
+        and #$00FF
+        cmp #10
+        bne @rest
+        bra @pl
+@pd:    lda cp_n
+        bne @px
+        lda cp_t
+        sec
+        sbc #6
+        sta cp_n
+@px:    rts
+@put:   pha                     ; (one character)
+        lda cp_n
+        beq @pc
+        phy
+        ldy cp_t
+        lda 3,s
+        M8
+        sta [p0],y
+        M16
+        ply
+@pc:    inc cp_t
+        pla
+        rts
+; Carry clear and A = the indent (columns) of the line at Y, Y at its
+; first other character; carry set when it is blank (Y at its newline
+; or the end).
+@ind:   ldx #$0000
+@i:     tya
+        cmp f:cd_end
+        bcs @ib
+        lda [p2],y
+        and #$00FF
+        cmp #' '
+        bne @it
+        inx
+        iny
+        bra @i
+@it:    cmp #9
+        bne @io
+        txa
+        ora #$0007
+        inc a
+        tax
+        iny
+        bra @i
+@io:    cmp #10
+        beq @ib
+        txa
+        clc
+        rts
+@ib:    sec
         rts
 
 ; Read a parameter list up to the token A (')' for def, ':' for
@@ -2600,12 +2759,8 @@ cp_prefix:
 @notint:
         cmp #T_STR
         bne @notstr
-        lda tk_val
-        sta t0
-        lda tk_val+2
-        sta t0+2
+        jsr cp_sjoin            ; 'a' '''b''' r'c': one constant
         jsr cp_load_const
-        jsr lx_next
         lda tk                  ; 'a' f'{x}': one str (fstrings.s)
         cmp #T_FSTR
         bne @pf

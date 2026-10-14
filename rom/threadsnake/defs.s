@@ -318,7 +318,13 @@ fm_pm      = cl_epoch + 2           ; format.s (U5): str % args's pass: 0 the
 fm_pl      = fm_pm + 2              ; (4)
 fm_pk      = fm_pl + 4
 fm_lit     = fm_pk + 2              ; <fsplit>: where the literal starts
-        .assert lx_indents + (LX_MAX_INDENT+1)*2 <= ss_st && fm_lit + 2 <= cp_units, "the moved state and the indentation stack"
+lx_pfx     = fm_lit + 2             ; lexer.s (U5b): the literal being read's
+LXP_F      = $01                    ; prefix and quotes: f, r, triple
+LXP_R      = $02
+LXP_T      = $04
+cd_end     = lx_pfx + 2             ; compiler.s cp_cleandoc: a docstring's
+cd_ind     = cd_end + 2             ; end, and its lines' common indent
+        .assert lx_indents + (LX_MAX_INDENT+1)*2 <= ss_st && cd_ind + 2 <= cp_units, "the moved state and the indentation stack"
 dn_skip    = $03A860                ; (T4's dunder state: in the gap below
                                     ; gc_work, the state block above being
                                     ; full) dunders.s: BINARY runs natively once

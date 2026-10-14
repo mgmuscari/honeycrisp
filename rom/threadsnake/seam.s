@@ -187,6 +187,7 @@ ts_puts_fd:
         LONG int_dec_l, int_dec
         LONG dict_get_l, dict_get
         LONG ts_subscr_l, ts_subscr
+        LONG str_concat_l, str_concat   ; (fstrings.s: U5b)
         LONG py_agent_code_l, py_agent_code
         LONG ht_contains_l, ht_contains     ; (classes.s)
         LONG dict_set_l, dict_set
