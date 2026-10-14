@@ -492,7 +492,8 @@ Guessed, and needing human review:
 ## As built (2026-10-14)
 
 - **Units:** U1 1407174, U2 d65706e, U3 3816728, U4 6d46009, U5 87e1660,
-  U6 ae92101, U7 ca592f5, U8 d68390a, U9 (docs).
+  U6 ae92101, U7 ca592f5, U8 d68390a, U9 78559d5 (docs), U10 2f88e87,
+  main merged at 00cc84d, U10b 82399d1.
 - **The page drives the call by id:** `agent_request()` returns the id
   (-1 for none), and `agent_body()` returns the body exactly as built.
 - **Driver::poll:** a job started while one runs waits. The old job is
@@ -501,8 +502,13 @@ Guessed, and needing human review:
   so `agent_start` resets the machine and says so in the panel.
 - **The card goes in at power on** once Pythia has been set up
   (`insert_pythia`). Before that, a Run offers to restart the machine.
-- **Applesoft's start runs about 1930 frames at once,** in `agent_start`
-  (`boot_rom01_to_applesoft`): a short pause on the page.
+- **Applesoft boots without freezing the page** (U10). `ToApplesoft`
+  steps the ~1930 frames of `boot_rom01_to_applesoft` (the desktop loops
+  over the same stepper). While it boots, the Emulator runs 32 extra frames
+  a tick and drops their sound, so the prompt is up in about 60 ticks.
+- **The key field clears when the endpoint's origin changes** in the
+  settings dialog, and **leaving the page asks first** while runs are
+  unsaved or an agent runs (U10b).
 - **Measurement 6** (the verifier, mailbox #7): the worst frame with a look
   (PNG and body) took 7.7 ms in Chrome.
 - **Not done here:**
