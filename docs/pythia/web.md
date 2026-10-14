@@ -23,7 +23,9 @@ between. Design: `docs/design/pythia-web.md`.
    The card goes in at power on. If the machine is running without it, Run
    offers to restart it.
 3. The **Pythia window** shows what the agent thinks and does. **KILL**
-   (or F5) stops it at once. After a KILL, the next Run resets the machine
+   (or F5 while the machine's screen has focus; elsewhere F5 is the
+   browser's reload, which asks first if runs are unsaved) stops it at
+   once. After a KILL, the next Run resets the machine
    to revive the card, as F12 does on the desktop.
 4. **Save Run Logs** downloads every run this tab has made, as one JSONL
    file in the training-log format (`docs/pythia/training-log.md`), frames
