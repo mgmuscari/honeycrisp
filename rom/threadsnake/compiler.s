@@ -264,6 +264,11 @@ cp_sk_names:
         .word s_sk_while & $FFFF, s_sk_def & $FFFF, s_sk_for & $FFFF
         .word s_sk_try & $FFFF, s_sk_except & $FFFF, s_sk_finally & $FFFF
         .word s_sk_class & $FFFF, s_sk_with & $FFFF
+; The compiler's own messages, read from $FD by ts_raise_fd_l (T6a-0).
+ed_yieldlist: .byte "SyntaxError: 'yield' inside list comprehension",0
+ed_yieldset: .byte "SyntaxError: 'yield' inside set comprehension",0
+ed_yielddict: .byte "SyntaxError: 'yield' inside dict comprehension",0
+ed_yieldgen: .byte "SyntaxError: 'yield' inside generator expression",0
 s_block: .byte "IndentationError: expected an indented block after ",0
 s_sk_if: .byte "'if' statement",0
 s_sk_elif: .byte "'elif' statement",0
@@ -4691,17 +4696,17 @@ cp_yield:
         cmp f:cp_lvl
         bne @gen
         lda f:cp_ckind          ; (CPython's words: by its kind)
-        ldx #e_yieldlist & $FFFF
+        ldx #ed_yieldlist & $FFFF
         cmp #CK_LIST
         beq @yr
-        ldx #e_yieldset & $FFFF
+        ldx #ed_yieldset & $FFFF
         cmp #CK_SET
         beq @yr
-        ldx #e_yielddict & $FFFF
+        ldx #ed_yielddict & $FFFF
         cmp #CK_DICT
         beq @yr
-        ldx #e_yieldgen & $FFFF
-@yr:    jml ts_raise_l
+        ldx #ed_yieldgen & $FFFF
+@yr:    jml ts_raise_fd_l
 @gen:   lda cu_name
         ora #CF_GEN<<12
         sta cu_name

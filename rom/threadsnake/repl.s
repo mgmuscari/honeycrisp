@@ -583,7 +583,8 @@ s_more: .byte "... ",0
 ; err_a / err_b, \4 = the operator err_op, \5 = the number err_n, \6 =
 ; the number in err_b (a message with \6 has no \3), \7 = repr(err_b),
 ; \8 = the name with index err_n. (A message in $FC, #13: through
-; ts_raise_fc_l, seam.s, which says so in ts_mbank.)
+; ts_raise_fc_l, seam.s, which says so in ts_mbank; one in $FD, an
+; ed_*, through ts_raise_fd_l, T6a-0.)
 ; Entry A16 I16 (I16 needed: X is the message). Never returns.
 ts_raise:
         MX16
@@ -631,7 +632,10 @@ ts_raise_m:
         sta f:ex_arg+2
 @l:     lda f:ts_mbank          ; (one reader per bank, chosen once: a
         cmp #$00FE              ; caught raise's whole cost is here, #37)
-        bne @lfc
+        beq @lfe
+        cmp #$00FD
+        beq @lfd
+        bra @lfc
 @lfe:   lda a:0,x
         and #$00FF
         beq @end
@@ -652,6 +656,16 @@ ts_raise_m:
 @cfc:   jsr ts_putc
 @nfc:   inx
         bra @lfc
+@lfd:   lda f:$FD0000,x
+        and #$00FF
+        beq @end
+        cmp #9
+        bcs @cfd
+        jsr @sub
+        bra @nfd
+@cfd:   jsr ts_putc
+@nfd:   inx
+        bra @lfd
 @end:   jmp ts_err_end
 @sub:   phx
         asl a
@@ -925,10 +939,6 @@ ea_names: .byte 4,"args", 5,"value", 11,"__context__", 9,"__cause__"
 s_module: .byte "<module>",0     ; (module code's name: pause.s)
 
 e_nesting: .byte "SyntaxError: functions nest more than 52 deep (Threadsnake's limit)",0
-e_yieldlist: .byte "SyntaxError: 'yield' inside list comprehension",0
-e_yieldset: .byte "SyntaxError: 'yield' inside set comprehension",0
-e_yielddict: .byte "SyntaxError: 'yield' inside dict comprehension",0
-e_yieldgen: .byte "SyntaxError: 'yield' inside generator expression",0
 e_notcallable: .byte "TypeError: '",2,"' object is not callable",0
 e_zdiv: .byte "ZeroDivisionError: integer division or modulo by zero",0
 e_zmod: .byte "ZeroDivisionError: integer modulo by zero",0

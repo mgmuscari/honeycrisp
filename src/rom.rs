@@ -221,17 +221,57 @@ mod tests {
     /// bank instead. The assembler ignores bank bits there, so this checks.
     /// And an error message (e_*) lives in $FE, where ts_raise reads it, and
     /// no X or Y immediate is a $FC address ($FE's routines that take a
-    /// pointer there read it with DBR = $FE).
+    /// pointer there read it with DBR = $FE). An ec_* message is $FC's and
+    /// an ed_* $FD's (T6a-0), each read only by its bank's raise.
     #[test]
     fn threadsnake_never_names_another_banks_label_short() {
+        let bad = bank_lint(FILES);
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    /// T6a-0: an $FD message (ed_*) raised through $FE's reader is found
+    /// (ts_raise_l would print $FE's bytes at its address).
+    #[test]
+    fn an_fd_message_is_read_from_fd() {
+        let files: Vec<(&str, String)> = FILES.iter().map(|(n, t)| {
+            let t = if *n == "threadsnake/compiler.s" {
+                assert!(t.contains("@yr:    jml ts_raise_fd_l"), "the yield messages' raise moved");
+                t.replace("@yr:    jml ts_raise_fd_l", "@yr:    jml ts_raise_l")
+            } else {
+                t.to_string()
+            };
+            (*n, t)
+        }).collect();
+        let refs: Vec<(&str, &str)> = files.iter().map(|(n, t)| (*n, t.as_str())).collect();
+        let bad = bank_lint(&refs);
+        assert!(bad.iter().any(|b| b.contains("ed_yieldgen") && b.contains("wrong bank")), "{bad:?}");
+    }
+
+    /// T6a-0: the compiler's yield messages, moved to $FD (ed_*), print
+    /// whole through ts_raise_fd_l (the oracle compares a SyntaxError by
+    /// its type only, so this is their text's pin).
+    #[test]
+    fn the_compilers_fd_messages_print_whole() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        for (src, kind) in [("[(yield) for x in y]", "list comprehension"), ("{(yield) for x in y}", "set comprehension"),
+                            ("{x: (yield) for x in y}", "dict comprehension"), ("list((yield) for x in y)", "generator expression")] {
+            let out = r.exec(&format!("def f(): {src}"), 200).unwrap();
+            assert_eq!(out.text, format!("SyntaxError: 'yield' inside {kind}\n"), "{src}");
+        }
+        assert_eq!(r.exec("1+1", 100).unwrap().text, "2\n");
+    }
+
+    /// The bank lint over `files` (FILES, or a variant of it): its
+    /// complaints. The image is always SOURCE's, for the labels' banks.
+    fn bank_lint(files: &[(&str, &str)]) -> Vec<String> {
         let img = assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF).unwrap();
         let label_bank = |id: &str| img.symbols.get(id).copied().filter(|&v| v >= 0xFC_0000).map(|v| v >> 16);
         let mut bad = Vec::new();
-        for (name, text) in FILES.iter().filter(|(n, _)| n.starts_with("threadsnake/")) {
+        for (name, text) in files.iter().filter(|(n, _)| n.starts_with("threadsnake/")) {
             let mut bank = None;
             // (#13) the last immediate X got: an ec_* message is $FC's, read
-            // only by ts_raise_fc_l and ts_puts_fc; an e_* (or s_*) is
-            // $FE's, read by the rest
+            // only by ts_raise_fc_l and ts_puts_fc; an ed_* $FD's, read only
+            // by ts_raise_fd_l; an e_* (or s_*) is $FE's, read by the rest
             let mut last_x = String::new();
             for (n, raw) in text.lines().enumerate() {
                 let code = raw.split(';').next().unwrap().trim();
@@ -256,9 +296,11 @@ mod tests {
                 }
                 if ["jml", "jsl", "jmp", "jsr"].contains(&mn.as_str()) {
                     let fc_reader = ["ts_raise_fc_l", "ts_raise_fc", "ts_puts_fc"].contains(&operand);
+                    let fd_reader = operand == "ts_raise_fd_l";
                     let fe_reader = ["ts_raise_l", "ts_raise", "ts_puts_l", "ts_puts"].contains(&operand);
                     let ec = last_x.starts_with("ec_");
-                    if (fc_reader && !ec) || (fe_reader && ec) {
+                    let ed = last_x.starts_with("ed_");
+                    if (fc_reader && !ec) || (fd_reader && !ed) || (fe_reader && (ec || ed)) {
                         bad.push(format!("{name}:{}: {}  (the message {last_x} read from the wrong bank)", n + 1, raw.trim()));
                     }
                     last_x.clear();
@@ -267,6 +309,12 @@ mod tests {
                     let id: String = msg.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
                     if label_bank(&id) != Some(0xFC) {
                         bad.push(format!("{name}:{}: {}  (an ec_ message is $FC's)", n + 1, raw.trim()));
+                    }
+                }
+                if let Some(msg) = operand.strip_prefix('#').filter(|o| o.starts_with("ed_")) {
+                    let id: String = msg.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                    if label_bank(&id) != Some(0xFD) {
+                        bad.push(format!("{name}:{}: {}  (an ed_ message is $FD's)", n + 1, raw.trim()));
                     }
                 }
                 // ts_raise reads its message from $FE, whoever raises.
@@ -302,7 +350,7 @@ mod tests {
                 }
             }
         }
-        assert!(bad.is_empty(), "{}", bad.join("\n"));
+        bad
     }
 
     /// Threadsnake's routines as a graph (the lints below): a global
@@ -368,7 +416,8 @@ mod tests {
         TsGraph { next, refs }
     }
 
-    /// The compile never polls (mailbox #60): nothing in $FD, and nothing
+    /// The compile never polls (mailbox #60): nothing the compiler's
+    /// files define (T6a-0: not every $FD routine), and nothing
     /// the constant folder reaches (ts_fold_l, cp_set_fold), gets to
     /// vm_poll. An agent's EXEC is compiled before py_inexec is set
     /// (pythia.s pe_go), so a Ctrl-C taken there would be the driver's,
@@ -383,10 +432,17 @@ mod tests {
         // (A raise ends the compile, by any of its entries: the message it
         // prints can't need a frame, TSF_ERRMSG, though the graph can't
         // tell: T4 U9's dn_prinst.)
-        let stop = ["ts_raise", "ts_raise_l", "ts_raise_fc", "ts_raise_fc_l", "ts_raise_m", "ts_err_end", "ts_err_end_l"];
-        let mut roots: Vec<String> = img.symbols.iter()
-            .filter(|(k, v)| **v >> 16 == 0xFD && !k.starts_with('@') && next.contains_key(k.as_str()))
-            .map(|(k, _)| k.clone()).collect();
+        let stop = ["ts_raise", "ts_raise_l", "ts_raise_fc", "ts_raise_fc_l", "ts_raise_fd_l", "ts_raise_m", "ts_err_end", "ts_err_end_l"];
+        // The roots are the compiler's own files' routines (T6a-0, T5 #6):
+        // runtime code may live in $FD too, and may poll.
+        let compiler = ["lexer.s", "compiler.s", "comprehensions.s", "closures.s", "trys.s", "fstrings.s", "seam_fd.s"];
+        let mut roots: Vec<String> = FILES.iter()
+            .filter(|(n, _)| compiler.iter().any(|c| n.strip_prefix("threadsnake/") == Some(*c)))
+            .flat_map(|(_, t)| t.lines())
+            .filter_map(|l| l.split(';').next().unwrap().split_once(':').map(|(lab, _)| lab))
+            .filter(|lab| !lab.is_empty() && !lab.starts_with(char::is_whitespace) && !lab.contains(' ') && !lab.starts_with('@'))
+            .filter(|lab| img.symbols.get(*lab).is_some_and(|v| v >> 16 == 0xFD) && next.contains_key(*lab))
+            .map(str::to_string).collect();
         roots.extend(["ts_fold_l", "cp_set_fold"].map(String::from));
         assert!(roots.len() > 100, "the $FD routines: {}", roots.len());
         let mut from: HashMap<String, String> = HashMap::new();

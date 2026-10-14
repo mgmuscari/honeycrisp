@@ -67,6 +67,13 @@ ts_raise_fc_l:
         lda #$00FC
         sta f:ts_mbank
         jmp ts_raise_m
+; ts_raise for a message in $FD (T6a-0: $FD's messages live there, as
+; ed_*; the lint checks each is raised this way). Never returns.
+ts_raise_fd_l:
+        MX16
+        lda #$00FD
+        sta f:ts_mbank
+        jmp ts_raise_m
 ; ts_puts for a string in $FC (X), as ts_puts_fd for $FD's.
 ; Entry A16 I16; exit A16 I16. A, X clobbered.
 ts_puts_fc:

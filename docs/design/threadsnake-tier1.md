@@ -2639,6 +2639,47 @@ The design's 25% is the hard ceiling: past it, stop for the lead.
       reaches `vm_poll` passes the re-keyed lint and failed the old one.
       It is said so in the commit, and the probe is not kept.
   - ROM: `$FE` +40, `$FD` 0.
+  - **As built:**
+    - `ts_raise_fd_l` (seam.s) and a third reader loop in
+      `ts_raise_m`. Its first users are the compiler's four "'yield'
+      inside ..." messages, now `ed_*` in compiler.s. The oracle
+      compares a SyntaxError by its type, so
+      `the_compilers_fd_messages_print_whole` (rom.rs) pins their text.
+    - The bank lint is a function, `bank_lint`, over the sources. The
+      pin `an_fd_message_is_read_from_fd` gives it compiler.s with the
+      yield raise through `ts_raise_l`. That was RED with the lint
+      before its `ed_*` rule.
+    - The probe: `zz_probe: jsl vm_poll_l` in prelude.s (`$FD`, not a
+      compiler file). It failed the old lint ("the compile reaches
+      vm_poll: zz_probe -> vm_poll_l -> vm_poll") and passes the new
+      one. It is not kept.
+    - **Measured at 2b309f5:**
+      - banks `$FC` 61,277, `$FD` 38,095, `$FE` 53,337;
+      - `$FF`'s spans now: `$D990-$EFFF` (5,744) and `$F311-$FB2E`
+        (2,078), where the bridge has grown since T1's count;
+      - `$FF:CA0C-$CFFF` (1,524), slot space, readable from bank 0 only
+        with no card ROM switched in;
+      - **`$FF:0000-$C5FF` (50,688), empty.** Nothing in this plan
+        counted it. It is out of the Apple II's view, so it is code for
+        Threadsnake's own banks, long-reached. It isn't used in T6a; it
+        is the lead's to place.
+    - **Bench at 2b309f5 (frames):**
+
+      | | frames |
+      |---|---|
+      | while | 323 |
+      | for, call, call_kw | 132, 164, 242 |
+      | gl_read, gl_builtin (10,000 each) | 281, 319 |
+      | append | 188 |
+      | lower_split, split | 214, 164 |
+      | dict_get | 176 |
+      | sorted, iters, sorted_key | 227, 318, 636 |
+      | raise_keyerror, raise_hasattr | 214, 80 |
+      | fmt, fstr | 167, 138 |
+      | boot | 56 |
+
+      gl_read and gl_builtin run 10,000 rounds, not the plan's 3,000:
+      at 3,000 (88 and 99 frames) one frame is over 1%.
 - **U1. The name table in its own banks, 16,384 names.**
   - **Layout:**
     - bank `$05`: `nm_ent` (per name, a 2-byte offset of its text) at
