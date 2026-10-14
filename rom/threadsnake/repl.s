@@ -764,6 +764,7 @@ ts_clear_native:
         sta f:dn_opq+2          ; (BINARY's re-run: #41)
         sta f:dn_opq+6
         sta f:ht_noeq           ; (<ht>'s put and delete: U14)
+        sta f:gl_nob            ; (a module's new key: U3c)
         sta f:cp_gd             ; (a compile's module: T6a U2)
         sta f:cp_gd+2
         stz cap_n

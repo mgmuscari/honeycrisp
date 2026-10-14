@@ -680,3 +680,18 @@ fn many_try_statements_compile_in_linear_time() {
     eprintln!("150 trys: {a} frames, 300: {b}");
     assert!(b / a < 2.2, "150 trys: {a} frames, 300: {b}");
 }
+
+/// T6a U3c: run() makes a new __main__, which may take the old one's
+/// freed address; a name line found in the old one (name, dict, epoch)
+/// must not answer for the new (md_new moves the epoch). And a global
+/// the old program bound is gone.
+#[test]
+fn run_starts_with_no_old_globals() {
+    let mut r = Repl::boot().unwrap();
+    for _ in 0..3 {
+        r.load_program("k = 1\ndef f():\n    return k\nprint(f(), k)\n").unwrap();
+        assert_eq!(r.exec("run()", 600).unwrap().text, "1 1\n");
+        r.load_program("def f():\n    return k\nprint(f())\n").unwrap();
+        assert_eq!(r.exec("run()", 600).unwrap().text, "NameError: name 'k' is not defined\n");
+    }
+}

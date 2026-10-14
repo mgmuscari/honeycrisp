@@ -68,20 +68,45 @@ gl_dict:
         sta t3+2
         rts
 
-; t0 = the str of the name A (nm_str's: its cache, or ROM, roots it),
-; t2 = its hash.
-; Entry A16 I16; exit A16 I16. A, X, Y, p0, p1, p2, m0, m1, mp
-; clobbered; t1, t3 kept.
-gl_key: jsr nm_str
-        lda p0
-        sta t0
-        lda p0+2
-        sta t0+2
-        jsr ts_hash
+; The name A as a key sought: gl_kp, gl_kn = its text, t2 = its hash
+; (hash.s hs_bytes, str_hash's own loop, so a str key with its bytes is
+; found), t0 = 0 (no object: HTN_STR compares by bytes). Nothing is made
+; (#7, #14: U3c; U2 made the name's str here).
+; Entry A16 I16; exit A16 I16. A, X, Y, p2, m0, m1, mp clobbered; t1, t3
+; kept.
+gl_key: asl a
+        tax
+        lda f:nm_ent,x          ; its text: the length, then the characters
+        tax
+        lda f:nm_text,x
+        and #$00FF
+        sta f:gl_kn
+        txa
+        inc a
+        sta f:gl_kp
+        sta p2
+        lda #^nm_text
+        sta f:gl_kp+2
+        sta p2+2
+        lda f:gl_kn
+        jsr hs_bytes
         lda r0
         sta t2
         lda r0+2
         sta t2+2
+        stz t0
+        stz t0+2
+        rts
+
+; t0 = the str of the name A, for a key put in (nm_str's: its cache, or
+; ROM, roots it). gl_key's t1, t2, t3 and gl_kp kept.
+; Entry A16 I16; exit A16 I16. A, X, Y, p0, p1, p2 clobbered.
+gl_keystr:
+        jsr nm_str
+        lda p0
+        sta t0
+        lda p0+2
+        sta t0+2
         rts
 
 ; Carry set and r0 = the value of the key t0 (a str, hash t2) in the
@@ -216,7 +241,8 @@ gl_scrub:
         bcs @done
         inc p2+2
         bra @bank
-@done:  pla
+@done:  jsr gll_clear           ; (and the name lines)
+        pla
         sta p2
         pla
         sta p2+2
@@ -264,14 +290,36 @@ op_load_global:
         .assert GS_EPOCH = 0 && GS_LOC = 2, "op_load_global's slot walk"
 @miss:  jsr gs_name             ; err_name = its name
         jsr gl_dict
+        jsr gll_get             ; its line: another site's find (U3c)
+        bcs @have
         lda err_name
         jsr gl_key
         jsr gl_findat           ; (p2: where its value is)
-        bcs @fill
+        bcs @found
         lda err_name
         jsr bt_get
         bcc @none
-        jsr gs_slot             ; a builtin: in the slot itself (GS_CELL)
+        jsr gll_line            ; a builtin: kept in its line's cell
+        lda r0
+        sta f:gll+GL_CELL,x
+        lda r0+2
+        sta f:gll+GL_CELL+2,x
+        txa
+        clc
+        adc #(gll & $FFFF)+GL_CELL
+        sta p2
+        lda #^gll
+        sta p2+2
+@found: jsr gll_put
+@have:  lda p2+2                ; a builtin, in a line: the site keeps its
+        cmp #^gll               ; own copy (GS_CELL), which no other name
+        bne @fill               ; takes over
+        lda [p2]
+        sta r0
+        ldy #2
+        lda [p2],y
+        sta r0+2
+        jsr gs_slot
         clc
         adc #GS_CELL
         tay
@@ -290,9 +338,98 @@ op_load_global:
         lda vm_co+2
         sta p2+2
 @fill:  jsr gs_put
+        lda [p2]
+        sta r0
+        ldy #2
+        lda [p2],y
+        sta r0+2
         jmp vm_push_r0_3
 @none:  ldx #ec_name & $FFFF
         jmp ts_raise_fc
+
+; ---- the name lines (U3c) -------------------------------------------------------
+
+; X = the line of (err_name, the dict t3).
+; Entry A16 I16; exit A16 I16. A clobbered.
+gll_line:
+        lda err_name
+        eor t3
+        and #GLL_N-1
+        asl a
+        asl a
+        asl a
+        asl a
+        tax
+        .assert GLL_SIZE = 16, "gll_line's arithmetic"
+        rts
+
+; Carry set when (err_name, t3)'s line is good: p2 = where its value is.
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+gll_get:
+        jsr gll_line
+        lda f:gll+GL_NAME,x
+        cmp err_name
+        bne @no
+        lda f:gll+GL_DICT,x
+        cmp t3
+        bne @no
+        lda f:gll+GL_DICT+2,x
+        cmp t3+2
+        bne @no
+        lda f:gll+GL_EPOCH,x
+        cmp f:gl_epoch
+        bne @no
+        lda f:gll+GL_LOC,x
+        sta p2
+        lda f:gll+GL_LOC+2,x
+        sta p2+2
+        sec
+        rts
+@no:    clc
+        rts
+
+; Every name line empty (epoch 0, which gl_epoch never is).
+; Entry A16 I16; exit A16 I16. A clobbered; X kept.
+gll_clear:
+        phx
+        ldx #(GLL_N-1)*GLL_SIZE
+@l:     lda #$0000
+        sta f:gll+GL_EPOCH,x
+        txa
+        sec
+        sbc #GLL_SIZE
+        tax
+        bcs @l
+        plx
+        rts
+
+; A dict made a module's namespace (exec's given dict: pythia.s): its
+; changes move the epoch from now on, and now, as it may have a freed
+; module dict's address (the name lines, U3c).
+; Entry A16 I16; exit A16 I16. A, Y clobbered.
+md_flag:
+        ldy #HT_MODNS
+        lda #$0001
+        sta [t0],y
+        jmp gl_stale
+
+; (err_name, t3)'s line = (gl_epoch, p2).
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+gll_put:
+        jsr gll_line
+        lda err_name
+        sta f:gll+GL_NAME,x
+        lda t3
+        sta f:gll+GL_DICT,x
+        lda t3+2
+        sta f:gll+GL_DICT+2,x
+        lda f:gl_epoch
+        sta f:gll+GL_EPOCH,x
+        lda p2
+        sta f:gll+GL_LOC,x
+        lda p2+2
+        sta f:gll+GL_LOC+2,x
+        rts
 
 ; A = this site's slot (its offset in vm_co); err_name = its name.
 ; Entry A16 I16; exit A16 I16. A, Y clobbered.
@@ -381,16 +518,40 @@ op_store_global:
         sta t1+2
         jsr gs_name
         jsr gl_dict
-        lda err_name
+        jsr gll_get             ; its line: another site's find (U3c), if
+        bcc @look               ; an entry's (a builtin's: no key yet)
+        lda p2+2
+        cmp #^gll
+        bne @put
+@look:  lda err_name
         jsr gl_key
+        jsr gl_findat           ; there: the value where it is
+        bcc @new
+        jsr gll_put
+@put:   lda t1
+        sta [p2]
+        ldy #2
+        lda t1+2
+        sta [p2],y
+        bra @slot
+@new:   lda err_name            ; a new key: its str, made now; no slot
+        jsr bt_get              ; goes stale unless it shadows a builtin
+        lda #$0000              ; (ht_modnew, U3c)
+        rol a
+        eor #$0001
+        sta f:gl_nob
+        lda err_name
+        jsr gl_keystr
         lda #HTN_STR
         sta f:ht_noeq
         jsr ht_add_h
         lda #$0000
         sta f:ht_noeq
+        sta f:gl_nob
         jsr gl_findat           ; (and its slot: where it is now)
         bcc @x
-        jsr gs_put
+        jsr gll_put
+@slot:  jsr gs_put
 @x:     jsr vm_drop
         jmp vm_next3
 
@@ -441,9 +602,13 @@ md_new: lda t1+2
         ldy #HT_MODNS           ; (a module's namespace: hash.s ht_mod)
         lda #$0001
         sta [p0],y
+        jsr gl_stale            ; (it may have a freed module dict's
+                                ; address: the name lines, U3c)
         jsr gc_hold             ; (the dict)
         lda f:nm_xname          ; dict['__name__'] = the name
         jsr gl_key
+        lda f:nm_xname
+        jsr gl_keystr
         jsr md_held
         lda 1,s
         sta t1
@@ -490,6 +655,7 @@ md_held:
 ; __main__ (md_newmain).
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 md_boot:
+        jsr gll_clear           ; (the name lines outlive a reset: U3c)
         lda #$0001              ; (an epoch no slot has: slots start at 0)
         sta f:gl_epoch
         lda #$0000
@@ -615,6 +781,8 @@ mo_setattr:
         jsr mo_dict
         lda err_name
         jsr gl_key
+        lda err_name            ; (the key, for a new one)
+        jsr gl_keystr
         lda #HTN_STR
         sta f:ht_noeq
         jsr ht_add_h

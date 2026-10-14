@@ -160,17 +160,25 @@ hs_done:
         sta r0
 @x:     rts
 
-; The str t0 (p2): djb2, h * 33 ^ c over its characters.
+; The str t0 (p2): djb2, h * 33 ^ c over its characters (hs_bytes).
 str_hash:
+        ldy #4
+        lda [p2],y              ; its length
+        pha
+        lda p2                  ; (its characters: a str never crosses a
+        clc                     ; bank)
+        adc #6
+        sta p2
+        pla
+; r0 = the hash of the A bytes at [p2]: a str's characters, or a name's
+; text (modules.s gl_key, T6a U3c), the one loop for both.
+; Entry A16 I16; exit A16 I16. A, X, Y, m0, m1, mp clobbered.
+hs_bytes:
+        sta mp                  ; where they end
         lda #5381
         sta m0
         stz m0+2
-        ldy #4
-        lda [p2],y
-        clc
-        adc #6
-        sta mp                  ; where its characters end
-        ldy #6
+        ldy #$0000
 @c:     cpy mp
         beq @end
         lda [p2],y
@@ -180,7 +188,33 @@ str_hash:
         ply
         iny
         bra @c
-@end:   jmp hs_done
+@end:   lda m0+2                ; the low word mixed (T6a U3c): h * 33's
+        eor m0                  ; low bits are only the characters' XOR,
+        sta m1                  ; and a table's index is its low bits, so
+        lsr a                   ; 'f0' .. 'f499' piled up (20 probes an
+        lsr a                   ; insert; 0.2 now). x = lo ^ hi, then a
+        lsr a                   ; xorshift: x ^= x >> 7, x ^= x << 9,
+        lsr a                   ; x ^= x >> 13
+        lsr a
+        lsr a
+        lsr a
+        eor m1
+        sta m1
+        xba
+        and #$FF00
+        asl a
+        eor m1
+        sta m1
+        xba
+        and #$00FF
+        lsr a
+        lsr a
+        lsr a
+        lsr a
+        lsr a
+        eor m1
+        sta m0
+        jmp hs_done
 
 ; The cells of a tuple t0 (+8, its length) or a slice (+4, 3), each
 ; hashed in turn (recursively, on the native stack).
@@ -677,10 +711,11 @@ ht_eq:  ldx #$12                ; t0..p0
         cpy #1                  ; carry set when equal
         rts
 
-; Carry set when the key at [p2]+Y is a str with the str t0's characters:
-; ht_noeq's HTN_STR, a module dict looked up by a name, where no __eq__
-; may run (T6a U2). Any other key is different.
-; Entry A16 I16; exit A16 I16. A, m0, m1 clobbered; X, Y kept.
+; Carry set when the key at [p2]+Y is a str whose characters are the
+; gl_kn bytes at [gl_kp], a name's text (modules.s gl_key): ht_noeq's
+; HTN_STR, a module dict looked up by a name, where no __eq__ may run and
+; nothing is made (T6a U2, U3c). Any other key is different.
+; Entry A16 I16; exit A16 I16. A, m0, m1, mp clobbered; X, Y kept.
 ht_streq:
         phy
         lda [p2],y
@@ -699,17 +734,23 @@ ht_streq:
         bne @no
         ldy #4
         lda [m0],y
-        cmp [t0],y
+        cmp f:gl_kn
         bne @no
+        sta m1                  ; how many
+        lda m0                  ; (its characters)
         clc
         adc #6
-        sta m1                  ; where the characters end
-        ldy #6
+        sta m0
+        lda f:gl_kp
+        sta mp
+        lda f:gl_kp+2
+        sta mp+2
+        ldy #$0000
         M8
 @c:     cpy m1
         beq @yes
         lda [m0],y
-        cmp [t0],y
+        cmp [mp],y
         bne @no8
         iny
         bra @c
@@ -1039,7 +1080,7 @@ ht_add_h:
         lda t1+2
         sta [p2],y
 @x:     rts
-@new:   jsr ht_mod              ; (a new key: T6a U2)
+@new:   jsr ht_modnew           ; (a new key: T6a U2, U3c)
         lda [t3]                ; a set reuses the dummy found
         and #$00FF
         cmp #TY_DICT
@@ -1211,6 +1252,17 @@ ht_mod: phy
         beq @x
         jmp gl_stale
 @x:     rts
+
+; The dict or set t3 gains a key. No entry moves, so a module's global
+; sites that point at entries stay right; only one resolved to a builtin
+; the new key could shadow goes stale. The caller says the key is no
+; builtin's name with gl_nob = 1 (modules.s: STORE_GLOBAL, a module's
+; __name__); unsaid, it may be one: ht_mod (U3c).
+; Entry A16 I16; exit A16 I16. A clobbered; X, Y kept.
+ht_modnew:
+        lda f:gl_nob
+        beq ht_mod
+        rts
 
 ; Carry set when the key t0 is in the dict or set t1.
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers and t0,

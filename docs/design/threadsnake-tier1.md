@@ -2615,8 +2615,15 @@ T4's bench set plus two new programs:
 | | allowed |
 |---|---|
 | `while`, `call`, `gl_read`, `gl_builtin` | +10% each |
+| `for`, `call_kw` (amended, #15) | +10% each |
 | the rest of T4's and T5's set | +3% |
 | boot | +2 frames |
+
+`for` and `call_kw` moved to the +10% class at U3b (mailbox #15). Like
+`while` and `call`, they are top-level loops of 3-5 global ops an
+iteration, so they pay the cache's hit path. The verifier measured
+`call` and `call_kw` at +7-9% against T6a-0 at every heap offset. The
+in-function benches stay on their +3% lines.
 
 The design's 25% is the hard ceiling: past it, stop for the lead.
 
@@ -2943,6 +2950,60 @@ names it would need 64K of its own until module dicts replace it.
       and unshadowed mid-loop;
     - the benchmark numbers in the commit.
   - ROM: `$FE` +350, `$FD` +80.
+  - **U3c, as built (#14, #15):**
+    - **Drift, corrected.** I told #7 a miss would hash the name's
+      text in place, with no str made. U2 built `nm_str` + `ts_hash`
+      instead: a str allocated per uncached name.
+    - **Now `gl_key` reads the name's text from nm_text and hashes it**
+      with `hs_bytes`. That is `str_hash`'s own loop, split out, so a
+      str key with those bytes (`globals()['x']`) is found by the
+      same hash.
+    - **`ht_streq` (HTN_STR) compares a key's bytes** with that text
+      (`gl_kp`, `gl_kn`). No str is made, except for a new key, whose
+      str goes into the dict.
+    - **That alone barely moved the short programs,** so they were
+      profiled:
+      - **A new key emptied every slot** (ht_mod on every insert),
+        though no entry moves. Now a new key is `ht_modnew`: it
+        bumps only when the caller doesn't say the name is no
+        builtin's (`gl_nob`). STORE_GLOBAL says so after `bt_get`.
+        Resize, delete and clear still bump.
+      - **The str hash piled sequential names together.** djb2's
+        h*33 leaves the low bits as the characters' XOR, and a
+        table's index is its low bits. f0..f499 took 20 probes an
+        insert, v0..v999 11, name_number_N 32. `hs_bytes` now ends
+        with x = lo ^ hi and a 16-bit xorshift (7, 9, 13): 0.2-0.4
+        probes, and ordinary words stay about 0.7. Set-of-str order
+        changes, and CPython's is random anyway.
+      - **Most misses were a name another site had just found:**
+        unpack has 120 name tokens over 29 names. So a site's miss
+        asks the name lines first, 128 lines keyed by (name, dict),
+        holding where the value is; only then does it hash and
+        probe. A site keeps its own copy of a builtin's cell, so
+        evicting a line can't change it. `gl_scrub` empties the
+        lines too.
+      - **The lines live in bank `$03`, so they outlive a reset,**
+        and a new module dict can take a freed one's address. The
+        gate's KILL tests caught it: after a KILL reset, `print(k)`
+        printed the old session's `k`, because boot set the epoch back
+        to 1 and the new `__main__` landed at the old address. Now
+        `md_boot` empties the lines (`gll_clear`), and `md_new` and
+        `md_flag` (exec's given dict) move the epoch.
+        `run_starts_with_no_old_globals` pins run() too; it passed
+        before the fix, so it is hardening.
+    - **U1b's hash leaf is a do-while again** (boot 59 → 58).
+    - **Frames (T6a-0 → U3b → U3c):**
+      - unpack 35 → 44 → 41 (+17%);
+      - try_except 38 → 45 → 44 (+16%);
+      - class_getattr 121 → 145 → 138 (+14%);
+      - gc_many_functions 381 → 475 → 460 (+21%);
+      - globals_many 204 → 295 → 293;
+      - all under the 25% ceiling.
+    - **The rest:** the loop benches as at U3b (while 325, for 134,
+      call 176, call_kw 254, gl_read 281, gl_builtin 315); boot 58.
+    - **What is left of the cold cost** is inherent to dicts. A name's
+      first touch hashes and probes, a new global is a dict insert,
+      and compiling numbers each code object's sites.
 - **U4. The host tool and the disk library.**
   - `src/prodos.rs` (a library module): a ProDOS image from a folder,
     140K (280 blocks) or 800K (1,600 blocks):

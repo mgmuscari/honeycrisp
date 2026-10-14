@@ -515,7 +515,7 @@ mod tests {
             ("cl_moddoc", "the same: __module__ and __doc__ into it"),
             ("cl_dsnap", "the same: vars(C) copies str keys"),
             ("fn_getattr", "a function's __dict__: str keys"),
-            ("gl_key", "a module's names (T6a U2): nm_str's str, hashed as a str"),
+            ("gl_key", "a module's names (T6a U3c): the name's text, hashed in place (hs_bytes)"),
             ("gl_find", "a module's dict by a name: HTN_STR, strs by their bytes, no __eq__ (T6a U2)"),
             ("mo_setattr", "the same: a module's attribute, HTN_STR"),
             ("mo_delattr", "the same"),

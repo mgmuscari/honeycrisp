@@ -49,7 +49,26 @@ gl_epoch   = MD_END         ; the global sites' epoch (modules.s): bumped
                             ; places (never 0)
 cp_gsn     = gl_epoch + 2   ; compiler.s cp_finish: the unit's global sites
 cp_gsb     = cp_gsn + 2     ; and where their slots start in its code object
-        .assert cp_gsb + 2 <= $032000, "the modules' state"
+gl_kp      = cp_gsb + 2     ; modules.s gl_key: the name sought, its text
+gl_kn      = gl_kp + 4      ; (a long pointer) and length: hash.s ht_streq
+                            ; compares a key's bytes with it (HTN_STR, U3c)
+gl_nob     = gl_kn + 2      ; 1: the key a module's dict is gaining is no
+                            ; builtin's name (its slots stay: ht_modnew)
+; The name lines (modules.s, U3c): a site's miss asks them before the
+; dict, so a name another site found costs no hash and no probe. GLL_N
+; lines of GLL_SIZE bytes, keyed by (name, dict): the name ($FFFF: none),
+; the dict (4), the epoch it was found in, where the value is (4: an
+; entry's value cell, or this line's GL_CELL, holding a builtin), that
+; builtin (4).
+gll        = $031800
+GLL_N      = 128
+GLL_SIZE   = 16
+GL_NAME    = 0
+GL_DICT    = 2
+GL_EPOCH   = 6
+GL_LOC     = 8
+GL_CELL    = 12
+        .assert gl_nob + 2 <= gll && gll + GLL_N*GLL_SIZE <= $032000, "the modules' state and the name lines"
 nm_heads   = $034000        ; NM_HASH+1 buckets: name index + 1 (0 = empty)
 NM_HASH    = $0FFF          ; a name's hash (objects.s ts_intern, classes.s
                             ; nm_find: one rule, h = h * 9 + c, 12 bits)
@@ -1322,9 +1341,9 @@ thunk:  jsl entry
         sta nm_len
         stz nm_h
         ldy #$0000
-@h:     cpy nm_len
-        bcs @x
-        lda [p1],y
+        cpy nm_len              ; (none: 0)
+        beq @x
+@h:     lda [p1],y
         and #$00FF
         sta nm_c
         lda nm_h
@@ -1337,7 +1356,8 @@ thunk:  jsl entry
         and #NM_HASH
         sta nm_h
         iny
-        bra @h
+        cpy nm_len
+        bne @h
 @x:     lda nm_h
         rts
 .endmacro

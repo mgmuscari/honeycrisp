@@ -90,9 +90,8 @@ ex_go:  phx
         sta f:cp_gd
         lda t0+2
         sta f:cp_gd+2
-        ldy #HT_MODNS           ; (a module's namespace from now on: its
-        lda #$0001              ; changes reach the global cache, T6a U2)
-        sta [t0],y
+        jsl md_flag_l           ; (a module's namespace from now on: its
+                                ; changes reach the global sites, U2, U3c)
 @loc:   lda bi_argc             ; locals: None or the globals only
         cmp #3
         bcs @l3
