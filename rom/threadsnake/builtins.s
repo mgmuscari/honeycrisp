@@ -25,6 +25,18 @@ bi_table:
         .word bi_orig & $FFFF, bi_isgen & $FFFF, bi_unpackerr & $FFFF
         .word bi_ziperr & $FFFF, bi_map & $FFFF, bi_filter & $FFFF   ; (gens.s)
         .word bxv_breakpoint & $FFFF    ; (pause.s)
+        .word bxv_object & $FFFF, bxv_mkclass & $FFFF ; (classes.s)
+        .word bxv_issubclass & $FFFF
+        .word bxv_getattr & $FFFF, bxv_hasattr & $FFFF, bxv_setattr & $FFFF
+        .word bxv_delattr & $FFFF
+        .word bxv_super & $FFFF, bxv_objinit & $FFFF
+        .word bxv_staticm & $FFFF, bxv_classm & $FFFF, bxv_property & $FFFF
+        .word bxv_pgetter & $FFFF, bxv_psetter & $FFFF, bxv_pdeleter & $FFFF
+        .word bxv_vars & $FFFF
+        .word bxv_objeq & $FFFF, bxv_objne & $FFFF, bxv_objrepr & $FFFF, bxv_objstr & $FFFF
+        .word bxv_rset & $FFFF, bxv_callable & $FFFF
+        .word bxv_ht & $FFFF, bxv_objhash & $FFFF
+        .word bxv_excinit & $FFFF, bxv_excstr & $FFFF ; (exc.s)
         .assert * - bi_table = BI_N * 2, "a builtin without a routine"
 ; Per builtin: 1 when it takes keyword arguments (methods.s kw_get).
 bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
@@ -33,6 +45,15 @@ bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
         .byte 1, 1, 0, 0, 0     ; (exec, eval: pythia.s ex_go refuses them)
         .byte 0, 0, 0, 0, 0, 0
         .byte 0
+        .byte 0, 0, 0           ; object, <mkclass>, issubclass
+        .byte 0, 0, 0, 0        ; getattr, hasattr, setattr, delattr
+        .byte 0, 0              ; super, <objinit>
+        .byte 0, 0, 1, 0, 0, 0  ; staticmethod .. <pdeleter> (property: #29.2)
+        .byte 0                 ; vars
+        .byte 0, 0, 0, 0        ; <objeq> .. <objstr>
+        .byte 0, 0              ; <rset>, callable
+        .byte 0, 0              ; <ht>, <objhash>
+        .byte 0, 0              ; <excinit>, <excstr>
         .assert * - bi_kwok = BI_N, "a builtin without its keyword flag"
 
 
@@ -68,7 +89,16 @@ bi_print:
         sta f:pr_end
         lda t0+2
         sta f:pr_end+2
-@go:    lda #$0000
+@go:    lda #RS_CALL+BI_PRINT   ; restartable (U9): all of it, separators
+        ldx #2                  ; and end too, is built in the capture
+        jsr rs_set              ; first, so a frame needed part-way shows
+        stz cap_n               ; nothing; a full capture is written out
+        lda ts_flags            ; (ts_putc), and from there it isn't
+        ora #TSF_CAPTURE
+        sta ts_flags
+        lda #$0001
+        sta f:pr_flush
+        lda #$0000
         pha                     ; 1,s: the next argument
 @arg:   lda 1,s
         cmp bi_argc
@@ -80,7 +110,9 @@ bi_print:
         bcs @first
         lda #' '
         jsr ts_putc
-@first: lda 1,s
+@first: lda cap_n                ; (what is before it, CPython has written
+        sta f:pr_mark           ; when it fails: ts_raise_m)
+        lda 1,s
         asl a
         asl a
         tay
@@ -90,7 +122,7 @@ bi_print:
         iny
         lda [bi_args],y
         sta t0+2
-        jsr ts_print_whole
+        jsr ts_print_value
         lda 1,s
         inc a
         sta 1,s
@@ -98,14 +130,41 @@ bi_print:
 @nl:    pla
         ldx #$0004              ; the end
         jsr pr_cell
-        bcs ret_none
+        bcs @out
         lda #10
         jsr ts_putc
+@out:   lda #$0000
+        sta f:pr_flush
+        jsr pr_wout
+        jsr rs_clear
 ; r0 = None.
 ret_none:
         lda #C_NONE
         sta r0
         stz r0+2
+        rts
+
+; A raise in print: what CPython had written before the argument that
+; failed (pr_mark) is written out, the rest dropped.
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+pr_part:
+        lda f:pr_mark
+        sta cap_n
+        lda #$0000
+        sta f:pr_flush
+; Write out the capture, closing it (print's; ts_putc's when it fills).
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+pr_wout: lda ts_flags
+        and #$FFFF-TSF_CAPTURE
+        sta ts_flags
+        ldx #$0000
+@o:     cpx cap_n
+        beq @x
+        lda f:cap_buf,x
+        jsr ts_putc
+        inx
+        bra @o
+@x:     stz cap_n
         rts
 
 ; Print str(t0) (ts_print_whole) or repr(t0) (ts_print_whole_repr). A
@@ -118,7 +177,10 @@ ts_print_whole:
         bra pw_go
 ts_print_whole_repr:
         ldx #2
-pw_go:  phx
+pw_go:  lda ts_flags            ; a capture open already: into it (#8.3)
+        bit #TSF_CAPTURE
+        bne @into
+        phx
         jsr ts_type
         cmp #$FFFF
         beq @direct             ; an int or an immediate
@@ -143,7 +205,7 @@ pw_go:  phx
 @x:     rts
 @direct:
         plx
-        jmp (pw_how,x)
+@into:  jmp (pw_how,x)
 pw_how: .word ts_print_value & $FFFF, ts_print_repr & $FFFF
 
 ; Print print's separator (X = 0) or end (X = 4), a str: carry set; carry
@@ -169,18 +231,24 @@ bi_len: lda bi_argc
         cmp #1
         beq @one
         sta err_n
-        ldx #e_lenargs & $FFFF
-        jmp ts_raise
+        ldx #ec_lenargs & $FFFF
+        jmp ts_raise_fc
 @one:   jsr bi_arg0
         jsr ts_len
         bcc @nolen
         jmp int_tag             ; (m0)
-@nolen: lda t0
+@nolen: jsr ts_type             ; an instance: its __len__ (dunders.s, U11)
+        jsr ty_inst
+        bne @nl
+        jsl dn_lencall_l
+        bcc @nl
+        rts
+@nl:    lda t0
         sta err_a
         lda t0+2
         sta err_a+2
-        ldx #e_nolen & $FFFF
-        jmp ts_raise
+        ldx #ec_nolen & $FFFF
+        jmp ts_raise_fc
 
 ; t0 = the first argument.
 ; Entry A16 I16; exit A16 I16. A, Y clobbered.
@@ -201,12 +269,19 @@ bi_str: lda bi_argc
 @arg:   cmp #1
         beq @one
         sta err_n
-        ldx #e_strargs & $FFFF
-        jmp ts_raise
+        ldx #ec_strargs & $FFFF
+        jmp ts_raise_fc
 @one:   jsr bi_arg0
         jsr str_t0
         bcs @same
-        lda #RS_CALL+BI_STR     ; restartable: it prints into the capture,
+        jsr ts_type             ; an instance: its __str__ (or __repr__),
+        jsr ty_inst             ; tail-called (dunders.s, U9)
+        bne @nat
+        lda #FRK_STR
+        jsl dn_strof_l
+        bcc @nat
+        rts
+@nat:   lda #RS_CALL+BI_STR     ; restartable: it prints into the capture,
         ldx #2                  ; which abandoning discards
         jsr rs_set
         bra ts_str
@@ -252,8 +327,8 @@ bi_peek:
         cmp #1
         beq @one
         sta err_n
-        ldx #e_peekargs & $FFFF
-        jmp ts_raise
+        ldx #ec_peekargs & $FFFF
+        jmp ts_raise_fc
 @one:   jsr bi_arg0
         jsr bi_address
         M8                      ; one byte: the next may be a soft switch
@@ -272,8 +347,8 @@ bi_poke:
         cmp #2
         beq @two
         sta err_n
-        ldx #e_pokeargs & $FFFF
-        jmp ts_raise
+        ldx #ec_pokeargs & $FFFF
+        jmp ts_raise_fc
 @two:   jsr bi_arg0
         jsr bi_address
         ldy #4                  ; the byte
@@ -293,8 +368,8 @@ bi_poke:
         sta [p0]
         M16
         jmp ret_none
-@range: ldx #e_byte & $FFFF
-        jmp ts_raise
+@range: ldx #ec_byte & $FFFF
+        jmp ts_raise_fc
 
 ; p0 = the address in t0: an int from 0 to $FFFFFF.
 ; Entry A16 I16; exit A16 I16. A, X, Y, m0 clobbered.
@@ -303,8 +378,8 @@ bi_address:
         lda m0+2
         cmp #$0100
         bcc @ok
-        ldx #e_address & $FFFF
-        jmp ts_raise
+        ldx #ec_address & $FFFF
+        jmp ts_raise_fc
 @ok:    sta p0+2
         lda m0
         sta p0
@@ -328,8 +403,8 @@ bi_int: lda t0
         lda t0
         lsr a
         bcs @int
-        ldx #e_notint & $FFFF
-        jmp ts_raise
+        ldx #ec_notint & $FFFF
+        jmp ts_raise_fc
 @int:   jmp int_untag0
 
 ; monitor(): to Palimpsest's * monitor (its Y command comes back).
@@ -338,12 +413,11 @@ bi_int: lda t0
 bi_monitor_c:
         jsr py_agent_code
         beq @mon
-        ldx #e_monexec & $FFFF
-        jmp ts_raise
+        ldx #ec_monexec & $FFFF
+        jmp ts_raise_fc
 @mon:   lda #1                  ; (its Y unwinds the program: ts_enter)
         sta f:ts_inmon
         bra bi_monitor
-e_monexec: .byte "RuntimeError: monitor() needs the keyboard: not inside an agent's exec",0
 bi_monitor:
         lda #$0000
         tcd
@@ -372,20 +446,19 @@ bi_run:
         lda bi_argc
         beq @go
         sta err_n
-        ldx #e_runargs & $FFFF
-        jmp ts_raise
+        ldx #ec_runargs & $FFFF
+        jmp ts_raise_fc
 @go:    jsr py_agent_code
         beq @exit
-        ldx #e_runexec & $FFFF
-        jmp ts_raise
+        ldx #ec_runexec & $FFFF
+        jmp ts_raise_fc
 @exit:  lda ts_flags            ; (compiling during a capture: refused
         and #TSF_CAPTURE        ; now, not after the exit)
         beq @run
-        ldx #e_capcompile & $FFFF
-        jmp ts_raise
+        ldx #ec_capcompile & $FFFF
+        jmp ts_raise_fc
 @run:   lda #EXT_RUN            ; every frame unwinds (their finallys run),
         jmp ts_exit             ; then the program (repl.s ts_rerun)
-e_runexec: .byte "RuntimeError: run() ends the session: not inside an agent's exec",0
 
 ; ---- abs, isinstance, repr, ord, chr, id, int, bool --------------------------
 
@@ -405,8 +478,8 @@ bi_abs: jsr bi_one
         sta err_a
         lda t0+2
         sta err_a+2
-        ldx #e_abs & $FFFF
-        jmp ts_raise
+        ldx #ec_abs & $FFFF
+        jmp ts_raise_fc
 
 ; isinstance(obj, classinfo): classinfo a builtin type (or enumerate,
 ; zip, reversed), or a tuple of them, nested; CPython's TypeError at the
@@ -434,17 +507,17 @@ is_check:
         tsc
         cmp #TS_STACK_LOW
         bcs @room
-        ldx #e_isdepth & $FFFF
-        jmp ts_raise
-@bad:   ldx #e_isarg & $FFFF
-        jmp ts_raise
+        ldx #ec_isdepth & $FFFF
+        jmp ts_raise_fc
+@bad:   ldx #ec_isarg & $FFFF
+        jmp ts_raise_fc
 @room:  lda t1+2
         beq @imm
         brl @tuple
 @imm:   lda t1
         jsr ty_is_type          ; a type?
         bcc @bad
-        lda t1+2                ; t0's type
+@leaf:  lda t1+2                ; t0's type
         pha
         lda t1
         pha
@@ -453,28 +526,21 @@ is_check:
         sta t1
         pla
         sta t1+2
-        lda r0
+        lda r0                  ; t1 itself: at once (#22)
         cmp t1
-        beq @yes
-        cmp #C_EXC              ; an exception: of t1 or a class under it
-        bcc @nexc
-        ldx t1
-        cpx #C_EXC
-        bcc @no
-        jsl ex_subclass_l       ; (exc.s)
+        bne @walk
+        lda r0+2
+        cmp t1+2
+        bne @walk
+        sec
         rts
-@nexc:  cmp #C_BUILTIN+4*BI_BOOL ; (a bool is an int)
-        bne @no
-        lda t1
-        cmp #C_BUILTIN+4*BI_INT
-        beq @yes
-@no:    clc
-        rts
-@yes:   sec
-        rts
+@walk:  jsl cl_isa_l            ; is it t1, or under it? (classes.s: the
+        rts                     ; builtin hierarchy as data, a class's MRO)
 @tuple: jsr ts_type1
         cmp #TY_TUPLE
         beq @tup
+        cmp #TY_CLASS
+        beq @leaf
         brl @bad
 @tup:
         lda t1+2                ; each item in turn
@@ -573,6 +639,9 @@ ts_typecell:
         beq @rx
         cmp #C_TRUE
         beq @rx
+        ldx #C_TYPEX+4*TX_NOTIMPL
+        cmp #C_NOTIMPL
+        beq @rx
         ldx #C_TYPEX+4*TX_DESC
         cmp #C_TYPEX
         bcs @tytype
@@ -587,8 +656,29 @@ ts_typecell:
 @r:     sta r0
         rts
 @heap:  jsr ts_type
-        cmp #TY_EXC
-        beq @exc
+        cmp #TY_INST
+        beq @inst
+        cmp #TY_DESCR           ; a descriptor: staticmethod + its kind
+        bne @nds
+        ldy #DS_KIND
+        lda [p2],y
+        lsr a
+        asl a
+        asl a
+        adc #C_BUILTIN+4*BI_STATICM
+        bra @r
+@nds:
+        cmp #TY_BOUND           ; a Python function's bound method: method
+        bne @nb
+        ldy #6
+        lda [p2],y
+        beq @nb0
+        lda #C_TYPEX+4*TX_METHOD
+        bra @r
+@nb0:   lda #TY_BOUND
+@nb:
+        cmp #TY_EXC             ; an exception: its class, as an
+        beq @inst               ; instance's (EX_CLASS = IN_CLASS, U15)
         cmp #TY_ITER
         beq @iter
         cmp #TY_GEN
@@ -614,7 +704,10 @@ ts_typecell:
         asl a
         adc #C_TYPEX
         bra @r
-@exc:   ldy #EX_CLASS           ; an exception: its class
+@inst:  ldy #IN_CLASS+2         ; an instance: its class
+        lda [p2],y
+        sta r0+2
+        ldy #IN_CLASS
         lda [p2],y
         bra @r
 
@@ -625,6 +718,10 @@ ty_tcells:
         .word C_BUILTIN+4*BI_TUPLE, C_BUILTIN+4*BI_SLICE, C_BUILTIN+4*BI_DICT
         .word C_BUILTIN+4*BI_SET, C_BUILTIN+4*BI_FROZENSET, 0
         .word C_TYPEX+4*TX_BUILTIN, 0, 0, 0, 0
+        .word C_BUILTIN+4*BI_TYPE                   ; a class: type
+        .word 0                                     ; (an instance: its class)
+        .word C_BUILTIN+4*BI_SUPER
+        .word 0                                     ; (a descriptor: its kind's)
         .assert * - ty_tcells = TY_N * 2, "a heap type without its type cell"
 ; Per iterator kind: its type cell (enumerate, zip and reversed are
 ; builtins).
@@ -637,6 +734,7 @@ it_tcell:
         .word C_BUILTIN+4*BI_REVERSED, C_TYPEX+4*(TX_ITER+IT_REVLIST)
         .word C_TYPEX+4*(TX_ITER+IT_RDICT), C_TYPEX+4*(TX_ITER+IT_RDVALUES)
         .word C_TYPEX+4*(TX_ITER+IT_RDITEMS), C_TYPEX+4*(TX_ITER+IT_GEN)
+        .word C_TYPEX+4*(TX_ITER+IT_INST)
         .assert * - it_tcell = IT_N * 2, "an iterator kind without its type cell"
 
 ; The other types (C_TYPEX + 4k): their names.
@@ -647,10 +745,18 @@ TX_DESC    = 3              ; method_descriptor
 TX_CODE    = 4
 TX_VIEW    = 5              ; + the view's kind: dict_keys, _values, _items
 TX_ITER    = 8              ; + the iterator's kind
-TX_N       = TX_ITER + IT_N
+TX_METHOD  = TX_ITER + IT_N ; a bound method of a Python function (T4)
+TX_NOTIMPL = TX_METHOD + 1  ; NotImplementedType (T4 U7)
+TX_N       = TX_NOTIMPL + 1
 ; Name of type cell C_TYPEX + 4A.
 ; Entry A16 I16; exit A16 I16. X = the name ($FE). A clobbered.
 tx_name:
+        ldx #ty_method & $FFFF
+        cmp #TX_METHOD
+        beq @x
+        ldx #ty_notimpl & $FFFF
+        cmp #TX_NOTIMPL
+        beq @x
         cmp #TX_ITER
         bcs @it
         cmp #TX_VIEW
@@ -659,7 +765,7 @@ tx_name:
         tax
         lda tx_names,x
         tax
-        rts
+@x:     rts
 @it:    sec
         sbc #TX_ITER
         asl a
@@ -674,17 +780,37 @@ tx_name:
         lda vw_names,x
         tax
         rts
+; Print the name of the type cell t0: a builtin type's, or C_TYPEX + 4k's
+; (classes.s cl_bibase, U17b).
+; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
+ty_putname:
+        lda t0
+        cmp #C_TYPEX
+        bcs @tx
+        jmp pr_biname
+@tx:    sec
+        sbc #C_TYPEX
+        lsr a
+        lsr a
+        jsr tx_name
+        jmp ts_puts
 tx_names: .word ty_none & $FFFF, ty_function & $FFFF, ty_builtin & $FFFF
         .word ty_desc & $FFFF, ty_code & $FFFF
 ty_desc: .byte "method_descriptor",0
+ty_method: .byte "method",0
+ty_notimpl: .byte "NotImplementedType",0
 
-; type(x): x's type. (type(name, bases, dict) comes with classes, T4.)
+; type(x): x's type; type(name, bases, dict): a class (classes.s).
 bi_type:
         lda bi_argc
         cmp #1
         beq @one
-        ldx #e_typeargs & $FFFF
-        jmp ts_raise
+        cmp #3
+        bne @n3
+        jsl bi_type3_l
+        rts
+@n3:    ldx #ec_typeargs & $FFFF
+        jmp ts_raise_fc
 @one:   jsr bi_arg0
         jmp ts_typecell
 
@@ -699,7 +825,15 @@ bi_iter:
         bne @one
         jmp bi_callit
 @one:   jsr bi_arg0
-        jmp ts_iter
+        jsr ts_type             ; an instance: its __iter__, tail-called
+        jsr ty_inst             ; (dunders.s, U10)
+        bne @nat
+        lda #FRK_ITERC
+        jsl dn_itercall_l
+        bcc @nat0
+        rts
+@nat0:  jsr bi_arg0
+@nat:   jmp ts_iter
 
 ; next(iterator[, default]): its next item; at the end the default, or
 ; StopIteration. An iterator only: "'list' object is not an iterator".
@@ -713,12 +847,16 @@ bi_next:
         beq @it
         cmp #TY_GEN
         beq @gen
-        lda t0
+        jsr ty_inst             ; an instance: its __next__, tail-called;
+        bne @nit                ; with a default, prelude.s <next2> (U10)
+        jsl dn_nextcall_l
+        rts
+@nit:   lda t0
         sta err_a
         lda t0+2
         sta err_a+2
-        ldx #e_notiter2 & $FFFF
-        jmp ts_raise
+        ldx #ec_notiter2 & $FFFF
+        jmp ts_raise_fc
 @gen:   lda t0                  ; a generator: vm_done resumes it (gens.s)
         sta f:tc_fn
         lda t0+2
@@ -756,8 +894,8 @@ bi_next:
 @end:   lda bi_argc
         cmp #2
         beq @dflt
-        ldx #e_stop & $FFFF
-        jmp ts_raise
+        ldx #ec_stop & $FFFF
+        jmp ts_raise_fc
 @dflt:  lda #1
         jsr mt_arg
         lda t0
@@ -774,6 +912,9 @@ bi_fromkeys:
         ldx #1
         ldy #2
         jsr bi_nargs
+        jsr bi_arg0             ; (an instance's __hash__: <hmap>, U14b;
+        lda #BI_FROMKEYS        ; an iterator drained first)
+        jsl bi_rs_l
         lda #TY_DICT            ; the dict, held
         jsr ht_new
         jsr p0_hold
@@ -820,13 +961,11 @@ bi_fromkeys:
         jsr st_newest
         jmp gc_drop
 
-e_typeargs: .byte "TypeError: type() takes 1 or 3 arguments",0
-e_notiter2: .byte "TypeError: '",2,"' object is not an iterator",0
-e_stop: .byte "StopIteration",0
 
 IS_INT     = $80
 IS_BOOL    = $81
 IS_TYPE    = $82            ; (type: the type of types)
+IS_OBJECT  = $83            ; (object: everything is one)
 IS_ITER    = $40            ; + the iterator kind
 ; Per builtin: the type isinstance tests for it (0: not a type).
 is_types:
@@ -838,6 +977,15 @@ is_types:
         .byte 0, 0, 0, 0, 0
         .byte 0, 0, 0, 0, 0, 0
         .byte 0
+        .byte IS_OBJECT, 0, 0   ; object, <mkclass>, issubclass
+        .byte 0, 0, 0, 0        ; getattr, hasattr, setattr, delattr
+        .byte TY_SUPER, 0       ; super (a type), <objinit>
+        .byte TY_DESCR, TY_DESCR, TY_DESCR, 0, 0, 0 ; (types) .. <pdeleter>
+        .byte 0                 ; vars
+        .byte 0, 0, 0, 0        ; <objeq> .. <objstr>
+        .byte 0, 0              ; <rset>, callable
+        .byte 0, 0              ; <ht>, <objhash>
+        .byte 0, 0              ; <excinit>, <excstr>
         .assert * - is_types = BI_N, "a builtin without its isinstance type"
 
 ; repr(x): a new str of what printing x's repr prints. restartable, as
@@ -845,7 +993,14 @@ is_types:
 bi_repr:
         jsr bi_one
         jsr bi_arg0
-        lda #RS_CALL+BI_REPR
+        jsr ts_type             ; an instance: its __repr__, tail-called
+        jsr ty_inst             ; (dunders.s, U9)
+        bne @nat
+        lda #FRK_REPR
+        jsl dn_strof_l
+        bcc @nat
+        rts
+@nat:   lda #RS_CALL+BI_REPR
         ldx #2
         jsr rs_set
         stz cap_n
@@ -856,6 +1011,8 @@ bi_repr:
         lda ts_flags
         and #$FFFF-TSF_CAPTURE
         sta ts_flags
+        lda #$0000              ; (dn_strof's for repr() of an instance
+        sta f:pr_nofr           ; without __repr__: done, U9b)
         jmp ts_str_cap
 
 ; ord(c): the byte of a one-character str.
@@ -876,14 +1033,14 @@ bi_ord: jsr bi_one
         stz r0+2
         rts
 @len:   sta err_n
-        ldx #e_ordlen & $FFFF
-        jmp ts_raise
+        ldx #ec_ordlen & $FFFF
+        jmp ts_raise_fc
 @nstr:  lda t0
         sta err_a
         lda t0+2
         sta err_a+2
-        ldx #e_ordtype & $FFFF
-        jmp ts_raise
+        ldx #ec_ordtype & $FFFF
+        jmp ts_raise_fc
 
 ; chr(i): the one-byte str i, 0..255 (strs are bytes: a pinned
 ; deviation); CPython's ValueError outside its own range.
@@ -900,10 +1057,10 @@ bi_chr: jsr bi_one
         bmi @cpy
         cmp #$0011
         bcs @cpy
-        ldx #e_chr256 & $FFFF
-        jmp ts_raise
-@cpy:   ldx #e_chrrange & $FFFF
-        jmp ts_raise
+        ldx #ec_chr256 & $FFFF
+        jmp ts_raise_fc
+@cpy:   ldx #ec_chrrange & $FFFF
+        jmp ts_raise_fc
 
 ; id(x): an object's address; an int is its own id (a pinned deviation).
 bi_id:  jsr bi_one
@@ -930,7 +1087,14 @@ bi_tobool:
         lda bi_argc
         beq @f
         jsr bi_arg0
-        jsr ts_truth
+        jsr ts_type             ; an instance with __bool__ or __len__:
+        jsr ty_inst             ; prelude.s <bool>(x) (dunders.s, U11)
+        bne @t
+        jsl dn_boolcall_l
+        bcc @tt
+        rts
+@tt:    jsr bi_arg0
+@t:     jsr ts_truth
         beq @f
         sec
         jmp ret_bool
@@ -980,12 +1144,12 @@ bi_toint:
         sta err_a
         lda t0+2
         sta err_a+2
-        ldx #e_inttype & $FFFF
-        jmp ts_raise
+        ldx #ec_inttype & $FFFF
+        jmp ts_raise_fc
 @base:  lda bi_argc
         bne @hasx
-        ldx #e_intmissing & $FFFF
-        jmp ts_raise
+        ldx #ec_intmissing & $FFFF
+        jmp ts_raise_fc
 @hasx:  jsr bi_int              ; the base: an int, 0 or 2..36
         lda m0+2
         bne @badb
@@ -999,12 +1163,12 @@ bi_toint:
         jsr bi_arg0
         jsr str_t0
         bcs @parse
-        ldx #e_intbase & $FFFF
-        jmp ts_raise
+        ldx #ec_intbase & $FFFF
+        jmp ts_raise_fc
 @parse: pla
         jmp in_parse
-@badb:  ldx #e_intbadbase & $FFFF
-        jmp ts_raise
+@badb:  ldx #ec_intbadbase & $FFFF
+        jmp ts_raise_fc
 
 kw_int: .word MT_FIRST+J_BASE, 0
 
@@ -1186,8 +1350,8 @@ in_parse:
         cmp #$4000
         bcs @ovf
         jmp int_tag
-@ovf:   ldx #e_overflow & $FFFF
-        jmp ts_raise
+@ovf:   ldx #ec_overflow & $FFFF
+        jmp ts_raise_fc
 @bad1:  pla
 @bad:   jmp in_bad
 
@@ -1267,14 +1431,3 @@ in_bad: jsr ts_abandon
 @x:     jmp ts_err_end
 
 s_intlit: .byte "ValueError: invalid literal for int() with base ",0
-e_abs:  .byte "TypeError: bad operand type for abs(): '",2,"'",0
-e_isarg: .byte "TypeError: isinstance() arg 2 must be a type, a tuple of types, or a union",0
-e_isdepth: .byte "RecursionError: maximum recursion depth exceeded in __instancecheck__",0
-e_ordlen: .byte "TypeError: ord() expected a character, but string of length ",5," found",0
-e_ordtype: .byte "TypeError: ord() expected string of length 1, but ",2," found",0
-e_chr256: .byte "ValueError: chr() arg not in range(256)",0
-e_chrrange: .byte "ValueError: chr() arg not in range(0x110000)",0
-e_inttype: .byte "TypeError: int() argument must be a string, a bytes-like object or a real number, not '",2,"'",0
-e_intmissing: .byte "TypeError: int() missing string argument",0
-e_intbase: .byte "TypeError: int() can't convert non-string with explicit base",0
-e_intbadbase: .byte "ValueError: int() base must be >= 2 and <= 36, or 0",0

@@ -41,9 +41,10 @@ further (in `memory.py`, to its recursion limit). A str is at most about
 Each object is under 64 KB (one bank), so:
 - a list holds at most 16,382 items;
 - a dict or set holds at most 5,460 entries;
-- a repr or str() is built whole, at most one 64 KB str: past that
-  `MemoryError`, with nothing of it printed (`print([x, x, x])` with x a
-  30,000-character str; `str([123456789] * 16000)`).
+- `repr()` or `str()` builds one str, at most 64 KB: past that
+  `MemoryError` (`repr([x, x, x])` with x a 30,000-character str;
+  `str([123456789] * 16000)`). `print` writes out what fills its capture,
+  so a print that long shows whole (T4 U9).
 One more item or character than that is `MemoryError`; CPython goes on.
 
 Pinned by `tests/threadsnake/memory.py`, `tests/threadsnake/strmax.py`,
@@ -90,10 +91,12 @@ Below 64 items `list.sort()` and `sorted()` do what CPython 3.13 does
 they merge runs of 1, 2, 4, ... where CPython's timsort finds natural
 runs and gallops, so the result is the same but the comparisons are not:
 an unorderable pair can be met in the other order (`'int' and 'str'`
-for CPython's `'str' and 'int'`), and T4's `__lt__` would be called in
-another sequence.
+for CPython's `'str' and 'int'`), and a class's `__lt__` is called in
+another sequence and another number of times (the result is the same,
+and as stable).
 
-Pinned by `tests/threadsnake/sort_order_64.py`.
+Pinned by `tests/threadsnake/sort_order_64.py` and
+`tests/threadsnake/sort_calls_64_dev.py`.
 
 ## Objects print without their address
 
@@ -234,10 +237,18 @@ a call on line 4 of a list display begun on line 2 is line 4 there, line
 
 An exception's traceback is kept (the frames it went through, for
 Pythia's pauses), but there is no traceback type for programs yet:
-`e.__traceback__` reads None. A SyntaxError's `str()` (and its `args`)
+`e.__traceback__` reads None, and a `with`'s `__exit__` is given None
+as its third argument (U16). A SyntaxError's `str()` (and its `args`)
 is the message alone; CPython adds the file and line,
 `'(' was never closed (<string>, line 1)`. Pinned by
 `tests/threadsnake/exc_internals.py`.
+
+## A with's items in brackets are a SyntaxError
+
+`with (A() as a, B() as b):`, the bracketed form of several items (3.10
+on), is `SyntaxError: invalid syntax`. The items without the brackets
+work, and so does a bracketed expression (`with (A()) as a:`). Pinned by
+`tests/threadsnake/with_paren_dev.py`.
 
 ## SyntaxError: raised where CPython raises it, message may differ
 
@@ -312,8 +323,8 @@ which works as before. Pinned by `src/rom.rs`
 
 Every distinct identifier a session has seen (variables, functions,
 parameters, in programs and at the REPL) takes a slot in a table of 1024;
-names are never forgotten until the machine restarts. 238 are taken at
-boot: the keywords, the builtins, the names of the methods, attributes
+names are never forgotten until the machine restarts. 349 are taken at
+boot (238 before T4's classes): the keywords, the builtins, the names of the methods, attributes
 and keyword arguments the builtin types know, the prelude's (its generator helpers' too, though they compile
 only when first needed), and the exception classes and their attributes. The next new name stops compilation with
 `MemoryError: too many names`. CPython has no such limit. (Tier 1 will
@@ -330,6 +341,210 @@ through its Return, with `SyntaxError: line too long (more than 253
 characters)`; none of it runs. CPython's REPL takes any length. Programs
 given to `run()` have no line limit. Pinned by `src/rom.rs`
 `an_overlong_repl_line_is_rejected_whole`.
+
+## A comprehension in a class body sees the class's names
+
+A comprehension is compiled inline in the unit around it (T1), and in a
+class body (T4) that unit's names are its namespace's: so `x` in
+`[x for _ in range(2)]` inside `class A:` is `A`'s `x` if it has one.
+CPython 3.13 gives a class-level comprehension a scope of its own past
+its first iterable, where the class's names aren't seen (the global
+`x`, or a NameError). Pinned by `tests/threadsnake/class_comp_scope.py`.
+
+## A class's `__bases__` can't be assigned
+
+CPython lets a program assign a class a new non-empty tuple of bases and
+rebuilds its MRO. Threadsnake refuses with `TypeError: Threadsnake can't
+change a class's __bases__` (a tuple that isn't one, or an empty one,
+gets CPython's own TypeError). Pinned by
+`tests/threadsnake/class_set_bases.py`.
+
+## A class has at most 63 bases
+
+`cl_c3` keeps a head per base in a fixed table (`C3_MAX`). More bases is
+`TypeError: a class has at most 63 bases in Threadsnake`. CPython has no
+such limit. Not pinned by the oracle (a test would need 64 classes).
+
+## A few attributes T4 doesn't build
+
+An exception's `with_traceback()` (its `__traceback__` is None anyway),
+and a builtin type's `__mro__` and `__bases__` (`int.__mro__`,
+`list.__bases__`: a builtin type has `__name__` alone) are
+AttributeErrors. A class's own `__mro__` and `__bases__` work, builtin
+bases in them included. Pinned by `tests/threadsnake/exc_missing_dev.py`.
+
+## A builtin type can't be a base
+
+`class L(list)`, and the same for `dict`, `str`, `int`, `tuple`, `set`,
+`frozenset`, `enumerate`, `zip`, `reversed`, `type`, `staticmethod`,
+`classmethod`, `property` and `super`, is `TypeError: Threadsnake can't
+subclass the builtin type 'list'` (as is `type('L', (list,), {})`, and
+such a builtin among several bases). CPython makes these classes. A
+subclass's dunders would have to reach every native path of its type
+(#6 Q1). The types CPython won't subclass either (`bool`, `range`,
+`slice`, `NoneType`, the iterators ...) are refused in its words, `type
+'bool' is not an acceptable base type`. `object` and the exception
+classes are bases as in CPython (U15). Pinned by
+`tests/threadsnake/builtin_base_dev.py`.
+
+## A class whose base isn't a class: a different message
+
+`class S(1): pass` and `type('X', (1,), {})` are TypeErrors in both, but
+CPython's words come from looking for a metaclass ("metaclass conflict:
+..." or "int() takes at most 2 arguments"), and Threadsnake, which has
+no metaclasses, says `TypeError: bases must be classes`. Wording only;
+not pinned by the oracle.
+
+## super() takes no arguments or two
+
+`super()` and `super(C, x)` work as CPython's. `super(C)` alone (an
+unbound super object, used through descriptors) is `TypeError: super()
+takes no arguments or two in Threadsnake`. Not pinned by the oracle.
+
+## A property's functions are Python functions
+
+`property(fget, fset, fdel, doc)`, by position or by keyword, works, and
+so do `@property` and its `setter`, `getter` and `deleter`. A property's
+functions must be Python functions (a builtin as a getter is a
+TypeError). Not pinned by the oracle.
+
+## A class's `__dict__` is a snapshot
+
+`C.__dict__` and `vars(C)` give a new dict holding the class's namespace
+as it is then. CPython's is a live, read-only `mappingproxy`: in
+Threadsnake writing to it changes nothing in the class, a later class
+attribute doesn't show in it, and `type(C.__dict__)` is `dict`. Reads
+and `in` work as CPython's (its keys besides the class body's differ:
+CPython adds `__dict__`, `__weakref__` and others). `vars()` with no
+argument (the locals) is `TypeError: vars() needs an argument in
+Threadsnake`, and `vars()` of anything but a class or an instance is
+CPython's "must have __dict__ attribute" TypeError. Pinned by
+`tests/threadsnake/class_dict_snapshot.py`.
+
+## A dunder is a Python function
+
+An operator meeting an instance runs the dunder its class has (`__add__`,
+`__radd__`, `__iadd__`, `__neg__` ...) when that is a Python function (a
+`def` or a lambda), as CPython does. Anything else there (a builtin such
+as `__add__ = len`, a staticmethod, a bound method) is `TypeError: a
+dunder must be a Python function in Threadsnake`; CPython runs it through
+the descriptor protocol. Pinned by `tests/threadsnake/dunder_func_dev.py`.
+
+## A builtin type's dunders aren't its methods
+
+`d.__setitem__(k, v)`, `d.__getitem__(k)`, `(1).__add__(2)` and the like
+call a builtin type's dunder as a method in CPython. Threadsnake's
+builtin types have no such attributes: `AttributeError: 'dict' object has
+no attribute '__setitem__'`. The operators themselves (`d[k] = v`, `1 +
+2`) and a class's own dunders work (#37). Pinned by
+`tests/threadsnake/builtin_dunder_dev.py`.
+
+## An exception's text prints an instance natively
+
+An exception's text never runs a frame (#5.3, #7.2). An instance among
+its args prints there as `<__main__.P object at 0x...>`, whatever
+`__str__` or `__repr__` its class has. That covers `str(e)`, `print(e)`,
+an uncaught exception's line, a pause's RESULT and a KeyError's key.
+CPython runs them. Pinned by `tests/threadsnake/exc_text_inst_dev.py`.
+
+## An exception of a class's own runs only some of its class
+
+`class E(ValueError)` and the like work as CPython's (U15): `except`,
+`isinstance`, `issubclass`, `__mro__`, `args`, `super().__init__(...)`,
+attributes set on it, its methods, `raise E` (its `__init__` runs), and
+every dunder an instance's class can have. What differs:
+
+- An uncaught one's line, and a Pythia pause's message, print its args
+  as BaseException's `str()` does, never its class's `__str__` (#5.3:
+  no frame runs mid-unwind). CPython runs it.
+- An exception's own fields (`args`, `__context__`, `__cause__`,
+  `__traceback__`, `__suppress_context__`) can't be set or deleted:
+  `AttributeError: Threadsnake can't set or delete an exception's
+  'args'`. Any other attribute (`value` too) goes in its dict, as
+  CPython's.
+- A generator's `throw(E)`, and Pythia's `raise N E`, E a class with an
+  `__init__` of its own, is `TypeError: Threadsnake takes C() here, not
+  C, when C has an __init__ of its own`; `throw(E())` works (a native
+  call can't run that `__init__`; `raise E` in a program does).
+
+Bases CPython refuses for their layouts (`class E(OSError, StopIteration)`)
+are accepted. Pinned by `tests/threadsnake/exc_class_dev.py`.
+
+## A sort that raises leaves the list as it was
+
+`list.sort()` sorts a copy and writes it back at the end (which is what
+lets T4 run it again in bytecode when an instance's `__lt__` must run),
+so a `__lt__` that raises part-way leaves the list unchanged. CPython
+sorts in place and leaves it partly sorted, which Python's documentation
+allows ("likely be left in a partially modified state", #52). And
+`min()`, `max()` and `sum()` given a native iterator take all of it
+first (as `sorted()` does in CPython, #51.1), so an `__lt__` that changes
+the dict being iterated doesn't stop them with CPython's "changed size
+during iteration". Only an iterator over a list, tuple, dict, set or view
+(or their reversed forms) is taken first; over an `enumerate()` or
+`zip()` whose items' `__lt__` or `__add__` must run, they are
+`SystemError: a Python frame is needed ...` (a range's or a str's never
+holds an instance, and stays native). Pinned by `tests/threadsnake/sort_raise_dev.py`.
+
+## print over 65,516 characters isn't restartable from there
+
+`print` builds what it prints in the capture first, so an instance whose
+`__str__` or `__repr__` must run sends the whole call to bytecode before
+anything shows (U9). When the capture fills (65,516 characters), what is
+in it is written out, and from there an instance that needs a frame is
+`SystemError: a Python frame is needed outside a restartable operation`.
+CPython prints it all. Pinned by
+`print_writes_out_a_full_capture_then_cant_restart` in
+`tests/threadsnake_oracle.rs`.
+
+## Dunders native code can't call yet (the dispatch table's NOPL lines)
+
+Native work that meets an instance either sends its operation to
+bytecode, where the dunder runs (U12: `==`, `<` and the rest, `in`,
+`list.index`, `.count`, `.remove` over containers holding instances; U13:
+`sorted()`, `list.sort()`, `min()`, `max()`, `sum()`; U14: `hash()`, and
+a dict's and a set's operations, displays and comprehensions), or is
+listed in
+`src/rom.rs` `every_path_to_an_instance_exit_is_in_the_dispatch_table`
+under one of these lines. CPython calls the dunder in every case.
+
+- (NOPL hash) A dict's view in a set operator (`d.keys() & s`,
+  `d.items() | s`, `d.keys() == s` ...) with an instance whose class has
+  `__hash__`, `type(name, bases, ns)` whose `ns` holds one where a name's
+  hash meets it (`__module__`'s, say), and `isdisjoint()`/`issuperset()` given an iterator of
+  them (they may stop part-way, so the call can't be taken again): the
+  SystemError. Every other way a dict or set
+  takes such a key runs its `__hash__` and `__eq__` as CPython's (U14).
+- (NOPL method call) A list's `sort()`, `index()`, `count()`, `remove()`
+  and a dict's or set's methods meet an instance's dunder in bytecode
+  when called as `x.m(...)` or `list.m(x, ...)`: the prelude takes that
+  call again. Through a bound method object (`f = l.sort; f()`) or with
+  `**opts` they are the SystemError (#51.2). Pinned by
+  `tests/threadsnake/method_call_dev.py`.
+- (NOPL argument truth) The truth of a keyword argument that is an
+  instance whose class has `__bool__` or `__len__` (`zip()`'s `strict=`,
+  `str.splitlines()`'s `keepends`): the SystemError, loud rather than a
+  wrong answer. (A sort's `reverse=` runs in bytecode, U13.)
+- (NOPL result truth) A dunder's answer taken as a truth, when it is such
+  an instance: `__contains__`'s for `in`, `__eq__`'s for a `!=` made
+  from it, and `__exit__`'s for an exception in a `with` (U16): the
+  SystemError.
+
+Pinned by `tests/threadsnake/nopl_hash_dev.py` and
+`tests/threadsnake/nopl_truth_dev.py`.
+
+## setattr() interns the name it's given
+
+`setattr` makes the str it's given a name (as the compiler does for
+`x.name = v`), so each distinct attribute name a program sets at run time
+takes a place among the 1,024 names ("At most 1024 names" above).
+`getattr`, `hasattr` and `delattr` only look the name up (#28.4). A
+str no program has spelled is still found as a key in an instance's own
+dict (read or deleted there, not interned) or a class's namespace (one
+`type(name, bases, dict)` put there: interned when first met), as in
+CPython (#35). An empty name is an
+AttributeError for all four. CPython has no such table. Not pinned by the
+oracle (a test would need a thousand names).
 
 ## Not pinned by the oracle (the REPL, not the language)
 

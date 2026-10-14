@@ -33,12 +33,22 @@ fc_hd_set: LEAF_HD_SET
 
 ; Note in the restart record that builtin A, about to iterate t0, can be
 ; run again from the start: only when t0 is a builtin container that
-; iterates afresh each time (rs_rerun). Anything else (an iterator, and
-; whatever later tiers add) is rs_clear, so a frame needed there is a
-; loud SystemError rather than a rerun that has lost items.
-; Entry A16 I16; exit A16 I16. A, X, p2 clobbered.
+; iterates afresh each time (rs_rerun). A native iterator given to one
+; that takes all of it anyway (sorted(), min(), max(), sum(), dict(),
+; set(), frozenset(), dict.fromkeys()) is drained first (bi_drain), CPython's
+; sorted() exactly (#51.1). Anything else (an iterator any() or all()
+; may leave partly taken, an instance's, arguments in a tuple: CALL_EX's)
+; is rs_clear, so a frame needed there is a loud SystemError rather than
+; a rerun that has lost items.
+; Entry A16 I16; exit A16 I16. A, X, Y, t1, t2, p0, p1, p2 clobbered.
 bi_rs:  pha
-        jsl ts_type_l
+        cmp #BI_ANY             ; any(), all(): never drained
+        beq @t0
+        cmp #BI_ALL
+        beq @t0
+        ldx #0
+        jsr bi_drain
+@t0:    jsl ts_type_l
         cmp #TY_N
         bcs @no
         tax
@@ -56,10 +66,71 @@ bi_rs_set:
         ldx #2
         jsl rs_set_l
         rts
+; The argument t0, X bytes into bi_args (0: the first; a method's self
+; is 0), a native iterator over what can hold an instance (bd_kinds),
+; drained into a list that takes its place there (t0 = it): a builtin or
+; method that takes all of it anyway can then be run again (#51.1, U14b).
+; Not a range's or a str's (no instance there, and sum(iter(range(n)))
+; stays O(1) in memory), nor an enumerate's or zip's, nor an instance's
+; (it needs frames), nor arguments in CALL_EX's tuple (not the stack's).
+; Entry A16 I16; exit A16 I16. A, X, Y, t1, t2, p0, p1, p2 clobbered.
+bi_drain:
+        jsl ts_type_l
+        cmp #TY_ITER
+        bne @x
+        ldy #4                  ; only one over what can hold an instance
+        lda [t0],y              ; (a range's, a str's: never one, and a
+        asl a                   ; list of them could be huge; an
+        tay                     ; instance's: it needs frames; the kind
+        cpy #IT_N*2             ; raw, as it_new puts it)
+        bcs @x
+        lda bd_kinds,y
+        beq @x
+        lda f:bi_base           ; its arguments not on the stack: no
+        clc
+        adc #4
+        cmp bi_args
+        bne @x
+        phx
+        lda #0                  ; the list
+        jsl ls_new_l
+        jsr fc_hold
+        lda t0
+        sta t1
+        lda t0+2
+        sta t1+2
+        lda p0
+        sta p1
+        lda p0+2
+        sta p1+2
+        jsl ls_extend_l
+        ply                     ; in the iterator's place
+        lda p1
+        sta t0
+        sta [bi_args],y
+        iny
+        iny
+        lda p1+2
+        sta t0+2
+        sta [bi_args],y
+        jmp fc_drop
+@x:     rts
+
+; Per iterator kind (IT_*): nonzero when bi_drain takes it: a list's,
+; tuple's, dict's, set's, view's, and their reversed forms.
+bd_kinds:
+        .word 0, 1, 1, 0, 1, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 0, 0
+        .assert * - bd_kinds = IT_N * 2, "an iterator kind without its drain flag"
+        .assert IT_RANGE = 0 && IT_STR = 3 && IT_ENUM = 8 && IT_ZIP = 9 && IT_GEN = 15 && IT_INST = 16, "bd_kinds' order"
+
 ; Per heap type: 1 when iterating it starts afresh each time (str, range,
 ; list, tuple, dict, set, frozenset, a dict's view).
 rs_rerun:
         .byte 0, 1, 0, 0, 0, 1, 0, 1, 0, 1, 0, 1, 1, 1, 0, 0, 1, 0, 0, 0
+        .byte 0                 ; TY_CLASS
+        .byte 0                 ; TY_INST
+        .byte 0                 ; TY_SUPER
+        .byte 0                 ; TY_DESCR
         .assert * - rs_rerun = TY_N, "a heap type without its rerun flag"
         .assert TY_STR = 1, "rs_rerun's order"
         .assert TY_RANGE = 5, "rs_rerun's order"
@@ -93,6 +164,7 @@ IN_D       = 2              ; it_natv: as its d cell says
 ; Per iterator kind: 1 native, 0 not, IN_D by the d cell (enumerate, zip).
 it_natv:
         .byte 1, 1, 1, 1, 1, 1, 1, 1, IN_D, IN_D, 1, 1, 1, 1, 1, 0
+        .byte 0                 ; IT_INST
         .assert * - it_natv = IT_N, "an iterator kind without its native flag"
         .assert IT_ENUM = 8, "it_natv's order"
         .assert IT_ZIP = 9, "it_natv's order"
@@ -192,12 +264,20 @@ bi_reversed:
         beq @dict
         cmp #TY_VIEW
         beq @view
-        lda t0
+        cmp #TY_INST            ; an instance: __reversed__, or __len__ and
+        beq @inst               ; __getitem__ (dunders.s, #45.2); an
+        cmp #TY_EXC             ; exception: dn_reversed asks its class
+        bne @nrev
+@inst:
+        jsr dn_reversed
+        bcc @nrev
+        rts
+@nrev:  lda t0
         sta err_a
         lda t0+2
         sta err_a+2
-        ldx #e_notrev & $FFFF
-        jml ts_raise_l
+        ldx #ec_notrev & $FFFF
+        jml ts_raise_fc_l
 @str:   ldy #4                  ; a str: its length
         lda [t0],y
         bra @len
@@ -400,8 +480,8 @@ bi_enumerate:
         jsr en_kw
         lda bi_argc
         bne @arg
-        ldx #e_enumarg & $FFFF
-        jml ts_raise_l
+        ldx #ec_enumarg & $FFFF
+        jml ts_raise_fc_l
 @arg:   lda #$0001              ; the start: 0, or the second argument,
         sta t2                  ; or start=
         stz t2+2
@@ -466,8 +546,8 @@ en_kw:  lda f:bi_kwt
         iny
         bra @l
 @bad:   sta err_n
-        ldx #e_enumkw & $FFFF
-        jml ts_raise_l
+        ldx #ec_enumkw & $FFFF
+        jml ts_raise_fc_l
 @x:     rts
 
 ; ---- zip ---------------------------------------------------------------------
@@ -479,8 +559,8 @@ bi_zip:
         cmp #2
         bcc @kw
         sta err_n
-        ldx #e_zipkw & $FFFF
-        jml ts_raise_l
+        ldx #ec_zipkw & $FFFF
+        jml ts_raise_fc_l
 @kw:    ldx #kw_zip & $FFFF
         jsl kw_only_l
         lda #C_FALSE
@@ -606,8 +686,8 @@ mm_go:  pha                     ; 3,s: the comparison
         cmp #3
         bcc @kwn
         sta err_n
-        ldx #e_mmkw & $FFFF
-        jml ts_raise_l
+        ldx #ec_mmkw & $FFFF
+        jml ts_raise_fc_l
 @kwn:   ldx #kw_mm & $FFFF
         jsl kw_only_l
         jsl bi_key_l
@@ -617,8 +697,8 @@ mm_go:  pha                     ; 3,s: the comparison
         lda #MT_FIRST+J_DEFAULT
         jsl kw_get_l
         bcc @args
-        ldx #e_mmdefault & $FFFF
-        jml ts_raise_l
+        ldx #ec_mmdefault & $FFFF
+        jml ts_raise_fc_l
 @args:  lda bi_argc             ; (a tuple of them, iterated)
         jsl tp_new_l
         lda bi_argc
@@ -716,8 +796,8 @@ mm_go:  pha                     ; 3,s: the comparison
         lda t0+2
         sta r0+2
         bra @x
-@none:  ldx #e_mmempty & $FFFF
-        jml ts_raise_l
+@none:  ldx #ec_mmempty & $FFFF
+        jml ts_raise_fc_l
 
 ; A = BI_MIN for the comparison A = B_LT, else BI_MAX.
 ; Entry A16 I16; exit A16 I16.
@@ -816,8 +896,8 @@ bi_sum:
         lda bi_argc
         bne @some
         sta err_n
-        ldx #e_sumargs & $FFFF
-        jml ts_raise_l
+        ldx #ec_sumargs & $FFFF
+        jml ts_raise_fc_l
 @some:  lda #2
         jsl bi_atmost_l
         ldx #kw_sum & $FFFF
@@ -835,8 +915,8 @@ bi_sum:
         jsl kw_get_l
 @st:    jsr fc_str_t0
         bcc @nstr
-        ldx #e_sumstr & $FFFF
-        jml ts_raise_l
+        ldx #ec_sumstr & $FFFF
+        jml ts_raise_fc_l
 @nstr:  lda t0+2
         pha
         lda t0
@@ -879,6 +959,7 @@ aa_go:  pha                     ; 1,s: 0 any, 1 all
         clc
         adc #BI_ANY
         jsr bi_rs
+        .assert BI_ALL = BI_ANY + 1, "aa_go's record: BI_ANY, BI_ALL"
         jsl it_hold_l
 @l:     lda #0
         jsl hd_next_l
@@ -916,6 +997,8 @@ aa_go:  pha                     ; 1,s: 0 any, 1 all
 ; listobject.c). The sort runs over item indices (srt_kp: the keys); it
 ; only reads until the items are written (restartable).
 bi_keysort:
+        lda #BI_KEYSORT         ; an instance's __lt__: the call again as
+        jsr bi_rs_set           ; prelude.s <ksort> (U13)
         lda #2                  ; srt_kp = the keys' cells
         jsr fc_arg
         jsl ts_type_l
@@ -1093,8 +1176,8 @@ bi_detach:
         bne @x
         txa
         beq @x
-        ldx #e_sortmod & $FFFF
-        jml ts_raise_l
+        ldx #ec_sortmod & $FFFF
+        jml ts_raise_fc_l
 @x:     jsl ret_none_l
         rts
 
@@ -1108,8 +1191,8 @@ bi_mmempty:
         bne @n
         lda #KW_N+BI_MAX
 @n:     sta err_name
-        ldx #e_mmempty & $FFFF
-        jml ts_raise_l
+        ldx #ec_mmempty & $FFFF
+        jml ts_raise_fc_l
 
 ; <prelude>(sorted, sort, minmax): prelude.s's functions, kept (roots).
 bi_prelude:

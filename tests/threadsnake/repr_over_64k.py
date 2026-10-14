@@ -1,7 +1,11 @@
-# A repr is built whole, at most 64 KB (one str): past that MemoryError,
-# with nothing of it printed. CPython prints it.
+# repr() and str() build one str, at most 64 KB: past that MemoryError.
+# CPython makes it. (print writes out what fills its capture, so a print
+# that long shows whole: T4 U9.)
 # iigs: start
 # iigs: MemoryError
 x = "y" * 30000
 print("start")
-print([x, x, x])
+try:
+    print(len(repr([x, x, x])))
+except MemoryError:
+    print("MemoryError")

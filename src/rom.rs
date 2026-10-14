@@ -41,6 +41,9 @@ rom_files!(
     "threadsnake/iters_fc.s",
     "threadsnake/exc.s",
     "threadsnake/pause.s",
+    "threadsnake/classes.s",
+    "threadsnake/dunders.s",
+    "threadsnake/messages_fc.s",
     "threadsnake/seam_fd.s",
     // bank $FD
     "threadsnake/lexer.s",
@@ -224,6 +227,10 @@ mod tests {
         let mut bad = Vec::new();
         for (name, text) in FILES.iter().filter(|(n, _)| n.starts_with("threadsnake/")) {
             let mut bank = None;
+            // (#13) the last immediate X got: an ec_* message is $FC's, read
+            // only by ts_raise_fc_l and ts_puts_fc; an e_* (or s_*) is
+            // $FE's, read by the rest
+            let mut last_x = String::new();
             for (n, raw) in text.lines().enumerate() {
                 let code = raw.split(';').next().unwrap().trim();
                 if let Some(org) = code.strip_prefix(".org") {
@@ -242,6 +249,24 @@ mod tests {
                 // THUNK thunk, entry (defs.s): the thunk is this bank's, the
                 // entry another's, called long.
                 let operand = if mn == "thunk" { operand.split(',').next().unwrap() } else { operand };
+                if mn == "ldx" {
+                    last_x = operand.trim_start_matches('#').to_string();
+                }
+                if ["jml", "jsl", "jmp", "jsr"].contains(&mn.as_str()) {
+                    let fc_reader = ["ts_raise_fc_l", "ts_raise_fc", "ts_puts_fc"].contains(&operand);
+                    let fe_reader = ["ts_raise_l", "ts_raise", "ts_puts_l", "ts_puts"].contains(&operand);
+                    let ec = last_x.starts_with("ec_");
+                    if (fc_reader && !ec) || (fe_reader && ec) {
+                        bad.push(format!("{name}:{}: {}  (the message {last_x} read from the wrong bank)", n + 1, raw.trim()));
+                    }
+                    last_x.clear();
+                }
+                if let Some(msg) = operand.strip_prefix('#').filter(|o| o.starts_with("ec_")) {
+                    let id: String = msg.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                    if label_bank(&id) != Some(0xFC) {
+                        bad.push(format!("{name}:{}: {}  (an ec_ message is $FC's)", n + 1, raw.trim()));
+                    }
+                }
                 // ts_raise reads its message from $FE, whoever raises.
                 if let Some(msg) = operand.strip_prefix('#').filter(|o| o.starts_with("e_")) {
                     let id: String = msg.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
@@ -255,7 +280,7 @@ mod tests {
                 // long, are fine.)
                 if let (Some(imm), true) = (operand.strip_prefix('#'), ["ldx", "ldy"].contains(&mn.as_str())) {
                     for ident in imm.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|s| !s.is_empty()) {
-                        if label_bank(ident) == Some(0xFC) {
+                        if label_bank(ident) == Some(0xFC) && !ident.starts_with("ec_") {
                             bad.push(format!("{name}:{}: {}  (a $FC address in X or Y)", n + 1, raw.trim()));
                         }
                     }
@@ -278,20 +303,19 @@ mod tests {
         assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 
-    /// The compile never polls (mailbox #60): nothing in $FD, and nothing
-    /// the constant folder reaches (ts_fold_l, cp_set_fold), gets to
-    /// vm_poll. An agent's EXEC is compiled before py_inexec is set
-    /// (pythia.s pe_go), so a Ctrl-C taken there would be the driver's,
-    /// and inside folding fo_s would turn its raise into "not foldable".
-    /// The routines are a graph: a global label's jumps, calls, branches,
-    /// pushed addresses (pea, per) and `.word` entries, LONG and THUNK
-    /// veneers, and a fall into the next label. A raise ends a compile (it never comes back), so the
-    /// walk stops at ts_raise and ts_err_end.
-    #[test]
-    fn the_compile_never_polls() {
-        use std::collections::{HashMap, HashSet, VecDeque};
-        let img = assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF).unwrap();
+    /// Threadsnake's routines as a graph (the lints below): a global
+    /// label's jumps, calls, branches, pushed addresses (pea, per) and
+    /// `.word` entries, LONG and THUNK veneers, and a fall into the next
+    /// label; and, per label, every name its operands spell (`refs`).
+    struct TsGraph {
+        next: std::collections::HashMap<String, Vec<String>>,
+        refs: std::collections::HashMap<String, std::collections::HashSet<String>>,
+    }
+
+    fn ts_graph() -> TsGraph {
+        use std::collections::{HashMap, HashSet};
         let mut next: HashMap<String, Vec<String>> = HashMap::new();
+        let mut refs: HashMap<String, HashSet<String>> = HashMap::new();
         let ident = |s: &str| -> Vec<String> {
             s.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '@'))
                 .filter(|w| !w.is_empty() && !w.starts_with('@') && !w.starts_with(|c: char| c.is_ascii_digit()))
@@ -328,6 +352,7 @@ mod tests {
                     continue;
                 }
                 let Some(c) = &cur else { continue };
+                refs.entry(c.clone()).or_default().extend(ident(operand));
                 // (pea/per: an address pushed for an rts or rtl to go to, #69.)
         let jumps = ["jsr", "jsl", "jmp", "jml", "bra", "brl", "beq", "bne", "bcc", "bcs", "bmi", "bpl", "bvc", "bvs", "pea", "per"];
                 if jumps.contains(&mn.as_str()) || mn == ".word" {
@@ -338,7 +363,25 @@ mod tests {
                 }
             }
         }
-        let stop = ["ts_raise", "ts_raise_l", "ts_err_end", "ts_err_end_l"];
+        TsGraph { next, refs }
+    }
+
+    /// The compile never polls (mailbox #60): nothing in $FD, and nothing
+    /// the constant folder reaches (ts_fold_l, cp_set_fold), gets to
+    /// vm_poll. An agent's EXEC is compiled before py_inexec is set
+    /// (pythia.s pe_go), so a Ctrl-C taken there would be the driver's,
+    /// and inside folding fo_s would turn its raise into "not foldable".
+    /// The routines are ts_graph's. A raise ends a compile (it never comes back), so the
+    /// walk stops at ts_raise and ts_err_end.
+    #[test]
+    fn the_compile_never_polls() {
+        use std::collections::{HashMap, HashSet, VecDeque};
+        let img = assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF).unwrap();
+        let next = ts_graph().next;
+        // (A raise ends the compile, by any of its entries: the message it
+        // prints can't need a frame, TSF_ERRMSG, though the graph can't
+        // tell: T4 U9's dn_prinst.)
+        let stop = ["ts_raise", "ts_raise_l", "ts_raise_fc", "ts_raise_fc_l", "ts_raise_m", "ts_err_end", "ts_err_end_l"];
         let mut roots: Vec<String> = img.symbols.iter()
             .filter(|(k, v)| **v >> 16 == 0xFD && !k.starts_with('@') && next.contains_key(k.as_str()))
             .map(|(k, _)| k.clone()).collect();
@@ -371,6 +414,249 @@ mod tests {
         assert!(seen.contains("ts_binary") || seen.contains("int_add"), "the walk reached the folder's routines");
     }
 
+    /// The dispatch table (mailbox #7.1, #8 Root 2): every opcode, builtin
+    /// and method (vm_ops, bi_table, mt_tab) that reaches an instance's
+    /// exit from native code says how it gets there. An exit is where a
+    /// choke point meets an instance: ts_eq's (dn_eqother), ts_cmp's
+    /// (dn_cmpother), ts_binary's arithmetic (dn_arother), ts_print_repr's
+    /// (dn_prinst), ts_truth's (dn_truth), ts_subscr's (dn_item); and
+    /// ts_hash, which calls no dunder yet (U14: every path to it is listed
+    /// now). Each
+    /// (root, exit) is one of:
+    /// - `PL_*`: the op again in bytecode, the prelude function named: a
+    ///   restart record (rs_set, then dunders.s dn_rtab) or a call the
+    ///   root makes itself (bool()'s <bool>);
+    /// - `FRK_*`: path 1, the dunder's frame pushed by the op, that kind;
+    /// - `NOPL tag`: not redirected, a deviation: docs/threadsnake-
+    ///   deviations.md names `(NOPL tag)`.
+    /// The lint checks that a root CAN record, not that every argument
+    /// type or call form does (an iterator any() may leave half taken,
+    /// list.sort(l): those are deviation lines and pins, #51).
+    /// A path found that the table lacks fails, and so does an entry the
+    /// graph no longer finds (a stale line hides the next one). The walk
+    /// is ts_graph's, stopping at a raise (its message prints an instance
+    /// natively, TSF_ERRMSG: U9's dn_prinst), at the dispatch tables (their
+    /// entries are roots of their own), and at the cuts below: each a place
+    /// the graph can't see that no instance gets through, with why.
+    #[test]
+    fn every_path_to_an_instance_exit_is_in_the_dispatch_table() {
+        use std::collections::{HashMap, HashSet, VecDeque};
+        let TsGraph { next, refs } = ts_graph();
+        let exits = [("eq", "dn_eqother"), ("repr", "dn_prinst"), ("truth", "dn_truth"), ("item", "dn_item"),
+            ("hash", "dn_hashinst"), ("order", "dn_cmpother"), ("arith", "dn_arother")];
+        let cuts: &[(&str, &str)] = &[
+            ("cl_dget", "a namespace's dict (a class's, an instance's): str keys; a key put through __dict__ meets one only on a hash collision, then loud (U14: re-read once instances hash)"),
+            ("cl_store_name", "the same: a class body's namespace"),
+            ("cl_delete_name", "the same"),
+            ("cl_fillcell", "the same: __classcell__ out of a class's namespace"),
+            ("cl_moddoc", "the same: __module__ and __doc__ into it"),
+            ("cl_dsnap", "the same: vars(C) copies str keys"),
+            ("fn_getattr", "a function's __dict__: str keys"),
+            ("ts_setattr", "an instance's __dict__: str keys; a key put through __dict__ meets one only on a hash collision, then loud (U14: re-read)"),
+            ("ts_delattr", "the same"),
+            ("hd_kwargs", "keyword arguments: str keys"),
+            ("vm_push", "a new frame: its own ops are roots, binding str keyword names"),
+            ("vm_bind", "the same"),
+            ("dn_pushgo", "path 1: the dunder's frame (its ops are roots)"),
+            ("vm_run", "a nested run: its ops are roots"),
+            ("ts_repl", "the same: the REPL (a pause, a session)"),
+            ("ex_unwind", "an exception's handler: bytecode; its text is ex_pstr's"),
+            ("ex_pstr", "an exception's text: native (py_brep), #5.3"),
+            ("ts_brepr", "native repr (py_brep): an instance as <C object>, #5.3"),
+            ("in_bad", "int()'s message prints the str it couldn't parse"),
+            ("cl_putname", "a class's name: a str"),
+            ("cl_puttype", "the same"),
+            ("cl_putcls", "the same"),
+            ("ex_putn", "the same: an exception's class's name (U15)"),
+            ("gn_load", "compiling the prelude: str names"),
+            ("gen_opcall", "the op already sent to bytecode"),
+            ("ts_frame_needed", "the exit itself: the record's op in bytecode (dn_redirect)"),
+        ];
+        let cut_edges: &[(&str, &str, &str)] = &[
+            ("gen_end", "ts_print_whole", "StopIteration's message (TSF_ERRMSG: dn_prinst prints natively)"),
+            ("ga_find", "ts_print_value_l", "AttributeError's message: str names (TSF_ERRMSG)"),
+            ("cx_add", "ht_find", "a keyword's name: str_t0 has checked it is a str"),
+            ("cx_add", "ts_print_repr", "TypeError's message: the str name (TSF_ERRMSG)"),
+            ("bi_objrepr", "bi_repr_l", "object.__repr__: pr_nofr (never the class's __repr__)"),
+            ("bi_excstr", "bi_str_l", "BaseException.__str__: pr_nofr (never the class's __str__, U15)"),
+            ("bi_delattr", "ht_del_l", "an instance's __dict__ by a str name"),
+            ("ht_put", "ht_add_h_l", "ht_noeq: <hfind> compared, the native add compares nothing"),
+            ("ht_delent", "ht_del_h_l", "ht_noeq: by its stored hash and itself, no __eq__"),
+            ("dm_popitem", "ht_del_h", "ht_noeq: by its stored hash and itself (CPython hashes nothing)"),
+            ("cx_add", "ts_hash", "a keyword's name: str_t0 has checked it is a str"),
+            ("cx_add", "ht_add", "the same, into the call's own keyword dict (str keys only)"),
+            ("op_set_consts", "ht_add", "a constant set display's items: constants, never instances"),
+            ("op_set_consts", "hs_add_entries", "the same"),
+            ("op_set_consts", "hs_update", "the same"),
+            ("sm_copy", "st_copy", "a set copied into an empty one: its stored hashes, inserted clean (ht_noeq)"),
+        ];
+        // (U14b's: a dict's many-key operations, displays, comprehensions)
+        const HMAP: &[&str] = &["op_build_map", "op_set_add", "op_map_add", "bi_dict", "bi_fromkeys", "dm_update",
+            "dm_copy"];
+        // (and a set's)
+        const HSET: &[&str] = &["op_build_set", "bi_set", "bi_frozenset", "sm_update", "sm_union", "sm_intersection",
+            "sm_difference", "sm_symdiff", "sm_issubset", "sm_issuperset", "sm_isdisjoint", "sm_intersection_update",
+            "sm_difference_update", "sm_symdiff_update"];
+        // (U14's single-key operations: <hop>)
+        const HOP: &[&str] = &["op_subscr", "op_store_subscr", "op_delete_subscr", "dm_get", "dm_pop",
+            "dm_setdefault", "sm_add", "sm_remove", "sm_discard"];
+        let table: &[(&str, &str, &[&str])] = &[
+            ("eq", "PL_BINOP", &["op_binary"]),
+            ("eq", "PL_LINDEX", &["sm_index"]),
+            ("eq", "PL_LCOUNT", &["sm_count"]),
+            ("eq", "PL_LREMOVE", &["lm_remove"]),
+            ("eq", "PL_SORTEDN", &["bxv_sorted"]),
+            ("eq", "PL_KSORT", &["bxv_keysort"]),
+            ("eq", "PL_LSORT", &["lm_sort"]),
+            ("eq", "PL_MIN", &["bxv_min"]),
+            ("eq", "PL_MAX", &["bxv_max"]),
+            ("eq", "PL_SUM", &["bxv_sum"]),
+            ("eq", "PL_HOP", HOP),
+            ("eq", "PL_HMAP", HMAP),
+            ("eq", "NOPL hash", &["bi_type"]),
+            ("eq", "PL_HSET", HSET),
+            ("order", "PL_BINOP", &["op_binary"]),
+            ("order", "PL_SORTEDN", &["bxv_sorted"]),
+            ("order", "PL_KSORT", &["bxv_keysort"]),
+            ("order", "PL_LSORT", &["lm_sort"]),
+            ("order", "PL_MIN", &["bxv_min"]),
+            ("order", "PL_MAX", &["bxv_max"]),
+            ("order", "PL_SUM", &["bxv_sum"]),
+            ("arith", "PL_BINOP", &["op_binary"]),
+            ("arith", "PL_SUM", &["bxv_sum"]),
+            // (the sorts' and min/max's ts_cmp is ts_binary's: the graph
+            // can't tell a compare never takes its arithmetic exit)
+            ("arith", "PL_SORTEDN", &["bxv_sorted"]),
+            ("arith", "PL_KSORT", &["bxv_keysort"]),
+            ("arith", "PL_LSORT", &["lm_sort"]),
+            ("arith", "PL_MIN", &["bxv_min"]),
+            ("arith", "PL_MAX", &["bxv_max"]),
+            ("repr", "PL_ECHO", &["op_print_expr"]),
+            ("repr", "PL_PRINT", &["bi_print"]),
+            ("repr", "PL_STRC", &["bi_str", "bi_repr", "bxv_objstr"]),
+            ("truth", "FRK_TRB1", &["op_not"]),
+            ("truth", "FRK_TRB3", &["op_pop_jump_if_false", "op_jump_if_false_or_pop", "op_jump_if_true_or_pop"]),
+            ("truth", "PL_ANY", &["bxv_any"]),
+            ("truth", "PL_ALL", &["bxv_all"]),
+            ("truth", "PL_BOOL", &["bi_tobool"]),
+            // a sort's reverse= (srt_kw, <keysort>'s rev): their records
+            ("truth", "PL_SORTEDN", &["bxv_sorted"]),
+            ("truth", "PL_KSORT", &["bxv_keysort"]),
+            ("truth", "PL_LSORT", &["lm_sort"]),
+            // dn_binret's: __contains__'s answer, the != made from __eq__'s
+            ("truth", "NOPL result truth", &["op_return"]),
+            // zip(strict=), splitlines()
+            ("truth", "NOPL argument truth", &["bxv_zip", "sxv_splitlines"]),
+            ("item", "FRK_GETI", &["op_subscr"]),
+            ("item", "FRK_SETI", &["op_store_subscr"]),
+            ("item", "FRK_DELI", &["op_delete_subscr"]),
+            ("hash", "PL_HMAP", HMAP),
+            ("hash", "NOPL hash", &["bi_type"]),
+            ("hash", "PL_HSET", HSET),
+            ("hash", "PL_HOP", HOP),
+            ("hash", "PL_HASH", &["bi_hash"]),
+            ("hash", "PL_BINOP", &["op_binary"]),
+            // (the records U12 and U13 made: their bytecode hashes as it goes)
+            ("hash", "PL_SORTEDN", &["bxv_sorted"]),
+            ("hash", "PL_KSORT", &["bxv_keysort"]),
+            ("hash", "PL_LSORT", &["lm_sort"]),
+            ("hash", "PL_MIN", &["bxv_min"]),
+            ("hash", "PL_MAX", &["bxv_max"]),
+            ("hash", "PL_SUM", &["bxv_sum"]),
+            ("hash", "PL_LINDEX", &["sm_index"]),
+            ("hash", "PL_LCOUNT", &["sm_count"]),
+            ("hash", "PL_LREMOVE", &["lm_remove"]),
+        ];
+        let deviations = include_str!("../docs/threadsnake-deviations.md");
+        let words = |t: &str| -> Vec<String> {
+            refs[t].iter().filter(|w| next.contains_key(*w) || refs.contains_key(*w)).cloned().collect()
+        };
+        let mut roots: Vec<String> = Vec::new();
+        for t in ["vm_ops", "bi_table", "mt_tab"] {
+            let mut w = words(t);
+            w.sort();
+            roots.extend(w.into_iter().filter(|w| !roots.contains(w) && !["vm_ops", "bi_table", "mt_tab"].contains(&w.as_str()))
+                .collect::<Vec<_>>());
+        }
+        assert!(roots.len() > 200, "the roots: {}", roots.len());
+        for (c, _) in cuts {
+            assert!(next.contains_key(*c), "the cut {c} is no routine");
+        }
+        for (a, b, _) in cut_edges {
+            assert!(next.get(*a).is_some_and(|n| n.iter().any(|x| x == b)), "the cut {a} -> {b} is no edge");
+        }
+        let stop: HashSet<&str> = ["ts_raise", "ts_raise_l", "ts_raise_fc", "ts_raise_fc_l", "ts_raise_m", "ts_err_end",
+            "ts_err_end_l", "vm_ops", "bi_table", "mt_tab"].into_iter().chain(cuts.iter().map(|c| c.0)).collect();
+        let mut found: HashMap<(String, &str), String> = HashMap::new();
+        let mut reached: HashMap<String, HashSet<String>> = HashMap::new();
+        for r in &roots {
+            let mut from: HashMap<String, String> = HashMap::new();
+            let mut seen: HashSet<String> = HashSet::from([r.clone()]);
+            let mut todo = VecDeque::from([r.clone()]);
+            while let Some(x) = todo.pop_front() {
+                if x != *r && stop.contains(x.as_str()) {
+                    continue;
+                }
+                for n in next.get(&x).into_iter().flatten() {
+                    if cut_edges.iter().any(|(a, b, _)| *a == x && b == n) {
+                        continue;
+                    }
+                    if seen.insert(n.clone()) {
+                        from.insert(n.clone(), x.clone());
+                        todo.push_back(n.clone());
+                    }
+                }
+            }
+            for (e, label) in exits {
+                if seen.contains(label) {
+                    let mut path = vec![label.to_string()];
+                    while let Some(p) = from.get(path.last().unwrap()) {
+                        path.push(p.clone());
+                    }
+                    path.reverse();
+                    found.insert((r.clone(), e), path.join(" -> "));
+                }
+            }
+            reached.insert(r.clone(), seen);
+        }
+        let mut listed: HashMap<(String, &str), &str> = HashMap::new();
+        for (e, how, rs) in table {
+            for r in *rs {
+                assert!(listed.insert((r.to_string(), *e), how).is_none(), "{r} ({e}) is in the table twice");
+            }
+        }
+        let mut missing: Vec<String> = found.iter().filter(|(k, _)| !listed.contains_key(*k))
+            .map(|((r, e), p)| format!("{r} ({e}): {p}")).collect();
+        missing.sort();
+        assert!(missing.is_empty(), "paths to an instance's exit the dispatch table lacks:\n{}", missing.join("\n"));
+        let mut stale: Vec<String> = listed.keys().filter(|k| !found.contains_key(*k)).map(|(r, e)| format!("{r} ({e})")).collect();
+        stale.sort();
+        assert!(stale.is_empty(), "table entries the graph no longer finds: {}", stale.join(", "));
+        // dn_rtab's pairs: the record's names (RS_METH + J_REMOVE ...) -> PL_*
+        let dunders = FILES.iter().find(|(n, _)| *n == "threadsnake/dunders.s").unwrap().1;
+        let rtab: Vec<(Vec<&str>, &str)> = dunders.split_once("\ndn_rtab:").unwrap().1.lines().skip(1)
+            .map_while(|l| l.trim().strip_prefix(".word "))
+            .map(|l| {
+                let (rec, pl) = l.split(';').next().unwrap().split_once(',').unwrap();
+                (rec.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|w| !w.is_empty() && !w.starts_with(|c: char| c.is_ascii_digit())).collect(),
+                    pl.split('+').next().unwrap().trim())
+            }).collect();
+        assert!(rtab.len() >= 10, "dn_rtab: {}", rtab.len());
+        for ((r, e), how) in &listed {
+            let seen = &reached[r];
+            let names = |w: &str| seen.iter().any(|l| refs.get(l).is_some_and(|f| f.contains(w)));
+            if let Some(tag) = how.strip_prefix("NOPL ") {
+                assert!(deviations.contains(&format!("(NOPL {tag})")), "{r} ({e}): no deviation line names (NOPL {tag})");
+            } else if how.starts_with("PL_") {
+                let by_record = (seen.contains("rs_set") || seen.contains("rs_set_l"))
+                    && rtab.iter().any(|(rec, pl)| pl == how && rec.iter().all(|w| names(w)));
+                assert!(by_record || names(how), "{r} ({e}): neither a restart record for {how} nor a call of it");
+            } else {
+                assert!(how.starts_with("FRK_") && names(how), "{r} ({e}): reaches no {how}");
+            }
+        }
+    }
+
     /// $FC's copies of $FE's leaf routines (strings.s fc_*) come from one
     /// source (defs.s LEAF_*): both instances assemble to the same bytes,
     /// up to the next label (mailbox #33).
@@ -389,6 +675,126 @@ mod tests {
             let (a, b) = (img.symbols[fe], img.symbols[fc]);
             assert_eq!((a >> 16, b >> 16), (0xFE, 0xFC), "{fe}, {fc}");
             assert_eq!(span(a), span(b), "{fe} and {fc}");
+        }
+    }
+
+    /// #56: an exception of a class's own is an instance at every gate,
+    /// and goes where an instance goes (#59.2). A `cmp #TY_INST` and a
+    /// `cmp #TY_EXC` within four lines of each other must send the two
+    /// types to the same place (the label a `beq` takes, or what follows
+    /// a `bne`), where the class is asked (dn_icls and the rest read
+    /// IN_CLASS, where EX_CLASS is); containers.s ty_inst's gates (`jsr
+    /// ty_inst`) do it by construction. Any other test of either type is
+    /// named here with why, and how many type tests it holds, so a new
+    /// gate in a named routine fails until it's routed or counted (U15b,
+    /// U16b, U18c).
+    #[test]
+    fn every_instance_gate_takes_an_exception() {
+        let named: &[(&str, usize, &str)] = &[
+            ("ty_inst", 3, "the predicate itself"),
+            ("ts_typecell", 2, "type(): TY_EXC is sent to the same @inst a few lines on"),
+            ("ts_typename", 1, "a class's own exception is named as an instance is (object), a cell's by ex_name_x"),
+            ("ts_print_value", 2, "TY_EXC has its own branch (exc.s ex_pval: the class asked for __str__)"),
+            ("ts_print_repr", 1, "TY_EXC has its own branch (exc.s ex_prval: the class asked for __repr__)"),
+            ("mt_data", 2, "TY_EXC has its own branch: ex_getattr's data fields, then cl_instattr, the instance's way"),
+            ("op_load_method", 1, "an exception's method: mt_data's TY_EXC branch binds it"),
+            ("cl_setattr", 2, "an exception's own fields first (ex_nofield), then the instance's cl_isetattr"),
+            ("cl_delattr", 2, "the same, then cl_idelattr"),
+            ("cl_call", 1, "the instance just made: an exception takes any arguments but keywords"),
+            ("cl_idict", 1, "an exception always has a dict, a builtin one's too"),
+            ("cl_puttype", 2, "a class's own exception is named as an instance is (the same @in)"),
+            ("ga_miss", 1, "hasattr's quick miss: an exception's own fields aren't in its dict, so it takes the prelude's way"),
+            ("dn_strof", 1, "str() of an exception: BaseException's __str__ stands before any __repr__"),
+            ("ex_methattr", 1, "BaseException's methods, for an exception alone"),
+            ("bi_excinit", 1, "BaseException.__init__'s self must be an exception"),
+            ("ex_inst", 1, "raise: an exception is raised as it is"),
+            ("gc_contents", 2, "marking: TY_EXC has its own branch (its cells, EX_CLASS to EX_FLAGS)"),
+        ];
+        // Where a type test sends its type: a beq's label, or what follows
+        // a bne (its label, or the line itself).
+        fn target(lines: &[&str], n: usize) -> Option<String> {
+            let code = |l: &str| l.split(';').next().unwrap().trim().to_string();
+            let next = code(lines.get(n + 1)?);
+            let next = next.split_once(':').map_or(next.as_str(), |(a, b)| if a.starts_with('@') { b.trim() } else { next.as_str() }).to_string();
+            if let Some(l) = next.strip_prefix("beq ") {
+                return Some(l.trim().to_string());
+            }
+            next.strip_prefix("bne ")?;
+            let after = lines.get(n + 2)?;
+            Some(match after.split_once(':') {
+                Some((a, _)) if !a.is_empty() && !a.starts_with(char::is_whitespace) => a.to_string(),
+                _ => format!("line {}", n + 3),
+            })
+        }
+        let mut bad = Vec::new();
+        let mut used: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        for (name, text) in FILES.iter().filter(|(n, _)| n.starts_with("threadsnake/")) {
+            let lines: Vec<&str> = text.lines().collect();
+            let code = |l: &str| l.split(';').next().unwrap().to_string();
+            let mut label = "";
+            for (n, l) in lines.iter().enumerate() {
+                if let Some((lab, _)) = l.split_once(':') {
+                    if !lab.is_empty() && lab.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                        label = lab;
+                    }
+                }
+                let (me, other) = if code(l).contains("cmp #TY_INST") {
+                    ("cmp #TY_INST", "cmp #TY_EXC")
+                } else if code(l).contains("cmp #TY_EXC") {
+                    ("cmp #TY_EXC", "cmp #TY_INST")
+                } else {
+                    continue;
+                };
+                if named.iter().any(|(g, _, _)| *g == label) {
+                    *used.entry(label).or_default() += 1;
+                    continue;
+                }
+                let mine = target(&lines, n);
+                let routed = (n.saturating_sub(4)..(n + 5).min(lines.len()))
+                    .filter(|&k| code(lines[k]).contains(other))
+                    .any(|k| mine.is_some() && target(&lines, k) == mine);
+                if !routed {
+                    bad.push(format!("{name}:{}: {me} in {label}", n + 1));
+                }
+            }
+        }
+        for (g, n, _) in named {
+            assert_eq!(used.get(g).copied().unwrap_or(0), *n, "{g}: its count of type tests changed: route the new one, or count it with its reason");
+        }
+        assert!(bad.is_empty(), "type tests that don't send an exception of a class's own where an instance goes (#56, #59.2):\n{}", bad.join("\n"));
+    }
+
+    /// dunders.s cn_strs (#58.2): every slot is a str object a lookup can
+    /// use as it is: TY_STR, its NS_SIZE, a length the characters fill
+    /// exactly (none 0 within it, only 0 after it), 4-aligned.
+    #[test]
+    fn the_rom_name_strs_are_whole() {
+        let img = assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF).unwrap();
+        let at = |a: u32| img.bytes[(a - ROM_BASE) as usize];
+        let (base, size) = (img.symbols["cn_strs"], img.symbols["NS_SIZE"]);
+        let n = img.symbols["CN_N"] + img.symbols["DN_N"];
+        assert_eq!(base % 4, 0, "cn_strs isn't 4-aligned");
+        for i in 0..n {
+            let s = base + i * size;
+            assert_eq!((at(s) as u32, at(s + 1)), (img.symbols["TY_STR"], 0), "slot {i}: not an unmarked str");
+            assert_eq!(at(s + 2) as u32 | (at(s + 3) as u32) << 8, size, "slot {i}: its size");
+            let len = at(s + 4) as u32 | (at(s + 5) as u32) << 8;
+            assert!((1..=size - 6).contains(&len), "slot {i}: length {len}");
+            assert!((0..len).all(|k| at(s + 6 + k) != 0), "slot {i}: a 0 within its length");
+            assert!((len..size - 6).all(|k| at(s + 6 + k) == 0), "slot {i}: characters past its length");
+        }
+    }
+
+    /// exc.s ex_kids marks exactly the exception classes ex_parent names
+    /// as a base: ex_isa compares, without a walk, against one it doesn't
+    /// mark (U15).
+    #[test]
+    fn ex_kids_marks_every_base() {
+        let img = assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF).unwrap();
+        let at = |a: u32| img.bytes[(a - ROM_BASE) as usize] as u32;
+        let (parent, kids, n) = (img.symbols["ex_parent"], img.symbols["ex_kids"], img.symbols["EX_N"]);
+        for c in 0..n {
+            assert_eq!(at(kids + c) == 1, (0..n).any(|d| at(parent + d) == c), "exception class {c}");
         }
     }
 
@@ -766,7 +1172,9 @@ mod tests {
         // CPython allows 200 open brackets at once.
         let deep = |n: usize| format!("x = {}1{}\nprint(x)\n", "(".repeat(n), ")".repeat(n));
         r.load_program(&deep(200)).unwrap();
-        assert_eq!(r.exec("run()", 300).unwrap().text, "1\n");
+        // (a budget, not a measure: 298-301 frames after the recursion
+        // above since T4's FR_KIND, #17)
+        assert_eq!(r.exec("run()", 340).unwrap().text, "1\n");
         r.load_program(&deep(201)).unwrap();
         assert_eq!(r.exec("run()", 300).unwrap().text, "SyntaxError: too many nested parentheses\n");
         assert_eq!(r.exec("3*3", 100).unwrap().text, "9\n");
@@ -829,6 +1237,122 @@ mod tests {
         assert!(fits.len() <= 253);
         assert_eq!(r.exec(&fits, 600).unwrap().text, "");
         assert_eq!(r.exec("x", 100).unwrap().text, "125\n");
+    }
+
+    /// T4 U1: at >>> and ..., Up ($0B, KEYIN's $8B) recalls the lines
+    /// entered before, newest first, the last 10 kept; an Up past the
+    /// oldest stays on it; Down ($0A) goes forward, to an empty line past
+    /// the newest.
+    #[test]
+    fn repl_history_recalls_the_last_ten_lines_newest_first() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        for n in 1..=12 {
+            assert_eq!(r.exec(&n.to_string(), 100).unwrap().text, format!("{n}\n"));
+        }
+        assert_eq!(r.exec("\x0B", 100).unwrap().text, "12\n");
+        assert_eq!(r.exec(&"\x0B".repeat(10), 200).unwrap().text, "3\n");
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        for n in 1..=12 {
+            r.exec(&n.to_string(), 100).unwrap();
+        }
+        assert_eq!(r.exec(&"\x0B".repeat(11), 200).unwrap().text, "3\n", "an 11th Up stays on the oldest");
+        assert_eq!(r.exec("\x0B\x0B\x0B\x0A", 100).unwrap().text, "12\n"); // (3, 12, 11, then 12)
+        assert_eq!(r.exec("\x0B\x0A", 100).unwrap().text, "", "Down past the newest: an empty line");
+        assert_eq!(r.exec("\x0A\x0A2", 100).unwrap().text, "2\n", "Down at the new line does nothing");
+    }
+
+    /// A recalled line can be edited before Return, and runs as edited; the
+    /// screen shows only it, even over a longer line that wrapped.
+    #[test]
+    fn an_edited_recall_runs_as_edited() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        assert_eq!(r.exec("12", 100).unwrap().text, "12\n");
+        assert_eq!(r.exec("\x0B+1", 100).unwrap().text, "13\n");
+        assert_eq!(r.exec("\x0B\x08\x08\x08\x087", 100).unwrap().text, "7\n");
+        let long = format!("{}1", "1+".repeat(30)); // 61 characters: it wraps
+        assert_eq!(r.exec(&long, 200).unwrap().text, "31\n");
+        assert_eq!(r.exec("2", 100).unwrap().text, "2\n");
+        for k in [0x0B, 0x0B, 0x0A] {
+            r.press(k);
+        }
+        r.frames(20);
+        let s = crate::threadsnake::screen(&r.m);
+        let at = s.iter().rposition(|l| l.starts_with(">>> ")).unwrap();
+        assert_eq!(s[at].trim_end().trim_end_matches('`'), ">>> 2", "(` is the cursor) {s:#?}");
+        assert!(s[at + 1..].iter().all(|l| l.trim().is_empty()), "the long line's tail is erased: {s:#?}");
+        r.press(0x0B);
+        r.frames(10);
+        let s = crate::threadsnake::screen(&r.m);
+        let at = s.iter().rposition(|l| l.starts_with(">>> ")).unwrap();
+        assert_eq!(format!("{}{}", s[at], s[at + 1]).trim_end().trim_end_matches('`'), format!(">>> {long}"), "{s:#?}");
+        assert_eq!(r.exec("", 200).unwrap().text, "31\n");
+    }
+
+    /// Blank lines and immediate repeats aren't stored; a block's lines are
+    /// recalled one at a time; the ring survives an error and a Ctrl-C.
+    #[test]
+    fn history_survives_an_error_and_ctrl_c() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.exec("5", 100).unwrap();
+        r.exec("   ", 100).unwrap();
+        r.exec("5", 100).unwrap();
+        r.exec("6", 100).unwrap();
+        assert_eq!(r.exec("\x0B\x0B\x0B", 100).unwrap().text, "5\n");
+        assert_eq!(r.exec("1//0", 100).unwrap().text, "ZeroDivisionError: integer division or modulo by zero\n");
+        r.load_program("while True:\n    pass\n").unwrap();
+        for c in b"run()\r" {
+            r.press(*c);
+        }
+        r.frames(30);
+        r.press(3);
+        // (run(), 1//0, then 5)
+        assert_eq!(r.exec("\x0B\x0B\x0B", 100).unwrap().text, "KeyboardInterrupt\n>>> 5\n");
+        r.type_line("def f():");
+        r.type_line("    return 7");
+        assert_eq!(r.exec("", 100).unwrap().text, "... ... ", "(the block's prompts)");
+        assert_eq!(r.exec("\x0B", 100).unwrap().text, "IndentationError: unexpected indent\n", "a block's last line, alone");
+        r.type_line("\x0B\x0B"); // def f(): (the repeat wasn't stored)
+        r.type_line("\x0B\x0B"); // at ..., its body
+        assert_eq!(r.exec("", 100).unwrap().text, "... ... ");
+        assert_eq!(r.exec("f()", 100).unwrap().text, "7\n");
+    }
+
+    /// A reset clears the history (#12); and a ring whose state is out of
+    /// range, its magic intact, is set up afresh, never stored past.
+    #[test]
+    fn a_reset_clears_the_history_and_a_bad_ring_starts_afresh() {
+        use crate::cpu::Bus;
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        assert_eq!(r.exec("41", 100).unwrap().text, "41\n");
+        r.m.reset();
+        for _ in 0..600 {
+            r.m.run_frame();
+            if crate::threadsnake::screen(&r.m).iter().any(|l| l.starts_with(">>>")) {
+                break;
+            }
+        }
+        r.frames(2); // (the prompt whole first, as Repl::boot waits)
+        r.m.sys.write(TS_FLAGS as u32, TS_SERIAL);
+        r.sync();
+        assert_eq!(r.exec("\x0B", 100).unwrap().text, "", "nothing to recall after a reset");
+        assert_eq!(r.exec("42", 100).unwrap().text, "42\n");
+        r.m.sys.write(0x6A02, 200); // rh_head out of range
+        assert_eq!(r.exec("\x0B", 100).unwrap().text, "", "a bad ring: empty");
+        assert_eq!(r.exec("43", 100).unwrap().text, "43\n");
+        assert_eq!((r.m.sys.read(0x6A02), r.m.sys.read(0x6A03)), (1, 1), "afresh, one line kept");
+        assert_eq!(r.exec("\x0B", 100).unwrap().text, "43\n");
+    }
+
+    /// T4 U2: a class statement typed at the REPL is a block, as a def is.
+    #[test]
+    fn a_class_block_at_the_repl() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.type_line("class C:");
+        r.type_line("    x = 41");
+        r.type_line("    def f():");
+        r.type_line("        return C.x + 1");
+        assert_eq!(r.exec("", 100).unwrap().text, "... ... ... ... ");
+        assert_eq!(r.exec("C.f(), C", 100).unwrap().text, "(42, <class '__main__.C'>)\n");
     }
 
     /// F9: Ctrl-C stops a running program with KeyboardInterrupt, from the

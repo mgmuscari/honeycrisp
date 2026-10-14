@@ -149,8 +149,8 @@ vw_print:
         tsc
         cmp #TS_STACK_LOW
         bcs @room
-        ldx #e_reprdepth & $FFFF
-        jmp ts_raise
+        ldx #ec_reprdepth & $FFFF
+        jmp ts_raise_fc
 @room:  jsr ts_typename
         jsr ts_puts
         ldx #s_vopen & $FFFF
@@ -475,6 +475,9 @@ vw_eq:  jsr ts_type             ; (t0 the view)
 dm_get: ldx #1
         ldy #2
         jsr mt_range
+        lda #RS_HMETH+J_GET       ; (an instance's __hash__: <hop>, U14)
+        ldx #2
+        jsr rs_set
         jsr dm_find
         bcs @x
         lda #C_NONE             ; the default
@@ -524,6 +527,9 @@ dm_find:
 dm_pop: ldx #1
         ldy #2
         jsr mt_range
+        lda #RS_HMETH+J_POP       ; (an instance's __hash__: <hop>, U14)
+        ldx #2
+        jsr rs_set
         jsr dm_find
         bcc @miss
         lda r0                  ; (the value, held while the key goes)
@@ -564,6 +570,9 @@ dm_setdefault:
         ldx #1
         ldy #2
         jsr mt_range
+        lda #RS_HMETH+J_SETDEFAULT       ; (an instance's __hash__: <hop>, U14)
+        ldx #2
+        jsr rs_set
         jsr dm_find
         bcs @x
         lda #C_NONE             ; t1 = the default
@@ -592,7 +601,20 @@ dm_update:
         ldx #0
         ldy #1
         jsr mt_range
-        lda #0
+        lda bi_argc             ; (an instance's __hash__: <hmap>, U14b;
+        cmp #2                  ; an iterator drained first)
+        bcc @rec
+        lda #1
+        jsr mt_arg
+        ldx #4
+        jsl bi_drain_l
+        jsr ts_type             ; (still an iterator: CALL_EX's: no record)
+        cmp #TY_ITER
+        beq @nor
+@rec:   lda #RS_HMETH+J_UPDATE
+        ldx #2
+        jsr rs_set
+@nor:   lda #0
         jsr mt_arg
         lda t0
         sta r0
@@ -658,9 +680,85 @@ hd_kwargs:
 @x:     pla
         rts
 
-; r0 = a new str of the name with index A.
+; r0 = p0 = the str of the name with index A. A class's and a dunder's
+; names (CN_*, DN_*: cn_first on) have theirs in ROM (dunders.s cn_strs),
+; so a dunder's lookup never allocates and an operand held only in t0
+; survives it (#58.2). The rest: one str per name, kept in a small cache
+; (nm_cache: NM_CLINES lines of [str, 2n + 1], a root of the collector),
+; so a lookup by name allocates nothing once its str is made (#38.3). A
+; str never changes once made, so sharing it is safe (CPython interns
+; names too).
 ; Entry A16 I16; exit A16 I16. A, X, Y, p0, p1, p2 clobbered.
-nm_str: asl a
+nm_str: pha                     ; 3,s: the name
+        sec                     ; a class's or a dunder's: in ROM
+        sbc f:cn_first
+        cmp #CN_N+DN_N
+        bcs @cache
+        asl a                   ; (NS_SIZE: 20 = 16 + 4)
+        asl a
+        sta p0
+        asl a
+        asl a
+        clc
+        adc p0
+        adc #cn_strs & $FFFF
+        sta p0
+        lda #^cn_strs
+        sta p0+2
+        pla
+        jmp p0_r0
+        .assert NS_SIZE = 20, "nm_str's slot arithmetic"
+@cache: lda 1,s
+        and #NM_CLINES-1
+        asl a
+        asl a
+        asl a
+        adc #8
+        pha                     ; 1,s: its line's offset in the tuple
+        lda f:nm_cache+2
+        beq @make
+        sta p2+2
+        lda f:nm_cache
+        sta p2
+        lda 1,s
+        tay
+        iny
+        iny
+        iny
+        iny
+        lda 3,s                 ; the line's name: this one?
+        asl a
+        ora #$0001
+        cmp [p2],y
+        bne @new
+        dey
+        dey
+        dey
+        dey
+        lda [p2],y
+        sta p0
+        iny
+        iny
+        lda [p2],y
+        sta p0+2
+        pla
+        pla
+        jmp p0_r0
+@make:  lda #NM_CLINES*2        ; the cache, its lines empty (0)
+        jsr tp_new
+        ldy #8
+        lda #$0000
+@z:     sta [p0],y
+        iny
+        iny
+        cpy #NM_CLINES*8+8
+        bcc @z
+        lda p0
+        sta f:nm_cache
+        lda p0+2
+        sta f:nm_cache+2
+@new:   lda 3,s                 ; a new str
+        asl a
         asl a
         tax
         lda f:nm_entries,x
@@ -675,7 +773,7 @@ nm_str: asl a
         ldy #$0000
         M8
 @c:     cpy p2
-        beq @x
+        beq @in
         lda [p1],y
         phy
         iny
@@ -688,12 +786,39 @@ nm_str: asl a
         ply
         iny
         bra @c
-@x:     M16
+@in:    M16
+        lda f:nm_cache          ; into its line
+        sta p2
+        lda f:nm_cache+2
+        sta p2+2
+        lda 1,s
+        tay
+        lda p0
+        sta [p2],y
+        iny
+        iny
+        lda p0+2
+        sta [p2],y
+        iny
+        iny
+        lda 3,s
+        asl a
+        ora #$0001
+        sta [p2],y
+        iny
+        iny
+        lda #$0000
+        sta [p2],y
+        pla
+        pla
         jmp p0_r0
 
 ; dict.copy(): a new dict with the same items, sized as dict_merge.
 dm_copy:
         jsr mt_none
+        lda #RS_HMETH+J_COPY    ; (an instance's __eq__ met copying a dict
+        ldx #2                  ; with deleted entries: <hmap>, U14b)
+        jsr rs_set
         lda #TY_DICT
         jsr ht_new
         jsr hb_begin
@@ -729,8 +854,8 @@ dm_popitem:
         ldy #4
         lda [t3],y
         bne @some
-        ldx #e_popitem & $FFFF
-        jmp ts_raise
+        ldx #ec_popitem & $FFFF
+        jmp ts_raise_fc
 @some:  ldy #6                  ; the last live entry
         lda [t3],y
         sta t1
@@ -766,9 +891,9 @@ dm_popitem:
         bne @c
         jsr p0_r0
         jsr p0_hold             ; (held while its entry goes)
-        lda r0                  ; t0 = the key: delete it
-        sta p2
-        lda r0+2
+        lda r0                  ; t0 = the key: delete it, by its stored
+        sta p2                  ; hash and itself (CPython hashes nothing
+        lda r0+2                ; here, and no __eq__ runs: U14)
         sta p2+2
         ldy #8
         lda [p2],y
@@ -776,7 +901,22 @@ dm_popitem:
         ldy #10
         lda [p2],y
         sta t0+2
-        jsr ht_del
+        jsr dt_entry
+        tya
+        sec
+        sbc #8
+        tay
+        lda [p2],y
+        sta t2
+        iny
+        iny
+        lda [p2],y
+        sta t2+2
+        lda #$0001
+        sta f:ht_noeq
+        jsr ht_del_h
+        lda #$0000
+        sta f:ht_noeq
         lda t1                  ; and the entries end there (nentries)
         ldy #6
         sta [t3],y
@@ -789,7 +929,6 @@ dm_popitem:
 
 s_vopen: .byte "([",0
 s_vclose: .byte "])",0
-e_popitem: .byte "KeyError: popitem(): dictionary is empty",0  ; (str(e): its repr)
 
 ; ---- dict | dict ------------------------------------------------------------
 

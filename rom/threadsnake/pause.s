@@ -376,14 +376,15 @@ px_note:
         lda #0
         jsr px_putw
         bra @fn
-@cls:   ldy #EX_CLASS
-        lda [t0],y
-        sec
-        sbc #C_EXC
-        lsr a
-        tax
-        lda f:ex_cname,x
-        jsr px_putcz
+@cls:   stz cap_n               ; its class's name (a class's own too: U15),
+        lda ts_flags            ; captured
+        ora #TSF_CAPTURE
+        sta ts_flags
+        jsr ex_putname
+        lda ts_flags
+        and #$FFFF-TSF_CAPTURE
+        sta ts_flags
+        jsr px_putcap
         stz cap_n               ; the message: str(e), captured
         lda ts_flags
         ora #TSF_CAPTURE
@@ -763,19 +764,18 @@ py_pause:
         stz cap_n               ; (a breakpoint's: '', '')
         lda f:px_old+CX_EXC+2
         beq @none
-        lda f:px_old+CX_EXC     ; the class's name
+        lda f:px_old+CX_EXC     ; the class's name (a class's own too: U15)
         sta t0
         lda f:px_old+CX_EXC+2
         sta t0+2
-        ldy #EX_CLASS
-        lda [t0],y
-        sec
-        sbc #C_EXC
-        lsr a
-        tax
-        lda f:ex_cname,x
-        tax
-        jsl str_cstr_l
+        lda ts_flags
+        ora #TSF_CAPTURE
+        sta ts_flags
+        jsr ex_putname
+        lda ts_flags
+        and #$FFFF-TSF_CAPTURE
+        sta ts_flags
+        jsl ts_str_cap_l
         jsr px_hold_r0
         lda f:px_old+CX_EXC     ; the message: str(e)
         sta t0
@@ -1220,8 +1220,8 @@ px_unwind:
         bra @mk
 @ord:   lda #EXF_NOPAUSE
 @mk:    sta f:ex_mkf
-        ldx #e_interrupt & $FFFF
-        jml ts_raise_l
+        ldx #ec_interrupt & $FFFF
+        jml ts_raise_fc_l
 
 ; The paused chain back as the VM's (px_old), on the VM's native stack,
 ; with an empty capture and 30 s.
@@ -1603,7 +1603,7 @@ px_cbit:
 ; agent's EXEC runs (not the prelude's), with no pause open: once per
 ; exception object (EXF_FIRED), never a hard stop's or a MemoryError.
 ; Else nothing.
-; Entry A16 I16; exit A16 I16 (or never). A, X, Y, t2, p0-p2 clobbered.
+; Entry A16 I16; exit A16 I16 (or never). A, X, Y, t2, p0-p2, m1 clobbered.
 px_filter:
         lda f:py_cmask
         ora f:py_cmask+2
@@ -1624,10 +1624,14 @@ px_filter:
         lda [p2],y
         and #EXF_HARD+EXF_FIRED
         bne @nr
+        ldx #C_EXC+4*EX_MEMORY
+        jsr ex_isa
+        bcs @nr
+        ldy #EX_CLASS+2         ; a class's own: each builtin class in its
+        lda [p2],y              ; MRO (U15, #19.1)
+        bne @heap
         ldy #EX_CLASS
         lda [p2],y
-        cmp #C_EXC+4*EX_MEMORY
-        beq @nr
 @cls:   sta t2                  ; it, then each base: in the filter?
         jsr px_cbit
         and f:py_cmask,x
@@ -1641,11 +1645,54 @@ px_filter:
         lda f:ex_parent,x
         and #$00FF
         cmp #$00FF
-        beq @no
-        asl a
+        bne @up
+        brl @no
+@up:    asl a
         asl a
         adc #C_EXC
         bra @cls
+@heap:  sta p0+2
+        ldy #EX_CLASS
+        lda [p2],y
+        sta p0
+        ldy #CL_MRO
+        lda [p0],y
+        tax
+        ldy #CL_MRO+2
+        lda [p0],y
+        sta p0+2
+        stx p0
+        ldy #4
+        lda [p0],y
+        asl a
+        asl a
+        adc #8
+        sta t2+2                ; (its end)
+        ldy #8
+@m:     cpy t2+2
+        bcs @no
+        iny
+        iny
+        lda [p0],y              ; (a class's own: not a builtin)
+        dey
+        dey
+        ora #$0000
+        bne @mn
+        lda [p0],y
+        cmp #C_EXC
+        bcc @mn
+        cmp #C_EXC+EX_N*4
+        bcs @mn
+        phy
+        jsr px_cbit
+        ply
+        and f:py_cmask,x
+        bne @yes
+@mn:    iny
+        iny
+        iny
+        iny
+        bra @m
 @yes:   lda vm_fp
         sta p1
         lda vm_fp+2
@@ -1762,8 +1809,8 @@ px_letgo:
 ; Carry set when ex_cur, uncaught, is the user's KeyboardInterrupt that
 ; ends a session at a breakpoint() pause: its line isn't printed, since
 ; the pause, let go, raises its own from the call (#44.2: printed once).
-; Entry A16 I16 (from $FE: unwind.s ex_uncaught); exit A16 I16. A, Y, p2
-; clobbered.
+; Entry A16 I16 (from $FE: unwind.s ex_uncaught); exit A16 I16. A, X, Y,
+; p2, m1 clobbered.
 px_ki_once:
         lda f:py_live
         beq @no
@@ -1775,12 +1822,8 @@ px_ki_once:
         sta p2
         lda f:ex_cur+2
         sta p2+2
-        ldy #EX_CLASS
-        lda [p2],y
-        cmp #C_EXC+4*EX_KBINT
-        bne @no
-        sec
-        rts
+        ldx #C_EXC+4*EX_KBINT
+        jmp ex_isa              ; (exc.s; under it too, #8.4)
 @no:    clc
         rts
 
@@ -1827,8 +1870,11 @@ px_tok_set:
         bne @v
         jsr ex_inst             ; (exc.s: an exception, a class made one)
         bcs @v
-        ldx #e_raisetype & $FFFF
-        jml ts_raise_l
+        ldx #ec_raisetype & $FFFF
+        cmp #1                  ; (a class whose __init__ is its own: a
+        bne @rt                 ; deviation, U18b)
+        ldx #ec_ownclass & $FFFF
+@rt:    jml ts_raise_fc_l
 @v:     lda t0
         sta f:st_val
         lda t0+2

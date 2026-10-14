@@ -32,13 +32,19 @@ vm_run:
 ; Push a frame for the code object p1, taking bi_argc arguments from
 ; [bi_args] (on the caller's stack, with the callee just below them).
 ; The caller's stack loses the callee and the arguments.
+; fr_knext (a dunder's call's kind, #14.1): each way out delivers or
+; clears it (#23): @save writes it into the caller once the push has
+; succeeded; a generator function's frame leaves through gen_make's
+; gen_made, which hands the generator to dn_ret by it; a raise (the
+; recursion limit, vm_bind's TypeErrors, MemoryError) drops it in
+; ts_abandon's ts_clear_native.
 ; Entry A16 I16; exit: to vm_next.
 vm_push:
         lda vm_depth
         cmp vm_limit
         bcc @ok
-        ldx #e_recursion & $FFFF
-        jmp ts_raise
+        ldx #ec_recursion & $FFFF
+        jmp ts_raise_fc
 @ok:    jsr vm_poll
         lda p1                  ; a root while its frame is allocated
         sta gc_root
@@ -85,8 +91,10 @@ vm_push:
         sta t2
         ldy #FR_SP              ; (for the collector, while it is built:
         sta [p0],y              ; gc.s marks a frame's cells up to FR_SP)
-        ldy #FR_LOCALS          ; all unbound
-        lda #$0000
+        lda #$0000              ; no kind (defs.s), all unbound
+        ldy #FR_KIND
+        sta [p0],y
+        ldy #FR_LOCALS
 @clr:   cpy t2
         beq @bind
         sta [p0],y
@@ -147,6 +155,13 @@ vm_push:
         jsr vm_cells
 @save:  lda vm_fp+2             ; the caller (if any) resumes after the call
         beq @switch
+        lda f:fr_knext          ; (a dunder's: the kind it waits with, now
+        beq @nok                ; that the push has succeeded, #14.1)
+        ldy #FR_KIND
+        sta [vm_fp],y
+        lda #$0000
+        sta f:fr_knext
+@nok:
         ldy #FR_IP
         lda vm_ip
         sec
@@ -228,8 +243,8 @@ vm_poll:
         beq @int                ; serving an EXEC, before its code or after
 @hard:  lda #EXF_HARD+EXF_NOPAUSE ; it: #65) hard too, so serve()'s except
         sta f:ex_mkf            ; never takes it for the EXEC's error
-@int:   ldx #e_interrupt & $FFFF
-        jmp ts_raise
+@int:   ldx #ec_interrupt & $FFFF
+        jmp ts_raise_fc
 ; Nothing typed after a KILL has any effect beyond stopping the
 ; program. vm_poll only ever takes a Ctrl-C; if it ever takes another
 ; key, it must take it, then check KILLED, as KEYIN does (#77).
@@ -269,8 +284,8 @@ vm_poll:
 @nol:   lda f:py_stop           ; no session: an agent's code a pause let
         bne @stop               ; go (pause.s px_letgo, #43) stops the same
         rts
-@late:  ldx #e_timeout & $FFFF  ; (its result: ts_err_end's hook)
-        jmp ts_raise
+@late:  ldx #ec_timeout & $FFFF  ; (its result: ts_err_end's hook)
+        jmp ts_raise_fc
 @stop:  cmp #PY_STOPG
         bcs @hard
         jsr vm_vbl
@@ -357,7 +372,36 @@ vm_ops: .word op_load_const & $FFFF, op_load_global & $FFFF
         .word op_exc_match & $FFFF, op_finally & $FFFF
         .word op_end_finally & $FFFF, op_pop_finally & $FFFF
         .word op_frame_in & $FFFF, op_frame_out & $FFFF
+        .word op_load_name & $FFFF, op_store_name & $FFFF   ; (classes.s)
+        .word op_delete_name & $FFFF, op_load_classderef & $FFFF
+        .word op_before_with & $FFFF, op_with_exit & $FFFF
+        .word vm_next1 & $FFFF  ; (NOP)
         .assert * - vm_ops = OP_COUNT * 2, "an opcode without a handler"
+
+; A class body's names (T4 U2): the work is classes.s's.
+op_load_name:
+        jsl cl_load_name_l
+        jmp vm_push_r0_3
+op_store_name:
+        jsl cl_store_name_l     ; (the value stays on the stack meanwhile)
+        jmp vm_pop_next3
+op_delete_name:
+        jsl cl_delete_name_l
+        jmp vm_next3
+op_load_classderef:
+        jsl cl_classderef_l     ; the namespace's?
+        bcc @cell
+        jmp vm_push_r0_3
+@cell:  jmp op_load_deref       ; else the cell's
+
+; with (U16): the work is dunders.s's; each readies a frame (__enter__'s,
+; __exit__'s) or raises.
+op_before_with:
+        jsl dn_bwith_l
+        jmp vm_push
+op_with_exit:
+        jsl dn_wexitcall_l
+        jmp vm_push
 
 ; Advance vm_ip by 1, 2 or 3 and dispatch.
 vm_next1:
@@ -442,8 +486,8 @@ op_load_global:
         sta r0+2
         ora r0
         bne vm_push_r0_3
-        ldx #e_name & $FFFF
-        jmp ts_raise
+        ldx #ec_name & $FFFF
+        jmp ts_raise_fc
 
 op_store_global:
         jsr vm_pop_t0
@@ -489,8 +533,8 @@ op_load_fast:
         lda [vm_co],y
         and #$7FFF              ; (a comprehension's hidden local: bit 15)
         sta err_name
-        ldx #e_unbound & $FFFF
-        jmp ts_raise
+        ldx #ec_unbound & $FFFF
+        jmp ts_raise_fc
 
 op_store_fast:
         jsr vm_pop_t0
@@ -612,11 +656,71 @@ op_binary:
         asl a
         tax
         jsr (int_ops,x)
+        lda vm_sp               ; (@done's, here: the hot path)
+        sec
+        sbc #8
+        sta vm_sp
+        jmp vm_push_r0_2
+@slow:  lda t0+2                 ; an instance either side: its dunder's
+        beq @t1                 ; frame (T4 U7: dunders.s; carry clear:
+        lda t0                  ; none to run)
+        and #$0003
+        bne @t1
+        lda [t0]
+        and #$00FF
+        cmp #TY_INST
+        beq @inst
+        cmp #TY_EXC             ; (an exception: dn_binop asks its class,
+        beq @inst               ; U15b)
+@t1:    lda t1+2
+        beq @nat
+        lda t1
+        and #$0003
+        bne @nat
+        lda [t1]
+        and #$00FF
+        cmp #TY_INST
+        beq @inst
+        cmp #TY_EXC
+        bne @nat
+@inst:  lda f:dn_skip           ; (unless its dunders declined: natively,
+        beq @dn                 ; once, with no restart record, its two
+        lda #$0000              ; operands opaque to eq_other: #41)
+        sta f:dn_skip
+        lda t0
+        sta f:dn_opq
+        lda t0+2
+        sta f:dn_opq+2
+        lda t1
+        sta f:dn_opq+4
+        lda t1+2
+        sta f:dn_opq+6
+        pla
+        jsr ts_binary
+        lda #$0000
+        sta f:dn_opq+2
+        sta f:dn_opq+6
         bra @done
-@slow:  lda 1,s                 ; restartable: it makes a new object, or
+@dn:    pla
+        jsl dn_binop_l
+        bcc @n2
+        jmp vm_push
+@n2:    pha
+@nat:   lda 1,s                 ; restartable: it makes a new object, or
         cmp #B_INPLACE          ; compares. Augmented ops are not (a list's
-        bcs @aug                ; += changes it): classify-at-entry
-        lda #OP_BINARY+1
+        bcc @rec                ; += changes it): classify-at-entry; but a
+        lda t0+2                ; set's and a dict's |= &= -= are (their
+        beq @aug                ; keys go in or out as often as asked, &=
+        lda t0                  ; swaps at the end) and ^= scans first
+        bit #$0003              ; (sets.s st_xorscan): U14b
+        bne @aug
+        lda [t0]
+        and #$00FF
+        cmp #TY_DICT
+        beq @rec
+        cmp #TY_SET
+        bne @aug
+@rec:   lda #OP_BINARY+1
         ldx #$0000
         jsr rs_set
 @aug:   pla
@@ -628,20 +732,41 @@ op_binary:
         sta vm_sp
         jmp vm_push_r0_2
 
-op_neg:
-        jsr vm_pop_t0
-        jsr ts_neg
-        jmp vm_push_r0_1
-
-op_pos:
-        jsr vm_pop_t0
-        jsr ts_pos
-        jmp vm_push_r0_1
-
+op_neg: lda #0
+        bra op_unary
+op_pos: lda #2
+        bra op_unary
 op_invert:
+        lda #4
+op_unary:
+        pha
         jsr vm_pop_t0
-        jsr ts_invert
+        lda t0+2                ; an instance: its dunder's frame (T4 U7:
+        beq @nat                ; dunders.s; carry clear: none to run)
+        lda t0
+        and #$0003
+        bne @nat
+        lda [t0]
+        and #$00FF
+        cmp #TY_INST
+        beq @inst
+        cmp #TY_EXC             ; (dn_unary asks its class)
+        bne @nat
+@inst:  lda vm_sp               ; (x back on the stack: a root again)
+        clc
+        adc #4
+        sta vm_sp
+        pla
+        jsl dn_unary_l
+        bcc @n2
+        jmp vm_push
+@n2:    pha
+        jsr vm_pop_t0
+@nat:   plx
+        jsr (@ops,x)
         jmp vm_push_r0_1
+@ops:   .word ts_neg & $FFFF, ts_pos & $FFFF, ts_invert & $FFFF
+
 
 ; [list] -> [tuple of its items] (a display too big to build at once).
 op_list_to_tuple:
@@ -766,6 +891,7 @@ vm_call:
 vm_call_t0:
         inc vm_ip               ; the caller resumes after the call
         inc vm_ip
+vm_call_cell:                   ; (methods.s: a bound builtin, its vm_ip past)
         lda t0+2
         bne @obj
         lda t0
@@ -795,8 +921,8 @@ vm_call_t0:
         clc
         adc #KW_N
         sta err_name
-        ldx #e_nokw & $FFFF
-        jmp ts_raise
+        ldx #ec_nokw & $FFFF
+        jmp ts_raise_fc
 @call:  txa                     ; err_name: the builtin, for its messages
         lsr a
         tay
@@ -823,7 +949,7 @@ vm_call_obj:                    ; (gens.s: a redirected call's function)
         bne @nb
         jmp mt_call_bound       ; a bound method (methods.s)
 @nb:    cmp #TY_FUNC
-        bne @notcall
+        bne @ncls
         ldy #FN_CODE            ; a Python function: its frame (vm_push
         lda [p2],y              ; binds the arguments)
         sta p1
@@ -832,6 +958,19 @@ vm_call_obj:                    ; (gens.s: a redirected call's function)
         lda [p2],y
         sta p1+2
         jmp vm_push
+@ncls:  cmp #TY_CLASS           ; a class: an instance (classes.s), and
+        bne @heapnc             ; its __init__'s frame when it has one
+        jsl cl_call_l
+        bcc @made
+        jmp vm_push
+@made:  jmp vm_done
+@heapnc:
+        jsr ty_inst             ; an instance: its __call__, bound (U11)
+        bne @nc2
+        jsl dn_callinst_l
+        bcc @nc2
+        jmp vm_call_obj
+@nc2:   jmp vm_notcall          ; ('list' object is not callable)
 @notcall:
 ; Calling another type (C_TYPEX): NoneType() is None; the rest are
 ; "cannot create 'list_iterator' instances".
@@ -892,6 +1031,9 @@ vm_done:
 ; in <sort>'s finally: every exit unwinds, U3.)
 ; Entry A16 I16; exit A16 I16. A, X, Y, t0, t1, p2 clobbered.
 vm_discard:
+        lda #$0000              ; (the recursive-repr guard, dunders.s
+        sta f:pl_tab+PL_RSET*4  ; <rset>: remade empty when next asked,
+        sta f:pl_tab+PL_RSET*4+2 ; #46.1)
         jmp gen_discard         ; (gens.s: they are all finished)
 
 ; A builtin's tail call (mailbox #23): the function tc_fn, called with the
@@ -1013,14 +1155,24 @@ op_return:
         sta vm_sp
         lda vm_fp+2
         sta vm_sp+2
+        ldy #FR_KIND            ; a dunder's caller: its kind delivers it
+        lda [vm_fp],y
+        bne @kind
         lda t0
         sta r0
         lda t0+2
         sta r0+2
         jsr vm_push_r0
         jmp vm_next
+@kind:  jsl dn_ret_l            ; (classes.s: t0 the value; carry set: a
+        bcs @push               ; dunder's frame next, dunders.s)
+        jmp vm_next
+@push:  jmp vm_push
 
 op_print_expr:                  ; the REPL's echo: repr, unless None
+        lda #OP_PRINT_EXPR+1    ; (restartable: built whole first; an
+        ldx #$0000              ; instance's __repr__ redirects it, U9)
+        jsr rs_set
         jsr vm_pop_t0
         lda t0+2
         bne @show
@@ -1030,7 +1182,8 @@ op_print_expr:                  ; the REPL's echo: repr, unless None
 @show:  jsr ts_print_whole_repr
         lda #10
         jsr ts_putc
-@x:     jmp vm_next1
+@x:     jsr rs_clear
+        jmp vm_next1
 
 ; u16: the code object's constant (MF_INDEX), and MF_DEFAULTS /
 ; MF_KWDEFAULTS when its defaults' tuples are on the stack (in that
@@ -1097,7 +1250,14 @@ mf_pop: phy
 ; [x] -> [iter(x)]
 op_get_iter:
         jsr vm_peek_t0          ; (x stays a root until its iterator replaces it)
-        jsr ts_iter
+        jsr ts_type             ; an instance: its __iter__'s frame (U10:
+        jsr ty_inst             ; dunders.s; carry clear: none to run)
+        bne @n
+        jsl dn_getiter_l
+        bcc @n0
+        jmp vm_push
+@n0:    jsr vm_peek_t0
+@n:     jsr ts_iter
         jsr vm_drop
         jmp vm_push_r0_1
 
@@ -1110,7 +1270,14 @@ op_for_iter:
 @nov:   bne @frame
         jsr vm_drop             ; done
         jmp op_jump
-@frame: jmp gen_for             ; (a generator: its frame runs, gens.s)
+@frame: ldy #4                  ; a generator: its frame runs (gens.s); an
+        lda [t0],y              ; instance iterator: its __next__'s (U10)
+        cmp #IT_INST
+        bne @gen
+        lda #FRK_NEXT
+        jsl dn_fornext_l
+        jmp vm_push
+@gen:   jmp gen_for
 
 ; [a b ... n] -> [[a, b, ... n]]; the items stay roots until then.
 op_build_list:
@@ -1177,7 +1344,9 @@ vm_items:
 ; [x i] -> [x[i]]
 op_subscr:
         jsr vm_peek2
+        jsr vm_hrec             ; (a dict: restartable, U14)
         jsr ts_subscr
+        jsr rs_clear
         jsr vm_drop
         jsr vm_drop
         jmp vm_push_r0_1
@@ -1196,7 +1365,9 @@ op_store_subscr:
         lda [p2],y
         sta t2+2
         jsr vm_peek2
+        jsr vm_hrec
         jsr ts_setitem
+        jsr rs_clear
         lda vm_sp
         sec
         sbc #12
@@ -1206,12 +1377,37 @@ op_store_subscr:
 ; [x i] -> [], del x[i]
 op_delete_subscr:
         jsr vm_peek2
+        jsr vm_hrec
         jsr ts_delitem
+        jsr rs_clear
         lda vm_sp
         sec
         sbc #8
         sta vm_sp
         jmp vm_next1
+
+; A subscript op on a dict (t0) notes its restart record: an instance's
+; __hash__ or __eq__ met in it runs the op as the prelude's <hop> (U14,
+; dunders.s dn_redirect). Anything else records nothing (it may change
+; the container before it could need a frame: a list's slice).
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered; t0, t1 kept.
+vm_hrec:
+        lda t0+2
+        beq @x
+        lda t0
+        bit #$0003
+        bne @x
+        lda [t0]
+        and #$00FF
+        cmp #TY_DICT
+        bne @x
+        lda [vm_ip]             ; (the opcode + 1)
+        and #$00FF
+        inc a
+        ldx #$0000
+        jmp rs_set
+        .assert OP_STORE_SUBSCR = OP_SUBSCR + 1 && OP_DELETE_SUBSCR = OP_SUBSCR + 3, "vm_hrec's records: OP_SUBSCR+1, OP_STORE_SUBSCR+1, OP_DELETE_SUBSCR+1"
+@x:     rts
 
 ; del NAME, a global: NameError unless bound. A builtin's name (or an
 ; exception class's) the program bound again goes back to the builtin;
@@ -1257,8 +1453,8 @@ op_delete_global:
         sta f:nm_globals,x
         sta f:nm_globals+2,x
         jmp vm_next3
-@unb:   ldx #e_name & $FFFF
-        jmp ts_raise
+@unb:   ldx #ec_name & $FFFF
+        jmp ts_raise_fc
 
 ; del NAME, a local: UnboundLocalError unless bound.
 op_delete_fast:
@@ -1293,6 +1489,8 @@ op_unpack_sequence:
         sta r0
         stz r0+2
         jsr vm_push_r0
+        lda #FRK_REDO3          ; (UNPACK_SEQUENCE: 3, #42)
+        sta f:fr_knext
         lda #PL_UNPACK
         ldx #2
         jmp gen_opcall          ; (2 spare cells: n, the function)
@@ -1356,6 +1554,8 @@ op_unpack_ex:
         jsr vm_peek_t0          ; (x stays a root meanwhile)
         jsr gen_t0              ; a generator: <list>(it), then this again
         bcc @ng
+        lda #FRK_REDO3          ; (UNPACK_EX: 3, #42)
+        sta f:fr_knext
         lda #PL_LIST
         ldx #1
         jmp gen_opcall          ; (1 spare cell: the function)
@@ -1453,6 +1653,9 @@ op_list_append:
         bra cm_done
 ; [set (d cells) v] -> [set (d cells)]: add v.
 op_set_add:
+        lda #OP_SET_ADD+1       ; (an instance's __hash__: <hmap>, U14b)
+        ldx #$0000
+        jsr rs_set
         jsr cm_target
         lda t0
         sta t3
@@ -1466,6 +1669,9 @@ op_set_add:
         bra cm_done
 ; [dict (d cells) k v] -> [dict (d cells)]: d[k] = v.
 op_map_add:
+        lda #OP_MAP_ADD+1       ; (an instance's __hash__: <hmap>, U14b)
+        ldx #$0000
+        jsr rs_set
         lda vm_sp               ; t0 = k, t1 = v
         sec
         sbc #8
@@ -1496,6 +1702,7 @@ op_map_add:
         jsr ht_add
         jsr vm_drop
 cm_done:
+        jsr rs_clear
         jsr vm_drop             ; (the value: a root until here)
         jmp vm_next2
 

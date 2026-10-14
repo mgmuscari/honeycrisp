@@ -110,7 +110,8 @@ ex_unwind:
         beq @nl                 ; handler
         jsl px_land_l
         cmp #0
-        bne @land
+        beq @nl
+        brl @land
 @nl:    lda f:pz_mode           ; a steer's run leaving the paused EXEC's
         beq @nt                 ; code: its end (pause.s)
         lda vm_fp
@@ -147,7 +148,17 @@ ex_unwind:
         jsl gen_raised_l        ; (exc.s: close()'s end, PEP 479)
         bra @next
 @plain: jsr ex_leave
-@next:  lda vm_ip               ; a caller: in its call, where the
+@next:  ldy #FR_KIND            ; a caller in FOR_ITER or SEND over an
+        lda [vm_fp],y           ; instance's __next__: a StopIteration
+        cmp #FRK_NEXT           ; ends its loop (dunders.s: no return then)
+        bcc @nk
+        cmp #FRK_SENDN+1
+        bcs @nk
+        jsl dn_stopnext_l
+@nk:    lda #$0000              ; (the call it waited in is over: no kind,
+        ldy #FR_KIND            ; before ex_find and px_land, #14.2)
+        sta [vm_fp],y
+        lda vm_ip               ; a caller: in its call, where the
         sec                     ; exception arrives (on the traceback)
         sbc vm_bc
         dec a
@@ -228,19 +239,19 @@ ex_pausing:
         lda f:pz_mode           ; (a session's end: PZM_QUIET, PZM_END)
         cmp #PZM_QUIET
         bcs @x
-        jsr ex_class
-        cmp #C_EXC+4*EX_MEMORY
-        beq @x
+        jsr ex_class            ; (p2: ex_cur; under the class: #8.4)
+        ldx #C_EXC+4*EX_MEMORY
+        jsr ex_curisa
+        bcs @x
         ldy #EX_FLAGS
         lda [p2],y
         and #EXF_NOPAUSE
         bne @x
         lda f:py_inexec
         bne @a
-        ldy #EX_CLASS           ; (b): no session, the debugger on (the
-        lda [p2],y              ; card's DEBUG), not the user's own Ctrl-C:
-        cmp #C_EXC+4*EX_KBINT
-        beq @x                  ; uncaught to the >>> statement's frame
+        ldx #C_EXC+4*EX_KBINT   ; (b): no session, the debugger on (the
+        jsr ex_curisa           ; card's DEBUG), not the user's own Ctrl-C:
+        bcs @x                  ; uncaught to the >>> statement's frame
         lda f:py_live           ; (no EXEC: the boundary is the base)
         bne @x
         jsl px_debug_l
@@ -304,23 +315,42 @@ ex_leftexec:
         lda f:py_stop
         bne @x
         jsr ex_class
-        cmp #C_EXC+4*EX_TIMEOUT
-        bne @x
+        ldx #C_EXC+4*EX_TIMEOUT
+        jsr ex_curisa
+        bcc @x
         ldy #EX_FLAGS
         lda [p2],y
         and #$FFFF-EXF_HARD
         sta [p2],y
 @x:     rts
 
-; A = the class of the exception ex_cur.
-; Entry A16 I16; exit A16 I16. A, Y, p2 clobbered.
+; Carry set when the exception p2 is an instance of X (exc.s ex_isa): X
+; is MemoryError, KeyboardInterrupt or TimeoutError here, which no
+; builtin class derives from, so a builtin class is compared on the spot
+; (every raise asks the first two: no veneer for them).
+; Entry A16 I16; exit A16 I16. A, X, Y (and ex_isa's m1) clobbered.
+ex_curisa:
+        ldy #EX_CLASS+2
+        lda [p2],y
+        bne @heap
+        txa
+        ldy #EX_CLASS
+        cmp [p2],y
+        beq @y
+        clc
+        rts
+@y:     sec
+        rts
+@heap:  jsl ex_isa_l
+        rts
+
+; p2 = the exception ex_cur (its class: exc.s ex_isa, U15).
+; Entry A16 I16; exit A16 I16. A clobbered.
 ex_class:
         lda f:ex_cur
         sta p2
         lda f:ex_cur+2
         sta p2+2
-        ldy #EX_CLASS
-        lda [p2],y
         rts
 
 ; Carry set and p2 = the entry of vm_co's exception table that the
@@ -530,10 +560,12 @@ op_raise:
         ldy #1
         lda [vm_ip],y
         and #$00FF
-        beq @again
-        cmp #2
-        bne @one
-        jsr vm_peek_t0          ; the cause: None, or an exception
+        bne @some
+        brl @again
+@some:  cmp #2
+        beq @two
+        brl @one
+@two:   jsr vm_peek_t0          ; the cause: None, or an exception
         lda t0+2
         bne @cobj
         lda t0
@@ -541,8 +573,24 @@ op_raise:
         beq @x
 @cobj:  jsl ex_inst_l           ; (exc.s: a class made one)
         bcs @cset
-        ldx #e_causetype & $FFFF
-        jmp ts_raise
+        cmp #1
+        bne @ncall
+        brl @call
+@ncall: lda vm_sp               ; no cause: x first, as CPython's do_raise
+        sec                     ; (an x whose __init__ is its own is
+        sbc #8                  ; called, x no exception is its error,
+        sta p2                  ; U18b)
+        lda vm_sp+2
+        sta p2+2
+        lda [p2]
+        sta t0
+        ldy #2
+        lda [p2],y
+        sta t0+2
+        jsl ex_inst_l
+        bcc @type
+        ldx #ec_causetype & $FFFF
+        jmp ts_raise_fc
 @cset:  jsr vm_top_p2           ; (in its cell)
         ldy #2
         lda t0
@@ -574,8 +622,10 @@ op_raise:
         bcc @type
         jsr vm_drop
         jmp ex_raise
-@type:  ldx #e_raisetype & $FFFF
-        jmp ts_raise
+@type:  cmp #1                  ; a class whose __init__ is its own: the
+        beq @call               ; prelude calls it and raises (U15b)
+        ldx #ec_raisetype & $FFFF
+        jmp ts_raise_fc
 @again: lda f:vm_exc+2          ; raise: the one being handled
         beq @none
         sta r0+2
@@ -585,8 +635,20 @@ op_raise:
         beq @rr
         jsl px_rearm_l
 @rr:    jmp ex_reraise
-@none:  ldx #e_noactive & $FFFF
-        jmp ts_raise
+@none:  ldx #ec_noactive & $FFFF
+        jmp ts_raise_fc
+@call:  ldy #1                  ; (its operands: the class, the cause)
+        lda [vm_ip],y
+        and #$00FF
+        tax
+        lda vm_ip               ; (past the op, as every call leaves it:
+        clc                     ; what <raise> raises arrives in it)
+        adc #2
+        sta vm_ip
+        lda #$0000
+        sta f:fr_knext
+        lda #PL_RAISE
+        jmp gen_opcall
 ; (op_raise: the cause stays above x, pushed back.)
 ; Entry A16 I16; exit A16 I16. A clobbered.
 vm_put_back:
@@ -697,8 +759,8 @@ op_exc_match:
         jsr vm_pop_t0
         jsl ex_match_l          ; (exc.s)
         bcs @bool
-        ldx #e_catchtype & $FFFF
-        jmp ts_raise
+        ldx #ec_catchtype & $FFFF
+        jmp ts_raise_fc
 @bool:  jsr ret_bool_a
         jmp vm_push_r0_1
 
@@ -829,7 +891,3 @@ ret_bool_a:
         cmp #$0001
         jmp ret_bool
 
-e_raisetype: .byte "TypeError: exceptions must derive from BaseException",0
-e_causetype: .byte "TypeError: exception causes must derive from BaseException",0
-e_noactive: .byte "RuntimeError: No active exception to reraise",0
-e_catchtype: .byte "TypeError: catching classes that do not inherit from BaseException is not allowed",0

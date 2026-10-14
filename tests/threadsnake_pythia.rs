@@ -1227,6 +1227,31 @@ fn a_catch_filter_pauses_at_the_raise_and_unwind_hands_it_on() {
     assert_eq!(pauses.lock().unwrap().iter().filter(|p| p.is_some()).count(), 2);
 }
 
+/// U15: an exception of a class of its own pauses a CATCH filter naming a
+/// builtin class it derives from (not one it doesn't), the pause names its
+/// own class, FRAMES counts its frames, and unwind hands it to the handler.
+#[test]
+fn a_catch_filter_pauses_for_a_class_of_its_own() {
+    let f = exec("class E(ValueError):\n    pass\ndef f(x):\n    try:\n        raise E('bad', x)\n    except E as e:\n        return e.args\n");
+    let ev = [f, catch("ArithmeticError"), exec("print(f(1))"), catch("ValueError"), exec("print(f(2))"), Action::Frames, unwind()];
+    let (mut r, seen, pauses) = pausing(ev.into_iter().map(Event::Propose).collect(), "pythia().serve()");
+    run_until(&mut r, 9000, |_| results(&seen).len() >= 7);
+    let res: Vec<(u16, u8, u8, Vec<u8>)> = seen.lock().unwrap().iter().filter_map(|q| match q {
+        Request::Result { seq, verdict, value, data } => Some((*seq, *verdict, *value, data.clone())),
+        _ => None,
+    }).collect();
+    let get = |seq: u16| res.iter().find(|r| r.0 == seq).unwrap_or_else(|| panic!("no result for {seq}: {res:?}")).clone();
+    let er = |seq: u16| ExecResult::decode(&get(seq).3).unwrap_or_else(|| panic!("{seq}: {:?}", get(seq)));
+    assert_eq!((get(3).1, get(3).2, er(3).output.as_slice()), (0, 0, &b"('bad', 1)\n"[..]), "not under ArithmeticError: no pause");
+    assert_eq!((get(5).1, get(5).2), (0, honeycrisp::slot::pythia::PAUSED), "under ValueError: paused at the raise");
+    let p = pauses.lock().unwrap().clone();
+    assert_eq!(p[0], Some(Pause { trigger: 3, frames: 2, line: 5, class: b"E".to_vec(),
+        message: b"('bad', 2)".to_vec(), function: b"f".to_vec() }));
+    let fr = FramesResult::decode(&get(6).3).unwrap();
+    assert_eq!((fr.trigger, fr.total), (3, 2));
+    assert_eq!((get(7).1, get(7).2, er(7).output.as_slice()), (0, 0, &b"('bad', 2)\n"[..]), "unwind: the handler caught it");
+}
+
 /// Boot with a debugging card (DEBUG b0, `--agent-debug`) proposing
 /// `events` when attached; nothing attached yet.
 fn debugging(events: Vec<Event>) -> (Repl, Seen, Pauses) {
@@ -1749,6 +1774,19 @@ fn p6c_refusals() {
     assert_eq!(value(&res, 13), (1, 6), "retry of a generator's frame");
 }
 
+/// U18b: `raise N C`, C a class whose __init__ is its own, is refused as
+/// a generator's throw(C) is (NOT_APPLIED, the pause still open): only a
+/// call from bytecode runs that __init__.
+#[test]
+fn p6c_raise_of_a_class_with_its_own_init_is_refused() {
+    let ev = vec![exec("class Q(Exception):\n    def __init__(self):\n        pass\n"), exec(F_DIV), exec("r = f(0)"),
+        steer(SteerAct::Raise, 0, "Q"), unwind()];
+    let (res, _, _) = steered(ev, 5);
+    assert_eq!(value(&res, 4), (0, honeycrisp::slot::pythia::PAUSED | NOT_APPLIED));
+    assert_eq!(er(&res, 4).error, b"TypeError: Threadsnake takes C() here, not C, when C has an __init__ of its own");
+    assert_eq!(er(&res, 5).error, ZDIV, "still open");
+}
+
 /// P6c outside a session: at a program's (b) pause, F6's `return 0 7`
 /// makes f give 7 (its finally runs), the STEER is answered with empty
 /// data, and the program goes on.
@@ -1762,4 +1800,116 @@ fn p6c_a_steer_of_a_programs_pause() {
     assert!(tx.ends_with("let it go)\nfin\n7\n>>> "), "{tx:?}");
     assert_eq!((results(&seen)[0].1, results(&seen)[0].2.as_slice()), (0, &b""[..]));
     assert_eq!(pauses.lock().unwrap().last(), Some(&None));
+}
+
+/// T4 U3b, mailbox #14 and #16.9: steering around an __init__. Its caller
+/// waits with a kind (FRK_INIT): `return 1 7` and `retry 1` on that
+/// caller land as on any frame; `return 0 None` on __init__ itself gives
+/// the instance, and `return 0 5` goes through the kind (dn_ret: the
+/// TypeError, at the call, #17); an EXEC in the waiting caller, then an
+/// unwind, leaves nothing behind (an ordinary call works after).
+#[test]
+fn p6c_steering_around_an_init() {
+    let ev = vec![
+        exec("class P:\n    def __init__(self, x):\n        self.v = 1 // x\ndef mk(n):\n    return P(n)\ndef three():\n    return 3\n"),
+        catch("ZeroDivisionError"),
+        exec("r = mk(0)"), steer(SteerAct::Return, 1, "7"), eval("r"),
+        exec("r = mk(0)"), exec_at(1, "n = 2"), steer(SteerAct::Retry, 1, ""), eval("r.v"),
+        exec("r = P(0)"), steer(SteerAct::Return, 0, "None"), eval("type(r).__name__"),
+        exec("try:\n    r = P(0)\nexcept TypeError as e:\n    r = str(e)"), steer(SteerAct::Return, 0, "5"), eval("r"),
+        exec("r = mk(0)"), exec_at(1, "q = n * 10"), unwind(), eval("three() + 1"),
+        catch(""), eval("6 * 7"),
+    ];
+    let (res, _, _) = steered(ev, 21);
+    let paused = (0, honeycrisp::slot::pythia::PAUSED);
+    assert_eq!(value(&res, 3), paused, "paused in __init__ (the filter)");
+    assert_eq!(value(&res, 4), (0, 0), "return 1 7");
+    assert_eq!(er(&res, 5).repr, b"7");
+    assert_eq!(value(&res, 6), paused);
+    assert_eq!(value(&res, 8), (0, 0), "retry 1");
+    assert_eq!(er(&res, 9).repr, b"0", "mk(2): 1 // 2");
+    assert_eq!(value(&res, 10), paused);
+    assert_eq!(value(&res, 11), (0, 0), "return 0 None");
+    assert_eq!(er(&res, 12).repr, b"'P'", "the instance");
+    assert_eq!(value(&res, 13), paused);
+    assert_eq!(value(&res, 14), (0, 0), "return 0 5");
+    assert_eq!(er(&res, 15).repr, b"\"__init__() should return None, not 'int'\"", "through the kind");
+    assert_eq!(value(&res, 16), paused);
+    assert_eq!(er(&res, 17), ExecResult::default(), "an EXEC in the waiting caller");
+    assert_eq!(er(&res, 19).repr, b"4", "an ordinary call after the unwind");
+    assert_eq!(er(&res, 21).repr, b"42");
+}
+
+/// T4 U11 (#46.1): the recursive-repr guard (<rset>) holds what a repr
+/// in progress has open; frames discarded without its finally (an unwind
+/// from a pause inside __repr__) must not leave L in it, or every later
+/// repr(L) would print [...]. vm_discard drops it.
+#[test]
+fn a_repr_abandoned_mid_way_leaves_no_guard_behind() {
+    let ev = vec![
+        exec("class A:\n    def __repr__(self):\n        return 1 // 0\nL = [A()]\n"),
+        catch("ZeroDivisionError"),
+        exec("repr(L)"), unwind(), catch(""),
+        exec("A.__repr__ = lambda s: 'a'"), eval("repr(L)"),
+    ];
+    let (res, _, _) = steered(ev, 7);
+    assert_eq!(value(&res, 3), (0, honeycrisp::slot::pythia::PAUSED), "paused in __repr__");
+    assert_eq!(er(&res, 7).repr, b"'[a]'", "no [...] left behind");
+}
+
+/// T4 U10 (#8 Root 1): a caller paused while its FOR_ITER waits on an
+/// instance's __next__ reports the `for` line (its FR_IP is past the op,
+/// as every caller's is), and __next__ its own.
+#[test]
+fn frames_on_a_caller_in_next_report_the_for_line() {
+    let ev = vec![
+        exec("class It:\n    def __iter__(self):\n        return self\n    def __next__(self):\n        return 1 // 0\ndef loop():\n    t = 0\n    for v in It():\n        t += v\n    return t\n"),
+        catch("ZeroDivisionError"),
+        exec("loop()"), Action::Frames, unwind(), catch(""), eval("6 * 7"),
+    ];
+    let (res, _, _) = steered(ev, 7);
+    assert_eq!(value(&res, 3), (0, honeycrisp::slot::pythia::PAUSED), "paused in __next__");
+    let r = res.iter().find(|r| r.0 == 4).unwrap();
+    let fr = FramesResult::decode(&r.3).unwrap_or_else(|| panic!("FRAMES: {r:?}"));
+    assert_eq!((fr.frames[0].function.as_slice(), fr.frames[0].line), (&b"__next__"[..], 5));
+    assert_eq!((fr.frames[1].function.as_slice(), fr.frames[1].line), (&b"loop"[..], 8), "the for line");
+    assert_eq!(er(&res, 7).repr, b"42");
+}
+
+/// T4 U7, mailbox #14's pins for a BINOP dunder: paused inside __add__,
+/// `return 1 v` and `retry 1` on its caller land as on any frame; `return
+/// 0 v` on __add__ itself delivers v through the kind, and `return 0
+/// NotImplemented` goes on as __add__'s own would (here to the TypeError,
+/// at the op, #10); an EXEC in the waiting caller, then an unwind, leaves
+/// nothing behind.
+#[test]
+fn p6c_steering_around_an_add() {
+    let ev = vec![
+        exec("class P:\n    def __init__(self, v):\n        self.v = v\n    def __add__(self, o):\n        return P(self.v + 1 // o)\ndef add(p, n):\n    return p + n\ndef three():\n    return 3\n"),
+        catch("ZeroDivisionError"),
+        exec("r = add(P(1), 0)"), steer(SteerAct::Return, 1, "7"), eval("r"),
+        exec("r = add(P(1), 0)"), exec_at(1, "n = 2"), steer(SteerAct::Retry, 1, ""), eval("r.v"),
+        exec("r = P(1) + 0"), steer(SteerAct::Return, 0, "5"), eval("r"),
+        exec("try:\n    r = P(1) + 0\nexcept TypeError as e:\n    r = str(e)"), steer(SteerAct::Return, 0, "NotImplemented"), eval("r"),
+        exec("r = add(P(1), 0)"), exec_at(1, "q = n * 10"), unwind(), eval("three() + 1"),
+        catch(""), eval("6 * 7"),
+    ];
+    let (res, _, _) = steered(ev, 21);
+    let paused = (0, honeycrisp::slot::pythia::PAUSED);
+    assert_eq!(value(&res, 3), paused, "paused in __add__ (the filter)");
+    assert_eq!(value(&res, 4), (0, 0), "return 1 7");
+    assert_eq!(er(&res, 5).repr, b"7");
+    assert_eq!(value(&res, 6), paused);
+    assert_eq!(value(&res, 8), (0, 0), "retry 1");
+    assert_eq!(er(&res, 9).repr, b"1", "add(P(1), 2): 1 + 1 // 2");
+    assert_eq!(value(&res, 10), paused);
+    assert_eq!(value(&res, 11), (0, 0), "return 0 5");
+    assert_eq!(er(&res, 12).repr, b"5", "through the kind");
+    assert_eq!(value(&res, 13), paused);
+    assert_eq!(value(&res, 14), (0, 0), "return 0 NotImplemented");
+    assert_eq!(er(&res, 15).repr, b"\"unsupported operand type(s) for +: 'P' and 'int'\"", "the TypeError, at the op");
+    assert_eq!(value(&res, 16), paused);
+    assert_eq!(er(&res, 17), ExecResult::default(), "an EXEC in the waiting caller");
+    assert_eq!(er(&res, 19).repr, b"4", "an ordinary call after the unwind");
+    assert_eq!(er(&res, 21).repr, b"42");
 }

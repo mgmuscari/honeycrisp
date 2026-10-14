@@ -93,6 +93,11 @@ rs_op      = $032A50        ; opcode + 1, or RS_CALL + builtin index
 rs_ip      = $032A52        ; the opcode's offset in the code object
 rs_sp      = $032A54        ; the frame's stack top then (offset in the frame)
 RS_CALL    = $0100
+RS_METH    = $0200            ; + J_*: a method called by name (T4 U12)
+RS_SMETH   = $0400            ; + J_*: a set's many-key ones (U14b: set.update
+                                ; and dict.update are two records)
+RS_HMETH   = $0300            ; + J_*: a dict's or set's (U14: list.remove
+                                ; and set.remove are two records)
 cp_subat   = $032A56        ; where the compiler emitted its last SUBSCR
 cp_nmark   = $032A58        ; an assignment's '=' signs, in bytes of cp_marks
 it_msg     = $032A5A        ; ts_iter_m: the message when it can't iterate
@@ -141,24 +146,12 @@ ss_n       = ss_en + 2              ; and a count
 ss_pc      = ss_n + 2               ; ss_poll's countdown
 tc_fn      = ss_pc + 2              ; vm.s: a builtin's tail call: the function
                                     ; vm_done calls instead of pushing r0 (0: none)
-PL_N       = 19                      ; the prelude's functions (prelude.s),
+PL_N       = 48                      ; the prelude's functions (prelude.s),
 pl_tab     = tc_fn + 4              ; registered at boot, and pythia.s's
                                     ; roots after them (all: gc.s)
-srt_kp     = pl_tab + PL_N*4        ; <keysort>: the keys' first cell (0: none)
-srt_key    = srt_kp + 4             ; srt_kw, mm_go: the key= given,
-bi_keyf    = srt_key + 4            ; and 1 when there is one (not None)
-srt_fast   = bi_keyf + 2            ; methods.s ms_lt: 1 all ints, 2 all strs
-srt_pv     = srt_fast + 2           ; ms_small: binary insertion's pivot (4)
-bo_args    = srt_pv + 4             ; dicts.s dict_or: the operands as arguments (8)
-cp_kr0     = bo_args + 8            ; compiler.s cp_fold: a run of int LOAD_CONSTs
-cp_kr1     = cp_kr0 + 2             ; from cp_kr0 to cp_kr1 ($FFFF: none)
-fo_s       = cp_kr1 + 2             ; seam.s ts_fold_l: S while folding (0: not)
-bi_base    = fo_s + 2               ; vm.s: a call's callee slot on the VM stack
-                                    ; (its arguments: bi_args, there or in a tuple)
-nm_lambda  = bi_base + 4            ; the name index of "<lambda>"
-cp_pntop   = nm_lambda + 2          ; compiler.s cp_params: cp_pnames in use (bytes)
-ca_top     = cp_pntop + 2           ; compiler.s cp_args: ca_stk in use (bytes)
-vb_fr      = ca_top + 2             ; vm.s vm_bind: the frame (4),
+                                    ; (the sort's state, cp_kr0 .. ca_top:
+                                    ; below gc_work, U13, U14)
+vb_fr      = pl_tab + PL_N*4        ; vm.s vm_bind: the frame (4),
 vb_n       = vb_fr + 4              ; its positional parameters,
 vb_tot     = vb_n + 2               ; with the keyword-only ones,
 vb_fl      = vb_tot + 2             ; the code's CF_* flags,
@@ -299,10 +292,107 @@ st_flags   = st_frame + 4           ; the token's own EX_FLAGS, given back
                                     ; when the flight ends; and whether a
 st_cncl    = st_flags + 2           ; finally swallowed it (RESULT b1);
 st_arm     = st_cncl + 2            ; and whether it's armed (it flies)
-TS_STATE_END = st_arm + 2
+cn_first   = st_arm + 2             ; objects.s: the name index of the first
+                                    ; of the names classes use (CN_*)
+ts_mbank   = cn_first + 2           ; repl.s ts_raise: the bank its message
+                                    ; is in ($FE; $FC through ts_raise_fc_l)
+fr_knext   = ts_mbank + 2           ; vm_push: the kind (FRK_*) its caller
+                                    ; waits with, written once the push has
+                                    ; succeeded (#14.1; 0: none)
+cp_docat   = fr_knext + 2           ; compiler.s: where the docstring of the
+                                    ; def or class body begun last would start
+cp_doclv   = cp_docat + 2           ; and its unit (cp_lvl; $FFFF: none); per
+cp_docix   = cp_doclv + 2           ; unit, a function's docstring's constant
+                                    ; + 1 (0: none), for its __doc__
+cl_epoch   = cp_docix + LN_UNITS*2  ; classes.s: bumped by every write to a
+                                    ; class's namespace (#15.2; never 0)
+dn_skip    = $03A860                ; (T4's dunder state: in the gap below
+                                    ; gc_work, the state block above being
+                                    ; full) dunders.s: BINARY runs natively once
+                                    ; (its dunders declined: T4 U7)
+nm_cache   = dn_skip + 2            ; dicts.s nm_str: a tuple of NM_CLINES
+                                    ; lines [a name's str, 2n + 1] (a root;
+NM_CLINES  = 64                     ; 0: none yet)
+pr_flush   = nm_cache + 4           ; builtins.s print: a full capture is
+                                    ; written out, no longer restartable (U9)
+pr_nofr    = pr_flush + 2           ; exc.s: an exception's text is printed:
+                                    ; an instance natively, never a frame
+pr_mark    = pr_nofr + 2            ; print: where in the capture the
+                                    ; argument being printed starts (a raise
+                                    ; writes out what was before it)
+dn_opq     = pr_mark + 2            ; BINARY's native re-run: its two
+                                    ; operands, opaque to eq_other (#41;
+                                    ; +2 0: none)
+srt_kp     = dn_opq + 8             ; <keysort>: the keys' first cell (0: none)
+srt_key    = srt_kp + 4             ; srt_kw, mm_go: the key= given,
+bi_keyf    = srt_key + 4            ; and 1 when there is one (not None)
+srt_fast   = bi_keyf + 2            ; methods.s ms_lt: 1 all ints, 2 all strs
+srt_pv     = srt_fast + 2           ; ms_small: binary insertion's pivot (4)
+bo_args    = srt_pv + 4             ; dicts.s dict_or: the operands as arguments (8)
+                                    ; (moved here from after pl_tab when
+                                    ; U13's prelude functions filled Tier 1's
+                                    ; block)
+ht_noeq    = bo_args + 8            ; hash.s ht_find: 1 when a hash-equal key
+                                    ; that isn't the same object counts as
+                                    ; different (<ht>'s put and delete: the
+                                    ; prelude has compared, U14)
+dn_hop     = ht_noeq + 2            ; dunders.s dn_redirect: the HOP_* the
+                                    ; redirect's record names (<ht>(9), U14)
+mc_null    = dn_hop + 2             ; methods.s mc_self: this CALL_METHOD's self
+                                    ; was NULL (the values moved over it: no
+                                    ; method's record runs it again, #51.2)
+cp_kr0     = mc_null + 2            ; compiler.s cp_fold: a run of int LOAD_CONSTs
+cp_kr1     = cp_kr0 + 2             ; from cp_kr0 to cp_kr1 ($FFFF: none)
+fo_s       = cp_kr1 + 2             ; seam.s ts_fold_l: S while folding (0: not)
+bi_base    = fo_s + 2               ; vm.s: a call's callee slot on the VM stack
+                                    ; (its arguments: bi_args, there or in a tuple)
+nm_lambda  = bi_base + 4            ; the name index of "<lambda>"
+cp_pntop   = nm_lambda + 2          ; compiler.s cp_params: cp_pnames in use (bytes)
+ca_top     = cp_pntop + 2           ; compiler.s cp_args: ca_stk in use (bytes)
+                                    ; (moved here from after pl_tab when
+                                    ; U14's prelude functions filled Tier 1's
+                                    ; block)
+c3_n       = ca_top + 2             ; classes.s cl_c3 (a class's MRO, C3):
+c3_k       = c3_n + 2               ; the bases, the MRO's items so far, a
+c3_i       = c3_k + 2               ; sequence and an item being looked at,
+c3_j       = c3_i + 2               ; a candidate (4), and per sequence its
+c3_c       = c3_j + 2               ; head (C3_MAX + 1 words)
+c3_h       = c3_c + 4               ; (where its holds start in gc_tmp)
+                                    ; (moved here from after fr_knext when
+                                    ; U15b's prelude function filled Tier 1's
+                                    ; block)
+C3_MAX     = 63                     ; (bases at most: a deviation)
+c3_head    = cp_pnames              ; (the heads: in the compiler's cp_pnames,
+                                    ; which no compile uses while a class is
+                                    ; made: <mkclass> never compiles)
+        .assert c3_head + (C3_MAX+1)*2 <= CP_PN_END | $030000, "C3's heads overrun cp_pnames"
+nm_dkeys   = c3_h + 2               ; dicts.s nm_str: the strs of the names
+                                    ; classes and dunders use (cn_first on,
+                                    ; CN_N + DN_N), made at boot (a root; 0:
+                                    ; not yet), #58.2
+        .assert nm_dkeys + 4 <= gc_work, "T4's dunder state runs into gc_work"
+TS_STATE_END = cl_epoch + 2
         .assert mt_grid + MR_ROWS*MT_NAMES <= cp_kwtop, "the method grid runs into cp_kwn"
         .assert TS_STATE_END <= nm_text, "Tier 1's state runs into the name text"
         .assert nm_next + NM_MAX*2 <= lx_tok0, "the name chains run into Tier 1's state"
+; bank $00, $6000-$6A08: the REPL's line history (bridge.s getlnh, T4 U1):
+; a fixed ring outside the heap, which nothing else in the ROM uses, and
+; which no shadowing copies ($6000-$9FFF shadows only odd banks). Cleared
+; at ts_init (a reset), kept across errors and Ctrl-C. Palimpsest's code
+; reads it in emulation mode with DBR = 0; Threadsnake's, long.
+rh_ring    = $6000          ; RH_N slots of 256 bytes: a length, the line
+RH_N       = 10             ; (high bits set, as GETLN keeps it)
+rh_magic   = $6A00          ; RH_MAGIC once ts_init has set it up
+RH_MAGIC   = $4852
+rh_head    = $6A02          ; the slot the next line goes in
+rh_count   = $6A03          ; lines kept (to RH_N)
+rh_cur     = $6A04          ; while a line is read: how far back it is (0:
+                            ; the new line)
+rh_col     = $6A05          ; and the column it started at
+rh_t       = $6A06          ; scratch
+rh_r       = $6A07
+rh_t2      = $6A08
+        .assert rh_ring + RH_N*256 <= rh_magic && rh_t2 < $6A10, "the history ring's span"
 ; bank $04: bytecode being compiled, and its constants
 cp_code    = $040000        ; bytecode, to $04BFFF
 CP_CODE_END = $C000
@@ -394,6 +484,9 @@ CU_MODULE  = 0
 CU_SINGLE  = 1              ; a REPL line: expression statements echo
 CU_FUNC    = 2
 CU_EVAL    = 3              ; one expression, returned (eval())
+CU_CLASS   = 4              ; a class body (T4): its names are its
+                            ; namespace's (LOAD_NAME ...), local 0 that
+                            ; dict; the functions in it don't see them
 CU_PYDONE  = $8000          ; cp_compile: end the code with PYDONE (pythia.s)
 CU_PYVAL   = $4000          ; (with CU_PYDONE and CU_EVAL) its value, not its
                             ; repr: a steer's <expr> (pythia.s PY_EVALV)
@@ -454,6 +547,7 @@ gc_root    = $F4            ; a code object about to get its first frame
 C_NONE     = $04
 C_FALSE    = $08
 C_TRUE     = $0C
+C_NOTIMPL  = $10            ; NotImplemented (T4 U7: dunders.s)
 C_BUILTIN  = $40            ; builtin k is C_BUILTIN + 4k
 C_METHOD   = $200           ; method k (methods.s mt_tab) is C_METHOD + 4k
 INT_MAX    = $3FFFFFFF
@@ -474,12 +568,18 @@ TY_DICT    = 11             ; hash.s: +4 used (2), +6 fill (2), +8 the table
 TY_SET     = 12             ; (TY_HTAB, 0: none yet), +12 the entries (TY_CELLS)
 TY_FROZENSET = 13
 TY_HTAB    = 14             ; +4 mask, +6 the fill to resize at, +8 the slots
-TY_BOUND   = 15             ; +4 a method cell, +8 its self: [].append
+TY_BOUND   = 15             ; +4 a method cell or (T4) a Python function,
+                            ; +8 its self: [].append, x.f
 TY_VIEW    = 16             ; +4 kind (int: 0 keys, 1 values, 2 items), +8 the dict
 TY_CELL    = 17             ; +4 a closure's variable (0: unbound)
 TY_GEN     = 18             ; gens.s: laid out as TY_ITER, kind IT_GEN
 TY_EXC     = 19             ; exc.s: an exception (EX_* below)
-TY_N       = 20
+TY_CLASS   = 20             ; classes.s: a class (CL_* below)
+TY_INST    = 21             ; classes.s: an instance (IN_* below)
+TY_SUPER   = 22             ; classes.s: super(C, x): +4 C, +8 x
+TY_DESCR   = 23             ; classes.s: staticmethod, classmethod,
+                            ; property (DS_* below)
+TY_N       = 24
 ; code object fields
 CO_VERSION = 4              ; bytecode format version (byte)
 CO_NARGS   = 5
@@ -511,7 +611,7 @@ CO_CONSTS  = 28             ; then: the constants (4 bytes each), the
                             ; local names (2), the qualname's (2), the free
                             ; variables (4), the cells (2), the bytecode,
                             ; the line table, the exception table
-TS_BC_VERSION = 3
+TS_BC_VERSION = 5
 CO_SPARE   = 2              ; cells a frame's stack has past its deepest
                             ; (cp_finish): a callee shifted under its
                             ; arguments (mt_call_bound, gens.s gen_opcall)
@@ -535,7 +635,67 @@ FR_CODE    = 4
 FR_PREV    = 8
 FR_IP      = 12             ; saved: offset of the next bytecode in the code object
 FR_SP      = 14             ; saved: offset of the free stack cell in the frame
-FR_LOCALS  = 16
+FR_KIND    = 16             ; T4: how a return into this frame is delivered,
+                            ; while it waits in a call (FRK_*; 0: as any;
+                            ; op_return, classes.s dn_ret); 2 bytes spare
+FR_LOCALS  = 20
+FRK_INIT   = 1              ; it called a class: the instance waits in the
+                            ; callee's slot; __init__'s return must be None
+FRK_PROPM  = 2              ; LOAD_METHOD met a property: its getter's
+                            ; value, then a NULL self (U6)
+FRK_DROPA  = 3              ; STORE_ATTR, DELETE_ATTR met a property: its
+                            ; setter's or deleter's value goes
+; Each kind comes from opcodes of ONE length (#9, #16.6): dn_ret finds the
+; op's start as vm_ip less it. FRK_INIT: CALL, CALL_KW, CALL_METHOD,
+; CALL_METHOD_KW and CALL_EX, every one OPL_CALL long (closures.s op_len
+; takes their lengths from it).
+OPL_CALL   = 2
+OPL_ATTR   = 3              ; LOAD_METHOD, STORE_ATTR, DELETE_ATTR's length
+                            ; (FRK_PROPM's, FRK_DROPA's)
+FRK_BINI   = 4              ; BINARY met an instance (T4 U7, dunders.s):
+FRK_BINF   = 5              ; its __iadd__, its __add__ (a's), its
+FRK_BINR   = 6              ; __radd__ (b's: a copy of a above [a b])
+FRK_CMPF   = 7              ; a's __lt__ ... (U8)
+FRK_CMPR   = 8              ; b's reflected one (a copy of a above [a b])
+FRK_CMPFN  = 9              ; a's __eq__ for !=, its answer inverted
+FRK_CMPRN  = 10             ; b's __eq__ for !=, inverted (a's copy above)
+FRK_CONT   = 11             ; b's __contains__ for in, not in (a's copy)
+FRK_STR    = 12             ; str(x)'s __str__ (or its __repr__): a str (U9;
+FRK_REPR   = 13             ; repr(x)'s __repr__: a call, OPL_CALL long)
+FRK_ITER   = 14             ; GET_ITER's __iter__: an iterator (U10), an
+                            ; instance's wrapped (IT_INST)
+FRK_ITERC  = 15             ; iter(x)'s __iter__: an iterator (a call)
+FRK_NEXT   = 16             ; FOR_ITER's __next__ (its StopIteration ends the
+                            ; loop: unwind.s)
+FRK_SENDN  = 17             ; SEND's (yield from's) __next__ (its
+                            ; StopIteration's value ends it)
+FRK_REDO1  = 18             ; gens.s gen_opcall's (#9, #42): the op runs
+FRK_REDO2  = 19             ; again on what the prelude gave, its length
+FRK_REDO3  = 20             ; 1, 2 or 3 back from the caller's FR_IP: the
+                            ; echo (PRINT_EXPR); +=, STAR_EXTEND; the unpacks
+FRK_TRB1   = 21             ; NOT's truth from __bool__, from __len__ (U11)
+FRK_TRL1   = 22
+FRK_TRB3   = 23             ; the conditional jumps' (POP_JUMP_IF_FALSE,
+FRK_TRL3   = 24             ; JUMP_IF_FALSE_OR_POP, JUMP_IF_TRUE_OR_POP)
+FRK_LEN    = 25             ; len(x)'s __len__ (a call)
+FRK_GETI   = 26             ; SUBSCR's __getitem__, STORE_SUBSCR's
+FRK_SETI   = 27             ; __setitem__ and DELETE_SUBSCR's __delitem__
+FRK_DELI   = 28             ; (each 1 long)
+FRK_WEXIT  = 30             ; WITH_EXIT's __exit__ (U16: dunders.s dn_wexit)
+FRK_POP    = 29             ; gen_opcall's: the op is done, what came
+                            ; back is dropped (STORE_SUBSCR, DELETE_SUBSCR
+                            ; on a dict, U14)
+OPL_BIN    = 2              ; BINARY's length (FRK_BIN*'s, FRK_REDO2's)
+OPL_PRINT  = 1              ; PRINT_EXPR's (FRK_REDO1's: the echo)
+OPL_STAREXT = 2             ; STAR_EXTEND's (FRK_REDO2's)
+OPL_UNPACK = 3              ; UNPACK_SEQUENCE's, UNPACK_EX's (FRK_REDO3's)
+OPL_SUBSCR = 1              ; SUBSCR's, STORE_SUBSCR's, DELETE_SUBSCR's
+OPL_BUILD  = 3              ; BUILD_MAP's, BUILD_SET's (u16 n), and
+OPL_ADDC   = 2              ; SET_ADD's, MAP_ADD's (u8 d): U14b's <hmap>
+                            ; (dunders.s dn_redirect's <hop>, U14)
+OPL_NOT    = 1              ; NOT's (FRK_TRB1's, FRK_TRL1's, #47.2)
+OPL_JUMP   = 3              ; the conditional jumps' (FRK_TRB3's, FRK_TRL3's)
+OPL_WITH   = 1              ; WITH_EXIT's (FRK_WEXIT's), BEFORE_WITH's
 
 ; ---- tokens ----
 T_EOF      = 0
@@ -611,19 +771,22 @@ KW_FOR     = 16
 KW_IN      = 17
 KW_IS      = 18
 KW_LAMBDA  = 19
+KW_CLASS   = 20
 KW_FROM    = 22
 KW_TRY     = 23
 KW_EXCEPT  = 24
 KW_FINALLY = 25
 KW_RAISE   = 26
+KW_WITH    = 27
 KW_AS      = 28
 KW_ASSERT  = 29
 KW_DEL     = 30
 KW_YIELD   = 31
 KW_NONLOCAL = 32
 KW_N       = 35             ; every Python keyword is reserved
-BI_N       = 52             ; builtins, named after the keywords
+BI_N       = 78             ; builtins, named after the keywords
 ; builtins that are also types (isinstance, <class '...'>)
+BI_PRINT   = 0              ; (U9: its restart record)
 BI_STR     = 2
 BI_RANGE   = 7
 BI_LIST    = 8
@@ -636,6 +799,8 @@ BI_SORTED  = 15             ; (the restart record names these)
 BI_MIN     = 19
 BI_MAX     = 20
 BI_SUM     = 21
+BI_KEYSORT = 32             ; (<keysort>: U13's record)
+BI_HASH    = 14             ; (hash(): U14's)
 BI_ANY     = 22
 BI_ALL     = 23
 BI_REVERSED = 16
@@ -646,6 +811,30 @@ BI_INT     = 30
 BI_BOOL    = 31
 BI_TYPE    = 38
 BI_FROMKEYS = 39
+BI_OBJECT  = 52
+BI_MKCLASS = 53             ; <mkclass>(name, bases, ns, code): a class
+BI_ISSUBCLASS = 54
+BI_GETATTR = 55             ; (getattr, hasattr, setattr, delattr: U4b)
+BI_SUPER   = 59             ; (U5)
+BI_OBJINIT = 60             ; <objinit>: object.__init__
+BI_STATICM = 61             ; staticmethod, classmethod, property (U6):
+BI_CLASSM  = 62             ; BI_STATICM + a descriptor's kind (DS_KIND)
+BI_PROPERTY = 63
+BI_PGETTER = 64             ; <pgetter>, <psetter>, <pdeleter>: a
+BI_PSETTER = 65             ; property's getter(), setter(), deleter()
+BI_PDELETER = 66
+BI_VARS    = 67             ; vars() (U6d)
+BI_OBJEQ   = 68             ; object's __eq__, __ne__, __repr__, __str__,
+BI_OBJNE   = 69             ; through super() and object.X (U9, #40.2)
+BI_OBJREPR = 70
+BI_OBJSTR  = 71
+BI_RSET    = 72             ; <rset>(): the objects being repr'd (U9b)
+BI_CALLABLE = 73            ; callable() (U12, #48)
+BI_HT      = 74             ; <ht>(op, ...): the prelude's hash-table
+                            ; primitives (U14)
+BI_OBJHASH = 75             ; object.__hash__ (U14, #36.3)
+BI_EXCINIT = 76             ; <excinit>, <excstr>: BaseException's __init__
+BI_EXCSTR  = 77             ; and __str__, through super() (U15: exc.s)
 C_TYPEX    = $0800          ; any other type (NoneType, function, an
                             ; iterator's...) is C_TYPEX + 4 * its TX_* code
 C_EXC      = $0A00          ; exception class k (exc.s EX_*) is C_EXC + 4k
@@ -679,13 +868,14 @@ EX_SYSTEM  = 25             ; SystemError
 EX_GENEXIT = 26             ; GeneratorExit
 EX_N       = 27
 ; an exception's fields
-EX_CLASS   = 4              ; its class (C_EXC + 4k)
-EX_ARGS    = 8              ; a tuple
-EX_CONTEXT = 12             ; __context__ (None: none)
-EX_CAUSE   = 16             ; __cause__
-EX_TB      = 20             ; its traceback (None: none yet)
-EX_FLAGS   = 24             ; EXF_* (not a cell)
-EX_SIZE    = 28             ; (a heap object's size is a multiple of 4)
+EX_CLASS   = 4              ; its class: C_EXC + 4k, or (U15) a TY_CLASS
+EX_DICT    = 8              ; its attributes (a dict; 0: none yet)
+EX_ARGS    = 12             ; a tuple
+EX_CONTEXT = 16             ; __context__ (None: none)
+EX_CAUSE   = 20             ; __cause__
+EX_TB      = 24             ; its traceback (None: none yet)
+EX_FLAGS   = 28             ; EXF_* (not a cell)
+EX_SIZE    = 32             ; (a heap object's size is a multiple of 4)
 EXF_SUPPRESS = $0001        ; __suppress_context__
 EXF_NOPAUSE = $0002         ; let go from a pause: it never pauses again
 EXM_CAUSE  = $8000          ; (ex_mkf only: the cause is ex_cur)
@@ -696,6 +886,86 @@ EXF_HARD   = $0004          ; a hard stop: no except clause catches it (a
                             ; finally runs): KILL, the user's Ctrl-C in an
                             ; agent's code, an EXEC still running 1 s past
                             ; its TimeoutError
+; a class's fields (TY_CLASS, classes.s)
+CL_NAME    = 4              ; its __name__ (a str)
+CL_QUAL    = 8              ; its __qualname__ (a str)
+CL_BASES   = 12             ; a tuple
+CL_MRO     = 16             ; a tuple: itself first, object last
+CL_DICT    = 20             ; its namespace (a dict)
+CL_MODULE  = 24             ; its __module__ (its namespace's, kept here
+                            ; for printing it, which allocates nothing)
+CL_EPOCH   = 28             ; (not cells:) cl_epoch when CL_HASP and
+CL_HASP    = 30             ; CL_DMASK were worked out (classes.s
+CL_DMASK   = 32             ; cl_fresh): its MRO's property names; a bit
+CL_SIZE    = 36             ; per dunder family it has (dunders.s dn_kbit)
+DM_RAWKEY  = $8000          ; (CL_DMASK+2:) a key along the MRO no name spells
+; an instance's fields (TY_INST, classes.s)
+IN_CLASS   = 4              ; its class (a TY_CLASS, or object's cell)
+IN_DICT    = 8              ; its attributes (a dict; 0: none yet)
+IN_SIZE    = 12
+        .assert EX_CLASS = IN_CLASS && EX_DICT = IN_DICT, "an exception's class and dict where an instance's are (U15: classes.s reads both alike)"
+; a descriptor's fields (TY_DESCR, classes.s)
+DS_KIND    = 4              ; an int cell: 0 static, 1 class, 2 property
+DS_STATIC  = 0
+DS_CLASS   = 1
+DS_PROP    = 2
+DS_FUNC    = 8              ; its function; a property's getter
+DS_FSET    = 12             ; a property's setter, deleter and doc (None:
+DS_FDEL    = 16             ; none)
+DS_DOC     = 20
+DS_NAME    = 24             ; its name, 2n + 1 for name n (None: none; #33.1)
+DS_SIZE    = 28
+; the names classes use (dunders.s cn_strs: name cn_first + CN_*)
+CN_NS      = 0              ; "<ns>": a class body's local 0
+CN_MODULE  = 1
+CN_QUAL    = 2
+CN_BASES   = 3
+CN_MRO     = 4
+CN_DOC     = 5
+CN_MAIN    = 6              ; "__main__": a class's __module__ (until T6)
+CN_INIT    = 7
+CN_CLASS   = 8              ; "__class__"
+CN_DICT    = 9              ; "__dict__"
+CN_SELF    = 10             ; "__self__" (a bound method's)
+CN_FUNC    = 11             ; "__func__"
+CN_MROF    = 12             ; "mro" (a class's method: prelude.s <mro>)
+CN_CELL    = 13             ; "__classcell__" (U5: the __class__ cell)
+CN_FGET    = 14             ; a property's fget, fset, fdel (U6)
+CN_FSET    = 15
+CN_FDEL    = 16
+CN_GETTER  = 17             ; and its getter, setter, deleter
+CN_SETTER  = 18
+CN_DELETER = 19
+CN_DOCKW   = 20             ; "doc": property()'s keyword (#29.2)
+CN_ENTER   = 21             ; "__enter__", "__exit__" (U16: with)
+CN_EXIT    = 22
+CN_N       = 23
+; ...then the dunders' (dunders.s cn_strs, in $FC: T4 U7), from
+; cn_first + CN_N: NotImplemented's name, the binary op families' (DF_*)
+; __f__, then their __rf__, their __if__, then the unary ones.
+DF_N       = 11             ; the binary op families: B_ADD..B_MOD, then
+                            ; B_POW..B_OR (B_* - 10)
+DN_NOTIMPL = CN_N
+DN_FWD     = CN_N + 1       ; + DF_*: __add__ ...
+DN_REFL    = DN_FWD + DF_N  ; + DF_*: __radd__ ...
+DN_INPL    = DN_REFL + DF_N ; + DF_*: __iadd__ ...
+DN_UNARY   = DN_INPL + DF_N ; + 0, 1, 2: __neg__, __pos__, __invert__
+DN_CMP     = DN_UNARY + 3   ; + B_* - B_EQ: __eq__, __ne__, __lt__, __le__,
+                            ; __gt__, __ge__ (U8)
+DN_CONTAINS = DN_CMP + 6    ; __contains__ (U8)
+DN_STR     = DN_CONTAINS + 1 ; __str__, __repr__ (U9)
+DN_REPR    = DN_STR + 1
+DN_ITER    = DN_REPR + 1    ; __iter__, __next__ (U10)
+DN_NEXT    = DN_ITER + 1
+DN_LEN     = DN_NEXT + 1    ; __len__, __bool__, __getitem__, __setitem__,
+DN_BOOL    = DN_LEN + 1     ; __delitem__, __call__ (U11)
+DN_GETITEM = DN_BOOL + 1
+DN_SETITEM = DN_GETITEM + 1
+DN_DELITEM = DN_SETITEM + 1
+DN_CALL    = DN_DELITEM + 1
+DN_REVERSED = DN_CALL + 1   ; __reversed__ (#45.2)
+DN_HASH    = DN_REVERSED + 1 ; __hash__ (U14)
+DN_N       = DN_HASH + 1 - CN_N ; (NotImplemented's name included)
 ; the attribute names exceptions have (ex_anames)
 EA_ARGS    = 0
 EA_VALUE   = 1
@@ -811,7 +1081,18 @@ OP_POP_FINALLY = 67         ; u8 k: [prev X W] k cells under the top go,
                             ; prev back to vm_exc (a return out of one)
 OP_FRAME_IN = 68            ; P6 (pause.s): a pause's frame's locals into
 OP_FRAME_OUT = 69           ; this one's / back (an EXEC or EVAL in it)
-OP_COUNT   = 70
+; T4 (classes.s): a class body's names, in its namespace (local 0)
+OP_LOAD_NAME = 70           ; u16 name: the namespace's, else a global
+OP_STORE_NAME = 71          ; u16 name
+OP_DELETE_NAME = 72         ; u16 name
+OP_LOAD_CLASSDEREF = 73     ; u16 free slot: the namespace's, else the
+                            ; cell's (a class in a function: closures.s)
+OP_BEFORE_WITH = 74         ; [m] -> [exit m enter(m)]: a with's start (U16)
+OP_WITH_EXIT = 75           ; [exit m prev X W] -> the same, exit(m, ...) called
+                            ; (W True: X swallowed when its answer is true)
+OP_NOP     = 76             ; nothing: after each with op, so what the op's
+                            ; own frame push raises is looked up at it (#58.1)
+OP_COUNT   = 77
 FW_NORMAL  = 0              ; OP_FINALLY: [] -> [prev None False]
 FW_EXC     = 1              ; [e] -> [prev e True], e being handled
 FW_RETURN  = 2              ; [v] -> [prev v stub]
@@ -867,6 +1148,19 @@ entry:  phb
 ; THUNK thunk, entry: a routine in this bank that calls another bank's
 ; long entry: a dispatch table's target here, whose routine is there.
 ; Entry A16 I16; exit A16 I16; as the routine.
+; NAMESTR n, "text": a str object in ROM (TY_STR; n <= 14 characters) in
+; an NS_SIZE-byte slot: a class's and a dunder's names (dunders.s
+; cn_strs), which dicts.s nm_str hands out without allocating (#58.2).
+; Nothing sweeps one (it isn't in the heap), and a mark goes nowhere
+; (ROM): the collector never needs to keep it.
+NS_SIZE    = 20
+.macro NAMESTR n, text
+        .byte TY_STR, 0
+        .word NS_SIZE
+        .word n
+        .byte text
+        .res NS_SIZE - 6 - n, 0
+.endmacro
 .macro THUNK thunk, entry
 thunk:  jsl entry
         rts
@@ -882,8 +1176,8 @@ thunk:  jsl entry
         lda f:gc_tmpn
         cmp #GC_TMP_N*4
         bcc @room
-        ldx #e_held & $FFFF     ; (a defect: holds nest too deep)
-        jml ts_raise_l
+        ldx #ec_held & $FFFF     ; (a defect: holds nest too deep)
+        jml ts_raise_fc_l
 @room:  tax
         lda p0
         sta f:gc_tmp,x

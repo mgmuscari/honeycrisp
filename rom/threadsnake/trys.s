@@ -76,8 +76,8 @@ cp_fb_push:
         lda f:fb_top
         cmp #FB_MAX*FB_SIZE
         bcc @room
-        ldx #e_nested & $FFFF
-        jml ts_raise_l
+        ldx #ec_nested & $FFFF
+        jml ts_raise_fc_l
 @room:  tax
         clc
         adc #FB_SIZE
@@ -324,8 +324,8 @@ cp_bound_now:
         plx
         pla
         rts
-@bad:   ldx #e_bound & $FFFF
-        jml ts_raise_l
+@bad:   ldx #ec_bound_m & $FFFF
+        jml ts_raise_fc_l
 ; Per opcode: 1 when it is call-like (a call, FOR_ITER, SEND, a yield,
 ; and the ops that hand their work to a prelude function: gens.s
 ; gen_opcall).
@@ -335,6 +335,8 @@ cp_calllike:
         .byte 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 1, 1
         .byte 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0
         .byte 0, 0
+        .byte 0, 0, 0, 0        ; LOAD_NAME .. LOAD_CLASSDEREF
+        .byte 1, 1, 0           ; BEFORE_WITH, WITH_EXIT, NOP
         .assert * - cp_calllike = OP_COUNT, "an opcode without its call-like flag"
         .assert OP_CALL = 17 && OP_SEND = 59 && OP_STAR_EXTEND = 50, "cp_calllike's order"
 
@@ -381,8 +383,8 @@ cp_try:
         beq @exc
         cmp #T_KW+KW_FINALLY
         beq @fin
-        ldx #e_tryblock & $FFFF
-        jml ts_raise_l
+        ldx #ec_tryblock & $FFFF
+        jml ts_raise_fc_l
 @exc:   jsr cp_excepts
 @fin:
 ; The finally, if there is one (tk = finally), else a bare END_FINALLY
@@ -576,8 +578,8 @@ cp_excepts:
 @cl:    jsr cp_fb_cur
         lda f:fb_stk+FB_BARE,x
         beq @ok
-        ldx #e_baremust & $FFFF
-        jml ts_raise_l
+        ldx #ec_baremust & $FFFF
+        jml ts_raise_fc_l
 @ok:    lda #CP_SK_EXCEPT
         jsr cp_header
         jsr lx_next
@@ -745,6 +747,212 @@ cp_excepts:
         jsr cp_patch_here
         pla
         rts
+
+; ---- with (U16) --------------------------------------------------------------
+
+; with ITEM, ...: suite. Each item is a try whose finally calls its
+; __exit__ (the next item inside it), on the machinery above:
+;
+;       <E> BEFORE_WITH NOP     [exit m v] (__enter__'s frame between)
+;       <store T> or POP_TOP    [FINALLY -> FX, depth d: exit m]
+;       <suite, or the next item>
+;       FINALLY normal          [exit m prev None False]
+;   FF: WITH_EXIT NOP           [CLEANUP -> CF, depth d+1] exit(m, ...); an
+;       END_FINALLY             exception it answers true is gone
+;       JUMP out
+;   CF: POP_EXCEPT 1  RERAISE
+;   FX: FINALLY exc  JUMP FF    [exit m prev e True]
+;       (stubs: [exit m v] or [exit m None], the two dropped, then on)
+;  out: POP_TOP POP_TOP
+;
+; The exit's code has the with's line (CPython's traceback has it there).
+; Each with op is followed by a NOP (#58.1): the ops are call-like, and
+; what the push of their dunder's frame raises (RecursionError, an
+; argument's TypeError, the poll's) is looked up past the op, at the NOP:
+; outside the region for __enter__'s, inside the exit's cleanup (which
+; gives the exception state back) for __exit__'s.
+; Entry A16 I16, tk = with; exit A16 I16.
+cp_with:
+        lda #CP_SK_WITH
+        jsr cp_header
+        lda f:lx_tokl
+        pha
+        jsr lx_next
+        pla
+; One item (A = the with's line), the rest of them and the suite inside.
+cp_with_item:
+        pha                     ; 1,s: the line
+        lda #0
+        jsr cp_expr
+        lda #OP_BEFORE_WITH
+        jsr cp_emit
+        lda #OP_NOP
+        jsr cp_emit
+        lda #3                  ; [m] -> [exit m enter m] for its call,
+        jsr cp_stack
+        lda #-1                 ; then [exit m v]
+        jsr cp_stack
+        jsr cp_bound_now        ; (the region starts)
+        lda #FBK_TRY
+        jsr cp_fb_push          ; (its depth d: [exit m], without v)
+        lda f:fb_stk+FB_DEPTH,x
+        dec a
+        sta f:fb_stk+FB_DEPTH,x
+        lda cu_code
+        sta f:fb_stk+FB_START,x
+        lda tk
+        cmp #T_KW+KW_AS
+        bne @noas
+        jsr lx_next
+        jsr cp_target
+        bra @body
+@noas:  lda #OP_POP_TOP
+        jsr cp_emit
+        lda #-1
+        jsr cp_stack
+@body:  lda tk
+        cmp #T_COMMA
+        bne @suite
+        jsr lx_next
+        lda 1,s
+        jsr cp_with_item
+        bra @fin
+@suite: jsr cp_suite
+@fin:   lda f:lx_tokl           ; the exit's code: the with's line
+        pha
+        lda 3,s
+        sta f:lx_tokl
+        jsr cp_line
+        jsr cp_bound_now
+        lda cu_code
+        pha                     ; 1,s: the region's end
+        lda #OP_FINALLY         ; the normal way in: [exit m prev None False]
+        jsr cp_emit
+        lda #FW_NORMAL
+        ldx #$0000
+        jsr cp_emit_op16
+        lda #3
+        jsr cp_dplus
+        jsr cp_fb_cur           ; FF (the jumps to it land here)
+        lda f:fb_stk+FB_JF,x
+        jsr cp_patch_here
+        jsr cp_bound_now
+        lda cu_code
+        pha                     ; 1,s: FF, 3,s: the end
+        lda #OP_WITH_EXIT
+        jsr cp_emit
+        lda #OP_NOP
+        jsr cp_emit
+        lda #5                  ; ([exit m a b c] above, for its call)
+        jsr cp_stack
+        lda #-5
+        jsr cp_stack
+        jsr cp_bound_now
+        lda 1,s                 ; its cleanup's region: FF .. here
+        sta t0
+        lda cu_code
+        sta t0+2
+        lda #OP_END_FINALLY
+        jsr cp_emit
+        lda #0
+        jsr cp_dplus
+        lda #OP_JUMP            ; on, over the rest
+        ldx #$FFFF
+        jsr cp_emit_op16
+        pha                     ; 1,s: the jump over, 3,s FF, 5,s the end
+        lda cu_code             ; CF: [exit m prev e'] -> prev back, e' raised
+        sta t1
+        jsr cp_fb_cur
+        lda f:fb_stk+FB_DEPTH,x
+        inc a
+        ora #EXK_CLEANUP<<8
+        sta t1+2
+        jsr cp_ex_add
+        lda #2
+        jsr cp_dplus
+        jsr cp_cleanup
+        jsr cp_fb_cur           ; FX: the region's handler
+        lda f:fb_stk+FB_START,x
+        sta t0
+        lda 5,s
+        sta t0+2
+        lda cu_code
+        sta t1
+        lda f:fb_stk+FB_DEPTH,x
+        ora #EXK_FINALLY<<8
+        sta t1+2
+        jsr cp_ex_add
+        lda #1                  ; [exit m e] -> [exit m prev e True]
+        jsr cp_dplus
+        lda #OP_FINALLY
+        jsr cp_emit
+        lda #FW_EXC
+        ldx #$0000
+        jsr cp_emit_op16
+        lda #2
+        jsr cp_stack
+        lda 3,s                 ; and to FF
+        jsr cp_jump_back
+        pla                     ; (1,s: the jump over, 3,s lx_tokl, 5,s
+        sta 3,s                 ; the line)
+        pla
+        jsr cp_fb_pop           ; the stubs (the record's chains)
+        lda f:fb_stk+FB_RET,x   ; a return's: [exit m v] -> [v]
+        cmp #$FFFF
+        beq @nret
+        jsr cp_patch_here
+        lda #1
+        jsr cp_dpop
+        lda #OP_ROT_THREE
+        jsr cp_emit
+        jsr cp_pop2
+        lda #EW_RET
+        jsr cp_exit
+@nret:  lda #FB_BRK             ; a break's, a continue's: [exit m None]
+        ldy #EW_BRK
+        jsr @jstub
+        lda #FB_CONT
+        ldy #EW_CONT
+        jsr @jstub
+        pla                     ; what jumps over them lands here: [exit m]
+        jsr cp_patch_here
+        lda #0
+        jsr cp_dpop
+        jsr cp_pop2
+        pla                     ; lx_tokl back
+        sta f:lx_tokl
+        pla
+        rts
+; The stub on chain A (FB_BRK, FB_CONT) of the record just popped,
+; going on as Y (EW_*) says.
+@jstub: clc
+        adc f:fb_top
+        tax
+        lda f:fb_stk,x
+        cmp #$FFFF
+        beq @jx
+        phy
+        jsr cp_patch_here
+        lda #1
+        jsr cp_dpop
+        lda #OP_POP_TOP
+        jsr cp_emit
+        lda #-1
+        jsr cp_stack
+        jsr cp_pop2
+        pla
+        jmp cp_exit
+@jx:    rts
+
+; POP_TOP twice (a with's exit and m).
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+cp_pop2:
+        lda #OP_POP_TOP
+        jsr cp_emit
+        lda #OP_POP_TOP
+        jsr cp_emit
+        lda #-2
+        jmp cp_stack
 
 ; ---- raise, assert ----------------------------------------------------------
 

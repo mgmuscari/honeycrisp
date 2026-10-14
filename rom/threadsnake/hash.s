@@ -98,13 +98,17 @@ ts_hash:
         cmp #TY_DICT
         beq @no
         cmp #TY_SET
-        bne @id
+        beq @no
+        jsr ty_inst             ; an instance: its class's __hash__ (U14:
+        bne @id                 ; dunders.s, back here when it has none)
+        jsl dn_hashinst_l
+        bra @id
 @no:    lda t0
         sta err_a
         lda t0+2
         sta err_a+2
-        ldx #e_unhashable & $FFFF
-        jmp ts_raise
+        ldx #ec_unhashable & $FFFF
+        jmp ts_raise_fc
 
 ; m0 = m0 * 33 ^ A: one step of the hashes below (32 bits).
 ; Entry A16 I16; exit A16 I16. A, X, m1 clobbered.
@@ -193,8 +197,8 @@ hs_cells:
         tsc
         cmp #TS_STACK_LOW
         bcs @room
-        ldx #e_hashdepth & $FFFF
-        jmp ts_raise
+        ldx #ec_hashdepth & $FFFF
+        jmp ts_raise_fc
 @room:  lda t0+2
         pha
         lda t0
@@ -502,7 +506,9 @@ ht_find:
         beq @found
         dey
         dey
-@eq:    jsr ht_eq               ; equal?
+@eq:    lda f:ht_noeq           ; (<ht>'s: the prelude compared, U14)
+        bne @next
+        jsr ht_eq               ; equal?
         bcs @found
         jsr ht_ptrs
 @next:  lda ht_n
@@ -523,6 +529,104 @@ ht_find:
         jsr ht_slotval
         sec
         rts
+
+; r0 = a tuple of the entries (their indices, as ints) whose stored hash
+; is the cell t2, in the order t2's probes meet them in the dict or set
+; t3, up to the first empty slot: the keys a lookup would compare, for
+; the prelude's <hfind> (dunders.s <ht>, U14). Two passes: count, then
+; fill (tp_new's cells before anything else allocates).
+; Entry A16 I16; exit A16 I16. A, X, Y, p0, p1, p2, mp clobbered.
+ht_cands:
+        stz mp+2                ; counting
+        jsr @scan
+        lda mp
+        jsr tp_new
+        lda p0
+        sta r0
+        lda p0+2
+        sta r0+2
+        lda #$0001              ; filling
+        sta mp+2
+@scan:  stz mp
+        ldy #10                 ; no table: none
+        lda [t3],y
+        bne @t
+        rts
+@t:     jsr ht_ptrs
+        jsr ht_start
+@run:   jsr ht_run
+@probe: jsr ht_slotval
+        cmp #$FFFF
+        beq @x
+        cmp #HT_DUMMY
+        bcs @next
+        pha                     ; 1,s: the entry
+        jsr ent_off
+        tay
+        lda [p2],y
+        cmp t2
+        bne @nm
+        iny
+        iny
+        lda [p2],y
+        cmp t2+2
+        bne @nm
+        lda mp+2
+        beq @cnt
+        lda mp                  ; tuple cell mp = the entry, an int
+        asl a
+        asl a
+        adc #8
+        tay
+        lda 1,s
+        asl a
+        ora #$0001
+        sta [r0],y
+        iny
+        iny
+        lda #$0000
+        sta [r0],y
+@cnt:   inc mp
+@nm:    pla
+@next:  lda ht_n
+        beq @step
+        dec ht_n
+        inc ht_slot
+        bra @probe
+@step:  jsr ht_step
+        bra @run
+@x:     rts
+
+; r0 = the hash of the tuple or slice t0 from its items' hashes, the
+; ints in the tuple t1: tp_hash's mix, the hashes given (<ht>'s: a frame
+; computed them, U14).
+; Entry A16 I16; exit A16 I16. A, X, Y, m0, m1, mp clobbered.
+ts_thash:
+        lda #$5678
+        sta m0
+        lda #$0034
+        sta m0+2
+        ldy #4
+        lda [t1],y
+        sta mp
+        lda #8
+        sta mp+2
+@l:     lda mp
+        beq @end
+        dec mp
+        ldy mp+2
+        lda [t1],y
+        sta r0
+        iny
+        iny
+        lda [t1],y
+        sta r0+2
+        iny
+        iny
+        sty mp+2
+        jsr hs_mix_r0
+        bra @l
+@end:   jmp hs_done
 
 ; Carry set when the key t0 equals the key at [p2]+Y (ts_eq), with the
 ; caller's t0-p0 and probing state as they were.
@@ -928,8 +1032,8 @@ ht_add_h:
         ldy #8
         cmp [p1],y
         bcc @refind
-        ldx #e_memory & $FFFF
-        jmp ts_raise
+        ldx #ec_memory & $FFFF
+        jmp ts_raise_fc
 @refind:
         jsr ht_find             ; (not there: where it goes now)
 @room:  ldy #6                  ; entry fill, in slot ht_free
@@ -1115,8 +1219,8 @@ nx_dict:
         iny
         lda [t0],y
         bne @more
-        ldx #e_dictkeys & $FFFF
-        jmp ts_raise
+        ldx #ec_dictkeys & $FFFF
+        jmp ts_raise_fc
 @more:  ldy #20
         lda [t0],y
         sec
@@ -1253,8 +1357,8 @@ ht_print:
         tsc
         cmp #TS_STACK_LOW
         bcs @room
-        ldx #e_reprdepth & $FFFF
-        jmp ts_raise
+        ldx #ec_reprdepth & $FFFF
+        jmp ts_raise_fc
 @room:  jsr ts_type
         cmp #TY_DICT
         beq @dict
@@ -1421,8 +1525,8 @@ ht_print:
 ht_eq2: tsc
         cmp #TS_STACK_LOW
         bcs @room
-        ldx #e_cmpdepth & $FFFF
-        jmp ts_raise
+        ldx #ec_cmpdepth & $FFFF
+        jmp ts_raise_fc
 @room:  ldy #4                  ; the same size?
         lda [t0],y
         cmp [t1],y
@@ -1620,9 +1724,14 @@ bi_dict:
         cmp #2
         bcc @ok
         sta err_n
-        ldx #e_dictargs & $FFFF
-        jmp ts_raise
-@ok:    lda #TY_DICT
+        ldx #ec_dictargs & $FFFF
+        jmp ts_raise_fc
+@ok:    lda bi_argc             ; (an instance's __hash__ in it: <hmap>,
+        beq @nr                 ; U14b; an iterator drained first)
+        jsr bi_arg0
+        lda #BI_DICT
+        jsl bi_rs_l
+@nr:    lda #TY_DICT
         jsr ht_new
         lda bi_argc
         ora f:bi_kwc
@@ -1658,9 +1767,22 @@ hd_merge:
         jsr hd_arg
         jsr ts_type
         cmp #TY_DICT
-        bne @pairs
-        jsr hs_dsized           ; a dict: sized as CPython's dict_merge,
-        stz mp+6                ; then its entries, in order
+        beq @dict
+        brl @pairs
+@dict:  jsr hs_dsized           ; a dict: sized as CPython's dict_merge,
+        jsr held_t3             ; then its entries, in order: into an
+        ldy #4                  ; empty dict from a clean one (no deleted
+        lda [t3],y              ; entries), cloned in CPython, nothing
+        bne @cmp                ; compared (ht_noeq: U14b)
+        jsr hd_arg
+        ldy #4
+        lda [t0],y
+        ldy #6
+        cmp [t0],y
+        bne @cmp
+        lda #$0001
+        sta f:ht_noeq
+@cmp:   stz mp+6
 @de:    jsr hd_arg
         lda t0
         sta t3
@@ -1708,7 +1830,9 @@ hd_merge:
         pla
         sta mp+6
         bra @de
-@done:  rts
+@done:  lda #$0000
+        sta f:ht_noeq
+        rts
 @pairs: jsr ts_iter             ; anything else: pairs from an iterator
         lda r0
         sta p0
@@ -1771,8 +1895,8 @@ hd_merge:
         sta err_b
         lda 3,s
         sta err_n
-        ldx #e_dictlen & $FFFF
-        jmp ts_raise
+        ldx #ec_dictlen & $FFFF
+        jmp ts_raise_fc
 @add:   lda [p2]                ; key and value
         sta t0
         ldy #2
@@ -1814,8 +1938,8 @@ hb_idle:
         cmp #$FFFF
         bne @no
         rts
-@no:    ldx #e_builder & $FFFF
-        jmp ts_raise
+@no:    ldx #ec_builder & $FFFF
+        jmp ts_raise_fc
 
 ; The newest hold is a builder's again (ht_hbase = its slot); refused,
 ; as hb_begin, unless no builder is going.
@@ -1895,6 +2019,13 @@ hs_build:
 @ok:    lda bi_argc
         beq @empty
         jsr bi_arg0
+        lda 1,s                 ; (an instance's __hash__ in it: <hset>,
+        cmp #TY_FROZENSET       ; U14b; an iterator drained first)
+        beq @fs
+        lda #BI_SET
+        bra @rs
+@fs:    lda #BI_FROZENSET
+@rs:    jsl bi_rs_l
         lda 1,s
         cmp #TY_FROZENSET
         bne @new
@@ -2165,7 +2296,16 @@ hs_add_entries:
         lda [t0],y
         bne @go
         rts
-@go:    lda t0+2
+@go:    lda [t0]                ; a set's into an empty one: inserted clean,
+        and #$00FF              ; nothing compared, as CPython's set_merge
+        cmp #TY_DICT            ; (ht_noeq: U14b)
+        beq @gd
+        ldy #6
+        lda [t3],y
+        bne @gd
+        lda #$0001
+        sta f:ht_noeq
+@gd:    lda t0+2
         pha
         lda t0
         pha                     ; 3,s: the source
@@ -2231,6 +2371,8 @@ hs_add_entries:
 @end:   pla
         pla
         pla
+        lda #$0000
+        sta f:ht_noeq
         rts
 
 ; hash(x)
@@ -2239,14 +2381,20 @@ bi_hash:
         cmp #1
         beq @one
         sta err_n
-        ldx #e_hashargs & $FFFF
-        jmp ts_raise
-@one:   jsr bi_arg0
+        ldx #ec_hashargs & $FFFF
+        jmp ts_raise_fc
+@one:   lda #RS_CALL+BI_HASH    ; (an instance's __hash__: <hash>, U14)
+        ldx #2
+        jsr rs_set
+        jsr bi_arg0
         jmp ts_hash
 
 ; [k1 v1 ... kn vn] -> [{k1: v1, ...}] (BUILD_MAP n): the items stay
 ; roots until the dict replaces them.
 op_build_map:
+        lda #OP_BUILD_MAP+1     ; (an instance's __hash__: <hmap>, U14b)
+        ldx #$0000
+        jsr rs_set
         lda #TY_DICT
         bra hs_op
 
@@ -2300,6 +2448,9 @@ op_set_consts:
 ; made from that, as CPython's compiler does it (a frozenset constant and
 ; SET_UPDATE): that is what lays out such a set.
 op_build_set:
+        lda #OP_BUILD_SET+1     ; (an instance's __hash__: <hmap>, U14b)
+        ldx #$0000
+        jsr rs_set
         jsr vm_items
         bmi @fold
         lda #TY_SET
@@ -2386,7 +2537,8 @@ hs_op:  pha
         jsr hs_again
         jsr hs_update
         jsr gc_drop
-@push:  jsr hb_end
+@push:  jsr rs_clear
+        jsr hb_end
         jsr gc_drop
         jmp vm_push_r0_3
 
@@ -2498,16 +2650,9 @@ s_fset0: .byte "frozenset()",0
 s_fset: .byte "frozenset(",0
 s_dictdots: .byte "{...}",0
 s_colon: .byte ": ",0
-e_unhashable: .byte "TypeError: unhashable type: '",2,"'",0
-e_hashdepth: .byte "RecursionError: maximum recursion depth exceeded",0
 e_keyerror: .byte "KeyError: ",7,0
 e_dictsize: .byte "RuntimeError: dictionary changed size during iteration",0
 e_setsize: .byte "RuntimeError: Set changed size during iteration",0
-e_builder: .byte "SystemError: a builder started inside another",0
-e_dictkeys: .byte "RuntimeError: dictionary keys changed during iteration",0
 e_dictseq: .byte "TypeError: cannot convert dictionary update sequence element #",5," to a sequence",0
-e_dictlen: .byte "ValueError: dictionary update sequence element #",5," has length ",6,"; 2 is required",0
-e_dictargs: .byte "TypeError: dict expected at most 1 argument, got ",5,0
 e_setargs: .byte "TypeError: set expected at most 1 argument, got ",5,0
 e_fsargs: .byte "TypeError: frozenset expected at most 1 argument, got ",5,0
-e_hashargs: .byte "TypeError: hash() takes exactly one argument (",5," given)",0

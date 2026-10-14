@@ -29,8 +29,20 @@ use honeycrisp::threadsnake::Repl;
 
 const DEFAULT_FRAMES: u64 = 3000;
 
+/// The CPython interpreter, resolved once: running pyenv's `python3` shim
+/// per program costs several shell processes each (mailbox #11).
+fn python() -> Option<&'static Path> {
+    static EXE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    EXE.get_or_init(|| {
+        let out = Command::new("python3").arg("-c").arg("import sys; print(sys.executable)").output().ok()?;
+        let exe = String::from_utf8(out.stdout).ok()?.trim().to_string();
+        (out.status.success() && !exe.is_empty()).then(|| PathBuf::from(exe))
+    })
+    .as_deref()
+}
+
 fn cpython(path: &Path) -> Option<String> {
-    let out = Command::new("python3").arg("-I").arg(path).output().ok()?;
+    let out = Command::new(python()?).arg("-I").arg(path).output().ok()?;
     let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
@@ -132,7 +144,7 @@ fn every_program_survives_collection_at_every_allocation() {
 }
 
 fn run_corpus(torture: bool) {
-    if Command::new("python3").arg("--version").output().is_err() {
+    if python().is_none() {
         eprintln!("skipped: no python3 on PATH");
         return;
     }
@@ -146,10 +158,23 @@ fn run_corpus(torture: bool) {
         .collect();
     files.sort();
     assert!(!files.is_empty(), "no tests/threadsnake/*.py");
-    let results: Vec<Result<String, String>> = std::thread::scope(|s| {
-        let hs: Vec<_> = files.iter().map(|f| s.spawn(|| check(f, &deviations, torture))).collect();
-        hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("panicked".into()))).collect()
+    // A fixed pool of workers (TS_ORACLE_JOBS, default 4), not a thread
+    // per program: ~500 at once took the Mac's load to 178 (mailbox #11).
+    let jobs = std::env::var("TS_ORACLE_JOBS").ok().and_then(|v| v.parse().ok()).filter(|&n: &usize| n > 0).unwrap_or(4);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let slots: Vec<std::sync::Mutex<Option<Result<String, String>>>> = files.iter().map(|_| std::sync::Mutex::new(None)).collect();
+    std::thread::scope(|s| {
+        for _ in 0..jobs.min(files.len()) {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(f) = files.get(i) else { break };
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(f, &deviations, torture)))
+                    .unwrap_or_else(|_| Err(format!("{}: panicked", f.display())));
+                *slots[i].lock().unwrap() = Some(r);
+            });
+        }
     });
+    let results: Vec<Result<String, String>> = slots.into_iter().map(|m| m.into_inner().unwrap().unwrap()).collect();
     let mut failed = Vec::new();
     for r in results {
         match r {
@@ -347,6 +372,115 @@ fn a_500_deep_raise_and_catch_chain_leaves_the_native_stack_flat() {
     assert!(deep + 16 >= five, "lowest S: {five:04X} 5 deep, {deep:04X} 500 deep");
 }
 
+/// T4 U9: the REPL's echo runs __repr__ (an instance's, or one inside a
+/// container, through the prelude's <echo>), and checks it gives a str.
+#[test]
+fn the_echo_runs_an_instances_repr() {
+    let mut r = Repl::boot().unwrap();
+    r.load_program("class A:\n    def __repr__(self):\n        return 'A'\nclass B:\n    def __repr__(self):\n        return 5\n").unwrap();
+    r.exec("run()", 600).unwrap();
+    for (line, want) in [("A()", "A\n"), ("[A(), (A(),)]", "[A, (A,)]\n"), ("None", ""), ("x = A()", ""), ("x", "A\n"), ("'s'", "'s'\n")] {
+        assert_eq!(r.exec(line, 300).unwrap().text, want, "{line}");
+    }
+    let out = r.exec("B()", 300).unwrap().text;
+    assert!(out.ends_with("TypeError: __repr__ returned non-string (type int)\n"), "{out:?}");
+    assert_eq!(r.exec("A()", 300).unwrap().text, "A\n", "after the error");
+}
+
+/// T4 U9 (#8.3, a pinned deviation): print builds all it prints in the
+/// capture; one that fills is written out, so a print longer than the
+/// capture still shows whole, and from there an instance that needs a
+/// frame is the SystemError (CPython prints it).
+#[test]
+fn print_writes_out_a_full_capture_then_cant_restart() {
+    let mut r = Repl::boot().unwrap();
+    r.load_program("class A:\n    def __repr__(self):\n        return 'A'\nprint('x' * 40000, 'y' * 40000)\ntry:\n    print('z' * 40000, 'z' * 40000, [A()])\nexcept SystemError as e:\n    print(e)\nprint([A()], 'z' * 30000, [A()])\n").unwrap();
+    let out = r.exec("run()", 200_000).unwrap().text;
+    let want0 = format!("{} {}\n", "x".repeat(40000), "y".repeat(40000));
+    assert!(out.starts_with(&want0), "the first print, whole");
+    let rest = &out[want0.len()..];
+    // (all that came before the argument that failed: both z strs and
+    // their separators, as CPython had written them when it failed)
+    let z = rest.chars().take_while(|&c| c == 'z' || c == ' ').count();
+    assert_eq!(z, 80002, "what was written before [A()] ({:?})", &rest[..rest.len().min(80)]);
+    let rest = &rest[z..];
+    assert!(rest.starts_with("a Python frame is needed outside a restartable operation\n"), "{:?}", &rest[..rest.len().min(80)]);
+    let last = &rest["a Python frame is needed outside a restartable operation\n".len()..];
+    assert_eq!(last, format!("[A] {} [A]\n", "z".repeat(30000)), "a print the capture holds: redirected whole");
+}
+
+/// T4 U6c/U7 (#29.1, #34.1): which writes to a class's namespace bump
+/// cl_epoch (every class's CL_HASP and CL_DMASK then stale): a dunder's
+/// key, or a descriptor going in or out; a plain value's never does.
+#[test]
+fn only_writes_that_can_change_a_cached_answer_bump_the_epoch() {
+    let img = honeycrisp::asm::assemble(honeycrisp::rom::SOURCE, honeycrisp::rom::ROM_BASE, honeycrisp::rom::ROM_SIZE, 0xFF).unwrap();
+    let epoch = img.symbols["cl_epoch"];
+    let mut r = Repl::boot().unwrap();
+    r.load_program("class C:\n    n = 0\ndef f(self, o):\n    return o\ndef g(self):\n    return 1\n").unwrap();
+    r.exec("run()", 600).unwrap();
+    let mut last = peek32(&mut r, epoch) & 0xFFFF;
+    for (stmt, bumps) in [
+        ("C.n += 1", false),
+        ("C.n = 'x'", false),
+        ("C.m = f", false),
+        ("del C.m", false),
+        ("setattr(C, 'k', 3)", false),
+        ("C.__add__ = f", true),
+        ("C.__add__ = f", true),
+        ("setattr(C, '__radd__', f)", true),
+        ("del C.__add__", true),
+        ("C.p = property(g)", true),
+        ("C.p = 5", true),
+        ("C.p = property(g)", true),
+        ("del C.p", true),
+        ("C.s = staticmethod(f)", true),
+        ("delattr(C, 's')", true),
+    ] {
+        let out = r.exec(stmt, 300).unwrap();
+        assert_eq!(out.text, "", "{stmt}");
+        let now = peek32(&mut r, epoch) & 0xFFFF;
+        assert_eq!(now != last, bumps, "{stmt}: epoch {last} -> {now}");
+        last = now;
+    }
+}
+
+/// T4 U7 (mailbox #1, the Verification row): a dunder costs one Python
+/// frame and no native stack, as a call does, so a 500-deep chain of
+/// `__add__` (each one's `+` pushing the next's frame) leaves the native
+/// stack as low as a 5-deep one.
+#[test]
+fn a_500_deep_add_chain_leaves_the_native_stack_flat() {
+    let lowest = |n: u32| {
+        let mut r = Repl::boot().unwrap();
+        r.load_program(&format!("class N:\n    def __init__(self, k):\n        self.k = k\n    def __add__(self, o):\n        if self.k == 0:\n            return o\n        return N(self.k - 1) + (o + 1)\nprint(N({n}) + 1)\n")).unwrap();
+        r.sync();
+        for c in b"run()\r" {
+            r.press(*c);
+        }
+        // (S at every instruction, not once a frame: a longer run would
+        // catch more of the native stack's passing dips.)
+        let mut low = 0xFFFFu16;
+        for _ in 0..3000 {
+            r.m.sys.frame_done = false;
+            while !r.m.sys.frame_done {
+                r.m.cpu.step(&mut r.m.sys);
+                if !r.m.cpu.e && r.m.cpu.s >= 0x0900 {
+                    low = low.min(r.m.cpu.s);
+                }
+            }
+            if String::from_utf8_lossy(&r.m.sys.scc.b.tx).ends_with(&format!("{}\n>>> ", n + 1)) {
+                break;
+            }
+        }
+        let tx = String::from_utf8_lossy(&r.m.sys.scc.b.tx).into_owned();
+        assert!(tx.ends_with(&format!("{}\n>>> ", n + 1)), "{n} deep: {tx:?}");
+        low
+    };
+    let (five, deep) = (lowest(5), lowest(500));
+    assert!(deep + 16 >= five, "lowest S: {five:04X} 5 deep, {deep:04X} 500 deep");
+}
+
 /// A SyntaxError's text is compared by type only in the corpus, so the
 /// ones whose words matter (mailbox #40) are pinned here, word for word,
 /// as CPython 3.13 prints them.
@@ -365,6 +499,10 @@ fn some_syntax_errors_word_for_word() {
         ("def f():\n    return {x: (yield x) for x in range(3)}\n", "SyntaxError: 'yield' inside dict comprehension"),
         ("def f():\n    return [x for x in range(3) if (yield x)]\n", "SyntaxError: 'yield' inside list comprehension"),
         ("def f():\n    return ((yield) for x in range(3) for y in (yield))\n", "SyntaxError: 'yield' inside generator expression"),
+        // T4 U2: a class body is no function
+        ("class C:\npass\n", "IndentationError: expected an indented block after class definition on line 1"),
+        ("class C:\n    return 1\n", "SyntaxError: 'return' outside function"),
+        ("class C:\n    yield 1\n", "SyntaxError: 'yield' outside function"),
     ] {
         let (got, _) = iigs(src, 300, false).unwrap();
         assert_eq!(got, format!("{line}\n"), "{src:?}");

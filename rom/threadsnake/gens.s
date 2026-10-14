@@ -93,7 +93,27 @@ gen_make:
         sta r0
         lda p0+2
         sta r0+2
+; The generator r0 is the call's value: a dunder's call (fr_knext, which
+; vm_push's @save never reached) hands it to dn_ret with its kind, as a
+; return would (#16.1); any other call, as a builtin's value.
+gen_made:
+        lda f:fr_knext
+        bne @kind
         jmp vm_done
+@kind:  ldy #FR_KIND            ; (the caller still runs: no frame was
+        sta [vm_fp],y           ; switched to)
+        lda #$0000
+        sta f:fr_knext
+        sta f:rs_op
+        sta f:bi_kwc
+        lda f:bi_base
+        sta vm_sp
+        lda r0
+        sta t0
+        lda r0+2
+        sta t0+2
+        jsl dn_ret_l
+        jmp vm_next
 
 ; ts_next for a generator: a frame must run (the third outcome).
 nx_gen: lda #$0001
@@ -166,8 +186,8 @@ gen_resume:
         lda [t0],y
         bit #GS_RUNNING
         beq @idle
-        ldx #e_genrunning & $FFFF
-        jmp ts_raise
+        ldx #ec_genrunning & $FFFF
+        jmp ts_raise_fc
 @idle:  bit #GS_STARTED
         bne @depth
         lda t1+2                ; just started: only None can be sent
@@ -176,13 +196,13 @@ gen_resume:
         cmp #C_NONE
         beq @depth
 @nonone:
-        ldx #e_gensend & $FFFF
-        jmp ts_raise
+        ldx #ec_gensend & $FFFF
+        jmp ts_raise_fc
 @depth: lda vm_depth
         cmp vm_limit
         bcc @go
-        ldx #e_recursion & $FFFF
-        jmp ts_raise
+        ldx #ec_recursion & $FFFF
+        jmp ts_raise_fc
 @go:    ldy #GN_STATE
         lda [t0],y
         and #GS_STARTED
@@ -398,8 +418,8 @@ op_yield_value:
         sta r0+2
         jsr vm_push_r0
         jmp vm_next
-@ign:   ldx #e_genignored & $FFFF
-        jmp ts_raise
+@ign:   ldx #ec_genignored & $FFFF
+        jmp ts_raise_fc
 
 ; [v] -> the generator has returned v: it is finished.
 op_genret:
@@ -459,8 +479,8 @@ gen_end:
         lda t0
         cmp #C_NONE
         bne @val
-        ldx #e_stop & $FFFF
-        jmp ts_raise
+        ldx #ec_stop & $FFFF
+        jmp ts_raise_fc
 @val:   lda t0                  ; (as tx_call's: printed piece by piece;
         sta err_b               ; the value is the exception's args[0])
         sta f:ex_arg
@@ -495,7 +515,11 @@ op_send:
         jsr ts_next             ; (no generator inside: it steps natively)
         bcc @done
         jmp vm_push_r0_3
-@done:  lda #C_NONE
+@done:  beq @end                ; (an instance iterator: its __next__, U10)
+        lda #FRK_SENDN
+        jsl dn_fornext_l
+        jmp vm_push
+@end:   lda #C_NONE
         sta r0
         stz r0+2
         jsr vm_drop
@@ -598,11 +622,6 @@ gm_go:  sta f:gn_mode
         sta f:tc_fn+2
         rts
 
-e_genrunning: .byte "ValueError: generator already executing",0
-e_gensend: .byte "TypeError: can't send non-None value to a just-started generator",0
-e_genignored: .byte "RuntimeError: generator ignored GeneratorExit",0
-e_genstop: .byte "RuntimeError: generator raised StopIteration",0
-e_throwtype: .byte "TypeError: exceptions must be classes or instances deriving from BaseException, not ",2,0
 
 ; ---- generators met by native consumers (mailbox #7 T2-b, #30, #71 C) -------
 ;
@@ -628,6 +647,35 @@ PL_ZIP     = 13
 PL_MAP     = 14             ; (map, filter, iter(f, sentinel): gens.s's tail
 PL_FILTER  = 15             ; calls, with their arguments as one tuple)
 PL_CALLIT  = 16
+PL_MRO     = 17             ; (classes.s: C.mro(), T4 U4)
+PL_GETATTR3 = 18            ; (classes.s: getattr(o, n, default), U4b)
+PL_HASATTR = 19             ; (hasattr(o, n))
+PL_CALLP   = 20             ; (setattr/delattr through a property, U6)
+PL_STRC    = 21             ; (U9, dunders.s dn_redirect: str()/repr() of a
+PL_PRINT   = 22             ; container holding an instance, print, the
+PL_ECHO    = 23             ; REPL's echo)
+PL_OBJNE   = 24             ; (U9, #40.2: object.__ne__)
+PL_NEXT2   = 25             ; (U10: next(it, default) of an instance)
+PL_SEQIT   = 26             ; (U11: the old protocol's iterator; bool(x))
+PL_BOOL    = 27
+PL_REV     = 28             ; (#45.2: reversed() of __len__ + __getitem__)
+PL_BINOP   = 29             ; (U12: ==, != and ordering of containers that
+PL_LINDEX  = 30             ; hold instances; list/tuple .index, .count,
+PL_LCOUNT  = 31             ; list.remove over them)
+PL_LREMOVE = 32
+PL_KSORT   = 33             ; (U13: <keysort> in bytecode; sorted(),
+PL_SORTEDN = 34             ; list.sort() without key=, min(), max() and
+PL_LSORT   = 35             ; sum() over instances)
+PL_MIN     = 36
+PL_MAX     = 37
+PL_SUM     = 38
+PL_HASH    = 39             ; (U14: hash() of an instance with __hash__,
+PL_HFIND   = 40             ; or a tuple holding one; a key's entry; the
+PL_HOP     = 41             ; dict and set operations, by dn_hop)
+PL_HMAP    = 42             ; (U14b: a dict's many-key operations, and
+PL_HSET    = 43             ; a set's, by dn_hop)
+PL_RAISE   = 44             ; (U15b: raise C when C's __init__ is its own)
+PL_LAST    = PL_RAISE       ; the last helper compiled on first use
 GP_ONE     = $80            ; bi_genpl: only when given one positional argument
 
 ; Per builtin: where a call with a generator among its positional
@@ -641,6 +689,15 @@ bi_genpl:
         .byte PL_VIA                                                ; <fromkeys>
         .byte 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0                      ; .. filter
         .byte 0                                                     ; breakpoint
+        .byte 0, 0, 0                                               ; object, <mkclass>, issubclass
+        .byte 0, 0, 0, 0                                            ; getattr .. delattr
+        .byte 0, 0                                                  ; super, <objinit>
+        .byte 0, 0, 0, 0, 0, 0                                      ; staticmethod .. <pdeleter>
+        .byte 0                                                     ; vars
+        .byte 0, 0, 0, 0                                            ; <objeq> .. <objstr>
+        .byte 0, 0                                                  ; <rset>, callable
+        .byte 0, 0                                                  ; <ht>, <objhash>
+        .byte 0, 0                                                  ; <excinit>, <excstr>
         .assert * - bi_genpl = BI_N, "a builtin without its generator entry"
         .assert BI_ZIP = 18 && BI_FROMKEYS = 39, "bi_genpl's order"
 
@@ -686,6 +743,29 @@ gs_scan:
         and #$00FF
         cmp #TY_GEN
         beq @yes
+        cmp #TY_INST            ; (an instance with __iter__ too, U10;
+        beq @inst               ; an exception: dn_isiter asks its class)
+        cmp #TY_EXC
+        bne @next
+@inst:
+        phx
+        phy
+        lda t0+2
+        pha
+        lda t0
+        pha
+        lda t3
+        sta t0
+        lda t3+2
+        sta t0+2
+        jsl dn_isiter_l
+        pla
+        sta t0
+        pla
+        sta t0+2
+        ply
+        plx
+        bcs @yes
 @next:  iny
         iny
         iny
@@ -730,17 +810,32 @@ gen_redirect:
 ; Run prelude function A on the top X cells of the stack in an op's
 ; place: they move up a cell (one of CO_SPARE) for it to go under
 ; them, and what it returns takes their place. vm_ip says what follows:
-; at the op, it runs again (on what came back); past it, it is done. The
+; past it, it is done (fr_knext FRK_POP: what came back is dropped,
+; U14); at the op with fr_knext a FRK_REDO* (the op's
+; length), the caller's FR_IP goes past it all the same, and dn_ret
+; brings vm_ip back so the op runs again on what came back (#9, #42). The
 ; native stack is the dispatcher's again (#30: nothing below it is
 ; resumed), and the native state an op can have set is cleared.
 ; Entry A16 I16; exit: to the function's frame.
         .assert CO_SPARE >= 2, "UNPACK_SEQUENCE's gen_opcall needs two spare cells"
 gen_opcall:
         tay
+        lda f:fr_knext          ; (a re-run, FRK_REDO*: the caller's FR_IP
+        sta m1                  ; goes past the op, as every caller's, #42)
         lda vm_s0
         tcs
         jsr ts_clear_native     ; (repl.s: the one list of native state)
-        tya
+        lda m1
+        beq @nk
+        sta f:fr_knext
+        cmp #FRK_REDO3+1        ; (another kind, FRK_POP: vm_ip is past
+        bcs @nk                 ; the op already, U14)
+        sec
+        sbc #FRK_REDO1-1
+        clc
+        adc vm_ip
+        sta vm_ip
+@nk:    tya
         phx
         jsr gn_load             ; (compiled the first time: mailbox #78)
         plx
@@ -983,7 +1078,18 @@ GD_KW      = 2              ; a keyword-only one (False,)
 ; strict=False).
 gl_dflt:
         .byte 0, 0, 0, 0, 0, 0, 0, GD_POS, GD_KW, 0, 0, 0
-        .assert * - gl_dflt = PL_CALLIT + 1 - PL_VIA, "a generator helper without its defaults"
+        .byte 0, 0, 0, 0        ; <mro>, <getattr3>, <hasattr>, <callp>
+        .byte 0, 0, 0           ; <strc>, <print>, <echo>
+        .byte 0                 ; <objne>
+        .byte 0                 ; <next2>
+        .byte 0, 0              ; <seqiter>, <bool>
+        .byte 0                 ; <rev>
+        .byte 0, 0, 0, 0        ; <binop>, <lindex>, <lcount>, <lremove>
+        .byte 0, 0, 0, 0, 0, 0  ; <ksort>, <sortedn>, <lsort>, <min>, <max>, <sum>
+        .byte 0, 0, 0           ; <hash>, <hfind>, <hop>
+        .byte 0, 0              ; <hmap>, <hset>
+        .byte 0                 ; <raise>
+        .assert * - gl_dflt = PL_LAST + 1 - PL_VIA, "a generator helper without its defaults"
         .assert PL_ENUM - PL_VIA = 7 && PL_ZIP - PL_VIA = 8, "gl_dflt's order"
 
 ; Carry set when t0 is a generator.
@@ -991,7 +1097,11 @@ gl_dflt:
 gen_t0: jsr ts_type
         cmp #TY_GEN
         beq @y
-        clc
+        jsr ty_inst             ; (an instance with __iter__: the same way,
+        bne @n                  ; U10)
+        jsl dn_isiter_l
+        rts
+@n:     clc
         rts
 @y:     sec
         rts
@@ -1008,10 +1118,8 @@ gen_in: tay
         sta t3
         lda t1+2
         sta t3+2
-        lda [t3]
-        and #$00FF
-        cmp #TY_GEN
-        bne @x
+        jsr gen_t3
+        bcc @x
         lda vm_ip
         clc
         adc #2
@@ -1035,14 +1143,47 @@ gen_iadd:
         sta t3
         lda t1+2
         sta t3+2
-        lda [t3]
-        and #$00FF
-        cmp #TY_GEN
-        bne @x
+        jsr gen_t3
+        bcc @x
+        lda #FRK_REDO2          ; (BINARY: 2, #42)
+        sta f:fr_knext
         tya
         ldx #1
         jmp gen_opcall          ; (1 spare cell: the function)
 @x:     rts
+
+; Carry set when the object t3 is a generator, or an instance with
+; __iter__ (U10: the generators' way). t0, Y kept.
+; Entry A16 I16; exit A16 I16. A, X, p2 clobbered.
+gen_t3: lda [t3]
+        and #$00FF
+        cmp #TY_GEN
+        beq @y
+        cmp #TY_INST
+        beq @inst
+        cmp #TY_EXC             ; (dn_isiter asks its class)
+        bne @n
+@inst:
+        phy
+        lda t0+2
+        pha
+        lda t0
+        pha
+        lda t3
+        sta t0
+        lda t3+2
+        sta t0+2
+        jsl dn_isiter_l
+        pla
+        sta t0
+        pla
+        sta t0+2
+        ply
+        rts
+@n:     clc
+        rts
+@y:     sec
+        rts
 
 ; <orig>(): the callee gen_redirect sent to <via>.
 bi_orig:
@@ -1123,8 +1264,8 @@ bi_map:
         lda bi_argc
         cmp #2
         bcs @ok
-        ldx #e_mapargs & $FFFF
-        jmp ts_raise
+        ldx #ec_mapargs & $FFFF
+        jmp ts_raise_fc
 @ok:    lda #1
         jsr gn_iterables
         lda #PL_MAP
@@ -1136,8 +1277,8 @@ bi_filter:
         cmp #2
         beq @ok
         sta err_n
-        ldx #e_filterargs & $FFFF
-        jmp ts_raise
+        ldx #ec_filterargs & $FFFF
+        jmp ts_raise_fc
 @ok:    lda #1
         jsr gn_iterables
         lda #PL_FILTER
@@ -1154,8 +1295,8 @@ bi_callit:
         lda t0
         cmp #C_BUILTIN
         bcs @ok
-@no:    ldx #e_callit & $FFFF
-        jmp ts_raise
+@no:    ldx #ec_callit & $FFFF
+        jmp ts_raise_fc
 @heap:  jsr ts_type
         cmp #TY_FUNC
         beq @ok
@@ -1216,6 +1357,3 @@ gn_tailargs:
         pla
         jmp bi_tail
 
-e_mapargs: .byte "TypeError: map() must have at least two arguments.",0
-e_filterargs: .byte "TypeError: filter expected 2 arguments, got ",5,0
-e_callit: .byte "TypeError: iter(v, w): v must be callable",0

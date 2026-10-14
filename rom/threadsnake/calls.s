@@ -753,8 +753,8 @@ vb_missing:
 s_reqpos: .byte " required positional argument",0
 s_reqkwo: .byte " required keyword-only argument",0
 
-; Print the code p1's __qualname__: the functions around it, each then
-; ".<locals>.", then its name.
+; Print the code p1's __qualname__: the functions and classes around
+; it, each then ".<locals>." (a class: "."), then its name.
 ; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered (p1 kept).
 fn_qual:
         ldy #CO_NQUAL
@@ -781,9 +781,14 @@ fn_qual:
         adc #2
         sta 1,s
         lda [p1],y
+        pha
+        and #$3FFF
         jsr ts_putname
         ldx #s_locals & $FFFF
-        jsr ts_puts
+        pla
+        bpl @f
+        ldx #s_dot & $FFFF      ; (a class around it: C.f)
+@f:     jsr ts_puts
         bra @l
 @x:     pla
         pla
@@ -793,6 +798,7 @@ fn_qual:
         lsr a
         jmp ts_putname
 s_locals: .byte ".<locals>.",0
+s_dot:  .byte ".",0
 
 ; Print what CPython calls the callee t0 in "f() argument after ...":
 ; a function's __module__.__qualname__ (__main__.f), a builtin's name, a
@@ -938,7 +944,44 @@ op_call_ex:
         bra @callee
 @plain:
 @callee:
-        lda f:bi_base           ; t0 = the callee
+        lda [p1]                ; run again (a builtin it called redirected
+        and #$00FF              ; to the prelude, dunders.s, U9b): the list
+        cmp #TY_TUPLE           ; is already the arguments' tuple, the
+        bne @first              ; dict the names' (CALL_EX made them; the
+                                ; compiler only ever puts a list there,
+                                ; compiler.s cp_call_op, #46.2)
+        lda p1
+        clc
+        adc #8
+        sta bi_args
+        lda p1+2
+        sta bi_args+2
+        lda #$0000
+        sta f:bi_kwc
+        lda t3+2
+        beq @nk
+        sta f:bi_kwt+2
+        lda t3
+        sta f:bi_kwt
+        ldy #4
+        lda [t3],y
+        sta f:bi_kwc
+@nk:    ldy #4
+        lda [p1],y
+        sec
+        sbc f:bi_kwc
+        sta bi_argc
+        lda f:bi_base
+        sta p2
+        lda f:bi_base+2
+        sta p2+2
+        lda [p2]
+        sta t0
+        ldy #2
+        lda [p2],y
+        sta t0+2
+        jmp vm_call_t0
+@first: lda f:bi_base           ; t0 = the callee
         sta p2
         lda f:bi_base+2
         sta p2+2
@@ -952,18 +995,34 @@ op_call_ex:
         bne @count
         jsr ts_type
         cmp #TY_BOUND
+        beq @bnd
+        jsr ty_inst             ; an instance: its __call__, it first (U11)
         bne @count
-        ldy #8
+        jsl dn_callfn_l
+        bcc @count
+        lda t0
+        sta t2
+        lda t0+2
+        sta t2+2
+        lda r0
+        sta t0
+        lda r0+2
+        sta t0+2
+        bra @count
+@bnd:   ldy #8
         lda [t0],y
         sta t2
         iny
         iny
         lda [t0],y
         sta t2+2
-        ldy #4                  ; (its method goes in the callee's slot
+        ldy #6                  ; (its method goes in the callee's slot
         lda [t0],y              ; at the end: the bound method holds self
-        sta t0                  ; until the tuple does)
-        stz t0+2
+        tax                     ; until the tuple does; a method cell, or
+        ldy #4                  ; a Python function, T4)
+        lda [t0],y
+        sta t0
+        stx t0+2
 @count: lda t0
         sta f:vb_cx
         lda t0+2
@@ -972,6 +1031,7 @@ op_call_ex:
         lda [p1],y
         sta f:vb_n
         sta bi_argc
+
         lda t2
         ora t2+2
         beq @ns
@@ -1211,6 +1271,8 @@ op_star_extend:
         jsr vm_peek_t0
         jsr gen_t0              ; a generator: <list>(it) in its place, and
         bcc @ng                 ; this again (gens.s)
+        lda #FRK_REDO2          ; (STAR_EXTEND: 2, #42)
+        sta f:fr_knext
         lda #PL_LIST
         ldx #1
         jmp gen_opcall          ; (1 spare cell: the function)
@@ -1481,8 +1543,10 @@ cx_add: jsr str_t0
         jmp ts_err_end
 @add:   jmp ht_add
 
-; Carry set when t0 can be iterated (ts_iter would take it).
-; Entry A16 I16; exit A16 I16. A, p2 clobbered.
+; Carry set when t0 can be iterated: ts_iter would take it, or it is an
+; instance whose class has __iter__ or __getitem__ (map(), filter(): their
+; prelude functions iterate it in bytecode, U16b).
+; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
 ts_iterable:
         jsr ts_type
         cmp #TY_ITER
@@ -1505,8 +1569,8 @@ ts_iterable:
         beq @yes
         cmp #TY_VIEW
         beq @yes
-        clc
-        rts
+        jsl dn_isiter_l         ; an instance with __iter__ or __getitem__
+        rts                     ; (dunders.s; its consumer is bytecode, U16b)
 @yes:   sec
         rts
 
@@ -1826,8 +1890,8 @@ dr_unbound:
         tay
         lda [p1],y
         sta err_name
-        ldx #e_unbound & $FFFF
-        jmp ts_raise
+        ldx #ec_unbound & $FFFF
+        jmp ts_raise_fc
 @free:  asl a                   ; a free variable: its name in the table
         asl a
         sta t0
@@ -1839,8 +1903,8 @@ dr_unbound:
         lda [p1],y
         and #$3FFF
         sta err_name
-        ldx #e_freeunb & $FFFF
-        jmp ts_raise
+        ldx #ec_freeunb & $FFFF
+        jmp ts_raise_fc
 
 ; [v] -> [], v into the cell in slot u16.
 op_store_deref:
@@ -2002,12 +2066,6 @@ e_execarg1: .byte "TypeError: exec() arg 1 must be a string, bytes or code objec
 e_evalarg1: .byte "TypeError: eval() arg 1 must be a string, bytes or code object",0
 e_execnone: .byte "TypeError: exec() takes at least 1 positional argument (0 given)",0
 e_evalnone: .byte "TypeError: eval() takes at least 1 positional argument (0 given)",0
-e_execglobals: .byte "TypeError: exec() and eval() run in the session's globals until Threadsnake's modules (T6)",0
 e_compfile: .byte "TypeError: compile() missing required argument 'filename' (pos 2)",0
 e_compmode: .byte "TypeError: compile() missing required argument 'mode' (pos 3)",0
-e_compmodev: .byte "ValueError: compile() mode must be 'exec', 'eval' or 'single'",0
 e_comparg1: .byte "TypeError: compile() arg 1 must be a string, bytes or AST object",0
-e_pythiaargs: .byte "TypeError: pythia() takes no arguments (",5," given)",0
-e_pyop: .byte "SystemError: <py>: no such operation",0
-e_nocard: .byte "RuntimeError: no Pythia card in slot 4",0
-e_pydrv: .byte "RuntimeError: pythia() drives the session: not inside an agent's exec",0

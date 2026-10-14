@@ -43,6 +43,7 @@ nm_init:
         jsr ts_intern
         sta f:nm_genexpr
         jsr ex_intern
+        jsr cn_intern
         bra nm_bind_builtins
 @one:   inc p1
         jsr ts_intern
@@ -90,6 +91,16 @@ nm_bind_builtins:
         inx
         cmp #C_EXC+EX_N*4
         bne @e
+        lda f:cn_first          ; and NotImplemented (T4 U7)
+        clc
+        adc #DN_NOTIMPL
+        asl a
+        asl a
+        tax
+        lda #C_NOTIMPL
+        sta f:nm_globals,x
+        lda #$0000
+        sta f:nm_globals+2,x
         rts
 
 ; Intern the exception classes' names (exc.s), one after another from
@@ -137,6 +148,38 @@ ex_intern:
         inx
         cpx #EA_N*2
         bne @ea
+        rts
+
+; Intern the names classes use (CN_*), then the dunders' (DN_*), one
+; after another from cn_first (none is a name before: a keyword's, a
+; builtin's, a method's), from their strs in ROM (dunders.s cn_strs:
+; NS_SIZE bytes each, the length at +4, the characters at +6).
+; Entry A16 I16; exit A16 I16. A, X, Y, p1 clobbered.
+cn_intern:
+        lda nm_count
+        sta f:cn_first
+        lda #cn_strs & $FFFF
+        sta p1
+        lda #^cn_strs
+        sta p1+2
+        lda #CN_N+DN_N
+@n:     pha                     ; (names left)
+        ldy #4
+        lda [p1],y              ; its length
+        tax
+        lda p1
+        clc
+        adc #6
+        sta p1
+        txa
+        jsr ts_intern
+        lda p1
+        clc
+        adc #NS_SIZE-6
+        sta p1
+        pla
+        dec a
+        bne @n
         rts
 
 ; Clear every global, then bind the builtins again (run() starts afresh).
@@ -254,8 +297,8 @@ ts_intern:
         inc nm_count
         lda nm_i
         rts
-@full:  ldx #e_names & $FFFF
-        jmp ts_raise
+@full:  ldx #ec_names & $FFFF
+        jmp ts_raise_fc
 
 ; Print the name with index A.
 ; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
@@ -304,6 +347,15 @@ bi_names:
         .byte 4,"exec", 4,"eval", 7,"compile", 6,"pythia", 4,"<py>" ; (pythia.s)
         .byte 6,"<orig>", 7,"<isgen>", 11,"<unpackerr>", 8,"<ziperr>" ; (gens.s)
         .byte 3,"map", 6,"filter", 10,"breakpoint"
+        .byte 6,"object", 9,"<mkclass>", 10,"issubclass" ; (classes.s)
+        .byte 7,"getattr", 7,"hasattr", 7,"setattr", 7,"delattr"
+        .byte 5,"super", 9,"<objinit>"
+        .byte 12,"staticmethod", 11,"classmethod", 8,"property"
+        .byte 9,"<pgetter>", 9,"<psetter>", 10,"<pdeleter>"
+        .byte 4,"vars"
+        .byte 7,"<objeq>", 7,"<objne>", 9,"<objrepr>", 8,"<objstr>"
+        .byte 6,"<rset>", 8,"callable", 4,"<ht>", 9,"<objhash>"
+        .byte 9,"<excinit>", 8,"<excstr>"
 ; ...then the names of methods and of the attributes and keyword arguments
 ; builtins know (methods.s: MT_FIRST + j is the j-th).
 mt_names:
@@ -332,6 +384,7 @@ mt_names:
 ; (mailbox #87)
         .byte 5,"<all>", 5,"<any>", 8,"<callit>", 11,"<enumerate>", 8,"<filter>", 4,"<in>"
         .byte 6,"<list>", 5,"<map>", 7,"<notin>", 8,"<unpack>", 5,"<via>", 5,"<zip>"
+        .byte 5,"<mro>", 10,"<getattr3>", 9,"<hasattr>", 7,"<callp>"
         .byte 4,"args", 1,"f", 1,"i", 3,"its", 1,"j", 1,"n"
         .byte 3,"out", 3,"row", 1,"s", 1,"v"
         .byte 0
@@ -377,8 +430,8 @@ int_tag:
         rol a
         sta r0+2
         rts
-@ovf:   ldx #e_overflow & $FFFF
-        jmp ts_raise
+@ovf:   ldx #ec_overflow & $FFFF
+        jmp ts_raise_fc
 
 ; m0 = -m0 (32 bits).
 ; Entry A16 I16; exit A16 I16. A clobbered.
@@ -625,8 +678,8 @@ ts_binary:
         lda err_op
         cmp #B_ADD
         bne @smul
-        ldx #e_concat & $FFFF
-        jmp ts_raise
+        ldx #ec_concat & $FFFF
+        jmp ts_raise_fc
 @smul:  cmp #B_MUL
         bne @generic
         lda t1
@@ -661,15 +714,18 @@ ts_binary:
 @t1seq: lda err_op              ; int * list, int * tuple
         cmp #B_MUL
         bne @generic
-        lda t0
-        lsr a
-        bcc @generic
         jsr ts_type1
         cmp #TY_LIST
         beq @rep
         cmp #TY_TUPLE
         bne @generic
-@rep:   jsr ts_swap01
+@rep:   lda t0
+        lsr a
+        bcs @int1
+        lda t0+2                ; an object * a list: CPython's message
+        beq @generic            ; names the object (T4 U7)
+        bra @nonint0
+@int1:  jsr ts_swap01
         jmp seq_repeat
 @generic:
         lda err_op
@@ -683,8 +739,9 @@ ts_binary:
         bcs @cmperr
 @noop:  jmp bin_err
 @cmperr:
-        ldx #e_compare & $FFFF
-        jmp ts_raise
+        jsl dn_cmpother_l       ; (an instance's __lt__ ...: a frame, U12)
+        ldx #ec_compare & $FFFF
+        jmp ts_raise_fc
 @eq:    jsr ts_eq
         jmp ret_bool
 @ne:    jsr ts_eq
@@ -692,12 +749,13 @@ ts_binary:
 
 ; TypeError: unsupported operand type(s).
 bin_err:
-        ldx #e_binop & $FFFF
-        jmp ts_raise
+        jsl dn_arother_l        ; (an instance's __add__ ...: a frame, U13)
+        ldx #ec_binop & $FFFF
+        jmp ts_raise_fc
 ; TypeError: can't multiply sequence by non-int (err_b's type).
 bin_mulseq:
-        ldx #e_mulseq & $FFFF
-        jmp ts_raise
+        ldx #ec_mulseq & $FFFF
+        jmp ts_raise_fc
 
 str_ops: .word str_concat & $FFFF, bin_err & $FFFF, bin_mulseq & $FFFF
         .word bin_err & $FFFF, bin_err & $FFFF, str_eq & $FFFF
@@ -849,8 +907,8 @@ int_shiftn:
 @big:   lda #31
 @n:     tax
         jmp int_untag0
-@neg:   ldx #e_negshift & $FFFF
-        jmp ts_raise
+@neg:   ldx #ec_negshift & $FFFF
+        jmp ts_raise_fc
 
 ; a ** n by squaring, each product through int_mul (OverflowError past
 ; 31 bits). A negative n would give a float: a pinned deviation.
@@ -858,8 +916,8 @@ int_shiftn:
 int_pow:
         lda t1+2
         bpl @ok
-        ldx #e_negpow & $FFFF
-        jmp ts_raise
+        ldx #ec_negpow & $FFFF
+        jmp ts_raise_fc
 @ok:    pha                     ; 7,s 5,s: n (an int cell, halved each step)
         lda t1
         pha
@@ -943,8 +1001,8 @@ ts_invert:
         eor #$FFFF
         sta r0+2
         rts
-@err:   ldx #e_invert & $FFFF
-        jmp ts_raise
+@err:   ldx #ec_invert & $FFFF
+        jmp ts_raise_fc
 
 ; True/False in t0 and t1 become the ints 1/0 (bool is an int subclass).
 ; Entry A16 I16; exit A16 I16. A clobbered.
@@ -999,8 +1057,8 @@ int_add:
         sta r0+2
         rts
 int_ovf:
-        ldx #e_overflow & $FFFF
-        jmp ts_raise
+        ldx #ec_overflow & $FFFF
+        jmp ts_raise_fc
 
 int_sub:
         lda t1
@@ -1174,8 +1232,8 @@ ts_neg:
 @ok:
         sta r0+2
         rts
-@err:   ldx #e_neg & $FFFF
-        jmp ts_raise
+@err:   ldx #ec_neg & $FFFF
+        jmp ts_raise_fc
 
 ; r0 = +t0.
 ; Entry A16 I16; exit A16 I16. A, X clobbered.
@@ -1192,8 +1250,8 @@ ts_pos:
         lda t0
         lsr a
         bcs @x
-        ldx #e_pos & $FFFF
-        jmp ts_raise
+        ldx #ec_pos & $FFFF
+        jmp ts_raise_fc
 @x:     rts
 
 ; ---- strings -----------------------------------------------------------------
@@ -1237,8 +1295,8 @@ STR_MAX = HEAP_BANK_END - 16
 str_new:
         cmp #STR_MAX+1
         bcc @ok
-        ldx #e_memory & $FFFF
-        jmp ts_raise
+        ldx #ec_memory & $FFFF
+        jmp ts_raise_fc
 @ok:    pha
         clc
         adc #6+3
@@ -1463,7 +1521,13 @@ ts_truth:
         rts
 @false: lda #$0000
         rts
-@obj:   jsr ts_len              ; heap object: false when its len() is 0
+@obj:   jsr ts_type             ; an instance: its __bool__ or __len__
+        jsr ty_inst             ; (dunders.s: a frame, or true), U11
+        bne @len
+        jsl dn_truth_l
+        tax                     ; (Z: the veneer's plb took it)
+        rts
+@len:   jsr ts_len              ; heap object: false when its len() is 0
         bcc @true
         lda m0
         ora m0+2
@@ -1489,6 +1553,9 @@ ts_typename:
         beq @x
         cmp #C_TRUE
         beq @x
+        ldx #ty_notimpl & $FFFF
+        cmp #C_NOTIMPL
+        beq @x
         ldx #ty_desc & $FFFF    ; a method
         cmp #C_TYPEX
         bcs @type
@@ -1513,14 +1580,27 @@ ts_typename:
         beq @view
         cmp #TY_EXC
         beq @exc
-        asl a
+        cmp #TY_BOUND           ; (a Python function's: method)
+        bne @heap
+        ldy #6
+        lda [p2],y
+        beq @bi
+        ldx #ty_method & $FFFF
+        rts
+@bi:    lda #TY_BOUND
+@heap:  asl a
         tax
         lda ty_heap,x
         tax
         rts
-@exc:   ldy #EX_CLASS           ; an exception: its class's
+@exc:   ldy #EX_CLASS+2         ; an exception: its class's (a class's
+        lda [p2],y              ; own: as an instance's, U15)
+        bne @inst
+        ldy #EX_CLASS
         lda [p2],y
         jmp ex_name_x
+@inst:  ldx #ty_object & $FFFF
+        rts
 @iter:  ldy #4                  ; an iterator: by its kind
         lda [p2],y
         asl a
@@ -1552,9 +1632,15 @@ ty_heap: .word ty_free & $FFFF, ty_str & $FFFF, ty_code & $FFFF
         .word 0, ty_list & $FFFF, ty_cells & $FFFF, ty_tuple & $FFFF
         .word ty_slice & $FFFF, ty_dict & $FFFF, ty_set & $FFFF
         .word ty_frozenset & $FFFF, ty_htab & $FFFF, ty_builtin & $FFFF
-        .word 0, ty_cell & $FFFF, 0, 0
+        .word 0, ty_cell & $FFFF, 0, 0, ty_type & $FFFF
+        .word ty_object & $FFFF ; (an instance: its class's name, ts_raise)
+        .word ty_super & $FFFF
+        .word ty_property & $FFFF ; (a descriptor: by its kind, ts_raise)
         .assert * - ty_heap = TY_N * 2, "a heap type without a name"
 ty_cell: .byte "cell",0
+ty_object: .byte "object",0
+ty_super: .byte "super",0
+ty_property: .byte "property",0
 vw_names: .word ty_dkeys & $FFFF, ty_dvalues & $FFFF, ty_ditems & $FFFF
 ty_dkeys: .byte "dict_keys",0
 ty_dvalues: .byte "dict_values",0
@@ -1711,7 +1797,13 @@ ts_print_value:
         ldx #s_true & $FFFF
         cmp #C_TRUE
         beq @puts
-        jmp pr_immediate
+        cmp #C_NOTIMPL          ; NotImplemented: its name (T4 U7)
+        bne @nni
+        lda f:cn_first
+        clc
+        adc #DN_NOTIMPL
+        jmp ts_putname
+@nni:   jmp pr_immediate
 @puts:  jmp ts_puts
 @obj:   lda t0
         sta p2
@@ -1763,9 +1855,44 @@ ts_print_value:
         bne @nexc
         jmp gen_print           ; (gens.s)
 @nexc:  cmp #TY_EXC
-        bne @ngen
-        jsl ex_print_str_l      ; (exc.s)
+        bne @ncls
+        jsl ex_pval_l           ; (exc.s)
         rts
+@ncls:  cmp #TY_INST
+        beq @inst
+        cmp #TY_SUPER
+        bne @ncls2
+@inst:  jsl cl_print_inst_l     ; (classes.s: and super's)
+        rts
+@ncls2: cmp #TY_CLASS
+        bne @ngen
+        lda t0+2                ; <class '__main__.QUALNAME'> (t0 kept)
+        pha
+        lda t0
+        pha
+        jsr pr_class0
+        lda 1,s
+        sta p2
+        lda 3,s
+        sta p2+2
+        jsl cl_putmod_l         ; (its __module__, '.')
+        lda 1,s
+        sta p2
+        lda 3,s
+        sta p2+2
+        ldy #CL_QUAL
+        lda [p2],y
+        sta t0
+        ldy #CL_QUAL+2
+        lda [p2],y
+        sta t0+2
+        jsr ts_print_value
+        pla
+        sta t0
+        pla
+        sta t0+2
+        ldx #s_class1 & $FFFF
+        jmp ts_puts
 @ngen:  cmp #TY_FUNC
         bne @gen
         ldx #s_function & $FFFF ; <function QUALNAME>
@@ -1805,7 +1932,7 @@ ts_print_repr:
         cmp #TY_EXC
         beq @exc
         jmp ts_print_value
-@exc:   jsl ex_print_repr_l     ; (exc.s)
+@exc:   jsl ex_prval_l          ; (exc.s)
         rts
 @str:   ldy #4                  ; which quotes does it hold?
         lda [p2],y

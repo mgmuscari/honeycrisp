@@ -89,8 +89,8 @@ lx_next:
         bne @token
         lda lx_paren            ; end of the source: NEWLINE, DEDENTs, EOF
         beq @closed
-        ldx #e_unclosed & $FFFF
-        jml ts_raise_l
+        ldx #ec_unclosed & $FFFF
+        jml ts_raise_fc_l
 @closed:
         lda lx_lastnl
         bne @eof
@@ -284,8 +284,8 @@ lx_indent:
         sec
         rts
 @toodeep:
-        ldx #e_toodeep & $FFFF
-        jml ts_raise_l
+        ldx #ec_toodeep & $FFFF
+        jml ts_raise_fc_l
 @dedent:
         sta nm_c                ; the new column
         stz lx_pend
@@ -306,8 +306,8 @@ lx_indent:
         sta tk
         sec
         rts
-@bad:   ldx #e_dedent & $FFFF
-        jml ts_raise_l
+@bad:   ldx #ec_dedent & $FFFF
+        jml ts_raise_fc_l
 
 ; Carry set when the character in A is a decimal digit.
 ; Entry A16 I16; exit A16 I16. A preserved.
@@ -434,8 +434,8 @@ lx_number:
         lda tk_val
         ora tk_val+2
         beq @ok
-        ldx #e_zeros & $FFFF
-        jml ts_raise_l
+        ldx #ec_zeros & $FFFF
+        jml ts_raise_fc_l
 @ok:
         tya
         clc
@@ -444,8 +444,8 @@ lx_number:
         lda #T_INT
         sta tk
         rts
-@bad:   ldx #e_syntax & $FFFF
-        jml ts_raise_l
+@bad:   ldx #ec_syntax & $FFFF
+        jml ts_raise_fc_l
 
 ; tk_val = tk_val * 10, or OverflowError when that passes $40000000.
 ; Entry A16 I16; exit A16 I16. A clobbered.
@@ -484,8 +484,8 @@ lx_toobig:
         lda tk_val
         bne lx_ovf
 @ok:    rts
-lx_ovf: ldx #e_overflow & $FFFF
-        jml ts_raise_l
+lx_ovf: ldx #ec_overflow & $FFFF
+        jml ts_raise_fc_l
 
 ; A name or keyword (or, compiling the prelude, a <name> with its
 ; brackets: a name no program can spell).
@@ -536,8 +536,8 @@ lx_string:
         lda lx_n
         cmp #HEAP_BANK_END-16
         bcc @fits
-        ldx #e_memory & $FFFF
-        jml ts_raise_l
+        ldx #ec_memory & $FFFF
+        jml ts_raise_fc_l
 @fits:  clc
         adc #6+3
         and #$FFFC
@@ -697,8 +697,8 @@ lx_strscan:
 @unterm:
         lda lx_line
         sta err_n
-        ldx #e_unterminated & $FFFF
-        jml ts_raise_l
+        ldx #ec_unterminated & $FFFF
+        jml ts_raise_fc_l
 @hexdig:                        ; the next hex digit -> A (0-15)
         lda [lx_pos],y
         and #$00FF
@@ -716,8 +716,8 @@ lx_strscan:
         rts
 @badx:  lda lx_line
         sta err_n
-        ldx #e_xescape & $FFFF
-        jml ts_raise_l
+        ldx #ec_xescape & $FFFF
+        jml ts_raise_fc_l
 @emit:  and #$00FF
         ldx lx_st
         beq @count
@@ -853,11 +853,11 @@ lx_operator:
         rts
 ; Too many brackets open / a closing one with none open.
 lx_nest:
-        ldx #e_parens & $FFFF
-        jml ts_raise_l
+        ldx #ec_parens & $FFFF
+        jml ts_raise_fc_l
 lx_unmatched:
-        ldx #e_unmatched & $FFFF
-        jml ts_raise_l
+        ldx #ec_unmatched & $FFFF
+        jml ts_raise_fc_l
 
 ; character, its token, its token when '=' follows (0: none).
 ; '/' is half of '//', finished in lx_operator.

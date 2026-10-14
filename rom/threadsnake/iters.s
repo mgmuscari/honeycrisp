@@ -47,8 +47,8 @@ bi_one: lda bi_argc
         bne @err
         rts
 @err:   sta err_n
-        ldx #e_bione & $FFFF
-        jmp ts_raise
+        ldx #ec_bione & $FFFF
+        jmp ts_raise_fc
 
 ; TypeError when there are more than A arguments, keywords included:
 ; "sum() takes at most 2 arguments (3 given)".
@@ -63,8 +63,8 @@ bi_atmost:
         beq @x
         bcc @x
         sta err_n
-        ldx #e_atmostn & $FFFF
-        jmp ts_raise
+        ldx #ec_atmostn & $FFFF
+        jmp ts_raise_fc
 @x:     rts
 
 ; reversed list: b = the next index + 1, while that index is below the
@@ -251,8 +251,8 @@ nx_enum:
         jsr p0_r0
         sec
         rts
-@ovf:   ldx #e_overflow & $FFFF
-        jmp ts_raise
+@ovf:   ldx #ec_overflow & $FFFF
+        jmp ts_raise_fc
 
 ; ---- zip ---------------------------------------------------------------------
 
@@ -514,19 +514,7 @@ ds_put_back:
 
 ; ---- messages ----------------------------------------------------------------
 
-e_bione: .byte "TypeError: ",1,"() takes exactly one argument (",5," given)",0
-e_atmostn: .byte "TypeError: ",1,"() takes at most ",6," arguments (",5," given)",0
-e_notrev: .byte "TypeError: '",2,"' object is not reversible",0
-e_enumarg: .byte "TypeError: enumerate() missing required argument 'iterable'",0
-e_enumkw: .byte "TypeError: '",8,"' is an invalid keyword argument for enumerate()",0
-e_zipkw: .byte "TypeError: zip() takes at most 1 keyword argument (",5," given)",0
 e_zshort: .byte "ValueError: zip() argument ",5," is shorter than argument 1",0
 e_zshorts: .byte "ValueError: zip() argument ",5," is shorter than arguments 1-",6,0
 e_zlong: .byte "ValueError: zip() argument ",5," is longer than argument 1",0
 e_zlongs: .byte "ValueError: zip() argument ",5," is longer than arguments 1-",6,0
-e_mmkw: .byte "TypeError: ",1,"() takes at most 2 keyword arguments (",5," given)",0
-e_sortmod: .byte "ValueError: list modified during sort",0
-e_mmdefault: .byte "TypeError: Cannot specify a default for ",1,"() with multiple positional arguments",0
-e_mmempty: .byte "ValueError: ",1,"() iterable argument is empty",0
-e_sumargs: .byte "TypeError: sum() takes at least 1 positional argument (0 given)",0
-e_sumstr: .byte "TypeError: sum() can't sum strings [use ''.join(seq) instead]",0

@@ -23,14 +23,23 @@
 
 ; Bytes per instruction, by opcode: to walk bytecode (cp_patchfree, the
 ; comprehension's cells).
-op_len: .byte 3, 3, 3, 3, 3, 1, 1, 1, 1, 2   ; LOAD_CONST .. BINARY
-        .byte 1, 1, 1, 3, 3, 3, 3, 2, 1, 1   ; NEG .. PRINT_EXPR
-        .byte 3, 1, 3, 3, 3, 1, 1, 3, 1, 3   ; MAKE_FUNCTION .. DELETE_FAST
-        .byte 3, 1, 2, 3, 3, 3, 2, 2, 2, 3   ; UNPACK_SEQUENCE .. LOAD_ATTR
-        .byte 3, 2, 2, 2, 3, 3, 1, 1, 1, 2   ; LOAD_METHOD .. CALL_EX
-        .byte 2, 2, 3, 3, 3, 3, 1, 1, 1, 3   ; STAR_EXTEND .. SEND
+op_len: .byte 3, 3, 3, 3, 3, 1, 1, 1, 1, OPL_BIN ; LOAD_CONST .. BINARY
+        .byte 1, 1, OPL_NOT, 3, OPL_JUMP, OPL_JUMP, OPL_JUMP, OPL_CALL, 1, OPL_PRINT ; NEG .. PRINT_EXPR
+        .byte 3, 1, 3, 3, 3, OPL_SUBSCR, OPL_SUBSCR, 3, OPL_SUBSCR, 3 ; MAKE_FUNCTION .. DELETE_FAST
+        .byte OPL_UNPACK, 1, 2, OPL_UNPACK, OPL_BUILD, OPL_BUILD, 2, OPL_ADDC, OPL_ADDC, 3 ; UNPACK_SEQUENCE .. LOAD_ATTR
+        .byte OPL_ATTR, OPL_CALL, OPL_CALL, OPL_CALL, OPL_ATTR, OPL_ATTR, 1, 1, 1, OPL_CALL ; LOAD_METHOD .. CALL_EX
+        .byte OPL_STAREXT, 2, 3, 3, 3, 3, 1, 1, 1, 3 ; STAR_EXTEND .. SEND
         .byte 2, 1, 1, 2, 1, 4, 1, 2, 1, 1   ; RAISE .. FRAME_OUT
+        .byte 3, 3, 3, 3                     ; LOAD_NAME .. LOAD_CLASSDEREF
+        .byte OPL_WITH, OPL_WITH, 1          ; BEFORE_WITH, WITH_EXIT, NOP
         .assert * - op_len = OP_COUNT, "an opcode without its length"
+        .assert OP_CALL = 17 && OP_CALL_KW = 41 && OP_CALL_METHOD = 42 && OP_CALL_METHOD_KW = 43 && OP_CALL_EX = 49, "op_len's calls (OPL_CALL: FRK_INIT's)"
+        .assert OP_LOAD_METHOD = 40 && OP_STORE_ATTR = 44 && OP_DELETE_ATTR = 45, "op_len's attribute ops (OPL_ATTR: FRK_PROPM's, FRK_DROPA's)"
+        .assert OP_BINARY = 9 && OP_PRINT_EXPR = 19 && OP_UNPACK_SEQUENCE = 30 && OP_UNPACK_EX = 33 && OP_STAR_EXTEND = 50, "op_len's REDO ops (OPL_BIN, OPL_PRINT, OPL_UNPACK, OPL_STAREXT: FRK_BIN*'s, FRK_REDO*'s, #45.1)"
+        .assert OP_SUBSCR = 25 && OP_STORE_SUBSCR = 26 && OP_DELETE_SUBSCR = 28, "op_len's subscripts (OPL_SUBSCR: dn_redirect's <hop>, U14)"
+        .assert OP_BUILD_MAP = 34 && OP_BUILD_SET = 35 && OP_SET_ADD = 37 && OP_MAP_ADD = 38, "op_len's displays, comprehension adds (OPL_BUILD, OPL_ADDC: dn_redirect's <hmap>, U14b)"
+        .assert OP_NOT = 12 && OP_POP_JUMP_IF_FALSE = 14 && OP_JUMP_IF_FALSE_OR_POP = 15 && OP_JUMP_IF_TRUE_OR_POP = 16, "op_len's truth ops (OPL_NOT, OPL_JUMP: FRK_TR*1's, FRK_TR*3's, #47.2)"
+        .assert OP_BEFORE_WITH = 74 && OP_WITH_EXIT = 75, "op_len's with ops (OPL_WITH: FRK_WEXIT's, U16)"
 
 ; A generator function's RETURNs become GENRETs (cp_finish): its code
 ; is known to be one only once a yield has been read.
@@ -88,6 +97,18 @@ cp_resolve:
         bcs @a2
         brl @anext
 @a2:    phx                     ; 1,s: the entry, 3,s: the flag
+        lda cu_kind             ; (a class body's names are never theirs,
+        cmp #CU_CLASS           ; but for its __class__ cell: U5)
+        bne @aloc
+        lda f:(cp_fixups & $FF0000)+2,x
+        and #$3FFF
+        sec
+        sbc f:cn_first
+        cmp #CN_CLASS
+        bne @anl
+        lda 1,s
+        tax
+@aloc:
         lda f:(cp_fixups & $FF0000)+2,x
         and #$3FFF
         jsr cp_find_local
@@ -118,7 +139,12 @@ cp_resolve:
 @afree: lda 1,s                 ; free here too: theirs comes from our
         tax                     ; free slot (after the locals), when
         lda 3,s                 ; something around could bind it; else
-        bne @af1                ; a global (mailbox #22)
+        bne @af1                ; a global (mailbox #22; __class__: a
+        lda f:(cp_fixups & $FF0000)+2,x ; class around, U5)
+        jsr cp_isclasscell
+        lda 1,s
+        tax
+        bcs @af1
         lda f:(cp_fixups & $FF0000)+2,x
         bpl @anext2
         and #$3FFF
@@ -148,7 +174,12 @@ cp_resolve:
         bcc @b2
         brl @bnext
 @b2:    phx                     ; 1,s: the entry, 3,s: the flag
-        lda f:(cp_fixups & $FF0000)+2,x
+        lda cu_kind
+        cmp #CU_CLASS
+        bne @bfn
+        jsr cp_class_ref
+        bra @bnext2
+@bfn:   lda f:(cp_fixups & $FF0000)+2,x
         jsr cp_find_local
         bcc @bnl
         txa                     ; a local: LOAD_FAST, or LOAD_DEREF for a
@@ -176,10 +207,13 @@ cp_resolve:
         jsr cp_is_global
         bcs @bfree
         and #$3FFF              ; anything else: free, when something
-        pha                     ; around could bind it
-        lda 5,s
-        beq @bglob
-        pla
+        pha                     ; around could bind it (__class__: a
+        lda 5,s                 ; class around, U5)
+        bne @bf1
+        lda 1,s
+        jsr cp_isclasscell
+        bcc @bglob
+@bf1:   pla
         jsr cp_addfree
         bra @bnext2
 @bglob: pla
@@ -245,19 +279,92 @@ cp_resolve:
         sta f:cp_freew
         rts
 
+; A class body's own reference at entry X (cp_resolve): to a name
+; declared global, it stays a global's; else it is its namespace's
+; (LOAD_NAME, STORE_NAME, DELETE_NAME); and a load, with a function
+; around, is a free name too: if that function binds it, cp_patchfree
+; makes it LOAD_CLASSDEREF (the namespace's, else the cell's), as
+; CPython's LOAD_FROM_DICT_OR_DEREF. 5,s: cp_resolve's flag.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+cp_class_ref:
+        lda f:(cp_fixups & $FF0000)+2,x
+        jsr cp_is_global
+        bcs @x
+        ora #$8000              ; declared nonlocal (#16.3): the cell's, a
+        jsr cp_is_global        ; global op cp_patchfree makes LOAD_DEREF
+        bcs @x                  ; and the rest (cp_resolve: it's free)
+        lda 3,s                 ; (the entry)
+        tax
+        lda f:cp_fixups & $FF0000,x
+        tax
+        lda f:cp_code,x
+        and #$00FF
+        ldy #OP_LOAD_NAME
+        cmp #OP_LOAD_GLOBAL
+        beq @put
+        ldy #OP_STORE_NAME
+        cmp #OP_STORE_GLOBAL
+        beq @put
+        ldy #OP_DELETE_NAME
+@put:   tya
+        M8
+        sta f:cp_code,x
+        M16
+        cmp #OP_LOAD_NAME
+        bne @x
+        lda 5,s                 ; a load, a function around: free, unless
+        beq @x                  ; the body binds the name (it is then
+        lda f:cp_code+1,x       ; never the function's: #16.2)
+        pha
+        jsr cp_stored
+        pla
+        bcs @x
+        jsr cp_addfree
+@x:     rts
+
+; Carry set when name A (bit 15 ignored) is __class__ and a class's unit
+; is around this one: its cell is the class's (compiler.s
+; cp_class_cell), whatever else is around.
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+cp_isclasscell:
+        and #$3FFF
+        sec
+        sbc f:cn_first
+        cmp #CN_CLASS
+        bne @no
+        ldx #cp_units & $FFFF
+@l:     cpx cp_us
+        bcs @no
+        lda f:(cp_units & $FF0000)+cu_kind-cu_first,x
+        cmp #CU_CLASS
+        beq @yes
+        txa
+        clc
+        adc #cu_size
+        tax
+        bra @l
+@yes:   sec
+        rts
+@no:    clc
+        rts
+
 ; SyntaxError: no binding for nonlocal 'A' found. Never returns.
 cp_nobinding:
         sta err_name
-        ldx #e_nonlocal_none & $FFFF
-        jml ts_raise_l
+        ldx #ec_nonlocal_none & $FFFF
+        jml ts_raise_fc_l
 
 ; A = the opcode reaching through a cell for name reference A
 ; (LOAD_GLOBAL, STORE_GLOBAL, DELETE_GLOBAL).
 ; Entry A16 I16; exit A16 I16.
 cp_derefop:
         cmp #OP_LOAD_GLOBAL
-        bne @s
+        bne @c
         lda #OP_LOAD_DEREF
+        rts
+@c:     cmp #OP_LOAD_NAME
+        bne @s
+        lda #OP_LOAD_CLASSDEREF
         rts
 @s:     cmp #OP_STORE_GLOBAL
         bne @d
@@ -310,8 +417,8 @@ cp_addfree:
         bra @ix
 @new:   cpx #$00FE
         bcc @room
-        ldx #e_freevars & $FFFF
-        jml ts_raise_l
+        ldx #ec_freevars & $FFFF
+        jml ts_raise_fc_l
 @room:  lda 1,s
         sta f:cp_fnames,x
         txa
@@ -332,8 +439,8 @@ cp_addcell:
         lda f:cp_nc
         cmp #$00FE
         bcc @room
-        ldx #e_cellvars & $FFFF
-        jml ts_raise_l
+        ldx #ec_cellvars & $FFFF
+        jml ts_raise_fc_l
 @room:  tax
         pla
         sta f:cp_fcells,x
@@ -498,6 +605,8 @@ cp_patchfree:
         cmp #OP_COUNT
         bcs @kids
         cmp #OP_LOAD_GLOBAL
+        beq @name
+        cmp #OP_LOAD_NAME       ; (a class body's: LOAD_CLASSDEREF)
         beq @name
         cmp #OP_STORE_GLOBAL
         beq @name
@@ -762,6 +871,8 @@ cp_nonlocal:
         lda cu_kind
         cmp #CU_FUNC
         beq @l
+        cmp #CU_CLASS           ; (a class body's too, as CPython's: #16.3)
+        beq @l
         jsr lx_next             ; at the module: assigned before (as
         lda tk                  ; CPython checks that first), or not
         cmp #T_NAME             ; allowed
@@ -771,10 +882,10 @@ cp_nonlocal:
         bcc @mod
         lda tk_val
         sta err_name
-        ldx #e_nonlocal_before & $FFFF
-        jml ts_raise_l
-@mod:   ldx #e_nonlocal_mod & $FFFF
-        jml ts_raise_l
+        ldx #ec_nonlocal_before & $FFFF
+        jml ts_raise_fc_l
+@mod:   ldx #ec_nonlocal_mod & $FFFF
+        jml ts_raise_fc_l
 @l:     jsr lx_next
         lda tk
         cmp #T_NAME
@@ -784,8 +895,8 @@ cp_nonlocal:
         jsr cp_is_global        ; (global too: CPython refuses)
         bcc @ng
         sta err_name
-        ldx #e_nonlocal_global & $FFFF
-        jml ts_raise_l
+        ldx #ec_nonlocal_global & $FFFF
+        jml ts_raise_fc_l
 @ng:    jsr cp_find_local       ; (bound already: CPython refuses: a
         bcc @new                ; parameter, or assigned before)
         lda tk_val
@@ -795,10 +906,10 @@ cp_nonlocal:
         cmp cp_t
         beq @asg
         bcc @asg
-        ldx #e_nonlocal_param & $FFFF
-        jml ts_raise_l
-@asg:   ldx #e_nonlocal_before & $FFFF
-        jml ts_raise_l
+        ldx #ec_nonlocal_param & $FFFF
+        jml ts_raise_fc_l
+@asg:   ldx #ec_nonlocal_before & $FFFF
+        jml ts_raise_fc_l
 @new:   lda cu_nglob
         asl a
         clc
@@ -871,8 +982,10 @@ cp_freeup:
         bra @e
 @end:   lda cu_kind
         cmp #CU_FUNC
+        beq @fn
+        cmp #CU_CLASS           ; (a class body passes them on: cp_resolve)
         bne @mod
-        lda 1,s
+@fn:    lda 1,s
         sta cu_fix
         bra @x
 @mod:   ldx cu_fix              ; at the module: globals (no nonlocal)
@@ -916,7 +1029,8 @@ cp_nparams:
         rts
 
 ; Carry set when this unit's code so far stores or deletes the global
-; name A (STORE_GLOBAL, DELETE_GLOBAL).
+; name A (STORE_GLOBAL, DELETE_GLOBAL; a class body's STORE_NAME and
+; DELETE_NAME too).
 ; Entry A16 I16; exit A16 I16. A, X clobbered.
 cp_stored:
         pha
@@ -926,6 +1040,10 @@ cp_stored:
         lda f:cp_code,x
         and #$00FF
         cmp #OP_STORE_GLOBAL
+        beq @op
+        cmp #OP_STORE_NAME      ; (a class body's, already made its own)
+        beq @op
+        cmp #OP_DELETE_NAME
         beq @op
         cmp #OP_DELETE_GLOBAL
         bne @next

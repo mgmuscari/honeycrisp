@@ -74,8 +74,8 @@ ts_alloc:
         bcs @init
         jsr hp_bump
         bcs @init
-        ldx #e_memory & $FFFF
-        jmp ts_raise
+        ldx #ec_memory & $FFFF
+        jmp ts_raise_fc
 @init:  lda hp_ty               ; type, and mark 0
         sta [p0]
         ldy #2
@@ -121,13 +121,16 @@ hp_bump:
 @full:  clc
         rts
 
-; Make [p0] a free block of A bytes, on the free list if it can hold
-; the link.
+; Make [p0] a free block of A bytes, on the free list when it has
+; GC_FREE_MIN bytes: a smaller one (no request under 12 bytes but the
+; rarest fits it) would only lengthen every first fit's walk (#37); it
+; waits, a free block in the heap, for its neighbours to free with it.
 ; Entry A16 I16; exit A16 I16. A, Y clobbered.
+GC_FREE_MIN = 12
 gc_free_block:
         ldy #2
         sta [p0],y
-        cmp #8
+        cmp #GC_FREE_MIN
         lda #TY_FREE
         sta [p0]
         bcc @x
@@ -145,8 +148,8 @@ gc_free_block:
 @x:     rts
 
 ; First fit from the free list: p0 = hp_sz bytes, carry set; carry
-; clear when no block is big enough. A block that would keep less than 8
-; bytes is taken whole (hp_sz grows to its size).
+; clear when no block is big enough. A block that would keep less than
+; GC_FREE_MIN bytes is taken whole (hp_sz grows to its size).
 ; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
 gc_fit:
         lda gc_head+2
@@ -186,7 +189,7 @@ gc_fit:
         bra @l
 @big:   sec
         sbc hp_sz
-        cmp #8
+        cmp #GC_FREE_MIN
         bcc @whole
         sta [p2],y              ; cut the object from the block's end
         clc
@@ -312,6 +315,11 @@ gc_roots:
 @root1: lda f:vm_gens           ; the running generators (gens.s)
         sta t0
         lda f:vm_gens+2
+        sta t0+2
+        jsr gc_mark
+        lda f:nm_cache          ; the names' strs (dicts.s nm_str)
+        sta t0
+        lda f:nm_cache+2
         sta t0+2
         jsr gc_mark
         ldx #EXR_N*4            ; exc.s's (defs.s ex_roots)
@@ -536,6 +544,10 @@ gc_drain:
 
 ; Per heap type: 1 when gc_contents has something to mark inside it.
 gc_scans: .byte 0, 0, 1, 1, 1, 0, 1, 1, 0, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1
+        .byte 1     ; TY_CLASS
+        .byte 1     ; TY_INST
+        .byte 1     ; TY_SUPER
+        .byte 1     ; TY_DESCR
         .assert * - gc_scans = TY_N, "a heap type the collector does not know"
 
 ; Mark the contents of the object at p1 (a type gc_scans says has some).
@@ -577,11 +589,11 @@ gc_contents:
         bne @list               ; one, its code, a default, its exc_info's)
         ldy #8
         lda #GN_SIZE
-        bra gc_cells
+        brl gc_cells
 @it:
         ldy #8                  ; an iterator: a, b, c, d
         lda #24
-        bra gc_cells
+        brl gc_cells
 @list:  cmp #TY_LIST
         bne @tuple
         ldy #8                  ; a list: its cells object, and the cells in
@@ -590,7 +602,9 @@ gc_contents:
         iny
         iny
         lda [p1],y
-        beq @x
+        bne @lcells
+        brl @x
+@lcells:
         sta t0+2
         ldy #4
         lda [p1],y
@@ -629,9 +643,27 @@ gc_contents:
         lda #12
         bra gc_cells
 @exc:   cmp #TY_EXC
-        bne @ht
+        bne @cls
         ldy #EX_CLASS           ; an exception: its class, args, context,
         lda #EX_FLAGS           ; cause and traceback
+        bra gc_cells
+@cls:   cmp #TY_SUPER
+        beq @inst
+        cmp #TY_INST
+        bne @cls2
+@inst:
+        ldy #IN_CLASS           ; an instance: its class and dict
+        lda #IN_SIZE
+        bra gc_cells
+@cls2:  cmp #TY_DESCR
+        bne @cls3
+        ldy #DS_KIND            ; a descriptor: its functions and doc
+        lda #DS_SIZE
+        bra gc_cells
+@cls3:  cmp #TY_CLASS
+        bne @ht
+        ldy #CL_NAME            ; a class: its name, qualname, bases, MRO
+        lda #CL_MODULE+4        ; dict and __module__
         bra gc_cells
 @ht:    jmp gc_ht
 @x:     rts
@@ -774,7 +806,8 @@ gc_sweep:
         sta [p2]
         jsr gc_close
         bra @step
-@free:  lda t1
+@free:  jsr gc_poison
+        lda t1
         cmp #$FFFF
         bne @step
         lda p2
@@ -820,6 +853,37 @@ gc_sweep:
         sta f:gc_free+2
         rts
 
+; Testing (TSF_TORTURE): the unmarked object p2 (t2 bytes) is poisoned,
+; so a missing root shows; once, when it is freed, never again as part
+; of a free block at each collection (#20: that cost grew with a free
+; run's size, to 19% of a torture run). An older free block merged into
+; a run gets just its header words again (#23).
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+gc_poison:
+        lda ts_flags
+        and #TSF_TORTURE
+        beq @x
+        ldx t2
+        lda [p2]
+        and #$00FF
+        cmp #TY_FREE
+        bne @p0
+        lda t1                  ; an older free block inside a run: just its
+        cmp #$FFFF              ; header words, so a pointer to it reads
+        beq @x                  ; $DEAD again (#23; a run's first keeps
+        cpx #8                  ; its: gc_close makes it the block)
+        bcc @p0
+        ldx #8
+@p0:    lda #$DEAD
+        ldy #$0000
+@p:     sta [p2],y
+        iny
+        iny
+        dex
+        dex
+        bne @p
+@x:     rts
+
 ; End a free run (t1, to p2): make it one free block.
 ; Entry A16 I16; exit A16 I16. A, Y clobbered; t1 = none again.
 gc_close:
@@ -843,20 +907,7 @@ gc_close:
         sta m0
         bcc @c
         inc m0+2
-@c:     lda ts_flags            ; testing: poison it, so a missing root shows
-        and #TSF_TORTURE
-        beq @free
-        lda 1,s
-        tax
-        ldy #$0000
-@p:     lda #$DEAD
-        sta [p0],y
-        iny
-        iny
-        dex
-        dex
-        bne @p
-@free:  pla
+@c:     pla                     ; (torture poisoned its objects: gc_sweep)
         jsr gc_free_block
         pla
         sta p0+2

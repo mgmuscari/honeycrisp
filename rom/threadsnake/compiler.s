@@ -44,8 +44,8 @@ cp_compile:
         lda ts_flags            ; the capture is in bank 4 too (defs.s)
         and #TSF_CAPTURE
         beq @free
-        ldx #e_capcompile & $FFFF
-        jml ts_raise_l
+        ldx #ec_capcompile & $FFFF
+        jml ts_raise_fc_l
 @free:  lda #$0000              ; no comprehension names (an error may have
         sta f:cp_cmapn          ; left some), no line index yet
         jsr li_clear
@@ -67,6 +67,7 @@ cp_compile:
         sta f:fb_base
         lda #$FFFF              ; nothing scanned (trys.s cp_bound_now)
         sta f:cp_scan
+        sta f:cp_doclv          ; (no module docstring)
         lda #cp_consts & $FFFF
         sta cu_k0
         stz cu_nk
@@ -167,15 +168,22 @@ cp_stmt:
         bne @kfor
         jmp cp_decorated
 @kfor:  cmp #T_KW+KW_FOR
+        bne @kcls
+        jmp cp_for
+@kcls:  cmp #T_KW+KW_CLASS
         bne @ktry
+        jmp cp_class
         jmp cp_for
 @ktry:  cmp #T_KW+KW_TRY
-        bne @k3
+        bne @kwith
         jmp cp_try              ; (trys.s)
+@kwith: cmp #T_KW+KW_WITH
+        bne @k3
+        jmp cp_with             ; (trys.s)
 @k3:     cmp #T_INDENT
         bne @k4
-        ldx #e_indent & $FFFF
-        jml ts_raise_l
+        ldx #ec_indent & $FFFF
+        jml ts_raise_fc_l
 @k4:     cmp #T_NEWLINE
         bne cp_simple_line
         jmp lx_next
@@ -205,6 +213,8 @@ CP_SK_FOR  = 10
 CP_SK_TRY  = 12
 CP_SK_EXCEPT = 14
 CP_SK_FINALLY = 16
+CP_SK_CLASS = 18
+CP_SK_WITH = 20
 
 ; Note the statement (A = CP_SK_*) whose suite comes next, on this line.
 ; Entry A16 I16; exit A16 I16.
@@ -220,8 +230,8 @@ cp_suite:
         lda tk
         cmp #T_COLON
         beq @colon
-        ldx #e_colon & $FFFF
-        jml ts_raise_l
+        ldx #ec_colon & $FFFF
+        jml ts_raise_fc_l
 @colon: jsr lx_next
         lda tk
         cmp #T_NEWLINE
@@ -253,6 +263,7 @@ cp_sk_names:
         .word s_sk_if & $FFFF, s_sk_elif & $FFFF, s_sk_else & $FFFF
         .word s_sk_while & $FFFF, s_sk_def & $FFFF, s_sk_for & $FFFF
         .word s_sk_try & $FFFF, s_sk_except & $FFFF, s_sk_finally & $FFFF
+        .word s_sk_class & $FFFF, s_sk_with & $FFFF
 s_block: .byte "IndentationError: expected an indented block after ",0
 s_sk_if: .byte "'if' statement",0
 s_sk_elif: .byte "'elif' statement",0
@@ -263,6 +274,8 @@ s_sk_for: .byte "'for' statement",0
 s_sk_try: .byte "'try' statement",0
 s_sk_except: .byte "'except' statement",0
 s_sk_finally: .byte "'finally' statement",0
+s_sk_class: .byte "class definition",0
+s_sk_with: .byte "'with' statement",0
 s_online: .byte " on line ",0
 
 ; One simple statement.
@@ -283,16 +296,16 @@ cp_simple:
         jsr cp_exit
         jmp lx_next
 @outside:
-        ldx #e_break & $FFFF
-        jml ts_raise_l
+        ldx #ec_break & $FFFF
+        jml ts_raise_fc_l
 @nobreak:
         cmp #T_KW+KW_CONTINUE
         bne @nocont
         lda cu_cont
         cmp #$FFFF
         bne @cont
-        ldx #e_continue & $FFFF
-        jml ts_raise_l
+        ldx #ec_continue & $FFFF
+        jml ts_raise_fc_l
 @cont:  lda #EW_CONT
         jsr cp_exit
         jmp lx_next
@@ -324,8 +337,8 @@ cp_simple:
         lda cu_kind
         cmp #CU_FUNC
         beq @ret
-        ldx #e_return & $FFFF
-        jml ts_raise_l
+        ldx #ec_return & $FFFF
+        jml ts_raise_fc_l
 @ret:   jsr lx_next
         jsr cp_at_end
         bcc @value
@@ -351,8 +364,8 @@ cp_global:
         bcc @ok
         and #$3FFF
         sta err_name
-        ldx #e_nonlocal_global & $FFFF
-        jml ts_raise_l
+        ldx #ec_nonlocal_global & $FFFF
+        jml ts_raise_fc_l
 @ok:    lda cu_nglob
         asl a
         clc
@@ -430,8 +443,14 @@ cp_exprstmt:
 @expr:  ply
         plx
         pla
+        lda cu_code
+        pha
         jsr cp_exprlist
-        lda #OP_POP_TOP
+        pla
+        jsr cp_isdoc            ; (a def's or class's docstring?)
+        bcc @nd
+        rts
+@nd:    lda #OP_POP_TOP
         ldx cu_kind
         cpx #CU_SINGLE
         bne @pop
@@ -610,8 +629,8 @@ cp_scan_assign:
         lda f:cp_nmark
         cmp #CP_MARKS_END-cp_marks
         bcc @room
-        ldx #e_targets & $FFFF
-        jml ts_raise_l
+        ldx #ec_targets & $FFFF
+        jml ts_raise_fc_l
 @room:  jsr lx_mark
         phx
         pha
@@ -758,8 +777,8 @@ cp_has_comma:
 @item:  lda 1,s
         and #$FFFE
         bra @set
-@two:   ldx #e_star2 & $FFFF
-        jml ts_raise_l
+@two:   ldx #ec_star2 & $FFFF
+        jml ts_raise_fc_l
 @comma: lda 1,s
         ora #$0001
         inc a
@@ -917,8 +936,8 @@ cp_primary:
 
 ; SyntaxError: cannot assign to expression.
 cp_syntax_assign:
-        ldx #e_assign & $FFFF
-        jml ts_raise_l
+        ldx #ec_assign & $FFFF
+        jml ts_raise_fc_l
 
 ; del TARGET, ...: names, subscripts, bracketed lists of them.
 ; Entry A16 I16, tk = del; exit A16 I16.
@@ -1002,8 +1021,8 @@ cp_isbare:
 cp_retract:
         jsr cp_isbare
         bcs @ok
-        ldx #e_assign & $FFFF
-        jml ts_raise_l
+        ldx #ec_assign & $FFFF
+        jml ts_raise_fc_l
 @ok:    lda cp_bare_at
         sta cu_code
         dec cu_depth
@@ -1228,6 +1247,143 @@ cp_def:
         jsr cp_def_fn
         jmp cp_store_name
 
+; class NAME [(BASES)]: SUITE, as CPython's __build_class__ (T4 U2): the
+; bases first, then the body, a function of its namespace (CU_CLASS,
+; local 0) that returns it, then <mkclass>(name, bases, namespace, the
+; body's code), whose __qualname__ comes from that code's.
+;   LOAD <mkclass>  LOAD_CONST 'NAME'  BASES.. BUILD_TUPLE n
+;   MAKE_FUNCTION body  BUILD_MAP 0  CALL 1  LOAD_CONST body  CALL 4
+; Entry A16 I16, tk = class; exit A16 I16.
+cp_class:
+        jsr cp_class_fn
+        jmp cp_store_name
+; ...the class left on the stack; A = its name.
+cp_class_fn:
+        lda #CP_SK_CLASS
+        jsr cp_header
+        jsr lx_next
+        lda tk
+        cmp #T_NAME
+        beq @name
+        jmp cp_syntax
+@name:  lda tk_val
+        pha                     ; 3,s: the class's name
+        jsr lx_next
+        lda #KW_N+BI_MKCLASS
+        jsr cp_load_name
+        lda 1,s
+        jsl nm_str_l
+        lda r0
+        sta t0
+        lda r0+2
+        sta t0+2
+        jsr cp_load_const
+        lda #0
+        pha                     ; 1,s: the bases
+        lda tk
+        cmp #T_LPAR
+        bne @bend
+        jsr lx_next
+@base:  lda tk
+        cmp #T_RPAR
+        beq @bclose
+        lda #0
+        jsr cp_expr
+        lda 1,s
+        inc a
+        sta 1,s
+        lda tk
+        cmp #T_COMMA
+        bne @bclose
+        jsr lx_next
+        bra @base
+@bclose:
+        lda #T_RPAR
+        jsr cp_expect
+@bend:  lda 1,s
+        tax
+        lda #OP_BUILD_TUPLE
+        jsr cp_emit_op16
+        lda #1
+        sec
+        sbc 1,s
+        jsr cp_stack
+        pla
+        lda f:cp_posonly
+        pha                     ; (its unit has none)
+        jsr cp_unit_push
+        lda #CU_CLASS
+        sta cu_kind
+        lda 3,s
+        sta cu_name
+        lda f:cn_first          ; local 0: its namespace, the argument
+        clc
+        adc #CN_NS
+        jsr cp_add_local
+        lda #1
+        sta cu_nargs
+        lda #$0000
+        sta f:cp_posonly
+        lda f:cn_first          ; __module__ = '__main__'
+        clc
+        adc #CN_MAIN
+        jsl nm_str_l
+        lda r0
+        sta t0
+        lda r0+2
+        sta t0+2
+        jsr cp_load_const
+        lda f:cn_first
+        clc
+        adc #CN_MODULE
+        jsr cp_store_name
+        jsr cp_docstart
+        jsr cp_suite
+        jsr cp_class_cell       ; (its __class__ cell, when a method wants it)
+        lda #OP_LOAD_FAST       ; the namespace, returned
+        ldx #0
+        jsr cp_emit_op16
+        lda #1
+        jsr cp_stack
+        lda #OP_RETURN
+        jsr cp_emit
+        lda #-1
+        jsr cp_stack
+        lda f:cp_pntop
+        tax
+        lda #0
+        jsr cp_make_function
+        pla
+        sta f:cp_posonly
+        ldx cu_code             ; the body's code: MAKE_FUNCTION's constant
+        dex
+        dex
+        lda f:cp_code & $FF0000,x
+        and #MF_INDEX
+        pha
+        lda #OP_BUILD_MAP
+        ldx #0
+        jsr cp_emit_op16
+        lda #1
+        jsr cp_stack
+        lda #OP_CALL
+        ldx #1
+        jsr cp_emit_op8
+        lda #-1
+        jsr cp_stack
+        plx
+        lda #OP_LOAD_CONST
+        jsr cp_emit_op16
+        lda #1
+        jsr cp_stack
+        lda #OP_CALL
+        ldx #4
+        jsr cp_emit_op8
+        lda #-4
+        jsr cp_stack
+        pla
+        rts
+
 ; @EXPR NEWLINE ... then a def: the decorators' values first, top to
 ; bottom, then the function, then each applied to it, the last first,
 ; and the name bound once, as CPython does.
@@ -1246,10 +1402,15 @@ cp_decorated:
         lda tk
         cmp #T_AT
         beq @one
-        cmp #T_KW+KW_DEF        ; (and class, in T4)
+        cmp #T_KW+KW_DEF
         beq @def
+        cmp #T_KW+KW_CLASS      ; (a class too: T4 U6)
+        beq @cls
         jmp cp_syntax
+@cls:   jsr cp_class_fn
+        bra @dec
 @def:   jsr cp_def_fn
+@dec:
         plx                     ; the count
         pha                     ; 1,s: the name
 @call:  phx
@@ -1292,6 +1453,7 @@ cp_def_fn:
         pha                     ; (nested units have their own)
         lda #T_RPAR
         jsr cp_expect
+        jsr cp_docstart         ; (its docstring would start here)
         jsr cp_suite
         jsr cp_return_none
         pla
@@ -1340,6 +1502,27 @@ cp_make_function:
         txa
         sta f:cp_pntop
         jsr cp_finish           ; p0 = the code object
+        lda f:cp_lvl            ; its docstring (cp_isdoc), a constant of
+        asl a                   ; its code, for __doc__ (#16.4): kept on
+        tax                     ; the native stack meanwhile (0: none)
+        lda f:cp_docix,x
+        beq @nd0
+        dec a
+        asl a
+        asl a
+        adc #CO_CONSTS
+        tay
+        lda [p0],y
+        tax
+        iny
+        iny
+        lda [p0],y
+        bra @d0
+@nd0:   tax
+@d0:    pha                     ; 5,s: the docstring (0: none)
+        phx
+        lda 5,s                 ; 1,s: the MF_* again
+        pha
         jsr cp_unit_pop
         lda p0
         sta t0
@@ -1363,10 +1546,182 @@ cp_make_function:
         jsr cp_stack
         pla
 @nd:    bit #MF_KWDEFAULTS
-        beq @x
+        beq @doc
         lda #-1
         jsr cp_stack
+@doc:   pla                     ; f.__doc__ = its docstring:
+        sta t0                  ;   DUP_TOP LOAD_CONST doc ROT_TWO
+        pla                     ;   STORE_ATTR __doc__
+        sta t0+2
+        pla                     ; (the first MF_*)
+        lda t0+2
+        beq @x
+        lda #OP_DUP_TOP
+        jsr cp_emit
+        lda #1
+        jsr cp_stack
+        jsr cp_load_const
+        lda #OP_ROT_TWO
+        jsr cp_emit
+        lda f:cn_first
+        clc
+        adc #CN_DOC
+        tax
+        lda #OP_STORE_ATTR
+        jsr cp_emit_op16
+        lda #-2
+        jsr cp_stack
 @x:     rts
+
+; A function in a class that names super gets the class's __class__ cell,
+; as CPython's: a reference to __class__ that never runs (JUMP over it),
+; so the closure machinery makes it a free name (closures.s).
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+cp_super_cell:
+        lda cu_kind
+        cmp #CU_FUNC
+        bne @x
+        ldx #cp_units & $FFFF   ; a class around it?
+@l:     cpx cp_us
+        bcs @x
+        lda f:(cp_units & $FF0000)+cu_kind-cu_first,x
+        cmp #CU_CLASS
+        beq @in
+        txa
+        clc
+        adc #cu_size
+        tax
+        bra @l
+@in:    lda #OP_JUMP            ; JUMP L; LOAD __class__; POP_TOP; L:
+        ldx #$FFFF
+        jsr cp_emit_op16
+        pha
+        lda f:cn_first
+        clc
+        adc #CN_CLASS
+        jsr cp_load_name
+        lda #OP_POP_TOP
+        jsr cp_emit
+        lda #-1
+        jsr cp_stack
+        pla
+        jmp cp_patch_here
+@x:     rts
+
+; At a class body's end: when a function in it took __class__ (a free
+; name it passed up), the class gets a hidden local __class__, a cell
+; (closures.s), and stores the cell itself in its namespace as
+; __classcell__, for <mkclass> to fill (classes.s).
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+cp_class_cell:
+        lda f:cn_first
+        clc
+        adc #CN_CLASS
+        sta cp_t
+        ldx cu_fix0
+@l:     cpx cu_fix
+        bcs @x
+        lda f:cp_fixups & $FF0000,x
+        cmp #$C000
+        bcc @n
+        lda f:(cp_fixups & $FF0000)+2,x
+        and #$3FFF
+        cmp cp_t
+        beq @take
+@n:     inx
+        inx
+        inx
+        inx
+        bra @l
+@take:  lda cp_t
+        jsr cp_add_local
+        lda cu_nloc
+        dec a
+        tax
+        lda #OP_LOAD_FAST       ; (the cell itself: never a fixup)
+        jsr cp_emit_op16
+        lda #1
+        jsr cp_stack
+        lda f:cn_first
+        clc
+        adc #CN_CELL
+        jmp cp_store_name
+@x:     rts
+
+; The docstring of the def or class whose body starts now would start
+; here (cp_isdoc).
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+cp_docstart:
+        lda f:cp_lvl
+        sta f:cp_doclv
+        lda cu_code
+        sta f:cp_docat
+        rts
+
+; An expression statement whose code began at A has just been compiled:
+; when it is its def's or class's docstring (the body's first statement,
+; one str constant: a LOAD_CONST of a str, all of its code), a class's
+; becomes __doc__ (STORE_NAME: carry set, nothing left to pop) and a
+; function's is noted for its __doc__ (cp_make_function: carry clear).
+; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
+cp_isdoc:
+        cmp f:cp_docat
+        bne @no
+        pha
+        lda f:cp_lvl
+        cmp f:cp_doclv
+        beq @lv
+        pla
+        bra @no
+@lv:    pla
+        clc
+        adc #3
+        cmp cu_code
+        bne @no
+        tax                     ; LOAD_CONST?
+        lda f:(cp_code & $FF0000)-3,x
+        and #$00FF
+        cmp #OP_LOAD_CONST
+        bne @no
+        lda f:(cp_code & $FF0000)-2,x
+        pha                     ; (its index)
+        asl a
+        asl a
+        clc
+        adc cu_k0
+        tax
+        lda f:(cp_consts & $FF0000)+2,x
+        beq @no1                ; (an immediate or an int)
+        sta p2+2
+        lda f:cp_consts & $FF0000,x
+        sta p2
+        and #$0003
+        bne @no1
+        lda [p2]
+        and #$00FF
+        cmp #TY_STR
+        bne @no1
+        lda cu_kind
+        cmp #CU_CLASS
+        beq @cls
+        lda f:cp_lvl            ; a function's: noted
+        asl a
+        tax
+        pla
+        inc a
+        sta f:cp_docix,x
+@no:    clc
+        rts
+@no1:   pla
+        clc
+        rts
+@cls:   pla                     ; a class's: __doc__ = it
+        lda f:cn_first
+        clc
+        adc #CN_DOC
+        jsr cp_store_name
+        sec
+        rts
 
 ; Read a parameter list up to the token A (')' for def, ':' for
 ; lambda), in the enclosing unit: its names go on cp_pnames (kind << 14 |
@@ -1663,8 +2018,8 @@ cp_param_add:
         bcs @dup
         jmp cp_add_local
 @dup:   sta err_name
-        ldx #e_dupparam & $FFFF
-        jml ts_raise_l
+        ldx #ec_dupparam & $FFFF
+        jml ts_raise_fc_l
 
 ; ---- expressions --------------------------------------------------------
 
@@ -2450,6 +2805,10 @@ cp_postfix:
 ; callee, A = 1 when keyword names are loaded after them (then the _KW
 ; form), 2 when they are a list and maybe a dict (X = 1 or 2: CALL_EX).
 ; The callee, the values and the names become the result.
+; CALL_EX's invariant (#46.2): its first operand is always a list built
+; here, never the program's own tuple; op_call_ex (calls.s) reads a
+; tuple there as its own rewrite, run again. A shortcut passing f(*t)'s
+; tuple straight through would break that: don't.
 ; Entry A16 I16; exit A16 I16.
 cp_call_op:
         cmp #2
@@ -3624,8 +3983,8 @@ cp_starters_end:
 
 ; SyntaxError: invalid syntax.
 cp_syntax:
-        ldx #e_syntax & $FFFF
-        jml ts_raise_l
+        ldx #ec_syntax & $FFFF
+        jml ts_raise_fc_l
 
 ; tk_val = -tk_val (a literal after unary minus).
 ; Entry A16 I16; exit A16 I16. A clobbered.
@@ -3779,7 +4138,11 @@ cp_kr_clear:
 ; Load the name with index A.
 ; Entry A16 I16; exit A16 I16.
 cp_load_name:
-        jsr cp_cmap_find        ; a comprehension's hidden local?
+        cmp #KW_N+BI_SUPER      ; super in a function in a class: it needs
+        bne @ns                 ; the class's __class__ cell (U5)
+        jsr cp_super_cell
+        lda #KW_N+BI_SUPER
+@ns:    jsr cp_cmap_find        ; a comprehension's hidden local?
         bcc @named
         lda #OP_LOAD_FAST
         jsr cp_emit_op16
@@ -3858,6 +4221,8 @@ cp_fixup:
         ldx cu_kind
         cpx #CU_FUNC
         beq @fn
+        cpx #CU_CLASS           ; (a class body: closures.s makes them
+        beq @fn                 ; its namespace's)
         pha                     ; (or in a pause's frame: trys.s)
         lda f:cp_frame+2
         tax
@@ -3914,8 +4279,8 @@ cp_add_local:
         sta f:cp_locals & $FF0000,x
         inc cu_nloc
         rts
-@many:  ldx #e_locals & $FFFF
-        jml ts_raise_l
+@many:  ldx #ec_locals & $FFFF
+        jml ts_raise_fc_l
 @full:  jmp cp_toolong
 
 ; ---- emitting -------------------------------------------------------------
@@ -4102,8 +4467,8 @@ cp_add_const:
 
 ; MemoryError: the program is too big for the compiler's tables.
 cp_toolong:
-        ldx #e_toolong & $FFFF
-        jml ts_raise_l
+        ldx #ec_toolong & $FFFF
+        jml ts_raise_fc_l
 
 ; Emit PYDONE when the unit is a Pythia EXEC's or EVAL's (CU_PYDONE).
 ; Entry A16 I16; exit A16 I16. A, X clobbered.
@@ -4132,8 +4497,8 @@ cp_yield:
         lda cu_kind
         cmp #CU_FUNC
         beq @fn
-        ldx #e_yieldout & $FFFF
-        jml ts_raise_l
+        ldx #ec_yieldout & $FFFF
+        jml ts_raise_fc_l
 @fn:    lda f:cp_cmapn          ; in a comprehension of this unit's?
         beq @gen
         tax
@@ -4223,13 +4588,13 @@ cp_stack_check:
         cmp #TS_STACK_LOW
         bcc @deep
         rts
-@deep:  ldx #e_compiler_depth & $FFFF
-        jml ts_raise_l
+@deep:  ldx #ec_compiler_depth & $FFFF
+        jml ts_raise_fc_l
 
 ; ---- units -----------------------------------------------------------------
 
-; A = how many functions enclose this unit (their units are saved in
-; cp_units): the start of its __qualname__, f.<locals>.g.<locals>.
+; A = how many functions and classes enclose this unit (their units are
+; saved in cp_units): the start of its __qualname__, f.<locals>.C.g.
 ; Entry A16 I16; exit A16 I16. X, Y clobbered.
 cp_quals:
         ldy #$0000
@@ -4238,8 +4603,10 @@ cp_quals:
         bcs @x
         lda f:(cp_units & $FF0000)+cu_kind-cu_first,x
         cmp #CU_FUNC
+        beq @q
+        cmp #CU_CLASS
         bne @n
-        iny
+@q:     iny
 @n:     txa
         clc
         adc #cu_size
@@ -4248,8 +4615,8 @@ cp_quals:
 @x:     tya
         rts
 
-; Write the names of the functions that enclose this unit at [p2], 2
-; bytes each, the outermost first.
+; Write the names of the functions and classes that enclose this unit
+; at [p2], 2 bytes each, the outermost first; a class's with bit 15.
 ; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
 cp_put_quals:
         ldx #cp_units & $FFFF
@@ -4258,10 +4625,16 @@ cp_put_quals:
         bcs @x
         lda f:(cp_units & $FF0000)+cu_kind-cu_first,x
         cmp #CU_FUNC
+        beq @f
+        cmp #CU_CLASS
         bne @n
         lda f:(cp_units & $FF0000)+cu_name-cu_first,x
         and #$03FF
-        sta [p2],y
+        ora #$8000              ; (a class's: no ".<locals>" after it)
+        bra @put
+@f:     lda f:(cp_units & $FF0000)+cu_name-cu_first,x
+        and #$03FF
+@put:   sta [p2],y
         iny
         iny
 @n:     txa
@@ -4316,6 +4689,8 @@ cp_unit_push:
         sta f:fb_top
         lda #$FFFF              ; (nothing scanned in it yet)
         sta f:cp_scan,x
+        lda #$0000              ; (no docstring yet)
+        sta f:cp_docix,x
         pla
         sta p2
         lda #^cp_units
@@ -4543,6 +4918,8 @@ cp_finish:
         lda cu_kind
         cmp #CU_FUNC
         beq @fn
+        cmp #CU_CLASS
+        beq @fn
         lda #$0000
         sta f:cp_posonly
         lda f:cp_frame+2        ; (in a pause's frame: its locals, too)
@@ -4586,8 +4963,8 @@ cp_finish:
         ldx cu_max              ; stack: the deepest, plus cells to spare
         cpx #256-CO_SPARE-1     ; (in a byte: CO_STACK)
         bcc @nb
-        ldx #e_stackcells & $FFFF
-        jml ts_raise_l
+        ldx #ec_stackcells & $FFFF
+        jml ts_raise_fc_l
 @big2:  jmp cp_toolong
 @nb:
         ldx #TY_CODE
@@ -4643,8 +5020,10 @@ cp_finish:
         ldx cu_kind
         lda #$0000              ; (module code: 0, as CO_NAME says)
         cpx #CU_FUNC
+        beq @named
+        cpx #CU_CLASS
         bne @noname
-        lda cu_name
+@named: lda cu_name
         and #$03FF
         asl a
         asl a

@@ -125,7 +125,7 @@ br_atline:
         sta $C02D
         cpx #'P'
         beq @hook
-        jmp getln1              ; none: plain GETLN
+        jmp getlnh              ; none: GETLN, with the history
 @hook:  lda rdvbl
         and #$80
         sta br_vbl
@@ -133,7 +133,7 @@ br_atline:
         sta kswl
         lda #>br_attkey
         sta kswh
-        jsr getln1
+        jsr getlnh
         pha
         jsr setkbd              ; (KEYIN again, for every other reader)
         pla
@@ -191,6 +191,215 @@ br_banks:
         lda cnt
         rts
 
+; ---- the REPL's line history (T4 U1) ---------------------------------------
+; GETLN (palimpsest.s getln1) at >>> and ..., which also keeps the last
+; RH_N lines entered (defs.s rh_ring): Up ($8B) recalls the one before
+; the line shown, Down ($8A) the one after, and past the newest an empty
+; line; the recalled line replaces what was typed, on the screen too, and
+; is edited as typed. Return keeps the line unless it is blank or the
+; newest again. getln1 stays as it is for the monitor.
+; Emulation mode, A8 X8, D = 0, DBR = 0. X = the length; bufl, bufh,
+; rh_t, rh_r and rh_t2 clobbered.
+getlnh: lda rh_magic            ; set up since the last reset? (a disk
+        cmp #<RH_MAGIC          ; booted meanwhile may have used $6000)
+        bne @init
+        lda rh_magic+1
+        cmp #>RH_MAGIC
+        bne @init
+        lda rh_head             ; (and its state in range: a store never
+        cmp #RH_N               ; goes past the ring, #12)
+        bcs @init
+        lda rh_count
+        cmp #RH_N+1
+        bcc @ok
+@init:  lda #<RH_MAGIC
+        sta rh_magic
+        lda #>RH_MAGIC
+        sta rh_magic+1
+        stz rh_head
+        stz rh_count
+@ok:    lda ch
+        sta rh_col
+        stz rh_cur
+        ldx #$00
+@key:   jsr rdkey
+        cmp #$FF                ; delete
+        beq @bs
+        cmp #$88                ; backspace / left arrow
+        beq @bs
+        cmp #$8D
+        beq @cr
+        cmp #$8B                ; up arrow
+        beq @up
+        cmp #$8A                ; down arrow
+        beq @down
+        cmp #$A0
+        bcc @key
+        sta inbuf,x
+        jsr cout
+        inx
+        cpx #$FE
+        bcc @key
+@cr:    lda #$8D
+        sta inbuf,x
+        jsr cout
+        jmp rh_keep
+@bs:    cpx #$00
+        beq @key
+        dex
+        lda #$88
+        jsr cout
+        lda #$A0
+        jsr cout
+        lda #$88
+        jsr cout
+        bra @key
+@up:    lda rh_cur              ; (on the oldest: it stays)
+        cmp rh_count
+        bcs @key
+        inc rh_cur
+        bra @show
+@down:  lda rh_cur              ; (on the new line: nothing)
+        beq @key
+        dec rh_cur
+@show:  jsr rh_show
+        bra @key
+
+; Show the line rh_cur back (0: an empty one) in place of the X typed:
+; inbuf and the screen; X = its length.
+; Emulation mode, A8 X8. A, Y clobbered.
+rh_show:
+        jsr rh_erase
+        lda rh_cur
+        beq @x
+        jsr rh_ptr
+        lda (bufl)              ; its length
+        sta rh_t
+        ldy #$00
+@c:     cpy rh_t
+        beq @x
+        iny
+        lda (bufl),y
+        sta inbuf,x
+        jsr cout                ; (X and Y kept)
+        inx
+        bra @c
+@x:     rts
+
+; Erase the X characters typed since column rh_col, wrapped onto the
+; rows below it as COUT wraps them: the cursor goes back to where the
+; line started (to the window's top row when that scrolled away); X = 0.
+; Emulation mode, A8 X8. A, Y clobbered.
+rh_erase:
+        stz rh_t                ; rh_t: the rows it wrapped onto
+        lda wndwdth             ; room on its first row
+        sec
+        sbc rh_col
+        sta rh_r
+        txa
+        sec
+        sbc rh_r
+        bcc @rows               ; it fits there
+@w:     inc rh_t                ; then a row per wndwdth more
+        sec
+        sbc wndwdth
+        bcs @w
+@rows:  lda cv
+        sta rh_r                ; rh_r: the last row to clear
+        sec
+        sbc rh_t
+        bcc @top
+        cmp wndtop
+        bcs @at
+@top:   stz rh_col              ; (the prompt has scrolled away)
+        lda wndtop
+@at:    pha                     ; the row it starts on
+        sta cv
+        lda rh_col
+        sta ch
+@clr:   jsr bascalc
+        jsr clreol
+        lda cv
+        cmp rh_r
+        bcs @end
+        inc cv
+        stz ch
+        bra @clr
+@end:   pla
+        sta cv
+        jsr bascalc
+        lda rh_col
+        sta ch
+        ldx #$00
+        rts
+
+; bufl, bufh = the ring's slot A lines back from rh_head (1: the newest;
+; 0: the one the next line goes in).
+; Emulation mode, A8 X8. A clobbered.
+rh_ptr: sta rh_t2
+        lda rh_head
+        sec
+        sbc rh_t2
+        bcs @p
+        adc #RH_N               ; (carry clear)
+@p:     clc
+        adc #>rh_ring
+        sta bufh
+        lda #<rh_ring
+        sta bufl
+        rts
+
+; Return: keep inbuf's X characters as the newest line, unless they are
+; blank or the newest already. X kept.
+; Emulation mode, A8 X8. A, Y clobbered.
+rh_keep:
+        stx rh_r
+        ldy #$00
+@b:     cpy rh_r                ; blank (spaces or nothing)?
+        beq @x
+        lda inbuf,y
+        iny
+        cmp #$A0
+        beq @b
+        lda rh_count            ; the newest again?
+        beq @put
+        lda #1
+        jsr rh_ptr
+        lda (bufl)
+        cmp rh_r
+        bne @put
+        ldy #$00
+@s:     cpy rh_r
+        beq @x
+        lda inbuf,y
+        iny
+        cmp (bufl),y
+        beq @s
+@put:   lda #0
+        jsr rh_ptr
+        lda rh_r
+        sta (bufl)
+        ldy #$00
+@c:     cpy rh_r
+        beq @adv
+        lda inbuf,y
+        iny
+        sta (bufl),y
+        bra @c
+@adv:   ldy rh_head
+        iny
+        cpy #RH_N
+        bcc @h
+        ldy #$00
+@h:     sty rh_head
+        lda rh_count
+        cmp #RH_N
+        bcs @x
+        inc rh_count
+@x:     ldx rh_r
+        rts
+
 ; The banner's last line (palimpsest.s; the 128 KB build has its own).
 msg_hint:
         .byte 13,"monitor() GOES TO THE * MONITOR",13,0
+        .assert * <= $FFFB2F, "the bridge runs into the Apple II entry points"

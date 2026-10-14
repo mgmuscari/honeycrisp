@@ -59,6 +59,30 @@ fold_ops: .word int_add & $FFFF, int_sub & $FFFF, int_mul & $FFFF
 ; and ts_repl set DBR themselves).
 ts_raise_l:
         jmp ts_raise
+; ts_raise for a message in $FC (#13: $FC's messages live there; their
+; labels are ec_*, and the lint checks each is raised this way). Never
+; returns.
+ts_raise_fc_l:
+        MX16
+        lda #$00FC
+        sta f:ts_mbank
+        jmp ts_raise_m
+; ts_puts for a string in $FC (X), as ts_puts_fd for $FD's.
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+ts_puts_fc:
+        phb
+        phk
+        plb
+@l:     lda $FC0000,x           ; (long, X: $FC's)
+        and #$00FF
+        beq @x
+        phx
+        jsr ts_putc
+        plx
+        inx
+        bra @l
+@x:     plb
+        rtl
 ts_err_end_l:
         phk
         plb
@@ -114,6 +138,8 @@ ts_puts_fd:
         LONG bi_key_l, bi_key
         LONG bi_nargs_l, bi_nargs
         LONG bi_one_l, bi_one
+        LONG bi_repr_l, bi_repr
+        LONG bi_str_l, bi_str
         LONG bi_tail_l, bi_tail
         LONG ds_put_back_l, ds_put_back
         LONG hd_next_l, hd_next
@@ -158,6 +184,52 @@ ts_puts_fd:
         LONG str_cstr_l, str_cstr
         LONG ts_str_cap_l, ts_str_cap
         LONG py_agent_code_l, py_agent_code
+        LONG ht_contains_l, ht_contains     ; (classes.s)
+        LONG dict_set_l, dict_set
+        LONG ht_del_l, ht_del
+        LONG ht_cands_l, ht_cands     ; (dunders.s <ht>, U14)
+        LONG ts_thash_l, ts_thash
+        LONG ht_add_h_l, ht_add_h
+        LONG ht_del_h_l, ht_del_h
+        LONG hs_room_l, hs_room
+        LONG fn_qual_l, fn_qual
+        LONG ts_typename_l, ts_typename
+        LONG ht_new_l, ht_new
+        LONG mt_data_l, mt_data
+        THUNK bxv_mkclass, bi_mkclass_l
+        THUNK bxv_object, bi_object_l
+        THUNK bxv_issubclass, bi_issubclass_l
+        THUNK bxv_getattr, bi_getattr_l
+        THUNK bxv_hasattr, bi_hasattr_l
+        THUNK bxv_setattr, bi_setattr_l
+        THUNK bxv_delattr, bi_delattr_l
+        THUNK bxv_super, bi_super_l
+        THUNK bxv_objinit, bi_objinit_l
+        THUNK bxv_staticm, bi_staticm_l
+        THUNK bxv_classm, bi_classm_l
+        THUNK bxv_property, bi_property_l
+        THUNK bxv_pgetter, bi_pgetter_l
+        THUNK bxv_psetter, bi_psetter_l
+        THUNK bxv_pdeleter, bi_pdeleter_l
+        THUNK bxv_vars, bi_vars_l
+        THUNK bxv_objeq, bi_objeq_l
+        THUNK bxv_objne, bi_objne_l
+        THUNK bxv_objrepr, bi_objrepr_l
+        THUNK bxv_objstr, bi_objstr_l
+        THUNK bxv_rset, bi_rset_l
+        THUNK bxv_callable, bi_callable_l
+        THUNK bxv_ht, bi_ht_l
+        THUNK bxv_objhash, bi_objhash_l
+        THUNK bxv_excinit, bi_excinit_l
+        THUNK bxv_excstr, bi_excstr_l
+        LONG ts_typecell_l, ts_typecell
+        LONG mt_find_l, mt_find
+        LONG ts_setattr_l, ts_setattr
+        LONG ts_delattr_l, ts_delattr
+        LONG ty_is_type_l, ty_is_type
+        LONG ty_putname_l, ty_putname
+        LONG gn_load_l, gn_load
+        LONG dm_copy_l, dm_copy
 ; ts_truth's answer is Z: A = 0 and Z set when false, A = 1 when true.
 ts_truth_l:
         phb
@@ -301,10 +373,11 @@ ts_truth_l:
         LONG gen_raised_l, gen_raised
         LONG ex_make_l, ex_make
         LONG ex_print_line_l, ex_print_line
-        LONG ex_print_str_l, ex_print_str
-        LONG ex_print_repr_l, ex_print_repr
+        LONG ex_pval_l, ex_pval
+        LONG ex_prval_l, ex_prval
         LONG ex_getattr_l, ex_getattr
-        LONG ex_subclass_l, ex_subclass
+        LONG ex_isa_l, ex_isa
+        LONG ex_cellattr_l, ex_cellattr
         LONG ex_boot_l, ex_boot
         LONG bi_excall_l, bi_excall
         LONG ex_inst_l, ex_inst
@@ -324,3 +397,73 @@ ts_truth_l:
         LONG px_rearm_l, px_rearm
         LONG px_swallow_l, px_swallow
         LONG px_tok_end_l, px_tok_end
+        LONG cl_load_name_l, cl_load_name   ; (classes.s)
+        LONG cl_store_name_l, cl_store_name
+        LONG cl_delete_name_l, cl_delete_name
+        LONG cl_classderef_l, cl_classderef
+        LONG cl_getattr_l, cl_getattr
+        LONG cl_setattr_l, cl_setattr
+        LONG cl_delattr_l, cl_delattr
+        LONG bi_mkclass_l, bi_mkclass
+        LONG cl_qualstr_l, cl_qualstr
+        LONG cl_call_l, cl_call
+        LONG dn_ret_l, dn_ret
+        LONG cl_instattr_l, cl_instattr
+        LONG cl_method_l, cl_method
+        LONG cl_print_inst_l, cl_print_inst
+        LONG cl_print_bound_l, cl_print_bound
+        LONG cl_puttype_l, cl_puttype
+        LONG bi_object_l, bi_object
+        LONG cl_isa_l, cl_isa
+        LONG bi_issubclass_l, bi_issubclass
+        LONG bi_type3_l, bi_type3
+        LONG bi_getattr_l, bi_getattr
+        LONG bi_hasattr_l, bi_hasattr
+        LONG bi_setattr_l, bi_setattr
+        LONG bi_delattr_l, bi_delattr
+        LONG bi_super_l, bi_super
+        LONG bi_objinit_l, bi_objinit
+        LONG cl_putmod_l, cl_putmod
+        LONG dn_attrcall_l, dn_attrcall
+        LONG dn_setcall_l, dn_setcall
+        LONG bi_staticm_l, bi_staticm
+        LONG bi_classm_l, bi_classm
+        LONG bi_property_l, bi_property
+        LONG bi_pgetter_l, bi_pgetter
+        LONG bi_psetter_l, bi_psetter
+        LONG bi_vars_l, bi_vars
+        LONG dn_binop_l, dn_binop
+        LONG dn_unary_l, dn_unary
+        LONG dn_strof_l, dn_strof
+        LONG bi_objeq_l, bi_objeq
+        LONG bi_objne_l, bi_objne
+        LONG bi_objrepr_l, bi_objrepr
+        LONG bi_objstr_l, bi_objstr
+        LONG bi_rset_l, bi_rset
+        LONG bi_callable_l, bi_callable
+        LONG bi_ht_l, bi_ht
+        LONG bi_objhash_l, bi_objhash
+        LONG bi_excinit_l, bi_excinit
+        LONG bi_excstr_l, bi_excstr
+        LONG dn_objattr_l, dn_objattr
+        LONG dn_eqother_l, dn_eqother
+        LONG dn_cmpother_l, dn_cmpother
+        LONG dn_arother_l, dn_arother
+        LONG dn_hashinst_l, dn_hashinst
+        LONG bi_rs_l, bi_rs
+        LONG bi_drain_l, bi_drain
+        LONG dn_isiter_l, dn_isiter
+        LONG dn_getiter_l, dn_getiter
+        LONG dn_fornext_l, dn_fornext
+        LONG dn_itercall_l, dn_itercall
+        LONG dn_nextcall_l, dn_nextcall
+        LONG dn_stopnext_l, dn_stopnext
+        LONG dn_truth_l, dn_truth
+        LONG dn_bwith_l, dn_bwith
+        LONG dn_wexitcall_l, dn_wexitcall
+        LONG dn_item_l, dn_item
+        LONG dn_lencall_l, dn_lencall
+        LONG dn_boolcall_l, dn_boolcall
+        LONG dn_callinst_l, dn_callinst
+        LONG dn_callfn_l, dn_callfn
+        LONG bi_pdeleter_l, bi_pdeleter
