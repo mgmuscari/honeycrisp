@@ -8,12 +8,28 @@
 ; has index k). (The builtins are found by name, modules.s bt_get.)
 ; Entry A16 I16; exit A16 I16. A, X, Y, p1 clobbered.
 nm_init:
-        ldx #NM_HASH*2
-@clr:   lda #$0000
-        sta f:nm_heads,x
-        dex
-        dex
-        bpl @clr
+        phb                     ; (the buckets, 8 KB: cleared with DBR on
+        pea $0303               ; their bank, 8 to a pass, boot's cost)
+        .assert ^nm_heads = $03, "nm_init's bank"
+        plb
+        plb
+        ldx #(NM_HASH+1)*2-16
+        lda #$0000
+@clr:   sta a:nm_heads & $FFFF,x
+        sta a:(nm_heads & $FFFF)+2,x
+        sta a:(nm_heads & $FFFF)+4,x
+        sta a:(nm_heads & $FFFF)+6,x
+        sta a:(nm_heads & $FFFF)+8,x
+        sta a:(nm_heads & $FFFF)+10,x
+        sta a:(nm_heads & $FFFF)+12,x
+        sta a:(nm_heads & $FFFF)+14,x
+        txa
+        sec
+        sbc #16
+        tax
+        lda #$0000
+        bcs @clr
+        plb
         stz nm_count
         lda #nm_text & $FFFF
         sta nm_tp

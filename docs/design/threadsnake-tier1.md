@@ -2871,6 +2871,44 @@ names it would need 64K of its own until module dicts replace it.
 - **U3. A per-site global cache (only if U2 is over budget; I expect
   it to be).** *Built inside U2, keyed by site address (U2's as-built
   note). What follows is the plan as written.*
+  - **U3b, as built (#10, merge-blocking):** U2's 128 shared lines
+    thrashed on real code (the verifier: iters_loop +23%, 40 reads 4.6
+    times, 256 sites 3 times). Every LOAD_GLOBAL and STORE_GLOBAL now
+    has a slot of its own:
+    - **The slot.** `cp_finish` counts the unit's sites (`cp_gsites`)
+      and appends their slots to the code object, GS_SIZE (12) bytes
+      each after the exception table: GS_EPOCH, GS_LOC, GS_NAME,
+      GS_CELL. `CO_GSL` says where they start, and CO_GLOBALS and
+      CO_CONSTS move to 32 and 36.
+    - **The operand.** `cp_gslots` rewrites each site's operand from
+      its name to its slot's offset. TS_BC_VERSION is 8.
+      `cp_patchfree`, which turns a site into LOAD_DEREF in an
+      already-made code object, reads the name from the slot.
+    - **The hit** is the operand, the slot's epoch against gl_epoch,
+      and its GS_LOC: no tag and no index arithmetic. A builtin's
+      cell is kept in the slot (GS_CELL). A store site's slot only
+      ever points at an entry.
+    - **The epoch** moves only by `ht_mod`. A slot lives and dies with
+      its code, so a new code object needs no bump (U2's per-compile
+      bump went). A wrap empties every live code object's slots
+      (`gl_scrub`, a walk of the heap that allocates nothing).
+    - **Memory:** 12 bytes per global site in its code object. The
+      slots hold no cells, so the GC doesn't mark them.
+    - **Frames:**
+      - iters_loop 3,632 (T6a-0) → 3,643 (+0.3%);
+      - 40 reads (`global_sites40.py`) 59 → 61, against 236 at U2;
+      - 256 sites (`global_sites256.py`) 166 → 179, against 443 at U2.
+      - while 336→325, for 138→134, call_kw 257→256, gl_read
+        284→281, gl_builtin 319→315, g_fn_call 173→161; the rest at
+        or under U2.
+    - **call is 175→179, over U2.** The tick profile puts all of it in
+      `gc_fit`'s first-fit walk (1.33M → 2.97M ticks), while global
+      loads and stores take 20% fewer ticks than U2's. The code
+      objects are bigger, so the free list run()'s collection leaves
+      is laid out differently and a frame's allocation walks further.
+      That is the allocator, not the slots.
+    - **Boot** 59 → 58: `nm_init` clears its 8 KB of buckets eight
+      words a pass. That is T6a-0's 56 + 2, the plan's limit.
   - Each LOAD_GLOBAL/STORE_GLOBAL site gets a cache slot in its code
     object, 8 bytes. The op's operand gains a u16 slot index.
   - A slot holds the dict's version as it was filled (4 bytes) and the

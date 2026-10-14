@@ -44,17 +44,12 @@ md_py      = md_pre + 4     ; Pythia's driver's own dict (0: not loaded)
 cp_gd      = md_py + 4      ; cp_compile_l's argument: the dict the code
                             ; binds (CO_GLOBALS; 0 between compiles)
 MD_END     = cp_gd + 4
-gl_epoch   = MD_END         ; the global cache's epoch (modules.s): bumped
+gl_epoch   = MD_END         ; the global sites' epoch (modules.s): bumped
                             ; by a module dict's change of keys or their
-                            ; places, and by every collection (never 0)
-; The global cache (modules.s): GLC_N lines of GLC_SIZE bytes, a line
-; per LOAD_GLOBAL or STORE_GLOBAL site: its address (4), the epoch it was
-; filled in (0: none), where the value is (4: an entry's value cell, or
-; the line's own +10, holding a builtin), and that builtin (4).
-glc        = $031800
-GLC_N      = 128
-GLC_SIZE   = 16
-        .assert gl_epoch + 2 <= glc && glc + GLC_N*GLC_SIZE <= $032000, "the modules' state and the global cache"
+                            ; places (never 0)
+cp_gsn     = gl_epoch + 2   ; compiler.s cp_finish: the unit's global sites
+cp_gsb     = cp_gsn + 2     ; and where their slots start in its code object
+        .assert cp_gsb + 2 <= $032000, "the modules' state"
 nm_heads   = $034000        ; NM_HASH+1 buckets: name index + 1 (0 = empty)
 NM_HASH    = $0FFF          ; a name's hash (objects.s ts_intern, classes.s
                             ; nm_find: one rule, h = h * 9 + c, 12 bits)
@@ -708,13 +703,24 @@ CO_LINES   = 24             ; where its line table is (after the bytecode):
 CO_EXTAB   = 26             ; where its exception table is (after the line
                             ; table): its entries (2), then 8 bytes each
                             ; (T3 U2; none before)
-CO_GLOBALS = 28             ; the dict of the module it belongs to (a
+CO_GSL     = 28             ; where its global sites' slots are (T6a U3b:
+                            ; GS_SIZE bytes each, after the exception
+                            ; table; 2 bytes, then 2 of 0)
+CO_GLOBALS = 32             ; the dict of the module it belongs to (a
                             ; cell the collector marks; T6a U2)
-CO_CONSTS  = 32             ; then: the constants (4 bytes each), the
+CO_CONSTS  = 36             ; then: the constants (4 bytes each), the
                             ; local names (2), the qualname's (2), the free
                             ; variables (4), the cells (2), the bytecode,
                             ; the line table, the exception table
-TS_BC_VERSION = 7
+TS_BC_VERSION = 8
+; a LOAD_GLOBAL's or STORE_GLOBAL's slot (T6a U3b): its operand is the
+; slot's offset in the code object (modules.s, compiler.s cp_gslots)
+GS_EPOCH   = 0              ; gl_epoch when it was filled (0: never)
+GS_LOC     = 2              ; where the value is (4: an entry's value cell,
+                            ; or this slot's GS_CELL, holding a builtin)
+GS_NAME    = 6              ; the name
+GS_CELL    = 8              ; a builtin's cell
+GS_SIZE    = 12
 CO_SPARE   = 2              ; cells a frame's stack has past its deepest
                             ; (cp_finish): a callee shifted under its
                             ; arguments (mt_call_bound, gens.s gen_opcall)

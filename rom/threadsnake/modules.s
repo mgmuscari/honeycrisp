@@ -132,81 +132,121 @@ gl_load:
 @x:     pla
         rts
 
-; ---- the global cache ---------------------------------------------------------
-; LOAD_GLOBAL and STORE_GLOBAL find a name's value through a line of glc
-; (defs.s) keyed by the instruction's own address: a site in a code
-; object, which names both the name and the module. The line says where
-; the value is, valid while gl_epoch is the line's. The epoch moves when
-; a module's dict gains or loses a key or moves its entries (hash.s
-; ht_mod), and when a code object is made (cp_finish: it may have a
-; freed one's address, so its sites a freed one's). An entries object
-; is freed only after its dict moved off it, which moved the epoch; so
-; a collection needs nothing. A value written in place needs nothing
-; either: the line points at it.
+; ---- the global sites (T6a U3b) ------------------------------------------------
+; Each LOAD_GLOBAL and STORE_GLOBAL in a code object has a slot of its own
+; in it (GS_*; cp_finish numbers them and puts the slot's offset in the
+; operand), so no two sites share one (U2's 128 shared lines thrashed on
+; real code, mailbox #10). A slot says where its name's value is, valid
+; while gl_epoch is the slot's. The epoch moves when a module's dict
+; gains or loses a key or moves its entries (hash.s ht_mod). An entries
+; object is freed only after its dict moved off it, which moved the
+; epoch, and a slot lives and dies with its code; so neither a
+; collection nor a new code object needs anything. A value written in
+; place needs nothing either: the slot points at it.
 
-; X = the line of the instruction at vm_ip.
-; Entry A16 I16; exit A16 I16. A clobbered.
-glc_line:
-        lda vm_ip
-        asl a
-        asl a
-        asl a
-        asl a
-        and #(GLC_N-1)*GLC_SIZE
-        tax
-        .assert GLC_SIZE = 16, "glc_line's arithmetic"
-        rts
-
-; The cache goes stale: a new epoch (never 0; on wrapping, every line is
-; emptied, so an old line's epoch can't come round again).
+; The sites go stale: a new epoch (never 0). On wrapping, every code
+; object's slots are emptied (gl_scrub), so an old slot's epoch can't
+; come round again.
 ; Entry A16 I16; exit A16 I16. A clobbered; X, Y kept.
 gl_stale:
         lda f:gl_epoch
         inc a
         bne @s
-        jsr glc_flush
+        jsr gl_scrub
         lda #$0001
 @s:     sta f:gl_epoch
         rts
-; Every line empty (epoch 0, which gl_epoch never is), epoch 1.
+
+; Every code object's slots empty (epoch 0): a walk of the heap, as gc.s
+; gc_rescan's. Nothing allocates, and the caller's scratch is kept.
 ; Entry A16 I16; exit A16 I16. A clobbered; X, Y kept.
-glc_flush:
+gl_scrub:
         phx
-        ldx #(GLC_N-1)*GLC_SIZE
-@l:     lda #$0000
-        sta f:glc+4,x
-        txa
+        phy
+        ldx #$0E                ; (t3 .. p0, and p2: kept)
+@sv:    lda t3,x
+        pha
+        dex
+        dex
+        bpl @sv
+        lda p2+2
+        pha
+        lda p2
+        pha
+        lda #HEAP_BANK
+        sta p2+2
+@bank:  stz p2
+        lda #HEAP_BANK_END
+        ldx p2+2
+        cpx hp_ptr+2
+        bne @full
+        lda hp_ptr
+@full:  sta t3
+@obj:   lda p2
+        cmp t3
+        bcs @end
+        lda [p2]
+        and #$00FF
+        cmp #TY_CODE
+        bne @step
+        ldy #2                  ; its slots: from CO_GSL to its end
+        lda [p2],y
         sec
-        sbc #GLC_SIZE
-        tax
-        bpl @l
+        sbc #GS_SIZE-1
+        sta p0
+        ldy #CO_GSL
+        lda [p2],y
+@sl:    cmp p0
+        bcs @step
+        tay
+        lda #$0000
+        sta [p2],y
+        tya
+        clc
+        adc #GS_SIZE
+        bra @sl
+@step:  ldy #2
+        lda [p2],y
+        clc
+        adc p2
+        sta p2
+        bra @obj
+@end:   lda p2+2
+        cmp hp_ptr+2
+        bcs @done
+        inc p2+2
+        bra @bank
+@done:  pla
+        sta p2
+        pla
+        sta p2+2
+        ldx #$00
+@rs:    pla
+        sta t3,x
+        inx
+        inx
+        cpx #$10
+        bne @rs
+        ply
         plx
-        lda #$0001
-        sta f:gl_epoch
         rts
 
-; LOAD_GLOBAL (u16 name): [] -> [the global, or the builtin]. The line
-; first; else the dict, then the builtins, and the line filled.
+; LOAD_GLOBAL (u16: its slot): [] -> [the global, or the builtin]. The
+; slot first; else the dict, then the builtins, and the slot filled.
 op_load_global:
-        lda vm_ip               ; (glc_line, inline: the hot path)
-        asl a
-        asl a
-        asl a
-        asl a
-        and #(GLC_N-1)*GLC_SIZE
-        tax
-        lda vm_ip
-        cmp f:glc,x
+        ldy #1
+        lda [vm_ip],y
+        tay
+        lda [vm_co],y           ; (GS_EPOCH)
+        cmp f:gl_epoch
         bne @miss
-        lda vm_ip+2
-        cmp f:glc+2,x
-        bne @miss
-        lda f:gl_epoch
-        cmp f:glc+4,x
-        bne @miss
-        lda f:glc+6,x
+        iny
+        iny
+        lda [vm_co],y           ; (GS_LOC)
         sta p2
-        lda f:glc+8,x
+        iny
+        iny
+        lda [vm_co],y
         sta p2+2
         lda [p2]                ; (vm_push_r0_3, inline)
         sta [vm_sp]
@@ -221,9 +261,8 @@ op_load_global:
         adc #3
         sta vm_ip
         jmp vm_next
-@miss:  ldy #1
-        lda [vm_ip],y
-        sta err_name
+        .assert GS_EPOCH = 0 && GS_LOC = 2, "op_load_global's slot walk"
+@miss:  jsr gs_name             ; err_name = its name
         jsr gl_dict
         lda err_name
         jsr gl_key
@@ -232,37 +271,59 @@ op_load_global:
         lda err_name
         jsr bt_get
         bcc @none
-        jsr glc_line            ; a builtin: in the line itself
-        lda r0
-        sta f:glc+10,x
-        lda r0+2
-        sta f:glc+12,x
-        txa
+        jsr gs_slot             ; a builtin: in the slot itself (GS_CELL)
         clc
-        adc #glc+10 & $FFFF
+        adc #GS_CELL
+        tay
+        lda r0
+        sta [vm_co],y
+        iny
+        iny
+        lda r0+2
+        sta [vm_co],y
+        tya
+        dec a
+        dec a
+        clc
+        adc vm_co
         sta p2
-        lda #^glc
+        lda vm_co+2
         sta p2+2
-        bra @put
-@fill:  jsr glc_line
-@put:   jsr glc_put
+@fill:  jsr gs_put
         jmp vm_push_r0_3
 @none:  ldx #ec_name & $FFFF
         jmp ts_raise_fc
 
-; Line X = (vm_ip, gl_epoch) -> p2.
-; Entry A16 I16; exit A16 I16. A clobbered.
-glc_put:
-        lda vm_ip
-        sta f:glc,x
-        lda vm_ip+2
-        sta f:glc+2,x
+; A = this site's slot (its offset in vm_co); err_name = its name.
+; Entry A16 I16; exit A16 I16. A, Y clobbered.
+gs_name:
+        jsr gs_slot
+        clc
+        adc #GS_NAME
+        tay
+        lda [vm_co],y
+        sta err_name
+        rts
+gs_slot:
+        ldy #1
+        lda [vm_ip],y
+        rts
+
+; This site's slot = (gl_epoch, p2).
+; Entry A16 I16; exit A16 I16. A, Y clobbered.
+gs_put: jsr gs_slot
+        tay
         lda f:gl_epoch
-        sta f:glc+4,x
+        sta [vm_co],y
+        iny
+        iny
         lda p2
-        sta f:glc+6,x
+        sta [vm_co],y
+        iny
+        iny
         lda p2+2
-        sta f:glc+8,x
+        sta [vm_co],y
+        .assert GS_EPOCH = 0 && GS_LOC = 2, "gs_put's slot walk"
         rts
 
 ; gl_find, with p2 = where the value is (its entry's value cell).
@@ -279,31 +340,26 @@ gl_findat:
         sec
 @x:     rts
 
-; STORE_GLOBAL (u16 name): [v] -> [], into the module's dict. A line
-; for a key that is there: the value written where it is. Otherwise the
-; dict's insert, and the line; the value stays on the stack (a root)
-; until it is in, as a new key can resize the dict (#5's verifier note).
+; STORE_GLOBAL (u16: its slot): [v] -> [], into the module's dict. A
+; filled slot: the value written where it is. Otherwise the dict's
+; insert, and the slot; the value stays on the stack (a root) until it
+; is in, as a new key can resize the dict (#5's verifier note). (A store
+; site's slot only ever points at an entry: a builtin fills a load's.)
 op_store_global:
-        lda vm_ip               ; (glc_line, inline)
-        asl a
-        asl a
-        asl a
-        asl a
-        and #(GLC_N-1)*GLC_SIZE
-        tax
-        lda vm_ip
-        cmp f:glc,x
+        ldy #1
+        lda [vm_ip],y
+        tay
+        lda [vm_co],y           ; (GS_EPOCH)
+        cmp f:gl_epoch
         bne @miss
-        lda vm_ip+2
-        cmp f:glc+2,x
-        bne @miss
-        lda f:gl_epoch
-        cmp f:glc+4,x
-        bne @miss
-        lda f:glc+8,x
-        sta p2+2
-        lda f:glc+6,x
+        iny
+        iny
+        lda [vm_co],y           ; (GS_LOC)
         sta p2
+        iny
+        iny
+        lda [vm_co],y
+        sta p2+2
         lda vm_sp               ; (vm_pop_t0, inline)
         sec
         sbc #4
@@ -323,19 +379,18 @@ op_store_global:
         sta t1
         lda t0+2
         sta t1+2
+        jsr gs_name
         jsr gl_dict
-        ldy #1
-        lda [vm_ip],y
+        lda err_name
         jsr gl_key
         lda #HTN_STR
         sta f:ht_noeq
         jsr ht_add_h
         lda #$0000
         sta f:ht_noeq
-        jsr gl_findat           ; (and its line: where it is now)
+        jsr gl_findat           ; (and its slot: where it is now)
         bcc @x
-        jsr glc_line
-        jsr glc_put
+        jsr gs_put
 @x:     jsr vm_drop
         jmp vm_next3
 
@@ -435,7 +490,8 @@ md_held:
 ; __main__ (md_newmain).
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 md_boot:
-        jsr glc_flush           ; (no lines; epoch 1)
+        lda #$0001              ; (an epoch no slot has: slots start at 0)
+        sta f:gl_epoch
         lda #$0000
         ldx #MD_END-md_mods-2
 @z:     sta f:md_mods,x

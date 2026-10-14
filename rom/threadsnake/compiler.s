@@ -4663,6 +4663,120 @@ cp_add_const:
         inc cu_nk
         rts
 
+; MemoryError: the program is too big for the compiler's tables.
+cp_toolong:
+        ldx #ec_toolong & $FFFF
+        jml ts_raise_fc_l
+
+; A = the global sites (LOAD_GLOBAL, STORE_GLOBAL) in this unit's code,
+; in bank 4 (T6a U3b).
+; Entry A16 I16; exit A16 I16. X clobbered.
+cp_gsites:
+        lda #$0000
+        sta f:cp_gsn
+        ldx cu_code0
+@w:     cpx cu_code
+        bcs @x
+        lda f:cp_code,x
+        and #$00FF
+        cmp #OP_LOAD_GLOBAL
+        beq @c
+        cmp #OP_STORE_GLOBAL
+        bne @n
+@c:     lda f:cp_gsn
+        inc a
+        sta f:cp_gsn
+        lda f:cp_code,x
+        and #$00FF
+@n:     phx
+        tax
+        lda op_len,x
+        and #$00FF
+        clc
+        adc 1,s
+        tax
+        pla
+        bra @w
+@x:     lda f:cp_gsn
+        rts
+
+; The code object p0's bytecode (at cp_t, cp_n long): each LOAD_GLOBAL's
+; and STORE_GLOBAL's operand, its name, becomes the offset of a slot of
+; its own (from cp_gsb, GS_SIZE each; GS_*: empty, with the name), which
+; modules.s's ops fill. (closures.s cp_patchfree reads a site's name
+; there when it makes the site a LOAD_DEREF.)
+; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
+cp_gslots:
+        lda p0
+        sta p2
+        lda p0+2
+        sta p2+2
+        lda f:cp_gsb
+        tax                     ; X: the next slot
+        lda cp_t
+        clc
+        adc cp_n
+        pha                     ; 1,s: the bytecode's end
+        ldy cp_t
+@w:     tya
+        cmp 1,s
+        bcs @x
+        lda [p2],y
+        and #$00FF
+        cmp #OP_LOAD_GLOBAL
+        beq @site
+        cmp #OP_STORE_GLOBAL
+        bne @n
+@site:  iny                     ; its name, and the slot's offset for it
+        lda [p2],y
+        pha
+        txa
+        sta [p2],y
+        phy
+        txy                     ; the slot: epoch 0, nowhere, the name, no cell
+        lda #$0000
+        sta [p2],y
+        iny
+        iny
+        sta [p2],y
+        iny
+        iny
+        sta [p2],y
+        iny
+        iny
+        lda 3,s
+        sta [p2],y
+        iny
+        iny
+        lda #$0000
+        sta [p2],y
+        iny
+        iny
+        sta [p2],y
+        .assert GS_EPOCH = 0 && GS_LOC = 2 && GS_NAME = 6 && GS_CELL = 8 && GS_SIZE = 12, "cp_gslots' slot"
+        ply
+        pla
+        dey
+        txa
+        clc
+        adc #GS_SIZE
+        tax
+        lda [p2],y
+        and #$00FF
+@n:     phx
+        tax
+        lda op_len,x
+        and #$00FF
+        sta m0
+        plx
+        tya
+        clc
+        adc m0
+        tay
+        bra @w
+@x:     pla
+        rts
+
 ; A = this unit's CF_* flags (cp_cflags: per unit, T6a U1; they were
 ; cu_name's top bits, which capped a function's name at 1,024 names).
 ; Entry A16 I16; exit A16 I16. X clobbered.
@@ -4683,11 +4797,6 @@ cp_cflag_set:
         ora f:cp_cflags,x
         sta f:cp_cflags,x
         rts
-
-; MemoryError: the program is too big for the compiler's tables.
-cp_toolong:
-        ldx #ec_toolong & $FFFF
-        jml ts_raise_fc_l
 
 ; Emit PYDONE when the unit is a Pythia EXEC's or EVAL's (CU_PYDONE).
 ; Entry A16 I16; exit A16 I16. A, X clobbered.
@@ -5178,6 +5287,21 @@ cp_finish:
         adc #3
         bcs @big2
         and #$FFFC
+        sta f:cp_gsb            ; then a slot per global site (T6a U3b)
+        jsr cp_gsites
+        sta f:cp_gsn
+        asl a                   ; (GS_SIZE: 12)
+        asl a
+        pha
+        asl a
+        clc
+        adc 1,s
+        sta 1,s
+        pla
+        .assert GS_SIZE = 12, "cp_finish's slot arithmetic"
+        clc
+        adc f:cp_gsb
+        bcs @big2
         cmp #HEAP_BANK_END+1
         bcs @big2
         ldx cu_max              ; stack: the deepest, plus cells to spare
@@ -5187,9 +5311,6 @@ cp_finish:
         jml ts_raise_fc_l
 @big2:  jmp cp_toolong
 @nb:
-        pha                     ; (a new code object may have a freed one's
-        jsl gl_stale_l          ; address: the global cache, T6a U2)
-        pla
         ldx #TY_CODE
         jsl ts_alloc_l
         jsr cp_cflags_get       ; (its CF_*: CO_FLAGS below)
@@ -5252,6 +5373,13 @@ cp_finish:
 @noname:
         sta [p0],y
         ldy #CO_NAME+2
+        lda #$0000
+        sta [p0],y
+        ldy #CO_GSL             ; where its slots are (T6a U3b)
+        lda f:cp_gsb
+        sta [p0],y
+        iny
+        iny
         lda #$0000
         sta [p0],y
         ldy #CO_GLOBALS         ; its module's dict: the compile's argument
@@ -5342,6 +5470,7 @@ cp_finish:
         sta p1+2
         lda cp_n
         jsl ts_copy_l
+        jsr cp_gslots           ; (each global site's slot: T6a U3b)
         lda cp_t                ; the line table, after the bytecode
         clc
         adc cp_n

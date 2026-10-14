@@ -615,8 +615,23 @@ cp_patchfree:
         bne @next
 @name:  pha
         iny
+        lda [t2],y              ; its name: the operand, or a global site's
+        dey                     ; slot's (T6a U3b: its operand is the slot)
+        pha
+        lda 3,s
+        cmp #OP_LOAD_GLOBAL
+        beq @slot
+        cmp #OP_STORE_GLOBAL
+        bne @op
+@slot:  lda 1,s
+        clc
+        adc #GS_NAME
+        phy
+        tay
         lda [t2],y
-        dey
+        ply
+        sta 1,s
+@op:    pla
         cmp 11,s
         bne @nn
         pla                     ; this name: through the cell
