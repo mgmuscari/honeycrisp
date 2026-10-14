@@ -443,9 +443,10 @@ rh_keep:
 ; the motor on (if it was off: a spin-up wait), a seek, the block's two
 ; sectors (ProDOS's skew: block k of a track is physical sectors 4k and
 ; 4k+2, or 4(k-4)+1 and 4(k-4)+3 from k = 4). A = 0, or ProDOS's error:
-; $27 (I/O: a sector unread after PD_TRIES checksums or PD_FIELDS address
-; fields), $28 (no disk: no address field within the search's budget) or
-; $2D (a block past the disk). The motor stays on for the next block;
+; $27 (I/O: the block unread after PD_TRIES checksums, PD_FIELDS address
+; fields, or a second wrong track: one budget for both its sectors),
+; $28 (no disk: no address field within the search's budget) or $2D (a
+; block past the disk). The motor stays on for the next block;
 ; pd_off, the one way it goes off, is the caller's to call when it is
 ; done, and repl.s ts_clear_native's when an error leaves a read (#5.2:
 ; the motor-detect slowdown would hold the CPU at 1 MHz). The IWM's
@@ -453,7 +454,16 @@ rh_keep:
 ; Palimpsest's readsec is untouched (the slot 6 boot's, a loop that never
 ; returns): this shares its data-field search (find_data), its inverse
 ; GCR table (gcr_inv) and its recal, and has its own bounded address
-; search. Interrupts are off for the nibble loops.
+; search. Interrupts are masked throughout, here as everywhere in
+; Threadsnake (palimpsest.s reset; its native IRQ vector is the BRK
+; path): KILL and Ctrl-C are polled (vm_poll), and prodos.s polls before
+; each block, so one block's time is how long a stop waits. Its worst
+; case (U5b, #20.4), counted: a recal and a seek (0.5 s) and PD_FIELDS
+; address fields (three revolutions, 0.6 s). Measured: open() on a disk
+; whose first block is all bad checksums takes 104 frames, a good disk's
+; open() of two blocks 73, so the failing block about 0.8 s. Each wait
+; for a byte (the nibble loops, find_data's) trusts a spinning drive to
+; keep latching them, as RWTS does.
 ; Emulation mode, A8 X8, D = 0, DBR = 0.
 PD_BUF   = $6C00            ; the block (512 bytes)
 pd_aux   = $6B00            ; the 86 two-bit groups of a sector
@@ -469,12 +479,13 @@ pd_half  = $6A18            ; which half of the block (0, 1)
 pd_err   = $6A19
 pd_on    = $6A1A            ; PD_ON: the motor is on (rdblk); else off
 PD_ON    = $A5
-pd_fld   = $6A1B            ; address fields left for the sector
-PD_TRIES = 32
-PD_FIELDS = 200             ; (12 revolutions' worth)
+pd_fld   = $6A1B            ; address fields left for the block
+pd_rc    = $6A1C            ; nonzero: the block has had its recal
+PD_TRIES = 6                ; (bad checksums, the block's)
+PD_FIELDS = 48              ; (three revolutions' worth: the block's)
 PD_POLLS = 140              ; the address search's budget: 140 * 256 polls
                             ; of the data register (two revolutions and more)
-        .assert rh_ag + 2 <= pd_ht && pd_fld < pd_aux && pd_aux + 86 <= PD_BUF, "the disk's state in bank 0"
+        .assert rh_ag + 2 <= pd_ht && pd_rc < pd_aux && pd_aux + 86 <= PD_BUF, "the disk's state in bank 0"
 rdblk:  php
         sei
         lda br_a
@@ -517,6 +528,11 @@ rdblk:  php
         asl a
         sta pd_tgt
         stz pd_half
+        stz pd_rc
+        lda #PD_TRIES
+        sta pd_try
+        lda #PD_FIELDS
+        sta pd_fld
         lda #<PD_BUF
         sta bufl
         lda #>PD_BUF
@@ -561,10 +577,6 @@ pd_off: lda pd_on
 ; Sector pd_want of track pd_tgt into (bufl): carry clear; carry set, A =
 ; the error, when it can't.
 pd_sector:
-        lda #PD_TRIES
-        sta pd_try
-        lda #PD_FIELDS
-        sta pd_fld
 @seek:  lda pd_ht               ; where the head is, if known
         cmp #$FF
         bne @known
@@ -573,15 +585,16 @@ pd_sector:
 @known: jsr pd_seek
 @try:   jsr pd_addr
         bcs @nodisk
-        lda pd_trk              ; on the wrong track: find it again
-        asl a
+        lda pd_trk              ; on the wrong track: find it again,
+        asl a                   ; once
         cmp pd_tgt
         beq @trk
+        lda pd_rc
+        bne @io
+        inc pd_rc
         lda #$FF
         sta pd_ht
-        dec pd_try
-        bne @seek
-        bra @io
+        bra @seek
 @trk:   lda pd_sec
         cmp pd_want
         beq @hit

@@ -17,6 +17,10 @@ pub const BLOCKS_800K: usize = 1600;
 pub const INDEX_NAME: &str = "PYNAMES";
 /// Its first line.
 pub const INDEX_HEAD: &str = "THREADSNAKE NAMES 1";
+/// The longest name map the ROM reads (prodos.s PD_MAP_MAX).
+pub const MAP_MAX: usize = 8192;
+/// The most blocks of one directory the ROM walks (prodos.s PD_DIRMAX).
+pub const MAX_DIR_BLOCKS: usize = 64;
 
 const ENTRY_LEN: usize = 0x27;
 const PER_BLOCK: usize = 0x0D;
@@ -147,7 +151,7 @@ pub fn build(nodes: &[Node], volume: &str, blocks: usize) -> Result<Vec<u8>, Str
         b.used[k] = true;
     }
     let vol: Vec<usize> = (VOL_KEY..VOL_KEY + VOL_BLOCKS).collect();
-    b.dir_into(&vol, nodes, volume, None)?;
+    b.dir_into(&vol, nodes, volume, "/", None)?;
     // The volume header's own fields: the bitmap and the total.
     let h = VOL_KEY * BLOCK + 4;
     b.img[h + 0x23..h + 0x25].copy_from_slice(&((VOL_KEY + VOL_BLOCKS) as u16).to_le_bytes());
@@ -180,13 +184,22 @@ impl Builder {
 
     /// Write a directory's entries (its name map first) into `blocks`
     /// (more are taken as needed); the header names it `name`, a volume
-    /// when `parent` is None, else a subdirectory with its parent entry.
-    fn dir_into(&mut self, blocks: &[usize], nodes: &[Node], name: &str, parent: Option<(usize, usize)>) -> Result<(usize, usize), String> {
+    /// when `parent` is None, else a subdirectory with its parent entry;
+    /// `path` is its Python path, for an error.
+    fn dir_into(&mut self, blocks: &[usize], nodes: &[Node], name: &str, path: &str, parent: Option<(usize, usize)>) -> Result<(usize, usize), String> {
         let names: Vec<&str> = nodes.iter().map(Node::name).collect();
         let spelled = spell_dir(&names)?;
         let mut index = format!("{INDEX_HEAD}\r");
         for (n, s) in names.iter().zip(&spelled) {
             index.push_str(&format!("{n} {s}\r"));
+        }
+        // What the ROM reads of a directory, and no more (U5b).
+        if index.len() > MAP_MAX {
+            return Err(format!("folder {path:?}: its name map is {} bytes, past the ROM's {MAP_MAX} (8 KB): put some in another folder", index.len()));
+        }
+        let most = MAX_DIR_BLOCKS * PER_BLOCK - 2;
+        if nodes.len() > most {
+            return Err(format!("folder {path:?} holds {} files and folders: the ROM reads {most} at most ({MAX_DIR_BLOCKS} blocks); put some in another folder", nodes.len()));
         }
         // The entries: (ProDOS name, storage type, file type, key block, blocks used, eof).
         let mut entries: Vec<(String, u8, u8, usize, usize, usize, Option<usize>)> = Vec::new();
@@ -264,10 +277,11 @@ impl Builder {
             }
         }
         for (i, bk, slot) in subdirs {
-            let Node::Dir(_, kids) = &nodes[i - 1] else { unreachable!() };
+            let Node::Dir(py, kids) = &nodes[i - 1] else { unreachable!() };
             let (pname, ..) = &entries[i];
             let key = entries[i].3;
-            let (dblocks, dused) = self.dir_into(&[key], kids, pname, Some((bk, slot % PER_BLOCK + 1)))?;
+            let sub = if path == "/" { py.clone() } else { format!("{path}/{py}") };
+            let (dblocks, dused) = self.dir_into(&[key], kids, pname, &sub, Some((bk, slot % PER_BLOCK + 1)))?;
             // The subdirectory's entry: its blocks and its size.
             let (b, off) = at(i + 1);
             self.put(b, off + 0x13, &(dused as u16).to_le_bytes());
@@ -364,7 +378,10 @@ impl<'a> Volume<'a> {
         let mut out = Vec::new();
         let mut blk = key;
         let mut first = true;
-        while blk != 0 {
+        for _ in 0..MAX_DIR_BLOCKS {
+            if blk == 0 {
+                break;
+            }
             let b = self.block(blk);
             for slot in 0..PER_BLOCK {
                 if first && slot == 0 {
@@ -439,10 +456,7 @@ impl<'a> Volume<'a> {
     pub fn index(&self, key: usize) -> Option<Vec<(String, String)>> {
         let e = self.entries(key).into_iter().find(|e| e.name == INDEX_NAME)?;
         let text = String::from_utf8_lossy(&self.read(&e)).into_owned();
-        let mut lines = text.split('\r');
-        if lines.next()? != INDEX_HEAD {
-            return None;
-        }
+        let lines = text.strip_prefix(INDEX_HEAD)?.strip_prefix('\r')?.split('\r');
         Some(lines.filter(|l| !l.is_empty()).filter_map(|l| l.split_once(' ')).map(|(a, b)| (a.into(), b.into())).collect())
     }
 
@@ -613,6 +627,37 @@ mod tests {
         assert_eq!(v.read(&v.lookup("d/m59.py").unwrap()), b"v = 59\n");
         let d = v.lookup("d").unwrap();
         assert_eq!(d.blocks_used, 5, "61 entries and the header: 5 blocks");
+    }
+
+    /// U5b (#20.3): the ROM reads a name map of 8 KB at most, and walks
+    /// a directory's chain for PD_DIRMAX (64) blocks at most; the builder
+    /// makes neither past it.
+    #[test]
+    fn a_folder_past_what_the_rom_reads_is_refused() {
+        let long: Vec<Node> = (0..300).map(|i| f(&format!("a_long_module_name_{i:03}.py"), "")).collect();
+        let err = build(&[Node::Dir("d".into(), long)], "BIG", BLOCKS_800K).unwrap_err();
+        assert!(err.starts_with("folder \"d\": its name map is ") && err.contains("past the ROM's 8192"), "{err}");
+        let short = |n: usize| -> Vec<Node> {
+            (0..n).map(|i| f(&format!("{}{}{}", (b'a' + (i / 1296) as u8) as char,
+                char::from_digit((i / 36 % 36) as u32, 36).unwrap(), char::from_digit((i % 36) as u32, 36).unwrap()), "")).collect()
+        };
+        let img = build(&[Node::Dir("d".into(), short(830))], "MAX", BLOCKS_800K).unwrap();
+        let v = Volume::new(&img);
+        assert_eq!(v.lookup("d").unwrap().blocks_used, MAX_DIR_BLOCKS);
+        assert_eq!(v.lookup("d/an1").unwrap().name, "AN1");
+        let err = build(&[Node::Dir("d".into(), short(831))], "MAX", BLOCKS_800K).unwrap_err();
+        assert_eq!(err, "folder \"d\" holds 831 files and folders: the ROM reads 830 at most (64 blocks); put some in another folder");
+    }
+
+    /// The reader (the ROM's oracle) walks no more of a chain than the ROM.
+    #[test]
+    fn a_looping_directory_chain_ends() {
+        let img0 = build(&[f("a.py", "a")], "LOOP", BLOCKS_140K).unwrap();
+        let mut img = img0.clone();
+        img[5 * BLOCK + 2] = 2;
+        let v = Volume::new(&img);
+        assert!(Volume::new(&img0).entries(VOL_KEY).len() < v.entries(VOL_KEY).len());
+        assert!(v.entries(VOL_KEY).len() <= MAX_DIR_BLOCKS * PER_BLOCK);
     }
 
     #[test]

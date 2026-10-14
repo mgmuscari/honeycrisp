@@ -177,7 +177,7 @@ gl_open:                        ; (T6a U5: open(path, mode). Its file
         .byte "\tif mode != 'r' and mode != 'rt':",10 ; prodos.s's source;
         .byte "\t\traise ValueError(\"Threadsnake's open() only reads: mode \" + repr(mode))",10
         .byte "\tif 'TextIOWrapper' not in globals():",10 ; the file's text is
-        .byte "\t\texec(<filesrc>())",10  ; read whole, <fread>)
+        .byte "\t\texec(<filecode>())",10  ; read whole, <fread>)
         .byte "\treturn TextIOWrapper(<fread>(path), path, mode)",10
         .byte 0
 gl_ascii:                       ; (T5 U5: ascii() of a container holding

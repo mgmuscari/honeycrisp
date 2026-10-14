@@ -3164,6 +3164,56 @@ names it would need 64K of its own until module dicts replace it.
       `a_failed_disk_read_ends_with_the_motor_off` (no disk, track 0's
       checksums broken, a good read, and the while loop's frames after
       each, unchanged) was written after the code: no RED.
+- **U5b. The disk's bounds** (#18, #19, #20, #21, reviewer #19;
+  merge-blocking, before U6).
+  - **The map's version line is read.** The first line must be
+    `THREADSNAKE NAMES 1` and a CR, exactly; anything else, a later
+    version or none, is no map, and the default spelling applies, as
+    docs/threadsnake-disks.md promised. Pairs start after it, so the
+    header is never a pair. `src/prodos.rs` (the oracle) keeps the same
+    rule.
+  - **The file class is the driver's code.** `<filecode>()` compiles
+    prodos.s's source with TSF_PRELUDE|TSF_DRIVER into the prelude's
+    module, and `<open>` runs `exec(<filecode>())`. Its methods'
+    code is CF_DRIVER, so pauses and tracebacks never show `_live`.
+  - **A map over 8 KB** is `OSError: the name map of folder 'sub' is
+    over 8 KB`, never "not found". The host tool refuses such a folder,
+    and one past 64 blocks (830 entries); the doc states both.
+  - **Every walk is bounded by a ceiling the disk can't raise.** A
+    directory's chain: PD_DIRMAX (64) blocks, then EIO. A key block of
+    0, or past the volume, and a seedling's eof past 512: EIO. The
+    header's entry length, entries per block and file count are never
+    read (13 entries of 39 bytes a block, as ProDOS 8).
+  - **Ctrl-C and KILL between blocks.** `pd_block` calls `vm_poll`
+    before each block. Threadsnake runs with interrupts masked
+    throughout (Palimpsest's reset `sei`; the native IRQ vector is the
+    BRK path), and KILL and Ctrl-C are polled, so what bounds a stop is
+    one block's time.
+  - **One block's worst case.** A block shares PD_FIELDS (48) address
+    fields and PD_TRIES (6) checksums between its two sectors, with at
+    most one wrong-track recalibration: 1.1 s counted (a recal and seek,
+    0.5 s; three revolutions, 0.6 s). Measured: open() on a disk whose
+    first block is all bad checksums, 104 frames, against a good disk's
+    open() of two blocks, 73: the failing block about 0.8 s (it was 32
+    tries and 200 fields a sector). Ctrl-C mid-read: `>>>` in 3 frames.
+    Each wait for a byte trusts a spinning drive to keep latching them,
+    as RWTS does.
+  - **Pins:** `a_name_map_is_read_only_under_its_version_line` (v1, v2,
+    a v10, no header, a header with no CR; the oracle's `index()`
+    agrees), `a_name_map_over_8_kb_is_an_oserror_naming_its_folder`,
+    `a_corrupt_directory_or_entry_ends_in_eio` (the verifier's two
+    cycles, made in the test; the header fuzz; a key block of 0 and
+    past the volume; a seedling's eof of 513),
+    `ctrl_c_stops_a_long_read_within_a_block`, and in the Pythia suite
+    `a_closed_files_valueerror_never_pauses`,
+    `kill_stops_a_long_disk_read_within_a_block`; in prodos.rs
+    `a_folder_past_what_the_rom_reads_is_refused`,
+    `a_looping_directory_chain_ends`. All RED first, but the bad-block
+    frame bound added to `a_failed_disk_read_ends_with_the_motor_off`,
+    which wasn't run against U5.
+  - **Found here:** with no map, finding PYNAMES walks the whole
+    chain, so a looping directory is EIO for every name in it, a file
+    before the loop included (the pin first said otherwise).
 - **U6. `import`.**
   - **The compiler:**
     - `import x`, `import x as y`, `import a, b`, `from x import a, b`,

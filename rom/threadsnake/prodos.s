@@ -12,7 +12,13 @@
 ; one is read by the default spelling (upper case, '_' as '.',
 ; __init__.py as INIT.PY), compared without regard to case.
 ; Blocks come from the bridge's rdblk (bridge.s) into PD_BUF ($00:6C00),
-; the motor left on until pd_done (pd_off) turns it off.
+; the motor left on until pd_done (pd_off) turns it off. Before each,
+; vm_poll: KILL and Ctrl-C stop a read between blocks (U5b, #21).
+; A disk's own pointers are input (U5b, reviewer #19): a directory's
+; chain is walked for PD_DIRMAX blocks at most, a key block of 0 and a
+; seedling's eof past its block are errors, and the header's entry
+; length, entries per block and file count are never read (13 entries of
+; 39 bytes a block, as ProDOS 8's).
 ; =====================================================================
         .org $FF0000
 
@@ -31,12 +37,17 @@ pd_left  = $030226          ; pd_read: bytes still to put
 pd_put   = $030228          ; and where the next go (offset from p0)
 pd_ix    = $03022A          ; and which block of the file
 pd_mlen  = $03022C          ; the name map's length in pd_map
-pd_ferr  = $03022E          ; a ProDOS error met (0: none)
+pd_ferr  = $03022E          ; a ProDOS error met (0: none), or PD_EMAP
+pd_nblk  = $030230          ; pd_entry: directory blocks it may still read
 pd_index = $030400          ; a sapling's index block (512)
 pd_map   = $036000          ; a directory's name map, read whole
-PD_MAP_MAX = $2000
+PD_MAP_MAX = $2000          ; (src/prodos.rs MAP_MAX)
+PD_DIRMAX = 64              ; (src/prodos.rs MAX_DIR_BLOCKS)
+PD_EMAP  = $0100            ; pd_ferr: a name map past PD_MAP_MAX (no
+                            ; ProDOS error: theirs are a byte)
+PD_HEAD  = 20               ; the map's version line, its CR included
 PD_BUF_L = $006C00          ; (bridge.s PD_BUF, long)
-        .assert pd_ferr + 2 <= pd_index && pd_index + 512 <= md_mods, "prodos.s's state in bank $03"
+        .assert pd_nblk + 2 <= pd_index && pd_index + 512 <= md_mods, "prodos.s's state in bank $03"
         .assert pd_map >= nm_heads + (NM_HASH+1)*2 && pd_map + PD_MAP_MAX <= rp_src, "the name map's room in bank $03"
 
         LONG pd_find_l, pd_find
@@ -45,7 +56,9 @@ PD_BUF_L = $006C00          ; (bridge.s PD_BUF, long)
 
 ; Carry set: the file or directory the Python path at [p1] (A bytes)
 ; names, its entry in pd_est, pd_ekey, pd_eeof, pd_etyp. Carry clear: A =
-; 0 when it isn't there, else ProDOS's error ($27 I/O, $28 no disk).
+; 0 when it isn't there, else ProDOS's error ($27 I/O, $28 no disk, $2D
+; a block past the disk) or PD_EMAP (pd_cp: where the component whose
+; folder's map it is starts).
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered
 ; (p1 kept).
 pd_find:
@@ -176,7 +189,7 @@ pd_spell:
         lda f:pd_mlen
         bne @map
         brl pd_default
-@map:   ldx #$0000              ; each line: "python prodos" CR
+@map:   ldx #PD_HEAD            ; each line: "python prodos" CR
 @line:  txa
         cmp f:pd_mlen
         bcc @ln0
@@ -315,7 +328,9 @@ pd_init:  .byte "__init__.py"
 pd_initp: .byte "INIT.PY",0
 
 ; pd_mlen = directory pd_dkey's name map, read whole into pd_map (0:
-; none). Carry clear on an error (pd_ferr) or a map too big for pd_map.
+; none, or one whose first line isn't THREADSNAKE NAMES 1 and a CR: its
+; version, docs/threadsnake-disks.md). Carry clear on an error (pd_ferr),
+; PD_EMAP for a map too big for pd_map.
 ; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
 pd_loadmap:
         lda #$0000
@@ -357,10 +372,25 @@ pd_loadmap:
         pla
         sta p1+2
         bcc @err
-        lda f:pd_left           ; (pd_read: the CRs are the map's own)
+        lda f:pd_mlen           ; (pd_read: the CRs are the map's own)
+        cmp #PD_HEAD            ; its version line, exactly
+        bcc @none
+        ldx #PD_HEAD-2
+@v:     lda f:pd_map,x
+        cmp f:s_mhead,x
+        bne @none
+        dex
+        dex
+        bpl @v
 @ok:    sec
         rts
-@big:   lda #$0000              ; (a map too big: as if none was found)
+@none:  lda #$0000              ; (another version, or none: no map)
+        sta f:pd_mlen
+        sec
+        rts
+@big:   lda #PD_EMAP            ; (a map too big: an error of its own)
+        sta f:pd_ferr
+        lda #$0000
         sta f:pd_mlen
         clc
         rts
@@ -369,20 +399,31 @@ pd_loadmap:
         clc
         rts
 s_pynames: .byte "PYNAMES",0
+s_mhead: .byte "THREADSNAKE NAMES 1",13
+        .assert * - s_mhead = PD_HEAD, "the map's version line"
 
 ; Carry set: the entry named pd_pn / pd_pnm (case aside) in directory
 ; pd_dkey, in pd_est, pd_ekey, pd_eeof, pd_etyp. Carry clear when there
 ; is none, or on an error (pd_ferr).
 ; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
 pd_entry:
+        lda #PD_DIRMAX
+        sta f:pd_nblk
         lda f:pd_dkey
         sta f:pd_dblk
         lda #$0001              ; (slot 0 of the key block: its header)
         pha
+        lda f:pd_dblk           ; (a key block of 0: a damaged disk)
+        bne @blk
+@bad0:  brl @bad
 @blk:   lda f:pd_dblk
         bne @blk0
         brl @none
-@blk0:
+@blk0:  lda f:pd_nblk           ; (a chain that loops: bounded)
+        beq @bad0
+        dec a
+        sta f:pd_nblk
+        lda f:pd_dblk
         jsr pd_block
         bcc @blk1
         brl @err
@@ -465,13 +506,20 @@ pd_entry:
 @none:  pla
         clc
         rts
+@bad:   lda #$27
+        sta f:pd_ferr
 @err:   pla
         clc
         rts
 
-; Block A into PD_BUF; carry set on an error (pd_err = ProDOS's).
-; Entry A16 I16; exit A16 I16. A, X clobbered.
+; Block A into PD_BUF; carry set on an error (pd_err = ProDOS's). KILL
+; and Ctrl-C first (vm_poll: a raise, through ts_clear_native's motor
+; off).
+; Entry A16 I16; exit A16 I16. A, X, Y, t3 clobbered.
 pd_block:
+        pha
+        jsl vm_poll_l
+        pla
         jsl BR_RDBLK
         and #$00FF
         beq @ok
@@ -494,16 +542,23 @@ pd_read:
         lda #$0000
         sta f:pd_put
         sta f:pd_ix
+        lda f:pd_ekey           ; (a key block of 0: a damaged disk)
+        beq @bad
         lda f:pd_est
         cmp #1
         beq @seed
         cmp #2
         beq @sap
-        lda #$27                ; (a tree file: past what a str holds)
+@bad:   lda #$27                ; (a tree file: past what a str holds)
         sta f:pd_ferr
         clc
         rts
-@seed:  lda f:pd_ekey
+@seed:  lda f:pd_eeof+2         ; (an eof past its one block: damaged)
+        bne @bad
+        lda f:pd_eeof
+        cmp #513
+        bcs @bad
+        lda f:pd_ekey
         jsr pd_block
         bcs @err
         jsr pd_copy
@@ -633,7 +688,7 @@ pd_done:
 
 ; ---- open()'s file object (T6a U5) --------------------------------------------
 ; The source of its class, compiled the first time open() is called, into
-; the prelude's module (prelude.s <open>, modules.s <filesrc>): a file's
+; the prelude's module (prelude.s <open>, modules.s <filecode>): a file's
 ; text, read whole, and a place in it. Its repr is CPython's.
 fl_src: .byte "class TextIOWrapper:",10
         .byte "\tdef __init__(self, text, name, mode):",10

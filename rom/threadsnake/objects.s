@@ -310,7 +310,7 @@ bi_names:
         .byte 8,"<keystr>", 6,"format", 5,"ascii"
         .byte 8,"<objfmt>", 5,"<asc>", 5,"<pmm>", 8,"<fsplit>"
         .byte 7,"globals"
-        .byte 4,"open", 7,"<fread>", 9,"<filesrc>" ; (T6a U5)
+        .byte 4,"open", 7,"<fread>", 10,"<filecode>" ; (T6a U5)
 ; ...then the names of methods and of the attributes and keyword arguments
 ; builtins know (methods.s: MT_FIRST + j is the j-th).
 mt_names:

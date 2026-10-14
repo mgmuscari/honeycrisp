@@ -705,7 +705,7 @@ bi_genpl:
         .byte 0, 0, 0                                               ; <keystr>, format, ascii
         .byte 0, 0, 0, 0                                            ; <objfmt>, <asc>, <pmm>, <fsplit>
         .byte 0                                                     ; globals
-        .byte 0, 0, 0                                               ; open, <fread>, <filesrc>
+        .byte 0, 0, 0                                               ; open, <fread>, <filecode>
         .assert * - bi_genpl = BI_N, "a builtin without its generator entry"
         .assert BI_ZIP = 18 && BI_FROMKEYS = 39, "bi_genpl's order"
 

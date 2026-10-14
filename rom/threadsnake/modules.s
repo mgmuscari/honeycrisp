@@ -949,11 +949,46 @@ bi_fread:
         pha
         jsl pd_done_l
         pla
-        ldx #e_fnf & $FFFF
-        cmp #$27
-        bne @raise
-@eio:   ldx #e_eio & $FFFF
-@raise: jmp ts_raise
+        beq @fnf                ; (not there; no disk is the same)
+        cmp #$28
+        beq @fnf
+        cmp #PD_EMAP
+        beq @map
+@eio:   ldx #e_eio & $FFFF      ; (a damaged disk or a failed read)
+        jmp ts_raise
+@fnf:   ldx #e_fnf & $FFFF
+        jmp ts_raise
+@map:   lda f:pd_cp             ; (a name map past 8 KB: its folder, the
+        beq @root               ; path before the component, its '/'
+        dec a                   ; left off; or the root's)
+        beq @root
+        pha
+        jsr str_new
+        lda err_b
+        clc
+        adc #6
+        sta p1
+        lda err_b+2
+        sta p1+2
+        lda p0
+        clc
+        adc #6
+        sta p2
+        lda p0+2
+        sta p2+2
+        pla
+        jsr ts_copy
+        lda p0
+        sta err_b
+        lda p0+2
+        sta err_b+2
+        bra @mr
+@root:  lda #s_root & $FFFF
+        sta err_b
+        lda #^s_root
+        sta err_b+2
+@mr:    ldx #e_bigmap & $FFFF
+        jmp ts_raise
 @found: lda f:pd_est            ; a directory: its own error
         cmp #$000D
         bne @file
@@ -980,7 +1015,7 @@ bi_fread:
         plp
         bcs @read
         jsr gc_drop
-        bra @eio
+        brl @eio
 @read:  jsr gc_drop             ; (the str: its length, newlines made LF)
         lda p0
         sec
@@ -994,38 +1029,32 @@ bi_fread:
         sta [p0],y
         rts
 
-; <filesrc>(): the source of open()'s file class (prodos.s fl_src), a str.
-bi_fsrc:
+; <filecode>(): open()'s file class (prodos.s fl_src), compiled into the
+; prelude's module as the driver's code is (TSF_DRIVER: CF_DRIVER), so
+; hidden from pauses and tracebacks, as CPython's C one is (U5b, #18.2):
+; the module's code, which <open> runs (exec).
+bi_fcode:
         ldx #0
         ldy #0
         jsr bi_nargs
-        lda #fl_src & $FFFF     ; (its length: to its 0)
-        sta p1
-        lda #^fl_src
-        sta p1+2
-        ldy #$0000
-@n:     lda [p1],y
-        and #$00FF
-        beq @len
-        iny
-        bra @n
-@len:   tya
-        pha
-        jsr str_new
         lda #fl_src & $FFFF
         sta p1
         lda #^fl_src
         sta p1+2
-        lda p0
-        clc
-        adc #6
-        sta p2
-        lda p0+2
-        sta p2+2
-        pla
-        jsr ts_copy
+        lda ts_flags
+        ora #TSF_PRELUDE|TSF_DRIVER
+        sta ts_flags
+        jsr md_use_pre
+        lda #CU_MODULE
+        jsl cp_compile_l
+        lda ts_flags
+        and #$FFFF-TSF_PRELUDE-TSF_DRIVER
+        sta ts_flags
         jmp p0_r0
 
+        .align 4                ; (a cell: its low bits 00)
+s_root: NAMESTR 1, "/"
 e_fnf:  .byte "FileNotFoundError: [Errno 2] No such file or directory: ",7,0
 e_eio:  .byte "OSError: [Errno 5] Input/output error",0
 e_isdir: .byte "OSError: [Errno 21] Is a directory: ",7,0
+e_bigmap: .byte "OSError: the name map of folder ",7," is over 8 KB",0

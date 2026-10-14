@@ -1502,6 +1502,53 @@ fn an_error_in_the_drivers_code_never_pauses() {
     assert!(pauses.lock().unwrap().is_empty(), "no pause: {:?}", pauses.lock().unwrap());
 }
 
+/// T6a U5b (#18.2, #19.2): open()'s file class is compiled as the
+/// driver's code is (CF_DRIVER), so it's hidden like the prelude: with the
+/// debugger on, a read of a closed file prints CPython's ValueError and
+/// never pauses in TextIOWrapper's own methods (CPython's are C).
+#[test]
+fn a_closed_files_valueerror_never_pauses() {
+    use honeycrisp::prodos::{build, Node, BLOCKS_140K};
+    let (mut r, _seen, pauses) = debugging(vec![]);
+    let img = build(&[Node::File("x.txt".into(), b"x\n".to_vec())], "HIDE", BLOCKS_140K).unwrap();
+    r.insert_disk(&img).unwrap();
+    let out = r.exec("f = open('x.txt'); f.close(); f.read()", 3000).unwrap().text;
+    assert_eq!(out, "ValueError: I/O operation on closed file.\n");
+    assert!(pauses.lock().unwrap().is_empty(), "no pause: {:?}", pauses.lock().unwrap());
+    let out = r.exec("for l in f: pass", 600).unwrap().text;
+    assert_eq!(out, "ValueError: I/O operation on closed file.\n");
+    assert!(pauses.lock().unwrap().is_empty(), "no pause: {:?}", pauses.lock().unwrap());
+}
+
+/// T6a U5b (#21): KILL during an agent's long disk read stops it within a
+/// block (the read polls before each one), the motor off, and the card
+/// resets the machine.
+#[test]
+fn kill_stops_a_long_disk_read_within_a_block() {
+    use honeycrisp::prodos::{build, Node, BLOCKS_140K};
+    let text: Vec<u8> = (0..30_000).map(|i| if i % 50 == 49 { b'\n' } else { b'a' + (i % 26) as u8 }).collect();
+    let img = build(&[Node::File("big.txt".into(), text)], "LONG", BLOCKS_140K).unwrap();
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk(&img).unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let script = Script { out: [exec("k = 1"), exec("t = open('big.txt').read()")].into_iter().map(Event::Propose).collect(),
+        answer: vec![], seen };
+    let card = Pythia::with_backend(4, Box::new(script));
+    let audit = card.audit();
+    r.m.sys.insert_card(4, Box::new(card));
+    r.type_line("pythia().serve()");
+    run_until(&mut r, 2000, |_| audit.entries().iter().filter(|e| matches!(e, AuditEntry::Code { .. })).count() == 2);
+    r.frames(300);
+    assert!(r.m.sys.iwm.motor_on(), "mid-read");
+    r.m.sys.write(SENTINEL, b'Q' | 0x80);
+    r.m.sys.write(0x00_C0C9, KILL_KEY);
+    let mut n = 0;
+    run_until(&mut r, 30, |r| { n += 1; screen(&r.m).iter().any(|l| l.contains("KeyboardInterrupt")) });
+    assert!(n < 30, "KeyboardInterrupt within a block:\n{}", screen(&r.m).join("\n"));
+    assert!(!r.m.sys.iwm.motor_on(), "the motor is off");
+    kill_resets(&mut r, &audit, 30);
+}
+
 /// A backend as Pausing whose one log keeps the order of what it hears:
 /// "open", "close", "result <seq>", "cancel".
 struct Ordered {

@@ -747,6 +747,10 @@ fn a_failed_disk_read_ends_with_the_motor_off() {
     assert_eq!(hits, 16, "every sector of track 0");
     let out = r.exec("open('data.txt')", 4000).unwrap();
     assert_eq!(out.text, "OSError: [Errno 5] Input/output error\n");
+    // U5b (#20.4): a block gives up within its one budget (PD_FIELDS
+    // address fields, PD_TRIES checksums: 104 frames, a good disk's open()
+    // of two blocks 73; it was 32 tries a sector before).
+    assert!(out.frames <= 120, "a block of bad checksums: open() {} frames", out.frames);
     assert!(!r.m.sys.iwm.motor_on(), "the motor is off after the failed read");
     r.load_program(LOOP).unwrap();
     let after = r.exec("run()", 2000).unwrap();
@@ -774,4 +778,155 @@ fn run_starts_with_no_old_globals() {
         r.load_program("def f():\n    return k\nprint(f())\n").unwrap();
         assert_eq!(r.exec("run()", 600).unwrap().text, "NameError: name 'k' is not defined\n");
     }
+}
+
+/// The volume's (or a folder's, by its key block) name map: its entry's
+/// byte offset in that directory's key block.
+fn map_entry(img: &[u8], dir: usize) -> usize {
+    (1..13).map(|s| dir * 512 + 4 + 39 * s)
+        .find(|&e| img[e] >> 4 != 0 && img[e + 1..e + 1 + (img[e] & 15) as usize] == *b"PYNAMES")
+        .expect("a name map")
+}
+
+/// The volume's name map's text replaced (a seedling: 512 bytes at most).
+fn set_map(img: &mut [u8], text: &[u8]) {
+    let e = map_entry(img, 2);
+    let key = img[e + 0x11] as usize | (img[e + 0x12] as usize) << 8;
+    img[key * 512..key * 512 + 512].fill(0);
+    img[key * 512..key * 512 + text.len()].copy_from_slice(text);
+    img[e + 0x15..e + 0x18].copy_from_slice(&(text.len() as u32).to_le_bytes()[..3]);
+}
+
+/// What `open(path).read()` prints on a fresh machine with `img` in the
+/// drive; the motor is off after it.
+fn read_on(img: &[u8], path: &str, budget: u64) -> String {
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk(img).unwrap();
+    let out = r.exec(&format!("print(open({path:?}).read(), end='')"), budget).unwrap().text;
+    assert!(!r.m.sys.iwm.motor_on(), "the motor is off after open({path:?}): {out}");
+    out
+}
+
+fn fnf(path: &str) -> String {
+    format!("FileNotFoundError: [Errno 2] No such file or directory: '{path}'\n")
+}
+
+/// T6a U5b (#18.1, #19.1): the name map's first line is its version,
+/// `THREADSNAKE NAMES 1` and a CR, exactly, and never a pair. A map with
+/// another (a later version), or none, is no map: the directory is read
+/// by the default spelling, as docs/threadsnake-disks.md promises. The
+/// ROM and the host's reader (the oracle) agree.
+#[test]
+fn a_name_map_is_read_only_under_its_version_line() {
+    use honeycrisp::prodos::{build, Node, Volume, BLOCKS_140K};
+    let img = build(&[Node::File("x_y.txt".into(), b"hi\n".to_vec())], "VER", BLOCKS_140K).unwrap();
+    assert!(Volume::new(&img).index(2).is_some());
+    assert_eq!(read_on(&img, "x_y.txt", 3000), "hi\n");
+    assert_eq!(read_on(&img, "X.Y.TXT", 3000), fnf("X.Y.TXT"), "the map alone decides");
+    assert_eq!(read_on(&img, "THREADSNAKE", 3000), fnf("THREADSNAKE"), "the version line is no pair");
+    for text in [&b"THREADSNAKE NAMES 2\rx_y.txt Q.TXT\r"[..], b"x_y.txt Q.TXT\r", b"THREADSNAKE NAMES 1", b"THREADSNAKE NAMES 10\rx_y.txt Q.TXT\r"] {
+        let mut img = img.clone();
+        set_map(&mut img, text);
+        let shown = String::from_utf8_lossy(text);
+        assert!(Volume::new(&img).index(2).is_none(), "the oracle: no map under {shown:?}");
+        assert_eq!(read_on(&img, "x_y.txt", 3000), "hi\n", "{shown:?}");
+        assert_eq!(read_on(&img, "X.Y.TXT", 3000), "hi\n", "{shown:?}: the default spelling");
+    }
+}
+
+/// T6a U5b (#18.3, #20.3): a name map over the ROM's 8 KB is never "not
+/// found": open() raises OSError naming the folder whose map it is.
+#[test]
+fn a_name_map_over_8_kb_is_an_oserror_naming_its_folder() {
+    use honeycrisp::prodos::{build, Node, Volume, BLOCKS_140K};
+    let nodes = vec![Node::Dir("sub".into(), vec![Node::File("a.txt".into(), b"a\n".to_vec())])];
+    let img = build(&nodes, "BIG", BLOCKS_140K).unwrap();
+    let sub = Volume::new(&img).lookup("sub").unwrap().key;
+    let big = |img: &mut Vec<u8>, dir: usize| {
+        let e = map_entry(img, dir);
+        img[e + 0x15..e + 0x18].copy_from_slice(&8193u32.to_le_bytes()[..3]);
+    };
+    let mut at_sub = img.clone();
+    big(&mut at_sub, sub);
+    assert_eq!(read_on(&at_sub, "sub/a.txt", 3000), "OSError: the name map of folder 'sub' is over 8 KB\n");
+    assert_eq!(read_on(&at_sub, "/BIG/sub/a.txt", 3000), "OSError: the name map of folder '/BIG/sub' is over 8 KB\n");
+    let mut at_root = img.clone();
+    big(&mut at_root, 2);
+    assert_eq!(read_on(&at_root, "sub/a.txt", 3000), "OSError: the name map of folder '/' is over 8 KB\n");
+    // 8 KB itself is a map (of zeros: no pairs, so not found).
+    let mut at_max = img.clone();
+    let e = map_entry(&at_max, sub);
+    at_max[e + 0x15..e + 0x18].copy_from_slice(&8192u32.to_le_bytes()[..3]);
+    assert_ne!(read_on(&at_max, "sub/a.txt", 3000), "OSError: the name map of folder 'sub' is over 8 KB\n");
+}
+
+/// T6a U5b (#19v, reviewer #19): a disk's own pointers are input. A
+/// directory whose chain of blocks loops, walked whole (no map, or a map
+/// line for a file that isn't there), ends in OSError [Errno 5] after
+/// PD_DIRMAX blocks, the motor off; and the rest of the volume header's
+/// and an entry's fields can't make a read hang or overrun: a key block of
+/// 0 or past the volume, or a seedling's eof past its one block, is EIO.
+#[test]
+fn a_corrupt_directory_or_entry_ends_in_eio() {
+    use honeycrisp::prodos::{build, Node, BLOCKS_140K};
+    const EIO: &str = "OSError: [Errno 5] Input/output error\n";
+    let img = build(&[Node::File("x_y.txt".into(), b"hi\n".to_vec())], "CYC", BLOCKS_140K).unwrap();
+    let cycle = |img: &mut Vec<u8>| img[5 * 512 + 2] = 2; // block 5's next: block 2
+    // No map: the walk reads the whole chain.
+    let mut hand = img.clone();
+    let e = map_entry(&hand, 2);
+    hand[e] = 0;
+    cycle(&mut hand);
+    assert_eq!(read_on(&hand, "nope.txt", 3000), EIO);
+    assert_eq!(read_on(&hand, "x_y.txt", 3000), EIO, "the walk for a map meets the loop first");
+    // A map line for a file that isn't there.
+    let mut ghost = img.clone();
+    set_map(&mut ghost, b"THREADSNAKE NAMES 1\rx_y.txt X.Y.TXT\rghost.txt GHOST.TXT\r");
+    cycle(&mut ghost);
+    assert_eq!(read_on(&ghost, "ghost.txt", 3000), EIO);
+    // The header's counts aren't trusted (the ROM walks 13 entries of 39
+    // bytes a block, as ProDOS 8 does): entry length, entries per block,
+    // file count.
+    for (off, v) in [(0x1F, 0u8), (0x1F, 0xFF), (0x20, 0), (0x20, 0xFF), (0x21, 0xFF), (0x22, 0xFF)] {
+        let mut f = img.clone();
+        f[2 * 512 + 4 + off] = v;
+        assert_eq!(read_on(&f, "x_y.txt", 3000), "hi\n", "header byte {off:#x} = {v:#x}");
+    }
+    // The file's entry: its key block 0 or past the volume, its eof past
+    // its one block.
+    let file = (1..13).map(|s| 2 * 512 + 4 + 39 * s).find(|&e| img[e + 1..e + 8] == *b"X.Y.TXT").unwrap();
+    for (off, bytes) in [(0x11, &[0u8, 0][..]), (0x11, &[0x00, 0x02][..]), (0x15, &[0x01, 0x02, 0][..])] {
+        let mut f = img.clone();
+        f[file + off..file + off + bytes.len()].copy_from_slice(bytes);
+        assert_eq!(read_on(&f, "x_y.txt", 3000), EIO, "entry byte {off:#x} = {bytes:?}");
+    }
+}
+
+/// T6a U5b (#21): a long read is breakable. Ctrl-C typed mid-read stops
+/// it within a block (the read polls before each), KeyboardInterrupt,
+/// with the motor off.
+#[test]
+fn ctrl_c_stops_a_long_read_within_a_block() {
+    use honeycrisp::prodos::{build, Node, BLOCKS_140K};
+    let text: Vec<u8> = (0..30_000).map(|i| if i % 50 == 49 { b'\n' } else { b'a' + (i % 26) as u8 }).collect();
+    let img = build(&[Node::File("big.txt".into(), text)], "LONG", BLOCKS_140K).unwrap();
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk(&img).unwrap();
+    let whole = r.exec("t = open('big.txt').read()", 3000).unwrap().frames;
+    assert!(whole > 400, "a 59-block read: {whole} frames");
+    r.exec("t = None", 100).unwrap();
+    r.type_line("t = open('big.txt').read()");
+    r.frames(whole / 2);
+    assert!(r.m.sys.iwm.motor_on(), "mid-read");
+    r.sync();
+    let at = r.m.sys.scc.b.tx.len();
+    r.press(3);
+    let mut n = 0;
+    while !(r.m.sys.scc.b.tx.len() > at && r.m.sys.scc.b.tx.ends_with(honeycrisp::threadsnake::PROMPT)) && n < 60 {
+        r.frames(1);
+        n += 1;
+    }
+    assert!(n <= 25, "stopped within a block: {n} frames");
+    assert!(!r.m.sys.iwm.motor_on(), "the motor is off");
+    assert_eq!(r.exec("print(t)", 60).unwrap().text, "KeyboardInterrupt\n>>> None\n");
 }

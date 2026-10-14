@@ -989,7 +989,7 @@ BI_PMM     = 83             ; <pmm>(mode, f, v, strs): str % v's native
 BI_FSPLIT  = 84             ; <fsplit>(s): str.format's fields, parsed,
                             ; for <pformat>
 BI_GLOBALS = 85             ; globals() (T6a U2: modules.s)
-BI_OPEN    = 86             ; open(), <fread>, <filesrc> (T6a U5: modules.s,
+BI_OPEN    = 86             ; open(), <fread>, <filecode> (T6a U5: modules.s,
 BI_FREAD   = 87             ; prodos.s)
 BI_FSRC    = 88
 C_TYPEX    = $0800          ; any other type (NoneType, function, an

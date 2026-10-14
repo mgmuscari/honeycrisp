@@ -19,7 +19,11 @@ and `__pycache__`, are left out.
 
 The disk's root holds at most 50 files and folders. ProDOS's volume
 directory is four blocks, 51 entries, and the name map takes one. A
-folder holds any number.
+folder holds at most 830, and its name map at most 8 KB (8,192 bytes:
+about 300 files with long names). The ROM walks 64 blocks of a
+directory and reads a map that size, no more; the tool refuses a folder
+past either, and a map past 8 KB on a disk made another way is an
+`OSError` naming its folder, never a file that isn't there.
 
 ## ProDOS names
 
@@ -48,8 +52,9 @@ tool never gives that name to anything else). It reads:
     pkg PKG
 
 - **The first line** is `THREADSNAKE NAMES` and the format's version,
-  `1`. A reader that meets a version it doesn't know treats the
-  directory as having no map.
+  `1`, exactly, then a CR. A reader that meets any other first line (a
+  version it doesn't know, or none) treats the directory as having no
+  map, and reads it by the default spelling.
 - **Then one line per entry** of the directory, files and directories
   alike: the Python name, one space, the ProDOS name.
 - **Lines end in CR** (`$0D`), as ProDOS text does. The map's own entry
@@ -67,6 +72,16 @@ simple names works with no map at all.
 
 `import` and `open()` find a file the same way, one path component at a
 time. `open('data/my_list.txt')` reads `DATA/MY.LIST.TXT`.
+
+## A damaged disk
+
+A disk's own pointers aren't trusted. A directory whose chain of blocks
+runs past 64 (a loop), a key block of 0 or past the volume, or a small
+file's length past its one block, reads as a damaged disk: `OSError:
+[Errno 5] Input/output error`, as an unreadable sector does. The drive's
+motor is off after every read, however it ends. Ctrl-C (and Pythia's
+KILL) stops a long read between blocks: a block takes about 17 frames,
+and one that can't be read gives up in about a second.
 
 ## Why PYNAMES
 
