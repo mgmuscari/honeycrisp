@@ -206,7 +206,13 @@ impl Builder {
             }
         }
         // Lay the entries out: the header takes slot 0 of the key block.
+        // The volume's directory is its four blocks and no more: ProDOS
+        // never chains a fifth (U4b).
         let slots = entries.len() + 1;
+        if parent.is_none() && slots > blocks.len() * PER_BLOCK {
+            return Err(format!("the disk's root holds at most {} files and folders (ProDOS's {} entries, its name map one): put more in a folder",
+                blocks.len() * PER_BLOCK - 2, blocks.len() * PER_BLOCK - 1));
+        }
         let mut blocks = blocks.to_vec();
         while blocks.len() * PER_BLOCK < slots {
             let k = self.alloc()?;
@@ -583,15 +589,24 @@ mod tests {
         assert_eq!(v.read(&v.lookup("x_y.py").unwrap()), b"1\n");
     }
 
+    /// The volume's directory is blocks 2-5 and nothing more (ProDOS
+    /// never chains a fifth), 51 entries, the name map one of them
+    /// (U4b, #15v): 50 files and folders at the root, an error past it.
+    #[test]
+    fn the_root_holds_fifty_entries() {
+        let nodes: Vec<Node> = (0..50).map(|i| f(&format!("m{i}.py"), &format!("v = {i}\n"))).collect();
+        let img = build(&nodes, "FIFTY", BLOCKS_140K).unwrap();
+        let v = Volume::new(&img);
+        assert_eq!(v.entries(VOL_KEY).len(), 51);
+        assert_eq!(v.word(5, 2), 0, "the volume directory ends at block 5");
+        let more: Vec<Node> = (0..51).map(|i| f(&format!("m{i}.py"), "")).collect();
+        assert_eq!(build(&more, "MORE", BLOCKS_140K).unwrap_err(),
+            "the disk's root holds at most 50 files and folders (ProDOS's 51 entries, its name map one): put more in a folder");
+    }
+
     #[test]
     fn a_big_directory_takes_more_blocks() {
         let nodes: Vec<Node> = (0..60).map(|i| f(&format!("m{i}.py"), &format!("v = {i}\n"))).collect();
-        let img = build(&nodes, "MANY", BLOCKS_140K).unwrap();
-        let v = Volume::new(&img);
-        assert_eq!(v.entries(VOL_KEY).len(), 61);
-        for i in 0..60 {
-            assert_eq!(v.read(&v.lookup(&format!("m{i}.py")).unwrap()), format!("v = {i}\n").as_bytes());
-        }
         let sub = vec![Node::Dir("d".into(), nodes)];
         let img = build(&sub, "SUB", BLOCKS_140K).unwrap();
         let v = Volume::new(&img);

@@ -17,6 +17,10 @@ with every subdirectory. `.py` files and the usual text files (`.txt`,
 rest are BIN (`$06`). Files and directories whose names start with `.`,
 and `__pycache__`, are left out.
 
+The disk's root holds at most 50 files and folders. ProDOS's volume
+directory is four blocks, 51 entries, and the name map takes one. A
+folder holds any number.
+
 ## ProDOS names
 
 A ProDOS name is a letter, then letters, digits and `.`, at most 15 of
