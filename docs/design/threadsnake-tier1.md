@@ -2620,7 +2620,14 @@ T4's bench set plus two new programs:
 
 The design's 25% is the hard ceiling: past it, stop for the lead.
 
-**Units:**
+**Units,** in the order they are built (amended at U2):
+- T6a-0;
+- U2, which took U3's cache in with it (U3, below);
+- U1;
+- U4 onward.
+
+U2 comes before U1 because `nm_globals` is indexed by name. With 16,384
+names it would need 64K of its own until module dicts replace it.
 - **T6a-0. Groundwork (T5 #6, #7).**
   - **`the_compile_never_polls`** gets its roots from the compiler's
     own files: lexer.s, compiler.s, comprehensions.s, closures.s,
@@ -2754,8 +2761,87 @@ The design's 25% is the hard ceiling: past it, stop for the lead.
 
     Also every existing global/builtin test kept, and Pythia's suite.
   - ROM: `$FE` +900, `$FD` +150, `$FC` +60 (pythia.s).
+  - **As built (with U3's cache):**
+    - **Modules.** `modules.s` (`$FE`, new) holds:
+      - `TY_MODULE` (MO_DICT, MO_NAME, MO_FILE);
+      - `bt_get`, the builtins by name index;
+      - LOAD_GLOBAL, STORE_GLOBAL, DELETE_GLOBAL;
+      - `globals()`;
+      - `md_new`, `md_boot`, `md_newmain`;
+      - a module's getattr, setattr, delattr and repr (`<module 'x'
+        (built-in)>` with no file).
+
+      `vars(m)` is its dict. `nm_globals` and its GC walk are gone: the
+      symbol is deleted, so a missed reader can't assemble.
+    - **Every compile names its module (#2.2, #5.1c).** `cp_gd` is
+      `cp_compile`'s argument, 0 between compiles (a SystemError if it
+      is missing). `cp_finish` stamps it into `CO_GLOBALS` (`CO_CONSTS`
+      is now 32, TS_BC_VERSION 7). The sites:
+      - the REPL and `run()`: `__main__`;
+      - the prelude and `gn_load`: `md_pre`;
+      - the driver: `md_py` (a new module each load);
+      - an agent's EXEC/EVAL: frame N's module when N is given, else
+        the paused chain's top frame's, else `__main__`'s (#5.1b);
+      - `exec`/`eval`/`compile()`: the given globals dict, else the
+        caller's module.
+    - **The GC (#5.1a)** marks a code object from CO_GLOBALS. The
+      roots are `md_mods`, `md_main`, `md_pre`, `md_py` and `cp_gd`.
+    - **`exec(str, d)`** compiles into `d` and flags it as a module
+      namespace. The old deviation is retired; what stays (separate
+      locals, `exec(code, other_d)`, no `__builtins__`) is
+      `exec_dict_dev.py`.
+    - **A name lookup** is by the str's bytes (`ht_noeq`'s HTN_STR), so
+      no `__eq__` runs inside LOAD_GLOBAL.
+    - **The plain lookup alone** (nm_str, str_hash, ht_find) measured
+      while 1,094, call 449, gl_read 691, for 394 frames. That is 3.4
+      times slower, past every frame budget, so U3's cache came in
+      with U2 rather than as its own commit.
+    - **The cache,** for LOAD_GLOBAL and STORE_GLOBAL:
+      - 128 lines in bank `$03` (`glc`), each keyed by the
+        instruction's own address. A site implies its name and its
+        code's module, so the hit path compares the address and an
+        epoch only.
+      - A line holds where the value is: an entry's value cell, or the
+        line's own cell for a builtin.
+      - `gl_epoch` moves (hash.s `ht_mod`) when a dict flagged as a
+        module's (HT_MODNS, +18) gains or loses a key or moves its
+        entries, and when `cp_finish` makes a code object (a new code
+        object may sit at a freed one's address).
+      - A collection needs no bump: an entries object is freed only
+        after its dict moved off it.
+      - The hit path pushes or pops inline.
+      - The plan's version-per-dict design was dropped: it needed the
+        dict loaded through the code object on every hit.
+    - **Frames, against T6a-0:**
+      - while 323→336 (+4.0%), call 164→175 (+6.7%), gl_read 281→284
+        (+1.1%), gl_builtin 319→319;
+      - for 132→138, call_kw 242→257, append 188→192, dict_get 176→180;
+      - the rest within 2 frames; boot 56→57.
+    - **One budget is broken:** `for` (+4.5%) and call_kw (+6.2%) are
+      over the plan's +3% for "the rest". Both are top-level loops of
+      global stores and loads, the four programs' kind. The +3% line
+      was meant for programs without global traffic, which hold.
+    - **`f.__globals__`** (CN_GLOBALS) is a function's module dict.
+      Pythia's two "never pauses in the driver" tests used a user's
+      `peek = 0` to break the driver. A user's globals no longer reach
+      the driver, so the tests rebind `peek` in the driver's own module
+      through `pythia().state.__globals__`. Their assertions are
+      unchanged.
+    - **`Repl::exec`** waits for a prompt printed after it typed its
+      line. `aborted_key_sorts_put_their_lists_back` typed a line while
+      KeyboardInterrupt's `>>> ` was already out. The line used to
+      finish in the frame it was typed in; its first global lookups now
+      miss the cache, and exec returned at the stale prompt. The
+      assertion is unchanged.
+    - **Pins:**
+      - `module_main.py` (the RED: `__name__` was a NameError);
+      - `global_cache.py`; `globals_many.py`; `module_gc.py` (#5.1a,
+        torture);
+      - `module_isolation.py`; `exec_dict.py`; `exec_dict_dev.py`;
+      - `exec_globals.py` and `errors_exec_14.py`, now plain tests.
 - **U3. A per-site global cache (only if U2 is over budget; I expect
-  it to be).**
+  it to be).** *Built inside U2, keyed by site address (U2's as-built
+  note). What follows is the plan as written.*
   - Each LOAD_GLOBAL/STORE_GLOBAL site gets a cache slot in its code
     object, 8 bytes. The op's operand gains a u16 slot index.
   - A slot holds the dict's version as it was filled (4 bytes) and the
@@ -2970,23 +3056,47 @@ The design's 25% is the hard ceiling: past it, stop for the lead.
 - **The close.** `docs/reviews/threadsnake-t6a.md`, with the mailbox
   beside it. Merging waits for Maddy.
 
-**Open, for the lead (one-way doors, mailbox #1's "a name ProDOS can't
-hold is an ImportError"):**
-- **`_` and `__init__.py`.** "Upper-case it" has no spelling for `_`,
-  so `__init__.py` can't be on a disk, and packages need it. My
-  recommendation:
-  - `_` is stored as `.` (a Python identifier has no `.`, so the map
-    is one-to-one: `my_mod` ↔ `MY.MOD.PY`);
-  - a package's `__init__.py` is `INIT.PY` (the tool refuses a folder
-    holding both `init.py` and `__init__.py`);
-  - a name that would start with `.` (a leading `_`, such as
-    `_bisect`) can't be spelled, so its import is ModuleNotFoundError
-    with a deviation line;
-  - over 15 characters with `.PY` is the same.
-  
-  The alternative, names that break ProDOS's letter-first rule, would
-  work in our reader but not in other ProDOS tools.
-- **Two banks for names** (U1), not one.
+**Rulings (mailbox #3, Maddy; #3, #5, reviewer; #6, lead), which amend
+the units above:**
+- **Disk names: a name map file in each directory (Maddy).**
+  - `honeycrisp-disk` writes an index in every directory it builds,
+    mapping each Python name to the ProDOS name it chose. The default
+    spelling is the plan's: `_` becomes `.`, and `__init__.py` becomes
+    INIT.PY. A leading `_`, a name over 15 characters, or a collision
+    gets a tool-chosen name (e.g. BISECT.1.PY).
+  - The index is plain text: a version first line, then one
+    `python_name prodos_name` pair per line, CR-terminated. It is
+    documented in docs/ (a one-way door).
+  - The importer and `open()` read the index first. With no index (a
+    hand-made disk) they upper-case and turn `_` into `.`.
+  - `_bisect` imports when its file is there, and is
+    ModuleNotFoundError when it isn't.
+  - Pins (U4-U7): `import my_lib`; a package; a 20-character name; two
+    names that collide; `_bisect`; a hand-made disk with no index.
+  - This replaces "a name ProDOS can't hold is an ImportError".
+- **The name table on two banks, and the RAM floor at 512K:** accepted.
+- **The reviewer's #5:**
+  - CO_GLOBALS is marked by the GC; EXEC/EVAL run in the paused
+    frame's module; `exec(str, d)`; the hidden modules stay out of
+    sys.modules (all U2, done).
+  - The bounded prologue, `sei`, and one motor-off exit (U5).
+  - The circular-import wording with an initializing flag (U6).
+  - The names deviation is worded "16,384 names or 64 KB of their
+    text" (U1).
+- **Placement (#3, #6.4).** `prodos.s` and the ROM sources of `sys`,
+  `math`, `string`, `<import>` and `<file>` go in `$FF:0000-$C0FF`
+  (49,408 bytes; `$C100-$C5FF` stays fill, so no slot shows a card).
+  - DBR there is `$FF`, so I/O is addressed long or with DBR = 0.
+  - The Banks table gets a `$FF` row, and the bank lint covers the new
+    files.
+  - The `$FD` lines for these move to `$FF`: U5 +1.6K, U6 1.2K of
+    source and 0.6K of natives, U8 +2.0K. That is about 5.4K of `$FF`,
+    leaving `$FD`'s slack for T6b and T7.
+- **The ProDOS skew (verifier #5):** block k of a track is physical
+  sectors 4k, 4k+2 for k < 4, and 4(k-4)+1, 4(k-4)+3 for k >= 4. This
+  is iwm.rs's PRODOS_ORDER inverted, and U5 uses it.
+- **Torture budget (#6.5).** try_hard_classes is at 97.6% of its
+  torture budget. Any raise is said in its commit.
 
 **Acceptance (the T6 row of Verification, T6a's half):**
 - `libs/hello_import/` and `libs/bisect/` match CPython, normal and

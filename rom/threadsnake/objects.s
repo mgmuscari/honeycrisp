@@ -5,7 +5,7 @@
 ; ---- names --------------------------------------------------------------
 
 ; Forget every name, then intern the keywords and builtins (so keyword k
-; has index k) and bind the builtins as globals.
+; has index k). (The builtins are found by name, modules.s bt_get.)
 ; Entry A16 I16; exit A16 I16. A, X, Y, p1 clobbered.
 nm_init:
         ldx #$01FE
@@ -43,8 +43,7 @@ nm_init:
         jsr ts_intern
         sta f:nm_genexpr
         jsr ex_intern
-        jsr cn_intern
-        bra nm_bind_builtins
+        jmp cn_intern
 @one:   inc p1
         jsr ts_intern
         dec p1
@@ -54,55 +53,6 @@ nm_init:
         adc p1
         sta p1
         bra @next
-; Bind builtin k to the global named KW_N + k, and exception class k
-; (C_EXC + 4k) to the one named ex_first + k.
-; Entry A16 I16; exit A16 I16. A, X clobbered.
-nm_bind_builtins:
-        ldx #KW_N*4
-        lda #C_BUILTIN
-@b:     sta f:nm_globals,x
-        pha
-        lda #$0000
-        sta f:nm_globals+2,x
-        pla
-        clc
-        adc #4
-        inx
-        inx
-        inx
-        inx
-        cpx #(KW_N+BI_N)*4
-        bne @b
-        lda f:ex_first          ; and the exception classes theirs
-        asl a
-        asl a
-        tax
-        lda #C_EXC
-@e:     sta f:nm_globals,x
-        pha
-        lda #$0000
-        sta f:nm_globals+2,x
-        pla
-        clc
-        adc #4
-        inx
-        inx
-        inx
-        inx
-        cmp #C_EXC+EX_N*4
-        bne @e
-        lda f:cn_first          ; and NotImplemented (T4 U7)
-        clc
-        adc #DN_NOTIMPL
-        asl a
-        asl a
-        tax
-        lda #C_NOTIMPL
-        sta f:nm_globals,x
-        lda #$0000
-        sta f:nm_globals+2,x
-        rts
-
 ; Intern the exception classes' names (exc.s), one after another from
 ; ex_first, and the names of their attributes (ex_anames).
 ; Entry A16 I16; exit A16 I16. A, X, Y, p1, p2 clobbered.
@@ -182,17 +132,6 @@ cn_intern:
         bne @n
         rts
 
-; Clear every global, then bind the builtins again (run() starts afresh).
-; Entry A16 I16; exit A16 I16. A, X, Y, p1 clobbered.
-nm_reset_globals:
-        ldx #NM_MAX*4-2
-@c:     lda #$0000
-        sta f:nm_globals,x
-        dex
-        dex
-        bpl @c
-        brl nm_bind_builtins
-
 ; The name of A bytes at [p1] -> A = its index, interned if new.
 ; Entry A16 I16; exit A16 I16. X, Y, p2 clobbered.
 ts_intern:
@@ -267,9 +206,6 @@ ts_intern:
         sta p2
         lda nm_len
         sta f:nm_entries+2,x
-        lda #$0000
-        sta f:nm_globals,x
-        sta f:nm_globals+2,x
         lda nm_h                ; link in at the head of the bucket
         asl a
         tax
@@ -358,6 +294,7 @@ bi_names:
         .byte 9,"<excinit>", 8,"<excstr>"
         .byte 8,"<keystr>", 6,"format", 5,"ascii"
         .byte 8,"<objfmt>", 5,"<asc>", 5,"<pmm>", 8,"<fsplit>"
+        .byte 7,"globals"
 ; ...then the names of methods and of the attributes and keyword arguments
 ; builtins know (methods.s: MT_FIRST + j is the j-th).
 mt_names:
@@ -1639,10 +1576,12 @@ ty_heap: .word ty_free & $FFFF, ty_str & $FFFF, ty_code & $FFFF
         .word ty_object & $FFFF ; (an instance: its class's name, ts_raise)
         .word ty_super & $FFFF
         .word ty_property & $FFFF ; (a descriptor: by its kind, ts_raise)
+        .word ty_module & $FFFF
         .assert * - ty_heap = TY_N * 2, "a heap type without a name"
 ty_cell: .byte "cell",0
 ty_object: .byte "object",0
 ty_super: .byte "super",0
+ty_module: .byte "module",0
 ty_property: .byte "property",0
 vw_names: .word ty_dkeys & $FFFF, ty_dvalues & $FFFF, ty_ditems & $FFFF
 ty_dkeys: .byte "dict_keys",0
@@ -1893,7 +1832,7 @@ ts_print_value:
         ldx #s_class1 & $FFFF
         jmp ts_puts
 @ngen:  cmp #TY_FUNC
-        bne @gen
+        bne @nfn
         ldx #s_function & $FFFF ; <function QUALNAME>
         jsr ts_puts
         lda p1+2
@@ -1913,6 +1852,9 @@ ts_print_value:
         sta p1+2
         lda #'>'
         jmp ts_putc
+@nfn:   cmp #TY_MODULE
+        bne @gen
+        jmp mo_print
 @gen:   lda #'<'                ; <TYPE object>
         jsr ts_putc
         jsr ts_typename

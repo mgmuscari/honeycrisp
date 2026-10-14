@@ -24,6 +24,8 @@
 HT_MAX     = (HEAP_BANK_END-4)/12   ; the most entries an entries object holds
 HT_SLOTS_MAX = 16384                ; the most slots a table has
 HT_DUMMY   = $8000
+HT_MODNS   = 18                     ; a dict's +18: 1 when it is a module's
+                                    ; namespace (T6a U2; ht_mod)
 HT_SLOTS   = 10                     ; where a table's slots start
 HASH_NONE  = $7950C841              ; hash(None), as CPython's low 30 bits
 
@@ -507,8 +509,13 @@ ht_find:
         dey
         dey
 @eq:    lda f:ht_noeq           ; (<ht>'s: the prelude compared, U14)
-        bne @next
-        jsr ht_eq               ; equal?
+        beq @full
+        cmp #HTN_STR            ; (a module's names: strs by their bytes,
+        bne @next               ; T6a U2)
+        jsr ht_streq
+        bcs @found
+        bra @next
+@full:  jsr ht_eq               ; equal?
         bcs @found
         jsr ht_ptrs
 @next:  lda ht_n
@@ -670,6 +677,51 @@ ht_eq:  ldx #$12                ; t0..p0
         cpy #1                  ; carry set when equal
         rts
 
+; Carry set when the key at [p2]+Y is a str with the str t0's characters:
+; ht_noeq's HTN_STR, a module dict looked up by a name, where no __eq__
+; may run (T6a U2). Any other key is different.
+; Entry A16 I16; exit A16 I16. A, m0, m1 clobbered; X, Y kept.
+ht_streq:
+        phy
+        lda [p2],y
+        sta m0
+        iny
+        iny
+        lda [p2],y
+        sta m0+2
+        beq @no                 ; (an immediate)
+        lda m0
+        and #$0003
+        bne @no                 ; (an int, a name)
+        lda [m0]
+        and #$00FF
+        cmp #TY_STR
+        bne @no
+        ldy #4
+        lda [m0],y
+        cmp [t0],y
+        bne @no
+        clc
+        adc #6
+        sta m1                  ; where the characters end
+        ldy #6
+        M8
+@c:     cpy m1
+        beq @yes
+        lda [m0],y
+        cmp [t0],y
+        bne @no8
+        iny
+        bra @c
+@yes:   M16
+        ply
+        sec
+        rts
+@no8:   M16
+@no:    ply
+        clc
+        rts
+
 ; Put entry A of the table t1 (being built: no dummies, the key absent)
 ; in the first empty slot its hash t2 probes (set_insert_clean).
 ; Entry A16 I16; exit A16 I16. A, X, Y, p1 clobbered.
@@ -704,6 +756,9 @@ ht_insert_clean:
 ; Entry A16 I16; exit A16 I16. A, X, Y, p0, p1, p2, m0, m1, mp
 ; clobbered (t0-t3 kept).
 ht_resize:
+        pha
+        jsr ht_mod              ; (its entries move: T6a U2)
+        pla
         sta m0
         lda #8
 @n:     cmp m0
@@ -984,7 +1039,8 @@ ht_add_h:
         lda t1+2
         sta [p2],y
 @x:     rts
-@new:   lda [t3]                ; a set reuses the dummy found
+@new:   jsr ht_mod              ; (a new key: T6a U2)
+        lda [t3]                ; a set reuses the dummy found
         and #$00FF
         cmp #TY_DICT
         beq @append
@@ -1138,10 +1194,23 @@ ht_del_h:
         lda [t3],y
         dec a
         sta [t3],y
+        jsr ht_mod              ; (a key gone: T6a U2)
         sec
         rts
 @no:    clc
         rts
+
+; The dict or set t3 changes its keys, or where they are: a module's
+; namespace (HT_MODNS) makes the global cache stale (modules.s).
+; Entry A16 I16; exit A16 I16. A clobbered; X, Y kept.
+ht_mod: phy
+        ldy #HT_MODNS
+        lda [t3],y
+        ply
+        and #$00FF
+        beq @x
+        jmp gl_stale
+@x:     rts
 
 ; Carry set when the key t0 is in the dict or set t1.
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers and t0,

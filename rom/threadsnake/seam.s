@@ -144,6 +144,9 @@ ts_puts_fd:
         LONG bi_atmost_l, bi_atmost
         LONG bi_key_l, bi_key
         LONG bi_nargs_l, bi_nargs
+        LONG gl_load_l, gl_load         ; (T6a U2: modules.s)
+        LONG gl_stale_l, gl_stale
+        LONG md_new_l, md_new
         LONG bi_one_l, bi_one
         LONG bi_repr_l, bi_repr
         LONG bi_str_l, bi_str

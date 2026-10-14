@@ -123,18 +123,26 @@ Pinned by `tests/threadsnake/funcrepr.py`,
 `tests/threadsnake/coderepr.py`, `tests/threadsnake/gen_repr.py` and
 `tests/threadsnake/genexp_repr.py`.
 
-## exec() and eval() run in the session's globals
+## exec() and eval() run in a module's globals
 
-Until modules (Tier 1's T6), a session has one table of globals, and
-`exec()` and `eval()` run there. Giving them a dict of globals (or
-locals) stops with `TypeError: exec() and eval() run in the session's
-globals until Threadsnake's modules (T6)`, where CPython runs the code in
-that dict, by position or by keyword. Pinned by
-`tests/threadsnake/exec_globals.py` and
-`tests/threadsnake/errors_exec_14.py`.
+Since T6a, `exec()` and `eval()` run in the module whose dict is their
+globals (by position or by keyword), or else in the caller's module, as
+CPython does. What differs:
+- A locals other than `None` or the globals dict itself stops with
+  `TypeError: exec() and eval() take no locals but their globals in
+  Threadsnake`, and so does `locals=` by keyword (as an unexpected
+  keyword argument), where CPython runs the code with that mapping as
+  its locals.
+- A code object runs in the module it was compiled in (its globals are
+  bound when it is compiled), so `exec(code, d)` with another `d` stops
+  with `TypeError: a code object runs in the module it was compiled in,
+  in Threadsnake`.
+- `exec(s, d)` adds no `__builtins__` key to `d`.
 
-Inside a function, too, they use the session's globals, where CPython
-uses the function's locals: `exec("q = 5")` in a function makes `q` a
+Pinned by `tests/threadsnake/exec_dict_dev.py`.
+
+Inside a function they use the function's module's globals, where
+CPython uses the function's locals: `exec("q = 5")` in a function makes `q` a
 global (CPython's `return q` after it is a NameError), and `eval("a + 1")`
 there doesn't see the parameter `a` (a NameError where CPython gives the
 sum). Seeing a function's locals waits for a later slice. Pinned by

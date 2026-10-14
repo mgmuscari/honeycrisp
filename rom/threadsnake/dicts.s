@@ -833,6 +833,11 @@ dm_clear:
         jsr mt_none
         lda #0
         jsr mt_arg
+        lda t0                  ; (a module's: the global cache, T6a U2)
+        sta t3
+        lda t0+2
+        sta t3+2
+        jsr ht_mod
         lda #$0000
         ldy #4
 @z:     sta [t0],y

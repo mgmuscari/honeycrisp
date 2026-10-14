@@ -703,6 +703,7 @@ bi_genpl:
         .byte 0, 0                                                  ; <excinit>, <excstr>
         .byte 0, 0, 0                                               ; <keystr>, format, ascii
         .byte 0, 0, 0, 0                                            ; <objfmt>, <asc>, <pmm>, <fsplit>
+        .byte 0                                                     ; globals
         .assert * - bi_genpl = BI_N, "a builtin without its generator entry"
         .assert BI_ZIP = 18 && BI_FROMKEYS = 39, "bi_genpl's order"
 
@@ -955,7 +956,8 @@ gn_load:
         lda ts_flags
         ora #TSF_PRELUDE
         sta ts_flags
-        lda #CU_MODULE
+        jsr md_use_pre          ; (the prelude's module, whoever needs it
+        lda #CU_MODULE          ; first: #2.2)
         jsl cp_compile_l        ; p0 = the module's code
         lda ts_flags
         and #$FFFF-TSF_PRELUDE

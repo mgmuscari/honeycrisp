@@ -32,9 +32,17 @@ BP_UNARY   = 11             ; - + ~
 BP_POW     = 12             ; ** (right to left; its right side may be unary)
 
 ; Compile the zero-terminated source at p1: A = CU_MODULE for a program,
-; CU_SINGLE for REPL input. Returns p0 = the code object.
+; CU_SINGLE for REPL input, in the module whose dict the caller put in
+; cp_gd (T6a U2: an argument, never ambient; it is 0 again after).
+; Returns p0 = the code object.
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 cp_compile:
+        tax
+        lda f:cp_gd+2           ; (no module given: a defect, loudly)
+        bne @mod
+        ldx #ec_nomodule & $FFFF
+        jml ts_raise_fc_l
+@mod:   txa
         pha
         and #CU_PYDONE|CU_PYVAL
         sta f:cp_pyflag
@@ -145,6 +153,9 @@ cp_compile:
         lda ts_flags
         and #$FFFF-TSF_COMPILING
         sta ts_flags
+        lda #$0000              ; (the argument is used up)
+        sta f:cp_gd
+        sta f:cp_gd+2
         rts
 
 ; ---- statements -------------------------------------------------------
@@ -5155,6 +5166,9 @@ cp_finish:
         jml ts_raise_fc_l
 @big2:  jmp cp_toolong
 @nb:
+        pha                     ; (a new code object may have a freed one's
+        jsl gl_stale_l          ; address: the global cache, T6a U2)
+        pla
         ldx #TY_CODE
         jsl ts_alloc_l
         M8
@@ -5220,6 +5234,13 @@ cp_finish:
         sta [p0],y
         ldy #CO_NAME+2
         lda #$0000
+        sta [p0],y
+        ldy #CO_GLOBALS         ; its module's dict: the compile's argument
+        lda f:cp_gd             ; (every unit in it, T6a U2)
+        sta [p0],y
+        iny
+        iny
+        lda f:cp_gd+2
         sta [p0],y
         ldy #CO_NCONSTS
         lda cu_nk

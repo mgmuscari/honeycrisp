@@ -28,7 +28,27 @@ TS_STACK_LOW = $0B00        ; recursive routines stop with an error below this
 ts_program = $020000        ; program buffer: zero-terminated source
 ; bank $03: names and globals, compiler tables, the REPL's source
 nm_entries = $030000        ; per name: text offset in bank 3, length
-nm_globals = $031000        ; per name: its global value (0 = unbound)
+; $031000-$031FFF: the modules (T6a U2; nm_globals was here), each a
+; root of the collector (gc.s):
+md_mods    = $031000        ; sys.modules: a dict (0 until boot makes it)
+md_main    = md_mods + 4    ; __main__'s dict, the REPL's and run()'s
+md_pre     = md_main + 4    ; the prelude's own dict (<prelude>: never in
+                            ; sys.modules, #5.1d)
+md_py      = md_pre + 4     ; Pythia's driver's own dict (0: not loaded)
+cp_gd      = md_py + 4      ; cp_compile_l's argument: the dict the code
+                            ; binds (CO_GLOBALS; 0 between compiles)
+MD_END     = cp_gd + 4
+gl_epoch   = MD_END         ; the global cache's epoch (modules.s): bumped
+                            ; by a module dict's change of keys or their
+                            ; places, and by every collection (never 0)
+; The global cache (modules.s): GLC_N lines of GLC_SIZE bytes, a line
+; per LOAD_GLOBAL or STORE_GLOBAL site: its address (4), the epoch it was
+; filled in (0: none), where the value is (4: an entry's value cell, or
+; the line's own +10, holding a builtin), and that builtin (4).
+glc        = $031800
+GLC_N      = 128
+GLC_SIZE   = 16
+        .assert gl_epoch + 2 <= glc && glc + GLC_N*GLC_SIZE <= nm_heads, "the modules' state and the global cache"
 nm_heads   = $032000        ; 256 hash buckets: name index + 1 (0 = empty)
 nm_next    = $032200        ; per name: next name index + 1 in its bucket
 nm_text    = $033400        ; name characters, to $037FFF
@@ -360,6 +380,8 @@ ht_noeq    = bo_args + 8            ; hash.s ht_find: 1 when a hash-equal key
                                     ; that isn't the same object counts as
                                     ; different (<ht>'s put and delete: the
                                     ; prelude has compared, U14)
+HTN_STR    = 2                      ; (ht_noeq 2: a str key compared by its
+                                    ; bytes, anything else different: T6a U2)
 dn_hop     = ht_noeq + 2            ; dunders.s dn_redirect: the HOP_* the
                                     ; redirect's record names (<ht>(9), U14)
 mc_null    = dn_hop + 2             ; methods.s mc_self: this CALL_METHOD's self
@@ -651,7 +673,8 @@ TY_INST    = 21             ; classes.s: an instance (IN_* below)
 TY_SUPER   = 22             ; classes.s: super(C, x): +4 C, +8 x
 TY_DESCR   = 23             ; classes.s: staticmethod, classmethod,
                             ; property (DS_* below)
-TY_N       = 24
+TY_MODULE  = 24             ; modules.s (T6a U2): MO_* below
+TY_N       = 25
 ; code object fields
 CO_VERSION = 4              ; bytecode format version (byte)
 CO_NARGS   = 5
@@ -679,11 +702,13 @@ CO_LINES   = 24             ; where its line table is (after the bytecode):
 CO_EXTAB   = 26             ; where its exception table is (after the line
                             ; table): its entries (2), then 8 bytes each
                             ; (T3 U2; none before)
-CO_CONSTS  = 28             ; then: the constants (4 bytes each), the
+CO_GLOBALS = 28             ; the dict of the module it belongs to (a
+                            ; cell the collector marks; T6a U2)
+CO_CONSTS  = 32             ; then: the constants (4 bytes each), the
                             ; local names (2), the qualname's (2), the free
                             ; variables (4), the cells (2), the bytecode,
                             ; the line table, the exception table
-TS_BC_VERSION = 6
+TS_BC_VERSION = 7
 CO_SPARE   = 2              ; cells a frame's stack has past its deepest
                             ; (cp_finish): a callee shifted under its
                             ; arguments (mt_call_bound, gens.s gen_opcall)
@@ -693,6 +718,11 @@ CF_GEN     = $04            ; a generator function (it yields): a call
                             ; makes a generator (gens.s)
 CF_DRIVER  = $08            ; Pythia's driver (pythia.s, TSF_DRIVER): hidden
                             ; from pauses (pause.s px_hidden, mailbox #43)
+; module object fields (TY_MODULE, modules.s)
+MO_DICT    = 4              ; its namespace: a dict with __name__ in it
+MO_NAME    = 8              ; its name (a str) and file (a str, or None:
+MO_FILE    = 12             ; a built-in module), kept for its repr
+MO_SIZE    = 16
 ; function object fields
 FN_CODE    = 4
 FN_ATTRS   = 8              ; a dict of attributes (0: none)
@@ -867,7 +897,7 @@ KW_DEL     = 30
 KW_YIELD   = 31
 KW_NONLOCAL = 32
 KW_N       = 35             ; every Python keyword is reserved
-BI_N       = 85             ; builtins, named after the keywords
+BI_N       = 86             ; builtins, named after the keywords
 ; builtins that are also types (isinstance, <class '...'>)
 BI_PRINT   = 0              ; (U9: its restart record)
 BI_STR     = 2
@@ -927,6 +957,7 @@ BI_PMM     = 83             ; <pmm>(mode, f, v, strs): str % v's native
                             ; passes for <pmod> (format.s fm_mod)
 BI_FSPLIT  = 84             ; <fsplit>(s): str.format's fields, parsed,
                             ; for <pformat>
+BI_GLOBALS = 85             ; globals() (T6a U2: modules.s)
 C_TYPEX    = $0800          ; any other type (NoneType, function, an
                             ; iterator's...) is C_TYPEX + 4 * its TX_* code
 C_EXC      = $0A00          ; exception class k (exc.s EX_*) is C_EXC + 4k
@@ -1031,7 +1062,8 @@ CN_DELETER = 19
 CN_DOCKW   = 20             ; "doc": property()'s keyword (#29.2)
 CN_ENTER   = 21             ; "__enter__", "__exit__" (U16: with)
 CN_EXIT    = 22
-CN_N       = 23
+CN_GLOBALS = 23             ; "__globals__": a function's module dict (T6a U2)
+CN_N       = 24
 ; ...then the dunders' (dunders.s cn_strs, in $FC: T4 U7), from
 ; cn_first + CN_N: NotImplemented's name, the binary op families' (DF_*)
 ; __f__, then their __rf__, their __if__, then the unary ones.

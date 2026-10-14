@@ -81,18 +81,8 @@ cl_load_name:
         ldy #1                  ; (err_name, again)
         lda [vm_ip],y
         sta err_name
-        asl a
-        asl a
-        tax
-        lda f:nm_globals,x
-        sta r0
-        lda f:nm_globals+2,x
-        sta r0+2
-        ora r0
-        bne @x
-        ldx #ec_name & $FFFF
-        jml ts_raise_fc_l
-@x:     rts
+        jsl gl_load_l           ; (its module's, a builtin, or NameError:
+@x:     rts                     ; modules.s)
 
 ; STORE_NAME (u16 name): the top of the stack (left there) into the
 ; namespace.
@@ -5190,8 +5180,18 @@ bi_vars:
         lda [t0]
         and #$00FF
         cmp #TY_CLASS
-        bne @ni
+        bne @nm
         jmp cl_dsnap
+@nm:    cmp #TY_MODULE          ; (a module's: its dict itself, T6a U2)
+        bne @ni
+        ldy #MO_DICT
+        lda [t0],y
+        sta r0
+        iny
+        iny
+        lda [t0],y
+        sta r0+2
+        rts
 @ni:    cmp #TY_EXC             ; (an exception's dict: U15b)
         beq @inst
         cmp #TY_INST

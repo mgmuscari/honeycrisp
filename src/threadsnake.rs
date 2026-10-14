@@ -121,10 +121,15 @@ impl Repl {
     }
 
     /// Type `line` (a Return is added) and run until the prompt comes back.
+    /// The prompt must be one printed after the line was typed: one already
+    /// waiting in the output (keys pressed before, a KeyboardInterrupt's)
+    /// isn't the line's (T6a U2: such a line no longer always finishes in
+    /// the frame it was typed in).
     /// Err carries what was printed when `budget` frames ran out.
     pub fn exec(&mut self, line: &str, budget: u64) -> Result<Output, String> {
         let mut pending: Vec<u8> = line.bytes().chain([b'\r']).collect();
         pending.reverse();
+        let typed_at = self.m.sys.scc.b.tx.len();
         for frames in 1..=budget {
             while !pending.is_empty() && queue_room(&mut self.m) > 0 {
                 let c = pending.pop().unwrap();
@@ -132,7 +137,7 @@ impl Repl {
             }
             self.m.run_frame();
             let tx = &self.m.sys.scc.b.tx;
-            if pending.is_empty() && tx.len() >= self.seen + PROMPT.len() && tx.ends_with(PROMPT) {
+            if pending.is_empty() && tx.len() > typed_at && tx.len() >= self.seen + PROMPT.len() && tx.ends_with(PROMPT) {
                 let text = String::from_utf8_lossy(&tx[self.seen..tx.len() - PROMPT.len()]).into_owned();
                 self.seen = tx.len();
                 return Ok(Output { text, frames });

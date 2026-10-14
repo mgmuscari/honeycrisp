@@ -93,6 +93,7 @@ ts_init:
         sta f:vm_exc
         jsr nm_init
         jsl ex_boot_l           ; (the MemoryError for when there's no room)
+        jsr md_boot             ; (sys.modules, __main__, the prelude's dict)
         jsr ts_prelude_run
         lda #TS_MAGIC
         sta ts_magic
@@ -189,7 +190,8 @@ ts_repl:
 @blk:   inc rp_block
 @more:  ldx #s_more & $FFFF
         brl @read
-@run:   lda #rp_src & $FFFF
+@run:   jsr md_use_main         ; (the REPL's module: __main__)
+        lda #rp_src & $FFFF
         sta p1
         lda #^rp_src
         sta p1+2
@@ -218,8 +220,9 @@ ts_rerun:
         phk
         plb
         jsr ts_vmreset
-        jsr nm_reset_globals
+        jsr md_newmain          ; (a new __main__, a new sys.modules)
         jsr gc_collect          ; the old program's objects go (gc_free)
+        jsr md_use_main
         lda #ts_program & $FFFF
         sta p1
         lda #^ts_program
@@ -408,8 +411,8 @@ py_putc:
         rts
 
 ; Compile and run prelude.s (its <name>s lex as names), which hands its
-; functions to <prelude> (pl_tab); then the globals it bound go, so a
-; program starts with the builtins alone.
+; functions to <prelude> (pl_tab), in the prelude's own module (md_pre:
+; T6a U2), so a program's globals never meet its names.
 ; Entry A16 I16; exit A16 I16. Everything clobbered.
 ts_prelude_run:
         ldx #PL_N*4-2           ; (pl_tab: nothing yet, nor pythia.s's)
@@ -421,6 +424,7 @@ ts_prelude_run:
         lda ts_flags
         ora #TSF_PRELUDE
         sta ts_flags
+        jsr md_use_pre
         lda #ts_prelude & $FFFF
         sta p1
         lda #^ts_prelude
@@ -433,7 +437,7 @@ ts_prelude_run:
         lda #RECURSION_LIMIT
         sta vm_limit
         jsr vm_run
-        jmp nm_reset_globals
+        rts
 
 ; Z clear when the statement read so far has brackets or a triple-quoted
 ; string open (its next line goes on with it).
@@ -760,6 +764,8 @@ ts_clear_native:
         sta f:dn_opq+2          ; (BINARY's re-run: #41)
         sta f:dn_opq+6
         sta f:ht_noeq           ; (<ht>'s put and delete: U14)
+        sta f:cp_gd             ; (a compile's module: T6a U2)
+        sta f:cp_gd+2
         stz cap_n
         lda #$FFFF              ; no builder (hash.s)
         sta f:ht_hbase

@@ -22,6 +22,7 @@ ec_nonlocal_before: .byte "SyntaxError: name '",1,"' is assigned to before nonlo
 ec_star2: .byte "SyntaxError: multiple starred expressions in assignment",0
 ec_targets: .byte "SyntaxError: too many chained assignment targets (more than 32)",0
 ec_capcompile: .byte "SystemError: compiling during a capture",0
+ec_nomodule: .byte "SystemError: compiling with no module (a defect)",0
 ec_bound_m: .byte "SystemError: a try region next to a call (a compiler defect)",0
 ec_nested: .byte "SyntaxError: too many statically nested blocks",0
 ec_tryblock: .byte "SyntaxError: expected 'except' or 'finally' block",0
@@ -75,7 +76,13 @@ ec_byte: .byte "ValueError: byte must be in range(0, 256)",0
 ec_notint: .byte "TypeError: '",2,"' object cannot be interpreted as an integer",0
 
 ; ---- calls.s
-ec_execglobals: .byte "TypeError: exec() and eval() run in the session's globals until Threadsnake's modules (T6)",0
+ec_execglobals: .byte "TypeError: exec() and eval() take no locals but their globals in Threadsnake",0
+ec_execcode: .byte "TypeError: a code object runs in the module it was compiled in, in Threadsnake",0
+ec_execglob: .byte "TypeError: exec() globals must be a dict, not ",2,0
+ec_evalglob: .byte "TypeError: globals must be a dict",0
+ec_evalglobm: .byte "TypeError: globals must be a real dict; try eval(expr, {}, mapping)",0
+ec_execloc: .byte "TypeError: locals must be a mapping or None, not ",2,0
+ec_evalloc: .byte "TypeError: locals must be a mapping",0
 ec_compmodev: .byte "ValueError: compile() mode must be 'exec', 'eval' or 'single'",0
 ec_pythiaargs: .byte "TypeError: pythia() takes no arguments (",5," given)",0
 ec_pyop: .byte "SystemError: <py>: no such operation",0

@@ -1490,12 +1490,13 @@ fn a_catch_filter_ends_with_its_session() {
 
 /// Mailbox #43.2, #50.1: the driver's code is marked (CF_DRIVER) and hidden
 /// from pauses, as the prelude's is: at >>> with the debugger on, an error
-/// inside the driver (its state() calling a peek the user rebound) prints
-/// as it is and never pauses.
+/// inside the driver (its state() calling a peek rebound in its own module,
+/// through __globals__: since T6a U2 the user's globals are another
+/// module's, which the driver never sees) prints as it is and never pauses.
 #[test]
 fn an_error_in_the_drivers_code_never_pauses() {
     let (mut r, _seen, pauses) = debugging(vec![]);
-    r.exec("peek = 0", 100).unwrap();
+    r.exec("pythia().state.__globals__['peek'] = 0", 1200).unwrap();
     let out = r.exec("pythia().state()", 1200).unwrap().text;
     assert_eq!(out, "TypeError: 'int' object is not callable\n");
     assert!(pauses.lock().unwrap().is_empty(), "no pause: {:?}", pauses.lock().unwrap());
@@ -1543,13 +1544,14 @@ fn a_steer_outside_a_session_closes_then_answers_then_cancels() {
 }
 
 /// Mailbox #68.1: px_hidden's CF_DRIVER itself: with the debugger on and
-/// peek rebound to breakpoint, pythia().state() calls breakpoint() from
-/// the driver's mode(), and it doesn't pause there (a driver frame); the
-/// error that follows is the driver's own and doesn't pause either.
+/// peek rebound to breakpoint in the driver's module (through __globals__,
+/// T6a U2), pythia().state() calls breakpoint() from the driver's mode(),
+/// and it doesn't pause there (a driver frame); the error that follows is
+/// the driver's own and doesn't pause either.
 #[test]
 fn breakpoint_in_the_drivers_code_never_pauses() {
     let (mut r, _seen, pauses) = debugging(vec![]);
-    r.exec("peek = breakpoint", 100).unwrap();
+    r.exec("pythia().state.__globals__['peek'] = breakpoint", 1200).unwrap();
     let out = r.exec("pythia().state()", 1200).unwrap().text;
     assert!(out.starts_with("TypeError"), "{out:?}");
     assert!(pauses.lock().unwrap().is_empty(), "no pause: {:?}", pauses.lock().unwrap());

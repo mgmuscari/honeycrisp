@@ -34,6 +34,7 @@ rom_files!(
     "threadsnake/sets.s",
     "threadsnake/iters.s",
     "threadsnake/unwind.s",
+    "threadsnake/modules.s",
     "threadsnake/seam.s",
     // bank $FC
     "threadsnake/strings.s",
@@ -510,6 +511,12 @@ mod tests {
             ("cl_moddoc", "the same: __module__ and __doc__ into it"),
             ("cl_dsnap", "the same: vars(C) copies str keys"),
             ("fn_getattr", "a function's __dict__: str keys"),
+            ("gl_key", "a module's names (T6a U2): nm_str's str, hashed as a str"),
+            ("gl_find", "a module's dict by a name: HTN_STR, strs by their bytes, no __eq__ (T6a U2)"),
+            ("mo_setattr", "the same: a module's attribute, HTN_STR"),
+            ("mo_delattr", "the same"),
+            ("md_new", "a new module's dict: its one str key, __name__"),
+            ("md_newmain", "a new sys.modules: its one str key, '__main__'"),
             ("ts_setattr", "an instance's __dict__: str keys; a key put through __dict__ meets one only on a hash collision, then loud (U14: re-read)"),
             ("ts_delattr", "the same"),
             ("hd_kwargs", "keyword arguments: str keys"),
@@ -549,6 +556,8 @@ mod tests {
             ("op_set_consts", "hs_add_entries", "the same"),
             ("op_set_consts", "hs_update", "the same"),
             ("sm_copy", "st_copy", "a set copied into an empty one: its stored hashes, inserted clean (ht_noeq)"),
+            ("op_store_global", "ht_add_h", "a module's dict by a name: HTN_STR, no __eq__ (T6a U2)"),
+            ("op_delete_global", "ht_del_h", "the same"),
         ];
         // (U14b's: a dict's many-key operations, displays, comprehensions)
         const HMAP: &[&str] = &["op_build_map", "op_set_add", "op_map_add", "bi_dict", "bi_fromkeys", "dm_update",
