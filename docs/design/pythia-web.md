@@ -251,8 +251,8 @@ within max_tokens N" reads "within the provider's limit" when it's unset.
 
 - **CLI:** `--agent-temperature X`, `--agent-top-p X`, `--agent-max-tokens
   N`, `--agent-seed N`. `PYTHIA_MAX_TOKENS` is still read when the flag is
-  absent. With neither, max_tokens isn't sent (decision 3). That is a
-  change for bare CLI runs, which sent 4000 before; see Consequences.
+  absent. max_tokens stays 4000 by default, and `--agent-max-tokens
+  default` unsets it (review #4.2), so a bare CLI run is unchanged.
 - **Launcher:** `AgentSettings` gains `temperature`, `top_p` and `seed`
   (`Option`, `#[serde(default)]`), and `max_tokens` becomes `Option<u32>`
   (an old saved `4000` still loads). The grid shows a check box and a
@@ -336,10 +336,6 @@ within max_tokens N" reads "within the provider's limit" when it's unset.
   `m.run(…)` in `block_once`, and the golden prompts
   (testdata/keyboard_prompts.json) still match. The one intended native
   change is `settle`'s waits seeing a cancel within 50 ms.
-- **The bare CLI stops sending max_tokens** unless `--agent-max-tokens` or
-  `PYTHIA_MAX_TOKENS` is given. The launcher's configs keep 4000, so
-  Maddy's launcher runs are unchanged. A local server whose default is
-  "unlimited" could think longer on a bare CLI run.
 - **Merge risk with T5.** Moving code from http.rs to wire.rs and making
   profile.rs/palimpsest.rs async touch files the T5 team may also edit.
   The move is its own commit (U1), with no edits in it, so a conflict
@@ -476,3 +472,19 @@ Guessed, and needing human review:
 - That max_tokens 4000 should be on by default in the web form, given
   that the visitor pays.
 - The exact wording of the About change.
+
+## As decided (review #4, 2026-10-14)
+
+- **KILL before free.** Power Off and Reset kill a running agent first.
+  `agent_kill()` sets the flag, marks the model call dead and polls the
+  Driver to its end in the same call, so the run reaches `interrupted()`
+  and its `end` record. JS aborts the fetch in the same handler. The JSONL
+  lines drain to JS as they are made: the run store is the page's, and it
+  survives Power Off, so later runs append.
+- **max_tokens:** 4000 by default on the CLI, the launcher and the web
+  form; `--agent-max-tokens default` (or the form's switch off) leaves it to
+  the provider.
+- **fetch uses `redirect: "error"`**, so a redirect can't carry the
+  request (and its key) to another origin.
+- **The card is inserted at power on** (slot 4, an idle link backend), not
+  at `agent_start`, so Palimpsest's probe at boot sees it.
