@@ -97,6 +97,8 @@ J_FROMKEYS = 74
 J_SEND     = 75
 J_CLOSE    = 76
 J_THROW    = 77
+J_FORMAT   = 78             ; str.format (T5 U3): named "format", the builtin's
+                            ; name, which mt_find and mu_name map to it
 ; type rows
 MR_LIST    = 0
 MR_TUPLE   = 1
@@ -297,6 +299,8 @@ mt_tab: .byte MR_LIST, J_APPEND
         .word gmv_close & $FFFF
         .byte MR_GEN, J_THROW
         .word gmv_throw & $FFFF
+        .byte MR_STR|MK_KW, J_FORMAT
+        .word sxv_format & $FFFF
 mt_tab_end:
 MT_K       = (mt_tab_end - mt_tab) / 4
 
@@ -359,7 +363,10 @@ mt_entry:
 ; A = the method entry + 1 for name A on the object t0, or 0.
 ; Entry A16 I16; exit A16 I16. X, Y, p2 clobbered.
 mt_find:
-        sec
+        cmp #KW_N+BI_FORMAT     ; ("format": the builtin's name, str.format's)
+        bne @nf
+        lda #MT_FIRST+J_FORMAT
+@nf:    sec
         sbc #MT_FIRST
         bcc @no
         cmp #MT_NAMES
@@ -660,7 +667,10 @@ ty_attr:
         beq @no
         pha                     ; the row's entry for the name
         lda err_name
-        sec
+        cmp #KW_N+BI_FORMAT     ; ("format": str.format's, mt_find's way)
+        bne @nf
+        lda #MT_FIRST+J_FORMAT
+@nf:    sec
         sbc #MT_FIRST
         bcc @no1
         cmp #MT_NAMES
@@ -806,7 +816,10 @@ mu_name:
         tax
         lda mt_tab+1,x
         and #$00FF
-        clc
+        cmp #J_FORMAT           ; (str.format: the builtin's name)
+        bne @n
+        lda #KW_N+BI_FORMAT-MT_FIRST
+@n:     clc
         adc #MT_FIRST
         jmp ts_putname
 mu_row: tax
@@ -1109,16 +1122,8 @@ mt_print_bound:
         lda [p2],y
         sec
         sbc #C_METHOD
-        lsr a
-        lsr a
-        asl a
-        asl a
-        tax
-        lda mt_tab+1,x
-        and #$00FF
-        clc
-        adc #MT_FIRST
-        jsr ts_putname
+        and #$FFFC              ; (entry k * 4)
+        jsr mu_name
         ldx #s_of & $FFFF
         jsr ts_puts
         lda 1,s                 ; self's type

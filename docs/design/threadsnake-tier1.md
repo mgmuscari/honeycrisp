@@ -2169,6 +2169,38 @@ frames:
     must be integers or slices, not str`).
   - RED: `str_format.py` and `str_format_errors.py`.
   - ROM: `$FC` +1.6K.
+  - **As built:**
+    - `sx_format` renders as CPython does in two passes per field: the
+      name (`[...]` skipped), `!c` and `:spec` found first with
+      CPython's errors (`fm_field`), then the object, the conversion,
+      the spec and the value (`fm_render1`). The field's state is in
+      bank `$03` (`fm_nlo` ...), saved on the stack only around a
+      nested spec.
+    - A spec that holds fields is rendered one level deeper after the
+      capture's end and moved to the capture's top, where `fm_spec`
+      reads it: an error's message (ex_buf, the capture's start) never
+      reaches it there.
+    - Lookups: `.name` interns the name (as setattr does, a deviation
+      line) and is `ga_get`'s; `[key]` is `dict_get` or `ts_subscr`. The
+      object is held in gc_tmp, replaced after each lookup (a bound
+      method made by `{0.upper}` survives a nested spec's allocations).
+    - Keyword fields compare the field's text with the call's keyword
+      names, so nothing is interned for them.
+    - **The name "format"** is the builtin's (interned first), so
+      `str.format` is J_FORMAT with a placeholder name, `<format>`;
+      `mt_find`, `ty_attr` and `mu_name` (now both method reprs') map
+      the one to the other.
+    - Until U5: an instance as a field's value, or under its `.attr` or
+      `[key]`, is the (NOPL format) SystemError.
+    - **Shared (mailbox #8, #9):** one character reader (`fm_ch1`, over
+      `[p1],Y` to `fm_lim`) and one decimal reader (`fm_dec`) for `%`'s
+      widths, a spec's numbers and a field's numbers; `fm_getc` is
+      `fm_next1`'s. The "X not allowed in/with T format specifier"
+      family, "Single '{'/'}'" and "cannot switch from X to Y" are
+      templates through `fm_raise` (code 8: a piece of text, then
+      err_b's); 13 `ec_fmt*` messages went.
+    - ROM: `$FC` +1,848, `$FE` +26 (T5's `$FC` so far: 6,811; the
+      sharing took back 571 bytes).
 - **U4. f-strings.**
   - The lexer: `f'` / `F'` (and `"`) is a new token, T_FSTR, whose
     value is the source position after the quote; `!` alone is a new

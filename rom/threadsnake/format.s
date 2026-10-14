@@ -691,59 +691,41 @@ fm_getc:
         ldy #4
         cmp [p2],y
         bcs @end
-        inc a
-        sta f:fm_i
-        clc
-        adc #6-1
-        tay
-        lda [p2],y
-        and #$00FF
+        jsr fm_next1
         sec
         rts
 @end:   clc
         rts
 
-; A = the decimal number whose first digit is in A (none: 0, A kept),
+; A = the decimal number whose first digit is in A (fm_getc's: none, 0),
 ; X = the character after it; carry clear at the end of the format.
-; Entry A16 I16; exit A16 I16. A, X, Y, m0, p2 clobbered.
-fm_num: stz m0
-@l:     cmp #'0'
-        bcc @x
-        cmp #'9'+1
-        bcs @x
-        and #$000F
+; Entry A16 I16; exit A16 I16. A, X, Y, m0, p1, p2 clobbered.
+fm_num: lda f:fm_i
+        dec a
+        tay
+        jsr fm_sp1
+        jsr fm_dec
         pha
-        lda m0                  ; m0 * 10 + the digit (65535 at most:
-        asl a                   ; a width past the longest str is
-        bcs @big                ; MemoryError anyway)
-        asl a
-        bcs @big
-        adc m0
-        bcs @big
-        asl a
-        bcs @big
-        adc 1,s
-        bcs @big
-        sta m0
+        tya
+        sta f:fm_i
+        jsr fm_getc
+        tax
         pla
-        jsr fm_getc
-        bcs @l
-        tax
-        lda m0
-        clc
         rts
-@big:   pla
-        lda #$FFFF
-        sta m0
-        jsr fm_getc
-        bcs @l
-        tax
-        lda m0
-        clc
-        rts
-@x:     tax
-        lda m0
-        sec
+
+; p1 = self's characters (fm_s), fm_lim = its length.
+; Entry A16 I16; exit A16 I16. A clobbered.
+fm_sp1: lda #$0000
+        jsr fm_p1
+        phy
+        ldy #4
+        lda f:fm_s
+        sta p2
+        lda f:fm_s+2
+        sta p2+2
+        lda [p2],y
+        sta f:fm_lim
+        ply
         rts
 
 ; A = the next argument for a *, an int (TypeError "* wants int"
@@ -929,25 +911,27 @@ fm_spec:
         sta p1
         lda f:fm_sp+2
         sta p1+2
+        lda f:fm_sn
+        sta f:fm_lim
         ldy #1                  ; a fill, then an align
-        jsr @ch
+        jsr fm_ch1
         jsr fm_isalign
         bcc @a1
         sta f:fm_align
         ldy #0
-        jsr @ch
+        jsr fm_ch1
         sta f:fm_fill
         lda #FM_FILLS
         sta f:fm_fl
         ldy #2
         bra @sign
 @a1:    ldy #0                  ; an align alone
-        jsr @ch
+        jsr fm_ch1
         jsr fm_isalign
         bcc @sign
         sta f:fm_align
         iny
-@sign:  jsr @ch
+@sign:  jsr fm_ch1
         ldx #FM_PLUS
         cmp #'+'
         beq @sg
@@ -981,15 +965,15 @@ fm_spec:
         lda #'='
         sta f:fm_align
 @z1:    iny
-@w0:    jsr @ch
-@width: jsr @num
+@w0:    jsr fm_ch1
+@width: jsr fm_dec
         sta f:fm_wid
-        jsr @ch
+        jsr fm_ch1
         cmp #','
         bne @us
         sta f:fm_grp
         iny
-        jsr @ch
+        jsr fm_ch1
 @us:    cmp #'_'
         bne @cm
         lda f:fm_grp
@@ -997,7 +981,7 @@ fm_spec:
         lda #'_'
         sta f:fm_grp
         iny
-        jsr @ch
+        jsr fm_ch1
 @cm:    cmp #','
         bne @dot
         lda f:fm_grp
@@ -1007,7 +991,7 @@ fm_spec:
 @dot:   cmp #'.'
         bne @type
         iny
-        jsr @num
+        jsr fm_dec
         bcc @noprec
         sta f:fm_prec
 @type:  tya                     ; what's left: one character, the type
@@ -1017,7 +1001,7 @@ fm_spec:
         beq @grp
         cmp #1
         bne @bad
-        jsr @ch
+        jsr fm_ch1
         sta f:fm_ch
 @grp:   lda f:fm_grp            ; a grouping: d and the float types
         beq @x                  ; take both, b o x X only '_'
@@ -1048,9 +1032,13 @@ fm_spec:
         ora f:fm_fl
         sta f:fm_fl
         iny
-; A = the character at Y (carry set), or 0 past the spec (carry clear).
-@ch:    tya
-        cmp f:fm_sn
+        jmp fm_ch1
+
+; A = the character at [p1],Y (carry set), or 0 at fm_lim or past it
+; (carry clear).
+; Entry A16 I16; exit A16 I16.
+fm_ch1: tya
+        cmp f:fm_lim
         bcs @none
         lda [p1],y
         and #$00FF
@@ -1059,11 +1047,15 @@ fm_spec:
 @none:  lda #$0000
         clc
         rts
-; A = the decimal number at Y (Y past it; carry set when there is a
-; digit): as big as there is past 65535, an error past 19 digits.
-@num:   stz m0
+
+; A = the decimal number at [p1],Y (fm_ch1's; Y past it; carry set
+; when there is a digit): as big as there is past 65535, CPython's
+; "Too many decimal digits" past 19 digits. %'s, a spec's and a
+; field's numbers.
+; Entry A16 I16; exit A16 I16. A, X, Y, m0 clobbered.
+fm_dec: stz m0
         ldx #$0000
-@nl:    jsr @ch
+@nl:    jsr fm_ch1
         bcc @nx
         cmp #'0'
         bcc @nx
@@ -1139,29 +1131,33 @@ fm_fint:
 @known: cpx #fm_ifloat*2
         bcc @int
         jmp fm_float
-@int:   lda f:fm_prec
+@int:   lda #fm_tint & $FFFF    ; (the "not allowed" message's end)
+        sta err_b
+        lda f:fm_prec
         cmp #$FFFF
         beq @np
-        ldx #ec_fmtiprec & $FFFF
-        jml ts_raise_fc_l
+        lda #fm_tprec & $FFFF
+        bra fm_notok
 @np:    lda f:fm_fl
         bit #FM_Z
         beq @nz
-        ldx #ec_fmtizero & $FFFF
-        jml ts_raise_fc_l
+        lda #fm_tzero & $FFFF
+        bra fm_notok
 @nz:    lda f:fm_ch
         cmp #'c'
         beq @c
         jmp fm_int
-@c:     lda f:fm_fl
+@c:     lda #fm_tintc & $FFFF
+        sta err_b
+        lda f:fm_fl
         bit #FM_PLUS+FM_SPACE+FM_MINUS
         beq @cs
-        ldx #ec_fmtcsign & $FFFF
-        jml ts_raise_fc_l
+        lda #fm_tsign & $FFFF
+        bra fm_notok
 @cs:    bit #FM_ALT
         beq @ca
-        ldx #ec_fmtcalt & $FFFF
-        jml ts_raise_fc_l
+        lda #fm_talt & $FFFF
+        bra fm_notok
 @ca:    lda cap_n
         sta f:fm_mark
         lda t0                  ; (a bool: 1 or 0)
@@ -1175,6 +1171,14 @@ fm_fint:
 @ci:    jsr fm_cint
 @cp:    jsr fm_putc
         jmp fm_pad
+
+; ValueError: "X not allowed in (or with) T format specifier": X is the
+; piece A, the rest the piece err_b (bank $FC).
+; Entry A16 I16. Never returns.
+fm_notok:
+        sta err_n
+        lda #fm_mnot & $FFFF
+        jmp fm_raise
 ; An int's types: then the float ones (fm_ifloat on).
 fm_itypes: .word 'd', 'n', 'b', 'o', 'x', 'X', 'c'
 fm_ifloat = (* - fm_itypes) / 2
@@ -1186,33 +1190,8 @@ fm_itypes_n = * - fm_itypes
 ; precision cuts it, then the padding (on the right unless told).
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 fm_fstr:
-        lda f:fm_ch
-        cmp #'s'
-        beq @s
-        lda #fm_munknown & $FFFF
-        jmp fm_raise
-@s:     lda f:fm_fl
-        ldx #ec_fmtsspace & $FFFF
-        bit #FM_SPACE
-        bne @err
-        ldx #ec_fmtssign & $FFFF
-        bit #FM_PLUS+FM_MINUS
-        bne @err
-        ldx #ec_fmtszero & $FFFF
-        bit #FM_Z
-        bne @err
-        ldx #ec_fmtsalt & $FFFF
-        bit #FM_ALT
-        bne @err
-        lda f:fm_align
-        bne @al
-        lda #'<'
-        sta f:fm_align
-@al:    cmp #'='
-        bne @ok
-        ldx #ec_fmtseq & $FFFF
-@err:   jml ts_raise_fc_l
-@ok:    lda cap_n
+        jsr fm_scheck
+        lda cap_n
         sta f:fm_mark
         lda t0
         sta p2
@@ -1236,6 +1215,43 @@ fm_fstr:
         dex
         bra @c
 @pad:   jmp fm_pad
+
+; A str's spec checked (fm_fstr's), and its default alignment.
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+fm_scheck:
+        lda f:fm_ch
+        cmp #'s'
+        beq @s
+        lda #fm_munknown & $FFFF
+        jmp fm_raise
+@s:     lda #fm_tstr & $FFFF
+        sta err_b
+        lda f:fm_fl
+        bit #FM_SPACE
+        bne @sp
+        bit #FM_PLUS+FM_MINUS
+        bne @sg
+        bit #FM_Z
+        bne @z
+        bit #FM_ALT
+        bne @alt
+        lda f:fm_align
+        bne @al
+        lda #'<'
+        sta f:fm_align
+@al:    cmp #'='
+        bne @ok
+        lda #fm_teq & $FFFF
+        bra @err
+@sp:    lda #fm_tspace & $FFFF
+        bra @err
+@sg:    lda #fm_tsign & $FFFF
+        bra @err
+@z:     lda #fm_tzero & $FFFF
+        bra @err
+@alt:   lda #fm_talt & $FFFF
+@err:   jmp fm_notok
+@ok:    rts
 
 ; Format t0 by the spec at fm_sp (fm_sn characters) into the capture,
 ; as format(t0, spec) does: an int's and a str's own __format__; a bool
@@ -1324,6 +1340,723 @@ bi_format:
         jsl ts_str_cap_l
         rts
 
+; ---- str.format (U3) --------------------------------------------------------------
+
+; str.format(*args, **kwargs): self's fields filled in, as CPython's
+; MarkupIterator and render_field: the text up to each { or } ({{ and
+; }} are one), each field's name, !conversion and :spec found first,
+; then its object looked up, converted, its spec expanded when it holds
+; fields, and formatted (fm_value). Built whole in the capture.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+sx_format:
+        lda #$0000              ; (no restart record yet: U5)
+        sta f:rs_op
+        sta f:fm_mode
+        sta f:fm_auto
+        sta f:fm_i
+        lda bi_args             ; self, and the positional arguments
+        sta p2                  ; after it
+        clc
+        adc #4
+        sta f:fm_args
+        lda bi_args+2
+        sta p2+2
+        sta f:fm_args+2
+        lda [p2]
+        sta f:fm_s
+        tax
+        ldy #2
+        lda [p2],y
+        sta f:fm_s+2
+        sta p2+2
+        stx p2
+        ldy #4
+        lda [p2],y
+        sta f:fm_e
+        lda bi_argc
+        dec a
+        sta f:fm_argn
+        sta f:fm_kwb            ; (the keywords' values: after them)
+        lda f:bi_kwc
+        sta f:fm_kwc
+        lda f:bi_kwt
+        sta f:fm_kwt
+        lda f:bi_kwt+2
+        sta f:fm_kwt+2
+        lda #2
+        sta f:fm_depth
+        stz cap_n
+        lda ts_flags
+        ora #TSF_CAPTURE
+        sta ts_flags
+        jsr fm_render
+        lda ts_flags
+        and #$FFFF-TSF_CAPTURE
+        sta ts_flags
+        jsl ts_str_cap_l
+        rts
+
+; A = character A of self (fm_s).
+; Entry A16 I16; exit A16 I16. Y, p2 clobbered.
+fm_chr: clc
+        adc #6
+        tay
+        lda f:fm_s
+        sta p2
+        lda f:fm_s+2
+        sta p2+2
+        lda [p2],y
+        and #$00FF
+        rts
+; A = the character at fm_i, which moves on past it.
+; Entry A16 I16; exit A16 I16. Y, p2 clobbered.
+fm_next1:
+        lda f:fm_i
+        inc a
+        sta f:fm_i
+        dec a
+        bra fm_chr
+
+; Render self from fm_i to fm_e into the capture (fm_depth > 0: Max
+; string recursion otherwise).
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+fm_render:
+        lda f:fm_depth
+        bne @l
+        ldx #ec_fmtdeep & $FFFF
+        jml ts_raise_fc_l
+@l:     lda f:fm_i
+        cmp f:fm_e
+        bcs @x
+        jsr fm_next1
+        cmp #'{'
+        beq @open
+        cmp #'}'
+        beq @close
+@put:   jsr fm_putc
+        bra @l
+@x:     rts
+@open:  lda f:fm_i              ; {{, else a field
+        cmp f:fm_e
+        bcs @single
+        jsr fm_chr
+        cmp #'{'
+        bne @field
+        jsr fm_next1
+        bra @put
+@field: jsr fm_field
+        bra @l
+@single:
+        lda #'{'
+@one:   sta f:fm_ch             ; ("Single '{' ...", "Single '}' ...")
+        lda #fm_msingle & $FFFF
+        jmp fm_raise
+@close: lda f:fm_i              ; }}, else an error
+        cmp f:fm_e
+        bcs @single2
+        jsr fm_chr
+        cmp #'}'
+        bne @single2
+        jsr fm_next1
+        bra @put
+@single2:
+        lda #'}'
+        bra @one
+
+; One field, its { taken: its name (fm_nlo .. fm_nhi), conversion
+; (fm_cv) and spec (fm_slo .. fm_shi; fm_slo's bit 15 when it holds a
+; field; 0: none) found first, CPython's errors as it goes; then its
+; object, converted, its spec, formatted.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+fm_field:
+        lda #$0000
+        sta f:fm_cv
+        sta f:fm_slo
+        lda f:fm_i
+        sta f:fm_nlo
+        bra @name
+@noend0: brl @noend
+@brace0: brl @brace
+@name:  lda f:fm_i              ; the name: to } : or ! ([...] skipped)
+        cmp f:fm_e
+        bcs @noend0
+        jsr fm_next1
+        cmp #'{'
+        beq @brace0
+        cmp #'['
+        bne @nbr
+@br:    lda f:fm_i              ; (to the ], which the next round reads)
+        cmp f:fm_e
+        bcs @noend0
+        jsr fm_chr
+        cmp #']'
+        beq @name
+        jsr fm_next1
+        bra @br
+@nbr:   cmp #'}'
+        beq @named
+        cmp #':'
+        beq @named
+        cmp #'!'
+        bne @name
+@named: tax
+        lda f:fm_i
+        dec a
+        sta f:fm_nhi
+        cpx #'}'
+        beq @go
+        cpx #':'
+        beq @spec
+        lda f:fm_i              ; !c, then : or }
+        cmp f:fm_e
+        bcs @noconv
+        jsr fm_next1
+        sta f:fm_cv
+        lda f:fm_i
+        cmp f:fm_e
+        bcs @unm
+        jsr fm_next1
+        cmp #'}'
+        beq @go
+        cmp #':'
+        bne @colon
+@spec:  lda f:fm_i              ; :spec, to its } (nested ones counted)
+        sta f:fm_slo
+        ldx #1
+@sl:    lda f:fm_i
+        cmp f:fm_e
+        bcs @unm
+        phx
+        jsr fm_next1
+        plx
+        cmp #'{'
+        bne @sc
+        inx
+        lda f:fm_slo
+        ora #$8000
+        sta f:fm_slo
+        bra @sl
+@sc:    cmp #'}'
+        bne @sl
+        dex
+        bne @sl
+        lda f:fm_i
+        dec a
+        sta f:fm_shi
+@go:    jmp fm_render1
+@noend: ldx #ec_fmtnoend & $FFFF
+        bra @err
+@brace: ldx #ec_fmtbrace & $FFFF
+        bra @err
+@noconv:
+        ldx #ec_fmtconvend & $FFFF
+        bra @err
+@unm:   ldx #ec_fmtunm & $FFFF
+        bra @err
+@colon: ldx #ec_fmtcolon & $FFFF
+@err:   jml ts_raise_fc_l
+
+; ...and render it: the object, held as a root meanwhile; the
+; conversion printed; the spec (expanded, or as written); then the
+; conversion's str formatted as a str's, or the object by fm_value.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+fm_render1:
+        jsr fm_object           ; t0, held
+        lda cap_n
+        pha                     ; 1,s: where its piece starts
+        lda f:fm_cv
+        beq @spec
+        jsr fm_conv
+@spec:  lda f:fm_slo
+        bne @some
+        sta f:fm_sn             ; (none)
+        bra @fmt
+@some:  bmi @exp
+        clc                     ; as written: self's characters
+        adc f:fm_s
+        adc #6
+        sta f:fm_sp
+        lda f:fm_s+2
+        sta f:fm_sp+2
+        lda f:fm_shi
+        sec
+        sbc f:fm_slo
+        sta f:fm_sn
+        bra @fmt
+@exp:   jsr fm_expand
+@fmt:   pla
+        sta f:fm_mark
+        lda f:fm_cv
+        beq @value
+        lda #'s'                ; a conversion's str, formatted as a str's
+        jsr fm_spec
+        jsr fm_scheck
+        jsr fm_cut
+        jmp fc_drop
+@value: jsr fm_held             ; (t0 = it)
+        jsr fm_value
+        jmp fc_drop
+
+; Hold t0 (what a lookup may have just made) as a root for the field's
+; time, in gc_tmp (fc_hold's).
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+fm_hold: lda t0
+        sta p0
+        lda t0+2
+        sta p0+2
+        jmp fc_hold
+; t0 = the object held last (fm_hold's slot).
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+fm_held: lda f:gc_tmpn
+        tax
+        lda f:gc_tmp-4,x
+        sta t0
+        lda f:gc_tmp-2,x
+        sta t0+2
+        rts
+; ...and the slot = t0 (a lookup's result in its place).
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+fm_rehold:
+        lda f:gc_tmpn
+        tax
+        lda t0
+        sta f:gc_tmp-4,x
+        lda t0+2
+        sta f:gc_tmp-2,x
+        rts
+
+; The spec (fm_slo .. fm_shi) holds fields: rendered one level deeper
+; after the capture's end, then moved to the capture's top (CAP_END less
+; its length), where fm_spec reads it: an error's message (ex_buf, the
+; capture's start) never reaches it there. fm_sp, fm_sn = it.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+fm_expand:
+        lda f:fm_i              ; (the render goes on after)
+        pha
+        lda f:fm_e
+        pha
+        lda f:fm_depth
+        pha
+        dec a
+        sta f:fm_depth
+        lda f:fm_cv
+        pha
+        lda f:fm_slo
+        and #$7FFF
+        sta f:fm_i
+        lda f:fm_shi
+        sta f:fm_e
+        lda cap_n
+        pha
+        jsr fm_render
+        pla                     ; [A, cap_n): the spec, to the top
+        sta m0
+        lda cap_n
+        sec
+        sbc m0
+        sta m1
+        sta f:fm_sn
+        lda #CAP_END
+        sec
+        sbc m1
+        cmp cap_n
+        bcs @fits
+        jmp fm_full
+@fits:  sta f:fm_sp
+        tay
+        ldx m0
+        stx cap_n
+        M8
+@c:     lda m1
+        ora m1+1
+        beq @d
+        lda f:cap_buf,x
+        phx
+        tyx
+        sta f:cap_buf,x
+        plx
+        inx
+        iny
+        M16
+        dec m1
+        M8
+        bra @c
+@d:     M16
+        lda f:fm_sp
+        clc
+        adc #cap_buf & $FFFF
+        sta f:fm_sp
+        lda #^cap_buf
+        sta f:fm_sp+2
+        pla
+        sta f:fm_cv
+        pla
+        sta f:fm_depth
+        pla
+        sta f:fm_e
+        pla
+        sta f:fm_i
+        rts
+
+; Print t0 converted (fm_cv: !s, !r or !a; a native repr shows every
+; byte past $7F as \xNN already, so !a is !r) into the capture;
+; ValueError for another character.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+fm_conv: cmp #'s'
+        bne @r
+        jsl ts_print_value_l
+        rts
+@r:     cmp #'r'
+        beq @rep
+        cmp #'a'
+        beq @rep
+        sta f:fm_ch
+        lda #fm_mconv & $FFFF
+        jmp fm_raise
+@rep:   jsl ts_print_repr_l
+        rts
+
+; t0 = the object the field's name (fm_nlo .. fm_nhi) names, held as a
+; root (fm_hold): an argument by number ({} counts), a keyword argument
+; by name, then each .attribute and [key] in turn.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+fm_object:
+        lda f:fm_nlo            ; the first part: to . or [
+        tax
+@f:     txa
+        cmp f:fm_nhi
+        bcs @first
+        phx
+        jsr fm_chr
+        plx
+        cmp #'.'
+        beq @first
+        cmp #'['
+        beq @first
+        inx
+        bra @f
+@first: txa
+        cmp f:fm_nlo
+        beq @auto
+        lda f:fm_nlo
+        jsr fm_dnum             ; digits alone: a number
+        bcc @kw
+        pha
+        lda f:fm_mode
+        cmp #1
+        bne @man
+        lda #fm_tman & $FFFF
+        sta err_b
+        lda #fm_tauto & $FFFF
+        bra @switch
+@man:   lda #2
+        sta f:fm_mode
+        pla
+        bra @pos
+@auto:  lda f:fm_mode           ; {}: the next number
+        cmp #2
+        bne @au
+        lda #fm_tauto & $FFFF
+        sta err_b
+        lda #fm_tman & $FFFF
+@switch: sta err_n              ; ("cannot switch from A to err_b's")
+        lda #fm_mswitch & $FFFF
+        jmp fm_raise
+@au:    lda #1
+        sta f:fm_mode
+        lda f:fm_auto
+        inc a
+        sta f:fm_auto
+        dec a
+@pos:   cmp f:fm_argn
+        bcc @in
+        sta err_n
+        ldx #ec_fmtindex & $FFFF
+        jml ts_raise_fc_l
+@in:    asl a
+        asl a
+        tay
+        lda f:fm_args
+        sta p2
+        lda f:fm_args+2
+        sta p2+2
+        lda [p2],y
+        sta t0
+        iny
+        iny
+        lda [p2],y
+        sta t0+2
+        bra @got
+@kw:    jsr fm_kwarg
+@got:   txa                     ; (the rest: from X)
+        sta f:fm_nlo
+        jsr fm_hold
+; ...then each .attribute and [key] from fm_nlo.
+fm_rest: lda f:fm_nlo
+        cmp f:fm_nhi
+        bcs @x
+        jsr fm_chr
+        cmp #'.'
+        beq @attr
+        jmp fm_item
+@attr:  lda f:fm_nlo            ; .name: to . or [
+        inc a
+        sta f:fm_nlo
+        tax
+@a:     txa
+        cmp f:fm_nhi
+        bcs @aend
+        phx
+        jsr fm_chr
+        plx
+        cmp #'.'
+        beq @aend
+        cmp #'['
+        beq @aend
+        inx
+        bra @a
+@aend:  txa
+        sec
+        sbc f:fm_nlo
+        beq fm_empty
+        phx
+        pha
+        lda f:fm_nlo
+        jsr fm_p1
+        pla
+        jsl ts_intern_l
+        sta err_name
+        pla
+        sta f:fm_nlo
+        jsr fm_isinst
+        jsr ga_get
+        lda r0
+        sta t0
+        lda r0+2
+        sta t0+2
+        jsr fm_rehold
+        bra fm_rest
+@x:     rts
+fm_empty:
+        ldx #ec_fmtempty & $FFFF
+        jml ts_raise_fc_l
+
+; [key] at fm_nlo: a number when it is digits, else a str; then what
+; follows must be . or [ or the end.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+fm_item:
+        lda f:fm_nlo
+        inc a
+        sta f:fm_nlo
+        tax
+@k:     phx                     ; (to the ]: there is one)
+        txa
+        jsr fm_chr
+        plx
+        cmp #']'
+        beq @kend
+        inx
+        bra @k
+@kend:  txa
+        sec
+        sbc f:fm_nlo
+        beq fm_empty
+        phx
+        lda f:fm_nlo
+        jsr fm_dnum
+        bcc @str
+        asl a                   ; (an int cell)
+        ora #$0001
+        sta t1
+        lda #$0000
+        rol a
+        sta t1+2
+        bra @look
+@str:   txa                     ; (X: the ]'s place)
+        sec
+        sbc f:fm_nlo
+        jsr fm_substr
+        lda p0
+        sta t1
+        lda p0+2
+        sta t1+2
+@look:  lda t1
+        sta err_b
+        lda t1+2
+        sta err_b+2
+        jsr fm_isinst
+        jsl ts_type_l
+        cmp #TY_DICT
+        bne @sub
+        jsl dict_get_l
+        bra @got
+@sub:   jsl ts_subscr_l
+@got:   lda r0
+        sta t0
+        lda r0+2
+        sta t0+2
+        jsr fm_rehold
+        pla                     ; after the ]: . [ or the end
+        inc a
+        sta f:fm_nlo
+        cmp f:fm_nhi
+        bcs @ok
+        jsr fm_chr
+        cmp #'.'
+        beq @ok
+        cmp #'['
+        beq @ok
+        ldx #ec_fmtfollow & $FFFF
+        jml ts_raise_fc_l
+@ok:    jmp fm_rest
+
+; t0 an instance (or an exception of a class's own): its attribute or
+; item may run its code, so the op is redone in bytecode (U5: until then
+; the SystemError).
+; Entry A16 I16; exit A16 I16. A, Y, p2 clobbered.
+fm_isinst:
+        jsl ts_type_l
+        cmp #TY_INST
+        beq @f
+        cmp #TY_EXC
+        bne @x
+        ldy #EX_CLASS+2
+        lda [p2],y
+        bne @f
+@x:     rts
+@f:     jml ts_frame_needed
+
+; A = the number self's characters from A to X spell, carry set, when
+; they are all digits (and some); carry clear otherwise. X kept.
+; Entry A16 I16; exit A16 I16. A, Y, m0, p1 clobbered.
+fm_dnum:
+        phx
+        tay
+        txa
+        sta f:fm_lim
+        lda #$0000
+        jsr fm_p1
+        jsr fm_dec
+        bcc @no
+        sta m0
+        tya
+        cmp 1,s
+        bne @no
+        lda m0
+        plx
+        sec
+        rts
+@no:    plx
+        clc
+        rts
+
+; p1 = self's characters from A (a long pointer).
+; Entry A16 I16; exit A16 I16. A clobbered.
+fm_p1:  clc
+        adc f:fm_s
+        adc #6
+        sta p1
+        lda f:fm_s+2
+        sta p1+2
+        rts
+
+; p0 = a new str of A of self's characters from fm_nlo.
+; Entry A16 I16; exit A16 I16. A, X, Y, p1, p2 clobbered.
+fm_substr:
+        pha
+        jsl str_new_l
+        lda f:fm_nlo
+        jsr fm_p1
+        lda p0
+        clc
+        adc #6
+        sta p2
+        lda p0+2
+        sta p2+2
+        pla
+        jsl ts_copy_l
+        rts
+
+; t0 = the keyword argument self's characters fm_nlo .. X name; X kept.
+; KeyError (the name, a str) when there is none.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+fm_kwarg:
+        phx                     ; 3,s: the name's end
+        lda #$0000
+        pha                     ; 1,s: the keyword being looked at
+@k:     lda 1,s
+        cmp f:fm_kwc
+        bcs @none
+        asl a                   ; its name (a name cell, in the tuple)
+        asl a
+        adc #8
+        tay
+        lda f:fm_kwt
+        sta p2
+        lda f:fm_kwt+2
+        sta p2+2
+        lda [p2],y
+        lsr a
+        lsr a
+        asl a
+        asl a
+        tax
+        lda f:nm_entries+2,x    ; its length, then its text (bank 3)
+        sta m1
+        lda 3,s
+        sec
+        sbc f:fm_nlo
+        cmp m1
+        bne @next
+        lda f:nm_entries,x
+        sta p2
+        lda #^nm_text
+        sta p2+2
+        lda f:fm_nlo
+        jsr fm_p1
+        ldy #$0000
+@c:     cpy m1
+        beq @yes
+        lda [p1],y
+        eor [p2],y
+        and #$00FF
+        bne @next
+        iny
+        bra @c
+@next:  lda 1,s
+        inc a
+        sta 1,s
+        bra @k
+@yes:   pla                     ; its value: after the positional ones
+        clc
+        adc f:fm_kwb
+        asl a
+        asl a
+        tay
+        lda f:fm_args
+        sta p2
+        lda f:fm_args+2
+        sta p2+2
+        lda [p2],y
+        sta t0
+        iny
+        iny
+        lda [p2],y
+        sta t0+2
+        plx
+        rts
+@none:  pla
+        pla
+        sec
+        sbc f:fm_nlo
+        jsr fm_substr
+        lda p0
+        sta err_b
+        lda p0+2
+        sta err_b+2
+        ldx #e_keyerror & $FFFF
+        jml ts_raise_l
+
 ; ---- errors with the conversion in them ------------------------------------------
 
 ; Raise the message A (bank $FC), where byte 1 is the conversion
@@ -1338,7 +2071,7 @@ fm_raise:
         and #$00FF
         beq @end
         phx
-        cmp #8
+        cmp #9
         bcs @c
         asl a
         tax
@@ -1349,7 +2082,7 @@ fm_raise:
         inx
         bra @l
 @end:   jml ts_err_end_l
-@subs:  .word @ch, @type, @hex, @idx, @spec, @tch, @grp
+@subs:  .word @ch, @type, @hex, @idx, @spec, @tch, @grp, @piece
 @ch:    lda f:fm_ch
         cmp #' '
         bcc @q
@@ -1398,6 +2131,16 @@ fm_raise:
 @grp:   lda f:fm_grp
         jsl ts_putc_l
         rts
+@piece: lda err_n               ; (a piece of text in $FC; the next one
+        tax                     ; is err_b's)
+        lda err_b
+        sta err_n
+@pl:    lda $FC0000,x
+        and #$00FF
+        beq @tx
+        jsl ts_putc_l
+        inx
+        bra @pl
 @tch:   lda f:fm_ch             ; (the type: as a repr shows it)
         cmp #' '
         bcc @tx16
@@ -1420,3 +2163,18 @@ fm_minvalid: .byte "ValueError: Invalid format specifier '",5,"' for object of t
 fm_munknown: .byte "ValueError: Unknown format code '",6,"' for object of type '",2,"'",0
 fm_mobject: .byte "TypeError: unsupported format string passed to ",2,".__format__",0
 fm_marg2: .byte "TypeError: format() argument 2 must be str, not ",2,0
+fm_mconv: .byte "ValueError: Unknown conversion specifier ",1,0
+fm_mnot: .byte "ValueError: ",8," not allowed ",8,0
+fm_tsign: .byte "Sign",0
+fm_tspace: .byte "Space",0
+fm_talt: .byte "Alternate form (#)",0
+fm_teq: .byte "'=' alignment",0
+fm_tzero: .byte "Negative zero coercion (z)",0
+fm_tprec: .byte "Precision",0
+fm_tint: .byte "in integer format specifier",0
+fm_tstr: .byte "in string format specifier",0
+fm_tintc: .byte "with integer format specifier 'c'",0
+fm_msingle: .byte "ValueError: Single '",1,"' encountered in format string",0
+fm_mswitch: .byte "ValueError: cannot switch from ",8," to ",8,0
+fm_tman: .byte "manual field specification",0
+fm_tauto: .byte "automatic field numbering",0

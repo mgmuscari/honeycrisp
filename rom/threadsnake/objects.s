@@ -380,6 +380,7 @@ mt_names:
         .byte 27,"symmetric_difference_update"
         .byte 6,"strict", 4,"base", 6,"rsplit", 8,"fromkeys"
         .byte 4,"send", 5,"close", 5,"throw"
+        .byte 8,"<format>"      ; (str.format's place: its name is the builtin's, T5 U3)
 ; ...then the names gens.s's helpers use (compiled on first use, prelude.s
 ; gl_src), interned at boot so a program's names can't crowd them out
 ; (mailbox #87)
@@ -1731,12 +1732,8 @@ pr_immediate:
         sec
         sbc #C_METHOD
         tax                     ; (entry k * 4: mt_tab's)
-        lda mt_tab+1,x
-        and #$00FF
-        clc
-        adc #MT_FIRST
         phx
-        jsr ts_putname
+        jsr mu_name
         plx
         lda mt_tab,x
         and #$007F

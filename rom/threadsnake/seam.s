@@ -186,6 +186,7 @@ ts_puts_fd:
         LONG ts_str_l, ts_str           ; (format.s, exc.s: T5)
         LONG int_dec_l, int_dec
         LONG dict_get_l, dict_get
+        LONG ts_subscr_l, ts_subscr
         LONG py_agent_code_l, py_agent_code
         LONG ht_contains_l, ht_contains     ; (classes.s)
         LONG dict_set_l, dict_set
@@ -283,6 +284,7 @@ ts_truth_l:
         THUNK sxv_center, sx_center_l
         THUNK sxv_capitalize, sx_capitalize_l
         THUNK sxv_title, sx_title_l
+        THUNK sxv_format, sx_format_l   ; (format.s: T5 U3)
 
 ; bi_table's entries for pythia.s's builtins (in $FC): thunks to their
 ; long entries there. Entry A16 I16; exit A16 I16; as the builtin.
@@ -453,6 +455,7 @@ ts_truth_l:
         LONG bi_keystr_l, bi_keystr
         LONG fm_mod_l, fm_mod           ; (format.s: T5)
         LONG bi_format_l, bi_format
+        LONG sx_format_l, sx_format
         LONG dn_objattr_l, dn_objattr
         LONG dn_eqother_l, dn_eqother
         LONG dn_cmpother_l, dn_cmpother

@@ -13,6 +13,8 @@ t(format, 5, '>10.3e')
 for c in 'eEfFgG':
     t(lambda c: ('%' + c) % 5, c)
 t(lambda: '%.2f' % 42)
+t(lambda: '{:.2f}'.format(5))
+t(lambda: '{0:>8.1%}'.format(5))
 t(format, 5, '.2')
 t(format, 'a', 'f')
 # iigs: ValueError: Threadsnake has no floats: format code 'e'
@@ -31,5 +33,7 @@ t(format, 'a', 'f')
 # iigs: ValueError: Threadsnake has no floats: format code 'g'
 # iigs: ValueError: Threadsnake has no floats: format code 'G'
 # iigs: ValueError: Threadsnake has no floats: format code 'f'
+# iigs: ValueError: Threadsnake has no floats: format code 'f'
+# iigs: ValueError: Threadsnake has no floats: format code '%'
 # iigs: ValueError: Precision not allowed in integer format specifier
 # iigs: ValueError: Unknown format code 'f' for object of type 'str'
