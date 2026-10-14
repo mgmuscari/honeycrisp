@@ -3392,6 +3392,28 @@ names it would need 64K of its own until module dicts replace it.
     - `pkg.nope` as a ModuleNotFoundError worded `No module named
       'pkg.nope'`.
   - ROM: `$FD` +600.
+  - **As built:**
+    - **`<import>`** (prodos.s gl_import) looks for each part of a
+      dotted name in sys.path at the top, or in its parent's `__path__`
+      below it. A parent without one gives CPython's `No module named
+      'a.b'; 'a' is not a package`. In each directory it tries `NAME.py`,
+      then `NAME/__init__.py` (INIT.PY on the disk, U4).
+    - **`<newmod>(name, file, pkg)`:** a package also gets `__path__ =
+      [pkg]`, through md_putstr like its other keys.
+    - **A submodule** becomes its parent's attribute once its code has
+      run.
+    - **A fromlist** name the package lacks is imported as a submodule
+      first (`_handle_fromlist`). Only that submodule's own
+      ModuleNotFoundError is swallowed (its `.name`, since U6b), so
+      `from pkg import nope` stays ImportError.
+    - **ROM:** `$FE` +108 (`__path__`), `$FF` +437 (the importer's
+      source); nothing in `$FD`, whose line moved to `$FF` (#6.4).
+      Rebased onto U6b, keeping its `name=` on each raise.
+    - **RED:** `libs/package` (ModuleNotFoundError: No module named
+      'pkg', at U6), and in `libs/import_dev`, a circular pair inside a
+      package. That one gets 3.13's "partially initialized" words, which
+      reviewer #20 asked to be pinned here (at U6: `No module named
+      'circ'`).
 - **U8. `sys`, `math`, `string`.**
   - **Each is Python source in `$FD`, compiled on its first import**
     (boot doesn't pay for it), with natives where needed.

@@ -1730,6 +1730,43 @@ bi_newmod:
         sta t0+2
         jsr md_strkey
         jsr md_putstr
+        ldy #10                 ; a package: dict['__path__'] = [pkg] (U7)
+        lda [bi_args],y
+        beq @npkg
+        lda #1
+        jsr ls_new
+        jsr gc_hold             ; (the list)
+        lda p0
+        sta p1
+        lda p0+2
+        sta p1+2
+        ldy #8
+        lda [bi_args],y
+        sta t1
+        ldy #10
+        lda [bi_args],y
+        sta t1+2
+        jsr ls_append
+        jsr md_held2            ; (the module)
+        lda t3
+        sta t0
+        lda t3+2
+        sta t0+2
+        jsr mo_dict
+        jsr md_held             ; (the list: its value)
+        lda t3
+        sta t1
+        lda t3+2
+        sta t1+2
+        jsr mo_dict             ; (t3: the module's dict again)
+        lda #s_path & $FFFF
+        sta t0
+        lda #^s_path
+        sta t0+2
+        jsr md_strkey
+        jsr md_putstr
+        jsr gc_drop
+@npkg:
         lda f:md_mods           ; sys.modules[name] = it
         sta t3
         lda f:md_mods+2
@@ -1813,6 +1850,7 @@ bi_initing:
 
         .align 4                ; (cells: their low bits 00)
 s_file: NAMESTR 8, "__file__"
+s_path: NAMESTR 8, "__path__"
 s_all:  .byte "__all__"
         .align 4                ; (a cell: its low bits 00)
 s_builtins: NAMESTR 8, "builtins"

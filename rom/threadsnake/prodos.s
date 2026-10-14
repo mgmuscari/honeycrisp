@@ -762,17 +762,27 @@ gl_import:
         .byte "\t\tif m is None and full in mods:",10
         .byte "\t\t\traise ModuleNotFoundError('import of %s halted; None in sys.modules' % full, name=full)",10
         .byte "\t\tif m is None:",10
-        .byte "\t\t\tif parent is not None:",10
+        .byte "\t\t\tif parent is None:",10
+        .byte "\t\t\t\tdirs = <syspath>()",10
+        .byte "\t\t\telif hasattr(parent, '__path__'):",10
+        .byte "\t\t\t\tdirs = parent.__path__",10
+        .byte "\t\t\telse:",10
         .byte "\t\t\t\traise ModuleNotFoundError('No module named %r; %r is not a package' % (full, parent.__name__), name=full)",10
         .byte "\t\t\tsrc = None",10
-        .byte "\t\t\tfor d in <syspath>():",10
-        .byte "\t\t\t\tf = d.rstrip('/') + '/' + parts[i] + '.py'",10
+        .byte "\t\t\tfor d in dirs:",10
+        .byte "\t\t\t\tp = d.rstrip('/') + '/' + parts[i]",10
+        .byte "\t\t\t\tf = p + '.py'",10
         .byte "\t\t\t\tsrc = <tryread>(f)",10
+        .byte "\t\t\t\tpkg = None",10
+        .byte "\t\t\t\tif src is None:",10
+        .byte "\t\t\t\t\tf = p + '/__init__.py'",10
+        .byte "\t\t\t\t\tsrc = <tryread>(f)",10
+        .byte "\t\t\t\t\tpkg = p",10
         .byte "\t\t\t\tif src is not None:",10
         .byte "\t\t\t\t\tbreak",10
         .byte "\t\t\tif src is None:",10
         .byte "\t\t\t\traise ModuleNotFoundError('No module named %r' % full, name=full)",10
-        .byte "\t\t\tm = <newmod>(full, f, None)",10
+        .byte "\t\t\tm = <newmod>(full, f, pkg)",10
         .byte "\t\t\ttry:",10
         .byte "\t\t\t\texec(<compmod>(src, m), vars(m))",10
         .byte "\t\t\texcept BaseException:",10
@@ -780,6 +790,8 @@ gl_import:
         .byte "\t\t\t\t\tdel mods[full]",10
         .byte "\t\t\t\traise",10
         .byte "\t\t\t<modready>(m)",10
+        .byte "\t\t\tif parent is not None:",10
+        .byte "\t\t\t\tsetattr(parent, parts[i], m)",10
         .byte "\t\tif top is None:",10
         .byte "\t\t\ttop = m",10
         .byte "\t\tparent = m",10
@@ -789,6 +801,12 @@ gl_import:
         .byte "\t\treturn parent",10
         .byte "\tout = []",10
         .byte "\tfor n in fromlist:",10
+        .byte "\t\tif not hasattr(parent, n) and hasattr(parent, '__path__'):",10
+        .byte "\t\t\ttry:",10
+        .byte "\t\t\t\t<imp>(name + '.' + n, None, 1)",10
+        .byte "\t\t\texcept ModuleNotFoundError as e:",10
+        .byte "\t\t\t\tif e.name != name + '.' + n:",10
+        .byte "\t\t\t\t\traise",10
         .byte "\t\ttry:",10
         .byte "\t\t\tout.append(getattr(parent, n))",10
         .byte "\t\texcept AttributeError:",10
