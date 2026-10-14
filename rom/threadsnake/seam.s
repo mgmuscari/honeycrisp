@@ -457,6 +457,8 @@ ts_truth_l:
         LONG dn_nextcall_l, dn_nextcall
         LONG dn_stopnext_l, dn_stopnext
         LONG dn_truth_l, dn_truth
+        LONG dn_bwith_l, dn_bwith
+        LONG dn_wexitcall_l, dn_wexitcall
         LONG dn_item_l, dn_item
         LONG dn_lencall_l, dn_lencall
         LONG dn_boolcall_l, dn_boolcall

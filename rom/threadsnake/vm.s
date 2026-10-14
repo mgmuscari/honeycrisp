@@ -374,6 +374,7 @@ vm_ops: .word op_load_const & $FFFF, op_load_global & $FFFF
         .word op_frame_in & $FFFF, op_frame_out & $FFFF
         .word op_load_name & $FFFF, op_store_name & $FFFF   ; (classes.s)
         .word op_delete_name & $FFFF, op_load_classderef & $FFFF
+        .word op_before_with & $FFFF, op_with_exit & $FFFF
         .assert * - vm_ops = OP_COUNT * 2, "an opcode without a handler"
 
 ; A class body's names (T4 U2): the work is classes.s's.
@@ -391,6 +392,15 @@ op_load_classderef:
         bcc @cell
         jmp vm_push_r0_3
 @cell:  jmp op_load_deref       ; else the cell's
+
+; with (U16): the work is dunders.s's; each readies a frame (__enter__'s,
+; __exit__'s) or raises.
+op_before_with:
+        jsl dn_bwith_l
+        jmp vm_push
+op_with_exit:
+        jsl dn_wexitcall_l
+        jmp vm_push
 
 ; Advance vm_ip by 1, 2 or 3 and dispatch.
 vm_next1:

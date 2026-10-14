@@ -175,8 +175,11 @@ cp_stmt:
         jmp cp_class
         jmp cp_for
 @ktry:  cmp #T_KW+KW_TRY
-        bne @k3
+        bne @kwith
         jmp cp_try              ; (trys.s)
+@kwith: cmp #T_KW+KW_WITH
+        bne @k3
+        jmp cp_with             ; (trys.s)
 @k3:     cmp #T_INDENT
         bne @k4
         ldx #ec_indent & $FFFF
@@ -211,6 +214,7 @@ CP_SK_TRY  = 12
 CP_SK_EXCEPT = 14
 CP_SK_FINALLY = 16
 CP_SK_CLASS = 18
+CP_SK_WITH = 20
 
 ; Note the statement (A = CP_SK_*) whose suite comes next, on this line.
 ; Entry A16 I16; exit A16 I16.
@@ -259,7 +263,7 @@ cp_sk_names:
         .word s_sk_if & $FFFF, s_sk_elif & $FFFF, s_sk_else & $FFFF
         .word s_sk_while & $FFFF, s_sk_def & $FFFF, s_sk_for & $FFFF
         .word s_sk_try & $FFFF, s_sk_except & $FFFF, s_sk_finally & $FFFF
-        .word s_sk_class & $FFFF
+        .word s_sk_class & $FFFF, s_sk_with & $FFFF
 s_block: .byte "IndentationError: expected an indented block after ",0
 s_sk_if: .byte "'if' statement",0
 s_sk_elif: .byte "'elif' statement",0
@@ -271,6 +275,7 @@ s_sk_try: .byte "'try' statement",0
 s_sk_except: .byte "'except' statement",0
 s_sk_finally: .byte "'finally' statement",0
 s_sk_class: .byte "class definition",0
+s_sk_with: .byte "'with' statement",0
 s_online: .byte " on line ",0
 
 ; One simple statement.

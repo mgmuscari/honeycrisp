@@ -237,10 +237,18 @@ a call on line 4 of a list display begun on line 2 is line 4 there, line
 
 An exception's traceback is kept (the frames it went through, for
 Pythia's pauses), but there is no traceback type for programs yet:
-`e.__traceback__` reads None. A SyntaxError's `str()` (and its `args`)
+`e.__traceback__` reads None, and a `with`'s `__exit__` is given None
+as its third argument (U16). A SyntaxError's `str()` (and its `args`)
 is the message alone; CPython adds the file and line,
 `'(' was never closed (<string>, line 1)`. Pinned by
 `tests/threadsnake/exc_internals.py`.
+
+## A with's items in brackets are a SyntaxError
+
+`with (A() as a, B() as b):`, the bracketed form of several items (3.10
+on), is `SyntaxError: invalid syntax`. The items without the brackets
+work, and so does a bracketed expression (`with (A()) as a:`). Pinned by
+`tests/threadsnake/with_paren_dev.py`.
 
 ## SyntaxError: raised where CPython raises it, message may differ
 
@@ -495,8 +503,9 @@ under one of these lines. CPython calls the dunder in every case.
   `str.splitlines()`'s `keepends`): the SystemError, loud rather than a
   wrong answer. (A sort's `reverse=` runs in bytecode, U13.)
 - (NOPL result truth) A dunder's answer taken as a truth, when it is such
-  an instance: `__contains__`'s for `in`, and `__eq__`'s for a `!=` made
-  from it: the SystemError.
+  an instance: `__contains__`'s for `in`, `__eq__`'s for a `!=` made
+  from it, and `__exit__`'s for an exception in a `with` (U16): the
+  SystemError.
 
 Pinned by `tests/threadsnake/nopl_hash_dev.py` and
 `tests/threadsnake/nopl_truth_dev.py`.

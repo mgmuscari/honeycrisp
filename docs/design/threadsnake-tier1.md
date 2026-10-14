@@ -1597,6 +1597,36 @@ the lead.
     - `as obj.p`, with a property setter that raises.
   - RED: `with_exit.py` (Verification: `with` runs `__exit__` on an
     exception, and on return and break).
+- **U16, as built:**
+  - Two ops: BEFORE_WITH ([m] -> [exit m enter m], __enter__'s frame,
+    the plain kind leaving [exit m v]) and WITH_EXIT ([exit m prev X W]:
+    exit(m, None, None, None), or (type(X), X, None) for an exception,
+    FRK_WEXIT; `dn_wexit` swallows X when the answer is true by making
+    it [prev None False]). Both look the dunders up on the class (Python
+    functions, the dunder deviation), CPython's TypeErrors at the op
+    (__enter__ asked first, then "(missed __exit__ method)").
+    exit and m are two cells, no bound method made.
+  - trys.s `cp_with`: each item a try whose finally is WITH_EXIT, the
+    next item inside it; the region starts at the target's store, so an
+    error there reaches __exit__ (#9). Its stubs drop [exit m] before
+    going on (a return's value under ROT_THREE). The exit's code has the
+    with's line, as CPython's traceback does.
+  - cp_calllike: both ops are marked 0 with the reason written there
+    (the region starts right after BEFORE_WITH, the cleanup ends right
+    after WITH_EXIT; what their frames raise arrives at FR_IP - 1, the
+    op's own byte, and their own raises are made at the op, #10).
+  - #43: the with-unpack pin (`as (a, b)` of an instance whose
+    __iter__ raises, and of a generator that raises) calls __exit__ as
+    CPython; with gen_opcall reverted to an at-op FR_IP (no advance, no
+    REDO subtraction) it fails ("ValueError: iter raised" escapes,
+    __exit__ never runs). REDO is live.
+  - TS_BC_VERSION 5. Bracketed items are a SyntaxError (deviation).
+  - A U11 defect found by U16's torture run: NOT and the conditional
+    jumps pop x, then dn_truth looks up its __bool__ and __len__, which
+    may allocate a key's str; x wasn't held, so a collection there freed
+    it (`not Box()` with __init__ and __len__, under torture, fails at
+    86eb620 too). The two new names moved the corpus's dunder_container
+    onto it. dn_truth holds x now; pin: truth_len_fresh.py.
 - **U17. Builtin types as bases: refused (#6 Q1).**
   - `class L(list)` raises TypeError at class creation, worded as a
     deviation. So do dict, str, int, tuple, set and the like, each with a

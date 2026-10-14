@@ -1755,6 +1755,11 @@ dn_stopnext:
 ; Entry A16 I16; exit A16 I16, Z as ts_truth's (or never). Everything
 ; but the VM registers and t0 clobbered.
 dn_truth:
+        lda t0                  ; (x, popped by its op: held while its
+        sta p0                  ; dunders are looked up, which may
+        lda t0+2                ; allocate a key, U16)
+        sta p0+2
+        jsr fc_hold
         lda t0+2
         pha
         lda t0
@@ -1781,6 +1786,7 @@ dn_truth:
         sta t0
         pla
         sta t0+2
+        jsr fc_drop
         lda #$0001
         rts
 @frame: sta m0                  ; m0: the kind (NOT's; +2 for a jump)
@@ -1789,6 +1795,7 @@ dn_truth:
         sta t0
         pla
         sta t0+2
+        jsr fc_drop
         lda vm_fp+2
         beq @far
         lda [vm_ip]
@@ -2250,7 +2257,10 @@ dn_u11ret:
         lda #$0001
         sta t0
 @lp:    jmp dn_pusht0
-@item:  cpx #FRK_POP            ; gen_opcall's STORE_SUBSCR, DELETE_SUBSCR
+@item:  cpx #FRK_WEXIT          ; WITH_EXIT's (U16)
+        bne @nw
+        jmp dn_wexit
+@nw:    cpx #FRK_POP            ; gen_opcall's STORE_SUBSCR, DELETE_SUBSCR
         bne @gi                 ; on a dict (U14): nothing goes back
         clc
         rts
@@ -3272,6 +3282,250 @@ dn_unary:
         sec
         rts
 
+; ---- with (U16) ---------------------------------------------------------------
+
+; BEFORE_WITH: [m] -> [exit m enter m] and __enter__'s frame ready (the
+; plain kind: what it returns lands above [exit m]), vm_ip past the op.
+; exit and enter are m's class's __exit__ and __enter__ (Python functions,
+; a dunder's deviation), each called with m first. Without them (or m no
+; instance): CPython's TypeError, at the op (__enter__ asked first).
+; Entry A16 I16; exit A16 I16, carry set (or a raise).
+dn_bwith:
+        ldx #4
+        jsr dn_cls              ; t0 = m's class
+        bcs @cls
+        brl @nocm
+@cls:
+        lda f:cn_first
+        clc
+        adc #CN_ENTER
+        sta err_name
+        jsr cl_find             ; (t0 kept)
+        bcs @ent
+        brl @nocm
+@ent:   lda r0+2
+        pha
+        lda r0
+        pha                     ; 1,s: __enter__
+        jsr dn_code             ; (a Python function)
+        lda f:cn_first
+        clc
+        adc #CN_EXIT
+        sta err_name
+        jsr cl_find
+        bcc @noexit
+        jsr dn_code
+        lda vm_sp               ; [m] -> [exit m enter m]
+        sec
+        sbc #4
+        sta p2
+        lda vm_sp+2
+        sta p2+2
+        lda [p2]
+        ldy #4
+        sta [p2],y
+        ldy #12
+        sta [p2],y
+        ldy #2
+        lda [p2],y
+        ldy #6
+        sta [p2],y
+        ldy #14
+        sta [p2],y
+        lda r0
+        sta [p2]
+        lda r0+2
+        ldy #2
+        sta [p2],y
+        pla
+        sta r0
+        ldy #8
+        sta [p2],y
+        pla
+        sta r0+2
+        ldy #10
+        sta [p2],y
+        lda p2                  ; enter(m)
+        clc
+        adc #8
+        sta f:bi_base
+        adc #4
+        sta bi_args
+        lda p2+2
+        sta f:bi_base+2
+        sta bi_args+2
+        lda #1
+        sta bi_argc
+        lda vm_sp
+        clc
+        adc #12
+        sta vm_sp
+        jsr dn_code             ; p1: its code
+        lda #$0000
+        sta f:fr_knext
+        inc vm_ip
+        sec
+        rts
+@noexit:
+        pla
+        pla
+        ldx #ec_nocmx & $FFFF
+        bra @raise
+@nocm:  ldx #ec_nocm & $FFFF
+@raise: lda vm_sp               ; (m: err_a)
+        sec
+        sbc #4
+        sta p2
+        lda vm_sp+2
+        sta p2+2
+        lda [p2]
+        sta err_a
+        ldy #2
+        lda [p2],y
+        sta err_a+2
+        jml ts_raise_fc_l
+
+; WITH_EXIT: [exit m prev X W] -> [exit m prev X W exit m a b c] and
+; __exit__'s frame ready (FRK_WEXIT), vm_ip past the op: (a, b, c) is
+; (None, None, None), or for an exception (W True) (type(X), X, None) (its
+; traceback None: an exception's __traceback__ is, a deviation).
+; Entry A16 I16; exit A16 I16, carry set.
+dn_wexitcall:
+        lda vm_sp
+        sec
+        sbc #20
+        sta p2                  ; p2: [exit m prev X W]
+        lda vm_sp+2
+        sta p2+2
+        ldy #6                  ; exit and m again, at +20
+@c:     lda [p2],y
+        pha
+        tya
+        clc
+        adc #20
+        tay
+        pla
+        sta [p2],y
+        tya
+        sec
+        sbc #22
+        tay
+        bpl @c
+        ldx #C_NONE             ; a, b: None
+        stx t0
+        stx t1
+        stz t0+2
+        stz t1+2
+        ldy #16                 ; W True: an exception
+        lda [p2],y
+        cmp #C_TRUE
+        bne @args
+        ldy #18
+        lda [p2],y
+        bne @args
+        ldy #12                 ; X
+        lda [p2],y
+        sta t1
+        sta t2
+        ldy #14
+        lda [p2],y
+        sta t1+2
+        sta t2+2
+        ldy #EX_CLASS           ; its class
+        lda [t2],y
+        sta t0
+        ldy #EX_CLASS+2
+        lda [t2],y
+        sta t0+2
+@args:  ldy #28
+        lda t0
+        sta [p2],y
+        ldy #30
+        lda t0+2
+        sta [p2],y
+        ldy #32
+        lda t1
+        sta [p2],y
+        ldy #34
+        lda t1+2
+        sta [p2],y
+        ldy #36
+        lda #C_NONE
+        sta [p2],y
+        ldy #38
+        lda #$0000
+        sta [p2],y
+        lda p2                  ; exit(m, a, b, c)
+        clc
+        adc #20
+        sta f:bi_base
+        adc #4
+        sta bi_args
+        adc #16
+        sta vm_sp
+        lda p2+2
+        sta f:bi_base+2
+        sta bi_args+2
+        lda #4
+        sta bi_argc
+        ldy #20
+        lda [p2],y
+        sta r0
+        ldy #22
+        lda [p2],y
+        sta r0+2
+        jsr dn_code             ; p1: its code
+        lda #FRK_WEXIT
+        sta f:fr_knext
+        inc vm_ip
+        sec
+        rts
+
+; dn_ret's FRK_WEXIT (t0 = __exit__'s answer; [exit m prev X W], vm_ip
+; past WITH_EXIT): an exception (W True) is swallowed when the answer is
+; true: [exit m prev None False], and END_FINALLY goes on past the with.
+; Its truth is native (an instance's __bool__ there: the (NOPL result
+; truth) line), raised at WITH_EXIT (#10).
+; Entry A16 I16; exit A16 I16, carry clear.
+dn_wexit:
+        jsr @w
+        ldy #4
+        lda [p2],y
+        cmp #C_TRUE
+        bne @x
+        ldy #6
+        lda [p2],y
+        bne @x
+        dec vm_ip
+        jsl ts_truth_l
+        pha
+        inc vm_ip
+        pla
+        beq @x
+        jsr @w
+        lda #C_NONE
+        sta [p2]
+        ldy #4
+        lda #C_FALSE
+        sta [p2],y
+        lda #$0000
+        ldy #2
+        sta [p2],y
+        ldy #6
+        sta [p2],y
+@x:     clc
+        rts
+; p2 = X's cell ([X W] on the top).
+@w:     lda vm_sp
+        sec
+        sbc #8
+        sta p2
+        lda vm_sp+2
+        sta p2+2
+        rts
+
+ec_nocm: .byte "TypeError: '",2,"' object does not support the context manager protocol",0
+ec_nocmx: .byte "TypeError: '",2,"' object does not support the context manager protocol (missed __exit__ method)",0
 ec_dnfunc: .byte "TypeError: a dunder must be a Python function in Threadsnake",0
 ec_strret: .byte "TypeError: __str__ returned non-string (type ",2,")",0
 ec_reprret: .byte "TypeError: __repr__ returned non-string (type ",2,")",0

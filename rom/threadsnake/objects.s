@@ -186,6 +186,7 @@ cn_names:
         .byte 9,"__class__", 8,"__dict__", 8,"__self__", 8,"__func__", 3,"mro"
         .byte 13,"__classcell__", 4,"fget", 4,"fset", 4,"fdel"
         .byte 6,"getter", 6,"setter", 7,"deleter", 3,"doc"
+        .byte 9,"__enter__", 8,"__exit__"
         .byte 0
 
 ; Clear every global, then bind the builtins again (run() starts afresh).

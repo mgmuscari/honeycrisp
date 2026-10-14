@@ -31,6 +31,7 @@ op_len: .byte 3, 3, 3, 3, 3, 1, 1, 1, 1, OPL_BIN ; LOAD_CONST .. BINARY
         .byte OPL_STAREXT, 2, 3, 3, 3, 3, 1, 1, 1, 3 ; STAR_EXTEND .. SEND
         .byte 2, 1, 1, 2, 1, 4, 1, 2, 1, 1   ; RAISE .. FRAME_OUT
         .byte 3, 3, 3, 3                     ; LOAD_NAME .. LOAD_CLASSDEREF
+        .byte OPL_WITH, OPL_WITH             ; BEFORE_WITH, WITH_EXIT
         .assert * - op_len = OP_COUNT, "an opcode without its length"
         .assert OP_CALL = 17 && OP_CALL_KW = 41 && OP_CALL_METHOD = 42 && OP_CALL_METHOD_KW = 43 && OP_CALL_EX = 49, "op_len's calls (OPL_CALL: FRK_INIT's)"
         .assert OP_LOAD_METHOD = 40 && OP_STORE_ATTR = 44 && OP_DELETE_ATTR = 45, "op_len's attribute ops (OPL_ATTR: FRK_PROPM's, FRK_DROPA's)"
@@ -38,6 +39,7 @@ op_len: .byte 3, 3, 3, 3, 3, 1, 1, 1, 1, OPL_BIN ; LOAD_CONST .. BINARY
         .assert OP_SUBSCR = 25 && OP_STORE_SUBSCR = 26 && OP_DELETE_SUBSCR = 28, "op_len's subscripts (OPL_SUBSCR: dn_redirect's <hop>, U14)"
         .assert OP_BUILD_MAP = 34 && OP_BUILD_SET = 35 && OP_SET_ADD = 37 && OP_MAP_ADD = 38, "op_len's displays, comprehension adds (OPL_BUILD, OPL_ADDC: dn_redirect's <hmap>, U14b)"
         .assert OP_NOT = 12 && OP_POP_JUMP_IF_FALSE = 14 && OP_JUMP_IF_FALSE_OR_POP = 15 && OP_JUMP_IF_TRUE_OR_POP = 16, "op_len's truth ops (OPL_NOT, OPL_JUMP: FRK_TR*1's, FRK_TR*3's, #47.2)"
+        .assert OP_BEFORE_WITH = 74 && OP_WITH_EXIT = 75, "op_len's with ops (OPL_WITH: FRK_WEXIT's, U16)"
 
 ; A generator function's RETURNs become GENRETs (cp_finish): its code
 ; is known to be one only once a yield has been read.

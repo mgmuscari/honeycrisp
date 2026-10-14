@@ -607,7 +607,7 @@ CO_CONSTS  = 28             ; then: the constants (4 bytes each), the
                             ; local names (2), the qualname's (2), the free
                             ; variables (4), the cells (2), the bytecode,
                             ; the line table, the exception table
-TS_BC_VERSION = 4
+TS_BC_VERSION = 5
 CO_SPARE   = 2              ; cells a frame's stack has past its deepest
                             ; (cp_finish): a callee shifted under its
                             ; arguments (mt_call_bound, gens.s gen_opcall)
@@ -677,6 +677,7 @@ FRK_LEN    = 25             ; len(x)'s __len__ (a call)
 FRK_GETI   = 26             ; SUBSCR's __getitem__, STORE_SUBSCR's
 FRK_SETI   = 27             ; __setitem__ and DELETE_SUBSCR's __delitem__
 FRK_DELI   = 28             ; (each 1 long)
+FRK_WEXIT  = 30             ; WITH_EXIT's __exit__ (U16: dunders.s dn_wexit)
 FRK_POP    = 29             ; gen_opcall's: the op is done, what came
                             ; back is dropped (STORE_SUBSCR, DELETE_SUBSCR
                             ; on a dict, U14)
@@ -690,6 +691,7 @@ OPL_ADDC   = 2              ; SET_ADD's, MAP_ADD's (u8 d): U14b's <hmap>
                             ; (dunders.s dn_redirect's <hop>, U14)
 OPL_NOT    = 1              ; NOT's (FRK_TRB1's, FRK_TRL1's, #47.2)
 OPL_JUMP   = 3              ; the conditional jumps' (FRK_TRB3's, FRK_TRL3's)
+OPL_WITH   = 1              ; WITH_EXIT's (FRK_WEXIT's), BEFORE_WITH's
 
 ; ---- tokens ----
 T_EOF      = 0
@@ -771,6 +773,7 @@ KW_TRY     = 23
 KW_EXCEPT  = 24
 KW_FINALLY = 25
 KW_RAISE   = 26
+KW_WITH    = 27
 KW_AS      = 28
 KW_ASSERT  = 29
 KW_DEL     = 30
@@ -930,7 +933,9 @@ CN_GETTER  = 17             ; and its getter, setter, deleter
 CN_SETTER  = 18
 CN_DELETER = 19
 CN_DOCKW   = 20             ; "doc": property()'s keyword (#29.2)
-CN_N       = 21
+CN_ENTER   = 21             ; "__enter__", "__exit__" (U16: with)
+CN_EXIT    = 22
+CN_N       = 23
 ; ...then the dunders' (dunders.s dn_names, in $FC: T4 U7), from
 ; cn_first + CN_N: NotImplemented's name, the binary op families' (DF_*)
 ; __f__, then their __rf__, their __if__, then the unary ones.
@@ -1078,7 +1083,10 @@ OP_STORE_NAME = 71          ; u16 name
 OP_DELETE_NAME = 72         ; u16 name
 OP_LOAD_CLASSDEREF = 73     ; u16 free slot: the namespace's, else the
                             ; cell's (a class in a function: closures.s)
-OP_COUNT   = 74
+OP_BEFORE_WITH = 74         ; [m] -> [exit m enter(m)]: a with's start (U16)
+OP_WITH_EXIT = 75           ; [exit m prev X W] -> the same, exit(m, ...) called
+                            ; (W True: X swallowed when its answer is true)
+OP_COUNT   = 76
 FW_NORMAL  = 0              ; OP_FINALLY: [] -> [prev None False]
 FW_EXC     = 1              ; [e] -> [prev e True], e being handled
 FW_RETURN  = 2              ; [v] -> [prev v stub]
