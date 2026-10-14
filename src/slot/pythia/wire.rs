@@ -54,10 +54,49 @@ pub enum SessionEnd {
     Interrupted,
 }
 
+/// The sampling parameters a run asks for. Each is optional: unset means
+/// the provider's default, and the key isn't sent (mailbox #1, decision 3).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Params {
+    pub temperature: Option<f64>,
+    pub top_p: Option<f64>,
+    pub max_tokens: Option<u32>,
+    pub seed: Option<u64>,
+}
+
+/// The largest seed a browser's number holds exactly (2^53 - 1).
+pub const MAX_SEED: u64 = (1 << 53) - 1;
+
+impl Params {
+    /// From text, as a form or a flag gives it: blank is unset. Bounds:
+    /// temperature 0-2, top_p 0-1, max_tokens at least 1, seed 0-2^53-1.
+    pub fn parse(temperature: &str, top_p: &str, max_tokens: &str, seed: &str) -> Result<Params, String> {
+        fn real(name: &str, t: &str, hi: f64) -> Result<Option<f64>, String> {
+            let t = t.trim();
+            if t.is_empty() { return Ok(None); }
+            t.parse::<f64>().ok().filter(|v| (0.0..=hi).contains(v))
+                .map(Some).ok_or_else(|| format!("{name} must be a number from 0 to {hi}, not {t:?}"))
+        }
+        fn whole(name: &str, t: &str, lo: u64, hi: u64) -> Result<Option<u64>, String> {
+            let t = t.trim();
+            if t.is_empty() { return Ok(None); }
+            t.parse::<u64>().ok().filter(|v| (lo..=hi).contains(v))
+                .map(Some).ok_or_else(|| format!("{name} must be a whole number from {lo} to {hi}, not {t:?}"))
+        }
+        Ok(Params {
+            temperature: real("temperature", temperature, 2.0)?,
+            top_p: real("top_p", top_p, 1.0)?,
+            max_tokens: whole("max_tokens", max_tokens, 1, u32::MAX as u64)?.map(|n| n as u32),
+            seed: whole("seed", seed, 0, MAX_SEED)?,
+        })
+    }
+}
+
 /// A chat request body: optional system text, user text, and the frame
-/// as a PNG image_url part when there is one. Built on the worker thread,
-/// since PNG-encoding a frame takes milliseconds.
-pub(super) fn request_body(model: &str, max_tokens: u32, system: Option<&str>, user: &str, frame: Option<&Frame>, schema: Option<&serde_json::Value>) -> String {
+/// as a PNG image_url part when there is one, with the parameters that are
+/// set. Built off the emulation's path, since PNG-encoding a frame takes
+/// milliseconds.
+pub(super) fn request_body(model: &str, params: &Params, system: Option<&str>, user: &str, frame: Option<&Frame>, schema: Option<&serde_json::Value>) -> String {
     let content = match frame {
         None => serde_json::json!(user),
         Some((px, w, h)) => {
@@ -73,7 +112,12 @@ pub(super) fn request_body(model: &str, max_tokens: u32, system: Option<&str>, u
     let mut messages = vec![];
     if let Some(sys) = system { messages.push(serde_json::json!({ "role": "system", "content": sys })); }
     messages.push(serde_json::json!({ "role": "user", "content": content }));
-    let mut body = serde_json::json!({ "model": model, "messages": messages, "max_tokens": max_tokens, "stream": true });
+    let mut body = serde_json::json!({ "model": model, "messages": messages });
+    if let Some(t) = params.temperature { body["temperature"] = serde_json::json!(t); }
+    if let Some(p) = params.top_p { body["top_p"] = serde_json::json!(p); }
+    if let Some(n) = params.max_tokens { body["max_tokens"] = serde_json::json!(n); }
+    if let Some(s) = params.seed { body["seed"] = serde_json::json!(s); }
+    body["stream"] = serde_json::json!(true);
     let dump = std::env::var("PYTHIA_REQUEST_DUMP").ok();
     if let Some(schema) = schema {
         body["provider"] = serde_json::json!({ "require_parameters": true });
@@ -616,4 +660,54 @@ pub(super) fn add_reasoning(body: String, effort: &str) -> String {
     let mut v: serde_json::Value = serde_json::from_str(&body).expect("own JSON");
     v["reasoning"] = serde_json::json!({ "effort": effort });
     v.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn body(p: &Params) -> serde_json::Value {
+        serde_json::from_str(&request_body("m", p, None, "hi", None, None)).unwrap()
+    }
+
+    #[test]
+    fn an_unset_parameter_is_not_sent() {
+        // Decision 3: unset means the provider's default, so the key is absent.
+        let b = body(&Params::default());
+        for k in ["temperature", "top_p", "max_tokens", "seed"] {
+            assert!(b.get(k).is_none(), "{k} sent: {b}");
+        }
+        assert_eq!(b["stream"], true);
+    }
+
+    #[test]
+    fn each_set_parameter_is_sent_as_given_and_alone() {
+        let p = Params { temperature: Some(0.3), top_p: Some(0.9), max_tokens: Some(4000), seed: Some(7) };
+        let b = body(&p);
+        assert_eq!((b["temperature"].as_f64(), b["top_p"].as_f64(), b["max_tokens"].as_u64(), b["seed"].as_u64()),
+            (Some(0.3), Some(0.9), Some(4000), Some(7)));
+        assert!(request_body("m", &p, None, "hi", None, None).contains(r#""temperature":0.3,"#), "a plain decimal, not 0.30000000000000004");
+        let seed = body(&Params { seed: Some(0), ..Params::default() });
+        assert_eq!(seed["seed"], 0, "0 is a seed, not unset");
+        for k in ["temperature", "top_p", "max_tokens"] { assert!(seed.get(k).is_none(), "{k}: {seed}"); }
+        let t = body(&Params { temperature: Some(0.0), ..Params::default() });
+        assert_eq!(t["temperature"].as_f64(), Some(0.0), "0 is a temperature, not unset");
+    }
+
+    #[test]
+    fn parameters_parse_from_text_within_their_bounds() {
+        assert_eq!(Params::parse("", " ", "", ""), Ok(Params::default()), "blank is unset");
+        assert_eq!(Params::parse("0.3", "1", " 4000 ", "7"),
+            Ok(Params { temperature: Some(0.3), top_p: Some(1.0), max_tokens: Some(4000), seed: Some(7) }));
+        assert_eq!(Params::parse("", "", "", "9007199254740991").unwrap().seed, Some(9_007_199_254_740_991), "2^53-1: exact in JS");
+        for (t, p, m, s, which) in [
+            ("2.1", "", "", "", "temperature"), ("-0.1", "", "", "", "temperature"), ("NaN", "", "", "", "temperature"), ("hot", "", "", "", "temperature"),
+            ("", "1.5", "", "", "top_p"), ("", "-1", "", "", "top_p"),
+            ("", "", "0", "", "max_tokens"), ("", "", "1.5", "", "max_tokens"), ("", "", "-3", "", "max_tokens"),
+            ("", "", "", "-1", "seed"), ("", "", "", "9007199254740992", "seed"), ("", "", "", "0x10", "seed"),
+        ] {
+            let e = Params::parse(t, p, m, s).unwrap_err();
+            assert!(e.contains(which), "{which}: {e}");
+        }
+    }
 }

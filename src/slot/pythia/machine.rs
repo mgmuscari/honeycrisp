@@ -117,7 +117,8 @@ pub struct Config {
     /// History context from earlier sessions.
     pub context: String,
     pub max_steps: usize,
-    pub max_tokens: u32,
+    /// The run's max_tokens, if it sets one (for the panel's note).
+    pub max_tokens: Option<u32>,
     /// `type` takes lines, each entered with RETURN; `wait` is offered.
     pub line_mode: bool,
     /// Offer peek and poke.
@@ -430,7 +431,8 @@ impl Machine {
         eprintln!("[pythia] raw: {}", reply.chars().take(600).collect::<String>().replace('\n', " "));
         if reply.trim().is_empty() {
             // The whole budget went to thinking. Ask again, not give up.
-            env.panel(Kind::Problem, format!("no answer within max_tokens {}; asking again", cfg.max_tokens));
+            let limit = cfg.max_tokens.map_or("the provider's max_tokens".to_string(), |n| format!("max_tokens {n}"));
+            env.panel(Kind::Problem, format!("no answer within {limit}; asking again"));
             self.history.note("(your last turn ran out of tokens while thinking without answering; decide sooner: think briefly, then give one action)");
             self.retries += 1;
             return Ok(Flow::Again(format!("retry {}: no answer", self.retries)));
@@ -715,7 +717,7 @@ mod tests {
     }
 
     fn cfg() -> Config {
-        Config { goal: "show system information".into(), max_steps: 8, max_tokens: 100, line_mode: true, ..Config::default() }
+        Config { goal: "show system information".into(), max_steps: 8, max_tokens: Some(100), line_mode: true, ..Config::default() }
     }
 
     fn path(m: &Machine) -> Vec<(State, State)> {

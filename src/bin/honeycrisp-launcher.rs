@@ -49,8 +49,16 @@ struct AgentSettings {
     model: String,
     key_var: String,
     reasoning: String,
-    max_tokens: u32,
+    /// Tokens per model call; None: the provider's default (not sent).
+    max_tokens: Option<u32>,
     steps: usize,
+    /// Sampling parameters; None: the provider's default (not sent).
+    #[serde(default)]
+    temperature: Option<f64>,
+    #[serde(default)]
+    top_p: Option<f64>,
+    #[serde(default)]
+    seed: Option<u64>,
     /// The agent may revise its own goal.
     #[serde(default)]
     revise: bool,
@@ -84,8 +92,8 @@ impl AgentSettings {
         AgentSettings {
             goal, input: AgentInput::Applesoft, dma: false, notes: None,
             endpoint: LMSTUDIO.0.into(), model: LMSTUDIO.1.into(), key_var: String::new(),
-            reasoning: String::new(), max_tokens: 4000, steps: 40, revise: false, debug: false, user_name: default_user_name(),
-            log_dir: default_log_dir(),
+            reasoning: String::new(), max_tokens: Some(4000), steps: 40, revise: false, debug: false, user_name: default_user_name(),
+            log_dir: default_log_dir(), temperature: None, top_p: None, seed: None,
         }
     }
 }
@@ -124,10 +132,15 @@ fn agent_launch(a: &AgentSettings, tokens: &str) -> Result<(Vec<String>, Vec<(St
     if a.revise { args.push("--agent-revise".into()); }
     if let Some(n) = &a.notes { args.push("--agent-notes".into()); args.push(n.clone()); }
     if let Some(d) = a.log_dir.as_deref().filter(|d| !d.trim().is_empty()) { args.extend(["--agent-log".to_string(), d.to_string()]); }
+    // Unset parameters aren't sent; max_tokens, which the CLI defaults to
+    // 4000, is unset by saying so.
+    if let Some(t) = a.temperature { args.extend(["--agent-temperature".to_string(), t.to_string()]); }
+    if let Some(p) = a.top_p { args.extend(["--agent-top-p".to_string(), p.to_string()]); }
+    args.extend(["--agent-max-tokens".to_string(), a.max_tokens.map_or("default".to_string(), |n| n.to_string())]);
+    if let Some(s) = a.seed { args.extend(["--agent-seed".to_string(), s.to_string()]); }
     let mut env = vec![
         ("PYTHIA_URL".to_string(), a.endpoint.clone()),
         ("PYTHIA_MODEL".to_string(), a.model.clone()),
-        ("PYTHIA_MAX_TOKENS".to_string(), a.max_tokens.to_string()),
     ];
     if !a.reasoning.is_empty() { env.push(("PYTHIA_REASONING".into(), a.reasoning.clone())); }
     if !a.key_var.is_empty() {
@@ -135,6 +148,21 @@ fn agent_launch(a: &AgentSettings, tokens: &str) -> Result<(Vec<String>, Vec<(St
         env.push(("PYTHIA_API_KEY".into(), key));
     }
     Ok((args, env))
+}
+
+/// A parameter that may be left to the provider: a check box, and the
+/// value's editor while it's on. True when either changed.
+fn optional<T: Copy>(ui: &mut egui::Ui, v: &mut Option<T>, on: T, edit: impl FnOnce(&mut egui::Ui, &mut T) -> egui::Response) -> bool {
+    ui.horizontal(|ui| {
+        let mut set = v.is_some();
+        let mut changed = ui.checkbox(&mut set, "").on_hover_text("Off: the provider's default (not sent).").changed();
+        if changed { *v = set.then_some(on); }
+        match v {
+            Some(x) => changed |= edit(ui, x).changed(),
+            None => { ui.weak("provider default"); }
+        }
+        changed
+    }).inner
 }
 
 fn tokens_file() -> String {
@@ -922,8 +950,18 @@ impl App {
                             }
                         });
                     ui.end_row();
+                    // Each parameter: off is the provider's default, and isn't sent.
                     ui.label("Max tokens / step");
-                    if ui.add(egui::DragValue::new(&mut a.max_tokens).range(500..=128000).speed(500)).changed() { changed = true; }
+                    if optional(ui, &mut a.max_tokens, 4000, |ui, v| ui.add(egui::DragValue::new(v).range(1..=128000).speed(500))) { changed = true; }
+                    ui.end_row();
+                    ui.label("Temperature");
+                    if optional(ui, &mut a.temperature, 0.7, |ui, v| ui.add(egui::DragValue::new(v).range(0.0..=2.0).speed(0.05).max_decimals(2))) { changed = true; }
+                    ui.end_row();
+                    ui.label("Top P");
+                    if optional(ui, &mut a.top_p, 0.9, |ui, v| ui.add(egui::DragValue::new(v).range(0.0..=1.0).speed(0.01).max_decimals(2))) { changed = true; }
+                    ui.end_row();
+                    ui.label("Seed");
+                    if optional(ui, &mut a.seed, 0, |ui, v| ui.add(egui::DragValue::new(v).range(0..=honeycrisp::slot::pythia::wire::MAX_SEED))) { changed = true; }
                     ui.end_row();
                     ui.label("Step limit");
                     if ui.add(egui::DragValue::new(&mut a.steps).range(1..=5000).speed(10)).changed() { changed = true; }
@@ -1028,15 +1066,16 @@ mod tests {
             goal: "write an OS".into(), input: AgentInput::Keyboard, dma: true,
             notes: Some("/n/palimpsest.txt".into()), endpoint: "https://openrouter.ai/api/v1".into(),
             model: "deepseek/deepseek-v4.1-flash".into(), key_var: "OPENROUTER_TOKEN".into(),
-            reasoning: "medium".into(), max_tokens: 32000, steps: 400, revise: true, debug: false, user_name: default_user_name(), log_dir: None,
+            reasoning: "medium".into(), max_tokens: Some(32000), steps: 400, revise: true, debug: false, user_name: default_user_name(), log_dir: None,
+            temperature: None, top_p: None, seed: None,
         };
         let (args, env) = agent_launch(&a, "OPENROUTER_TOKEN=sk-or-secret\n").unwrap();
-        assert_eq!(args, ["--agent", "write an OS", "--agent-steps", "400", "--agent-user", "User", "--agent-keyboard", "--agent-dma", "--agent-revise", "--agent-notes", "/n/palimpsest.txt"]);
+        assert_eq!(args, ["--agent", "write an OS", "--agent-steps", "400", "--agent-user", "User", "--agent-keyboard", "--agent-dma", "--agent-revise", "--agent-notes", "/n/palimpsest.txt", "--agent-max-tokens", "32000"]);
         let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
         assert_eq!(get("PYTHIA_URL"), Some("https://openrouter.ai/api/v1"));
         assert_eq!(get("PYTHIA_MODEL"), Some("deepseek/deepseek-v4.1-flash"));
         assert_eq!(get("PYTHIA_REASONING"), Some("medium"));
-        assert_eq!(get("PYTHIA_MAX_TOKENS"), Some("32000"));
+        assert_eq!(get("PYTHIA_MAX_TOKENS"), None, "a flag now, beside the other three");
         assert_eq!(get("PYTHIA_API_KEY"), Some("sk-or-secret"));
         assert!(!args.iter().any(|a| a.contains("secret")), "the key is never an argument");
         // A named key that isn't in ~/.tokens is an error, not a silent no-key run.
@@ -1047,6 +1086,23 @@ mod tests {
         assert!(!args.contains(&"--agent-revise".to_string()));
         assert!(!args.contains(&"--agent-keyboard".to_string()) && !args.contains(&"--agent-dma".to_string()));
         assert!(!env.iter().any(|(n, _)| n == "PYTHIA_API_KEY" || n == "PYTHIA_REASONING"));
+    }
+
+    #[test]
+    fn the_four_parameters_become_flags_and_unset_ones_stay_the_providers() {
+        let a = AgentSettings::new("g".into());
+        assert_eq!((a.temperature, a.top_p, a.max_tokens, a.seed), (None, None, Some(4000), None), "new settings: 4000, as before");
+        let flags = |a: &AgentSettings| agent_launch(a, "").unwrap().0.into_iter().skip_while(|f| !f.starts_with("--agent-temperature") && !f.starts_with("--agent-top-p") && !f.starts_with("--agent-max-tokens") && !f.starts_with("--agent-seed")).collect::<Vec<_>>();
+        assert_eq!(flags(&a), ["--agent-max-tokens", "4000"]);
+        let all = AgentSettings { temperature: Some(0.3), top_p: Some(0.9), max_tokens: None, seed: Some(7), ..AgentSettings::new("g".into()) };
+        assert_eq!(flags(&all), ["--agent-temperature", "0.3", "--agent-top-p", "0.9", "--agent-max-tokens", "default", "--agent-seed", "7"],
+            "max_tokens off: the provider's, said explicitly (the CLI's own default is 4000)");
+        // Saved before the parameters existed: they load unset, max_tokens kept.
+        let old = r#"{"goal":"g","input":"Palimpsest","dma":false,"notes":null,"endpoint":"e","model":"m","key_var":"","reasoning":"","max_tokens":1,"steps":1}"#;
+        let o: AgentSettings = serde_json::from_str(old).unwrap();
+        assert_eq!((o.temperature, o.top_p, o.max_tokens, o.seed), (None, None, Some(1), None));
+        let back: AgentSettings = serde_json::from_str(&serde_json::to_string(&all).unwrap()).unwrap();
+        assert_eq!((back.temperature, back.max_tokens, back.seed), (Some(0.3), None, Some(7)), "off survives a save");
     }
 
     #[test]

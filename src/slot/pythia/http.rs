@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use super::backend::{Backend, Event, Request};
 use super::wire::*;
-pub use super::wire::{Interjections, Pointer, SessionEnd, TakeOver, PICTURE_X, PICTURE_Y, SHOT_H, SHOT_W};
+pub use super::wire::{Interjections, Params, Pointer, SessionEnd, TakeOver, PICTURE_X, PICTURE_Y, SHOT_H, SHOT_W};
 use super::machine::{Config, Env, Machine, State, Verdict};
 use super::profile::{Applesoft, Keyboard};
 #[cfg(test)]
@@ -27,7 +27,7 @@ pub const MAX_TOKENS: u32 = 2000;
 pub const MAX_STEPS: usize = 8;
 struct Job {
     model: String,
-    max_tokens: u32,
+    params: Params,
     max_steps: usize,
     listing: bool,
     line_mode: bool,
@@ -102,7 +102,7 @@ fn note(sh: &Shared, kind: crate::agent_panel::Kind, text: impl Into<String>) {
 
 pub struct Http {
     model: String,
-    max_tokens: u32,
+    params: Params,
     prompt: Vec<u8>,
     /// History context from the card, prepended to the next prompt.
     context: Vec<u8>,
@@ -168,7 +168,7 @@ impl Http {
         });
         Http {
             model: model.to_string(),
-            max_tokens: MAX_TOKENS,
+            params: Params { max_tokens: Some(MAX_TOKENS), ..Params::default() },
             prompt: Vec::new(),
             context: Vec::new(),
             max_steps: MAX_STEPS,
@@ -202,7 +202,13 @@ impl Http {
     /// Token budget per request. A reasoning model spends it on thinking
     /// first; too small and `content` comes back empty.
     pub fn with_max_tokens(mut self, n: u32) -> Self {
-        self.max_tokens = n;
+        self.params.max_tokens = Some(n);
+        self
+    }
+
+    /// The sampling parameters, all four (unset ones aren't sent).
+    pub fn with_params(mut self, p: Params) -> Self {
+        self.params = p;
         self
     }
 
@@ -311,7 +317,7 @@ impl Http {
         // Through the card: the guest's bytes, as every one is (mailbox #32).
         let prompt = super::guest_lines(&std::mem::take(&mut self.prompt));
         let context = super::guest_lines(&std::mem::take(&mut self.context));
-        let _ = self.jobs.send(Job { model: self.model.clone(), max_tokens: self.max_tokens, max_steps: self.max_steps, listing: self.listing, line_mode: self.line_mode || self.listing, dma: self.dma, notes: self.notes.clone(), api_key: self.api_key.clone(), reasoning: self.reasoning.clone(), prompt, context, agent, revise: self.revise, palimpsest: self.palimpsest, user: self.user.clone(), log_dir: self.log_dir.clone(), cancel: self.cancel.clone(), generation: self.generation });
+        let _ = self.jobs.send(Job { model: self.model.clone(), params: self.params, max_steps: self.max_steps, listing: self.listing, line_mode: self.line_mode || self.listing, dma: self.dma, notes: self.notes.clone(), api_key: self.api_key.clone(), reasoning: self.reasoning.clone(), prompt, context, agent, revise: self.revise, palimpsest: self.palimpsest, user: self.user.clone(), log_dir: self.log_dir.clone(), cancel: self.cancel.clone(), generation: self.generation });
     }
 }
 
@@ -424,7 +430,7 @@ fn latest(sh: &Shared) -> Option<Frame> {
 fn chat(url: &str, job: &Job, sh: &Shared, tx: &Out) -> Result<(), String> {
     want_fresh(sh, &job.cancel);
     let user = if job.context.is_empty() { job.prompt.clone() } else { format!("{}\n{}", job.context, job.prompt) };
-    let body = request_body(&job.model, job.max_tokens, None, &user, latest(sh).as_ref(), None);
+    let body = request_body(&job.model, &job.params, None, &user, latest(sh).as_ref(), None);
     stream(url, &job.api_key, &body, &job.cancel, &mut |c, _r| { tx.send(Event::Tokens { text: chat_bytes(c), last: false }); })?;
     if !job.cancel.load(Ordering::Relaxed) {
         tx.send(Event::Tokens { text: Vec::new(), last: true });
@@ -462,7 +468,7 @@ Rewrite the earlier summary plus the new steps into one concise summary (at most
 of what matters for the goal: what has been learned (places, items, facts, errors), what worked \
 and what did not, and the current situation. Plain text, no preamble.";
     let user = format!("Goal: {goal}\n\nEarlier summary and new steps:\n{old}");
-    let body = request_body(&job.model, job.max_tokens, Some(SYSTEM), &user, None, None);
+    let body = request_body(&job.model, &job.params, Some(SYSTEM), &user, None, None);
     let (mut content, mut reasoning) = (String::new(), String::new());
     stream(url, &job.api_key, &body, &job.cancel, &mut |c, r| { content.push_str(c); reasoning.push_str(r); })?;
     if content.trim().is_empty() { return Err("empty summary".into()); }
@@ -498,7 +504,7 @@ impl Env for HttpEnv<'_> {
 
     fn complete(&mut self, system: &str, user: &str, frame: Option<&Frame>, schema: &serde_json::Value) -> Result<(String, String), String> {
         let job = self.job;
-        let body = add_reasoning(request_body(&job.model, job.max_tokens, Some(system), user, frame, Some(schema)), &job.reasoning);
+        let body = add_reasoning(request_body(&job.model, &job.params, Some(system), user, frame, Some(schema)), &job.reasoning);
         let (mut content, mut reasoning) = (String::new(), String::new());
         stream(self.url, &job.api_key, &body, &job.cancel, &mut |c, r| { content.push_str(c); reasoning.push_str(r); })?;
         Ok((content, reasoning))
@@ -554,7 +560,7 @@ fn await_verdict(results: &Receiver<(u8, u8, Vec<u8>)>, cancelled: &dyn Fn() -> 
 /// decide.
 fn agent(url: &str, job: &Job, sh: &Shared, tx: &Out, results: &Receiver<(u8, u8, Vec<u8>)>) -> Result<(), String> {
     let cfg = Config {
-        goal: job.prompt.clone(), context: job.context.clone(), max_steps: job.max_steps, max_tokens: job.max_tokens,
+        goal: job.prompt.clone(), context: job.context.clone(), max_steps: job.max_steps, max_tokens: job.params.max_tokens,
         line_mode: job.line_mode, dma: job.dma, revise: job.revise, notes: job.notes.clone(), user: job.user.clone(),
     };
     let target = if job.palimpsest { "palimpsest" } else if job.listing { "applesoft" } else { "keyboard" };
@@ -797,7 +803,7 @@ mod tests {
 
     #[test]
     fn a_reasoning_effort_is_sent_when_set() {
-        let body = request_body("m", 1, None, "u", None, None);
+        let body = request_body("m", &Params { max_tokens: Some(1), ..Params::default() }, None, "u", None, None);
         let v: serde_json::Value = serde_json::from_str(&add_reasoning(body.clone(), "high")).unwrap();
         assert_eq!(v["reasoning"]["effort"], "high");
         assert_eq!(add_reasoning(body.clone(), ""), body, "unset: unchanged");
@@ -858,11 +864,11 @@ mod tests {
 
     #[test]
     fn agent_requests_use_a_strict_json_schema() {
-        let body: serde_json::Value = serde_json::from_str(&request_body("m", 100, Some("sys"), "u", None, Some(&action_schema(false)))).unwrap();
+        let body: serde_json::Value = serde_json::from_str(&request_body("m", &Params { max_tokens: Some(100), ..Params::default() }, Some("sys"), "u", None, Some(&action_schema(false)))).unwrap();
         let rf = &body["response_format"];
         assert_eq!(rf["type"], "json_schema");
         assert_eq!(rf["json_schema"]["strict"], true);
-        let plain: serde_json::Value = serde_json::from_str(&request_body("m", 100, None, "u", None, None)).unwrap();
+        let plain: serde_json::Value = serde_json::from_str(&request_body("m", &Params { max_tokens: Some(100), ..Params::default() }, None, "u", None, None)).unwrap();
         assert!(plain.get("response_format").is_none(), "plain GENERATE stays unconstrained");
         // OpenRouter: only providers that enforce the schema. Some accept
         // response_format but don't constrain, and the model invents a
@@ -898,7 +904,7 @@ mod tests {
     #[test]
     fn the_system_prompt_is_one_core_plus_what_this_run_offers() {
         let job = |listing, line_mode, dma, notes: &str| Job {
-            model: "m".into(), max_tokens: 1, max_steps: 1, listing, line_mode, dma, notes: notes.into(), api_key: String::new(), reasoning: String::new(),
+            model: "m".into(), params: Params { max_tokens: Some(1), ..Params::default() }, max_steps: 1, listing, line_mode, dma, notes: notes.into(), api_key: String::new(), reasoning: String::new(),
             prompt: String::new(), context: String::new(), agent: true, revise: false, palimpsest: false, user: String::new(), log_dir: None, cancel: Arc::default(), generation: 1,
         };
         let plain = system_prompt(&job(false, true, false, ""));
@@ -1124,7 +1130,7 @@ mod tests {
     #[test]
     fn kill_while_awaiting_a_verdict_is_seen_within_one_poll() {
         let job = Job {
-            model: "m".into(), max_tokens: 1, max_steps: 1, listing: false, line_mode: false, dma: false, notes: String::new(), api_key: String::new(),
+            model: "m".into(), params: Params { max_tokens: Some(1), ..Params::default() }, max_steps: 1, listing: false, line_mode: false, dma: false, notes: String::new(), api_key: String::new(),
             reasoning: String::new(), prompt: String::new(), context: String::new(), agent: true, revise: false, palimpsest: false, user: String::new(), log_dir: None, cancel: Arc::default(), generation: 1,
         };
         let sh = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default(), end: Arc::default(), busy: Arc::default(), pause: Arc::default(), said: Interjections::default(), take_over: TakeOver::default() };

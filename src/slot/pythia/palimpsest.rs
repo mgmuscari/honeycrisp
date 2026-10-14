@@ -676,7 +676,7 @@ mod tests {
 
     fn session(replies: &[String]) -> (Machine, Driver) {
         let mut env = Driver { replies: replies.iter().cloned().collect(), ..Driver::default() };
-        let mut m = Machine::new(Config { goal: "work it out".into(), max_steps: 10, max_tokens: 100, ..Config::default() });
+        let mut m = Machine::new(Config { goal: "work it out".into(), max_steps: 10, max_tokens: Some(100), ..Config::default() });
         assert_eq!(m.run(&mut env, &mut Palimpsest::new(true)), Ok(()));
         (m, env)
     }
@@ -832,7 +832,7 @@ mod tests {
         // F6 on a type (b) pause: the pause is open before the first look.
         let mut env = Driver { replies: [reply("frames", &[]), reply("done", &["It is a zero."])].into_iter().collect(), ..Driver::default() };
         env.pause = Some(FramesResult { trigger: trigger::UNCAUGHT, ..zero_division() });
-        let mut m = Machine::new(Config { goal: "why?".into(), max_steps: 4, max_tokens: 100, ..Config::default() });
+        let mut m = Machine::new(Config { goal: "why?".into(), max_steps: 4, max_tokens: Some(100), ..Config::default() });
         assert_eq!(m.run(&mut env, &mut Palimpsest::new(false)), Ok(()));
         assert!(env.asked[0].contains("Paused: ZeroDivisionError: division by zero in f, line 3 (2 frames)"), "{}", env.asked[0]);
         assert!(env.asked[1].contains("opened by an error the user's program didn't catch"), "{}", env.asked[1]);
@@ -876,7 +876,7 @@ mod tests {
     fn continue_resumes_a_breakpoint_and_is_refused_elsewhere() {
         let mut env = Driver { replies: [reply("continue", &[]), reply("done", &["It went on."])].into_iter().collect(), ..Driver::default() };
         env.pause = Some(FramesResult { trigger: trigger::BREAKPOINT, class: vec![], message: vec![], ..zero_division() });
-        let mut m = Machine::new(Config { goal: "go on".into(), max_steps: 4, max_tokens: 100, ..Config::default() });
+        let mut m = Machine::new(Config { goal: "go on".into(), max_steps: 4, max_tokens: Some(100), ..Config::default() });
         assert_eq!(m.run(&mut env, &mut Palimpsest::new(false)), Ok(()));
         assert!(env.asked[0].contains("Paused: breakpoint() in f, line 3 (2 frames)"), "{}", env.asked[0]);
         // Steering a (b) or (c) pause ends the session (mailbox #15).
@@ -894,7 +894,7 @@ mod tests {
         // terminal.
         let mut env = Driver { replies: [reply("unwind", &[]), reply("done", &["never asked"])].into_iter().collect(), ..Driver::default() };
         env.pause = Some(FramesResult { trigger: trigger::UNCAUGHT, ..zero_division() });
-        let mut m = Machine::new(Config { goal: "why?".into(), max_steps: 4, max_tokens: 100, ..Config::default() });
+        let mut m = Machine::new(Config { goal: "why?".into(), max_steps: 4, max_tokens: Some(100), ..Config::default() });
         assert_eq!(m.run(&mut env, &mut Palimpsest::new(false)), Ok(()));
         assert_eq!(m.state, State::Done);
         assert_eq!(env.asked.len(), 1, "one model call, before the steer");
@@ -1059,7 +1059,7 @@ is not defined; the pause is still open"), "{}", a[2]);
         // Mailbox #62: at a breakpoint there's no exception to steer with.
         let mut env = Driver { replies: [reply("return", &["0", "1"]), reply("retry", &["0"]), reply("done", &["Both were refused."])].into_iter().collect(), ..Driver::default() };
         env.pause = Some(FramesResult { trigger: trigger::BREAKPOINT, class: vec![], message: vec![], ..zero_division() });
-        let mut m = Machine::new(Config { goal: "steer".into(), max_steps: 5, max_tokens: 100, ..Config::default() });
+        let mut m = Machine::new(Config { goal: "steer".into(), max_steps: 5, max_tokens: Some(100), ..Config::default() });
         assert_eq!(m.run(&mut env, &mut Palimpsest::new(false)), Ok(()));
         assert!(env.asked[1].contains("return 0 1: not offered here: not at a breakpoint: use continue"), "{}", env.asked[1]);
         assert!(env.asked[2].contains("retry 0: not offered here: not at a breakpoint: use continue"), "{}", env.asked[2]);
