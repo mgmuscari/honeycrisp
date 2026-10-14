@@ -448,6 +448,9 @@ cl_putmod:
         sta t0+2
         jsr fc_str_t0
         bcc @x
+        lda #s_mbuiltins & $FFFF ; (nothing for 'builtins', as CPython's
+        jsr cl_str8             ; type repr: T6a U6b)
+        bcs @x
         jsl ts_print_value_l
         lda #'.'
         jsl ts_putc_l
@@ -456,6 +459,35 @@ cl_putmod:
         pla
         sta t0+2
         rts
+
+; Carry set when the str t0 is the 8 characters at A (in $FC). t0 kept.
+; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
+cl_str8:
+        tax
+        lda t0
+        sta p2
+        lda t0+2
+        sta p2+2
+        ldy #4
+        lda [p2],y
+        cmp #8
+        bne @no
+        ldy #6
+@c:     lda [p2],y
+        cmp f:$FC0000,x
+        bne @no
+        inx
+        inx
+        iny
+        iny
+        cpy #14
+        bne @c
+        sec
+        rts
+@no:    clc
+        rts
+s_mbuiltins: .byte "builtins"
+s_mmain: .byte "__main__"
 
 ; The class t1's namespace's __classcell__ (a cell, compiler.s
 ; cp_class_cell) gets the class, and leaves the namespace, as CPython's
@@ -1329,13 +1361,12 @@ bi_type3:
         sta t0+2
         jsr cl_dget
         bcs @has
-        lda f:cn_first          ; t2 = '__main__'
-        clc
-        adc #CN_MAIN
-        jsl nm_str_l
-        lda p0
+        jsl md_modname_l        ; t2 = the caller's module's __name__ (T6a
+        lda r0                  ; U6b: 'builtins' when it has none)
+        sta p0
         sta t2
-        lda p0+2
+        lda r0+2
+        sta p0+2
         sta t2+2
         jsr fc_hold
         lda #2

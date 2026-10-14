@@ -39,7 +39,10 @@ bt_get: pha
         asl a
         adc #C_EXC
         bra @yes
-@nex:   lda f:cn_first
+@nex:   lda f:nm_xname          ; __name__: 'builtins', as CPython's
+        cmp 1,s                 ; __builtins__ has it (a dict exec runs
+        beq @bname              ; in without one: T6a U6b, #26)
+        lda f:cn_first
         clc
         adc #DN_NOTIMPL
         cmp 1,s
@@ -53,6 +56,28 @@ bt_get: pha
 @no:    pla
         clc
         rts
+@bname: lda #s_builtins & $FFFF
+        sta r0
+        lda #^s_builtins
+        sta r0+2
+        pla
+        sec
+        rts
+
+; r0 = the running code's module's __name__ (its dict's), or 'builtins'
+; when it has none: type()'s __module__, as a class body's (T6a U6b).
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+md_modname:
+        jsr gl_dict
+        lda f:nm_xname
+        jsr gl_key
+        jsr gl_find
+        bcs @x
+        lda #s_builtins & $FFFF
+        sta r0
+        lda #^s_builtins
+        sta r0+2
+@x:     rts
 
 ; ---- globals --------------------------------------------------------------
 
@@ -1393,13 +1418,57 @@ bi_impstar:
         inc a
         bra @e
 @end:   pla
-        bra @x
-@all:   lda r0                  ; __all__: a list or tuple of strs
-        sta p0
+        brl @x
+@all:   lda r0                  ; __all__, read by index as 3.13 does
+        sta p0                  ; (#24): a list or tuple; a str, each
+        lda r0+2                ; character a name; an empty range; any
+        sta p0+2                ; other a TypeError (an instance with a
+        jsr gc_hold             ; __getitem__ too: a deviation)
         lda r0+2
-        sta p0+2
-        jsr gc_hold
-        lda #$0000
+        beq @noidx              ; (an int, None, a bool)
+        lda r0
+        bit #$0003
+        bne @noidx
+        lda [r0]
+        and #$00FF
+        cmp #TY_LIST
+        beq @seq
+        cmp #TY_TUPLE
+        beq @seq
+        cmp #TY_STR
+        bne @nstr
+        brl @str
+@nstr:  cmp #TY_DICT
+        beq @dict
+        cmp #TY_RANGE
+        bne @noidx
+        lda r0                  ; a range: its items are ints
+        sta p2
+        lda r0+2
+        sta p2+2
+        jsr rg_len
+        lda m0
+        ora m0+2
+        beq @aend0
+        ldy #4                  ; (its first)
+        lda [p2],y
+        sta t0
+        ldy #6
+        lda [p2],y
+        sta t0+2
+        brl @item
+@aend0: jsr gc_drop
+        brl @x
+@noidx: jsr md_held
+        lda t3
+        sta err_a
+        lda t3+2
+        sta err_a+2
+        ldx #e_allidx & $FFFF
+        jmp ts_raise
+@dict:  ldx #e_alldict & $FFFF
+        jmp ts_raise
+@seq:   lda #$0000
 @a:     pha                     ; (1,s: the next)
         jsr md_held             ; (t3: __all__)
         jsr sq_cells_t3         ; p2: its cells, A: how many
@@ -1417,12 +1486,14 @@ bi_impstar:
         lda [p2],y
         sta t0+2
         jsr str_t0
-        bcc @anext              ; (CPython: a TypeError; here passed by)
-        jsr md_held2            ; (t3: the module's dict)
+        bcs @aname
+        brl @item               ; (CPython's TypeError)
+@aname: jsr md_held2            ; (t3: the module's dict)
         jsr md_strkey
         jsr gl_find
-        bcc @nope
-        lda r0
+        bcs @have
+        brl @nope
+@have:  lda r0
         sta t1
         lda r0+2
         sta t1+2
@@ -1437,6 +1508,94 @@ bi_impstar:
         sta r0
         stz r0+2
         rts
+@str:   jsr md_held             ; a str: a tuple of its characters, each a
+        ldy #4                  ; str, read as one (it takes the str's
+        lda [t3],y              ; hold)
+        pha                     ; (1,s: how many)
+        jsr tp_new
+        lda 1,s
+        asl a
+        asl a
+        clc
+        adc #8
+        tay
+@tz:    cpy #8                  ; (None in each, before anything allocates)
+        beq @th
+        dey
+        dey
+        lda #$0000
+        sta [p0],y
+        dey
+        dey
+        lda #C_NONE
+        sta [p0],y
+        bra @tz
+@th:    jsr gc_hold
+        lda #$0000
+@tc:    cmp 1,s
+        bcs @tdone
+        pha                     ; (1,s: which; 3,s: how many)
+        jsr md_held2            ; (t3: the str)
+        lda 1,s
+        clc
+        adc #6
+        tay
+        lda [t3],y
+        jsr str_char
+        jsr md_held             ; (t3: the tuple)
+        lda 1,s
+        asl a
+        asl a
+        clc
+        adc #8
+        tay
+        lda r0
+        sta [t3],y
+        iny
+        iny
+        lda r0+2
+        sta [t3],y
+        pla
+        inc a
+        bra @tc
+@tdone: pla
+        jsr md_held             ; the tuple in the str's hold
+        lda f:gc_tmpn
+        tax
+        lda t3
+        sta f:gc_tmp-8,x
+        lda t3+2
+        sta f:gc_tmp-6,x
+        jsr gc_drop
+        brl @seq
+@item:  lda t0                  ; an item that isn't a str: TypeError:
+        sta err_a               ; Item in m.__all__ must be str, not int
+        lda t0+2
+        sta err_a+2
+        jsr bi_arg0             ; (the module's name)
+        lda t0
+        sta p2
+        lda t0+2
+        sta p2+2
+        ldy #MO_NAME
+        lda [p2],y
+        sta t0
+        iny
+        iny
+        lda [p2],y
+        sta t0+2
+        lda t0
+        clc
+        adc #6
+        sta p1
+        lda t0+2
+        sta p1+2
+        ldy #4
+        lda [t0],y
+        jsr ts_intern
+        sta err_name
+        ldx #e_allitem & $FFFF
+        jmp ts_raise
 @nope:  lda t0                  ; AttributeError: module 'm' has no
         clc                     ; attribute 'y' (3.13's words)
         adc #6
@@ -1655,3 +1814,8 @@ bi_initing:
         .align 4                ; (cells: their low bits 00)
 s_file: NAMESTR 8, "__file__"
 s_all:  .byte "__all__"
+        .align 4                ; (a cell: its low bits 00)
+s_builtins: NAMESTR 8, "builtins"
+e_allidx: .byte "TypeError: '",2,"' object does not support indexing",0
+e_alldict: .byte "TypeError: dict is not a sequence",0
+e_allitem: .byte "TypeError: Item in ",1,".__all__ must be str, not ",2,0

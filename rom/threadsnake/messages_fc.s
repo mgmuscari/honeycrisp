@@ -9,6 +9,7 @@
 
 ; ---- repl.s
 ec_exkw: .byte "TypeError: ",1,"() takes no keyword arguments",0
+ec_impkw: .byte "TypeError: ImportError() got an unexpected keyword argument '",1,"'",0
 ec_memory: .byte "MemoryError",0
 ec_locals: .byte "SyntaxError: a function has more than 255 local variables (Threadsnake's limit)",0
 ec_freevars: .byte "SyntaxError: a function uses more than 127 free variables (Threadsnake's limit)",0

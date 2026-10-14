@@ -691,6 +691,7 @@ pd_done:
 ; the prelude's module (prelude.s <open>, modules.s <filecode>): a file's
 ; text, read whole, and a place in it. Its repr is CPython's.
 fl_src: .byte "class TextIOWrapper:",10
+        .byte "\t__module__ = '_io'",10      ; (CPython's: T6a U6b)
         .byte "\tdef __init__(self, text, name, mode):",10
         .byte "\t\tself._t = text",10
         .byte "\t\tself._p = 0",10
@@ -758,9 +759,11 @@ gl_import:
         .byte "\tfor i in range(len(parts)):",10
         .byte "\t\tfull = '.'.join(parts[:i + 1])",10
         .byte "\t\tm = mods.get(full)",10
+        .byte "\t\tif m is None and full in mods:",10
+        .byte "\t\t\traise ModuleNotFoundError('import of %s halted; None in sys.modules' % full, name=full)",10
         .byte "\t\tif m is None:",10
         .byte "\t\t\tif parent is not None:",10
-        .byte "\t\t\t\traise ModuleNotFoundError('No module named %r; %r is not a package' % (full, parent.__name__))",10
+        .byte "\t\t\t\traise ModuleNotFoundError('No module named %r; %r is not a package' % (full, parent.__name__), name=full)",10
         .byte "\t\t\tsrc = None",10
         .byte "\t\t\tfor d in <syspath>():",10
         .byte "\t\t\t\tf = d.rstrip('/') + '/' + parts[i] + '.py'",10
@@ -768,7 +771,7 @@ gl_import:
         .byte "\t\t\t\tif src is not None:",10
         .byte "\t\t\t\t\tbreak",10
         .byte "\t\t\tif src is None:",10
-        .byte "\t\t\t\traise ModuleNotFoundError('No module named %r' % full)",10
+        .byte "\t\t\t\traise ModuleNotFoundError('No module named %r' % full, name=full)",10
         .byte "\t\t\tm = <newmod>(full, f, None)",10
         .byte "\t\t\ttry:",10
         .byte "\t\t\t\texec(<compmod>(src, m), vars(m))",10
@@ -793,9 +796,9 @@ gl_import:
         .byte "\t\t\t\tf = parent.__file__",10         ; whether its folder
         .byte "\t\t\t\tp = <syspath>()",10              ; is sys.path[0])
         .byte "\t\t\t\tif p and f.rsplit('/', 1)[0].rstrip('/') == p[0].rstrip('/'):",10
-        .byte "\t\t\t\t\traise ImportError('cannot import name %r from %r (consider renaming %r if it has the same name as a library you intended to import)' % (n, name, f)) from None",10
-        .byte "\t\t\t\traise ImportError('cannot import name %r from partially initialized module %r (most likely due to a circular import) (%s)' % (n, name, f)) from None",10
-        .byte "\t\t\traise ImportError('cannot import name %r from %r (%s)' % (n, name, parent.__file__)) from None",10
+        .byte "\t\t\t\t\traise ImportError('cannot import name %r from %r (consider renaming %r if it has the same name as a library you intended to import)' % (n, name, f), name=name, path=f) from None",10
+        .byte "\t\t\t\traise ImportError('cannot import name %r from partially initialized module %r (most likely due to a circular import) (%s)' % (n, name, f), name=name, path=f) from None",10
+        .byte "\t\t\traise ImportError('cannot import name %r from %r (%s)' % (n, name, parent.__file__), name=name, path=parent.__file__) from None",10
         .byte "\treturn tuple(out)",10
         .byte 0
 

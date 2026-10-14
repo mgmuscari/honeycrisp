@@ -2,6 +2,7 @@
 # oracle puts this folder on one); CPython reads the same folder.
 f = open('data.txt')
 print(f)
+print(type(f), type(f).__name__)
 print(f.read())
 f.close()
 print(f.closed)

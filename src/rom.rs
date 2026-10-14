@@ -563,6 +563,8 @@ mod tests {
             ("cl_puttype", "the same"),
             ("cl_putcls", "the same"),
             ("ex_putn", "the same: an exception's class's name (U15)"),
+            ("ex_putmod", "the same: its class's __module__, fc_str_t0 has checked it is a str (T6a U6b)"),
+            ("ex_impkw", "ImportError's name= and path= into its dict: str keys (T6a U6b)"),
             ("gn_load", "compiling the prelude: str names"),
             ("gen_opcall", "the op already sent to bytecode"),
             ("ts_frame_needed", "the exit itself: the record's op in bytecode (dn_redirect)"),

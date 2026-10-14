@@ -23,6 +23,7 @@
         LONG ts_alloc_l, ts_alloc
         LONG tp_new_l, tp_new
         LONG ts_intern_l, ts_intern
+        LONG md_modname_l, md_modname
         LONG ts_putdec_l, ts_putdec
         LONG ts_err_begin_l, ts_err_begin
         LONG ts_copy_l, ts_copy

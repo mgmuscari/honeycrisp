@@ -412,8 +412,8 @@ What differs from CPython:
   Input/output error`.
 - The file object is a class of the prelude's, `TextIOWrapper`: `read`,
   `readline`, `readlines`, iteration by lines, `close`, `closed`,
-  `name`, `mode`, and `with`. Its repr is CPython's; `type(f)` prints as
-  a class of the prelude's module; its exceptions have no `errno`,
+  `name`, `mode`, and `with`. Its repr and `type(f)` are CPython's
+  (`_io.TextIOWrapper`); its exceptions have no `errno`,
   `strerror` or `filename`; `encoding=`, `newline=` and the rest of
   CPython's arguments aren't taken.
 
@@ -433,6 +433,11 @@ differs:
 - Relative imports (`from . import x`) are a SyntaxError: `relative
   imports aren't in Threadsnake`. Pinned by
   `tests/threadsnake/relimport_dev.py`.
+- `from m import *` reads `__all__` natively, by index as 3.13 does: a
+  list, tuple, str or range, and CPython's TypeError for anything else.
+  An instance whose class has its own `__getitem__` is a TypeError too,
+  where CPython indexes it. Pinned by
+  `tests/threadsnake/libs/star_getitem_dev`.
 - A module has `__name__` and `__file__` (and a package `__path__`), not
   `__spec__`, `__loader__`, `__package__` or `__builtins__`; there is no
   `importlib`, and no `.pyc` is written.

@@ -3336,6 +3336,44 @@ names it would need 64K of its own until module dicts replace it.
     - **Found by the RED:** `cp_dotted_str` let `cp_nmtext` clobber X
       in its length loop. One name got the right length by luck; a
       dotted name got a short str and overran it.
+- **U6b. Import's loose ends** (#24, #25, #26; merge-blocking, before
+  U7).
+  - **`from m import *` reads `__all__` as 3.13 does: by index, not by
+    iteration** (measured; #25's "iterates" was CPython's older words).
+    - A list or tuple is read natively.
+    - A str gives each character as a name, by way of a tuple of
+      1-character strs that takes the str's hold.
+    - An empty range binds nothing; any other range is the item error.
+    - A dict is `dict is not a sequence`.
+    - Anything else is `'set' object does not support indexing`.
+    - An item that isn't a str is `Item in m.__all__ must be str, not
+      int`, never skipped.
+    - An instance with its own `__getitem__` is the one deviation
+      (`libs/star_getitem_dev`): calling it would run Python inside a
+      native.
+  - **`sys.modules[x] = None`:** `<import>` raises `import of x
+    halted; None in sys.modules`. **Not pinned until U8**, since no
+    program can reach sys.modules before `sys` exists.
+  - **A class's `__module__` is its module's `__name__`.**
+    - The class body loads the global `__name__`, as CPython's does.
+    - A dict exec'd without one gets `'builtins'`, a builtin
+      `__name__`, as CPython's `__builtins__` has.
+    - `type(n, b, d)` takes the caller's module's (`md_modname`).
+    - A class repr leaves out `builtins.`, and an uncaught exception's
+      line names its module unless it is `__main__` or `builtins`
+      (`lib.Err: u`).
+    - TextIOWrapper's body sets `__module__ = '_io'`, so `type(f)` is
+      CPython's.
+  - **ImportError and ModuleNotFoundError** take `name=` and `path=`
+    (anything else is `ImportError() got an unexpected keyword argument
+    'k'`), have both None by default, and the importer sets them as
+    CPython does.
+  - **Pins:** `libs/star_allkinds` is the verifier's
+    `ver-corpus/allkinds` (#27), and it matched with no change.
+  - **RED:** `libs/star_all` (`'ab'` bound nothing at U6) and
+    `libs/class_module` (`<class '__main__.K'>`). The `type(f)` line in
+    `libs/open_read` and the deviation pin went in with their code, with
+    no separate RED.
 - **U7. Packages.**
   - `import a.b` imports `a` (its `__init__`), then `a.b` as an
     attribute of `a`. It binds `a`, or with `as` binds `a.b`.

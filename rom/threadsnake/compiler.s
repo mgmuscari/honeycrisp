@@ -1348,16 +1348,9 @@ cp_class_fn:
         sta cu_nargs
         lda #$0000
         sta f:cp_posonly
-        lda f:cn_first          ; __module__ = '__main__'
-        clc
-        adc #CN_MAIN
-        jsl nm_str_l
-        lda r0
-        sta t0
-        lda r0+2
-        sta t0+2
-        jsr cp_load_const
-        lda f:cn_first
+        lda f:nm_xname          ; __module__ = __name__ (the module's, a
+        jsr cp_load_name        ; global, as CPython's class body reads it:
+        lda f:cn_first          ; T6a U6b, #26)
         clc
         adc #CN_MODULE
         jsr cp_store_name
