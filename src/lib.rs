@@ -26,4 +26,5 @@ pub mod machine;
 pub mod frontend;
 pub mod rom;
 pub mod threadsnake;
+pub mod prodos;
 pub mod asm;

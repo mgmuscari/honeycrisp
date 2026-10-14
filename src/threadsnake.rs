@@ -76,6 +76,12 @@ impl Repl {
         self.m.sys.write(TS_FLAGS as u32, TS_SERIAL | TS_TORTURE);
     }
 
+    /// Put a ProDOS image (.po, 140K) in slot 6 drive 1, where `import`
+    /// and `open()` read (T6a).
+    pub fn insert_disk(&mut self, image: &[u8]) -> Result<(), String> {
+        self.m.insert_disk(0, image, "disk.po")
+    }
+
     /// Put `src` in the program buffer, where `run()` finds it.
     pub fn load_program(&mut self, src: &str) -> Result<(), String> {
         let b = src.as_bytes();

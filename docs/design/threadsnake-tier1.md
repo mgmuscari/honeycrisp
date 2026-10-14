@@ -2968,6 +2968,44 @@ names it would need 64K of its own until module dicts replace it.
       used, the directory's file count, each entry's parent pointers);
     - names the rule refuses are an error naming the file.
   - ROM: none.
+  - **As built:**
+    - **`src/prodos.rs`** (a library module, so the oracle and the
+      tool share it):
+      - `build` makes a 140K or 800K image from a tree of `Node`s:
+        boot blocks zeroed, the volume directory at block 2, the
+        bitmap at 6;
+      - seedling, sapling and tree files; subdirectories, with parent
+        pointers;
+      - TXT (`$04`) for `.py` and the usual text extensions, BIN
+        otherwise;
+      - `read_folder` leaves out dot-files and `__pycache__`.
+    - **The reader** (`Volume`) walks directories, reads a file,
+      looks a Python path up, and counts free blocks. It is the tests'
+      oracle for the ROM's.
+    - **The name map (Maddy's #3),** documented in
+      `docs/threadsnake-disks.md`:
+      - every directory gets `PYNAMES`: `THREADSNAKE NAMES 1`, then
+        `python_name prodos_name`, CR-terminated;
+      - the default spelling is upper case, `_` as `.`, and
+        `__init__.py` as INIT.PY;
+      - the tool chooses a name (stem, `.N`, extension) where the
+        default isn't valid or is taken (`_bisect.py` →
+        `BISECT.1.PY`);
+      - where a map exists it alone decides (#7), with Python names
+        case-sensitive; a hand-made directory is read by the default
+        spelling.
+    - **`src/bin/honeycrisp-disk.rs`:** `honeycrisp-disk FOLDER OUT.po
+      [--800k] [--name VOLUME]`.
+    - **`Repl::insert_disk`** puts a .po in slot 6 drive 1.
+    - **RED:** none. The ten tests (round trips at every size and both
+      disks, the bitmap's count, a full disk, the spelling and the
+      map, an indexed directory deciding alone, a hand-made one, a
+      directory over several blocks, parent pointers, a host folder
+      read) were written with the module and passed on their first
+      run.
+    - **Checked against our own reader and the ProDOS 8 Technical
+      Reference's layout,** not an outside tool (there is none on this
+      machine). The ROM's reader (U5) is the second, independent check.
 - **U5. ProDOS on the 5.25" drive, and `open()`.**
   - **The sector layer, in `$FF`** beside `readsec` (which is
     unchanged: the slot 6 boot keeps it):
