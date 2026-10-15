@@ -46,7 +46,11 @@ cp_kh      = $030600        ; compiler.s cp_add_const: by an immediate's hash,
 CP_KH_N    = 1024           ; where it was last put in cp_consts (offset in
                             ; bank 4): trusted only inside this unit's
                             ; constants, holding the same cell (T6a U9)
-        .assert pd_index + 512 <= cp_kh && cp_kh + CP_KH_N*2 <= $031000, "the constants' hash table in bank $03"
+        .assert pd_index + 512 <= cp_kh && cp_kh + CP_KH_N*2 <= lx_alt, "the constants' hash table in bank $03"
+lx_alt     = $030E00        ; lexer.s lx_indent: the line's indentation at
+lx_altind  = $030E02        ; tab size 1, the level's, and the levels'
+lx_altinds = $030E04        ; (TabError, T6a U10)
+        .assert lx_altinds + LX_MAX_INDENT*2 <= $031000, "the indentation at tab size 1"
 md_mods    = $031000        ; sys.modules: a dict (0 until boot makes it)
 md_main    = md_mods + 4    ; __main__'s dict, the REPL's and run()'s
 md_pre     = md_main + 4    ; the prelude's own dict (<prelude>: never in
@@ -1052,7 +1056,8 @@ EX_GENEXIT = 26             ; GeneratorExit
 EX_FNF     = 27             ; FileNotFoundError (T6a U5)
 EX_IMPORT  = 28             ; ImportError, ModuleNotFoundError (T6a U6)
 EX_MODNF   = 29
-EX_N       = 30
+EX_TAB     = 30             ; TabError (T6a U10)
+EX_N       = 31
 ; an exception's fields
 EX_CLASS   = 4              ; its class: C_EXC + 4k, or (U15) a TY_CLASS
 EX_DICT    = 8              ; its attributes (a dict; 0: none yet)

@@ -929,7 +929,7 @@ mod tests {
         let repl = FILES.iter().find(|(n, _)| *n == "threadsnake/repl.s").unwrap().1;
         let classes: Vec<&str> = repl.lines().filter_map(|l| l.strip_prefix("exn_"))
             .filter_map(|l| l.split('"').nth(1)).collect();
-        assert_eq!(classes.len(), 30, "{classes:?}");
+        assert_eq!(classes.len(), 31, "{classes:?}");
         let mut bad = Vec::new();
         let mut checked = 0;
         for (name, text) in FILES.iter().filter(|(n, _)| n.starts_with("threadsnake/")) {

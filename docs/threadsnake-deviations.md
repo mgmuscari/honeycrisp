@@ -221,15 +221,6 @@ format specifier", and a str's `f` is still "Unknown format code".
 
 Pinned by `tests/threadsnake/fmt_float_dev.py`.
 
-## No TabError
-
-The lexer takes a tab to the next multiple of 8 and compares columns, so
-a block that mixes tabs and spaces runs where CPython 3.13 raises
-`TabError: inconsistent use of tabs and spaces in indentation`. (The
-prelude is all tabs: rom.rs `the_prelude_is_indented_by_tabs`.) The fix
-comes with T6a's importer, which first reads people's files. Pinned by
-`tests/threadsnake/taberror_dev.py`.
-
 ## A builtin type's `__format__` is `format()`
 
 `int.__format__`, `str.__format__` and every builtin type's (and a

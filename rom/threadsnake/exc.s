@@ -875,9 +875,10 @@ ex_isa:
 ; names it).
 ex_kids: .byte 1, 1, 1, 0, 0, 1, 0, 0, 0, 0     ; BaseException .. TypeError
         .byte 1, 0, 0, 1, 0, 0, 0, 0, 0, 0      ; NameError .. KeyboardInterrupt
-        .byte 1, 0, 0, 1, 0, 0, 0               ; SyntaxError .. GeneratorExit
+        .byte 1, 1, 0, 1, 0, 0, 0               ; SyntaxError .. GeneratorExit
         .byte 0                                 ; FileNotFoundError
         .byte 1, 0                              ; ImportError, ModuleNotFoundError
+        .byte 0                                 ; TabError
         .assert * - ex_kids = EX_N, "an exception class without its ex_kids"
 ; ...the exception t0. p2 kept.
 ex_tisa:

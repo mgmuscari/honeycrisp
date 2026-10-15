@@ -1562,7 +1562,16 @@ cl_getattr:
         bcc @nf
         jmp cl_classdesc
 @nf:
-        lda f:cn_first          ; mro(): prelude.s <mro>, bound to it
+        lda f:cn_first          ; __class__: type, as a builtin type's
+        clc                     ; (T6a U10)
+        adc #CN_CLASS
+        cmp err_name
+        bne @nc
+        lda #C_BUILTIN+4*BI_TYPE
+        sta r0
+        stz r0+2
+        rts
+@nc:    lda f:cn_first          ; mro(): prelude.s <mro>, bound to it
         clc
         adc #CN_MROF
         cmp err_name

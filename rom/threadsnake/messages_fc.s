@@ -54,6 +54,7 @@ ec_dupparam: .byte "SyntaxError: duplicate argument '",1,"' in function definiti
 ec_indent: .byte "IndentationError: unexpected indent",0
 ec_dedent: .byte "IndentationError: unindent does not match any outer indentation level",0
 ec_toodeep: .byte "IndentationError: too many levels of indentation",0
+ec_taberr: .byte "TabError: inconsistent use of tabs and spaces in indentation",0
 ec_compiler_depth: .byte "RecursionError: maximum recursion depth exceeded during compilation",0
 ec_recursion: .byte "RecursionError: maximum recursion depth exceeded",0
 ec_name: .byte "NameError: name '",1,"' is not defined",0

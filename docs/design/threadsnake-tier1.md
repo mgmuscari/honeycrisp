@@ -3582,6 +3582,28 @@ names it would need 64K of its own until module dicts replace it.
   - RED: `taberror.py` (the deviation pin flipped) and
     `class_class.py`.
   - ROM: `$FD` +180, `$FC` +40.
+  - **As built:**
+    - **lx_indent** keeps CPython's `altcol` beside the column: each
+      space or tab counts 1. A level and its stack are kept at tab size
+      1 too (`lx_alt`, `lx_altind`, `lx_altinds` at `$03:0E00`, beside
+      U9's table).
+    - The tokenizer's three rules each raise `TabError: inconsistent
+      use of tabs and spaces in indentation`:
+      - the same column must be the same at tab size 1;
+      - a deeper line must be deeper at tab size 1;
+      - a dedent must meet its level at tab size 1 too.
+    - TabError is class 30, under IndentationError (EX_N 31 of
+      `py_cmask`'s 32; IndentationError now has a kid). The deviation
+      section and `taberror_dev.py` are gone.
+    - `C.__class__` on a class is `type`, found after the class's own
+      names, as a builtin type's is.
+    - **RED:** both pins failed at U9: `ran` for every mixed case, and
+      `type object 'C' has no attribute '__class__'`.
+    - **ROM:** `$FD` +90, `$FC` +81, `$FE` +12.
+    - **Pythia's reference** names TabError and the three built-in
+      modules. Three phrases were cut to keep it under 6,000 bytes
+      (5,993): "(T4, in progress)", "each catchable by its own name",
+      and "of them".
 - **U11. The milestone.**
   - `libs/bisect/`: CPython 3.13's `Lib/bisect.py`, copied unmodified,
     with a `main.py` exercising `bisect_left/right`, `insort_left/right`
