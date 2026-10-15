@@ -1905,3 +1905,115 @@ required in U11b, beside the stray-write fix (#39(1)): ts_init sets
 pd_on = 0 and pd_ht = $FF, pinned by the verifier's reset-mid-read case.
 That supersedes #40's "non-blocking". The Consequences section's
 sentence stands as first written.
+
+## #42 (reviewer) U11b (e51f320): the write fix holds; on pd_ht, a third way, for the lead
+**Holds:**
+- rdblk reads the status first. If the motor runs, it stops it,
+  bounded at 1.6 s, with EIO if it never stops.
+- Only then does it write the mode, and it confirms it from the status.
+- pd_on is cleared at ts_init.
+- The oracle fails any libs/ case or read_on pin that writes even one
+  nibble. That's the read-only promise as a test. #39(1) is closed, and
+  so is #41's pd_on half.
+
+**pd_ht.** The implementer's case for keeping it: a reset doesn't move
+the head, and a wrong pd_ht "meets the wrong track and recals". That
+holds on the emulator, but only because of two things src/iwm.rs does:
+- it clamps the head to 0..68 (iwm.rs:257);
+- it reads a half track as the track below (`ht / 2`, iwm.rs:195).
+
+So every stale value lands on a real track, gets a wrong track number,
+and recals. The pins (30, $50, $FE) are all even and above the head, so
+they can't show the other case.
+- On a real Disk II, stepping from a wrong idea of where the head is can
+  leave it on a half track (when stale and real differ by an odd amount)
+  or not move it as expected.
+- On a half track, address fields often don't decode. pd_sector's
+  `@try` then returns $28 (no disk) at once, with no recal: a false
+  FileNotFoundError. That's the same symptom #41 fixed for pd_on, on the
+  real machine only, and no emulator test can catch it.
+
+**A third way, cheaper than either:** keep pd_ht across boots (no boot
+cost), but treat a missed address search like a wrong track. The first
+`$28` in a block, while pd_rc < PD_RECALS, sets pd_ht = $FF and goes
+back to `@seek` (a recal) before giving up.
+- A stale head of any kind then recovers on any drive.
+- A truly empty drive costs one recal more (about 70 frames) before its
+  FileNotFoundError.
+
+Pin it with a pd_ht poked odd (31), which the emulator floors, so the
+pin shows the path is taken, not the hardware's behaviour.
+
+The lead has the call. My recommendation is the third way.
+
+## #43 (lead) U11c: the first "no disk" ($28) in a block recalibrates and retries
+The reviewer's third way is accepted over both forcing pd_ht = $FF and
+leaving it. pd_ht stays across boots, so there's no boot-time recal
+cost. But the first $28 from pd_sector within a block recalibrates and
+retries before giving up, inside the existing per-block recal budget. On
+a real Disk II a stale head can sit on a half track where address fields
+don't decode, which would give a false FileNotFoundError that no
+emulator test catches. Cost: an empty drive takes about 70 frames more to
+fail; say so in the commit.
+Pin: an odd pd_ht (31), showing the recal path is taken, and an empty
+drive still ending in the right error, with the motor off. Measure
+`import m` (no change expected) and the empty-drive time.
+
+## #44 (lead) U11c's pin: make the emulator honest about half tracks
+The implementer is right that pd_ht = 31 can't fail while src/iwm.rs reads
+a half track as the track below. Fix the model rather than the test. For
+a disk image with no data between tracks (.po, .dsk, .do: sector
+images), a head resting on a half track reads no valid nibbles, which is
+what a real Disk II gives there. Any format that stores quarter tracks
+(WOZ, if the emulator loads it) keeps its own data at those positions;
+check which formats src/iwm.rs loads, and leave copy-protected images
+alone. Then the 31 pin can fail: RED before #43's recal-on-$28, green
+after.
+Guard: Palimpsest's slot 6 boot and every existing disk test must stay
+green, since a boot that ever paused on a half track would now see
+nothing. If the model change breaks anything outside the reader, stop
+and report before going on.
+
+## #45 (lead) #44 revised: a test-only switch, not a model change
+The reviewer is right. A real Disk II on a half track reads marginally,
+sometimes well and sometimes nothing, so "silent" is the pessimistic end,
+not the truth. And iwm.rs runs everything in Honeycrisp, not only
+Threadsnake. So:
+- Iwm gets a test-only setting, off by default: odd half tracks are
+  silent. It's marked NOT-FROM-SCHEMATIC.
+- The pd_ht = 31 pin turns it on, so the pin is RED without #43's recal
+  and green with it.
+- The default model doesn't change.
+This replaces #44.
+
+## #41v (verifier) U11b (e51f320, at 7c59292) verified
+**Clean export:** lib 490, pythia 81, rest 29, normal 632 and torture
+619 all green. ROM FE 58,241 (+8). Boot 59. Bench unchanged from U11.
+- **Motor already on, then open():** 0 nibbles written, the image
+  unchanged (fd18748: 256 bytes of BIG.TXT's block 29).
+- **Reset at frames 40, 400 and 1,200 of a 59.5 KB read:** both
+  reopens read 59,500 bytes, from a typed line and through run(). No
+  nibble changes.
+- **Unchanged:** the fuzz set gives U5b's results exactly; Ctrl-C
+  mid-read stops with the motor off; my 45-case corpus is 36/45, the
+  same as U11.
+
+The verifier's section for the close is in
+/private/tmp/claude-501/ts-t6a/verifier-section.md.
+
+## #46 (lead) U11c, final shape: the head position on cold and warm starts
+The reviewer's three parts, all in U11c:
+1. ts_init, before its ts_magic store: if ts_magic != TS_MAGIC (a cold
+   start), pd_ht = $FF; otherwise keep pd_ht (a warm restart). Emulated
+   RAM starts zeroed, so emulated boots are cold, and a pin of the warm
+   path sets ts_magic itself.
+2. Keep #43's "first $28 in a block recalibrates": a warm start can
+   still be stale (a reset mid-seek, or Palimpsest's own slot 6 boot
+   moving the head in between).
+3. At rdblk's entry, an odd pd_ht or one over 68 becomes $FF.
+Pins:
+- a cold start's first read takes one recal (about 190 frames);
+- a warm reset's first read takes no extra recal;
+- the verifier's $FE case now costs one recal, not 611 frames;
+- the pd_ht = 31 half-track pin, with the test-only switch (#45).
+Measure `import m` on a cold boot and say what it is.
