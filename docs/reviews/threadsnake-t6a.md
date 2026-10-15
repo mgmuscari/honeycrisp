@@ -1,0 +1,252 @@
+# Review: Threadsnake T6a (modules and the disk)
+
+Design: `docs/design/threadsnake-tier1.md`: the T6a plan, the bank
+budget, and each unit's "as built" note.
+
+Branch `feature/threadsnake-t6a`, from main at 2b309f5 (T5 merged),
+2026-10-14. Rulings: `docs/reviews/threadsnake-t6a-mailbox.md`.
+
+## Outcome
+
+T6a is built, one commit per unit:
+- the plan (97a3f23) and T6a-0;
+- U1, U1b, U2, U3b, U3c, U3d;
+- U4, U4b;
+- U5, U5b;
+- U6, U6b;
+- U7, U7b;
+- U8, U8b, U8c;
+- U9, U10, U11.
+
+The mailbox added U1b, U3b-U3d, U4b, U5b, U6b, U7b, U8b and U8c. Merge
+waits for Maddy.
+
+**The milestone:**
+- `libs/bisect` runs CPython 3.13.15's `Lib/bisect.py`, byte for byte,
+  imported from a ProDOS disk.
+- `libs/twomod_pkg` is a two-module package of our own: a registry, a
+  decorator imported mid-initialization, and `from pkg.flat import *`
+  with `__all__`.
+- Both match CPython, normal and torture.
+
+**Threadsnake gained:**
+- **Modules.**
+  - Each module has its own namespace, and `globals()`, `exec(str, d)`
+    and `vars(m)` work.
+  - Global ops are cached per site: a slot per LOAD_GLOBAL and
+    STORE_GLOBAL, an epoch, and name lines. Only a write that can
+    change an answer moves the epoch.
+- **Names.** The name table moved to its own two banks: 16,384 names,
+  each up to 255 characters, and one hash.
+- **Disks.**
+  - `honeycrisp-disk` makes a ProDOS image from a folder, with a
+    versioned name map (PYNAMES) in every directory.
+    `docs/threadsnake-disks.md` is the format, a one-way door.
+  - The ROM reads ProDOS 5.25" disks: seedlings and saplings, the name
+    map, and the default spelling for hand-made disks.
+  - Every walk over the disk's own pointers is bounded. Ctrl-C and KILL
+    get in between blocks, and the motor is off after every read.
+- **`open()`**, read only: `read`, `readline`, iteration, `with`, and
+  CPython's repr and `type(f)`.
+- **`import`.**
+  - All the statement's forms, and packages with `__path__`, a package
+    before a module, and `from pkg import *` importing `__all__`'s
+    submodules.
+  - Circular imports with 3.13's two wordings.
+  - `sys.modules` and `sys.path` read each time; ImportError's `name`
+    and `path`.
+  - Both of an import's tries happen in one disk session.
+- **Built-in `sys`, `math` and `string`.** Their sources are in ROM,
+  compiled on first import.
+- **Also:**
+  - TabError;
+  - `C.__class__`;
+  - a class's `__module__` from its module, with the uncaught line
+    `lib.Err: u`;
+  - module docstrings;
+  - `__all__` read by index, as 3.13 does;
+  - constant dedup as a hash, so long literals compile in linear time.
+
+**Verified (my clean exports, every unit).** Each commit's tree passed
+in a `git archive` export:
+- lib (473 → 490);
+- the oracle's normal run (the whole corpus, 28 tests at the end);
+- the pythia binary (79 → 81);
+- from U5b on, the full torture corpus too.
+The verifier's own exports, normal and torture, agree at every unit
+through U10 (#14v-#36v).
+
+## What T6a cost
+
+ROM (highest byte + 1):
+
+| | T6a-0 (846edab) | T6a (fd18748) |
+|---|---|---|
+| `$FE` | 53,192 | 58,233 (+5,041) |
+| `$FD` | 38,284 | 39,764 (+1,480) |
+| `$FC` | 61,277 | 62,880 (+1,603; 2,656 left) |
+| `$FF` (below Palimpsest, of 49,408) | 0 | 7,795 |
+
+prodos.s, the importer, the file class and the built-in modules' sources
+went to `$FF:0000-$C0FF` (#3, #6.4), not to the plan's `$FD`. The
+natives went to `$FE`, beside the dicts and strs they make. **`$FC` has
+2.6K left:** new code belongs in `$FE`, `$FD` or `$FF`.
+
+Frames against T6a-0, measured in two clean exports with the same
+programs (impl-bench.sh):
+
+| | T6a-0 | T6a | change | allowed |
+|---|---|---|---|---|
+| while | 323 | 325 | +0.6% | +10% |
+| for | 132 | 135 | +2.3% | +10% |
+| call | 164 | 176 | +7.3% | +10% |
+| call_kw | 242 | 258 | +6.6% | +10% |
+| gl_read | 281 | 281 | 0 | +10% |
+| gl_builtin | 319 | 315 | −1.3% | +10% |
+| append, lower_split, split | 188, 214, 164 | 189, 214, 165 | ≤ +0.6% | +3% |
+| dict_get, sorted, iters | 176, 227, 318 | 176, 227, 319 | ≤ +0.3% | +3% |
+| sorted_key, raise_keyerror | 636, 214 | 636, 216 | +0.9% | +3% |
+| **raise_hasattr** | 80 | 83 | **+3.75%** | +3% |
+| fmt_bench, fstr_bench | 167, 138 | 168, 139 | +0.7% | +3% |
+| **boot** | 56 | 59 | **+3** | +2 |
+
+**Two lines are over, and they need the lead's ruling:**
+- **raise_hasattr** is a top-level loop, `for i in range(1000):
+  hasattr(o, 'nope')`. Its growth is STORE_GLOBAL and LOAD_GLOBAL on
+  the cache's hit path, the same reason #15 moved `for` and `call_kw` to
+  the +10% class. Its name lookup also hashes the name's bytes now (U1's
+  table).
+- **Boot** has been 59 since U1b, and the verifier reported it at every
+  unit. The growth is the name table: nm_hash and nm_init's 4,096
+  buckets.
+
+**What else got faster:**
+- A 2,000-int display compiles in 390 frames, down from 1,756 (U9).
+- `import m` takes 159 frames: 207 after U7b's package-first order, 136
+  at U7.
+
+## What the review changed
+
+These findings changed what shipped:
+- **The global cache in U2, a slot per site (#10, U3b):** a plain dict
+  lookup was 3.4× slower on `while`, so the cache came in with U2, and
+  each site got its own slot.
+- **One place makes a dict a namespace (#16, U3d):** `md_flag`, linted.
+- **The disk's bounds (#18-#21, U5b), merge-blocking:**
+  - PYNAMES' version line is honoured: any other first line means no
+    map.
+  - The file class is the driver's code, hidden from pauses.
+  - A map over 8 KB is an OSError naming its folder.
+  - Every directory walk stops at 64 blocks.
+  - KILL and Ctrl-C are polled between blocks.
+  - Each block has one retry budget, raised to RWTS's patience at #23.
+- **Interrupts (#18's premise, corrected in #22):** Threadsnake never
+  enables interrupts. Palimpsest's reset does `sei`, and its native IRQ
+  vector is the BRK path. So a read is breakable only by polling, and
+  the stop waits at most one block.
+- **Import's loose ends (#24-#27, U6b), merge-blocking:**
+  - `__all__` was read as a tuple whatever its type. It is now read by
+    index, as the verifier measured 3.13 doing (#27 corrected #25's
+    "iterates").
+  - `sys.modules[x] = None` halts the import.
+  - A class's `__module__` is its module's.
+  - ImportError carries `name` and `path`.
+- **Two package rules (#29, #30, U7b):** a package before a module, a
+  one-way door, with the T6 design line corrected; and `from pkg import
+  *` imports the submodules `__all__` names.
+- **The circular-import wording (#20):** 3.13's two forms, keyed on
+  sys.path[0].
+- **One disk session per import (#31, U8b),** with no cache across calls
+  (a Disk II can't tell when a disk is swapped).
+- **Paths (#33, U8c):** a leading `/` is the disk's root, and a volume's
+  name is never part of a path.
+
+Found by the work itself:
+- An unaligned NAMESTR read as an int (U5).
+- `cp_dotted_str` clobbered X (U6).
+- `getattr(m, '__file__', d)` gave the default when no program had
+  spelled `__file__` (U8; ga_rt's fallback missed modules).
+- Modules had no `__doc__` (U11).
+- A display past about 1,000 items takes the general per-element path.
+  It's linear, so it was left as it is (U9).
+
+## Accepted deviations (pinned, `docs/threadsnake-deviations.md`)
+
+T6a's lines:
+- **Files and import:**
+  - a module's `__file__` and ImportError's text name the disk's path
+    (`libs/import_dev`);
+  - relative imports are a SyntaxError (`relimport_dev.py`);
+  - namespace packages aren't packages (`libs/nspkg_dev`).
+- **`__all__`:** an instance with its own `__getitem__` as `__all__` is
+  a TypeError (`libs/star_getitem_dev`).
+- **The built-in modules:** sys, math and string are built in, small,
+  print as `(built-in)` and have `__doc__` None
+  (`modules_builtin_dev.py`). A disk math.py doesn't shadow math
+  (`libs/math_shadow_dev`).
+- **`open()`:** its modes, a directory's OSError, and the file class's
+  limits (`open_mode_dev.py`, `libs/open_dir_dev`).
+- **Hashing:** `hash('')` isn't 0 (`hash_empty_dev.py`).
+- **Names:** 16,384 names or 64 KB of their text.
+
+The "No TabError" deviation is gone (U10).
+
+## Process notes
+
+- **Units cut in by the mailbox, taken in its order.** Four times a
+  ruling put a new unit ahead of one that was already built and gated:
+  - U6 was parked for U5b;
+  - U7 for U6b;
+  - U8 for U7b;
+  - U10 for U8b and U8c.
+  Each time, the gated unit was kept as a commit object (`git
+  commit-tree`, no branch moved). The new unit was built and committed
+  first. The parked one was then cherry-picked, its conflicts resolved,
+  and re-gated in full (all plus torture) before its own commit.
+- **A lost message.** The lead's go for U8b, "sent earlier" at #33,
+  never reached me, so U10 was built first and then parked.
+- **A pin that was wrong.** U5b's cycle pin first claimed a file before
+  the loop could still be read. With no map, finding PYNAMES walks the
+  whole chain, so it's EIO. The pin was corrected and the finding noted.
+- **Measured, not estimated:**
+  - every ROM trailer, in the tree's own build;
+  - the bad-block time (open() 246 frames against 73);
+  - the import costs (#31v);
+  - the dedup curve (the verifier's 4,000-item program: 6,198 → 795).
+- **The bench rule.** Two lines are over and named above. Neither was
+  raised to the lead before U11's full bench, although the verifier
+  reported boot 59 at every unit from U1b.
+- **The Pythia reference is at its cap** (5,993 of 6,000 bytes). Naming
+  TabError and the built-in modules cost three phrases.
+
+## The close's own checks
+
+- Every commit's tree passed lib, the oracle (normal) and pythia in its
+  own clean export before the commit, and from U5b on the full torture
+  corpus as well.
+- The bench (above) was run on U11's final tree, f4bcc74 then 4f8046f,
+  with identical frames.
+- The Consequences check, the verifier's final pass and the reviewer's
+  verdict are theirs to record below.
+
+## Open, for the lead or after T6a
+
+- Rulings on raise_hasattr (+3.75%) and boot (+3).
+- The retry budget was tuned on the emulator's images (#22, #23). A
+  read on a real machine would settle it.
+- `sys` has only `modules`, `path` and `version`. `sys.exit`, `argv`
+  and `version_info` are out of T6a's scope.
+- A display past about 1,000 items compiles each element the general
+  way (linear, about 0.2 frames an item).
+- Each `<tryread>` or `<findsrc>` still pays a spin-up (#24's perf
+  note). A motor kept on for about a second of idle, as ProDOS does,
+  would cut repeated imports further.
+- 3.5" disks are T7.
+
+## Consequences check (reviewer)
+
+*(The reviewer's.)*
+
+## The verifier's final pass
+
+*(The verifier's.)*
