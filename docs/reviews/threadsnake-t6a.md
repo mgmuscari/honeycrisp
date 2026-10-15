@@ -253,7 +253,53 @@ The "No TabError" deviation is gone (U10).
 
 ## Consequences check (reviewer)
 
-*(The reviewer's.)*
+Checked against the code at fd18748, not the unit notes. Reviewed with it: U8, U8b, U8c, U9, U10 and U11.
+- U8: the built-in modules compile hidden into their own dicts, in CPython's order (sys and math before sys.path, string after).
+- U8b: a disk session forgets its map at pd_begin, so nothing outlives a session, even one a raise abandoned. A Disk II can't tell when a disk is swapped.
+- U8c: '/' is always the disk's root, for import and open() alike.
+- U9: dedup is keyed by cell identity, so 1 and True stay distinct.
+- U10: TabError follows CPython's three rules.
+- U11: bisect.py, byte for byte, matches CPython.
+
+- **Slice 1's promises hold.**
+  - Every new T6a deviation section names its pin: exec in a module's globals, the name limits, open(), modules and their files, math shadowing, namespace packages, the `__getitem__` `__all__`, and hash('').
+  - The width lint and assembles_with_vectors_in_place stand.
+  - palimpsest.s and palimpsest_128k.s are unchanged from 2b309f5. bridge.s's br_tab only gained two entries at its end (rdblk, pd_off).
+- **No Python runs inside a native helper.**
+  - vm_run has the same four callers, all in repl.s.
+  - Import is path 2: <imp> answers natively or tail-calls the prelude's <import>, and module bodies run as exec frames.
+  - `from pkg import *` with submodules goes through <import>. `__all__` with its own `__getitem__` is a deviation rather than a native call into Python.
+  - The reader's vm_poll only returns or raises.
+- **Errors stay catchable, and the uncaught text is unchanged.** Only a class defined in another module now prints its module (`lib.Err: u`), as CPython does. Programs in `__main__` print as before.
+- **The bytecode stays private.**
+  - TS_BC_VERSION is 8.
+  - Nothing writes bytecode, and the disk is read-only.
+  - A code object runs only in the dict it was compiled for: exec(code, other) is refused.
+  - No attribute exposes the bytecode's bytes.
+- **Module dicts replaced the global table, measured.**
+  - Each LOAD/STORE_GLOBAL site has its own slot in its code object, filled from a dict probe and checked against the epoch on every use.
+  - A miss hashes the name in place and allocates nothing (#14). A second-level line keyed by (name, dict) cut unpack's cost by 6.8%.
+  - The epoch moves on a resize, a delete, a clear, or a new key that shadows a builtin. A new dict that becomes a namespace moves it too, through md_flag, the single routine the lint enforces.
+  - Frames against T6a-0: while +0.6%, call +7.3%, call_kw +6.6%, raise_hasattr +3.75% (top-level loops, in the +10% class by #15 and #37). Short top-level programs were +14 to 21% at U3c. All are under the design's 25%.
+- **One-way door: the disk layout.** docs/threadsnake-disks.md fixes:
+  - PYNAMES v1, whose header is checked exactly; another version means no map;
+  - a map alone decides, byte for byte and case-sensitive;
+  - the default spelling;
+  - a package before a module;
+  - '/' as the root, never the volume;
+  - the limits: 830 entries, an 8 KB map, 64 directory blocks.
+
+  prodos.rs, the oracle, keeps the same rules.
+- **The GC stays complete.**
+  - TY_MODULE is marked from MO_DICT to MO_SIZE (dict, name, file, init).
+  - A code object is marked from CO_GLOBALS, asserted adjacent to CO_CONSTS.
+  - The per-site slots hold no pointer that outlives its epoch, so they need no marking.
+  - sys.modules, `__main__`, the prelude's and the driver's dicts are roots (md_mods..MD_END).
+- **Palimpsest's slot 6 boot keeps working:** readsec is untouched, and the reader has its own bounded sector layer.
+  - **Found at the close, merge-blocking (mailbox #38, fixed in U11b, e51f320; the verifier reproduced it at fd18748: 256 bytes of another file's block changed): the reader could write to the floppy.** rdblk's cold path (bridge.s:501-503) set the IWM's mode with Q6H then a store to $C08F. That is a mode write only while the motor is off; with the motor running, the same access is a data write onto the track under the head (src/iwm.rs models it). rdblk took that path whenever its pd_on flag wasn't set: after a program's `poke(0xC0E9, 0)`, within a second of other motor use, or on a power-on where $6A1A didn't hold $A5. The fix reads the IWM status first, turns a running motor off and waits (bounded) before writing the mode and confirming it. ts_init also clears pd_on, so a reset mid-read can't make the first open() a false FileNotFoundError (reproduced by the verifier, fixed and pinned in U11b, e51f320). pd_ht is left as it is: a wrong head position self-heals through the wrong-track recalibration (pinned with three wrong values), and forcing a recalibration at every boot cost `import m` 136 → 327 frames.
+- **Bank rules:** prodos.s is in $FF below $C100, with an assert, and has its Banks row. The bank lint covers it. $C100-$C5FF stays fill.
+
+Verdict: T6a holds against its Consequences, with the floppy-write path in rdblk's cold start fixed before the merge (U11b). It was the only way a read-only reader could damage someone's disk.
 
 ## The verifier's final pass
 
