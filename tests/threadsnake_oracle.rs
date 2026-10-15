@@ -749,6 +749,7 @@ fn a_failed_disk_read_ends_with_the_motor_off() {
         }
     }
     assert_eq!(hits, 16, "every sector of track 0");
+    r.m.sys.write(0x00_6A10, 0); // (the head known, as on a warm start: the block's own cost)
     let out = r.exec("open('data.txt')", 4000).unwrap();
     assert_eq!(out.text, "OSError: [Errno 5] Input/output error\n");
     // U5b (#20.4), #23: a block gives up within its one budget
@@ -950,6 +951,7 @@ fn an_import_tries_both_names_in_one_disk_session() {
     let frames = |line: &str| {
         let mut r = Repl::boot().unwrap();
         r.insert_disk(&img).unwrap();
+        r.m.sys.write(0x00_6A10, 0); // (the head known, as on a warm start: a cold one adds a recal)
         let o = r.exec(line, 3000).unwrap();
         assert_eq!(o.text, "", "{line}");
         assert!(!r.m.sys.iwm.motor_on(), "the motor is off after {line}");
@@ -1016,6 +1018,7 @@ fn a_reset_mid_read_leaves_the_next_open_working() {
     let img = build(&[Node::File("big.txt".into(), text), Node::File("data.txt".into(), b"hello\n".to_vec())], "RST", BLOCKS_140K).unwrap();
     let mut r = Repl::boot().unwrap();
     r.insert_disk(&img).unwrap();
+    r.exec("open('data.txt')", 4000).unwrap(); // (the cold start's recal done: U11c)
     r.type_line("t = open('big.txt').read()");
     r.frames(200);
     assert!(r.m.sys.iwm.motor_on(), "mid-read");
@@ -1032,11 +1035,69 @@ fn a_reset_mid_read_leaves_the_next_open_working() {
     r.frames(2);
     r.m.sys.write(honeycrisp::rom::TS_FLAGS as u32, honeycrisp::rom::TS_SERIAL);
     r.sync();
-    assert_eq!(r.exec("print(open('data.txt').read(), end='')", 4000).unwrap().text, "hello\n");
+    let o = r.exec("print(open('data.txt').read(), end='')", 4000).unwrap();
+    assert_eq!(o.text, "hello\n");
+    // A warm start keeps pd_ht (U11c, #46): no recal (cold: one, ~190 frames).
+    assert!(o.frames <= 140, "the first read after a warm reset: {} frames", o.frames);
     // A head position that is wrong (power-on garbage) finds the right
     // track again (the wrong-track recal), so ts_init needn't force one.
     for ht in [30u8, 0x50, 0xFE] {
         r.m.sys.write(0x00_6A10, ht);
         assert_eq!(r.exec("print(open('data.txt').read(), end='')", 4000).unwrap().text, "hello\n", "pd_ht {ht:#x}");
+    }
+}
+
+/// T6a U11c (reviewer #42, lead #43): a head left on a half track (a
+/// stale pd_ht across a reset or a power-on: a real Disk II can stop
+/// there, and no address field decodes) gives "no disk" at once; the
+/// first such miss in a block recalibrates and retries. And an empty
+/// drive still ends in FileNotFoundError, the motor off.
+#[test]
+fn a_head_on_a_half_track_recalibrates_and_reads() {
+    use honeycrisp::prodos::{build, Node, BLOCKS_140K};
+    let img = build(&[Node::File("data.txt".into(), b"hello\n".to_vec())], "HALF", BLOCKS_140K).unwrap();
+    for (head, pd_ht) in [(31, 0u8), (31, 31), (1, 0)] {
+        let mut r = Repl::boot().unwrap();
+        r.insert_disk(&img).unwrap();
+        r.m.sys.iwm.silent_half_tracks = true; // (the test-only switch, #45)
+        r.m.sys.iwm.half_track[0] = head;
+        r.m.sys.write(0x00_6A10, pd_ht);
+        assert_eq!(r.exec("print(open('data.txt').read(), end='')", 4000).unwrap().text, "hello\n", "head {head}, pd_ht {pd_ht}");
+        assert!(!r.m.sys.iwm.motor_on());
+    }
+    // No disk: the first open() after boot recals once (332 frames, 100
+    // before U11c); once that has proven the head, no disk is quick again.
+    let mut r = Repl::boot().unwrap();
+    let o = r.exec("open('data.txt')", 4000).unwrap();
+    assert_eq!(o.text, fnf("data.txt"));
+    assert!(!r.m.sys.iwm.motor_on(), "the motor is off with no disk");
+    assert!(o.frames <= 360, "no disk, first: {} frames", o.frames);
+    let o = r.exec("open('data.txt')", 4000).unwrap();
+    assert_eq!(o.text, fnf("data.txt"));
+    assert!(!r.m.sys.iwm.motor_on(), "the motor is off with no disk");
+    assert!(o.frames <= 110, "no disk, again: {} frames", o.frames);
+}
+
+/// T6a U11c (#46): a cold start doesn't know where the head is, so its
+/// first read recalibrates once (about 190 frames); the next doesn't.
+/// A pd_ht that can't be a place to seek from ($FE, the verifier's case;
+/// an odd one) is taken as unknown: one recal, not a seek from nowhere.
+#[test]
+fn a_cold_start_recalibrates_once() {
+    use honeycrisp::prodos::{build, Node, BLOCKS_140K};
+    let img = build(&[Node::File("data.txt".into(), b"hello\n".to_vec())], "COLD", BLOCKS_140K).unwrap();
+    let read = "print(open('data.txt').read(), end='')";
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk(&img).unwrap();
+    let cold = r.exec(read, 4000).unwrap();
+    let warm = r.exec(read, 4000).unwrap();
+    assert_eq!((cold.text.as_str(), warm.text.as_str()), ("hello\n", "hello\n"));
+    eprintln!("cold {} frames, then {}", cold.frames, warm.frames);
+    assert!(cold.frames >= warm.frames + 120 && cold.frames <= warm.frames + 260, "cold {}, then {}", cold.frames, warm.frames);
+    for ht in [0xFEu8, 33] {
+        r.m.sys.write(0x00_6A10, ht);
+        let o = r.exec(read, 4000).unwrap();
+        assert_eq!(o.text, "hello\n", "pd_ht {ht:#x}");
+        assert!(o.frames <= cold.frames + 20, "pd_ht {ht:#x}: {} frames (cold {})", o.frames, cold.frames);
     }
 }

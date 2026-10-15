@@ -484,6 +484,9 @@ pd_on    = $6A1A            ; PD_ON: the motor is on (rdblk); else off
 PD_ON    = $A5
 pd_fld   = $6A1B            ; address fields left for the block
 pd_rc    = $6A1C            ; the block's recals so far
+pd_hok   = $6A1D            ; PD_ON: pd_ht has been proven since boot (an
+                            ; address field read, or a recal): repl.s
+                            ; ts_init clears it (U11c)
 PD_TRIES = 16               ; (bad checksums, the block's: RWTS's patience)
 PD_FIELDS = 240             ; (15 revolutions' worth: the block's)
 PD_RECALS = 2               ; (wrong tracks found again, the block's)
@@ -491,10 +494,17 @@ PD_STOPS = 5                ; a running motor's stop: 5 waits of 0.33 s
                             ; (its timer's second, and half again)
 PD_POLLS = 140              ; the address search's budget: 140 * 256 polls
                             ; of the data register (two revolutions and more)
-        .assert rh_ag + 2 <= pd_ht && pd_rc < pd_aux && pd_aux + 86 <= PD_BUF, "the disk's state in bank 0"
+        .assert rh_ag + 2 <= pd_ht && pd_hok < pd_aux && pd_aux + 86 <= PD_BUF, "the disk's state in bank 0"
 rdblk:  php
         sei
-        lda br_a
+        lda pd_ht               ; (a head between tracks, or past track
+        cmp #69                 ; 34, is no place to seek from: not known,
+        bcs @unk                ; U11c, #46)
+        lsr a
+        bcc @known
+@unk:   lda #$FF
+        sta pd_ht
+@known: lda br_a
         sta pd_blo
         lda br_a+1
         sta pd_bhi
@@ -611,12 +621,27 @@ pd_sector:
         bne @known
         jsr recal               ; (palimpsest.s: to track 0)
         stz pd_ht
+        lda #PD_ON              ; (the head's place proven)
+        sta pd_hok
 @known: jsr pd_seek
 @try:   jsr pd_addr
         bcc @addr
-        lda #$28                ; (no disk)
+        lda pd_hok              ; no address field: no disk, or a head
+        cmp #PD_ON              ; left between tracks by a pd_ht not proven
+        beq @none               ; since boot (on a real drive): one recal
+        lda pd_rc               ; first, from the block's budget (U11c,
+        cmp #PD_RECALS          ; #42, #43). Once proven, no disk is $28 at
+        bcs @none               ; once, as before.
+        inc pd_rc
+        lda #$FF
+        sta pd_ht
+        bra @seek
+@none:  lda #$28                ; (no disk)
+        sec
         rts
-@addr:  lda pd_trk              ; on the wrong track: find it again,
+@addr:  lda #PD_ON              ; (the head's place proven)
+        sta pd_hok
+        lda pd_trk              ; on the wrong track: find it again,
         asl a                   ; PD_RECALS times
         cmp pd_tgt
         beq @trk

@@ -164,6 +164,11 @@ pub struct Iwm {
     /// Nibbles written to a disk (or tried, onto a protected one): the
     /// read-only readers' promise made testable (Threadsnake T6a U11b).
     pub nibbles_written: u64,
+    /// NOT-FROM-SCHEMATIC, for tests only (off by default): a head
+    /// resting between two tracks reads nothing. A real Disk II reads
+    /// there marginally, sometimes well and sometimes not at all; this is
+    /// the pessimistic end (Threadsnake T6a U11c, lead #45).
+    pub silent_half_tracks: bool,
 }
 
 impl Iwm {
@@ -193,6 +198,7 @@ impl Iwm {
             dr.disk.as_mut().map(|d| &mut d.tracks[t * 2 + head])
         } else {
             let (drive, ht) = (self.drive(), self.half_track[self.drive()]);
+            if self.silent_half_tracks && ht % 2 != 0 { return None; }
             self.disks[drive].as_mut().and_then(|d| d.tracks.get_mut((ht / 2) as usize))
         }
     }

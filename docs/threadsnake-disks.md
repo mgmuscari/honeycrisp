@@ -89,7 +89,9 @@ file's length past its one block, reads as a damaged disk: `OSError:
 motor is off after every read, however it ends. Ctrl-C (and Pythia's
 KILL) stops a long read between blocks: a block takes about 17 frames,
 and one that can't be read gives up in about 3 seconds (as patient as
-Apple's RWTS, for worn floppies).
+Apple's RWTS, for worn floppies). The first read after power-on first
+finds track 0 (a recalibration, about 3 seconds), and a stop waits for
+that too.
 
 ## Why PYNAMES
 

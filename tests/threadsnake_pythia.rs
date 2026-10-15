@@ -1530,6 +1530,9 @@ fn kill_stops_a_long_disk_read_within_a_block() {
     let img = build(&[Node::File("big.txt".into(), text)], "LONG", BLOCKS_140K).unwrap();
     let mut r = Repl::boot().unwrap();
     r.insert_disk(&img).unwrap();
+    // (the head known, as after any read: a cold start's first block holds
+    // a recal, about 3 s with no poll inside it: U11c)
+    r.m.sys.write(0x00_6A10, 0);
     let seen = Arc::new(Mutex::new(Vec::new()));
     let script = Script { out: [exec("k = 1"), exec("t = open('big.txt').read()")].into_iter().map(Event::Propose).collect(),
         answer: vec![], seen };

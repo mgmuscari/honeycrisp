@@ -3733,6 +3733,55 @@ names it would need 64K of its own until module dicts replace it.
     seeding $A5 at power-on doesn't reproduce it, but a reset in the
     middle of a read does. The reset pin was RED at fd18748.
   - **ROM:** `$FE` +8, the bridge +62 (its free span `$F53C-$FB2E`).
+- **U11c. Where the head is, on cold and warm starts** (reviewer #42,
+  lead #43, #45, #46).
+  - **Cold start** (ts_magic not yet TS_MAGIC): pd_ht = $FF, so the
+    first read recalibrates once. **Warm start** (a reset): pd_ht stays,
+    since a reset doesn't move the head. ts_init clears pd_on and
+    `pd_hok` either way.
+  - **At rdblk's entry,** an odd pd_ht (between tracks) or one over 68
+    becomes $FF.
+  - **A missed address search ($28)** recalibrates and retries from the
+    block's recal budget while the head's place is unproven. On a real
+    Disk II a stale head can rest between tracks, where nothing
+    decodes. `pd_hok` is set by any address field read and by any recal.
+    - The "unproven" condition is mine, beyond #43's "the first $28 in a
+      block". Measured, a recal on every no-disk miss took an empty
+      drive's open() from 100 to 555 frames, and `import nothere` with
+      no disk from 162 to 1,071. That's because a recal is 80 steps of
+      `wait($20)`, about 40 ms each, not the 70 frames #43 estimated.
+  - **The test-only switch (#45):** `Iwm::silent_half_tracks`, off by
+    default and marked NOT-FROM-SCHEMATIC. With it on, a head between
+    tracks reads nothing (the pessimistic end of a real drive). The
+    default model is unchanged.
+  - **Measured:**
+
+    | case | frames |
+    |---|---|
+    | the first read on a cold boot, then the next | 303, then 84 |
+    | `import m` on a cold boot (136 warm) | 327 |
+    | an empty drive, cold: open(), again | 294, then 76 |
+    | `import nothere` with no disk, after that | 162 (as before) |
+    | the first read after a warm reset | ≤ 140, no recal |
+
+  - **Pins:**
+    - `a_head_on_a_half_track_recalibrates_and_reads`: the switch on,
+      the head at half track 31 or 1, pd_ht 0 or 31. RED with only the
+      $28 recal removed: FileNotFoundError.
+    - `a_cold_start_recalibrates_once`, with pd_ht $FE (the verifier's
+      case) and 33 costing one recal, not a seek from nowhere.
+    - `a_reset_mid_read_leaves_the_next_open_working`: no recal after a
+      warm reset.
+    - `a_failed_disk_read_ends_with_the_motor_off`,
+      `an_import_tries_both_names_in_one_disk_session` and the Pythia
+      suite's `kill_stops_a_long_disk_read_within_a_block` set pd_ht = 0
+      first, so they still measure the block and the import, not the
+      cold recal.
+  - **Found by the gate:** a block that holds a recal holds Ctrl-C and
+    KILL for the recal's length, about 3 s with no poll inside it. The
+    KILL pin failed when its first block was a cold start's. That is
+    once per cold boot, or after a stale head; the doc's "a stop waits
+    one block" is true, but one block can be that long.
 - **The close.** `docs/reviews/threadsnake-t6a.md`, with the mailbox
   beside it. Merging waits for Maddy.
 

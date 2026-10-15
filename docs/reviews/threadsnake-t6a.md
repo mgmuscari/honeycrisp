@@ -8,7 +8,7 @@ Branch `feature/threadsnake-t6a`, from main at 2b309f5 (T5 merged),
 
 ## Outcome
 
-T6a is built, one commit per unit (U11b, from #39, after the milestone):
+T6a is built, one commit per unit (U11b and U11c, from #39 and #43, after the milestone):
 - the plan (97a3f23) and T6a-0;
 - U1, U1b, U2, U3b, U3c, U3d;
 - U4, U4b;
@@ -16,7 +16,7 @@ T6a is built, one commit per unit (U11b, from #39, after the milestone):
 - U6, U6b;
 - U7, U7b;
 - U8, U8b, U8c;
-- U9, U10, U11, U11b.
+- U9, U10, U11, U11b, U11c.
 
 The mailbox added U1b, U3b-U3d, U4b, U5b, U6b, U7b, U8b and U8c. Merge
 waits for Maddy.
@@ -168,6 +168,15 @@ These findings changed what shipped:
   pd_on. pd_ht is kept rather than forced to $FF, because a forced recal
   measured 136 → 327 frames on the first import and a wrong head
   already recals. The image is byte-identical before and after.
+- **The head's place (#42, #43, #45, #46, U11c).**
+  - A cold start's first read recalibrates once: 303 frames against 84
+    after, so `import m` is 327 cold and 136 warm. A warm reset keeps
+    the head.
+  - A "no disk" miss recalibrates while the head is unproven, since on a
+    real Disk II a stale head can rest between tracks. An empty drive's
+    open() is 294 frames, then 76.
+  - A test-only IWM switch makes half tracks silent, so the pin is real
+    without changing the default model.
 
 Found by the work itself:
 - An unaligned NAMESTR read as an int (U5).
