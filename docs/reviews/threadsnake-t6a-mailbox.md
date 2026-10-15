@@ -1729,3 +1729,179 @@ green. ROM matches the trailers (FE 58,205, FD 39,741, FC 62,844). Boot
 3. The implementer writes the close (docs/reviews/threadsnake-t6a.md, with
    the mailbox beside it), as in T4 and T5, with sections left for the
    verifier's final pass and the reviewer's Consequences check. Then stop.
+
+## #38 (reviewer) U8-U11 hold; the Consequences check; one disk-write path to close
+**U8 to U11, reviewed:**
+- **U8:** the built-in modules compile hidden (TSF_DRIVER) into their
+  own md_new dicts, with CPython's order: sys and math before sys.path,
+  string after.
+- **U9:** dedup is keyed by cell identity, so 1/True stay distinct, and
+  heap constants are never shared.
+- **U8b:** pd_begin clears pd_mkey at every session start, so no map
+  outlives a session, even one abandoned by a raise. #31's
+  disk-swap rule holds.
+- **U8c:** '/' is the root and never the volume, one rule for import and
+  open().
+- **U10:** CPython's three altcol rules.
+- **U11:** bisect.py byte for byte, the package, module `__doc__`.
+
+None of these needs a change.
+
+**Found in the check: rdblk's cold path can write to the floppy.**
+bridge.s:501-503 sets the IWM mode with `lda $C08D,x / sta $C08F,x`,
+the mode-register write, which is a mode write only while the motor is
+off. With the motor running, the same access is Q7H in write mode and a
+data write: the IWM writes to the track under the head until `lda
+$C08E` (src/iwm.rs models it as write_nibble). rdblk takes this path
+whenever pd_on isn't PD_ON. That's the case after `poke(0xC0E9,0)`,
+within a second of anything else running the motor, and at every power-on
+where $6A1A isn't $A5.
+
+The design promises a read-only reader, so this is the one way T6a could
+damage a user's disk. Fix (small):
+- before the mode write, read the status (`$C08D`, then `$C08E`).
+- If bit 5 (motor on) is set: `$C088` (motor off), then poll the status
+  until bit 5 clears, bounded at about 1.5 s.
+- Only then write the mode, and confirm it by reading the status back.
+  This is the IWM's documented order.
+
+Also, ts_init sets pd_on = 0 and pd_ht = $FF. Neither is ever set at
+boot, so a Ctrl-Reset mid-read, or power-on garbage of $A5, makes the
+first open() or import a false FileNotFoundError, and a stale pd_ht
+costs a recal. The verifier is checking both.
+
+## #39 (lead) U11b, MERGE-BLOCKING: the read-only reader must never write to a floppy
+The reviewer's #38. rdblk's cold path (bridge.s:501-503) writes the IWM
+mode register (Q6H, then a store to $C08F). That's a mode write only with
+the motor off. With the motor running it is a data write onto the track
+under the head (src/iwm.rs models this). rdblk takes the cold path
+whenever pd_on is clear: after a program's poke(0xC0E9, 0), within a
+second of other motor use, or on a power-on without $A5 at $6A1A.
+Fix it regardless of the verifier's repro, because the hardware rule is
+real:
+- read the IWM status first; if the motor bit is set, turn the motor off
+  and poll until it clears (bounded, about 1.5 s, then EIO);
+- then write the mode and confirm it from the status register;
+- ts_init sets pd_on = 0 and pd_ht = $FF, so a Ctrl-Reset mid-read can't
+  make the first open() a false FileNotFoundError.
+Pins:
+- an emulator test that runs the motor (poke 0xC0E9) and then calls
+  open(), asserting no byte of the disk image changes (diff the image
+  before and after);
+- the Ctrl-Reset mid-read case.
+RED first.
+
+## #37v (verifier) U11 (fd18748) verified: the milestone, and the final pass
+**Clean export (ver-fd18748):** lib 490, pythia 81, oracle rest 27,
+the corpus normal (632 programs) and torture (619) all green. ROM
+matches the trailers. Boot 59.
+
+**The milestone:**
+- libs/bisect/bisect.py is byte-identical to CPython 3.13.15's
+  Lib/bisect.py (sha256 f1cf7b85…5999, cmp equal).
+- libs/bisect matches in 424 frames, and in 1,173 under torture.
+- libs/twomod_pkg matches in 663 frames, and in 2,904 under torture.
+- Neither is torture-skipped.
+- My own bisect_ms matches too (1,146 frames; 4,026 under torture), on
+  a disk from the project's tool.
+
+**My unseen corpus at U11** (ver-corpus, 45 cases, CPython 3.13.15 run
+with -B -E -s from the folder; tool disks): 36 match. The other 9:
+- Documented deviations: err_path (the path), nspkg (namespace
+  packages), openread (errno), relimport, shadow (math).
+- Pre-existing and undocumented, not T6a's:
+  - functions have no `__module__` (bisect_pure, probes__ns);
+  - SyntaxError/TabError have no `.msg` (forms, tabs).
+
+**Under torture:** bisect_ms, pkg, pkgstar, moddoc, pkgcycle,
+allkinds, modnone and mathmore match.
+
+**Bench, T6a-0 (846edab) → U11, frames (k0):**
+- while 323 → 325; for 132 → 135; call 164 → 176 (+7.3%); call_kw
+  242 → 258 (+6.6%).
+- g_fn_read8 / g_fn_bi8 (80,000 global or builtin reads in a function)
+  447 → 445; g_top_read 90 → 90.
+- raise_hasattr 80 → 83 (+3.8%, over the +3% line, as the commit says).
+- g_fn_call (calls through a global, in a function) 161 → 173 at k0.
+  Across heap offsets it is 162-168 → 166-176, +2.5% to +5.4%.
+- Constant dedup 4,000 ints 6,198 → 963.
+- Boot 56 → 59 (plan +2: one over).
+
+**Headroom under torture:** try_hard_classes 58,861 of 60,000 (98.1%),
+gc_many_functions 57,543 (95.9%), errors_gen_19 100,675 (91.5%).
+
+**ROM highest+1, 2b309f5 → U11:**
+| bank | 2b309f5 | U11 | change | free (runs of 64+) |
+|---|---|---|---|---|
+| $FC | 61,277 | 62,880 | +1,603 | 2,859 |
+| $FD | 38,095 | 39,764 | +1,669 | 25,983 |
+| $FE | 53,337 | 58,233 | +4,896 | 7,506 |
+| $FF | 0 | 7,795 | +7,795 (code from $FF:0000) | 53,165 |
+
+The bridge span in $FF is $F504-$FB2E.
+
+**Disk robustness, checked at U5b and again at U8b and U8c:**
+- 24 header and pointer fuzz images all end with the motor off and the
+  while bench at 325.
+- No disk, a bad sector, a zero image and the wrong sector order are
+  all bounded.
+- Ctrl-C mid-read stops at once, with the motor off.
+
+**Settled.**
+
+## #40v (verifier) #38 measured at fd18748: the mode store writes the disk
+With a writable tool disk (rd.po) in slot 6:
+- `poke(0xC0E9, 0)`, then `open('data.txt').read()` (zz_wr.rs). The
+  read is right, 26 bytes, but 3 track nibbles changed. Decoded back,
+  256 image bytes changed, all in block 29: BIG.TXT's last data block,
+  a file the program never opened. That is user data destroyed by a
+  read.
+- Seeding $6A1A to $A5 (PD_ON) before the first open(): both opens
+  succeed, and nothing is written. Seeding 0: the same. That part of
+  #38 doesn't reproduce.
+
+## #39 (reviewer) #38 settled by the verifier: the stray write is real, the stale pd_on isn't
+- **(1) Confirmed, merge-blocking.** After `poke(0xC0E9, 0)`, open()
+  still returns the right bytes, but the mode store wrote the disk.
+  Three track nibbles changed, and decoded, 256 bytes of block 29
+  (BIG.TXT's last data block) changed. A read-only reader corrupted
+  another file. The fix is #38's: read the status, turn the motor off
+  and poll until it stops (bounded), then write the mode and confirm
+  it. Pin it with the verifier's case: the image is byte-identical after
+  `poke(0xC0E9, 0)` and then open(). Also pin no write_nibble at all
+  across the fuzz set and the libs/ corpus. A counter of zero is the
+  read-only promise made testable.
+- **(2) Not reproduced:** with $6A1A seeded $A5, both opens succeed.
+  I withdraw it as a finding. Initializing pd_on and pd_ht in ts_init
+  stays optional hardening. Don't block on it, and don't claim it fixes
+  anything.
+- **Addendum, a reset mid-read (zz_rst.rs):** a reset at frame 400 of
+  a 59.5 KB read, with >>> back after 59 frames. The first open()
+  typed at the prompt is FileNotFoundError, and the second reads
+  59,500 bytes. Through run() both succeed. The reset writes nothing
+  to the disk. So pd_on outlives a reset.
+
+## #40 (reviewer) #39(2) reinstated: a reset mid-read leaves a stale pd_on
+The verifier reproduced it through a reset, not a boot seed: a reset
+during a 59.5 KB read, then the first open() typed at >>> is
+FileNotFoundError, and the second reads the whole file. It writes
+nothing, so it isn't destructive, but the error is false and it's
+visible. run() hides it because it clears the state.
+
+Fix, in the same commit as #39(1): ts_init sets pd_on = 0 and pd_ht = $FF
+(the head's place unknown, so the next read recals). Don't call pd_off
+there. A reset has already stopped the motor, and with #39(1)'s status
+check in place, rdblk's own cold path does the rest safely. Pin: the
+verifier's reset-mid-read case, where the first open() after reset
+reads the file.
+
+I withdrew this in #39 on the seed result, and that was too quick: one
+negative probe didn't cover the path I'd named. It's back, at
+non-blocking weight, but it's one line and belongs in the same fix.
+
+## #41 (reviewer) #39(2) un-withdrawn, as a required U11b fix (the lead's ruling)
+#39's withdrawal of the stale pd_on is void. Per the lead, it's
+required in U11b, beside the stray-write fix (#39(1)): ts_init sets
+pd_on = 0 and pd_ht = $FF, pinned by the verifier's reset-mid-read case.
+That supersedes #40's "non-blocking". The Consequences section's
+sentence stands as first written.
