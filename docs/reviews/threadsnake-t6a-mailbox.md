@@ -2017,3 +2017,39 @@ Pins:
 - the verifier's $FE case now costs one recal, not 611 frames;
 - the pd_ht = 31 half-track pin, with the test-only switch (#45).
 Measure `import m` on a cold boot and say what it is.
+
+## #47 (lead) U11d: a recalibration can be broken, and the KILL pin goes back
+U11c's (2) changed the Pythia KILL pin (setting pd_ht = 0) so that it
+passes. That moves the test, not the system. KILL is Maddy's safety
+contract, and 3 s of unbreakable recal is a real latency regression, so:
+- the recal's step loop checks for KILL and Ctrl-C every few steps
+  (whatever the 8-bit bridge can do cheaply: read the card's KILLED bit
+  and the keyboard strobe), and on either one stops the motor and returns
+  an error the reader raises through the usual exit;
+- the KILL pin is restored to its U11b form (no pd_ht seeding), and
+  passes on a cold start;
+- a new pin: KILL during a cold start's recal stops within about 0.2 s,
+  with the motor off.
+(1) is accepted: the $28 recal fires only while the head's place is
+unproven since boot (pd_hok). The numbers justify it.
+
+## #47v (verifier) U11c (dbacfaa) verified
+**Clean export:** lib 490, pythia 81, rest 31, normal and torture all
+green. ROM matches the trailers (FE 58,265, FD 39,764, FC 62,880). Boot
+59. Bench unchanged from U11b.
+- **pd_ht poked before a 59.5 KB read:**
+  | pd_ht | frames |
+  |---|---|
+  | 0 | 2,150 |
+  | 30 | 2,222 |
+  | $50 | 2,342 |
+  | $FE | 2,342 (U11b: 2,761) |
+
+  Every read is byte-correct, with the motor off after.
+- **A cold boot's two opens** of a 26-byte file: 406 frames together.
+- **zz_wr:** 0 nibbles written.
+- **zz_rst:** a reset at frames 40 and 400, then a typed open, reads
+  59,500 bytes.
+- **Fuzz:** identical to U5b's.
+
+verifier-section.md is updated to dbacfaa.
