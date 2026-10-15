@@ -313,7 +313,7 @@ bi_names:
         .byte 4,"open", 7,"<fread>", 10,"<filecode>" ; (T6a U5)
         .byte 5,"<imp>", 9,"<impstar>", 9,"<sysmods>", 9,"<syspath>" ; (T6a U6)
         .byte 9,"<tryread>", 8,"<newmod>", 9,"<compmod>", 10,"<modready>", 9,"<initing>"
-        .byte 7,"<bisrc>"       ; (T6a U8)
+        .byte 7,"<bisrc>", 9,"<findsrc>" ; (T6a U8, U8b)
 ; ...then the names of methods and of the attributes and keyword arguments
 ; builtins know (methods.s: MT_FIRST + j is the j-th).
 mt_names:

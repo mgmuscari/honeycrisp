@@ -3495,6 +3495,23 @@ names it would need 64K of its own until module dicts replace it.
   - **ROM:** `$FE` +224, `$FC` +12, `$FF` 7,840 (+2,933 of source and
     the importer's). Rebased onto U7b, whose package-first order it
     keeps, with `pkg` cleared when the `string` fallback is taken.
+- **U8b. Both tries in one disk session** (reviewer #31, lead #33c).
+  - `<findsrc>(p + '/__init__.py', p + '.py')` (modules.s) runs the
+    importer's two tries in one session:
+    - the motor stays on after the first try misses (`fl_keep`);
+    - pd_loadmap keeps the last folder's map for the session
+      (`pd_mkey`), so the second try doesn't read it again.
+    - It returns `(text, 0 or 1)` or None.
+  - A session starts at `pd_begin`, and `pd_done` ends it. Nothing is
+    kept from one call to the next: a Disk II can't tell that a disk
+    was swapped. `<fread>` and `<tryread>` are now `fl_one`, used by
+    all three.
+  - **Measured:** `import m` (a one-line module) took 207 frames and now
+    takes 159 (it was 136 at U7, before the package came first).
+    `import pk` stays at 156.
+  - **RED:** `an_import_tries_both_names_in_one_disk_session` (207 >
+    175).
+  - **ROM:** `$FE` +176, `$FF` 7,891 (+51).
 - **U9. Constant dedup as a hash (T1 #50).**
   - Measure first. A 1,000-term line and a 1,000-item display, frames
     per item at 250, 500 and 1,000, show whether `cp_add_const`'s

@@ -710,7 +710,7 @@ bi_genpl:
         .byte 0                                                     ; globals
         .byte 0, 0, 0                                               ; open, <fread>, <filecode>
         .byte 0, 0, 0, 0, 0, 0, 0, 0, 0                             ; <imp> .. <initing>
-        .byte 0                                                     ; <bisrc>
+        .byte 0, 0                                                  ; <bisrc>, <findsrc>
         .assert * - bi_genpl = BI_N, "a builtin without its generator entry"
         .assert BI_ZIP = 18 && BI_FROMKEYS = 39, "bi_genpl's order"
 

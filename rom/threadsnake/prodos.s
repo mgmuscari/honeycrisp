@@ -39,6 +39,11 @@ pd_ix    = $03022A          ; and which block of the file
 pd_mlen  = $03022C          ; the name map's length in pd_map
 pd_ferr  = $03022E          ; a ProDOS error met (0: none), or PD_EMAP
 pd_nblk  = $030230          ; pd_entry: directory blocks it may still read
+fl_keep  = $030234          ; modules.s <findsrc>: the motor kept on for the
+                            ; second try
+pd_mkey  = $030232          ; the folder whose name map pd_map holds, in this
+                            ; session (pd_begin .. pd_done; 0: none): a
+                            ; second lookup there reads it no more (U8b)
 pd_index = $030400          ; a sapling's index block (512)
 pd_map   = $036000          ; a directory's name map, read whole
 PD_MAP_MAX = $2000          ; (src/prodos.rs MAP_MAX)
@@ -47,12 +52,13 @@ PD_EMAP  = $0100            ; pd_ferr: a name map past PD_MAP_MAX (no
                             ; ProDOS error: theirs are a byte)
 PD_HEAD  = 20               ; the map's version line, its CR included
 PD_BUF_L = $006C00          ; (bridge.s PD_BUF, long)
-        .assert pd_nblk + 2 <= pd_index && pd_index + 512 <= md_mods, "prodos.s's state in bank $03"
+        .assert fl_keep + 2 <= pd_index && pd_index + 512 <= md_mods, "prodos.s's state in bank $03"
         .assert pd_map >= nm_heads + (NM_HASH+1)*2 && pd_map + PD_MAP_MAX <= rp_src, "the name map's room in bank $03"
 
         LONG pd_find_l, pd_find
         LONG pd_read_l, pd_read
         LONG pd_done_l, pd_done
+        LONG pd_begin_l, pd_begin
 
 ; Carry set: the file or directory the Python path at [p1] (A bytes)
 ; names, its entry in pd_est, pd_ekey, pd_eeof, pd_etyp. Carry clear: A =
@@ -333,7 +339,14 @@ pd_initp: .byte "INIT.PY",0
 ; PD_EMAP for a map too big for pd_map.
 ; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
 pd_loadmap:
-        lda #$0000
+        lda f:pd_mkey           ; (this session's: read already?)
+        beq @load
+        cmp f:pd_dkey
+        bne @load
+        sec
+        rts
+@load:  lda #$0000
+        sta f:pd_mkey
         sta f:pd_mlen
         ldx #$0000              ; (its entry, by its ProDOS name)
 @n:     lda f:s_pynames,x
@@ -382,12 +395,13 @@ pd_loadmap:
         dex
         dex
         bpl @v
-@ok:    sec
+@ok:    lda f:pd_dkey           ; (kept for the session)
+        sta f:pd_mkey
+        sec
         rts
 @none:  lda #$0000              ; (another version, or none: no map)
         sta f:pd_mlen
-        sec
-        rts
+        bra @ok
 @big:   lda #PD_EMAP            ; (a map too big: an error of its own)
         sta f:pd_ferr
         lda #$0000
@@ -680,10 +694,15 @@ pd_newlines:
         sta f:pd_left
         rts
 
-; The motor off (bridge.s pd_off: the read is over, or an error left it).
+; The motor off (bridge.s pd_off: the read is over, or an error left it),
+; and the session's map forgotten. pd_begin starts a session: nothing kept
+; from before it (a disk may have been swapped: a Disk II can't tell).
 ; Entry A16 I16; exit A16 I16. A clobbered.
 pd_done:
         jsl BR_PDOFF
+pd_begin:
+        lda #$0000
+        sta f:pd_mkey
         rts
 
 ; ---- open()'s file object (T6a U5) --------------------------------------------
@@ -779,14 +798,14 @@ gl_import:
         .byte "\t\t\t\t\traise ModuleNotFoundError('No module named %r; %r is not a package' % (full, parent.__name__), name=full)",10
         .byte "\t\t\t\tfor d in dirs:",10
         .byte "\t\t\t\t\tp = d.rstrip('/') + '/' + parts[i]",10
-        .byte "\t\t\t\t\tf = p + '/__init__.py'",10
-        .byte "\t\t\t\t\tsrc = <tryread>(f)",10
-        .byte "\t\t\t\t\tpkg = p",10
-        .byte "\t\t\t\t\tif src is None:",10
-        .byte "\t\t\t\t\t\tf = p + '.py'",10
-        .byte "\t\t\t\t\t\tsrc = <tryread>(f)",10
-        .byte "\t\t\t\t\t\tpkg = None",10
-        .byte "\t\t\t\t\tif src is not None:",10
+        .byte "\t\t\t\t\tr = <findsrc>(p + '/__init__.py', p + '.py')",10
+        .byte "\t\t\t\t\tif r is not None:",10
+        .byte "\t\t\t\t\t\tsrc = r[0]",10
+        .byte "\t\t\t\t\t\tif r[1]:",10
+        .byte "\t\t\t\t\t\t\tf = p + '.py'",10
+        .byte "\t\t\t\t\t\telse:",10
+        .byte "\t\t\t\t\t\t\tf = p + '/__init__.py'",10
+        .byte "\t\t\t\t\t\t\tpkg = p",10
         .byte "\t\t\t\t\t\tbreak",10
         .byte "\t\t\t\tif src is None and b is not None:",10
         .byte "\t\t\t\t\tsrc = b",10

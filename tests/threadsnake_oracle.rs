@@ -930,3 +930,28 @@ fn ctrl_c_stops_a_long_read_within_a_block() {
     assert!(!r.m.sys.iwm.motor_on(), "the motor is off");
     assert_eq!(r.exec("print(t)", 60).unwrap().text, "KeyboardInterrupt\n>>> None\n");
 }
+
+/// T6a U8b (reviewer #31, lead #33c): an import tries NAME/__init__.py
+/// and then NAME.py in one disk session (<findsrc>): the motor stays on
+/// between them and the folder's name map is read once. `import m` of a
+/// one-line module took 207 frames at U9 (136 at U7, before the package
+/// came first), 159 since; `import pk` 156 both.
+#[test]
+fn an_import_tries_both_names_in_one_disk_session() {
+    use honeycrisp::prodos::{build, Node, BLOCKS_140K};
+    let nodes = vec![Node::File("m.py".into(), b"X = 1\n".to_vec()),
+        Node::Dir("pk".into(), vec![Node::File("__init__.py".into(), b"Y = 2\n".to_vec())])];
+    let img = build(&nodes, "T", BLOCKS_140K).unwrap();
+    let frames = |line: &str| {
+        let mut r = Repl::boot().unwrap();
+        r.insert_disk(&img).unwrap();
+        let o = r.exec(line, 3000).unwrap();
+        assert_eq!(o.text, "", "{line}");
+        assert!(!r.m.sys.iwm.motor_on(), "the motor is off after {line}");
+        o.frames
+    };
+    let (m, pk) = (frames("import m"), frames("import pk"));
+    eprintln!("import m: {m} frames, import pk: {pk}");
+    assert!(m <= 175, "import m: {m} frames");
+    assert!(pk <= 172, "import pk: {pk} frames");
+}

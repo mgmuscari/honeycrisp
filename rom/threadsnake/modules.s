@@ -1004,11 +1004,90 @@ bi_fread:
 bi_tryread:
         lda #$0001
 fl_read:
-        pha                     ; 1,s: <tryread>'s
+        pha                     ; (<tryread>'s?)
         ldx #1
         ldy #1
         jsr bi_nargs
+        jsl pd_begin_l          ; (a disk session of its own)
+        lda #$0000
+        sta f:fl_keep
         jsr bi_arg0
+        pla
+        jmp fl_one
+
+; <findsrc>(path1, path2): the importer's two tries, a package's
+; NAME/__init__.py then a module's NAME.py, in one disk session (U8b,
+; reviewer #31): the motor stays on between them and the folder's name
+; map is read once (prodos.s pd_mkey). (its text, 0 or 1: which), or
+; None when neither is there; <tryread>'s errors.
+bi_findsrc:
+        ldx #2
+        ldy #2
+        jsr bi_nargs
+        jsl pd_begin_l
+        lda #$0001              ; the first: the motor kept on if it
+        sta f:fl_keep           ; isn't there
+        jsr bi_arg0
+        lda #$0001
+        jsr fl_one
+        lda r0+2
+        bne @got
+        lda #$0000              ; the second
+        sta f:fl_keep
+        ldy #4
+        lda [bi_args],y
+        sta t0
+        ldy #6
+        lda [bi_args],y
+        sta t0+2
+        lda #$0001
+        jsr fl_one
+        lda r0+2
+        bne @got2
+        rts                     ; (None)
+@got2:  lda #1<<1|1
+        bra @tup
+@got:   lda #0<<1|1
+@tup:   pha                     ; (1,s: which, an int)
+        lda r0
+        sta p0
+        lda r0+2
+        sta p0+2
+        jsr gc_hold             ; (its text)
+        lda #2
+        jsr tp_new
+        jsr md_held
+        ldy #8
+        lda t3
+        sta [p0],y
+        ldy #10
+        lda t3+2
+        sta [p0],y
+        ldy #12
+        pla
+        sta [p0],y
+        ldy #14
+        lda #$0000
+        sta [p0],y
+        jsr gc_drop
+        jmp p0_r0
+
+; The motor off unless fl_keep (<findsrc>'s first try, when it isn't
+; there).
+; Entry A16 I16; exit A16 I16. A clobbered.
+fl_done:
+        lda f:fl_keep
+        bne @x
+        jsl pd_done_l
+@x:     rts
+
+; r0 = the text of the file at the str path t0, read whole, CPython's
+; newlines, a 0 after it; when it isn't there (or is a directory): None
+; if A (<tryread>'s), else FileNotFoundError (IsADirectory's OSError).
+; OSError for a damaged disk or a map past 8 KB; MemoryError past a
+; str's size. The motor off after (fl_done).
+fl_one:
+        pha                     ; 1,s: <tryread>'s
         jsr str_t0
         bcs @str
         lda t0
@@ -1032,15 +1111,18 @@ fl_read:
         jsl pd_find_l
         bcs @found
         pha
+        cmp #$0000
+        beq @nf0                ; (not there: fl_keep's to keep on)
+        cmp #$28
+        beq @nf0
         jsl pd_done_l
         pla
-        beq @nf                 ; (not there; no disk is the same)
-        cmp #$28
-        beq @nf
         cmp #PD_EMAP
         beq @map
 @eio:   ldx #e_eio & $FFFF      ; (a damaged disk or a failed read)
 @raise: jmp ts_raise
+@nf0:   jsr fl_done
+        pla
 @nf:    lda 1,s                 ; not there: <tryread>'s None
         bne @none
         ldx #e_fnf & $FFFF
@@ -1084,7 +1166,7 @@ fl_read:
 @found: lda f:pd_est            ; a directory: its own error
         cmp #$000D
         bne @file
-        jsl pd_done_l
+        jsr fl_done
         lda 1,s
         bne @none
         ldx #e_isdir & $FFFF
