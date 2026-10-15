@@ -2617,8 +2617,15 @@ T4's bench set plus two new programs:
 |---|---|
 | `while`, `call`, `gl_read`, `gl_builtin` | +10% each |
 | `for`, `call_kw` (amended, #15) | +10% each |
+| `raise_hasattr` (amended, #37) | +10% |
 | the rest of T4's and T5's set | +3% |
-| boot | +2 frames |
+| boot | +3 frames (amended, #37) |
+
+`raise_hasattr` joined the +10% class at the close (#37). It is a
+top-level loop too (`for i in range(1000): hasattr(o, 'nope')`), paying
+the cache's hit path: 80 → 83 frames, +3.75%. Boot's line became +3
+frames at the close (#37): 56 → 59 since U1b, one frame (about 17 ms)
+over the old +2, the cost of the name table on two banks.
 
 `for` and `call_kw` moved to the +10% class at U3b (mailbox #15). Like
 `while` and `call`, they are top-level loops of 3-5 global ops an
@@ -3677,7 +3684,8 @@ names it would need 64K of its own until module dicts replace it.
       | fstr_bench | 138 | 139 | +0.7% | +3% |
       | **boot** | 56 | 59 | **+3** | +2 |
 
-    - **Two lines over, said plainly:**
+    - **Two lines over, said plainly** (both accepted at #37, the
+      table amended):
       - **raise_hasattr is 0.75% over its +3% line.** It is a top-level
         loop like `for` (`for i in range(1000): hasattr(o, 'nope')`),
         and the profile puts the growth in exactly what #15 moved `for`

@@ -106,11 +106,12 @@ programs (impl-bench.sh):
 | append, lower_split, split | 188, 214, 164 | 189, 214, 165 | ≤ +0.6% | +3% |
 | dict_get, sorted, iters | 176, 227, 318 | 176, 227, 319 | ≤ +0.3% | +3% |
 | sorted_key, raise_keyerror | 636, 214 | 636, 216 | +0.9% | +3% |
-| **raise_hasattr** | 80 | 83 | **+3.75%** | +3% |
+| raise_hasattr | 80 | 83 | +3.75% | +10% (#37; was +3%) |
 | fmt_bench, fstr_bench | 167, 138 | 168, 139 | +0.7% | +3% |
-| **boot** | 56 | 59 | **+3** | +2 |
+| boot | 56 | 59 | +3 | +3 (#37; was +2) |
 
-**Two lines are over, and they need the lead's ruling:**
+**Two lines were over their old limits. Both were accepted at #37, and
+the plan's table was amended:**
 - **raise_hasattr** is a top-level loop, `for i in range(1000):
   hasattr(o, 'nope')`. Its growth is STORE_GLOBAL and LOAD_GLOBAL on
   the cache's hit path, the same reason #15 moved `for` and `call_kw` to
@@ -213,9 +214,10 @@ The "No TabError" deviation is gone (U10).
   - the bad-block time (open() 246 frames against 73);
   - the import costs (#31v);
   - the dedup curve (the verifier's 4,000-item program: 6,198 → 795).
-- **The bench rule.** Two lines are over and named above. Neither was
-  raised to the lead before U11's full bench, although the verifier
-  reported boot 59 at every unit from U1b.
+- **The bench rule.** Two lines were over their limits and are named
+  above. Neither went to the lead until U11's full bench, although the
+  verifier reported boot 59 at every unit from U1b. The lead accepted
+  both at #37.
 - **The Pythia reference is at its cap** (5,993 of 6,000 bytes). Naming
   TabError and the built-in modules cost three phrases.
 
@@ -229,9 +231,8 @@ The "No TabError" deviation is gone (U10).
 - The Consequences check, the verifier's final pass and the reviewer's
   verdict are theirs to record below.
 
-## Open, for the lead or after T6a
+## Open, after T6a
 
-- Rulings on raise_hasattr (+3.75%) and boot (+3).
 - The retry budget was tuned on the emulator's images (#22, #23). A
   read on a real machine would settle it.
 - `sys` has only `modules`, `path` and `version`. `sys.exit`, `argv`
