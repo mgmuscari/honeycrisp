@@ -444,6 +444,11 @@ differs:
   floats yet). `string` has the constants and `capwords`, not
   `Formatter` or `Template`. All three print as `(built-in)`. Pinned by
   `tests/threadsnake/modules_builtin_dev.py`.
+- `sys` and `math` are found before `sys.path`, so a `math.py` on the
+  disk doesn't shadow `math`. On CPython builds that keep math in
+  `lib-dynload` (the oracle's), it does. `string` comes after
+  `sys.path`, as CPython's does. Pinned by
+  `tests/threadsnake/libs/math_shadow_dev`.
 - `from m import *` reads `__all__` natively, by index as 3.13 does: a
   list, tuple, str or range, and CPython's TypeError for anything else.
   An instance whose class has its own `__getitem__` is a TypeError too,

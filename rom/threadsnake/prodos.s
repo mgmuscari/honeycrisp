@@ -4,8 +4,9 @@
 ; only through the LONG veneers here (DBR = $FF while it runs: bank 0's
 ; I/O is never read with it, only through the bridge's rdblk).
 ;
-; A path is Python's: components split by '/', from the volume's root
-; (a leading '/', and the volume's own name after it, are allowed). Each
+; A path is Python's: components split by '/', from the disk's root (a
+; leading '/' is the root itself; a volume's name is never part of a
+; path, so a folder may share it: U8c, lead #33a). Each
 ; component is found through its directory's name map, PYNAMES
 ; (docs/threadsnake-disks.md): where a directory has one, it alone
 ; decides, comparing the Python name byte for byte; a directory without
@@ -74,19 +75,13 @@ pd_find:
         sta f:pd_cp
         lda #2                  ; the volume's directory
         sta f:pd_dkey
-        lda f:pd_pe             ; "/VOL/...": the volume's name, passed
+        lda f:pd_pe             ; "/...": from the root, as "..." is
         beq @nf
         lda [p1]
         and #$00FF
         cmp #'/'
         bne @comp
         lda #1
-        sta f:pd_cp
-        jsr pd_cend
-        jsr pd_isvol
-        bcc @comp
-        lda f:pd_ce             ; (past it and its '/')
-        inc a
         sta f:pd_cp
 @comp:  jsr pd_cend             ; the next component: pd_cp .. pd_ce
         lda f:pd_ce
@@ -133,42 +128,6 @@ pd_cend:
         bra @l
 @x:     tya
         sta f:pd_ce
-        rts
-
-; Carry set when the component pd_cp .. pd_ce is the volume's own name
-; (case aside), and a '/' or the end follows. Reads block 2.
-; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
-pd_isvol:
-        lda #2
-        jsr pd_block
-        bcs @no
-        lda f:PD_BUF_L+4        ; its length (low 4 bits)
-        and #$000F
-        sta f:pd_pn
-        lda f:pd_ce
-        sec
-        sbc f:pd_cp
-        cmp f:pd_pn
-        bne @no
-        ldx #$0000
-        lda f:pd_cp
-        tay
-@c:     txa
-        cmp f:pd_pn
-        bcs @yes
-        lda [p1],y
-        jsr pd_upper
-        sta f:pd_pnm            ; (scratch)
-        lda f:PD_BUF_L+5,x
-        and #$00FF
-        cmp f:pd_pnm
-        bne @no
-        inx
-        iny
-        bra @c
-@yes:   sec
-        rts
-@no:    clc
         rts
 
 ; A = the character A (low byte) upper-cased.

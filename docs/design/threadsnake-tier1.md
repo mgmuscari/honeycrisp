@@ -3512,6 +3512,19 @@ names it would need 64K of its own until module dicts replace it.
   - **RED:** `an_import_tries_both_names_in_one_disk_session` (207 >
     175).
   - **ROM:** `$FE` +176, `$FF` 7,891 (+51).
+- **U8c. Paths and a deviation** (lead #33a, #33b, the verifier's #32v).
+  - **A leading `/` is the disk's root, and a volume's name is never
+    part of a path,** for import and open() alike (one lookup, #7).
+    pd_find no longer skips a first component that spells the volume's
+    name (pd_isvol is gone), so a folder `pkg` on a volume the tool
+    named PKG imports. docs/threadsnake-disks.md states the rule. This
+    reverses U5's "a leading `/VOL` is passed over".
+  - **math's shadowing is a deviation line** (`libs/math_shadow_dev`):
+    the oracle's CPython keeps math in lib-dynload, after sys.path.
+  - **RED:** `a_leading_slash_is_the_disks_root_and_never_its_volume`
+    (`/pkg/data.txt` read the root's file). U5b's map pin now names
+    `/sub/a.txt` instead of `/BIG/sub/a.txt`. The deviation pin went in
+    with its line.
 - **U9. Constant dedup as a hash (T1 #50).**
   - Measure first. A 1,000-term line and a 1,000-item display, frames
     per item at 250, 500 and 1,000, show whether `cp_add_const`'s

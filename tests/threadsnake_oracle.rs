@@ -849,7 +849,7 @@ fn a_name_map_over_8_kb_is_an_oserror_naming_its_folder() {
     let mut at_sub = img.clone();
     big(&mut at_sub, sub);
     assert_eq!(read_on(&at_sub, "sub/a.txt", 3000), "OSError: the name map of folder 'sub' is over 8 KB\n");
-    assert_eq!(read_on(&at_sub, "/BIG/sub/a.txt", 3000), "OSError: the name map of folder '/BIG/sub' is over 8 KB\n");
+    assert_eq!(read_on(&at_sub, "/sub/a.txt", 3000), "OSError: the name map of folder '/sub' is over 8 KB\n");
     let mut at_root = img.clone();
     big(&mut at_root, 2);
     assert_eq!(read_on(&at_root, "sub/a.txt", 3000), "OSError: the name map of folder '/' is over 8 KB\n");
@@ -954,4 +954,24 @@ fn an_import_tries_both_names_in_one_disk_session() {
     eprintln!("import m: {m} frames, import pk: {pk}");
     assert!(m <= 175, "import m: {m} frames");
     assert!(pk <= 172, "import pk: {pk} frames");
+}
+
+/// T6a U8c (lead #33a): a leading '/' is the root of the disk in slot 6,
+/// and a volume's name is never part of a path, for import and open()
+/// alike, so a folder may share the volume's name (the tool names the
+/// volume after the folder it was made from).
+#[test]
+fn a_leading_slash_is_the_disks_root_and_never_its_volume() {
+    use honeycrisp::prodos::{build, Node, BLOCKS_140K};
+    let nodes = vec![Node::File("data.txt".into(), b"root\n".to_vec()),
+        Node::Dir("pkg".into(), vec![Node::File("__init__.py".into(), b"".to_vec()),
+            Node::File("mod.py".into(), b"X = 'pkg.mod'\n".to_vec()), Node::File("data.txt".into(), b"inner\n".to_vec())])];
+    let img = build(&nodes, "PKG", BLOCKS_140K).unwrap();
+    assert_eq!(read_on(&img, "/data.txt", 3000), "root\n");
+    assert_eq!(read_on(&img, "data.txt", 3000), "root\n");
+    assert_eq!(read_on(&img, "/pkg/data.txt", 3000), "inner\n");
+    assert_eq!(read_on(&img, "/PKG/data.txt", 3000), fnf("/PKG/data.txt"), "a volume name is no folder");
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk(&img).unwrap();
+    assert_eq!(r.exec("import pkg.mod; print(pkg.mod.X, pkg.mod.__file__)", 3000).unwrap().text, "pkg.mod /pkg/mod.py\n");
 }

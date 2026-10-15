@@ -73,6 +73,13 @@ simple names works with no map at all.
 `import` and `open()` find a file the same way, one path component at a
 time. `open('data/my_list.txt')` reads `DATA/MY.LIST.TXT`.
 
+**Paths start at the disk's root.** A path is relative to the root of
+the disk in slot 6, drive 1, with or without a leading `/`: `'/data.txt'`
+and `'data.txt'` are the same file. A volume's name is never part of a
+Threadsnake path, so `'/LIBS/data.txt'` is a folder `LIBS` on the disk,
+not the volume `LIBS`. A folder may share the volume's name, which the
+tool gives after the folder it was made from.
+
 ## A damaged disk
 
 A disk's own pointers aren't trusted. A directory whose chain of blocks
