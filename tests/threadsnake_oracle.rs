@@ -20,6 +20,13 @@
 //! `# frames: N` raises a program's frame budget (default 3000).
 //! `# torture: skip` keeps a program out of the collect-every-allocation run.
 //! Skips, saying why, when `python3` is missing.
+//!
+//! A program with files (T6a): `tests/threadsnake/libs/CASE/main.py` and
+//! the rest of its folder. CPython runs `main.py` in that folder (`-B`: no
+//! `__pycache__` left in the tree); the IIgs gets the folder as a ProDOS
+//! disk in slot 6 (src/prodos.rs) and `main.py` in the program buffer.
+//! Its `# ...` lines are main.py's, and the deviations doc names
+//! `tests/threadsnake/libs/CASE`.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -42,7 +49,11 @@ fn python() -> Option<&'static Path> {
 }
 
 fn cpython(path: &Path) -> Option<String> {
-    let out = Command::new(python()?).arg("-I").arg(path).output().ok()?;
+    let out = if path.file_name().is_some_and(|n| n == "main.py") {
+        Command::new(python()?).args(["-B", "-E", "-s", "main.py"]).current_dir(path.parent()?).output().ok()?
+    } else {
+        Command::new(python()?).arg("-I").arg(path).output().ok()?
+    };
     let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
@@ -54,13 +65,20 @@ fn cpython(path: &Path) -> Option<String> {
     Some(s)
 }
 
-fn iigs(src: &str, frames: u64, torture: bool) -> Result<(String, u64), String> {
+fn iigs(src: &str, disk: Option<&[u8]>, frames: u64, torture: bool) -> Result<(String, u64), String> {
     let mut r = Repl::boot()?;
+    if let Some(img) = disk {
+        r.insert_disk(img)?;
+    }
     if torture {
         r.torture();
     }
     r.load_program(src)?;
     let out = r.exec("run()", frames)?;
+    // (T6a U11b, reviewer #39: the reader writes nothing, ever)
+    if r.m.sys.iwm.nibbles_written != 0 {
+        return Err(format!("{} nibbles written to the disk", r.m.sys.iwm.nibbles_written));
+    }
     Ok((out.text, out.frames))
 }
 
@@ -89,7 +107,18 @@ fn first_difference(a: &str, b: &str) -> String {
 /// Check one program; Err describes the mismatch.
 fn check(path: &Path, deviations: &str, torture: bool) -> Result<String, String> {
     let src = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-    let name = path.file_name().unwrap().to_string_lossy().into_owned();
+    let lib = path.file_name().is_some_and(|n| n == "main.py");
+    let name = if lib {
+        format!("libs/{}", path.parent().unwrap().file_name().unwrap().to_string_lossy())
+    } else {
+        path.file_name().unwrap().to_string_lossy().into_owned()
+    };
+    let disk = if lib {
+        let nodes = honeycrisp::prodos::read_folder(path.parent().unwrap())?;
+        Some(honeycrisp::prodos::build(&nodes, "LIBS", honeycrisp::prodos::BLOCKS_140K)?)
+    } else {
+        None
+    };
     let frames = src
         .lines()
         .find_map(|l| l.trim().strip_prefix("# frames:"))
@@ -119,7 +148,7 @@ fn check(path: &Path, deviations: &str, torture: bool) -> Result<String, String>
         e
     };
     let frames = if torture { frames * 20 } else { frames };
-    let (got, used) = iigs(&src, frames, torture).map_err(|e| format!("{name}: {e}"))?;
+    let (got, used) = iigs(&src, disk.as_deref(), frames, torture).map_err(|e| format!("{name}: {e}"))?;
     let same = if deviation.is_empty() { same_output(&expected, &got) } else { got == expected };
     if !same {
         return Err(format!(
@@ -154,6 +183,8 @@ fn run_corpus(torture: bool) {
         .unwrap()
         .map(|e| e.unwrap().path())
         .filter(|p| p.extension().is_some_and(|x| x == "py"))
+        .chain(std::fs::read_dir(dir.join("tests/threadsnake/libs")).into_iter().flatten()
+            .map(|e| e.unwrap().path().join("main.py")))
         .filter(|p| !torture || !std::fs::read_to_string(p).unwrap().contains("# torture: skip"))
         .collect();
     files.sort();
@@ -504,7 +535,7 @@ fn some_syntax_errors_word_for_word() {
         ("class C:\n    return 1\n", "SyntaxError: 'return' outside function"),
         ("class C:\n    yield 1\n", "SyntaxError: 'yield' outside function"),
     ] {
-        let (got, _) = iigs(src, 300, false).unwrap();
+        let (got, _) = iigs(src, None, 300, false).unwrap();
         assert_eq!(got, format!("{line}\n"), "{src:?}");
     }
 }
@@ -599,7 +630,7 @@ fn a_chained_error_prints_one_line() {
         ("try:\n    [][1]\nexcept IndexError as e:\n    raise KeyError('k') from e\n", "KeyError: 'k'\n"),
         ("try:\n    1 // 0\nfinally:\n    print('ran')\n", "ran\nZeroDivisionError: integer division or modulo by zero\n"),
     ] {
-        let (got, _) = iigs(src, 300, false).unwrap();
+        let (got, _) = iigs(src, None, 300, false).unwrap();
         assert_eq!(got, line, "{src:?}");
     }
 }
@@ -679,4 +710,419 @@ fn many_try_statements_compile_in_linear_time() {
     let (a, b) = (frames(150), frames(300));
     eprintln!("150 trys: {a} frames, 300: {b}");
     assert!(b / a < 2.2, "150 trys: {a} frames, 300: {b}");
+}
+
+/// T6a U5 (#5.2): a disk read never hangs and always ends with the motor
+/// off. With no disk, open() is FileNotFoundError (nothing is there);
+/// with every sector of track 0 (the volume directory) unreadable, it is
+/// OSError: [Errno 5]; and after each, a loop runs as fast as on a
+/// machine that never touched the drive (the motor-detect slowdown would
+/// hold it at 1 MHz).
+#[test]
+fn a_failed_disk_read_ends_with_the_motor_off() {
+    const LOOP: &str = "i = 0\nwhile i < 10000:\n    i = i + 1\nprint(i)\n";
+    let base = {
+        let mut r = Repl::boot().unwrap();
+        r.load_program(LOOP).unwrap();
+        r.exec("run()", 2000).unwrap().frames
+    };
+    // No disk.
+    let mut r = Repl::boot().unwrap();
+    let out = r.exec("open('data.txt')", 2000).unwrap();
+    assert_eq!(out.text, "FileNotFoundError: [Errno 2] No such file or directory: 'data.txt'\n");
+    assert!(!r.m.sys.iwm.motor_on(), "the motor is off after the failed read");
+    r.load_program(LOOP).unwrap();
+    let after = r.exec("run()", 2000).unwrap();
+    assert_eq!(after.text, "10000\n");
+    assert!(after.frames <= base + 1, "the loop after a failed read: {} frames, {base} before", after.frames);
+    // Track 0's data fields corrupted: every checksum fails.
+    let nodes = vec![honeycrisp::prodos::Node::File("data.txt".into(), b"hello\n".to_vec())];
+    let img = honeycrisp::prodos::build(&nodes, "BAD", honeycrisp::prodos::BLOCKS_140K).unwrap();
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk(&img).unwrap();
+    let tr = &mut r.m.sys.iwm.disks[0].as_mut().unwrap().tracks[0];
+    let mut hits = 0;
+    for i in 0..tr.len() - 60 {
+        if tr[i] == 0xD5 && tr[i + 1] == 0xAA && tr[i + 2] == 0xAD {
+            tr[i + 3 + 40] = if tr[i + 3 + 40] == 0x96 { 0x97 } else { 0x96 };
+            hits += 1;
+        }
+    }
+    assert_eq!(hits, 16, "every sector of track 0");
+    r.m.sys.write(0x00_6A10, 0); // (the head known, as on a warm start: the block's own cost)
+    let out = r.exec("open('data.txt')", 4000).unwrap();
+    assert_eq!(out.text, "OSError: [Errno 5] Input/output error\n");
+    // U5b (#20.4), #23: a block gives up within its one budget
+    // (PD_FIELDS address fields, PD_TRIES checksums: 246 frames, a good
+    // disk's open() of two blocks 73; it was 32 tries a sector at U5).
+    assert!(out.frames <= 260, "a block of bad checksums: open() {} frames", out.frames);
+    assert!(!r.m.sys.iwm.motor_on(), "the motor is off after the failed read");
+    r.load_program(LOOP).unwrap();
+    let after = r.exec("run()", 2000).unwrap();
+    assert!(after.frames <= base + 1, "the loop after a failed read: {} frames, {base} before", after.frames);
+    // And a good read, the same.
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk(&img).unwrap();
+    assert_eq!(r.exec("print(open('data.txt').read())", 2000).unwrap().text, "hello\n\n");
+    assert!(!r.m.sys.iwm.motor_on(), "the motor is off after the read");
+    r.load_program(LOOP).unwrap();
+    let after = r.exec("run()", 2000).unwrap();
+    assert!(after.frames <= base + 1, "the loop after a read: {} frames, {base} before", after.frames);
+}
+
+/// T6a U3c: run() makes a new __main__, which may take the old one's
+/// freed address; a name line found in the old one (name, dict, epoch)
+/// must not answer for the new (md_new moves the epoch). And a global
+/// the old program bound is gone.
+#[test]
+fn run_starts_with_no_old_globals() {
+    let mut r = Repl::boot().unwrap();
+    for _ in 0..3 {
+        r.load_program("k = 1\ndef f():\n    return k\nprint(f(), k)\n").unwrap();
+        assert_eq!(r.exec("run()", 600).unwrap().text, "1 1\n");
+        r.load_program("def f():\n    return k\nprint(f())\n").unwrap();
+        assert_eq!(r.exec("run()", 600).unwrap().text, "NameError: name 'k' is not defined\n");
+    }
+}
+
+/// The volume's (or a folder's, by its key block) name map: its entry's
+/// byte offset in that directory's key block.
+fn map_entry(img: &[u8], dir: usize) -> usize {
+    (1..13).map(|s| dir * 512 + 4 + 39 * s)
+        .find(|&e| img[e] >> 4 != 0 && img[e + 1..e + 1 + (img[e] & 15) as usize] == *b"PYNAMES")
+        .expect("a name map")
+}
+
+/// The volume's name map's text replaced (a seedling: 512 bytes at most).
+fn set_map(img: &mut [u8], text: &[u8]) {
+    let e = map_entry(img, 2);
+    let key = img[e + 0x11] as usize | (img[e + 0x12] as usize) << 8;
+    img[key * 512..key * 512 + 512].fill(0);
+    img[key * 512..key * 512 + text.len()].copy_from_slice(text);
+    img[e + 0x15..e + 0x18].copy_from_slice(&(text.len() as u32).to_le_bytes()[..3]);
+}
+
+/// What `open(path).read()` prints on a fresh machine with `img` in the
+/// drive; the motor is off after it.
+fn read_on(img: &[u8], path: &str, budget: u64) -> String {
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk(img).unwrap();
+    let out = r.exec(&format!("print(open({path:?}).read(), end='')"), budget).unwrap().text;
+    assert!(!r.m.sys.iwm.motor_on(), "the motor is off after open({path:?}): {out}");
+    assert_eq!(r.m.sys.iwm.nibbles_written, 0, "nothing written by open({path:?})");
+    out
+}
+
+fn fnf(path: &str) -> String {
+    format!("FileNotFoundError: [Errno 2] No such file or directory: '{path}'\n")
+}
+
+/// T6a U5b (#18.1, #19.1): the name map's first line is its version,
+/// `THREADSNAKE NAMES 1` and a CR, exactly, and never a pair. A map with
+/// another (a later version), or none, is no map: the directory is read
+/// by the default spelling, as docs/threadsnake-disks.md promises. The
+/// ROM and the host's reader (the oracle) agree.
+#[test]
+fn a_name_map_is_read_only_under_its_version_line() {
+    use honeycrisp::prodos::{build, Node, Volume, BLOCKS_140K};
+    let img = build(&[Node::File("x_y.txt".into(), b"hi\n".to_vec())], "VER", BLOCKS_140K).unwrap();
+    assert!(Volume::new(&img).index(2).is_some());
+    assert_eq!(read_on(&img, "x_y.txt", 3000), "hi\n");
+    assert_eq!(read_on(&img, "X.Y.TXT", 3000), fnf("X.Y.TXT"), "the map alone decides");
+    assert_eq!(read_on(&img, "THREADSNAKE", 3000), fnf("THREADSNAKE"), "the version line is no pair");
+    for text in [&b"THREADSNAKE NAMES 2\rx_y.txt Q.TXT\r"[..], b"x_y.txt Q.TXT\r", b"THREADSNAKE NAMES 1", b"THREADSNAKE NAMES 10\rx_y.txt Q.TXT\r"] {
+        let mut img = img.clone();
+        set_map(&mut img, text);
+        let shown = String::from_utf8_lossy(text);
+        assert!(Volume::new(&img).index(2).is_none(), "the oracle: no map under {shown:?}");
+        assert_eq!(read_on(&img, "x_y.txt", 3000), "hi\n", "{shown:?}");
+        assert_eq!(read_on(&img, "X.Y.TXT", 3000), "hi\n", "{shown:?}: the default spelling");
+    }
+}
+
+/// T6a U5b (#18.3, #20.3): a name map over the ROM's 8 KB is never "not
+/// found": open() raises OSError naming the folder whose map it is.
+#[test]
+fn a_name_map_over_8_kb_is_an_oserror_naming_its_folder() {
+    use honeycrisp::prodos::{build, Node, Volume, BLOCKS_140K};
+    let nodes = vec![Node::Dir("sub".into(), vec![Node::File("a.txt".into(), b"a\n".to_vec())])];
+    let img = build(&nodes, "BIG", BLOCKS_140K).unwrap();
+    let sub = Volume::new(&img).lookup("sub").unwrap().key;
+    let big = |img: &mut Vec<u8>, dir: usize| {
+        let e = map_entry(img, dir);
+        img[e + 0x15..e + 0x18].copy_from_slice(&8193u32.to_le_bytes()[..3]);
+    };
+    let mut at_sub = img.clone();
+    big(&mut at_sub, sub);
+    assert_eq!(read_on(&at_sub, "sub/a.txt", 3000), "OSError: the name map of folder 'sub' is over 8 KB\n");
+    assert_eq!(read_on(&at_sub, "/sub/a.txt", 3000), "OSError: the name map of folder '/sub' is over 8 KB\n");
+    let mut at_root = img.clone();
+    big(&mut at_root, 2);
+    assert_eq!(read_on(&at_root, "sub/a.txt", 3000), "OSError: the name map of folder '/' is over 8 KB\n");
+    // 8 KB itself is a map (of zeros: no pairs, so not found).
+    let mut at_max = img.clone();
+    let e = map_entry(&at_max, sub);
+    at_max[e + 0x15..e + 0x18].copy_from_slice(&8192u32.to_le_bytes()[..3]);
+    assert_ne!(read_on(&at_max, "sub/a.txt", 3000), "OSError: the name map of folder 'sub' is over 8 KB\n");
+}
+
+/// T6a U5b (#19v, reviewer #19): a disk's own pointers are input. A
+/// directory whose chain of blocks loops, walked whole (no map, or a map
+/// line for a file that isn't there), ends in OSError [Errno 5] after
+/// PD_DIRMAX blocks, the motor off; and the rest of the volume header's
+/// and an entry's fields can't make a read hang or overrun: a key block of
+/// 0 or past the volume, or a seedling's eof past its one block, is EIO.
+#[test]
+fn a_corrupt_directory_or_entry_ends_in_eio() {
+    use honeycrisp::prodos::{build, Node, BLOCKS_140K};
+    const EIO: &str = "OSError: [Errno 5] Input/output error\n";
+    let img = build(&[Node::File("x_y.txt".into(), b"hi\n".to_vec())], "CYC", BLOCKS_140K).unwrap();
+    let cycle = |img: &mut Vec<u8>| img[5 * 512 + 2] = 2; // block 5's next: block 2
+    // No map: the walk reads the whole chain.
+    let mut hand = img.clone();
+    let e = map_entry(&hand, 2);
+    hand[e] = 0;
+    cycle(&mut hand);
+    assert_eq!(read_on(&hand, "nope.txt", 3000), EIO);
+    assert_eq!(read_on(&hand, "x_y.txt", 3000), EIO, "the walk for a map meets the loop first");
+    // A map line for a file that isn't there.
+    let mut ghost = img.clone();
+    set_map(&mut ghost, b"THREADSNAKE NAMES 1\rx_y.txt X.Y.TXT\rghost.txt GHOST.TXT\r");
+    cycle(&mut ghost);
+    assert_eq!(read_on(&ghost, "ghost.txt", 3000), EIO);
+    // The header's counts aren't trusted (the ROM walks 13 entries of 39
+    // bytes a block, as ProDOS 8 does): entry length, entries per block,
+    // file count.
+    for (off, v) in [(0x1F, 0u8), (0x1F, 0xFF), (0x20, 0), (0x20, 0xFF), (0x21, 0xFF), (0x22, 0xFF)] {
+        let mut f = img.clone();
+        f[2 * 512 + 4 + off] = v;
+        assert_eq!(read_on(&f, "x_y.txt", 3000), "hi\n", "header byte {off:#x} = {v:#x}");
+    }
+    // The file's entry: its key block 0 or past the volume, its eof past
+    // its one block.
+    let file = (1..13).map(|s| 2 * 512 + 4 + 39 * s).find(|&e| img[e + 1..e + 8] == *b"X.Y.TXT").unwrap();
+    for (off, bytes) in [(0x11, &[0u8, 0][..]), (0x11, &[0x00, 0x02][..]), (0x15, &[0x01, 0x02, 0][..])] {
+        let mut f = img.clone();
+        f[file + off..file + off + bytes.len()].copy_from_slice(bytes);
+        assert_eq!(read_on(&f, "x_y.txt", 3000), EIO, "entry byte {off:#x} = {bytes:?}");
+    }
+}
+
+/// T6a U5b (#21): a long read is breakable. Ctrl-C typed mid-read stops
+/// it within a block (the read polls before each), KeyboardInterrupt,
+/// with the motor off.
+#[test]
+fn ctrl_c_stops_a_long_read_within_a_block() {
+    use honeycrisp::prodos::{build, Node, BLOCKS_140K};
+    let text: Vec<u8> = (0..30_000).map(|i| if i % 50 == 49 { b'\n' } else { b'a' + (i % 26) as u8 }).collect();
+    let img = build(&[Node::File("big.txt".into(), text)], "LONG", BLOCKS_140K).unwrap();
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk(&img).unwrap();
+    let whole = r.exec("t = open('big.txt').read()", 3000).unwrap().frames;
+    assert!(whole > 400, "a 59-block read: {whole} frames");
+    r.exec("t = None", 100).unwrap();
+    r.type_line("t = open('big.txt').read()");
+    r.frames(whole / 2);
+    assert!(r.m.sys.iwm.motor_on(), "mid-read");
+    r.sync();
+    let at = r.m.sys.scc.b.tx.len();
+    r.press(3);
+    let mut n = 0;
+    while !(r.m.sys.scc.b.tx.len() > at && r.m.sys.scc.b.tx.ends_with(honeycrisp::threadsnake::PROMPT)) && n < 60 {
+        r.frames(1);
+        n += 1;
+    }
+    assert!(n <= 25, "stopped within a block: {n} frames");
+    assert!(!r.m.sys.iwm.motor_on(), "the motor is off");
+    assert_eq!(r.exec("print(t)", 60).unwrap().text, "KeyboardInterrupt\n>>> None\n");
+}
+
+/// T6a U8b (reviewer #31, lead #33c): an import tries NAME/__init__.py
+/// and then NAME.py in one disk session (<findsrc>): the motor stays on
+/// between them and the folder's name map is read once. `import m` of a
+/// one-line module took 207 frames at U9 (136 at U7, before the package
+/// came first), 159 since; `import pk` 156 both.
+#[test]
+fn an_import_tries_both_names_in_one_disk_session() {
+    use honeycrisp::prodos::{build, Node, BLOCKS_140K};
+    let nodes = vec![Node::File("m.py".into(), b"X = 1\n".to_vec()),
+        Node::Dir("pk".into(), vec![Node::File("__init__.py".into(), b"Y = 2\n".to_vec())])];
+    let img = build(&nodes, "T", BLOCKS_140K).unwrap();
+    let frames = |line: &str| {
+        let mut r = Repl::boot().unwrap();
+        r.insert_disk(&img).unwrap();
+        r.m.sys.write(0x00_6A10, 0); // (the head known, as on a warm start: a cold one adds a recal)
+        let o = r.exec(line, 3000).unwrap();
+        assert_eq!(o.text, "", "{line}");
+        assert!(!r.m.sys.iwm.motor_on(), "the motor is off after {line}");
+        o.frames
+    };
+    let (m, pk) = (frames("import m"), frames("import pk"));
+    eprintln!("import m: {m} frames, import pk: {pk}");
+    assert!(m <= 175, "import m: {m} frames");
+    assert!(pk <= 172, "import pk: {pk} frames");
+}
+
+/// T6a U8c (lead #33a): a leading '/' is the root of the disk in slot 6,
+/// and a volume's name is never part of a path, for import and open()
+/// alike, so a folder may share the volume's name (the tool names the
+/// volume after the folder it was made from).
+#[test]
+fn a_leading_slash_is_the_disks_root_and_never_its_volume() {
+    use honeycrisp::prodos::{build, Node, BLOCKS_140K};
+    let nodes = vec![Node::File("data.txt".into(), b"root\n".to_vec()),
+        Node::Dir("pkg".into(), vec![Node::File("__init__.py".into(), b"".to_vec()),
+            Node::File("mod.py".into(), b"X = 'pkg.mod'\n".to_vec()), Node::File("data.txt".into(), b"inner\n".to_vec())])];
+    let img = build(&nodes, "PKG", BLOCKS_140K).unwrap();
+    assert_eq!(read_on(&img, "/data.txt", 3000), "root\n");
+    assert_eq!(read_on(&img, "data.txt", 3000), "root\n");
+    assert_eq!(read_on(&img, "/pkg/data.txt", 3000), "inner\n");
+    assert_eq!(read_on(&img, "/PKG/data.txt", 3000), fnf("/PKG/data.txt"), "a volume name is no folder");
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk(&img).unwrap();
+    assert_eq!(r.exec("import pkg.mod; print(pkg.mod.X, pkg.mod.__file__)", 3000).unwrap().text, "pkg.mod /pkg/mod.py\n");
+}
+
+/// T6a U11b (reviewer #38, lead #39): the reader never writes to a
+/// floppy. Its mode-register write is a data write while the motor runs,
+/// so with the motor started by a program (`poke(0xC0E9, 0)`) open() must
+/// first stop it: not one nibble of the disk changes, and the read works.
+#[test]
+fn a_read_with_the_motor_already_running_writes_nothing() {
+    use honeycrisp::prodos::{build, Node, BLOCKS_140K};
+    let img = build(&[Node::File("data.txt".into(), b"hello\n".to_vec())], "RO", BLOCKS_140K).unwrap();
+    for setup in ["poke(0xC0E9, 0)", "poke(0xC0E9, 0); poke(0xC0EA, 0)"] {
+        let mut r = Repl::boot().unwrap();
+        r.insert_disk(&img).unwrap();
+        let before = r.m.sys.iwm.disks[0].as_ref().unwrap().tracks.clone();
+        r.exec(setup, 100).unwrap();
+        assert!(r.m.sys.iwm.motor_on(), "{setup}: the motor runs");
+        let out = r.exec("print(open('data.txt').read(), end='')", 4000).unwrap();
+        assert_eq!(out.text, "hello\n", "{setup}");
+        let after = &r.m.sys.iwm.disks[0].as_ref().unwrap().tracks;
+        for (t, (a, b)) in before.iter().zip(after).enumerate() {
+            assert!(a == b, "{setup}: track {t} was written");
+        }
+        assert_eq!(r.m.sys.iwm.nibbles_written, 0, "{setup}: no nibble written");
+        assert!(!r.m.sys.iwm.motor_on(), "{setup}: the motor is off after");
+    }
+}
+
+/// T6a U11b (#38, #39): a reset in the middle of a read leaves no stale
+/// disk state behind: ts_init forgets the motor (pd_on) and the head
+/// (pd_ht), so the next open() starts the motor itself.
+#[test]
+fn a_reset_mid_read_leaves_the_next_open_working() {
+    use honeycrisp::prodos::{build, Node, BLOCKS_140K};
+    let text: Vec<u8> = (0..20_000).map(|i| if i % 50 == 49 { b'\n' } else { b'a' + (i % 26) as u8 }).collect();
+    let img = build(&[Node::File("big.txt".into(), text), Node::File("data.txt".into(), b"hello\n".to_vec())], "RST", BLOCKS_140K).unwrap();
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk(&img).unwrap();
+    r.exec("open('data.txt')", 4000).unwrap(); // (the cold start's recal done: U11c)
+    r.type_line("t = open('big.txt').read()");
+    r.frames(200);
+    assert!(r.m.sys.iwm.motor_on(), "mid-read");
+    r.m.reset();
+    let mut back = false;
+    for _ in 0..600 {
+        r.m.run_frame();
+        if honeycrisp::threadsnake::screen(&r.m).iter().any(|l| l.starts_with(">>>")) {
+            back = true;
+            break;
+        }
+    }
+    assert!(back, "back at >>>");
+    r.frames(2);
+    r.m.sys.write(honeycrisp::rom::TS_FLAGS as u32, honeycrisp::rom::TS_SERIAL);
+    r.sync();
+    let o = r.exec("print(open('data.txt').read(), end='')", 4000).unwrap();
+    assert_eq!(o.text, "hello\n");
+    // A warm start keeps pd_ht (U11c, #46): no recal (cold: one, ~190 frames).
+    assert!(o.frames <= 140, "the first read after a warm reset: {} frames", o.frames);
+    // A head position that is wrong (power-on garbage) finds the right
+    // track again (the wrong-track recal), so ts_init needn't force one.
+    for ht in [30u8, 0x50, 0xFE] {
+        r.m.sys.write(0x00_6A10, ht);
+        assert_eq!(r.exec("print(open('data.txt').read(), end='')", 4000).unwrap().text, "hello\n", "pd_ht {ht:#x}");
+    }
+}
+
+/// T6a U11c (reviewer #42, lead #43): a head left on a half track (a
+/// stale pd_ht across a reset or a power-on: a real Disk II can stop
+/// there, and no address field decodes) gives "no disk" at once; the
+/// first such miss in a block recalibrates and retries. And an empty
+/// drive still ends in FileNotFoundError, the motor off.
+#[test]
+fn a_head_on_a_half_track_recalibrates_and_reads() {
+    use honeycrisp::prodos::{build, Node, BLOCKS_140K};
+    let img = build(&[Node::File("data.txt".into(), b"hello\n".to_vec())], "HALF", BLOCKS_140K).unwrap();
+    for (head, pd_ht) in [(31, 0u8), (31, 31), (1, 0)] {
+        let mut r = Repl::boot().unwrap();
+        r.insert_disk(&img).unwrap();
+        r.m.sys.iwm.silent_half_tracks = true; // (the test-only switch, #45)
+        r.m.sys.iwm.half_track[0] = head;
+        r.m.sys.write(0x00_6A10, pd_ht);
+        assert_eq!(r.exec("print(open('data.txt').read(), end='')", 4000).unwrap().text, "hello\n", "head {head}, pd_ht {pd_ht}");
+        assert!(!r.m.sys.iwm.motor_on());
+    }
+    // No disk: the first open() after boot recals once (332 frames, 100
+    // before U11c); once that has proven the head, no disk is quick again.
+    let mut r = Repl::boot().unwrap();
+    let o = r.exec("open('data.txt')", 4000).unwrap();
+    assert_eq!(o.text, fnf("data.txt"));
+    assert!(!r.m.sys.iwm.motor_on(), "the motor is off with no disk");
+    assert!(o.frames <= 360, "no disk, first: {} frames", o.frames);
+    let o = r.exec("open('data.txt')", 4000).unwrap();
+    assert_eq!(o.text, fnf("data.txt"));
+    assert!(!r.m.sys.iwm.motor_on(), "the motor is off with no disk");
+    assert!(o.frames <= 110, "no disk, again: {} frames", o.frames);
+}
+
+/// T6a U11c (#46): a cold start doesn't know where the head is, so its
+/// first read recalibrates once (about 190 frames); the next doesn't.
+/// A pd_ht that can't be a place to seek from ($FE, the verifier's case;
+/// an odd one) is taken as unknown: one recal, not a seek from nowhere.
+#[test]
+fn a_cold_start_recalibrates_once() {
+    use honeycrisp::prodos::{build, Node, BLOCKS_140K};
+    let img = build(&[Node::File("data.txt".into(), b"hello\n".to_vec())], "COLD", BLOCKS_140K).unwrap();
+    let read = "print(open('data.txt').read(), end='')";
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk(&img).unwrap();
+    let cold = r.exec(read, 4000).unwrap();
+    let warm = r.exec(read, 4000).unwrap();
+    assert_eq!((cold.text.as_str(), warm.text.as_str()), ("hello\n", "hello\n"));
+    eprintln!("cold {} frames, then {}", cold.frames, warm.frames);
+    assert!(cold.frames >= warm.frames + 120 && cold.frames <= warm.frames + 260, "cold {}, then {}", cold.frames, warm.frames);
+    for ht in [0xFEu8, 33] {
+        r.m.sys.write(0x00_6A10, ht);
+        let o = r.exec(read, 4000).unwrap();
+        assert_eq!(o.text, "hello\n", "pd_ht {ht:#x}");
+        assert!(o.frames <= cold.frames + 20, "pd_ht {ht:#x}: {} frames (cold {})", o.frames, cold.frames);
+    }
+}
+
+/// T6a U11d (lead #47): Ctrl-C during a cold start's recalibration stops
+/// it within about 0.2 s with the motor off, and the next read finds
+/// track 0 afresh.
+#[test]
+fn ctrl_c_stops_a_cold_recalibration() {
+    use honeycrisp::prodos::{build, Node, BLOCKS_140K};
+    let img = build(&[Node::File("data.txt".into(), b"hello\n".to_vec())], "COLD", BLOCKS_140K).unwrap();
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk(&img).unwrap();
+    r.type_line("t = open('data.txt').read()");
+    r.frames(80);
+    assert!(r.m.sys.iwm.motor_on(), "mid-recal");
+    r.sync();
+    let at = r.m.sys.scc.b.tx.len();
+    r.press(3);
+    let mut n = 0;
+    while !(r.m.sys.scc.b.tx.len() > at && r.m.sys.scc.b.tx.ends_with(honeycrisp::threadsnake::PROMPT)) && n < 300 {
+        r.frames(1);
+        n += 1;
+    }
+    assert!(n <= 12, "stopped within 0.2 s: {n} frames");
+    assert!(!r.m.sys.iwm.motor_on(), "the motor is off");
+    assert_eq!(r.exec("print(open('data.txt').read(), end='')", 4000).unwrap().text, "KeyboardInterrupt\n>>> hello\n");
 }

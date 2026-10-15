@@ -1490,15 +1490,90 @@ fn a_catch_filter_ends_with_its_session() {
 
 /// Mailbox #43.2, #50.1: the driver's code is marked (CF_DRIVER) and hidden
 /// from pauses, as the prelude's is: at >>> with the debugger on, an error
-/// inside the driver (its state() calling a peek the user rebound) prints
-/// as it is and never pauses.
+/// inside the driver (its state() calling a peek rebound in its own module,
+/// through __globals__: since T6a U2 the user's globals are another
+/// module's, which the driver never sees) prints as it is and never pauses.
 #[test]
 fn an_error_in_the_drivers_code_never_pauses() {
     let (mut r, _seen, pauses) = debugging(vec![]);
-    r.exec("peek = 0", 100).unwrap();
+    r.exec("pythia().state.__globals__['peek'] = 0", 1200).unwrap();
     let out = r.exec("pythia().state()", 1200).unwrap().text;
     assert_eq!(out, "TypeError: 'int' object is not callable\n");
     assert!(pauses.lock().unwrap().is_empty(), "no pause: {:?}", pauses.lock().unwrap());
+}
+
+/// T6a U5b (#18.2, #19.2): open()'s file class is compiled as the
+/// driver's code is (CF_DRIVER), so it's hidden like the prelude: with the
+/// debugger on, a read of a closed file prints CPython's ValueError and
+/// never pauses in TextIOWrapper's own methods (CPython's are C).
+#[test]
+fn a_closed_files_valueerror_never_pauses() {
+    use honeycrisp::prodos::{build, Node, BLOCKS_140K};
+    let (mut r, _seen, pauses) = debugging(vec![]);
+    let img = build(&[Node::File("x.txt".into(), b"x\n".to_vec())], "HIDE", BLOCKS_140K).unwrap();
+    r.insert_disk(&img).unwrap();
+    let out = r.exec("f = open('x.txt'); f.close(); f.read()", 3000).unwrap().text;
+    assert_eq!(out, "ValueError: I/O operation on closed file.\n");
+    assert!(pauses.lock().unwrap().is_empty(), "no pause: {:?}", pauses.lock().unwrap());
+    let out = r.exec("for l in f: pass", 600).unwrap().text;
+    assert_eq!(out, "ValueError: I/O operation on closed file.\n");
+    assert!(pauses.lock().unwrap().is_empty(), "no pause: {:?}", pauses.lock().unwrap());
+}
+
+/// T6a U5b (#21): KILL during an agent's long disk read stops it within a
+/// block (the read polls before each one), the motor off, and the card
+/// resets the machine.
+#[test]
+fn kill_stops_a_long_disk_read_within_a_block() {
+    use honeycrisp::prodos::{build, Node, BLOCKS_140K};
+    let text: Vec<u8> = (0..30_000).map(|i| if i % 50 == 49 { b'\n' } else { b'a' + (i % 26) as u8 }).collect();
+    let img = build(&[Node::File("big.txt".into(), text)], "LONG", BLOCKS_140K).unwrap();
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk(&img).unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let script = Script { out: [exec("k = 1"), exec("t = open('big.txt').read()")].into_iter().map(Event::Propose).collect(),
+        answer: vec![], seen };
+    let card = Pythia::with_backend(4, Box::new(script));
+    let audit = card.audit();
+    r.m.sys.insert_card(4, Box::new(card));
+    r.type_line("pythia().serve()");
+    run_until(&mut r, 2000, |_| audit.entries().iter().filter(|e| matches!(e, AuditEntry::Code { .. })).count() == 2);
+    r.frames(300);
+    assert!(r.m.sys.iwm.motor_on(), "mid-read");
+    r.m.sys.write(SENTINEL, b'Q' | 0x80);
+    r.m.sys.write(0x00_C0C9, KILL_KEY);
+    let mut n = 0;
+    run_until(&mut r, 30, |r| { n += 1; screen(&r.m).iter().any(|l| l.contains("KeyboardInterrupt")) });
+    assert!(n < 30, "KeyboardInterrupt within a block:\n{}", screen(&r.m).join("\n"));
+    assert!(!r.m.sys.iwm.motor_on(), "the motor is off");
+    kill_resets(&mut r, &audit, 30);
+}
+
+/// T6a U11d (lead #47): KILL during a cold start's recalibration (the
+/// first read after power-on finds track 0: about 3 s of head steps)
+/// stops it within about 0.2 s, the motor off, as between blocks.
+#[test]
+fn kill_stops_a_cold_recalibration_within_a_fifth_of_a_second() {
+    use honeycrisp::prodos::{build, Node, BLOCKS_140K};
+    let img = build(&[Node::File("data.txt".into(), b"hi\n".to_vec())], "COLD", BLOCKS_140K).unwrap();
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk(&img).unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let script = Script { out: [exec("k = 1"), exec("t = open('data.txt').read()")].into_iter().map(Event::Propose).collect(),
+        answer: vec![], seen };
+    let card = Pythia::with_backend(4, Box::new(script));
+    let audit = card.audit();
+    r.m.sys.insert_card(4, Box::new(card));
+    r.type_line("pythia().serve()");
+    run_until(&mut r, 2000, |_| audit.entries().iter().filter(|e| matches!(e, AuditEntry::Code { .. })).count() == 2);
+    run_until(&mut r, 200, |r| r.m.sys.read(0x00_6A10) == 0xFF && r.m.sys.iwm.motor_on() && r.m.sys.iwm.half_track[0] == 0);
+    r.frames(60); // (well into the recal's steps)
+    assert!(r.m.sys.iwm.motor_on(), "mid-recal");
+    r.m.sys.write(SENTINEL, b'Q' | 0x80);
+    r.m.sys.write(0x00_C0C9, KILL_KEY);
+    run_until(&mut r, 12, |r| screen(&r.m).iter().any(|l| l.contains("KeyboardInterrupt")));
+    assert!(!r.m.sys.iwm.motor_on(), "the motor is off");
+    kill_resets(&mut r, &audit, 30);
 }
 
 /// A backend as Pausing whose one log keeps the order of what it hears:
@@ -1543,13 +1618,14 @@ fn a_steer_outside_a_session_closes_then_answers_then_cancels() {
 }
 
 /// Mailbox #68.1: px_hidden's CF_DRIVER itself: with the debugger on and
-/// peek rebound to breakpoint, pythia().state() calls breakpoint() from
-/// the driver's mode(), and it doesn't pause there (a driver frame); the
-/// error that follows is the driver's own and doesn't pause either.
+/// peek rebound to breakpoint in the driver's module (through __globals__,
+/// T6a U2), pythia().state() calls breakpoint() from the driver's mode(),
+/// and it doesn't pause there (a driver frame); the error that follows is
+/// the driver's own and doesn't pause either.
 #[test]
 fn breakpoint_in_the_drivers_code_never_pauses() {
     let (mut r, _seen, pauses) = debugging(vec![]);
-    r.exec("peek = breakpoint", 100).unwrap();
+    r.exec("pythia().state.__globals__['peek'] = breakpoint", 1200).unwrap();
     let out = r.exec("pythia().state()", 1200).unwrap().text;
     assert!(out.starts_with("TypeError"), "{out:?}");
     assert!(pauses.lock().unwrap().is_empty(), "no pause: {:?}", pauses.lock().unwrap());

@@ -281,18 +281,15 @@ gc_roots:
         lda #$0000
         sta f:gc_wn
         sta f:gc_ovf
-        lda nm_count            ; the globals
-        asl a
-        asl a
-        tax
-@glob:  dex
-        dex
+        ldx #MD_END-md_mods     ; the modules' (sys.modules, __main__'s,
+@glob:  dex                     ; the prelude's and the driver's dicts, the
+        dex                     ; one a compile binds: T6a U2)
         dex
         dex
         bmi @root
-        lda f:nm_globals,x
+        lda f:md_mods,x
         sta t0
-        lda f:nm_globals+2,x
+        lda f:md_mods+2,x
         sta t0+2
         phx
         jsr gc_mark
@@ -548,6 +545,7 @@ gc_scans: .byte 0, 0, 1, 1, 1, 0, 1, 1, 0, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1
         .byte 1     ; TY_INST
         .byte 1     ; TY_SUPER
         .byte 1     ; TY_DESCR
+        .byte 1     ; TY_MODULE
         .assert * - gc_scans = TY_N, "a heap type the collector does not know"
 
 ; Mark the contents of the object at p1 (a type gc_scans says has some).
@@ -576,12 +574,13 @@ gc_contents:
         jmp gc_cells
 @ncell: cmp #TY_CODE
         bne @iter
-        ldy #CO_NCONSTS         ; a code object: its constants
-        lda [p1],y
-        asl a
+        ldy #CO_NCONSTS         ; a code object: its module's dict, then
+        lda [p1],y              ; its constants (a function outlives its
+        asl a                   ; module: #5.1a)
         asl a
         adc #CO_CONSTS
-        ldy #CO_CONSTS
+        ldy #CO_GLOBALS
+        .assert CO_GLOBALS + 4 = CO_CONSTS, "a code object's marked cells run from CO_GLOBALS"
         brl gc_cells
 @iter:  cmp #TY_ITER
         beq @it
@@ -661,9 +660,14 @@ gc_contents:
         lda #DS_SIZE
         bra gc_cells
 @cls3:  cmp #TY_CLASS
-        bne @ht
+        bne @mod
         ldy #CL_NAME            ; a class: its name, qualname, bases, MRO
         lda #CL_MODULE+4        ; dict and __module__
+        bra gc_cells
+@mod:   cmp #TY_MODULE
+        bne @ht
+        ldy #MO_DICT            ; a module: its dict (T6a U2)
+        lda #MO_SIZE
         bra gc_cells
 @ht:    jmp gc_ht
 @x:     rts

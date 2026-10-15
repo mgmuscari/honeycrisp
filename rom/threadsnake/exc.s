@@ -200,10 +200,17 @@ ex_new: pha
         jmp fc_p0_r0
 
 ; A class called: ValueError('x', 1) is an exception with those args.
-; Keyword arguments: TypeError, as CPython's. t0 = the class.
+; Keyword arguments: TypeError, as CPython's, but ImportError's (and
+; ModuleNotFoundError's) name= and path=, its attributes (T6a U6b, #26).
+; t0 = the class.
 bi_excall:
+        lda t0
+        cmp #C_EXC+4*EX_IMPORT
+        beq ex_impkw
+        cmp #C_EXC+4*EX_MODNF
+        beq ex_impkw
         lda f:bi_kwc
-        beq @ok
+        beq ex_mkpos
         lda t0                  ; (its name, for the message)
         sec
         sbc #C_EXC
@@ -214,7 +221,9 @@ bi_excall:
         sta err_name
         ldx #ec_exkw & $FFFF
         jml ts_raise_fc_l
-@ok:    lda t0
+; r0 = an exception of the class t0, its args the positional arguments.
+ex_mkpos:
+        lda t0
         pha                     ; 1,s: the class
         lda bi_argc
         jsl tp_new_l
@@ -254,6 +263,103 @@ bi_excall:
         pla
         jsr ex_new
         jmp fc_drop
+; ImportError(msg, name=..., path=...): name and path None, then each
+; keyword its attribute, set as e.name = v is (its dict); any other,
+; CPython's TypeError.
+ex_impkw:
+        jsr ex_mkpos
+        lda r0
+        sta p0
+        lda r0+2
+        sta p0+2
+        jsr fc_hold             ; (the exception)
+        lda #s_kwname & $FFFF
+        jsr @none
+        lda #s_kwpath & $FFFF
+        jsr @none
+        lda #$0000
+@k:     cmp f:bi_kwc
+        bcs @done
+        pha                     ; (1,s: which)
+        asl a                   ; err_name = its name
+        asl a
+        adc #8
+        tay
+        lda f:bi_kwt
+        sta p2
+        lda f:bi_kwt+2
+        sta p2+2
+        lda [p2],y
+        lsr a
+        lsr a
+        sta err_name
+        lda #s_kwname & $FFFF   ; name= or path=?
+        ldx #4
+        jsr @is
+        beq @ok
+        lda #s_kwpath & $FFFF
+        ldx #4
+        jsr @is
+        beq @ok
+        ldx #ec_impkw & $FFFF
+        jml ts_raise_fc_l
+@ok:    lda 1,s                 ; t1 = its value (after the positional
+        clc                     ; ones)
+        adc bi_argc
+        asl a
+        asl a
+        tay
+        lda [bi_args],y
+        sta t1
+        iny
+        iny
+        lda [bi_args],y
+        sta t1+2
+        lda f:gc_tmpn           ; t0 = the exception
+        tax
+        lda f:gc_tmp-4,x
+        sta t0
+        lda f:gc_tmp-2,x
+        sta t0+2
+        jsr cl_isetattr
+        pla
+        inc a
+        bra @k
+@done:  lda f:gc_tmpn           ; r0 = the exception
+        tax
+        lda f:gc_tmp-4,x
+        sta r0
+        lda f:gc_tmp-2,x
+        sta r0+2
+        jmp fc_drop
+; Its attribute named by the 4 bytes at A (in $FC) = None.
+@none:  sta p1
+        lda #^s_kwname
+        sta p1+2
+        lda #4
+        jsl ts_intern_l
+        sta err_name
+        lda #C_NONE
+        sta t1
+        stz t1+2
+        lda f:gc_tmpn
+        tax
+        lda f:gc_tmp-4,x
+        sta t0
+        lda f:gc_tmp-2,x
+        sta t0+2
+        jmp cl_isetattr
+; Zero when err_name is the name of the X bytes at A (in $FC).
+@is:    sta p1
+        lda #^s_kwname
+        sta p1+2
+        txa
+        jsl ts_intern_l
+        sec
+        sbc err_name
+        rts
+s_kwname: .byte "name"
+s_kwpath: .byte "path"
 
 ; ---- what one shows ----------------------------------------------------------
 
@@ -769,7 +875,10 @@ ex_isa:
 ; names it).
 ex_kids: .byte 1, 1, 1, 0, 0, 1, 0, 0, 0, 0     ; BaseException .. TypeError
         .byte 1, 0, 0, 1, 0, 0, 0, 0, 0, 0      ; NameError .. KeyboardInterrupt
-        .byte 1, 0, 0, 1, 0, 0, 0               ; SyntaxError .. GeneratorExit
+        .byte 1, 1, 0, 1, 0, 0, 0               ; SyntaxError .. GeneratorExit
+        .byte 0                                 ; FileNotFoundError
+        .byte 1, 0                              ; ImportError, ModuleNotFoundError
+        .byte 0                                 ; TabError
         .assert * - ex_kids = EX_N, "an exception class without its ex_kids"
 ; ...the exception t0. p2 kept.
 ex_tisa:
@@ -822,6 +931,7 @@ ex_subclass:
 ; (#5.3, a deviation).
 ; Entry A16 I16; exit A16 I16. A, X, Y, p2, m0, m1 clobbered.
 ex_print_line:
+        jsr ex_putmod
         jsr ex_putqual
         jsr ex_nargs
         beq @x
@@ -849,6 +959,44 @@ ex_print_line:
         lda #' '
         jsl ts_putc_l
         jmp ex_print_str
+@x:     rts
+
+; A class's own: its __module__ and '.', unless it is '__main__' or
+; 'builtins' (CPython's traceback: lib.Err: u; T6a U6b, #26). t0 kept.
+; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
+ex_putmod:
+        ldy #EX_CLASS+2
+        lda [t0],y
+        beq @x
+        sta p2+2
+        ldy #EX_CLASS
+        lda [t0],y
+        sta p2
+        lda t0+2
+        pha
+        lda t0
+        pha
+        ldy #CL_MODULE
+        lda [p2],y
+        sta t0
+        ldy #CL_MODULE+2
+        lda [p2],y
+        sta t0+2
+        jsr fc_str_t0
+        bcc @r
+        lda #s_mbuiltins & $FFFF
+        jsr cl_str8
+        bcs @r
+        lda #s_mmain & $FFFF
+        jsr cl_str8
+        bcs @r
+        jsl ts_print_value_l
+        lda #'.'
+        jsl ts_putc_l
+@r:     pla
+        sta t0
+        pla
+        sta t0+2
 @x:     rts
 
 ; At boot: ex_mem = MemoryError(), raised when there is no room to make

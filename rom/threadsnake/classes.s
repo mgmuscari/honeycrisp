@@ -81,18 +81,8 @@ cl_load_name:
         ldy #1                  ; (err_name, again)
         lda [vm_ip],y
         sta err_name
-        asl a
-        asl a
-        tax
-        lda f:nm_globals,x
-        sta r0
-        lda f:nm_globals+2,x
-        sta r0+2
-        ora r0
-        bne @x
-        ldx #ec_name & $FFFF
-        jml ts_raise_fc_l
-@x:     rts
+        jsl gl_load_l           ; (its module's, a builtin, or NameError:
+@x:     rts                     ; modules.s)
 
 ; STORE_NAME (u16 name): the top of the stack (left there) into the
 ; namespace.
@@ -458,6 +448,9 @@ cl_putmod:
         sta t0+2
         jsr fc_str_t0
         bcc @x
+        lda #s_mbuiltins & $FFFF ; (nothing for 'builtins', as CPython's
+        jsr cl_str8             ; type repr: T6a U6b)
+        bcs @x
         jsl ts_print_value_l
         lda #'.'
         jsl ts_putc_l
@@ -466,6 +459,35 @@ cl_putmod:
         pla
         sta t0+2
         rts
+
+; Carry set when the str t0 is the 8 characters at A (in $FC). t0 kept.
+; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
+cl_str8:
+        tax
+        lda t0
+        sta p2
+        lda t0+2
+        sta p2+2
+        ldy #4
+        lda [p2],y
+        cmp #8
+        bne @no
+        ldy #6
+@c:     lda [p2],y
+        cmp f:$FC0000,x
+        bne @no
+        inx
+        inx
+        iny
+        iny
+        cpy #14
+        bne @c
+        sec
+        rts
+@no:    clc
+        rts
+s_mbuiltins: .byte "builtins"
+s_mmain: .byte "__main__"
 
 ; The class t1's namespace's __classcell__ (a cell, compiler.s
 ; cp_class_cell) gets the class, and leaves the namespace, as CPython's
@@ -1339,13 +1361,12 @@ bi_type3:
         sta t0+2
         jsr cl_dget
         bcs @has
-        lda f:cn_first          ; t2 = '__main__'
-        clc
-        adc #CN_MAIN
-        jsl nm_str_l
-        lda p0
+        jsl md_modname_l        ; t2 = the caller's module's __name__ (T6a
+        lda r0                  ; U6b: 'builtins' when it has none)
+        sta p0
         sta t2
-        lda p0+2
+        lda r0+2
+        sta p0+2
         sta t2+2
         jsr fc_hold
         lda #2
@@ -1537,7 +1558,16 @@ cl_getattr:
         lda [t0],y
         sta r0+2
         rts
-@mro:   jsr cl_find
+@mro:   lda f:cn_first          ; __class__: type, as a builtin type's,
+        clc                     ; even when its body binds one (type's
+        adc #CN_CLASS           ; is a data descriptor: T6a U10, U11)
+        cmp err_name
+        bne @nc
+        lda #C_BUILTIN+4*BI_TYPE
+        sta r0
+        stz r0+2
+        rts
+@nc:    jsr cl_find
         bcc @nf
         jmp cl_classdesc
 @nf:
@@ -2415,7 +2445,26 @@ cl_method:
         adc #CN_CLASS
         cmp err_name
         bne @ncls
-        ldy #IN_CLASS           ; __class__
+        lda t0+2                ; __class__: one its class binds, else
+        pha                     ; its class (object's descriptor: T6a
+        lda t0                  ; U11)
+        pha
+        ldy #IN_CLASS+2
+        lda [t0],y
+        tax
+        ldy #IN_CLASS
+        lda [t0],y
+        sta t0
+        stx t0+2
+        jsr cl_find
+        pla
+        sta t0
+        pla
+        sta t0+2
+        bcc @icls
+        clc
+        rts
+@icls:  ldy #IN_CLASS
         bra @fld
 @ncls:  inc a                   ; __dict__ (CN_DICT = CN_CLASS + 1)
         cmp err_name
@@ -3787,6 +3836,8 @@ ga_rt:
         beq @cls
         cmp #TY_EXC             ; (an exception: as an instance, U15b)
         beq @inst
+        cmp #TY_MODULE          ; (a module: its dict, by the key's bytes:
+        beq @mod                ; T6a U8)
         cmp #TY_INST
         bne @none
 @inst:  lda t0+2                ; an instance: its class's MRO first
@@ -3845,6 +3896,9 @@ ga_rt:
         pla
         bra @intern
 @cls:   jsr ga_rawk
+        bcs @intern
+        bra @none
+@mod:   jsl mo_haskey_l
         bcs @intern
 @none:  clv
         clc
@@ -3969,14 +4023,20 @@ ga_mro:
         clc
         rts
 
+; A = the hash of the A bytes at [p1] (defs.s LEAF_NM_HASH; objects.s
+; nm_hash is its twin, checked byte for byte).
+fc_nm_hash: LEAF_NM_HASH
+
 ; Carry set and A = the name the str t0 spells, when it is one (the name
-; table read as ts_intern reads it: hash h = h * 9 + c, 8 bits; a
-; bucket's chain); carry clear otherwise. t0 kept.
+; table read as ts_intern reads it: hash h = h * 9 + c, NM_HASH's bits;
+; a bucket's chain); carry clear otherwise. t0 kept.
 ; Entry A16 I16; exit A16 I16. A, X, Y, p1, p2 clobbered.
 nm_find:
         ldy #4
         lda [t0],y
         beq @no
+        cmp #NM_LEN_MAX+1       ; (longer: no name, U1b)
+        bcs @no
         sta m0                  ; its length
         lda t0
         clc
@@ -3984,24 +4044,9 @@ nm_find:
         sta p1
         lda t0+2
         sta p1+2
-        stz m1                  ; the hash
-        ldy #$0000
-@h:     lda [p1],y
-        and #$00FF
-        pha
-        lda m1
-        asl a
-        asl a
-        asl a
-        clc
-        adc m1
-        adc 1,s
-        and #$00FF
+        lda m0                  ; the hash (ts_intern's own source)
+        jsr fc_nm_hash
         sta m1
-        pla
-        iny
-        cpy m0
-        bne @h
         lda #^nm_text
         sta p2+2
         lda m1
@@ -4012,12 +4057,15 @@ nm_find:
         dec a
         sta m1
         asl a
-        asl a
         tax
-        lda f:nm_entries+2,x
+        lda f:nm_ent,x          ; its text: the length, then the characters
+        tax
+        lda f:nm_text,x
+        and #$00FF
         cmp m0
         bne @next
-        lda f:nm_entries,x
+        txa
+        inc a
         sta p2
         ldy #$0000
         M8
@@ -5190,8 +5238,18 @@ bi_vars:
         lda [t0]
         and #$00FF
         cmp #TY_CLASS
-        bne @ni
+        bne @nm
         jmp cl_dsnap
+@nm:    cmp #TY_MODULE          ; (a module's: its dict itself, T6a U2)
+        bne @ni
+        ldy #MO_DICT
+        lda [t0],y
+        sta r0
+        iny
+        iny
+        lda [t0],y
+        sta r0+2
+        rts
 @ni:    cmp #TY_EXC             ; (an exception's dict: U15b)
         beq @inst
         cmp #TY_INST

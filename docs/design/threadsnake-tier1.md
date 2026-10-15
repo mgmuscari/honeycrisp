@@ -2514,7 +2514,8 @@ within 5% of T5-0.
   first, on Palimpsest's existing `readsec`; 3.5" (800 KB) after that, as its
   own slice T7 (see Open).
 - **Search order:** `sys.path` starts as `["/"]`, the root of the disk in
-  slot 6 drive 1. The importer looks for `NAME.PY`, then `NAME/__init__.py`.
+  slot 6 drive 1. The importer looks for `NAME/__init__.py`, then `NAME.PY`
+  (CPython's order: a package shadows a module; corrected in U7b, #30).
   ProDOS names are 15 characters, uppercase letters, digits and `.`, so a
   module name maps to a file name by upper-casing; a name ProDOS can't hold is
   an `ImportError` with a deviation entry.
@@ -2535,6 +2536,1341 @@ within 5% of T5-0.
   plan for"). Generated data files and big literal tables, which T6
   imports, are where it bites: make constant dedup a hash in T6, next to
   T1's chunked displays.
+
+#### T6a plan (2026-10-14, after T5's review)
+
+The branch is `feature/threadsnake-t6a`, from main at 2b309f5. The
+mailbox (`/private/tmp/claude-501/ts-t6a/MAILBOX.md`) is binding. The
+oracle is CPython 3.13. T6a is T6's first half: modules, the disk and
+`open()`. The `iigs` machine module is T6b.
+
+**Where each lead item lands (mailbox #1):**
+
+| Item | Unit |
+|---|---|
+| `the_compile_never_polls` re-keyed; a home in `$FD` for messages; the `$FE` site count | T6a-0 |
+| the name table in its own banks, 16,384 names | U1 |
+| module namespaces, `__name__`, the prelude's module, LOAD_GLOBAL measured | U2 (and U3 if over budget) |
+| the host tool | U4 |
+| ProDOS read-only on 5.25", `open(path).read()` | U5 |
+| `import`, `sys.modules`, ImportError/ModuleNotFoundError | U6 |
+| packages (`import a.b`, `__init__`) | U7 |
+| `sys`, `math`, `string` | U8 |
+| constant dedup as a hash | U9 |
+| TabError, `C.__class__` | U10 |
+| the milestone: `bisect.py` and a package of our own, torture, benchmarks | U11 |
+
+**What the code is today (counted at 2b309f5):**
+- **Name-table sites.** Outside `defs.s`, 67 lines name a name table:
+  - `nm_globals` 29 lines: vm.s 12, objects.s 9, pythia.s 4, gc.s 2,
+    classes.s 2;
+  - `nm_entries`, `nm_heads`, `nm_next`, `nm_text`, `NM_*` 38 lines:
+    objects.s 18, classes.s 5, pause.s 5, format.s 3, dicts.s 3,
+    pythia.s 2, unwind.s 2.
+
+  Every one is already long (`f:`, or `[p]` with the bank from
+  `^nm_text`), so **no `$FE` site turns long.** What the move changes
+  is narrower and riskier:
+  - **The packed widths.** A name index is packed into 14 bits in 28
+    places (`and #$3FFF`: closures.s 16, compiler.s 8, calls.s 2,
+    classes.s 2; `cp_pnames`'s `kind << 14`). That is why 16,384 is the
+    ceiling.
+  - **`cu_name`** holds a function's name index with its `CF_*` flags at
+    `<< 12`. `cp_finish` reads it back with `and #$03FF`, a 1,024-name
+    cap of its own. U1 moves the flags out.
+  - **The entry layout.** Today's 4-byte `nm_entries` (text offset,
+    length) times 16,384 names is a whole bank. U1 changes the layout
+    (below), so every `nm_entries+2` length read changes.
+- **The direct page is full,** so new interpreter state goes in bank
+  `$03`, long, as before.
+- **Exception classes:** `EX_N` is 27, and `py_cmask` holds one bit per
+  class (32). U5, U6 and U10 add four classes, which makes 31.
+- `cp_compile_l` has 6 callers (repl.s 3, gens.s 1, pythia.s 2).
+
+**Bank budget (T5's close, measured again in T6a-0).** Each figure is
+the highest used byte + 1.
+
+| | `$FC` | `$FD` | `$FE` | `$FF` spans |
+|---|---|---|---|---|
+| base (2b309f5) | 61,277 | 38,095 | 53,337 | measured in T6a-0 |
+| free | 4,259 | 27,441 | 8,103 (to 61,440) | |
+| T6a's plan | +0.1K | +9.5K | +1.6K | +0.4K |
+
+This differs from the slice table (T6a: `$FD` 8K, `$FE` 0.5K, `$FF`
+8.5K):
+- **Only the sector layer goes in `$FF`.** That is about 400 bytes
+  beside `readsec`, sharing its `find_addr`/`find_data`/`gcr_inv`. The
+  ProDOS reader proper (directory, path, file) goes in `$FD` (mailbox #1).
+- **`$FE` grows by the module type and LOAD_GLOBAL's dict path,** about
+  1.6K. `$FE` has 8.1K free.
+- **`$FD` takes the rest:** the importer, the reader, the compiler's
+  import statements, and the prelude and built-in modules as source.
+- New cold code is born in `$FD` from here on. `$FC` is left for T6b.
+
+**The LOAD_GLOBAL budget.** Frames are measured against T6a-0, with
+T4's bench set plus two new programs:
+- `gl_read`: 3,000 reads of a module global inside a function;
+- `gl_builtin`: 3,000 calls of `abs(k)`, a builtin found after the
+  module dict misses.
+
+| | allowed |
+|---|---|
+| `while`, `call`, `gl_read`, `gl_builtin` | +10% each |
+| `for`, `call_kw` (amended, #15) | +10% each |
+| `raise_hasattr` (amended, #37) | +10% |
+| the rest of T4's and T5's set | +3% |
+| boot | +3 frames (amended, #37) |
+
+`raise_hasattr` joined the +10% class at the close (#37). It is a
+top-level loop too (`for i in range(1000): hasattr(o, 'nope')`), paying
+the cache's hit path: 80 → 83 frames, +3.75%. Boot's line became +3
+frames at the close (#37): 56 → 59 since U1b, one frame (about 17 ms)
+over the old +2, the cost of the name table on two banks.
+
+`for` and `call_kw` moved to the +10% class at U3b (mailbox #15). Like
+`while` and `call`, they are top-level loops of 3-5 global ops an
+iteration, so they pay the cache's hit path. The verifier measured
+`call` and `call_kw` at +7-9% against T6a-0 at every heap offset. The
+in-function benches stay on their +3% lines.
+
+The design's 25% is the hard ceiling: past it, stop for the lead.
+
+**Units,** in the order they are built (amended at U2):
+- T6a-0;
+- U2, which took U3's cache in with it (U3, below);
+- U1;
+- U4 onward.
+
+U2 comes before U1 because `nm_globals` is indexed by name. With 16,384
+names it would need 64K of its own until module dicts replace it.
+- **T6a-0. Groundwork (T5 #6, #7).**
+  - **`the_compile_never_polls`** gets its roots from the compiler's
+    own files: lexer.s, compiler.s, comprehensions.s, closures.s,
+    trys.s, fstrings.s and seam_fd.s, not from every `$FD` label. It
+    then still reaches `ts_binary` through folding.
+  - **`ts_raise_fd`** (and `_l`): `ts_mbank` = `$FD`, with a third
+    reader loop in `ts_raise_m` (`lda f:$FD0000,x`). Messages in `$FD`
+    are `ed_*`. The bank lint learns them: an `ed_*` is `$FD`'s and is
+    read only by `ts_raise_fd`/`_l` (as `ec_*` is `$FC`'s).
+  - **Measure:** the base budget above, `$FF`'s two free spans as they
+    are now, boot, and the bench set with `gl_read` and `gl_builtin`.
+  - RED:
+    - a rom.rs pin, `an_fd_message_is_read_from_fd`: an `ed_*` raised
+      through `ts_raise_l` fails the lint;
+    - a scratch-only probe: a runtime routine in a new `$FD` file that
+      reaches `vm_poll` passes the re-keyed lint and failed the old one.
+      It is said so in the commit, and the probe is not kept.
+  - ROM: `$FE` +40, `$FD` 0.
+  - **As built:**
+    - `ts_raise_fd_l` (seam.s) and a third reader loop in
+      `ts_raise_m`. Its first users are the compiler's four "'yield'
+      inside ..." messages, now `ed_*` in compiler.s. The oracle
+      compares a SyntaxError by its type, so
+      `the_compilers_fd_messages_print_whole` (rom.rs) pins their text.
+    - The bank lint is a function, `bank_lint`, over the sources. The
+      pin `an_fd_message_is_read_from_fd` gives it compiler.s with the
+      yield raise through `ts_raise_l`. That was RED with the lint
+      before its `ed_*` rule.
+    - The probe: `zz_probe: jsl vm_poll_l` in prelude.s (`$FD`, not a
+      compiler file). It failed the old lint ("the compile reaches
+      vm_poll: zz_probe -> vm_poll_l -> vm_poll") and passes the new
+      one. It is not kept.
+    - **Measured at 2b309f5:**
+      - banks `$FC` 61,277, `$FD` 38,095, `$FE` 53,337;
+      - `$FF`'s spans now: `$D990-$EFFF` (5,744) and `$F311-$FB2E`
+        (2,078), where the bridge has grown since T1's count;
+      - `$FF:CA0C-$CFFF` (1,524), slot space, readable from bank 0 only
+        with no card ROM switched in;
+      - **`$FF:0000-$C5FF` (50,688), empty.** Nothing in this plan
+        counted it. It is out of the Apple II's view, so it is code for
+        Threadsnake's own banks, long-reached. It isn't used in T6a; it
+        is the lead's to place.
+    - **Bench at 2b309f5 (frames):**
+
+      | | frames |
+      |---|---|
+      | while | 323 |
+      | for, call, call_kw | 132, 164, 242 |
+      | gl_read, gl_builtin (10,000 each) | 281, 319 |
+      | append | 188 |
+      | lower_split, split | 214, 164 |
+      | dict_get | 176 |
+      | sorted, iters, sorted_key | 227, 318, 636 |
+      | raise_keyerror, raise_hasattr | 214, 80 |
+      | fmt, fstr | 167, 138 |
+      | boot | 56 |
+
+      gl_read and gl_builtin run 10,000 rounds, not the plan's 3,000:
+      at 3,000 (88 and 99 frames) one frame is over 1%.
+- **U1. The name table in its own banks, 16,384 names.**
+  - **Layout:**
+    - bank `$05`: `nm_ent` (per name, a 2-byte offset of its text) at
+      `$0000-$7FFF`, and `nm_next` at `$8000-$FFFF`;
+    - bank `$06`: the text, each name a length byte then its characters
+      (64 KB, about 7,000 names at CPython's average identifier
+      length);
+    - bank `$03`: `nm_heads`, 4,096 buckets (a 12-bit hash), where
+      `nm_entries` and `nm_globals` were.
+    - The heap starts at `$07`. The RAM floor goes from 384K to 512K
+      (`s_small`'s message and `repl.s`'s check).
+  - **Why two banks, not one.** A chain link and a text offset are 4
+    bytes a name, and 16,384 names use all of one bank. That leaves the
+    text no room. One bank holding everything would fit about 5,000
+    names. Two banks is my default; the lead may prefer one.
+  - **The packings:**
+    - `cu_name`'s flags move to a per-unit word in bank `$03`
+      (`cp_cflags`, indexed by `cp_lvl`, as `cp_docix` is);
+    - `cp_finish` stores the whole index;
+    - every `and #$3FFF` is checked to hold an index below 16,384, and
+      `ts_intern` refuses the 16,385th with today's MemoryError.
+  - `nm_globals` stays where it is until U2 (it is 4 KB in bank `$03`).
+  - RED (`names_many.py`): `setattr(o, 'n%d' % i, i)` for 2,000
+    names, then a sample read back. It is the MemoryError at about the
+    1,000th today. Also a function named by the 1,100th name, with its
+    `__name__` (the `$03FF` cap), and `names_full_dev.py`: the 16,385th
+    name is the MemoryError, a deviation line.
+  - ROM: `$FE` +60, `$FD` +40.
+  - **As built (after U2):**
+    - **Layout:**
+      - bank `$05`: `nm_ent` (a text offset per name) and `nm_next`;
+      - bank `$06`: `nm_text`, a length byte then the characters;
+      - bank `$03`: `nm_heads`, 4,096 buckets, at `$034000`;
+      - the heap from `$07`, and 512K the floor (`s_small`, and a pin
+        that 448K is refused).
+    - **The hash's 12 bits are `NM_HASH`,** one constant for both
+      readers of the rule: `ts_intern` and classes.s `nm_find`.
+    - **Every reader went through `nm_ent`:**
+      - the six that read a name's text (objects.s, dicts.s, format.s,
+        pause.s twice, unwind.s, classes.s);
+      - pythia.s's two were U2's, gone with `nm_globals`.
+    - **`cu_name`'s `CF_*` flags** moved to `cp_cflags`, per unit
+      (`cp_lvl`), through `cp_cflags_get` and `cp_cflag_set`. The
+      `and #$03FF` caps went from `cp_finish` and `cp_put_quals` (the
+      qualname's names keep bit 15 for a class).
+    - **The text fills first.** About 7,000 names at the usual length,
+      so the deviation is "16,384 names or 64 KB of their text"
+      (`names_full_dev.py`). `names_full.py`, a thousand globals,
+      matches CPython now.
+    - **#8:** `the_compile_never_polls` roots every `$FD` routine again,
+      but those of the files on a named runtime list (empty for now),
+      each with its reason. A new `$FD` file is the compiler's until
+      it is listed.
+    - **RED:** `names_many.py` (2,000 setattr names, then a function
+      named past the old 1,024): MemoryError at U2's tree.
+    - **Cost:** the bench is unchanged; boot 57 to 58 (clearing 4,096
+      buckets), 56 to 58 on T6a-0, the plan's limit.
+  - **U1b (#11, #12), as built:**
+    - **A name's length is a byte,** so `ts_intern` refuses one over
+      255: `MemoryError: name too long (more than 255 characters)`, as
+      a capacity limit, like "too many names".
+    - At U1 a longer name was silently cut. A 300-character attribute
+      was stored as 44 characters, and interning it again made a new
+      entry each time.
+    - Every name is made through `ts_intern` (the lexer, setattr,
+      `**kwargs` keys). `nm_find` (getattr, hasattr) answers "no name"
+      past 255 and looks the str up in the dict as before.
+      `globals()[k]` makes no name.
+    - **The name hash is one source,** `LEAF_NM_HASH`, with its
+      instances `nm_hash` (`$FE`) and `fc_nm_hash` (`$FC`) checked byte
+      for byte by `leaf_routines_are_the_same_in_both_banks`.
+    - **Pins:** `names_255.py` (source, setattr/getattr, `**kwargs`,
+      `globals()`; it matches CPython) and `names_256_dev.py` (RED at
+      U3b: nothing refused).
+- **U2. Modules and their namespaces.**
+  - **The module type.** `TY_MODULE` (24) holds +4 its dict, +8
+    `__name__` (a str), +12 its file (a str, or None). The GC marks all
+    three. `type(m)` is `<class 'module'>`, and the repr is `<module
+    'x' from '/X.PY'>` (`<module 'sys' (built-in)>` for built-in
+    modules). LOAD_ATTR, STORE_ATTR and DELETE_ATTR on a module are its
+    dict's (`AttributeError: module 'x' has no attribute 'y'`, 3.13's
+    words).
+  - **Code points at its module's dict.** The code object gets
+    `CO_GLOBALS` (4 bytes), set by `cp_finish` from `cp_mod`, the
+    module being compiled. `cp_mod` is set by each of
+    `cp_compile_l`'s six callers. TS_BC_VERSION becomes 7.
+  - **LOAD_GLOBAL** reads `[vm_co]`'s `CO_GLOBALS`. It looks the
+    name's str up in that dict (`nm_str` and the str's hash), then in
+    the builtins.
+  - **The builtins are a table by name index, not a dict:** index −
+    KW_N < BI_N is `C_BUILTIN`+4k, an exception class's is `C_EXC`+4k,
+    and anything else is unbound. So `del len` after `len = 5` is a
+    dict delete, and `op_delete_global`'s builtin restore goes.
+  - **STORE_GLOBAL and DELETE_GLOBAL** are the dict's. LOAD_NAME's
+    global fallback (classes.s:87) and a closure's global free name go
+    the same way.
+  - **`__main__`.** The REPL's and `run()`'s module is `__main__`, made
+    at boot with `__name__` = `'__main__'`. `run()` makes a new one
+    (as `nm_reset_globals` cleared the table).
+  - `globals()` is a new builtin that returns the module's dict.
+  - `nm_globals` and its GC loop go; `sys.modules`, a root, holds every
+    module.
+  - **The prelude gets a module of its own,** `<prelude>`, so `<x>`
+    globals between prelude functions resolve in its dict. Hidden
+    natives (`<keysort>` ...) resolve through the builtins table, as
+    any builtin does.
+  - **Pythia:** the driver's code gets its own module, `<pythia>`. An
+    agent's EXEC/EVAL compiles into `__main__`, the user's namespace as
+    today. pythia.s:902 and pythia.s:933 read `__main__`'s dict.
+  - **Measure** the bench set against T6a-0. If any of the four is
+    over +10%, U3 is next. Otherwise U3 is skipped, and the skip is
+    said in U2's commit.
+  - RED: `module_main.py`:
+    - `print(__name__)` (a NameError today);
+    - `globals()['x'] = 5; print(x)`;
+    - `len = 3; print(len); del len; print(len([1]))`;
+    - a class body reading a global, a closure reading one.
+
+    Also every existing global/builtin test kept, and Pythia's suite.
+  - ROM: `$FE` +900, `$FD` +150, `$FC` +60 (pythia.s).
+  - **As built (with U3's cache):**
+    - **Modules.** `modules.s` (`$FE`, new) holds:
+      - `TY_MODULE` (MO_DICT, MO_NAME, MO_FILE);
+      - `bt_get`, the builtins by name index;
+      - LOAD_GLOBAL, STORE_GLOBAL, DELETE_GLOBAL;
+      - `globals()`;
+      - `md_new`, `md_boot`, `md_newmain`;
+      - a module's getattr, setattr, delattr and repr (`<module 'x'
+        (built-in)>` with no file).
+
+      `vars(m)` is its dict. `nm_globals` and its GC walk are gone: the
+      symbol is deleted, so a missed reader can't assemble.
+    - **Every compile names its module (#2.2, #5.1c).** `cp_gd` is
+      `cp_compile`'s argument, 0 between compiles (a SystemError if it
+      is missing). `cp_finish` stamps it into `CO_GLOBALS` (`CO_CONSTS`
+      is now 32, TS_BC_VERSION 7). The sites:
+      - the REPL and `run()`: `__main__`;
+      - the prelude and `gn_load`: `md_pre`;
+      - the driver: `md_py` (a new module each load);
+      - an agent's EXEC/EVAL: frame N's module when N is given, else
+        the paused chain's top frame's, else `__main__`'s (#5.1b);
+      - `exec`/`eval`/`compile()`: the given globals dict, else the
+        caller's module.
+    - **The GC (#5.1a)** marks a code object from CO_GLOBALS. The
+      roots are `md_mods`, `md_main`, `md_pre`, `md_py` and `cp_gd`.
+    - **`exec(str, d)`** compiles into `d` and flags it as a module
+      namespace. The old deviation is retired; what stays (separate
+      locals, `exec(code, other_d)`, no `__builtins__`) is
+      `exec_dict_dev.py`.
+    - **A name lookup** is by the str's bytes (`ht_noeq`'s HTN_STR), so
+      no `__eq__` runs inside LOAD_GLOBAL.
+    - **The plain lookup alone** (nm_str, str_hash, ht_find) measured
+      while 1,094, call 449, gl_read 691, for 394 frames. That is 3.4
+      times slower, past every frame budget, so U3's cache came in
+      with U2 rather than as its own commit.
+    - **The cache,** for LOAD_GLOBAL and STORE_GLOBAL:
+      - 128 lines in bank `$03` (`glc`), each keyed by the
+        instruction's own address. A site implies its name and its
+        code's module, so the hit path compares the address and an
+        epoch only.
+      - A line holds where the value is: an entry's value cell, or the
+        line's own cell for a builtin.
+      - `gl_epoch` moves (hash.s `ht_mod`) when a dict flagged as a
+        module's (HT_MODNS, +18) gains or loses a key or moves its
+        entries, and when `cp_finish` makes a code object (a new code
+        object may sit at a freed one's address).
+      - A collection needs no bump: an entries object is freed only
+        after its dict moved off it.
+      - The hit path pushes or pops inline.
+      - The plan's version-per-dict design was dropped: it needed the
+        dict loaded through the code object on every hit.
+    - **Frames, against T6a-0:**
+      - while 323→336 (+4.0%), call 164→175 (+6.7%), gl_read 281→284
+        (+1.1%), gl_builtin 319→319;
+      - for 132→138, call_kw 242→257, append 188→192, dict_get 176→180;
+      - the rest within 2 frames; boot 56→57.
+    - **One budget is broken:** `for` (+4.5%) and call_kw (+6.2%) are
+      over the plan's +3% for "the rest". Both are top-level loops of
+      global stores and loads, the four programs' kind. The +3% line
+      was meant for programs without global traffic, which hold.
+    - **`f.__globals__`** (CN_GLOBALS) is a function's module dict.
+      Pythia's two "never pauses in the driver" tests used a user's
+      `peek = 0` to break the driver. A user's globals no longer reach
+      the driver, so the tests rebind `peek` in the driver's own module
+      through `pythia().state.__globals__`. Their assertions are
+      unchanged.
+    - **`Repl::exec`** waits for a prompt printed after it typed its
+      line. `aborted_key_sorts_put_their_lists_back` typed a line while
+      KeyboardInterrupt's `>>> ` was already out. The line used to
+      finish in the frame it was typed in; its first global lookups now
+      miss the cache, and exec returned at the stale prompt. The
+      assertion is unchanged.
+    - **Pins:**
+      - `module_main.py` (the RED: `__name__` was a NameError);
+      - `global_cache.py`; `globals_many.py`; `module_gc.py` (#5.1a,
+        torture);
+      - `module_isolation.py`; `exec_dict.py`; `exec_dict_dev.py`;
+      - `exec_globals.py` and `errors_exec_14.py`, now plain tests.
+- **U3. A per-site global cache (only if U2 is over budget; I expect
+  it to be).** *Built inside U2, keyed by site address (U2's as-built
+  note). What follows is the plan as written.*
+  - **U3b, as built (#10, merge-blocking):** U2's 128 shared lines
+    thrashed on real code (the verifier: iters_loop +23%, 40 reads 4.6
+    times, 256 sites 3 times). Every LOAD_GLOBAL and STORE_GLOBAL now
+    has a slot of its own:
+    - **The slot.** `cp_finish` counts the unit's sites (`cp_gsites`)
+      and appends their slots to the code object, GS_SIZE (12) bytes
+      each after the exception table: GS_EPOCH, GS_LOC, GS_NAME,
+      GS_CELL. `CO_GSL` says where they start, and CO_GLOBALS and
+      CO_CONSTS move to 32 and 36.
+    - **The operand.** `cp_gslots` rewrites each site's operand from
+      its name to its slot's offset. TS_BC_VERSION is 8.
+      `cp_patchfree`, which turns a site into LOAD_DEREF in an
+      already-made code object, reads the name from the slot.
+    - **The hit** is the operand, the slot's epoch against gl_epoch,
+      and its GS_LOC: no tag and no index arithmetic. A builtin's
+      cell is kept in the slot (GS_CELL). A store site's slot only
+      ever points at an entry.
+    - **The epoch** moves only by `ht_mod`. A slot lives and dies with
+      its code, so a new code object needs no bump (U2's per-compile
+      bump went). A wrap empties every live code object's slots
+      (`gl_scrub`, a walk of the heap that allocates nothing).
+    - **Memory:** 12 bytes per global site in its code object. The
+      slots hold no cells, so the GC doesn't mark them.
+    - **Frames:**
+      - iters_loop 3,632 (T6a-0) → 3,643 (+0.3%);
+      - 40 reads (`global_sites40.py`) 59 → 61, against 236 at U2;
+      - 256 sites (`global_sites256.py`) 166 → 179, against 443 at U2.
+      - while 336→325, for 138→134, call_kw 257→256, gl_read
+        284→281, gl_builtin 319→315, g_fn_call 173→161; the rest at
+        or under U2.
+    - **call is 175→179, over U2.** The tick profile puts all of it in
+      `gc_fit`'s first-fit walk (1.33M → 2.97M ticks), while global
+      loads and stores take 20% fewer ticks than U2's. The code
+      objects are bigger, so the free list run()'s collection leaves
+      is laid out differently and a frame's allocation walks further.
+      That is the allocator, not the slots.
+    - **Boot** 59 → 58: `nm_init` clears its 8 KB of buckets eight
+      words a pass. That is T6a-0's 56 + 2, the plan's limit.
+  - Each LOAD_GLOBAL/STORE_GLOBAL site gets a cache slot in its code
+    object, 8 bytes. The op's operand gains a u16 slot index.
+  - A slot holds the dict's version as it was filled (4 bytes) and the
+    entry's index, or `$FFFF` for "absent: a builtin".
+  - Dicts gain a 4-byte version (TY_DICT grows from 16 to 20 bytes),
+    bumped by a new key, a delete, a resize or a clear: every change
+    that moves or removes an entry. A value written in place doesn't
+    bump it.
+  - A hit is a version compare and an entries read. A code object has
+    one module dict all its life, so a version can't be another dict's.
+  - The slots hold no pointers, so the GC needs nothing new.
+  - RED: none possible (no output changes). The pins are:
+    - `global_cache.py`: a global rebound, deleted, re-added, and the
+      dict resized under a loop that reads it, with builtins shadowed
+      and unshadowed mid-loop;
+    - the benchmark numbers in the commit.
+  - ROM: `$FE` +350, `$FD` +80.
+  - **U3c, as built (#14, #15):**
+    - **Drift, corrected.** I told #7 a miss would hash the name's
+      text in place, with no str made. U2 built `nm_str` + `ts_hash`
+      instead: a str allocated per uncached name.
+    - **Now `gl_key` reads the name's text from nm_text and hashes it**
+      with `hs_bytes`. That is `str_hash`'s own loop, split out, so a
+      str key with those bytes (`globals()['x']`) is found by the
+      same hash.
+    - **`ht_streq` (HTN_STR) compares a key's bytes** with that text
+      (`gl_kp`, `gl_kn`). No str is made, except for a new key, whose
+      str goes into the dict.
+    - **That alone barely moved the short programs,** so they were
+      profiled:
+      - **A new key emptied every slot** (ht_mod on every insert),
+        though no entry moves. Now a new key is `ht_modnew`: it
+        bumps only when the caller doesn't say the name is no
+        builtin's (`gl_nob`). STORE_GLOBAL says so after `bt_get`.
+        Resize, delete and clear still bump.
+      - **The str hash piled sequential names together.** djb2's
+        h*33 leaves the low bits as the characters' XOR, and a
+        table's index is its low bits. f0..f499 took 20 probes an
+        insert, v0..v999 11, name_number_N 32. `hs_bytes` now ends
+        with x = lo ^ hi and a 16-bit xorshift (7, 9, 13): 0.2-0.4
+        probes, and ordinary words stay about 0.7. Set-of-str order
+        changes, and CPython's is random anyway.
+      - **Most misses were a name another site had just found:**
+        unpack has 120 name tokens over 29 names. So a site's miss
+        asks the name lines first, 128 lines keyed by (name, dict),
+        holding where the value is; only then does it hash and
+        probe. A site keeps its own copy of a builtin's cell, so
+        evicting a line can't change it. `gl_scrub` empties the
+        lines too.
+      - **The lines live in bank `$03`, so they outlive a reset,**
+        and a new module dict can take a freed one's address. The
+        gate's KILL tests caught it: after a KILL reset, `print(k)`
+        printed the old session's `k`, because boot set the epoch back
+        to 1 and the new `__main__` landed at the old address. Now
+        `md_boot` empties the lines (`gll_clear`), and `md_new` and
+        `md_flag` (exec's given dict) move the epoch.
+        `run_starts_with_no_old_globals` pins run() too; it passed
+        before the fix, so it is hardening.
+    - **U1b's hash leaf is a do-while again** (boot 59 → 58).
+    - **Frames (T6a-0 → U3b → U3c):**
+      - unpack 35 → 44 → 41 (+17%);
+      - try_except 38 → 45 → 44 (+16%);
+      - class_getattr 121 → 145 → 138 (+14%);
+      - gc_many_functions 381 → 475 → 460 (+21%);
+      - globals_many 204 → 295 → 293;
+      - all under the 25% ceiling.
+    - **The rest:** the loop benches as at U3b (while 325, for 134,
+      call 176, call_kw 254, gl_read 281, gl_builtin 315); boot 58.
+    - **What is left of the cold cost** is inherent to dicts. A name's
+      first touch hashes and probes, a new global is a dict insert,
+      and compiling numbers each code object's sites.
+- **U4. The host tool and the disk library.**
+  - `src/prodos.rs` (a library module): a ProDOS image from a folder,
+    140K (280 blocks) or 800K (1,600 blocks):
+    - boot blocks zeroed, the volume directory at block 2, the bitmap;
+    - seedling and sapling files (tree files only past 128 KB, which
+      only the 800K disk can hold, built and tested too);
+    - subdirectories;
+    - names upper-cased (the mapping rule below);
+    - `.py` and other text as TXT (`$04`), everything else BIN (`$06`).
+  - It also reads an image back (a directory walk, a file by path), as
+    the tests' oracle.
+  - `src/bin/honeycrisp-disk.rs` is the CLI: `honeycrisp-disk FOLDER
+    OUT.po [--800k] [--name VOL]`.
+  - `Repl::insert_disk(&[u8])` puts a .po in slot 6 drive 1.
+  - **The name mapping (a one-way door; the lead decides, see Open
+    below):** ProDOS names are a letter, then letters, digits and `.`,
+    at most 15 characters. Python's `_` has no ProDOS spelling, so
+    `__init__.py` has none either.
+  - RED: Rust tests:
+    - build-then-read round trips (nested folders, a 600-byte and a
+      140 KB file, the 140K disk full);
+    - `CiderPress`-style invariants (the bitmap matches the blocks
+      used, the directory's file count, each entry's parent pointers);
+    - names the rule refuses are an error naming the file.
+  - ROM: none.
+  - **As built:**
+    - **`src/prodos.rs`** (a library module, so the oracle and the
+      tool share it):
+      - `build` makes a 140K or 800K image from a tree of `Node`s:
+        boot blocks zeroed, the volume directory at block 2, the
+        bitmap at 6;
+      - seedling, sapling and tree files; subdirectories, with parent
+        pointers;
+      - TXT (`$04`) for `.py` and the usual text extensions, BIN
+        otherwise;
+      - `read_folder` leaves out dot-files and `__pycache__`.
+    - **The reader** (`Volume`) walks directories, reads a file,
+      looks a Python path up, and counts free blocks. It is the tests'
+      oracle for the ROM's.
+    - **The name map (Maddy's #3),** documented in
+      `docs/threadsnake-disks.md`:
+      - every directory gets `PYNAMES`: `THREADSNAKE NAMES 1`, then
+        `python_name prodos_name`, CR-terminated;
+      - the default spelling is upper case, `_` as `.`, and
+        `__init__.py` as INIT.PY;
+      - the tool chooses a name (stem, `.N`, extension) where the
+        default isn't valid or is taken (`_bisect.py` →
+        `BISECT.1.PY`);
+      - where a map exists it alone decides (#7), with Python names
+        case-sensitive; a hand-made directory is read by the default
+        spelling.
+    - **`src/bin/honeycrisp-disk.rs`:** `honeycrisp-disk FOLDER OUT.po
+      [--800k] [--name VOLUME]`.
+    - **`Repl::insert_disk`** puts a .po in slot 6 drive 1.
+    - **RED:** none. The ten tests (round trips at every size and both
+      disks, the bitmap's count, a full disk, the spelling and the
+      map, an indexed directory deciding alone, a hand-made one, a
+      directory over several blocks, parent pointers, a host folder
+      read) were written with the module and passed on their first
+      run.
+    - **Checked against our own reader and the ProDOS 8 Technical
+      Reference's layout,** not an outside tool (there is none on this
+      machine). The ROM's reader (U5) is the second, independent check.
+- **U5. ProDOS on the 5.25" drive, and `open()`.**
+  - **The sector layer, in `$FF`** beside `readsec` (which is
+    unchanged: the slot 6 boot keeps it):
+    - `rdblk`, a ProDOS block into a 512-byte buffer in bank 0
+      (`$6C00`; `$6A10-$6BFF` holds its aux bytes and state);
+    - track = block / 8, and the two halves are physical sectors
+      `2k, 2k+2` (k < 4) or `2(k-4)+1, 2(k-4)+3`, ProDOS's skew;
+    - seeking by phases from a remembered half track (`recal` the first
+      time), reading with `find_addr`, `find_data` and `gcr_inv`, and
+      retrying 32 times, then an error.
+  - It runs as Palimpsest's 8-bit code (D = 0, DBR = 0), reached
+    through a new bridge entry `br_rdblk` (`br_tab`), as COUT is. The
+    slot 6 motor-detect slowdown (cyareg bit 2, set at reset) keeps the
+    read loop at 1 MHz.
+  - **The reader, in `$FD`** (`prodos.s`, new):
+    - a path from `/` (the volume's root; a leading `/VOL/` is
+      accepted too) walked through directory blocks, case-folded to
+      upper case;
+    - a file's blocks read through seedling and sapling index blocks
+      into a new str (a file over 64 KB, or a tree file, is OSError
+      with a deviation line);
+    - CR LF and lone CR become LF, as CPython's universal newlines.
+  - **`open(path, mode='r')`** is a prelude class `<file>` over one
+    native read of the whole file, with `read()`, `readline()`,
+    iteration by lines, `close()`, `__enter__`/`__exit__`. Any other
+    mode is a ValueError and a deviation line. Its repr and type name
+    differ from `_io.TextIOWrapper` (a deviation line).
+  - **Errors:**
+    - `FileNotFoundError: [Errno 2] No such file or directory: 'x.txt'`
+      (a new class under OSError);
+    - no disk, or a read that fails after its retries, is `OSError:
+      [Errno 5] Input/output error` (CPython's EIO words).
+  - **The oracle grows:** `tests/threadsnake/libs/<case>/` holds
+    `main.py` and its files. CPython runs `python3 -B -E -s main.py` in
+    that folder (`-B`: no `__pycache__` in the tree). The IIgs gets the
+    folder's disk (U4) in slot 6 and `main.py` in the program buffer.
+    `# frames:` and `# iigs:` work as for single files, with a pin that
+    a libs case missing from the run fails.
+  - Banks' `$FD` row now lists runtime code (`prodos.s`).
+  - RED: `libs/open_read/` (`open('data.txt').read()`, a `with`,
+    lines, a missing file caught and uncaught, a file in a
+    subdirectory).
+  - ROM: `$FF` +400, `$FD` +1.6K (prodos.s 1.1K, the `<file>` source
+    0.5K), `$FE` +60 (the class, `open`'s slot).
+  - **As built:**
+    - **The sector layer** is in `bridge.s` (`$FF:F30B`, 489 bytes),
+      Palimpsest's 8-bit code reached through `br_rdblk` / `br_pdoff`.
+      It shares `find_data`, `gcr_inv` and `recal`; `readsec` is
+      untouched.
+      - `rdblk` reads a block's two sectors by ProDOS's skew (#5b).
+      - The address search is bounded by its own polls (PD_POLLS):
+        no disk is `$28`. A sector is bounded by PD_FIELDS address
+        fields and PD_TRIES checksums, then `$27`.
+      - `sei` holds across the nibble loops.
+      - **The motor** stays on across a file's blocks, with a spin-up
+        wait only when it was off; the IWM's motor-off timer is off.
+        `pd_off` is the one way it goes off. The reader calls it when
+        done, and `ts_clear_native` calls it when an error leaves a
+        read, so the motor-detect slowdown ends with the read (#5.2).
+    - **`prodos.s`** (`$FF:0000-$08ED`, 2,286 bytes, through its LONG
+      veneers):
+      - `pd_find` walks a Python path from the root (a leading `/VOL`
+        is passed over). Each component goes through its directory's
+        PYNAMES, which alone decides, compared byte for byte, or with
+        no map the default spelling, case aside.
+      - `pd_read` reads a seedling or sapling into a str the caller
+        made, CR LF and a lone CR as LF.
+      - It also holds the source of open()'s file class.
+    - **`open(path, mode='r')`** is a builtin that tail-calls the
+      prelude helper `<open>`, compiled on first use (gens.s gn_load:
+      boot pays nothing).
+      - `<open>` checks the mode, then makes the class
+      `TextIOWrapper` in the prelude's module once (`exec` of
+      `<filesrc>()`, prodos.s's source), then returns
+      `TextIOWrapper(<fread>(path), path, mode)`.
+      - The class has `read`, `readline`, `readlines`, iteration,
+        `close`, `closed`, `name`, `mode` and `with`, and CPython's
+        repr.
+      - `<fread>` (modules.s) finds the file, makes its str and reads
+        into it.
+    - **Errors:**
+      - `FileNotFoundError` is a new class under OSError. It is also
+        what no disk gives, since nothing is there.
+      - `OSError: [Errno 5] Input/output error` for a failed read;
+        `[Errno 21] Is a directory`;
+      - MemoryError past 64 KB;
+      - CPython's TypeError for a path that isn't a str.
+    - **The oracle's `libs/` cases:** CPython runs `main.py` in the
+      folder (`-B -E -s`); the IIgs gets the folder as a disk.
+    - **Found here, U2's:** the ROM strs `<prelude>` and `<pythia>`
+      (NAMESTR) weren't 4-aligned, so their cells read as ints (the
+      two modules' `__name__`). Aligned.
+    - **RED:** `libs/open_read` (open() was a NameError at U3c).
+      Deviation pins: `open_mode_dev.py`, `libs/open_dir_dev`.
+      `a_failed_disk_read_ends_with_the_motor_off` (no disk, track 0's
+      checksums broken, a good read, and the while loop's frames after
+      each, unchanged) was written after the code: no RED.
+- **U5b. The disk's bounds** (#18, #19, #20, #21, reviewer #19;
+  merge-blocking, before U6).
+  - **The map's version line is read.** The first line must be
+    `THREADSNAKE NAMES 1` and a CR, exactly; anything else, a later
+    version or none, is no map, and the default spelling applies, as
+    docs/threadsnake-disks.md promised. Pairs start after it, so the
+    header is never a pair. `src/prodos.rs` (the oracle) keeps the same
+    rule.
+  - **The file class is the driver's code.** `<filecode>()` compiles
+    prodos.s's source with TSF_PRELUDE|TSF_DRIVER into the prelude's
+    module, and `<open>` runs `exec(<filecode>())`. Its methods'
+    code is CF_DRIVER, so pauses and tracebacks never show `_live`.
+  - **A map over 8 KB** is `OSError: the name map of folder 'sub' is
+    over 8 KB`, never "not found". The host tool refuses such a folder,
+    and one past 64 blocks (830 entries); the doc states both.
+  - **Every walk is bounded by a ceiling the disk can't raise.** A
+    directory's chain: PD_DIRMAX (64) blocks, then EIO. A key block of
+    0, or past the volume, and a seedling's eof past 512: EIO. The
+    header's entry length, entries per block and file count are never
+    read (13 entries of 39 bytes a block, as ProDOS 8).
+  - **Ctrl-C and KILL between blocks.** `pd_block` calls `vm_poll`
+    before each block. Threadsnake runs with interrupts masked
+    throughout (Palimpsest's reset `sei`; the native IRQ vector is the
+    BRK path), and KILL and Ctrl-C are polled, so what bounds a stop is
+    one block's time.
+  - **One block's worst case.** A block shares PD_FIELDS (48) address
+    fields and PD_TRIES (6) checksums between its two sectors, with at
+    most one wrong-track recalibration: 1.1 s counted (a recal and seek,
+    0.5 s; three revolutions, 0.6 s). Measured: open() on a disk whose
+    first block is all bad checksums, 104 frames, against a good disk's
+    open() of two blocks, 73: the failing block about 0.8 s (it was 32
+    tries and 200 fields a sector). Ctrl-C mid-read: `>>>` in 3 frames.
+    Each wait for a byte trusts a spinning drive to keep latching them,
+    as RWTS does.
+  - **Pins:** `a_name_map_is_read_only_under_its_version_line` (v1, v2,
+    a v10, no header, a header with no CR; the oracle's `index()`
+    agrees), `a_name_map_over_8_kb_is_an_oserror_naming_its_folder`,
+    `a_corrupt_directory_or_entry_ends_in_eio` (the verifier's two
+    cycles, made in the test; the header fuzz; a key block of 0 and
+    past the volume; a seedling's eof of 513),
+    `ctrl_c_stops_a_long_read_within_a_block`, and in the Pythia suite
+    `a_closed_files_valueerror_never_pauses`,
+    `kill_stops_a_long_disk_read_within_a_block`; in prodos.rs
+    `a_folder_past_what_the_rom_reads_is_refused`,
+    `a_looping_directory_chain_ends`. All RED first, but the bad-block
+    frame bound added to `a_failed_disk_read_ends_with_the_motor_off`,
+    which wasn't run against U5.
+  - **Found here:** with no map, finding PYNAMES walks the whole
+    chain, so a looping directory is EIO for every name in it, a file
+    before the loop included (the pin first said otherwise).
+- **U6. `import`.**
+  - **The compiler:**
+    - `import x`, `import x as y`, `import a, b`, `from x import a, b`,
+      `from x import (a, b,)`, `from x import a as b`, `from x import
+      *` (at module level only: elsewhere it is CPython's
+      SyntaxError);
+    - each compiles to `IMPORT_NAME name, fromlist`, then IMPORT_FROM or
+      IMPORT_STAR and stores, as 3.13 does.
+  - **IMPORT_NAME** looks in `sys.modules` natively first. A module
+    already there is pushed with no frame, the common case inside
+    functions. Otherwise the op redirects to the prelude's `<import>`
+    (path 2, a record and `ts_frame_needed`, as T4 built it).
+    `<import>` is CPython's algorithm in Python:
+    - `sys.modules`, then built-in modules (U8), then `sys.path` in
+      order: `<findsrc>(dir, name)` (native, `$FD`) gives the source or
+      None;
+    - a new module goes into `sys.modules` before its code runs (so
+      circular imports see it part-made);
+    - `<runmod>(code, m)` runs the code as a frame (a tail call: no
+      Python under a native helper);
+    - on an error, the entry is removed again and the error raised.
+  - **IMPORT_FROM** is getattr on the module. A miss is
+    `ImportError: cannot import name 'a' from 'x' (/X.PY)`: the path is
+    ours, a deviation line. For a built-in module it is `(unknown
+    location)`, which is CPython's text.
+  - **IMPORT_STAR** binds `__all__`'s names, or every name not
+    starting with `_`, natively. A missing `__all__` name is the
+    AttributeError, as 3.13's.
+  - **Errors:** `ModuleNotFoundError: No module named 'x'` (a new class
+    under ImportError, also new). A module name with no ProDOS spelling
+    is the same ModuleNotFoundError, and its own deviation line.
+  - Module source is compiled from a heap str held in `gc_tmp` while
+    compiling, with `cp_mod` set to the new module.
+  - RED: `libs/hello_import/` (the Verification table's first test for
+    T6):
+    - `import greet` and its function;
+    - `__name__` in both;
+    - a second import that runs nothing (`sys.modules`);
+    - `as`, `from ... import` of two names, `*` with and without
+      `__all__`;
+    - a circular pair;
+    - errors: no such module (caught and uncaught), a missing name, an
+      error raised in the imported module's top level, then the module
+      gone from `sys.modules`.
+  - ROM: `$FD` +2.6K (the compiler 0.8K, `<import>`'s source 1.2K,
+    natives 0.6K), `$FE` +300 (three ops, two classes).
+  - **As built:**
+    - **No new opcodes.** `import a.b [as c]` compiles to a call,
+      `<imp>('a.b', None, mode)`: mode 0 is the top module (bound to
+      `a`), mode 1 the module named (bound to `c`). `from m import x,
+      y as z` is `<imp>('m', ('x', 'y'), 2)`, a tuple unpacked into
+      `x` and `z`. `from m import *` is `<impstar>(<imp>('m', None,
+      1))`: native, into the caller's module (a function's or class's
+      is CPython's SyntaxError).
+      - The dotted name and the fromlist's names are str constants.
+      - `from . import` is a SyntaxError, a deviation.
+    - **`<imp>`** (modules.s) answers from sys.modules when the module
+      is there and done (MO_INIT 0), and a fromlist whose names it has.
+      Anything else tail-calls the prelude's `<import>` (gl_import,
+      Python, in `$FF`; gn_load reads `$FF` sources now, PL_FF0 on).
+    - **`<import>` is CPython's importlib, small:**
+      - each dotted part from sys.modules or `sys.path`'s directories
+        (`<tryread>(d + '/' + part + '.py')`);
+      - `<newmod>` puts the module in sys.modules before its code runs,
+        `__name__` and `__file__` set, MO_INIT 1;
+      - `<compmod>` compiles the source into the module's dict, and
+        `exec(code, vars(m))` runs it, a frame;
+      - on any exception the module comes out of sys.modules and the
+        error goes on;
+      - `<modready>` clears MO_INIT;
+      - a fromlist name it lacks is ImportError in 3.13's words, the
+        circular wording when MO_INIT is set (`<initing>`). That has
+        3.13's two forms (reviewer #20, measured by the verifier): when
+        the module's folder is sys.path[0], `cannot import name 'Y'
+        from 'c' (consider renaming '/c.py' if it has the same name as
+        a library you intended to import)`; elsewhere, `... from
+        partially initialized module 'c' (most likely due to a circular
+        import) (/pkg/c.py)`. The first is pinned here (import_dev); the
+        second needs a module outside sys.path[0], so U7 pins it.
+
+      No new frame kind and no unwinder hook: a frame running module
+      code is an ordinary one (#5.5, answered by #5's
+      "a plain try/except").
+    - **Inserts:** `<newmod>`'s and `<impstar>`'s go through
+      `md_putstr` (HTN_STR, by bytes: no `__eq__`, a lint cut with that
+      reason).
+    - **sys.path** is a list made with each `__main__` (`md_path`, a
+      root), `['/']`.
+    - **The block budget, raised (#23, in this commit):** 16
+      checksums, 240 address fields (15 revolutions) and 2
+      recalibrations a block, RWTS's patience for worn floppies, since
+      Ctrl-C now gets in between blocks. Measured: open() on a disk
+      whose first block is all bad checksums, 246 frames (73 for a good
+      disk's two blocks), so a bad block fails in about 3 s; with both
+      recals, about 4 s counted. A read on a real machine would settle
+      the number (a close note).
+    - **`<tryread>`** is `<fread>` with U5b's errors: None only where
+      the file isn't there (or no disk, or a directory); a damaged disk
+      is OSError [Errno 5] and a map past 8 KB is its OSError, so an
+      import never reads a broken disk as a missing module.
+    - **ImportError and ModuleNotFoundError** are classes 28 and 29
+      (EX_N 30 of the 32 `py_cmask` holds).
+    - **Pythia's reference** names import, open and the two classes. Its
+      stale lines ("one table of globals", "Not yet: imports", exec's
+      dict refused) went, so it stays under 6,000 bytes. One palimpsest.rs
+      assertion pinned the old exec wording; it now pins the new.
+    - **RED:** `libs/hello_import` (import was a SyntaxError):
+      - `import x`, `as`, `from` with brackets and a trailing comma;
+      - `*` with and without `__all__`;
+      - a second import that runs nothing;
+      - a circular pair;
+      - ModuleNotFoundError;
+      - a module that raises, taken out and run again;
+      - imports inside a function;
+      - `import greet.sub` on a module that isn't a package, uncaught.
+
+      Deviation pins: `libs/import_dev` (the disk's paths in repr and
+      ImportError, the circular wording), `relimport_dev.py`.
+      `import_star_func.py` is CPython's SyntaxError.
+    - **Found by the RED:** `cp_dotted_str` let `cp_nmtext` clobber X
+      in its length loop. One name got the right length by luck; a
+      dotted name got a short str and overran it.
+- **U6b. Import's loose ends** (#24, #25, #26; merge-blocking, before
+  U7).
+  - **`from m import *` reads `__all__` as 3.13 does: by index, not by
+    iteration** (measured; #25's "iterates" was CPython's older words).
+    - A list or tuple is read natively.
+    - A str gives each character as a name, by way of a tuple of
+      1-character strs that takes the str's hold.
+    - An empty range binds nothing; any other range is the item error.
+    - A dict is `dict is not a sequence`.
+    - Anything else is `'set' object does not support indexing`.
+    - An item that isn't a str is `Item in m.__all__ must be str, not
+      int`, never skipped.
+    - An instance with its own `__getitem__` is the one deviation
+      (`libs/star_getitem_dev`): calling it would run Python inside a
+      native.
+  - **`sys.modules[x] = None`:** `<import>` raises `import of x
+    halted; None in sys.modules`. **Not pinned until U8**, since no
+    program can reach sys.modules before `sys` exists.
+  - **A class's `__module__` is its module's `__name__`.**
+    - The class body loads the global `__name__`, as CPython's does.
+    - A dict exec'd without one gets `'builtins'`, a builtin
+      `__name__`, as CPython's `__builtins__` has.
+    - `type(n, b, d)` takes the caller's module's (`md_modname`).
+    - A class repr leaves out `builtins.`, and an uncaught exception's
+      line names its module unless it is `__main__` or `builtins`
+      (`lib.Err: u`).
+    - TextIOWrapper's body sets `__module__ = '_io'`, so `type(f)` is
+      CPython's.
+  - **ImportError and ModuleNotFoundError** take `name=` and `path=`
+    (anything else is `ImportError() got an unexpected keyword argument
+    'k'`), have both None by default, and the importer sets them as
+    CPython does.
+  - **Pins:** `libs/star_allkinds` is the verifier's
+    `ver-corpus/allkinds` (#27), and it matched with no change.
+  - **RED:** `libs/star_all` (`'ab'` bound nothing at U6) and
+    `libs/class_module` (`<class '__main__.K'>`). The `type(f)` line in
+    `libs/open_read` and the deviation pin went in with their code, with
+    no separate RED.
+- **U7. Packages.**
+  - `import a.b` imports `a` (its `__init__`), then `a.b` as an
+    attribute of `a`. It binds `a`, or with `as` binds `a.b`.
+  - `from a import b` imports the submodule when `a` has no `b`, as
+    CPython's `_handle_fromlist` does.
+  - A package's `__path__` is its directory, and its submodules are
+    looked for there.
+  - `__init__`'s disk name is whatever the lead's ruling gives (U4).
+  - Relative imports (`from . import x`) aren't in mailbox #1's scope.
+    About 200 bytes would add them; they're listed for the lead, not
+    built.
+  - RED: `libs/package/`:
+    - `pkg/__init__.py` and `pkg/sub.py`;
+    - `import pkg.sub`, `from pkg import sub`, `import pkg.sub as s`;
+    - the init running once, and in the right order;
+    - `pkg.nope` as a ModuleNotFoundError worded `No module named
+      'pkg.nope'`.
+  - ROM: `$FD` +600.
+  - **As built:**
+    - **`<import>`** (prodos.s gl_import) looks for each part of a
+      dotted name in sys.path at the top, or in its parent's `__path__`
+      below it. A parent without one gives CPython's `No module named
+      'a.b'; 'a' is not a package`. In each directory it tries
+      `NAME/__init__.py` (INIT.PY on the disk, U4), then `NAME.py`
+      (U7b; U7 had them the other way round).
+    - **`<newmod>(name, file, pkg)`:** a package also gets `__path__ =
+      [pkg]`, through md_putstr like its other keys.
+    - **A submodule** becomes its parent's attribute once its code has
+      run.
+    - **A fromlist** name the package lacks is imported as a submodule
+      first (`_handle_fromlist`). Only that submodule's own
+      ModuleNotFoundError is swallowed (its `.name`, since U6b), so
+      `from pkg import nope` stays ImportError.
+    - **ROM:** `$FE` +108 (`__path__`), `$FF` +437 (the importer's
+      source); nothing in `$FD`, whose line moved to `$FF` (#6.4).
+      Rebased onto U6b, keeping its `name=` on each raise.
+    - **RED:** `libs/package` (ModuleNotFoundError: No module named
+      'pkg', at U6), and in `libs/import_dev`, a circular pair inside a
+      package. That one gets 3.13's "partially initialized" words, which
+      reviewer #20 asked to be pinned here (at U6: `No module named
+      'circ'`).
+- **U7b. Two CPython package rules** (#29, #30; before U8).
+  - **A package comes before a module** in the same directory:
+    `NAME/__init__.py`, then `NAME.py`, as CPython's FileFinder takes
+    them. This is a one-way door, because disks will depend on whichever
+    order ships. The T6 search-order line is corrected. Pin:
+    `libs/pkg_prec` (U7 imported the module).
+    - Cost: a plain module's import first tries `NAME/__init__.py`, one
+      more lookup, before `NAME.py`.
+  - **`from pkg import *` imports `__all__`'s submodules first**
+    (_handle_fromlist).
+    - The compiler emits mode 3 for `*`.
+    - `<imp>` answers natively unless the module has `__path__`, then
+      goes the slow way.
+    - `<import>` imports each str in `__all__` the package lacks, keeping
+      only that submodule's own ModuleNotFoundError quiet.
+    - A non-str item is CPython's `Item in pkg.__all__ must be str`.
+    - `<impstar>` then binds natively.
+    - Pin: `libs/pkg_star` (`AttributeError: module 'stars' has no
+      attribute 'sub1'` at U7).
+  - **Namespace packages** are a deviation line and a pin
+    (`libs/nspkg_dev`), with no code: a folder without `__init__.py`
+    isn't a package.
+- **U8. `sys`, `math`, `string`.**
+  - **Each is Python source in `$FD`, compiled on its first import**
+    (boot doesn't pay for it), with natives where needed.
+  - **`sys`:**
+    - `modules` (the native dict);
+    - `path` (`['/']`, a list the importer reads each time; its repr is
+      a deviation line);
+    - `version`: `'3.13 (Threadsnake)'`, a deviation line;
+    - `version_info` isn't in scope.
+  - **`math`:** `gcd`, `lcm`, `isqrt`, `factorial`, `comb`, `perm`,
+    `prod`, with CPython's errors (`factorial() not defined for negative
+    values` ...). Anything past `INT_MAX` is the existing
+    OverflowError. Float names (`pi`, `sqrt`, `floor` of a float) are
+    absent: an AttributeError, with one deviation section.
+  - **`string`:** `ascii_letters`, `ascii_lowercase`,
+    `ascii_uppercase`, `digits`, `hexdigits`, `octdigits`,
+    `punctuation`, `whitespace`, `printable`, and `capwords`.
+  - RED: `modules_builtin.py`: each name's value, the errors, `from
+    math import gcd`, `import string as s`, and `sys.modules` holding
+    them.
+  - ROM: `$FD` +2.0K (source), `$FE` +40.
+  - **As built:**
+    - **The sources are in `$FF`** (prodos.s `bm_sys`, `bm_math`,
+      `bm_string`, #6.4), not `$FD`.
+    - **How they load.** `<bisrc>(name)` gives a built-in's number.
+      `<compmod>` compiles that number's ROM source with
+      TSF_PRELUDE|TSF_DRIVER: `<names>` are names, and the frames are
+      hidden as CPython's C modules have none. A built-in has no
+      `__file__` and prints as `(built-in)`.
+    - **Search order, as CPython's:** `sys` and `math` come before
+      sys.path, as built-ins do. `string` comes after it, as a stdlib
+      file does, so a `string.py` on the disk shadows it.
+    - **The importer reads `sys.path` each time,** from the sys
+      module's own attribute once sys is imported, so rebinding it
+      works (`libs/sys_path`).
+    - **`from sys import x`** is `(unknown location)`, as CPython's.
+    - **math:**
+      - `gcd`, `lcm`, `isqrt`, `factorial`, `comb`, `perm`, `prod`,
+        with CPython's errors and argument-count words.
+      - `comb` divides by the gcd at each step, so no intermediate
+        passes 31 bits unless the result does.
+      - `isqrt` is Newton's method from at most 32,768.
+    - **sys** has `modules`, `path` and `version`.
+    - **string** has its nine constants and `capwords`.
+  - **Found here (U6's):** `getattr(m, '__file__', d)` returned the
+    default whenever no program had spelled `__file__` as a name. A
+    module's dict keys from ROM strs (`__file__`, `__path__`) are never
+    interned, and ga_rt's fallback for a never-interned name read a
+    class's or an instance's dict but not a module's. Fixed with
+    `mo_haskey` (by bytes) and pinned in libs/class_module. It surfaced
+    because `<import>` now reads `__file__` through getattr.
+  - **RED:** `modules_builtin.py` and `modules_builtin_dev.py`
+    (ModuleNotFoundError at U7). `libs/sys_path` and the class_module
+    getattr line went in with their code.
+  - **ROM:** `$FE` +224, `$FC` +12, `$FF` 7,840 (+2,933 of source and
+    the importer's). Rebased onto U7b, whose package-first order it
+    keeps, with `pkg` cleared when the `string` fallback is taken.
+- **U8b. Both tries in one disk session** (reviewer #31, lead #33c).
+  - `<findsrc>(p + '/__init__.py', p + '.py')` (modules.s) runs the
+    importer's two tries in one session:
+    - the motor stays on after the first try misses (`fl_keep`);
+    - pd_loadmap keeps the last folder's map for the session
+      (`pd_mkey`), so the second try doesn't read it again.
+    - It returns `(text, 0 or 1)` or None.
+  - A session starts at `pd_begin`, and `pd_done` ends it. Nothing is
+    kept from one call to the next: a Disk II can't tell that a disk
+    was swapped. `<fread>` and `<tryread>` are now `fl_one`, used by
+    all three.
+  - **Measured:** `import m` (a one-line module) took 207 frames and now
+    takes 159 (it was 136 at U7, before the package came first).
+    `import pk` stays at 156.
+  - **RED:** `an_import_tries_both_names_in_one_disk_session` (207 >
+    175).
+  - **ROM:** `$FE` +176, `$FF` 7,891 (+51).
+- **U8c. Paths and a deviation** (lead #33a, #33b, the verifier's #32v).
+  - **A leading `/` is the disk's root, and a volume's name is never
+    part of a path,** for import and open() alike (one lookup, #7).
+    pd_find no longer skips a first component that spells the volume's
+    name (pd_isvol is gone), so a folder `pkg` on a volume the tool
+    named PKG imports. docs/threadsnake-disks.md states the rule. This
+    reverses U5's "a leading `/VOL` is passed over".
+  - **math's shadowing is a deviation line** (`libs/math_shadow_dev`):
+    the oracle's CPython keeps math in lib-dynload, after sys.path.
+  - **RED:** `a_leading_slash_is_the_disks_root_and_never_its_volume`
+    (`/pkg/data.txt` read the root's file). U5b's map pin now names
+    `/sub/a.txt` instead of `/BIG/sub/a.txt`. The deviation pin went in
+    with its line.
+- **U9. Constant dedup as a hash (T1 #50).**
+  - Measure first. A 1,000-term line and a 1,000-item display, frames
+    per item at 250, 500 and 1,000, show whether `cp_add_const`'s
+    linear search (compiler.s:4610) is the root.
+  - If it is: a direct-mapped table in bank `$03` (1,024 slots of a
+    `cp_consts` offset). A hit counts only if the offset is inside this
+    unit's constants and holds the same cell, so nested units need no
+    clearing. A collision only stores a constant twice, which nothing
+    can observe for immediates and ints.
+  - If it isn't, the root is found and fixed, said so.
+  - RED: `long_literal.py` with a `# frames:` budget that the linear
+    search misses: 2,000 distinct ints in one display, set at what
+    250's per-item rate would give, with 20% margin.
+  - ROM: `$FD` +120.
+  - **As built:**
+    - **Measured first. The root was `cp_add_const`'s search.** In a
+      profile of a 1,000- and a 2,000-item display, its loop was most
+      of the compile, and four times as much at 2,000.
+    - **The table:** `cp_kh` at `$03:0600` holds 1,024 slots, one per
+      immediate's hash (the cell's bits folded). Each slot is where that
+      cell was last put.
+      - A hit counts only inside this unit's constants, 4-aligned, and
+        holding the same cell, so nested units and an uncleared table
+        at boot need nothing.
+      - A collision stores a constant twice. Heap objects were never
+        searched, and still aren't.
+    - **Frames for `x = [0, 1, ..., N-1]`:**
+
+      | N | before | after |
+      |---|---|---|
+      | 250 | 56 | 35 |
+      | 500 | 153 | 68 |
+      | 1,000 | 475 | 134 |
+      | 2,000 | 1,756 | 390 |
+      | 3,000 | | 594 |
+      | 4,000 | 6,198 (the verifier's) | 795 |
+
+      It is linear now. A 1,000-term sum line takes 103 frames, and
+      2,000 terms take 212. N copies of one int are unchanged (100,
+      272, 541): they never searched far.
+    - **Not this unit's:** a step between 1,000 and 1,024 items (134 →
+      194). Past it, each element is compiled the general way:
+      `cp_scan_if` and four lexes per element. That is linear, so it
+      stays as it is; noted for the close.
+    - **RED:** `long_literal.py` (2,000 ints, `# frames: 540`, from
+      250's rate times 8 and 20%) took 1,756 frames before.
+- **U10. Carried in: TabError and `C.__class__`.**
+  - **TabError** (T5 #4): the lexer compares each indentation at tab
+    size 8 and at tab size 1, as CPython's tokenizer does. A
+    disagreement is `TabError: inconsistent use of tabs and spaces in
+    indentation`, a subclass of IndentationError (new). The
+    `taberror_dev.py` deviation goes and becomes `taberror.py`.
+  - **`C.__class__`** on a user class is `<class 'type'>` (T5's
+    verifier), as on a builtin type.
+  - RED: `taberror.py` (the deviation pin flipped) and
+    `class_class.py`.
+  - ROM: `$FD` +180, `$FC` +40.
+  - **As built:**
+    - **lx_indent** keeps CPython's `altcol` beside the column: each
+      space or tab counts 1. A level and its stack are kept at tab size
+      1 too (`lx_alt`, `lx_altind`, `lx_altinds` at `$03:0E00`, beside
+      U9's table).
+    - The tokenizer's three rules each raise `TabError: inconsistent
+      use of tabs and spaces in indentation`:
+      - the same column must be the same at tab size 1;
+      - a deeper line must be deeper at tab size 1;
+      - a dedent must meet its level at tab size 1 too.
+    - TabError is class 30, under IndentationError (EX_N 31 of
+      `py_cmask`'s 32; IndentationError now has a kid). The deviation
+      section and `taberror_dev.py` are gone.
+    - `C.__class__` on a class is `type`, found after the class's own
+      names, as a builtin type's is.
+    - **RED:** both pins failed at U9: `ran` for every mixed case, and
+      `type object 'C' has no attribute '__class__'`.
+    - **ROM:** `$FD` +90, `$FC` +81, `$FE` +12.
+    - **Pythia's reference** names TabError and the three built-in
+      modules. Three phrases were cut to keep it under 6,000 bytes
+      (5,993): "(T4, in progress)", "each catchable by its own name",
+      and "of them".
+- **U11. The milestone.**
+  - `libs/bisect/`: CPython 3.13's `Lib/bisect.py`, copied unmodified,
+    with a `main.py` exercising `bisect_left/right`, `insort_left/right`
+    with and without `key=`, `lo`/`hi`, and `ValueError('lo must be
+    non-negative')`. `_bisect` is ModuleNotFoundError (`_` has no
+    ProDOS spelling), which bisect's own `try: from _bisect import *
+    except ImportError: pass` absorbs.
+  - `libs/twomod_pkg/`: a two-module package of our own (shapes:
+    classes, a module-level registry, and `from pkg.a import *` with
+    `__all__`).
+  - The T6a corpus under torture; frame budgets where needed, each with
+    its reason.
+  - The bench set against T6a-0, with its numbers in the commit and
+    the close. Boot too.
+  - The deviations doc, every T6a section pinned.
+  - **As built:**
+    - **`libs/bisect`:** CPython 3.13.15's `Lib/bisect.py`, byte for
+      byte. Its main.py covers:
+      - `bisect_left`, `bisect_right` and `bisect.bisect` at every
+        boundary;
+      - `lo`/`hi` by position and keyword;
+      - `insort_left` and `insort` building a list;
+      - `key=` on records, with insort on both sides;
+      - the docs' `grade()`;
+      - both `lo must be non-negative` ValueErrors;
+      - the module's public names and its `__doc__`.
+
+      It matches CPython, normal and torture.
+    - **`libs/twomod_pkg`:** a `shapes` package.
+      - Its `__init__` keeps a registry, filled by a decorator its
+        modules import from the package while it is still running.
+      - It takes `flat`'s classes with `from shapes.flat import *` and
+        `__all__`, and `solid`'s Cube with `from`.
+      - It covers super(), `__lt__` and sorted(), class attributes, a
+        hidden `_Hidden`, `__module__` per module, and the package's
+        `__doc__`. It matches CPython.
+    - **Found by the milestone:** a module had no `__doc__`.
+      - Every module's dict now starts with `__doc__` None (md_new).
+      - A program's or module's first statement, a str alone, becomes
+        `__doc__`, as a class's does (cp_isdoc). The REPL's is an echo,
+        as CPython's.
+      - Pin: `module_doc.py`. The built-ins' None `__doc__` is a
+        deviation line (`modules_builtin_dev.py`).
+    - **Also in:** the verifier's classof3 (#36v), as
+      `class_class_bound.py`.
+      - `C.__class__` is type even when C's body binds `__class__`.
+      - An instance's is what its class binds, else its class.
+      - At U10 the two were the other way round.
+    - **`hash('')` isn't 0** (CPython's is, in every process): a line
+      in the str-hash deviation and `hash_empty_dev.py` (the U3c note).
+    - **The bench, T6a-0 (846edab) against U11, in frames:**
+
+      | | T6a-0 | U11 | change | allowed |
+      |---|---|---|---|---|
+      | while | 323 | 325 | +0.6% | +10% |
+      | for | 132 | 135 | +2.3% | +10% |
+      | call | 164 | 176 | +7.3% | +10% |
+      | call_kw | 242 | 258 | +6.6% | +10% |
+      | gl_read | 281 | 281 | 0 | +10% |
+      | gl_builtin | 319 | 315 | -1.3% | +10% |
+      | append | 188 | 189 | +0.5% | +3% |
+      | lower_split | 214 | 214 | 0 | +3% |
+      | split | 164 | 165 | +0.6% | +3% |
+      | dict_get | 176 | 176 | 0 | +3% |
+      | sorted | 227 | 227 | 0 | +3% |
+      | iters | 318 | 319 | +0.3% | +3% |
+      | sorted_key | 636 | 636 | 0 | +3% |
+      | raise_keyerror | 214 | 216 | +0.9% | +3% |
+      | **raise_hasattr** | 80 | 83 | **+3.75%** | +3% |
+      | fmt_bench | 167 | 168 | +0.6% | +3% |
+      | fstr_bench | 138 | 139 | +0.7% | +3% |
+      | **boot** | 56 | 59 | **+3** | +2 |
+
+    - **Two lines over, said plainly** (both accepted at #37, the
+      table amended):
+      - **raise_hasattr is 0.75% over its +3% line.** It is a top-level
+        loop like `for` (`for i in range(1000): hasattr(o, 'nope')`),
+        and the profile puts the growth in exactly what #15 moved `for`
+        and `call_kw` to the +10% class for: STORE_GLOBAL and
+        LOAD_GLOBAL on the cache's hit path. hasattr's name now also
+        hashes its bytes (hs_bytes) in the U1 name table.
+      - **Boot is one frame over its +2.** It has been 59 since U1b,
+        reported by the verifier at each unit and not ruled on. The
+        name table on two banks (U1: nm_hash, nm_init's 4,096 buckets)
+        is the growth.
+      - Both are for the lead.
+    - **ROM:** `$FE` 58,233 (T6a-0 53,192), `$FD` 39,764 (38,284), `$FC`
+      62,880 (61,277: 2.6K left), `$FF` 7,795 of 49,408.
+- **U11b. The reader never writes to a floppy** (reviewer #38, lead
+  #39; merge-blocking).
+  - **The bug.** rdblk's cold path set the IWM mode with Q6H and a
+    store to Q7H. With the motor off that is a mode write; with it
+    running, it is a data write onto the track under the head. The
+    cold path ran whenever pd_on was clear: after a program's
+    `poke(0xC0E9, 0)`, or within the motor's one-second timer.
+  - **The fix.** rdblk reads the status first. If the motor runs, it
+    turns it off (`$C088`) and polls until the status says so, at most
+    PD_STOPS × 0.33 s (1.6 s), then EIO. Only then does it write the
+    mode, and it confirms the mode from the status (EIO if not).
+  - **ts_init clears pd_on,** so a reset mid-read can't leave the warm
+    path believing the motor runs. Without it, the next open() was a
+    false FileNotFoundError.
+  - **pd_ht is not set to $FF, against #39's text.** Measured: forcing
+    a recal on the first read after boot took `import m` from 136 to
+    327 frames. A reset doesn't move the head, so pd_ht stays right;
+    a wrong value meets the wrong track and recals (U5b). The pin
+    pokes three wrong values and reads.
+  - **Measured:** open() with the motor already running takes 219
+    frames, against 114 (the timer's second and a spin-up). A head on
+    the wrong track adds about 70 frames. The bridge's old "two recals
+    (1 s)" was never measured, and the comment now says so.
+  - **RED:** `a_read_with_the_motor_already_running_writes_nothing`
+    (track 0 written) and `a_reset_mid_read_leaves_the_next_open_working`
+    (FileNotFoundError). The stale-pd_ht lines passed before as well.
+  - **The promise made testable (reviewer #39):** the emulator's IWM
+    counts nibbles written (`nibbles_written`). The oracle fails any
+    libs/ case, and any `read_on` disk pin (the fuzz and corrupt-disk
+    cases among them), that writes one.
+  - **Pins against reviewer #39's withdrawal of the stale pd_on:**
+    seeding $A5 at power-on doesn't reproduce it, but a reset in the
+    middle of a read does. The reset pin was RED at fd18748.
+  - **ROM:** `$FE` +8, the bridge +62 (its free span `$F53C-$FB2E`).
+- **U11c. Where the head is, on cold and warm starts** (reviewer #42,
+  lead #43, #45, #46).
+  - **Cold start** (ts_magic not yet TS_MAGIC): pd_ht = $FF, so the
+    first read recalibrates once. **Warm start** (a reset): pd_ht stays,
+    since a reset doesn't move the head. ts_init clears pd_on and
+    `pd_hok` either way.
+  - **At rdblk's entry,** an odd pd_ht (between tracks) or one over 68
+    becomes $FF.
+  - **A missed address search ($28)** recalibrates and retries from the
+    block's recal budget while the head's place is unproven. On a real
+    Disk II a stale head can rest between tracks, where nothing
+    decodes. `pd_hok` is set by any address field read and by any recal.
+    - The "unproven" condition is mine, beyond #43's "the first $28 in a
+      block". Measured, a recal on every no-disk miss took an empty
+      drive's open() from 100 to 555 frames, and `import nothere` with
+      no disk from 162 to 1,071. That's because a recal is 80 steps of
+      `wait($20)`, about 40 ms each, not the 70 frames #43 estimated.
+  - **The test-only switch (#45):** `Iwm::silent_half_tracks`, off by
+    default and marked NOT-FROM-SCHEMATIC. With it on, a head between
+    tracks reads nothing (the pessimistic end of a real drive). The
+    default model is unchanged.
+  - **Measured:**
+
+    | case | frames |
+    |---|---|
+    | the first read on a cold boot, then the next | 303, then 84 |
+    | `import m` on a cold boot (136 warm) | 327 |
+    | an empty drive, cold: open(), again | 294, then 76 |
+    | `import nothere` with no disk, after that | 162 (as before) |
+    | the first read after a warm reset | ≤ 140, no recal |
+
+  - **Pins:**
+    - `a_head_on_a_half_track_recalibrates_and_reads`: the switch on,
+      the head at half track 31 or 1, pd_ht 0 or 31. RED with only the
+      $28 recal removed: FileNotFoundError.
+    - `a_cold_start_recalibrates_once`, with pd_ht $FE (the verifier's
+      case) and 33 costing one recal, not a seek from nowhere.
+    - `a_reset_mid_read_leaves_the_next_open_working`: no recal after a
+      warm reset.
+    - `a_failed_disk_read_ends_with_the_motor_off` and
+      `an_import_tries_both_names_in_one_disk_session` set pd_ht = 0
+      first, so they still measure the block and the import, not the
+      cold recal.
+  - **Found by the gate:** a block that holds a recal holds Ctrl-C and
+    KILL for the recal's length, about 3 s with no poll inside it. The
+    KILL pin failed when its first block was a cold start's. U11c moved
+    the pin; U11d (#47) fixed the system instead, and the pin is back.
+- **U11d. KILL and Ctrl-C get into a recalibration, and between
+  sectors** (lead #47).
+  - **rdblk returns PD_BUSY ($01, no ProDOS error) whenever it has more
+    to do.** prodos.s pd_block then polls (vm_poll: KILL, Ctrl-C, the
+    usual raise and motor-off exit) and calls again. Each unbreakable
+    stretch is now one of:
+    - **a recal's four steps:** pd_recal is Palimpsest's recal, 80
+      half-track steps of 40 ms, kept resumable in pd_rcs/pd_rph, and
+      it returns once more at track 0;
+    - **a spin-up wait:** 8 × `wait($40)`, as long as the 2 × `wait($FF)`
+      before;
+    - **one sector:** a block's second sector is read on the next call
+      (pd_res, pd_half kept).
+  - **The block's budgets** (pd_rc, pd_try, pd_fld) carry across its
+    calls, so the bounds hold.
+  - **State is cleared on exit.** pd_off, the one motor-off, clears
+    pd_rcs, pd_res and pd_spin, so a raise mid-recal leaves nothing
+    behind; ts_init clears them too.
+  - **The 0.25 s window.** The card resets the machine 0.25 s after KILL
+    (`KILL_RESET_TICKS`), and a whole block (about 17 frames) was longer
+    than that. So whether "KeyboardInterrupt" showed before the reset
+    depended on where in a block KILL landed. U11b's pin passed by its
+    offset; with the cold recal it didn't.
+  - **Measured.** KILL at 80 offsets, every 5 frames from 20 to 420
+    frames into a cold start's read: KeyboardInterrupt within 13
+    frames at worst. That includes inside the spin-up, the recal, its
+    end, and every block. Before U11d: 14 frames and no
+    KeyboardInterrupt in the spin-up, and 3 s in the recal.
+  - **No speed cost:** a 30,000-byte read takes 1,331 frames cold and
+    1,149 warm, both before and after. The second sector waits on the
+    disk's rotation anyway.
+  - **Pins:**
+    - `kill_stops_a_cold_recalibration_within_a_fifth_of_a_second`
+      (Pythia, RED: no KeyboardInterrupt within 12 frames);
+    - `ctrl_c_stops_a_cold_recalibration` (RED: 190 frames), and the
+      read after it works;
+    - `kill_stops_a_long_disk_read_within_a_block`, back in its U11b
+      form and passing on a cold start.
+  - **ROM:** `$FE` +12, the bridge +137 (its free span is now
+    `$F5F7-$FB2E`), `$FF` low +16.
+- **The close.** `docs/reviews/threadsnake-t6a.md`, with the mailbox
+  beside it. Merging waits for Maddy.
+
+**Rulings (mailbox #3, Maddy; #3, #5, reviewer; #6, lead), which amend
+the units above:**
+- **Disk names: a name map file in each directory (Maddy).**
+  - `honeycrisp-disk` writes an index in every directory it builds,
+    mapping each Python name to the ProDOS name it chose. The default
+    spelling is the plan's: `_` becomes `.`, and `__init__.py` becomes
+    INIT.PY. A leading `_`, a name over 15 characters, or a collision
+    gets a tool-chosen name (e.g. BISECT.1.PY).
+  - The index is plain text: a version first line, then one
+    `python_name prodos_name` pair per line, CR-terminated. It is
+    documented in docs/ (a one-way door).
+  - The importer and `open()` read the index first. With no index (a
+    hand-made disk) they upper-case and turn `_` into `.`.
+  - `_bisect` imports when its file is there, and is
+    ModuleNotFoundError when it isn't.
+  - Pins (U4-U7): `import my_lib`; a package; a 20-character name; two
+    names that collide; `_bisect`; a hand-made disk with no index.
+  - This replaces "a name ProDOS can't hold is an ImportError".
+- **The name table on two banks, and the RAM floor at 512K:** accepted.
+- **The reviewer's #5:**
+  - CO_GLOBALS is marked by the GC; EXEC/EVAL run in the paused
+    frame's module; `exec(str, d)`; the hidden modules stay out of
+    sys.modules (all U2, done).
+  - The bounded prologue, `sei`, and one motor-off exit (U5).
+  - The circular-import wording with an initializing flag (U6).
+  - The names deviation is worded "16,384 names or 64 KB of their
+    text" (U1).
+- **Placement (#3, #6.4).** `prodos.s` and the ROM sources of `sys`,
+  `math`, `string`, `<import>` and `<file>` go in `$FF:0000-$C0FF`
+  (49,408 bytes; `$C100-$C5FF` stays fill, so no slot shows a card).
+  - DBR there is `$FF`, so I/O is addressed long or with DBR = 0.
+  - The Banks table gets a `$FF` row, and the bank lint covers the new
+    files.
+  - The `$FD` lines for these move to `$FF`: U5 +1.6K, U6 1.2K of
+    source and 0.6K of natives, U8 +2.0K. That is about 5.4K of `$FF`,
+    leaving `$FD`'s slack for T6b and T7.
+- **The ProDOS skew (verifier #5):** block k of a track is physical
+  sectors 4k, 4k+2 for k < 4, and 4(k-4)+1, 4(k-4)+3 for k >= 4. This
+  is iwm.rs's PRODOS_ORDER inverted, and U5 uses it.
+- **Torture budget (#6.5).** try_hard_classes is at 97.6% of its
+  torture budget. Any raise is said in its commit.
+
+**Acceptance (the T6 row of Verification, T6a's half):**
+- `libs/hello_import/` and `libs/bisect/` match CPython, normal and
+  torture;
+- the package works, as does `from … import *` with `__all__`;
+- every T5 test keeps its output;
+- the bench set is within the budget above, and boot within 2 frames.
 
 ### Host tool
 
@@ -2594,6 +3930,7 @@ since T1 (mailbox #22, #31).
 | Bank | Holds | DBR while its code runs |
 |---|---|---|
 | `$FF` | Palimpsest: reset, the monitor, the disk boot, the Apple II entry points, the vectors; `bridge.s` at `$FF:F000` | 0, as Palimpsest's 8-bit code expects |
+| `$FF` below `$C100` | ProDOS, read-only (T6a U5): `prodos.s`, reached through its LONG veneers, and the source of open()'s file class; `$C100-$C5FF` stays fill (the slots' firmware space) | `$FF` (bank 0's I/O only through the bridge's `rdblk`) |
 | `$FE` | Threadsnake's runtime: `repl.s`, `objects.s`, `gc.s`, `vm.s`, `calls.s`, `builtins.s`, `containers.s`, `slices.s`, `hash.s`, `methods.s`, `dicts.s`, `sets.s`, `iters.s`, and the `$FE` side of `seam.s` | `$FE` |
 | `$FD` | Threadsnake's lexer and compiler: `lexer.s`, `compiler.s`, `comprehensions.s` (the compiling half; its append opcodes run in `vm.s`), `closures.s` (scope resolution), and `seam_fd.s` | `$FD` |
 | `$FC` | the str methods: `strings.s` (T2, mailbox #17/#18); Pythia's driver and `exec`/`eval`/`compile`: `pythia.s` (P3); the builtins over iterables: `iters_fc.s` (T3-0); exceptions and pauses: `exc.s`, `pause.s` (T3); classes: `classes.s` (T4); most error messages: `messages_fc.s` (T4 U6b); with the `$FC` side of `seam.s` | `$FC` |
@@ -2650,9 +3987,10 @@ since T1 (mailbox #22, #31).
 - **The hot core never crosses banks:** the VM, `dicts.s`, `hash.s`,
   `ts_next` and the `IT_*` table stay in `$FE`; T6's module dicts depend on
   it. The next candidates are cold, per-call layers (the builtins of
-  `iters.s`), and new cold code is born in `$FC`: P3's
-  `exec`/`eval`/`compile` glue, T5's formatting, T6's ProDOS reader and
-  import machinery.
+  `iters.s`). New cold code was born in `$FC` through T5 (P3's
+  `exec`/`eval`/`compile` glue, T5's formatting). From T6a on it is born
+  in `$FD`, which has the room: T6a's ProDOS reader and import machinery
+  (T6a plan).
 - **Before the next move,** THUNK and LONG macros (as `defs.s`'s) replace
   the hand-written stubs in `seam.s`, so a move is a list, not ninety
   edits. Done in T3-0 (the image byte for byte the same).

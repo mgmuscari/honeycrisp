@@ -1,4 +1,5 @@
-# exec() and eval() run in the session's globals until Threadsnake has
-# modules (T6): a dict of globals is refused.
-# iigs: TypeError: exec() and eval() run in the session's globals until Threadsnake's modules (T6)
-exec("x = 1", {})
+# exec() with a dict of globals runs there (T6a U2; refused, a deviation,
+# until modules).
+d = {}
+exec("x = 1", d)
+print(d['x'], 'x' in globals())

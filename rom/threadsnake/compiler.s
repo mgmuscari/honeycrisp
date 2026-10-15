@@ -32,9 +32,17 @@ BP_UNARY   = 11             ; - + ~
 BP_POW     = 12             ; ** (right to left; its right side may be unary)
 
 ; Compile the zero-terminated source at p1: A = CU_MODULE for a program,
-; CU_SINGLE for REPL input. Returns p0 = the code object.
+; CU_SINGLE for REPL input, in the module whose dict the caller put in
+; cp_gd (T6a U2: an argument, never ambient; it is 0 again after).
+; Returns p0 = the code object.
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 cp_compile:
+        tax
+        lda f:cp_gd+2           ; (no module given: a defect, loudly)
+        bne @mod
+        ldx #ec_nomodule & $FFFF
+        jml ts_raise_fc_l
+@mod:   txa
         pha
         and #CU_PYDONE|CU_PYVAL
         sta f:cp_pyflag
@@ -88,6 +96,7 @@ cp_compile:
         sta f:cp_pntop
         sta f:ca_top
         sta f:cp_lvl
+        sta f:cp_cflags         ; (the module's flags: none)
         lda #$FFFF
         sta cu_brk
         sta cu_cont
@@ -97,7 +106,7 @@ cp_compile:
         jsr lx_next
         lda cu_kind             ; eval: one expression list, returned
         cmp #CU_EVAL
-        bne @stmts
+        bne @prog
 @nl:    lda tk                  ; (blank lines around it)
         cmp #T_NEWLINE
         bne @ev
@@ -133,6 +142,12 @@ cp_compile:
         lda #-1
         jsr cp_stack
         bra @fin
+@prog:  cmp #CU_MODULE          ; a program's or a module's first
+        bne @stmts              ; statement, a str alone: its __doc__ (T6a
+        lda #$0000              ; U11; the REPL's is an echo, as CPython's)
+        sta f:cp_doclv
+        lda cu_code
+        sta f:cp_docat
 @stmts: lda tk
         cmp #T_EOF
         beq @end
@@ -145,6 +160,9 @@ cp_compile:
         lda ts_flags
         and #$FFFF-TSF_COMPILING
         sta ts_flags
+        lda #$0000              ; (the argument is used up)
+        sta f:cp_gd
+        sta f:cp_gd+2
         rts
 
 ; ---- statements -------------------------------------------------------
@@ -264,6 +282,11 @@ cp_sk_names:
         .word s_sk_while & $FFFF, s_sk_def & $FFFF, s_sk_for & $FFFF
         .word s_sk_try & $FFFF, s_sk_except & $FFFF, s_sk_finally & $FFFF
         .word s_sk_class & $FFFF, s_sk_with & $FFFF
+; The compiler's own messages, read from $FD by ts_raise_fd_l (T6a-0).
+ed_yieldlist: .byte "SyntaxError: 'yield' inside list comprehension",0
+ed_yieldset: .byte "SyntaxError: 'yield' inside set comprehension",0
+ed_yielddict: .byte "SyntaxError: 'yield' inside dict comprehension",0
+ed_yieldgen: .byte "SyntaxError: 'yield' inside generator expression",0
 s_block: .byte "IndentationError: expected an indented block after ",0
 s_sk_if: .byte "'if' statement",0
 s_sk_elif: .byte "'elif' statement",0
@@ -283,6 +306,13 @@ s_online: .byte " on line ",0
 cp_simple:
         jsr cp_line
         lda tk
+        cmp #T_KW+KW_IMPORT     ; (T6a U6)
+        bne @noimp
+        jmp cp_import
+@noimp: cmp #T_KW+KW_FROM
+        bne @nofrom
+        jmp cp_from
+@nofrom:
         cmp #T_KW+KW_PASS
         bne @nopass
         jmp lx_next
@@ -1324,16 +1354,9 @@ cp_class_fn:
         sta cu_nargs
         lda #$0000
         sta f:cp_posonly
-        lda f:cn_first          ; __module__ = '__main__'
-        clc
-        adc #CN_MAIN
-        jsl nm_str_l
-        lda r0
-        sta t0
-        lda r0+2
-        sta t0+2
-        jsr cp_load_const
-        lda f:cn_first
+        lda f:nm_xname          ; __module__ = __name__ (the module's, a
+        jsr cp_load_name        ; global, as CPython's class body reads it:
+        lda f:cn_first          ; T6a U6b, #26)
         clc
         adc #CN_MODULE
         jsr cp_store_name
@@ -1704,6 +1727,8 @@ cp_isdoc:
         jsr cp_cleandoc         ; (3.13's: its lines' common indent goes)
         lda cu_kind
         cmp #CU_CLASS
+        beq @cls
+        cmp #CU_MODULE          ; (a module's: __doc__ = it, as a class's)
         beq @cls
         lda f:cp_lvl            ; a function's: noted
         asl a
@@ -2173,16 +2198,14 @@ cp_param_locals:
         cmp #$FFFF
         beq @nva
         jsr cp_param_add
-        lda cu_name
-        ora #CF_VARARGS<<12
-        sta cu_name
+        lda #CF_VARARGS
+        jsr cp_cflag_set
 @nva:   lda 1,s
         cmp #$FFFF
         beq @nvk
         jsr cp_param_add
-        lda cu_name
-        ora #CF_VARKW<<12
-        sta cu_name
+        lda #CF_VARKW
+        jsr cp_cflag_set
 @nvk:   pla
         pla
         pla
@@ -4612,26 +4635,50 @@ cp_add_const:
         lsr a
         bcs @look
         lda t0+2
-        bne @add                ; a heap object: always a new constant
-@look:  ldx cu_k0
-        ldy #$0000
-@l:     cpy cu_nk
-        beq @add
+        beq @look
+        jmp cp_kadd             ; a heap object: always a new constant
+@look:  lda t0                  ; an immediate: its slot in cp_kh, the
+        lsr a                   ; cell's bits folded (T6a U9: a search of
+        eor t0+2                ; the unit's constants was quadratic)
+        and #CP_KH_N-1
+        asl a
+        tax
+        phx                     ; (1,s: its slot)
+        lda f:cp_kh,x           ; where it went last: this unit's, and it?
+        sec
+        sbc cu_k0
+        bcc @miss
+        bit #$0003
+        bne @miss
+        lsr a
+        lsr a
+        cmp cu_nk
+        bcs @miss
+        tay                     ; (Y: its index)
+        lda f:cp_kh,x
+        tax
         lda f:cp_consts & $FF0000,x
         cmp t0
-        bne @n
+        bne @miss
         lda f:(cp_consts & $FF0000)+2,x
         cmp t0+2
-        bne @n
+        bne @miss
+        plx
         tya
         rts
-@n:     inx
-        inx
-        inx
-        inx
-        iny
-        bra @l
-@add:   lda cu_nk
+@miss:  jsr cp_kadd             ; (a collision only stores it twice)
+        ply
+        pha
+        txa
+        tyx
+        sta f:cp_kh,x
+        pla
+        rts
+
+; A = the index of t0, a new constant; X = its place in cp_consts.
+; Entry A16 I16; exit A16 I16.
+cp_kadd:
+        lda cu_nk
         asl a
         asl a
         clc
@@ -4652,6 +4699,136 @@ cp_add_const:
 cp_toolong:
         ldx #ec_toolong & $FFFF
         jml ts_raise_fc_l
+
+; A = the global sites (LOAD_GLOBAL, STORE_GLOBAL) in this unit's code,
+; in bank 4 (T6a U3b).
+; Entry A16 I16; exit A16 I16. X clobbered.
+cp_gsites:
+        lda #$0000
+        sta f:cp_gsn
+        ldx cu_code0
+@w:     cpx cu_code
+        bcs @x
+        lda f:cp_code,x
+        and #$00FF
+        cmp #OP_LOAD_GLOBAL
+        beq @c
+        cmp #OP_STORE_GLOBAL
+        bne @n
+@c:     lda f:cp_gsn
+        inc a
+        sta f:cp_gsn
+        lda f:cp_code,x
+        and #$00FF
+@n:     phx
+        tax
+        lda op_len,x
+        and #$00FF
+        clc
+        adc 1,s
+        tax
+        pla
+        bra @w
+@x:     lda f:cp_gsn
+        rts
+
+; The code object p0's bytecode (at cp_t, cp_n long): each LOAD_GLOBAL's
+; and STORE_GLOBAL's operand, its name, becomes the offset of a slot of
+; its own (from cp_gsb, GS_SIZE each; GS_*: empty, with the name), which
+; modules.s's ops fill. (closures.s cp_patchfree reads a site's name
+; there when it makes the site a LOAD_DEREF.)
+; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
+cp_gslots:
+        lda p0
+        sta p2
+        lda p0+2
+        sta p2+2
+        lda f:cp_gsb
+        tax                     ; X: the next slot
+        lda cp_t
+        clc
+        adc cp_n
+        pha                     ; 1,s: the bytecode's end
+        ldy cp_t
+@w:     tya
+        cmp 1,s
+        bcs @x
+        lda [p2],y
+        and #$00FF
+        cmp #OP_LOAD_GLOBAL
+        beq @site
+        cmp #OP_STORE_GLOBAL
+        bne @n
+@site:  iny                     ; its name, and the slot's offset for it
+        lda [p2],y
+        pha
+        txa
+        sta [p2],y
+        phy
+        txy                     ; the slot: epoch 0, nowhere, the name, no cell
+        lda #$0000
+        sta [p2],y
+        iny
+        iny
+        sta [p2],y
+        iny
+        iny
+        sta [p2],y
+        iny
+        iny
+        lda 3,s
+        sta [p2],y
+        iny
+        iny
+        lda #$0000
+        sta [p2],y
+        iny
+        iny
+        sta [p2],y
+        .assert GS_EPOCH = 0 && GS_LOC = 2 && GS_NAME = 6 && GS_CELL = 8 && GS_SIZE = 12, "cp_gslots' slot"
+        ply
+        pla
+        dey
+        txa
+        clc
+        adc #GS_SIZE
+        tax
+        lda [p2],y
+        and #$00FF
+@n:     phx
+        tax
+        lda op_len,x
+        and #$00FF
+        sta m0
+        plx
+        tya
+        clc
+        adc m0
+        tay
+        bra @w
+@x:     pla
+        rts
+
+; A = this unit's CF_* flags (cp_cflags: per unit, T6a U1; they were
+; cu_name's top bits, which capped a function's name at 1,024 names).
+; Entry A16 I16; exit A16 I16. X clobbered.
+cp_cflags_get:
+        lda f:cp_lvl
+        asl a
+        tax
+        lda f:cp_cflags,x
+        rts
+; This unit's flags |= A.
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+cp_cflag_set:
+        pha
+        lda f:cp_lvl
+        asl a
+        tax
+        pla
+        ora f:cp_cflags,x
+        sta f:cp_cflags,x
+        rts
 
 ; Emit PYDONE when the unit is a Pythia EXEC's or EVAL's (CU_PYDONE).
 ; Entry A16 I16; exit A16 I16. A, X clobbered.
@@ -4691,20 +4868,19 @@ cp_yield:
         cmp f:cp_lvl
         bne @gen
         lda f:cp_ckind          ; (CPython's words: by its kind)
-        ldx #e_yieldlist & $FFFF
+        ldx #ed_yieldlist & $FFFF
         cmp #CK_LIST
         beq @yr
-        ldx #e_yieldset & $FFFF
+        ldx #ed_yieldset & $FFFF
         cmp #CK_SET
         beq @yr
-        ldx #e_yielddict & $FFFF
+        ldx #ed_yielddict & $FFFF
         cmp #CK_DICT
         beq @yr
-        ldx #e_yieldgen & $FFFF
-@yr:    jml ts_raise_l
-@gen:   lda cu_name
-        ora #CF_GEN<<12
-        sta cu_name
+        ldx #ed_yieldgen & $FFFF
+@yr:    jml ts_raise_fd_l
+@gen:   lda #CF_GEN
+        jsr cp_cflag_set
         jsr lx_next
         lda tk
         cmp #T_KW+KW_FROM
@@ -4812,11 +4988,9 @@ cp_put_quals:
         cmp #CU_CLASS
         bne @n
         lda f:(cp_units & $FF0000)+cu_name-cu_first,x
-        and #$03FF
         ora #$8000              ; (a class's: no ".<locals>" after it)
         bra @put
 @f:     lda f:(cp_units & $FF0000)+cu_name-cu_first,x
-        and #$03FF
 @put:   sta [p2],y
         iny
         iny
@@ -4834,6 +5008,10 @@ cp_unit_push:
         lda f:cp_lvl
         inc a
         sta f:cp_lvl
+        asl a                   ; (its CF_* flags: none yet)
+        tax
+        lda #$0000
+        sta f:cp_cflags,x
         lda cp_us
         cmp #CP_UNITS_END-cu_size
         bcc @pushok
@@ -5141,6 +5319,21 @@ cp_finish:
         adc #3
         bcs @big2
         and #$FFFC
+        sta f:cp_gsb            ; then a slot per global site (T6a U3b)
+        jsr cp_gsites
+        sta f:cp_gsn
+        asl a                   ; (GS_SIZE: 12)
+        asl a
+        pha
+        asl a
+        clc
+        adc 1,s
+        sta 1,s
+        pla
+        .assert GS_SIZE = 12, "cp_finish's slot arithmetic"
+        clc
+        adc f:cp_gsb
+        bcs @big2
         cmp #HEAP_BANK_END+1
         bcs @big2
         ldx cu_max              ; stack: the deepest, plus cells to spare
@@ -5152,6 +5345,8 @@ cp_finish:
 @nb:
         ldx #TY_CODE
         jsl ts_alloc_l
+        jsr cp_cflags_get       ; (its CF_*: CO_FLAGS below)
+        pha
         M8
         ldy #CO_VERSION
         lda #TS_BC_VERSION
@@ -5171,16 +5366,13 @@ cp_finish:
         lda cu_nargs+1
         sta [p0],y
         iny
-        lda cu_name+1           ; CO_FLAGS
-        lsr a
-        lsr a
-        lsr a
-        lsr a
+        lda 1,s                 ; CO_FLAGS
         bit ts_flags            ; (TSF_DRIVER: the driver's code)
         bpl @nd
         ora #CF_DRIVER
 @nd:    sta [p0],y
         M16
+        pla                     ; (cp_cflags_get's)
         lda f:cp_nf             ; CO_NFREE << 8 | CO_NCELL
         xba
         ora f:cp_nc
@@ -5207,7 +5399,6 @@ cp_finish:
         cpx #CU_CLASS
         bne @noname
 @named: lda cu_name
-        and #$03FF
         asl a
         asl a
         ora #$0002
@@ -5215,6 +5406,20 @@ cp_finish:
         sta [p0],y
         ldy #CO_NAME+2
         lda #$0000
+        sta [p0],y
+        ldy #CO_GSL             ; where its slots are (T6a U3b)
+        lda f:cp_gsb
+        sta [p0],y
+        iny
+        iny
+        lda #$0000
+        sta [p0],y
+        ldy #CO_GLOBALS         ; its module's dict: the compile's argument
+        lda f:cp_gd             ; (every unit in it, T6a U2)
+        sta [p0],y
+        iny
+        iny
+        lda f:cp_gd+2
         sta [p0],y
         ldy #CO_NCONSTS
         lda cu_nk
@@ -5297,6 +5502,7 @@ cp_finish:
         sta p1+2
         lda cp_n
         jsl ts_copy_l
+        jsr cp_gslots           ; (each global site's slot: T6a U3b)
         lda cp_t                ; the line table, after the bytecode
         clc
         adc cp_n
@@ -5321,3 +5527,307 @@ cp_finish:
         jmp cp_extab
 @big:   jmp cp_toolong
 
+
+; ---- import (T6a U6) --------------------------------------------------------------
+
+; import a.b.c [as d], ...: <imp>('a.b.c', None, 0), its top module, bound
+; to a; with as, <imp>('a.b.c', None, 1), the module named, bound to d
+; (modules.s bi_imp, prelude <import>).
+; Entry A16 I16, tk = import; exit A16 I16.
+cp_import:
+        jsr lx_next
+@one:   jsr cp_dotted           ; A: its first name
+        pha                     ; (1,s: the name it binds)
+        lda #C_BUILTIN+4*BI_IMP
+        jsr cp_const_imm
+        jsr cp_dotted_str
+        lda #C_NONE
+        jsr cp_const_imm
+        lda tk
+        cmp #T_KW+KW_AS
+        bne @top
+        jsr lx_next
+        lda tk
+        cmp #T_NAME
+        beq @as
+        jmp cp_syntax
+@as:    lda tk_val
+        sta 1,s
+        jsr lx_next
+        lda #1<<1|1             ; (mode 1)
+        bra @call
+@top:   lda #0<<1|1             ; (mode 0)
+@call:  jsr cp_const_imm
+        jsr cp_call3
+        pla
+        jsr cp_store_name
+        lda tk
+        cmp #T_COMMA
+        bne @x
+        jsr lx_next
+        bra @one
+@x:     rts
+
+; from a.b import x [as y], ... (or in brackets): <imp>('a.b', ('x', ...),
+; 2), a tuple of their values, unpacked into the names. from a.b import *:
+; <impstar>(<imp>('a.b', None, 3)), at module level only (3: the module,
+; a package's __all__'s submodules imported first: U7b).
+; Entry A16 I16, tk = from; exit A16 I16.
+cp_from:
+        jsr lx_next
+        lda tk
+        cmp #T_DOT              ; (a relative import: a deviation)
+        bne @abs
+        ldx #ed_relimport & $FFFF
+        jml ts_raise_fd_l
+@abs:   jsr cp_dotted
+        lda tk
+        cmp #T_KW+KW_IMPORT
+        beq @imp
+        jmp cp_syntax
+@imp:   jsr lx_next
+        lda tk
+        cmp #T_STAR
+        bne @names
+        lda cu_kind             ; (module level: a module's, the REPL's)
+        cmp #CU_FUNC
+        beq @staro
+        cmp #CU_CLASS
+        bne @star
+@staro: ldx #ed_importstar & $FFFF
+        jml ts_raise_fd_l
+@star:  jsr lx_next
+        lda #C_BUILTIN+4*BI_IMPSTAR
+        jsr cp_const_imm
+        lda #C_BUILTIN+4*BI_IMP
+        jsr cp_const_imm
+        jsr cp_dotted_str
+        lda #C_NONE
+        jsr cp_const_imm
+        lda #3<<1|1
+        jsr cp_const_imm
+        jsr cp_call3
+        lda #OP_CALL
+        ldx #1
+        jsr cp_emit_op8
+        lda #-1
+        jsr cp_stack
+        lda #OP_POP_TOP
+        jsr cp_emit
+        lda #-1
+        jmp cp_stack
+@names: lda tk                  ; (in brackets?)
+        cmp #T_LPAR
+        bne @nb
+        jsr lx_next
+        lda #$0001
+        bra @nb1
+@nb:    lda #$0000
+@nb1:   pha                     ; 1,s: in brackets
+        lda #C_BUILTIN+4*BI_IMP
+        jsr cp_const_imm
+        jsr cp_dotted_str
+        lda #$0000
+        sta f:cp_imc
+@nm:    lda tk                  ; a name: its str, and the name it binds
+        cmp #T_NAME
+        beq @nm1
+        jmp cp_syntax
+@nm1:   lda f:cp_imc
+        cmp #CP_IM_MAX*2
+        bcc @room
+        jmp cp_syntax
+@room:  tax
+        lda tk_val
+        sta f:cp_imt,x
+        jsr cp_name_const
+        jsr lx_next
+        lda tk
+        cmp #T_KW+KW_AS
+        bne @next
+        jsr lx_next
+        lda tk
+        cmp #T_NAME
+        beq @asn
+        jmp cp_syntax
+@asn:   lda f:cp_imc
+        tax
+        lda tk_val
+        sta f:cp_imt,x
+        jsr lx_next
+@next:  lda f:cp_imc
+        inc a
+        inc a
+        sta f:cp_imc
+        lda tk
+        cmp #T_COMMA
+        bne @end
+        jsr lx_next
+        lda 1,s                 ; (a comma last: only in brackets)
+        beq @nm
+        lda tk
+        cmp #T_RPAR
+        bne @nm
+@end:   pla
+        beq @tuple
+        lda #T_RPAR
+        jsr cp_expect
+@tuple: lda f:cp_imc            ; their strs as a tuple, mode 2
+        lsr a
+        pha
+        tax
+        lda #OP_BUILD_TUPLE
+        jsr cp_emit_op16
+        lda #1
+        sec
+        sbc 1,s
+        jsr cp_stack
+        lda #2<<1|1
+        jsr cp_const_imm
+        jsr cp_call3
+        lda 1,s                 ; the values, into the names
+        tax
+        lda #OP_UNPACK_SEQUENCE
+        jsr cp_emit_op16
+        pla
+        dec a
+        jsr cp_stack
+        ldx #$0000
+@st:    txa
+        cmp f:cp_imc
+        bcs @x
+        phx
+        lda f:cp_imt,x
+        jsr cp_store_name
+        plx
+        inx
+        inx
+        bra @st
+@x:     rts
+
+; a.b.c: its names into cp_imb (cp_imn bytes); A = the first.
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+cp_dotted:
+        lda #$0000
+        sta f:cp_imn
+@n:     lda tk
+        cmp #T_NAME
+        beq @nm
+@syn:   jmp cp_syntax
+@nm:    lda f:cp_imn
+        cmp #CP_IM_MAX*2
+        bcs @syn
+        tax
+        lda tk_val
+        sta f:cp_imb,x
+        inx
+        inx
+        txa
+        sta f:cp_imn
+        jsr lx_next
+        lda tk
+        cmp #T_DOT
+        bne @x
+        jsr lx_next
+        bra @n
+@x:     lda f:cp_imb
+        rts
+
+; LOAD_CONST the str "a.b.c" of cp_imb's names.
+; Entry A16 I16; exit A16 I16.
+cp_dotted_str:
+        lda #$FFFF              ; (its length: theirs, a dot between)
+        pha
+        ldx #$0000
+@l:     txa
+        cmp f:cp_imn
+        bcs @len
+        phx
+        lda f:cp_imb,x
+        jsr cp_nmtext
+        lda f:nm_text,x
+        and #$00FF
+        sec
+        adc 3,s
+        sta 3,s
+        plx
+        inx
+        inx
+        bra @l
+@len:   pla
+        jsl str_new_l           ; p0: the str
+        ldy #6
+        ldx #$0000
+@c:     txa
+        cmp f:cp_imn
+        bcs @done
+        phx
+        cpx #$0000
+        beq @nd
+        lda #'.'
+        M8
+        sta [p0],y
+        M16
+        iny
+@nd:    lda f:cp_imb,x
+        jsr cp_nmtext
+        lda f:nm_text,x
+        and #$00FF
+        sta cp_n
+@ch:    lda cp_n
+        beq @nx
+        inx
+        lda f:nm_text,x
+        M8
+        sta [p0],y
+        M16
+        iny
+        dec cp_n
+        bra @ch
+@nx:    plx
+        inx
+        inx
+        bra @c
+@done:  lda p0
+        sta t0
+        lda p0+2
+        sta t0+2
+        jmp cp_load_const
+
+; X = where the name A's text is in nm_text's bank (its length byte).
+; Entry A16 I16; exit A16 I16. A clobbered.
+cp_nmtext:
+        asl a
+        tax
+        lda f:nm_ent,x
+        tax
+        rts
+
+; LOAD_CONST the immediate cell A.
+; Entry A16 I16; exit A16 I16.
+cp_const_imm:
+        sta t0
+        stz t0+2
+        jmp cp_load_const
+
+; LOAD_CONST the str of the name A.
+; Entry A16 I16; exit A16 I16.
+cp_name_const:
+        jsl nm_str_l
+        lda r0
+        sta t0
+        lda r0+2
+        sta t0+2
+        jmp cp_load_const
+
+; CALL 3, for <imp>'s three arguments.
+; Entry A16 I16; exit A16 I16.
+cp_call3:
+        lda #OP_CALL
+        ldx #3
+        jsr cp_emit_op8
+        lda #-3
+        jmp cp_stack
+
+ed_relimport: .byte "SyntaxError: relative imports aren't in Threadsnake",0
+ed_importstar: .byte "SyntaxError: import * only allowed at module level",0

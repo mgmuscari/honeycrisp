@@ -39,6 +39,12 @@ bi_table:
         .word bxv_excinit & $FFFF, bxv_excstr & $FFFF ; (exc.s)
         .word bxv_keystr & $FFFF, bxv_format & $FFFF, bxv_ascii & $FFFF
         .word bxv_objfmt & $FFFF, bxv_asc & $FFFF, bxv_pmm & $FFFF, bxv_fsplit & $FFFF
+        .word bi_globals & $FFFF        ; (modules.s)
+        .word bi_open & $FFFF, bi_fread & $FFFF, bi_fcode & $FFFF ; (modules.s)
+        .word bi_imp & $FFFF, bi_impstar & $FFFF, bi_sysmods & $FFFF, bi_syspath & $FFFF
+        .word bi_tryread & $FFFF, bi_newmod & $FFFF, bi_compmod & $FFFF
+        .word bi_modready & $FFFF, bi_initing & $FFFF ; (modules.s, U6)
+        .word bi_bisrc & $FFFF, bi_findsrc & $FFFF ; (modules.s, U8, U8b)
         .assert * - bi_table = BI_N * 2, "a builtin without a routine"
 ; Per builtin: 1 when it takes keyword arguments (methods.s kw_get).
 bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
@@ -58,6 +64,10 @@ bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
         .byte 0, 0              ; <excinit>, <excstr>
         .byte 0, 0, 0           ; <keystr>, format, ascii
         .byte 0, 0, 0, 0        ; <objfmt>, <asc>, <pmm>, <fsplit>
+        .byte 0                 ; globals
+        .byte 0, 0, 0           ; open, <fread>, <filecode>
+        .byte 0, 0, 0, 0, 0, 0, 0, 0, 0 ; <imp> .. <initing>
+        .byte 0, 0              ; <bisrc>, <findsrc>
         .assert * - bi_kwok = BI_N, "a builtin without its keyword flag"
 
 
@@ -726,6 +736,7 @@ ty_tcells:
         .word 0                                     ; (an instance: its class)
         .word C_BUILTIN+4*BI_SUPER
         .word 0                                     ; (a descriptor: its kind's)
+        .word C_TYPEX+4*TX_MODULE                   ; a module (T6a U2)
         .assert * - ty_tcells = TY_N * 2, "a heap type without its type cell"
 ; Per iterator kind: its type cell (enumerate, zip and reversed are
 ; builtins).
@@ -751,7 +762,8 @@ TX_VIEW    = 5              ; + the view's kind: dict_keys, _values, _items
 TX_ITER    = 8              ; + the iterator's kind
 TX_METHOD  = TX_ITER + IT_N ; a bound method of a Python function (T4)
 TX_NOTIMPL = TX_METHOD + 1  ; NotImplementedType (T4 U7)
-TX_N       = TX_NOTIMPL + 1
+TX_MODULE  = TX_NOTIMPL + 1 ; module (T6a U2)
+TX_N       = TX_MODULE + 1
 ; Name of type cell C_TYPEX + 4A.
 ; Entry A16 I16; exit A16 I16. X = the name ($FE). A clobbered.
 tx_name:
@@ -760,6 +772,9 @@ tx_name:
         beq @x
         ldx #ty_notimpl & $FFFF
         cmp #TX_NOTIMPL
+        beq @x
+        ldx #ty_module & $FFFF
+        cmp #TX_MODULE
         beq @x
         cmp #TX_ITER
         bcs @it
@@ -992,6 +1007,10 @@ is_types:
         .byte 0, 0              ; <excinit>, <excstr>
         .byte 0, 0, 0           ; <keystr>, format, ascii
         .byte 0, 0, 0, 0        ; <objfmt>, <asc>, <pmm>, <fsplit>
+        .byte 0                 ; globals
+        .byte 0, 0, 0           ; open, <fread>, <filecode>
+        .byte 0, 0, 0, 0, 0, 0, 0, 0, 0 ; <imp> .. <initing>
+        .byte 0, 0              ; <bisrc>, <findsrc>
         .assert * - is_types = BI_N, "a builtin without its isinstance type"
 
 ; repr(x): a new str of what printing x's repr prints. restartable, as

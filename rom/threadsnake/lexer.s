@@ -20,6 +20,8 @@ lx_init:
         stz lx_isp
         stz lx_ind
         stz lx_pend
+        lda #$0000
+        sta f:lx_altind
         rts
 
 ; Read the next token into tk (and tk_val).
@@ -214,12 +216,17 @@ lx_indent:
         stz lx_bol
 @line:  ldx #$0000              ; column
         ldy #$0000
+        lda #$0000              ; and the column at tab size 1 (CPython's
+        sta f:lx_alt            ; altcol: TabError, T6a U10)
 @ws:    lda [lx_pos],y
         and #$00FF
         cmp #' '
         bne @nsp
         inx
         iny
+@alt:   lda f:lx_alt
+        inc a
+        sta f:lx_alt
         bra @ws
 @nsp:   cmp #9                  ; tab: to the next multiple of 8
         bne @ntab
@@ -228,7 +235,7 @@ lx_indent:
         inc a
         tax
         iny
-        bra @ws
+        bra @alt
 @ntab:  cmp #13
         beq @cr
         cmp #12
@@ -268,21 +275,34 @@ lx_indent:
         txa
         cmp lx_ind
         bne @change
+        lda f:lx_alt            ; the same level at tab size 1 too, or
+        cmp f:lx_altind         ; TabError (as CPython's tokenizer)
+        bne @tab0
         clc
         rts
+@tab0:  brl @tab
 @change:
         bcc @dedent
+        lda f:lx_alt            ; deeper: deeper at tab size 1 too
+        cmp f:lx_altind
+        bcc @tab0
+        beq @tab0
+        txa
         ldx lx_isp              ; deeper: push the old level
         cpx #LX_MAX_INDENT*2
         bcs @toodeep
         pha
         lda lx_ind
         sta f:lx_indents,x
+        lda f:lx_altind
+        sta f:lx_altinds,x
         inx
         inx
         stx lx_isp
         pla
         sta lx_ind
+        lda f:lx_alt
+        sta f:lx_altind
         lda #T_INDENT
         sta tk
         sec
@@ -300,17 +320,24 @@ lx_indent:
         stx lx_isp
         lda f:lx_indents,x
         sta lx_ind
+        lda f:lx_altinds,x
+        sta f:lx_altind
         inc lx_pend
         lda nm_c
         cmp lx_ind
         bcc @pop
         bne @bad
+        lda f:lx_alt            ; the level it meets, at tab size 1 too
+        cmp f:lx_altind
+        bne @tab
         dec lx_pend             ; this one is delivered now
         lda #T_DEDENT
         sta tk
         sec
         rts
 @bad:   ldx #ec_dedent & $FFFF
+        jml ts_raise_fc_l
+@tab:   ldx #ec_taberr & $FFFF
         jml ts_raise_fc_l
 
 ; Carry set when the character in A is a decimal digit.

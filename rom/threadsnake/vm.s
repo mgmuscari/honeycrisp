@@ -490,35 +490,6 @@ op_load_const:
         sta r0+2
         bra vm_push_r0_3
 
-op_load_global:
-        ldy #1
-        lda [vm_ip],y
-        sta err_name
-        asl a
-        asl a
-        tax
-        lda f:nm_globals,x
-        sta r0
-        lda f:nm_globals+2,x
-        sta r0+2
-        ora r0
-        bne vm_push_r0_3
-        ldx #ec_name & $FFFF
-        jmp ts_raise_fc
-
-op_store_global:
-        jsr vm_pop_t0
-        ldy #1
-        lda [vm_ip],y
-        asl a
-        asl a
-        tax
-        lda t0
-        sta f:nm_globals,x
-        lda t0+2
-        sta f:nm_globals+2,x
-        jmp vm_next3
-
 op_load_fast:
         ldy #1
         lda [vm_ip],y
@@ -1444,53 +1415,6 @@ vm_hrec:
         jmp rs_set
         .assert OP_STORE_SUBSCR = OP_SUBSCR + 1 && OP_DELETE_SUBSCR = OP_SUBSCR + 3, "vm_hrec's records: OP_SUBSCR+1, OP_STORE_SUBSCR+1, OP_DELETE_SUBSCR+1"
 @x:     rts
-
-; del NAME, a global: NameError unless bound. A builtin's name (or an
-; exception class's) the program bound again goes back to the builtin;
-; the builtin itself can't be deleted (it is not a global), as CPython's.
-op_delete_global:
-        ldy #1
-        lda [vm_ip],y
-        sta err_name
-        asl a
-        asl a
-        tax
-        lda f:nm_globals,x
-        ora f:nm_globals+2,x
-        beq @unb
-        lda err_name            ; a builtin's name?
-        sec
-        sbc #KW_N
-        cmp #BI_N
-        bcs @nbi
-        asl a                   ; its cell: C_BUILTIN + 4k
-        asl a
-        adc #C_BUILTIN
-        bra @bi
-@nbi:   lda err_name            ; an exception class's? (C_EXC + 4k)
-        sec
-        sbc f:ex_first
-        cmp #EX_N
-        bcs @clear
-        asl a
-        asl a
-        adc #C_EXC
-@bi:    sta t3
-        cmp f:nm_globals,x
-        bne @back
-        lda f:nm_globals+2,x
-        beq @unb                ; it is the builtin
-@back:  lda t3
-        sta f:nm_globals,x
-        lda #$0000
-        sta f:nm_globals+2,x
-        jmp vm_next3
-@clear: lda #$0000
-        sta f:nm_globals,x
-        sta f:nm_globals+2,x
-        jmp vm_next3
-@unb:   ldx #ec_name & $FFFF
-        jmp ts_raise_fc
 
 ; del NAME, a local: UnboundLocalError unless bound.
 op_delete_fast:

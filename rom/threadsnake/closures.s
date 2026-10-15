@@ -46,8 +46,8 @@ op_len: .byte 3, 3, 3, 3, 3, 1, 1, 1, 1, OPL_BIN ; LOAD_CONST .. BINARY
 ; is known to be one only once a yield has been read.
 ; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
 cp_genret:
-        lda cu_name
-        and #CF_GEN<<12
+        jsr cp_cflags_get
+        and #CF_GEN
         beq @x
         ldy cu_code0
 @w:     cpy cu_code
@@ -615,8 +615,23 @@ cp_patchfree:
         bne @next
 @name:  pha
         iny
+        lda [t2],y              ; its name: the operand, or a global site's
+        dey                     ; slot's (T6a U3b: its operand is the slot)
+        pha
+        lda 3,s
+        cmp #OP_LOAD_GLOBAL
+        beq @slot
+        cmp #OP_STORE_GLOBAL
+        bne @op
+@slot:  lda 1,s
+        clc
+        adc #GS_NAME
+        phy
+        tay
         lda [t2],y
-        dey
+        ply
+        sta 1,s
+@op:    pla
         cmp 11,s
         bne @nn
         pla                     ; this name: through the cell
@@ -1019,11 +1034,11 @@ cp_nparams:
         clc
         adc cp_n
         sta cp_n
-        lda cu_name
-        bit #CF_VARARGS<<12
+        jsr cp_cflags_get
+        bit #CF_VARARGS
         beq @nv
         inc cp_n
-@nv:    bit #CF_VARKW<<12
+@nv:    bit #CF_VARKW
         beq @nk
         inc cp_n
 @nk:    lda cp_n

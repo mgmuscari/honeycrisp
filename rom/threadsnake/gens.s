@@ -678,7 +678,11 @@ PL_RAISE   = 44             ; (U15b: raise C when C's __init__ is its own)
 PL_PMOD    = 45             ; (T5 U5: str % args, str.format, ascii() of
 PL_PFORMAT = 46             ; a container, when an instance's code must
 PL_ASCII   = 47             ; run: in bytecode)
-PL_LAST    = PL_ASCII       ; the last helper compiled on first use
+PL_OPEN    = 48             ; (T6a U5: open()'s)
+PL_IMPORT  = 49             ; (T6a U6: import's; its source in $FF)
+PL_FF0     = PL_IMPORT      ; (the helpers from here on: their sources in
+                            ; $FF, prodos.s gl_srcff)
+PL_LAST    = PL_IMPORT      ; the last helper compiled on first use
 GP_ONE     = $80            ; bi_genpl: only when given one positional argument
 
 ; Per builtin: where a call with a generator among its positional
@@ -703,6 +707,10 @@ bi_genpl:
         .byte 0, 0                                                  ; <excinit>, <excstr>
         .byte 0, 0, 0                                               ; <keystr>, format, ascii
         .byte 0, 0, 0, 0                                            ; <objfmt>, <asc>, <pmm>, <fsplit>
+        .byte 0                                                     ; globals
+        .byte 0, 0, 0                                               ; open, <fread>, <filecode>
+        .byte 0, 0, 0, 0, 0, 0, 0, 0, 0                             ; <imp> .. <initing>
+        .byte 0, 0                                                  ; <bisrc>, <findsrc>
         .assert * - bi_genpl = BI_N, "a builtin without its generator entry"
         .assert BI_ZIP = 18 && BI_FROMKEYS = 39, "bi_genpl's order"
 
@@ -944,6 +952,8 @@ gn_load:
         lda f:bi_base
         pha                     ; 21,s: A
         lda 21,s
+        cmp #PL_FF0             ; (a source in $FF: T6a)
+        bcs @ff
         sec
         sbc #PL_VIA
         asl a
@@ -952,10 +962,20 @@ gn_load:
         sta p1
         lda #^gl_src
         sta p1+2
+        bra @src
+@ff:    sbc #PL_FF0             ; (carry set)
+        asl a
+        tax
+        lda f:gl_srcff,x
+        sta p1
+        lda #^gl_srcff
+        sta p1+2
+@src:
         lda ts_flags
         ora #TSF_PRELUDE
         sta ts_flags
-        lda #CU_MODULE
+        jsr md_use_pre          ; (the prelude's module, whoever needs it
+        lda #CU_MODULE          ; first: #2.2)
         jsl cp_compile_l        ; p0 = the module's code
         lda ts_flags
         and #$FFFF-TSF_PRELUDE
@@ -1095,6 +1115,8 @@ gl_dflt:
         .byte 0, 0              ; <hmap>, <hset>
         .byte 0                 ; <raise>
         .byte 0, 0, 0           ; <pmod>, <pformat>, <ascii>
+        .byte 0                 ; <open>
+        .byte 0                 ; <import>
         .assert * - gl_dflt = PL_LAST + 1 - PL_VIA, "a generator helper without its defaults"
         .assert PL_ENUM - PL_VIA = 7 && PL_ZIP - PL_VIA = 8, "gl_dflt's order"
 

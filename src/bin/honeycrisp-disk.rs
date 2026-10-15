@@ -1,0 +1,45 @@
+//! honeycrisp-disk: a ProDOS disk image (.po) from a folder, for
+//! Threadsnake's `import` and `open()` (Tier 1 T6a U4).
+//!
+//!     honeycrisp-disk FOLDER OUT.po [--800k] [--name VOLUME]
+//!
+//! Every directory on the disk gets a name map, PYNAMES, from each file's
+//! Python name to the ProDOS name it was given (docs/threadsnake-disks.md).
+//! A 140K (5.25") disk by default; --800k for a 3.5" one.
+
+use honeycrisp::prodos::{build, read_folder, valid_prodos, BLOCKS_140K, BLOCKS_800K};
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("honeycrisp-disk: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), String> {
+    let mut args = std::env::args().skip(1);
+    let mut pos = Vec::new();
+    let mut blocks = BLOCKS_140K;
+    let mut volume: Option<String> = None;
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--800k" => blocks = BLOCKS_800K,
+            "--name" => volume = Some(args.next().ok_or("--name needs a volume name")?.to_ascii_uppercase()),
+            _ if a.starts_with("--") => return Err(format!("unknown option {a}")),
+            _ => pos.push(a),
+        }
+    }
+    let [folder, out] = &pos[..] else {
+        return Err("usage: honeycrisp-disk FOLDER OUT.po [--800k] [--name VOLUME]".into());
+    };
+    let folder = std::path::Path::new(folder);
+    let volume = volume.unwrap_or_else(|| {
+        let n: String = folder.file_name().map(|n| n.to_string_lossy().to_ascii_uppercase()).unwrap_or_default()
+            .chars().filter(|c| c.is_ascii_alphanumeric() || *c == '.').take(15).collect();
+        if valid_prodos(&n) { n } else { "THREADSNAKE".into() }
+    });
+    let img = build(&read_folder(folder)?, &volume, blocks)?;
+    std::fs::write(out, &img).map_err(|e| format!("{out}: {e}"))?;
+    println!("{out}: /{volume}, {} blocks", blocks);
+    Ok(())
+}

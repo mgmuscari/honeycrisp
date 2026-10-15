@@ -26,14 +26,69 @@ ts_dp      = $0800          ; the interpreter's direct page (bank 0)
 ts_stack   = $1FFF          ; native stack top; it grows down to $0900
 TS_STACK_LOW = $0B00        ; recursive routines stop with an error below this
 ts_program = $020000        ; program buffer: zero-terminated source
-; bank $03: names and globals, compiler tables, the REPL's source
-nm_entries = $030000        ; per name: text offset in bank 3, length
-nm_globals = $031000        ; per name: its global value (0 = unbound)
-nm_heads   = $032000        ; 256 hash buckets: name index + 1 (0 = empty)
-nm_next    = $032200        ; per name: next name index + 1 in its bucket
-nm_text    = $033400        ; name characters, to $037FFF
-NM_MAX     = 1024
-NM_TEXT_END = $8000
+; banks $05, $06: the names (T6a U1): 16,384, or 64 KB of their text
+nm_ent     = $050000        ; per name: where its text is in nm_text's bank
+nm_next    = $058000        ; per name: the next name index + 1 in its bucket
+nm_text    = $060000        ; per name: its length (a byte), its characters
+NM_MAX     = 16384          ; (an index fits a name cell's 14 bits: 4n + 2)
+        .assert nm_ent + NM_MAX*2 <= nm_next && nm_next + NM_MAX*2 <= $060000, "the names' bank"
+; bank $03: compiler tables, the REPL's source, the modules' state
+cp_cflags  = $030000        ; compiler.s: per unit (cp_lvl), its CF_* flags
+cp_imn     = $030300        ; compiler.s cp_import: a dotted name's parts
+cp_imb     = cp_imn + 2     ; (bytes) and their name indices (CP_IM_MAX);
+cp_imc     = cp_imb + CP_IM_MAX*2 ; `from`'s names to bind (bytes),
+cp_imt     = cp_imc + 2     ; and the names (CP_IM_MAX)
+CP_IM_MAX  = 60
+        .assert cp_cflags + LN_UNITS*2 <= cp_imn && cp_imt + CP_IM_MAX*2 <= $030400, "the import parser's state"
+; $031000-$031FFF: the modules (T6a U2; nm_globals was here), each a
+; root of the collector (gc.s):
+cp_kh      = $030600        ; compiler.s cp_add_const: by an immediate's hash,
+CP_KH_N    = 1024           ; where it was last put in cp_consts (offset in
+                            ; bank 4): trusted only inside this unit's
+                            ; constants, holding the same cell (T6a U9)
+        .assert pd_index + 512 <= cp_kh && cp_kh + CP_KH_N*2 <= lx_alt, "the constants' hash table in bank $03"
+lx_alt     = $030E00        ; lexer.s lx_indent: the line's indentation at
+lx_altind  = $030E02        ; tab size 1, the level's, and the levels'
+lx_altinds = $030E04        ; (TabError, T6a U10)
+        .assert lx_altinds + LX_MAX_INDENT*2 <= $031000, "the indentation at tab size 1"
+md_mods    = $031000        ; sys.modules: a dict (0 until boot makes it)
+md_main    = md_mods + 4    ; __main__'s dict, the REPL's and run()'s
+md_pre     = md_main + 4    ; the prelude's own dict (<prelude>: never in
+                            ; sys.modules, #5.1d)
+md_py      = md_pre + 4     ; Pythia's driver's own dict (0: not loaded)
+cp_gd      = md_py + 4      ; cp_compile_l's argument: the dict the code
+                            ; binds (CO_GLOBALS; 0 between compiles)
+md_path    = cp_gd + 4      ; sys.path: a list the importer reads (U6)
+MD_END     = md_path + 4
+gl_epoch   = MD_END         ; the global sites' epoch (modules.s): bumped
+                            ; by a module dict's change of keys or their
+                            ; places (never 0)
+cp_gsn     = gl_epoch + 2   ; compiler.s cp_finish: the unit's global sites
+cp_gsb     = cp_gsn + 2     ; and where their slots start in its code object
+gl_kp      = cp_gsb + 2     ; modules.s gl_key: the name sought, its text
+gl_kn      = gl_kp + 4      ; (a long pointer) and length: hash.s ht_streq
+                            ; compares a key's bytes with it (HTN_STR, U3c)
+gl_nob     = gl_kn + 2      ; 1: the key a module's dict is gaining is no
+                            ; builtin's name (its slots stay: ht_modnew)
+; The name lines (modules.s, U3c): a site's miss asks them before the
+; dict, so a name another site found costs no hash and no probe. GLL_N
+; lines of GLL_SIZE bytes, keyed by (name, dict): the name ($FFFF: none),
+; the dict (4), the epoch it was found in, where the value is (4: an
+; entry's value cell, or this line's GL_CELL, holding a builtin), that
+; builtin (4).
+gll        = $031800
+GLL_N      = 128
+GLL_SIZE   = 16
+GL_NAME    = 0
+GL_DICT    = 2
+GL_EPOCH   = 6
+GL_LOC     = 8
+GL_CELL    = 12
+        .assert gl_nob + 2 <= gll && gll + GLL_N*GLL_SIZE <= $032000, "the modules' state and the name lines"
+nm_heads   = $034000        ; NM_HASH+1 buckets: name index + 1 (0 = empty)
+NM_HASH    = $0FFF          ; a name's hash (objects.s ts_intern, classes.s
+                            ; nm_find: one rule, h = h * 9 + c, 12 bits)
+        .assert nm_heads + (NM_HASH+1)*2 <= rp_src, "the name heads run into the REPL's source"
 rp_src     = $038000        ; the REPL's source lines, to $039FFF
 RP_SRC_END = $A000
 lx_indents = $03A000        ; indentation stack: 2 bytes per level
@@ -143,7 +198,7 @@ nm_xname   = hd_src + 2             ; the name index of "__name__"
 cp_attrat  = nm_xname + 2           ; where the compiler emitted its last LOAD_ATTR
 tc_fn      = cp_attrat + 2          ; vm.s: a builtin's tail call: the function
                                     ; vm_done calls instead of pushing r0 (0: none)
-PL_N       = 51                      ; the prelude's functions (prelude.s),
+PL_N       = 53                      ; the prelude's functions (prelude.s),
 pl_tab     = tc_fn + 4              ; registered at boot, and pythia.s's
                                     ; roots after them (all: gc.s)
                                     ; (the sort's state, cp_kr0 .. ca_top:
@@ -360,6 +415,8 @@ ht_noeq    = bo_args + 8            ; hash.s ht_find: 1 when a hash-equal key
                                     ; that isn't the same object counts as
                                     ; different (<ht>'s put and delete: the
                                     ; prelude has compared, U14)
+HTN_STR    = 2                      ; (ht_noeq 2: a str key compared by its
+                                    ; bytes, anything else different: T6a U2)
 dn_hop     = ht_noeq + 2            ; dunders.s dn_redirect: the HOP_* the
                                     ; redirect's record names (<ht>(9), U14)
 mc_null    = dn_hop + 2             ; methods.s mc_self: this CALL_METHOD's self
@@ -441,8 +498,8 @@ FM_Z       = $40                    ; z
 FM_FILLS   = $80                    ; a fill was given (then 0 is the width's)
 TS_STATE_END = cp_docix + LN_UNITS*2
         .assert mt_grid + MR_ROWS*MT_NAMES <= cp_kwtop, "the method grid runs into cp_kwn"
-        .assert TS_STATE_END <= nm_text, "Tier 1's state runs into the name text"
-        .assert nm_next + NM_MAX*2 <= lx_tok0, "the name chains run into Tier 1's state"
+        .assert TS_STATE_END <= nm_heads, "Tier 1's state runs into the name heads"
+        .assert cp_cflags + LN_UNITS*2 <= md_mods && $032000 <= lx_tok0, "the compiler's flags and the modules' state"
 ; bank $00, $6000-$6A08: the REPL's line history (bridge.s getlnh, T4 U1):
 ; a fixed ring outside the heap, which nothing else in the ROM uses, and
 ; which no shadowing copies ($6000-$9FFF shadows only odd banks). Cleared
@@ -479,7 +536,8 @@ CAP_END    = HEAP_BANK_END - 16   ; = STR_MAX (objects.s)
 ; keeps the part of a repr it shows on the native stack meanwhile)
 ex_buf     = cap_buf
 EX_BUF_END = CAP_END
-HEAP_BANK  = $05            ; the heap: bank $05 up to the top of RAM
+HEAP_BANK  = $07            ; the heap: bank $07 up to the top of RAM (T6a
+                            ; U1: the names have $05 and $06)
 HEAP_BANK_END = $FFFC       ; objects end at or below this in every bank
 
 ; ---- direct page ($0800-$08F7; the bridge owns $08F8-$08FF) ----
@@ -548,7 +606,7 @@ cu_max     = $82            ; deepest it gets
 cu_brk     = $84            ; chain of break jumps to patch ($FFFF: none)
 cu_cont    = $86            ; continue target ($FFFF: not in a loop)
 cu_kind    = $88            ; CU_* below
-cu_name    = $8A            ; function's name index | its CF_* << 12
+cu_name    = $8A            ; function's name index (its CF_*: cp_cflags)
 cu_glob0   = $8C            ; its `global` names (offset in bank 3)
 cu_nglob   = $8E            ; how many
 cu_size    = $90 - cu_first
@@ -651,7 +709,8 @@ TY_INST    = 21             ; classes.s: an instance (IN_* below)
 TY_SUPER   = 22             ; classes.s: super(C, x): +4 C, +8 x
 TY_DESCR   = 23             ; classes.s: staticmethod, classmethod,
                             ; property (DS_* below)
-TY_N       = 24
+TY_MODULE  = 24             ; modules.s (T6a U2): MO_* below
+TY_N       = 25
 ; code object fields
 CO_VERSION = 4              ; bytecode format version (byte)
 CO_NARGS   = 5
@@ -679,11 +738,24 @@ CO_LINES   = 24             ; where its line table is (after the bytecode):
 CO_EXTAB   = 26             ; where its exception table is (after the line
                             ; table): its entries (2), then 8 bytes each
                             ; (T3 U2; none before)
-CO_CONSTS  = 28             ; then: the constants (4 bytes each), the
+CO_GSL     = 28             ; where its global sites' slots are (T6a U3b:
+                            ; GS_SIZE bytes each, after the exception
+                            ; table; 2 bytes, then 2 of 0)
+CO_GLOBALS = 32             ; the dict of the module it belongs to (a
+                            ; cell the collector marks; T6a U2)
+CO_CONSTS  = 36             ; then: the constants (4 bytes each), the
                             ; local names (2), the qualname's (2), the free
                             ; variables (4), the cells (2), the bytecode,
                             ; the line table, the exception table
-TS_BC_VERSION = 6
+TS_BC_VERSION = 8
+; a LOAD_GLOBAL's or STORE_GLOBAL's slot (T6a U3b): its operand is the
+; slot's offset in the code object (modules.s, compiler.s cp_gslots)
+GS_EPOCH   = 0              ; gl_epoch when it was filled (0: never)
+GS_LOC     = 2              ; where the value is (4: an entry's value cell,
+                            ; or this slot's GS_CELL, holding a builtin)
+GS_NAME    = 6              ; the name
+GS_CELL    = 8              ; a builtin's cell
+GS_SIZE    = 12
 CO_SPARE   = 2              ; cells a frame's stack has past its deepest
                             ; (cp_finish): a callee shifted under its
                             ; arguments (mt_call_bound, gens.s gen_opcall)
@@ -693,6 +765,13 @@ CF_GEN     = $04            ; a generator function (it yields): a call
                             ; makes a generator (gens.s)
 CF_DRIVER  = $08            ; Pythia's driver (pythia.s, TSF_DRIVER): hidden
                             ; from pauses (pause.s px_hidden, mailbox #43)
+; module object fields (TY_MODULE, modules.s)
+MO_DICT    = 4              ; its namespace: a dict with __name__ in it
+MO_NAME    = 8              ; its name (a str) and file (a str, or None:
+MO_FILE    = 12             ; a built-in module), kept for its repr
+MO_INIT    = 16             ; an int cell: 1 while its code first runs
+                            ; (the importer's: a circular import, U6)
+MO_SIZE    = 20
 ; function object fields
 FN_CODE    = 4
 FN_ATTRS   = 8              ; a dict of attributes (0: none)
@@ -855,6 +934,7 @@ KW_IN      = 17
 KW_IS      = 18
 KW_LAMBDA  = 19
 KW_CLASS   = 20
+KW_IMPORT  = 21
 KW_FROM    = 22
 KW_TRY     = 23
 KW_EXCEPT  = 24
@@ -867,7 +947,7 @@ KW_DEL     = 30
 KW_YIELD   = 31
 KW_NONLOCAL = 32
 KW_N       = 35             ; every Python keyword is reserved
-BI_N       = 85             ; builtins, named after the keywords
+BI_N       = 100            ; builtins, named after the keywords
 ; builtins that are also types (isinstance, <class '...'>)
 BI_PRINT   = 0              ; (U9: its restart record)
 BI_STR     = 2
@@ -927,6 +1007,21 @@ BI_PMM     = 83             ; <pmm>(mode, f, v, strs): str % v's native
                             ; passes for <pmod> (format.s fm_mod)
 BI_FSPLIT  = 84             ; <fsplit>(s): str.format's fields, parsed,
                             ; for <pformat>
+BI_GLOBALS = 85             ; globals() (T6a U2: modules.s)
+BI_OPEN    = 86             ; open(), <fread>, <filecode> (T6a U5: modules.s,
+BI_FREAD   = 87             ; prodos.s)
+BI_FSRC    = 88
+BI_IMP     = 89             ; import's (T6a U6, modules.s): <imp>, <impstar>,
+BI_IMPSTAR = 90             ; and the prelude's <import>'s natives
+BI_SYSMODS = 91
+BI_SYSPATH = 92
+BI_TRYREAD = 93
+BI_NEWMOD  = 94
+BI_COMPMOD = 95
+BI_MODREADY = 96
+BI_INITING = 97
+BI_BISRC   = 98             ; (U8: a built-in module's source)
+BI_FINDSRC = 99             ; (U8b: the importer's two tries, one session)
 C_TYPEX    = $0800          ; any other type (NoneType, function, an
                             ; iterator's...) is C_TYPEX + 4 * its TX_* code
 C_EXC      = $0A00          ; exception class k (exc.s EX_*) is C_EXC + 4k
@@ -958,7 +1053,11 @@ EX_OS      = 23             ; OSError (TimeoutError's base)
 EX_TIMEOUT = 24
 EX_SYSTEM  = 25             ; SystemError
 EX_GENEXIT = 26             ; GeneratorExit
-EX_N       = 27
+EX_FNF     = 27             ; FileNotFoundError (T6a U5)
+EX_IMPORT  = 28             ; ImportError, ModuleNotFoundError (T6a U6)
+EX_MODNF   = 29
+EX_TAB     = 30             ; TabError (T6a U10)
+EX_N       = 31
 ; an exception's fields
 EX_CLASS   = 4              ; its class: C_EXC + 4k, or (U15) a TY_CLASS
 EX_DICT    = 8              ; its attributes (a dict; 0: none yet)
@@ -1014,7 +1113,7 @@ CN_QUAL    = 2
 CN_BASES   = 3
 CN_MRO     = 4
 CN_DOC     = 5
-CN_MAIN    = 6              ; "__main__": a class's __module__ (until T6)
+CN_MAIN    = 6              ; "__main__": its module's name
 CN_INIT    = 7
 CN_CLASS   = 8              ; "__class__"
 CN_DICT    = 9              ; "__dict__"
@@ -1031,7 +1130,8 @@ CN_DELETER = 19
 CN_DOCKW   = 20             ; "doc": property()'s keyword (#29.2)
 CN_ENTER   = 21             ; "__enter__", "__exit__" (U16: with)
 CN_EXIT    = 22
-CN_N       = 23
+CN_GLOBALS = 23             ; "__globals__": a function's module dict (T6a U2)
+CN_N       = 24
 ; ...then the dunders' (dunders.s cn_strs, in $FC: T4 U7), from
 ; cn_first + CN_N: NotImplemented's name, the binary op families' (DF_*)
 ; __f__, then their __rf__, their __if__, then the unary ones.
@@ -1270,6 +1370,35 @@ thunk:  jsl entry
 ; source: gc_hold and the rest in $FE, fc_hold and the rest in $FC
 ; (rom.rs checks that both assemble to the same bytes). Entry A16 I16;
 ; exit A16 I16; each as its $FE instance says.
+.macro LEAF_NM_HASH
+; A = the hash of the A bytes at [p1]: names' one rule (T6a U1b, #11),
+; h = h * 9 + c, NM_HASH's bits; nm_h = it, nm_len = the length. ts_intern
+; ($FE nm_hash) and nm_find ($FC fc_nm_hash) are its instances.
+; Entry A16 I16; exit A16 I16. Y, nm_c clobbered.
+        sta nm_len
+        stz nm_h
+        ldy #$0000
+        cpy nm_len              ; (none: 0)
+        beq @x
+@h:     lda [p1],y
+        and #$00FF
+        sta nm_c
+        lda nm_h
+        asl a
+        asl a
+        asl a
+        clc
+        adc nm_h
+        adc nm_c
+        and #NM_HASH
+        sta nm_h
+        iny
+        cpy nm_len
+        bne @h
+@x:     lda nm_h
+        rts
+.endmacro
+NM_LEN_MAX = 255            ; a name's characters (its length is a byte)
 .macro LEAF_GC_HOLD
         lda f:gc_tmpn
         cmp #GC_TMP_N*4

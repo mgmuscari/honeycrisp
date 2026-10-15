@@ -23,6 +23,8 @@
         LONG ts_alloc_l, ts_alloc
         LONG tp_new_l, tp_new
         LONG ts_intern_l, ts_intern
+        LONG md_modname_l, md_modname
+        LONG mo_haskey_l, mo_haskey
         LONG ts_putdec_l, ts_putdec
         LONG ts_err_begin_l, ts_err_begin
         LONG ts_copy_l, ts_copy
@@ -65,6 +67,13 @@ ts_raise_l:
 ts_raise_fc_l:
         MX16
         lda #$00FC
+        sta f:ts_mbank
+        jmp ts_raise_m
+; ts_raise for a message in $FD (T6a-0: $FD's messages live there, as
+; ed_*; the lint checks each is raised this way). Never returns.
+ts_raise_fd_l:
+        MX16
+        lda #$00FD
         sta f:ts_mbank
         jmp ts_raise_m
 ; ts_puts for a string in $FC (X), as ts_puts_fd for $FD's.
@@ -137,6 +146,9 @@ ts_puts_fd:
         LONG bi_atmost_l, bi_atmost
         LONG bi_key_l, bi_key
         LONG bi_nargs_l, bi_nargs
+        LONG gl_load_l, gl_load         ; (T6a U2: modules.s)
+        LONG md_flag_l, md_flag
+        LONG md_new_l, md_new
         LONG bi_one_l, bi_one
         LONG bi_repr_l, bi_repr
         LONG bi_str_l, bi_str

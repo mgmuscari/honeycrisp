@@ -76,10 +76,12 @@ iterates in CPython's order. Strs, tuples and frozensets hash by
 CPython's rules (equal values hash equal) but not to its numbers, so
 `hash((1, 2))` is another number and a set of them iterates in another
 order (CPython's str order changes from run to run anyway). The corpus
-prints such sets through `sorted()`.
+prints such sets through `sorted()`. That includes the empty str:
+CPython's `hash('')` is 0 in every process, and Threadsnake's isn't.
 
-Pinned by `tests/threadsnake/set_order_tuples.py` and
-`tests/threadsnake/hash_numbers.py`.
+Pinned by `tests/threadsnake/set_order_tuples.py`,
+`tests/threadsnake/hash_numbers.py` and
+`tests/threadsnake/hash_empty_dev.py`.
 
 ## Containers nest a few hundred deep
 
@@ -123,18 +125,26 @@ Pinned by `tests/threadsnake/funcrepr.py`,
 `tests/threadsnake/coderepr.py`, `tests/threadsnake/gen_repr.py` and
 `tests/threadsnake/genexp_repr.py`.
 
-## exec() and eval() run in the session's globals
+## exec() and eval() run in a module's globals
 
-Until modules (Tier 1's T6), a session has one table of globals, and
-`exec()` and `eval()` run there. Giving them a dict of globals (or
-locals) stops with `TypeError: exec() and eval() run in the session's
-globals until Threadsnake's modules (T6)`, where CPython runs the code in
-that dict, by position or by keyword. Pinned by
-`tests/threadsnake/exec_globals.py` and
-`tests/threadsnake/errors_exec_14.py`.
+Since T6a, `exec()` and `eval()` run in the module whose dict is their
+globals (by position or by keyword), or else in the caller's module, as
+CPython does. What differs:
+- A locals other than `None` or the globals dict itself stops with
+  `TypeError: exec() and eval() take no locals but their globals in
+  Threadsnake`, and so does `locals=` by keyword (as an unexpected
+  keyword argument), where CPython runs the code with that mapping as
+  its locals.
+- A code object runs in the module it was compiled in (its globals are
+  bound when it is compiled), so `exec(code, d)` with another `d` stops
+  with `TypeError: a code object runs in the module it was compiled in,
+  in Threadsnake`.
+- `exec(s, d)` adds no `__builtins__` key to `d`.
 
-Inside a function, too, they use the session's globals, where CPython
-uses the function's locals: `exec("q = 5")` in a function makes `q` a
+Pinned by `tests/threadsnake/exec_dict_dev.py`.
+
+Inside a function they use the function's module's globals, where
+CPython uses the function's locals: `exec("q = 5")` in a function makes `q` a
 global (CPython's `return q` after it is a NameError), and `eval("a + 1")`
 there doesn't see the parameter `a` (a NameError where CPython gives the
 sum). Seeing a function's locals waits for a later slice. Pinned by
@@ -212,15 +222,6 @@ CPython's: `format(5, '.2')` is still "Precision not allowed in integer
 format specifier", and a str's `f` is still "Unknown format code".
 
 Pinned by `tests/threadsnake/fmt_float_dev.py`.
-
-## No TabError
-
-The lexer takes a tab to the next multiple of 8 and compares columns, so
-a block that mixes tabs and spaces runs where CPython 3.13 raises
-`TabError: inconsistent use of tabs and spaces in indentation`. (The
-prelude is all tabs: rom.rs `the_prelude_is_indented_by_tabs`.) The fix
-comes with T6a's importer, which first reads people's files. Pinned by
-`tests/threadsnake/taberror_dev.py`.
 
 ## A builtin type's `__format__` is `format()`
 
@@ -357,19 +358,99 @@ which works as before. Pinned by `src/rom.rs`
 `a_machine_too_small_for_threadsnake_boots_to_the_monitor` and
 `y_on_a_256k_machine_refuses_and_stays_at_the_monitor`.
 
-## At most 1024 names
+## At most 16,384 names, or 64 KB of their text
 
 Every distinct identifier a session has seen (variables, functions,
-parameters, in programs and at the REPL) takes a slot in a table of 1024;
-names are never forgotten until the machine restarts. 349 are taken at
-boot (238 before T4's classes): the keywords, the builtins, the names of the methods, attributes
-and keyword arguments the builtin types know, the prelude's (its generator helpers' too, though they compile
-only when first needed), and the exception classes and their attributes. The next new name stops compilation with
-`MemoryError: too many names`. CPython has no such limit. (Tier 1 will
-size this table for libraries; the bytecode operand already allows
-65536.)
+parameters, attribute names, in programs and at the REPL) takes a slot
+in the name table. Names are never forgotten until the machine restarts.
+About 360 are taken at boot: the keywords, the builtins, the names of
+the methods, attributes and keyword arguments the builtin types know,
+the prelude's, and the exception classes and their attributes.
 
-Pinned by `tests/threadsnake/names_full.py`.
+The table holds 16,384 names, or 64 KB of their text (each name's
+characters and a length byte), whichever fills first; at the usual
+length the text fills first, at about 7,000. The next new name stops
+with `MemoryError: too many names`. CPython has no such limit. (Until T6a
+the table held 1,024.)
+
+Pinned by `tests/threadsnake/names_full_dev.py`.
+
+## A name is at most 255 characters
+
+A name's length is a byte in the name table (T6a), so making a name of
+more than 255 characters stops with `MemoryError: name too long (more
+than 255 characters)`. That covers an identifier in source, `setattr`,
+and a `**kwargs` key. CPython has no such limit. A str of any length is
+still a key of a dict, `globals()`'s included, and `getattr` and
+`hasattr` look a longer one up without making it a name. Pinned by
+`tests/threadsnake/names_256_dev.py` (and `names_255.py`, the most that
+fits).
+
+## open() reads only, and its file object is a small one
+
+`open(path, mode='r')` (T6a) reads a file from the disk in slot 6 (ProDOS,
+through the folder's name map: docs/threadsnake-disks.md), whole, as
+text. Its bytes are a str's characters (Threadsnake's strs are bytes),
+and CR LF and a lone CR become LF, as CPython's universal newlines do.
+What differs from CPython:
+- A mode other than `'r'` or `'rt'` stops with `ValueError: Threadsnake's
+  open() only reads: mode 'w'`, before the path is looked at; CPython
+  writes or appends. Pinned by `tests/threadsnake/open_mode_dev.py`.
+- A directory is `OSError: [Errno 21] Is a directory: 'd'`, where CPython
+  raises its subclass `IsADirectoryError`. Pinned by
+  `tests/threadsnake/libs/open_dir_dev`.
+- A file of more than 64 KB (a str's most) is `MemoryError`.
+- No disk in the drive is `FileNotFoundError`, as a missing file is; a
+  read that fails after its retries is `OSError: [Errno 5]
+  Input/output error`.
+- The file object is a class of the prelude's, `TextIOWrapper`: `read`,
+  `readline`, `readlines`, iteration by lines, `close`, `closed`,
+  `name`, `mode`, and `with`. Its repr and `type(f)` are CPython's
+  (`_io.TextIOWrapper`); its exceptions have no `errno`,
+  `strerror` or `filename`; `encoding=`, `newline=` and the rest of
+  CPython's arguments aren't taken.
+
+## Modules: their files are the disk's
+
+`import NAME` (T6a) reads `NAME.py` from the disk in slot 6, through each
+directory's name map (docs/threadsnake-disks.md); `sys.path` starts as
+`['/']`, the disk's root. It is CPython's import, by the same rules
+(sys.modules first, the module there before its code runs and out again
+if the code raises, `from m import *` by `__all__` or by `_`). What
+differs:
+- A module's `__file__` is its path on the disk (`'/greet.py'`), so its
+  repr (`<module 'greet' from '/greet.py'>`) and ImportError's text
+  (`cannot import name 'x' from 'greet' (/greet.py)`) name that, where
+  CPython names the host's file. Pinned by
+  `tests/threadsnake/libs/import_dev`.
+- Relative imports (`from . import x`) are a SyntaxError: `relative
+  imports aren't in Threadsnake`. Pinned by
+  `tests/threadsnake/relimport_dev.py`.
+- A folder without `__init__.py` isn't a package: importing it, or
+  anything in it, is ModuleNotFoundError, where CPython makes it a
+  namespace package. Pinned by `tests/threadsnake/libs/nspkg_dev`.
+- `sys`, `math` and `string` are built in, Python source in the ROM
+  compiled on their first import. `sys` has `modules`, `path` (`['/']`,
+  the disk's root) and `version` (`'3.13 (Threadsnake)'`), and nothing
+  else yet. `math` has the integer functions (`gcd`, `lcm`, `isqrt`,
+  `factorial`, `comb`, `perm`, `prod`), not the float ones or `pi` (no
+  floats yet). `string` has the constants and `capwords`, not
+  `Formatter` or `Template`. All three print as `(built-in)`, and their
+  `__doc__` is None. Pinned by
+  `tests/threadsnake/modules_builtin_dev.py`.
+- `sys` and `math` are found before `sys.path`, so a `math.py` on the
+  disk doesn't shadow `math`. On CPython builds that keep math in
+  `lib-dynload` (the oracle's), it does. `string` comes after
+  `sys.path`, as CPython's does. Pinned by
+  `tests/threadsnake/libs/math_shadow_dev`.
+- `from m import *` reads `__all__` natively, by index as 3.13 does: a
+  list, tuple, str or range, and CPython's TypeError for anything else.
+  An instance whose class has its own `__getitem__` is a TypeError too,
+  where CPython indexes it. Pinned by
+  `tests/threadsnake/libs/star_getitem_dev`.
+- A module has `__name__` and `__file__` (and a package `__path__`), not
+  `__spec__`, `__loader__`, `__package__` or `__builtins__`; there is no
+  `importlib`, and no `.pyc` is written.
 
 ## A REPL line is at most 253 characters
 
@@ -586,7 +667,7 @@ Pinned by `tests/threadsnake/nopl_hash_dev.py` and
 
 `setattr` makes the str it's given a name (as the compiler does for
 `x.name = v`), so each distinct attribute name a program sets at run time
-takes a place among the 1,024 names ("At most 1024 names" above).
+takes a place among the names ("At most 16,384 names" above).
 `getattr`, `hasattr` and `delattr` only look the name up (#28.4). A
 str no program has spelled is still found as a key in an instance's own
 dict (read or deleted there, not interned) or a class's namespace (one

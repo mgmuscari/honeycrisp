@@ -9,6 +9,7 @@
 
 ; ---- repl.s
 ec_exkw: .byte "TypeError: ",1,"() takes no keyword arguments",0
+ec_impkw: .byte "TypeError: ImportError() got an unexpected keyword argument '",1,"'",0
 ec_memory: .byte "MemoryError",0
 ec_locals: .byte "SyntaxError: a function has more than 255 local variables (Threadsnake's limit)",0
 ec_freevars: .byte "SyntaxError: a function uses more than 127 free variables (Threadsnake's limit)",0
@@ -22,6 +23,8 @@ ec_nonlocal_before: .byte "SyntaxError: name '",1,"' is assigned to before nonlo
 ec_star2: .byte "SyntaxError: multiple starred expressions in assignment",0
 ec_targets: .byte "SyntaxError: too many chained assignment targets (more than 32)",0
 ec_capcompile: .byte "SystemError: compiling during a capture",0
+ec_fname: .byte "TypeError: expected str, bytes or os.PathLike object, not ",2,0
+ec_nomodule: .byte "SystemError: compiling with no module (a defect)",0
 ec_bound_m: .byte "SystemError: a try region next to a call (a compiler defect)",0
 ec_nested: .byte "SyntaxError: too many statically nested blocks",0
 ec_tryblock: .byte "SyntaxError: expected 'except' or 'finally' block",0
@@ -31,6 +34,7 @@ ec_longline: .byte "SyntaxError: line too long (more than 253 characters)",0
 ec_interrupt: .byte "KeyboardInterrupt",0
 ec_timeout: .byte "TimeoutError: the exec ran past 30 s and was stopped",0
 ec_names: .byte "MemoryError: too many names",0
+ec_namelong: .byte "MemoryError: name too long (more than 255 characters)",0
 ec_toolong: .byte "MemoryError: the program is too big to compile",0
 ec_overflow: .byte "OverflowError: integer out of range (31 bits)",0
 ec_syntax: .byte "SyntaxError: invalid syntax",0
@@ -50,6 +54,7 @@ ec_dupparam: .byte "SyntaxError: duplicate argument '",1,"' in function definiti
 ec_indent: .byte "IndentationError: unexpected indent",0
 ec_dedent: .byte "IndentationError: unindent does not match any outer indentation level",0
 ec_toodeep: .byte "IndentationError: too many levels of indentation",0
+ec_taberr: .byte "TabError: inconsistent use of tabs and spaces in indentation",0
 ec_compiler_depth: .byte "RecursionError: maximum recursion depth exceeded during compilation",0
 ec_recursion: .byte "RecursionError: maximum recursion depth exceeded",0
 ec_name: .byte "NameError: name '",1,"' is not defined",0
@@ -75,7 +80,13 @@ ec_byte: .byte "ValueError: byte must be in range(0, 256)",0
 ec_notint: .byte "TypeError: '",2,"' object cannot be interpreted as an integer",0
 
 ; ---- calls.s
-ec_execglobals: .byte "TypeError: exec() and eval() run in the session's globals until Threadsnake's modules (T6)",0
+ec_execglobals: .byte "TypeError: exec() and eval() take no locals but their globals in Threadsnake",0
+ec_execcode: .byte "TypeError: a code object runs in the module it was compiled in, in Threadsnake",0
+ec_execglob: .byte "TypeError: exec() globals must be a dict, not ",2,0
+ec_evalglob: .byte "TypeError: globals must be a dict",0
+ec_evalglobm: .byte "TypeError: globals must be a real dict; try eval(expr, {}, mapping)",0
+ec_execloc: .byte "TypeError: locals must be a mapping or None, not ",2,0
+ec_evalloc: .byte "TypeError: locals must be a mapping",0
 ec_compmodev: .byte "ValueError: compile() mode must be 'exec', 'eval' or 'single'",0
 ec_pythiaargs: .byte "TypeError: pythia() takes no arguments (",5," given)",0
 ec_pyop: .byte "SystemError: <py>: no such operation",0

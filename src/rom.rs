@@ -34,6 +34,7 @@ rom_files!(
     "threadsnake/sets.s",
     "threadsnake/iters.s",
     "threadsnake/unwind.s",
+    "threadsnake/modules.s",
     "threadsnake/seam.s",
     // bank $FC
     "threadsnake/strings.s",
@@ -54,6 +55,8 @@ rom_files!(
     "threadsnake/trys.s",
     "threadsnake/fstrings.s",
     "threadsnake/prelude.s",
+    // bank $FF, below Palimpsest
+    "threadsnake/prodos.s",
 );
 
 /// `SOURCE` line number (1-based) -> "file:line".
@@ -221,17 +224,81 @@ mod tests {
     /// bank instead. The assembler ignores bank bits there, so this checks.
     /// And an error message (e_*) lives in $FE, where ts_raise reads it, and
     /// no X or Y immediate is a $FC address ($FE's routines that take a
-    /// pointer there read it with DBR = $FE).
+    /// pointer there read it with DBR = $FE). An ec_* message is $FC's and
+    /// an ed_* $FD's (T6a-0), each read only by its bank's raise.
     #[test]
     fn threadsnake_never_names_another_banks_label_short() {
+        let bad = bank_lint(FILES);
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    /// T6a-0: an $FD message (ed_*) raised through $FE's reader is found
+    /// (ts_raise_l would print $FE's bytes at its address).
+    #[test]
+    fn an_fd_message_is_read_from_fd() {
+        let files: Vec<(&str, String)> = FILES.iter().map(|(n, t)| {
+            let t = if *n == "threadsnake/compiler.s" {
+                assert!(t.contains("@yr:    jml ts_raise_fd_l"), "the yield messages' raise moved");
+                t.replace("@yr:    jml ts_raise_fd_l", "@yr:    jml ts_raise_l")
+            } else {
+                t.to_string()
+            };
+            (*n, t)
+        }).collect();
+        let refs: Vec<(&str, &str)> = files.iter().map(|(n, t)| (*n, t.as_str())).collect();
+        let bad = bank_lint(&refs);
+        assert!(bad.iter().any(|b| b.contains("ed_yieldgen") && b.contains("wrong bank")), "{bad:?}");
+    }
+
+    /// T6a-0: the compiler's yield messages, moved to $FD (ed_*), print
+    /// whole through ts_raise_fd_l (the oracle compares a SyntaxError by
+    /// its type only, so this is their text's pin).
+    #[test]
+    fn the_compilers_fd_messages_print_whole() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        for (src, kind) in [("[(yield) for x in y]", "list comprehension"), ("{(yield) for x in y}", "set comprehension"),
+                            ("{x: (yield) for x in y}", "dict comprehension"), ("list((yield) for x in y)", "generator expression")] {
+            let out = r.exec(&format!("def f(): {src}"), 200).unwrap();
+            assert_eq!(out.text, format!("SyntaxError: 'yield' inside {kind}\n"), "{src}");
+        }
+        assert_eq!(r.exec("1+1", 100).unwrap().text, "2\n");
+    }
+
+    /// #16 (T6a U3d): a dict becomes a module's namespace in one place,
+    /// modules.s md_flag, which also moves the epoch (a namespace may take
+    /// a freed one's address, and the name lines key on it). HT_MODNS is
+    /// written there and read in hash.s ht_mod, nowhere else.
+    #[test]
+    fn only_md_flag_makes_a_namespace() {
+        let mut at = Vec::new();
+        for (name, text) in FILES.iter().filter(|(n, _)| n.starts_with("threadsnake/")) {
+            let mut label = String::new();
+            for (n, raw) in text.lines().enumerate() {
+                let code = raw.split(';').next().unwrap();
+                if let Some((l, _)) = code.split_once(':') {
+                    if !l.is_empty() && !l.starts_with(char::is_whitespace) && !l.contains(' ') && !l.starts_with('@') {
+                        label = l.to_string();
+                    }
+                }
+                if code.contains("#HT_MODNS") && !["md_flag", "ht_mod"].contains(&label.as_str()) {
+                    at.push(format!("{name}:{}: {} (in {label})", n + 1, raw.trim()));
+                }
+            }
+        }
+        assert!(at.is_empty(), "HT_MODNS outside md_flag and ht_mod:\n{}", at.join("\n"));
+    }
+
+    /// The bank lint over `files` (FILES, or a variant of it): its
+    /// complaints. The image is always SOURCE's, for the labels' banks.
+    fn bank_lint(files: &[(&str, &str)]) -> Vec<String> {
         let img = assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF).unwrap();
         let label_bank = |id: &str| img.symbols.get(id).copied().filter(|&v| v >= 0xFC_0000).map(|v| v >> 16);
         let mut bad = Vec::new();
-        for (name, text) in FILES.iter().filter(|(n, _)| n.starts_with("threadsnake/")) {
+        for (name, text) in files.iter().filter(|(n, _)| n.starts_with("threadsnake/")) {
             let mut bank = None;
             // (#13) the last immediate X got: an ec_* message is $FC's, read
-            // only by ts_raise_fc_l and ts_puts_fc; an e_* (or s_*) is
-            // $FE's, read by the rest
+            // only by ts_raise_fc_l and ts_puts_fc; an ed_* $FD's, read only
+            // by ts_raise_fd_l; an e_* (or s_*) is $FE's, read by the rest
             let mut last_x = String::new();
             for (n, raw) in text.lines().enumerate() {
                 let code = raw.split(';').next().unwrap().trim();
@@ -256,9 +323,11 @@ mod tests {
                 }
                 if ["jml", "jsl", "jmp", "jsr"].contains(&mn.as_str()) {
                     let fc_reader = ["ts_raise_fc_l", "ts_raise_fc", "ts_puts_fc"].contains(&operand);
+                    let fd_reader = operand == "ts_raise_fd_l";
                     let fe_reader = ["ts_raise_l", "ts_raise", "ts_puts_l", "ts_puts"].contains(&operand);
                     let ec = last_x.starts_with("ec_");
-                    if (fc_reader && !ec) || (fe_reader && ec) {
+                    let ed = last_x.starts_with("ed_");
+                    if (fc_reader && !ec) || (fd_reader && !ed) || (fe_reader && (ec || ed)) {
                         bad.push(format!("{name}:{}: {}  (the message {last_x} read from the wrong bank)", n + 1, raw.trim()));
                     }
                     last_x.clear();
@@ -267,6 +336,12 @@ mod tests {
                     let id: String = msg.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
                     if label_bank(&id) != Some(0xFC) {
                         bad.push(format!("{name}:{}: {}  (an ec_ message is $FC's)", n + 1, raw.trim()));
+                    }
+                }
+                if let Some(msg) = operand.strip_prefix('#').filter(|o| o.starts_with("ed_")) {
+                    let id: String = msg.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                    if label_bank(&id) != Some(0xFD) {
+                        bad.push(format!("{name}:{}: {}  (an ed_ message is $FD's)", n + 1, raw.trim()));
                     }
                 }
                 // ts_raise reads its message from $FE, whoever raises.
@@ -302,7 +377,7 @@ mod tests {
                 }
             }
         }
-        assert!(bad.is_empty(), "{}", bad.join("\n"));
+        bad
     }
 
     /// Threadsnake's routines as a graph (the lints below): a global
@@ -368,7 +443,8 @@ mod tests {
         TsGraph { next, refs }
     }
 
-    /// The compile never polls (mailbox #60): nothing in $FD, and nothing
+    /// The compile never polls (mailbox #60): no $FD routine but those of
+    /// the runtime files it names (T6a-0, #8), and nothing
     /// the constant folder reaches (ts_fold_l, cp_set_fold), gets to
     /// vm_poll. An agent's EXEC is compiled before py_inexec is set
     /// (pythia.s pe_go), so a Ctrl-C taken there would be the driver's,
@@ -383,9 +459,20 @@ mod tests {
         // (A raise ends the compile, by any of its entries: the message it
         // prints can't need a frame, TSF_ERRMSG, though the graph can't
         // tell: T4 U9's dn_prinst.)
-        let stop = ["ts_raise", "ts_raise_l", "ts_raise_fc", "ts_raise_fc_l", "ts_raise_m", "ts_err_end", "ts_err_end_l"];
+        let stop = ["ts_raise", "ts_raise_l", "ts_raise_fc", "ts_raise_fc_l", "ts_raise_fd_l", "ts_raise_m", "ts_err_end", "ts_err_end_l"];
+        // The roots: every $FD routine but those of the files named here,
+        // runtime code that may poll, each with its reason (T6a-0, T5 #6;
+        // inverted in U1, #8: a new $FD file is the compiler's until it
+        // is listed).
+        let runtime: &[(&str, &str)] = &[];
+        let exempt: std::collections::HashSet<&str> = FILES.iter()
+            .filter(|(n, _)| runtime.iter().any(|(r, _)| n.strip_prefix("threadsnake/") == Some(*r)))
+            .flat_map(|(_, t)| t.lines())
+            .filter_map(|l| l.split(';').next().unwrap().split_once(':').map(|(lab, _)| lab))
+            .filter(|lab| !lab.is_empty() && !lab.starts_with(char::is_whitespace) && !lab.contains(' '))
+            .collect();
         let mut roots: Vec<String> = img.symbols.iter()
-            .filter(|(k, v)| **v >> 16 == 0xFD && !k.starts_with('@') && next.contains_key(k.as_str()))
+            .filter(|(k, v)| **v >> 16 == 0xFD && !k.starts_with('@') && next.contains_key(k.as_str()) && !exempt.contains(k.as_str()))
             .map(|(k, _)| k.clone()).collect();
         roots.extend(["ts_fold_l", "cp_set_fold"].map(String::from));
         assert!(roots.len() > 100, "the $FD routines: {}", roots.len());
@@ -454,6 +541,12 @@ mod tests {
             ("cl_moddoc", "the same: __module__ and __doc__ into it"),
             ("cl_dsnap", "the same: vars(C) copies str keys"),
             ("fn_getattr", "a function's __dict__: str keys"),
+            ("gl_key", "a module's names (T6a U3c): the name's text, hashed in place (hs_bytes)"),
+            ("gl_find", "a module's dict by a name: HTN_STR, strs by their bytes, no __eq__ (T6a U2)"),
+            ("mo_setattr", "the same: a module's attribute, HTN_STR"),
+            ("mo_delattr", "the same"),
+            ("md_new", "a new module's dict: its two str keys, __name__ and __doc__"),
+            ("md_newmain", "a new sys.modules: its one str key, '__main__'"),
             ("ts_setattr", "an instance's __dict__: str keys; a key put through __dict__ meets one only on a hash collision, then loud (U14: re-read)"),
             ("ts_delattr", "the same"),
             ("hd_kwargs", "keyword arguments: str keys"),
@@ -470,6 +563,8 @@ mod tests {
             ("cl_puttype", "the same"),
             ("cl_putcls", "the same"),
             ("ex_putn", "the same: an exception's class's name (U15)"),
+            ("ex_putmod", "the same: its class's __module__, fc_str_t0 has checked it is a str (T6a U6b)"),
+            ("ex_impkw", "ImportError's name= and path= into its dict: str keys (T6a U6b)"),
             ("gn_load", "compiling the prelude: str names"),
             ("gen_opcall", "the op already sent to bytecode"),
             ("ts_frame_needed", "the exit itself: the record's op in bytecode (dn_redirect)"),
@@ -493,6 +588,9 @@ mod tests {
             ("op_set_consts", "hs_add_entries", "the same"),
             ("op_set_consts", "hs_update", "the same"),
             ("sm_copy", "st_copy", "a set copied into an empty one: its stored hashes, inserted clean (ht_noeq)"),
+            ("op_store_global", "ht_add_h", "a module's dict by a name: HTN_STR, no __eq__ (T6a U2)"),
+            ("op_delete_global", "ht_del_h", "the same"),
+            ("md_putstr", "ht_add_h", "a str key into a module's dict or sys.modules: HTN_STR, by its bytes (T6a U6)"),
         ];
         // (U14b's: a dict's many-key operations, displays, comprehensions)
         const HMAP: &[&str] = &["op_build_map", "op_set_add", "op_map_add", "bi_dict", "bi_fromkeys", "dm_update",
@@ -690,7 +788,7 @@ mod tests {
         };
         for (fe, fc) in [("gc_hold", "fc_hold"), ("gc_drop", "fc_drop"), ("mt_arg", "fc_arg"), ("p0_r0", "fc_p0_r0"),
             ("ret_bool", "fc_ret_bool"), ("str_tp2", "fc_str_tp2"), ("hd_t0", "fc_hd_t0"), ("hd_set", "fc_hd_set"),
-            ("gc_hold", "fd_hold"), ("gc_drop", "fd_drop")] {
+            ("gc_hold", "fd_hold"), ("gc_drop", "fd_drop"), ("nm_hash", "fc_nm_hash")] {
             let (a, b) = (img.symbols[fe], img.symbols[fc]);
             assert!(a >> 16 == 0xFE && [0xFC, 0xFD].contains(&(b >> 16)), "{fe}, {fc}");
             assert_eq!(span(a), span(b), "{fe} and {fc}");
@@ -831,7 +929,7 @@ mod tests {
         let repl = FILES.iter().find(|(n, _)| *n == "threadsnake/repl.s").unwrap().1;
         let classes: Vec<&str> = repl.lines().filter_map(|l| l.strip_prefix("exn_"))
             .filter_map(|l| l.split('"').nth(1)).collect();
-        assert_eq!(classes.len(), 27, "{classes:?}");
+        assert_eq!(classes.len(), 31, "{classes:?}");
         let mut bad = Vec::new();
         let mut checked = 0;
         for (name, text) in FILES.iter().filter(|(n, _)| n.starts_with("threadsnake/")) {
@@ -920,12 +1018,21 @@ mod tests {
         assert_eq!(m.sys.mem.fast[0x300], 0xEA, "the monitor still works");
     }
 
+    /// T6a U1: the names take banks $05 and $06, so the heap starts at
+    /// $07: 448K, enough before, is too small now.
+    #[test]
+    fn a_448k_machine_is_too_small_for_threadsnake() {
+        let mut m = Machine::new(image().unwrap(), 7);
+        run(&mut m, 120);
+        assert!(shows(&m, "THREADSNAKE NEEDS 512K"), "{:#?}", screen(&m));
+    }
+
     #[test]
     fn a_machine_too_small_for_threadsnake_boots_to_the_monitor() {
         let mut m = Machine::new(image().unwrap(), 2);
         run(&mut m, 120);
         let s = screen(&m);
-        assert!(shows(&m, "THREADSNAKE NEEDS 384K"), "{s:#?}");
+        assert!(shows(&m, "THREADSNAKE NEEDS 512K"), "{s:#?}");
         assert!(s.iter().any(|l| l.starts_with('*')), "{s:#?}");
     }
 
@@ -937,7 +1044,7 @@ mod tests {
         run(&mut m, 120);
         type_line(&mut m, "Y");
         let s = screen(&m);
-        assert_eq!(s.iter().filter(|l| l.starts_with("THREADSNAKE NEEDS 384K")).count(), 2, "{s:#?}");
+        assert_eq!(s.iter().filter(|l| l.starts_with("THREADSNAKE NEEDS 512K")).count(), 2, "{s:#?}");
         assert!(s.iter().rev().find(|l| !l.trim().is_empty()).unwrap().starts_with('*'), "{s:#?}");
         type_line(&mut m, "300:EA");
         assert_eq!(m.sys.mem.fast[0x300], 0xEA, "the monitor still works");
@@ -1061,7 +1168,12 @@ mod tests {
                 sent += 1;
             }
             m.run_frame();
-            if sent == keys.len() && shows(&m, "9") { break; }
+            // (the reply itself, under its line: the banner's clock can
+            // show a '9')
+            let lines: Vec<String> = screen(&m).iter().map(|l| l.trim_end().to_string()).collect();
+            let done = lines.iter().rposition(|l| l == ">>> g() + len(g.__doc__)")
+                .is_some_and(|i| lines.get(i + 1).is_some_and(|n| n == "9"));
+            if sent == keys.len() && done { break; }
         }
         assert_eq!(reply(&m, "g() + len(g.__doc__)"), ["9"]);
     }

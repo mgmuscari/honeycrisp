@@ -1,7 +1,8 @@
 REFERENCE: THREADSNAKE AND PALIMPSEST (what this machine is; trust it over what you know of CPython)
 
 Threadsnake is a subset of Python 3 that runs on the IIgs itself, compiled to bytecode in ROM. CPython 3.13 is
-its oracle: what it has behaves as CPython's, except where noted here. One session, one table of globals.
+its oracle: what it has behaves as CPython's, except where noted here. import reads NAME.py from slot 6's
+disk (sys, math, string: built in); open() reads files.
 
 Has: int, bool, None, str, list, tuple, dict, set, frozenset, range, slice; if/elif/else, while and for (with
 else), break, continue, pass, def (defaults, keyword arguments, *args, **kwargs), return, lambda, closures,
@@ -9,16 +10,15 @@ global, nonlocal, del, decorators, comprehensions (list, dict, set, generator), 
 from, send()), unpacking (a, *rest = ...), chained comparisons, `in`, `is`, try/except/else/finally,
 raise, raise ... from, bare raise, assert, `except E as e`.
 
-Classes (T4, in progress): class statements, instances, __init__, methods, inheritance (C3), super(), @property and the
-arithmetic and comparison dunders (__add__/__radd__/__iadd__..., __neg__, __eq__/__lt__..., __contains__, NotImplemented) and __str__/__repr__ (print, str(), repr(), the echo) work, and __iter__/__next__, __len__/__bool__, __getitem__/__setitem__/__delitem__ and __call__. Formatting: f-strings, % and .format(), format(), ascii() (no float types: :.2f is an error). Not yet: imports,
+Classes: class statements, instances, __init__, methods, inheritance (C3), super(), @property and the
+arithmetic and comparison dunders (__add__/__radd__/__iadd__..., __neg__, __eq__/__lt__..., __contains__, NotImplemented) and __str__/__repr__ (print, str(), repr(), the echo) work, and __iter__/__next__, __len__/__bool__, __getitem__/__setitem__/__delitem__ and __call__. Formatting: f-strings, % and .format(), format(), ascii() (no float types: :.2f is an error). Not yet:
 floats (no 1.5; `/` is a syntax error, use //), `match`, `:=`, `*` or `**` inside a display
 ([*a, 2]), the @ operator (a decorator only).
 
 Deviations that matter:
 - ints are 31 bits: -1073741824 to 1073741823; past that, OverflowError. There are no floats.
 - a str holds bytes and the character set is ASCII; chr() takes 0-255.
-- exec() and eval() inside a function use the session's globals, not the function's locals; giving
-  them a dict is a TypeError.
+- exec() and eval() inside a function see its module's globals, not its locals.
 - an uncaught error prints its last line only, no traceback; e.__traceback__ is None.
 - a generator's throw() takes one argument (an exception class or instance).
 - A paused comprehension's variable isn't in its frame: frames doesn't list it, and eval_in/exec_in
@@ -28,17 +28,17 @@ Deviations that matter:
   and enumerate() over a generator are generators.
 - memory is the IIgs's: about 830 KB of heap; a list holds at most 16,382 items, a dict or set 5,460, a
   str 64 KB; past that, MemoryError. Containers nest a few hundred deep before RecursionError.
-- at most 1024 names; a REPL line is at most 253 characters.
+- about 7,000 names (64 KB); a REPL line holds 253 characters.
 
-Exceptions (each catchable by its own name or a base): BaseException, Exception, ArithmeticError,
+Exceptions (caught by name or a base): BaseException, Exception, ArithmeticError,
 ZeroDivisionError, OverflowError, LookupError, IndexError, KeyError, ValueError, TypeError, NameError,
 UnboundLocalError, AttributeError, RuntimeError, RecursionError, NotImplementedError, StopIteration,
 AssertionError, MemoryError, KeyboardInterrupt, SyntaxError, IndentationError, EOFError, OSError,
-TimeoutError, SystemError, GeneratorExit. Calling a class makes one: raise ValueError("bad").
+TimeoutError, SystemError, GeneratorExit, FileNotFoundError, ImportError, ModuleNotFoundError, TabError. Calling a class makes one: raise ValueError("bad").
 
 Builtins: print, len, str, int, bool, repr, ord, chr, id, hash, abs, min, max, sum, any, all, range, list,
 tuple, dict, set, frozenset, slice, sorted, reversed, enumerate, zip, map, filter, iter, next, type,
-isinstance, issubclass, object, getattr, hasattr, setattr, delattr, vars, callable, super, staticmethod, classmethod, property, exec, eval, compile, breakpoint (in code your exec runs, it pauses there for you).
+isinstance, issubclass, object, getattr, hasattr, setattr, delattr, vars, callable, super, staticmethod, classmethod, property, open (read only), exec, eval, compile, breakpoint (in code your exec runs, it pauses there for you).
 Methods: str: split rsplit join strip lstrip rstrip startswith endswith find rfind index rindex count
 replace upper lower capitalize title isdigit isalpha isspace isalnum isupper islower splitlines
 partition rpartition zfill ljust rjust center. list: append extend insert pop remove index count reverse

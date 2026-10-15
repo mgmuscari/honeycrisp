@@ -568,12 +568,13 @@ px_putname:
         lda #s_module & $FFFF
         jmp px_putcz
 @nm:    asl a
-        asl a
         tax
-        lda f:nm_entries+2,x    ; its length
+        lda f:nm_ent,x          ; its length, then its text
+        tax
+        lda f:nm_text,x
+        and #$00FF
         pha
-        lda f:nm_entries,x      ; its text
-        tax
+        inx
         lda 1,s
         jsr px_putw
         ply
@@ -661,11 +662,10 @@ px_hidden:
         beq @vis
         pha
         asl a
-        asl a
         tax
-        lda f:nm_entries,x
+        lda f:nm_ent,x
         tax
-        lda f:nm_text & $FF0000,x
+        lda f:nm_text+1,x       ; (its first character)
         and #$00FF
         cmp #'<'
         bne @v1

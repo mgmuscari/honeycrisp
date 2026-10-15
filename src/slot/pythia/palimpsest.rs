@@ -762,7 +762,8 @@ mod tests {
         // Mailbox #63.
         let sys = Palimpsest::new(true).system_prompt(&Config::default());
         assert!(sys.contains("`/` is a syntax error"), "{sys}");
-        assert!(sys.contains("exec() and eval() inside a function use the session's globals"), "{sys}");
+        // (T6a: a module's globals now, not one session's)
+        assert!(sys.contains("exec() and eval() inside a function see its module's globals"), "{sys}");
         assert!(!sys.contains("no yield"), "generators have landed (#81): {sys}");
         // U3 landed: every exception can be caught, and generators have
         // close() and throw(); the reference mustn't say otherwise.

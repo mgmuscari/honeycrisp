@@ -45,12 +45,34 @@ ts_init:
         jsl px_close_out_l
 @ram0:  jsl BR_RAMSIZE
         and #$00FF
-        cmp #HEAP_BANK+1        ; banks 2-4 for tables, and a heap bank
+        cmp #HEAP_BANK+1        ; banks 2-6 for tables and names, a heap bank
         bcs @ram
         ldx #s_small & $FFFF    ; too little RAM: the monitor, as before
         jsr ts_puts
         jmp bi_monitor
 @ram:   jsr hp_init             ; (A: the RAM's banks)
+; The disk's state, forgotten: a reset mid-read turned the motor off
+; (U11b, #38), and no recal, half-read block or spin-up is under way
+; (U11d). The head's place is unproven (U11c, #46). On a warm start
+; pd_ht stays, since a reset doesn't move the head; a stale one meets the
+; wrong track or no address field, and recals. On a cold start it is
+; unknown.
+        M8
+        lda #$00
+        sta f:pd_on
+        sta f:pd_hok
+        sta f:pd_rcs
+        sta f:pd_res
+        sta f:pd_spin
+        M16
+        lda ts_magic
+        cmp #TS_MAGIC
+        beq @warm
+        M8
+        lda #$FF
+        sta f:pd_ht
+        M16
+@warm:
         lda #$0001              ; (classes.s: every class's CL_HASP stale)
         sta f:cl_epoch
         lda #RH_MAGIC           ; an empty line history (bridge.s getlnh)
@@ -93,6 +115,7 @@ ts_init:
         sta f:vm_exc
         jsr nm_init
         jsl ex_boot_l           ; (the MemoryError for when there's no room)
+        jsr md_boot             ; (sys.modules, __main__, the prelude's dict)
         jsr ts_prelude_run
         lda #TS_MAGIC
         sta ts_magic
@@ -189,7 +212,8 @@ ts_repl:
 @blk:   inc rp_block
 @more:  ldx #s_more & $FFFF
         brl @read
-@run:   lda #rp_src & $FFFF
+@run:   jsr md_use_main         ; (the REPL's module: __main__)
+        lda #rp_src & $FFFF
         sta p1
         lda #^rp_src
         sta p1+2
@@ -218,8 +242,9 @@ ts_rerun:
         phk
         plb
         jsr ts_vmreset
-        jsr nm_reset_globals
+        jsr md_newmain          ; (a new __main__, a new sys.modules)
         jsr gc_collect          ; the old program's objects go (gc_free)
+        jsr md_use_main
         lda #ts_program & $FFFF
         sta p1
         lda #^ts_program
@@ -408,8 +433,8 @@ py_putc:
         rts
 
 ; Compile and run prelude.s (its <name>s lex as names), which hands its
-; functions to <prelude> (pl_tab); then the globals it bound go, so a
-; program starts with the builtins alone.
+; functions to <prelude> (pl_tab), in the prelude's own module (md_pre:
+; T6a U2), so a program's globals never meet its names.
 ; Entry A16 I16; exit A16 I16. Everything clobbered.
 ts_prelude_run:
         ldx #PL_N*4-2           ; (pl_tab: nothing yet, nor pythia.s's)
@@ -421,6 +446,7 @@ ts_prelude_run:
         lda ts_flags
         ora #TSF_PRELUDE
         sta ts_flags
+        jsr md_use_pre
         lda #ts_prelude & $FFFF
         sta p1
         lda #^ts_prelude
@@ -433,7 +459,7 @@ ts_prelude_run:
         lda #RECURSION_LIMIT
         sta vm_limit
         jsr vm_run
-        jmp nm_reset_globals
+        rts
 
 ; Z clear when the statement read so far has brackets or a triple-quoted
 ; string open (its next line goes on with it).
@@ -573,7 +599,7 @@ ts_native:
 
 s_prompt: .byte ">>> ",0
 s_kbint: .byte "KeyboardInterrupt",10,0
-s_small: .byte "THREADSNAKE NEEDS 384K",10,0
+s_small: .byte "THREADSNAKE NEEDS 512K",10,0
 s_more: .byte "... ",0
 
 ; ---- errors --------------------------------------------------------------
@@ -583,7 +609,8 @@ s_more: .byte "... ",0
 ; err_a / err_b, \4 = the operator err_op, \5 = the number err_n, \6 =
 ; the number in err_b (a message with \6 has no \3), \7 = repr(err_b),
 ; \8 = the name with index err_n. (A message in $FC, #13: through
-; ts_raise_fc_l, seam.s, which says so in ts_mbank.)
+; ts_raise_fc_l, seam.s, which says so in ts_mbank; one in $FD, an
+; ed_*, through ts_raise_fd_l, T6a-0.)
 ; Entry A16 I16 (I16 needed: X is the message). Never returns.
 ts_raise:
         MX16
@@ -631,7 +658,10 @@ ts_raise_m:
         sta f:ex_arg+2
 @l:     lda f:ts_mbank          ; (one reader per bank, chosen once: a
         cmp #$00FE              ; caught raise's whole cost is here, #37)
-        bne @lfc
+        beq @lfe
+        cmp #$00FD
+        beq @lfd
+        bra @lfc
 @lfe:   lda a:0,x
         and #$00FF
         beq @end
@@ -652,6 +682,16 @@ ts_raise_m:
 @cfc:   jsr ts_putc
 @nfc:   inx
         bra @lfc
+@lfd:   lda f:$FD0000,x
+        and #$00FF
+        beq @end
+        cmp #9
+        bcs @cfd
+        jsr @sub
+        bra @nfd
+@cfd:   jsr ts_putc
+@nfd:   inx
+        bra @lfd
 @end:   jmp ts_err_end
 @sub:   phx
         asl a
@@ -746,6 +786,15 @@ ts_clear_native:
         sta f:dn_opq+2          ; (BINARY's re-run: #41)
         sta f:dn_opq+6
         sta f:ht_noeq           ; (<ht>'s put and delete: U14)
+        sta f:gl_nob            ; (a module's new key: U3c)
+        sta f:cp_gd             ; (a compile's module: T6a U2)
+        sta f:cp_gd+2
+        lda f:pd_on             ; (the disk's motor, if a read was left:
+        and #$00FF              ; bridge.s pd_off, T6a U5 #5.2)
+        cmp #PD_ON
+        bne @motor
+        jsl BR_PDOFF
+@motor: lda #$0000
         stz cap_n
         lda #$FFFF              ; no builder (hash.s)
         sta f:ht_hbase
@@ -882,6 +931,8 @@ ex_cname:
         .word exn_memory & $FFFF, exn_kbint & $FFFF, exn_syntax & $FFFF
         .word exn_indent & $FFFF, exn_eof & $FFFF, exn_os & $FFFF
         .word exn_timeout & $FFFF, exn_system & $FFFF, exn_genexit & $FFFF
+        .word exn_fnf & $FFFF, exn_import & $FFFF, exn_modnf & $FFFF
+        .word exn_tab & $FFFF
         .assert * - ex_cname = EX_N * 2, "an exception class without a name"
 ex_parent:
         .byte $FF, EX_BASE, EX_EXCEPTION, EX_ARITH, EX_ARITH, EX_EXCEPTION
@@ -889,7 +940,7 @@ ex_parent:
         .byte EX_NAME, EX_EXCEPTION, EX_EXCEPTION, EX_RUNTIME, EX_RUNTIME
         .byte EX_EXCEPTION, EX_EXCEPTION, EX_EXCEPTION, EX_BASE, EX_EXCEPTION
         .byte EX_SYNTAX, EX_EXCEPTION, EX_EXCEPTION, EX_OS, EX_EXCEPTION
-        .byte EX_BASE
+        .byte EX_BASE, EX_OS, EX_EXCEPTION, EX_IMPORT, EX_INDENT
         .assert * - ex_parent = EX_N, "an exception class without its base"
         .assert EX_GENEXIT = 26 && EX_SYSTEM = 25 && EX_TIMEOUT = 24, "ex_parent's order"
 exn_base: .byte "BaseException",0
@@ -919,16 +970,16 @@ exn_os: .byte "OSError",0
 exn_timeout: .byte "TimeoutError",0
 exn_system: .byte "SystemError",0
 exn_genexit: .byte "GeneratorExit",0
+exn_fnf: .byte "FileNotFoundError",0
+exn_import: .byte "ImportError",0
+exn_modnf: .byte "ModuleNotFoundError",0
+exn_tab: .byte "TabError",0
 ; ...and the attribute names they have (EA_*)
 ea_names: .byte 4,"args", 5,"value", 11,"__context__", 9,"__cause__"
         .byte 13,"__traceback__", 20,"__suppress_context__"
 s_module: .byte "<module>",0     ; (module code's name: pause.s)
 
 e_nesting: .byte "SyntaxError: functions nest more than 52 deep (Threadsnake's limit)",0
-e_yieldlist: .byte "SyntaxError: 'yield' inside list comprehension",0
-e_yieldset: .byte "SyntaxError: 'yield' inside set comprehension",0
-e_yielddict: .byte "SyntaxError: 'yield' inside dict comprehension",0
-e_yieldgen: .byte "SyntaxError: 'yield' inside generator expression",0
 e_notcallable: .byte "TypeError: '",2,"' object is not callable",0
 e_zdiv: .byte "ZeroDivisionError: integer division or modulo by zero",0
 e_zmod: .byte "ZeroDivisionError: integer modulo by zero",0
