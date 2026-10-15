@@ -161,6 +161,9 @@ pub struct Iwm {
     last_pos: Option<usize>,
     write_pos: usize,
     now: u64,
+    /// Nibbles written to a disk (or tried, onto a protected one): the
+    /// read-only readers' promise made testable (Threadsnake T6a U11b).
+    pub nibbles_written: u64,
 }
 
 impl Iwm {
@@ -225,6 +228,7 @@ impl Iwm {
     }
 
     fn write_nibble(&mut self, v: u8) {
+        self.nibbles_written += 1;
         let pos = self.write_pos;
         let wp = if self.sel35 {
             self.drives35[self.drive2 as usize].disk.as_ref().is_none_or(|d| d.write_protect)

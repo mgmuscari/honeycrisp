@@ -75,6 +75,10 @@ fn iigs(src: &str, disk: Option<&[u8]>, frames: u64, torture: bool) -> Result<(S
     }
     r.load_program(src)?;
     let out = r.exec("run()", frames)?;
+    // (T6a U11b, reviewer #39: the reader writes nothing, ever)
+    if r.m.sys.iwm.nibbles_written != 0 {
+        return Err(format!("{} nibbles written to the disk", r.m.sys.iwm.nibbles_written));
+    }
     Ok((out.text, out.frames))
 }
 
@@ -804,6 +808,7 @@ fn read_on(img: &[u8], path: &str, budget: u64) -> String {
     r.insert_disk(img).unwrap();
     let out = r.exec(&format!("print(open({path:?}).read(), end='')"), budget).unwrap().text;
     assert!(!r.m.sys.iwm.motor_on(), "the motor is off after open({path:?}): {out}");
+    assert_eq!(r.m.sys.iwm.nibbles_written, 0, "nothing written by open({path:?})");
     out
 }
 
@@ -974,4 +979,64 @@ fn a_leading_slash_is_the_disks_root_and_never_its_volume() {
     let mut r = Repl::boot().unwrap();
     r.insert_disk(&img).unwrap();
     assert_eq!(r.exec("import pkg.mod; print(pkg.mod.X, pkg.mod.__file__)", 3000).unwrap().text, "pkg.mod /pkg/mod.py\n");
+}
+
+/// T6a U11b (reviewer #38, lead #39): the reader never writes to a
+/// floppy. Its mode-register write is a data write while the motor runs,
+/// so with the motor started by a program (`poke(0xC0E9, 0)`) open() must
+/// first stop it: not one nibble of the disk changes, and the read works.
+#[test]
+fn a_read_with_the_motor_already_running_writes_nothing() {
+    use honeycrisp::prodos::{build, Node, BLOCKS_140K};
+    let img = build(&[Node::File("data.txt".into(), b"hello\n".to_vec())], "RO", BLOCKS_140K).unwrap();
+    for setup in ["poke(0xC0E9, 0)", "poke(0xC0E9, 0); poke(0xC0EA, 0)"] {
+        let mut r = Repl::boot().unwrap();
+        r.insert_disk(&img).unwrap();
+        let before = r.m.sys.iwm.disks[0].as_ref().unwrap().tracks.clone();
+        r.exec(setup, 100).unwrap();
+        assert!(r.m.sys.iwm.motor_on(), "{setup}: the motor runs");
+        let out = r.exec("print(open('data.txt').read(), end='')", 4000).unwrap();
+        assert_eq!(out.text, "hello\n", "{setup}");
+        let after = &r.m.sys.iwm.disks[0].as_ref().unwrap().tracks;
+        for (t, (a, b)) in before.iter().zip(after).enumerate() {
+            assert!(a == b, "{setup}: track {t} was written");
+        }
+        assert_eq!(r.m.sys.iwm.nibbles_written, 0, "{setup}: no nibble written");
+        assert!(!r.m.sys.iwm.motor_on(), "{setup}: the motor is off after");
+    }
+}
+
+/// T6a U11b (#38, #39): a reset in the middle of a read leaves no stale
+/// disk state behind: ts_init forgets the motor (pd_on) and the head
+/// (pd_ht), so the next open() starts the motor itself.
+#[test]
+fn a_reset_mid_read_leaves_the_next_open_working() {
+    use honeycrisp::prodos::{build, Node, BLOCKS_140K};
+    let text: Vec<u8> = (0..20_000).map(|i| if i % 50 == 49 { b'\n' } else { b'a' + (i % 26) as u8 }).collect();
+    let img = build(&[Node::File("big.txt".into(), text), Node::File("data.txt".into(), b"hello\n".to_vec())], "RST", BLOCKS_140K).unwrap();
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk(&img).unwrap();
+    r.type_line("t = open('big.txt').read()");
+    r.frames(200);
+    assert!(r.m.sys.iwm.motor_on(), "mid-read");
+    r.m.reset();
+    let mut back = false;
+    for _ in 0..600 {
+        r.m.run_frame();
+        if honeycrisp::threadsnake::screen(&r.m).iter().any(|l| l.starts_with(">>>")) {
+            back = true;
+            break;
+        }
+    }
+    assert!(back, "back at >>>");
+    r.frames(2);
+    r.m.sys.write(honeycrisp::rom::TS_FLAGS as u32, honeycrisp::rom::TS_SERIAL);
+    r.sync();
+    assert_eq!(r.exec("print(open('data.txt').read(), end='')", 4000).unwrap().text, "hello\n");
+    // A head position that is wrong (power-on garbage) finds the right
+    // track again (the wrong-track recal), so ts_init needn't force one.
+    for ht in [30u8, 0x50, 0xFE] {
+        r.m.sys.write(0x00_6A10, ht);
+        assert_eq!(r.exec("print(open('data.txt').read(), end='')", 4000).unwrap().text, "hello\n", "pd_ht {ht:#x}");
+    }
 }

@@ -51,6 +51,10 @@ ts_init:
         jsr ts_puts
         jmp bi_monitor
 @ram:   jsr hp_init             ; (A: the RAM's banks)
+        M8                      ; the motor forgotten: a reset mid-read
+        lda #$00                ; turned it off (U11b, #38). pd_ht stays:
+        sta f:pd_on             ; the head is where it was, and a stale
+        M16                     ; one meets the wrong track and recals
         lda #$0001              ; (classes.s: every class's CL_HASP stale)
         sta f:cl_epoch
         lda #RH_MAGIC           ; an empty line history (bridge.s getlnh)

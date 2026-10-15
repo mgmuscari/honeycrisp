@@ -459,10 +459,12 @@ rh_keep:
 ; path): KILL and Ctrl-C are polled (vm_poll), and prodos.s polls before
 ; each block, so one block's time is how long a stop waits. The budget
 ; is RWTS's patience (#23: worn real disks), and Ctrl-C between blocks
-; makes it cheap. Its worst case, counted: two recals and seeks (1 s)
-; and PD_FIELDS address fields (15 revolutions, 3 s). Measured: open() on
-; a disk whose first block is all bad checksums takes 246 frames, a good
-; disk's open() of two blocks 73, so the failing block about 3 s. Each wait
+; makes it cheap. Its worst case: two recals and seeks, and PD_FIELDS
+; address fields (15 revolutions, 3 s). Measured: open() on a disk whose
+; first block is all bad checksums takes 246 frames, a good disk's open()
+; of two blocks 73, so the failing block about 3 s; a head on the wrong
+; track (one recal and its seeks) adds about 70 frames (U11b). The
+; 1 s "two recals" this said before U11b was never measured. Each wait
 ; for a byte (the nibble loops, find_data's) trusts a spinning drive to
 ; keep latching them, as RWTS does.
 ; Emulation mode, A8 X8, D = 0, DBR = 0.
@@ -485,6 +487,8 @@ pd_rc    = $6A1C            ; the block's recals so far
 PD_TRIES = 16               ; (bad checksums, the block's: RWTS's patience)
 PD_FIELDS = 240             ; (15 revolutions' worth: the block's)
 PD_RECALS = 2               ; (wrong tracks found again, the block's)
+PD_STOPS = 5                ; a running motor's stop: 5 waits of 0.33 s
+                            ; (its timer's second, and half again)
 PD_POLLS = 140              ; the address search's budget: 140 * 256 polls
                             ; of the data register (two revolutions and more)
         .assert rh_ag + 2 <= pd_ht && pd_rc < pd_aux && pd_aux + 86 <= PD_BUF, "the disk's state in bank 0"
@@ -498,11 +502,34 @@ rdblk:  php
         lda pd_on
         cmp #PD_ON
         beq @on
-        lda $C08D,x             ; IWM mode: the motor-off timer off (Q6H,
+        lda $C08D,x             ; the status first (Q6H, Q7L): with the
+        lda $C08E,x             ; motor running, the mode write below is
+        and #$20                ; a data write onto the track under the
+        beq @mode               ; head (U11b, #38, #39)
+        lda $C088,x             ; so off first (a program's poke, the
+        lda #PD_STOPS           ; timer's second), and wait until the
+        sta pd_try              ; status says so
+@stop:  lda #$FF                ; (wait: X, Y gone)
+        jsr wait
+        ldx #$60
+        lda $C08E,x
+        and #$20
+        beq @mode
+        dec pd_try
+        bne @stop
+        lda #$27                ; (it never stops: EIO, nothing written)
+        brl @out
+@mode:  lda $C08D,x             ; IWM mode: the motor-off timer off (Q6H,
         lda #$04                ; Q7H, a write with the motor off)
         sta $C08F,x
-        lda $C08E,x             ; (Q7L)
-        lda $C08C,x             ; (Q6L)
+        lda $C08E,x             ; (Q7L: the status, the mode confirmed)
+        and #$3F
+        cmp #$04
+        beq @mok
+        lda $C08C,x
+        lda #$27
+        brl @out
+@mok:   lda $C08C,x             ; (Q6L)
         lda $C08A,x             ; drive 1
         lda $C089,x             ; motor on
         lda #PD_ON

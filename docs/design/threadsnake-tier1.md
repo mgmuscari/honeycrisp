@@ -3699,6 +3699,40 @@ names it would need 64K of its own until module dicts replace it.
       - Both are for the lead.
     - **ROM:** `$FE` 58,233 (T6a-0 53,192), `$FD` 39,764 (38,284), `$FC`
       62,880 (61,277: 2.6K left), `$FF` 7,795 of 49,408.
+- **U11b. The reader never writes to a floppy** (reviewer #38, lead
+  #39; merge-blocking).
+  - **The bug.** rdblk's cold path set the IWM mode with Q6H and a
+    store to Q7H. With the motor off that is a mode write; with it
+    running, it is a data write onto the track under the head. The
+    cold path ran whenever pd_on was clear: after a program's
+    `poke(0xC0E9, 0)`, or within the motor's one-second timer.
+  - **The fix.** rdblk reads the status first. If the motor runs, it
+    turns it off (`$C088`) and polls until the status says so, at most
+    PD_STOPS × 0.33 s (1.6 s), then EIO. Only then does it write the
+    mode, and it confirms the mode from the status (EIO if not).
+  - **ts_init clears pd_on,** so a reset mid-read can't leave the warm
+    path believing the motor runs. Without it, the next open() was a
+    false FileNotFoundError.
+  - **pd_ht is not set to $FF, against #39's text.** Measured: forcing
+    a recal on the first read after boot took `import m` from 136 to
+    327 frames. A reset doesn't move the head, so pd_ht stays right;
+    a wrong value meets the wrong track and recals (U5b). The pin
+    pokes three wrong values and reads.
+  - **Measured:** open() with the motor already running takes 219
+    frames, against 114 (the timer's second and a spin-up). A head on
+    the wrong track adds about 70 frames. The bridge's old "two recals
+    (1 s)" was never measured, and the comment now says so.
+  - **RED:** `a_read_with_the_motor_already_running_writes_nothing`
+    (track 0 written) and `a_reset_mid_read_leaves_the_next_open_working`
+    (FileNotFoundError). The stale-pd_ht lines passed before as well.
+  - **The promise made testable (reviewer #39):** the emulator's IWM
+    counts nibbles written (`nibbles_written`). The oracle fails any
+    libs/ case, and any `read_on` disk pin (the fuzz and corrupt-disk
+    cases among them), that writes one.
+  - **Pins against reviewer #39's withdrawal of the stale pd_on:**
+    seeding $A5 at power-on doesn't reproduce it, but a reset in the
+    middle of a read does. The reset pin was RED at fd18748.
+  - **ROM:** `$FE` +8, the bridge +62 (its free span `$F53C-$FB2E`).
 - **The close.** `docs/reviews/threadsnake-t6a.md`, with the mailbox
   beside it. Merging waits for Maddy.
 

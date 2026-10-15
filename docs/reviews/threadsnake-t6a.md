@@ -8,7 +8,7 @@ Branch `feature/threadsnake-t6a`, from main at 2b309f5 (T5 merged),
 
 ## Outcome
 
-T6a is built, one commit per unit:
+T6a is built, one commit per unit (U11b, from #39, after the milestone):
 - the plan (97a3f23) and T6a-0;
 - U1, U1b, U2, U3b, U3c, U3d;
 - U4, U4b;
@@ -16,7 +16,7 @@ T6a is built, one commit per unit:
 - U6, U6b;
 - U7, U7b;
 - U8, U8b, U8c;
-- U9, U10, U11.
+- U9, U10, U11, U11b.
 
 The mailbox added U1b, U3b-U3d, U4b, U5b, U6b, U7b, U8b and U8c. Merge
 waits for Maddy.
@@ -161,6 +161,13 @@ These findings changed what shipped:
   (a Disk II can't tell when a disk is swapped).
 - **Paths (#33, U8c):** a leading `/` is the disk's root, and a volume's
   name is never part of a path.
+- **The reader never writes to a floppy (#38, #39, U11b), merge-blocking.**
+  rdblk's mode write was a data write when the motor was already
+  running (for example after `poke(0xC0E9, 0)`). It now stops the motor
+  first (bounded, then EIO) and confirms the mode, and ts_init clears
+  pd_on. pd_ht is kept rather than forced to $FF, because a forced recal
+  measured 136 → 327 frames on the first import and a wrong head
+  already recals. The image is byte-identical before and after.
 
 Found by the work itself:
 - An unaligned NAMESTR read as an int (U5).
