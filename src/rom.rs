@@ -545,7 +545,7 @@ mod tests {
             ("gl_find", "a module's dict by a name: HTN_STR, strs by their bytes, no __eq__ (T6a U2)"),
             ("mo_setattr", "the same: a module's attribute, HTN_STR"),
             ("mo_delattr", "the same"),
-            ("md_new", "a new module's dict: its one str key, __name__"),
+            ("md_new", "a new module's dict: its two str keys, __name__ and __doc__"),
             ("md_newmain", "a new sys.modules: its one str key, '__main__'"),
             ("ts_setattr", "an instance's __dict__: str keys; a key put through __dict__ meets one only on a hash collision, then loud (U14: re-read)"),
             ("ts_delattr", "the same"),

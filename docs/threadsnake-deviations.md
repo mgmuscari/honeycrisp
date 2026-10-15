@@ -76,10 +76,12 @@ iterates in CPython's order. Strs, tuples and frozensets hash by
 CPython's rules (equal values hash equal) but not to its numbers, so
 `hash((1, 2))` is another number and a set of them iterates in another
 order (CPython's str order changes from run to run anyway). The corpus
-prints such sets through `sorted()`.
+prints such sets through `sorted()`. That includes the empty str:
+CPython's `hash('')` is 0 in every process, and Threadsnake's isn't.
 
-Pinned by `tests/threadsnake/set_order_tuples.py` and
-`tests/threadsnake/hash_numbers.py`.
+Pinned by `tests/threadsnake/set_order_tuples.py`,
+`tests/threadsnake/hash_numbers.py` and
+`tests/threadsnake/hash_empty_dev.py`.
 
 ## Containers nest a few hundred deep
 
@@ -433,7 +435,8 @@ differs:
   else yet. `math` has the integer functions (`gcd`, `lcm`, `isqrt`,
   `factorial`, `comb`, `perm`, `prod`), not the float ones or `pi` (no
   floats yet). `string` has the constants and `capwords`, not
-  `Formatter` or `Template`. All three print as `(built-in)`. Pinned by
+  `Formatter` or `Template`. All three print as `(built-in)`, and their
+  `__doc__` is None. Pinned by
   `tests/threadsnake/modules_builtin_dev.py`.
 - `sys` and `math` are found before `sys.path`, so a `math.py` on the
   disk doesn't shadow `math`. On CPython builds that keep math in

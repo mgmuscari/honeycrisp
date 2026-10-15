@@ -3619,6 +3619,78 @@ names it would need 64K of its own until module dicts replace it.
   - The bench set against T6a-0, with its numbers in the commit and
     the close. Boot too.
   - The deviations doc, every T6a section pinned.
+  - **As built:**
+    - **`libs/bisect`:** CPython 3.13.15's `Lib/bisect.py`, byte for
+      byte. Its main.py covers:
+      - `bisect_left`, `bisect_right` and `bisect.bisect` at every
+        boundary;
+      - `lo`/`hi` by position and keyword;
+      - `insort_left` and `insort` building a list;
+      - `key=` on records, with insort on both sides;
+      - the docs' `grade()`;
+      - both `lo must be non-negative` ValueErrors;
+      - the module's public names and its `__doc__`.
+
+      It matches CPython, normal and torture.
+    - **`libs/twomod_pkg`:** a `shapes` package.
+      - Its `__init__` keeps a registry, filled by a decorator its
+        modules import from the package while it is still running.
+      - It takes `flat`'s classes with `from shapes.flat import *` and
+        `__all__`, and `solid`'s Cube with `from`.
+      - It covers super(), `__lt__` and sorted(), class attributes, a
+        hidden `_Hidden`, `__module__` per module, and the package's
+        `__doc__`. It matches CPython.
+    - **Found by the milestone:** a module had no `__doc__`.
+      - Every module's dict now starts with `__doc__` None (md_new).
+      - A program's or module's first statement, a str alone, becomes
+        `__doc__`, as a class's does (cp_isdoc). The REPL's is an echo,
+        as CPython's.
+      - Pin: `module_doc.py`. The built-ins' None `__doc__` is a
+        deviation line (`modules_builtin_dev.py`).
+    - **Also in:** the verifier's classof3 (#36v), as
+      `class_class_bound.py`.
+      - `C.__class__` is type even when C's body binds `__class__`.
+      - An instance's is what its class binds, else its class.
+      - At U10 the two were the other way round.
+    - **`hash('')` isn't 0** (CPython's is, in every process): a line
+      in the str-hash deviation and `hash_empty_dev.py` (the U3c note).
+    - **The bench, T6a-0 (846edab) against U11, in frames:**
+
+      | | T6a-0 | U11 | change | allowed |
+      |---|---|---|---|---|
+      | while | 323 | 325 | +0.6% | +10% |
+      | for | 132 | 135 | +2.3% | +10% |
+      | call | 164 | 176 | +7.3% | +10% |
+      | call_kw | 242 | 258 | +6.6% | +10% |
+      | gl_read | 281 | 281 | 0 | +10% |
+      | gl_builtin | 319 | 315 | -1.3% | +10% |
+      | append | 188 | 189 | +0.5% | +3% |
+      | lower_split | 214 | 214 | 0 | +3% |
+      | split | 164 | 165 | +0.6% | +3% |
+      | dict_get | 176 | 176 | 0 | +3% |
+      | sorted | 227 | 227 | 0 | +3% |
+      | iters | 318 | 319 | +0.3% | +3% |
+      | sorted_key | 636 | 636 | 0 | +3% |
+      | raise_keyerror | 214 | 216 | +0.9% | +3% |
+      | **raise_hasattr** | 80 | 83 | **+3.75%** | +3% |
+      | fmt_bench | 167 | 168 | +0.6% | +3% |
+      | fstr_bench | 138 | 139 | +0.7% | +3% |
+      | **boot** | 56 | 59 | **+3** | +2 |
+
+    - **Two lines over, said plainly:**
+      - **raise_hasattr is 0.75% over its +3% line.** It is a top-level
+        loop like `for` (`for i in range(1000): hasattr(o, 'nope')`),
+        and the profile puts the growth in exactly what #15 moved `for`
+        and `call_kw` to the +10% class for: STORE_GLOBAL and
+        LOAD_GLOBAL on the cache's hit path. hasattr's name now also
+        hashes its bytes (hs_bytes) in the U1 name table.
+      - **Boot is one frame over its +2.** It has been 59 since U1b,
+        reported by the verifier at each unit and not ruled on. The
+        name table on two banks (U1: nm_hash, nm_init's 4,096 buckets)
+        is the growth.
+      - Both are for the lead.
+    - **ROM:** `$FE` 58,233 (T6a-0 53,192), `$FD` 39,764 (38,284), `$FC`
+      62,880 (61,277: 2.6K left), `$FF` 7,795 of 49,408.
 - **The close.** `docs/reviews/threadsnake-t6a.md`, with the mailbox
   beside it. Merging waits for Maddy.
 

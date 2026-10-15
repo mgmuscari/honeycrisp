@@ -106,7 +106,7 @@ cp_compile:
         jsr lx_next
         lda cu_kind             ; eval: one expression list, returned
         cmp #CU_EVAL
-        bne @stmts
+        bne @prog
 @nl:    lda tk                  ; (blank lines around it)
         cmp #T_NEWLINE
         bne @ev
@@ -142,6 +142,12 @@ cp_compile:
         lda #-1
         jsr cp_stack
         bra @fin
+@prog:  cmp #CU_MODULE          ; a program's or a module's first
+        bne @stmts              ; statement, a str alone: its __doc__ (T6a
+        lda #$0000              ; U11; the REPL's is an echo, as CPython's)
+        sta f:cp_doclv
+        lda cu_code
+        sta f:cp_docat
 @stmts: lda tk
         cmp #T_EOF
         beq @end
@@ -1721,6 +1727,8 @@ cp_isdoc:
         jsr cp_cleandoc         ; (3.13's: its lines' common indent goes)
         lda cu_kind
         cmp #CU_CLASS
+        beq @cls
+        cmp #CU_MODULE          ; (a module's: __doc__ = it, as a class's)
         beq @cls
         lda f:cp_lvl            ; a function's: noted
         asl a

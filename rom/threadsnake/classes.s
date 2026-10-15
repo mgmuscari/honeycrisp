@@ -1558,20 +1558,20 @@ cl_getattr:
         lda [t0],y
         sta r0+2
         rts
-@mro:   jsr cl_find
-        bcc @nf
-        jmp cl_classdesc
-@nf:
-        lda f:cn_first          ; __class__: type, as a builtin type's
-        clc                     ; (T6a U10)
-        adc #CN_CLASS
+@mro:   lda f:cn_first          ; __class__: type, as a builtin type's,
+        clc                     ; even when its body binds one (type's
+        adc #CN_CLASS           ; is a data descriptor: T6a U10, U11)
         cmp err_name
         bne @nc
         lda #C_BUILTIN+4*BI_TYPE
         sta r0
         stz r0+2
         rts
-@nc:    lda f:cn_first          ; mro(): prelude.s <mro>, bound to it
+@nc:    jsr cl_find
+        bcc @nf
+        jmp cl_classdesc
+@nf:
+        lda f:cn_first          ; mro(): prelude.s <mro>, bound to it
         clc
         adc #CN_MROF
         cmp err_name
@@ -2445,7 +2445,26 @@ cl_method:
         adc #CN_CLASS
         cmp err_name
         bne @ncls
-        ldy #IN_CLASS           ; __class__
+        lda t0+2                ; __class__: one its class binds, else
+        pha                     ; its class (object's descriptor: T6a
+        lda t0                  ; U11)
+        pha
+        ldy #IN_CLASS+2
+        lda [t0],y
+        tax
+        ldy #IN_CLASS
+        lda [t0],y
+        sta t0
+        stx t0+2
+        jsr cl_find
+        pla
+        sta t0
+        pla
+        sta t0+2
+        bcc @icls
+        clc
+        rts
+@icls:  ldy #IN_CLASS
         bra @fld
 @ncls:  inc a                   ; __dict__ (CN_DICT = CN_CLASS + 1)
         cmp err_name

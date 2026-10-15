@@ -641,6 +641,18 @@ md_new: lda t1+2
         lda 3,s
         sta t1+2
         jsr ht_add_h
+        lda f:cn_first          ; dict['__doc__'] = None, until a docstring
+        clc                     ; (the compiler's, T6a U11)
+        adc #CN_DOC
+        pha
+        jsr gl_key
+        pla
+        jsr gl_keystr
+        jsr md_held
+        lda #C_NONE
+        sta t1
+        stz t1+2
+        jsr ht_add_h
         lda #MO_SIZE
         ldx #TY_MODULE
         jsr ts_alloc
