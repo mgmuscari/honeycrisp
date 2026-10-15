@@ -938,7 +938,7 @@ KW_DEL     = 30
 KW_YIELD   = 31
 KW_NONLOCAL = 32
 KW_N       = 35             ; every Python keyword is reserved
-BI_N       = 98             ; builtins, named after the keywords
+BI_N       = 99             ; builtins, named after the keywords
 ; builtins that are also types (isinstance, <class '...'>)
 BI_PRINT   = 0              ; (U9: its restart record)
 BI_STR     = 2
@@ -1011,6 +1011,7 @@ BI_NEWMOD  = 94
 BI_COMPMOD = 95
 BI_MODREADY = 96
 BI_INITING = 97
+BI_BISRC   = 98             ; (U8: a built-in module's source)
 C_TYPEX    = $0800          ; any other type (NoneType, function, an
                             ; iterator's...) is C_TYPEX + 4 * its TX_* code
 C_EXC      = $0A00          ; exception class k (exc.s EX_*) is C_EXC + 4k

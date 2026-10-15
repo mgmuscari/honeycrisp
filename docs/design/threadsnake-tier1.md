@@ -3459,6 +3459,42 @@ names it would need 64K of its own until module dicts replace it.
     math import gcd`, `import string as s`, and `sys.modules` holding
     them.
   - ROM: `$FD` +2.0K (source), `$FE` +40.
+  - **As built:**
+    - **The sources are in `$FF`** (prodos.s `bm_sys`, `bm_math`,
+      `bm_string`, #6.4), not `$FD`.
+    - **How they load.** `<bisrc>(name)` gives a built-in's number.
+      `<compmod>` compiles that number's ROM source with
+      TSF_PRELUDE|TSF_DRIVER: `<names>` are names, and the frames are
+      hidden as CPython's C modules have none. A built-in has no
+      `__file__` and prints as `(built-in)`.
+    - **Search order, as CPython's:** `sys` and `math` come before
+      sys.path, as built-ins do. `string` comes after it, as a stdlib
+      file does, so a `string.py` on the disk shadows it.
+    - **The importer reads `sys.path` each time,** from the sys
+      module's own attribute once sys is imported, so rebinding it
+      works (`libs/sys_path`).
+    - **`from sys import x`** is `(unknown location)`, as CPython's.
+    - **math:**
+      - `gcd`, `lcm`, `isqrt`, `factorial`, `comb`, `perm`, `prod`,
+        with CPython's errors and argument-count words.
+      - `comb` divides by the gcd at each step, so no intermediate
+        passes 31 bits unless the result does.
+      - `isqrt` is Newton's method from at most 32,768.
+    - **sys** has `modules`, `path` and `version`.
+    - **string** has its nine constants and `capwords`.
+  - **Found here (U6's):** `getattr(m, '__file__', d)` returned the
+    default whenever no program had spelled `__file__` as a name. A
+    module's dict keys from ROM strs (`__file__`, `__path__`) are never
+    interned, and ga_rt's fallback for a never-interned name read a
+    class's or an instance's dict but not a module's. Fixed with
+    `mo_haskey` (by bytes) and pinned in libs/class_module. It surfaced
+    because `<import>` now reads `__file__` through getattr.
+  - **RED:** `modules_builtin.py` and `modules_builtin_dev.py`
+    (ModuleNotFoundError at U7). `libs/sys_path` and the class_module
+    getattr line went in with their code.
+  - **ROM:** `$FE` +224, `$FC` +12, `$FF` 7,840 (+2,933 of source and
+    the importer's). Rebased onto U7b, whose package-first order it
+    keeps, with `pkg` cleared when the `string` fallback is taken.
 - **U9. Constant dedup as a hash (T1 #50).**
   - Measure first. A 1,000-term line and a 1,000-item display, frames
     per item at 250, 500 and 1,000, show whether `cp_add_const`'s

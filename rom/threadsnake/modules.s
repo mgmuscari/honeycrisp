@@ -822,6 +822,36 @@ mo_dict:
         sta t3+2
         rts
 
+; Carry set when the module t0's dict has the str t1 as a key, by its
+; bytes (classes.s ga_rt: a name never interned, as '__file__' is until a
+; program spells it; T6a U8). t0, t1 kept.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+mo_haskey:
+        jsr mo_dict
+        lda t1+2
+        pha
+        lda t1
+        pha
+        lda t0+2
+        pha
+        lda t0
+        pha
+        lda t1
+        sta t0
+        lda t1+2
+        sta t0+2
+        jsr md_strkey
+        jsr gl_find
+        pla
+        sta t0
+        pla
+        sta t0+2
+        pla
+        sta t1
+        pla
+        sta t1+2
+        rts
+
 ; m.name = v: t0 = the module, t1 = v (both rooted by the caller), name
 ; err_name: into its dict.
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
@@ -1747,12 +1777,18 @@ bi_newmod:
         iny
         lda #$0000
         sta [p0],y
-        lda #s_file & $FFFF     ; dict['__file__'] = file
+        lda t1+2                ; dict['__file__'] = file (a built-in has
+        bne @file               ; none: U8)
+        lda t1
+        cmp #C_NONE
+        beq @nfile
+@file:  lda #s_file & $FFFF
         sta t0
         lda #^s_file
         sta t0+2
         jsr md_strkey
         jsr md_putstr
+@nfile:
         ldy #10                 ; a package: dict['__path__'] = [pkg] (U7)
         lda [bi_args],y
         beq @npkg
@@ -1832,6 +1868,9 @@ bi_compmod:
         sta f:cp_gd+2
         jsr bi_arg0             ; its source
         lda t0
+        lsr a
+        bcs @bi
+        lda t0
         clc
         adc #6
         sta p1
@@ -1840,6 +1879,73 @@ bi_compmod:
         lda #CU_MODULE
         jsl cp_compile_l
         jmp p0_r0
+@bi:    asl a                   ; a built-in's: its number (<bisrc>), its
+        tax                     ; source in $FF compiled as the driver's
+        lda f:bm_tab,x          ; is (its <names> names, its frames
+        sta p1                  ; hidden, as CPython's C modules have
+        lda #^bm_tab            ; none: U8)
+        sta p1+2
+        lda ts_flags
+        ora #TSF_PRELUDE|TSF_DRIVER
+        sta ts_flags
+        lda #CU_MODULE
+        jsl cp_compile_l
+        lda ts_flags
+        and #$FFFF-TSF_PRELUDE-TSF_DRIVER
+        sta ts_flags
+        jmp p0_r0
+
+; <bisrc>(name): the number of the built-in module named name (prodos.s
+; bm_names: 0 sys, 1 math, which the importer takes before sys.path; 2
+; string, after it), or None (U8).
+bi_bisrc:
+        ldx #1
+        ldy #1
+        jsr bi_nargs
+        jsr bi_arg0
+        jsr str_t0              ; (p2: it)
+        bcc @none
+        stz m1                  ; m1: which
+        ldx #$0000
+@n:     lda f:bm_names,x        ; its length (0: no more)
+        and #$00FF
+        beq @none
+        sta m0
+        ldy #4
+        lda [p2],y
+        cmp m0
+        bne @next
+        phx
+        ldy #6
+@c:     inx
+        lda f:bm_names,x
+        eor [p2],y
+        and #$00FF
+        bne @ne
+        iny
+        dec m0
+        bne @c
+        plx
+        lda m1                  ; (an int)
+        asl a
+        ora #$0001
+        sta r0
+        stz r0+2
+        rts
+@ne:    plx
+        lda f:bm_names,x
+        and #$00FF
+        sta m0
+@next:  txa                     ; (past it)
+        sec
+        adc m0
+        tax
+        inc m1
+        bra @n
+@none:  lda #C_NONE
+        sta r0
+        stz r0+2
+        rts
 
 ; <modready>(m): its code has run. <initing>(m): has it not?
 bi_modready:

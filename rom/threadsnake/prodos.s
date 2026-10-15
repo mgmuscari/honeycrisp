@@ -762,24 +762,36 @@ gl_import:
         .byte "\t\tif m is None and full in mods:",10
         .byte "\t\t\traise ModuleNotFoundError('import of %s halted; None in sys.modules' % full, name=full)",10
         .byte "\t\tif m is None:",10
-        .byte "\t\t\tif parent is None:",10
-        .byte "\t\t\t\tdirs = <syspath>()",10
-        .byte "\t\t\telif hasattr(parent, '__path__'):",10
-        .byte "\t\t\t\tdirs = parent.__path__",10
-        .byte "\t\t\telse:",10
-        .byte "\t\t\t\traise ModuleNotFoundError('No module named %r; %r is not a package' % (full, parent.__name__), name=full)",10
         .byte "\t\t\tsrc = None",10
-        .byte "\t\t\tfor d in dirs:",10
-        .byte "\t\t\t\tp = d.rstrip('/') + '/' + parts[i]",10
-        .byte "\t\t\t\tf = p + '/__init__.py'",10
-        .byte "\t\t\t\tsrc = <tryread>(f)",10
-        .byte "\t\t\t\tpkg = p",10
-        .byte "\t\t\t\tif src is None:",10
-        .byte "\t\t\t\t\tf = p + '.py'",10
+        .byte "\t\t\tf = None",10
+        .byte "\t\t\tpkg = None",10
+        .byte "\t\t\tb = None if parent else <bisrc>(full)",10
+        .byte "\t\t\tif b is not None and b < 2:",10
+        .byte "\t\t\t\tsrc = b",10
+        .byte "\t\t\telse:",10
+        .byte "\t\t\t\tif parent is None:",10
+        .byte "\t\t\t\t\tdirs = getattr(mods.get('sys'), 'path', None)",10
+        .byte "\t\t\t\t\tif dirs is None:",10
+        .byte "\t\t\t\t\t\tdirs = <syspath>()",10
+        .byte "\t\t\t\telif hasattr(parent, '__path__'):",10
+        .byte "\t\t\t\t\tdirs = parent.__path__",10
+        .byte "\t\t\t\telse:",10
+        .byte "\t\t\t\t\traise ModuleNotFoundError('No module named %r; %r is not a package' % (full, parent.__name__), name=full)",10
+        .byte "\t\t\t\tfor d in dirs:",10
+        .byte "\t\t\t\t\tp = d.rstrip('/') + '/' + parts[i]",10
+        .byte "\t\t\t\t\tf = p + '/__init__.py'",10
         .byte "\t\t\t\t\tsrc = <tryread>(f)",10
+        .byte "\t\t\t\t\tpkg = p",10
+        .byte "\t\t\t\t\tif src is None:",10
+        .byte "\t\t\t\t\t\tf = p + '.py'",10
+        .byte "\t\t\t\t\t\tsrc = <tryread>(f)",10
+        .byte "\t\t\t\t\t\tpkg = None",10
+        .byte "\t\t\t\t\tif src is not None:",10
+        .byte "\t\t\t\t\t\tbreak",10
+        .byte "\t\t\t\tif src is None and b is not None:",10
+        .byte "\t\t\t\t\tsrc = b",10
+        .byte "\t\t\t\t\tf = None",10
         .byte "\t\t\t\t\tpkg = None",10
-        .byte "\t\t\t\tif src is not None:",10
-        .byte "\t\t\t\t\tbreak",10
         .byte "\t\t\tif src is None:",10
         .byte "\t\t\t\traise ModuleNotFoundError('No module named %r' % full, name=full)",10
         .byte "\t\t\tm = <newmod>(full, f, pkg)",10
@@ -818,16 +830,138 @@ gl_import:
         .byte "\t\ttry:",10
         .byte "\t\t\tout.append(getattr(parent, n))",10
         .byte "\t\texcept AttributeError:",10
-        .byte "\t\t\tif <initing>(parent):",10   ; (3.13's two words: by
-        .byte "\t\t\t\tf = parent.__file__",10         ; whether its folder
-        .byte "\t\t\t\tp = <syspath>()",10              ; is sys.path[0])
+        .byte "\t\t\tf = getattr(parent, '__file__', None)",10
+        .byte "\t\t\tif <initing>(parent) and f is not None:",10
+        .byte "\t\t\t\tp = getattr(mods.get('sys'), 'path', None)",10
+        .byte "\t\t\t\tif p is None:",10
+        .byte "\t\t\t\t\tp = <syspath>()",10
         .byte "\t\t\t\tif p and f.rsplit('/', 1)[0].rstrip('/') == p[0].rstrip('/'):",10
         .byte "\t\t\t\t\traise ImportError('cannot import name %r from %r (consider renaming %r if it has the same name as a library you intended to import)' % (n, name, f), name=name, path=f) from None",10
         .byte "\t\t\t\traise ImportError('cannot import name %r from partially initialized module %r (most likely due to a circular import) (%s)' % (n, name, f), name=name, path=f) from None",10
-        .byte "\t\t\traise ImportError('cannot import name %r from %r (%s)' % (n, name, parent.__file__), name=name, path=parent.__file__) from None",10
+        .byte "\t\t\traise ImportError('cannot import name %r from %r (%s)' % (n, name, f or 'unknown location'), name=name, path=f) from None",10
         .byte "\tif mode == 3:",10
         .byte "\t\treturn parent",10
         .byte "\treturn tuple(out)",10
+        .byte 0
+
+
+; ---- the built-in modules (T6a U8) --------------------------------------------
+; sys, math and string: Python source compiled on the first import of each
+; into its own module (modules.s <bisrc>, <compmod>), as the driver's code
+; is (TSF_PRELUDE: <names> are names; TSF_DRIVER: hidden from pauses, as
+; CPython's C modules have no frames). Their names in bm_names' order.
+bm_names: .byte 3,"sys", 4,"math", 6,"string", 0
+bm_tab: .word bm_sys & $FFFF, bm_math & $FFFF, bm_string & $FFFF
+bm_sys:
+        .byte "modules = <sysmods>()",10
+        .byte "path = <syspath>()",10
+        .byte "version = '3.13 (Threadsnake)'",10
+        .byte 0
+bm_math:
+        .byte "def <ix>(n):",10
+        .byte "\tif type(n) is int:",10
+        .byte "\t\treturn n",10
+        .byte "\tif type(n) is bool:",10
+        .byte "\t\treturn int(n)",10
+        .byte "\tif hasattr(type(n), '__index__'):",10
+        .byte "\t\treturn n.__index__()",10
+        .byte "\traise TypeError(\"'%s' object cannot be interpreted as an integer\" % type(n).__name__)",10
+        .byte "def <g>(a, b):",10
+        .byte "\ta = abs(a)",10
+        .byte "\tb = abs(b)",10
+        .byte "\twhile b:",10
+        .byte "\t\ta, b = b, a % b",10
+        .byte "\treturn a",10
+        .byte "def gcd(*integers):",10
+        .byte "\tr = 0",10
+        .byte "\tfor n in integers:",10
+        .byte "\t\tr = <g>(r, <ix>(n))",10
+        .byte "\treturn r",10
+        .byte "def lcm(*integers):",10
+        .byte "\tr = 1",10
+        .byte "\tfor n in integers:",10
+        .byte "\t\tn = <ix>(n)",10
+        .byte "\t\tif r == 0 or n == 0:",10
+        .byte "\t\t\tr = 0",10
+        .byte "\t\telse:",10
+        .byte "\t\t\tr = abs(r // <g>(r, n) * n)",10
+        .byte "\treturn r",10
+        .byte "def isqrt(*a):",10
+        .byte "\tif len(a) != 1:",10
+        .byte "\t\traise TypeError('math.isqrt() takes exactly one argument (%d given)' % len(a))",10
+        .byte "\tn = <ix>(a[0])",10
+        .byte "\tif n < 0:",10
+        .byte "\t\traise ValueError('isqrt() argument must be nonnegative')",10
+        .byte "\tif n == 0:",10
+        .byte "\t\treturn 0",10
+        .byte "\tx = min(n, 32768)",10
+        .byte "\twhile True:",10
+        .byte "\t\ty = (x + n // x) // 2",10
+        .byte "\t\tif y >= x:",10
+        .byte "\t\t\treturn x",10
+        .byte "\t\tx = y",10
+        .byte "def factorial(*a):",10
+        .byte "\tif len(a) != 1:",10
+        .byte "\t\traise TypeError('math.factorial() takes exactly one argument (%d given)' % len(a))",10
+        .byte "\tn = <ix>(a[0])",10
+        .byte "\tif n < 0:",10
+        .byte "\t\traise ValueError('factorial() not defined for negative values')",10
+        .byte "\tr = 1",10
+        .byte "\tfor i in range(2, n + 1):",10
+        .byte "\t\tr *= i",10
+        .byte "\treturn r",10
+        .byte "def <nk>(n, k):",10
+        .byte "\tn = <ix>(n)",10
+        .byte "\tk = <ix>(k)",10
+        .byte "\tif n < 0:",10
+        .byte "\t\traise ValueError('n must be a non-negative integer')",10
+        .byte "\tif k < 0:",10
+        .byte "\t\traise ValueError('k must be a non-negative integer')",10
+        .byte "\treturn n, k",10
+        .byte "def comb(*a):",10
+        .byte "\tif len(a) != 2:",10
+        .byte "\t\traise TypeError('comb expected 2 arguments, got %d' % len(a))",10
+        .byte "\tn, k = <nk>(a[0], a[1])",10
+        .byte "\tif k > n:",10
+        .byte "\t\treturn 0",10
+        .byte "\tk = min(k, n - k)",10
+        .byte "\tc = 1",10
+        .byte "\tfor i in range(k):",10
+        .byte "\t\tg = <g>(c, i + 1)",10
+        .byte "\t\tc = c // g * ((n - i) // ((i + 1) // g))",10
+        .byte "\treturn c",10
+        .byte "def perm(*a):",10
+        .byte "\tif not a:",10
+        .byte "\t\traise TypeError('perm expected at least 1 argument, got 0')",10
+        .byte "\tif len(a) > 2:",10
+        .byte "\t\traise TypeError('perm expected at most 2 arguments, got %d' % len(a))",10
+        .byte "\tif len(a) == 1 or a[1] is None:",10
+        .byte "\t\treturn factorial(a[0])",10
+        .byte "\tn, k = <nk>(a[0], a[1])",10
+        .byte "\tif k > n:",10
+        .byte "\t\treturn 0",10
+        .byte "\tr = 1",10
+        .byte "\tfor i in range(n - k + 1, n + 1):",10
+        .byte "\t\tr *= i",10
+        .byte "\treturn r",10
+        .byte "def prod(iterable, *, start=1):",10
+        .byte "\tr = start",10
+        .byte "\tfor x in iterable:",10
+        .byte "\t\tr *= x",10
+        .byte "\treturn r",10
+        .byte 0
+bm_string:
+        .byte "whitespace = ' \\t\\n\\r\\x0b\\x0c'",10
+        .byte "ascii_lowercase = 'abcdefghijklmnopqrstuvwxyz'",10
+        .byte "ascii_uppercase = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'",10
+        .byte "ascii_letters = ascii_lowercase + ascii_uppercase",10
+        .byte "digits = '0123456789'",10
+        .byte "hexdigits = digits + 'abcdef' + 'ABCDEF'",10
+        .byte "octdigits = '01234567'",10
+        .byte "punctuation = '!\"#$%&' + \"'\" + '()*+,-./:;<=>?@[\\\\]^_`{|}~'",10
+        .byte "printable = digits + ascii_letters + punctuation + whitespace",10
+        .byte "def capwords(s, sep=None):",10
+        .byte "\treturn (sep or ' ').join([w.capitalize() for w in s.split(sep)])",10
         .byte 0
 
         .assert * <= $FFC100, "prodos.s runs into the slots' firmware space ($FF:C100, #3)"

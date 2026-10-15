@@ -436,6 +436,14 @@ differs:
 - A folder without `__init__.py` isn't a package: importing it, or
   anything in it, is ModuleNotFoundError, where CPython makes it a
   namespace package. Pinned by `tests/threadsnake/libs/nspkg_dev`.
+- `sys`, `math` and `string` are built in, Python source in the ROM
+  compiled on their first import. `sys` has `modules`, `path` (`['/']`,
+  the disk's root) and `version` (`'3.13 (Threadsnake)'`), and nothing
+  else yet. `math` has the integer functions (`gcd`, `lcm`, `isqrt`,
+  `factorial`, `comb`, `perm`, `prod`), not the float ones or `pi` (no
+  floats yet). `string` has the constants and `capwords`, not
+  `Formatter` or `Template`. All three print as `(built-in)`. Pinned by
+  `tests/threadsnake/modules_builtin_dev.py`.
 - `from m import *` reads `__all__` natively, by index as 3.13 does: a
   list, tuple, str or range, and CPython's TypeError for anything else.
   An instance whose class has its own `__getitem__` is a TypeError too,

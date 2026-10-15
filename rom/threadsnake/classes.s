@@ -3808,6 +3808,8 @@ ga_rt:
         beq @cls
         cmp #TY_EXC             ; (an exception: as an instance, U15b)
         beq @inst
+        cmp #TY_MODULE          ; (a module: its dict, by the key's bytes:
+        beq @mod                ; T6a U8)
         cmp #TY_INST
         bne @none
 @inst:  lda t0+2                ; an instance: its class's MRO first
@@ -3866,6 +3868,9 @@ ga_rt:
         pla
         bra @intern
 @cls:   jsr ga_rawk
+        bcs @intern
+        bra @none
+@mod:   jsl mo_haskey_l
         bcs @intern
 @none:  clv
         clc

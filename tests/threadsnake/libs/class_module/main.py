@@ -25,6 +25,7 @@ try:
     from lib import nope
 except ImportError as e:
     print(e.name, e.path.endswith('lib.py'))
+print(getattr(lib, '__fi' + 'le__', 'gone').endswith('lib.py'), getattr(lib, 'n' + 'o', 'gone'))
 e = ImportError('x', name='n', path='p')
 print(e.name, e.path, e.args, ImportError('y').name, ModuleNotFoundError().path)
 try:
