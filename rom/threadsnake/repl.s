@@ -51,13 +51,22 @@ ts_init:
         jsr ts_puts
         jmp bi_monitor
 @ram:   jsr hp_init             ; (A: the RAM's banks)
-        M8                      ; the motor forgotten: a reset mid-read
-        lda #$00                ; turned it off (U11b, #38). The head's
-        sta f:pd_on             ; place unproven (U11c, #46): on a warm
-        sta f:pd_hok            ; start pd_ht stays (a reset doesn't move
-        M16                     ; the head; a stale one meets the wrong
-        lda ts_magic            ; track or no address field, and recals);
-        cmp #TS_MAGIC           ; on a cold start it is unknown
+; The disk's state, forgotten: a reset mid-read turned the motor off
+; (U11b, #38), and no recal, half-read block or spin-up is under way
+; (U11d). The head's place is unproven (U11c, #46). On a warm start
+; pd_ht stays, since a reset doesn't move the head; a stale one meets the
+; wrong track or no address field, and recals. On a cold start it is
+; unknown.
+        M8
+        lda #$00
+        sta f:pd_on
+        sta f:pd_hok
+        sta f:pd_rcs
+        sta f:pd_res
+        sta f:pd_spin
+        M16
+        lda ts_magic
+        cmp #TS_MAGIC
         beq @warm
         M8
         lda #$FF

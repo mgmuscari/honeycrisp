@@ -490,11 +490,17 @@ pd_entry:
 ; off).
 ; Entry A16 I16; exit A16 I16. A, X, Y, t3 clobbered.
 pd_block:
-        pha
+        pha                     ; (1,s: the block)
         jsl vm_poll_l
-        pla
+@rd:    lda 1,s
         jsl BR_RDBLK
         and #$00FF
+        cmp #PD_BUSY            ; a recal under way: KILL and Ctrl-C, then
+        bne @got                ; on with it (U11d)
+        jsl vm_poll_l
+        bra @rd
+@got:   plx
+        cmp #$0000
         beq @ok
         sta f:pd_ferr
         sec

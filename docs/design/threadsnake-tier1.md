@@ -3772,16 +3772,54 @@ names it would need 64K of its own until module dicts replace it.
       case) and 33 costing one recal, not a seek from nowhere.
     - `a_reset_mid_read_leaves_the_next_open_working`: no recal after a
       warm reset.
-    - `a_failed_disk_read_ends_with_the_motor_off`,
-      `an_import_tries_both_names_in_one_disk_session` and the Pythia
-      suite's `kill_stops_a_long_disk_read_within_a_block` set pd_ht = 0
+    - `a_failed_disk_read_ends_with_the_motor_off` and
+      `an_import_tries_both_names_in_one_disk_session` set pd_ht = 0
       first, so they still measure the block and the import, not the
       cold recal.
   - **Found by the gate:** a block that holds a recal holds Ctrl-C and
     KILL for the recal's length, about 3 s with no poll inside it. The
-    KILL pin failed when its first block was a cold start's. That is
-    once per cold boot, or after a stale head; the doc's "a stop waits
-    one block" is true, but one block can be that long.
+    KILL pin failed when its first block was a cold start's. U11c moved
+    the pin; U11d (#47) fixed the system instead, and the pin is back.
+- **U11d. KILL and Ctrl-C get into a recalibration, and between
+  sectors** (lead #47).
+  - **rdblk returns PD_BUSY ($01, no ProDOS error) whenever it has more
+    to do.** prodos.s pd_block then polls (vm_poll: KILL, Ctrl-C, the
+    usual raise and motor-off exit) and calls again. Each unbreakable
+    stretch is now one of:
+    - **a recal's four steps:** pd_recal is Palimpsest's recal, 80
+      half-track steps of 40 ms, kept resumable in pd_rcs/pd_rph, and
+      it returns once more at track 0;
+    - **a spin-up wait:** 8 × `wait($40)`, as long as the 2 × `wait($FF)`
+      before;
+    - **one sector:** a block's second sector is read on the next call
+      (pd_res, pd_half kept).
+  - **The block's budgets** (pd_rc, pd_try, pd_fld) carry across its
+    calls, so the bounds hold.
+  - **State is cleared on exit.** pd_off, the one motor-off, clears
+    pd_rcs, pd_res and pd_spin, so a raise mid-recal leaves nothing
+    behind; ts_init clears them too.
+  - **The 0.25 s window.** The card resets the machine 0.25 s after KILL
+    (`KILL_RESET_TICKS`), and a whole block (about 17 frames) was longer
+    than that. So whether "KeyboardInterrupt" showed before the reset
+    depended on where in a block KILL landed. U11b's pin passed by its
+    offset; with the cold recal it didn't.
+  - **Measured.** KILL at 80 offsets, every 5 frames from 20 to 420
+    frames into a cold start's read: KeyboardInterrupt within 13
+    frames at worst. That includes inside the spin-up, the recal, its
+    end, and every block. Before U11d: 14 frames and no
+    KeyboardInterrupt in the spin-up, and 3 s in the recal.
+  - **No speed cost:** a 30,000-byte read takes 1,331 frames cold and
+    1,149 warm, both before and after. The second sector waits on the
+    disk's rotation anyway.
+  - **Pins:**
+    - `kill_stops_a_cold_recalibration_within_a_fifth_of_a_second`
+      (Pythia, RED: no KeyboardInterrupt within 12 frames);
+    - `ctrl_c_stops_a_cold_recalibration` (RED: 190 frames), and the
+      read after it works;
+    - `kill_stops_a_long_disk_read_within_a_block`, back in its U11b
+      form and passing on a cold start.
+  - **ROM:** `$FE` +12, the bridge +137 (its free span is now
+    `$F5F7-$FB2E`), `$FF` low +16.
 - **The close.** `docs/reviews/threadsnake-t6a.md`, with the mailbox
   beside it. Merging waits for Maddy.
 

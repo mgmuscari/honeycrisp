@@ -1101,3 +1101,28 @@ fn a_cold_start_recalibrates_once() {
         assert!(o.frames <= cold.frames + 20, "pd_ht {ht:#x}: {} frames (cold {})", o.frames, cold.frames);
     }
 }
+
+/// T6a U11d (lead #47): Ctrl-C during a cold start's recalibration stops
+/// it within about 0.2 s with the motor off, and the next read finds
+/// track 0 afresh.
+#[test]
+fn ctrl_c_stops_a_cold_recalibration() {
+    use honeycrisp::prodos::{build, Node, BLOCKS_140K};
+    let img = build(&[Node::File("data.txt".into(), b"hello\n".to_vec())], "COLD", BLOCKS_140K).unwrap();
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk(&img).unwrap();
+    r.type_line("t = open('data.txt').read()");
+    r.frames(80);
+    assert!(r.m.sys.iwm.motor_on(), "mid-recal");
+    r.sync();
+    let at = r.m.sys.scc.b.tx.len();
+    r.press(3);
+    let mut n = 0;
+    while !(r.m.sys.scc.b.tx.len() > at && r.m.sys.scc.b.tx.ends_with(honeycrisp::threadsnake::PROMPT)) && n < 300 {
+        r.frames(1);
+        n += 1;
+    }
+    assert!(n <= 12, "stopped within 0.2 s: {n} frames");
+    assert!(!r.m.sys.iwm.motor_on(), "the motor is off");
+    assert_eq!(r.exec("print(open('data.txt').read(), end='')", 4000).unwrap().text, "KeyboardInterrupt\n>>> hello\n");
+}

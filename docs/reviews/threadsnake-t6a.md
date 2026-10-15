@@ -8,7 +8,7 @@ Branch `feature/threadsnake-t6a`, from main at 2b309f5 (T5 merged),
 
 ## Outcome
 
-T6a is built, one commit per unit (U11b and U11c, from #39 and #43, after the milestone):
+T6a is built, one commit per unit (U11b-U11d, from #39, #43 and #47, after the milestone):
 - the plan (97a3f23) and T6a-0;
 - U1, U1b, U2, U3b, U3c, U3d;
 - U4, U4b;
@@ -16,7 +16,7 @@ T6a is built, one commit per unit (U11b and U11c, from #39 and #43, after the mi
 - U6, U6b;
 - U7, U7b;
 - U8, U8b, U8c;
-- U9, U10, U11, U11b, U11c.
+- U9, U10, U11, U11b, U11c, U11d.
 
 The mailbox added U1b, U3b-U3d, U4b, U5b, U6b, U7b, U8b and U8c. Merge
 waits for Maddy.
@@ -177,6 +177,11 @@ These findings changed what shipped:
     open() is 294 frames, then 76.
   - A test-only IWM switch makes half tracks silent, so the pin is real
     without changing the default model.
+- **KILL and Ctrl-C inside a recalibration (#47, U11d).** rdblk returns
+  to the reader after every four recal steps, every spin-up wait and
+  every sector, and the reader polls, so a stop never waits more than
+  about 13 frames: inside the card's 0.25 s before it resets the
+  machine. The KILL pin is back in its U11b form.
 
 Found by the work itself:
 - An unaligned NAMESTR read as an int (U5).

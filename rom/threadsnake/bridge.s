@@ -484,6 +484,17 @@ pd_on    = $6A1A            ; PD_ON: the motor is on (rdblk); else off
 PD_ON    = $A5
 pd_fld   = $6A1B            ; address fields left for the block
 pd_rc    = $6A1C            ; the block's recals so far
+pd_rcs   = $6A1E            ; a recal's half-track steps still to take (0:
+pd_rph   = $6A1F            ; none under way), and its phase (U11d)
+pd_res   = $6A20            ; nonzero: rdblk's next call goes on with the
+                            ; block it returned PD_BUSY from
+pd_spin  = $6A21            ; spin-up waits still to take (U11d)
+PD_SPINS = 8                ; (8 x wait($40), as the 2 x wait($FF) before:
+                            ; about 80 ms each)
+PD_BUSY  = $01              ; rdblk: more to do (a recal's steps, or the
+                            ; block's second sector); prodos.s polls (KILL,
+                            ; Ctrl-C) and calls again (no ProDOS error is $01)
+PD_RSTEP = 4                ; steps between polls: 4 x 40 ms
 pd_hok   = $6A1D            ; PD_ON: pd_ht has been proven since boot (an
                             ; address field read, or a recal): repl.s
                             ; ts_init clears it (U11c)
@@ -494,7 +505,7 @@ PD_STOPS = 5                ; a running motor's stop: 5 waits of 0.33 s
                             ; (its timer's second, and half again)
 PD_POLLS = 140              ; the address search's budget: 140 * 256 polls
                             ; of the data register (two revolutions and more)
-        .assert rh_ag + 2 <= pd_ht && pd_hok < pd_aux && pd_aux + 86 <= PD_BUF, "the disk's state in bank 0"
+        .assert rh_ag + 2 <= pd_ht && pd_spin < pd_aux && pd_aux + 86 <= PD_BUF, "the disk's state in bank 0"
 rdblk:  php
         sei
         lda pd_ht               ; (a head between tracks, or past track
@@ -544,12 +555,18 @@ rdblk:  php
         lda $C089,x             ; motor on
         lda #PD_ON
         sta pd_on
-        lda #$FF                ; spin up (about 130 ms)
-        jsr wait
-        lda #$FF
+        lda #PD_SPINS           ; spin up: PD_SPINS waits, one a call
+        sta pd_spin             ; (U11d)
+@on:    lda $C08E,x             ; read mode
+        lda pd_spin             ; (spinning up: one more wait, then back
+        beq @spun               ; for KILL and Ctrl-C)
+        lda #$40
         jsr wait
         ldx #$60
-@on:    lda $C08E,x             ; read mode
+        dec pd_spin
+        lda #PD_BUSY
+        brl @out
+@spun:
         lda pd_bhi              ; a block past a 5.25" disk (280)
         cmp #>280
         bcc @in
@@ -566,14 +583,22 @@ rdblk:  php
         lsr a
         asl a
         sta pd_tgt
-        stz pd_half
+        lda #<PD_BUF
+        sta bufl
+        lda pd_res              ; back for more of the block (U11d): its
+        beq @fresh              ; half and its budgets as they were
+        stz pd_res
+        lda pd_half
+        clc
+        adc #>PD_BUF
+        sta bufh
+        bra @half
+@fresh: stz pd_half
         stz pd_rc
         lda #PD_TRIES
         sta pd_try
         lda #PD_FIELDS
         sta pd_fld
-        lda #<PD_BUF
-        sta bufl
         lda #>PD_BUF
         sta bufh
 @half:  lda pd_blo              ; the physical sector: k = block & 7
@@ -589,13 +614,20 @@ rdblk:  php
         adc #$02
 @w:     sta pd_want
         jsr pd_sector
-        bcs @out
-        inc bufh
+        bcc @sok
+        cmp #PD_BUSY            ; (a recal's steps so far: back for more)
+        bne @out
+        sta pd_res
+        bra @out
+@sok:   inc bufh
         inc pd_half
         lda pd_half
         cmp #2
-        bcc @half
-        lda #$00
+        bcs @whole
+        lda #PD_BUSY            ; one sector in: back for the other, so
+        sta pd_res              ; KILL and Ctrl-C get in between (a
+        bra @out                ; block is longer than the card's 0.25 s)
+@whole: lda #$00
 @out:   plp
         rts
 
@@ -611,6 +643,9 @@ pd_off: lda pd_on
         lda $C08E,x
         lda $C08C,x
         stz pd_on
+        stz pd_rcs              ; (a recal cut short: begun again, and a
+        stz pd_res              ; block left half read: read again)
+        stz pd_spin
 @x:     rts
 
 ; Sector pd_want of track pd_tgt into (bufl): carry clear; carry set, A =
@@ -619,10 +654,16 @@ pd_sector:
 @seek:  lda pd_ht               ; where the head is, if known
         cmp #$FF
         bne @known
-        jsr recal               ; (palimpsest.s: to track 0)
-        stz pd_ht
-        lda #PD_ON              ; (the head's place proven)
+        jsr pd_recal            ; (to track 0, a few steps a call)
+        bcc @rdone
+        lda #PD_BUSY
+        rts
+@rdone: stz pd_ht              ; (at track 0: back once more, for KILL and
+        lda #PD_ON              ; Ctrl-C, before the seek and the sector)
         sta pd_hok
+        lda #PD_BUSY
+        sec
+        rts
 @known: jsr pd_seek
 @try:   jsr pd_addr
         bcc @addr
@@ -701,6 +742,50 @@ pd_sector:
         jmp @try
 @io:    lda #$27
         sec
+        rts
+
+; To track 0: Palimpsest's recal (80 half-track steps, 40 ms each), but
+; PD_RSTEP steps at a time, so KILL and Ctrl-C get in (U11d, lead #47:
+; a whole recal is 3 s). Carry clear when done; carry set when steps are
+; left (pd_rcs), for the next call. pd_off ends one cut short.
+pd_recal:
+        lda pd_rcs
+        bne @go
+        lda #80
+        sta pd_rcs
+        lda #$03
+        sta pd_rph
+@go:    lda #PD_RSTEP           ; (the steps this call, on the stack)
+        pha
+@step:  lda pd_rph
+        asl a
+        ora #$60
+        tax
+        lda $C081,x             ; phase on
+        lda #$20
+        jsr wait
+        lda pd_rph
+        asl a
+        ora #$60
+        tax
+        lda $C080,x             ; phase off
+        lda pd_rph
+        dec a
+        and #$03
+        sta pd_rph
+        dec pd_rcs
+        beq @done
+        pla
+        dec a
+        pha
+        bne @step
+        pla
+        ldx #$60
+        sec
+        rts
+@done:  pla
+        ldx #$60
+        clc
         rts
 
 ; Step the head from pd_ht to pd_tgt, a half track at a time.

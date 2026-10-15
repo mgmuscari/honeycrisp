@@ -1530,9 +1530,6 @@ fn kill_stops_a_long_disk_read_within_a_block() {
     let img = build(&[Node::File("big.txt".into(), text)], "LONG", BLOCKS_140K).unwrap();
     let mut r = Repl::boot().unwrap();
     r.insert_disk(&img).unwrap();
-    // (the head known, as after any read: a cold start's first block holds
-    // a recal, about 3 s with no poll inside it: U11c)
-    r.m.sys.write(0x00_6A10, 0);
     let seen = Arc::new(Mutex::new(Vec::new()));
     let script = Script { out: [exec("k = 1"), exec("t = open('big.txt').read()")].into_iter().map(Event::Propose).collect(),
         answer: vec![], seen };
@@ -1548,6 +1545,33 @@ fn kill_stops_a_long_disk_read_within_a_block() {
     let mut n = 0;
     run_until(&mut r, 30, |r| { n += 1; screen(&r.m).iter().any(|l| l.contains("KeyboardInterrupt")) });
     assert!(n < 30, "KeyboardInterrupt within a block:\n{}", screen(&r.m).join("\n"));
+    assert!(!r.m.sys.iwm.motor_on(), "the motor is off");
+    kill_resets(&mut r, &audit, 30);
+}
+
+/// T6a U11d (lead #47): KILL during a cold start's recalibration (the
+/// first read after power-on finds track 0: about 3 s of head steps)
+/// stops it within about 0.2 s, the motor off, as between blocks.
+#[test]
+fn kill_stops_a_cold_recalibration_within_a_fifth_of_a_second() {
+    use honeycrisp::prodos::{build, Node, BLOCKS_140K};
+    let img = build(&[Node::File("data.txt".into(), b"hi\n".to_vec())], "COLD", BLOCKS_140K).unwrap();
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk(&img).unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let script = Script { out: [exec("k = 1"), exec("t = open('data.txt').read()")].into_iter().map(Event::Propose).collect(),
+        answer: vec![], seen };
+    let card = Pythia::with_backend(4, Box::new(script));
+    let audit = card.audit();
+    r.m.sys.insert_card(4, Box::new(card));
+    r.type_line("pythia().serve()");
+    run_until(&mut r, 2000, |_| audit.entries().iter().filter(|e| matches!(e, AuditEntry::Code { .. })).count() == 2);
+    run_until(&mut r, 200, |r| r.m.sys.read(0x00_6A10) == 0xFF && r.m.sys.iwm.motor_on() && r.m.sys.iwm.half_track[0] == 0);
+    r.frames(60); // (well into the recal's steps)
+    assert!(r.m.sys.iwm.motor_on(), "mid-recal");
+    r.m.sys.write(SENTINEL, b'Q' | 0x80);
+    r.m.sys.write(0x00_C0C9, KILL_KEY);
+    run_until(&mut r, 12, |r| screen(&r.m).iter().any(|l| l.contains("KeyboardInterrupt")));
     assert!(!r.m.sys.iwm.motor_on(), "the motor is off");
     kill_resets(&mut r, &audit, 30);
 }
