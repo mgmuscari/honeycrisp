@@ -317,4 +317,142 @@ Verdict: T6a holds against its Consequences, with the floppy-write path in rdblk
 
 ## The verifier's final pass
 
-*(The verifier's.)*
+Every unit was verified in its own clean export (`git archive` of the
+commit, its own target dir, prefix `ver-`), and every gate ran lib,
+pythia, oracle rest, and the oracle's whole corpus, normal and torture.
+The last pass was at **bba9821** (U11d, then the mailbox copy).
+
+**Suites at bba9821:**
+- lib 490 (1 ignored), pythia 82, oracle rest 32;
+- the KILL tests (10) pass 3 of 3 runs;
+- the corpus normal 632 and torture 619, all green;
+- ROM matches the trailers; boot 59.
+
+**The milestone, checked independently:**
+- `tests/threadsnake/libs/bisect/bisect.py` is byte-identical to
+  CPython 3.13.15's `Lib/bisect.py` (sha256 f1cf7b85…5999, `cmp`
+  equal).
+- libs/bisect matches in 424 frames (1,173 under torture).
+- libs/twomod_pkg matches in 663 frames (2,904 under torture).
+- Neither is torture-skipped.
+- My own bisect program, on a disk from honeycrisp-disk, matches too:
+  1,146 frames, 4,026 under torture.
+
+**Totals against T6a-0 (846edab, k0 frames):**
+- while 323 → 325, for 132 → 135, call 164 → 176 (+7.3%), call_kw
+  242 → 258 (+6.6%).
+- Global and builtin reads in a function (10,000 × 8): 447 → 445.
+- raise_hasattr 80 → 83 (+3.8%, over its +3% line).
+- A call through a global inside a function is +2.5% to +5.4%
+  across heap offsets (layout-sensitive).
+- Boot 56 → 59, one over the plan's +2.
+- Constant dedup, 4,000 distinct ints: 6,198 → 963 frames.
+
+**Corpus programs**, frame changes against T6a-0:
+- the median is +3.9%;
+- short top-level programs are +14% to +20% (unpack 35 → 41,
+  gc_many_functions 381 → 459): a cold global site costs ~3,000
+  cycles, and a new global name ~6,400.
+
+**Torture headroom:**
+- try_hard_classes 58,861 of 60,000 (**98.1%**);
+- gc_many_functions 57,543 of 60,000 (**95.9%**; it was 56.7% at
+  base, and U2's per-name store allocation moved it);
+- errors_gen_19 100,675 of 110,000 (91.5%).
+
+The next slice that slows either loop fails the torture run.
+
+**ROM (highest + 1), 2b309f5 → bba9821:**
+| bank | 2b309f5 | bba9821 | change | free (runs of 64+) |
+|---|---|---|---|---|
+| `$FC` | 61,277 | 62,880 | +1,603 | 2,859 |
+| `$FD` | 38,095 | 39,764 | +1,669 | 25,983 |
+| `$FE` | 53,337 | 58,277 | +4,940 | ~7,500 |
+| `$FF` | 0 | 7,795 | from `$FF:0000` | about 53K in all |
+
+**Unseen programs** (CPython 3.13.15 as the oracle, run with -B -E -s
+from the folder; IIgs disks from the project's tool, and from my own
+ProDOS writer for disks with no name map):
+- **Imports:** a 45-case multi-module corpus. 36 match.
+  - Five differ in documented ways: the path in ImportError, namespace
+    packages, `errno`, relative imports, and math shadowing.
+  - Four come from two **pre-existing gaps with no deviation line**:
+    functions have no `__module__`, and SyntaxError/TabError have no
+    `.msg`. Neither is T6a's; each needs a line or a fix.
+- **Globals and the caches** (normal and torture): every dict method
+  on `globals()`; builtins shadowed nine ways, then restored; exec
+  dicts mutated, dropped and remade at freed addresses; an epoch wrap
+  with moving entries; 300-site functions; non-str keys; the prelude
+  with its builtins rebound (RED at base).
+- **Names:** 3,000 setattr names; the 255/256/300-character boundary
+  through every path; text exhaustion (MemoryError at the 963rd
+  64-character name, and the session goes on).
+- **The disk:** an independent ProDOS parser, validated first on
+  Apple's diag30.po, read every tool image and found no problems.
+  - Round-trips are byte for byte: a 300 KB tree file and 21 mapped
+    names.
+  - 24 header and pointer fuzz images all end, with the motor off and
+    the while bench back at 325.
+  - No disk, a bad sector, a zero image and the wrong sector order
+    are all bounded.
+  - Ctrl-C during a 59.5 KB read, at 13 points from frame 5 to 600 of
+    a cold start (spin-up, recal, lookup, data), stops within 16 frames
+    at worst (3-7 for most). The motor is off and while is 324-325
+    after each. At U11c the recal took up to 242 frames (#48v: an
+    earlier "at once" was a broken measurement).
+- **TabError:** a 15-case matrix matches word for word. So do
+  `C.__class__`, module `__doc__` (nine first-statement shapes) and
+  constant dedup (1/True/0/False/None mixes, nested units, a
+  1,500-item random display).
+
+**What the running system decided:**
+- **Plan citations (#5b):** the ProDOS skew was wrong (block k is 4k,
+  4k+2, not 2k, 2k+2). Bank `$FF:0000-$C5FF` was 50,688 bytes the plan
+  didn't count.
+- **U2's cache thrashed:** iters_loop +23%, 40 global reads 4.6×. That
+  became a slot per site (U3b).
+- **The cold path allocated a str per miss**, contrary to #7 (fixed
+  in U3c). The name lines save 0-6.8%; without them, unpack is +26%.
+- **U1:** a name's one-byte length gave wrong names past 255 (U1b).
+- **The disk reader:**
+  - a looping directory hung open(), and Ctrl-C couldn't end it (U5b);
+  - a root folder named like the volume was unreachable (U8c);
+  - with the motor already running, a read **wrote 256 bytes into
+    another file's block**, and a reset mid-read made the next open()
+    a false FileNotFoundError. At bba9821 both are gone: no nibble
+    changes, and reopens after resets at three points read all
+    59,500 bytes.
+- **CPython facts that corrected rulings:**
+  - the circular-import wording depends on whether the module sits in
+    sys.path[0];
+  - `from m import *` indexes `__all__`;
+  - a package wins over a same-named module (a one-way door, U7b).
+- **Imports:**
+  - a module's classes reported `__module__` '__main__' (U6b);
+  - a non-str `__all__` item was skipped;
+  - ImportError had no `.name`.
+- **Not RED:** the epoch-wrap test passes under torture (23,876
+  frames), so its skip went. The call +4 over U2 is heap layout (a
+  dummy allocation alone moves it 4-6 frames).
+- **A flake:** a typed-ahead test failed whenever the banner's clock
+  showed a 9. It was fixed by waiting for its reply (1a5d536).
+
+**pd_ht self-heals** (#41's ruling, U11c): with pd_ht poked to 0, 30,
+$50 and $FE, a 59.5 KB read is right every time. At dbacfaa it takes
+2,150, 2,222, 2,342 and 2,342 frames: $FE now costs one recal, where
+it cost 2,761 at U11b.
+
+**Import cost** (2-file tool disk): `import m` 160 frames, a package
+157, a missing module 129, and `import bisect` 481 (217 compiled
+inline). An open().read() of a small file is ~119 frames, then ~17
+frames a block (~1.8 KB/s). None of this is in the plan's budget.
+
+**Not checked by me** (others' pins cover some of it):
+- KILL mid-read: Ctrl-C only.
+- A disk swap between two imports (U8b).
+- A KILL or reset mid-program against the name lines (U3c; the
+  implementer's kill_resets pins cover it).
+- A version-2 or headerless PYNAMES falling back.
+- A Pythia pause inside TextIOWrapper.
+- The reviewer's base-time global-share bench as specified. My
+  LOAD_GLOBAL set (mailbox #4) stood in for it.
