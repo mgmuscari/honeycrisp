@@ -3509,6 +3509,38 @@ names it would need 64K of its own until module dicts replace it.
     search misses: 2,000 distinct ints in one display, set at what
     250's per-item rate would give, with 20% margin.
   - ROM: `$FD` +120.
+  - **As built:**
+    - **Measured first. The root was `cp_add_const`'s search.** In a
+      profile of a 1,000- and a 2,000-item display, its loop was most
+      of the compile, and four times as much at 2,000.
+    - **The table:** `cp_kh` at `$03:0600` holds 1,024 slots, one per
+      immediate's hash (the cell's bits folded). Each slot is where that
+      cell was last put.
+      - A hit counts only inside this unit's constants, 4-aligned, and
+        holding the same cell, so nested units and an uncleared table
+        at boot need nothing.
+      - A collision stores a constant twice. Heap objects were never
+        searched, and still aren't.
+    - **Frames for `x = [0, 1, ..., N-1]`:**
+
+      | N | before | after |
+      |---|---|---|
+      | 250 | 56 | 35 |
+      | 500 | 153 | 68 |
+      | 1,000 | 475 | 134 |
+      | 2,000 | 1,756 | 390 |
+      | 3,000 | | 594 |
+      | 4,000 | 6,198 (the verifier's) | 795 |
+
+      It is linear now. A 1,000-term sum line takes 103 frames, and
+      2,000 terms take 212. N copies of one int are unchanged (100,
+      272, 541): they never searched far.
+    - **Not this unit's:** a step between 1,000 and 1,024 items (134 →
+      194). Past it, each element is compiled the general way:
+      `cp_scan_if` and four lexes per element. That is linear, so it
+      stays as it is; noted for the close.
+    - **RED:** `long_literal.py` (2,000 ints, `# frames: 540`, from
+      250's rate times 8 and 20%) took 1,756 frames before.
 - **U10. Carried in: TabError and `C.__class__`.**
   - **TabError** (T5 #4): the lexer compares each indentation at tab
     size 8 and at tab size 1, as CPython's tokenizer does. A

@@ -42,6 +42,11 @@ CP_IM_MAX  = 60
         .assert cp_cflags + LN_UNITS*2 <= cp_imn && cp_imt + CP_IM_MAX*2 <= $030400, "the import parser's state"
 ; $031000-$031FFF: the modules (T6a U2; nm_globals was here), each a
 ; root of the collector (gc.s):
+cp_kh      = $030600        ; compiler.s cp_add_const: by an immediate's hash,
+CP_KH_N    = 1024           ; where it was last put in cp_consts (offset in
+                            ; bank 4): trusted only inside this unit's
+                            ; constants, holding the same cell (T6a U9)
+        .assert pd_index + 512 <= cp_kh && cp_kh + CP_KH_N*2 <= $031000, "the constants' hash table in bank $03"
 md_mods    = $031000        ; sys.modules: a dict (0 until boot makes it)
 md_main    = md_mods + 4    ; __main__'s dict, the REPL's and run()'s
 md_pre     = md_main + 4    ; the prelude's own dict (<prelude>: never in

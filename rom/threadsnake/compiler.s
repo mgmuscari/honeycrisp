@@ -4627,26 +4627,50 @@ cp_add_const:
         lsr a
         bcs @look
         lda t0+2
-        bne @add                ; a heap object: always a new constant
-@look:  ldx cu_k0
-        ldy #$0000
-@l:     cpy cu_nk
-        beq @add
+        beq @look
+        jmp cp_kadd             ; a heap object: always a new constant
+@look:  lda t0                  ; an immediate: its slot in cp_kh, the
+        lsr a                   ; cell's bits folded (T6a U9: a search of
+        eor t0+2                ; the unit's constants was quadratic)
+        and #CP_KH_N-1
+        asl a
+        tax
+        phx                     ; (1,s: its slot)
+        lda f:cp_kh,x           ; where it went last: this unit's, and it?
+        sec
+        sbc cu_k0
+        bcc @miss
+        bit #$0003
+        bne @miss
+        lsr a
+        lsr a
+        cmp cu_nk
+        bcs @miss
+        tay                     ; (Y: its index)
+        lda f:cp_kh,x
+        tax
         lda f:cp_consts & $FF0000,x
         cmp t0
-        bne @n
+        bne @miss
         lda f:(cp_consts & $FF0000)+2,x
         cmp t0+2
-        bne @n
+        bne @miss
+        plx
         tya
         rts
-@n:     inx
-        inx
-        inx
-        inx
-        iny
-        bra @l
-@add:   lda cu_nk
+@miss:  jsr cp_kadd             ; (a collision only stores it twice)
+        ply
+        pha
+        txa
+        tyx
+        sta f:cp_kh,x
+        pla
+        rts
+
+; A = the index of t0, a new constant; X = its place in cp_consts.
+; Entry A16 I16; exit A16 I16.
+cp_kadd:
+        lda cu_nk
         asl a
         asl a
         clc
