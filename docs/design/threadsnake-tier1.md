@@ -2514,7 +2514,8 @@ within 5% of T5-0.
   first, on Palimpsest's existing `readsec`; 3.5" (800 KB) after that, as its
   own slice T7 (see Open).
 - **Search order:** `sys.path` starts as `["/"]`, the root of the disk in
-  slot 6 drive 1. The importer looks for `NAME.PY`, then `NAME/__init__.py`.
+  slot 6 drive 1. The importer looks for `NAME/__init__.py`, then `NAME.PY`
+  (CPython's order: a package shadows a module; corrected in U7b, #30).
   ProDOS names are 15 characters, uppercase letters, digits and `.`, so a
   module name maps to a file name by upper-casing; a name ProDOS can't hold is
   an `ImportError` with a deviation entry.
@@ -3396,8 +3397,9 @@ names it would need 64K of its own until module dicts replace it.
     - **`<import>`** (prodos.s gl_import) looks for each part of a
       dotted name in sys.path at the top, or in its parent's `__path__`
       below it. A parent without one gives CPython's `No module named
-      'a.b'; 'a' is not a package`. In each directory it tries `NAME.py`,
-      then `NAME/__init__.py` (INIT.PY on the disk, U4).
+      'a.b'; 'a' is not a package`. In each directory it tries
+      `NAME/__init__.py` (INIT.PY on the disk, U4), then `NAME.py`
+      (U7b; U7 had them the other way round).
     - **`<newmod>(name, file, pkg)`:** a package also gets `__path__ =
       [pkg]`, through md_putstr like its other keys.
     - **A submodule** becomes its parent's attribute once its code has
@@ -3414,6 +3416,28 @@ names it would need 64K of its own until module dicts replace it.
       package. That one gets 3.13's "partially initialized" words, which
       reviewer #20 asked to be pinned here (at U6: `No module named
       'circ'`).
+- **U7b. Two CPython package rules** (#29, #30; before U8).
+  - **A package comes before a module** in the same directory:
+    `NAME/__init__.py`, then `NAME.py`, as CPython's FileFinder takes
+    them. This is a one-way door, because disks will depend on whichever
+    order ships. The T6 search-order line is corrected. Pin:
+    `libs/pkg_prec` (U7 imported the module).
+    - Cost: a plain module's import first tries `NAME/__init__.py`, one
+      more lookup, before `NAME.py`.
+  - **`from pkg import *` imports `__all__`'s submodules first**
+    (_handle_fromlist).
+    - The compiler emits mode 3 for `*`.
+    - `<imp>` answers natively unless the module has `__path__`, then
+      goes the slow way.
+    - `<import>` imports each str in `__all__` the package lacks, keeping
+      only that submodule's own ModuleNotFoundError quiet.
+    - A non-str item is CPython's `Item in pkg.__all__ must be str`.
+    - `<impstar>` then binds natively.
+    - Pin: `libs/pkg_star` (`AttributeError: module 'stars' has no
+      attribute 'sub1'` at U7).
+  - **Namespace packages** are a deviation line and a pin
+    (`libs/nspkg_dev`), with no code: a folder without `__init__.py`
+    isn't a package.
 - **U8. `sys`, `math`, `string`.**
   - **Each is Python source in `$FD`, compiled on its first import**
     (boot doesn't pay for it), with natives where needed.

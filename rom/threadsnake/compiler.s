@@ -5538,7 +5538,8 @@ cp_import:
 
 ; from a.b import x [as y], ... (or in brackets): <imp>('a.b', ('x', ...),
 ; 2), a tuple of their values, unpacked into the names. from a.b import *:
-; <impstar>(<imp>('a.b', None, 1)), at module level only.
+; <impstar>(<imp>('a.b', None, 3)), at module level only (3: the module,
+; a package's __all__'s submodules imported first: U7b).
 ; Entry A16 I16, tk = from; exit A16 I16.
 cp_from:
         jsr lx_next
@@ -5571,7 +5572,7 @@ cp_from:
         jsr cp_dotted_str
         lda #C_NONE
         jsr cp_const_imm
-        lda #1<<1|1
+        lda #3<<1|1
         jsr cp_const_imm
         jsr cp_call3
         lda #OP_CALL

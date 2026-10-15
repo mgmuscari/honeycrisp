@@ -771,13 +771,13 @@ gl_import:
         .byte "\t\t\tsrc = None",10
         .byte "\t\t\tfor d in dirs:",10
         .byte "\t\t\t\tp = d.rstrip('/') + '/' + parts[i]",10
-        .byte "\t\t\t\tf = p + '.py'",10
+        .byte "\t\t\t\tf = p + '/__init__.py'",10
         .byte "\t\t\t\tsrc = <tryread>(f)",10
-        .byte "\t\t\t\tpkg = None",10
+        .byte "\t\t\t\tpkg = p",10
         .byte "\t\t\t\tif src is None:",10
-        .byte "\t\t\t\t\tf = p + '/__init__.py'",10
+        .byte "\t\t\t\t\tf = p + '.py'",10
         .byte "\t\t\t\t\tsrc = <tryread>(f)",10
-        .byte "\t\t\t\t\tpkg = p",10
+        .byte "\t\t\t\t\tpkg = None",10
         .byte "\t\t\t\tif src is not None:",10
         .byte "\t\t\t\t\tbreak",10
         .byte "\t\t\tif src is None:",10
@@ -799,14 +799,22 @@ gl_import:
         .byte "\t\treturn top",10
         .byte "\tif mode == 1:",10
         .byte "\t\treturn parent",10
+        .byte "\tif mode == 3:",10
+        .byte "\t\tif not hasattr(parent, '__path__') or not hasattr(parent, '__all__'):",10
+        .byte "\t\t\treturn parent",10
+        .byte "\t\tfromlist = parent.__all__",10
         .byte "\tout = []",10
         .byte "\tfor n in fromlist:",10
+        .byte "\t\tif mode == 3 and type(n) is not str:",10
+        .byte "\t\t\traise TypeError('Item in %s.__all__ must be str, not %s' % (name, type(n).__name__))",10
         .byte "\t\tif not hasattr(parent, n) and hasattr(parent, '__path__'):",10
         .byte "\t\t\ttry:",10
         .byte "\t\t\t\t<imp>(name + '.' + n, None, 1)",10
         .byte "\t\t\texcept ModuleNotFoundError as e:",10
         .byte "\t\t\t\tif e.name != name + '.' + n:",10
         .byte "\t\t\t\t\traise",10
+        .byte "\t\tif mode == 3:",10
+        .byte "\t\t\tcontinue",10
         .byte "\t\ttry:",10
         .byte "\t\t\tout.append(getattr(parent, n))",10
         .byte "\t\texcept AttributeError:",10
@@ -817,6 +825,8 @@ gl_import:
         .byte "\t\t\t\t\traise ImportError('cannot import name %r from %r (consider renaming %r if it has the same name as a library you intended to import)' % (n, name, f), name=name, path=f) from None",10
         .byte "\t\t\t\traise ImportError('cannot import name %r from partially initialized module %r (most likely due to a circular import) (%s)' % (n, name, f), name=name, path=f) from None",10
         .byte "\t\t\traise ImportError('cannot import name %r from %r (%s)' % (n, name, parent.__file__), name=name, path=parent.__file__) from None",10
+        .byte "\tif mode == 3:",10
+        .byte "\t\treturn parent",10
         .byte "\treturn tuple(out)",10
         .byte 0
 

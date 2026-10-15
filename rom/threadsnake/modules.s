@@ -1153,8 +1153,31 @@ bi_imp: ldx #3
         bne @m12
         brl @top
 @m12:   dec a
-        bne @m2
+        bne @m23
         brl @x                  ; (1: the module itself)
+@m23:   cmp #2
+        bne @m2
+        lda p0+2                ; 3 (`from m import *`): the module, unless
+        pha                     ; it is a package, whose __all__ may name
+        lda p0                  ; submodules to import first (the slow
+        pha                     ; way: _handle_fromlist, U7b)
+        sta t0
+        lda p0+2
+        sta t0+2
+        jsr mo_dict
+        lda #s_path & $FFFF
+        sta t0
+        lda #^s_path
+        sta t0+2
+        jsr md_strkey
+        jsr gl_find
+        pla
+        sta p0
+        pla
+        sta p0+2
+        bcs @pkg
+        brl @x
+@pkg:   brl @slow
 @m2:
         lda p0                  ; 2: every name's value, or the slow way
         sta t0

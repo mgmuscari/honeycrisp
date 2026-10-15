@@ -433,6 +433,9 @@ differs:
 - Relative imports (`from . import x`) are a SyntaxError: `relative
   imports aren't in Threadsnake`. Pinned by
   `tests/threadsnake/relimport_dev.py`.
+- A folder without `__init__.py` isn't a package: importing it, or
+  anything in it, is ModuleNotFoundError, where CPython makes it a
+  namespace package. Pinned by `tests/threadsnake/libs/nspkg_dev`.
 - `from m import *` reads `__all__` natively, by index as 3.13 does: a
   list, tuple, str or range, and CPython's TypeError for anything else.
   An instance whose class has its own `__getitem__` is a TypeError too,
