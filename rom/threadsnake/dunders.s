@@ -2575,7 +2575,7 @@ bi_callable:
         lda t0                  ; immediates: builtins, methods, types
         cmp #C_BUILTIN
         bcc @no
-        cmp #C_BUILTIN+BI_N*4
+        cmp #C_BUILTIN+BI_END*4
         bcc @yes
         cmp #C_METHOD
         bcc @no

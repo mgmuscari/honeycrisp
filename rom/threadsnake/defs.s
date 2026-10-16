@@ -70,6 +70,78 @@ gl_kn      = gl_kp + 4      ; (a long pointer) and length: hash.s ht_streq
                             ; compares a key's bytes with it (HTN_STR, U3c)
 gl_nob     = gl_kn + 2      ; 1: the key a module's dict is gaining is no
                             ; builtin's name (its slots stay: ht_modnew)
+ig_v       = gl_nob + 2     ; the iigs natives (T6b): a call's arguments, checked,
+IG_V       = 8              ; by position (modules.s ig_args; iigs.s reads them)
+ig_spec    = ig_v + IG_V*2  ; ig_args: the spec, the parameter, the one
+ig_pr      = ig_spec + 2    ; being read
+ig_i       = ig_pr + 2
+ig_c       = ig_i + 2       ; a cell a native is looking at (4)
+ig_vh      = ig_c + 4       ; ig_args: a raw parameter's high word, by position
+                            ; ($FFFF: not given)
+ig_kwl     = ig_vh + IG_V*2       ; ig_args: the native's keyword list ($FE, for kw_only)
+ig_hg      = ig_kwl + 2     ; iigs.s ig_bres: 1 HGR's dots (hline), 0 SHR's
+ig_mon     = ig_hg + 2      ; the mouse (U5): 1 once iigs is imported (vm_poll's
+                            ; ig_tick drains it; 0 at ts_init)
+ig_mx      = ig_mon + 2     ; the pointer, in the mode's pixels of its line
+ig_my      = ig_mx + 2
+ig_mb      = ig_my + 2      ; the button: 1 down
+ig_mvbl    = ig_mb + 2      ; (free since U6a: ig_frame's ig_fvbl)
+ig_mdx     = ig_mvbl + 2    ; a report's X delta, waiting for its Y
+ig_mw      = ig_mdx + 2     ; the pointer's line's width - 1
+tn_on      = ig_mw + 2      ; tone (U6): 1 while its oscillator sounds (repl.s
+                            ; ts_clear_native halts it: Ctrl-C, KILL, an error)
+tn_left    = tn_on + 2      ; frames still to wait
+tn_vbl     = tn_left + 2    ; $C019 bit 7 as tone last saw it
+; the frame routine and the voices (U6a, mailbox #37-#44): iigs.s ig_frame
+IGM_MOUSE  = $0001          ; ig_mon's bits: the mouse is read,
+IGM_MUSIC  = $0002          ; the voices are ticked
+ig_fvbl    = tn_vbl + 2     ; ig_frame: $C019 bit 7 as last seen,
+ig_fc      = ig_fvbl + 2    ; and the frames counted (the voices' clock)
+ig_wload   = ig_fc + 2      ; 1: the built-in waves are in DOC RAM (ts_init: 0)
+ig_tk      = ig_wload + 2   ; ig_bres: steps until its next tick
+IG_VOICES  = 8              ; voices 0-7: oscillators 2-9 (#42)
+vc_f       = ig_tk + 2      ; per voice (a word each, by v * 2): its F,
+vc_vol     = vc_f + IG_VOICES*2       ; volume,
+vc_pg      = vc_vol + IG_VOICES*2     ; wave page,
+vc_dl      = vc_pg + IG_VOICES*2      ; deadline (in ig_fc),
+vc_on      = vc_dl + IG_VOICES*2      ; and 1 while it sounds
+vc_res     = vc_on + IG_VOICES*2      ; its F's resolution (iigs.s ig_hzf)
+ig_wn      = vc_res + IG_VOICES*2     ; the custom waves: name index + 1 (0: free)
+IG_WAVES   = 8
+; play()'s tracks (U6b, mailbox #44, #48, #49): per voice, its buffer (a
+; str of 4 bytes a note: F, then frames | resolution << 12) through a GC
+; root (gc.s gc_roots marks every vt_buf), its length and place, loop
+vt_buf     = ig_wn + IG_WAVES*2       ; the root (4 each; 0: none). The frame
+                                      ; routine may clear one, never set one,
+                                      ; and never reads a buffer after clearing it
+vt_len     = vt_buf + IG_VOICES*4     ; notes in it
+vt_pos     = vt_len + IG_VOICES*2     ; the next one
+vt_loop    = vt_pos + IG_VOICES*2     ; 1: from the start again at its end
+vt_on      = vt_loop + IG_VOICES*2    ; 1: the track plays
+ig_busy    = vt_on + IG_VOICES*2      ; 1 while ig_frame runs (a nested call returns)
+ig_bon     = ig_busy + 2              ; Threadsnake's bell (#61): 1 while it rings,
+ig_bdl     = ig_bon + 2               ; until this frame (ig_fc)
+IG_TRACK   = 4096                     ; notes a track holds at most
+gc_rend    = ig_bdl + 2       ; gc.s sweep, rescan: where the bank being walked ends
+                                      ; (t3 stops at the next tick line short of it)
+gc_gtk     = gc_rend + 2      ; gc_drain's ticking loop: pops until its next tick
+gc_cend    = gc_gtk + 2       ; gc_cells: where the cells end
+gc_tstep   = gc_cend + 2      ; gc_tline: the walk's tick spacing
+ig_gvl     = gc_tstep + 2     ; ig_gtick: the vertical counter as last seen (lines
+                              ; 0-255 as $80-$FF, 256-261 as $17D-$17F)
+ig_tp      = ig_gvl + 2       ; ig_vstep: the note being read (4)
+ig_tb      = ig_tp + 4        ; play(): the new buffer (4), its notes, the pass,
+ig_tn      = ig_tb + 4        ; the note, its frames and F
+ig_tw      = ig_tn + 2
+ig_ti      = ig_tw + 2
+ig_tf      = ig_ti + 2        ; (4)
+GC_TOBJ    = 8                ; and every 8 objects drained or rescanned (#81: a
+                              ; gap's worst stays near a third of a frame)
+IG_GCSWEEP = $0400            ; the collector's ticks (#47): every 1 KB of the sweep,
+IG_GCRESCAN = $0400           ; and of a rescan, 64 cells, 16 objects marked (each
+                              ; well under a frame apart: ig_gtick's test needs it)
+ig_t0      = ig_tf + 4        ; play(): ig_fc at its entry, its track's start (#76)
+IG_END     = ig_t0 + 2
 ; The name lines (modules.s, U3c): a site's miss asks them before the
 ; dict, so a name another site found costs no hash and no probe. GLL_N
 ; lines of GLL_SIZE bytes, keyed by (name, dict): the name ($FFFF: none),
@@ -84,7 +156,7 @@ GL_DICT    = 2
 GL_EPOCH   = 6
 GL_LOC     = 8
 GL_CELL    = 12
-        .assert gl_nob + 2 <= gll && gll + GLL_N*GLL_SIZE <= $032000, "the modules' state and the name lines"
+        .assert IG_END <= gll && gll + GLL_N*GLL_SIZE <= $032000, "the modules' state and the name lines"
 nm_heads   = $034000        ; NM_HASH+1 buckets: name index + 1 (0 = empty)
 NM_HASH    = $0FFF          ; a name's hash (objects.s ts_intern, classes.s
                             ; nm_find: one rule, h = h * 9 + c, 12 bits)
@@ -186,7 +258,7 @@ srt_n      = $032C5C        ; how many, the width merged,
 srt_w      = $032C5E
 srt_i      = $032C60        ; and where each merge is (6 words)
 MR_ROWS    = 8              ; methods.s: types with methods (MR_*)
-MT_NAMES   = 79             ; and the names they use (objects.s mt_names)
+MT_NAMES   = 85             ; and the names they use (objects.s mt_names)
 mt_grid    = $032C70        ; methods.s: per type row, per method name: entry + 1
 cp_kwtop   = mt_grid + MR_ROWS*MT_NAMES ; cp_args: keyword names in cp_kwn (nested calls'
 cp_kwn     = cp_kwtop + 2   ; after their caller's), 2 bytes each
@@ -679,7 +751,8 @@ C_FALSE    = $08
 C_TRUE     = $0C
 C_NOTIMPL  = $10            ; NotImplemented (T4 U7: dunders.s)
 C_BUILTIN  = $40            ; builtin k is C_BUILTIN + 4k
-C_METHOD   = $200           ; method k (methods.s mt_tab) is C_METHOD + 4k
+C_METHOD   = $300           ; method k (methods.s mt_tab) is C_METHOD + 4k
+        .assert C_BUILTIN + 4*BI_END <= C_METHOD, "a builtin's cell among the methods' (#5)"
 INT_MAX    = $3FFFFFFF
 
 ; heap object header: type, mark, 16-bit size in bytes (header included)
@@ -947,7 +1020,36 @@ KW_DEL     = 30
 KW_YIELD   = 31
 KW_NONLOCAL = 32
 KW_N       = 35             ; every Python keyword is reserved
-BI_N       = 100            ; builtins, named after the keywords
+BI_N       = 100            ; builtins, named after the keywords (bi_names)
+IG_N       = 21             ; then the iigs module's natives (T6b, mailbox #8,
+                            ; #10): builtins BI_N .. BI_END-1, named <text> in
+                            ; ig_names, so no program reaches one by name; iigs's
+                            ; dict binds each under its public name, the same
+                            ; without the brackets (what ts_putname prints and
+                            ; __name__ gives)
+BI_END     = BI_N + IG_N    ; every builtin: the cells, and the tables by k
+BI_TEXT    = BI_N           ; (ig_names' order)
+BI_SHR     = BI_N + 1
+BI_PALETTE = BI_N + 2
+BI_SCB     = BI_N + 3
+BI_CLEAR   = BI_N + 4
+BI_PLOT    = BI_N + 5
+BI_PIXEL   = BI_N + 6
+BI_LINE    = BI_N + 7
+BI_RECT    = BI_N + 8
+BI_FILL    = BI_N + 9
+BI_HGR     = BI_N + 10
+BI_HPLOT   = BI_N + 11
+BI_HLINE   = BI_N + 12
+BI_MOUSE   = BI_N + 13
+BI_TONE    = BI_N + 14
+BI_NOTE    = BI_N + 15
+BI_INSTR   = BI_N + 16
+BI_WAVETAB = BI_N + 17
+BI_STOP    = BI_N + 18
+BI_PLAY    = BI_N + 19
+BI_PLAYING = BI_N + 20
+        .assert BI_END < 256, "rs_op is RS_CALL + a builtin's number (#9)"
 ; builtins that are also types (isinstance, <class '...'>)
 BI_PRINT   = 0              ; (U9: its restart record)
 BI_STR     = 2
@@ -1370,6 +1472,58 @@ thunk:  jsl entry
 ; source: gc_hold and the rest in $FE, fc_hold and the rest in $FC
 ; (rom.rs checks that both assemble to the same bytes). Entry A16 I16;
 ; exit A16 I16; each as its $FE instance says.
+.macro FRAME_EDGE skip
+; The frame routine (iigs.s ig_frame: the mouse, the voices, the watchdog),
+; once iigs is in use and only on a VBL edge: the one inline edge test,
+; used by vm_poll and the collector's loops (mailbox #45, #49; the lint
+; refuses a hand-rolled one). A16 in; A and P clobbered (sites that keep
+; them use FRAME_TICK); `skip` is the site's own local label.
+        lda f:ig_mon
+        beq skip
+        lda f:$00C019           ; (16 bits: $C01A too, a status)
+        eor f:ig_fvbl
+        and #$0080
+        beq skip
+        jsl ig_frame_l
+skip:
+.endmacro
+.macro FRAME_GC skip
+; The collector's tick (gc.s: its sweep, rescan, cells and drain): its
+; samples can be far apart, so the frame is told by the vertical counter
+; crossing the VBL line since the last one (iigs.s ig_gtick), not by the
+; VBL bit's edge. A16 in; A and P clobbered. `skip`: the site's label.
+        lda f:ig_mon            ; (only while the voices play: the mouse
+        and #IGM_MUSIC          ; waits out a collection in its queue)
+        beq skip
+        jsl ig_gtick_l
+skip:
+.endmacro
+.macro FRAME_ENTER skip
+; The two clocks share one state (#72, #75): ig_fvbl is the VBL bit as of
+; the last sample by either clock (every counter sample sets it from the
+; same read, iigs.s ig_gvset), ig_gvl the line as of the counter's last,
+; so each crossing of line 192 is counted once, whichever clock sees it,
+; and either clock can take over from the other at any instant. A
+; counter-clock region (FRAME_GC's ticks, iigs.s's ig_dtick) syncs first
+; (ig_gsync: the line now, and a VBL the edge clock hasn't counted yet
+; counted now, from one read), and never calls the edge clock inside (an
+; edge counted there leaves ig_gvl behind, and the next sample counts it
+; again). The lint (rom.rs) checks both. A16 in; A and P clobbered.
+; `skip`: the site's label.
+        lda f:ig_mon
+        and #IGM_MUSIC
+        beq skip
+        jsl ig_gsync_l
+skip:
+.endmacro
+.macro FRAME_TICK skip
+; FRAME_EDGE, keeping A and P (php/pha ... pla/plp). A16 in.
+        php
+        pha
+        FRAME_EDGE skip
+        pla
+        plp
+.endmacro
 .macro LEAF_NM_HASH
 ; A = the hash of the A bytes at [p1]: names' one rule (T6a U1b, #11),
 ; h = h * 9 + c, NM_HASH's bits; nm_h = it, nm_len = the length. ts_intern

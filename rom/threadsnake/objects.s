@@ -249,9 +249,11 @@ ts_intern:
 ; fc_nm_hash is its twin, checked byte for byte).
 nm_hash: LEAF_NM_HASH
 
-; Print the name with index A.
+; Print the name with index A (an iigs native's, <text>, without its
+; brackets: defs.s IG_N).
 ; Entry A16 I16; exit A16 I16. A, X, Y, p2 clobbered.
 ts_putname:
+        tay
         asl a
         tax
         lda f:nm_ent,x          ; its text: the length, then the characters
@@ -263,7 +265,14 @@ ts_putname:
         lda f:nm_text,x
         and #$00FF
         tax
-        ldy #$0000
+        cpy #KW_N+BI_N
+        bcc @all
+        cpy #KW_N+BI_END
+        bcs @all
+        inc p2                  ; (a name never ends at a bank's end)
+        dex
+        dex
+@all:   ldy #$0000
 @l:     cpx #$0000
         beq @x
         lda [p2],y
@@ -272,6 +281,38 @@ ts_putname:
         dex
         bra @l
 @x:     rts
+
+; A = the index of iigs native A's public name (A: BI_N .. BI_END-1;
+; its ig_names entry without the brackets), interned on first use.
+; Entry A16 I16; exit A16 I16. X, Y, p2 clobbered (p1 kept).
+ig_pubname:
+        clc
+        adc #KW_N
+        asl a
+        tax
+        lda p1+2
+        pha
+        lda p1
+        pha
+        lda f:nm_ent,x
+        tax
+        inc a                   ; past the length byte and the '<'
+        inc a
+        sta p1
+        lda #^nm_text
+        sta p1+2
+        lda f:nm_text,x
+        and #$00FF
+        dec a
+        dec a
+        jsr ts_intern
+        tax
+        pla
+        sta p1
+        pla
+        sta p1+2
+        txa
+        rts
 
 s_xname: .byte "__name__"
 s_lambda: .byte "<lambda>"
@@ -314,6 +355,14 @@ bi_names:
         .byte 5,"<imp>", 9,"<impstar>", 9,"<sysmods>", 9,"<syspath>" ; (T6a U6)
         .byte 9,"<tryread>", 8,"<newmod>", 9,"<compmod>", 10,"<modready>", 9,"<initing>"
         .byte 7,"<bisrc>", 9,"<findsrc>" ; (T6a U8, U8b)
+; ...then the iigs module's natives, builtins BI_N on (T6b, mailbox #8), in
+; the same run, so builtin k is still name KW_N + k...
+ig_names:
+        .byte 6,"<text>", 5,"<shr>", 9,"<palette>", 5,"<scb>", 7,"<clear>"
+        .byte 6,"<plot>", 7,"<pixel>", 6,"<line>", 6,"<rect>", 6,"<fill>"
+        .byte 5,"<hgr>", 7,"<hplot>", 7,"<hline>", 7,"<mouse>", 6,"<tone>"
+        .byte 6,"<note>", 12,"<instrument>", 11,"<wavetable>", 6,"<stop>"
+        .byte 6,"<play>", 9,"<playing>"
 ; ...then the names of methods and of the attributes and keyword arguments
 ; builtins know (methods.s: MT_FIRST + j is the j-th).
 mt_names:
@@ -338,6 +387,9 @@ mt_names:
         .byte 6,"strict", 4,"base", 6,"rsplit", 8,"fromkeys"
         .byte 4,"send", 5,"close", 5,"throw"
         .byte 8,"<format>"      ; (str.format's place: its name is the builtin's, T5 U3)
+        .byte 4,"mode"          ; (iigs.shr's keyword, T6b U2)
+        .byte 6,"frames", 4,"wave", 3,"vol" ; (iigs.note's, instrument's: U6a)
+        .byte 1,"v", 4,"loop"   ; (iigs.play's: U6b)
 ; ...then the names gens.s's helpers use (compiled on first use, prelude.s
 ; gl_src), interned at boot so a program's names can't crowd them out
 ; (mailbox #87)

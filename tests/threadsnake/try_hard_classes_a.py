@@ -1,5 +1,6 @@
-# KeyboardInterrupt, RecursionError, MemoryError and TimeoutError are
-# caught like any other exception (T3 U3).
+# KeyboardInterrupt, TimeoutError, MemoryError and RecursionError are
+# caught like any other exception (T3 U3). Split from try_hard_classes
+# (T6b-0); the RecursionError through finally is in try_hard_classes_b.
 try:
     raise KeyboardInterrupt
 except KeyboardInterrupt:
@@ -18,14 +19,3 @@ try:
     deep(0)
 except RecursionError as e:
     print('recursion caught:', e)
-log = []
-def g():
-    try:
-        deep(0)
-    finally:
-        log.append('finally')
-try:
-    g()
-except RecursionError:
-    print(log)
-print(deep.__name__)

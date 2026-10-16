@@ -215,6 +215,37 @@ fn serve_runs_exec_eval_and_state_and_reports_errors() {
     assert_eq!(codes, [1, 2, 4, 5, 6]);
 }
 
+/// T6b U2 (mailbox #3, Seam 3): an agent's EXEC that turns SHR on and
+/// then raises leaves the picture up (the flip to text is the REPL's
+/// top-level traceback print, never the raise), and STATE says so.
+#[test]
+fn an_exec_error_leaves_super_hires_up() {
+    let (mut r, seen, _audit) = driving(vec![exec("import iigs; iigs.shr(); 1//0"), Action::State], "pythia().serve()");
+    run_until(&mut r, 4000, |_| results(&seen).len() >= 2);
+    let res = results(&seen);
+    let e = ExecResult::decode(&res[0].2).unwrap();
+    assert!(e.error.starts_with(b"ZeroDivisionError"), "{e:?}");
+    let state = StateResult::decode(&res[1].2).unwrap();
+    assert_eq!(state.mode, b"super hi-res");
+    assert_eq!(r.m.sys.video.newvideo & 0x80, 0x80);
+}
+
+/// T6b U2 (mailbox #3, Seam 3): a KILL ends the session in text, whatever
+/// the agent's EXEC left on the screen.
+#[test]
+fn kill_after_super_hires_comes_back_in_text() {
+    let (mut r, seen, audit) = driving(vec![exec("import iigs; iigs.shr()"), exec("while True: pass")], "pythia().serve()");
+    run_until(&mut r, 4000, |_| !results(&seen).is_empty());
+    assert_eq!(ExecResult::decode(&results(&seen)[0].2).unwrap(), ExecResult::default());
+    r.frames(60);
+    assert_eq!(r.m.sys.video.newvideo & 0x80, 0x80, "the EXEC's picture, the loop running");
+    r.m.sys.write(SENTINEL, b'Q' | 0x80);
+    r.m.sys.write(0x00_C0C9, KILL_KEY);
+    run_until(&mut r, 15, |r| r.m.sys.video.newvideo & 0x80 == 0);
+    kill_resets(&mut r, &audit, 30);
+    assert_eq!(r.m.sys.video.newvideo & 0x80, 0);
+}
+
 /// KILL during an exec: the driver stops it as Ctrl-C does (vm_poll reads
 /// the card's KILLED bit, so a keyboard-masking loop stops too) and prints
 /// KeyboardInterrupt; then the card resets the machine (mailbox #39).
@@ -1388,6 +1419,29 @@ fn an_uncaught_error_pauses_for_the_debugger_and_ctrl_c_lets_it_go() {
     off.exec("", 100).unwrap();
     off.load_program(FIN_ZDIV).unwrap();
     assert_eq!(off.exec("run()", 300).unwrap().text, "fin\nZeroDivisionError: integer division or modulo by zero\n");
+}
+
+/// T6b U6a (mailbox #38, #43): a debugger pause's wait ticks the voices,
+/// so a note's deadline ends it while the program is paused (it can't
+/// drone); and with a card in slot 4, a note typed at >>> plays to its
+/// deadline (bridge.s's KSW hook ticks there too).
+#[test]
+fn the_voices_tick_in_a_pause_and_at_the_prompt_with_a_card() {
+    let sounding = |r: &Repl| r.m.sys.sound.osc[2].ctrl & 1 == 0;
+    let (mut r, _seen, pauses) = debugging(vec![]);
+    r.load_program("import iigs\niigs.note(0, 44000, 90)\n1 // 0\n").unwrap();
+    for c in b"run()\r" { r.press(*c); }
+    run_until(&mut r, 600, |_| pauses.lock().unwrap().iter().any(|p| p.is_some()));
+    assert!(sounding(&r), "paused, the note still sounds");
+    run_until(&mut r, 200, |r| !sounding(r));
+    assert!(pauses.lock().unwrap().last().unwrap().is_some(), "still paused when the note ended");
+    r.press(3);
+    run_until(&mut r, 200, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
+    r.sync();
+    r.exec("iigs.note(0, 44000, 30)", 300).unwrap();
+    let mut f = 0;
+    while sounding(&r) && f < 100 { r.frames(1); f += 1; }
+    assert!((25..=31).contains(&f), "a note at >>> with a card: {f} frames");
 }
 
 /// P6b (b), #41, #15: F6 starts a session with the pause open (FRAMES, an

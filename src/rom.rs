@@ -57,6 +57,7 @@ rom_files!(
     "threadsnake/prelude.s",
     // bank $FF, below Palimpsest
     "threadsnake/prodos.s",
+    "threadsnake/iigs.s",
 );
 
 /// `SOURCE` line number (1-based) -> "file:line".
@@ -195,6 +196,59 @@ mod tests {
         assert_eq!(rom[FF + 0xFDED], 0x4C, "COUT entry is a JMP");
     }
 
+    /// The fill's free runs in `bank` (64 KB of image): every run of `min`
+    /// or more $FF bytes, as (offset, length). Data that happens to be $FF
+    /// counts as free, so a trailer is an upper bound on free space.
+    fn free_runs(bank: &[u8], min: usize) -> Vec<(usize, usize)> {
+        let mut runs = Vec::new();
+        let mut start = None;
+        for (i, &b) in bank.iter().chain([&0u8]).enumerate() {
+            match (b == 0xFF, start) {
+                (true, None) => start = Some(i),
+                (false, Some(s)) => {
+                    if i - s >= min { runs.push((s, i - s)); }
+                    start = None;
+                }
+                _ => {}
+            }
+        }
+        runs
+    }
+
+    #[test]
+    fn free_runs_finds_long_fill_only() {
+        let mut b = vec![0xFFu8; 300];
+        b[0] = 1;
+        b[100] = 2;
+        b[120] = 3;
+        assert_eq!(free_runs(&b, 64), vec![(1, 99), (121, 179)]);
+        assert_eq!(free_runs(&[0xFF; 63], 64), vec![]);
+        assert_eq!(free_runs(&[0xFF; 64], 64), vec![(0, 64)]);
+    }
+
+    /// T6b-0: each bank's trailer, measured, never estimated:
+    /// `cargo test --lib bank_report -- --ignored --nocapture`.
+    /// Used is the highest non-fill byte + 1 ($FF: below $C100, the part
+    /// Threadsnake's code grows into); free is the runs of 64+ fill bytes.
+    #[test]
+    #[ignore]
+    fn bank_report() {
+        let rom = image().unwrap();
+        for bank in 0xFCusize..=0xFF {
+            let off = (bank << 16) - ROM_BASE as usize;
+            let b = &rom[off..off + 0x1_0000];
+            let top = if bank == 0xFF { 0xC100 } else { 0x1_0000 };
+            let used = b[..top].iter().rposition(|&x| x != 0xFF).map_or(0, |i| i + 1);
+            let runs = free_runs(b, 64);
+            let free: usize = runs.iter().map(|r| r.1).sum();
+            println!("bank ${bank:02X}: used {used}{} free {free} in {} runs of 64+",
+                if bank == 0xFF { " (below $C100)" } else { "" }, runs.len());
+            for (s, n) in runs.iter().filter(|r| r.1 >= 1024) {
+                println!("    ${bank:02X}:{s:04X}-{:04X} {n}", s + n - 1);
+            }
+        }
+    }
+
     /// Threadsnake spans three code banks: the lexer and compiler in $FD,
     /// the str methods in $FC, everything else in $FE, joined by the long
     /// veneers in seam.s.
@@ -250,6 +304,34 @@ mod tests {
         assert!(bad.iter().any(|b| b.contains("ed_yieldgen") && b.contains("wrong bank")), "{bad:?}");
     }
 
+    /// T6b U3b (mailbox #22, lead): iigs.s's messages live in $FF (ef_*),
+    /// read only through ts_raise_ff_l; one raised through $FE's reader is
+    /// caught, and so is an ef_ message outside $FF.
+    #[test]
+    fn an_ff_message_is_read_from_ff() {
+        let mutate = |from: &str, to: &str| {
+            let files: Vec<(&str, String)> = FILES.iter().map(|(n, t)| {
+                let t = if *n == "threadsnake/iigs.s" {
+                    assert!(t.contains(from), "{from:?} moved");
+                    t.replacen(from, to, 1)
+                } else {
+                    t.to_string()
+                };
+                (*n, t)
+            }).collect();
+            let refs: Vec<(&str, &str)> = files.iter().map(|(n, t)| (*n, t.as_str())).collect();
+            bank_lint(&refs)
+        };
+        let bad = mutate("@off:   ldx #ef_igoff & $FFFF\n        jml ts_raise_ff_l", "@off:   ldx #ef_igoff & $FFFF\n        jml ts_raise_l");
+        assert!(bad.iter().any(|b| b.contains("ef_igoff") && b.contains("wrong bank")), "{bad:?}");
+        let bad = mutate("@off:   ldx #ef_igoff & $FFFF\n        jml ts_raise_ff_l", "@off:   ldx #e_keyerror & $FFFF\n        jml ts_raise_ff_l");
+        assert!(bad.iter().any(|b| b.contains("e_keyerror") && b.contains("wrong bank")), "{bad:?}");
+        assert!(bank_lint(FILES).is_empty());
+        let img = assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF).unwrap();
+        assert!(img.symbols.iter().filter(|(k, _)| k.starts_with("e_ig")).count() == 0, "no iigs message left in $FE");
+        assert!(img.symbols.iter().filter(|(k, _)| k.starts_with("ef_")).all(|(_, &v)| v >> 16 == 0xFF));
+    }
+
     /// T6a-0: the compiler's yield messages, moved to $FD (ed_*), print
     /// whole through ts_raise_fd_l (the oracle compares a SyntaxError by
     /// its type only, so this is their text's pin).
@@ -298,7 +380,8 @@ mod tests {
             let mut bank = None;
             // (#13) the last immediate X got: an ec_* message is $FC's, read
             // only by ts_raise_fc_l and ts_puts_fc; an ed_* $FD's, read only
-            // by ts_raise_fd_l; an e_* (or s_*) is $FE's, read by the rest
+            // by ts_raise_fd_l; an ef_* $FF's, by ts_raise_ff_l (T6b U3b);
+            // an e_* (or s_*) is $FE's, read by the rest
             let mut last_x = String::new();
             for (n, raw) in text.lines().enumerate() {
                 let code = raw.split(';').next().unwrap().trim();
@@ -324,10 +407,16 @@ mod tests {
                 if ["jml", "jsl", "jmp", "jsr"].contains(&mn.as_str()) {
                     let fc_reader = ["ts_raise_fc_l", "ts_raise_fc", "ts_puts_fc"].contains(&operand);
                     let fd_reader = operand == "ts_raise_fd_l";
+                    let ff_reader = operand == "ts_raise_ff_l";
                     let fe_reader = ["ts_raise_l", "ts_raise", "ts_puts_l", "ts_puts"].contains(&operand);
                     let ec = last_x.starts_with("ec_");
                     let ed = last_x.starts_with("ed_");
-                    if (fc_reader && !ec) || (fd_reader && !ed) || (fe_reader && (ec || ed)) {
+                    let ef = last_x.starts_with("ef_");
+                    // (T6b U3b: iigs.s's ig_args raises a spec's message
+                    // with tax, X unseen here: an empty last_x passes for
+                    // $FF's reader, and the specs' .words are checked below)
+                    if (fc_reader && !ec) || (fd_reader && !ed) || (ff_reader && !ef && !last_x.is_empty())
+                        || (fe_reader && (ec || ed || ef)) {
                         bad.push(format!("{name}:{}: {}  (the message {last_x} read from the wrong bank)", n + 1, raw.trim()));
                     }
                     last_x.clear();
@@ -342,6 +431,12 @@ mod tests {
                     let id: String = msg.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
                     if label_bank(&id) != Some(0xFD) {
                         bad.push(format!("{name}:{}: {}  (an ed_ message is $FD's)", n + 1, raw.trim()));
+                    }
+                }
+                if let Some(msg) = operand.strip_prefix('#').filter(|o| o.starts_with("ef_")) {
+                    let id: String = msg.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                    if label_bank(&id) != Some(0xFF) {
+                        bad.push(format!("{name}:{}: {}  (an ef_ message is $FF's)", n + 1, raw.trim()));
                     }
                 }
                 // ts_raise reads its message from $FE, whoever raises.
@@ -662,7 +757,7 @@ mod tests {
             // dn_binret's: __contains__'s answer, the != made from __eq__'s
             ("truth", "NOPL result truth", &["op_return"]),
             // zip(strict=), splitlines()
-            ("truth", "NOPL argument truth", &["bxv_zip", "sxv_splitlines"]),
+            ("truth", "NOPL argument truth", &["bxv_zip", "sxv_splitlines", "bi_shr", "bi_play"]),
             ("item", "FRK_GETI", &["op_subscr"]),
             ("item", "FRK_SETI", &["op_store_subscr"]),
             ("item", "FRK_DELI", &["op_delete_subscr"]),
@@ -1474,6 +1569,1531 @@ mod tests {
         }
     }
 
+    /// T6b U1: `iigs` is a built-in module of natives. Each is bound into
+    /// the module's dict under its public name without being a global
+    /// builtin, and a disk's IIGS.PY never shadows the ROM's module.
+    #[test]
+    fn iigs_is_a_module_of_natives() {
+        use crate::prodos::{build, Node, BLOCKS_140K};
+        let src = b"text = 'the disk'\n".to_vec();
+        let img = build(&[Node::File("iigs.py".into(), src.clone()), Node::File("probe.py".into(), src)], "LIBS", BLOCKS_140K).unwrap();
+        for torture in [false, true] {
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            r.insert_disk(&img).unwrap();
+            if torture { r.torture(); }
+            let budget = if torture { 12_000 } else { 600 };
+            let mut ex = |line: &str| r.exec(line, budget).unwrap().text;
+            assert_eq!(ex("import probe; print(probe.text)"), "the disk\n", "the disk is readable");
+            assert_eq!(ex("import iigs; print(iigs.__name__, repr(iigs.text), iigs.text.__name__)"),
+                "iigs <built-in function text> text\n");
+            assert_eq!(ex("print(iigs.text())"), "None\n");
+            assert_eq!(ex("print(sorted(vars(iigs)))"), "['__doc__', '__name__', 'clear', 'fill', 'hgr', 'hline', 'hplot', 'instrument', 'line', 'mouse', 'note', 'palette', 'pixel', 'play', 'playing', 'plot', 'rect', 'scb', 'shr', 'stop', 'text', 'tone', 'wavetable']\n");
+            assert!(ex("text").ends_with("NameError: name 'text' is not defined\n"));
+            assert_eq!(ex("from iigs import text; print(text is iigs.text)"), "True\n");
+            // the methods' names follow the natives' (mailbox #8, #10: clear is both)
+            assert_eq!(ex("print(repr([].append), repr({}.items), repr([].clear))"),
+                "<built-in method append of list object> <built-in method items of dict object> <built-in method clear of list object>\n");
+            assert_eq!(ex("a = [1]; a.clear(); s = {1}; s.clear(); print(a, s)"), "[] set()\n");
+            let e = ex("iigs.text(1)");
+            assert!(e.starts_with("TypeError: text") && !e.contains('<'), "{e}");
+            assert_eq!(ex("print(iigs.text.__name__ is iigs.text.__name__)"), "True\n", "interned once (#11)");
+        }
+    }
+
+    /// T6b U2: the default palettes, as iigs.s writes them: 320 is
+    /// QuickDraw II's standard 320 palette; 640 is black, blue, orange, white in
+    /// each column group.
+    const IG_PAL320: [u16; 16] = [0x000, 0x777, 0x841, 0x72C, 0x00F, 0x080, 0xF70, 0xD00,
+                                  0xFA9, 0xFF0, 0x0E0, 0x4DF, 0xDAF, 0x78F, 0xCCC, 0xFFF];
+    const IG_PAL640: [u16; 4] = [0x000, 0x00F, 0xF70, 0xFFF];
+
+    fn e1(r: &crate::threadsnake::Repl, off: usize) -> u8 {
+        r.m.sys.mem.slow[0x1_0000 + off]
+    }
+
+    fn palette0(r: &crate::threadsnake::Repl) -> Vec<u16> {
+        (0..16).map(|i| e1(r, 0x9E00 + 2 * i) as u16 | (e1(r, 0x9E01 + 2 * i) as u16) << 8).collect()
+    }
+
+    /// T6b U2: shr() and text(): newvideo, the SCBs, palette 0, the pixels.
+    #[test]
+    fn iigs_shr_turns_super_hires_on_and_text_off() {
+        for torture in [false, true] {
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            if torture { r.torture(); }
+            let b = if torture { 12_000 } else { 600 };
+            let boot = r.m.sys.video.newvideo;
+            assert_eq!(boot, 0x41, "Palimpsest's classic video ($41, palimpsest.s), kept by ts_init's switch (#19)");
+            assert_eq!(r.exec("import iigs; iigs.shr()", b).unwrap().text, "");
+            assert_eq!(r.m.sys.video.newvideo, boot | 0xC0, "SHR on, linear");
+            assert!((0..200).all(|y| e1(&r, 0x9D00 + y) == 0x00), "320, palette 0");
+            assert_eq!(palette0(&r), IG_PAL320);
+            assert!((0x2000..0x9D00).all(|a| e1(&r, a) == 0), "cleared");
+            assert_eq!(r.exec("iigs.text()", b).unwrap().text, "");
+            assert_eq!(r.m.sys.video.newvideo, boot);
+            for line in ["iigs.shr(640)", "iigs.shr(mode=640)"] {
+                r.exec("iigs.shr()", b).unwrap();
+                assert_eq!(r.exec(line, b).unwrap().text, "", "{line}");
+                assert!((0..200).all(|y| e1(&r, 0x9D00 + y) == 0x80), "{line}: 640, palette 0");
+                assert_eq!(palette0(&r), [IG_PAL640; 4].concat(), "{line}");
+            }
+            // clear=False: only each SCB's bit 7; pixels, palettes and the
+            // SCBs' other bits stay
+            r.exec("iigs.shr(); iigs.scb(5, 0x23); iigs.palette(0, 3, 0xABC); iigs.clear(7)", b).unwrap();
+            r.exec("iigs.text()", b).unwrap();
+            assert_eq!(r.exec("iigs.shr(640, False)", b).unwrap().text, "");
+            assert_eq!(r.m.sys.video.newvideo & 0x80, 0x80);
+            assert_eq!(e1(&r, 0x9D05), 0xA3);
+            assert_eq!(e1(&r, 0x9D06), 0x80);
+            assert_eq!(palette0(&r)[3], 0xABC);
+            assert_eq!(e1(&r, 0x2000 + 160 * 6), 0x77, "the pixels are 320's, kept");
+            assert_eq!(r.exec("iigs.shr(clear=False, mode=320)", b).unwrap().text, "");
+            assert_eq!((e1(&r, 0x9D05), e1(&r, 0x9D06)), (0x23, 0x00));
+        }
+    }
+
+    /// T6b U2: palette, scb and clear write $E1; clear(1) shows palette
+    /// 0's colour 1; out of range is ValueError, a non-int TypeError, and
+    /// nothing is written.
+    #[test]
+    fn iigs_palette_scb_clear() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        let mut ex = |r: &mut crate::threadsnake::Repl, l: &str| r.exec(l, 600).unwrap().text;
+        assert_eq!(ex(&mut r, "import iigs; iigs.shr(); iigs.palette(2, 15, 0x123); iigs.clear(1); iigs.scb(199, 0xFF)"), "");
+        assert_eq!((e1(&r, 0x9E00 + 2 * 32 + 30), e1(&r, 0x9E00 + 2 * 32 + 31)), (0x23, 0x01));
+        assert_eq!(e1(&r, 0x9D00 + 199), 0xFF);
+        assert_eq!(ex(&mut r, "iigs.scb(199, 0)"), "");
+        assert!((0x2000..0x9D00).all(|a| e1(&r, a) == 0x11));
+        r.frames(2);
+        let (x, y) = (crate::video::BORDER_X + 100, crate::video::BORDER_Y + 50);
+        assert_eq!(r.m.sys.fb[y * crate::video::FB_W + x], crate::video::rgb12(0x777), "palette 0's colour 1");
+        for (line, err) in [
+            ("iigs.shr(400)", "ValueError: mode must be 320 or 640"),
+            ("iigs.palette(16, 0, 0)", "ValueError: palette must be in range(0, 16)"),
+            ("iigs.palette(0, 16, 0)", "ValueError: entry must be in range(0, 16)"),
+            ("iigs.palette(0, 0, 0x1000)", "ValueError: color must be in range(0, 0x1000)"),
+            ("iigs.scb(200, 0)", "ValueError: line must be in range(0, 200)"),
+            ("iigs.scb(0, 256)", "ValueError: byte must be in range(0, 256)"),
+            ("iigs.clear(16)", "ValueError: color must be in range(0, 16)"),
+            ("iigs.clear('a')", "TypeError: 'str' object cannot be interpreted as an integer"),
+            ("iigs.palette(0, 0)", "TypeError: palette expected 3 arguments, got 2"),
+            ("iigs.shr(320, mode=320)", "TypeError: shr() got multiple values for argument 'mode'"),
+            ("iigs.shr(depth=8)", "TypeError: shr() got an unexpected keyword argument 'depth'"),
+        ] {
+            assert!(ex(&mut r, line).ends_with(&format!("{err}\n")), "{line}: {}", ex(&mut r, "1"));
+        }
+        // (NOPL argument truth) an instance's __bool__ for clear=: loud
+        r.load_program("import iigs\nclass B:\n    def __bool__(self):\n        return False\niigs.shr(clear=B())\n").unwrap();
+        let o = r.exec("run()", 600).unwrap().text;
+        assert!(o.starts_with("SystemError"), "{o}");
+        assert_eq!(ex(&mut r, "iigs.shr(clear=0); iigs.text()"), "");
+        // 640 on one line: a colour past 3 is refused, before anything is written
+        assert_eq!(ex(&mut r, "iigs.scb(100, 0x80)"), "");
+        assert!(ex(&mut r, "iigs.clear(5)").ends_with("ValueError: color must be in range(0, 4)\n"));
+        assert!((0x2000..0x9D00).all(|a| e1(&r, a) == 0x11), "nothing half-drawn");
+        assert_eq!(ex(&mut r, "iigs.clear(2)"), "");
+        assert_eq!((e1(&r, 0x2000), e1(&r, 0x2000 + 160 * 100), e1(&r, 0x2000 + 160 * 100 + 159)), (0x22, 0xAA, 0xAA));
+    }
+
+    /// T6b U2 (mailbox #3, Seam 3): the REPL's top-level traceback print
+    /// turns text back on, so an error is never invisible; a program that
+    /// ends normally leaves the picture up. So does Ctrl-C.
+    #[test]
+    fn iigs_an_error_at_the_prompt_turns_text_on() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.exec("import iigs; iigs.shr()", 600).unwrap();
+        assert_eq!(r.m.sys.video.newvideo & 0x80, 0x80, "left up");
+        assert!(r.exec("1//0", 600).unwrap().text.ends_with("ZeroDivisionError: integer division or modulo by zero\n"));
+        assert_eq!(r.m.sys.video.newvideo & 0x80, 0, "text for the traceback");
+        r.exec("iigs.shr()", 600).unwrap();
+        r.load_program("try:\n    1//0\nexcept ZeroDivisionError:\n    pass\n").unwrap();
+        assert_eq!(r.exec("run()", 600).unwrap().text, "");
+        assert_eq!(r.m.sys.video.newvideo & 0x80, 0x80, "a caught error isn't one");
+        r.load_program("while True:\n    pass\n").unwrap();
+        for c in b"run()\r" { r.press(*c); }
+        r.frames(30);
+        r.press(3);
+        r.frames(10);
+        assert_eq!(r.m.sys.video.newvideo & 0x80, 0, "Ctrl-C: {:?}", String::from_utf8_lossy(&r.m.sys.scc.b.tx[r.m.sys.scc.b.tx.len().saturating_sub(80)..]));
+        r.exec("iigs.shr()", 600).unwrap();
+        r.m.reset();
+        r.frames(120);
+        assert_eq!(r.m.sys.video.newvideo & 0x80, 0, "a reset");
+    }
+
+    /// T6b U3: a reference for the drawing calls, in Rust: SHR's pixel
+    /// area (32,000 bytes from $E1:2000) and its SCBs, one point at a time,
+    /// clipped to the point's own line's mode.
+    struct ShrRef { pix: Vec<u8>, scb: Vec<u8> }
+
+    impl ShrRef {
+        fn of(r: &crate::threadsnake::Repl) -> ShrRef {
+            ShrRef { pix: (0..32000).map(|i| e1(r, 0x2000 + i)).collect(), scb: (0..200).map(|y| e1(r, 0x9D00 + y)).collect() }
+        }
+        fn put(&mut self, x: i32, y: i32, c: u8) {
+            if !(0..200).contains(&y) { return; }
+            let row = y as usize * 160;
+            if self.scb[y as usize] & 0x80 != 0 {
+                if !(0..640).contains(&x) { return; }
+                let (b, sh) = (row + x as usize / 4, 6 - 2 * (x as usize & 3));
+                self.pix[b] = self.pix[b] & !(3 << sh) | (c & 3) << sh;
+            } else {
+                if !(0..320).contains(&x) { return; }
+                let b = row + x as usize / 2;
+                self.pix[b] = if x & 1 == 0 { self.pix[b] & 0x0F | c << 4 } else { self.pix[b] & 0xF0 | c };
+            }
+        }
+        fn line(&mut self, (mut x0, mut y0): (i32, i32), (x1, y1): (i32, i32), c: u8) {
+            let (dx, sx) = ((x1 - x0).abs(), if x0 < x1 { 1 } else { -1 });
+            let (dy, sy) = (-(y1 - y0).abs(), if y0 < y1 { 1 } else { -1 });
+            let mut err = dx + dy;
+            loop {
+                self.put(x0, y0, c);
+                if x0 == x1 && y0 == y1 { break; }
+                let e2 = 2 * err;
+                if e2 >= dy { err += dy; x0 += sx; }
+                if e2 <= dx { err += dx; y0 += sy; }
+            }
+        }
+        fn fill(&mut self, (x0, y0): (i32, i32), (x1, y1): (i32, i32), c: u8) {
+            for y in y0.min(y1)..=y0.max(y1) { for x in x0.min(x1)..=x0.max(x1) { self.put(x, y, c); } }
+        }
+        fn rect(&mut self, (x0, y0): (i32, i32), (x1, y1): (i32, i32), c: u8) {
+            for x in x0.min(x1)..=x0.max(x1) { self.put(x, y0, c); self.put(x, y1, c); }
+            for y in y0.min(y1)..=y0.max(y1) { self.put(x0, y, c); self.put(x1, y, c); }
+        }
+        fn same(&self, r: &crate::threadsnake::Repl, what: &str) {
+            let got = ShrRef::of(r);
+            if let Some(i) = (0..32000).find(|&i| got.pix[i] != self.pix[i]) {
+                panic!("{what}: first difference at line {}, byte {}: got {:02X}, expected {:02X}", i / 160, i % 160, got.pix[i], self.pix[i]);
+            }
+        }
+    }
+
+    /// T6b U3: plot and pixel: the pixel bytes (nibbles in 320, 2-bit pairs
+    /// in 640), x = 639, off the screen ignored with nothing written either
+    /// side of the pixel area, pixel()'s ValueError, the colour per line.
+    #[test]
+    fn iigs_plot_and_pixel() {
+        for torture in [false, true] {
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            if torture { r.torture(); }
+            let b = if torture { 12_000 } else { 600 };
+            let mut ex = |r: &mut crate::threadsnake::Repl, l: &str| r.exec(l, b).unwrap().text;
+            assert_eq!(ex(&mut r, "import iigs; iigs.shr(); iigs.scb(1, 0x80)"), "");
+            assert_eq!(ex(&mut r, "iigs.plot(0, 0, 5); iigs.plot(1, 0, 7); iigs.plot(319, 0, 15)"), "");
+            assert_eq!((e1(&r, 0x2000), e1(&r, 0x2000 + 159)), (0x57, 0x0F));
+            assert_eq!(ex(&mut r, "iigs.plot(0, 1, 3); iigs.plot(2, 1, 1); iigs.plot(639, 1, 2)"), "");
+            assert_eq!((e1(&r, 0x20A0), e1(&r, 0x20A0 + 159)), (0b11_00_01_00, 0b00_00_00_10));
+            assert_eq!(ex(&mut r, "print(iigs.pixel(0, 0), iigs.pixel(1, 0), iigs.pixel(319, 0), iigs.pixel(639, 1), iigs.pixel(2, 1))"), "5 7 15 2 1\n");
+            let before: Vec<u8> = r.m.sys.mem.slow[0x1_0000..0x2_0000].to_vec();
+            assert_eq!(ex(&mut r, "for p in [(-1, 0), (320, 0), (0, -1), (0, 200), (640, 1), (-5, 1), (10**6, 3), (3, -10**6)]:\n    iigs.plot(p[0], p[1], 3)\n"), "");
+            assert_eq!(ex(&mut r, "for p in [(-1, 0), (320, 0), (0, -1), (0, 200), (10**6, 3), (3, -10**6)]:\n    iigs.plot(p[0], p[1], 9)\n"), "");
+            assert!(r.m.sys.mem.slow[0x1_0000..0x2_0000] == before[..], "an off-screen plot wrote nothing in $E1");
+            for (line, err) in [
+                ("iigs.pixel(320, 0)", "ValueError: pixel is off the screen"),
+                ("iigs.pixel(0, 200)", "ValueError: pixel is off the screen"),
+                ("iigs.pixel(-1, 1)", "ValueError: pixel is off the screen"),
+                ("iigs.plot(0, 1, 4)", "ValueError: color must be in range(0, 4)"),
+                // one rule (#25): a 640 row in y refuses, whatever x is
+                ("iigs.plot(-5, 1, 7)", "ValueError: color must be in range(0, 4)"),
+                ("iigs.plot(640, 1, 7)", "ValueError: color must be in range(0, 4)"),
+                ("iigs.fill(-100, 0, -50, 10, 7)", "ValueError: color must be in range(0, 4)"),
+                ("iigs.plot(0, 0, 16)", "ValueError: color must be in range(0, 16)"),
+                ("iigs.plot(0, 'a', 1)", "TypeError: 'str' object cannot be interpreted as an integer"),
+            ] {
+                let o = ex(&mut r, line);
+                assert!(o.ends_with(&format!("{err}\n")), "{line}: {o}");
+            }
+            assert_eq!(e1(&r, 0x20A0), 0b11_00_01_00, "the refused plot wrote nothing");
+        }
+    }
+
+    /// T6b U3b (#24, #25): ig_args clears its keyword list after each use,
+    /// so a native given keywords (bi_kwok) without a list of its own
+    /// refuses them. Probed on a ROM where palette takes keywords.
+    #[test]
+    fn iigs_a_native_without_its_own_keyword_list_refuses_keywords() {
+        let src = SOURCE.replacen("        .byte 0, 1, 0, 0, 0     ; <text>, <shr> (mode=, clear=), <palette>",
+                                  "        .byte 0, 1, 1, 0, 0     ; <text>, <shr> (mode=, clear=), <palette>", 1);
+        assert_ne!(src, SOURCE, "bi_kwok's iigs row moved");
+        let img = assemble(&src, ROM_BASE, ROM_SIZE, 0xFF).unwrap();
+        let mut r = crate::threadsnake::Repl::boot_rom(img.bytes).unwrap();
+        assert_eq!(r.exec("import iigs; iigs.shr(mode=320)", 600).unwrap().text, "");
+        let o = r.exec("iigs.palette(0, 0, 0, mode=1)", 600).unwrap().text;
+        assert!(o.ends_with("TypeError: palette() got an unexpected keyword argument 'mode'\n"), "{o}");
+    }
+
+    /// T6b U3: line, rect and fill against the Rust reference, byte for
+    /// byte: the eight octants, both ends, clipping, corners swapped, a
+    /// 640 line among 320 ones; a colour a touched line can't hold is
+    /// refused before anything is written.
+    #[test]
+    fn iigs_line_rect_fill_match_the_reference() {
+        for torture in [false, true] {
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            if torture { r.torture(); }
+            let b = if torture { 40_000 } else { 2_000 };
+            r.exec("import iigs; iigs.shr(); iigs.scb(150, 0x80); iigs.scb(151, 0x80)", b).unwrap();
+            let mut want = ShrRef::of(&r);
+            let mut prog = String::from("import iigs\n");
+            let ends = [(250, 130), (250, 70), (190, 10), (130, 10), (70, 70), (70, 130), (130, 190), (190, 190),
+                        (160, 100), (-40, 260), (400, -30), (319, 199), (0, 0)];
+            for (k, &e) in ends.iter().enumerate() {
+                let c = (k % 3 + 1) as u8;
+                want.line((160, 100), e, c);
+                prog += &format!("iigs.line(160, 100, {}, {}, {c})\n", e.0, e.1);
+            }
+            want.line((-4096, 150), (4095, 151), 2);
+            prog += "iigs.line(-4096, 150, 4095, 151, 2)\n";
+            want.line((-4096, -4096), (4095, 4095), 3);
+            prog += "iigs.line(-4096, -4096, 4095, 4095, 3)\n";
+            want.fill((300, 199), (290, 140), 3);
+            prog += "iigs.fill(300, 199, 290, 140, 3)\n";
+            want.fill((-10, -10), (20, 5), 1);
+            prog += "iigs.fill(-10, -10, 20, 5, 1)\n";
+            want.fill((600, 150), (700, 151), 1);
+            prog += "iigs.fill(600, 150, 700, 151, 1)\n";
+            want.rect((10, 20), (5, 145), 2);
+            prog += "iigs.rect(10, 20, 5, 145, 2)\n";
+            want.rect((100, 149), (330, 152), 1);
+            prog += "iigs.rect(100, 149, 330, 152, 1)\n";
+            want.rect((40, 40), (40, 40), 3);
+            prog += "iigs.rect(40, 40, 40, 40, 3)\n";
+            r.load_program(&prog).unwrap();
+            assert_eq!(r.exec("run()", b).unwrap().text, "");
+            want.same(&r, "the drawing");
+            // a colour the 640 lines can't hold: refused, nothing written
+            let before = ShrRef::of(&r);
+            for line in ["iigs.line(0, 140, 10, 160, 5)", "iigs.fill(0, 151, 0, 151, 4)", "iigs.rect(0, 100, 1, 200, 7)"] {
+                let o = r.exec(line, b).unwrap().text;
+                assert!(o.ends_with("ValueError: color must be in range(0, 4)\n"), "{line}: {o}");
+            }
+            before.same(&r, "nothing half-drawn");
+            for line in ["iigs.line(0, 0, 4096, 0, 1)", "iigs.fill(-4097, 0, 0, 0, 1)", "iigs.line(-5000, 0, 10, 10, 1)"] {
+                assert!(r.exec(line, b).unwrap().text.ends_with("ValueError: coordinate must be in range(-4096, 4096)\n"), "{line}");
+            }
+            // a full-screen fill is clear()
+            r.exec("iigs.shr(); iigs.fill(319, 199, 0, 0, 6)", b).unwrap();
+            assert!((0x2000..0x9D00).all(|a| e1(&r, a) == 0x66));
+        }
+    }
+
+    /// Every forward use, in SOURCE's order, of a symbol below $100 in an
+    /// instruction's operand that isn't long (`f:`, jsl/jml) or immediate:
+    /// the assembler sizes such a forward reference absolute and never
+    /// shrinks it, so with DBR = $FF a direct-page store goes into ROM,
+    /// silently (T6b U4 met it in iigs.s; the verifier's fwdscan, mailbox
+    /// #29, #30).
+    fn forward_dp_uses(files: &[(&str, &str)]) -> Vec<String> {
+        let img = assemble(&files.iter().map(|(_, t)| *t).collect::<String>(), ROM_BASE, ROM_SIZE, 0xFF).unwrap();
+        let lines: Vec<(&str, usize, &str)> = files.iter()
+            .flat_map(|(n, t)| t.lines().enumerate().map(move |(i, l)| (*n, i + 1, l))).collect();
+        let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        let mut defined: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        for (k, (_, _, l)) in lines.iter().enumerate() {
+            let name: &str = &l[..l.find(|c: char| !ident(c)).unwrap_or(l.len())];
+            let rest = l[name.len()..].trim_start();
+            if !name.is_empty() && (rest.starts_with('=') || rest.starts_with(':')) {
+                defined.entry(name).or_insert(k);
+            }
+        }
+        let mut bad = Vec::new();
+        for (k, (f, i, l)) in lines.iter().enumerate() {
+            let code = l.split(';').next().unwrap();
+            let name_end = code.find(|c: char| !ident(c)).unwrap_or(code.len());
+            if code[name_end..].trim_start().starts_with('=') { continue; }
+            let code = code.split_once(':').filter(|(lab, _)| !lab.contains(' ') && !["f", "a", "z"].contains(lab)).map_or(code, |(_, r)| r).trim();
+            let (mn, arg) = code.split_once(char::is_whitespace).map_or((code, ""), |(m, a)| (m, a.trim()));
+            if mn.len() != 3 || mn.starts_with('.') || arg.starts_with('#') || arg.starts_with("f:")
+                || ["jsl", "jml"].contains(&mn.to_ascii_lowercase().as_str()) { continue; }
+            let arg: String = arg.split('"').step_by(2).collect();
+            // (a small constant shifted into an address, CP_BANK<<16, is no
+            // alias: only the token a << follows is skipped, #34)
+            let shifted: Vec<&str> = arg.split("<<").map(|p| p.trim_end()).filter(|p| p.len() < arg.len())
+                .map(|p| &p[p.rfind(|c: char| !ident(c)).map_or(0, |i| i + 1)..]).collect();
+            for t in arg.split(|c: char| !ident(c)).filter(|t| !t.is_empty() && !t.starts_with(|c: char| c.is_ascii_digit()) && !shifted.contains(t)) {
+                if let (Some(&d), Some(&v)) = (defined.get(t), img.symbols.get(t)) {
+                    if d > k && v < 0x100 {
+                        bad.push(format!("{f}:{i}: {}  ({t} = ${v:02X}, defined later)", l.trim()));
+                    }
+                }
+            }
+        }
+        bad
+    }
+
+    /// T6b U4b: no direct-page alias is used before it's defined, in any
+    /// file; the verifier's planted case (iigs.s's alias block moved to its
+    /// end) is caught.
+    #[test]
+    fn no_direct_page_name_is_used_before_its_definition() {
+        let bad = forward_dp_uses(FILES);
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+        let planted: Vec<(&str, String)> = FILES.iter().map(|(n, t)| {
+            if *n != "threadsnake/iigs.s" { return (*n, t.to_string()); }
+            let a = t.find("ig_x       = t1").expect("iigs.s's alias block");
+            let b = a + t[a..].find("\n; mp:").expect("its end");
+            (*n, format!("{}{}\n{}\n", &t[..a], &t[b..], &t[a..b]))
+        }).collect();
+        let refs: Vec<(&str, &str)> = planted.iter().map(|(n, t)| (*n, t.as_str())).collect();
+        let bad = forward_dp_uses(&refs);
+        assert!(bad.iter().any(|b| b.contains("ig_x")), "the planted case: {bad:?}");
+        // and one behind a shift (the verifier's #34): zz_fa+(1<<0), zz_fa defined at the end
+        let planted: Vec<(&str, String)> = FILES.iter().map(|(n, t)| {
+            if *n != "threadsnake/iigs.s" { return (*n, t.to_string()); }
+            let a = t.find("ig_text:\n").expect("ig_text");
+            (*n, format!("{}ig_text:\n        sta zz_fa+(1<<0)\n{}zz_fa      = $44\n", &t[..a], &t[a + "ig_text:\n".len()..]))
+        }).collect();
+        let refs: Vec<(&str, &str)> = planted.iter().map(|(n, t)| (*n, t.as_str())).collect();
+        let bad = forward_dp_uses(&refs);
+        assert!(bad.iter().any(|b| b.contains("zz_fa")), "the shifted planted case: {bad:?}");
+    }
+
+    /// T6b U4: a reference for HGR, Applesoft's HCOLOR: bank 0's page 1
+    /// ($2000-$3FFF, the rows interleaved), 7 dots a byte, bit 7 the colour
+    /// group (HCOLOR 4-7); 1 and 5 light odd columns only, 2 and 6 even
+    /// ones, 3 and 7 all, 0 and 4 none.
+    struct HgrRef { mem: Vec<u8> }
+
+    impl HgrRef {
+        fn of(r: &crate::threadsnake::Repl) -> HgrRef {
+            HgrRef { mem: r.m.sys.mem.fast[0x2000..0x4000].to_vec() }
+        }
+        fn put(&mut self, x: i32, y: i32, c: u8) {
+            if !(0..280).contains(&x) || !(0..192).contains(&y) { return; }
+            let a = crate::video::hires_addr(false, y as usize) - 0x2000 + x as usize / 7;
+            let bit = 1u8 << (x % 7);
+            let on = match c & 3 { 0 => false, 3 => true, 1 => x & 1 == 1, _ => x & 1 == 0 };
+            let hi = if c >= 4 { 0x80 } else { 0 };
+            self.mem[a] = (self.mem[a] & !bit & 0x7F) | if on { bit } else { 0 } | hi;
+        }
+        fn line(&mut self, (mut x0, mut y0): (i32, i32), (x1, y1): (i32, i32), c: u8) {
+            let (dx, sx) = ((x1 - x0).abs(), if x0 < x1 { 1 } else { -1 });
+            let (dy, sy) = (-(y1 - y0).abs(), if y0 < y1 { 1 } else { -1 });
+            let mut err = dx + dy;
+            loop {
+                self.put(x0, y0, c);
+                if x0 == x1 && y0 == y1 { break; }
+                let e2 = 2 * err;
+                if e2 >= dy { err += dy; x0 += sx; }
+                if e2 <= dx { err += dx; y0 += sy; }
+            }
+        }
+    }
+
+    /// T6b U4: hgr, hplot, hline: the bytes at bank 0's row-interleaved
+    /// addresses, Applesoft's HCOLOR by column parity, the dots the renderer
+    /// shows, text() and an error putting the text switches back.
+    #[test]
+    fn iigs_hgr_hplot_hline() {
+        for torture in [false, true] {
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            if torture { r.torture(); }
+            let b = if torture { 20_000 } else { 1_000 };
+            let v0 = r.m.sys.video.clone();
+            assert!(v0.text && !v0.hires);
+            r.m.sys.mem.fast[0x2000..0x4000].fill(0x5A);
+            assert_eq!(r.exec("import iigs; iigs.shr(); iigs.hgr()", b).unwrap().text, "");
+            let v = r.m.sys.video.clone();
+            assert!(!v.text && !v.mixed && !v.page2 && v.hires && r.m.sys.video.newvideo & 0x80 == 0, "full-screen HGR page 1, SHR off");
+            assert!(r.m.sys.mem.fast[0x2000..0x4000].iter().all(|&x| x == 0), "cleared to black");
+            let mut want = HgrRef::of(&r);
+            let mut prog = String::from("import iigs\n");
+            // isolated dots, so the renderer shows their colours: green, violet, orange, blue
+            for (x, y, c) in [(21, 10, 1), (28, 20, 2), (35, 30, 5), (42, 40, 6), (0, 0, 3), (279, 191, 7), (100, 100, 1), (101, 101, 2)] {
+                want.put(x, y, c);
+                prog += &format!("iigs.hplot({x}, {y}, {c})\n");
+            }
+            for (a, z, c) in [((10, 150), (270, 120), 3), ((270, 150), (10, 180), 7), ((140, 50), (141, 191), 5), ((-50, -10), (300, 200), 6), ((0, 60), (279, 60), 4)] {
+                want.line(a, z, c);
+                prog += &format!("iigs.hline({}, {}, {}, {}, {c})\n", a.0, a.1, z.0, z.1);
+            }
+            prog += "for p in [(-1, 0), (280, 0), (0, -1), (0, 192), (10**6, 5)]:\n    iigs.hplot(p[0], p[1], 3)\n";
+            r.load_program(&prog).unwrap();
+            assert_eq!(r.exec("run()", b).unwrap().text, "");
+            let got = HgrRef::of(&r);
+            if let Some(i) = (0..0x2000).find(|&i| got.mem[i] != want.mem[i]) {
+                panic!("$00:{:04X}: got {:02X}, expected {:02X}", 0x2000 + i, got.mem[i], want.mem[i]);
+            }
+            assert_eq!(r.m.sys.mem.fast[crate::video::hires_addr(false, 10) + 3], 0b0000_0001, "(21, 10): row 10's byte 3, bit 0, green (odd)");
+            assert_eq!(r.m.sys.mem.fast[crate::video::hires_addr(false, 30) + 5], 0b1000_0001, "(35, 30): orange, bit 7 set");
+            r.frames(2);
+            let at = |r: &crate::threadsnake::Repl, x: usize, y: usize| r.m.sys.fb[(crate::video::BORDER_Y + y) * crate::video::FB_W + crate::video::BORDER_X + 40 + 2 * x];
+            for (x, y, idx) in [(21, 10, 12), (28, 20, 3), (35, 30, 9), (42, 40, 6)] {
+                assert_eq!(at(&r, x, y), crate::video::rgb12([0x000, 0xD03, 0x009, 0xD2D, 0x072, 0x555, 0x22F, 0x6AF, 0x850, 0xF60, 0xAAA, 0xF98, 0x1D0, 0xFF0, 0x4F9, 0xFFF][idx]), "({x}, {y})");
+            }
+            for (line, err) in [("iigs.hplot(0, 0, 8)", "ValueError: color must be in range(0, 8)"),
+                                ("iigs.hline(0, 0, 4096, 0, 1)", "ValueError: coordinate must be in range(-4096, 4096)")] {
+                let o = r.exec(line, b).unwrap().text;
+                assert!(o.ends_with(&format!("{err}\n")), "{line}: {o}");
+            }
+            let v = r.m.sys.video.clone();
+            assert_eq!((v.text, v.mixed, v.page2, v.hires, v.newvideo), (v0.text, v0.mixed, v0.page2, v0.hires, v0.newvideo),
+                "an error at the prompt after hgr() puts every switch back, as text() does (#30)");
+            r.exec("iigs.hgr()", b).unwrap();
+            assert_eq!(r.exec("iigs.text()", b).unwrap().text, "");
+            let v = r.m.sys.video.clone();
+            assert_eq!((v.text, v.mixed, v.page2, v.hires, v.newvideo), (v0.text, v0.mixed, v0.page2, v0.hires, v0.newvideo), "text() puts the text switches back");
+        }
+    }
+
+    /// T6b U5: the mouse. After import iigs, vm_poll's frame tick drains
+    /// the ADB mouse into an absolute pointer, clamped to the SHR mode of
+    /// the pointer's line, with the slot-4 screen holes kept current.
+    #[test]
+    fn iigs_the_mouse() {
+        for torture in [false, true] {
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            if torture { r.torture(); }
+            let b = if torture { 20_000 } else { 1_000 };
+            // before the import nothing reads it
+            r.m.sys.adb.mouse_move(5, 5, false);
+            r.exec("x = 1", b).unwrap();
+            r.load_program("i = 0\nwhile i < 300:\n    i += 1\n").unwrap();
+            r.exec("run()", b).unwrap();
+            assert!(!r.m.sys.adb.mouse_idle(), "nothing read the mouse before import iigs");
+            let mut mouse = |r: &mut crate::threadsnake::Repl| r.exec("print(iigs.mouse())", b).unwrap().text;
+            r.exec("import iigs; iigs.shr()", b).unwrap();
+            mouse(&mut r);
+            for _ in 0..8 { r.m.sys.adb.mouse_move(-64, -64, false); }
+            assert_eq!(mouse(&mut r), "(0, 0, False)\n");
+            r.m.sys.adb.mouse_move(10, 20, false);
+            assert_eq!(mouse(&mut r), "(10, 20, False)\n");
+            r.m.sys.adb.mouse_move(-3, 5, true);
+            assert_eq!(mouse(&mut r), "(7, 25, True)\n", "the button");
+            let holes = |r: &crate::threadsnake::Repl| { let f = &r.m.sys.mem.fast; (u16::from_le_bytes([f[0x047C], f[0x057C]]), u16::from_le_bytes([f[0x04FC], f[0x05FC]])) };
+            assert_eq!(holes(&r), (7, 25), "the slot-4 screen holes");
+            // clamping at each edge, by the pointer's line's mode
+            for _ in 0..8 { r.m.sys.adb.mouse_move(-64, -64, false); }
+            assert_eq!(mouse(&mut r), "(0, 0, False)\n");
+            for _ in 0..8 { r.m.sys.adb.mouse_move(63, 63, false); }
+            assert_eq!(mouse(&mut r), "(319, 199, False)\n");
+            r.exec("iigs.scb(199, 0x80)", b).unwrap();
+            for _ in 0..8 { r.m.sys.adb.mouse_move(63, 0, false); }
+            assert_eq!(mouse(&mut r), "(639, 199, False)\n", "a 640 line: 640 wide");
+            // 20 reports between two calls, fed across frames (adb holds 8)
+            r.exec("iigs.scb(199, 0)", b).unwrap();
+            for _ in 0..8 { r.m.sys.adb.mouse_move(-64, -64, false); }
+            assert_eq!(mouse(&mut r), "(0, 0, False)\n");
+            r.load_program("import iigs\ni = 0\nwhile i < 3000:\n    i += 1\nprint(iigs.mouse())\n").unwrap();
+            for c in b"run()\r" { r.press(*c); }
+            for _ in 0..20 {
+                while r.m.sys.adb.mouse_move_room() == 0 { r.frames(1); }
+                r.m.sys.adb.mouse_move(1, 2, false);
+            }
+            let tx0 = r.m.sys.scc.b.tx.len();
+            for _ in 0..b {
+                if String::from_utf8_lossy(&r.m.sys.scc.b.tx[tx0..]).ends_with(">>> ") { break; }
+                r.frames(1);
+            }
+            let out = String::from_utf8_lossy(&r.m.sys.scc.b.tx[tx0..]).into_owned();
+            assert!(out.contains("(20, 40, False)"), "{out}");
+            r.sync();
+            // Pythia's mouse_to: in SHR, the pointer lands in mode pixels
+            for _ in 0..40 {
+                r.m.mouse_to(crate::video::BORDER_X as i32 + 200, crate::video::BORDER_Y as i32 + 60, true);
+                r.exec("iigs.mouse()", b).unwrap();
+            }
+            assert_eq!(mouse(&mut r), "(100, 60, True)\n", "x 200 of 640 framebuffer pixels: 100 on a 320 line");
+            // in text, the last SHR position and the live button
+            let t = r.exec("iigs.text()", b).unwrap().text;
+            assert_eq!(t, "", "text()");
+            r.m.sys.adb.mouse_move(5, 5, false);
+            assert_eq!(mouse(&mut r), "(100, 60, False)\n");
+            // a reset forgets the pointer (#45)
+            r.m.reset();
+            r.frames(120);
+            crate::cpu::Bus::write(&mut r.m.sys, crate::rom::TS_FLAGS as u32, crate::rom::TS_SERIAL);
+            r.sync();
+            assert_eq!(r.exec("import iigs; print(iigs.mouse())", b).unwrap().text, "(0, 0, False)\n", "after a reset");
+        }
+    }
+
+    /// T6b U7: examples/paint.py on the emulator: Pythia's mouse_to drags
+    /// with the button down and the line appears; a key clears; Ctrl-C ends
+    /// it in text.
+    #[test]
+    fn example_paint_draws_where_the_mouse_is_dragged() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.load_program(include_str!("../examples/paint.py")).unwrap();
+        for c in b"run()\r" { r.press(*c); }
+        while r.m.sys.video.newvideo & 0x80 == 0 { r.frames(1); }
+        let (bx, by) = (crate::video::BORDER_X as i32, crate::video::BORDER_Y as i32);
+        let to = |r: &mut crate::threadsnake::Repl, x: i32, y: i32, down: bool, n: usize| {
+            for _ in 0..n { r.m.mouse_to(bx + 2 * x, by + y, down); r.frames(1); }
+        };
+        to(&mut r, 40, 50, false, 30);
+        to(&mut r, 40, 50, true, 10);
+        to(&mut r, 120, 50, true, 40);
+        to(&mut r, 120, 50, false, 10);
+        let pix = |r: &crate::threadsnake::Repl, x: usize, y: usize| { let b = e1(r, 0x2000 + y * 160 + x / 2); if x & 1 == 0 { b >> 4 } else { b & 15 } };
+        let lit = (40..=120).filter(|&x| pix(&r, x, 50) == 15).count();
+        assert!(lit >= 75, "the drag drew line 50 from 40 to 120: {lit} of 81 lit");
+        assert_eq!(pix(&r, 80, 100), 0, "and nothing elsewhere");
+        r.m.sys.adb.key_down(b' ');
+        r.m.sys.adb.key_up();
+        r.frames(20);
+        assert!((0x2000..0x9D00).all(|a| e1(&r, a) == 0), "a key cleared it");
+        r.sync();
+        r.press(3);
+        let o = r.exec("1", 600).unwrap().text;
+        assert!(o.contains("KeyboardInterrupt"), "{o}");
+        assert_eq!(r.m.sys.video.newvideo & 0x80, 0, "Ctrl-C: back to text");
+    }
+
+    /// T6b U7: examples/sonata.py on the emulator (mailbox #64): both hands
+    /// from play(), each note starting within a frame of its place across 3
+    /// bars, at its pitch; the picture there and its palette turning; the
+    /// mouse playing and drawing a third voice; Ctrl-C ending it all.
+    #[test]
+    fn example_sonata_plays_in_time_with_its_picture() {
+        let src = include_str!("../examples/sonata.py");
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.load_program(src).unwrap();
+        r.sync();
+        for c in b"run()\r" { r.press(*c); }
+        let mut first: [Option<u32>; 2] = [None, None];
+        for f in 0..20_000 {
+            for v in 0..2 { if first[v].is_none() && sounding(&r, v) { first[v] = Some(f); } }
+            if first.iter().all(|x| x.is_some()) { break; }
+            r.frames(1);
+        }
+        assert!(sounding(&r, 0) && sounding(&r, 1), "both hands sound");
+        assert!(first[0].unwrap().abs_diff(first[1].unwrap()) <= 1, "the hands start together: {first:?}");
+        // 3 bars: 288 frames of both voices, (sounding, F, resolution)
+        let mut log: [Vec<(bool, u16, u8)>; 2] = [Vec::new(), Vec::new()];
+        let pal0 = palette0(&r);
+        for _ in 0..300 {
+            for v in 0..2 { log[v].push((sounding(&r, v), voice(&r, v).freq, voice(&r, v).size & 7)); }
+            r.frames(1);
+        }
+        assert_ne!(palette0(&r), pal0, "the palette turns");
+        // the expected starts: each note d * 6 frames on from the last
+        let rh = [8, 4, 4, 6, 1, 1, 8, 8, 4, 4, 4, 2, 2, 8, 4, 2, 2, 8, 16];
+        for (v, durs) in [(0usize, rh.to_vec()), (1, vec![2; 48])] {
+            let starts: Vec<usize> = (1..log[v].len()).filter(|&i| log[v][i].0 && !log[v][i - 1].0).collect();
+            let mut want = Vec::new();
+            let mut at = 0;
+            for d in durs.iter().cycle() {
+                at += d * 6;
+                if at >= 288 { break; }
+                want.push(at);
+            }
+            assert!(starts.len() >= want.len(), "voice {v}: {} starts, {} expected", starts.len(), want.len());
+            for (k, w) in want.iter().enumerate() {
+                assert!((starts[k] as i32 - *w as i32).abs() <= 1, "voice {v}, note {}: at {}, want {w} (+-1)", k + 1, starts[k]);
+            }
+        }
+        // pitches: the RH's first note (C5) and the LH's first (C3)
+        let rate = |e: (bool, u16, u8)| e.1 as f64 * 74574.0 / (1u64 << (17 + e.2)) as f64;
+        assert!((rate(log[0][1]) - 523.25).abs() < 1.6, "RH C5: {}", rate(log[0][1]));
+        assert!((rate(log[1][1]) - 130.81).abs() < 0.4, "LH C3: {}", rate(log[1][1]));
+        // the mouse: button down at x 160 plays PENT[5] (C5) and draws there
+        let (bx, by) = (crate::video::BORDER_X as i32, crate::video::BORDER_Y as i32);
+        for _ in 0..40 { r.m.mouse_to(bx + 320, by + 120, true); r.frames(1); }
+        assert!(sounding(&r, 2), "the mouse's voice");
+        assert!((rate((true, voice(&r, 2).freq, voice(&r, 2).size & 7)) - 523.25).abs() < 1.6);
+        let b = e1(&r, 0x2000 + 120 * 160 + 80);
+        assert_eq!(b >> 4, 15, "drawn where the pointer is");
+        assert_eq!(r.m.sys.video.newvideo & 0x80, 0x80);
+        // Ctrl-C: text, every voice silent
+        let tx0 = r.m.sys.scc.b.tx.len();
+        r.press(3);
+        settle(&mut r, tx0);
+        assert_eq!(r.m.sys.video.newvideo & 0x80, 0);
+        assert!((0..8).all(|v| !sounding(&r, v)));
+    }
+
+    /// The frequency in `samples` (44.1 kHz), from its rising zero
+    /// crossings: (crossings - 1) over the time between the first and last.
+    fn tone_hz(samples: &[f32]) -> f64 {
+        let up: Vec<usize> = samples.windows(2).enumerate().filter(|(_, w)| w[0] < 0.0 && w[1] >= 0.0).map(|(i, _)| i).collect();
+        assert!(up.len() > 3, "no tone: {} rising crossings", up.len());
+        (up.len() - 1) as f64 * crate::sound::OUT_RATE as f64 / (up[up.len() - 1] - up[0]) as f64
+    }
+
+    /// T6b U6: tone(hz, frames) plays one DOC oscillator and returns when
+    /// the note ends, halted; Ctrl-C halts it (caught or not); its ranges.
+    #[test]
+    fn iigs_tone() {
+        for torture in [false, true] {
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            if torture { r.torture(); }
+            let b = if torture { 20_000 } else { 1_000 };
+            r.exec("import iigs", b).unwrap();
+            let halted = |r: &crate::threadsnake::Repl| r.m.sys.sound.osc.iter().all(|o| o.ctrl & 1 == 1);
+            for hz in [110u32, 440, 1760] {
+                r.m.sys.sound.samples.clear();
+                let out = r.exec(&format!("iigs.tone({}, 30)", hz * 100), b).unwrap();
+                assert_eq!(out.text, "", "{hz}");
+                assert!(out.frames >= 30, "{hz}: returned after {} frames, before the note ended", out.frames);
+                let got = tone_hz(&r.m.sys.sound.samples);
+                assert!((got - hz as f64).abs() <= hz as f64 * 0.02, "{hz} Hz: measured {got:.1}");
+                assert!(halted(&r), "{hz}: the oscillator halted after it");
+            }
+            for (line, err) in [("iigs.tone(1999, 1)", "ValueError: pitch must be in range(2000, 1000001), hundredths of a Hz"),
+                                ("iigs.tone(1000001, 1)", "ValueError: pitch must be in range(2000, 1000001), hundredths of a Hz"),
+                                ("iigs.tone(0, 1)", "ValueError: pitch must be in range(2000, 1000001), hundredths of a Hz"),
+                                ("iigs.tone(44000, 0)", "ValueError: frames must be in range(1, 3601)"),
+                                ("iigs.tone(44000, 3601)", "ValueError: frames must be in range(1, 3601)")] {
+                let o = r.exec(line, b).unwrap().text;
+                assert!(o.ends_with(&format!("{err}\n")), "{line}: {o}");
+            }
+            // Ctrl-C at frame 30 of a 600-frame tone: KeyboardInterrupt, and silence
+            for prog in ["import iigs\niigs.tone(44000, 600)\n", "import iigs\ntry:\n    iigs.tone(44000, 600)\nexcept KeyboardInterrupt:\n    print('caught')\n"] {
+                r.load_program(prog).unwrap();
+                r.sync();
+                for c in b"run()\r" { r.press(*c); }
+                for _ in 0..b {
+                    if !halted(&r) { break; }
+                    r.frames(1);
+                }
+                assert!(!halted(&r), "{prog}: the tone started");
+                r.frames(30);
+                assert!(!halted(&r), "{prog}: still sounding at frame 30");
+                r.press(3);
+                r.frames(10);
+                assert!(halted(&r), "{prog}: Ctrl-C halted it");
+                let o = r.exec("1", b).unwrap().text;
+                assert!(o.contains(if prog.contains("try") { "caught" } else { "KeyboardInterrupt" }), "{prog}: {o}");
+            }
+        }
+    }
+
+    /// Run until a program started with press() is back at a >>> newer than
+    /// serial byte tx0 (taken before the keys), then forget its output (an
+    /// exec here could return at an older prompt).
+    fn settle(r: &mut crate::threadsnake::Repl, tx0: usize) {
+        let done = |r: &crate::threadsnake::Repl| r.m.sys.scc.b.tx.len() > tx0 && r.m.sys.scc.b.tx.ends_with(b">>> ");
+        for _ in 0..20_000 {
+            if done(r) { break; }
+            r.frames(1);
+        }
+        assert!(done(r), "the program didn't end");
+        r.sync();
+    }
+
+    /// T6b U6b: frame by frame, voice v's (sounding, F) while a program
+    /// started with press() runs, until it is back at >>>.
+    fn voice_log(r: &mut crate::threadsnake::Repl, v: usize, max: usize) -> Vec<(bool, u16)> {
+        let tx0 = r.m.sys.scc.b.tx.len();
+        let mut log = Vec::new();
+        for _ in 0..max {
+            r.frames(1);
+            log.push((sounding(r, v), voice(r, v).freq ^ ((voice(r, v).size as u16 & 7) << 13)));
+            if r.m.sys.scc.b.tx.len() > tx0 && r.m.sys.scc.b.tx.ends_with(b">>> ") { break; }
+        }
+        log
+    }
+
+    /// The frames (from the first sounding one) where the log's (sounding, F) changes.
+    fn changes(log: &[(bool, u16)]) -> Vec<usize> {
+        let start = log.iter().position(|e| e.0).expect("it sounded");
+        (start + 1..log.len()).filter(|&i| log[i] != log[i - 1]).map(|i| i - start).collect()
+    }
+
+    /// T6b U6b: play() runs a track in the background: its notes' boundaries
+    /// within a frame, the same while full-screen fills run; chords; loop;
+    /// playing(); stop(v); >>> ends it; tone() over it; the copy; ranges.
+    #[test]
+    fn iigs_play() {
+        for torture in [false, true] {
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            if torture { r.torture(); }
+            let b = if torture { 40_000 } else { 2_000 };
+            r.exec("import iigs; iigs.shr()", b).unwrap();
+            let track = "[(44000, 20), (0, 10), (55000, 20), (66000, 20)]";
+            let want = [20, 30, 50, 70];
+            // a plain loop, then a loop of fills: the same boundaries, +-1
+            for body in ["    i = 0\n    while i < 30:\n        i += 1\n", "    iigs.fill(0, 0, 319, 199, 1)\n"] {
+                r.load_program(&format!("import iigs\niigs.play({track})\nwhile iigs.playing():\n{body}print(iigs.playing())\n")).unwrap();
+                r.sync();
+                for c in b"run()\r" { r.press(*c); }
+                let log = voice_log(&mut r, 0, b as usize);
+                let got = changes(&log);
+                assert_eq!(got.len(), 4, "{body}: {got:?}");
+                for (g, w) in got.iter().zip(want) {
+                    assert!((*g as i32 - w).abs() <= 1, "{body}: boundaries {got:?}, want {want:?}");
+                }
+                assert!(String::from_utf8_lossy(&r.m.sys.scc.b.tx).ends_with("False\n>>> "), "playing() false at the end");
+                r.sync();
+            }
+            // a chord on voices 0-2, loop wraps, stop(1) leaves voice 0, tone over them
+            r.load_program("import iigs\nfor v in range(3):\n    iigs.play([(22000 * (v + 1), 10), (27500 * (v + 1), 10)], v, True)\ni = 0\nwhile i < 3000:\n    i += 1\niigs.stop(1)\niigs.tone(88000, 5)\nj = 0\nwhile j < 500:\n    j += 1\nprint(iigs.playing(0), iigs.playing(1))\n").unwrap();
+            let tx0 = r.m.sys.scc.b.tx.len();
+            for c in b"run()\r" { r.press(*c); }
+            let mut seen = std::collections::HashSet::new();
+            let mut max_on = 0;
+            for _ in 0..b {
+                r.frames(1);
+                let on: Vec<(u16, u8)> = (0..3).filter(|&v| sounding(&r, v)).map(|v| (voice(&r, v).freq, voice(&r, v).size & 7)).collect();
+                max_on = max_on.max(on.len());
+                for &f in &on { seen.insert(f); }
+                if r.m.sys.scc.b.tx.len() > tx0 && r.m.sys.scc.b.tx.ends_with(b">>> ") { break; }
+            }
+            assert_eq!(max_on, 3, "three voices at once");
+            assert!(seen.len() >= 6, "both notes of each voice, looping: {seen:?}");
+            assert!(String::from_utf8_lossy(&r.m.sys.scc.b.tx).ends_with("True False\n>>> "), "stop(1) left voice 0; the tone left it");
+            assert!((0..8).all(|v| !sounding(&r, v)), ">>> ends the tracks");
+            r.sync();
+            // the track is copied: changing the list after play() changes nothing
+            r.load_program("import iigs\nt = [(44000, 30)]\niigs.play(t, 4)\nt[0] = (88000, 30)\nt.append((11000, 30))\ni = 0\nwhile i < 200:\n    i += 1\n").unwrap();
+            let tx0 = r.m.sys.scc.b.tx.len();
+            for c in b"run()\r" { r.press(*c); }
+            while !sounding(&r, 4) { r.frames(1); }
+            let f0 = voice(&r, 4).freq;
+            settle(&mut r, tx0);
+            r.exec("iigs.note(5, 44000, 600)", b).unwrap();
+            assert_eq!(f0, voice(&r, 5).freq, "the copy's 440");
+            r.exec("iigs.stop()", b).unwrap();
+            // a note at >>> plays on; a play() at >>> ends there
+            r.exec("iigs.play([(44000, 600)], 6)", b).unwrap();
+            assert!(!sounding(&r, 6), "a track typed at >>> ends at >>>");
+            for (line, err) in [("iigs.play(5)", "TypeError: a track must be a list or tuple"),
+                                ("iigs.play([(44000, 10), 7])", "TypeError: a track's notes are (pitch, frames) pairs of ints"),
+                                ("iigs.play([(44000, 10, 3)])", "TypeError: a track's notes are (pitch, frames) pairs of ints"),
+                                ("iigs.play([(1999, 10)])", "ValueError: pitch must be 0 or in range(2000, 1000001), hundredths of a Hz"),
+                                ("iigs.play([(44000, 0)])", "ValueError: frames must be in range(1, 3601)"),
+                                ("iigs.play([(44000, 1)] * 4097)", "ValueError: a track holds at most 4096 notes"),
+                                ("iigs.play([], 8)", "ValueError: voice must be in range(0, 8)")] {
+                let o = r.exec(line, b).unwrap().text;
+                assert!(o.ends_with(&format!("{err}\n")), "{line}: {o}");
+            }
+        }
+    }
+
+    /// T6b U6c (#69): the long drawing loops tick on the vertical counter, so
+    /// the voices' frame count keeps pace with real frames under a loop of
+    /// each (+-1% over 1,200), and an 80-note track under fills ends within
+    /// 2 frames of its time.
+    #[test]
+    fn iigs_drawing_keeps_the_voices_time() {
+        let img = assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF).unwrap();
+        let ig_fc = img.symbols["ig_fc"] as usize;
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        let fc = |r: &crate::threadsnake::Repl| r.m.sys.mem.fast[ig_fc] as u32 | (r.m.sys.mem.fast[ig_fc + 1] as u32) << 8;
+        for (mode, body) in [("shr", "pass"),
+                             ("shr", "iigs.line(0, 0, 319, 199, c & 15)"),
+                             ("shr", "iigs.line(0, c % 50, 219, 199 - c % 50, c & 15)"),
+                             ("shr", "iigs.fill(0, 0, 319, 199, c & 15)"),
+                             ("shr", "iigs.clear(c & 15)"),
+                             ("shr", "iigs.rect(0, 0, 319, 199, c & 15)"),
+                             ("hgr", "iigs.hline(0, c % 192, 279, c % 192, 3)"),
+                             ("hgr", "iigs.hline(0, 0, 279, 191, 3)"),
+                             ("hgr", "iigs.hgr()")] {
+            r.load_program(&format!("import iigs\niigs.{mode}()\niigs.note(0, 44000, 3600)\nc = 0\nwhile True:\n    {body}\n    c += 1\n")).unwrap();
+            r.sync();
+            let tx0 = r.m.sys.scc.b.tx.len();
+            for ch in b"run()\r" { r.press(*ch); }
+            for _ in 0..2_000 { if sounding(&r, 0) { break; } r.frames(1); }
+            r.frames(120);
+            let a = fc(&r);
+            r.frames(1_200);
+            let d = (fc(&r) + 0x10000 - a) & 0xFFFF;
+            assert!((d as i32 - 1200).abs() <= 12, "{body}: the voices counted {d} of 1,200 frames");
+            r.press(3);
+            settle(&mut r, tx0);
+        }
+        // an 80-note track (1,480 frames) under full-screen fills
+        let durs = [30, 7, 13, 30, 5, 22, 30, 11];
+        let track: Vec<String> = (0..80).map(|k| format!("({}, {})", 44000 + 1000 * (k % 8), durs[k % 8])).collect();
+        r.load_program(&format!("import iigs\niigs.shr()\niigs.play([{}])\nc = 0\nwhile iigs.playing():\n    iigs.fill(0, 0, 319, 199, c & 15)\n    c += 1\n", track.join(", "))).unwrap();
+        r.sync();
+        for ch in b"run()\r" { r.press(*ch); }
+        let log = voice_log(&mut r, 0, 4_000);
+        let got = changes(&log);
+        let mut want = Vec::new();
+        let mut t = 0;
+        for k in 0..80 { t += durs[k % 8]; want.push(t); }
+        assert_eq!(got.len(), 80, "{got:?}");
+        for (g, w) in got.iter().zip(&want) {
+            assert!((*g as i32 - *w as i32).abs() <= 2, "boundary at {g}, want {w}: {got:?}");
+        }
+    }
+
+    /// T6b U6c (#80, #81): the collector's samples are spaced by objects as
+    /// well as bytes, so on any heap's shape a looping track keeps time
+    /// through four collections: the voices' clock against real frames +-1,
+    /// every boundary +-1. (At dc3da9c a heap of 1-tuples lost two frames a
+    /// pass: gc_rescan's 1 KB held over a frame of work.)
+    #[test]
+    fn iigs_tempo_through_collections_on_any_heap() {
+        let img = assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF).unwrap();
+        let (ig_fc, gc_count) = (img.symbols["ig_fc"] as usize, img.symbols["gc_count"] as usize);
+        for shape in ["(i,)", "(i, -i)", "str(i)"] {
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            let fc = |r: &crate::threadsnake::Repl| r.m.sys.mem.fast[ig_fc] as i64 | (r.m.sys.mem.fast[ig_fc + 1] as i64) << 8;
+            let gcs = |r: &crate::threadsnake::Repl| r.m.sys.mem.fast[gc_count];
+            r.load_program(&format!("import iigs\nlive = [{shape} for i in range(12000)]\niigs.play([(44000, 30), (55000, 30)], 0, True)\nc0 = peek(0x03A844)\nn = 0\nwhile (peek(0x03A844) - c0) & 255 < 4:\n    g = (n, n)\n    n += 1\n")).unwrap();
+            r.sync();
+            let tx0 = r.m.sys.scc.b.tx.len();
+            for ch in b"run()\r" { r.press(*ch); }
+            let mut log = Vec::new();
+            for _ in 0..40_000 {
+                r.frames(1);
+                log.push((sounding(&r, 0), voice(&r, 0).freq, fc(&r), gcs(&r)));
+                if r.m.sys.scc.b.tx.len() > tx0 && r.m.sys.scc.b.tx.ends_with(b">>> ") { break; }
+            }
+            let st = log.iter().position(|e| e.0).unwrap();
+            let en = log.iter().rposition(|e| e.0).unwrap();
+            let passes = (st + 1..=en).filter(|&i| log[i].3 != log[i - 1].3).count();
+            assert!(passes >= 3, "{shape}: {passes} collections inside the track");
+            let counted = (log[en].2 - log[st].2) & 0xFFFF;
+            assert!((counted - (en - st) as i64).abs() <= 1, "{shape}: the voices counted {counted} of {} frames", en - st);
+            let ch: Vec<usize> = (st + 1..=en).filter(|&i| (log[i].0, log[i].1) != (log[i - 1].0, log[i - 1].1)).map(|i| i - st).collect();
+            assert!(ch.len() > 100, "{shape}: {} notes", ch.len());
+            for (k, &c) in ch.iter().enumerate() {
+                assert!((c as i64 - 30 * (k as i64 + 1)).abs() <= 1, "{shape}: boundary {} at {c}, want {}", k + 1, 30 * (k + 1));
+            }
+        }
+    }
+
+    /// T6b U7b (#95, #96): a program that never used iigs's sound leaves the
+    /// sound GLU alone: an uncaught error (where the voices are silenced)
+    /// writes nothing to $C03C-$C03F.
+    #[test]
+    fn an_error_without_iigs_sound_leaves_the_glu_alone() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        for line in ["1 // 0", "import iigs; 1 // 0"] {
+            r.m.sys.io_log = Some(Vec::new());
+            let o = r.exec(line, 600).unwrap().text;
+            assert!(o.ends_with("ZeroDivisionError: integer division or modulo by zero\n"), "{o}");
+            let log = r.m.sys.io_log.take().unwrap();
+            let glu: Vec<_> = log.iter().filter(|e| (0xC03C..=0xC03F).contains(&e.0) && e.1.is_some()).collect();
+            assert!(glu.is_empty(), "{line}: GLU writes {glu:?}");
+        }
+    }
+
+    /// T6b U7 (#79): stop() and playing() take v= as play() does, None (or
+    /// nothing) meaning every voice; a wrong keyword or voice is refused
+    /// as before.
+    #[test]
+    fn iigs_stop_and_playing_take_v_by_name() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.exec("import iigs", 600).unwrap();
+        r.exec("iigs.note(0, 44000, 600); iigs.note(1, 55000, 600)", 600).unwrap();
+        assert_eq!(r.exec("print(iigs.playing(v=0), iigs.playing(v=2), iigs.playing(v=None), iigs.playing(None), iigs.playing())", 600).unwrap().text, "True False True True True\n");
+        assert_eq!(r.exec("iigs.stop(v=1)", 600).unwrap().text, "");
+        assert!(sounding(&r, 0) && !sounding(&r, 1), "stop(v=1) stopped voice 1 only");
+        assert_eq!(r.exec("print(iigs.playing(v=1), iigs.playing(0))", 600).unwrap().text, "False True\n");
+        assert_eq!(r.exec("iigs.stop(v=None)", 600).unwrap().text, "");
+        assert!(!sounding(&r, 0), "stop(v=None) stopped them all");
+        for (line, err) in [("iigs.stop(w=1)", "TypeError: stop() got an unexpected keyword argument 'w'"),
+                            ("iigs.playing(loop=1)", "TypeError: playing() got an unexpected keyword argument 'loop'"),
+                            ("iigs.stop(v=8)", "ValueError: voice must be in range(0, 8)"),
+                            ("iigs.playing(v=-1)", "ValueError: voice must be in range(0, 8)"),
+                            ("iigs.stop(1, v=1)", "TypeError: stop() got multiple values for argument 'v'"),
+                            ("iigs.stop(1, 2)", "TypeError: stop expected at most 1 argument, got 2"),
+                            ("iigs.stop('a')", "TypeError: 'str' object cannot be interpreted as an integer")] {
+            let o = r.exec(line, 600).unwrap().text;
+            assert!(o.ends_with(&format!("{err}\n")), "{line}: {o}");
+        }
+    }
+
+    /// T6b U6d (#75, #76): play() times its track from its own entry, so a
+    /// collection inside its copy doesn't push the track late: two looping
+    /// tracks started one after the other stay in phase, though a collection
+    /// (forced by torture around the second call only) runs inside the second.
+    #[test]
+    fn iigs_play_times_a_track_from_its_entry() {
+        let img = assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF).unwrap();
+        let gc_count = img.symbols["gc_count"] as usize;
+        let (tf, tt) = (TS_FLAGS, TS_TORTURE);
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        // period 36: boundaries at 5, 12, 23, 36; a shift of the second hand
+        // shows unless it is a multiple of 36
+        r.load_program(&format!("import iigs\nballast = [(i,) for i in range(12000)]\nleft = [(22000, 5), (24000, 7), (26000, 11), (28000, 13)]\nright = [(44000, 5), (48000, 7), (52000, 11), (56000, 13)]\niigs.play(left, 1, True)\nf = peek({tf})\npoke({tf}, f | {tt})\niigs.play(right, 0, True)\npoke({tf}, f)\nk = 0\nwhile k < 100000:\n    k += 1\n")).unwrap();
+        r.sync();
+        for ch in b"run()\r" { r.press(*ch); }
+        let mut log = Vec::new();
+        let g0 = r.m.sys.mem.fast[gc_count];
+        for _ in 0..20_000 {
+            r.frames(1);
+            log.push((sounding(&r, 1), voice(&r, 1).freq, sounding(&r, 0), voice(&r, 0).freq));
+            if log.len() > 2 && log[log.len() - 1].2 && log.iter().filter(|e| e.2).count() > 200 { break; }
+        }
+        assert_ne!(r.m.sys.mem.fast[gc_count], g0, "a collection ran");
+        let st = log.iter().position(|e| e.2).expect("the right hand sounded");
+        let b1: Vec<usize> = (st + 1..log.len()).filter(|&i| log[i].1 != log[i - 1].1).collect();
+        let b0: Vec<usize> = (st + 1..log.len()).filter(|&i| log[i].3 != log[i - 1].3).collect();
+        assert!(b0.len() >= 10, "{b0:?}");
+        for b in &b0 {
+            assert!(b1.iter().any(|x| (*x as i64 - *b as i64).abs() <= 1), "the right hand's boundary at {b} isn't the left's: right {b0:?}, left {b1:?}");
+        }
+    }
+
+    /// T6b U6d (#87, #88): a list growing past its capacity copies its cells
+    /// with the counter clock's ticks while music plays, so the notes keep
+    /// time while a comprehension builds 12,000 items (at dc3da9c one copy
+    /// held the voices 16.7 frames).
+    #[test]
+    fn iigs_a_growing_list_keeps_the_music() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.load_program("import iigs\niigs.play([(44000, 30), (55000, 30)], 0, True)\nlive = [(i, -i) for i in range(12000)]\nk = 0\nwhile k < 300:\n    k += 1\n").unwrap();
+        r.sync();
+        let tx0 = r.m.sys.scc.b.tx.len();
+        for ch in b"run()\r" { r.press(*ch); }
+        let mut log = Vec::new();
+        for _ in 0..20_000 {
+            r.frames(1);
+            log.push((sounding(&r, 0), voice(&r, 0).freq));
+            if r.m.sys.scc.b.tx.len() > tx0 && r.m.sys.scc.b.tx.ends_with(b">>> ") { break; }
+        }
+        let ch = changes(&log);
+        assert!(ch.len() > 15, "{ch:?}");
+        let mut last = 0;
+        for &c in &ch[..ch.len() - 1] {
+            assert!((c as i64 - last as i64 - 30).abs() <= 1, "a note of {} frames: {ch:?}", c - last);
+            last = c;
+        }
+    }
+
+    /// T6b U6d (#77): the collector ticks only while something sounds: after
+    /// a note, a track or the bell has ended, IGM_MUSIC is clear again, and a
+    /// collection costs what one does with no music at all.
+    #[test]
+    fn iigs_music_flag_clears_when_the_music_ends() {
+        let img = assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF).unwrap();
+        let ig_mon = img.symbols["ig_mon"] as usize;
+        let music = |r: &crate::threadsnake::Repl| r.m.sys.mem.fast[ig_mon] & 0x02 != 0;
+        // the cost of a collection itself (gc_collect's entry to its return,
+        // emulated time), the steady passes' mean, as the verifier measures it
+        let gc = img.symbols["gc_collect"];
+        let work = "live = [(i,) for i in range(6000)]\nc0 = peek(0x03A844)\nn = 0\nwhile (peek(0x03A844) - c0) & 255 < 3:\n    g = (n, n)\n    n += 1\n";
+        let cost = |head: &str, pre: &str| {
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            r.exec(head, 2_000).unwrap();
+            r.frames(10);
+            let on = music(&r);
+            r.load_program(&format!("{pre}{work}")).unwrap();
+            r.sync();
+            let tx0 = r.m.sys.scc.b.tx.len();
+            for ch in b"run()\r" { r.press(*ch); }
+            let mut durs = Vec::new();
+            let mut inside: Option<(u64, u16)> = None;
+            while !(r.m.sys.scc.b.tx.len() > tx0 && r.m.sys.scc.b.tx.ends_with(b">>> ")) {
+                let a = (r.m.cpu.pbr as u32) << 16 | r.m.cpu.pc as u32;
+                match inside {
+                    None => if a == gc { inside = Some((r.m.sys.ticks, r.m.cpu.s)); },
+                    Some((t, s0)) => if r.m.cpu.s > s0 { durs.push((r.m.sys.ticks - t) as f64); inside = None; },
+                }
+                r.m.cpu.step(&mut r.m.sys);
+            }
+            let big: Vec<f64> = durs.iter().copied().filter(|d| *d > 262.0 * 912.0).collect();
+            assert!(big.len() >= 2, "{head}: {} passes", big.len());
+            (on, big[1..].iter().sum::<f64>() / (big.len() - 1) as f64)
+        };
+        let (_, none) = cost("import iigs", "");
+        let (on, after) = cost("import iigs; iigs.note(0, 44000, 2)", "");
+        assert!(!on, "the flag is clear once the note has ended");
+        let (_, playing) = cost("import iigs", "import iigs\niigs.play([(44000, 30)], 0, True)\n");
+        assert!((after - none).abs() <= none * 0.005, "a pass after the note: {after}, with none {none}");
+        assert!(playing > none * 1.03, "the control: playing {playing}, none {none}");
+        // a track's end and the bell's end clear it too
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.exec("import iigs", 2_000).unwrap();
+        r.load_program("import iigs\niigs.play([(44000, 5)] * 3)\nwhile iigs.playing():\n    pass\nk = 0\nwhile k < 300:\n    k += 1\n").unwrap();
+        assert_eq!(r.exec("run()", 2_000).unwrap().text, "");
+        assert!(!music(&r), "after a track");
+        r.exec("print(chr(7), end='')", 600).unwrap();
+        assert!(music(&r), "the bell sets it");
+        r.frames(20);
+        assert!(!music(&r), "after the bell");
+    }
+
+    /// T6b U6c (#67): the newest call owns oscillator 0: a tone() started
+    /// inside Threadsnake's bell's 12 frames (the voices set up, so $07 is
+    /// its bell, #61) sounds all its 30, not cut at the bell's end. (550 Hz:
+    /// 440's F is the bell's own, $C15C.)
+    #[test]
+    fn iigs_tone_after_the_bell_sounds_whole() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.exec("import iigs; iigs.note(0, 44000, 1)", 600).unwrap();
+        r.frames(10);
+        r.exec("print(chr(7), end='')", 600).unwrap();
+        assert_eq!(r.m.sys.sound.osc[0].freq, 0xC15C, "Threadsnake's bell rings");
+        r.exec("iigs.stop()", 600).unwrap();
+        r.frames(30);
+        r.load_program("import iigs\nprint(chr(7), end='')\niigs.tone(55000, 30)\n").unwrap();
+        r.sync();
+        let tx0 = r.m.sys.scc.b.tx.len();
+        for ch in b"run()\r" { r.press(*ch); }
+        let mut on = 0;
+        for _ in 0..600 {
+            r.frames(1);
+            let o = r.m.sys.sound.osc[0];
+            if o.ctrl & 1 == 0 && o.freq != 0xC15C { on += 1; }
+            if r.m.sys.scc.b.tx.len() > tx0 && r.m.sys.scc.b.tx.ends_with(b">>> ") { break; }
+        }
+        assert!(on >= 29, "tone sounded {on} of its 30 frames");
+    }
+
+    /// T6b U6c (#68): the collector's clock (iigs.s ig_gtick) takes $C02E =
+    /// $E0 for the VBL's first line, which is line 192 only while VBL_LINE is.
+    #[test]
+    fn the_vbl_line_is_the_one_the_rom_assumes() {
+        assert_eq!(crate::system::VBL_LINE, 192, "ig_gtick's $E0 is (0x100 + 192) >> 1");
+    }
+
+    /// T6b U6b (mailbox #47, #48, #49): the voices keep time through a
+    /// collection (its sweep, rescan and mark tick); a note's deadline holds
+    /// inside one; a 500-note track and a replaced sounding track under
+    /// torture; a reset mid-music zeroes the roots before the new heap.
+    #[test]
+    fn iigs_music_through_a_collection() {
+        let img = assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF).unwrap();
+        let (gc_count, vt_buf) = (img.symbols["gc_count"], img.symbols["vt_buf"]);
+        let gcs = |r: &crate::threadsnake::Repl| (0..4).map(|i| (r.m.sys.mem.fast[(gc_count + i) as usize] as u32) << (8 * i)).sum::<u32>();
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        let bank3 = |r: &crate::threadsnake::Repl, a: u32| r.m.sys.mem.fast[a as usize];
+        // ~200 KB live, then churn until collections come, while a 30-frame track plays
+        // (small allocations in a polling loop: a long native, as 'x' * 1000
+        // or [n] * 3000, holds the music by itself, the documented slip)
+        r.load_program("import iigs\nlive = [(i, -i) for i in range(10000)]\niigs.play([(44000, 30), (55000, 30)] * 40)\nn = 0\nwhile iigs.playing():\n    g = (n, n)\n    n += 1\n").unwrap();
+        r.sync();
+        for c in b"run()\r" { r.press(*c); }
+        let mut log = Vec::new();
+        let mut during = Vec::new();
+        let c0 = gcs(&r);
+        let tx0 = r.m.sys.scc.b.tx.len();
+        for _ in 0..30_000 {
+            r.frames(1);
+            log.push((sounding(&r, 0), voice(&r, 0).freq ^ ((voice(&r, 0).size as u16 & 7) << 13)));
+            during.push(gcs(&r));
+            if r.m.sys.scc.b.tx.len() > tx0 && r.m.sys.scc.b.tx.ends_with(b">>> ") { break; }
+        }
+        let start = log.iter().position(|e| e.0).unwrap();
+        let end = log.iter().rposition(|e| e.0).unwrap();
+        assert!(during[end] > during[start], "a collection ran inside the track: {} -> {} (from {c0})", during[start], during[end]);
+        let ch = changes(&log);
+        let gaps: Vec<usize> = ch.windows(2).map(|w| w[1] - w[0]).collect();
+        let gcf: Vec<usize> = (1..during.len()).filter(|&i| during[i] != during[i - 1]).collect();
+        assert!(((end - start + 1) as i32 - 2400).abs() <= 2, "eighty 30-frame notes in 2,400 frames +-1, across a collection: {} (gaps {gaps:?}, collections end at {gcf:?}, start {start})", end - start + 1);
+        assert!(ch.iter().enumerate().all(|(k, &c)| (c as i32 - 30 * (k as i32 + 1)).abs() <= 1), "every boundary +-1: {ch:?}");
+        // a note's deadline inside a long collection
+        r.load_program("import iigs\nlive = [(i, -i) for i in range(10000)]\nc0 = peek(0x03A844)\nn = 0\nwhile peek(0x03A844) == c0:\n    g = (n, n)\n    n += 1\n    if n == 25000:\n        iigs.note(1, 44000, 5)\n").unwrap();
+        r.sync();
+        for c in b"run()\r" { r.press(*c); }
+        let log = voice_log(&mut r, 1, 30_000);
+        let on = log.iter().filter(|e| e.0).count();
+        assert!((4..=6).contains(&on), "silent within a frame of its deadline: {on} frames sounding");
+        // under torture: a 500-note track while allocating, and a sounding track replaced
+        r.torture();
+        r.load_program("import iigs\nt = [(20000 + 100 * (k % 50), 1) for k in range(500)]\niigs.play(t)\nm = []\nwhile iigs.playing():\n    m.append(str(len(m)))\n    if len(m) > 200:\n        m = []\niigs.play([(44000, 40)] * 3, 0)\niigs.play([(55000, 40)] * 3, 0)\nprint(len(t), t[499])\n").unwrap();
+        r.sync();
+        for c in b"run()\r" { r.press(*c); }
+        let log = voice_log(&mut r, 0, 400_000);
+        let distinct: std::collections::HashSet<u16> = log.iter().filter(|e| e.0).map(|e| e.1).collect();
+        assert!(distinct.len() >= 50, "the 500-note track's 50 pitches all played: {}", distinct.len());
+        assert!(String::from_utf8_lossy(&r.m.sys.scc.b.tx).contains("500 (24900, 1)"), "the heap intact");
+        // a reset mid-music: the roots zero before the new heap; then allocate past collections under torture
+        r.load_program("import iigs\niigs.play([(44000, 60)] * 100, 2, True)\nwhile True:\n    pass\n").unwrap();
+        r.sync();
+        for c in b"run()\r" { r.press(*c); }
+        for _ in 0..100_000 { if sounding(&r, 2) { break; } r.frames(1); }
+        r.frames(30);
+        assert!((0..32).any(|i| bank3(&r, vt_buf + i) != 0), "a root while it plays");
+        r.m.reset();
+        r.frames(120);
+        assert!((0..32).all(|i| bank3(&r, vt_buf + i) == 0), "the roots read 0 after ts_init");
+        assert!((0..8).all(|v| !sounding(&r, v)));
+        crate::cpu::Bus::write(&mut r.m.sys, crate::rom::TS_FLAGS as u32, crate::rom::TS_SERIAL | crate::rom::TS_TORTURE);
+        r.sync();
+        r.load_program("x = [str(i) for i in range(300)]\nprint(len(x), x[299])\n").unwrap();
+        assert_eq!(r.exec("run()", 40_000).unwrap().text, "300 299\n", "the heap intact after a reset mid-music");
+    }
+
+    /// T6b U6b (#49): the VBL edge is tested in one place, FRAME_EDGE (defs.s),
+    /// and the frame routine itself: nowhere else names ig_fvbl.
+    #[test]
+    fn the_vbl_edge_is_tested_only_in_frame_edge() {
+        let mut bad = Vec::new();
+        for (name, text) in FILES.iter().filter(|(n, _)| n.starts_with("threadsnake/")) {
+            let mut in_macro = false;
+            let mut in_frame = false;
+            for (n, raw) in text.lines().enumerate() {
+                let code = raw.split(';').next().unwrap();
+                if code.trim_start().starts_with(".macro FRAME_EDGE") { in_macro = true; }
+                if code.trim_start().starts_with(".endmacro") { in_macro = false; }
+                if code.starts_with("ig_frame:") { in_frame = true; }
+                if in_frame && code.starts_with("; The voices' tick") { in_frame = false; }
+                if raw.starts_with("; The voices' tick") { in_frame = false; }
+                if code.contains("ig_fvbl") && !in_macro && !in_frame && !code.contains('=') {
+                    bad.push(format!("{name}:{}: {}", n + 1, raw.trim()));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "a hand-rolled VBL edge test: {}", bad.join("\\n"));
+    }
+
+    /// T6b U6c (#75): the counter clock's two rules. Walking up from each
+    /// routine that ticks it (FRAME_GC, iigs.s's ig_dtick) through every
+    /// reference to it (a call, a jump, a branch, a fall-through, a table
+    /// entry), (1) each path ends at a routine that syncs it (FRAME_ENTER,
+    /// ig_dsync) before its first sample; (2) no routine on the way, the
+    /// syncing one included, calls the edge clock (ig_frame, FRAME_EDGE,
+    /// FRAME_TICK, vm_poll).
+    fn counter_clock_findings(files: &[(&str, String)]) -> Vec<String> {
+        // routines: a column-0 label (not @local, not a constant), its code lines
+        let mut routines: Vec<(String, String, Vec<String>)> = Vec::new();
+        for (name, text) in files.iter().filter(|(n, _)| n.starts_with("threadsnake/")) {
+            let mut in_macro = false;
+            for raw in text.lines() {
+                let code = raw.split(';').next().unwrap().trim_end();
+                let t = code.trim_start();
+                if t.starts_with(".macro") { in_macro = true; continue; }
+                if t.starts_with(".endmacro") { in_macro = false; continue; }
+                if in_macro { continue; }
+                if let Some((lab, rest)) = code.split_once(':') {
+                    let lab = lab.trim_end();
+                    if !code.starts_with(' ') && !lab.starts_with('@') && !lab.is_empty() && lab.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                        routines.push((name.to_string(), lab.to_string(), Vec::new()));
+                        if !rest.trim().is_empty() { routines.last_mut().unwrap().2.push(rest.trim().to_string()); }
+                        continue;
+                    }
+                }
+                // (a local label's line: its instruction)
+                let t = if t.starts_with('@') { t.split_once(':').map(|x| x.1.trim()).unwrap_or("") } else { t };
+                if let Some(r) = routines.last_mut() { if !t.is_empty() { r.2.push(t.to_string()); } }
+            }
+        }
+        let has = |body: &[String], f: &dyn Fn(&str) -> bool| body.iter().any(|l| f(l));
+        let is_tick = |l: &str| l.starts_with("FRAME_GC") || l == "jsr ig_dtick";
+        let is_enter = |l: &str| l.starts_with("FRAME_ENTER") || l == "jsr ig_dsync";
+        let is_edge = |l: &str| l.starts_with("FRAME_EDGE") || l.starts_with("FRAME_TICK") || l.starts_with("jsr ig_frame") || l.starts_with("jsl ig_frame_l") || l.starts_with("jsl vm_poll") || l.starts_with("jsr vm_poll");
+        let words = |l: &str| l.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).map(str::to_string).collect::<Vec<_>>();
+        let mut bad = Vec::new();
+        for (_, owner, body) in &routines {
+            if let Some(e) = body.iter().position(|l| is_enter(l)) {
+                if let Some(t) = body.iter().position(|l| is_tick(l)) {
+                    if t < e { bad.push(format!("{owner}: a counter sample before its sync")); }
+                }
+                if body[e..].iter().any(|l| is_edge(l)) { bad.push(format!("{owner}: the edge clock after its sync")); }
+            }
+        }
+        // who mentions each name (a call, jump, branch or table entry), and
+        // who falls into it (the routine above, ending without leaving), once
+        let mut up: std::collections::HashMap<String, std::collections::BTreeSet<String>> = Default::default();
+        for (i, (_, name, body)) in routines.iter().enumerate() {
+            for l in body {
+                for w in words(l) {
+                    if !w.is_empty() && w != *name { up.entry(w).or_default().insert(name.clone()); }
+                }
+            }
+            if i + 1 < routines.len() {
+                let last = body.last().map(|l| l.split_whitespace().next().unwrap_or("")).unwrap_or("");
+                if !["rts", "rtl", "jmp", "jml", "bra", "brl", "rti", ".word", ".byte", ".addr"].contains(&last) {
+                    up.entry(routines[i + 1].1.clone()).or_default().insert(name.clone());
+                }
+            }
+        }
+        let index: std::collections::HashMap<&str, usize> = routines.iter().enumerate().map(|(i, r)| (r.1.as_str(), i)).collect();
+        let referrers = |target: &str| -> Vec<String> { up.get(target).map(|s| s.iter().cloned().collect()).unwrap_or_default() };
+        for (_, start, _) in routines.iter().filter(|r| has(&r.2, &is_tick)) {
+            let mut seen = std::collections::HashSet::new();
+            let mut stack = vec![start.clone()];
+            while let Some(r) = stack.pop() {
+                if !seen.insert(r.clone()) { continue; }
+                let rb = &routines[index[r.as_str()]].2;
+                if has(rb, &is_enter) { continue; }
+                if has(rb, &is_edge) { bad.push(format!("{start}: {r} calls the edge clock inside the region")); }
+                if r == "ig_dtick" { continue; }
+                let up = referrers(&r);
+                if up.is_empty() { bad.push(format!("{start}: reached from {r}, which nothing brackets")); }
+                stack.extend(up);
+            }
+        }
+        bad
+    }
+
+    #[test]
+    fn the_counter_clock_syncs_first_and_never_mixes_clocks() {
+        let files: Vec<(&str, String)> = FILES.iter().map(|(n, t)| (*n, t.to_string())).collect();
+        let bad = counter_clock_findings(&files);
+        assert!(bad.is_empty(), "the counter clock's rules:\n{}", bad.join("\n"));
+        // and it has teeth: a native's sync, or the collector's, taken out;
+        // an edge-clock call put inside a region
+        let sync = "        jsr ig_dsync            ; (the counter clock's sync: #69, #75)\n";
+        for (file, cut, put) in [("threadsnake/iigs.s", format!("igb_line:\n{sync}"), "igb_line:\n".to_string()),
+                                 ("threadsnake/gc.s", "        FRAME_ENTER @nt         ; (the collector's ticks: U6b, #75)\n".to_string(), String::new()),
+                                 ("threadsnake/iigs.s", "        jsr ig_dtick            ; (a tick a row)\n        inc ig_y\n".to_string(), "        jsr ig_dtick            ; (a tick a row)\n        jsr ig_frame\n        inc ig_y\n".to_string())] {
+            let cut_files: Vec<(&str, String)> = files.iter().map(|(n, t)| {
+                if *n == file {
+                    assert!(t.contains(&cut), "{cut}");
+                    (*n, t.replacen(&cut, &put, 1))
+                } else { (*n, t.clone()) }
+            }).collect();
+            assert!(!counter_clock_findings(&cut_files).is_empty(), "the lint misses: {cut}");
+        }
+    }
+
+    /// T6b U6b (#60, #61): the GLU's volume is the program's (a poked lower
+    /// one scales the samples); before any iigs sound, $07 is Palimpsest's
+    /// bell, as it was.
+    #[test]
+    fn iigs_keeps_the_volume_and_palimpsests_bell() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.exec("print(chr(7), end='')", 600).unwrap();
+        assert_eq!(r.m.sys.sound.read_reg(0xE1), 0x02, "Palimpsest's bell: its 2 oscillators");
+        assert_eq!(r.m.sys.sound.osc[0].freq, 0x0102, "and its F");
+        let peak = |r: &mut crate::threadsnake::Repl, vol: u8| {
+            r.exec(&format!("poke(0xC03C, {vol}); iigs.note(0, 44000, 60)"), 600).unwrap();
+            r.m.sys.sound.samples.clear();
+            r.frames(20);
+            let p = r.m.sys.sound.samples.iter().fold(0f32, |a, &b| a.max(b.abs()));
+            r.exec("iigs.stop()", 600).unwrap();
+            r.frames(30);
+            p
+        };
+        r.exec("import iigs", 600).unwrap();
+        let (loud, soft) = (peak(&mut r, 15), peak(&mut r, 7));
+        assert!(loud > 0.01, "{loud}");
+        assert!((soft / loud - 7.0 / 15.0).abs() < 0.05, "volume 7 of 15 scales it: {soft} / {loud}");
+        assert_eq!(r.m.sys.sound.ctl & 0x0F, 7, "and stays the program's");
+    }
+
+    /// T6b U6a (mailbox #53, #55): in tune from 20 Hz to 4,186.01 Hz, within
+    /// 0.3% (the DOC's resolution chosen per pitch), for tone and for a
+    /// voice; pitches in hundredths of a Hz (2750: A0). Nothing past 7.8 kHz
+    /// from samples (the audio is held at the line rate, #52).
+    #[test]
+    fn iigs_pitches_are_in_tune() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.exec("import iigs", 600).unwrap();
+        for c in [2000u32, 2750, 4120, 5500, 11000, 44000, 418601] {
+            let hz = c as f64 / 100.0;
+            r.m.sys.sound.samples.clear();
+            r.exec(&format!("iigs.tone({c}, 40)"), 600).unwrap();
+            let got = tone_hz(&r.m.sys.sound.samples);
+            assert!((got - hz).abs() <= hz * 0.003, "tone {c} centi-Hz: {got:.3}");
+        }
+        // the range's edges, 32 bits through the parser (#56): 2000 and
+        // 1000000 taken, 1999 and 1000001 refused, 0 a rest for note() only
+        assert_eq!(r.exec("iigs.tone(2000, 1); iigs.tone(1000000, 1); iigs.note(0, 1000000, 1); iigs.note(0, 0, 1)", 600).unwrap().text, "");
+        for line in ["iigs.note(0, 1999)", "iigs.note(0, 1000001)", "iigs.note(0, -1)"] {
+            let o = r.exec(line, 600).unwrap().text;
+            assert!(o.ends_with("ValueError: pitch must be 0 or in range(2000, 1000001), hundredths of a Hz\n"), "{line}: {o}");
+        }
+        for line in ["iigs.tone(0, 1)", "iigs.tone(1000001, 1)", "iigs.tone(65536 * 16, 1)"] {
+            let o = r.exec(line, 600).unwrap().text;
+            assert!(o.ends_with("ValueError: pitch must be in range(2000, 1000001), hundredths of a Hz\n"), "{line}: {o}");
+        }
+        for c in [2000u32, 2750, 418601] {
+            let hz = c as f64 / 100.0;
+            r.exec(&format!("iigs.note(0, {c}, 60)"), 600).unwrap();
+            r.m.sys.sound.samples.clear();
+            r.frames(40);
+            let got = tone_hz(&r.m.sys.sound.samples);
+            assert!((got - hz).abs() <= hz * 0.003, "voice {c} centi-Hz: {got:.3}");
+            r.exec("iigs.stop()", 600).unwrap();
+        }
+    }
+
+    /// T6b U6a: a voice's oscillator (voices 0-7 are oscillators 2-9).
+    fn voice(r: &crate::threadsnake::Repl, v: usize) -> crate::sound::Osc {
+        r.m.sys.sound.osc[2 + v]
+    }
+    fn sounding(r: &crate::threadsnake::Repl, v: usize) -> bool {
+        voice(r, v).ctrl & 1 == 0
+    }
+
+    /// T6b U6a: note() sounds a voice now and stops it at its deadline;
+    /// renewing it moves the deadline without a retrigger; another hz or
+    /// an instrument change applies live; eight voices at once; the
+    /// shared count of 10 oscillators; tone's pitch under it.
+    #[test]
+    fn iigs_note_and_its_deadline() {
+        for torture in [false, true] {
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            if torture { r.torture(); }
+            let b = if torture { 20_000 } else { 1_000 };
+            r.exec("import iigs", b).unwrap();
+            // a note not renewed stops at its deadline, +-1 frame, even in an endless loop
+            r.load_program("import iigs\niigs.note(0, 44000, 30)\nwhile True:\n    pass\n").unwrap();
+            r.sync();
+            let tx0 = r.m.sys.scc.b.tx.len();
+            let tx0 = r.m.sys.scc.b.tx.len();
+        for c in b"run()\r" { r.press(*c); }
+            let mut start = 0;
+            for f in 0..b { if sounding(&r, 0) { start = f; break; } r.frames(1); }
+            assert!(sounding(&r, 0), "the note started");
+            let mut f = 0;
+            while sounding(&r, 0) && f < 100 { r.frames(1); f += 1; }
+            assert!((29..=31).contains(&f), "silent at frame 30 +-1, not {f} (started at {start})");
+            assert_eq!(r.m.sys.sound.read_reg(0xE1), 0x12, "10 oscillators enabled");
+            let tx0 = r.m.sys.scc.b.tx.len();
+            r.press(3);
+            settle(&mut r, tx0);
+            // renewed: the accumulator runs on (no halt between), the deadline moves
+            r.load_program("import iigs\ni = 0\nwhile i < 40:\n    iigs.note(1, 44000, 5)\n    j = 0\n    while j < 50:\n        j += 1\n    i += 1\n").unwrap();
+            r.sync();
+            let tx0 = r.m.sys.scc.b.tx.len();
+            let tx0 = r.m.sys.scc.b.tx.len();
+        for c in b"run()\r" { r.press(*c); }
+            while !sounding(&r, 1) { r.frames(1); }
+            let mut gaps = 0;
+            for _ in 0..20 { r.frames(1); if !sounding(&r, 1) { gaps += 1; } }
+            assert_eq!(gaps, 0, "a renewed note never halts");
+            settle(&mut r, tx0);
+            // live changes: hz glides (F changes, no halt); instrument changes vol and wave live
+            r.exec("iigs.note(2, 44000, 600)", b).unwrap();
+            let rate = |o: crate::sound::Osc| o.freq as f64 / (1u32 << (o.size & 7)) as f64;
+            let f440 = rate(voice(&r, 2));
+            r.exec("iigs.note(2, 88000, 600)", b).unwrap();
+            assert!(sounding(&r, 2) && (rate(voice(&r, 2)) / f440 - 2.0).abs() < 0.001, "glided to 880: F/2^res {} -> {}", f440, rate(voice(&r, 2)));
+            r.exec("iigs.instrument(2, 'square', 100)", b).unwrap();
+            assert!(sounding(&r, 2), "no retrigger");
+            assert_eq!(voice(&r, 2).vol, 100);
+            assert_eq!(voice(&r, 2).ptr, 2, "the square's page");
+            // eight voices at once
+            r.load_program("import iigs\nfor v in range(8):\n    iigs.note(v, 22000 + 11000 * v, 600)\n").unwrap();
+            r.exec("run()", b).unwrap();
+            assert!((0..8).all(|v| sounding(&r, v)), "eight voices");
+            // stop(v), stop()
+            r.exec("iigs.stop(3)", b).unwrap();
+            assert!(!sounding(&r, 3) && sounding(&r, 2));
+            r.exec("iigs.note(5, 0, 10)", b).unwrap();
+            assert!(!sounding(&r, 5), "note(v, 0, f) is a rest");
+            r.exec("iigs.stop()", b).unwrap();
+            assert!((0..8).all(|v| !sounding(&r, v)));
+            // tone under the shared count: its pitch, and the voices left alone
+            r.exec("iigs.note(0, 33000, 600)", b).unwrap();
+            r.exec("iigs.stop()", b).unwrap();
+            r.m.sys.sound.samples.clear();
+            r.exec("iigs.tone(44000, 30)", b).unwrap();
+            let got = tone_hz(&r.m.sys.sound.samples);
+            assert!((got - 440.0).abs() <= 1.32, "tone at 10 oscillators: {got:.1}");
+            r.exec("iigs.note(0, 33000, 600); iigs.tone(44000, 5)", b).unwrap();
+            assert!(sounding(&r, 0), "a tone over a voice leaves it");
+            for (line, err) in [("iigs.note(8, 44000)", "ValueError: voice must be in range(0, 8)"),
+                                ("iigs.note(0, 1999)", "ValueError: pitch must be 0 or in range(2000, 1000001), hundredths of a Hz"),
+                                ("iigs.note(0, 44000, 0)", "ValueError: frames must be in range(1, 3601)"),
+                                ("iigs.instrument(0, 'flute')", "ValueError: no wave named 'flute'"),
+                                ("iigs.instrument(0, vol=256)", "ValueError: vol must be in range(0, 256)"),
+                                ("iigs.instrument(0, 5)", "TypeError: wave must be a str, not int")] {
+                let o = r.exec(line, b).unwrap().text;
+                assert!(o.ends_with(&format!("{err}\n")), "{line}: {o}");
+            }
+            r.exec("iigs.stop()", b).unwrap();
+        }
+    }
+
+    /// T6b U6a: the built-in waves' shapes (and no 0 sample: it halts the
+    /// DOC); wavetable()'s rules; a custom wave plays.
+    #[test]
+    fn iigs_waves() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.exec("import iigs; iigs.note(0, 44000, 2)", 600).unwrap();
+        let page = |r: &crate::threadsnake::Repl, p: usize| r.m.sys.sound.ram[p * 256..p * 256 + 256].to_vec();
+        let (sine, square, saw, tri) = (page(&r, 1), page(&r, 2), page(&r, 3), page(&r, 4));
+        for (name, w) in [("sine", &sine), ("square", &square), ("saw", &saw), ("triangle", &tri)] {
+            assert!(w.iter().all(|&s| s >= 1), "{name}: no 0 sample");
+        }
+        assert!(sine[64] > 250 && sine[192] < 6 && (sine[0] as i32 - 128).abs() <= 1, "sine: {:?}", &sine[..8]);
+        assert!(square[..128].iter().all(|&s| s == 255) && square[128..].iter().all(|&s| s == 1), "square");
+        assert!(saw.windows(2).all(|w| w[1] >= w[0]) && saw[0] == 1 && saw[255] == 255, "saw");
+        assert!(tri[127] >= 254 && tri[0] == 1 && tri[255] <= 3, "triangle");
+        // a custom wave: its page, and it plays
+        let o = r.exec("iigs.wavetable('organ', [1 + (i * 7) % 255 for i in range(256)]); iigs.instrument(1, 'organ'); iigs.note(1, 22000, 30)", 600).unwrap().text;
+        assert_eq!(o, "");
+        assert!(sounding(&r, 1) && voice(&r, 1).ptr == 5, "the first custom wave is page 5: {}", voice(&r, 1).ptr);
+        assert_eq!(page(&r, 5)[3], 22);
+        for (line, err) in [("iigs.wavetable('bad', [0] * 256)", "ValueError: a wave's samples must be in range(1, 256)"),
+                            ("iigs.wavetable('short', [1] * 255)", "ValueError: a wave has 256 samples"),
+                            ("iigs.wavetable('sine', [1] * 256)", "ValueError: 'sine' is a built-in wave"),
+                            ("iigs.wavetable('gen', (1 for i in range(256)))", "TypeError: samples must be a list or tuple")] {
+            let o = r.exec(line, 600).unwrap().text;
+            assert!(o.ends_with(&format!("{err}\n")), "{line}: {o}");
+        }
+        r.load_program("import iigs\nfor k in range(7):\n    iigs.wavetable('w' + str(k), [128] * 256)\n").unwrap();
+        assert_eq!(r.exec("run()", 2000).unwrap().text, "", "eight custom waves");
+        let o = r.exec("iigs.wavetable('ninth', [128] * 256)", 600).unwrap().text;
+        assert!(o.ends_with("ValueError: at most 8 custom waves\n"), "{o}");
+        assert_eq!(r.exec("iigs.wavetable('organ', [200] * 256)", 600).unwrap().text, "", "a reused name replaces");
+        assert_eq!(page(&r, 5)[3], 200);
+    }
+
+    /// T6b U6a: the watchdog ticks inside a long native (a fill), at the
+    /// prompt, and through Palimpsest's bell; what stops the voices.
+    #[test]
+    fn iigs_voices_tick_everywhere_and_stop_where_a_program_is_over() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.exec("import iigs; iigs.shr()", 600).unwrap();
+        // inside a fill: note(v, 440, 3), then one full-screen fill (~7 frames)
+        r.load_program("import iigs\niigs.note(0, 44000, 3)\niigs.fill(0, 0, 319, 199, 1)\niigs.fill(0, 0, 319, 199, 2)\n").unwrap();
+        r.sync();
+        let tx0 = r.m.sys.scc.b.tx.len();
+        for c in b"run()\r" { r.press(*c); }
+        while !sounding(&r, 0) { r.frames(1); }
+        let mut f = 0;
+        while sounding(&r, 0) && f < 50 { r.frames(1); f += 1; }
+        assert!(f <= 4, "silent within a frame of its deadline, inside the fill: {f} frames");
+        settle(&mut r, tx0);
+        // at the prompt: a note typed there plays out to its deadline
+        r.exec("iigs.note(1, 44000, 30)", 600).unwrap();
+        let mut f = 0;
+        while sounding(&r, 1) && f < 100 { r.frames(1); f += 1; }
+        assert!((26..=31).contains(&f), "a note at >>> sounds to its deadline: {f}");
+        // the bell (#61): once the voices are set up, Threadsnake's own, on
+        // osc 0, and the chord plays on through it (frames 1, 6 and 11)
+        r.load_program("import iigs\nfor v in range(3):\n    iigs.note(v, 22000 * (v + 1), 600)\nprint(chr(7), end='')\ni = 0\nwhile i < 3000:\n    i += 1\n").unwrap();
+        r.sync();
+        for c in b"run()\r" { r.press(*c); }
+        while r.m.sys.sound.osc[0].ctrl & 1 != 0 { r.frames(1); }
+        for f in 1..=11 {
+            r.frames(1);
+            if [1, 6, 11].contains(&f) {
+                assert!((0..3).all(|v| sounding(&r, v)), "the chord at the bell's frame {f}");
+                assert_eq!(r.m.sys.sound.osc[0].ctrl & 1, 0, "the bell at its frame {f}");
+                assert_eq!(r.m.sys.sound.read_reg(0xE1), 0x12, "the count left alone at frame {f}");
+            }
+        }
+        r.frames(3);
+        assert_eq!(r.m.sys.sound.osc[0].ctrl & 1, 1, "the watchdog ended the bell");
+        assert!((0..3).all(|v| sounding(&r, v)));
+        settle(&mut r, 0);
+        r.exec("iigs.stop()", 600).unwrap();
+        // a caught error leaves them; an uncaught one silences
+        r.load_program("import iigs\niigs.note(0, 44000, 600)\ntry:\n    1//0\nexcept ZeroDivisionError:\n    pass\n").unwrap();
+        r.exec("run()", 600).unwrap();
+        assert!(sounding(&r, 0), "a caught error leaves the music");
+        r.exec("1//0", 600).unwrap();
+        assert!((0..8).all(|v| !sounding(&r, v)), "an uncaught one silences");
+        // Ctrl-C, caught or not
+        r.load_program("import iigs\niigs.note(0, 44000, 600)\ntry:\n    while True:\n        pass\nexcept KeyboardInterrupt:\n    print('caught')\n").unwrap();
+        r.sync();
+        let tx0 = r.m.sys.scc.b.tx.len();
+        for c in b"run()\r" { r.press(*c); }
+        r.frames(30);
+        r.press(3);
+        let o = r.exec("1", 600).unwrap().text;
+        assert!(o.contains("caught"), "{o}");
+        assert!(sounding(&r, 0), "a caught KeyboardInterrupt leaves it");
+        r.load_program("while True:\n    pass\n").unwrap();
+        r.sync();
+        let tx0 = r.m.sys.scc.b.tx.len();
+        for c in b"run()\r" { r.press(*c); }
+        r.frames(20);
+        r.press(3);
+        r.exec("1", 600).unwrap();
+        assert!(!sounding(&r, 0), "an uncaught Ctrl-C silences");
+        // a reset silences
+        r.exec("iigs.note(0, 44000, 600)", 600).unwrap();
+        r.m.reset();
+        r.frames(120);
+        assert!((0..8).all(|v| !sounding(&r, v)), "a reset");
+    }
+
+    /// T6b U6: the boot chime still plays (palimpsest.s untouched).
+    #[test]
+    fn the_boot_chime_still_plays() {
+        let mut m = boot();
+        m.sys.sound.samples.clear();
+        run(&mut m, 40);
+        assert!(m.sys.sound.samples.iter().any(|&s| s.abs() > 0.01), "the chime");
+    }
+
     /// F11: a line longer than GETLN holds is not split (its tail must not
     /// run as a line of its own): the whole line is discarded, one error.
     #[test]
@@ -2001,3 +3621,5 @@ mod tests {
         assert_eq!(m.sys.mem.fast[KEYQ_HEAD as usize], 2, "queue drained");
     }
 }
+
+

@@ -280,15 +280,18 @@ vm_poll:
         lda #EXF_HARD+EXF_NOPAUSE
         sta f:ex_mkf
         bra @late
-@rx:    rts
+@rx:    FRAME_EDGE @f1          ; (the mouse and the voices, once iigs is in
+        rts                     ; use; before, a load and a branch: #45)
 @nol:   lda f:py_stop           ; no session: an agent's code a pause let
         bne @stop               ; go (pause.s px_letgo, #43) stops the same
+        FRAME_EDGE @f2
         rts
 @late:  ldx #ec_timeout & $FFFF  ; (its result: ts_err_end's hook)
         jmp ts_raise_fc
 @stop:  cmp #PY_STOPG
-        bcs @hard
-        jsr vm_vbl
+        bcc @soft
+        brl @hard
+@soft:  jsr vm_vbl
         bcc @rx
         lda f:py_stop
         inc a
@@ -901,7 +904,7 @@ vm_call_cell:                   ; (methods.s: a bound builtin, its vm_ip past)
 @bi:    sec
         sbc #C_BUILTIN
         bcc @nc
-        cmp #BI_N*4
+        cmp #BI_END*4
         bcc @isbi
 @nc:    jmp vm_notcall
 @isbi:  lsr a

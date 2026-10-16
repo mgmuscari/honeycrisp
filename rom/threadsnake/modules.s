@@ -24,7 +24,7 @@
 bt_get: pha
         sec
         sbc #KW_N
-        cmp #BI_N
+        cmp #BI_END
         bcs @nbi
         asl a
         asl a
@@ -1973,7 +1973,13 @@ bi_compmod:
         lda #CU_MODULE
         jsl cp_compile_l
         jmp p0_r0
-@bi:    asl a                   ; a built-in's: its number (<bisrc>), its
+@bi:    cmp #3                  ; (iigs: from now on, vm_poll reads the
+        bne @bin                ; mouse, T6b U5)
+        lda f:ig_mon
+        ora #IGM_MOUSE
+        sta f:ig_mon
+        lda #3
+@bin:   asl a                   ; a built-in's: its number (<bisrc>), its
         tax                     ; source in $FF compiled as the driver's
         lda f:bm_tab,x          ; is (its <names> names, its frames
         sta p1                  ; hidden, as CPython's C modules have
@@ -1990,8 +1996,8 @@ bi_compmod:
         jmp p0_r0
 
 ; <bisrc>(name): the number of the built-in module named name (prodos.s
-; bm_names: 0 sys, 1 math, which the importer takes before sys.path; 2
-; string, after it), or None (U8).
+; bm_names: 0 sys, 1 math and 3 iigs, which the importer takes before
+; sys.path; 2 string, after it), or None (U8, T6b U1).
 bi_bisrc:
         ldx #1
         ldy #1
@@ -2080,3 +2086,47 @@ s_builtins: NAMESTR 8, "builtins"
 e_allidx: .byte "TypeError: '",2,"' object does not support indexing",0
 e_alldict: .byte "TypeError: dict is not a sequence",0
 e_allitem: .byte "TypeError: Item in ",1,".__all__ must be str, not ",2,0
+
+; ---- the iigs module's natives, $FE's part (T6b) --------------------------
+
+; Text on, as at boot: iigs.s's ig_text, text()'s own (one definition,
+; mailbox #30: newvideo's SHR bit off, TXTSET, MIXCLR, PAGE1, LORES).
+; The REPL's traceback, ts_init and a session's end call it (mailbox #3,
+; Seam 3); never ts_raise or the unwind, so a caught error, or an agent's
+; EXEC that raises, leaves the picture up.
+; Entry A16 I16; exit A16 I16. A clobbered.
+ig_textmode:
+        jsl ig_text_l
+        rts
+
+; The natives' routines are iigs.s's ($FF), argument checks and all
+; (mailbox #18), their messages too (ef_*, U3b): $FE keeps each one's
+; dispatch entry, a THUNK, and shr's keyword list (kw_only reads $FE).
+        THUNK bi_text, igb_text_l
+        THUNK bi_shr, igb_shr_l
+        THUNK bi_palette, igb_palette_l
+        THUNK bi_scb, igb_scb_l
+        THUNK bi_clear, igb_clear_l
+        THUNK bi_plot, igb_plot_l
+        THUNK bi_pixel, igb_pixel_l
+        THUNK bi_line, igb_line_l
+        THUNK bi_rect, igb_rect_l
+        THUNK bi_fill, igb_fill_l
+        THUNK bi_hgr, igb_hgr_l
+        THUNK bi_hplot, igb_hplot_l
+        THUNK bi_hline, igb_hline_l
+        THUNK bi_mouse, igb_mouse_l
+        THUNK bi_tone, igb_tone_l
+        THUNK bi_note, igb_note_l
+        THUNK bi_instr, igb_instr_l
+        THUNK bi_wavetab, igb_wavetab_l
+        THUNK bi_stop, igb_stop_l
+        THUNK bi_play, igb_play_l
+        THUNK bi_playing, igb_playing_l
+ig_kwplay: .word MT_FIRST+J_V, MT_FIRST+J_LOOP, 0
+ig_kwnote: .word MT_FIRST+J_FRAMES, 0
+ig_kwstop: .word MT_FIRST+J_V, 0     ; stop's and playing's (#79)
+ig_kwinstr: .word MT_FIRST+J_WAVE, MT_FIRST+J_VOL, 0
+ig_kwshr: .word MT_FIRST+J_MODE, MT_FIRST+J_CLEAR, 0
+ig_kwnone: .word 0
+

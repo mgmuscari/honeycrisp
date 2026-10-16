@@ -3872,6 +3872,288 @@ the units above:**
 - every T5 test keeps its output;
 - the bench set is within the budget above, and boot within 2 frames.
 
+#### T6b plan (2026-10-15, after T6a's close)
+
+The branch is `feature/threadsnake-t6b`, from main at 2e4faf5. The
+mailbox (`/private/tmp/claude-501/ts-t6b/MAILBOX.md`) is binding. The
+oracle is CPython 3.13. T6b is T6's second half: the `iigs` machine
+module.
+
+**Decided before the plan (Maddy, 2026-10-15):**
+- **The API is flat functions**, in Applesoft's spirit (below). It is
+  a public interface: once it merges, a rename is a deviation entry
+  and a compatibility shim, never a silent change.
+- **`tone()` blocks** until the note ends. Ctrl-C and KILL still reach
+  it.
+- **Torture budgets:** `try_hard_classes` (98.1% of 60,000) and
+  `gc_many_functions` (95.9%) are **split** into smaller programs. The
+  budget stays at 60,000.
+- **Pythia's reference cap** goes from 6,000 to 8,000 bytes
+  (`PALIMPSEST_CAP`, `src/slot/pythia/context.rs:12`).
+- **512K:** accepted. Drawing writes the video banks, not the heap, so
+  `iigs` costs a 512K machine no heap. The docs recommend 1 MB for big
+  programs, and `import iigs` is never refused.
+
+**The API.** Every name is a native bound into the module's dict.
+`iigs.plot` *is* the builtin, so a call costs no Python frame. Its repr
+is `<built-in function plot>`, and `plot` alone is a NameError in
+`__main__`.
+
+| Call | Does |
+|---|---|
+| `shr(mode=320)` | Super Hi-Res on, in 320 or 640. It clears to 0, writes palette 0 with the default colours, and sets every SCB to palette 0 in that mode |
+| `text()` | back to 40-column text; the picture stays in `$E1` |
+| `palette(n, i, rgb)` | palette `n` (0-15), entry `i` (0-15), `rgb` a 12-bit `$0RGB` |
+| `scb(y, v)` | scan line `y`'s control byte, raw (0-255) |
+| `clear(c=0)` | every pixel to `c` |
+| `plot(x, y, c)` | one pixel; off-screen is ignored |
+| `pixel(x, y)` | the colour at `(x, y)`; off-screen is ValueError |
+| `line(x0, y0, x1, y1, c)` | Bresenham, both ends drawn, clipped |
+| `rect(x0, y0, x1, y1, c)` | the outline, clipped |
+| `fill(x0, y0, x1, y1, c)` | filled, corners inclusive, clipped |
+| `hgr()` | classic hi-res page 1, full screen (280×192), cleared to black |
+| `hplot(x, y, c)` | one HGR dot; `c` is Applesoft's HCOLOR (0-7) |
+| `hline(x0, y0, x1, y1, c)` | an HGR line, clipped |
+| `mouse()` | `(x, y, down)`: the pointer in the current mode's pixels and the button as a bool |
+| `tone(hz, frames)` | a note on the DOC; returns when it ends |
+
+- **Colours:** in 320, `c` is 0-15. In 640, `c` is 0-3, and the default
+  640 palette repeats the same four colours in each column group, so
+  `c` names a colour wherever it lands. Anyone who wants Apple's
+  dithered columns sets the palette. Out of range is ValueError; a
+  non-int is TypeError, as for `peek`.
+- **The default 320 palette** is QuickDraw II's standard 320 palette (mailbox #19)
+  colours. The default 640 palette is black, blue, orange, white.
+- **Drawing is mode-blind.** `plot` writes `$E1` whatever is on
+  screen, so a picture can be drawn before `shr()` shows it. Its x
+  range follows the SCB of line `y`.
+- **What the REPL does with the picture.** A program that ends normally
+  leaves the picture up. An uncaught exception, Ctrl-C, KILL or a reset
+  turns text back on before the traceback prints, so an error is never
+  invisible.
+- **`iigs` is found before `sys.path`,** as `sys` and `math` are
+  (prodos.s:753's `b < 2` becomes the set {sys, math, iigs}). A disk
+  can't shadow the machine.
+
+**Where it lives.**
+- The natives go in a new `rom/threadsnake/iigs.s` in `$FF`, after
+  prodos.s, below `$C100`, under the same assert and bank lint. `$FF`
+  has about 53K free. Their messages are `ef_*`, in `$FF`, read only by
+  the `$FF` raise (`ts_raise_ff_l`); the bank lint enforces it (mailbox
+  #22).
+- The module's source goes in `bm_tab` as entry 3.
+- `bi_table`/`bi_names` grow in `$FE` (about 7.5K free, ~20 bytes a
+  name).
+- **`$FC` is closed** (2,859 free): T6b adds nothing there.
+- **Estimates:** `$FF` +5K, `$FE` about 1K (amended at U6c, mailbox
+  #67: measured 59,303, +1,026 against T6b's base 58,277 and +926
+  against U1's 58,377; the frame-edge test inline in `vm_poll` and the
+  collector's ticks and bracket, which must sit in the hot bank and came
+  with the widened sound scope, #37), `$FD` 0. T6b-0 measures the base,
+  and each unit reports its trailer.
+
+**Memory.**
+- **SHR** is written at `$E1` directly. Boot's `$C035` = `$28` keeps
+  SHR shadowing off, which T6b doesn't change.
+- **HGR** writes bank 0 `$2000-$3FFF`, which hi-res shadowing copies to
+  `$E0`. That range is still unused (memory map, slice 1). U4 asserts
+  the heap and the stack never reach it.
+- **The mouse's state** (x, y, button, bounds) goes in bank `$03`,
+  long. The direct page is full.
+
+**Units,** each a RED test, then GREEN, then one commit. The
+whole-machine pins live in `src/rom.rs` beside `peek`/`poke`'s, asserting
+on `m.sys.mem.slow`, `m.sys.fb`, `m.sys.video`, `m.sys.sound` and
+`m.sys.adb`. CPython has no `iigs`, so these programs are not oracle
+files. The exception is the ImportError path, which the oracle can see.
+
+- **T6b-0. Groundwork.**
+  - **Torture split:** `try_hard_classes` and `gc_many_functions`
+    become two files each, every piece at most 70% of 60,000 under
+    torture. The split keeps every case and every expected line; the
+    commit lists which case went where.
+  - **The Pythia cap:** 6,000 becomes 8,000. The test's assert moves
+    with it.
+  - **Measure:**
+    - the four banks (highest byte + 1, and `$FF`'s free runs of 64+);
+    - boot;
+    - the bench set;
+    - the frames of `abs(k)` and of an `import math`.
+  - **A bank report** stays in the tree (a `#[ignore]` test that prints
+    each bank's trailer and free runs), so trailers stop needing scratch
+    tooling.
+  - RED: the split files exist and the old two are gone; the cap pin at
+    8,000 fails against 6,000.
+- **U1. Module natives.**
+  - A native can be bound into a built-in module's dict under its public
+    name without becoming a global builtin.
+  - `import iigs` works and `iigs.__name__` is `'iigs'`.
+  - A disk `IIGS.PY` doesn't shadow it.
+  - Its first native is `text()`, a no-op until U2.
+  - The veneer seam into `$FF` follows prodos.s's.
+  - Pins:
+    - `repr(iigs.text)` is `<built-in function text>`;
+    - `text` in `__main__` is NameError;
+    - `vars(iigs)` lists exactly the public names (Threadsnake has no `dir()`; #79);
+    - a disk with `IIGS.PY` still gets the ROM's.
+- **U2. SHR on, palettes, SCBs, `clear`.**
+  - `shr(320)` and `shr(640)`: newvideo `$C1`, SCBs, palette 0, cleared.
+  - `text()`: newvideo back to its boot value.
+  - `palette`, `scb`, `clear`, and the REPL's return to text on an
+    error, Ctrl-C, KILL and reset.
+  - Pins:
+    - `m.sys.video.newvideo`;
+    - the 200 SCB bytes and 32 palette bytes;
+    - `m.sys.fb` showing palette 0's colour 1 after `clear(1)`;
+    - `shr(400)` is ValueError;
+    - `palette(16, 0, 0)` is ValueError;
+    - `1/0` after `shr()` leaves newvideo bit 7 clear.
+- **U3. `plot`, `pixel`, `line`, `rect`, `fill`.**
+  - Natives, Bresenham, clipped to the line's mode.
+  - Pins:
+    - the pixel bytes (nibbles in 320, 2-bit pairs in 640);
+    - both endpoints of a line;
+    - the eight octants against a Rust reference Bresenham over the same
+      endpoints, byte for byte;
+    - off-screen `plot` writes nothing (the bytes either side of `$E1`'s
+      pixel area are unchanged);
+    - `fill` with its corners swapped;
+    - a 640 `plot` at x = 639.
+  - Measured and recorded: 3,000 `plot`s, 200 full diagonals, 20
+    full-screen `fill`s, and `clear`.
+- **U4. HGR: `hgr`, `hplot`, `hline`.**
+  - Page 1, full screen, Applesoft's HCOLOR semantics: 0-3 with the
+    high bit clear, 4-7 with it set; 1/2 and 5/6 by column parity.
+  - Pins:
+    - the bytes at `$00:2000`'s row-interleaved addresses;
+    - `m.sys.fb` showing violet, green, orange and blue dots where the
+      renderer's artifacting puts them;
+    - `text()` after `hgr()` restores the text switches.
+- **U5. The mouse.**
+  - After `import iigs`, vm_poll's frame tick drains `$C027`/`$C024`.
+    It accumulates an absolute pointer, clamped to the current mode
+    (320×200, 640×200, 280×192), and keeps the slot-4 screen holes
+    (`$047C/$057C`, `$04FC/$05FC`) current. Pythia's `mouse_to` then
+    steers it.
+  - Before the import, nothing reads the mouse; vm_poll's flag test
+    costs the bench at most +1% (#33).
+  - Pins:
+    - `adb.mouse_move` deltas show up in `mouse()`;
+    - clamping at every edge;
+    - the button;
+    - `Machine::mouse_to(x, y, true)` in SHR lands at `mouse()` ==
+      `(x', y', True)` in mode pixels;
+    - 20 queued reports between two `mouse()` calls all count.
+- **U6. `tone(hz, frames)`.**
+  - A native in 16-bit code. It loads a waveform into DOC RAM once,
+    computes the frequency register from `hz` for the oscillator count
+    it enables, and runs one oscillator.
+  - It waits `frames` through vm_poll. Ctrl-C, KILL and an exception
+    halt the oscillator before unwinding.
+  - `hz` is 20-10,000 and `frames` is 1-3,600; out of range is
+    ValueError.
+  - Pins:
+    - the zero crossings in `m.sys.sound.samples` for 110, 440 and
+      1,760 Hz, within 2%;
+    - the oscillator halted after return;
+    - Ctrl-C at frame 30 of a 600-frame tone halts it and prints
+      KeyboardInterrupt;
+    - the boot chime still plays (palimpsest.s untouched).
+- **U7. Docs, Pythia and the milestone.**
+  - Pythia's reference gains `iigs` within 8,000 bytes.
+  - `docs/threadsnake-deviations.md` gains an `iigs` section: no
+    CPython counterpart, and `import iigs` under CPython is
+    ModuleNotFoundError.
+  - Two example programs go in `examples/`, each with a whole-machine
+    pin:
+    - `paint.py`: the mouse draws while the button is down, and a key
+      clears;
+    - `sonata.py` (mailbox #37, #64; chords.py folded into it): K.545's
+      opening on two voices through play(), a palette-cycling picture,
+      and the mouse playing and drawing a third voice.
+  - Torture runs over the U1-U6 programs that allocate.
+
+**Rulings (mailbox #3, #5, #8, lead), which amend the units above:**
+- **One mode rule.** The mode at (x, y) is line y's SCB bit 7, for every
+  SHR call and for the mouse. A call checks its colour against every
+  line it touches before it writes a byte, so nothing is half-drawn.
+- **The mouse is an SHR pointer** (U5). It clamps x by the SCB of the
+  pointer's line. In HGR and text, `mouse()` returns the last SHR
+  position and the live button (a deviations line). The 280×192 clamp
+  is dropped; an HGR mouse would be a host change, outside T6b.
+- **`shr(mode=320, clear=True)`** (U2). With clear=False it turns SHR
+  on and sets only each SCB's bit 7: pixels, palettes and the rest of
+  each SCB stay. Both arguments are positional-or-keyword. U2 pins
+  `shr(mode=640)` and `shr(640, False)`. "Draw before `shr()`" holds
+  only with clear=False, and right after boot `$E1` is all black
+  (palette 0 is zeros), so the docs say so (#5, V2).
+- **The flip to text** happens at the REPL's top-level traceback
+  print, at ts_init and at the end of a KILLed session, never in
+  ts_raise or the unwind. U2 pins that an agent EXEC of
+  `iigs.shr(); 1/0` leaves bit 7 set and Pythia sees "Display: super
+  hi-res".
+- **tone** (U6): a `tn_on` flag in bank `$03`, and the halt in
+  ts_clear_native, so a caught KeyboardInterrupt also leaves silence.
+  The waveform loads on every call. A reset mid-tone is a cold reboot:
+  the boot chime halts the oscillator by frame 33, a 0.53 s tail that
+  ends by itself, and palimpsest.s stays untouched (#5, V1; a
+  deviations line).
+- **The natives' names** (#3 Seam 5, #8): iigs natives are builtins
+  in one range, bound only into iigs's dict. `ig_names` follows
+  `bi_names` in the interned run, so name KW_N + k still names builtin
+  k; `BI_END` = BI_N + IG_N (`BI_ALL` is `all()`'s) bounds the call path, and MT_FIRST follows
+  BI_END. `C_METHOD` moves from `$200` to `$300`, with
+  `.assert C_BUILTIN + 4*BI_END <= C_METHOD`, the method range below
+  C_TYPEX, and BI_END < 256 (rs_op's RS_CALL + k). context.rs's
+  bi_names test reads only the globals; U1's sibling test reads
+  ig_names and checks that each appears in Pythia's doc. The doc grows
+  one name per unit. (How `clear` meets the method name: mailbox #10.)
+- **iigs.s gets a Banks row.** Every soft switch and every `$E1` access
+  is long. Any DBR change in a fill loop is local and restored.
+- **Ceilings (#5, F2):** a full-screen `fill` takes at most 8 frames,
+  not 5 (a plain loop measures 7.6, the emulator's floor 4.2). Unroll
+  only if it's cheap. The `plot` ceiling, 1.25× `abs`, stands.
+- **U5's 20 reports** are fed across frames: adb queues at most 8
+  (#4, V4).
+- **T6b-0's torture split** (mailbox #2): try_hard_classes splits as
+  planned. gc_many_functions can't, because every piece needs its ~500
+  live functions and the 500 `def`s alone are 59% of the budget. So
+  `_a` keeps the `def`s and `_b` makes 500 lambdas in a loop before the
+  garbage loop. In a normal run that loop never collected (gc_count +1,
+  run()'s own).
+
+**Bench budget,** against T6a's close:
+- The existing set is +3% each, and boot +1 frame. Nothing new runs
+  until `import iigs` but the mouse's flag test in vm_poll (a load and
+  a branch per poll), so each stays within +2% (mailbox #32, #33, #100:
+  U5 measured +0.3% to +0.7%; at the close `for` is +1.5%, the inline
+  frame-edge test and ls_grow's music check). After `import iigs`, a
+  loop costs at most +2.5% against `import math`, and +3.5% with voices
+  sounding (#51, #54, #100: measured +2.3% and, at the close, +3.4%).
+  Past those is a finding, not a budget question.
+- A collection while voices play costs at most +15% against the same
+  collection with none (0% with none; mailbox #81). Measured at U6c on
+  12,000 live objects, with the verifier's instrument (veru6f `gc`):
+  `(i, -i)` 270.1 -> 294.1 frames a pass (+8.9%), `(i,)` 260.0 -> 283.8
+  (+9.2%). Its samples are spaced by objects as well as bytes, at most
+  0.39 frame apart on any of five heap shapes, so a looping track keeps
+  time through collections on every shape (dc3da9c lost 2 frames a
+  pass on 1-tuples, #80).
+- The new `iigs` benches have no prior. U3 records them, and the
+  ceiling is: one `plot` costs at most 1.1× one `poke(a, b)` call, in
+  the same loop with the same argument expressions (mailbox #20; the
+  plan's 1.25× `abs(k)` compared three arguments with one), and a
+  full-screen `fill` takes at most 8 frames (#5).
+
+**Acceptance (the T6 row of Verification, T6b's half):**
+- every U1-U6 pin, normal and under torture where it allocates;
+- `paint.py` and `sonata.py` run on the emulator, pinned;
+- the oracle and every T6a test keep their output;
+- the torture pieces are under 70% each;
+- the bench set is within the budget above;
+- Pythia's reference is within 8,000 bytes and names every public
+  `iigs` call.
+
 ### Host tool
 
 `src/bin/honeycrisp-disk.rs`: builds a ProDOS `.po` image (140 KB or 800 KB)
@@ -3931,6 +4213,7 @@ since T1 (mailbox #22, #31).
 |---|---|---|
 | `$FF` | Palimpsest: reset, the monitor, the disk boot, the Apple II entry points, the vectors; `bridge.s` at `$FF:F000` | 0, as Palimpsest's 8-bit code expects |
 | `$FF` below `$C100` | ProDOS, read-only (T6a U5): `prodos.s`, reached through its LONG veneers, and the source of open()'s file class; `$C100-$C5FF` stays fill (the slots' firmware space) | `$FF` (bank 0's I/O only through the bridge's `rdblk`) |
+| `$FF` below `$C100`, after `prodos.s` | the `iigs` module (T6b): `iigs.s`, its natives' routines, reached from their `$FE` halves (modules.s, which check the arguments) through LONG veneers, and the module's source (`bm_tab` entry 3) | `$FF`; every soft switch and `$E1` access long, any DBR change in a loop local and restored |
 | `$FE` | Threadsnake's runtime: `repl.s`, `objects.s`, `gc.s`, `vm.s`, `calls.s`, `builtins.s`, `containers.s`, `slices.s`, `hash.s`, `methods.s`, `dicts.s`, `sets.s`, `iters.s`, and the `$FE` side of `seam.s` | `$FE` |
 | `$FD` | Threadsnake's lexer and compiler: `lexer.s`, `compiler.s`, `comprehensions.s` (the compiling half; its append opcodes run in `vm.s`), `closures.s` (scope resolution), and `seam_fd.s` | `$FD` |
 | `$FC` | the str methods: `strings.s` (T2, mailbox #17/#18); Pythia's driver and `exec`/`eval`/`compile`: `pythia.s` (P3); the builtins over iterables: `iters_fc.s` (T3-0); exceptions and pauses: `exc.s`, `pause.s` (T3); classes: `classes.s` (T4); most error messages: `messages_fc.s` (T4 U6b); with the `$FC` side of `seam.s` | `$FC` |

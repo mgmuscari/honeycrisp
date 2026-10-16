@@ -9,7 +9,7 @@ pub const PALIMPSEST: &str = concat!("\n\n", include_str!("../../../docs/pythia/
 
 /// The most the reference may be, in bytes: past it, the prompt grows
 /// without anyone deciding it should.
-pub const PALIMPSEST_CAP: usize = 6000;
+pub const PALIMPSEST_CAP: usize = 8000;
 
 /// The machine the Keyboard profile drives.
 pub const IIGS: &str = "\n\nThe machine: an Apple IIgs (1986), a 65C816 at 2.8 MHz with an ADB keyboard and mouse. \
@@ -54,6 +54,26 @@ mod tests {
         assert!(missing.is_empty(), "builtins the reference doesn't name: {missing:?}");
     }
 
+    /// T6b U1 (mailbox #3, Seam 5): the iigs module's natives, in their own
+    /// table (`<text>` there; `text` its public name), each named in the
+    /// reference as iigs.NAME.
+    #[test]
+    fn the_reference_names_every_iigs_call() {
+        let src = include_str!("../../../rom/threadsnake/objects.s");
+        let mut lines = src.lines().skip_while(|l| !l.starts_with("ig_names:"));
+        lines.next().expect("ig_names");
+        let names: Vec<String> = lines.take_while(|l| l.starts_with(char::is_whitespace))
+            .map(|l| l.split(';').next().unwrap())
+            .flat_map(|l| l.split('"').skip(1).step_by(2).map(|n| n.trim_matches(['<', '>']).to_string()).collect::<Vec<_>>())
+            .collect();
+        let ig_n: usize = include_str!("../../../rom/threadsnake/defs.s").lines()
+            .find_map(|l| l.strip_prefix("IG_N")).and_then(|l| l.split(';').next()?.trim().strip_prefix('=')?.trim().parse().ok())
+            .expect("defs.s IG_N");
+        assert!(names.contains(&"text".to_string()) && names.len() == ig_n, "IG_N = {ig_n}: {names:?}");
+        let missing: Vec<_> = names.iter().filter(|n| !PALIMPSEST.contains(&format!("iigs.{n}("))).collect();
+        assert!(missing.is_empty(), "iigs calls the reference doesn't name: {missing:?}");
+    }
+
     #[test]
     fn the_reference_names_every_method_attribute_and_keyword() {
         // Mailbox #27: "and the _update forms" hid three methods.
@@ -75,6 +95,7 @@ mod tests {
 
     #[test]
     fn the_reference_stays_small_and_never_offers_monitor() {
+        assert_eq!(PALIMPSEST_CAP, 8000, "T6b (Maddy, 2026-10-15): room for iigs");
         assert!(PALIMPSEST.len() <= PALIMPSEST_CAP, "{} bytes: the prompt grows without notice", PALIMPSEST.len());
         // Mailbox #93: monitor() needs the keyboard an agent's exec hasn't got.
         assert!(!PALIMPSEST.contains("monitor()"));

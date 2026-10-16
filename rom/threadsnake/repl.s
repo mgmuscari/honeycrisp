@@ -50,7 +50,11 @@ ts_init:
         ldx #s_small & $FFFF    ; too little RAM: the monitor, as before
         jsr ts_puts
         jmp bi_monitor
-@ram:   jsr hp_init             ; (A: the RAM's banks)
+@ram:   pha                     ; (bank $03 survives a reset: the voices,
+        jsl ig_vreset_l         ; their tracks' roots and the mouse, zeroed
+        pla                     ; before the heap is new, #49; nothing reads
+        jsr hp_init             ; the mouse until iigs is used again; A: the
+        jsr ig_textmode         ; RAM's banks) (a reset: text, T6b)
 ; The disk's state, forgotten: a reset mid-read turned the motor off
 ; (U11b, #38), and no recal, half-read block or spin-up is under way
 ; (U11d). The head's place is unproven (U11c, #46). On a warm start
@@ -125,6 +129,8 @@ ts_repl:
         tcs
         phk                     ; DBR = $FE, whoever came here
         plb
+        jsl ig_untrack_l        ; (>>> ends play()'s tracks; notes play on
+                                ; to their deadlines: #40)
         jsr ts_vmreset
         jsr py_atprompt         ; (a Pythia session KILLed: its ack)
         stz rp_len              ; a new statement
@@ -147,13 +153,14 @@ ts_repl:
         beq @nc
         lda #$0000
         sta f:rh_cc
+        jsl ig_hush_l           ; (and any voice: U6a)
         ldx #s_kbint & $FFFF
         jsr ts_puts
         jmp ts_repl
 @nc:
         cpx #RP_LINE_MAX+1
         bcc @short
-@drop:  jsl BR_RDKEY            ; GETLN stopped at its buffer's end: the
+@drop:  jsl BR_RDKEYT           ; GETLN stopped at its buffer's end: the
         and #$007F              ; rest of the line is still to come; take
         cmp #13                 ; it all, through its Return, so no tail
         bne @drop               ; runs as a line of its own
@@ -338,7 +345,9 @@ py_atprompt:
         lda f:pz_open           ; a pause open: the host hears it close
         beq @np                 ; (pause.s), and it unwinds below
         jsl px_close_note_l
-@np:    jsr py_endsess
+@np:    jsr ig_textmode          ; (the session ended: its picture goes, T6b,
+        jsl ig_hush_l            ; and its voices: U6a, #38)
+        jsr py_endsess
         lda f:pz_open           ; (Ctrl-C, the driver's error: any pause
         beq @r                  ; is let go)
         jml px_endunwind
@@ -610,7 +619,8 @@ s_more: .byte "... ",0
 ; the number in err_b (a message with \6 has no \3), \7 = repr(err_b),
 ; \8 = the name with index err_n. (A message in $FC, #13: through
 ; ts_raise_fc_l, seam.s, which says so in ts_mbank; one in $FD, an
-; ed_*, through ts_raise_fd_l, T6a-0.)
+; ed_*, through ts_raise_fd_l, T6a-0; one in $FF, an ef_*, through
+; ts_raise_ff_l, T6b U3b.)
 ; Entry A16 I16 (I16 needed: X is the message). Never returns.
 ts_raise:
         MX16
@@ -661,6 +671,8 @@ ts_raise_m:
         beq @lfe
         cmp #$00FD
         beq @lfd
+        cmp #$00FF
+        beq @lff
         bra @lfc
 @lfe:   lda a:0,x
         and #$00FF
@@ -692,6 +704,16 @@ ts_raise_m:
 @cfd:   jsr ts_putc
 @nfd:   inx
         bra @lfd
+@lff:   lda f:$FF0000,x
+        and #$00FF
+        beq @end
+        cmp #9
+        bcs @cff
+        jsr @sub
+        bra @nff
+@cff:   jsr ts_putc
+@nff:   inx
+        bra @lff
 @end:   jmp ts_err_end
 @sub:   phx
         asl a
@@ -794,7 +816,10 @@ ts_clear_native:
         cmp #PD_ON
         bne @motor
         jsl BR_PDOFF
-@motor: lda #$0000
+@motor: lda f:tn_on             ; (a tone sounding: its oscillator halted,
+        beq @tone               ; so Ctrl-C, KILL or an error, caught or not,
+        jsl ig_tnoff_l          ; leaves silence: T6b U6, mailbox #3)
+@tone:  lda #$0000
         stz cap_n
         lda #$FFFF              ; no builder (hash.s)
         sta f:ht_hbase
@@ -1013,11 +1038,20 @@ ts_putc:
         jsr py_putc
 @out:   lda 1,s
         and #$00FF
+        cmp #$0007              ; the bell, once iigs's voices are set up:
+        bne @nb                 ; Threadsnake's own (iigs.s ig_bell, #61),
+        lda f:ig_wload          ; so the chord plays on through it
+        beq @nb
+        jsl ig_bell_l
+        bra @sent
+@nb:    lda 1,s
+        and #$00FF
         cmp #$000A
         bne @vis
         lda #$000D
 @vis:   ora #$0080
         jsl BR_COUT
+@sent:
         lda ts_flags
         and #TSF_SERIAL
         beq @x

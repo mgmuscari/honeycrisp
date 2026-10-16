@@ -817,7 +817,7 @@ fn_desc:
         bcc @other
         lsr a
         lsr a
-        cmp #BI_N
+        cmp #BI_END
         bcs @other
         adc #KW_N
         jmp ts_putname

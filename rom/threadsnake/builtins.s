@@ -45,7 +45,13 @@ bi_table:
         .word bi_tryread & $FFFF, bi_newmod & $FFFF, bi_compmod & $FFFF
         .word bi_modready & $FFFF, bi_initing & $FFFF ; (modules.s, U6)
         .word bi_bisrc & $FFFF, bi_findsrc & $FFFF ; (modules.s, U8, U8b)
-        .assert * - bi_table = BI_N * 2, "a builtin without a routine"
+        .word bi_text & $FFFF, bi_shr & $FFFF, bi_palette & $FFFF ; (the iigs module, T6b:
+        .word bi_scb & $FFFF, bi_clear & $FFFF                    ; modules.s, iigs.s)
+        .word bi_plot & $FFFF, bi_pixel & $FFFF, bi_line & $FFFF, bi_rect & $FFFF, bi_fill & $FFFF
+        .word bi_hgr & $FFFF, bi_hplot & $FFFF, bi_hline & $FFFF, bi_mouse & $FFFF, bi_tone & $FFFF
+        .word bi_note & $FFFF, bi_instr & $FFFF, bi_wavetab & $FFFF, bi_stop & $FFFF
+        .word bi_play & $FFFF, bi_playing & $FFFF
+        .assert * - bi_table = BI_END * 2, "a builtin without a routine"
 ; Per builtin: 1 when it takes keyword arguments (methods.s kw_get).
 bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
         .byte 1, 0, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0
@@ -68,7 +74,12 @@ bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
         .byte 0, 0, 0           ; open, <fread>, <filecode>
         .byte 0, 0, 0, 0, 0, 0, 0, 0, 0 ; <imp> .. <initing>
         .byte 0, 0              ; <bisrc>, <findsrc>
-        .assert * - bi_kwok = BI_N, "a builtin without its keyword flag"
+        .byte 0, 1, 0, 0, 0     ; <text>, <shr> (mode=, clear=), <palette>, <scb>, <clear>
+        .byte 0, 0, 0, 0, 0     ; <plot> .. <fill>
+        .byte 0, 0, 0, 0, 0     ; <hgr>, <hplot>, <hline>, <mouse>, <tone>
+        .byte 1, 1, 0, 1        ; <note> (frames=), <instrument> (wave=, vol=), <wavetable>, <stop> (v=)
+        .byte 1, 1              ; <play> (v=, loop=), <playing> (v=)
+        .assert * - bi_kwok = BI_END, "a builtin without its keyword flag"
 
 
 ; print(*args, sep=' ', end='\n', flush=False): str() of each, sep
@@ -429,7 +440,8 @@ bi_monitor_c:
         beq @mon
         ldx #ec_monexec & $FFFF
         jmp ts_raise_fc
-@mon:   lda #1                  ; (its Y unwinds the program: ts_enter)
+@mon:   jsl ig_hush_l           ; (no voice under the monitor: U6a)
+        lda #1                  ; (its Y unwinds the program: ts_enter)
         sta f:ts_inmon
         bra bi_monitor
 bi_monitor:
@@ -610,7 +622,7 @@ ty_is_type:
         sec
         sbc #C_BUILTIN
         bcc @no
-        cmp #BI_N*4
+        cmp #BI_END*4
         bcs @no
         lsr a
         lsr a
@@ -1011,7 +1023,12 @@ is_types:
         .byte 0, 0, 0           ; open, <fread>, <filecode>
         .byte 0, 0, 0, 0, 0, 0, 0, 0, 0 ; <imp> .. <initing>
         .byte 0, 0              ; <bisrc>, <findsrc>
-        .assert * - is_types = BI_N, "a builtin without its isinstance type"
+        .byte 0, 0, 0, 0, 0     ; <text> .. <clear>
+        .byte 0, 0, 0, 0, 0     ; <plot> .. <fill>
+        .byte 0, 0, 0, 0, 0     ; <hgr> .. <tone>
+        .byte 0, 0, 0, 0        ; <note> .. <stop>
+        .byte 0, 0              ; <play>, <playing>
+        .assert * - is_types = BI_END, "a builtin without its isinstance type"
 
 ; repr(x): a new str of what printing x's repr prints. restartable, as
 ; str(): it prints into the capture, which abandoning discards.

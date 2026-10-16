@@ -526,6 +526,7 @@ ex_hidden:
 ex_uncaught:
         phk
         plb
+        jsl ig_hush_l           ; (a program over: every voice, U6a #38)
         jsr vm_discard
         jsr ex_class            ; (p2: ex_cur) a silent exit: no line, and
         ldy #EX_FLAGS           ; on as ex_then says
@@ -536,7 +537,8 @@ ex_uncaught:
         beq @repl
         jmp ts_rerun
 @repl:  jmp ts_repl
-@loud:  jsl px_ki_once_l         ; (pause.s: a breakpoint's let go prints
+@loud:  jsr ig_textmode          ; (the REPL's traceback: never invisible, T6b)
+        jsl px_ki_once_l         ; (pause.s: a breakpoint's let go prints
         bcs @repl               ; its own)
         lda f:ex_cur
         sta t0

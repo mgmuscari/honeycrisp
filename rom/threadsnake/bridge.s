@@ -23,6 +23,7 @@ BR_RAMSIZE = br_ramsize & $FFFF
 BR_GETLNP = br_getlnp & $FFFF
 BR_RDBLK = br_rdblk & $FFFF
 BR_PDOFF = br_pdoff & $FFFF
+BR_RDKEYT = br_rdkeyt & $FFFF
 
         .org $FFF000
 
@@ -75,6 +76,12 @@ br_pdoff:                       ; the drive's motor off (pd_off)
         rep #$30
         sta f:br_a
         lda #$000C
+        bra br_go
+br_rdkeyt:                      ; RDKEY with the voices ticking (br_tickkey,
+        php                     ; T6b U6a: repl.s's overlong line's drain)
+        rep #$30
+        sta f:br_a
+        lda #$000E
 ; A16 I16 here; the caller's P is on the stack.
 br_go:  sta f:br_fn
         phy
@@ -117,7 +124,7 @@ br_go:  sta f:br_fn
         lda f:br_a
         plp
         rtl
-br_tab: .word cout, rdkey, getln1, br_banks, br_atline, rdblk, pd_off
+br_tab: .word cout, rdkey, getln1, br_banks, br_atline, rdblk, pd_off, br_rdkt
 
 ; GETLN for the REPL (Threadsnake's ts_repl): while it waits for a key, the
 ; Pythia card in slot 4 may ask for its driver (ATTACH, mailbox #54).
@@ -139,7 +146,12 @@ br_atline:
         sta $C02D
         cpx #'P'
         beq @hook
-        jmp getlnh              ; none: GETLN, with the history
+        jsr br_ticker           ; none: GETLN, with the history, the voices
+        jsr getlnh              ; ticking while it waits (T6b U6a, #40)
+        pha
+        jsr setkbd
+        pla
+        rts
 @hook:  lda rdvbl
         and #$80
         sta br_vbl
@@ -164,6 +176,7 @@ br_attkey:
         bne @key
         lda kbd
         bmi @key
+        jsr br_tick             ; (the voices: T6b U6a)
         lda rdvbl               ; once a frame: as VBL starts
         and #$80
         cmp br_vbl
@@ -214,6 +227,52 @@ br_attkey:
         lda kya                 ; KEYIN leaves it)
         sta (basl),y
         lda #$83                ; Ctrl-C: getlnh cancels the line
+        rts
+
+; KSW for the prompt without a card, and for the overlong line's drain:
+; KEYIN once a key waits; until then the voices tick (T6b U6a, mailbox #40:
+; a note() typed at >>> plays to its deadline, and none sticks).
+br_ticker:
+        lda #<br_tickkey
+        sta kswl
+        lda #>br_tickkey
+        sta kswh
+        lda #$01                ; (KEYIN's dropped key waits here again)
+        sta kq_rewait
+        rts
+br_tickkey:
+        sta kya
+@w:     lda kqhead
+        cmp kqtail
+        bne @key
+        lda kbd
+        bmi @key
+        jsr br_tick
+        bra @w
+@key:   lda kya
+        jmp keyin
+; The frame routine (iigs.s ig_frame), from emulation mode: native for it,
+; then back. It keeps every register, and touches no direct page.
+br_tick:
+        clc
+        xce
+        rep #$30
+        .a16
+        .i16
+        jsl ig_frame_l
+        sep #$30
+        .a8
+        .i8
+        sec
+        xce
+        rts
+; RDKEY with br_tickkey in KSW.
+br_rdkt:
+        jsr br_ticker
+        jsr rdkey
+        pha
+        jsr setkbd
+        pla
         rts
 
 ; Palimpsest's ramsize leaves the count of RAM banks in cnt.

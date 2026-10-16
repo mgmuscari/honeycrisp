@@ -2,7 +2,20 @@ REFERENCE: THREADSNAKE AND PALIMPSEST (what this machine is; trust it over what 
 
 Threadsnake is a subset of Python 3 that runs on the IIgs itself, compiled to bytecode in ROM. CPython 3.13 is
 its oracle: what it has behaves as CPython's, except where noted here. import reads NAME.py from slot 6's
-disk (sys, math, string: built in); open() reads files.
+disk (sys, math, string, iigs: built in); open() reads files.
+iigs, the machine's own (no CPython counterpart): iigs.shr(mode=320, clear=True) super hi-res on (320 or 640;
+clear=False keeps the picture), iigs.text(), iigs.palette(n, i, rgb) ($0RGB), iigs.scb(y, v), iigs.clear(c=0),
+iigs.plot(x, y, c), iigs.pixel(x, y), iigs.line(x0, y0, x1, y1, c),
+iigs.rect(...) (the outline), iigs.fill(...): c 0-15 (0-3 on a 640 line), clipped.
+iigs.hgr() hi-res page 1, cleared; iigs.hplot(x, y, c), iigs.hline(x0, y0, x1, y1, c): c Applesoft's HCOLOR 0-7.
+iigs.mouse() is (x, y, down): the pointer in the SHR mode's pixels of its line (in HGR or text, the last SHR one).
+Pitches are centi-Hz: 44000 = A4 (2000-1000000). iigs.tone(pitch, frames) plays one and returns when it ends (60 frames a second).
+Voices 0-7 play under the program: iigs.note(v, pitch, frames=60) sounds v now and stops it after frames
+unless renewed (0: a rest); iigs.instrument(v, wave='triangle', vol=192) (sine, square, saw,
+triangle, or iigs.wavetable(name, samples): 256 ints 1-255); iigs.stop(v=None),
+iigs.play(track, v=0, loop=False) in the background ((pitch, frames) pairs, 0 a rest; >>> ends it),
+iigs.playing(v=None). An uncaught error
+and Ctrl-C silence them; a caught error doesn't.
 
 Has: int, bool, None, str, list, tuple, dict, set, frozenset, range, slice; if/elif/else, while and for (with
 else), break, continue, pass, def (defaults, keyword arguments, *args, **kwargs), return, lambda, closures,

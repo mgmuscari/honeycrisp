@@ -1432,7 +1432,8 @@ px_wait:
         pla
         cmp #3
         beq @stop16
-@vbl:   jsl vm_vbl_l            ; once a frame, the card: an attach?
+@vbl:   jsl ig_frame_l          ; (the voices tick while it waits: U6a #38)
+        jsl vm_vbl_l            ; once a frame, the card: an attach?
         bcc px_wait
         M8
         lda f:PY_C02D

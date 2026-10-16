@@ -51,7 +51,11 @@ pub fn screen(m: &Machine) -> Vec<String> {
 impl Repl {
     /// Boot Palimpsest with 1152 KB of RAM and wait for `>>>`.
     pub fn boot() -> Result<Repl, String> {
-        let rom = crate::rom::image()?;
+        Repl::boot_rom(crate::rom::image()?)
+    }
+
+    /// The same, from a ROM image of the caller's (a test's mutated source).
+    pub fn boot_rom(rom: Vec<u8>) -> Result<Repl, String> {
         let mut m = Machine::new(rom, 18);
         for _ in 0..BOOT_FRAMES {
             m.run_frame();

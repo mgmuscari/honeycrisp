@@ -216,6 +216,20 @@ fn run_corpus(torture: bool) {
     assert!(failed.is_empty(), "{} of {} programs differ:\n\n{}", failed.len(), files.len(), failed.join("\n\n"));
 }
 
+/// T6b-0: the two programs nearest the torture budget (98.1% and 95.9% of
+/// 60,000 at T6a's close) are split into pieces of at most 70% each; the
+/// budget stays where it is (Maddy, 2026-10-15).
+#[test]
+fn the_torture_heavy_programs_are_split() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/threadsnake");
+    for gone in ["try_hard_classes", "gc_many_functions"] {
+        assert!(!dir.join(format!("{gone}.py")).exists(), "{gone}.py");
+        for piece in ["a", "b"] {
+            assert!(dir.join(format!("{gone}_{piece}.py")).exists(), "{gone}_{piece}.py");
+        }
+    }
+}
+
 /// Read a 32-bit little-endian value from the emulated machine.
 fn peek32(r: &mut Repl, addr: u32) -> u32 {
     (0..4).map(|i| (r.m.sys.read(addr + i) as u32) << (8 * i)).sum()

@@ -837,6 +837,9 @@ ls_grow:
         adc #4
         tax
         ldy #4
+        lda f:ig_mon            ; voices playing: the ticking copy (#87,
+        and #IGM_MUSIC          ; #88: 12,000 cells are 16.7 frames)
+        bne @t
 @c:     txa
         sta cp_cn
         cpy cp_cn
@@ -846,6 +849,19 @@ ls_grow:
         iny
         iny
         bra @c
+@t:     stx cp_cn
+        FRAME_ENTER @te         ; (the counter clock, as the collector's;
+@tc:    cpy cp_cn               ; a tick every 64 cells, ~0.1 frame)
+        beq @set
+        lda [p2],y
+        sta [p0],y
+        iny
+        iny
+        tya
+        and #$00FF
+        bne @tc
+        FRAME_GC @tk
+        bra @tc
 @set:   ldy #8
         lda p0
         sta [p1],y
