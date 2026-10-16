@@ -198,6 +198,10 @@ pub struct Drive35 {
     motor: bool,
     /// Disk-switched latch, set on insert.
     switched: bool,
+    /// For tests only (off by default): TK0 never reads low, as with a
+    /// broken track-0 sensor, so a recal that trusts it would step
+    /// forever (Threadsnake T7a U2: the ROM's recal is bounded).
+    pub stuck_off_track0: bool,
 }
 
 impl Drive35 {
@@ -219,7 +223,7 @@ impl Drive35 {
             0x2 => true,                          // STEP: high = step complete
             0x3 => !self.disk.as_ref().is_some_and(|d| d.write_protect), // WRTPRT: low = protected
             0x4 => !self.motor_on(),              // MOTORON: low = running
-            0x5 => self.track != 0,               // TK0: low = at track 0
+            0x5 => self.track != 0 || self.stuck_off_track0, // TK0: low = at track 0
             0x6 => self.switched,                 // SWITCHED: high = disk was switched
             0x7 => true,                          // TACH
             0xA => true,                          // SUPERDR: not a FDHD drive
@@ -329,6 +333,9 @@ mod tests {
         assert_eq!(dr.track, 1);
         dr.command(0b110, true);
         assert!(dr.disk.is_none());
+        dr.track = 0;
+        dr.stuck_off_track0 = true;
+        assert!(dr.sense(0x5), "a stuck sensor: TK0 high at track 0");
     }
 }
 
@@ -366,7 +373,7 @@ mod rom_protocol {
     fn strobes(w: &Iwm, drive: u8) -> [u32; 16] {
         let mut n = [0u32; 16];
         for e in w.disk_log.as_deref().unwrap() {
-            if let DiskEvent::Strobe { drive: d, ca, sel } = *e {
+            if let DiskEvent::Strobe { drive: d, ca, sel, .. } = *e {
                 if d == drive {
                     n[((ca & 4) << 1 | (ca & 3) << 1 | sel as u8) as usize] += 1;
                 }

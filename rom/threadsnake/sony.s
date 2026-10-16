@@ -37,10 +37,26 @@ SN_TK0   = $05              ; low: the head at track 0
 SN_DRVIN = $0E              ; low: a drive connected
 SN_MODE  = $0F              ; the IWM's mode for a 3.5" drive: latch, async
                             ; handshake, no motor-off timer, 2 us cells
+SN_TRACKS = 80              ; tracks 0-79, two sides each
+SN_RSTEP = 16               ; steps a sn_seek call takes, then a yield (A
+                            ; = 1, carry set) for KILL and Ctrl-C: a real
+                            ; drive's step is about 12 ms, so 0.2 s
+SN_RECAL = 90               ; a recal's steps out, at most (80, and spare)
+SN_WSTEP = 4096             ; looks at STEP for a step's end
 SN_STOPS = 24               ; sn_mode's wait for the enable to drop: 24 x
                             ; 65,536 looks at the status (the IWM's timer
                             ; holds it one second; this is past that)
 
+; State, bank $03 (beside prodos.s's):
+sn_trk   = $030240          ; each drive's track ($FF: not known; sn_stop)
+sn_drv   = $030242          ; the session's drive (0, 1)
+sn_rcl   = $030243          ; a recal's steps left (0: none under way)
+sn_n     = $030244          ; sn_seek: steps left in this call
+sn_tgt   = $030246          ; and the track wanted
+        .assert sn_trk >= fl_keep + 2 && sn_tgt + 2 <= cp_imn, "sony.s's state in bank $03"
+
+        LONG sn_seek_l, sn_seek
+        LONG sn_spt_l, sn_spt
         LONG sn_begin_l, sn_begin
         LONG sn_end_l, sn_end
         LONG sn_stat_l, sn_stat
@@ -51,20 +67,28 @@ sn_cmds: .byte $00, $08, $02, $04, $0C
 sn_cmds_end:
         .assert sn_cmds_end - sn_cmds = SN_MOFF + 1, "one entry a command"
 
-; A session with 3.5" drive A (0, 1): $C031's select, the mode (through
-; the guard), the drive and the IWM's enable (a real drive answers only
-; while enabled). Carry clear, A = 0; carry set, A = $27 (the enable
+; A session with 3.5" drive A (0, 1): the mode (through the guard, with
+; $C031 = $00), then $C031's select, the drive and the IWM's enable (a
+; real drive answers only while enabled: every strobe and status read
+; here is made with it on, lead #14). Carry clear, A = 0; carry set, A = $27 (the enable
 ; never dropped: nothing written, the lines back to slot 6).
 ; Entry A16 I16; exit A16 I16. X, Y clobbered.
 sn_begin:
         pha
         M8
+        lda #$00                ; (the guard reads the IWM's own status:
+        sta f:$00C031           ; with the 3.5" select off, that is no
+        lda #SN_MODE            ; read of a drive's SENSE, lead #14)
+        jsr sn_mode
+        bcs @err
         lda #$40                ; $C031 whole: the 3.5" drives, SEL low
         sta f:$00C031
         lda f:$00C0E6           ; LSTRB low before any line moves
-        lda #SN_MODE
-        jsr sn_mode
-        bcs @err
+        lda 1,s
+        and #$01
+        sta f:sn_drv
+        lda #$00
+        sta f:sn_rcl            ; (a recal cut short begins again)
         lda 1,s
         and #$01
         bne @d2
@@ -85,17 +109,17 @@ sn_begin:
         rts
 
 ; The session's end: the drive's motor off (its command), the enable
-; off (at once: SN_MODE has no timer), the mode back to $00 (as /RESET
-; leaves it), then the lines and $C031 back to slot 6.
+; off (at once: SN_MODE has no timer), the lines and $C031 back to slot
+; 6, then the mode back to $00 (as /RESET leaves it).
 ; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
 sn_end:
         lda #SN_MOFF
         jsr sn_cmd
         M8
         lda f:$00C0E8
-        lda #$00
+        jsr sn_off              ; (slot 6's lines first: the guard's status
+        lda #$00                ; reads are the IWM's, lead #14)
         jsr sn_mode
-        jsr sn_off
         M16
         rts
 
@@ -103,6 +127,8 @@ sn_end:
 ; spinning, lead #7): a session with each, ended at once.
 ; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
 sn_stop:
+        lda #$FFFF              ; (where the heads are: not known after a
+        sta f:sn_trk            ; reset, which may cut a seek short)
         lda #$0000
         jsr sn_begin
         bcs @d2
@@ -112,6 +138,158 @@ sn_stop:
         bcs @x
         jsr sn_end
 @x:     rts
+
+; Seek the session's drive to track A (0-79). A = 0, carry clear: there.
+; A = 1, carry set: SN_RSTEP steps taken, more to go (call again, after
+; KILL and Ctrl-C). A = $27, carry set: a track past 79 (nothing
+; strobed), a step that never ended, or no track 0 within SN_RECAL steps
+; (the place then not known). Where the head is not known, it steps out
+; until TK0 first (a recal), then in.
+; Entry A16 I16; exit A16 I16. X, Y clobbered.
+sn_seek:
+        cmp #SN_TRACKS
+        bcc @ok
+        lda #$0027
+        sec
+        rts
+@ok:    sta f:sn_tgt
+        lda #SN_RSTEP
+        sta f:sn_n
+        jsr sn_x
+        lda f:sn_trk,x
+        and #$00FF
+        cmp #$00FF
+        beq @recal
+        brl @known
+@recal: lda f:sn_rcl            ; (a recal under way goes on)
+        and #$00FF
+        bne @rl
+        lda #SN_OUT
+        jsr sn_cmd
+        M8
+        lda #SN_RECAL
+        sta f:sn_rcl
+        M16
+@rl:    lda #SN_TK0
+        jsr sn_stat
+        beq @at0
+        lda f:sn_rcl
+        and #$00FF
+        bne @rstep
+        brl @fail               ; (never at track 0)
+@rstep: lda #SN_STEP
+        jsr sn_cmd
+        jsr sn_wstep
+        bcc @rdec
+        brl @fail
+@rdec:  M8
+        lda f:sn_rcl
+        dec a
+        sta f:sn_rcl
+        M16
+        jsr sn_less             ; (this call's steps: done, or yield)
+        bcc @rl
+        rts
+@at0:   jsr sn_x
+        M8
+        lda #$00
+        sta f:sn_rcl
+        sta f:sn_trk,x
+        M16
+@known: jsr sn_x
+        lda f:sn_trk,x
+        and #$00FF
+        cmp f:sn_tgt
+        beq @there
+        bcc @inw
+        lda #SN_OUT             ; (out, toward 0)
+        bra @dir
+@inw:   lda #SN_IN
+@dir:   jsr sn_cmd
+@step:  jsr sn_x
+        lda f:sn_trk,x
+        and #$00FF
+        cmp f:sn_tgt
+        beq @there
+        lda #SN_STEP
+        jsr sn_cmd
+        jsr sn_wstep
+        bcs @fail
+        jsr sn_x                ; (the place moves a step each strobe)
+        lda f:sn_trk,x
+        and #$00FF
+        cmp f:sn_tgt
+        M8
+        bcc @up
+        dec a
+        bra @put
+@up:    inc a
+@put:   sta f:sn_trk,x
+        M16
+        jsr sn_less
+        bcc @step
+        rts
+@there: lda #$0000
+        clc
+        rts
+@fail:  jsr sn_x
+        M8
+        lda #$FF
+        sta f:sn_trk,x
+        lda #$00
+        sta f:sn_rcl
+        M16
+        lda #$0027
+        sec
+        rts
+
+; X = the session's drive.
+sn_x:   lda f:sn_drv
+        and #$0001
+        tax
+        rts
+
+; One of this call's steps used: carry clear for another; carry set and
+; A = 1 when the call's SN_RSTEP are spent (the yield).
+sn_less:
+        lda f:sn_n
+        dec a
+        sta f:sn_n
+        bne @more
+        lda #$0001
+        sec
+        rts
+@more:  clc
+        rts
+
+; Wait for a step's end: STEP high (low while the head moves). Carry set
+; when it never comes within SN_WSTEP looks.
+sn_wstep:
+        ldy #SN_WSTEP
+@l:     lda #SN_STEPS
+        phy
+        jsr sn_stat
+        ply
+        bne @x                  ; (high: done; carry clear from sn_stat)
+        dey
+        bne @l
+        sec
+        rts
+@x:     clc
+        rts
+
+; A = the sectors on track A: 12 in tracks 0-15, then one fewer each 16
+; tracks, 8 in 64-79 (the five speed zones).
+; Entry A16 I16; exit A16 I16.
+sn_spt:
+        lsr a
+        lsr a
+        lsr a
+        lsr a
+        eor #$FFFF
+        sec
+        adc #12
+        rts
 
 ; A = the SENSE line of status register A (CA2 CA1 CA0 SEL): 0 low, 1
 ; high. Nothing strobed (LSTRB stays low).

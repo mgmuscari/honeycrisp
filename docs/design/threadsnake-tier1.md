@@ -4298,6 +4298,51 @@ native, entered through LONG veneers, its I/O long (`$00:C0xx`):
   enable, so a 5.25" session left open (`pd_on`) would think its motor
   was still on. U4's per-drive state owns that case.
 
+**U2, as built.** `sn_seek(track)` and `sn_spt(track)` in sony.s; state
+in bank `$03` (`sn_trk` per drive, `$030240`, beside prodos.s's).
+- The head's place is per drive, and unknown (`$FF`) after every reset
+  (sn_stop, from ts_init): a reset can cut a seek short. Unknown means a
+  recal first: DIRTN out, then steps until TK0 reads low, at most 90
+  (`SN_RECAL`). If TK0 never comes, the result is `$27` and the place
+  stays unknown. Pinned with a test-only switch,
+  `Drive35::stuck_off_track0`, off by default, as T6a's
+  `silent_half_tracks` was.
+- A seek sends DIRTN, then one STEP a track. Each step waits for the
+  STEP line to come back high, at most 4,096 looks; a step that never
+  ends is `$27` and the place unknown. The place is updated after each
+  step, so a yield keeps it.
+- **It yields** every 16 steps (`SN_RSTEP`: A = 1, carry set, as
+  rdblk's `PD_BUSY`). A real step is about 12 ms, so that is about
+  0.2 s between KILL and Ctrl-C polls. A recal cut short goes on at the
+  next call; a new session begins it again. U4's block layer is the
+  caller that polls between calls.
+- A track past 79 is `$27` with nothing strobed. `sn_spt` is 12 minus
+  track/16: 12, 11, 10, 9, 8 in the five zones.
+- Pins: a seek to every zone's first track, 79 and back to 0, on the
+  drive's own track and on `sn_trk`, one STEP strobe a track, every
+  strobe from the table; an unknown place (head at 40 on drive 2) steps
+  40 out and then 70 in, over several yielding calls; a stuck TK0 gives
+  up. The model's steps take no time, so the step-wait's bound is
+  pinned only as code. The real drive's timing stays to be checked on
+  Maddy's machine.
+- **The enable, from the log (lead #14).** `DiskEvent::Strobe` carries
+  `en` (the IWM's enable was on), and a new `DiskEvent::Sense { drive,
+  reg, en }` records each status read made with the 3.5" select set.
+  Every sony pin asserts that each strobe and status read happened with
+  the enable on, which a real drive needs and the model doesn't enforce.
+  The pin found one case: sn_mode's guard read the IWM's own status
+  with the 3.5" select set. So `sn_begin` now runs the guard with
+  `$C031` = `$00` and selects the 3.5" drives after it, and `sn_end`
+  returns the lines to slot 6 before writing the mode `$00`. A status
+  test pins exactly one logged status read per `sn_stat` call.
+- **C600G (reviewer #15, lead #16).** Palimpsest's `slot6` entry, after
+  the signature bytes, writes `$C031` = `$00`, so a boot entered
+  without a reset (the monitor's `C600G`, a program's jump) is guarded
+  too. Reset's store stays. Pin: `poke(0xC031, 0x40)`, then `$C600`
+  directly: the boot sector loads and runs, and nothing is strobed to
+  the 3.5" drive. Without the store, the boot never finishes
+  (mutation-checked).
+
 #### T7b: writing, save(), and the compiled cache
 
 | Unit | Builds | RED pin |

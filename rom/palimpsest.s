@@ -116,6 +116,8 @@ iwmdata = $C0EC         ; slot 6 IWM: Q6L = read data
 slot6:  ldx #$20            ; Disk II signature bytes ($Cn01=$20 ...)
         ldy #$00
         ldx #$03
+        stz $C031           ; the IWM's lines to slot 6, not the 3.5"
+                            ; drives: C600G with $C031 poked (lead #16)
         stx $3C
         ldx #$60            ; slot 6
         stx bas2h           ; the original PROM kept slot*16 at $2B

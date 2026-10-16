@@ -145,8 +145,14 @@ impl Disk525 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiskEvent {
     /// LSTRB's rising edge with `$C031`'s 3.5" select set: a command to
-    /// 3.5" drive `drive` (0, 1), with `ca` = CA2 CA1 CA0 and SEL.
-    Strobe { drive: u8, ca: u8, sel: bool },
+    /// 3.5" drive `drive` (0, 1), with `ca` = CA2 CA1 CA0 and SEL; `en`:
+    /// the IWM's enable was on (a real drive takes a command only then,
+    /// lead #14; the model takes it regardless).
+    Strobe { drive: u8, ca: u8, sel: bool, en: bool },
+    /// A status-register read (Q6H, Q7L) with the 3.5" select set: drive
+    /// `drive`'s SENSE for register `reg` (CA2 CA1 CA0 SEL); `en` as above
+    /// (a real drive drives SENSE only while enabled).
+    Sense { drive: u8, reg: u8, en: bool },
     /// A mode-register write (Q6H, then a store to Q7H, the enable off).
     Mode(u8),
     /// A write to `$C031`, whole.
@@ -352,7 +358,7 @@ impl Iwm {
                 if on { self.phases |= bit } else { self.phases &= !bit }
                 // LSTRB (PH3) rising edge commits a command to the drive.
                 if n >> 1 == 3 && on && was & 8 == 0 {
-                    let e = DiskEvent::Strobe { drive: self.drive2 as u8, ca: self.phases & 7, sel: self.head };
+                    let e = DiskEvent::Strobe { drive: self.drive2 as u8, ca: self.phases & 7, sel: self.head, en: self.motor };
                     self.record(e);
                     let cmd = (self.phases & 3) << 1 | self.head as u8;
                     let ca2 = self.phases & 4 != 0;
@@ -397,7 +403,13 @@ impl Iwm {
         if on { return 0; } // only even addresses drive the data bus
         match (self.q6, self.q7) {
             (false, false) => if self.motor { self.read_nibble(ticks) } else { 0xFF },
-            (true, false) => (self.sense() as u8) << 7 | (self.motor as u8) << 5 | self.mode,
+            (true, false) => {
+                if self.sel35 {
+                    let e = DiskEvent::Sense { drive: self.drive2 as u8, reg: self.reg35(), en: self.motor };
+                    self.record(e);
+                }
+                (self.sense() as u8) << 7 | (self.motor as u8) << 5 | self.mode
+            }
             (false, true) => {
                 // Handshake: bit 7 = write buffer empty, bit 6 low = underrun.
                 let nt = self.nibble_ticks();
@@ -452,7 +464,7 @@ mod tests {
         assert_eq!(w.disk_log.as_deref().unwrap(), &[
             DiskEvent::Mode(0x0F),
             DiskEvent::Diskreg(0xC0),
-            DiskEvent::Strobe { drive: 1, ca: 0b110, sel: true },
+            DiskEvent::Strobe { drive: 1, ca: 0b110, sel: true, en: false },
             DiskEvent::Diskreg(0x00),
         ]);
         // A Q6H Q7H store with the enable on is a nibble, not a mode.
@@ -461,6 +473,30 @@ mod tests {
         w.access(0xC0EF, Some(0x0C), 10);
         assert_eq!(w.disk_log.as_ref().unwrap().len(), 4, "no Mode logged");
         assert_eq!(w.nibbles_written, 1);
+    }
+
+    #[test]
+    fn the_disk_log_records_the_enable_with_strobes_and_status_reads() {
+        // Lead #14: a real 3.5" drive answers only while the IWM's enable
+        // is on; the model doesn't enforce it, so the log records it.
+        let mut w = Iwm::default();
+        w.disk_log = Some(Vec::new());
+        w.set_diskreg(0x40);
+        w.access(0xC0E1, None, 0); // CA0: register 2 (STEP)
+        w.access(0xC0ED, None, 0);
+        w.access(0xC0EE, None, 0); // status, enable off
+        w.access(0xC0E9, None, 0);
+        w.access(0xC0EE, None, 0); // status, enable on
+        w.access(0xC0E7, None, 0); // LSTRB up, enable on
+        w.set_diskreg(0x00);
+        w.access(0xC0EE, None, 0); // slot 6's status: no 3.5" status read
+        let log = w.disk_log.as_deref().unwrap();
+        assert_eq!(&log[1..], &[
+            DiskEvent::Sense { drive: 0, reg: 2, en: false },
+            DiskEvent::Sense { drive: 0, reg: 2, en: true },
+            DiskEvent::Strobe { drive: 0, ca: 0b001, sel: false, en: true },
+            DiskEvent::Diskreg(0),
+        ]);
     }
 
     #[test]
