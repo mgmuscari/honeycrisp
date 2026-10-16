@@ -135,6 +135,8 @@ ig_tn      = ig_tb + 4        ; the note, its frames and F
 ig_tw      = ig_tn + 2
 ig_ti      = ig_tw + 2
 ig_tf      = ig_ti + 2        ; (4)
+GC_TOBJ    = 8                ; and every 8 objects drained or rescanned (#81: a
+                              ; gap's worst stays near a third of a frame)
 IG_GCSWEEP = $0400            ; the collector's ticks (#47): every 1 KB of the sweep,
 IG_GCRESCAN = $0400           ; and of a rescan, 64 cells, 16 objects marked (each
                               ; well under a frame apart: ig_gtick's test needs it)
@@ -1493,6 +1495,24 @@ skip:
         and #IGM_MUSIC          ; waits out a collection in its queue)
         beq skip
         jsl ig_gtick_l
+skip:
+.endmacro
+.macro FRAME_ENTER skip
+; The two clocks share one state (#72, #75): ig_fvbl is the VBL bit as of
+; the last sample by either clock (every counter sample sets it from the
+; same read, iigs.s ig_gvset), ig_gvl the line as of the counter's last,
+; so each crossing of line 192 is counted once, whichever clock sees it,
+; and either clock can take over from the other at any instant. A
+; counter-clock region (FRAME_GC's ticks, iigs.s's ig_dtick) syncs first
+; (ig_gsync: the line now, and a VBL the edge clock hasn't counted yet
+; counted now, from one read), and never calls the edge clock inside (an
+; edge counted there leaves ig_gvl behind, and the next sample counts it
+; again). The lint (rom.rs) checks both. A16 in; A and P clobbered.
+; `skip`: the site's label.
+        lda f:ig_mon
+        and #IGM_MUSIC
+        beq skip
+        jsl ig_gsync_l
 skip:
 .endmacro
 .macro FRAME_TICK skip

@@ -2268,6 +2268,126 @@ mod tests {
         }
     }
 
+    /// T6b U6c (#69): the long drawing loops tick on the vertical counter, so
+    /// the voices' frame count keeps pace with real frames under a loop of
+    /// each (+-1% over 1,200), and an 80-note track under fills ends within
+    /// 2 frames of its time.
+    #[test]
+    fn iigs_drawing_keeps_the_voices_time() {
+        let img = assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF).unwrap();
+        let ig_fc = img.symbols["ig_fc"] as usize;
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        let fc = |r: &crate::threadsnake::Repl| r.m.sys.mem.fast[ig_fc] as u32 | (r.m.sys.mem.fast[ig_fc + 1] as u32) << 8;
+        for (mode, body) in [("shr", "pass"),
+                             ("shr", "iigs.line(0, 0, 319, 199, c & 15)"),
+                             ("shr", "iigs.line(0, c % 50, 219, 199 - c % 50, c & 15)"),
+                             ("shr", "iigs.fill(0, 0, 319, 199, c & 15)"),
+                             ("shr", "iigs.clear(c & 15)"),
+                             ("shr", "iigs.rect(0, 0, 319, 199, c & 15)"),
+                             ("hgr", "iigs.hline(0, c % 192, 279, c % 192, 3)"),
+                             ("hgr", "iigs.hline(0, 0, 279, 191, 3)"),
+                             ("hgr", "iigs.hgr()")] {
+            r.load_program(&format!("import iigs\niigs.{mode}()\niigs.note(0, 44000, 3600)\nc = 0\nwhile True:\n    {body}\n    c += 1\n")).unwrap();
+            r.sync();
+            let tx0 = r.m.sys.scc.b.tx.len();
+            for ch in b"run()\r" { r.press(*ch); }
+            for _ in 0..2_000 { if sounding(&r, 0) { break; } r.frames(1); }
+            r.frames(120);
+            let a = fc(&r);
+            r.frames(1_200);
+            let d = (fc(&r) + 0x10000 - a) & 0xFFFF;
+            assert!((d as i32 - 1200).abs() <= 12, "{body}: the voices counted {d} of 1,200 frames");
+            r.press(3);
+            settle(&mut r, tx0);
+        }
+        // an 80-note track (1,480 frames) under full-screen fills
+        let durs = [30, 7, 13, 30, 5, 22, 30, 11];
+        let track: Vec<String> = (0..80).map(|k| format!("({}, {})", 44000 + 1000 * (k % 8), durs[k % 8])).collect();
+        r.load_program(&format!("import iigs\niigs.shr()\niigs.play([{}])\nc = 0\nwhile iigs.playing():\n    iigs.fill(0, 0, 319, 199, c & 15)\n    c += 1\n", track.join(", "))).unwrap();
+        r.sync();
+        for ch in b"run()\r" { r.press(*ch); }
+        let log = voice_log(&mut r, 0, 4_000);
+        let got = changes(&log);
+        let mut want = Vec::new();
+        let mut t = 0;
+        for k in 0..80 { t += durs[k % 8]; want.push(t); }
+        assert_eq!(got.len(), 80, "{got:?}");
+        for (g, w) in got.iter().zip(&want) {
+            assert!((*g as i32 - *w as i32).abs() <= 2, "boundary at {g}, want {w}: {got:?}");
+        }
+    }
+
+    /// T6b U6c (#80, #81): the collector's samples are spaced by objects as
+    /// well as bytes, so on any heap's shape a looping track keeps time
+    /// through four collections: the voices' clock against real frames +-1,
+    /// every boundary +-1. (At dc3da9c a heap of 1-tuples lost two frames a
+    /// pass: gc_rescan's 1 KB held over a frame of work.)
+    #[test]
+    fn iigs_tempo_through_collections_on_any_heap() {
+        let img = assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF).unwrap();
+        let (ig_fc, gc_count) = (img.symbols["ig_fc"] as usize, img.symbols["gc_count"] as usize);
+        for shape in ["(i,)", "(i, -i)", "str(i)"] {
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            let fc = |r: &crate::threadsnake::Repl| r.m.sys.mem.fast[ig_fc] as i64 | (r.m.sys.mem.fast[ig_fc + 1] as i64) << 8;
+            let gcs = |r: &crate::threadsnake::Repl| r.m.sys.mem.fast[gc_count];
+            r.load_program(&format!("import iigs\nlive = [{shape} for i in range(12000)]\niigs.play([(44000, 30), (55000, 30)], 0, True)\nc0 = peek(0x03A844)\nn = 0\nwhile (peek(0x03A844) - c0) & 255 < 4:\n    g = (n, n)\n    n += 1\n")).unwrap();
+            r.sync();
+            let tx0 = r.m.sys.scc.b.tx.len();
+            for ch in b"run()\r" { r.press(*ch); }
+            let mut log = Vec::new();
+            for _ in 0..40_000 {
+                r.frames(1);
+                log.push((sounding(&r, 0), voice(&r, 0).freq, fc(&r), gcs(&r)));
+                if r.m.sys.scc.b.tx.len() > tx0 && r.m.sys.scc.b.tx.ends_with(b">>> ") { break; }
+            }
+            let st = log.iter().position(|e| e.0).unwrap();
+            let en = log.iter().rposition(|e| e.0).unwrap();
+            let passes = (st + 1..=en).filter(|&i| log[i].3 != log[i - 1].3).count();
+            assert!(passes >= 3, "{shape}: {passes} collections inside the track");
+            let counted = (log[en].2 - log[st].2) & 0xFFFF;
+            assert!((counted - (en - st) as i64).abs() <= 1, "{shape}: the voices counted {counted} of {} frames", en - st);
+            let ch: Vec<usize> = (st + 1..=en).filter(|&i| (log[i].0, log[i].1) != (log[i - 1].0, log[i - 1].1)).map(|i| i - st).collect();
+            assert!(ch.len() > 100, "{shape}: {} notes", ch.len());
+            for (k, &c) in ch.iter().enumerate() {
+                assert!((c as i64 - 30 * (k as i64 + 1)).abs() <= 1, "{shape}: boundary {} at {c}, want {}", k + 1, 30 * (k + 1));
+            }
+        }
+    }
+
+    /// T6b U6c (#67): the newest call owns oscillator 0: a tone() started
+    /// inside Threadsnake's bell's 12 frames (the voices set up, so $07 is
+    /// its bell, #61) sounds all its 30, not cut at the bell's end. (550 Hz:
+    /// 440's F is the bell's own, $C15C.)
+    #[test]
+    fn iigs_tone_after_the_bell_sounds_whole() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.exec("import iigs; iigs.note(0, 44000, 1)", 600).unwrap();
+        r.frames(10);
+        r.exec("print(chr(7), end='')", 600).unwrap();
+        assert_eq!(r.m.sys.sound.osc[0].freq, 0xC15C, "Threadsnake's bell rings");
+        r.exec("iigs.stop()", 600).unwrap();
+        r.frames(30);
+        r.load_program("import iigs\nprint(chr(7), end='')\niigs.tone(55000, 30)\n").unwrap();
+        r.sync();
+        let tx0 = r.m.sys.scc.b.tx.len();
+        for ch in b"run()\r" { r.press(*ch); }
+        let mut on = 0;
+        for _ in 0..600 {
+            r.frames(1);
+            let o = r.m.sys.sound.osc[0];
+            if o.ctrl & 1 == 0 && o.freq != 0xC15C { on += 1; }
+            if r.m.sys.scc.b.tx.len() > tx0 && r.m.sys.scc.b.tx.ends_with(b">>> ") { break; }
+        }
+        assert!(on >= 29, "tone sounded {on} of its 30 frames");
+    }
+
+    /// T6b U6c (#68): the collector's clock (iigs.s ig_gtick) takes $C02E =
+    /// $E0 for the VBL's first line, which is line 192 only while VBL_LINE is.
+    #[test]
+    fn the_vbl_line_is_the_one_the_rom_assumes() {
+        assert_eq!(crate::system::VBL_LINE, 192, "ig_gtick's $E0 is (0x100 + 192) >> 1");
+    }
+
     /// T6b U6b (mailbox #47, #48, #49): the voices keep time through a
     /// collection (its sweep, rescan and mark tick); a note's deadline holds
     /// inside one; a 500-note track and a replaced sounding track under
@@ -2357,6 +2477,107 @@ mod tests {
             }
         }
         assert!(bad.is_empty(), "a hand-rolled VBL edge test: {}", bad.join("\\n"));
+    }
+
+    /// T6b U6c (#75): the counter clock's two rules. Walking up from each
+    /// routine that ticks it (FRAME_GC, iigs.s's ig_dtick) through every
+    /// reference to it (a call, a jump, a branch, a fall-through, a table
+    /// entry), (1) each path ends at a routine that syncs it (FRAME_ENTER,
+    /// ig_dsync) before its first sample; (2) no routine on the way, the
+    /// syncing one included, calls the edge clock (ig_frame, FRAME_EDGE,
+    /// FRAME_TICK, vm_poll).
+    fn counter_clock_findings(files: &[(&str, String)]) -> Vec<String> {
+        // routines: a column-0 label (not @local, not a constant), its code lines
+        let mut routines: Vec<(String, String, Vec<String>)> = Vec::new();
+        for (name, text) in files.iter().filter(|(n, _)| n.starts_with("threadsnake/")) {
+            let mut in_macro = false;
+            for raw in text.lines() {
+                let code = raw.split(';').next().unwrap().trim_end();
+                let t = code.trim_start();
+                if t.starts_with(".macro") { in_macro = true; continue; }
+                if t.starts_with(".endmacro") { in_macro = false; continue; }
+                if in_macro { continue; }
+                if let Some((lab, rest)) = code.split_once(':') {
+                    let lab = lab.trim_end();
+                    if !code.starts_with(' ') && !lab.starts_with('@') && !lab.is_empty() && lab.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                        routines.push((name.to_string(), lab.to_string(), Vec::new()));
+                        if !rest.trim().is_empty() { routines.last_mut().unwrap().2.push(rest.trim().to_string()); }
+                        continue;
+                    }
+                }
+                // (a local label's line: its instruction)
+                let t = if t.starts_with('@') { t.split_once(':').map(|x| x.1.trim()).unwrap_or("") } else { t };
+                if let Some(r) = routines.last_mut() { if !t.is_empty() { r.2.push(t.to_string()); } }
+            }
+        }
+        let has = |body: &[String], f: &dyn Fn(&str) -> bool| body.iter().any(|l| f(l));
+        let is_tick = |l: &str| l.starts_with("FRAME_GC") || l == "jsr ig_dtick";
+        let is_enter = |l: &str| l.starts_with("FRAME_ENTER") || l == "jsr ig_dsync";
+        let is_edge = |l: &str| l.starts_with("FRAME_EDGE") || l.starts_with("FRAME_TICK") || l.starts_with("jsr ig_frame") || l.starts_with("jsl ig_frame_l") || l.starts_with("jsl vm_poll") || l.starts_with("jsr vm_poll");
+        let words = |l: &str| l.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).map(str::to_string).collect::<Vec<_>>();
+        let mut bad = Vec::new();
+        for (_, owner, body) in &routines {
+            if let Some(e) = body.iter().position(|l| is_enter(l)) {
+                if let Some(t) = body.iter().position(|l| is_tick(l)) {
+                    if t < e { bad.push(format!("{owner}: a counter sample before its sync")); }
+                }
+                if body[e..].iter().any(|l| is_edge(l)) { bad.push(format!("{owner}: the edge clock after its sync")); }
+            }
+        }
+        // who mentions each name (a call, jump, branch or table entry), and
+        // who falls into it (the routine above, ending without leaving), once
+        let mut up: std::collections::HashMap<String, std::collections::BTreeSet<String>> = Default::default();
+        for (i, (_, name, body)) in routines.iter().enumerate() {
+            for l in body {
+                for w in words(l) {
+                    if !w.is_empty() && w != *name { up.entry(w).or_default().insert(name.clone()); }
+                }
+            }
+            if i + 1 < routines.len() {
+                let last = body.last().map(|l| l.split_whitespace().next().unwrap_or("")).unwrap_or("");
+                if !["rts", "rtl", "jmp", "jml", "bra", "brl", "rti", ".word", ".byte", ".addr"].contains(&last) {
+                    up.entry(routines[i + 1].1.clone()).or_default().insert(name.clone());
+                }
+            }
+        }
+        let index: std::collections::HashMap<&str, usize> = routines.iter().enumerate().map(|(i, r)| (r.1.as_str(), i)).collect();
+        let referrers = |target: &str| -> Vec<String> { up.get(target).map(|s| s.iter().cloned().collect()).unwrap_or_default() };
+        for (_, start, _) in routines.iter().filter(|r| has(&r.2, &is_tick)) {
+            let mut seen = std::collections::HashSet::new();
+            let mut stack = vec![start.clone()];
+            while let Some(r) = stack.pop() {
+                if !seen.insert(r.clone()) { continue; }
+                let rb = &routines[index[r.as_str()]].2;
+                if has(rb, &is_enter) { continue; }
+                if has(rb, &is_edge) { bad.push(format!("{start}: {r} calls the edge clock inside the region")); }
+                if r == "ig_dtick" { continue; }
+                let up = referrers(&r);
+                if up.is_empty() { bad.push(format!("{start}: reached from {r}, which nothing brackets")); }
+                stack.extend(up);
+            }
+        }
+        bad
+    }
+
+    #[test]
+    fn the_counter_clock_syncs_first_and_never_mixes_clocks() {
+        let files: Vec<(&str, String)> = FILES.iter().map(|(n, t)| (*n, t.to_string())).collect();
+        let bad = counter_clock_findings(&files);
+        assert!(bad.is_empty(), "the counter clock's rules:\n{}", bad.join("\n"));
+        // and it has teeth: a native's sync, or the collector's, taken out;
+        // an edge-clock call put inside a region
+        let sync = "        jsr ig_dsync            ; (the counter clock's sync: #69, #75)\n";
+        for (file, cut, put) in [("threadsnake/iigs.s", format!("igb_line:\n{sync}"), "igb_line:\n".to_string()),
+                                 ("threadsnake/gc.s", "        FRAME_ENTER @nt         ; (the collector's ticks: U6b, #75)\n".to_string(), String::new()),
+                                 ("threadsnake/iigs.s", "        jsr ig_dtick            ; (a tick a row)\n        inc ig_y\n".to_string(), "        jsr ig_dtick            ; (a tick a row)\n        jsr ig_frame\n        inc ig_y\n".to_string())] {
+            let cut_files: Vec<(&str, String)> = files.iter().map(|(n, t)| {
+                if *n == file {
+                    assert!(t.contains(&cut), "{cut}");
+                    (*n, t.replacen(&cut, &put, 1))
+                } else { (*n, t.clone()) }
+            }).collect();
+            assert!(!counter_clock_findings(&cut_files).is_empty(), "the lint misses: {cut}");
+        }
     }
 
     /// T6b U6b (#60, #61): the GLU's volume is the program's (a poked lower

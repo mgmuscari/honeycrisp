@@ -248,11 +248,7 @@ gc_fit:
 ; Entry A16 I16; exit A16 I16. A, X, Y clobbered; $20-$57 (t0..m_sign,
 ; the scratch it uses) are saved and restored.
 gc_collect:
-        lda f:ig_mon            ; (the collector's ticks start from here:
-        and #IGM_MUSIC          ; ig_gtick's line, iigs: U6b)
-        beq @nt
-        jsl ig_gsync_l
-@nt:
+        FRAME_ENTER @nt         ; (the collector's ticks: U6b, #75)
         ldx #$0036
 @save:  lda t0,x
         sta f:gc_save,x
@@ -560,8 +556,11 @@ gc_drain:
         jsr gc_contents
         bra @next
 @x:     rts
-; gc_drain, ticking every 16 objects.
+; gc_drain, ticking every GC_TOBJ objects, the caller's own counted
+; first (gc_rescan's: a KB of 1-tuples is over a frame of work, so its
+; bytes alone can't space the samples, #80, #81).
 gc_drain_t:
+        bra @count
 @next:  lda f:gc_wn
         beq @x
         sec
@@ -573,11 +572,11 @@ gc_drain_t:
         lda f:gc_work+2,x
         sta p1+2
         jsr gc_contents
-        lda f:gc_gtk
+@count: lda f:gc_gtk
         dec a
         sta f:gc_gtk
         bpl @next
-        lda #15
+        lda #GC_TOBJ-1
         sta f:gc_gtk
         FRAME_GC @dt
         bra @next
@@ -735,9 +734,15 @@ gc_contents:
 ; Entry A16 I16; exit A16 I16. A, X, Y, t0, t1, p0 clobbered.
 gc_cells:
         sta t1
-        lda f:ig_mon            ; voices playing: the ticking loop (#47)
-        and #IGM_MUSIC
-        bne gc_cells_t
+        lda f:ig_mon            ; voices playing: the ticking loop (#47),
+        and #IGM_MUSIC          ; for more than 64 cells (fewer never tick
+        beq @k0                 ; inside: gc_drain_t's object count spaces
+        tya                     ; them, and the ticking loop's setup was a
+        clc                     ; sixth of a collection's time on a heap
+        adc #256                ; of small tuples, #81)
+        bcs gc_cells_t
+        cmp t1
+        bcc gc_cells_t
 @k0:    cpy t1
         bcs @x0
         lda [p1],y
@@ -866,25 +871,25 @@ gc_rescan:
         lda p2+2
         sta p1+2
         jsr gc_contents
-        jsr gc_drain
-@step:  ldy #2
+        jsr gc_drain            ; (while music plays, gc_drain_t counts this
+@step:  ldy #2                  ; object toward its tick, #81)
         lda [p2],y
         clc
         adc p2
         sta p2
-        bra @obj
+        brl @obj
 @lim:   cmp f:gc_rend
         bcs @end
         FRAME_GC @rt
         jsr gc_tline
-        bra @obj
+        brl @obj
 @end:   lda p2+2
         cmp hp_ptr+2
         bcc @nx
         brl @again
 @nx:
         inc p2+2
-        bra @bank
+        brl @bank
 
 ; Sweep: unmarked objects become free blocks (neighbours merged), marks
 ; are cleared, the free list is rebuilt, and a free run ending at the

@@ -369,7 +369,8 @@ igb_shr:
         beq @ok
         ldx #ef_igmode & $FFFF
         jml ts_raise_ff_l
-@ok:    jsr ig_shr
+@ok:    jsr ig_dsync            ; (after clear='s truth, which may run
+        jsr ig_shr              ; a __bool__: #75)
         jmp ig_none
 ig_sshr: .word 2, 0, 1
         .word MT_FIRST+J_MODE, 320, 320, 641, ef_igmode & $FFFF
@@ -399,6 +400,7 @@ ig_sscb: .word 2, 2, 0
 ; clear(c=0): every pixel to c, which every line's mode must hold (a 640
 ; line: 0-3), checked before a byte is written (mailbox #3, Root 1).
 igb_clear:
+        jsr ig_dsync            ; (the counter clock's sync: #69, #75)
         ldx #ig_sclr & $FFFF
         jsr ig_args
         jsr ig_clear
@@ -450,16 +452,19 @@ ig_splot: .word 3, 3, 0
 ; line(x0, y0, x1, y1, c), rect(...), fill(...): clipped to each line's
 ; mode; the colour checked against every line they touch first.
 igb_line:
+        jsr ig_dsync            ; (the counter clock's sync: #69, #75)
         ldx #ig_sbox & $FFFF
         jsr ig_args
         jsr ig_line
         jmp ig_c4
 igb_rect:
+        jsr ig_dsync            ; (the counter clock's sync: #69, #75)
         ldx #ig_sbox & $FFFF
         jsr ig_args
         jsr ig_rect
         jmp ig_c4
 igb_fill:
+        jsr ig_dsync            ; (the counter clock's sync: #69, #75)
         ldx #ig_sbox & $FFFF
         jsr ig_args
         jsr ig_fill
@@ -498,12 +503,14 @@ IG_HGR     = $002000
 
 ; hgr(): full-screen hi-res, page 1, cleared to black; SHR off.
 igb_hgr:
+        jsr ig_dsync            ; (the counter clock's sync: #69, #75)
         lda bi_argc
         beq @ok
         ldx #0
         ldy #0
         jsl bi_nargs_l
-@ok:    lda #$0000
+@ok:
+        lda #$0000
         tax
 @clr:   sta f:IG_HGR,x
         sta f:IG_HGR+2,x
@@ -519,7 +526,7 @@ igb_hgr:
         tax
         and #$00FF              ; (a tick every 256 bytes)
         bne @c0
-        jsr ig_frame
+        jsr ig_dtick
 @c0:    lda #$0000
         cpx #$2000
         bne @clr
@@ -554,6 +561,7 @@ ig_shplot: .word 3, 3, 0
 
 ; hline(x0, y0, x1, y1, c): Bresenham's, as line's, in HGR dots.
 igb_hline:
+        jsr ig_dsync            ; (the counter clock's sync: #69, #75)
         ldx #ig_shline & $FFFF
         jsr ig_args
         lda #$0001
@@ -776,19 +784,33 @@ ig_gtick_l:
         cmp #$00E0
         bcs @yes
 @no:    pla
-        sta f:ig_gvl
+        jsr ig_gvset
         pla
         plp
         rtl
 @yes:   pla
-        sta f:ig_gvl
+        jsr ig_gvset
         pla
         plp
         jml ig_gtickw_l
 
-; A frame passed inside a collection: as ig_frame's, and ig_fvbl set to
-; the VBL bit as it is, so vm_poll's edge test never counts it again.
-; Busy-guarded. Entry: any widths, DBR = $FF; exit: as entry.
+; A = the line as ig_gtick keeps it: ig_gvl = it, and ig_fvbl = the VBL
+; bit it implies (the line >= 192, $E0), so the edge clock (vm_poll) and
+; the vertical one agree on the last sample, and either can take over
+; from the other with no frame lost or counted twice (#72).
+; Entry A16 I16; exit A16 I16. A clobbered.
+ig_gvset:
+        sta f:ig_gvl
+        cmp #$00E0
+        lda #$0000
+        bcc @d
+        lda #$0080
+@d:     sta f:ig_fvbl
+        rts
+
+; A frame passed inside a long loop (ig_gtick, ig_gsync, which have set
+; ig_fvbl): as ig_frame's work. Busy-guarded. Entry: any widths, DBR =
+; $FF; exit: as entry.
 ig_gtickw:
         php
         rep #$30
@@ -804,11 +826,6 @@ ig_gtickw:
         sta f:ig_busy
         phx
         phy
-        M8
-        lda f:$00C019
-        M16
-        and #$0080
-        sta f:ig_fvbl
         jsr ig_fwork
         ply
         plx
@@ -818,15 +835,56 @@ ig_gtickw:
         plp
         rts
 
-; The collector's ticks start here: ig_gvl the line now.
-; Entry A16 I16; exit A16 I16. A clobbered.
+; The vertical-counter ticks start here (the collector, a drawing loop):
+; ig_gvl the line now, and a VBL the edge clock hasn't seen yet (the line
+; in it, ig_fvbl 0) counted now, as vm_poll would have (#72).
+; Entry A16 I16, DBR = $FF; exit A16 I16. A clobbered.
 ig_gsync:
         lda f:$00C02E
         and #$00FF
         cmp #$0080
         bcs @hi
         adc #$0100
-@hi:    sta f:ig_gvl
+@hi:    pha
+        lda f:ig_fvbl
+        bne @set
+        lda 1,s
+        cmp #$00E0
+        bcc @set
+        pla                     ; an edge: count it
+        jsr ig_gvset
+        jmp ig_gtickw
+@set:   pla
+        jmp ig_gvset
+
+; A long drawing native's sync (its first instruction, before its
+; arguments: they run no Python code) and its loops' tick (#69, #75):
+; the vertical-counter clock, as the collector's FRAME_ENTER and FRAME_GC
+; (defs.s), while iigs is in use (the mouse too: these ran ig_frame
+; before). No exit sample is needed: each sample leaves ig_fvbl as the
+; edge clock would (ig_gvset). Samples well under a frame apart: line's and hline's
+; 32 points, a row of fill, a side's two dots, a line of clear, 256 bytes
+; of shr's or hgr's clear. Each keeps every register. Entry: any widths,
+; DBR = $FF.
+ig_dsync:
+        php
+        rep #$30
+        pha
+        lda f:ig_mon
+        beq @x
+        jsr ig_gsync
+@x:     pla
+        plp
+        rts
+ig_dtick:
+        php
+        rep #$30
+        pha
+        lda f:ig_mon
+        beq @x
+        jsl ig_gtick_l
+@x:     pla
+        plp
         rts
 
 
@@ -1306,6 +1364,8 @@ igb_tone:
         tax
         lda #$20
         jsr ig_docw
+        lda #$0000              ; the newest call owns oscillator 0: the
+        sta f:ig_bon            ; bell's deadline no longer ends it (#67)
         lda #$0001
         sta f:tn_on
         lda #$A0                ; run, free
@@ -2301,7 +2361,7 @@ ig_shr:
         tax
         and #$00FF              ; (a tick every 256 bytes: the voices'
         bne @px0                ; time holds, #37)
-        jsr ig_frame
+        jsr ig_dtick
 @px0:   lda #$0000
         cpx #32000
         bne @px
@@ -2316,7 +2376,8 @@ ig_shr:
         cpx #200
         bne @k
         M16
-@on:    M8
+@on:
+        M8
         lda f:IG_NEWV
         ora #$C0
         sta f:IG_NEWV
@@ -2366,7 +2427,8 @@ ig_clear:
 @n:     inx
         cpx #200
         bne @chk
-@fits:  lda f:ig_v              ; m1: 320's byte pair, m1+2 640's
+@fits:
+        lda f:ig_v              ; m1: 320's byte pair, m1+2 640's
         and #$0003
         tax
         lda ig_x640,x
@@ -2414,7 +2476,7 @@ ig_clear:
         dey
         bne @b
         inc mp
-        jsr ig_frame            ; (a tick a line)
+        jsr ig_dtick            ; (a tick a line)
         cpx #32000
         bne @line
         clc
@@ -2665,13 +2727,13 @@ ig_bres:
         clc
         adc ig_dy
         sta ig_err
-@step:  lda f:ig_tk              ; (a tick every 64 points)
-        dec a
-        sta f:ig_tk
+@step:  lda f:ig_tk              ; (a tick every 32 points: HGR's dots are
+        dec a                   ; dearer, and the samples stay well under
+        sta f:ig_tk             ; a frame apart, #69)
         bpl @dot
-        lda #63
+        lda #31
         sta f:ig_tk
-        jsr ig_frame
+        jsr ig_dtick
 @dot:   lda f:ig_hg              ; (HGR's line: its own dots, U4)
         bne @hdot
         jsr ig_put
@@ -2714,7 +2776,8 @@ ig_bres:
         adc ig_sy
         sta ig_y
         bra @step
-@done:  clc
+@done:
+        clc
         rts
 
 ; ig_v's corners into ig_x, ig_y, ig_x1, ig_y1, the colour prepared, and
@@ -2769,7 +2832,8 @@ ig_fill:
         jsr ig_ccheck
         bcc @go
         rts
-@go:    jsr ig_order
+@go:
+        jsr ig_order
         lda ig_x                ; (the span's own ends: mp is the colour)
         sta ig_dx
         lda ig_x1
@@ -2785,10 +2849,11 @@ ig_fill:
         beq @one
         bpl @done
 @one:   jsr ig_span             ; (ig_dx .. ig_sx in line ig_y)
-        jsr ig_frame            ; (a tick a row)
+        jsr ig_dtick            ; (a tick a row)
         inc ig_y
         bra @row
-@done:  clc
+@done:
+        clc
         rts
 
 ; rect(x0, y0, x1, y1, c): the outline, corners inclusive, clipped.
@@ -2799,7 +2864,8 @@ ig_rect:
         jsr ig_ccheck
         bcc @go
         rts
-@go:    jsr ig_order
+@go:
+        jsr ig_order
         lda ig_x
         sta ig_dx
         lda ig_x1
@@ -2814,7 +2880,7 @@ ig_rect:
         jsr ig_span             ; the bottom
         lda ig_err              ; the sides, between
         sta ig_y
-@side:  jsr ig_frame            ; (a tick a row)
+@side:  jsr ig_dtick            ; (a tick a row)
         inc ig_y
         lda ig_y
         cmp ig_dy
@@ -2826,7 +2892,8 @@ ig_rect:
         sta ig_x
         jsr ig_put
         bra @side
-@done:  clc
+@done:
+        clc
         rts
 
 ; The span ig_dx .. ig_sx (ig_dx <= ig_sx) of line ig_y in ig_cc,

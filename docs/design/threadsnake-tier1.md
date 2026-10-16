@@ -3943,8 +3943,12 @@ is `<built-in function plot>`, and `plot` alone is a NameError in
 - `bi_table`/`bi_names` grow in `$FE` (about 7.5K free, ~20 bytes a
   name).
 - **`$FC` is closed** (2,859 free): T6b adds nothing there.
-- **Estimates:** `$FF` +5K, `$FE` +0.4K, `$FD` 0. T6b-0 measures the
-  base, and each unit reports its trailer.
+- **Estimates:** `$FF` +5K, `$FE` about 1K (amended at U6c, mailbox
+  #67: measured 59,303, +1,026 against T6b's base 58,277 and +926
+  against U1's 58,377; the frame-edge test inline in `vm_poll` and the
+  collector's ticks and bracket, which must sit in the hot bank and came
+  with the widened sound scope, #37), `$FD` 0. T6b-0 measures the base,
+  and each unit reports its trailer.
 
 **Memory.**
 - **SHR** is written at `$E1` directly. Boot's `$C035` = `$28` keeps
@@ -4122,6 +4126,14 @@ files. The exception is the ImportError path, which the oracle can see.
   +2.5% against `import math`, and +3% with voices sounding (#51, #54:
   U6a measured +2.3% and +2.8%). Past those is a finding, not a budget
   question.
+- A collection while voices play costs at most +15% against the same
+  collection with none (0% with none; mailbox #81). Measured at U6c on
+  12,000 live objects, with the verifier's instrument (veru6f `gc`):
+  `(i, -i)` 270.1 -> 294.1 frames a pass (+8.9%), `(i,)` 260.0 -> 283.8
+  (+9.2%). Its samples are spaced by objects as well as bytes, at most
+  0.39 frame apart on any of five heap shapes, so a looping track keeps
+  time through collections on every shape (dc3da9c lost 2 frames a
+  pass on 1-tuples, #80).
 - The new `iigs` benches have no prior. U3 records them, and the
   ceiling is: one `plot` costs at most 1.1× one `poke(a, b)` call, in
   the same loop with the same argument expressions (mailbox #20; the
