@@ -46,6 +46,8 @@ ig_yhi     = m0+2
         LONG igb_hgr_l, igb_hgr
         LONG igb_hplot_l, igb_hplot
         LONG igb_hline_l, igb_hline
+        LONG igb_mouse_l, igb_mouse
+        LONG ig_poll_l, ig_poll
 
 ; The module's source (prodos.s bm_tab entry 3), compiled as the driver's
 ; is: its <names> are names.
@@ -63,6 +65,7 @@ bm_iigs:
         .byte "hgr = <hgr>",10
         .byte "hplot = <hplot>",10
         .byte "hline = <hline>",10
+        .byte "mouse = <mouse>",10
         .byte 0
 
 ; Super hi-res memory, $E1 (long, always: DBR stays $FF).
@@ -595,6 +598,163 @@ ig_div7:
         .byte 31, 31, 31, 31, 32, 32, 32, 32, 32, 32, 32, 33, 33, 33, 33, 33, 33, 33, 34, 34
         .byte 34, 34, 34, 34, 34, 35, 35, 35, 35, 35, 35, 35, 36, 36, 36, 36, 36, 36, 36, 37
         .byte 37, 37, 37, 37, 37, 37, 38, 38, 38, 38, 38, 38, 38, 39, 39, 39, 39, 39, 39, 39
+
+; ---- the mouse (U5): an SHR pointer (mailbox #3) --------------------------
+; The ADB mouse's reports ($C027 bit 7: one waiting; $C024: its X byte,
+; then its Y, each a 7-bit delta, the button down when the Y byte's bit 7
+; is 0) move ig_mx, ig_my: y clamped to 0-199, then x to the width of the
+; pointer's line (its SCB: 320 or 640), as Machine::guest_target measures.
+; Outside SHR the deltas go and the button stays live: mouse() is the last
+; SHR position. The slot-4 screen holes ($047C/$057C x, $04FC/$05FC y)
+; follow it, where Pythia's mouse_to reads the pointer.
+
+; vm_poll's (ig_tick): at a frame's first poll, drain the mouse.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered (nothing else: the
+; poller's direct page is its own).
+ig_poll:
+        M8
+        lda f:$00C019
+        M16
+        and #$0080
+        cmp f:ig_mvbl
+        beq @x
+        sta f:ig_mvbl
+        tax
+        beq @x
+        jmp ig_drain
+@x:     rts
+
+; Every report waiting, into the pointer.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+ig_drain:
+        M8
+        lda f:$00C027
+        M16
+        bit #$0080
+        bne @rep
+        rts
+@rep:   bit #$0002              ; its Y byte next?
+        bne @y
+        M8
+        lda f:$00C024           ; X: a delta
+        M16
+        jsr @sx
+        sta f:ig_mdx
+        bra ig_drain
+@y:     M8
+        lda f:$00C024           ; Y: a delta, and the button
+        M16
+        and #$00FF              ; (B, A's high byte, is stale after M8)
+        tay
+        lda #$0000
+        cpy #$0080
+        bcs @up
+        inc a
+@up:    sta f:ig_mb
+        tya
+        jsr @sx
+        tay                     ; Y: dy
+        lda f:IG_NEWV           ; outside SHR: the deltas go
+        bit #$0080
+        beq @next
+        tya
+        clc
+        adc f:ig_my
+        bpl @y0
+        lda #$0000
+@y0:    cmp #200
+        bcc @y1
+        lda #199
+@y1:    sta f:ig_my
+        tax
+        lda f:IG_SCB,x
+        and #$0080
+        asl a                   ; ($100: 640's)
+        ldy #319                ; Y: the width - 1
+        bit #$0100
+        beq @w
+        ldy #639
+@w:     tya
+        sta f:ig_mw
+        lda f:ig_mdx
+        clc
+        adc f:ig_mx
+        bpl @x0
+        lda #$0000
+@x0:    cmp f:ig_mw
+        bcc @x1
+        beq @x1
+        lda f:ig_mw
+@x1:    sta f:ig_mx
+        jsr ig_holes
+@next:  lda #$0000
+        sta f:ig_mdx
+        brl ig_drain
+@sx:    and #$007F              ; a 7-bit delta, signed
+        bit #$0040
+        beq @sp
+        ora #$FF80
+@sp:    rts
+
+; The slot-4 screen holes: the pointer, where mouse_to looks.
+; Entry A16 I16; exit A16 I16. A clobbered.
+ig_holes:
+        lda f:ig_mx
+        M8
+        sta f:$00047C
+        xba
+        sta f:$00057C
+        M16
+        lda f:ig_my
+        M8
+        sta f:$0004FC
+        xba
+        sta f:$0005FC
+        M16
+        rts
+
+; mouse(): (x, y, down), the pointer in its line's mode's pixels.
+igb_mouse:
+        lda bi_argc
+        beq @ok
+        ldx #0
+        ldy #0
+        jsl bi_nargs_l
+@ok:    jsr ig_drain
+        lda #3
+        jsl tp_new_l            ; p0: (x, y, down), immediates only
+        ldy #8
+        lda f:ig_mx
+        asl a
+        ora #$0001
+        sta [p0],y
+        ldy #10
+        lda #$0000
+        sta [p0],y
+        ldy #12
+        lda f:ig_my
+        asl a
+        ora #$0001
+        sta [p0],y
+        ldy #14
+        lda #$0000
+        sta [p0],y
+        ldy #16
+        lda #C_FALSE
+        tax
+        lda f:ig_mb
+        beq @b
+        ldx #C_TRUE
+@b:     txa
+        sta [p0],y
+        ldy #18
+        lda #$0000
+        sta [p0],y
+        lda p0
+        sta r0
+        lda p0+2
+        sta r0+2
+        rts
 
 ; Text on, as at boot: text()'s, and the REPL's (modules.s ig_textmode).
 ; Entry A16 I16; exit A16 I16. A clobbered.

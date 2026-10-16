@@ -280,15 +280,22 @@ vm_poll:
         lda #EXF_HARD+EXF_NOPAUSE
         sta f:ex_mkf
         bra @late
-@rx:    rts
+@rx:    lda f:ig_mon            ; (and the mouse, once iigs is imported:
+        bne @m                  ; U5; before, a load and a branch)
+        rts
 @nol:   lda f:py_stop           ; no session: an agent's code a pause let
         bne @stop               ; go (pause.s px_letgo, #43) stops the same
+        lda f:ig_mon
+        bne @m
         rts
+@m:     jsl ig_poll_l           ; (iigs.s: a frame's first poll drains it;
+        rts                     ; A, X, Y and bank $03's state, nothing else)
 @late:  ldx #ec_timeout & $FFFF  ; (its result: ts_err_end's hook)
         jmp ts_raise_fc
 @stop:  cmp #PY_STOPG
-        bcs @hard
-        jsr vm_vbl
+        bcc @soft
+        brl @hard
+@soft:  jsr vm_vbl
         bcc @rx
         lda f:py_stop
         inc a

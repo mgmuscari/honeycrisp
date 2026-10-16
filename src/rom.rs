@@ -1587,7 +1587,7 @@ mod tests {
             assert_eq!(ex("import iigs; print(iigs.__name__, repr(iigs.text), iigs.text.__name__)"),
                 "iigs <built-in function text> text\n");
             assert_eq!(ex("print(iigs.text())"), "None\n");
-            assert_eq!(ex("print(sorted(vars(iigs)))"), "['__doc__', '__name__', 'clear', 'fill', 'hgr', 'hline', 'hplot', 'line', 'palette', 'pixel', 'plot', 'rect', 'scb', 'shr', 'text']\n");
+            assert_eq!(ex("print(sorted(vars(iigs)))"), "['__doc__', '__name__', 'clear', 'fill', 'hgr', 'hline', 'hplot', 'line', 'mouse', 'palette', 'pixel', 'plot', 'rect', 'scb', 'shr', 'text']\n");
             assert!(ex("text").ends_with("NameError: name 'text' is not defined\n"));
             assert_eq!(ex("from iigs import text; print(text is iigs.text)"), "True\n");
             // the methods' names follow the natives' (mailbox #8, #10: clear is both)
@@ -2024,6 +2024,72 @@ mod tests {
             assert_eq!(r.exec("iigs.text()", b).unwrap().text, "");
             let v = r.m.sys.video.clone();
             assert_eq!((v.text, v.mixed, v.page2, v.hires, v.newvideo), (v0.text, v0.mixed, v0.page2, v0.hires, v0.newvideo), "text() puts the text switches back");
+        }
+    }
+
+    /// T6b U5: the mouse. After import iigs, vm_poll's frame tick drains
+    /// the ADB mouse into an absolute pointer, clamped to the SHR mode of
+    /// the pointer's line, with the slot-4 screen holes kept current.
+    #[test]
+    fn iigs_the_mouse() {
+        for torture in [false, true] {
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            if torture { r.torture(); }
+            let b = if torture { 20_000 } else { 1_000 };
+            // before the import nothing reads it
+            r.m.sys.adb.mouse_move(5, 5, false);
+            r.exec("x = 1", b).unwrap();
+            r.load_program("i = 0\nwhile i < 300:\n    i += 1\n").unwrap();
+            r.exec("run()", b).unwrap();
+            assert!(!r.m.sys.adb.mouse_idle(), "nothing read the mouse before import iigs");
+            let mut mouse = |r: &mut crate::threadsnake::Repl| r.exec("print(iigs.mouse())", b).unwrap().text;
+            r.exec("import iigs; iigs.shr()", b).unwrap();
+            mouse(&mut r);
+            for _ in 0..8 { r.m.sys.adb.mouse_move(-64, -64, false); }
+            assert_eq!(mouse(&mut r), "(0, 0, False)\n");
+            r.m.sys.adb.mouse_move(10, 20, false);
+            assert_eq!(mouse(&mut r), "(10, 20, False)\n");
+            r.m.sys.adb.mouse_move(-3, 5, true);
+            assert_eq!(mouse(&mut r), "(7, 25, True)\n", "the button");
+            let holes = |r: &crate::threadsnake::Repl| { let f = &r.m.sys.mem.fast; (u16::from_le_bytes([f[0x047C], f[0x057C]]), u16::from_le_bytes([f[0x04FC], f[0x05FC]])) };
+            assert_eq!(holes(&r), (7, 25), "the slot-4 screen holes");
+            // clamping at each edge, by the pointer's line's mode
+            for _ in 0..8 { r.m.sys.adb.mouse_move(-64, -64, false); }
+            assert_eq!(mouse(&mut r), "(0, 0, False)\n");
+            for _ in 0..8 { r.m.sys.adb.mouse_move(63, 63, false); }
+            assert_eq!(mouse(&mut r), "(319, 199, False)\n");
+            r.exec("iigs.scb(199, 0x80)", b).unwrap();
+            for _ in 0..8 { r.m.sys.adb.mouse_move(63, 0, false); }
+            assert_eq!(mouse(&mut r), "(639, 199, False)\n", "a 640 line: 640 wide");
+            // 20 reports between two calls, fed across frames (adb holds 8)
+            r.exec("iigs.scb(199, 0)", b).unwrap();
+            for _ in 0..8 { r.m.sys.adb.mouse_move(-64, -64, false); }
+            assert_eq!(mouse(&mut r), "(0, 0, False)\n");
+            r.load_program("import iigs\ni = 0\nwhile i < 3000:\n    i += 1\nprint(iigs.mouse())\n").unwrap();
+            for c in b"run()\r" { r.press(*c); }
+            for _ in 0..20 {
+                while r.m.sys.adb.mouse_move_room() == 0 { r.frames(1); }
+                r.m.sys.adb.mouse_move(1, 2, false);
+            }
+            let tx0 = r.m.sys.scc.b.tx.len();
+            for _ in 0..b {
+                if String::from_utf8_lossy(&r.m.sys.scc.b.tx[tx0..]).ends_with(">>> ") { break; }
+                r.frames(1);
+            }
+            let out = String::from_utf8_lossy(&r.m.sys.scc.b.tx[tx0..]).into_owned();
+            assert!(out.contains("(20, 40, False)"), "{out}");
+            r.sync();
+            // Pythia's mouse_to: in SHR, the pointer lands in mode pixels
+            for _ in 0..40 {
+                r.m.mouse_to(crate::video::BORDER_X as i32 + 200, crate::video::BORDER_Y as i32 + 60, true);
+                r.exec("iigs.mouse()", b).unwrap();
+            }
+            assert_eq!(mouse(&mut r), "(100, 60, True)\n", "x 200 of 640 framebuffer pixels: 100 on a 320 line");
+            // in text, the last SHR position and the live button
+            let t = r.exec("iigs.text()", b).unwrap().text;
+            assert_eq!(t, "", "text()");
+            r.m.sys.adb.mouse_move(5, 5, false);
+            assert_eq!(mouse(&mut r), "(100, 60, False)\n");
         }
     }
 

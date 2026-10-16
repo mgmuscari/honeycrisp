@@ -4029,8 +4029,8 @@ files. The exception is the ImportError path, which the oracle can see.
     (320×200, 640×200, 280×192), and keeps the slot-4 screen holes
     (`$047C/$057C`, `$04FC/$05FC`) current. Pythia's `mouse_to` then
     steers it.
-  - Before the import, nothing reads the mouse, so boot and the bench
-    are untouched.
+  - Before the import, nothing reads the mouse; vm_poll's flag test
+    costs the bench at most +1% (#33).
   - Pins:
     - `adb.mouse_move` deltas show up in `mouse()`;
     - clamping at every edge;
@@ -4116,8 +4116,10 @@ files. The exception is the ImportError path, which the oracle can see.
 
 **Bench budget,** against T6a's close:
 - The existing set is +3% each, and boot +1 frame. Nothing new runs
-  until `import iigs`, so these should not move. If one moves, that's a
-  finding, not a budget question.
+  until `import iigs` but the mouse's flag test in vm_poll (a load and
+  a branch per poll), so each stays within +1% (mailbox #32, #33: U5
+  measured +0.3% to +0.7%). Past that is a finding, not a budget
+  question.
 - The new `iigs` benches have no prior. U3 records them, and the
   ceiling is: one `plot` costs at most 1.1× one `poke(a, b)` call, in
   the same loop with the same argument expressions (mailbox #20; the

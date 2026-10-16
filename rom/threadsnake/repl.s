@@ -52,6 +52,8 @@ ts_init:
         jmp bi_monitor
 @ram:   jsr hp_init             ; (A: the RAM's banks)
         jsr ig_textmode         ; (a reset: text, whatever iigs left, T6b)
+        lda #$0000              ; (and nothing reads the mouse until iigs
+        sta f:ig_mon            ; is imported again: U5)
 ; The disk's state, forgotten: a reset mid-read turned the motor off
 ; (U11b, #38), and no recal, half-read block or spin-up is under way
 ; (U11d). The head's place is unproven (U11c, #46). On a warm start

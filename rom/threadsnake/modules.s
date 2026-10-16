@@ -1973,7 +1973,12 @@ bi_compmod:
         lda #CU_MODULE
         jsl cp_compile_l
         jmp p0_r0
-@bi:    asl a                   ; a built-in's: its number (<bisrc>), its
+@bi:    cmp #3                  ; (iigs: from now on, vm_poll reads the
+        bne @bin                ; mouse, T6b U5)
+        lda #$0001
+        sta f:ig_mon
+        lda #3
+@bin:   asl a                   ; a built-in's: its number (<bisrc>), its
         tax                     ; source in $FF compiled as the driver's
         lda f:bm_tab,x          ; is (its <names> names, its frames
         sta p1                  ; hidden, as CPython's C modules have
@@ -2109,6 +2114,7 @@ ig_textmode:
         THUNK bi_hgr, igb_hgr_l
         THUNK bi_hplot, igb_hplot_l
         THUNK bi_hline, igb_hline_l
+        THUNK bi_mouse, igb_mouse_l
 ig_kwshr: .word MT_FIRST+J_MODE, MT_FIRST+J_CLEAR, 0
 ig_kwnone: .word 0
 

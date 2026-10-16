@@ -104,6 +104,11 @@ impl Adb {
         self.kbd &= 0x7F;
     }
 
+    /// How many more mouse reports the queue takes (it holds 8).
+    pub fn mouse_move_room(&self) -> usize {
+        8 - self.mouse.len()
+    }
+
     pub fn mouse_button(&self) -> bool {
         self.mouse_button
     }
