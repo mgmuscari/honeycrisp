@@ -757,7 +757,7 @@ mod tests {
             // dn_binret's: __contains__'s answer, the != made from __eq__'s
             ("truth", "NOPL result truth", &["op_return"]),
             // zip(strict=), splitlines()
-            ("truth", "NOPL argument truth", &["bxv_zip", "sxv_splitlines", "bi_shr"]),
+            ("truth", "NOPL argument truth", &["bxv_zip", "sxv_splitlines", "bi_shr", "bi_play"]),
             ("item", "FRK_GETI", &["op_subscr"]),
             ("item", "FRK_SETI", &["op_store_subscr"]),
             ("item", "FRK_DELI", &["op_delete_subscr"]),
@@ -1587,7 +1587,7 @@ mod tests {
             assert_eq!(ex("import iigs; print(iigs.__name__, repr(iigs.text), iigs.text.__name__)"),
                 "iigs <built-in function text> text\n");
             assert_eq!(ex("print(iigs.text())"), "None\n");
-            assert_eq!(ex("print(sorted(vars(iigs)))"), "['__doc__', '__name__', 'clear', 'fill', 'hgr', 'hline', 'hplot', 'instrument', 'line', 'mouse', 'note', 'palette', 'pixel', 'plot', 'rect', 'scb', 'shr', 'stop', 'text', 'tone', 'wavetable']\n");
+            assert_eq!(ex("print(sorted(vars(iigs)))"), "['__doc__', '__name__', 'clear', 'fill', 'hgr', 'hline', 'hplot', 'instrument', 'line', 'mouse', 'note', 'palette', 'pixel', 'play', 'playing', 'plot', 'rect', 'scb', 'shr', 'stop', 'text', 'tone', 'wavetable']\n");
             assert!(ex("text").ends_with("NameError: name 'text' is not defined\n"));
             assert_eq!(ex("from iigs import text; print(text is iigs.text)"), "True\n");
             // the methods' names follow the natives' (mailbox #8, #10: clear is both)
@@ -2179,6 +2179,211 @@ mod tests {
         r.sync();
     }
 
+    /// T6b U6b: frame by frame, voice v's (sounding, F) while a program
+    /// started with press() runs, until it is back at >>>.
+    fn voice_log(r: &mut crate::threadsnake::Repl, v: usize, max: usize) -> Vec<(bool, u16)> {
+        let tx0 = r.m.sys.scc.b.tx.len();
+        let mut log = Vec::new();
+        for _ in 0..max {
+            r.frames(1);
+            log.push((sounding(r, v), voice(r, v).freq ^ ((voice(r, v).size as u16 & 7) << 13)));
+            if r.m.sys.scc.b.tx.len() > tx0 && r.m.sys.scc.b.tx.ends_with(b">>> ") { break; }
+        }
+        log
+    }
+
+    /// The frames (from the first sounding one) where the log's (sounding, F) changes.
+    fn changes(log: &[(bool, u16)]) -> Vec<usize> {
+        let start = log.iter().position(|e| e.0).expect("it sounded");
+        (start + 1..log.len()).filter(|&i| log[i] != log[i - 1]).map(|i| i - start).collect()
+    }
+
+    /// T6b U6b: play() runs a track in the background: its notes' boundaries
+    /// within a frame, the same while full-screen fills run; chords; loop;
+    /// playing(); stop(v); >>> ends it; tone() over it; the copy; ranges.
+    #[test]
+    fn iigs_play() {
+        for torture in [false, true] {
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            if torture { r.torture(); }
+            let b = if torture { 40_000 } else { 2_000 };
+            r.exec("import iigs; iigs.shr()", b).unwrap();
+            let track = "[(44000, 20), (0, 10), (55000, 20), (66000, 20)]";
+            let want = [20, 30, 50, 70];
+            // a plain loop, then a loop of fills: the same boundaries, +-1
+            for body in ["    i = 0\n    while i < 30:\n        i += 1\n", "    iigs.fill(0, 0, 319, 199, 1)\n"] {
+                r.load_program(&format!("import iigs\niigs.play({track})\nwhile iigs.playing():\n{body}print(iigs.playing())\n")).unwrap();
+                r.sync();
+                for c in b"run()\r" { r.press(*c); }
+                let log = voice_log(&mut r, 0, b as usize);
+                let got = changes(&log);
+                assert_eq!(got.len(), 4, "{body}: {got:?}");
+                for (g, w) in got.iter().zip(want) {
+                    assert!((*g as i32 - w).abs() <= 1, "{body}: boundaries {got:?}, want {want:?}");
+                }
+                assert!(String::from_utf8_lossy(&r.m.sys.scc.b.tx).ends_with("False\n>>> "), "playing() false at the end");
+                r.sync();
+            }
+            // a chord on voices 0-2, loop wraps, stop(1) leaves voice 0, tone over them
+            r.load_program("import iigs\nfor v in range(3):\n    iigs.play([(22000 * (v + 1), 10), (27500 * (v + 1), 10)], v, True)\ni = 0\nwhile i < 3000:\n    i += 1\niigs.stop(1)\niigs.tone(88000, 5)\nj = 0\nwhile j < 500:\n    j += 1\nprint(iigs.playing(0), iigs.playing(1))\n").unwrap();
+            let tx0 = r.m.sys.scc.b.tx.len();
+            for c in b"run()\r" { r.press(*c); }
+            let mut seen = std::collections::HashSet::new();
+            let mut max_on = 0;
+            for _ in 0..b {
+                r.frames(1);
+                let on: Vec<(u16, u8)> = (0..3).filter(|&v| sounding(&r, v)).map(|v| (voice(&r, v).freq, voice(&r, v).size & 7)).collect();
+                max_on = max_on.max(on.len());
+                for &f in &on { seen.insert(f); }
+                if r.m.sys.scc.b.tx.len() > tx0 && r.m.sys.scc.b.tx.ends_with(b">>> ") { break; }
+            }
+            assert_eq!(max_on, 3, "three voices at once");
+            assert!(seen.len() >= 6, "both notes of each voice, looping: {seen:?}");
+            assert!(String::from_utf8_lossy(&r.m.sys.scc.b.tx).ends_with("True False\n>>> "), "stop(1) left voice 0; the tone left it");
+            assert!((0..8).all(|v| !sounding(&r, v)), ">>> ends the tracks");
+            r.sync();
+            // the track is copied: changing the list after play() changes nothing
+            r.load_program("import iigs\nt = [(44000, 30)]\niigs.play(t, 4)\nt[0] = (88000, 30)\nt.append((11000, 30))\ni = 0\nwhile i < 200:\n    i += 1\n").unwrap();
+            let tx0 = r.m.sys.scc.b.tx.len();
+            for c in b"run()\r" { r.press(*c); }
+            while !sounding(&r, 4) { r.frames(1); }
+            let f0 = voice(&r, 4).freq;
+            settle(&mut r, tx0);
+            r.exec("iigs.note(5, 44000, 600)", b).unwrap();
+            assert_eq!(f0, voice(&r, 5).freq, "the copy's 440");
+            r.exec("iigs.stop()", b).unwrap();
+            // a note at >>> plays on; a play() at >>> ends there
+            r.exec("iigs.play([(44000, 600)], 6)", b).unwrap();
+            assert!(!sounding(&r, 6), "a track typed at >>> ends at >>>");
+            for (line, err) in [("iigs.play(5)", "TypeError: a track must be a list or tuple"),
+                                ("iigs.play([(44000, 10), 7])", "TypeError: a track's notes are (pitch, frames) pairs of ints"),
+                                ("iigs.play([(44000, 10, 3)])", "TypeError: a track's notes are (pitch, frames) pairs of ints"),
+                                ("iigs.play([(1999, 10)])", "ValueError: pitch must be 0 or in range(2000, 1000001), hundredths of a Hz"),
+                                ("iigs.play([(44000, 0)])", "ValueError: frames must be in range(1, 3601)"),
+                                ("iigs.play([(44000, 1)] * 4097)", "ValueError: a track holds at most 4096 notes"),
+                                ("iigs.play([], 8)", "ValueError: voice must be in range(0, 8)")] {
+                let o = r.exec(line, b).unwrap().text;
+                assert!(o.ends_with(&format!("{err}\n")), "{line}: {o}");
+            }
+        }
+    }
+
+    /// T6b U6b (mailbox #47, #48, #49): the voices keep time through a
+    /// collection (its sweep, rescan and mark tick); a note's deadline holds
+    /// inside one; a 500-note track and a replaced sounding track under
+    /// torture; a reset mid-music zeroes the roots before the new heap.
+    #[test]
+    fn iigs_music_through_a_collection() {
+        let img = assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF).unwrap();
+        let (gc_count, vt_buf) = (img.symbols["gc_count"], img.symbols["vt_buf"]);
+        let gcs = |r: &crate::threadsnake::Repl| (0..4).map(|i| (r.m.sys.mem.fast[(gc_count + i) as usize] as u32) << (8 * i)).sum::<u32>();
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        let bank3 = |r: &crate::threadsnake::Repl, a: u32| r.m.sys.mem.fast[a as usize];
+        // ~200 KB live, then churn until collections come, while a 30-frame track plays
+        // (small allocations in a polling loop: a long native, as 'x' * 1000
+        // or [n] * 3000, holds the music by itself, the documented slip)
+        r.load_program("import iigs\nlive = [(i, -i) for i in range(10000)]\niigs.play([(44000, 30), (55000, 30)] * 40)\nn = 0\nwhile iigs.playing():\n    g = (n, n)\n    n += 1\n").unwrap();
+        r.sync();
+        for c in b"run()\r" { r.press(*c); }
+        let mut log = Vec::new();
+        let mut during = Vec::new();
+        let c0 = gcs(&r);
+        let tx0 = r.m.sys.scc.b.tx.len();
+        for _ in 0..30_000 {
+            r.frames(1);
+            log.push((sounding(&r, 0), voice(&r, 0).freq ^ ((voice(&r, 0).size as u16 & 7) << 13)));
+            during.push(gcs(&r));
+            if r.m.sys.scc.b.tx.len() > tx0 && r.m.sys.scc.b.tx.ends_with(b">>> ") { break; }
+        }
+        let start = log.iter().position(|e| e.0).unwrap();
+        let end = log.iter().rposition(|e| e.0).unwrap();
+        assert!(during[end] > during[start], "a collection ran inside the track: {} -> {} (from {c0})", during[start], during[end]);
+        let ch = changes(&log);
+        let gaps: Vec<usize> = ch.windows(2).map(|w| w[1] - w[0]).collect();
+        let gcf: Vec<usize> = (1..during.len()).filter(|&i| during[i] != during[i - 1]).collect();
+        assert!(((end - start + 1) as i32 - 2400).abs() <= 2, "eighty 30-frame notes in 2,400 frames +-1, across a collection: {} (gaps {gaps:?}, collections end at {gcf:?}, start {start})", end - start + 1);
+        assert!(ch.iter().enumerate().all(|(k, &c)| (c as i32 - 30 * (k as i32 + 1)).abs() <= 1), "every boundary +-1: {ch:?}");
+        // a note's deadline inside a long collection
+        r.load_program("import iigs\nlive = [(i, -i) for i in range(10000)]\nc0 = peek(0x03A844)\nn = 0\nwhile peek(0x03A844) == c0:\n    g = (n, n)\n    n += 1\n    if n == 25000:\n        iigs.note(1, 44000, 5)\n").unwrap();
+        r.sync();
+        for c in b"run()\r" { r.press(*c); }
+        let log = voice_log(&mut r, 1, 30_000);
+        let on = log.iter().filter(|e| e.0).count();
+        assert!((4..=6).contains(&on), "silent within a frame of its deadline: {on} frames sounding");
+        // under torture: a 500-note track while allocating, and a sounding track replaced
+        r.torture();
+        r.load_program("import iigs\nt = [(20000 + 100 * (k % 50), 1) for k in range(500)]\niigs.play(t)\nm = []\nwhile iigs.playing():\n    m.append(str(len(m)))\n    if len(m) > 200:\n        m = []\niigs.play([(44000, 40)] * 3, 0)\niigs.play([(55000, 40)] * 3, 0)\nprint(len(t), t[499])\n").unwrap();
+        r.sync();
+        for c in b"run()\r" { r.press(*c); }
+        let log = voice_log(&mut r, 0, 400_000);
+        let distinct: std::collections::HashSet<u16> = log.iter().filter(|e| e.0).map(|e| e.1).collect();
+        assert!(distinct.len() >= 50, "the 500-note track's 50 pitches all played: {}", distinct.len());
+        assert!(String::from_utf8_lossy(&r.m.sys.scc.b.tx).contains("500 (24900, 1)"), "the heap intact");
+        // a reset mid-music: the roots zero before the new heap; then allocate past collections under torture
+        r.load_program("import iigs\niigs.play([(44000, 60)] * 100, 2, True)\nwhile True:\n    pass\n").unwrap();
+        r.sync();
+        for c in b"run()\r" { r.press(*c); }
+        for _ in 0..100_000 { if sounding(&r, 2) { break; } r.frames(1); }
+        r.frames(30);
+        assert!((0..32).any(|i| bank3(&r, vt_buf + i) != 0), "a root while it plays");
+        r.m.reset();
+        r.frames(120);
+        assert!((0..32).all(|i| bank3(&r, vt_buf + i) == 0), "the roots read 0 after ts_init");
+        assert!((0..8).all(|v| !sounding(&r, v)));
+        crate::cpu::Bus::write(&mut r.m.sys, crate::rom::TS_FLAGS as u32, crate::rom::TS_SERIAL | crate::rom::TS_TORTURE);
+        r.sync();
+        r.load_program("x = [str(i) for i in range(300)]\nprint(len(x), x[299])\n").unwrap();
+        assert_eq!(r.exec("run()", 40_000).unwrap().text, "300 299\n", "the heap intact after a reset mid-music");
+    }
+
+    /// T6b U6b (#49): the VBL edge is tested in one place, FRAME_EDGE (defs.s),
+    /// and the frame routine itself: nowhere else names ig_fvbl.
+    #[test]
+    fn the_vbl_edge_is_tested_only_in_frame_edge() {
+        let mut bad = Vec::new();
+        for (name, text) in FILES.iter().filter(|(n, _)| n.starts_with("threadsnake/")) {
+            let mut in_macro = false;
+            let mut in_frame = false;
+            for (n, raw) in text.lines().enumerate() {
+                let code = raw.split(';').next().unwrap();
+                if code.trim_start().starts_with(".macro FRAME_EDGE") { in_macro = true; }
+                if code.trim_start().starts_with(".endmacro") { in_macro = false; }
+                if code.starts_with("ig_frame:") { in_frame = true; }
+                if in_frame && code.starts_with("; The voices' tick") { in_frame = false; }
+                if raw.starts_with("; The voices' tick") { in_frame = false; }
+                if code.contains("ig_fvbl") && !in_macro && !in_frame && !code.contains('=') {
+                    bad.push(format!("{name}:{}: {}", n + 1, raw.trim()));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "a hand-rolled VBL edge test: {}", bad.join("\\n"));
+    }
+
+    /// T6b U6b (#60, #61): the GLU's volume is the program's (a poked lower
+    /// one scales the samples); before any iigs sound, $07 is Palimpsest's
+    /// bell, as it was.
+    #[test]
+    fn iigs_keeps_the_volume_and_palimpsests_bell() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.exec("print(chr(7), end='')", 600).unwrap();
+        assert_eq!(r.m.sys.sound.read_reg(0xE1), 0x02, "Palimpsest's bell: its 2 oscillators");
+        assert_eq!(r.m.sys.sound.osc[0].freq, 0x0102, "and its F");
+        let peak = |r: &mut crate::threadsnake::Repl, vol: u8| {
+            r.exec(&format!("poke(0xC03C, {vol}); iigs.note(0, 44000, 60)"), 600).unwrap();
+            r.m.sys.sound.samples.clear();
+            r.frames(20);
+            let p = r.m.sys.sound.samples.iter().fold(0f32, |a, &b| a.max(b.abs()));
+            r.exec("iigs.stop()", 600).unwrap();
+            r.frames(30);
+            p
+        };
+        r.exec("import iigs", 600).unwrap();
+        let (loud, soft) = (peak(&mut r, 15), peak(&mut r, 7));
+        assert!(loud > 0.01, "{loud}");
+        assert!((soft / loud - 7.0 / 15.0).abs() < 0.05, "volume 7 of 15 scales it: {soft} / {loud}");
+        assert_eq!(r.m.sys.sound.ctl & 0x0F, 7, "and stays the program's");
+    }
+
     /// T6b U6a (mailbox #53, #55): in tune from 20 Hz to 4,186.01 Hz, within
     /// 0.3% (the DOC's resolution chosen per pitch), for tone and for a
     /// voice; pitches in hundredths of a Hz (2750: A0). Nothing past 7.8 kHz
@@ -2361,11 +2566,25 @@ mod tests {
         let mut f = 0;
         while sounding(&r, 1) && f < 100 { r.frames(1); f += 1; }
         assert!((26..=31).contains(&f), "a note at >>> sounds to its deadline: {f}");
-        // the bell (Palimpsest's chime routine sets 2 oscillators): the chord is back 2 frames on
-        r.load_program("import iigs\nfor v in range(3):\n    iigs.note(v, 22000 * (v + 1), 600)\nprint(chr(7), end='')\ni = 0\nwhile i < 2000:\n    i += 1\n").unwrap();
-        r.exec("run()", 2000).unwrap();
-        assert_eq!(r.m.sys.sound.read_reg(0xE1), 0x12, "the count rewritten after the bell");
-        assert!((0..3).all(|v| sounding(&r, v)), "the chord survives the bell");
+        // the bell (#61): once the voices are set up, Threadsnake's own, on
+        // osc 0, and the chord plays on through it (frames 1, 6 and 11)
+        r.load_program("import iigs\nfor v in range(3):\n    iigs.note(v, 22000 * (v + 1), 600)\nprint(chr(7), end='')\ni = 0\nwhile i < 3000:\n    i += 1\n").unwrap();
+        r.sync();
+        for c in b"run()\r" { r.press(*c); }
+        while r.m.sys.sound.osc[0].ctrl & 1 != 0 { r.frames(1); }
+        for f in 1..=11 {
+            r.frames(1);
+            if [1, 6, 11].contains(&f) {
+                assert!((0..3).all(|v| sounding(&r, v)), "the chord at the bell's frame {f}");
+                assert_eq!(r.m.sys.sound.osc[0].ctrl & 1, 0, "the bell at its frame {f}");
+                assert_eq!(r.m.sys.sound.read_reg(0xE1), 0x12, "the count left alone at frame {f}");
+            }
+        }
+        r.frames(3);
+        assert_eq!(r.m.sys.sound.osc[0].ctrl & 1, 1, "the watchdog ended the bell");
+        assert!((0..3).all(|v| sounding(&r, v)));
+        settle(&mut r, 0);
+        r.exec("iigs.stop()", 600).unwrap();
         // a caught error leaves them; an uncaught one silences
         r.load_program("import iigs\niigs.note(0, 44000, 600)\ntry:\n    1//0\nexcept ZeroDivisionError:\n    pass\n").unwrap();
         r.exec("run()", 600).unwrap();
@@ -2933,3 +3152,5 @@ mod tests {
         assert_eq!(m.sys.mem.fast[KEYQ_HEAD as usize], 2, "queue drained");
     }
 }
+
+

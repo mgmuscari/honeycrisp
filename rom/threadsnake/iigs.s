@@ -48,6 +48,8 @@ ig_yhi     = m0+2
         LONG igb_hline_l, igb_hline
         LONG igb_mouse_l, igb_mouse
         LONG ig_frame_l, ig_frame       ; (vm_poll's, bridge.s's, pause.s's: one frame routine)
+        LONG ig_gtickw_l, ig_gtickw     ; (ig_gtick_l's, once a frame has passed)
+        LONG ig_gsync_l, ig_gsync
         LONG ig_hush_l, ig_hush         ; (where a program is over: every voice)
         LONG ig_vreset_l, ig_vreset     ; (ts_init's)
         LONG igb_tone_l, igb_tone
@@ -56,6 +58,10 @@ ig_yhi     = m0+2
         LONG igb_instr_l, igb_instr
         LONG igb_wavetab_l, igb_wavetab
         LONG igb_stop_l, igb_stop
+        LONG igb_play_l, igb_play
+        LONG igb_playing_l, igb_playing
+        LONG ig_untrack_l, ig_untrack   ; (repl.s ts_repl's: >>> stops play()'s tracks)
+        LONG ig_bell_l, ig_bell         ; (repl.s ts_putc's: $07 once the voices are set up)
 
 ; The module's source (prodos.s bm_tab entry 3), compiled as the driver's
 ; is: its <names> are names.
@@ -79,6 +85,8 @@ bm_iigs:
         .byte "instrument = <instrument>",10
         .byte "wavetable = <wavetable>",10
         .byte "stop = <stop>",10
+        .byte "play = <play>",10
+        .byte "playing = <playing>",10
         .byte 0
 
 ; Super hi-res memory, $E1 (long, always: DBR stays $FF).
@@ -676,7 +684,12 @@ ig_div7:
 ; - it keeps A, X, Y and the register widths (P saved);
 ; - it runs with DBR = $FF (jsr from $FF, or ig_frame_l);
 ; - it is never called inside a GLU load (tone's wave, wavetable's), whose
-;   address registers it would move.
+;   address registers it would move;
+; - it is safe inside a collection (gc.s ticks it): it allocates nothing,
+;   reads only a rooted track's payload (never a header or a mark bit; the
+;   collector never moves an object), and may clear a voice's root, never
+;   set one;
+; - a nested call returns at once (ig_busy).
 ; Entry: any widths, DBR = $FF; exit: as entry.
 ig_frame:
         php
@@ -684,6 +697,13 @@ ig_frame:
         .a16
         .i16
         pha
+        lda f:ig_busy           ; (nested: nothing in here allocates or
+        beq @in                 ; polls, so it can't happen; if it ever
+        pla                     ; does, a skipped tick, #49)
+        plp
+        rts
+@in:    inc a
+        sta f:ig_busy
         phx
         phy
         M8
@@ -695,6 +715,18 @@ ig_frame:
         sta f:ig_fvbl
         tax
         beq @out
+        jsr ig_fwork
+@out:   ply
+        plx
+        lda #$0000
+        sta f:ig_busy
+        pla
+        plp
+        rts
+
+; A frame has passed: count it, drain the mouse, tick the voices.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+ig_fwork:
         lda f:ig_fc
         inc a
         sta f:ig_fc
@@ -704,13 +736,99 @@ ig_frame:
         jsr ig_drain
 @nm:    lda f:ig_mon
         bit #IGM_MUSIC
-        beq @out
+        beq @x
         jsr ig_tickv
-@out:   ply
-        plx
+@x:     rts
+
+; The collector's tick (gc.s FRAME_GC), entered long from any bank: its
+; samples can be far apart (up to most of a frame), so a frame has passed
+; when the beam crossed the VBL's first line (192, where $C019 goes high)
+; since the last sample, by the vertical counter ($C02E: lines 0-255 read
+; $80-$FF, 256-261 $7D-$7F, kept as $17D-$17F so a frame's lines run up).
+; The test is long-addressed, needing no DBR; only a crossing takes
+; ig_gtickw's work. As ig_frame: never raises, no direct page, keeps
+; every register.
+; Entry: any widths; exit: as entry.
+ig_gtick_l:
+        php
+        rep #$30
+        .a16
+        .i16
+        pha
+        lda f:$00C02E           ; (16 bits: $C02F too, the horizontal count)
+        and #$00FF
+        cmp #$0080
+        bcs @hi
+        adc #$0100              ; (lines 256-261)
+@hi:    pha                     ; 1,s: now
+        cmp f:ig_gvl
+        bcc @wrap
+        cmp #$00E0              ; on: crossed if last < 192 <= now
+        bcc @no
+        lda f:ig_gvl
+        cmp #$00E0
+        bcs @no
+        bra @yes
+@wrap:  lda f:ig_gvl            ; wrapped: crossed if last < 192, or now >= 192
+        cmp #$00E0
+        bcc @yes
+        lda 1,s
+        cmp #$00E0
+        bcs @yes
+@no:    pla
+        sta f:ig_gvl
+        pla
+        plp
+        rtl
+@yes:   pla
+        sta f:ig_gvl
+        pla
+        plp
+        jml ig_gtickw_l
+
+; A frame passed inside a collection: as ig_frame's, and ig_fvbl set to
+; the VBL bit as it is, so vm_poll's edge test never counts it again.
+; Busy-guarded. Entry: any widths, DBR = $FF; exit: as entry.
+ig_gtickw:
+        php
+        rep #$30
+        .a16
+        .i16
+        pha
+        lda f:ig_busy
+        beq @in
         pla
         plp
         rts
+@in:    inc a
+        sta f:ig_busy
+        phx
+        phy
+        M8
+        lda f:$00C019
+        M16
+        and #$0080
+        sta f:ig_fvbl
+        jsr ig_fwork
+        ply
+        plx
+        lda #$0000
+        sta f:ig_busy
+        pla
+        plp
+        rts
+
+; The collector's ticks start here: ig_gvl the line now.
+; Entry A16 I16; exit A16 I16. A clobbered.
+ig_gsync:
+        lda f:$00C02E
+        and #$00FF
+        cmp #$0080
+        bcs @hi
+        adc #$0100
+@hi:    sta f:ig_gvl
+        rts
+
 
 ; The voices' tick: the enabled count, then each sounding voice past its
 ; deadline halted.
@@ -720,28 +838,169 @@ ig_tickv:
         lda #$E1
         ldx #IG_OSCS
         jsr ig_docw
-        ldx #(IG_VOICES-1)*2
-@v:     lda f:vc_on,x
-        beq @n
-        lda f:vc_dl,x           ; past it: now - deadline >= 0
+        lda f:ig_bon            ; the bell, at its end
+        beq @nb
+        lda f:ig_bdl
         sec
         sbc f:ig_fc
-        beq @halt
+        beq @be
+        bpl @nb
+@be:    jsr ig_bhalt
+@nb:    ldx #(IG_VOICES-1)*2
+@v:     lda f:vt_on,x           ; a track, or a note, at its deadline?
+        bne @due
+        lda f:vc_on,x
+        beq @n
+@due:   lda f:vc_dl,x           ; past it: now - deadline >= 0
+        sec
+        sbc f:ig_fc
+        beq @at
         bpl @n
-@halt:  jsr ig_vhalt
+@at:    lda f:vt_on,x
+        beq @halt
+        jsr ig_vstep            ; a track's next note (or its end)
+        bra @n
+@halt:  jsr ig_vhalt            ; the watchdog
 @n:     dex
         dex
         bpl @v
         rts
 
-; The GLU at the DOC's registers, no auto-increment, volume 15.
+; Voice X / 2's track: its next note, from its deadline (so the tempo
+; keeps, a slipped frame caught up); at its end, from the start again if
+; it loops, else the track is over (its root cleared: never read again).
+; Entry A16 I16 (the GLU at the registers); exit A16 I16. A, Y clobbered
+; (X kept).
+ig_vstep:
+        lda f:vt_pos,x
+        cmp f:vt_len,x
+        bcc @note
+        lda f:vt_loop,x
+        bne @wrap
+        jmp ig_vend
+@wrap:  lda #$0000
+        sta f:vt_pos,x
+@note:  phx                     ; the note: 4 bytes at +6 + pos * 4 of its
+        lda f:vt_pos,x          ; buffer (ig_tp: where, in bank $03, not
+        asl a                   ; the direct page, #41)
+        asl a
+        clc
+        adc #6
+        pha
+        txa
+        asl a
+        tax
+        pla
+        clc
+        adc f:vt_buf,x
+        sta f:ig_tp             ; (within its bank: a buffer never crosses one)
+        lda f:vt_buf+2,x
+        sta f:ig_tp+2
+        plx
+        phx
+        lda f:vt_pos,x
+        inc a
+        sta f:vt_pos,x
+        lda f:ig_tp             ; (the offset in X, the bank in A)
+        tax
+        lda f:ig_tp+2
+        jsr ig_rd16             ; A = F
+        plx
+        sta f:vc_f,x
+        phx
+        lda f:ig_tp
+        clc
+        adc #2
+        tax
+        lda f:ig_tp+2
+        jsr ig_rd16             ; A = frames | resolution << 12
+        plx
+        pha
+        and #$0FFF
+        clc
+        adc f:vc_dl,x
+        sta f:vc_dl,x
+        pla
+        xba
+        lsr a
+        lsr a
+        lsr a
+        lsr a
+        and #$0007
+        sta f:vc_res,x
+        lda f:vc_f,x            ; a rest: silent till its end
+        bne @snd
+        jmp ig_vhalt
+@snd:   jmp ig_vset
+
+; A = the word at bank A, offset X: a track buffer's, read through DBR
+; set to its bank for one load, then put back (no direct page, #41).
+; Entry A16 I16; exit A16 I16. A clobbered (X, Y kept).
+ig_rd16:
+        phb
+        M8
+        pha
+        plb
+        M16
+        lda a:$0000,x
+        plb
+        rts
+
+; Voice X / 2's track is over: silent, and its root cleared.
+; Entry A16 I16 (the GLU at the registers); exit A16 I16. A clobbered (X kept).
+ig_vend:
+        lda #$0000
+        sta f:vt_on,x
+        phx
+        txa
+        asl a
+        tax
+        lda #$0000
+        sta f:vt_buf,x
+        sta f:vt_buf+2,x
+        plx
+        jmp ig_vhalt
+
+; Every track over (the return to >>>, #40: notes play on to their
+; deadlines; the tracks' voices silent).
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+ig_untrack:
+        lda f:ig_mon
+        beq @x
+        jsr ig_glureg
+        ldx #(IG_VOICES-1)*2
+@v:     lda f:vt_on,x
+        beq @n
+        jsr ig_vend
+@n:     dex
+        dex
+        bpl @v
+@x:     rts
+
+; The GLU at the DOC's registers, no auto-increment; its volume (the low
+; nibble: Palimpsest's, or a program's poke) kept (#60).
 ; Entry A16 I16; exit A16 I16. A clobbered.
 ig_glureg:
         M8
-        lda #$0F
+        lda f:IG_SCTL
+        and #$0F
         sta f:IG_SCTL
         M16
         rts
+
+; The GLU at DOC RAM, auto-incrementing; its volume kept. (Called in 8 or 16
+; bits; it leaves A's width as it found it.)
+; Exit: A clobbered.
+ig_gluram:
+        php
+        M8
+        lda f:IG_SCTL
+        and #$0F
+        ora #$60
+        sta f:IG_SCTL
+        plp
+        rts
+        .a16                    ; (the code after it: 16-bit A)
 
 ; Halt voice X / 2 (its oscillator, 2 + v), and mark it silent.
 ; Entry A16 I16 (the GLU at the registers); exit A16 I16. A clobbered (X kept).
@@ -758,13 +1017,67 @@ ig_vhalt:
         sta f:vc_on,x
         rts
 
-; Every voice silent (where a program is over: an uncaught error, Ctrl-C,
-; KILL, monitor(), a reset; #38). Not tone's oscillator: that is ts_clear_native's.
+; The bell (print('\a') and every $07, once the voices are set up, #61):
+; tone()'s oscillator 0 on page 0 (its triangle: Palimpsest's chime's or
+; tone()'s), at 440.00 Hz (F 49,500 at resolution 6 under the shared
+; count), for 12 frames as Palimpsest's own, not waited for: the watchdog
+; (ig_tickv) ends it. The enabled count is left alone, so no voice drops.
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+ig_bell:
+        jsr ig_glureg
+        lda #$80                ; osc 0: page 0
+        ldx #$00
+        jsr ig_docw
+        lda #$C0                ; 256 bytes, resolution 6
+        ldx #$06
+        jsr ig_docw
+        lda #$40
+        ldx #$C0
+        jsr ig_docw
+        lda #$00                ; F = 49,500 = $C15C
+        ldx #$5C
+        jsr ig_docw
+        lda #$20
+        ldx #$C1
+        jsr ig_docw
+        lda #$A0                ; halt, then run: from the wave's start
+        ldx #$01
+        jsr ig_docw
+        lda #$A0
+        ldx #$00
+        jsr ig_docw
+        lda #$0001
+        sta f:ig_bon
+        lda f:ig_fc             ; (13 edges: 12 whole frames, however far
+        clc                     ; into this one it starts)
+        adc #13
+        sta f:ig_bdl
+        lda f:ig_mon
+        ora #IGM_MUSIC
+        sta f:ig_mon
+        rts
+
+; The bell ended: oscillator 0 halted.
+; Entry A16 I16 (the GLU at the registers); exit A16 I16. A, X clobbered.
+ig_bhalt:
+        lda #$A0
+        ldx #$01
+        jsr ig_docw
+        lda #$0000
+        sta f:ig_bon
+        rts
+
+; Every voice silent and every track over (where a program is over: an
+; uncaught error, Ctrl-C, KILL, monitor(), a reset; #38). Not tone's
+; oscillator: that is ts_clear_native's.
 ; Entry A16 I16, DBR = $FF; exit A16 I16. A, X clobbered.
 ig_hush:
         jsr ig_glureg
-        ldx #(IG_VOICES-1)*2
-@v:     jsr ig_vhalt
+        lda f:ig_bon            ; (the bell too)
+        beq @nb
+        jsr ig_bhalt
+@nb:    ldx #(IG_VOICES-1)*2
+@v:     jsr ig_vend
         dex
         dex
         bpl @v
@@ -948,8 +1261,7 @@ igb_tone:
         sta ig_x                ; ig_x: F, ig_y: the resolution
         sty ig_y
         M8
-        lda #$6F                ; DOC RAM, auto-increment, volume 15
-        sta f:IG_SCTL
+        jsr ig_gluram           ; DOC RAM, auto-increment
         lda #$00
         sta f:IG_SADRL
         sta f:IG_SADRH          ; page 0, beside Palimpsest's chime (#42)
@@ -1089,10 +1401,7 @@ ig_docw:
 ; Halt tone's oscillator (osc 0), if it sounds.
 ; Entry A16 I16; exit A16 I16. A, X clobbered.
 ig_tnoff:
-        M8
-        lda #$0F
-        sta f:IG_SCTL
-        M16
+        jsr ig_glureg
         lda #$A0
         ldx #$01
         jsr ig_docw
@@ -1120,8 +1429,7 @@ ig_waves:
         lda f:ig_wload
         bne @x
         M8
-        lda #$6F                ; DOC RAM, auto-increment
-        sta f:IG_SCTL
+        jsr ig_gluram           ; DOC RAM, auto-increment
         lda #$00
         sta f:IG_SADRL
         lda #IG_PSINE
@@ -1226,6 +1534,7 @@ igb_note:
         lda f:ig_v              ; X: v * 2
         asl a
         tax
+        jsr ig_vdrop            ; (the newest call owns the voice, #42)
         lda f:ig_v+2
         ora f:ig_vh+2
         bne @on
@@ -1433,7 +1742,10 @@ igb_wavetab:
         lda f:ig_vh+2
         sta f:ig_c+2
         jsr ig_cells            ; (p0: the cells, A: how many)
-        cmp #256
+        bcs @isl
+        ldx #ef_igsamp & $FFFF
+        jml ts_raise_ff_l
+@isl:   cmp #256
         beq @n
         ldx #ef_ig256 & $FFFF
         jml ts_raise_ff_l
@@ -1500,8 +1812,7 @@ igb_wavetab:
         adc #IG_PCUST
         M8
         sta f:IG_SADRH
-        lda #$6F
-        sta f:IG_SCTL
+        jsr ig_gluram
         lda #$00
         sta f:IG_SADRL
         M16
@@ -1525,9 +1836,9 @@ ig_swave: .word 2, 2, 0
         .word 0, 0, 0, 0, 0
         .word 0, 0, 0, 0, 0
 
-; p0 = the cells of the list or tuple ig_c (A = how many); TypeError for
-; anything else.
-; Entry A16 I16; exit A16 I16. A, Y clobbered.
+; p0 = the cells of the list or tuple ig_c (A = how many), carry set;
+; carry clear for anything else.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
 ig_cells:
         lda f:ig_c
         sta p0
@@ -1554,6 +1865,7 @@ ig_cells:
         adc #4
         sta p0
         pla
+        sec
         rts
 @tup:   ldy #4                  ; a tuple: its cells from +8
         lda [p0],y
@@ -1563,9 +1875,10 @@ ig_cells:
         adc #8
         sta p0
         pla
+        sec
         rts
-@no:    ldx #ef_igsamp & $FFFF
-        jml ts_raise_ff_l
+@no:    clc
+        rts
 
 ; stop(v=None): voice v silent now, or every voice.
 igb_stop:
@@ -1588,12 +1901,272 @@ igb_stop:
         asl a
         tax
         jsr ig_glureg
-        jsr ig_vhalt
+        jsr ig_vend
         jmp ig_none
 @all:   jsr ig_hush
         jmp ig_none
 ig_sstop: .word 1, 1, 0
         .word 0, 0, 0, IG_VOICES, ef_igvoice & $FFFF
+
+; Voice X / 2's track forgotten (no halt: the caller sounds the voice).
+; Entry A16 I16; exit A16 I16. A clobbered (X kept).
+ig_vdrop:
+        lda #$0000
+        sta f:vt_on,x
+        phx
+        txa
+        asl a
+        tax
+        lda #$0000
+        sta f:vt_buf,x
+        sta f:vt_buf+2,x
+        plx
+        rts
+
+; play(track, v=0, loop=False): voice v plays the track, a list or tuple
+; of (pitch, frames) pairs (pitch in hundredths of a Hz, 0 a rest), in the
+; background, from now; it replaces what v was doing. The track is copied
+; into one str of 4 bytes a note (#44), held by v's GC root; every note
+; is checked before anything is allocated or sounds, and v's state is
+; written only after the allocation, its root last (#49).
+igb_play:
+        lda #ig_kwplay & $FFFF
+        sta f:ig_kwl
+        ldx #ig_splay & $FFFF
+        jsr ig_args
+        lda f:ig_vh+4           ; loop=, given: its truth ($FE's)
+        cmp #$FFFF
+        beq @lp
+        sta t0+2
+        lda f:ig_v+4
+        sta t0
+        jsl ts_truth_l          ; (A: 0 or 1)
+        sta f:ig_v+4
+@lp:    lda f:ig_v              ; the track's cells
+        sta f:ig_c
+        lda f:ig_vh
+        sta f:ig_c+2
+        jsr ig_cells
+        bcs @lt
+        ldx #ef_igtrk & $FFFF
+        jml ts_raise_ff_l
+@lt:    cmp #IG_TRACK+1
+        bcc @len
+        ldx #ef_igtrlen & $FFFF
+        jml ts_raise_ff_l
+@len:   sta f:ig_tn             ; ig_tn: how many notes
+        lda #$0000              ; pass 0: every note checked
+        jsr ig_tpass
+        lda f:ig_tn             ; the buffer (a collection may run: v's
+        asl a                   ; state is untouched until after it)
+        asl a
+        jsl str_new_l
+        lda p0
+        sta f:ig_tb
+        lda p0+2
+        sta f:ig_tb+2
+        lda f:ig_v              ; (the cells again: nothing moved, #44)
+        sta f:ig_c
+        lda f:ig_vh
+        sta f:ig_c+2
+        jsr ig_cells
+        lda #$0001              ; pass 1: into the buffer
+        jsr ig_tpass
+        jsr ig_waves
+        lda f:ig_mon
+        ora #IGM_MUSIC
+        sta f:ig_mon
+        lda f:ig_v+2            ; X: v * 2; v's state, then its root
+        asl a
+        tax
+        jsr ig_vdrop
+        lda f:ig_tn
+        sta f:vt_len,x
+        lda #$0000
+        sta f:vt_pos,x
+        lda f:ig_v+4
+        sta f:vt_loop,x
+        lda f:ig_fc             ; (its first note from now)
+        sta f:vc_dl,x
+        phx
+        txa
+        asl a
+        tax
+        lda f:ig_tb
+        sta f:vt_buf,x
+        lda f:ig_tb+2
+        sta f:vt_buf+2,x        ; (the root: last)
+        plx
+        lda f:ig_tn
+        beq @empty
+        lda #$0001
+        sta f:vt_on,x
+        jsr ig_glureg
+        jsr ig_vstep            ; its first note, now
+        jmp ig_none
+@empty: jsr ig_glureg           ; (an empty track: over at once)
+        jsr ig_vend
+        jmp ig_none
+ig_splay: .word 3, 1, 1
+        .word 0, 0, 0, 0, 0
+        .word MT_FIRST+J_V, 0, 0, IG_VOICES, ef_igvoice & $FFFF
+        .word MT_FIRST+J_LOOP, 0, 0, 0, 0
+
+; One pass over the track's cells (p0, ig_tn of them): A = 0 checks each
+; note (a 2-item list or tuple of ints: a pitch 0 or 2,000-1,000,000, then
+; frames 1-3,600), A = 1 writes each into the buffer ig_tb (F, then frames
+; | resolution << 12; F 0 a rest). TypeError, ValueError.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+ig_tpass:
+        sta f:ig_tw
+        lda #$0000
+        sta f:ig_ti
+@n:     lda f:ig_ti
+        cmp f:ig_tn
+        bne @one
+        rts
+@bad:   ldx #ef_ignotes & $FFFF
+        jml ts_raise_ff_l
+@fr:    ldx #ef_igframes & $FFFF
+        jml ts_raise_ff_l
+@pr:    ldx #ef_ighz0 & $FFFF
+        jml ts_raise_ff_l
+@one:   asl a                   ; the note's cell
+        asl a
+        tay
+        lda [p0],y
+        sta f:ig_c
+        iny
+        iny
+        lda [p0],y
+        sta f:ig_c+2
+        lda p0                  ; (p0 kept: ig_cells sets it)
+        pha
+        lda p0+2
+        pha
+        jsr ig_cells            ; its 2 cells: p0
+        bcc @bad
+        cmp #2
+        bne @bad
+        ldy #2                  ; pitch: an int, 0 or 2,000-1,000,000
+        lda [p0],y
+        sta m0+2
+        lda [p0]
+        lsr a
+        bcc @bad
+        lda m0+2                ; (n << 1 | 1 back to n, 32 bits signed)
+        cmp #$8000
+        ror m0+2
+        lda [p0]
+        ror a
+        sta m0
+        ldy #6                  ; frames: an int 1-3,600
+        lda [p0],y
+        bne @fr
+        ldy #4
+        lda [p0],y
+        lsr a
+        bcc @bad
+        beq @fr
+        cmp #3601
+        bcs @fr
+        sta f:ig_tf
+        lda m0                  ; the pitch's range
+        ora m0+2
+        beq @rest
+        lda m0+2
+        bmi @pr
+        cmp #$000F
+        bcc @plo
+        bne @pr
+        lda m0
+        cmp #$4241
+        bcs @pr
+        bra @pok
+@plo:   cmp #$0000
+        bne @pok
+        lda m0
+        cmp #2000
+        bcc @pr
+@pok:   jsr ig_chzf             ; A: F, Y: the resolution
+        bra @put
+@rest:  lda #$0000
+        ldy #0
+@put:   sta f:ig_tf+2
+        pla
+        sta p0+2
+        pla
+        sta p0
+        lda f:ig_tw
+        beq @next
+        tya                     ; frames | resolution << 12
+        xba
+        asl a
+        asl a
+        asl a
+        asl a
+        ora f:ig_tf
+        pha
+        lda f:ig_tb             ; p2: the buffer; Y: 6 + i * 4
+        sta p2
+        lda f:ig_tb+2
+        sta p2+2
+        lda f:ig_ti
+        asl a
+        asl a
+        clc
+        adc #6
+        tay
+        lda f:ig_tf+2
+        sta [p2],y
+        iny
+        iny
+        pla
+        sta [p2],y
+@next:  lda f:ig_ti
+        inc a
+        sta f:ig_ti
+        brl @n
+
+; playing(v=None): whether voice v (or any voice) has a track playing or
+; a note sounding.
+igb_playing:
+        lda bi_argc
+        beq @all
+        cmp #2
+        bcc @one
+        ldx #0
+        ldy #1
+        jsl bi_nargs_l
+@one:   lda [bi_args]
+        cmp #C_NONE
+        bne @v
+        ldy #2
+        lda [bi_args],y
+        beq @all
+@v:     ldx #ig_sstop & $FFFF
+        jsr ig_args
+        lda f:ig_v
+        asl a
+        tax
+        lda f:vt_on,x
+        ora f:vc_on,x
+        bra @r
+@all:   lda #$0000
+        ldx #(IG_VOICES-1)*2
+@a:     ora f:vt_on,x
+        ora f:vc_on,x
+        dex
+        dex
+        bpl @a
+@r:     tax
+        lda #C_FALSE
+        cpx #$0000
+        beq @f
+        lda #C_TRUE
+@f:     sta r0
+        stz r0+2
+        rts
 
 ; The built-in waves: pages 1-4 of DOC RAM, in that order (ig_waves).
 ig_wsine:
@@ -2460,5 +3033,8 @@ ef_ig256: .byte "ValueError: a wave has 256 samples",0
 ef_igwrange: .byte "ValueError: a wave's samples must be in range(1, 256)",0
 ef_igbuilt: .byte "ValueError: ",7," is a built-in wave",0
 ef_igwaves: .byte "ValueError: at most 8 custom waves",0
+ef_igtrk: .byte "TypeError: a track must be a list or tuple",0
+ef_igtrlen: .byte "ValueError: a track holds at most 4096 notes",0
+ef_ignotes: .byte "TypeError: a track's notes are (pitch, frames) pairs of ints",0
 
         .assert * <= $FFC100, "iigs.s runs into the slots' firmware space ($FF:C100, #3)"

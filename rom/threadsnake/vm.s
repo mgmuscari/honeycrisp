@@ -280,20 +280,12 @@ vm_poll:
         lda #EXF_HARD+EXF_NOPAUSE
         sta f:ex_mkf
         bra @late
-@rx:    lda f:ig_mon            ; (and the mouse, once iigs is imported:
-        bne @m                  ; U5; before, a load and a branch)
-        rts
+@rx:    FRAME_EDGE @f1          ; (the mouse and the voices, once iigs is in
+        rts                     ; use; before, a load and a branch: #45)
 @nol:   lda f:py_stop           ; no session: an agent's code a pause let
         bne @stop               ; go (pause.s px_letgo, #43) stops the same
-        lda f:ig_mon
-        bne @m
+        FRAME_EDGE @f2
         rts
-@m:     lda f:$00C019           ; (iigs.s's frame routine, the mouse and the
-        eor f:ig_fvbl           ; voices, only when $C019's VBL bit has
-        and #$0080              ; changed: tested here, in $FE, it costs no
-        beq @nf                 ; crossing, #45; 16 bits read $C01A too,
-        jsl ig_frame_l          ; a status, with no side effect)
-@nf:    rts
 @late:  ldx #ec_timeout & $FFFF  ; (its result: ts_err_end's hook)
         jmp ts_raise_fc
 @stop:  cmp #PY_STOPG

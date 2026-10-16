@@ -248,6 +248,11 @@ gc_fit:
 ; Entry A16 I16; exit A16 I16. A, X, Y clobbered; $20-$57 (t0..m_sign,
 ; the scratch it uses) are saved and restored.
 gc_collect:
+        lda f:ig_mon            ; (the collector's ticks start from here:
+        and #IGM_MUSIC          ; ig_gtick's line, iigs: U6b)
+        beq @nt
+        jsl ig_gsync_l
+@nt:
         ldx #$0036
 @save:  lda t0,x
         sta f:gc_save,x
@@ -295,7 +300,21 @@ gc_roots:
         jsr gc_mark
         plx
         bra @glob
-@root:  ldx #PL_N*4             ; the prelude's functions
+@root:  ldx #IG_VOICES*4         ; play()'s tracks (iigs: U6b, #44)
+@trk:   dex
+        dex
+        dex
+        dex
+        bmi @root0
+        lda f:vt_buf,x
+        sta t0
+        lda f:vt_buf+2,x
+        sta t0+2
+        phx
+        jsr gc_mark             ; (0: an immediate, nothing)
+        plx
+        bra @trk
+@root0: ldx #PL_N*4             ; the prelude's functions
 @pl:    dex
         dex
         dex
@@ -525,6 +544,9 @@ gc_mark:
 ; Mark the contents of everything on the worklist, until it is empty.
 ; Entry A16 I16; exit A16 I16. A, X, Y, t0, t1, p0, p1 clobbered.
 gc_drain:
+        lda f:ig_mon            ; voices playing: the ticking loop (#47)
+        and #IGM_MUSIC
+        bne gc_drain_t
 @next:  lda f:gc_wn
         beq @x
         sec
@@ -538,6 +560,44 @@ gc_drain:
         jsr gc_contents
         bra @next
 @x:     rts
+; gc_drain, ticking every 16 objects.
+gc_drain_t:
+@next:  lda f:gc_wn
+        beq @x
+        sec
+        sbc #4
+        sta f:gc_wn
+        tax
+        lda f:gc_work,x
+        sta p1
+        lda f:gc_work+2,x
+        sta p1+2
+        jsr gc_contents
+        lda f:gc_gtk
+        dec a
+        sta f:gc_gtk
+        bpl @next
+        lda #15
+        sta f:gc_gtk
+        FRAME_GC @dt
+        bra @next
+@x:     rts
+
+; t3 = the next tick line past p2, or gc_rend if that's nearer.
+; Entry A16 I16; exit A16 I16. A clobbered.
+gc_tline:
+        lda f:ig_mon            ; (no voice playing: no tick lines)
+        and #IGM_MUSIC
+        beq @end
+        lda p2
+        clc
+        adc f:gc_tstep
+        bcs @end                ; (past the bank: its end)
+        cmp f:gc_rend
+        bcc @t
+@end:   lda f:gc_rend
+@t:     sta t3
+        rts
 
 ; Per heap type: 1 when gc_contents has something to mark inside it.
 gc_scans: .byte 0, 0, 1, 1, 1, 0, 1, 1, 0, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1
@@ -675,6 +735,30 @@ gc_contents:
 ; Entry A16 I16; exit A16 I16. A, X, Y, t0, t1, p0 clobbered.
 gc_cells:
         sta t1
+        lda f:ig_mon            ; voices playing: the ticking loop (#47)
+        and #IGM_MUSIC
+        bne gc_cells_t
+@k0:    cpy t1
+        bcs @x0
+        lda [p1],y
+        sta t0
+        iny
+        iny
+        lda [p1],y
+        sta t0+2
+        iny
+        iny
+        phy
+        jsr gc_mark
+        ply
+        bra @k0
+@x0:    rts
+; gc_cells, ticking: t1 the next tick line short of the end (gc_cend), so
+; a big list's cells keep the voices' time too, at no cost a cell.
+gc_cells_t:
+        lda t1
+        sta f:gc_cend
+        jsr @lim
 @k:     cpy t1
         bcs @x
         lda [p1],y
@@ -689,7 +773,22 @@ gc_cells:
         jsr gc_mark
         ply
         bra @k
-@x:     rts
+@x:     tya
+        cmp f:gc_cend
+        bcs @done
+        FRAME_GC @ct
+        jsr @lim
+        bra @k
+@done:  rts
+@lim:   tya                     ; t1 = min(the end, Y + 64 cells)
+        clc
+        adc #256
+        bcs @e
+        cmp f:gc_cend
+        bcc @s
+@e:     lda f:gc_cend
+@s:     sta t1
+        rts
 
 ; gc_contents for a dict or set at p1: its table, its entries, and the
 ; cells of the entries in use (hash, key, value: 12 bytes each).
@@ -737,7 +836,9 @@ gc_rescan:
 @again: lda f:gc_ovf
         bne @go
         rts
-@go:    lda #$0000
+@go:    lda #IG_GCRESCAN        ; (its ticks' spacing)
+        sta f:gc_tstep
+        lda #$0000
         sta f:gc_ovf
         lda #HEAP_BANK
         sta p2+2
@@ -747,10 +848,11 @@ gc_rescan:
         cpx hp_ptr+2
         bne @full
         lda hp_ptr
-@full:  sta t3
+@full:  sta f:gc_rend           ; (and its tick lines, as gc_sweep's)
+        jsr gc_tline
 @obj:   lda p2
         cmp t3
-        bcs @end
+        bcs @lim
         lda [p2]
         cmp #$0100
         bcc @step               ; not marked
@@ -771,9 +873,16 @@ gc_rescan:
         adc p2
         sta p2
         bra @obj
+@lim:   cmp f:gc_rend
+        bcs @end
+        FRAME_GC @rt
+        jsr gc_tline
+        bra @obj
 @end:   lda p2+2
         cmp hp_ptr+2
-        bcs @again
+        bcc @nx
+        brl @again
+@nx:
         inc p2+2
         bra @bank
 
@@ -782,6 +891,8 @@ gc_rescan:
 ; bump pointer gives its space back to it. gc_free = the free bytes.
 ; Entry A16 I16; exit A16 I16. A, X, Y, t1, t2, t3, p0, p2, m0 clobbered.
 gc_sweep:
+        lda #IG_GCSWEEP         ; (its ticks' spacing)
+        sta f:gc_tstep
         stz gc_head
         stz gc_head+2
         stz m0                  ; free bytes (32)
@@ -789,17 +900,18 @@ gc_sweep:
         lda #HEAP_BANK
         sta p2+2
 @bank:  stz p2                  ; p2 = the object, in bank p2+2
-        lda #HEAP_BANK_END      ; t3 = where this bank ends
-        ldx p2+2
-        cpx hp_ptr+2
-        bne @full
+        lda #HEAP_BANK_END      ; gc_rend = where this bank ends; t3 the
+        ldx p2+2                ; next tick line short of it (#47: the
+        cpx hp_ptr+2            ; voices keep time through a collection,
+        bne @full               ; at no cost an object)
         lda hp_ptr
-@full:  sta t3
+@full:  sta f:gc_rend
+        jsr gc_tline
         lda #$FFFF
         sta t1                  ; t1 = the start of a free run ($FFFF: none)
 @obj:   lda p2
         cmp t3
-        bcs @end
+        bcs @lim
         ldy #2
         lda [p2],y
         sta t2                  ; its size
@@ -821,6 +933,11 @@ gc_sweep:
         adc t2
         sta p2
         bra @obj
+@lim:   cmp f:gc_rend           ; a tick line, or the bank's end?
+        bcs @end
+        FRAME_GC @st
+        jsr gc_tline
+        bra @obj
 @end:   lda p2+2                ; the bump bank: a free run at its end goes
         cmp hp_ptr+2            ; back to the bump pointer
         bne @closeb
@@ -835,7 +952,7 @@ gc_sweep:
         cmp hp_ptr+2
         bcs @done
         inc p2+2
-        bra @bank
+        brl @bank
 @done:  lda #HEAP_BANK_END      ; free = the blocks + the bump space
         sec
         sbc hp_ptr

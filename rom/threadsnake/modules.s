@@ -2121,6 +2121,9 @@ ig_textmode:
         THUNK bi_instr, igb_instr_l
         THUNK bi_wavetab, igb_wavetab_l
         THUNK bi_stop, igb_stop_l
+        THUNK bi_play, igb_play_l
+        THUNK bi_playing, igb_playing_l
+ig_kwplay: .word MT_FIRST+J_V, MT_FIRST+J_LOOP, 0
 ig_kwnote: .word MT_FIRST+J_FRAMES, 0
 ig_kwinstr: .word MT_FIRST+J_WAVE, MT_FIRST+J_VOL, 0
 ig_kwshr: .word MT_FIRST+J_MODE, MT_FIRST+J_CLEAR, 0

@@ -50,10 +50,11 @@ ts_init:
         ldx #s_small & $FFFF    ; too little RAM: the monitor, as before
         jsr ts_puts
         jmp bi_monitor
-@ram:   jsr hp_init             ; (A: the RAM's banks)
-        jsr ig_textmode         ; (a reset: text, whatever iigs left, T6b)
-        jsl ig_vreset_l         ; (and nothing reads the mouse, and no voice
-                                ; sounds, until iigs is used again: U5, U6a)
+@ram:   pha                     ; (bank $03 survives a reset: the voices,
+        jsl ig_vreset_l         ; their tracks' roots and the mouse, zeroed
+        pla                     ; before the heap is new, #49; nothing reads
+        jsr hp_init             ; the mouse until iigs is used again; A: the
+        jsr ig_textmode         ; RAM's banks) (a reset: text, T6b)
 ; The disk's state, forgotten: a reset mid-read turned the motor off
 ; (U11b, #38), and no recal, half-read block or spin-up is under way
 ; (U11d). The head's place is unproven (U11c, #46). On a warm start
@@ -128,6 +129,8 @@ ts_repl:
         tcs
         phk                     ; DBR = $FE, whoever came here
         plb
+        jsl ig_untrack_l        ; (>>> ends play()'s tracks; notes play on
+                                ; to their deadlines: #40)
         jsr ts_vmreset
         jsr py_atprompt         ; (a Pythia session KILLed: its ack)
         stz rp_len              ; a new statement
@@ -1035,11 +1038,20 @@ ts_putc:
         jsr py_putc
 @out:   lda 1,s
         and #$00FF
+        cmp #$0007              ; the bell, once iigs's voices are set up:
+        bne @nb                 ; Threadsnake's own (iigs.s ig_bell, #61),
+        lda f:ig_wload          ; so the chord plays on through it
+        beq @nb
+        jsl ig_bell_l
+        bra @sent
+@nb:    lda 1,s
+        and #$00FF
         cmp #$000A
         bne @vis
         lda #$000D
 @vis:   ora #$0080
         jsl BR_COUT
+@sent:
         lda ts_flags
         and #TSF_SERIAL
         beq @x

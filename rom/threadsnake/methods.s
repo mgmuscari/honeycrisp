@@ -101,6 +101,8 @@ J_MODE     = 79             ; iigs.shr's keyword (T6b U2)
 J_FRAMES   = 80             ; iigs.note's, instrument's (U6a)
 J_WAVE     = 81
 J_VOL      = 82
+J_V        = 83             ; iigs.play's (U6b)
+J_LOOP     = 84
 J_FORMAT   = 78             ; str.format (T5 U3): named "format", the builtin's
                             ; name, which mt_find and mu_name map to it
 ; type rows
