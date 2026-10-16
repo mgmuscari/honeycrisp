@@ -11,6 +11,27 @@
 ; alone is a NameError in __main__.
 ; =====================================================================
 
+; The direct page the drawing uses (a native may clobber it: builtins.s),
+; defined before any use so the assembler sizes them direct:
+ig_x       = t1             ; the point, 16 bits signed
+ig_y       = t1+2
+ig_x1      = t3             ; the other end, or a span's last x
+ig_y1      = t3+2
+ig_cc      = t2             ; the colour
+ig_fw      = t2+2           ; a span's byte, twice (a word)
+ig_row     = p2             ; the point's line in $E1 (long)
+ig_dx      = p0             ; Bresenham's
+ig_dy      = p0+2
+ig_sx      = p1
+ig_sy      = p1+2
+ig_err     = m1
+ig_e2      = m1+2
+ig_ylo     = m0             ; ig_ccheck's lines
+ig_yhi     = m0+2
+; mp: the colour as each place in a byte wants it: +0..+3 640's pixels
+; 0-3 (c << 6, 4, 2, 0), +4 320's even pixel (c << 4), +5 its odd one,
+; +6 a 320 byte of it (c * $11), +7 a 640 byte (c * $55).
+
         LONG igb_text_l, igb_text
         LONG igb_shr_l, igb_shr
         LONG igb_palette_l, igb_palette
@@ -21,6 +42,9 @@
         LONG igb_line_l, igb_line
         LONG igb_rect_l, igb_rect
         LONG igb_fill_l, igb_fill
+        LONG igb_hgr_l, igb_hgr
+        LONG igb_hplot_l, igb_hplot
+        LONG igb_hline_l, igb_hline
 
 ; The module's source (prodos.s bm_tab entry 3), compiled as the driver's
 ; is: its <names> are names.
@@ -35,6 +59,9 @@ bm_iigs:
         .byte "line = <line>",10
         .byte "rect = <rect>",10
         .byte "fill = <fill>",10
+        .byte "hgr = <hgr>",10
+        .byte "hplot = <hplot>",10
+        .byte "hline = <hline>",10
         .byte 0
 
 ; Super hi-res memory, $E1 (long, always: DBR stays $FF).
@@ -397,6 +424,177 @@ ig_spix: .word 2, 2, 0
         .word 0, 0, 0, IGK_ANY, 0
         .word 0, 0, 0, IGK_ANY, 0
 
+; ---- hi-res (U4): bank 0's page 1, $2000-$3FFF, shadowed to $E0 -------
+; 280 x 192, 7 dots a byte (bit 0 the leftmost), bit 7 the byte's colour
+; group; Applesoft's HCOLOR: 0 and 4 black, 3 and 7 white, 1 and 5 light
+; odd columns only (green, orange), 2 and 6 even ones (violet, blue), 4-7
+; with bit 7 set. Stack and heap are never there:
+        .assert ts_stack < $2000 && HEAP_BANK > 0, "HGR page 1 ($00:2000-$3FFF) is the native stack's or the heap's"
+IG_HGR     = $002000
+
+; hgr(): full-screen hi-res, page 1, cleared to black; SHR off.
+igb_hgr:
+        lda bi_argc
+        beq @ok
+        ldx #0
+        ldy #0
+        jsl bi_nargs_l
+@ok:    lda #$0000
+        tax
+@clr:   sta f:IG_HGR,x
+        sta f:IG_HGR+2,x
+        sta f:IG_HGR+4,x
+        sta f:IG_HGR+6,x
+        sta f:IG_HGR+8,x
+        sta f:IG_HGR+10,x
+        sta f:IG_HGR+12,x
+        sta f:IG_HGR+14,x
+        txa
+        clc
+        adc #16
+        tax
+        lda #$0000
+        cpx #$2000
+        bne @clr
+        M8
+        lda f:IG_NEWV
+        and #$7F
+        sta f:IG_NEWV
+        sta f:$00C050           ; TXTCLR, MIXCLR, PAGE1, HIRES
+        sta f:$00C052
+        sta f:$00C054
+        sta f:$00C057
+        M16
+        jmp ig_none
+
+; hplot(x, y, c): one dot, Applesoft's HCOLOR c (0-7); off the screen is
+; ignored.
+igb_hplot:
+        ldx #ig_shplot & $FFFF
+        jsr ig_args
+        lda f:ig_v
+        sta ig_x
+        lda f:ig_v+2
+        sta ig_y
+        lda f:ig_v+4
+        sta ig_cc
+        jsr ig_hput
+        jmp ig_none
+ig_shplot: .word 3, 3, 0
+        .word 0, 0, 0, IGK_ANY, 0
+        .word 0, 0, 0, IGK_ANY, 0
+        .word 0, 0, 0, 8, ef_igc8 & $FFFF
+
+; hline(x0, y0, x1, y1, c): Bresenham's, as line's, in HGR dots.
+igb_hline:
+        ldx #ig_shline & $FFFF
+        jsr ig_args
+        lda #$0001
+        sta f:ig_hg
+        jsr ig_args4
+        jsr ig_bres
+        lda #$0000
+        sta f:ig_hg
+        jmp ig_none
+ig_shline: .word 5, 5, 0
+        .word 0, 0, 0, IGK_XYR, ef_igxy & $FFFF
+        .word 0, 0, 0, IGK_XYR, ef_igxy & $FFFF
+        .word 0, 0, 0, IGK_XYR, ef_igxy & $FFFF
+        .word 0, 0, 0, IGK_XYR, ef_igxy & $FFFF
+        .word 0, 0, 0, 8, ef_igc8 & $FFFF
+
+; The dot (ig_x, ig_y) in HCOLOR ig_cc, if it is on the screen.
+; Entry A16 I16; exit A16 I16. A, X, ig_row, ig_fw, m0 clobbered.
+ig_hput:
+        lda ig_x
+        cmp #280
+        bcs @out
+        lda ig_y
+        cmp #192
+        bcc @in
+@out:   rts
+@in:    lsr a                   ; the row: its group's (y >> 3) start,
+        lsr a
+        lsr a
+        asl a
+        tax
+        lda ig_hrow,x
+        sta ig_row
+        lda ig_y                ; + (y & 7) * $400
+        and #$0007
+        xba
+        asl a
+        asl a
+        clc
+        adc ig_row
+        sta ig_row
+        ldx ig_x                ; + x / 7
+        lda ig_div7,x
+        and #$00FF
+        sta ig_fw
+        clc
+        adc ig_row
+        sta ig_row
+        lda ig_fw               ; the bit: x - 7 * (x / 7)
+        asl a
+        asl a
+        asl a
+        sec
+        sbc ig_fw
+        eor #$FFFF
+        sec
+        adc ig_x
+        tax
+        lda ig_bit7,x
+        and #$007F
+        sta m0+2                ; m0+2: the dot's bit
+        eor #$00FF
+        and #$007F
+        sta m0                  ; m0: the byte's other dots
+        lda ig_cc               ; on? (0, 4 never; 3, 7 always; 1, 5 odd x;
+        and #$0003              ; 2, 6 even x)
+        beq @off
+        cmp #$0003
+        beq @on
+        lsr a
+        eor ig_x
+        and #$0001
+        bne @on
+@off:   stz m0+2
+@on:    lda ig_cc
+        cmp #4
+        bcc @lo
+        lda m0+2
+        ora #$0080
+        sta m0+2
+@lo:    ldx ig_row
+        M8
+        lda f:IG_HGR,x
+        and m0
+        ora m0+2
+        sta f:IG_HGR,x
+        M16
+@x:     rts
+ig_bit7: .byte 1, 2, 4, 8, 16, 32, 64
+; Each group of 8 rows' start in the page: ((y >> 3) & 7) * $80 + (y >> 6) * $28.
+ig_hrow: .word $0000, $0080, $0100, $0180, $0200, $0280, $0300, $0380, $0028, $00A8, $0128, $01A8, $0228, $02A8, $0328, $03A8, $0050, $00D0, $0150, $01D0, $0250, $02D0, $0350, $03D0
+; x / 7 for x < 280.
+ig_div7:
+        .byte 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2
+        .byte 2, 3, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5
+        .byte 5, 5, 6, 6, 6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 8, 8, 8, 8
+        .byte 8, 8, 8, 9, 9, 9, 9, 9, 9, 9, 10, 10, 10, 10, 10, 10, 10, 11, 11, 11
+        .byte 11, 11, 11, 11, 12, 12, 12, 12, 12, 12, 12, 13, 13, 13, 13, 13, 13, 13, 14, 14
+        .byte 14, 14, 14, 14, 14, 15, 15, 15, 15, 15, 15, 15, 16, 16, 16, 16, 16, 16, 16, 17
+        .byte 17, 17, 17, 17, 17, 17, 18, 18, 18, 18, 18, 18, 18, 19, 19, 19, 19, 19, 19, 19
+        .byte 20, 20, 20, 20, 20, 20, 20, 21, 21, 21, 21, 21, 21, 21, 22, 22, 22, 22, 22, 22
+        .byte 22, 23, 23, 23, 23, 23, 23, 23, 24, 24, 24, 24, 24, 24, 24, 25, 25, 25, 25, 25
+        .byte 25, 25, 26, 26, 26, 26, 26, 26, 26, 27, 27, 27, 27, 27, 27, 27, 28, 28, 28, 28
+        .byte 28, 28, 28, 29, 29, 29, 29, 29, 29, 29, 30, 30, 30, 30, 30, 30, 30, 31, 31, 31
+        .byte 31, 31, 31, 31, 32, 32, 32, 32, 32, 32, 32, 33, 33, 33, 33, 33, 33, 33, 34, 34
+        .byte 34, 34, 34, 34, 34, 35, 35, 35, 35, 35, 35, 35, 36, 36, 36, 36, 36, 36, 36, 37
+        .byte 37, 37, 37, 37, 37, 37, 38, 38, 38, 38, 38, 38, 38, 39, 39, 39, 39, 39, 39, 39
+
 ; text(): text on (modules.s ig_textmode's, from $FF).
 ; Entry A16 I16; exit A16 I16. A clobbered.
 ig_text:
@@ -404,6 +602,10 @@ ig_text:
         lda f:IG_NEWV
         and #$7F
         sta f:IG_NEWV
+        sta f:$00C051           ; TXTSET, MIXCLR, PAGE1, LORES: as at boot
+        sta f:$00C052           ; (U4: after hgr())
+        sta f:$00C054
+        sta f:$00C056
         M16
         rts
 
@@ -573,26 +775,6 @@ ig_clear:
 ig_x640: .byte $00, $55, $AA, $FF  ; a 640 colour, in each of a byte's four pixels
 
 ; ---- drawing (U3): one rule, the mode at (x, y) is line y's SCB bit 7 ----
-; The direct page they use (a native may clobber it: builtins.s):
-ig_x       = t1             ; the point, 16 bits signed
-ig_y       = t1+2
-ig_x1      = t3             ; the other end, or a span's last x
-ig_y1      = t3+2
-ig_cc      = t2             ; the colour
-ig_fw      = t2+2           ; a span's byte, twice (a word)
-ig_row     = p2             ; the point's line in $E1 (long)
-ig_dx      = p0             ; Bresenham's
-ig_dy      = p0+2
-ig_sx      = p1
-ig_sy      = p1+2
-ig_err     = m1
-ig_e2      = m1+2
-ig_ylo     = m0             ; ig_ccheck's lines
-ig_yhi     = m0+2
-; mp: the colour as each place in a byte wants it: +0..+3 640's pixels
-; 0-3 (c << 6, 4, 2, 0), +4 320's even pixel (c << 4), +5 its odd one,
-; +6 a 320 byte of it (c * $11), +7 a 640 byte (c * $55).
-
 ; A = the colour: ig_cc and mp's forms of it.
 ; Entry A16 I16; exit A16 I16. A clobbered.
 ig_prep:
@@ -803,11 +985,15 @@ ig_pixel:
 ; the same steps). Carry set: refused (ig_ccheck), nothing drawn.
 ; Entry A16 I16; exit A16 I16. A, X, Y, the drawing's direct page clobbered.
 ig_line:
+        lda #$0000              ; (SHR's dots)
+        sta f:ig_hg
         jsr ig_args4            ; (ig_x, ig_y, ig_x1, ig_y1; the colour; the lines)
         jsr ig_ccheck
-        bcc @go
+        bcc ig_bres
         rts
-@go:    ldx #$0001              ; dx = |x1 - x0|, sx
+; From ig_x, ig_y to ig_x1, ig_y1 in ig_cc: SHR's points, or HGR's (ig_hg).
+ig_bres:
+        ldx #$0001              ; dx = |x1 - x0|, sx
         lda ig_x1
         sec
         sbc ig_x
@@ -832,8 +1018,12 @@ ig_line:
         clc
         adc ig_dy
         sta ig_err
-@step:  jsr ig_put
-        lda ig_x
+@step:  lda f:ig_hg              ; (HGR's line: its own dots, U4)
+        bne @hdot
+        jsr ig_put
+        bra @at
+@hdot:  jsr ig_hput
+@at:    lda ig_x
         cmp ig_x1
         bne @more
         lda ig_y
@@ -1174,5 +1364,6 @@ ef_igline: .byte "ValueError: line must be in range(0, 200)",0
 ef_igbyte: .byte "ValueError: byte must be in range(0, 256)",0
 ef_igc16: .byte "ValueError: color must be in range(0, 16)",0
 ef_igc4: .byte "ValueError: color must be in range(0, 4)",0
+ef_igc8: .byte "ValueError: color must be in range(0, 8)",0
 
         .assert * <= $FFC100, "iigs.s runs into the slots' firmware space ($FF:C100, #3)"

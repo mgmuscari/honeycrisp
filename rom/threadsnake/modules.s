@@ -2084,7 +2084,7 @@ e_allitem: .byte "TypeError: Item in ",1,".__all__ must be str, not ",2,0
 ; ---- the iigs module's natives, $FE's part (T6b) --------------------------
 
 ; Text on: newvideo's SHR bit off ($C029; the others stay, so boot's
-; $41 comes back: mailbox #19).
+; $41 comes back: mailbox #19), and TXTSET for HGR's (U4).
 ; The REPL's traceback, ts_init and a session's end call it (mailbox #3,
 ; Seam 3); never ts_raise or the unwind, so a caught error, or an agent's
 ; EXEC that raises, leaves the picture up.
@@ -2094,6 +2094,7 @@ ig_textmode:
         lda f:$00C029
         and #$7F
         sta f:$00C029
+        sta f:$00C051           ; (TXTSET: HGR's too, U4)
         M16
         rts
 
@@ -2110,6 +2111,9 @@ ig_textmode:
         THUNK bi_line, igb_line_l
         THUNK bi_rect, igb_rect_l
         THUNK bi_fill, igb_fill_l
+        THUNK bi_hgr, igb_hgr_l
+        THUNK bi_hplot, igb_hplot_l
+        THUNK bi_hline, igb_hline_l
 ig_kwshr: .word MT_FIRST+J_MODE, MT_FIRST+J_CLEAR, 0
 ig_kwnone: .word 0
 

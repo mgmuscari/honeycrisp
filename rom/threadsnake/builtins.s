@@ -48,6 +48,7 @@ bi_table:
         .word bi_text & $FFFF, bi_shr & $FFFF, bi_palette & $FFFF ; (the iigs module, T6b:
         .word bi_scb & $FFFF, bi_clear & $FFFF                    ; modules.s, iigs.s)
         .word bi_plot & $FFFF, bi_pixel & $FFFF, bi_line & $FFFF, bi_rect & $FFFF, bi_fill & $FFFF
+        .word bi_hgr & $FFFF, bi_hplot & $FFFF, bi_hline & $FFFF
         .assert * - bi_table = BI_END * 2, "a builtin without a routine"
 ; Per builtin: 1 when it takes keyword arguments (methods.s kw_get).
 bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
@@ -73,6 +74,7 @@ bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
         .byte 0, 0              ; <bisrc>, <findsrc>
         .byte 0, 1, 0, 0, 0     ; <text>, <shr> (mode=, clear=), <palette>, <scb>, <clear>
         .byte 0, 0, 0, 0, 0     ; <plot> .. <fill>
+        .byte 0, 0, 0           ; <hgr>, <hplot>, <hline>
         .assert * - bi_kwok = BI_END, "a builtin without its keyword flag"
 
 
@@ -1018,6 +1020,7 @@ is_types:
         .byte 0, 0              ; <bisrc>, <findsrc>
         .byte 0, 0, 0, 0, 0     ; <text> .. <clear>
         .byte 0, 0, 0, 0, 0     ; <plot> .. <fill>
+        .byte 0, 0, 0           ; <hgr> .. <hline>
         .assert * - is_types = BI_END, "a builtin without its isinstance type"
 
 ; repr(x): a new str of what printing x's repr prints. restartable, as

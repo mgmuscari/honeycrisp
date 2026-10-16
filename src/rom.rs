@@ -1587,7 +1587,7 @@ mod tests {
             assert_eq!(ex("import iigs; print(iigs.__name__, repr(iigs.text), iigs.text.__name__)"),
                 "iigs <built-in function text> text\n");
             assert_eq!(ex("print(iigs.text())"), "None\n");
-            assert_eq!(ex("print(sorted(vars(iigs)))"), "['__doc__', '__name__', 'clear', 'fill', 'line', 'palette', 'pixel', 'plot', 'rect', 'scb', 'shr', 'text']\n");
+            assert_eq!(ex("print(sorted(vars(iigs)))"), "['__doc__', '__name__', 'clear', 'fill', 'hgr', 'hline', 'hplot', 'line', 'palette', 'pixel', 'plot', 'rect', 'scb', 'shr', 'text']\n");
             assert!(ex("text").ends_with("NameError: name 'text' is not defined\n"));
             assert_eq!(ex("from iigs import text; print(text is iigs.text)"), "True\n");
             // the methods' names follow the natives' (mailbox #8, #10: clear is both)
@@ -1876,6 +1876,113 @@ mod tests {
             // a full-screen fill is clear()
             r.exec("iigs.shr(); iigs.fill(319, 199, 0, 0, 6)", b).unwrap();
             assert!((0x2000..0x9D00).all(|a| e1(&r, a) == 0x66));
+        }
+    }
+
+    /// T6b U4: an alias iigs.s defines (`ig_x = t1`) is defined before any
+    /// line uses it: a forward one is sized absolute, so a `sta ig_x`
+    /// written before it stores into $FF:00xx, ROM, and is lost silently
+    /// (U4 met it).
+    #[test]
+    fn iigs_s_defines_its_names_before_using_them() {
+        let text = FILES.iter().find(|(n, _)| *n == "threadsnake/iigs.s").unwrap().1;
+        let lines: Vec<&str> = text.lines().map(|l| l.split(';').next().unwrap()).collect();
+        let word = |l: &str, w: &str| l.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).any(|t| t == w);
+        let mut bad = Vec::new();
+        for (i, l) in lines.iter().enumerate() {
+            let Some((name, _)) = l.split_once('=') else { continue };
+            let name = name.trim();
+            if name.is_empty() || name.contains(char::is_whitespace) || l.trim_start().starts_with('.') { continue; }
+            if let Some(j) = lines[..i].iter().position(|u| word(u, name)) {
+                bad.push(format!("{name}: used at line {}, defined at line {}", j + 1, i + 1));
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    /// T6b U4: a reference for HGR, Applesoft's HCOLOR: bank 0's page 1
+    /// ($2000-$3FFF, the rows interleaved), 7 dots a byte, bit 7 the colour
+    /// group (HCOLOR 4-7); 1 and 5 light odd columns only, 2 and 6 even
+    /// ones, 3 and 7 all, 0 and 4 none.
+    struct HgrRef { mem: Vec<u8> }
+
+    impl HgrRef {
+        fn of(r: &crate::threadsnake::Repl) -> HgrRef {
+            HgrRef { mem: r.m.sys.mem.fast[0x2000..0x4000].to_vec() }
+        }
+        fn put(&mut self, x: i32, y: i32, c: u8) {
+            if !(0..280).contains(&x) || !(0..192).contains(&y) { return; }
+            let a = crate::video::hires_addr(false, y as usize) - 0x2000 + x as usize / 7;
+            let bit = 1u8 << (x % 7);
+            let on = match c & 3 { 0 => false, 3 => true, 1 => x & 1 == 1, _ => x & 1 == 0 };
+            let hi = if c >= 4 { 0x80 } else { 0 };
+            self.mem[a] = (self.mem[a] & !bit & 0x7F) | if on { bit } else { 0 } | hi;
+        }
+        fn line(&mut self, (mut x0, mut y0): (i32, i32), (x1, y1): (i32, i32), c: u8) {
+            let (dx, sx) = ((x1 - x0).abs(), if x0 < x1 { 1 } else { -1 });
+            let (dy, sy) = (-(y1 - y0).abs(), if y0 < y1 { 1 } else { -1 });
+            let mut err = dx + dy;
+            loop {
+                self.put(x0, y0, c);
+                if x0 == x1 && y0 == y1 { break; }
+                let e2 = 2 * err;
+                if e2 >= dy { err += dy; x0 += sx; }
+                if e2 <= dx { err += dx; y0 += sy; }
+            }
+        }
+    }
+
+    /// T6b U4: hgr, hplot, hline: the bytes at bank 0's row-interleaved
+    /// addresses, Applesoft's HCOLOR by column parity, the dots the renderer
+    /// shows, text() and an error putting the text switches back.
+    #[test]
+    fn iigs_hgr_hplot_hline() {
+        for torture in [false, true] {
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            if torture { r.torture(); }
+            let b = if torture { 20_000 } else { 1_000 };
+            let v0 = r.m.sys.video.clone();
+            assert!(v0.text && !v0.hires);
+            r.m.sys.mem.fast[0x2000..0x4000].fill(0x5A);
+            assert_eq!(r.exec("import iigs; iigs.shr(); iigs.hgr()", b).unwrap().text, "");
+            let v = r.m.sys.video.clone();
+            assert!(!v.text && !v.mixed && !v.page2 && v.hires && r.m.sys.video.newvideo & 0x80 == 0, "full-screen HGR page 1, SHR off");
+            assert!(r.m.sys.mem.fast[0x2000..0x4000].iter().all(|&x| x == 0), "cleared to black");
+            let mut want = HgrRef::of(&r);
+            let mut prog = String::from("import iigs\n");
+            // isolated dots, so the renderer shows their colours: green, violet, orange, blue
+            for (x, y, c) in [(21, 10, 1), (28, 20, 2), (35, 30, 5), (42, 40, 6), (0, 0, 3), (279, 191, 7), (100, 100, 1), (101, 101, 2)] {
+                want.put(x, y, c);
+                prog += &format!("iigs.hplot({x}, {y}, {c})\n");
+            }
+            for (a, z, c) in [((10, 150), (270, 120), 3), ((270, 150), (10, 180), 7), ((140, 50), (141, 191), 5), ((-50, -10), (300, 200), 6), ((0, 60), (279, 60), 4)] {
+                want.line(a, z, c);
+                prog += &format!("iigs.hline({}, {}, {}, {}, {c})\n", a.0, a.1, z.0, z.1);
+            }
+            prog += "for p in [(-1, 0), (280, 0), (0, -1), (0, 192), (10**6, 5)]:\n    iigs.hplot(p[0], p[1], 3)\n";
+            r.load_program(&prog).unwrap();
+            assert_eq!(r.exec("run()", b).unwrap().text, "");
+            let got = HgrRef::of(&r);
+            if let Some(i) = (0..0x2000).find(|&i| got.mem[i] != want.mem[i]) {
+                panic!("$00:{:04X}: got {:02X}, expected {:02X}", 0x2000 + i, got.mem[i], want.mem[i]);
+            }
+            assert_eq!(r.m.sys.mem.fast[crate::video::hires_addr(false, 10) + 3], 0b0000_0001, "(21, 10): row 10's byte 3, bit 0, green (odd)");
+            assert_eq!(r.m.sys.mem.fast[crate::video::hires_addr(false, 30) + 5], 0b1000_0001, "(35, 30): orange, bit 7 set");
+            r.frames(2);
+            let at = |r: &crate::threadsnake::Repl, x: usize, y: usize| r.m.sys.fb[(crate::video::BORDER_Y + y) * crate::video::FB_W + crate::video::BORDER_X + 40 + 2 * x];
+            for (x, y, idx) in [(21, 10, 12), (28, 20, 3), (35, 30, 9), (42, 40, 6)] {
+                assert_eq!(at(&r, x, y), crate::video::rgb12([0x000, 0xD03, 0x009, 0xD2D, 0x072, 0x555, 0x22F, 0x6AF, 0x850, 0xF60, 0xAAA, 0xF98, 0x1D0, 0xFF0, 0x4F9, 0xFFF][idx]), "({x}, {y})");
+            }
+            for (line, err) in [("iigs.hplot(0, 0, 8)", "ValueError: color must be in range(0, 8)"),
+                                ("iigs.hline(0, 0, 4096, 0, 1)", "ValueError: coordinate must be in range(-4096, 4096)")] {
+                let o = r.exec(line, b).unwrap().text;
+                assert!(o.ends_with(&format!("{err}\n")), "{line}: {o}");
+            }
+            assert!(r.m.sys.video.text, "an error at the prompt puts text back");
+            r.exec("iigs.hgr()", b).unwrap();
+            assert_eq!(r.exec("iigs.text()", b).unwrap().text, "");
+            let v = r.m.sys.video.clone();
+            assert_eq!((v.text, v.mixed, v.page2, v.hires, v.newvideo), (v0.text, v0.mixed, v0.page2, v0.hires, v0.newvideo), "text() puts the text switches back");
         }
     }
 
