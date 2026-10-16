@@ -4,7 +4,9 @@ Threadsnake is a subset of Python 3 that runs on the IIgs itself, compiled to by
 its oracle: what it has behaves as CPython's, except where noted here. import reads NAME.py from slot 6's
 disk (sys, math, string, iigs: built in); open() reads files.
 iigs, the machine's own (no CPython counterpart): iigs.shr(mode=320, clear=True) super hi-res on (320 or 640;
-clear=False keeps the picture), iigs.text(), iigs.palette(n, i, rgb) ($0RGB), iigs.scb(y, v), iigs.clear(c=0).
+clear=False keeps the picture), iigs.text(), iigs.palette(n, i, rgb) ($0RGB), iigs.scb(y, v), iigs.clear(c=0),
+iigs.plot(x, y, c), iigs.pixel(x, y), iigs.line(x0, y0, x1, y1, c),
+iigs.rect(...) (the outline), iigs.fill(...): c 0-15 (0-3 on a 640 line), clipped.
 
 Has: int, bool, None, str, list, tuple, dict, set, frozenset, range, slice; if/elif/else, while and for (with
 else), break, continue, pass, def (defaults, keyword arguments, *args, **kwargs), return, lambda, closures,

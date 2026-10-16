@@ -2081,11 +2081,10 @@ e_allidx: .byte "TypeError: '",2,"' object does not support indexing",0
 e_alldict: .byte "TypeError: dict is not a sequence",0
 e_allitem: .byte "TypeError: Item in ",1,".__all__ must be str, not ",2,0
 
-; ---- the iigs module's natives, $FE's half (T6b) --------------------------
-; Each checks its arguments here, where the raises are, then calls its
-; routine in $FF (iigs.s) through a LONG veneer.
+; ---- the iigs module's natives, $FE's part (T6b) --------------------------
 
-; Text on: newvideo's SHR and linear bits off ($C029; its others stay).
+; Text on: newvideo's SHR bit off ($C029; the others stay, so boot's
+; $41 comes back: mailbox #19).
 ; The REPL's traceback, ts_init and a session's end call it (mailbox #3,
 ; Seam 3); never ts_raise or the unwind, so a caught error, or an agent's
 ; EXEC that raises, leaves the picture up.
@@ -2093,199 +2092,39 @@ e_allitem: .byte "TypeError: Item in ",1,".__all__ must be str, not ",2,0
 ig_textmode:
         M8
         lda f:$00C029
-        and #$3F
+        and #$7F
         sta f:$00C029
         M16
         rts
 
-; The arguments of the native at X's spec, checked, into ig_v by position:
-; positional first, then a keyword (bi_kwok) named in the spec, else the
-; default. A truth parameter given is IG_CELL, its cell in ig_c, for the
-; native to take with ts_truth (one parameter a call at most). Spec: .word n, required, the keywords' list (kw_only; 0:
-; none), then per parameter IGP_SIZE bytes: its name (a name index; 0:
-; positional only), its default, lo, hi (an int in lo .. hi-1; hi 0: a
-; truth value, 0 or 1), the ValueError's message ($FE).
-; Entry A16 I16 (err_name: the native); exit A16 I16. Everything but the
-; VM registers clobbered.
-IGP_NAME   = 0
-IGP_DEF    = 2
-IGP_LO     = 4
-IGP_HI     = 6
-IGP_MSG    = 8
-IGP_SIZE   = 10
-ig_args:
-        txa
-        sta f:ig_spec
-        lda a:2,x               ; how many, at least and at most
-        pha
-        lda a:0,x
-        tay
-        plx
-        jsr bi_nargs
-        lda f:bi_kwc
-        beq @go
-        lda f:ig_spec
-        tax
-        lda a:4,x
-        tax
-        jsr kw_only
-@go:    lda f:ig_spec
-        clc
-        adc #6
-        sta f:ig_pr
-        lda #$0000
-        sta f:ig_i
-@p:     lda f:ig_spec
-        tax
-        lda f:ig_i
-        cmp a:0,x
-        bne @one
-        rts
-@one:   lda f:bi_kwc            ; given by name?
-        beq @pos
-        lda f:ig_pr
-        tax
-        lda a:IGP_NAME,x
-        beq @pos
-        jsr kw_get
-        bcc @pos
-        lda f:ig_i
-        cmp bi_argc
-        bcs @conv
-        lda f:ig_pr             ; and by position too
-        tax
-        lda a:IGP_NAME,x
-        sta err_n
-        ldx #e_igmulti & $FFFF
-        jmp ts_raise
-@pos:   lda f:ig_i
-        cmp bi_argc
-        bcc @take
-        lda f:ig_pr             ; neither: its default
-        tax
-        lda a:IGP_DEF,x
-        bra @store
-@take:  asl a
-        asl a
-        tay
-        lda [bi_args],y
-        sta t0
-        iny
-        iny
-        lda [bi_args],y
-        sta t0+2
-@conv:  lda f:ig_pr
-        tax
-        lda a:IGP_HI,x
-        beq @truth
-        jsr bi_int              ; (TypeError for a non-int)
-        lda m0+2
-        bne @range
-        lda f:ig_pr
-        tax
-        lda m0
-        cmp a:IGP_LO,x
-        bcc @range
-        cmp a:IGP_HI,x
-        bcs @range
-        bra @store
-@truth: lda t0                  ; a truth: the cell, for the native to
-        sta f:ig_c              ; take (bi_shr; ts_truth can reach an
-        lda t0+2                ; instance's __bool__: NOPL argument truth)
-        sta f:ig_c+2
-        lda #IG_CELL
-@store: pha
-        lda f:ig_i
-        asl a
-        tax
-        pla
-        sta f:ig_v,x
-        lda f:ig_i
-        inc a
-        sta f:ig_i
-        lda f:ig_pr
-        clc
-        adc #IGP_SIZE
-        sta f:ig_pr
-        brl @p
-@range: lda f:ig_pr
-        tax
-        lda a:IGP_MSG,x
-        tax
-        jmp ts_raise
-
-; text(): back to 40-column text.
-bi_text:
-        ldx #0
-        ldy #0
-        jsr bi_nargs
-        jsl ig_text_l
-        jmp ret_none
-
-; shr(mode=320, clear=True): super hi-res on (iigs.s ig_shr).
-bi_shr: ldx #ig_sshr & $FFFF
-        jsr ig_args
-        lda f:ig_v+2            ; clear=, given: its truth
-        cmp #IG_CELL
-        bne @mode
-        lda f:ig_c
-        sta t0
-        lda f:ig_c+2
-        sta t0+2
-        jsr ts_truth
-        php
-        lda #$0000
-        plp
-        beq @c
-        inc a
-@c:     sta f:ig_v+2
-@mode:  lda f:ig_v
-        cmp #320
-        beq @ok
-        cmp #640
-        beq @ok
-        ldx #e_igmode & $FFFF
-        jmp ts_raise
-@ok:    jsl ig_shr_l
-        jmp ret_none
-ig_sshr: .word 2, 0, ig_kwshr & $FFFF
-        .word MT_FIRST+J_MODE, 320, 320, 641, e_igmode & $FFFF
-        .word MT_FIRST+J_CLEAR, 1, 0, 0, 0
+; The natives' routines are iigs.s's ($FF), argument checks and all
+; (mailbox #18): $FE keeps each one's dispatch entry, a THUNK, and the
+; messages they raise (ts_raise reads $FE), and shr's keyword list (kw_only
+; reads $FE).
+        THUNK bi_text, igb_text_l
+        THUNK bi_shr, igb_shr_l
+        THUNK bi_palette, igb_palette_l
+        THUNK bi_scb, igb_scb_l
+        THUNK bi_clear, igb_clear_l
+        THUNK bi_plot, igb_plot_l
+        THUNK bi_pixel, igb_pixel_l
+        THUNK bi_line, igb_line_l
+        THUNK bi_rect, igb_rect_l
+        THUNK bi_fill, igb_fill_l
 ig_kwshr: .word MT_FIRST+J_MODE, MT_FIRST+J_CLEAR, 0
 
-; palette(n, i, rgb): palette n's entry i.
-bi_palette:
-        ldx #ig_spal & $FFFF
-        jsr ig_args
-        jsl ig_palette_l
-        jmp ret_none
-ig_spal: .word 3, 3, 0
-        .word 0, 0, 0, 16, e_igpal & $FFFF
-        .word 0, 0, 0, 16, e_igent & $FFFF
-        .word 0, 0, 0, $1000, e_igrgb & $FFFF
-
-; scb(y, v): scan line y's control byte.
-bi_scb: ldx #ig_sscb & $FFFF
-        jsr ig_args
-        jsl ig_scb_l
-        jmp ret_none
-ig_sscb: .word 2, 2, 0
-        .word 0, 0, 0, 200, e_igline & $FFFF
-        .word 0, 0, 0, 256, e_igbyte & $FFFF
-
-; clear(c=0): every pixel to c, which every line's mode must hold (a 640
-; line: 0-3), checked before a byte is written (mailbox #3, Root 1).
-bi_clear:
-        ldx #ig_sclr & $FFFF
-        jsr ig_args
-        jsl ig_clear_l
-        bcc @x
-        ldx #e_igc4 & $FFFF
+; Raise iigs message X (IGM_*), from $FF (iigs.s ig_args: its specs name a
+; message by number). Never returns.
+ig_raise_l:
+        lda f:ig_msgs,x
+        tax
         jmp ts_raise
-@x:     jmp ret_none
-ig_sclr: .word 1, 0, 0
-        .word 0, 0, 0, 16, e_igc16 & $FFFF
+ig_msgs: .word e_igxy & $FFFF, e_igoff & $FFFF, e_igmode & $FFFF, e_igpal & $FFFF
+        .word e_igent & $FFFF, e_igrgb & $FFFF, e_igline & $FFFF, e_igbyte & $FFFF
+        .word e_igc16 & $FFFF, e_igc4 & $FFFF
 
+e_igxy: .byte "ValueError: coordinate must be in range(-4096, 4096)",0
+e_igoff: .byte "ValueError: pixel is off the screen",0
 e_igmulti: .byte "TypeError: ",1,"() got multiple values for argument '",8,"'",0
 e_igmode: .byte "ValueError: mode must be 320 or 640",0
 e_igpal: .byte "ValueError: palette must be in range(0, 16)",0

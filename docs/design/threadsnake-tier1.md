@@ -3922,7 +3922,7 @@ is `<built-in function plot>`, and `plot` alone is a NameError in
   `c` names a colour wherever it lands. Anyone who wants Apple's
   dithered columns sets the palette. Out of range is ValueError; a
   non-int is TypeError, as for `peek`.
-- **The default 320 palette** is the IIgs control panel's standard 16
+- **The default 320 palette** is QuickDraw II's standard 320 palette (mailbox #19)
   colours. The default 640 palette is black, blue, orange, white.
 - **Drawing is mode-blind.** `plot` writes `$E1` whatever is on
   screen, so a picture can be drawn before `shr()` shows it. Its x
@@ -4119,8 +4119,10 @@ files. The exception is the ImportError path, which the oracle can see.
   until `import iigs`, so these should not move. If one moves, that's a
   finding, not a budget question.
 - The new `iigs` benches have no prior. U3 records them, and the
-  ceiling is: one `plot` costs at most 1.25× one `abs(k)` call, and a
-  full-screen `fill` takes at most 5 frames.
+  ceiling is: one `plot` costs at most 1.1× one `poke(a, b)` call, in
+  the same loop with the same argument expressions (mailbox #20; the
+  plan's 1.25× `abs(k)` compared three arguments with one), and a
+  full-screen `fill` takes at most 8 frames (#5).
 
 **Acceptance (the T6 row of Verification, T6b's half):**
 - every U1-U6 pin, normal and under torture where it allocates;

@@ -1546,7 +1546,7 @@ mod tests {
             assert_eq!(ex("import iigs; print(iigs.__name__, repr(iigs.text), iigs.text.__name__)"),
                 "iigs <built-in function text> text\n");
             assert_eq!(ex("print(iigs.text())"), "None\n");
-            assert_eq!(ex("print(sorted(vars(iigs)))"), "['__doc__', '__name__', 'clear', 'palette', 'scb', 'shr', 'text']\n");
+            assert_eq!(ex("print(sorted(vars(iigs)))"), "['__doc__', '__name__', 'clear', 'fill', 'line', 'palette', 'pixel', 'plot', 'rect', 'scb', 'shr', 'text']\n");
             assert!(ex("text").ends_with("NameError: name 'text' is not defined\n"));
             assert_eq!(ex("from iigs import text; print(text is iigs.text)"), "True\n");
             // the methods' names follow the natives' (mailbox #8, #10: clear is both)
@@ -1559,8 +1559,8 @@ mod tests {
         }
     }
 
-    /// T6b U2: the default palettes, as iigs.s writes them: 320 is the
-    /// control panel's standard 16; 640 is black, blue, orange, white in
+    /// T6b U2: the default palettes, as iigs.s writes them: 320 is
+    /// QuickDraw II's standard 320 palette; 640 is black, blue, orange, white in
     /// each column group.
     const IG_PAL320: [u16; 16] = [0x000, 0x777, 0x841, 0x72C, 0x00F, 0x080, 0xF70, 0xD00,
                                   0xFA9, 0xFF0, 0x0E0, 0x4DF, 0xDAF, 0x78F, 0xCCC, 0xFFF];
@@ -1582,7 +1582,7 @@ mod tests {
             if torture { r.torture(); }
             let b = if torture { 12_000 } else { 600 };
             let boot = r.m.sys.video.newvideo;
-            assert_eq!(boot & 0xC0, 0, "text at boot");
+            assert_eq!(boot, 0x41, "Palimpsest's classic video ($41, palimpsest.s), kept by ts_init's switch (#19)");
             assert_eq!(r.exec("import iigs; iigs.shr()", b).unwrap().text, "");
             assert_eq!(r.m.sys.video.newvideo, boot | 0xC0, "SHR on, linear");
             assert!((0..200).all(|y| e1(&r, 0x9D00 + y) == 0x00), "320, palette 0");
@@ -1678,6 +1678,144 @@ mod tests {
         r.m.reset();
         r.frames(120);
         assert_eq!(r.m.sys.video.newvideo & 0x80, 0, "a reset");
+    }
+
+    /// T6b U3: a reference for the drawing calls, in Rust: SHR's pixel
+    /// area (32,000 bytes from $E1:2000) and its SCBs, one point at a time,
+    /// clipped to the point's own line's mode.
+    struct ShrRef { pix: Vec<u8>, scb: Vec<u8> }
+
+    impl ShrRef {
+        fn of(r: &crate::threadsnake::Repl) -> ShrRef {
+            ShrRef { pix: (0..32000).map(|i| e1(r, 0x2000 + i)).collect(), scb: (0..200).map(|y| e1(r, 0x9D00 + y)).collect() }
+        }
+        fn put(&mut self, x: i32, y: i32, c: u8) {
+            if !(0..200).contains(&y) { return; }
+            let row = y as usize * 160;
+            if self.scb[y as usize] & 0x80 != 0 {
+                if !(0..640).contains(&x) { return; }
+                let (b, sh) = (row + x as usize / 4, 6 - 2 * (x as usize & 3));
+                self.pix[b] = self.pix[b] & !(3 << sh) | (c & 3) << sh;
+            } else {
+                if !(0..320).contains(&x) { return; }
+                let b = row + x as usize / 2;
+                self.pix[b] = if x & 1 == 0 { self.pix[b] & 0x0F | c << 4 } else { self.pix[b] & 0xF0 | c };
+            }
+        }
+        fn line(&mut self, (mut x0, mut y0): (i32, i32), (x1, y1): (i32, i32), c: u8) {
+            let (dx, sx) = ((x1 - x0).abs(), if x0 < x1 { 1 } else { -1 });
+            let (dy, sy) = (-(y1 - y0).abs(), if y0 < y1 { 1 } else { -1 });
+            let mut err = dx + dy;
+            loop {
+                self.put(x0, y0, c);
+                if x0 == x1 && y0 == y1 { break; }
+                let e2 = 2 * err;
+                if e2 >= dy { err += dy; x0 += sx; }
+                if e2 <= dx { err += dx; y0 += sy; }
+            }
+        }
+        fn fill(&mut self, (x0, y0): (i32, i32), (x1, y1): (i32, i32), c: u8) {
+            for y in y0.min(y1)..=y0.max(y1) { for x in x0.min(x1)..=x0.max(x1) { self.put(x, y, c); } }
+        }
+        fn rect(&mut self, (x0, y0): (i32, i32), (x1, y1): (i32, i32), c: u8) {
+            for x in x0.min(x1)..=x0.max(x1) { self.put(x, y0, c); self.put(x, y1, c); }
+            for y in y0.min(y1)..=y0.max(y1) { self.put(x0, y, c); self.put(x1, y, c); }
+        }
+        fn same(&self, r: &crate::threadsnake::Repl, what: &str) {
+            let got = ShrRef::of(r);
+            if let Some(i) = (0..32000).find(|&i| got.pix[i] != self.pix[i]) {
+                panic!("{what}: first difference at line {}, byte {}: got {:02X}, expected {:02X}", i / 160, i % 160, got.pix[i], self.pix[i]);
+            }
+        }
+    }
+
+    /// T6b U3: plot and pixel: the pixel bytes (nibbles in 320, 2-bit pairs
+    /// in 640), x = 639, off the screen ignored with nothing written either
+    /// side of the pixel area, pixel()'s ValueError, the colour per line.
+    #[test]
+    fn iigs_plot_and_pixel() {
+        for torture in [false, true] {
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            if torture { r.torture(); }
+            let b = if torture { 12_000 } else { 600 };
+            let mut ex = |r: &mut crate::threadsnake::Repl, l: &str| r.exec(l, b).unwrap().text;
+            assert_eq!(ex(&mut r, "import iigs; iigs.shr(); iigs.scb(1, 0x80)"), "");
+            assert_eq!(ex(&mut r, "iigs.plot(0, 0, 5); iigs.plot(1, 0, 7); iigs.plot(319, 0, 15)"), "");
+            assert_eq!((e1(&r, 0x2000), e1(&r, 0x2000 + 159)), (0x57, 0x0F));
+            assert_eq!(ex(&mut r, "iigs.plot(0, 1, 3); iigs.plot(2, 1, 1); iigs.plot(639, 1, 2)"), "");
+            assert_eq!((e1(&r, 0x20A0), e1(&r, 0x20A0 + 159)), (0b11_00_01_00, 0b00_00_00_10));
+            assert_eq!(ex(&mut r, "print(iigs.pixel(0, 0), iigs.pixel(1, 0), iigs.pixel(319, 0), iigs.pixel(639, 1), iigs.pixel(2, 1))"), "5 7 15 2 1\n");
+            let before: Vec<u8> = r.m.sys.mem.slow[0x1_0000..0x2_0000].to_vec();
+            assert_eq!(ex(&mut r, "for p in [(-1, 0), (320, 0), (0, -1), (0, 200), (640, 1), (-5, 1), (10**6, 3), (3, -10**6)]:\n    iigs.plot(p[0], p[1], 9)\n"), "");
+            assert!(r.m.sys.mem.slow[0x1_0000..0x2_0000] == before[..], "an off-screen plot wrote nothing in $E1");
+            for (line, err) in [
+                ("iigs.pixel(320, 0)", "ValueError: pixel is off the screen"),
+                ("iigs.pixel(0, 200)", "ValueError: pixel is off the screen"),
+                ("iigs.pixel(-1, 1)", "ValueError: pixel is off the screen"),
+                ("iigs.plot(0, 1, 4)", "ValueError: color must be in range(0, 4)"),
+                ("iigs.plot(0, 0, 16)", "ValueError: color must be in range(0, 16)"),
+                ("iigs.plot(0, 'a', 1)", "TypeError: 'str' object cannot be interpreted as an integer"),
+            ] {
+                let o = ex(&mut r, line);
+                assert!(o.ends_with(&format!("{err}\n")), "{line}: {o}");
+            }
+            assert_eq!(e1(&r, 0x20A0), 0b11_00_01_00, "the refused plot wrote nothing");
+        }
+    }
+
+    /// T6b U3: line, rect and fill against the Rust reference, byte for
+    /// byte: the eight octants, both ends, clipping, corners swapped, a
+    /// 640 line among 320 ones; a colour a touched line can't hold is
+    /// refused before anything is written.
+    #[test]
+    fn iigs_line_rect_fill_match_the_reference() {
+        for torture in [false, true] {
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            if torture { r.torture(); }
+            let b = if torture { 40_000 } else { 2_000 };
+            r.exec("import iigs; iigs.shr(); iigs.scb(150, 0x80); iigs.scb(151, 0x80)", b).unwrap();
+            let mut want = ShrRef::of(&r);
+            let mut prog = String::from("import iigs\n");
+            let ends = [(250, 130), (250, 70), (190, 10), (130, 10), (70, 70), (70, 130), (130, 190), (190, 190),
+                        (160, 100), (-40, 260), (400, -30), (319, 199), (0, 0)];
+            for (k, &e) in ends.iter().enumerate() {
+                let c = (k % 3 + 1) as u8;
+                want.line((160, 100), e, c);
+                prog += &format!("iigs.line(160, 100, {}, {}, {c})\n", e.0, e.1);
+            }
+            want.line((-4096, 150), (4095, 151), 2);
+            prog += "iigs.line(-4096, 150, 4095, 151, 2)\n";
+            want.line((-4096, -4096), (4095, 4095), 3);
+            prog += "iigs.line(-4096, -4096, 4095, 4095, 3)\n";
+            want.fill((300, 199), (290, 140), 3);
+            prog += "iigs.fill(300, 199, 290, 140, 3)\n";
+            want.fill((-10, -10), (20, 5), 1);
+            prog += "iigs.fill(-10, -10, 20, 5, 1)\n";
+            want.fill((600, 150), (700, 151), 1);
+            prog += "iigs.fill(600, 150, 700, 151, 1)\n";
+            want.rect((10, 20), (5, 145), 2);
+            prog += "iigs.rect(10, 20, 5, 145, 2)\n";
+            want.rect((100, 149), (330, 152), 1);
+            prog += "iigs.rect(100, 149, 330, 152, 1)\n";
+            want.rect((40, 40), (40, 40), 3);
+            prog += "iigs.rect(40, 40, 40, 40, 3)\n";
+            r.load_program(&prog).unwrap();
+            assert_eq!(r.exec("run()", b).unwrap().text, "");
+            want.same(&r, "the drawing");
+            // a colour the 640 lines can't hold: refused, nothing written
+            let before = ShrRef::of(&r);
+            for line in ["iigs.line(0, 140, 10, 160, 5)", "iigs.fill(0, 151, 0, 151, 4)", "iigs.rect(0, 100, 1, 200, 7)"] {
+                let o = r.exec(line, b).unwrap().text;
+                assert!(o.ends_with("ValueError: color must be in range(0, 4)\n"), "{line}: {o}");
+            }
+            before.same(&r, "nothing half-drawn");
+            for line in ["iigs.line(0, 0, 4096, 0, 1)", "iigs.fill(-4097, 0, 0, 0, 1)", "iigs.line(-5000, 0, 10, 10, 1)"] {
+                assert!(r.exec(line, b).unwrap().text.ends_with("ValueError: coordinate must be in range(-4096, 4096)\n"), "{line}");
+            }
+            // a full-screen fill is clear()
+            r.exec("iigs.shr(); iigs.fill(319, 199, 0, 0, 6)", b).unwrap();
+            assert!((0x2000..0x9D00).all(|a| e1(&r, a) == 0x66));
+        }
     }
 
     /// F11: a line longer than GETLN holds is not split (its tail must not

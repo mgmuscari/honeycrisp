@@ -77,7 +77,18 @@ ig_pr      = ig_spec + 2    ; being read
 ig_i       = ig_pr + 2
 ig_c       = ig_i + 2       ; a truth parameter's cell (4; ig_v holds IG_CELL)
 IG_CELL    = $8000
-IG_END     = ig_c + 4
+ig_kwl     = ig_c + 4       ; ig_args: the native's keyword list ($FE, for kw_only)
+IGM_XY     = 0              ; the iigs messages, by number (modules.s ig_msgs)
+IGM_OFF    = 2
+IGM_MODE   = 4
+IGM_PAL    = 6
+IGM_ENT    = 8
+IGM_RGB    = 10
+IGM_LINE   = 12
+IGM_BYTE   = 14
+IGM_C16    = 16
+IGM_C4     = 18
+IG_END     = ig_kwl + 2
 ; The name lines (modules.s, U3c): a site's miss asks them before the
 ; dict, so a name another site found costs no hash and no probe. GLL_N
 ; lines of GLL_SIZE bytes, keyed by (name, dict): the name ($FFFF: none),
@@ -957,7 +968,7 @@ KW_YIELD   = 31
 KW_NONLOCAL = 32
 KW_N       = 35             ; every Python keyword is reserved
 BI_N       = 100            ; builtins, named after the keywords (bi_names)
-IG_N       = 5              ; then the iigs module's natives (T6b, mailbox #8,
+IG_N       = 10             ; then the iigs module's natives (T6b, mailbox #8,
                             ; #10): builtins BI_N .. BI_END-1, named <text> in
                             ; ig_names, so no program reaches one by name; iigs's
                             ; dict binds each under its public name, the same
@@ -969,6 +980,11 @@ BI_SHR     = BI_N + 1
 BI_PALETTE = BI_N + 2
 BI_SCB     = BI_N + 3
 BI_CLEAR   = BI_N + 4
+BI_PLOT    = BI_N + 5
+BI_PIXEL   = BI_N + 6
+BI_LINE    = BI_N + 7
+BI_RECT    = BI_N + 8
+BI_FILL    = BI_N + 9
         .assert BI_END < 256, "rs_op is RS_CALL + a builtin's number (#9)"
 ; builtins that are also types (isinstance, <class '...'>)
 BI_PRINT   = 0              ; (U9: its restart record)

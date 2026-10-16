@@ -676,6 +676,19 @@ CPython (#35). An empty name is an
 AttributeError for all four. CPython has no such table. Not pinned by the
 oracle (a test would need a thousand names).
 
+## The iigs module (T6b)
+
+`iigs` is the machine's own module, with no CPython counterpart: under
+CPython `import iigs` is ModuleNotFoundError. (U7 completes this
+section.) So far:
+- `line`, `rect` and `fill` take coordinates in range(-4096, 4096). Past
+  that is ValueError, never a wrap (the 16-bit Bresenham, mailbox #20).
+  `plot` and `pixel` take any int; off the screen is ignored, or
+  `pixel`'s ValueError. Pinned in `src/rom.rs`
+  (`iigs_line_rect_fill_match_the_reference`).
+- `shr()`'s `clear` with an instance whose class has `__bool__` is the
+  (NOPL argument truth) SystemError above.
+
 ## Not pinned by the oracle (the REPL, not the language)
 
 - The REPL continues with `...` after a line ending in `:` (until an

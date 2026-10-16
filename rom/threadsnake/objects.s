@@ -359,6 +359,7 @@ bi_names:
 ; the same run, so builtin k is still name KW_N + k...
 ig_names:
         .byte 6,"<text>", 5,"<shr>", 9,"<palette>", 5,"<scb>", 7,"<clear>"
+        .byte 6,"<plot>", 7,"<pixel>", 6,"<line>", 6,"<rect>", 6,"<fill>"
 ; ...then the names of methods and of the attributes and keyword arguments
 ; builtins know (methods.s: MT_FIRST + j is the j-th).
 mt_names:

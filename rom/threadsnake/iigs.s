@@ -10,11 +10,16 @@
 ; alone is a NameError in __main__.
 ; =====================================================================
 
-        LONG ig_text_l, ig_text
-        LONG ig_shr_l, ig_shr
-        LONG ig_palette_l, ig_palette
-        LONG ig_scb_l, ig_scb
-        LONG ig_clear_l, ig_clear
+        LONG igb_text_l, igb_text
+        LONG igb_shr_l, igb_shr
+        LONG igb_palette_l, igb_palette
+        LONG igb_scb_l, igb_scb
+        LONG igb_clear_l, igb_clear
+        LONG igb_plot_l, igb_plot
+        LONG igb_pixel_l, igb_pixel
+        LONG igb_line_l, igb_line
+        LONG igb_rect_l, igb_rect
+        LONG igb_fill_l, igb_fill
 
 ; The module's source (prodos.s bm_tab entry 3), compiled as the driver's
 ; is: its <names> are names.
@@ -24,6 +29,11 @@ bm_iigs:
         .byte "palette = <palette>",10
         .byte "scb = <scb>",10
         .byte "clear = <clear>",10
+        .byte "plot = <plot>",10
+        .byte "pixel = <pixel>",10
+        .byte "line = <line>",10
+        .byte "rect = <rect>",10
+        .byte "fill = <fill>",10
         .byte 0
 
 ; Super hi-res memory, $E1 (long, always: DBR stays $FF).
@@ -32,7 +42,7 @@ IG_SCB     = $E19D00        ; a control byte per line: bit 7 640, bits 0-3 the p
 IG_PAL     = $E19E00        ; 16 palettes of 16 entries, $0RGB
 IG_NEWV    = $00C029        ; NEWVIDEO: bit 7 SHR, bit 6 linear
 
-; The default palettes: 320's is the control panel's standard 16; 640's
+; The default palettes: 320's is QuickDraw II's standard 320 palette; 640's
 ; repeats black, blue, orange, white in each column group, so a colour
 ; 0-3 is the same wherever it lands.
 ig_p320: .word $0000, $0777, $0841, $072C, $000F, $0080, $0F70, $0D00
@@ -40,12 +50,353 @@ ig_p320: .word $0000, $0777, $0841, $072C, $000F, $0080, $0F70, $0D00
 ig_p640: .word $0000, $000F, $0F70, $0FFF, $0000, $000F, $0F70, $0FFF
         .word $0000, $000F, $0F70, $0FFF, $0000, $000F, $0F70, $0FFF
 
+; ---- the natives' entries: their arguments, then the work ---------------
+; Each is a builtin's routine (bi_args, bi_argc, err_name: the native), entered
+; from its $FE THUNK through the LONG veneer above, DBR = $FF. It returns r0;
+; an error leaves through $FE's ts_raise (a long jump: it never comes back).
+
+; The arguments at X's spec into ig_v by position: positional first, then a
+; keyword (bi_kwok) named in the spec, else the default. An int is read off
+; its cell here (n << 1 | 1); a bool or anything else goes to $FE's bi_int
+; (its TypeError). Spec: .word n, required, 1 when it takes keywords (their
+; list in ig_kwl, $FE's, for kw_only), then per parameter IGP_SIZE bytes: its name (a name
+; index; 0: positional only), its default, lo, hi (an int in lo .. hi-1;
+; hi 0: a truth value, IG_CELL with its cell in ig_c, for the native to
+; take; IGK_*: a coordinate), the ValueError's message (IGM_*: $FE's
+; ig_msgs, as the bank lint has it: no $FE label in $FF's data).
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+IGP_NAME   = 0
+IGP_DEF    = 2
+IGP_LO     = 4
+IGP_HI     = 6
+IGP_MSG    = 8
+IGP_SIZE   = 10
+IGK_XYR    = $FFFE          ; IGP_HI: a coordinate, -4096 .. 4095 (line, rect, fill:
+                            ; Bresenham's 2 * err reaches 3 * dx, in 16 bits)
+IGK_XY     = $FFFE          ; (from here: coordinates)
+IGK_ANY    = $FFFF          ; IGP_HI: a coordinate, any int (plot, pixel: off the
+                            ; screen is ignored, or pixel's ValueError)
+ig_args:
+        txa
+        sta f:ig_spec
+        lda bi_argc             ; how many: at least, at most
+        cmp a:2,x
+        bcc @arity
+        cmp a:0,x
+        beq @n
+        bcc @n
+@arity: lda a:2,x               ; ($FE says it, in CPython's words)
+        pha
+        lda a:0,x
+        tay
+        plx
+        jsl bi_nargs_l
+@n:     lda f:bi_kwc
+        beq @go
+        lda f:ig_kwl            ; (the list: the native's, in $FE)
+        tax
+        jsl kw_only_l
+@go:    lda f:ig_spec
+        clc
+        adc #6
+        sta f:ig_pr
+        lda #$0000
+        sta f:ig_i
+@p:     lda f:ig_spec
+        tax
+        lda f:ig_i
+        cmp a:0,x
+        bne @one
+        rts
+@one:   lda f:bi_kwc            ; given by name?
+        beq @pos
+        lda f:ig_pr
+        tax
+        lda a:IGP_NAME,x
+        beq @pos
+        jsl kw_get_l
+        bcc @pos
+        lda f:ig_i
+        cmp bi_argc
+        bcs @conv
+        lda f:ig_pr             ; and by position too
+        tax
+        lda a:IGP_NAME,x
+        sta err_n
+        ldx #e_igmulti & $FFFF
+        jml ts_raise_l
+@pos:   lda f:ig_i
+        cmp bi_argc
+        bcc @take
+        lda f:ig_pr             ; neither: its default
+        tax
+        lda a:IGP_DEF,x
+        brl @store
+@take:  asl a
+        asl a
+        tay
+        lda [bi_args],y
+        sta t0
+        iny
+        iny
+        lda [bi_args],y
+        sta t0+2
+@conv:  lda f:ig_pr
+        tax
+        lda a:IGP_HI,x
+        bne @int
+        brl @truth
+@int:   lda t0                  ; m0 = the int: an int's cell, here
+        lsr a
+        bcs @tag
+        jsl bi_int_l            ; (a bool; TypeError for the rest)
+        bra @val
+@tag:   lda t0+2                ; (n << 1 | 1, shifted back, signed)
+        cmp #$8000
+        ror a
+        sta m0+2
+        lda t0
+        ror a
+        sta m0
+@val:   lda f:ig_pr
+        tax
+        lda a:IGP_HI,x
+        cmp #IGK_XY
+        bcs @xy
+        lda m0+2                ; lo .. hi-1
+        bne @range
+        lda m0
+        cmp a:IGP_LO,x
+        bcc @range
+        cmp a:IGP_HI,x
+        bcs @range
+        bra @store
+@xy:    lda m0+2                ; a coordinate: as 16 bits signed (past
+        beq @xpos               ; them: +-32767, off the screen either way)
+        cmp #$FFFF
+        bne @xsat
+        lda m0
+        bmi @xok
+        lda #$8000
+        bra @xok
+@xpos:  lda m0
+        bpl @xok
+        lda #$7FFF
+        bra @xok
+@xsat:  lda #$7FFF              ; (the high word's sign decides)
+        bit m0+2
+        bpl @xok
+        lda #$8000
+@xok:   pha
+        lda a:IGP_HI,x
+        cmp #IGK_XYR
+        bne @xin
+        lda 1,s                 ; -4096 .. 4095 only
+        clc
+        adc #4096
+        cmp #8192
+        bcc @xin
+        pla
+        bra @range
+@xin:   pla
+        bra @store
+@range: lda f:ig_pr
+        tax
+        lda a:IGP_MSG,x
+        tax
+        jml ig_raise_l
+@truth: lda t0                  ; a truth: the cell, for the native to take
+        sta f:ig_c              ; (ts_truth can reach an instance's
+        lda t0+2                ; __bool__: NOPL argument truth)
+        sta f:ig_c+2
+        lda #IG_CELL
+@store: pha
+        lda f:ig_i
+        asl a
+        tax
+        pla
+        sta f:ig_v,x
+        lda f:ig_i
+        inc a
+        sta f:ig_i
+        lda f:ig_pr
+        clc
+        adc #IGP_SIZE
+        sta f:ig_pr
+        brl @p
+
+; r0 = None.
+; Entry A16 I16; exit A16 I16.
+ig_none:
+        lda #C_NONE
+        sta r0
+        stz r0+2
+        rts
+
+; Carry set (a drawing's): its colour past 3 on a 640 line, ValueError.
+; Else r0 = None.
+ig_c4:  bcs @c4
+        jmp ig_none
+@c4:    ldx #e_igc4 & $FFFF
+        jml ts_raise_l
+
+; text(): back to 40-column text.
+igb_text:
+        lda bi_argc
+        beq @ok
+        ldx #0
+        ldy #0
+        jsl bi_nargs_l
+@ok:    jsr ig_text
+        jmp ig_none
+
+; shr(mode=320, clear=True): super hi-res on.
+igb_shr:
+        lda #ig_kwshr & $FFFF   ; (its keywords: kw_only reads them in $FE)
+        sta f:ig_kwl
+        ldx #ig_sshr & $FFFF
+        jsr ig_args
+        lda f:ig_v+2            ; clear=, given: its truth ($FE's)
+        cmp #IG_CELL
+        bne @mode
+        lda f:ig_c
+        sta t0
+        lda f:ig_c+2
+        sta t0+2
+        jsl ts_truth_l          ; (A: 0 or 1)
+        sta f:ig_v+2
+@mode:  lda f:ig_v
+        cmp #320
+        beq @ok
+        cmp #640
+        beq @ok
+        ldx #e_igmode & $FFFF
+        jml ts_raise_l
+@ok:    jsr ig_shr
+        jmp ig_none
+ig_sshr: .word 2, 0, 1
+        .word MT_FIRST+J_MODE, 320, 320, 641, IGM_MODE
+        .word MT_FIRST+J_CLEAR, 1, 0, 0, 0
+
+; palette(n, i, rgb): palette n's entry i.
+igb_palette:
+        ldx #ig_spal & $FFFF
+        jsr ig_args
+        jsr ig_palette
+        jmp ig_none
+ig_spal: .word 3, 3, 0
+        .word 0, 0, 0, 16, IGM_PAL
+        .word 0, 0, 0, 16, IGM_ENT
+        .word 0, 0, 0, $1000, IGM_RGB
+
+; scb(y, v): scan line y's control byte.
+igb_scb:
+        ldx #ig_sscb & $FFFF
+        jsr ig_args
+        jsr ig_scb
+        jmp ig_none
+ig_sscb: .word 2, 2, 0
+        .word 0, 0, 0, 200, IGM_LINE
+        .word 0, 0, 0, 256, IGM_BYTE
+
+; clear(c=0): every pixel to c, which every line's mode must hold (a 640
+; line: 0-3), checked before a byte is written (mailbox #3, Root 1).
+igb_clear:
+        ldx #ig_sclr & $FFFF
+        jsr ig_args
+        jsr ig_clear
+        jmp ig_c4
+ig_sclr: .word 1, 0, 0
+        .word 0, 0, 0, 16, IGM_C16
+
+; plot(x, y, c): one pixel; off the screen it does nothing. Three ints
+; 0-32767, the colour 0-15, the common way, are read straight off their
+; cells; anything else goes through ig_args.
+igb_plot:
+        lda bi_argc
+        cmp #3
+        bne @slow
+        ldy #2
+        lda [bi_args],y
+        ldy #6
+        ora [bi_args],y
+        ldy #10
+        ora [bi_args],y
+        bne @slow
+        ldy #8
+        lda [bi_args],y
+        lsr a
+        bcc @slow
+        cmp #16
+        bcs @slow
+        sta f:ig_v+4
+        ldy #4
+        lda [bi_args],y
+        lsr a
+        bcc @slow
+        sta f:ig_v+2
+        lda [bi_args]
+        lsr a
+        bcc @slow
+        sta f:ig_v
+        jsr ig_plot
+        jmp ig_c4
+@slow:  ldx #ig_splot & $FFFF
+        jsr ig_args
+        jsr ig_plot
+        jmp ig_c4
+ig_splot: .word 3, 3, 0
+        .word 0, 0, 0, IGK_ANY, 0
+        .word 0, 0, 0, IGK_ANY, 0
+        .word 0, 0, 0, 16, IGM_C16
+
+; line(x0, y0, x1, y1, c), rect(...), fill(...): clipped to each line's
+; mode; the colour checked against every line they touch first.
+igb_line:
+        ldx #ig_sbox & $FFFF
+        jsr ig_args
+        jsr ig_line
+        jmp ig_c4
+igb_rect:
+        ldx #ig_sbox & $FFFF
+        jsr ig_args
+        jsr ig_rect
+        jmp ig_c4
+igb_fill:
+        ldx #ig_sbox & $FFFF
+        jsr ig_args
+        jsr ig_fill
+        jmp ig_c4
+ig_sbox: .word 5, 5, 0
+        .word 0, 0, 0, IGK_XYR, IGM_XY
+        .word 0, 0, 0, IGK_XYR, IGM_XY
+        .word 0, 0, 0, IGK_XYR, IGM_XY
+        .word 0, 0, 0, IGK_XYR, IGM_XY
+        .word 0, 0, 0, 16, IGM_C16
+
+; pixel(x, y): the colour there (an int); off the screen, ValueError.
+igb_pixel:
+        ldx #ig_spix & $FFFF
+        jsr ig_args
+        jsr ig_pixel
+        bcs @off
+        asl a                   ; (an int's cell: n << 1 | 1)
+        ora #$0001
+        sta r0
+        stz r0+2
+        rts
+@off:   ldx #e_igoff & $FFFF
+        jml ts_raise_l
+ig_spix: .word 2, 2, 0
+        .word 0, 0, 0, IGK_ANY, 0
+        .word 0, 0, 0, IGK_ANY, 0
+
 ; text(): text on (modules.s ig_textmode's, from $FF).
 ; Entry A16 I16; exit A16 I16. A clobbered.
 ig_text:
         M8
         lda f:IG_NEWV
-        and #$3F
+        and #$7F
         sta f:IG_NEWV
         M16
         rts
@@ -214,5 +565,602 @@ ig_clear:
         clc
         rts
 ig_x640: .byte $00, $55, $AA, $FF  ; a 640 colour, in each of a byte's four pixels
+
+; ---- drawing (U3): one rule, the mode at (x, y) is line y's SCB bit 7 ----
+; The direct page they use (a native may clobber it: builtins.s):
+ig_x       = t1             ; the point, 16 bits signed
+ig_y       = t1+2
+ig_x1      = t3             ; the other end, or a span's last x
+ig_y1      = t3+2
+ig_cc      = t2             ; the colour
+ig_fw      = t2+2           ; a span's byte, twice (a word)
+ig_row     = p2             ; the point's line in $E1 (long)
+ig_dx      = p0             ; Bresenham's
+ig_dy      = p0+2
+ig_sx      = p1
+ig_sy      = p1+2
+ig_err     = m1
+ig_e2      = m1+2
+ig_ylo     = m0             ; ig_ccheck's lines
+ig_yhi     = m0+2
+; mp: the colour as each place in a byte wants it: +0..+3 640's pixels
+; 0-3 (c << 6, 4, 2, 0), +4 320's even pixel (c << 4), +5 its odd one,
+; +6 a 320 byte of it (c * $11), +7 a 640 byte (c * $55).
+
+; A = the colour: ig_cc and mp's forms of it.
+; Entry A16 I16; exit A16 I16. A clobbered.
+ig_prep:
+        sta ig_cc
+        M8
+        sta mp+5
+        sta mp+3
+        asl a
+        asl a
+        sta mp+2
+        asl a
+        asl a
+        sta mp+1
+        sta mp+4
+        ora mp+5
+        sta mp+6
+        lda mp+1
+        asl a
+        asl a
+        sta mp
+        ora mp+1
+        ora mp+2
+        ora mp+3
+        sta mp+7
+        M16
+        rts
+
+; Carry set when the colour (ig_cc) is past 3 and a line from ig_ylo to
+; ig_yhi (signed, ylo <= yhi; clipped to the screen here) is in 640.
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+ig_ccheck:
+        lda ig_cc
+        cmp #4
+        bcc @ok
+        lda ig_yhi
+        bmi @ok                 ; (all above the screen)
+        cmp #200
+        bcc @hi
+        lda #199
+        sta ig_yhi
+@hi:    lda ig_ylo
+        bpl @lo
+        lda #$0000
+@lo:    tax
+@l:     txa
+        cmp ig_yhi
+        beq @one
+        bcs @ok
+@one:   lda f:IG_SCB,x
+        bit #$0080
+        bne @bad
+        inx
+        bra @l
+@ok:    clc
+        rts
+@bad:   sec
+        rts
+
+; Plot (ig_x, ig_y) in ig_cc (ig_prep's forms), if it is on the screen.
+; Entry A16 I16; exit A16 I16. A, X, Y, ig_row clobbered.
+ig_put:
+        lda ig_y
+        cmp #200
+        bcs @x                  ; (a negative y too)
+        tax
+        asl a                   ; ig_row: line y, 160 bytes a line
+        asl a
+        asl a
+        asl a
+        asl a
+        pha
+        asl a
+        asl a
+        clc
+        adc 1,s
+        adc #IG_PIX & $FFFF
+        sta ig_row
+        pla
+        lda #^IG_PIX
+        sta ig_row+2
+        lda f:IG_SCB,x
+        bit #$0080
+        bne @w640
+        lda ig_x
+        cmp #320
+        bcs @x
+        lsr a
+        tay
+        M8
+        bcs @odd
+        lda [ig_row],y
+        and #$0F
+        ora mp+4
+        sta [ig_row],y
+        M16
+        rts
+@odd:   .a8                     ; (entered with M set: the bcs above)
+        lda [ig_row],y
+        and #$F0
+        ora mp+5
+        sta [ig_row],y
+        M16
+@x:     rts
+@w640:  lda ig_x
+        cmp #640
+        bcs @x
+        and #$0003
+        tax
+        lda ig_x
+        lsr a
+        lsr a
+        tay
+        M8
+        lda [ig_row],y
+        and ig_m640,x
+        ora mp,x
+        sta [ig_row],y
+        M16
+        rts
+ig_m640: .byte $3F, $CF, $F3, $FC
+
+; plot(x, y, c): ig_v = x, y, c. Carry set: a 640 line, c past 3.
+; Entry A16 I16; exit A16 I16. A, X, Y, the drawing's direct page clobbered.
+ig_plot:
+        lda f:ig_v
+        sta ig_x
+        lda f:ig_v+2
+        sta ig_y
+        sta ig_ylo
+        sta ig_yhi
+        lda f:ig_v+4
+        jsr ig_prep
+        jsr ig_ccheck
+        bcc @put
+        lda ig_x                ; a 640 line, c past 3: refused only if
+        cmp #640                ; the point is on it (off the screen is
+        bcs @off                ; ignored, whatever the colour)
+        sec
+        rts
+@off:   clc
+        rts
+@put:   jsr ig_put
+        clc
+@x:     rts
+
+; pixel(x, y): A = the colour at (x, y); carry set, off the screen.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+ig_pixel:
+        lda f:ig_v+2
+        cmp #200
+        bcs @off
+        tax
+        asl a
+        asl a
+        asl a
+        asl a
+        asl a
+        pha
+        asl a
+        asl a
+        clc
+        adc 1,s
+        sta 1,s                 ; 1,s: the line's first byte (from IG_PIX)
+        lda f:IG_SCB,x
+        bit #$0080
+        bne @w640
+        lda f:ig_v
+        cmp #320
+        bcs @off1
+        lsr a
+        php
+        clc
+        adc 2,s                 ; (past the P just pushed)
+        tax
+        lda f:IG_PIX,x
+        plp
+        bcs @lo
+        lsr a
+        lsr a
+        lsr a
+        lsr a
+@lo:    and #$000F
+        bra @r
+@w640:  lda f:ig_v
+        cmp #640
+        bcs @off1
+        lsr a
+        lsr a
+        clc
+        adc 1,s
+        tax
+        lda f:IG_PIX,x
+        and #$00FF
+        pha
+        lda f:ig_v
+        and #$0003
+        eor #$0003              ; pixel 3 is the low bits: shift 2 * (3 - p)
+        asl a
+        tax
+        pla
+@sh:    dex
+        bmi @m
+        lsr a
+        bra @sh
+@m:     and #$0003
+@r:     plx
+        clc
+        rts
+@off1:  pla
+@off:   sec
+        rts
+
+; line(x0, y0, x1, y1, c): ig_v = those. Bresenham's, both ends drawn,
+; each point clipped to its own line (the Rust reference in rom.rs is
+; the same steps). Carry set: refused (ig_ccheck), nothing drawn.
+; Entry A16 I16; exit A16 I16. A, X, Y, the drawing's direct page clobbered.
+ig_line:
+        jsr ig_args4            ; (ig_x, ig_y, ig_x1, ig_y1; the colour; the lines)
+        jsr ig_ccheck
+        bcc @go
+        rts
+@go:    ldx #$0001              ; dx = |x1 - x0|, sx
+        lda ig_x1
+        sec
+        sbc ig_x
+        bpl @dxp
+        eor #$FFFF
+        inc a
+        ldx #$FFFF
+@dxp:   sta ig_dx
+        stx ig_sx
+        ldx #$0001              ; dy = -|y1 - y0|, sy
+        lda ig_y1
+        sec
+        sbc ig_y
+        bmi @dyn
+        eor #$FFFF
+        inc a
+        bra @dys
+@dyn:   ldx #$FFFF
+@dys:   sta ig_dy
+        stx ig_sy
+        lda ig_dx
+        clc
+        adc ig_dy
+        sta ig_err
+@step:  jsr ig_put
+        lda ig_x
+        cmp ig_x1
+        bne @more
+        lda ig_y
+        cmp ig_y1
+        beq @done
+@more:  lda ig_err
+        asl a
+        sta ig_e2
+        sec                     ; e2 >= dy (signed)
+        sbc ig_dy
+        bvc @v1
+        eor #$8000
+@v1:    bmi @noy
+        lda ig_err
+        clc
+        adc ig_dy
+        sta ig_err
+        lda ig_x
+        clc
+        adc ig_sx
+        sta ig_x
+@noy:   lda ig_dx               ; e2 <= dx (signed)
+        sec
+        sbc ig_e2
+        bvc @v2
+        eor #$8000
+@v2:    bmi @step
+        lda ig_err
+        clc
+        adc ig_dx
+        sta ig_err
+        lda ig_y
+        clc
+        adc ig_sy
+        sta ig_y
+        bra @step
+@done:  clc
+        rts
+
+; ig_v's corners into ig_x, ig_y, ig_x1, ig_y1, the colour prepared, and
+; ig_ylo .. ig_yhi the lines between y0 and y1.
+; Entry A16 I16; exit A16 I16. A clobbered.
+ig_args4:
+        lda f:ig_v
+        sta ig_x
+        lda f:ig_v+2
+        sta ig_y
+        lda f:ig_v+4
+        sta ig_x1
+        lda f:ig_v+6
+        sta ig_y1
+        lda f:ig_v+8
+        jsr ig_prep
+        lda ig_y                ; (signed: both within -4096 .. 4095)
+        cmp ig_y1
+        bmi @lt
+        lda ig_y1
+        sta ig_ylo
+        lda ig_y
+        sta ig_yhi
+        rts
+@lt:    sta ig_ylo
+        lda ig_y1
+        sta ig_yhi
+        rts
+
+; The corners in order: ig_x <= ig_x1, ig_y <= ig_y1.
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+ig_order:
+        lda ig_x
+        cmp ig_x1
+        bmi @y
+        ldx ig_x1
+        sta ig_x1
+        stx ig_x
+@y:     lda ig_y
+        cmp ig_y1
+        bmi @x
+        ldx ig_y1
+        sta ig_y1
+        stx ig_y
+@x:     rts
+
+; fill(x0, y0, x1, y1, c): every point between the corners, inclusive,
+; clipped line by line. Carry set: refused, nothing drawn.
+; Entry A16 I16; exit A16 I16. A, X, Y, the drawing's direct page clobbered.
+ig_fill:
+        jsr ig_args4
+        jsr ig_ccheck
+        bcc @go
+        rts
+@go:    jsr ig_order
+        lda ig_x                ; (the span's own ends: mp is the colour)
+        sta ig_dx
+        lda ig_x1
+        sta ig_sx
+        lda ig_y
+        bpl @y0
+        lda #$0000
+@y0:    sta ig_y
+@row:   lda ig_y
+        cmp #200
+        bcs @done
+        cmp ig_y1
+        beq @one
+        bpl @done
+@one:   jsr ig_span             ; (ig_dx .. ig_sx in line ig_y)
+        inc ig_y
+        bra @row
+@done:  clc
+        rts
+
+; rect(x0, y0, x1, y1, c): the outline, corners inclusive, clipped.
+; Carry set: refused, nothing drawn.
+; Entry A16 I16; exit A16 I16. A, X, Y, the drawing's direct page clobbered.
+ig_rect:
+        jsr ig_args4
+        jsr ig_ccheck
+        bcc @go
+        rts
+@go:    jsr ig_order
+        lda ig_x
+        sta ig_dx
+        lda ig_x1
+        sta ig_sx
+        lda ig_y1               ; (the bottom, then the top: ig_y moves)
+        sta ig_dy
+        lda ig_y
+        sta ig_err
+        jsr ig_span             ; the top
+        lda ig_dy
+        sta ig_y
+        jsr ig_span             ; the bottom
+        lda ig_err              ; the sides, between
+        sta ig_y
+@side:  inc ig_y
+        lda ig_y
+        cmp ig_dy
+        bpl @done
+        lda ig_dx
+        sta ig_x
+        jsr ig_put
+        lda ig_sx
+        sta ig_x
+        jsr ig_put
+        bra @side
+@done:  clc
+        rts
+
+; The span ig_dx .. ig_sx (ig_dx <= ig_sx) of line ig_y in ig_cc,
+; clipped to the line's mode: its ragged ends a pixel at a time, the
+; bytes between at once (ig_bytes). Nothing off the screen.
+; Entry A16 I16; exit A16 I16. A, X, Y, ig_x, ig_x1, ig_sy, ig_e2, ig_fw,
+; ig_row clobbered.
+ig_span:
+        lda ig_y
+        cmp #200
+        bcc @in
+        rts
+@in:    tax
+        stz ig_sy               ; ig_sy: 0 the line is 320's, 1 640's
+        lda #320
+        sta ig_x1
+        lda f:IG_SCB,x
+        bit #$0080
+        beq @w
+        inc ig_sy
+        asl ig_x1
+@w:     lda ig_sx               ; last = min(sx, width - 1)
+        cmp ig_x1
+        bmi @last
+        lda ig_x1
+        dec a
+@last:  sta ig_x1
+        lda ig_dx               ; first = max(dx, 0)
+        bpl @first
+        lda #$0000
+@first: sta ig_x
+        cmp ig_x1
+        beq @go
+        bmi @go
+        rts                     ; (none of it on the line)
+@go:    lda ig_sy
+        bne @l640
+        lda ig_x                ; 320: an odd first pixel alone,
+        lsr a
+        bcc @e
+        jsr ig_put
+        inc ig_x
+        lda ig_x
+        cmp ig_x1
+        beq @e
+        bpl @x
+@e:     lda ig_x1               ; and an even last one
+        lsr a
+        bcs @mid320
+        lda ig_x
+        pha
+        lda ig_x1
+        sta ig_x
+        jsr ig_put
+        pla
+        sta ig_x
+        dec ig_x1
+        lda ig_x
+        cmp ig_x1
+        beq @mid320
+        bpl @x
+@mid320:
+        lda mp+6
+        bra @bytes
+@l640:  lda ig_x                ; 640: pixels to a byte's first,
+        bit #$0003
+        beq @f4
+        jsr ig_put
+        inc ig_x
+        lda ig_x
+        cmp ig_x1
+        beq @l640
+        bmi @l640
+        rts
+@f4:    lda ig_x1               ; and back from a byte's last
+        and #$0003
+        cmp #$0003
+        beq @mid640
+        lda ig_x
+        pha
+        lda ig_x1
+        sta ig_x
+        jsr ig_put
+        pla
+        sta ig_x
+        dec ig_x1
+        lda ig_x
+        cmp ig_x1
+        beq @f4
+        bmi @f4
+@x:     rts
+@mid640:
+        lda mp+7
+@bytes: and #$00FF              ; the byte, twice
+        sta ig_fw
+        xba
+        ora ig_fw
+        sta ig_fw
+        lda ig_x1               ; Y: (last - first + 1) >> (1 + ig_sy)
+        sec
+        sbc ig_x
+        inc a
+        lsr a
+        ldx ig_sy
+        beq @c
+        lsr a
+@c:     tay
+        lda ig_x                ; X: the line's start + first >> (1 + ig_sy)
+        lsr a
+        ldx ig_sy
+        beq @f
+        lsr a
+@f:     sta ig_e2
+        lda ig_y
+        asl a
+        asl a
+        asl a
+        asl a
+        asl a
+        pha
+        asl a
+        asl a
+        clc
+        adc 1,s
+        adc ig_e2
+        tax
+        pla
+        jmp ig_bytes
+
+; Y bytes of ig_fw from IG_PIX + X: a byte to a word's start, then words
+; (eight a pass where it can), then a last byte.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+ig_bytes:
+        cpy #$0000
+        beq @x
+        txa
+        lsr a
+        bcc @w8
+        lda ig_fw
+        M8
+        sta f:IG_PIX,x
+        M16
+        inx
+        dey
+@w8:    cpy #16
+        bcc @w2
+        lda ig_fw
+        sta f:IG_PIX,x
+        sta f:IG_PIX+2,x
+        sta f:IG_PIX+4,x
+        sta f:IG_PIX+6,x
+        sta f:IG_PIX+8,x
+        sta f:IG_PIX+10,x
+        sta f:IG_PIX+12,x
+        sta f:IG_PIX+14,x
+        txa
+        clc
+        adc #16
+        tax
+        tya
+        sec
+        sbc #16
+        tay
+        bra @w8
+@w2:    cpy #2
+        bcc @w1
+        lda ig_fw
+        sta f:IG_PIX,x
+        inx
+        inx
+        dey
+        dey
+        bra @w2
+@w1:    cpy #$0000
+        beq @x
+        lda ig_fw
+        M8
+        sta f:IG_PIX,x
+        M16
+@x:     rts
 
         .assert * <= $FFC100, "iigs.s runs into the slots' firmware space ($FF:C100, #3)"
