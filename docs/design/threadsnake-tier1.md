@@ -4154,6 +4154,100 @@ files. The exception is the ImportError path, which the oracle can see.
 - Pythia's reference is within 8,000 bytes and names every public
   `iigs` call.
 
+### T7. The 3.5" drive, volumes, and writing
+
+**Decided before the plan (Maddy, 2026-10-16).**
+- **T7 adds writing.** "Writing to disk" leaves the out-of-scope list.
+  Tier 2 will ship a runtime on a disk, so programs can run on a stock-ROM
+  IIgs. That makes every byte T7 writes a public format: valid ProDOS that
+  ProDOS 8 and GS/OS read without complaint.
+- **Programs are saved as source, with a compiled cache beside it**
+  ("both"):
+  - The source `.py` is the record.
+  - The cache is disposable, as CPython's `__pycache__` is. It carries
+    a magic number, TS_BC_VERSION, and the source's length and checksum.
+  - A loader that finds any mismatch, or any doubt, compiles the source
+    and ignores the cache.
+  - This narrows the T6a one-way door instead of opening it. Bytecode
+    may now sit on a disk, but nothing may *depend* on it: deleting
+    every cache file never changes what a program does, only how fast
+    it loads.
+- **The write API** is CPython's `open(path, 'w' | 'a')`, with `write`,
+  `close`, `with` and `flush`, so the oracle can check it, plus a REPL
+  `save(name)` that writes the program buffer `run()` compiles.
+- **Volumes:** `/` is the boot drive, and `/VOLNAME/...` reaches any
+  mounted disk by its ProDOS volume name, as ProDOS does. `sys.path` is
+  `['/']` and then each other online volume.
+- **Audit:** the write path is data at rest, so after T7b's units the
+  close adds `/audit`: an adversarial pass over power loss mid-write, a
+  full disk, KILL mid-write, corrupt bitmaps and directories, and
+  crafted cache files.
+
+**What T7 builds on.** T6a's ProDOS reader is layered: directories,
+paths, files, PYNAMES, `import` and `open()` all reach the disk through
+one routine, the bridge's `rdblk` (one 512-byte block into PD_BUF).
+`honeycrisp-disk --800k` already makes 800K images. The emulator's
+`src/iwm.rs` and `src/drive35.rs` model both drives, writes included:
+nibble-level, with write-protect sense and dirty tracks (`--writeback`).
+
+#### T7a: read the 3.5" drive; volumes
+
+| Unit | Builds | RED pin |
+|---|---|---|
+| T7a-0 | measure: the banks (`$FF` below `$C100` has about 32K free after iigs), boot, the bench; pins on src/drive35.rs's protocol as the ROM will use it | the protocol pins, against the model |
+| U1 | 3.5" control: `$C031` drive select, the CA0-CA2/SEL/LSTRB command strobes, status reads (disk in, motor, track 0, write-protect) | each status line, read through the ROM |
+| U2 | seek: 80 tracks, 2 sides; the zones' sectors a track (12 down to 8) | a seek to every zone's first track and back to 0 |
+| U3 | a sector read: the 3.5" address field (track, sector, side, format) and the 524-byte data field (12 tag bytes and 512 data) with its three-byte checksum, through a bounded search | a sector of every zone, byte for byte against the image |
+| U4 | `rdblk` dispatches by volume: 1,600 blocks with 2:1 interleave on 800K, slot 6 as before; volume names, `/` as the boot drive, `/VOLNAME/`, and `sys.path` | `import` and `open()` from both drives at once, by name |
+| U5 | milestone: a large library imported from an 800K disk; KILL and Ctrl-C mid-read bounded as T6a's are; torture | the library matches CPython |
+
+**What carries over from T6a, as rules:**
+- **No read may ever write.** The 3.5" protocol has more strobes that act
+  (eject, motor, head), so every LSTRB command the ROM can issue is
+  listed. A pin asserts that no list-external command is ever strobed
+  during a read session, and that the image is unchanged after every
+  read test.
+- Every walk over the disk's own pointers is bounded. The motor is off
+  after every session.
+
+#### T7b: writing, save(), and the compiled cache
+
+| Unit | Builds | RED pin |
+|---|---|---|
+| U6 | `wrblk` on both drives: GCR encode, the IWM's write mode (Q6/Q7) and its handshake, write-protect refused before the first write, and every block read back after writing | a block written and read back on each drive; a protected disk raises, with the image unchanged |
+| U7 | the ProDOS write layer: the volume bitmap (allocate and free), create a file entry, seedling to sapling to tree growth, eof, the ProDOS date and time from the battery clock, a directory that grows a block, and PYNAMES kept in step | an image the host's ProDOS reader (`src/prodos.rs`) and a GS/OS boot both accept, file for file |
+| U8 | `open(path, 'w' / 'a')`, `write`, `flush`, `close`, `with`; ProDOS type TXT for `.py` and data files | oracle programs that write, then read back |
+| U9 | `save(name)` at the REPL: the program buffer to `NAME.PY` | a save, a reset, then `import` and `run` |
+| U10 | the compiled cache: its format (header, the names it uses as strings, the constants and code objects, relinked at load), written on import beside the source, and validated on load (any mismatch compiles the source) | a cache used; a stale, truncated, corrupt or crafted cache ignored, with the same output |
+| U11 | milestone: write a program on the machine, `save()` it, reset, load it from the cache; torture; then `/audit` | the whole cycle, on both drives |
+
+**Crash consistency is part of the format.** Every operation orders its
+writes so that power lost between any two of them leaves a disk
+ProDOS reads without error:
+1. data blocks;
+2. index blocks;
+3. the directory entry (eof, size, blocks used);
+4. the bitmap last.
+
+A loss can leak blocks, which a later bitmap check can free, but can
+never leave a file pointing at a free block. U7 pins it by cutting
+power at every write of a create and of an append, then reading the
+image with `src/prodos.rs`.
+
+**The cache's rules:**
+- It is never a trust boundary. A crafted cache can hold any bytecode,
+  so the loader checks its structure (counts, offsets and name indices
+  in range, jump targets inside the code) before running any of it.
+  `/audit` tries to break that.
+- Where it lives (a sibling `NAME.PYC`, or a cache directory) is U10's
+  call, by measurement against ProDOS's 15-character names and
+  PYNAMES.
+
+**Estimate:** T7a has 6 units, about 4-6 hours of team time. T7b has 6
+units plus the audit, about 8-12 hours. The risks are the write
+protocol's timing on the emulator, crash ordering, and the cache's
+validation.
+
 ### Host tool
 
 `src/bin/honeycrisp-disk.rs`: builds a ProDOS `.po` image (140 KB or 800 KB)
@@ -4381,7 +4475,8 @@ Per slice, the RED test that starts it, and its acceptance:
   libraries use a float somewhere, so after T6 floats may be the most
   valuable next step.
 - **Out of scope for Tier 1:**
-  - bytecode files on disk (the deliberate one-way door)
+  - bytecode files on disk as anything but a disposable cache (T7: a
+    cache may sit beside the source, but nothing may depend on it)
   - floats and big integers
   - `async`
   - the `re` module, in ROM, in any tier (Maddy, 2026-10-14). CPython's
@@ -4390,6 +4485,5 @@ Per slice, the RED test that starts it, and its acceptance:
     findall, sub, split) can come later as a pure-Python library on disk,
     imported through T6a, at no ROM cost and with a deviation line for
     what it leaves out.
-  - writing to disk
   - an on-machine editor
   - 80 columns (still wanted, still separate)
