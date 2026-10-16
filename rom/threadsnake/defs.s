@@ -78,16 +78,6 @@ ig_i       = ig_pr + 2
 ig_c       = ig_i + 2       ; a truth parameter's cell (4; ig_v holds IG_CELL)
 IG_CELL    = $8000
 ig_kwl     = ig_c + 4       ; ig_args: the native's keyword list ($FE, for kw_only)
-IGM_XY     = 0              ; the iigs messages, by number (modules.s ig_msgs)
-IGM_OFF    = 2
-IGM_MODE   = 4
-IGM_PAL    = 6
-IGM_ENT    = 8
-IGM_RGB    = 10
-IGM_LINE   = 12
-IGM_BYTE   = 14
-IGM_C16    = 16
-IGM_C4     = 18
 IG_END     = ig_kwl + 2
 ; The name lines (modules.s, U3c): a site's miss asks them before the
 ; dict, so a name another site found costs no hash and no probe. GLL_N

@@ -612,7 +612,8 @@ s_more: .byte "... ",0
 ; the number in err_b (a message with \6 has no \3), \7 = repr(err_b),
 ; \8 = the name with index err_n. (A message in $FC, #13: through
 ; ts_raise_fc_l, seam.s, which says so in ts_mbank; one in $FD, an
-; ed_*, through ts_raise_fd_l, T6a-0.)
+; ed_*, through ts_raise_fd_l, T6a-0; one in $FF, an ef_*, through
+; ts_raise_ff_l, T6b U3b.)
 ; Entry A16 I16 (I16 needed: X is the message). Never returns.
 ts_raise:
         MX16
@@ -663,6 +664,8 @@ ts_raise_m:
         beq @lfe
         cmp #$00FD
         beq @lfd
+        cmp #$00FF
+        beq @lff
         bra @lfc
 @lfe:   lda a:0,x
         and #$00FF
@@ -694,6 +697,16 @@ ts_raise_m:
 @cfd:   jsr ts_putc
 @nfd:   inx
         bra @lfd
+@lff:   lda f:$FF0000,x
+        and #$00FF
+        beq @end
+        cmp #9
+        bcs @cff
+        jsr @sub
+        bra @nff
+@cff:   jsr ts_putc
+@nff:   inx
+        bra @lff
 @end:   jmp ts_err_end
 @sub:   phx
         asl a

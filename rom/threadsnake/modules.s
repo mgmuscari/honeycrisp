@@ -2098,9 +2098,8 @@ ig_textmode:
         rts
 
 ; The natives' routines are iigs.s's ($FF), argument checks and all
-; (mailbox #18): $FE keeps each one's dispatch entry, a THUNK, and the
-; messages they raise (ts_raise reads $FE), and shr's keyword list (kw_only
-; reads $FE).
+; (mailbox #18), their messages too (ef_*, U3b): $FE keeps each one's
+; dispatch entry, a THUNK, and shr's keyword list (kw_only reads $FE).
         THUNK bi_text, igb_text_l
         THUNK bi_shr, igb_shr_l
         THUNK bi_palette, igb_palette_l
@@ -2112,25 +2111,5 @@ ig_textmode:
         THUNK bi_rect, igb_rect_l
         THUNK bi_fill, igb_fill_l
 ig_kwshr: .word MT_FIRST+J_MODE, MT_FIRST+J_CLEAR, 0
+ig_kwnone: .word 0
 
-; Raise iigs message X (IGM_*), from $FF (iigs.s ig_args: its specs name a
-; message by number). Never returns.
-ig_raise_l:
-        lda f:ig_msgs,x
-        tax
-        jmp ts_raise
-ig_msgs: .word e_igxy & $FFFF, e_igoff & $FFFF, e_igmode & $FFFF, e_igpal & $FFFF
-        .word e_igent & $FFFF, e_igrgb & $FFFF, e_igline & $FFFF, e_igbyte & $FFFF
-        .word e_igc16 & $FFFF, e_igc4 & $FFFF
-
-e_igxy: .byte "ValueError: coordinate must be in range(-4096, 4096)",0
-e_igoff: .byte "ValueError: pixel is off the screen",0
-e_igmulti: .byte "TypeError: ",1,"() got multiple values for argument '",8,"'",0
-e_igmode: .byte "ValueError: mode must be 320 or 640",0
-e_igpal: .byte "ValueError: palette must be in range(0, 16)",0
-e_igent: .byte "ValueError: entry must be in range(0, 16)",0
-e_igrgb: .byte "ValueError: color must be in range(0, 0x1000)",0
-e_igline: .byte "ValueError: line must be in range(0, 200)",0
-e_igbyte: .byte "ValueError: byte must be in range(0, 256)",0
-e_igc16: .byte "ValueError: color must be in range(0, 16)",0
-e_igc4: .byte "ValueError: color must be in range(0, 4)",0

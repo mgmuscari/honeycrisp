@@ -1,8 +1,9 @@
 ; =====================================================================
 ; The iigs module (T6b): the machine's own calls, flat functions in
 ; Applesoft's spirit. Bank $FF below $C100, after prodos.s; its routines
-; run with DBR = $FF, entered from $FE's half (modules.s bi_text and
-; the rest, which check the arguments) through the LONG veneers here.
+; run with DBR = $FF, entered from $FE's THUNKs (modules.s bi_text and the
+; rest) through the LONG veneers here. The arguments are checked here,
+; and the messages are here too (ef_*: ts_raise_ff_l reads them).
 ;
 ; Each native is a builtin named <text> (defs.s IG_N, objects.s ig_names), which no
 ; program can spell; the module's source binds each under its public
@@ -53,17 +54,18 @@ ig_p640: .word $0000, $000F, $0F70, $0FFF, $0000, $000F, $0F70, $0FFF
 ; ---- the natives' entries: their arguments, then the work ---------------
 ; Each is a builtin's routine (bi_args, bi_argc, err_name: the native), entered
 ; from its $FE THUNK through the LONG veneer above, DBR = $FF. It returns r0;
-; an error leaves through $FE's ts_raise (a long jump: it never comes back).
+; an error leaves through ts_raise_ff_l (its message is $FF's: an ef_*;
+; a long jump, it never comes back).
 
 ; The arguments at X's spec into ig_v by position: positional first, then a
 ; keyword (bi_kwok) named in the spec, else the default. An int is read off
 ; its cell here (n << 1 | 1); a bool or anything else goes to $FE's bi_int
 ; (its TypeError). Spec: .word n, required, 1 when it takes keywords (their
-; list in ig_kwl, $FE's, for kw_only), then per parameter IGP_SIZE bytes: its name (a name
-; index; 0: positional only), its default, lo, hi (an int in lo .. hi-1;
+; list in ig_kwl, $FE's, set by the native, for kw_only; cleared after each
+; use, so a native that sets none takes none), then per parameter IGP_SIZE
+; bytes: its name (a name index; 0: positional only), its default, lo, hi (an int in lo .. hi-1;
 ; hi 0: a truth value, IG_CELL with its cell in ig_c, for the native to
-; take; IGK_*: a coordinate), the ValueError's message (IGM_*: $FE's
-; ig_msgs, as the bank lint has it: no $FE label in $FF's data).
+; take; IGK_*: a coordinate), the ValueError's message (an ef_*, here).
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 IGP_NAME   = 0
 IGP_DEF    = 2
@@ -93,8 +95,12 @@ ig_args:
         jsl bi_nargs_l
 @n:     lda f:bi_kwc
         beq @go
-        lda f:ig_kwl            ; (the list: the native's, in $FE)
-        tax
+        lda f:ig_kwl            ; (the list: the native's, in $FE; none
+        bne @kl                 ; set, so none taken: #24)
+        lda #ig_kwnone & $FFFF
+@kl:    tax
+        lda #$0000              ; (used once: the next native sets its own)
+        sta f:ig_kwl
         jsl kw_only_l
 @go:    lda f:ig_spec
         clc
@@ -123,8 +129,8 @@ ig_args:
         tax
         lda a:IGP_NAME,x
         sta err_n
-        ldx #e_igmulti & $FFFF
-        jml ts_raise_l
+        ldx #ef_igmulti & $FFFF
+        jml ts_raise_ff_l
 @pos:   lda f:ig_i
         cmp bi_argc
         bcc @take
@@ -204,7 +210,7 @@ ig_args:
         tax
         lda a:IGP_MSG,x
         tax
-        jml ig_raise_l
+        jml ts_raise_ff_l
 @truth: lda t0                  ; a truth: the cell, for the native to take
         sta f:ig_c              ; (ts_truth can reach an instance's
         lda t0+2                ; __bool__: NOPL argument truth)
@@ -237,8 +243,8 @@ ig_none:
 ; Else r0 = None.
 ig_c4:  bcs @c4
         jmp ig_none
-@c4:    ldx #e_igc4 & $FFFF
-        jml ts_raise_l
+@c4:    ldx #ef_igc4 & $FFFF
+        jml ts_raise_ff_l
 
 ; text(): back to 40-column text.
 igb_text:
@@ -270,12 +276,12 @@ igb_shr:
         beq @ok
         cmp #640
         beq @ok
-        ldx #e_igmode & $FFFF
-        jml ts_raise_l
+        ldx #ef_igmode & $FFFF
+        jml ts_raise_ff_l
 @ok:    jsr ig_shr
         jmp ig_none
 ig_sshr: .word 2, 0, 1
-        .word MT_FIRST+J_MODE, 320, 320, 641, IGM_MODE
+        .word MT_FIRST+J_MODE, 320, 320, 641, ef_igmode & $FFFF
         .word MT_FIRST+J_CLEAR, 1, 0, 0, 0
 
 ; palette(n, i, rgb): palette n's entry i.
@@ -285,9 +291,9 @@ igb_palette:
         jsr ig_palette
         jmp ig_none
 ig_spal: .word 3, 3, 0
-        .word 0, 0, 0, 16, IGM_PAL
-        .word 0, 0, 0, 16, IGM_ENT
-        .word 0, 0, 0, $1000, IGM_RGB
+        .word 0, 0, 0, 16, ef_igpal & $FFFF
+        .word 0, 0, 0, 16, ef_igent & $FFFF
+        .word 0, 0, 0, $1000, ef_igrgb & $FFFF
 
 ; scb(y, v): scan line y's control byte.
 igb_scb:
@@ -296,8 +302,8 @@ igb_scb:
         jsr ig_scb
         jmp ig_none
 ig_sscb: .word 2, 2, 0
-        .word 0, 0, 0, 200, IGM_LINE
-        .word 0, 0, 0, 256, IGM_BYTE
+        .word 0, 0, 0, 200, ef_igline & $FFFF
+        .word 0, 0, 0, 256, ef_igbyte & $FFFF
 
 ; clear(c=0): every pixel to c, which every line's mode must hold (a 640
 ; line: 0-3), checked before a byte is written (mailbox #3, Root 1).
@@ -307,7 +313,7 @@ igb_clear:
         jsr ig_clear
         jmp ig_c4
 ig_sclr: .word 1, 0, 0
-        .word 0, 0, 0, 16, IGM_C16
+        .word 0, 0, 0, 16, ef_igc16 & $FFFF
 
 ; plot(x, y, c): one pixel; off the screen it does nothing. Three ints
 ; 0-32767, the colour 0-15, the common way, are read straight off their
@@ -348,7 +354,7 @@ igb_plot:
 ig_splot: .word 3, 3, 0
         .word 0, 0, 0, IGK_ANY, 0
         .word 0, 0, 0, IGK_ANY, 0
-        .word 0, 0, 0, 16, IGM_C16
+        .word 0, 0, 0, 16, ef_igc16 & $FFFF
 
 ; line(x0, y0, x1, y1, c), rect(...), fill(...): clipped to each line's
 ; mode; the colour checked against every line they touch first.
@@ -368,11 +374,11 @@ igb_fill:
         jsr ig_fill
         jmp ig_c4
 ig_sbox: .word 5, 5, 0
-        .word 0, 0, 0, IGK_XYR, IGM_XY
-        .word 0, 0, 0, IGK_XYR, IGM_XY
-        .word 0, 0, 0, IGK_XYR, IGM_XY
-        .word 0, 0, 0, IGK_XYR, IGM_XY
-        .word 0, 0, 0, 16, IGM_C16
+        .word 0, 0, 0, IGK_XYR, ef_igxy & $FFFF
+        .word 0, 0, 0, IGK_XYR, ef_igxy & $FFFF
+        .word 0, 0, 0, IGK_XYR, ef_igxy & $FFFF
+        .word 0, 0, 0, IGK_XYR, ef_igxy & $FFFF
+        .word 0, 0, 0, 16, ef_igc16 & $FFFF
 
 ; pixel(x, y): the colour there (an int); off the screen, ValueError.
 igb_pixel:
@@ -385,8 +391,8 @@ igb_pixel:
         sta r0
         stz r0+2
         rts
-@off:   ldx #e_igoff & $FFFF
-        jml ts_raise_l
+@off:   ldx #ef_igoff & $FFFF
+        jml ts_raise_ff_l
 ig_spix: .word 2, 2, 0
         .word 0, 0, 0, IGK_ANY, 0
         .word 0, 0, 0, IGK_ANY, 0
@@ -719,16 +725,9 @@ ig_plot:
         sta ig_yhi
         lda f:ig_v+4
         jsr ig_prep
-        jsr ig_ccheck
-        bcc @put
-        lda ig_x                ; a 640 line, c past 3: refused only if
-        cmp #640                ; the point is on it (off the screen is
-        bcs @off                ; ignored, whatever the colour)
-        sec
-        rts
-@off:   clc
-        rts
-@put:   jsr ig_put
+        jsr ig_ccheck           ; (one rule, #25: a 640 line at y refuses
+        bcs @x                  ; c past 3, whatever x is)
+        jsr ig_put
         clc
 @x:     rts
 
@@ -1162,5 +1161,18 @@ ig_bytes:
         sta f:IG_PIX,x
         M16
 @x:     rts
+
+; The messages (U3b): read in $FF by ts_raise_ff_l (repl.s).
+ef_igxy: .byte "ValueError: coordinate must be in range(-4096, 4096)",0
+ef_igoff: .byte "ValueError: pixel is off the screen",0
+ef_igmulti: .byte "TypeError: ",1,"() got multiple values for argument '",8,"'",0
+ef_igmode: .byte "ValueError: mode must be 320 or 640",0
+ef_igpal: .byte "ValueError: palette must be in range(0, 16)",0
+ef_igent: .byte "ValueError: entry must be in range(0, 16)",0
+ef_igrgb: .byte "ValueError: color must be in range(0, 0x1000)",0
+ef_igline: .byte "ValueError: line must be in range(0, 200)",0
+ef_igbyte: .byte "ValueError: byte must be in range(0, 256)",0
+ef_igc16: .byte "ValueError: color must be in range(0, 16)",0
+ef_igc4: .byte "ValueError: color must be in range(0, 4)",0
 
         .assert * <= $FFC100, "iigs.s runs into the slots' firmware space ($FF:C100, #3)"

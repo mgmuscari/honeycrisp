@@ -686,6 +686,11 @@ section.) So far:
   `plot` and `pixel` take any int; off the screen is ignored, or
   `pixel`'s ValueError. Pinned in `src/rom.rs`
   (`iigs_line_rect_fill_match_the_reference`).
+- A colour past 3 is refused (ValueError) when any on-screen line in a
+  call's y range is a 640 line, whatever x is: `plot(-5, 5, 7)` with
+  line 5 in 640 raises, as `fill(-100, 0, -50, 10, 7)` does. A call
+  whose rows are all off the screen draws nothing and raises nothing
+  (mailbox #25). Pinned in `iigs_plot_and_pixel`.
 - `shr()`'s `clear` with an instance whose class has `__bool__` is the
   (NOPL argument truth) SystemError above.
 

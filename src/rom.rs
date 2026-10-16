@@ -304,6 +304,34 @@ mod tests {
         assert!(bad.iter().any(|b| b.contains("ed_yieldgen") && b.contains("wrong bank")), "{bad:?}");
     }
 
+    /// T6b U3b (mailbox #22, lead): iigs.s's messages live in $FF (ef_*),
+    /// read only through ts_raise_ff_l; one raised through $FE's reader is
+    /// caught, and so is an ef_ message outside $FF.
+    #[test]
+    fn an_ff_message_is_read_from_ff() {
+        let mutate = |from: &str, to: &str| {
+            let files: Vec<(&str, String)> = FILES.iter().map(|(n, t)| {
+                let t = if *n == "threadsnake/iigs.s" {
+                    assert!(t.contains(from), "{from:?} moved");
+                    t.replacen(from, to, 1)
+                } else {
+                    t.to_string()
+                };
+                (*n, t)
+            }).collect();
+            let refs: Vec<(&str, &str)> = files.iter().map(|(n, t)| (*n, t.as_str())).collect();
+            bank_lint(&refs)
+        };
+        let bad = mutate("@off:   ldx #ef_igoff & $FFFF\n        jml ts_raise_ff_l", "@off:   ldx #ef_igoff & $FFFF\n        jml ts_raise_l");
+        assert!(bad.iter().any(|b| b.contains("ef_igoff") && b.contains("wrong bank")), "{bad:?}");
+        let bad = mutate("@off:   ldx #ef_igoff & $FFFF\n        jml ts_raise_ff_l", "@off:   ldx #e_keyerror & $FFFF\n        jml ts_raise_ff_l");
+        assert!(bad.iter().any(|b| b.contains("e_keyerror") && b.contains("wrong bank")), "{bad:?}");
+        assert!(bank_lint(FILES).is_empty());
+        let img = assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF).unwrap();
+        assert!(img.symbols.iter().filter(|(k, _)| k.starts_with("e_ig")).count() == 0, "no iigs message left in $FE");
+        assert!(img.symbols.iter().filter(|(k, _)| k.starts_with("ef_")).all(|(_, &v)| v >> 16 == 0xFF));
+    }
+
     /// T6a-0: the compiler's yield messages, moved to $FD (ed_*), print
     /// whole through ts_raise_fd_l (the oracle compares a SyntaxError by
     /// its type only, so this is their text's pin).
@@ -352,7 +380,8 @@ mod tests {
             let mut bank = None;
             // (#13) the last immediate X got: an ec_* message is $FC's, read
             // only by ts_raise_fc_l and ts_puts_fc; an ed_* $FD's, read only
-            // by ts_raise_fd_l; an e_* (or s_*) is $FE's, read by the rest
+            // by ts_raise_fd_l; an ef_* $FF's, by ts_raise_ff_l (T6b U3b);
+            // an e_* (or s_*) is $FE's, read by the rest
             let mut last_x = String::new();
             for (n, raw) in text.lines().enumerate() {
                 let code = raw.split(';').next().unwrap().trim();
@@ -378,10 +407,16 @@ mod tests {
                 if ["jml", "jsl", "jmp", "jsr"].contains(&mn.as_str()) {
                     let fc_reader = ["ts_raise_fc_l", "ts_raise_fc", "ts_puts_fc"].contains(&operand);
                     let fd_reader = operand == "ts_raise_fd_l";
+                    let ff_reader = operand == "ts_raise_ff_l";
                     let fe_reader = ["ts_raise_l", "ts_raise", "ts_puts_l", "ts_puts"].contains(&operand);
                     let ec = last_x.starts_with("ec_");
                     let ed = last_x.starts_with("ed_");
-                    if (fc_reader && !ec) || (fd_reader && !ed) || (fe_reader && (ec || ed)) {
+                    let ef = last_x.starts_with("ef_");
+                    // (T6b U3b: iigs.s's ig_args raises a spec's message
+                    // with tax, X unseen here: an empty last_x passes for
+                    // $FF's reader, and the specs' .words are checked below)
+                    if (fc_reader && !ec) || (fd_reader && !ed) || (ff_reader && !ef && !last_x.is_empty())
+                        || (fe_reader && (ec || ed || ef)) {
                         bad.push(format!("{name}:{}: {}  (the message {last_x} read from the wrong bank)", n + 1, raw.trim()));
                     }
                     last_x.clear();
@@ -396,6 +431,12 @@ mod tests {
                     let id: String = msg.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
                     if label_bank(&id) != Some(0xFD) {
                         bad.push(format!("{name}:{}: {}  (an ed_ message is $FD's)", n + 1, raw.trim()));
+                    }
+                }
+                if let Some(msg) = operand.strip_prefix('#').filter(|o| o.starts_with("ef_")) {
+                    let id: String = msg.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                    if label_bank(&id) != Some(0xFF) {
+                        bad.push(format!("{name}:{}: {}  (an ef_ message is $FF's)", n + 1, raw.trim()));
                     }
                 }
                 // ts_raise reads its message from $FE, whoever raises.
@@ -1746,13 +1787,18 @@ mod tests {
             assert_eq!((e1(&r, 0x20A0), e1(&r, 0x20A0 + 159)), (0b11_00_01_00, 0b00_00_00_10));
             assert_eq!(ex(&mut r, "print(iigs.pixel(0, 0), iigs.pixel(1, 0), iigs.pixel(319, 0), iigs.pixel(639, 1), iigs.pixel(2, 1))"), "5 7 15 2 1\n");
             let before: Vec<u8> = r.m.sys.mem.slow[0x1_0000..0x2_0000].to_vec();
-            assert_eq!(ex(&mut r, "for p in [(-1, 0), (320, 0), (0, -1), (0, 200), (640, 1), (-5, 1), (10**6, 3), (3, -10**6)]:\n    iigs.plot(p[0], p[1], 9)\n"), "");
+            assert_eq!(ex(&mut r, "for p in [(-1, 0), (320, 0), (0, -1), (0, 200), (640, 1), (-5, 1), (10**6, 3), (3, -10**6)]:\n    iigs.plot(p[0], p[1], 3)\n"), "");
+            assert_eq!(ex(&mut r, "for p in [(-1, 0), (320, 0), (0, -1), (0, 200), (10**6, 3), (3, -10**6)]:\n    iigs.plot(p[0], p[1], 9)\n"), "");
             assert!(r.m.sys.mem.slow[0x1_0000..0x2_0000] == before[..], "an off-screen plot wrote nothing in $E1");
             for (line, err) in [
                 ("iigs.pixel(320, 0)", "ValueError: pixel is off the screen"),
                 ("iigs.pixel(0, 200)", "ValueError: pixel is off the screen"),
                 ("iigs.pixel(-1, 1)", "ValueError: pixel is off the screen"),
                 ("iigs.plot(0, 1, 4)", "ValueError: color must be in range(0, 4)"),
+                // one rule (#25): a 640 row in y refuses, whatever x is
+                ("iigs.plot(-5, 1, 7)", "ValueError: color must be in range(0, 4)"),
+                ("iigs.plot(640, 1, 7)", "ValueError: color must be in range(0, 4)"),
+                ("iigs.fill(-100, 0, -50, 10, 7)", "ValueError: color must be in range(0, 4)"),
                 ("iigs.plot(0, 0, 16)", "ValueError: color must be in range(0, 16)"),
                 ("iigs.plot(0, 'a', 1)", "TypeError: 'str' object cannot be interpreted as an integer"),
             ] {
@@ -1761,6 +1807,21 @@ mod tests {
             }
             assert_eq!(e1(&r, 0x20A0), 0b11_00_01_00, "the refused plot wrote nothing");
         }
+    }
+
+    /// T6b U3b (#24, #25): ig_args clears its keyword list after each use,
+    /// so a native given keywords (bi_kwok) without a list of its own
+    /// refuses them. Probed on a ROM where palette takes keywords.
+    #[test]
+    fn iigs_a_native_without_its_own_keyword_list_refuses_keywords() {
+        let src = SOURCE.replacen("        .byte 0, 1, 0, 0, 0     ; <text>, <shr> (mode=, clear=), <palette>",
+                                  "        .byte 0, 1, 1, 0, 0     ; <text>, <shr> (mode=, clear=), <palette>", 1);
+        assert_ne!(src, SOURCE, "bi_kwok's iigs row moved");
+        let img = assemble(&src, ROM_BASE, ROM_SIZE, 0xFF).unwrap();
+        let mut r = crate::threadsnake::Repl::boot_rom(img.bytes).unwrap();
+        assert_eq!(r.exec("import iigs; iigs.shr(mode=320)", 600).unwrap().text, "");
+        let o = r.exec("iigs.palette(0, 0, 0, mode=1)", 600).unwrap().text;
+        assert!(o.ends_with("TypeError: palette() got an unexpected keyword argument 'mode'\n"), "{o}");
     }
 
     /// T6b U3: line, rect and fill against the Rust reference, byte for
