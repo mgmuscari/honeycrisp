@@ -70,6 +70,14 @@ gl_kn      = gl_kp + 4      ; (a long pointer) and length: hash.s ht_streq
                             ; compares a key's bytes with it (HTN_STR, U3c)
 gl_nob     = gl_kn + 2      ; 1: the key a module's dict is gaining is no
                             ; builtin's name (its slots stay: ht_modnew)
+ig_v       = gl_nob + 2     ; the iigs natives (T6b): a call's arguments, checked,
+IG_V       = 8              ; by position (modules.s ig_args; iigs.s reads them)
+ig_spec    = ig_v + IG_V*2  ; ig_args: the spec, the parameter, the one
+ig_pr      = ig_spec + 2    ; being read
+ig_i       = ig_pr + 2
+ig_c       = ig_i + 2       ; a truth parameter's cell (4; ig_v holds IG_CELL)
+IG_CELL    = $8000
+IG_END     = ig_c + 4
 ; The name lines (modules.s, U3c): a site's miss asks them before the
 ; dict, so a name another site found costs no hash and no probe. GLL_N
 ; lines of GLL_SIZE bytes, keyed by (name, dict): the name ($FFFF: none),
@@ -84,7 +92,7 @@ GL_DICT    = 2
 GL_EPOCH   = 6
 GL_LOC     = 8
 GL_CELL    = 12
-        .assert gl_nob + 2 <= gll && gll + GLL_N*GLL_SIZE <= $032000, "the modules' state and the name lines"
+        .assert IG_END <= gll && gll + GLL_N*GLL_SIZE <= $032000, "the modules' state and the name lines"
 nm_heads   = $034000        ; NM_HASH+1 buckets: name index + 1 (0 = empty)
 NM_HASH    = $0FFF          ; a name's hash (objects.s ts_intern, classes.s
                             ; nm_find: one rule, h = h * 9 + c, 12 bits)
@@ -186,7 +194,7 @@ srt_n      = $032C5C        ; how many, the width merged,
 srt_w      = $032C5E
 srt_i      = $032C60        ; and where each merge is (6 words)
 MR_ROWS    = 8              ; methods.s: types with methods (MR_*)
-MT_NAMES   = 79             ; and the names they use (objects.s mt_names)
+MT_NAMES   = 80             ; and the names they use (objects.s mt_names)
 mt_grid    = $032C70        ; methods.s: per type row, per method name: entry + 1
 cp_kwtop   = mt_grid + MR_ROWS*MT_NAMES ; cp_args: keyword names in cp_kwn (nested calls'
 cp_kwn     = cp_kwtop + 2   ; after their caller's), 2 bytes each
@@ -949,13 +957,18 @@ KW_YIELD   = 31
 KW_NONLOCAL = 32
 KW_N       = 35             ; every Python keyword is reserved
 BI_N       = 100            ; builtins, named after the keywords (bi_names)
-IG_N       = 1              ; then the iigs module's natives (T6b, mailbox #8,
+IG_N       = 5              ; then the iigs module's natives (T6b, mailbox #8,
                             ; #10): builtins BI_N .. BI_END-1, named <text> in
                             ; ig_names, so no program reaches one by name; iigs's
                             ; dict binds each under its public name, the same
                             ; without the brackets (what ts_putname prints and
                             ; __name__ gives)
 BI_END     = BI_N + IG_N    ; every builtin: the cells, and the tables by k
+BI_TEXT    = BI_N           ; (ig_names' order)
+BI_SHR     = BI_N + 1
+BI_PALETTE = BI_N + 2
+BI_SCB     = BI_N + 3
+BI_CLEAR   = BI_N + 4
         .assert BI_END < 256, "rs_op is RS_CALL + a builtin's number (#9)"
 ; builtins that are also types (isinstance, <class '...'>)
 BI_PRINT   = 0              ; (U9: its restart record)

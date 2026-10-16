@@ -51,6 +51,7 @@ ts_init:
         jsr ts_puts
         jmp bi_monitor
 @ram:   jsr hp_init             ; (A: the RAM's banks)
+        jsr ig_textmode         ; (a reset: text, whatever iigs left, T6b)
 ; The disk's state, forgotten: a reset mid-read turned the motor off
 ; (U11b, #38), and no recal, half-read block or spin-up is under way
 ; (U11d). The head's place is unproven (U11c, #46). On a warm start
@@ -338,7 +339,8 @@ py_atprompt:
         lda f:pz_open           ; a pause open: the host hears it close
         beq @np                 ; (pause.s), and it unwinds below
         jsl px_close_note_l
-@np:    jsr py_endsess
+@np:    jsr ig_textmode          ; (the session ended: its picture goes, T6b)
+        jsr py_endsess
         lda f:pz_open           ; (Ctrl-C, the driver's error: any pause
         beq @r                  ; is let go)
         jml px_endunwind

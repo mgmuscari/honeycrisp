@@ -716,7 +716,7 @@ mod tests {
             // dn_binret's: __contains__'s answer, the != made from __eq__'s
             ("truth", "NOPL result truth", &["op_return"]),
             // zip(strict=), splitlines()
-            ("truth", "NOPL argument truth", &["bxv_zip", "sxv_splitlines"]),
+            ("truth", "NOPL argument truth", &["bxv_zip", "sxv_splitlines", "bi_shr"]),
             ("item", "FRK_GETI", &["op_subscr"]),
             ("item", "FRK_SETI", &["op_store_subscr"]),
             ("item", "FRK_DELI", &["op_delete_subscr"]),
@@ -1546,7 +1546,7 @@ mod tests {
             assert_eq!(ex("import iigs; print(iigs.__name__, repr(iigs.text), iigs.text.__name__)"),
                 "iigs <built-in function text> text\n");
             assert_eq!(ex("print(iigs.text())"), "None\n");
-            assert_eq!(ex("print(sorted(vars(iigs)))"), "['__doc__', '__name__', 'text']\n");
+            assert_eq!(ex("print(sorted(vars(iigs)))"), "['__doc__', '__name__', 'clear', 'palette', 'scb', 'shr', 'text']\n");
             assert!(ex("text").ends_with("NameError: name 'text' is not defined\n"));
             assert_eq!(ex("from iigs import text; print(text is iigs.text)"), "True\n");
             // the methods' names follow the natives' (mailbox #8, #10: clear is both)
@@ -1557,6 +1557,127 @@ mod tests {
             assert!(e.starts_with("TypeError: text") && !e.contains('<'), "{e}");
             assert_eq!(ex("print(iigs.text.__name__ is iigs.text.__name__)"), "True\n", "interned once (#11)");
         }
+    }
+
+    /// T6b U2: the default palettes, as iigs.s writes them: 320 is the
+    /// control panel's standard 16; 640 is black, blue, orange, white in
+    /// each column group.
+    const IG_PAL320: [u16; 16] = [0x000, 0x777, 0x841, 0x72C, 0x00F, 0x080, 0xF70, 0xD00,
+                                  0xFA9, 0xFF0, 0x0E0, 0x4DF, 0xDAF, 0x78F, 0xCCC, 0xFFF];
+    const IG_PAL640: [u16; 4] = [0x000, 0x00F, 0xF70, 0xFFF];
+
+    fn e1(r: &crate::threadsnake::Repl, off: usize) -> u8 {
+        r.m.sys.mem.slow[0x1_0000 + off]
+    }
+
+    fn palette0(r: &crate::threadsnake::Repl) -> Vec<u16> {
+        (0..16).map(|i| e1(r, 0x9E00 + 2 * i) as u16 | (e1(r, 0x9E01 + 2 * i) as u16) << 8).collect()
+    }
+
+    /// T6b U2: shr() and text(): newvideo, the SCBs, palette 0, the pixels.
+    #[test]
+    fn iigs_shr_turns_super_hires_on_and_text_off() {
+        for torture in [false, true] {
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            if torture { r.torture(); }
+            let b = if torture { 12_000 } else { 600 };
+            let boot = r.m.sys.video.newvideo;
+            assert_eq!(boot & 0xC0, 0, "text at boot");
+            assert_eq!(r.exec("import iigs; iigs.shr()", b).unwrap().text, "");
+            assert_eq!(r.m.sys.video.newvideo, boot | 0xC0, "SHR on, linear");
+            assert!((0..200).all(|y| e1(&r, 0x9D00 + y) == 0x00), "320, palette 0");
+            assert_eq!(palette0(&r), IG_PAL320);
+            assert!((0x2000..0x9D00).all(|a| e1(&r, a) == 0), "cleared");
+            assert_eq!(r.exec("iigs.text()", b).unwrap().text, "");
+            assert_eq!(r.m.sys.video.newvideo, boot);
+            for line in ["iigs.shr(640)", "iigs.shr(mode=640)"] {
+                r.exec("iigs.shr()", b).unwrap();
+                assert_eq!(r.exec(line, b).unwrap().text, "", "{line}");
+                assert!((0..200).all(|y| e1(&r, 0x9D00 + y) == 0x80), "{line}: 640, palette 0");
+                assert_eq!(palette0(&r), [IG_PAL640; 4].concat(), "{line}");
+            }
+            // clear=False: only each SCB's bit 7; pixels, palettes and the
+            // SCBs' other bits stay
+            r.exec("iigs.shr(); iigs.scb(5, 0x23); iigs.palette(0, 3, 0xABC); iigs.clear(7)", b).unwrap();
+            r.exec("iigs.text()", b).unwrap();
+            assert_eq!(r.exec("iigs.shr(640, False)", b).unwrap().text, "");
+            assert_eq!(r.m.sys.video.newvideo & 0x80, 0x80);
+            assert_eq!(e1(&r, 0x9D05), 0xA3);
+            assert_eq!(e1(&r, 0x9D06), 0x80);
+            assert_eq!(palette0(&r)[3], 0xABC);
+            assert_eq!(e1(&r, 0x2000 + 160 * 6), 0x77, "the pixels are 320's, kept");
+            assert_eq!(r.exec("iigs.shr(clear=False, mode=320)", b).unwrap().text, "");
+            assert_eq!((e1(&r, 0x9D05), e1(&r, 0x9D06)), (0x23, 0x00));
+        }
+    }
+
+    /// T6b U2: palette, scb and clear write $E1; clear(1) shows palette
+    /// 0's colour 1; out of range is ValueError, a non-int TypeError, and
+    /// nothing is written.
+    #[test]
+    fn iigs_palette_scb_clear() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        let mut ex = |r: &mut crate::threadsnake::Repl, l: &str| r.exec(l, 600).unwrap().text;
+        assert_eq!(ex(&mut r, "import iigs; iigs.shr(); iigs.palette(2, 15, 0x123); iigs.clear(1); iigs.scb(199, 0xFF)"), "");
+        assert_eq!((e1(&r, 0x9E00 + 2 * 32 + 30), e1(&r, 0x9E00 + 2 * 32 + 31)), (0x23, 0x01));
+        assert_eq!(e1(&r, 0x9D00 + 199), 0xFF);
+        assert_eq!(ex(&mut r, "iigs.scb(199, 0)"), "");
+        assert!((0x2000..0x9D00).all(|a| e1(&r, a) == 0x11));
+        r.frames(2);
+        let (x, y) = (crate::video::BORDER_X + 100, crate::video::BORDER_Y + 50);
+        assert_eq!(r.m.sys.fb[y * crate::video::FB_W + x], crate::video::rgb12(0x777), "palette 0's colour 1");
+        for (line, err) in [
+            ("iigs.shr(400)", "ValueError: mode must be 320 or 640"),
+            ("iigs.palette(16, 0, 0)", "ValueError: palette must be in range(0, 16)"),
+            ("iigs.palette(0, 16, 0)", "ValueError: entry must be in range(0, 16)"),
+            ("iigs.palette(0, 0, 0x1000)", "ValueError: color must be in range(0, 0x1000)"),
+            ("iigs.scb(200, 0)", "ValueError: line must be in range(0, 200)"),
+            ("iigs.scb(0, 256)", "ValueError: byte must be in range(0, 256)"),
+            ("iigs.clear(16)", "ValueError: color must be in range(0, 16)"),
+            ("iigs.clear('a')", "TypeError: 'str' object cannot be interpreted as an integer"),
+            ("iigs.palette(0, 0)", "TypeError: palette expected 3 arguments, got 2"),
+            ("iigs.shr(320, mode=320)", "TypeError: shr() got multiple values for argument 'mode'"),
+            ("iigs.shr(depth=8)", "TypeError: shr() got an unexpected keyword argument 'depth'"),
+        ] {
+            assert!(ex(&mut r, line).ends_with(&format!("{err}\n")), "{line}: {}", ex(&mut r, "1"));
+        }
+        // (NOPL argument truth) an instance's __bool__ for clear=: loud
+        r.load_program("import iigs\nclass B:\n    def __bool__(self):\n        return False\niigs.shr(clear=B())\n").unwrap();
+        let o = r.exec("run()", 600).unwrap().text;
+        assert!(o.starts_with("SystemError"), "{o}");
+        assert_eq!(ex(&mut r, "iigs.shr(clear=0); iigs.text()"), "");
+        // 640 on one line: a colour past 3 is refused, before anything is written
+        assert_eq!(ex(&mut r, "iigs.scb(100, 0x80)"), "");
+        assert!(ex(&mut r, "iigs.clear(5)").ends_with("ValueError: color must be in range(0, 4)\n"));
+        assert!((0x2000..0x9D00).all(|a| e1(&r, a) == 0x11), "nothing half-drawn");
+        assert_eq!(ex(&mut r, "iigs.clear(2)"), "");
+        assert_eq!((e1(&r, 0x2000), e1(&r, 0x2000 + 160 * 100), e1(&r, 0x2000 + 160 * 100 + 159)), (0x22, 0xAA, 0xAA));
+    }
+
+    /// T6b U2 (mailbox #3, Seam 3): the REPL's top-level traceback print
+    /// turns text back on, so an error is never invisible; a program that
+    /// ends normally leaves the picture up. So does Ctrl-C.
+    #[test]
+    fn iigs_an_error_at_the_prompt_turns_text_on() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.exec("import iigs; iigs.shr()", 600).unwrap();
+        assert_eq!(r.m.sys.video.newvideo & 0x80, 0x80, "left up");
+        assert!(r.exec("1//0", 600).unwrap().text.ends_with("ZeroDivisionError: integer division or modulo by zero\n"));
+        assert_eq!(r.m.sys.video.newvideo & 0x80, 0, "text for the traceback");
+        r.exec("iigs.shr()", 600).unwrap();
+        r.load_program("try:\n    1//0\nexcept ZeroDivisionError:\n    pass\n").unwrap();
+        assert_eq!(r.exec("run()", 600).unwrap().text, "");
+        assert_eq!(r.m.sys.video.newvideo & 0x80, 0x80, "a caught error isn't one");
+        r.load_program("while True:\n    pass\n").unwrap();
+        for c in b"run()\r" { r.press(*c); }
+        r.frames(30);
+        r.press(3);
+        r.frames(10);
+        assert_eq!(r.m.sys.video.newvideo & 0x80, 0, "Ctrl-C: {:?}", String::from_utf8_lossy(&r.m.sys.scc.b.tx[r.m.sys.scc.b.tx.len().saturating_sub(80)..]));
+        r.exec("iigs.shr()", 600).unwrap();
+        r.m.reset();
+        r.frames(120);
+        assert_eq!(r.m.sys.video.newvideo & 0x80, 0, "a reset");
     }
 
     /// F11: a line longer than GETLN holds is not split (its tail must not

@@ -536,7 +536,8 @@ ex_uncaught:
         beq @repl
         jmp ts_rerun
 @repl:  jmp ts_repl
-@loud:  jsl px_ki_once_l         ; (pause.s: a breakpoint's let go prints
+@loud:  jsr ig_textmode          ; (the REPL's traceback: never invisible, T6b)
+        jsl px_ki_once_l         ; (pause.s: a breakpoint's let go prints
         bcs @repl               ; its own)
         lda f:ex_cur
         sta t0

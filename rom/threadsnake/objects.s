@@ -358,7 +358,7 @@ bi_names:
 ; ...then the iigs module's natives, builtins BI_N on (T6b, mailbox #8), in
 ; the same run, so builtin k is still name KW_N + k...
 ig_names:
-        .byte 6,"<text>"
+        .byte 6,"<text>", 5,"<shr>", 9,"<palette>", 5,"<scb>", 7,"<clear>"
 ; ...then the names of methods and of the attributes and keyword arguments
 ; builtins know (methods.s: MT_FIRST + j is the j-th).
 mt_names:
@@ -383,6 +383,7 @@ mt_names:
         .byte 6,"strict", 4,"base", 6,"rsplit", 8,"fromkeys"
         .byte 4,"send", 5,"close", 5,"throw"
         .byte 8,"<format>"      ; (str.format's place: its name is the builtin's, T5 U3)
+        .byte 4,"mode"          ; (iigs.shr's keyword, T6b U2)
 ; ...then the names gens.s's helpers use (compiled on first use, prelude.s
 ; gl_src), interned at boot so a program's names can't crowd them out
 ; (mailbox #87)
