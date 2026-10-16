@@ -3992,7 +3992,7 @@ files. The exception is the ImportError path, which the oracle can see.
   - Pins:
     - `repr(iigs.text)` is `<built-in function text>`;
     - `text` in `__main__` is NameError;
-    - `dir(iigs)` lists exactly the public names;
+    - `vars(iigs)` lists exactly the public names (Threadsnake has no `dir()`; #79);
     - a disk with `IIGS.PY` still gets the ROM's.
 - **U2. SHR on, palettes, SCBs, `clear`.**
   - `shr(320)` and `shr(640)`: newvideo `$C1`, SCBs, palette 0, cleared.
@@ -4066,7 +4066,9 @@ files. The exception is the ImportError path, which the oracle can see.
     pin:
     - `paint.py`: the mouse draws while the button is down, and a key
       clears;
-    - `chords.py`: tones and a palette cycle.
+    - `sonata.py` (mailbox #37, #64; chords.py folded into it): K.545's
+      opening on two voices through play(), a palette-cycling picture,
+      and the mouse playing and drawing a third voice.
   - Torture runs over the U1-U6 programs that allocate.
 
 **Rulings (mailbox #3, #5, #8, lead), which amend the units above:**
@@ -4142,7 +4144,7 @@ files. The exception is the ImportError path, which the oracle can see.
 
 **Acceptance (the T6 row of Verification, T6b's half):**
 - every U1-U6 pin, normal and under torture where it allocates;
-- `paint.py` and `chords.py` run on the emulator, pinned;
+- `paint.py` and `sonata.py` run on the emulator, pinned;
 - the oracle and every T6a test keep their output;
 - the torture pieces are under 70% each;
 - the bench set is within the budget above;

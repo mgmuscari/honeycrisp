@@ -2125,6 +2125,7 @@ ig_textmode:
         THUNK bi_playing, igb_playing_l
 ig_kwplay: .word MT_FIRST+J_V, MT_FIRST+J_LOOP, 0
 ig_kwnote: .word MT_FIRST+J_FRAMES, 0
+ig_kwstop: .word MT_FIRST+J_V, 0     ; stop's and playing's (#79)
 ig_kwinstr: .word MT_FIRST+J_WAVE, MT_FIRST+J_VOL, 0
 ig_kwshr: .word MT_FIRST+J_MODE, MT_FIRST+J_CLEAR, 0
 ig_kwnone: .word 0

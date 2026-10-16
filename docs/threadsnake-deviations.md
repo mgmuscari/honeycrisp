@@ -642,7 +642,8 @@ under one of these lines. CPython calls the dunder in every case.
   `tests/threadsnake/method_call_dev.py`.
 - (NOPL argument truth) The truth of a keyword argument that is an
   instance whose class has `__bool__` or `__len__` (`zip()`'s `strict=`,
-  `str.splitlines()`'s `keepends`, `iigs.shr()`'s `clear`): the SystemError, loud rather than a
+  `str.splitlines()`'s `keepends`, `iigs.shr()`'s `clear`, `iigs.play()`'s
+  `loop`): the SystemError, loud rather than a
   wrong answer. (A sort's `reverse=` runs in bytecode, U13.)
 - (NOPL result truth) A dunder's answer taken as a truth, when it is such
   an instance: `__contains__`'s for `in`, `__eq__`'s for a `!=` made
@@ -679,20 +680,79 @@ oracle (a test would need a thousand names).
 ## The iigs module (T6b)
 
 `iigs` is the machine's own module, with no CPython counterpart: under
-CPython `import iigs` is ModuleNotFoundError. (U7 completes this
-section.) So far:
-- `line`, `rect` and `fill` take coordinates in range(-4096, 4096). Past
-  that is ValueError, never a wrap (the 16-bit Bresenham, mailbox #20).
-  `plot` and `pixel` take any int; off the screen is ignored, or
-  `pixel`'s ValueError. Pinned in `src/rom.rs`
-  (`iigs_line_rect_fill_match_the_reference`).
+CPython `import iigs` is ModuleNotFoundError. Threadsnake finds it
+before `sys.path`, as it does `sys` and `math`, so a disk's IIGS.PY
+never shadows it. Pinned by `tests/threadsnake/iigs_import_dev.py`;
+the calls themselves are pinned in `src/rom.rs` (`iigs_*`, against the
+running machine) and listed in Pythia's reference.
+
+- Its calls are builtins (`<built-in function plot>`), so a call costs
+  no Python frame. `dir()` doesn't exist in Threadsnake: `vars(iigs)`
+  lists them.
+- `line`, `rect`, `fill` and `hline` take coordinates in
+  range(-4096, 4096). Past that is ValueError, never a wrap (the 16-bit
+  Bresenham, mailbox #20). `plot`, `pixel` and `hplot` take any int:
+  off the screen is ignored, or `pixel`'s ValueError.
 - A colour past 3 is refused (ValueError) when any on-screen line in a
-  call's y range is a 640 line, whatever x is: `plot(-5, 5, 7)` with
+  call's y range is a 640 line, whatever x is. `plot(-5, 5, 7)` with
   line 5 in 640 raises, as `fill(-100, 0, -50, 10, 7)` does. A call
   whose rows are all off the screen draws nothing and raises nothing
-  (mailbox #25). Pinned in `iigs_plot_and_pixel`.
+  (mailbox #25).
 - `shr()`'s `clear` with an instance whose class has `__bool__` is the
   (NOPL argument truth) SystemError above.
+- `shr(clear=False)` shows what is already in `$E1`. Right after boot
+  that is black, since palette 0 is all zeros, so draw-then-show needs
+  the palettes set first (mailbox #5, V2). The default 320 palette is
+  QuickDraw II's standard one; 640's is black, blue, orange, white in
+  each column group.
+- The mouse is a super hi-res pointer (mailbox #3). In HGR and text,
+  `mouse()` gives the last SHR position and the live button. Nothing
+  reads the mouse until `import iigs`; after that, vm_poll drains it
+  once a frame.
+- Pitches are ints in hundredths of a Hz (44000 is A4, 2750 A0), for
+  `tone()`, `note()` and tracks: Threadsnake has no floats, and whole
+  hertz can't say A0 (mailbox #55). The range is 2,000-1,000,000; 0 is
+  a rest for `note()`.
+- `tone()` blocks until the note ends. Ctrl-C, KILL or any error halts
+  its oscillator, caught or not. A reset mid-note is a cold reboot:
+  the note sounds on for about half a second, until the boot chime
+  takes the oscillator over (mailbox #5, V1).
+- The voices (`note`, `play`) keep time in frames counted by the
+  machine itself: while vm_poll runs, inside iigs's long calls, at
+  `>>>`, in a debugger pause's wait, through a collection (on any heap's
+  shape, #81), and while a list grows past its capacity (`append`, a
+  comprehension: #88). Other natives that run long without polling
+  hold the current note and slip the tracks by that time: `'x' * n`
+  (about 3 frames per 1,000 characters), `[v] * n` (about 1.3 frames per
+  1,000 items), `sorted()` on a big list, an import's compile, and
+  Palimpsest's own I/O. A note's deadline still ends it as soon as
+  ticking resumes, so no note sticks (mailbox #37, #47).
+- While `play()` copies a track (about a frame per 40 notes, measured),
+  the voices already playing pause and lose that time; the new track is
+  timed from the call, so tracks started one after another stay
+  together, a collection inside the copy included (mailbox #76, #79). A
+  track holds at most 4,096 notes. Reaching `>>>` ends every `play()`
+  track; a `note()` plays on to its deadline (mailbox #40).
+- `stop()` and `playing()` take `v=` as `play()` does; `v=None`, or no
+  argument, means every voice (#79).
+- `wavetable(name, samples)`: a built-in wave's name (sine, square,
+  saw, triangle) is ValueError; reusing a custom name replaces its
+  samples, and voices using it hear the change at once; at most 8 custom
+  waves (mailbox #42).
+- Uncaught errors, Ctrl-C, KILL, `monitor()` and a reset silence every
+  voice; a caught error, KeyboardInterrupt included, doesn't (#38).
+- Once the voices are in use, `print('\a')` rings Threadsnake's own bell
+  (440 Hz for 12 frames on oscillator 0) so the music plays through it;
+  before that it is Palimpsest's (#61). A program that pokes the sound
+  GLU ($C03C-$C03F) while voices play can have its address register
+  moved by their tick between two of its writes.
+- While voices play, a collection takes about 9% longer, for its ticks
+  (measured at U6c on 12,000 live objects: +8.9% for 2-tuples, +9.2%
+  for 1-tuples; #81). Once nothing sounds, it costs nothing (#77).
+- An uncaught error, Ctrl-C, KILL or a reset turns text back on before
+  its line prints, so an error is never invisible. A caught one, a
+  program that ends normally and an agent's EXEC that raises all leave
+  the picture up (mailbox #3, Seam 3).
 
 ## Not pinned by the oracle (the REPL, not the language)
 

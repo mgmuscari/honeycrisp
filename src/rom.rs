@@ -2110,6 +2110,101 @@ mod tests {
         }
     }
 
+    /// T6b U7: examples/paint.py on the emulator: Pythia's mouse_to drags
+    /// with the button down and the line appears; a key clears; Ctrl-C ends
+    /// it in text.
+    #[test]
+    fn example_paint_draws_where_the_mouse_is_dragged() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.load_program(include_str!("../examples/paint.py")).unwrap();
+        for c in b"run()\r" { r.press(*c); }
+        while r.m.sys.video.newvideo & 0x80 == 0 { r.frames(1); }
+        let (bx, by) = (crate::video::BORDER_X as i32, crate::video::BORDER_Y as i32);
+        let to = |r: &mut crate::threadsnake::Repl, x: i32, y: i32, down: bool, n: usize| {
+            for _ in 0..n { r.m.mouse_to(bx + 2 * x, by + y, down); r.frames(1); }
+        };
+        to(&mut r, 40, 50, false, 30);
+        to(&mut r, 40, 50, true, 10);
+        to(&mut r, 120, 50, true, 40);
+        to(&mut r, 120, 50, false, 10);
+        let pix = |r: &crate::threadsnake::Repl, x: usize, y: usize| { let b = e1(r, 0x2000 + y * 160 + x / 2); if x & 1 == 0 { b >> 4 } else { b & 15 } };
+        let lit = (40..=120).filter(|&x| pix(&r, x, 50) == 15).count();
+        assert!(lit >= 75, "the drag drew line 50 from 40 to 120: {lit} of 81 lit");
+        assert_eq!(pix(&r, 80, 100), 0, "and nothing elsewhere");
+        r.m.sys.adb.key_down(b' ');
+        r.m.sys.adb.key_up();
+        r.frames(20);
+        assert!((0x2000..0x9D00).all(|a| e1(&r, a) == 0), "a key cleared it");
+        r.sync();
+        r.press(3);
+        let o = r.exec("1", 600).unwrap().text;
+        assert!(o.contains("KeyboardInterrupt"), "{o}");
+        assert_eq!(r.m.sys.video.newvideo & 0x80, 0, "Ctrl-C: back to text");
+    }
+
+    /// T6b U7: examples/sonata.py on the emulator (mailbox #64): both hands
+    /// from play(), each note starting within a frame of its place across 3
+    /// bars, at its pitch; the picture there and its palette turning; the
+    /// mouse playing and drawing a third voice; Ctrl-C ending it all.
+    #[test]
+    fn example_sonata_plays_in_time_with_its_picture() {
+        let src = include_str!("../examples/sonata.py");
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.load_program(src).unwrap();
+        r.sync();
+        for c in b"run()\r" { r.press(*c); }
+        let mut first: [Option<u32>; 2] = [None, None];
+        for f in 0..20_000 {
+            for v in 0..2 { if first[v].is_none() && sounding(&r, v) { first[v] = Some(f); } }
+            if first.iter().all(|x| x.is_some()) { break; }
+            r.frames(1);
+        }
+        assert!(sounding(&r, 0) && sounding(&r, 1), "both hands sound");
+        assert!(first[0].unwrap().abs_diff(first[1].unwrap()) <= 1, "the hands start together: {first:?}");
+        // 3 bars: 288 frames of both voices, (sounding, F, resolution)
+        let mut log: [Vec<(bool, u16, u8)>; 2] = [Vec::new(), Vec::new()];
+        let pal0 = palette0(&r);
+        for _ in 0..300 {
+            for v in 0..2 { log[v].push((sounding(&r, v), voice(&r, v).freq, voice(&r, v).size & 7)); }
+            r.frames(1);
+        }
+        assert_ne!(palette0(&r), pal0, "the palette turns");
+        // the expected starts: each note d * 6 frames on from the last
+        let rh = [8, 4, 4, 6, 1, 1, 8, 8, 4, 4, 4, 2, 2, 8, 4, 2, 2, 8, 16];
+        for (v, durs) in [(0usize, rh.to_vec()), (1, vec![2; 48])] {
+            let starts: Vec<usize> = (1..log[v].len()).filter(|&i| log[v][i].0 && !log[v][i - 1].0).collect();
+            let mut want = Vec::new();
+            let mut at = 0;
+            for d in durs.iter().cycle() {
+                at += d * 6;
+                if at >= 288 { break; }
+                want.push(at);
+            }
+            assert!(starts.len() >= want.len(), "voice {v}: {} starts, {} expected", starts.len(), want.len());
+            for (k, w) in want.iter().enumerate() {
+                assert!((starts[k] as i32 - *w as i32).abs() <= 1, "voice {v}, note {}: at {}, want {w} (+-1)", k + 1, starts[k]);
+            }
+        }
+        // pitches: the RH's first note (C5) and the LH's first (C3)
+        let rate = |e: (bool, u16, u8)| e.1 as f64 * 74574.0 / (1u64 << (17 + e.2)) as f64;
+        assert!((rate(log[0][1]) - 523.25).abs() < 1.6, "RH C5: {}", rate(log[0][1]));
+        assert!((rate(log[1][1]) - 130.81).abs() < 0.4, "LH C3: {}", rate(log[1][1]));
+        // the mouse: button down at x 160 plays PENT[5] (C5) and draws there
+        let (bx, by) = (crate::video::BORDER_X as i32, crate::video::BORDER_Y as i32);
+        for _ in 0..40 { r.m.mouse_to(bx + 320, by + 120, true); r.frames(1); }
+        assert!(sounding(&r, 2), "the mouse's voice");
+        assert!((rate((true, voice(&r, 2).freq, voice(&r, 2).size & 7)) - 523.25).abs() < 1.6);
+        let b = e1(&r, 0x2000 + 120 * 160 + 80);
+        assert_eq!(b >> 4, 15, "drawn where the pointer is");
+        assert_eq!(r.m.sys.video.newvideo & 0x80, 0x80);
+        // Ctrl-C: text, every voice silent
+        let tx0 = r.m.sys.scc.b.tx.len();
+        r.press(3);
+        settle(&mut r, tx0);
+        assert_eq!(r.m.sys.video.newvideo & 0x80, 0);
+        assert!((0..8).all(|v| !sounding(&r, v)));
+    }
+
     /// The frequency in `samples` (44.1 kHz), from its rising zero
     /// crossings: (crossings - 1) over the time between the first and last.
     fn tone_hz(samples: &[f32]) -> f64 {
@@ -2351,6 +2446,32 @@ mod tests {
             for (k, &c) in ch.iter().enumerate() {
                 assert!((c as i64 - 30 * (k as i64 + 1)).abs() <= 1, "{shape}: boundary {} at {c}, want {}", k + 1, 30 * (k + 1));
             }
+        }
+    }
+
+    /// T6b U7 (#79): stop() and playing() take v= as play() does, None (or
+    /// nothing) meaning every voice; a wrong keyword or voice is refused
+    /// as before.
+    #[test]
+    fn iigs_stop_and_playing_take_v_by_name() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.exec("import iigs", 600).unwrap();
+        r.exec("iigs.note(0, 44000, 600); iigs.note(1, 55000, 600)", 600).unwrap();
+        assert_eq!(r.exec("print(iigs.playing(v=0), iigs.playing(v=2), iigs.playing(v=None), iigs.playing(None), iigs.playing())", 600).unwrap().text, "True False True True True\n");
+        assert_eq!(r.exec("iigs.stop(v=1)", 600).unwrap().text, "");
+        assert!(sounding(&r, 0) && !sounding(&r, 1), "stop(v=1) stopped voice 1 only");
+        assert_eq!(r.exec("print(iigs.playing(v=1), iigs.playing(0))", 600).unwrap().text, "False True\n");
+        assert_eq!(r.exec("iigs.stop(v=None)", 600).unwrap().text, "");
+        assert!(!sounding(&r, 0), "stop(v=None) stopped them all");
+        for (line, err) in [("iigs.stop(w=1)", "TypeError: stop() got an unexpected keyword argument 'w'"),
+                            ("iigs.playing(loop=1)", "TypeError: playing() got an unexpected keyword argument 'loop'"),
+                            ("iigs.stop(v=8)", "ValueError: voice must be in range(0, 8)"),
+                            ("iigs.playing(v=-1)", "ValueError: voice must be in range(0, 8)"),
+                            ("iigs.stop(1, v=1)", "TypeError: stop() got multiple values for argument 'v'"),
+                            ("iigs.stop(1, 2)", "TypeError: stop expected at most 1 argument, got 2"),
+                            ("iigs.stop('a')", "TypeError: 'str' object cannot be interpreted as an integer")] {
+            let o = r.exec(line, 600).unwrap().text;
+            assert!(o.ends_with(&format!("{err}\n")), "{line}: {o}");
         }
     }
 

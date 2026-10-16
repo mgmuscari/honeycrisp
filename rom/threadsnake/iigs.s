@@ -131,6 +131,8 @@ IGK_XYR    = $FFFE          ; IGP_HI: a coordinate, -4096 .. 4095 (line, rect, f
 IGK_XY     = $FFFE          ; (from here: coordinates)
 IGK_CHZ    = $FFFD          ; IGP_HI: a pitch in hundredths of a Hz, 2,000 - 1,000,000
                             ; (lo 1: or 0, a rest), 32 bits (ig_v, ig_vh)
+IGK_VOICE  = $FFFC          ; IGP_HI: a voice 0-7, or None: all ($FFFF in ig_v)
+                            ; (stop, playing: #79)
 IGK_ANY    = $FFFF          ; IGP_HI: a coordinate, any int (plot, pixel: off the
                             ; screen is ignored, or pixel's ValueError)
 ig_args:
@@ -212,7 +214,16 @@ ig_args:
         lda a:IGP_HI,x
         bne @int
         brl @truth
-@int:   lda t0                  ; m0 = the int: an int's cell, here
+@int:   cmp #IGK_VOICE          ; a voice: None is all of them
+        bne @int2
+        lda t0
+        cmp #C_NONE
+        bne @int2
+        lda t0+2
+        bne @int2
+        lda #$FFFF
+        brl @store
+@int2:  lda t0                  ; m0 = the int: an int's cell, here
         lsr a
         bcs @tag
         jsl bi_int_l            ; (a bool; TypeError for the rest)
@@ -232,7 +243,15 @@ ig_args:
         brl @chz
 @nchz:  cmp #IGK_XY
         bcs @xy
-        lda m0+2                ; lo .. hi-1
+        cmp #IGK_VOICE
+        bne @lohi
+        lda m0+2                ; a voice: 0 .. 7
+        bne @range
+        lda m0
+        cmp #IG_VOICES
+        bcs @range
+        brl @store
+@lohi:  lda m0+2                ; lo .. hi-1
         bne @range
         lda m0
         cmp a:IGP_LO,x
@@ -2001,22 +2020,13 @@ ig_cells:
 
 ; stop(v=None): voice v silent now, or every voice.
 igb_stop:
-        lda bi_argc
-        beq @all
-        cmp #2
-        bcc @one
-        ldx #0
-        ldy #1
-        jsl bi_nargs_l
-@one:   lda [bi_args]           ; None: all of them
-        cmp #C_NONE
-        bne @v
-        ldy #2
-        lda [bi_args],y
-        beq @all
-@v:     ldx #ig_sstop & $FFFF
+        lda #ig_kwstop & $FFFF  ; (v=, as play's: #79)
+        sta f:ig_kwl
+        ldx #ig_sstop & $FFFF
         jsr ig_args
         lda f:ig_v
+        cmp #$FFFF              ; None: all of them
+        beq @all
         asl a
         tax
         jsr ig_glureg
@@ -2024,8 +2034,8 @@ igb_stop:
         jmp ig_none
 @all:   jsr ig_hush
         jmp ig_none
-ig_sstop: .word 1, 1, 0
-        .word 0, 0, 0, IG_VOICES, ef_igvoice & $FFFF
+ig_sstop: .word 1, 0, 1         ; (stop's and playing's: v=None)
+        .word MT_FIRST+J_V, $FFFF, 0, IGK_VOICE, ef_igvoice & $FFFF
 
 ; Voice X / 2's track forgotten (no halt: the caller sounds the voice).
 ; Entry A16 I16; exit A16 I16. A clobbered (X kept).
@@ -2253,22 +2263,13 @@ ig_tpass:
 ; playing(v=None): whether voice v (or any voice) has a track playing or
 ; a note sounding.
 igb_playing:
-        lda bi_argc
-        beq @all
-        cmp #2
-        bcc @one
-        ldx #0
-        ldy #1
-        jsl bi_nargs_l
-@one:   lda [bi_args]
-        cmp #C_NONE
-        bne @v
-        ldy #2
-        lda [bi_args],y
-        beq @all
-@v:     ldx #ig_sstop & $FFFF
+        lda #ig_kwstop & $FFFF  ; (v=, as play's: #79)
+        sta f:ig_kwl
+        ldx #ig_sstop & $FFFF
         jsr ig_args
         lda f:ig_v
+        cmp #$FFFF              ; None: any of them
+        beq @all
         asl a
         tax
         lda f:vt_on,x
