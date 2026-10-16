@@ -388,8 +388,8 @@ igb_shr:
         beq @ok
         ldx #ef_igmode & $FFFF
         jml ts_raise_ff_l
-@ok:    jsr ig_dsync            ; (after clear='s truth, which may run
-        jsr ig_shr              ; a __bool__: #75)
+@ok:    jsr ig_dsync            ; (after clear='s truth: one with its own
+        jsr ig_shr              ; __bool__ raises the NOPL SystemError, #75, #96)
         jmp ig_none
 ig_sshr: .word 2, 0, 1
         .word MT_FIRST+J_MODE, 320, 320, 641, ef_igmode & $FFFF
@@ -1101,8 +1101,8 @@ ig_vend:
 ; deadlines; the tracks' voices silent).
 ; Entry A16 I16; exit A16 I16. A, X clobbered.
 ig_untrack:
-        lda f:ig_mon
-        beq @x
+        lda f:ig_wload          ; (a track loaded the waves; none yet:
+        beq @x                  ; the GLU is left alone, #96)
         jsr ig_glureg
         ldx #(IG_VOICES-1)*2
 @v:     lda f:vt_on,x
@@ -1208,7 +1208,10 @@ ig_bhalt:
 ; oscillator: that is ts_clear_native's.
 ; Entry A16 I16, DBR = $FF; exit A16 I16. A, X clobbered.
 ig_hush:
-        jsr ig_glureg
+        lda f:ig_wload          ; (no iigs sound yet: nothing to silence,
+        bne @go                 ; and the GLU is left alone, #96)
+        rts
+@go:    jsr ig_glureg
         lda f:ig_bon            ; (the bell too)
         beq @nb
         jsr ig_bhalt

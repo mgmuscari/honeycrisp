@@ -3938,7 +3938,9 @@ is `<built-in function plot>`, and `plot` alone is a NameError in
 **Where it lives.**
 - The natives go in a new `rom/threadsnake/iigs.s` in `$FF`, after
   prodos.s, below `$C100`, under the same assert and bank lint. `$FF`
-  has about 53K free.
+  has about 53K free. Their messages are `ef_*`, in `$FF`, read only by
+  the `$FF` raise (`ts_raise_ff_l`); the bank lint enforces it (mailbox
+  #22).
 - The module's source goes in `bm_tab` as entry 3.
 - `bi_table`/`bi_names` grow in `$FE` (about 7.5K free, ~20 bytes a
   name).

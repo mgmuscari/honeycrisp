@@ -2449,6 +2449,22 @@ mod tests {
         }
     }
 
+    /// T6b U7b (#95, #96): a program that never used iigs's sound leaves the
+    /// sound GLU alone: an uncaught error (where the voices are silenced)
+    /// writes nothing to $C03C-$C03F.
+    #[test]
+    fn an_error_without_iigs_sound_leaves_the_glu_alone() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        for line in ["1 // 0", "import iigs; 1 // 0"] {
+            r.m.sys.io_log = Some(Vec::new());
+            let o = r.exec(line, 600).unwrap().text;
+            assert!(o.ends_with("ZeroDivisionError: integer division or modulo by zero\n"), "{o}");
+            let log = r.m.sys.io_log.take().unwrap();
+            let glu: Vec<_> = log.iter().filter(|e| (0xC03C..=0xC03F).contains(&e.0) && e.1.is_some()).collect();
+            assert!(glu.is_empty(), "{line}: GLU writes {glu:?}");
+        }
+    }
+
     /// T6b U7 (#79): stop() and playing() take v= as play() does, None (or
     /// nothing) meaning every voice; a wrong keyword or voice is refused
     /// as before.
