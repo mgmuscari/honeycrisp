@@ -4263,6 +4263,41 @@ nibble-level, with write-protect sense and dirty tracks (`--writeback`).
   switched-latch clear (`001` + CA2) unless U4 needs it for #8's cache,
   which it would post first.
 
+**U1, as built.** `rom/threadsnake/sony.s`, in `$FF` after iigs.s,
+native, entered through LONG veneers, its I/O long (`$00:C0xx`):
+- `sn_begin(drive)`: `$C031` = `$40` whole, LSTRB low, the mode `$0F`
+  through `sn_mode`, the drive, then the IWM's enable on (a real 3.5"
+  drive answers only while enabled; the model doesn't enforce it).
+  `$27` with nothing written if the enable never drops.
+- `sn_mode`: U11b's guard for the 3.5" side: the status first; a running
+  enable turned off and waited out (24 x 65,536 looks, past the IWM's
+  one-second timer); the mode; the status read back must show it.
+- `sn_cmd(index)`: only `sn_cmds`' five entries (`SN_IN`, `SN_OUT`,
+  `SN_STEP`, `SN_MON`, `SN_MOFF`); an index past them is refused, and
+  nothing is strobed. The lines are set with LSTRB low, then it rises once.
+- `sn_stat(reg)`: SENSE through Q6H/Q7L, never Q7H; nothing strobed.
+- `sn_end`: the motor off by its command, the enable off, the mode back
+  to `$00`, the lines low, `$C031` = `$00`.
+- `sn_stop`: both drives' motors off. ts_init calls it, so a reset
+  mid-read can't leave one spinning (#7).
+- **Slot 6 is guarded too:** rdblk writes `$C031` = `$00` before any
+  phase access, and Palimpsest's reset does the same. A program's
+  `poke(0xC031, 0x40)` used to send slot 6's recal to the 3.5" drive as
+  commands, and the read failed with FileNotFoundError. Now it reads
+  correctly and strobes nothing (pinned; the pin fails without the
+  store).
+- **Pins** (`src/rom.rs`, through `Repl::call`, a stub that `jsl`s a
+  routine): the table is exactly the five; each status line (DRVIN,
+  CSTIN on both drives, WRTPRT both ways, MOTORON both ways, TK0 both
+  ways) through the ROM; the session's log (strobes, modes `$0F`/`$00`,
+  `$C031` never read, from `io_log`); the guard with a running enable;
+  slot 6 after a 3.5" session, plain and with `$C031` poked to `$40` or
+  `$C0`; a reset with the motor on. A source lint, which proves itself
+  on mutations: the ROM only ever stores to `$C031`.
+- Left for U4 (noted, not built): `sn_begin` turns off a running
+  enable, so a 5.25" session left open (`pd_on`) would think its motor
+  was still on. U4's per-drive state owns that case.
+
 #### T7b: writing, save(), and the compiled cache
 
 | Unit | Builds | RED pin |

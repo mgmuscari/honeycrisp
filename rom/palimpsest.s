@@ -305,6 +305,7 @@ mdays:  .byte 31,28,31,30,31,30,31,31,30,31,30,31
         .org $FFD000
 reset:  sei
         cld
+        stz $C031           ; the IWM's lines to slot 6 (not the 3.5" drives)
         ldx #$FF
         txs
         sec

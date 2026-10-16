@@ -58,6 +58,7 @@ rom_files!(
     // bank $FF, below Palimpsest
     "threadsnake/prodos.s",
     "threadsnake/iigs.s",
+    "threadsnake/sony.s",
 );
 
 /// `SOURCE` line number (1-based) -> "file:line".
@@ -3621,6 +3622,214 @@ mod tests {
         assert_eq!(ram_lines(&m), 2, "{:#?}", screen(&m));
         assert_eq!(m.sys.mem.fast[KEYQ_HEAD as usize], 2, "queue drained");
     }
+
+    // ---- T7a U1: the 3.5" drive's control layer (sony.s) -------------------
+
+    fn syms() -> &'static std::collections::HashMap<String, u32> {
+        static S: std::sync::OnceLock<std::collections::HashMap<String, u32>> = std::sync::OnceLock::new();
+        S.get_or_init(|| assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF).unwrap().symbols)
+    }
+
+    fn sym(name: &str) -> u32 {
+        *syms().get(name).unwrap_or_else(|| panic!("no symbol {name}"))
+    }
+
+    /// `name`'s long entry called with A = `a`: (A, carry) at its return.
+    fn sn(r: &mut crate::threadsnake::Repl, name: &str, a: u16) -> (u16, bool) {
+        let c = r.call(sym(name), a, 20_000_000).unwrap();
+        (c.a, c.p & 1 != 0)
+    }
+
+    /// An 800K image whose every block starts with its number.
+    fn img800() -> Vec<u8> {
+        let mut img = vec![0u8; crate::drive35::BLOCKS_800K * 512];
+        for b in 0..crate::drive35::BLOCKS_800K {
+            img[b * 512] = b as u8;
+            img[b * 512 + 1] = (b >> 8) as u8;
+        }
+        img
+    }
+
+    use crate::iwm::DiskEvent;
+
+    fn strobes(r: &crate::threadsnake::Repl) -> Vec<DiskEvent> {
+        r.m.sys.iwm.disk_log.as_deref().unwrap().iter().copied().filter(|e| matches!(e, DiskEvent::Strobe { .. })).collect()
+    }
+
+    /// The ROM's command table (sony.s sn_cmds), each entry CA2 CA1 CA0
+    /// SEL: exactly the reader's five, and nothing that ejects.
+    fn sn_table() -> Vec<u8> {
+        let img = image().unwrap();
+        let at = (sym("sn_cmds") - ROM_BASE) as usize;
+        let n = (sym("sn_cmds_end") - sym("sn_cmds")) as usize;
+        img[at..at + n].to_vec()
+    }
+
+    #[test]
+    fn sony_command_table_is_the_readers_five() {
+        // DIRTN in, out; STEP; motor on, off (T7a-0's table).
+        assert_eq!(sn_table(), vec![0x00, 0x08, 0x02, 0x04, 0x0C]);
+        for (name, k) in [("SN_IN", 0), ("SN_OUT", 1), ("SN_STEP", 2), ("SN_MON", 3), ("SN_MOFF", 4)] {
+            assert_eq!(sym(name), k, "{name}");
+        }
+    }
+
+    #[test]
+    fn sony_status_lines_read_through_the_rom() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        let img = img800();
+        r.insert_disk_at(0, &img).unwrap();
+        r.m.sys.iwm.disk_log = Some(Vec::new());
+        r.m.sys.io_log = Some(Vec::new());
+        let stat = |r: &mut crate::threadsnake::Repl, reg: u16| sn(r, "sn_stat_l", reg).0;
+        assert_eq!(sn(&mut r, "sn_begin_l", 0), (0, false), "drive 1's session");
+        assert_eq!(r.m.sys.iwm.mode(), 0x0F, "the 3.5\" mode: latch, async, no timer, 2 us cells");
+        assert!(r.m.sys.iwm.motor_on(), "the enable on (a real drive answers only then)");
+        assert_eq!(stat(&mut r, 0xE), 0, "DRVIN low: a drive");
+        assert_eq!(stat(&mut r, 0x1), 0, "CSTIN low: a disk in");
+        assert_eq!(stat(&mut r, 0x3), 1, "WRTPRT high: writable");
+        assert_eq!(stat(&mut r, 0x4), 1, "MOTORON high: stopped");
+        assert_eq!(stat(&mut r, 0x5), 0, "TK0 low: at track 0");
+        r.m.sys.iwm.drives35[0].disk.as_mut().unwrap().write_protect = true;
+        assert_eq!(stat(&mut r, 0x3), 0, "WRTPRT low: protected");
+        r.m.sys.iwm.drives35[0].disk.as_mut().unwrap().write_protect = false;
+        r.m.sys.iwm.drives35[0].track = 7;
+        assert_eq!(stat(&mut r, 0x5), 1, "TK0 high off track 0");
+        r.m.sys.iwm.drives35[0].track = 0;
+        assert_eq!(sn(&mut r, "sn_cmd_l", sym("SN_MON") as u16).1, false);
+        assert_eq!(stat(&mut r, 0x4), 0, "MOTORON low: running");
+        assert!(r.m.sys.iwm.drives35[0].motor_on());
+        assert_eq!(sn(&mut r, "sn_cmd_l", 5).1, true, "an index past the table: refused");
+        assert_eq!(sn(&mut r, "sn_cmd_l", 0xFFFF).1, true);
+        sn(&mut r, "sn_end_l", 0);
+        assert!(!r.m.sys.iwm.drives35[0].motor_on(), "the drive's own motor off at the end");
+        assert!(!r.m.sys.iwm.motor_on(), "the enable off");
+        assert_eq!(r.m.sys.iwm.mode(), 0x00, "the IWM's mode as reset left it");
+        assert!(!r.m.sys.iwm.sel35, "$C031 back to slot 6");
+        // Drive 2, empty: CSTIN high.
+        sn(&mut r, "sn_begin_l", 1);
+        assert_eq!(stat(&mut r, 0x1), 1, "CSTIN high: no disk in drive 2");
+        sn(&mut r, "sn_end_l", 0);
+        // The log: every strobe one of the table's, the motor's on and off
+        // to drive 1, the off to drive 2; the mode written only in begin
+        // and end; $C031 written whole, never read.
+        let s = strobes(&r);
+        let on = DiskEvent::Strobe { drive: 0, ca: 0b010, sel: false };
+        let off = |d| DiskEvent::Strobe { drive: d, ca: 0b110, sel: false };
+        assert_eq!(s, vec![on, off(0), off(1)], "{s:?}");
+        let modes: Vec<_> = r.m.sys.iwm.disk_log.as_deref().unwrap().iter().filter(|e| matches!(e, DiskEvent::Mode(_))).copied().collect();
+        assert_eq!(modes, [0x0F, 0x00, 0x0F, 0x00].map(DiskEvent::Mode));
+        let io = r.m.sys.io_log.as_deref().unwrap();
+        assert!(io.iter().all(|&(a, w, _)| a != 0xC031 || w.is_some()), "$C031 never read");
+        assert_eq!(r.disks_unchanged(), Ok(()));
+    }
+
+    #[test]
+    fn sony_mode_waits_out_a_running_enable_and_writes_nothing() {
+        // A program started the enable (slot 6's motor, its one-second
+        // timer in mode 0): begin turns it off, waits until the status
+        // says so, then writes the mode (U11b's guard, lead #7).
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        let img = img800();
+        r.insert_disk_at(0, &img).unwrap();
+        r.m.sys.iwm.disk_log = Some(Vec::new());
+        r.exec("poke(0xC0E9, 0)", 100).unwrap();
+        assert!(r.m.sys.iwm.motor_on());
+        assert_eq!(sn(&mut r, "sn_begin_l", 0), (0, false));
+        assert_eq!(r.m.sys.iwm.mode(), 0x0F);
+        sn(&mut r, "sn_end_l", 0);
+        assert_eq!(r.disks_unchanged(), Ok(()));
+    }
+
+    #[test]
+    fn slot_6_after_a_3_5_session_strobes_no_3_5_command() {
+        // Reviewer #3, lead #5: a 3.5" session, then a slot 6 read (its
+        // recal and seeks drive the phase lines): not one strobe reaches
+        // a 3.5" drive, and neither disk changes. And with $C031's 3.5"
+        // select left set by a program, rdblk clears it first.
+        use crate::prodos::{build, Node, BLOCKS_140K};
+        let five = build(&[Node::File("data.txt".into(), b"hello\n".to_vec())], "FIVE", BLOCKS_140K).unwrap();
+        let img = img800();
+        for poke in ["", "poke(0xC031, 0x40)", "poke(0xC031, 0xC0)"] {
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            r.insert_disk_at(0, &five).unwrap();
+            r.insert_disk_at(0, &img).unwrap();
+            r.m.sys.iwm.disk_log = Some(Vec::new());
+            sn(&mut r, "sn_begin_l", 0);
+            sn(&mut r, "sn_cmd_l", sym("SN_MON") as u16);
+            sn(&mut r, "sn_end_l", 0);
+            let before = strobes(&r).len();
+            if !poke.is_empty() {
+                r.exec(poke, 100).unwrap();
+            }
+            let out = r.exec("print(open('data.txt').read(), end='')", 4000).unwrap();
+            assert_eq!(out.text, "hello\n", "{poke}");
+            assert_eq!(strobes(&r).len(), before, "{poke}: no 3.5\" command from slot 6's read: {:?}", &strobes(&r)[before..]);
+            assert!(r.m.sys.iwm.drives35[0].disk.is_some(), "{poke}: not ejected");
+            assert_eq!(r.disks_unchanged(), Ok(()), "{poke}");
+        }
+    }
+
+    #[test]
+    fn a_reset_stops_the_3_5_motor() {
+        // Lead #7: a Ctrl-Reset with the 3.5" motor running: ts_init turns
+        // it off through the table's motor-off, and nothing is written.
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        let img = img800();
+        r.insert_disk_at(0, &img).unwrap();
+        r.m.sys.iwm.disk_log = Some(Vec::new());
+        sn(&mut r, "sn_begin_l", 0);
+        sn(&mut r, "sn_cmd_l", sym("SN_MON") as u16);
+        assert!(r.m.sys.iwm.drives35[0].motor_on());
+        r.m.reset();
+        let mut back = false;
+        for _ in 0..600 {
+            r.m.run_frame();
+            if crate::threadsnake::screen(&r.m).iter().any(|l| l.starts_with(">>>")) {
+                back = true;
+                break;
+            }
+        }
+        assert!(back, "back at >>>");
+        assert!(!r.m.sys.iwm.drives35[0].motor_on(), "the 3.5\" motor off after a reset");
+        assert!(!r.m.sys.iwm.sel35);
+        let table = sn_table();
+        for e in strobes(&r) {
+            let DiskEvent::Strobe { ca, sel, .. } = e else { unreachable!() };
+            assert!(table.contains(&(ca << 1 | sel as u8)), "{e:?} is in the table");
+        }
+        assert_eq!(r.disks_unchanged(), Ok(()));
+    }
+
+    /// Every line of `files` that touches $C031 other than by a store.
+    fn c031_lint(files: &[(&str, &str)]) -> Vec<String> {
+        let mut bad = Vec::new();
+        for (name, text) in files {
+            for (n, raw) in text.lines().enumerate() {
+                let code = raw.split(';').next().unwrap().trim();
+                if !code.to_ascii_uppercase().contains("C031") || code.contains('=') { continue; }
+                let code = match code.split_once(':') {
+                    Some((l, rest)) if !l.contains(' ') && !l.is_empty() && !["f", "a", "z"].contains(&l) => rest.trim(),
+                    _ => code,
+                };
+                let mn = code.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+                if !["sta", "stz"].contains(&mn.as_str()) {
+                    bad.push(format!("{name}:{}: {}", n + 1, raw.trim()));
+                }
+            }
+        }
+        bad
+    }
+
+    #[test]
+    fn the_rom_never_reads_c031() {
+        // Lead #7: $C031 is written whole, never read-modify-written; the
+        // ROM has no reason to read it at all.
+        let bad = c031_lint(FILES);
+        assert!(bad.is_empty(), "$C031 read or changed in place:\n{}", bad.join("\n"));
+        for line in ["        lda f:$00C031", "@q:     lda $C031", "        tsb $C031", "x:  ora f:$00C031"] {
+            assert_eq!(c031_lint(&[("t.s", line)]).len(), 1, "{line} caught");
+        }
+        assert!(c031_lint(&[("t.s", "@s:     sta f:$00C031\n        stz $C031")]).is_empty());
+    }
 }
-
-

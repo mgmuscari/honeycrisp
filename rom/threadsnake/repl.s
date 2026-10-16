@@ -69,6 +69,8 @@ ts_init:
         sta f:pd_res
         sta f:pd_spin
         M16
+        jsl sn_stop_l           ; (the 3.5" drives' motors off, by their
+                                ; command: a reset mid-read, T7a U1, #7)
         lda ts_magic
         cmp #TS_MAGIC
         beq @warm
