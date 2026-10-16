@@ -21,6 +21,8 @@ pub struct Repl {
     pub m: Machine,
     /// Serial bytes already returned to the caller.
     seen: usize,
+    /// Every image `insert_disk` put in, for `disks_unchanged`.
+    inserted: Vec<Vec<u8>>,
 }
 
 /// The output of one line typed at the REPL.
@@ -67,7 +69,7 @@ impl Repl {
                     m.run_frame();
                 }
                 m.sys.write(TS_FLAGS as u32, TS_SERIAL);
-                return Ok(Repl { m, seen: 0 });
+                return Ok(Repl { m, seen: 0, inserted: Vec::new() });
             }
         }
         Err(format!("no >>> prompt after {BOOT_FRAMES} frames:\n{}", screen(&m).join("\n")))
@@ -83,7 +85,16 @@ impl Repl {
     /// Put a ProDOS image (.po, 140K) in slot 6 drive 1, where `import`
     /// and `open()` read (T6a).
     pub fn insert_disk(&mut self, image: &[u8]) -> Result<(), String> {
-        self.m.insert_disk(0, image, "disk.po")
+        self.m.insert_disk(0, image, "disk.po")?;
+        self.inserted.push(image.to_vec());
+        Ok(())
+    }
+
+    /// The never-write check on every disk inserted (`Iwm::unchanged`:
+    /// no nibble written, each still in, its tracks and image as built).
+    pub fn disks_unchanged(&mut self) -> Result<(), String> {
+        let disks: Vec<(usize, &[u8])> = self.inserted.iter().map(|i| (0, &i[..])).collect();
+        self.m.sys.iwm.unchanged(&disks)
     }
 
     /// Put `src` in the program buffer, where `run()` finds it.

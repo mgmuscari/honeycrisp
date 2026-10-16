@@ -4210,6 +4210,59 @@ nibble-level, with write-protect sense and dirty tracks (`--writeback`).
 - Every walk over the disk's own pointers is bounded. The motor is off
   after every session.
 
+**T7a-0, as built.**
+- **The base** (k0 = e0d06e7, measured in a clean export):
+  - banks: `$FC` 62,884 (2,855 free), `$FD` 39,764, `$FE` 59,363
+    (6,173 in its last run), `$FF` 17,244 below `$C100` with
+    `$FF:435C-C0FF` free (32,164). The bridge's run, `$FF:F651-FB2E`,
+    has 1,246: the 3.5" layer cannot live in the bridge, so it goes in
+    `$FF` below `$C100`, native, and reaches `$C0xx` long (bank `$FF`
+    has no I/O). How rdblk (emulation mode, in the bridge) reaches it
+    is U4's call.
+  - boot 60; bench: while 327, for 137, call 177, call_kw 260, gl_read
+    283, gl_builtin 317, append 189, lower_split 214, split 165,
+    dict_get 177, sorted 228, iters 321, sorted_key 638,
+    raise_keyerror 217, raise_hasattr 83, fmt_bench 168, fstr_bench
+    139, import math 93.
+- **The protocol, pinned against the model** (`src/drive35.rs`,
+  `rom_protocol`): status reads (DRVIN, 800K, CSTIN, WRTPRT, MOTORON,
+  TK0, STEP, SWITCHED) strobe nothing; a seek is DIRTN then STEP, one
+  track a strobe, held within 0-79; a sector of every zone, both sides,
+  reads back through the IWM byte for byte; and the session's end
+  (motor off, enable off). Facts the ROM must honour:
+  - **any rise of LSTRB commits** whatever CA0-CA2 and SEL hold, so the
+    lines are set with LSTRB low, always; changes under a high LSTRB
+    commit nothing;
+  - the mode (`$0F`: latch, async, no timer, 2 us cells) is written only
+    with the IWM's enable off. With it on, the same Q6H/Q7H store writes
+    a nibble onto the track under the head (U11b, on the 3.5" side;
+    pinned). `Iwm::mode()` lets a pin see the 2 us bit, and the log
+    each write (lead #7: the exact mode before every read, each drive);
+  - the phase lines are shared: a Disk II recal run with `$C031` bit 6
+    still set strobes 3.5" commands (pinned; the log sees it).
+    So sel35 is cleared before any slot 6 phase access, by whoever
+    makes one (mailbox reviewer #3; U1 and U4 build and pin it).
+- **"Unchanged" is three checks** (verifier #2, A; lead #6), in one
+  shared helper, `Iwm::unchanged(&[(drive, image)])` (and
+  `Repl::disks_unchanged` for every disk a test inserted): no nibble
+  written or tried, each disk still in (an eject fails it), every nibble
+  track as `from_image` builds it, and the image equal. The image alone
+  hides a garbled sector (pinned). Every disk-read pin that predates T7a
+  (oracle, pythia, rom.rs) now uses it; the one whose tracks are damaged
+  on purpose keeps the nibble count. `nibbles_written` now survives
+  /RESET, so a reset mid-read can't hide a write.
+- **The disk log** (lead #6): `Iwm::disk_log`, off by default as
+  `io_log` is, kept across /RESET. It records every LSTRB command
+  (`Strobe { drive, ca: CA2 CA1 CA0, sel }`, whatever path raised it,
+  slot 6's phase code included), every mode-register write (`Mode`),
+  and every `$C031` write (`Diskreg`, through `Iwm::set_diskreg`). The
+  never-write pins assert against it. **The reader's table** (U1 lists
+  it in the ROM and pins it): DIRTN in and out (`000`, CA2 low/high),
+  STEP (`010`, CA2 low), motor on and off (`100`, CA2 low/high).
+  Nothing else; never eject (`110`, CA2 high), and not the
+  switched-latch clear (`001` + CA2) unless U4 needs it for #8's cache,
+  which it would post first.
+
 #### T7b: writing, save(), and the compiled cache
 
 | Unit | Builds | RED pin |

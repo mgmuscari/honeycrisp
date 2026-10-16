@@ -75,10 +75,9 @@ fn iigs(src: &str, disk: Option<&[u8]>, frames: u64, torture: bool) -> Result<(S
     }
     r.load_program(src)?;
     let out = r.exec("run()", frames)?;
-    // (T6a U11b, reviewer #39: the reader writes nothing, ever)
-    if r.m.sys.iwm.nibbles_written != 0 {
-        return Err(format!("{} nibbles written to the disk", r.m.sys.iwm.nibbles_written));
-    }
+    // (T6a U11b, reviewer #39: the reader writes nothing, ever; T7a-0,
+    // lead #6: by the three-part check)
+    r.disks_unchanged()?;
     Ok((out.text, out.frames))
 }
 
@@ -770,6 +769,7 @@ fn a_failed_disk_read_ends_with_the_motor_off() {
     // (PD_FIELDS address fields, PD_TRIES checksums: 246 frames, a good
     // disk's open() of two blocks 73; it was 32 tries a sector at U5).
     assert!(out.frames <= 260, "a block of bad checksums: open() {} frames", out.frames);
+    assert_eq!(r.m.sys.iwm.nibbles_written, 0, "(its tracks are damaged on purpose: no image to compare)");
     assert!(!r.m.sys.iwm.motor_on(), "the motor is off after the failed read");
     r.load_program(LOOP).unwrap();
     let after = r.exec("run()", 2000).unwrap();
@@ -779,6 +779,7 @@ fn a_failed_disk_read_ends_with_the_motor_off() {
     r.insert_disk(&img).unwrap();
     assert_eq!(r.exec("print(open('data.txt').read())", 2000).unwrap().text, "hello\n\n");
     assert!(!r.m.sys.iwm.motor_on(), "the motor is off after the read");
+    assert_eq!(r.disks_unchanged(), Ok(()), "the disk unchanged");
     r.load_program(LOOP).unwrap();
     let after = r.exec("run()", 2000).unwrap();
     assert!(after.frames <= base + 1, "the loop after a read: {} frames, {base} before", after.frames);
@@ -823,7 +824,7 @@ fn read_on(img: &[u8], path: &str, budget: u64) -> String {
     r.insert_disk(img).unwrap();
     let out = r.exec(&format!("print(open({path:?}).read(), end='')"), budget).unwrap().text;
     assert!(!r.m.sys.iwm.motor_on(), "the motor is off after open({path:?}): {out}");
-    assert_eq!(r.m.sys.iwm.nibbles_written, 0, "nothing written by open({path:?})");
+    assert_eq!(r.disks_unchanged(), Ok(()), "nothing written by open({path:?})");
     out
 }
 
@@ -948,6 +949,7 @@ fn ctrl_c_stops_a_long_read_within_a_block() {
     }
     assert!(n <= 25, "stopped within a block: {n} frames");
     assert!(!r.m.sys.iwm.motor_on(), "the motor is off");
+    assert_eq!(r.disks_unchanged(), Ok(()), "the disk unchanged");
     assert_eq!(r.exec("print(t)", 60).unwrap().text, "KeyboardInterrupt\n>>> None\n");
 }
 
@@ -969,6 +971,7 @@ fn an_import_tries_both_names_in_one_disk_session() {
         let o = r.exec(line, 3000).unwrap();
         assert_eq!(o.text, "", "{line}");
         assert!(!r.m.sys.iwm.motor_on(), "the motor is off after {line}");
+        assert_eq!(r.disks_unchanged(), Ok(()), "the disk unchanged");
         o.frames
     };
     let (m, pk) = (frames("import m"), frames("import pk"));
@@ -995,6 +998,7 @@ fn a_leading_slash_is_the_disks_root_and_never_its_volume() {
     let mut r = Repl::boot().unwrap();
     r.insert_disk(&img).unwrap();
     assert_eq!(r.exec("import pkg.mod; print(pkg.mod.X, pkg.mod.__file__)", 3000).unwrap().text, "pkg.mod /pkg/mod.py\n");
+    assert_eq!(r.disks_unchanged(), Ok(()), "the disk unchanged");
 }
 
 /// T6a U11b (reviewer #38, lead #39): the reader never writes to a
@@ -1008,16 +1012,11 @@ fn a_read_with_the_motor_already_running_writes_nothing() {
     for setup in ["poke(0xC0E9, 0)", "poke(0xC0E9, 0); poke(0xC0EA, 0)"] {
         let mut r = Repl::boot().unwrap();
         r.insert_disk(&img).unwrap();
-        let before = r.m.sys.iwm.disks[0].as_ref().unwrap().tracks.clone();
         r.exec(setup, 100).unwrap();
         assert!(r.m.sys.iwm.motor_on(), "{setup}: the motor runs");
         let out = r.exec("print(open('data.txt').read(), end='')", 4000).unwrap();
         assert_eq!(out.text, "hello\n", "{setup}");
-        let after = &r.m.sys.iwm.disks[0].as_ref().unwrap().tracks;
-        for (t, (a, b)) in before.iter().zip(after).enumerate() {
-            assert!(a == b, "{setup}: track {t} was written");
-        }
-        assert_eq!(r.m.sys.iwm.nibbles_written, 0, "{setup}: no nibble written");
+        assert_eq!(r.disks_unchanged(), Ok(()), "{setup}: nothing written");
         assert!(!r.m.sys.iwm.motor_on(), "{setup}: the motor is off after");
     }
 }
@@ -1059,6 +1058,7 @@ fn a_reset_mid_read_leaves_the_next_open_working() {
         r.m.sys.write(0x00_6A10, ht);
         assert_eq!(r.exec("print(open('data.txt').read(), end='')", 4000).unwrap().text, "hello\n", "pd_ht {ht:#x}");
     }
+    assert_eq!(r.disks_unchanged(), Ok(()), "the disk unchanged");
 }
 
 /// T6a U11c (reviewer #42, lead #43): a head left on a half track (a
@@ -1078,6 +1078,7 @@ fn a_head_on_a_half_track_recalibrates_and_reads() {
         r.m.sys.write(0x00_6A10, pd_ht);
         assert_eq!(r.exec("print(open('data.txt').read(), end='')", 4000).unwrap().text, "hello\n", "head {head}, pd_ht {pd_ht}");
         assert!(!r.m.sys.iwm.motor_on());
+        assert_eq!(r.disks_unchanged(), Ok(()), "the disk unchanged");
     }
     // No disk: the first open() after boot recals once (332 frames, 100
     // before U11c); once that has proven the head, no disk is quick again.
@@ -1114,6 +1115,7 @@ fn a_cold_start_recalibrates_once() {
         assert_eq!(o.text, "hello\n", "pd_ht {ht:#x}");
         assert!(o.frames <= cold.frames + 20, "pd_ht {ht:#x}: {} frames (cold {})", o.frames, cold.frames);
     }
+    assert_eq!(r.disks_unchanged(), Ok(()), "the disk unchanged");
 }
 
 /// T6a U11d (lead #47): Ctrl-C during a cold start's recalibration stops
@@ -1139,4 +1141,5 @@ fn ctrl_c_stops_a_cold_recalibration() {
     assert!(n <= 12, "stopped within 0.2 s: {n} frames");
     assert!(!r.m.sys.iwm.motor_on(), "the motor is off");
     assert_eq!(r.exec("print(open('data.txt').read(), end='')", 4000).unwrap().text, "KeyboardInterrupt\n>>> hello\n");
+    assert_eq!(r.disks_unchanged(), Ok(()), "the disk unchanged");
 }

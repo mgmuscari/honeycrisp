@@ -1597,6 +1597,7 @@ mod tests {
             let e = ex("iigs.text(1)");
             assert!(e.starts_with("TypeError: text") && !e.contains('<'), "{e}");
             assert_eq!(ex("print(iigs.text.__name__ is iigs.text.__name__)"), "True\n", "interned once (#11)");
+            assert_eq!(r.disks_unchanged(), Ok(()), "the disk unchanged");
         }
     }
 

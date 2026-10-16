@@ -473,8 +473,7 @@ impl System {
             0xC02D => self.mem.slotromsel = val,
             0xC031 => {
                 self.diskreg = val;
-                self.iwm.sel35 = val & 0x40 != 0;
-                self.iwm.head = val & 0x80 != 0;
+                self.iwm.set_diskreg(val);
             }
             0xC032 => {
                 if val & 0x20 == 0 { self.vgc_flags &= !0x20; }

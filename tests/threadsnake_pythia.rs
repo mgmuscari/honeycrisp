@@ -1572,6 +1572,7 @@ fn a_closed_files_valueerror_never_pauses() {
     let out = r.exec("for l in f: pass", 600).unwrap().text;
     assert_eq!(out, "ValueError: I/O operation on closed file.\n");
     assert!(pauses.lock().unwrap().is_empty(), "no pause: {:?}", pauses.lock().unwrap());
+    assert_eq!(r.disks_unchanged(), Ok(()), "the disk unchanged");
 }
 
 /// T6a U5b (#21): KILL during an agent's long disk read stops it within a
@@ -1600,6 +1601,7 @@ fn kill_stops_a_long_disk_read_within_a_block() {
     run_until(&mut r, 30, |r| { n += 1; screen(&r.m).iter().any(|l| l.contains("KeyboardInterrupt")) });
     assert!(n < 30, "KeyboardInterrupt within a block:\n{}", screen(&r.m).join("\n"));
     assert!(!r.m.sys.iwm.motor_on(), "the motor is off");
+    assert_eq!(r.disks_unchanged(), Ok(()), "the disk unchanged");
     kill_resets(&mut r, &audit, 30);
 }
 
@@ -1627,6 +1629,7 @@ fn kill_stops_a_cold_recalibration_within_a_fifth_of_a_second() {
     r.m.sys.write(0x00_C0C9, KILL_KEY);
     run_until(&mut r, 12, |r| screen(&r.m).iter().any(|l| l.contains("KeyboardInterrupt")));
     assert!(!r.m.sys.iwm.motor_on(), "the motor is off");
+    assert_eq!(r.disks_unchanged(), Ok(()), "the disk unchanged");
     kill_resets(&mut r, &audit, 30);
 }
 

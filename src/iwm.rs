@@ -139,6 +139,20 @@ impl Disk525 {
     }
 }
 
+/// One event on the disk port, for the never-write pins (Threadsnake
+/// T7a-0, lead #6): what the software told the drives, whatever path
+/// told it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiskEvent {
+    /// LSTRB's rising edge with `$C031`'s 3.5" select set: a command to
+    /// 3.5" drive `drive` (0, 1), with `ca` = CA2 CA1 CA0 and SEL.
+    Strobe { drive: u8, ca: u8, sel: bool },
+    /// A mode-register write (Q6H, then a store to Q7H, the enable off).
+    Mode(u8),
+    /// A write to `$C031`, whole.
+    Diskreg(u8),
+}
+
 #[derive(Default)]
 pub struct Iwm {
     pub disks: [Option<Disk525>; 2],
@@ -169,6 +183,9 @@ pub struct Iwm {
     /// there marginally, sometimes well and sometimes not at all; this is
     /// the pessimistic end (Threadsnake T6a U11c, lead #45).
     pub silent_half_tracks: bool,
+    /// When Some, every `DiskEvent` is appended (off by default, as
+    /// `System::io_log`). Kept across /RESET, as `nibbles_written` is.
+    pub disk_log: Option<Vec<DiskEvent>>,
 }
 
 impl Iwm {
@@ -177,7 +194,52 @@ impl Iwm {
         let disks = std::mem::take(&mut self.disks);
         let drives35 = std::mem::take(&mut self.drives35);
         let heads = self.half_track;
-        *self = Iwm { disks, drives35, half_track: heads, ..Default::default() };
+        let (log, written) = (self.disk_log.take(), self.nibbles_written);
+        *self = Iwm { disks, drives35, half_track: heads, disk_log: log, nibbles_written: written, ..Default::default() };
+    }
+
+    fn record(&mut self, e: DiskEvent) {
+        if let Some(l) = &mut self.disk_log { l.push(e); }
+    }
+
+    /// A write to `$C031`: bit 6 the 3.5" select, bit 7 SEL.
+    pub fn set_diskreg(&mut self, val: u8) {
+        self.sel35 = val & 0x40 != 0;
+        self.head = val & 0x80 != 0;
+        self.record(DiskEvent::Diskreg(val));
+    }
+
+    /// The never-write check (Threadsnake T7a-0, lead #6), for each
+    /// `(drive, image)` as `Machine::insert_disk` placed it (800K: the
+    /// 3.5" drive, else the 5.25"): no nibble written or tried since
+    /// power-on, the disk still in, every nibble track as built from the
+    /// image, and the image read back equal. Err says which failed.
+    pub fn unchanged(&mut self, disks: &[(usize, &[u8])]) -> Result<(), String> {
+        if self.nibbles_written != 0 {
+            return Err(format!("{} nibbles written", self.nibbles_written));
+        }
+        for &(drive, img) in disks {
+            if img.len() == crate::drive35::BLOCKS_800K * 512 {
+                let d = self.drives35[drive].disk.as_mut().ok_or(format!("3.5\" drive {drive}: no disk"))?;
+                let fresh = crate::drive35::Disk35::from_image(img)?;
+                if let Some(t) = (0..d.tracks.len()).find(|&t| d.tracks[t] != fresh.tracks[t]) {
+                    return Err(format!("3.5\" drive {drive}: track {} side {} changed", t / 2, t % 2));
+                }
+                if d.to_image() != img {
+                    return Err(format!("3.5\" drive {drive}: the image changed"));
+                }
+            } else {
+                let d = self.disks[drive].as_ref().ok_or(format!("5.25\" drive {drive}: no disk"))?;
+                let fresh = Disk525::from_image(img, d.order)?;
+                if let Some(t) = (0..d.tracks.len()).find(|&t| d.tracks[t] != fresh.tracks[t]) {
+                    return Err(format!("5.25\" drive {drive}: track {t} changed"));
+                }
+                if d.to_image() != img {
+                    return Err(format!("5.25\" drive {drive}: the image changed"));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn nibble_ticks(&self) -> u64 {
@@ -205,6 +267,12 @@ impl Iwm {
 
     pub fn motor_on(&self) -> bool {
         self.motor
+    }
+
+    /// The mode register's five bits (Q6H Q7H with the enable off): for
+    /// pins that the ROM's 3.5" reader sets 2 us cells (Threadsnake T7a).
+    pub fn mode(&self) -> u8 {
+        self.mode
     }
 
     pub fn advance(&mut self, ticks: u64) {
@@ -284,6 +352,8 @@ impl Iwm {
                 if on { self.phases |= bit } else { self.phases &= !bit }
                 // LSTRB (PH3) rising edge commits a command to the drive.
                 if n >> 1 == 3 && on && was & 8 == 0 {
+                    let e = DiskEvent::Strobe { drive: self.drive2 as u8, ca: self.phases & 7, sel: self.head };
+                    self.record(e);
                     let cmd = (self.phases & 3) << 1 | self.head as u8;
                     let ca2 = self.phases & 4 != 0;
                     self.drives35[self.drive2 as usize].command(cmd, ca2);
@@ -318,7 +388,8 @@ impl Iwm {
                     self.drain_at = if ticks >= self.drain_at { ticks + nt } else { self.drain_at + nt };
                     self.write_nibble(v)
                 } else {
-                    self.mode = v & 0x1F
+                    self.mode = v & 0x1F;
+                    self.record(DiskEvent::Mode(self.mode));
                 }
             }
             return 0;
@@ -343,6 +414,102 @@ impl Iwm {
 mod tests {
     use super::*;
 
+
+    fn disk35() -> Vec<u8> {
+        (0..crate::drive35::BLOCKS_800K * 512).map(|i| (i * 7 + i / 512) as u8).collect()
+    }
+
+    #[test]
+    fn the_disk_log_is_off_until_asked_for() {
+        let mut w = Iwm::default();
+        assert!(w.disk_log.is_none());
+        w.set_diskreg(0x40);
+        w.access(0xC0E7, None, 0);
+        assert!(w.disk_log.is_none(), "nothing kept unless asked");
+    }
+
+    #[test]
+    fn the_disk_log_records_strobes_modes_and_c031() {
+        let mut w = Iwm::default();
+        w.drives35[1].insert(crate::drive35::Disk35::from_image(&disk35()).unwrap());
+        w.disk_log = Some(Vec::new());
+        // The mode, with the enable off: logged.
+        w.access(0xC0ED, None, 0);
+        w.access(0xC0EF, Some(0x0F), 0);
+        w.access(0xC0EC, None, 0);
+        // $C031 whole: 3.5" select and SEL.
+        w.set_diskreg(0xC0);
+        // Drive 2; CA1 on, CA2 on, then LSTRB up: CA2 CA1 CA0 = 110 with SEL
+        // high (command 101, a no-op to the model, logged as it is).
+        w.access(0xC0EB, None, 0);
+        w.access(0xC0E3, None, 0);
+        w.access(0xC0E5, None, 0);
+        w.access(0xC0E7, None, 0);
+        w.access(0xC0E6, None, 0);
+        // With 3.5" select off, PH3's rise is a Disk II phase: no strobe.
+        w.set_diskreg(0x00);
+        w.access(0xC0E7, None, 0);
+        assert_eq!(w.disk_log.as_deref().unwrap(), &[
+            DiskEvent::Mode(0x0F),
+            DiskEvent::Diskreg(0xC0),
+            DiskEvent::Strobe { drive: 1, ca: 0b110, sel: true },
+            DiskEvent::Diskreg(0x00),
+        ]);
+        // A Q6H Q7H store with the enable on is a nibble, not a mode.
+        w.access(0xC0E9, None, 0);
+        w.access(0xC0ED, None, 0);
+        w.access(0xC0EF, Some(0x0C), 10);
+        assert_eq!(w.disk_log.as_ref().unwrap().len(), 4, "no Mode logged");
+        assert_eq!(w.nibbles_written, 1);
+    }
+
+    #[test]
+    fn reset_keeps_the_log_and_the_write_count() {
+        let mut w = Iwm::default();
+        w.disk_log = Some(Vec::new());
+        w.set_diskreg(0x40);
+        w.access(0xC0E9, None, 0);
+        w.access(0xC0ED, None, 0);
+        w.access(0xC0EF, Some(0), 10);
+        w.reset();
+        assert_eq!(w.nibbles_written, 1, "a write before a reset still counts");
+        assert_eq!(w.disk_log.as_deref().unwrap(), &[DiskEvent::Diskreg(0x40)]);
+        assert!(!w.sel35);
+    }
+
+    #[test]
+    fn unchanged_is_three_checks_on_both_drives() {
+        let img35 = disk35();
+        let img525: Vec<u8> = (0..143360).map(|i| (i * 3) as u8).collect();
+        let fresh = || {
+            let mut w = Iwm::default();
+            w.drives35[0].insert(crate::drive35::Disk35::from_image(&img35).unwrap());
+            w.disks[0] = Some(Disk525::from_image(&img525, Order::ProDos).unwrap());
+            w
+        };
+        let both = [(0, &img35[..]), (0, &img525[..])];
+        assert_eq!(fresh().unchanged(&both), Ok(()));
+        // A nibble tried, onto a protected disk: nothing changed, but a write.
+        let mut w = fresh();
+        w.nibbles_written = 1;
+        assert!(w.unchanged(&both).is_err());
+        // A garbled 3.5" data field: the image can't tell, the tracks can.
+        let mut w = fresh();
+        let d = w.drives35[0].disk.as_mut().unwrap();
+        let at = d.tracks[0].iter().position(|&b| b == 0xAD).unwrap();
+        d.tracks[0][at + 10..at + 210].fill(0xFF);
+        d.mark_dirty(0);
+        assert!(d.to_image() == img35);
+        assert!(w.unchanged(&both).unwrap_err().contains("3.5"));
+        // A 5.25" track changed.
+        let mut w = fresh();
+        w.disks[0].as_mut().unwrap().tracks[5][100] ^= 0x01;
+        assert!(w.unchanged(&both).unwrap_err().contains("5.25"));
+        // Ejected.
+        let mut w = fresh();
+        w.drives35[0].command(0b110, true);
+        assert!(w.unchanged(&both).unwrap_err().contains("no disk"));
+    }
 
     #[test]
     fn gcr_table_is_the_valid_disk_byte_set() {

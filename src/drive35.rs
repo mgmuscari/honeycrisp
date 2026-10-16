@@ -331,3 +331,307 @@ mod tests {
         assert!(dr.disk.is_none());
     }
 }
+
+/// T7a-0: the protocol as the ROM will drive it, through the IWM's soft
+/// switches ($C0E0-$C0EF) with $C031's bits (sel35, head) set directly,
+/// pinned against this model. A change to the model that would break
+/// the ROM's 3.5" reader breaks one of these first.
+#[cfg(test)]
+mod rom_protocol {
+    use super::*;
+    use crate::iwm::{DiskEvent, Iwm};
+
+    /// A drive-1 3.5" disk whose every block starts with its number.
+    fn iwm_with_disk() -> (Iwm, Vec<u8>) {
+        let mut img = vec![0u8; BLOCKS_800K * 512];
+        for b in 0..BLOCKS_800K {
+            img[b * 512] = b as u8;
+            img[b * 512 + 1] = (b >> 8) as u8;
+            img[b * 512 + 511] = 0xA5 ^ b as u8;
+        }
+        let mut w = Iwm::default();
+        w.drives35[0].insert(Disk35::from_image(&img).unwrap());
+        w.sel35 = true; // $C031 bit 6
+        w.disk_log = Some(Vec::new());
+        (w, img)
+    }
+
+    /// Nothing written, by the shared three-part check (`Iwm::unchanged`).
+    fn untouched(w: &mut Iwm, img: &[u8]) {
+        assert_eq!(w.unchanged(&[(0, img)]), Ok(()));
+    }
+
+    /// The commands drive `drive` was sent, from the disk log, counted
+    /// under CA2 << 3 | CA1 CA0 SEL.
+    fn strobes(w: &Iwm, drive: u8) -> [u32; 16] {
+        let mut n = [0u32; 16];
+        for e in w.disk_log.as_deref().unwrap() {
+            if let DiskEvent::Strobe { drive: d, ca, sel } = *e {
+                if d == drive {
+                    n[((ca & 4) << 1 | (ca & 3) << 1 | sel as u8) as usize] += 1;
+                }
+            }
+        }
+        n
+    }
+
+    /// The four phase lines as CA0 CA1 CA2 LSTRB: line n on or off.
+    fn line(w: &mut Iwm, n: u16, on: bool) {
+        w.access(0xC0E0 + n * 2 + on as u16, None, 0);
+    }
+
+    /// Select register `reg` = CA2 CA1 CA0 SEL, LSTRB held low.
+    fn select(w: &mut Iwm, reg: u8) {
+        line(w, 3, false);
+        w.head = reg & 1 != 0; // $C031 bit 7
+        for n in 0..3 {
+            line(w, n, reg >> (n + 1) & 1 != 0);
+        }
+    }
+
+    /// SENSE through the status register (Q6H, Q7L): bit 7.
+    fn sense(w: &mut Iwm, reg: u8) -> bool {
+        select(w, reg);
+        w.access(0xC0ED, None, 0);
+        let s = w.access(0xC0EE, None, 0);
+        w.access(0xC0EC, None, 0);
+        s & 0x80 != 0
+    }
+
+    /// Command `cmd` = CA1 CA0 SEL with data CA2: the lines set with
+    /// LSTRB low, then LSTRB up and down.
+    fn strobe(w: &mut Iwm, cmd: u8, ca2: bool) {
+        select(w, (ca2 as u8) << 3 | (cmd >> 1 & 3) << 1 | cmd & 1);
+        line(w, 3, true);
+        line(w, 3, false);
+    }
+
+    const DIRTN: u8 = 0b000;
+    const SWITCHED: u8 = 0b001;
+    const STEP: u8 = 0b010;
+    const MOTOR: u8 = 0b100;
+    const EJECT: u8 = 0b110;
+
+    #[test]
+    fn status_reads_strobe_nothing() {
+        let (mut w, _) = iwm_with_disk();
+        assert!(!sense(&mut w, 0xE), "DRVIN low: a drive is there");
+        assert!(sense(&mut w, 0xF), "an 800K drive");
+        assert!(!sense(&mut w, 0x1), "CSTIN low: a disk in place");
+        assert!(sense(&mut w, 0x3), "WRTPRT high: not protected");
+        assert!(sense(&mut w, 0x4), "MOTORON high: stopped");
+        assert!(!sense(&mut w, 0x5), "TK0 low: at track 0");
+        assert!(sense(&mut w, 0x2), "STEP high: no step under way");
+        assert!(sense(&mut w, 0x6), "SWITCHED high after an insert");
+        w.drives35[0].disk.as_mut().unwrap().write_protect = true;
+        assert!(!sense(&mut w, 0x3), "WRTPRT low: protected");
+        w.drives35[1] = Drive35::default();
+        w.access(0xC0EB, None, 0); // drive 2: empty
+        assert!(sense(&mut w, 0x1), "CSTIN high: no disk");
+        w.access(0xC0EA, None, 0);
+        assert_eq!(strobes(&w, 0), [0; 16], "a status read is never a command");
+        assert_eq!(strobes(&w, 1), [0; 16]);
+        assert_eq!(w.nibbles_written, 0);
+    }
+
+    #[test]
+    fn lstrb_commits_on_its_rising_edge_only() {
+        let (mut w, _) = iwm_with_disk();
+        // Any rise of PH3 in 3.5" mode commits whatever the lines hold
+        // (here 000 with CA2 low: DIRTN in), so the ROM sets the lines
+        // with LSTRB low, always.
+        line(&mut w, 3, true);
+        let mut want = [0u32; 16];
+        want[DIRTN as usize] = 1;
+        assert_eq!(strobes(&w, 0), want);
+        // While it stays high, the lines change and nothing is committed.
+        line(&mut w, 2, true);
+        line(&mut w, 1, true);
+        line(&mut w, 0, true);
+        assert_eq!(strobes(&w, 0), want);
+        assert!(w.drives35[0].disk.is_some(), "110 with CA2 high (eject) set up under a high LSTRB: not committed");
+        // Every command is counted under CA2 << 3 | CA1 CA0 SEL.
+        strobe(&mut w, MOTOR, false);
+        assert!(!sense(&mut w, 0x4), "motor on");
+        want[MOTOR as usize] = 1;
+        assert_eq!(strobes(&w, 0), want);
+        strobe(&mut w, MOTOR, true);
+        assert!(sense(&mut w, 0x4), "motor off");
+        want[8 | MOTOR as usize] = 1;
+        assert_eq!(strobes(&w, 0), want);
+        strobe(&mut w, SWITCHED, true);
+        assert!(!sense(&mut w, 0x6), "the switched latch cleared");
+    }
+
+    #[test]
+    fn seek_steps_one_track_a_strobe_within_0_to_79() {
+        let (mut w, _) = iwm_with_disk();
+        strobe(&mut w, DIRTN, false); // in: toward 79
+        for t in 1..=79 {
+            strobe(&mut w, STEP, false);
+            assert_eq!(w.drives35[0].track, t);
+            assert!(sense(&mut w, 0x2), "STEP high again at once (the model's step takes no time)");
+            assert!(sense(&mut w, 0x5), "TK0 high off track 0");
+        }
+        strobe(&mut w, STEP, false);
+        assert_eq!(w.drives35[0].track, 79, "stops at the last track");
+        strobe(&mut w, DIRTN, true); // out
+        assert!(sense(&mut w, 0x0), "DIRTN reads back out");
+        for _ in 0..85 {
+            strobe(&mut w, STEP, false);
+        }
+        assert_eq!(w.drives35[0].track, 0);
+        assert!(!sense(&mut w, 0x5), "TK0 low");
+    }
+
+    /// The ROM's reader: poll the data register (Q6L, Q7L) every `poll`
+    /// ticks; nibbles are the reads with bit 7 set.
+    fn nibbles(w: &mut Iwm, now: &mut u64, poll: u64, n: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(n);
+        while out.len() < n {
+            *now += poll;
+            let v = w.access(0xC0EC, None, *now);
+            if v & 0x80 != 0 {
+                out.push(v);
+            }
+        }
+        out
+    }
+
+    /// Find sector `s` of `t` on `side` as the ROM will: an address field
+    /// (D5 AA 96, five 6-and-2 values, the last their XOR), then its data
+    /// field (D5 AA AD, the sector again, 703 nibbles).
+    fn read_sector(w: &mut Iwm, now: &mut u64, t: usize, side: usize, s: usize) -> [u8; 524] {
+        let inv = |n: u8| GCR62.iter().position(|&g| g == n).unwrap() as u8;
+        let poll = 13; // a ~45-cycle loop at 2.8 MHz is 16 polls a nibble; this is tighter
+        for _ in 0..40 {
+            let mut prev = [0u8; 2];
+            loop {
+                let b = nibbles(w, now, poll, 1)[0];
+                if prev == [0xD5, 0xAA] && b == 0x96 { break; }
+                prev = [prev[1], b];
+            }
+            let f: Vec<u8> = nibbles(w, now, poll, 5).into_iter().map(inv).collect();
+            assert_eq!(f[0] ^ f[1] ^ f[2] ^ f[3], f[4], "address checksum");
+            assert_eq!(f[3], 0x22, "format: double sided, 2:1");
+            let trk = (f[0] as usize) | (f[2] as usize & 1) << 6;
+            assert_eq!((trk, (f[2] >> 5) as usize & 1), (t, side), "track and side");
+            if f[1] as usize != s { continue; }
+            let tail = nibbles(w, now, poll, 2);
+            assert_eq!(tail, [0xDE, 0xAA], "address field's bit slip");
+            let mut prev = [0u8; 2];
+            loop {
+                let b = nibbles(w, now, poll, 1)[0];
+                if prev == [0xD5, 0xAA] && b == 0xAD { break; }
+                prev = [prev[1], b];
+            }
+            let d = nibbles(w, now, poll, 704);
+            assert_eq!(inv(d[0]) as usize, s, "the data field names its sector");
+            let buf = decode_sector(&d[1..]).expect("data checksum");
+            assert_eq!(nibbles(w, now, poll, 2), [0xDE, 0xAA]);
+            return buf;
+        }
+        panic!("sector {s} of track {t} side {side} never came");
+    }
+
+    #[test]
+    fn a_sector_of_every_zone_reads_back_through_the_iwm() {
+        let (mut w, img) = iwm_with_disk();
+        // Mode: with the IWM's enable off a Q6H Q7H write is the mode
+        // (fast: 2 us cells; no motor-off timer); confirmed in the status.
+        w.access(0xC0E8, None, 0);
+        w.access(0xC0ED, None, 0);
+        w.access(0xC0EF, Some(0x0F), 0);
+        assert_eq!(w.access(0xC0EE, None, 0) & 0x1F, 0x0F);
+        w.access(0xC0EC, None, 0);
+        assert_eq!(w.mode() & 0x08, 0x08, "2 us cells: the 3.5\" drive's rate (verifier #2, B)");
+        strobe(&mut w, MOTOR, false);
+        w.access(0xC0EA, None, 0); // drive 1
+        w.access(0xC0E9, None, 0); // the IWM's enable
+        strobe(&mut w, DIRTN, false);
+        let mut now = 0u64;
+        let mut at = 0;
+        for t in [0usize, 15, 16, 31, 32, 47, 48, 63, 64, 79] {
+            while at < t {
+                strobe(&mut w, STEP, false);
+                at += 1;
+            }
+            for side in 0..2 {
+                w.head = side == 1;
+                for s in [0, sectors_on(t) - 1] {
+                    let buf = read_sector(&mut w, &mut now, t, side, s);
+                    let block = first_block(t) + side * sectors_on(t) + s;
+                    assert_eq!(&buf[12..], &img[block * 512..block * 512 + 512], "t{t} side{side} s{s}");
+                }
+            }
+        }
+        // A whole revolution of track 79 side 1 is under 10,000 nibbles.
+        assert!(w.drives35[0].disk.as_ref().unwrap().tracks[159].len() < 10_000);
+        // The session's end: the motor off, the enable off.
+        strobe(&mut w, MOTOR, true);
+        w.access(0xC0E8, None, 0);
+        assert!(!w.motor_on());
+        assert!(sense(&mut w, 0x4), "the drive's motor stopped");
+        // The read strobed only its table: motor on and off, direction in, steps.
+        let mut want = [0u32; 16];
+        want[MOTOR as usize] = 1;
+        want[8 | MOTOR as usize] = 1;
+        want[DIRTN as usize] = 1;
+        want[STEP as usize] = 79;
+        assert_eq!(strobes(&w, 0), want);
+        untouched(&mut w, &img);
+    }
+
+    #[test]
+    fn a_mode_write_with_the_enable_on_is_a_data_write() {
+        // The U11b lesson, on the 3.5" side: Q6H then a store to Q7H is the
+        // mode only while the IWM's enable is off; with it on, it writes a
+        // nibble onto the track under the head.
+        let (mut w, _) = iwm_with_disk();
+        let before = w.drives35[0].disk.as_ref().unwrap().tracks[0].clone();
+        strobe(&mut w, MOTOR, false);
+        w.access(0xC0E9, None, 0);
+        w.access(0xC0ED, None, 0);
+        w.access(0xC0EF, Some(0x0F), 1000);
+        assert_eq!(w.nibbles_written, 1);
+        assert!(w.drives35[0].disk.as_ref().unwrap().tracks[0] != before, "the track under the head changed");
+        assert_eq!(w.access(0xC0EE, None, 0) & 0x1F, 0, "the mode unchanged");
+    }
+
+    #[test]
+    fn a_slot_6_recal_with_sel35_left_set_strobes_the_3_5_drive() {
+        // Reviewer #3: the phase lines are shared. A Disk II recal (each
+        // phase on, then off, 3 2 1 0) run with $C031 bit 6 still set
+        // raises LSTRB once a cycle: DIRTN commands, counted. The ROM
+        // clears sel35 before any slot 6 phase access; this is the disk log
+        // seeing it when it doesn't.
+        let (mut w, img) = iwm_with_disk();
+        for _ in 0..20 {
+            for p in [3u16, 2, 1, 0] {
+                line(&mut w, p, true);
+                line(&mut w, p, false);
+            }
+        }
+        let mut want = [0u32; 16];
+        want[DIRTN as usize] = 20;
+        assert_eq!(strobes(&w, 0), want);
+        untouched(&mut w, &img);
+        // With sel35 clear, the same steps reach the Disk II's stepper and
+        // no 3.5" command.
+        w.sel35 = false;
+        w.access(0xC0E9, None, 0);
+        for p in [3u16, 2, 1, 0] {
+            line(&mut w, p, true);
+            line(&mut w, p, false);
+        }
+        assert_eq!(strobes(&w, 0), want);
+    }
+
+    #[test]
+    fn eject_is_a_command_the_reader_never_strobes() {
+        let (mut w, _) = iwm_with_disk();
+        strobe(&mut w, EJECT, true);
+        assert!(w.drives35[0].disk.is_none(), "CA2 high on 110 ejects");
+        assert_eq!(strobes(&w, 0)[8 | EJECT as usize], 1);
+    }
+}
