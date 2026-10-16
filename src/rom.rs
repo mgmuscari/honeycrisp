@@ -1907,10 +1907,12 @@ mod tests {
             let (mn, arg) = code.split_once(char::is_whitespace).map_or((code, ""), |(m, a)| (m, a.trim()));
             if mn.len() != 3 || mn.starts_with('.') || arg.starts_with('#') || arg.starts_with("f:")
                 || ["jsl", "jml"].contains(&mn.to_ascii_lowercase().as_str()) { continue; }
-            // (a small constant shifted into an address, CP_BANK<<16, is no alias)
-            if arg.contains("<<") { continue; }
             let arg: String = arg.split('"').step_by(2).collect();
-            for t in arg.split(|c: char| !ident(c)).filter(|t| !t.is_empty() && !t.starts_with(|c: char| c.is_ascii_digit())) {
+            // (a small constant shifted into an address, CP_BANK<<16, is no
+            // alias: only the token a << follows is skipped, #34)
+            let shifted: Vec<&str> = arg.split("<<").map(|p| p.trim_end()).filter(|p| p.len() < arg.len())
+                .map(|p| &p[p.rfind(|c: char| !ident(c)).map_or(0, |i| i + 1)..]).collect();
+            for t in arg.split(|c: char| !ident(c)).filter(|t| !t.is_empty() && !t.starts_with(|c: char| c.is_ascii_digit()) && !shifted.contains(t)) {
                 if let (Some(&d), Some(&v)) = (defined.get(t), img.symbols.get(t)) {
                     if d > k && v < 0x100 {
                         bad.push(format!("{f}:{i}: {}  ({t} = ${v:02X}, defined later)", l.trim()));
@@ -1937,6 +1939,15 @@ mod tests {
         let refs: Vec<(&str, &str)> = planted.iter().map(|(n, t)| (*n, t.as_str())).collect();
         let bad = forward_dp_uses(&refs);
         assert!(bad.iter().any(|b| b.contains("ig_x")), "the planted case: {bad:?}");
+        // and one behind a shift (the verifier's #34): zz_fa+(1<<0), zz_fa defined at the end
+        let planted: Vec<(&str, String)> = FILES.iter().map(|(n, t)| {
+            if *n != "threadsnake/iigs.s" { return (*n, t.to_string()); }
+            let a = t.find("ig_text:\n").expect("ig_text");
+            (*n, format!("{}ig_text:\n        sta zz_fa+(1<<0)\n{}zz_fa      = $44\n", &t[..a], &t[a + "ig_text:\n".len()..]))
+        }).collect();
+        let refs: Vec<(&str, &str)> = planted.iter().map(|(n, t)| (*n, t.as_str())).collect();
+        let bad = forward_dp_uses(&refs);
+        assert!(bad.iter().any(|b| b.contains("zz_fa")), "the shifted planted case: {bad:?}");
     }
 
     /// T6b U4: a reference for HGR, Applesoft's HCOLOR: bank 0's page 1
