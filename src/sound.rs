@@ -47,6 +47,10 @@ pub struct Sound {
     slot_ticks: u64,
     out_ticks: f64,
     level: f32,
+    /// The DOC's level integrated over the current host sample (level x ticks).
+    area: f64,
+    /// The level as of the last scan-line boundary (the `alias` fault's hold).
+    held: f32,
     speaker: f32,
     hp_in: f32,
     hp_out: f32,
@@ -72,6 +76,8 @@ impl Default for Sound {
             slot_ticks: 0,
             out_ticks: 0.0,
             level: 0.0,
+            area: 0.0,
+            held: 0.0,
             speaker: 0.0,
             hp_in: 0.0,
             hp_out: 0.0,
@@ -211,33 +217,63 @@ impl Sound {
     }
 
     /// Run the DOC for `ticks` 14M ticks, appending host-rate samples.
+    ///
+    /// The DOC's scans and the host's samples are interleaved in machine
+    /// time. Each host sample is the DOC's level averaged over its own
+    /// period (a box filter), so a tone keeps its pitch up to the host's
+    /// Nyquist frequency. With the `alias` fault the level is instead held
+    /// a scan line at a time, as Honeycrisp did before.
     pub fn advance(&mut self, ticks: u64) {
-        self.slot_ticks += ticks;
-        let scan = (self.active() as u64 + 2) * TICKS_PER_SLOT;
-        while self.slot_ticks >= scan {
-            self.slot_ticks -= scan;
-            for n in 0..self.active() {
-                self.clock_osc(n);
+        let line = crate::timing::TICKS_LINE;
+        let hold = self.aging.alias();
+        let mut left = ticks;
+        while left > 0 {
+            let scan = (self.active() as u64 + 2) * TICKS_PER_SLOT;
+            let to_scan = scan.saturating_sub(self.slot_ticks).max(1);
+            let to_line = line - self.clock % line;
+            let to_out = ((TICKS_PER_OUT - self.out_ticks).ceil() as u64).max(1);
+            let step = to_scan.min(to_line).min(to_out).min(left);
+            self.area += self.level as f64 * step as f64;
+            self.out_ticks += step as f64;
+            self.slot_ticks += step;
+            self.clock += step;
+            left -= step;
+            if self.slot_ticks >= scan {
+                self.slot_ticks -= scan;
+                for n in 0..self.active() {
+                    self.clock_osc(n);
+                }
+                self.level = self.mix();
             }
-            self.level = self.mix();
+            if self.clock % line == 0 {
+                self.held = self.level;
+            }
+            if self.out_ticks >= TICKS_PER_OUT {
+                // The part of this step past the sample's end belongs to
+                // the next sample; the level was constant across the step.
+                let over = self.out_ticks - TICKS_PER_OUT;
+                let mean = ((self.area - self.level as f64 * over) / TICKS_PER_OUT) as f32;
+                self.out_ticks = over;
+                self.area = self.level as f64 * over;
+                self.emit(mean + hold * (self.held - mean));
+            }
         }
-        self.clock += ticks;
-        self.out_ticks += ticks as f64;
-        while self.out_ticks >= TICKS_PER_OUT {
-            self.out_ticks -= TICKS_PER_OUT;
-            // Summing node -> SC2 coupling cap -> UM12 volume (the GLU's
-            // VC0-3 ladder), which scales clicks and DOC alike.
-            let node = self.level + self.speaker * SPEAKER_WEIGHT;
-            let tau = self.aging.coupling(COUPLING_TAU_S);
-            let a = tau / (tau + 1.0 / OUT_RATE as f32);
-            self.hp_out = a * (self.hp_out + node - self.hp_in);
-            self.hp_in = node;
-            let master = (self.ctl & 0x0F) as f32 / 15.0;
-            if self.samples.len() < OUT_RATE as usize {
-                let tick = self.clock - self.out_ticks as u64;
-                let out = self.aging.output(self.hp_out * master, tick, self.beam_load);
-                self.samples.push(out);
-            }
+    }
+
+    /// One host sample from the DOC's `doc` level.
+    fn emit(&mut self, doc: f32) {
+        // Summing node -> SC2 coupling cap -> UM12 volume (the GLU's
+        // VC0-3 ladder), which scales clicks and DOC alike.
+        let node = doc + self.speaker * SPEAKER_WEIGHT;
+        let tau = self.aging.coupling(COUPLING_TAU_S);
+        let a = tau / (tau + 1.0 / OUT_RATE as f32);
+        self.hp_out = a * (self.hp_out + node - self.hp_in);
+        self.hp_in = node;
+        let master = (self.ctl & 0x0F) as f32 / 15.0;
+        if self.samples.len() < OUT_RATE as usize {
+            let tick = self.clock - self.out_ticks as u64;
+            let out = self.aging.output(self.hp_out * master, tick, self.beam_load);
+            self.samples.push(out);
         }
     }
 }
@@ -359,6 +395,53 @@ mod tests {
         s.advance(14_318_180 / 10);
         let n = s.samples.len() as i64;
         assert!((n - 4410).abs() <= 1, "{n}");
+    }
+
+    /// One DOC oscillator playing a 256-byte sine at `hz`, advanced a scan
+    /// line at a time as the machine does; the output's frequency, from its
+    /// zero crossings over the last half second.
+    fn doc_sine_out(hz: f64, aging: crate::amp::Amp) -> f64 {
+        let mut s = Sound { aging, ..Sound::default() };
+        s.ctl = 0x0F;
+        for i in 0..256 {
+            let v = 128.0 + 120.0 * (std::f64::consts::TAU * i as f64 / 256.0).sin();
+            s.ram[0x100 + i] = v.round() as u8;
+        }
+        // One oscillator enabled: a scan is 3 slots.
+        let scan_hz = crate::timing::TICKS_PER_SECOND as f64 / (3 * TICKS_PER_SLOT) as f64;
+        let f = (hz * 131072.0 / scan_hz).round() as u16;
+        s.write_reg(0x80, 0x01);
+        s.write_reg(0xC0, 0x00);
+        s.write_reg(0x00, f as u8);
+        s.write_reg(0x20, (f >> 8) as u8);
+        s.write_reg(0x40, 0xFF);
+        s.write_reg(0xA0, 0x00);
+        let line = crate::timing::TICKS_LINE;
+        for _ in 0..(crate::timing::TICKS_PER_SECOND / line) { s.advance(line); }
+        let x = &s.samples[s.samples.len() / 2..];
+        let mean = x.iter().sum::<f32>() / x.len() as f32;
+        let z = x.windows(2).filter(|w| (w[0] - mean < 0.0) != (w[1] - mean < 0.0)).count();
+        z as f64 / 2.0 / (x.len() as f64 / OUT_RATE as f64)
+    }
+
+    #[test]
+    fn a_doc_tone_above_the_line_rate_keeps_its_pitch() {
+        // The DOC runs at its own scan rate, far above audio; the host
+        // samples must follow it, not the scan line (15.7 kHz), or a 9 kHz
+        // tone folds to 15.7 - 9 = 6.7 kHz.
+        for hz in [3_000.0, 9_000.0, 12_000.0] {
+            let got = doc_sine_out(hz, Default::default());
+            assert!((got - hz).abs() < hz * 0.02, "{hz} Hz came out at {got:.0}");
+        }
+    }
+
+    #[test]
+    fn the_alias_fault_brings_back_the_line_rate_hold() {
+        let held = crate::amp::Amp::new(&[(crate::amp::AudioFault::Alias, 1.0)]);
+        let got = doc_sine_out(9_000.0, held);
+        let line_hz = crate::timing::TICKS_PER_SECOND as f64 / crate::timing::TICKS_LINE as f64;
+        let folded = line_hz - 9_000.0;
+        assert!((got - folded).abs() < folded * 0.03, "expected the fold near {folded:.0}, got {got:.0}");
     }
 
     #[test]
