@@ -2115,6 +2115,7 @@ ig_textmode:
         THUNK bi_hplot, igb_hplot_l
         THUNK bi_hline, igb_hline_l
         THUNK bi_mouse, igb_mouse_l
+        THUNK bi_tone, igb_tone_l
 ig_kwshr: .word MT_FIRST+J_MODE, MT_FIRST+J_CLEAR, 0
 ig_kwnone: .word 0
 

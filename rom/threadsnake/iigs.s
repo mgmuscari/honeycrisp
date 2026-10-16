@@ -48,6 +48,8 @@ ig_yhi     = m0+2
         LONG igb_hline_l, igb_hline
         LONG igb_mouse_l, igb_mouse
         LONG ig_poll_l, ig_poll
+        LONG igb_tone_l, igb_tone
+        LONG ig_tnoff_l, ig_tnoff       ; (repl.s ts_clear_native's)
 
 ; The module's source (prodos.s bm_tab entry 3), compiled as the driver's
 ; is: its <names> are names.
@@ -66,6 +68,7 @@ bm_iigs:
         .byte "hplot = <hplot>",10
         .byte "hline = <hline>",10
         .byte "mouse = <mouse>",10
+        .byte "tone = <tone>",10
         .byte 0
 
 ; Super hi-res memory, $E1 (long, always: DBR stays $FF).
@@ -754,6 +757,172 @@ igb_mouse:
         sta r0
         lda p0+2
         sta r0+2
+        rts
+
+; ---- tone (U6): one DOC oscillator, the program waiting -----------------
+; tone(hz, frames): a triangle wave (loaded into DOC RAM page 1 at every
+; call: nothing persists), oscillator 0 of two (the DOC's sample rate
+; 894,886 / 4 = 223,721 Hz), its frequency register F = hz * 131072 /
+; 223721, as hz * 75 / 128 (0.013% off). It waits `frames` VBLs, through
+; vm_poll between them, so Ctrl-C and KILL reach it; its halt is
+; ts_clear_native's too (tn_on), so a raise from anywhere leaves silence.
+IG_SCTL    = $00C03C        ; the sound GLU: control,
+IG_SDATA   = $00C03D        ; data,
+IG_SADRL   = $00C03E        ; address
+IG_SADRH   = $00C03F
+
+igb_tone:
+        ldx #ig_stone & $FFFF
+        jsr ig_args
+        lda f:ig_v              ; F = hz * 75 / 128, rounded: (hz >> 7) *
+        lsr a                   ; 75 + ((hz & 127) * 75 + 64) >> 7, each
+        lsr a                   ; part in 16 bits (hz <= 10,000)
+        lsr a
+        lsr a
+        lsr a
+        lsr a
+        lsr a
+        jsr ig_x75
+        sta ig_x
+        lda f:ig_v
+        and #$007F
+        jsr ig_x75
+        clc
+        adc #64
+        lsr a
+        lsr a
+        lsr a
+        lsr a
+        lsr a
+        lsr a
+        lsr a
+        clc
+        adc ig_x
+        sta ig_x                ; ig_x: F
+        M8
+        lda #$6F                ; DOC RAM, auto-increment, volume 15
+        sta f:IG_SCTL
+        lda #$00
+        sta f:IG_SADRL
+        lda #$01                ; page 1 (Palimpsest's chime has page 0)
+        sta f:IG_SADRH
+        M16
+        ldx #$0000
+@w:     M8                      ; a triangle, never 0 (a 0 halts)
+        txa                     ; (8 bits: N is the index's bit 7)
+        bmi @dn
+        asl a
+        ora #$01
+        bra @put
+@dn:    .a8
+        eor #$FF
+        asl a
+        ora #$01
+@put:   sta f:IG_SDATA
+        M16
+        inx
+        cpx #256
+        bne @w
+        M8
+        lda #$0F                ; the registers, no auto-increment
+        sta f:IG_SCTL
+        M16
+        lda #$E1                ; two oscillators
+        ldx #$02
+        jsr ig_docw
+        lda #$80                ; osc 0: table page 1
+        ldx #$01
+        jsr ig_docw
+        lda #$C0                ; 256 bytes, resolution 0
+        ldx #$00
+        jsr ig_docw
+        lda #$40                ; its volume
+        ldx #$C0
+        jsr ig_docw
+        lda ig_x                ; its frequency
+        and #$00FF
+        tax
+        lda #$00
+        jsr ig_docw
+        lda ig_x
+        xba
+        and #$00FF
+        tax
+        lda #$20
+        jsr ig_docw
+        lda #$0001
+        sta f:tn_on
+        lda #$A0                ; run, free
+        ldx #$00
+        jsr ig_docw
+        lda f:ig_v+2            ; wait that many VBLs
+        sta f:tn_left
+        M8
+        lda f:$00C019
+        M16
+        and #$0080
+        sta f:tn_vbl
+@f:     jsl vm_poll_l           ; (Ctrl-C, KILL: a raise; ts_clear_native
+        M8                      ; halts the oscillator)
+        lda f:$00C019
+        M16
+        and #$0080
+        cmp f:tn_vbl
+        beq @f
+        sta f:tn_vbl
+        tax
+        beq @f
+        lda f:tn_left
+        dec a
+        sta f:tn_left
+        bne @f
+        jsr ig_tnoff
+        jmp ig_none
+ig_stone: .word 2, 2, 0
+        .word 0, 0, 20, 10001, ef_ighz & $FFFF
+        .word 0, 0, 1, 3601, ef_igframes & $FFFF
+
+; A * 75, in 16 bits.
+; Entry A16 I16; exit A16 I16. A clobbered (X kept).
+ig_x75: sta ig_fw
+        asl a                   ; * 2
+        pha
+        asl a
+        asl a                   ; * 8
+        pha
+        asl a
+        asl a
+        asl a                   ; * 64
+        clc
+        adc 1,s
+        adc 3,s
+        adc ig_fw
+        ply
+        ply
+        rts
+
+; DOC register A <- X (A16 in, both low bytes).
+; Entry A16 I16; exit A16 I16. A clobbered.
+ig_docw:
+        M8
+        sta f:IG_SADRL
+        txa
+        sta f:IG_SDATA
+        M16
+        rts
+
+; Halt tone's oscillator (osc 0), if it sounds.
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+ig_tnoff:
+        M8
+        lda #$0F
+        sta f:IG_SCTL
+        M16
+        lda #$A0
+        ldx #$01
+        jsr ig_docw
+        lda #$0000
+        sta f:tn_on
         rts
 
 ; Text on, as at boot: text()'s, and the REPL's (modules.s ig_textmode).
@@ -1526,5 +1695,7 @@ ef_igbyte: .byte "ValueError: byte must be in range(0, 256)",0
 ef_igc16: .byte "ValueError: color must be in range(0, 16)",0
 ef_igc4: .byte "ValueError: color must be in range(0, 4)",0
 ef_igc8: .byte "ValueError: color must be in range(0, 8)",0
+ef_ighz: .byte "ValueError: hz must be in range(20, 10001)",0
+ef_igframes: .byte "ValueError: frames must be in range(1, 3601)",0
 
         .assert * <= $FFC100, "iigs.s runs into the slots' firmware space ($FF:C100, #3)"

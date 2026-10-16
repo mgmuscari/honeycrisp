@@ -713,7 +713,7 @@ bi_genpl:
         .byte 0, 0                                                  ; <bisrc>, <findsrc>
         .byte 0, 0, 0, 0, 0                                         ; <text> .. <clear>
         .byte 0, 0, 0, 0, 0                                         ; <plot> .. <fill>
-        .byte 0, 0, 0, 0                                            ; <hgr> .. <mouse>
+        .byte 0, 0, 0, 0, 0                                         ; <hgr> .. <tone>
         .assert * - bi_genpl = BI_END, "a builtin without its generator entry"
         .assert BI_ZIP = 18 && BI_FROMKEYS = 39, "bi_genpl's order"
 

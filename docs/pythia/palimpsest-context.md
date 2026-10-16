@@ -9,6 +9,7 @@ iigs.plot(x, y, c), iigs.pixel(x, y), iigs.line(x0, y0, x1, y1, c),
 iigs.rect(...) (the outline), iigs.fill(...): c 0-15 (0-3 on a 640 line), clipped.
 iigs.hgr() hi-res page 1, cleared; iigs.hplot(x, y, c), iigs.hline(x0, y0, x1, y1, c): c Applesoft's HCOLOR 0-7.
 iigs.mouse() is (x, y, down): the pointer in the SHR mode's pixels of its line (in HGR or text, the last SHR one).
+iigs.tone(hz, frames) plays a note (hz 20-10000, frames 1-3600, 60 a second) and returns when it ends.
 
 Has: int, bool, None, str, list, tuple, dict, set, frozenset, range, slice; if/elif/else, while and for (with
 else), break, continue, pass, def (defaults, keyword arguments, *args, **kwargs), return, lambda, closures,

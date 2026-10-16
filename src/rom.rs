@@ -1587,7 +1587,7 @@ mod tests {
             assert_eq!(ex("import iigs; print(iigs.__name__, repr(iigs.text), iigs.text.__name__)"),
                 "iigs <built-in function text> text\n");
             assert_eq!(ex("print(iigs.text())"), "None\n");
-            assert_eq!(ex("print(sorted(vars(iigs)))"), "['__doc__', '__name__', 'clear', 'fill', 'hgr', 'hline', 'hplot', 'line', 'mouse', 'palette', 'pixel', 'plot', 'rect', 'scb', 'shr', 'text']\n");
+            assert_eq!(ex("print(sorted(vars(iigs)))"), "['__doc__', '__name__', 'clear', 'fill', 'hgr', 'hline', 'hplot', 'line', 'mouse', 'palette', 'pixel', 'plot', 'rect', 'scb', 'shr', 'text', 'tone']\n");
             assert!(ex("text").ends_with("NameError: name 'text' is not defined\n"));
             assert_eq!(ex("from iigs import text; print(text is iigs.text)"), "True\n");
             // the methods' names follow the natives' (mailbox #8, #10: clear is both)
@@ -2102,6 +2102,70 @@ mod tests {
             r.m.sys.adb.mouse_move(5, 5, false);
             assert_eq!(mouse(&mut r), "(100, 60, False)\n");
         }
+    }
+
+    /// The frequency in `samples` (44.1 kHz), from its rising zero
+    /// crossings: (crossings - 1) over the time between the first and last.
+    fn tone_hz(samples: &[f32]) -> f64 {
+        let up: Vec<usize> = samples.windows(2).enumerate().filter(|(_, w)| w[0] < 0.0 && w[1] >= 0.0).map(|(i, _)| i).collect();
+        assert!(up.len() > 3, "no tone: {} rising crossings", up.len());
+        (up.len() - 1) as f64 * crate::sound::OUT_RATE as f64 / (up[up.len() - 1] - up[0]) as f64
+    }
+
+    /// T6b U6: tone(hz, frames) plays one DOC oscillator and returns when
+    /// the note ends, halted; Ctrl-C halts it (caught or not); its ranges.
+    #[test]
+    fn iigs_tone() {
+        for torture in [false, true] {
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            if torture { r.torture(); }
+            let b = if torture { 20_000 } else { 1_000 };
+            r.exec("import iigs", b).unwrap();
+            let halted = |r: &crate::threadsnake::Repl| r.m.sys.sound.osc.iter().all(|o| o.ctrl & 1 == 1);
+            for hz in [110u32, 440, 1760] {
+                r.m.sys.sound.samples.clear();
+                let out = r.exec(&format!("iigs.tone({hz}, 30)"), b).unwrap();
+                assert_eq!(out.text, "", "{hz}");
+                assert!(out.frames >= 30, "{hz}: returned after {} frames, before the note ended", out.frames);
+                let got = tone_hz(&r.m.sys.sound.samples);
+                assert!((got - hz as f64).abs() <= hz as f64 * 0.02, "{hz} Hz: measured {got:.1}");
+                assert!(halted(&r), "{hz}: the oscillator halted after it");
+            }
+            for (line, err) in [("iigs.tone(19, 1)", "ValueError: hz must be in range(20, 10001)"),
+                                ("iigs.tone(10001, 1)", "ValueError: hz must be in range(20, 10001)"),
+                                ("iigs.tone(440, 0)", "ValueError: frames must be in range(1, 3601)"),
+                                ("iigs.tone(440, 3601)", "ValueError: frames must be in range(1, 3601)")] {
+                let o = r.exec(line, b).unwrap().text;
+                assert!(o.ends_with(&format!("{err}\n")), "{line}: {o}");
+            }
+            // Ctrl-C at frame 30 of a 600-frame tone: KeyboardInterrupt, and silence
+            for prog in ["import iigs\niigs.tone(440, 600)\n", "import iigs\ntry:\n    iigs.tone(440, 600)\nexcept KeyboardInterrupt:\n    print('caught')\n"] {
+                r.load_program(prog).unwrap();
+                r.sync();
+                for c in b"run()\r" { r.press(*c); }
+                for _ in 0..b {
+                    if !halted(&r) { break; }
+                    r.frames(1);
+                }
+                assert!(!halted(&r), "{prog}: the tone started");
+                r.frames(30);
+                assert!(!halted(&r), "{prog}: still sounding at frame 30");
+                r.press(3);
+                r.frames(10);
+                assert!(halted(&r), "{prog}: Ctrl-C halted it");
+                let o = r.exec("1", b).unwrap().text;
+                assert!(o.contains(if prog.contains("try") { "caught" } else { "KeyboardInterrupt" }), "{prog}: {o}");
+            }
+        }
+    }
+
+    /// T6b U6: the boot chime still plays (palimpsest.s untouched).
+    #[test]
+    fn the_boot_chime_still_plays() {
+        let mut m = boot();
+        m.sys.sound.samples.clear();
+        run(&mut m, 40);
+        assert!(m.sys.sound.samples.iter().any(|&s| s.abs() > 0.01), "the chime");
     }
 
     /// F11: a line longer than GETLN holds is not split (its tail must not

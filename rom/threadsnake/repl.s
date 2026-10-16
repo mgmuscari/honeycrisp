@@ -811,7 +811,10 @@ ts_clear_native:
         cmp #PD_ON
         bne @motor
         jsl BR_PDOFF
-@motor: lda #$0000
+@motor: lda f:tn_on             ; (a tone sounding: its oscillator halted,
+        beq @tone               ; so Ctrl-C, KILL or an error, caught or not,
+        jsl ig_tnoff_l          ; leaves silence: T6b U6, mailbox #3)
+@tone:  lda #$0000
         stz cap_n
         lda #$FFFF              ; no builder (hash.s)
         sta f:ht_hbase

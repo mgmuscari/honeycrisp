@@ -87,7 +87,11 @@ ig_mb      = ig_my + 2      ; the button: 1 down
 ig_mvbl    = ig_mb + 2      ; $C019 bit 7 as ig_poll last saw it
 ig_mdx     = ig_mvbl + 2    ; a report's X delta, waiting for its Y
 ig_mw      = ig_mdx + 2     ; the pointer's line's width - 1
-IG_END     = ig_mw + 2
+tn_on      = ig_mw + 2      ; tone (U6): 1 while its oscillator sounds (repl.s
+                            ; ts_clear_native halts it: Ctrl-C, KILL, an error)
+tn_left    = tn_on + 2      ; frames still to wait
+tn_vbl     = tn_left + 2    ; $C019 bit 7 as tone last saw it
+IG_END     = tn_vbl + 2
 ; The name lines (modules.s, U3c): a site's miss asks them before the
 ; dict, so a name another site found costs no hash and no probe. GLL_N
 ; lines of GLL_SIZE bytes, keyed by (name, dict): the name ($FFFF: none),
@@ -967,7 +971,7 @@ KW_YIELD   = 31
 KW_NONLOCAL = 32
 KW_N       = 35             ; every Python keyword is reserved
 BI_N       = 100            ; builtins, named after the keywords (bi_names)
-IG_N       = 14             ; then the iigs module's natives (T6b, mailbox #8,
+IG_N       = 15             ; then the iigs module's natives (T6b, mailbox #8,
                             ; #10): builtins BI_N .. BI_END-1, named <text> in
                             ; ig_names, so no program reaches one by name; iigs's
                             ; dict binds each under its public name, the same
@@ -988,6 +992,7 @@ BI_HGR     = BI_N + 10
 BI_HPLOT   = BI_N + 11
 BI_HLINE   = BI_N + 12
 BI_MOUSE   = BI_N + 13
+BI_TONE    = BI_N + 14
         .assert BI_END < 256, "rs_op is RS_CALL + a builtin's number (#9)"
 ; builtins that are also types (isinstance, <class '...'>)
 BI_PRINT   = 0              ; (U9: its restart record)
