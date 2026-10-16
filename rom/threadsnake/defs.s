@@ -679,7 +679,8 @@ C_FALSE    = $08
 C_TRUE     = $0C
 C_NOTIMPL  = $10            ; NotImplemented (T4 U7: dunders.s)
 C_BUILTIN  = $40            ; builtin k is C_BUILTIN + 4k
-C_METHOD   = $200           ; method k (methods.s mt_tab) is C_METHOD + 4k
+C_METHOD   = $300           ; method k (methods.s mt_tab) is C_METHOD + 4k
+        .assert C_BUILTIN + 4*BI_END <= C_METHOD, "a builtin's cell among the methods' (#5)"
 INT_MAX    = $3FFFFFFF
 
 ; heap object header: type, mark, 16-bit size in bytes (header included)
@@ -947,7 +948,15 @@ KW_DEL     = 30
 KW_YIELD   = 31
 KW_NONLOCAL = 32
 KW_N       = 35             ; every Python keyword is reserved
-BI_N       = 100            ; builtins, named after the keywords
+BI_N       = 100            ; builtins, named after the keywords (bi_names)
+IG_N       = 1              ; then the iigs module's natives (T6b, mailbox #8,
+                            ; #10): builtins BI_N .. BI_END-1, named <text> in
+                            ; ig_names, so no program reaches one by name; iigs's
+                            ; dict binds each under its public name, the same
+                            ; without the brackets (what ts_putname prints and
+                            ; __name__ gives)
+BI_END     = BI_N + IG_N    ; every builtin: the cells, and the tables by k
+        .assert BI_END < 256, "rs_op is RS_CALL + a builtin's number (#9)"
 ; builtins that are also types (isinstance, <class '...'>)
 BI_PRINT   = 0              ; (U9: its restart record)
 BI_STR     = 2

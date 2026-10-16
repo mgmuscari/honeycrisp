@@ -45,7 +45,8 @@ bi_table:
         .word bi_tryread & $FFFF, bi_newmod & $FFFF, bi_compmod & $FFFF
         .word bi_modready & $FFFF, bi_initing & $FFFF ; (modules.s, U6)
         .word bi_bisrc & $FFFF, bi_findsrc & $FFFF ; (modules.s, U8, U8b)
-        .assert * - bi_table = BI_N * 2, "a builtin without a routine"
+        .word bi_text & $FFFF           ; (the iigs module, T6b: iigs.s)
+        .assert * - bi_table = BI_END * 2, "a builtin without a routine"
 ; Per builtin: 1 when it takes keyword arguments (methods.s kw_get).
 bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
         .byte 1, 0, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0
@@ -68,7 +69,8 @@ bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
         .byte 0, 0, 0           ; open, <fread>, <filecode>
         .byte 0, 0, 0, 0, 0, 0, 0, 0, 0 ; <imp> .. <initing>
         .byte 0, 0              ; <bisrc>, <findsrc>
-        .assert * - bi_kwok = BI_N, "a builtin without its keyword flag"
+        .byte 0                 ; <text>
+        .assert * - bi_kwok = BI_END, "a builtin without its keyword flag"
 
 
 ; print(*args, sep=' ', end='\n', flush=False): str() of each, sep
@@ -610,7 +612,7 @@ ty_is_type:
         sec
         sbc #C_BUILTIN
         bcc @no
-        cmp #BI_N*4
+        cmp #BI_END*4
         bcs @no
         lsr a
         lsr a
@@ -1011,7 +1013,8 @@ is_types:
         .byte 0, 0, 0           ; open, <fread>, <filecode>
         .byte 0, 0, 0, 0, 0, 0, 0, 0, 0 ; <imp> .. <initing>
         .byte 0, 0              ; <bisrc>, <findsrc>
-        .assert * - is_types = BI_N, "a builtin without its isinstance type"
+        .byte 0                 ; <text>
+        .assert * - is_types = BI_END, "a builtin without its isinstance type"
 
 ; repr(x): a new str of what printing x's repr prints. restartable, as
 ; str(): it prints into the capture, which abandoning discards.

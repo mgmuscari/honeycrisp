@@ -57,6 +57,7 @@ rom_files!(
     "threadsnake/prelude.s",
     // bank $FF, below Palimpsest
     "threadsnake/prodos.s",
+    "threadsnake/iigs.s",
 );
 
 /// `SOURCE` line number (1-based) -> "file:line".
@@ -1524,6 +1525,37 @@ mod tests {
         ] {
             type_line(&mut m, line);
             assert_eq!(reply_text(&m, line), err, "{line}");
+        }
+    }
+
+    /// T6b U1: `iigs` is a built-in module of natives. Each is bound into
+    /// the module's dict under its public name without being a global
+    /// builtin, and a disk's IIGS.PY never shadows the ROM's module.
+    #[test]
+    fn iigs_is_a_module_of_natives() {
+        use crate::prodos::{build, Node, BLOCKS_140K};
+        let src = b"text = 'the disk'\n".to_vec();
+        let img = build(&[Node::File("iigs.py".into(), src.clone()), Node::File("probe.py".into(), src)], "LIBS", BLOCKS_140K).unwrap();
+        for torture in [false, true] {
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            r.insert_disk(&img).unwrap();
+            if torture { r.torture(); }
+            let budget = if torture { 12_000 } else { 600 };
+            let mut ex = |line: &str| r.exec(line, budget).unwrap().text;
+            assert_eq!(ex("import probe; print(probe.text)"), "the disk\n", "the disk is readable");
+            assert_eq!(ex("import iigs; print(iigs.__name__, repr(iigs.text), iigs.text.__name__)"),
+                "iigs <built-in function text> text\n");
+            assert_eq!(ex("print(iigs.text())"), "None\n");
+            assert_eq!(ex("print(sorted(vars(iigs)))"), "['__doc__', '__name__', 'text']\n");
+            assert!(ex("text").ends_with("NameError: name 'text' is not defined\n"));
+            assert_eq!(ex("from iigs import text; print(text is iigs.text)"), "True\n");
+            // the methods' names follow the natives' (mailbox #8, #10: clear is both)
+            assert_eq!(ex("print(repr([].append), repr({}.items), repr([].clear))"),
+                "<built-in method append of list object> <built-in method items of dict object> <built-in method clear of list object>\n");
+            assert_eq!(ex("a = [1]; a.clear(); s = {1}; s.clear(); print(a, s)"), "[] set()\n");
+            let e = ex("iigs.text(1)");
+            assert!(e.starts_with("TypeError: text") && !e.contains('<'), "{e}");
+            assert_eq!(ex("print(iigs.text.__name__ is iigs.text.__name__)"), "True\n", "interned once (#11)");
         }
     }
 

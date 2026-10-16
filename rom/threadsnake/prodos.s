@@ -750,7 +750,7 @@ gl_import:
         .byte "\t\t\tf = None",10
         .byte "\t\t\tpkg = None",10
         .byte "\t\t\tb = None if parent else <bisrc>(full)",10
-        .byte "\t\t\tif b is not None and b < 2:",10
+        .byte "\t\t\tif b is not None and b != 2:",10
         .byte "\t\t\t\tsrc = b",10
         .byte "\t\t\telse:",10
         .byte "\t\t\t\tif parent is None:",10
@@ -830,12 +830,12 @@ gl_import:
 
 
 ; ---- the built-in modules (T6a U8) --------------------------------------------
-; sys, math and string: Python source compiled on the first import of each
+; sys, math, string and iigs (T6b; its source is iigs.s's): Python source compiled on the first import of each
 ; into its own module (modules.s <bisrc>, <compmod>), as the driver's code
 ; is (TSF_PRELUDE: <names> are names; TSF_DRIVER: hidden from pauses, as
 ; CPython's C modules have no frames). Their names in bm_names' order.
-bm_names: .byte 3,"sys", 4,"math", 6,"string", 0
-bm_tab: .word bm_sys & $FFFF, bm_math & $FFFF, bm_string & $FFFF
+bm_names: .byte 3,"sys", 4,"math", 6,"string", 4,"iigs", 0
+bm_tab: .word bm_sys & $FFFF, bm_math & $FFFF, bm_string & $FFFF, bm_iigs & $FFFF
 bm_sys:
         .byte "modules = <sysmods>()",10
         .byte "path = <syspath>()",10

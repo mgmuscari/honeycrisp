@@ -901,7 +901,7 @@ vm_call_cell:                   ; (methods.s: a bound builtin, its vm_ip past)
 @bi:    sec
         sbc #C_BUILTIN
         bcc @nc
-        cmp #BI_N*4
+        cmp #BI_END*4
         bcc @isbi
 @nc:    jmp vm_notcall
 @isbi:  lsr a

@@ -17,7 +17,7 @@
 ; rest (kw_only). Python functions take none until Tier 2.
 ; =====================================================================
 
-MT_FIRST   = KW_N + BI_N    ; the first method name
+MT_FIRST   = KW_N + BI_END    ; the first method name
 ; method names (MT_FIRST + J_*)
 J_APPEND   = 0
 J_EXTEND   = 1
@@ -121,8 +121,8 @@ mr_names: .word ty_list & $FFFF, ty_tuple & $FFFF, ty_str & $FFFF
 ; Per builtin: the row of the type it is, or $FF (str.lower, dict.get).
 bi_mrow: .byte $FF, $FF, MR_STR, $FF, $FF, $FF, $FF, MR_RANGE, MR_LIST
         .byte MR_TUPLE, $FF, MR_DICT, MR_SET, MR_FROZENSET
-        .res BI_N - 14, $FF
-        .assert * - bi_mrow = BI_N, "a builtin without its method row"
+        .res BI_END - 14, $FF
+        .assert * - bi_mrow = BI_END, "a builtin without its method row"
 
 ; Per heap type: its row, or $FF.
 ty_mrow: .byte $FF, MR_STR, $FF, $FF, $FF, MR_RANGE, $FF, MR_LIST, $FF
@@ -303,6 +303,7 @@ mt_tab: .byte MR_LIST, J_APPEND
         .word sxv_format & $FFFF
 mt_tab_end:
 MT_K       = (mt_tab_end - mt_tab) / 4
+        .assert C_METHOD + 4*MT_K <= C_TYPEX, "a method's cell among the types' (#7)"
 
 ; Lay out mt_grid from mt_tab.
 ; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
@@ -644,8 +645,12 @@ ty_attr:
         sbc #C_BUILTIN
         lsr a
         lsr a
+        cmp #BI_N
+        bcs @ign
         clc
         adc #KW_N
+        jmp nm_str
+@ign:   jsr ig_pubname          ; an iigs native's: its public name
         jmp nm_str
 @txn:   sec
         sbc #C_TYPEX
@@ -676,7 +681,7 @@ ty_attr:
         bcc @no
         lsr a
         lsr a
-        cmp #BI_N
+        cmp #BI_END
         bcs @no
         tax
         cmp #BI_DICT            ; dict.fromkeys

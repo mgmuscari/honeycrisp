@@ -24,7 +24,7 @@
 bt_get: pha
         sec
         sbc #KW_N
-        cmp #BI_N
+        cmp #BI_END
         bcs @nbi
         asl a
         asl a
@@ -1990,8 +1990,8 @@ bi_compmod:
         jmp p0_r0
 
 ; <bisrc>(name): the number of the built-in module named name (prodos.s
-; bm_names: 0 sys, 1 math, which the importer takes before sys.path; 2
-; string, after it), or None (U8).
+; bm_names: 0 sys, 1 math and 3 iigs, which the importer takes before
+; sys.path; 2 string, after it), or None (U8, T6b U1).
 bi_bisrc:
         ldx #1
         ldy #1
@@ -2080,3 +2080,15 @@ s_builtins: NAMESTR 8, "builtins"
 e_allidx: .byte "TypeError: '",2,"' object does not support indexing",0
 e_alldict: .byte "TypeError: dict is not a sequence",0
 e_allitem: .byte "TypeError: Item in ",1,".__all__ must be str, not ",2,0
+
+; ---- the iigs module's natives, $FE's half (T6b) --------------------------
+; Each checks its arguments here, where the raises are, then calls its
+; routine in $FF (iigs.s) through a LONG veneer.
+
+; text(): back to 40-column text (U2; nothing yet).
+bi_text:
+        ldx #0
+        ldy #0
+        jsr bi_nargs
+        jsl ig_text_l
+        jmp ret_none

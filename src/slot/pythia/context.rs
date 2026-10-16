@@ -54,6 +54,26 @@ mod tests {
         assert!(missing.is_empty(), "builtins the reference doesn't name: {missing:?}");
     }
 
+    /// T6b U1 (mailbox #3, Seam 5): the iigs module's natives, in their own
+    /// table (`<text>` there; `text` its public name), each named in the
+    /// reference as iigs.NAME.
+    #[test]
+    fn the_reference_names_every_iigs_call() {
+        let src = include_str!("../../../rom/threadsnake/objects.s");
+        let mut lines = src.lines().skip_while(|l| !l.starts_with("ig_names:"));
+        lines.next().expect("ig_names");
+        let names: Vec<String> = lines.take_while(|l| l.starts_with(char::is_whitespace))
+            .map(|l| l.split(';').next().unwrap())
+            .flat_map(|l| l.split('"').skip(1).step_by(2).map(|n| n.trim_matches(['<', '>']).to_string()).collect::<Vec<_>>())
+            .collect();
+        let ig_n: usize = include_str!("../../../rom/threadsnake/defs.s").lines()
+            .find_map(|l| l.strip_prefix("IG_N")).and_then(|l| l.split(';').next()?.trim().strip_prefix('=')?.trim().parse().ok())
+            .expect("defs.s IG_N");
+        assert!(names.contains(&"text".to_string()) && names.len() == ig_n, "IG_N = {ig_n}: {names:?}");
+        let missing: Vec<_> = names.iter().filter(|n| !PALIMPSEST.contains(&format!("iigs.{n}("))).collect();
+        assert!(missing.is_empty(), "iigs calls the reference doesn't name: {missing:?}");
+    }
+
     #[test]
     fn the_reference_names_every_method_attribute_and_keyword() {
         // Mailbox #27: "and the _update forms" hid three methods.

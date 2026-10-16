@@ -4190,6 +4190,7 @@ since T1 (mailbox #22, #31).
 |---|---|---|
 | `$FF` | Palimpsest: reset, the monitor, the disk boot, the Apple II entry points, the vectors; `bridge.s` at `$FF:F000` | 0, as Palimpsest's 8-bit code expects |
 | `$FF` below `$C100` | ProDOS, read-only (T6a U5): `prodos.s`, reached through its LONG veneers, and the source of open()'s file class; `$C100-$C5FF` stays fill (the slots' firmware space) | `$FF` (bank 0's I/O only through the bridge's `rdblk`) |
+| `$FF` below `$C100`, after `prodos.s` | the `iigs` module (T6b): `iigs.s`, its natives' routines, reached from their `$FE` halves (modules.s, which check the arguments) through LONG veneers, and the module's source (`bm_tab` entry 3) | `$FF`; every soft switch and `$E1` access long, any DBR change in a loop local and restored |
 | `$FE` | Threadsnake's runtime: `repl.s`, `objects.s`, `gc.s`, `vm.s`, `calls.s`, `builtins.s`, `containers.s`, `slices.s`, `hash.s`, `methods.s`, `dicts.s`, `sets.s`, `iters.s`, and the `$FE` side of `seam.s` | `$FE` |
 | `$FD` | Threadsnake's lexer and compiler: `lexer.s`, `compiler.s`, `comprehensions.s` (the compiling half; its append opcodes run in `vm.s`), `closures.s` (scope resolution), and `seam_fd.s` | `$FD` |
 | `$FC` | the str methods: `strings.s` (T2, mailbox #17/#18); Pythia's driver and `exec`/`eval`/`compile`: `pythia.s` (P3); the builtins over iterables: `iters_fc.s` (T3-0); exceptions and pauses: `exc.s`, `pause.s` (T3); classes: `classes.s` (T4); most error messages: `messages_fc.s` (T4 U6b); with the `$FC` side of `seam.s` | `$FC` |
