@@ -75,23 +75,40 @@ IG_V       = 8              ; by position (modules.s ig_args; iigs.s reads them)
 ig_spec    = ig_v + IG_V*2  ; ig_args: the spec, the parameter, the one
 ig_pr      = ig_spec + 2    ; being read
 ig_i       = ig_pr + 2
-ig_c       = ig_i + 2       ; a truth parameter's cell (4; ig_v holds IG_CELL)
-IG_CELL    = $8000
-ig_kwl     = ig_c + 4       ; ig_args: the native's keyword list ($FE, for kw_only)
+ig_c       = ig_i + 2       ; a cell a native is looking at (4)
+ig_vh      = ig_c + 4       ; ig_args: a raw parameter's high word, by position
+                            ; ($FFFF: not given)
+ig_kwl     = ig_vh + IG_V*2       ; ig_args: the native's keyword list ($FE, for kw_only)
 ig_hg      = ig_kwl + 2     ; iigs.s ig_bres: 1 HGR's dots (hline), 0 SHR's
 ig_mon     = ig_hg + 2      ; the mouse (U5): 1 once iigs is imported (vm_poll's
                             ; ig_tick drains it; 0 at ts_init)
 ig_mx      = ig_mon + 2     ; the pointer, in the mode's pixels of its line
 ig_my      = ig_mx + 2
 ig_mb      = ig_my + 2      ; the button: 1 down
-ig_mvbl    = ig_mb + 2      ; $C019 bit 7 as ig_poll last saw it
+ig_mvbl    = ig_mb + 2      ; (free since U6a: ig_frame's ig_fvbl)
 ig_mdx     = ig_mvbl + 2    ; a report's X delta, waiting for its Y
 ig_mw      = ig_mdx + 2     ; the pointer's line's width - 1
 tn_on      = ig_mw + 2      ; tone (U6): 1 while its oscillator sounds (repl.s
                             ; ts_clear_native halts it: Ctrl-C, KILL, an error)
 tn_left    = tn_on + 2      ; frames still to wait
 tn_vbl     = tn_left + 2    ; $C019 bit 7 as tone last saw it
-IG_END     = tn_vbl + 2
+; the frame routine and the voices (U6a, mailbox #37-#44): iigs.s ig_frame
+IGM_MOUSE  = $0001          ; ig_mon's bits: the mouse is read,
+IGM_MUSIC  = $0002          ; the voices are ticked
+ig_fvbl    = tn_vbl + 2     ; ig_frame: $C019 bit 7 as last seen,
+ig_fc      = ig_fvbl + 2    ; and the frames counted (the voices' clock)
+ig_wload   = ig_fc + 2      ; 1: the built-in waves are in DOC RAM (ts_init: 0)
+ig_tk      = ig_wload + 2   ; ig_bres: steps until its next tick
+IG_VOICES  = 8              ; voices 0-7: oscillators 2-9 (#42)
+vc_f       = ig_tk + 2      ; per voice (a word each, by v * 2): its F,
+vc_vol     = vc_f + IG_VOICES*2       ; volume,
+vc_pg      = vc_vol + IG_VOICES*2     ; wave page,
+vc_dl      = vc_pg + IG_VOICES*2      ; deadline (in ig_fc),
+vc_on      = vc_dl + IG_VOICES*2      ; and 1 while it sounds
+vc_res     = vc_on + IG_VOICES*2      ; its F's resolution (iigs.s ig_hzf)
+ig_wn      = vc_res + IG_VOICES*2     ; the custom waves: name index + 1 (0: free)
+IG_WAVES   = 8
+IG_END     = ig_wn + IG_WAVES*2
 ; The name lines (modules.s, U3c): a site's miss asks them before the
 ; dict, so a name another site found costs no hash and no probe. GLL_N
 ; lines of GLL_SIZE bytes, keyed by (name, dict): the name ($FFFF: none),
@@ -208,7 +225,7 @@ srt_n      = $032C5C        ; how many, the width merged,
 srt_w      = $032C5E
 srt_i      = $032C60        ; and where each merge is (6 words)
 MR_ROWS    = 8              ; methods.s: types with methods (MR_*)
-MT_NAMES   = 80             ; and the names they use (objects.s mt_names)
+MT_NAMES   = 83             ; and the names they use (objects.s mt_names)
 mt_grid    = $032C70        ; methods.s: per type row, per method name: entry + 1
 cp_kwtop   = mt_grid + MR_ROWS*MT_NAMES ; cp_args: keyword names in cp_kwn (nested calls'
 cp_kwn     = cp_kwtop + 2   ; after their caller's), 2 bytes each
@@ -971,7 +988,7 @@ KW_YIELD   = 31
 KW_NONLOCAL = 32
 KW_N       = 35             ; every Python keyword is reserved
 BI_N       = 100            ; builtins, named after the keywords (bi_names)
-IG_N       = 15             ; then the iigs module's natives (T6b, mailbox #8,
+IG_N       = 19             ; then the iigs module's natives (T6b, mailbox #8,
                             ; #10): builtins BI_N .. BI_END-1, named <text> in
                             ; ig_names, so no program reaches one by name; iigs's
                             ; dict binds each under its public name, the same
@@ -993,6 +1010,10 @@ BI_HPLOT   = BI_N + 11
 BI_HLINE   = BI_N + 12
 BI_MOUSE   = BI_N + 13
 BI_TONE    = BI_N + 14
+BI_NOTE    = BI_N + 15
+BI_INSTR   = BI_N + 16
+BI_WAVETAB = BI_N + 17
+BI_STOP    = BI_N + 18
         .assert BI_END < 256, "rs_op is RS_CALL + a builtin's number (#9)"
 ; builtins that are also types (isinstance, <class '...'>)
 BI_PRINT   = 0              ; (U9: its restart record)

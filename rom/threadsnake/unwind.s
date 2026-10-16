@@ -526,6 +526,7 @@ ex_hidden:
 ex_uncaught:
         phk
         plb
+        jsl ig_hush_l           ; (a program over: every voice, U6a #38)
         jsr vm_discard
         jsr ex_class            ; (p2: ex_cur) a silent exit: no line, and
         ldy #EX_FLAGS           ; on as ex_then says

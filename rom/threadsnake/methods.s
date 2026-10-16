@@ -98,6 +98,9 @@ J_SEND     = 75
 J_CLOSE    = 76
 J_THROW    = 77
 J_MODE     = 79             ; iigs.shr's keyword (T6b U2)
+J_FRAMES   = 80             ; iigs.note's, instrument's (U6a)
+J_WAVE     = 81
+J_VOL      = 82
 J_FORMAT   = 78             ; str.format (T5 U3): named "format", the builtin's
                             ; name, which mt_find and mu_name map to it
 ; type rows

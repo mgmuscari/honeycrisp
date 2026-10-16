@@ -4118,7 +4118,9 @@ files. The exception is the ImportError path, which the oracle can see.
 - The existing set is +3% each, and boot +1 frame. Nothing new runs
   until `import iigs` but the mouse's flag test in vm_poll (a load and
   a branch per poll), so each stays within +1% (mailbox #32, #33: U5
-  measured +0.3% to +0.7%). Past that is a finding, not a budget
+  measured +0.3% to +0.7%). After `import iigs`, a loop costs at most
+  +2.5% against `import math`, and +3% with voices sounding (#51, #54:
+  U6a measured +2.3% and +2.8%). Past those is a finding, not a budget
   question.
 - The new `iigs` benches have no prior. U3 records them, and the
   ceiling is: one `plot` costs at most 1.1× one `poke(a, b)` call, in

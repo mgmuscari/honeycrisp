@@ -288,8 +288,12 @@ vm_poll:
         lda f:ig_mon
         bne @m
         rts
-@m:     jsl ig_poll_l           ; (iigs.s: a frame's first poll drains it;
-        rts                     ; A, X, Y and bank $03's state, nothing else)
+@m:     lda f:$00C019           ; (iigs.s's frame routine, the mouse and the
+        eor f:ig_fvbl           ; voices, only when $C019's VBL bit has
+        and #$0080              ; changed: tested here, in $FE, it costs no
+        beq @nf                 ; crossing, #45; 16 bits read $C01A too,
+        jsl ig_frame_l          ; a status, with no side effect)
+@nf:    rts
 @late:  ldx #ec_timeout & $FFFF  ; (its result: ts_err_end's hook)
         jmp ts_raise_fc
 @stop:  cmp #PY_STOPG

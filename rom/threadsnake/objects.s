@@ -361,6 +361,7 @@ ig_names:
         .byte 6,"<text>", 5,"<shr>", 9,"<palette>", 5,"<scb>", 7,"<clear>"
         .byte 6,"<plot>", 7,"<pixel>", 6,"<line>", 6,"<rect>", 6,"<fill>"
         .byte 5,"<hgr>", 7,"<hplot>", 7,"<hline>", 7,"<mouse>", 6,"<tone>"
+        .byte 6,"<note>", 12,"<instrument>", 11,"<wavetable>", 6,"<stop>"
 ; ...then the names of methods and of the attributes and keyword arguments
 ; builtins know (methods.s: MT_FIRST + j is the j-th).
 mt_names:
@@ -386,6 +387,7 @@ mt_names:
         .byte 4,"send", 5,"close", 5,"throw"
         .byte 8,"<format>"      ; (str.format's place: its name is the builtin's, T5 U3)
         .byte 4,"mode"          ; (iigs.shr's keyword, T6b U2)
+        .byte 6,"frames", 4,"wave", 3,"vol" ; (iigs.note's, instrument's: U6a)
 ; ...then the names gens.s's helpers use (compiled on first use, prelude.s
 ; gl_src), interned at boot so a program's names can't crowd them out
 ; (mailbox #87)

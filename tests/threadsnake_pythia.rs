@@ -1421,6 +1421,29 @@ fn an_uncaught_error_pauses_for_the_debugger_and_ctrl_c_lets_it_go() {
     assert_eq!(off.exec("run()", 300).unwrap().text, "fin\nZeroDivisionError: integer division or modulo by zero\n");
 }
 
+/// T6b U6a (mailbox #38, #43): a debugger pause's wait ticks the voices,
+/// so a note's deadline ends it while the program is paused (it can't
+/// drone); and with a card in slot 4, a note typed at >>> plays to its
+/// deadline (bridge.s's KSW hook ticks there too).
+#[test]
+fn the_voices_tick_in_a_pause_and_at_the_prompt_with_a_card() {
+    let sounding = |r: &Repl| r.m.sys.sound.osc[2].ctrl & 1 == 0;
+    let (mut r, _seen, pauses) = debugging(vec![]);
+    r.load_program("import iigs\niigs.note(0, 44000, 90)\n1 // 0\n").unwrap();
+    for c in b"run()\r" { r.press(*c); }
+    run_until(&mut r, 600, |_| pauses.lock().unwrap().iter().any(|p| p.is_some()));
+    assert!(sounding(&r), "paused, the note still sounds");
+    run_until(&mut r, 200, |r| !sounding(r));
+    assert!(pauses.lock().unwrap().last().unwrap().is_some(), "still paused when the note ended");
+    r.press(3);
+    run_until(&mut r, 200, |r| r.m.sys.scc.b.tx.ends_with(b">>> "));
+    r.sync();
+    r.exec("iigs.note(0, 44000, 30)", 300).unwrap();
+    let mut f = 0;
+    while sounding(&r) && f < 100 { r.frames(1); f += 1; }
+    assert!((25..=31).contains(&f), "a note at >>> with a card: {f} frames");
+}
+
 /// P6b (b), #41, #15: F6 starts a session with the pause open (FRAMES, an
 /// EVAL in its frame); a session that ends leaves it open and the guest
 /// waits again; the next F6's unwind answers the STEER with empty data,

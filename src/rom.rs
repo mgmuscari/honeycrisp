@@ -1587,7 +1587,7 @@ mod tests {
             assert_eq!(ex("import iigs; print(iigs.__name__, repr(iigs.text), iigs.text.__name__)"),
                 "iigs <built-in function text> text\n");
             assert_eq!(ex("print(iigs.text())"), "None\n");
-            assert_eq!(ex("print(sorted(vars(iigs)))"), "['__doc__', '__name__', 'clear', 'fill', 'hgr', 'hline', 'hplot', 'line', 'mouse', 'palette', 'pixel', 'plot', 'rect', 'scb', 'shr', 'text', 'tone']\n");
+            assert_eq!(ex("print(sorted(vars(iigs)))"), "['__doc__', '__name__', 'clear', 'fill', 'hgr', 'hline', 'hplot', 'instrument', 'line', 'mouse', 'note', 'palette', 'pixel', 'plot', 'rect', 'scb', 'shr', 'stop', 'text', 'tone', 'wavetable']\n");
             assert!(ex("text").ends_with("NameError: name 'text' is not defined\n"));
             assert_eq!(ex("from iigs import text; print(text is iigs.text)"), "True\n");
             // the methods' names follow the natives' (mailbox #8, #10: clear is both)
@@ -2101,6 +2101,12 @@ mod tests {
             assert_eq!(t, "", "text()");
             r.m.sys.adb.mouse_move(5, 5, false);
             assert_eq!(mouse(&mut r), "(100, 60, False)\n");
+            // a reset forgets the pointer (#45)
+            r.m.reset();
+            r.frames(120);
+            crate::cpu::Bus::write(&mut r.m.sys, crate::rom::TS_FLAGS as u32, crate::rom::TS_SERIAL);
+            r.sync();
+            assert_eq!(r.exec("import iigs; print(iigs.mouse())", b).unwrap().text, "(0, 0, False)\n", "after a reset");
         }
     }
 
@@ -2124,22 +2130,23 @@ mod tests {
             let halted = |r: &crate::threadsnake::Repl| r.m.sys.sound.osc.iter().all(|o| o.ctrl & 1 == 1);
             for hz in [110u32, 440, 1760] {
                 r.m.sys.sound.samples.clear();
-                let out = r.exec(&format!("iigs.tone({hz}, 30)"), b).unwrap();
+                let out = r.exec(&format!("iigs.tone({}, 30)", hz * 100), b).unwrap();
                 assert_eq!(out.text, "", "{hz}");
                 assert!(out.frames >= 30, "{hz}: returned after {} frames, before the note ended", out.frames);
                 let got = tone_hz(&r.m.sys.sound.samples);
                 assert!((got - hz as f64).abs() <= hz as f64 * 0.02, "{hz} Hz: measured {got:.1}");
                 assert!(halted(&r), "{hz}: the oscillator halted after it");
             }
-            for (line, err) in [("iigs.tone(19, 1)", "ValueError: hz must be in range(20, 10001)"),
-                                ("iigs.tone(10001, 1)", "ValueError: hz must be in range(20, 10001)"),
-                                ("iigs.tone(440, 0)", "ValueError: frames must be in range(1, 3601)"),
-                                ("iigs.tone(440, 3601)", "ValueError: frames must be in range(1, 3601)")] {
+            for (line, err) in [("iigs.tone(1999, 1)", "ValueError: pitch must be in range(2000, 1000001), hundredths of a Hz"),
+                                ("iigs.tone(1000001, 1)", "ValueError: pitch must be in range(2000, 1000001), hundredths of a Hz"),
+                                ("iigs.tone(0, 1)", "ValueError: pitch must be in range(2000, 1000001), hundredths of a Hz"),
+                                ("iigs.tone(44000, 0)", "ValueError: frames must be in range(1, 3601)"),
+                                ("iigs.tone(44000, 3601)", "ValueError: frames must be in range(1, 3601)")] {
                 let o = r.exec(line, b).unwrap().text;
                 assert!(o.ends_with(&format!("{err}\n")), "{line}: {o}");
             }
             // Ctrl-C at frame 30 of a 600-frame tone: KeyboardInterrupt, and silence
-            for prog in ["import iigs\niigs.tone(440, 600)\n", "import iigs\ntry:\n    iigs.tone(440, 600)\nexcept KeyboardInterrupt:\n    print('caught')\n"] {
+            for prog in ["import iigs\niigs.tone(44000, 600)\n", "import iigs\ntry:\n    iigs.tone(44000, 600)\nexcept KeyboardInterrupt:\n    print('caught')\n"] {
                 r.load_program(prog).unwrap();
                 r.sync();
                 for c in b"run()\r" { r.press(*c); }
@@ -2157,6 +2164,237 @@ mod tests {
                 assert!(o.contains(if prog.contains("try") { "caught" } else { "KeyboardInterrupt" }), "{prog}: {o}");
             }
         }
+    }
+
+    /// Run until a program started with press() is back at a >>> newer than
+    /// serial byte tx0 (taken before the keys), then forget its output (an
+    /// exec here could return at an older prompt).
+    fn settle(r: &mut crate::threadsnake::Repl, tx0: usize) {
+        let done = |r: &crate::threadsnake::Repl| r.m.sys.scc.b.tx.len() > tx0 && r.m.sys.scc.b.tx.ends_with(b">>> ");
+        for _ in 0..20_000 {
+            if done(r) { break; }
+            r.frames(1);
+        }
+        assert!(done(r), "the program didn't end");
+        r.sync();
+    }
+
+    /// T6b U6a (mailbox #53, #55): in tune from 20 Hz to 4,186.01 Hz, within
+    /// 0.3% (the DOC's resolution chosen per pitch), for tone and for a
+    /// voice; pitches in hundredths of a Hz (2750: A0). Nothing past 7.8 kHz
+    /// from samples (the audio is held at the line rate, #52).
+    #[test]
+    fn iigs_pitches_are_in_tune() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.exec("import iigs", 600).unwrap();
+        for c in [2000u32, 2750, 4120, 5500, 11000, 44000, 418601] {
+            let hz = c as f64 / 100.0;
+            r.m.sys.sound.samples.clear();
+            r.exec(&format!("iigs.tone({c}, 40)"), 600).unwrap();
+            let got = tone_hz(&r.m.sys.sound.samples);
+            assert!((got - hz).abs() <= hz * 0.003, "tone {c} centi-Hz: {got:.3}");
+        }
+        // the range's edges, 32 bits through the parser (#56): 2000 and
+        // 1000000 taken, 1999 and 1000001 refused, 0 a rest for note() only
+        assert_eq!(r.exec("iigs.tone(2000, 1); iigs.tone(1000000, 1); iigs.note(0, 1000000, 1); iigs.note(0, 0, 1)", 600).unwrap().text, "");
+        for line in ["iigs.note(0, 1999)", "iigs.note(0, 1000001)", "iigs.note(0, -1)"] {
+            let o = r.exec(line, 600).unwrap().text;
+            assert!(o.ends_with("ValueError: pitch must be 0 or in range(2000, 1000001), hundredths of a Hz\n"), "{line}: {o}");
+        }
+        for line in ["iigs.tone(0, 1)", "iigs.tone(1000001, 1)", "iigs.tone(65536 * 16, 1)"] {
+            let o = r.exec(line, 600).unwrap().text;
+            assert!(o.ends_with("ValueError: pitch must be in range(2000, 1000001), hundredths of a Hz\n"), "{line}: {o}");
+        }
+        for c in [2000u32, 2750, 418601] {
+            let hz = c as f64 / 100.0;
+            r.exec(&format!("iigs.note(0, {c}, 60)"), 600).unwrap();
+            r.m.sys.sound.samples.clear();
+            r.frames(40);
+            let got = tone_hz(&r.m.sys.sound.samples);
+            assert!((got - hz).abs() <= hz * 0.003, "voice {c} centi-Hz: {got:.3}");
+            r.exec("iigs.stop()", 600).unwrap();
+        }
+    }
+
+    /// T6b U6a: a voice's oscillator (voices 0-7 are oscillators 2-9).
+    fn voice(r: &crate::threadsnake::Repl, v: usize) -> crate::sound::Osc {
+        r.m.sys.sound.osc[2 + v]
+    }
+    fn sounding(r: &crate::threadsnake::Repl, v: usize) -> bool {
+        voice(r, v).ctrl & 1 == 0
+    }
+
+    /// T6b U6a: note() sounds a voice now and stops it at its deadline;
+    /// renewing it moves the deadline without a retrigger; another hz or
+    /// an instrument change applies live; eight voices at once; the
+    /// shared count of 10 oscillators; tone's pitch under it.
+    #[test]
+    fn iigs_note_and_its_deadline() {
+        for torture in [false, true] {
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            if torture { r.torture(); }
+            let b = if torture { 20_000 } else { 1_000 };
+            r.exec("import iigs", b).unwrap();
+            // a note not renewed stops at its deadline, +-1 frame, even in an endless loop
+            r.load_program("import iigs\niigs.note(0, 44000, 30)\nwhile True:\n    pass\n").unwrap();
+            r.sync();
+            let tx0 = r.m.sys.scc.b.tx.len();
+            let tx0 = r.m.sys.scc.b.tx.len();
+        for c in b"run()\r" { r.press(*c); }
+            let mut start = 0;
+            for f in 0..b { if sounding(&r, 0) { start = f; break; } r.frames(1); }
+            assert!(sounding(&r, 0), "the note started");
+            let mut f = 0;
+            while sounding(&r, 0) && f < 100 { r.frames(1); f += 1; }
+            assert!((29..=31).contains(&f), "silent at frame 30 +-1, not {f} (started at {start})");
+            assert_eq!(r.m.sys.sound.read_reg(0xE1), 0x12, "10 oscillators enabled");
+            let tx0 = r.m.sys.scc.b.tx.len();
+            r.press(3);
+            settle(&mut r, tx0);
+            // renewed: the accumulator runs on (no halt between), the deadline moves
+            r.load_program("import iigs\ni = 0\nwhile i < 40:\n    iigs.note(1, 44000, 5)\n    j = 0\n    while j < 50:\n        j += 1\n    i += 1\n").unwrap();
+            r.sync();
+            let tx0 = r.m.sys.scc.b.tx.len();
+            let tx0 = r.m.sys.scc.b.tx.len();
+        for c in b"run()\r" { r.press(*c); }
+            while !sounding(&r, 1) { r.frames(1); }
+            let mut gaps = 0;
+            for _ in 0..20 { r.frames(1); if !sounding(&r, 1) { gaps += 1; } }
+            assert_eq!(gaps, 0, "a renewed note never halts");
+            settle(&mut r, tx0);
+            // live changes: hz glides (F changes, no halt); instrument changes vol and wave live
+            r.exec("iigs.note(2, 44000, 600)", b).unwrap();
+            let rate = |o: crate::sound::Osc| o.freq as f64 / (1u32 << (o.size & 7)) as f64;
+            let f440 = rate(voice(&r, 2));
+            r.exec("iigs.note(2, 88000, 600)", b).unwrap();
+            assert!(sounding(&r, 2) && (rate(voice(&r, 2)) / f440 - 2.0).abs() < 0.001, "glided to 880: F/2^res {} -> {}", f440, rate(voice(&r, 2)));
+            r.exec("iigs.instrument(2, 'square', 100)", b).unwrap();
+            assert!(sounding(&r, 2), "no retrigger");
+            assert_eq!(voice(&r, 2).vol, 100);
+            assert_eq!(voice(&r, 2).ptr, 2, "the square's page");
+            // eight voices at once
+            r.load_program("import iigs\nfor v in range(8):\n    iigs.note(v, 22000 + 11000 * v, 600)\n").unwrap();
+            r.exec("run()", b).unwrap();
+            assert!((0..8).all(|v| sounding(&r, v)), "eight voices");
+            // stop(v), stop()
+            r.exec("iigs.stop(3)", b).unwrap();
+            assert!(!sounding(&r, 3) && sounding(&r, 2));
+            r.exec("iigs.note(5, 0, 10)", b).unwrap();
+            assert!(!sounding(&r, 5), "note(v, 0, f) is a rest");
+            r.exec("iigs.stop()", b).unwrap();
+            assert!((0..8).all(|v| !sounding(&r, v)));
+            // tone under the shared count: its pitch, and the voices left alone
+            r.exec("iigs.note(0, 33000, 600)", b).unwrap();
+            r.exec("iigs.stop()", b).unwrap();
+            r.m.sys.sound.samples.clear();
+            r.exec("iigs.tone(44000, 30)", b).unwrap();
+            let got = tone_hz(&r.m.sys.sound.samples);
+            assert!((got - 440.0).abs() <= 1.32, "tone at 10 oscillators: {got:.1}");
+            r.exec("iigs.note(0, 33000, 600); iigs.tone(44000, 5)", b).unwrap();
+            assert!(sounding(&r, 0), "a tone over a voice leaves it");
+            for (line, err) in [("iigs.note(8, 44000)", "ValueError: voice must be in range(0, 8)"),
+                                ("iigs.note(0, 1999)", "ValueError: pitch must be 0 or in range(2000, 1000001), hundredths of a Hz"),
+                                ("iigs.note(0, 44000, 0)", "ValueError: frames must be in range(1, 3601)"),
+                                ("iigs.instrument(0, 'flute')", "ValueError: no wave named 'flute'"),
+                                ("iigs.instrument(0, vol=256)", "ValueError: vol must be in range(0, 256)"),
+                                ("iigs.instrument(0, 5)", "TypeError: wave must be a str, not int")] {
+                let o = r.exec(line, b).unwrap().text;
+                assert!(o.ends_with(&format!("{err}\n")), "{line}: {o}");
+            }
+            r.exec("iigs.stop()", b).unwrap();
+        }
+    }
+
+    /// T6b U6a: the built-in waves' shapes (and no 0 sample: it halts the
+    /// DOC); wavetable()'s rules; a custom wave plays.
+    #[test]
+    fn iigs_waves() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.exec("import iigs; iigs.note(0, 44000, 2)", 600).unwrap();
+        let page = |r: &crate::threadsnake::Repl, p: usize| r.m.sys.sound.ram[p * 256..p * 256 + 256].to_vec();
+        let (sine, square, saw, tri) = (page(&r, 1), page(&r, 2), page(&r, 3), page(&r, 4));
+        for (name, w) in [("sine", &sine), ("square", &square), ("saw", &saw), ("triangle", &tri)] {
+            assert!(w.iter().all(|&s| s >= 1), "{name}: no 0 sample");
+        }
+        assert!(sine[64] > 250 && sine[192] < 6 && (sine[0] as i32 - 128).abs() <= 1, "sine: {:?}", &sine[..8]);
+        assert!(square[..128].iter().all(|&s| s == 255) && square[128..].iter().all(|&s| s == 1), "square");
+        assert!(saw.windows(2).all(|w| w[1] >= w[0]) && saw[0] == 1 && saw[255] == 255, "saw");
+        assert!(tri[127] >= 254 && tri[0] == 1 && tri[255] <= 3, "triangle");
+        // a custom wave: its page, and it plays
+        let o = r.exec("iigs.wavetable('organ', [1 + (i * 7) % 255 for i in range(256)]); iigs.instrument(1, 'organ'); iigs.note(1, 22000, 30)", 600).unwrap().text;
+        assert_eq!(o, "");
+        assert!(sounding(&r, 1) && voice(&r, 1).ptr == 5, "the first custom wave is page 5: {}", voice(&r, 1).ptr);
+        assert_eq!(page(&r, 5)[3], 22);
+        for (line, err) in [("iigs.wavetable('bad', [0] * 256)", "ValueError: a wave's samples must be in range(1, 256)"),
+                            ("iigs.wavetable('short', [1] * 255)", "ValueError: a wave has 256 samples"),
+                            ("iigs.wavetable('sine', [1] * 256)", "ValueError: 'sine' is a built-in wave"),
+                            ("iigs.wavetable('gen', (1 for i in range(256)))", "TypeError: samples must be a list or tuple")] {
+            let o = r.exec(line, 600).unwrap().text;
+            assert!(o.ends_with(&format!("{err}\n")), "{line}: {o}");
+        }
+        r.load_program("import iigs\nfor k in range(7):\n    iigs.wavetable('w' + str(k), [128] * 256)\n").unwrap();
+        assert_eq!(r.exec("run()", 2000).unwrap().text, "", "eight custom waves");
+        let o = r.exec("iigs.wavetable('ninth', [128] * 256)", 600).unwrap().text;
+        assert!(o.ends_with("ValueError: at most 8 custom waves\n"), "{o}");
+        assert_eq!(r.exec("iigs.wavetable('organ', [200] * 256)", 600).unwrap().text, "", "a reused name replaces");
+        assert_eq!(page(&r, 5)[3], 200);
+    }
+
+    /// T6b U6a: the watchdog ticks inside a long native (a fill), at the
+    /// prompt, and through Palimpsest's bell; what stops the voices.
+    #[test]
+    fn iigs_voices_tick_everywhere_and_stop_where_a_program_is_over() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.exec("import iigs; iigs.shr()", 600).unwrap();
+        // inside a fill: note(v, 440, 3), then one full-screen fill (~7 frames)
+        r.load_program("import iigs\niigs.note(0, 44000, 3)\niigs.fill(0, 0, 319, 199, 1)\niigs.fill(0, 0, 319, 199, 2)\n").unwrap();
+        r.sync();
+        let tx0 = r.m.sys.scc.b.tx.len();
+        for c in b"run()\r" { r.press(*c); }
+        while !sounding(&r, 0) { r.frames(1); }
+        let mut f = 0;
+        while sounding(&r, 0) && f < 50 { r.frames(1); f += 1; }
+        assert!(f <= 4, "silent within a frame of its deadline, inside the fill: {f} frames");
+        settle(&mut r, tx0);
+        // at the prompt: a note typed there plays out to its deadline
+        r.exec("iigs.note(1, 44000, 30)", 600).unwrap();
+        let mut f = 0;
+        while sounding(&r, 1) && f < 100 { r.frames(1); f += 1; }
+        assert!((26..=31).contains(&f), "a note at >>> sounds to its deadline: {f}");
+        // the bell (Palimpsest's chime routine sets 2 oscillators): the chord is back 2 frames on
+        r.load_program("import iigs\nfor v in range(3):\n    iigs.note(v, 22000 * (v + 1), 600)\nprint(chr(7), end='')\ni = 0\nwhile i < 2000:\n    i += 1\n").unwrap();
+        r.exec("run()", 2000).unwrap();
+        assert_eq!(r.m.sys.sound.read_reg(0xE1), 0x12, "the count rewritten after the bell");
+        assert!((0..3).all(|v| sounding(&r, v)), "the chord survives the bell");
+        // a caught error leaves them; an uncaught one silences
+        r.load_program("import iigs\niigs.note(0, 44000, 600)\ntry:\n    1//0\nexcept ZeroDivisionError:\n    pass\n").unwrap();
+        r.exec("run()", 600).unwrap();
+        assert!(sounding(&r, 0), "a caught error leaves the music");
+        r.exec("1//0", 600).unwrap();
+        assert!((0..8).all(|v| !sounding(&r, v)), "an uncaught one silences");
+        // Ctrl-C, caught or not
+        r.load_program("import iigs\niigs.note(0, 44000, 600)\ntry:\n    while True:\n        pass\nexcept KeyboardInterrupt:\n    print('caught')\n").unwrap();
+        r.sync();
+        let tx0 = r.m.sys.scc.b.tx.len();
+        for c in b"run()\r" { r.press(*c); }
+        r.frames(30);
+        r.press(3);
+        let o = r.exec("1", 600).unwrap().text;
+        assert!(o.contains("caught"), "{o}");
+        assert!(sounding(&r, 0), "a caught KeyboardInterrupt leaves it");
+        r.load_program("while True:\n    pass\n").unwrap();
+        r.sync();
+        let tx0 = r.m.sys.scc.b.tx.len();
+        for c in b"run()\r" { r.press(*c); }
+        r.frames(20);
+        r.press(3);
+        r.exec("1", 600).unwrap();
+        assert!(!sounding(&r, 0), "an uncaught Ctrl-C silences");
+        // a reset silences
+        r.exec("iigs.note(0, 44000, 600)", 600).unwrap();
+        r.m.reset();
+        r.frames(120);
+        assert!((0..8).all(|v| !sounding(&r, v)), "a reset");
     }
 
     /// T6b U6: the boot chime still plays (palimpsest.s untouched).

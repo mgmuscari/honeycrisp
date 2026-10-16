@@ -1975,7 +1975,8 @@ bi_compmod:
         jmp p0_r0
 @bi:    cmp #3                  ; (iigs: from now on, vm_poll reads the
         bne @bin                ; mouse, T6b U5)
-        lda #$0001
+        lda f:ig_mon
+        ora #IGM_MOUSE
         sta f:ig_mon
         lda #3
 @bin:   asl a                   ; a built-in's: its number (<bisrc>), its
@@ -2116,6 +2117,12 @@ ig_textmode:
         THUNK bi_hline, igb_hline_l
         THUNK bi_mouse, igb_mouse_l
         THUNK bi_tone, igb_tone_l
+        THUNK bi_note, igb_note_l
+        THUNK bi_instr, igb_instr_l
+        THUNK bi_wavetab, igb_wavetab_l
+        THUNK bi_stop, igb_stop_l
+ig_kwnote: .word MT_FIRST+J_FRAMES, 0
+ig_kwinstr: .word MT_FIRST+J_WAVE, MT_FIRST+J_VOL, 0
 ig_kwshr: .word MT_FIRST+J_MODE, MT_FIRST+J_CLEAR, 0
 ig_kwnone: .word 0
 

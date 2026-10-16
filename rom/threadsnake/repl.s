@@ -52,8 +52,8 @@ ts_init:
         jmp bi_monitor
 @ram:   jsr hp_init             ; (A: the RAM's banks)
         jsr ig_textmode         ; (a reset: text, whatever iigs left, T6b)
-        lda #$0000              ; (and nothing reads the mouse until iigs
-        sta f:ig_mon            ; is imported again: U5)
+        jsl ig_vreset_l         ; (and nothing reads the mouse, and no voice
+                                ; sounds, until iigs is used again: U5, U6a)
 ; The disk's state, forgotten: a reset mid-read turned the motor off
 ; (U11b, #38), and no recal, half-read block or spin-up is under way
 ; (U11d). The head's place is unproven (U11c, #46). On a warm start
@@ -150,13 +150,14 @@ ts_repl:
         beq @nc
         lda #$0000
         sta f:rh_cc
+        jsl ig_hush_l           ; (and any voice: U6a)
         ldx #s_kbint & $FFFF
         jsr ts_puts
         jmp ts_repl
 @nc:
         cpx #RP_LINE_MAX+1
         bcc @short
-@drop:  jsl BR_RDKEY            ; GETLN stopped at its buffer's end: the
+@drop:  jsl BR_RDKEYT           ; GETLN stopped at its buffer's end: the
         and #$007F              ; rest of the line is still to come; take
         cmp #13                 ; it all, through its Return, so no tail
         bne @drop               ; runs as a line of its own
@@ -341,7 +342,8 @@ py_atprompt:
         lda f:pz_open           ; a pause open: the host hears it close
         beq @np                 ; (pause.s), and it unwinds below
         jsl px_close_note_l
-@np:    jsr ig_textmode          ; (the session ended: its picture goes, T6b)
+@np:    jsr ig_textmode          ; (the session ended: its picture goes, T6b,
+        jsl ig_hush_l            ; and its voices: U6a, #38)
         jsr py_endsess
         lda f:pz_open           ; (Ctrl-C, the driver's error: any pause
         beq @r                  ; is let go)

@@ -49,6 +49,7 @@ bi_table:
         .word bi_scb & $FFFF, bi_clear & $FFFF                    ; modules.s, iigs.s)
         .word bi_plot & $FFFF, bi_pixel & $FFFF, bi_line & $FFFF, bi_rect & $FFFF, bi_fill & $FFFF
         .word bi_hgr & $FFFF, bi_hplot & $FFFF, bi_hline & $FFFF, bi_mouse & $FFFF, bi_tone & $FFFF
+        .word bi_note & $FFFF, bi_instr & $FFFF, bi_wavetab & $FFFF, bi_stop & $FFFF
         .assert * - bi_table = BI_END * 2, "a builtin without a routine"
 ; Per builtin: 1 when it takes keyword arguments (methods.s kw_get).
 bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
@@ -75,6 +76,7 @@ bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
         .byte 0, 1, 0, 0, 0     ; <text>, <shr> (mode=, clear=), <palette>, <scb>, <clear>
         .byte 0, 0, 0, 0, 0     ; <plot> .. <fill>
         .byte 0, 0, 0, 0, 0     ; <hgr>, <hplot>, <hline>, <mouse>, <tone>
+        .byte 1, 1, 0, 0        ; <note> (frames=), <instrument> (wave=, vol=), <wavetable>, <stop>
         .assert * - bi_kwok = BI_END, "a builtin without its keyword flag"
 
 
@@ -436,7 +438,8 @@ bi_monitor_c:
         beq @mon
         ldx #ec_monexec & $FFFF
         jmp ts_raise_fc
-@mon:   lda #1                  ; (its Y unwinds the program: ts_enter)
+@mon:   jsl ig_hush_l           ; (no voice under the monitor: U6a)
+        lda #1                  ; (its Y unwinds the program: ts_enter)
         sta f:ts_inmon
         bra bi_monitor
 bi_monitor:
@@ -1021,6 +1024,7 @@ is_types:
         .byte 0, 0, 0, 0, 0     ; <text> .. <clear>
         .byte 0, 0, 0, 0, 0     ; <plot> .. <fill>
         .byte 0, 0, 0, 0, 0     ; <hgr> .. <tone>
+        .byte 0, 0, 0, 0        ; <note> .. <stop>
         .assert * - is_types = BI_END, "a builtin without its isinstance type"
 
 ; repr(x): a new str of what printing x's repr prints. restartable, as
