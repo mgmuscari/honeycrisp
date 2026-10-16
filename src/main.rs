@@ -40,7 +40,8 @@ const USAGE: &str = "usage: honeycrisp [--rom FILE] [--disk FILE] [--disk2 FILE]
                     printed at startup)
   --audio-faults L  a worn audio stage, comma-separated: bass, buzz, muffle,
                     hiss, crackle, distort, each with an optional strength
-                    0-2 (buzz=0.5; default 1)
+                    0-2 (buzz=0.5; default 1); and alias, the DOC held a
+                    scan line at a time (the old crunch; 0-1)
   --pythia          plug the Pythia AI card into slot 4
   --agent GOAL      boot ROM 01 to Applesoft and let the agent pursue GOAL
                     (implies --pythia; Http backend via PYTHIA_URL/_MODEL/

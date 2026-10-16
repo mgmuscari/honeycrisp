@@ -32,10 +32,14 @@ pub enum AudioFault {
     Crackle,
     /// Sagging rails: loud passages clip.
     Distortion,
+    /// Not a wear fault: the DOC's output held for a whole scan line, as
+    /// Honeycrisp sampled it before 2026-10-16. Tones above half the line
+    /// rate (~7.9 kHz) fold back down; bright waves turn clangy.
+    Alias,
 }
 
 impl AudioFault {
-    pub const ALL: [AudioFault; 6] = [AudioFault::Bass, AudioFault::Buzz, AudioFault::Muffle, AudioFault::Hiss, AudioFault::Crackle, AudioFault::Distortion];
+    pub const ALL: [AudioFault; 7] = [AudioFault::Bass, AudioFault::Buzz, AudioFault::Muffle, AudioFault::Hiss, AudioFault::Crackle, AudioFault::Distortion, AudioFault::Alias];
 
     /// The `--audio-faults` name.
     pub fn name(self) -> &'static str {
@@ -46,6 +50,7 @@ impl AudioFault {
             AudioFault::Hiss => "hiss",
             AudioFault::Crackle => "crackle",
             AudioFault::Distortion => "distort",
+            AudioFault::Alias => "alias",
         }
     }
 
@@ -57,6 +62,7 @@ impl AudioFault {
             AudioFault::Hiss => "Noisy amp (hiss)",
             AudioFault::Crackle => "Oxidized jack (crackle)",
             AudioFault::Distortion => "Sagging rails (clipping)",
+            AudioFault::Alias => "Line-rate sample and hold (aliasing)",
         }
     }
 
@@ -109,6 +115,11 @@ impl Amp {
         self.levels[AudioFault::Buzz as usize] > 0.0
     }
 
+    /// How strongly the DOC's output is held a scan line at a time (0: not).
+    pub fn alias(&self) -> f32 {
+        self.levels[AudioFault::Alias as usize].min(1.0)
+    }
+
     /// SC2's time constant `tau` as its capacitance dries away.
     pub fn coupling(&self, tau: f32) -> f32 {
         let s = self.levels[AudioFault::Bass as usize];
@@ -119,7 +130,7 @@ impl Amp {
     /// with the screen's mean brightness `load` (0..1) on the supply.
     pub fn output(&mut self, x: f32, tick: u64, load: f32) -> f32 {
         if self.levels.iter().all(|&l| l == 0.0) { return x; }
-        let [_, buzz, muffle, hiss, crackle, distort] = self.levels;
+        let [_, buzz, muffle, hiss, crackle, distort, _] = self.levels;
         let n = self.n;
         self.n += 1;
         let t = n as f32 / RATE;
