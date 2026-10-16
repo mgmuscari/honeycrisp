@@ -33,6 +33,7 @@ ig_yhi     = m0+2
 ; +6 a 320 byte of it (c * $11), +7 a 640 byte (c * $55).
 
         LONG igb_text_l, igb_text
+        LONG ig_text_l, ig_text         ; ($FE's ig_textmode: the REPL's "back to text")
         LONG igb_shr_l, igb_shr
         LONG igb_palette_l, igb_palette
         LONG igb_scb_l, igb_scb
@@ -595,7 +596,7 @@ ig_div7:
         .byte 34, 34, 34, 34, 34, 35, 35, 35, 35, 35, 35, 35, 36, 36, 36, 36, 36, 36, 36, 37
         .byte 37, 37, 37, 37, 37, 37, 38, 38, 38, 38, 38, 38, 38, 39, 39, 39, 39, 39, 39, 39
 
-; text(): text on (modules.s ig_textmode's, from $FF).
+; Text on, as at boot: text()'s, and the REPL's (modules.s ig_textmode).
 ; Entry A16 I16; exit A16 I16. A clobbered.
 ig_text:
         M8

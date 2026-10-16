@@ -1879,25 +1879,64 @@ mod tests {
         }
     }
 
-    /// T6b U4: an alias iigs.s defines (`ig_x = t1`) is defined before any
-    /// line uses it: a forward one is sized absolute, so a `sta ig_x`
-    /// written before it stores into $FF:00xx, ROM, and is lost silently
-    /// (U4 met it).
-    #[test]
-    fn iigs_s_defines_its_names_before_using_them() {
-        let text = FILES.iter().find(|(n, _)| *n == "threadsnake/iigs.s").unwrap().1;
-        let lines: Vec<&str> = text.lines().map(|l| l.split(';').next().unwrap()).collect();
-        let word = |l: &str, w: &str| l.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).any(|t| t == w);
-        let mut bad = Vec::new();
-        for (i, l) in lines.iter().enumerate() {
-            let Some((name, _)) = l.split_once('=') else { continue };
-            let name = name.trim();
-            if name.is_empty() || name.contains(char::is_whitespace) || l.trim_start().starts_with('.') { continue; }
-            if let Some(j) = lines[..i].iter().position(|u| word(u, name)) {
-                bad.push(format!("{name}: used at line {}, defined at line {}", j + 1, i + 1));
+    /// Every forward use, in SOURCE's order, of a symbol below $100 in an
+    /// instruction's operand that isn't long (`f:`, jsl/jml) or immediate:
+    /// the assembler sizes such a forward reference absolute and never
+    /// shrinks it, so with DBR = $FF a direct-page store goes into ROM,
+    /// silently (T6b U4 met it in iigs.s; the verifier's fwdscan, mailbox
+    /// #29, #30).
+    fn forward_dp_uses(files: &[(&str, &str)]) -> Vec<String> {
+        let img = assemble(&files.iter().map(|(_, t)| *t).collect::<String>(), ROM_BASE, ROM_SIZE, 0xFF).unwrap();
+        let lines: Vec<(&str, usize, &str)> = files.iter()
+            .flat_map(|(n, t)| t.lines().enumerate().map(move |(i, l)| (*n, i + 1, l))).collect();
+        let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        let mut defined: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        for (k, (_, _, l)) in lines.iter().enumerate() {
+            let name: &str = &l[..l.find(|c: char| !ident(c)).unwrap_or(l.len())];
+            let rest = l[name.len()..].trim_start();
+            if !name.is_empty() && (rest.starts_with('=') || rest.starts_with(':')) {
+                defined.entry(name).or_insert(k);
             }
         }
+        let mut bad = Vec::new();
+        for (k, (f, i, l)) in lines.iter().enumerate() {
+            let code = l.split(';').next().unwrap();
+            let name_end = code.find(|c: char| !ident(c)).unwrap_or(code.len());
+            if code[name_end..].trim_start().starts_with('=') { continue; }
+            let code = code.split_once(':').filter(|(lab, _)| !lab.contains(' ') && !["f", "a", "z"].contains(lab)).map_or(code, |(_, r)| r).trim();
+            let (mn, arg) = code.split_once(char::is_whitespace).map_or((code, ""), |(m, a)| (m, a.trim()));
+            if mn.len() != 3 || mn.starts_with('.') || arg.starts_with('#') || arg.starts_with("f:")
+                || ["jsl", "jml"].contains(&mn.to_ascii_lowercase().as_str()) { continue; }
+            // (a small constant shifted into an address, CP_BANK<<16, is no alias)
+            if arg.contains("<<") { continue; }
+            let arg: String = arg.split('"').step_by(2).collect();
+            for t in arg.split(|c: char| !ident(c)).filter(|t| !t.is_empty() && !t.starts_with(|c: char| c.is_ascii_digit())) {
+                if let (Some(&d), Some(&v)) = (defined.get(t), img.symbols.get(t)) {
+                    if d > k && v < 0x100 {
+                        bad.push(format!("{f}:{i}: {}  ({t} = ${v:02X}, defined later)", l.trim()));
+                    }
+                }
+            }
+        }
+        bad
+    }
+
+    /// T6b U4b: no direct-page alias is used before it's defined, in any
+    /// file; the verifier's planted case (iigs.s's alias block moved to its
+    /// end) is caught.
+    #[test]
+    fn no_direct_page_name_is_used_before_its_definition() {
+        let bad = forward_dp_uses(FILES);
         assert!(bad.is_empty(), "{}", bad.join("\n"));
+        let planted: Vec<(&str, String)> = FILES.iter().map(|(n, t)| {
+            if *n != "threadsnake/iigs.s" { return (*n, t.to_string()); }
+            let a = t.find("ig_x       = t1").expect("iigs.s's alias block");
+            let b = a + t[a..].find("\n; mp:").expect("its end");
+            (*n, format!("{}{}\n{}\n", &t[..a], &t[b..], &t[a..b]))
+        }).collect();
+        let refs: Vec<(&str, &str)> = planted.iter().map(|(n, t)| (*n, t.as_str())).collect();
+        let bad = forward_dp_uses(&refs);
+        assert!(bad.iter().any(|b| b.contains("ig_x")), "the planted case: {bad:?}");
     }
 
     /// T6b U4: a reference for HGR, Applesoft's HCOLOR: bank 0's page 1
@@ -1978,7 +2017,9 @@ mod tests {
                 let o = r.exec(line, b).unwrap().text;
                 assert!(o.ends_with(&format!("{err}\n")), "{line}: {o}");
             }
-            assert!(r.m.sys.video.text, "an error at the prompt puts text back");
+            let v = r.m.sys.video.clone();
+            assert_eq!((v.text, v.mixed, v.page2, v.hires, v.newvideo), (v0.text, v0.mixed, v0.page2, v0.hires, v0.newvideo),
+                "an error at the prompt after hgr() puts every switch back, as text() does (#30)");
             r.exec("iigs.hgr()", b).unwrap();
             assert_eq!(r.exec("iigs.text()", b).unwrap().text, "");
             let v = r.m.sys.video.clone();
