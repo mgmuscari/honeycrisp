@@ -2354,6 +2354,117 @@ mod tests {
         }
     }
 
+    /// T6b U6d (#75, #76): play() times its track from its own entry, so a
+    /// collection inside its copy doesn't push the track late: two looping
+    /// tracks started one after the other stay in phase, though a collection
+    /// (forced by torture around the second call only) runs inside the second.
+    #[test]
+    fn iigs_play_times_a_track_from_its_entry() {
+        let img = assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF).unwrap();
+        let gc_count = img.symbols["gc_count"] as usize;
+        let (tf, tt) = (TS_FLAGS, TS_TORTURE);
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        // period 36: boundaries at 5, 12, 23, 36; a shift of the second hand
+        // shows unless it is a multiple of 36
+        r.load_program(&format!("import iigs\nballast = [(i,) for i in range(12000)]\nleft = [(22000, 5), (24000, 7), (26000, 11), (28000, 13)]\nright = [(44000, 5), (48000, 7), (52000, 11), (56000, 13)]\niigs.play(left, 1, True)\nf = peek({tf})\npoke({tf}, f | {tt})\niigs.play(right, 0, True)\npoke({tf}, f)\nk = 0\nwhile k < 100000:\n    k += 1\n")).unwrap();
+        r.sync();
+        for ch in b"run()\r" { r.press(*ch); }
+        let mut log = Vec::new();
+        let g0 = r.m.sys.mem.fast[gc_count];
+        for _ in 0..20_000 {
+            r.frames(1);
+            log.push((sounding(&r, 1), voice(&r, 1).freq, sounding(&r, 0), voice(&r, 0).freq));
+            if log.len() > 2 && log[log.len() - 1].2 && log.iter().filter(|e| e.2).count() > 200 { break; }
+        }
+        assert_ne!(r.m.sys.mem.fast[gc_count], g0, "a collection ran");
+        let st = log.iter().position(|e| e.2).expect("the right hand sounded");
+        let b1: Vec<usize> = (st + 1..log.len()).filter(|&i| log[i].1 != log[i - 1].1).collect();
+        let b0: Vec<usize> = (st + 1..log.len()).filter(|&i| log[i].3 != log[i - 1].3).collect();
+        assert!(b0.len() >= 10, "{b0:?}");
+        for b in &b0 {
+            assert!(b1.iter().any(|x| (*x as i64 - *b as i64).abs() <= 1), "the right hand's boundary at {b} isn't the left's: right {b0:?}, left {b1:?}");
+        }
+    }
+
+    /// T6b U6d (#87, #88): a list growing past its capacity copies its cells
+    /// with the counter clock's ticks while music plays, so the notes keep
+    /// time while a comprehension builds 12,000 items (at dc3da9c one copy
+    /// held the voices 16.7 frames).
+    #[test]
+    fn iigs_a_growing_list_keeps_the_music() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.load_program("import iigs\niigs.play([(44000, 30), (55000, 30)], 0, True)\nlive = [(i, -i) for i in range(12000)]\nk = 0\nwhile k < 300:\n    k += 1\n").unwrap();
+        r.sync();
+        let tx0 = r.m.sys.scc.b.tx.len();
+        for ch in b"run()\r" { r.press(*ch); }
+        let mut log = Vec::new();
+        for _ in 0..20_000 {
+            r.frames(1);
+            log.push((sounding(&r, 0), voice(&r, 0).freq));
+            if r.m.sys.scc.b.tx.len() > tx0 && r.m.sys.scc.b.tx.ends_with(b">>> ") { break; }
+        }
+        let ch = changes(&log);
+        assert!(ch.len() > 15, "{ch:?}");
+        let mut last = 0;
+        for &c in &ch[..ch.len() - 1] {
+            assert!((c as i64 - last as i64 - 30).abs() <= 1, "a note of {} frames: {ch:?}", c - last);
+            last = c;
+        }
+    }
+
+    /// T6b U6d (#77): the collector ticks only while something sounds: after
+    /// a note, a track or the bell has ended, IGM_MUSIC is clear again, and a
+    /// collection costs what one does with no music at all.
+    #[test]
+    fn iigs_music_flag_clears_when_the_music_ends() {
+        let img = assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF).unwrap();
+        let ig_mon = img.symbols["ig_mon"] as usize;
+        let music = |r: &crate::threadsnake::Repl| r.m.sys.mem.fast[ig_mon] & 0x02 != 0;
+        // the cost of a collection itself (gc_collect's entry to its return,
+        // emulated time), the steady passes' mean, as the verifier measures it
+        let gc = img.symbols["gc_collect"];
+        let work = "live = [(i,) for i in range(6000)]\nc0 = peek(0x03A844)\nn = 0\nwhile (peek(0x03A844) - c0) & 255 < 3:\n    g = (n, n)\n    n += 1\n";
+        let cost = |head: &str, pre: &str| {
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            r.exec(head, 2_000).unwrap();
+            r.frames(10);
+            let on = music(&r);
+            r.load_program(&format!("{pre}{work}")).unwrap();
+            r.sync();
+            let tx0 = r.m.sys.scc.b.tx.len();
+            for ch in b"run()\r" { r.press(*ch); }
+            let mut durs = Vec::new();
+            let mut inside: Option<(u64, u16)> = None;
+            while !(r.m.sys.scc.b.tx.len() > tx0 && r.m.sys.scc.b.tx.ends_with(b">>> ")) {
+                let a = (r.m.cpu.pbr as u32) << 16 | r.m.cpu.pc as u32;
+                match inside {
+                    None => if a == gc { inside = Some((r.m.sys.ticks, r.m.cpu.s)); },
+                    Some((t, s0)) => if r.m.cpu.s > s0 { durs.push((r.m.sys.ticks - t) as f64); inside = None; },
+                }
+                r.m.cpu.step(&mut r.m.sys);
+            }
+            let big: Vec<f64> = durs.iter().copied().filter(|d| *d > 262.0 * 912.0).collect();
+            assert!(big.len() >= 2, "{head}: {} passes", big.len());
+            (on, big[1..].iter().sum::<f64>() / (big.len() - 1) as f64)
+        };
+        let (_, none) = cost("import iigs", "");
+        let (on, after) = cost("import iigs; iigs.note(0, 44000, 2)", "");
+        assert!(!on, "the flag is clear once the note has ended");
+        let (_, playing) = cost("import iigs", "import iigs\niigs.play([(44000, 30)], 0, True)\n");
+        assert!((after - none).abs() <= none * 0.005, "a pass after the note: {after}, with none {none}");
+        assert!(playing > none * 1.03, "the control: playing {playing}, none {none}");
+        // a track's end and the bell's end clear it too
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.exec("import iigs", 2_000).unwrap();
+        r.load_program("import iigs\niigs.play([(44000, 5)] * 3)\nwhile iigs.playing():\n    pass\nk = 0\nwhile k < 300:\n    k += 1\n").unwrap();
+        assert_eq!(r.exec("run()", 2_000).unwrap().text, "");
+        assert!(!music(&r), "after a track");
+        r.exec("print(chr(7), end='')", 600).unwrap();
+        assert!(music(&r), "the bell sets it");
+        r.frames(20);
+        assert!(!music(&r), "after the bell");
+    }
+
     /// T6b U6c (#67): the newest call owns oscillator 0: a tone() started
     /// inside Threadsnake's bell's 12 frames (the voices set up, so $07 is
     /// its bell, #61) sounds all its 30, not cut at the bell's end. (550 Hz:

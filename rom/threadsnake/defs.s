@@ -140,7 +140,8 @@ GC_TOBJ    = 8                ; and every 8 objects drained or rescanned (#81: a
 IG_GCSWEEP = $0400            ; the collector's ticks (#47): every 1 KB of the sweep,
 IG_GCRESCAN = $0400           ; and of a rescan, 64 cells, 16 objects marked (each
                               ; well under a frame apart: ig_gtick's test needs it)
-IG_END     = ig_tf + 4
+ig_t0      = ig_tf + 4        ; play(): ig_fc at its entry, its track's start (#76)
+IG_END     = ig_t0 + 2
 ; The name lines (modules.s, U3c): a site's miss asks them before the
 ; dict, so a name another site found costs no hash and no probe. GLL_N
 ; lines of GLL_SIZE bytes, keyed by (name, dict): the name ($FFFF: none),

@@ -922,7 +922,19 @@ ig_tickv:
 @n:     dex
         dex
         bpl @v
-        rts
+        lda f:ig_bon            ; nothing live (no bell, track or note):
+        bne @x                  ; the collector stops ticking until note(),
+        ldx #(IG_VOICES-1)*2    ; play() or the bell set it again (#77)
+@l:     lda f:vt_on,x
+        ora f:vc_on,x
+        bne @x
+        dex
+        dex
+        bpl @l
+        lda f:ig_mon
+        and #(IGM_MUSIC ^ $FFFF)
+        sta f:ig_mon
+@x:     rts
 
 ; Voice X / 2's track: its next note, from its deadline (so the tempo
 ; keeps, a slipped frame caught up); at its end, from the start again if
@@ -938,23 +950,7 @@ ig_vstep:
         jmp ig_vend
 @wrap:  lda #$0000
         sta f:vt_pos,x
-@note:  phx                     ; the note: 4 bytes at +6 + pos * 4 of its
-        lda f:vt_pos,x          ; buffer (ig_tp: where, in bank $03, not
-        asl a                   ; the direct page, #41)
-        asl a
-        clc
-        adc #6
-        pha
-        txa
-        asl a
-        tax
-        pla
-        clc
-        adc f:vt_buf,x
-        sta f:ig_tp             ; (within its bank: a buffer never crosses one)
-        lda f:vt_buf+2,x
-        sta f:ig_tp+2
-        plx
+@note:  jsr ig_tpoint
         phx
         lda f:vt_pos,x
         inc a
@@ -990,6 +986,69 @@ ig_vstep:
         bne @snd
         jmp ig_vhalt
 @snd:   jmp ig_vset
+
+; ig_tp = where voice X / 2's note vt_pos is: 4 bytes at +6 + pos * 4
+; of its buffer (in bank $03, not the direct page, #41).
+; Entry A16 I16; exit A16 I16. A clobbered (X kept).
+ig_tpoint:
+        phx
+        lda f:vt_pos,x
+        asl a
+        asl a
+        clc
+        adc #6
+        pha
+        txa
+        asl a
+        tax
+        pla
+        clc
+        adc f:vt_buf,x
+        sta f:ig_tp             ; (within its bank: a buffer never crosses one)
+        lda f:vt_buf+2,x
+        sta f:ig_tp+2
+        plx
+        rts
+
+; Voice X / 2's track, timed from play()'s entry (vc_dl = ig_t0): the
+; notes already over by now (a collection inside play()'s copy, #76)
+; skipped without sounding, so the track is where its music says, and
+; tracks started one after another stay together. Leaves vt_pos at the
+; note to sound now (or past the end of a track that is over).
+; Entry A16 I16; exit A16 I16. A, Y clobbered (X kept).
+ig_vskip:
+@s:     lda f:vt_pos,x
+        cmp f:vt_len,x
+        bcc @in
+        lda f:vt_loop,x
+        beq @x                  ; (over: ig_vstep ends it)
+        lda #$0000
+        sta f:vt_pos,x
+@in:    jsr ig_tpoint
+        phx
+        lda f:ig_tp
+        clc
+        adc #2
+        tax
+        lda f:ig_tp+2
+        jsr ig_rd16             ; A = frames | resolution << 12
+        plx
+        and #$0FFF
+        clc
+        adc f:vc_dl,x           ; its end
+        pha
+        sec
+        sbc f:ig_fc
+        beq @skip               ; (ended by now: 0 frames left)
+        bpl @keep
+@skip:  pla
+        sta f:vc_dl,x
+        lda f:vt_pos,x
+        inc a
+        sta f:vt_pos,x
+        bra @s
+@keep:  pla
+@x:     rts
 
 ; A = the word at bank A, offset X: a track buffer's, read through DBR
 ; set to its bank for one load, then put back (no direct page, #41).
@@ -1990,6 +2049,8 @@ ig_vdrop:
 ; is checked before anything is allocated or sounds, and v's state is
 ; written only after the allocation, its root last (#49).
 igb_play:
+        lda f:ig_fc             ; the track's time starts here, before the
+        sta f:ig_t0             ; copy and any collection in it (#76)
         lda #ig_kwplay & $FFFF
         sta f:ig_kwl
         ldx #ig_splay & $FFFF
@@ -2046,7 +2107,7 @@ igb_play:
         sta f:vt_pos,x
         lda f:ig_v+4
         sta f:vt_loop,x
-        lda f:ig_fc             ; (its first note from now)
+        lda f:ig_t0             ; (its first note from play()'s entry)
         sta f:vc_dl,x
         phx
         txa
@@ -2062,7 +2123,8 @@ igb_play:
         lda #$0001
         sta f:vt_on,x
         jsr ig_glureg
-        jsr ig_vstep            ; its first note, now
+        jsr ig_vskip            ; (what a collection made over: unsounded)
+        jsr ig_vstep            ; its note now
         jmp ig_none
 @empty: jsr ig_glureg           ; (an empty track: over at once)
         jsr ig_vend
