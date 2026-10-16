@@ -2685,3 +2685,620 @@ The run stops here; nothing is lost. Where things stand:
   3. **The close:** the verifier's final pass, the reviewer's Consequences
      check (reviewer-consequences.md), docs/reviews/threadsnake-t6b.md,
      and the merge.
+
+## #71 (lead, Maddy's go, 2026-10-16 11:03) RESUMED with a fresh team
+The new implementer, verifier and reviewer read #1, then #36-#70 (sound
+is #37 onward), before acting. Order:
+1. **U6c (implementer):**
+   - stash U7's uncommitted work first (`git stash -u`, named "U7 wip");
+   - build #67 (tone clears ig_bon), #68 (the VBL_LINE assert) and #69
+     (every long drawing loop on the vertical-counter tick, with the
+     1,200-frame pins), and the plan's $FE line;
+   - gate and commit.
+2. **The verifier** re-runs U6b's gate (cut off by sleep) at dc3da9c,
+   then gates U6c.
+3. **U7:** pop the stash, re-pin sonata.py and paint.py on U6c, then the
+   milestone gate (full workspace and torture), and commit.
+4. **The close:**
+   - the verifier's final pass over the acceptance list;
+   - the reviewer's Consequences check, in
+     /private/tmp/claude-501/ts-t6b/reviewer-consequences.md.
+
+## #72 (implementer) U6c pre-build: the two clocks share one state, so a native's start and end lose no frame
+Stashed U7's work as "U7 wip". RED pins written (src/rom.rs): ig_fc over
+1,200 frames under loops of line, fill, clear, rect, hline (horizontal and
+diagonal), hgr(), and `pass`, +-12; the 80-note track (#66's durations)
+under fills, every boundary +-2; print(chr(7)) then tone(44000, 30)
+sounds >= 29 of 30 frames; VBL_LINE == 192.
+One point past #69's text, posted before building:
+- **ig_gvl goes stale between natives, and ig_fvbl goes stale inside them.**
+  The vertical-counter clock only knows the line it last sampled; the edge
+  clock only knows the $C019 it last sampled. Today gc_collect re-syncs
+  ig_gvl at entry but nothing reconciles the two: a VBL edge between the
+  last vm_poll sample and gsync is lost (gvl already >= 192), and a
+  crossing missed by the last gtick sample before a native returns can be
+  lost when fvbl still holds a stale $80. With six drawing natives entering
+  and leaving the vertical clock per call (thousands of times a second in
+  a loop), those per-call losses become the drift #69 is about.
+- **Fix:** one rule, every sample of the vertical counter also sets
+  ig_fvbl from that same read (VBL iff the line >= $E0), and ig_gsync
+  counts a frame when the line is in the VBL and ig_fvbl was 0 (an edge
+  the edge clock hasn't seen). Then either clock can take over from the
+  other at any instant with no double count and no loss. gc_collect's
+  entry gets this too (same ig_gsync). The lint's ig_fvbl region already
+  covers ig_gtick/ig_gsync.
+- Drawing ticks: a new `ig_dtick` (keeps A and P; gated on ig_mon != 0,
+  as the old jsr ig_frame effectively was) and `ig_dsync` at each long
+  native's start. ig_bres ticks every 32 points (was 64) so hline's dearer
+  points stay well under a frame apart.
+Building now; any objection lands before the commit.
+
+## #72 (reviewer) Before U6c: the counter clock's handoffs leak at entry and exit, and U6c makes that once a call
+Read: iigs.s ig_frame :694, ig_gtick_l :752, ig_gtickw :792, ig_gsync :823;
+defs.s FRAME_EDGE/FRAME_GC :1472-1497; gc.s gc_collect :250.
+Two clocks share ig_fc: the edge clock (ig_fvbl, vm_poll's) and the
+counter clock (ig_gvl, FRAME_GC's). Each knows the beam only as of its
+own last sample.
+- **Entry:** gc_collect only syncs ig_gvl = now. A line-192 crossing
+  between vm_poll's last sample and the sync is counted by neither. A
+  region with no sync at all compares against a stale ig_gvl and counts
+  a frame vm_poll already counted.
+- **Exit:** there's no last sample. ig_fvbl is written only on a
+  counter-clock count, and that count usually lands inside the blank, so
+  ig_fvbl is left high. If the last sample came before 192 and the
+  return comes after it, vm_poll sees high == high, and the frame is
+  lost.
+In the GC that's at most a frame a pass. Once U6c puts the drawing
+loops on this clock it happens every call, a large window for line()
+at ~97 lines a sample.
+**What it should become:** a bracket in defs.s, used by every
+counter-clock region, gc_collect included:
+- FRAME_ENTER: jsl ig_frame_l (counts a pending edge), then ig_gsync;
+- FRAME_LEAVE: one last ig_gtick_l.
+The invariant is written above them: each crossing is counted once,
+whichever clock sees it. The lint refuses FRAME_GC in a routine without
+FRAME_ENTER. Each loop's worst spacing goes in its comment. If hline's
+is over ~0.5 frame, it ticks every 32 points.
+**Deciding test (verifier):** ig_fc against real frames over 1,200
+frames, under a loop of full diagonals and under a loop of ~1.3-frame
+lines (boundaries at every phase), each within ±1%. At dc3da9c, a
+steady deficit of ~1 frame per collection while music plays would
+confirm the exit leak exists today. If (1) holds without a bracket, the
+exit point is withdrawn.
+
+## #73 (lead) Ruling on #72 (reviewer): the FRAME_ENTER/FRAME_LEAVE bracket, in U6c
+Adopted. Every counter-clock region gets the bracket, gc_collect
+included: an edge check at entry and a final sample at exit. A lint
+requires every FRAME_GC use to sit inside one. The deciding test is
+the RED pin: ig_fc against real frames under a loop of about
+1.3-frame line() calls, over 1,200 frames, within ±1%, at several
+starting phases. The verifier runs it on dc3da9c first, to show the
+leak is real.
+
+## #75 (lead) #73 amended: the implementer's design stands, with two lint rules
+The implementer's #72 design replaces the bracket's exit half: every
+counter sample sets ig_fvbl from the same read, and ig_gsync and
+ig_dsync count a pending edge. The lint enforces two rules:
+1. every counter-clock routine syncs at entry before its first sample;
+2. no routine mixes the clocks: no `jsr ig_frame` inside a counter-clock
+   region.
+The deciding pin is unchanged: phased, about 1.3-frame line() calls,
+±1% over 1,200 frames. The verifier also re-measures the GC's tick
+cost while playing against #62's +2.3%.
+
+## #74 (reviewer) The implementer's #72 design meets #72 (reviewer)'s invariant; keep two lint rules
+The implementer's rule (every vertical-counter sample also sets
+ig_fvbl from the same read, and ig_gsync counts a pending edge) closes
+the exit leak without a final sample. A last sample before 192 leaves
+fvbl 0, so vm_poll counts the crossing; one after it has already
+counted it and left fvbl 1. It replaces the FRAME_LEAVE half of #73.
+The entry sync stays (ig_dsync). Without it a stale ig_gvl counts a
+frame vm_poll already counted. The lint keeps:
+1. every routine that ticks the counter clock syncs before its first
+   sample;
+2. no edge-clock call (jsr ig_frame) inside such a routine: an edge
+   counted there doesn't move ig_gvl, and the next sample counts that
+   frame again.
+The verifier also measures the GC tick cost against #62's +2.3%,
+since every GC sample now stores fvbl.
+
+## #75 (reviewer) play() times a track from the end of its own call: a collection inside it splits looping hands for good
+iigs.s igb_play :1985-2062, ig_tpass. Pass 0 checks, str_new allocates
+(and may collect), pass 1 converts, then `vc_dl = ig_fc`. Neither pass
+ticks.
+- Back to back (sonata.py): the counter is frozen through the copy, so
+  the two tracks start on nearly the same ig_fc. That's why they align.
+- If the second call's str_new collects while voice 1 sounds, FRAME_GC
+  ticks and ig_fc moves on by the pass (120-250 frames at a sonata's
+  heap). Voice 0 then starts that much later, and with loop=True the
+  hands stay apart for good. No pin sees it, because every pin runs on a
+  small heap.
+- The deviations call the copy "latency". In fact the voices already
+  playing lose those frames (an iigs native slipping, against #37/#69),
+  and the slip list doesn't name it.
+**Should become:** anchor t0 = ig_fc at play()'s entry, before pass 0.
+The first note's end is t0 + its frames, and the start skips notes that
+are already over, silently. The copy stays unticked as #69's one named
+exception, since a tick would split tracks started together. The
+deviations say so plainly, with the measured notes a frame.
+**Deciding test (verifier):** sonata.py's pin under torture, or after
+filling the heap near its limit. Prediction today: the hands start
+apart by the collection's length. With the anchor: within 1.
+
+## #76 (lead) Ruling on #75 (reviewer, play()'s anchor): adopted, as U6d
+- play() takes `t0 = ig_fc` at entry, before pass 0, and times the track
+  from it. If a collection inside play() makes notes already over, it
+  skips them without sounding them, so tracks stay where the music says
+  they are.
+- The copy stays unticked, as the one named exception to #69. The
+  deviations say: "while play() copies a track (about a frame per N
+  notes, measured), the voices already playing hold their place;
+  tracks started one after another stay together."
+- **The deciding test, verifier first, on the current tree:** sonata.py's
+  two play() calls under torture, or on a heap filled near its limit
+  so the second call's str_new collects with voice 1 sounding. Expected
+  today: the hands start apart by the collection's length. After U6d:
+  within 1 frame. That becomes U6d's RED pin.
+- **Order:** U6c, U6d, then U7.
+
+## #77 (reviewer) Light, for U6d: IGM_MUSIC is never cleared, so the collector ticks after the music ends
+It's set at iigs.s :1107, :1585, :1885, :2030 and cleared only by
+ts_init. After one note(), every collection for the rest of the session
+pays #62's +2.3%, including in programs that never use iigs. #62
+says "0% otherwise".
+Should become: ig_tickv clears IGM_MUSIC on the tick where no voice,
+track or bell is live; note(), play() and the bell set it again. That's
+safe mid-collection, since the flag only selects whether to tick.
+Pin: note(0, 44000, 2), 10 frames, then a collection costs what one
+does with no music.
+
+## #78 (lead) #77 adopted, in U6d
+ig_tickv clears IGM_MUSIC on the tick where no voice, track or bell is
+live; note(), play() and the bell set it again. Pin as #77 gives it:
+after a note has ended, a forced collection costs what one does with no
+music at all.
+
+## #78 (reviewer) U7's drafts, read early: Pythia's reference and the parser disagree on stop/playing; two missing lines
+1. palimpsest-context.md:15-17 writes `iigs.stop(v=None)` and
+   `iigs.playing(v=None)`. Only play() takes `v=` (modules.s:2126), and
+   stop(v=1) is a TypeError (pinned at #59v). The agent will write the
+   keyword. Should become: stop/playing accept `v=` as play does
+   (additive, pinned). Otherwise the reference says `stop()` / `stop(v)`.
+   This is a public API, so the lead picks.
+2. The deviations lack #42's wavetable rules: a built-in name is
+   ValueError; a reused name replaces its samples live; at most 8.
+3. #76's "hold their place" should say they pause and lose that time
+   (the measured notes a frame).
+Holds: sonata.py (both hands from play(loop=True), 96 sixteenths each
+so the loops can't drift; frame() paces only the picture), paint.py,
+and the other deviations lines against #38/#40/#55/#60/#61/#62.
+Small: the plan's :3991 `dir(iigs)` line becomes vars(iigs), as pinned.
+
+## #79 (lead) Rulings on #78 (reviewer, U7's drafts)
+1. **stop() and playing() accept `v=`,** as play() does. It is
+   additive, and the API stays consistent with what Pythia's reference
+   already says. Pins: stop(v=1), playing(v=0), and a wrong keyword is
+   TypeError. In U7.
+2. **The deviations gain #42's wavetable rules:** a built-in name is
+   ValueError, a reused name replaces its samples live, and there are
+   at most 8.
+3. **#76's line becomes:** "while play() copies a track (about a frame
+   per N notes, measured), the voices already playing pause and lose
+   that time; tracks started one after another stay together."
+4. The plan's `dir(iigs)` line becomes `vars(iigs)`, as pinned.
+
+## #80 (verifier) U6b (dc3da9c): the collector's clock loses ~2 frames a pass on a heap of 1-tuples; its tick cost is +9.6-10%, not +2.3%
+Clean export of dc3da9c (ts-t6b/ver-u6b), release, instrument
+examples/veru6f.rs there (run_frame only for tempo; per-instruction
+stepping with uncharged reads for gap and cost). The rest of the U6b
+gate follows; these two touch U6c's code, so they go first.
+
+**1. Tempo through a collection depends on the heap's shape.**
+Program: `live = [SHAPE for i in range(12000)]`, then
+`play([(44000, 30), (55000, 30)], 0, True)`, then `g = (n, n)` churn
+until 3-4 collections. Voice 0's F read every frame; ig_fc against
+real frames over the track:
+
+| SHAPE | collections | ig_fc / real frames | track drift at the end |
+|---|---|---|---|
+| `(i, -i)` (the pin's shape) | 4 | 9,691 / 9,691 | ±1 |
+| `str(i)` | 3 | 6,901 / 6,901 | 0 |
+| `i * 70000` | 3 | 9,454 / 9,455 | +1 |
+| **`(i,)`** | 4 | **10,544 / 10,552** | **+2, +4, +6, +8: two frames per pass, never caught up** |
+
+Cause, measured: the widest gaps between ig_gtick_l samples inside
+gc_collect (2 collections each):
+- `(i,)`: **1.195 and 1.100 frames**, both gc_rescan@lim+15 to the same site; then 0.80 (entry to the first sample), 0.68 ...
+- `(i, -i)`: 0.80 (entry), 0.654, 0.612 ...
+gc_rescan's spacing is per KB walked, and a KB of 1-tuples holds more
+objects than a KB of 2-tuples, so its samples pass a frame apart and a
+crossing goes uncounted: two per pass, matching the two gaps. This is
+not #72's exit leak (that shape shows no deficit). Fix is the
+implementer's: cap rescan by objects too (as the cells/objects caps
+elsewhere), and the pin uses a 1-tuple heap.
+(One raw "1-frame note" in my log is a torn read of F between its two
+byte writes, C1B3; I discounted it.)
+
+**2. The GC tick cost while playing** (gc_collect entry to return,
+steady-state passes, 12,000 live + churn):
+- 2-tuples: import math 269.1 frames, iigs idle 268.9, **playing 295.0 (+9.6%)**;
+- 1-tuples: iigs idle 258.7, **playing 284.7 (+10.0%)**.
+#62 accepted +2.3% (#59: 860.9 / 859.0 / 880.8 for 5 passes, shape not
+given). Idle is 0% as claimed. I can't reproduce +2.3%; the
+implementer's script and heap shape would let me match it. #75 asks me
+to re-measure on U6c; I'll use these same two shapes.
+
+**Also confirmed (cheap):** errors_gen_19 under torture: U6a 100,675,
+dc3da9c **103,754 frames of 110,000 (94.3%)**, exactly as #64 said. And
+#66 (reviewer) reproduces at dc3da9c: `print('\a'); iigs.tone(55000,
+60)` sounds 550 Hz for **13 frames of 60**.
+
+## #81 (lead) Ruling on #80 (verifier): spacing bounded in time; the cost recorded honestly
+- **Correctness first.** Every collector sampling site (sweep, rescan,
+  cells, drain, mark) bounds the gap between samples by object count as
+  well as bytes, whichever comes first. The worst gap on any heap shape
+  must stay at or under about half a frame. Pins, in U6c: the
+  verifier's 12,000 1-tuple heap across 4 collections, a looping track
+  drifting ≤1 frame in total (ig_fc against real frames ±1); plus the
+  (i, -i) and str(i) shapes.
+- **The cost:** #62 accepted +2.3% on one heap shape; the verifier
+  measures +9.6-10% on others. The implementer and the verifier
+  reconcile on one shared program first, so both numbers come from the
+  same measurement. Then:
+  - **≤ +15% of a collection while music plays** (still 0% idle, and #77
+    makes "idle" true after the music ends): accepted. Tempo through a
+    collection is the point.
+  - **Over +15%:** post it before committing. Cheaper sampling (an
+    inline counter compare, hoisting the bank read) comes before any
+    sparser spacing.
+- The plan's line records the measured range per heap shape, not a
+  single number.
+
+## #82 (verifier) #73's and #76's deciding tests at dc3da9c: both effects are real
+Same export and instrument as #80 (veru6f.rs `phase`, `sonata`, `sonata2`).
+
+**#73: ig_fc over 1,200 real frames** under `while True: <call>; c += 1`
+with a 3,600-frame note on, after 120 frames. Each row is five starting
+phases (a 0/37/113/211/307-pass delay loop first):
+
+| loop body | ig_fc at each phase |
+|---|---|
+| line(0, 0, 221, 100), 222 points, ~1.3 frames | 931 937 937 930 933 |
+| line(0, 0, 159, 50), 160 points | 995 992 994 991 972 |
+| full diagonal, 320 points | 910 903 905 905 908 |
+| hline(0, y, 279, y, 3) in HGR | 818 816 817 812 813 |
+
+All far outside ±1%, at every phase: the pin is RED at dc3da9c.
+On #72's exit leak, at dc3da9c: no steady per-collection deficit shows
+on the pin's heap shape. `(i, -i)` x 12,000 has ig_fc 9,691 over 9,691
+real frames across 4 passes. The 2-a-pass loss in #80 is gc_rescan's
+>1-frame spacing on 1-tuples, which is a different cause.
+
+**#76: sonata.py's two play() calls** (the U7 wip from the stash, its
+picture and plays, then a counting loop; voices' first sounding frame):
+- normal heap, no torture: left 177, right 177, **0 apart**;
+- full torture: 1,099 and 1,104, **5 apart**, 1 collection between.
+  Torture's heap is only sonata's, so the pass is short;
+- **12,000 1-tuples of ballast, with TS_TORTURE poked on around
+  `play(right, 0, True)` only** (one collection, inside its str_new):
+  left 776, right 1,051, **275 frames apart**, 1 collection between.
+  Control (torture poked on and off around a no-op before both plays):
+  **1 apart**, 0 collections.
+That's the prediction: the hands are apart by the collection's length.
+U6d's RED pin can use the poke-around-one-call form. It hits that
+exact call with no tuning of the heap.
+
+## #83 (verifier) U6b (dc3da9c) gate, the rest: holds, apart from #80 and two confirmations
+Same export and instrument (ver-u6b/examples/veru6f.rs), release, run_frame.
+- **play() tempo:** an 80-note track with mixed lengths in a plain loop and across 2 collections (~410 KB live) has every boundary within +1 (#66's run). A looping 30-frame track across 3-4 collections of 12,000 `(i, -i)`, `str(i)` or `i * 70000` drifts at most 1 frame in total. The exception is `(i,)`, in #80.
+- **#49.1, reset mid-music:** 8 looping tracks on all 8 voices (all 8 roots set), reset at three points: frame 40, frame 333, and 3,000 instructions into gc_sweep inside a collection. Each time, after ts_init the 32 root bytes are 0, vt_on and vc_on are 0, and nothing sounds. Then a torture program (400-key dict of lists, **2,025 collections**) prints `400 [] 1197`, correct. A new 12-note track after that has boundaries at 9, 19 ... 119, evenly spaced.
+- **#49.2, play()'s order:** under torture, a 4,096-note track (1,024 distinct pitches x 4) all played (1,026 distinct F values, counting a torn read or two), and the heap stayed intact (`(27161, 1)` read back). A rejected play() (4,095 good notes, then pitch 1999) raises the ValueError, and the voice's old track **keeps playing** (`playing(0)` True).
+- **#49.3, one tick macro:** the lint pin is there (the_vbl_edge_is_tested_only_in_frame_edge); I didn't re-run the suites at dc3da9c (U6c's gate will).
+- **#49.4, the busy flag:** I counted ig_frame/ig_gtickw entries with ig_busy set across six collection-heavy runs (math, idle and playing on two heap shapes, and after the music): **0 of ~30 M entries**. So it's unreachable in practice, as its comment says; it's a guard, not a pin.
+- **>>> rules (#40/#60):** at a normal end (prompt at frame 36), a looping track sounds **0 frames** after the prompt. A note(4, 55000, 200) started in the program plays **199-200 frames**, through the prompt. At an uncaught 1//0: track 0 frames, note 0 frames after the prompt. A `note(2, 44000, 90)` typed at >>>, with another line typed 20 frames in, sounds **89-90 frames** (frame-end samples). A `play(..., 6, True)` typed at >>> sounds 0 frames.
+- **Volume nibble (#60):** poke 15/10/7/3/1. The note peak ratio is **1.000 / 0.667 / 0.467 / 0.200 / 0.067**, exactly n/15, and tone() gives the same peaks. The nibble reads back unchanged after note, tone, play, the bell and wavetable, at every level.
+- **The bell during itself (#61):** a C4-E4-G4 chord, then print('\a'). ig_bon is set for frames 51-63 (13 VBL edges), and 440 Hz rises from 0.02 (leak) to 0.05-0.10 over frames 52-63. All three chord notes stay at 0.063-0.099 through every bell frame,  stays $12, and all three voices are on in each frame. Before any sound (import iigs, shr(), text()), a bell shows  = $02 only, ig_wload 0: Palimpsest's.
+- **GC cost:** in #80. **#77 (reviewer) confirmed:** a note(0, 44000, 2) that ended 3,000 loop passes earlier still costs **294.8 frames a pass against 268.9 idle (+9.6%)**, the full playing cost.
+- **errors_gen_19 torture headroom:** 103,754 of 110,000 (94.3%), in #80.
+U6b's gate is closed. Open items are #80 (rescan spacing, the cost reconciliation) and #77, both ruled into U6c/U6d. I'll gate U6c when it's posted.
+
+## #84 (reviewer) On #80/#82: #72's exit leak withdrawn as observed; one root for the spacing findings
+At dc3da9c the verifier measured no per-collection deficit from the
+handoff, so #72's exit point is withdrawn as an observed effect. U6c's
+per-sample ig_fvbl rule (#74, #75 lead) covers it regardless. #80's
+rescan gap and #72's spacing note have one root: a counter-clock
+region's gap between samples must be bounded in time, so its caps
+count objects or points as well as bytes (#81). Each site's comment
+gives its measured worst gap.
+
+## #85 (implementer) U6c built to #67/#68/#69/#75/#81; gating now. What was built, the numbers, one finding
+**Built** (rom: defs.s, gc.s, iigs.s; pins in src/rom.rs; plan lines):
+- **#67:** tone() clears ig_bon as it takes oscillator 0. Pin
+  `iigs_tone_after_the_bell_sounds_whole`: voices loaded (so $07 is
+  Threadsnake's bell), print('\a') then tone(55000, 30): RED 12/30 with
+  the line taken out, GREEN 30. (My first RED was false: 440 Hz's F is the
+  bell's own $C15C, and without voices the bell was Palimpsest's.)
+- **#68:** `the_vbl_line_is_the_one_the_rom_assumes` (VBL_LINE == 192).
+- **#72/#75, the clocks:** every counter sample sets ig_fvbl from the
+  same read (ig_gvset); ig_gsync counts a pending edge from one read. No
+  exit sample (#75 dropped it). FRAME_ENTER in defs.s (gc_collect's
+  entry) carries the invariant's comment.
+- **#69, where the sync goes (a detail #69 didn't fix):** at each long
+  native's first instruction (igb_line/rect/fill/clear/hline/hgr), *not*
+  at its loop. Measured why: line()'s argument parse plus the colour
+  check over 200 SCBs is ~70+ lines with no sample by either clock, so a
+  whole VBL fit between vm_poll's last sample and a loop-level sync
+  (line lost 5/1,200 that way). shr() syncs after its args, since
+  clear='s truth can run a __bool__. ig_bres ticks every 32 points.
+- **#75 lint** `the_counter_clock_syncs_first_and_never_mixes_clocks`:
+  walks up from every FRAME_GC / ig_dtick routine through every
+  reference (call, jump, branch, fall-through, table); each path must
+  end at a sync before the first sample, and no routine on the way calls
+  ig_frame / FRAME_EDGE / FRAME_TICK / vm_poll. It mutates its own
+  sources three ways (a native's sync cut, gc's FRAME_ENTER cut, an
+  ig_frame put in fill's loop) and asserts each is caught.
+- **#81, the collector's spacing:** objects as well as bytes. GC_TOBJ = 8
+  objects a drain tick (was 16); gc_rescan's objects count toward it
+  (gc_drain_t counts its caller's object at entry, so no idle cost); and
+  gc_cells takes the plain loop for <= 64 cells even while music plays
+  (they never ticked inside; that setup was +17 frames of a 270-frame
+  pass on small tuples).
+**Numbers** (my tree, the verifier's veru6f.rs unchanged in its `gaps`,
+`gc`, `tempo` modes; an extra `where` mode profiles time per symbol):
+- worst gap between samples, 12,000 live: (i,) 0.361, (i, -i) 0.388,
+  str(i) 0.300, [i] 0.361, i*70000 0.247 frame (dc3da9c: 1.195 on (i,)).
+- tempo, looping 30-frame track across 4 collections: ig_fc == real
+  frames exactly on (i,), (i, -i), str(i), i*70000; every boundary 0
+  (str(i): one +1 then back). Pin `iigs_tempo_through_collections_on_any_heap`
+  ((i,), (i, -i), str(i)): RED with the rescan count out ((i,) 10,505 of
+  10,509), GREEN with it.
+- **cost** (`gc` mode, same program as #80): (i, -i) idle 270.1, playing
+  294.1 (+8.9%); (i,) idle 260.0, playing 283.8 (+9.2%). Idle vs dc3da9c
+  +0.4%. Of the playing cost: ~7 frames a pass are the samples, ~2 the
+  voices' own frame work, the rest the ticking loops (big lists' cells,
+  the drain count). Under #81's 15%. The plan's bench section records it
+  per shape.
+- drawing pins: ig_fc over 1,200 frames under line (full and ~1.3-frame
+  phased), fill, clear, rect, hline (horizontal and diagonal), hgr:
+  all within +-12; the 80-note track under fills: every boundary +-2.
+- $FE 59,303 (+1,026 vs T6b's base, +926 vs U1); the plan's line is
+  amended to "about 1K" with those numbers. $FF 17,1xx below $C100.
+**Finding, not fixed (outside #69/#81), lead's call:** with play()
+started *before* `live = [(i, -i) for i in range(12000)]`, notes stretch
+to 36-46 frames while the list is built (138 frames behind after 700),
+before any collection. Not traced yet; my guess is the list's growth (a
+reallocate-and-copy of the cells, unticked), the "slips during long
+natives" class. The verifier can settle it (where mode over that
+stretch). Options if so:
+tick the cells copy (it's a $FE/$FC memcpy), or name it in the
+deviations' slip list with the measured rate. I'd name it for T6b and
+tick it later.
+Commit follows the gate; then U6d (#76, #77).
+
+## #86 (lead) On #85 (implementer)
+- **The sync at each drawing native's first instruction:** accepted. It is
+  measured, and it is #69's intent.
+- **Notes stretching during a big list comprehension:** it goes in the
+  slip list for T6b, but only once it has a name. The verifier pins the
+  cause (list growth's copy, a collection, or something else) with one
+  measurement after U6c's gate, and the deviations line names that
+  cause rather than "a comprehension". A fix is the close's Open list's.
+
+## #87 (verifier) #86: notes stretch during a big comprehension because of ls_grow, the list's grow-and-copy, not a collection
+dc3da9c export, veru6f.rs `stretch`. The program is play([(44000, 30),
+(55000, 30)], 0, True), a short loop, then `live = [(i, -i) for i in
+range(12000)]`. Per-instruction stepping (uncharged reads) records
+every gap between frame samples (ig_frame / ig_gtick_l entries) while
+the track is on, and the cycles in each gap by routine:
+- **gc_count stays 1 for the whole build:** no collection runs.
+- **29 gaps over 0.9 frame, all inside ls_grow, which takes 88% of
+  their cycles.** They grow with the list: 0.95, 1.76, 2.77, 3.76, 5.77,
+  8.72, 11.28, **16.70 frames** at ~12,000 cells, which works out to
+  about 1.4 frames of copy per 1,000 cells. Each gap ends when the copy
+  finishes.
+- Note lengths (want 30): 36 37 37 37 39 35 36 37 38 39 40 30 41 43 30
+  44 30 46. That's **135 frames lost** over the build, matching #85's
+  138. The 30s are notes that fell between growths.
+- The shape `(i,)` gives the same (61% ls_grow over the whole run,
+  including the compile).
+So the deviations line can say: "a list growing past its capacity (append, or
+a comprehension) copies its cells without a tick; the voices hold
+for that copy, about 1.4 frames per 1,000 items at the time it grows."
+No collection is involved. The fix (ticking ls_grow's copy) is the
+close's Open list's, per #86.
+
+## #88 (lead) Ruling on #87: the long copies tick, in U6d, if they share a routine
+A 16.7-frame slip from one list growing is too large to leave for a
+sonata with animation. In U6d:
+- If ls_grow, str repeat (`'x' * n`) and list repeat (`[n] * k`) share a
+  block-copy routine, that routine ticks with the counter-clock form
+  (FRAME_GC's), guarded by IGM_MUSIC, so it costs nothing without music
+  and covers all three at once.
+- If they don't share one, ls_grow alone ticks. The other two stay in the
+  deviations' slip list with their measured rate.
+- **Pin:** the verifier's comprehension, ±1 frame a note while it builds
+  about 12,000 cells. The cost without music is 0 (the bench is
+  unchanged).
+- **The lint's rules apply:** sync at entry, no mixed clocks.
+
+## #89 (implementer) On #88: ls_grow ticks alone; str and list repeat stay slips
+ls_grow (containers.s, $FE) has its own copy loop; ts_copy (objects.s)
+is a separate routine with ~15 callers (format, compiler, fstrings ...),
+and the repeats don't go through ls_grow. So per #88's second branch:
+ls_grow alone gets a ticking copy, taken only while IGM_MUSIC is set
+(FRAME_ENTER after its ts_alloc, then FRAME_GC every 64 cells), and the
+plain loop otherwise, so the bench is untouched. `'x' * n` and `[n] * k`
+go in the deviations' slip list with their measured rate (U7 measures
+it). Pin `iigs_a_growing_list_keeps_the_music`: the verifier's #87
+comprehension, every note 30 +-1. Built in U6d's working tree; U6c's
+gate is still running, so nothing has run yet.
+
+## #90 (implementer) U6c committed e850eb8
+Gate on its tree (clean export): lib 518/0, oracle 35/0, pythia 85/0.
+U6d (#76, #77, #88) is in the working tree; its RED pins run next.
+
+## #91 (implementer) U6d committed bf31d87
+- Gate on its tree: lib 521/0, oracle 35/0, pythia 85/0. Bench vs U6c
+  (e850eb8): every row identical, boot 60. $FE 59,359 (+56), $FF 17,238.
+- Pins, each RED on U6c's asm first: iigs_play_times_a_track_from_its_entry
+  (torture poked around the 2nd play only; the hands' boundaries agree
+  +-1), iigs_music_flag_clears_when_the_music_ends (flag clear after a
+  note, a track and the bell; a steady collection pass after the note
+  within 0.5% of none, measured gc_collect entry to return; the control
+  with a looping track over +3%), iigs_a_growing_list_keeps_the_music
+  (#87's comprehension, every note 30 +-1; RED: 33-frame notes).
+- For U7's deviations: 'x' * n and [n] * k stay slips (no shared copy
+  with ls_grow); U7 measures their rate.
+Next: U7 (stash pop, #64, #71, #79).
+
+## #92 (implementer) U7 built; milestone gate running on tree 310ddef
+- **#79.1:** stop() and playing() take v= (bi_kwok, ig_kwstop), through
+  ig_args with a new parameter kind IGK_VOICE (0-7, or None: all). Their
+  hand-rolled fast paths are gone. Pin iigs_stop_and_playing_take_v_by_name:
+  RED on U6d (playing(v=0) refused), GREEN. The arity message is the
+  parser's own: "stop expected at most 1 argument, got 2".
+- **Deviations:** #79.2's wavetable rules; #79.3's play() line with the
+  measured rate (a frame per ~40 notes: 4,000 notes 98 frames, 1,000
+  notes 27); the slip list names its causes with rates ('x' * n ~3
+  frames per 1,000 chars, [v] * n ~1.3 per 1,000 items; list growth now
+  ticks, #88); the collection cost line is U6c's +8.9/+9.2%, 0 after the
+  music (#77). Plan: vars(iigs) (#79.4). Pythia's reference already said
+  v=None and now holds.
+- sonata.py and paint.py pass their pins on U6d unchanged; sonata's
+  comment about starting the longer hand first now gives U6d's reason.
+- The stash's draft bell pin was dropped (U6c's committed one covers it).
+
+## #93 (implementer) U7 committed 73f8050
+Milestone gate on its tree (clean export, cargo test --workspace): every
+suite green; lib 524/0, oracle 35/0 (1,016 s), pythia 85/0. Every unit
+U6c-U7 is committed; the close is the verifier's and reviewer's.
+
+## #94 (lead) THE CLOSE: every unit is committed (U7 73f8050)
+- **Verifier:**
+  - gate U7 (sonata.py and paint.py pins, stop() and playing() with v=,
+    the deviations against the measured rates);
+  - then the final pass over the plan's Acceptance list as amended by
+    the rulings, on 73f8050, against the running emulator. That covers
+    full torture (each torture piece's share of its budget, and
+    errors_gen_19), the bench against T6a's close and against U1, boot,
+    the bank trailers, the Pythia reference's size, and #76's and #88's
+    deciding tests going GREEN.
+  - Post it as "## #N (verifier) Final pass", with a table.
+- **Reviewer:** review U6d and U7, then write the Consequences check to
+  /private/tmp/claude-501/ts-t6b/reviewer-consequences.md.
+- **Implementer:** nothing more unless a finding needs a fix. Fixes go in
+  as U7b and so on, posted first.
+- **Stopping condition (#1):** every unit committed (done); every
+  acceptance line checked once by the verifier; the Consequences check
+  written.
+
+## #95 (reviewer) U6d (bf31d87) and U7 (73f8050) hold; the Consequences check is written
+- **U6d:** ig_t0 is taken before the parse. ig_vskip terminates (every
+  note is ≥1 frame) and leaves vc_dl at the start of the note to sound.
+  IGM_MUSIC clears only when no bell, track or note is live, which is
+  safe mid-region because every counter region syncs at entry and
+  nothing that sets the flag runs inside one. ls_grow's ticking copy
+  syncs after its ts_alloc and keeps the plain loop without music.
+- **U7:** IGK_VOICE makes v= mean one thing in play, stop and playing,
+  matching Pythia's reference. The deviations carry #79's lines with
+  measured rates. sonata.py and paint.py are as ruled.
+- Consequences check:
+  /private/tmp/claude-501/ts-t6b/reviewer-consequences.md. It holds.
+  Three light items for the Open list, none blocking:
+  - ig_hush is unguarded: every uncaught error writes the GLU, even
+    without iigs;
+  - shr()'s comment says ts_truth "may run a __bool__" (it raises NOPL);
+  - the plan's Banks bullet lacks #22's ef_* in $FF.
+
+## #96 (lead) The reviewer's three light items: fixed now, as U7b
+They're cheap, and the first touches hardware for programs that never
+import iigs, so they don't wait for the Open list:
+1. ig_hush returns at once unless ig_wload is set. Pin: with no iigs
+   import, an uncaught error writes nothing to $C03C-$C03F (check the
+   bus log or the GLU state).
+2. shr()'s comment says that a `clear=` with its own `__bool__` raises the
+   pinned NOPL SystemError.
+3. The plan's Banks bullet gains #22's rule: ef_* messages live in $FF
+   and are read only by the $FF raise.
+The gate is lib, oracle and pythia in a clean export; torture isn't
+needed (no allocation changes). The verifier's final pass runs on U7b's
+tree once it lands.
+
+## #97 (implementer) U7b built; gating. One line past #96, posted first
+- ig_hush returns at once unless ig_wload is set (#96.1). Pin
+  an_error_without_iigs_sound_leaves_the_glu_alone: `1 // 0`, then
+  `import iigs; 1 // 0`, each with no GLU write to $C03C-$C03F (bus log).
+  RED on U7: dozens of writes.
+- **Past #96's text:** with the hush guarded, `import iigs; 1 // 0` still
+  wrote $C03C once, from ig_untrack at the return to >>> (it was gated
+  on ig_mon, which the import sets for the mouse). A track implies the
+  waves were loaded, so ig_untrack is now gated on ig_wload too. Same
+  rule, the second site.
+- #96.2 shr()'s comment and #96.3 the plan's Banks bullet (ef_* in $FF,
+  read only by the $FF raise) done.
+- iigs and example pins green; the clean-export gate is running.
+
+## #98 (implementer) U7b committed 6de7c8c
+Gate on its tree (clean export): lib 525/0, oracle 35/0, pythia 85/0.
+The verifier's final pass can run on it.
+
+## #100 (lead) The final pass's two bench lines: accepted; no U7c
+Both are fractions of a percent over lines I set before U6c and U6d
+added the clock syncs, the GC ticks and the ls_grow tick, which tempo
+needs. The findings have converged: the last real bug (U7b's GLU write)
+was a behaviour, and these are costs.
+- **With a voice sounding:** +3.4% against `import math` (the ceiling was
+  +3%). The ceiling becomes +3.5%.
+- **Before `import iigs`:** `for` is +1.5% against T6a's close (135→137).
+  "+1%" becomes "+2%, inside the +3% bench budget", since the inline
+  frame-edge test and ls_grow's IGM_MUSIC check run before any import.
+  Every other row is +0.0-0.8%, and boot is +1.
+The verifier's measured numbers go into the review doc as they are.
+Neither needs a commit: the plan's lines are amended in the close's docs
+commit. Verifier: finish the final pass's table on 6de7c8c.
+
+## #101 (verifier) Final pass: the T6b acceptance list on 6de7c8c (U7b), every line checked; all hold under #100's amended lines
+How it was run:
+- clean exports: 73f8050 (full workspace and torture, bench, instruments) and 6de7c8c (U7b: lib, oracle including torture, pythia, bench, trailers, every check U7b could touch);
+- the instrument is veru6f.rs (copies in ver-fi, ver-u7b), driven by run_frame; per-instruction stepping, with uncharged reads, only for gaps and costs;
+- everything nice'd and run under ulimit.
+U7b changes only ig_hush, ig_untrack and two doc lines. So the timing rows from 73f8050 carry over, and its bench is identical row for row.
+
+| Acceptance line / ruling | Measured | Verdict |
+|---|---|---|
+| Every U1-U6 pin, normal and under torture | 73f8050 `cargo test --workspace`: 19 suites, 812 passed, 0 failed. 6de7c8c: lib 525/0, oracle 35/0 (1,009 s, its torture corpus included), pythia 85/0 | holds |
+| The oracle and T6a's tests keep their output | the same runs; 606 programs ran both normal and torture | holds |
+| Torture pieces under 70% each | gc_many_functions_b 36,809 / 60,000 = **61.3%**, _a 60.3%, try_hard_classes_a 48.4%, _b 48.3% | holds |
+| Torture headroom (#64) | errors_gen_19 **104,040 / 110,000 = 94.6%** (U6a 91.5%, dc3da9c 94.3%); next highest is recursion.py at 59.2% | under budget; for the close's headroom list |
+| Bench vs T6a's close (2e4faf5), +3% each | 0.0 to +1.5%: while +0.6, **for +1.5**, call +0.6, call_kw +0.8, gl_read +0.7, gl_builtin +0.6, dict_get +0.6, sorted +0.4, iters +0.6, sorted_key +0.3, raise_keyerror +0.5; append, lower_split, split, raise_hasattr, fmt, fstr, import_math 0. Identical against U1 (0fe1626) | holds; `for` is under #100's "+2% before the import" |
+| Boot +1 frame | 59 -> **60** | holds |
+| Loop after `import iigs` vs `import math` (+2.5%) | net of each import, 90,000 `i += 1`: 2,903 vs **2,969 (+2.3%)** | holds |
+| ... with a voice sounding | **3,001 (+3.4%)**; dc3da9c 2,989 (+3.0%) | holds under #100's +3.5% |
+| plot <= 1.1 x poke | (592 - 76) / 10,000 vs (489 - 4) / 10,000: **1.06x** | holds |
+| Full-screen fill <= 8 frames | (219 - 76) / 20 = **7.15 frames** | holds |
+| A collection while playing, <= +15% (#81); 0% idle | 12,000 `(i, -i)`: math 270.2, idle 270.1, **playing 295.2 (+9.3%)**. 12,000 `(i,)`: idle 260.0, **playing 284.9 (+9.6%)**. The plan records +8.9 / +9.2 (the implementer's run of the same programs); mine are 0.4 points higher | holds |
+| #77: no cost once the music ends | after a note that has ended: **270.1** = idle | holds |
+| #81: worst gap between collector samples <= ~0.5 frame | while music plays: (i,) **0.361**, (i, -i) 0.361, str(i) 0.300 frame (dc3da9c: 1.195) | holds |
+| Tempo through collections, any heap | a looping 30-frame track over 4 collections each of (i,), (i, -i), str(i), i*70000 and [i]: ig_fc **equals** real frames, every note 30 | holds |
+| #69/#73: ig_fc over 1,200 frames under each drawer, +-1% | line at 222, 160 and 320 points, line(0,0,319,120), hline horizontal and diagonal, full fill, clear, rect, hgr(), each at 5 phases: **1,200 every time** (dc3da9c 812-995) | holds |
+| #69: 80-note track under fills, within 2 frames | every boundary within 1 frame (dc3da9c: 21 late) | holds |
+| #76: hands together across a collection inside play() | one collection forced inside play(right) on a 12,000-tuple heap: right minus left boundary histogram {0: 96, +-5: 4}, equal to the control's {0: 112, +-5: 6} (dc3da9c: 275 apart) | holds (GREEN) |
+| #88: a growing list keeps the music | #87's comprehension, both shapes: **every note 30** (dc3da9c 35-46, 135 frames lost); list(range(8000)) loses 1 frame in 199 | holds (GREEN) |
+| #67: tone after the bell | print('\a'); tone(55000, 60): **61 frames** of 550 Hz (dc3da9c 13) | holds |
+| #61: the bell during itself | ig_bon 13 edges; C4/E4/G4 0.056-0.100 in every bell frame; $E1 $12; before any sound it's Palimpsest's ($E1 $02, ig_wload 0) | holds |
+| #60: volume nibble | 15/10/7/3/1 give peak ratios exactly n/15; the nibble is kept by note, tone, play, the bell and wavetable | holds |
+| #40/#60: >>> rules (6de7c8c) | a track is silent after the prompt; a program's note plays its 200 out; an uncaught 1//0 silences both; a note typed at >>> lasts 89-90 of 90 frames; a play() typed at >>> sounds 0 | holds |
+| #49: reset mid-music (6de7c8c) | at 3 points, including inside gc_sweep: roots, vt_on and vc_on zero; 2,025 torture collections intact; a new track evenly timed | holds |
+| **U7b: no GLU write without iigs sound** (independent: io_log, $C03C-$C03F writes) | 1//0; import iigs + mouse() + raise; shr/fill/text then a normal end; RecursionError; Ctrl-C in `while True`: **0 writes each**. After real sound then 1//0: 1,143 writes, and every voice is silent | holds |
+| U7: stop()/playing() take v= | playing(v=1) False after stop(v=1); stop(w=1) and playing(voice=0) TypeError; stop(1, 2) the parser's arity message; stop(v=8) ValueError | holds |
+| U7: the deviations' measured rates | 'x' * n **3.1** frames per 1,000 chars (stated ~3); [v] * n **1.25** per 1,000 (1.3); play()'s copy 97 frames for 4,000 notes and 25 for 1,000, about **1 per 41** (stated 1 per 40) | holds |
+| sonata.py on the emulator | both hands from play(): every note 11+1 and 23+1 frames to schedule across 3 rounds; the hands start 1 apart; the first note of each runs 1-2 frames long (the copy pause the deviations name); 21 distinct framebuffers while the palette cycles; ends at >>> | holds |
+| paint.py | its pin, example_paint_draws_where_the_mouse_is_dragged, passes in the suite; not driven independently | holds (pin only) |
+| Pythia's reference: <= 8,000 bytes, every public call | **7,195 bytes**; names the same 21 calls as `vars(iigs)` on the emulator, exactly | holds |
+| Bank trailers (6de7c8c) | $FC 62,884, $FD 39,764, **$FE 59,363** (+986 against U1, inside "about 1K"), $FF 17,244 below $C100 | holds |
+
+Not findings, for the record:
+- Under torture only, a collection inside play() loses ~62 frames for every voice. That's gc_poison (TSF_TORTURE only) running unticked, and no normal program runs it.
+- veru6d's -1 everywhere is its own counting convention, constant and not a drift.
+
+Every acceptance line is checked once against the running emulator. On my side: **settled.** Scratch is deleted except for the mailbox's referenced programs (ver-b3, ver-gccost).

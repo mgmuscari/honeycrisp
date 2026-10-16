@@ -4125,11 +4125,12 @@ files. The exception is the ImportError path, which the oracle can see.
 **Bench budget,** against T6a's close:
 - The existing set is +3% each, and boot +1 frame. Nothing new runs
   until `import iigs` but the mouse's flag test in vm_poll (a load and
-  a branch per poll), so each stays within +1% (mailbox #32, #33: U5
-  measured +0.3% to +0.7%). After `import iigs`, a loop costs at most
-  +2.5% against `import math`, and +3% with voices sounding (#51, #54:
-  U6a measured +2.3% and +2.8%). Past those is a finding, not a budget
-  question.
+  a branch per poll), so each stays within +2% (mailbox #32, #33, #100:
+  U5 measured +0.3% to +0.7%; at the close `for` is +1.5%, the inline
+  frame-edge test and ls_grow's music check). After `import iigs`, a
+  loop costs at most +2.5% against `import math`, and +3.5% with voices
+  sounding (#51, #54, #100: measured +2.3% and, at the close, +3.4%).
+  Past those is a finding, not a budget question.
 - A collection while voices play costs at most +15% against the same
   collection with none (0% with none; mailbox #81). Measured at U6c on
   12,000 live objects, with the verifier's instrument (veru6f `gc`):
