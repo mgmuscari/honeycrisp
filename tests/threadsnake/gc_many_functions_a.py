@@ -1,5 +1,7 @@
 # More live functions than the mark worklist holds (448): the collector
 # must rescan the heap to finish marking. Each returns its own string.
+# Split from gc_many_functions (T6b-0): the garbage loop over 500 live
+# functions is gc_many_functions_b.
 def f0():
     return 'v0'
 def f1():
@@ -1000,10 +1002,4 @@ def f498():
     return 'v498'
 def f499():
     return 'v499'
-total = ''
-i = 0
-while i < 300:
-    total = total + 'garbage' * 50
-    total = ''
-    i += 1
 print(f0(), f123(), f447(), f448(), f499())

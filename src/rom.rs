@@ -195,6 +195,59 @@ mod tests {
         assert_eq!(rom[FF + 0xFDED], 0x4C, "COUT entry is a JMP");
     }
 
+    /// The fill's free runs in `bank` (64 KB of image): every run of `min`
+    /// or more $FF bytes, as (offset, length). Data that happens to be $FF
+    /// counts as free, so a trailer is an upper bound on free space.
+    fn free_runs(bank: &[u8], min: usize) -> Vec<(usize, usize)> {
+        let mut runs = Vec::new();
+        let mut start = None;
+        for (i, &b) in bank.iter().chain([&0u8]).enumerate() {
+            match (b == 0xFF, start) {
+                (true, None) => start = Some(i),
+                (false, Some(s)) => {
+                    if i - s >= min { runs.push((s, i - s)); }
+                    start = None;
+                }
+                _ => {}
+            }
+        }
+        runs
+    }
+
+    #[test]
+    fn free_runs_finds_long_fill_only() {
+        let mut b = vec![0xFFu8; 300];
+        b[0] = 1;
+        b[100] = 2;
+        b[120] = 3;
+        assert_eq!(free_runs(&b, 64), vec![(1, 99), (121, 179)]);
+        assert_eq!(free_runs(&[0xFF; 63], 64), vec![]);
+        assert_eq!(free_runs(&[0xFF; 64], 64), vec![(0, 64)]);
+    }
+
+    /// T6b-0: each bank's trailer, measured, never estimated:
+    /// `cargo test --lib bank_report -- --ignored --nocapture`.
+    /// Used is the highest non-fill byte + 1 ($FF: below $C100, the part
+    /// Threadsnake's code grows into); free is the runs of 64+ fill bytes.
+    #[test]
+    #[ignore]
+    fn bank_report() {
+        let rom = image().unwrap();
+        for bank in 0xFCusize..=0xFF {
+            let off = (bank << 16) - ROM_BASE as usize;
+            let b = &rom[off..off + 0x1_0000];
+            let top = if bank == 0xFF { 0xC100 } else { 0x1_0000 };
+            let used = b[..top].iter().rposition(|&x| x != 0xFF).map_or(0, |i| i + 1);
+            let runs = free_runs(b, 64);
+            let free: usize = runs.iter().map(|r| r.1).sum();
+            println!("bank ${bank:02X}: used {used}{} free {free} in {} runs of 64+",
+                if bank == 0xFF { " (below $C100)" } else { "" }, runs.len());
+            for (s, n) in runs.iter().filter(|r| r.1 >= 1024) {
+                println!("    ${bank:02X}:{s:04X}-{:04X} {n}", s + n - 1);
+            }
+        }
+    }
+
     /// Threadsnake spans three code banks: the lexer and compiler in $FD,
     /// the str methods in $FC, everything else in $FE, joined by the long
     /// veneers in seam.s.

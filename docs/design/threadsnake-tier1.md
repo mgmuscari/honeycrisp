@@ -4065,6 +4065,55 @@ files. The exception is the ImportError path, which the oracle can see.
     - `chords.py`: tones and a palette cycle.
   - Torture runs over the U1-U6 programs that allocate.
 
+**Rulings (mailbox #3, #5, #8, lead), which amend the units above:**
+- **One mode rule.** The mode at (x, y) is line y's SCB bit 7, for every
+  SHR call and for the mouse. A call checks its colour against every
+  line it touches before it writes a byte, so nothing is half-drawn.
+- **The mouse is an SHR pointer** (U5). It clamps x by the SCB of the
+  pointer's line. In HGR and text, `mouse()` returns the last SHR
+  position and the live button (a deviations line). The 280×192 clamp
+  is dropped; an HGR mouse would be a host change, outside T6b.
+- **`shr(mode=320, clear=True)`** (U2). With clear=False it turns SHR
+  on and sets only each SCB's bit 7: pixels, palettes and the rest of
+  each SCB stay. Both arguments are positional-or-keyword. U2 pins
+  `shr(mode=640)` and `shr(640, False)`. "Draw before `shr()`" holds
+  only with clear=False, and right after boot `$E1` is all black
+  (palette 0 is zeros), so the docs say so (#5, V2).
+- **The flip to text** happens at the REPL's top-level traceback
+  print, at ts_init and at the end of a KILLed session, never in
+  ts_raise or the unwind. U2 pins that an agent EXEC of
+  `iigs.shr(); 1/0` leaves bit 7 set and Pythia sees "Display: super
+  hi-res".
+- **tone** (U6): a `tn_on` flag in bank `$03`, and the halt in
+  ts_clear_native, so a caught KeyboardInterrupt also leaves silence.
+  The waveform loads on every call. A reset mid-tone is a cold reboot:
+  the boot chime halts the oscillator by frame 33, a 0.53 s tail that
+  ends by itself, and palimpsest.s stays untouched (#5, V1; a
+  deviations line).
+- **The natives' names** (#3 Seam 5, #8): iigs natives are builtins
+  in one range, bound only into iigs's dict. `ig_names` follows
+  `bi_names` in the interned run, so name KW_N + k still names builtin
+  k; `BI_END` = BI_N + IG_N (`BI_ALL` is `all()`'s) bounds the call path, and MT_FIRST follows
+  BI_END. `C_METHOD` moves from `$200` to `$300`, with
+  `.assert C_BUILTIN + 4*BI_END <= C_METHOD`, the method range below
+  C_TYPEX, and BI_END < 256 (rs_op's RS_CALL + k). context.rs's
+  bi_names test reads only the globals; U1's sibling test reads
+  ig_names and checks that each appears in Pythia's doc. The doc grows
+  one name per unit. (How `clear` meets the method name: mailbox #10.)
+- **iigs.s gets a Banks row.** Every soft switch and every `$E1` access
+  is long. Any DBR change in a fill loop is local and restored.
+- **Ceilings (#5, F2):** a full-screen `fill` takes at most 8 frames,
+  not 5 (a plain loop measures 7.6, the emulator's floor 4.2). Unroll
+  only if it's cheap. The `plot` ceiling, 1.25× `abs`, stands.
+- **U5's 20 reports** are fed across frames: adb queues at most 8
+  (#4, V4).
+- **T6b-0's torture split** (mailbox #2): try_hard_classes splits as
+  planned. gc_many_functions can't, because every piece needs its ~500
+  live functions and the 500 `def`s alone are 59% of the budget. So
+  `_a` keeps the `def`s and `_b` makes 500 lambdas in a loop before the
+  garbage loop. In a normal run that loop never collected (gc_count +1,
+  run()'s own).
+
 **Bench budget,** against T6a's close:
 - The existing set is +3% each, and boot +1 frame. Nothing new runs
   until `import iigs`, so these should not move. If one moves, that's a
