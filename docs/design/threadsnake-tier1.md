@@ -4811,6 +4811,24 @@ writing.
   `/private/tmp/claude-501/ts-t7b/u7d.po` for ProDOS 8 CAT and VERIFY
   and a GS/OS mount.
 
+**U7e, as built (#24, #25).** On the 3.5", the drive's SWITCHED latch
+closes the swap window inside one long write call:
+- `pw_watch` clears the latch at create and open, and forgets the
+  one-block cache: everything an open needs is read fresh;
+- `pd_wblk` refuses ($2E) a writer's block on that drive once the latch
+  is high;
+- a switch that a read's `vt_scan` sees (and clears) on the writer's
+  drive is kept in `pw_swhit` until the handle closes.
+
+The 5.25" keeps U7c's identity check per call and per refill (a
+deviation line in U8). Pins:
+- a swap between two block writes of one call: $2E at the next, the
+  new disk unchanged;
+- a byte-identical disk with the latch cleared by a read's scan: still
+  $2E.
+
+Each half is mutation-checked.
+
 **Estimate:** T7a has 6 units, about 4-6 hours of team time. T7b has 6
 units plus the audit, about 8-12 hours. The risks are the write
 protocol's timing on the emulator, crash ordering, and the cache's

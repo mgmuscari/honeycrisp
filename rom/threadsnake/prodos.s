@@ -722,7 +722,9 @@ pd_wblk:
         jsl vm_poll_l
         bra @w0l
 @w0d:   cmp #$0000
-        beq @back
+        bne @L725
+        brl @back
+@L725:
         brl @err
 @w35:   lda 1,s                 ; a 3.5" drive: 1,600 blocks
         cmp #SN_BLOCKS
@@ -753,7 +755,20 @@ pd_wblk:
         beq @disk
         lda #$0028
         bra @e35
-@disk:  lda #SN_WRTPRT          ; protected (low): $2B, before the seek
+@disk:  lda f:pd_unit           ; the writer's drive: its disk switched?
+        and #$00FF              ; (pdwrite.s pw_watch, T7b U7e: $2E)
+        cmp f:pw_swu
+        bne @wpt
+        lda f:pw_swhit
+        bne @sw
+        lda #SN_SWCH
+        jsr sn_stat
+        beq @wpt
+        lda #$0001
+        sta f:pw_swhit
+@sw:    lda #$002E
+        bra @e35
+@wpt:   lda #SN_WRTPRT          ; protected (low): $2B, before the seek
         jsr sn_stat
         bne @map
         lda #$002B
@@ -1099,7 +1114,14 @@ vt_scan:
         pha
         jsr sn_end
         pla
-        bne @new                ; (switched: read its name again)
+        beq @kept
+        lda 1,s                 ; (switched: a writer's drive keeps it,
+        cmp f:pw_swu            ; pdwrite.s pw_watch)
+        bne @new
+        lda #$0001
+        sta f:pw_swhit
+        bra @new                ; (switched: read its name again)
+@kept:
         lda 1,s
         jsr vt_off
         lda f:vt_ent,x

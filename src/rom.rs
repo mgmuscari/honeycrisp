@@ -5385,4 +5385,62 @@ mod tests {
         assert!(v.read(&v.lookup("r.txt").unwrap()) == b"rr\n");
         assert!(v.lookup("z.txt").is_some());
     }
+
+    // ---- T7b U7e: the 3.5" disk-switched latch before every block write --
+
+    #[test]
+    fn pw_a_3_5_swapped_inside_one_call_is_refused_at_the_next_block() {
+        // #24 (lead): on the 3.5" the drive says when its disk was switched,
+        // so the window inside one long write call closes: a swap between
+        // two block writes of one call is $2E at the next, and the
+        // swapped-in disk is unchanged.
+        use crate::prodos::{build, Node, BLOCKS_800K};
+        let a = build(&[Node::File("a.txt".into(), vec![b'a'; 100])], "SAME", BLOCKS_800K).unwrap();
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.insert_disk_at(0, &a).unwrap();
+        sn(&mut r, "pd_begin_l", 0);
+        assert_eq!(pw_create(&mut r, 1, 2, "N.TXT", 4), (0, false));
+        for (i, &b) in vec![b'n'; 4096].iter().enumerate() {
+            crate::cpu::Bus::write(&mut r.m.sys, 0x02_0000 + i as u32, b);
+        }
+        poke16(&mut r, sym("pw_src"), 0);
+        poke16(&mut r, sym("pw_src") + 2, 2);
+        let mut n = 0;
+        let mut swapped: Option<Vec<u8>> = None;
+        let c = r.call_hook(sym("pw_write_l"), 4096, 100_000_000, sym("pd_wblk"), |m| {
+            n += 1;
+            if n == 3 {
+                m.insert_disk(0, &a, "copy.po").unwrap();
+                swapped = Some(m.sys.iwm.drives35[0].disk.as_mut().unwrap().to_image());
+            }
+        }).unwrap();
+        assert_eq!((c.a, c.p & 1), (0x2E, 1), "refused at the next block");
+        assert!(Some(image_of(&mut r, 1)) == swapped, "the swapped-in disk unchanged");
+        assert_eq!(pw_close(&mut r).0, 0x2E);
+        sn(&mut r, "pd_done_l", 0);
+    }
+
+    #[test]
+    fn pw_a_switch_a_read_scan_clears_still_refuses_the_writer() {
+        // The latch is read, and cleared, by a read's volume scan too
+        // (vt_scan). A switch it sees on the writer's drive is kept for the
+        // writer. Here the disk put in is identical to the one taken out,
+        // so only the latch can tell.
+        use crate::prodos::{build, Node, BLOCKS_800K};
+        let a = build(&[Node::File("a.txt".into(), vec![b'a'; 100])], "SAME", BLOCKS_800K).unwrap();
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.insert_disk_at(0, &a).unwrap();
+        sn(&mut r, "pd_begin_l", 0);
+        assert_eq!(pw_create(&mut r, 1, 2, "N.TXT", 4), (0, false));
+        assert_eq!(pw_write(&mut r, &vec![b'n'; 2000]), (0, false));
+        let same = image_of(&mut r, 1);
+        r.m.insert_disk(0, &same, "same.po").unwrap();
+        poke16(&mut r, sym("pd_scan"), 0); // a read's lookup: the 3.5"s scanned
+        sn(&mut r, "vt_need_l", 0);
+        assert!(!r.m.sys.iwm.drives35[0].sense(0x6), "the scan cleared the latch");
+        assert_eq!(pw_write(&mut r, &vec![b'm'; 2000]).0, 0x2E);
+        assert!(image_of(&mut r, 1) == same, "nothing written");
+        assert_eq!(pw_close(&mut r).0, 0x2E);
+        sn(&mut r, "pd_done_l", 0);
+    }
 }

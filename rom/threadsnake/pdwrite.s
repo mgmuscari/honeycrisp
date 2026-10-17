@@ -43,6 +43,9 @@ pw_mx    = pw_base + $7E    ; pw_inmap's place in the map
 pw_pb    = pw_base + $80    ; pw_grow: the parent entry's block,
 pw_po    = pw_base + $82    ; and its offset
 pw_s1    = pw_base + $84    ; (scratch)
+pw_swu   = pw_base + $86    ; U7e: the writer's 3.5" unit whose switched
+pw_swhit = pw_base + $88    ; latch is watched (0: none), and a switch seen
+                            ; (by pd_wblk, or a read's vt_scan): sticky
 ; The write handle (U7b; one at a time, mailbox #18):
 pw_ctyp  = pw_base + $100   ; pw_create: the new file's type
 pw_src   = pw_base + $102   ; pw_write: where its bytes are (long)
@@ -99,7 +102,7 @@ pw_vid   = pw_base + $1E0   ; the volume's name (16) and creation stamp (4)
 pw_dat   = $033A00          ; the data block the file's end is in (512)
 pw_ix    = $033C00          ; the index block being filled (512)
 pw_mst   = $033E00          ; a tree's master block (512)
-        .assert TS_STATE_END <= pw_base && pw_new + PW_NMAX*2 <= pw_pmode && pw_s1 + 2 <= pw_ctyp && pw_new + PW_NMAX*2 <= pw_ctyp && pw_pool + PW_NMAX*2 <= pw_ist && pw_fl + PW_FMAX*2 <= pw_ixj && pw_tent + 39 <= pw_vid && pw_vid + 20 <= pw_dat && pw_mst + 512 <= nm_heads, "pdwrite.s's state in bank $03"
+        .assert TS_STATE_END <= pw_base && pw_new + PW_NMAX*2 <= pw_pmode && pw_swhit + 2 <= pw_ctyp && pw_new + PW_NMAX*2 <= pw_ctyp && pw_pool + PW_NMAX*2 <= pw_ist && pw_fl + PW_FMAX*2 <= pw_ixj && pw_tent + 39 <= pw_vid && pw_vid + 20 <= pw_dat && pw_mst + 512 <= nm_heads, "pdwrite.s's state in bank $03"
 
         LONG pw_alloc_l, pw_alloc
         LONG pw_free_l, pw_free
@@ -368,7 +371,8 @@ pw_create:
         lda #$0050
         sec
         rts
-@free:  jsr pw_name
+@free:  jsr pw_watch
+        jsr pw_name
         bcc @k1
         rts
 @k1:    jsr pw_dirhd            ; the folder's header: one we can write
@@ -464,7 +468,8 @@ pw_open:
 @parm:  lda #$0053
         sec
         rts
-@k0:    jsr pw_name
+@k0:    jsr pw_watch
+        jsr pw_name
         bcc @k1
         rts
 @k1:    jsr pw_dirhd
@@ -998,6 +1003,7 @@ pw_close:
         beq @ok
         lda #$0000
         sta f:pw_hst
+        sta f:pw_swu
         lda f:pw_herr
         sec
         rts
@@ -1039,8 +1045,42 @@ pw_close:
         sta f:pw_hst
         sta f:pw_pn
         sta f:pw_pi
+        sta f:pw_swu
         clc
         rts
+
+; A writer on a 3.5" (pd_unit 1, 2) watches its drive's switched latch
+; from here (U7e, #24): the latch cleared now (everything an open needs
+; it reads fresh: the one-block cache forgotten too), then pd_wblk
+; refuses ($2E) any block of that unit once a switch is seen, by it or
+; by a read's vt_scan (pw_swhit, sticky until the handle closes). The
+; 5.25" (a Disk II senses no swap) keeps the identity check alone.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+pw_watch:
+        M8
+        lda #$FF                ; (no block of any disk cached)
+        sta f:pd_cunit
+        M16
+        lda #$0000
+        sta f:pw_swhit
+        lda f:pd_unit
+        and #$00FF
+        sta f:pw_swu
+        beq @x
+        jsr sn_close            ; (a session of its own, as vt_scan's)
+        lda f:pd_on
+        and #$00FF
+        cmp #PD_ON
+        bne @s
+        jsl BR_PDOFF
+@s:     lda f:pw_swu
+        dec a
+        jsr sn_begin
+        bcs @x
+        lda #SN_CLRSW
+        jsr sn_cmd
+        jsr sn_end
+@x:     rts
 
 ; The handle open and not poisoned (else carry set, A = $43 or its
 ; error); then marked poisoned ($27) until pw_leave, pd_unit its, and the
@@ -1092,6 +1132,7 @@ pw_failc:
         sta f:pw_herr
         lda #$0000
         sta f:pw_hst
+        sta f:pw_swu
         lda f:pw_herr
         sec
         rts
@@ -1100,6 +1141,7 @@ pw_failo:
         sta f:pw_herr
         lda #$0000
         sta f:pw_hst
+        sta f:pw_swu
         lda f:pw_herr
         sec
         rts
