@@ -4711,6 +4711,55 @@ image with `src/prodos.rs`.
   `pd_wdat` is page-aligned, and an `.assert` holds each timed loop in
   one page, so a later move fails the build instead of the timing.
 
+**U7c, as built (mailbox #20, #21, #22).**
+- **`pw_open(1)`, 'w': replace by swap (#10).** The old file is kept and
+  a new seedling begun. At the first commit the entry is rewritten (key,
+  storage type, eof, blocks used, modified, the backup bit), then the
+  old file's blocks are freed, 16 to a bitmap write. Type, aux type and
+  created are kept.
+- **`pw_open(2)`, 'a':** the file's end is loaded: the last data block,
+  a sapling's index, or a tree's master and last index. An eof past its
+  storage type, or a sparse end, is refused ($27) rather than guessed.
+- **Only storage types 1-3** ($4B otherwise), the write bit required
+  ($4E), $46 when the file isn't there.
+- **Copy-on-write (#21).** A commit gives each block the disk's entry
+  reaches, and that the commit would change, a new copy: the data block
+  holding bytes below the old eof, the index, the master. The entry's
+  write is the swap; the originals are freed after it, the bitmap last.
+  Dirty flags skip unchanged blocks, and a flush with nothing new writes
+  nothing.
+- **`pw_flush`** commits and keeps the handle open.
+- **Identity (#20, #22).** It is checked once per call, before its first
+  block write, and before every pool refill:
+  - the volume's name and creation stamp;
+  - the entry's 39 bytes as last read or written;
+  - the pool's remaining blocks and the last one taken still marked
+    used.
+
+  Otherwise $2E, the handle poisoned, nothing written. Data blocks are
+  covered too: they go to blocks allocated on the original disk.
+- **Pins:**
+  - append to a seedling, a block's end, an empty file, a sapling, a
+    sapling to a tree, and a tree;
+  - replace, both ways between a seedling and a tree, with exactly the
+    old file's blocks given back;
+  - a power cut in an append to a seedling, a sapling and a tree, and in
+    a replace: every cut's file is exactly the old or the new, both are
+    seen, and check() is clean;
+  - flushes;
+  - refusals, and a full disk's append ($48, nothing written);
+  - a same-name and same-stamp disk, and a byte-identical copy, swapped
+    in between two calls, on both drives: $2E, the swapped-in image
+    unchanged.
+- **Mutations:**
+  - the index rewritten in place: cut 11 of a sapling append fails
+    ("blocks used 7, but it reaches 15");
+  - no identity check: the same-name swap writes through.
+- **The window left:** a 5.25" swapped *during* one long write call can
+  take up to 16 data blocks before the next refill checks. A Disk II
+  can't sense a swap, and a check before every block would seek to
+  block 2 each time.
+
 **Estimate:** T7a has 6 units, about 4-6 hours of team time. T7b has 6
 units plus the audit, about 8-12 hours. The risks are the write
 protocol's timing on the emulator, crash ordering, and the cache's

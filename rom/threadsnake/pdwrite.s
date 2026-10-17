@@ -50,16 +50,45 @@ pw_r     = pw_base + $134   ; the remainder (4)
 pw_dv    = pw_base + $138   ; the divisor (4)
 pw_y     = pw_base + $13C   ; pw_stamp: the year
 pw_pool  = pw_base + $140   ; the pool's blocks (PW_NMAX words)
+; U7c: copy-on-write, flush, identity. pw_ist .. pw_iend: cleared by
+; pw_init.
+PW_FMAX  = 4                ; the copies' originals one commit frees
+pw_ist   = pw_base + $160
+pw_hmode = pw_base + $160   ; 0 created, 1 replace ('w'), 2 append ('a')
+pw_okey  = pw_base + $162   ; a replace's old file: its key (0: freed),
+pw_ost   = pw_base + $164   ; and storage type
+pw_vdat  = pw_base + $166   ; the blocks the disk's entry reaches that the
+pw_vix   = pw_base + $168   ; handle holds: the data block, the index,
+pw_vmst  = pw_base + $16A   ; the master (0: none)
+pw_dd    = pw_base + $16C   ; changed since written: pw_dat, pw_ix,
+pw_ixd   = pw_base + $16E   ; pw_mst
+pw_mstd  = pw_base + $170
+pw_deof  = pw_base + $172   ; the eof the disk's entry has (4)
+pw_idok  = pw_base + $176   ; the identity checked in this call
+pw_last  = pw_base + $178   ; the last block taken from the pool
+pw_fn    = pw_base + $17A   ; the copies' originals to free: how many,
+pw_fl    = pw_base + $17C   ; and which (PW_FMAX words)
+pw_ixj   = pw_base + $184   ; the master's entry pw_ix is
+pw_iend  = pw_base + $186
+pw_bn    = pw_base + $186   ; pw_freeold: blocks in pw_new to free
+pw_wi    = pw_base + $188   ; its walk: the pointer, the index block's
+pw_wj    = pw_base + $18A   ; place in the master, the index block
+pw_wk    = pw_base + $18C
+pw_hent  = pw_base + $190   ; the entry's 39 bytes as last read or written
+pw_tent  = pw_base + $1B8   ; pw_ident: the entry as read now (39)
+pw_vid   = pw_base + $1E0   ; the volume's name (16) and creation stamp (4)
 pw_dat   = $033A00          ; the data block the file's end is in (512)
 pw_ix    = $033C00          ; the index block being filled (512)
 pw_mst   = $033E00          ; a tree's master block (512)
-        .assert TS_STATE_END <= pw_base && pw_new + PW_NMAX*2 <= pw_ctyp && pw_pool + PW_NMAX*2 <= pw_dat && pw_mst + 512 <= nm_heads, "pdwrite.s's state in bank $03"
+        .assert TS_STATE_END <= pw_base && pw_new + PW_NMAX*2 <= pw_ctyp && pw_pool + PW_NMAX*2 <= pw_ist && pw_fl + PW_FMAX*2 <= pw_ixj && pw_tent + 39 <= pw_vid && pw_vid + 20 <= pw_dat && pw_mst + 512 <= nm_heads, "pdwrite.s's state in bank $03"
 
         LONG pw_alloc_l, pw_alloc
         LONG pw_free_l, pw_free
         LONG pw_create_l, pw_create
         LONG pw_write_l, pw_write
         LONG pw_close_l, pw_close
+        LONG pw_open_l, pw_open
+        LONG pw_flush_l, pw_flush
         LONG pw_stamp_l, pw_stamp
 
 pw_bits: .byte $80, $40, $20, $10, $08, $04, $02, $01
@@ -286,7 +315,20 @@ pw_mask:
         rts
 
 
-; ---- the write handle (U7b) -------------------------------------------------
+; ---- the write handle (U7b, U7c) -------------------------------------------
+; One file open for writing at a time (mailbox #18). Its blocks follow
+; one rule (#20, #21): a block the entry on the disk reaches is never
+; written again. A commit (pw_flush, pw_close) gives each such block it
+; must change a new copy (pw_vdat, pw_vix, pw_vmst name them), writes
+; the data, the index and the master, then the entry in one write (the
+; swap), and frees what was copied after it, the bitmap last. So 'w'
+; over a file (pw_open 1, a replace by swap, #10), 'a' (pw_open 2) and a
+; new file (pw_create) are one path, and a power cut between any two
+; writes leaves the file as it was or as it is now.
+; Identity (#10, #20): the first block write of each call, and every
+; pool refill, first checks that the disk is the one the handle opened
+; (pw_ident): else $2E (disk switched), the handle poisoned, nothing
+; written.
 
 ; pw_create: a new, empty file, ProDOS name pd_pn/pd_pnm (upper-cased
 ; here), type pw_ctyp, in the folder whose key block is pd_dkey on unit
@@ -309,12 +351,10 @@ pw_create:
 @free:  jsr pw_name
         bcc @k1
         rts
-@k1:
-        jsr pw_dirhd            ; the folder's header: one we can write
+@k1:    jsr pw_dirhd            ; the folder's header: one we can write
         bcc @k2
         rts
-@k2:
-        lda #$0000
+@k2:    lda #$0000
         sta f:pd_ferr
         jsr pd_entry            ; the name there already?
         bcc @new
@@ -328,22 +368,19 @@ pw_create:
 @slot:  jsr pw_slot             ; a free entry: pw_heb, pw_heo
         bcc @k3
         rts
-@k3:
-        jsr pw_stamp
+@k3:    jsr pw_stamp
         lda #1                  ; the key block: allocated (the bitmap)
         jsr pw_alloc
         bcc @k4
         rts
-@k4:
-        lda f:pw_new
+@k4:    lda f:pw_new
         sta f:pw_hkey
         jsr pw_zbuf             ; then written (zeros)
         lda f:pw_hkey
         jsr pd_wblk
         bcc @k5
         rts
-@k5:
-        lda f:pd_dkey           ; file_count up, then the entry
+@k5:    lda f:pd_dkey           ; file_count up, then the entry
         jsr pd_blk
         bcs @ferr
         lda f:PD_BUF_L+4+$21
@@ -354,26 +391,156 @@ pw_create:
         beq @one
         lda f:pd_dkey           ; (the header's block first)
         jsr pd_wblk
-        bcs @x
-        lda f:pw_heb
+        bcc @k6
+        rts
+@k6:    lda f:pw_heb
         jsr pd_blk
         bcs @ferr
 @one:   jsr pw_mkent
         lda f:pw_heb
         jsr pd_wblk
-        bcs @x
-        lda f:pd_unit           ; the handle
-        and #$00FF
-        sta f:pw_hu
-        lda f:pd_dkey
-        sta f:pw_hdir
+        bcc @k7
+        rts
+@k7:    jsr pw_svent            ; (PD_BUF: the entry's block, as read back)
+        lda #$0000
+        jsr pw_init
         lda f:pw_hkey
         sta f:pw_hblk
         lda #1
         sta f:pw_hstt
         sta f:pw_hused
-        sta f:pw_hst
+        jsr pw_svid
+        bcc @k8
+        brl pw_failo
+@k8:    lda #$0000
+        clc
+        rts
+@ferr:  lda f:pd_ferr
+        sec
+        rts
+
+; pw_open: the existing file named pd_pn/pd_pnm in folder pd_dkey of unit
+; pd_unit, opened for writing: A = 1 ('w': it is replaced by a new file,
+; swapped in at the first commit, the old one's blocks then freed), or 2
+; ('a': writes go on at its end). Only storage types 1-3 (#2.7). Carry
+; set, A = $50 (a file open for writing already), $53 (another mode), $40,
+; $4B (pd_dkey isn't a folder, or the file is a folder or an extended
+; file), $46 (not there), $4E (its access has no write bit), $27 (an
+; entry or tree this layer won't trust: an eof past its storage type, a
+; sparse end), or a read's error. Nothing is written but, for 'w', the
+; bitmap's taking of the new file's first block.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+pw_open:
+        sta f:pw_t
+        lda f:pw_hst
+        beq @free
+        lda #$0050
+        sec
+        rts
+@free:  lda f:pw_t
+        beq @parm
+        cmp #3
+        bcc @k0
+@parm:  lda #$0053
+        sec
+        rts
+@k0:    jsr pw_name
+        bcc @k1
+        rts
+@k1:    jsr pw_dirhd
+        bcc @k2
+        rts
+@k2:    lda #$0000
+        sta f:pd_ferr
+        jsr pd_entry
+        bcs @found
+        lda f:pd_ferr
+        bne @e
+        lda #$0046
+@e:     sec
+        rts
+@found: txa                     ; (X: its offset; pd_dblk: its block)
+        sta f:pw_heo
+        lda f:pd_dblk
+        sta f:pw_heb
+        lda f:pd_est            ; a file of storage type 1-3
+        beq @bad
+        cmp #4
+        bcs @bad
+        lda f:PD_BUF_L+$1E,x    ; its write bit
+        and #$0002
+        bne @wr
+        lda #$004E
+        sec
+        rts
+@bad:   lda #$004B
+        sec
+        rts
+@wr:    jsr pw_svent
+        lda f:pw_t              ; the handle (pw_init keeps A, the mode)
+        jsr pw_init
+        lda f:pd_ekey
+        sta f:pw_hkey
+        lda f:pd_est
+        sta f:pw_hstt
+        lda f:pw_heo
+        tax
+        lda f:PD_BUF_L+$13,x
+        sta f:pw_hused
+        lda f:pd_eeof
+        sta f:pw_heof
+        sta f:pw_deof
+        lda f:pd_eeof+2
+        and #$00FF
+        sta f:pw_heof+2
+        sta f:pw_deof+2
+        jsr pw_svid
+        bcc @k3
+        brl pw_failo
+@k3:    lda f:pw_hmode
+        cmp #1
+        bne @app
+        lda f:pw_hkey           ; 'w': the old file kept for its free, a new
+        sta f:pw_okey           ; seedling begun (its first block taken)
+        lda f:pw_hstt
+        sta f:pw_ost
+        lda #1
+        sta f:pw_hstt
+        sta f:pw_hused
+        sta f:pw_dd             ; (an empty file is still a change: commit)
         lda #$0000
+        sta f:pw_heof
+        sta f:pw_heof+2
+        sta f:pw_hbi
+        jsr pw_take
+        bcc @key
+        brl pw_failo
+@key:   sta f:pw_hkey
+        sta f:pw_hblk
+        jsr pw_zdat
+        brl pw_leave
+@app:   jsr pw_load
+        bcc @ok
+        brl pw_failo
+@ok:    brl pw_leave
+
+; The handle's state for a new open: mode A (0 create, 1 replace, 2
+; append), the unit, the folder, nothing visible, nothing dirty, no
+; pool, nothing to free. Open (pw_hst 1). A kept.
+; Entry A16 I16; exit A16 I16. X clobbered.
+pw_init:
+        pha
+        lda f:pd_unit
+        and #$00FF
+        sta f:pw_hu
+        lda f:pd_dkey
+        sta f:pw_hdir
+        lda #$0000
+        ldx #pw_iend - pw_ist - 2
+@z:     sta f:pw_ist,x
+        dex
+        dex
+        bpl @z
         sta f:pw_heof
         sta f:pw_heof+2
         sta f:pw_hbi
@@ -381,10 +548,160 @@ pw_create:
         sta f:pw_pi
         sta f:pw_herr
         jsr pw_zdat
+        lda #1
+        sta f:pw_hst
+        pla
+        sta f:pw_hmode          ; (after the clear: it is in pw_ist..)
+        rts
+
+; 'a': the file's end loaded: pw_dat its last data block (hbi = (eof -
+; 1) / 512), and a sapling's index or a tree's master and last index
+; (pw_ix, pw_mst), each marked visible. Carry set, A = $27 for an eof
+; past its storage type or a sparse end (a 0 pointer there: refused,
+; not guessed), or a read's error.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+pw_load:
+        jsr pw_hbiof
+        bcc @hb
+        rts
+@hb:
+        lda f:pw_hstt
+        cmp #2
+        beq @sap
+        bcs @tree
+        lda f:pw_hbi            ; a seedling: its one block
+        bne @dam
+        lda f:pw_hkey
+        sta f:pw_hblk
+        brl @dat
+@sap:   lda f:pw_hbi
+        cmp #256
+        bcs @dam
+        lda f:pw_hkey
+        sta f:pw_ixb
+        sta f:pw_vix
+        jsr pd_blk
+        bcs @io
+        ldx #$01FE
+@ci:    lda f:PD_BUF_L,x
+        sta f:pw_ix,x
+        dex
+        dex
+        bpl @ci
         lda #$0000
+        sta f:pw_ixj
+        bra @blk
+@dam:   lda #$0027
+        sec
+        rts
+@io:    lda f:pd_ferr
+        sec
+        rts
+@tree:  lda f:pw_hkey
+        sta f:pw_vmst
+        jsr pd_blk
+        bcs @io
+        ldx #$01FE
+@cm:    lda f:PD_BUF_L,x
+        sta f:pw_mst,x
+        dex
+        dex
+        bpl @cm
+        lda f:pw_hbi            ; its index block: master[hbi >> 8]
+        xba
+        and #$00FF
+        cmp #128
+        bcs @dam
+        sta f:pw_ixj
+        tax
+        lda f:pw_mst+256,x
+        xba
+        and #$FF00
+        sta f:pw_t
+        lda f:pw_mst,x
+        and #$00FF
+        ora f:pw_t
+        beq @dam
+        sta f:pw_ixb
+        sta f:pw_vix
+        jsr pd_blk
+        bcs @io
+        ldx #$01FE
+@ci3:   lda f:PD_BUF_L,x
+        sta f:pw_ix,x
+        dex
+        dex
+        bpl @ci3
+@blk:   lda f:pw_hbi            ; the data block: index[hbi & 255]
+        and #$00FF
+        tax
+        lda f:pw_ix+256,x
+        xba
+        and #$FF00
+        sta f:pw_t
+        lda f:pw_ix,x
+        and #$00FF
+        ora f:pw_t
+        bne @r640
+        brl @dam
+@r640:
+        sta f:pw_hblk
+@dat:   lda f:pw_hblk
+        jsr pd_blk
+        bcc @r644
+        brl @io
+@r644:
+        ldx #$01FE
+@cd:    lda f:PD_BUF_L,x
+        sta f:pw_dat,x
+        dex
+        dex
+        bpl @cd
+        lda f:pw_heof           ; visible when it holds a byte below eof
+        ora f:pw_heof+2
+        beq @nv
+        lda f:pw_hblk
+        sta f:pw_vdat
+@nv:    clc
+        rts
+
+; pw_hbi := (pw_heof - 1) >> 9, or 0 for an empty file; carry set and
+; A = $27 for an eof past what a tree holds (16 MB).
+; Entry A16 I16; exit A16 I16.
+pw_hbiof:
+        lda f:pw_heof
+        ora f:pw_heof+2
+        bne @n
+        sta f:pw_hbi
         clc
-@x:     rts
-@ferr:  lda f:pd_ferr
+        rts
+@n:     lda f:pw_heof
+        sec
+        sbc #1
+        sta f:pw_t              ; (eof - 1), low word
+        lda f:pw_heof+2
+        sbc #0                  ; and high
+        cmp #$0100
+        bcs @big
+        sta f:pw_hbi            ; (the high byte, for now)
+        lda f:pw_t              ; ((hi << 16) | lo) >> 9 = hi << 7 | lo >> 9
+        xba
+        lsr a
+        and #$007F
+        sta f:pw_t
+        lda f:pw_hbi
+        asl a
+        asl a
+        asl a
+        asl a
+        asl a
+        asl a
+        asl a
+        ora f:pw_t
+        sta f:pw_hbi
+        clc
+        rts
+@big:   lda #$0027
         sec
         rts
 
@@ -556,14 +873,14 @@ pw_mkent:
         rts
 
 ; pw_write: A bytes from [pw_src] onto the open file's end. Each data
-; block goes to the disk as it fills (unlinked until pw_close's commit:
-; a cut leaks it); the file grows seedling to sapling to tree in RAM.
+; block goes to the disk as it fills (unlinked until a commit: a cut
+; leaks it); the file grows seedling to sapling to tree in RAM.
 ; A = 0, carry clear. Carry set, A = $43 (no file open), the poisoning
 ; error (a handle poisoned stays so), or $48 (the disk full), $4D (past
-; a tree's 128 index blocks) or an I/O error, each of which poisons it.
-; The handle is marked poisoned while a call runs, so a raise out of one
-; (KILL or Ctrl-C, from pd_blk's poll) leaves it so: its close commits
-; nothing (#2.8).
+; a tree's 128 index blocks), $2E (another disk) or an I/O error, each
+; of which poisons it. The handle is marked poisoned while a call runs,
+; so a raise out of one (KILL or Ctrl-C, from pd_blk's poll) leaves it
+; so: its close commits nothing (#2.8).
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 pw_write:
         sta f:pw_left
@@ -600,6 +917,8 @@ pw_write:
         tax
         ldy #$0000
         M8
+        lda #$01                ; (pw_dat changed)
+        sta f:pw_dd
 @cp:    lda [p2],y
         sta f:pw_dat,x
         inx
@@ -632,11 +951,24 @@ pw_write:
         pla
         brl @more
 
+; pw_flush: the open file committed (pw_commit), the handle still open.
+; Nothing written when nothing changed since the last commit. Carry and
+; A as pw_write's.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+pw_flush:
+        jsr pw_enter
+        bcc @go
+        rts
+@go:    jsr pw_commit
+        bcc @ok
+        brl pw_fail
+@ok:    brl pw_leave
+
 ; pw_close: the file committed (pw_commit), then the pool's unused
 ; blocks freed (the bitmap last: nothing points at them), and the handle
 ; closed. A poisoned handle closes with its error and writes nothing (a
-; volume swapped meanwhile, U7c, must get no write). Carry set, A = $43
-; with no file open.
+; volume swapped meanwhile must get no write). Carry set, A = $43 with
+; no file open.
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 pw_close:
         lda f:pw_hst
@@ -679,10 +1011,12 @@ pw_close:
         sta f:pw_i
         cmp f:pw_t
         bcc @cp
+        jsr pw_idchk
+        bcs @fc
         lda f:pw_t
         jsr pw_free
         bcc @done
-        brl pw_failc
+@fc:    brl pw_failc
 @done:  lda #$0000
         sta f:pw_hst
         sta f:pw_pn
@@ -691,7 +1025,8 @@ pw_close:
         rts
 
 ; The handle open and not poisoned (else carry set, A = $43 or its
-; error); then marked poisoned ($27) until pw_leave, and pd_unit its.
+; error); then marked poisoned ($27) until pw_leave, pd_unit its, and the
+; identity not yet checked in this call.
 ; Entry A16 I16; exit A16 I16.
 pw_enter:
         lda f:pw_hst
@@ -708,6 +1043,8 @@ pw_enter:
         sta f:pw_hst
         lda #$0027
         sta f:pw_herr
+        lda #$0000
+        sta f:pw_idok
         lda f:pw_hu
         M8
         sta f:pd_unit
@@ -727,6 +1064,9 @@ pw_leave:
 ; The call's failure: A the error, the handle left poisoned with it.
 pw_fail:
         sta f:pw_herr
+        lda #2
+        sta f:pw_hst
+        lda f:pw_herr
         sec
         rts
 ; The same for pw_close, which closes it.
@@ -736,6 +1076,170 @@ pw_failc:
         sta f:pw_hst
         lda f:pw_herr
         sec
+        rts
+; The same for pw_open, which leaves no handle (what it took is leaked).
+pw_failo:
+        sta f:pw_herr
+        lda #$0000
+        sta f:pw_hst
+        lda f:pw_herr
+        sec
+        rts
+
+; The identity checked once a call (pw_ident), before its first write.
+; Carry set, A = the error.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+pw_idchk:
+        lda f:pw_idok
+        bne @ok
+        jsr pw_ident
+        bcc @y
+        rts
+@y:     lda #1
+        sta f:pw_idok
+@ok:    clc
+        rts
+
+; The disk under the handle is the one it opened (#10, #20): the volume
+; header's name and creation stamp as pw_svid kept them; the entry's 39
+; bytes as last read or written (pw_hent); and the handle's latest
+; allocations (the pool's rest, and the last block taken) still marked
+; used. Carry clear; carry set, A = $2E (another disk), or a read's
+; error.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+pw_ident:
+        lda #2
+        jsr pd_blk
+        bcc @r1104
+        brl @io
+@r1104:
+        ldx #$0000
+        M8
+@v:     lda f:PD_BUF_L+4,x
+        cmp f:pw_vid,x
+        bne @sw8
+        inx
+        cpx #16
+        bne @v
+        ldx #$0000
+@s:     lda f:PD_BUF_L+4+$18,x
+        cmp f:pw_vid+16,x
+        bne @sw8
+        inx
+        cpx #4
+        bne @s
+        M16
+        lda f:pw_heb            ; the entry
+        jsr pd_blk
+        bcs @io
+        jsr pw_cpent            ; (into pw_tent)
+        ldx #$0000
+        M8
+@e:     lda f:pw_tent,x
+        cmp f:pw_hent,x
+        bne @sw8
+        inx
+        cpx #39
+        bne @e
+        M16
+        jsr pw_bitmap           ; the latest allocations: still used
+        bcc @bm
+        rts
+@bm:    lda f:pw_last
+        beq @pool
+        jsr pw_used
+        bcs @sw
+@pool:  lda f:pw_pi
+        sta f:pw_i
+@pl:    lda f:pw_i
+        cmp f:pw_pn
+        bcs @ok
+        asl a
+        tax
+        lda f:pw_pool,x
+        jsr pw_used
+        bcs @sw
+        lda f:pw_i
+        inc a
+        sta f:pw_i
+        bra @pl
+@ok:    clc
+        rts
+@sw8:   M16
+@sw:    lda #$002E
+        sec
+        rts
+@io:    lda f:pd_ferr
+        sec
+        rts
+
+; Block A marked used in the bitmap in PD_BUF? Carry clear; carry set
+; when free (or past the volume).
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+pw_used:
+        cmp f:pw_tot
+        bcs @no
+        jsr pw_mask
+        M8
+        and f:PD_BUF_L,x
+        M16
+        and #$00FF
+        bne @no
+        clc
+        rts
+@no:    sec
+        rts
+
+; pw_vid := the volume header's name (16 bytes: storage type and length,
+; then the name) and creation stamp (4), from block 2.
+; Entry A16 I16; exit A16 I16. Carry set, A = a read's error.
+pw_svid:
+        lda #2
+        jsr pd_blk
+        bcc @rd
+        lda f:pd_ferr
+        rts
+@rd:    ldx #$0000
+        M8
+@v:     lda f:PD_BUF_L+4,x
+        sta f:pw_vid,x
+        inx
+        cpx #16
+        bne @v
+        ldx #$0000
+@s:     lda f:PD_BUF_L+4+$18,x
+        sta f:pw_vid+16,x
+        inx
+        cpx #4
+        bne @s
+        M16
+        clc
+        rts
+
+; pw_hent := the entry's 39 bytes in PD_BUF (its block read); pw_cpent
+; the same into pw_tent.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+pw_svent:
+        lda f:pw_heo
+        clc
+        adc #PD_BUF_L & $FFFF
+        tax
+        ldy #pw_hent & $FFFF
+        lda #38
+        mvn PD_BUF_L, pw_hent
+        phk
+        plb
+        rts
+pw_cpent:
+        lda f:pw_heo
+        clc
+        adc #PD_BUF_L & $FFFF
+        tax
+        ldy #pw_tent & $FFFF
+        lda #38
+        mvn PD_BUF_L, pw_tent
+        phk
+        plb
         rts
 
 ; The current data block (pw_dat) is full and more is coming: it is
@@ -767,6 +1271,8 @@ pw_next:
         rts
 @ix:    sta f:pw_ixb
         jsr pw_zix
+        lda #$0000
+        sta f:pw_ixj
         lda f:pw_hkey
         ldx #0
         jsr pw_setp
@@ -789,8 +1295,8 @@ pw_next:
         clc
         rts
 @grow:  jsr pw_putix            ; a sapling grows a master: the full index
-        bcc @mst                ; written (nothing points at it yet), then
-        rts                     ; the master's first entry
+        bcc @mst                ; written (copied first if the disk's entry
+        rts                     ; reaches it), then the master's first entry
 @mst:   jsr pw_take
         bcc @m2
         rts
@@ -837,6 +1343,7 @@ pw_next:
         lda f:pw_hbi
         xba
         and #$00FF
+        sta f:pw_ixj
         tax
         lda f:pw_ixb
         jsr pw_setm
@@ -851,13 +1358,18 @@ pw_next:
 
 ; A block from the pool (A), refilled by pw_alloc when empty: enough for
 ; what pw_write has left and two more (an index, a master), PW_NMAX at
-; most, or one when fewer are free. Carry set, A = the error.
+; most, or one when fewer are free. The refill checks the identity
+; first (its bitmap write is a metadata write, #20). Carry set, A = the
+; error.
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 pw_take:
         lda f:pw_pi
         cmp f:pw_pn
         bcc @have
-        lda f:pw_left           ; (left + 511) / 512 + 2
+        jsr pw_idchk
+        bcc @id
+        rts
+@id:    lda f:pw_left           ; (left + 511) / 512 + 2
         clc
         adc #511
         bcc @sz
@@ -905,45 +1417,50 @@ pw_take:
         inc a
         sta f:pw_pi
         lda f:pw_pool,x
+        sta f:pw_last
         clc
         rts
 
 ; The commit (flush and close): the end's data block, then the index
-; (and the master), then the entry in one write: storage type, key,
-; blocks used, eof and the modification date. Each block before it is
-; already on the disk, so the entry's write is the step that makes them
-; the file's. Carry set, A = the error.
+; (and the master), each copied first if the disk's entry reaches it,
+; then the entry in one write: storage type, key, blocks used, eof, the
+; modification date and the backup bit ($20, as ProDOS sets it). Each
+; block before it is already on the disk, so the entry's write is the
+; step that makes them the file's (the swap). Then what the copies
+; replaced is freed, and, at a replace's first commit, the old file.
+; Nothing changed since the last commit: nothing written. Carry set, A =
+; the error.
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 pw_commit:
-        jsr pw_putdat
-        bcc @k6
+        lda f:pw_dd
+        ora f:pw_ixd
+        ora f:pw_mstd
+        bne @go
+        lda f:pw_heof
+        cmp f:pw_deof
+        bne @go
+        lda f:pw_heof+2
+        cmp f:pw_deof+2
+        bne @go
+        clc
         rts
-@k6:
+@go:    jsr pw_putdat
+        bcs @x
         lda f:pw_hstt
         cmp #2
         bcc @ent
         jsr pw_putix
-        bcc @k7
-        rts
-@k7:
-        lda f:pw_hstt
-        cmp #3
-        bne @ent
-        ldx #$01FE              ; the master
-@m:     lda f:pw_mst,x
-        sta f:PD_BUF_L,x
-        dex
-        dex
-        bpl @m
-        lda f:pw_hkey
-        jsr pd_wblk
         bcs @x
-@ent:   jsr pw_stamp            ; the entry
+        jsr pw_putmst
+        bcs @x
+@ent:   jsr pw_idchk            ; the entry
+        bcs @x
+        jsr pw_stamp
         lda f:pw_heb
         jsr pd_blk
         bcc @e
         lda f:pd_ferr
-        rts
+@x:     rts
 @e:     lda f:pw_heo
         tax
         lda f:PD_BUF_L,x        ; its storage type, its name's length kept
@@ -959,6 +1476,9 @@ pw_commit:
         sta f:PD_BUF_L,x
         lda f:pw_heof+2
         sta f:PD_BUF_L+$17,x
+        lda f:PD_BUF_L+$1E,x    ; the backup bit
+        ora #$20
+        sta f:PD_BUF_L+$1E,x
         M16
         lda f:pw_hkey
         sta f:PD_BUF_L+$11,x
@@ -972,35 +1492,322 @@ pw_commit:
         sta f:PD_BUF_L+$23,x
         lda f:pw_heb
         jsr pd_wblk
-@x:     rts
+        bcs @x
+        jsr pw_svent            ; (the entry as now on the disk)
+        lda f:pw_heof           ; what the disk's entry now reaches
+        sta f:pw_deof
+        lda f:pw_heof+2
+        sta f:pw_deof+2
+        lda #$0000
+        sta f:pw_vdat
+        sta f:pw_vix
+        sta f:pw_vmst
+        lda f:pw_heof
+        ora f:pw_heof+2
+        beq @v2
+        lda f:pw_hblk
+        sta f:pw_vdat
+@v2:    lda f:pw_hstt
+        cmp #2
+        bcc @fr
+        lda f:pw_ixb
+        sta f:pw_vix
+        lda f:pw_hstt
+        cmp #3
+        bne @fr
+        lda f:pw_hkey
+        sta f:pw_vmst
+@fr:    lda f:pw_fn             ; the copies' originals freed (the bitmap
+        beq @old                ; last)
+        ldx #PW_FMAX*2-2
+@cf:    lda f:pw_fl,x
+        sta f:pw_new,x
+        dex
+        dex
+        bpl @cf
+        lda f:pw_fn
+        jsr pw_free
+        bcc @r1519
+        brl @x
+@r1519:
+        lda #$0000
+        sta f:pw_fn
+@old:   lda f:pw_okey           ; a replace's old file, at its first commit
+        beq @done
+        jsr pw_freeold
+        bcc @r1525
+        brl @x
+@r1525:
+        lda #$0000
+        sta f:pw_okey
+@done:  clc
+        rts
 
-; pw_dat to its block (pw_hblk); pw_ix to its (pw_ixb). Carry set, A =
-; the error.
+; A (a block the disk's entry reaches, being copied) freed after the
+; commit's swap.
+; Entry A16 I16; exit A16 I16. X clobbered.
+pw_tofree:
+        pha
+        lda f:pw_fn
+        asl a
+        tax
+        pla
+        sta f:pw_fl,x
+        lda f:pw_fn
+        inc a
+        sta f:pw_fn
+        rts
+
+; pw_dat to its block (pw_hblk), when it changed; copied to a new block
+; first when the disk's entry reaches it (pw_vdat), its pointer moved (the
+; key, or the index's). Carry set, A = the error.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 pw_putdat:
-        ldx #$01FE
+        lda f:pw_dd
+        bne @w
+        clc
+        rts
+@w:     jsr pw_idchk
+        bcs @x
+        lda f:pw_hblk
+        cmp f:pw_vdat
+        bne @go
+        jsr pw_take             ; a copy
+        bcs @x
+        pha
+        lda f:pw_vdat
+        jsr pw_tofree
+        lda #$0000
+        sta f:pw_vdat
+        pla
+        sta f:pw_hblk
+        lda f:pw_hstt
+        cmp #1
+        bne @ix
+        lda f:pw_hblk
+        sta f:pw_hkey
+        bra @go
+@ix:    lda f:pw_hbi
+        and #$00FF
+        tax
+        lda f:pw_hblk
+        jsr pw_setp
+@go:    ldx #$01FE
 @c:     lda f:pw_dat,x
         sta f:PD_BUF_L,x
         dex
         dex
         bpl @c
         lda f:pw_hblk
-        jmp pd_wblk
+        jsr pd_wblk
+        bcs @x
+        lda #$0000
+        sta f:pw_dd
+@x:     rts
+
+; pw_ix to its block (pw_ixb), the same way: copied first when the
+; disk's entry reaches it (pw_vix), its pointer moved (a sapling's key,
+; or the master's entry pw_ixj).
 pw_putix:
-        ldx #$01FE
+        lda f:pw_ixd
+        bne @w
+        clc
+        rts
+@w:     jsr pw_idchk
+        bcs @x
+        lda f:pw_ixb
+        cmp f:pw_vix
+        bne @go
+        jsr pw_take
+        bcs @x
+        pha
+        lda f:pw_vix
+        jsr pw_tofree
+        lda #$0000
+        sta f:pw_vix
+        pla
+        sta f:pw_ixb
+        lda f:pw_hstt
+        cmp #2
+        bne @m
+        lda f:pw_ixb
+        sta f:pw_hkey
+        bra @go
+@m:     lda f:pw_ixj
+        tax
+        lda f:pw_ixb
+        jsr pw_setm
+@go:    ldx #$01FE
 @c:     lda f:pw_ix,x
         sta f:PD_BUF_L,x
         dex
         dex
         bpl @c
         lda f:pw_ixb
-        jmp pd_wblk
+        jsr pd_wblk
+        bcs @x
+        lda #$0000
+        sta f:pw_ixd
+@x:     rts
 
-; Pointer X (0-255) of pw_ix := A; of pw_mst (pw_setm). A, X clobbered.
+; A tree's master to its block (pw_hkey), the same way (pw_vmst).
+pw_putmst:
+        lda f:pw_hstt
+        cmp #3
+        bne @no
+        lda f:pw_mstd
+        bne @w
+@no:    clc
+        rts
+@w:     jsr pw_idchk
+        bcs @x
+        lda f:pw_hkey
+        cmp f:pw_vmst
+        bne @go
+        jsr pw_take
+        bcs @x
+        pha
+        lda f:pw_vmst
+        jsr pw_tofree
+        lda #$0000
+        sta f:pw_vmst
+        pla
+        sta f:pw_hkey
+@go:    ldx #$01FE
+@c:     lda f:pw_mst,x
+        sta f:PD_BUF_L,x
+        dex
+        dex
+        bpl @c
+        lda f:pw_hkey
+        jsr pd_wblk
+        bcs @x
+        lda #$0000
+        sta f:pw_mstd
+@x:     rts
+
+; A replace's old file (pw_okey, pw_ost) freed, after the swap: its key,
+; and a sapling's data blocks or a tree's index blocks and theirs,
+; PW_NMAX a bitmap write (a cut between them leaks the rest). A tree's
+; master is kept in pd_index (prodos.s's, free outside pd_read) while its
+; index blocks are walked through PD_BUF. Carry set, A = the error.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+pw_freeold:
+        lda #$0000
+        sta f:pw_bn
+        lda f:pw_ost
+        cmp #2
+        beq @sap
+        bcs @tree
+        bra @key                ; a seedling: its block
+@sap:   lda f:pw_okey
+        jsr pw_fidx
+        bcs @x
+        bra @key
+@tree:  lda f:pw_okey
+        jsr pd_blk
+        bcc @rd
+        lda f:pd_ferr
+        rts
+@rd:    ldx #$01FE
+@cm:    lda f:PD_BUF_L,x
+        sta f:pd_index,x
+        dex
+        dex
+        bpl @cm
+        lda #$0000
+        sta f:pw_wj
+@j:     lda f:pw_wj
+        tax
+        lda f:pd_index+256,x
+        xba
+        and #$FF00
+        sta f:pw_t
+        lda f:pd_index,x
+        and #$00FF
+        ora f:pw_t
+        beq @nj
+        sta f:pw_wk
+        jsr pw_fidx
+        bcs @x
+        lda f:pw_wk
+        jsr pw_fadd
+        bcs @x
+@nj:    lda f:pw_wj
+        inc a
+        sta f:pw_wj
+        cmp #128
+        bcc @j
+@key:   lda f:pw_okey
+        jsr pw_fadd
+        bcs @x
+        lda f:pw_bn             ; the rest
+        beq @ok
+        jsr pw_free
+        bcs @x
+@ok:    clc
+@x:     rts
+
+; The data blocks index block A points at, each given to pw_fadd; the
+; index re-read each time (pw_free's bitmap passes through PD_BUF).
+pw_fidx:
+        sta f:pw_wk
+        lda #$0000
+        sta f:pw_wi
+@i:     lda f:pw_wk
+        jsr pd_blk
+        bcc @rd
+        lda f:pd_ferr
+        rts
+@rd:    lda f:pw_wi
+        tax
+        lda f:PD_BUF_L+256,x
+        xba
+        and #$FF00
+        sta f:pw_t
+        lda f:PD_BUF_L,x
+        and #$00FF
+        ora f:pw_t
+        beq @n
+        jsr pw_fadd
+        bcs @x
+@n:     lda f:pw_wi
+        inc a
+        sta f:pw_wi
+        cmp #256
+        bcc @i
+        clc
+@x:     rts
+
+; Block A put in pw_new for freeing; a full batch (PW_NMAX) freed.
+pw_fadd:
+        pha
+        lda f:pw_bn
+        asl a
+        tax
+        pla
+        sta f:pw_new,x
+        lda f:pw_bn
+        inc a
+        sta f:pw_bn
+        cmp #PW_NMAX
+        bcc @ok
+        jsr pw_free
+        bcs @x
+        lda #$0000
+        sta f:pw_bn
+@ok:    clc
+@x:     rts
+
+; Pointer X (0-255) of pw_ix := A; of pw_mst (pw_setm). Each marks its
+; block changed. A, X clobbered.
 pw_setp:
         M8
         sta f:pw_ix,x
         xba
         sta f:pw_ix+256,x
+        lda #$01
+        sta f:pw_ixd
         M16
         rts
 pw_setm:
@@ -1008,6 +1815,8 @@ pw_setm:
         sta f:pw_mst,x
         xba
         sta f:pw_mst+256,x
+        lda #$01
+        sta f:pw_mstd
         M16
         rts
 
