@@ -859,3 +859,10 @@ running machine) and listed in Pythia's reference.
   session is torn down there (mailbox #65, #67). KILL is a hard stop
   everywhere. Pinned by `tests/threadsnake_pythia.rs`
   `ctrl_c_in_a_session_is_hard_and_outside_one_catchable`.
+- A running program takes a Ctrl-C where a jump lands (every loop has
+  one) or at a call. CPython takes it at its eval breaker. The
+  traceback's line is the landing instruction's. An except clause's way
+  out, after it has given its exception state back, is never where one
+  arrives, so an outer handler's exception stays its own (T7b U10a-0,
+  mailbox #63; `src/rom.rs`
+  `ctrl_c_at_an_except_clauses_exit_keeps_the_outer_handlers_state`).

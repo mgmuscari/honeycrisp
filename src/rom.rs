@@ -3251,6 +3251,91 @@ mod tests {
         assert_eq!(r.exec("1+1", 100).unwrap().text, "KeyboardInterrupt\n>>> 2\n");
     }
 
+    /// T7b U10a-0 (mailbox #63, #64): a Ctrl-C at an except clause's way
+    /// out (the JUMP after its POP_EXCEPT) is raised where the jump lands,
+    /// so the clause's cleanup never runs again over a cell already
+    /// popped: the outer handler's exception (vm_exc) stays the outer one,
+    /// as a later raise's __context__ shows. Before, it was the stale None
+    /// `n = None` left there.
+    #[test]
+    fn ctrl_c_at_an_except_clauses_exit_keeps_the_outer_handlers_state() {
+        let src = "def f():\n    try:\n        raise ValueError('outer')\n    except ValueError:\n        try:\n            try:\n                raise KeyError('inner')\n            except KeyError as n:\n                pass\n            x = 1\n        except KeyboardInterrupt:\n            print('interrupted')\n        try:\n            raise TypeError('t')\n        except TypeError as e:\n            print(repr(e.__context__))\nf()\n";
+        for torture in [false, true] {
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            if torture {
+                r.torture();
+            }
+            r.load_program(src).unwrap();
+            for c in b"run()\r" {
+                r.press(*c);
+            }
+            // the first POP_EXCEPT run is the inner clause's way out; the
+            // next jump is its JUMP out: Ctrl-C there
+            let (pe, oj) = (sym("op_pop_except"), sym("op_jump"));
+            let (mut armed, mut pressed) = (false, false);
+            for _ in 0..2_000_000_000u64 {
+                let pc = (r.m.cpu.pbr as u32) << 16 | r.m.cpu.pc as u32;
+                if pc == pe {
+                    armed = true;
+                }
+                if armed && pc == oj {
+                    r.press(3);
+                    pressed = true;
+                    break;
+                }
+                r.m.cpu.step(&mut r.m.sys);
+            }
+            assert!(pressed, "never reached the clause's way out (torture {torture})");
+            r.frames(if torture { 6000 } else { 300 });
+            assert_eq!(r.exec("0", 6000).unwrap().text, "interrupted\nValueError('outer')\n>>> 0\n", "torture {torture}");
+        }
+    }
+
+    /// T7b U10a-0 (mailbox #63, #64): `return v` inside `except E as e`, with
+    /// a raise in the name's clear (a MemoryError at its STORE_GLOBAL, put
+    /// there by the test): the clause's cleanup gives back the handler's
+    /// own saved state, not v. Before, the clear ran after the POP_EXCEPT,
+    /// so the cleanup took v (any object) for the state to put back.
+    #[test]
+    fn a_raise_in_an_as_names_clear_after_a_return_keeps_the_state() {
+        let src = "e = 'start'\ndef f():\n    global e\n    try:\n        raise ValueError('outer')\n    except ValueError:\n        try:\n            try:\n                raise KeyError('inner')\n            except KeyError as e:\n                return 'value'\n        except MemoryError:\n            print('no memory')\n        try:\n            raise TypeError('t')\n        except TypeError as t:\n            print(repr(t.__context__))\nf()\n";
+        for torture in [false, true] {
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            if torture {
+                r.torture();
+            }
+            r.load_program(src).unwrap();
+            for c in b"run()\r" {
+                r.press(*c);
+            }
+            // the first STORE_GLOBAL of None is the clear's: a MemoryError there
+            let dp = crate::rom::TS_DP as u32;
+            let rd32 = |r: &mut crate::threadsnake::Repl, a: u32| (0..4).map(|i| (crate::cpu::Bus::read(&mut r.m.sys, a + i) as u32) << (8 * i)).sum::<u32>();
+            let og = sym("op_store_global");
+            let mut hit = false;
+            for _ in 0..2_000_000_000u64 {
+                let pc = (r.m.cpu.pbr as u32) << 16 | r.m.cpu.pc as u32;
+                if pc == og {
+                    let sp = rd32(&mut r, dp + sym("vm_sp"));
+                    if rd32(&mut r, sp - 4) == 4 {
+                        let mem = rd32(&mut r, sym("ex_mem"));
+                        for i in 0..4 {
+                            crate::cpu::Bus::write(&mut r.m.sys, dp + sym("r0") + i, (mem >> (8 * i)) as u8);
+                        }
+                        let to = sym("ex_raise_l");
+                        (r.m.cpu.pbr, r.m.cpu.pc) = ((to >> 16) as u8, to as u16);
+                        hit = true;
+                        break;
+                    }
+                }
+                r.m.cpu.step(&mut r.m.sys);
+            }
+            assert!(hit, "never reached the clear (torture {torture})");
+            r.frames(if torture { 6000 } else { 300 });
+            assert_eq!(r.exec("0", 6000).unwrap().text, "no memory\nValueError('outer')\n>>> 0\n", "torture {torture}");
+        }
+    }
+
     /// Ctrl-C reaches a long native loop too (a builtin stepping a big
     /// iterable), not only the VM's jumps and calls; it is never lost.
     #[test]

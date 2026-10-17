@@ -197,7 +197,7 @@ vm_push:
 
 ; Ctrl-C stops the program (KeyboardInterrupt): from the keyboard, or
 ; from the head of the type-ahead queue (how the Pythia agent stops a
-; runaway program). Polled at every jump and call, so every loop and
+; runaway program). Polled at every jump (where it lands) and call, so every loop and
 ; every recursion passes here, and in every native loop that can run
 ; long (a builtin over a big iterable). Any other key is left for KEYIN.
 ; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
@@ -804,13 +804,18 @@ op_not:
         stz r0+2
         jmp vm_push_r0_1
 
+; A jump polls Ctrl-C where it lands (T7b U10a, mailbox #63): the raise
+; is the target's, in its tries, with the stack the jump left. Before
+; the jump it would be the jump's, in the tries it is leaving (an except
+; clause's way out, after its POP_EXCEPT: its cleanup would take a cell
+; already popped for the state to give back). The verifier models it so.
 op_jump:
-        jsr vm_poll
         ldy #1
         lda [vm_ip],y
         clc
         adc vm_bc
         sta vm_ip
+        jsr vm_poll
         jmp vm_next
 
 op_pop_jump_if_false:
