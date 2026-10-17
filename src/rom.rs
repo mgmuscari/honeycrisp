@@ -3976,4 +3976,194 @@ mod tests {
         assert!(r.m.sys.iwm.drives35[0].disk.is_some());
         assert_eq!(r.disks_unchanged(), Ok(()));
     }
+
+    // ---- T7a U3: a sector read --------------------------------------------
+
+    /// Seek drive 1 to `t` (in a session, motor on) and read sector `s`
+    /// of `side`: (A, carry, the 512 bytes at PD_BUF, the frames it took).
+    fn sn_read(r: &mut crate::threadsnake::Repl, t: u16, side: u16, s: u16) -> (u16, bool, Vec<u8>, u64) {
+        assert_eq!(sn_seek(r, t).0, 0, "seek {t}");
+        let f0 = r.m.sys.frame;
+        let (a, c) = sn(r, "sn_rdsec_l", s | side << 8);
+        let f = r.m.sys.frame - f0;
+        let buf = (0..512).map(|i| crate::cpu::Bus::read(&mut r.m.sys, 0x00_6C00 + i)).collect();
+        (a, c, buf, f)
+    }
+
+    fn sn_session(img: &[u8]) -> crate::threadsnake::Repl {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.insert_disk_at(0, img).unwrap();
+        r.m.sys.iwm.disk_log = Some(Vec::new());
+        sn(&mut r, "sn_begin_l", 0);
+        sn(&mut r, "sn_cmd_l", sym("SN_MON") as u16);
+        r
+    }
+
+    #[test]
+    fn sony_reads_a_sector_of_every_zone_byte_for_byte() {
+        let mut img = img800();
+        for (i, b) in img.iter_mut().enumerate() {
+            if i % 512 >= 2 { *b = (i * 7 + i / 512 * 13) as u8; }
+        }
+        let mut r = sn_session(&img);
+        let mut worst = 0;
+        for t in [0u16, 15, 16, 31, 32, 47, 48, 63, 64, 79] {
+            let n = crate::drive35::sectors_on(t as usize);
+            for side in 0..2 {
+                for s in [0, n / 2, n - 1] {
+                    let (a, c, buf, f) = sn_read(&mut r, t, side, s as u16);
+                    assert_eq!((a, c), (0, false), "t{t} side{side} s{s}");
+                    let block = crate::drive35::first_block(t as usize) + side as usize * n + s;
+                    assert!(buf == img[block * 512..block * 512 + 512], "t{t} side{side} s{s}: block {block}");
+                    worst = worst.max(f);
+                }
+            }
+        }
+        // (one revolution is 143 ms on track 0, 9 frames: a sector comes
+        // within one, and the seek's own time is outside this count)
+        assert!(worst <= 10, "a sector within a revolution: {worst} frames");
+        sn(&mut r, "sn_end_l", 0);
+        all_enabled(&r);
+        assert_eq!(r.disks_unchanged(), Ok(()));
+    }
+
+    #[test]
+    fn sony_read_failures_are_bounded_and_write_nothing() {
+        let img = img800();
+        // A data field whose checksum fails, every time: $27 within the
+        // read's budget.
+        let mut r = sn_session(&img);
+        let tr = &mut r.m.sys.iwm.drives35[0].disk.as_mut().unwrap().tracks[0];
+        let at = (0..tr.len() - 4).find(|&i| tr[i..i + 4] == [0xD5, 0xAA, 0xAD, crate::iwm::GCR62[3]]).unwrap();
+        tr[at + 4 + 100] = if tr[at + 4 + 100] == 0x96 { 0x97 } else { 0x96 };
+        let (a, c, _, f) = sn_read(&mut r, 0, 0, 3);
+        assert_eq!((a, c), (0x27, true), "a bad checksum");
+        assert!(f <= 60, "gives up within a second: {f} frames");
+        let (a, c, buf, _) = sn_read(&mut r, 0, 0, 4);
+        assert_eq!((a, c), (0, false), "its neighbour reads");
+        assert_eq!(buf[..2], [4, 0]);
+        // No such sector (8 on track 79): $27, bounded.
+        let (a, c, _, f) = sn_read(&mut r, 79, 0, 8);
+        assert_eq!((a, c), (0x27, true), "sector 8 of a zone of 8");
+        assert!(f <= 60, "{f} frames");
+        // The head on another track than the ROM thinks: $27, and the
+        // place no longer trusted.
+        r.m.sys.iwm.drives35[0].track = 5;
+        let (a, c) = sn(&mut r, "sn_rdsec_l", 0);
+        assert_eq!((a, c), (0x27, true), "a wrong track");
+        assert_eq!(crate::cpu::Bus::read(&mut r.m.sys, sym("sn_trk")), 0xFF);
+        let (a, c, buf, _) = sn_read(&mut r, 79, 1, 7);
+        assert_eq!((a, c), (0, false), "found again after a recal");
+        let block = crate::drive35::first_block(79) + 8 + 7;
+        assert_eq!(buf[..2], [block as u8, (block >> 8) as u8]);
+        sn(&mut r, "sn_end_l", 0);
+        all_enabled(&r);
+        assert_eq!(r.m.sys.iwm.nibbles_written, 0);
+        // The motor never started: $27 at once (MOTORON read first), and
+        // no disk in the drive: $28 at once (CSTIN), as T6a's "no disk".
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.insert_disk_at(0, &img).unwrap();
+        r.m.sys.iwm.disk_log = Some(Vec::new());
+        sn(&mut r, "sn_begin_l", 0);
+        let (a, c, _, f) = sn_read(&mut r, 0, 0, 0);
+        assert_eq!((a, c), (0x27, true), "no motor");
+        assert!(f <= 1, "{f} frames");
+        sn(&mut r, "sn_end_l", 0);
+        sn(&mut r, "sn_begin_l", 1);
+        sn(&mut r, "sn_cmd_l", sym("SN_MON") as u16);
+        let (a, c) = sn(&mut r, "sn_rdsec_l", 0);
+        assert_eq!((a, c), (0x28, true), "no disk in drive 2");
+        sn(&mut r, "sn_end_l", 0);
+        all_enabled(&r);
+        assert_eq!(r.disks_unchanged(), Ok(()));
+        // A spinning disk with nothing on it (every nibble $FF): the poll
+        // budget ends it.
+        let mut r = sn_session(&img);
+        for tr in r.m.sys.iwm.drives35[0].disk.as_mut().unwrap().tracks.iter_mut() {
+            tr.fill(0xFF);
+        }
+        let (a, c, _, f) = sn_read(&mut r, 0, 0, 0);
+        assert_eq!((a, c), (0x27, true), "unformatted");
+        assert!(f <= 60, "unformatted: {f} frames");
+        eprintln!("unformatted: {f} frames");
+        sn(&mut r, "sn_end_l", 0);
+        assert_eq!(r.m.sys.iwm.nibbles_written, 0);
+    }
+
+    /// sn_rdts(track | side << 7 | sector << 8) called while it says busy:
+    /// (A, carry, calls).
+    fn sn_rdts(r: &mut crate::threadsnake::Repl, t: u16, side: u16, s: u16) -> (u16, bool, u32) {
+        for calls in 1..=60 {
+            let (a, c) = sn(r, "sn_rdts_l", t | side << 7 | s << 8);
+            if !(c && a == 1) {
+                return (a, c, calls);
+            }
+        }
+        panic!("sn_rdts never finished");
+    }
+
+    fn dirtn(r: &crate::threadsnake::Repl) -> Vec<bool> {
+        strobes(r).iter().filter_map(|e| match *e {
+            DiskEvent::Strobe { ca, sel: false, .. } if ca & 0b011 == 0 => Some(ca & 0b100 != 0),
+            _ => None,
+        }).collect()
+    }
+
+    #[test]
+    fn sony_a_stale_place_is_found_by_the_address_field_and_one_recal() {
+        // Lead #23, the verifier's #24 case: the ROM thinks track 10; a
+        // program stepped the head to 40. A read of track 60 seeks 50 in
+        // (to 79, the last track), sees track 79 in the address field,
+        // forgets the place, recalibrates once and lands.
+        let img = img800();
+        let mut r = sn_session(&img);
+        assert_eq!(sn_seek(&mut r, 10).0, 0);
+        r.m.sys.iwm.drives35[0].track = 40;
+        let before = strobes(&r).len();
+        let (a, c, _) = sn_rdts(&mut r, 60, 0, 3);
+        assert_eq!((a, c), (0, false));
+        let block = crate::drive35::first_block(60) + 3;
+        let got: Vec<u8> = (0..2).map(|i| crate::cpu::Bus::read(&mut r.m.sys, 0x00_6C00 + i)).collect();
+        assert_eq!(got, [block as u8, (block >> 8) as u8]);
+        assert_eq!(r.m.sys.iwm.drives35[0].track, 60);
+        let steps = strobes(&r)[before..].iter().filter(|e| matches!(e, DiskEvent::Strobe { ca: 0b001, .. })).count();
+        assert_eq!(steps, 50 + 79 + 60, "50 in, a recal of 79, 60 in");
+        // DIRTN out only for a recal (the seek re-sends its direction
+        // each yielding call): exactly one, after the seek to 10's.
+        let outs = dirtn(&r).iter().filter(|&&o| o).count();
+        assert_eq!(outs, 2, "the cold start's recal, then the one for the stale place");
+        sn(&mut r, "sn_end_l", 0);
+        all_enabled(&r);
+        assert_eq!(r.disks_unchanged(), Ok(()));
+    }
+
+    #[test]
+    fn sony_a_second_mismatch_is_an_error() {
+        // Track 60's address fields all say 61 (checksums right): the
+        // read recalibrates once, finds 61 again, and gives up, $27.
+        let img = img800();
+        let mut r = sn_session(&img);
+        let tr = &mut r.m.sys.iwm.drives35[0].disk.as_mut().unwrap().tracks[120];
+        let g = crate::iwm::GCR62;
+        let inv = |n: u8| g.iter().position(|&x| x == n).unwrap() as u8;
+        let mut n = 0;
+        for i in 0..tr.len() - 8 {
+            if tr[i..i + 3] == [0xD5, 0xAA, 0x96] {
+                let v: Vec<u8> = (3..8).map(|k| inv(tr[i + k])).collect();
+                let t = 61u8 & 0x3F;
+                tr[i + 3] = g[t as usize];
+                tr[i + 7] = g[(t ^ v[1] ^ v[2] ^ v[3]) as usize];
+                n += 1;
+            }
+        }
+        assert_eq!(n, 9, "track 60: 9 sectors");
+        let (a, c, _) = sn_rdts(&mut r, 60, 0, 3);
+        assert_eq!((a, c), (0x27, true));
+        let outs = dirtn(&r).iter().filter(|&&o| o).count();
+        assert_eq!(outs, 2, "the cold start's recal, then exactly one more");
+        assert_eq!(crate::cpu::Bus::read(&mut r.m.sys, sym("sn_trk")), 0xFF, "the place not known after");
+        sn(&mut r, "sn_end_l", 0);
+        all_enabled(&r);
+        assert_eq!(r.m.sys.iwm.nibbles_written, 0);
+    }
 }

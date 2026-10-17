@@ -4343,6 +4343,54 @@ in bank `$03` (`sn_trk` per drive, `$030240`, beside prodos.s's).
   the 3.5" drive. Without the store, the boot never finishes
   (mutation-checked).
 
+**U3, as built.** `sn_rdsec(sector | side << 8)` in sony.s reads a
+sector of the track under the session drive's head into `PD_BUF`
+(`$00:6C00`), the place rdblk's blocks go. Its buffers are in bank
+`$03`'s free run between the name lines and the lexer (`$032000`, with
+asserts both sides).
+- **First, the status:** no disk (CSTIN) is `$28` at once, as T6a's
+  "no disk"; a motor that isn't running is `$27` at once.
+- **The address search** decodes as it goes (D5 AA 96), taking the
+  field's five nibbles raw in a tight loop and translating after. A
+  first version translated each nibble as it came and missed nibbles at
+  16 us each, which the byte-for-byte pin caught. A field whose XOR
+  fails is skipped. A field of another track or side makes the place
+  unknown, and `sn_rdsec` returns `$27` with that flagged.
+- **`sn_rdts(track | side << 7 | sector << 8)`** is the read a block
+  layer calls (lead #23): it seeks, then reads. It is called again
+  while it says busy (A = 1): a seek's yield, or its one retry. On a
+  wrong track or side it returns busy once, and the next call
+  recalibrates (the place is unknown), seeks and reads again. A second
+  mismatch is `$27`. The request is remembered by its value; a new value,
+  or a new session, starts a fresh one. Pins: the verifier's case (the
+  ROM at 10, the head stepped to 40, a read of track 60: 50 steps in to
+  79, one recal of 79, 60 in, the right block); and a track whose
+  address fields all say 61 (one recal, then `$27`, the place unknown).
+- **The data field:** the mark within 1,024 polls, then 704 nibbles raw,
+  then the translation and the decode. The decode is the model's
+  three-checksum arithmetic as an 8-bit `adc` chain; the carry from the
+  c2 add feeds the c1 add (a `cpx` there broke it first, also caught by
+  the pin). The 12 tag bytes stay in `sn_dat`.
+- **The raw loop's cycles:** 21 a nibble when one is waiting: `lda` long
+  5 (one of them the slow `$C0EC` read), `bmi` 3, `sta` long,X 5, `inx`
+  2, `cpx` 3, `bne` 3. Each poll that finds no nibble costs 12 more (one
+  slow). At 2.8 MHz with the I/O cycle at 1 MHz plus up to one cycle of
+  sync, that is 8.0-8.9 us a nibble, and 4.8-5.8 us an extra poll,
+  against 16 us a nibble: a read lags its nibble by one poll at most.
+- **Budgets:** 36 address fields (3 turns of a 12-sector track), 4 bad
+  checksums, and 65,536 polls for the whole search. Measured: a disk
+  with nothing readable gives up in 43 frames; a bad checksum, or a
+  sector that isn't there, within 60.
+- **Pins:** sectors 0, middle and last of the first and last track of
+  every zone, both sides, byte for byte. A bad data field's checksum
+  ($27, bounded; its neighbour still reads). Sector 8 on an 8-sector
+  track. A wrong track ($27, the place unknown, then found again after
+  a recal). No motor, no disk, and an unformatted disk. All with the
+  enable on and the disk unchanged.
+- **Lead #19, in this commit:** a read of `$C031` returns bits 0-5 as 0,
+  and reset clears it (`System::reset`), per the Hardware Reference
+  ch. 7; pinned in system.rs.
+
 #### T7b: writing, save(), and the compiled cache
 
 | Unit | Builds | RED pin |
