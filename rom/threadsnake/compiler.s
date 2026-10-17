@@ -5272,6 +5272,7 @@ cp_unit_pop:
 ; bytecode). Returns p0 = the code object.
 ; Entry A16 I16; exit A16 I16. A, X, Y, p1, p2 clobbered.
 cp_finish:
+        jsr cp_jumpback         ; (closures.s)
         jsr cp_genret           ; (closures.s)
         lda #$0000              ; (a module has no cells or free names, or
         sta f:cp_nf             ; parameters)

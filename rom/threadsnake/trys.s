@@ -18,7 +18,7 @@
 ;   X:  PUSH_EXC                [prev e]                [CLEANUP -> C]
 ;       DUP_TOP <E> EXC_MATCH POP_JUMP_IF_FALSE n1
 ;       STORE n  H1             [CLEANUP -> CN, depth d+1]
-;       POP_EXCEPT 0  n = None; del n  JUMP end
+;       n = None; del n  POP_EXCEPT 0  JUMP end   (U10a-0: the clear first)
 ;   CN: n = None; del n  JUMP C
 ;   n1: POP_TOP  H2  POP_EXCEPT 0  JUMP end
 ;       (no bare except: RERAISE)
@@ -355,6 +355,7 @@ cp_calllike:
         .byte 0, 0, 0, 0        ; LOAD_NAME .. LOAD_CLASSDEREF
         .byte 1, 1, 0           ; BEFORE_WITH, WITH_EXIT, NOP
         .byte 0, 0, 0           ; CONVERT, FORMAT, BUILD_STRING (T5 U4)
+        .byte 0                 ; JUMP_BACKWARD (U10a-0b)
         .assert * - cp_calllike = OP_COUNT, "an opcode without its call-like flag"
         .assert OP_CALL = 17 && OP_SEND = 59 && OP_STAR_EXTEND = 50, "cp_calllike's order"
 

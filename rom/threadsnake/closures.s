@@ -33,6 +33,7 @@ op_len: .byte 3, 3, 3, 3, 3, 1, 1, 1, 1, OPL_BIN ; LOAD_CONST .. BINARY
         .byte 3, 3, 3, 3                     ; LOAD_NAME .. LOAD_CLASSDEREF
         .byte OPL_WITH, OPL_WITH, 1          ; BEFORE_WITH, WITH_EXIT, NOP
         .byte 2, 2, 3                        ; CONVERT, FORMAT, BUILD_STRING (T5)
+        .byte 3                              ; JUMP_BACKWARD (U10a-0b)
         .assert * - op_len = OP_COUNT, "an opcode without its length"
         .assert OP_CALL = 17 && OP_CALL_KW = 41 && OP_CALL_METHOD = 42 && OP_CALL_METHOD_KW = 43 && OP_CALL_EX = 49, "op_len's calls (OPL_CALL: FRK_INIT's)"
         .assert OP_LOAD_METHOD = 40 && OP_STORE_ATTR = 44 && OP_DELETE_ATTR = 45, "op_len's attribute ops (OPL_ATTR: FRK_PROPM's, FRK_DROPA's)"
@@ -41,6 +42,41 @@ op_len: .byte 3, 3, 3, 3, 3, 1, 1, 1, 1, OPL_BIN ; LOAD_CONST .. BINARY
         .assert OP_BUILD_MAP = 34 && OP_BUILD_SET = 35 && OP_SET_ADD = 37 && OP_MAP_ADD = 38, "op_len's displays, comprehension adds (OPL_BUILD, OPL_ADDC: dn_redirect's <hmap>, U14b)"
         .assert OP_NOT = 12 && OP_POP_JUMP_IF_FALSE = 14 && OP_JUMP_IF_FALSE_OR_POP = 15 && OP_JUMP_IF_TRUE_OR_POP = 16, "op_len's truth ops (OPL_NOT, OPL_JUMP: FRK_TR*1's, FRK_TR*3's, #47.2)"
         .assert OP_BEFORE_WITH = 74 && OP_WITH_EXIT = 75, "op_len's with ops (OPL_WITH: FRK_WEXIT's, U16)"
+
+; A JUMP that goes back (to itself or before) becomes JUMP_BACKWARD
+; (cp_finish, U10a-0b #77), every jump being patched by then: a loop's
+; back edge polls Ctrl-C, a forward JUMP never does.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+cp_jumpback:
+        ldy cu_code0
+@w:     cpy cu_code
+        bcs @x
+        tyx
+        lda f:cp_code & $FF0000,x
+        and #$00FF
+        cmp #OP_JUMP
+        bne @len
+        tya                     ; its offset in the unit
+        sec
+        sbc cu_code0
+        cmp f:(cp_code & $FF0000)+1,x ; (carry: the target is at or before it)
+        lda #OP_JUMP
+        bcc @len
+        M8
+        lda #OP_JUMP_BACKWARD
+        sta f:cp_code & $FF0000,x
+        M16
+        lda #OP_JUMP
+@len:   tax
+        lda op_len,x
+        and #$00FF
+        sta cp_t
+        tya
+        clc
+        adc cp_t
+        tay
+        bra @w
+@x:     rts
 
 ; A generator function's RETURNs become GENRETs (cp_finish): its code
 ; is known to be one only once a yield has been read.

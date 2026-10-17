@@ -820,7 +820,7 @@ CO_CONSTS  = 36             ; then: the constants (4 bytes each), the
                             ; local names (2), the qualname's (2), the free
                             ; variables (4), the cells (2), the bytecode,
                             ; the line table, the exception table
-TS_BC_VERSION = 8
+TS_BC_VERSION = 9
 ; a LOAD_GLOBAL's or STORE_GLOBAL's slot (T6a U3b): its operand is the
 ; slot's offset in the code object (modules.s, compiler.s cp_gslots)
 GS_EPOCH   = 0              ; gl_epoch when it was filled (0: never)
@@ -1312,7 +1312,7 @@ OP_BINARY  = 9              ; u8 B_*
 OP_NEG     = 10
 OP_POS     = 11
 OP_NOT     = 12
-OP_JUMP    = 13             ; u16 bytecode offset
+OP_JUMP    = 13             ; u16 bytecode offset, forward (U10a-0b: never polls)
 OP_POP_JUMP_IF_FALSE = 14   ; u16
 OP_JUMP_IF_FALSE_OR_POP = 15 ; u16
 OP_JUMP_IF_TRUE_OR_POP = 16 ; u16
@@ -1394,7 +1394,11 @@ OP_CONVERT = 77             ; u8 's' 'r' 'a': [v] -> [str(v), repr(v) or
 OP_FORMAT  = 78             ; u8 0: [v] -> [format(v)]; 1: [v spec] ->
                             ; [format(v, spec)]
 OP_BUILD_STRING = 79        ; u16 n: [s1 .. sn] -> [s1 + ... + sn] (strs)
-OP_COUNT   = 80
+OP_JUMP_BACKWARD = 80       ; u16 bytecode offset, at or before it: a loop's
+                            ; back edge, which polls Ctrl-C where it lands
+                            ; (T7b U10a-0b, #77; cp_finish makes a JUMP that
+                            ; goes back one)
+OP_COUNT   = 81
 FW_NORMAL  = 0              ; OP_FINALLY: [] -> [prev None False]
 FW_EXC     = 1              ; [e] -> [prev e True], e being handled
 FW_RETURN  = 2              ; [v] -> [prev v stub]

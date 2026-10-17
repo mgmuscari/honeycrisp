@@ -1262,7 +1262,7 @@ co_line:
 gen_throw_in:
         lda [vm_ip]
         and #$00FF
-        cmp #OP_JUMP
+        cmp #OP_JUMP_BACKWARD   ; (U10a-0b: the jump back is one)
         bne @here
         ldy #1
         lda [vm_ip],y

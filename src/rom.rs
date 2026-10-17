@@ -3259,7 +3259,7 @@ mod tests {
     /// `n = None` left there.
     #[test]
     fn ctrl_c_at_an_except_clauses_exit_keeps_the_outer_handlers_state() {
-        let src = "def f():\n    try:\n        raise ValueError('outer')\n    except ValueError:\n        try:\n            try:\n                raise KeyError('inner')\n            except KeyError as n:\n                pass\n            x = 1\n        except KeyboardInterrupt:\n            print('interrupted')\n        try:\n            raise TypeError('t')\n        except TypeError as e:\n            print(repr(e.__context__))\nf()\n";
+        let src = "def h():\n    pass\ndef f():\n    try:\n        raise ValueError('outer')\n    except ValueError:\n        try:\n            try:\n                raise KeyError('inner')\n            except KeyError as n:\n                pass\n            h()\n        except KeyboardInterrupt:\n            print('interrupted')\n        try:\n            raise TypeError('t')\n        except TypeError as e:\n            print(repr(e.__context__))\nf()\n";
         for torture in [false, true] {
             let mut r = crate::threadsnake::Repl::boot().unwrap();
             if torture {
@@ -3270,8 +3270,9 @@ mod tests {
                 r.press(*c);
             }
             // the first POP_EXCEPT run is the inner clause's way out; the
-            // next jump is its JUMP out: Ctrl-C there
-            let (pe, oj) = (sym("op_pop_except"), sym("op_jump"));
+            // next jump is its JUMP out: Ctrl-C there. (U10a-0b: a forward
+            // jump doesn't take it; h()'s call does, inside the try.)
+            let (pe, oj) = (sym("op_pop_except"), sym("op_jump_forward"));
             let (mut armed, mut pressed) = (false, false);
             for _ in 0..2_000_000_000u64 {
                 let pc = (r.m.cpu.pbr as u32) << 16 | r.m.cpu.pc as u32;
@@ -3333,6 +3334,78 @@ mod tests {
             assert!(hit, "never reached the clear (torture {torture})");
             r.frames(if torture { 6000 } else { 300 });
             assert_eq!(r.exec("0", 6000).unwrap().text, "no memory\nValueError('outer')\n>>> 0\n", "torture {torture}");
+        }
+    }
+
+    /// `src` run, with Ctrl-C pressed as the first JUMP onto a FINALLY
+    /// starts (at op_jump_forward's entry: a try body's, or a handler's, way to
+    /// its finally); the output, to the prompt after.
+    fn ctrl_c_at_a_jump_onto_finally(src: &str, torture: bool) -> String {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        if torture {
+            r.torture();
+        }
+        r.load_program(src).unwrap();
+        for c in b"run()\r" {
+            r.press(*c);
+        }
+        let dp = crate::rom::TS_DP as u32;
+        let rd = |r: &mut crate::threadsnake::Repl, a: u32| crate::cpu::Bus::read(&mut r.m.sys, a);
+        let rd16 = |r: &mut crate::threadsnake::Repl, a: u32| rd(r, a) as u32 | (rd(r, a + 1) as u32) << 8;
+        let oj = sym("op_jump_forward");
+        let mut pressed = false;
+        for _ in 0..2_000_000_000u64 {
+            let pc = (r.m.cpu.pbr as u32) << 16 | r.m.cpu.pc as u32;
+            if pc == oj {
+                let ip = rd16(&mut r, dp + sym("vm_ip")) | (rd(&mut r, dp + sym("vm_ip") + 2) as u32) << 16;
+                let bc = rd16(&mut r, dp + sym("vm_bc")) | (rd(&mut r, dp + sym("vm_bc") + 2) as u32) << 16;
+                let t = bc + rd16(&mut r, ip + 1);
+                if rd(&mut r, ip) == 13 && rd(&mut r, t) == 65 {
+                    r.press(3);
+                    pressed = true;
+                    break;
+                }
+            }
+            r.m.cpu.step(&mut r.m.sys);
+        }
+        assert!(pressed, "never reached a jump onto a finally (torture {torture})");
+        r.frames(if torture { 6000 } else { 300 });
+        r.exec("0", 6000).unwrap().text
+    }
+
+    /// T7b U10a-0b (mailbox #68-#71): a Ctrl-C as a try body's last jump
+    /// (an if/else's, a handler's) goes to its `FINALLY normal`: a forward
+    /// jump doesn't poll, so the finally runs, and the KeyboardInterrupt
+    /// comes at the next Python call (h()). At U10a-0, the jump polled
+    /// where it landed, past the end of the finally's region: F never ran.
+    #[test]
+    fn a_ctrl_c_as_a_try_body_ends_still_runs_its_finally() {
+        let tail = "def h():\n    pass\ntry:\n    g(True)\n    h()\nexcept KeyboardInterrupt:\n    print('KI')\nprint('after')\n";
+        let ifelse = "def g(c):\n    try:\n        if c:\n            x = 1\n        else:\n            x = 2\n    finally:\n        print('F ran')\n";
+        let handler = "def g(c):\n    try:\n        raise KeyError('k')\n    except KeyError:\n        x = 1\n    finally:\n        print('F ran')\n";
+        for torture in [false, true] {
+            for g in [ifelse, handler] {
+                let out = ctrl_c_at_a_jump_onto_finally(&format!("{g}{tail}"), torture);
+                assert_eq!(out, "F ran\nKI\nafter\n>>> 0\n", "torture {torture}: {g}");
+            }
+        }
+    }
+
+    /// The same as a `with` body ends: `__exit__` is a Python call, which
+    /// takes the Ctrl-C as it starts (vm_push), before its body runs, as
+    /// CPython 3.12 takes one at a function's start (RESUME). The
+    /// KeyboardInterrupt reaches the caller's handler either way.
+    #[test]
+    fn a_ctrl_c_as_a_with_body_ends_is_taken_at_exits_call() {
+        let w = "class W:\n    def __enter__(self):\n        return self\n    def __exit__(self, t, v, tb):\n        print('exit ran')\n        return False\n";
+        let tail = "try:\n    g(True)\nexcept KeyboardInterrupt:\n    print('KI')\nprint('after')\n";
+        let ifelse = "def g(c):\n    with W():\n        if c:\n            x = 1\n        else:\n            x = 2\n";
+        let handler = "def g(c):\n    with W():\n        try:\n            raise KeyError('k')\n        except KeyError:\n            x = 1\n";
+        for torture in [false, true] {
+            for g in [ifelse, handler] {
+                let out = ctrl_c_at_a_jump_onto_finally(&format!("{w}{g}{tail}"), torture);
+                assert_eq!(out, "KI\nafter\n>>> 0\n", "torture {torture}: {g}");
+            }
         }
     }
 
