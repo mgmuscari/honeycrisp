@@ -112,19 +112,28 @@ impl Repl {
         for (i, &b) in code.iter().enumerate() {
             self.m.sys.write(STUB as u32 + i as u32, b);
         }
+        // The stack: Threadsnake's native one, below the REPL's frames
+        // (the bridge saved its S in br_s, $08F8, on the way into GETLN).
+        // Not page 1: a routine reaching the bridge (rdblk) runs
+        // Palimpsest there from $01FF. br_s is put back after, for the
+        // REPL's way out of GETLN.
+        const BR_S: u32 = 0x00_08F8;
+        let br_s = [self.m.sys.read(BR_S), self.m.sys.read(BR_S + 1)];
         let c = &mut self.m.cpu;
         (c.e, c.p, c.a, c.d, c.pbr, c.dbr, c.pc) = (false, 0x04, a, crate::rom::TS_DP, 0, 0, STUB);
-        c.s = 0x0100 | (c.s & 0xFF);
+        c.s = u16::from_le_bytes(br_s);
+        let mut out = Err(format!("${addr:06X} didn't return within {max} instructions"));
         for _ in 0..max {
             if self.m.cpu.pbr == 0 && self.m.cpu.pc == STUB + 4 {
-                let out = self.m.cpu.clone();
-                self.m.cpu = saved;
-                return Ok(out);
+                out = Ok(self.m.cpu.clone());
+                break;
             }
             self.m.cpu.step(&mut self.m.sys);
         }
+        self.m.sys.write(BR_S, br_s[0]);
+        self.m.sys.write(BR_S + 1, br_s[1]);
         self.m.cpu = saved;
-        Err(format!("${addr:06X} didn't return within {max} instructions"))
+        out
     }
 
     /// The never-write check on every disk inserted (`Iwm::unchanged`:

@@ -79,6 +79,50 @@ and `'data.txt'` are the same file. A volume's name is never part of a
 Threadsnake path, so `'/LIBS/data.txt'` is a folder `LIBS` on the disk,
 not the volume `LIBS`. A folder may share the volume's name, which the
 tool gives after the folder it was made from.
+(T7a amends this for disks in the 3.5" drives; see "Volumes" below. No
+path that worked here changes.)
+
+## Volumes (T7a: the 3.5" drives)
+
+This amends "Paths start at the disk's root" without changing any path
+that worked before.
+
+**The drives.** Three can hold a volume, in this order: slot 6 drive 1
+(5.25"), then the 3.5" drives 1 and 2 (slot 5). Slot 6 drive 2 isn't
+read: a Disk II can't say when its disk was swapped, so a name kept for
+it would go stale.
+
+**The root.** `/` is slot 6 drive 1 when it holds a ProDOS disk, and
+otherwise the first 3.5" drive that does. It is decided at a reset's
+first disk lookup and kept until the next reset. With no 5.25" disk,
+the Disk II's give-up (about 3 seconds) is paid at that first lookup
+only. While no volume is online at all, nothing is kept, so a disk put
+in after a failed `open()` is read without a reset.
+
+**Paths:**
+- A relative path (`'data.txt'`) is the root's.
+- `'/x'` is the root's `x`, as before.
+- `'/VOL/...'` is volume `VOL` when a volume of that name is online and
+  isn't the root. Names compare without regard to case, as ProDOS's do.
+  Otherwise `VOL` is a folder in the root, as before.
+- The root's own name: `'/LIBS/x.py'`, with the root named `LIBS`, is
+  the root's folder `LIBS` if it has one (as before), and otherwise the
+  root itself.
+- Two online volumes with one name: the first in drive order is
+  reachable by that name; the other isn't. ProDOS and GS/OS refuse
+  duplicates too.
+- The ROM never invents a volume or folder name; names come from the
+  disks.
+
+**`sys.path`** starts as `['/']`. When the volumes are first read (a
+reset's first `import` from disk), `'/NAME'` is added for each other
+online volume, in drive order, once each. `import` searches `'/'`
+against the root directly, so a volume can't come before the root.
+
+**Names are kept** for the reset. A 3.5" drive's name is checked each
+time a file is opened, from its status lines (a disk in, a disk
+switched) with its motor off. It is read again (its motor on) only when
+its disk was taken out or changed.
 
 ## A damaged disk
 

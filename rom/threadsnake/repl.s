@@ -71,6 +71,7 @@ ts_init:
         M16
         jsl sn_stop_l           ; (the 3.5" drives' motors off, by their
                                 ; command: a reset mid-read, T7a U1, #7)
+        jsl vt_reset_l          ; (the volume table: read again, T7a U4)
         lda ts_magic
         cmp #TS_MAGIC
         beq @warm
@@ -818,7 +819,8 @@ ts_clear_native:
         cmp #PD_ON
         bne @motor
         jsl BR_PDOFF
-@motor: lda f:tn_on             ; (a tone sounding: its oscillator halted,
+@motor: jsl sn_close_l          ; (a 3.5" session's, the same: T7a U4)
+        lda f:tn_on             ; (a tone sounding: its oscillator halted,
         beq @tone               ; so Ctrl-C, KILL or an error, caught or not,
         jsl ig_tnoff_l          ; leaves silence: T6b U6, mailbox #3)
 @tone:  lda #$0000

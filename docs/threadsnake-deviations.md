@@ -429,6 +429,22 @@ differs:
 - A folder without `__init__.py` isn't a package: importing it, or
   anything in it, is ModuleNotFoundError, where CPython makes it a
   namespace package. Pinned by `tests/threadsnake/libs/nspkg_dev`.
+- **Volumes (T7a).** `'/VOL/...'` reaches another mounted disk by its
+  ProDOS volume name (docs/threadsnake-disks.md, "Volumes"), and
+  `sys.path` gains `'/NAME'` for each other online volume at the first
+  `import` from disk. CPython has no volumes. What follows from the
+  rules:
+  - A package in the root whose name an online volume shares (folder
+    `pkg`, volume `PKG`): `import pkg` loads the root's, but its
+    `__path__` is `['/pkg']`, which names the volume, so `import
+    pkg.mod` loads the volume's `mod`. Pinned by
+    `a_root_package_named_like_a_volume_imports_its_submodule_from_the_volume`
+    (tests/threadsnake_oracle.rs).
+  - Of two online volumes with one name, only the first (in drive order)
+    is reachable by name.
+  - Slot 6 drive 2 isn't read.
+  - A volume taken out keeps its `'/NAME'` in `sys.path`; it then finds
+    nothing (or the root's folder of that name).
 - `sys`, `math` and `string` are built in, Python source in the ROM
   compiled on their first import. `sys` has `modules`, `path` (`['/']`,
   the disk's root) and `version` (`'3.13 (Threadsnake)'`), and nothing

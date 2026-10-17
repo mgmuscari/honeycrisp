@@ -1037,7 +1037,10 @@ bi_findsrc:
         ldy #2
         jsr bi_nargs
         jsl pd_begin_l
-        lda #$0001              ; the first: the motor kept on if it
+        jsl vt_need_l           ; (the volume table, and sys.path's '/NAME'
+        bcs @vols               ; for each other online volume: T7a U4)
+        jsr md_volsync
+@vols:  lda #$0001              ; the first: the motor kept on if it
         sta f:fl_keep           ; isn't there
         jsr bi_arg0
         lda #$0001
@@ -1083,6 +1086,58 @@ bi_findsrc:
         sta [p0],y
         jsr gc_drop
         jmp p0_r0
+
+; sys.path's '/NAME' for each online volume not yet there (prodos.s
+; vt_sync1: not the root, not a name an earlier unit has), appended to
+; the default list (md_path), once a name (T7a U4, #5).
+; Entry A16 I16; exit A16 I16. A, X, Y, p0, p1, p2, t1 clobbered.
+md_volsync:
+@l:     jsl vt_sync1_l
+        cmp #$FFFF
+        beq @x
+        asl a
+        asl a
+        asl a
+        asl a
+        pha                     ; (1,s: its entry's offset)
+        tax
+        lda f:vt_ent,x
+        and #$00FF
+        inc a
+        jsr str_new
+        jsr gc_hold
+        lda #'/'
+        ldy #6
+        M8
+        sta [p0],y
+        M16
+        plx
+        lda f:vt_ent,x
+        and #$00FF
+        pha                     ; (1,s: characters left)
+@c:     iny
+        lda f:vt_ent+1,x
+        M8
+        sta [p0],y
+        M16
+        inx
+        lda 1,s
+        dec a
+        sta 1,s
+        bne @c
+        pla
+        lda p0
+        sta t1
+        lda p0+2
+        sta t1+2
+        lda f:md_path
+        sta p1
+        lda f:md_path+2
+        sta p1+2
+        jsr ls_append
+        jsr gc_drop
+        bra @l
+@x:     rts
 
 ; The motor off unless fl_keep (<findsrc>'s first try, when it isn't
 ; there).

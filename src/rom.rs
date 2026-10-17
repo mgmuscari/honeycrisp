@@ -3675,10 +3675,13 @@ mod tests {
     }
 
     #[test]
-    fn sony_command_table_is_the_readers_five() {
-        // DIRTN in, out; STEP; motor on, off (T7a-0's table).
-        assert_eq!(sn_table(), vec![0x00, 0x08, 0x02, 0x04, 0x0C]);
-        for (name, k) in [("SN_IN", 0), ("SN_OUT", 1), ("SN_STEP", 2), ("SN_MON", 3), ("SN_MOFF", 4)] {
+    fn sony_command_table_is_the_readers_six() {
+        // DIRTN in, out; STEP; motor on, off (T7a-0's table); and U4's
+        // SWITCHED clear (CA2 and SEL high, #26), for the volume table.
+        // Never 110 + CA2 (eject: $0E).
+        assert_eq!(sn_table(), vec![0x00, 0x08, 0x02, 0x04, 0x0C, 0x09]);
+        assert!(!sn_table().contains(&0x0E));
+        for (name, k) in [("SN_IN", 0), ("SN_OUT", 1), ("SN_STEP", 2), ("SN_MON", 3), ("SN_MOFF", 4), ("SN_CLRSW", 5)] {
             assert_eq!(sym(name), k, "{name}");
         }
     }
@@ -3708,7 +3711,7 @@ mod tests {
         assert_eq!(sn(&mut r, "sn_cmd_l", sym("SN_MON") as u16).1, false);
         assert_eq!(stat(&mut r, 0x4), 0, "MOTORON low: running");
         assert!(r.m.sys.iwm.drives35[0].motor_on());
-        assert_eq!(sn(&mut r, "sn_cmd_l", 5).1, true, "an index past the table: refused");
+        assert_eq!(sn(&mut r, "sn_cmd_l", 6).1, true, "an index past the table: refused");
         assert_eq!(sn(&mut r, "sn_cmd_l", 0xFFFF).1, true);
         sn(&mut r, "sn_end_l", 0);
         assert!(!r.m.sys.iwm.drives35[0].motor_on(), "the drive's own motor off at the end");
@@ -3756,10 +3759,14 @@ mod tests {
 
     #[test]
     fn slot_6_after_a_3_5_session_strobes_no_3_5_command() {
-        // Reviewer #3, lead #5: a 3.5" session, then a slot 6 read (its
-        // recal and seeks drive the phase lines): not one strobe reaches
-        // a 3.5" drive, and neither disk changes. And with $C031's 3.5"
-        // select left set by a program, rdblk clears it first.
+        // Reviewer #3, lead #5: a 3.5" session, then slot 6 reads (their
+        // recal and seeks drive the phase lines): no phase access becomes a
+        // 3.5" command, and neither disk changes. And with $C031's 3.5"
+        // select left set by a program, rdblk clears it first. Since U4,
+        // a disk session reads the 3.5" drives' status (the volume table,
+        // a session of its own ended by its motor-off), so the strobes a
+        // read may make are those: never DIRTN, STEP or eject, the ones
+        // a stepper's phases would make.
         use crate::prodos::{build, Node, BLOCKS_140K};
         let five = build(&[Node::File("data.txt".into(), b"hello\n".to_vec())], "FIVE", BLOCKS_140K).unwrap();
         let img = img800();
@@ -3771,13 +3778,17 @@ mod tests {
             sn(&mut r, "sn_begin_l", 0);
             sn(&mut r, "sn_cmd_l", sym("SN_MON") as u16);
             sn(&mut r, "sn_end_l", 0);
+            let out = r.exec("print(open('data.txt').read(), end='')", 4000).unwrap();
+            assert_eq!(out.text, "hello\n", "{poke}: the first read (the volume table)");
             let before = strobes(&r).len();
             if !poke.is_empty() {
                 r.exec(poke, 100).unwrap();
             }
             let out = r.exec("print(open('data.txt').read(), end='')", 4000).unwrap();
             assert_eq!(out.text, "hello\n", "{poke}");
-            assert_eq!(strobes(&r).len(), before, "{poke}: no 3.5\" command from slot 6's read: {:?}", &strobes(&r)[before..]);
+            let moff = |e: &DiskEvent| matches!(e, DiskEvent::Strobe { ca: 0b110, sel: false, .. });
+            let after = strobes(&r)[before..].to_vec();
+            assert!(after.iter().all(moff), "{poke}: only the status scan's motor-offs: {after:?}");
             assert!(r.m.sys.iwm.drives35[0].disk.is_some(), "{poke}: not ejected");
             all_enabled(&r);
             assert_eq!(r.disks_unchanged(), Ok(()), "{poke}");
@@ -4165,5 +4176,53 @@ mod tests {
         sn(&mut r, "sn_end_l", 0);
         all_enabled(&r);
         assert_eq!(r.m.sys.iwm.nibbles_written, 0);
+    }
+
+    // ---- T7a U4: the block call, by unit ----------------------------------
+
+    /// pd_blk with the lookup's unit `unit` (0: slot 6 drive 1; 1, 2: the
+    /// 3.5" drives): (A, carry, PD_BUF's first two bytes).
+    fn pd_blk(r: &mut crate::threadsnake::Repl, unit: u8, block: u16) -> (u16, bool, [u8; 2]) {
+        crate::cpu::Bus::write(&mut r.m.sys, sym("pd_unit"), unit);
+        crate::cpu::Bus::write(&mut r.m.sys, sym("pd_unit") + 1, 0);
+        let (a, c) = sn(r, "pd_blk_l", block);
+        let b = [crate::cpu::Bus::read(&mut r.m.sys, 0x00_6C00), crate::cpu::Bus::read(&mut r.m.sys, 0x00_6C01)];
+        (a, c, b)
+    }
+
+    fn modes(r: &crate::threadsnake::Repl) -> Vec<u8> {
+        r.m.sys.iwm.disk_log.as_deref().unwrap().iter().filter_map(|e| match *e { DiskEvent::Mode(m) => Some(m), _ => None }).collect()
+    }
+
+    #[test]
+    fn pd_blk_reads_by_unit_one_drive_session_at_a_time() {
+        // #4, #12: the block call takes the unit; a 3.5" read ends a 5.25"
+        // session first and the other way round, so neither reads with the
+        // other's mode or enable. In one session: 5.25", 3.5", 5.25", 3.5"
+        // drive 2, past the end.
+        use crate::prodos::{build, Node, BLOCKS_140K};
+        let mut five = build(&[Node::File("a.txt".into(), b"a\n".to_vec())], "FIVE", BLOCKS_140K).unwrap();
+        five[3 * 512] = 0x33;
+        five[3 * 512 + 1] = 0x55;
+        let three = img800();
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.insert_disk_at(0, &five).unwrap();
+        r.insert_disk_at(0, &three).unwrap();
+        r.insert_disk_at(1, &three).unwrap();
+        r.m.sys.iwm.disk_log = Some(Vec::new());
+        sn(&mut r, "pd_begin_l", 0);
+        assert_eq!(pd_blk(&mut r, 0, 3), (0, false, [0x33, 0x55]), "5.25\" block 3");
+        assert_eq!(pd_blk(&mut r, 1, 1234), (0, false, [1234 % 256, 1234 / 256].map(|b| b as u8)), "3.5\" block 1234");
+        assert_eq!(crate::cpu::Bus::read(&mut r.m.sys, 0x00_6A1A), 0, "the 5.25\" session ended (pd_on)");
+        assert_eq!(pd_blk(&mut r, 0, 3), (0, false, [0x33, 0x55]), "5.25\" again");
+        assert_eq!(pd_blk(&mut r, 2, 1599), (0, false, [1599 % 256, 1599 / 256].map(|b| b as u8)), "3.5\" drive 2, the last block");
+        assert_eq!(pd_blk(&mut r, 1, 1600).0, 0x2D, "past an 800K disk");
+        assert_eq!(pd_blk(&mut r, 2, 0), (0, false, [0, 0]));
+        sn(&mut r, "pd_done_l", 0);
+        assert_eq!(modes(&r), [0x04, 0x00, 0x0F, 0x00, 0x04, 0x00, 0x0F, 0x00], "each drive's mode before its reads, and back");
+        assert!(!r.m.sys.iwm.motor_on() && !r.m.sys.iwm.drives35[0].motor_on() && !r.m.sys.iwm.drives35[1].motor_on(), "every motor off");
+        assert!(!r.m.sys.iwm.sel35);
+        all_enabled(&r);
+        assert_eq!(r.disks_unchanged(), Ok(()));
     }
 }

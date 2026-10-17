@@ -28,12 +28,15 @@ SN_OUT   = 1                ; DIRTN, CA2 high: out, toward 0
 SN_STEP  = 2                ; STEP, CA2 low: one track
 SN_MON   = 3                ; MOTORON, CA2 low: the motor on
 SN_MOFF  = 4                ; MOTORON, CA2 high: off
+SN_CLRSW = 5                ; the SWITCHED latch cleared (CA2 high, SEL high;
+                            ; T7a U4, #26: the volume table's names)
 ; The status lines sn_stat reads (SENSE, CA2 CA1 CA0 SEL):
 SN_CSTIN = $01              ; low: a disk in place
 SN_STEPS = $02              ; low: a step under way
 SN_WRTPRT = $03             ; low: write-protected
 SN_MOTOR = $04              ; low: the motor running
 SN_TK0   = $05              ; low: the head at track 0
+SN_SWCH  = $06              ; high: the disk was switched (or just put in)
 SN_DRVIN = $0E              ; low: a drive connected
 SN_MODE  = $0F              ; the IWM's mode for a 3.5" drive: latch, async
                             ; handshake, no motor-off timer, 2 us cells
@@ -52,6 +55,9 @@ SN_MPOLL = 1024             ; polls from an address field to its data mark
 SN_HWAIT = 512              ; polls without a nibble in an address field
 SN_NRAW  = 704              ; a data field's nibbles: its sector, then 703
 SN_RWAIT = 8192             ; polls without a nibble in one data field
+SN_BLOCKS = 1600            ; an 800K disk's blocks
+SN_SPINS = 8                ; a session's spin-up: 8 waits of about 50 ms,
+SN_SPINW = 28000            ; each 28,000 turns of a 5-cycle loop at 2.8 MHz
 SN_STOPS = 24               ; sn_mode's wait for the enable to drop: 24 x
                             ; 65,536 looks at the status (the IWM's timer
                             ; holds it one second; this is past that)
@@ -65,7 +71,9 @@ sn_tgt   = $030246          ; and the track wanted
 sn_rqa   = $030248          ; sn_rdts: the request under way ($FFFF: none)
 sn_rmis  = $03024A          ; and its recals left on a wrong address field
 sn_mis   = $03024B          ; sn_rdsec: its $27 was a wrong track or side
-        .assert sn_trk >= fl_keep + 2 && sn_mis + 1 <= cp_imn, "sony.s's state in bank $03"
+sn_on    = $03024C          ; the open session's drive + 1 (0: none), sn_open's
+sn_spin  = $03024D          ; and its spin-up waits still to take
+        .assert sn_trk >= fl_keep + 2 && sn_spin + 1 <= cp_imn, "sony.s's state in bank $03"
 ; A sector's read, in the gap between the name lines and the lexer
 ; (defs.s: gll ends by $032000, lx_tok0 starts at $032A00):
 sn_raw   = $032000          ; the data field's nibbles (SN_NRAW), then values
@@ -94,10 +102,11 @@ sn_try   = $0324DE          ; bad data fields left (word)
         LONG sn_stat_l, sn_stat
         LONG sn_cmd_l, sn_cmd
         LONG sn_stop_l, sn_stop
+        LONG sn_close_l, sn_close
 
-sn_cmds: .byte $00, $08, $02, $04, $0C
+sn_cmds: .byte $00, $08, $02, $04, $0C, $09
 sn_cmds_end:
-        .assert sn_cmds_end - sn_cmds = SN_MOFF + 1, "one entry a command"
+        .assert sn_cmds_end - sn_cmds = SN_CLRSW + 1, "one entry a command"
 
 ; A session with 3.5" drive A (0, 1): the mode (through the guard, with
 ; $C031 = $00), then $C031's select, the drive and the IWM's enable (a
@@ -157,6 +166,119 @@ sn_end:
         lda #$00                ; reads are the IWM's, lead #14)
         jsr sn_mode
         M16
+        lda #$0000              ; (no session: sn_on, sn_spin)
+        sta f:sn_on
+        rts
+
+; The block layer's session with drive A (0, 1): open (sn_begin, the
+; motor on) unless it already is; another drive's ended first. While the
+; motor spins up, A = 1, carry set (busy: one ~50 ms wait a call, so
+; KILL and Ctrl-C get in), SN_SPINS calls. A = 0, carry clear: ready;
+; A = $27, carry set: sn_begin's.
+; Entry A16 I16; exit A16 I16. X, Y clobbered.
+sn_open:
+        pha
+        lda f:sn_on
+        and #$00FF
+        beq @new
+        dec a
+        cmp 1,s
+        beq @same
+        jsr sn_end              ; (another drive's)
+@new:   lda 1,s
+        jsr sn_begin
+        bcs @err
+        lda #SN_MON
+        jsr sn_cmd
+        lda 1,s
+        inc a
+        M8
+        sta f:sn_on
+        lda #SN_SPINS
+        sta f:sn_spin
+        M16
+@same:  pla
+        lda f:sn_spin
+        and #$00FF
+        beq @ready
+        dec a                   ; one wait, then busy
+        M8
+        sta f:sn_spin
+        M16
+        ldx #SN_SPINW
+@w:     dex
+        bne @w
+        lda #$0001
+        sec
+        rts
+@ready: lda #$0000
+        clc
+        rts
+@err:   ply
+        sec
+        rts
+
+; The block layer's session ended, if one is open (pd_done, and
+; ts_clear_native after KILL, Ctrl-C or an error).
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+sn_close:
+        lda f:sn_on
+        and #$00FF
+        beq @x
+        jsr sn_end
+@x:     rts
+
+; A = the sn_rdts request for block A (< SN_BLOCKS) of an 800K disk:
+; track | side << 7 | sector << 8, cylinder-major as ProDOS lays it out
+; (src/drive35.rs first_block): each zone's 16 tracks hold 2 x its
+; sectors a cylinder, side 0's then side 1's.
+; Entry A16 I16; exit A16 I16. X, Y clobbered; sn_tgt used as scratch.
+sn_map:
+        ldx #$0000              ; X: the track; Y: the sectors on it
+        ldy #12
+@zone:  pha                     ; a zone: 32 x Y blocks
+        tya
+        asl a
+        asl a
+        asl a
+        asl a
+        asl a
+        sta f:sn_tgt
+        pla
+        cmp f:sn_tgt
+        bcc @cyl
+        sbc f:sn_tgt
+        pha
+        txa
+        clc
+        adc #16
+        tax
+        pla
+        dey
+        bra @zone
+@cyl:   pha                     ; a cylinder: 2 x Y blocks
+        tya
+        asl a
+        sta f:sn_tgt
+        pla
+        cmp f:sn_tgt
+        bcc @side
+        sbc f:sn_tgt
+        inx
+        bra @cyl
+@side:  phy                     ; (1,s: the sectors on the track)
+        cmp 1,s
+        bcc @s0
+        sbc 1,s                 ; side 1
+        ply
+        xba                     ; (the sector, < 12: to the high byte)
+        ora #$0080
+        bra @trk
+@s0:    ply
+        xba
+@trk:   sta f:sn_tgt
+        txa
+        ora f:sn_tgt
         rts
 
 ; Both drives' motors off (ts_init: a reset mid-read can't leave one
@@ -773,7 +895,7 @@ sn_stat:
 ; LSTRB up and down. Carry set, nothing strobed, for an index past it.
 ; Entry A16 I16; exit A16 I16. A, X clobbered.
 sn_cmd:
-        cmp #SN_MOFF+1
+        cmp #SN_CLRSW+1
         bcs @x
         tax
         M8

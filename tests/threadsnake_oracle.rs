@@ -994,7 +994,10 @@ fn a_leading_slash_is_the_disks_root_and_never_its_volume() {
     assert_eq!(read_on(&img, "/data.txt", 3000), "root\n");
     assert_eq!(read_on(&img, "data.txt", 3000), "root\n");
     assert_eq!(read_on(&img, "/pkg/data.txt", 3000), "inner\n");
-    assert_eq!(read_on(&img, "/PKG/data.txt", 3000), fnf("/PKG/data.txt"), "a volume name is no folder");
+    // T7a U4, lead #27.1: the root's own name reaches the root when it
+    // has no folder of that name (here its folder is pkg, not PKG: the
+    // name map compares byte for byte). This was FileNotFoundError in T6a.
+    assert_eq!(read_on(&img, "/PKG/data.txt", 3000), "root\n", "the root's own name: the root");
     let mut r = Repl::boot().unwrap();
     r.insert_disk(&img).unwrap();
     assert_eq!(r.exec("import pkg.mod; print(pkg.mod.X, pkg.mod.__file__)", 3000).unwrap().text, "pkg.mod /pkg/mod.py\n");
@@ -1143,3 +1146,131 @@ fn ctrl_c_stops_a_cold_recalibration() {
     assert_eq!(r.exec("print(open('data.txt').read(), end='')", 4000).unwrap().text, "KeyboardInterrupt\n>>> hello\n");
     assert_eq!(r.disks_unchanged(), Ok(()), "the disk unchanged");
 }
+
+// ---- T7a U4: volumes ----------------------------------------------------------
+
+fn vol(nodes: &[honeycrisp::prodos::Node], name: &str, big: bool) -> Vec<u8> {
+    use honeycrisp::prodos::{build, BLOCKS_140K, BLOCKS_800K};
+    build(nodes, name, if big { BLOCKS_800K } else { BLOCKS_140K }).unwrap()
+}
+
+fn file(name: &str, text: &str) -> honeycrisp::prodos::Node {
+    honeycrisp::prodos::Node::File(name.into(), text.as_bytes().to_vec())
+}
+
+fn dir(name: &str, nodes: Vec<honeycrisp::prodos::Node>) -> honeycrisp::prodos::Node {
+    honeycrisp::prodos::Node::Dir(name.into(), nodes)
+}
+
+/// A machine with `disks` (drive, image) in, and the disk log on.
+fn with_disks(disks: &[(usize, &[u8])]) -> Repl {
+    let mut r = Repl::boot().unwrap();
+    for &(d, img) in disks {
+        r.insert_disk_at(d, img).unwrap();
+    }
+    r.m.sys.iwm.disk_log = Some(Vec::new());
+    r
+}
+
+fn say(r: &mut Repl, line: &str, budget: u64) -> (String, u64) {
+    let o = r.exec(line, budget).unwrap();
+    (o.text, o.frames)
+}
+
+fn motor_ons(r: &Repl) -> usize {
+    use honeycrisp::iwm::DiskEvent;
+    r.m.sys.iwm.disk_log.as_deref().unwrap().iter().filter(|e| matches!(e, DiskEvent::Strobe { ca: 0b010, sel: false, .. })).count()
+}
+
+/// #5: with no 5.25" disk, '/' is the first online 3.5" volume: relative
+/// paths, '/x' and a module at its root; the empty Disk II's give-up is
+/// paid once a reset.
+#[test]
+fn the_root_falls_back_to_a_3_5_volume() {
+    let three = vol(&[file("data.txt", "three\n"), file("m.py", "X = 'm on three'\n")], "THREE", true);
+    let mut r = with_disks(&[(0, &three)]);
+    let (t, first) = say(&mut r, "print(open('data.txt').read(), end='')", 4000);
+    assert_eq!(t, "three\n");
+    let (t, again) = say(&mut r, "print(open('/data.txt').read(), end='')", 4000);
+    assert_eq!(t, "three\n");
+    eprintln!("no 5.25\" disk: first open {first} frames, then {again}");
+    assert!(again + 200 < first, "the empty Disk II is paid once: {first}, then {again}");
+    assert_eq!(say(&mut r, "import m; print(m.X, m.__file__)", 4000).0, "m on three /m.py\n");
+    assert_eq!(r.disks_unchanged(), Ok(()));
+}
+
+/// #5: '/VOL/...' reaches another volume by name (any case); sys.path
+/// gains '/VOL' when the table is read, so an import finds a module
+/// there; the root keeps first place.
+#[test]
+fn a_volume_is_reached_by_name_and_joins_sys_path() {
+    let five = vol(&[file("data.txt", "five\n"), file("both.py", "W = 'root'\n")], "LIBS", false);
+    let three = vol(&[file("data.txt", "three\n"), file("both.py", "W = 'vol2'\n"), file("only.py", "W = 'only on vol2'\n")], "VOL2", true);
+    let mut r = with_disks(&[(0, &five), (0, &three)]);
+    assert_eq!(say(&mut r, "print(open('/VOL2/data.txt').read(), end='')", 4000).0, "three\n");
+    assert_eq!(say(&mut r, "print(open('/vol2/data.txt').read(), end='')", 4000).0, "three\n", "any case");
+    assert_eq!(say(&mut r, "print(open('data.txt').read(), end='')", 4000).0, "five\n");
+    assert_eq!(say(&mut r, "import both, only; print(both.W, only.W, only.__file__)", 6000).0, "root only on vol2 /VOL2/only.py\n");
+    assert_eq!(say(&mut r, "import sys; print(sys.path)", 600).0, "['/', '/VOL2']\n");
+    assert_eq!(r.disks_unchanged(), Ok(()));
+}
+
+/// #8: once the table is read, a T6a-shaped open('/sub/x') with a 3.5"
+/// disk in costs within 3 frames of the same open with none, and never
+/// turns the 3.5" motor on. The table's one-time cost is measured.
+#[test]
+fn a_t6a_path_costs_the_same_with_a_3_5_disk_in() {
+    let five = vol(&[dir("sub", vec![file("x.txt", "x\n")]), file("a.txt", "a\n")], "LIBS", false);
+    let three = vol(&[file("y.txt", "y\n")], "OTHER", true);
+    let cost = |disks: &[(usize, &[u8])]| {
+        let mut r = with_disks(disks);
+        let (t, table) = say(&mut r, "print(open('a.txt').read(), end='')", 4000);
+        assert_eq!(t, "a\n");
+        let ons = motor_ons(&r);
+        let (t, f) = say(&mut r, "print(open('/sub/x.txt').read(), end='')", 4000);
+        assert_eq!(t, "x\n");
+        assert_eq!(motor_ons(&r), ons, "no 3.5\" motor for '/sub/x.txt'");
+        assert_eq!(r.disks_unchanged(), Ok(()));
+        (table, f)
+    };
+    let (t0, none) = cost(&[(0, &five)]);
+    let (t1, with) = cost(&[(0, &five), (0, &three)]);
+    eprintln!("the table: {t0} frames with no 3.5\", {t1} with one; open('/sub/x.txt'): {none}, {with}");
+    assert!(with <= none + 3, "{with} against {none}");
+}
+
+/// Lead #27.1: '/ROOTNAME/...' is folder ROOTNAME in the root if it has
+/// one (T6a's meaning), else the root itself.
+#[test]
+fn the_roots_own_name_reaches_the_root() {
+    let five = vol(&[file("x.txt", "root x\n"), dir("libs", vec![file("x.txt", "folder x\n")])], "LIBS", false);
+    let mut r = with_disks(&[(0, &five)]);
+    assert_eq!(say(&mut r, "print(open('/LIBS/x.txt').read(), end='')", 4000).0, "root x\n", "no folder LIBS (the map's is libs)");
+    assert_eq!(say(&mut r, "print(open('/libs/x.txt').read(), end='')", 4000).0, "folder x\n", "folder libs");
+}
+
+/// #5: two volumes with one name: the first in slot order is reachable
+/// by name, and sys.path lists it once.
+#[test]
+fn of_two_volumes_with_one_name_the_first_wins() {
+    let five = vol(&[file("r.txt", "r\n"), file("z.py", "")], "ROOT", false);
+    let a = vol(&[file("d.txt", "drive 1\n")], "SAME", true);
+    let b = vol(&[file("d.txt", "drive 2\n")], "SAME", true);
+    let mut r = with_disks(&[(0, &five), (0, &a), (1, &b)]);
+    assert_eq!(say(&mut r, "print(open('/SAME/d.txt').read(), end='')", 6000).0, "drive 1\n");
+    assert_eq!(say(&mut r, "import z, sys; print(sys.path)", 4000).0, "['/', '/SAME']\n");
+    assert_eq!(r.disks_unchanged(), Ok(()));
+}
+
+/// Deviation (lead #27.3): a root package whose name an online volume
+/// shares. `import pkg` loads the root's ('/' is searched directly), but
+/// pkg.__path__ is T6a's '/pkg', which the '/X' rule sends to the volume.
+#[test]
+fn a_root_package_named_like_a_volume_imports_its_submodule_from_the_volume() {
+    let five = vol(&[dir("pkg", vec![file("__init__.py", "WHO = 'root pkg'\n"), file("mod.py", "WHO = 'root mod'\n")])], "BOOT", false);
+    let three = vol(&[file("__init__.py", "WHO = 'vol init'\n"), file("mod.py", "WHO = 'vol mod'\n")], "PKG", true);
+    let mut r = with_disks(&[(0, &five), (0, &three)]);
+    assert_eq!(say(&mut r, "import pkg.mod; print(pkg.WHO, pkg.mod.WHO, pkg.__path__)", 8000).0, "root pkg vol mod ['/pkg']\n");
+    assert_eq!(r.disks_unchanged(), Ok(()));
+}
+

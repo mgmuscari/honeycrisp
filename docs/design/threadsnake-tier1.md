@@ -4391,6 +4391,50 @@ asserts both sides).
   and reset clears it (`System::reset`), per the Hardware Reference
   ch. 7; pinned in system.rs.
 
+**U4, as built** (mailbox #26, ruled at #27).
+- **The block call** is `pd_blk(block)` on the lookup's unit
+  (`pd_unit`). Unit 0 (slot 6 drive 1) goes through the bridge's
+  rdblk, as before. Units 1 and 2 (the 3.5" drives) go through sony.s:
+  `sn_open` (the session, the motor, 8 spin-up waits that yield),
+  `sn_map` (cylinder-major), and `sn_rdts` in a loop with `vm_poll`
+  between busy returns. Past 1,599 is `$2D`.
+- **One drive session at a time (#12):** a 3.5" read ends a 5.25"
+  session (BR_PDOFF) and the other way round (`sn_close`). `pd_done`
+  and ts_clear_native end both. Pin: 5.25", 3.5", 5.25", then 3.5"
+  drive 2 in one session logs exactly the modes $04, $00, $0F, $00,
+  $04, $00, $0F, $00.
+- **A one-block cache:** within a session, the block `PD_BUF` holds
+  (unit, block) isn't read again, and a block that failed fails again
+  at once with its error. A hole, `pd_begin` and `pd_done` clear it.
+  So the root's probe of block 2 is the same read the walk makes next,
+  and a damaged disk's open() still gives up within T6a's 260 frames.
+- **The volume table** (`vt_*`, bank `$03` `$030250-$03028F`, cleared
+  by ts_init). It holds the root's unit and three entries: a name, 0
+  (no volume), `$FF` (not read) or `$FE` (a disk that can't be read:
+  online, so it can be the root, but has no name).
+  - The 3.5" drives' status is read once a disk session, in a session
+    of their own with the motor off. A switched or new disk has its
+    block 2 read, then SWITCHED is cleared with the sixth command,
+    `SN_CLRSW` ($09), posted at #26.
+- **Paths, sys.path and the importer:** as docs/threadsnake-disks.md's
+  "Volumes" says. sys.path is synced in `<findsrc>` (modules.s
+  `md_volsync`). The importer looks up the `'/'` entry as a relative
+  path. `pd_mkey` (a folder's map) is per unit now.
+- **T6a's pin changed (#27.1):** `'/PKG/data.txt'` with the root named
+  PKG and no folder PKG was FileNotFoundError; it now reads the root's
+  `data.txt`.
+- **Measured** (the oracle's U4 pins):
+  - the table's first lookup: 293 frames with only a 5.25" disk (T6a's
+    cold start), 329 with a 3.5" as well (its name read);
+  - after it, `open('/sub/x.txt')` is 114 frames with or without the
+    3.5", whose motor stays off;
+  - with no 5.25" disk, the first open is 382 frames, then 59;
+  - `import m` 135 frames, `import pk` 144 (T6a's pin: 175 and 172).
+- **A test-harness fix:** `Repl::call` now runs on Threadsnake's native
+  stack (from `br_s`) and puts `br_s` back after. On page 1, a routine
+  reaching the bridge (rdblk) had its return address overwritten,
+  because Palimpsest's code there runs from `$01FF`.
+
 #### T7b: writing, save(), and the compiled cache
 
 | Unit | Builds | RED pin |
