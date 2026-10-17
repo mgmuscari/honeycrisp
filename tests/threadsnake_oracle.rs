@@ -26,7 +26,8 @@
 //! `__pycache__` left in the tree); the IIgs gets the folder as a ProDOS
 //! disk in slot 6 (src/prodos.rs) and `main.py` in the program buffer.
 //! Its `# ...` lines are main.py's, and the deviations doc names
-//! `tests/threadsnake/libs/CASE`.
+//! `tests/threadsnake/libs/CASE`. `# disk: 3.5` puts the folder on an
+//! 800K disk in the 3.5" drive instead (T7a U5), with no 5.25" disk.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -75,10 +76,9 @@ fn iigs(src: &str, disk: Option<&[u8]>, frames: u64, torture: bool) -> Result<(S
     }
     r.load_program(src)?;
     let out = r.exec("run()", frames)?;
-    // (T6a U11b, reviewer #39: the reader writes nothing, ever)
-    if r.m.sys.iwm.nibbles_written != 0 {
-        return Err(format!("{} nibbles written to the disk", r.m.sys.iwm.nibbles_written));
-    }
+    // (T6a U11b, reviewer #39: the reader writes nothing, ever; T7a-0,
+    // lead #6: by the three-part check)
+    r.disks_unchanged()?;
     Ok((out.text, out.frames))
 }
 
@@ -114,8 +114,12 @@ fn check(path: &Path, deviations: &str, torture: bool) -> Result<String, String>
         path.file_name().unwrap().to_string_lossy().into_owned()
     };
     let disk = if lib {
+        // (T7a U5: `# disk: 3.5` puts the folder on an 800K disk, in 3.5"
+        // drive 1, with no 5.25" disk: the root is the 3.5")
+        let big = src.lines().any(|l| l.trim() == "# disk: 3.5");
+        let blocks = if big { honeycrisp::prodos::BLOCKS_800K } else { honeycrisp::prodos::BLOCKS_140K };
         let nodes = honeycrisp::prodos::read_folder(path.parent().unwrap())?;
-        Some(honeycrisp::prodos::build(&nodes, "LIBS", honeycrisp::prodos::BLOCKS_140K)?)
+        Some(honeycrisp::prodos::build(&nodes, "LIBS", blocks)?)
     } else {
         None
     };
@@ -174,7 +178,7 @@ fn every_program_survives_collection_at_every_allocation() {
 
 fn run_corpus(torture: bool) {
     if python().is_none() {
-        eprintln!("skipped: no python3 on PATH");
+        honeycrisp::machine::gate_missing("python3 on PATH");
         return;
     }
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -770,6 +774,7 @@ fn a_failed_disk_read_ends_with_the_motor_off() {
     // (PD_FIELDS address fields, PD_TRIES checksums: 246 frames, a good
     // disk's open() of two blocks 73; it was 32 tries a sector at U5).
     assert!(out.frames <= 260, "a block of bad checksums: open() {} frames", out.frames);
+    assert_eq!(r.m.sys.iwm.nibbles_written, 0, "(its tracks are damaged on purpose: no image to compare)");
     assert!(!r.m.sys.iwm.motor_on(), "the motor is off after the failed read");
     r.load_program(LOOP).unwrap();
     let after = r.exec("run()", 2000).unwrap();
@@ -779,6 +784,7 @@ fn a_failed_disk_read_ends_with_the_motor_off() {
     r.insert_disk(&img).unwrap();
     assert_eq!(r.exec("print(open('data.txt').read())", 2000).unwrap().text, "hello\n\n");
     assert!(!r.m.sys.iwm.motor_on(), "the motor is off after the read");
+    assert_eq!(r.disks_unchanged(), Ok(()), "the disk unchanged");
     r.load_program(LOOP).unwrap();
     let after = r.exec("run()", 2000).unwrap();
     assert!(after.frames <= base + 1, "the loop after a read: {} frames, {base} before", after.frames);
@@ -823,7 +829,7 @@ fn read_on(img: &[u8], path: &str, budget: u64) -> String {
     r.insert_disk(img).unwrap();
     let out = r.exec(&format!("print(open({path:?}).read(), end='')"), budget).unwrap().text;
     assert!(!r.m.sys.iwm.motor_on(), "the motor is off after open({path:?}): {out}");
-    assert_eq!(r.m.sys.iwm.nibbles_written, 0, "nothing written by open({path:?})");
+    assert_eq!(r.disks_unchanged(), Ok(()), "nothing written by open({path:?})");
     out
 }
 
@@ -948,6 +954,7 @@ fn ctrl_c_stops_a_long_read_within_a_block() {
     }
     assert!(n <= 25, "stopped within a block: {n} frames");
     assert!(!r.m.sys.iwm.motor_on(), "the motor is off");
+    assert_eq!(r.disks_unchanged(), Ok(()), "the disk unchanged");
     assert_eq!(r.exec("print(t)", 60).unwrap().text, "KeyboardInterrupt\n>>> None\n");
 }
 
@@ -969,6 +976,7 @@ fn an_import_tries_both_names_in_one_disk_session() {
         let o = r.exec(line, 3000).unwrap();
         assert_eq!(o.text, "", "{line}");
         assert!(!r.m.sys.iwm.motor_on(), "the motor is off after {line}");
+        assert_eq!(r.disks_unchanged(), Ok(()), "the disk unchanged");
         o.frames
     };
     let (m, pk) = (frames("import m"), frames("import pk"));
@@ -991,10 +999,14 @@ fn a_leading_slash_is_the_disks_root_and_never_its_volume() {
     assert_eq!(read_on(&img, "/data.txt", 3000), "root\n");
     assert_eq!(read_on(&img, "data.txt", 3000), "root\n");
     assert_eq!(read_on(&img, "/pkg/data.txt", 3000), "inner\n");
-    assert_eq!(read_on(&img, "/PKG/data.txt", 3000), fnf("/PKG/data.txt"), "a volume name is no folder");
+    // T7a U4, lead #27.1: the root's own name reaches the root when it
+    // has no folder of that name (here its folder is pkg, not PKG: the
+    // name map compares byte for byte). This was FileNotFoundError in T6a.
+    assert_eq!(read_on(&img, "/PKG/data.txt", 3000), "root\n", "the root's own name: the root");
     let mut r = Repl::boot().unwrap();
     r.insert_disk(&img).unwrap();
     assert_eq!(r.exec("import pkg.mod; print(pkg.mod.X, pkg.mod.__file__)", 3000).unwrap().text, "pkg.mod /pkg/mod.py\n");
+    assert_eq!(r.disks_unchanged(), Ok(()), "the disk unchanged");
 }
 
 /// T6a U11b (reviewer #38, lead #39): the reader never writes to a
@@ -1008,16 +1020,11 @@ fn a_read_with_the_motor_already_running_writes_nothing() {
     for setup in ["poke(0xC0E9, 0)", "poke(0xC0E9, 0); poke(0xC0EA, 0)"] {
         let mut r = Repl::boot().unwrap();
         r.insert_disk(&img).unwrap();
-        let before = r.m.sys.iwm.disks[0].as_ref().unwrap().tracks.clone();
         r.exec(setup, 100).unwrap();
         assert!(r.m.sys.iwm.motor_on(), "{setup}: the motor runs");
         let out = r.exec("print(open('data.txt').read(), end='')", 4000).unwrap();
         assert_eq!(out.text, "hello\n", "{setup}");
-        let after = &r.m.sys.iwm.disks[0].as_ref().unwrap().tracks;
-        for (t, (a, b)) in before.iter().zip(after).enumerate() {
-            assert!(a == b, "{setup}: track {t} was written");
-        }
-        assert_eq!(r.m.sys.iwm.nibbles_written, 0, "{setup}: no nibble written");
+        assert_eq!(r.disks_unchanged(), Ok(()), "{setup}: nothing written");
         assert!(!r.m.sys.iwm.motor_on(), "{setup}: the motor is off after");
     }
 }
@@ -1059,6 +1066,7 @@ fn a_reset_mid_read_leaves_the_next_open_working() {
         r.m.sys.write(0x00_6A10, ht);
         assert_eq!(r.exec("print(open('data.txt').read(), end='')", 4000).unwrap().text, "hello\n", "pd_ht {ht:#x}");
     }
+    assert_eq!(r.disks_unchanged(), Ok(()), "the disk unchanged");
 }
 
 /// T6a U11c (reviewer #42, lead #43): a head left on a half track (a
@@ -1078,6 +1086,7 @@ fn a_head_on_a_half_track_recalibrates_and_reads() {
         r.m.sys.write(0x00_6A10, pd_ht);
         assert_eq!(r.exec("print(open('data.txt').read(), end='')", 4000).unwrap().text, "hello\n", "head {head}, pd_ht {pd_ht}");
         assert!(!r.m.sys.iwm.motor_on());
+        assert_eq!(r.disks_unchanged(), Ok(()), "the disk unchanged");
     }
     // No disk: the first open() after boot recals once (332 frames, 100
     // before U11c); once that has proven the head, no disk is quick again.
@@ -1114,6 +1123,7 @@ fn a_cold_start_recalibrates_once() {
         assert_eq!(o.text, "hello\n", "pd_ht {ht:#x}");
         assert!(o.frames <= cold.frames + 20, "pd_ht {ht:#x}: {} frames (cold {})", o.frames, cold.frames);
     }
+    assert_eq!(r.disks_unchanged(), Ok(()), "the disk unchanged");
 }
 
 /// T6a U11d (lead #47): Ctrl-C during a cold start's recalibration stops
@@ -1139,4 +1149,267 @@ fn ctrl_c_stops_a_cold_recalibration() {
     assert!(n <= 12, "stopped within 0.2 s: {n} frames");
     assert!(!r.m.sys.iwm.motor_on(), "the motor is off");
     assert_eq!(r.exec("print(open('data.txt').read(), end='')", 4000).unwrap().text, "KeyboardInterrupt\n>>> hello\n");
+    assert_eq!(r.disks_unchanged(), Ok(()), "the disk unchanged");
 }
+
+// ---- T7a U4: volumes ----------------------------------------------------------
+
+fn vol(nodes: &[honeycrisp::prodos::Node], name: &str, big: bool) -> Vec<u8> {
+    use honeycrisp::prodos::{build, BLOCKS_140K, BLOCKS_800K};
+    build(nodes, name, if big { BLOCKS_800K } else { BLOCKS_140K }).unwrap()
+}
+
+fn file(name: &str, text: &str) -> honeycrisp::prodos::Node {
+    honeycrisp::prodos::Node::File(name.into(), text.as_bytes().to_vec())
+}
+
+fn dir(name: &str, nodes: Vec<honeycrisp::prodos::Node>) -> honeycrisp::prodos::Node {
+    honeycrisp::prodos::Node::Dir(name.into(), nodes)
+}
+
+/// A machine with `disks` (drive, image) in, and the disk log on.
+fn with_disks(disks: &[(usize, &[u8])]) -> Repl {
+    let mut r = Repl::boot().unwrap();
+    for &(d, img) in disks {
+        r.insert_disk_at(d, img).unwrap();
+    }
+    r.m.sys.iwm.disk_log = Some(Vec::new());
+    r
+}
+
+fn say(r: &mut Repl, line: &str, budget: u64) -> (String, u64) {
+    let o = r.exec(line, budget).unwrap();
+    (o.text, o.frames)
+}
+
+fn motor_ons(r: &Repl) -> usize {
+    use honeycrisp::iwm::DiskEvent;
+    r.m.sys.iwm.disk_log.as_deref().unwrap().iter().filter(|e| matches!(e, DiskEvent::Strobe { ca: 0b010, sel: false, .. })).count()
+}
+
+/// #5: with no 5.25" disk, '/' is the first online 3.5" volume: relative
+/// paths, '/x' and a module at its root; the empty Disk II's give-up is
+/// paid once a reset.
+#[test]
+fn the_root_falls_back_to_a_3_5_volume() {
+    let three = vol(&[file("data.txt", "three\n"), file("m.py", "X = 'm on three'\n")], "THREE", true);
+    let mut r = with_disks(&[(0, &three)]);
+    let (t, first) = say(&mut r, "print(open('data.txt').read(), end='')", 4000);
+    assert_eq!(t, "three\n");
+    let (t, again) = say(&mut r, "print(open('/data.txt').read(), end='')", 4000);
+    assert_eq!(t, "three\n");
+    eprintln!("no 5.25\" disk: first open {first} frames, then {again}");
+    assert!(again + 200 < first, "the empty Disk II is paid once: {first}, then {again}");
+    assert_eq!(say(&mut r, "import m; print(m.X, m.__file__)", 4000).0, "m on three /m.py\n");
+    assert_eq!(r.disks_unchanged(), Ok(()));
+}
+
+/// #5: '/VOL/...' reaches another volume by name (any case); sys.path
+/// gains '/VOL' when the table is read, so an import finds a module
+/// there; the root keeps first place.
+#[test]
+fn a_volume_is_reached_by_name_and_joins_sys_path() {
+    let five = vol(&[file("data.txt", "five\n"), file("both.py", "W = 'root'\n")], "LIBS", false);
+    let three = vol(&[file("data.txt", "three\n"), file("both.py", "W = 'vol2'\n"), file("only.py", "W = 'only on vol2'\n")], "VOL2", true);
+    let mut r = with_disks(&[(0, &five), (0, &three)]);
+    assert_eq!(say(&mut r, "print(open('/VOL2/data.txt').read(), end='')", 4000).0, "three\n");
+    assert_eq!(say(&mut r, "print(open('/vol2/data.txt').read(), end='')", 4000).0, "three\n", "any case");
+    assert_eq!(say(&mut r, "print(open('data.txt').read(), end='')", 4000).0, "five\n");
+    assert_eq!(say(&mut r, "import both, only; print(both.W, only.W, only.__file__)", 6000).0, "root only on vol2 /VOL2/only.py\n");
+    assert_eq!(say(&mut r, "import sys; print(sys.path)", 600).0, "['/', '/VOL2']\n");
+    assert_eq!(r.disks_unchanged(), Ok(()));
+}
+
+/// #8: once the table is read, a T6a-shaped open('/sub/x') with a 3.5"
+/// disk in costs within 3 frames of the same open with none, and never
+/// turns the 3.5" motor on. The table's one-time cost is measured.
+#[test]
+fn a_t6a_path_costs_the_same_with_a_3_5_disk_in() {
+    let five = vol(&[dir("sub", vec![file("x.txt", "x\n")]), file("a.txt", "a\n")], "LIBS", false);
+    let three = vol(&[file("y.txt", "y\n")], "OTHER", true);
+    let cost = |disks: &[(usize, &[u8])]| {
+        let mut r = with_disks(disks);
+        let (t, table) = say(&mut r, "print(open('a.txt').read(), end='')", 4000);
+        assert_eq!(t, "a\n");
+        let ons = motor_ons(&r);
+        let (t, f) = say(&mut r, "print(open('/sub/x.txt').read(), end='')", 4000);
+        assert_eq!(t, "x\n");
+        assert_eq!(motor_ons(&r), ons, "no 3.5\" motor for '/sub/x.txt'");
+        assert_eq!(r.disks_unchanged(), Ok(()));
+        (table, f)
+    };
+    let (t0, none) = cost(&[(0, &five)]);
+    let (t1, with) = cost(&[(0, &five), (0, &three)]);
+    eprintln!("the table: {t0} frames with no 3.5\", {t1} with one; open('/sub/x.txt'): {none}, {with}");
+    assert!(with <= none + 3, "{with} against {none}");
+}
+
+/// Lead #27.1: '/ROOTNAME/...' is folder ROOTNAME in the root if it has
+/// one (T6a's meaning), else the root itself.
+#[test]
+fn the_roots_own_name_reaches_the_root() {
+    let five = vol(&[file("x.txt", "root x\n"), dir("libs", vec![file("x.txt", "folder x\n")])], "LIBS", false);
+    let mut r = with_disks(&[(0, &five)]);
+    assert_eq!(say(&mut r, "print(open('/LIBS/x.txt').read(), end='')", 4000).0, "root x\n", "no folder LIBS (the map's is libs)");
+    assert_eq!(say(&mut r, "print(open('/libs/x.txt').read(), end='')", 4000).0, "folder x\n", "folder libs");
+}
+
+/// #5: two volumes with one name: the first in slot order is reachable
+/// by name, and sys.path lists it once.
+#[test]
+fn of_two_volumes_with_one_name_the_first_wins() {
+    let five = vol(&[file("r.txt", "r\n"), file("z.py", "")], "ROOT", false);
+    let a = vol(&[file("d.txt", "drive 1\n")], "SAME", true);
+    let b = vol(&[file("d.txt", "drive 2\n")], "SAME", true);
+    let mut r = with_disks(&[(0, &five), (0, &a), (1, &b)]);
+    assert_eq!(say(&mut r, "print(open('/SAME/d.txt').read(), end='')", 6000).0, "drive 1\n");
+    assert_eq!(say(&mut r, "import z, sys; print(sys.path)", 4000).0, "['/', '/SAME']\n");
+    assert_eq!(r.disks_unchanged(), Ok(()));
+}
+
+/// Deviation (lead #27.3): a root package whose name an online volume
+/// shares. `import pkg` loads the root's ('/' is searched directly), but
+/// pkg.__path__ is T6a's '/pkg', which the '/X' rule sends to the volume.
+#[test]
+fn a_root_package_named_like_a_volume_imports_its_submodule_from_the_volume() {
+    let five = vol(&[dir("pkg", vec![file("__init__.py", "WHO = 'root pkg'\n"), file("mod.py", "WHO = 'root mod'\n")])], "BOOT", false);
+    let three = vol(&[file("__init__.py", "WHO = 'vol init'\n"), file("mod.py", "WHO = 'vol mod'\n")], "PKG", true);
+    let mut r = with_disks(&[(0, &five), (0, &three)]);
+    assert_eq!(say(&mut r, "import pkg.mod; print(pkg.WHO, pkg.mod.WHO, pkg.__path__)", 8000).0, "root pkg vol mod ['/pkg']\n");
+    assert_eq!(r.disks_unchanged(), Ok(()));
+}
+
+/// T7a U5, the milestone: CPython 3.13.15's Lib/heapq.py, byte for byte,
+/// imported from an 800K disk in the 3.5" drive, matches CPython, normal
+/// and under torture; the disk is the 3.5"'s, the motor off after, and
+/// nothing written.
+#[test]
+fn heapq_from_a_3_5_disk_matches_cpython() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let case = dir.join("tests/threadsnake/libs/heapq_35");
+    let lib = std::fs::read(case.join("heapq.py")).unwrap();
+    if let Some(py) = python() {
+        let out = Command::new(py).args(["-c", "import heapq, sys; sys.stdout.write(heapq.__file__)"]).output().unwrap();
+        let cpy = String::from_utf8(out.stdout).unwrap().replace(".pyc", ".py");
+        let cpy = std::path::PathBuf::from(cpy.replace("__pycache__/", "").split(".cpython").next().unwrap().to_string() + if cpy.ends_with(".py") { "" } else { ".py" });
+        if let Ok(orig) = std::fs::read(&cpy) {
+            assert!(orig == lib, "heapq.py is CPython's, byte for byte");
+        }
+    }
+    let deviations = std::fs::read_to_string(dir.join("docs/threadsnake-deviations.md")).unwrap_or_default();
+    for torture in [false, true] {
+        match check(&case.join("main.py"), &deviations, torture) {
+            Ok(m) => eprintln!("{m} (torture {torture})"),
+            Err(e) => panic!("{e}"),
+        }
+    }
+    let src = std::fs::read_to_string(case.join("main.py")).unwrap();
+    let nodes = honeycrisp::prodos::read_folder(&case).unwrap();
+    let img = honeycrisp::prodos::build(&nodes, "LIBS", honeycrisp::prodos::BLOCKS_800K).unwrap();
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk(&img).unwrap();
+    assert!(r.m.sys.iwm.drives35[0].disk.is_some() && r.m.sys.iwm.disks[0].is_none(), "the 3.5\" drive's, no 5.25\"");
+    r.load_program(&src).unwrap();
+    let out = r.exec("run()", 12000).unwrap();
+    assert!(out.text.starts_with("[0, 1, 2, 4, 3"), "{}", out.text);
+    assert!(!r.m.sys.iwm.drives35[0].motor_on() && !r.m.sys.iwm.motor_on(), "the motor off after");
+    assert_eq!(r.disks_unchanged(), Ok(()));
+}
+
+/// T7a U5: Ctrl-C mid-read on the 3.5" stops it within a block (the
+/// read polls before each, and between a seek's yields and the spin-up's
+/// waits), KeyboardInterrupt, the drive's motor and the IWM's enable off,
+/// nothing written; the next read works. The sequential rate is measured
+/// (frames a block) for the Open list (lead #39).
+#[test]
+fn ctrl_c_stops_a_long_3_5_read_within_a_block() {
+    let text: String = (0..30_000).map(|i| if i % 50 == 49 { '\n' } else { (b'a' + (i % 26) as u8) as char }).collect();
+    let img = vol(&[file("big.txt", &text), file("small.txt", "small\n")], "LONG", true);
+    let mut r = with_disks(&[(0, &img)]);
+    say(&mut r, "print(open('small.txt').read(), end='')", 4000); // (the table read)
+    let whole = say(&mut r, "t = open('big.txt').read()", 6000).1;
+    eprintln!("a 59-block read from the 3.5\": {whole} frames, {:.1} a block", whole as f64 / 59.0);
+    assert!(whole > 300, "{whole}");
+    r.exec("t = None", 100).unwrap();
+    r.type_line("t = open('big.txt').read()");
+    r.frames(whole / 2);
+    assert!(r.m.sys.iwm.drives35[0].motor_on(), "mid-read");
+    r.sync();
+    let at = r.m.sys.scc.b.tx.len();
+    r.press(3);
+    let mut n = 0;
+    while !(r.m.sys.scc.b.tx.len() > at && r.m.sys.scc.b.tx.ends_with(honeycrisp::threadsnake::PROMPT)) && n < 60 {
+        r.frames(1);
+        n += 1;
+    }
+    assert!(n <= 25, "stopped within a block: {n} frames");
+    assert!(!r.m.sys.iwm.drives35[0].motor_on(), "the 3.5\" motor off");
+    assert!(!r.m.sys.iwm.motor_on() && !r.m.sys.iwm.sel35, "the enable off, $C031 back to slot 6");
+    assert_eq!(r.exec("print(t)", 60).unwrap().text, "KeyboardInterrupt\n>>> None\n");
+    assert_eq!(say(&mut r, "print(open('small.txt').read(), end='')", 4000).0, "small\n");
+    assert_eq!(r.disks_unchanged(), Ok(()));
+}
+
+/// Lead #39: sys.path fills in lazily. It is ['/'] until the first disk
+/// lookup reads the volume table, then gains '/VOL' for each other
+/// online volume (a deviation: CPython's is set at startup).
+#[test]
+fn sys_path_gains_the_volumes_at_the_first_disk_lookup() {
+    let five = vol(&[file("a.txt", "a\n")], "BOOT", false);
+    let three = vol(&[file("b.txt", "b\n")], "VOL2", true);
+    let mut r = with_disks(&[(0, &five), (0, &three)]);
+    assert_eq!(say(&mut r, "import sys; print(sys.path)", 600).0, "['/']\n", "before: no drive spun for import sys");
+    assert_eq!(motor_ons(&r), 0);
+    assert_eq!(say(&mut r, "print(open('a.txt').read(), end=''); print(sys.path)", 4000).0, "a\n['/', '/VOL2']\n");
+    assert_eq!(r.disks_unchanged(), Ok(()));
+}
+
+/// T7a U5b (lead #54, the verifier's #53): sys.path's volume entries track
+/// the drives. Re-inserting a disk gives one '/NAME', not another; a swap
+/// replaces it; and an entry a program put there is never touched.
+#[test]
+fn sys_path_volume_entries_track_the_drives() {
+    let five = vol(&[file("a.txt", "a\n")], "FIVE", false);
+    let vervol = vol(&[file("d.txt", "v\n")], "VERVOL", true);
+    let duo = vol(&[file("d.txt", "duo\n")], "DUO", true);
+    let mut r = with_disks(&[(0, &five), (0, &vervol)]);
+    let path = |r: &mut Repl| say(r, "print(open('a.txt').read(), end=''); print(sys.path)", 4000).0;
+    say(&mut r, "import sys", 600);
+    assert_eq!(path(&mut r), "a\n['/', '/VERVOL']\n");
+    for _ in 0..2 {
+        r.m.sys.iwm.drives35[0].command(0b110, true); // (eject: the host's hand)
+        r.insert_disk_at(0, &vervol).unwrap();
+        assert_eq!(path(&mut r), "a\n['/', '/VERVOL']\n", "re-inserted: one entry");
+    }
+    r.m.sys.iwm.drives35[0].command(0b110, true);
+    r.insert_disk_at(0, &duo).unwrap();
+    assert_eq!(path(&mut r), "a\n['/', '/DUO']\n", "swapped: VERVOL's out, DUO's in");
+    // A program's own entry: kept through an eject, and not doubled.
+    assert_eq!(say(&mut r, "sys.path.append('/VERVOL'); print(sys.path)", 600).0, "['/', '/DUO', '/VERVOL']\n");
+    r.m.sys.iwm.drives35[0].command(0b110, true);
+    assert_eq!(path(&mut r), "a\n['/', '/VERVOL']\n", "DUO's gone; the program's '/VERVOL' stays");
+    r.insert_disk_at(0, &vervol).unwrap();
+    assert_eq!(path(&mut r), "a\n['/', '/VERVOL']\n", "VERVOL back: the program's entry already names it");
+    assert_eq!(r.m.sys.iwm.nibbles_written, 0);
+}
+
+/// T7a U5c (the verifier's #56, lead #57): vt_own is a GC root. A program
+/// that takes the ROM's '/VERVOL' out and puts its own in: under torture
+/// its str lands where the ROM's was, and the ROM, not keeping its own
+/// alive, took the program's out at the next eject. Now the same as a
+/// normal run.
+#[test]
+fn a_programs_sys_path_entry_survives_a_collection() {
+    let five = vol(&[file("a.txt", "a\n")], "FIVE", false);
+    let vervol = vol(&[file("d.txt", "v\n")], "VERVOL", true);
+    for torture in [false, true] {
+        let mut r = with_disks(&[(0, &five), (0, &vervol)]);
+        if torture { r.torture(); }
+        let b = if torture { 60_000 } else { 4000 };
+        assert_eq!(say(&mut r, "import sys; f = open('/a.txt'); f.close(); print(sys.path)", b).0, "['/', '/VERVOL']\n");
+        assert_eq!(say(&mut r, "sys.path.remove('/VERVOL'); sys.path.append('/' + 'VERVOL'); print(sys.path)", b).0, "['/', '/VERVOL']\n");
+        r.m.sys.iwm.drives35[0].command(0b110, true);
+        assert_eq!(say(&mut r, "f = open('/a.txt'); f.close(); print(sys.path)", b).0, "['/', '/VERVOL']\n", "torture {torture}: the program's own");
+    }
+}
+

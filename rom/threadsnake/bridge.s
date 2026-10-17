@@ -567,6 +567,8 @@ PD_POLLS = 140              ; the address search's budget: 140 * 256 polls
         .assert rh_ag + 2 <= pd_ht && pd_spin < pd_aux && pd_aux + 86 <= PD_BUF, "the disk's state in bank 0"
 rdblk:  php
         sei
+        stz $C031               ; (slot 6's phases are the Disk II's, not a
+                                ; 3.5" drive's commands: T7a U1, #3, #5)
         lda pd_ht               ; (a head between tracks, or past track
         cmp #69                 ; 34, is no place to seek from: not known,
         bcs @unk                ; U11c, #46)

@@ -1021,7 +1021,10 @@ fl_read:
         ldy #1
         jsr bi_nargs
         jsl pd_begin_l          ; (a disk session of its own)
-        lda #$0000
+        jsl vt_need_l           ; (the volume table: sys.path's '/NAME's,
+        bcs @vols               ; as <findsrc>'s, lead #39)
+        jsr md_volsync
+@vols:  lda #$0000
         sta f:fl_keep
         jsr bi_arg0
         pla
@@ -1037,7 +1040,10 @@ bi_findsrc:
         ldy #2
         jsr bi_nargs
         jsl pd_begin_l
-        lda #$0001              ; the first: the motor kept on if it
+        jsl vt_need_l           ; (the volume table, and sys.path's '/NAME'
+        bcs @vols               ; for each other online volume: T7a U4)
+        jsr md_volsync
+@vols:  lda #$0001              ; the first: the motor kept on if it
         sta f:fl_keep           ; isn't there
         jsr bi_arg0
         lda #$0001
@@ -1083,6 +1089,218 @@ bi_findsrc:
         sta [p0],y
         jsr gc_drop
         jmp p0_r0
+
+; sys.path's volume entries kept in step with the drives (T7a U4, #5;
+; U5b, #54), in the default list (md_path): first the '/NAME's the ROM
+; put there for volumes gone or renamed come out (by identity: a
+; program's own entries are never touched); then each online volume not
+; yet there (prodos.s vt_sync1: not the root, not an earlier unit's
+; name) gets its '/NAME', unless an equal str is there already.
+; Entry A16 I16; exit A16 I16. A, X, Y, p0, p1, p2, t0, t1 clobbered.
+md_volsync:
+        lda #$0001
+@d:     pha                     ; (1,s: the unit)
+        jsl vt_stale_l
+        bcc @dn
+        lda 1,s
+        asl a
+        asl a
+        tax
+        lda f:vt_own,x
+        sta t0
+        lda f:vt_own+2,x
+        sta t0+2
+        lda #$0000
+        sta f:vt_own,x
+        sta f:vt_own+2,x
+        jsr md_pathout
+@dn:    pla
+        inc a
+        cmp #VT_UNITS
+        bcc @d
+@l:     jsl vt_sync1_l
+        cmp #$FFFF
+        bne @one
+        rts
+@one:   pha                     ; (3,s: the unit, under the offset)
+        asl a
+        asl a
+        asl a
+        asl a
+        pha                     ; (1,s: its entry's offset)
+        tax
+        lda f:vt_ent,x
+        and #$00FF
+        inc a
+        jsr str_new
+        jsr gc_hold
+        lda #'/'
+        ldy #6
+        M8
+        sta [p0],y
+        M16
+        plx
+        lda f:vt_ent,x
+        and #$00FF
+        pha                     ; (1,s: characters left)
+@c:     iny
+        lda f:vt_ent+1,x
+        M8
+        sta [p0],y
+        M16
+        inx
+        lda 1,s
+        dec a
+        sta 1,s
+        bne @c
+        pla
+        jsr md_pathhas          ; (an equal str there already: not again)
+        bcs @have
+        lda 1,s                 ; ours: vt_own + 4u = p0
+        asl a
+        asl a
+        tax
+        lda p0
+        sta f:vt_own,x
+        sta t1
+        lda p0+2
+        sta f:vt_own+2,x
+        sta t1+2
+        lda f:md_path
+        sta p1
+        lda f:md_path+2
+        sta p1+2
+        jsr ls_append
+@have:  jsr gc_drop
+        pla
+        brl @l
+
+; md_path's item t0 (by identity), taken out, if it is there.
+; Entry A16 I16; exit A16 I16. A, X, Y, p1, p2 clobbered.
+md_pathout:
+        jsr md_cells            ; (p2: the first cell; X: the length)
+        ldy #$0000
+@f:     txa
+        beq @x
+        lda [p2],y
+        cmp t0
+        bne @nx
+        iny
+        iny
+        lda [p2],y
+        dey
+        dey
+        cmp t0+2
+        beq @out
+@nx:    iny
+        iny
+        iny
+        iny
+        dex
+        bra @f
+@out:   dex                     ; (X: the cells after it)
+@sh:    txa
+        beq @len
+        iny
+        iny
+        iny
+        iny
+        lda [p2],y
+        dey
+        dey
+        dey
+        dey
+        sta [p2],y
+        iny
+        iny
+        iny
+        iny
+        iny
+        iny
+        lda [p2],y
+        dey
+        dey
+        dey
+        dey
+        sta [p2],y
+        iny
+        iny
+        dex
+        bra @sh
+@len:   ldy #4                  ; one fewer
+        lda [p1],y
+        dec a
+        sta [p1],y
+@x:     rts
+
+; Carry set when md_path holds a str equal to p0's.
+; Entry A16 I16; exit A16 I16. A, X, Y, p1, p2 clobbered (p0 kept).
+md_pathhas:
+        jsr md_cells
+        lda #$0000
+@i:     pha                     ; (1,s: the cell's offset)
+        txa
+        bne @cell
+        pla
+        clc
+        rts
+@cell:  phx
+        lda 3,s
+        tay
+        lda [p2],y              ; (p1: the item, scratch)
+        sta p1
+        iny
+        iny
+        lda [p2],y
+        sta p1+2
+        lda p1                  ; a heap object (low bits 00), a str?
+        and #$0003
+        bne @no
+        lda [p1]
+        and #$00FF
+        cmp #TY_STR
+        bne @no
+        ldy #4                  ; its length and characters against p0's
+        lda [p1],y
+        cmp [p0],y
+        bne @no
+        clc
+        adc #6
+        sta f:pd_left           ; (scratch: where the characters end)
+        ldy #6
+@ch:    tya
+        cmp f:pd_left
+        bcs @yes
+        lda [p1],y
+        eor [p0],y
+        and #$00FF
+        bne @no
+        iny
+        bra @ch
+@yes:   plx
+        pla
+        sec
+        rts
+@no:    plx
+        pla
+        clc
+        adc #4
+        dex
+        bra @i
+
+; p1 = md_path; p2 = its first cell; X = its length.
+; Entry A16 I16; exit A16 I16. A, Y clobbered.
+md_cells:
+        lda f:md_path
+        sta p1
+        sta p2
+        lda f:md_path+2
+        sta p1+2
+        sta p2+2
+        lda #TY_LIST
+        jsr sq_cells
+        tax
+        rts
 
 ; The motor off unless fl_keep (<findsrc>'s first try, when it isn't
 ; there).

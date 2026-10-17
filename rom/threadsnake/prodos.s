@@ -45,6 +45,30 @@ fl_keep  = $030234          ; modules.s <findsrc>: the motor kept on for the
 pd_mkey  = $030232          ; the folder whose name map pd_map holds, in this
                             ; session (pd_begin .. pd_done; 0: none): a
                             ; second lookup there reads it no more (U8b)
+pd_unit  = $030236          ; the lookup's volume: its unit (0: slot 6 drive 1;
+                            ; 1, 2: the 3.5" drives; T7a U4)
+pd_cblk  = $030238          ; the block PD_BUF holds, read in this session,
+pd_cunit = $03023A          ; and its unit ($FF: none)
+pd_munit = $03023B          ; the unit whose folder pd_mkey names
+pd_rnm   = $03023C          ; pd_find: the first component is the root's own
+                            ; name (1), not another volume's (#27.1)
+pd_scan  = $03023E          ; the 3.5" drives' status read this session (1)
+pd_cerr  = $03024E          ; and the cached block's error (0: read): a block
+                            ; that failed fails again at once, this session
+; The volume table (T7a U4, #5, #8), kept for a reset (vt_reset):
+vt_root  = $030250          ; the root's unit ($FF: not decided)
+vt_sync  = $030251          ; bit u: unit u's '/NAME' is in sys.path
+vt_ent   = $030260          ; unit u's entry, 16 bytes at vt_ent + 16u: its
+                            ; name's length (0: no volume; $FF: not read),
+                            ; then the name as its disk has it (upper case)
+VT_UNITS = 3                ; 0: slot 6 drive 1; 1, 2: the 3.5" drives
+vt_own   = vt_ent + 16*VT_UNITS ; unit u's '/NAME' str the ROM put in sys.path,
+                            ; at vt_own + 4u (0: none): taken out again by
+                            ; identity, so a program's own entry is never
+                            ; touched (U5b, #54). A GC root (gc.s gc_roots,
+                            ; U5c): an address it names can't be reused.
+VT_BAD   = $FE              ; an entry's length: a disk that can't be read
+                            ; (online, so a root, but no name to match)
 pd_index = $030400          ; a sapling's index block (512)
 pd_map   = $036000          ; a directory's name map, read whole
 PD_MAP_MAX = $2000          ; (src/prodos.rs MAP_MAX)
@@ -53,13 +77,18 @@ PD_EMAP  = $0100            ; pd_ferr: a name map past PD_MAP_MAX (no
                             ; ProDOS error: theirs are a byte)
 PD_HEAD  = 20               ; the map's version line, its CR included
 PD_BUF_L = $006C00          ; (bridge.s PD_BUF, long)
-        .assert fl_keep + 2 <= pd_index && pd_index + 512 <= md_mods, "prodos.s's state in bank $03"
+        .assert fl_keep + 2 <= pd_unit && pd_scan + 2 <= sn_trk && sn_spin < pd_cerr && pd_cerr + 2 <= vt_root && vt_own + 4*VT_UNITS <= cp_imn && cp_imn < pd_index && pd_index + 512 <= md_mods, "prodos.s's state in bank $03"
         .assert pd_map >= nm_heads + (NM_HASH+1)*2 && pd_map + PD_MAP_MAX <= rp_src, "the name map's room in bank $03"
 
         LONG pd_find_l, pd_find
         LONG pd_read_l, pd_read
         LONG pd_done_l, pd_done
         LONG pd_begin_l, pd_begin
+        LONG pd_blk_l, pd_blk
+        LONG vt_need_l, vt_need
+        LONG vt_reset_l, vt_reset
+        LONG vt_sync1_l, vt_sync1
+        LONG vt_stale_l, vt_stale
 
 ; Carry set: the file or directory the Python path at [p1] (A bytes)
 ; names, its entry in pd_est, pd_ekey, pd_eeof, pd_etyp. Carry clear: A =
@@ -73,16 +102,40 @@ pd_find:
         lda #$0000
         sta f:pd_ferr
         sta f:pd_cp
+        sta f:pd_rnm
         lda #2                  ; the volume's directory
         sta f:pd_dkey
-        lda f:pd_pe             ; "/...": from the root, as "..." is
-        beq @nf
-        lda [p1]
+        jsr vt_need             ; the root (T7a U4: the volume table)
+        bcc @root
+        lda #$0028              ; (no volume online: no disk)
+        sta f:pd_ferr
+        brl @nf2
+@root:  jsr pd_setunit
+        lda f:pd_pe             ; "/...": from the root, as "..." is,
+        bne @some               ; unless its first component names
+        brl @nf                 ; another online volume (#5)
+@some:  lda [p1]
         and #$00FF
         cmp #'/'
         bne @comp
         lda #1
         sta f:pd_cp
+        jsr pd_cend
+        lda f:pd_ce
+        cmp f:pd_cp
+        bne @vol
+        brl @nf
+@vol:   jsr vt_match            ; carry set: that volume, A its unit
+        bcc @notv
+        jsr pd_setunit
+        lda f:pd_ce             ; ('/VOL' alone is, as '/', no file)
+        cmp f:pd_pe
+        bcc @vrest
+        brl @nf
+@vrest: inc a
+        sta f:pd_cp
+        bra @comp
+@notv:  sta f:pd_rnm            ; (1: the root's own name, #27.1)
 @comp:  jsr pd_cend             ; the next component: pd_cp .. pd_ce
         lda f:pd_ce
         cmp f:pd_cp
@@ -99,14 +152,28 @@ pd_find:
         bne @nf
         lda f:pd_ekey
         sta f:pd_dkey
+        lda #$0000
+        sta f:pd_rnm
         lda f:pd_ce
         inc a
         sta f:pd_cp
-        bra @comp
+        brl @comp
 @yes:   sec
         rts
 @nf2:   lda f:pd_ferr            ; (an error, or not there)
-        clc
+        bne @ret
+        lda f:pd_rnm            ; not there, and the root's own name: the
+        beq @ret                ; root itself (#27.1)
+        lda #$0000
+        sta f:pd_rnm
+        lda f:pd_ce
+        cmp f:pd_pe
+        bcs @ret0               ; ('/ROOT' alone: as '/')
+        inc a
+        sta f:pd_cp
+        brl @comp
+@ret0:  lda #$0000
+@ret:   clc
         rts
 @nf:    lda #$0000
         clc
@@ -485,13 +552,43 @@ pd_entry:
         clc
         rts
 
-; Block A into PD_BUF; carry set on an error (pd_err = ProDOS's). KILL
-; and Ctrl-C first (vm_poll: a raise, through ts_clear_native's motor
-; off).
+; Block A of the lookup's volume (pd_unit) into PD_BUF; carry set on an
+; error (pd_err = ProDOS's). KILL and Ctrl-C first (vm_poll: a raise,
+; through ts_clear_native's motor off).
 ; Entry A16 I16; exit A16 I16. A, X, Y, t3 clobbered.
 pd_block:
-        pha                     ; (1,s: the block)
+        pha
         jsl vm_poll_l
+        pla
+; pd_blk: block A of unit pd_unit (T7a U4, #4): unit 0 through the
+; bridge's rdblk, units 1 and 2 through sony.s. One drive session at a
+; time (#12): each kind ends the other's first, so neither reads with
+; the other's IWM mode or enable, and rdblk's next read is a cold one.
+pd_blk:
+        pha                     ; (1,s: the block)
+        cmp f:pd_cblk           ; (this session's last block, still in
+        bne @fresh              ; PD_BUF: not read again, T7a U4)
+        lda f:pd_cunit
+        eor f:pd_unit
+        and #$00FF
+        bne @fresh
+        pla
+        lda f:pd_cerr
+        beq @hit
+        sta f:pd_ferr
+        sec
+        rts
+@hit:   clc
+        rts
+@fresh: M8
+        lda #$FF                ; (PD_BUF's no longer that block)
+        sta f:pd_cunit
+        M16
+        lda f:pd_unit
+        and #$00FF
+        beq @rd0
+        brl @s35
+@rd0:   jsr sn_close            ; (a 3.5" session: ended)
 @rd:    lda 1,s
         jsl BR_RDBLK
         and #$00FF
@@ -501,12 +598,67 @@ pd_block:
         bra @rd
 @got:   plx
         cmp #$0000
-        beq @ok
-        sta f:pd_ferr
+        beq @ok0
+@err:   sta f:pd_ferr           ; (the block X and its error: cached)
+        sta f:pd_cerr
+        txa
+        sta f:pd_cblk
+        lda f:pd_unit
+        M8
+        sta f:pd_cunit
+        M16
+        lda f:pd_ferr
         sec
         rts
-@ok:    clc
+@ok0:   lda #$0000              ; (PD_BUF holds block X of the unit)
+        sta f:pd_cerr
+        txa
+        sta f:pd_cblk
+        lda f:pd_unit
+        M8
+        sta f:pd_cunit
+        M16
+@ok:    lda #$0000
+        clc
         rts
+@s35:   lda 1,s                 ; a 3.5" drive: 1,600 blocks
+        cmp #SN_BLOCKS
+        bcc @in
+        plx
+        lda #$002D
+        brl @err
+@in:    lda f:pd_on             ; (a 5.25" session: ended)
+        and #$00FF
+        cmp #PD_ON
+        bne @open
+        jsl BR_PDOFF
+@open:  lda f:pd_unit           ; the drive's session, its motor up to
+        and #$00FF              ; speed (busy while it spins up)
+        dec a
+        jsr sn_open
+        bcc @map
+        cmp #$0001
+        bne @eo
+        jsl vm_poll_l
+        bra @open
+@eo:    plx
+        brl @err
+@map:   lda 1,s
+        jsr sn_map
+        pha                     ; (1,s: the request; 3,s: the block)
+@r35:   lda 1,s
+        jsr sn_rdts
+        bcc @ok35
+        cmp #$0001              ; (busy: a seek's yield, or the retry)
+        bne @e35
+        jsl vm_poll_l
+        bra @r35
+@ok35:  ply
+        plx
+        brl @ok0
+@e35:   ply
+        plx
+        brl @err
 
 ; Put the file found (pd_est, pd_ekey, pd_eeof: a seedling or a sapling)
 ; at [p0]: carry set and pd_left = its length, with CR LF and a lone CR
@@ -539,8 +691,9 @@ pd_read:
         bcs @bad
         lda f:pd_ekey
         jsr pd_block
-        bcs @err
-        jsr pd_copy
+        bcc @seedc
+        brl @err
+@seedc: jsr pd_copy
         bra @done
 @sap:   lda f:pd_ekey           ; its index block, kept
         jsr pd_block
@@ -563,6 +716,11 @@ pd_read:
         and #$00FF
         ora f:pd_dblk
         bne @rd
+        M8                      ; (PD_BUF no longer a block's)
+        lda #$FF
+        sta f:pd_cunit
+        M16
+        lda #$0000
         ldx #$01FE              ; (a hole: zeros)
 @z:     sta f:PD_BUF_L,x
         dex
@@ -665,9 +823,441 @@ pd_newlines:
 ; Entry A16 I16; exit A16 I16. A clobbered.
 pd_done:
         jsl BR_PDOFF
+        jsr sn_close            ; (and a 3.5" session's: T7a U4)
 pd_begin:
         lda #$0000
         sta f:pd_mkey
+        sta f:pd_scan           ; (the 3.5" drives' status: read again)
+        lda #$FFFF              ; (nothing in PD_BUF from this session)
+        sta f:pd_cunit
+        rts
+
+; ---- volumes (T7a U4, #5, #8, #27) ----------------------------------------------
+; The lookup's unit := A (pd_unit); a name map kept from another unit's
+; folder is forgotten (pd_mkey is a folder's key block, which every
+; volume has).
+; Entry A16 I16; exit A16 I16.
+pd_setunit:
+        sta f:pd_unit
+        eor f:pd_munit
+        and #$00FF
+        beq @x
+        lda f:pd_unit
+        M8
+        sta f:pd_munit
+        M16
+        lda #$0000
+        sta f:pd_mkey
+@x:     rts
+
+; A reset's table: nothing decided, nothing read, nothing in sys.path
+; (ts_init).
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+vt_reset:
+        lda #$00FF              ; (vt_root $FF, vt_sync 0)
+        sta f:vt_root
+        ldx #16*(VT_UNITS-1)
+@e:     lda #$00FF
+        sta f:vt_ent,x
+        txa
+        sec
+        sbc #16
+        tax
+        bpl @e
+        lda #$00FF
+        sta f:pd_munit
+        ldx #4*VT_UNITS-2       ; (no '/NAME' of ours: sys.path is new too)
+@o:     lda #$0000
+        sta f:vt_own,x
+        dex
+        dex
+        bpl @o
+        rts
+
+; Carry clear, A = the root's unit: the table read, as far as this
+; lookup needs. The 3.5" drives' status is read once a session (CSTIN,
+; SWITCHED; the motor off), and a drive's name read (its block 2, the
+; motor on) only when its disk is new to the table. The root is decided
+; once a reset: slot 6 drive 1 when it holds a ProDOS volume, else the
+; first online 3.5" one. While no volume is online nothing is decided,
+; so the next lookup probes again (T6a's cost, as before). Carry set:
+; no volume online.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+vt_need:
+        lda f:pd_scan
+        bne @scanned
+        lda #$0001
+        sta f:pd_scan
+        lda #$0001
+        jsr vt_scan
+        lda #$0002
+        jsr vt_scan
+@scanned:
+        lda f:vt_root
+        and #$00FF
+        cmp #$00FF
+        bne @have
+        lda #$0000              ; slot 6 drive 1's volume (its block 2)
+        jsr vt_read
+        ldx #$0000              ; the first online unit
+@f:     lda f:vt_ent,x
+        and #$00FF
+        beq @nx
+        cmp #$00FF
+        bne @got
+@nx:    txa
+        clc
+        adc #16
+        tax
+        cmp #16*VT_UNITS
+        bcc @f
+        sec                     ; (none: nothing decided)
+        rts
+@got:   txa
+        lsr a
+        lsr a
+        lsr a
+        lsr a
+        M8
+        sta f:vt_root
+        M16
+@have:  lda f:vt_root
+        and #$00FF
+        clc
+        rts
+
+; 3.5" unit A: its status, the motor off (a session of its own: any
+; block session ended first). No disk: no volume. A disk switched (or
+; never read): its name read again, then SWITCHED cleared (SN_CLRSW).
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+vt_scan:
+        pha                     ; (1,s: the unit)
+        jsr sn_close
+        lda f:pd_on
+        and #$00FF
+        cmp #PD_ON
+        bne @st
+        jsl BR_PDOFF
+@st:    lda 1,s
+        dec a
+        jsr sn_begin
+        bcs @gone               ; (the enable never dropped: as no disk)
+        lda #SN_CSTIN
+        jsr sn_stat
+        bne @out                ; (high: no disk)
+        lda #SN_SWCH
+        jsr sn_stat
+        pha
+        jsr sn_end
+        pla
+        bne @new                ; (switched: read its name again)
+        lda 1,s
+        jsr vt_off
+        lda f:vt_ent,x
+        and #$00FF
+        cmp #$00FF
+        bne @x                  ; (known: kept)
+@new:   lda 1,s
+        jsr vt_read
+        lda f:sn_on             ; (in the read's session: SWITCHED cleared)
+        and #$00FF
+        cmp 1,s
+        bne @x
+        lda #SN_CLRSW
+        jsr sn_cmd
+        bra @x
+@out:   jsr sn_end
+@gone:  lda 1,s
+        jsr vt_off
+        lda #$0000
+        M8
+        sta f:vt_ent,x
+        M16
+        lda 1,s                 ; (the unit's, not A's 0: U5b)
+        jsr vt_unsync
+@x:     pla
+        rts
+
+; Unit A's volume name, from its block 2 (a volume directory's header:
+; storage type $F, the name's length, the name), into its entry; 0 when
+; it can't be read or isn't ProDOS. Its '/NAME' to go into sys.path
+; again.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+vt_read:
+        pha
+        jsr pd_setunit
+        lda #2
+        jsr pd_blk
+        bcc @rd
+        cmp #$0028              ; (no disk: no volume; any other error: a
+        beq @none               ; disk is there, unreadable, VT_BAD)
+        lda 1,s
+        jsr vt_off
+        lda #VT_BAD
+        M8
+        sta f:vt_ent,x
+        M16
+        bra @x
+@rd:
+        lda f:PD_BUF_L+4
+        and #$00F0
+        cmp #$00F0
+        bne @none
+        lda f:PD_BUF_L+4
+        and #$000F
+        beq @none
+        pha                     ; (1,s: the length)
+        lda 3,s
+        jsr vt_off
+        lda 1,s
+        M8
+        sta f:vt_ent,x
+        M16
+        ldy #$0000
+        phb                     ; (DBR = $00: PD_BUF absolute)
+        lda #$0000
+        pha
+        plb
+        plb
+@c:     lda (PD_BUF_L + 5) & $FFFF,y
+        M8
+        sta f:vt_ent+1,x
+        M16
+        inx
+        iny
+        tya
+        cmp 2,s                 ; (the length, under the saved DBR)
+        bcc @c
+        plb
+        pla
+        bra @x
+@none:  lda 1,s
+        jsr vt_off
+        lda #$0000
+        M8
+        sta f:vt_ent,x
+        M16
+@x:     pla
+        jsr vt_unsync
+        rts
+
+; X = unit A's entry's offset (16A).
+vt_off: asl a
+        asl a
+        asl a
+        asl a
+        tax
+        rts
+
+; Unit A's '/NAME' not in sys.path (its name changed, or went).
+vt_unsync:
+        tax
+        lda #$0001
+@s:     dex
+        bmi @m
+        asl a
+        bra @s
+@m:     eor #$FFFF
+        M8
+        and f:vt_sync
+        sta f:vt_sync
+        M16
+        rts
+
+; The first component (pd_cp .. pd_ce of [p1]) against the online
+; volumes but the root, in unit order: carry set, A = the first unit
+; whose name it is (compared without regard to case). Carry clear: A =
+; 1 when it is the root's own name, else 0.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+vt_match:
+        lda f:vt_root
+        and #$00FF
+        pha                     ; (3,s: the root, under the unit)
+        lda #$0000
+@u:     pha                     ; (1,s: the unit)
+        cmp 3,s
+        beq @nx
+        jsr vt_cmp
+        bcc @nx
+        pla
+        ply
+        sec
+        rts
+@nx:    pla
+        inc a
+        cmp #VT_UNITS
+        bcc @u
+        pla                     ; the root's own name?
+        jsr vt_cmp
+        lda #$0000
+        rol a
+        clc
+        rts
+
+; Carry set when unit A's entry names the component pd_cp .. pd_ce.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+vt_cmp:
+        jsr vt_off
+        lda f:vt_ent,x
+        and #$00FF
+        beq @no
+        cmp #16
+        bcs @no                 ; ($FF: not read)
+        sta f:pd_left           ; (its length against the component's)
+        lda f:pd_ce
+        sec
+        sbc f:pd_cp
+        cmp f:pd_left
+        bne @no
+        lda f:pd_cp
+        tay
+@c:     tya
+        cmp f:pd_ce
+        bcs @yes
+        lda [p1],y
+        jsr pd_upper
+        sta f:pd_left           ; (scratch)
+        lda f:vt_ent+1,x
+        and #$00FF
+        cmp f:pd_left
+        bne @no
+        inx
+        iny
+        bra @c
+@yes:   sec
+        rts
+@no:    clc
+        rts
+
+; For sys.path (modules.s md_volsync): A = a 3.5" unit whose '/NAME'
+; isn't there yet and should be: online, not the root, and not under the
+; root's name or an earlier unit's. Each unit is looked at once until its
+; name changes (vt_unsync). $FFFF: none left (or no root yet).
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+vt_sync1:
+        lda f:vt_root
+        and #$00FF
+        cmp #VT_UNITS
+        bcs @none
+        lda #$0001
+@u:     pha                     ; (1,s: the unit)
+        jsr vt_bit
+        and f:vt_sync
+        and #$00FF
+        bne @nx                 ; (looked at)
+        lda 1,s
+        jsr vt_bit
+        M8
+        ora f:vt_sync
+        sta f:vt_sync
+        M16
+        lda f:vt_root
+        and #$00FF
+        cmp 1,s
+        beq @nx                 ; (the root itself)
+        tax                     ; (under the root's name?)
+        lda 1,s
+        jsr vt_same
+        bcs @nx
+        lda #$0000              ; (an earlier unit's?)
+@e:     cmp 1,s
+        bcs @take
+        pha
+        tax
+        lda 3,s
+        jsr vt_same
+        pla
+        bcs @nx
+        inc a
+        bra @e
+@take:  lda 1,s                 ; (online?)
+        jsr vt_off
+        lda f:vt_ent,x
+        and #$00FF
+        beq @nx
+        cmp #16
+        bcs @nx
+        pla
+        rts
+@nx:    pla
+        inc a
+        cmp #VT_UNITS
+        bcc @u
+@none:  lda #$FFFF
+        rts
+
+; Carry set when unit A's '/NAME' in sys.path (vt_own) is no longer its
+; volume's: the ROM put one there, and its name has changed or gone since
+; (vt_unsync cleared its bit).
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+vt_stale:
+        pha
+        asl a
+        asl a
+        tax
+        lda f:vt_own,x
+        ora f:vt_own+2,x
+        beq @no
+        lda 1,s
+        jsr vt_bit
+        and f:vt_sync
+        and #$00FF
+        bne @no
+        pla
+        sec
+        rts
+@no:    pla
+        clc
+        rts
+
+; A = 1 << unit A.
+vt_bit: tax
+        lda #$0001
+@s:     dex
+        bmi @x
+        asl a
+        bra @s
+@x:     rts
+
+; Carry set when units A and X are both online under one name.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+vt_same:
+        phx
+        jsr vt_off
+        txy                     ; (Y: A's entry)
+        pla
+        jsr vt_off              ; (X: X's entry)
+        phb                     ; (DBR = $03: both entries absolute)
+        lda #^vt_ent * $0101
+        pha
+        plb
+        plb
+        M8
+        lda vt_ent & $FFFF,x
+        beq @no
+        cmp #16
+        bcs @no
+        cmp vt_ent & $FFFF,y
+        bne @no
+        pha                     ; (1,s: characters left)
+@c:     lda (vt_ent + 1) & $FFFF,x
+        cmp (vt_ent + 1) & $FFFF,y
+        bne @no1
+        inx
+        iny
+        lda 1,s
+        dec a
+        sta 1,s
+        bne @c
+        pla
+        M16
+        plb
+        sec
+        rts
+@no1:   pla
+@no:    M16
+        plb
+        clc
         rts
 
 ; ---- open()'s file object (T6a U5) --------------------------------------------
@@ -763,7 +1353,8 @@ gl_import:
         .byte "\t\t\t\t\traise ModuleNotFoundError('No module named %r; %r is not a package' % (full, parent.__name__), name=full)",10
         .byte "\t\t\t\tfor d in dirs:",10
         .byte "\t\t\t\t\tp = d.rstrip('/') + '/' + parts[i]",10
-        .byte "\t\t\t\t\tr = <findsrc>(p + '/__init__.py', p + '.py')",10
+        .byte "\t\t\t\t\tq = parts[i] if d == '/' else p",10    ; (T7a U4, #5: '/' is the root's, never a volume's)
+        .byte "\t\t\t\t\tr = <findsrc>(q + '/__init__.py', q + '.py')",10
         .byte "\t\t\t\t\tif r is not None:",10
         .byte "\t\t\t\t\t\tsrc = r[0]",10
         .byte "\t\t\t\t\t\tif r[1]:",10

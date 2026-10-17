@@ -56,7 +56,8 @@ pub struct System {
     pdl_trigger: u64,
     pub paddles: [u8; 4],
     pub buttons: [bool; 4],
-    /// $C031: bit 7 head select, bit 6 3.5" drive enable.
+    /// $C031: bit 7 head select, bit 6 3.5" drive enable (bits 0-5
+    /// unused, read 0; reset clears it: lead #19, HW Ref ch. 7).
     pub diskreg: u8,
     /// When Some, every I/O access is logged as (addr, written value or None, value read).
     pub io_log: Option<Vec<(u16, Option<u8>, u8)>>,
@@ -207,6 +208,7 @@ impl System {
         self.vgc_ie = 0;
         self.vgc_flags = 0;
         self.iwm.reset();
+        self.diskreg = 0; // reset clears $C031's two bits (HW Ref ch. 7), as Iwm::reset does sel35 and SEL
         self.mem.c8_owner = None;
         for card in self.slots.iter_mut().flatten() { card.reset(); }
     }
@@ -408,7 +410,7 @@ impl System {
             0xC02E => (self.counters().0 >> 1) as u8,
             0xC02F => { let (vc, h) = self.counters(); ((vc & 1) as u8) << 7 | h }
             0xC030 => { self.sound.toggle_speaker(); 0 }
-            0xC031 => self.diskreg,
+            0xC031 => self.diskreg & 0xC0, // bits 0-5 unused, read 0 (HW Ref ch. 7)
             0xC033 => self.rtc.data,
             0xC034 => (self.rtc_ctl & 0x60) | v.border,
             0xC035 => m.shadow,
@@ -473,8 +475,7 @@ impl System {
             0xC02D => self.mem.slotromsel = val,
             0xC031 => {
                 self.diskreg = val;
-                self.iwm.sel35 = val & 0x40 != 0;
-                self.iwm.head = val & 0x80 != 0;
+                self.iwm.set_diskreg(val);
             }
             0xC032 => {
                 if val & 0x20 == 0 { self.vgc_flags &= !0x20; }
@@ -604,6 +605,19 @@ mod tests {
         let t = s.ticks;
         s.read(0x00_0300);
         assert_eq!(s.ticks - t, TICKS_SLOW);
+    }
+
+    #[test]
+    fn c031_reads_its_two_bits_and_reset_clears_them() {
+        // Lead #19, from the Hardware Reference (ch. 7): $C031's bits 0-5
+        // are unused and read 0; reset clears bits 6 and 7.
+        let mut s = sys();
+        s.write(0xC031, 0xFF);
+        assert_eq!(s.read(0xC031), 0xC0);
+        assert!(s.iwm.sel35 && s.iwm.head);
+        s.reset();
+        assert_eq!(s.read(0xC031), 0x00);
+        assert!(!s.iwm.sel35 && !s.iwm.head);
     }
 
     #[test]

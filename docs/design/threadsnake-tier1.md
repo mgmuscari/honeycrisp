@@ -4154,6 +4154,427 @@ files. The exception is the ImportError path, which the oracle can see.
 - Pythia's reference is within 8,000 bytes and names every public
   `iigs` call.
 
+### T7. The 3.5" drive, volumes, and writing
+
+**Decided before the plan (Maddy, 2026-10-16).**
+- **T7 adds writing.** "Writing to disk" leaves the out-of-scope list.
+  Tier 2 will ship a runtime on a disk, so programs can run on a stock-ROM
+  IIgs. That makes every byte T7 writes a public format: valid ProDOS that
+  ProDOS 8 and GS/OS read without complaint.
+- **Programs are saved as source, with a compiled cache beside it**
+  ("both"):
+  - The source `.py` is the record.
+  - The cache is disposable, as CPython's `__pycache__` is. It carries
+    a magic number, TS_BC_VERSION, and the source's length and checksum.
+  - A loader that finds any mismatch, or any doubt, compiles the source
+    and ignores the cache.
+  - This narrows the T6a one-way door instead of opening it. Bytecode
+    may now sit on a disk, but nothing may *depend* on it: deleting
+    every cache file never changes what a program does, only how fast
+    it loads.
+- **The write API** is CPython's `open(path, 'w' | 'a')`, with `write`,
+  `close`, `with` and `flush`, so the oracle can check it, plus a REPL
+  `save(name)` that writes the program buffer `run()` compiles.
+- **Volumes:** `/` is the boot drive, and `/VOLNAME/...` reaches any
+  mounted disk by its ProDOS volume name, as ProDOS does. `sys.path` is
+  `['/']` and then each other online volume.
+- **Audit:** the write path is data at rest, so after T7b's units the
+  close adds `/audit`: an adversarial pass over power loss mid-write, a
+  full disk, KILL mid-write, corrupt bitmaps and directories, and
+  crafted cache files.
+
+**What T7 builds on.** T6a's ProDOS reader is layered: directories,
+paths, files, PYNAMES, `import` and `open()` all reach the disk through
+one routine, the bridge's `rdblk` (one 512-byte block into PD_BUF).
+`honeycrisp-disk --800k` already makes 800K images. The emulator's
+`src/iwm.rs` and `src/drive35.rs` model both drives, writes included:
+nibble-level, with write-protect sense and dirty tracks (`--writeback`).
+
+#### T7a: read the 3.5" drive; volumes
+
+| Unit | Builds | RED pin |
+|---|---|---|
+| T7a-0 | measure: the banks (`$FF` below `$C100` has about 32K free after iigs), boot, the bench; pins on src/drive35.rs's protocol as the ROM will use it | the protocol pins, against the model |
+| U1 | 3.5" control: `$C031` drive select, the CA0-CA2/SEL/LSTRB command strobes, status reads (disk in, motor, track 0, write-protect) | each status line, read through the ROM |
+| U2 | seek: 80 tracks, 2 sides; the zones' sectors a track (12 down to 8) | a seek to every zone's first track and back to 0 |
+| U3 | a sector read: the 3.5" address field (track, sector, side, format) and the 524-byte data field (12 tag bytes and 512 data) with its three-byte checksum, through a bounded search | a sector of every zone, byte for byte against the image |
+| U4 | `rdblk` dispatches by volume: 1,600 blocks with 2:1 interleave on 800K, slot 6 as before; volume names, `/` as the boot drive, `/VOLNAME/`, and `sys.path` | `import` and `open()` from both drives at once, by name |
+| U5 | milestone: a large library imported from an 800K disk; KILL and Ctrl-C mid-read bounded as T6a's are; torture | the library matches CPython |
+
+**What carries over from T6a, as rules:**
+- **No read may ever write.** The 3.5" protocol has more strobes that act
+  (eject, motor, head), so every LSTRB command the ROM can issue is
+  listed. A pin asserts that no list-external command is ever strobed
+  during a read session, and that the image is unchanged after every
+  read test.
+- Every walk over the disk's own pointers is bounded. The motor is off
+  after every session.
+
+**T7a-0, as built.**
+- **The base** (k0 = e0d06e7, measured in a clean export):
+  - banks: `$FC` 62,884 (2,855 free), `$FD` 39,764, `$FE` 59,363
+    (6,173 in its last run), `$FF` 17,244 below `$C100` with
+    `$FF:435C-C0FF` free (32,164). The bridge's run, `$FF:F651-FB2E`,
+    has 1,246: the 3.5" layer cannot live in the bridge, so it goes in
+    `$FF` below `$C100`, native, and reaches `$C0xx` long (bank `$FF`
+    has no I/O). How rdblk (emulation mode, in the bridge) reaches it
+    is U4's call.
+  - boot 60; bench: while 327, for 137, call 177, call_kw 260, gl_read
+    283, gl_builtin 317, append 189, lower_split 214, split 165,
+    dict_get 177, sorted 228, iters 321, sorted_key 638,
+    raise_keyerror 217, raise_hasattr 83, fmt_bench 168, fstr_bench
+    139, import math 93.
+- **The protocol, pinned against the model** (`src/drive35.rs`,
+  `rom_protocol`): status reads (DRVIN, 800K, CSTIN, WRTPRT, MOTORON,
+  TK0, STEP, SWITCHED) strobe nothing; a seek is DIRTN then STEP, one
+  track a strobe, held within 0-79; a sector of every zone, both sides,
+  reads back through the IWM byte for byte; and the session's end
+  (motor off, enable off). Facts the ROM must honour:
+  - **any rise of LSTRB commits** whatever CA0-CA2 and SEL hold, so the
+    lines are set with LSTRB low, always; changes under a high LSTRB
+    commit nothing;
+  - the mode (`$0F`: latch, async, no timer, 2 us cells) is written only
+    with the IWM's enable off. With it on, the same Q6H/Q7H store writes
+    a nibble onto the track under the head (U11b, on the 3.5" side;
+    pinned). `Iwm::mode()` lets a pin see the 2 us bit, and the log
+    each write (lead #7: the exact mode before every read, each drive);
+  - the phase lines are shared: a Disk II recal run with `$C031` bit 6
+    still set strobes 3.5" commands (pinned; the log sees it).
+    So sel35 is cleared before any slot 6 phase access, by whoever
+    makes one (mailbox reviewer #3; U1 and U4 build and pin it).
+- **"Unchanged" is three checks** (verifier #2, A; lead #6), in one
+  shared helper, `Iwm::unchanged(&[(drive, image)])` (and
+  `Repl::disks_unchanged` for every disk a test inserted): no nibble
+  written or tried, each disk still in (an eject fails it), every nibble
+  track as `from_image` builds it, and the image equal. The image alone
+  hides a garbled sector (pinned). Every disk-read pin that predates T7a
+  (oracle, pythia, rom.rs) now uses it; the one whose tracks are damaged
+  on purpose keeps the nibble count. `nibbles_written` now survives
+  /RESET, so a reset mid-read can't hide a write.
+- **The disk log** (lead #6): `Iwm::disk_log`, off by default as
+  `io_log` is, kept across /RESET. It records every LSTRB command
+  (`Strobe { drive, ca: CA2 CA1 CA0, sel }`, whatever path raised it,
+  slot 6's phase code included), every mode-register write (`Mode`),
+  and every `$C031` write (`Diskreg`, through `Iwm::set_diskreg`). The
+  never-write pins assert against it. **The reader's table** (U1 lists
+  it in the ROM and pins it): DIRTN in and out (`000`, CA2 low/high),
+  STEP (`010`, CA2 low), motor on and off (`100`, CA2 low/high).
+  Nothing else; never eject (`110`, CA2 high), and not the
+  switched-latch clear (`001` + CA2) unless U4 needs it for #8's cache,
+  which it would post first.
+
+**U1, as built.** `rom/threadsnake/sony.s`, in `$FF` after iigs.s,
+native, entered through LONG veneers, its I/O long (`$00:C0xx`):
+- `sn_begin(drive)`: `$C031` = `$40` whole, LSTRB low, the mode `$0F`
+  through `sn_mode`, the drive, then the IWM's enable on (a real 3.5"
+  drive answers only while enabled; the model doesn't enforce it).
+  `$27` with nothing written if the enable never drops.
+- `sn_mode`: U11b's guard for the 3.5" side: the status first; a running
+  enable turned off and waited out (24 x 65,536 looks, past the IWM's
+  one-second timer); the mode; the status read back must show it.
+- `sn_cmd(index)`: only `sn_cmds`' five entries (`SN_IN`, `SN_OUT`,
+  `SN_STEP`, `SN_MON`, `SN_MOFF`); an index past them is refused, and
+  nothing is strobed. The lines are set with LSTRB low, then it rises once.
+- `sn_stat(reg)`: SENSE through Q6H/Q7L, never Q7H; nothing strobed.
+- `sn_end`: the motor off by its command, the enable off, the mode back
+  to `$00`, the lines low, `$C031` = `$00`.
+- `sn_stop`: both drives' motors off. ts_init calls it, so a reset
+  mid-read can't leave one spinning (#7).
+- **Slot 6 is guarded too:** rdblk writes `$C031` = `$00` before any
+  phase access, and Palimpsest's reset does the same. A program's
+  `poke(0xC031, 0x40)` used to send slot 6's recal to the 3.5" drive as
+  commands, and the read failed with FileNotFoundError. Now it reads
+  correctly and strobes nothing (pinned; the pin fails without the
+  store).
+- **Pins** (`src/rom.rs`, through `Repl::call`, a stub that `jsl`s a
+  routine): the table is exactly the five; each status line (DRVIN,
+  CSTIN on both drives, WRTPRT both ways, MOTORON both ways, TK0 both
+  ways) through the ROM; the session's log (strobes, modes `$0F`/`$00`,
+  `$C031` never read, from `io_log`); the guard with a running enable;
+  slot 6 after a 3.5" session, plain and with `$C031` poked to `$40` or
+  `$C0`; a reset with the motor on. A source lint, which proves itself
+  on mutations: the ROM only ever stores to `$C031`.
+- Left for U4 (noted, not built): `sn_begin` turns off a running
+  enable, so a 5.25" session left open (`pd_on`) would think its motor
+  was still on. U4's per-drive state owns that case.
+
+**U2, as built.** `sn_seek(track)` and `sn_spt(track)` in sony.s; state
+in bank `$03` (`sn_trk` per drive, `$030240`, beside prodos.s's).
+- The head's place is per drive, and unknown (`$FF`) after every reset
+  (sn_stop, from ts_init): a reset can cut a seek short. Unknown means a
+  recal first: DIRTN out, then steps until TK0 reads low, at most 90
+  (`SN_RECAL`). If TK0 never comes, the result is `$27` and the place
+  stays unknown. Pinned with a test-only switch,
+  `Drive35::stuck_off_track0`, off by default, as T6a's
+  `silent_half_tracks` was.
+- A seek sends DIRTN, then one STEP a track. Each step waits for the
+  STEP line to come back high, at most 4,096 looks; a step that never
+  ends is `$27` and the place unknown. The place is updated after each
+  step, so a yield keeps it.
+- **It yields** every 16 steps (`SN_RSTEP`: A = 1, carry set, as
+  rdblk's `PD_BUSY`). A real step is about 12 ms, so that is about
+  0.2 s between KILL and Ctrl-C polls. A recal cut short goes on at the
+  next call; a new session begins it again. U4's block layer is the
+  caller that polls between calls.
+- A track past 79 is `$27` with nothing strobed. `sn_spt` is 12 minus
+  track/16: 12, 11, 10, 9, 8 in the five zones.
+- Pins: a seek to every zone's first track, 79 and back to 0, on the
+  drive's own track and on `sn_trk`, one STEP strobe a track, every
+  strobe from the table; an unknown place (head at 40 on drive 2) steps
+  40 out and then 70 in, over several yielding calls; a stuck TK0 gives
+  up. The model's steps take no time, so the step-wait's bound is
+  pinned only as code. The real drive's timing stays to be checked on
+  Maddy's machine.
+- **The enable, from the log (lead #14).** `DiskEvent::Strobe` carries
+  `en` (the IWM's enable was on), and a new `DiskEvent::Sense { drive,
+  reg, en }` records each status read made with the 3.5" select set.
+  Every sony pin asserts that each strobe and status read happened with
+  the enable on, which a real drive needs and the model doesn't enforce.
+  The pin found one case: sn_mode's guard read the IWM's own status
+  with the 3.5" select set. So `sn_begin` now runs the guard with
+  `$C031` = `$00` and selects the 3.5" drives after it, and `sn_end`
+  returns the lines to slot 6 before writing the mode `$00`. A status
+  test pins exactly one logged status read per `sn_stat` call.
+- **C600G (reviewer #15, lead #16).** Palimpsest's `slot6` entry, after
+  the signature bytes, writes `$C031` = `$00`, so a boot entered
+  without a reset (the monitor's `C600G`, a program's jump) is guarded
+  too. Reset's store stays. Pin: `poke(0xC031, 0x40)`, then `$C600`
+  directly: the boot sector loads and runs, and nothing is strobed to
+  the 3.5" drive. Without the store, the boot never finishes
+  (mutation-checked).
+
+**U3, as built.** `sn_rdsec(sector | side << 8)` in sony.s reads a
+sector of the track under the session drive's head into `PD_BUF`
+(`$00:6C00`), the place rdblk's blocks go. Its buffers are in bank
+`$03`'s free run between the name lines and the lexer (`$032000`, with
+asserts both sides).
+- **First, the status:** no disk (CSTIN) is `$28` at once, as T6a's
+  "no disk"; a motor that isn't running is `$27` at once.
+- **The address search** decodes as it goes (D5 AA 96), taking the
+  field's five nibbles raw in a tight loop and translating after. A
+  first version translated each nibble as it came and missed nibbles at
+  16 us each, which the byte-for-byte pin caught. A field whose XOR
+  fails is skipped. A field of another track or side makes the place
+  unknown, and `sn_rdsec` returns `$27` with that flagged.
+- **`sn_rdts(track | side << 7 | sector << 8)`** is the read a block
+  layer calls (lead #23): it seeks, then reads. It is called again
+  while it says busy (A = 1): a seek's yield, or its one retry. On a
+  wrong track or side it returns busy once, and the next call
+  recalibrates (the place is unknown), seeks and reads again. A second
+  mismatch is `$27`. The request is remembered by its value; a new value,
+  or a new session, starts a fresh one. Pins: the verifier's case (the
+  ROM at 10, the head stepped to 40, a read of track 60: 50 steps in to
+  79, one recal of 79, 60 in, the right block); and a track whose
+  address fields all say 61 (one recal, then `$27`, the place unknown).
+- **The data field:** the mark within 1,024 polls, then 704 nibbles raw,
+  then the translation and the decode. The decode is the model's
+  three-checksum arithmetic as an 8-bit `adc` chain; the carry from the
+  c2 add feeds the c1 add (a `cpx` there broke it first, also caught by
+  the pin). The 12 tag bytes stay in `sn_dat`.
+- **The raw loop's cycles:** 21 a nibble when one is waiting: `lda` long
+  5 (one of them the slow `$C0EC` read), `bmi` 3, `sta` long,X 5, `inx`
+  2, `cpx` 3, `bne` 3. Each poll that finds no nibble costs 12 more (one
+  slow). At 2.8 MHz with the I/O cycle at 1 MHz plus up to one cycle of
+  sync, that is 8.0-8.9 us a nibble, and 4.8-5.8 us an extra poll,
+  against 16 us a nibble: a read lags its nibble by one poll at most.
+- **Budgets:** 36 address fields (3 turns of a 12-sector track), 4 bad
+  checksums, and 65,536 polls for the whole search. Measured: a disk
+  with nothing readable gives up in 43 frames; a bad checksum, or a
+  sector that isn't there, within 60.
+- **Pins:** sectors 0, middle and last of the first and last track of
+  every zone, both sides, byte for byte. A bad data field's checksum
+  ($27, bounded; its neighbour still reads). Sector 8 on an 8-sector
+  track. A wrong track ($27, the place unknown, then found again after
+  a recal). No motor, no disk, and an unformatted disk. All with the
+  enable on and the disk unchanged.
+- **Lead #19, in this commit:** a read of `$C031` returns bits 0-5 as 0,
+  and reset clears it (`System::reset`), per the Hardware Reference
+  ch. 7; pinned in system.rs.
+
+**U4, as built** (mailbox #26, ruled at #27).
+- **The block call** is `pd_blk(block)` on the lookup's unit
+  (`pd_unit`). Unit 0 (slot 6 drive 1) goes through the bridge's
+  rdblk, as before. Units 1 and 2 (the 3.5" drives) go through sony.s:
+  `sn_open` (the session, the motor, 8 spin-up waits that yield),
+  `sn_map` (cylinder-major), and `sn_rdts` in a loop with `vm_poll`
+  between busy returns. Past 1,599 is `$2D`.
+- **One drive session at a time (#12):** a 3.5" read ends a 5.25"
+  session (BR_PDOFF) and the other way round (`sn_close`). `pd_done`
+  and ts_clear_native end both. Pin: 5.25", 3.5", 5.25", then 3.5"
+  drive 2 in one session logs exactly the modes $04, $00, $0F, $00,
+  $04, $00, $0F, $00.
+- **A one-block cache:** within a session, the block `PD_BUF` holds
+  (unit, block) isn't read again, and a block that failed fails again
+  at once with its error. A hole, `pd_begin` and `pd_done` clear it.
+  So the root's probe of block 2 is the same read the walk makes next,
+  and a damaged disk's open() still gives up within T6a's 260 frames.
+- **The volume table** (`vt_*`, bank `$03` `$030250-$03028F`, cleared
+  by ts_init). It holds the root's unit and three entries: a name, 0
+  (no volume), `$FF` (not read) or `$FE` (a disk that can't be read:
+  online, so it can be the root, but has no name).
+  - The 3.5" drives' status is read once a disk session, in a session
+    of their own with the motor off. A switched or new disk has its
+    block 2 read, then SWITCHED is cleared with the sixth command,
+    `SN_CLRSW` ($09), posted at #26.
+- **Paths, sys.path and the importer:** as docs/threadsnake-disks.md's
+  "Volumes" says. sys.path is synced in `<findsrc>` and, from U5, in
+  `open()`'s path too (modules.s `md_volsync`; lazily, a deviation:
+  lead #39). The importer looks up the `'/'` entry as a relative
+  path. `pd_mkey` (a folder's map) is per unit now.
+- **T6a's pin changed (#27.1):** `'/PKG/data.txt'` with the root named
+  PKG and no folder PKG was FileNotFoundError; it now reads the root's
+  `data.txt`.
+- **Measured** (the oracle's U4 pins):
+  - the table's first lookup: 293 frames with only a 5.25" disk (T6a's
+    cold start), 329 with a 3.5" as well (its name read);
+  - after it, `open('/sub/x.txt')` is 114 frames with or without the
+    3.5", whose motor stays off;
+  - with no 5.25" disk, the first open is 382 frames, then 59;
+  - `import m` 135 frames, `import pk` 144 (T6a's pin: 175 and 172).
+- **A test-harness fix:** `Repl::call` now runs on Threadsnake's native
+  stack (from `br_s`) and puts `br_s` back after. On page 1, a routine
+  reaching the bridge (rdblk) had its return address overwritten,
+  because Palimpsest's code there runs from `$01FF`.
+
+**U4g, as built** (mailbox #30, #32, #34, #36; Maddy's ask: a faster
+gate). `scripts/gate.sh [--milestone] [BASE]` exports the index's tree
+and runs, in release:
+- **docs only** (`docs/**` except `threadsnake-deviations.md`, which
+  the oracle reads, and top-level `*.md`): `cargo test --release --lib`;
+- **anything else:** `cargo test --release --workspace` (lib, the oracle
+  with its torture corpus, pythia, real_rom and the rest);
+- **`--milestone`** adds one debug run of lib, the oracle and pythia, for
+  overflow checks and `debug_assert`s.
+
+One target dir (`GATE_TARGET`) is shared across gates. It runs at nice
+15 with 4 jobs and 4 test threads, after a wait for the load to fall to
+16. `gate.sh --select` prints the choice for the paths on stdin; a lib
+test (`gate_selection`) pins it, the verifier's #33 cases and #36's
+included. From U4g on, every commit's tree passes gate.sh, and the
+milestones (U5, the close) pass gate.sh --milestone. The bench stays
+separate.
+
+**U4h** (the verifier's #42, ruled at #43 and #45). `roms/` is
+gitignored, so gate.sh's export had none, and real_rom, self_test and
+ai_card's ROM tests skipped with a note and counted as passed. U3's
+"GS/OS boot tests included" ran them as skips; the verifier's own U3
+gate, with `roms/` linked, did boot them, so #19 was met. Now:
+- gate.sh links the checkout's `roms/` into the export and sets
+  `TS_GATE=1`, saying so when the checkout has none.
+- Every skipping test goes through one helper,
+  `honeycrisp::machine::gate_missing`, which panics under the variable:
+  the ROM tests, and the oracle's skip without python3.
+- gate.sh's diff uses `--no-renames`, so a move out of `src/` selects by
+  both of its paths.
+- Pins: the helper panics when required and only notes otherwise; a
+  lint fails any test that skips on its own; and gate.sh sets the
+  variable and diffs without renames.
+**U5, as built (the milestone).**
+- **The library:** CPython 3.13.15's `Lib/heapq.py` (603 lines, 23 KB),
+  byte for byte (the pin compares it with the host's), in
+  `tests/threadsnake/libs/heapq_35`. A libs case with `# disk: 3.5` in
+  its main.py goes on an 800K disk in 3.5" drive 1, with no 5.25" disk,
+  so the root is the 3.5". It matches CPython: 1,331 frames normal,
+  3,099 under torture.
+  - main.py doesn't call `heapq.merge` (Open, below).
+  - It doesn't print `heappop([])`'s message: CPython runs its C
+    `_heapq`, whose text differs from heapq.py's own fallback, which is
+    what the IIgs runs.
+- **Ctrl-C and KILL mid-read** on the 3.5" stop within a block, as T6a's
+  do. KeyboardInterrupt; the 3.5" motor, the IWM's enable and `$C031`
+  all off; nothing written. Both pins fail without ts_clear_native's
+  `sn_close` (mutation-checked).
+- **sys.path (#39):** synced at the first `open()` as well as the first
+  `import`. The deviation line and its pin are in.
+- **Measured:** a 59-block file reads in 719 frames from the 3.5", 12.2
+  frames a block (about 1.5 turns each: the 2:1 interleave isn't used).
+
+**U5b** (the verifier's #53, ruled at #54): sys.path's volume entries
+track the drives. Before, every re-read of a 3.5" name appended another
+'/NAME' (re-inserting VERVOL twice gave three).
+- `md_volsync` first takes out the '/NAME' strs it added itself
+  (`vt_own`, by identity) whose volume has gone or changed name.
+- Then it adds each online volume's, unless an equal str is there
+  already. A program's own entries are never touched.
+- One U4 bug fixed on the way: `vt_scan`'s no-disk path cleared the
+  wrong unit's sync bit (A held 0, not the unit), so an ejected volume
+  was never seen as gone.
+- Pin: #53's sequence. Re-inserting gives one '/VERVOL'; a swap gives
+  ['/', '/DUO']; a program's `sys.path.append('/VERVOL')` survives
+  DUO's eject; VERVOL coming back isn't doubled. The deviations line on
+  a removed volume's entry is gone.
+
+**U5c** (the verifier's #56, ruled at #57): `vt_own` is a GC root.
+- It named the ROM's own '/NAME' strs but didn't keep them alive. A
+  program that took one out of sys.path freed it, its own str could land
+  at that address, and at the next eject the ROM took the program's
+  entry out (seen under torture; in a normal run whenever a collection
+  fell between the two).
+- Now `gc_roots` marks `vt_own`'s entries. ts_init clears the table
+  before `hp_init`, so no collection follows a pointer into the old
+  heap.
+- Pin: #56's sequence ends at `['/', '/VERVOL']` both normal and under
+  torture; it failed under torture before the fix.
+- A lint that every bank-`$03` table holding heap pointers is in
+  gc_roots would need each table marked as holding pointers, so it can
+  only check what is already annotated. It goes to the Open list.
+
+#### T7b: writing, save(), and the compiled cache
+
+**Carried forward from T7a's close (reviewer, mailbox #52; ruled):**
+- **Writes are strict where '/X' is ambiguous.** A write (create,
+  `open(..., 'w'/'a')`, `save()`) whose path's first component names
+  both an online volume and a root folder raises OSError and writes
+  nothing. So does a write through a volume that was ejected and would
+  fall through to a root folder. Reads keep T7a's rules. This needs a
+  pin, and an `/audit` item.
+- **wrblk keeps pd_blk's one-block session cache coherent.** It updates
+  or invalidates the cache. Pin: a block written, then read back in the
+  same session.
+- **Tier 2 resolves volumes itself,** over ProDOS's ON_LINE list. A stock
+  ROM sees more volumes than T7a's three drives (slot 6 drive 2,
+  SmartPort, the RAM disk), so '/' and '/X' must be defined over that
+  list with the same precedence.
+- **Read a track at a time** (T7a's Open list) is worth doing in T7b's
+  U6, since writes want the same per-track buffer.
+
+
+| Unit | Builds | RED pin |
+|---|---|---|
+| U6 | `wrblk` on both drives: GCR encode, the IWM's write mode (Q6/Q7) and its handshake, write-protect refused before the first write, and every block read back after writing | a block written and read back on each drive; a protected disk raises, with the image unchanged |
+| U7 | the ProDOS write layer: the volume bitmap (allocate and free), create a file entry, seedling to sapling to tree growth, eof, the ProDOS date and time from the battery clock, a directory that grows a block, and PYNAMES kept in step | an image the host's ProDOS reader (`src/prodos.rs`) and a GS/OS boot both accept, file for file |
+| U8 | `open(path, 'w' / 'a')`, `write`, `flush`, `close`, `with`; ProDOS type TXT for `.py` and data files | oracle programs that write, then read back |
+| U9 | `save(name)` at the REPL: the program buffer to `NAME.PY` | a save, a reset, then `import` and `run` |
+| U10 | the compiled cache: its format (header, the names it uses as strings, the constants and code objects, relinked at load), written on import beside the source, and validated on load (any mismatch compiles the source) | a cache used; a stale, truncated, corrupt or crafted cache ignored, with the same output |
+| U11 | milestone: write a program on the machine, `save()` it, reset, load it from the cache; torture; then `/audit` | the whole cycle, on both drives |
+
+**Crash consistency is part of the format.** Every operation orders its
+writes so that power lost between any two of them leaves a disk
+ProDOS reads without error:
+1. data blocks;
+2. index blocks;
+3. the directory entry (eof, size, blocks used);
+4. the bitmap last.
+
+A loss can leak blocks, which a later bitmap check can free, but can
+never leave a file pointing at a free block. U7 pins it by cutting
+power at every write of a create and of an append, then reading the
+image with `src/prodos.rs`.
+
+**The cache's rules:**
+- It is never a trust boundary. A crafted cache can hold any bytecode,
+  so the loader checks its structure (counts, offsets and name indices
+  in range, jump targets inside the code) before running any of it.
+  `/audit` tries to break that.
+- Where it lives (a sibling `NAME.PYC`, or a cache directory) is U10's
+  call, by measurement against ProDOS's 15-character names and
+  PYNAMES.
+
+**Estimate:** T7a has 6 units, about 4-6 hours of team time. T7b has 6
+units plus the audit, about 8-12 hours. The risks are the write
+protocol's timing on the emulator, crash ordering, and the cache's
+validation.
+
 ### Host tool
 
 `src/bin/honeycrisp-disk.rs`: builds a ProDOS `.po` image (140 KB or 800 KB)
@@ -4377,11 +4798,23 @@ Per slice, the RED test that starts it, and its acceptance:
 - **3.5" drives: decided (Maddy, 2026-10-09).** 5.25" in T6, on Palimpsest's
   existing sector code; the 3.5" GCR driver (5 speed zones, two sides, the
   `$C031` select) is its own slice T7, right after.
+- **The 3.5" reads a sector a block, 12.2 frames a block** (T7a U5: a
+  59-block file in 719 frames, about 1.5 turns a block). Reading a track
+  at a time into a buffer would use the 2:1 interleave. T7b's writes
+  will want the same per-track buffer (lead #39).
+- **A builtin iterator's `__next__` as an attribute**
+  (`iter(x).__next__`): Threadsnake has `next(it)` but not the bound
+  method, so CPython's `heapq.merge` raises AttributeError (found in
+  T7a U5).
+- **A GC-root lint for bank `$03`'s pointer tables** (T7a U5c, #57):
+  annotate each table that holds heap pointers, and fail when one isn't
+  marked in `gc_roots`. Also, extend the skip lint to `src/` (#48).
 - **Floats.** Tier 2, as planned, so `colorsys` and the like wait. Many
   libraries use a float somewhere, so after T6 floats may be the most
   valuable next step.
 - **Out of scope for Tier 1:**
-  - bytecode files on disk (the deliberate one-way door)
+  - bytecode files on disk as anything but a disposable cache (T7: a
+    cache may sit beside the source, but nothing may depend on it)
   - floats and big integers
   - `async`
   - the `re` module, in ROM, in any tier (Maddy, 2026-10-14). CPython's
@@ -4390,6 +4823,5 @@ Per slice, the RED test that starts it, and its acceptance:
     findall, sub, split) can come later as a pure-Python library on disk,
     imported through T6a, at no ROM cost and with a deviation line for
     what it leaves out.
-  - writing to disk
   - an on-machine editor
   - 80 columns (still wanted, still separate)

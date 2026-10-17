@@ -310,7 +310,21 @@ gc_roots:
         jsr gc_mark             ; (0: an immediate, nothing)
         plx
         bra @trk
-@root0: ldx #PL_N*4             ; the prelude's functions
+@root0: ldx #VT_UNITS*4          ; the '/NAME' strs the ROM put in sys.path
+@own:   dex                     ; (prodos.s vt_own: compared by identity,
+        dex                     ; so kept alive while named; T7a U5c, #56)
+        dex
+        dex
+        bmi @root0p
+        lda f:vt_own,x
+        sta t0
+        lda f:vt_own+2,x
+        sta t0+2
+        phx
+        jsr gc_mark             ; (0: none, nothing)
+        plx
+        bra @own
+@root0p: ldx #PL_N*4            ; the prelude's functions
 @pl:    dex
         dex
         dex

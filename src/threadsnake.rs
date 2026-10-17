@@ -21,6 +21,9 @@ pub struct Repl {
     pub m: Machine,
     /// Serial bytes already returned to the caller.
     seen: usize,
+    /// Every image `insert_disk` put in, and its drive, for
+    /// `disks_unchanged`.
+    inserted: Vec<(usize, Vec<u8>)>,
 }
 
 /// The output of one line typed at the REPL.
@@ -67,7 +70,7 @@ impl Repl {
                     m.run_frame();
                 }
                 m.sys.write(TS_FLAGS as u32, TS_SERIAL);
-                return Ok(Repl { m, seen: 0 });
+                return Ok(Repl { m, seen: 0, inserted: Vec::new() });
             }
         }
         Err(format!("no >>> prompt after {BOOT_FRAMES} frames:\n{}", screen(&m).join("\n")))
@@ -83,7 +86,61 @@ impl Repl {
     /// Put a ProDOS image (.po, 140K) in slot 6 drive 1, where `import`
     /// and `open()` read (T6a).
     pub fn insert_disk(&mut self, image: &[u8]) -> Result<(), String> {
-        self.m.insert_disk(0, image, "disk.po")
+        self.insert_disk_at(0, image)
+    }
+
+    /// The same in `drive` (0, 1): an 800K image goes in that 3.5"
+    /// drive (slot 5), anything else in that Disk II (slot 6).
+    pub fn insert_disk_at(&mut self, drive: usize, image: &[u8]) -> Result<(), String> {
+        self.m.insert_disk(drive, image, "disk.po")?;
+        self.inserted.push((drive, image.to_vec()));
+        Ok(())
+    }
+
+    /// Call the ROM's long entry `addr` from a stub at `$00:0370` (`jsl`,
+    /// then a branch to itself), in native mode, A16 I16, interrupts
+    /// masked, D = Threadsnake's direct page, A = `a`; run until it
+    /// returns, `max` instructions at most. The CPU is put back as it was
+    /// (memory and I/O keep what the routine did); the CPU at the return
+    /// comes back (A, P's carry). For pins on ROM routines Python doesn't
+    /// reach (T7a U1). Page 3's low half is Palimpsest's boot sector
+    /// buffer only, unused once Threadsnake runs.
+    pub fn call(&mut self, addr: u32, a: u16, max: u64) -> Result<crate::cpu::Cpu, String> {
+        const STUB: u16 = 0x0370;
+        let saved = self.m.cpu.clone();
+        let code = [0x22, addr as u8, (addr >> 8) as u8, (addr >> 16) as u8, 0x80, 0xFE];
+        for (i, &b) in code.iter().enumerate() {
+            self.m.sys.write(STUB as u32 + i as u32, b);
+        }
+        // The stack: Threadsnake's native one, below the REPL's frames
+        // (the bridge saved its S in br_s, $08F8, on the way into GETLN).
+        // Not page 1: a routine reaching the bridge (rdblk) runs
+        // Palimpsest there from $01FF. br_s is put back after, for the
+        // REPL's way out of GETLN.
+        const BR_S: u32 = 0x00_08F8;
+        let br_s = [self.m.sys.read(BR_S), self.m.sys.read(BR_S + 1)];
+        let c = &mut self.m.cpu;
+        (c.e, c.p, c.a, c.d, c.pbr, c.dbr, c.pc) = (false, 0x04, a, crate::rom::TS_DP, 0, 0, STUB);
+        c.s = u16::from_le_bytes(br_s);
+        let mut out = Err(format!("${addr:06X} didn't return within {max} instructions"));
+        for _ in 0..max {
+            if self.m.cpu.pbr == 0 && self.m.cpu.pc == STUB + 4 {
+                out = Ok(self.m.cpu.clone());
+                break;
+            }
+            self.m.cpu.step(&mut self.m.sys);
+        }
+        self.m.sys.write(BR_S, br_s[0]);
+        self.m.sys.write(BR_S + 1, br_s[1]);
+        self.m.cpu = saved;
+        out
+    }
+
+    /// The never-write check on every disk inserted (`Iwm::unchanged`:
+    /// no nibble written, each still in, its tracks and image as built).
+    pub fn disks_unchanged(&mut self) -> Result<(), String> {
+        let disks: Vec<(usize, &[u8])> = self.inserted.iter().map(|(d, i)| (*d, &i[..])).collect();
+        self.m.sys.iwm.unchanged(&disks)
     }
 
     /// Put `src` in the program buffer, where `run()` finds it.
