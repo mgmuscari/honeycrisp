@@ -49,6 +49,9 @@ pw_swhit = pw_base + $88    ; latch is watched (0: none), and a switch seen
 pw_inrun = pw_base + $8A    ; U8 (#26): a run() is going (repl.s ts_rerun),
 pw_kill  = pw_base + $8C    ; and it, or a statement, ended in a hard stop
                             ; (unwind.s ex_uncaught: KILL)
+pw_obj   = pw_base + $8E    ; U8b (#44): the writer's file object, weakly
+                            ; (no root: gc.s gc_wcheck clears it, and sets
+pw_drop  = pw_base + $92    ; pw_drop, when a collection finds it unmarked)
 ; The write handle (U7b; one at a time, mailbox #18):
 pw_ctyp  = pw_base + $100   ; pw_create: the new file's type
 pw_src   = pw_base + $102   ; pw_write: where its bytes are (long)
@@ -105,7 +108,7 @@ pw_vid   = pw_base + $1E0   ; the volume's name (16) and creation stamp (4)
 pw_dat   = $033A00          ; the data block the file's end is in (512)
 pw_ix    = $033C00          ; the index block being filled (512)
 pw_mst   = $033E00          ; a tree's master block (512)
-        .assert TS_STATE_END <= pw_base && pw_new + PW_NMAX*2 <= pw_pmode && pw_kill + 2 <= pw_ctyp && pw_new + PW_NMAX*2 <= pw_ctyp && pw_pool + PW_NMAX*2 <= pw_ist && pw_fl + PW_FMAX*2 <= pw_ixj && pw_tent + 39 <= pw_vid && pw_vid + 20 <= pw_dat && pw_mst + 512 <= nm_heads, "pdwrite.s's state in bank $03"
+        .assert TS_STATE_END <= pw_base && pw_new + PW_NMAX*2 <= pw_pmode && pw_drop + 2 <= pw_ctyp && pw_new + PW_NMAX*2 <= pw_ctyp && pw_pool + PW_NMAX*2 <= pw_ist && pw_fl + PW_FMAX*2 <= pw_ixj && pw_tent + 39 <= pw_vid && pw_vid + 20 <= pw_dat && pw_mst + 512 <= nm_heads, "pdwrite.s's state in bank $03"
 
         LONG pw_alloc_l, pw_alloc
         LONG pw_free_l, pw_free
@@ -117,6 +120,7 @@ pw_mst   = $033E00          ; a tree's master block (512)
         LONG pw_openpy_l, pw_openpy
         LONG pw_atprompt_l, pw_atprompt
         LONG pw_reset_l, pw_reset
+        LONG pw_dropped_l, pw_dropped
         LONG pw_stamp_l, pw_stamp
 
 pw_bits: .byte $80, $40, $20, $10, $08, $04, $02, $01
@@ -1009,6 +1013,8 @@ pw_close:
         lda #$0000
         sta f:pw_hst
         sta f:pw_swu
+        sta f:pw_obj
+        sta f:pw_obj+2
         lda f:pw_herr
         sec
         rts
@@ -1051,6 +1057,8 @@ pw_close:
         sta f:pw_pn
         sta f:pw_pi
         sta f:pw_swu
+        sta f:pw_obj            ; (no file object to watch: U8b)
+        sta f:pw_obj+2
         clc
         rts
 
@@ -1064,8 +1072,11 @@ pw_close:
 pw_atprompt:
         lda f:pw_kill
         bne @drop
+        lda f:pw_drop           ; (a dropped writer's object: committed,
+        bne @com                ; as CPython's refcount closes it, U8b)
         lda f:pw_inrun
         beq @x
+@com:
         lda f:pw_hst
         beq @x
         jsl pd_begin_l
@@ -1081,7 +1092,31 @@ pw_atprompt:
 @drop:  jsr pw_reset
 @x:     lda #$0000
         sta f:pw_inrun
+        sta f:pw_drop
         clc
+        rts
+
+; A dropped writer (pw_drop: its file object unreachable at a collection,
+; gc.s gc_wcheck) committed and closed natively, in a disk session of its
+; own (U8b, #44: never inside the collection). Carry set, A = the error:
+; then it is closed all the same.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+pw_dropped:
+        lda f:pw_drop
+        beq @x
+        lda #$0000
+        sta f:pw_drop
+        lda f:pw_hst
+        beq @x
+        jsl pd_begin_l
+        jsr pw_close
+        php
+        pha
+        jsl pd_done_l
+        pla
+        plp
+        rts
+@x:     clc
         rts
 
 ; The writer abandoned (a reset: repl.s ts_init; a hard stop): nothing
@@ -1089,6 +1124,9 @@ pw_atprompt:
 ; Entry A16 I16; exit A16 I16.
 pw_reset:
         lda #$0000
+        sta f:pw_obj
+        sta f:pw_obj+2
+        sta f:pw_drop
         sta f:pw_hst
         sta f:pw_swu
         sta f:pw_swhit
@@ -1180,6 +1218,8 @@ pw_failc:
         lda #$0000
         sta f:pw_hst
         sta f:pw_swu
+        sta f:pw_obj
+        sta f:pw_obj+2
         lda f:pw_herr
         sec
         rts

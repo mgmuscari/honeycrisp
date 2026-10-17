@@ -1588,6 +1588,8 @@ fl_src: .byte "class TextIOWrapper:",10
         .byte "\t\tself.mode = mode",10
         .byte "\t\tself.closed = False",10
         .byte "\t\tself._w = text is None",10    ; (T7b U8: a writer's text is
+        .byte "\t\tif self._w:",10
+        .byte "\t\t\t<fw>(5, self)",10
         .byte "\tdef _live(self):",10             ; on the disk, through <fw>)
         .byte "\t\tif self.closed:",10
         .byte "\t\t\traise ValueError('I/O operation on closed file.')",10

@@ -138,7 +138,10 @@ ts_repl:
         jsl ig_untrack_l        ; (>>> ends play()'s tracks; notes play on
                                 ; to their deadlines: #40)
         jsr ts_vmreset
-        jsl pw_atprompt_l       ; (run()'s writer committed, a KILLed one
+        lda f:pw_hst            ; (a writer open: a collection, so one
+        beq @nw                 ; whose object the line dropped is
+        jsr gc_collect          ; committed below: T7b U8b, #44)
+@nw:    jsl pw_atprompt_l       ; (run()'s writer committed, a KILLed one
         bcc @saved              ; abandoned: pdwrite.s, T7b U8)
         ldx #s_unsaved & $FFFF
         jsr ts_puts

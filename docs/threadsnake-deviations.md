@@ -399,10 +399,17 @@ type TXT. What differs from CPython:
 - Other modes (`'x'`, `'+'`, `'b'`) stop with `ValueError: Threadsnake's
   open() reads, writes and appends text: mode 'w+'`, before the path is
   looked at. Pinned by `tests/threadsnake/open_mode_dev.py`.
-- **One file is open for writing at a time** (mailbox #18). A second
-  `open(..., 'w')` or `'a'` while one is open is `OSError: only one file
-  may be open for writing`, and the first is unaffected. Reading stays
-  unlimited. Pinned by `tests/threadsnake/libs/open_two_writers_dev`.
+- **One file is open for writing at a time** (mailbox #18, #44). A
+  second `open(..., 'w')` or `'a'` while the first file object is still
+  reachable is `OSError: only one file may be open for writing`, and the
+  first is unaffected. That includes `f = open(b, 'w')` while `f` still
+  holds the first: the name is rebound only after the open. A first one
+  that nothing reaches any more is closed (saved) first, as CPython's
+  refcount closes it: `open(a, 'w').write(s)` twice works. It is found
+  by a collection at the second open, at a read's open, and at the end
+  of each `>>>` line. Reading stays unlimited. Pinned by
+  `tests/threadsnake/libs/open_two_writers_dev` and
+  `tests/threadsnake/libs/open_dropped`.
 - A file written is on the disk when it is closed or flushed, when the
   program run() ran ends (its normal end, an uncaught exception, an
   uncaught Ctrl-C), as CPython's exit closes files. A file opened at
@@ -410,7 +417,8 @@ type TXT. What differs from CPython:
   Pythia's KILL (as `os._exit`), abandon an open file: nothing more is
   written, the file on the disk is as it was before it was opened for
   writing (a copy is written, then swapped in), and the blocks it had
-  taken are lost until the disk is checked. Pinned by
+  taken are lost until the disk is checked. That holds between block
+  writes. A reset while the drive is writing can destroy the block being written, including a directory block, which can make every file in that directory unreachable. This is true of ProDOS on real hardware too. Don't reset while a disk is being written. Pinned by
   `tests/threadsnake/libs/open_unclosed` and src/rom.rs's U8 pins.
 - `read` on a file open for writing is `OSError: not readable`, and
   `write` on one open for reading `OSError: not writable`, where CPython

@@ -64,7 +64,7 @@ stop and step; an int's real, imag, numerator and denominator.
 
 The machine's own builtins:
 - peek(address) reads a byte at a 24-bit address; poke(address, byte) writes one.
-- run() compiles and runs the program buffer (bank $02); it clears the globals first. save(name) writes it to the disk as NAME.py.
+- run() compiles and runs the program buffer (bank $02); it clears the globals first. save(name) writes it to the disk as NAME.py. Never reset while a disk is being written.
 - monitor, called with no arguments, goes to Palimpsest's * monitor; it needs the keyboard, so inside
   your exec it is refused (RuntimeError).
 - pythia() is this driver, the one serving you: leave it alone.

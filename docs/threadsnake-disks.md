@@ -159,7 +159,7 @@ byte written is ordinary ProDOS that ProDOS 8 and GS/OS read.
 
   A cut can leave blocks marked used that nothing reaches, which a disk
   check can free. A block torn by the cut itself (the volume bitmap, a
-  directory block) is outside this, as on ProDOS.
+  directory block) is outside this, as on ProDOS. A reset while the drive is writing can destroy the block being written, including a directory block, which can make every file in that directory unreachable. This is true of ProDOS on real hardware too. Don't reset while a disk is being written.
 - **Before writing,** the ROM checks the disk is the one the file was
   opened on: its volume name and creation date, the file's entry, and
   the blocks it took. A 3.5" drive's disk-switched line is checked

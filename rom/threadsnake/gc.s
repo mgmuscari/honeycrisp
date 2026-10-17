@@ -263,6 +263,7 @@ gc_collect:
         inc a
         sta f:gc_count+2
 @c:     jsr gc_roots
+        jsr gc_wcheck           ; (the writer's object: dropped? T7b U8b)
         jsr gc_sweep
         lda hp_ptr              ; the sweep may lower it; the rest goes back
         pha
@@ -275,6 +276,27 @@ gc_collect:
         pla
         sta hp_ptr
         rts
+
+; The open writer's file object (pdwrite.s pw_obj, held weakly: no root)
+; left unmarked by the marking just done is unreachable: pw_drop, and the
+; slot cleared before the sweep frees it (T7b U8b, #44). The commit is
+; the caller's, after the collection (pw_dropped, pw_atprompt).
+; Entry A16 I16; exit A16 I16. A, p2 clobbered (in gc_collect's saved range).
+gc_wcheck:
+        lda f:pw_obj+2
+        beq @x
+        sta p2+2
+        lda f:pw_obj
+        sta p2
+        lda [p2]
+        cmp #$0100              ; (marked: its high byte)
+        bcs @x
+        lda #$0001
+        sta f:pw_drop
+        lda #$0000
+        sta f:pw_obj
+        sta f:pw_obj+2
+@x:     rts
 
 ; Mark from every root.
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.

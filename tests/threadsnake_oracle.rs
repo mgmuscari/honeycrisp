@@ -1792,3 +1792,35 @@ fn save_over_a_program_swaps_it_whole_at_every_power_cut() {
     assert_eq!(seen, (true, true));
     checks(cuts.last().unwrap(), false);
 }
+
+// ---- T7b U8b: a dropped writer is closed (#44) ---------------------------
+
+#[test]
+fn a_dropped_writer_is_closed_at_the_prompt_and_a_reachable_one_is_not() {
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk(&old_disk()).unwrap();
+    // Two statements at >>>: the first's file object is gone by the second.
+    assert_eq!(r.exec("open('a.txt', 'w').write('x\\n')", 6000).unwrap().text, "2\n");
+    assert_eq!(file_on(&disk_now(&mut r), "a.txt").unwrap(), b"x\r", "closed at the line's end");
+    assert_eq!(r.exec("open('b.txt', 'w').write('y\\n')", 6000).unwrap().text, "2\n");
+    assert_eq!(file_on(&disk_now(&mut r), "b.txt").unwrap(), b"y\r");
+    // A reachable writer stays open, and a second open is still the error.
+    r.exec("g = open('g.txt', 'w')", 6000).unwrap();
+    assert_eq!(r.exec("open('h.txt', 'w')", 6000).unwrap().text, "OSError: only one file may be open for writing\n");
+    r.exec("g.write('g\\n'); g.close()", 6000).unwrap();
+    assert_eq!(file_on(&disk_now(&mut r), "g.txt").unwrap(), b"g\r");
+    checks(&disk_now(&mut r), false);
+}
+
+#[test]
+fn a_dropped_writer_is_closed_under_torture() {
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk(&old_disk()).unwrap();
+    r.torture();
+    r.load_program("open('a.txt', 'w').write('x' * 600 + '\\n')\nl = [str(i) for i in range(300)]\nopen('b.txt', 'w').write('y\\n')\nprint('ok')\n").unwrap();
+    assert_eq!(r.exec("run()", 120_000).unwrap().text, "ok\n");
+    let img = disk_now(&mut r);
+    checks(&img, false);
+    assert_eq!(file_on(&img, "a.txt").unwrap(), ("x".repeat(600) + "\r").as_bytes());
+    assert_eq!(file_on(&img, "b.txt").unwrap(), b"y\r");
+}

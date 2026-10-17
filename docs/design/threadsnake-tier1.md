@@ -4849,7 +4849,8 @@ Each half is mutation-checked.
   has poisoned the handle, so its commit writes nothing). A writer
   opened at >>> stays open across statements. A reset (`pw_reset` in
   ts_init) and a hard stop (ex_uncaught: KILL's) abandon it: nothing
-  written, the old file whole, its blocks leaked.
+  written, the old file whole between block writes, its blocks leaked
+  (#48: A reset while the drive is writing can destroy the block being written, including a directory block, which can make every file in that directory unreachable. This is true of ProDOS on real hardware too. Don't reset while a disk is being written.)
 - **The oracle grows:**
   - every libs case runs CPython in a temp copy of its folder;
   - a case marked `# writes` may change its disk, and must leave one that
@@ -4894,6 +4895,26 @@ There is no cache yet (U10). Pins:
 - save over an existing DEMO.PY with a cut before every block write,
   stepping the CPU: each cut is clean and holds the old program or the
   new, whole, and both are seen.
+
+**U8b, as built (#44, #48, #50).** A writer whose file object nothing
+reaches is committed, as CPython's refcount closes it.
+- The writer's TextIOWrapper registers itself in `__init__`
+  (`<fw>(5, self)`) in `pw_obj`, a weak slot that is no root.
+- gc.s `gc_wcheck` runs between the mark and the sweep: an unmarked
+  pw_obj sets `pw_drop` and clears the slot.
+- The commit (`pw_dropped`) is never inside the collection. It comes
+  after one run at a second open for writing, at a read's open or an
+  import's source read, and at the end of each >>> line (only while a
+  writer is open). run()'s end commits as before.
+- A writer still reachable at a second open is the OSError, which
+  includes `f = open(b, 'w')` while `f` holds the first.
+- Pins: libs/open_dropped (the one-line idiom twice, and in a loop, read
+  back; normal and torture); at >>> each line's dropped writer saved and
+  a reachable one's second open refused; under torture the 600-byte
+  write survives 300 allocations.
+- Mutation: without gc_wcheck, both pins fail.
+- Wording: #48's reset text in the deviations, disks.md and here; the
+  Pythia reference gets "never reset while a disk is being written".
 
 **Estimate:** T7a has 6 units, about 4-6 hours of team time. T7b has 6
 units plus the audit, about 8-12 hours. The risks are the write

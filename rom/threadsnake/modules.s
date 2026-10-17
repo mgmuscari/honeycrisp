@@ -1020,6 +1020,7 @@ fl_read:
         ldx #1
         ldy #1
         jsr bi_nargs
+        jsr fl_wdrop            ; (a dropped writer first: T7b U8b)
         jsl pd_begin_l          ; (a disk session of its own)
         jsl vt_need_l           ; (the volume table: sys.path's '/NAME's,
         bcs @vols               ; as <findsrc>'s, lead #39)
@@ -1039,6 +1040,7 @@ bi_findsrc:
         ldx #2
         ldy #2
         jsr bi_nargs
+        jsr fl_wdrop            ; (a dropped writer first: T7b U8b)
         jsl pd_begin_l
         jsl vt_need_l           ; (the volume table, and sys.path's '/NAME'
         bcs @vols               ; for each other online volume: T7a U4)
@@ -1489,8 +1491,11 @@ bi_fw:
         cmp #1
         beq fw_wr
         cmp #4
-        bne @fc
+        bne @f5
         jmp fw_prog
+@f5:    cmp #5
+        bne @fc
+        jmp fw_watch
 @fc:
         jsl pd_begin_l
         lda m0
@@ -1558,6 +1563,30 @@ bi_save:
         sta f:tc_fn+2
         rts
 
+; A read, while a writer is open: a collection first, and the writer
+; committed if its file object is gone (U8b, #44: CPython's refcount has
+; closed it by then, so the read sees what it wrote).
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+fl_wdrop:
+        lda f:pw_hst
+        beq @x
+        jsr gc_collect
+        jsl pw_dropped_l
+@x:     rts
+
+; <fw>(5, f): the writer's file object, held weakly (pdwrite.s pw_obj,
+; U8b: a collection that finds it unreachable has it committed).
+fw_watch:
+        lda f:pw_hst
+        beq @x
+        ldy #4
+        lda [bi_args],y
+        sta f:pw_obj
+        ldy #6
+        lda [bi_args],y
+        sta f:pw_obj+2
+@x:     jmp fw_none
+
 ; <fw>(0, path, mode)
 fw_open:
         ldy #4                  ; the path: a str
@@ -1589,6 +1618,11 @@ fw_open:
         sta f:pw_pmode
         lda #$0004              ; (TXT: text mode writes text)
         sta f:pw_ctyp
+        lda f:pw_hst            ; a writer open: dropped? (a collection
+        beq @free               ; first: U8b, #44; the commit after it)
+        jsr gc_collect
+        jsl pw_dropped_l
+@free:
         jsl pd_begin_l
         jsl vt_need_l           ; (sys.path's '/NAME's, as a read's)
         bcs @vols
