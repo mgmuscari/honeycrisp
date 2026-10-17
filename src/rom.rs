@@ -4762,8 +4762,9 @@ mod tests {
                 let e = v.entries(2).into_iter().find(|e| e.name == old.name).unwrap();
                 assert!(v.read(&e) == o.read(&old), "unit {unit} cut {k}: {} untouched", old.name);
                 if let Some(e) = root_entry(img, "T.DAT") {
-                    let got = v.read(&e);
-                    assert!(got[..] == data[..got.len()], "unit {unit} cut {k}: T.DAT is a prefix of what was written");
+                    // (U8c, #55: the entry is written at the commit: a new
+                    // file appears whole or not at all)
+                    assert!(v.read(&e) == data, "unit {unit} cut {k}: T.DAT there, but not whole");
                 }
             }
             let last = snaps.last().unwrap();
@@ -4817,7 +4818,7 @@ mod tests {
         let img = image_of(&mut r, 0);
         let rep = crate::prodos::check(&img);
         assert!(rep.ok(), "{rep:?}");
-        assert_eq!(root_entry(&img, "BIG.DAT").unwrap().eof, 0, "the create committed, the data never was");
+        assert!(root_entry(&img, "BIG.DAT").is_none(), "never committed: no entry (U8c, #55)");
     }
 
     // ---- T7b U7c: 'w' over a file, 'a', flush; copy-on-write; identity ---
@@ -5324,12 +5325,13 @@ mod tests {
             let rep = crate::prodos::check(cut);
             assert!(rep.ok(), "cut {k}: {:?}", rep.errors);
             let v = crate::prodos::Volume::new(cut);
+            if root_entry(cut, "ODD.NAME.1.PY").is_some() && v.lookup("_odd_name.py").is_none() { seen[1] = true; }
             let listed = v.lookup("_odd_name.py");
             let entry = root_entry(cut, "ODD.NAME.1.PY");
             match (entry, listed) {
                 (None, None) => seen[0] = true,
-                (Some(_), None) => seen[1] = true,
-                (Some(_), Some(e)) => { seen[2] = true; let d = v.read(&e); assert!(d.is_empty() || d == b"q = 1\n", "cut {k}"); }
+                (Some(e), None) => { assert!(v.read(&e) == b"q = 1\n", "cut {k}: unlisted, but not whole"); }
+                (Some(_), Some(e)) => { seen[2] = true; assert!(v.read(&e) == b"q = 1\n", "cut {k}: listed, but not whole"); }
                 (None, Some(_)) => panic!("cut {k}: a map line naming no file"),
             }
         }
@@ -5472,5 +5474,53 @@ mod tests {
             assert_eq!(pw_close(&mut r), (0x2E, true), "at {at}: close says the disk changed");
             sn(&mut r, "pd_done_l", 0);
         }
+    }
+
+    // ---- T7b U8c: a create is written at its first commit (#55) -----------
+
+    /// The blocks pd_wblk is called with during `f`, in order.
+    fn blocks_written(r: &mut crate::threadsnake::Repl, name: &str, a: u16) -> Vec<u16> {
+        let mut got = Vec::new();
+        let bp = sym("pd_wblk");
+        let c = r.call_hook(sym(name), a, 100_000_000, bp, |m| got.push(m.cpu.a)).unwrap();
+        assert_eq!(c.p & 1, 0, "{name}");
+        got
+    }
+
+    #[test]
+    fn pw_a_create_writes_block_2_once_and_an_append_the_bitmap_twice() {
+        let (mut r, _) = two_volumes();
+        sn(&mut r, "pd_begin_l", 0);
+        let mut all = Vec::new();
+        poke16(&mut r, sym("pd_unit"), 0);
+        poke16(&mut r, sym("pd_dkey"), 2);
+        poke16(&mut r, sym("pd_pn"), 5);
+        for (i, b) in b"N.DAT".iter().enumerate() {
+            crate::cpu::Bus::write(&mut r.m.sys, sym("pd_pnm") + i as u32, *b);
+        }
+        poke16(&mut r, sym("pw_ctyp"), 6);
+        all.extend(blocks_written(&mut r, "pw_create_l", 0));
+        assert!(!all.contains(&2), "nothing in the folder at the open: {all:?}");
+        for (i, &b) in vec![b'n'; 700].iter().enumerate() {
+            crate::cpu::Bus::write(&mut r.m.sys, 0x02_0000 + i as u32, b);
+        }
+        poke16(&mut r, sym("pw_src"), 0);
+        poke16(&mut r, sym("pw_src") + 2, 2);
+        all.extend(blocks_written(&mut r, "pw_write_l", 700));
+        all.extend(blocks_written(&mut r, "pw_close_l", 0));
+        assert_eq!(all.iter().filter(|&&b| b == 2).count(), 1, "block 2 once: {all:?}");
+        // An append: the bitmap twice (taken; the copies' originals and the
+        // pool's rest freed in one write).
+        assert_eq!(pw_open(&mut r, 0, 2, "A.PY", 2), (0, false));
+        for (i, &b) in vec![b'm'; 900].iter().enumerate() {
+            crate::cpu::Bus::write(&mut r.m.sys, 0x02_0000 + i as u32, b);
+        }
+        let mut app = blocks_written(&mut r, "pw_write_l", 900);
+        app.extend(blocks_written(&mut r, "pw_close_l", 0));
+        assert_eq!(app.iter().filter(|&&b| b == 6).count(), 2, "the bitmap twice: {app:?}");
+        sn(&mut r, "pd_done_l", 0);
+        let img = image_of(&mut r, 0);
+        let rep = crate::prodos::check(&img);
+        assert!(rep.ok() && rep.leaks.is_empty(), "{rep:?}");
     }
 }

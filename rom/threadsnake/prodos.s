@@ -93,6 +93,7 @@ PD_BUF_L = $006C00          ; (bridge.s PD_BUF, long)
         LONG pd_begin_l, pd_begin
         LONG pd_blk_l, pd_blk
         LONG pd_wblk_l, pd_wblk
+        LONG pd_wprot_l, pd_wprot
         LONG vt_need_l, vt_need
         LONG vt_reset_l, vt_reset
         LONG vt_sync1_l, vt_sync1
@@ -816,6 +817,55 @@ pd_wblk:
         bpl @rs
         pla
         lda f:pd_ferr
+        sec
+        rts
+
+; pd_wprot (T7b U8c, #56): unit pd_unit's disk write-protected? Its
+; status only: A = 0, carry clear; carry set, A = $2B (protected), $28 (no
+; disk) or a read's error. Nothing is written, nothing seeks.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+pd_wprot:
+        lda f:pd_unit
+        and #$00FF
+        bne @s35
+        jsr sn_close            ; (a 3.5" session: ended)
+@l:     lda #$0000
+        jsl BR_WPCHK
+        and #$00FF
+        cmp #PD_BUSY
+        bne @d
+        jsl vm_poll_l
+        bra @l
+@d:     cmp #$0000
+        beq @ok
+        sec
+        rts
+@ok:    clc
+        rts
+@s35:   lda f:pd_on             ; (a 5.25" session: ended)
+        and #$00FF
+        cmp #PD_ON
+        bne @open
+        jsl BR_PDOFF
+@open:  lda f:pd_unit
+        and #$00FF
+        dec a
+        jsr sn_open
+        bcc @st
+        cmp #$0001
+        bne @e
+        jsl vm_poll_l
+        bra @open
+@st:    lda #SN_CSTIN
+        jsr sn_stat
+        beq @in
+        lda #$0028
+@e:     sec
+        rts
+@in:    lda #SN_WRTPRT
+        jsr sn_stat
+        bne @ok
+        lda #$002B
         sec
         rts
 

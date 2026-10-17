@@ -2167,9 +2167,10 @@ fn p6c_steering_around_an_add() {
     assert_eq!(er(&res, 21).repr, b"42");
 }
 
-/// T7b U8 (#26): KILL abandons an open writer, as os._exit: the card's
-/// reset writes nothing; the file on the disk is as it was before it was
-/// opened (copy-on-write), the writer's blocks leaked.
+/// T7b U8 (#26, #60): KILL abandons an open writer, as os._exit: it
+/// finishes the block in flight and writes nothing after it; the file on
+/// the disk is as it was before it was opened (copy-on-write), the
+/// writer's blocks leaked.
 #[test]
 fn kill_mid_write_abandons_the_writer() {
     use honeycrisp::prodos::{build, check, Node, Volume, BLOCKS_140K};

@@ -26,6 +26,7 @@ BR_PDOFF = br_pdoff & $FFFF
 BR_RDKEYT = br_rdkeyt & $FFFF
 BR_WRBLK = br_wrblk & $FFFF
 BR_CLOCK = br_clock & $FFFF
+BR_WPCHK = br_wpchk & $FFFF
 
         .org $FFF000
 
@@ -96,6 +97,12 @@ br_clock:                       ; the clock's seconds since 1904 into
         rep #$30
         sta f:br_a
         lda #$0012
+        bra br_go
+br_wpchk:                       ; slot 6 drive 1 write-protected? A = 0, or
+        php                     ; $2B, or rdblk's (wpchk: nothing written,
+        rep #$30                ; T7b U8c, #56)
+        sta f:br_a
+        lda #$0014
 ; A16 I16 here; the caller's P is on the stack.
 br_go:  sta f:br_fn
         phy
@@ -138,7 +145,7 @@ br_go:  sta f:br_fn
         lda f:br_a
         plp
         rtl
-br_tab: .word cout, rdkey, getln1, br_banks, br_atline, rdblk, pd_off, br_rdkt, wrblk, br_clk
+br_tab: .word cout, rdkey, getln1, br_banks, br_atline, rdblk, pd_off, br_rdkt, wrblk, br_clk, wpchk
 
 ; GETLN for the REPL (Threadsnake's ts_repl): while it waits for a key, the
 ; Pythia card in slot 4 may ask for its driver (ATTACH, mailbox #54).
@@ -624,6 +631,13 @@ rdblk:  php
 wrblk:  php
         sei
         lda #$01
+        bra pd_go
+; wpchk (T7b U8c, #56): rdblk's way to the drive (the motor, the spin-up
+; and its busy returns), then only the write-protect status: A = 0, or
+; $2B. No seek, no store.
+wpchk:  php
+        sei
+        lda #$02
 pd_go:  cmp pd_wr               ; a continuation is for the same direction
         beq @dir                ; and block only
         sta pd_wr
@@ -713,15 +727,22 @@ pd_go:  cmp pd_wr               ; a continuation is for the same direction
 @past:  lda #$2D
         brl @out
 @in:    lda pd_wr               ; a write: the disk protected? (before the
-        beq @trk                ; seek: nothing moves for a refusal)
+        bne @wp                 ; seek: nothing moves for a refusal)
+        brl @trk
+@wp:
         ldx #$60
         lda $C08D,x             ; Q6H, Q7L: the status, bit 7 the sense
         lda $C08E,x
         pha
         lda $C08C,x             ; (Q6L: read mode again)
         pla
-        bpl @trk
-        lda #$2B
+        bmi @prot
+        lda pd_wr               ; (wpchk: that was all)
+        cmp #$02
+        bne @trk
+        lda #$00
+        brl @out
+@prot:  lda #$2B
         brl @out
 @trk:   lda pd_blo              ; the track: block / 8, as a half track
         lsr pd_bhi

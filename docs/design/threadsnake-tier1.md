@@ -4848,8 +4848,10 @@ Each half is mutation-checked.
   uncaught exception, and an uncaught Ctrl-C (a Ctrl-C inside a write
   has poisoned the handle, so its commit writes nothing). A writer
   opened at >>> stays open across statements. A reset (`pw_reset` in
-  ts_init) and a hard stop (ex_uncaught: KILL's) abandon it: nothing
-  written, the old file whole between block writes, its blocks leaked
+  ts_init) and a hard stop (ex_uncaught: KILL's) abandon it. KILL
+  finishes the block in flight (both sectors on a 5.25") and writes
+  nothing after it (#60); the old file is whole between block writes,
+  its blocks leaked
   (#48: A reset while the drive is writing can destroy the block being written, including a directory block, which can make every file in that directory unreachable. This is true of ProDOS on real hardware too. Don't reset while a disk is being written.)
 - **The oracle grows:**
   - every libs case runs CPython in a temp copy of its folder;
@@ -4915,6 +4917,38 @@ reaches is committed, as CPython's refcount closes it.
 - Mutation: without gc_wcheck, both pins fail.
 - Wording: #48's reset text in the deviations, disks.md and here; the
   Pythia reference gets "never reset while a disk is being written".
+
+**U8c, as built (#55, #56).**
+- **A create is written at its first commit.** pw_create checks the
+  name, that it's free, and that there's room (pw_slot without growing;
+  `pw_cangrow` for a full subfolder). It keeps the ProDOS name, the type
+  and the open's time (`pw_ctime`), and takes the key block from the
+  pool (a bitmap write, never the folder).
+- **The first commit**, after the data and index blocks: `pw_mkfile`
+  finds the slot (growing the folder if it must) and raises file_count
+  (#8). Then the entry goes in in one write: created at the open,
+  modified now. Then, for a mapped folder, `pw_mapline` appends its
+  PYNAMES line (#2.4) through the stashed handle. The handle's blocks are
+  read back after it (`pw_reload`), since they are on the disk now. The
+  Python name is kept at $03:3500.
+- Identity before the first commit checks the volume and the
+  allocations; there's no entry to compare yet.
+- **A close's frees are one bitmap write:** the copies' originals and
+  the pool's rest together (PW_FREEMAX 24).
+- **Measured:** block 2 is written once per create (it was twice), and
+  an append writes the bitmap twice (it was three times).
+- **Pins:**
+  - U7b's create cut now needs the file absent or whole, and U7d's
+    create by name absent, unlisted-and-whole, or listed-and-whole;
+  - the block-2 and bitmap counts;
+  - libs/open_created_unread_dev (a deviation line).
+- **Write-protect at the open (#56):** pw_open asks `pd_wprot`, a
+  status-only probe (the bridge's `wpchk`: rdblk's way to the drive, then
+  only the status; the 3.5"'s WRTPRT line), so an 'a' on a protected disk
+  is [Errno 30] at open(). The commit's check stays as a backstop. A
+  create and a 'w' already fail at the open, at their first bitmap write.
+- KILL's wording (#60): it finishes the block in flight (both sectors on
+  a 5.25") and writes nothing after it.
 
 **Estimate:** T7a has 6 units, about 4-6 hours of team time. T7b has 6
 units plus the audit, about 8-12 hours. The risks are the write

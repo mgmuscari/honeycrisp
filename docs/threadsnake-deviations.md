@@ -414,12 +414,18 @@ type TXT. What differs from CPython:
   program run() ran ends (its normal end, an uncaught exception, an
   uncaught Ctrl-C), as CPython's exit closes files. A file opened at
   `>>>` stays open across statements until it is closed. A reset, and
-  Pythia's KILL (as `os._exit`), abandon an open file: nothing more is
-  written, the file on the disk is as it was before it was opened for
+  Pythia's KILL (as `os._exit`), abandon an open file. KILL finishes the
+  block in flight (both sectors on a 5.25") and writes nothing after it;
+  a reset writes nothing after it either. So the file on the disk is as it was before it was opened for
   writing (a copy is written, then swapped in), and the blocks it had
   taken are lost until the disk is checked. That holds between block
   writes. A reset while the drive is writing can destroy the block being written, including a directory block, which can make every file in that directory unreachable. This is true of ProDOS on real hardware too. Don't reset while a disk is being written. Pinned by
   `tests/threadsnake/libs/open_unclosed` and src/rom.rs's U8 pins.
+- **A new file appears at its first flush or close, whole** (mailbox #55),
+  not at its `open(..., 'w')`: a power cut before then leaves no file,
+  never an empty or partial one. Reading its name before then is
+  `FileNotFoundError`, where CPython shows an empty file. Pinned by
+  `tests/threadsnake/libs/open_created_unread_dev`.
 - `read` on a file open for writing is `OSError: not readable`, and
   `write` on one open for reading `OSError: not writable`, where CPython
   raises `io.UnsupportedOperation` (an `OSError` too).

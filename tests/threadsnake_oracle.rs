@@ -1570,7 +1570,8 @@ fn a_file_opened_at_the_prompt_stays_open_across_statements() {
     r.exec("f = open('p.txt', 'w')", 4000).unwrap();
     r.exec("f.write('one\\n')", 2000).unwrap();
     r.exec("f.write('two\\n')", 2000).unwrap();
-    assert_eq!(r.exec("print(open('p.txt').read() == '')", 4000).unwrap().text, "True\n", "not yet written");
+    assert_eq!(r.exec("open('p.txt')", 4000).unwrap().text, "FileNotFoundError: [Errno 2] No such file or directory: 'p.txt'\n",
+        "not there before its first commit (U8c, #55)");
     r.exec("f.close()", 4000).unwrap();
     assert_eq!(file_on(&disk_now(&mut r), "p.txt").unwrap(), b"one\rtwo\r");
     checks(&disk_now(&mut r), false);
@@ -1662,7 +1663,18 @@ fn write_errors_are_cpythons() {
     r.insert_disk(&img).unwrap();
     r.m.sys.iwm.disks[0].as_mut().unwrap().write_protect = true;
     assert_eq!(say(&mut r, "open('ro.txt', 'w')"), "OSError: [Errno 30] Read-only file system: 'ro.txt'\n");
+    // #56: an append, which writes nothing at its open, is refused there too.
+    assert_eq!(say(&mut r, "open('old.txt', 'a')"), "OSError: [Errno 30] Read-only file system: 'old.txt'\n");
+    assert_eq!(say(&mut r, "open('old.txt', 'w')"), "OSError: [Errno 30] Read-only file system: 'old.txt'\n");
     assert_eq!(r.m.sys.iwm.nibbles_written, 0);
+    // The same on the 3.5".
+    let mut r = Repl::boot().unwrap();
+    let mut big = honeycrisp::prodos::build(&[honeycrisp::prodos::Node::File("old.txt".into(), b"o\n".to_vec())], "RO", honeycrisp::prodos::BLOCKS_800K).unwrap();
+    r.insert_disk(&big).unwrap();
+    r.m.sys.iwm.drives35[0].disk.as_mut().unwrap().write_protect = true;
+    assert_eq!(say(&mut r, "open('old.txt', 'a')"), "OSError: [Errno 30] Read-only file system: 'old.txt'\n");
+    assert_eq!(r.m.sys.iwm.nibbles_written, 0);
+    big.clear();
 }
 
 #[test]

@@ -15,7 +15,9 @@
 ; is refused ($5A), and nothing is written.
 ; =====================================================================
 
-PW_NMAX  = 16               ; blocks one pw_alloc or pw_free takes at most
+PW_NMAX  = 16               ; blocks one pw_alloc takes at most
+PW_FREEMAX = 24             ; and one pw_free (U8c: a close's copies' originals
+                            ; and its pool's rest, in one bitmap write)
 pw_base  = $033800          ; the write layer's state, bank $03 (to $034000)
 pw_n     = pw_base          ; pw_alloc: blocks wanted; pw_free: given
 pw_tot   = pw_base + 2      ; pw_vol: the volume's blocks (its header's)
@@ -23,7 +25,7 @@ pw_bmap  = pw_base + 4      ; and its bitmap's block
 pw_k     = pw_base + 6      ; a block being looked at
 pw_got   = pw_base + 8      ; pw_alloc: blocks found so far
 pw_i     = pw_base + 10     ; a loop's index
-pw_new   = pw_base + $10    ; the blocks (PW_NMAX words)
+pw_new   = pw_base + $10    ; the blocks (PW_FREEMAX words)
 ; U7d: pw_openpy's (by Python name), in the stashed range too:
 pw_pmode = pw_base + $40    ; 1 'w', 2 'a'
 pw_wdir  = pw_base + $42    ; prodos.s pd_find: a volume's root is a folder
@@ -52,6 +54,16 @@ pw_kill  = pw_base + $8C    ; and it, or a statement, ended in a hard stop
 pw_obj   = pw_base + $8E    ; U8b (#44): the writer's file object, weakly
                             ; (no root: gc.s gc_wcheck clears it, and sets
 pw_drop  = pw_base + $92    ; pw_drop, when a collection finds it unmarked)
+pw_sgrow = pw_base + $94    ; U8c: pw_slot may grow the folder (else it
+                            ; only says whether it could)
+pw_keep  = pw_base + $96    ; pw_commit leaves its copies' originals to the
+                            ; close (one bitmap write for all its frees)
+pw_mline = pw_base + $98    ; a new file's PYNAMES line is still to go in
+                            ; (after its entry, at the first commit)
+pw_ctime = pw_base + $9A    ; its creation date and time: the open's (4)
+pw_pyl   = $033500          ; and its Python name: the length,
+pw_pyn   = $033502          ; and up to 255 characters (in the gap after
+                            ; TS_STATE_END, outside pw_crpy's stash)
 ; The write handle (U7b; one at a time, mailbox #18):
 pw_ctyp  = pw_base + $100   ; pw_create: the new file's type
 pw_src   = pw_base + $102   ; pw_write: where its bytes are (long)
@@ -108,7 +120,7 @@ pw_vid   = pw_base + $1E0   ; the volume's name (16) and creation stamp (4)
 pw_dat   = $033A00          ; the data block the file's end is in (512)
 pw_ix    = $033C00          ; the index block being filled (512)
 pw_mst   = $033E00          ; a tree's master block (512)
-        .assert TS_STATE_END <= pw_base && pw_new + PW_NMAX*2 <= pw_pmode && pw_drop + 2 <= pw_ctyp && pw_new + PW_NMAX*2 <= pw_ctyp && pw_pool + PW_NMAX*2 <= pw_ist && pw_fl + PW_FMAX*2 <= pw_ixj && pw_tent + 39 <= pw_vid && pw_vid + 20 <= pw_dat && pw_mst + 512 <= nm_heads, "pdwrite.s's state in bank $03"
+        .assert TS_STATE_END <= pw_pyl && pw_pyn + 256 <= pw_base && pw_new + PW_FREEMAX*2 <= pw_pmode && pw_ctime + 4 <= pw_ctyp && pw_new + PW_NMAX*2 <= pw_ctyp && pw_pool + PW_NMAX*2 <= pw_ist && pw_fl + PW_FMAX*2 <= pw_ixj && pw_tent + 39 <= pw_vid && pw_vid + 20 <= pw_dat && pw_mst + 512 <= nm_heads, "pdwrite.s's state in bank $03"
 
         LONG pw_alloc_l, pw_alloc
         LONG pw_free_l, pw_free
@@ -203,7 +215,7 @@ pw_alloc:
 ; pw_alloc's.
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 pw_free:
-        cmp #PW_NMAX+1
+        cmp #PW_FREEMAX+1
         bcs @parm
         cmp #$0000
         beq @parm
@@ -395,25 +407,78 @@ pw_create:
         sec
         rts
 @new:   lda f:pd_ferr
-        beq @slot
+        beq @room
         sec
         rts
-@slot:  jsr pw_slot             ; a free entry: pw_heb, pw_heo
+@room:  lda #$0000              ; room for its entry (read only: a full
+        sta f:pw_sgrow          ; subfolder can grow at the commit)
+        jsr pw_slot
         bcc @k3
         rts
-@k3:    jsr pw_stamp
-        lda #1                  ; the key block: allocated (the bitmap)
-        jsr pw_alloc
+@k3:    jsr pw_stamp            ; (created now: the open's time, U8c)
+        lda f:pw_stmp
+        sta f:pw_ctime
+        lda f:pw_stmp+2
+        sta f:pw_ctime+2
+        lda #$0000              ; the handle (mode 0: created)
+        jsr pw_init
+        lda f:pd_pn             ; its ProDOS name, kept for the commit
+        sta f:pw_cnl
+        ldx #$000E
+@cn:    lda f:pd_pnm,x
+        sta f:pw_cname,x
+        dex
+        dex
+        bpl @cn
+        lda #$0000              ; (no entry yet: the first commit writes it)
+        sta f:pw_heb
+        sta f:pw_left
+        lda #1
+        sta f:pw_hstt
+        sta f:pw_hused
+        sta f:pw_dd             ; (an empty file is still written)
+        jsr pw_svid
         bcc @k4
-        rts
-@k4:    lda f:pw_new
-        sta f:pw_hkey
-        jsr pw_zbuf             ; then written (zeros)
-        lda f:pw_hkey
-        jsr pd_wblk
+        brl pw_failo
+@k4:    jsr pw_take             ; its key block (the bitmap; not the folder)
         bcc @k5
+        brl pw_failo
+@k5:    sta f:pw_hkey
+        sta f:pw_hblk
+        lda #$0000
+        clc
         rts
-@k5:    lda f:pd_dkey           ; file_count up, then the entry
+
+; The created file's entry (U8c, #55: at its first commit, so the file
+; appears whole or not at all): a slot in its folder (which grows here
+; if it must), the folder's file_count up, then the entry in PD_BUF at
+; pw_heo of its block pw_heb, read: pw_commit fills in the rest and writes
+; it (one write when the header shares its block, else the header's
+; first, #8). Carry set, A = the error.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+pw_mkfile:
+        lda f:pw_hdir
+        sta f:pd_dkey
+        lda f:pw_cnl
+        sta f:pd_pn
+        ldx #$000E
+@cn:    lda f:pw_cname,x
+        sta f:pd_pnm,x
+        dex
+        dex
+        bpl @cn
+        lda #$0001
+        sta f:pw_sgrow
+        jsr pw_slot
+        php
+        pha
+        lda #$0000
+        sta f:pw_sgrow
+        pla
+        plp
+        bcc @slot
+        rts
+@slot:  lda f:pd_dkey           ; file_count up
         jsr pd_blk
         bcs @ferr
         lda f:PD_BUF_L+4+$21
@@ -430,27 +495,131 @@ pw_create:
         jsr pd_blk
         bcs @ferr
 @one:   jsr pw_mkent
-        lda f:pw_heb
-        jsr pd_wblk
-        bcc @k7
-        rts
-@k7:    jsr pw_svent            ; (PD_BUF: the entry's block, as read back)
-        lda #$0000
-        jsr pw_init
-        lda f:pw_hkey
-        sta f:pw_hblk
-        lda #1
-        sta f:pw_hstt
-        sta f:pw_hused
-        jsr pw_svid
-        bcc @k8
-        brl pw_failo
-@k8:    lda #$0000
         clc
         rts
 @ferr:  lda f:pd_ferr
         sec
         rts
+
+; The new file's PYNAMES line (pw_pyn, pw_cname), after its entry (#2.4),
+; appended through the 'a' path with the handle stashed in pd_index; then
+; the handle's blocks read back from the disk (just committed, so they are
+; what it holds). Carry set, A = the error: the file stays, unlisted
+; (tolerated).
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+pw_mapline:
+        ldx #$01FE              ; the handle stashed
+@sv:    lda f:pw_base,x
+        sta f:pd_index,x
+        dex
+        dex
+        bpl @sv
+        lda #$0000
+        sta f:pw_hst
+        lda f:pw_hdir
+        sta f:pd_dkey
+        lda f:pw_hu
+        M8
+        sta f:pd_unit
+        M16
+        ldx #$0000              ; PYNAMES
+@pn:    lda f:s_pynames,x
+        and #$00FF
+        beq @pnd
+        M8
+        sta f:pd_pnm,x
+        M16
+        inx
+        bra @pn
+@pnd:   txa
+        sta f:pd_pn
+        lda #2
+        jsr pw_open
+        bcs @back
+        lda #pw_pyn & $FFFF     ; "python" "PRODOS" CR
+        sta f:pw_src
+        lda #^pw_pyn
+        sta f:pw_src+2
+        lda f:pw_pyl
+        jsr pw_write
+        bcs @wf
+        lda #pw_sp & $FFFF
+        sta f:pw_src
+        lda #^pw_sp
+        sta f:pw_src+2
+        lda #1
+        jsr pw_write
+        bcs @wf
+        lda #pw_cname & $FFFF   ; (pw_cname: the stashed copy is the same)
+        sta f:pw_src
+        lda #^pw_cname
+        sta f:pw_src+2
+        lda f:pw_cnl
+        jsr pw_write
+        bcs @wf
+        lda #pw_cr & $FFFF
+        sta f:pw_src
+        lda #^pw_cr
+        sta f:pw_src+2
+        lda #1
+        jsr pw_write
+        bcs @wf
+        jsr pw_close
+        bra @back
+@wf:    pha
+        jsr pw_close
+        pla
+        sec
+@back:  php
+        pha
+        ldx #$01FE              ; the handle back
+@r:     lda f:pd_index,x
+        sta f:pw_base,x
+        dex
+        dex
+        bpl @r
+        jsr pw_reload
+        pla
+        plp
+        rts
+
+; pw_dat, pw_ix and pw_mst read back from their blocks (pw_hblk, pw_ixb,
+; pw_hkey): after a commit they hold what the handle does.
+pw_reload:
+        lda f:pw_hblk
+        jsr pd_blk
+        bcs @x
+        ldx #$01FE
+@d:     lda f:PD_BUF_L,x
+        sta f:pw_dat,x
+        dex
+        dex
+        bpl @d
+        lda f:pw_hstt
+        cmp #2
+        bcc @x
+        lda f:pw_ixb
+        jsr pd_blk
+        bcs @x
+        ldx #$01FE
+@i:     lda f:PD_BUF_L,x
+        sta f:pw_ix,x
+        dex
+        dex
+        bpl @i
+        lda f:pw_hstt
+        cmp #3
+        bne @x
+        lda f:pw_hkey
+        jsr pd_blk
+        bcs @x
+        ldx #$01FE
+@m:     lda f:PD_BUF_L,x
+        sta f:pw_mst,x
+        dex
+        dex
+        bpl @m
+@x:     rts
 
 ; pw_open: the existing file named pd_pn/pd_pnm in folder pd_dkey of unit
 ; pd_unit, opened for writing: A = 1 ('w': it is replaced by a new file,
@@ -511,7 +680,16 @@ pw_open:
         sec
         rts
 @wr:    jsr pw_svent
-        lda f:pw_t              ; the handle (pw_init keeps A, the mode)
+        jsr pd_wprot            ; a protected disk refused at the open
+        bcc @wok                ; (#56: an append writes nothing until its
+        rts                     ; commit; the commit checks again)
+@wok:   lda f:pd_dblk           ; (pd_wprot reads nothing: the entry's
+        jsr pd_blk              ; block is PD_BUF's again, for the fields)
+        bcc @wr2
+        lda f:pd_ferr
+        sec
+        rts
+@wr2:   lda f:pw_t              ; the handle (pw_init keeps A, the mode)
         jsr pw_init
         lda f:pd_ekey
         sta f:pw_hkey
@@ -845,13 +1023,16 @@ pw_slot:
         lda #$0027
         sec
         rts
-@full:  jmp pw_grow             ; (a subfolder grows; the volume's doesn't)
+@full:  lda f:pw_sgrow          ; (a subfolder grows; the volume's doesn't)
+        beq @could
+        jmp pw_grow
+@could: jmp pw_cangrow
 @got:   clc
         rts
 
 ; The new entry at PD_BUF + pw_heo (its block read): a seedling of type
 ; pw_ctyp named pd_pnm, key pw_hkey, one block, eof 0, created and
-; modified pw_stmp, version and min_version 0 (#2.7), access $E3, its
+; modified (pw_ctime, pw_stmp), version and min_version 0 (#2.7), access $E3, its
 ; header pointer pd_dkey.
 ; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
 pw_mkent:
@@ -894,11 +1075,13 @@ pw_mkent:
         sta f:PD_BUF_L+$11,x
         lda #1
         sta f:PD_BUF_L+$13,x
-        lda f:pw_stmp
+        lda f:pw_ctime          ; created at the open (U8c), modified now
         sta f:PD_BUF_L+$18,x
+        lda f:pw_ctime+2
+        sta f:PD_BUF_L+$1A,x
+        lda f:pw_stmp
         sta f:PD_BUF_L+$21,x
         lda f:pw_stmp+2
-        sta f:PD_BUF_L+$1A,x
         sta f:PD_BUF_L+$23,x
         lda f:pd_dkey
         sta f:PD_BUF_L+$25,x
@@ -1019,33 +1202,53 @@ pw_close:
         sec
         rts
 @ok:    jsr pw_enter
+        lda #$0001              ; (the commit leaves its originals to us)
+        sta f:pw_keep
         jsr pw_commit
+        php
+        pha
+        lda #$0000
+        sta f:pw_keep
+        pla
+        plp
         bcc @free
         brl pw_failc
-@free:  lda f:pw_pn             ; the pool's rest given back
-        sec
-        sbc f:pw_pi
-        beq @done
-        sta f:pw_t              ; pw_new[i] = pw_pool[pi + i]
-        lda #$0000
+@free:  lda f:pw_fn             ; the copies' originals, then the pool's
+        asl a                   ; rest, in one bitmap write (U8c, #55)
+        tax
+@c0:    dex
+        dex
+        bmi @c1
+        lda f:pw_fl,x
+        sta f:pw_new,x
+        bra @c0
+@c1:    lda f:pw_fn
+        sta f:pw_t
+        lda f:pw_pi
         sta f:pw_i
 @cp:    lda f:pw_i
-        clc
-        adc f:pw_pi
+        cmp f:pw_pn
+        bcs @all
         asl a
         tax
         lda f:pw_pool,x
         pha
-        lda f:pw_i
+        lda f:pw_t
         asl a
         tax
         pla
         sta f:pw_new,x
+        lda f:pw_t
+        inc a
+        sta f:pw_t
         lda f:pw_i
         inc a
         sta f:pw_i
-        cmp f:pw_t
-        bcc @cp
+        bra @cp
+@all:   lda #$0000
+        sta f:pw_fn
+        lda f:pw_t
+        beq @done
         jsr pw_idchk
         bcs @fc
         lda f:pw_t
@@ -1276,7 +1479,8 @@ pw_ident:
         cpx #4
         bne @s
         M16
-        lda f:pw_heb            ; the entry
+        lda f:pw_heb            ; the entry (none yet: a created file's
+        beq @bm0                ; before its first commit, U8c)
         jsr pd_blk
         bcs @io
         jsr pw_cpent            ; (into pw_tent)
@@ -1289,7 +1493,7 @@ pw_ident:
         cpx #39
         bne @e
         M16
-        jsr pw_bitmap           ; the latest allocations: still used
+@bm0:   jsr pw_bitmap           ; the latest allocations: still used
         bcc @bm
         rts
 @bm:    lda f:pw_last
@@ -1604,10 +1808,15 @@ pw_commit:
         bcs @x
         jsr pw_stamp
         lda f:pw_heb
-        jsr pd_blk
+        bne @have
+        jsr pw_mkfile           ; (a created file's first commit: U8c)
+        bcc @e
+@x:     rts
+@have:  jsr pd_blk
         bcc @e
         lda f:pd_ferr
-@x:     rts
+        sec
+        rts
 @e:     lda f:pw_heo
         tax
         lda f:PD_BUF_L,x        ; its storage type, its name's length kept
@@ -1664,7 +1873,16 @@ pw_commit:
         bne @fr
         lda f:pw_hkey
         sta f:pw_vmst
-@fr:    lda f:pw_fn             ; the copies' originals freed (the bitmap
+@fr:    lda f:pw_mline          ; a new file's PYNAMES line, after its
+        beq @fr2                ; entry (#2.4, U8c)
+        lda #$0000
+        sta f:pw_mline
+        jsr pw_mapline
+        bcc @fr2
+        rts
+@fr2:   lda f:pw_keep           ; (a close frees them with its pool's rest)
+        bne @old
+        lda f:pw_fn             ; the copies' originals freed (the bitmap
         beq @old                ; last)
         ldx #PW_FMAX*2-2
 @cf:    lda f:pw_fl,x
@@ -2253,97 +2471,34 @@ pw_crpy:
         lda #$0049
         sec
         rts
-@room:  jsr pw_create           ; the file first
-        bcc @line
-        rts
-@line:  ldx #$01FE              ; then its line: the handle stashed (its
-@sv:    lda f:pw_base,x         ; 512 bytes; a new file has no data yet)
-        sta f:pd_index,x
-        dex
-        dex
-        bpl @sv
-        lda #$0000
-        sta f:pw_hst
-        lda f:pw_fold
-        sta f:pd_dkey
-        lda f:pw_funit
+@room:  lda f:pd_ce             ; the Python name, kept for its line at
+        sec                     ; the first commit (U8c)
+        sbc f:pd_cp
+        sta f:pw_pyl
+        lda f:pd_cp
+        tay
+        ldx #$0000
+@py:    txa
+        cmp f:pw_pyl
+        bcs @pyd
+        lda [p1],y
         M8
-        sta f:pd_unit
-        M16
-        ldx #$0000              ; PYNAMES
-@pn:    lda f:s_pynames,x
-        and #$00FF
-        beq @pnd
-        M8
-        sta f:pd_pnm,x
+        sta f:pw_pyn,x
         M16
         inx
-        bra @pn
-@pnd:   txa
-        sta f:pd_pn
-        lda #2
-        jsr pw_open
-        bcs @fail
-        lda p1                  ; "python" (from the path)
-        clc
-        adc f:pd_cp
-        sta f:pw_src
-        lda p1+2
-        adc #0
-        sta f:pw_src+2
-        lda f:pd_ce
-        sec
-        sbc f:pd_cp
-        jsr pw_write
-        bcs @failw
-        lda #pw_sp & $FFFF      ; " "
-        sta f:pw_src
-        lda #^pw_sp
-        sta f:pw_src+2
-        lda #1
-        jsr pw_write
-        bcs @failw
-        lda #pw_cname & $FFFF   ; "PRODOS"
-        sta f:pw_src
-        lda #^pw_cname
-        sta f:pw_src+2
-        lda f:pw_cnl
-        jsr pw_write
-        bcs @failw
-        lda #pw_cr & $FFFF      ; CR
-        sta f:pw_src
-        lda #^pw_cr
-        sta f:pw_src+2
-        lda #1
-        jsr pw_write
-        bcs @failw
-        jsr pw_close
-        bcs @fail
-        jsr pw_unstash          ; the new file's handle back
+        iny
+        bra @py
+@pyd:   jsr pw_create           ; the file (written at its first commit)
+        bcc @line
+        rts
+@line:  lda #$0001              ; then its line, after its entry
+        sta f:pw_mline
         lda #$0000
         clc
-        rts
-@failw: pha
-        jsr pw_close            ; (poisoned: closes, writes nothing)
-        pla
-@fail:  pha                     ; the line failed: the file stays, unlisted
-        jsr pw_unstash          ; (tolerated, #2.4), and its handle is
-        jsr pw_close            ; closed (nothing to commit)
-        pla
-        sec
         rts
 pw_sp:  .byte " "
 pw_cr:  .byte 13
 
-; The stashed handle back from pd_index, and its data block zeros again.
-pw_unstash:
-        ldx #$01FE
-@r:     lda f:pd_index,x
-        sta f:pw_base,x
-        dex
-        dex
-        bpl @r
-        jmp pw_zdat
 
 ; Carry clear when pd_pn/pd_pnm is free in folder pd_dkey: no entry of
 ; that name (without regard to case), none in its map (pd_map: any
@@ -2686,6 +2841,30 @@ pw_pch:
         sta f:pd_pnm,x
         M16
         inx
+        rts
+
+; Carry clear when folder pd_dkey, full, could grow a block (a subfolder
+; under PD_DIRMAX: pw_grow's own tests, nothing written), else carry set,
+; A = $49.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+pw_cangrow:
+        lda f:pw_t
+        cmp #2
+        bcc @full
+        lda f:pd_dkey
+        jsr pd_blk
+        bcs @io
+        lda f:PD_BUF_L+4
+        and #$00F0
+        cmp #$00E0
+        bne @full
+        clc
+        rts
+@full:  lda #$0049
+        sec
+        rts
+@io:    lda f:pd_ferr
+        sec
         rts
 
 ; A subfolder's chain grown a block (pw_slot found it full; pw_heb its
