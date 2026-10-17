@@ -62,6 +62,11 @@ vt_ent   = $030260          ; unit u's entry, 16 bytes at vt_ent + 16u: its
                             ; name's length (0: no volume; $FF: not read),
                             ; then the name as its disk has it (upper case)
 VT_UNITS = 3                ; 0: slot 6 drive 1; 1, 2: the 3.5" drives
+vt_own   = vt_ent + 16*VT_UNITS ; unit u's '/NAME' str the ROM put in sys.path,
+                            ; at vt_own + 4u (0: none): taken out again by
+                            ; identity, so a program's own entry is never
+                            ; touched (U5b, #54). Not a root: compared, never
+                            ; followed.
 VT_BAD   = $FE              ; an entry's length: a disk that can't be read
                             ; (online, so a root, but no name to match)
 pd_index = $030400          ; a sapling's index block (512)
@@ -72,7 +77,7 @@ PD_EMAP  = $0100            ; pd_ferr: a name map past PD_MAP_MAX (no
                             ; ProDOS error: theirs are a byte)
 PD_HEAD  = 20               ; the map's version line, its CR included
 PD_BUF_L = $006C00          ; (bridge.s PD_BUF, long)
-        .assert fl_keep + 2 <= pd_unit && pd_scan + 2 <= sn_trk && sn_spin < pd_cerr && pd_cerr + 2 <= vt_root && vt_ent + 16*VT_UNITS <= cp_imn && cp_imn < pd_index && pd_index + 512 <= md_mods, "prodos.s's state in bank $03"
+        .assert fl_keep + 2 <= pd_unit && pd_scan + 2 <= sn_trk && sn_spin < pd_cerr && pd_cerr + 2 <= vt_root && vt_own + 4*VT_UNITS <= cp_imn && cp_imn < pd_index && pd_index + 512 <= md_mods, "prodos.s's state in bank $03"
         .assert pd_map >= nm_heads + (NM_HASH+1)*2 && pd_map + PD_MAP_MAX <= rp_src, "the name map's room in bank $03"
 
         LONG pd_find_l, pd_find
@@ -83,6 +88,7 @@ PD_BUF_L = $006C00          ; (bridge.s PD_BUF, long)
         LONG vt_need_l, vt_need
         LONG vt_reset_l, vt_reset
         LONG vt_sync1_l, vt_sync1
+        LONG vt_stale_l, vt_stale
 
 ; Carry set: the file or directory the Python path at [p1] (A bytes)
 ; names, its entry in pd_est, pd_ekey, pd_eeof, pd_etyp. Carry clear: A =
@@ -860,6 +866,12 @@ vt_reset:
         bpl @e
         lda #$00FF
         sta f:pd_munit
+        ldx #4*VT_UNITS-2       ; (no '/NAME' of ours: sys.path is new too)
+@o:     lda #$0000
+        sta f:vt_own,x
+        dex
+        dex
+        bpl @o
         rts
 
 ; Carry clear, A = the root's unit: the table read, as far as this
@@ -961,6 +973,7 @@ vt_scan:
         M8
         sta f:vt_ent,x
         M16
+        lda 1,s                 ; (the unit's, not A's 0: U5b)
         jsr vt_unsync
 @x:     pla
         rts
@@ -1171,6 +1184,30 @@ vt_sync1:
         cmp #VT_UNITS
         bcc @u
 @none:  lda #$FFFF
+        rts
+
+; Carry set when unit A's '/NAME' in sys.path (vt_own) is no longer its
+; volume's: the ROM put one there, and its name has changed or gone since
+; (vt_unsync cleared its bit).
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+vt_stale:
+        pha
+        asl a
+        asl a
+        tax
+        lda f:vt_own,x
+        ora f:vt_own+2,x
+        beq @no
+        lda 1,s
+        jsr vt_bit
+        and f:vt_sync
+        and #$00FF
+        bne @no
+        pla
+        sec
+        rts
+@no:    pla
+        clc
         rts
 
 ; A = 1 << unit A.

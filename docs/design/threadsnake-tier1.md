@@ -4489,6 +4489,21 @@ gate, with `roms/` linked, did boot them, so #19 was met. Now:
 - **Measured:** a 59-block file reads in 719 frames from the 3.5", 12.2
   frames a block (about 1.5 turns each: the 2:1 interleave isn't used).
 
+**U5b** (the verifier's #53, ruled at #54): sys.path's volume entries
+track the drives. Before, every re-read of a 3.5" name appended another
+'/NAME' (re-inserting VERVOL twice gave three).
+- `md_volsync` first takes out the '/NAME' strs it added itself
+  (`vt_own`, by identity) whose volume has gone or changed name.
+- Then it adds each online volume's, unless an equal str is there
+  already. A program's own entries are never touched.
+- One U4 bug fixed on the way: `vt_scan`'s no-disk path cleared the
+  wrong unit's sync bit (A held 0, not the unit), so an ejected volume
+  was never seen as gone.
+- Pin: #53's sequence. Re-inserting gives one '/VERVOL'; a swap gives
+  ['/', '/DUO']; a program's `sys.path.append('/VERVOL')` survives
+  DUO's eject; VERVOL coming back isn't doubled. The deviations line on
+  a removed volume's entry is gone.
+
 #### T7b: writing, save(), and the compiled cache
 
 | Unit | Builds | RED pin |

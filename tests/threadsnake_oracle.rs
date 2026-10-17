@@ -1364,3 +1364,32 @@ fn sys_path_gains_the_volumes_at_the_first_disk_lookup() {
     assert_eq!(r.disks_unchanged(), Ok(()));
 }
 
+/// T7a U5b (lead #54, the verifier's #53): sys.path's volume entries track
+/// the drives. Re-inserting a disk gives one '/NAME', not another; a swap
+/// replaces it; and an entry a program put there is never touched.
+#[test]
+fn sys_path_volume_entries_track_the_drives() {
+    let five = vol(&[file("a.txt", "a\n")], "FIVE", false);
+    let vervol = vol(&[file("d.txt", "v\n")], "VERVOL", true);
+    let duo = vol(&[file("d.txt", "duo\n")], "DUO", true);
+    let mut r = with_disks(&[(0, &five), (0, &vervol)]);
+    let path = |r: &mut Repl| say(r, "print(open('a.txt').read(), end=''); print(sys.path)", 4000).0;
+    say(&mut r, "import sys", 600);
+    assert_eq!(path(&mut r), "a\n['/', '/VERVOL']\n");
+    for _ in 0..2 {
+        r.m.sys.iwm.drives35[0].command(0b110, true); // (eject: the host's hand)
+        r.insert_disk_at(0, &vervol).unwrap();
+        assert_eq!(path(&mut r), "a\n['/', '/VERVOL']\n", "re-inserted: one entry");
+    }
+    r.m.sys.iwm.drives35[0].command(0b110, true);
+    r.insert_disk_at(0, &duo).unwrap();
+    assert_eq!(path(&mut r), "a\n['/', '/DUO']\n", "swapped: VERVOL's out, DUO's in");
+    // A program's own entry: kept through an eject, and not doubled.
+    assert_eq!(say(&mut r, "sys.path.append('/VERVOL'); print(sys.path)", 600).0, "['/', '/DUO', '/VERVOL']\n");
+    r.m.sys.iwm.drives35[0].command(0b110, true);
+    assert_eq!(path(&mut r), "a\n['/', '/VERVOL']\n", "DUO's gone; the program's '/VERVOL' stays");
+    r.insert_disk_at(0, &vervol).unwrap();
+    assert_eq!(path(&mut r), "a\n['/', '/VERVOL']\n", "VERVOL back: the program's entry already names it");
+    assert_eq!(r.m.sys.iwm.nibbles_written, 0);
+}
+

@@ -450,8 +450,6 @@ differs:
   - Of two online volumes with one name, only the first (in drive order)
     is reachable by name.
   - Slot 6 drive 2 isn't read.
-  - A volume taken out keeps its `'/NAME'` in `sys.path`; it then finds
-    nothing (or the root's folder of that name).
 - `sys`, `math` and `string` are built in, Python source in the ROM
   compiled on their first import. `sys` has `modules`, `path` (`['/']`,
   the disk's root) and `version` (`'3.13 (Threadsnake)'`), and nothing

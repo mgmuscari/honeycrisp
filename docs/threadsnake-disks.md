@@ -118,7 +118,11 @@ in after a failed `open()` is read without a reset.
 `import sys` never spins a drive: at a reset's first disk lookup (an
 `import` from disk or an `open()`), `'/NAME'` is added for each other
 online volume, in drive order, once each. Until then `sys.path` is
-`['/']`. `import` searches `'/'`
+`['/']`. After that, the entries the ROM added follow the drives at
+each lookup. A volume taken out, or swapped, loses its entry. A disk
+put back in gets one entry, not another. A `'/NAME'` that is there
+already is never added again. An entry a program put in `sys.path` is
+never touched. `import` searches `'/'`
 against the root directly, so a volume can't come before the root.
 
 **Names are kept** for the reset. A 3.5" drive's name is checked each
