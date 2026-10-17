@@ -25,6 +25,7 @@ BR_RDBLK = br_rdblk & $FFFF
 BR_PDOFF = br_pdoff & $FFFF
 BR_RDKEYT = br_rdkeyt & $FFFF
 BR_WRBLK = br_wrblk & $FFFF
+BR_CLOCK = br_clock & $FFFF
 
         .org $FFF000
 
@@ -89,6 +90,12 @@ br_wrblk:                       ; PD_BUF to ProDOS block A: A = 0, or the
         rep #$30
         sta f:br_a
         lda #$0010
+        bra br_go
+br_clock:                       ; the clock's seconds since 1904 into
+        php                     ; pd_clk (4 bytes: br_clk, T7b U7b)
+        rep #$30
+        sta f:br_a
+        lda #$0012
 ; A16 I16 here; the caller's P is on the stack.
 br_go:  sta f:br_fn
         phy
@@ -131,7 +138,7 @@ br_go:  sta f:br_fn
         lda f:br_a
         plp
         rtl
-br_tab: .word cout, rdkey, getln1, br_banks, br_atline, rdblk, pd_off, br_rdkt, wrblk
+br_tab: .word cout, rdkey, getln1, br_banks, br_atline, rdblk, pd_off, br_rdkt, wrblk, br_clk
 
 ; GETLN for the REPL (Threadsnake's ts_repl): while it waits for a key, the
 ; Pythia card in slot 4 may ask for its driver (ATTACH, mailbox #54).
@@ -280,6 +287,16 @@ br_rdkt:
         pha
         jsr setkbd
         pla
+        rts
+
+; Palimpsest's rtc_seconds leaves the clock's seconds in num (T7b U7b:
+; ProDOS dates, pdwrite.s pw_stamp).
+br_clk: jsr rtc_seconds
+        ldx #$03
+@c:     lda num,x
+        sta pd_clk,x
+        dex
+        bpl @c
         rts
 
 ; Palimpsest's ramsize leaves the count of RAM banks in cnt.
@@ -564,6 +581,7 @@ pd_wck   = $6A26            ; wrblk: the half's checksum nibble,
 pd_wt    = $6A27            ; and the nibbling's running value
 pd_wpt   = $6A28            ; nonzero: this block has had a store (prodos.s
                             ; pd_wblk polls KILL and Ctrl-C only before one)
+pd_clk   = $6A2C            ; br_clk: the clock's seconds (4 bytes)
 pd_ack   = $6A29            ; pd_addr, for a write: the address field's
 pd_ep    = $6A2A            ; checksum, and the two nibbles after it (DE AA)
 pd_wn    = $6EAA            ; wrblk: the half's 86 two-bit groups, as nibbles
@@ -585,7 +603,7 @@ PD_STOPS = 5                ; a running motor's stop: 5 waits of 0.33 s
                             ; (its timer's second, and half again)
 PD_POLLS = 140              ; the address search's budget: 140 * 256 polls
                             ; of the data register (two revolutions and more)
-        .assert rh_ag + 2 <= pd_ht && pd_ep + 2 <= pd_aux && pd_aux + 86 <= PD_BUF, "the disk's state in bank 0"
+        .assert rh_ag + 2 <= pd_ht && pd_ep + 2 <= pd_clk && pd_clk + 4 <= pd_aux && pd_aux + 86 <= PD_BUF, "the disk's state in bank 0"
         .assert PD_BUF + 512 <= pd_wn && pd_wn + 86 = pd_wm && (pd_wm & $FF) = 0 && pd_wm + 256 <= $7000, "wrblk's nibbles in bank 0"
 rdblk:  php
         sei
@@ -1078,6 +1096,10 @@ pd_pren:
 ; read in the status just before the first store: carry set, A = $2B,
 ; nothing written. Carry clear: written; read mode again.
 ; Emulation mode, A8 X8, D = 0, DBR = 0. X = $60 out; Y clobbered.
+; Page-aligned: a taken branch that crosses a page costs a cycle in
+; emulation mode, so each timed loop is asserted to sit in one page (the
+; first build of U7b moved it, and the cadence pin caught store 96).
+        .align 256
 pd_wdat:
         lda pd_ack              ; the checksum
         eor pd_vol
@@ -1107,14 +1129,15 @@ pd_wdat:
         sta $C08F,x             ; Q7H: write mode, the first sync  [store]
         ora $C08C,x             ; 4  (Q6L; A stays $FF)
         ldy #5                  ; 2
-        bra @sy                 ; 3
-@sy:    jsr pd_d12              ; 12
+        bra pd_wsy              ; 3
+pd_wsy: jsr pd_d12              ; 12
         jsr pd_d12              ; 12
         nop                     ; 2
         sta $C08D,x             ; 5  a sync                       [40]
         ora $C08C,x             ; 4
         dey                     ; 2
-        bne @sy                 ; 3 (2 out)
+        bne pd_wsy              ; 3 (2 out)
+pd_wsye:
         jsr pd_d12              ; 12
         bit $00                 ; 3
         nop                     ; 2
@@ -1145,13 +1168,14 @@ pd_wdat:
         bit $00                 ; 3
         nop                     ; 2
         ldy #256-86             ; 2  (Y up to 0: no compare)
-@a:     lda pd_wn-(256-86),y    ; 4  (one page: no crossing)
+pd_wa:  lda pd_wn-(256-86),y    ; 4  (one page: no crossing)
         sta $C08D,x             ; 5  a two-bit group's            [32]
         ora $C08C,x             ; 4
         jsr pd_d12              ; 12
         nop                     ; 2
         iny                     ; 2
-        bne @a                  ; 3 (2 out)
+        bne pd_wa               ; 3 (2 out)
+pd_wae:
         lda f:pd_wm             ; 5  (long: one cycle more)
         sta $C08D,x             ; 5  the first six-bit value's    [32]
         ora $C08C,x             ; 4
@@ -1159,13 +1183,14 @@ pd_wdat:
         jsr pd_d12              ; 12
         bit $00                 ; 3
         nop                     ; 2
-@m:     lda pd_wm,y             ; 4
+pd_wml: lda pd_wm,y             ; 4
         sta $C08D,x             ; 5  a six-bit value's            [32]
         ora $C08C,x             ; 4
         jsr pd_d12              ; 12
         nop                     ; 2
         iny                     ; 2
-        bne @m                  ; 3 (2 out)
+        bne pd_wml              ; 3 (2 out)
+pd_wme:
         lda f:pd_wck            ; 5 (long: one cycle more)
         sta $C08D,x             ; 5  the checksum                 [32]
         ora $C08C,x             ; 4
@@ -1209,6 +1234,7 @@ pd_wdat:
         rts
 ; 12 cycles: its jsr and rts.
 pd_d12: rts
+        .assert (pd_wsy & $FFFF00) = (pd_wsye & $FFFF00) && (pd_wa & $FFFF00) = (pd_wae & $FFFF00) && (pd_wml & $FFFF00) = (pd_wme & $FFFF00), "pd_wdat's timed loops each in one page"
 
 ; The banner's last line (palimpsest.s; the 128 KB build has its own).
 msg_hint:

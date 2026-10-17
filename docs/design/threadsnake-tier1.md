@@ -4657,6 +4657,60 @@ image with `src/prodos.rs`.
     protected disk ($2B).
   - State at $03:3800-$03:3FFF.
 
+**U7b, as built.** The write handle (one at a time, #18), in pdwrite.s.
+- **`pw_create`** makes a seedling under a ProDOS name in a folder's key
+  block. Its writes, in order:
+  1. the bitmap (allocate);
+  2. the key block, zeros;
+  3. file_count raised, and the entry, in one write when they share a
+     block, else the header's block first (#8).
+
+  The entry carries type, $E3 access, version 0, created and modified
+  from the clock, and the header pointer. Refused, writing nothing: a
+  second open ($50), a non-ProDOS name ($40), a key block that isn't a
+  folder's ($4B), a name already there ($47), and a full folder ($49:
+  folders grow in U7d).
+- **`pw_write`** puts each data block on the disk as it fills, unlinked,
+  so a cut leaks it. The file grows seedling to sapling to tree in RAM:
+  the index, then the master; a full index block is written as the next
+  begins. Blocks come from a pool that pw_alloc fills, up to 16 at a
+  time.
+- **`pw_close`** commits:
+  1. the last data block;
+  2. the index (and the master);
+  3. the entry in one write: storage type, key, blocks used, eof and the
+     modified date.
+
+  Then it frees the pool's unused blocks, the bitmap last.
+- **A failed call poisons the handle**, including one a raise leaves
+  (KILL, Ctrl-C), since a call runs with the handle marked poisoned.
+  Every later call returns the error, and close commits nothing (#2.8).
+- **Dates:** `br_clock` reads Palimpsest's rtc_seconds through the
+  bridge, and `pw_stamp` turns seconds since 1904 into ProDOS's words.
+  Years outside 1940-2039 give zeros.
+- **Pins:**
+  - every size from 0 bytes to a 140 KB tree, on both drives: check()
+    clean with no leak, read back, the dates, the access, file_count
+    exact;
+  - a power cut before every block write of a create that grows (a
+    sapling on the 5.25", a tree on the 3.5"): each cut checks clean,
+    the old file is untouched, and the new one is a prefix;
+  - mutation: with the bitmap write taken out, cut 2 fails;
+  - refusals write nothing; a disk filling mid-write poisons the handle.
+- **Measured:**
+  - 30 KB on the 5.25": 59 data blocks, 73 block writes, about 61 s
+    (with boot);
+  - 140 KB on the 3.5": 274 data blocks, 315 block writes, about 102 s.
+
+  Each block write is followed by a read-back from the drive, which waits
+  most of a turn. Batching the verify per track is an Open item, beside
+  reading a track at a time.
+- **Found by the gate:** adding `br_clock` to the bridge moved
+  `pd_wdat`. A taken branch in its main loop then crossed a page, a cycle
+  more in emulation mode, and U6's cadence pin failed at store 96. Now
+  `pd_wdat` is page-aligned, and an `.assert` holds each timed loop in
+  one page, so a later move fails the build instead of the timing.
+
 **Estimate:** T7a has 6 units, about 4-6 hours of team time. T7b has 6
 units plus the audit, about 8-12 hours. The risks are the write
 protocol's timing on the emulator, crash ordering, and the cache's

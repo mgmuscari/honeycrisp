@@ -106,6 +106,13 @@ impl Repl {
     /// reach (T7a U1). Page 3's low half is Palimpsest's boot sector
     /// buffer only, unused once Threadsnake runs.
     pub fn call(&mut self, addr: u32, a: u16, max: u64) -> Result<crate::cpu::Cpu, String> {
+        self.call_hook(addr, a, max, u32::MAX, |_| {})
+    }
+
+    /// `call`, with `at` run each time the CPU is about to execute the
+    /// instruction at long address `bp` (T7b U7b: a power cut before each
+    /// block write is the image as it stands there).
+    pub fn call_hook(&mut self, addr: u32, a: u16, max: u64, bp: u32, mut at: impl FnMut(&mut Machine)) -> Result<crate::cpu::Cpu, String> {
         const STUB: u16 = 0x0370;
         let saved = self.m.cpu.clone();
         let code = [0x22, addr as u8, (addr >> 8) as u8, (addr >> 16) as u8, 0x80, 0xFE];
@@ -127,6 +134,9 @@ impl Repl {
             if self.m.cpu.pbr == 0 && self.m.cpu.pc == STUB + 4 {
                 out = Ok(self.m.cpu.clone());
                 break;
+            }
+            if (self.m.cpu.pbr as u32) << 16 | self.m.cpu.pc as u32 == bp {
+                at(&mut self.m);
             }
             self.m.cpu.step(&mut self.m.sys);
         }

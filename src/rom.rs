@@ -4593,4 +4593,224 @@ mod tests {
         sn(&mut r, "pd_done_l", 0);
         assert_eq!(r.m.sys.iwm.nibbles_written, 0);
     }
+
+    // ---- T7b U7b: create, write, grow, close (pw_create, pw_write, pw_close)
+
+    fn poke16(r: &mut crate::threadsnake::Repl, at: u32, v: u16) {
+        crate::cpu::Bus::write(&mut r.m.sys, at, v as u8);
+        crate::cpu::Bus::write(&mut r.m.sys, at + 1, (v >> 8) as u8);
+    }
+
+    /// pw_create of ProDOS name `name` (type `ty`) in the folder whose key
+    /// block is `dir`, on unit `unit`: (A, carry).
+    fn pw_create(r: &mut crate::threadsnake::Repl, unit: u8, dir: u16, name: &str, ty: u8) -> (u16, bool) {
+        poke16(r, sym("pd_unit"), unit as u16);
+        poke16(r, sym("pd_dkey"), dir);
+        poke16(r, sym("pd_pn"), name.len() as u16);
+        for (i, b) in name.bytes().enumerate() {
+            crate::cpu::Bus::write(&mut r.m.sys, sym("pd_pnm") + i as u32, b);
+        }
+        poke16(r, sym("pw_ctyp"), ty as u16);
+        sn(r, "pw_create_l", 0)
+    }
+
+    /// pw_write of `data`, PW_CHUNK bytes a call through the program buffer.
+    fn pw_write(r: &mut crate::threadsnake::Repl, data: &[u8]) -> (u16, bool) {
+        for chunk in data.chunks(4096) {
+            for (i, &b) in chunk.iter().enumerate() {
+                crate::cpu::Bus::write(&mut r.m.sys, 0x02_0000 + i as u32, b);
+            }
+            poke16(r, sym("pw_src"), 0x0000);
+            poke16(r, sym("pw_src") + 2, 0x0002);
+            let (a, c) = sn(r, "pw_write_l", chunk.len() as u16);
+            if c { return (a, c); }
+        }
+        (0, false)
+    }
+
+    fn pw_close(r: &mut crate::threadsnake::Repl) -> (u16, bool) {
+        sn(r, "pw_close_l", 0)
+    }
+
+    /// The entry named `name` in the root of `img`.
+    fn root_entry(img: &[u8], name: &str) -> Option<crate::prodos::Entry> {
+        crate::prodos::Volume::new(img).entries(2).into_iter().find(|e| e.name == name)
+    }
+
+    /// The raw 39 bytes of `name`'s root entry.
+    fn root_raw(img: &[u8], name: &str) -> Vec<u8> {
+        for blk in [2usize, 3, 4, 5] {
+            for slot in 0..13 {
+                let o = blk * 512 + 4 + slot * 39;
+                if img[o] >> 4 != 0 && img[o] >> 4 < 0xE && &img[o + 1..o + 1 + (img[o] & 15) as usize] == name.as_bytes() {
+                    return img[o..o + 39].to_vec();
+                }
+            }
+        }
+        panic!("{name}: no root entry");
+    }
+
+    const T0: i64 = 1_792_154_096; // 2026-10-16 12:34:56 UTC
+
+    fn dated(r: &mut crate::threadsnake::Repl) {
+        r.m.sys.rtc.set_unix_time(T0);
+    }
+
+    #[test]
+    fn pw_creates_files_of_every_size_the_checker_and_reader_accept() {
+        // U7's RED pin: seedling, sapling and tree, each written, closed,
+        // and read back by the host's reader; check() finds no error and
+        // no leak (the pool given back); dated from the clock; file_count
+        // one more.
+        let sizes: &[(usize, u8)] = &[(0, 1), (1, 1), (511, 1), (512, 1), (513, 2), (3000, 2), (131_072, 2), (131_073, 3), (140_000, 3)];
+        for unit in [0u8, 1] {
+            let (mut r, origs) = two_volumes();
+            dated(&mut r);
+            sn(&mut r, "pd_begin_l", 0);
+            for (k, &(n, st)) in sizes.iter().enumerate() {
+                if unit == 0 && n > 100_000 { continue; }
+                let name = format!("F{k}.DAT");
+                let data: Vec<u8> = (0..n).map(|i| (i * 13 + k) as u8).collect();
+                r.m.sys.rtc.set_unix_time(T0 - 56); // 12:34:00, so the create's minute is 34
+                assert_eq!(pw_create(&mut r, unit, 2, &name, 0x06), (0, false), "unit {unit} {name}");
+                assert_eq!(pw_write(&mut r, &data), (0, false), "unit {unit} {name}: write");
+                assert_eq!(pw_close(&mut r), (0, false), "unit {unit} {name}: close");
+                let img = image_of(&mut r, unit);
+                let rep = crate::prodos::check(&img);
+                assert!(rep.ok() && rep.leaks.is_empty(), "unit {unit} {name}: {rep:?}");
+                let e = root_entry(&img, &name).unwrap();
+                assert_eq!((e.storage, e.file_type, e.eof), (st, 0x06, n), "unit {unit} {name}");
+                assert!(crate::prodos::Volume::new(&img).read(&e) == data, "unit {unit} {name}: read back");
+                let raw = root_raw(&img, &name);
+                assert_eq!(&raw[0x18..0x1C], &crate::prodos::prodos_stamp(T0)[..], "created");
+                // Modified at the commit, the clock's minute then (a big
+                // file's write takes emulated time: 140K is about a minute).
+                let now = r.m.sys.rtc.seconds() as i64 - 2_082_844_800;
+                let m = &raw[0x21..0x25];
+                assert!(m == crate::prodos::prodos_stamp(now) || m == crate::prodos::prodos_stamp(now - 60), "modified: {m:?} at {now}");
+                assert_eq!(raw[0x1E], 0xE3, "access: destroy, rename, backup, write, read");
+                assert_eq!((raw[0x1C], raw[0x1D]), (0, 0), "version and min_version 0 (#2.7)");
+                assert_eq!(&raw[0x25..0x27], &[2, 0], "its header pointer: the root's key block");
+            }
+            sn(&mut r, "pd_done_l", 0);
+            let img = image_of(&mut r, unit);
+            let v = crate::prodos::Volume::new(&img);
+            let count = img[2 * 512 + 4 + 0x21] as usize;
+            assert_eq!(count, v.entries(2).len(), "file_count exact after the last write");
+            let o = crate::prodos::Volume::new(&origs[unit as usize]);
+            for e in o.entries(2) {
+                assert!(v.read(&v.entries(2).into_iter().find(|x| x.name == e.name).unwrap()) == o.read(&e), "{} untouched", e.name);
+            }
+            assert_eq!((r.m.sys.iwm.write_early, r.m.sys.iwm.write_underruns), (0, 0));
+        }
+    }
+
+    #[test]
+    fn pw_power_cut_before_any_write_leaves_a_disk_prodos_reads() {
+        // #1's crash consistency: a cut before each block write of a create
+        // that grows (a sapling on the 5.25", a tree on the 3.5"). Each
+        // image passes check() (leaks allowed, never a reached block marked
+        // free), and the file that was there before reads back byte for
+        // byte. Mutation-checked: with pw_alloc's bitmap write taken out,
+        // cut 2 fails ("block 15 is reached by /T.DAT but marked free").
+        for (unit, n) in [(0u8, 30_000usize), (1, 140_000)] {
+            let (mut r, origs) = two_volumes();
+            dated(&mut r);
+            let data: Vec<u8> = (0..n).map(|i| (i * 7) as u8).collect();
+            sn(&mut r, "pd_begin_l", 0);
+            let mut snaps: Vec<Vec<u8>> = Vec::new();
+            let bp = sym("pd_wblk");
+            let mut take = |m: &mut crate::machine::Machine| snaps.push(match unit {
+                0 => m.sys.iwm.disks[0].as_ref().unwrap().to_image(),
+                _ => m.sys.iwm.drives35[0].disk.as_mut().unwrap().to_image(),
+            });
+            poke16(&mut r, sym("pd_unit"), unit as u16);
+            poke16(&mut r, sym("pd_dkey"), 2);
+            poke16(&mut r, sym("pd_pn"), 5);
+            for (i, b) in b"T.DAT".iter().enumerate() {
+                crate::cpu::Bus::write(&mut r.m.sys, sym("pd_pnm") + i as u32, *b);
+            }
+            poke16(&mut r, sym("pw_ctyp"), 6);
+            let c = r.call_hook(sym("pw_create_l"), 0, 50_000_000, bp, &mut take).unwrap();
+            assert_eq!(c.p & 1, 0, "created");
+            for chunk in data.chunks(4096) {
+                for (i, &b) in chunk.iter().enumerate() {
+                    crate::cpu::Bus::write(&mut r.m.sys, 0x02_0000 + i as u32, b);
+                }
+                poke16(&mut r, sym("pw_src"), 0);
+                poke16(&mut r, sym("pw_src") + 2, 2);
+                let c = r.call_hook(sym("pw_write_l"), chunk.len() as u16, 50_000_000, bp, &mut take).unwrap();
+                assert_eq!(c.p & 1, 0);
+            }
+            let c = r.call_hook(sym("pw_close_l"), 0, 50_000_000, bp, &mut take).unwrap();
+            assert_eq!(c.p & 1, 0, "closed");
+            sn(&mut r, "pd_done_l", 0);
+            snaps.push(image_of(&mut r, unit));
+            assert!(snaps.len() > n / 512, "unit {unit}: every block written is a cut: {}", snaps.len());
+            let o = crate::prodos::Volume::new(&origs[unit as usize]);
+            let old = o.entries(2).into_iter().find(|e| e.name != "PYNAMES").unwrap();
+            for (k, img) in snaps.iter().enumerate() {
+                let rep = crate::prodos::check(img);
+                assert!(rep.ok(), "unit {unit} cut {k}: {:?}", rep.errors);
+                let v = crate::prodos::Volume::new(img);
+                let e = v.entries(2).into_iter().find(|e| e.name == old.name).unwrap();
+                assert!(v.read(&e) == o.read(&old), "unit {unit} cut {k}: {} untouched", old.name);
+                if let Some(e) = root_entry(img, "T.DAT") {
+                    let got = v.read(&e);
+                    assert!(got[..] == data[..got.len()], "unit {unit} cut {k}: T.DAT is a prefix of what was written");
+                }
+            }
+            let last = snaps.last().unwrap();
+            assert!(crate::prodos::check(last).leaks.is_empty(), "unit {unit}: the end: no leak");
+            let v = crate::prodos::Volume::new(last);
+            assert!(v.read(&root_entry(last, "T.DAT").unwrap()) == data);
+        }
+    }
+
+    #[test]
+    fn pw_create_refuses_and_writes_nothing() {
+        let (mut r, origs) = two_volumes();
+        sn(&mut r, "pd_begin_l", 0);
+        // A name already there (ProDOS compares without regard to case).
+        assert_eq!(pw_create(&mut r, 0, 2, "A.PY", 4), (0x47, true));
+        assert_eq!(pw_create(&mut r, 0, 2, "a.py", 4), (0x47, true));
+        // Not a ProDOS name.
+        assert_eq!(pw_create(&mut r, 0, 2, "1X", 4).0, 0x40);
+        // Not a folder's key block.
+        assert_eq!(pw_create(&mut r, 0, 7, "N.PY", 4).0, 0x4B);
+        sn(&mut r, "pd_done_l", 0);
+        assert_eq!(r.disks_unchanged(), Ok(()));
+        // One file open for writing at a time (#18): a second is $50.
+        sn(&mut r, "pd_begin_l", 0);
+        assert_eq!(pw_create(&mut r, 0, 2, "N.PY", 4), (0, false));
+        assert_eq!(pw_create(&mut r, 0, 2, "M.PY", 4), (0x50, true));
+        assert_eq!(pw_close(&mut r), (0, false));
+        assert_eq!(pw_close(&mut r), (0x43, true), "closed already");
+        sn(&mut r, "pd_done_l", 0);
+        // A full root (51 entries): $49, nothing written.
+        use crate::prodos::{build, Node, BLOCKS_140K};
+        let full: Vec<Node> = (0..50).map(|i| Node::File(format!("f{i}.py"), vec![b'x'])).collect();
+        let img = build(&full, "FULL", BLOCKS_140K).unwrap();
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.insert_disk_at(0, &img).unwrap();
+        sn(&mut r, "pd_begin_l", 0);
+        assert_eq!(pw_create(&mut r, 0, 2, "N.PY", 4), (0x49, true));
+        sn(&mut r, "pd_done_l", 0);
+        assert_eq!(r.disks_unchanged(), Ok(()));
+        // The disk full mid-write: $48; the handle can only be closed,
+        // which commits nothing new; the disk checks clean (leaks allowed).
+        let (mut r, _) = two_volumes();
+        sn(&mut r, "pd_begin_l", 0);
+        let free = first_free(&origs[0], 1000).len();
+        assert_eq!(pw_create(&mut r, 0, 2, "BIG.DAT", 6), (0, false));
+        let big = vec![0x5Au8; (free + 4) * 512];
+        assert_eq!(pw_write(&mut r, &big).0, 0x48, "the disk full");
+        assert_eq!(pw_write(&mut r, b"more").0, 0x48, "poisoned: every call says what went wrong");
+        assert_eq!(pw_close(&mut r).0, 0x48, "close says what went wrong, and commits nothing");
+        sn(&mut r, "pd_done_l", 0);
+        let img = image_of(&mut r, 0);
+        let rep = crate::prodos::check(&img);
+        assert!(rep.ok(), "{rep:?}");
+        assert_eq!(root_entry(&img, "BIG.DAT").unwrap().eof, 0, "the create committed, the data never was");
+    }
 }
