@@ -67,6 +67,13 @@ vt_own   = vt_ent + 16*VT_UNITS ; unit u's '/NAME' str the ROM put in sys.path,
                             ; identity, so a program's own entry is never
                             ; touched (U5b, #54). A GC root (gc.s gc_roots,
                             ; U5c): an address it names can't be reused.
+vt_seen  = vt_own + 4*VT_UNITS ; T7b U7d: each volume name read since the
+VT_SEEN  = 5                ; reset (a length, 15 characters; 0: free), so
+                            ; a write's '/X' can tell an ejected volume
+                            ; from a folder (pw_strict); VT_SEEN at most,
+vt_sovf  = vt_seen + 16*VT_SEEN ; then this set: some went unrecorded
+vt_t1    = vt_sovf + 2      ; vt_saw's scratch
+vt_t2    = vt_sovf + 4
 VT_BAD   = $FE              ; an entry's length: a disk that can't be read
                             ; (online, so a root, but no name to match)
 pd_index = $030400          ; a sapling's index block (512)
@@ -77,7 +84,7 @@ PD_EMAP  = $0100            ; pd_ferr: a name map past PD_MAP_MAX (no
                             ; ProDOS error: theirs are a byte)
 PD_HEAD  = 20               ; the map's version line, its CR included
 PD_BUF_L = $006C00          ; (bridge.s PD_BUF, long)
-        .assert fl_keep + 2 <= pd_unit && pd_scan + 2 <= sn_trk && sn_spin < pd_cerr && pd_cerr + 2 <= vt_root && vt_own + 4*VT_UNITS <= cp_imn && cp_imn < pd_index && pd_index + 512 <= md_mods, "prodos.s's state in bank $03"
+        .assert fl_keep + 2 <= pd_unit && pd_scan + 2 <= sn_trk && sn_spin < pd_cerr && pd_cerr + 2 <= vt_root && vt_t2 + 2 <= cp_imn && cp_imn < pd_index && pd_index + 512 <= md_mods, "prodos.s's state in bank $03"
         .assert pd_map >= nm_heads + (NM_HASH+1)*2 && pd_map + PD_MAP_MAX <= rp_src, "the name map's room in bank $03"
 
         LONG pd_find_l, pd_find
@@ -114,7 +121,7 @@ pd_find:
 @root:  jsr pd_setunit
         lda f:pd_pe             ; "/...": from the root, as "..." is,
         bne @some               ; unless its first component names
-        brl @nf                 ; another online volume (#5)
+        brl @nfr                ; another online volume (#5)
 @some:  lda [p1]
         and #$00FF
         cmp #'/'
@@ -125,14 +132,14 @@ pd_find:
         lda f:pd_ce
         cmp f:pd_cp
         bne @vol
-        brl @nf
+        brl @nfr
 @vol:   jsr vt_match            ; carry set: that volume, A its unit
         bcc @notv
         jsr pd_setunit
         lda f:pd_ce             ; ('/VOL' alone is, as '/', no file)
         cmp f:pd_pe
         bcc @vrest
-        brl @nf
+        brl @nfr
 @vrest: inc a
         sta f:pd_cp
         bra @comp
@@ -169,12 +176,20 @@ pd_find:
         sta f:pd_rnm
         lda f:pd_ce
         cmp f:pd_pe
-        bcs @ret0               ; ('/ROOT' alone: as '/')
+        bcs @nfr                ; ('/ROOT' alone: as '/')
         inc a
         sta f:pd_cp
         brl @comp
 @ret0:  lda #$0000
 @ret:   clc
+        rts
+@nfr:   lda f:pw_wdir           ; a volume's root itself: no file, but a
+        beq @nf                 ; write's folder (pdwrite.s pw_openpy, T7b
+        lda #$000F              ; U7d): carry set, storage type $F, key 2
+        sta f:pd_est
+        lda #2
+        sta f:pd_ekey
+        sec
         rts
 @nf:    lda #$0000
         clc
@@ -1001,6 +1016,11 @@ vt_reset:
         dex
         dex
         bpl @o
+        ldx #16*VT_SEEN         ; (no name seen yet; vt_sovf clear)
+@s:     sta f:vt_seen,x
+        dex
+        dex
+        bpl @s
         rts
 
 ; Carry clear, A = the root's unit: the table read, as far as this
@@ -1159,6 +1179,8 @@ vt_read:
         bcc @c
         plb
         pla
+        lda 1,s                 ; (the name remembered: vt_saw)
+        jsr vt_saw
         bra @x
 @none:  lda 1,s
         jsr vt_off
@@ -1168,6 +1190,148 @@ vt_read:
         M16
 @x:     pla
         jsr vt_unsync
+        rts
+
+;  Unit A's name (its entry, just read) put in vt_seen, unless there
+; already (compared without regard to case); vt_sovf set when it's full.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+vt_saw:
+        jsr vt_off
+        txa
+        sta f:vt_t1             ; (its entry's offset)
+        lda #$0000
+        sta f:vt_t2             ; (the slot's)
+@slot:  lda f:vt_t2
+        cmp #16*VT_SEEN
+        bcs @full
+        tax
+        lda f:vt_seen,x
+        and #$00FF
+        beq @put
+        jsr vt_sameseen
+        bcs @x
+        lda f:vt_t2
+        clc
+        adc #16
+        sta f:vt_t2
+        bra @slot
+@put:   ldy #$0000              ; its 16 bytes
+@c:     tya
+        clc
+        adc f:vt_t1
+        tax
+        lda f:vt_ent,x
+        pha
+        tya
+        clc
+        adc f:vt_t2
+        tax
+        pla
+        sta f:vt_seen,x
+        iny
+        iny
+        cpy #16
+        bcc @c
+@x:     rts
+@full:  lda #$0001
+        sta f:vt_sovf
+        rts
+
+; Carry set when vt_seen's slot at vt_t2 names the entry at vt_t1: the
+; lengths equal and the names, without regard to case.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+vt_sameseen:
+        lda f:vt_t2
+        tax
+        lda f:vt_seen,x
+        and #$00FF
+        pha                     ; (1,s: the length)
+        lda f:vt_t1
+        tax
+        lda f:vt_ent,x
+        and #$00FF
+        cmp 1,s
+        bne @no
+        ldy #$0001              ; the characters, 1 .. length
+@c:     tya
+        dec a
+        cmp 1,s
+        bcs @yes
+        tya
+        clc
+        adc f:vt_t1
+        tax
+        lda f:vt_ent,x
+        jsr pd_upper
+        pha
+        tya
+        clc
+        adc f:vt_t2
+        tax
+        lda f:vt_seen,x
+        jsr pd_upper
+        cmp 1,s
+        bne @no2
+        pla
+        iny
+        bra @c
+@no2:   pla
+@no:    pla
+        clc
+        rts
+@yes:   pla
+        sec
+        rts
+
+; Carry set when the component pd_cp .. pd_ce of [p1] is a name in
+; vt_seen (without regard to case). For pw_strict.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+vt_wasvol:
+        lda #$0000
+        sta f:vt_t2
+@slot:  lda f:vt_t2
+        cmp #16*VT_SEEN
+        bcs @no
+        tax
+        lda f:vt_seen,x
+        and #$00FF
+        beq @nx
+        sta f:vt_t1             ; (the length against the component's)
+        lda f:pd_ce
+        sec
+        sbc f:pd_cp
+        cmp f:vt_t1
+        bne @nx
+        lda f:pd_cp
+        tay
+@c:     tya
+        cmp f:pd_ce
+        bcs @yes
+        lda [p1],y
+        jsr pd_upper
+        pha
+        tya
+        sec
+        sbc f:pd_cp
+        clc
+        adc f:vt_t2
+        tax
+        lda f:vt_seen+1,x
+        jsr pd_upper
+        cmp 1,s
+        bne @ne
+        pla
+        iny
+        bra @c
+@ne:    pla
+@nx:    lda f:vt_t2
+        clc
+        adc #16
+        sta f:vt_t2
+        bra @slot
+@yes:   sec
+        rts
+@no:    clc
         rts
 
 ; X = unit A's entry's offset (16A).

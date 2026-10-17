@@ -4760,6 +4760,57 @@ image with `src/prodos.rs`.
   can't sense a swap, and a check before every block would seek to
   block 2 each time.
 
+**U7d, as built (mailbox #23).** `pw_openpy` opens a Python path for
+writing.
+- **The folder** is found as a read finds it (pd_find, with a volume's
+  root counted as a folder under `pw_wdir`). Missing: $44.
+- **`/X` is strict for writes** (`pw_strict`). The first component is
+  refused ($45) when it names an online volume (not the root) and also
+  a root folder. "Names" means by Python name or by ProDOS name without
+  regard to case: either reading is someone's. It is also refused when
+  it names a volume seen since the reset that isn't online now:
+  - `vt_seen` holds 5 names, filled by vt_read;
+  - when it overflows, any `/X` it can't rule on is refused.
+
+  The root's own name is fine. Reads keep T7a's rules.
+- **The leaf** is looked up as a read does: there, `pw_open`; not there,
+  `pw_crpy`. A map line naming no file is refused ($27).
+- **`pw_crpy`:**
+  - a folder without a map takes the default spelling, or $40 (#18);
+  - with a map, the Python name must be printable with no space. Its
+    ProDOS name is the default spelling where valid and free, else
+    `pw_gen`, honeycrisp-disk's rule. "Free" means against every entry,
+    every map name and PYNAMES;
+  - the map's 8 KB is checked before any write ($49);
+  - the file is created first, then its line is appended to PYNAMES
+    through the 'a' path, with the new file's handle stashed in
+    pd_index meanwhile. If the line fails, the file stays unlisted
+    (tolerated) and its handle is closed.
+- **Folders grow** (`pw_grow`, from pw_slot):
+  1. the parent pointer is checked: its entry must be a folder keyed at
+     this one;
+  2. the block is allocated, written with its prev link and no entries,
+     then linked from the old last block;
+  3. the parent's eof and blocks used go last (#5.5).
+
+  The volume directory never grows ($49), and nor does a chain at
+  PD_DIRMAX.
+- **Pins:**
+  - creates by Python name in a mapped root and a subfolder: default
+    names, generated ones (`BISECT.1.PY`, `A.B.1.PY` beside a.b.py's
+    `A.B.PY`, `A.VERY.LON.1.PY`), each listed and read back by the host's
+    lookup; then 'a' and 'w' by name, one line each;
+  - a map-less folder stays map-less, and `_odd.py` there is $40;
+  - a folder grows at its 13th entry, with a power cut at every write;
+    the root is full at 51 ($49);
+  - a power cut in a create by name: absent, then unlisted, then
+    listed, never a line without its file;
+  - strict `/X`: a volume written, a volume-and-folder refused, an
+    ejected volume's name refused, the root by its own name fine.
+- **For the verifier (#5.4):** the creates pin leaves its disk at
+  `/private/tmp/claude-501/ts-t7b/u7d.po` for ProDOS 8 CAT and VERIFY
+  and a GS/OS mount.
+
 **Estimate:** T7a has 6 units, about 4-6 hours of team time. T7b has 6
 units plus the audit, about 8-12 hours. The risks are the write
 protocol's timing on the emulator, crash ordering, and the cache's

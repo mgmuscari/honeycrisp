@@ -24,6 +24,25 @@ pw_k     = pw_base + 6      ; a block being looked at
 pw_got   = pw_base + 8      ; pw_alloc: blocks found so far
 pw_i     = pw_base + 10     ; a loop's index
 pw_new   = pw_base + $10    ; the blocks (PW_NMAX words)
+; U7d: pw_openpy's (by Python name), in the stashed range too:
+pw_pmode = pw_base + $40    ; 1 'w', 2 'a'
+pw_wdir  = pw_base + $42    ; prodos.s pd_find: a volume's root is a folder
+pw_plen  = pw_base + $44    ; the path's length,
+pw_sl    = pw_base + $46    ; and its last '/' + 1 (the leaf's start)
+pw_fold  = pw_base + $48    ; the folder: its key block,
+pw_funit = pw_base + $4A    ; and unit
+pw_cnl   = pw_base + $4C    ; the ProDOS name chosen: its length,
+pw_cname = pw_base + $4E    ; and 15 characters (to $5D)
+pw_gsl   = pw_base + $60    ; pw_gen: the stem's length,
+pw_gstem = pw_base + $62    ; and 15 characters (to $71)
+pw_gel   = pw_base + $72    ; the extension's length (0-4),
+pw_gext  = pw_base + $74    ; and characters (to $78)
+pw_gk    = pw_base + $7A    ; the number tried
+pw_ga    = pw_base + $7C    ; the leaf's last '.' or '_' (its offset; 0: none)
+pw_mx    = pw_base + $7E    ; pw_inmap's place in the map
+pw_pb    = pw_base + $80    ; pw_grow: the parent entry's block,
+pw_po    = pw_base + $82    ; and its offset
+pw_s1    = pw_base + $84    ; (scratch)
 ; The write handle (U7b; one at a time, mailbox #18):
 pw_ctyp  = pw_base + $100   ; pw_create: the new file's type
 pw_src   = pw_base + $102   ; pw_write: where its bytes are (long)
@@ -80,7 +99,7 @@ pw_vid   = pw_base + $1E0   ; the volume's name (16) and creation stamp (4)
 pw_dat   = $033A00          ; the data block the file's end is in (512)
 pw_ix    = $033C00          ; the index block being filled (512)
 pw_mst   = $033E00          ; a tree's master block (512)
-        .assert TS_STATE_END <= pw_base && pw_new + PW_NMAX*2 <= pw_ctyp && pw_pool + PW_NMAX*2 <= pw_ist && pw_fl + PW_FMAX*2 <= pw_ixj && pw_tent + 39 <= pw_vid && pw_vid + 20 <= pw_dat && pw_mst + 512 <= nm_heads, "pdwrite.s's state in bank $03"
+        .assert TS_STATE_END <= pw_base && pw_new + PW_NMAX*2 <= pw_pmode && pw_s1 + 2 <= pw_ctyp && pw_new + PW_NMAX*2 <= pw_ctyp && pw_pool + PW_NMAX*2 <= pw_ist && pw_fl + PW_FMAX*2 <= pw_ixj && pw_tent + 39 <= pw_vid && pw_vid + 20 <= pw_dat && pw_mst + 512 <= nm_heads, "pdwrite.s's state in bank $03"
 
         LONG pw_alloc_l, pw_alloc
         LONG pw_free_l, pw_free
@@ -89,6 +108,7 @@ pw_mst   = $033E00          ; a tree's master block (512)
         LONG pw_close_l, pw_close
         LONG pw_open_l, pw_open
         LONG pw_flush_l, pw_flush
+        LONG pw_openpy_l, pw_openpy
         LONG pw_stamp_l, pw_stamp
 
 pw_bits: .byte $80, $40, $20, $10, $08, $04, $02, $01
@@ -811,9 +831,7 @@ pw_slot:
         lda #$0027
         sec
         rts
-@full:  lda #$0049
-        sec
-        rts
+@full:  jmp pw_grow             ; (a subfolder grows; the volume's doesn't)
 @got:   clc
         rts
 
@@ -1844,6 +1862,825 @@ pw_zix:
         dex
         dex
         bpl @z
+        rts
+
+
+; ---- by Python name (U7d) -----------------------------------------------------
+
+; pw_openpy: the Python path at [p1] (A bytes) opened for writing, mode
+; pw_pmode (1 'w', 2 'a'); a new file of type pw_ctyp when it isn't
+; there. Its folder is found as a read finds it (prodos.s pd_find, a
+; volume's root a folder too), but '/X' is strict (pw_strict). The leaf
+; is looked up as a read does (its folder's map, or the default
+; spelling); there, it is pw_open'd; not, pw_crpy creates it. Carry set,
+; A = $50, $40 (no leaf, a name a map can't hold, or a folder without a
+; map and no default spelling, #18), $44 (its folder isn't there), $45
+; (pw_strict), $27 (a map line naming no file), $49, or pw_open's and
+; pw_create's errors.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+pw_openpy:
+        sta f:pw_plen
+        lda f:pw_hst
+        beq @free
+        lda #$0050
+        sec
+        rts
+@free:  lda #$0000              ; the leaf: after the last '/'
+        sta f:pw_sl
+        tay
+@sl:    tya
+        cmp f:pw_plen
+        bcs @sld
+        lda [p1],y
+        and #$00FF
+        iny
+        cmp #'/'
+        bne @sl
+        tya
+        sta f:pw_sl
+        bra @sl
+@sld:   lda f:pw_sl
+        cmp f:pw_plen
+        bcc @leaf
+        lda #$0040              ; (no leaf: "", "x/")
+        sec
+        rts
+@leaf:  jsr vt_need             ; the volumes known, then '/X' ruled on
+        bcc @st
+        lda #$0028
+        sec
+        rts
+@st:    jsr pw_strict
+        bcc @par
+        rts
+@par:   lda #$0001              ; the folder
+        sta f:pw_wdir
+        lda f:pw_sl
+        beq @p0
+        dec a                   ; (without its '/')
+@p0:    jsr pd_find
+        pha
+        lda #$0000
+        sta f:pw_wdir
+        pla
+        bcs @isf
+        lda f:pd_ferr
+        bne @e
+        lda #$0044
+@e:     sec
+        rts
+@isf:   lda f:pd_est
+        cmp #$000F
+        beq @root
+        cmp #$000D
+        beq @sub
+        lda #$0044              ; (a file, not a folder)
+        sec
+        rts
+@root:  lda #2
+        bra @fk
+@sub:   lda f:pd_ekey
+@fk:    sta f:pw_fold
+        sta f:pd_dkey
+        lda f:pd_unit
+        and #$00FF
+        sta f:pw_funit
+        lda f:pw_sl             ; the leaf in its folder
+        sta f:pd_cp
+        lda f:pw_plen
+        sta f:pd_ce
+        lda #$0000
+        sta f:pd_ferr
+        jsr pd_spell
+        bcs @spelt
+        lda f:pd_ferr
+        beq @new
+        sec
+        rts
+@spelt: lda #$0000
+        sta f:pd_ferr
+        jsr pd_entry
+        bcs @old
+        lda f:pd_ferr
+        bne @e2
+        lda f:pd_mlen           ; a map line naming no file: refused
+        beq @new
+        lda #$0027
+@e2:    sec
+        rts
+@old:   lda f:pw_pmode          ; there: opened
+        jmp pw_open
+@new:   jmp pw_crpy
+
+; A write's '/X' (T7a's carry, #52, #23): a path from '/' whose first
+; component isn't its leaf is refused ($45, carry set) when that
+; component names an online volume (not the root) and a folder in the
+; root too (by its Python name, or by its ProDOS name without regard to
+; case: either reading is someone's), or when it names a volume seen since the reset that isn't
+; online now (vt_seen; any when vt_seen was too small, vt_sovf). The
+; root's own name is fine. Carry clear: not ambiguous.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+pw_strict:
+        lda [p1]
+        and #$00FF
+        cmp #'/'
+        beq @L1987
+        brl @ok
+@L1987:
+        lda f:pw_plen           ; (pd_cend's end: the whole path)
+        sta f:pd_pe
+        lda #1
+        sta f:pd_cp
+        jsr pd_cend
+        lda f:pd_ce
+        cmp f:pw_plen           ; (the leaf itself: '/x')
+        bcc @L1993
+        brl @ok
+@L1993:
+        cmp #1
+        bne @L1995
+        brl @ok
+@L1995:
+        jsr vt_match
+        bcc @notv
+        lda f:vt_root           ; a volume: and a root folder of the name?
+        and #$00FF
+        jsr pd_setunit
+        lda #2
+        sta f:pd_dkey
+        lda #$0000
+        sta f:pd_ferr
+        jsr pd_spell            ; by its Python name (the map's, or the
+        bcc @byp                ; default spelling)
+        jsr pd_entry
+        bcc @byp
+        lda f:pd_est
+        cmp #$000D
+        beq @amb
+@byp:   lda f:pd_ferr
+        bne @err
+        lda f:pd_ce             ; and by its ProDOS name, as ProDOS's own
+        sec                     ; tools would read it (without regard to
+        sbc f:pd_cp             ; case): either is ambiguous
+        cmp #16
+        bcs @ok
+        sta f:pd_pn
+        lda f:pd_cp
+        tay
+        ldx #$0000
+@cp:    txa
+        cmp f:pd_pn
+        bcs @look
+        lda [p1],y
+        jsr pd_upper
+        M8
+        sta f:pd_pnm,x
+        M16
+        inx
+        iny
+        bra @cp
+@look:  jsr pd_entry
+        bcc @nofold
+        lda f:pd_est
+        cmp #$000D
+        beq @amb
+@nofold:
+        lda f:pd_ferr
+        beq @ok
+@err:   sec
+        rts
+@notv:  cmp #1                  ; the root's own name
+        beq @ok
+        jsr vt_wasvol           ; a volume once, not now?
+        bcs @amb
+        lda f:vt_sovf
+        bne @amb
+@ok:    clc
+        rts
+@amb:   lda #$0045
+        sec
+        rts
+
+; pw_crpy: the leaf (pd_cp .. pd_ce of [p1]) created in folder pw_fold
+; of unit pw_funit, and opened (pw_create). A folder with a name map
+; (pd_mlen): the leaf must be a name the map can hold (printable, no
+; space); its ProDOS name is the default spelling where that is valid
+; and free, else pw_gen's; the map's 8 KB is checked first ($49); then
+; the file is created, and its line appended to PYNAMES (#2.4). A folder
+; without one: the default spelling, or $40 (#18).
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+pw_crpy:
+        lda f:pd_mlen
+        bne @map
+        jsr pd_default          ; no map: the default spelling, or none
+        bcs @c0
+        lda #$0040
+        sec
+        rts
+@c0:    jmp pw_create
+@map:   lda f:pd_cp             ; a name the map can hold
+        tay
+@ck:    tya
+        cmp f:pd_ce
+        bcs @ok
+        lda [p1],y
+        and #$00FF
+        cmp #'!'
+        bcc @bad
+        cmp #$7F
+        bcs @bad
+        iny
+        bra @ck
+@bad:   lda #$0040
+        sec
+        rts
+@ok:    jsr pd_default          ; the default spelling, valid and free?
+        bcc @gen
+        jsr pw_name
+        bcs @gen
+        jsr pw_isfree
+        bcs @gen
+        bra @got
+@gen:   jsr pw_gen              ; or the tool's
+        bcc @got
+        rts
+@got:   lda f:pd_pn             ; the name kept (pw_open of PYNAMES
+        sta f:pw_cnl            ; overwrites pd_pnm)
+        ldx #$000E
+@cn:    lda f:pd_pnm,x
+        sta f:pw_cname,x
+        dex
+        dex
+        bpl @cn
+        lda f:pd_ce             ; the line's room: the map + py + 1 + pn + 1
+        sec
+        sbc f:pd_cp
+        clc
+        adc f:pd_pn
+        adc #2
+        adc f:pd_mlen
+        cmp #PD_MAP_MAX+1
+        bcc @room
+        lda #$0049
+        sec
+        rts
+@room:  jsr pw_create           ; the file first
+        bcc @line
+        rts
+@line:  ldx #$01FE              ; then its line: the handle stashed (its
+@sv:    lda f:pw_base,x         ; 512 bytes; a new file has no data yet)
+        sta f:pd_index,x
+        dex
+        dex
+        bpl @sv
+        lda #$0000
+        sta f:pw_hst
+        lda f:pw_fold
+        sta f:pd_dkey
+        lda f:pw_funit
+        M8
+        sta f:pd_unit
+        M16
+        ldx #$0000              ; PYNAMES
+@pn:    lda f:s_pynames,x
+        and #$00FF
+        beq @pnd
+        M8
+        sta f:pd_pnm,x
+        M16
+        inx
+        bra @pn
+@pnd:   txa
+        sta f:pd_pn
+        lda #2
+        jsr pw_open
+        bcs @fail
+        lda p1                  ; "python" (from the path)
+        clc
+        adc f:pd_cp
+        sta f:pw_src
+        lda p1+2
+        adc #0
+        sta f:pw_src+2
+        lda f:pd_ce
+        sec
+        sbc f:pd_cp
+        jsr pw_write
+        bcs @failw
+        lda #pw_sp & $FFFF      ; " "
+        sta f:pw_src
+        lda #^pw_sp
+        sta f:pw_src+2
+        lda #1
+        jsr pw_write
+        bcs @failw
+        lda #pw_cname & $FFFF   ; "PRODOS"
+        sta f:pw_src
+        lda #^pw_cname
+        sta f:pw_src+2
+        lda f:pw_cnl
+        jsr pw_write
+        bcs @failw
+        lda #pw_cr & $FFFF      ; CR
+        sta f:pw_src
+        lda #^pw_cr
+        sta f:pw_src+2
+        lda #1
+        jsr pw_write
+        bcs @failw
+        jsr pw_close
+        bcs @fail
+        jsr pw_unstash          ; the new file's handle back
+        lda #$0000
+        clc
+        rts
+@failw: pha
+        jsr pw_close            ; (poisoned: closes, writes nothing)
+        pla
+@fail:  pha                     ; the line failed: the file stays, unlisted
+        jsr pw_unstash          ; (tolerated, #2.4), and its handle is
+        jsr pw_close            ; closed (nothing to commit)
+        pla
+        sec
+        rts
+pw_sp:  .byte " "
+pw_cr:  .byte 13
+
+; The stashed handle back from pd_index, and its data block zeros again.
+pw_unstash:
+        ldx #$01FE
+@r:     lda f:pd_index,x
+        sta f:pw_base,x
+        dex
+        dex
+        bpl @r
+        jmp pw_zdat
+
+; Carry clear when pd_pn/pd_pnm is free in folder pd_dkey: no entry of
+; that name (without regard to case), none in its map (pd_map: any
+; line's ProDOS name), and not PYNAMES. Carry set: taken, or A = an
+; error (pd_ferr nonzero).
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+pw_isfree:
+        lda #$0000
+        sta f:pd_ferr
+        jsr pd_entry
+        bcs @no
+        lda f:pd_ferr
+        bne @no
+        jsr pw_inmap
+        bcs @no
+        lda f:pd_pn             ; PYNAMES?
+        cmp #7
+        bne @yes
+        ldx #$0000
+@p:     lda f:pd_pnm,x
+        and #$00FF
+        sta f:pw_t
+        lda f:s_pynames,x
+        and #$00FF
+        cmp f:pw_t
+        bne @yes
+        inx
+        cpx #7
+        bne @p
+@no:    sec
+        rts
+@yes:   clc
+        rts
+
+; Carry set when pd_pnm is some line's ProDOS name in pd_map (pd_mlen
+; bytes, its version line first), compared without regard to case.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+pw_inmap:
+        ldx #PD_HEAD
+@line:  txa
+        cmp f:pd_mlen
+        bcs @no
+@sp:    lda f:pd_map,x          ; past the Python name and its space
+        and #$00FF
+        inx
+        cmp #13
+        beq @line
+        cmp #' '
+        bne @sp
+        ldy #$0000              ; the ProDOS name against pd_pnm
+@c:     txa
+        cmp f:pd_mlen
+        bcs @end
+        lda f:pd_map,x
+        and #$00FF
+        cmp #13
+        beq @end
+        sta f:pw_t
+        tya
+        cmp f:pd_pn
+        bcs @skip
+        phx
+        tyx
+        lda f:pd_pnm,x
+        plx
+        jsr pd_upper
+        pha
+        lda f:pw_t
+        jsr pd_upper
+        cmp 1,s
+        bne @ne
+        pla
+        inx
+        iny
+        bra @c
+@ne:    pla
+@skip:  lda f:pd_map,x          ; to the line's end
+        and #$00FF
+        inx
+        cmp #13
+        beq @line
+        txa
+        cmp f:pd_mlen
+        bcc @skip
+        bra @no
+@end:   tya                     ; the whole name?
+        cmp f:pd_pn
+        beq @yes
+        txa
+        cmp f:pd_mlen
+        bcs @no
+        inx
+        bra @line
+@yes:   sec
+        rts
+@no:    clc
+        rts
+
+; pd_pn/pd_pnm := a free ProDOS name for the leaf (pd_cp .. pd_ce of
+; [p1]) by honeycrisp-disk's rule (src/prodos.rs spell_dir): its default
+; spelling (upper case, '_' as '.'; __init__.py as INIT.PY) split at its
+; last '.' into a stem and an extension of 4 or fewer (the dot
+; included); the stem's letters, digits and dots from its first letter
+; (none: "X"); then for N = 1, 2, ...: the stem cut to 15 less the
+; length of ".N" and the extension, its trailing dots dropped, then ".N"
+; and the extension, until one is free (pw_isfree). Carry set, A = $49
+; when N passes 99.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+pw_gen:
+        lda f:pd_ce             ; __init__.py: as INIT.PY
+        sec
+        sbc f:pd_cp
+        cmp #11
+        bne @raw
+        jsr pd_default
+        bcc @raw
+        lda f:pd_pn
+        cmp #7
+        bne @raw
+        lda #4                  ; INIT / .PY
+        sta f:pw_gsl
+        lda #$4E49
+        sta f:pw_gstem
+        lda #$5449
+        sta f:pw_gstem+2
+        lda #3
+        sta f:pw_gel
+        lda #$502E
+        sta f:pw_gext
+        lda #$0059
+        sta f:pw_gext+2
+        brl @try
+@raw:   lda #$0000              ; the last '.' or '_' (its offset in the
+        sta f:pw_ga             ; leaf; 0: none, or the first character)
+        lda f:pd_cp
+        tay
+@la:    tya
+        cmp f:pd_ce
+        bcs @lad
+        lda [p1],y
+        and #$00FF
+        cmp #'.'
+        beq @dot
+        cmp #'_'
+        bne @lan
+@dot:   tya
+        sec
+        sbc f:pd_cp
+        sta f:pw_ga
+@lan:   iny
+        bra @la
+@lad:   lda #$0000
+        sta f:pw_gel
+        lda f:pw_ga             ; an extension: a dot past the first, and 4
+        beq @noext              ; or fewer to the end
+        lda f:pd_ce
+        sec
+        sbc f:pd_cp
+        sec
+        sbc f:pw_ga
+        cmp #5
+        bcs @noext
+        sta f:pw_gel
+        ldx #$0000              ; (its characters, upper case, '_' as '.')
+        lda f:pd_cp
+        clc
+        adc f:pw_ga
+        tay
+@ex:    lda [p1],y
+        jsr pw_dch
+        M8
+        sta f:pw_gext,x
+        M16
+        inx
+        iny
+        txa
+        cmp f:pw_gel
+        bcc @ex
+        lda f:pw_ga             ; the stem: up to the extension
+        bra @stem
+@noext: lda f:pd_ce
+        sec
+        sbc f:pd_cp
+@stem:  clc
+        adc f:pd_cp
+        sta f:pw_t              ; (the stem's end in [p1])
+        lda #$0000
+        sta f:pw_gsl
+        lda f:pd_cp
+        tay
+@sc:    tya
+        cmp f:pw_t
+        bcs @scd
+        lda f:pw_gsl
+        cmp #15
+        bcs @scd
+        lda [p1],y
+        jsr pw_dch
+        iny
+        cmp #'.'                ; letters, digits, dots; from a letter
+        beq @sdot
+        cmp #'0'
+        bcc @sc
+        cmp #'9'+1
+        bcc @sdig
+        cmp #'A'
+        bcc @sc
+        cmp #'Z'+1
+        bcs @sc
+        bra @sput
+@sdot:
+@sdig:  pha
+        lda f:pw_gsl
+        beq @sdrop              ; (not before the first letter)
+        pla
+        bra @sput
+@sdrop: pla
+        bra @sc
+@sput:  pha
+        lda f:pw_gsl
+        tax
+        pla
+        M8
+        sta f:pw_gstem,x
+        M16
+        inx
+        txa
+        sta f:pw_gsl
+        bra @sc
+@scd:   lda f:pw_gsl
+        bne @try
+        lda #1                  ; (none: X)
+        sta f:pw_gsl
+        lda #'X'
+        sta f:pw_gstem
+@try:   lda #1
+        sta f:pw_gk
+@k:     jsr pw_gcand            ; stem[..room] . k ext
+        jsr pw_isfree
+        bcs @taken
+        clc
+        rts
+@taken: lda f:pd_ferr
+        beq @nk
+        sec
+        rts
+@nk:    lda f:pw_gk
+        inc a
+        sta f:pw_gk
+        cmp #100
+        bcc @k
+        lda #$0049
+        sec
+        rts
+
+; A = [p1]'s character A (low byte) as the default spelling has it:
+; upper case, '_' as '.'.
+pw_dch:
+        jsr pd_upper
+        cmp #'_'
+        bne @x
+        lda #'.'
+@x:     rts
+
+; pd_pn/pd_pnm := pw_gstem cut to 15 - len(".k" ext), its trailing dots
+; dropped, then ".k" and pw_gext (k = pw_gk, 1 to 99).
+pw_gcand:
+        lda f:pw_gk             ; the tail's length: "." k ext
+        cmp #10
+        lda #2
+        bcc @t1
+        inc a
+@t1:    clc
+        adc f:pw_gel
+        sta f:pw_t
+        lda #15
+        sec
+        sbc f:pw_t
+        cmp f:pw_gsl            ; the room for the stem
+        bcc @cut
+        lda f:pw_gsl
+@cut:   tax
+@trim:  txa                     ; its trailing dots dropped
+        beq @copy
+        dex
+        lda f:pw_gstem,x
+        and #$00FF
+        cmp #'.'
+        beq @trim
+        inx
+@copy:  txa
+        sta f:pd_pn
+        dex
+        bmi @dot
+@cs:    lda f:pw_gstem,x
+        M8
+        sta f:pd_pnm,x
+        M16
+        dex
+        bpl @cs
+@dot:   lda f:pd_pn             ; ".", then k
+        tax
+        lda #'.'
+        jsr pw_pch
+        lda f:pw_gk
+        cmp #10
+        bcc @one
+        ldy #$0000              ; (tens)
+@tens:  cmp #10
+        bcc @td
+        sbc #10
+        iny
+        bra @tens
+@td:    pha
+        tya
+        clc
+        adc #'0'
+        jsr pw_pch
+        pla
+@one:   clc
+        adc #'0'
+        jsr pw_pch
+        ldy #$0000              ; and the extension
+@e:     tya
+        cmp f:pw_gel
+        bcs @end
+        phx
+        tyx
+        lda f:pw_gext,x
+        plx
+        jsr pw_pch
+        iny
+        bra @e
+@end:   txa
+        sta f:pd_pn
+        rts
+; pd_pnm[X] := A (low byte); X + 1.
+pw_pch:
+        M8
+        sta f:pd_pnm,x
+        M16
+        inx
+        rts
+
+; A subfolder's chain grown a block (pw_slot found it full; pw_heb its
+; last block): checked first (the header's parent pointer naming a
+; folder entry whose key is this folder; the chain under PD_DIRMAX),
+; then, in order (#5.5): the block allocated (the bitmap), written (its
+; prev link, no entries), linked from the old last block, then the
+; parent entry's eof and blocks used. pw_heb, pw_heo: the new block's
+; first entry. Carry set, A = $49 (the volume's directory, which never
+; grows, or a chain at PD_DIRMAX), $27 (a parent pointer that doesn't
+; check), or an error.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+pw_grow:
+        lda f:pw_t              ; (pw_slot's count of blocks left)
+        cmp #2
+        bcs @L2539
+        brl @full
+@L2539:
+        lda f:pd_dkey
+        jsr pd_blk
+        bcc @L2542
+        brl @io
+@L2542:
+        lda f:PD_BUF_L+4
+        and #$00F0
+        cmp #$00E0
+        beq @L2546
+        brl @full
+@L2546:
+        lda f:PD_BUF_L+4+$23    ; the parent's block and entry number
+        sta f:pw_pb
+        lda f:PD_BUF_L+4+$25
+        and #$00FF
+        bne @L2551
+        brl @dam
+@L2551:
+        cmp #14
+        bcc @L2553
+        brl @dam
+@L2553:
+        dec a                   ; its offset: 4 + 39 (n - 1)
+        sta f:pw_s1
+        asl a
+        asl a
+        asl a
+        sta f:pw_po
+        asl a
+        asl a
+        clc
+        adc f:pw_po
+        sec
+        sbc f:pw_s1
+        clc
+        adc #4
+        sta f:pw_po
+        lda f:pw_pb
+        jsr pd_blk
+        bcc @L2571
+        brl @io
+@L2571:
+        lda f:pw_po
+        tax
+        lda f:PD_BUF_L,x        ; a folder's entry, keyed at this folder
+        and #$00F0
+        cmp #$00D0
+        beq @L2577
+        brl @dam
+@L2577:
+        lda f:PD_BUF_L+$11,x
+        cmp f:pd_dkey
+        beq @L2580
+        brl @dam
+@L2580:
+        lda #1                  ; the block (the bitmap)
+        jsr pw_alloc
+        bcs @x
+        jsr pw_zbuf             ; written: prev = the last, next = 0
+        lda f:pw_heb
+        sta f:PD_BUF_L
+        lda f:pw_new
+        jsr pd_wblk
+        bcs @x
+        lda f:pw_heb            ; linked
+        jsr pd_blk
+        bcs @io
+        lda f:pw_new
+        sta f:PD_BUF_L+2
+        lda f:pw_heb
+        jsr pd_wblk
+        bcs @x
+        lda f:pw_pb             ; the parent's eof and blocks used
+        jsr pd_blk
+        bcs @io
+        lda f:pw_po
+        tax
+        lda f:PD_BUF_L+$15,x
+        clc
+        adc #512
+        sta f:PD_BUF_L+$15,x
+        M8
+        lda f:PD_BUF_L+$17,x
+        adc #0
+        sta f:PD_BUF_L+$17,x
+        M16
+        lda f:PD_BUF_L+$13,x
+        inc a
+        sta f:PD_BUF_L+$13,x
+        lda f:pw_pb
+        jsr pd_wblk
+        bcs @x
+        lda f:pw_new
+        sta f:pw_heb
+        lda #4
+        sta f:pw_heo
+        clc
+@x:     rts
+@full:  lda #$0049
+        sec
+        rts
+@dam:   lda #$0027
+        sec
+        rts
+@io:    lda f:pd_ferr
+        sec
         rts
 
 ; pw_stmp := ProDOS's date and time from the clock (the bridge's

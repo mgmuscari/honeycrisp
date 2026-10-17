@@ -5108,4 +5108,281 @@ mod tests {
             }
         }
     }
+
+    // ---- T7b U7d: by Python name: PYNAMES, folders that grow, strict '/X'
+
+    /// pw_openpy of Python path `path` ('w' = 1, 'a' = 2; a new file of
+    /// type `ty`): (A, carry). The path goes in at $02:8000, [p1] at it.
+    fn pw_openpy(r: &mut crate::threadsnake::Repl, path: &str, mode: u16, ty: u8) -> (u16, bool) {
+        for (i, b) in path.bytes().enumerate() {
+            crate::cpu::Bus::write(&mut r.m.sys, 0x02_8000 + i as u32, b);
+        }
+        let p1 = crate::rom::TS_DP as u32 + sym("p1");
+        poke16(r, p1, 0x8000);
+        poke16(r, p1 + 2, 0x0002);
+        poke16(r, sym("pw_pmode"), mode);
+        poke16(r, sym("pw_ctyp"), ty as u16);
+        let c = r.call(sym("pw_openpy_l"), path.len() as u16, 200_000_000).unwrap();
+        (c.a, c.p & 1 != 0)
+    }
+
+    /// Write `data` to the file `path` (created or replaced) and close it.
+    fn put_py(r: &mut crate::threadsnake::Repl, path: &str, data: &[u8]) -> (u16, bool) {
+        let o = pw_openpy(r, path, 1, 0x04);
+        if o.1 { return o; }
+        let w = pw_write(r, data);
+        if w.1 { pw_close(r); return w; }
+        pw_close(r)
+    }
+
+    fn libs_disk() -> Vec<u8> {
+        use crate::prodos::{build, Node, BLOCKS_140K};
+        build(&[
+            Node::File("a.py".into(), b"a = 1\n".to_vec()),
+            Node::File("a.b.py".into(), b"ab = 1\n".to_vec()),
+            Node::Dir("pkg".into(), vec![Node::File("__init__.py".into(), b"".to_vec())]),
+        ], "LIBS", BLOCKS_140K).unwrap()
+    }
+
+    fn clean(img: &[u8]) -> crate::prodos::Report {
+        let rep = crate::prodos::check(img);
+        assert!(rep.ok() && rep.leaks.is_empty(), "{rep:?}");
+        rep
+    }
+
+    #[test]
+    fn pw_openpy_creates_by_python_name_and_lists_it() {
+        // A folder with a map: the default spelling where it is valid and
+        // free, else honeycrisp-disk's rule avoiding every entry and every
+        // map name; the line appended to PYNAMES after the file (#2.4).
+        let img = libs_disk();
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.insert_disk_at(0, &img).unwrap();
+        sn(&mut r, "pd_begin_l", 0);
+        let files: &[(&str, &str, &[u8])] = &[
+            ("my_lib.py", "MY.LIB.PY", b"x = 1\n"),
+            ("_bisect.py", "BISECT.1.PY", b"y = 2\n"),
+            ("a_b.py", "A.B.1.PY", b"z = 3\n"),          // A.B.PY is a.b.py's
+            ("/pkg/new_mod.py", "NEW.MOD.PY", b"w = 4\n"),
+            ("pkg/Data.TXT", "DATA.TXT", b"d\n"),
+            ("a_very_long_module_name.py", "A.VERY.LON.1.PY", b"v\n"), // 15: the stem cut to fit .1.PY
+        ];
+        for &(py, _, data) in files {
+            assert_eq!(put_py(&mut r, py, data), (0, false), "{py}");
+        }
+        sn(&mut r, "pd_done_l", 0);
+        let now = image_of(&mut r, 0);
+        let rep = clean(&now);
+        assert!(rep.tolerated.iter().all(|t| !t.contains("name map")), "every file listed: {:?}", rep.tolerated);
+        let v = crate::prodos::Volume::new(&now);
+        for &(py, prodos, data) in files {
+            let e = v.lookup(py.trim_start_matches('/')).unwrap_or_else(|| panic!("{py}: not found by its Python name"));
+            assert_eq!(e.name, prodos, "{py}");
+            assert!(v.read(&e) == data, "{py}");
+        }
+        assert!(v.read(&v.lookup("a.b.py").unwrap()) == b"ab = 1\n", "the old a.b.py untouched");
+        // Opened again by its Python name: 'a' appends, 'w' replaces.
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.insert_disk_at(0, &now).unwrap();
+        sn(&mut r, "pd_begin_l", 0);
+        assert_eq!(pw_openpy(&mut r, "my_lib.py", 2, 0x04), (0, false));
+        assert_eq!(pw_write(&mut r, b"x += 1\n"), (0, false));
+        assert_eq!(pw_close(&mut r), (0, false));
+        assert_eq!(put_py(&mut r, "a.py", b"a = 2\n"), (0, false));
+        sn(&mut r, "pd_done_l", 0);
+        let img2 = image_of(&mut r, 0);
+        clean(&img2);
+        let v = crate::prodos::Volume::new(&img2);
+        assert!(v.read(&v.lookup("my_lib.py").unwrap()) == b"x = 1\nx += 1\n");
+        assert!(v.read(&v.lookup("a.py").unwrap()) == b"a = 2\n");
+        assert_eq!(v.index(2).unwrap().iter().filter(|(p, _)| p == "my_lib.py").count(), 1, "one line, not two");
+        std::fs::create_dir_all("/private/tmp/claude-501/ts-t7b").ok();
+        std::fs::write("/private/tmp/claude-501/ts-t7b/u7d.po", &img2).ok();
+    }
+
+    #[test]
+    fn pw_openpy_in_a_folder_without_a_map() {
+        // #18: a hand-made folder (no PYNAMES) gets no map. A name whose
+        // default spelling is ProDOS's goes in as ProDOS would; any other
+        // is $40, nothing written.
+        let mut img = libs_disk();
+        // The root's map taken out by hand: its entry cleared, file_count
+        // down, its block freed.
+        for blk in [2usize, 3, 4, 5] {
+            for slot in 0..13 {
+                let o = blk * 512 + 4 + slot * 39;
+                if &img[o + 1..o + 8] == b"PYNAMES" && img[o] >> 4 == 1 {
+                    let key = img[o + 0x11] as usize | (img[o + 0x12] as usize) << 8;
+                    img[o..o + 39].fill(0);
+                    img[2 * 512 + 4 + 0x21] -= 1;
+                    img[6 * 512 + key / 8] |= 0x80 >> (key % 8);
+                }
+            }
+        }
+        clean(&img);
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.insert_disk_at(0, &img).unwrap();
+        sn(&mut r, "pd_begin_l", 0);
+        assert_eq!(put_py(&mut r, "plain.txt", b"p\n"), (0, false));
+        assert_eq!(put_py(&mut r, "my_mod.py", b"m\n"), (0, false));
+        let before = image_of(&mut r, 0);
+        assert_eq!(put_py(&mut r, "_odd.py", b"o\n").0, 0x40, "no default spelling: refused");
+        assert_eq!(put_py(&mut r, "x.py", b"o\n").0, 0, "(but this one is fine)");
+        sn(&mut r, "pd_done_l", 0);
+        let now = image_of(&mut r, 0);
+        clean(&now);
+        let v = crate::prodos::Volume::new(&now);
+        assert!(v.index(2).is_none(), "still no map");
+        assert!(v.read(&v.lookup("plain.txt").unwrap()) == b"p\n");
+        assert!(v.read(&v.lookup("my_mod.py").unwrap()) == b"m\n");
+        assert!(v.lookup("_odd.py").is_none());
+        let _ = before;
+    }
+
+    #[test]
+    fn pw_folders_grow_and_the_root_never_does() {
+        // A subfolder's one block (12 entries: its map and 11 files) takes a
+        // 13th: a block linked, then the parent's eof (#5.5). The volume
+        // directory (51 entries) is full at 51: $49.
+        use crate::prodos::{build, Node, BLOCKS_140K};
+        let kids: Vec<Node> = (0..11).map(|i| Node::File(format!("k{i}.py"), vec![b'k'])).collect();
+        let img = build(&[Node::Dir("sub".into(), kids)], "GROW", BLOCKS_140K).unwrap();
+        assert_eq!(crate::prodos::Volume::new(&img).lookup("sub").unwrap().eof, 512);
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.insert_disk_at(0, &img).unwrap();
+        sn(&mut r, "pd_begin_l", 0);
+        let mut snaps = Vec::new();
+        {
+            let mut take = |m: &mut crate::machine::Machine| snaps.push(m.sys.iwm.disks[0].as_ref().unwrap().to_image());
+            for (i, b) in b"sub/new.py".iter().enumerate() {
+                crate::cpu::Bus::write(&mut r.m.sys, 0x02_8000 + i as u32, *b);
+            }
+            let p1 = crate::rom::TS_DP as u32 + sym("p1");
+            poke16(&mut r, p1, 0x8000);
+            poke16(&mut r, p1 + 2, 2);
+            poke16(&mut r, sym("pw_pmode"), 1);
+            poke16(&mut r, sym("pw_ctyp"), 4);
+            assert!(hooked(&mut r, "pw_openpy_l", 10, &mut take));
+            hooked_write(&mut r, b"n = 1\n", &mut take);
+            assert!(hooked(&mut r, "pw_close_l", 0, &mut take));
+        }
+        sn(&mut r, "pd_done_l", 0);
+        snaps.push(image_of(&mut r, 0));
+        for (k, cut) in snaps.iter().enumerate() {
+            let rep = crate::prodos::check(cut);
+            assert!(rep.ok(), "cut {k}: {:?}", rep.errors);
+            let v = crate::prodos::Volume::new(cut);
+            for i in 0..11 {
+                assert!(v.lookup(&format!("sub/k{i}.py")).is_some(), "cut {k}: sub/k{i}.py");
+            }
+        }
+        let last = snaps.last().unwrap();
+        clean(last);
+        let v = crate::prodos::Volume::new(last);
+        let sub = v.lookup("sub").unwrap();
+        assert_eq!((sub.eof, sub.blocks_used), (1024, 2), "the folder two blocks");
+        assert!(v.read(&v.lookup("sub/new.py").unwrap()) == b"n = 1\n");
+        // The root: 50 files and the map fill its 51 entries.
+        let full: Vec<Node> = (0..50).map(|i| Node::File(format!("f{i}.py"), vec![b'x'])).collect();
+        let img = build(&full, "FULL", BLOCKS_140K).unwrap();
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.insert_disk_at(0, &img).unwrap();
+        sn(&mut r, "pd_begin_l", 0);
+        assert_eq!(put_py(&mut r, "one_more.py", b"x").0, 0x49);
+        sn(&mut r, "pd_done_l", 0);
+        assert_eq!(r.disks_unchanged(), Ok(()));
+    }
+
+    #[test]
+    fn pw_power_cut_in_a_create_by_name_leaves_it_absent_unlisted_or_listed() {
+        // #2.4: the file first, then its line. At every cut check() is
+        // clean; the new name is not there, there unlisted (tolerated), or
+        // listed and readable.
+        let img = libs_disk();
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.insert_disk_at(0, &img).unwrap();
+        sn(&mut r, "pd_begin_l", 0);
+        let mut snaps = Vec::new();
+        {
+            let mut take = |m: &mut crate::machine::Machine| snaps.push(m.sys.iwm.disks[0].as_ref().unwrap().to_image());
+            for (i, b) in b"_odd_name.py".iter().enumerate() {
+                crate::cpu::Bus::write(&mut r.m.sys, 0x02_8000 + i as u32, *b);
+            }
+            let p1 = crate::rom::TS_DP as u32 + sym("p1");
+            poke16(&mut r, p1, 0x8000);
+            poke16(&mut r, p1 + 2, 2);
+            poke16(&mut r, sym("pw_pmode"), 1);
+            poke16(&mut r, sym("pw_ctyp"), 4);
+            assert!(hooked(&mut r, "pw_openpy_l", 12, &mut take));
+            hooked_write(&mut r, b"q = 1\n", &mut take);
+            assert!(hooked(&mut r, "pw_close_l", 0, &mut take));
+        }
+        sn(&mut r, "pd_done_l", 0);
+        snaps.push(image_of(&mut r, 0));
+        let mut seen = [false; 3];
+        for (k, cut) in snaps.iter().enumerate() {
+            let rep = crate::prodos::check(cut);
+            assert!(rep.ok(), "cut {k}: {:?}", rep.errors);
+            let v = crate::prodos::Volume::new(cut);
+            let listed = v.lookup("_odd_name.py");
+            let entry = root_entry(cut, "ODD.NAME.1.PY");
+            match (entry, listed) {
+                (None, None) => seen[0] = true,
+                (Some(_), None) => seen[1] = true,
+                (Some(_), Some(e)) => { seen[2] = true; let d = v.read(&e); assert!(d.is_empty() || d == b"q = 1\n", "cut {k}"); }
+                (None, Some(_)) => panic!("cut {k}: a map line naming no file"),
+            }
+        }
+        assert_eq!(seen, [true, true, true], "absent, unlisted, then listed");
+    }
+
+    #[test]
+    fn pw_openpy_is_strict_where_a_slash_name_is_ambiguous() {
+        // T7a's carry (#52, #23): a write's '/X' that names both an online
+        // volume and a folder in the root (by Python or ProDOS name) is $45;
+        // so is one naming a volume seen since the reset but not online
+        // now. Nothing written. A volume with no such folder is written.
+        use crate::prodos::{build, Node, BLOCKS_800K};
+        let root = build(&[Node::Dir("vervol".into(), vec![]), Node::File("r.txt".into(), b"r".to_vec())], "ROOTV", BLOCKS_800K).unwrap();
+        let duo = build(&[Node::File("d.txt".into(), b"d".to_vec())], "DUO", BLOCKS_800K).unwrap();
+        let ver = build(&[Node::File("v.txt".into(), b"v".to_vec())], "VERVOL", BLOCKS_800K).unwrap();
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.insert_disk_at(0, &root).unwrap();
+        r.insert_disk_at(1, &duo).unwrap();
+        sn(&mut r, "pd_begin_l", 0);
+        assert_eq!(put_py(&mut r, "/DUO/x.txt", b"x\n"), (0, false), "a volume, no root folder of its name: written");
+        sn(&mut r, "pd_done_l", 0);
+        let duo_now = image_of(&mut r, 2);
+        clean(&duo_now);
+        assert!(crate::prodos::Volume::new(&duo_now).lookup("x.txt").is_some(), "on DUO");
+        // VERVOL online, and a root folder 'vervol': ambiguous.
+        r.m.sys.iwm.drives35[1].command(0b110, true);
+        r.m.insert_disk(1, &ver, "v.po").unwrap();
+        sn(&mut r, "pd_begin_l", 0);
+        assert_eq!(pw_openpy(&mut r, "/VERVOL/v.txt", 2, 4).0, 0x45, "a volume and a root folder (Python name)");
+        assert_eq!(pw_openpy(&mut r, "/vervol/v.txt", 1, 4).0, 0x45, "(without regard to case)");
+        sn(&mut r, "pd_done_l", 0);
+        assert!(image_of(&mut r, 2) == ver, "VERVOL unchanged");
+        // Taken out: '/VERVOL' would fall through to the root's folder for a
+        // read; for a write it is refused. So is DUO's name, gone too.
+        r.m.sys.iwm.drives35[1].command(0b110, true);
+        sn(&mut r, "pd_begin_l", 0);
+        let before = image_of(&mut r, 1);
+        assert_eq!(pw_openpy(&mut r, "/VERVOL/x.txt", 1, 4).0, 0x45, "ejected: refused");
+        assert_eq!(pw_openpy(&mut r, "/DUO/y.txt", 1, 4).0, 0x45, "ejected: refused");
+        sn(&mut r, "pd_done_l", 0);
+        assert!(image_of(&mut r, 1) == before, "the root unchanged by the refusals");
+        sn(&mut r, "pd_begin_l", 0);
+        assert_eq!(pw_openpy(&mut r, "/r.txt", 2, 4), (0, false), "the root's own file: fine");
+        assert_eq!(pw_write(&mut r, b"r\n"), (0, false));
+        assert_eq!(pw_close(&mut r), (0, false));
+        assert_eq!(put_py(&mut r, "/ROOTV/z.txt", b"z\n"), (0, false), "the root by its own name: fine");
+        sn(&mut r, "pd_done_l", 0);
+        let now = image_of(&mut r, 1);
+        clean(&now);
+        let v = crate::prodos::Volume::new(&now);
+        assert!(v.lookup("vervol/x.txt").is_none(), "nothing in the root's folder");
+        assert!(v.read(&v.lookup("r.txt").unwrap()) == b"rr\n");
+        assert!(v.lookup("z.txt").is_some());
+    }
 }
