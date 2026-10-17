@@ -1987,6 +1987,36 @@ mod tests {
         }
     }
 
+    /// #93.2 (U10b-1): `<imp>` and `<impstar>`, which a cache reaches
+    /// through their allowed immediates, check their arguments.
+    #[test]
+    fn imp_and_impstar_check_their_arguments() {
+        let (imp, star) = (C_BUILTIN + 4 * 89, C_BUILTIN + 4 * 90);
+        let call = |f: u32, args: &dyn Fn(&mut Mk) -> Vec<u32>| {
+            let mut m = Mk::new(8, &[], &[]);
+            let mut k = vec![f];
+            k.extend(args(&mut m));
+            let n = k.len() - 1;
+            let mut bc = Vec::new();
+            for i in 0..k.len() {
+                bc.extend([op::LOAD_CONST, i as u8, 0]);
+            }
+            bc.extend([op::CALL, n as u8, op::RETURN]);
+            m.consts = k;
+            m.bc = bc;
+            run_crafted(&m)
+        };
+        let out = call(star, &|_| vec![int(5)]);
+        assert!(out.contains("TypeError: <impstar>() takes a module"), "{out:?}");
+        let bad = "TypeError: <imp>() takes a name, a tuple of names or None, and a mode 0-3";
+        let out = call(imp, &|_| vec![int(5), C_NONE, int(0)]);
+        assert!(out.contains(bad), "a name 5: {out:?}");
+        let out = call(imp, &|m| { let x = m.str("x"); vec![x, int(5), int(2)] });
+        assert!(out.contains(bad), "a fromlist 5: {out:?}");
+        let out = call(imp, &|m| { let x = m.str("x"); vec![x, C_NONE, int(9)] });
+        assert!(out.contains(bad), "a mode 9: {out:?}");
+    }
+
     /// #69.1: the verifier's CO_SPARE is the ROM's, and the ROM's is the
     /// most any native spends past a frame's stack (its `.assert CO_SPARE
     /// >= n` lines): a native that starts spending a third cell moves both.

@@ -1812,6 +1812,7 @@ e_bigmap: .byte "OSError: the name map of folder ",7," is over 8 KB",0
 bi_imp: ldx #3
         ldy #3
         jsr bi_nargs
+        jsr im_check            ; (a cache's code can call it: #53, #93.2)
         jsr bi_arg0             ; sys.modules[name], if done
         jsr md_found
         bcs @mode
@@ -1959,6 +1960,75 @@ bi_imp: ldx #3
         sta f:tc_fn+2
         rts
 
+; <imp>'s arguments as the compiler gives them, else TypeError (T7b
+; U10b-1, #93.2: a cache's code can call it with anything): the name a
+; str (md_found reads its bytes), the fromlist None or a tuple of strs (the
+; names mode 2 reads), the mode an int 0-3.
+; Entry A16 I16; exit A16 I16. A, X, Y, t0, p1, p2 clobbered.
+im_check:
+        jsr bi_arg0
+        jsr ts_type
+        cmp #TY_STR
+        bne @bad
+        ldy #10                 ; the mode
+        lda [bi_args],y
+        bne @bad
+        ldy #8
+        lda [bi_args],y
+        lsr a
+        bcc @bad
+        cmp #4
+        bcs @bad
+        jsr im_list             ; the fromlist
+        lda p1
+        sta t0
+        lda p1+2
+        sta t0+2
+        bne @tup
+        lda t0
+        cmp #C_NONE
+        beq @x
+        bra @bad
+@tup:   jsr ts_type
+        cmp #TY_TUPLE
+        bne @bad
+        ldy #4
+        lda [p1],y
+        asl a
+        asl a
+        clc
+        adc #8
+        sta t0                  ; (past the last item)
+        ldy #8
+@i:     cpy t0
+        bcs @x
+        phy
+        lda t0
+        pha
+        lda [p1],y
+        sta t0
+        iny
+        iny
+        lda [p1],y
+        sta t0+2
+        jsr ts_type
+        tax
+        pla
+        sta t0
+        ply
+        cpx #TY_STR
+        bne @bad
+        iny
+        iny
+        iny
+        iny
+        bra @i
+@x:     rts
+@bad:   ldx #e_imparg & $FFFF
+        jmp ts_raise
+e_imparg: .byte "TypeError: <imp>() takes a name, a tuple of names or None, and a mode 0-3",0
+e_impstar: .byte "TypeError: <impstar>() takes a module",0
+
 ; p1 = <imp>'s fromlist (its second argument).
 ; Entry A16 I16; exit A16 I16. A, Y clobbered.
 im_list:
@@ -2042,7 +2112,12 @@ bi_impstar:
         ldy #1
         jsr bi_nargs
         jsr bi_arg0
-        jsr mo_dict             ; t3: its dict, held
+        jsr ts_type             ; (a module: a cache's code can call it with
+        cmp #TY_MODULE          ; anything, #93.2; mo_dict reads its +8)
+        beq @mod
+        ldx #e_impstar & $FFFF
+        jmp ts_raise
+@mod:   jsr mo_dict             ; t3: its dict, held
         lda t3
         sta p0
         lda t3+2
