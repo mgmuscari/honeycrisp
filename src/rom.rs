@@ -60,6 +60,7 @@ rom_files!(
     "threadsnake/iigs.s",
     "threadsnake/sony.s",
     "threadsnake/pdwrite.s",
+    "threadsnake/verify.s",
 );
 
 /// `SOURCE` line number (1-based) -> "file:line".
@@ -3638,12 +3639,17 @@ mod tests {
     /// page name indexed by Y (only LDX/STX have dp,Y; the rest become
     /// absolute, in bank $FE), and a bank-0 address above the direct page
     /// without `f:` (absolute, so bank $FE too).
-    #[test]
-    fn threadsnake_operands_suit_native_mode() {
-        let img = assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF).unwrap();
+    /// The operand lint over `files` (threadsnake_operands_suit_native_mode).
+    fn operand_lint(files: &[(&str, &str)]) -> Vec<String> {
+        let src: String = files.iter().map(|(_, t)| *t).collect();
+        let img = assemble(&src, ROM_BASE, ROM_SIZE, 0xFF).unwrap();
+        // (verify.s runs with DBR = $04, T7b U10a: its tv_* names inside its
+        // declared work area, TV_VLO..TV_VHI, are bank-4 offsets, absolute
+        // by design; #83)
+        let (vlo, vhi) = (img.symbols["TV_VLO"], img.symbols["TV_VHI"]);
         let no_data = ["jsr", "jmp", "jsl", "jml", "brl", "bra", "bcc", "bcs", "beq", "bne", "bmi", "bpl", "bvc", "bvs", "pea", "mvn", "mvp"];
         let mut bad = Vec::new();
-        for (name, text) in FILES.iter().filter(|(n, _)| n.starts_with("threadsnake/") && !n.ends_with("bridge.s")) {
+        for (name, text) in files.iter().filter(|(n, _)| n.starts_with("threadsnake/") && !n.ends_with("bridge.s")) {
             for (n, raw) in text.lines().enumerate() {
                 let mut code = raw.trim();
                 if let Some(i) = code.find(';').filter(|_| !code.contains('\'')) {
@@ -3675,13 +3681,38 @@ mod tests {
                 if v < 0x100 && idx == "y" && mn != "ldx" && mn != "stx" {
                     bad.push(format!("{at}  (direct page,Y assembles absolute)"));
                 }
-                if (0x100..=0xFFFF).contains(&v) {
+                let own_dbr = *name == "threadsnake/verify.s" && ident.starts_with("tv_") && (vlo..vhi).contains(&v);
+                if (0x100..=0xFFFF).contains(&v) && !own_dbr {
                     bad.push(format!("{at}  (bank-0 address needs f:)"));
                 }
             }
         }
+        bad
+    }
+
+    #[test]
+    fn threadsnake_operands_suit_native_mode() {
+        let bad = operand_lint(FILES);
         assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
+
+    /// #83: verify.s's exception is its declared work area, not the tv_
+    /// prefix: a tv_ name outside it is flagged.
+    #[test]
+    fn a_tv_name_outside_the_work_area_is_flagged() {
+        let files: Vec<(&str, String)> = FILES.iter().map(|(n, t)| {
+            let t = if *n == "threadsnake/verify.s" {
+                assert!(t.contains("        inc tv_runs\n"));
+                t.replace("        inc tv_runs\n", "        inc tv_runs\n        lda tv_stray\n") + "tv_stray = $1234\n"
+            } else { t.to_string() };
+            (*n, t)
+        }).collect();
+        let refs: Vec<(&str, &str)> = files.iter().map(|(n, t)| (*n, t.as_str())).collect();
+        let bad = operand_lint(&refs);
+        assert_eq!(bad.len(), 1, "{bad:?}");
+        assert!(bad[0].contains("lda tv_stray") && bad[0].contains("needs f:"), "{bad:?}");
+    }
+
 
     /// Each Threadsnake routine's comment says its widths on entry
     /// ("Entry A16 I16"); the assembler sizes immediates by its own

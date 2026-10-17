@@ -27,6 +27,7 @@ pub mod frontend;
 pub mod rom;
 pub mod threadsnake;
 pub mod prodos;
+pub mod tsverify;
 pub mod asm;
 
 /// T7a U4g (mailbox #30, #32, #34): scripts/gate.sh's choice of suites,

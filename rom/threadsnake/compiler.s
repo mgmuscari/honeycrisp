@@ -163,7 +163,18 @@ cp_compile:
         lda #$0000              ; (the argument is used up)
         sta f:cp_gd
         sta f:cp_gd+2
+        lda ts_flags            ; (a test's TSF_VERIFY: the verifier on what
+        and #TSF_VERIFY+TSF_DRIVER ; it made, every global site unfilled; not
+        cmp #TSF_VERIFY         ; on the ROM's own, CF_DRIVER, never cached)
+        beq @vf
         rts
+@vf:    lda #1
+        jsl tv_module_l
+        bcs @bad
+        rts
+@bad:   ldx #ed_badbc & $FFFF
+        jml ts_raise_fd_l
+ed_badbc: .byte "SystemError: bad bytecode",0
 
 ; ---- statements -------------------------------------------------------
 

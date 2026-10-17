@@ -113,6 +113,35 @@ impl Machine {
         while !self.sys.frame_done {
             self.cpu.step(&mut self.sys);
         }
+        self.frame_end();
+    }
+
+    /// `run_frame`, with `at` run each time the CPU is about to execute
+    /// the instruction at long address `bp` (a test's: T7b U10a's live
+    /// compare at the VM's dispatch).
+    pub fn run_frame_hook(&mut self, bp: u32, at: &mut dyn FnMut(&mut Machine)) {
+        self.sys.frame_done = false;
+        while !self.sys.frame_done {
+            if (self.cpu.pbr as u32) << 16 | self.cpu.pc as u32 == bp {
+                at(self);
+            }
+            self.cpu.step(&mut self.sys);
+        }
+        self.frame_end();
+    }
+
+    /// `run_frame`, with `at` run before every instruction (a test's: T7b
+    /// U10a's live compare, which watches vm_sp between dispatches).
+    pub fn run_frame_each(&mut self, at: &mut dyn FnMut(&mut Machine)) {
+        self.sys.frame_done = false;
+        while !self.sys.frame_done {
+            at(self);
+            self.cpu.step(&mut self.sys);
+        }
+        self.frame_end();
+    }
+
+    fn frame_end(&mut self) {
         // A card pulling /RES (slot::SlotCard::reset_line): a reset, as
         // from Ctrl-Reset, once per frame.
         if self.sys.slots.iter().flatten().any(|c| c.reset_line()) {

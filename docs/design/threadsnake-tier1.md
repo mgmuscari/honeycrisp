@@ -4950,6 +4950,145 @@ reaches is committed, as CPython's refcount closes it.
 - KILL's wording (#60): it finishes the block in flight (both sectors on
   a 5.25") and writes nothing after it.
 
+**U10a-0 and U10a-0b, as built (#63-#65, #68-#71, #76, #77).** Two VM
+fixes the verifier forced, each its own commit.
+- **U10a-0:** an except clause's `as` name is cleared before its
+  POP_EXCEPT, so what is left after the POP_EXCEPT never raises in place.
+- **U10a-0b:** a jump polls Ctrl-C only when it goes back.
+  - JUMP_BACKWARD (opcode 80) is a loop's back edge and polls where it
+    lands. cp_finish makes any JUMP whose target is at or before it one
+    (closures.s cp_jumpback, after every patch).
+  - A plain JUMP is forward and never polls.
+  - The conditional jumps, FOR_ITER and SEND compare: a comprehension's
+    filter jumps back to its FOR_ITER (19 such in the corpus).
+  - A Ctrl-C as a try body ends no longer skips its finally. A `with`'s
+    __exit__ is a Python call, so a pending one is taken there, as
+    CPython's RESUME takes it.
+  - TS_BC_VERSION 9.
+  - Bench, cycles against HEAD: while, for and call are within ±50
+    (noise); tryf −6.7%, except_as −1.6%, raise_keyerror −0.9%.
+
+**U10a, as built (#40-#55, #63-#70, #72).** A cache stands in for the
+compiler (#52), so every invariant the compiler keeps is a rule of the
+**bytecode verifier**, which a cache's code passes before any of it
+runs (U10b, U10c). The VM gains no check (#49: B's checks cost 2.6-3.8%).
+- **Two verifiers, one set of rules.**
+  - `src/tsverify.rs` is the host's reference (a test oracle, as
+    `src/prodos.rs` is).
+  - `rom/threadsnake/verify.s` (bank $FF after pdwrite.s, `tv_module_l`)
+    is the ROM's. Its work area is bank 4, the compiler's, which is done
+    with by then.
+  - **Differential:** the two give the same verdict on every corpus code
+    object (2,069), on 12 seeded byte mutants of each (24,804; 66,136 at
+    32), and on every crafted case.
+- **The abstract state** at each instruction is a kind per stack cell and
+  per local slot, joined to a fixpoint. The ROM keeps states at block
+  heads only.
+  - Cell kinds (the reviewer's lattice, #42.1, #52.3): Val, List, Set,
+    Dict, Str, KwNames(n), Tuple(n?), Iter, Exc, Prev, the record
+    RecPrev/RecX/RecW(stubs, plain), Meth, Meth0, Zero, KwDef(n), Fn(k).
+  - Local kinds: Val, Cell, Iter, Dict.
+  - **Protocol kinds** (Prev, the record's three, Meth0, Zero, KwDef)
+    reach only their named consumers. Prev is one too: RecPrev joins up
+    to it, and with Prev an object the verdict would depend on the
+    worklist's order. Every check's passing kinds are closed downward,
+    so the order can't matter.
+  - A function MAKE_FUNCTION made and nothing else holds yet (Fn) has
+    its parameters' kinds fixed by its calls. This is how a class body
+    gets local 0 a dict: the pattern MAKE_FUNCTION; BUILD_MAP 0; CALL 1.
+    It escapes (parameters any) once used as a value.
+- **The rules** (the trust table, #51 + #53 + #70):
+  - **The header:**
+    - parameters ≤ locals, posonly ≤ nargs, cells ≤ locals;
+    - not CF_DRIVER;
+    - the tables in order inside the object;
+    - the line table's steps inside the bytecode;
+    - the exception table inside its space;
+    - global sites name names (unfilled, for a cache);
+    - every name, local, qualname and free name under nm_count (.0
+      only for a parameter);
+    - constants: an int, a str, a tuple, a code object, or an
+      immediate: None, False, True, NotImplemented, an exception class,
+      or a builtin a program can spell, plus `<mkclass>`, `<imp>` and
+      `<impstar>`.
+  - **The bytecode:**
+    - every opcode known; PYDONE and FRAME_IN/OUT never;
+    - instructions end exactly at the bytecode's end, and there is one;
+    - targets, handlers and stubs on instructions;
+    - every operand in range: constants, locals, derefs (a Cell),
+      names, global sites (one of the object's own), BINARY's 21-31,
+      CX, FW, CONVERT, FORMAT, BUILD_SLICE, RAISE, POP_EXCEPT and
+      POP_FINALLY;
+    - the CF_GEN opcodes only in a generator, RETURN never in one;
+    - the class ops only with local 0 a dict;
+    - DELETE_FAST never of .0.
+  - **Kinds:**
+    - the containers (*_ADD, STAR_EXTEND, DICT_MERGE, LIST_TO_TUPLE,
+      SET_CONSTS, CALL_EX);
+    - the names of CALL_KW and CALL_METHOD_KW (a constant tuple of k
+      names, k ≤ n);
+    - BUILD_STRING's strs;
+    - FOR_ITER's and **SEND's** iterator (#69.2);
+    - the finally record exactly where END_FINALLY, POP_FINALLY and
+      WITH_EXIT read it, with END_FINALLY's successors its stubs;
+    - MAKE_FUNCTION's defaults (a tuple no longer than nargs) and
+      keyword-only defaults (as long as kwonly; raw 0s allowed only
+      there);
+    - MAKE_CELLS's tuple of slots under nlocals.
+  - **Depth (#69.1, #70):**
+    - max(before + peak, after) ≤ CO_STACK − CO_SPARE at every
+      instruction;
+    - peak is +3 for BEFORE_WITH, +5 for WITH_EXIT, 0 for the rest;
+    - CO_SPARE's cells are the VM's own (a lint ties the verifier's to
+      the ROM's largest `.assert CO_SPARE >= n`);
+    - equal at joins, never below 0;
+    - a raise cuts the stack no lower than its handler's depth.
+  - **Raise edges:** from every instruction that may raise, and from a
+    jump's landing when it goes back (U10a-0b), to every handler around
+    it.
+  - **Every transfer back polls (#79, #80):** JUMP goes forward and
+    JUMP_BACKWARD back; an END_FINALLY's stubs come after it; a handler
+    is at or after its range's end.
+  - **Children:** every code constant made or loaded is checked, as
+    its maker enters it, to the compiler's own nesting bound (52):
+    - made: a function, its frees' kinds from the maker's slots;
+    - loaded only: a module's.
+- **Run-time checks, cold paths (#53):**
+  - `<mkclass>` checks its arguments as type() does, plus argument 4 a
+    code object (classes.s);
+  - exec() and eval() take only a module's code object (pythia.s
+    ex_code).
+- **For U10b (#69.3):** a cache's names are interned from strings, so
+  the loader rejects any name that isn't an identifier. Otherwise a
+  string `<fw>` would relink a hidden native.
+- **Bounds:** past one is a reject, which U10c answers by compiling the
+  source. Each one with the corpus's high-water mark:
+  - stub-carrying FINALLYs per code object: 23 (corpus max 3; the host
+    keeps the same bound);
+  - nesting: 52, the compiler's own;
+  - bank 4's work area of 52 KB, shared with the pending items (corpus
+    max 28 KB, long_literal.py's 10,000 bytes of bytecode).
+- **Corpus checks:**
+  - every code object the compiler makes passes, normal and torture
+    (TSF_VERIFY runs the ROM's verifier at each compile's end;
+    test-only);
+  - **the live compare (#42.2, #68, #72)** checks the reference against
+    the VM: at every dispatch, depth and each cell's type; between
+    dispatches, the highest vm_sp within its peak plus CO_SPARE.
+    CALL_EX run again (#46.2) is the VM's own rewrite of its list and
+    dict into tuples, and is allowed there only.
+    - Measured: 1.63M dispatches normal and 1.09M under torture, with 77
+      of 81 opcodes dispatched. PRINT_EXPR is the REPL's; PYDONE and
+      FRAME_IN/OUT are Pythia's.
+    - BEFORE_WITH and WITH_EXIT reach exactly +3 and +5.
+    - Many ops spend 1-2 spare cells (a dunder's call), never more.
+  - The compiler's own count (CO_STACK − CO_SPARE) is an upper bound,
+    not exact. It equals the verifier's highest for 5,856 code objects,
+    and is over by 1 for 805 (UNPACK_SEQUENCE's n counted before its
+    source pops) and by 2-28 for 4. #69.1 hoped for equality, so the
+    corpus reports this rather than asserting it.
+- **Size:** verify.s is 6,052 bytes of $FF, leaving 13.6 KB.
+
 **Estimate:** T7a has 6 units, about 4-6 hours of team time. T7b has 6
 units plus the audit, about 8-12 hours. The risks are the write
 protocol's timing on the emulator, crash ordering, and the cache's

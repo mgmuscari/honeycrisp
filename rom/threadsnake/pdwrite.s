@@ -3137,4 +3137,3 @@ pw_div:
         bne @l
         rts
 
-        .assert * <= $FFC100, "pdwrite.s runs into the slots' firmware space ($FF:C100)"

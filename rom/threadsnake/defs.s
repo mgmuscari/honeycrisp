@@ -625,6 +625,9 @@ TSF_ERRMSG = $40            ; an error's message is being printed: it goes
                             ; to ex_buf, from which ts_err_end makes the
                             ; exception (exc.s)
 TSF_DRIVER = $80            ; compiling Pythia's driver: its code is CF_DRIVER
+TSF_VERIFY = $0100          ; (a test's, T7b U10a) every compile's code goes
+                            ; through the verifier (verify.s): a reject is
+                            ; SystemError: bad bytecode
 ; the VM's registers (24-bit pointers in 4 bytes, top byte 0)
 vm_ip      = $04            ; next bytecode
 vm_sp      = $08            ; next free cell of the value stack
@@ -809,8 +812,9 @@ CO_LINES   = 24             ; where its line table is (after the bytecode):
                             ; entry the bytecode offset's step (u8) and the
                             ; line's (s8): from there on, that line
 CO_EXTAB   = 26             ; where its exception table is (after the line
-                            ; table): its entries (2), then 8 bytes each
-                            ; (T3 U2; none before)
+                            ; table): its entries (2), then 10 bytes each:
+                            ; start, end, handler, depth | kind << 8,
+                            ; parent (T3 U2; none before)
 CO_GSL     = 28             ; where its global sites' slots are (T6a U3b:
                             ; GS_SIZE bytes each, after the exception
                             ; table; 2 bytes, then 2 of 0)

@@ -209,6 +209,21 @@ ex_code:
         and #$00FF
         cmp #TY_CODE
         bne @nc
+        ldy #CO_NARGS           ; (T7b U10a, #53 52.2: only a module's kind
+        lda [t0],y              ; of code, as the verifier enters one: no
+        and #$00FF              ; parameters, frees or yield; a function's
+        ldy #CO_KWONLY          ; or a class body's needs its own frame)
+        ora [t0],y
+        and #$00FF
+        bne @kind
+        ldy #CO_NFREE
+        lda [t0],y
+        and #$00FF
+        bne @kind
+        ldy #CO_FLAGS
+        lda [t0],y
+        and #CF_GEN+CF_VARARGS+CF_VARKW
+        bne @kind
         lda t0
         sta p0
         lda t0+2
@@ -216,6 +231,8 @@ ex_code:
         pla
         pla
         rts
+@kind:  ldx #ec_execkind & $FFFF
+        jml ts_raise_fc_l
 @nc:    jsr fc_str_t0
         bcs @str
 @bad:   plx

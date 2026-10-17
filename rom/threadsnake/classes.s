@@ -190,6 +190,39 @@ cl_classderef:
 ; classes around it), or its name when there is no code (type(), three
 ; arguments: bi_type3).
 bi_mkclass:
+        lda bi_argc             ; (T7b U10a, #53 52.1b: a cache's code can
+        cmp #3                  ; call it with anything, so its arguments
+        beq @n3                 ; are checked as a builtin's: type()'s
+        cmp #4                  ; three, and a code object)
+        beq @n4
+        ldx #ec_mkargs & $FFFF
+        jml ts_raise_fc_l
+@n4:    lda #3
+        jsr fc_arg
+        lda t0+2
+        beq @nc
+        lda t0
+        and #$0003
+        bne @nc
+        lda [t0]
+        and #$00FF
+        cmp #TY_CODE
+        beq @n3
+@nc:    lda t0
+        sta err_a
+        lda t0+2
+        sta err_a+2
+        ldx #ec_mkcode & $FFFF
+        jml ts_raise_fc_l
+@n3:    lda #0
+        ldx #TY_STR
+        jsr t3_check
+        lda #1
+        ldx #TY_TUPLE
+        jsr t3_check
+        lda #2
+        ldx #TY_DICT
+        jsr t3_check
         lda #1                  ; the bases: each a class, or object
         jsr fc_arg
         ldy #4
@@ -5421,6 +5454,8 @@ ec_sub2: .byte "TypeError: issubclass() arg 2 must be a class, a tuple of classe
 ec_t3a: .byte "TypeError: type.__new__() argument 1 must be str, not ",2,0
 ec_t3b: .byte "TypeError: type.__new__() argument 2 must be tuple, not ",2,0
 ec_t3c: .byte "TypeError: type.__new__() argument 3 must be dict, not ",2,0
+ec_mkargs: .byte "TypeError: <mkclass>() takes 3 or 4 arguments",0
+ec_mkcode: .byte "TypeError: <mkclass>() argument 4 must be code, not ",2,0
 ec_cnas0: .byte "TypeError: can only assign string to ",0
 ec_cnas1: .byte ".__name__, not '",0
 ec_cnas2: .byte ".__qualname__, not '",0

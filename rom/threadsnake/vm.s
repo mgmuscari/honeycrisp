@@ -806,11 +806,6 @@ op_not:
         stz r0+2
         jmp vm_push_r0_1
 
-; A jump polls Ctrl-C where it lands (T7b U10a, mailbox #63): the raise
-; is the target's, in its tries, with the stack the jump left. Before
-; the jump it would be the jump's, in the tries it is leaving (an except
-; clause's way out, after its POP_EXCEPT: its cleanup would take a cell
-; already popped for the state to give back). The verifier models it so.
 ; A jump polls Ctrl-C only when it goes back (a loop's back edge, or onto
 ; itself), where it lands: the landing pc's tries hold the jump (T7b
 ; U10a-0b, #68 reviewer, #77). A forward one never polls (CPython 3.12's
