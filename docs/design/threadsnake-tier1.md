@@ -4453,6 +4453,22 @@ included. From U4g on, every commit's tree passes gate.sh, and the
 milestones (U5, the close) pass gate.sh --milestone. The bench stays
 separate.
 
+**U4h** (the verifier's #42, ruled at #43 and #45). `roms/` is
+gitignored, so gate.sh's export had none, and real_rom, self_test and
+ai_card's ROM tests skipped with a note and counted as passed. U3's
+"GS/OS boot tests included" ran them as skips; the verifier's own U3
+gate, with `roms/` linked, did boot them, so #19 was met. Now:
+- gate.sh links the checkout's `roms/` into the export and sets
+  `TS_GATE=1`, saying so when the checkout has none.
+- Every skipping test goes through one helper,
+  `honeycrisp::machine::gate_missing`, which panics under the variable:
+  the ROM tests, and the oracle's skip without python3.
+- gate.sh's diff uses `--no-renames`, so a move out of `src/` selects by
+  both of its paths.
+- Pins: the helper panics when required and only notes otherwise; a
+  lint fails any test that skips on its own; and gate.sh sets the
+  variable and diffs without renames.
+
 #### T7b: writing, save(), and the compiled cache
 
 | Unit | Builds | RED pin |

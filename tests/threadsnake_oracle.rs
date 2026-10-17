@@ -173,7 +173,7 @@ fn every_program_survives_collection_at_every_allocation() {
 
 fn run_corpus(torture: bool) {
     if python().is_none() {
-        eprintln!("skipped: no python3 on PATH");
+        honeycrisp::machine::gate_missing("python3 on PATH");
         return;
     }
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"));

@@ -10,7 +10,7 @@ use honeycrisp::machine::{normalize_rom, Machine};
 
 fn load(rom: &str, disk: &str) -> Option<Machine> {
     let (Ok(r), Ok(d)) = (std::fs::read(rom), std::fs::read(disk)) else {
-        eprintln!("skipped: needs {rom} and {disk}");
+        honeycrisp::machine::gate_missing(&format!("{rom} and {disk}"));
         return None;
     };
     let mut m = Machine::new(normalize_rom(r), 18);

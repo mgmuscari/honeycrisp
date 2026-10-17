@@ -73,3 +73,39 @@ mod gate_selection {
         assert_eq!(select(true, &["rom/threadsnake/gc.s"]), ["workspace", "debug"]);
     }
 }
+
+/// T7a U4h (mailbox #42, #43, #45): a missing ROM, or a missing python3,
+/// skips a test with a note, unless TS_GATE=1 (scripts/gate.sh sets it),
+/// when it fails; and every test that skips says so through that one
+/// switch.
+#[cfg(test)]
+mod gate_requires {
+    #[test]
+    fn a_required_thing_that_is_missing_fails() {
+        let r = std::panic::catch_unwind(|| crate::machine::gate_missing_when("roms/rom01.bin", true));
+        let msg = r.expect_err("required: a panic").downcast::<String>().unwrap();
+        assert!(msg.contains("TS_GATE=1") && msg.contains("roms/rom01.bin"), "{msg}");
+        crate::machine::gate_missing_when("python3 on PATH", false); // (not required: a note, no panic)
+    }
+
+    #[test]
+    fn every_test_skips_through_gate_missing() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests");
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.extension().is_none_or(|x| x != "rs") { continue; }
+            let text = std::fs::read_to_string(&p).unwrap();
+            for (n, l) in text.lines().enumerate() {
+                assert!(!(l.contains("eprintln!") && l.contains("\"skipped")),
+                    "{}:{}: skips on its own; use honeycrisp::machine::gate_missing", p.display(), n + 1);
+            }
+        }
+    }
+
+    #[test]
+    fn the_gate_sets_ts_gate_and_diffs_without_renames() {
+        let g = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/gate.sh")).unwrap();
+        assert!(g.contains("export TS_GATE=1"));
+        assert!(g.contains("git diff --no-renames --name-only"), "a move from src/ into docs/ selects by both paths (#42)");
+    }
+}

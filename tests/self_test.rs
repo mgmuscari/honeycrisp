@@ -11,7 +11,7 @@ use honeycrisp::machine::{normalize_rom, Machine};
 /// (a JSON fault list), one string per non-blank row.
 fn self_test(faults: &str, secs: u64) -> Option<Vec<String>> {
     let Ok(rom) = std::fs::read("roms/rom01.bin") else {
-        eprintln!("skipped: needs roms/rom01.bin");
+        honeycrisp::machine::gate_missing("roms/rom01.bin");
         return None;
     };
     let mut m = Machine::new(normalize_rom(rom), 18);

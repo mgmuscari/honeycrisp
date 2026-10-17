@@ -11,6 +11,22 @@ use crate::system::System;
 /// up with bank $FF first. The bank holding the 6502 reset vector is $FF;
 /// it is swapped into last place. This also makes `cat` of ROM 03's two
 /// chip dumps (FC-FD, then FF-FE) load correctly.
+/// Something a test needs is missing (`what`: a ROM or disk under roms/,
+/// or python3 for the oracle): a note, and the test skips; but with
+/// TS_GATE=1 (scripts/gate.sh) a panic, so a gate can't pass on tests
+/// that never ran (Threadsnake T7a U4h, #42, #43).
+pub fn gate_missing(what: &str) {
+    gate_missing_when(what, std::env::var("TS_GATE").as_deref() == Ok("1"))
+}
+
+/// `gate_missing`, with the requirement given.
+pub fn gate_missing_when(what: &str, required: bool) {
+    if required {
+        panic!("TS_GATE=1: needs {what}");
+    }
+    eprintln!("skipped: needs {what}");
+}
+
 pub fn normalize_rom(mut rom: Vec<u8>) -> Vec<u8> {
     let banks = rom.len() / 0x1_0000;
     let reset = |r: &[u8], b: usize| u16::from_le_bytes([r[b * 0x1_0000 + 0xFFFC], r[b * 0x1_0000 + 0xFFFD]]);

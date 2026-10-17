@@ -22,7 +22,7 @@ use honeycrisp::slot::pythia::{Action, AuditEntry, Pythia, Verdict};
 fn gsos(rom: &str, card: Pythia) -> Option<Machine> {
     let disk = "roms/gsos604_System.Disk.po";
     let (Ok(r), Ok(d)) = (std::fs::read(rom), std::fs::read(disk)) else {
-        eprintln!("skipped: needs {rom} and {disk}");
+        honeycrisp::machine::gate_missing(&format!("{rom} and {disk}"));
         return None;
     };
     let mut m = Machine::new(normalize_rom(r), 18);
@@ -1276,7 +1276,7 @@ fn the_agent_sees_the_basic_program_and_steps_in_its_history() {
     use honeycrisp::pythia_host::{boot_rom01_to_applesoft, declare_driver_memory, grant_input, pump, request, Step};
     use honeycrisp::slot::pythia::{http::Http, op, Pythia};
     let Ok(rom) = std::fs::read("roms/rom01.bin") else {
-        eprintln!("skipped: needs roms/rom01.bin");
+        honeycrisp::machine::gate_missing("roms/rom01.bin");
         return;
     };
     let (url, got) = scripted_server(vec![
@@ -1322,7 +1322,7 @@ fn the_agent_is_told_of_errors_hidden_behind_graphics() {
     use honeycrisp::pythia_host::{boot_rom01_to_applesoft, declare_driver_memory, grant_input, pump, request, Step};
     use honeycrisp::slot::pythia::{http::Http, op, Pythia};
     let Ok(rom) = std::fs::read("roms/rom01.bin") else {
-        eprintln!("skipped: needs roms/rom01.bin");
+        honeycrisp::machine::gate_missing("roms/rom01.bin");
         return;
     };
     let (url, got) = scripted_server(vec![
@@ -1366,7 +1366,7 @@ fn with_dma_the_agent_pokes_memory_and_sees_refusals() {
     use honeycrisp::pythia_host::{arm_dma, boot_rom01_to_applesoft, declare_driver_memory, grant, pump, request, Step};
     use honeycrisp::slot::pythia::{http::Http, op, Pythia, CAP_DMA, CAP_INPUT};
     let Ok(rom) = std::fs::read("roms/rom01.bin") else {
-        eprintln!("skipped: needs roms/rom01.bin");
+        honeycrisp::machine::gate_missing("roms/rom01.bin");
         return;
     };
     let (url, got) = scripted_server(vec![
@@ -1439,7 +1439,7 @@ fn keyboard_turn(prep: impl FnOnce(&mut Machine)) -> Option<Vec<String>> {
 #[test]
 fn a_text_display_comes_with_its_text_page_and_one_screen() {
     let _serial = serial();
-    let Some(bodies) = keyboard_turn(|_| {}) else { return eprintln!("skipped: needs roms/rom01.bin") };
+    let Some(bodies) = keyboard_turn(|_| {}) else { return honeycrisp::machine::gate_missing("roms/rom01.bin") };
     for b in &bodies { assert_eq!(b.matches("data:image/png;base64,").count(), 1, "one screen per request"); }
     assert!(bodies[0].contains("Display: 40-column text"), "{:.1500}", bodies[0]);
     assert!(bodies[0].contains("TEXT PAGE (the exact characters on screen"), "{:.1500}", bodies[0]);
@@ -1451,7 +1451,7 @@ fn a_text_display_comes_with_its_text_page_and_one_screen() {
 fn super_hires_leaves_the_stale_text_page_out() {
     let _serial = serial();
     use honeycrisp::cpu::Bus;
-    let Some(bodies) = keyboard_turn(|m| m.sys.write(0xC029, 0xC1)) else { return eprintln!("skipped: needs roms/rom01.bin") };
+    let Some(bodies) = keyboard_turn(|m| m.sys.write(0xC029, 0xC1)) else { return honeycrisp::machine::gate_missing("roms/rom01.bin") };
     let user = bodies[0].split("GOAL:").nth(1).unwrap_or("").split("data:image").next().unwrap_or("").to_string();
     assert!(bodies[0].contains("Display: super hi-res graphics"), "{user:.800}");
     assert!(!bodies[0].contains("TEXT PAGE ("), "no text-page section: {user:.800}");
@@ -1655,7 +1655,7 @@ fn p5_the_agent_works_the_finder_with_the_mouse() {
         reply("done", "Looked at the File menu."),
     ]);
     let (Ok(r), Ok(d)) = (std::fs::read("roms/rom01.bin"), std::fs::read("roms/gsos604_System.Disk.po")) else {
-        eprintln!("skipped: needs roms/rom01.bin and roms/gsos604_System.Disk.po");
+        honeycrisp::machine::gate_missing("roms/rom01.bin and roms/gsos604_System.Disk.po");
         return;
     };
     let mut m = Machine::new(normalize_rom(r), 18);

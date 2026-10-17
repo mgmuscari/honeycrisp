@@ -19,7 +19,10 @@
 #                                              pythia in debug: overflow checks
 #                                              and debug_asserts
 # One target dir is shared across gates (GATE_TARGET), so a gate rebuilds
-# the crate, not the world. Heavy runs: nice 15, 4 jobs, 4 test threads,
+# the crate, not the world. roms/ is linked into the export, and
+# TS_GATE=1 fails, not skips, a test whose ROM or python3 is missing
+# (U4h). Renames are diffed as a delete and an add (--no-renames), so a
+# move out of src/ selects by both paths. Heavy runs: nice 15, 4 jobs, 4 test threads,
 # and a wait for the load to fall to 16.
 set -u
 cd "$(dirname "$0")/.."
@@ -56,14 +59,24 @@ fi
 base=${1:-HEAD}
 
 tree=$(git write-tree)
-sel=$(git diff --name-only "$base" "$tree" | select_suites $milestone)
+sel=$(git diff --no-renames --name-only "$base" "$tree" | select_suites $milestone)
 echo "gate: tree $tree against $base$([ $milestone = 1 ] && echo ', milestone')"
 echo "$sel" | sed 's/^/  /'
 
 d=${GATE_SRC:-${TMPDIR:-/tmp}/iigs-gate-src}
 rm -rf "$d"; mkdir -p "$d"
 git archive "$tree" | tar -x -m -C "$d"
+repo=$(pwd)
 cd "$d" || exit 1
+# roms/ is gitignored, so the export has none: the checkout's is linked
+# in, and TS_GATE=1 makes a test that needs a missing ROM (or python3)
+# fail instead of skipping (#42, #43, #45).
+if [ -d "$repo/roms" ]; then
+    ln -s "$repo/roms" roms
+else
+    echo "gate: no roms/ in the checkout: the tests that need Apple's ROMs will fail"
+fi
+export TS_GATE=1
 while :; do l=$(sysctl -n vm.loadavg 2>/dev/null | awk '{print int($2)}'); [ "${l:-0}" -le 16 ] && break; sleep 20; done
 export CARGO_TARGET_DIR=${GATE_TARGET:-${TMPDIR:-/tmp}/iigs-gate-target} CARGO_BUILD_JOBS=4
 
