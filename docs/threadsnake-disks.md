@@ -114,9 +114,11 @@ in after a failed `open()` is read without a reset.
 - The ROM never invents a volume or folder name; names come from the
   disks.
 
-**`sys.path`** starts as `['/']`. When the volumes are first read (a
-reset's first `import` from disk), `'/NAME'` is added for each other
-online volume, in drive order, once each. `import` searches `'/'`
+**`sys.path`** starts as `['/']`. The volumes are read lazily, so that
+`import sys` never spins a drive: at a reset's first disk lookup (an
+`import` from disk or an `open()`), `'/NAME'` is added for each other
+online volume, in drive order, once each. Until then `sys.path` is
+`['/']`. `import` searches `'/'`
 against the root directly, so a volume can't come before the root.
 
 **Names are kept** for the reset. A 3.5" drive's name is checked each

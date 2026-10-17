@@ -1021,7 +1021,10 @@ fl_read:
         ldy #1
         jsr bi_nargs
         jsl pd_begin_l          ; (a disk session of its own)
-        lda #$0000
+        jsl vt_need_l           ; (the volume table: sys.path's '/NAME's,
+        bcs @vols               ; as <findsrc>'s, lead #39)
+        jsr md_volsync
+@vols:  lda #$0000
         sta f:fl_keep
         jsr bi_arg0
         pla

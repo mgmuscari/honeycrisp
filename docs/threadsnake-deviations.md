@@ -434,6 +434,13 @@ differs:
   `sys.path` gains `'/NAME'` for each other online volume at the first
   `import` from disk. CPython has no volumes. What follows from the
   rules:
+  - `sys.path` is `['/']` until the first disk lookup (an `import` from
+    disk or an `open()`), which reads the volumes; then it gains
+    `'/NAME'` for each other online volume. CPython sets `sys.path` at
+    startup. Reading the volumes then would make `import sys` spin
+    drives (lead #39). Pinned by
+    `sys_path_gains_the_volumes_at_the_first_disk_lookup`
+    (tests/threadsnake_oracle.rs).
   - A package in the root whose name an online volume shares (folder
     `pkg`, volume `PKG`): `import pkg` loads the root's, but its
     `__path__` is `['/pkg']`, which names the volume, so `import

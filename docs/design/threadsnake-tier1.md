@@ -4417,8 +4417,9 @@ asserts both sides).
     block 2 read, then SWITCHED is cleared with the sixth command,
     `SN_CLRSW` ($09), posted at #26.
 - **Paths, sys.path and the importer:** as docs/threadsnake-disks.md's
-  "Volumes" says. sys.path is synced in `<findsrc>` (modules.s
-  `md_volsync`). The importer looks up the `'/'` entry as a relative
+  "Volumes" says. sys.path is synced in `<findsrc>` and, from U5, in
+  `open()`'s path too (modules.s `md_volsync`; lazily, a deviation:
+  lead #39). The importer looks up the `'/'` entry as a relative
   path. `pd_mkey` (a folder's map) is per unit now.
 - **T6a's pin changed (#27.1):** `'/PKG/data.txt'` with the root named
   PKG and no folder PKG was FileNotFoundError; it now reads the root's
@@ -4468,6 +4469,25 @@ gate, with `roms/` linked, did boot them, so #19 was met. Now:
 - Pins: the helper panics when required and only notes otherwise; a
   lint fails any test that skips on its own; and gate.sh sets the
   variable and diffs without renames.
+**U5, as built (the milestone).**
+- **The library:** CPython 3.13.15's `Lib/heapq.py` (603 lines, 23 KB),
+  byte for byte (the pin compares it with the host's), in
+  `tests/threadsnake/libs/heapq_35`. A libs case with `# disk: 3.5` in
+  its main.py goes on an 800K disk in 3.5" drive 1, with no 5.25" disk,
+  so the root is the 3.5". It matches CPython: 1,331 frames normal,
+  3,099 under torture.
+  - main.py doesn't call `heapq.merge` (Open, below).
+  - It doesn't print `heappop([])`'s message: CPython runs its C
+    `_heapq`, whose text differs from heapq.py's own fallback, which is
+    what the IIgs runs.
+- **Ctrl-C and KILL mid-read** on the 3.5" stop within a block, as T6a's
+  do. KeyboardInterrupt; the 3.5" motor, the IWM's enable and `$C031`
+  all off; nothing written. Both pins fail without ts_clear_native's
+  `sn_close` (mutation-checked).
+- **sys.path (#39):** synced at the first `open()` as well as the first
+  `import`. The deviation line and its pin are in.
+- **Measured:** a 59-block file reads in 719 frames from the 3.5", 12.2
+  frames a block (about 1.5 turns each: the 2:1 interleave isn't used).
 
 #### T7b: writing, save(), and the compiled cache
 
@@ -4730,6 +4750,14 @@ Per slice, the RED test that starts it, and its acceptance:
 - **3.5" drives: decided (Maddy, 2026-10-09).** 5.25" in T6, on Palimpsest's
   existing sector code; the 3.5" GCR driver (5 speed zones, two sides, the
   `$C031` select) is its own slice T7, right after.
+- **The 3.5" reads a sector a block, 12.2 frames a block** (T7a U5: a
+  59-block file in 719 frames, about 1.5 turns a block). Reading a track
+  at a time into a buffer would use the 2:1 interleave. T7b's writes
+  will want the same per-track buffer (lead #39).
+- **A builtin iterator's `__next__` as an attribute**
+  (`iter(x).__next__`): Threadsnake has `next(it)` but not the bound
+  method, so CPython's `heapq.merge` raises AttributeError (found in
+  T7a U5).
 - **Floats.** Tier 2, as planned, so `colorsys` and the like wait. Many
   libraries use a float somewhere, so after T6 floats may be the most
   valuable next step.

@@ -26,7 +26,8 @@
 //! `__pycache__` left in the tree); the IIgs gets the folder as a ProDOS
 //! disk in slot 6 (src/prodos.rs) and `main.py` in the program buffer.
 //! Its `# ...` lines are main.py's, and the deviations doc names
-//! `tests/threadsnake/libs/CASE`.
+//! `tests/threadsnake/libs/CASE`. `# disk: 3.5` puts the folder on an
+//! 800K disk in the 3.5" drive instead (T7a U5), with no 5.25" disk.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -113,8 +114,12 @@ fn check(path: &Path, deviations: &str, torture: bool) -> Result<String, String>
         path.file_name().unwrap().to_string_lossy().into_owned()
     };
     let disk = if lib {
+        // (T7a U5: `# disk: 3.5` puts the folder on an 800K disk, in 3.5"
+        // drive 1, with no 5.25" disk: the root is the 3.5")
+        let big = src.lines().any(|l| l.trim() == "# disk: 3.5");
+        let blocks = if big { honeycrisp::prodos::BLOCKS_800K } else { honeycrisp::prodos::BLOCKS_140K };
         let nodes = honeycrisp::prodos::read_folder(path.parent().unwrap())?;
-        Some(honeycrisp::prodos::build(&nodes, "LIBS", honeycrisp::prodos::BLOCKS_140K)?)
+        Some(honeycrisp::prodos::build(&nodes, "LIBS", blocks)?)
     } else {
         None
     };
@@ -1271,6 +1276,91 @@ fn a_root_package_named_like_a_volume_imports_its_submodule_from_the_volume() {
     let three = vol(&[file("__init__.py", "WHO = 'vol init'\n"), file("mod.py", "WHO = 'vol mod'\n")], "PKG", true);
     let mut r = with_disks(&[(0, &five), (0, &three)]);
     assert_eq!(say(&mut r, "import pkg.mod; print(pkg.WHO, pkg.mod.WHO, pkg.__path__)", 8000).0, "root pkg vol mod ['/pkg']\n");
+    assert_eq!(r.disks_unchanged(), Ok(()));
+}
+
+/// T7a U5, the milestone: CPython 3.13.15's Lib/heapq.py, byte for byte,
+/// imported from an 800K disk in the 3.5" drive, matches CPython, normal
+/// and under torture; the disk is the 3.5"'s, the motor off after, and
+/// nothing written.
+#[test]
+fn heapq_from_a_3_5_disk_matches_cpython() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let case = dir.join("tests/threadsnake/libs/heapq_35");
+    let lib = std::fs::read(case.join("heapq.py")).unwrap();
+    if let Some(py) = python() {
+        let out = Command::new(py).args(["-c", "import heapq, sys; sys.stdout.write(heapq.__file__)"]).output().unwrap();
+        let cpy = String::from_utf8(out.stdout).unwrap().replace(".pyc", ".py");
+        let cpy = std::path::PathBuf::from(cpy.replace("__pycache__/", "").split(".cpython").next().unwrap().to_string() + if cpy.ends_with(".py") { "" } else { ".py" });
+        if let Ok(orig) = std::fs::read(&cpy) {
+            assert!(orig == lib, "heapq.py is CPython's, byte for byte");
+        }
+    }
+    let deviations = std::fs::read_to_string(dir.join("docs/threadsnake-deviations.md")).unwrap_or_default();
+    for torture in [false, true] {
+        match check(&case.join("main.py"), &deviations, torture) {
+            Ok(m) => eprintln!("{m} (torture {torture})"),
+            Err(e) => panic!("{e}"),
+        }
+    }
+    let src = std::fs::read_to_string(case.join("main.py")).unwrap();
+    let nodes = honeycrisp::prodos::read_folder(&case).unwrap();
+    let img = honeycrisp::prodos::build(&nodes, "LIBS", honeycrisp::prodos::BLOCKS_800K).unwrap();
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk(&img).unwrap();
+    assert!(r.m.sys.iwm.drives35[0].disk.is_some() && r.m.sys.iwm.disks[0].is_none(), "the 3.5\" drive's, no 5.25\"");
+    r.load_program(&src).unwrap();
+    let out = r.exec("run()", 12000).unwrap();
+    assert!(out.text.starts_with("[0, 1, 2, 4, 3"), "{}", out.text);
+    assert!(!r.m.sys.iwm.drives35[0].motor_on() && !r.m.sys.iwm.motor_on(), "the motor off after");
+    assert_eq!(r.disks_unchanged(), Ok(()));
+}
+
+/// T7a U5: Ctrl-C mid-read on the 3.5" stops it within a block (the
+/// read polls before each, and between a seek's yields and the spin-up's
+/// waits), KeyboardInterrupt, the drive's motor and the IWM's enable off,
+/// nothing written; the next read works. The sequential rate is measured
+/// (frames a block) for the Open list (lead #39).
+#[test]
+fn ctrl_c_stops_a_long_3_5_read_within_a_block() {
+    let text: String = (0..30_000).map(|i| if i % 50 == 49 { '\n' } else { (b'a' + (i % 26) as u8) as char }).collect();
+    let img = vol(&[file("big.txt", &text), file("small.txt", "small\n")], "LONG", true);
+    let mut r = with_disks(&[(0, &img)]);
+    say(&mut r, "print(open('small.txt').read(), end='')", 4000); // (the table read)
+    let whole = say(&mut r, "t = open('big.txt').read()", 6000).1;
+    eprintln!("a 59-block read from the 3.5\": {whole} frames, {:.1} a block", whole as f64 / 59.0);
+    assert!(whole > 300, "{whole}");
+    r.exec("t = None", 100).unwrap();
+    r.type_line("t = open('big.txt').read()");
+    r.frames(whole / 2);
+    assert!(r.m.sys.iwm.drives35[0].motor_on(), "mid-read");
+    r.sync();
+    let at = r.m.sys.scc.b.tx.len();
+    r.press(3);
+    let mut n = 0;
+    while !(r.m.sys.scc.b.tx.len() > at && r.m.sys.scc.b.tx.ends_with(honeycrisp::threadsnake::PROMPT)) && n < 60 {
+        r.frames(1);
+        n += 1;
+    }
+    assert!(n <= 25, "stopped within a block: {n} frames");
+    assert!(!r.m.sys.iwm.drives35[0].motor_on(), "the 3.5\" motor off");
+    assert!(!r.m.sys.iwm.motor_on() && !r.m.sys.iwm.sel35, "the enable off, $C031 back to slot 6");
+    assert_eq!(r.exec("print(t)", 60).unwrap().text, "KeyboardInterrupt\n>>> None\n");
+    assert_eq!(say(&mut r, "print(open('small.txt').read(), end='')", 4000).0, "small\n");
+    assert_eq!(r.disks_unchanged(), Ok(()));
+}
+
+/// Lead #39: sys.path fills in lazily. It is ['/'] until the first disk
+/// lookup reads the volume table, then gains '/VOL' for each other
+/// online volume (a deviation: CPython's is set at startup).
+#[test]
+fn sys_path_gains_the_volumes_at_the_first_disk_lookup() {
+    let five = vol(&[file("a.txt", "a\n")], "BOOT", false);
+    let three = vol(&[file("b.txt", "b\n")], "VOL2", true);
+    let mut r = with_disks(&[(0, &five), (0, &three)]);
+    assert_eq!(say(&mut r, "import sys; print(sys.path)", 600).0, "['/']\n", "before: no drive spun for import sys");
+    assert_eq!(motor_ons(&r), 0);
+    assert_eq!(say(&mut r, "print(open('a.txt').read(), end=''); print(sys.path)", 4000).0, "a\n['/', '/VOL2']\n");
     assert_eq!(r.disks_unchanged(), Ok(()));
 }
 

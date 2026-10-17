@@ -1605,6 +1605,40 @@ fn kill_stops_a_long_disk_read_within_a_block() {
     kill_resets(&mut r, &audit, 30);
 }
 
+/// T7a U5: KILL during an agent's long read from the 3.5" stops it within
+/// a block, as T6a's 5.25" read does: KeyboardInterrupt, the drive's
+/// motor and the IWM's enable off, nothing written, and the card resets
+/// the machine.
+#[test]
+fn kill_stops_a_long_3_5_read_within_a_block() {
+    use honeycrisp::prodos::{build, Node, BLOCKS_800K};
+    let text: Vec<u8> = (0..30_000).map(|i| if i % 50 == 49 { b'\n' } else { b'a' + (i % 26) as u8 }).collect();
+    let img = build(&[Node::File("big.txt".into(), text)], "LONG", BLOCKS_800K).unwrap();
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk(&img).unwrap();
+    assert!(r.m.sys.iwm.drives35[0].disk.is_some());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let script = Script { out: [exec("k = 1"), exec("t = open('big.txt').read()")].into_iter().map(Event::Propose).collect(),
+        answer: vec![], seen };
+    let card = Pythia::with_backend(4, Box::new(script));
+    let audit = card.audit();
+    r.m.sys.insert_card(4, Box::new(card));
+    r.type_line("pythia().serve()");
+    run_until(&mut r, 2000, |_| audit.entries().iter().filter(|e| matches!(e, AuditEntry::Code { .. })).count() == 2);
+    run_until(&mut r, 1500, |r| r.m.sys.iwm.drives35[0].motor_on());
+    r.frames(300);
+    assert!(r.m.sys.iwm.drives35[0].motor_on(), "mid-read");
+    r.m.sys.write(SENTINEL, b'Q' | 0x80);
+    r.m.sys.write(0x00_C0C9, KILL_KEY);
+    let mut n = 0;
+    run_until(&mut r, 30, |r| { n += 1; screen(&r.m).iter().any(|l| l.contains("KeyboardInterrupt")) });
+    assert!(n < 30, "KeyboardInterrupt within a block:\n{}", screen(&r.m).join("\n"));
+    assert!(!r.m.sys.iwm.drives35[0].motor_on(), "the 3.5\" motor off");
+    assert!(!r.m.sys.iwm.motor_on() && !r.m.sys.iwm.sel35, "the enable off, $C031 back to slot 6");
+    assert_eq!(r.disks_unchanged(), Ok(()), "the disk unchanged");
+    kill_resets(&mut r, &audit, 30);
+}
+
 /// T6a U11d (lead #47): KILL during a cold start's recalibration (the
 /// first read after power-on finds track 0: about 3 s of head steps)
 /// stops it within about 0.2 s, the motor off, as between blocks.
