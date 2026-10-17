@@ -1657,7 +1657,31 @@ fl_src: .byte "class TextIOWrapper:",10
 ; on) ---------------------------------------------------------------------------
 gl_srcff:
         .word gl_import & $FFFF
+        .word gl_save & $FFFF
         .assert * - gl_srcff = (PL_LAST + 1 - PL_FF0) * 2, "a helper in $FF without its source"
+
+; <save>(name): the program buffer (run()'s source) to the module NAME.py
+; (T7b U9, #37): a module name or a path, '.py' added when it isn't
+; there, its last part an identifier; through open('w'), so PYNAMES,
+; the replace by swap and strict '/X' are its. None; ValueError for an
+; empty buffer, nothing written.
+gl_save:
+        .byte "def <save>(name):",10
+        .byte "\tif not isinstance(name, str):",10
+        .byte "\t\traise TypeError('save() argument must be str, not ' + type(name).__name__)",10
+        .byte "\tpath = name if name.endswith('.py') else name + '.py'",10
+        .byte "\tleaf = path.rsplit('/', 1)[-1][:-3]",10
+        .byte "\tif not leaf or not (leaf[0] == '_' or leaf[0].isalpha()) or not all(c == '_' or c.isalnum() for c in leaf):",10
+        .byte "\t\traise ValueError('save() takes a module name: ' + repr(name))",10
+        .byte "\tsrc = <fw>(4)",10
+        .byte "\tif not src:",10
+        .byte "\t\traise ValueError('nothing to save')",10
+        .byte "\tf = open(path, 'w')",10
+        .byte "\ttry:",10
+        .byte "\t\tf.write(src)",10
+        .byte "\tfinally:",10
+        .byte "\t\tf.close()",10
+        .byte 0
 
 ; <import>((name, fromlist, mode)): import's slow way (modules.s bi_imp),
 ; as CPython's importlib: each part of a dotted name from sys.modules or

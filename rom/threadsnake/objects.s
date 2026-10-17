@@ -355,7 +355,7 @@ bi_names:
         .byte 5,"<imp>", 9,"<impstar>", 9,"<sysmods>", 9,"<syspath>" ; (T6a U6)
         .byte 9,"<tryread>", 8,"<newmod>", 9,"<compmod>", 10,"<modready>", 9,"<initing>"
         .byte 7,"<bisrc>", 9,"<findsrc>" ; (T6a U8, U8b)
-        .byte 4,"<fw>"                  ; (T7b U8)
+        .byte 4,"<fw>", 4,"save"        ; (T7b U8, U9)
 ; ...then the iigs module's natives, builtins BI_N on (T6b, mailbox #8), in
 ; the same run, so builtin k is still name KW_N + k...
 ig_names:

@@ -1483,9 +1483,15 @@ bi_fw:
         jsr bi_arg0
         jsr bi_int
         lda m0
-        beq fw_open
+        bne @L1486
+        brl fw_open
+@L1486:
         cmp #1
         beq fw_wr
+        cmp #4
+        bne @fc
+        jmp fw_prog
+@fc:
         jsl pd_begin_l
         lda m0
         cmp #2
@@ -1506,6 +1512,51 @@ fw_none:
         stz r0+2
         rts
 fw_wr:  jmp fw_write
+
+; <fw>(4): the program buffer (run()'s source, zero-terminated at
+; ts_program) as a str (T7b U9, save()).
+fw_prog:
+        lda #ts_program & $FFFF
+        sta p1
+        lda #^ts_program
+        sta p1+2
+        ldy #$0000              ; its length
+        M8
+@n:     lda [p1],y
+        beq @end
+        iny
+        bne @n
+@end:   M16
+        tya
+        pha
+        jsr str_new             ; p0 = the str
+        lda p0
+        clc
+        adc #6
+        sta p2
+        lda p0+2
+        sta p2+2
+        pla
+        jsr ts_copy
+        jmp p0_r0
+
+; save(name): prelude <save>(name), a tail call (T7b U9).
+bi_save:
+        ldx #1
+        ldy #1
+        jsr bi_nargs
+        lda #PL_SAVE            ; (compiled the first time: gens.s)
+        jsr gn_load
+        jsr bi_arg0
+        lda t0
+        sta r0
+        lda t0+2
+        sta r0+2
+        lda f:pl_tab+PL_SAVE*4
+        sta f:tc_fn
+        lda f:pl_tab+PL_SAVE*4+2
+        sta f:tc_fn+2
+        rts
 
 ; <fw>(0, path, mode)
 fw_open:
@@ -1556,7 +1607,9 @@ fw_open:
         jsl pd_done_l
         pla
         plp
-        bcc fw_none
+        bcs @L1608
+        brl fw_none
+@L1608:
         jmp fw_err
 
 ; <fw>(1, s): s's characters, '\n' made CR, through pd_index (512 at a

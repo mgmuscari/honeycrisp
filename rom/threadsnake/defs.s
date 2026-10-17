@@ -270,7 +270,7 @@ nm_xname   = hd_src + 2             ; the name index of "__name__"
 cp_attrat  = nm_xname + 2           ; where the compiler emitted its last LOAD_ATTR
 tc_fn      = cp_attrat + 2          ; vm.s: a builtin's tail call: the function
                                     ; vm_done calls instead of pushing r0 (0: none)
-PL_N       = 53                      ; the prelude's functions (prelude.s),
+PL_N       = 54                      ; the prelude's functions (prelude.s),
 pl_tab     = tc_fn + 4              ; registered at boot, and pythia.s's
                                     ; roots after them (all: gc.s)
                                     ; (the sort's state, cp_kr0 .. ca_top:
@@ -1020,7 +1020,7 @@ KW_DEL     = 30
 KW_YIELD   = 31
 KW_NONLOCAL = 32
 KW_N       = 35             ; every Python keyword is reserved
-BI_N       = 101            ; builtins, named after the keywords (bi_names)
+BI_N       = 102            ; builtins, named after the keywords (bi_names)
 IG_N       = 21             ; then the iigs module's natives (T6b, mailbox #8,
                             ; #10): builtins BI_N .. BI_END-1, named <text> in
                             ; ig_names, so no program reaches one by name; iigs's
@@ -1125,6 +1125,7 @@ BI_INITING = 97
 BI_BISRC   = 98             ; (U8: a built-in module's source)
 BI_FINDSRC = 99             ; (U8b: the importer's two tries, one session)
 BI_FW      = 100            ; <fw>: open()'s writing natives (T7b U8)
+BI_SAVE    = 101            ; save(name) (T7b U9)
 C_TYPEX    = $0800          ; any other type (NoneType, function, an
                             ; iterator's...) is C_TYPEX + 4 * its TX_* code
 C_EXC      = $0A00          ; exception class k (exc.s EX_*) is C_EXC + 4k

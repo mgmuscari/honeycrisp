@@ -1683,3 +1683,112 @@ fn an_append_s_close_after_a_swap_says_the_disk_changed() {
     assert_eq!(r.exec("f.close()", 6000).unwrap().text, changed);
     assert!(r.m.sys.iwm.drives35[0].disk.as_mut().unwrap().to_image() == copy, "the copy unchanged");
 }
+
+// ---- T7b U9: save(name) -------------------------------------------------
+
+const DEMO: &str = "def twice(x):\n    return x * 2\nprint('demo says', twice(21))\nfor i in range(3):\n    print(i, end=' ')\nprint()\n";
+
+fn libs_like() -> Vec<u8> {
+    use honeycrisp::prodos::{build, Node, BLOCKS_140K};
+    build(&[Node::File("a.txt".into(), b"a\n".to_vec()), Node::Dir("sub".into(), vec![Node::File("k.txt".into(), b"k\n".to_vec())])], "LIBS", BLOCKS_140K).unwrap()
+}
+
+fn save_reset_import(torture: bool) {
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk(&libs_like()).unwrap();
+    if torture { r.torture(); }
+    r.load_program(DEMO).unwrap();
+    let ran = r.exec("run()", 3000).unwrap().text;
+    assert_eq!(ran, "demo says 42\n0 1 2 \n");
+    assert_eq!(r.exec("save('demo')", 20000).unwrap().text, "", "save prints nothing");
+    assert_eq!(r.exec("save('/LIBS/sub/demo2.py')", 20000).unwrap().text, "", "a path, .py given");
+    let img = disk_now(&mut r);
+    checks(&img, false);
+    assert_eq!(file_on(&img, "demo.py").unwrap(), DEMO.replace('\n', "\r").as_bytes());
+    assert_eq!(file_on(&img, "sub/demo2.py").unwrap(), DEMO.replace('\n', "\r").as_bytes());
+    r.m.reset();
+    back_at_prompt(&mut r);
+    r.m.sys.write(honeycrisp::rom::TS_FLAGS as u32, honeycrisp::rom::TS_SERIAL);
+    if torture { r.torture(); }
+    r.sync();
+    assert_eq!(r.exec("import demo", 20000).unwrap().text, ran, "imported, it says what run() said");
+    // (sub has no __init__.py, and a namespace package isn't a package
+    // here: T6a's deviation; its text runs the same)
+    assert_eq!(r.exec("exec(open('sub/demo2.py').read())", 20000).unwrap().text, ran);
+}
+
+#[test]
+fn save_then_a_reset_then_import_runs_it() {
+    save_reset_import(false);
+}
+
+#[test]
+fn save_then_a_reset_then_import_runs_it_under_torture() {
+    save_reset_import(true);
+}
+
+#[test]
+fn save_refuses_what_it_cant_save() {
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk(&libs_like()).unwrap();
+    let say = |r: &mut Repl, l: &str| r.exec(l, 8000).unwrap().text;
+    r.load_program("").unwrap();
+    assert_eq!(say(&mut r, "save('demo')"), "ValueError: nothing to save\n");
+    r.load_program(DEMO).unwrap();
+    assert_eq!(say(&mut r, "save('1demo')"), "ValueError: save() takes a module name: '1demo'\n");
+    assert_eq!(say(&mut r, "save('sub/my-mod')"), "ValueError: save() takes a module name: 'sub/my-mod'\n");
+    assert_eq!(say(&mut r, "save(5)"), "TypeError: save() argument must be str, not int\n");
+    assert_eq!(say(&mut r, "save('nodir/demo')"), "FileNotFoundError: [Errno 2] No such file or directory: 'nodir/demo.py'\n");
+    assert_eq!(r.disks_unchanged(), Ok(()), "nothing written");
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk(&libs_like()).unwrap();
+    r.m.sys.iwm.disks[0].as_mut().unwrap().write_protect = true;
+    r.load_program(DEMO).unwrap();
+    assert_eq!(say(&mut r, "save('demo')"), "OSError: [Errno 30] Read-only file system: 'demo.py'\n");
+    assert_eq!(r.m.sys.iwm.nibbles_written, 0);
+    assert_eq!(r.disks_unchanged(), Ok(()));
+}
+
+#[test]
+fn save_over_a_program_swaps_it_whole_at_every_power_cut() {
+    // #37: save() over DEMO.PY replaces it by swap. A cut before each block
+    // write: check() clean, and DEMO.PY the old program or the new, whole.
+    use honeycrisp::prodos::{build, Node, BLOCKS_140K};
+    let old = "print('the old demo')\n".repeat(60);
+    let img = build(&[Node::File("demo.py".into(), old.as_bytes().to_vec())], "LIBS", BLOCKS_140K).unwrap();
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk(&img).unwrap();
+    let new = DEMO.repeat(20);
+    r.load_program(&new).unwrap();
+    r.type_line("save('demo')");
+    let bp = r.m.cpu.clone();
+    let _ = bp;
+    let wblk = {
+        let i = honeycrisp::asm::assemble(honeycrisp::rom::SOURCE, 0xFC_0000, 0x4_0000, 0xFF).unwrap();
+        i.symbols["pd_wblk"]
+    };
+    let tx0 = r.m.sys.scc.b.tx.len();
+    let mut cuts: Vec<Vec<u8>> = Vec::new();
+    for _ in 0..400_000_000u64 {
+        if ((r.m.cpu.pbr as u32) << 16 | r.m.cpu.pc as u32) == wblk {
+            cuts.push(disk_now(&mut r));
+        }
+        r.m.cpu.step(&mut r.m.sys);
+        let tx = &r.m.sys.scc.b.tx;
+        if tx.len() > tx0 && tx.ends_with(b">>> ") { break; }
+    }
+    cuts.push(disk_now(&mut r));
+    assert!(cuts.len() > 8, "every block write a cut: {}", cuts.len());
+    let (o, n) = (old.replace('\n', "\r").into_bytes(), new.replace('\n', "\r").into_bytes());
+    let mut seen = (false, false);
+    for (k, cut) in cuts.iter().enumerate() {
+        let rep = honeycrisp::prodos::check(cut);
+        assert!(rep.ok(), "cut {k}: {:?}", rep.errors);
+        let got = file_on(cut, "demo.py").unwrap();
+        let old_b = old.as_bytes();
+        assert!(got == o || got == n || got == old_b, "cut {k}: neither program whole ({} bytes)", got.len());
+        if got == n { seen.1 = true } else { seen.0 = true }
+    }
+    assert_eq!(seen, (true, true));
+    checks(cuts.last().unwrap(), false);
+}

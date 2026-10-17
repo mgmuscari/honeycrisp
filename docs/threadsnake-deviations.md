@@ -439,6 +439,13 @@ type TXT. What differs from CPython:
 - A file name in a folder without a name map (one made by hand) must be
   one ProDOS can spell by default: any other is `OSError: [Errno 22]
   Invalid argument`, and no map is made (mailbox #18).
+- `save(name)` (T7b U9; not CPython's) writes the program buffer, the
+  source `run()` compiles, to the module `NAME.py`, through `open(..., 'w')`,
+  so everything above applies to it. `name` is a module name (`'demo'`,
+  in the root) or a path (`'/VOL/sub/demo'`); `.py` is added when it isn't
+  there, and the last part must be an identifier (else `ValueError:
+  save() takes a module name`). An empty buffer is `ValueError: nothing
+  to save`, with nothing written. Pinned by the oracle file's U9 pins.
 - A file of more than 64 KB (a str's most) is `MemoryError` to read.
 - No disk in the drive is `FileNotFoundError`, as a missing file is; a
   read that fails after its retries is `OSError: [Errno 5]

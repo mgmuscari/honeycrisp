@@ -4877,6 +4877,24 @@ Each half is mutation-checked.
   `open(5)` (a TypeError before any block is read), so they keep
   measuring the disk at their old bounds.
 
+**U9, as built (#37).** `save(name)` is a public builtin (BI_SAVE), a tail
+call to prelude `<save>` (PL_SAVE; its source is in $FF, prodos.s
+`gl_save`). `<save>`:
+- checks the name: a str, `.py` added, an identifier at its last part;
+- takes the program buffer through `<fw>(4)` (zero-terminated at
+  ts_program, as a str), refusing an empty one;
+- writes it through `open(path, 'w')`: PYNAMES, the replace by swap and
+  strict '/X' are the writer's.
+
+There is no cache yet (U10). Pins:
+- save, reset, `import demo` gives run()'s output, normal and torture;
+- a path with `.py`;
+- the refusals (empty buffer, non-identifier, non-str, missing folder,
+  a write-protected disk with [Errno 30] and nothing written);
+- save over an existing DEMO.PY with a cut before every block write,
+  stepping the CPU: each cut is clean and holds the old program or the
+  new, whole, and both are seen.
+
 **Estimate:** T7a has 6 units, about 4-6 hours of team time. T7b has 6
 units plus the audit, about 8-12 hours. The risks are the write
 protocol's timing on the emulator, crash ordering, and the cache's
