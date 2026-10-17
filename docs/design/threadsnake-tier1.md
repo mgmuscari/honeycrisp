@@ -4504,6 +4504,21 @@ track the drives. Before, every re-read of a 3.5" name appended another
   DUO's eject; VERVOL coming back isn't doubled. The deviations line on
   a removed volume's entry is gone.
 
+**U5c** (the verifier's #56, ruled at #57): `vt_own` is a GC root.
+- It named the ROM's own '/NAME' strs but didn't keep them alive. A
+  program that took one out of sys.path freed it, its own str could land
+  at that address, and at the next eject the ROM took the program's
+  entry out (seen under torture; in a normal run whenever a collection
+  fell between the two).
+- Now `gc_roots` marks `vt_own`'s entries. ts_init clears the table
+  before `hp_init`, so no collection follows a pointer into the old
+  heap.
+- Pin: #56's sequence ends at `['/', '/VERVOL']` both normal and under
+  torture; it failed under torture before the fix.
+- A lint that every bank-`$03` table holding heap pointers is in
+  gc_roots would need each table marked as holding pointers, so it can
+  only check what is already annotated. It goes to the Open list.
+
 #### T7b: writing, save(), and the compiled cache
 
 | Unit | Builds | RED pin |
@@ -4773,6 +4788,9 @@ Per slice, the RED test that starts it, and its acceptance:
   (`iter(x).__next__`): Threadsnake has `next(it)` but not the bound
   method, so CPython's `heapq.merge` raises AttributeError (found in
   T7a U5).
+- **A GC-root lint for bank `$03`'s pointer tables** (T7a U5c, #57):
+  annotate each table that holds heap pointers, and fail when one isn't
+  marked in `gc_roots`. Also, extend the skip lint to `src/` (#48).
 - **Floats.** Tier 2, as planned, so `colorsys` and the like wait. Many
   libraries use a float somewhere, so after T6 floats may be the most
   valuable next step.

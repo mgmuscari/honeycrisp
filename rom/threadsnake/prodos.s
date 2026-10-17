@@ -65,8 +65,8 @@ VT_UNITS = 3                ; 0: slot 6 drive 1; 1, 2: the 3.5" drives
 vt_own   = vt_ent + 16*VT_UNITS ; unit u's '/NAME' str the ROM put in sys.path,
                             ; at vt_own + 4u (0: none): taken out again by
                             ; identity, so a program's own entry is never
-                            ; touched (U5b, #54). Not a root: compared, never
-                            ; followed.
+                            ; touched (U5b, #54). A GC root (gc.s gc_roots,
+                            ; U5c): an address it names can't be reused.
 VT_BAD   = $FE              ; an entry's length: a disk that can't be read
                             ; (online, so a root, but no name to match)
 pd_index = $030400          ; a sapling's index block (512)

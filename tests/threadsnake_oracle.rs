@@ -1393,3 +1393,23 @@ fn sys_path_volume_entries_track_the_drives() {
     assert_eq!(r.m.sys.iwm.nibbles_written, 0);
 }
 
+/// T7a U5c (the verifier's #56, lead #57): vt_own is a GC root. A program
+/// that takes the ROM's '/VERVOL' out and puts its own in: under torture
+/// its str lands where the ROM's was, and the ROM, not keeping its own
+/// alive, took the program's out at the next eject. Now the same as a
+/// normal run.
+#[test]
+fn a_programs_sys_path_entry_survives_a_collection() {
+    let five = vol(&[file("a.txt", "a\n")], "FIVE", false);
+    let vervol = vol(&[file("d.txt", "v\n")], "VERVOL", true);
+    for torture in [false, true] {
+        let mut r = with_disks(&[(0, &five), (0, &vervol)]);
+        if torture { r.torture(); }
+        let b = if torture { 60_000 } else { 4000 };
+        assert_eq!(say(&mut r, "import sys; f = open('/a.txt'); f.close(); print(sys.path)", b).0, "['/', '/VERVOL']\n");
+        assert_eq!(say(&mut r, "sys.path.remove('/VERVOL'); sys.path.append('/' + 'VERVOL'); print(sys.path)", b).0, "['/', '/VERVOL']\n");
+        r.m.sys.iwm.drives35[0].command(0b110, true);
+        assert_eq!(say(&mut r, "f = open('/a.txt'); f.close(); print(sys.path)", b).0, "['/', '/VERVOL']\n", "torture {torture}: the program's own");
+    }
+}
+

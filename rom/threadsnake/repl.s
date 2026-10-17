@@ -52,6 +52,8 @@ ts_init:
         jmp bi_monitor
 @ram:   pha                     ; (bank $03 survives a reset: the voices,
         jsl ig_vreset_l         ; their tracks' roots and the mouse, zeroed
+        jsl vt_reset_l          ; (and the volume table: vt_own's roots, too:
+                                ; T7a U5c)
         pla                     ; before the heap is new, #49; nothing reads
         jsr hp_init             ; the mouse until iigs is used again; A: the
         jsr ig_textmode         ; RAM's banks) (a reset: text, T6b)
@@ -71,7 +73,6 @@ ts_init:
         M16
         jsl sn_stop_l           ; (the 3.5" drives' motors off, by their
                                 ; command: a reset mid-read, T7a U1, #7)
-        jsl vt_reset_l          ; (the volume table: read again, T7a U4)
         lda ts_magic
         cmp #TS_MAGIC
         beq @warm
