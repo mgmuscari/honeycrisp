@@ -140,13 +140,46 @@ pub fn spell_dir(names: &[&str]) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-/// A ProDOS image of `nodes` named `volume`, `blocks` blocks long.
+/// ProDOS's date and time (date word, then time word, little-endian) for
+/// a Unix time, in UTC: year 0-39 is 2000-2039 and 40-99 is 1940-1999
+/// (ProDOS Technical Note #28). Outside 1940-2039: zeros, "no date".
+pub fn prodos_stamp(unix: i64) -> [u8; 4] {
+    let days = unix.div_euclid(86_400);
+    let secs = unix.rem_euclid(86_400);
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + (month <= 2) as i64;
+    if !(1940..=2039).contains(&year) {
+        return [0; 4];
+    }
+    let date = ((year % 100) << 9 | month << 5 | day) as u16;
+    let (hour, minute) = ((secs / 3600) as u8, (secs / 60 % 60) as u8);
+    let d = date.to_le_bytes();
+    [d[0], d[1], minute, hour]
+}
+
+/// A ProDOS image of `nodes` named `volume`, `blocks` blocks long, with no
+/// dates (the tests' images: the same bytes every run).
 pub fn build(nodes: &[Node], volume: &str, blocks: usize) -> Result<Vec<u8>, String> {
+    build_at(nodes, volume, blocks, [0; 4])
+}
+
+/// The same, `stamp` (prodos_stamp's) the volume's creation date and
+/// every entry's creation and modification date (honeycrisp-disk: the
+/// host's clock, so a volume's identity means something, mailbox #10).
+pub fn build_at(nodes: &[Node], volume: &str, blocks: usize, stamp: [u8; 4]) -> Result<Vec<u8>, String> {
     if !valid_prodos(volume) {
         return Err(format!("{volume:?} is not a ProDOS volume name"));
     }
     let bitmap_blocks = blocks.div_ceil(4096);
-    let mut b = Builder { img: vec![0; blocks * BLOCK], used: vec![false; blocks] };
+    let mut b = Builder { img: vec![0; blocks * BLOCK], used: vec![false; blocks], stamp };
     for k in 0..VOL_KEY + VOL_BLOCKS + bitmap_blocks {
         b.used[k] = true;
     }
@@ -168,6 +201,7 @@ pub fn build(nodes: &[Node], volume: &str, blocks: usize) -> Result<Vec<u8>, Str
 struct Builder {
     img: Vec<u8>,
     used: Vec<bool>,
+    stamp: [u8; 4],
 }
 
 impl Builder {
@@ -247,6 +281,7 @@ impl Builder {
         if parent.is_some() {
             h[0x10] = 0x75;
         }
+        h[0x18..0x1C].copy_from_slice(&self.stamp); // created
         h[0x1E] = 0xE3; // access
         h[0x1F] = ENTRY_LEN as u8;
         h[0x20] = PER_BLOCK as u8;
@@ -268,6 +303,8 @@ impl Builder {
             e[0x11..0x13].copy_from_slice(&(*key as u16).to_le_bytes());
             e[0x13..0x15].copy_from_slice(&(*used as u16).to_le_bytes());
             e[0x15..0x18].copy_from_slice(&(*eof as u32).to_le_bytes()[..3]);
+            e[0x18..0x1C].copy_from_slice(&self.stamp); // created
+            e[0x21..0x25].copy_from_slice(&self.stamp); // modified
             e[0x1E] = 0xE3;
             e[0x25..0x27].copy_from_slice(&(key_block as u16).to_le_bytes());
             let (bk, off) = at(i + 1);
@@ -492,6 +529,319 @@ impl<'a> Volume<'a> {
     }
 }
 
+/// What `check` found (T7b U7a, the verifier's #3.3 and the lead's #5.3):
+/// `errors` a disk ProDOS could be hurt by, `leaks` blocks marked used
+/// that nothing reaches (a cut write's allowed failure), and `tolerated`
+/// states a cut may leave that ProDOS 8 and GS/OS both accept.
+#[derive(Debug, Default, Clone)]
+pub struct Report {
+    pub errors: Vec<String>,
+    pub leaks: Vec<usize>,
+    pub tolerated: Vec<String>,
+}
+
+impl Report {
+    pub fn ok(&self) -> bool {
+        self.errors.is_empty()
+    }
+}
+
+/// An fsck of a ProDOS image, independent of the reader above (which is
+/// lenient): every rule a write must keep.
+/// - Every reachable block (blocks 0-1, the volume directory, the bitmap,
+///   every directory, index, master and data block) is marked used in
+///   the bitmap; used blocks nothing reaches are leaks.
+/// - No block is reached twice; every pointer is inside the volume.
+/// - An entry's blocks used is what it reaches; its eof fits its storage
+///   type; a folder's eof is its chain's (a chain one block longer is
+///   tolerated: link first, then the parent's eof, #5.5).
+/// - file_count is at least the active entries (one above is tolerated:
+///   the count rises before the entry, #8).
+/// - Directory chains' prev and next agree, headers say 39-byte entries,
+///   13 a block, and a folder's header names its parent's block and
+///   entry.
+/// - A name map (PYNAMES, version 1) names only entries there, and no
+///   Python or ProDOS name twice; an entry it doesn't list is tolerated
+///   (a cut between a create and its line, #2.4).
+pub fn check(img: &[u8]) -> Report {
+    let mut c = Checker { img, r: Report::default(), owner: Vec::new(), total: 0 };
+    c.run();
+    c.r
+}
+
+struct Checker<'a> {
+    img: &'a [u8],
+    r: Report,
+    /// Who reached each block (None: nobody yet).
+    owner: Vec<Option<String>>,
+    total: usize,
+}
+
+impl Checker<'_> {
+    fn byte(&self, k: usize, off: usize) -> u8 {
+        self.img.get(k * BLOCK + off).copied().unwrap_or(0)
+    }
+
+    fn word(&self, k: usize, off: usize) -> usize {
+        self.byte(k, off) as usize | (self.byte(k, off + 1) as usize) << 8
+    }
+
+    fn err(&mut self, m: String) {
+        self.r.errors.push(m);
+    }
+
+    /// Mark block `k` reached by `who`: false (and an error) when it is
+    /// past the disk or was reached already.
+    fn reach(&mut self, k: usize, who: &str) -> bool {
+        if k == 0 || k >= self.total {
+            self.err(format!("{who}: block {k} is past the disk ({} blocks) or 0", self.total));
+            return false;
+        }
+        if let Some(o) = &self.owner[k] {
+            let o = o.clone();
+            self.err(format!("block {k} reached twice: by {o} and by {who}"));
+            return false;
+        }
+        self.owner[k] = Some(who.to_string());
+        true
+    }
+
+    fn run(&mut self) {
+        if self.img.len() % BLOCK != 0 || self.img.len() < 8 * BLOCK {
+            self.err(format!("the image is {} bytes: not a ProDOS volume", self.img.len()));
+            return;
+        }
+        let blocks = self.img.len() / BLOCK;
+        let h = 4;
+        if self.byte(VOL_KEY, h) >> 4 != 0xF {
+            self.err("block 2 holds no volume directory header".into());
+            return;
+        }
+        self.total = self.word(VOL_KEY, h + 0x25);
+        if self.total != blocks {
+            self.err(format!("the header says {} blocks, the image has {blocks}", self.total));
+            if self.total > blocks || self.total < 8 {
+                return;
+            }
+        }
+        self.owner = vec![None; self.total];
+        for k in [0, 1] {
+            self.owner[k] = Some("the boot blocks".into());
+        }
+        let map = self.word(VOL_KEY, h + 0x23);
+        let nmap = self.total.div_ceil(4096);
+        for k in map..map + nmap {
+            self.reach(k, "the bitmap");
+        }
+        self.dir(VOL_KEY, "/", None);
+        if map + nmap > self.total {
+            return;
+        }
+        for k in 0..self.total {
+            let free = self.byte(map + k / 4096, (k % 4096) / 8) & (0x80 >> (k % 8)) != 0;
+            match (&self.owner[k], free) {
+                (Some(o), true) => {
+                    let o = o.clone();
+                    self.err(format!("block {k} is reached (by {o}) but marked free"));
+                }
+                (None, false) => self.r.leaks.push(k),
+                _ => {}
+            }
+        }
+    }
+
+    /// A directory whose key block is `key`, at Python-ish path `path`;
+    /// `parent`: (its entry's block, entry number, its entry's eof and
+    /// blocks used) for a folder. Its chain's length.
+    fn dir(&mut self, key: usize, path: &str, parent: Option<(usize, usize)>) -> usize {
+        let mut blk = key;
+        let mut prev = 0;
+        let mut chain = Vec::new();
+        let mut active = 0usize;
+        let mut names: Vec<(String, u8, usize)> = Vec::new(); // (ProDOS name, storage, key)
+        let mut subdirs = Vec::new();
+        let mut map_entry = None;
+        while blk != 0 {
+            if chain.len() >= MAX_DIR_BLOCKS {
+                self.err(format!("{path}: its chain runs past {MAX_DIR_BLOCKS} blocks"));
+                break;
+            }
+            if !self.reach(blk, &format!("folder {path}")) {
+                break;
+            }
+            if self.word(blk, 0) != prev {
+                self.err(format!("{path}: block {blk}'s prev link is {}, not {prev}", self.word(blk, 0)));
+            }
+            chain.push(blk);
+            for slot in 0..PER_BLOCK {
+                let off = 4 + slot * ENTRY_LEN;
+                if blk == key && slot == 0 {
+                    continue;
+                }
+                let st = self.byte(blk, off) >> 4;
+                if st == 0 {
+                    continue;
+                }
+                active += 1;
+                let len = (self.byte(blk, off) & 15) as usize;
+                let name: String = (0..len).map(|i| self.byte(blk, off + 1 + i) as char).collect();
+                let ekey = self.word(blk, off + 0x11);
+                let used = self.word(blk, off + 0x13);
+                let eof = self.word(blk, off + 0x15) | (self.byte(blk, off + 0x17) as usize) << 16;
+                let who = format!("{}{name}", if path == "/" { "/".to_string() } else { format!("{path}/") });
+                names.push((name.clone(), st, ekey));
+                if name == INDEX_NAME && matches!(st, 1..=3) {
+                    map_entry = Some(Entry { name: name.clone(), storage: st, file_type: self.byte(blk, off + 0x10), key: ekey, blocks_used: used, eof });
+                }
+                match st {
+                    1..=3 => self.file(&who, st, ekey, used, eof),
+                    5 => self.extended(&who, ekey, used),
+                    0xD => subdirs.push((who, ekey, used, eof, blk, slot + 1)),
+                    _ => self.err(format!("{who}: storage type {st:X} isn't a file's or a folder's")),
+                }
+            }
+            prev = blk;
+            blk = self.word(blk, 2);
+        }
+        // The header.
+        let hst = self.byte(key, 4) >> 4;
+        let want = if parent.is_none() { 0xF } else { 0xE };
+        if hst != want {
+            self.err(format!("{path}: its header's storage type is {hst:X}, not {want:X}"));
+        }
+        if self.byte(key, 4 + 0x1F) as usize != ENTRY_LEN {
+            self.err(format!("{path}: its header's entry length is {}, not {ENTRY_LEN}", self.byte(key, 4 + 0x1F)));
+        }
+        if self.byte(key, 4 + 0x20) as usize != PER_BLOCK {
+            self.err(format!("{path}: its header's entries per block is {}, not {PER_BLOCK}", self.byte(key, 4 + 0x20)));
+        }
+        let count = self.word(key, 4 + 0x21);
+        if count < active {
+            self.err(format!("{path}: file_count {count} is below its {active} entries"));
+        } else if count > active {
+            self.r.tolerated.push(format!("{path}: file_count {count} is above its {active} entries"));
+        }
+        if let Some((pb, pe)) = parent {
+            if self.word(key, 4 + 0x23) != pb || self.byte(key, 4 + 0x25) as usize != pe || self.byte(key, 4 + 0x26) as usize != ENTRY_LEN {
+                self.err(format!("{path}: its header's parent is block {} entry {}, not block {pb} entry {pe}", self.word(key, 4 + 0x23), self.byte(key, 4 + 0x25)));
+            }
+        } else if chain.len() != VOL_BLOCKS {
+            self.err(format!("the volume directory is {} blocks, not {VOL_BLOCKS}", chain.len()));
+        }
+        // Its name map.
+        if let Some(e) = map_entry {
+            self.names(path, &e, &names);
+        }
+        for (who, k, used, eof, eb, en) in subdirs {
+            let n = self.dir(k, &who, Some((eb, en)));
+            // The entry's eof and blocks used are one write, after the
+            // chain's link (#5.5): both one block behind is a cut there.
+            if used + 1 == n && eof + BLOCK == n * BLOCK {
+                self.r.tolerated.push(format!("{who}: eof {eof} and blocks used {used} are one block behind its chain of {n}"));
+            } else if used != n || eof != n * BLOCK {
+                self.err(format!("{who}: eof {eof} and blocks used {used}, but its chain is {n} blocks"));
+            }
+        }
+        chain.len()
+    }
+
+    /// A pointer list of an index block (256 pointers, lo then hi).
+    fn ptrs(&self, k: usize) -> Vec<usize> {
+        (0..256).map(|i| self.byte(k, i) as usize | (self.byte(k, 256 + i) as usize) << 8).collect()
+    }
+
+    fn file(&mut self, who: &str, st: u8, key: usize, used: usize, eof: usize) {
+        let cap = match st { 1 => BLOCK, 2 => 256 * BLOCK, _ => 128 * 256 * BLOCK };
+        if eof > cap {
+            self.err(format!("{who}: eof {eof} is past what storage type {st} holds ({cap})"));
+        }
+        let mut n = 0;
+        if !self.reach(key, who) {
+            return;
+        }
+        n += 1;
+        match st {
+            2 => {
+                for p in self.ptrs(key) {
+                    if p != 0 && self.reach(p, who) { n += 1; }
+                }
+            }
+            3 => {
+                for (j, ix) in self.ptrs(key).into_iter().enumerate() {
+                    if ix == 0 { continue; }
+                    if j >= 128 {
+                        self.err(format!("{who}: its master block points past 128 index blocks"));
+                        continue;
+                    }
+                    if !self.reach(ix, who) { continue; }
+                    n += 1;
+                    for p in self.ptrs(ix) {
+                        if p != 0 && self.reach(p, who) { n += 1; }
+                    }
+                }
+            }
+            _ => {}
+        }
+        if n != used {
+            self.err(format!("{who}: blocks used {used}, but it reaches {n}"));
+        }
+    }
+
+    /// A GS/OS extended file: its key block holds the data and resource
+    /// forks' mini-entries (storage type, key, blocks used, eof).
+    fn extended(&mut self, who: &str, key: usize, used: usize) {
+        if !self.reach(key, who) {
+            return;
+        }
+        let mut n = 1;
+        for (fork, off) in [("data", 0usize), ("resource", 0x100)] {
+            let st = self.byte(key, off);
+            let fk = self.word(key, off + 1);
+            let fu = self.word(key, off + 3);
+            let feof = self.word(key, off + 5) | (self.byte(key, off + 7) as usize) << 16;
+            if st == 0 { continue; }
+            let before = self.r.errors.len();
+            self.file(&format!("{who} ({fork} fork)"), st, fk, fu, feof);
+            if self.r.errors.len() == before { n += fu; }
+        }
+        if n != used {
+            self.err(format!("{who}: blocks used {used}, its forks and key {n}"));
+        }
+    }
+
+    fn names(&mut self, path: &str, e: &Entry, entries: &[(String, u8, usize)]) {
+        let text = Volume::new(self.img).read(e);
+        let Some(rest) = text.strip_prefix(format!("{INDEX_HEAD}\r").as_bytes()) else {
+            return; // another version, or none: read by the default spelling
+        };
+        let mut pys: Vec<String> = Vec::new();
+        let mut pds: Vec<String> = Vec::new();
+        for line in rest.split(|&b| b == b'\r').filter(|l| !l.is_empty()) {
+            let line = String::from_utf8_lossy(line);
+            let Some((py, pd)) = line.split_once(' ') else {
+                self.err(format!("{path}: name map line {line:?} has no space"));
+                continue;
+            };
+            if pys.iter().any(|p| p == py) {
+                self.err(format!("{path}: the name map lists {py} twice"));
+            }
+            if pds.iter().any(|p| p == pd) {
+                self.err(format!("{path}: the name map lists {pd} twice"));
+            }
+            if !entries.iter().any(|(n, ..)| n == pd) {
+                self.err(format!("{path}: the name map's {py} {pd} names no entry"));
+            }
+            pys.push(py.into());
+            pds.push(pd.into());
+        }
+        for (n, ..) in entries {
+            if n != INDEX_NAME && !pds.contains(n) {
+                self.r.tolerated.push(format!("{path}: {n} isn't in its name map"));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -686,5 +1036,216 @@ mod tests {
         let pent = &img[pb * BLOCK + 4 + (pe - 1) * ENTRY_LEN..];
         assert_eq!(&pent[1..2], b"P");
         assert_eq!(pent[0] >> 4, 0xD);
+    }
+
+    // ---- T7b U7a: check(), the fsck every write pin runs ------------------
+
+    /// A disk with a bit of everything: a nested folder, a seedling, a
+    /// sapling, a tree file (an 800K disk), and a folder of two blocks.
+    fn rich() -> Vec<u8> {
+        let big: Vec<u8> = (0..140_000).map(|i| (i * 7) as u8).collect();
+        let mid: Vec<u8> = (0..3000).map(|i| i as u8).collect();
+        let many: Vec<Node> = (0..20).map(|i| f(&format!("m{i}.py"), "x")).collect();
+        let nodes = vec![
+            f("a.py", "a"), Node::File("big.dat".into(), big), Node::File("mid.txt".into(), mid),
+            Node::Dir("pkg".into(), vec![f("__init__.py", "i"), Node::Dir("deep".into(), vec![f("x.py", "x")])]),
+            Node::Dir("many".into(), many),
+        ];
+        build(&nodes, "RICH", BLOCKS_800K).unwrap()
+    }
+
+    fn entry_at(img: &[u8], path: &str) -> (usize, usize) {
+        // (block, offset) of the entry `path` names
+        let v = Volume::new(img);
+        let parts: Vec<&str> = path.rsplitn(2, '/').collect();
+        let (dir, name) = if parts.len() == 2 { (v.lookup(parts[1]).unwrap().key, parts[0]) } else { (VOL_KEY, parts[0]) };
+        let want = v.lookup(path).unwrap().name;
+        let mut blk = dir;
+        loop {
+            for slot in 0..PER_BLOCK {
+                let off = 4 + slot * ENTRY_LEN;
+                let e = &img[blk * BLOCK + off..];
+                if e[0] >> 4 != 0 && e[0] >> 4 < 0xE && &e[1..1 + (e[0] & 15) as usize] == want.as_bytes() {
+                    return (blk, off);
+                }
+            }
+            blk = img[blk * BLOCK + 2] as usize | (img[blk * BLOCK + 3] as usize) << 8;
+            assert!(blk != 0, "{name}: no entry");
+        }
+    }
+
+    fn set_free(img: &mut [u8], k: usize, free: bool) {
+        let at = 6 * BLOCK + k / 8;
+        if free { img[at] |= 0x80 >> (k % 8) } else { img[at] &= !(0x80 >> (k % 8)) }
+    }
+
+    fn errs(img: &[u8]) -> Vec<String> {
+        check(img).errors
+    }
+
+    fn has(img: &[u8], what: &str) {
+        let e = errs(img);
+        assert!(e.iter().any(|x| x.contains(what)), "want an error with {what:?}, got {e:?}");
+    }
+
+    #[test]
+    fn check_passes_what_build_makes() {
+        for img in [rich(), build(&[f("a.py", "a")], "ONE", BLOCKS_140K).unwrap()] {
+            let r = check(&img);
+            assert_eq!((r.errors.clone(), r.leaks.clone()), (vec![], vec![]), "{r:?}");
+        }
+    }
+
+    #[test]
+    fn check_finds_a_reached_block_marked_free() {
+        let mut img = rich();
+        let k = Volume::new(&img).lookup("mid.txt").unwrap().key;
+        let d0 = img[k * BLOCK] as usize | (img[k * BLOCK + 256] as usize) << 8;
+        set_free(&mut img, d0, true);
+        has(&img, &format!("block {d0}"));
+        has(&img, "free");
+    }
+
+    #[test]
+    fn check_counts_a_leak_without_an_error() {
+        let mut img = rich();
+        let free = (0..BLOCKS_800K).rev().find(|&k| img[6 * BLOCK + k / 8] & (0x80 >> (k % 8)) != 0).unwrap();
+        set_free(&mut img, free, false);
+        let r = check(&img);
+        assert!(r.errors.is_empty(), "{r:?}");
+        assert_eq!(r.leaks, vec![free]);
+    }
+
+    #[test]
+    fn check_finds_a_block_reached_twice() {
+        let mut img = rich();
+        let ka = Volume::new(&img).lookup("a.py").unwrap().key;
+        let (b, off) = entry_at(&img, "pkg/__init__.py");
+        img[b * BLOCK + off + 0x11..b * BLOCK + off + 0x13].copy_from_slice(&(ka as u16).to_le_bytes());
+        has(&img, "twice");
+    }
+
+    #[test]
+    fn check_finds_a_pointer_past_the_disk_without_panicking() {
+        let mut img = rich();
+        let k = Volume::new(&img).lookup("mid.txt").unwrap().key;
+        img[k * BLOCK + 1] = 0x88; // index entry 1: block $1388 = 5000
+        img[k * BLOCK + 257] = 0x13;
+        has(&img, "past the disk");
+        let (b, off) = entry_at(&img, "a.py");
+        img[b * BLOCK + off + 0x11..b * BLOCK + off + 0x13].copy_from_slice(&60000u16.to_le_bytes());
+        has(&img, "past the disk");
+        // garbage: errors, never a panic
+        let junk: Vec<u8> = (0..BLOCKS_140K * BLOCK).map(|i| (i * 131 + i / 512) as u8).collect();
+        assert!(!errs(&junk).is_empty());
+    }
+
+    #[test]
+    fn check_finds_blocks_used_and_eof_that_disagree() {
+        let mut img = rich();
+        let (b, off) = entry_at(&img, "mid.txt");
+        img[b * BLOCK + off + 0x13] = 1;
+        has(&img, "blocks used");
+        let mut img = rich();
+        let (b, off) = entry_at(&img, "a.py");
+        img[b * BLOCK + off + 0x15..b * BLOCK + off + 0x18].copy_from_slice(&[0x58, 0x02, 0]); // 600 in a seedling
+        has(&img, "eof");
+    }
+
+    #[test]
+    fn check_holds_file_count_at_or_above_the_entries() {
+        let mut img = rich();
+        let h = VOL_KEY * BLOCK + 4;
+        let n = img[h + 0x21] as usize | (img[h + 0x22] as usize) << 8;
+        img[h + 0x21..h + 0x23].copy_from_slice(&((n + 1) as u16).to_le_bytes());
+        let r = check(&img);
+        assert!(r.errors.is_empty() && r.tolerated.iter().any(|t| t.contains("file_count")), "{r:?}");
+        img[h + 0x21..h + 0x23].copy_from_slice(&((n - 1) as u16).to_le_bytes());
+        has(&img, "file_count");
+    }
+
+    #[test]
+    fn check_finds_broken_directory_links_and_headers() {
+        let mut img = rich();
+        let key = Volume::new(&img).lookup("many").unwrap().key;
+        let second = img[key * BLOCK + 2] as usize | (img[key * BLOCK + 3] as usize) << 8;
+        assert!(second != 0, "many takes two blocks");
+        img[second * BLOCK] ^= 0x01; // its prev link
+        has(&img, "link");
+        let mut img = rich();
+        img[VOL_KEY * BLOCK + 4 + 0x1F] = 0x28;
+        has(&img, "entry length");
+        let mut img = rich();
+        let key = Volume::new(&img).lookup("pkg").unwrap().key;
+        img[key * BLOCK + 4 + 0x25] ^= 0x03; // the parent entry's number
+        has(&img, "parent");
+    }
+
+    #[test]
+    fn check_tolerates_a_folder_link_ahead_of_its_eof_only() {
+        // #5.5: link first, then the parent's eof. A chain one block past
+        // its entry's eof is tolerated; an eof past its chain is not.
+        let mut img = rich();
+        let (b, off) = entry_at(&img, "many");
+        let e = b * BLOCK + off;
+        img[e + 0x15..e + 0x18].copy_from_slice(&[0x00, 0x02, 0]); // 512: one block of two
+        img[e + 0x13] = 1;
+        let r = check(&img);
+        assert!(r.errors.is_empty() && r.tolerated.iter().any(|t| t.contains("eof")), "{r:?}");
+        img[e + 0x15..e + 0x18].copy_from_slice(&[0x00, 0x06, 0]); // 1536: three
+        img[e + 0x13] = 3;
+        has(&img, "eof");
+    }
+
+    /// The root's name map replaced by `text` (it must fit its block).
+    fn set_map(img: &mut [u8], text: &str) {
+        let (b, off) = (1..PER_BLOCK).map(|slot| (VOL_KEY, 4 + slot * ENTRY_LEN))
+            .find(|&(b, o)| &img[b * BLOCK + o + 1..b * BLOCK + o + 8] == b"PYNAMES").unwrap();
+        let e = b * BLOCK + off;
+        let key = img[e + 0x11] as usize | (img[e + 0x12] as usize) << 8;
+        img[key * BLOCK..key * BLOCK + BLOCK].fill(0);
+        img[key * BLOCK..key * BLOCK + text.len()].copy_from_slice(text.as_bytes());
+        img[e + 0x15..e + 0x17].copy_from_slice(&(text.len() as u16).to_le_bytes());
+    }
+
+    #[test]
+    fn check_holds_pynames_to_the_directory() {
+        // A line naming no entry, a ProDOS name twice, a Python name twice;
+        // an entry the map doesn't list is tolerated (a cut between create
+        // and its line, #2.4).
+        let base = build(&[f("a.py", "a"), f("b.py", "b")], "NM", BLOCKS_140K).unwrap();
+        let with = |text: &str| { let mut img = base.clone(); set_map(&mut img, text); img };
+        let head = format!("{INDEX_HEAD}\r");
+        assert!(errs(&with(&format!("{head}a.py A.PY\rb.py B.PY\r"))).is_empty());
+        has(&with(&format!("{head}a.py A.PY\rb.py B.PY\rc.py C.PY\r")), "no entry");
+        has(&with(&format!("{head}a.py A.PY\rb.py B.PY\rc.py A.PY\r")), "A.PY twice");
+        has(&with(&format!("{head}a.py A.PY\rb.py B.PY\ra.py B.PY\r")), "a.py twice");
+        let r = check(&with(&format!("{head}a.py A.PY\r")));
+        assert!(r.errors.is_empty() && r.tolerated.iter().any(|t| t.contains("B.PY")), "{r:?}");
+    }
+
+    #[test]
+    fn prodos_dates_follow_technical_note_28() {
+        // 2026-10-16 12:34:56 UTC: year 26, month 10, day 16; 12:34.
+        let d = (26u16 << 9 | 10 << 5 | 16).to_le_bytes();
+        assert_eq!(prodos_stamp(1_792_154_096), [d[0], d[1], 34, 12]);
+        let d = (99u16 << 9 | 12 << 5 | 31).to_le_bytes();
+        assert_eq!(prodos_stamp(946_684_740), [d[0], d[1], 59, 23], "1999 is 99");
+        let d = (0u16 << 9 | 2 << 5 | 29).to_le_bytes();
+        assert_eq!(prodos_stamp(951_786_120), [d[0], d[1], 2, 1], "2000-02-29 is year 0");
+        assert_eq!(prodos_stamp(2_208_988_800), [0; 4], "2040: past what ProDOS holds");
+        assert_eq!(prodos_stamp(-1_000_000_000), [0; 4], "1938: before it");
+    }
+
+    #[test]
+    fn build_at_dates_the_volume_and_every_entry() {
+        let st = prodos_stamp(1_792_154_096);
+        let img = build_at(&[f("a.py", "a"), Node::Dir("p".into(), vec![f("b.py", "b")])], "D", BLOCKS_140K, st).unwrap();
+        assert_eq!(&img[VOL_KEY * BLOCK + 4 + 0x18..VOL_KEY * BLOCK + 4 + 0x1C], &st);
+        let (b, off) = entry_at(&img, "p/b.py");
+        assert_eq!(&img[b * BLOCK + off + 0x18..b * BLOCK + off + 0x1C], &st, "created");
+        assert_eq!(&img[b * BLOCK + off + 0x21..b * BLOCK + off + 0x25], &st, "modified");
+        assert!(check(&img).ok());
+        assert_eq!(&build(&[f("a.py", "a")], "D", BLOCKS_140K).unwrap()[VOL_KEY * BLOCK + 4 + 0x18..VOL_KEY * BLOCK + 4 + 0x1C], &[0; 4]);
     }
 }

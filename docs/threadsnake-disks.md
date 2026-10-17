@@ -12,7 +12,9 @@ going up a version.
     honeycrisp-disk FOLDER OUT.po [--800k] [--name VOLUME]
 
 This makes a 140K (5.25") image from a folder, or an 800K (3.5") one,
-with every subdirectory. `.py` files and the usual text files (`.txt`,
+with every subdirectory. The volume and every file are dated with the host's
+clock, in UTC (ProDOS has no time zone): the volume's creation date is
+part of how the ROM tells two disks of one name apart before it writes. `.py` files and the usual text files (`.txt`,
 `.csv`, `.json`, `.md`, `.cfg`, `.ini`, `.dat`) are TXT (`$04`); the
 rest are BIN (`$06`). Files and directories whose names start with `.`,
 and `__pycache__`, are left out.

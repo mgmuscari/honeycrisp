@@ -59,6 +59,7 @@ rom_files!(
     "threadsnake/prodos.s",
     "threadsnake/iigs.s",
     "threadsnake/sony.s",
+    "threadsnake/pdwrite.s",
 );
 
 /// `SOURCE` line number (1-based) -> "file:line".
@@ -4473,5 +4474,123 @@ mod tests {
             sn(&mut r, "pd_done_l", 0);
             assert!(r.m.sys.iwm.nibbles_written > 0);
         }
+    }
+
+    // ---- T7b U7a: the volume bitmap (pw_alloc, pw_free) -------------------
+
+    /// pw_alloc(n) on unit `unit`: (A, carry, the blocks it gave).
+    fn pw_alloc(r: &mut crate::threadsnake::Repl, unit: u8, n: u16) -> (u16, bool, Vec<usize>) {
+        crate::cpu::Bus::write(&mut r.m.sys, sym("pd_unit"), unit);
+        crate::cpu::Bus::write(&mut r.m.sys, sym("pd_unit") + 1, 0);
+        let (a, c) = sn(r, "pw_alloc_l", n);
+        let at = sym("pw_new");
+        let got = (0..n as u32).map(|i| {
+            crate::cpu::Bus::read(&mut r.m.sys, at + 2 * i) as usize | (crate::cpu::Bus::read(&mut r.m.sys, at + 2 * i + 1) as usize) << 8
+        }).collect();
+        (a, c, if c { vec![] } else { got })
+    }
+
+    /// pw_free of `blocks` (put in pw_new) on unit `unit`: (A, carry).
+    fn pw_free(r: &mut crate::threadsnake::Repl, unit: u8, blocks: &[usize]) -> (u16, bool) {
+        crate::cpu::Bus::write(&mut r.m.sys, sym("pd_unit"), unit);
+        crate::cpu::Bus::write(&mut r.m.sys, sym("pd_unit") + 1, 0);
+        for (i, &b) in blocks.iter().enumerate() {
+            crate::cpu::Bus::write(&mut r.m.sys, sym("pw_new") + 2 * i as u32, b as u8);
+            crate::cpu::Bus::write(&mut r.m.sys, sym("pw_new") + 2 * i as u32 + 1, (b >> 8) as u8);
+        }
+        sn(r, "pw_free_l", blocks.len() as u16)
+    }
+
+    /// The first `n` free blocks in `img`'s bitmap, as ProDOS counts them.
+    fn first_free(img: &[u8], n: usize) -> Vec<usize> {
+        let total = img.len() / 512;
+        (0..total).filter(|&k| img[6 * 512 + k / 8] & (0x80 >> (k % 8)) != 0).take(n).collect()
+    }
+
+    fn two_volumes() -> (crate::threadsnake::Repl, [Vec<u8>; 2]) {
+        use crate::prodos::{build, Node, BLOCKS_140K, BLOCKS_800K};
+        let five = build(&[Node::File("a.py".into(), b"a = 1\n".to_vec())], "FIVE", BLOCKS_140K).unwrap();
+        let three = build(&[Node::File("b.py".into(), vec![b'b'; 3000])], "THREE", BLOCKS_800K).unwrap();
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.insert_disk_at(0, &five).unwrap();
+        r.insert_disk_at(0, &three).unwrap();
+        (r, [five, three])
+    }
+
+    #[test]
+    fn pw_alloc_marks_blocks_used_first_and_pw_free_gives_them_back() {
+        // R1: a block is marked used before anything points at it; check()
+        // then calls it a leak, never an error. Freed again, the image is
+        // as it was.
+        let (mut r, origs) = two_volumes();
+        sn(&mut r, "pd_begin_l", 0);
+        for unit in [0u8, 1] {
+            let o = &origs[unit as usize];
+            let want = first_free(o, 5);
+            let (a, c, got) = pw_alloc(&mut r, unit, 5);
+            assert_eq!((a, c), (0, false), "unit {unit}");
+            assert_eq!(got, want, "first fit");
+            let img = image_of(&mut r, unit);
+            let rep = crate::prodos::check(&img);
+            assert!(rep.ok(), "{rep:?}");
+            assert_eq!(rep.leaks, want, "allocated, reached by nothing: leaks");
+            let changed: Vec<usize> = (0..img.len() / 512).filter(|&k| img[k * 512..k * 512 + 512] != o[k * 512..k * 512 + 512]).collect();
+            assert_eq!(changed, vec![6], "the bitmap alone written");
+            assert_eq!(pw_free(&mut r, unit, &got), (0, false));
+            assert!(image_of(&mut r, unit) == *o, "unit {unit}: freed, the image as it was");
+        }
+        sn(&mut r, "pd_done_l", 0);
+    }
+
+    #[test]
+    fn pw_alloc_refuses_what_it_cant_give_and_writes_nothing() {
+        let (mut r, origs) = two_volumes();
+        sn(&mut r, "pd_begin_l", 0);
+        // More than are free: $48, nothing written.
+        let free = first_free(&origs[0], 1000).len() as u16;
+        assert!(free < 280);
+        // (one call takes at most PW_NMAX; fill the disk first)
+        let mut left = free;
+        let nmax = sym("PW_NMAX") as u16;
+        while left > 0 {
+            let n = left.min(nmax);
+            assert_eq!(pw_alloc(&mut r, 0, n).0, 0);
+            left -= n;
+        }
+        let full = image_of(&mut r, 0);
+        assert_eq!(pw_alloc(&mut r, 0, 1).0, 0x48, "the disk full");
+        assert!(image_of(&mut r, 0) == full, "nothing written");
+        assert_eq!(pw_alloc(&mut r, 0, nmax + 1).0, 0x53, "past what one call takes: a bad parameter");
+        assert_eq!(pw_alloc(&mut r, 0, 0).0, 0x53);
+        sn(&mut r, "pd_done_l", 0);
+        // A bitmap that can't be (the volume directory's block 3 free, or a
+        // free bit past the volume's end): $5A, nothing written.
+        let mut bad = origs[1].clone();
+        bad[6 * 512] |= 0x10; // block 3
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.insert_disk_at(0, &bad).unwrap();
+        sn(&mut r, "pd_begin_l", 0);
+        assert_eq!(pw_alloc(&mut r, 1, 1).0, 0x5A);
+        assert_eq!(pw_free(&mut r, 1, &[3]).0, 0x5A, "freeing the volume's own block: refused");
+        assert_eq!(pw_free(&mut r, 1, &[1600]).0, 0x5A, "past the volume");
+        sn(&mut r, "pd_done_l", 0);
+        assert_eq!(r.disks_unchanged(), Ok(()));
+        // A header that isn't the drive's size: refused.
+        let mut small = origs[1].clone();
+        small[2 * 512 + 4 + 0x25] = 0x18; // 280 ($0118), a 5.25"'s, in an 800K
+        small[2 * 512 + 4 + 0x26] = 0x01;
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.insert_disk_at(0, &small).unwrap();
+        sn(&mut r, "pd_begin_l", 0);
+        assert_eq!(pw_alloc(&mut r, 1, 1).0, 0x5A);
+        sn(&mut r, "pd_done_l", 0);
+        assert_eq!(r.disks_unchanged(), Ok(()));
+        // Write-protected: $2B, nothing written.
+        let (mut r, _) = two_volumes();
+        r.m.sys.iwm.disks[0].as_mut().unwrap().write_protect = true;
+        sn(&mut r, "pd_begin_l", 0);
+        assert_eq!(pw_alloc(&mut r, 0, 1).0, 0x2B);
+        sn(&mut r, "pd_done_l", 0);
+        assert_eq!(r.m.sys.iwm.nibbles_written, 0);
     }
 }

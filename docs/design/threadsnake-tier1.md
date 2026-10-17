@@ -4627,6 +4627,36 @@ image with `src/prodos.rs`.
   Apple's 10-bit pattern (FF 3F CF F3 FC FF) to resync after a written
   sector. Read a track at a time stays open (#9: deferred).
 
+**U7a, as built (mailbox #17, #18).**
+- **`prodos::check`** is the fsck every later write pin runs. It is
+  independent of the lenient reader, and it gives errors, leaks and
+  tolerated states. Its rules:
+  - reachable ⊆ used; no block reached twice; every pointer inside the
+    volume;
+  - blocks used and eof agree with what an entry reaches; a folder's eof
+    and blocks used may lag its chain by one block together (link
+    first, #5.5);
+  - file_count >= active, one over tolerated (#8);
+  - chain links, header fields and parent pointers;
+  - PYNAMES lines name entries, no name twice, an unlisted entry
+    tolerated.
+
+  There is one planted corruption per rule, and garbage never panics.
+- **honeycrisp-disk dates its disks:** the volume and every entry, from
+  the host's clock in UTC (`prodos_stamp`, TN #28's years 1940-2039).
+  `build` stays undated, so test images stay byte-stable.
+- **ROM** (`pdwrite.s`, new, bank $FF after sony.s):
+  - `pw_alloc(n)` takes the first n free blocks after the bitmap, marks
+    them used and writes the bitmap through pd_wblk (R1: allocate
+    first);
+  - `pw_free` checks every block before touching any.
+  - Both refuse, writing nothing: a header that isn't the drive's
+    (storage $F, total 280 or 1,600, bitmap from block 3), a bitmap
+    with a free bit for the boot blocks, the volume directory or the
+    bitmap itself ($5A), a full disk ($48), a bad count ($53), and a
+    protected disk ($2B).
+  - State at $03:3800-$03:3FFF.
+
 **Estimate:** T7a has 6 units, about 4-6 hours of team time. T7b has 6
 units plus the audit, about 8-12 hours. The risks are the write
 protocol's timing on the emulator, crash ordering, and the cache's
