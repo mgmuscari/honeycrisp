@@ -3821,6 +3821,60 @@ mod tests {
         assert_ne!(crate::tscache::crc32(&img2.bytes), id);
     }
 
+    /// #91, #92: every call or jump in verify.s lands in verify.s. Its DP
+    /// restore is safe only because nothing it reaches allocates (the
+    /// heap's hp_ptr is in that range), and its DBR = $04 only because
+    /// nothing it reaches expects $FE's. The flagged lines.
+    fn verify_isolation(files: &[(&str, &str)]) -> Vec<String> {
+        let text = files.iter().find(|(n, _)| *n == "threadsnake/verify.s").unwrap().1;
+        let code = |raw: &str| raw.split(';').next().unwrap().trim().to_string();
+        let mut defined = std::collections::BTreeSet::new();
+        for raw in text.lines() {
+            let c = code(raw);
+            if let Some((l, _)) = c.split_once(':').filter(|(l, _)| !l.contains(' ') && !l.is_empty() && !l.starts_with('@')) {
+                defined.insert(l.to_string());
+            }
+        }
+        let mut bad = Vec::new();
+        for (n, raw) in text.lines().enumerate() {
+            let mut c = code(raw);
+            if let Some((l, rest)) = c.clone().split_once(':').filter(|(l, _)| !l.contains(' ') && !l.is_empty()) {
+                if !["f", "a", "z"].contains(&l) {
+                    c = rest.trim().to_string();
+                }
+            }
+            let (mn, op) = c.split_once(char::is_whitespace).map_or((c.as_str(), ""), |(m, o)| (m, o.trim()));
+            if !["jsr", "jsl", "jmp", "jml", "brl"].contains(&mn.to_ascii_lowercase().as_str()) {
+                continue;
+            }
+            let target: String = op.trim_start_matches(['(', '[']).trim_start_matches("f:").chars().take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_' || *ch == '@').collect();
+            if !target.starts_with('@') && !defined.contains(&target) {
+                bad.push(format!("verify.s:{}: {}  (lands outside verify.s)", n + 1, raw.trim()));
+            }
+        }
+        bad
+    }
+
+    #[test]
+    fn verify_s_calls_only_itself() {
+        let bad = verify_isolation(FILES);
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    /// The lint bites: a call to an allocator, a jump to $FE's code.
+    #[test]
+    fn a_call_out_of_verify_s_is_flagged() {
+        for add in ["        jsl ts_alloc_l\n", "        jsr gc_hold\n", "        jmp (vm_ops,x)\n", "        jml ts_raise_l\n"] {
+            let files: Vec<(&str, String)> = FILES.iter().map(|(n, t)| {
+                let t = if *n == "threadsnake/verify.s" { t.replacen("        inc tv_runs\n", &format!("        inc tv_runs\n{add}"), 1) } else { t.to_string() };
+                (*n, t)
+            }).collect();
+            let refs: Vec<(&str, &str)> = files.iter().map(|(n, t)| (*n, t.as_str())).collect();
+            let bad = verify_isolation(&refs);
+            assert_eq!(bad.len(), 1, "{add:?}: {bad:?}");
+        }
+    }
+
     /// #93.1: `f:` on a bank-4 work-area offset, in verify.s or cache.s,
     /// is flagged (it reads bank 0).
     #[test]

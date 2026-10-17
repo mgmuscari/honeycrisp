@@ -4161,6 +4161,10 @@ files. The exception is the ImportError path, which the oracle can see.
   Tier 2 will ship a runtime on a disk, so programs can run on a stock-ROM
   IIgs. That makes every byte T7 writes a public format: valid ProDOS that
   ProDOS 8 and GS/OS read without complaint.
+- **Revised (Maddy, 2026-10-17, #99): programs are saved as source only.**
+  The compiled cache below was built (U10c) and measured about twice as
+  slow to import as compiling the source, so it isn't shipped; its
+  verifier and format stay as primitives (U10a, U10b). As first decided:
 - **Programs are saved as source, with a compiled cache beside it**
   ("both"):
   - The source `.py` is the record.
@@ -4545,7 +4549,7 @@ track the drives. Before, every re-read of a 3.5" name appended another
 | U7 | the ProDOS write layer: the volume bitmap (allocate and free), create a file entry, seedling to sapling to tree growth, eof, the ProDOS date and time from the battery clock, a directory that grows a block, and PYNAMES kept in step | an image the host's ProDOS reader (`src/prodos.rs`) and a GS/OS boot both accept, file for file |
 | U8 | `open(path, 'w' / 'a')`, `write`, `flush`, `close`, `with`; ProDOS type TXT for `.py` and data files | oracle programs that write, then read back |
 | U9 | `save(name)` at the REPL: the program buffer to `NAME.PY` | a save, a reset, then `import` and `run` |
-| U10 | the compiled cache: its format (header, the names it uses as strings, the constants and code objects, relinked at load), written on import beside the source, and validated on load (any mismatch compiles the source) | a cache used; a stale, truncated, corrupt or crafted cache ignored, with the same output |
+| U10 | the compiled cache: its format (header, the names it uses as strings, the constants and code objects, relinked at load), written on import beside the source, and validated on load (any mismatch compiles the source) | a cache used; a stale, truncated, corrupt or crafted cache ignored, with the same output (built, measured slower, not shipped: U10c below) |
 | U11 | milestone: write a program on the machine, `save()` it, reset, load it from the cache; torture; then `/audit` | the whole cycle, on both drives |
 
 **Crash consistency is part of the format.** Every operation orders its
@@ -4561,7 +4565,8 @@ never leave a file pointing at a free block. U7 pins it by cutting
 power at every write of a create and of an append, then reading the
 image with `src/prodos.rs`.
 
-**The cache's rules:**
+**The cache's rules** (built, measured slower, not shipped: U10c; the
+verifier and format they describe are U10a's and U10b's primitives):
 - It is never a trust boundary. A crafted cache can hold any bytecode,
   so the loader checks its structure (counts, offsets and name indices
   in range, jump targets inside the code) before running any of it.
@@ -5137,6 +5142,46 @@ trip. Nothing touches a disk yet; that's U10c.
   reference forward, and a name operand past the names. The host's
   reader refuses the structural ones too.
 - **Size:** cache.s is 3,412 bytes; $FF has 10.2 KB left.
+
+**U10c: the cache on the disk, built, measured slower, not shipped (#96-#99).**
+- **As built** (kept on branch `t7b-u10c-cache-unshipped`, 90264dd):
+  - save() wrote PYCACHE/<the source's ProDOS name> (type $F1) after the
+    source, making the folder with a new `pw_mkdir` (#8's order, a cut at
+    every write leaving it absent or whole);
+  - import loaded the image through cc_load and the verifier, all inside
+    the prelude's `try/except`, so no cache failure ever became the
+    program's error;
+  - sys.dont_write_bytecode and sys.use_cache;
+  - its 8 pins passed on both drives and under torture.
+- **Measured, every import from a cache was about twice as slow as
+  compiling the source,** at every size and on both drives (frames to
+  `import m`, cache against compile):
+
+  | source  | 5.25"       | 3.5"        |
+  |---------|-------------|-------------|
+  | 1 KB    | 569 / 331   | 543 / 396   |
+  | 4 KB    | 946 / 518   | 803 / 539   |
+  | 12.5 KB | 1985 / 990  | 1488 / 878  |
+
+  The compiler is cheap here: about 2 M cycles for 12.5 KB. The image is
+  2.2× the source, and reading it took 16 M cycles on the 5.25". Building
+  its objects took 7 M, more than three compiles. No tuning of the load
+  closes that gap.
+- **Ruled (Maddy, #99): source only.** T7b saves and imports source; no
+  cache is written or read.
+- **U10a, U10b and U10b-1 stay as primitives, not wired into any product
+  path.** They are the verifier, the image format with cc_save and
+  cc_load, and the import natives' checks; only test switches reach them
+  (TSF_VERIFY, TSF_ROUNDTRIP).
+  - They stay pinned: the corpus and its mutants through both verifiers,
+    the round trip, the planted images.
+  - A cache can return in Tier 2, where the trade differs (stock ROMs
+    may not carry the compiler), when a measurement says it pays.
+- **Kept from U10c:** #92's lint. Every jsr, jsl, jmp, jml and brl in
+  verify.s lands in verify.s. Its DP restore is safe only because
+  nothing it reaches allocates, and its DBR of $04 only because nothing
+  it reaches expects $FE's. Self-mutation pins show it catches a call
+  out (an allocator, $FE code, a jump table, a long raise).
 
 **Estimate:** T7a has 6 units, about 4-6 hours of team time. T7b has 6
 units plus the audit, about 8-12 hours. The risks are the write
