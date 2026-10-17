@@ -85,6 +85,7 @@ PD_BUF_L = $006C00          ; (bridge.s PD_BUF, long)
         LONG pd_done_l, pd_done
         LONG pd_begin_l, pd_begin
         LONG pd_blk_l, pd_blk
+        LONG pd_wblk_l, pd_wblk
         LONG vt_need_l, vt_need
         LONG vt_reset_l, vt_reset
         LONG vt_sync1_l, vt_sync1
@@ -659,6 +660,134 @@ pd_blk:
 @e35:   ply
         plx
         brl @err
+
+; pd_wblk (T7b U6): PD_BUF to block A of unit pd_unit, then read back
+; from the drive and compared. The block is kept (pd_wsav) and the
+; session's one-block cache forgets PD_BUF first; write-protect is read
+; before any seek or store; unit 0 through the bridge's wrblk, units 1
+; and 2 through sony.s's sn_wrts, one drive session at a time as
+; pd_blk's. Then pd_blk reads the block (the cache forgotten: from the
+; drive), and it must equal the block kept. KILL and Ctrl-C (vm_poll)
+; get in while the drive spins up, seeks or recalibrates, never once a
+; block's first store is made (pd_wpt; the 3.5" writes a block in one
+; store session), so a stop never leaves half a block written. A 3.5"
+; write wants 2.8 MHz: at 1 MHz ($C036) it is $27, nothing written.
+; A = 0, carry clear: written; PD_BUF holds it and the cache names it
+; (T7a's carry: a block written, then read, is what was written).
+; Carry set, A = ProDOS's error, the cache naming nothing and PD_BUF the
+; block meant: $2B write-protected (nothing written), $2D a block past
+; the disk, $28 no disk, $27 I/O (its sector not found, the write cut
+; short, or the read-back not what was written).
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+pd_wblk:
+        pha                     ; (1,s: the block)
+        M8
+        lda #$FF                ; (PD_BUF is no longer a block read)
+        sta f:pd_cunit
+        M16
+        ldx #$01FE
+@sv:    lda f:PD_BUF_L,x
+        sta f:pd_wsav,x
+        dex
+        dex
+        bpl @sv
+        lda f:pd_unit
+        and #$00FF
+        beq @w0
+        brl @w35
+@w0:    jsr sn_close            ; (a 3.5" session: ended)
+@w0l:   lda 1,s
+        jsl BR_WRBLK
+        and #$00FF
+        cmp #PD_BUSY
+        bne @w0d
+        lda f:pd_wpt            ; (a store made: no poll until the block's
+        and #$00FF              ; end)
+        bne @w0l
+        jsl vm_poll_l
+        bra @w0l
+@w0d:   cmp #$0000
+        beq @back
+        brl @err
+@w35:   lda 1,s                 ; a 3.5" drive: 1,600 blocks
+        cmp #SN_BLOCKS
+        bcc @fast
+        lda #$002D
+        brl @err
+@fast:  lda f:$00C036           ; at 2.8 MHz ($C036 bit 7), or refused: a
+        and #$0080              ; slow write begins too late after its
+        bne @in                 ; address field and can't keep the
+        lda #$0027              ; handshake (sony.s sn_wfld)
+        brl @err
+@in:    lda f:pd_on             ; (a 5.25" session: ended)
+        and #$00FF
+        cmp #PD_ON
+        bne @open
+        jsl BR_PDOFF
+@open:  lda f:pd_unit
+        and #$00FF
+        dec a
+        jsr sn_open
+        bcc @wp
+        cmp #$0001
+        bne @e35
+        jsl vm_poll_l
+        bra @open
+@wp:    lda #SN_CSTIN           ; no disk: $28
+        jsr sn_stat
+        beq @disk
+        lda #$0028
+        bra @e35
+@disk:  lda #SN_WRTPRT          ; protected (low): $2B, before the seek
+        jsr sn_stat
+        bne @map
+        lda #$002B
+        bra @e35
+@map:   lda 1,s
+        jsr sn_map
+        pha                     ; (1,s: the request; 3,s: the block)
+@r35:   lda 1,s
+        jsr sn_wrts
+        bcc @ok35
+        cmp #$0001              ; (busy: a seek's yield, or the retry)
+        bne @f35
+        jsl vm_poll_l
+        bra @r35
+@f35:   ply
+@e35:   brl @err
+@ok35:  ply
+@back:  lda 1,s                 ; read back, from the drive (the cache
+        jsr pd_blk              ; forgot PD_BUF above)
+        bcc @cmp
+        lda f:pd_ferr
+        bra @err
+@cmp:   ldx #$01FE
+@c:     lda f:PD_BUF_L,x
+        cmp f:pd_wsav,x
+        bne @diff
+        dex
+        dex
+        bpl @c
+        pla
+        lda #$0000
+        clc
+        rts
+@diff:  lda #$0027
+@err:   sta f:pd_ferr           ; (A: the error)
+        M8
+        lda #$FF                ; (the cache names nothing)
+        sta f:pd_cunit
+        M16
+        ldx #$01FE              ; PD_BUF: the block meant
+@rs:    lda f:pd_wsav,x
+        sta f:PD_BUF_L,x
+        dex
+        dex
+        bpl @rs
+        pla
+        lda f:pd_ferr
+        sec
+        rts
 
 ; Put the file found (pd_est, pd_ekey, pd_eeof: a seedling or a sapling)
 ; at [p0]: carry set and pd_left = its length, with CR LF and a lone CR

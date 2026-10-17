@@ -4570,6 +4570,63 @@ image with `src/prodos.rs`.
   call, by measurement against ProDOS's 15-character names and
   PYNAMES.
 
+**U6, as built (mailbox #4, #5, #9).**
+- **`pd_wblk`** (prodos.s): PD_BUF to a block of the lookup's unit.
+  The block is kept, and the one-block cache forgets PD_BUF. Then:
+  write-protect is checked before any seek, the block is written, and it
+  is read back **from the drive** and compared. Equal: PD_BUF and the
+  cache hold it (T7a's carry). Not equal: $27, PD_BUF is the block
+  meant, and the cache names nothing. Errors: $2B protected (nothing
+  written), $2D past the disk, $28 no disk, $27 I/O.
+- **5.25"** (bridge.s `wrblk`, rdblk's body with a direction):
+  - the same seek, recal, address search, budgets and busy returns;
+  - the address field's checksum and DE AA are taken as they pass
+    (pd_addr), then checked;
+  - the field is written in sync mode, cycle-counted at the motor's
+    1 MHz: 6 syncs of 40 cycles, D5 AA AD, 343 nibbles, DE AA EB FF at 32;
+  - both sectors of a block go in one call, and prodos.s doesn't poll
+    KILL or Ctrl-C after a block's first store (pd_wpt). So a stop never
+    leaves half a block;
+  - a continuation is honoured only for the same block and direction.
+- **3.5"** (sony.s `sn_wrts`, sn_rdts with a direction):
+  - the block is encoded once per request (12 zero tags, as ProDOS
+    writes them; sn_decode's arithmetic run backwards);
+  - the address field is matched raw against the request (`sn_quick`):
+    track, sector and side nibbles, a valid format nibble, its checksum,
+    DE AA. A field the decoding path finds instead is never written,
+    since it is late;
+  - the field is written paced by the handshake, bounded, and an
+    underrun is $27;
+  - 3.5" writes need 2.8 MHz: with `$C036` slow it is $27, nothing
+    written.
+- **Measured:**
+  - a write begins 3 nibbles after the address field's AA on the
+    5.25" (the old data mark is 8 in) and 4 on the 3.5" (6 in);
+  - the first build began 9 in on the 3.5", which left the old mark in
+    front of the new one. Its read-back failed, as it should, and the
+    pin now requires one data mark per sector.
+- **The emulator** (iwm.rs, test instruments; behaviour unchanged):
+  - `write_early`, `write_underruns` (async mode) and `write_sessions`;
+  - `write_log` (each store's tick: the 5.25" cadence pin);
+  - `dead_write_head`.
+- **Pins:**
+  - a write on each drive at its edges and boundaries: exactly those
+    blocks change; on every track, every address field byte-identical
+    at its offset, one data mark per sector, and every field decodes;
+    the 5.25" cadence within 4 ticks (mutation: one `nop` fewer fails);
+  - write-protected, past the disk, an empty drive and slow 3.5":
+    nothing tried;
+  - the cache coherent after a write and after a refusal;
+  - a dead write head: $27, from the read-back.
+- **Deviation from #5.2:** "every nibble equals a fresh build" can't hold
+  for any writer, because a rewritten field sits a few nibbles from where
+  the format put it. The pin is #3.2's form, with one data mark per
+  sector added.
+- **Real hardware, unchecked** (the model is byte-level, #3.1): the
+  3.5" syncs are written as byte FFs. A real IWM's reader may want
+  Apple's 10-bit pattern (FF 3F CF F3 FC FF) to resync after a written
+  sector. Read a track at a time stays open (#9: deferred).
+
 **Estimate:** T7a has 6 units, about 4-6 hours of team time. T7b has 6
 units plus the audit, about 8-12 hours. The risks are the write
 protocol's timing on the emulator, crash ordering, and the cache's

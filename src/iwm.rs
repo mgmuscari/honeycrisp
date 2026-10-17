@@ -184,11 +184,28 @@ pub struct Iwm {
     /// Nibbles written to a disk (or tried, onto a protected one): the
     /// read-only readers' promise made testable (Threadsnake T6a U11b).
     pub nibbles_written: u64,
+    /// The write instrument (Threadsnake T7b U6, verifier #3.1). The model
+    /// puts every store on the track; a real IWM in async mode (mode bit
+    /// 1) would lose one made before the handshake's ready (`write_early`:
+    /// it overwrites the latch) and stop at one made after the buffer ran
+    /// dry (`write_underruns`). Counted, never acted on. Kept across /RESET.
+    pub write_early: u64,
+    pub write_underruns: u64,
+    /// Write sessions: Q7 rising with the motor on.
+    pub write_sessions: u64,
+    /// When Some, the tick of every store with the motor on (the 5.25"'s
+    /// sync mode has no handshake: its pins check the cadence).
+    pub write_log: Option<Vec<u64>>,
     /// NOT-FROM-SCHEMATIC, for tests only (off by default): a head
     /// resting between two tracks reads nothing. A real Disk II reads
     /// there marginally, sometimes well and sometimes not at all; this is
     /// the pessimistic end (Threadsnake T6a U11c, lead #45).
     pub silent_half_tracks: bool,
+    /// For tests only (off by default): a drive whose write head is dead.
+    /// Stores are counted and logged but never reach the track, so a
+    /// writer that reads back from the disk sees the old data (Threadsnake
+    /// T7b U6, reviewer #2.8).
+    pub dead_write_head: bool,
     /// When Some, every `DiskEvent` is appended (off by default, as
     /// `System::io_log`). Kept across /RESET, as `nibbles_written` is.
     pub disk_log: Option<Vec<DiskEvent>>,
@@ -201,7 +218,12 @@ impl Iwm {
         let drives35 = std::mem::take(&mut self.drives35);
         let heads = self.half_track;
         let (log, written) = (self.disk_log.take(), self.nibbles_written);
-        *self = Iwm { disks, drives35, half_track: heads, disk_log: log, nibbles_written: written, ..Default::default() };
+        let (early, under, sessions, wlog) = (self.write_early, self.write_underruns, self.write_sessions, self.write_log.take());
+        *self = Iwm {
+            disks, drives35, half_track: heads, disk_log: log, nibbles_written: written,
+            write_early: early, write_underruns: under, write_sessions: sessions, write_log: wlog,
+            ..Default::default()
+        };
     }
 
     fn record(&mut self, e: DiskEvent) {
@@ -315,7 +337,7 @@ impl Iwm {
         } else {
             self.disks[self.drive()].as_ref().is_none_or(|d| d.write_protect)
         };
-        if wp { return; }
+        if wp || self.dead_write_head { return; }
         if self.sel35 {
             let (head, dr) = (self.head as usize, &mut self.drives35[self.drive2 as usize]);
             let t = dr.track;
@@ -383,6 +405,7 @@ impl Iwm {
                     let nt = self.nibble_ticks();
                     self.write_pos = self.cur_track().map_or(0, |t| ((ticks / nt) as usize) % t.len());
                     self.drain_at = ticks + nt;
+                    if self.motor { self.write_sessions += 1; }
                 }
                 self.q7 = on;
             }
@@ -391,6 +414,11 @@ impl Iwm {
             if self.q6 && self.q7 && on {
                 if self.motor {
                     let nt = self.nibble_ticks();
+                    if self.mode & 0x02 != 0 {
+                        if ticks >= self.drain_at { self.write_underruns += 1 }
+                        else if ticks + nt < self.drain_at { self.write_early += 1 }
+                    }
+                    if let Some(l) = &mut self.write_log { l.push(ticks); }
                     self.drain_at = if ticks >= self.drain_at { ticks + nt } else { self.drain_at + nt };
                     self.write_nibble(v)
                 } else {
@@ -545,6 +573,62 @@ mod tests {
         let mut w = fresh();
         w.drives35[0].command(0b110, true);
         assert!(w.unchanged(&both).unwrap_err().contains("no disk"));
+    }
+
+    #[test]
+    fn write_instrument_counts_early_stores_underruns_and_sessions() {
+        // T7b U6 (verifier #3.1): the model writes every store, so the
+        // pins need to see what a real IWM would drop. In async mode a
+        // store before the handshake's ready is early; one after the
+        // buffer ran dry is an underrun. Counted only; behaviour as before.
+        let nt = TICKS_PER_NIBBLE_FAST;
+        let mut w = Iwm::default();
+        w.drives35[0].insert(crate::drive35::Disk35::from_image(&disk35()).unwrap());
+        w.set_diskreg(0x40);
+        w.access(0xC0ED, None, 0);
+        w.access(0xC0EF, Some(0x0F), 0); // the mode, the enable off
+        w.access(0xC0EE, None, 0); // Q7L, Q6L: read mode
+        w.access(0xC0EC, None, 0);
+        w.access(0xC0E9, None, 0); // enable on; the 3.5"'s motor:
+        w.drives35[0].command(0b100, false);
+        w.write_log = Some(Vec::new());
+        // A session paced by the handshake: nothing counted.
+        let mut t = 1000;
+        w.access(0xC0ED, None, t);
+        w.access(0xC0EF, Some(0xFF), t);
+        for _ in 0..20 {
+            loop {
+                t += 40;
+                if w.access(0xC0EC, None, t) & 0x80 != 0 { break; }
+            }
+            w.access(0xC0ED, Some(0x96), t);
+        }
+        assert_eq!((w.write_early, w.write_underruns, w.write_sessions), (0, 0, 1));
+        // Two stores at once: the second before ready.
+        w.access(0xC0ED, Some(0x96), t);
+        assert_eq!((w.write_early, w.write_underruns), (1, 0));
+        // A wait of three nibbles: the buffer ran dry.
+        t += 4 * nt;
+        w.access(0xC0ED, Some(0x96), t);
+        assert_eq!((w.write_early, w.write_underruns), (1, 1));
+        assert_eq!(w.write_log.as_ref().unwrap().len(), 23, "every store's tick");
+        w.access(0xC0EE, None, t); // Q7L: the session's end
+        // Sync mode (the 5.25"'s $04): no handshake, nothing counted.
+        w.set_diskreg(0x00);
+        w.access(0xC0E8, None, t);
+        w.access(0xC0ED, None, t);
+        w.access(0xC0EF, Some(0x04), t);
+        w.access(0xC0EE, None, t);
+        w.access(0xC0EC, None, t);
+        w.disks[0] = Some(Disk525::from_image(&vec![0; 143360], Order::ProDos).unwrap());
+        w.access(0xC0E9, None, t);
+        w.access(0xC0ED, None, t);
+        w.access(0xC0EF, Some(0xFF), t);
+        w.access(0xC0ED, Some(0xFF), t);
+        w.access(0xC0ED, Some(0xFF), t + 100 * nt);
+        assert_eq!((w.write_early, w.write_underruns, w.write_sessions), (1, 1, 2));
+        w.reset();
+        assert_eq!((w.write_early, w.write_underruns, w.write_sessions), (1, 1, 2), "kept across /RESET");
     }
 
     #[test]

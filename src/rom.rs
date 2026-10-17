@@ -4225,4 +4225,253 @@ mod tests {
         all_enabled(&r);
         assert_eq!(r.disks_unchanged(), Ok(()));
     }
+
+    // ---- T7b U6: a block written, and read back (pd_wblk) -----------------
+
+    fn put_buf(r: &mut crate::threadsnake::Repl, data: &[u8]) {
+        for (i, &b) in data.iter().enumerate() {
+            crate::cpu::Bus::write(&mut r.m.sys, 0x00_6C00 + i as u32, b);
+        }
+    }
+
+    fn get_buf(r: &mut crate::threadsnake::Repl) -> Vec<u8> {
+        (0..512).map(|i| crate::cpu::Bus::read(&mut r.m.sys, 0x00_6C00 + i)).collect()
+    }
+
+    /// pd_wblk with the lookup's unit `unit`: (A, carry).
+    fn pd_wblk(r: &mut crate::threadsnake::Repl, unit: u8, block: u16) -> (u16, bool) {
+        crate::cpu::Bus::write(&mut r.m.sys, sym("pd_unit"), unit);
+        crate::cpu::Bus::write(&mut r.m.sys, sym("pd_unit") + 1, 0);
+        sn(r, "pd_wblk_l", block)
+    }
+
+    /// 512 bytes that differ from every block of the test images, with
+    /// the nibble marks' values in them ($D5, $AA, $96, $AD, $DE).
+    fn pattern(seed: u8) -> Vec<u8> {
+        (0..512).map(|i| match i % 97 {
+            0 => 0xD5, 1 => 0xAA, 2 => 0x96, 3 => 0xAD, 4 => 0xDE,
+            _ => (i as u8).wrapping_mul(37) ^ seed ^ (i >> 8) as u8,
+        }).collect()
+    }
+
+    /// The image in unit `unit`'s drive, as the drive's tracks now decode.
+    fn image_of(r: &mut crate::threadsnake::Repl, unit: u8) -> Vec<u8> {
+        match unit {
+            0 => r.m.sys.iwm.disks[0].as_ref().unwrap().to_image(),
+            u => r.m.sys.iwm.drives35[u as usize - 1].disk.as_mut().unwrap().to_image(),
+        }
+    }
+
+    /// The verifier's #3.2, on unit `unit`: its nibble tracks against a
+    /// fresh build of `orig`. Every address field is byte-identical at
+    /// the same offset (through the 5.25"'s DE AA, the 3.5"'s DE AA); a
+    /// byte differs only between an address field's end and the next
+    /// one's start (the gap and the data field a write rewrote); and each
+    /// address field is followed there by exactly one data mark (a write
+    /// begun late leaves the old one in front of its own), whose data
+    /// field decodes (on the 3.5", naming its sector).
+    fn format_intact(r: &mut crate::threadsnake::Repl, unit: u8, orig: &[u8]) {
+        let (now, fresh, span): (Vec<Vec<u8>>, Vec<Vec<u8>>, usize) = match unit {
+            0 => (r.m.sys.iwm.disks[0].as_ref().unwrap().tracks.clone(),
+                  crate::iwm::Disk525::from_image(orig, crate::iwm::Order::ProDos).unwrap().tracks, 13),
+            u => (r.m.sys.iwm.drives35[u as usize - 1].disk.as_ref().unwrap().tracks.clone(),
+                  crate::drive35::Disk35::from_image(orig).unwrap().tracks, 10),
+        };
+        let inv = |n: u8| crate::iwm::GCR62.iter().position(|&g| g == n).map(|p| p as u8);
+        for (t, (tr, fr)) in now.iter().zip(&fresh).enumerate() {
+            assert_eq!(tr.len(), fr.len(), "track {t}: its length");
+            let len = fr.len();
+            let marks: Vec<usize> = (0..len).filter(|&i| fr[i] == 0xD5 && fr[(i + 1) % len] == 0xAA && fr[(i + 2) % len] == 0x96).collect();
+            for (k, &a) in marks.iter().enumerate() {
+                let next = marks[(k + 1) % marks.len()];
+                for j in 0..span {
+                    assert_eq!(tr[(a + j) % len], fr[(a + j) % len], "track {t}: the address field at {a}, byte {j}");
+                }
+                // The region after it, to the next address field (cyclic).
+                let reg: Vec<u8> = (a + span..if next > a { next } else { next + len }).map(|i| tr[i % len]).collect();
+                let marks_here: Vec<usize> = (0..reg.len().saturating_sub(3)).filter(|&i| reg[i..i + 3] == [0xD5, 0xAA, 0xAD]).collect();
+                assert_eq!(marks_here.len(), 1, "track {t}: one data mark after the address field at {a} (an old one left before a new is unreadable)");
+                let at = marks_here[0];
+                if unit == 0 {
+                    assert!(reg.len() >= at + 3 + 343 && crate::iwm::decode_62(&reg[at + 3..at + 3 + 343]).is_some(),
+                        "track {t}: the data field after {a} doesn't decode");
+                } else {
+                    let sec = inv(fr[(a + 4) % len]).unwrap();
+                    assert_eq!(inv(reg[at + 3]), Some(sec), "track {t}: the data field after {a} names its sector");
+                    assert!(reg.len() >= at + 4 + 703 && crate::drive35::decode_sector(&reg[at + 4..at + 4 + 703]).is_some(),
+                        "track {t}: the data field after {a} doesn't decode");
+                }
+            }
+        }
+    }
+
+    /// Unit `unit`'s write sessions, from the IWM's write log: each
+    /// store's tick, split where the gap is past a nibble's 10 times.
+    fn sessions(r: &crate::threadsnake::Repl) -> Vec<Vec<u64>> {
+        let mut out: Vec<Vec<u64>> = Vec::new();
+        for &t in r.m.sys.iwm.write_log.as_deref().unwrap() {
+            match out.last_mut() {
+                Some(s) if t - s.last().unwrap() < 10 * 448 => s.push(t),
+                _ => out.push(vec![t]),
+            }
+        }
+        out
+    }
+
+    /// Three disks: a 140K in slot 6 drive 1, an 800K in each 3.5" drive.
+    fn three_disks() -> (crate::threadsnake::Repl, [Vec<u8>; 3]) {
+        use crate::prodos::{build, Node, BLOCKS_140K};
+        let five = build(&[Node::File("a.txt".into(), b"a\n".to_vec())], "FIVE", BLOCKS_140K).unwrap();
+        let one = img800();
+        let mut two = img800();
+        two.iter_mut().step_by(512).for_each(|b| *b ^= 0x5A);
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.insert_disk_at(0, &five).unwrap();
+        r.insert_disk_at(0, &one).unwrap();
+        r.insert_disk_at(1, &two).unwrap();
+        r.m.sys.iwm.disk_log = Some(Vec::new());
+        r.m.sys.iwm.write_log = Some(Vec::new());
+        (r, [five, one, two])
+    }
+
+    #[test]
+    fn pd_wblk_writes_a_block_and_reads_it_back_on_each_drive() {
+        // U6's RED pin: on each drive, blocks at its edges and a zone's
+        // (3.5") or a track's (5.25") boundary, each written, then the
+        // image holds exactly that change and the tracks keep their format.
+        let (mut r, origs) = three_disks();
+        let mut want = origs.clone();
+        sn(&mut r, "pd_begin_l", 0);
+        let cases: [(u8, u16); 10] = [(0, 0), (0, 7), (0, 8), (0, 279), (1, 0), (1, 23), (1, 384), (1, 1599), (2, 800), (2, 1)];
+        for (k, &(unit, block)) in cases.iter().enumerate() {
+            let data = pattern(k as u8);
+            put_buf(&mut r, &data);
+            assert_eq!(pd_wblk(&mut r, unit, block), (0, false), "unit {unit} block {block}");
+            assert_eq!(get_buf(&mut r), data, "PD_BUF holds the block written");
+            let b = block as usize * 512;
+            want[unit as usize][b..b + 512].copy_from_slice(&data);
+            let now = image_of(&mut r, unit);
+            let changed: Vec<usize> = (0..now.len() / 512).filter(|&i| now[i * 512..i * 512 + 512] != origs[unit as usize][i * 512..i * 512 + 512]).collect();
+            assert!(now == want[unit as usize], "unit {unit}: the image is the writes so far; blocks differing from the original: {changed:?}");
+        }
+        sn(&mut r, "pd_done_l", 0);
+        for unit in 0..3 {
+            let orig = origs[unit as usize].clone();
+            format_intact(&mut r, unit, &orig);
+        }
+        let w = &r.m.sys.iwm;
+        assert_eq!((w.write_early, w.write_underruns), (0, 0), "every 3.5\" store paced by the handshake");
+        assert!(!w.motor_on() && !w.drives35[0].motor_on() && !w.drives35[1].motor_on() && !w.sel35, "every motor off");
+        // The 5.25"'s cadence (sync mode: no handshake): each sector is one
+        // session of 6 syncs at 40 cycles, then D5 AA AD, 343 nibbles,
+        // DE AA EB and a last FF at 32 (14 ticks a cycle; a long cycle is 16).
+        let five: Vec<Vec<u64>> = sessions(&r).into_iter().filter(|s| s.len() == 356).collect();
+        assert_eq!(five.len(), 8, "four 5.25\" blocks, two sectors each");
+        for s in &five {
+            for (i, d) in s.windows(2).map(|p| p[1] - p[0]).enumerate() {
+                let want = if i < 6 { 40 * 14 } else { 32 * 14 };
+                assert!(d.abs_diff(want) <= 4, "store {i}: {d} ticks after the one before, not {want}");
+            }
+        }
+        all_enabled(&r);
+    }
+
+    #[test]
+    fn pd_wblk_keeps_the_block_cache_coherent() {
+        // T7a's carry: a block written, then read in the same session,
+        // is what was written, on both kinds of drive; one that was cached
+        // before the write too. A refused write leaves no stale claim.
+        let (mut r, origs) = three_disks();
+        sn(&mut r, "pd_begin_l", 0);
+        for unit in [0u8, 1] {
+            let o = &origs[unit as usize];
+            let old = |b: usize| [o[b * 512], o[b * 512 + 1]];
+            assert_eq!(pd_blk(&mut r, unit, 5), (0, false, old(5)), "block 5, cached");
+            let data = pattern(0x40 + unit);
+            put_buf(&mut r, &data);
+            assert_eq!(pd_wblk(&mut r, unit, 5), (0, false));
+            assert_eq!(pd_blk(&mut r, unit, 5), (0, false, [data[0], data[1]]), "read straight after");
+            assert_eq!(pd_blk(&mut r, unit, 6), (0, false, old(6)));
+            assert_eq!(pd_blk(&mut r, unit, 5), (0, false, [data[0], data[1]]), "read again from the disk");
+            assert_eq!(get_buf(&mut r), data);
+            // Protected: refused, and PD_BUF (now the refused data) is no
+            // longer claimed to be block 6.
+            match unit {
+                0 => r.m.sys.iwm.disks[0].as_mut().unwrap().write_protect = true,
+                _ => r.m.sys.iwm.drives35[0].disk.as_mut().unwrap().write_protect = true,
+            }
+            assert_eq!(pd_blk(&mut r, unit, 6), (0, false, old(6)));
+            put_buf(&mut r, &pattern(0x77));
+            assert_eq!(pd_wblk(&mut r, unit, 6), (0x2B, true), "write-protected");
+            assert_eq!(pd_blk(&mut r, unit, 6), (0, false, old(6)), "read from the disk, not the refused buffer");
+        }
+        sn(&mut r, "pd_done_l", 0);
+        assert_eq!((r.m.sys.iwm.write_early, r.m.sys.iwm.write_underruns), (0, 0));
+        let orig = origs[0].clone();
+        format_intact(&mut r, 0, &orig);
+        let orig = origs[1].clone();
+        format_intact(&mut r, 1, &orig);
+    }
+
+    #[test]
+    fn pd_wblk_refuses_before_the_first_write() {
+        // #1: write-protect is checked before the first store; a block
+        // past the disk and an empty drive write nothing either.
+        let (mut r, _) = three_disks();
+        r.m.sys.iwm.disks[0].as_mut().unwrap().write_protect = true;
+        r.m.sys.iwm.drives35[0].disk.as_mut().unwrap().write_protect = true;
+        r.m.sys.iwm.drives35[1].disk.as_mut().unwrap().write_protect = true;
+        sn(&mut r, "pd_begin_l", 0);
+        put_buf(&mut r, &pattern(1));
+        for (unit, block) in [(0u8, 3u16), (1, 3), (2, 1599)] {
+            assert_eq!(pd_wblk(&mut r, unit, block), (0x2B, true), "unit {unit}: write-protected");
+        }
+        assert_eq!(pd_wblk(&mut r, 0, 280), (0x2D, true), "past a 140K disk");
+        assert_eq!(pd_wblk(&mut r, 1, 1600), (0x2D, true), "past an 800K disk");
+        sn(&mut r, "pd_done_l", 0);
+        let w = &r.m.sys.iwm;
+        assert_eq!((w.nibbles_written, w.write_sessions), (0, 0), "no store tried, no write session begun");
+        assert!(!w.motor_on() && !w.drives35[0].motor_on() && !w.drives35[1].motor_on() && !w.sel35);
+        assert_eq!(r.disks_unchanged(), Ok(()));
+        // The 3.5" at 1 MHz ($C036 bit 7 clear): its writes need 2.8 MHz
+        // (a nibble is 16 us; the write begins 4 nibbles after its address
+        // field, and the old data mark is 6 in), so refused, nothing written.
+        let (mut r, _) = three_disks();
+        let speed = crate::cpu::Bus::read(&mut r.m.sys, 0x00_C036);
+        crate::cpu::Bus::write(&mut r.m.sys, 0x00_C036, speed & 0x7F);
+        sn(&mut r, "pd_begin_l", 0);
+        put_buf(&mut r, &pattern(2));
+        assert_eq!(pd_wblk(&mut r, 1, 3), (0x27, true), "slow: refused");
+        sn(&mut r, "pd_done_l", 0);
+        assert_eq!(r.m.sys.iwm.nibbles_written, 0);
+        assert_eq!(r.disks_unchanged(), Ok(()));
+        // An empty drive: no disk, nothing written.
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.insert_disk_at(0, &img800()).unwrap();
+        sn(&mut r, "pd_begin_l", 0);
+        assert_eq!(pd_wblk(&mut r, 2, 3), (0x28, true), "3.5\" drive 2: no disk");
+        sn(&mut r, "pd_done_l", 0);
+        assert_eq!(r.m.sys.iwm.nibbles_written, 0);
+        assert_eq!(r.disks_unchanged(), Ok(()));
+    }
+
+    #[test]
+    fn pd_wblk_reads_back_from_the_drive() {
+        // #2.8: the compare reads the disk, not PD_BUF against itself. A
+        // drive whose write head is dead (stores that never reach the
+        // track) gives $27, with PD_BUF the block meant and no cache claim.
+        for unit in [0u8, 1] {
+            let (mut r, origs) = three_disks();
+            r.m.sys.iwm.dead_write_head = true;
+            sn(&mut r, "pd_begin_l", 0);
+            let data = pattern(9);
+            put_buf(&mut r, &data);
+            assert_eq!(pd_wblk(&mut r, unit, 9), (0x27, true), "unit {unit}: the read-back differs");
+            assert_eq!(get_buf(&mut r), data, "PD_BUF: the block meant");
+            let o = &origs[unit as usize];
+            assert_eq!(pd_blk(&mut r, unit, 9), (0, false, [o[9 * 512], o[9 * 512 + 1]]), "read again, not claimed");
+            sn(&mut r, "pd_done_l", 0);
+            assert!(r.m.sys.iwm.nibbles_written > 0);
+        }
+    }
 }
