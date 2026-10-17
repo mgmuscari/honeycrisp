@@ -4829,6 +4829,54 @@ deviation line in U8). Pins:
 
 Each half is mutation-checked.
 
+**U8, as built (#25, #26).**
+- **`open(path, 'w' | 'wt' | 'a' | 'at')`** goes through prelude.s
+  `<open>`: `<fw>(0, path, mode)` (modules.s `bi_fw`, one builtin with an
+  op) and pdwrite.s `pw_openpy`. The file class (prodos.s `fl_src`)
+  gains write (str only, CPython's TypeError), flush, and a close that
+  commits. A reader's write and a writer's read are
+  `OSError('not writable' / 'not readable')`. `__exit__` with an
+  exception on its way swallows close's own error.
+- **`<fw>(1, s)`** writes through pd_index 512 bytes at a time, each `\n`
+  made CR. A new file is TXT. Each op is a disk session of its own.
+- **ProDOS errors become CPython's:** $46/$44 → FileNotFoundError, $4B
+  → [Errno 21], $4E → [Errno 13], $2B → [Errno 30], $48/$49 → [Errno
+  28], $40 → [Errno 22], $45/$2E/$50 → Threadsnake's own text, $43 →
+  the closed file's ValueError, the rest [Errno 5].
+- **When a writer is saved (#26).** `pw_atprompt` at >>> commits and
+  closes a writer that run() left open. That covers run()'s end, an
+  uncaught exception, and an uncaught Ctrl-C (a Ctrl-C inside a write
+  has poisoned the handle, so its commit writes nothing). A writer
+  opened at >>> stays open across statements. A reset (`pw_reset` in
+  ts_init) and a hard stop (ex_uncaught: KILL's) abandon it: nothing
+  written, the old file whole, its blocks leaked.
+- **The oracle grows:**
+  - every libs case runs CPython in a temp copy of its folder;
+  - a case marked `# writes` may change its disk, and must leave one that
+    passes `prodos::check` with no leak, with every file CPython wrote
+    equal to the disk's (CR read as LF);
+  - unmarked cases keep `disks_unchanged`;
+  - `TS_ORACLE_ONLY` runs a subset, for a unit's own runs.
+- **Pins:**
+  - libs/open_write (write, append, replace, import a written module, a
+    folder, more than a block, flush, the closed and unsupported cases);
+  - libs/open_write_35, on the 3.5";
+  - libs/open_unclosed (an uncaught exception saves);
+  - libs/open_two_writers_dev, normal and torture;
+  - the oracle file's #26 pins: run()'s end; open across statements; an
+    uncaught Ctrl-C saves and one inside a write writes nothing; a reset
+    inside a call and between calls; the error texts;
+  - threadsnake_pythia's KILL mid-write.
+- **Mutations:** without ts_init's `pw_reset`, a reset between calls
+  writes the new text, and the pin fails.
+- **Found:** `/` isn't Threadsnake syntax (no floats), so an oracle case
+  can't use `1 / 0` to raise.
+- **The longer file class costs the first `open()` of a session about 23
+  frames** to compile (a block of bad checksums: 269 frames, against 246
+  for the disk). T6a's two timing pins now compile it first, with
+  `open(5)` (a TypeError before any block is read), so they keep
+  measuring the disk at their old bounds.
+
 **Estimate:** T7a has 6 units, about 4-6 hours of team time. T7b has 6
 units plus the audit, about 8-12 hours. The risks are the write
 protocol's timing on the emulator, crash ordering, and the cache's

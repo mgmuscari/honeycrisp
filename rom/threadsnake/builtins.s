@@ -45,6 +45,7 @@ bi_table:
         .word bi_tryread & $FFFF, bi_newmod & $FFFF, bi_compmod & $FFFF
         .word bi_modready & $FFFF, bi_initing & $FFFF ; (modules.s, U6)
         .word bi_bisrc & $FFFF, bi_findsrc & $FFFF ; (modules.s, U8, U8b)
+        .word bi_fw & $FFFF             ; (modules.s, T7b U8)
         .word bi_text & $FFFF, bi_shr & $FFFF, bi_palette & $FFFF ; (the iigs module, T6b:
         .word bi_scb & $FFFF, bi_clear & $FFFF                    ; modules.s, iigs.s)
         .word bi_plot & $FFFF, bi_pixel & $FFFF, bi_line & $FFFF, bi_rect & $FFFF, bi_fill & $FFFF
@@ -74,6 +75,7 @@ bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
         .byte 0, 0, 0           ; open, <fread>, <filecode>
         .byte 0, 0, 0, 0, 0, 0, 0, 0, 0 ; <imp> .. <initing>
         .byte 0, 0              ; <bisrc>, <findsrc>
+        .byte 0                 ; <fw>
         .byte 0, 1, 0, 0, 0     ; <text>, <shr> (mode=, clear=), <palette>, <scb>, <clear>
         .byte 0, 0, 0, 0, 0     ; <plot> .. <fill>
         .byte 0, 0, 0, 0, 0     ; <hgr>, <hplot>, <hline>, <mouse>, <tone>
@@ -1023,6 +1025,7 @@ is_types:
         .byte 0, 0, 0           ; open, <fread>, <filecode>
         .byte 0, 0, 0, 0, 0, 0, 0, 0, 0 ; <imp> .. <initing>
         .byte 0, 0              ; <bisrc>, <findsrc>
+        .byte 0                 ; <fw>
         .byte 0, 0, 0, 0, 0     ; <text> .. <clear>
         .byte 0, 0, 0, 0, 0     ; <plot> .. <fill>
         .byte 0, 0, 0, 0, 0     ; <hgr> .. <tone>

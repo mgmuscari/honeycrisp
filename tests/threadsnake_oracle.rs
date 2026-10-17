@@ -50,8 +50,15 @@ fn python() -> Option<&'static Path> {
 }
 
 fn cpython(path: &Path) -> Option<String> {
+    cpython_in(path, None)
+}
+
+/// CPython on `path`; a libs case runs in `dir` when given (T7b U8: a
+/// copy of its folder, so a program that writes never writes the
+/// checkout).
+fn cpython_in(path: &Path, dir: Option<&Path>) -> Option<String> {
     let out = if path.file_name().is_some_and(|n| n == "main.py") {
-        Command::new(python()?).args(["-B", "-E", "-s", "main.py"]).current_dir(path.parent()?).output().ok()?
+        Command::new(python()?).args(["-B", "-E", "-s", "main.py"]).current_dir(dir.unwrap_or(path.parent()?)).output().ok()?
     } else {
         Command::new(python()?).arg("-I").arg(path).output().ok()?
     };
@@ -66,7 +73,9 @@ fn cpython(path: &Path) -> Option<String> {
     Some(s)
 }
 
-fn iigs(src: &str, disk: Option<&[u8]>, frames: u64, torture: bool) -> Result<(String, u64), String> {
+/// The program run on the IIgs: its output, its frames, and (a case that
+/// writes, T7b U8) its disk's image afterwards.
+fn iigs(src: &str, disk: Option<&[u8]>, frames: u64, torture: bool, writes: bool) -> Result<(String, u64, Option<Vec<u8>>), String> {
     let mut r = Repl::boot()?;
     if let Some(img) = disk {
         r.insert_disk(img)?;
@@ -76,10 +85,70 @@ fn iigs(src: &str, disk: Option<&[u8]>, frames: u64, torture: bool) -> Result<(S
     }
     r.load_program(src)?;
     let out = r.exec("run()", frames)?;
-    // (T6a U11b, reviewer #39: the reader writes nothing, ever; T7a-0,
-    // lead #6: by the three-part check)
-    r.disks_unchanged()?;
-    Ok((out.text, out.frames))
+    if !writes {
+        // (T6a U11b, reviewer #39: the reader writes nothing, ever; T7a-0,
+        // lead #6: by the three-part check)
+        r.disks_unchanged()?;
+        return Ok((out.text, out.frames, None));
+    }
+    let img = disk.map(|i| if i.len() == honeycrisp::prodos::BLOCKS_800K * 512 {
+        r.m.sys.iwm.drives35[0].disk.as_mut().map(|d| d.to_image()).unwrap_or_default()
+    } else {
+        r.m.sys.iwm.disks[0].as_ref().map(|d| d.to_image()).unwrap_or_default()
+    });
+    Ok((out.text, out.frames, img))
+}
+
+/// A copy of the case folder `from` in a fresh temp dir.
+fn copy_case(from: &Path) -> Result<PathBuf, String> {
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let to = std::env::temp_dir().join(format!("ts-oracle-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    let _ = std::fs::remove_dir_all(&to);
+    fn cp(a: &Path, b: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(b)?;
+        for e in std::fs::read_dir(a)? {
+            let e = e?;
+            let (s, d) = (e.path(), b.join(e.file_name()));
+            if s.is_dir() { cp(&s, &d)? } else { std::fs::copy(&s, &d).map(|_| ())? }
+        }
+        Ok(())
+    }
+    cp(from, &to).map_err(|e| format!("copying {}: {e}", from.display()))?;
+    Ok(to)
+}
+
+/// T7b U8: a case that writes leaves a disk ProDOS reads (prodos::check: no
+/// error and no leak), and every file CPython left in its folder is on
+/// the disk with the same bytes (the disk's CR read as LF: ProDOS text).
+fn same_files(name: &str, host: &Path, img: &[u8]) -> Result<(), String> {
+    let rep = honeycrisp::prodos::check(img);
+    if !rep.ok() || !rep.leaks.is_empty() {
+        return Err(format!("{name}: the disk written doesn't check: {:?} leaks {:?}", rep.errors, rep.leaks));
+    }
+    let v = honeycrisp::prodos::Volume::new(img);
+    fn walk(v: &honeycrisp::prodos::Volume, name: &str, dir: &Path, rel: &str) -> Result<(), String> {
+        for e in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
+            let e = e.map_err(|e| e.to_string())?;
+            let f = e.file_name().to_string_lossy().into_owned();
+            if f.starts_with('.') || f == "__pycache__" { continue; }
+            let path = if rel.is_empty() { f.clone() } else { format!("{rel}/{f}") };
+            if e.path().is_dir() {
+                walk(v, name, &e.path(), &path)?;
+                continue;
+            }
+            let want = std::fs::read(e.path()).map_err(|e| e.to_string())?;
+            let ent = v.lookup(&path).ok_or(format!("{name}: {path} is in CPython's folder, not on the disk"))?;
+            let mut got = v.read(&ent);
+            if ent.file_type == 0x04 {
+                got.iter_mut().for_each(|b| if *b == b'\r' { *b = b'\n' });
+            }
+            if got != want {
+                return Err(format!("{name}: {path} differs: CPython {:?}, disk {:?}", String::from_utf8_lossy(&want), String::from_utf8_lossy(&got)));
+            }
+        }
+        Ok(())
+    }
+    walk(&v, name, host, "")
 }
 
 /// Equal, or equal but for the text of a final SyntaxError line.
@@ -132,12 +201,19 @@ fn check(path: &Path, deviations: &str, torture: bool) -> Result<String, String>
         .filter_map(|l| l.trim_start().strip_prefix("# iigs:"))
         .map(|t| t.strip_prefix(' ').unwrap_or(t))
         .collect();
-    let python = cpython(path).ok_or("python3 did not run")?;
+    let writes = src.lines().any(|l| l.trim() == "# writes");
+    let host = if lib { Some(copy_case(path.parent().unwrap())?) } else { None };
+    let python = cpython_in(path, host.as_deref()).ok_or("python3 did not run")?;
     // Each run gets a fresh string-hash seed: a set of strs printed as it
     // iterates can differ between two runs, and match the IIgs by chance.
     // (A deviation is compared with its `# iigs:` lines instead.)
-    if deviation.is_empty() && cpython(path).ok_or("python3 did not run")? != python {
-        return Err(format!("{name}: nondeterministic in CPython: print it sorted"));
+    if deviation.is_empty() {
+        let again = if lib { copy_case(path.parent().unwrap())? } else { PathBuf::new() };
+        let second = cpython_in(path, lib.then_some(again.as_path())).ok_or("python3 did not run")?;
+        if lib { let _ = std::fs::remove_dir_all(&again); }
+        if second != python {
+            return Err(format!("{name}: nondeterministic in CPython: print it sorted"));
+        }
     }
     let expected = if deviation.is_empty() {
         python
@@ -152,7 +228,13 @@ fn check(path: &Path, deviations: &str, torture: bool) -> Result<String, String>
         e
     };
     let frames = if torture { frames * 20 } else { frames };
-    let (got, used) = iigs(&src, disk.as_deref(), frames, torture).map_err(|e| format!("{name}: {e}"))?;
+    let (got, used, img) = iigs(&src, disk.as_deref(), frames, torture, writes).map_err(|e| format!("{name}: {e}"))?;
+    if let (Some(img), Some(host)) = (img.as_deref(), host.as_deref()) {
+        if deviation.is_empty() {
+            same_files(&name, host, img)?;
+        }
+    }
+    if let Some(h) = host { let _ = std::fs::remove_dir_all(h); }
     let same = if deviation.is_empty() { same_output(&expected, &got) } else { got == expected };
     if !same {
         return Err(format!(
@@ -190,6 +272,9 @@ fn run_corpus(torture: bool) {
         .chain(std::fs::read_dir(dir.join("tests/threadsnake/libs")).into_iter().flatten()
             .map(|e| e.unwrap().path().join("main.py")))
         .filter(|p| !torture || !std::fs::read_to_string(p).unwrap().contains("# torture: skip"))
+        // (TS_ORACLE_ONLY: only the cases whose path holds it; for a
+        // unit's own run, never the gate's, which sets nothing)
+        .filter(|p| std::env::var("TS_ORACLE_ONLY").map_or(true, |o| p.to_string_lossy().contains(&o)))
         .collect();
     files.sort();
     assert!(!files.is_empty(), "no tests/threadsnake/*.py");
@@ -553,7 +638,7 @@ fn some_syntax_errors_word_for_word() {
         ("class C:\n    return 1\n", "SyntaxError: 'return' outside function"),
         ("class C:\n    yield 1\n", "SyntaxError: 'yield' outside function"),
     ] {
-        let (got, _) = iigs(src, None, 300, false).unwrap();
+        let (got, _, _) = iigs(src, None, 300, false, false).unwrap();
         assert_eq!(got, format!("{line}\n"), "{src:?}");
     }
 }
@@ -648,7 +733,7 @@ fn a_chained_error_prints_one_line() {
         ("try:\n    [][1]\nexcept IndexError as e:\n    raise KeyError('k') from e\n", "KeyError: 'k'\n"),
         ("try:\n    1 // 0\nfinally:\n    print('ran')\n", "ran\nZeroDivisionError: integer division or modulo by zero\n"),
     ] {
-        let (got, _) = iigs(src, None, 300, false).unwrap();
+        let (got, _, _) = iigs(src, None, 300, false, false).unwrap();
         assert_eq!(got, line, "{src:?}");
     }
 }
@@ -768,6 +853,10 @@ fn a_failed_disk_read_ends_with_the_motor_off() {
     }
     assert_eq!(hits, 16, "every sector of track 0");
     r.m.sys.write(0x00_6A10, 0); // (the head known, as on a warm start: the block's own cost)
+    // (open()'s class compiled first, off the disk: open(5) is a TypeError
+    // before any block is read. Its compile isn't the disk's cost: T7b U8
+    // made the class longer, 269 frames with it in.)
+    r.exec("open(5)", 400).unwrap();
     let out = r.exec("open('data.txt')", 4000).unwrap();
     assert_eq!(out.text, "OSError: [Errno 5] Input/output error\n");
     // U5b (#20.4), #23: a block gives up within its one budget
@@ -1056,6 +1145,7 @@ fn a_reset_mid_read_leaves_the_next_open_working() {
     r.frames(2);
     r.m.sys.write(honeycrisp::rom::TS_FLAGS as u32, honeycrisp::rom::TS_SERIAL);
     r.sync();
+    r.exec("open(5)", 400).unwrap(); // (the class compiled, off the disk: T7b U8)
     let o = r.exec("print(open('data.txt').read(), end='')", 4000).unwrap();
     assert_eq!(o.text, "hello\n");
     // A warm start keeps pd_ht (U11c, #46): no recal (cold: one, ~190 frames).
@@ -1413,3 +1503,183 @@ fn a_programs_sys_path_entry_survives_a_collection() {
     }
 }
 
+
+// ---- T7b U8: when an open writer is saved, and when it is abandoned (#26)
+
+/// A 140K disk with `old.txt` ("the old text\n" a hundred times) and a
+/// name map.
+fn old_disk() -> Vec<u8> {
+    use honeycrisp::prodos::{build, Node, BLOCKS_140K};
+    build(&[Node::File("old.txt".into(), b"the old text\n".repeat(100))], "OLD", BLOCKS_140K).unwrap()
+}
+
+fn disk_now(r: &mut Repl) -> Vec<u8> {
+    r.m.sys.iwm.disks[0].as_ref().unwrap().to_image()
+}
+
+fn file_on(img: &[u8], path: &str) -> Option<Vec<u8>> {
+    let v = honeycrisp::prodos::Volume::new(img);
+    v.lookup(path).map(|e| v.read(&e))
+}
+
+/// check() clean, leaks allowed (an abandoned writer's), or none.
+fn checks(img: &[u8], leaks_ok: bool) {
+    let rep = honeycrisp::prodos::check(img);
+    assert!(rep.ok(), "{:?}", rep.errors);
+    assert!(leaks_ok || rep.leaks.is_empty(), "leaks {:?}", rep.leaks);
+}
+
+/// Run until a new `>>> ` is printed (on the serial copy; after a reset,
+/// which turns the copy off, on the screen's last line).
+fn back_at_prompt(r: &mut Repl) {
+    let tx0 = r.m.sys.scc.b.tx.len();
+    for _ in 0..3000 {
+        r.m.run_frame();
+        let tx = &r.m.sys.scc.b.tx;
+        if tx.len() > tx0 && tx.ends_with(b">>> ") {
+            return;
+        }
+        let scr = honeycrisp::threadsnake::screen(&r.m);
+        if let Some(last) = scr.iter().rev().find(|l| !l.trim().is_empty()) {
+            // (a fresh prompt: ">>> " and the cursor, shown as '`')
+            if last.starts_with(">>> ") && last[4..].trim_matches([' ', '`']).is_empty() {
+                return;
+            }
+        }
+    }
+    panic!("not back at >>>:\n{}", honeycrisp::threadsnake::screen(&r.m).join("\n"));
+}
+
+#[test]
+fn run_s_end_saves_a_file_left_open() {
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk(&old_disk()).unwrap();
+    r.load_program("f = open('new.txt', 'w')\nf.write('saved at the end\\n')\nprint('done')\n").unwrap();
+    assert_eq!(r.exec("run()", 6000).unwrap().text, "done\n");
+    let img = disk_now(&mut r);
+    checks(&img, false);
+    assert_eq!(file_on(&img, "new.txt").unwrap(), b"saved at the end\r");
+    // f, from run()'s globals, is closed now: writing is the closed file's error.
+    assert_eq!(r.exec("f.write('x')", 2000).unwrap().text, "ValueError: I/O operation on closed file.\n");
+}
+
+#[test]
+fn a_file_opened_at_the_prompt_stays_open_across_statements() {
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk(&old_disk()).unwrap();
+    r.exec("f = open('p.txt', 'w')", 4000).unwrap();
+    r.exec("f.write('one\\n')", 2000).unwrap();
+    r.exec("f.write('two\\n')", 2000).unwrap();
+    assert_eq!(r.exec("print(open('p.txt').read() == '')", 4000).unwrap().text, "True\n", "not yet written");
+    r.exec("f.close()", 4000).unwrap();
+    assert_eq!(file_on(&disk_now(&mut r), "p.txt").unwrap(), b"one\rtwo\r");
+    checks(&disk_now(&mut r), false);
+}
+
+#[test]
+fn an_uncaught_ctrl_c_saves_and_one_inside_a_write_writes_nothing_more() {
+    // #26: an uncaught Ctrl-C at the top commits, as CPython's exit does.
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk(&old_disk()).unwrap();
+    r.load_program("f = open('old.txt', 'w')\nf.write('new text\\n')\nwhile True:\n    pass\n").unwrap();
+    r.type_line("run()");
+    r.frames(600);
+    r.press(3);
+    back_at_prompt(&mut r);
+    let img = disk_now(&mut r);
+    checks(&img, false);
+    assert_eq!(file_on(&img, "old.txt").unwrap(), b"new text\r", "committed");
+    // #2.8: a Ctrl-C that lands inside a write's block writes poisons the
+    // handle, and its commit writes nothing: the old file stays, whole.
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk(&old_disk()).unwrap();
+    r.load_program("f = open('old.txt', 'w')\nf.write('x' * 30000)\n").unwrap();
+    r.type_line("run()");
+    let w0 = r.m.sys.iwm.write_sessions;
+    while r.m.sys.iwm.write_sessions < w0 + 6 {
+        r.m.run_frame();
+    }
+    r.press(3);
+    back_at_prompt(&mut r);
+    let img = disk_now(&mut r);
+    checks(&img, true);
+    assert_eq!(file_on(&img, "old.txt").unwrap(), b"the old text\n".repeat(100), "the old file, whole");
+}
+
+#[test]
+fn a_reset_mid_write_abandons_the_writer() {
+    // #26: a reset never writes. The file on the disk is as it was before
+    // it was opened (copy-on-write); the blocks the writer took leak.
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk(&old_disk()).unwrap();
+    r.load_program("f = open('old.txt', 'w')\nfor i in range(400):\n    f.write('line %d of the new file\\n' % i)\nf.close()\n").unwrap();
+    r.type_line("run()");
+    let w0 = r.m.sys.iwm.write_sessions;
+    while r.m.sys.iwm.write_sessions < w0 + 8 {
+        r.m.run_frame();
+    }
+    r.m.reset();
+    back_at_prompt(&mut r);
+    let img = disk_now(&mut r);
+    checks(&img, true);
+    assert!(!honeycrisp::prodos::check(&img).leaks.is_empty(), "the writer's blocks leaked");
+    assert_eq!(file_on(&img, "old.txt").unwrap(), b"the old text\n".repeat(100), "the old file, whole");
+    // A reset between calls (the handle open, not inside a write): still
+    // nothing written, though run() had begun (no commit at the next >>>).
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk(&old_disk()).unwrap();
+    r.load_program("f = open('old.txt', 'w')\nf.write('new, not saved\\n')\nwhile True:\n    pass\n").unwrap();
+    r.type_line("run()");
+    r.frames(600);
+    r.m.reset();
+    back_at_prompt(&mut r);
+    let img = disk_now(&mut r);
+    checks(&img, true);
+    assert_eq!(file_on(&img, "old.txt").unwrap(), b"the old text\n".repeat(100), "between calls: the old file, whole");
+    // And the next writer opens: the reset left no handle behind.
+    r.m.sys.write(honeycrisp::rom::TS_FLAGS as u32, honeycrisp::rom::TS_SERIAL);
+    r.sync();
+    r.exec("open('again.txt', 'w').close()", 6000).unwrap();
+    assert_eq!(file_on(&disk_now(&mut r), "again.txt").unwrap(), b"");
+}
+
+#[test]
+fn write_errors_are_cpythons() {
+    let mut r = Repl::boot().unwrap();
+    let mut img = old_disk();
+    r.insert_disk(&img).unwrap();
+    let say = |r: &mut Repl, l: &str| r.exec(l, 6000).unwrap().text;
+    assert_eq!(say(&mut r, "open('no_dir/x.txt', 'w')"), "FileNotFoundError: [Errno 2] No such file or directory: 'no_dir/x.txt'\n");
+    assert_eq!(say(&mut r, "open('_odd.txt', 'w').close()"), "", "a mapped folder takes it");
+    assert_eq!(say(&mut r, "a = open('a.txt', 'w')"), "");
+    assert_eq!(say(&mut r, "b = open('b.txt', 'a')"), "OSError: only one file may be open for writing\n");
+    assert_eq!(say(&mut r, "a.close()"), "");
+    assert_eq!(say(&mut r, "open('w.txt', 'w+')"), "ValueError: Threadsnake's open() reads, writes and appends text: mode 'w+'\n");
+    assert_eq!(say(&mut r, "open(5, 'w')"), "TypeError: expected str, bytes or os.PathLike object, not int\n");
+    // A protected disk.
+    img = disk_now(&mut r);
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk(&img).unwrap();
+    r.m.sys.iwm.disks[0].as_mut().unwrap().write_protect = true;
+    assert_eq!(say(&mut r, "open('ro.txt', 'w')"), "OSError: [Errno 30] Read-only file system: 'ro.txt'\n");
+    assert_eq!(r.m.sys.iwm.nibbles_written, 0);
+}
+
+#[test]
+fn an_append_s_close_after_a_swap_says_the_disk_changed() {
+    // The verifier's #30, lead #31: after a 3.5" swap refuses a write, the
+    // file's close says why (the disk changed), not FileNotFoundError, even
+    // on a byte-identical copy; nothing is written to it.
+    use honeycrisp::prodos::{build, Node, BLOCKS_800K};
+    let a = build(&[Node::File("log.txt".into(), vec![b'l'; 3000]), Node::File("keep.txt".into(), vec![b'k'; 700])], "MINE", BLOCKS_800K).unwrap();
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk_at(0, &a).unwrap();
+    r.exec("f = open('log.txt', 'a')", 6000).unwrap();
+    assert_eq!(r.exec("f.write('n' * 300)", 6000).unwrap().text, "300\n");
+    let copy = r.m.sys.iwm.drives35[0].disk.as_mut().unwrap().to_image();
+    r.m.insert_disk(0, &copy, "copy.po").unwrap();
+    let changed = "OSError: the disk was changed while a file was open for writing\n";
+    assert_eq!(r.exec("f.write('m' * 4000)", 9000).unwrap().text, changed);
+    assert_eq!(r.exec("f.close()", 6000).unwrap().text, changed);
+    assert!(r.m.sys.iwm.drives35[0].disk.as_mut().unwrap().to_image() == copy, "the copy unchanged");
+}

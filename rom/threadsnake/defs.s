@@ -1020,7 +1020,7 @@ KW_DEL     = 30
 KW_YIELD   = 31
 KW_NONLOCAL = 32
 KW_N       = 35             ; every Python keyword is reserved
-BI_N       = 100            ; builtins, named after the keywords (bi_names)
+BI_N       = 101            ; builtins, named after the keywords (bi_names)
 IG_N       = 21             ; then the iigs module's natives (T6b, mailbox #8,
                             ; #10): builtins BI_N .. BI_END-1, named <text> in
                             ; ig_names, so no program reaches one by name; iigs's
@@ -1124,6 +1124,7 @@ BI_MODREADY = 96
 BI_INITING = 97
 BI_BISRC   = 98             ; (U8: a built-in module's source)
 BI_FINDSRC = 99             ; (U8b: the importer's two tries, one session)
+BI_FW      = 100            ; <fw>: open()'s writing natives (T7b U8)
 C_TYPEX    = $0800          ; any other type (NoneType, function, an
                             ; iterator's...) is C_TYPEX + 4 * its TX_* code
 C_EXC      = $0A00          ; exception class k (exc.s EX_*) is C_EXC + 4k

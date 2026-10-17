@@ -132,6 +132,40 @@ time a file is opened, from its status lines (a disk in, a disk
 switched) with its motor off. It is read again (its motor on) only when
 its disk was taken out or changed.
 
+## Writing (T7b)
+
+`open(path, 'w')` and `open(path, 'a')` write text to a disk, and every
+byte written is ordinary ProDOS that ProDOS 8 and GS/OS read.
+- **Files:** a new file is TXT (`$04`), its lines ending in CR, ProDOS's
+  text. Read back, a CR is LF again. 'w' over a file keeps its type and
+  aux type, and sets its backup bit, as ProDOS does. Created and modified
+  dates come from the clock: years 1940-2039, ProDOS's two digits
+  (Technical Note #28).
+- **Names:** a folder with a name map gets the new file's line after the
+  file is made. Its ProDOS name is the default spelling where that is
+  free, else the tool's rule (above), avoiding every name in the folder
+  and in the map. A folder without a map (made by hand) gets no map:
+  only a name whose default spelling is ProDOS's can be made there.
+- **Folders** grow a block when full (subfolders only). The volume's
+  directory never grows: its 51 entries are the most.
+- **Crash order.** Power lost between any two block writes leaves a disk
+  that ProDOS reads without error:
+  - a block is marked used before anything points at it;
+  - a block's contents go down before the pointer to it;
+  - a block is unlinked before it is freed;
+  - no block the disk's entry reaches is ever rewritten: a change is
+    written to new blocks, and the entry's one write swaps them in. So a
+    file reads as it was or as it is now, never a mix.
+
+  A cut can leave blocks marked used that nothing reaches, which a disk
+  check can free. A block torn by the cut itself (the volume bitmap, a
+  directory block) is outside this, as on ProDOS.
+- **Before writing,** the ROM checks the disk is the one the file was
+  opened on: its volume name and creation date, the file's entry, and
+  the blocks it took. A 3.5" drive's disk-switched line is checked
+  before every block. Another disk is refused, and nothing is written to
+  it.
+
 ## A damaged disk
 
 A disk's own pointers aren't trusted. A directory whose chain of blocks

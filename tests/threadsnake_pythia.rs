@@ -2166,3 +2166,31 @@ fn p6c_steering_around_an_add() {
     assert_eq!(er(&res, 19).repr, b"4", "an ordinary call after the unwind");
     assert_eq!(er(&res, 21).repr, b"42");
 }
+
+/// T7b U8 (#26): KILL abandons an open writer, as os._exit: the card's
+/// reset writes nothing; the file on the disk is as it was before it was
+/// opened (copy-on-write), the writer's blocks leaked.
+#[test]
+fn kill_mid_write_abandons_the_writer() {
+    use honeycrisp::prodos::{build, check, Node, Volume, BLOCKS_140K};
+    let old = b"the old text\n".repeat(100);
+    let img = build(&[Node::File("old.txt".into(), old.clone())], "OLD", BLOCKS_140K).unwrap();
+    let (mut r, audit) = rig(vec![Action::Exec { frame: GLOBALS, source: b"x".to_vec() }]);
+    r.insert_disk(&img).unwrap();
+    r.type_line("f = open('old.txt', 'w')");
+    r.frames(400);
+    r.type_line("while True: f.write('the new file, written and written\\n')");
+    let w0 = r.m.sys.iwm.write_sessions;
+    for _ in 0..3000 {
+        if r.m.sys.iwm.write_sessions >= w0 + 6 { break; }
+        r.m.run_frame();
+    }
+    assert!(r.m.sys.iwm.write_sessions >= w0 + 6, "writing");
+    r.m.sys.write(SENTINEL, b'Q' | 0x80);
+    kill_resets(&mut r, &audit, 30);
+    let now = r.m.sys.iwm.disks[0].as_ref().unwrap().to_image();
+    let rep = check(&now);
+    assert!(rep.ok(), "{:?}", rep.errors);
+    let v = Volume::new(&now);
+    assert_eq!(v.read(&v.lookup("old.txt").unwrap()), old, "the old file, whole");
+}

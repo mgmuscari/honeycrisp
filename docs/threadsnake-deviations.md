@@ -386,27 +386,67 @@ still a key of a dict, `globals()`'s included, and `getattr` and
 `tests/threadsnake/names_256_dev.py` (and `names_255.py`, the most that
 fits).
 
-## open() reads only, and its file object is a small one
+## open() reads and writes text, and its file object is a small one
 
 `open(path, mode='r')` (T6a) reads a file from the disk in slot 6 (ProDOS,
 through the folder's name map: docs/threadsnake-disks.md), whole, as
 text. Its bytes are a str's characters (Threadsnake's strs are bytes),
 and CR LF and a lone CR become LF, as CPython's universal newlines do.
-What differs from CPython:
-- A mode other than `'r'` or `'rt'` stops with `ValueError: Threadsnake's
-  open() only reads: mode 'w'`, before the path is looked at; CPython
-  writes or appends. Pinned by `tests/threadsnake/open_mode_dev.py`.
+`open(path, 'w')` and `open(path, 'a')` (T7b U8; `'wt'`, `'at'` too) write
+text. `'w'` replaces the file (or makes it), `'a'` appends to it (or makes
+it), and each `'\n'` goes on the disk as CR, ProDOS's text. A new file is
+type TXT. What differs from CPython:
+- Other modes (`'x'`, `'+'`, `'b'`) stop with `ValueError: Threadsnake's
+  open() reads, writes and appends text: mode 'w+'`, before the path is
+  looked at. Pinned by `tests/threadsnake/open_mode_dev.py`.
+- **One file is open for writing at a time** (mailbox #18). A second
+  `open(..., 'w')` or `'a'` while one is open is `OSError: only one file
+  may be open for writing`, and the first is unaffected. Reading stays
+  unlimited. Pinned by `tests/threadsnake/libs/open_two_writers_dev`.
+- A file written is on the disk when it is closed or flushed, when the
+  program run() ran ends (its normal end, an uncaught exception, an
+  uncaught Ctrl-C), as CPython's exit closes files. A file opened at
+  `>>>` stays open across statements until it is closed. A reset, and
+  Pythia's KILL (as `os._exit`), abandon an open file: nothing more is
+  written, the file on the disk is as it was before it was opened for
+  writing (a copy is written, then swapped in), and the blocks it had
+  taken are lost until the disk is checked. Pinned by
+  `tests/threadsnake/libs/open_unclosed` and src/rom.rs's U8 pins.
+- `read` on a file open for writing is `OSError: not readable`, and
+  `write` on one open for reading `OSError: not writable`, where CPython
+  raises `io.UnsupportedOperation` (an `OSError` too).
 - A directory is `OSError: [Errno 21] Is a directory: 'd'`, where CPython
-  raises its subclass `IsADirectoryError`. Pinned by
-  `tests/threadsnake/libs/open_dir_dev`.
-- A file of more than 64 KB (a str's most) is `MemoryError`.
+  raises its subclass `IsADirectoryError`; a file without ProDOS's write
+  access bit is `OSError: [Errno 13] Permission denied`, where CPython
+  raises `PermissionError`. Pinned by `tests/threadsnake/libs/open_dir_dev`.
+- A write-protected disk is `OSError: [Errno 30] Read-only file system`;
+  a full disk (or a folder or name map that can hold no more) `OSError:
+  [Errno 28] No space left on device`. An append to a file on a disk
+  with fewer than three blocks free can be refused so even when the
+  bytes would fit, because what the disk's entry reaches is copied
+  before it changes (mailbox #21).
+- A write path's `/NAME` that names both a volume and a folder in the
+  root, or a volume no drive holds now, is `OSError: a write's '/NAME'
+  names a volume and a folder, or a volume no drive holds now`. Reads
+  take the volume, or the folder, as before.
+- A disk changed while a file is open for writing is `OSError: the disk
+  was changed while a file was open for writing`, and nothing is
+  written to the new one. A 3.5" disk is caught at the next block. A
+  5.25" disk (a Disk II can't sense the change) is caught at the next
+  call that writes, and at every 16 blocks within one long call, so a
+  swap during a single long `write` can reach up to 16 of the new disk's
+  blocks. ProDOS has the same exposure (mailbox #24).
+- A file name in a folder without a name map (one made by hand) must be
+  one ProDOS can spell by default: any other is `OSError: [Errno 22]
+  Invalid argument`, and no map is made (mailbox #18).
+- A file of more than 64 KB (a str's most) is `MemoryError` to read.
 - No disk in the drive is `FileNotFoundError`, as a missing file is; a
   read that fails after its retries is `OSError: [Errno 5]
   Input/output error`.
 - The file object is a class of the prelude's, `TextIOWrapper`: `read`,
-  `readline`, `readlines`, iteration by lines, `close`, `closed`,
-  `name`, `mode`, and `with`. Its repr and `type(f)` are CPython's
-  (`_io.TextIOWrapper`); its exceptions have no `errno`,
+  `readline`, `readlines`, iteration by lines, `write`, `flush`, `close`,
+  `closed`, `name`, `mode`, and `with`. Its repr and `type(f)` are
+  CPython's (`_io.TextIOWrapper`); its exceptions have no `errno`,
   `strerror` or `filename`; `encoding=`, `newline=` and the rest of
   CPython's arguments aren't taken.
 

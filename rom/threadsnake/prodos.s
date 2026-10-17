@@ -1587,11 +1587,16 @@ fl_src: .byte "class TextIOWrapper:",10
         .byte "\t\tself.name = name",10
         .byte "\t\tself.mode = mode",10
         .byte "\t\tself.closed = False",10
-        .byte "\tdef _live(self):",10
+        .byte "\t\tself._w = text is None",10    ; (T7b U8: a writer's text is
+        .byte "\tdef _live(self):",10             ; on the disk, through <fw>)
         .byte "\t\tif self.closed:",10
         .byte "\t\t\traise ValueError('I/O operation on closed file.')",10
-        .byte "\tdef read(self, n=-1):",10
+        .byte "\tdef _r(self):",10
         .byte "\t\tself._live()",10
+        .byte "\t\tif self._w:",10
+        .byte "\t\t\traise OSError('not readable')",10
+        .byte "\tdef read(self, n=-1):",10
+        .byte "\t\tself._r()",10
         .byte "\t\tt = self._t",10
         .byte "\t\tp = self._p",10
         .byte "\t\tif n is None or n < 0:",10
@@ -1600,7 +1605,7 @@ fl_src: .byte "class TextIOWrapper:",10
         .byte "\t\t\tself._p = min(p + n, len(t))",10
         .byte "\t\treturn t[p:self._p]",10
         .byte "\tdef readline(self):",10
-        .byte "\t\tself._live()",10
+        .byte "\t\tself._r()",10
         .byte "\t\tt = self._t",10
         .byte "\t\tp = self._p",10
         .byte "\t\ti = t.find('\\n', p)",10
@@ -1609,20 +1614,41 @@ fl_src: .byte "class TextIOWrapper:",10
         .byte "\tdef readlines(self):",10
         .byte "\t\treturn list(self)",10
         .byte "\tdef __iter__(self):",10
-        .byte "\t\tself._live()",10
+        .byte "\t\tself._r()",10
         .byte "\t\treturn self",10
         .byte "\tdef __next__(self):",10
         .byte "\t\tline = self.readline()",10
         .byte "\t\tif not line:",10
         .byte "\t\t\traise StopIteration",10
         .byte "\t\treturn line",10
+        .byte "\tdef write(self, s):",10
+        .byte "\t\tself._live()",10
+        .byte "\t\tif not self._w:",10
+        .byte "\t\t\traise OSError('not writable')",10
+        .byte "\t\tif not isinstance(s, str):",10
+        .byte "\t\t\traise TypeError('write() argument must be str, not ' + type(s).__name__)",10
+        .byte "\t\t<fw>(1, s)",10
+        .byte "\t\treturn len(s)",10
+        .byte "\tdef flush(self):",10
+        .byte "\t\tself._live()",10
+        .byte "\t\tif self._w:",10
+        .byte "\t\t\t<fw>(2)",10
         .byte "\tdef close(self):",10
-        .byte "\t\tself.closed = True",10
+        .byte "\t\tif not self.closed:",10
+        .byte "\t\t\tself.closed = True",10
+        .byte "\t\t\tif self._w:",10
+        .byte "\t\t\t\t<fw>(3)",10
         .byte "\tdef __enter__(self):",10
         .byte "\t\tself._live()",10
         .byte "\t\treturn self",10
-        .byte "\tdef __exit__(self, *a):",10
-        .byte "\t\tself.close()",10
+        .byte "\tdef __exit__(self, *a):",10    ; (an exception on its way: close's
+        .byte "\t\tif a[0] is None:",10       ; own error doesn't replace it, #2.8)
+        .byte "\t\t\tself.close()",10
+        .byte "\t\telse:",10
+        .byte "\t\t\ttry:",10
+        .byte "\t\t\t\tself.close()",10
+        .byte "\t\t\texcept OSError:",10
+        .byte "\t\t\t\tpass",10
         .byte "\tdef __repr__(self):",10
         .byte "\t\treturn '<_io.TextIOWrapper name=%r mode=%r encoding=%r>' % (self.name, self.mode, 'UTF-8')",10
         .byte 0

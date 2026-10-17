@@ -46,6 +46,9 @@ pw_s1    = pw_base + $84    ; (scratch)
 pw_swu   = pw_base + $86    ; U7e: the writer's 3.5" unit whose switched
 pw_swhit = pw_base + $88    ; latch is watched (0: none), and a switch seen
                             ; (by pd_wblk, or a read's vt_scan): sticky
+pw_inrun = pw_base + $8A    ; U8 (#26): a run() is going (repl.s ts_rerun),
+pw_kill  = pw_base + $8C    ; and it, or a statement, ended in a hard stop
+                            ; (unwind.s ex_uncaught: KILL)
 ; The write handle (U7b; one at a time, mailbox #18):
 pw_ctyp  = pw_base + $100   ; pw_create: the new file's type
 pw_src   = pw_base + $102   ; pw_write: where its bytes are (long)
@@ -102,7 +105,7 @@ pw_vid   = pw_base + $1E0   ; the volume's name (16) and creation stamp (4)
 pw_dat   = $033A00          ; the data block the file's end is in (512)
 pw_ix    = $033C00          ; the index block being filled (512)
 pw_mst   = $033E00          ; a tree's master block (512)
-        .assert TS_STATE_END <= pw_base && pw_new + PW_NMAX*2 <= pw_pmode && pw_swhit + 2 <= pw_ctyp && pw_new + PW_NMAX*2 <= pw_ctyp && pw_pool + PW_NMAX*2 <= pw_ist && pw_fl + PW_FMAX*2 <= pw_ixj && pw_tent + 39 <= pw_vid && pw_vid + 20 <= pw_dat && pw_mst + 512 <= nm_heads, "pdwrite.s's state in bank $03"
+        .assert TS_STATE_END <= pw_base && pw_new + PW_NMAX*2 <= pw_pmode && pw_kill + 2 <= pw_ctyp && pw_new + PW_NMAX*2 <= pw_ctyp && pw_pool + PW_NMAX*2 <= pw_ist && pw_fl + PW_FMAX*2 <= pw_ixj && pw_tent + 39 <= pw_vid && pw_vid + 20 <= pw_dat && pw_mst + 512 <= nm_heads, "pdwrite.s's state in bank $03"
 
         LONG pw_alloc_l, pw_alloc
         LONG pw_free_l, pw_free
@@ -112,6 +115,8 @@ pw_mst   = $033E00          ; a tree's master block (512)
         LONG pw_open_l, pw_open
         LONG pw_flush_l, pw_flush
         LONG pw_openpy_l, pw_openpy
+        LONG pw_atprompt_l, pw_atprompt
+        LONG pw_reset_l, pw_reset
         LONG pw_stamp_l, pw_stamp
 
 pw_bits: .byte $80, $40, $20, $10, $08, $04, $02, $01
@@ -1047,6 +1052,48 @@ pw_close:
         sta f:pw_pi
         sta f:pw_swu
         clc
+        rts
+
+;  At >>> (repl.s ts_repl, U8, #26): the writer a hard stop left (KILL,
+; as os._exit) is abandoned: nothing written, the file on the disk as it
+; was (copy-on-write), its new blocks leaked. Else one a run() left open
+; is committed and closed, as CPython's exit closes it (run()'s end, an
+; uncaught exception, an uncaught Ctrl-C). One opened at >>> stays open
+; across statements. A commit that fails says so (the data not saved).
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+pw_atprompt:
+        lda f:pw_kill
+        bne @drop
+        lda f:pw_inrun
+        beq @x
+        lda f:pw_hst
+        beq @x
+        jsl pd_begin_l
+        jsr pw_close
+        php
+        jsl pd_done_l
+        plp
+        bcc @x
+        lda #$0000
+        sta f:pw_inrun
+        sec                     ; (repl.s says it wasn't saved)
+        rts
+@drop:  jsr pw_reset
+@x:     lda #$0000
+        sta f:pw_inrun
+        clc
+        rts
+
+; The writer abandoned (a reset: repl.s ts_init; a hard stop): nothing
+; written, the handle gone, nothing watched.
+; Entry A16 I16; exit A16 I16.
+pw_reset:
+        lda #$0000
+        sta f:pw_hst
+        sta f:pw_swu
+        sta f:pw_swhit
+        sta f:pw_inrun
+        sta f:pw_kill
         rts
 
 ; A writer on a 3.5" (pd_unit 1, 2) watches its drive's switched latch

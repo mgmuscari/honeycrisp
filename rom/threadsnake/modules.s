@@ -1466,6 +1466,246 @@ bi_fcode:
         sta ts_flags
         jmp p0_r0
 
+; ---- writing (T7b U8) ------------------------------------------------------------
+
+; <fw>(op, ...): open()'s writing natives, for prodos.s fl_src's class
+; (one file open for writing at a time, #18: pdwrite.s's handle).
+; - <fw>(0, path, mode): the Python path opened, mode 1 'w' (replaced by
+;   swap, or made) or 2 'a' (appended to, or made); a new file is TXT;
+; - <fw>(1, s): the str s written, each '\n' as CR (ProDOS text, #2.7);
+; - <fw>(2): flush (a commit); <fw>(3): close (a commit, then closed).
+; Each in a disk session of its own (the motors off after). None, or the
+; ProDOS error as CPython's OSError (fw_err).
+bi_fw:
+        ldx #1
+        ldy #3
+        jsr bi_nargs
+        jsr bi_arg0
+        jsr bi_int
+        lda m0
+        beq fw_open
+        cmp #1
+        beq fw_wr
+        jsl pd_begin_l
+        lda m0
+        cmp #2
+        bne @close
+        jsl pw_flush_l
+        bra @done
+@close: jsl pw_close_l
+@done:  php
+        pha
+        jsl pd_done_l
+        pla
+        plp
+        bcc fw_none
+        jmp fw_err0
+fw_none:
+        lda #C_NONE
+        sta r0
+        stz r0+2
+        rts
+fw_wr:  jmp fw_write
+
+; <fw>(0, path, mode)
+fw_open:
+        ldy #4                  ; the path: a str
+        lda [bi_args],y
+        sta t0
+        ldy #6
+        lda [bi_args],y
+        sta t0+2
+        jsr str_t0
+        bcs @str
+        lda t0
+        sta err_a
+        lda t0+2
+        sta err_a+2
+        ldx #ec_fname & $FFFF
+        jmp ts_raise_fc
+@str:   lda t0
+        sta err_b               ; (its repr, for the error)
+        lda t0+2
+        sta err_b+2
+        ldy #8                  ; the mode: 1, 2
+        lda [bi_args],y
+        sta t0
+        ldy #10
+        lda [bi_args],y
+        sta t0+2
+        jsr bi_int
+        lda m0
+        sta f:pw_pmode
+        lda #$0004              ; (TXT: text mode writes text)
+        sta f:pw_ctyp
+        jsl pd_begin_l
+        jsl vt_need_l           ; (sys.path's '/NAME's, as a read's)
+        bcs @vols
+        jsr md_volsync
+@vols:  lda err_b               ; p1 = its characters
+        clc
+        adc #6
+        sta p1
+        lda err_b+2
+        sta p1+2
+        ldy #4
+        lda [err_b],y
+        jsl pw_openpy_l
+        php
+        pha
+        jsl pd_done_l
+        pla
+        plp
+        bcc fw_none
+        jmp fw_err
+
+; <fw>(1, s): s's characters, '\n' made CR, through pd_index (512 at a
+; time; pdwrite.s's own scratch outside pw_crpy and pw_freeold).
+fw_write:
+        ldy #4
+        lda [bi_args],y
+        sta t0
+        ldy #6
+        lda [bi_args],y
+        sta t0+2
+        jsr str_t0
+        bcs @str
+        lda #C_NONE             ; (the class checked it: not reached)
+        sta r0
+        stz r0+2
+        rts
+@str:   lda t0                  ; p2: the characters; m1: how many left
+        clc
+        adc #6
+        sta p2
+        lda t0+2
+        sta p2+2
+        ldy #4
+        lda [t0],y
+        sta m1
+        jsl pd_begin_l
+@chunk: lda m1
+        bne @more
+        jsl pd_done_l
+        jmp fw_none
+@more:  ldy #$0000              ; up to 512 into pd_index
+        M8
+@cp:    lda [p2],y
+        cmp #10
+        bne @c
+        lda #13
+@c:     tyx
+        sta f:pd_index,x
+        M16
+        iny
+        tya
+        cmp m1
+        bcs @cut
+        cpy #512
+        M8
+        bcc @cp
+        M16
+@cut:   tya                     ; (Y: this chunk's length)
+        sta m1+2
+        lda p2
+        clc
+        adc m1+2
+        sta p2
+        bcc @p
+        inc p2+2
+@p:     lda m1
+        sec
+        sbc m1+2
+        sta m1
+        lda #pd_index & $FFFF
+        sta f:pw_src
+        lda #^pd_index
+        sta f:pw_src+2
+        lda p2                  ; (pw_write uses p2: kept)
+        pha
+        lda p2+2
+        pha
+        lda m1+2
+        jsl pw_write_l
+        ply
+        sty p2+2
+        ply
+        sty p2
+        bcc @chunk
+        pha
+        jsl pd_done_l
+        pla
+        bra fw_err0
+
+; The ProDOS error A of a write, as CPython's (the path in err_b for
+; fw_err; none for fw_err0's: a write, a flush, a close).
+fw_err0:
+        ldx #$0000
+        bra fw_e
+fw_err:
+        ldx #$0001
+fw_e:   and #$00FF
+        sta m0
+        txa
+        sta m0+2                ; (1: a path to name)
+        ldx #$0000
+@find:  lda fw_errs,x           ; code, message with a path, without
+        and #$00FF
+        beq @got                ; (0: the last, EIO)
+        cmp m0
+        beq @got
+        txa
+        clc
+        adc #5
+        tax
+        bra @find
+@got:   lda m0+2
+        beq @nop
+        lda fw_errs+1,x
+        bra @r
+@nop:   lda fw_errs+3,x
+@r:     tax
+        jmp ts_raise
+fw_errs:
+        .byte $46
+        .word e_fnf & $FFFF, e_wnf0 & $FFFF
+        .byte $44
+        .word e_fnf & $FFFF, e_wnf0 & $FFFF
+        .byte $4B
+        .word e_isdir & $FFFF, e_eio & $FFFF
+        .byte $4E
+        .word e_perm & $FFFF, e_perm0 & $FFFF
+        .byte $2B
+        .word e_rofs & $FFFF, e_rofs0 & $FFFF
+        .byte $48
+        .word e_nospc & $FFFF, e_nospc & $FFFF
+        .byte $49
+        .word e_nospc & $FFFF, e_nospc & $FFFF
+        .byte $40
+        .word e_inval & $FFFF, e_inval0 & $FFFF
+        .byte $45
+        .word e_wvol & $FFFF, e_wvol & $FFFF
+        .byte $2E
+        .word e_swap & $FFFF, e_swap & $FFFF
+        .byte $50
+        .word e_onew & $FFFF, e_onew & $FFFF
+        .byte $43
+        .word e_wclosed & $FFFF, e_wclosed & $FFFF
+        .byte 0
+        .word e_eio & $FFFF, e_eio & $FFFF
+e_wnf0: .byte "FileNotFoundError: [Errno 2] No such file or directory",0
+e_perm: .byte "OSError: [Errno 13] Permission denied: ",7,0
+e_perm0: .byte "OSError: [Errno 13] Permission denied",0
+e_rofs: .byte "OSError: [Errno 30] Read-only file system: ",7,0
+e_rofs0: .byte "OSError: [Errno 30] Read-only file system",0
+e_nospc: .byte "OSError: [Errno 28] No space left on device",0
+e_inval: .byte "OSError: [Errno 22] Invalid argument: ",7,0
+e_inval0: .byte "OSError: [Errno 22] Invalid argument",0
+e_wvol: .byte "OSError: a write's '/NAME' names a volume and a folder, or a volume no drive holds now",0
+e_swap: .byte "OSError: the disk was changed while a file was open for writing",0
+e_onew: .byte "OSError: only one file may be open for writing",0
+e_wclosed: .byte "ValueError: I/O operation on closed file.",0
+
 e_fnf:  .byte "FileNotFoundError: [Errno 2] No such file or directory: ",7,0
 e_eio:  .byte "OSError: [Errno 5] Input/output error",0
 e_isdir: .byte "OSError: [Errno 21] Is a directory: ",7,0

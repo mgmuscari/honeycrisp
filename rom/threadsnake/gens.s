@@ -711,6 +711,7 @@ bi_genpl:
         .byte 0, 0, 0                                               ; open, <fread>, <filecode>
         .byte 0, 0, 0, 0, 0, 0, 0, 0, 0                             ; <imp> .. <initing>
         .byte 0, 0                                                  ; <bisrc>, <findsrc>
+        .byte 0                                                     ; <fw>
         .byte 0, 0, 0, 0, 0                                         ; <text> .. <clear>
         .byte 0, 0, 0, 0, 0                                         ; <plot> .. <fill>
         .byte 0, 0, 0, 0, 0                                         ; <hgr> .. <tone>

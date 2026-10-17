@@ -5443,4 +5443,34 @@ mod tests {
         assert_eq!(pw_close(&mut r).0, 0x2E);
         sn(&mut r, "pd_done_l", 0);
     }
+
+    #[test]
+    fn pw_an_append_refused_for_a_swap_closes_with_the_swap_s_error() {
+        // The verifier's #30, lead #31: a poisoned handle's close is its
+        // poison ($2E), before anything is looked up, for 'a' as for a create.
+        use crate::prodos::{build, Node, BLOCKS_800K};
+        let a = build(&[Node::File("log.txt".into(), vec![b'l'; 3000]), Node::File("keep.txt".into(), vec![b'k'; 700])], "MINE", BLOCKS_800K).unwrap();
+        for at in [2, 6] {
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            r.insert_disk_at(0, &a).unwrap();
+            sn(&mut r, "pd_begin_l", 0);
+            assert_eq!(pw_open(&mut r, 1, 2, "LOG.TXT", 2), (0, false));
+            for (i, &b) in vec![b'n'; 4096].iter().enumerate() {
+                crate::cpu::Bus::write(&mut r.m.sys, 0x02_0000 + i as u32, b);
+            }
+            poke16(&mut r, sym("pw_src"), 0);
+            poke16(&mut r, sym("pw_src") + 2, 2);
+            let mut n = 0;
+            let c = r.call_hook(sym("pw_write_l"), 4096, 100_000_000, sym("pd_wblk"), |m| {
+                n += 1;
+                if n == at {
+                    let copy = m.sys.iwm.drives35[0].disk.as_mut().unwrap().to_image();
+                    m.insert_disk(0, &copy, "copy.po").unwrap();
+                }
+            }).unwrap();
+            assert_eq!((c.a, c.p & 1), (0x2E, 1), "at {at}: the write refused");
+            assert_eq!(pw_close(&mut r), (0x2E, true), "at {at}: close says the disk changed");
+            sn(&mut r, "pd_done_l", 0);
+        }
+    }
 }
