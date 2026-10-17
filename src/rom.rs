@@ -3696,6 +3696,87 @@ mod tests {
         assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 
+    /// #83: a 24-bit symbol where the mode has no long form. Only ORA, AND,
+    /// EOR, ADC, STA, LDA, CMP and SBC have long and long,X; nothing else
+    /// does, so the assembler quietly keeps the low 16 bits and the access
+    /// goes through DBR. Over `files`: the operand's first symbol, unless
+    /// it's forced (`f:` or `a:`), masked (`&`), or the instruction has no
+    /// data operand. A table in the code's own ROM bank is fine: each bank's
+    /// code runs with DBR = that bank (the seam's LONG veneers set it), but
+    /// verify.s's, which runs with DBR = $04.
+    fn long_lint(files: &[(&str, &str)]) -> Vec<String> {
+        let src: String = files.iter().map(|(_, t)| *t).collect();
+        let img = assemble(&src, ROM_BASE, ROM_SIZE, 0xFF).unwrap();
+        let no_data = ["jsr", "jmp", "jsl", "jml", "brl", "bra", "bcc", "bcs", "beq", "bne", "bmi", "bpl", "bvc", "bvs", "pea", "per", "mvn", "mvp", "rep", "sep", "cop", "brk", "wdm"];
+        let long = ["ora", "and", "eor", "adc", "sta", "lda", "cmp", "sbc"];
+        let mut bad = Vec::new();
+        for (name, text) in files {
+            // (the code's bank: its last label's)
+            let mut bank = None;
+            for (n, raw) in text.lines().enumerate() {
+                let mut code = raw.trim();
+                if let Some(i) = code.find(';').filter(|_| !code.contains('\'')) {
+                    code = code[..i].trim();
+                }
+                if let Some((l, rest)) = code.split_once(':').filter(|(l, _)| !l.contains(' ') && !l.is_empty()) {
+                    if l != "f" && l != "a" && l != "z" {
+                        if let Some(&a) = img.symbols.get(l).filter(|&&a| a >= ROM_BASE) {
+                            bank = Some(a >> 16);
+                        }
+                        code = rest.trim();
+                    }
+                }
+                let (mn, operand) = code.split_once(char::is_whitespace).map_or((code, ""), |(m, o)| (m, o.trim()));
+                let mn = mn.to_ascii_lowercase();
+                if mn.len() != 3 || mn.starts_with('.') || operand.is_empty() || no_data.contains(&mn.as_str()) {
+                    continue;
+                }
+                if operand.starts_with(['#', '[', '(']) || ["f:", "a:", "z:"].iter().any(|p| operand.starts_with(p)) || operand.contains('&') {
+                    continue;
+                }
+                let (expr, idx) = match operand.rsplit_once(',') {
+                    Some((e, i)) => (e.trim(), i.trim().to_ascii_lowercase()),
+                    None => (operand, String::new()),
+                };
+                if idx == "s" {
+                    continue;
+                }
+                let ident: String = expr.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$').collect();
+                let v = if let Some(h) = ident.strip_prefix('$') { u32::from_str_radix(h, 16).ok() } else { img.symbols.get(&ident).copied() };
+                let Some(v) = v else { continue };
+                let own = bank == Some(v >> 16) && *name != "threadsnake/verify.s";
+                if v > 0xFFFF && !(long.contains(&mn.as_str()) && idx != "y") && !own {
+                    bad.push(format!("{name}:{}: {}  (${v:06X}: no long form, DBR's bank)", n + 1, raw.trim()));
+                }
+            }
+        }
+        bad
+    }
+
+    #[test]
+    fn no_24_bit_operand_loses_its_bank() {
+        let bad = long_lint(FILES);
+        assert!(bad.is_empty(), "{} hits:\n{}", bad.len(), bad.join("\n"));
+    }
+
+    /// The lint's two catches: $FE code reading $FC's table by Y, and
+    /// verify.s (DBR $04) reading its own bank's table by Y.
+    #[test]
+    fn a_table_read_through_the_wrong_bank_is_flagged() {
+        let mutate = |file: &str, at: &str, add: &str| {
+            let files: Vec<(&str, String)> = FILES.iter().map(|(n, t)| {
+                let t = if *n == file { assert!(t.contains(at), "{at}"); t.replacen(at, &format!("{at}{add}"), 1) } else { t.to_string() };
+                (*n, t)
+            }).collect();
+            let refs: Vec<(&str, &str)> = files.iter().map(|(n, t)| (*n, t.as_str())).collect();
+            long_lint(&refs)
+        };
+        let bad = mutate("threadsnake/vm.s", "        lda bi_kwok,y\n", "        lda bd_kinds,y\n");
+        assert!(bad.len() == 1 && bad[0].contains("lda bd_kinds,y"), "{bad:?}");
+        let bad = mutate("threadsnake/verify.s", "        inc tv_runs\n", "        lda tv_rf,y\n");
+        assert!(bad.len() == 1 && bad[0].contains("lda tv_rf,y"), "{bad:?}");
+    }
+
     /// #83: verify.s's exception is its declared work area, not the tv_
     /// prefix: a tv_ name outside it is flagged.
     #[test]
