@@ -4521,6 +4521,24 @@ track the drives. Before, every re-read of a 3.5" name appended another
 
 #### T7b: writing, save(), and the compiled cache
 
+**Carried forward from T7a's close (reviewer, mailbox #52; ruled):**
+- **Writes are strict where '/X' is ambiguous.** A write (create,
+  `open(..., 'w'/'a')`, `save()`) whose path's first component names
+  both an online volume and a root folder raises OSError and writes
+  nothing. So does a write through a volume that was ejected and would
+  fall through to a root folder. Reads keep T7a's rules. This needs a
+  pin, and an `/audit` item.
+- **wrblk keeps pd_blk's one-block session cache coherent.** It updates
+  or invalidates the cache. Pin: a block written, then read back in the
+  same session.
+- **Tier 2 resolves volumes itself,** over ProDOS's ON_LINE list. A stock
+  ROM sees more volumes than T7a's three drives (slot 6 drive 2,
+  SmartPort, the RAM disk), so '/' and '/X' must be defined over that
+  list with the same precedence.
+- **Read a track at a time** (T7a's Open list) is worth doing in T7b's
+  U6, since writes want the same per-track buffer.
+
+
 | Unit | Builds | RED pin |
 |---|---|---|
 | U6 | `wrblk` on both drives: GCR encode, the IWM's write mode (Q6/Q7) and its handshake, write-protect refused before the first write, and every block read back after writing | a block written and read back on each drive; a protected disk raises, with the image unchanged |
