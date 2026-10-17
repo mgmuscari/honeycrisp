@@ -109,11 +109,15 @@ fi
 export TS_GATE=1
 while :; do l=$(sysctl -n vm.loadavg 2>/dev/null | awk '{print int($2)}'); [ "${l:-0}" -le 16 ] && break; sleep 20; done
 export CARGO_TARGET_DIR=${GATE_TARGET:-${TMPDIR:-/tmp}/iigs-gate-target} CARGO_BUILD_JOBS=4
+# Two test binaries' tests at a time, and two workers inside each corpus
+# suite (TS_ORACLE_JOBS: the oracle, tsverify_corpus, tscache_corpus): at
+# 4x4 the corpus suites held ~800% CPU while Maddy used the Mac (lead, 2026-10-17).
+export TS_ORACLE_JOBS=${TS_ORACLE_JOBS:-2}
 
 status=0
 run() {
     echo "-- $*"
-    nice -n 15 "$@" -- --test-threads=4 2>&1 | grep -E '^test result|FAILED|panicked|^error|differ|skipped'
+    nice -n 15 "$@" -- --test-threads=2 2>&1 | grep -E '^test result|FAILED|panicked|^error|differ|skipped'
     [ "${PIPESTATUS[0]}" = 0 ] || status=1
 }
 case "$sel" in
