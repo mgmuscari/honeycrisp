@@ -89,6 +89,14 @@ impl Repl {
     /// T7b U10a: every compile from here on goes through the ROM's
     /// verifier (verify.s, TSF_VERIFY); a reject is SystemError: bad
     /// bytecode. A test's switch: nothing in the ROM sets it.
+    /// T7b U10b: every compile from here on is saved as a cache image and
+    /// loaded back, and the program runs what was loaded (cache.s,
+    /// TSF_ROUNDTRIP). A test's switch.
+    pub fn roundtrip_compiles(&mut self) {
+        let f = self.m.sys.read(TS_FLAGS as u32 + 1);
+        self.m.sys.write(TS_FLAGS as u32 + 1, f | 2);
+    }
+
     pub fn verify_compiles(&mut self) {
         let f = self.m.sys.read(TS_FLAGS as u32 + 1);
         self.m.sys.write(TS_FLAGS as u32 + 1, f | 1);

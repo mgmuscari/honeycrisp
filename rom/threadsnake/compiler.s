@@ -163,11 +163,17 @@ cp_compile:
         lda #$0000              ; (the argument is used up)
         sta f:cp_gd
         sta f:cp_gd+2
-        lda ts_flags            ; (a test's TSF_VERIFY: the verifier on what
-        and #TSF_VERIFY+TSF_DRIVER ; it made, every global site unfilled; not
-        cmp #TSF_VERIFY         ; on the ROM's own, CF_DRIVER, never cached)
-        beq @vf
-        rts
+        lda ts_flags            ; (the tests' switches, never on the ROM's
+        and #TSF_PRELUDE+TSF_DRIVER ; own code, the prelude's and the
+        bne @x                  ; driver's: never cached)
+        lda ts_flags            ; TSF_ROUNDTRIP: saved and loaded back,
+        and #TSF_ROUNDTRIP      ; which the program then runs (U10b)
+        beq @nrt
+        jsr cp_roundtrip
+@nrt:   lda ts_flags            ; TSF_VERIFY: the verifier on what it made,
+        and #TSF_VERIFY         ; every global site unfilled
+        bne @vf
+@x:     rts
 @vf:    lda #1
         jsl tv_module_l
         bcs @bad
@@ -175,6 +181,47 @@ cp_compile:
 @bad:   ldx #ed_badbc & $FFFF
         jml ts_raise_fd_l
 ed_badbc: .byte "SystemError: bad bytecode",0
+
+; TSF_ROUNDTRIP (a test's, T7b U10b): the code p0 to a cache image
+; (cache.s cc_save_l) and back (cc_load_l, which verifies it): p0 = the
+; code loaded. A refusal is SystemError: cache round trip refused.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+cp_roundtrip:
+        jsr fd_hold             ; (the compiled root, through the save)
+        ldy #CO_GLOBALS         ; every loaded code's module: the root's
+        lda [p0],y
+        sta f:cc_glob_l
+        iny
+        iny
+        lda [p0],y
+        sta f:cc_glob_l+2
+        lda #$0000              ; (no source in a round trip)
+        sta f:cc_slen_l
+        sta f:cc_scrc_l
+        jsl cc_save_l
+        bcs cp_rt_bad
+cp_rt_saved:                    ; (a test's breakpoint: r0 the image)
+        lda r0
+        sta t0
+        sta p0
+        lda r0+2
+        sta t0+2
+        sta p0+2
+        jsr fd_hold             ; (the image, through the load)
+        jsl cc_load_l
+        bcs cp_rt_bad
+cp_rt_loaded:                   ; (a test's breakpoint: r0 the code loaded)
+        jsr fd_drop
+        jsr fd_drop
+        lda r0                  ; the code loaded
+        sta p0
+        lda r0+2
+        sta p0+2
+        rts
+cp_rt_bad:
+        ldx #ed_rtbad & $FFFF
+        jml ts_raise_fd_l
+ed_rtbad: .byte "SystemError: cache round trip refused",0
 
 ; ---- statements -------------------------------------------------------
 

@@ -5089,6 +5089,55 @@ runs (U10b, U10c). The VM gains no check (#49: B's checks cost 2.6-3.8%).
     corpus reports this rather than asserting it.
 - **Size:** verify.s is 6,052 bytes of $FF, leaving 13.6 KB.
 
+**U10b, as built (#89, #90).** The cache's image and its in-memory round
+trip. Nothing touches a disk yet; that's U10c.
+- **The image** is described in src/tscache.rs, the host's reference:
+  a header ("TSPC", the format, TS_BC_VERSION, the build ID, the source's
+  length and CRC-16, the body's length and CRC-16); the names; then the
+  code objects, children first. Each code object travels in the
+  compiler's own layout, relinked, with its constants tagged: a cell, a
+  str, a tuple (4 deep at most), a name, a code.
+- **The ROM** (cache.s, bank $FF after verify.s):
+  - `cc_save_l` writes the image byte for byte as the host's save does;
+  - `cc_load_l` reads it back, in order: the header; every name checked,
+    then each interned; each code allocated, held, copied, relinked, its
+    constants built; then tv_module_l on the root.
+  - Their work area is bank 4, as the verifier's. They keep DP t0-p2,
+    and never the heap's own state (hp_ptr follows p2); restoring that
+    would rewind allocation.
+- **The build ID** is a CRC-32 over the ROM image with its slot zeroed.
+  rom.rs writes it into `ts_build` after assembly.
+- **The interning rule (#53, #69.3, #90):** a name is an identifier, or
+  one of `<lambda>`, `<genexpr>`, `<mkclass>` and `<ns>`, the only
+  `<...>` names the compiler puts in user code (measured: 22,814
+  references over the corpus). Every name is checked before any is
+  interned. A lint ties the ROM's list to the host's, and each name to a
+  string the ROM itself interns.
+- **Before the verifier runs**, a collection may follow what load built,
+  so:
+  - a cell constant is an int or an immediate, never a pointer;
+  - constants must fit the object;
+  - every relinked field lies past the constants: never the header or a
+    constant slot.
+- **A code object's size in the image is its layout's,** CO_GSL plus
+  whole sites. The allocator may give an object a few bytes more (a free
+  block's rest too small to split); no image carries them, and load
+  zeroes any it's given.
+- **Measured:**
+  - every corpus program runs the same through the round trip
+    (TSF_ROUNDTRIP: each compile saved, loaded, and run as loaded), normal
+    and torture: 1,254 and 1,229 compiles;
+  - at each one, the ROM's image is the host's, it reads back, and what
+    was loaded saves to the same image;
+  - the largest image is 52,971 bytes.
+- **Pins:** 17 planted images, each refused for its own reason. The
+  checks are the magic, the format, TS_BC_VERSION, the build ID, the
+  source, the body CRC, truncation, `<fw>`, `<keysort>`, `a-b`, CO_STACK
+  1 (the verifier's), tag 5, a pointer cell, a tuple 5 deep, a code
+  reference forward, and a name operand past the names. The host's
+  reader refuses the structural ones too.
+- **Size:** cache.s is 3,412 bytes; $FF has 10.2 KB left.
+
 **Estimate:** T7a has 6 units, about 4-6 hours of team time. T7b has 6
 units plus the audit, about 8-12 hours. The risks are the write
 protocol's timing on the emulator, crash ordering, and the cache's

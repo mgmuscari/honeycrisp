@@ -628,6 +628,8 @@ TSF_DRIVER = $80            ; compiling Pythia's driver: its code is CF_DRIVER
 TSF_VERIFY = $0100          ; (a test's, T7b U10a) every compile's code goes
                             ; through the verifier (verify.s): a reject is
                             ; SystemError: bad bytecode
+TSF_ROUNDTRIP = $0200       ; (a test's, T7b U10b) every compile's code is
+                            ; saved as a cache and loaded back (cache.s)
 ; the VM's registers (24-bit pointers in 4 bytes, top byte 0)
 vm_ip      = $04            ; next bytecode
 vm_sp      = $08            ; next free cell of the value stack

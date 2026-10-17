@@ -61,6 +61,7 @@ rom_files!(
     "threadsnake/sony.s",
     "threadsnake/pdwrite.s",
     "threadsnake/verify.s",
+    "threadsnake/cache.s",
 );
 
 /// `SOURCE` line number (1-based) -> "file:line".
@@ -104,10 +105,26 @@ pub const ROM_SIZE: usize = 0x4_0000;
 /// Assemble Palimpsest into its 256 KB image.
 pub fn image() -> Result<Vec<u8>, String> {
     assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF)
-        .map(|img| img.bytes)
+        .map(|img| {
+            let mut b = img.bytes;
+            // T7b U10b: the build ID, a CRC-32 over the image with its slot 0
+            // (cache.s ts_build): a cache from another build never loads
+            let at = (img.symbols["ts_build"] - ROM_BASE) as usize;
+            let id = crate::tscache::crc32(&b);
+            b[at..at + 4].copy_from_slice(&id.to_le_bytes());
+            b
+        })
         .map_err(|errs| {
             errs.iter().map(|e| format!("{}: {}", source_line(e.line), e.msg)).collect::<Vec<_>>().join("\n")
         })
+}
+
+/// The build ID image() writes (T7b U10b).
+pub fn build_id() -> u32 {
+    let b = image().unwrap();
+    let img = assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF).unwrap();
+    let at = (img.symbols["ts_build"] - ROM_BASE) as usize;
+    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
 }
 
 /// The 128 KB build, banks $FE-$FF, for ROM 01 boards: Palimpsest without
@@ -3647,9 +3664,12 @@ mod tests {
         // declared work area, TV_VLO..TV_VHI, are bank-4 offsets, absolute
         // by design; #83)
         let (vlo, vhi) = (img.symbols["TV_VLO"], img.symbols["TV_VHI"]);
+        // (and cache.s's cc_* names, T7b U10b: DBR = $04 as well)
+        let (clo, chi) = (img.symbols["CC_VLO"], img.symbols["CC_VHI"]);
         let no_data = ["jsr", "jmp", "jsl", "jml", "brl", "bra", "bcc", "bcs", "beq", "bne", "bmi", "bpl", "bvc", "bvs", "pea", "mvn", "mvp"];
         let mut bad = Vec::new();
         for (name, text) in files.iter().filter(|(n, _)| n.starts_with("threadsnake/") && !n.ends_with("bridge.s")) {
+            let own_bank4 = *name == "threadsnake/verify.s" || *name == "threadsnake/cache.s";
             for (n, raw) in text.lines().enumerate() {
                 let mut code = raw.trim();
                 if let Some(i) = code.find(';').filter(|_| !code.contains('\'')) {
@@ -3664,6 +3684,16 @@ mod tests {
                 let mn = mn.to_ascii_lowercase();
                 if mn.len() != 3 || mn.starts_with('.') || operand.is_empty() || no_data.contains(&mn.as_str()) {
                     continue;
+                }
+                // (#93.1: in the two DBR = $04 files, `f:` on a work-area
+                // offset reads bank 0: a long address needs TV_W in it)
+                if let Some(long) = operand.strip_prefix("f:").filter(|_| own_bank4) {
+                    let id: String = long.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                    if let Some(&v) = img.symbols.get(&id) {
+                        if (vlo..vhi).contains(&v) || (clo..chi).contains(&v) {
+                            bad.push(format!("{name}:{}: {}  (a bank-4 offset read long: bank 0)", n + 1, raw.trim()));
+                        }
+                    }
                 }
                 if operand.starts_with(['#', '[', '(']) || operand.starts_with("f:") || operand.starts_with("a:") || operand.starts_with("z:") {
                     continue;
@@ -3681,7 +3711,8 @@ mod tests {
                 if v < 0x100 && idx == "y" && mn != "ldx" && mn != "stx" {
                     bad.push(format!("{at}  (direct page,Y assembles absolute)"));
                 }
-                let own_dbr = *name == "threadsnake/verify.s" && ident.starts_with("tv_") && (vlo..vhi).contains(&v);
+                let own_dbr = *name == "threadsnake/verify.s" && ident.starts_with("tv_") && (vlo..vhi).contains(&v)
+                    || *name == "threadsnake/cache.s" && ident.starts_with("cc_") && (clo..chi).contains(&v);
                 if (0x100..=0xFFFF).contains(&v) && !own_dbr {
                     bad.push(format!("{at}  (bank-0 address needs f:)"));
                 }
@@ -3775,6 +3806,34 @@ mod tests {
         assert!(bad.len() == 1 && bad[0].contains("lda bd_kinds,y"), "{bad:?}");
         let bad = mutate("threadsnake/verify.s", "        inc tv_runs\n", "        lda tv_rf,y\n");
         assert!(bad.len() == 1 && bad[0].contains("lda tv_rf,y"), "{bad:?}");
+    }
+
+    /// T7b U10b: the build ID is the image's CRC-32 with its slot 0, and
+    /// any change to the ROM's source changes it.
+    #[test]
+    fn the_build_id_is_the_images_crc() {
+        let id = build_id();
+        let img = assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF).unwrap();
+        assert_ne!(id, 0);
+        assert_eq!(id, crate::tscache::crc32(&img.bytes));
+        let other = SOURCE.replace("ts_build: .byte 0, 0, 0, 0", "ts_build: .byte 0, 0, 0, 0\n        nop");
+        let img2 = assemble(&other, ROM_BASE, ROM_SIZE, 0xFF).unwrap();
+        assert_ne!(crate::tscache::crc32(&img2.bytes), id);
+    }
+
+    /// #93.1: `f:` on a bank-4 work-area offset, in verify.s or cache.s,
+    /// is flagged (it reads bank 0).
+    #[test]
+    fn a_work_area_offset_read_long_is_flagged() {
+        for (file, at, add) in [("threadsnake/cache.s", "cc_load:\n", "        lda f:cc_dps\n"), ("threadsnake/verify.s", "        inc tv_runs\n", "        lda f:tv_why\n")] {
+            let files: Vec<(&str, String)> = FILES.iter().map(|(n, t)| {
+                let t = if *n == file { assert!(t.contains(at)); t.replacen(at, &format!("{at}{add}"), 1) } else { t.to_string() };
+                (*n, t)
+            }).collect();
+            let refs: Vec<(&str, &str)> = files.iter().map(|(n, t)| (*n, t.as_str())).collect();
+            let bad = operand_lint(&refs);
+            assert!(bad.len() == 1 && bad[0].contains("read long"), "{file}: {bad:?}");
+        }
     }
 
     /// #83: verify.s's exception is its declared work area, not the tv_

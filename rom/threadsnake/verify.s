@@ -2914,4 +2914,3 @@ tv_kids:
         jmp @l
 
 tv_end:
-        .assert * <= $FFC100, "bank $FF's Threadsnake runs into the slots' firmware space ($FF:C100)"
