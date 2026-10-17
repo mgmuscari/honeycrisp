@@ -4435,6 +4435,24 @@ asserts both sides).
   reaching the bridge (rdblk) had its return address overwritten,
   because Palimpsest's code there runs from `$01FF`.
 
+**U4g, as built** (mailbox #30, #32, #34, #36; Maddy's ask: a faster
+gate). `scripts/gate.sh [--milestone] [BASE]` exports the index's tree
+and runs, in release:
+- **docs only** (`docs/**` except `threadsnake-deviations.md`, which
+  the oracle reads, and top-level `*.md`): `cargo test --release --lib`;
+- **anything else:** `cargo test --release --workspace` (lib, the oracle
+  with its torture corpus, pythia, real_rom and the rest);
+- **`--milestone`** adds one debug run of lib, the oracle and pythia, for
+  overflow checks and `debug_assert`s.
+
+One target dir (`GATE_TARGET`) is shared across gates. It runs at nice
+15 with 4 jobs and 4 test threads, after a wait for the load to fall to
+16. `gate.sh --select` prints the choice for the paths on stdin; a lib
+test (`gate_selection`) pins it, the verifier's #33 cases and #36's
+included. From U4g on, every commit's tree passes gate.sh, and the
+milestones (U5, the close) pass gate.sh --milestone. The bench stays
+separate.
+
 #### T7b: writing, save(), and the compiled cache
 
 | Unit | Builds | RED pin |
