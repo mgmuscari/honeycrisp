@@ -468,7 +468,7 @@ Each unit is one commit, test first. Every suite stays green.
 
 Guessed, and needing human review:
 - The default model in the OpenRouter preset (the launcher's
-  `deepseek/deepseek-v4.1-flash`).
+  `deepseek/deepseek-v4.1-flash`; since 2026-10-18 `deepseek/deepseek-v4.1-flash-1017`).
 - That max_tokens 4000 should be on by default in the web form, given
   that the visitor pays.
 - The exact wording of the About change.
