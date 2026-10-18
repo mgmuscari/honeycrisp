@@ -107,6 +107,9 @@ struct Shared {
     wall_secs: u64,
     /// Source memory (`Env::definitions`): for the machine's life.
     defs: Vec<(String, String)>,
+    /// The drives' catalog: asked for, then delivered at a frame wrap.
+    want_cat: bool,
+    catalog: String,
     /// What the user typed into the running session, not yet read (P7).
     said: VecDeque<String>,
     /// The user's take-over (P7 (3)): asked for, and the machine holding.
@@ -188,6 +191,14 @@ impl Backend for LinkBackend {
 
     fn drive_busy(&mut self, on: bool) {
         self.0.with(|s| s.busy = on);
+    }
+
+    fn wants_catalog(&self) -> bool {
+        self.0.with(|s| s.want_cat)
+    }
+
+    fn disk_catalog(&mut self, text: &str) {
+        self.0.with(|s| { s.catalog = text.to_string(); s.want_cat = false; });
     }
 
     fn pause(&mut self, p: Option<&Pause>) {
@@ -482,6 +493,15 @@ impl Env for WebEnv {
         self.link.with(|s| s.busy)
     }
 
+    async fn disks(&mut self) -> String {
+        self.link.with(|s| s.want_cat = true);
+        let until = self.frames() + FRAME_FRAMES;
+        while self.link.with(|s| s.want_cat) && !self.cancelled() && self.frames() < until {
+            next_poll().await;
+        }
+        self.link.with(|s| if std::mem::take(&mut s.want_cat) { String::new() } else { s.catalog.clone() })
+    }
+
     fn pause(&self) -> Option<Pause> {
         self.link.with(|s| s.pause.clone())
     }
@@ -655,6 +675,23 @@ in <module>, line 5"), "{p}");
         assert!(p.contains("YOUR DEFINITIONS (from your execs, the latest of each; do \"source\" shows them):\n  f(x): 3 lines\n"), "{p}");
         let p = page.asked[2]["messages"][1]["content"].as_str().unwrap();
         assert!(p.contains(r#"exec "print(6*7)": printed "42\x0A""#), "{p}");
+    }
+
+    #[test]
+    fn the_agent_sees_what_each_drive_holds() {
+        // Maddy's agent couldn't find the BOIDS.py a previous session saved
+        // (there's no way to list a disk from Python). Each observation now
+        // says what each drive holds, by the names open() and import take.
+        let (mut m, mut d, mut w) = palimpsest("run the program on the disk");
+        let f = |n: &str, s: &str| crate::prodos::Node::File(n.into(), s.as_bytes().to_vec());
+        let img = crate::prodos::build_at(&[f("BOIDS.py", "print('boids')\n")], "WORK", crate::prodos::BLOCKS_140K, [0; 4]).unwrap();
+        m.insert_disk(0, &img, "work.po").unwrap();
+        let mut page = Page::new(&[reply("done", &["It is BOIDS.py on /WORK."])]);
+        run(&mut m, &mut d, &mut w, &mut page, |_, _| false);
+        let p = page.asked[0]["messages"][1]["content"].as_str().unwrap();
+        assert!(p.contains("DISKS"), "{p}");
+        assert!(p.contains("5.25\" drive 1: /WORK: BOIDS.py"), "{p}");
+        assert!(!p.contains("drive 2"), "only drives with a disk: {p}");
     }
 
     #[test]

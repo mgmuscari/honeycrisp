@@ -315,6 +315,13 @@ impl System {
                     card.video_frame(&self.fb, FB_W, FB_H);
                 }
             }
+            // Catalog tap, also pull-based: read only when an agent asks.
+            if self.slots.iter().flatten().any(|c| c.wants_catalog()) {
+                let text = self.disk_catalog();
+                for card in self.slots.iter_mut().flatten() {
+                    if card.wants_catalog() { card.disk_catalog(&text); }
+                }
+            }
 
         }
         // Scanline interrupt fires as the VGC starts a line whose SCB has bit 6.
@@ -322,6 +329,21 @@ impl System {
             && crate::board::SlowRam::at(&crate::board::Faulted { slow: &self.mem.slow, board: &self.board }, 0x1_9D00 + self.line) & 0x40 != 0 {
             self.vgc_flags |= 0x20;
         }
+    }
+
+    /// What each drive holds, a line a drive with a disk: its kind and
+    /// number, then `prodos::catalog` (or that it isn't ProDOS).
+    pub fn disk_catalog(&mut self) -> String {
+        let mut lines = Vec::new();
+        for i in 0..2 {
+            for (kind, img) in [("3.5\"", self.iwm.drives35[i].disk.as_mut().map(|d| d.to_image())),
+                                ("5.25\"", self.iwm.disks[i].as_ref().map(|d| d.to_image()))] {
+                let Some(img) = img else { continue };
+                let what = crate::prodos::catalog(&img).unwrap_or_else(|| "a disk that isn't ProDOS".into());
+                lines.push(format!("{kind} drive {}: {what}", i + 1));
+            }
+        }
+        if lines.is_empty() { "no disk in any drive".into() } else { lines.join("\n") }
     }
 
     /// Bring the SCC up to the current cycle (its timing is finer than a line).

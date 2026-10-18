@@ -397,6 +397,23 @@ pub struct Entry {
     pub eof: usize,
 }
 
+/// A volume's root as a line for the agent ("/WORK: BOIDS.py, pkg/"): each
+/// entry by its Python name (the name map's, else the ProDOS name), a
+/// folder with a slash, the map itself left out; None for an image that
+/// isn't ProDOS. What Maddy's agent couldn't see when it went looking for
+/// the program a previous session saved.
+pub fn catalog(img: &[u8]) -> Option<String> {
+    let v = Volume::new(img);
+    let head = v.try_block(VOL_KEY).ok()?;
+    if head[4] >> 4 != 0xF || head[4] & 15 == 0 { return None; }
+    let map = v.index(VOL_KEY).unwrap_or_default();
+    let names: Vec<String> = v.entries(VOL_KEY).into_iter().filter(|e| e.name != INDEX_NAME).map(|e| {
+        let py = map.iter().find(|(_, pd)| pd.eq_ignore_ascii_case(&e.name)).map_or(e.name.clone(), |(py, _)| py.clone());
+        if e.storage == 0xD { format!("{py}/") } else { py }
+    }).collect();
+    Some(format!("/{}: {}", v.name(), if names.is_empty() { "(empty)".into() } else { names.join(", ") }))
+}
+
 /// A ProDOS image, read-only.
 pub struct Volume<'a> {
     pub img: &'a [u8],
@@ -1319,5 +1336,19 @@ mod tests {
         assert_eq!(&img[b * BLOCK + off + 0x21..b * BLOCK + off + 0x25], &st, "modified");
         assert!(check(&img).ok());
         assert_eq!(&build(&[f("a.py", "a")], "D", BLOCKS_140K).unwrap()[VOL_KEY * BLOCK + 4 + 0x18..VOL_KEY * BLOCK + 4 + 0x1C], &[0; 4]);
+    }
+
+    #[test]
+    fn a_catalog_names_a_volumes_files_as_python_sees_them() {
+        // Maddy's agent couldn't find the BOIDS.py a previous session saved:
+        // the host now shows each drive's root, in the names open() and
+        // import take, folders with a slash, PYNAMES left out.
+        let f = |n: &str, s: &str| Node::File(n.into(), s.as_bytes().to_vec());
+        let nodes = vec![f("BOIDS.py", "x = 1\n"), f("notes.txt", "hi\n"), Node::Dir("pkg".into(), vec![f("m.py", "y = 2\n")])];
+        let img = build_at(&nodes, "WORK", BLOCKS_140K, [0; 4]).unwrap();
+        assert_eq!(catalog(&img).as_deref(), Some("/WORK: BOIDS.py, notes.txt, pkg/"));
+        let empty = blank_at("BLANK", BLOCKS_800K, [0; 4]).unwrap();
+        assert_eq!(catalog(&empty).as_deref(), Some("/BLANK: (empty)"));
+        assert_eq!(catalog(&vec![0u8; BLOCKS_140K * BLOCK]), None, "not ProDOS");
     }
 }

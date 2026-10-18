@@ -102,6 +102,9 @@ pub trait Env {
     async fn settle(&mut self) where Self: Sized { settle(self).await }
     /// One fresh look: the frame (None without vision) and its display mode.
     async fn look(&mut self) -> (Option<Frame>, u8);
+    /// What each drive holds, read fresh (`System::disk_catalog`); "" where
+    /// the host can't tell.
+    async fn disks(&mut self) -> String { String::new() }
     async fn sleep(&mut self, d: Duration);
     /// The machine is busy with something no screen shows: a drive motor
     /// runs (a load, a save). A wait never counts as settled while it is.

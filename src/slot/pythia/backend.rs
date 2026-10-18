@@ -53,6 +53,9 @@ pub trait Backend: Send {
     /// The display mode of the next frame (`slot::vmode` bits).
     fn video_mode(&mut self, _mode: u8) {}
     /// Once a frame: whether any drive motor runs.
+    /// Wants each drive's catalog, delivered with `disk_catalog`.
+    fn wants_catalog(&self) -> bool { false }
+    fn disk_catalog(&mut self, _text: &str) {}
     fn drive_busy(&mut self, _on: bool) {}
     /// The guest's pause, each time it changes (its PAUSED notes, a reset,
     /// a KILL): the one truth of whether one is open (mailbox #15).
