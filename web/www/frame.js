@@ -54,6 +54,26 @@ export function resizeRect(r, edges, dx, dy) {
   return { x, y, w, h };
 }
 
+/** The window as the visitor drags `edges` of `r` by dx, dy: the picture's
+ *  aspect kept, so what they let go of is what they get. A side edge sets
+ *  the scale by its own axis (the other side follows); a corner by the
+ *  tighter. The dragged edges stop at `bounds`; the others stay put.
+ *  `chrome`: what the window adds around its picture. */
+export function resizeTo(r, edges, dx, dy, chrome, bounds, dpr = 1) {
+  const horiz = /[ew]/.test(edges), vert = /[ns]/.test(edges);
+  const maxW = edges.includes("w") ? r.x + r.w - bounds.x : bounds.x + bounds.w - r.x;
+  const maxH = edges.includes("n") ? r.y + r.h - bounds.y : bounds.y + bounds.h - r.y;
+  const asked = resizeRect(r, edges, dx, dy);
+  const sw = (Math.min(asked.w, maxW) - chrome.w) / SCREEN_W, sh = (Math.min(asked.h, maxH) - chrome.h) / SCREEN_H;
+  let s = horiz && vert ? Math.min(sw, sh) : horiz ? sw : sh;
+  s = Math.min(s, (maxW - chrome.w) / SCREEN_W, (maxH - chrome.h) / SCREEN_H);
+  s = scale(SCREEN_W * s, SCREEN_H * s, dpr, false);
+  const w = Math.max(MIN.w, Math.min(Math.ceil(SCREEN_W * s + chrome.w), maxW));
+  const h = Math.max(MIN.h, Math.min(Math.ceil(SCREEN_H * s + chrome.h), maxH));
+  const x = edges.includes("w") ? r.x + r.w - w : r.x, y = edges.includes("n") ? r.y + r.h - h : r.y;
+  return { x: Math.round(x), y: Math.round(y), w, h };
+}
+
 const isRect = (r) => r && typeof r === "object" && ["x", "y", "w", "h"].every((k) => Number.isFinite(r[k])) && r.w > 0 && r.h > 0;
 
 /** The remembered rect, or null (none, junk, or no storage at all). */

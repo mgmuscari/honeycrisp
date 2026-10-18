@@ -139,13 +139,27 @@ const resized = await page$(RECTS);
 check("the corner shrinks the window", resized.win.w < before.win.w - 100 && resized.win.h < before.win.h - 80, `${JSON.stringify(before.win)} -> ${JSON.stringify(resized.win)}`);
 check("the picture scales with it, at its aspect", Math.abs(resized.canvas.w / resized.canvas.h - 704 / 464) < 0.01 && resized.canvas.w < before.canvas.w, JSON.stringify(resized.canvas));
 check("the window hugs its picture after the resize", resized.screen.w - resized.canvas.w < 4 && resized.screen.h - resized.canvas.h < 4, `screen ${JSON.stringify(resized.screen)} canvas ${JSON.stringify(resized.canvas)}`);
+// A side edge: the window grows by it at the picture's aspect, and holds
+// what it was let go at (no snap back on release).
+const egrip = await page$(`async () => { const b = document.querySelector('.grip[data-edge="e"]').getBoundingClientRect(); return { x: b.left + b.width / 2, y: b.top + b.height / 2 }; }`);
+await mouse("mousePressed", egrip.x, egrip.y);
+for (let i = 1; i <= 5; i++) await mouse("mouseMoved", egrip.x + 24 * i, egrip.y);
+await sleep(100);
+const dragging = await page$(RECTS);
+await mouse("mouseReleased", egrip.x + 120, egrip.y);
+await sleep(200);
+const widened = await page$(RECTS);
+check("the right edge widens the window by the drag", Math.abs(widened.win.x + widened.win.w - (resized.win.x + resized.win.w + 120)) <= 2 && widened.win.x === resized.win.x, `${JSON.stringify(resized.win)} -> ${JSON.stringify(widened.win)}`);
+check("its height follows, the picture at its aspect", widened.win.h > resized.win.h && Math.abs(widened.canvas.w / widened.canvas.h - 704 / 464) < 0.01, JSON.stringify(widened));
+check("letting go doesn't move it", JSON.stringify(dragging.win) === JSON.stringify(widened.win), `${JSON.stringify(dragging.win)} -> ${JSON.stringify(widened.win)}`);
+check("the window hugs its picture after the edge drag", widened.screen.w - widened.canvas.w < 4 && widened.screen.h - widened.canvas.h < 4, `screen ${JSON.stringify(widened.screen)} canvas ${JSON.stringify(widened.canvas)}`);
 const title = await page$(`async () => { const b = document.querySelector("#win-machine .titlebar .name").getBoundingClientRect(); return { x: b.left - 20, y: b.top + b.height / 2 }; }`);
 await mouse("mousePressed", title.x, title.y);
 for (let i = 1; i <= 5; i++) await mouse("mouseMoved", title.x + 20 * i, title.y + 10 * i);
 await mouse("mouseReleased", title.x + 100, title.y + 50);
 await sleep(200);
 const moved = await page$(RECTS);
-check("the title bar moves it", Math.abs(moved.win.x - resized.win.x - 100) < 2 && Math.abs(moved.win.y - resized.win.y - 50) < 2, `${JSON.stringify(resized.win)} -> ${JSON.stringify(moved.win)}`);
+check("the title bar moves it", Math.abs(moved.win.x - widened.win.x - 100) < 2 && Math.abs(moved.win.y - widened.win.y - 50) < 2, `${JSON.stringify(widened.win)} -> ${JSON.stringify(moved.win)}`);
 check("its place is saved", !!moved.saved && JSON.parse(moved.saved).x === Math.round(moved.win.x - 0), moved.saved);
 await shot("desktop-1440x900-resized");
 await load(1440, 900, 1);
