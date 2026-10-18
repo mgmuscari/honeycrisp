@@ -369,6 +369,7 @@ ig_names:
         .byte 6,"<play>", 9,"<playing>"
         .byte 5,"<vbl>", 7,"<ticks>"  ; (threadsnake-graphics U6)
         .byte 6,"<blit>", 6,"<copy>"    ; (graphics U5, U6)
+        .byte 8,"<sprite>", 6,"<draw>"  ; (graphics U8)
         .byte 10,"<show3200>"           ; (graphics U9)
 ; ...then the names of methods and of the attributes and keyword arguments
 ; builtins know (methods.s: MT_FIRST + j is the j-th).
@@ -397,6 +398,7 @@ mt_names:
         .byte 4,"mode"          ; (iigs.shr's keyword, T6b U2)
         .byte 6,"frames", 4,"wave", 3,"vol" ; (iigs.note's, instrument's: U6a)
         .byte 1,"v", 4,"loop"   ; (iigs.play's: U6b)
+        .byte 4,"mask"          ; (iigs.sprite's: graphics U8)
 ; ...then the names gens.s's helpers use (compiled on first use, prelude.s
 ; gl_src), interned at boot so a program's names can't crowd them out
 ; (mailbox #87)
@@ -1672,8 +1674,10 @@ ty_heap: .word ty_free & $FFFF, ty_str & $FFFF, ty_code & $FFFF
         .word ty_property & $FFFF ; (a descriptor: by its kind, ts_raise)
         .word ty_module & $FFFF
         .word ty_bytes & $FFFF
+        .word ty_sprite & $FFFF
         .assert * - ty_heap = TY_N * 2, "a heap type without a name"
 ty_bytes: .byte "bytearray",0
+ty_sprite: .byte "sprite",0
 ty_cell: .byte "cell",0
 ty_object: .byte "object",0
 ty_super: .byte "super",0

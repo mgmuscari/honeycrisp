@@ -532,6 +532,26 @@ fn an_exec_past_30_s_is_stopped() {
     assert_eq!(ExecResult::decode(&results(&seen)[2].2).unwrap().repr, b"1");
 }
 
+/// Graphics C5b (reviewer #31): the 30 s limit counts frames by the
+/// crossing test, so code that spends whole blanks in natives (blits, a
+/// sort) is stopped when a plain loop is: within 1% (18 frames). The old
+/// level test of $C019 ran 7-15% long there.
+#[test]
+fn an_exec_in_blit_heavy_code_is_stopped_on_time() {
+    let mut stop = vec![];
+    for code in ["while True: pass", "while True:\n    iigs.blit(0, 0, 20, 20, b)\n    x = sorted(range(200))"] {
+        let setup = "import iigs\niigs.shr()\nb = bytearray(200)";
+        let (mut r, seen, _audit) = driving(vec![exec(setup), exec(code)], "pythia().serve()");
+        run_until(&mut r, 2000, |_| !results(&seen).is_empty());
+        let mut n = 0;
+        run_until(&mut r, 2400, |_| { n += 1; results(&seen).len() >= 2 });
+        let er = ExecResult::decode(&results(&seen)[1].2).unwrap();
+        assert_eq!(er.error, b"TimeoutError: the exec ran past 30 s and was stopped", "{code}");
+        stop.push(n);
+    }
+    assert!((stop[1] as i64 - stop[0] as i64).abs() <= 18, "stopped after {stop:?} frames");
+}
+
 /// Mailbox #63: STATE is fields, so what a program prints stays its output
 /// and can't pass for another section.
 #[test]

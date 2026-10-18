@@ -27,13 +27,12 @@
 ; It's written with SHR shadowing off ($C035 put back exactly after), so
 ; making it never paints the screen (reviewer #25.1).
 ;
-; Frames are counted by the beam (reviewer #25.2): the vertical counter
-; clock (iigs.s ig_gsync, ig_gtick) sampled at line 0, between G0 and
-; G1 (the beam waits there anyway), and in the blank, so each frame's
-; crossing of line 192 is counted once, in the blank, whatever the
-; gaps. vm_poll (Ctrl-C, KILL,
-; an exec's 30 s) follows each sample at the same place, where the two
-; clocks agree, so its edge test never counts.
+; Frames are counted by the one frame clock (graphics C5: a crossing of
+; line 192 since the last sample, however far apart): vm_poll's own
+; sample, at line 0 between G0 and G1 (the beam waits there anyway) and
+; in the blank, with Ctrl-C, KILL and an exec's 30 s at the same place;
+; ig_gsync at entry and ig_gtick while the code is made, where nothing
+; may raise.
 ; =====================================================================
 
         LONG s3_show_l, s3_show
@@ -200,7 +199,7 @@ s3_show:
         jsr s3_vbl
         bcs @done
         jsl S3_G0
-        jsr s3_tick             ; (line 0: the clock's other sample)
+        jsr s3_poll             ; (line 0: the clock's other sample)
         jsl S3_G1
         bra @frame
 @done:  lda f:s3_p              ; the interrupt mask as it was
@@ -217,7 +216,7 @@ s3_show:
 ; clock's sample in the blank), vm_poll, a key, the frames left. Carry
 ; set: it's over. (rom.rs: the beam here has drawn the whole frame.)
 ; Entry A16 I16; exit A16 I16. A, X, Y, t3, m0 clobbered.
-s3_vbl: jsr s3_tick
+s3_vbl: jsr s3_poll
         jsr s3_key
         bcs @key
         lda f:s3_inf
@@ -232,15 +231,7 @@ s3_vbl: jsr s3_tick
 @end:   sec
         rts
 
-; The counter clock sampled (a frame counted if line 192 has passed
-; since the last sample: ig_gtick_l), then vm_poll at the same place.
-; Entry A16 I16; exit A16 I16. A, X, Y, t3 clobbered.
-s3_tick:
-        lda f:ig_mon
-        beq @p
-        jsl ig_gtick_l
-@p:
-; vm_poll with the interrupt mask as the caller had it: a raise from it
+; vm_poll (the frame clock's sample, C5, Ctrl-C, KILL) with the interrupt mask as the caller had it: a raise from it
 ; leaves it so (show3200 masks them only while it draws).
 ; Entry A16 I16; exit A16 I16, I set. A, X, Y, t3 clobbered.
 s3_poll:
@@ -390,7 +381,7 @@ s3_pix:
         pha
         lda p2+2
         pha
-        jsr s3_tick
+        jsr s3_poll
         pla
         sta p2+2
         pla

@@ -134,6 +134,7 @@ rs_rerun:
         .byte 0                 ; TY_DESCR
         .byte 0                 ; TY_MODULE
         .byte 1                 ; TY_BYTES
+        .byte 0                 ; TY_SPRITE
         .assert * - rs_rerun = TY_N, "a heap type without its rerun flag"
         .assert TY_STR = 1, "rs_rerun's order"
         .assert TY_RANGE = 5, "rs_rerun's order"

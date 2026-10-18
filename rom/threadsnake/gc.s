@@ -642,6 +642,7 @@ gc_scans: .byte 0, 0, 1, 1, 1, 0, 1, 1, 0, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1
         .byte 1     ; TY_DESCR
         .byte 1     ; TY_MODULE
         .byte 1     ; TY_BYTES: its data
+        .byte 0     ; TY_SPRITE: raw (its data's copy, its code)
         .assert * - gc_scans = TY_N, "a heap type the collector does not know"
 
 ; Mark the contents of the object at p1 (a type gc_scans says has some).

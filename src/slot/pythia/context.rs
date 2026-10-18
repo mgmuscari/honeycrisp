@@ -95,7 +95,7 @@ mod tests {
 
     #[test]
     fn the_reference_stays_small_and_never_offers_monitor() {
-        assert_eq!(PALIMPSEST_CAP, 8600, "T6b (Maddy, 2026-10-15): room for iigs; 8,600 for graphics U7-U9 (lead, 2026-10-18)");
+        assert_eq!(PALIMPSEST_CAP, 8600, "T6b (Maddy, 2026-10-15): room for iigs; graphics (lead, mailbox #30): 8,600");
         assert!(PALIMPSEST.len() <= PALIMPSEST_CAP, "{} bytes: the prompt grows without notice", PALIMPSEST.len());
         // Mailbox #93: monitor() needs the keyboard an agent's exec hasn't got.
         assert!(!PALIMPSEST.contains("monitor()"));

@@ -2954,6 +2954,8 @@ ig_textmode:
         THUNK bi_ticks, igb_ticks_l
         THUNK bi_blit, bl_blit_l        ; (blit.s, graphics U5)
         THUNK bi_copy, sc_copy_l        ; (blit.s, graphics U6)
+        THUNK bi_sprite, sp_sprite_l    ; (sprite.s, graphics U8)
+        THUNK bi_draw, sp_draw_l
         THUNK bi_show3200, s3_show_l    ; (show3200.s, graphics U9)
         THUNK bi_hex, nf_hex_l          ; (numfmt.s, graphics U0)
         THUNK bi_bin, nf_bin_l
@@ -2971,4 +2973,5 @@ ig_kwinstr: .word MT_FIRST+J_WAVE, MT_FIRST+J_VOL, 0
 ig_kwshr: .word MT_FIRST+J_MODE, MT_FIRST+J_CLEAR, 0
 ig_kwnone: .word 0
 ig_kwblit: .word MT_FIRST+J_KEY, 0  ; (blit's: graphics U5)
+ig_kwsprite: .word MT_FIRST+J_KEY, MT_FIRST+J_MASK, 0 ; (sprite's: graphics U8)
 

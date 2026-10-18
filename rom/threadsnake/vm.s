@@ -263,8 +263,9 @@ vm_poll:
         bra @hard
 @live:  M16
         lda f:py_stop           ; the user's Ctrl-C stopped its code: its
-        bne @stop               ; finallys have a quarter second
-        lda f:py_inexec         ; an EXEC's or EVAL's code: 30 s at most
+        beq @nst                ; finallys have a quarter second
+        brl @stop
+@nst:   lda f:py_inexec         ; an EXEC's or EVAL's code: 30 s at most
         beq @rx                 ; (PY_LIMIT frames, counted as VBL starts,
         jsr vm_vbl              ; mailbox #61). Its gate moves with T3's
         bcc @rx                 ; hook.
@@ -281,11 +282,11 @@ vm_poll:
         lda #EXF_HARD+EXF_NOPAUSE
         sta f:ex_mkf
         bra @late
-@rx:    FRAME_EDGE @f1          ; (the mouse and the voices, once iigs is in
+@rx:    FRAME_EDGE @f1, @s1         ; (the mouse and the voices, once iigs is in
         rts                     ; use; before, a load and a branch: #45)
 @nol:   lda f:py_stop           ; no session: an agent's code a pause let
         bne @stop               ; go (pause.s px_letgo, #43) stops the same
-        FRAME_EDGE @f2
+        FRAME_EDGE @f2, @s2
         rts
 @late:  ldx #ec_timeout & $FFFF  ; (its result: ts_err_end's hook)
         jmp ts_raise_fc
@@ -302,18 +303,37 @@ vm_poll:
 ; Carry set when a frame (a VBL) has started since the last call.
 ; Entry A16 I16; exit A16 I16. A, X clobbered.
 vm_vbl:
-        M8
-        lda f:$00C019
-        M16
-        and #$0080
-        cmp f:py_vbl
-        beq @no
-        sta f:py_vbl
-        tax
-        beq @no
-        sec
-        rts
+        lda f:$00C02E           ; (graphics C5b: the crossing test, as the
+        and #$00FF              ; frame clock's: a blank between two calls
+        tax                     ; counts; X = the line now)
+        lda f:py_vbl            ; the last: its line, $8000 if in the blank
+        pha
+        txa                     ; py_vbl = now, as that
+        cpx #FV_LINE
+        bcc @b
+        ora #$8000
+@b:     sta f:py_vbl
+        pla
+        bmi @in
+        and #$00FF              ; the last before the blank: a frame if the
+        pha                     ; counter wrapped, or now is in the blank
+        txa
+        cmp 1,s
+        pla
+        bcc @yes
+        cpx #FV_LINE
+        bcs @yes
 @no:    clc
+        rts
+@in:    and #$00FF              ; the last in a blank: a frame only if it
+        pha                     ; wrapped and now is in the next one
+        txa
+        cmp 1,s
+        pla
+        bcs @no
+        cpx #FV_LINE
+        bcc @no
+@yes:   sec
         rts
 
 ; vm_k and vm_bc for the code object vm_co.

@@ -97,7 +97,7 @@ tn_vbl     = tn_left + 2    ; $C019 bit 7 as tone last saw it
 ; the frame routine and the voices (U6a, mailbox #37-#44): iigs.s ig_frame
 IGM_MOUSE  = $0001          ; ig_mon's bits: the mouse is read,
 IGM_MUSIC  = $0002          ; the voices are ticked
-ig_fvbl    = tn_vbl + 2     ; ig_frame: $C019 bit 7 as last seen,
+ig_fvbl    = tn_vbl + 2     ; the frame clock: $80 if its last sample was in the blank,
 ig_fc      = ig_fvbl + 2    ; and the frames counted (the voices' clock)
 ig_wload   = ig_fc + 2      ; 1: the built-in waves are in DOC RAM (ts_init: 0)
 ig_tk      = ig_wload + 2   ; ig_bres: steps until its next tick
@@ -129,8 +129,9 @@ gc_rend    = ig_bdl + 2       ; gc.s sweep, rescan: where the bank being walked 
 gc_gtk     = gc_rend + 2      ; gc_drain's ticking loop: pops until its next tick
 gc_cend    = gc_gtk + 2       ; gc_cells: where the cells end
 gc_tstep   = gc_cend + 2      ; gc_tline: the walk's tick spacing
-ig_gvl     = gc_tstep + 2     ; ig_gtick: the vertical counter as last seen (lines
-                              ; 0-255 as $80-$FF, 256-261 as $17D-$17F)
+ig_gvl     = gc_tstep + 2     ; the frame clock: $C02E's byte at its last sample
+                              ; (lines 0-255 $80-$FF, 256-261 $7D-$7F: iigs.s ig_sample)
+FV_LINE    = $E0              ; $C02E at line 192, the blank's first
 ig_tp      = ig_gvl + 2       ; ig_vstep: the note being read (4)
 ig_tb      = ig_tp + 4        ; play(): the new buffer (4), its notes, the pass,
 ig_tn      = ig_tb + 4        ; the note, its frames and F
@@ -144,7 +145,9 @@ IG_GCRESCAN = $0400           ; and of a rescan, 64 cells, 16 objects marked (ea
                               ; well under a frame apart: ig_gtick's test needs it)
 ig_t0      = ig_tf + 4        ; play(): ig_fc at its entry, its track's start (#76)
 ig_fch     = ig_t0 + 2        ; ig_fc's high word: ticks() (threadsnake-graphics U6)
-IG_END     = ig_fch + 2
+ig_gcq     = ig_fch + 2       ; 1 while a counter region samples the clock (C5b):
+                              ; a frame counts, the voices tick, the mouse waits
+IG_END     = ig_gcq + 2
 ; The name lines (modules.s, U3c): a site's miss asks them before the
 ; dict, so a name another site found costs no hash and no probe. GLL_N
 ; lines of GLL_SIZE bytes, keyed by (name, dict): the name ($FFFF: none),
@@ -261,7 +264,7 @@ srt_n      = $032C5C        ; how many, the width merged,
 srt_w      = $032C5E
 srt_i      = $032C60        ; and where each merge is (6 words)
 MR_ROWS    = 9              ; methods.s: types with methods (MR_*)
-MT_NAMES   = 85             ; and the names they use (objects.s mt_names)
+MT_NAMES   = 86             ; and the names they use (objects.s mt_names)
 mt_grid    = $032C70        ; methods.s: per type row, per method name: entry + 1
 cp_kwtop   = mt_grid + MR_ROWS*MT_NAMES ; cp_args: keyword names in cp_kwn (nested calls'
 cp_kwn     = cp_kwtop + 2   ; after their caller's), 2 bytes each
@@ -309,7 +312,8 @@ py_len     = py_crc + 2             ; and its payload so far
 py_attreq  = py_len + 2             ; bridge.s br_attkey: the card asked for
                                     ; its driver while ts_repl waited (byte)
 py_ticks   = py_attreq + 2          ; vm_poll: an EXEC/EVAL's frames so far
-py_vbl     = py_ticks + 2           ; and $C019 bit 7 as last seen (#61)
+py_vbl     = py_ticks + 2           ; and $C02E's line at the last poll, $8000 when
+                                    ; in the blank (#61; C5b's crossing test)
 py_brep    = py_vbl + 2             ; calls.s ts_brepr: a full capture is its stop
 py_brs     = py_brep + 2            ; and its S, gc_tmpn and rp_head to go
 py_brg     = py_brs + 2             ; back to
@@ -793,7 +797,8 @@ TY_DESCR   = 23             ; classes.s: staticmethod, classmethod,
 TY_MODULE  = 24             ; modules.s (T6a U2): MO_* below
 TY_BYTES   = 25             ; bytearray.s (graphics U2): +4 length (2), +8 its
                             ; data: a TY_STR whose length is the room (0: none)
-TY_N       = 26
+TY_SPRITE  = 26             ; sprite.s (graphics U8): SP_* there; raw, never scanned
+TY_N       = 27
 ; code object fields
 CO_VERSION = 4              ; bytecode format version (byte)
 CO_NARGS   = 5
@@ -1032,7 +1037,7 @@ KW_YIELD   = 31
 KW_NONLOCAL = 32
 KW_N       = 35             ; every Python keyword is reserved
 BI_N       = 110            ; builtins, named after the keywords (bi_names)
-IG_N       = 26             ; then the iigs module's natives (T6b, mailbox #8,
+IG_N       = 28             ; then the iigs module's natives (T6b, mailbox #8,
                             ; #10): builtins BI_N .. BI_END-1, named <text> in
                             ; ig_names, so no program reaches one by name; iigs's
                             ; dict binds each under its public name, the same
@@ -1064,7 +1069,9 @@ BI_VBL     = BI_N + 21    ; (threadsnake-graphics U6)
 BI_TICKS   = BI_N + 22
 BI_BLIT    = BI_N + 23      ; (graphics U5: blit.s)
 BI_COPY    = BI_N + 24      ; (graphics U6: blit.s)
-BI_SHOW3200 = BI_N + 25     ; (graphics U9: show3200.s)
+BI_SPRITE  = BI_N + 25      ; (graphics U8: sprite.s)
+BI_DRAW    = BI_N + 26
+BI_SHOW3200 = BI_N + 27     ; (graphics U9: show3200.s)
         .assert BI_END < 256, "rs_op is RS_CALL + a builtin's number (#9)"
 ; builtins that are also types (isinstance, <class '...'>)
 BI_PRINT   = 0              ; (U9: its restart record)
@@ -1503,19 +1510,27 @@ thunk:  jsl entry
 ; source: gc_hold and the rest in $FE, fc_hold and the rest in $FC
 ; (rom.rs checks that both assemble to the same bytes). Entry A16 I16;
 ; exit A16 I16; each as its $FE instance says.
-.macro FRAME_EDGE skip
-; The frame routine (iigs.s ig_frame: the mouse, the voices, the watchdog),
-; once iigs is in use and only on a VBL edge: the one inline edge test,
-; used by vm_poll and the collector's loops (mailbox #45, #49; the lint
-; refuses a hand-rolled one). A16 in; A and P clobbered (sites that keep
-; them use FRAME_TICK); `skip` is the site's own local label.
+.macro FRAME_EDGE skip, slow
+; The frame clock's sample (iigs.s ig_sample, inline for vm_poll: the
+; mouse, the voices, the watchdog, ticks()), once iigs is in use: the
+; line now ($C02E) stored, and ig_gcross (the decision, ig_fwork) only
+; when it is below the last (a wrap) or first in the blank (graphics C5:
+; one clock, counting a crossing of line 192 however far apart the
+; samples). The lint refuses a hand-rolled one. A16 in; A and P clobbered
+; (sites that keep them use FRAME_TICK); `skip` and `slow` are the site's
+; own local labels.
         lda f:ig_mon
         beq skip
-        lda f:$00C019           ; (16 bits: $C01A too, a status)
-        eor f:ig_fvbl
-        and #$0080
-        beq skip
-        jsl ig_frame_l
+        lda f:$00C02E           ; (16 bits: $C02F too, the horizontal count)
+        and #$00FF
+        cmp f:ig_gvl
+        sta f:ig_gvl
+        bcc slow                ; (wrapped)
+        cmp #FV_LINE
+        bcc skip
+        lda f:ig_fvbl
+        bne skip
+slow:   jsl ig_gcross_l
 skip:
 .endmacro
 .macro FRAME_GC skip
@@ -1523,35 +1538,29 @@ skip:
 ; samples can be far apart, so the frame is told by the vertical counter
 ; crossing the VBL line since the last one (iigs.s ig_gtick), not by the
 ; VBL bit's edge. A16 in; A and P clobbered. `skip`: the site's label.
-        lda f:ig_mon            ; (only while the voices play: the mouse
-        and #IGM_MUSIC          ; waits out a collection in its queue)
-        beq skip
-        jsl ig_gtick_l
+        lda f:ig_mon            ; (whenever iigs is in use, C5b: the frames
+        beq skip                ; count and the voices tick; the mouse waits
+        jsl ig_gtick_q_l        ; out a collection in its queue, ig_gcq)
 skip:
 .endmacro
 .macro FRAME_ENTER skip
-; The two clocks share one state (#72, #75): ig_fvbl is the VBL bit as of
-; the last sample by either clock (every counter sample sets it from the
-; same read, iigs.s ig_gvset), ig_gvl the line as of the counter's last,
-; so each crossing of line 192 is counted once, whichever clock sees it,
-; and either clock can take over from the other at any instant. A
-; counter-clock region (FRAME_GC's ticks, iigs.s's ig_dtick) syncs first
-; (ig_gsync: the line now, and a VBL the edge clock hasn't counted yet
-; counted now, from one read), and never calls the edge clock inside (an
-; edge counted there leaves ig_gvl behind, and the next sample counts it
-; again). The lint (rom.rs) checks both. A16 in; A and P clobbered.
+; One clock since graphics C5 (iigs.s ig_sample): ig_gvl the line and
+; ig_fvbl the blank as of the last sample, whoever took it. A counter
+; region (FRAME_GC's ticks, iigs.s's ig_dtick) still starts with a
+; sample (ig_gsync) and still takes none through vm_poll inside: the
+; lint (rom.rs) keeps both rules, now cheap habits rather than a
+; correctness need. A16 in; A and P clobbered.
 ; `skip`: the site's label.
         lda f:ig_mon
-        and #IGM_MUSIC
         beq skip
         jsl ig_gsync_l
 skip:
 .endmacro
-.macro FRAME_TICK skip
+.macro FRAME_TICK skip, slow
 ; FRAME_EDGE, keeping A and P (php/pha ... pla/plp). A16 in.
         php
         pha
-        FRAME_EDGE skip
+        FRAME_EDGE skip, slow
         pla
         plp
 .endmacro

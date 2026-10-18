@@ -50,6 +50,7 @@ ig_yhi     = m0+2
         LONG ig_frame_l, ig_frame       ; (vm_poll's, bridge.s's, pause.s's: one frame routine)
         LONG ig_gtickw_l, ig_gtickw     ; (ig_gtick_l's, once a frame has passed)
         LONG ig_gsync_l, ig_gsync
+        LONG ig_gcross_l, ig_gcross     ; (FRAME_EDGE's, past its inline test: C5)
         LONG ig_hush_l, ig_hush         ; (where a program is over: every voice)
         LONG ig_vreset_l, ig_vreset     ; (ts_init's)
         LONG igb_tone_l, igb_tone
@@ -93,6 +94,8 @@ bm_iigs:
         .byte "ticks = <ticks>",10
         .byte "blit = <blit>",10
         .byte "copy = <copy>",10
+        .byte "sprite = <sprite>",10
+        .byte "draw = <draw>",10
         .byte "show3200 = <show3200>",10
         .byte 0
 
@@ -806,7 +809,8 @@ ig_div7:
 ; follow it, where Pythia's mouse_to reads the pointer.
 
 ; ---- the frame routine (U6a, mailbox #38, #41, #42) ------------------------
-; At each VBL edge it counts a frame (ig_fc), drains the mouse once iigs
+; At each frame (the beam past line 192 since the last sample: ig_sample)
+; it counts it (ig_fc), drains the mouse once iigs
 ; is imported, and ticks the voices once one has sounded: the enabled
 ; count rewritten (a bell or a poke can't keep the voices off past a
 ; frame) and every voice past its deadline halted (the watchdog). Its
@@ -831,32 +835,55 @@ ig_frame:
         .a16
         .i16
         pha
-        lda f:ig_busy           ; (nested: nothing in here allocates or
-        beq @in                 ; polls, so it can't happen; if it ever
-        pla                     ; does, a skipped tick, #49)
-        plp
-        rts
-@in:    inc a
-        sta f:ig_busy
-        phx
-        phy
-        M8
-        lda f:$00C019
-        M16
-        and #$0080
-        cmp f:ig_fvbl
-        beq @out
-        sta f:ig_fvbl
-        tax
-        beq @out
-        jsr ig_fwork
-@out:   ply
-        plx
-        lda #$0000
-        sta f:ig_busy
+        jsr ig_sample
         pla
         plp
         rts
+
+; One sample of the frame clock (graphics C5, reviewer #25, lead #26:
+; one clock, where there were an edge clock and a counter clock). A
+; frame has passed when the beam crossed the blank's first line (192:
+; $C02E reads $E0, FV_LINE) since the last sample, whatever the gap,
+; up to a frame: the line now against ig_gvl (below it: the counter
+; wrapped, a new frame), and ig_fvbl, $80 when the last sample was in
+; the blank. So a blank that falls wholly between two samples is still
+; counted (a level test of $C019 lost it: ticks() 7-15% low over long
+; natives), and no native needs a sample on its way out. FRAME_EDGE is
+; this inline, but for ig_gcross. ($C02E's raw byte: lines 0-255 are
+; $80-$FF, 256-261 $7D-$7F; a frame's last few look like a wrap, which
+; ig_gcross tells from a real one by ig_fvbl.)
+; Entry A16 I16, DBR = $FF; exit A16 I16. A clobbered.
+ig_sample:
+        lda f:$00C02E           ; (16 bits: $C02F too, the horizontal count)
+        and #$00FF
+        cmp f:ig_gvl
+        sta f:ig_gvl
+        bcc ig_gcross           ; (below the last: wrapped)
+        cmp #FV_LINE
+        bcc @x                  ; before the blank, as the last was
+        lda f:ig_fvbl
+        beq ig_gcross           ; into the blank since the last
+@x:     rts
+; The line ig_gvl is past a wrap, or first in the blank: a frame passed
+; when the last sample (ig_fvbl) was before the blank, or the line is in
+; the next one; ig_fvbl as the line is.
+; Entry A16 I16, DBR = $FF; exit A16 I16. A clobbered.
+ig_gcross:
+        lda f:ig_fvbl
+        beq @yes
+        lda f:ig_gvl            ; the last in a blank: a frame only if
+        cmp #FV_LINE            ; this is in the next one
+        bcs @work
+        lda #$0000
+        sta f:ig_fvbl
+        rts
+@yes:   lda f:ig_gvl
+        cmp #FV_LINE
+        lda #$0000
+        bcc @s
+        lda #$0080
+@s:     sta f:ig_fvbl
+@work:  jmp ig_gtickw
 
 ; A frame has passed: count it, drain the mouse, tick the voices.
 ; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
@@ -869,6 +896,8 @@ ig_fwork:
         inc a
         sta f:ig_fch
 @lo:
+        lda f:ig_gcq            ; (a counter region's sample: the mouse waits)
+        bne @nm
         lda f:ig_mon
         bit #IGM_MOUSE
         beq @nm
@@ -879,14 +908,8 @@ ig_fwork:
         jsr ig_tickv
 @x:     rts
 
-; The collector's tick (gc.s FRAME_GC), entered long from any bank: its
-; samples can be far apart (up to most of a frame), so a frame has passed
-; when the beam crossed the VBL's first line (192, where $C019 goes high)
-; since the last sample, by the vertical counter ($C02E: lines 0-255 read
-; $80-$FF, 256-261 $7D-$7F, kept as $17D-$17F so a frame's lines run up).
-; The test is long-addressed, needing no DBR; only a crossing takes
-; ig_gtickw's work. As ig_frame: never raises, no direct page, keeps
-; every register.
+; The counter ticks (gc.s FRAME_GC, ig_dtick), entered long from any
+; bank: a sample of the one clock (ig_sample). It keeps every register.
 ; Entry: any widths; exit: as entry.
 ig_gtick_l:
         php
@@ -894,53 +917,41 @@ ig_gtick_l:
         .a16
         .i16
         pha
-        lda f:$00C02E           ; (16 bits: $C02F too, the horizontal count)
-        and #$00FF
-        cmp #$0080
-        bcs @hi
-        adc #$0100              ; (lines 256-261)
-@hi:    pha                     ; 1,s: now
-        cmp f:ig_gvl
-        bcc @wrap
-        cmp #$00E0              ; on: crossed if last < 192 <= now
-        bcc @no
-        lda f:ig_gvl
-        cmp #$00E0
-        bcs @no
-        bra @yes
-@wrap:  lda f:ig_gvl            ; wrapped: crossed if last < 192, or now >= 192
-        cmp #$00E0
-        bcc @yes
-        lda 1,s
-        cmp #$00E0
-        bcs @yes
-@no:    pla
-        jsr ig_gvset
+        phb
+        phk
+        plb
+        jsr ig_sample
+        plb
         pla
         plp
         rtl
-@yes:   pla
-        jsr ig_gvset
+; The collector's (FRAME_GC): the same, the mouse left in its queue.
+ig_gtick_q_l:
+        php
+        rep #$30
+        .a16
+        .i16
+        pha
+        phb
+        phk
+        plb
+        jsr ig_sample_q
+        plb
         pla
         plp
-        jml ig_gtickw_l
-
-; A = the line as ig_gtick keeps it: ig_gvl = it, and ig_fvbl = the VBL
-; bit it implies (the line >= 192, $E0), so the edge clock (vm_poll) and
-; the vertical one agree on the last sample, and either can take over
-; from the other with no frame lost or counted twice (#72).
-; Entry A16 I16; exit A16 I16. A clobbered.
-ig_gvset:
-        sta f:ig_gvl
-        cmp #$00E0
+        rtl
+; ig_sample with ig_gcq set (a counter region's: no mouse drain).
+; Entry A16 I16, DBR = $FF; exit A16 I16. A clobbered.
+ig_sample_q:
+        lda #$0001
+        sta f:ig_gcq
+        jsr ig_sample
         lda #$0000
-        bcc @d
-        lda #$0080
-@d:     sta f:ig_fvbl
+        sta f:ig_gcq
         rts
 
-; A frame passed inside a long loop (ig_gtick, ig_gsync, which have set
-; ig_fvbl): as ig_frame's work. Busy-guarded. Entry: any widths, DBR =
+; A frame passed (ig_gcross, which has set ig_fvbl): ig_fwork, the frame
+; routine's work. Busy-guarded. Entry: any widths, DBR =
 ; $FF; exit: as entry.
 ig_gtickw:
         php
@@ -966,34 +977,20 @@ ig_gtickw:
         plp
         rts
 
-; The vertical-counter ticks start here (the collector, a drawing loop):
-; ig_gvl the line now, and a VBL the edge clock hasn't seen yet (the line
-; in it, ig_fvbl 0) counted now, as vm_poll would have (#72).
+; The start of a long loop's ticks (the collector's FRAME_ENTER, a
+; drawing's ig_dsync): a sample, as any (one clock: kept for the lint's
+; rule that a counter region begins with one).
 ; Entry A16 I16, DBR = $FF; exit A16 I16. A clobbered.
 ig_gsync:
-        lda f:$00C02E
-        and #$00FF
-        cmp #$0080
-        bcs @hi
-        adc #$0100
-@hi:    pha
-        lda f:ig_fvbl
-        bne @set
-        lda 1,s
-        cmp #$00E0
-        bcc @set
-        pla                     ; an edge: count it
-        jsr ig_gvset
-        jmp ig_gtickw
-@set:   pla
-        jmp ig_gvset
+        jmp ig_sample_q
 
 ; A long drawing native's sync (its first instruction, before its
 ; arguments: they run no Python code) and its loops' tick (#69, #75):
 ; the vertical-counter clock, as the collector's FRAME_ENTER and FRAME_GC
 ; (defs.s), while iigs is in use (the mouse too: these ran ig_frame
-; before). No exit sample is needed: each sample leaves ig_fvbl as the
-; edge clock would (ig_gvset). Samples well under a frame apart: line's and hline's
+; before). No exit sample is needed: the clock counts a crossing of line
+; 192 since the last sample, so any gap under a frame is safe (C5).
+; Samples well under a frame apart: line's and hline's
 ; 32 points, a row of fill, a side's two dots, a line of clear, 256 bytes
 ; of shr's or hgr's clear. Each keeps every register. Entry: any widths,
 ; DBR = $FF.
@@ -1798,8 +1795,9 @@ igb_note:
         ldx #ig_snote & $FFFF
         jsr ig_args
         jsr ig_waves
-        lda f:ig_mon
-        ora #IGM_MUSIC
+        jsr ig_frame            ; (the count current, C5b: a blank spent in the
+        lda f:ig_mon            ; waves' first load counted now, not after the
+        ora #IGM_MUSIC          ; deadline is set; before the voice is dropped)
         sta f:ig_mon
         lda f:ig_v              ; X: v * 2
         asl a
@@ -3028,6 +3026,8 @@ ig_order:
 ; fill(x0, y0, x1, y1, c): every point between the corners, inclusive,
 ; clipped line by line. Carry set: refused, nothing drawn.
 ; Entry A16 I16; exit A16 I16. A, X, Y, the drawing's direct page clobbered.
+FE_640     = 18                 ; fe_tab: fill's 320 shape at 0, 640's at 18
+fe_tab     = $032400            ; (graphics' region, after blit.s's state)
 ig_fill:
         jsr ig_args4
         jsr ig_ccheck
@@ -3064,156 +3064,288 @@ ig_fill:
         clc
         adc #2
         sta ig_dy
-        lda #639                ; the rows' shapes, per mode (U1-C3): when
-        ldx #$0003              ; the span is whole bytes on such a line,
-        jsr ig_fshape           ; its first byte, how many and the byte
-        lda mp+7                ; pair, kept on the stack; a line of the
-        jsr ig_fpair            ; other kind (a ragged end, nothing on
-        lda #319                ; it) is ig_span's
-        ldx #$0001
-        jsr ig_fshape
-        lda mp+6
-        jsr ig_fpair
-        lda ig_y                ; 1,s: the line's start (from IG_PIX)
-        asl a                   ; 3,s 320's pair, 5,s its first byte, 7,s
-        asl a                   ; how many (0: ig_span's); 9,s, 11,s,
-        asl a                   ; 13,s: 640's
+        lda #$0000              ; the rows' shapes, per mode (U1-C3, C4):
+        sta f:fe_tab+FE_OK      ; made on the first row of that mode, into
+        sta f:fe_tab+FE_640+FE_OK ; fe_tab, and onto the direct page when
+        lda #$FFFF              ; the mode changes (mp: the one there; fill
+        sta mp                  ; reads only mp+6, mp+7 of the colour's)
+        lda ig_y                ; ig_row: the first row's start in $E1
+        asl a                   ; (y * 160 = y * 128 + y * 32)
         asl a
         asl a
-        pha
+        asl a
+        asl a
+        sta ig_x
         asl a
         asl a
         clc
-        adc 1,s
-        sta 1,s
+        adc ig_x
+        adc #IG_PIX & $FFFF
+        sta ig_row
+        lda #^IG_PIX
+        sta ig_row+2
+        lda f:ig_tk             ; (ig_x1: the tick's countdown, here)
+        sta ig_x1
 @row:   lda ig_y
         cmp #200
-        bcs @done
+        bcs @fin
         cmp ig_y1
         beq @one
-        bpl @done
+        bmi @one
+@fin:   lda ig_x1
+        sta f:ig_tk
+        brl @done
 @one:   tax
-        lda f:IG_SCB,x
-        bit #$0080
-        bne @r640
-        lda 7,s
-        beq @span
-        tay
-        lda 1,s
-        clc
-        adc 5,s
-        tax
-        lda 3,s
-        bra @draw
-@r640:  lda 13,s
-        beq @span
-        tay
-        lda 1,s
-        clc
-        adc 11,s
-        tax
-        lda 9,s
-@draw:  cpy #$8000              ; (a few whole words: -how many)
-        bcs @words
-        sta ig_fw
-        jsr ig_bytes
-        bra @tk
-@words: sta f:IG_PIX,x
-        inx
-        inx
+        lda f:IG_SCB,x          ; the line's mode: 0 320, $80 640
+        and #$0080
+        cmp mp
+        beq @same
+        jsr ig_fmodeset
+@same:  lda ig_x                 ; ig_x: $FFFF when the span has no
+        bmi @mid                ; ragged end on such a line
+        M8
+        ldy t0                  ; the first byte, when the span starts
+        bmi @nh                 ; inside it: (b & keep) | the colour's
+        lda [ig_row],y
+        and t0+2
+        ora t0+3
+        sta [ig_row],y
+@nh:    ldy m0                  ; the last, when it ends inside it
+        bmi @n8
+        lda [ig_row],y
+        and m0+2
+        ora m0+3
+        sta [ig_row],y
+@n8:    M16
+@mid:   ldx m1+2                ; the whole bytes between: from m1, m1+2 of
+        beq @tk                 ; them, a word at a time (any address);
+        cpx #16                 ; 16 or more by ig_bytes, 8 words a pass
+        bcs @big
+        ldy m1
+        lda ig_fw
+@w:     cpx #2
+        bcc @w1
+        sta [ig_row],y
         iny
-        bne @words
+        iny
+        dex
+        dex
+        bne @w
         bra @tk
-@span:  jsr ig_span             ; (ig_dx .. ig_sx in line ig_y)
-@tk:    lda f:ig_tk             ; (a tick by work done, as ig_bres's)
+@w1:    M8                      ; (one byte left)
+        sta [ig_row],y
+        M16
+        bra @tk
+@big:   lda ig_row              ; (ig_bytes: X from IG_PIX, Y how many)
+        sec
+        sbc #IG_PIX & $FFFF
+        clc
+        adc m1
+        tax
+        txy
+        lda m1+2
+        tyx
+        tay
+        jsr ig_bytes
+@tk:    lda ig_x1               ; (a tick by work done, as ig_bres's)
         sec
         sbc ig_dy
-        sta f:ig_tk
+        sta ig_x1
         bpl @nt
         lda #31
-        sta f:ig_tk
+        sta ig_x1
         jsr ig_dtick
 @nt:    inc ig_y
-        lda 1,s
+        lda ig_row
         clc
         adc #160
-        sta 1,s
-        bra @row
-@done:  tsc                     ; (the shapes dropped)
-        clc
-        adc #14
-        tcs
-        clc
+        sta ig_row
+        brl @row
+@done:  clc
         rts
 
-; ig_fill's shape of a line whose last pixel is A (319, 639) and whose
-; bytes hold X + 1 pixels (X: 1, 3): pushed under the return, how many
-; bytes (0: not whole bytes, or none on the line; fewer than 16 from an
-; even byte, an even number: minus how many words, ig_fill's own loop),
-; then the first's offset (on top). Then ig_fpair pushes the byte A twice. ig_dx .. ig_sx the span.
-; Entry A16 I16; exit A16 I16, two cells more on the stack. A, X, Y,
-; ig_x, ig_x1 clobbered.
+; fill's rows of mode A ($80: 640's, else 320's) from here on: its shape
+; onto the direct page, made first if this is its first row.
+; Entry A16 I16; exit A16 I16. A, X, Y, ig_e2, ig_err clobbered; t0, m0,
+; m1, ig_fw and ig_x the shape (ig_fill's row loop).
+ig_fmodeset:
+        sta mp
+        ldx #$0000
+        cmp #$0000
+        beq @m
+        ldx #FE_640
+@m:     lda f:fe_tab+FE_OK,x
+        bne @load
+        jsr ig_fshape
+@load:  lda f:fe_tab,x
+        sta t0
+        lda f:fe_tab+2,x
+        sta t0+2
+        lda f:fe_tab+4,x
+        sta m0
+        lda f:fe_tab+6,x
+        sta m0+2
+        lda f:fe_tab+8,x
+        sta m1
+        lda f:fe_tab+10,x
+        sta m1+2
+        lda f:fe_tab+12,x
+        sta ig_fw
+        lda f:fe_tab+16,x
+        sta ig_x
+        rts
+
+; ig_fill's shape for the mode at fe_tab + X (0: 320's, FE_640: 640's),
+; the span ig_dx .. ig_sx clipped to that mode's line: the byte the span
+; starts inside (+0; $FFFF: it starts on a byte's first pixel) and its
+; keep|colour word (+2: the bits kept, low; the colour's in the rest,
+; high), the byte it ends inside the same way (+4, +6), the whole bytes
+; between (+8 the first, +10 how many), the colour byte twice (+12),
+; made (+14), and $FFFF when it has no end (+16). A span inside one byte
+; is its first end alone.
+; Entry A16 I16; exit A16 I16, X kept. A, Y, t0, m0, ig_x, ig_e2, ig_err
+; clobbered.
+FE_OK      = 14
 ig_fshape:
-        cmp ig_sx               ; last = min(sx, A), first = max(dx, 0)
+        phx
+        cpx #$0000              ; ig_e2: pixels a byte - 1; Y: the last
+        bne @k640               ; pixel; ig_err: the colour's byte
+        lda #1
+        sta ig_e2
+        ldy #319
+        lda mp+6
+        bra @k
+@k640:  lda #3
+        sta ig_e2
+        ldy #639
+        lda mp+7
+@k:     and #$00FF
+        sta ig_err
+        xba
+        ora ig_err
+        sta f:fe_tab+12,x
+        tya                     ; t0+2 = last = min(sx, the line's last)
+        cmp ig_sx
         bmi @l
         lda ig_sx
-@l:     sta ig_x1
-        lda ig_dx
+@l:     sta t0+2
+        lda ig_dx               ; t0 = first = max(dx, 0)
         bpl @f
         lda #$0000
-@f:     sta ig_x
-        stx ig_e2
-        and ig_e2               ; whole bytes: first's low bits 0, last's
-        bne @no                 ; all 1, first <= last
-        lda ig_x1
-        and ig_e2
-        cmp ig_e2
-        bne @no
-        lda ig_x1
-        cmp ig_x
-        bmi @no
-        sec                     ; how many: (last - first + 1) / (X + 1)
-        sbc ig_x
-        inc a
+@f:     sta t0
+        lda #$FFFF              ; nothing yet
+        sta f:fe_tab,x
+        sta f:fe_tab+4,x
+        lda #$0000
+        sta f:fe_tab+10,x
+        lda t0+2
+        cmp t0
+        bpl @some
+        brl @done               ; (nothing of it on such a line)
+@some:  ldy ig_e2               ; m0, m0+2: the first's and last's bytes
         lsr a
-        cpx #$0001
-        beq @n1
+        cpy #1
+        beq @b1
         lsr a
-@n1:    tay
-        lda ig_x                ; the first: first / (X + 1)
+@b1:    sta m0+2
+        lda t0
         lsr a
-        cpx #$0001
-        beq @f1
+        cpy #1
+        beq @b0
         lsr a
-@f1:    sta ig_x
-        tya                     ; a few whole words?
-        cmp #16
-        bcs @bytes
-        ora ig_x
-        lsr a
-        bcs @bytes
-        tya
-        lsr a
-        eor #$FFFF
-        inc a
+@b0:    sta m0
+        cmp m0+2
+        bne @two
+        lda t0                  ; one byte: the first end, from the
+        and ig_e2               ; first's pixel to the last's
+        adc ig_e2               ; (carry clear: the cmp was equal... set:
+        dec a                   ; see below)
         tay
-@bytes: lda ig_x
-        bra @put
-@no:    ldy #$0000
-        tya
-@put:   plx                     ; (the return)
-        phy                     ; how many
-        pha                     ; the first
-        phx
-        rts
-ig_fpair:
-        and #$00FF
-        sta ig_e2
-        xba
-        ora ig_e2
-        plx
+        lda fe_from-1,y
         pha
-        phx
+        lda t0+2
+        and ig_e2
+        clc
+        adc ig_e2
+        tay
+        pla
+        and fe_to-1,y
+        and #$00FF
+        ldy m0
+        jsr ig_fhead
+        bra @done
+@two:   lda t0                  ; the first's byte: an end unless the
+        and ig_e2               ; span starts on its first pixel
+        beq @nh
+        clc
+        adc ig_e2
+        tay
+        lda fe_from-1,y
+        and #$00FF
+        ldy m0
+        jsr ig_fhead
+        inc m0
+@nh:    lda t0+2                ; the last's: an end unless it ends on
+        and ig_e2               ; its last pixel
+        cmp ig_e2
+        beq @nt
+        clc
+        adc ig_e2
+        tay
+        lda fe_to-1,y
+        and #$00FF
+        ldy m0+2
+        jsr ig_ftail
+        dec m0+2
+@nt:    lda m0                  ; the whole bytes between
+        sta f:fe_tab+8,x
+        lda m0+2
+        sec
+        sbc m0
+        inc a
+        bmi @done
+        sta f:fe_tab+10,x
+@done:  lda f:fe_tab,x           ; ends: none when both are $FFFF
+        and f:fe_tab+4,x
+        sta f:fe_tab+16,x
+        lda #1
+        sta f:fe_tab+FE_OK,x
+        plx
+        rts
+
+; The pixels' bits of a byte of ig_e2 + 1 pixels, by (pixel + ig_e2):
+; fe_from - 1 + that, those from the pixel to the byte's last; fe_to - 1
+; + that, from its first to the pixel (320's at 0, 640's at 2).
+fe_from: .byte $FF, $0F, $FF, $3F, $0F, $03
+fe_to:   .byte $F0, $FF, $C0, $F0, $FC, $FF
+
+; An end into fe_tab + X: byte Y, its pixels' bits A, as the byte and its
+; keep|colour word (ig_fhead the first end, ig_ftail the last).
+; Entry A16 I16; exit A16 I16, X kept. A, ig_x clobbered.
+ig_fhead:
+        pha
+        tya
+        sta f:fe_tab,x
+        pla
+        jsr ig_fkv
+        sta f:fe_tab+2,x
+        rts
+ig_ftail:
+        pha
+        tya
+        sta f:fe_tab+4,x
+        pla
+        jsr ig_fkv
+        sta f:fe_tab+6,x
+        rts
+; A = the bits A kept (low: those not A) | the colour's in A (high).
+ig_fkv: pha
+        and ig_err
+        xba
+        sta ig_x
+        pla
+        eor #$00FF
+        ora ig_x
         rts
 
 ; rect(x0, y0, x1, y1, c): the outline, corners inclusive, clipped.
