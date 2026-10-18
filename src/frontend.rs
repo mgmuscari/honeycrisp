@@ -110,9 +110,44 @@ impl Pacer {
     }
 }
 
+/// The host cursor's last-sent visibility. macOS counts NSCursor hides, and
+/// minifb forwards every call, so a hide sent every frame needs as many
+/// shows to undo: send only the changes.
+#[derive(Default)]
+pub struct CursorLatch {
+    hidden: bool,
+}
+
+impl CursorLatch {
+    /// Some(visible) when the window must be told, None when it already is.
+    pub fn want(&mut self, visible: bool) -> Option<bool> {
+        if self.hidden == !visible { return None; }
+        self.hidden = !visible;
+        Some(visible)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cursor_is_told_only_when_its_wanted_state_changes() {
+        // macOS counts NSCursor hides: a hide every frame needs as many
+        // shows, so one show at the window's edge leaves it hidden.
+        let mut c = CursorLatch::default();
+        assert_eq!(c.want(false), Some(false));
+        assert_eq!(c.want(false), None);
+        assert_eq!(c.want(false), None);
+        assert_eq!(c.want(true), Some(true));
+        assert_eq!(c.want(true), None);
+        assert_eq!(c.want(false), Some(false));
+    }
+
+    #[test]
+    fn the_cursor_starts_shown_so_the_first_show_is_not_sent() {
+        assert_eq!(CursorLatch::default().want(true), None);
+    }
 
     #[test]
     fn a_window_the_buffer_size_maps_one_to_one() {

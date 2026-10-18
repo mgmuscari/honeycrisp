@@ -538,6 +538,7 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
     // What the agent was last asked, for a follow-up message after it ends.
     let mut last_goal = args.agent.clone().unwrap_or_default();
     let mut panel_click_was = false;
+    let mut cursor = honeycrisp::frontend::CursorLatch::default();
     // Palimpsest mode: the guest's driver owns the mailbox. The attach is
     // watched, and the session's end comes from the backend.
     let mut palimpsest_watch: Option<honeycrisp::pythia_host::AttachWatch> = None;
@@ -830,7 +831,7 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
             if dx != 0 || dy != 0 || button != m.sys.adb.mouse_button() {
                 m.sys.adb.mouse_move(dx, dy, button);
             }
-            window.set_cursor_visibility(false);
+            if let Some(v) = cursor.want(false) { window.set_cursor_visibility(v); }
         } else if let Some((x, y)) = window.get_mouse_pos(MouseMode::Clamp) {
             // Absolute pointer: map the host pointer to a buffer pixel (the
             // buffer is scaled to fit the window, letterboxed) and steer the
@@ -869,7 +870,9 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
             }
             panel_click_was = button;
             let inside = window.get_mouse_pos(MouseMode::Discard).is_some();
-            window.set_cursor_visibility(!(inside && m.guest_pointer().is_some()));
+            if let Some(v) = cursor.want(!(inside && m.guest_pointer().is_some())) {
+                window.set_cursor_visibility(v);
+            }
         }
         typist.tick(m);
         if let (Some(_), Some(switch)) = (agent_slot, &agent_take) {
