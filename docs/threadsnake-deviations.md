@@ -69,6 +69,20 @@ CPython's `%c` goes) it is `OverflowError: %c arg not in range(256)`.
 Pinned by `tests/threadsnake/unicode.py`, `tests/threadsnake/chr_bytes.py`
 and `tests/threadsnake/percent_c_dev.py`.
 
+## bytearray
+
+`bytearray` (graphics U2) is CPython's, with these differences:
+
+- A str is bytes here, so it is one wherever CPython wants bytes:
+  `bytearray('hi')` takes its bytes with no encoding (CPython:
+  `TypeError: string argument without an encoding`; an encoding, as in
+  `bytearray('hi', 'ascii')`, is taken and not read), and a str is a run
+  of bytes to `in` (CPython: `TypeError: a bytes-like object is required`).
+- At most 65,516 bytes (one heap bank, as a str): past that,
+  `MemoryError`.
+
+Pinned by `tests/threadsnake/bytearray_str_dev.py`.
+
 ## Sets of strs, tuples and frozensets iterate in another order
 
 Ints hash as CPython's (`hash(n) == n`, `hash(-1) == -2`), so a set of ints

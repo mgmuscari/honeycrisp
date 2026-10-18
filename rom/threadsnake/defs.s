@@ -790,7 +790,9 @@ TY_SUPER   = 22             ; classes.s: super(C, x): +4 C, +8 x
 TY_DESCR   = 23             ; classes.s: staticmethod, classmethod,
                             ; property (DS_* below)
 TY_MODULE  = 24             ; modules.s (T6a U2): MO_* below
-TY_N       = 25
+TY_BYTES   = 25             ; bytearray.s (graphics U2): +4 length (2), +8 its
+                            ; data: a TY_STR whose length is the room (0: none)
+TY_N       = 26
 ; code object fields
 CO_VERSION = 4              ; bytecode format version (byte)
 CO_NARGS   = 5
@@ -1028,7 +1030,7 @@ KW_DEL     = 30
 KW_YIELD   = 31
 KW_NONLOCAL = 32
 KW_N       = 35             ; every Python keyword is reserved
-BI_N       = 109            ; builtins, named after the keywords (bi_names)
+BI_N       = 110            ; builtins, named after the keywords (bi_names)
 IG_N       = 21             ; then the iigs module's natives (T6b, mailbox #8,
                             ; #10): builtins BI_N .. BI_END-1, named <text> in
                             ; ig_names, so no program reaches one by name; iigs's
@@ -1141,6 +1143,7 @@ BI_SIG     = 105
 BI_HEX     = 106            ; hex(), bin(), oct() (graphics U0: numfmt.s)
 BI_BIN     = 107
 BI_OCT     = 108
+BI_BYTEARRAY = 109          ; bytearray() (graphics U2: bytearray.s)
 C_TYPEX    = $0800          ; any other type (NoneType, function, an
                             ; iterator's...) is C_TYPEX + 4 * its TX_* code
 C_EXC      = $0A00          ; exception class k (exc.s EX_*) is C_EXC + 4k

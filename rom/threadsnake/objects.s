@@ -358,6 +358,7 @@ bi_names:
         .byte 4,"<fw>", 4,"save"        ; (T7b U8, U9)
         .byte 3,"dir", 4,"help", 6,"locals", 5,"<sig>" ; (the agent's helpers: pause.s)
         .byte 3,"hex", 3,"bin", 3,"oct" ; (numfmt.s, graphics U0)
+        .byte 9,"bytearray"             ; (bytearray.s, graphics U2)
 ; ...then the iigs module's natives, builtins BI_N on (T6b, mailbox #8), in
 ; the same run, so builtin k is still name KW_N + k...
 ig_names:
@@ -1652,7 +1653,9 @@ ty_heap: .word ty_free & $FFFF, ty_str & $FFFF, ty_code & $FFFF
         .word ty_super & $FFFF
         .word ty_property & $FFFF ; (a descriptor: by its kind, ts_raise)
         .word ty_module & $FFFF
+        .word ty_bytes & $FFFF
         .assert * - ty_heap = TY_N * 2, "a heap type without a name"
+ty_bytes: .byte "bytearray",0
 ty_cell: .byte "cell",0
 ty_object: .byte "object",0
 ty_super: .byte "super",0
@@ -1928,8 +1931,12 @@ ts_print_value:
         lda #'>'
         jmp ts_putc
 @nfn:   cmp #TY_MODULE
-        bne @gen
+        bne @nmod
         jmp mo_print
+@nmod:  cmp #TY_BYTES
+        bne @gen
+        jsl ba_print_l          ; (bytearray.s, $FD)
+        rts
 @gen:   lda #'<'                ; <TYPE object>
         jsr ts_putc
         jsr ts_typename

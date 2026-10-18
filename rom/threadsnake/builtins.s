@@ -49,6 +49,7 @@ bi_table:
         .word bi_save & $FFFF           ; (modules.s, T7b U9)
         .word bxv_dir & $FFFF, bxv_help & $FFFF, bxv_locals & $FFFF, bxv_sig & $FFFF ; (pause.s)
         .word bi_hex & $FFFF, bi_bin & $FFFF, bi_oct & $FFFF ; (numfmt.s, $FF: modules.s THUNKs)
+        .word bi_bytearray & $FFFF      ; (bytearray.s, $FD: a modules.s THUNK)
         .word bi_text & $FFFF, bi_shr & $FFFF, bi_palette & $FFFF ; (the iigs module, T6b:
         .word bi_scb & $FFFF, bi_clear & $FFFF                    ; modules.s, iigs.s)
         .word bi_plot & $FFFF, bi_pixel & $FFFF, bi_line & $FFFF, bi_rect & $FFFF, bi_fill & $FFFF
@@ -82,6 +83,7 @@ bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
         .byte 0                 ; save
         .byte 0, 0, 0, 0        ; dir, help, locals, <sig>
         .byte 0, 0, 0           ; hex, bin, oct
+        .byte 0                 ; bytearray
         .byte 0, 1, 0, 0, 0     ; <text>, <shr> (mode=, clear=), <palette>, <scb>, <clear>
         .byte 0, 0, 0, 0, 0     ; <plot> .. <fill>
         .byte 0, 0, 0, 0, 0     ; <hgr>, <hplot>, <hline>, <mouse>, <tone>
@@ -810,6 +812,7 @@ ty_tcells:
         .word C_BUILTIN+4*BI_SUPER
         .word 0                                     ; (a descriptor: its kind's)
         .word C_TYPEX+4*TX_MODULE                   ; a module (T6a U2)
+        .word C_BUILTIN+4*BI_BYTEARRAY              ; (graphics U2)
         .assert * - ty_tcells = TY_N * 2, "a heap type without its type cell"
 ; Per iterator kind: its type cell (enumerate, zip and reversed are
 ; builtins).
@@ -822,7 +825,7 @@ it_tcell:
         .word C_BUILTIN+4*BI_REVERSED, C_TYPEX+4*(TX_ITER+IT_REVLIST)
         .word C_TYPEX+4*(TX_ITER+IT_RDICT), C_TYPEX+4*(TX_ITER+IT_RDVALUES)
         .word C_TYPEX+4*(TX_ITER+IT_RDITEMS), C_TYPEX+4*(TX_ITER+IT_GEN)
-        .word C_TYPEX+4*(TX_ITER+IT_INST)
+        .word C_TYPEX+4*(TX_ITER+IT_INST), C_TYPEX+4*(TX_ITER+IT_BYTES)
         .assert * - it_tcell = IT_N * 2, "an iterator kind without its type cell"
 
 ; The other types (C_TYPEX + 4k): their names.
@@ -1088,6 +1091,7 @@ is_types:
         .byte 0                 ; save
         .byte 0, 0, 0, 0        ; dir, help, locals, <sig>
         .byte 0, 0, 0           ; hex, bin, oct
+        .byte TY_BYTES          ; bytearray
         .byte 0, 0, 0, 0, 0     ; <text> .. <clear>
         .byte 0, 0, 0, 0, 0     ; <plot> .. <fill>
         .byte 0, 0, 0, 0, 0     ; <hgr> .. <tone>

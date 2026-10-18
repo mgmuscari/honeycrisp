@@ -56,6 +56,7 @@ rom_files!(
     "threadsnake/fstrings.s",
     "threadsnake/prelude.s",
     "threadsnake/helptext.s",
+    "threadsnake/bytearray.s",
     // bank $FF, below Palimpsest
     "threadsnake/prodos.s",
     "threadsnake/iigs.s",
@@ -730,11 +731,18 @@ mod tests {
         // runtime code that may poll, each with its reason (T6a-0, T5 #6;
         // inverted in U1, #8: a new $FD file is the compiler's until it
         // is listed).
-        let runtime: &[(&str, &str)] = &[];
+        let runtime: &[(&str, &str)] = &[
+            ("bytearray.s", "a program's bytearrays (graphics U2): $FE's dispatch calls it; its moves tick the frame clock"),
+        ];
         let exempt: std::collections::HashSet<&str> = FILES.iter()
             .filter(|(n, _)| runtime.iter().any(|(r, _)| n.strip_prefix("threadsnake/") == Some(*r)))
             .flat_map(|(_, t)| t.lines())
-            .filter_map(|l| l.split(';').next().unwrap().split_once(':').map(|(lab, _)| lab))
+            .filter_map(|l| {
+                let l = l.split(';').next().unwrap();
+                // (a LONG veneer's entry is the file's too: `LONG x_l, x`)
+                if let Some(v) = l.trim_start().strip_prefix("LONG ") { return v.split(',').next().map(str::trim); }
+                l.split_once(':').map(|(lab, _)| lab)
+            })
             .filter(|lab| !lab.is_empty() && !lab.starts_with(char::is_whitespace) && !lab.contains(' '))
             .collect();
         let mut roots: Vec<String> = img.symbols.iter()

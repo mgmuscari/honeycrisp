@@ -641,6 +641,7 @@ gc_scans: .byte 0, 0, 1, 1, 1, 0, 1, 1, 0, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1
         .byte 1     ; TY_SUPER
         .byte 1     ; TY_DESCR
         .byte 1     ; TY_MODULE
+        .byte 1     ; TY_BYTES: its data
         .assert * - gc_scans = TY_N, "a heap type the collector does not know"
 
 ; Mark the contents of the object at p1 (a type gc_scans says has some).
@@ -663,9 +664,14 @@ gc_contents:
         ldy #FR_LOCALS
         jmp gc_cells
 @ncode: cmp #TY_CELL
-        bne @ncell
+        bne @nbytes
         ldy #4                  ; a cell: its value
         lda #8
+        jmp gc_cells
+@nbytes: cmp #TY_BYTES
+        bne @ncell
+        ldy #8                  ; a bytearray: its data (the str)
+        lda #12
         jmp gc_cells
 @ncell: cmp #TY_CODE
         bne @iter

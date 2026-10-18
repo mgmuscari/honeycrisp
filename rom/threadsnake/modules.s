@@ -2929,6 +2929,7 @@ ig_textmode:
         THUNK bi_hex, nf_hex_l          ; (numfmt.s, graphics U0)
         THUNK bi_bin, nf_bin_l
         THUNK bi_oct, nf_oct_l
+        THUNK bi_bytearray, ba_new_l    ; (bytearray.s, graphics U2)
 ig_kwplay: .word MT_FIRST+J_V, MT_FIRST+J_LOOP, 0
 ig_kwnote: .word MT_FIRST+J_FRAMES, 0
 ig_kwstop: .word MT_FIRST+J_V, 0     ; stop's and playing's (#79)
