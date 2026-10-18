@@ -170,6 +170,10 @@ machine's heap.
   scrolling, without a round trip through Python.
 - `iigs.vbl()` returns at the start of the next vertical blank, so a
   program can draw while the beam is off the screen and not tear.
+- `iigs.ticks()` returns the frames (60ths of a second) since power-on,
+  so a program can time its own frames. There's no `time` module, and
+  the boids run's agent spent about 15 steps building both from `$C019`
+  and `$C02E` peeks.
 - Palette and SCB changes need no new API (`palette`, `scb` exist). The
   reference gains a few lines on colour cycling and per-line palettes, the
   cheap IIgs animations.
@@ -218,6 +222,18 @@ beside the moves); a full-width 8-line scroll in under a frame.
 
 ## Units
 
+0. **U0, agent tooling, from Maddy's boids run (2026-10-18, 133 steps):**
+   - About 45 steps were `source` requests: a source shows for one turn
+     only, so the agent re-asked for its working set every other step.
+     Requested sources stay in view (a pinned working set, capped) until
+     redefined or dropped (`do "unsource"`).
+   - The continuation spent its session building a `SRC` list of lines to
+     save. A `do "save"` action, input [NAME, def…], writes those
+     definitions' sources (in definition order) and its own module-level
+     constants to NAME.py, through save(name, src).
+   - Add `hex`, `bin` and `oct` (NameError in the run).
+
+   Host-side apart from the three builtins. Pinned by link/machine tests.
 1. **U1:** cut the per-call overhead (Part 1): A, then B, then C1 and C2,
    each measured.
 2. **U2:** `bytearray`: the type, indexing, len, iteration, repr.
