@@ -2587,9 +2587,13 @@ mod tests {
     /// to its end (ig_none, or a sprite's compile's sp_made), on the
     /// dearest draws in both modes: fills, rect, line, clear, shr, hgr, a
     /// compiled sprite's draw and compile, blit plain and keyed (its first
-    /// keyed call, so its tables are made), copy up and down.
+    /// keyed call, so its tables are made), copy up and down. In wall time
+    /// too (reviewer #31: $E1 stores stretch, and a slow-mode frame is
+    /// ~17,000 cycles): every gap at most 75% of a frame in the emulator's
+    /// ticks, in fast mode and in slow.
     #[test]
     fn iigs_draws_sample_the_clock_by_work_well_under_a_frame_apart() {
+        const FRAME_TICKS: u64 = crate::timing::LINES as u64 * crate::timing::TICKS_LINE; // 238,944
         let (tick, sync, done, made) = (sym("ig_gtick_l"), sym("ig_gsync"), sym("ig_none"), sym("sp_made"));
         let mut bad = Vec::new();
         for (mode, draw, native, most) in [
@@ -2613,26 +2617,38 @@ mod tests {
             ("iigs.shr(320)", "iigs.copy(0, 0, 319, 191, 0, 8)", "sc_copy", 100),
             ("iigs.shr(640)", "iigs.copy(0, 0, 639, 191, 0, 8)", "sc_copy", 100),
         ] {
+          for fast in [true, false] {
             let mut r = crate::threadsnake::Repl::boot().unwrap();
             assert_eq!(r.exec(&format!("import iigs; {mode}"), 600).unwrap().text, "");
+            if !fast {
+                // slow mode (CYAREG bit 7 clear): ~17,000 cycles a frame
+                let c = crate::cpu::Bus::read(&mut r.m.sys, 0xC036);
+                crate::cpu::Bus::write(&mut r.m.sys, 0xC036, c & 0x7F);
+            }
             let entry = sym(native);
-            let (mut on, mut last, mut gap, mut ticks, mut ended) = (false, 0u64, 0u64, 0usize, false);
-            let o = r.exec_hook(draw, 600, crate::threadsnake::EVERY, &mut |m| {
+            let (mut on, mut last, mut gap, mut samples, mut ended) = (false, 0u64, 0u64, 0usize, false);
+            let (mut lastt, mut gapt) = (0u64, 0u64);
+            let o = r.exec_hook(draw, 3000, crate::threadsnake::EVERY, &mut |m| {
                 let pc = (m.cpu.pbr as u32) << 16 | m.cpu.pc as u32;
                 if pc == entry && !ended {
-                    (on, last) = (true, m.cpu.cycles);
+                    (on, last, lastt) = (true, m.cpu.cycles, m.sys.ticks);
                 } else if on && (pc == tick || pc == sync || pc == done || pc == made) {
                     gap = gap.max(m.cpu.cycles - last);
-                    last = m.cpu.cycles;
-                    if pc == tick { ticks += 1; }
+                    gapt = gapt.max(m.sys.ticks - lastt);
+                    (last, lastt) = (m.cpu.cycles, m.sys.ticks);
+                    if pc == tick { samples += 1; }
                     if pc == done || pc == made { (on, ended) = (false, true); }
                 }
             }).unwrap();
             assert_eq!(o.text, "", "{draw}");
             assert!(ended, "{draw}: never reached ig_none");
-            eprintln!("{mode}; {draw}: {ticks} ticks, the widest gap {gap} cycles");
-            if gap > 9_900 { bad.push(format!("{draw}: samples {gap} cycles apart, a blank's length (~9,900) or more")); }
-            if ticks > most { bad.push(format!("{draw}: {ticks} ticks, over {most}")); }
+            let speed = if fast { "fast" } else { "slow" };
+            let pct = gapt * 100 / FRAME_TICKS;
+            eprintln!("{speed}, {mode}; {draw}: {samples} ticks, the widest gap {gap} cycles, {pct}% of a frame");
+            if fast && gap > 9_900 { bad.push(format!("{draw}: samples {gap} cycles apart, a blank's length (~9,900) or more")); }
+            if gapt * 4 > FRAME_TICKS * 3 { bad.push(format!("{draw} ({speed}): samples {pct}% of a frame apart, over 75%")); }
+            if fast && samples > most { bad.push(format!("{draw}: {samples} ticks, over {most}")); }
+          }
         }
         assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
