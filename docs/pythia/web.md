@@ -13,7 +13,7 @@ between. Design: `docs/design/pythia-web.md`.
    - the key;
    - the parameters. Each of temperature, top_p, max_tokens and seed has
      a switch. Off means the provider's default, and the value isn't sent.
-     max_tokens starts on, at 4000.
+     max_tokens starts on, at 16000.
 2. **Pythia → Run Agent…**: choose a target and type a goal.
    - **Palimpsest's Threadsnake** is built in. The agent runs code there
      with full control. KILL and the audit log are its limits.
