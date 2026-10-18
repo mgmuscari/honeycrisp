@@ -3010,14 +3010,68 @@ ig_fill:
         clc
         adc #2
         sta ig_dy
+        lda #639                ; the rows' shapes, per mode (U1-C3): when
+        ldx #$0003              ; the span is whole bytes on such a line,
+        jsr ig_fshape           ; its first byte, how many and the byte
+        lda mp+7                ; pair, kept on the stack; a line of the
+        jsr ig_fpair            ; other kind (a ragged end, nothing on
+        lda #319                ; it) is ig_span's
+        ldx #$0001
+        jsr ig_fshape
+        lda mp+6
+        jsr ig_fpair
+        lda ig_y                ; 1,s: the line's start (from IG_PIX)
+        asl a                   ; 3,s 320's pair, 5,s its first byte, 7,s
+        asl a                   ; how many (0: ig_span's); 9,s, 11,s,
+        asl a                   ; 13,s: 640's
+        asl a
+        asl a
+        pha
+        asl a
+        asl a
+        clc
+        adc 1,s
+        sta 1,s
 @row:   lda ig_y
         cmp #200
         bcs @done
         cmp ig_y1
         beq @one
         bpl @done
-@one:   jsr ig_span             ; (ig_dx .. ig_sx in line ig_y)
-        lda f:ig_tk             ; (a tick by work done, as ig_bres's)
+@one:   tax
+        lda f:IG_SCB,x
+        bit #$0080
+        bne @r640
+        lda 7,s
+        beq @span
+        tay
+        lda 1,s
+        clc
+        adc 5,s
+        tax
+        lda 3,s
+        bra @draw
+@r640:  lda 13,s
+        beq @span
+        tay
+        lda 1,s
+        clc
+        adc 11,s
+        tax
+        lda 9,s
+@draw:  cpy #$8000              ; (a few whole words: -how many)
+        bcs @words
+        sta ig_fw
+        jsr ig_bytes
+        bra @tk
+@words: sta f:IG_PIX,x
+        inx
+        inx
+        iny
+        bne @words
+        bra @tk
+@span:  jsr ig_span             ; (ig_dx .. ig_sx in line ig_y)
+@tk:    lda f:ig_tk             ; (a tick by work done, as ig_bres's)
         sec
         sbc ig_dy
         sta f:ig_tk
@@ -3026,9 +3080,86 @@ ig_fill:
         sta f:ig_tk
         jsr ig_dtick
 @nt:    inc ig_y
-        bra @row
-@done:
+        lda 1,s
         clc
+        adc #160
+        sta 1,s
+        bra @row
+@done:  tsc                     ; (the shapes dropped)
+        clc
+        adc #14
+        tcs
+        clc
+        rts
+
+; ig_fill's shape of a line whose last pixel is A (319, 639) and whose
+; bytes hold X + 1 pixels (X: 1, 3): pushed under the return, how many
+; bytes (0: not whole bytes, or none on the line; fewer than 16 from an
+; even byte, an even number: minus how many words, ig_fill's own loop),
+; then the first's offset (on top). Then ig_fpair pushes the byte A twice. ig_dx .. ig_sx the span.
+; Entry A16 I16; exit A16 I16, two cells more on the stack. A, X, Y,
+; ig_x, ig_x1 clobbered.
+ig_fshape:
+        cmp ig_sx               ; last = min(sx, A), first = max(dx, 0)
+        bmi @l
+        lda ig_sx
+@l:     sta ig_x1
+        lda ig_dx
+        bpl @f
+        lda #$0000
+@f:     sta ig_x
+        stx ig_e2
+        and ig_e2               ; whole bytes: first's low bits 0, last's
+        bne @no                 ; all 1, first <= last
+        lda ig_x1
+        and ig_e2
+        cmp ig_e2
+        bne @no
+        lda ig_x1
+        cmp ig_x
+        bmi @no
+        sec                     ; how many: (last - first + 1) / (X + 1)
+        sbc ig_x
+        inc a
+        lsr a
+        cpx #$0001
+        beq @n1
+        lsr a
+@n1:    tay
+        lda ig_x                ; the first: first / (X + 1)
+        lsr a
+        cpx #$0001
+        beq @f1
+        lsr a
+@f1:    sta ig_x
+        tya                     ; a few whole words?
+        cmp #16
+        bcs @bytes
+        ora ig_x
+        lsr a
+        bcs @bytes
+        tya
+        lsr a
+        eor #$FFFF
+        inc a
+        tay
+@bytes: lda ig_x
+        bra @put
+@no:    ldy #$0000
+        tya
+@put:   plx                     ; (the return)
+        phy                     ; how many
+        pha                     ; the first
+        phx
+        rts
+ig_fpair:
+        and #$00FF
+        sta ig_e2
+        xba
+        ora ig_e2
+        plx
+        pha
+        phx
         rts
 
 ; rect(x0, y0, x1, y1, c): the outline, corners inclusive, clipped.

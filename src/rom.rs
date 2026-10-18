@@ -2003,7 +2003,7 @@ mod tests {
     fn iigs_calls_cost_what_part_1_targets() {
         for (body, most) in [
             ("iigs.plot(10, 10, 3)", 2_000),        // A: the attribute's cached; B: the move
-            ("iigs.fill(8, 8, 15, 15, 3)", 5_500),  // B: five values moved; C1: read straight; C2: ticks by work
+            ("iigs.fill(8, 8, 15, 15, 3)", 4_500),  // B: five values moved; C1: read straight; C2: ticks by work; C3: rows
             ("iigs.line(8, 8, 15, 15, 3)", 4_600),  // C1
             ("iigs.rect(8, 8, 15, 15, 3)", 5_150),  // C1, C2
         ] {
@@ -2102,6 +2102,13 @@ mod tests {
             prog += "iigs.fill(-10, -10, 20, 5, 1)\n";
             want.fill((600, 150), (700, 151), 1);
             prog += "iigs.fill(600, 150, 700, 151, 1)\n";
+            // U1-C3: whole-byte spans crossing the 640 lines, aligned in
+            // both modes, in 320's only, and clipped wide
+            for ((x0, y0), (x1, y1), c) in [((8, 140), (15, 160), 1), ((2, 145), (9, 155), 2), ((4, 146), (11, 154), 3),
+                                            ((0, 148), (639, 153), 1), ((-3, 147), (1000, 152), 2), ((316, 149), (323, 152), 3)] {
+                want.fill((x0, y0), (x1, y1), c);
+                prog += &format!("iigs.fill({x0}, {y0}, {x1}, {y1}, {c})\n");
+            }
             want.rect((10, 20), (5, 145), 2);
             prog += "iigs.rect(10, 20, 5, 145, 2)\n";
             want.rect((100, 149), (330, 152), 1);
