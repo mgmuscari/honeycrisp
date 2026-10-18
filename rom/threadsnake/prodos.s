@@ -1723,23 +1723,28 @@ fl_src: .byte "class TextIOWrapper:",10
 gl_srcff:
         .word gl_import & $FFFF
         .word gl_save & $FFFF
+        .word gl_intro & $FFFF
         .assert * - gl_srcff = (PL_LAST + 1 - PL_FF0) * 2, "a helper in $FF without its source"
 
-; <save>(name): the program buffer (run()'s source) to the module NAME.py
-; (T7b U9, #37): a module name or a path, '.py' added when it isn't
+; <save>((name, source)): source (None: the program buffer, run()'s) to
+; the module NAME.py (T7b U9, #37): a module name or a path, '.py' added when it isn't
 ; there, its last part an identifier; through open('w'), so PYNAMES,
 ; the replace by swap and strict '/X' are its, with the blocks it needs
 ; counted first (<fw>(6): ENOSPC before anything is written, U12). None;
-; ValueError for an empty buffer, nothing written.
+; ValueError for nothing to save, nothing written.
 gl_save:
-        .byte "def <save>(name):",10
+        .byte "def <save>(a):",10
+        .byte "\tname, src = a",10
         .byte "\tif not isinstance(name, str):",10
         .byte "\t\traise TypeError('save() argument must be str, not ' + type(name).__name__)",10
+        .byte "\tif src is not None and not isinstance(src, str):",10
+        .byte "\t\traise TypeError('save() argument 2 must be str, not ' + type(src).__name__)",10
         .byte "\tpath = name if name.endswith('.py') else name + '.py'",10
         .byte "\tleaf = path.rsplit('/', 1)[-1][:-3]",10
         .byte "\tif not leaf or not (leaf[0] == '_' or leaf[0].isalpha()) or not all(c == '_' or c.isalnum() for c in leaf):",10
         .byte "\t\traise ValueError('save() takes a module name: ' + repr(name))",10
-        .byte "\tsrc = <fw>(4)",10
+        .byte "\tif src is None:",10
+        .byte "\t\tsrc = <fw>(4)",10
         .byte "\tif not src:",10
         .byte "\t\traise ValueError('nothing to save')",10
         .byte "\t<fw>(6, len(src))",10
@@ -1748,6 +1753,102 @@ gl_save:
         .byte "\t\tf.write(src)",10
         .byte "\tfinally:",10
         .byte "\t\tf.close()",10
+        .byte 0
+
+; <intro>((mode, x)): dir(), help() and locals() (pause.s bi_dir: the
+; modes). dir(x): vars(x)'s names, its class's and their bases' (__mro__),
+; and a builtin value's methods and attributes, found by hasattr from
+; mt_names' (rom.rs checks this list is theirs); never a <name>. help(x):
+; CPython's first line, then the call's shape (<sig>) and the docstring's
+; first line (a deviation: no pydoc).
+gl_intro:
+        .byte "def <intro>(a):",10
+        .byte "\tm, x = a",10
+        .byte "\tif m == 0 or m == 4:",10
+        .byte "\t\tif type(x) is list:",10
+        .byte "\t\t\tx = dict(x)",10
+        .byte "\t\t\tif '<ns>' in x:",10
+        .byte "\t\t\t\tx = x['<ns>']",10
+        .byte "\t\treturn x if m == 4 else sorted([k for k in x if k[:1] != '<'])",10
+        .byte "\tif m == 1:",10
+        .byte "\t\tn = []",10
+        .byte "\t\ttry:",10
+        .byte "\t\t\tn = list(vars(x))",10
+        .byte "\t\texcept TypeError:",10
+        .byte "\t\t\tpass",10
+        .byte "\t\tif type(x).__name__ != 'module':",10
+        .byte "\t\t\tc = x if isinstance(x, type) else type(x)",10
+        .byte "\t\t\tif hasattr(c, '__mro__'):",10
+        .byte "\t\t\t\tfor k in c.__mro__:",10
+        .byte "\t\t\t\t\ttry:",10
+        .byte "\t\t\t\t\t\tn.extend(vars(k))",10
+        .byte "\t\t\t\t\texcept TypeError:",10
+        .byte "\t\t\t\t\t\tpass",10
+        .byte "\t\t\telse:",10
+        .byte "\t\t\t\to = x",10
+        .byte "\t\t\t\tif isinstance(x, type):",10
+        .byte "\t\t\t\t\to = {str: '', list: [], dict: {}, set: set(), frozenset: frozenset(), tuple: (), int: 0, bool: False, range: range(0), slice: slice(0)}.get(x, x)",10
+        .byte "\t\t\t\tn.extend([k for k in 'add append capitalize center clear close copy count denominator difference difference_update discard endswith extend find format fromkeys get imag index insert intersection intersection_update isalnum isalpha isdigit isdisjoint islower isspace issubset issuperset isupper items join keys ljust lower lstrip numerator partition pop popitem real remove replace reverse rfind rindex rjust rpartition rsplit rstrip send setdefault sort split splitlines start startswith step stop strip symmetric_difference symmetric_difference_update throw title union update upper values zfill'.split() if hasattr(o, k) or k == 'fromkeys' and type(o) is dict])",10
+        .byte "\t\treturn sorted(set([k for k in n if k[:1] != '<']))",10
+        .byte "\tif m == 3:",10
+        .byte "\t\tprint('Type help(object) for help about object, dir(object) for its names.')",10
+        .byte "\t\treturn",10
+        .byte "\tdef sg(f, s):",10
+        .byte "\t\tg = <sig>(f)",10
+        .byte "\t\tif g is None:",10
+        .byte "\t\t\treturn '(...)'",10
+        .byte "\t\tp, k, fl, po, df = g[:5]",10
+        .byte "\t\tnm = g[5:]",10
+        .byte "\t\to = []",10
+        .byte "\t\td = p - (len(df) if df else 0)",10
+        .byte "\t\tfor i in range(p):",10
+        .byte "\t\t\to.append(nm[i] + ('=' + repr(df[i - d]) if i >= d else ''))",10
+        .byte "\t\t\tif i == po - 1:",10
+        .byte "\t\t\t\to.append('/')",10
+        .byte "\t\tif fl & 1:",10
+        .byte "\t\t\to.append('*' + nm[p + k])",10
+        .byte "\t\telif k:",10
+        .byte "\t\t\to.append('*')",10
+        .byte "\t\to.extend(nm[p:p + k])",10
+        .byte "\t\tif fl & 2:",10
+        .byte "\t\t\to.append('**' + nm[-1])",10
+        .byte "\t\treturn '(' + ', '.join(o[s:]) + ')'",10
+        .byte "\tdef cs(c):",10
+        .byte "\t\ti = getattr(c, '__init__', None)",10
+        .byte "\t\tif type(i).__name__ == 'function':",10
+        .byte "\t\t\treturn c.__name__ + sg(i, 1)",10
+        .byte "\t\treturn c.__name__ + ('()' if hasattr(c, '__mro__') else '(...)')",10
+        .byte "\tt = type(x).__name__",10
+        .byte "\tn = getattr(x, '__name__', None)",10
+        .byte "\ts = None",10
+        .byte "\tif t == 'module':",10
+        .byte "\t\th = ('module ' if getattr(x, '__file__', None) else 'built-in module ') + n",10
+        .byte "\telif isinstance(x, type):",10
+        .byte "\t\th = 'class %s in module %s' % (n, getattr(x, '__module__', None) or 'builtins')",10
+        .byte "\t\ts = cs(x)",10
+        .byte "\telif t == 'function':",10
+        .byte "\t\th = 'function %s in module %s' % (n, x.__globals__.get('__name__'))",10
+        .byte "\t\ts = n + sg(x, 0)",10
+        .byte "\telif t == 'method':",10
+        .byte "\t\tf = x.__func__",10
+        .byte "\t\tn = f.__name__",10
+        .byte "\t\th = 'method %s in module %s' % (n, f.__globals__.get('__name__'))",10
+        .byte "\t\ts = n + sg(f, 1)",10
+        .byte "\telif t == 'builtin_function_or_method':",10
+        .byte "\t\th = 'built-in function %s in module builtins' % n if n else 'built-in method'",10
+        .byte "\t\ts = (n or '') + '(...)'",10
+        .byte "\telse:",10
+        .byte "\t\tc = type(x)",10
+        .byte "\t\tu = getattr(c, '__module__', None)",10
+        .byte "\t\th = ('%s in module %s object' % (c.__name__, u)) if u else c.__name__ + ' object'",10
+        .byte "\t\ts = cs(c)",10
+        .byte "\tprint('Help on ' + h + ':')",10
+        .byte "\td = getattr(x, '__doc__', None)",10
+        .byte "\td = d.strip().split('\\n')[0] if type(d) is str and d.strip() else ''",10
+        .byte "\tif s and d:",10
+        .byte "\t\tprint(s + ' -- ' + d)",10
+        .byte "\telif s or d:",10
+        .byte "\t\tprint(s or d)",10
         .byte 0
 
 ; <import>((name, fromlist, mode)): import's slow way (modules.s bi_imp),

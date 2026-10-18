@@ -47,6 +47,7 @@ bi_table:
         .word bi_bisrc & $FFFF, bi_findsrc & $FFFF ; (modules.s, U8, U8b)
         .word bi_fw & $FFFF             ; (modules.s, T7b U8)
         .word bi_save & $FFFF           ; (modules.s, T7b U9)
+        .word bxv_dir & $FFFF, bxv_help & $FFFF, bxv_locals & $FFFF, bxv_sig & $FFFF ; (pause.s)
         .word bi_text & $FFFF, bi_shr & $FFFF, bi_palette & $FFFF ; (the iigs module, T6b:
         .word bi_scb & $FFFF, bi_clear & $FFFF                    ; modules.s, iigs.s)
         .word bi_plot & $FFFF, bi_pixel & $FFFF, bi_line & $FFFF, bi_rect & $FFFF, bi_fill & $FFFF
@@ -78,6 +79,7 @@ bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
         .byte 0, 0              ; <bisrc>, <findsrc>
         .byte 0                 ; <fw>
         .byte 0                 ; save
+        .byte 0, 0, 0, 0        ; dir, help, locals, <sig>
         .byte 0, 1, 0, 0, 0     ; <text>, <shr> (mode=, clear=), <palette>, <scb>, <clear>
         .byte 0, 0, 0, 0, 0     ; <plot> .. <fill>
         .byte 0, 0, 0, 0, 0     ; <hgr>, <hplot>, <hline>, <mouse>, <tone>
@@ -470,13 +472,45 @@ py_agent_code:
         ora f:py_stop
         rts
 
-; run(): compile the program buffer and run it as a fresh program (new
-; globals), once the frames running now are left by a silent exit.
+; run(source=None): compile the program buffer and run it as a fresh
+; program (new globals), once the frames running now are left by a silent
+; exit. A str source is put in the buffer first, so it is the program
+; (save() then saves it): refused, with the buffer as it was, unless run()
+; could run it.
 bi_run:
         lda bi_argc
-        beq @go
+        cmp #2
+        bcc @n
         sta err_n
         ldx #ec_runargs & $FFFF
+        jmp ts_raise_fc
+@n:     cmp #1
+        bcc @go
+        jsr bi_arg0             ; a str, without a NUL
+        jsr str_t0
+        bcs @str
+        lda t0
+        sta err_a
+        lda t0+2
+        sta err_a+2
+        ldx #ec_runsrc & $FFFF
+        jmp ts_raise_fc
+@str:   lda t0                  ; (p2 + k: its character k - 1)
+        clc
+        adc #5
+        sta p2
+        lda t0+2
+        sta p2+2
+        ldy #4
+        lda [t0],y
+        tay
+@nul:   cpy #$0000
+        beq @go
+        lda [p2],y
+        dey
+        and #$00FF
+        bne @nul
+        ldx #ec_runnul & $FFFF
         jmp ts_raise_fc
 @go:    jsr py_agent_code
         beq @exit
@@ -487,7 +521,28 @@ bi_run:
         beq @run
         ldx #ec_capcompile & $FFFF
         jmp ts_raise_fc
-@run:   lda #EXT_RUN            ; every frame unwinds (their finallys run),
+@run:   lda bi_argc             ; the source into the buffer, ended by a 0
+        beq @ex
+        lda t0
+        clc
+        adc #6
+        sta p1
+        lda t0+2
+        sta p1+2
+        lda #ts_program & $FFFF
+        sta p2
+        lda #^ts_program
+        sta p2+2
+        ldy #4
+        lda [t0],y
+        pha
+        jsr ts_copy
+        ply
+        M8
+        lda #0
+        sta [p2],y
+        M16
+@ex:    lda #EXT_RUN            ; every frame unwinds (their finallys run),
         jmp ts_exit             ; then the program (repl.s ts_rerun)
 
 ; ---- abs, isinstance, repr, ord, chr, id, int, bool --------------------------
@@ -1029,6 +1084,7 @@ is_types:
         .byte 0, 0              ; <bisrc>, <findsrc>
         .byte 0                 ; <fw>
         .byte 0                 ; save
+        .byte 0, 0, 0, 0        ; dir, help, locals, <sig>
         .byte 0, 0, 0, 0, 0     ; <text> .. <clear>
         .byte 0, 0, 0, 0, 0     ; <plot> .. <fill>
         .byte 0, 0, 0, 0, 0     ; <hgr> .. <tone>

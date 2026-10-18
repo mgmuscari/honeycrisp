@@ -5513,6 +5513,19 @@ Per slice, the RED test that starts it, and its acceptance:
   sector as zeros and the 3.5" keeps the old block, so no reset test sees
   the tear itself. Make to_image() and check() show it (emulator
   fidelity).
+- **A write's cost is its open and close, not its write() calls**
+  (2026-10-17, from a Pythia run whose exec of 48 small writes hit the
+  30 s limit; measured with that run's code). On a 5.25": open('w') 419
+  frames, the 48 writes 607 (one write of the same 2,544 bytes: 443), close
+  514, the read-back 184. On a 3.5": open 513, writes 326 (one: 217), close
+  274. 200 one-character writes on a fresh writer take 139 frames (one
+  of 200: 7), so the per-call entry is cheap; the 48-write excess is a
+  motor spin-up per block written after a call's pd_done turned the motor
+  off. Not shipped: a Python-level buffer (a dropped writer's bytes would
+  be lost: libs/open_dropped), and keeping the motor on while a writer is
+  open (~10%, in the audited write path). Tier 2: the open's and close's
+  cost (copy-on-write ordering, read-back of every block), with the motor.
+  Meanwhile the agent's reference says to write a file in one call.
 - **Floats.** Tier 2, as planned, so `colorsys` and the like wait. Many
   libraries use a float somewhere, so after T6 floats may be the most
   valuable next step.

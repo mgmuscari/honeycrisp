@@ -1805,6 +1805,67 @@ fn save_over_a_program_swaps_it_whole_at_every_power_cut() {
     checks(cuts.last().unwrap(), false);
 }
 
+// ---- the agent's helpers: run(source), save(name, source) -----------------
+
+/// No disk in any drive: a write says so (ENODEV), where it said "[Errno 5]
+/// Input/output error"; a read is still FileNotFoundError, as a missing
+/// file's (docs/threadsnake-deviations.md).
+#[test]
+fn a_write_with_no_disk_in_the_drive_says_so() {
+    let mut r = Repl::boot().unwrap();
+    let say = |r: &mut Repl, l: &str| r.exec(l, 6000).unwrap().text;
+    assert_eq!(say(&mut r, "open('x.txt', 'w')"), "OSError: [Errno 19] no disk in drive: 'x.txt'\n");
+    assert_eq!(say(&mut r, "open('/LIBS/x.txt', 'a')"), "OSError: [Errno 19] no disk in drive: '/LIBS/x.txt'\n");
+    assert_eq!(say(&mut r, "save('demo', 'print(1)')"), "OSError: [Errno 19] no disk in drive: 'demo.py'\n");
+    assert_eq!(say(&mut r, "open('x.txt')"), "FileNotFoundError: [Errno 2] No such file or directory: 'x.txt'\n");
+    assert_eq!(r.m.sys.iwm.nibbles_written, 0);
+}
+
+/// run(source) runs a str as the program: it goes into the buffer first,
+/// so run() and save() after it run and save it; a source run() refuses
+/// leaves the buffer as it was.
+#[test]
+fn run_with_a_source_runs_it_as_the_program() {
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk(&libs_like()).unwrap();
+    r.load_program("print('the buffer')\n").unwrap();
+    let say = |r: &mut Repl, l: &str| r.exec(l, 6000).unwrap().text;
+    assert_eq!(say(&mut r, "run(5)"), "TypeError: run() argument must be str, not int\n");
+    assert_eq!(say(&mut r, "run('a', 'b')"), "TypeError: run() takes from 0 to 1 positional arguments but 2 were given\n");
+    assert_eq!(say(&mut r, "run('print(1)\\x00')"), "SyntaxError: source code string cannot contain null bytes\n");
+    assert_eq!(say(&mut r, "run()"), "the buffer\n", "the buffer as it was");
+    assert_eq!(say(&mut r, "x = 5"), "");
+    assert_eq!(say(&mut r, "run('print(6 * 7, \"x\" in globals())')"), "42 False\n", "a fresh program");
+    assert_eq!(say(&mut r, "run()"), "42 False\n", "it is the program now");
+    assert_eq!(say(&mut r, "save('answer')"), "");
+    assert_eq!(file_on(&disk_now(&mut r), "answer.py").unwrap(), b"print(6 * 7, \"x\" in globals())");
+}
+
+/// save(name, source) saves the str, not the buffer (an agent's program,
+/// composed in Python): then a reset, and import runs it.
+#[test]
+fn save_with_a_source_then_a_reset_then_import_runs_it() {
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk(&libs_like()).unwrap();
+    r.load_program("").unwrap();
+    let say = |r: &mut Repl, l: &str| r.exec(l, 20000).unwrap().text;
+    assert_eq!(say(&mut r, "save('demo', 5)"), "TypeError: save() argument 2 must be str, not int\n");
+    assert_eq!(say(&mut r, "save('demo', '')"), "ValueError: nothing to save\n");
+    assert_eq!(say(&mut r, "save('demo', None)"), "ValueError: nothing to save\n", "None: the buffer, empty");
+    assert_eq!(r.disks_unchanged(), Ok(()), "nothing written");
+    let src = "def twice(x):\n    return x * 2\nprint('demo says', twice(21))\n";
+    assert_eq!(say(&mut r, &format!("s = {src:?}")), "");
+    assert_eq!(say(&mut r, "save('demo', s)"), "", "save prints nothing");
+    let img = disk_now(&mut r);
+    checks(&img, false);
+    assert_eq!(file_on(&img, "demo.py").unwrap(), src.replace('\n', "\r").as_bytes());
+    r.m.reset();
+    back_at_prompt(&mut r);
+    r.m.sys.write(honeycrisp::rom::TS_FLAGS as u32, honeycrisp::rom::TS_SERIAL);
+    r.sync();
+    assert_eq!(r.exec("import demo", 20000).unwrap().text, "demo says 42\n");
+}
+
 // ---- T7b U8b: a dropped writer is closed (#44) ---------------------------
 
 #[test]

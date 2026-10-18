@@ -19,7 +19,8 @@
 ; ---- the builtins ---------------------------------------------------------
 
 ; Carry set and r0 = the builtin named A (a name index): builtin k is
-; KW_N + k's, exception class k ex_first + k's, NotImplemented its own.
+; KW_N + k's, exception class k ex_first + k's, NotImplemented and
+; __builtins__ (md_bi, once boot has made it) their own.
 ; Entry A16 I16; exit A16 I16. A clobbered.
 bt_get: pha
         sec
@@ -46,10 +47,23 @@ bt_get: pha
         clc
         adc #DN_NOTIMPL
         cmp 1,s
-        bne @no
+        bne @nbm
         lda #C_NOTIMPL
 @yes:   sta r0
         stz r0+2
+        pla
+        sec
+        rts
+@nbm:   lda f:cn_first          ; __builtins__: the module
+        clc
+        adc #CN_BUILTINS
+        cmp 1,s
+        bne @no
+        lda f:md_bi+2
+        beq @no
+        sta r0+2
+        lda f:md_bi
+        sta r0
         pla
         sec
         rts
@@ -718,6 +732,7 @@ md_boot:
         sta f:md_pre
         lda t3+2
         sta f:md_pre+2
+        jsr md_bimod
 ; A new sys.modules holding a new __main__: at boot, and for run(), whose
 ; program starts afresh, its imports too.
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
@@ -777,6 +792,97 @@ md_newmain:
         lda #^s_root
         sta t1+2
         jmp ls_append
+
+; __builtins__ (md_bi): the module 'builtins', its dict holding every
+; builtin a program can name (bi_names' but <...>), False, None and True,
+; the exception classes and NotImplemented, for dir(), vars() and its
+; attributes. A lookup never reads it (bt_get's rule is the builtins'):
+; a change to it changes nothing else (a deviation). Made at boot.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+md_bimod:
+        lda #s_builtins & $FFFF
+        sta t1
+        lda #^s_builtins
+        sta t1+2
+        jsr md_new
+        lda p0                  ; (a root from here on)
+        sta f:md_bi
+        lda p0+2
+        sta f:md_bi+2
+        lda #0                  ; the builtins
+@bi:    pha                     ; (1,s: k)
+        clc
+        adc #KW_N
+        asl a
+        tax
+        lda f:nm_ent,x          ; its name's first character
+        tax
+        lda f:nm_text+1,x
+        and #$00FF
+        cmp #'<'
+        beq @nbi
+        lda 1,s
+        asl a
+        asl a
+        adc #C_BUILTIN
+        tax
+        lda 1,s
+        clc
+        adc #KW_N
+        jsr mb_add
+@nbi:   pla
+        inc a
+        cmp #BI_N
+        bne @bi
+        lda #0                  ; the exception classes
+@ex:    pha
+        asl a
+        asl a
+        adc #C_EXC
+        tax
+        lda 1,s
+        clc
+        adc f:ex_first
+        jsr mb_add
+        pla
+        inc a
+        cmp #EX_N
+        bne @ex
+        ldx #C_FALSE            ; False, None, True: names 0-2
+        lda #0
+        jsr mb_add
+        ldx #C_NONE
+        lda #1
+        jsr mb_add
+        ldx #C_TRUE
+        lda #2
+        jsr mb_add
+        ldx #C_NOTIMPL
+        lda f:cn_first
+        clc
+        adc #DN_NOTIMPL
+; md_bi's dict[the name A] = the cell X (a value with no object: 0 above).
+mb_add: phx
+        pha
+        jsr gl_key              ; t2: its hash
+        pla
+        jsr gl_keystr           ; t0: its str (rooted by nm_str's cache)
+        lda f:md_bi
+        sta p2
+        lda f:md_bi+2
+        sta p2+2
+        ldy #MO_DICT
+        lda [p2],y
+        sta t3
+        iny
+        iny
+        lda [p2],y
+        sta t3+2
+        pla
+        sta t1
+        stz t1+2
+        jmp ht_add_h
+
         .align 4                ; (cells: their low bits 00)
 s_prename: NAMESTR 9, "<prelude>"
 s_root: NAMESTR 1, "/"
@@ -1550,17 +1656,46 @@ fw_prog:
         jsr ts_copy
         jmp p0_r0
 
-; save(name): prelude <save>(name), a tail call (T7b U9).
+; save(name, source=None): prelude <save>((name, source)), a tail call
+; (T7b U9; source: the agent's helpers).
 bi_save:
         ldx #1
-        ldy #1
+        ldy #2
         jsr bi_nargs
         lda #PL_SAVE            ; (compiled the first time: gens.s)
         jsr gn_load
+        lda #2                  ; r0 = (name, source)
+        jsr tp_new
         jsr bi_arg0
+        ldy #8
         lda t0
-        sta r0
+        sta [p0],y
+        iny
+        iny
         lda t0+2
+        sta [p0],y
+        lda #C_NONE
+        ldx #$0000
+        ldy bi_argc
+        cpy #2
+        bcc @s
+        ldy #4
+        lda [bi_args],y
+        tax
+        ldy #6
+        lda [bi_args],y
+        sta t0
+        txa
+        ldx t0
+@s:     ldy #12
+        sta [p0],y
+        iny
+        iny
+        txa
+        sta [p0],y
+        lda p0
+        sta r0
+        lda p0+2
         sta r0+2
         lda f:pl_tab+PL_SAVE*4
         sta f:tc_fn
@@ -1822,6 +1957,8 @@ fw_errs:
         .word e_onew & $FFFF, e_onew & $FFFF
         .byte $43
         .word e_wclosed & $FFFF, e_wclosed & $FFFF
+        .byte $28                       ; (no disk in any drive: ENODEV)
+        .word e_nodisk & $FFFF, e_nodisk0 & $FFFF
         .byte 0
         .word e_eio & $FFFF, e_eio & $FFFF
 e_wnf0: .byte "FileNotFoundError: [Errno 2] No such file or directory",0
@@ -1836,6 +1973,8 @@ e_wvol: .byte "OSError: a write's '/NAME' names a volume and a folder, or a volu
 e_swap: .byte "OSError: the disk was changed while a file was open for writing",0
 e_onew: .byte "OSError: only one file may be open for writing",0
 e_wclosed: .byte "ValueError: I/O operation on closed file.",0
+e_nodisk: .byte "OSError: [Errno 19] no disk in drive: ",7,0
+e_nodisk0: .byte "OSError: [Errno 19] no disk in drive",0
 
 e_fnf:  .byte "FileNotFoundError: [Errno 2] No such file or directory: ",7,0
 e_eio:  .byte "OSError: [Errno 5] Input/output error",0

@@ -2195,3 +2195,33 @@ fn kill_mid_write_abandons_the_writer() {
     let v = Volume::new(&now);
     assert_eq!(v.read(&v.lookup("old.txt").unwrap()), old, "the old file, whole");
 }
+
+/// The agent's helpers, in its execs: dir(), __builtins__, help(), and a
+/// program it composed in Python saved with save(name, source), which
+/// import then runs (an agent can't fill the program buffer).
+#[test]
+fn an_agent_looks_around_and_saves_a_program_it_wrote() {
+    use honeycrisp::prodos::{build, check, Node, Volume, BLOCKS_140K};
+    let img = build(&[Node::File("a.txt".into(), b"a\n".to_vec())], "LIBS", BLOCKS_140K).unwrap();
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk(&img).unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let script = Script { out: [exec("print('len' in dir(__builtins__), 'k' in dir())"), exec("k = 1\nprint('k' in dir(), len(dir(__builtins__)) > 90)"),
+        exec("help(len)"), exec("src = 'def twice(n):\\n    return n * 2\\n'\nsave('mine', src)"), exec("import mine\nprint(mine.twice(21))")]
+        .into_iter().map(Event::Propose).collect(), answer: b"".to_vec(), seen: seen.clone() };
+    r.m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(script))));
+    r.type_line("pythia().serve()");
+    run_until(&mut r, 20000, |_| results(&seen).len() >= 5);
+    let res = results(&seen);
+    let er = |seq: u16| ExecResult::decode(&res.iter().find(|x| x.0 == seq).unwrap().2).unwrap();
+    let out = |seq: u16| { let e = er(seq); assert_eq!(e.error, b"", "{seq}: {e:?}"); String::from_utf8(e.output).unwrap() };
+    assert_eq!(out(1), "True False\n");
+    assert_eq!(out(2), "True True\n");
+    assert_eq!(out(3), "Help on built-in function len in module builtins:\nlen(...)\n");
+    assert_eq!(out(4), "");
+    assert_eq!(out(5), "42\n");
+    let now = r.m.sys.iwm.disks[0].as_ref().unwrap().to_image();
+    assert!(check(&now).ok());
+    let v = Volume::new(&now);
+    assert_eq!(v.read(&v.lookup("mine.py").unwrap()), b"def twice(n):\r    return n * 2\r");
+}

@@ -2,7 +2,9 @@ REFERENCE: THREADSNAKE AND PALIMPSEST (what this machine is; trust it over what 
 
 Threadsnake is a subset of Python 3 that runs on the IIgs itself, compiled to bytecode in ROM. CPython 3.13 is
 its oracle: what it has behaves as CPython's, except where noted here. import reads NAME.py from slot 6's
-disk (sys, math, string, iigs: built in); open() reads, writes ('w') and appends ('a').
+disk (sys, math, string, iigs: built in); open() reads, writes ('w') and appends ('a'). A relative path is from
+'/': the 5.25" disk's root, else the first 3.5" disk's; with no disk, a write is OSError [Errno 19].
+A 5.25" open('w') and close cost about 15 s together: build the text first and write it in one call, or save(name, text).
 iigs, the machine's own (no CPython counterpart): iigs.shr(mode=320, clear=True) super hi-res on (320 or 640;
 clear=False keeps the picture), iigs.text(), iigs.palette(n, i, rgb) ($0RGB), iigs.scb(y, v), iigs.clear(c=0),
 iigs.plot(x, y, c), iigs.pixel(x, y), iigs.line(x0, y0, x1, y1, c),
@@ -51,7 +53,8 @@ TimeoutError, SystemError, GeneratorExit, FileNotFoundError, ImportError, Module
 
 Builtins: print, len, str, int, bool, repr, ord, chr, id, hash, abs, min, max, sum, any, all, range, list,
 tuple, dict, set, frozenset, slice, sorted, reversed, enumerate, zip, map, filter, iter, next, type,
-isinstance, issubclass, object, getattr, hasattr, setattr, delattr, vars, callable, super, staticmethod, classmethod, property, open (read only), exec, eval, compile, breakpoint (in code your exec runs, it pauses there for you).
+isinstance, issubclass, object, getattr, hasattr, setattr, delattr, vars, callable, super, staticmethod, classmethod, property, open, exec, eval, compile, breakpoint (in code your exec runs, it pauses there for you).
+Introspection: dir(), dir(x) (CPython's names but its objects' dunders), locals(), vars(__builtins__), help(x) (two lines: the kind, the arguments, the docstring's first line).
 Methods: str: split rsplit join strip lstrip rstrip startswith endswith find rfind index rindex count
 replace upper lower capitalize title isdigit isalpha isspace isalnum isupper islower splitlines
 partition rpartition zfill ljust rjust center. list: append extend insert pop remove index count reverse
@@ -64,7 +67,7 @@ stop and step; an int's real, imag, numerator and denominator.
 
 The machine's own builtins:
 - peek(address) reads a byte at a 24-bit address; poke(address, byte) writes one.
-- run() compiles and runs the program buffer (bank $02); it clears the globals first. save(name) writes it to the disk as NAME.py. Never reset while a disk is being written.
+- run(src=None) compiles and runs the program buffer (bank $02), or the str src, which replaces it; it clears the globals first, and your exec can't call it. save(name, src=None) writes the buffer, or src, to the disk as NAME.py. Never reset while a disk is being written.
 - monitor, called with no arguments, goes to Palimpsest's * monitor; it needs the keyboard, so inside
   your exec it is refused (RuntimeError).
 - pythia() is this driver, the one serving you: leave it alone.

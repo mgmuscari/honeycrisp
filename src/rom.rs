@@ -246,6 +246,29 @@ mod tests {
         assert_eq!(free_runs(&[0xFF; 64], 64), vec![(0, 64)]);
     }
 
+    /// The agent's helpers: dir() of a builtin value tries, by hasattr,
+    /// every method and attribute name mt_names (objects.s) has (prodos.s
+    /// gl_intro's list): the list is mt_names', less the keyword arguments'
+    /// names, so a method added there is one dir() can show.
+    #[test]
+    fn dirs_list_of_tries_is_every_method_and_attribute_name() {
+        let objs = include_str!("../rom/threadsnake/objects.s");
+        let mut lines = objs.lines().skip_while(|l| !l.starts_with("mt_names:"));
+        let first = lines.next().expect("mt_names");
+        let kw = ["sep", "end", "key", "default", "maxsplit", "flush", "strict", "base", "mode", "frames", "wave", "vol", "v", "loop"];
+        let want: std::collections::BTreeSet<String> = std::iter::once(first).chain(lines.take_while(|l| l.starts_with(char::is_whitespace)))
+            .map(|l| l.split(';').next().unwrap())
+            .flat_map(|l| l.split('"').skip(1).step_by(2).map(str::to_string).collect::<Vec<_>>())
+            .map(|n| if n == "<format>" { "format".to_string() } else { n })
+            .filter(|n| !kw.contains(&n.as_str())).collect();
+        assert!(want.contains("append") && want.contains("throw") && want.len() > 70, "{want:?}");
+        let pd = include_str!("../rom/threadsnake/prodos.s");
+        let line = pd.lines().find(|l| l.contains("'.split() if hasattr(o, k)")).expect("gl_intro's list");
+        let list = line.split("for k in '").nth(1).and_then(|r| r.split('\'').next()).expect("the list");
+        let got: std::collections::BTreeSet<String> = list.split(' ').map(str::to_string).collect();
+        assert_eq!(got, want);
+    }
+
     /// T6b-0: each bank's trailer, measured, never estimated:
     /// `cargo test --lib bank_report -- --ignored --nocapture`.
     /// Used is the highest non-fill byte + 1 ($FF: below $C100, the part
