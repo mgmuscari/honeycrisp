@@ -50,6 +50,7 @@ ig_yhi     = m0+2
         LONG ig_frame_l, ig_frame       ; (vm_poll's, bridge.s's, pause.s's: one frame routine)
         LONG ig_gtickw_l, ig_gtickw     ; (ig_gtick_l's, once a frame has passed)
         LONG ig_gsync_l, ig_gsync
+        LONG ig_gcross_l, ig_gcross     ; (FRAME_EDGE's, past its inline test: C5)
         LONG ig_hush_l, ig_hush         ; (where a program is over: every voice)
         LONG ig_vreset_l, ig_vreset     ; (ts_init's)
         LONG igb_tone_l, igb_tone
@@ -805,7 +806,8 @@ ig_div7:
 ; follow it, where Pythia's mouse_to reads the pointer.
 
 ; ---- the frame routine (U6a, mailbox #38, #41, #42) ------------------------
-; At each VBL edge it counts a frame (ig_fc), drains the mouse once iigs
+; At each frame (the beam past line 192 since the last sample: ig_sample)
+; it counts it (ig_fc), drains the mouse once iigs
 ; is imported, and ticks the voices once one has sounded: the enabled
 ; count rewritten (a bell or a poke can't keep the voices off past a
 ; frame) and every voice past its deadline halted (the watchdog). Its
@@ -830,32 +832,55 @@ ig_frame:
         .a16
         .i16
         pha
-        lda f:ig_busy           ; (nested: nothing in here allocates or
-        beq @in                 ; polls, so it can't happen; if it ever
-        pla                     ; does, a skipped tick, #49)
-        plp
-        rts
-@in:    inc a
-        sta f:ig_busy
-        phx
-        phy
-        M8
-        lda f:$00C019
-        M16
-        and #$0080
-        cmp f:ig_fvbl
-        beq @out
-        sta f:ig_fvbl
-        tax
-        beq @out
-        jsr ig_fwork
-@out:   ply
-        plx
-        lda #$0000
-        sta f:ig_busy
+        jsr ig_sample
         pla
         plp
         rts
+
+; One sample of the frame clock (graphics C5, reviewer #25, lead #26:
+; one clock, where there were an edge clock and a counter clock). A
+; frame has passed when the beam crossed the blank's first line (192:
+; $C02E reads $E0, FV_LINE) since the last sample, whatever the gap,
+; up to a frame: the line now against ig_gvl (below it: the counter
+; wrapped, a new frame), and ig_fvbl, $80 when the last sample was in
+; the blank. So a blank that falls wholly between two samples is still
+; counted (a level test of $C019 lost it: ticks() 7-15% low over long
+; natives), and no native needs a sample on its way out. FRAME_EDGE is
+; this inline, but for ig_gcross. ($C02E's raw byte: lines 0-255 are
+; $80-$FF, 256-261 $7D-$7F; a frame's last few look like a wrap, which
+; ig_gcross tells from a real one by ig_fvbl.)
+; Entry A16 I16, DBR = $FF; exit A16 I16. A clobbered.
+ig_sample:
+        lda f:$00C02E           ; (16 bits: $C02F too, the horizontal count)
+        and #$00FF
+        cmp f:ig_gvl
+        sta f:ig_gvl
+        bcc ig_gcross           ; (below the last: wrapped)
+        cmp #FV_LINE
+        bcc @x                  ; before the blank, as the last was
+        lda f:ig_fvbl
+        beq ig_gcross           ; into the blank since the last
+@x:     rts
+; The line ig_gvl is past a wrap, or first in the blank: a frame passed
+; when the last sample (ig_fvbl) was before the blank, or the line is in
+; the next one; ig_fvbl as the line is.
+; Entry A16 I16, DBR = $FF; exit A16 I16. A clobbered.
+ig_gcross:
+        lda f:ig_fvbl
+        beq @yes
+        lda f:ig_gvl            ; the last in a blank: a frame only if
+        cmp #FV_LINE            ; this is in the next one
+        bcs @work
+        lda #$0000
+        sta f:ig_fvbl
+        rts
+@yes:   lda f:ig_gvl
+        cmp #FV_LINE
+        lda #$0000
+        bcc @s
+        lda #$0080
+@s:     sta f:ig_fvbl
+@work:  jmp ig_gtickw
 
 ; A frame has passed: count it, drain the mouse, tick the voices.
 ; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
@@ -878,14 +903,8 @@ ig_fwork:
         jsr ig_tickv
 @x:     rts
 
-; The collector's tick (gc.s FRAME_GC), entered long from any bank: its
-; samples can be far apart (up to most of a frame), so a frame has passed
-; when the beam crossed the VBL's first line (192, where $C019 goes high)
-; since the last sample, by the vertical counter ($C02E: lines 0-255 read
-; $80-$FF, 256-261 $7D-$7F, kept as $17D-$17F so a frame's lines run up).
-; The test is long-addressed, needing no DBR; only a crossing takes
-; ig_gtickw's work. As ig_frame: never raises, no direct page, keeps
-; every register.
+; The counter ticks (gc.s FRAME_GC, ig_dtick), entered long from any
+; bank: a sample of the one clock (ig_sample). It keeps every register.
 ; Entry: any widths; exit: as entry.
 ig_gtick_l:
         php
@@ -893,53 +912,17 @@ ig_gtick_l:
         .a16
         .i16
         pha
-        lda f:$00C02E           ; (16 bits: $C02F too, the horizontal count)
-        and #$00FF
-        cmp #$0080
-        bcs @hi
-        adc #$0100              ; (lines 256-261)
-@hi:    pha                     ; 1,s: now
-        cmp f:ig_gvl
-        bcc @wrap
-        cmp #$00E0              ; on: crossed if last < 192 <= now
-        bcc @no
-        lda f:ig_gvl
-        cmp #$00E0
-        bcs @no
-        bra @yes
-@wrap:  lda f:ig_gvl            ; wrapped: crossed if last < 192, or now >= 192
-        cmp #$00E0
-        bcc @yes
-        lda 1,s
-        cmp #$00E0
-        bcs @yes
-@no:    pla
-        jsr ig_gvset
+        phb
+        phk
+        plb
+        jsr ig_sample
+        plb
         pla
         plp
         rtl
-@yes:   pla
-        jsr ig_gvset
-        pla
-        plp
-        jml ig_gtickw_l
 
-; A = the line as ig_gtick keeps it: ig_gvl = it, and ig_fvbl = the VBL
-; bit it implies (the line >= 192, $E0), so the edge clock (vm_poll) and
-; the vertical one agree on the last sample, and either can take over
-; from the other with no frame lost or counted twice (#72).
-; Entry A16 I16; exit A16 I16. A clobbered.
-ig_gvset:
-        sta f:ig_gvl
-        cmp #$00E0
-        lda #$0000
-        bcc @d
-        lda #$0080
-@d:     sta f:ig_fvbl
-        rts
-
-; A frame passed inside a long loop (ig_gtick, ig_gsync, which have set
-; ig_fvbl): as ig_frame's work. Busy-guarded. Entry: any widths, DBR =
+; A frame passed (ig_gcross, which has set ig_fvbl): ig_fwork, the frame
+; routine's work. Busy-guarded. Entry: any widths, DBR =
 ; $FF; exit: as entry.
 ig_gtickw:
         php
@@ -965,34 +948,20 @@ ig_gtickw:
         plp
         rts
 
-; The vertical-counter ticks start here (the collector, a drawing loop):
-; ig_gvl the line now, and a VBL the edge clock hasn't seen yet (the line
-; in it, ig_fvbl 0) counted now, as vm_poll would have (#72).
+; The start of a long loop's ticks (the collector's FRAME_ENTER, a
+; drawing's ig_dsync): a sample, as any (one clock: kept for the lint's
+; rule that a counter region begins with one).
 ; Entry A16 I16, DBR = $FF; exit A16 I16. A clobbered.
 ig_gsync:
-        lda f:$00C02E
-        and #$00FF
-        cmp #$0080
-        bcs @hi
-        adc #$0100
-@hi:    pha
-        lda f:ig_fvbl
-        bne @set
-        lda 1,s
-        cmp #$00E0
-        bcc @set
-        pla                     ; an edge: count it
-        jsr ig_gvset
-        jmp ig_gtickw
-@set:   pla
-        jmp ig_gvset
+        jmp ig_sample
 
 ; A long drawing native's sync (its first instruction, before its
 ; arguments: they run no Python code) and its loops' tick (#69, #75):
 ; the vertical-counter clock, as the collector's FRAME_ENTER and FRAME_GC
 ; (defs.s), while iigs is in use (the mouse too: these ran ig_frame
-; before). No exit sample is needed: each sample leaves ig_fvbl as the
-; edge clock would (ig_gvset). Samples well under a frame apart: line's and hline's
+; before). No exit sample is needed: the clock counts a crossing of line
+; 192 since the last sample, so any gap under a frame is safe (C5).
+; Samples well under a frame apart: line's and hline's
 ; 32 points, a row of fill, a side's two dots, a line of clear, 256 bytes
 ; of shr's or hgr's clear. Each keeps every register. Entry: any widths,
 ; DBR = $FF.

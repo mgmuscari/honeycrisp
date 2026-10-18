@@ -97,7 +97,7 @@ tn_vbl     = tn_left + 2    ; $C019 bit 7 as tone last saw it
 ; the frame routine and the voices (U6a, mailbox #37-#44): iigs.s ig_frame
 IGM_MOUSE  = $0001          ; ig_mon's bits: the mouse is read,
 IGM_MUSIC  = $0002          ; the voices are ticked
-ig_fvbl    = tn_vbl + 2     ; ig_frame: $C019 bit 7 as last seen,
+ig_fvbl    = tn_vbl + 2     ; the frame clock: $80 if its last sample was in the blank,
 ig_fc      = ig_fvbl + 2    ; and the frames counted (the voices' clock)
 ig_wload   = ig_fc + 2      ; 1: the built-in waves are in DOC RAM (ts_init: 0)
 ig_tk      = ig_wload + 2   ; ig_bres: steps until its next tick
@@ -129,8 +129,9 @@ gc_rend    = ig_bdl + 2       ; gc.s sweep, rescan: where the bank being walked 
 gc_gtk     = gc_rend + 2      ; gc_drain's ticking loop: pops until its next tick
 gc_cend    = gc_gtk + 2       ; gc_cells: where the cells end
 gc_tstep   = gc_cend + 2      ; gc_tline: the walk's tick spacing
-ig_gvl     = gc_tstep + 2     ; ig_gtick: the vertical counter as last seen (lines
-                              ; 0-255 as $80-$FF, 256-261 as $17D-$17F)
+ig_gvl     = gc_tstep + 2     ; the frame clock: $C02E's byte at its last sample
+                              ; (lines 0-255 $80-$FF, 256-261 $7D-$7F: iigs.s ig_sample)
+FV_LINE    = $E0              ; $C02E at line 192, the blank's first
 ig_tp      = ig_gvl + 2       ; ig_vstep: the note being read (4)
 ig_tb      = ig_tp + 4        ; play(): the new buffer (4), its notes, the pass,
 ig_tn      = ig_tb + 4        ; the note, its frames and F
@@ -1502,19 +1503,27 @@ thunk:  jsl entry
 ; source: gc_hold and the rest in $FE, fc_hold and the rest in $FC
 ; (rom.rs checks that both assemble to the same bytes). Entry A16 I16;
 ; exit A16 I16; each as its $FE instance says.
-.macro FRAME_EDGE skip
-; The frame routine (iigs.s ig_frame: the mouse, the voices, the watchdog),
-; once iigs is in use and only on a VBL edge: the one inline edge test,
-; used by vm_poll and the collector's loops (mailbox #45, #49; the lint
-; refuses a hand-rolled one). A16 in; A and P clobbered (sites that keep
-; them use FRAME_TICK); `skip` is the site's own local label.
+.macro FRAME_EDGE skip, slow
+; The frame clock's sample (iigs.s ig_sample, inline for vm_poll: the
+; mouse, the voices, the watchdog, ticks()), once iigs is in use: the
+; line now ($C02E) stored, and ig_gcross (the decision, ig_fwork) only
+; when it is below the last (a wrap) or first in the blank (graphics C5:
+; one clock, counting a crossing of line 192 however far apart the
+; samples). The lint refuses a hand-rolled one. A16 in; A and P clobbered
+; (sites that keep them use FRAME_TICK); `skip` and `slow` are the site's
+; own local labels.
         lda f:ig_mon
         beq skip
-        lda f:$00C019           ; (16 bits: $C01A too, a status)
-        eor f:ig_fvbl
-        and #$0080
-        beq skip
-        jsl ig_frame_l
+        lda f:$00C02E           ; (16 bits: $C02F too, the horizontal count)
+        and #$00FF
+        cmp f:ig_gvl
+        sta f:ig_gvl
+        bcc slow                ; (wrapped)
+        cmp #FV_LINE
+        bcc skip
+        lda f:ig_fvbl
+        bne skip
+slow:   jsl ig_gcross_l
 skip:
 .endmacro
 .macro FRAME_GC skip
@@ -1529,16 +1538,12 @@ skip:
 skip:
 .endmacro
 .macro FRAME_ENTER skip
-; The two clocks share one state (#72, #75): ig_fvbl is the VBL bit as of
-; the last sample by either clock (every counter sample sets it from the
-; same read, iigs.s ig_gvset), ig_gvl the line as of the counter's last,
-; so each crossing of line 192 is counted once, whichever clock sees it,
-; and either clock can take over from the other at any instant. A
-; counter-clock region (FRAME_GC's ticks, iigs.s's ig_dtick) syncs first
-; (ig_gsync: the line now, and a VBL the edge clock hasn't counted yet
-; counted now, from one read), and never calls the edge clock inside (an
-; edge counted there leaves ig_gvl behind, and the next sample counts it
-; again). The lint (rom.rs) checks both. A16 in; A and P clobbered.
+; One clock since graphics C5 (iigs.s ig_sample): ig_gvl the line and
+; ig_fvbl the blank as of the last sample, whoever took it. A counter
+; region (FRAME_GC's ticks, iigs.s's ig_dtick) still starts with a
+; sample (ig_gsync) and still takes none through vm_poll inside: the
+; lint (rom.rs) keeps both rules, now cheap habits rather than a
+; correctness need. A16 in; A and P clobbered.
 ; `skip`: the site's label.
         lda f:ig_mon
         and #IGM_MUSIC
@@ -1546,11 +1551,11 @@ skip:
         jsl ig_gsync_l
 skip:
 .endmacro
-.macro FRAME_TICK skip
+.macro FRAME_TICK skip, slow
 ; FRAME_EDGE, keeping A and P (php/pha ... pla/plp). A16 in.
         php
         pha
-        FRAME_EDGE skip
+        FRAME_EDGE skip, slow
         pla
         plp
 .endmacro
