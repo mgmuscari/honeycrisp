@@ -115,6 +115,12 @@ pub struct Emulator {
     pythia: Option<Driver>,
     /// The agent session running, if any.
     session: Option<Session>,
+    /// The session's target, for handing the keyboard back after a take-over.
+    agent_target: Target,
+    /// The user's take-over (design P7 (3)): asked for, and the machine's
+    /// keyboard and mouse handed over (once the agent holds).
+    take_want: bool,
+    taken: bool,
     /// Lines for the page's Pythia window, oldest first.
     panel: Vec<(Kind, String)>,
     /// How the last session ended ("" while none has).
@@ -145,7 +151,7 @@ impl Emulator {
         Ok(Emulator {
             m, crt: Crt::new(Monitor::default()), screen: vec![0; FB_W * FB_H * 2], rgba: vec![255; FB_W * FB_H * 2 * 4],
             self_test: SelfTest::new(false), mods: 0, files: [None, None], frac: (0.0, 0.0), pacer: Pacer::default(), buttons: Default::default(),
-            palimpsest, pythia: None, session: None, panel: Vec::new(), status: String::new(), body: None,
+            palimpsest, pythia: None, session: None, agent_target: Target::Palimpsest, take_want: false, taken: false, panel: Vec::new(), status: String::new(), body: None,
         })
     }
 
@@ -335,7 +341,41 @@ impl Emulator {
         self.panel.push((Kind::Info, format!("goal: {goal}")));
         self.status.clear();
         self.session = Some(Session::start(&mut self.m, PYTHIA_SLOT, target, goal)?);
+        self.agent_target = target;
         Ok(())
+    }
+
+    /// The user's words to the running agent (design P7): read at its next
+    /// look, as theirs. False with no session running.
+    pub fn agent_say(&mut self, text: &str) -> bool {
+        let (Some(d), Some(_)) = (self.pythia.as_mut(), self.session.as_ref()) else { return false };
+        let t = text.trim();
+        if t.is_empty() { return false; }
+        d.say(t);
+        self.panel.push((Kind::Info, format!("you: {t} (read at the agent's next look)")));
+        true
+    }
+
+    /// Take over (true): the agent stops after what it's doing and holds,
+    /// and the keyboard and mouse are the user's; or hand back (false): it
+    /// looks again and goes on.
+    pub fn agent_take_over(&mut self, on: bool) {
+        let Some(d) = self.pythia.as_mut() else { return };
+        if self.session.is_none() || on == self.take_want { return; }
+        self.take_want = on;
+        d.set_take_over(on);
+        if on {
+            self.panel.push((Kind::Info, "taking over: the agent stops after what it's doing".into()));
+        } else {
+            if std::mem::take(&mut self.taken) { honeycrisp::pythia_host::hand_back(&mut self.m, self.agent_target); }
+            self.panel.push((Kind::Info, "resumed: the agent looks again".into()));
+        }
+    }
+
+    /// "" (the agent's), "asked" (taking over, the agent finishing its
+    /// step) or "held" (the keyboard and mouse are the user's).
+    pub fn agent_control(&self) -> String {
+        if self.taken { "held" } else if self.take_want { "asked" } else { "" }.into()
     }
 
     /// After a frame: the session's end, once, and the agent's lines.
@@ -343,6 +383,13 @@ impl Emulator {
         let Some(d) = self.pythia.as_mut() else { return };
         self.panel.extend(d.take_panel());
         let Some(s) = self.session.as_mut() else { d.take_end(); return };
+        // Taken over: once the machine holds, nothing in flight, the input
+        // is the user's (as the desktop's F4).
+        if self.take_want && !self.taken && d.held() {
+            honeycrisp::pythia_host::take_over(&mut self.m);
+            self.taken = true;
+            self.panel.push((Kind::Info, "taken over: the keyboard and mouse are yours; Resume hands them back".into()));
+        }
         match s.after_frame(&mut self.m, d.take_end()) {
             Tick::Running => {}
             Tick::Note(k, t) => self.panel.push((k, t)),
@@ -351,6 +398,8 @@ impl Emulator {
                 self.panel.push((k, t.clone()));
                 self.status = t;
                 self.session = None;
+                if std::mem::take(&mut self.taken) { honeycrisp::pythia_host::hand_back(&mut self.m, self.agent_target); }
+                if std::mem::take(&mut self.take_want) { d.set_take_over(false); }
             }
         }
     }

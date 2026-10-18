@@ -61,6 +61,7 @@
     <ul role="menu">
       <li data-act="pythia-run"><span class="t">Run Agent...</span></li>
       <li data-act="pythia-kill" data-need="agent"><span class="t">KILL Agent</span><span class="key t">F5</span></li>
+      <li data-act="pythia-take" data-need="agent"><span class="t">Take Over / Resume</span><span class="key t">F4</span></li>
       <li class="sep"></li>
       <li data-act="pythia-log"><span class="t">Show Agent Log</span></li>
       <li data-act="pythia-save" data-need="runs"><span class="t">Save Run Logs</span></li>
@@ -230,8 +231,10 @@
     <header class="titlebar"><button class="close" aria-label="Close"></button><span class="name t b">Pythia</span><span class="zoom-pad"></span></header>
     <div class="infobar"><span class="t" id="pythia-status">No agent running</span><span class="t" id="pythia-runs"></span></div>
     <div class="plog" id="pythia-log" role="log" aria-live="polite"></div>
+    <div class="psay"><input type="text" id="pythia-say" aria-label="Say to the running agent" placeholder="Say to the running agent; Return sends" spellcheck="false" autocomplete="off" disabled></div>
     <div class="strip">
       <button class="btn kill" data-act="pythia-kill" id="btn-kill" disabled><span class="t b">KILL</span></button>
+      <button class="btn" data-act="pythia-take" id="btn-take" disabled><span class="t">Take Over</span></button>
       <button class="btn" data-act="pythia-run"><span class="t">Run Agent...</span></button>
       <button class="btn" data-act="pythia-save" id="btn-save-runs" disabled><span class="t">Save Run Logs</span></button>
     </div>
