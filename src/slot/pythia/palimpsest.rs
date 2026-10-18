@@ -313,13 +313,13 @@ code went on; "
 }
 
 /// Whether a resumed run's result carries a repr (a paused EVAL's): shown.
-fn has_repr(data: &[u8]) -> bool {
+pub(super) fn has_repr(data: &[u8]) -> bool {
     ExecResult::decode(data).is_some_and(|r| !r.repr.is_empty())
 }
 
 /// The result of code that ran, or ran on after a pause: it may have
 /// paused (again).
-fn resumed(value: u8, data: &[u8], eval: bool) -> String {
+pub(super) fn resumed(value: u8, data: &[u8], eval: bool) -> String {
     let line = result_line(data, eval);
     if value & PAUSED != 0 { format!("{line}, and paused there: its frames are kept until you unwind") } else { line }
 }
