@@ -55,16 +55,28 @@ mod gate_selection {
     }
 
     #[test]
-    fn anything_else_is_every_release_suite() {
-        // (the verifier's #33 cases among them)
+    fn anything_else_is_every_release_suite_but_the_corpus_ones() {
+        // Maddy, 2026-10-18: test what's touched. The corpus suites (24 of
+        // the gate's ~35 min) test the compiler, the bytecode verifier and
+        // the cache against every program: only changes there run them.
         for p in ["src/system.rs", "src/drive35.rs", "tests/threadsnake/arith.py", "tests/threadsnake/libs/x/y.py",
-                  "Cargo.lock", "Cargo.toml", "rom/palimpsest.s", "rom/threadsnake/sony.s", "tests/asm_core.rs",
-                  "scripts/gate.sh", "src/bin/honeycrisp-disk.rs",
+                  "Cargo.lock", "Cargo.toml", "rom/palimpsest.s", "rom/threadsnake/sony.s", "rom/threadsnake/iigs.s",
+                  "rom/threadsnake/methods.s", "tests/asm_core.rs", "scripts/gate.sh", "src/bin/honeycrisp-disk.rs",
+                  "web/src/lib.rs",
                   // (#36) the deviations doc is the oracle's; .md files
                   // under tests/ or libs/ are a test's
                   "docs/threadsnake-deviations.md", "tests/threadsnake/libs/x/README.md", "libs/x/notes.md"] {
-            assert_eq!(select(false, &[p]), ["workspace"], "{p}");
-            assert_eq!(select(false, &["docs/x.md", p]), ["workspace"], "docs and {p}");
+            assert_eq!(select(false, &[p]), ["fast"], "{p}");
+            assert_eq!(select(false, &["docs/x.md", p]), ["fast"], "docs and {p}");
+        }
+    }
+
+    #[test]
+    fn the_compiler_verifier_cache_or_vm_add_the_corpus_suites() {
+        for p in ["rom/threadsnake/compiler.s", "rom/threadsnake/vm.s", "rom/threadsnake/verify.s", "rom/threadsnake/cache.s",
+                  "src/tsverify.rs", "src/tscache.rs", "tests/tsverify_corpus.rs", "tests/tscache_corpus.rs"] {
+            assert_eq!(select(false, &[p]), ["fast", "corpus"], "{p}");
+            assert_eq!(select(false, &["src/system.rs", p, "docs/x.md"]), ["fast", "corpus"], "with others: {p}");
         }
     }
 

@@ -12,10 +12,16 @@
 #   threadsnake-deviations.md,
 #   which the oracle reads;
 #   and top-level *.md)
-#   anything else               workspace      cargo test --release --workspace:
-#                                              lib, the oracle with its torture
-#                                              corpus, pythia, real_rom, the rest
-#   --milestone                 and debug      cargo test --lib, the oracle and
+#   anything else               fast           every release suite but the two
+#                                              corpus ones: lib, the bins, each
+#                                              tests/*.rs, the web crate
+#   the compiler, vm, verify,   and corpus     tsverify_corpus and tscache_corpus
+#   cache (.s, their .rs and                   (24 of ~35 min: they check every
+#   their corpus suites)                       program through the compiler,
+#                                              verifier and cache; Maddy,
+#                                              2026-10-18: test what's touched)
+#   --milestone                 workspace      everything, and then
+#                                and debug      cargo test --lib, the oracle and
 #                                              pythia in debug: overflow checks
 #                                              and debug_asserts
 # One target dir is shared across gates (GATE_TARGET), so a gate rebuilds
@@ -28,9 +34,14 @@ set -u
 cd "$(dirname "$0")/.."
 
 select_suites() {
-    local milestone=$1 p why=""
+    local milestone=$1 p why="" corpus=""
     while IFS= read -r p || [ -n "$p" ]; do
         [ -z "$p" ] && continue
+        case "$p" in
+        rom/threadsnake/compiler.s|rom/threadsnake/vm.s|rom/threadsnake/verify.s|rom/threadsnake/cache.s|\
+        src/tsverify.rs|src/tscache.rs|tests/tsverify_corpus.rs|tests/tscache_corpus.rs)
+            [ -z "$corpus" ] && corpus="$p"; [ -z "$why" ] && why="$p" ;;
+        esac
         case "$p" in
         docs/threadsnake-deviations.md) [ -z "$why" ] && why="$p (the oracle reads it)" ;;
         docs/*) ;;
@@ -39,10 +50,13 @@ select_suites() {
         *) [ -z "$why" ] && why="$p" ;;
         esac
     done
-    if [ -z "$why" ] && [ "$milestone" = 0 ]; then
+    if [ "$milestone" = 1 ]; then
+        printf 'workspace\t--milestone\n'
+    elif [ -z "$why" ]; then
         printf 'lib\tdocs only\n'
     else
-        printf 'workspace\t%s\n' "${why:---milestone}"
+        printf 'fast\t%s\n' "$why"
+        [ -n "$corpus" ] && printf 'corpus\t%s\n' "$corpus"
     fi
     [ "$milestone" = 1 ] && printf 'debug\t--milestone\n'
     return 0
@@ -122,7 +136,18 @@ run() {
 }
 case "$sel" in
 lib*) run cargo test --release --lib ;;
-*) run cargo test --release --workspace ;;
+workspace*) run cargo test --release --workspace ;;
+fast*)
+    tests=()
+    for t in tests/*.rs; do
+        t=$(basename "$t" .rs)
+        case "$t" in tsverify_corpus|tscache_corpus) ;; *) tests+=(--test "$t") ;; esac
+    done
+    run cargo test --release --lib --bins "${tests[@]}"
+    run cargo test --release -p honeycrisp-web
+    if echo "$sel" | grep -q '^corpus'; then
+        run cargo test --release --test tsverify_corpus --test tscache_corpus
+    fi ;;
 esac
 if echo "$sel" | grep -q '^debug'; then
     run cargo test --lib --test threadsnake_oracle --test threadsnake_pythia
