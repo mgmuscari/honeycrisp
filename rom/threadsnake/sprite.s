@@ -22,8 +22,9 @@
         LONG sp_draw_l, sp_draw
         LONG sp_tick_l, sp_tick
 
-; ---- state ($03:2400-$24FF, graphics' region after blit's) -----------
-sp_cx      = $032400        ; the code draw runs: its first byte (4; rom.rs)
+; ---- state ($03:2440-$24CB: after fill's ends, fe_tab $2400-$2423 on the
+; main line, and before sony.s's sn_hdr at $24CC) ----------------------
+sp_cx      = $032440        ; the code draw runs: its first byte (4; rom.rs)
 sp_cn      = sp_cx + 4      ; and its length
 sp_emit    = sp_cn + 2      ; sp_gen: 0 counting, else writing
 sp_n       = sp_emit + 2    ; sp_gen: where the next byte goes (or the count)
@@ -40,7 +41,7 @@ sp_mk      = sp_h + 2       ; a mask's offset from its data (0: none;
 sp_msrc    = sp_mk + 2      ; the mask's first byte (4)
 sp_tot     = sp_msrc + 4    ; the stores' cycles in all (estimated)
 SP_END     = sp_tot + 2
-        .assert BL_END <= sp_cx && SP_END <= $032500, "the sprites' state, after blit's, in graphics' region"
+        .assert BL_END <= sp_cx && SP_END <= $0324CC, "the sprites' state, after fill's ends ($2400-$2423) and before sony.s's ($24CC)"
 SP_TICK    = 6000           ; the stores' cycles between the code's ticks
 SP_LONG    = 2500           ; past this, the code syncs first and ticks last
                             ; (a shorter draw can't hide a blank, ~4,500)
