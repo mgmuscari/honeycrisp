@@ -110,9 +110,69 @@ impl Pacer {
     }
 }
 
+/// An AppKit pointer (`px`, `py`, y up from the bottom of the content view)
+/// as a top-down point, or None outside the `w` x `h` content. The size is
+/// the view's real one: minifb's only follows a live resize by hand, so a
+/// window macOS shrank to fit, or full screen, leaves it stale.
+pub fn pointer_in(px: f64, py: f64, w: f64, h: f64) -> Option<(f64, f64)> {
+    let y = h - py;
+    (px >= 0.0 && px < w && y >= 0.0 && y < h).then_some((px, y))
+}
+
+/// The host cursor's last-sent visibility. macOS counts NSCursor hides, and
+/// minifb forwards every call, so a hide sent every frame needs as many
+/// shows to undo: send only the changes.
+#[derive(Default)]
+pub struct CursorLatch {
+    hidden: bool,
+}
+
+impl CursorLatch {
+    /// Some(visible) when the window must be told, None when it already is.
+    pub fn want(&mut self, visible: bool) -> Option<bool> {
+        if self.hidden == !visible { return None; }
+        self.hidden = !visible;
+        Some(visible)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pointer_in_the_content_flips_to_top_down() {
+        // AppKit counts y up from the bottom of the content view.
+        assert_eq!(pointer_in(10.0, 900.0, 704.0, 928.0), Some((10.0, 28.0)));
+    }
+
+    #[test]
+    fn a_pointer_past_any_real_edge_is_outside() {
+        // 704x700: the window macOS shrank to fit, whatever minifb thinks.
+        assert_eq!(pointer_in(704.0, 300.0, 704.0, 700.0), None);
+        assert_eq!(pointer_in(-1.0, 300.0, 704.0, 700.0), None);
+        assert_eq!(pointer_in(10.0, 0.0, 704.0, 700.0), None);
+        assert_eq!(pointer_in(10.0, 701.0, 704.0, 700.0), None);
+        assert_eq!(pointer_in(0.0, 700.0, 704.0, 700.0), Some((0.0, 0.0)));
+    }
+
+    #[test]
+    fn the_cursor_is_told_only_when_its_wanted_state_changes() {
+        // macOS counts NSCursor hides: a hide every frame needs as many
+        // shows, so one show at the window's edge leaves it hidden.
+        let mut c = CursorLatch::default();
+        assert_eq!(c.want(false), Some(false));
+        assert_eq!(c.want(false), None);
+        assert_eq!(c.want(false), None);
+        assert_eq!(c.want(true), Some(true));
+        assert_eq!(c.want(true), None);
+        assert_eq!(c.want(false), Some(false));
+    }
+
+    #[test]
+    fn the_cursor_starts_shown_so_the_first_show_is_not_sent() {
+        assert_eq!(CursorLatch::default().want(true), None);
+    }
 
     #[test]
     fn a_window_the_buffer_size_maps_one_to_one() {
