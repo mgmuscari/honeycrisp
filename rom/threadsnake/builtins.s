@@ -58,6 +58,7 @@ bi_table:
         .word bi_play & $FFFF, bi_playing & $FFFF
         .word bi_vbl & $FFFF, bi_ticks & $FFFF ; (threadsnake-graphics U6)
         .word bi_blit & $FFFF, bi_copy & $FFFF ; (graphics U5, U6: blit.s)
+        .word bi_sprite & $FFFF, bi_draw & $FFFF ; (graphics U8: sprite.s)
         .assert * - bi_table = BI_END * 2, "a builtin without a routine"
 ; Per builtin: 1 when it takes keyword arguments (methods.s kw_get).
 bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
@@ -93,6 +94,7 @@ bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
         .byte 1, 1              ; <play> (v=, loop=), <playing> (v=)
         .byte 0, 0              ; <vbl>, <ticks>
         .byte 1, 0              ; <blit> (key=), <copy>
+        .byte 1, 0              ; <sprite> (key=), <draw>
         .assert * - bi_kwok = BI_END, "a builtin without its keyword flag"
 
 
@@ -828,6 +830,7 @@ ty_tcells:
         .word 0                                     ; (a descriptor: its kind's)
         .word C_TYPEX+4*TX_MODULE                   ; a module (T6a U2)
         .word C_BUILTIN+4*BI_BYTEARRAY              ; (graphics U2)
+        .word C_TYPEX+4*TX_SPRITE                   ; a sprite (graphics U8)
         .assert * - ty_tcells = TY_N * 2, "a heap type without its type cell"
 ; Per iterator kind: its type cell (enumerate, zip and reversed are
 ; builtins).
@@ -854,7 +857,8 @@ TX_ITER    = 8              ; + the iterator's kind
 TX_METHOD  = TX_ITER + IT_N ; a bound method of a Python function (T4)
 TX_NOTIMPL = TX_METHOD + 1  ; NotImplementedType (T4 U7)
 TX_MODULE  = TX_NOTIMPL + 1 ; module (T6a U2)
-TX_N       = TX_MODULE + 1
+TX_SPRITE  = TX_MODULE + 1 ; sprite (graphics U8)
+TX_N       = TX_SPRITE + 1
 ; Name of type cell C_TYPEX + 4A.
 ; Entry A16 I16; exit A16 I16. X = the name ($FE). A clobbered.
 tx_name:
@@ -866,6 +870,9 @@ tx_name:
         beq @x
         ldx #ty_module & $FFFF
         cmp #TX_MODULE
+        beq @x
+        ldx #ty_sprite & $FFFF
+        cmp #TX_SPRITE
         beq @x
         cmp #TX_ITER
         bcs @it
@@ -1114,6 +1121,7 @@ is_types:
         .byte 0, 0              ; <play>, <playing>
         .byte 0, 0              ; <vbl>, <ticks>
         .byte 0, 0              ; <blit>, <copy>
+        .byte 0, 0              ; <sprite>, <draw>
         .assert * - is_types = BI_END, "a builtin without its isinstance type"
 
 ; repr(x): a new str of what printing x's repr prints. restartable, as

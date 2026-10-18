@@ -103,6 +103,7 @@ J_WAVE     = 81
 J_VOL      = 82
 J_V        = 83             ; iigs.play's (U6b)
 J_LOOP     = 84
+J_MASK     = 85             ; iigs.sprite's (graphics U8)
 J_FORMAT   = 78             ; str.format (T5 U3): named "format", the builtin's
                             ; name, which mt_find and mu_name map to it
 ; type rows
@@ -139,6 +140,7 @@ ty_mrow: .byte $FF, MR_STR, $FF, $FF, $FF, MR_RANGE, $FF, MR_LIST, $FF
         .byte MR_TUPLE, $FF, MR_DICT, MR_SET, MR_FROZENSET, $FF, $FF, $FF, $FF
         .byte MR_GEN, $FF, $FF, $FF, $FF, $FF, $FF
         .byte MR_BYTES          ; TY_BYTES
+        .byte $FF               ; TY_SPRITE
         .assert * - ty_mrow = TY_N, "a heap type without a method row"
 
 ; The methods: type row (| MK_KW), name j, routine.

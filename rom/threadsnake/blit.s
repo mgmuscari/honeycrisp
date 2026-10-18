@@ -26,9 +26,13 @@ bl_rows    = bl_cols + 2    ; rows drawn
 bl_src     = bl_rows + 2    ; the first drawn row's first byte (4)
 bl_dst     = bl_src + 4     ; and where it goes (4)
 bl_tk      = bl_dst + 4     ; bytes drawn since the last tick
-BL_END     = bl_tk + 2
+bl_tlim    = bl_tk + 2      ; bl_nx ticks at this many (BL_TICK, or bl_rowtick's)
+BL_END     = bl_tlim + 2
         .assert BA_END <= bl_keep && BL_END <= fe_tab && fe_tab + 2 * FE_640 <= $032A00, "blit's state, after bytearray's, and fill's ends after it, in graphics' region"
-BL_TICK    = 2048           ; bytes between the frame clock's ticks
+BL_TICK    = 640            ; bytes moved by MVN between the frame clock's
+                            ; ticks (~9 cycles a byte to the slow side: with
+                            ; a row's 160 more, under a blank, ~9,900);
+                            ; bl_rowtick's for rows a byte at a time
 
 ; blit(x, y, w, h, data, key=None).
 ; Entry A16 I16 (bi_args, bi_argc), DBR = $FF; exit A16 I16, r0 None.
@@ -91,6 +95,13 @@ bl_blit:
         lda f:ig_vh+8
         sta t0+2
         jsr bl_data
+        lda #$0000              ; (no mask: sprite.s's draw sets one)
+        sta f:sp_mk
+; ...p1 the data's bytes, m1 how many, ig_v = x, y, w, h, ig_v+10 and
+; ig_vh+10 the key's cell ($FFFF high: none), sp_mk a mask's offset from
+; the data (0: none): the rest of blit (sprite.s draw's fallback joins
+; here, graphics U8).
+bl_core:
         lda f:ig_v+2            ; the mode: line y's (clamped to the screen)
         bpl @y0
         lda #$0000
@@ -154,22 +165,18 @@ bl_blit:
 @key:   jsr bl_getkey
         jsr bl_clip             ; carry set: nothing to draw
         bcc @draw
-        jmp bl_out
-@draw:  lda f:bl_key
+        jmp ig_none
+@draw:  lda f:sp_mk             ; a sprite's mask (sprite.s, graphics U8)
+        beq @nmk
+        jsr sp_mloop
+        jmp ig_none
+@nmk:   lda f:bl_key
         cmp #$FFFF
         beq @plain
         jsr bl_tables
         jsr bl_masked
-        jmp bl_out
+        jmp ig_none
 @plain: jsr bl_copy
-        jmp bl_out
-
-; Out of blit or copy: a sample of the counter clock (ig_dsync took one
-; at the entry), so a frame whose blank began inside is counted: the
-; edge clock's polls can miss a blank spent here (ticks() undercounted
-; a blit-heavy loop by a quarter without it).
-; Entry A16 I16, DBR = $FF; exit A16 I16, r0 None.
-bl_out: jsr ig_dtick
         jmp ig_none
 
 ; p1 = the bytes of t0 (a str or bytearray), m1 = how many; TypeError
@@ -411,6 +418,8 @@ bl_dp:  lda f:bl_src
         lda f:bl_bw
         sta t1
         stz t2
+        lda #BL_TICK            ; (MVN's; bl_rowtick's for bytes)
+        sta f:bl_tlim
         rts
 
 ; On to the next row: p1 by bw, p2 by 160, a tick when BL_TICK bytes have
@@ -427,7 +436,7 @@ bl_nx:  lda p1
         lda t2
         clc
         adc m1
-        cmp #BL_TICK
+        cmp f:bl_tlim
         bcc @t
         jsr ig_dtick
         lda #$0000
@@ -466,6 +475,7 @@ bl_copy:
 ; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
 bl_masked:
         jsr bl_dp
+        jsr bl_rowtick
 @row:   phb
         pea (^bl_keep) * $0101
         plb
@@ -486,6 +496,18 @@ bl_masked:
         plb
         jsr bl_nx
         bne @row
+        rts
+
+; The byte-at-a-time rows' clock (bl_masked's, sprite.s sp_mloop's): a
+; tick at a row's end once another row would take the bytes since the
+; last past 160 (~51 cycles a byte: ~8,200, under a blank), so a 160-byte
+; row ticks every row and an 8-byte one every 20.
+; Entry A16 I16, after bl_dp (m1); exit A16 I16. A clobbered.
+bl_rowtick:
+        lda #161
+        sec
+        sbc m1
+        sta f:bl_tlim
         rts
 
 ; bl_keep and bl_vk for bl_key and bl_sh, unless they're made already.
@@ -568,7 +590,11 @@ bl_tables:
         sta f:bl_vk,x
         M16
         inx
-        cpx #256
+        txa                     ; (a tick each 32 bytes, ~6,000 cycles:
+        bit #$001F              ; the tables cost ~50,000, graphics U8)
+        bne @nt
+        jsr ig_dtick
+@nt:    cpx #256
         bne @v
         pla
         sta f:bl_kt
@@ -725,7 +751,7 @@ sc_copy:
         sbc t1
         bmi @none
         bne @some
-@none:  jmp bl_out
+@none:  jmp ig_none
 @some:  sta m0+2                ; m0+2: rows
         jmp sc_rows
 
@@ -826,7 +852,7 @@ sc_rows:
 @t:     sta t2
         dec m0+2
         bne @row
-        jmp bl_out
+        jmp ig_none
 
 ; A = A * 160 (small and signed).
 ; Entry A16 I16; exit A16 I16. mp clobbered.

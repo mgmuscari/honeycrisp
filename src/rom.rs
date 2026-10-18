@@ -61,6 +61,7 @@ rom_files!(
     "threadsnake/prodos.s",
     "threadsnake/iigs.s",
     "threadsnake/blit.s",
+    "threadsnake/sprite.s",
     "threadsnake/sony.s",
     "threadsnake/pdwrite.s",
     "threadsnake/numfmt.s",
@@ -1807,6 +1808,269 @@ mod tests {
         assert_eq!(r.exec("print(len(peek(0x0, 256)), peek(0xFE0000, 1))", 200).unwrap().text, "256 bytearray(b'P')\n");
     }
 
+    /// A screen of noise: every pixel byte from `seed`'s generator, the
+    /// SCBs as given.
+    fn noise_screen(r: &mut crate::threadsnake::Repl, seed: &mut u32, scb: impl Fn(usize) -> u8) {
+        for y in 0..200 { r.m.sys.mem.slow[0x1_9D00 + y] = scb(y); }
+        for a in 0..32_000 {
+            *seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            r.m.sys.mem.slow[0x1_2000 + a] = (*seed >> 16) as u8;
+        }
+    }
+
+    /// Graphics U8 (design Part 5): iigs.draw(s, x, y) of a compiled sprite
+    /// leaves the screen byte for byte as blit(x, y, w, h, data, key) of
+    /// the bytes it was compiled from: random sprites, keyed and plain,
+    /// odd byte widths, in 320 and 640, wholly on screen (the compiled
+    /// path, counted at sp_run) and off every edge (blit's); a sprite
+    /// compiled in 320 drawn on a 640 line; its data mutated after compiling.
+    #[test]
+    fn iigs_draw_of_a_compiled_sprite_is_blit() {
+        for torture in [false, true] {
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            if torture { r.torture(); }
+            let b = if torture { 20_000 } else { 600 };
+            assert_eq!(r.exec("import iigs; iigs.shr()", b).unwrap().text, "");
+            let run = sym("sp_run");
+            let mut seed = 0x5EED_0001u32;
+            let mut compiled = 0;
+            let cases: &[(u8, &[(i32, i32)], &[&str])] = &[
+                (0x00, &[(16, 16), (2, 1), (6, 5), (40, 3)], &["None", "0", "5"]),
+                (0x80, &[(16, 4), (4, 1), (12, 3)], &["None", "0", "3"]),
+            ];
+            for &(mode, sizes, keys) in cases {
+                let (ppb, width) = if mode == 0 { (2, 320) } else { (4, 640) };
+                for &(w, h) in sizes {
+                    let n = (w / ppb * h) as usize;
+                    let data: Vec<String> = (0..n).map(|_| { seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345); ((seed >> 16) as u8 & if seed & 0x100 != 0 { 0xFF } else { 0x0F }).to_string() }).collect();
+                    for key in keys {
+                        for y in 0..200 { r.m.sys.mem.slow[0x1_9D00 + y] = mode; }
+                        assert_eq!(r.exec("d = bytearray()", b).unwrap().text, "");
+                        for part in data.chunks(40) {
+                            assert_eq!(r.exec(&format!("d += bytearray([{}])", part.join(", ")), b).unwrap().text, "");
+                        }
+                        let mk = format!("s = iigs.sprite({w}, {h}, d, {key}); k = {key}");
+                        assert_eq!(r.exec(&mk, b).unwrap().text, "", "{mk}");
+                        for &(x, y) in &[(0, 0), (8, 4), (width - w, 200 - h), (-ppb, 3), (width - w + ppb, 3), (8, -1), (8, 200 - h + 1), (width + 40, 0)] {
+                            noise_screen(&mut r, &mut seed, |_| mode);
+                            let before = r.m.sys.mem.slow[0x1_2000..0x1_9D00].to_vec();
+                            let mut ran = 0;
+                            let o = r.exec_hook(&format!("iigs.draw(s, {x}, {y})"), b, run, &mut |_| ran += 1).unwrap();
+                            assert_eq!(o.text, "");
+                            let on = x >= 0 && y >= 0 && x + w <= width && y + h <= 200;
+                            assert_eq!(ran, on as i32, "the compiled path at ({x}, {y})");
+                            compiled += ran;
+                            let got = r.m.sys.mem.slow[0x1_2000..0x1_9D00].to_vec();
+                            r.m.sys.mem.slow[0x1_2000..0x1_9D00].copy_from_slice(&before);
+                            assert_eq!(r.exec(&format!("iigs.blit({x}, {y}, {w}, {h}, d, k)"), b).unwrap().text, "");
+                            let want = &r.m.sys.mem.slow[0x1_2000..0x1_9D00];
+                            if let Some(i) = (0..32_000).find(|&i| got[i] != want[i]) {
+                                panic!("{w}x{h} key {key} mode {mode:02X} at ({x}, {y}): line {} byte {}: {:02X}, blit's {:02X}", i / 160, i % 160, got[i], want[i]);
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(compiled > 30, "{compiled}");
+            // a snapshot: the bytearray changed after compiling draws nothing new
+            noise_screen(&mut r, &mut seed, |_| 0);
+            let before = r.m.sys.mem.slow[0x1_2000..0x1_9D00].to_vec();
+            assert_eq!(r.exec("d = bytearray([0x12] * 32); s = iigs.sprite(16, 4, d, 1); d[0] = 0x99; d[5] = 0x11; iigs.draw(s, 4, 4); iigs.draw(s, -2, 198)", b).unwrap().text, "");
+            let got = r.m.sys.mem.slow[0x1_2000..0x1_9D00].to_vec();
+            r.m.sys.mem.slow[0x1_2000..0x1_9D00].copy_from_slice(&before);
+            assert_eq!(r.exec("e = bytearray([0x12] * 32); iigs.blit(4, 4, 16, 4, e, 1); iigs.blit(-2, 198, 16, 4, e, 1)", b).unwrap().text, "");
+            assert!(got[..] == r.m.sys.mem.slow[0x1_2000..0x1_9D00], "the mutated source changed the sprite");
+            // compiled in 320, drawn where line y is 640: blit's, by line y's mode
+            noise_screen(&mut r, &mut seed, |y| if y == 50 { 0x80 } else { 0 });
+            let before = r.m.sys.mem.slow[0x1_2000..0x1_9D00].to_vec();
+            let mut ran = 0;
+            assert_eq!(r.exec_hook("s = iigs.sprite(8, 2, 'abcdefgh', 1); iigs.draw(s, 8, 50)", b, run, &mut |_| ran += 1).unwrap().text, "");
+            assert_eq!(ran, 0, "a 640 line: not the 320 code");
+            let got = r.m.sys.mem.slow[0x1_2000..0x1_9D00].to_vec();
+            r.m.sys.mem.slow[0x1_2000..0x1_9D00].copy_from_slice(&before);
+            assert_eq!(r.exec("iigs.blit(8, 50, 8, 2, 'abcdefgh', 1)", b).unwrap().text, "");
+            assert!(got[..] == r.m.sys.mem.slow[0x1_2000..0x1_9D00], "after a mode change");
+        }
+    }
+
+    /// The screen after a masked sprite's draw at (x, y), as blit packs and
+    /// clips (line y's mode, clamped to the screen, for every row): each
+    /// pixel the data's where its mask pixel isn't 0, the screen's where
+    /// it is.
+    fn mask_ref(pix: &[u8], scb: &[u8], (x, y, w, h): (i32, i32, i32, i32), data: &[u8], mask: &[u8]) -> Vec<u8> {
+        let mut out = pix.to_vec();
+        let ppb = if scb[y.clamp(0, 199) as usize] & 0x80 != 0 { 4 } else { 2 };
+        let (bits, bw, bx) = (8 / ppb, w / ppb, x.div_euclid(ppb));
+        for r in 0..h {
+            for c in 0..bw {
+                let (sy, sx) = (y + r, bx + c);
+                if !(0..200).contains(&sy) || !(0..160).contains(&sx) { continue; }
+                let (i, o) = ((r * bw + c) as usize, (sy * 160 + sx) as usize);
+                let mut keep = 0u8;
+                for f in 0..ppb {
+                    let fm = (((1u16 << bits) - 1) << (f * bits)) as u8;
+                    if mask[i] & fm == 0 { keep |= fm; }
+                }
+                out[o] = out[o] & keep | data[i] & !keep;
+            }
+        }
+        out
+    }
+
+    /// Graphics U8 (Maddy's alpha, 2026-10-18): iigs.sprite(..., mask=m)
+    /// shows a pixel where its mask pixel is nonzero, all 16 colours, as
+    /// mask_ref: compiled (wholly on screen) and by blit's rows (off each
+    /// edge, and on a line of the other mode), in 320 and 640, under
+    /// torture; the mask a snapshot as the data is.
+    #[test]
+    fn iigs_a_masked_sprite_draws_as_its_reference() {
+        for torture in [false, true] {
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            if torture { r.torture(); }
+            let b = if torture { 20_000 } else { 600 };
+            assert_eq!(r.exec("import iigs; iigs.shr()", b).unwrap().text, "");
+            let run = sym("sp_run");
+            let mut seed = 0xA1FA_0001u32;
+            let mut next = || { seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345); (seed >> 16) as u8 };
+            for (mode, w, h) in [(0x00u8, 16, 16), (0x00, 6, 3), (0x80, 16, 4), (0x80, 4, 1)] {
+                let (ppb, width) = if mode == 0 { (2, 320) } else { (4, 640) };
+                let n = (w / ppb * h) as usize;
+                let data: Vec<u8> = (0..n).map(|_| next()).collect();
+                let mask: Vec<u8> = (0..n).map(|_| [0x00, 0xFF, 0x0F, 0xF0, 0x30, 0x03, 0x81, next()][(next() & 7) as usize]).collect();
+                let lit = |v: &[u8]| v.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(", ");
+                for y in 0..200 { r.m.sys.mem.slow[0x1_9D00 + y] = mode; }
+                for (name, v) in [("d", &data), ("m", &mask)] {
+                    assert_eq!(r.exec(&format!("{name} = bytearray()"), b).unwrap().text, "");
+                    for part in v.chunks(40) {
+                        assert_eq!(r.exec(&format!("{name} += bytearray([{}])", lit(part)), b).unwrap().text, "");
+                    }
+                }
+                assert_eq!(r.exec(&format!("s = iigs.sprite({w}, {h}, d, mask=m); d[0] ^= 255; m[0] ^= 255"), b).unwrap().text, "");
+                for &(x, y, other) in &[(0, 0, false), (8, 4, false), (width - w, 200 - h, false), (-ppb, 3, false), (width - w + ppb, 3, false),
+                                        (8, -1, false), (8, 200 - h + 1, false), (8, 50, true)] {
+                    let mut scb = vec![mode; 200];
+                    if other { scb[50] = mode ^ 0x80; }
+                    for (i, v) in scb.iter().enumerate() { r.m.sys.mem.slow[0x1_9D00 + i] = *v; }
+                    for a in 0..32_000 { let v = next(); r.m.sys.mem.slow[0x1_2000 + a] = v; }
+                    let before = r.m.sys.mem.slow[0x1_2000..0x1_9D00].to_vec();
+                    let mut ran = 0;
+                    let o = r.exec_hook(&format!("iigs.draw(s, {x}, {y})"), b, run, &mut |_| ran += 1).unwrap();
+                    let refused = match (other, mode) {
+                        (true, 0) if w % 4 != 0 => Some("ValueError: blit's x and w must be multiples of 4 on a 640 line".to_string()),
+                        (true, 0x80) => Some(format!("ValueError: blit's data has {n} bytes; it needs {}", 2 * n)),
+                        _ => None,
+                    };
+                    if let Some(err) = refused {
+                        assert!(o.text.ends_with(&format!("{err}\n")), "{}", o.text);
+                        assert!(r.m.sys.mem.slow[0x1_2000..0x1_9D00] == before[..]);
+                        continue;
+                    }
+                    assert_eq!(o.text, "", "({x}, {y})");
+                    let on = !other && x >= 0 && y >= 0 && x + w <= width && y + h <= 200;
+                    assert_eq!(ran, on as i32, "the compiled path at ({x}, {y})");
+                    // (line y's mode packs every row, as blit's)
+                    let want = mask_ref(&before, &scb, (x, y, w, h), &data, &mask);
+                    let got = &r.m.sys.mem.slow[0x1_2000..0x1_9D00];
+                    if let Some(i) = (0..32_000).find(|&i| got[i] != want[i]) {
+                        panic!("{w}x{h} mode {mode:02X} at ({x}, {y}): line {} byte {}: {:02X}, want {:02X}", i / 160, i % 160, got[i], want[i]);
+                    }
+                }
+            }
+            for (line, want) in [
+                ("iigs.shr(); iigs.sprite(4, 1, 'ab', 1, 'ab')", "ValueError: sprite takes key or mask, not both"),
+                ("iigs.sprite(4, 1, 'ab', mask='a')", "ValueError: sprite's mask has 1 bytes; it needs 2"),
+                ("iigs.sprite(4, 1, 'ab', mask=[1, 2])", "TypeError: sprite's mask must be a bytearray or str, not list"),
+                ("print(iigs.sprite(4, 1, 'ab', None, None) is not None)", "True"),
+            ] {
+                let o = r.exec(line, b).unwrap().text;
+                assert_eq!(o.lines().last().unwrap_or(""), want, "{line}: {o}");
+            }
+        }
+    }
+
+    /// Graphics U8: what iigs.sprite and iigs.draw refuse, in blit's terms
+    /// where they are blit's, and what a sprite is.
+    #[test]
+    fn iigs_sprite_refusals_and_type() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.exec("import iigs; iigs.shr()", 600).unwrap();
+        for (line, want) in [
+            ("s = iigs.sprite(8, 2, 'abcdefgh'); print(type(s).__name__, s is s)", "sprite True"),
+            ("print(iigs.sprite(8, 2, 'abcdefgh', key=3) is not None)", "True"),
+            ("iigs.sprite(7, 1, 'abcd')", "ValueError: sprite's w must be even on a 320 line"),
+            ("iigs.sprite(8, 3, 'abcdefgh')", "ValueError: sprite's data has 8 bytes; it needs 12"),
+            ("iigs.sprite(8, 1, [1, 2, 3, 4])", "TypeError: sprite's data must be a bytearray or str, not list"),
+            ("iigs.sprite(8, 1, 'abcd', 16)", "ValueError: color must be in range(0, 16)"),
+            ("iigs.sprite(-2, 1, 'abcd')", "ValueError: sprite's w and h must be in range(0, 32768)"),
+            ("iigs.sprite(320, 200, 'a' * 32000)", "ValueError: sprite is too big to compile"),
+            ("iigs.draw('x', 0, 0)", "TypeError: draw's sprite must be a sprite, not str"),
+            ("iigs.draw(s, 1, 0)", "ValueError: blit's x and w must be even on a 320 line"),
+            ("iigs.draw(s, 0, 0, 0)", "TypeError: draw expected 3 arguments, got 4"),
+            ("iigs.draw(s, 'a', 0)", "TypeError: 'str' object cannot be interpreted as an integer"),
+            ("iigs.draw(s, 1000, 0); iigs.draw(s, -4000, 5); print('ok')", "ok"),
+            ("iigs.shr(640); s4 = iigs.sprite(8, 2, 'abcd', 3); iigs.sprite(8, 1, 'ab', 4)", "ValueError: color must be in range(0, 4)"),
+            ("iigs.sprite(6, 1, 'ab')", "ValueError: sprite's w must be a multiple of 4 on a 640 line"),
+        ] {
+            let o = r.exec(line, 600).unwrap().text;
+            assert_eq!(o.lines().last().unwrap_or(""), want, "{line}: {o}");
+        }
+    }
+
+    /// Graphics U8, reviewer #18.1: the code a sprite compiles to is only
+    /// the compiler's templates. The CPU decodes it as it runs (every
+    /// instruction from sp_run's jump until the RTL back), and each must be
+    /// a template opcode with M = X = 0 (16-bit), the stream contiguous,
+    /// ending with the RTL at the code's last byte (sp_cx: its first, sp_cn:
+    /// its length).
+    #[test]
+    fn a_compiled_sprite_runs_only_template_instructions() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.exec("import iigs; iigs.shr()", 600).unwrap();
+        let (run, cx, cn) = (sym("sp_run"), sym("sp_cx"), sym("sp_cn"));
+        let rd = |m: &mut crate::machine::Machine, a: u32| crate::cpu::Bus::read(&mut m.sys, a) as u32;
+        let mut seed = 7u32;
+        let mut total = 0;
+        for (mode, w, h, key) in [("320", 16, 16, "0"), ("320", 16, 16, "None"), ("320", 6, 3, "9"), ("320", 2, 1, "None"),
+                                  ("640", 16, 4, "1"), ("640", 4, 2, "None"), ("320", 160, 60, "0"),
+                                  ("320", 16, 16, "mask=bytearray(range(128))"), ("640", 16, 4, "mask=bytearray(range(16))")] {
+            let ppb = if mode == "320" { 2 } else { 4 };
+            let n = w / ppb * h;
+            let data: Vec<String> = (0..n).map(|_| { seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345); ((seed >> 16) & 0xFF).to_string() }).collect();
+            r.load_program(&format!("import iigs\niigs.shr({mode})\ns = iigs.sprite({w}, {h}, bytearray([{}]), {key})\niigs.draw(s, 0, 0)\n", data.join(", "))).unwrap();
+            let (mut code, mut len, mut inside, mut trace) = (0u32, 0u32, false, Vec::<(u32, u8, u8)>::new());
+            let o = r.exec_hook("run()", 2000, crate::threadsnake::EVERY, &mut |m| {
+                let pc = (m.cpu.pbr as u32) << 16 | m.cpu.pc as u32;
+                if pc == run {
+                    code = rd(m, cx) | rd(m, cx + 1) << 8 | rd(m, cx + 2) << 16;
+                    len = rd(m, cn) | rd(m, cn + 1) << 8;
+                    inside = true;
+                } else if inside && pc >= code && pc < code + len {
+                    trace.push((pc, crate::cpu::Bus::read(&mut m.sys, pc), m.cpu.p));
+                }
+            }).unwrap();
+            assert_eq!(o.text, "", "{mode} {w}x{h}");
+            assert!(len > 0 && !trace.is_empty(), "{mode} {w}x{h}: never ran");
+            let mut at = code;
+            for &(pc, op, p) in &trace {
+                assert_eq!(pc, at, "{mode} {w}x{h}: an instruction at {pc:06X}, the stream at {at:06X}");
+                let size = match op {
+                    0xC2 => { assert_eq!(pc, code, "REP only as the prologue"); 2 }
+                    0xA9 | 0x29 | 0x09 => 3,
+                    0x9F | 0xBF | 0x22 => 4,
+                    0x6B => 1,
+                    _ => panic!("{mode} {w}x{h}: opcode {op:02X} at {pc:06X} is no template's"),
+                };
+                if pc != code { assert_eq!(p & 0x30, 0, "{op:02X} at {pc:06X} runs with M or X set"); }
+                if op == 0x22 { assert_eq!(rd(&mut r.m, pc + 1) | rd(&mut r.m, pc + 2) << 8 | rd(&mut r.m, pc + 3) << 16, sym("sp_tick_l"), "a JSL to the tick only"); }
+                at += size;
+            }
+            assert_eq!(trace.last().unwrap().1, 0x6B, "ends with its RTL");
+            assert_eq!(at, code + len, "the RTL is the code's last byte");
+            total += trace.len();
+        }
+        assert!(total > 1000, "{total}");
+    }
+
     /// Graphics U5: iigs.blit(x, y, w, h, data, key=None) draws a w x h
     /// bitmap packed as line y's mode packs pixels (2 a byte on a 320
     /// line), byte-aligned; key's colour is transparent; clipped at each
@@ -1986,7 +2250,7 @@ mod tests {
             assert_eq!(ex("import iigs; print(iigs.__name__, repr(iigs.text), iigs.text.__name__)"),
                 "iigs <built-in function text> text\n");
             assert_eq!(ex("print(iigs.text())"), "None\n");
-            assert_eq!(ex("print(sorted(vars(iigs)))"), "['__doc__', '__name__', 'blit', 'clear', 'copy', 'fill', 'hgr', 'hline', 'hplot', 'instrument', 'line', 'mouse', 'note', 'palette', 'pixel', 'play', 'playing', 'plot', 'rect', 'scb', 'shr', 'stop', 'text', 'ticks', 'tone', 'vbl', 'wavetable']\n");
+            assert_eq!(ex("print(sorted(vars(iigs)))"), "['__doc__', '__name__', 'blit', 'clear', 'copy', 'draw', 'fill', 'hgr', 'hline', 'hplot', 'instrument', 'line', 'mouse', 'note', 'palette', 'pixel', 'play', 'playing', 'plot', 'rect', 'scb', 'shr', 'sprite', 'stop', 'text', 'ticks', 'tone', 'vbl', 'wavetable']\n");
             assert!(ex("text").ends_with("NameError: name 'text' is not defined\n"));
             assert_eq!(ex("from iigs import text; print(text is iigs.text)"), "True\n");
             // the methods' names follow the natives' (mailbox #8, #10: clear is both)
@@ -2213,11 +2477,16 @@ mod tests {
     /// empty loop's subtracted (threadsnake-graphics Part 1's measure; the
     /// frame quantum, ~37,000 cycles each end, is ~40 an iteration).
     fn ig_cost(body: &str) -> i64 {
+        ig_cost_after("pass", body)
+    }
+
+    /// ig_cost, with `setup` run once before the loop.
+    fn ig_cost_after(setup: &str, body: &str) -> i64 {
         const N: i64 = 2000;
         let run = |body: &str| -> i64 {
             let mut r = crate::threadsnake::Repl::boot().unwrap();
             assert_eq!(r.exec("import iigs; iigs.shr(320)", 600).unwrap().text, "");
-            r.load_program(&format!("import iigs\nfor i in range({N}):\n    {body}\n")).unwrap();
+            r.load_program(&format!("import iigs\n{setup}\nfor i in range({N}):\n    {body}\n")).unwrap();
             let c0 = r.m.cpu.cycles;
             assert_eq!(r.exec("run()", 100_000).unwrap().text, "", "{body}");
             (r.m.cpu.cycles - c0) as i64
@@ -2228,6 +2497,27 @@ mod tests {
     /// threadsnake-graphics U1: an `iigs.*` call's overhead is cut (Part 1's
     /// targets: plot <= 2,000 cycles, an 8x8 fill <= 4,500; the baseline
     /// was 4,200 and 9,990). Each of A, B, C1 and C2 tightens its rows.
+    /// A 16 x 16 ball, colour 9 on key 0, packed for 320: the sprite Part
+    /// 5's target is measured on.
+    fn ball16() -> String {
+        let px = |r: i32, c: i32| if (2 * c - 15).pow(2) + (2 * r - 15).pow(2) <= 224 { 9 } else { 0 };
+        let b: Vec<String> = (0..16).flat_map(|r| (0..8).map(move |k| (px(r, 2 * k) << 4 | px(r, 2 * k + 1)).to_string())).collect();
+        format!("bytearray([{}])", b.join(", "))
+    }
+
+    /// Graphics U8 (Part 5's target): a compiled 16 x 16 keyed sprite drawn
+    /// in at most 3,000 cycles net, the plain one less; blit's for scale.
+    #[test]
+    fn iigs_a_compiled_sprite_costs_what_part_5_targets() {
+        let setup = format!("b = {}\nk = iigs.sprite(16, 16, b, 0)\np = iigs.sprite(16, 16, b)\nm = iigs.sprite(16, 16, b, mask=b)", ball16());
+        for (body, most) in [("iigs.draw(k, 40, 40)", 3_000), ("iigs.draw(m, 40, 40)", 3_000), ("iigs.draw(p, 40, 40)", 2_700)] {
+            let c = ig_cost_after(&setup, body);
+            eprintln!("{body}: {c} cycles a call");
+            assert!(c <= most, "{body}: {c} cycles a call, over {most}");
+        }
+        eprintln!("iigs.blit(40, 40, 16, 16, b, 0): {} cycles a call", ig_cost_after(&setup, "iigs.blit(40, 40, 16, 16, b, 0)"));
+    }
+
     #[test]
     fn iigs_calls_cost_what_part_1_targets() {
         for (body, most) in [
@@ -2291,13 +2581,21 @@ mod tests {
 
     /// threadsnake-graphics U1-C2: the drawing natives sample the frame
     /// clock by work done, not a row (or a line, or 256 bytes) at a time,
-    /// and the samples stay well under a frame (~37,000 cycles) apart, as
-    /// #69 asks: at most 12,000 cycles from the native's entry, between
-    /// samples (ig_gsync's and ig_gtick_l's), and to its end (ig_none), on
-    /// the dearest draws in both modes. A row costs at most ~1,300.
+    /// and the samples stay under one blank (~70 lines, ~9,900 cycles)
+    /// apart, so no blank falls between two (#69; reviewer #25): from the
+    /// native's entry, between samples (ig_gsync's and ig_gtick_l's), and
+    /// to its end (ig_none, or a sprite's compile's sp_made), on the
+    /// dearest draws in both modes: fills, rect, line, clear, shr, hgr, a
+    /// compiled sprite's draw and compile, blit plain and keyed (its first
+    /// keyed call, so its tables are made), copy up and down. In wall time
+    /// too (reviewer #31: $E1 stores stretch, and a slow-mode frame is
+    /// ~17,000 cycles): every gap at most 75% of a frame in the emulator's
+    /// ticks, in fast mode and in slow.
     #[test]
     fn iigs_draws_sample_the_clock_by_work_well_under_a_frame_apart() {
-        let (tick, sync, done) = (sym("ig_gtick_l"), sym("ig_gsync"), sym("ig_none"));
+        const FRAME_TICKS: u64 = crate::timing::LINES as u64 * crate::timing::TICKS_LINE; // 238,944
+        let (tick, sync, done, made) = (sym("ig_gtick_l"), sym("ig_gsync"), sym("ig_none"), sym("sp_made"));
+        let mut bad = Vec::new();
         for (mode, draw, native, most) in [
             ("iigs.shr(320)", "iigs.fill(0, 0, 319, 199, 3)", "igb_fill", 70),
             ("iigs.shr(640)", "iigs.fill(0, 0, 639, 199, 3)", "igb_fill", 70),
@@ -2309,28 +2607,50 @@ mod tests {
             ("iigs.shr(640)", "iigs.clear(1)", "igb_clear", 70),
             ("iigs.shr(320)", "iigs.shr(640)", "igb_shr", 40),
             ("iigs.shr(320)", "iigs.hgr()", "igb_hgr", 40),
+            ("iigs.shr(320); s = iigs.sprite(160, 60, 'ab' * 2400, 1)", "iigs.draw(s, 0, 0)", "sp_draw", 40),
+            ("iigs.shr(320); d = 'a\\x01' * 2400", "s = iigs.sprite(160, 60, d, 1)", "sp_sprite", 1500),
+            ("iigs.shr(320); b = bytearray(32000)", "iigs.blit(0, 0, 320, 200, b)", "bl_blit", 100),
+            ("iigs.shr(320); b = bytearray(range(256)) * 125", "iigs.blit(0, 0, 320, 200, b, 5)", "bl_blit", 400),
+            ("iigs.shr(640); b = bytearray(range(256)) * 125", "iigs.blit(0, 0, 640, 200, b, 1)", "bl_blit", 400),
+            ("iigs.shr(320); m = bytearray(range(160)) * 20; s = iigs.sprite(320, 20, m, mask=m)", "iigs.draw(s, -2, 0)", "sp_draw", 200),
+            ("iigs.shr(320)", "iigs.copy(0, 8, 319, 199, 0, -8)", "sc_copy", 100),
+            ("iigs.shr(320)", "iigs.copy(0, 0, 319, 191, 0, 8)", "sc_copy", 100),
+            ("iigs.shr(640)", "iigs.copy(0, 0, 639, 191, 0, 8)", "sc_copy", 100),
         ] {
+          for fast in [true, false] {
             let mut r = crate::threadsnake::Repl::boot().unwrap();
             assert_eq!(r.exec(&format!("import iigs; {mode}"), 600).unwrap().text, "");
+            if !fast {
+                // slow mode (CYAREG bit 7 clear): ~17,000 cycles a frame
+                let c = crate::cpu::Bus::read(&mut r.m.sys, 0xC036);
+                crate::cpu::Bus::write(&mut r.m.sys, 0xC036, c & 0x7F);
+            }
             let entry = sym(native);
-            let (mut on, mut last, mut gap, mut ticks, mut ended) = (false, 0u64, 0u64, 0usize, false);
-            let o = r.exec_hook(draw, 600, crate::threadsnake::EVERY, &mut |m| {
+            let (mut on, mut last, mut gap, mut samples, mut ended) = (false, 0u64, 0u64, 0usize, false);
+            let (mut lastt, mut gapt) = (0u64, 0u64);
+            let o = r.exec_hook(draw, 3000, crate::threadsnake::EVERY, &mut |m| {
                 let pc = (m.cpu.pbr as u32) << 16 | m.cpu.pc as u32;
                 if pc == entry && !ended {
-                    (on, last) = (true, m.cpu.cycles);
-                } else if on && (pc == tick || pc == sync || pc == done) {
+                    (on, last, lastt) = (true, m.cpu.cycles, m.sys.ticks);
+                } else if on && (pc == tick || pc == sync || pc == done || pc == made) {
                     gap = gap.max(m.cpu.cycles - last);
-                    last = m.cpu.cycles;
-                    if pc == tick { ticks += 1; }
-                    if pc == done { (on, ended) = (false, true); }
+                    gapt = gapt.max(m.sys.ticks - lastt);
+                    (last, lastt) = (m.cpu.cycles, m.sys.ticks);
+                    if pc == tick { samples += 1; }
+                    if pc == done || pc == made { (on, ended) = (false, true); }
                 }
             }).unwrap();
             assert_eq!(o.text, "", "{draw}");
             assert!(ended, "{draw}: never reached ig_none");
-            eprintln!("{mode}; {draw}: {ticks} ticks, the widest gap {gap} cycles");
-            assert!(gap <= 12_000, "{draw}: samples {gap} cycles apart");
-            assert!(ticks <= most, "{draw}: {ticks} ticks, over {most}");
+            let speed = if fast { "fast" } else { "slow" };
+            let pct = gapt * 100 / FRAME_TICKS;
+            eprintln!("{speed}, {mode}; {draw}: {samples} ticks, the widest gap {gap} cycles, {pct}% of a frame");
+            if fast && gap > 9_900 { bad.push(format!("{draw}: samples {gap} cycles apart, a blank's length (~9,900) or more")); }
+            if gapt * 4 > FRAME_TICKS * 3 { bad.push(format!("{draw} ({speed}): samples {pct}% of a frame apart, over 75%")); }
+            if fast && samples > most { bad.push(format!("{draw}: {samples} ticks, over {most}")); }
+          }
         }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 
     /// T6b U3b (#24, #25): ig_args clears its keyword list after each use,
