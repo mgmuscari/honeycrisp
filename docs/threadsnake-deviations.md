@@ -902,6 +902,14 @@ running machine) and listed in Pythia's reference.
   its line prints, so an error is never invisible. A caught one, a
   program that ends normally and an agent's EXEC that raises all leave
   the picture up (mailbox #3, Seam 3).
+- `show3200(pixels, palettes, frames=0)` (graphics U9) has no CPython
+  counterpart. It writes its generated code to bank $01's
+  $6000-$A00F (its state from $A000) and leaves it there, so anything a program poked into
+  that range is lost (poke() allows bank $01). It also changes the
+  SCBs: line L names palette 15 - L mod 16. After it returns, the
+  picture stays on screen with the last 16 palettes it wrote, so the
+  colours are right only for lines 184-199. A key ends it and is
+  taken; Ctrl-C raises KeyboardInterrupt.
 
 ## Not pinned by the oracle (the REPL, not the language)
 

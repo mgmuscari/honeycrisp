@@ -256,3 +256,16 @@ with slicing, like T1's containers). U4–U6 are small natives.
    640; any other x raises ValueError.
 3. **Order:** U1 (Part 1, no API change) lands first and is measured; the
    rest follows in the same run, pipelined.
+
+## U9 on real hardware (checklist, Maddy's IIgs)
+
+- Run `examples/show3200.py`. Every line should show its own colours,
+  with no wrong or torn lines anywhere on the screen.
+- The emulator puts the last palette 12 lines before the line that
+  needs it; that margin rests on its model of slow-RAM timing. If the
+  writes run slower than the model, the last lines tear at the bottom.
+  An overtake would look different: a repeating 8-line colour pattern
+  from the top, not tearing at the bottom. Each palette now waits for
+  its own beam check (reviewer #33), so an overtake points to a wrong
+  vertical counter read, not to speed.
+- Keys: any key ends it, and Ctrl-C raises KeyboardInterrupt.

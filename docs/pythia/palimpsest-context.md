@@ -12,7 +12,7 @@ iigs.rect(...) (the outline), iigs.fill(...): c 0-15 (0-3 on a 640 line), clippe
 iigs.blit(x, y, w, h, data, key=None): data's bytes, packed as the screen's (x, w even; on 640, 4s), at
 (x, y), clipped; key's colour shows through. iigs.copy(x0, y0, x1, y1, dx, dy) moves that box by
 (dx, dy) (scrolling); iigs.vbl() waits for the next vertical blank; iigs.ticks() counts frames.
-iigs.show3200(pixels, palettes, frames=0): 3200 colours, 32000 bytes of 320 pixels, 6400 of palettes (16 a line).
+iigs.show3200(pixels, palettes, frames=0): 3200 colours, 32000 bytes of 320 pixels, 6400 of palettes (16 a line); uses $01:6000-$A00F as scratch.
 iigs.hgr() hi-res page 1, cleared; iigs.hplot(x, y, c), iigs.hline(x0, y0, x1, y1, c): c Applesoft's HCOLOR 0-7.
 iigs.mouse() is (x, y, down): the pointer in the SHR mode's pixels of its line.
 Pitches are centi-Hz: 44000 = A4 (2000-1000000). iigs.tone(pitch, frames) plays one and returns when it ends (a frame is 1/60 s).

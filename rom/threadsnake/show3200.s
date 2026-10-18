@@ -5,8 +5,13 @@
 ; line). Line L's SCB names palette 15 - L mod 16 (descending, so the
 ; last push of one palette leaves the stack on the next one's top: one
 ; tcs in 16 palettes). While the beam draws, the palette line L used gets
-; line L+16's colours, after line L+1 has begun (the VGC has read L's by
-; then, whenever in L it reads them) and before line L+16 starts. That's
+; line L+16's colours once the beam is past line L+1 (L is drawn, and the
+; VGC has read its palette whenever in L it reads it) and before line
+; L+16 starts. Every palette is behind a beam check of its own line, not
+; only behind the write rate: a group of S3_GRP palettes k0.. waits for
+; line k0 + S3_GRP + 1, so its last waits for its line + 2, and a faster
+; writer (an accelerator, a Mega II off the model) can't overtake the
+; beam (reviewer #33). That's
 ; 32 bytes of slow RAM a line, and a line holds 65 Mega II cycles: only
 ; the PEA slam keeps up (16 PEAs are 64 of them, measured, #23). So the
 ; colours become PEAs' operands, generated once a call into bank $01
@@ -17,15 +22,16 @@
 ;
 ; The generated code turns RAMWRT and SHR shadowing on at its head and
 ; back off at its tail; nothing in it calls or raises, so a raise
-; (vm_poll's, between the two) always finds the machine as it was.
+; (vm_poll's, between the two) always finds the machine as it was, and
+; the interrupt mask as the caller had it (s3_poll).
 ; It's written with SHR shadowing off ($C035 put back exactly after), so
 ; making it never paints the screen (reviewer #25.1).
 ;
 ; Frames are counted by the beam (reviewer #25.2): the vertical counter
 ; clock (iigs.s ig_gsync, ig_gtick) sampled at line 0, between G0 and
 ; G1 (the beam waits there anyway), and in the blank, so each frame's
-; crossing of line 192 is
-; counted once, in the blank, whatever the gaps. vm_poll (Ctrl-C, KILL,
+; crossing of line 192 is counted once, in the blank, whatever the
+; gaps. vm_poll (Ctrl-C, KILL,
 ; an exec's 30 s) follows each sample at the same place, where the two
 ; clocks agree, so its edge test never counts.
 ; =====================================================================
@@ -37,12 +43,15 @@
 ; pages are below $6000, and $9E00-$9FFF get the palettes' shadow copies.)
 S3_G0      = $016000        ; the blank's: lines 0-15's palettes, then to line 0
 S3_G1      = $016400        ; the picture's: lines 16-199's
-s3_inf     = $019DF8        ; 1: until a key (frames 0)
-s3_n       = $019DFA        ; frames still to show
-s3_shad    = $019DFC        ; $C035 as it was (the code's head keeps it)
-s3_save    = $019DFE        ; the stack pointer while the pushes run
+; (its state past the SHR shadow's reach, $01:2000-$9FFF: the code's
+; head writes s3_save and s3_shad with the caller's shadowing still on)
+s3_p       = $01A000        ; P as the caller had it (its I bit: s3_poll)
+s3_inf     = $01A002        ; 1: until a key (frames 0)
+s3_n       = $01A004        ; frames still to show
+s3_shad    = $01A006        ; $C035 as it was (the code's head keeps it)
+s3_save    = $01A008        ; the stack pointer while the pushes run
 
-S3_GRP     = 8              ; palettes between beam checks
+S3_GRP     = 4              ; palettes between beam checks (#33)
 S3_HEAD    = 27             ; the templates' sizes (asserted below)
 S3_TAIL    = 22
 S3_TWAIT   = 8
@@ -51,7 +60,7 @@ S3_PUSH    = 48             ; 16 PEAs
 S3_TOP     = 4              ; lda #$9FFF; tcs (palette 15's top)
 S3_G0_END  = S3_G0 + S3_HEAD + S3_TOP + 16*S3_PUSH + 2*S3_TWAIT + S3_TAIL - 1
 S3_G1_END  = S3_G1 + S3_HEAD + 184/S3_GRP*S3_WAIT + 12*S3_TOP + 184*S3_PUSH + S3_TAIL - 1
-        .assert S3_G0_END < S3_G1 && S3_G1_END < s3_inf, "show3200's code runs into its neighbour"
+        .assert S3_G0_END < S3_G1 && S3_G1_END < $019E00, "show3200's code runs into the palettes"
         .assert 184 % S3_GRP = 0 && 16 % S3_GRP = 0, "show3200's beam checks"
 
 ; show3200(pixels, palettes, frames=0).
@@ -136,6 +145,14 @@ s3_show:
         sta p1
         lda p0+2
         sta p1+2
+        php                     ; the caller's interrupt mask, kept (s3_poll
+        M8                      ; lets interrupts in where it polls, and
+        pla                     ; @done puts it back); masked from here
+        sta f:s3_p
+        lda #$00
+        sta f:s3_p+1
+        M16
+        sei
         lda f:ig_mon            ; the counter clock's sync (as ig_dsync):
         beq @nm                 ; making the code takes frames
         jsl ig_gsync_l
@@ -172,8 +189,6 @@ s3_show:
         ora #$C0
         sta f:$00C029
         M16
-        php
-        sei
 @act:   jsr s3_line             ; into the picture first, so the first
         bcc @act                ; frame's preload has the whole blank
         cmp #200
@@ -188,7 +203,11 @@ s3_show:
         jsr s3_tick             ; (line 0: the clock's other sample)
         jsl S3_G1
         bra @frame
-@done:  plp
+@done:  lda f:s3_p              ; the interrupt mask as it was
+        and #$0004
+        bne @msk
+        cli
+@msk:
         lda #C_NONE
         sta r0
         stz r0+2
@@ -209,7 +228,7 @@ s3_vbl: jsr s3_tick
         sta f:s3_n
 @go:    clc
         rts
-@key:   jsl vm_poll_l           ; (a Ctrl-C left there raises; a KILL)
+@key:   jsr s3_poll         ; (a Ctrl-C left there raises; a KILL)
 @end:   sec
         rts
 
@@ -220,7 +239,17 @@ s3_tick:
         lda f:ig_mon
         beq @p
         jsl ig_gtick_l
-@p:     jsl vm_poll_l
+@p:
+; vm_poll with the interrupt mask as the caller had it: a raise from it
+; leaves it so (show3200 masks them only while it draws).
+; Entry A16 I16; exit A16 I16, I set. A, X, Y, t3 clobbered.
+s3_poll:
+        lda f:s3_p
+        and #$0004
+        bne @m
+        cli
+@m:     jsl vm_poll_l
+        sei
         rts
 
 ; t0 = the argument at Y (its offset in bi_args: 4 a cell).
@@ -376,8 +405,9 @@ s3_pix:
 ; The code in bank $01 from the palettes (p1):
 ;   G0: head; lines 0-15's palettes (in the blank); wait for the blank's
 ;       last lines (256-261), then for line 0; tail.
-;   G1: head; for k = 0..183: every S3_GRP, wait for line >= k + 2; the
-;       palette line k used := line k+16's; tail.
+;   G1: head; for k = 0..183: at each group of S3_GRP (k0 = k), wait
+;       for line >= k0 + S3_GRP + 1; the palette line k used := line
+;       k+16's; tail.
 ; Entry A16 I16, DBR = $FD; exit A16 I16. A, X, Y, m0, m1 clobbered.
 s3_gen:
         ldx #S3_G0 & $FFFF
@@ -402,12 +432,12 @@ s3_gen:
 @k:     lda m1
         and #S3_GRP-1
         bne @nw
-        ldy #s3_wt & $FFFF      ; wait for line k + 2 (patched in)
+        ldy #s3_wt & $FFFF      ; wait for line k0 + S3_GRP + 1 (patched in)
         lda #S3_WAIT
         jsr s3_tpl
         lda m1
-        inc a
-        inc a
+        clc
+        adc #S3_GRP+1
         M8
         sta f:$010000-4,x
         M16

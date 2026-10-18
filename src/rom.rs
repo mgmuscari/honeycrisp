@@ -2468,12 +2468,20 @@ pea0:   php
         let vblk = sym("s3_vbl");
         let g2end = sym("S3_G1_END");
         let mut ends: Vec<usize> = Vec::new();
+        // Reviewer #33: the beam's line at each of G1's pushes; block k
+        // (pushes 16k..16k+15) rewrites the palette line k used.
+        let (g1, g1end) = (sym("S3_G1"), sym("S3_G1_END"));
+        let mut pushes: Vec<Vec<usize>> = Vec::new();
         let o = r.exec_hook("run()", 3000, crate::threadsnake::EVERY, &mut |m| {
             let pc = (m.cpu.pbr as u32) << 16 | m.cpu.pc as u32;
             if pc == vblk {
                 shots.push((0..200).map(|y| u9_line(m, y)).collect());
             } else if pc == g2end {
                 ends.push(m.sys.line);
+            }
+            if pc == g1 { pushes.push(Vec::new()); }
+            if (g1..g1end).contains(&pc) && m.sys.mem.fast[pc as usize] == 0xF4 {
+                pushes.last_mut().unwrap().push(m.sys.line);
             }
         }).unwrap();
         assert_eq!(o.text, "done\n");
@@ -2488,6 +2496,20 @@ pea0:   php
         let worst = ends.iter().max().unwrap();
         eprintln!("U9 margin: the last palette (line 199's) lands in line {ends:?}: {} lines to spare", 199 - *worst as i64);
         assert!(*worst + 2 <= 199, "line 199's palette lands in line {worst}");
+        // Each palette between the beam's leaving its line (k + 1) and the
+        // line that next uses it starting (k + 16), at the emulator's speed.
+        assert_eq!(pushes.len(), 3);
+        let (mut early, mut late) = (usize::MAX, usize::MAX);
+        for frame in &pushes {
+            assert_eq!(frame.len(), 184 * 16);
+            for (k, block) in frame.chunks(16).enumerate() {
+                let (first, last) = (block[0], block[15]);
+                assert!(first >= k + 1 && last <= k + 15, "palette for line {}: written in lines {first}..={last}", k + 16);
+                early = early.min(first - (k + 1));
+                late = late.min(k + 15 - last);
+            }
+        }
+        eprintln!("U9 overtake margins: a palette starts at least {early} lines after its line ends, and ends at least {late} lines before its next line starts");
         assert_eq!(r.m.sys.mem.map.shadow, shadow, "shadowing put back");
         assert!(!r.m.sys.mem.map.ramwrt, "RAMWRT off");
         assert_eq!(r.m.cpu.p & 0x04, i_before, "the interrupt mask as it was");
@@ -2496,18 +2518,32 @@ pea0:   php
         // decoded from each entry (M tracked by sep/rep), is only the
         // templates' instructions, ends at its RTL, and its PEA operands
         // are the palettes, line by line, entries 15 down to 0.
+        // And with a writer of no time at all (reviewer #33's faster
+        // machine): every G1 push of palette k comes after a beam check for
+        // line k + 2 or later, so no writing speed overtakes the beam.
         let mut operands = Vec::new();
         for (entry, end) in [(sym("S3_G0"), sym("S3_G0_END")), (sym("S3_G1"), sym("S3_G1_END"))] {
+            let in_g1 = entry == sym("S3_G1");
             let mem = &r.m.sys.mem.fast;
             let (mut pc, mut m8) = (entry as usize, false);
+            let (mut waited, mut n) = (None::<usize>, 0usize);
             loop {
                 let op = mem[pc];
                 let len = match op {
                     0x3B | 0x1B | 0xEB | 0x0A | 0x6B => 1,
                     0xE2 | 0xC2 => { assert_eq!(mem[pc + 1], 0x20, "sep/rep #$20 only, at ${pc:06X}"); m8 = op == 0xE2; 2 }
+                    0xC9 if !m8 => { waited = Some(mem[pc + 1] as usize | (mem[pc + 2] as usize) << 8); 3 }
                     0x29 | 0xA9 | 0xC9 => if m8 { 2 } else { 3 },
                     0xB0 | 0x90 => 2,
-                    0xF4 => { operands.push(u16::from_le_bytes([mem[pc + 1], mem[pc + 2]])); 3 }
+                    0xF4 => {
+                        if in_g1 {
+                            let k = n / 16;
+                            assert!(waited.is_some_and(|w| w >= k + 2), "palette k {k}: after a wait for line {waited:?}");
+                            n += 1;
+                        }
+                        operands.push(u16::from_le_bytes([mem[pc + 1], mem[pc + 2]]));
+                        3
+                    }
                     0x8F | 0xAF => 4,
                     _ => panic!("${op:02X} at ${pc:06X} is no template's"),
                 };
@@ -2581,6 +2617,9 @@ pea0:   php
         let at_pix = at_pix.expect("s3_pix ran");
         let first = at_pix.iter().zip(&screen).position(|(a, b)| a != b);
         assert!(first.is_none(), "the generator painted $E1:{:04X}", 0x2000 + first.unwrap_or(0));
+        // and nothing of its state reaches $E1 while it runs: past the SCBs,
+        // $E1:9DC8-$9DFF, is as it was after the whole show
+        assert_eq!(r.m.sys.mem.slow[0x1_9DC8..0x1_9E00], screen[0x7DC8..0x7E00], "$E1:9DC8-$9DFF untouched");
         assert_eq!(r.m.sys.mem.map.shadow, shadow, "$C035 exactly as it was");
         let d: i64 = o.text.trim().parse().unwrap_or_else(|_| panic!("{:?}", o.text));
         assert_eq!(frames.len(), 2);
@@ -2618,6 +2657,25 @@ pea0:   php
             assert!(o.text.ends_with("next\n"), "{:?}", o.text);
         }
         assert!(!r.m.sys.mem.map.ramwrt);
+        // Reviewer #33: a raise leaves the interrupt mask as the caller had
+        // it. Threadsnake always runs masked, so the test clears I at the
+        // native's entry, and reads it where vm_poll raises.
+        let (entry, raise) = (sym("s3_show"), sym("ts_raise_fc"));
+        let (mut f0, mut sent, mut at_raise) = (None, false, None);
+        let o = r.exec_hook("iigs.show3200(px, pal)", 300, crate::threadsnake::EVERY, &mut |m| {
+            let pc = (m.cpu.pbr as u32) << 16 | m.cpu.pc as u32;
+            if pc == entry { m.cpu.p &= !0x04; f0 = Some(m.sys.frame); }
+            if !sent && f0.is_some_and(|f| m.sys.frame > f + 10) {
+                let tail = m.sys.mem.fast[KEYQ_TAIL as usize] as u16;
+                m.sys.mem.fast[(KEYQ_BUF + tail) as usize] = 3;
+                m.sys.mem.fast[KEYQ_TAIL as usize] = ((tail + 1) & (KEYQ_LEN - 1)) as u8;
+                sent = true;
+            }
+            if pc == raise && at_raise.is_none() { at_raise = Some(m.cpu.p & 0x04); }
+        }).unwrap();
+        assert!(o.text.contains("KeyboardInterrupt"), "{:?}", o.text);
+        assert_eq!(at_raise, Some(0), "unmasked at the raise, as the caller had it");
+        r.m.cpu.p |= 0x04;
         for torture in [false, true] {
             if torture { r.torture(); }
             for (line, err) in [
