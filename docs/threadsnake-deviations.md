@@ -466,17 +466,20 @@ type TXT. What differs from CPython:
 - A file name in a folder without a name map (one made by hand) must be
   one ProDOS can spell by default: any other is `OSError: [Errno 22]
   Invalid argument`, and no map is made (mailbox #18).
-- `save(name)` (T7b U9; not CPython's) writes the program buffer, the
-  source `run()` compiles, to the module `NAME.py`, through `open(..., 'w')`,
+- `save(name, source=None)` (T7b U9; not CPython's) writes `source`, a
+  str, or else the program buffer, the source `run()` compiles (and
+  `run(source)` puts in it), to the module `NAME.py`, through `open(..., 'w')`,
   so everything above applies to it. `name` is a module name (`'demo'`,
   in the root) or a path (`'/VOL/sub/demo'`); `.py` is added when it isn't
   there, and the last part must be an identifier (else `ValueError:
   save() takes a module name`). An empty buffer is `ValueError: nothing
   to save`, with nothing written. Pinned by the oracle file's U9 pins.
 - A file of more than 64 KB (a str's most) is `MemoryError` to read.
-- No disk in the drive is `FileNotFoundError`, as a missing file is; a
-  read that fails after its retries is `OSError: [Errno 5]
-  Input/output error`.
+- No disk in the drive is `FileNotFoundError` to read, as a missing file
+  is, and `OSError: [Errno 19] no disk in drive: 'x.txt'` to write (or to
+  `save()`): there is nothing to write to. A read that fails after its
+  retries is `OSError: [Errno 5] Input/output error`. Pinned by
+  `a_write_with_no_disk_in_the_drive_says_so` (tests/threadsnake_oracle.rs).
 - The file object is a class of the prelude's, `TextIOWrapper`: `read`,
   `readline`, `readlines`, iteration by lines, `write`, `flush`, `close`,
   `closed`, `name`, `mode`, and `with`. Its repr and `type(f)` are
@@ -634,6 +637,28 @@ argument (the locals) is `TypeError: vars() needs an argument in
 Threadsnake`, and `vars()` of anything but a class or an instance is
 CPython's "must have __dict__ attribute" TypeError. Pinned by
 `tests/threadsnake/class_dict_snapshot.py`.
+
+## dir(), help(), locals() and `__builtins__`
+
+`dir()` lists the names a program made; it can't list the dunders
+CPython's own objects carry (`__class__`, `__init__`, `__eq__` ... on
+every object, `__builtins__` and `__spec__` in a module). Names without a
+leading underscore are CPython's: a module's, an instance's and its
+classes' (along `__mro__`), and the methods of list, dict, set,
+frozenset and tuple. A str's and an int's are the methods and attributes
+Threadsnake has, fewer than CPython's (no `casefold`, no `bit_length`).
+`locals()` is CPython 3.13's: the module's dict at the top level, a new
+dict of the bound locals in a function. `__builtins__` is a module named
+`builtins` holding every builtin, `True`, `False`, `None` and the
+exception classes, as CPython's; but changing it changes no lookup
+(the builtins are a rule on the name, not this dict). `help(x)` prints
+two lines, not pydoc's page: CPython's first line (`Help on function f
+in module __main__:`), then the call's shape, its defaults by `repr()`
+(a builtin's arguments aren't known: `len(...)`), and the docstring's
+first line after ` -- `; a keyword-only parameter's default isn't shown.
+`help()` alone prints one line and starts no interactive help. Pinned
+by `tests/threadsnake/intro_help_dev.py` (and, matching CPython,
+`tests/threadsnake/intro_dir.py`, `tests/threadsnake/libs/intro_module`).
 
 ## A dunder is a Python function
 

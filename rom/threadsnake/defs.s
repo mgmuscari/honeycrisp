@@ -59,7 +59,9 @@ md_py      = md_pre + 4     ; Pythia's driver's own dict (0: not loaded)
 cp_gd      = md_py + 4      ; cp_compile_l's argument: the dict the code
                             ; binds (CO_GLOBALS; 0 between compiles)
 md_path    = cp_gd + 4      ; sys.path: a list the importer reads (U6)
-MD_END     = md_path + 4
+md_bi      = md_path + 4    ; __builtins__: the module 'builtins', made at
+                            ; boot (modules.s md_bimod; 0 until then)
+MD_END     = md_bi + 4
 gl_epoch   = MD_END         ; the global sites' epoch (modules.s): bumped
                             ; by a module dict's change of keys or their
                             ; places (never 0)
@@ -270,7 +272,7 @@ nm_xname   = hd_src + 2             ; the name index of "__name__"
 cp_attrat  = nm_xname + 2           ; where the compiler emitted its last LOAD_ATTR
 tc_fn      = cp_attrat + 2          ; vm.s: a builtin's tail call: the function
                                     ; vm_done calls instead of pushing r0 (0: none)
-PL_N       = 54                      ; the prelude's functions (prelude.s),
+PL_N       = 55                      ; the prelude's functions (prelude.s),
 pl_tab     = tc_fn + 4              ; registered at boot, and pythia.s's
                                     ; roots after them (all: gc.s)
                                     ; (the sort's state, cp_kr0 .. ca_top:
@@ -1026,7 +1028,7 @@ KW_DEL     = 30
 KW_YIELD   = 31
 KW_NONLOCAL = 32
 KW_N       = 35             ; every Python keyword is reserved
-BI_N       = 102            ; builtins, named after the keywords (bi_names)
+BI_N       = 106            ; builtins, named after the keywords (bi_names)
 IG_N       = 21             ; then the iigs module's natives (T6b, mailbox #8,
                             ; #10): builtins BI_N .. BI_END-1, named <text> in
                             ; ig_names, so no program reaches one by name; iigs's
@@ -1132,6 +1134,10 @@ BI_BISRC   = 98             ; (U8: a built-in module's source)
 BI_FINDSRC = 99             ; (U8b: the importer's two tries, one session)
 BI_FW      = 100            ; <fw>: open()'s writing natives (T7b U8)
 BI_SAVE    = 101            ; save(name) (T7b U9)
+BI_DIR     = 102            ; dir(), help(), locals() and <sig> (the agent's
+BI_HELP    = 103            ; helpers: pause.s)
+BI_LOCALS  = 104
+BI_SIG     = 105
 C_TYPEX    = $0800          ; any other type (NoneType, function, an
                             ; iterator's...) is C_TYPEX + 4 * its TX_* code
 C_EXC      = $0A00          ; exception class k (exc.s EX_*) is C_EXC + 4k
@@ -1241,7 +1247,8 @@ CN_DOCKW   = 20             ; "doc": property()'s keyword (#29.2)
 CN_ENTER   = 21             ; "__enter__", "__exit__" (U16: with)
 CN_EXIT    = 22
 CN_GLOBALS = 23             ; "__globals__": a function's module dict (T6a U2)
-CN_N       = 24
+CN_BUILTINS = 24            ; "__builtins__": the builtins module (md_bi)
+CN_N       = 25
 ; ...then the dunders' (dunders.s cn_strs, in $FC: T4 U7), from
 ; cn_first + CN_N: NotImplemented's name, the binary op families' (DF_*)
 ; __f__, then their __rf__, their __if__, then the unary ones.

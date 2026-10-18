@@ -253,6 +253,10 @@ ts_puts_fd:
         THUNK bxv_asc, bi_asc_l
         THUNK bxv_pmm, bi_pmm_l
         THUNK bxv_fsplit, bi_fsplit_l
+        THUNK bxv_dir, bi_dir_l         ; (pause.s: the agent's helpers)
+        THUNK bxv_help, bi_help_l
+        THUNK bxv_locals, bi_locals_l
+        THUNK bxv_sig, bi_sig_l
         LONG ts_typecell_l, ts_typecell
         LONG mt_find_l, mt_find
         LONG ts_setattr_l, ts_setattr
@@ -486,6 +490,10 @@ ts_truth_l:
         LONG bi_asc_l, bi_asc
         LONG bi_pmm_l, bi_pmm
         LONG bi_fsplit_l, bi_fsplit
+        LONG bi_dir_l, bi_dir
+        LONG bi_help_l, bi_help
+        LONG bi_locals_l, bi_locals
+        LONG bi_sig_l, bi_sig
         LONG sx_format_l, sx_format
         LONG cl_bind_l, cl_bind         ; (methods.s mt_xattr: T5 U6)
         LONG fm_opconv_l, fm_opconv

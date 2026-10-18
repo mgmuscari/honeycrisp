@@ -2561,3 +2561,288 @@ px_t3cell:
         rts
 @yes:   sec
         rts
+
+; ---- dir(), help(), locals() and <sig> (the agent's helpers) ------------------
+; Each but <sig> is a tail call of the prelude's <intro>((mode, x))
+; (prodos.s gl_intro): mode 0 dir() and 4 locals(), x the caller's
+; namespace (in_ns); 1 dir(x); 2 help(x); 3 help().
+
+bi_dir:
+        ldx #0
+        ldy #1
+        jsl bi_nargs_l
+        jsr in_load
+        lda bi_argc
+        bne @x
+        lda #0
+        bra in_ns
+@x:     lda #1
+        bra in_arg
+bi_help:
+        ldx #0
+        ldy #1
+        jsl bi_nargs_l
+        jsr in_load
+        lda bi_argc
+        bne @x
+        lda #C_NONE
+        sta t0
+        stz t0+2
+        lda f:gc_tmpn
+        tax
+        lda #3
+        bra in_go
+@x:     lda #2
+in_arg: pha
+        lda #0
+        jsr fc_arg              ; t0: the argument (on the VM's stack)
+        lda f:gc_tmpn
+        tax
+        pla
+        bra in_go
+bi_locals:
+        ldx #0
+        ldy #0
+        jsl bi_nargs_l
+        jsr in_load
+        lda #4
+; The caller's namespace, then in_go (mode A): at a module's top level
+; (its code has no name: a module's, an exec's), its dict, as CPython's
+; locals() is globals() there; in a function, a list of (name, value),
+; its bound locals and free variables (px_locals, as a pause's frame
+; lists them), which <intro> makes a dict.
+in_ns:  pha                     ; (the mode)
+        lda f:gc_tmpn
+        pha                     ; (the holds at entry)
+        ldy #CO_NAME
+        lda [vm_co],y
+        iny
+        iny
+        ora [vm_co],y
+        bne @fn
+        ldy #CO_GLOBALS
+        lda [vm_co],y
+        sta t0
+        iny
+        iny
+        lda [vm_co],y
+        sta t0+2
+        bra @go
+@fn:    lda vm_fp               ; held three: the frame, the frame again (a
+        sta p0                  ; pause's frame's name, there), the list
+        lda vm_fp+2
+        sta p0+2
+        jsr fc_hold
+        jsr fc_hold
+        lda #0
+        jsl ls_new_l
+        jsr fc_hold
+        jsr px_locals
+        lda f:gc_tmpn
+        tax
+        lda f:gc_tmp-4,x
+        sta t0
+        lda f:gc_tmp-2,x
+        sta t0+2
+@go:    plx
+        pla
+; r0 = (mode A, x t0), and <intro> tail-called with it; the holds back to
+; X. t0 is rooted (an argument, or held).
+in_go:  phx                     ; 7,s: the holds to go back to
+        pha                     ; 5,s: the mode
+        lda t0+2
+        pha
+        lda t0
+        pha                     ; 1,s: x
+        lda #2
+        jsl tp_new_l
+        lda 5,s
+        ldy #8
+        jsr px_tint
+        pla
+        ldy #12
+        sta [p0],y
+        pla
+        ldy #14
+        sta [p0],y
+        pla
+        pla
+        sta f:gc_tmpn
+        jsr fc_p0_r0
+        lda #PL_INTRO
+        jsl bi_tail_l
+        rts
+; <intro> compiled, the first time (it keeps what the call needs).
+in_load:
+        lda #PL_INTRO
+        jsl gn_load_l
+        rts
+
+; <sig>(f): None, or for a Python function (positional, keyword-only,
+; flags (CF_VARARGS, CF_VARKW), positional-only, defaults (a tuple, or
+; None), then its parameters' names), for help().
+bi_sig:
+        ldx #1
+        ldy #1
+        jsl bi_nargs_l
+        jsr sg_code
+        bcs @fn
+        lda #C_NONE
+        sta r0
+        stz r0+2
+        rts
+@fn:    ldy #CO_NARGS           ; how many names: the positional and
+        lda [p2],y              ; keyword-only, *args, **kwargs
+        and #$00FF
+        sta m0
+        ldy #CO_KWONLY
+        lda [p2],y
+        and #$00FF
+        clc
+        adc m0
+        sta m0
+        ldy #CO_FLAGS
+        lda [p2],y
+        and #CF_VARARGS
+        beq @a
+        inc m0
+@a:     lda [p2],y
+        and #CF_VARKW
+        beq @b
+        inc m0
+@b:     lda m0
+        pha                     ; 1,s: n
+        clc
+        adc #5
+        jsl tp_new_l
+        jsr sg_code             ; (p2 again)
+        ldy #CO_NARGS
+        lda [p2],y
+        and #$00FF
+        ldy #8
+        jsr px_tint
+        ldy #CO_KWONLY
+        lda [p2],y
+        and #$00FF
+        ldy #12
+        jsr px_tint
+        ldy #CO_FLAGS
+        lda [p2],y
+        and #CF_VARARGS+CF_VARKW
+        ldy #16
+        jsr px_tint
+        ldy #CO_POSONLY
+        lda [p2],y
+        and #$00FF
+        ldy #20
+        jsr px_tint
+        ldy #FN_DEFAULTS+2      ; its defaults (0: none)
+        lda [t0],y
+        tax
+        dey
+        dey
+        lda [t0],y
+        ldy #24
+        cpx #$0000
+        bne @d
+        lda #C_NONE
+@d:     sta [p0],y
+        iny
+        iny
+        txa
+        sta [p0],y
+        iny                     ; the names: None until each is made
+        iny
+@z:     tya
+        lsr a
+        lsr a
+        sec
+        sbc #7
+        cmp 1,s
+        bcs @held
+        lda #C_NONE
+        sta [p0],y
+        iny
+        iny
+        lda #$0000
+        sta [p0],y
+        iny
+        iny
+        bra @z
+@held:  jsr fc_hold
+        lda #0
+        pha                     ; 1,s: i; 3,s: n
+@nm:    lda 1,s
+        cmp 3,s
+        bcs @done
+        jsr sg_code
+        ldy #CO_NCONSTS         ; its name: after the constants
+        lda [p2],y
+        asl a
+        asl a
+        adc #CO_CONSTS
+        sta m1
+        lda 1,s
+        asl a
+        adc m1
+        tay
+        lda [p2],y
+        bit #$8000              ; (hidden: stays None)
+        bne @next
+        jsl nm_str_l
+        lda f:gc_tmpn
+        tax
+        lda f:gc_tmp-4,x
+        sta p0
+        lda f:gc_tmp-2,x
+        sta p0+2
+        lda 1,s
+        asl a
+        asl a
+        adc #28
+        tay
+        lda r0
+        sta [p0],y
+        iny
+        iny
+        lda r0+2
+        sta [p0],y
+@next:  lda 1,s
+        inc a
+        sta 1,s
+        bra @nm
+@done:  pla
+        pla
+        lda f:gc_tmpn
+        tax
+        lda f:gc_tmp-4,x
+        sta p0
+        lda f:gc_tmp-2,x
+        sta p0+2
+        jsr fc_drop
+        jmp fc_p0_r0
+; Carry set when the argument (t0) is a Python function: p2 = its code.
+; Entry A16 I16; exit A16 I16. A, Y clobbered.
+sg_code:
+        lda #0
+        jsr fc_arg
+        lda t0+2
+        beq @no
+        lda t0
+        and #$0003
+        bne @no
+        lda [t0]
+        and #$00FF
+        cmp #TY_FUNC
+        bne @no
+        ldy #FN_CODE
+        lda [t0],y
+        sta p2
+        iny
+        iny
+        lda [t0],y
+        sta p2+2
+        sec
+        rts
+@no:    clc
+        rts

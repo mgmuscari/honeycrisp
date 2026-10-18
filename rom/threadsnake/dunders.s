@@ -43,6 +43,7 @@ cn_strs:
         NAMESTR 9, "__enter__"
         NAMESTR 8, "__exit__"
         NAMESTR 11, "__globals__"
+        NAMESTR 12, "__builtins__"
 dn_strs:                        ; (DN_NOTIMPL on)
         NAMESTR 14, "NotImplemented"
         NAMESTR 7, "__add__"
