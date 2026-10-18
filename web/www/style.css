@@ -148,10 +148,10 @@ body.mobile .desk-only { display: none !important; }
   box-shadow: var(--u) var(--u) 0 #000; max-height: calc(100vh - 40 * var(--u)); overflow: auto;
 }
 .dialog > .inner { border: calc(3 * var(--u)) solid #000; outline: var(--u) solid #000; outline-offset: calc(2 * var(--u)); padding: calc(6 * var(--u)) calc(10 * var(--u)); margin: calc(3 * var(--u)); }
-.dialog h2 { margin: 0 0 calc(4 * var(--u)); padding-bottom: calc(2 * var(--u)); border-bottom: var(--u) solid #000; font-size: inherit; }
-.dialog .cols { display: flex; gap: calc(10 * var(--u)); align-items: flex-start; flex-wrap: wrap; }
-.dialog .buttons { display: flex; justify-content: flex-end; align-items: center; gap: calc(8 * var(--u)); margin-top: calc(6 * var(--u)); }
-.dialog .buttons .spacer { margin-right: auto; }
+:is(.dialog, .wform) h2 { margin: 0 0 calc(4 * var(--u)); padding-bottom: calc(2 * var(--u)); border-bottom: var(--u) solid #000; font-size: inherit; }
+:is(.dialog, .wform) .cols { display: flex; gap: calc(10 * var(--u)); align-items: flex-start; flex-wrap: wrap; }
+:is(.dialog, .wform) .buttons { display: flex; justify-content: flex-end; align-items: center; gap: calc(8 * var(--u)); margin-top: calc(6 * var(--u)); }
+:is(.dialog, .wform) .buttons .spacer { margin-right: auto; }
 fieldset { border: var(--u) dotted #000; margin: 0 0 calc(5 * var(--u)); padding: calc(3 * var(--u)) calc(6 * var(--u)) calc(4 * var(--u)); }
 legend { padding: 0 calc(2 * var(--u)); }
 .row { display: flex; align-items: center; gap: calc(4 * var(--u)); min-height: calc(11 * var(--u)); }
@@ -226,7 +226,7 @@ input[type=password] { font: 14px monospace; border: var(--u) solid #000; paddin
 input.num { font: 14px monospace; border: var(--u) solid #000; padding: var(--u) calc(2 * var(--u)); width: calc(40 * var(--u)); margin-left: auto; }
 input.num:disabled { opacity: .35; }
 .note.problem { opacity: 1; font-weight: bold; }
-.dialog .pythia-cols > div { width: calc(170 * var(--u)); }
+:is(.dialog, .wform) .pythia-cols > div { width: calc(170 * var(--u)); }
 
 /* ---------- Phones: one column, the machine first --------------------- */
 
@@ -332,3 +332,9 @@ body.mobile input[type=text] { font-size: 16px; }
 
 /* Phone-only items (the tutorial) aren't on the desktop's menus. */
 body:not(.mobile) .phone-only { display: none !important; }
+
+/* A form in a window (Pythia Settings): moves and resizes; scrolls when small. */
+.wform { display: flex; flex-direction: column; }
+.wform > .titlebar { flex: none; }
+.wform > .wbody { flex: 1 1 auto; min-height: 0; overflow: auto; }
+.wform .inner { padding: calc(6 * var(--u)) calc(10 * var(--u)); }

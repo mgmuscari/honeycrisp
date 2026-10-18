@@ -145,12 +145,12 @@ for (const dpr of [1, 2]) {
   const out = await page$(RECTS);
   check(`${dpr}x: dragging the right edge out of a full-height window doesn't shrink it`, out.win.w >= open.win.w && out.win.h >= open.win.h, `${JSON.stringify(open.win)} -> ${JSON.stringify(out.win)}`);
 }
-// A window remembered wider than its picture (0.2.0 could leave one): it
-// hugs its picture on load, and the right edge dragged out doesn't shrink it.
+// A window remembered wider than its picture: it opens at that size, the
+// picture letterboxed in it, and the right edge dragged out doesn't shrink it.
 await page$(`async () => { localStorage.setItem("honeycrisp.machineWindow", JSON.stringify({ x: 16, y: 16, w: 1250, h: 700 })); return true; }`);
 await load(1440, 900, 2);
 const wideOpen = await page$(RECTS);
-check("a remembered wide window hugs its picture on load", wideOpen.screen.w - wideOpen.canvas.w < 4 && wideOpen.screen.h - wideOpen.canvas.h < 4, `screen ${JSON.stringify(wideOpen.screen)} canvas ${JSON.stringify(wideOpen.canvas)}`);
+check("a remembered wide window opens at its size, the picture fitting inside", wideOpen.win.w === 1250 && wideOpen.win.h === 700 && wideOpen.canvas.w <= wideOpen.screen.w + 1 && wideOpen.canvas.h <= wideOpen.screen.h + 1 && Math.abs(wideOpen.canvas.w / wideOpen.canvas.h - 704 / 464) < 0.01 && (wideOpen.screen.w - wideOpen.canvas.w < 4 || wideOpen.screen.h - wideOpen.canvas.h < 4), `win ${JSON.stringify(wideOpen.win)} screen ${JSON.stringify(wideOpen.screen)} canvas ${JSON.stringify(wideOpen.canvas)}`);
 {
   const eg = await page$(`async () => { const b = document.querySelector('.grip[data-edge="e"]').getBoundingClientRect(); return { x: b.left + b.width / 2, y: b.top + b.height / 2 }; }`);
   await mouse("mousePressed", eg.x, eg.y);
@@ -170,7 +170,7 @@ await sleep(200);
 const resized = await page$(RECTS);
 check("the corner shrinks the window", resized.win.w < before.win.w - 100 && resized.win.h < before.win.h - 80, `${JSON.stringify(before.win)} -> ${JSON.stringify(resized.win)}`);
 check("the picture scales with it, at its aspect", Math.abs(resized.canvas.w / resized.canvas.h - 704 / 464) < 0.01 && resized.canvas.w < before.canvas.w, JSON.stringify(resized.canvas));
-check("the window hugs its picture after the resize", resized.screen.w - resized.canvas.w < 4 && resized.screen.h - resized.canvas.h < 4, `screen ${JSON.stringify(resized.screen)} canvas ${JSON.stringify(resized.canvas)}`);
+check("the picture fits inside the window after the resize, at its aspect", resized.canvas.w <= resized.screen.w + 1 && resized.canvas.h <= resized.screen.h + 1 && Math.abs(resized.canvas.w / resized.canvas.h - 704 / 464) < 0.01 && (resized.screen.w - resized.canvas.w < 4 || resized.screen.h - resized.canvas.h < 4), `screen ${JSON.stringify(resized.screen)} canvas ${JSON.stringify(resized.canvas)}`);
 // A side edge: the window grows by it at the picture's aspect, and holds
 // what it was let go at (no snap back on release).
 const egrip = await page$(`async () => { const b = document.querySelector('.grip[data-edge="e"]').getBoundingClientRect(); return { x: b.left + b.width / 2, y: b.top + b.height / 2 }; }`);
@@ -182,9 +182,9 @@ await mouse("mouseReleased", egrip.x + 120, egrip.y);
 await sleep(200);
 const widened = await page$(RECTS);
 check("the right edge widens the window by the drag", Math.abs(widened.win.x + widened.win.w - (resized.win.x + resized.win.w + 120)) <= 2 && widened.win.x === resized.win.x, `${JSON.stringify(resized.win)} -> ${JSON.stringify(widened.win)}`);
-check("its height follows, the picture at its aspect", widened.win.h > resized.win.h && Math.abs(widened.canvas.w / widened.canvas.h - 704 / 464) < 0.01, JSON.stringify(widened));
+check("its height stays (no aspect lock)", widened.win.h === resized.win.h, `${JSON.stringify(resized.win)} -> ${JSON.stringify(widened.win)}`);
 check("letting go doesn't move it", JSON.stringify(dragging.win) === JSON.stringify(widened.win), `${JSON.stringify(dragging.win)} -> ${JSON.stringify(widened.win)}`);
-check("the window hugs its picture after the edge drag", widened.screen.w - widened.canvas.w < 4 && widened.screen.h - widened.canvas.h < 4, `screen ${JSON.stringify(widened.screen)} canvas ${JSON.stringify(widened.canvas)}`);
+check("the picture fits inside after the edge drag, at its aspect", widened.canvas.w <= widened.screen.w + 1 && widened.canvas.h <= widened.screen.h + 1 && Math.abs(widened.canvas.w / widened.canvas.h - 704 / 464) < 0.01 && (widened.screen.w - widened.canvas.w < 4 || widened.screen.h - widened.canvas.h < 4), `screen ${JSON.stringify(widened.screen)} canvas ${JSON.stringify(widened.canvas)}`);
 const title = await page$(`async () => { const b = document.querySelector("#win-machine .titlebar .name").getBoundingClientRect(); return { x: b.left - 20, y: b.top + b.height / 2 }; }`);
 await mouse("mousePressed", title.x, title.y);
 for (let i = 1; i <= 5; i++) await mouse("mouseMoved", title.x + 20 * i, title.y + 10 * i);
@@ -214,6 +214,36 @@ await cdp("Page.addScriptToEvaluateOnNewDocument", { source: `for (const m of ["
   check("with storage denied the window still opens at its default", typeof n === "object" && Math.abs(n.w - before.win.w) < 2, JSON.stringify(n));
   await cdp("Page.removeScriptToEvaluateOnNewDocument", { identifier });
 });
+
+// ---- 2b. Pythia Settings is a window: not modal, moves and resizes ------
+await load(1440, 900, 1);
+await page$(`async () => { document.querySelector('[data-act="pythia-settings"]').click(); return true; }`);
+await sleep(200);
+const PS = `() => { const w = document.getElementById("win-psettings"), r = w.getBoundingClientRect();
+  return { shown: !w.classList.contains("hidden"), stray: /\bnull\b|undefined/.test(w.querySelector(".wbody")?.textContent ?? ""), modal: !document.getElementById("modal").classList.contains("hidden"),
+           x: r.left, y: r.top, w: r.width, h: r.height, fields: w.querySelectorAll("input").length }; }`;
+const ps = await page$(PS);
+check("Pythia Settings opens as a window, not a modal dialog", ps.shown && !ps.modal && ps.fields > 4 && !ps.stray, JSON.stringify(ps));
+{
+  const g = await page$(`async () => { const b = document.querySelector('#win-psettings .grip[data-edge="se"]').getBoundingClientRect(); return { x: b.left + b.width / 2, y: b.top + b.height / 2 }; }`);
+  await mouse("mousePressed", g.x, g.y);
+  for (let i = 1; i <= 4; i++) await mouse("mouseMoved", g.x + 20 * i, g.y + 15 * i);
+  await mouse("mouseReleased", g.x + 80, g.y + 60);
+  await sleep(150);
+  const grown = await page$(PS);
+  check("it resizes by its corner, freely", Math.abs(grown.w - ps.w - 80) <= 2 && Math.abs(grown.h - ps.h - 60) <= 2 && grown.x === ps.x, `${JSON.stringify(ps)} -> ${JSON.stringify(grown)}`);
+  const t = await page$(`async () => { const b = document.querySelector("#win-psettings .titlebar .name").getBoundingClientRect(); return { x: b.left - 20, y: b.top + b.height / 2 }; }`);
+  await mouse("mousePressed", t.x, t.y);
+  for (let i = 1; i <= 4; i++) await mouse("mouseMoved", t.x + 15 * i, t.y + 10 * i);
+  await mouse("mouseReleased", t.x + 60, t.y + 40);
+  await sleep(150);
+  const moved = await page$(PS);
+  check("it moves by its title bar", Math.abs(moved.x - grown.x - 60) <= 2 && Math.abs(moved.y - grown.y - 40) <= 2, `${JSON.stringify(grown)} -> ${JSON.stringify(moved)}`);
+  await shot("pythia-settings-window");
+  await page$(`async () => { document.querySelector("#win-psettings .close").click(); return true; }`);
+  await sleep(100);
+  check("its close box closes it", !(await page$(PS)).shown, "");
+}
 
 // ---- 3. New Blank Disk ---------------------------------------------------
 await load(1280, 800, 1);

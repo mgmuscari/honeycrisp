@@ -344,7 +344,7 @@ function fitPhone() {
   canvas.style.height = `${464 * s}px`;
 }
 
-/** The picture as big as its box: the window's screen (which hugs it), or
+/** The picture as big as its box: the window's screen (letterboxed), or
  * the whole display at full screen, crisp there where that costs little. */
 function fit() {
   if (phone() && !document.fullscreenElement) return fitPhone();
@@ -358,7 +358,8 @@ function fit() {
 // ---------- The machine's window (desktops) -----------------------------
 
 // It opens left of the icons, as big as fits there, hugging its picture;
-// it moves by its title bar and resizes by any edge or corner; where the
+// it moves by its title bar and resizes freely by any edge or corner (the
+// picture letterboxed in it); where the
 // visitor puts it is remembered (frame.js), and a double-click on the
 // title bar, or Machine > Reset Window Size, forgets it.
 const machine = $("win-machine");
@@ -398,31 +399,33 @@ function placeDefault() {
 function placeMachine() {
   if (phone()) { for (const k of ["left", "top", "width", "height"]) machine.style[k] = ""; return; }
   const saved = frame.loadRect(storage());
-  if (!saved) return placeDefault();
-  // Hugging its picture, as a window from before 0.2.2 may not.
-  const r = frame.clampRect(saved, deskBox());
-  setRect(r);
-  settle((c) => frame.resizeTo(r, "se", 0, 0, c, deskBox(), devicePixelRatio));
+  if (saved) setRect(frame.clampRect(saved, deskBox())); else placeDefault();
 }
 function resetWindow() {
   frame.forgetRect(storage());
   if (!phone()) placeDefault();
 }
-for (const g of machine.querySelectorAll(".grip")) {
+// Any window with grips resizes by them, freely: the machine's picture
+// fits inside its window, letterboxed, and the machine's size is remembered.
+for (const g of document.querySelectorAll(".window .grip")) {
+  const win = g.closest(".window");
   g.addEventListener("pointerdown", (e) => {
     if (e.button !== 0 || phone()) return;
     e.preventDefault();
-    const start = rectOf(), x0 = e.clientX, y0 = e.clientY, edges = g.dataset.edge;
+    const start = { x: win.offsetLeft, y: win.offsetTop, w: win.offsetWidth, h: win.offsetHeight };
+    const x0 = e.clientX, y0 = e.clientY, edges = g.dataset.edge;
+    const min = win === machine ? frame.MIN : { w: 240, h: 160 };
+    const apply = win === machine ? setRect
+      : (r) => Object.assign(win.style, { left: `${r.x}px`, top: `${r.y}px`, width: `${r.w}px`, height: `${r.h}px` });
     g.setPointerCapture(e.pointerId);
     document.body.classList.add("resizing");
-    // Hugging the picture as it goes: what is let go of is what stays.
-    const move = (m) => settle((c) => frame.resizeTo(start, edges, m.clientX - x0, m.clientY - y0, c, deskBox(), devicePixelRatio));
+    const move = (m) => apply(frame.resizeTo(start, edges, m.clientX - x0, m.clientY - y0, deskBox(), min));
     const up = () => {
       g.removeEventListener("pointermove", move);
       g.removeEventListener("pointerup", up);
       g.removeEventListener("pointercancel", up);
       document.body.classList.remove("resizing");
-      frame.saveRect(storage(), rectOf());
+      if (win === machine) frame.saveRect(storage(), rectOf());
     };
     g.addEventListener("pointermove", move);
     g.addEventListener("pointerup", up);
@@ -819,7 +822,10 @@ function textField(label, value, attrs = {}) {
 /** Endpoint, key, model and parameters; saved on this device (no key). */
 async function pythiaSettings() {
   const d = structuredClone(PY);
-  const saved = await ui.dialog((inner, done) => {
+  // A window on desktops (it moves and resizes, beside the machine); the
+  // modal dialog on phones.
+  const form = phone() ? (b) => ui.dialog(b) : (b) => ui.windowForm($("win-psettings"), b, { x: 48, y: 40 });
+  const saved = await form((inner, done) => {
     const url = textField("URL", d.endpoint);
     const model = textField("Model", d.model);
     const key = textField("API key", "", { type: "password", placeholder: pythia.keyHint(ring, d.endpoint), autocomplete: "new-password" });
@@ -863,7 +869,7 @@ async function pythiaSettings() {
       done(d);
     };
     inner.append(
-      ui.el("h2", {}, ui.t("Pythia Settings", "b")),
+      ...(phone() ? [ui.el("h2", {}, ui.t("Pythia Settings", "b"))] : []),
       ui.el("div", { class: "cols pythia-cols" },
         ui.el("div", {},
           ui.el("fieldset", {}, ui.el("legend", {}, ui.t("Endpoint")), ui.el("div", { class: "row" }, preset), url.row, model.row,
