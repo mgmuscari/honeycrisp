@@ -61,6 +61,7 @@ rom_files!(
     "threadsnake/iigs.s",
     "threadsnake/sony.s",
     "threadsnake/pdwrite.s",
+    "threadsnake/numfmt.s",
     "threadsnake/verify.s",
     "threadsnake/cache.s",
 );

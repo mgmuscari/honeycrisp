@@ -161,6 +161,9 @@ hl_text:
         .byte 75,"help(), help(object) -- this: object's kind, its signature and what it does"
         .byte 56,"locals() -- the current scope's names and values, a dict"
         .byte 0                 ; <sig>
+        .byte 54,"hex(x, /) -- x (an int) in hexadecimal: '0xff', '-0x1'"
+        .byte 42,"bin(x, /) -- x (an int) in binary: '0b101'"
+        .byte 40,"oct(x, /) -- x (an int) in octal: '0o17'"
         .byte 32,"text() -- back to 40-column text"
         .byte 88,"shr(mode=320, clear=True) -- super hi-res on (320 or 640; clear=False keeps the picture)"
         .byte 64,"palette(n, i, rgb) -- set palette n's colour i to $0RGB (0-$FFF)"

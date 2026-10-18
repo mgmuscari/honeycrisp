@@ -1028,7 +1028,7 @@ KW_DEL     = 30
 KW_YIELD   = 31
 KW_NONLOCAL = 32
 KW_N       = 35             ; every Python keyword is reserved
-BI_N       = 106            ; builtins, named after the keywords (bi_names)
+BI_N       = 109            ; builtins, named after the keywords (bi_names)
 IG_N       = 21             ; then the iigs module's natives (T6b, mailbox #8,
                             ; #10): builtins BI_N .. BI_END-1, named <text> in
                             ; ig_names, so no program reaches one by name; iigs's
@@ -1138,6 +1138,9 @@ BI_DIR     = 102            ; dir(), help(), locals() and <sig> (the agent's
 BI_HELP    = 103            ; helpers: pause.s)
 BI_LOCALS  = 104
 BI_SIG     = 105
+BI_HEX     = 106            ; hex(), bin(), oct() (graphics U0: numfmt.s)
+BI_BIN     = 107
+BI_OCT     = 108
 C_TYPEX    = $0800          ; any other type (NoneType, function, an
                             ; iterator's...) is C_TYPEX + 4 * its TX_* code
 C_EXC      = $0A00          ; exception class k (exc.s EX_*) is C_EXC + 4k

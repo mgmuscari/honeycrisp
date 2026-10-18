@@ -716,6 +716,7 @@ bi_genpl:
         .byte 0                                                     ; <fw>
         .byte 0                                                     ; save
         .byte 0, 0, 0, 0                                            ; dir, help, locals, <sig>
+        .byte 0, 0, 0                                               ; hex, bin, oct
         .byte 0, 0, 0, 0, 0                                         ; <text> .. <clear>
         .byte 0, 0, 0, 0, 0                                         ; <plot> .. <fill>
         .byte 0, 0, 0, 0, 0                                         ; <hgr> .. <tone>

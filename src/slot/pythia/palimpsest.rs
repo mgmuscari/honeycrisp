@@ -41,9 +41,15 @@ pub enum CodeAct {
     Retry(u16),
     /// Pause at a raise of these classes, even a caught one; none clears.
     Catch(Vec<String>),
-    /// Show the source of these of the agent's own definitions with the
-    /// next look (source memory: `Env::definitions`).
+    /// Pin the source of these of the agent's own definitions: it shows
+    /// with every look until redefined or unsourced (source memory:
+    /// `Env::definitions`; U0).
     Source(Vec<String>),
+    /// Unpin these, or all of them (U0).
+    Unsource(Vec<String>),
+    /// Write these definitions, with the module-level constants, to the
+    /// disk as NAME.py through the guest's `save` (U0).
+    Save(String, Vec<String>),
 }
 
 #[derive(Default)]
@@ -52,13 +58,14 @@ pub struct Palimpsest {
     vision: bool,
     /// A `look` asked for the screenshot with the next observation.
     look: bool,
-    /// What a `source` asked for, for the next observation only.
-    source: Option<String>,
+    /// What `source` pinned, oldest first: shown with every look until
+    /// redefined or unsourced, so a working set stays in view (U0).
+    pinned: Vec<String>,
 }
 
 impl Palimpsest {
     pub fn new(vision: bool) -> Self {
-        Palimpsest { vision, look: false, source: None }
+        Palimpsest { vision, look: false, pinned: vec![] }
     }
 }
 
@@ -112,12 +119,64 @@ pub fn top_level_defs(src: &str) -> Vec<Def> {
     out
 }
 
+/// The module-level constants in `src` (U0): a line at the margin that
+/// assigns one ALL_CAPS name (`W = 320`), with the lines after it while its
+/// brackets are open or they are indented. Kept beside the defs, so
+/// `save` can write them.
+pub fn top_level_constants(src: &str) -> Vec<Def> {
+    let lines: Vec<&str> = src.lines().collect();
+    let mut out = vec![];
+    let mut i = 0;
+    while i < lines.len() {
+        let l = lines[i];
+        let name: String = l.chars().take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == '_').collect();
+        let rest = l[name.len()..].trim_start();
+        let ok = name.starts_with(|c: char| !c.is_ascii_digit()) && name.chars().any(|c| c.is_ascii_uppercase())
+            && rest.starts_with('=') && !rest.starts_with("==");
+        if !ok { i += 1; continue; }
+        // Brackets open (outside strings), roughly.
+        let depth = |t: &str| {
+            let (mut d, mut q) = (0i32, None);
+            let mut it = t.chars();
+            while let Some(c) = it.next() {
+                match (q, c) {
+                    (Some(_), '\\') => { it.next(); }
+                    (Some(o), c) if c == o => q = None,
+                    (Some(_), _) => {}
+                    (None, '\'' | '"') => q = Some(c),
+                    (None, '#') => break,
+                    (None, '(' | '[' | '{') => d += 1,
+                    (None, ')' | ']' | '}') => d -= 1,
+                    _ => {}
+                }
+            }
+            d
+        };
+        let mut open = depth(l);
+        let mut end = i + 1;
+        while end < lines.len() && (open > 0 || lines[end].starts_with([' ', '\t'])) && !lines[end].trim().is_empty() {
+            open += depth(lines[end]);
+            end += 1;
+        }
+        out.push(Def { head: name.clone(), name, line: i + 1, source: lines[i..end].join("\n") });
+        i = end;
+    }
+    out
+}
+
+/// A source memory entry that is a constant, not a def or class.
+fn is_constant(src: &str) -> bool {
+    !(src.starts_with("def ") || src.starts_with("class ") || src.starts_with('@'))
+}
+
 /// YOUR DEFINITIONS for the prompt, the latest last, at most this long.
 const DEFS_MAX: usize = 1500;
 /// What one `source` shows, at most.
 const SOURCE_MAX: usize = 3000;
 
 fn render_definitions(defs: &[(String, String)]) -> String {
+    let consts: Vec<&str> = defs.iter().filter(|(_, s)| is_constant(s)).map(|(n, _)| n.as_str()).collect();
+    let defs: Vec<&(String, String)> = defs.iter().filter(|(_, s)| !is_constant(s)).collect();
     let mut lines: Vec<String> = defs.iter().rev().map(|(name, src)| {
         let head = top_level_defs(src).into_iter().find(|d| &d.name == name).map_or(name.clone(), |d| d.head);
         let n = src.lines().count();
@@ -131,22 +190,86 @@ fn render_definitions(defs: &[(String, String)]) -> String {
     let mut out = String::from("YOUR DEFINITIONS (from your execs, the latest of each; do \"source\" shows them):\n");
     if more > 0 { out.push_str(&format!("  ({more} earlier ones not listed: source still shows them)\n")); }
     for l in lines { out.push_str(&l); out.push('\n'); }
+    if !consts.is_empty() {
+        let mut c = consts.join(", ");
+        if c.len() > 300 { c = format!("{}... ({} in all)", cut(&c, 300), consts.len()); }
+        out.push_str(&format!("  constants: {c}\n"));
+    }
     out
 }
 
-fn render_source(defs: &[(String, String)], names: &[String]) -> String {
-    let mut out = String::from("SOURCE (as you asked, this turn only):\n");
-    for n in names {
-        match defs.iter().find(|(d, _)| d == n) {
-            Some((_, src)) => out.push_str(&format!("# {n}\n{src}\n")),
-            None => out.push_str(&format!("# {n}: no definition of that name from your execs\n")),
-        }
-    }
+const PINNED: &str = "SOURCE (pinned until you redefine them or do \"unsource\"):\n";
+
+/// The pinned sources, the oldest dropped (and said) until they fit.
+fn render_pinned(defs: &[(String, String)], pinned: &mut Vec<String>) -> Option<String> {
+    pinned.retain(|n| defs.iter().any(|(d, _)| d == n));
+    if pinned.is_empty() { return None; }
+    let body = |p: &[String]| p.iter().map(|n| {
+        let src = &defs.iter().find(|(d, _)| d == n).unwrap().1;
+        format!("# {n}\n{src}\n")
+    }).collect::<String>();
+    let mut dropped = vec![];
+    while pinned.len() > 1 && PINNED.len() + body(pinned).len() > SOURCE_MAX { dropped.push(pinned.remove(0)); }
+    let mut out = String::from(PINNED);
+    if !dropped.is_empty() { out.push_str(&format!("(unpinned to fit: {})\n", dropped.join(", "))); }
+    out.push_str(&body(pinned));
     if out.len() > SOURCE_MAX {
         let cut = (0..=SOURCE_MAX).rev().find(|&i| out.is_char_boundary(i)).unwrap_or(0);
         out.truncate(cut);
-        out.push_str("\n... (cut: ask for fewer at a time)\n");
+        out.push_str("\n... (cut: it is longer than SOURCE shows)\n");
     }
+    Some(out)
+}
+
+/// A str literal Threadsnake reads back as `s` (its escapes: \\ \' \n \t \r).
+fn str_literal(s: &str) -> String {
+    let mut out = String::from("'");
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// The file `save` writes: the constants in definition order, then the
+/// named defs in definition order. Err names one the store doesn't have.
+fn save_text(defs: &[(String, String)], names: &[String]) -> Result<(String, usize, usize), String> {
+    let missing: Vec<&str> = names.iter().filter(|n| !defs.iter().any(|(d, _)| d == *n)).map(String::as_str).collect();
+    if !missing.is_empty() { return Err(format!("{}: no definition of that name from your execs", missing.join(", "))); }
+    let mut text = String::new();
+    let consts: Vec<_> = defs.iter().filter(|(_, s)| is_constant(s)).collect();
+    for (_, src) in &consts { text.push_str(src); text.push('\n'); }
+    let picked: Vec<_> = defs.iter().filter(|(n, s)| !is_constant(s) && names.contains(n)).collect();
+    for (_, src) in &picked { text.push('\n'); text.push_str(src); text.push('\n'); }
+    Ok((text.trim_start_matches('\n').to_string(), picked.len(), consts.len()))
+}
+
+/// The execs that save `text` as NAME.py: one if it fits, else the text
+/// built up in `_sv` a part at a time, then saved.
+fn save_execs(name: &str, text: &str, room: usize) -> Vec<String> {
+    let one = format!("save({}, {})", str_literal(name), str_literal(text));
+    if one.len() <= room { return vec![one]; }
+    let mut out = vec![];
+    let mut part = String::new();
+    let head = |first: bool| if first { "_sv = " } else { "_sv += " };
+    for c in text.chars() {
+        let mut next = part.clone();
+        next.push(c);
+        if head(out.is_empty()).len() + str_literal(&next).len() > room {
+            out.push(format!("{}{}", head(out.is_empty()), str_literal(&part)));
+            part.clear();
+        }
+        part.push(c);
+    }
+    out.push(format!("{}{}", head(out.is_empty()), str_literal(&part)));
+    out.push(format!("save({}, _sv)\ndel _sv", str_literal(name)));
     out
 }
 
@@ -176,7 +299,7 @@ impl Profile for Palimpsest {
     fn schema(&self, cfg: &Config) -> serde_json::Value {
         let mut kinds = vec!["exec", "eval", "state"];
         if self.vision { kinds.push("look"); }
-        kinds.extend(["source", "frames", "exec_in", "eval_in", "unwind", "continue", "return", "raise", "retry", "catch", "wait", "note", "patch"]);
+        kinds.extend(["source", "unsource", "save", "frames", "exec_in", "eval_in", "unwind", "continue", "return", "raise", "retry", "catch", "wait", "note", "patch"]);
         if cfg.revise { kinds.push("revise"); }
         kinds.push("done");
         serde_json::json!({
@@ -207,7 +330,7 @@ impl Profile for Palimpsest {
         text.push_str(&format!("STATE (the session as it is now, from the driver; what the program wrote is quoted):\n{state}\n\n"));
         let defs = env.definitions();
         if !defs.is_empty() { text.push_str(&format!("{}\n", render_definitions(&defs))); }
-        if let Some(s) = self.source.take() { text.push_str(&format!("{s}\n")); }
+        if let Some(s) = render_pinned(&defs, &mut self.pinned) { text.push_str(&format!("{s}\n")); }
         Ok(Observation { frame, text, blocking: None })
     }
 
@@ -233,6 +356,14 @@ impl Profile for Palimpsest {
                     .filter(|n| !n.is_empty()).map(str::to_string).collect();
                 if names.is_empty() { return Err("source with no names: give the names of your defs or classes".into()); }
                 Step::Act(CodeAct::Source(names))
+            }
+            "unsource" => Step::Act(CodeAct::Unsource(lines.iter().flat_map(|l| l.split([' ', ',', '\t'])).map(str::trim)
+                .filter(|n| !n.is_empty()).map(str::to_string).collect())),
+            "save" => {
+                let mut words = lines.iter().flat_map(|l| l.split([' ', ',', '\t'])).map(str::trim).filter(|n| !n.is_empty());
+                let name = words.next().ok_or("save with no NAME: give the file's name first, then your defs")?;
+                let name = name.strip_suffix(".py").or_else(|| name.strip_suffix(".PY")).unwrap_or(name).to_string();
+                Step::Act(CodeAct::Save(name, words.map(str::to_string).collect()))
             }
             "frames" => Step::Act(CodeAct::Frames),
             k @ ("exec_in" | "eval_in") => {
@@ -277,7 +408,7 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
                 }
                 Step::Done(sentence)
             }
-            d => return Err(format!("unknown action {d:?}: use exec, eval, state,{} source, frames, exec_in, eval_in, unwind, continue, return, raise, retry, catch, wait, note, patch or done",
+            d => return Err(format!("unknown action {d:?}: use exec, eval, state,{} source, unsource, save, frames, exec_in, eval_in, unwind, continue, return, raise, retry, catch, wait, note, patch or done",
                 if self.vision { " look," } else { "" })),
         })
     }
@@ -299,6 +430,9 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
             CodeAct::Catch(c) if c.is_empty() => "catch: clear".into(),
             CodeAct::Catch(c) => format!("catch {}", c.join(" ")),
             CodeAct::Source(n) => format!("source {}", n.join(" ")),
+            CodeAct::Unsource(n) if n.is_empty() => "unsource".into(),
+            CodeAct::Unsource(n) => format!("unsource {}", n.join(" ")),
+            CodeAct::Save(name, n) => format!("save {name} {}", n.join(" ")),
         }
     }
 
@@ -333,8 +467,13 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
                         // Source memory: the defs and classes that ran (all,
                         // or those before the line an error left the code at).
                         let upto = if !r.raised { Some(usize::MAX) } else { r.base_line.map(usize::from) };
-                        for d in top_level_defs(&source).into_iter().filter(|d| upto.is_some_and(|u| d.line < u)) {
+                        let mut ran_defs = top_level_defs(&source);
+                        ran_defs.extend(top_level_constants(&source));
+                        ran_defs.sort_by_key(|d| d.line);
+                        for d in ran_defs.into_iter().filter(|d| upto.is_some_and(|u| d.line < u)) {
                             env.define(&d.name, &d.source);
+                            // Redefined: its pin goes (U0).
+                            self.pinned.retain(|p| *p != d.name);
                         }
                         format!("exec {head}: {}", r.text)
                     }
@@ -342,8 +481,52 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
                 }
             }
             CodeAct::Source(names) => {
-                self.source = Some(render_source(&env.definitions(), &names));
-                format!("source {}: in SOURCE above, this turn only", names.join(" "))
+                let defs = env.definitions();
+                let (found, missing): (Vec<&String>, Vec<&String>) = names.iter().partition(|n| defs.iter().any(|(d, _)| d == *n));
+                for n in &found {
+                    self.pinned.retain(|p| p != *n);
+                    self.pinned.push((*n).clone());
+                }
+                let mut r = format!("source {}: ", names.join(" "));
+                if found.is_empty() { r.push_str("nothing pinned"); } else {
+                    r.push_str(&format!("pinned {}, in SOURCE above until you redefine them or do \"unsource\"",
+                        found.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" ")));
+                }
+                for n in missing { r.push_str(&format!("; {n}: no definition of that name from your execs")); }
+                r
+            }
+            CodeAct::Unsource(names) => {
+                let gone: Vec<String> = self.pinned.iter().filter(|p| names.is_empty() || names.contains(p)).cloned().collect();
+                self.pinned.retain(|p| !gone.contains(p));
+                let head = if names.is_empty() { "unsource".to_string() } else { format!("unsource {}", names.join(" ")) };
+                if gone.is_empty() { format!("{head}: nothing of that was pinned") } else { format!("{head}: dropped {}", gone.join(" ")) }
+            }
+            CodeAct::Save(name, names) => {
+                let (text, n_defs, n_consts) = match save_text(&env.definitions(), &names) {
+                    Ok(t) => t,
+                    Err(e) => return Ok(Outcome::Record(format!("save {name}: not saved: {e}"))),
+                };
+                let room = MAX_PAYLOAD - Action::Exec { frame: GLOBALS, source: vec![] }.encode().len();
+                let execs = save_execs(&name, &text, room);
+                let last = execs.len() - 1;
+                let mut out = String::new();
+                for (i, code) in execs.into_iter().enumerate() {
+                    match env.propose(Action::Exec { frame: GLOBALS, source: code.into_bytes() }).await? {
+                        (0, value, data) if i == last => {
+                            let r = ran(env, value, data, false).await?;
+                            out = if r.raised { format!("save {name}: {}", r.text) } else {
+                                format!("save {name}: wrote {n_defs} definition{} and {n_consts} constant{} ({} bytes) to {name}.py: {}",
+                                    if n_defs == 1 { "" } else { "s" }, if n_consts == 1 { "" } else { "s" }, text.len(), r.text)
+                            };
+                        }
+                        (0, value, data) => {
+                            let r = ran(env, value, data, false).await?;
+                            if r.raised { out = format!("save {name}: not saved: building it raised: {}", r.text); break; }
+                        }
+                        (v, why, _) => { out = format!("save {name}: not saved: {}", refused(v, why)); break; }
+                    }
+                }
+                out
             }
             CodeAct::Eval(e) => match env.propose(Action::Eval { frame: GLOBALS, source: e.clone().into_bytes() }).await? {
                 (0, value, data) => format!("eval {e}: {}", ran(env, value, data, true).await?.text),
@@ -637,8 +820,11 @@ const LOOK: &str = "- do \"look\": attach a screenshot to your next turn: for gr
 
 /// Source memory (Maddy, 2026-10-18).
 const SOURCE: &str = "- do \"source\": input is names of your own top-level defs and classes (YOUR DEFINITIONS, \
-after STATE, lists those your execs ran, the latest of each, kept across sessions until the machine resets); \
-their source comes with your next turn.\n";
+after STATE, lists those your execs ran, the latest of each, and your ALL_CAPS constants, kept across sessions \
+until the machine resets); their source is pinned: it shows with every turn until you redefine one or do \
+\"unsource\" (input: names, or none for all).\n\
+- do \"save\": input is NAME, then names of your defs and classes: writes your constants, then those, each the \
+latest, to the disk as NAME.py (save(name, src) on the machine). Rather than building the file's text yourself.\n";
 
 /// Pauses (P6).
 const PAUSES: &str = "An error your exec or eval doesn't catch comes back with its traceback (its frames, innermost \
@@ -776,6 +962,10 @@ mod tests {
                     if s == "hang()" {
                         // The driver never answers in time (link.rs VERDICT_FRAMES).
                         return Err(crate::slot::pythia::machine::NO_VERDICT.into());
+                    }
+                    if s.starts_with("save(") || s.starts_with("_sv ") || s.starts_with("_sv=") {
+                        // do "save"'s execs (U0): the guest's save() writes the file.
+                        return Ok((0, 0, r("", "", "")));
                     }
                     if s == "hang_state()" {
                         self.hang_state = true;
@@ -983,14 +1173,133 @@ S = \"\"\"\ndef fake():\n    pass\n\"\"\"\ndef last(): return 0";
         let a = &env.asked;
         assert!(a[1].contains(concat!("YOUR DEFINITIONS (from your execs, the latest of each; do \"source\" shows them):\n",
             "  add(a, b=1): 2 lines\n  class Box(object): 2 lines\n")), "{}", a[1]);
-        assert!(a[2].contains("source add nope: in SOURCE above, this turn only"), "{}", a[2]);
-        assert!(a[2].contains(concat!("SOURCE (as you asked, this turn only):\n# add\ndef add(a, b=1):\n    return a + b\n",
-            "# nope: no definition of that name from your execs\n")), "{}", a[2]);
-        assert!(!a[3].contains("SOURCE (as you asked"), "once: {}", a[3]);
+        assert!(a[2].contains("source add nope: pinned add, in SOURCE above until you redefine them or do \"unsource\"; \
+nope: no definition of that name from your execs"), "{}", a[2]);
+        assert!(a[2].contains("SOURCE (pinned until you redefine them or do \"unsource\"):\n# add\ndef add(a, b=1):\n    return a + b\n"), "{}", a[2]);
+        assert!(!a[3].contains("SOURCE (pinned"), "redefined, so unpinned: {}", a[3]);
         assert!(a[3].contains("  class Box(object): 2 lines\n  add(a): 2 lines\n"), "the latest wins: {}", a[3]);
         let p = Palimpsest::new(false);
         assert!(p.schema(&Config::default())["properties"]["do"]["enum"].as_array().unwrap().contains(&serde_json::json!("source")));
         assert!(p.system_prompt(&Config::default()).contains("do \"source\""));
+    }
+
+    #[test]
+    fn requested_sources_stay_pinned_until_redefined_or_unsourced() {
+        // U0 (Maddy's boids run, 2026-10-18): ~45 of 133 steps re-asked
+        // for a source that showed for one turn only.
+        let (_, env) = session(&[
+            reply("exec", &["def add(a):", "    return a", "def mul(a):", "    return a * 2", "ok = 1"]),
+            reply("source", &["add", "mul", "nope"]),
+            reply("state", &[]),
+            reply("exec", &["def add(a):", "    return a + 1", "ok = 2"]),
+            reply("unsource", &["mul"]),
+            reply("source", &["add"]),
+            reply("unsource", &[]),
+            reply("done", &["They were pinned."]),
+        ]);
+        let a = &env.asked;
+        let pinned = "SOURCE (pinned until you redefine them or do \"unsource\"):\n";
+        assert!(a[2].contains("source add mul nope: pinned add mul, in SOURCE above until you redefine them or do \"unsource\"; \
+nope: no definition of that name from your execs"), "{}", a[2]);
+        assert!(a[2].contains(&format!("{pinned}# add\ndef add(a):\n    return a\n# mul\ndef mul(a):\n    return a * 2\n")), "{}", a[2]);
+        assert!(a[3].contains(&format!("{pinned}# add\ndef add(a):\n    return a\n# mul\n")), "still there a turn later: {}", a[3]);
+        assert!(a[4].contains(&format!("{pinned}# mul\n")) && !a[4].contains("# add\n"), "redefined: unpinned: {}", a[4]);
+        assert!(!a[5].contains(pinned) && a[5].contains("unsource mul: dropped mul"), "{}", a[5]);
+        assert!(a[6].contains(&format!("{pinned}# add\ndef add(a):\n    return a + 1\n")), "{}", a[6]);
+        assert!(!a[7].contains(pinned) && a[7].contains("unsource: dropped add"), "{}", a[7]);
+    }
+
+    #[test]
+    fn the_pinned_set_is_capped_and_drops_the_oldest() {
+        let big = |n: &str| { let mut v = vec![format!("def {n}():")]; v.extend((0..30).map(|i| format!("    x{i} = {i} * 1000 + 999999 # padding padding"))); v };
+        let (a1, b1, c1) = (big("a"), big("b"), big("c"));
+        let ex = |d: &[String]| reply("exec", &d.iter().map(String::as_str).collect::<Vec<_>>());
+        let (_, env) = session(&[ex(&a1), ex(&b1), ex(&c1), reply("source", &["a", "b", "c"]), reply("done", &["It was capped."])]);
+        let a = &env.asked[4];
+        let at = a.find("SOURCE (pinned").expect(a);
+        let shown = &a[at..a.find("HISTORY").unwrap_or(a.len())];
+        assert!(shown.len() <= 3200, "{} bytes", shown.len());
+        assert!(!shown.contains("# a\n") && shown.contains("# c\n"), "{shown}");
+        assert!(shown.contains("(unpinned to fit: a)"), "{shown}");
+    }
+
+    /// The text the save execs built, from `_sv = '…'`, `_sv += '…'` and
+    /// `save('N', …)` (Threadsnake's escapes: \\ \' \n \t \r).
+    fn saved(env: &Driver) -> Vec<(String, String)> {
+        fn lit(s: &str) -> (String, &str) {
+            let s = s.trim_start();
+            assert!(s.starts_with('\''), "{s}");
+            let (mut out, mut it) = (String::new(), s[1..].char_indices());
+            while let Some((i, c)) = it.next() {
+                match c {
+                    '\'' => return (out, &s[i + 2..]),
+                    '\\' => out.push(match it.next().unwrap().1 { 'n' => '\n', 't' => '\t', 'r' => '\r', c => c }),
+                    c => out.push(c),
+                }
+            }
+            panic!("unterminated: {s}")
+        }
+        let (mut buf, mut out) = (String::new(), vec![]);
+        for p in &env.proposals {
+            let Action::Exec { source, .. } = p else { continue };
+            let s = String::from_utf8(source.clone()).unwrap();
+            for line in s.lines() {
+                if let Some(r) = line.strip_prefix("_sv = ") { buf = lit(r).0; }
+                else if let Some(r) = line.strip_prefix("_sv += ") { buf.push_str(&lit(r).0); }
+                else if let Some(r) = line.strip_prefix("save(") {
+                    let (name, rest) = lit(r);
+                    let rest = rest.trim_start_matches(',').trim_start();
+                    let text = if rest.starts_with("_sv") { std::mem::take(&mut buf) } else { lit(rest).0 };
+                    out.push((name, text));
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn save_writes_the_named_definitions_and_the_constants() {
+        // U0: the continuation spent its session building a SRC list.
+        let (_, env) = session(&[
+            reply("exec", &["W = 320", "PAL = [0x000,", "    0xFFF]", "w = 5", "def a():", "    return 'it''s'", "def b(n):", "    return n\\n"]),
+            reply("exec", &["def c():", "    pass", "H = 200"]),
+            reply("save", &["DEMO.py", "b", "a"]),
+            reply("save", &["X", "a", "zz"]),
+            reply("done", &["It was saved."])
+        ]);
+        let a = &env.asked;
+        assert!(a[1].contains("  constants: W, PAL\n"), "{}", a[1]);
+        assert_eq!(saved(&env), [("DEMO".to_string(),
+            "W = 320\nPAL = [0x000,\n    0xFFF]\nH = 200\n\ndef a():\n    return 'it''s'\n\ndef b(n):\n    return n\\n\n".to_string())]);
+        assert!(a[3].contains("save DEMO: wrote 2 definitions and 3 constants (") && a[3].contains(" to DEMO.py"), "{}", a[3]);
+        assert!(a[4].contains("save X: not saved: zz: no definition of that name from your execs"), "{}", a[4]);
+        let p = Palimpsest::new(false);
+        let sys = p.system_prompt(&Config::default());
+        assert!(sys.contains("do \"unsource\"") && sys.contains("do \"save\""), "{sys}");
+    }
+
+    #[test]
+    fn a_save_too_big_for_one_exec_goes_in_parts() {
+        let body: Vec<String> = (0..50).map(|i| format!("    v{i} = 'line {i} of a long function, padded out'")).collect();
+        let mut code = vec!["def big():".to_string()];
+        code.extend(body);
+        code.truncate(40);
+        let src = code.join("\n");
+        let code: Vec<&str> = code.iter().map(String::as_str).collect();
+        let (_, env) = session(&[reply("exec", &code), reply("save", &["BIG", "big"]), reply("done", &["It was saved."])]);
+        assert_eq!(saved(&env), [("BIG".to_string(), format!("{src}\n"))]);
+        let execs: Vec<usize> = env.proposals.iter().filter_map(|p| match p { Action::Exec { source, .. } => Some(source.len()), _ => None }).collect();
+        assert!(execs.len() > 2, "{execs:?}");
+        let room = MAX_PAYLOAD - Action::Exec { frame: GLOBALS, source: vec![] }.encode().len();
+        assert!(execs.iter().all(|&n| n <= room), "{execs:?}");
+    }
+
+    #[test]
+    fn top_level_constants_are_found() {
+        let src = "W = 320\nw = 1\nA, B = 1, 2\nN_2 = (1,\n 2)\nX == 3\nM = {\n 'a': 1,\n}\ndef f():\n    Y = 1";
+        let c = top_level_constants(src);
+        let got: Vec<_> = c.iter().map(|d| (d.name.as_str(), d.source.as_str(), d.line)).collect();
+        assert_eq!(got, [("W", "W = 320", 1), ("N_2", "N_2 = (1,\n 2)", 4), ("M", "M = {\n 'a': 1,\n}", 7)]);
     }
 
     #[test]
@@ -1130,7 +1439,7 @@ or be stuck waiting for input; look, take state or wait"), "{}", env.asked[1]);
         assert!(p.parse(&reply("click", &["100 100"]), &cfg).is_err());
         assert!(p.parse(&reply("done", &["x"]), &cfg).is_err());
         let kinds = p.schema(&cfg)["properties"]["do"]["enum"].clone();
-        assert_eq!(kinds, serde_json::json!(["exec", "eval", "state", "look", "source", "frames", "exec_in", "eval_in", "unwind", "continue", "return", "raise", "retry", "catch", "wait", "note", "patch", "done"]));
+        assert_eq!(kinds, serde_json::json!(["exec", "eval", "state", "look", "source", "unsource", "save", "frames", "exec_in", "eval_in", "unwind", "continue", "return", "raise", "retry", "catch", "wait", "note", "patch", "done"]));
         let sys = p.system_prompt(&cfg);
         assert!(sys.contains("31 bits") && sys.contains("no floats") && sys.contains("peek(address)"), "{sys}");
     }
