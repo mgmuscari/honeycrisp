@@ -109,59 +109,40 @@ test("without storage, or with junk in it, nothing is remembered and nothing thr
   }
 });
 
-// Resizing as the visitor drags (resizeTo): what they let go of is what
-// they get, the picture's aspect kept, the edges not dragged staying put.
+// Resizing as the visitor drags (resizeTo): free, no aspect. The dragged
+// edges go where the pointer goes, stopping at the desktop and the
+// minimum; the others stay put. The picture fits inside, letterboxed.
 const right = (r) => r.x + r.w, bottom = (r) => r.y + r.h;
-const aspectOk = (r) => Math.abs((r.w - chrome.w) / SCREEN_W - (r.h - chrome.h) / SCREEN_H) < 0.01;
 const start = { x: 40, y: 30, w: 704 + chrome.w, h: 464 + chrome.h };
 
-test("dragging a side edge grows the window by that edge, the other side following at the picture's aspect", () => {
+test("an edge goes where it's dragged, the other side unchanged: no aspect", () => {
   const b = desk(1920, 1080);
-  const e = resizeTo(start, "e", 200, 0, chrome, b, 1);
-  assert.equal(e.x, start.x); assert.equal(e.y, start.y);
-  assert.ok(Math.abs(right(e) - (right(start) + 200)) <= 1, `e: ${JSON.stringify(e)}`);
-  assert.ok(e.h > start.h && aspectOk(e), `e: ${JSON.stringify(e)}`);
-  const s = resizeTo(start, "s", 0, 100, chrome, b, 1);
-  assert.equal(s.x, start.x); assert.equal(s.y, start.y);
-  assert.ok(Math.abs(bottom(s) - (bottom(start) + 100)) <= 1, `s: ${JSON.stringify(s)}`);
-  assert.ok(s.w > start.w && aspectOk(s), `s: ${JSON.stringify(s)}`);
+  assert.deepEqual(resizeTo(start, "e", 200, 0, b), { ...start, w: start.w + 200 });
+  assert.deepEqual(resizeTo(start, "e", -100, 0, b), { ...start, w: start.w - 100 });
+  assert.deepEqual(resizeTo(start, "s", 0, 90, b), { ...start, h: start.h + 90 });
+  assert.deepEqual(resizeTo(start, "se", 50, -40, b), { ...start, w: start.w + 50, h: start.h - 40 });
+  assert.deepEqual(resizeTo(start, "w", -20, 0, b), { ...start, x: start.x - 20, w: start.w + 20 });
+  assert.deepEqual(resizeTo(start, "n", 0, 10, b), { ...start, y: start.y + 10, h: start.h - 10 });
 });
 
 test("dragging the left or top edge past the desktop stops it there; the far edges stay put", () => {
   const b = desk(1920, 1080);
-  const w = resizeTo(start, "w", -500, 0, chrome, b, 1);
-  assert.ok(w.x >= b.x, JSON.stringify(w));
-  assert.equal(right(w), right(start), `the right edge moved: ${JSON.stringify(w)}`);
-  assert.equal(w.y, start.y);
-  const n = resizeTo(start, "nw", -500, -500, chrome, b, 1);
-  assert.ok(n.x >= b.x && n.y >= b.y, JSON.stringify(n));
-  assert.equal(right(n), right(start)); assert.equal(bottom(n), bottom(start), JSON.stringify(n));
+  const n = resizeTo(start, "nw", -500, -500, b);
+  assert.deepEqual([n.x, n.y], [b.x, b.y]);
+  assert.equal(right(n), right(start)); assert.equal(bottom(n), bottom(start));
 });
 
-test("a drag past what the desktop can hold stops at its edge, the window still on it and at the aspect", () => {
+test("dragging the right or bottom edge past the desktop stops it there", () => {
   const b = desk(1280, 800);
-  for (const edges of ["e", "s", "se", "w", "n", "nw", "ne", "sw"]) {
-    const r = resizeTo(start, edges, edges.includes("w") ? -3000 : 3000, edges.includes("n") ? -3000 : 3000, chrome, b, 1);
-    assert.ok(inside(r, b), `${edges}: ${JSON.stringify(r)}`);
-    assert.ok(aspectOk(r) || r.w === MIN.w || r.h === MIN.h, `${edges}: ${JSON.stringify(r)}`);
-    if (!edges.includes("w")) assert.equal(r.x, start.x, `${edges} moved x`);
-    if (!edges.includes("n")) assert.equal(r.y, start.y, `${edges} moved y`);
-  }
+  const r = resizeTo(start, "se", 3000, 3000, b);
+  assert.deepEqual([r.x, r.y, right(r), bottom(r)], [start.x, start.y, b.x + b.w, b.y + b.h]);
 });
 
-test("shrinking stops at the minimum, the far edges staying put", () => {
+test("shrinking stops at the minimum, the far edges staying put; another window's minimum can be given", () => {
   const b = desk(1920, 1080);
-  const r = resizeTo(start, "nw", 2000, 2000, chrome, b, 1);
-  assert.ok(r.w >= MIN.w && r.h >= MIN.h, JSON.stringify(r));
+  const r = resizeTo(start, "nw", 2000, 2000, b);
+  assert.deepEqual([r.w, r.h], [MIN.w, MIN.h]);
   assert.equal(right(r), right(start)); assert.equal(bottom(r), bottom(start));
-});
-
-test("a window wider than its picture (as 0.2.0 left it) never shrinks when an edge is dragged out", () => {
-  const b = desk(1920, 1080);
-  const wide = { x: 40, y: 30, w: 1400, h: 464 + chrome.h };
-  const e = resizeTo(wide, "e", 60, 0, chrome, b, 1);
-  assert.ok(e.w >= wide.w && e.h >= wide.h, JSON.stringify(e));
-  const tall = { x: 40, y: 30, w: 704 + chrome.w, h: 900 };
-  const s = resizeTo(tall, "s", 0, 40, chrome, b, 1);
-  assert.ok(s.w >= tall.w && s.h >= tall.h, JSON.stringify(s));
+  const small = resizeTo(start, "se", -2000, -2000, b, { w: 200, h: 120 });
+  assert.deepEqual([small.w, small.h], [200, 120]);
 });

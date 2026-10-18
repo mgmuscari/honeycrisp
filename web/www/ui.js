@@ -178,6 +178,43 @@ export function dialog(build) {
   });
 }
 
+/** `dialog`'s form in a window of its own (`win`: a .window with a .wbody),
+ *  not modal: it moves and resizes, and the desktop stays usable. Enter and
+ *  Escape act inside it; its close box cancels. Already open: brought to
+ *  the front, and this call resolves null at once. */
+export function windowForm(win, build, at) {
+  if (win.formDone) { front(win); return Promise.resolve(null); }
+  const body = win.querySelector(".wbody"), close = win.querySelector(".close");
+  return new Promise((resolve) => {
+    let cancelValue = null;
+    const done = (v) => {
+      win.classList.add("hidden");
+      body.replaceChildren();
+      win.removeEventListener("keydown", keys);
+      close.removeEventListener("click", cancel);
+      win.formDone = null;
+      resolve(v);
+    };
+    const cancel = () => done(cancelValue);
+    const inner = el("div", { class: "inner" });
+    const r = build(inner, done) ?? {};
+    cancelValue = r.cancelValue ?? null;
+    const keys = (e) => {
+      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); cancel(); }
+      if (e.key === "Enter" && r.defaultValue !== undefined && e.target.tagName !== "BUTTON") {
+        e.preventDefault(); e.stopPropagation();
+        done(typeof r.defaultValue === "function" ? r.defaultValue() : r.defaultValue);
+      }
+    };
+    win.addEventListener("keydown", keys);
+    close.addEventListener("click", cancel);
+    win.formDone = done;
+    body.replaceChildren(inner);
+    openWindow(win, at);
+    (body.querySelector("input:not([type=checkbox]):not([type=radio])") ?? body.querySelector(".btn.default"))?.focus();
+  });
+}
+
 /** An alert: a message and OK. */
 export function alertBox(title, ...lines) {
   return dialog((inner, done) => {

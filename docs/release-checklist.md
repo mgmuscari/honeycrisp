@@ -18,6 +18,9 @@
   Asimov link points at the apple2.org.za mirror
   (`mirrors.apple2.org.za/ftp.apple.asimov.net/`), because
   `ftp.apple.asimov.net` itself timed out on 2026-10-08 and 2026-10-09.
+- [ ] `node --test web/tests/ && node scripts/web-layout.mjs && node
+  scripts/web-pythia-e2e.mjs` passes, after `scripts/build-web.sh` (the
+  page's own tests: cargo runs none of them; 0.2.0 shipped two stale ones).
 - [ ] `cargo test --release --workspace && scripts/build-web.sh && node
   scripts/web-parity.mjs` passes (the workspace flag runs the web crate's
   tests too; plain `cargo test` covers only the desktop crate).

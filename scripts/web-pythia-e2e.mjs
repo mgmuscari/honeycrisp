@@ -120,35 +120,40 @@ const READY = `() => !!window.honeycrisp && document.getElementById("win-machine
 // Page helpers: click a menu item, a button by its label, set a field.
 const HELPERS = `
   window.e2e = {
+    /** The open form: the modal dialog, or a form window (Pythia Settings on desktops). */
+    root() { return !document.getElementById("modal").classList.contains("hidden") ? document.getElementById("dialog") : document.querySelector(".wform:not(.hidden)") ?? document.getElementById("dialog"); },
     act(a) { document.querySelector('li[data-act="' + a + '"]').click(); },
     button(label) {
-      const t = [...document.querySelectorAll('#dialog .btn .t, .window:not(.hidden) .btn .t')].find((s) => s.dataset.text === label);
+      const t = [...this.root().querySelectorAll('.btn .t'), ...document.querySelectorAll('.window:not(.hidden) .btn .t')].find((s) => s.dataset.text === label);
       if (!t) throw new Error("no button " + label);
       t.closest("button").click();
     },
     field(label, value) {
-      const i = document.querySelector('#dialog input[aria-label="' + label + '"]');
+      const i = this.root().querySelector('input[aria-label="' + label + '"]');
       if (!i) throw new Error("no field " + label);
       i.value = value; i.dispatchEvent(new Event("input", { bubbles: true }));
     },
     check(label, on) {
-      const c = [...document.querySelectorAll('#dialog label.check')].find((l) => l.querySelector(".t")?.dataset.text === label);
+      const c = [...this.root().querySelectorAll('label.check')].find((l) => l.querySelector(".t")?.dataset.text === label);
       if (!c) throw new Error("no check " + label);
       const i = c.querySelector("input"); if (i.checked !== on) i.click();
     },
     popup(label, item) {
-      document.querySelector('#dialog .popup[aria-label="' + label + '"]').click();
+      this.root().querySelector('.popup[aria-label="' + label + '"]').click();
       [...document.querySelectorAll('.popup-list li')].find((li) => li.querySelector(".t")?.dataset.text === item).click();
     },
     radio(label) {
-      const r = [...document.querySelectorAll('#dialog label.radio')].find((l) => l.querySelector(".t")?.dataset.text === label);
+      const r = [...this.root().querySelectorAll('label.radio')].find((l) => l.querySelector(".t")?.dataset.text === label);
       if (!r) throw new Error("no radio " + label);
       r.querySelector("input").click();
     },
     status() { return document.getElementById("pythia-status").dataset.text; },
-    dialogOpen() { return !document.getElementById("modal").classList.contains("hidden"); },
+    dialogOpen() { return !document.getElementById("modal").classList.contains("hidden") || !!document.querySelector(".wform:not(.hidden)"); },
     /** The open dialog's title, or "" (a dialog is known by its title, not just by being open). */
-    title() { return this.dialogOpen() ? document.querySelector("#dialog h2 .t")?.dataset.text ?? "" : ""; },
+    title() {
+      if (!document.getElementById("modal").classList.contains("hidden")) return document.querySelector("#dialog h2 .t")?.dataset.text ?? "";
+      return document.querySelector(".wform:not(.hidden) .titlebar .name")?.dataset.text ?? "";
+    },
   };
   true`;
 
@@ -195,7 +200,7 @@ try {
   const cleared = await page$(`async (url) => {
     e2e.field("API key", "sk-typed-for-the-mock");
     e2e.field("URL", url);
-    const v = document.querySelector('#dialog input[aria-label="API key"]').value;
+    const v = e2e.root().querySelector('input[aria-label="API key"]').value;
     e2e.button("Cancel");
     return v;
   }`, other.url);
@@ -223,7 +228,7 @@ try {
   // 5. What the page sent.
   const bodies = mock.requests.map((r) => r.body);
   check("every call carried the key", mock.requests.every((r) => r.headers.authorization === `Bearer ${KEY}`));
-  check("temperature 0.3, seed 7, max_tokens 4000 sent", bodies.every((b) => b.temperature === 0.3 && b.seed === 7 && b.max_tokens === 4000), JSON.stringify(bodies.map((b) => [b.temperature, b.top_p, b.max_tokens, b.seed])));
+  check("temperature 0.3, seed 7, max_tokens 16000 (the default) sent", bodies.every((b) => b.temperature === 0.3 && b.seed === 7 && b.max_tokens === 16000), JSON.stringify(bodies.map((b) => [b.temperature, b.top_p, b.max_tokens, b.seed])));
   check("top_p, left off, not sent", bodies.every((b) => !("top_p" in b)));
   check("the screen went with the call after a look", bodies[1].messages[1].content[1]?.type === "image_url");
 

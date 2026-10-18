@@ -54,29 +54,18 @@ export function resizeRect(r, edges, dx, dy) {
   return { x, y, w, h };
 }
 
-/** The window as the visitor drags `edges` of `r` by dx, dy: the picture's
- *  aspect kept, so what they let go of is what they get. A side edge sets
- *  the scale by its own axis (the other side follows); a corner by the
- *  tighter. The dragged edges stop at `bounds`; the others stay put.
- *  `chrome`: what the window adds around its picture. */
-export function resizeTo(r, edges, dx, dy, chrome, bounds, dpr = 1) {
-  const horiz = /[ew]/.test(edges), vert = /[ns]/.test(edges);
-  const maxW = edges.includes("w") ? r.x + r.w - bounds.x : bounds.x + bounds.w - r.x;
-  const maxH = edges.includes("n") ? r.y + r.h - bounds.y : bounds.y + bounds.h - r.y;
-  const asked = resizeRect(r, edges, dx, dy);
-  const sw = (Math.min(asked.w, maxW) - chrome.w) / SCREEN_W, sh = (Math.min(asked.h, maxH) - chrome.h) / SCREEN_H;
-  let s = horiz && vert ? Math.min(sw, sh) : horiz ? sw : sh;
-  s = Math.min(s, (maxW - chrome.w) / SCREEN_W, (maxH - chrome.h) / SCREEN_H);
-  s = scale(SCREEN_W * s, SCREEN_H * s, dpr, false);
-  let w = Math.max(MIN.w, Math.min(Math.ceil(SCREEN_W * s + chrome.w), maxW));
-  let h = Math.max(MIN.h, Math.min(Math.ceil(SCREEN_H * s + chrome.h), maxH));
-  // A drag outward never shrinks the window, though its picture can't
-  // grow (the desktop has no room the other way) or it was wider or
-  // taller than its picture to begin with.
-  if ((edges.includes("e") && dx > 0) || (edges.includes("w") && dx < 0)) w = Math.max(w, Math.min(r.w, maxW));
-  if ((edges.includes("s") && dy > 0) || (edges.includes("n") && dy < 0)) h = Math.max(h, Math.min(r.h, maxH));
-  const x = edges.includes("w") ? r.x + r.w - w : r.x, y = edges.includes("n") ? r.y + r.h - h : r.y;
-  return { x: Math.round(x), y: Math.round(y), w, h };
+/** `r` with `edges` dragged by dx, dy, freely (no aspect: the picture
+ *  fits inside it, letterboxed). A dragged edge stops at `bounds` and where
+ *  the window would be smaller than `min`; the other edges stay put. */
+export function resizeTo(r, edges, dx, dy, bounds, min = MIN) {
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(v, hi));
+  const R = r.x + r.w, B = r.y + r.h;
+  let { x, y, w, h } = r;
+  if (edges.includes("e")) w = clamp(r.w + dx, min.w, bounds.x + bounds.w - r.x);
+  if (edges.includes("s")) h = clamp(r.h + dy, min.h, bounds.y + bounds.h - r.y);
+  if (edges.includes("w")) { w = clamp(r.w - dx, min.w, R - bounds.x); x = R - w; }
+  if (edges.includes("n")) { h = clamp(r.h - dy, min.h, B - bounds.y); y = B - h; }
+  return { x, y, w, h };
 }
 
 const isRect = (r) => r && typeof r === "object" && ["x", "y", "w", "h"].every((k) => Number.isFinite(r[k])) && r.w > 0 && r.h > 0;
