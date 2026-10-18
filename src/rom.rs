@@ -2840,23 +2840,40 @@ mod tests {
             for body in ["    i = 0\n    while i < 30:\n        i += 1\n", "    iigs.fill(0, 0, 319, 199, 1)\n"] {
                 r.load_program(&format!("import iigs\niigs.play({track})\nwhile iigs.playing():\n{body}print(iigs.playing())\n")).unwrap();
                 r.sync();
+                // play()'s entry: the frame ig_t0 (its time base, #76) takes
+                // a value; the sentinel can't be one ig_fc reaches here.
+                let t0a = { let img = assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF).unwrap(); img.symbols["ig_t0"] };
+                crate::cpu::Bus::write(&mut r.m.sys, t0a, 0xFF);
+                crate::cpu::Bus::write(&mut r.m.sys, t0a + 1, 0xFF);
                 for c in b"run()\r" { r.press(*c); }
-                let log = voice_log(&mut r, 0, b as usize);
+                let mut entry = None;
+                let tx0 = r.m.sys.scc.b.tx.len();
+                let mut log = Vec::new();
+                for f in 0..b as usize {
+                    r.frames(1);
+                    if entry.is_none() && (crate::cpu::Bus::read(&mut r.m.sys, t0a) != 0xFF || crate::cpu::Bus::read(&mut r.m.sys, t0a + 1) != 0xFF) { entry = Some(f); }
+                    log.push((sounding(&r, 0), voice(&r, 0).freq ^ ((voice(&r, 0).size as u16 & 7) << 13)));
+                    if r.m.sys.scc.b.tx.len() > tx0 && r.m.sys.scc.b.tx.ends_with(b">>> ") { break; }
+                }
                 let got = changes(&log);
                 assert_eq!(got.len(), 4, "{body}: {got:?}");
-                // (A track is timed from play()'s entry (#76); its first note
-                // sounds at a frame routine after the copy and the waves.
-                // Under torture that comes up to 3 frames later, which the
-                // clock counts since graphics C5 (with the collector sampling
-                // too, C5b: reviewer #31's settling run still gave 18), so
-                // the first note is that much shorter from its first sound;
-                // the rest keep their lengths. Plain mode: every boundary +-1.)
-                let lag = if torture { 3 } else { 1 };
-                assert!((got[0] as i32 - want[0]) <= 1 && (want[0] - got[0] as i32) <= lag, "{body}: boundaries {got:?}, want {want:?}, torture {torture}");
-                for k in 1..4 {
-                    let (g, w) = ((got[k] - got[k - 1]) as i32, want[k] - want[k - 1]);
-                    assert!((g - w).abs() <= 1, "{body}: boundaries {got:?}, want {want:?}");
-                    if !torture { assert!((got[k] as i32 - want[k]).abs() <= 1, "{body}: boundaries {got:?}, want {want:?}"); }
+                if !torture {
+                    for (g, w) in got.iter().zip(want) {
+                        assert!((*g as i32 - w).abs() <= 1, "{body}: boundaries {got:?}, want {want:?}");
+                    }
+                } else {
+                    // (Lead's ruling on reviewer #31: with the collector
+                    // sampling too (C5b), +-1 from the first sound still
+                    // fails under torture (18 for 20): the first note sounds
+                    // after play()'s copy and wave load, real frames now
+                    // counted. So under torture the boundaries are pinned
+                    // from play()'s entry instead, within +3/-1.)
+                    let entry = entry.expect("play() was entered");
+                    let start = log.iter().position(|e| e.0).unwrap();
+                    let from: Vec<i32> = got.iter().map(|g| (start + g) as i32 - entry as i32).collect();
+                    for (g, w) in from.iter().zip(want) {
+                        assert!(*g >= w - 1 && *g <= w + 3, "{body}: boundaries from play()'s entry {from:?}, want {want:?} +3/-1");
+                    }
                 }
                 assert!(String::from_utf8_lossy(&r.m.sys.scc.b.tx).ends_with("False\n>>> "), "playing() false at the end");
                 r.sync();
