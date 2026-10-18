@@ -105,6 +105,8 @@ struct Shared {
     end: Option<SessionEnd>,
     frames: u64,
     wall_secs: u64,
+    /// Source memory (`Env::definitions`): for the machine's life.
+    defs: Vec<(String, String)>,
     // The model.
     call: Option<Call>,
     next_call: u64,
@@ -187,13 +189,15 @@ impl Backend for LinkBackend {
         self.0.with(|s| s.pause = p.cloned());
     }
 
-    /// Cancel the job in flight and move to a new generation.
+    /// Cancel the job in flight and move to a new generation. The machine
+    /// starts over: the agent's definitions went with its globals.
     fn reset(&mut self) {
         self.0.with(|s| {
             s.cancelled_through = s.generation;
             s.generation += 1;
             s.out.clear();
             s.job = None;
+            s.defs.clear();
         });
     }
 }
@@ -455,6 +459,14 @@ impl Env for WebEnv {
         self.link.with(|s| s.pause.clone())
     }
 
+    fn define(&mut self, name: &str, source: &str) {
+        self.link.with(|s| super::machine::define_in(&mut s.defs, name, source));
+    }
+
+    fn definitions(&self) -> Vec<(String, String)> {
+        self.link.with(|s| s.defs.clone())
+    }
+
     fn trace(&mut self, t: Trace) {
         self.log.record(&t);
         let lines = self.log.take_lines();
@@ -600,6 +612,8 @@ mod tests {
 integer division or modulo by zero\n  traceback, innermost first:\n  in f, line 3: x: int = \"0\", y: str = \"'why'\"\n  \
 in <module>, line 5"), "{p}");
         assert!(!p.contains("Paused:"), "{p}");
+        // f's def ran before the error (line 5): source memory has it.
+        assert!(p.contains("YOUR DEFINITIONS (from your execs, the latest of each; do \"source\" shows them):\n  f(x): 3 lines\n"), "{p}");
         let p = page.asked[2]["messages"][1]["content"].as_str().unwrap();
         assert!(p.contains(r#"exec "print(6*7)": printed "42\x0A""#), "{p}");
     }
@@ -656,6 +670,19 @@ in <module>, line 5"), "{p}");
         d.poll();
         assert_eq!(backend.poll(), None, "nothing crosses a reset");
         assert!(!d.running());
+    }
+
+    #[test]
+    fn definitions_outlive_a_run_and_a_reset_forgets_them() {
+        let (mut backend, d) = link(Settings::default());
+        let mut env = env_for(d.link.clone(), Settings::default(), 1);
+        env.define("f", "def f(): pass");
+        env.define("g", "def g(): pass");
+        env.define("f", "def f(x): pass");
+        let next = env_for(d.link.clone(), Settings::default(), 2);
+        assert_eq!(next.definitions(), [("g".to_string(), "def g(): pass".to_string()), ("f".to_string(), "def f(x): pass".to_string())]);
+        backend.reset();
+        assert!(next.definitions().is_empty(), "the machine reset: its globals are gone, and so are these");
     }
 
     #[test]

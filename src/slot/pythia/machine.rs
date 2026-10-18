@@ -122,6 +122,20 @@ pub trait Env {
     fn holding(&mut self, _on: bool) {}
     /// A record for the training log; nothing by default.
     fn trace(&mut self, _t: Trace) {}
+    /// Palimpsest's source memory: the source of each top-level def and
+    /// class the agent exec'd, by name, the latest winning. The host keeps
+    /// it for the machine's life (a reset forgets it, as it does the
+    /// globals), so it outlives a run, and summaries never touch it.
+    fn define(&mut self, _name: &str, _source: &str) {}
+    /// The definitions kept, oldest first: (name, source).
+    fn definitions(&self) -> Vec<(String, String)> { Vec::new() }
+}
+
+/// `Env::define` for a store: the name's old source goes, the new one
+/// comes last.
+pub fn define_in(defs: &mut Vec<(String, String)>, name: &str, source: &str) {
+    defs.retain(|(n, _)| n != name);
+    defs.push((name.to_string(), source.to_string()));
 }
 
 /// What the history says after a take-over, so the agent looks before acting.

@@ -92,6 +92,8 @@ struct Shared {
     said: Interjections,
     /// The user's take-over (P7).
     take_over: TakeOver,
+    /// Source memory (`Env::definitions`): for the machine's life.
+    defs: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 /// Print an agent event, and log it for the side panel.
@@ -147,7 +149,7 @@ impl Http {
         let (jobs, job_rx) = channel::<Job>();
         let (results, result_rx) = channel::<(u8, u8, Vec<u8>)>();
         let url = url.trim_end_matches('/').to_string();
-        let shared = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default(), end: Arc::default(), busy: Arc::default(), pause: Arc::default(), said: Interjections::default(), take_over: TakeOver::default() };
+        let shared = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default(), end: Arc::default(), busy: Arc::default(), pause: Arc::default(), said: Interjections::default(), take_over: TakeOver::default(), defs: Arc::default() };
         let worker_shared = shared.clone();
         // One long-lived worker: GENERATE on the emulation thread is just a
         // channel send (spawning a thread there can be preempted for >1 ms).
@@ -380,6 +382,7 @@ impl Backend for Http {
         self.generation += 1;
         while self.rx.try_recv().is_ok() {}
         self.shared.said.drain(); // the user's words were for the session that's gone
+        self.shared.defs.lock().unwrap().clear(); // (the agent's definitions went with the globals)
         self.shared.take_over.set(false);
         self.shared.take_over.hold(false);
     }
@@ -509,6 +512,10 @@ impl Env for HttpEnv<'_> {
     fn taken_over(&self) -> bool { self.sh.take_over.wanted() }
 
     fn holding(&mut self, on: bool) { self.sh.take_over.hold(on) }
+
+    fn define(&mut self, name: &str, source: &str) { super::machine::define_in(&mut self.sh.defs.lock().unwrap(), name, source) }
+
+    fn definitions(&self) -> Vec<(String, String)> { self.sh.defs.lock().unwrap().clone() }
 
     fn trace(&mut self, t: super::machine::Trace) {
         if let Some(r) = self.log.as_mut() { r.record(&t); }
@@ -976,7 +983,7 @@ mod tests {
             model: "m".into(), params: Params::default(), max_steps: 1, listing: false, line_mode: false, dma: false, notes: String::new(), api_key: String::new(),
             reasoning: String::new(), prompt: String::new(), context: String::new(), agent: true, revise: false, palimpsest: false, user: String::new(), log_dir: None, cancel: Arc::default(), generation: 1,
         };
-        let sh = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default(), end: Arc::default(), busy: Arc::default(), pause: Arc::default(), said: Interjections::default(), take_over: TakeOver::default() };
+        let sh = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default(), end: Arc::default(), busy: Arc::default(), pause: Arc::default(), said: Interjections::default(), take_over: TakeOver::default(), defs: Arc::default() };
         let (tx, _events) = channel();
         let tx = Out { tx, generation: 1 };
         let (_verdicts, results) = channel();
@@ -984,6 +991,25 @@ mod tests {
         let t = std::time::Instant::now();
         block_once(env.settle());
         assert!(t.elapsed() < Duration::from_millis(500), "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn definitions_outlive_a_run_and_a_reset_forgets_them() {
+        let mut h = Http::new("http://127.0.0.1:9/v1", "m");
+        let job = Job {
+            model: "m".into(), params: Params::default(), max_steps: 1, listing: false, line_mode: false, dma: false, notes: String::new(), api_key: String::new(),
+            reasoning: String::new(), prompt: String::new(), context: String::new(), agent: true, revise: false, palimpsest: true, user: String::new(), log_dir: None, cancel: Arc::default(), generation: 1,
+        };
+        let (tx, _events) = channel();
+        let tx = Out { tx, generation: 1 };
+        let (_verdicts, results) = channel();
+        let sh = h.shared.clone();
+        let mut env = HttpEnv { url: "http://127.0.0.1:9/v1", job: &job, sh: &sh, tx: &tx, results: &results, log: None, late: 0 };
+        env.define("f", "def f(): pass");
+        let next = HttpEnv { url: "http://127.0.0.1:9/v1", job: &job, sh: &sh, tx: &tx, results: &results, log: None, late: 0 };
+        assert_eq!(next.definitions(), [("f".to_string(), "def f(): pass".to_string())]);
+        h.reset();
+        assert!(next.definitions().is_empty(), "a reset forgets them");
     }
 
     #[test]
@@ -1105,7 +1131,7 @@ mod tests {
             model: "m".into(), params: Params { max_tokens: Some(1), ..Params::default() }, max_steps: 1, listing: false, line_mode: false, dma: false, notes: String::new(), api_key: String::new(),
             reasoning: String::new(), prompt: String::new(), context: String::new(), agent: true, revise: false, palimpsest: false, user: String::new(), log_dir: None, cancel: Arc::default(), generation: 1,
         };
-        let sh = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default(), end: Arc::default(), busy: Arc::default(), pause: Arc::default(), said: Interjections::default(), take_over: TakeOver::default() };
+        let sh = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default(), end: Arc::default(), busy: Arc::default(), pause: Arc::default(), said: Interjections::default(), take_over: TakeOver::default(), defs: Arc::default() };
         let (tx, events) = channel();
         let tx = Out { tx, generation: 1 };
         let (_verdicts, results) = channel();

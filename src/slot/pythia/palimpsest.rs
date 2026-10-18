@@ -41,6 +41,9 @@ pub enum CodeAct {
     Retry(u16),
     /// Pause at a raise of these classes, even a caught one; none clears.
     Catch(Vec<String>),
+    /// Show the source of these of the agent's own definitions with the
+    /// next look (source memory: `Env::definitions`).
+    Source(Vec<String>),
 }
 
 #[derive(Default)]
@@ -49,12 +52,102 @@ pub struct Palimpsest {
     vision: bool,
     /// A `look` asked for the screenshot with the next observation.
     look: bool,
+    /// What a `source` asked for, for the next observation only.
+    source: Option<String>,
 }
 
 impl Palimpsest {
     pub fn new(vision: bool) -> Self {
-        Palimpsest { vision, look: false }
+        Palimpsest { vision, look: false, source: None }
     }
+}
+
+/// A top-level def or class in an exec's source: its name, its head as
+/// YOUR DEFINITIONS shows it (`f(x, y=1)`, `class C(B)`), the line its
+/// block starts on (1-based, decorators included) and the block.
+#[derive(Debug, PartialEq)]
+pub struct Def {
+    pub name: String,
+    pub head: String,
+    pub line: usize,
+    pub source: String,
+}
+
+/// The top-level defs and classes in `src`, each with its decorators and
+/// every line after it that is blank or indented. Lines inside a
+/// triple-quoted string (a program built as text) are not definitions.
+pub fn top_level_defs(src: &str) -> Vec<Def> {
+    let lines: Vec<&str> = src.lines().collect();
+    let mut out = vec![];
+    let mut in_str: Option<&str> = None;
+    let mut deco: Option<usize> = None;
+    let mut i = 0;
+    while i < lines.len() {
+        let l = lines[i];
+        let starts_here = in_str.is_none();
+        for q in ["\"\"\"", "'''"] {
+            if in_str.is_none_or(|s| s == q) && l.matches(q).count() % 2 == 1 {
+                in_str = if in_str.is_some() { None } else { Some(q) };
+            }
+        }
+        if !starts_here { i += 1; continue; }
+        if l.starts_with('@') { deco = deco.or(Some(i)); i += 1; continue; }
+        let def = l.strip_prefix("def ").map(|r| (false, r)).or_else(|| l.strip_prefix("class ").map(|r| (true, r)));
+        let Some((class, rest)) = def else { deco = None; i += 1; continue };
+        let name: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+        if name.is_empty() { deco = None; i += 1; continue; }
+        // The head: up to the colon that ends it (a one-line body after it).
+        let sig = rest.trim_end();
+        let sig = sig.find("):").map(|j| &sig[..=j]).unwrap_or_else(|| sig.trim_end_matches(':'));
+        let head = if class { format!("class {sig}") } else { sig.to_string() };
+        let start = deco.take().unwrap_or(i);
+        let mut end = i + 1;
+        while end < lines.len() && (lines[end].trim().is_empty() || lines[end].starts_with([' ', '\t'])) { end += 1; }
+        // (Trailing blank lines aren't the block's.)
+        let mut last = end;
+        while last > i + 1 && lines[last - 1].trim().is_empty() { last -= 1; }
+        out.push(Def { name, head, line: start + 1, source: lines[start..last].join("\n") });
+        i = end;
+    }
+    out
+}
+
+/// YOUR DEFINITIONS for the prompt, the latest last, at most this long.
+const DEFS_MAX: usize = 1500;
+/// What one `source` shows, at most.
+const SOURCE_MAX: usize = 3000;
+
+fn render_definitions(defs: &[(String, String)]) -> String {
+    let mut lines: Vec<String> = defs.iter().rev().map(|(name, src)| {
+        let head = top_level_defs(src).into_iter().find(|d| &d.name == name).map_or(name.clone(), |d| d.head);
+        let n = src.lines().count();
+        format!("  {head}: {n} line{}", if n == 1 { "" } else { "s" })
+    }).collect();
+    let mut total = 0;
+    let keep = lines.iter().take_while(|l| { total += l.len() + 1; total <= DEFS_MAX }).count();
+    let more = lines.len() - keep;
+    lines.truncate(keep);
+    lines.reverse();
+    let mut out = String::from("YOUR DEFINITIONS (from your execs, the latest of each; do \"source\" shows them):\n");
+    if more > 0 { out.push_str(&format!("  ({more} earlier ones not listed: source still shows them)\n")); }
+    for l in lines { out.push_str(&l); out.push('\n'); }
+    out
+}
+
+fn render_source(defs: &[(String, String)], names: &[String]) -> String {
+    let mut out = String::from("SOURCE (as you asked, this turn only):\n");
+    for n in names {
+        match defs.iter().find(|(d, _)| d == n) {
+            Some((_, src)) => out.push_str(&format!("# {n}\n{src}\n")),
+            None => out.push_str(&format!("# {n}: no definition of that name from your execs\n")),
+        }
+    }
+    if out.len() > SOURCE_MAX {
+        let cut = (0..=SOURCE_MAX).rev().find(|&i| out.is_char_boundary(i)).unwrap_or(0);
+        out.truncate(cut);
+        out.push_str("\n... (cut: ask for fewer at a time)\n");
+    }
+    out
 }
 
 impl Profile for Palimpsest {
@@ -67,6 +160,7 @@ impl Profile for Palimpsest {
         p.push_str("- NOTEBOOK:");
         p.push_str(rest);
         if self.vision { p.push_str(LOOK); }
+        p.push_str(SOURCE);
         p.push_str(PAUSES);
         p.push_str(ACTIONS);
         if cfg.revise { p.push_str(REVISE); }
@@ -82,7 +176,7 @@ impl Profile for Palimpsest {
     fn schema(&self, cfg: &Config) -> serde_json::Value {
         let mut kinds = vec!["exec", "eval", "state"];
         if self.vision { kinds.push("look"); }
-        kinds.extend(["frames", "exec_in", "eval_in", "unwind", "continue", "return", "raise", "retry", "catch", "wait", "note", "patch"]);
+        kinds.extend(["source", "frames", "exec_in", "eval_in", "unwind", "continue", "return", "raise", "retry", "catch", "wait", "note", "patch"]);
         if cfg.revise { kinds.push("revise"); }
         kinds.push("done");
         serde_json::json!({
@@ -111,6 +205,9 @@ impl Profile for Palimpsest {
             (v, why, _) => format!("(unavailable: the driver answered {v}, reason {why})"),
         };
         text.push_str(&format!("STATE (the session as it is now, from the driver; what the program wrote is quoted):\n{state}\n\n"));
+        let defs = env.definitions();
+        if !defs.is_empty() { text.push_str(&format!("{}\n", render_definitions(&defs))); }
+        if let Some(s) = self.source.take() { text.push_str(&format!("{s}\n")); }
         Ok(Observation { frame, text, blocking: None })
     }
 
@@ -131,6 +228,12 @@ impl Profile for Palimpsest {
             "eval" => Step::Act(CodeAct::Eval(nonempty(sentence.clone(), "an eval")?)),
             "state" => Step::Act(CodeAct::State),
             "look" if self.vision => Step::Act(CodeAct::Look),
+            "source" => {
+                let names: Vec<String> = lines.iter().flat_map(|l| l.split([' ', ',', '\t'])).map(str::trim)
+                    .filter(|n| !n.is_empty()).map(str::to_string).collect();
+                if names.is_empty() { return Err("source with no names: give the names of your defs or classes".into()); }
+                Step::Act(CodeAct::Source(names))
+            }
             "frames" => Step::Act(CodeAct::Frames),
             k @ ("exec_in" | "eval_in") => {
                 // The frame first, then the code (design P6, "Inspection").
@@ -174,7 +277,7 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
                 }
                 Step::Done(sentence)
             }
-            d => return Err(format!("unknown action {d:?}: use exec, eval, state,{} frames, exec_in, eval_in, unwind, continue, return, raise, retry, catch, wait, note, patch or done",
+            d => return Err(format!("unknown action {d:?}: use exec, eval, state,{} source, frames, exec_in, eval_in, unwind, continue, return, raise, retry, catch, wait, note, patch or done",
                 if self.vision { " look," } else { "" })),
         })
     }
@@ -195,6 +298,7 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
             CodeAct::Retry(n) => format!("retry {n}"),
             CodeAct::Catch(c) if c.is_empty() => "catch: clear".into(),
             CodeAct::Catch(c) => format!("catch {}", c.join(" ")),
+            CodeAct::Source(n) => format!("source {}", n.join(" ")),
         }
     }
 
@@ -223,13 +327,26 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
         Ok(Outcome::Record(match act {
             CodeAct::Exec(source) => {
                 let head = first_line(&source);
-                match env.propose(Action::Exec { frame: GLOBALS, source: source.into_bytes() }).await? {
-                    (0, value, data) => format!("exec {head}: {}", ran(env, value, data, false).await?),
+                match env.propose(Action::Exec { frame: GLOBALS, source: source.clone().into_bytes() }).await? {
+                    (0, value, data) => {
+                        let r = ran(env, value, data, false).await?;
+                        // Source memory: the defs and classes that ran (all,
+                        // or those before the line an error left the code at).
+                        let upto = if !r.raised { Some(usize::MAX) } else { r.base_line.map(usize::from) };
+                        for d in top_level_defs(&source).into_iter().filter(|d| upto.is_some_and(|u| d.line < u)) {
+                            env.define(&d.name, &d.source);
+                        }
+                        format!("exec {head}: {}", r.text)
+                    }
                     (v, why, _) => format!("exec {head}: {}", refused(v, why)),
                 }
             }
+            CodeAct::Source(names) => {
+                self.source = Some(render_source(&env.definitions(), &names));
+                format!("source {}: in SOURCE above, this turn only", names.join(" "))
+            }
             CodeAct::Eval(e) => match env.propose(Action::Eval { frame: GLOBALS, source: e.clone().into_bytes() }).await? {
-                (0, value, data) => format!("eval {e}: {}", ran(env, value, data, true).await?),
+                (0, value, data) => format!("eval {e}: {}", ran(env, value, data, true).await?.text),
                 (v, why, _) => format!("eval {e}: {}", refused(v, why)),
             },
             CodeAct::ExecIn(n, source) => {
@@ -280,7 +397,7 @@ even one a handler would catch, until this session ends"),
 /// it is unwound at once, so the result is the error with its traceback
 /// and the session is as after an unwind. A pause the agent asked for (a
 /// breakpoint(), a catch filter's) stays open for it.
-async fn ran<E: Env>(env: &mut E, mut value: u8, mut data: Vec<u8>, eval: bool) -> Result<String, String> {
+async fn ran<E: Env>(env: &mut E, mut value: u8, mut data: Vec<u8>, eval: bool) -> Result<Ran, String> {
     let mut frames = None;
     // (An unwind's run may raise afresh, in a finally: a few rounds.)
     for _ in 0..3 {
@@ -301,9 +418,21 @@ async fn ran<E: Env>(env: &mut E, mut value: u8, mut data: Vec<u8>, eval: bool) 
             _ => break,
         }
     }
-    let mut out = resumed(value, &data, eval);
-    if let Some(f) = frames { out.push_str(&traceback(&f)); }
-    Ok(out)
+    let mut text = resumed(value, &data, eval);
+    let raised = ExecResult::decode(&data).is_none_or(|r| !r.error.is_empty());
+    // Where the error left the exec's own code: its base frame's line.
+    let base_line = frames.as_ref()
+        .and_then(|f| f.frames.iter().find(|fr| fr.flags & frame_flag::BASE != 0)).map(|fr| fr.line);
+    if let Some(f) = frames { text.push_str(&traceback(&f)); }
+    Ok(Ran { text, raised, base_line })
+}
+
+/// What `ran` found: the outcome's text, whether the code raised, and the
+/// line of the exec's own code the error left it at (when its frames came).
+struct Ran {
+    text: String,
+    raised: bool,
+    base_line: Option<u16>,
 }
 
 /// The frames an uncaught error left, innermost first: at most
@@ -506,6 +635,11 @@ An exec or eval has 30 seconds: past that it is stopped with an error line. One 
 const SCREEN: &str = "- SCREEN: a screenshot, only on the turn after you asked for one with do \"look\".\n";
 const LOOK: &str = "- do \"look\": attach a screenshot to your next turn: for graphics, which STATE can't show.\n";
 
+/// Source memory (Maddy, 2026-10-18).
+const SOURCE: &str = "- do \"source\": input is names of your own top-level defs and classes (YOUR DEFINITIONS, \
+after STATE, lists those your execs ran, the latest of each, kept across sessions until the machine resets); \
+their source comes with your next turn.\n";
+
 /// Pauses (P6).
 const PAUSES: &str = "An error your exec or eval doesn't catch comes back with its traceback (its frames, innermost \
 first, each with its locals), and the session goes on as after it: nothing stays paused. Code pauses, every frame \
@@ -582,6 +716,8 @@ mod tests {
         odd_type: bool,
         /// The next STATE gets no answer in time.
         hang_state: bool,
+        /// The host's source memory.
+        defs: Vec<(String, String)>,
     }
 
     /// A pause the agent asked for (catch ZeroDivisionError): an uncaught
@@ -645,14 +781,19 @@ mod tests {
                         self.hang_state = true;
                         return Ok((0, 0, r("", "", "")));
                     }
-                    if let Some(msg) = s.strip_prefix("boom(").and_then(|m| m.strip_suffix(")")) {
+                    if let Some(at) = s.split('\n').position(|l| l.starts_with("boom(")) {
                         // An error the agent's code doesn't catch: a type (a)
-                        // pause, with more frames and locals than are shown.
+                        // pause, with more frames and locals than are shown;
+                        // its base frame at boom()'s line.
+                        let rest = s.split('\n').skip(at).collect::<Vec<_>>().join("\n");
+                        let inner = &rest["boom(".len()..];
+                        let msg = &inner[..inner.find(')').unwrap_or(inner.len())];
                         let msg = if msg.is_empty() { "division by zero" } else { msg };
                         let mut f = FramesResult { trigger: trigger::AGENT, message: msg.as_bytes().to_vec(), ..zero_division() };
                         f.frames[0].locals = (0..10).map(|i| (format!("v{i}").into_bytes(), b"int".to_vec(), i.to_string().into_bytes())).collect();
                         f.frames[0].total = 12;
-                        let base = f.frames.pop().unwrap();
+                        let mut base = f.frames.pop().unwrap();
+                        base.line = at as u16 + 1;
                         for n in 1..6 { f.frames.push(PauseFrame { function: format!("g{n}").into_bytes(), line: n, flags: 0, total: 0, locals: vec![] }); }
                         f.frames.push(base);
                         f.total = 9;
@@ -776,6 +917,8 @@ mod tests {
         async fn settle(&mut self) { self.settles += 1; }
         async fn look(&mut self) -> (Option<Frame>, u8) { self.looks += 1; (Some((vec![0; 4], 2, 2)), 0) }
         async fn sleep(&mut self, _d: Duration) {}
+        fn define(&mut self, name: &str, source: &str) { crate::slot::pythia::machine::define_in(&mut self.defs, name, source) }
+        fn definitions(&self) -> Vec<(String, String)> { self.defs.clone() }
     }
 
     fn reply(d: &str, input: &[&str]) -> String {
@@ -814,6 +957,61 @@ mod tests {
         let state = &p[p.find("STATE (").unwrap()..p.find("HISTORY").unwrap()];
         assert_eq!(state.matches("mode:").count(), 1, "only inside the quoted output: {state}");
         assert!(p.contains("Text page:\n  \">>> \""), "{p}");
+    }
+
+    #[test]
+    fn top_level_defs_and_classes_are_found_with_their_blocks() {
+        let src = "import iigs\n@deco\ndef add(a, b=1):\n    return a + b\n\n    # still add\nclass Box(object):\n    def m(self):\n        pass\nx = 1\n\
+S = \"\"\"\ndef fake():\n    pass\n\"\"\"\ndef last(): return 0";
+        let d = top_level_defs(src);
+        let names: Vec<_> = d.iter().map(|d| (d.name.as_str(), d.head.as_str(), d.line)).collect();
+        assert_eq!(names, [("add", "add(a, b=1)", 2), ("Box", "class Box(object)", 7), ("last", "last()", 15)]);
+        assert_eq!(d[0].source, "@deco\ndef add(a, b=1):\n    return a + b\n\n    # still add");
+        assert_eq!(d[1].source, "class Box(object):\n    def m(self):\n        pass");
+        assert_eq!(d[2].source, "def last(): return 0");
+    }
+
+    #[test]
+    fn the_agents_definitions_are_listed_and_source_shows_them() {
+        // Maddy, 2026-10-18: source memory.
+        let (_, env) = session(&[
+            reply("exec", &["def add(a, b=1):", "    return a + b", "class Box(object):", "    pass", "y = 2"]),
+            reply("source", &["add", "nope"]),
+            reply("exec", &["def add(a):", "    return a", "z = 3"]),
+            reply("done", &["They are kept."]),
+        ]);
+        let a = &env.asked;
+        assert!(a[1].contains(concat!("YOUR DEFINITIONS (from your execs, the latest of each; do \"source\" shows them):\n",
+            "  add(a, b=1): 2 lines\n  class Box(object): 2 lines\n")), "{}", a[1]);
+        assert!(a[2].contains("source add nope: in SOURCE above, this turn only"), "{}", a[2]);
+        assert!(a[2].contains(concat!("SOURCE (as you asked, this turn only):\n# add\ndef add(a, b=1):\n    return a + b\n",
+            "# nope: no definition of that name from your execs\n")), "{}", a[2]);
+        assert!(!a[3].contains("SOURCE (as you asked"), "once: {}", a[3]);
+        assert!(a[3].contains("  class Box(object): 2 lines\n  add(a): 2 lines\n"), "the latest wins: {}", a[3]);
+        let p = Palimpsest::new(false);
+        assert!(p.schema(&Config::default())["properties"]["do"]["enum"].as_array().unwrap().contains(&serde_json::json!("source")));
+        assert!(p.system_prompt(&Config::default()).contains("do \"source\""));
+    }
+
+    #[test]
+    fn definitions_outlive_the_run_that_made_them() {
+        // The host keeps them (Env::definitions): the next run sees them.
+        let mut env = Driver { replies: [reply("exec", &["def f():", "    return 1", "ok = 1"]), reply("done", &["It is defined."])].into_iter().collect(), ..Driver::default() };
+        let mut m = Machine::new(Config { goal: "define".into(), max_steps: 4, max_tokens: Some(100), ..Config::default() });
+        assert_eq!(block_once(m.run(&mut env, &mut Palimpsest::new(false))), Ok(()));
+        env.replies = [reply("done", &["It was there."])].into_iter().collect();
+        let mut m = Machine::new(Config { goal: "look".into(), max_steps: 4, max_tokens: Some(100), ..Config::default() });
+        assert_eq!(block_once(m.run(&mut env, &mut Palimpsest::new(false))), Ok(()));
+        assert!(env.asked.last().unwrap().contains("  f(): 2 lines"), "{}", env.asked.last().unwrap());
+    }
+
+    #[test]
+    fn an_error_keeps_only_the_definitions_made_before_it() {
+        // boom() raises at <module>, line 1 of its exec (its traceback's
+        // base frame): a def after that line never ran.
+        let (_, env) = session(&[reply("exec", &["def a():", "    pass", "boom()", "def b():", "    pass"]), reply("done", &["Only a."])]);
+        assert!(env.asked[1].contains("  a(): 2 lines\n"), "{}", env.asked[1]);
+        assert!(!env.asked[1].contains("  b(): 2 lines"), "{}", env.asked[1]);
     }
 
     #[test]
@@ -932,7 +1130,7 @@ or be stuck waiting for input; look, take state or wait"), "{}", env.asked[1]);
         assert!(p.parse(&reply("click", &["100 100"]), &cfg).is_err());
         assert!(p.parse(&reply("done", &["x"]), &cfg).is_err());
         let kinds = p.schema(&cfg)["properties"]["do"]["enum"].clone();
-        assert_eq!(kinds, serde_json::json!(["exec", "eval", "state", "look", "frames", "exec_in", "eval_in", "unwind", "continue", "return", "raise", "retry", "catch", "wait", "note", "patch", "done"]));
+        assert_eq!(kinds, serde_json::json!(["exec", "eval", "state", "look", "source", "frames", "exec_in", "eval_in", "unwind", "continue", "return", "raise", "retry", "catch", "wait", "note", "patch", "done"]));
         let sys = p.system_prompt(&cfg);
         assert!(sys.contains("31 bits") && sys.contains("no floats") && sys.contains("peek(address)"), "{sys}");
     }
