@@ -2581,13 +2581,17 @@ mod tests {
 
     /// threadsnake-graphics U1-C2: the drawing natives sample the frame
     /// clock by work done, not a row (or a line, or 256 bytes) at a time,
-    /// and the samples stay well under a frame (~37,000 cycles) apart, as
-    /// #69 asks: at most 12,000 cycles from the native's entry, between
-    /// samples (ig_gsync's and ig_gtick_l's), and to its end (ig_none), on
-    /// the dearest draws in both modes. A row costs at most ~1,300.
+    /// and the samples stay under one blank (~70 lines, ~9,900 cycles)
+    /// apart, so no blank falls between two (#69; reviewer #25): from the
+    /// native's entry, between samples (ig_gsync's and ig_gtick_l's), and
+    /// to its end (ig_none, or a sprite's compile's sp_made), on the
+    /// dearest draws in both modes: fills, rect, line, clear, shr, hgr, a
+    /// compiled sprite's draw and compile, blit plain and keyed (its first
+    /// keyed call, so its tables are made), copy up and down.
     #[test]
     fn iigs_draws_sample_the_clock_by_work_well_under_a_frame_apart() {
         let (tick, sync, done, made) = (sym("ig_gtick_l"), sym("ig_gsync"), sym("ig_none"), sym("sp_made"));
+        let mut bad = Vec::new();
         for (mode, draw, native, most) in [
             ("iigs.shr(320)", "iigs.fill(0, 0, 319, 199, 3)", "igb_fill", 70),
             ("iigs.shr(640)", "iigs.fill(0, 0, 639, 199, 3)", "igb_fill", 70),
@@ -2600,7 +2604,14 @@ mod tests {
             ("iigs.shr(320)", "iigs.shr(640)", "igb_shr", 40),
             ("iigs.shr(320)", "iigs.hgr()", "igb_hgr", 40),
             ("iigs.shr(320); s = iigs.sprite(160, 60, 'ab' * 2400, 1)", "iigs.draw(s, 0, 0)", "sp_draw", 40),
-            ("iigs.shr(320); d = 'a\\x01' * 2400", "s = iigs.sprite(160, 60, d, 1)", "sp_sprite", 1000),
+            ("iigs.shr(320); d = 'a\\x01' * 2400", "s = iigs.sprite(160, 60, d, 1)", "sp_sprite", 1500),
+            ("iigs.shr(320); b = bytearray(32000)", "iigs.blit(0, 0, 320, 200, b)", "bl_blit", 100),
+            ("iigs.shr(320); b = bytearray(range(256)) * 125", "iigs.blit(0, 0, 320, 200, b, 5)", "bl_blit", 400),
+            ("iigs.shr(640); b = bytearray(range(256)) * 125", "iigs.blit(0, 0, 640, 200, b, 1)", "bl_blit", 400),
+            ("iigs.shr(320); m = bytearray(range(160)) * 20; s = iigs.sprite(320, 20, m, mask=m)", "iigs.draw(s, -2, 0)", "sp_draw", 200),
+            ("iigs.shr(320)", "iigs.copy(0, 8, 319, 199, 0, -8)", "sc_copy", 100),
+            ("iigs.shr(320)", "iigs.copy(0, 0, 319, 191, 0, 8)", "sc_copy", 100),
+            ("iigs.shr(640)", "iigs.copy(0, 0, 639, 191, 0, 8)", "sc_copy", 100),
         ] {
             let mut r = crate::threadsnake::Repl::boot().unwrap();
             assert_eq!(r.exec(&format!("import iigs; {mode}"), 600).unwrap().text, "");
@@ -2620,9 +2631,10 @@ mod tests {
             assert_eq!(o.text, "", "{draw}");
             assert!(ended, "{draw}: never reached ig_none");
             eprintln!("{mode}; {draw}: {ticks} ticks, the widest gap {gap} cycles");
-            assert!(gap <= 12_000, "{draw}: samples {gap} cycles apart");
-            assert!(ticks <= most, "{draw}: {ticks} ticks, over {most}");
+            if gap > 9_900 { bad.push(format!("{draw}: samples {gap} cycles apart, a blank's length (~9,900) or more")); }
+            if ticks > most { bad.push(format!("{draw}: {ticks} ticks, over {most}")); }
         }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 
     /// T6b U3b (#24, #25): ig_args clears its keyword list after each use,

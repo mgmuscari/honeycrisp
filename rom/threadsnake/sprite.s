@@ -321,7 +321,7 @@ sp_data2:
 @ok:    jmp bl_data
 
 ; sp_dn bytes from p1 into the sprite p0 at A (its bank's offset), by
-; MVN through ba_stub, 512 at a time, the clock ticked between.
+; MVN through ba_stub, 256 at a time, the clock ticked between.
 ; Entry A16 I16; exit A16 I16. A, X, Y, t2, t3 clobbered.
 sp_snap:
         sta t3+2                ; t3+2: to
@@ -341,9 +341,9 @@ sp_snap:
         sta t3                  ; t3: from
 @part:  lda t2
         beq @x
-        cmp #512
+        cmp #256
         bcc @n
-        lda #512
+        lda #256
 @n:     pha
         ldx t3
         ldy t3+2
@@ -365,7 +365,7 @@ sp_snap:
         sbc 1,s
         sta t2
         pla
-        lda #15                 ; (512 bytes: ~3,600 cycles)
+        lda #8                  ; (256 bytes: ~1,800 cycles)
         jsr ig_work
         bra @part
 @x:     rts
@@ -429,7 +429,7 @@ sp_gen:
         sta f:sp_v
         ply
         jsr sp_pair
-        lda #6                  ; (this compile's own clock: a pair costs
+        lda #8                  ; (this compile's own clock: a pair costs
         jsr ig_work             ; up to ~1,400 cycles to make)
         iny
         iny
@@ -762,18 +762,19 @@ sp_dspec: .word 3, 3, 0
 ; blit's rows (bl_dp, bl_nx: clipped by bl_clip, in line y's mode) for a
 ; sprite with a mask sp_mk bytes after its data: the screen's bits kept
 ; where the mask's pixel is 0 (bl_keep for key 0), the data's elsewhere.
-; Entry A16 I16; exit A16 I16. A, X, Y, t3, mp clobbered.
+; Entry A16 I16; exit A16 I16. A, X, Y, p0, mp clobbered.
 sp_mloop:
         lda #$0000              ; key 0's tables, in this line's mode
         sta f:bl_key
         jsr bl_tables
         jsr bl_dp
-@row:   lda p1                  ; t3: the mask's row
+        jsr bl_rowtick          ; (blit's clock for byte-at-a-time rows)
+@row:   lda p1                  ; p0: the mask's row
         clc
         adc f:sp_mk
-        sta t3
+        sta p0
         lda p1+2
-        sta t3+2
+        sta p0+2
         phb
         pea (^bl_keep) * $0101
         plb
@@ -781,7 +782,7 @@ sp_mloop:
         lda #$0000              ; (B = 0: tax takes the byte alone)
         tay
         M8
-@b:     lda [t3],y
+@b:     lda [p0],y
         tax
         lda a:bl_keep & $FFFF,x
         sta mp
@@ -793,7 +794,11 @@ sp_mloop:
         ora mp+1
         sta [p2],y
         iny
-        cpy m1
+        tya                     ; (and inside a row every 32 bytes: ~70
+        and #$1F                ; cycles a byte here, so a 160-byte row
+        bne @n                  ; is more than a blank)
+        jsr ig_dtick
+@n:     cpy m1
         bne @b
         M16
         plb
