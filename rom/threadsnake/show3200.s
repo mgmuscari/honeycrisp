@@ -324,7 +324,8 @@ s3_line:
 ; Carry set when a key ends it: one in the keyboard or the type-ahead
 ; queue, taken; a Ctrl-C is left where it is for vm_poll.
 ; Entry A16 I16; exit A16 I16. A, m0 clobbered.
-s3_key: M8
+s3_key:
+        M8
         lda f:kbd
         bpl @q
         and #$7F
