@@ -48,12 +48,18 @@ bi_table:
         .word bi_fw & $FFFF             ; (modules.s, T7b U8)
         .word bi_save & $FFFF           ; (modules.s, T7b U9)
         .word bxv_dir & $FFFF, bxv_help & $FFFF, bxv_locals & $FFFF, bxv_sig & $FFFF ; (pause.s)
+        .word bi_hex & $FFFF, bi_bin & $FFFF, bi_oct & $FFFF ; (numfmt.s, $FF: modules.s THUNKs)
+        .word bi_bytearray & $FFFF      ; (bytearray.s, $FD: a modules.s THUNK)
         .word bi_text & $FFFF, bi_shr & $FFFF, bi_palette & $FFFF ; (the iigs module, T6b:
         .word bi_scb & $FFFF, bi_clear & $FFFF                    ; modules.s, iigs.s)
         .word bi_plot & $FFFF, bi_pixel & $FFFF, bi_line & $FFFF, bi_rect & $FFFF, bi_fill & $FFFF
         .word bi_hgr & $FFFF, bi_hplot & $FFFF, bi_hline & $FFFF, bi_mouse & $FFFF, bi_tone & $FFFF
         .word bi_note & $FFFF, bi_instr & $FFFF, bi_wavetab & $FFFF, bi_stop & $FFFF
         .word bi_play & $FFFF, bi_playing & $FFFF
+        .word bi_vbl & $FFFF, bi_ticks & $FFFF ; (threadsnake-graphics U6)
+        .word bi_blit & $FFFF, bi_copy & $FFFF ; (graphics U5, U6: blit.s)
+        .word bi_sprite & $FFFF, bi_draw & $FFFF ; (graphics U8: sprite.s)
+        .word bi_show3200 & $FFFF       ; (graphics U9: show3200.s)
         .assert * - bi_table = BI_END * 2, "a builtin without a routine"
 ; Per builtin: 1 when it takes keyword arguments (methods.s kw_get).
 bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
@@ -80,11 +86,17 @@ bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
         .byte 0                 ; <fw>
         .byte 0                 ; save
         .byte 0, 0, 0, 0        ; dir, help, locals, <sig>
+        .byte 0, 0, 0           ; hex, bin, oct
+        .byte 0                 ; bytearray
         .byte 0, 1, 0, 0, 0     ; <text>, <shr> (mode=, clear=), <palette>, <scb>, <clear>
         .byte 0, 0, 0, 0, 0     ; <plot> .. <fill>
         .byte 0, 0, 0, 0, 0     ; <hgr>, <hplot>, <hline>, <mouse>, <tone>
         .byte 1, 1, 0, 1        ; <note> (frames=), <instrument> (wave=, vol=), <wavetable>, <stop> (v=)
         .byte 1, 1              ; <play> (v=, loop=), <playing> (v=)
+        .byte 0, 0              ; <vbl>, <ticks>
+        .byte 1, 0              ; <blit> (key=), <copy>
+        .byte 1, 0              ; <sprite> (key=), <draw>
+        .byte 1                 ; <show3200> (frames=)
         .assert * - bi_kwok = BI_END, "a builtin without its keyword flag"
 
 
@@ -357,7 +369,11 @@ bi_peek:
         lda bi_argc
         cmp #1
         beq @one
-        sta err_n
+        cmp #2                  ; peek(address, n): a bytearray (graphics
+        bne @nargs              ; U4: bytearray.s)
+        jsl bk_peek_l
+        rts
+@nargs: sta err_n
         ldx #ec_peekargs & $FFFF
         jmp ts_raise_fc
 @one:   jsr bi_arg0
@@ -380,7 +396,14 @@ bi_poke:
         sta err_n
         ldx #ec_pokeargs & $FFFF
         jmp ts_raise_fc
-@two:   jsr bi_arg0
+@two:   ldy #4                  ; an int: the byte, at once
+        lda [bi_args],y
+        lsr a
+        bcs @byte
+        jsl bk_poke_l           ; poke(address, data): its bytes (graphics
+        bcc @byte               ; U4: bytearray.s)
+        rts
+@byte:  jsr bi_arg0
         jsr bi_address
         ldy #4                  ; the byte
         lda [bi_args],y
@@ -808,6 +831,8 @@ ty_tcells:
         .word C_BUILTIN+4*BI_SUPER
         .word 0                                     ; (a descriptor: its kind's)
         .word C_TYPEX+4*TX_MODULE                   ; a module (T6a U2)
+        .word C_BUILTIN+4*BI_BYTEARRAY              ; (graphics U2)
+        .word C_TYPEX+4*TX_SPRITE                   ; a sprite (graphics U8)
         .assert * - ty_tcells = TY_N * 2, "a heap type without its type cell"
 ; Per iterator kind: its type cell (enumerate, zip and reversed are
 ; builtins).
@@ -820,7 +845,7 @@ it_tcell:
         .word C_BUILTIN+4*BI_REVERSED, C_TYPEX+4*(TX_ITER+IT_REVLIST)
         .word C_TYPEX+4*(TX_ITER+IT_RDICT), C_TYPEX+4*(TX_ITER+IT_RDVALUES)
         .word C_TYPEX+4*(TX_ITER+IT_RDITEMS), C_TYPEX+4*(TX_ITER+IT_GEN)
-        .word C_TYPEX+4*(TX_ITER+IT_INST)
+        .word C_TYPEX+4*(TX_ITER+IT_INST), C_TYPEX+4*(TX_ITER+IT_BYTES)
         .assert * - it_tcell = IT_N * 2, "an iterator kind without its type cell"
 
 ; The other types (C_TYPEX + 4k): their names.
@@ -834,7 +859,8 @@ TX_ITER    = 8              ; + the iterator's kind
 TX_METHOD  = TX_ITER + IT_N ; a bound method of a Python function (T4)
 TX_NOTIMPL = TX_METHOD + 1  ; NotImplementedType (T4 U7)
 TX_MODULE  = TX_NOTIMPL + 1 ; module (T6a U2)
-TX_N       = TX_MODULE + 1
+TX_SPRITE  = TX_MODULE + 1 ; sprite (graphics U8)
+TX_N       = TX_SPRITE + 1
 ; Name of type cell C_TYPEX + 4A.
 ; Entry A16 I16; exit A16 I16. X = the name ($FE). A clobbered.
 tx_name:
@@ -846,6 +872,9 @@ tx_name:
         beq @x
         ldx #ty_module & $FFFF
         cmp #TX_MODULE
+        beq @x
+        ldx #ty_sprite & $FFFF
+        cmp #TX_SPRITE
         beq @x
         cmp #TX_ITER
         bcs @it
@@ -1085,11 +1114,17 @@ is_types:
         .byte 0                 ; <fw>
         .byte 0                 ; save
         .byte 0, 0, 0, 0        ; dir, help, locals, <sig>
+        .byte 0, 0, 0           ; hex, bin, oct
+        .byte TY_BYTES          ; bytearray
         .byte 0, 0, 0, 0, 0     ; <text> .. <clear>
         .byte 0, 0, 0, 0, 0     ; <plot> .. <fill>
         .byte 0, 0, 0, 0, 0     ; <hgr> .. <tone>
         .byte 0, 0, 0, 0        ; <note> .. <stop>
         .byte 0, 0              ; <play>, <playing>
+        .byte 0, 0              ; <vbl>, <ticks>
+        .byte 0, 0              ; <blit>, <copy>
+        .byte 0, 0              ; <sprite>, <draw>
+        .byte 0                 ; <show3200>
         .assert * - is_types = BI_END, "a builtin without its isinstance type"
 
 ; repr(x): a new str of what printing x's repr prints. restartable, as

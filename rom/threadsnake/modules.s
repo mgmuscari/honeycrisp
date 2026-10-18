@@ -399,13 +399,20 @@ gll_line:
         asl a
         asl a
         tax
-        .assert GLL_SIZE = 16, "gll_line's arithmetic"
+        .assert GLL_SIZE = 16, "gll_line's (and gll_get's) arithmetic"
         rts
 
 ; Carry set when (err_name, t3)'s line is good: p2 = where its value is.
 ; Entry A16 I16; exit A16 I16. A, X clobbered.
 gll_get:
-        jsr gll_line
+        lda err_name            ; (gll_line, inline: every attribute
+        eor t3                  ; call's path)
+        and #GLL_N-1
+        asl a
+        asl a
+        asl a
+        asl a
+        tax
         lda f:gll+GL_NAME,x
         cmp err_name
         bne @no
@@ -907,13 +914,31 @@ md_use_pre:
 ; r0 = attribute err_name of the module t0 (= err_a): its dict's;
 ; AttributeError: module 'x' has no attribute 'y' otherwise.
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+; Found through the name lines first (U3c's, keyed by (name, dict) and
+; gl_epoch; threadsnake-graphics U1-A): the module's dict is HT_MODNS, so
+; a key added or removed moves the epoch, and a value written in place is
+; read where it is. A dict made a module's at a freed one's address moves
+; it too (md_flag). A line holding a builtin (a LOAD_GLOBAL's, bank ^gll)
+; is no attribute: the dict is asked.
 mo_getattr:
         jsr mo_dict
-        lda err_name
+        jsr gll_get
+        bcc @find
+        lda p2+2
+        cmp #^gll
+        bne @val
+@find:  lda err_name
         jsr gl_key
-        jsr gl_find
-        bcs @x
-        lda err_a               ; (its name, for the message)
+        jsr gl_findat
+        bcc @no
+        jsr gll_put
+@val:   lda [p2]
+        sta r0
+        ldy #2
+        lda [p2],y
+        sta r0+2
+        rts
+@no:    lda err_a               ; (its name, for the message)
         sta p2
         lda err_a+2
         sta p2+2
@@ -926,7 +951,6 @@ mo_getattr:
         sta err_b+2
         ldx #e_modattr & $FFFF
         jmp ts_raise
-@x:     rts
 
 ; t3 = the dict of the module t0.
 ; Entry A16 I16; exit A16 I16. A, Y clobbered.
@@ -2926,10 +2950,28 @@ ig_textmode:
         THUNK bi_stop, igb_stop_l
         THUNK bi_play, igb_play_l
         THUNK bi_playing, igb_playing_l
+        THUNK bi_vbl, igb_vbl_l
+        THUNK bi_ticks, igb_ticks_l
+        THUNK bi_blit, bl_blit_l        ; (blit.s, graphics U5)
+        THUNK bi_copy, sc_copy_l        ; (blit.s, graphics U6)
+        THUNK bi_sprite, sp_sprite_l    ; (sprite.s, graphics U8)
+        THUNK bi_draw, sp_draw_l
+        THUNK bi_show3200, s3_show_l    ; (show3200.s, graphics U9)
+        THUNK bi_hex, nf_hex_l          ; (numfmt.s, graphics U0)
+        THUNK bi_bin, nf_bin_l
+        THUNK bi_oct, nf_oct_l
+        THUNK bi_bytearray, ba_new_l    ; (bytearray.s, graphics U2)
+        THUNK bam_append, ba_append_l   ; (its methods: U3)
+        THUNK bam_extend, ba_extend_l
+        THUNK bam_pop, ba_pop_l
+        THUNK bam_clear, ba_clear_l
+        THUNK bam_copy, ba_copy_l
 ig_kwplay: .word MT_FIRST+J_V, MT_FIRST+J_LOOP, 0
 ig_kwnote: .word MT_FIRST+J_FRAMES, 0
 ig_kwstop: .word MT_FIRST+J_V, 0     ; stop's and playing's (#79)
 ig_kwinstr: .word MT_FIRST+J_WAVE, MT_FIRST+J_VOL, 0
 ig_kwshr: .word MT_FIRST+J_MODE, MT_FIRST+J_CLEAR, 0
 ig_kwnone: .word 0
+ig_kwblit: .word MT_FIRST+J_KEY, 0  ; (blit's: graphics U5)
+ig_kwsprite: .word MT_FIRST+J_KEY, MT_FIRST+J_MASK, 0 ; (sprite's: graphics U8)
 

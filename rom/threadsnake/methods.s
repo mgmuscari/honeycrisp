@@ -103,6 +103,7 @@ J_WAVE     = 81
 J_VOL      = 82
 J_V        = 83             ; iigs.play's (U6b)
 J_LOOP     = 84
+J_MASK     = 85             ; iigs.sprite's (graphics U8)
 J_FORMAT   = 78             ; str.format (T5 U3): named "format", the builtin's
                             ; name, which mt_find and mu_name map to it
 ; type rows
@@ -114,6 +115,7 @@ MR_SET     = 4
 MR_FROZENSET = 5
 MR_RANGE   = 6
 MR_GEN     = 7
+MR_BYTES   = 8              ; (graphics U3: bytearray.s)
 MK_KW      = $80            ; (mt_tab: the method takes keyword arguments)
 MK_GEN     = $40            ; (mt_tab: it takes iterables; a generator among
                             ; them sends the call to prelude.s's <via>)
@@ -123,17 +125,22 @@ MK_ROW     = $3F
 mr_names: .word ty_list & $FFFF, ty_tuple & $FFFF, ty_str & $FFFF
         .word ty_dict & $FFFF, ty_set & $FFFF, ty_frozenset & $FFFF
         .word ty_range & $FFFF, ty_generator & $FFFF
+        .word ty_bytes & $FFFF
         .assert * - mr_names = MR_ROWS * 2, "a method row without a name"
 ; Per builtin: the row of the type it is, or $FF (str.lower, dict.get).
 bi_mrow: .byte $FF, $FF, MR_STR, $FF, $FF, $FF, $FF, MR_RANGE, MR_LIST
         .byte MR_TUPLE, $FF, MR_DICT, MR_SET, MR_FROZENSET
-        .res BI_END - 14, $FF
+        .res BI_BYTEARRAY - 14, $FF
+        .byte MR_BYTES
+        .res BI_END - BI_BYTEARRAY - 1, $FF
         .assert * - bi_mrow = BI_END, "a builtin without its method row"
 
 ; Per heap type: its row, or $FF.
 ty_mrow: .byte $FF, MR_STR, $FF, $FF, $FF, MR_RANGE, $FF, MR_LIST, $FF
         .byte MR_TUPLE, $FF, MR_DICT, MR_SET, MR_FROZENSET, $FF, $FF, $FF, $FF
         .byte MR_GEN, $FF, $FF, $FF, $FF, $FF, $FF
+        .byte MR_BYTES          ; TY_BYTES
+        .byte $FF               ; TY_SPRITE
         .assert * - ty_mrow = TY_N, "a heap type without a method row"
 
 ; The methods: type row (| MK_KW), name j, routine.
@@ -307,6 +314,16 @@ mt_tab: .byte MR_LIST, J_APPEND
         .word gmv_throw & $FFFF
         .byte MR_STR|MK_KW, J_FORMAT
         .word sxv_format & $FFFF
+        .byte MR_BYTES, J_APPEND        ; (graphics U3: bytearray.s, by
+        .word bam_append & $FFFF        ; modules.s's THUNKs)
+        .byte MR_BYTES|MK_GEN, J_EXTEND
+        .word bam_extend & $FFFF
+        .byte MR_BYTES, J_POP
+        .word bam_pop & $FFFF
+        .byte MR_BYTES, J_CLEAR
+        .word bam_clear & $FFFF
+        .byte MR_BYTES, J_COPY
+        .word bam_copy & $FFFF
 mt_tab_end:
 MT_K       = (mt_tab_end - mt_tab) / 4
         .assert C_METHOD + 4*MT_K <= C_TYPEX, "a method's cell among the types' (#7)"
@@ -352,8 +369,8 @@ mt_init:
 
 ; Where each row starts in mt_grid: row * MT_NAMES.
 mr_base: .word 0, MT_NAMES, 2*MT_NAMES, 3*MT_NAMES, 4*MT_NAMES, 5*MT_NAMES
-        .word 6*MT_NAMES, 7*MT_NAMES
-        .assert MR_ROWS = 8, "mr_base has a word per row"
+        .word 6*MT_NAMES, 7*MT_NAMES, 8*MT_NAMES
+        .assert MR_ROWS = 9, "mr_base has a word per row"
 
 ; A = entry k's routine; X = its row byte (row | MK_KW). k in A.
 ; Entry A16 I16; exit A16 I16. Y clobbered.
@@ -441,12 +458,72 @@ op_load_attr:
         jmp vm_push_r0_3
 
 ; [x] -> [method x] for x.name(...), or [x.name 0] when name is not a
-; method of x (CALL_METHOD then calls that, without x).
+; method of x (CALL_METHOD then calls that, without x). A module first:
+; it has no method row (mt_find's 0), its attribute is its dict's, and
+; no property is met (tc_fn stays clear): iigs.plot's path (U1-A).
 op_load_method:
         jsr vm_peek_t0
         ldy #1
         lda [vm_ip],y
         sta err_name
+        lda t0+2                ; (ts_type, inline: a heap object's type)
+        beq @nmod
+        lda t0
+        bit #$0003
+        bne @nmod
+        lda [t0]
+        and #$00FF
+        cmp #TY_MODULE
+        bne @nmod
+        ldy #MO_DICT            ; its dict's line (mo_getattr's first
+        lda [t0],y              ; step, inline): its value, or a miss
+        sta t3
+        iny
+        iny
+        lda [t0],y
+        sta t3+2
+        jsr gll_get
+        bcc @mmiss
+        lda p2+2
+        cmp #^gll               ; (a builtin's line: no attribute)
+        beq @mmiss
+        lda [p2]
+        sta r0
+        ldy #2
+        lda [p2],y
+        sta r0+2
+        bra @mput
+@mmiss: lda t0
+        sta err_a
+        lda t0+2
+        sta err_a+2
+        jsr mo_getattr
+@mput:  lda vm_sp               ; [x] -> [f 0]: f over x, a 0 on top
+        sec
+        sbc #4
+        sta p2
+        lda vm_sp+2
+        sta p2+2
+        lda r0
+        sta [p2]
+        ldy #2
+        lda r0+2
+        sta [p2],y
+        lda #$0000
+        ldy #4
+        sta [p2],y
+        ldy #6
+        sta [p2],y
+        lda vm_sp
+        clc
+        adc #4
+        sta vm_sp
+        lda vm_ip
+        clc
+        adc #3
+        sta vm_ip
+        jmp vm_next
+@nmod:  lda err_name              ; (mt_find's A)
         jsr mt_find
         beq @data
         dec a
@@ -1263,7 +1340,7 @@ mc_self:
         ldy #1
         lda [vm_ip],y
         and #$00FF
-        pha                     ; the values
+        sta t2                  ; the values
         inc a                   ; p2 = the self slot
         asl a
         asl a
@@ -1279,34 +1356,35 @@ mc_self:
         bne @self
         lda #$0001              ; (no method's record can run it again:
         sta f:mc_null           ; dunders.s dn_redirect, #51.2)
-        ldy #4                  ; none: the values move down over it
-@mv:    tya
+        ldx t2                  ; none: the values move down over it, a
+        beq @moved              ; cell a pass from p1 = the first to p2
+                                ; (U1-B: ~40 cycles a cell, not ~100)
+        lda p2
         clc
-        adc p2
-        cmp vm_sp
-        beq @moved
-        lda [p2],y
-        dey
-        dey
-        dey
-        dey
+        adc #4
+        sta p1
+        lda p2+2
+        sta p1+2
+        ldy #0
+@mv:    lda [p1],y
         sta [p2],y
         iny
         iny
+        lda [p1],y
+        sta [p2],y
         iny
         iny
-        iny
-        iny
-        bra @mv
+        dex
+        bne @mv
 @moved: lda vm_sp
         sec
         sbc #4
         sta vm_sp
-        pla
+        lda t2
         bra @go
 @self:  lda #$0000
         sta f:mc_null
-        pla
+        lda t2
         inc a
 @go:    sec
         sbc f:bi_kwc

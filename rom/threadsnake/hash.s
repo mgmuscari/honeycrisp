@@ -97,6 +97,8 @@ ts_hash:
         jmp sl_hash
 @nsl:   cmp #TY_LIST
         beq @no
+        cmp #TY_BYTES
+        beq @no
         cmp #TY_DICT
         beq @no
         cmp #TY_SET

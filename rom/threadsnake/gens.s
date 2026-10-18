@@ -716,11 +716,17 @@ bi_genpl:
         .byte 0                                                     ; <fw>
         .byte 0                                                     ; save
         .byte 0, 0, 0, 0                                            ; dir, help, locals, <sig>
+        .byte 0, 0, 0                                               ; hex, bin, oct
+        .byte PL_VIA                                                ; bytearray
         .byte 0, 0, 0, 0, 0                                         ; <text> .. <clear>
         .byte 0, 0, 0, 0, 0                                         ; <plot> .. <fill>
         .byte 0, 0, 0, 0, 0                                         ; <hgr> .. <tone>
         .byte 0, 0, 0, 0                                            ; <note> .. <stop>
         .byte 0, 0                                                  ; <play>, <playing>
+        .byte 0, 0                                                  ; <vbl>, <ticks>
+        .byte 0, 0                                                  ; <blit>, <copy>
+        .byte 0, 0                                                  ; <sprite>, <draw>
+        .byte 0                                                     ; <show3200>
         .assert * - bi_genpl = BI_END, "a builtin without its generator entry"
         .assert BI_ZIP = 18 && BI_FROMKEYS = 39, "bi_genpl's order"
 

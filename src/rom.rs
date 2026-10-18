@@ -56,11 +56,16 @@ rom_files!(
     "threadsnake/fstrings.s",
     "threadsnake/prelude.s",
     "threadsnake/helptext.s",
+    "threadsnake/bytearray.s",
+    "threadsnake/show3200.s",
     // bank $FF, below Palimpsest
     "threadsnake/prodos.s",
     "threadsnake/iigs.s",
+    "threadsnake/blit.s",
+    "threadsnake/sprite.s",
     "threadsnake/sony.s",
     "threadsnake/pdwrite.s",
+    "threadsnake/numfmt.s",
     "threadsnake/verify.s",
     "threadsnake/cache.s",
 );
@@ -256,7 +261,7 @@ mod tests {
         let objs = include_str!("../rom/threadsnake/objects.s");
         let mut lines = objs.lines().skip_while(|l| !l.starts_with("mt_names:"));
         let first = lines.next().expect("mt_names");
-        let kw = ["sep", "end", "key", "default", "maxsplit", "flush", "strict", "base", "mode", "frames", "wave", "vol", "v", "loop"];
+        let kw = ["sep", "end", "key", "default", "maxsplit", "flush", "strict", "base", "mode", "frames", "wave", "vol", "v", "loop", "mask"];
         let want: std::collections::BTreeSet<String> = std::iter::once(first).chain(lines.take_while(|l| l.starts_with(char::is_whitespace)))
             .map(|l| l.split(';').next().unwrap())
             .flat_map(|l| l.split('"').skip(1).step_by(2).map(str::to_string).collect::<Vec<_>>())
@@ -410,7 +415,7 @@ mod tests {
         for (x, want) in [
             ("iigs.palette", "Help on built-in function palette in module iigs:\npalette(n, i, rgb) -- set palette n's colour i to $0RGB (0-$FFF)\n"),
             ("iigs.note", "Help on built-in function note in module iigs:\nnote(v, pitch, frames=60) -- sound voice v at pitch (centi-Hz) for frames\n"),
-            ("peek", "Help on built-in function peek in module builtins:\npeek(address) -- read the byte at a 24-bit address\n"),
+            ("peek", "Help on built-in function peek in module builtins:\npeek(address), peek(address, n) -- the byte at a 24-bit address, or a bytearray of the n bytes there\n"),
             ("save", "Help on built-in function save in module builtins:\nsave(name, src=None) -- write the program buffer, or the str src, to the disk as NAME.py\n"),
             ("len", "Help on built-in function len in module builtins:\nlen(obj, /) -- the number of items in a container\n"),
         ] {
@@ -574,6 +579,10 @@ mod tests {
                 if mn == "ldx" {
                     last_x = operand.trim_start_matches('#').to_string();
                 }
+                // (X from A: whatever was loaded is no longer what's raised)
+                if mn == "tax" {
+                    last_x.clear();
+                }
                 if ["jml", "jsl", "jmp", "jsr"].contains(&mn.as_str()) {
                     let fc_reader = ["ts_raise_fc_l", "ts_raise_fc", "ts_puts_fc"].contains(&operand);
                     let fd_reader = operand == "ts_raise_fd_l";
@@ -584,8 +593,9 @@ mod tests {
                     let ef = last_x.starts_with("ef_");
                     // (T6b U3b: iigs.s's ig_args raises a spec's message
                     // with tax, X unseen here: an empty last_x passes for
-                    // $FF's reader, and the specs' .words are checked below)
-                    if (fc_reader && !ec) || (fd_reader && !ed) || (ff_reader && !ef && !last_x.is_empty())
+                    // $FF's reader, and the specs' .words are checked below;
+                    // graphics U4: bytearray.s's bk_check the same for $FD's)
+                    if (fc_reader && !ec) || (fd_reader && !ed && !last_x.is_empty()) || (ff_reader && !ef && !last_x.is_empty())
                         || (fe_reader && (ec || ed || ef)) {
                         bad.push(format!("{name}:{}: {}  (the message {last_x} read from the wrong bank)", n + 1, raw.trim()));
                     }
@@ -729,11 +739,19 @@ mod tests {
         // runtime code that may poll, each with its reason (T6a-0, T5 #6;
         // inverted in U1, #8: a new $FD file is the compiler's until it
         // is listed).
-        let runtime: &[(&str, &str)] = &[];
+        let runtime: &[(&str, &str)] = &[
+            ("bytearray.s", "a program's bytearrays (graphics U2): $FE's dispatch calls it; its moves tick the frame clock"),
+            ("show3200.s", "iigs.show3200 (graphics U9): a native that runs for frames, polling for Ctrl-C and its key"),
+        ];
         let exempt: std::collections::HashSet<&str> = FILES.iter()
             .filter(|(n, _)| runtime.iter().any(|(r, _)| n.strip_prefix("threadsnake/") == Some(*r)))
             .flat_map(|(_, t)| t.lines())
-            .filter_map(|l| l.split(';').next().unwrap().split_once(':').map(|(lab, _)| lab))
+            .filter_map(|l| {
+                let l = l.split(';').next().unwrap();
+                // (a LONG veneer's entry is the file's too: `LONG x_l, x`)
+                if let Some(v) = l.trim_start().strip_prefix("LONG ") { return v.split(',').next().map(str::trim); }
+                l.split_once(':').map(|(lab, _)| lab)
+            })
             .filter(|lab| !lab.is_empty() && !lab.starts_with(char::is_whitespace) && !lab.contains(' '))
             .collect();
         let mut roots: Vec<String> = img.symbols.iter()
@@ -1728,7 +1746,7 @@ mod tests {
         run(&mut m, 120);
         for (line, err) in [
             ("poke(1)", "TypeError: poke() takes exactly 2 arguments (1 given)"),
-            ("peek()", "TypeError: peek() takes exactly one argument (0 given)"),
+            ("peek()", "TypeError: peek() takes from 1 to 2 arguments (0 given)"),
             ("poke(1, 256)", "ValueError: byte must be in range(0, 256)"),
             ("poke(-1, 0)", "ValueError: address must be in range(0, 0x1000000)"),
             ("peek(0x1000000)", "ValueError: address must be in range(0, 0x1000000)"),
@@ -1736,6 +1754,484 @@ mod tests {
         ] {
             type_line(&mut m, line);
             assert_eq!(reply_text(&m, line), err, "{line}");
+        }
+    }
+
+    /// Graphics U4: block poke and peek. poke(address, data) writes a
+    /// bytearray's or str's bytes from the address; peek(address, n) is a
+    /// new bytearray of the n bytes there. Round trip through fast RAM and
+    /// the SHR screen in $E1, and across a bank's end.
+    #[test]
+    fn block_poke_and_peek_round_trip() {
+        for torture in [false, true] {
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            if torture { r.torture(); }
+            let out = r.exec("b = bytearray(range(200)); poke(0x6000, b); poke(0x6100, 'hi'); c = peek(0x6000, 200); print(c == b, type(c).__name__, len(peek(0x6000, 0)), peek(0x6100, 2))", 600).unwrap();
+            assert_eq!(out.text, "True bytearray 0 bytearray(b'hi')\n", "torture {torture}");
+            assert_eq!(&r.m.sys.mem.fast[0x6000..0x60C8], &(0..200u8).collect::<Vec<_>>()[..]);
+            assert_eq!(&r.m.sys.mem.fast[0x6100..0x6102], b"hi");
+            let out = r.exec("s = bytearray([0x11, 0x22]) * 80; poke(0xE12000, s); print(peek(0xE12000, 160) == s, peek(0xE1209F, 1))", 600).unwrap();
+            assert_eq!(out.text, "True bytearray(b'\"')\n");
+            assert!(r.m.sys.mem.slow[0x1_2000..0x1_20A0].chunks(2).all(|c| c == [0x11, 0x22]));
+            // Across a bank's end: the ROM's $FE:FFFE into $FF.
+            let out = r.exec("print(list(peek(0xFEFFFE, 4)) == [peek(0xFEFFFE), peek(0xFEFFFF), peek(0xFF0000), peek(0xFF0001)])", 600).unwrap();
+            assert_eq!(out.text, "True\n");
+        }
+    }
+
+    /// Graphics U4: a block poke or peek touching a protected span is
+    /// refused, naming it, before any byte moves (the reference's "don't
+    /// poke" list; peek only the I/O page, where a read is a soft switch).
+    #[test]
+    fn block_poke_refuses_protected_spans_whole() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        let before = r.m.sys.mem.fast[0x0..0x2000].to_vec();
+        let mid = r.m.sys.mem.fast[0x2_0000..0x2_0010].to_vec();
+        for (line, err) in [
+            ("poke(0x80, bytearray(4))", "ValueError: poke() refused: $0000-$00FF is the zero page"),
+            ("poke(0x60, bytearray(0x100))", "ValueError: poke() refused: $0000-$00FF is the zero page"),
+            ("poke(0x3FF, bytearray(2))", "ValueError: poke() refused: $0100-$03FF is the stack and the input line"),
+            ("poke(0x7FF, 'ab')", "ValueError: poke() refused: $0800-$1FFF is Threadsnake's registers and stack"),
+            ("poke(0xBFFF, bytearray(2))", "ValueError: poke() refused: $C000-$CFFF is the I/O page"),
+            ("poke(0xE1C000, bytearray(1))", "ValueError: poke() refused: $C000-$CFFF is the I/O page"),
+            ("poke(0x1FFFF, bytearray(2))", "ValueError: poke() refused: banks $02-$04 are Threadsnake's program, compiler and names"),
+            ("poke(0x70000, bytearray(1))", "ValueError: poke() refused: banks $05-$DF are Threadsnake's names and heap"),
+            ("poke(0xFFFFFF, bytearray(2))", "ValueError: address must be in range(0, 0x1000000)"),
+            ("peek(0xC000, 1)", "ValueError: peek() refused: $C000-$CFFF is the I/O page"),
+            ("peek(0x6000, -1)", "ValueError: negative count"),
+            ("peek(0x6000, 1, 2)", "TypeError: peek() takes from 1 to 2 arguments (3 given)"),
+            ("poke(0x6000, [1])", "TypeError: 'list' object cannot be interpreted as an integer"),
+        ] {
+            assert_eq!(r.exec(line, 200).unwrap().text, format!("{err}\n"), "{line}");
+        }
+        assert!(r.m.sys.mem.fast[0x80..0x84].iter().zip(&before[0x80..0x84]).all(|(a, b)| a == b), "nothing written in the zero page");
+        assert_eq!(r.m.sys.mem.fast[0x2_0000..0x2_0010], mid[..], "nothing written in bank $02");
+        // Reads of the rest are allowed: the heap, zero page, the ROM.
+        assert_eq!(r.exec("print(len(peek(0x0, 256)), peek(0xFE0000, 1))", 200).unwrap().text, "256 bytearray(b'P')\n");
+    }
+
+    /// A screen of noise: every pixel byte from `seed`'s generator, the
+    /// SCBs as given.
+    fn noise_screen(r: &mut crate::threadsnake::Repl, seed: &mut u32, scb: impl Fn(usize) -> u8) {
+        for y in 0..200 { r.m.sys.mem.slow[0x1_9D00 + y] = scb(y); }
+        for a in 0..32_000 {
+            *seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            r.m.sys.mem.slow[0x1_2000 + a] = (*seed >> 16) as u8;
+        }
+    }
+
+    /// Graphics U8 (design Part 5): iigs.draw(s, x, y) of a compiled sprite
+    /// leaves the screen byte for byte as blit(x, y, w, h, data, key) of
+    /// the bytes it was compiled from: random sprites, keyed and plain,
+    /// odd byte widths, in 320 and 640, wholly on screen (the compiled
+    /// path, counted at sp_run) and off every edge (blit's); a sprite
+    /// compiled in 320 drawn on a 640 line; its data mutated after compiling.
+    #[test]
+    fn iigs_draw_of_a_compiled_sprite_is_blit() {
+        for torture in [false, true] {
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            if torture { r.torture(); }
+            let b = if torture { 20_000 } else { 600 };
+            assert_eq!(r.exec("import iigs; iigs.shr()", b).unwrap().text, "");
+            let run = sym("sp_run");
+            let mut seed = 0x5EED_0001u32;
+            let mut compiled = 0;
+            let cases: &[(u8, &[(i32, i32)], &[&str])] = &[
+                (0x00, &[(16, 16), (2, 1), (6, 5), (40, 3)], &["None", "0", "5"]),
+                (0x80, &[(16, 4), (4, 1), (12, 3)], &["None", "0", "3"]),
+            ];
+            for &(mode, sizes, keys) in cases {
+                let (ppb, width) = if mode == 0 { (2, 320) } else { (4, 640) };
+                for &(w, h) in sizes {
+                    let n = (w / ppb * h) as usize;
+                    let data: Vec<String> = (0..n).map(|_| { seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345); ((seed >> 16) as u8 & if seed & 0x100 != 0 { 0xFF } else { 0x0F }).to_string() }).collect();
+                    for key in keys {
+                        for y in 0..200 { r.m.sys.mem.slow[0x1_9D00 + y] = mode; }
+                        assert_eq!(r.exec("d = bytearray()", b).unwrap().text, "");
+                        for part in data.chunks(40) {
+                            assert_eq!(r.exec(&format!("d += bytearray([{}])", part.join(", ")), b).unwrap().text, "");
+                        }
+                        let mk = format!("s = iigs.sprite({w}, {h}, d, {key}); k = {key}");
+                        assert_eq!(r.exec(&mk, b).unwrap().text, "", "{mk}");
+                        for &(x, y) in &[(0, 0), (8, 4), (width - w, 200 - h), (-ppb, 3), (width - w + ppb, 3), (8, -1), (8, 200 - h + 1), (width + 40, 0)] {
+                            noise_screen(&mut r, &mut seed, |_| mode);
+                            let before = r.m.sys.mem.slow[0x1_2000..0x1_9D00].to_vec();
+                            let mut ran = 0;
+                            let o = r.exec_hook(&format!("iigs.draw(s, {x}, {y})"), b, run, &mut |_| ran += 1).unwrap();
+                            assert_eq!(o.text, "");
+                            let on = x >= 0 && y >= 0 && x + w <= width && y + h <= 200;
+                            assert_eq!(ran, on as i32, "the compiled path at ({x}, {y})");
+                            compiled += ran;
+                            let got = r.m.sys.mem.slow[0x1_2000..0x1_9D00].to_vec();
+                            r.m.sys.mem.slow[0x1_2000..0x1_9D00].copy_from_slice(&before);
+                            assert_eq!(r.exec(&format!("iigs.blit({x}, {y}, {w}, {h}, d, k)"), b).unwrap().text, "");
+                            let want = &r.m.sys.mem.slow[0x1_2000..0x1_9D00];
+                            if let Some(i) = (0..32_000).find(|&i| got[i] != want[i]) {
+                                panic!("{w}x{h} key {key} mode {mode:02X} at ({x}, {y}): line {} byte {}: {:02X}, blit's {:02X}", i / 160, i % 160, got[i], want[i]);
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(compiled > 30, "{compiled}");
+            // a snapshot: the bytearray changed after compiling draws nothing new
+            noise_screen(&mut r, &mut seed, |_| 0);
+            let before = r.m.sys.mem.slow[0x1_2000..0x1_9D00].to_vec();
+            assert_eq!(r.exec("d = bytearray([0x12] * 32); s = iigs.sprite(16, 4, d, 1); d[0] = 0x99; d[5] = 0x11; iigs.draw(s, 4, 4); iigs.draw(s, -2, 198)", b).unwrap().text, "");
+            let got = r.m.sys.mem.slow[0x1_2000..0x1_9D00].to_vec();
+            r.m.sys.mem.slow[0x1_2000..0x1_9D00].copy_from_slice(&before);
+            assert_eq!(r.exec("e = bytearray([0x12] * 32); iigs.blit(4, 4, 16, 4, e, 1); iigs.blit(-2, 198, 16, 4, e, 1)", b).unwrap().text, "");
+            assert!(got[..] == r.m.sys.mem.slow[0x1_2000..0x1_9D00], "the mutated source changed the sprite");
+            // compiled in 320, drawn where line y is 640: blit's, by line y's mode
+            noise_screen(&mut r, &mut seed, |y| if y == 50 { 0x80 } else { 0 });
+            let before = r.m.sys.mem.slow[0x1_2000..0x1_9D00].to_vec();
+            let mut ran = 0;
+            assert_eq!(r.exec_hook("s = iigs.sprite(8, 2, 'abcdefgh', 1); iigs.draw(s, 8, 50)", b, run, &mut |_| ran += 1).unwrap().text, "");
+            assert_eq!(ran, 0, "a 640 line: not the 320 code");
+            let got = r.m.sys.mem.slow[0x1_2000..0x1_9D00].to_vec();
+            r.m.sys.mem.slow[0x1_2000..0x1_9D00].copy_from_slice(&before);
+            assert_eq!(r.exec("iigs.blit(8, 50, 8, 2, 'abcdefgh', 1)", b).unwrap().text, "");
+            assert!(got[..] == r.m.sys.mem.slow[0x1_2000..0x1_9D00], "after a mode change");
+        }
+    }
+
+    /// The screen after a masked sprite's draw at (x, y), as blit packs and
+    /// clips (line y's mode, clamped to the screen, for every row): each
+    /// pixel the data's where its mask pixel isn't 0, the screen's where
+    /// it is.
+    fn mask_ref(pix: &[u8], scb: &[u8], (x, y, w, h): (i32, i32, i32, i32), data: &[u8], mask: &[u8]) -> Vec<u8> {
+        let mut out = pix.to_vec();
+        let ppb = if scb[y.clamp(0, 199) as usize] & 0x80 != 0 { 4 } else { 2 };
+        let (bits, bw, bx) = (8 / ppb, w / ppb, x.div_euclid(ppb));
+        for r in 0..h {
+            for c in 0..bw {
+                let (sy, sx) = (y + r, bx + c);
+                if !(0..200).contains(&sy) || !(0..160).contains(&sx) { continue; }
+                let (i, o) = ((r * bw + c) as usize, (sy * 160 + sx) as usize);
+                let mut keep = 0u8;
+                for f in 0..ppb {
+                    let fm = (((1u16 << bits) - 1) << (f * bits)) as u8;
+                    if mask[i] & fm == 0 { keep |= fm; }
+                }
+                out[o] = out[o] & keep | data[i] & !keep;
+            }
+        }
+        out
+    }
+
+    /// Graphics U8 (Maddy's alpha, 2026-10-18): iigs.sprite(..., mask=m)
+    /// shows a pixel where its mask pixel is nonzero, all 16 colours, as
+    /// mask_ref: compiled (wholly on screen) and by blit's rows (off each
+    /// edge, and on a line of the other mode), in 320 and 640, under
+    /// torture; the mask a snapshot as the data is.
+    #[test]
+    fn iigs_a_masked_sprite_draws_as_its_reference() {
+        for torture in [false, true] {
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            if torture { r.torture(); }
+            let b = if torture { 20_000 } else { 600 };
+            assert_eq!(r.exec("import iigs; iigs.shr()", b).unwrap().text, "");
+            let run = sym("sp_run");
+            let mut seed = 0xA1FA_0001u32;
+            let mut next = || { seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345); (seed >> 16) as u8 };
+            for (mode, w, h) in [(0x00u8, 16, 16), (0x00, 6, 3), (0x80, 16, 4), (0x80, 4, 1)] {
+                let (ppb, width) = if mode == 0 { (2, 320) } else { (4, 640) };
+                let n = (w / ppb * h) as usize;
+                let data: Vec<u8> = (0..n).map(|_| next()).collect();
+                let mask: Vec<u8> = (0..n).map(|_| [0x00, 0xFF, 0x0F, 0xF0, 0x30, 0x03, 0x81, next()][(next() & 7) as usize]).collect();
+                let lit = |v: &[u8]| v.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(", ");
+                for y in 0..200 { r.m.sys.mem.slow[0x1_9D00 + y] = mode; }
+                for (name, v) in [("d", &data), ("m", &mask)] {
+                    assert_eq!(r.exec(&format!("{name} = bytearray()"), b).unwrap().text, "");
+                    for part in v.chunks(40) {
+                        assert_eq!(r.exec(&format!("{name} += bytearray([{}])", lit(part)), b).unwrap().text, "");
+                    }
+                }
+                assert_eq!(r.exec(&format!("s = iigs.sprite({w}, {h}, d, mask=m); d[0] ^= 255; m[0] ^= 255"), b).unwrap().text, "");
+                for &(x, y, other) in &[(0, 0, false), (8, 4, false), (width - w, 200 - h, false), (-ppb, 3, false), (width - w + ppb, 3, false),
+                                        (8, -1, false), (8, 200 - h + 1, false), (8, 50, true)] {
+                    let mut scb = vec![mode; 200];
+                    if other { scb[50] = mode ^ 0x80; }
+                    for (i, v) in scb.iter().enumerate() { r.m.sys.mem.slow[0x1_9D00 + i] = *v; }
+                    for a in 0..32_000 { let v = next(); r.m.sys.mem.slow[0x1_2000 + a] = v; }
+                    let before = r.m.sys.mem.slow[0x1_2000..0x1_9D00].to_vec();
+                    let mut ran = 0;
+                    let o = r.exec_hook(&format!("iigs.draw(s, {x}, {y})"), b, run, &mut |_| ran += 1).unwrap();
+                    let refused = match (other, mode) {
+                        (true, 0) if w % 4 != 0 => Some("ValueError: blit's x and w must be multiples of 4 on a 640 line".to_string()),
+                        (true, 0x80) => Some(format!("ValueError: blit's data has {n} bytes; it needs {}", 2 * n)),
+                        _ => None,
+                    };
+                    if let Some(err) = refused {
+                        assert!(o.text.ends_with(&format!("{err}\n")), "{}", o.text);
+                        assert!(r.m.sys.mem.slow[0x1_2000..0x1_9D00] == before[..]);
+                        continue;
+                    }
+                    assert_eq!(o.text, "", "({x}, {y})");
+                    let on = !other && x >= 0 && y >= 0 && x + w <= width && y + h <= 200;
+                    assert_eq!(ran, on as i32, "the compiled path at ({x}, {y})");
+                    // (line y's mode packs every row, as blit's)
+                    let want = mask_ref(&before, &scb, (x, y, w, h), &data, &mask);
+                    let got = &r.m.sys.mem.slow[0x1_2000..0x1_9D00];
+                    if let Some(i) = (0..32_000).find(|&i| got[i] != want[i]) {
+                        panic!("{w}x{h} mode {mode:02X} at ({x}, {y}): line {} byte {}: {:02X}, want {:02X}", i / 160, i % 160, got[i], want[i]);
+                    }
+                }
+            }
+            for (line, want) in [
+                ("iigs.shr(); iigs.sprite(4, 1, 'ab', 1, 'ab')", "ValueError: sprite takes key or mask, not both"),
+                ("iigs.sprite(4, 1, 'ab', mask='a')", "ValueError: sprite's mask has 1 bytes; it needs 2"),
+                ("iigs.sprite(4, 1, 'ab', mask=[1, 2])", "TypeError: sprite's mask must be a bytearray or str, not list"),
+                ("print(iigs.sprite(4, 1, 'ab', None, None) is not None)", "True"),
+            ] {
+                let o = r.exec(line, b).unwrap().text;
+                assert_eq!(o.lines().last().unwrap_or(""), want, "{line}: {o}");
+            }
+        }
+    }
+
+    /// Graphics U8: what iigs.sprite and iigs.draw refuse, in blit's terms
+    /// where they are blit's, and what a sprite is.
+    #[test]
+    fn iigs_sprite_refusals_and_type() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.exec("import iigs; iigs.shr()", 600).unwrap();
+        for (line, want) in [
+            ("s = iigs.sprite(8, 2, 'abcdefgh'); print(type(s).__name__, s is s)", "sprite True"),
+            ("print(iigs.sprite(8, 2, 'abcdefgh', key=3) is not None)", "True"),
+            ("iigs.sprite(7, 1, 'abcd')", "ValueError: sprite's w must be even on a 320 line"),
+            ("iigs.sprite(8, 3, 'abcdefgh')", "ValueError: sprite's data has 8 bytes; it needs 12"),
+            ("iigs.sprite(8, 1, [1, 2, 3, 4])", "TypeError: sprite's data must be a bytearray or str, not list"),
+            ("iigs.sprite(8, 1, 'abcd', 16)", "ValueError: color must be in range(0, 16)"),
+            ("iigs.sprite(-2, 1, 'abcd')", "ValueError: sprite's w and h must be in range(0, 32768)"),
+            ("iigs.sprite(320, 200, 'a' * 32000)", "ValueError: sprite is too big to compile"),
+            ("iigs.draw('x', 0, 0)", "TypeError: draw's sprite must be a sprite, not str"),
+            ("iigs.draw(s, 1, 0)", "ValueError: blit's x and w must be even on a 320 line"),
+            ("iigs.draw(s, 0, 0, 0)", "TypeError: draw expected 3 arguments, got 4"),
+            ("iigs.draw(s, 'a', 0)", "TypeError: 'str' object cannot be interpreted as an integer"),
+            ("iigs.draw(s, 1000, 0); iigs.draw(s, -4000, 5); print('ok')", "ok"),
+            ("iigs.shr(640); s4 = iigs.sprite(8, 2, 'abcd', 3); iigs.sprite(8, 1, 'ab', 4)", "ValueError: color must be in range(0, 4)"),
+            ("iigs.sprite(6, 1, 'ab')", "ValueError: sprite's w must be a multiple of 4 on a 640 line"),
+        ] {
+            let o = r.exec(line, 600).unwrap().text;
+            assert_eq!(o.lines().last().unwrap_or(""), want, "{line}: {o}");
+        }
+    }
+
+    /// Graphics U8, reviewer #18.1: the code a sprite compiles to is only
+    /// the compiler's templates. The CPU decodes it as it runs (every
+    /// instruction from sp_run's jump until the RTL back), and each must be
+    /// a template opcode with M = X = 0 (16-bit), the stream contiguous,
+    /// ending with the RTL at the code's last byte (sp_cx: its first, sp_cn:
+    /// its length).
+    #[test]
+    fn a_compiled_sprite_runs_only_template_instructions() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.exec("import iigs; iigs.shr()", 600).unwrap();
+        let (run, cx, cn) = (sym("sp_run"), sym("sp_cx"), sym("sp_cn"));
+        let rd = |m: &mut crate::machine::Machine, a: u32| crate::cpu::Bus::read(&mut m.sys, a) as u32;
+        let mut seed = 7u32;
+        let mut total = 0;
+        for (mode, w, h, key) in [("320", 16, 16, "0"), ("320", 16, 16, "None"), ("320", 6, 3, "9"), ("320", 2, 1, "None"),
+                                  ("640", 16, 4, "1"), ("640", 4, 2, "None"), ("320", 160, 60, "0"),
+                                  ("320", 16, 16, "mask=bytearray(range(128))"), ("640", 16, 4, "mask=bytearray(range(16))")] {
+            let ppb = if mode == "320" { 2 } else { 4 };
+            let n = w / ppb * h;
+            let data: Vec<String> = (0..n).map(|_| { seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345); ((seed >> 16) & 0xFF).to_string() }).collect();
+            r.load_program(&format!("import iigs\niigs.shr({mode})\ns = iigs.sprite({w}, {h}, bytearray([{}]), {key})\niigs.draw(s, 0, 0)\n", data.join(", "))).unwrap();
+            let (mut code, mut len, mut inside, mut trace) = (0u32, 0u32, false, Vec::<(u32, u8, u8)>::new());
+            let o = r.exec_hook("run()", 2000, crate::threadsnake::EVERY, &mut |m| {
+                let pc = (m.cpu.pbr as u32) << 16 | m.cpu.pc as u32;
+                if pc == run {
+                    code = rd(m, cx) | rd(m, cx + 1) << 8 | rd(m, cx + 2) << 16;
+                    len = rd(m, cn) | rd(m, cn + 1) << 8;
+                    inside = true;
+                } else if inside && pc >= code && pc < code + len {
+                    trace.push((pc, crate::cpu::Bus::read(&mut m.sys, pc), m.cpu.p));
+                }
+            }).unwrap();
+            assert_eq!(o.text, "", "{mode} {w}x{h}");
+            assert!(len > 0 && !trace.is_empty(), "{mode} {w}x{h}: never ran");
+            let mut at = code;
+            for &(pc, op, p) in &trace {
+                assert_eq!(pc, at, "{mode} {w}x{h}: an instruction at {pc:06X}, the stream at {at:06X}");
+                let size = match op {
+                    0xC2 => { assert_eq!(pc, code, "REP only as the prologue"); 2 }
+                    0xA9 | 0x29 | 0x09 => 3,
+                    0x9F | 0xBF | 0x22 => 4,
+                    0x6B => 1,
+                    _ => panic!("{mode} {w}x{h}: opcode {op:02X} at {pc:06X} is no template's"),
+                };
+                if pc != code { assert_eq!(p & 0x30, 0, "{op:02X} at {pc:06X} runs with M or X set"); }
+                if op == 0x22 { assert_eq!(rd(&mut r.m, pc + 1) | rd(&mut r.m, pc + 2) << 8 | rd(&mut r.m, pc + 3) << 16, sym("sp_tick_l"), "a JSL to the tick only"); }
+                at += size;
+            }
+            assert_eq!(trace.last().unwrap().1, 0x6B, "ends with its RTL");
+            assert_eq!(at, code + len, "the RTL is the code's last byte");
+            total += trace.len();
+        }
+        assert!(total > 1000, "{total}");
+    }
+
+    /// Graphics U5: iigs.blit(x, y, w, h, data, key=None) draws a w x h
+    /// bitmap packed as line y's mode packs pixels (2 a byte on a 320
+    /// line), byte-aligned; key's colour is transparent; clipped at each
+    /// edge, and nothing past line 199 (the SCBs follow the pixels).
+    #[test]
+    fn blit_draws_exact_bytes_with_key_and_clipping() {
+        fn row(r: &crate::threadsnake::Repl, y: usize, bx: usize, n: usize) -> Vec<u8> {
+            let a = 0x1_2000 + y * 160 + bx;
+            r.m.sys.mem.slow[a..a + n].to_vec()
+        }
+        for torture in [false, true] {
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            if torture { r.torture(); }
+            r.exec("import iigs; iigs.shr(320); b = bytearray(range(1, 33))", 600).unwrap();
+            let scbs = r.m.sys.mem.slow[0x1_9D00..0x1_9E00].to_vec();
+            assert_eq!(r.exec("iigs.blit(10, 20, 8, 8, b)", 300).unwrap().text, "");
+            for y in 0..8 {
+                assert_eq!(row(&r, 20 + y, 5, 4), (1 + 4 * y as u8..5 + 4 * y as u8).collect::<Vec<_>>(), "row {y}");
+            }
+            assert_eq!(row(&r, 19, 5, 4), [0; 4]);
+            assert_eq!(row(&r, 28, 5, 4), [0; 4]);
+            assert_eq!(row(&r, 20, 4, 1), [0]);
+            assert_eq!(row(&r, 20, 9, 1), [0]);
+            // The key: colour 0 is transparent, nibble by nibble.
+            r.exec("iigs.fill(0, 40, 319, 40, 5); iigs.blit(0, 40, 8, 1, bytearray([0x10, 0x02, 0x00, 0x34]), key=0)", 300).unwrap();
+            assert_eq!(row(&r, 40, 0, 5), [0x15, 0x52, 0x55, 0x34, 0x55]);
+            r.exec("iigs.blit(8, 40, 4, 1, 'xy', 7)", 300).unwrap();
+            assert_eq!(row(&r, 40, 4, 2), [0x58, 0x59], "'x' and 'y' are $78 and $79: their 7s show the 5s under them");
+            // Clipped: left, right, top, bottom; wholly off draws nothing.
+            r.exec("iigs.clear(); iigs.blit(-4, 0, 8, 2, b)", 300).unwrap();
+            assert_eq!(row(&r, 0, 0, 3), [3, 4, 0]);
+            assert_eq!(row(&r, 1, 0, 2), [7, 8]);
+            r.exec("iigs.clear(); iigs.blit(316, 0, 8, 1, b)", 300).unwrap();
+            assert_eq!(row(&r, 0, 157, 3), [0, 1, 2]);
+            assert_eq!(row(&r, 1, 0, 2), [0, 0], "nothing wraps onto the next line");
+            r.exec("iigs.clear(); iigs.blit(0, -1, 8, 2, b)", 300).unwrap();
+            assert_eq!(row(&r, 0, 0, 4), [5, 6, 7, 8]);
+            r.exec("iigs.clear(); iigs.blit(0, 199, 8, 2, b); iigs.blit(400, 0, 8, 8, b); iigs.blit(0, 300, 8, 8, b); iigs.blit(-100, 0, 8, 8, b)", 300).unwrap();
+            assert_eq!(row(&r, 199, 0, 4), [1, 2, 3, 4]);
+            assert_eq!(r.m.sys.mem.slow[0x1_9D00..0x1_9E00], scbs[..], "the SCBs untouched");
+            assert!(r.m.sys.mem.slow[0x1_2000..0x1_2000 + 199 * 160].iter().all(|&v| v == 0), "only line 199 drawn");
+            // 640: four pixels a byte, x and w multiples of 4.
+            r.exec("iigs.shr(640); iigs.blit(8, 0, 8, 1, bytearray([0x1B, 0xE4]))", 300).unwrap();
+            assert_eq!(row(&r, 0, 2, 2), [0x1B, 0xE4]);
+            for (line, err) in [
+                ("iigs.blit(2, 0, 8, 1, b)", "ValueError: blit's x and w must be multiples of 4 on a 640 line"),
+                ("iigs.shr(320); iigs.blit(1, 0, 8, 1, b)", "ValueError: blit's x and w must be even on a 320 line"),
+                ("iigs.blit(0, 0, 7, 1, b)", "ValueError: blit's x and w must be even on a 320 line"),
+                ("iigs.blit(0, 0, 8, 9, b)", "ValueError: blit's data has 32 bytes; it needs 36"),
+                ("iigs.blit(0, 0, 8, 1, b, key=16)", "ValueError: color must be in range(0, 16)"),
+                ("iigs.blit(0, 0, 8, 1, [1, 2, 3, 4])", "TypeError: blit's data must be a bytearray or str, not list"),
+                ("iigs.blit(0, 0, -2, 1, b)", "ValueError: blit's w and h must be in range(0, 32768)"),
+            ] {
+                assert_eq!(r.exec(line, 300).unwrap().text, format!("{err}\n"), "{line}");
+            }
+        }
+    }
+
+    /// Graphics U6: iigs.copy(x0, y0, x1, y1, dx, dy) moves the box with
+    /// those corners by (dx, dy): right, left, down and up over itself,
+    /// clipped where either end is off the screen.
+    #[test]
+    fn copy_moves_overlapping_boxes_both_ways() {
+        fn shr(r: &crate::threadsnake::Repl) -> Vec<u8> { r.m.sys.mem.slow[0x1_2000..0x1_2000 + 200 * 160].to_vec() }
+        // The model: bytes (2 pixels each), the box's columns c0..c1 and
+        // rows y0..=y1, moved by bdx bytes and dy rows, read before written.
+        fn model(before: &[u8], c0: i32, c1: i32, y0: i32, y1: i32, bdx: i32, dy: i32) -> Vec<u8> {
+            let mut after = before.to_vec();
+            for y in y0..=y1 {
+                for c in c0..c1 {
+                    let (ty, tc) = (y + dy, c + bdx);
+                    if (0..200).contains(&y) && (0..160).contains(&c) && (0..200).contains(&ty) && (0..160).contains(&tc) {
+                        after[(ty * 160 + tc) as usize] = before[(y * 160 + c) as usize];
+                    }
+                }
+            }
+            after
+        }
+        for torture in [false, true] {
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            if torture { r.torture(); }
+            r.exec("import iigs; iigs.shr(320)", 600).unwrap();
+            // A pattern: every byte different along a row and down the rows.
+            r.exec("row = bytearray(range(160)); poke(0xE12000, row * 200)", 600).unwrap();
+            for (args, (c0, c1, y0, y1, bdx, dy)) in [
+                ("20, 10, 59, 29, 8, 0", (10, 30, 10, 29, 4, 0)),       // right over itself
+                ("20, 10, 59, 29, -8, 0", (10, 30, 10, 29, -4, 0)),     // left over itself
+                ("20, 10, 59, 29, 0, 5", (10, 30, 10, 29, 0, 5)),       // down over itself
+                ("20, 10, 59, 29, 6, -5", (10, 30, 10, 29, 3, -5)),     // up and right
+                ("0, 8, 319, 199, 0, -8", (0, 160, 8, 199, 0, -8)),     // a full-width scroll up
+                ("300, 190, 319, 199, 16, 8", (150, 160, 190, 199, 8, 8)), // off the right and bottom: clipped
+                ("-8, -4, 15, 3, 4, 2", (-4, 8, -4, 3, 2, 2)),          // from off the left and top
+                ("59, 29, 20, 10, 8, 0", (10, 30, 10, 29, 4, 0)),       // corners either way round
+            ] {
+                let before = shr(&r);
+                assert_eq!(r.exec(&format!("iigs.copy({args})"), 600).unwrap().text, "", "{args}");
+                assert!(shr(&r) == model(&before, c0, c1, y0, y1, bdx, dy), "copy({args}), torture {torture}");
+            }
+            for (line, err) in [
+                ("iigs.copy(1, 0, 8, 0, 0, 1)", "ValueError: copy's x0, x1 + 1 and dx must be even on a 320 line"),
+                ("iigs.copy(0, 0, 8, 0, 0, 1)", "ValueError: copy's x0, x1 + 1 and dx must be even on a 320 line"),
+                ("iigs.copy(0, 0, 7, 0, 1, 1)", "ValueError: copy's x0, x1 + 1 and dx must be even on a 320 line"),
+                ("iigs.copy(0, 0, 7, 0, 0, 5000)", "ValueError: coordinate must be in range(-4096, 4096)"),
+            ] {
+                assert_eq!(r.exec(line, 300).unwrap().text, format!("{err}\n"), "{line}");
+            }
+        }
+    }
+
+    /// Graphics U7: the acceptance demo, examples/sprites.py (8 balls by
+    /// blit over a palette-streamed starfield, paced by vbl, timed by
+    /// ticks) runs to its end at a steady rate: every update the same
+    /// whole number of frames, and that number at most 2 (30 a second,
+    /// since the balls are compiled sprites: lead's last unit).
+    #[test]
+    fn the_sprite_demo_runs_steady() {
+        let src = include_str!("../examples/sprites.py").replace("UPDATES = 600 ", "UPDATES = 300 ");
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.load_program(&src).unwrap();
+        let out = r.exec("run()", 3000).unwrap();
+        let words: Vec<&str> = out.text.split_whitespace().collect();
+        assert_eq!(words.get(1..3), Some(&["updates", "in"][..]), "{}", out.text);
+        let (n, t): (u64, u64) = (words[0].parse().unwrap(), words[3].parse().unwrap());
+        assert_eq!(n, 300, "{}", out.text);
+        assert!(t % n == 0 && t / n <= 2, "steady, 2 frames an update at most: {}", out.text);
+    }
+
+    /// Graphics C4: fill's rows paint their ragged end bytes alone (keep
+    /// the other pixels, set the span's) around the whole-byte middle.
+    /// Every (x0 mod 4, x1 mod 4), in 320 and 640, on a pair of lines of
+    /// different modes, and clipped at both sides: byte for byte what a
+    /// pixel model says.
+    #[test]
+    fn fill_paints_ragged_ends_byte_exact_in_both_modes() {
+        fn model(scb640: [bool; 2], x0: i32, x1: i32, c: u8) -> Vec<u8> {
+            let mut out = vec![0u8; 320];
+            for (row, &w) in scb640.iter().enumerate() {
+                let (ppb, bits, width) = if w { (4, 2, 640) } else { (2, 4, 320) };
+                for x in x0.max(0)..=x1.min(width - 1) {
+                    let b = row * 160 + (x / ppb) as usize;
+                    let shift = (ppb - 1 - x % ppb) * bits;
+                    out[b] |= c << shift;
+                }
+            }
+            out
+        }
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.exec("import iigs; iigs.shr(320)", 600).unwrap();
+        for scbs in [[false, false], [true, true], [false, true]] {
+            r.exec(&format!("iigs.scb(5, {}); iigs.scb(6, {})", if scbs[0] { 0x80 } else { 0 }, if scbs[1] { 0x80 } else { 0 }), 300).unwrap();
+            let c = 2u8;
+            for x0 in [-3, 8, 9, 10, 11, 317, 637] {
+                for d in 0..13 {
+                    let x1 = x0 + d;
+                    r.exec(&format!("iigs.clear(); iigs.fill({x0}, 5, {x1}, 6, {c})"), 300).unwrap();
+                    let got = r.m.sys.mem.slow[0x1_2000 + 5 * 160..0x1_2000 + 7 * 160].to_vec();
+                    assert!(got == model(scbs, x0, x1, c), "fill({x0}, 5, {x1}, 6, {c}) on lines {scbs:?}");
+                }
+            }
         }
     }
 
@@ -1757,7 +2253,7 @@ mod tests {
             assert_eq!(ex("import iigs; print(iigs.__name__, repr(iigs.text), iigs.text.__name__)"),
                 "iigs <built-in function text> text\n");
             assert_eq!(ex("print(iigs.text())"), "None\n");
-            assert_eq!(ex("print(sorted(vars(iigs)))"), "['__doc__', '__name__', 'clear', 'fill', 'hgr', 'hline', 'hplot', 'instrument', 'line', 'mouse', 'note', 'palette', 'pixel', 'play', 'playing', 'plot', 'rect', 'scb', 'shr', 'stop', 'text', 'tone', 'wavetable']\n");
+            assert_eq!(ex("print(sorted(vars(iigs)))"), "['__doc__', '__name__', 'blit', 'clear', 'copy', 'draw', 'fill', 'hgr', 'hline', 'hplot', 'instrument', 'line', 'mouse', 'note', 'palette', 'pixel', 'play', 'playing', 'plot', 'rect', 'scb', 'show3200', 'shr', 'sprite', 'stop', 'text', 'ticks', 'tone', 'vbl', 'wavetable']\n");
             assert!(ex("text").ends_with("NameError: name 'text' is not defined\n"));
             assert_eq!(ex("from iigs import text; print(text is iigs.text)"), "True\n");
             // the methods' names follow the natives' (mailbox #8, #10: clear is both)
@@ -1980,6 +2476,643 @@ mod tests {
         }
     }
 
+    /// Net CPU cycles per iteration of `for i in range(2000): BODY`, the
+    /// empty loop's subtracted (threadsnake-graphics Part 1's measure; the
+    /// frame quantum, ~37,000 cycles each end, is ~40 an iteration).
+    fn ig_cost(body: &str) -> i64 {
+        ig_cost_after("pass", body)
+    }
+
+    /// ig_cost, with `setup` run once before the loop.
+    fn ig_cost_after(setup: &str, body: &str) -> i64 {
+        const N: i64 = 2000;
+        let run = |body: &str| -> i64 {
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            assert_eq!(r.exec("import iigs; iigs.shr(320)", 600).unwrap().text, "");
+            r.load_program(&format!("import iigs\n{setup}\nfor i in range({N}):\n    {body}\n")).unwrap();
+            let c0 = r.m.cpu.cycles;
+            assert_eq!(r.exec("run()", 100_000).unwrap().text, "", "{body}");
+            (r.m.cpu.cycles - c0) as i64
+        };
+        (run(body) - run("pass")) / N
+    }
+
+    /// threadsnake-graphics U1: an `iigs.*` call's overhead is cut (Part 1's
+    /// targets: plot <= 2,000 cycles, an 8x8 fill <= 4,500; the baseline
+    /// was 4,200 and 9,990). Each of A, B, C1 and C2 tightens its rows.
+    /// A 16 x 16 ball, colour 9 on key 0, packed for 320: the sprite Part
+    /// 5's target is measured on.
+    fn ball16() -> String {
+        let px = |r: i32, c: i32| if (2 * c - 15).pow(2) + (2 * r - 15).pow(2) <= 224 { 9 } else { 0 };
+        let b: Vec<String> = (0..16).flat_map(|r| (0..8).map(move |k| (px(r, 2 * k) << 4 | px(r, 2 * k + 1)).to_string())).collect();
+        format!("bytearray([{}])", b.join(", "))
+    }
+
+    /// Graphics U8 (Part 5's target): a compiled 16 x 16 keyed sprite drawn
+    /// in at most 3,000 cycles net, the plain one less; blit's for scale.
+    #[test]
+    fn iigs_a_compiled_sprite_costs_what_part_5_targets() {
+        let setup = format!("b = {}\nk = iigs.sprite(16, 16, b, 0)\np = iigs.sprite(16, 16, b)\nm = iigs.sprite(16, 16, b, mask=b)", ball16());
+        for (body, most) in [("iigs.draw(k, 40, 40)", 3_000), ("iigs.draw(m, 40, 40)", 3_000), ("iigs.draw(p, 40, 40)", 2_700)] {
+            let c = ig_cost_after(&setup, body);
+            eprintln!("{body}: {c} cycles a call");
+            assert!(c <= most, "{body}: {c} cycles a call, over {most}");
+        }
+        eprintln!("iigs.blit(40, 40, 16, 16, b, 0): {} cycles a call", ig_cost_after(&setup, "iigs.blit(40, 40, 16, 16, b, 0)"));
+    }
+
+    #[test]
+    fn iigs_calls_cost_what_part_1_targets() {
+        for (body, most) in [
+            ("iigs.plot(10, 10, 3)", 2_000),        // A: the attribute's cached; B: the move
+            ("iigs.fill(8, 8, 15, 15, 3)", 4_500),  // B: five values moved; C1: read straight; C2: ticks by work; C3: rows
+            ("iigs.line(8, 8, 15, 15, 3)", 4_600),  // C1
+            ("iigs.rect(8, 8, 15, 15, 3)", 5_150),  // C1, C2
+        ] {
+            let c = ig_cost(body);
+            eprintln!("{body}: {c} cycles a call");
+            assert!(c <= most, "{body}: {c} cycles a call, over {most}");
+        }
+    }
+
+    /// threadsnake-graphics U6: iigs.ticks() is the frames counted (the
+    /// frame routine's ig_fc, 32 bits wide): at the prompt and in a busy
+    /// loop it agrees with the emulator's frames, and it carries past
+    /// 65,535. iigs.vbl() returns as the beam enters the vertical blank
+    /// (line 192), one frame apart when called back to back, and its
+    /// edges are counted.
+    #[test]
+    fn iigs_ticks_counts_frames_and_vbl_returns_in_the_blank() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        let mut ex = |r: &mut crate::threadsnake::Repl, l: &str| r.exec(l, 600).unwrap();
+        assert_eq!(ex(&mut r, "import iigs; t = iigs.ticks(); print(type(t).__name__, t >= 0)").text, "int True\n");
+        r.frames(30);
+        let o = ex(&mut r, "print(iigs.ticks() - t)");
+        let d: i64 = o.text.trim().parse().unwrap();
+        assert!((30..=33 + o.frames as i64).contains(&d), "{d} ticks over 30 frames and {} more", o.frames);
+        r.load_program("import iigs\nt = iigs.ticks()\ni = 0\nwhile i < 3000:\n    i += 1\nprint(iigs.ticks() - t)\n").unwrap();
+        let entry = sym("igb_ticks");
+        let mut at = Vec::new();
+        let o = r.exec_hook("run()", 600, entry, &mut |m| at.push(m.sys.frame)).unwrap();
+        let d: i64 = o.text.trim().parse().unwrap();
+        assert_eq!(at.len(), 2);
+        let frames = (at[1] - at[0]) as i64;
+        assert!(d >= 20 && (d - frames).abs() <= 1, "a busy loop: {d} ticks in {frames} frames");
+        assert_eq!(ex(&mut r, "t = iigs.ticks(); iigs.vbl(); iigs.vbl(); iigs.vbl(); print(iigs.ticks() - t)").text, "3\n");
+        // past 16 bits: the count's low word near its end
+        let fc = sym("ig_fc");
+        crate::cpu::Bus::write(&mut r.m.sys, fc, 0xF0);
+        crate::cpu::Bus::write(&mut r.m.sys, fc + 1, 0xFF);
+        r.frames(40);
+        let o = ex(&mut r, "print(iigs.ticks())");
+        let t: i64 = o.text.trim().parse().unwrap();
+        assert!((65536 + 20..65536 + 45).contains(&t), "{t}");
+        // vbl's returns: in the blank's first lines, a frame apart
+        let back = sym("ig_vblx");
+        let mut at: Vec<(usize, u64)> = Vec::new();
+        let o = r.exec_hook("iigs.vbl(); iigs.vbl(); x = 1; iigs.vbl()", 600, back, &mut |m| at.push((m.sys.line, m.cpu.cycles))).unwrap();
+        assert_eq!(o.text, "");
+        assert_eq!(at.len(), 3, "{at:?}");
+        for &(line, _) in &at {
+            assert!((192..=194).contains(&line), "vbl returned at line {line}: {at:?}");
+        }
+        let gap = at[1].1 - at[0].1;
+        assert!((30_000..45_000).contains(&gap), "back to back, {gap} cycles apart");
+        assert_eq!(ex(&mut r, "iigs.vbl(1)").text.lines().last().unwrap(), "TypeError: vbl expected 0 arguments, got 1");
+        assert_eq!(ex(&mut r, "iigs.ticks(1)").text.lines().last().unwrap(), "TypeError: ticks expected 0 arguments, got 1");
+    }
+
+    /// Graphics U9, step 1 (fidelity): a palette word written while the
+    /// beam is in line L shows from the line the emulator renders next
+    /// (it renders a line at its end, with memory as it stands then), and
+    /// 32 bytes of slow-RAM palette writes fit in a line with room. The
+    /// measured budget is printed (`--nocapture`).
+    #[test]
+    fn u9_palette_write_mid_frame_shows_at_its_line_and_fits_a_line() {
+        let src = r#"
+        .org $006000
+        ; wait for the blank, then for line 100's half-pair ($C02E $B2),
+        ; then palette 0's colour 1 := red
+mid:    php
+        rep #$30
+        .a16
+        .i16
+@w1:    lda f:$00C02E
+        and #$00FF
+        cmp #$00E0
+        bcc @w1
+@w2:    lda f:$00C02E
+        and #$00FF
+        cmp #$00B2
+        bne @w2
+        lda #$0F00
+        sta f:$E19E02
+wrote:  plp
+        rtl
+nul:    php
+        rep #$30
+        plp
+        rtl
+        ; 32 bytes, long absolute both sides, 16 bits: the unrolled form
+unr:    php
+        rep #$30
+        lda f:$006800
+        sta f:$E19E00
+        lda f:$006802
+        sta f:$E19E02
+        lda f:$006804
+        sta f:$E19E04
+        lda f:$006806
+        sta f:$E19E06
+        lda f:$006808
+        sta f:$E19E08
+        lda f:$00680A
+        sta f:$E19E0A
+        lda f:$00680C
+        sta f:$E19E0C
+        lda f:$00680E
+        sta f:$E19E0E
+        lda f:$006810
+        sta f:$E19E10
+        lda f:$006812
+        sta f:$E19E12
+        lda f:$006814
+        sta f:$E19E14
+        lda f:$006816
+        sta f:$E19E16
+        lda f:$006818
+        sta f:$E19E18
+        lda f:$00681A
+        sta f:$E19E1A
+        lda f:$00681C
+        sta f:$E19E1C
+        lda f:$00681E
+        sta f:$E19E1E
+        plp
+        rtl
+        ; 32 bytes by a [dp],y source and a ,x destination loop
+lp:     php
+        rep #$30
+        ldx #$0000
+@l:     lda f:$006800,x
+        sta f:$E19E00,x
+        inx
+        inx
+        cpx #32
+        bne @l
+        plp
+        rtl
+        ; 32 bytes by PEA through the stack: bank 0 writes to bank 1
+        ; (RAMWRT), shadowed to $E1 (SHR shadowing on)
+pea16:  php
+        sep #$20
+        .a8
+        lda f:$00C035
+        pha
+        and #$F7
+        sta f:$00C035
+        sta f:$00C005
+        rep #$20
+        .a16
+        tsc
+        sta f:$019DFE
+        lda #$9E1F
+        tcs
+        pea $0F01
+        pea $0F02
+        pea $0F03
+        pea $0F04
+        pea $0F05
+        pea $0F06
+        pea $0F07
+        pea $0F08
+        pea $0F09
+        pea $0F0A
+        pea $0F0B
+        pea $0F0C
+        pea $0F0D
+        pea $0F0E
+        pea $0F0F
+        pea $0F10
+        lda f:$019DFE
+        tcs
+        sep #$20
+        .a8
+        sta f:$00C004
+        pla
+        sta f:$00C035
+        plp
+        rtl
+        ; the same without the 16 PEAs
+pea0:   php
+        sep #$20
+        .a8
+        lda f:$00C035
+        pha
+        and #$F7
+        sta f:$00C035
+        sta f:$00C005
+        rep #$20
+        .a16
+        tsc
+        sta f:$019DFE
+        lda #$9E1F
+        tcs
+        lda f:$019DFE
+        tcs
+        sep #$20
+        .a8
+        sta f:$00C004
+        pla
+        sta f:$00C035
+        plp
+        rtl
+"#;
+        let img = assemble(src, 0x6000, 0x1000, 0).unwrap();
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.exec("import iigs; iigs.shr(320); iigs.clear(1)", 600).unwrap();
+        for (i, &b) in img.bytes.iter().enumerate() {
+            crate::cpu::Bus::write(&mut r.m.sys, 0x6000 + i as u32, b);
+        }
+        let s = |n: &str| img.symbols[n];
+        let old = crate::video::rgb12(0x0777);
+        let mut at = None;
+        r.call_hook(s("mid"), 0, 2_000_000, s("wrote"), |m| at = Some((m.sys.line, m.sys.frame))).unwrap();
+        let (line, frame) = at.unwrap();
+        while r.m.sys.frame == frame { r.m.cpu.step(&mut r.m.sys); }
+        let px = |r: &crate::threadsnake::Repl, y: usize| r.m.sys.fb[(y + crate::video::BORDER_Y) * crate::video::FB_W + crate::video::BORDER_X];
+        let first_red = (0..200).find(|&y| px(&r, y) == 0xFF0000).unwrap();
+        assert!((0..first_red).all(|y| px(&r, y) == old), "every line above the write keeps the old colour");
+        assert!((first_red..200).all(|y| px(&r, y) == 0xFF0000));
+        eprintln!("U9 fidelity: write retired in line {line}; first red line {first_red}");
+        assert!(first_red == line || first_red == line + 1, "write in line {line}, shown from {first_red}");
+        // The budget: ticks for each form, less the empty call's.
+        let mut cost = |r: &mut crate::threadsnake::Repl, n: &str| {
+            let t = r.m.sys.ticks;
+            r.call(s(n), 0, 10_000).unwrap();
+            r.m.sys.ticks - t
+        };
+        let base = cost(&mut r, "nul");
+        let unr = cost(&mut r, "unr") - base;
+        let lp = cost(&mut r, "lp") - base;
+        let shadow = r.m.sys.mem.map.shadow;
+        let mut pea = Vec::new();
+        for _ in 0..20 {
+            let p0 = cost(&mut r, "pea0");
+            pea.push(cost(&mut r, "pea16") - p0);
+        }
+        let pal: Vec<u8> = r.m.sys.mem.slow[0x1_9E00..0x1_9E20].to_vec();
+        let want: Vec<u8> = (1..=16u16).rev().flat_map(|i| (0x0F00 | i).to_le_bytes()).collect();
+        assert_eq!(pal, want, "the PEAs reach $E1:9E00 through bank 1's shadow");
+        assert_eq!(r.m.sys.mem.map.shadow, shadow, "shadowing put back");
+        assert!(!r.m.sys.mem.map.ramwrt, "RAMWRT put back");
+        let pct = |t: u64| t as f64 * 100.0 / crate::timing::TICKS_LINE as f64;
+        eprintln!("U9 budget: a line is {} ticks; 32 palette bytes: unrolled lda/sta long {unr} ticks ({:.0}% of a line), loop {lp} ({:.0}%); PEA x16 min {} max {} ({:.1}%-{:.1}%)",
+            crate::timing::TICKS_LINE, pct(unr), pct(lp), pea.iter().min().unwrap(), pea.iter().max().unwrap(), pct(*pea.iter().min().unwrap()), pct(*pea.iter().max().unwrap()));
+        // 16 PEAs are 64 Mega II cycles (3 fast fetches miss one 1 MHz
+        // edge: 4 cycles each), plus refresh: a line's 65, all but one.
+        assert!(*pea.iter().min().unwrap() >= 64 * crate::timing::TICKS_SLOW && *pea.iter().max().unwrap() <= crate::timing::TICKS_LINE, "{pea:?}");
+        assert!(unr > crate::timing::TICKS_LINE, "lda/sta long can't keep up: why show3200 pushes");
+    }
+
+    /// Graphics U9: the test picture. Line y's pixel p is colour
+    /// (p / 20 + y) % 16 (16 bars, shifted a bar a line), and line y's
+    /// palette entry i is $0RGB (y * 16 + i) * 5 & $FFF: every line's 16
+    /// colours its own, and lines 16 apart (which share a palette slot)
+    /// unlike.
+    const U9_PICTURE: &str = "import iigs\nrows = []\nfor s in range(16):\n    r = bytearray(160)\n    for b in range(160):\n        r[b] = ((b * 2 // 20 + s) % 16) << 4 | ((b * 2 + 1) // 20 + s) % 16\n    rows.append(r)\npx = bytearray()\nfor y in range(200):\n    px += rows[y % 16]\npal = bytearray(6400)\nfor y in range(200):\n    for i in range(16):\n        c = (y * 16 + i) * 5 & 0xFFF\n        pal[y * 32 + i * 2] = c & 255\n        pal[y * 32 + i * 2 + 1] = c >> 8\n";
+
+    fn u9_expected(y: usize, x640: usize) -> u32 {
+        let p = x640 / 2;
+        let i = (p / 20 + y) % 16;
+        crate::video::rgb12(((y * 16 + i) * 5 & 0xFFF) as u16)
+    }
+
+    /// The active area's line y as the emulator drew it.
+    fn u9_line(m: &Machine, y: usize) -> Vec<u32> {
+        let at = (y + crate::video::BORDER_Y) * crate::video::FB_W + crate::video::BORDER_X;
+        m.sys.fb[at..at + crate::video::ACTIVE_W].to_vec()
+    }
+
+    /// Graphics U9: iigs.show3200(pixels, palettes, frames) shows a
+    /// 3200-colour picture: read back from the emulator's framebuffer at
+    /// each blank, every one of the 200 lines has its own 16 colours, in
+    /// every frame shown; frames=3 shows three and returns; the machine is
+    /// put back (shadowing, RAMWRT, the stack, the interrupt mask). The
+    /// margin (how many lines before line 199 the last palette lands) is
+    /// printed (--nocapture) and must stay at least 2.
+    #[test]
+    fn u9_show3200_draws_every_line_in_its_own_colours() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.load_program(&format!("{U9_PICTURE}iigs.show3200(px, pal, frames=3)\nprint('done')\n")).unwrap();
+        let shadow = r.m.sys.mem.map.shadow;
+        let i_before = r.m.cpu.p & 0x04;
+        let mut shots: Vec<Vec<Vec<u32>>> = Vec::new();
+        let vblk = sym("s3_vbl");
+        let g2end = sym("S3_G1_END");
+        let mut ends: Vec<usize> = Vec::new();
+        // Reviewer #33: the beam's line at each of G1's pushes; block k
+        // (pushes 16k..16k+15) rewrites the palette line k used.
+        let (g1, g1end) = (sym("S3_G1"), sym("S3_G1_END"));
+        let mut pushes: Vec<Vec<usize>> = Vec::new();
+        let o = r.exec_hook("run()", 3000, crate::threadsnake::EVERY, &mut |m| {
+            let pc = (m.cpu.pbr as u32) << 16 | m.cpu.pc as u32;
+            if pc == vblk {
+                shots.push((0..200).map(|y| u9_line(m, y)).collect());
+            } else if pc == g2end {
+                ends.push(m.sys.line);
+            }
+            if pc == g1 { pushes.push(Vec::new()); }
+            if (g1..g1end).contains(&pc) && m.sys.mem.fast[pc as usize] == 0xF4 {
+                pushes.last_mut().unwrap().push(m.sys.line);
+            }
+        }).unwrap();
+        assert_eq!(o.text, "done\n");
+        assert_eq!(shots.len(), 4, "a blank before each of 3 frames, and the one that ends it");
+        assert_eq!(ends.len(), 3);
+        for (f, shot) in shots.iter().enumerate().skip(1) {
+            for (y, line) in shot.iter().enumerate() {
+                let want: Vec<u32> = (0..crate::video::ACTIVE_W).map(|x| u9_expected(y, x)).collect();
+                assert!(*line == want, "frame {f} line {y}: first wrong pixel at x {}", line.iter().zip(&want).position(|(a, b)| a != b).unwrap());
+            }
+        }
+        let worst = ends.iter().max().unwrap();
+        eprintln!("U9 margin: the last palette (line 199's) lands in line {ends:?}: {} lines to spare", 199 - *worst as i64);
+        assert!(*worst + 2 <= 199, "line 199's palette lands in line {worst}");
+        // Each palette between the beam's leaving its line (k + 1) and the
+        // line that next uses it starting (k + 16), at the emulator's speed.
+        assert_eq!(pushes.len(), 3);
+        let (mut early, mut late) = (usize::MAX, usize::MAX);
+        for frame in &pushes {
+            assert_eq!(frame.len(), 184 * 16);
+            for (k, block) in frame.chunks(16).enumerate() {
+                let (first, last) = (block[0], block[15]);
+                assert!(first >= k + 1 && last <= k + 15, "palette for line {}: written in lines {first}..={last}", k + 16);
+                early = early.min(first - (k + 1));
+                late = late.min(k + 15 - last);
+            }
+        }
+        eprintln!("U9 overtake margins: a palette starts at least {early} lines after its line ends, and ends at least {late} lines before its next line starts");
+        assert_eq!(r.m.sys.mem.map.shadow, shadow, "shadowing put back");
+        assert!(!r.m.sys.mem.map.ramwrt, "RAMWRT off");
+        assert_eq!(r.m.cpu.p & 0x04, i_before, "the interrupt mask as it was");
+        assert_eq!(r.exec("print(1 + 1)", 100).unwrap().text, "2\n");
+        // Reviewer #25.4: data never becomes an opcode. The generated code,
+        // decoded from each entry (M tracked by sep/rep), is only the
+        // templates' instructions, ends at its RTL, and its PEA operands
+        // are the palettes, line by line, entries 15 down to 0.
+        // And with a writer of no time at all (reviewer #33's faster
+        // machine): every G1 push of palette k comes after a beam check for
+        // line k + 2 or later, so no writing speed overtakes the beam.
+        let mut operands = Vec::new();
+        for (entry, end) in [(sym("S3_G0"), sym("S3_G0_END")), (sym("S3_G1"), sym("S3_G1_END"))] {
+            let in_g1 = entry == sym("S3_G1");
+            let mem = &r.m.sys.mem.fast;
+            let (mut pc, mut m8) = (entry as usize, false);
+            let (mut waited, mut n) = (None::<usize>, 0usize);
+            loop {
+                let op = mem[pc];
+                let len = match op {
+                    0x3B | 0x1B | 0xEB | 0x0A | 0x6B => 1,
+                    0xE2 | 0xC2 => { assert_eq!(mem[pc + 1], 0x20, "sep/rep #$20 only, at ${pc:06X}"); m8 = op == 0xE2; 2 }
+                    0xC9 if !m8 => { waited = Some(mem[pc + 1] as usize | (mem[pc + 2] as usize) << 8); 3 }
+                    0x29 | 0xA9 | 0xC9 => if m8 { 2 } else { 3 },
+                    0xB0 | 0x90 => 2,
+                    0xF4 => {
+                        if in_g1 {
+                            let k = n / 16;
+                            assert!(waited.is_some_and(|w| w >= k + 2), "palette k {k}: after a wait for line {waited:?}");
+                            n += 1;
+                        }
+                        operands.push(u16::from_le_bytes([mem[pc + 1], mem[pc + 2]]));
+                        3
+                    }
+                    0x8F | 0xAF => 4,
+                    _ => panic!("${op:02X} at ${pc:06X} is no template's"),
+                };
+                if op == 0x6B { assert_eq!(pc as u32, end, "the RTL ends it"); break; }
+                pc += len;
+            }
+        }
+        let want: Vec<u16> = (0..200).flat_map(|y| (0..16).rev().map(move |i| ((y * 16 + i) * 5 & 0xFFF) as u16)).collect();
+        assert!(operands == want, "the PEAs' operands are the palettes in order ({} of {})", operands.len(), want.len());
+    }
+
+    /// Graphics U9: examples/show3200.py, the demo, shows its 3200-colour
+    /// picture until a key: every line of a frame has its own 16 colours
+    /// (the same bands, a different palette), and the key ends it.
+    #[test]
+    fn u9_the_show3200_demo_shows_a_palette_a_line() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.load_program(include_str!("../examples/show3200.py")).unwrap();
+        let vbl = sym("s3_vbl");
+        let mut shot: Option<Vec<Vec<u32>>> = None;
+        let mut hits = 0;
+        let o = r.exec_hook("run()", 3000, vbl, &mut |m| {
+            hits += 1;
+            if hits == 3 {
+                shot = Some((0..200).map(|y| u9_line(m, y)).collect());
+                // a key, as the Pythia host types one (pythia_host.rs enqueue_key)
+                let tail = m.sys.mem.fast[KEYQ_TAIL as usize] as u16;
+                m.sys.mem.fast[(KEYQ_BUF + tail) as usize] = b' ';
+                m.sys.mem.fast[KEYQ_TAIL as usize] = ((tail + 1) & (KEYQ_LEN - 1)) as u8;
+            }
+        }).unwrap();
+        assert_eq!(o.text, "building 3200 colours...\nany key ends it\n");
+        assert_eq!(hits, 3, "the key, in before that blank's check, ended it there");
+        let shot = shot.unwrap();
+        let mut all = std::collections::HashSet::new();
+        for (y, line) in shot.iter().enumerate() {
+            // band i (40 of the 640 dots) is colour i of line y's palette
+            let bands: Vec<u32> = (0..16).map(|i| line[i * 40 + 20]).collect();
+            assert!(line.iter().enumerate().all(|(x, &c)| c == bands[x / 40]), "line {y}: 16 even bands");
+            if y > 0 {
+                assert_ne!(bands, shot[y - 1].iter().step_by(40).copied().collect::<Vec<_>>(), "line {y} has the line above's colours");
+            }
+            all.extend(bands);
+        }
+        eprintln!("U9 demo: {} distinct colours in one frame", all.len());
+        assert!(all.len() > 2000, "far more than SHR's 16 palettes hold at once: {}", all.len());
+    }
+
+    /// Graphics U9, reviewer #25: (1) making the code in bank $01 never
+    /// paints the screen, even with SHR shadowing on, and $C035 comes back
+    /// exactly; (2) ticks() counts every frame shown, by the beam: over
+    /// show3200(frames=30) it agrees with the emulator's frames.
+    #[test]
+    fn u9_show3200_keeps_shadowing_and_counts_every_frame() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.exec("import iigs; iigs.shr(320); iigs.clear(5); px = bytearray(32000); pal = bytearray(6400)", 600).unwrap();
+        r.exec("poke(0xC035, peek(0xC035) & 0xF7)", 100).unwrap();
+        let shadow = r.m.sys.mem.map.shadow;
+        assert_eq!(shadow & 0x08, 0, "SHR shadowing on for the test");
+        let screen = r.m.sys.mem.slow[0x1_2000..0x1_A000].to_vec();
+        let pix = sym("s3_pix");
+        let mut at_pix = None;
+        r.load_program("import iigs\npx = bytearray(32000)\npal = bytearray(6400)\nt = iigs.ticks()\niigs.show3200(px, pal, frames=30)\nprint(iigs.ticks() - t)\n").unwrap();
+        let ticks = sym("igb_ticks");
+        let mut frames = Vec::new();
+        let o = r.exec_hook("run()", 600, crate::threadsnake::EVERY, &mut |m| {
+            let pc = (m.cpu.pbr as u32) << 16 | m.cpu.pc as u32;
+            if pc == pix && at_pix.is_none() { at_pix = Some(m.sys.mem.slow[0x1_2000..0x1_A000].to_vec()); }
+            if pc == ticks { frames.push(m.sys.frame); }
+        }).unwrap();
+        let at_pix = at_pix.expect("s3_pix ran");
+        let first = at_pix.iter().zip(&screen).position(|(a, b)| a != b);
+        assert!(first.is_none(), "the generator painted $E1:{:04X}", 0x2000 + first.unwrap_or(0));
+        // and nothing of its state reaches $E1 while it runs: past the SCBs,
+        // $E1:9DC8-$9DFF, is as it was after the whole show
+        assert_eq!(r.m.sys.mem.slow[0x1_9DC8..0x1_9E00], screen[0x7DC8..0x7E00], "$E1:9DC8-$9DFF untouched");
+        assert_eq!(r.m.sys.mem.map.shadow, shadow, "$C035 exactly as it was");
+        let d: i64 = o.text.trim().parse().unwrap_or_else(|_| panic!("{:?}", o.text));
+        assert_eq!(frames.len(), 2);
+        let seen = (frames[1] - frames[0]) as i64;
+        assert!(d >= 30 && (d - seen).abs() <= 1, "ticks() {d} over {seen} frames");
+        r.exec("poke(0xC035, peek(0xC035) | 8)", 100).unwrap();
+    }
+
+    /// Graphics U9: frames=0 runs until a key, which ends it and is taken
+    /// (the next line typed doesn't start with it); Ctrl-C is a
+    /// KeyboardInterrupt, as in any long native; bad arguments are
+    /// refused before anything changes.
+    #[test]
+    fn u9_show3200_ends_on_a_key_and_refuses_bad_arguments() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.exec("import iigs; px = bytearray(32000); pal = bytearray(6400)", 600).unwrap();
+        r.sync();
+        r.type_line("iigs.show3200(px, pal)");
+        r.frames(30);
+        assert!(!screen(&r.m).iter().any(|l| l.trim_end() == ">>>"), "still showing after 30 frames");
+        let f0 = r.m.sys.frame;
+        r.press(b'q');
+        r.frames(3);
+        r.sync();
+        assert_eq!(r.exec("print('after')", 100).unwrap().text, "after\n", "the key ended it and was taken");
+        assert!(r.m.sys.frame - f0 < 20);
+        for from_keyboard in [false, true] {
+            r.sync();
+            r.type_line("iigs.show3200(px, pal)");
+            r.frames(10);
+            if from_keyboard { r.m.sys.adb.kbd = 0x83; } else { r.press(3); }
+            r.frames(5);
+            let o = r.exec("print('next')", 100).unwrap();
+            assert!(o.text.contains("KeyboardInterrupt"), "keyboard {from_keyboard}: {:?}", o.text);
+            assert!(o.text.ends_with("next\n"), "{:?}", o.text);
+        }
+        assert!(!r.m.sys.mem.map.ramwrt);
+        // Reviewer #33: a raise leaves the interrupt mask as the caller had
+        // it. Threadsnake always runs masked, so the test clears I at the
+        // native's entry, and reads it where vm_poll raises.
+        let (entry, raise) = (sym("s3_show"), sym("ts_raise_fc"));
+        let (mut f0, mut sent, mut at_raise) = (None, false, None);
+        let o = r.exec_hook("iigs.show3200(px, pal)", 300, crate::threadsnake::EVERY, &mut |m| {
+            let pc = (m.cpu.pbr as u32) << 16 | m.cpu.pc as u32;
+            if pc == entry { m.cpu.p &= !0x04; f0 = Some(m.sys.frame); }
+            if !sent && f0.is_some_and(|f| m.sys.frame > f + 10) {
+                let tail = m.sys.mem.fast[KEYQ_TAIL as usize] as u16;
+                m.sys.mem.fast[(KEYQ_BUF + tail) as usize] = 3;
+                m.sys.mem.fast[KEYQ_TAIL as usize] = ((tail + 1) & (KEYQ_LEN - 1)) as u8;
+                sent = true;
+            }
+            if pc == raise && at_raise.is_none() { at_raise = Some(m.cpu.p & 0x04); }
+        }).unwrap();
+        assert!(o.text.contains("KeyboardInterrupt"), "{:?}", o.text);
+        assert_eq!(at_raise, Some(0), "unmasked at the raise, as the caller had it");
+        r.m.cpu.p |= 0x04;
+        for torture in [false, true] {
+            if torture { r.torture(); }
+            for (line, err) in [
+                ("iigs.show3200(bytearray(10), pal)", "ValueError: show3200's pixels have 10 bytes; they need 32000"),
+                ("iigs.show3200(px, 'abc')", "ValueError: show3200's palettes have 3 bytes; they need 6400"),
+                ("iigs.show3200([1], pal)", "TypeError: show3200's pixels must be a bytearray or str, not list"),
+                ("iigs.show3200(px, 5)", "TypeError: show3200's palettes must be a bytearray or str, not int"),
+                ("iigs.show3200(px, pal, -1)", "ValueError: show3200's frames must be in range(0, 32768)"),
+                ("iigs.show3200(px, pal, frames=32768)", "ValueError: show3200's frames must be in range(0, 32768)"),
+                ("iigs.show3200(px, pal, 'a')", "TypeError: 'str' object cannot be interpreted as an integer"),
+                ("iigs.show3200(px, pal, 3, frames=2)", "TypeError: show3200() got multiple values for argument 'frames'"),
+                ("iigs.show3200(px, pal, wait=1)", "TypeError: show3200() got an unexpected keyword argument 'wait'"),
+                ("iigs.show3200(px)", "TypeError: show3200 expected at least 2 arguments, got 1"),
+                ("iigs.show3200(px, pal, 1, 2)", "TypeError: show3200 expected at most 3 arguments, got 4"),
+            ] {
+                assert_eq!(r.exec(line, 300).unwrap().text, format!("{err}\n"), "{line}");
+            }
+        }
+    }
+
+    /// threadsnake-graphics U1-C2: the drawing natives sample the frame
+    /// clock by work done, not a row (or a line, or 256 bytes) at a time,
+    /// and the samples stay under one blank (~70 lines, ~9,900 cycles)
+    /// apart, so no blank falls between two (#69; reviewer #25): from the
+    /// native's entry, between samples (ig_gsync's and ig_gtick_l's), and
+    /// to its end (ig_none, or a sprite's compile's sp_made), on the
+    /// dearest draws in both modes: fills, rect, line, clear, shr, hgr, a
+    /// compiled sprite's draw and compile, blit plain and keyed (its first
+    /// keyed call, so its tables are made), copy up and down. In wall time
+    /// too (reviewer #31: $E1 stores stretch, and a slow-mode frame is
+    /// ~17,000 cycles): every gap at most 75% of a frame in the emulator's
+    /// ticks, in fast mode and in slow.
+    #[test]
+    fn iigs_draws_sample_the_clock_by_work_well_under_a_frame_apart() {
+        const FRAME_TICKS: u64 = crate::timing::LINES as u64 * crate::timing::TICKS_LINE; // 238,944
+        let (tick, sync, done, made) = (sym("ig_gtick_l"), sym("ig_gsync"), sym("ig_none"), sym("sp_made"));
+        let mut bad = Vec::new();
+        for (mode, draw, native, most) in [
+            ("iigs.shr(320)", "iigs.fill(0, 0, 319, 199, 3)", "igb_fill", 70),
+            ("iigs.shr(640)", "iigs.fill(0, 0, 639, 199, 3)", "igb_fill", 70),
+            ("iigs.shr(320)", "iigs.fill(0, 0, 1, 199, 3)", "igb_fill", 40),
+            ("iigs.shr(320)", "iigs.fill(-4000, 0, 4000, 199, 3)", "igb_fill", 70),
+            ("iigs.shr(320)", "iigs.rect(0, 0, 319, 199, 3)", "igb_rect", 40),
+            ("iigs.shr(320)", "iigs.line(0, 0, 319, 199, 3)", "igb_line", 40),
+            ("iigs.shr(320)", "iigs.clear(5)", "igb_clear", 70),
+            ("iigs.shr(640)", "iigs.clear(1)", "igb_clear", 70),
+            ("iigs.shr(320)", "iigs.shr(640)", "igb_shr", 40),
+            ("iigs.shr(320)", "iigs.hgr()", "igb_hgr", 40),
+            ("iigs.shr(320); s = iigs.sprite(160, 60, 'ab' * 2400, 1)", "iigs.draw(s, 0, 0)", "sp_draw", 40),
+            ("iigs.shr(320); d = 'a\\x01' * 2400", "s = iigs.sprite(160, 60, d, 1)", "sp_sprite", 1500),
+            ("iigs.shr(320); b = bytearray(32000)", "iigs.blit(0, 0, 320, 200, b)", "bl_blit", 100),
+            ("iigs.shr(320); b = bytearray(range(256)) * 125", "iigs.blit(0, 0, 320, 200, b, 5)", "bl_blit", 400),
+            ("iigs.shr(640); b = bytearray(range(256)) * 125", "iigs.blit(0, 0, 640, 200, b, 1)", "bl_blit", 400),
+            ("iigs.shr(320); m = bytearray(range(160)) * 20; s = iigs.sprite(320, 20, m, mask=m)", "iigs.draw(s, -2, 0)", "sp_draw", 200),
+            ("iigs.shr(320)", "iigs.copy(0, 8, 319, 199, 0, -8)", "sc_copy", 100),
+            ("iigs.shr(320)", "iigs.copy(0, 0, 319, 191, 0, 8)", "sc_copy", 100),
+            ("iigs.shr(640)", "iigs.copy(0, 0, 639, 191, 0, 8)", "sc_copy", 100),
+        ] {
+          for fast in [true, false] {
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            assert_eq!(r.exec(&format!("import iigs; {mode}"), 600).unwrap().text, "");
+            if !fast {
+                // slow mode (CYAREG bit 7 clear): ~17,000 cycles a frame
+                let c = crate::cpu::Bus::read(&mut r.m.sys, 0xC036);
+                crate::cpu::Bus::write(&mut r.m.sys, 0xC036, c & 0x7F);
+            }
+            let entry = sym(native);
+            let (mut on, mut last, mut gap, mut samples, mut ended) = (false, 0u64, 0u64, 0usize, false);
+            let (mut lastt, mut gapt) = (0u64, 0u64);
+            let o = r.exec_hook(draw, 3000, crate::threadsnake::EVERY, &mut |m| {
+                let pc = (m.cpu.pbr as u32) << 16 | m.cpu.pc as u32;
+                if pc == entry && !ended {
+                    (on, last, lastt) = (true, m.cpu.cycles, m.sys.ticks);
+                } else if on && (pc == tick || pc == sync || pc == done || pc == made) {
+                    gap = gap.max(m.cpu.cycles - last);
+                    gapt = gapt.max(m.sys.ticks - lastt);
+                    (last, lastt) = (m.cpu.cycles, m.sys.ticks);
+                    if pc == tick { samples += 1; }
+                    if pc == done || pc == made { (on, ended) = (false, true); }
+                }
+            }).unwrap();
+            assert_eq!(o.text, "", "{draw}");
+            assert!(ended, "{draw}: never reached ig_none");
+            let speed = if fast { "fast" } else { "slow" };
+            let pct = gapt * 100 / FRAME_TICKS;
+            eprintln!("{speed}, {mode}; {draw}: {samples} ticks, the widest gap {gap} cycles, {pct}% of a frame");
+            if fast && gap > 9_900 { bad.push(format!("{draw}: samples {gap} cycles apart, a blank's length (~9,900) or more")); }
+            if gapt * 4 > FRAME_TICKS * 3 { bad.push(format!("{draw} ({speed}): samples {pct}% of a frame apart, over 75%")); }
+            if fast && samples > most { bad.push(format!("{draw}: {samples} ticks, over {most}")); }
+          }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
     /// T6b U3b (#24, #25): ig_args clears its keyword list after each use,
     /// so a native given keywords (bi_kwok) without a list of its own
     /// refuses them. Probed on a ROM where palette takes keywords.
@@ -2025,6 +3158,13 @@ mod tests {
             prog += "iigs.fill(-10, -10, 20, 5, 1)\n";
             want.fill((600, 150), (700, 151), 1);
             prog += "iigs.fill(600, 150, 700, 151, 1)\n";
+            // U1-C3: whole-byte spans crossing the 640 lines, aligned in
+            // both modes, in 320's only, and clipped wide
+            for ((x0, y0), (x1, y1), c) in [((8, 140), (15, 160), 1), ((2, 145), (9, 155), 2), ((4, 146), (11, 154), 3),
+                                            ((0, 148), (639, 153), 1), ((-3, 147), (1000, 152), 2), ((316, 149), (323, 152), 3)] {
+                want.fill((x0, y0), (x1, y1), c);
+                prog += &format!("iigs.fill({x0}, {y0}, {x1}, {y1}, {c})\n");
+            }
             want.rect((10, 20), (5, 145), 2);
             prog += "iigs.rect(10, 20, 5, 145, 2)\n";
             want.rect((100, 149), (330, 152), 1);
@@ -2480,12 +3620,40 @@ mod tests {
             for body in ["    i = 0\n    while i < 30:\n        i += 1\n", "    iigs.fill(0, 0, 319, 199, 1)\n"] {
                 r.load_program(&format!("import iigs\niigs.play({track})\nwhile iigs.playing():\n{body}print(iigs.playing())\n")).unwrap();
                 r.sync();
+                // play()'s entry: the frame ig_t0 (its time base, #76) takes
+                // a value; the sentinel can't be one ig_fc reaches here.
+                let t0a = { let img = assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF).unwrap(); img.symbols["ig_t0"] };
+                crate::cpu::Bus::write(&mut r.m.sys, t0a, 0xFF);
+                crate::cpu::Bus::write(&mut r.m.sys, t0a + 1, 0xFF);
                 for c in b"run()\r" { r.press(*c); }
-                let log = voice_log(&mut r, 0, b as usize);
+                let mut entry = None;
+                let tx0 = r.m.sys.scc.b.tx.len();
+                let mut log = Vec::new();
+                for f in 0..b as usize {
+                    r.frames(1);
+                    if entry.is_none() && (crate::cpu::Bus::read(&mut r.m.sys, t0a) != 0xFF || crate::cpu::Bus::read(&mut r.m.sys, t0a + 1) != 0xFF) { entry = Some(f); }
+                    log.push((sounding(&r, 0), voice(&r, 0).freq ^ ((voice(&r, 0).size as u16 & 7) << 13)));
+                    if r.m.sys.scc.b.tx.len() > tx0 && r.m.sys.scc.b.tx.ends_with(b">>> ") { break; }
+                }
                 let got = changes(&log);
                 assert_eq!(got.len(), 4, "{body}: {got:?}");
-                for (g, w) in got.iter().zip(want) {
-                    assert!((*g as i32 - w).abs() <= 1, "{body}: boundaries {got:?}, want {want:?}");
+                if !torture {
+                    for (g, w) in got.iter().zip(want) {
+                        assert!((*g as i32 - w).abs() <= 1, "{body}: boundaries {got:?}, want {want:?}");
+                    }
+                } else {
+                    // (Lead's ruling on reviewer #31: with the collector
+                    // sampling too (C5b), +-1 from the first sound still
+                    // fails under torture (18 for 20): the first note sounds
+                    // after play()'s copy and wave load, real frames now
+                    // counted. So under torture the boundaries are pinned
+                    // from play()'s entry instead, within +3/-1.)
+                    let entry = entry.expect("play() was entered");
+                    let start = log.iter().position(|e| e.0).unwrap();
+                    let from: Vec<i32> = got.iter().map(|g| (start + g) as i32 - entry as i32).collect();
+                    for (g, w) in from.iter().zip(want) {
+                        assert!(*g >= w - 1 && *g <= w + 3, "{body}: boundaries from play()'s entry {from:?}, want {want:?} +3/-1");
+                    }
                 }
                 assert!(String::from_utf8_lossy(&r.m.sys.scc.b.tx).ends_with("False\n>>> "), "playing() false at the end");
                 r.sync();
@@ -2988,7 +4156,7 @@ mod tests {
         let sync = "        jsr ig_dsync            ; (the counter clock's sync: #69, #75)\n";
         for (file, cut, put) in [("threadsnake/iigs.s", format!("igb_line:\n{sync}"), "igb_line:\n".to_string()),
                                  ("threadsnake/gc.s", "        FRAME_ENTER @nt         ; (the collector's ticks: U6b, #75)\n".to_string(), String::new()),
-                                 ("threadsnake/iigs.s", "        jsr ig_dtick            ; (a tick a row)\n        inc ig_y\n".to_string(), "        jsr ig_dtick            ; (a tick a row)\n        jsr ig_frame\n        inc ig_y\n".to_string())] {
+                                 ("threadsnake/iigs.s", "        jsr ig_dtick\n@nt:    inc ig_y\n".to_string(), "        jsr ig_dtick\n        jsr ig_frame\n@nt:    inc ig_y\n".to_string())] {
             let cut_files: Vec<(&str, String)> = files.iter().map(|(n, t)| {
                 if *n == file {
                     assert!(t.contains(&cut), "{cut}");
@@ -3097,7 +4265,15 @@ mod tests {
             r.press(3);
             settle(&mut r, tx0);
             // renewed: the accumulator runs on (no halt between), the deadline moves
-            r.load_program("import iigs\ni = 0\nwhile i < 40:\n    iigs.note(1, 44000, 5)\n    j = 0\n    while j < 50:\n        j += 1\n    i += 1\n").unwrap();
+            // (The deadline must outlast the longest pass between renewals,
+            // or "renewed" means nothing. Measured (C5b, igb_note's entries
+            // by emulator frame): the worst pass is 2 frames plain and 5
+            // under torture (the first, which collects); the old level clock
+            // lost the frames a long collection spanned, so 5 passed then.
+            // Deadline: 5 plain (2.5x), 10 under torture (2x). The
+            // unrenewed note above halts at its deadline in both modes.)
+            let dl = if torture { 10 } else { 5 };
+            r.load_program(&format!("import iigs\ni = 0\nwhile i < 40:\n    iigs.note(1, 44000, {dl})\n    j = 0\n    while j < 50:\n        j += 1\n    i += 1\n")).unwrap();
             r.sync();
             let tx0 = r.m.sys.scc.b.tx.len();
             let tx0 = r.m.sys.scc.b.tx.len();

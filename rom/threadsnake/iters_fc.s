@@ -120,6 +120,7 @@ bi_drain:
 ; tuple's, dict's, set's, view's, and their reversed forms.
 bd_kinds:
         .word 0, 1, 1, 0, 1, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 0, 0
+        .word 0                 ; IT_BYTES (ints only)
         .assert * - bd_kinds = IT_N * 2, "an iterator kind without its drain flag"
         .assert IT_RANGE = 0 && IT_STR = 3 && IT_ENUM = 8 && IT_ZIP = 9 && IT_GEN = 15 && IT_INST = 16, "bd_kinds' order"
 
@@ -132,6 +133,8 @@ rs_rerun:
         .byte 0                 ; TY_SUPER
         .byte 0                 ; TY_DESCR
         .byte 0                 ; TY_MODULE
+        .byte 1                 ; TY_BYTES
+        .byte 0                 ; TY_SPRITE
         .assert * - rs_rerun = TY_N, "a heap type without its rerun flag"
         .assert TY_STR = 1, "rs_rerun's order"
         .assert TY_RANGE = 5, "rs_rerun's order"
@@ -166,6 +169,7 @@ IN_D       = 2              ; it_natv: as its d cell says
 it_natv:
         .byte 1, 1, 1, 1, 1, 1, 1, 1, IN_D, IN_D, 1, 1, 1, 1, 1, 0
         .byte 0                 ; IT_INST
+        .byte 1                 ; IT_BYTES
         .assert * - it_natv = IT_N, "an iterator kind without its native flag"
         .assert IT_ENUM = 8, "it_natv's order"
         .assert IT_ZIP = 9, "it_natv's order"

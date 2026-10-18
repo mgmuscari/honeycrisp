@@ -181,6 +181,69 @@ machine's heap.
 **Targets:** a 16×16 masked sprite in under 3,000 cycles (10+ a frame
 beside the moves); a full-width 8-line scroll in under a frame.
 
+### Part 5. Compiled sprites (U8; Maddy, 2026-10-18)
+
+blit's keyed draw floors at ~25 cycles a byte (a table-driven mask per
+byte). The 65816 answer is code made from the sprite's own bytes, so
+each pixel costs one store.
+
+- `s = iigs.sprite(w, h, data, key=None)` takes w, h, data and key as
+  blit does. It compiles once, for the mode of line 0 at that moment,
+  and returns a sprite: a new heap type, `type(s).__name__ == 'sprite'`.
+  `iigs.draw(s, x, y)` draws it. This is a module function rather than
+  `s.draw`: it takes U1-A's module-attribute fast path, and no method
+  row is added (reviewer #18, #3.2).
+- **The object** (TY_SPRITE, which the collector never scans) holds the
+  w, h, key and mode, a **snapshot** of the data's bytes taken at
+  compile time (so a bytearray changed later changes neither path), and
+  the code. Its size is counted in one pass before the allocation and
+  checked after the emit. Over one bank: ValueError. The collector
+  never moves an object (gc.s), and the code is position-independent
+  anyway: long,X addressing only, with no reference to itself.
+- **The code** runs with X = the sprite's top-left byte offset in the
+  screen. Every instruction is one of these templates, at 16-bit M and
+  X throughout (reviewer #18.1):
+  - a prologue: `REP #$30`;
+  - each byte pair: opaque `LDA #v; STA $E1xxxx,X`; partly keyed
+    `LDA $E1xxxx,X; AND #keep; ORA #v; STA $E1xxxx,X`; wholly keyed,
+    nothing;
+  - `JSL` to the frame clock's tick, after a row once ~6,000 cycles of
+    stores have been emitted since the last, so the clock's guarantee
+    holds at any size (Part 1's Rule);
+  - `RTL`.
+
+  keep and v come from blit's own tables (bl_keep, bl_vk) for the key
+  and mode, so the bytes stored are blit's by construction. A row with
+  an odd number of bytes ends with a pair whose second byte is kept.
+  That byte, one past the sprite's row, is read and written back
+  unchanged.
+- **mask= (Maddy, 2026-10-18: alpha).** `iigs.sprite(..., mask=m)`
+  takes m (a str or bytearray, the same size and packing as data) in
+  place of key. Giving both is a ValueError. A pixel shows where its
+  mask pixel is nonzero, so the sprite can use all 16 colours. It
+  compiles to the same templates: keep is bl_keep's for key 0 of the
+  mask's byte, and v is the data's bits outside keep. The draw costs the
+  same as a keyed one. The mask is copied with the data. The fallback is
+  blit's own path (mode, alignment, clipping, errors) with one extra row
+  loop (sprite.s sp_mloop, picked at blit.s bl_core's draw by sp_mk).
+  blit gains no mask= of its own: that's the smaller change, and it
+  leaves blit's API alone. Pinned against a Rust model of the mask, in
+  both modes, under torture.
+- **The compiled path runs only when** the sprite is wholly on the
+  screen, x is whole bytes, and line y is in the compiled mode.
+  Otherwise draw is `blit(x, y, w, h, snapshot, key)`, which has the
+  same behaviour, clipping and errors (in blit's words) and is only
+  slower.
+- **Pins:** draw and blit leave identical screens for random sprites,
+  keyed and plain, in both modes, at several positions, off each edge,
+  and after a mode change. The snapshot holds after the source is
+  mutated. The CPU itself decodes the emitted code as it runs, and only
+  template instructions at M = X = 0, ending at the object's RTL, are
+  allowed. The clock's gap is checked on the largest sprite. Torture
+  runs with sprites alive. help and reference lines are pinned.
+- **Target:** a 16×16 keyed sprite in ≤ 3,000 cycles net; the plain one
+  lower.
+
 ## Consequences
 
 - **New public API in ROM,** documented in the agent's reference
@@ -256,3 +319,78 @@ with slicing, like T1's containers). U4–U6 are small natives.
    640; any other x raises ValueError.
 3. **Order:** U1 (Part 1, no API change) lands first and is measured; the
    rest follows in the same run, pipelined.
+
+## As built (2026-10-18, feature/threadsnake-graphics)
+
+U0 0515392, U2 f71a360, U3 a8f2217, U4 5bfee90, U5 3ff72b2; U1 (A, B',
+C1, C2, C3) and U6a (vbl, ticks) on feature/threadsnake-graphics-u1,
+merged at 89a8e44 with this line's copy (U6); U7 the demo, reference
+and this table; C4 (fill's ragged ends). U8 (compiled sprites, Part 5)
+is a later addition.
+
+**Before and after** (cycles a call, total with the loop; a frame is
+~37,000 cycles; 62c0c1c's from Part 1's profile, after's on U7's tree,
+2,000 iterations):
+
+| Call | Before | After |
+|---|---|---|
+| `for` loop alone | 1,055 | 1,092 |
+| `poke(768, 3)` | 2,324 | 2,380 |
+| `iigs.plot(10, 10, 3)` | 5,252 | 3,067 (net 1,975; target 2,000) |
+| `iigs.fill` 8x8, byte-aligned (8..15) | 11,045 | 5,466 (net 4,374; target 4,500) |
+| `iigs.fill` 8x8, ragged (9..16) | 13,355 | 6,067 (net 4,975; C4's target 5,000) |
+| `iigs.fill` 1x8 (9..9) | — | 5,369 (6,648 before C4) |
+| a 160-byte SHR line from Python | ~227,000 (160 pokes) | 4,765 (`poke(addr, b)`) |
+| `iigs.blit` 16x16, no key | — | 7,180 |
+| `iigs.blit` 16x16, key | — | 11,736 (target 3,000: not met) |
+| `iigs.copy`, a full-width 8-line band | — | 15,959 (target: under a frame, met) |
+| `b[i]` of a bytearray | — | 2,341 |
+
+Block moves (bytearray slices, `+`, `*`, block peek/poke, blit's rows,
+copy) are MVN at 7.04-8.05 cycles a byte: the design's "2 cycles a
+byte" isn't reachable on the 65816.
+
+**The demo,** examples/sprites.py: 8 balls (20x20 compiled sprites,
+iigs.sprite once each then iigs.draw, each with a black margin that
+erases its last place) over 60 star streaks animated by rotating 8
+palette entries with one 16-byte poke, paced by vbl(), timed by ticks():
+**30 updates a second, steady** (every update exactly 2 frames; ticks()
+agrees with the emulator's count). Unpaced an update is 1.68 frames, so
+0.32 of a frame (16%) waits in vbl(). 10 balls is 2.0 frames unpaced and
+no longer steady at 2 (2.5 paced), so 8 is the most at 2 frames; 1 frame
+isn't reachable. With plain blits it was 20 a second (3 frames).
+Pinned by rom.rs the_sprite_demo_runs_steady (at most 2 frames an
+update, every update alike).
+
+**Decisions taken in the build** (each in its commit):
+- bytearray lives in $FD (bytearray.s): $FF had ~6 KB free, not 17 KB.
+- A slice never changes a bytearray's size (Maddy's decision 1),
+  including `del` of a non-empty slice; a str is bytes to bytearray(),
+  `in`, `+` and slice assignment (deviations doc).
+- Block poke/peek refuse the reference's "Don't poke" spans, checked
+  whole first (today's single-byte poke refuses nothing, and stays so).
+- blit's `w` is byte-aligned like `x`; the mode is line y's. copy's dx,
+  dy are a displacement.
+- ticks() counts from `import iigs`, not power-on. blit and copy sample
+  the counter clock on the way out, so a blank spent inside one is
+  counted (the demo's ticks() undercounted by a quarter without it).
+
+**Open:**
+- ticks() still undercounts ~8% in an unpaced blit-heavy loop (edges
+  that fall between polls in Python code: the edge clock's limit).
+- Block peek/poke's fixed cost is ~2,700 cycles, not ~1,500 (the span
+  check over 9 ranges and the argument checks).
+- Compiled sprites (U8) for the keyed-sprite target.
+
+## U9 on real hardware (checklist, Maddy's IIgs)
+
+- Run `examples/show3200.py`. Every line should show its own colours,
+  with no wrong or torn lines anywhere on the screen.
+- The emulator puts the last palette 5 lines before the line that
+  needs it; that margin rests on its model of slow-RAM timing. If the
+  writes run slower than the model, the last lines tear at the bottom.
+  An overtake would look different: a repeating 8-line colour pattern
+  from the top, not tearing at the bottom. Each palette now waits for
+  its own beam check (reviewer #33), so an overtake points to a wrong
+  vertical counter read, not to speed.
+- Keys: any key ends it, and Ctrl-C raises KeyboardInterrupt.

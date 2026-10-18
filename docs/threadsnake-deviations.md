@@ -69,6 +69,39 @@ CPython's `%c` goes) it is `OverflowError: %c arg not in range(256)`.
 Pinned by `tests/threadsnake/unicode.py`, `tests/threadsnake/chr_bytes.py`
 and `tests/threadsnake/percent_c_dev.py`.
 
+## bytearray
+
+`bytearray` (graphics U2) is CPython's, with these differences:
+
+- A str is bytes here, so it is one wherever CPython wants bytes:
+  `bytearray('hi')` takes its bytes with no encoding (CPython:
+  `TypeError: string argument without an encoding`; an encoding, as in
+  `bytearray('hi', 'ascii')`, is taken and not read), and a str is a run
+  of bytes to `in`, to `+` and to slice assignment (CPython: TypeError).
+- A slice never changes a bytearray's size (Maddy, 2026-10-18: a
+  framebuffer never moves): assigning a different number of bytes to a
+  slice is `ValueError: attempt to assign bytes of size 3 to slice of size
+  2`, and deleting a non-empty slice is `ValueError` too (CPython resizes
+  for both). `append`, `extend`, `pop`, `del b[i]`, `+=` and `*=` do
+  change it, as CPython's.
+- Methods: `append`, `extend`, `pop`, `clear` and `copy` only (no
+  `insert`, `remove`, `find`, `hex`, `decode` ...: AttributeError).
+- At most 65,516 bytes (one heap bank, as a str): past that,
+  `MemoryError`.
+
+Pinned by `tests/threadsnake/bytearray_str_dev.py`.
+
+## iigs.ticks() counts the frames the VM sees
+
+`iigs.ticks()` (no CPython counterpart) is the frame routine's count: a
+frame is counted when the beam has crossed line 192 since the clock's
+last sample, and the VM samples it at every poll and in its long loops
+(graphics C5). A builtin that runs longer than a frame without a sample
+(`sorted(range(2000))`, ~138 frames) loses all but one of the frames it
+spans, so over such work ticks() runs slow. A loop paced by `iigs.vbl()`
+is counted exactly. A VBL-interrupt counter would close the gap; it is
+not built.
+
 ## Sets of strs, tuples and frozensets iterate in another order
 
 Ints hash as CPython's (`hash(n) == n`, `hash(-1) == -2`), so a set of ints
@@ -880,6 +913,14 @@ running machine) and listed in Pythia's reference.
   its line prints, so an error is never invisible. A caught one, a
   program that ends normally and an agent's EXEC that raises all leave
   the picture up (mailbox #3, Seam 3).
+- `show3200(pixels, palettes, frames=0)` (graphics U9) has no CPython
+  counterpart. It writes its generated code to bank $01's
+  $6000-$A00F (its state from $A000) and leaves it there, so anything a program poked into
+  that range is lost (poke() allows bank $01). It also changes the
+  SCBs: line L names palette 15 - L mod 16. After it returns, the
+  picture stays on screen with the last 16 palettes it wrote, so the
+  colours are right only for lines 184-199. A key ends it and is
+  taken; Ctrl-C raises KeyboardInterrupt.
 
 ## Not pinned by the oracle (the REPL, not the language)
 

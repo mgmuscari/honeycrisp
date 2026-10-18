@@ -168,7 +168,7 @@ pub fn peak(o: u8) -> usize {
 pub const C_NOTIMPL: u32 = 0x10;
 pub const C_BUILTIN: u32 = 0x40;
 pub const C_EXC: u32 = 0x0A00;
-pub const BI_N: u32 = 106;
+pub const BI_N: u32 = 110;
 pub const EX_N: u32 = 31;
 pub const GS_EPOCH: usize = 0;
 pub const GS_NAME: usize = 6;

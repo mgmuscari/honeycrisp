@@ -357,6 +357,8 @@ bi_names:
         .byte 7,"<bisrc>", 9,"<findsrc>" ; (T6a U8, U8b)
         .byte 4,"<fw>", 4,"save"        ; (T7b U8, U9)
         .byte 3,"dir", 4,"help", 6,"locals", 5,"<sig>" ; (the agent's helpers: pause.s)
+        .byte 3,"hex", 3,"bin", 3,"oct" ; (numfmt.s, graphics U0)
+        .byte 9,"bytearray"             ; (bytearray.s, graphics U2)
 ; ...then the iigs module's natives, builtins BI_N on (T6b, mailbox #8), in
 ; the same run, so builtin k is still name KW_N + k...
 ig_names:
@@ -365,6 +367,10 @@ ig_names:
         .byte 5,"<hgr>", 7,"<hplot>", 7,"<hline>", 7,"<mouse>", 6,"<tone>"
         .byte 6,"<note>", 12,"<instrument>", 11,"<wavetable>", 6,"<stop>"
         .byte 6,"<play>", 9,"<playing>"
+        .byte 5,"<vbl>", 7,"<ticks>"  ; (threadsnake-graphics U6)
+        .byte 6,"<blit>", 6,"<copy>"    ; (graphics U5, U6)
+        .byte 8,"<sprite>", 6,"<draw>"  ; (graphics U8)
+        .byte 10,"<show3200>"           ; (graphics U9)
 ; ...then the names of methods and of the attributes and keyword arguments
 ; builtins know (methods.s: MT_FIRST + j is the j-th).
 mt_names:
@@ -392,6 +398,7 @@ mt_names:
         .byte 4,"mode"          ; (iigs.shr's keyword, T6b U2)
         .byte 6,"frames", 4,"wave", 3,"vol" ; (iigs.note's, instrument's: U6a)
         .byte 1,"v", 4,"loop"   ; (iigs.play's: U6b)
+        .byte 4,"mask"          ; (iigs.sprite's: graphics U8)
 ; ...then the names gens.s's helpers use (compiled on first use, prelude.s
 ; gl_src), interned at boot so a program's names can't crowd them out
 ; (mailbox #87)
@@ -695,7 +702,9 @@ ts_binary:
         ldx #ec_concat & $FFFF
         jmp ts_raise_fc
 @smul:  cmp #B_MUL
-        bne @generic
+        beq @smul2
+        brl @generic
+@smul2:
         lda t1
         lsr a
         bcc @nonint
@@ -706,7 +715,13 @@ ts_binary:
         bcc @nbits
         jmp bin_err
 @nbits: jsr ts_type             ; a list or tuple
-        cmp #TY_LIST
+        cmp #TY_BYTES
+        bne @nba
+        jsl ba_binary_l         ; (bytearray.s: carry set, r0 the result)
+        bcc @gen1
+        rts
+@gen1:  brl @generic
+@nba:   cmp #TY_LIST
         beq @seq
         cmp #TY_TUPLE
         bne @t1str
@@ -731,7 +746,14 @@ ts_binary:
         jsr ts_type1
         cmp #TY_LIST
         beq @rep
-        cmp #TY_TUPLE
+        cmp #TY_BYTES
+        bne @nbrep
+        jsr ts_swap01           ; n * bytearray: as bytearray * n
+        jsr ts_swap_err
+        jsl ba_binary_l
+        bcc @generic
+        rts
+@nbrep: cmp #TY_TUPLE
         bne @generic
 @rep:   lda t0
         lsr a
@@ -1651,7 +1673,11 @@ ty_heap: .word ty_free & $FFFF, ty_str & $FFFF, ty_code & $FFFF
         .word ty_super & $FFFF
         .word ty_property & $FFFF ; (a descriptor: by its kind, ts_raise)
         .word ty_module & $FFFF
+        .word ty_bytes & $FFFF
+        .word ty_sprite & $FFFF
         .assert * - ty_heap = TY_N * 2, "a heap type without a name"
+ty_bytes: .byte "bytearray",0
+ty_sprite: .byte "sprite",0
 ty_cell: .byte "cell",0
 ty_object: .byte "object",0
 ty_super: .byte "super",0
@@ -1927,8 +1953,12 @@ ts_print_value:
         lda #'>'
         jmp ts_putc
 @nfn:   cmp #TY_MODULE
-        bne @gen
+        bne @nmod
         jmp mo_print
+@nmod:  cmp #TY_BYTES
+        bne @gen
+        jsl ba_print_l          ; (bytearray.s, $FD)
+        rts
 @gen:   lda #'<'                ; <TYPE object>
         jsr ts_putc
         jsr ts_typename

@@ -80,7 +80,8 @@ IT_GEN     = 15             ; a generator (TY_GEN, gens.s): a = its frame
                             ; its code, d = next()'s default while resumed
 IT_INST    = 16             ; GET_ITER's for an instance iterator (U10): a = it;
                             ; its step is __next__'s frame (dunders.s)
-IT_N       = 17
+IT_BYTES   = 17             ; a = the bytearray, b = the next index (bytearray.s)
+IT_N       = 18
 
 ; A = the heap type (TY_*) of t0, with p2 = t0; or $FFFF when t0 is not
 ; a heap object (an int, a name or an immediate).
@@ -138,6 +139,8 @@ ts_len:
         cmp #TY_LIST
         beq @seq
         cmp #TY_TUPLE
+        beq @seq
+        cmp #TY_BYTES           ; (a bytearray: +4 too)
         beq @seq
         cmp #TY_VIEW
         bne @nview
@@ -204,6 +207,9 @@ ts_iter_m:
         beq @seq
         ldx #IT_STR
         cmp #TY_STR
+        beq @seq
+        ldx #IT_BYTES
+        cmp #TY_BYTES
         beq @seq
         ldx #IT_DICT
         cmp #TY_DICT
@@ -319,7 +325,14 @@ it_next: .word nx_range & $FFFF, nx_seq & $FFFF, nx_seq & $FFFF
         .word nx_zip & $FFFF, nx_revseq & $FFFF, nx_revlist & $FFFF
         .word nx_rdict & $FFFF, nx_rdict & $FFFF, nx_rdict & $FFFF
         .word nx_gen & $FFFF, nx_gen & $FFFF ; (IT_INST: a frame too)
+        .word nx_bytes & $FFFF
         .assert * - it_next = IT_N * 2, "an iterator kind without a next"
+
+; a bytearray: its bytes, as ints (bytearray.s).
+nx_bytes:
+        jsl ba_next_l
+        ora #$0000              ; (Z from A: the veneer's plb took it; carry kept)
+        rts
 
 ; range: a is the value, until it reaches stop (from either side).
 nx_range:
@@ -481,6 +494,7 @@ it_names: .word ty_rangeit & $FFFF, ty_listit & $FFFF, ty_tupleit & $FFFF
         .word ty_zip & $FFFF, ty_reversed & $FFFF, ty_listrevit & $FFFF
         .word ty_rdictit & $FFFF, ty_rdvalit & $FFFF, ty_rditemit & $FFFF
         .word ty_generator & $FFFF, ty_iterator & $FFFF
+        .word ty_bytesit & $FFFF
         .assert * - it_names = IT_N * 2, "an iterator kind without a name"
 ty_generator: .byte "generator",0
 ty_iterator: .byte "iterator",0
@@ -499,6 +513,7 @@ ty_tupleit: .byte "tuple_iterator",0
 ty_strit: .byte "str_ascii_iterator",0
 ty_dictit: .byte "dict_keyiterator",0
 ty_setit: .byte "set_iterator",0
+ty_bytesit: .byte "bytearray_iterator",0
 
 ; r0 = a new str of the one character in A's low byte.
 ; Entry A16 I16; exit A16 I16. A, X, Y, p0 clobbered.
@@ -1548,13 +1563,18 @@ ts_eq:
         beq @seq
         cmp #TY_DICT
         beq @ht
+        cmp #TY_BYTES
+        beq @ba
         cmp #TY_SET
         bne @no
 @ht:    pla
         jmp ht_eq2
+@ba:    pla
+        jsl ba_eq_l             ; (bytearray.s: carry)
+        rts
 @view:  pla
         jmp vw_eq
-@no:    bra eq_other
+@no:    jmp eq_other
 @str:   pla
         jsr str_cmp
         cmp #2
@@ -1712,7 +1732,11 @@ ts_subscr:
         jmp dict_get
 @ndict: jsr ts_bool2int
         jsr ts_type
-        cmp #TY_LIST
+        cmp #TY_BYTES
+        bne @nba
+        jsl ba_subscr_l         ; (bytearray.s)
+        rts
+@nba:   cmp #TY_LIST
         beq @seq
         cmp #TY_TUPLE
         beq @seq
@@ -2112,7 +2136,11 @@ ts_contains:
         cmp #TY_STR
         bne @nstr
         jmp str_contains
-@nstr:  cmp #TY_RANGE
+@nstr:  cmp #TY_BYTES
+        bne @nba
+        jsl ba_contains_l       ; (bytearray.s: carry)
+        rts
+@nba:   cmp #TY_RANGE
         bne @nrange
         jmp rg_contains
 @nrange:
@@ -2353,6 +2381,11 @@ ts_setitem:
         jsr ts_type
         cmp #TY_LIST
         beq @list
+        cmp #TY_BYTES
+        bne @nba
+        jsl ba_setitem_l        ; (bytearray.s)
+        rts
+@nba:
         cmp #TY_DICT
         bne @nd
         jmp dict_set
@@ -2393,7 +2426,11 @@ di_inst: jsr ts_type
 ts_delitem:
         jsr err_ab
         jsr ts_type
-        cmp #TY_DICT
+        cmp #TY_BYTES
+        bne @nba
+        jsl ba_delitem_l        ; (bytearray.s)
+        rts
+@nba:   cmp #TY_DICT
         bne @nd
         jmp dict_del
 @nd:    jsr is_slice
