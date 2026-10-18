@@ -530,7 +530,13 @@ ex_uncaught:
         jsr vm_discard
         jsr ex_class            ; (p2: ex_cur) a silent exit: no line, and
         ldy #EX_FLAGS           ; on as ex_then says
-        lda [p2],y
+        lda [p2],y              ; (a hard stop, KILL's: the writer is
+        and #EXF_HARD           ; abandoned, T7b U8, #26)
+        beq @soft
+        jsl pw_reset_l          ; (at once, before a re-run can open one)
+        jsr ex_class
+        ldy #EX_FLAGS
+@soft:  lda [p2],y
         and #EXF_SILENT
         beq @loud
         lda f:ex_then

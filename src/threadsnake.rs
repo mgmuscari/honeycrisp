@@ -10,6 +10,9 @@ use crate::cpu::Bus;
 use crate::machine::Machine;
 use crate::rom::{KEYQ_BUF, KEYQ_HEAD, KEYQ_LEN, KEYQ_TAIL, TS_FLAGS, TS_PROGRAM, TS_PROGRAM_LEN, TS_SERIAL, TS_TORTURE};
 
+/// `Repl::exec_hook`'s `bp` for a hook run before every instruction.
+pub const EVERY: u32 = u32::MAX - 1;
+
 /// What the REPL prints when it is ready for the next line.
 pub const PROMPT: &[u8] = b">>> ";
 
@@ -83,6 +86,22 @@ impl Repl {
         self.m.sys.write(TS_FLAGS as u32, TS_SERIAL | TS_TORTURE);
     }
 
+    /// T7b U10a: every compile from here on goes through the ROM's
+    /// verifier (verify.s, TSF_VERIFY); a reject is SystemError: bad
+    /// bytecode. A test's switch: nothing in the ROM sets it.
+    /// T7b U10b: every compile from here on is saved as a cache image and
+    /// loaded back, and the program runs what was loaded (cache.s,
+    /// TSF_ROUNDTRIP). A test's switch.
+    pub fn roundtrip_compiles(&mut self) {
+        let f = self.m.sys.read(TS_FLAGS as u32 + 1);
+        self.m.sys.write(TS_FLAGS as u32 + 1, f | 2);
+    }
+
+    pub fn verify_compiles(&mut self) {
+        let f = self.m.sys.read(TS_FLAGS as u32 + 1);
+        self.m.sys.write(TS_FLAGS as u32 + 1, f | 1);
+    }
+
     /// Put a ProDOS image (.po, 140K) in slot 6 drive 1, where `import`
     /// and `open()` read (T6a).
     pub fn insert_disk(&mut self, image: &[u8]) -> Result<(), String> {
@@ -106,6 +125,13 @@ impl Repl {
     /// reach (T7a U1). Page 3's low half is Palimpsest's boot sector
     /// buffer only, unused once Threadsnake runs.
     pub fn call(&mut self, addr: u32, a: u16, max: u64) -> Result<crate::cpu::Cpu, String> {
+        self.call_hook(addr, a, max, u32::MAX, |_| {})
+    }
+
+    /// `call`, with `at` run each time the CPU is about to execute the
+    /// instruction at long address `bp` (T7b U7b: a power cut before each
+    /// block write is the image as it stands there).
+    pub fn call_hook(&mut self, addr: u32, a: u16, max: u64, bp: u32, mut at: impl FnMut(&mut Machine)) -> Result<crate::cpu::Cpu, String> {
         const STUB: u16 = 0x0370;
         let saved = self.m.cpu.clone();
         let code = [0x22, addr as u8, (addr >> 8) as u8, (addr >> 16) as u8, 0x80, 0xFE];
@@ -127,6 +153,9 @@ impl Repl {
             if self.m.cpu.pbr == 0 && self.m.cpu.pc == STUB + 4 {
                 out = Ok(self.m.cpu.clone());
                 break;
+            }
+            if (self.m.cpu.pbr as u32) << 16 | self.m.cpu.pc as u32 == bp {
+                at(&mut self.m);
             }
             self.m.cpu.step(&mut self.m.sys);
         }
@@ -194,6 +223,13 @@ impl Repl {
     /// the frame it was typed in).
     /// Err carries what was printed when `budget` frames ran out.
     pub fn exec(&mut self, line: &str, budget: u64) -> Result<Output, String> {
+        self.exec_hook(line, budget, u32::MAX, &mut |_| {})
+    }
+
+    /// `exec`, with `at` run each time the CPU is about to execute the
+    /// instruction at long address `bp`, or (`bp` = EVERY) before every
+    /// instruction (T7b U10a: the live compare).
+    pub fn exec_hook(&mut self, line: &str, budget: u64, bp: u32, at: &mut dyn FnMut(&mut Machine)) -> Result<Output, String> {
         let mut pending: Vec<u8> = line.bytes().chain([b'\r']).collect();
         pending.reverse();
         let typed_at = self.m.sys.scc.b.tx.len();
@@ -202,7 +238,11 @@ impl Repl {
                 let c = pending.pop().unwrap();
                 queue_keys(&mut self.m, &[c]);
             }
-            self.m.run_frame();
+            match bp {
+                u32::MAX => self.m.run_frame(),
+                EVERY => self.m.run_frame_each(at),
+                _ => self.m.run_frame_hook(bp, at),
+            }
             let tx = &self.m.sys.scc.b.tx;
             if pending.is_empty() && tx.len() > typed_at && tx.len() >= self.seen + PROMPT.len() && tx.ends_with(PROMPT) {
                 let text = String::from_utf8_lossy(&tx[self.seen..tx.len() - PROMPT.len()]).into_owned();

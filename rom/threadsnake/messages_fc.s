@@ -46,6 +46,7 @@ ec_unclosed: .byte "SyntaxError: '(' was never closed",0
 ec_unmatched: .byte "SyntaxError: unmatched ')'",0
 ec_colon: .byte "SyntaxError: expected ':'",0
 ec_parens: .byte "SyntaxError: too many nested parentheses",0
+ec_execkind: .byte "TypeError: exec() and eval() run a module's code object, not a function's",0
 ec_break: .byte "SyntaxError: 'break' outside loop",0
 ec_continue: .byte "SyntaxError: 'continue' not properly in loop",0
 ec_return: .byte "SyntaxError: 'return' outside function",0

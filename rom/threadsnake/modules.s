@@ -1020,6 +1020,7 @@ fl_read:
         ldx #1
         ldy #1
         jsr bi_nargs
+        jsr fl_wdrop            ; (a dropped writer first: T7b U8b)
         jsl pd_begin_l          ; (a disk session of its own)
         jsl vt_need_l           ; (the volume table: sys.path's '/NAME's,
         bcs @vols               ; as <findsrc>'s, lead #39)
@@ -1039,6 +1040,7 @@ bi_findsrc:
         ldx #2
         ldy #2
         jsr bi_nargs
+        jsr fl_wdrop            ; (a dropped writer first: T7b U8b)
         jsl pd_begin_l
         jsl vt_need_l           ; (the volume table, and sys.path's '/NAME'
         bcs @vols               ; for each other online volume: T7a U4)
@@ -1466,6 +1468,375 @@ bi_fcode:
         sta ts_flags
         jmp p0_r0
 
+; ---- writing (T7b U8) ------------------------------------------------------------
+
+; <fw>(op, ...): open()'s writing natives, for prodos.s fl_src's class
+; (one file open for writing at a time, #18: pdwrite.s's handle).
+; - <fw>(0, path, mode): the Python path opened, mode 1 'w' (replaced by
+;   swap, or made) or 2 'a' (appended to, or made); a new file is TXT;
+; - <fw>(1, s): the str s written, each '\n' as CR (ProDOS text, #2.7);
+; - <fw>(2): flush (a commit); <fw>(3): close (a commit, then closed).
+; Each in a disk session of its own (the motors off after). None, or the
+; ProDOS error as CPython's OSError (fw_err).
+bi_fw:
+        ldx #1
+        ldy #3
+        jsr bi_nargs
+        jsr bi_arg0
+        jsr bi_int
+        lda m0
+        bne @L1486
+        brl fw_open
+@L1486:
+        cmp #1
+        beq fw_wr
+        cmp #4
+        bne @f5
+        jmp fw_prog
+@f5:    cmp #5
+        bne @f6
+        jmp fw_watch
+@f6:    cmp #6
+        bne @fc
+        jmp fw_need
+@fc:
+        jsl pd_begin_l
+        lda #$0001              ; (the writer's lookups: strict, #104)
+        sta f:pd_wchk
+        lda m0
+        cmp #2
+        bne @close
+        jsl pw_flush_l
+        bra @done
+@close: jsl pw_close_l
+@done:  php
+        pha
+        jsl pd_done_l
+        pla
+        plp
+        bcc fw_none
+        jmp fw_err0
+fw_none:
+        lda #C_NONE
+        sta r0
+        stz r0+2
+        rts
+fw_wr:  jmp fw_write
+
+; <fw>(4): the program buffer (run()'s source, zero-terminated at
+; ts_program) as a str (T7b U9, save()).
+fw_prog:
+        lda #ts_program & $FFFF
+        sta p1
+        lda #^ts_program
+        sta p1+2
+        ldy #$0000              ; its length
+        M8
+@n:     lda [p1],y
+        beq @end
+        iny
+        bne @n
+@end:   M16
+        tya
+        pha
+        jsr str_new             ; p0 = the str
+        lda p0
+        clc
+        adc #6
+        sta p2
+        lda p0+2
+        sta p2+2
+        pla
+        jsr ts_copy
+        jmp p0_r0
+
+; save(name): prelude <save>(name), a tail call (T7b U9).
+bi_save:
+        ldx #1
+        ldy #1
+        jsr bi_nargs
+        lda #PL_SAVE            ; (compiled the first time: gens.s)
+        jsr gn_load
+        jsr bi_arg0
+        lda t0
+        sta r0
+        lda t0+2
+        sta r0+2
+        lda f:pl_tab+PL_SAVE*4
+        sta f:tc_fn
+        lda f:pl_tab+PL_SAVE*4+2
+        sta f:tc_fn+2
+        rts
+
+; A read, while a writer is open: a collection first, and the writer
+; committed if its file object is gone (U8b, #44: CPython's refcount has
+; closed it by then, so the read sees what it wrote).
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+fl_wdrop:
+        lda f:pw_hst
+        beq @x
+        jsr gc_collect
+        jsl pw_dropped_l
+@x:     rts
+
+; <fw>(5, f): the writer's file object, held weakly (pdwrite.s pw_obj,
+; U8b: a collection that finds it unreachable has it committed).
+fw_watch:
+        lda f:pw_hst
+        beq @x
+        ldy #4
+        lda [bi_args],y
+        sta f:pw_obj
+        ldy #6
+        lda [bi_args],y
+        sta f:pw_obj+2
+@x:     jmp fw_none
+
+; <fw>(6, n): the next open('w') will write n bytes (save(), U12, audit
+; A5): pw_need := the blocks that takes (a seedling, or a sapling and its
+; index: the buffer is 64K at most), and 2 to spare (the folder's new
+; block, PYNAMES's), which pw_room checks before anything is allocated.
+fw_need:
+        ldy #4
+        lda [bi_args],y
+        sta t0
+        ldy #6
+        lda [bi_args],y
+        sta t0+2
+        jsr bi_int
+        lda m0+2
+        bne @big
+        lda m0
+        clc
+        adc #511
+        bcs @big
+        xba                     ; / 512
+        lsr a
+        and #$007F
+        bne @d
+        inc a                   ; (an empty file: its key block)
+@d:     cmp #2
+        bcc @s
+        inc a                   ; (the index)
+@s:     clc
+        adc #2
+        bra @set
+@big:   lda #128+1+2
+@set:   sta f:pw_need
+        jmp fw_none
+
+; <fw>(0, path, mode)
+fw_open:
+        ldy #4                  ; the path: a str
+        lda [bi_args],y
+        sta t0
+        ldy #6
+        lda [bi_args],y
+        sta t0+2
+        jsr str_t0
+        bcs @str
+        lda t0
+        sta err_a
+        lda t0+2
+        sta err_a+2
+        ldx #ec_fname & $FFFF
+        jmp ts_raise_fc
+@str:   lda t0
+        sta err_b               ; (its repr, for the error)
+        lda t0+2
+        sta err_b+2
+        ldy #8                  ; the mode: 1, 2
+        lda [bi_args],y
+        sta t0
+        ldy #10
+        lda [bi_args],y
+        sta t0+2
+        jsr bi_int
+        lda m0
+        sta f:pw_pmode
+        lda #$0004              ; (TXT: text mode writes text)
+        sta f:pw_ctyp
+        lda f:pw_hst            ; a writer open: dropped? (a collection
+        beq @free               ; first: U8b, #44; the commit after it)
+        jsr gc_collect
+        jsl pw_dropped_l
+@free:
+        jsl pd_begin_l
+        jsl vt_need_l           ; (sys.path's '/NAME's, as a read's)
+        bcs @vols
+        jsr md_volsync
+@vols:  lda err_b               ; p1 = its characters
+        clc
+        adc #6
+        sta p1
+        lda err_b+2
+        sta p1+2
+        ldy #4
+        lda #$0001              ; (the writer's lookups: strict, #104)
+        sta f:pd_wchk
+        lda [err_b],y
+        jsl pw_openpy_l
+        php
+        pha
+        lda #$0000              ; (fw_need's count is for this open only)
+        sta f:pw_need
+        jsl pd_done_l
+        pla
+        plp
+        bcs @L1608
+        brl fw_none
+@L1608:
+        jmp fw_err
+
+; <fw>(1, s): s's characters, '\n' made CR, through pd_index (512 at a
+; time; pdwrite.s's own scratch outside pw_crpy and pw_freeold).
+fw_write:
+        ldy #4
+        lda [bi_args],y
+        sta t0
+        ldy #6
+        lda [bi_args],y
+        sta t0+2
+        jsr str_t0
+        bcs @str
+        lda #C_NONE             ; (the class checked it: not reached)
+        sta r0
+        stz r0+2
+        rts
+@str:   lda t0                  ; p2: the characters; m1: how many left
+        clc
+        adc #6
+        sta p2
+        lda t0+2
+        sta p2+2
+        ldy #4
+        lda [t0],y
+        sta m1
+        jsl pd_begin_l
+        lda #$0001              ; (the writer's lookups: strict, #104)
+        sta f:pd_wchk
+@chunk: lda m1
+        bne @more
+        jsl pd_done_l
+        jmp fw_none
+@more:  ldy #$0000              ; up to 512 into pd_index
+        M8
+@cp:    lda [p2],y
+        cmp #10
+        bne @c
+        lda #13
+@c:     tyx
+        sta f:pd_index,x
+        M16
+        iny
+        tya
+        cmp m1
+        bcs @cut
+        cpy #512
+        M8
+        bcc @cp
+        M16
+@cut:   tya                     ; (Y: this chunk's length)
+        sta m1+2
+        lda p2
+        clc
+        adc m1+2
+        sta p2
+        bcc @p
+        inc p2+2
+@p:     lda m1
+        sec
+        sbc m1+2
+        sta m1
+        lda #pd_index & $FFFF
+        sta f:pw_src
+        lda #^pd_index
+        sta f:pw_src+2
+        lda p2                  ; (pw_write uses p2: kept)
+        pha
+        lda p2+2
+        pha
+        lda m1+2
+        jsl pw_write_l
+        ply
+        sty p2+2
+        ply
+        sty p2
+        bcc @chunk
+        pha
+        jsl pd_done_l
+        pla
+        bra fw_err0
+
+; The ProDOS error A of a write, as CPython's (the path in err_b for
+; fw_err; none for fw_err0's: a write, a flush, a close).
+fw_err0:
+        ldx #$0000
+        bra fw_e
+fw_err:
+        ldx #$0001
+fw_e:   and #$00FF
+        sta m0
+        txa
+        sta m0+2                ; (1: a path to name)
+        ldx #$0000
+@find:  lda fw_errs,x           ; code, message with a path, without
+        and #$00FF
+        beq @got                ; (0: the last, EIO)
+        cmp m0
+        beq @got
+        txa
+        clc
+        adc #5
+        tax
+        bra @find
+@got:   lda m0+2
+        beq @nop
+        lda fw_errs+1,x
+        bra @r
+@nop:   lda fw_errs+3,x
+@r:     tax
+        jmp ts_raise
+fw_errs:
+        .byte $46
+        .word e_fnf & $FFFF, e_wnf0 & $FFFF
+        .byte $44
+        .word e_fnf & $FFFF, e_wnf0 & $FFFF
+        .byte $4B
+        .word e_isdir & $FFFF, e_eio & $FFFF
+        .byte $4E
+        .word e_perm & $FFFF, e_perm0 & $FFFF
+        .byte $2B
+        .word e_rofs & $FFFF, e_rofs0 & $FFFF
+        .byte $48
+        .word e_nospc & $FFFF, e_nospc & $FFFF
+        .byte $49
+        .word e_nospc & $FFFF, e_nospc & $FFFF
+        .byte $40
+        .word e_inval & $FFFF, e_inval0 & $FFFF
+        .byte $45
+        .word e_wvol & $FFFF, e_wvol & $FFFF
+        .byte $2E
+        .word e_swap & $FFFF, e_swap & $FFFF
+        .byte $50
+        .word e_onew & $FFFF, e_onew & $FFFF
+        .byte $43
+        .word e_wclosed & $FFFF, e_wclosed & $FFFF
+        .byte 0
+        .word e_eio & $FFFF, e_eio & $FFFF
+e_wnf0: .byte "FileNotFoundError: [Errno 2] No such file or directory",0
+e_perm: .byte "OSError: [Errno 13] Permission denied: ",7,0
+e_perm0: .byte "OSError: [Errno 13] Permission denied",0
+e_rofs: .byte "OSError: [Errno 30] Read-only file system: ",7,0
+e_rofs0: .byte "OSError: [Errno 30] Read-only file system",0
+e_nospc: .byte "OSError: [Errno 28] No space left on device",0
+e_inval: .byte "OSError: [Errno 22] Invalid argument: ",7,0
+e_inval0: .byte "OSError: [Errno 22] Invalid argument",0
+e_wvol: .byte "OSError: a write's '/NAME' names a volume and a folder, or a volume no drive holds now",0
+e_swap: .byte "OSError: the disk was changed while a file was open for writing",0
+e_onew: .byte "OSError: only one file may be open for writing",0
+e_wclosed: .byte "ValueError: I/O operation on closed file.",0
+
 e_fnf:  .byte "FileNotFoundError: [Errno 2] No such file or directory: ",7,0
 e_eio:  .byte "OSError: [Errno 5] Input/output error",0
 e_isdir: .byte "OSError: [Errno 21] Is a directory: ",7,0
@@ -1485,6 +1856,7 @@ e_bigmap: .byte "OSError: the name map of folder ",7," is over 8 KB",0
 bi_imp: ldx #3
         ldy #3
         jsr bi_nargs
+        jsr im_check            ; (a cache's code can call it: #53, #93.2)
         jsr bi_arg0             ; sys.modules[name], if done
         jsr md_found
         bcs @mode
@@ -1632,6 +2004,75 @@ bi_imp: ldx #3
         sta f:tc_fn+2
         rts
 
+; <imp>'s arguments as the compiler gives them, else TypeError (T7b
+; U10b-1, #93.2: a cache's code can call it with anything): the name a
+; str (md_found reads its bytes), the fromlist None or a tuple of strs (the
+; names mode 2 reads), the mode an int 0-3.
+; Entry A16 I16; exit A16 I16. A, X, Y, t0, p1, p2 clobbered.
+im_check:
+        jsr bi_arg0
+        jsr ts_type
+        cmp #TY_STR
+        bne @bad
+        ldy #10                 ; the mode
+        lda [bi_args],y
+        bne @bad
+        ldy #8
+        lda [bi_args],y
+        lsr a
+        bcc @bad
+        cmp #4
+        bcs @bad
+        jsr im_list             ; the fromlist
+        lda p1
+        sta t0
+        lda p1+2
+        sta t0+2
+        bne @tup
+        lda t0
+        cmp #C_NONE
+        beq @x
+        bra @bad
+@tup:   jsr ts_type
+        cmp #TY_TUPLE
+        bne @bad
+        ldy #4
+        lda [p1],y
+        asl a
+        asl a
+        clc
+        adc #8
+        sta t0                  ; (past the last item)
+        ldy #8
+@i:     cpy t0
+        bcs @x
+        phy
+        lda t0
+        pha
+        lda [p1],y
+        sta t0
+        iny
+        iny
+        lda [p1],y
+        sta t0+2
+        jsr ts_type
+        tax
+        pla
+        sta t0
+        ply
+        cpx #TY_STR
+        bne @bad
+        iny
+        iny
+        iny
+        iny
+        bra @i
+@x:     rts
+@bad:   ldx #e_imparg & $FFFF
+        jmp ts_raise
+e_imparg: .byte "TypeError: <imp>() takes a name, a tuple of names or None, and a mode 0-3",0
+e_impstar: .byte "TypeError: <impstar>() takes a module",0
+
 ; p1 = <imp>'s fromlist (its second argument).
 ; Entry A16 I16; exit A16 I16. A, Y clobbered.
 im_list:
@@ -1715,7 +2156,12 @@ bi_impstar:
         ldy #1
         jsr bi_nargs
         jsr bi_arg0
-        jsr mo_dict             ; t3: its dict, held
+        jsr ts_type             ; (a module: a cache's code can call it with
+        cmp #TY_MODULE          ; anything, #93.2; mo_dict reads its +8)
+        beq @mod
+        ldx #e_impstar & $FFFF
+        jmp ts_raise
+@mod:   jsr mo_dict             ; t3: its dict, held
         lda t3
         sta p0
         lda t3+2

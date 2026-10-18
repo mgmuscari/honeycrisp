@@ -67,6 +67,13 @@ vt_own   = vt_ent + 16*VT_UNITS ; unit u's '/NAME' str the ROM put in sys.path,
                             ; identity, so a program's own entry is never
                             ; touched (U5b, #54). A GC root (gc.s gc_roots,
                             ; U5c): an address it names can't be reused.
+vt_seen  = vt_own + 4*VT_UNITS ; T7b U7d: each volume name read since the
+VT_SEEN  = 5                ; reset (a length, 15 characters; 0: free), so
+                            ; a write's '/X' can tell an ejected volume
+                            ; from a folder (pw_strict); VT_SEEN at most,
+vt_sovf  = vt_seen + 16*VT_SEEN ; then this set: some went unrecorded
+vt_t1    = vt_sovf + 2      ; vt_saw's scratch
+vt_t2    = vt_sovf + 4
 VT_BAD   = $FE              ; an entry's length: a disk that can't be read
                             ; (online, so a root, but no name to match)
 pd_index = $030400          ; a sapling's index block (512)
@@ -77,7 +84,7 @@ PD_EMAP  = $0100            ; pd_ferr: a name map past PD_MAP_MAX (no
                             ; ProDOS error: theirs are a byte)
 PD_HEAD  = 20               ; the map's version line, its CR included
 PD_BUF_L = $006C00          ; (bridge.s PD_BUF, long)
-        .assert fl_keep + 2 <= pd_unit && pd_scan + 2 <= sn_trk && sn_spin < pd_cerr && pd_cerr + 2 <= vt_root && vt_own + 4*VT_UNITS <= cp_imn && cp_imn < pd_index && pd_index + 512 <= md_mods, "prodos.s's state in bank $03"
+        .assert fl_keep + 2 <= pd_unit && pd_scan + 2 <= sn_trk && sn_spin < pd_cerr && pd_cerr + 2 <= vt_root && vt_t2 + 2 <= cp_imn && cp_imn < pd_index && pd_index + 512 <= md_mods, "prodos.s's state in bank $03"
         .assert pd_map >= nm_heads + (NM_HASH+1)*2 && pd_map + PD_MAP_MAX <= rp_src, "the name map's room in bank $03"
 
         LONG pd_find_l, pd_find
@@ -85,6 +92,8 @@ PD_BUF_L = $006C00          ; (bridge.s PD_BUF, long)
         LONG pd_done_l, pd_done
         LONG pd_begin_l, pd_begin
         LONG pd_blk_l, pd_blk
+        LONG pd_wblk_l, pd_wblk
+        LONG pd_wprot_l, pd_wprot
         LONG vt_need_l, vt_need
         LONG vt_reset_l, vt_reset
         LONG vt_sync1_l, vt_sync1
@@ -113,7 +122,7 @@ pd_find:
 @root:  jsr pd_setunit
         lda f:pd_pe             ; "/...": from the root, as "..." is,
         bne @some               ; unless its first component names
-        brl @nf                 ; another online volume (#5)
+        brl @nfr                ; another online volume (#5)
 @some:  lda [p1]
         and #$00FF
         cmp #'/'
@@ -124,14 +133,14 @@ pd_find:
         lda f:pd_ce
         cmp f:pd_cp
         bne @vol
-        brl @nf
+        brl @nfr
 @vol:   jsr vt_match            ; carry set: that volume, A its unit
         bcc @notv
         jsr pd_setunit
         lda f:pd_ce             ; ('/VOL' alone is, as '/', no file)
         cmp f:pd_pe
         bcc @vrest
-        brl @nf
+        brl @nfr
 @vrest: inc a
         sta f:pd_cp
         bra @comp
@@ -168,12 +177,20 @@ pd_find:
         sta f:pd_rnm
         lda f:pd_ce
         cmp f:pd_pe
-        bcs @ret0               ; ('/ROOT' alone: as '/')
+        bcs @nfr                ; ('/ROOT' alone: as '/')
         inc a
         sta f:pd_cp
         brl @comp
 @ret0:  lda #$0000
 @ret:   clc
+        rts
+@nfr:   lda f:pw_wdir           ; a volume's root itself: no file, but a
+        beq @nf                 ; write's folder (pdwrite.s pw_openpy, T7b
+        lda #$000F              ; U7d): carry set, storage type $F, key 2
+        sta f:pd_est
+        lda #2
+        sta f:pd_ekey
+        sec
         rts
 @nf:    lda #$0000
         clc
@@ -451,6 +468,8 @@ pd_entry:
         sta f:pd_nblk
         lda f:pd_dkey
         sta f:pd_dblk
+        lda #$0000              ; (3,s: the block the chain came from; the
+        pha                     ; key block's prev link is 0)
         lda #$0001              ; (slot 0 of the key block: its header)
         pha
         lda f:pd_dblk           ; (a key block of 0: a damaged disk)
@@ -467,7 +486,12 @@ pd_entry:
         jsr pd_block
         bcc @blk1
         brl @err
-@blk1:
+@blk1:  lda f:pd_wchk           ; a writer's lookup (#104: reads stay
+        beq @slot               ; tolerant, to get files off damaged media):
+        lda f:PD_BUF_L          ; its prev link the block we came from, as
+        cmp 3,s                 ; check() has it (U12, audit A1): else a
+        beq @slot               ; damaged chain, never followed
+        brl @bad
 @slot:  lda 1,s
         cmp #13
         bcs @next
@@ -517,12 +541,15 @@ pd_entry:
         inc a
         sta 1,s
         bra @slot
-@next:  lda f:PD_BUF_L+2        ; the next block
+@next:  lda f:pd_dblk           ; (the block we came from)
+        sta 3,s
+        lda f:PD_BUF_L+2        ; the next block
         sta f:pd_dblk
         lda #$0000
         sta 1,s
         brl @blk
 @found: plx
+        pla
         pla
         lda f:PD_BUF_L,x
         and #$00FF
@@ -544,11 +571,13 @@ pd_entry:
         sec
         rts
 @none:  pla
+        pla
         clc
         rts
 @bad:   lda #$27
         sta f:pd_ferr
 @err:   pla
+        pla
         clc
         rts
 
@@ -659,6 +688,198 @@ pd_blk:
 @e35:   ply
         plx
         brl @err
+
+; pd_wblk (T7b U6): PD_BUF to block A of unit pd_unit, then read back
+; from the drive and compared. The block is kept (pd_wsav) and the
+; session's one-block cache forgets PD_BUF first; write-protect is read
+; before any seek or store; unit 0 through the bridge's wrblk, units 1
+; and 2 through sony.s's sn_wrts, one drive session at a time as
+; pd_blk's. Then pd_blk reads the block (the cache forgotten: from the
+; drive), and it must equal the block kept. KILL and Ctrl-C (vm_poll)
+; get in while the drive spins up, seeks or recalibrates, never once a
+; block's first store is made (pd_wpt; the 3.5" writes a block in one
+; store session), so a stop never leaves half a block written. A 3.5"
+; write wants 2.8 MHz: at 1 MHz ($C036) it is $27, nothing written.
+; A = 0, carry clear: written; PD_BUF holds it and the cache names it
+; (T7a's carry: a block written, then read, is what was written).
+; Carry set, A = ProDOS's error, the cache naming nothing and PD_BUF the
+; block meant: $2B write-protected (nothing written), $2D a block past
+; the disk, $28 no disk, $27 I/O (its sector not found, the write cut
+; short, or the read-back not what was written).
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+pd_wblk:
+        pha                     ; (1,s: the block)
+        M8
+        lda #$FF                ; (PD_BUF is no longer a block read)
+        sta f:pd_cunit
+        M16
+        ldx #$01FE
+@sv:    lda f:PD_BUF_L,x
+        sta f:pd_wsav,x
+        dex
+        dex
+        bpl @sv
+        lda f:pd_unit
+        and #$00FF
+        beq @w0
+        brl @w35
+@w0:    jsr sn_close            ; (a 3.5" session: ended)
+@w0l:   lda 1,s
+        jsl BR_WRBLK
+        and #$00FF
+        cmp #PD_BUSY
+        bne @w0d
+        lda f:pd_wpt            ; (a store made: no poll until the block's
+        and #$00FF              ; end)
+        bne @w0l
+        jsl vm_poll_l
+        bra @w0l
+@w0d:   cmp #$0000
+        bne @L725
+        brl @back
+@L725:
+        brl @err
+@w35:   lda 1,s                 ; a 3.5" drive: 1,600 blocks
+        cmp #SN_BLOCKS
+        bcc @fast
+        lda #$002D
+        brl @err
+@fast:  lda f:$00C036           ; at 2.8 MHz ($C036 bit 7), or refused: a
+        and #$0080              ; slow write begins too late after its
+        bne @in                 ; address field and can't keep the
+        lda #$0027              ; handshake (sony.s sn_wfld)
+        brl @err
+@in:    lda f:pd_on             ; (a 5.25" session: ended)
+        and #$00FF
+        cmp #PD_ON
+        bne @open
+        jsl BR_PDOFF
+@open:  lda f:pd_unit
+        and #$00FF
+        dec a
+        jsr sn_open
+        bcc @wp
+        cmp #$0001
+        bne @e35
+        jsl vm_poll_l
+        bra @open
+@wp:    lda #SN_CSTIN           ; no disk: $28
+        jsr sn_stat
+        beq @disk
+        lda #$0028
+        bra @e35
+@disk:  lda f:pd_unit           ; the writer's drive: its disk switched?
+        and #$00FF              ; (pdwrite.s pw_watch, T7b U7e: $2E)
+        cmp f:pw_swu
+        bne @wpt
+        lda f:pw_swhit
+        bne @sw
+        lda #SN_SWCH
+        jsr sn_stat
+        beq @wpt
+        lda #$0001
+        sta f:pw_swhit
+@sw:    lda #$002E
+        bra @e35
+@wpt:   lda #SN_WRTPRT          ; protected (low): $2B, before the seek
+        jsr sn_stat
+        bne @map
+        lda #$002B
+        bra @e35
+@map:   lda 1,s
+        jsr sn_map
+        pha                     ; (1,s: the request; 3,s: the block)
+@r35:   lda 1,s
+        jsr sn_wrts
+        bcc @ok35
+        cmp #$0001              ; (busy: a seek's yield, or the retry)
+        bne @f35
+        jsl vm_poll_l
+        bra @r35
+@f35:   ply
+@e35:   brl @err
+@ok35:  ply
+@back:  lda 1,s                 ; read back, from the drive (the cache
+        jsr pd_blk              ; forgot PD_BUF above)
+        bcc @cmp
+        lda f:pd_ferr
+        bra @err
+@cmp:   ldx #$01FE
+@c:     lda f:PD_BUF_L,x
+        cmp f:pd_wsav,x
+        bne @diff
+        dex
+        dex
+        bpl @c
+        pla
+        lda #$0000
+        clc
+        rts
+@diff:  lda #$0027
+@err:   sta f:pd_ferr           ; (A: the error)
+        M8
+        lda #$FF                ; (the cache names nothing)
+        sta f:pd_cunit
+        M16
+        ldx #$01FE              ; PD_BUF: the block meant
+@rs:    lda f:pd_wsav,x
+        sta f:PD_BUF_L,x
+        dex
+        dex
+        bpl @rs
+        pla
+        lda f:pd_ferr
+        sec
+        rts
+
+; pd_wprot (T7b U8c, #56): unit pd_unit's disk write-protected? Its
+; status only: A = 0, carry clear; carry set, A = $2B (protected), $28 (no
+; disk) or a read's error. Nothing is written, nothing seeks.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+pd_wprot:
+        lda f:pd_unit
+        and #$00FF
+        bne @s35
+        jsr sn_close            ; (a 3.5" session: ended)
+@l:     lda #$0000
+        jsl BR_WPCHK
+        and #$00FF
+        cmp #PD_BUSY
+        bne @d
+        jsl vm_poll_l
+        bra @l
+@d:     cmp #$0000
+        beq @ok
+        sec
+        rts
+@ok:    clc
+        rts
+@s35:   lda f:pd_on             ; (a 5.25" session: ended)
+        and #$00FF
+        cmp #PD_ON
+        bne @open
+        jsl BR_PDOFF
+@open:  lda f:pd_unit
+        and #$00FF
+        dec a
+        jsr sn_open
+        bcc @st
+        cmp #$0001
+        bne @e
+        jsl vm_poll_l
+        bra @open
+@st:    lda #SN_CSTIN
+        jsr sn_stat
+        beq @in
+        lda #$0028
+@e:     sec
+        rts
+@in:    lda #SN_WRTPRT
+        jsr sn_stat
+        bne @ok
+        lda #$002B
+        sec
+        rts
 
 ; Put the file found (pd_est, pd_ekey, pd_eeof: a seedling or a sapling)
 ; at [p0]: carry set and pd_left = its length, with CR LF and a lone CR
@@ -826,6 +1047,7 @@ pd_done:
         jsr sn_close            ; (and a 3.5" session's: T7a U4)
 pd_begin:
         lda #$0000
+        sta f:pd_wchk           ; (a read's session: tolerant, #104)
         sta f:pd_mkey
         sta f:pd_scan           ; (the 3.5" drives' status: read again)
         lda #$FFFF              ; (nothing in PD_BUF from this session)
@@ -872,6 +1094,11 @@ vt_reset:
         dex
         dex
         bpl @o
+        ldx #16*VT_SEEN         ; (no name seen yet; vt_sovf clear)
+@s:     sta f:vt_seen,x
+        dex
+        dex
+        bpl @s
         rts
 
 ; Carry clear, A = the root's unit: the table read, as far as this
@@ -950,7 +1177,14 @@ vt_scan:
         pha
         jsr sn_end
         pla
-        bne @new                ; (switched: read its name again)
+        beq @kept
+        lda 1,s                 ; (switched: a writer's drive keeps it,
+        cmp f:pw_swu            ; pdwrite.s pw_watch)
+        bne @new
+        lda #$0001
+        sta f:pw_swhit
+        bra @new                ; (switched: read its name again)
+@kept:
         lda 1,s
         jsr vt_off
         lda f:vt_ent,x
@@ -1030,6 +1264,8 @@ vt_read:
         bcc @c
         plb
         pla
+        lda 1,s                 ; (the name remembered: vt_saw)
+        jsr vt_saw
         bra @x
 @none:  lda 1,s
         jsr vt_off
@@ -1039,6 +1275,148 @@ vt_read:
         M16
 @x:     pla
         jsr vt_unsync
+        rts
+
+;  Unit A's name (its entry, just read) put in vt_seen, unless there
+; already (compared without regard to case); vt_sovf set when it's full.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+vt_saw:
+        jsr vt_off
+        txa
+        sta f:vt_t1             ; (its entry's offset)
+        lda #$0000
+        sta f:vt_t2             ; (the slot's)
+@slot:  lda f:vt_t2
+        cmp #16*VT_SEEN
+        bcs @full
+        tax
+        lda f:vt_seen,x
+        and #$00FF
+        beq @put
+        jsr vt_sameseen
+        bcs @x
+        lda f:vt_t2
+        clc
+        adc #16
+        sta f:vt_t2
+        bra @slot
+@put:   ldy #$0000              ; its 16 bytes
+@c:     tya
+        clc
+        adc f:vt_t1
+        tax
+        lda f:vt_ent,x
+        pha
+        tya
+        clc
+        adc f:vt_t2
+        tax
+        pla
+        sta f:vt_seen,x
+        iny
+        iny
+        cpy #16
+        bcc @c
+@x:     rts
+@full:  lda #$0001
+        sta f:vt_sovf
+        rts
+
+; Carry set when vt_seen's slot at vt_t2 names the entry at vt_t1: the
+; lengths equal and the names, without regard to case.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+vt_sameseen:
+        lda f:vt_t2
+        tax
+        lda f:vt_seen,x
+        and #$00FF
+        pha                     ; (1,s: the length)
+        lda f:vt_t1
+        tax
+        lda f:vt_ent,x
+        and #$00FF
+        cmp 1,s
+        bne @no
+        ldy #$0001              ; the characters, 1 .. length
+@c:     tya
+        dec a
+        cmp 1,s
+        bcs @yes
+        tya
+        clc
+        adc f:vt_t1
+        tax
+        lda f:vt_ent,x
+        jsr pd_upper
+        pha
+        tya
+        clc
+        adc f:vt_t2
+        tax
+        lda f:vt_seen,x
+        jsr pd_upper
+        cmp 1,s
+        bne @no2
+        pla
+        iny
+        bra @c
+@no2:   pla
+@no:    pla
+        clc
+        rts
+@yes:   pla
+        sec
+        rts
+
+; Carry set when the component pd_cp .. pd_ce of [p1] is a name in
+; vt_seen (without regard to case). For pw_strict.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+vt_wasvol:
+        lda #$0000
+        sta f:vt_t2
+@slot:  lda f:vt_t2
+        cmp #16*VT_SEEN
+        bcs @no
+        tax
+        lda f:vt_seen,x
+        and #$00FF
+        beq @nx
+        sta f:vt_t1             ; (the length against the component's)
+        lda f:pd_ce
+        sec
+        sbc f:pd_cp
+        cmp f:vt_t1
+        bne @nx
+        lda f:pd_cp
+        tay
+@c:     tya
+        cmp f:pd_ce
+        bcs @yes
+        lda [p1],y
+        jsr pd_upper
+        pha
+        tya
+        sec
+        sbc f:pd_cp
+        clc
+        adc f:vt_t2
+        tax
+        lda f:vt_seen+1,x
+        jsr pd_upper
+        cmp 1,s
+        bne @ne
+        pla
+        iny
+        bra @c
+@ne:    pla
+@nx:    lda f:vt_t2
+        clc
+        adc #16
+        sta f:vt_t2
+        bra @slot
+@yes:   sec
+        rts
+@no:    clc
         rts
 
 ; X = unit A's entry's offset (16A).
@@ -1272,11 +1650,18 @@ fl_src: .byte "class TextIOWrapper:",10
         .byte "\t\tself.name = name",10
         .byte "\t\tself.mode = mode",10
         .byte "\t\tself.closed = False",10
-        .byte "\tdef _live(self):",10
+        .byte "\t\tself._w = text is None",10    ; (T7b U8: a writer's text is
+        .byte "\t\tif self._w:",10
+        .byte "\t\t\t<fw>(5, self)",10
+        .byte "\tdef _live(self):",10             ; on the disk, through <fw>)
         .byte "\t\tif self.closed:",10
         .byte "\t\t\traise ValueError('I/O operation on closed file.')",10
-        .byte "\tdef read(self, n=-1):",10
+        .byte "\tdef _r(self):",10
         .byte "\t\tself._live()",10
+        .byte "\t\tif self._w:",10
+        .byte "\t\t\traise OSError('not readable')",10
+        .byte "\tdef read(self, n=-1):",10
+        .byte "\t\tself._r()",10
         .byte "\t\tt = self._t",10
         .byte "\t\tp = self._p",10
         .byte "\t\tif n is None or n < 0:",10
@@ -1285,7 +1670,7 @@ fl_src: .byte "class TextIOWrapper:",10
         .byte "\t\t\tself._p = min(p + n, len(t))",10
         .byte "\t\treturn t[p:self._p]",10
         .byte "\tdef readline(self):",10
-        .byte "\t\tself._live()",10
+        .byte "\t\tself._r()",10
         .byte "\t\tt = self._t",10
         .byte "\t\tp = self._p",10
         .byte "\t\ti = t.find('\\n', p)",10
@@ -1294,20 +1679,41 @@ fl_src: .byte "class TextIOWrapper:",10
         .byte "\tdef readlines(self):",10
         .byte "\t\treturn list(self)",10
         .byte "\tdef __iter__(self):",10
-        .byte "\t\tself._live()",10
+        .byte "\t\tself._r()",10
         .byte "\t\treturn self",10
         .byte "\tdef __next__(self):",10
         .byte "\t\tline = self.readline()",10
         .byte "\t\tif not line:",10
         .byte "\t\t\traise StopIteration",10
         .byte "\t\treturn line",10
+        .byte "\tdef write(self, s):",10
+        .byte "\t\tself._live()",10
+        .byte "\t\tif not self._w:",10
+        .byte "\t\t\traise OSError('not writable')",10
+        .byte "\t\tif not isinstance(s, str):",10
+        .byte "\t\t\traise TypeError('write() argument must be str, not ' + type(s).__name__)",10
+        .byte "\t\t<fw>(1, s)",10
+        .byte "\t\treturn len(s)",10
+        .byte "\tdef flush(self):",10
+        .byte "\t\tself._live()",10
+        .byte "\t\tif self._w:",10
+        .byte "\t\t\t<fw>(2)",10
         .byte "\tdef close(self):",10
-        .byte "\t\tself.closed = True",10
+        .byte "\t\tif not self.closed:",10
+        .byte "\t\t\tself.closed = True",10
+        .byte "\t\t\tif self._w:",10
+        .byte "\t\t\t\t<fw>(3)",10
         .byte "\tdef __enter__(self):",10
         .byte "\t\tself._live()",10
         .byte "\t\treturn self",10
-        .byte "\tdef __exit__(self, *a):",10
-        .byte "\t\tself.close()",10
+        .byte "\tdef __exit__(self, *a):",10    ; (an exception on its way: close's
+        .byte "\t\tif a[0] is None:",10       ; own error doesn't replace it, #2.8)
+        .byte "\t\t\tself.close()",10
+        .byte "\t\telse:",10
+        .byte "\t\t\ttry:",10
+        .byte "\t\t\t\tself.close()",10
+        .byte "\t\t\texcept OSError:",10
+        .byte "\t\t\t\tpass",10
         .byte "\tdef __repr__(self):",10
         .byte "\t\treturn '<_io.TextIOWrapper name=%r mode=%r encoding=%r>' % (self.name, self.mode, 'UTF-8')",10
         .byte 0
@@ -1316,7 +1722,33 @@ fl_src: .byte "class TextIOWrapper:",10
 ; on) ---------------------------------------------------------------------------
 gl_srcff:
         .word gl_import & $FFFF
+        .word gl_save & $FFFF
         .assert * - gl_srcff = (PL_LAST + 1 - PL_FF0) * 2, "a helper in $FF without its source"
+
+; <save>(name): the program buffer (run()'s source) to the module NAME.py
+; (T7b U9, #37): a module name or a path, '.py' added when it isn't
+; there, its last part an identifier; through open('w'), so PYNAMES,
+; the replace by swap and strict '/X' are its, with the blocks it needs
+; counted first (<fw>(6): ENOSPC before anything is written, U12). None;
+; ValueError for an empty buffer, nothing written.
+gl_save:
+        .byte "def <save>(name):",10
+        .byte "\tif not isinstance(name, str):",10
+        .byte "\t\traise TypeError('save() argument must be str, not ' + type(name).__name__)",10
+        .byte "\tpath = name if name.endswith('.py') else name + '.py'",10
+        .byte "\tleaf = path.rsplit('/', 1)[-1][:-3]",10
+        .byte "\tif not leaf or not (leaf[0] == '_' or leaf[0].isalpha()) or not all(c == '_' or c.isalnum() for c in leaf):",10
+        .byte "\t\traise ValueError('save() takes a module name: ' + repr(name))",10
+        .byte "\tsrc = <fw>(4)",10
+        .byte "\tif not src:",10
+        .byte "\t\traise ValueError('nothing to save')",10
+        .byte "\t<fw>(6, len(src))",10
+        .byte "\tf = open(path, 'w')",10
+        .byte "\ttry:",10
+        .byte "\t\tf.write(src)",10
+        .byte "\tfinally:",10
+        .byte "\t\tf.close()",10
+        .byte 0
 
 ; <import>((name, fromlist, mode)): import's slow way (modules.s bi_imp),
 ; as CPython's importlib: each part of a dotted name from sys.modules or

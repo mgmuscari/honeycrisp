@@ -91,9 +91,24 @@ sn_w2    = $0324DA
 sn_w3    = $0324DB
 sn_fld   = $0324DC          ; address fields left (word)
 sn_try   = $0324DE          ; bad data fields left (word)
-        .assert gll + GLL_N*GLL_SIZE <= sn_raw && sn_raw + SN_NRAW <= sn_dat && sn_dat + 524 <= sn_hdr && sn_try + 2 <= lx_tok0, "sony.s's sector buffers in bank $03"
+; Writing (T7b U6), in the same gap:
+sn_wr    = $0324E0          ; the request's direction: 0 read, 1 write (word)
+sn_slip  = $0324E2          ; sn_take5, for a write: the two nibbles after the
+                            ; five values (DE AA), taken as they pass
+sn_xa    = $0324E4          ; sn_enc: the sector's address field as it must
+                            ; read raw (track, sector, side nibbles: 3)
+sn_xk    = $0324E7          ; and their values' XOR (the checksum's, less
+                            ; the format's)
+pd_wsav  = $032500          ; prodos.s pd_wblk: the block to write, kept
+sn_ws    = $032700          ; sn_wfld's stream: 4 syncs and D5 AA AD, the
+SN_WLEN  = 7 + SN_NRAW + 3  ; sector's 704 nibbles, DE AA and a sync
+SN_WWAIT = 64               ; polls of the handshake for a byte's room (a
+                            ; nibble is 16 us: under 10 polls)
+        .assert gll + GLL_N*GLL_SIZE <= sn_raw && sn_raw + SN_NRAW <= sn_dat && sn_dat + 524 <= sn_hdr && sn_try + 2 <= sn_wr, "sony.s's sector buffers in bank $03"
+        .assert sn_xk + 1 <= pd_wsav && pd_wsav + 512 <= sn_ws && sn_ws + SN_WLEN <= lx_tok0, "sony.s's write buffers in bank $03"
 
         LONG sn_rdts_l, sn_rdts
+        LONG sn_wrts_l, sn_wrts
         LONG sn_rdsec_l, sn_rdsec
         LONG sn_seek_l, sn_seek
         LONG sn_spt_l, sn_spt
@@ -410,7 +425,23 @@ sn_seek:
 ; the place unknown; the call returns busy once, and the next
 ; recalibrates, seeks and reads again. A second is $27 (lead #23).
 ; Entry A16 I16; exit A16 I16. X, Y clobbered.
+; sn_wrts (T7b U6) is the same with PD_BUF written to the sector: it is
+; encoded (sn_enc) as a request begins, and at the sector's address
+; field sn_rdsec writes its data field (sn_wfld). Write-protect is read
+; before the first store: $2B, nothing written.
+sn_wrts:
+        pha
+        lda #$0001
+        bra sn_rw
 sn_rdts:
+        pha
+        lda #$0000
+sn_rw:  cmp f:sn_wr             ; (the other direction: a new request)
+        beq @dir
+        sta f:sn_wr
+        lda #$FFFF
+        sta f:sn_rqa
+@dir:   pla
         cmp f:sn_rqa
         beq @on
         sta f:sn_rqa            ; (a new request: one retry)
@@ -418,7 +449,11 @@ sn_rdts:
         lda #$01
         sta f:sn_rmis
         M16
+        lda f:sn_wr             ; (a write: its nibbles, once)
+        beq @new
         lda f:sn_rqa
+        jsr sn_enc
+@new:   lda f:sn_rqa
 @on:    and #$007F
         jsr sn_seek
         bcc @at
@@ -491,7 +526,16 @@ sn_rdsec:
         lda #$0027
         sec
         rts
-@run:   pla
+@run:   lda f:sn_wr             ; a write: protected (low)? $2B, before any
+        beq @rgo                ; store
+        lda #SN_WRTPRT
+        jsr sn_stat
+        bne @rgo
+        pla
+        lda #$002B
+        sec
+        rts
+@rgo:   pla
         M8
         pha
         lda #$00
@@ -529,7 +573,14 @@ sn_rdsec:
 @hdr:   phx                     ; (the poll budget, kept on the stack)
         phy
         jsr sn_take5            ; the five values, raw, as they come
-        bcs @nhdr
+        bcc @took
+        brl @nhdr
+@took:  lda f:sn_wr             ; a write: this sector's field, raw? Then
+        beq @dec                ; written at once (T7b U6: decoded, the
+        jsr sn_quick            ; checks would take until its data mark)
+        bcs @dec
+        brl @wr
+@dec:
         jsr sn_hdrv             ; then translated: track (low 6 bits),
         lda f:sn_hdr            ; sector, side and track bit 6, format,
         eor f:sn_hdr+1          ; checksum
@@ -561,7 +612,10 @@ sn_rdsec:
         lda f:sn_hdr+1
         cmp f:sn_want
         bne @nhdr
-        jsr sn_mark             ; D5 AA AD, within SN_MPOLL polls
+        lda f:sn_wr             ; (a write found here is late: sn_quick
+        beq @rmk                ; didn't take it, so it isn't written)
+        brl @nhdr
+@rmk:   jsr sn_mark             ; D5 AA AD, within SN_MPOLL polls
         bcs @nhdr
         jsr sn_field            ; the 704 nibbles, raw
         bcs @nhdr
@@ -585,6 +639,21 @@ sn_rdsec:
         M8
         beq @io
         brl @find
+@wr:    ply
+        plx
+        jsr sn_wfld             ; carry clear: written; A = 0: not this field
+        bcs @wf
+        M16
+        lda #$0000
+        clc
+        rts
+@wf:    cmp #$00
+        bne @werr
+        brl @next
+@werr:  M16                     ; ($27: cut short, or no room came)
+        and #$00FF
+        sec
+        rts
 @wrong: ply                     ; another track or side under the head:
         plx                     ; its place not known
         M16
@@ -608,6 +677,286 @@ sn_rdsec:
         lda #$0000
         clc
         rts
+
+;  The sector's data field written (T7b U6), at once after its address
+; field (sn_quick has matched it, about two nibbles into the gap: the
+; old data mark is six in, and is written over), then the
+; stream (sn_ws) in one session. Q6H, a store to Q7H (write mode: the
+; first sync), then each byte as the handshake says there is room (bit
+; 7), within SN_WWAIT polls; an underrun (bit 6 low: the IWM stopped
+; writing) or no room is carry set, A = $27. Then the last byte drained
+; (bit 6 low) and read mode again. Async mode, as sn_begin sets it: a
+; byte a 16 us cell group; the loop is about half that.
+; Entry A8 I16; exit A8 I16. X, Y clobbered.
+        .a8
+sn_wfld:
+        lda f:$00C0ED           ; Q6H
+        lda #$FF
+        sta f:$00C0EF           ; Q7H: write mode, the first sync
+        ldx #$0000
+@b:     ldy #SN_WWAIT
+@h:     lda f:$00C0EC           ; Q6L: the handshake
+        bmi @room
+        dey
+        bne @h
+        bra @fail
+@room:  bit #$40                ; (bit 6 low: an underrun)
+        beq @fail
+        lda f:sn_ws,x
+        sta f:$00C0ED           ; Q6H: the byte
+        inx
+        cpx #SN_WLEN
+        bne @b
+        ldy #SN_WWAIT           ; the last byte out: bit 6 drops
+@dr:    lda f:$00C0EC
+        bit #$40
+        beq @done
+        dey
+        bne @dr
+@fail:  lda f:$00C0EE           ; Q7L, Q6L: read mode
+        lda f:$00C0EC
+        lda #$27
+        sec
+        rts
+@done:  lda f:$00C0EE
+        lda f:$00C0EC
+        lda #$00
+        clc
+        rts
+
+; Carry clear: the address field sn_take5 just took (sn_hdr, sn_slip)
+; is the write's sector, raw: its track, sector and side nibbles as
+; sn_enc made them, a valid format nibble, the checksum nibble that
+; makes, then DE AA. Carry set: not (the decoding path then sees it).
+; Short, so the write begins inside the gap (the old data mark six
+; nibbles in is written over).
+; Entry A8 I16; exit A8 I16. X clobbered; B = 0.
+sn_quick:
+        M16
+        lda f:sn_hdr            ; track, sector
+        cmp f:sn_xa
+        bne @n16
+        lda f:sn_hdr+1          ; sector, side
+        cmp f:sn_xa+1
+        bne @n16
+        lda f:sn_slip
+        cmp #$AADE
+        bne @n16
+        lda f:sn_hdr+3          ; the format's nibble, valid
+        and #$00FF
+        tax
+        M8
+        lda gcr_inv & $FFFF,x   ; (DBR = $FF)
+        tax
+        lda f:gcr_tab,x
+        cmp f:sn_hdr+3
+        bne @no
+        txa                     ; the checksum: the four values' XOR
+        eor f:sn_xk
+        tax
+        lda f:gcr_tab,x
+        cmp f:sn_hdr+4
+        bne @no
+        clc
+        rts
+@n16:   M8
+@no:    sec
+        rts
+        .a16
+
+; PD_BUF's block for request A (sn_rdts's: track | side << 7 | sector
+; << 8) as sn_wfld's stream (sn_ws), and its address field as sn_quick
+; must find it (sn_xa, sn_xk): 4
+; syncs and D5 AA AD, the sector's nibble, the 524 bytes (12 zero tags,
+; as ProDOS writes them, then the block) as 699 nibbles and the three
+; checksums' 4 (src/drive35.rs encode_sector: sn_decode's arithmetic
+; turned round), then DE AA and a sync. sn_dat holds the 524 bytes.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered; DBR as on entry.
+sn_enc:
+        pha
+        and #$007F              ; the address field: the track's low 6 bits,
+        sta f:sn_tgt            ; (scratch: sn_seek sets it again)
+        lsr a                   ; the side byte's track bit (t >> 6)
+        lsr a
+        lsr a
+        lsr a
+        lsr a
+        lsr a
+        pha
+        lda 3,s
+        and #$0080              ; and its side bit (5)
+        lsr a
+        lsr a
+        ora 1,s
+        ply
+        M8
+        sta f:sn_xa+2           ; (the side byte, for now)
+        lda 2,s                 ; the sector
+        sta f:sn_xa+1
+        lda f:sn_tgt
+        and #$3F
+        sta f:sn_xa
+        eor f:sn_xa+1
+        eor f:sn_xa+2
+        sta f:sn_xk
+        lda #$00                ; (B = 0 for sn_g's tax)
+        xba
+        lda f:sn_xa             ; the three as nibbles
+        jsr sn_g
+        sta f:sn_xa
+        lda f:sn_xa+1
+        jsr sn_g
+        sta f:sn_xa+1
+        lda f:sn_xa+2
+        jsr sn_g
+        sta f:sn_xa+2
+        M16
+        lda 1,s                 ; (the sector, for the stream below)
+        xba
+        and #$00FF
+        sta 1,s
+        ldx #PD_BUF_L & $FFFF   ; the block after the tags
+        ldy #(sn_dat + 12) & $FFFF
+        lda #511
+        mvn PD_BUF_L, sn_dat
+        phk                     ; (mvn left DBR = $03)
+        plb
+        pla
+        phb
+        M8
+        pha                     ; (1,s: the sector)
+        lda #^sn_dat            ; DBR = $03: the buffers absolute
+        pha
+        plb
+        lda #$00                ; (B = 0: tax below takes A's byte)
+        xba
+        lda #$00
+        ldx #11
+@tag:   sta sn_dat & $FFFF,x
+        dex
+        bpl @tag
+        sta sn_c1 & $FFFF
+        sta sn_c2 & $FFFF
+        sta sn_c3 & $FFFF
+        lda #$FF
+        sta sn_ws & $FFFF
+        sta sn_ws+1 & $FFFF
+        sta sn_ws+2 & $FFFF
+        sta sn_ws+3 & $FFFF
+        sta sn_ws+SN_WLEN-1 & $FFFF
+        lda #$D5
+        sta sn_ws+4 & $FFFF
+        lda #$AA
+        sta sn_ws+5 & $FFFF
+        sta sn_ws+SN_WLEN-2 & $FFFF
+        lda #$AD
+        sta sn_ws+6 & $FFFF
+        lda #$DE
+        sta sn_ws+SN_WLEN-3 & $FFFF
+        pla
+        jsr sn_g
+        sta sn_ws+7 & $FFFF
+        ldx #$0000              ; X: the next byte; Y: the next nibble
+        ldy #8
+@grp:   lda sn_c1 & $FFFF       ; c1 rotates; its old bit 7 carries into c3
+        cmp #$80
+        rol a
+        sta sn_c1 & $FFFF
+        lda sn_dat & $FFFF,x
+        eor sn_c1 & $FFFF
+        sta sn_w1 & $FFFF
+        eor sn_c1 & $FFFF
+        adc sn_c3 & $FFFF
+        sta sn_c3 & $FFFF
+        lda sn_dat+1 & $FFFF,x
+        eor sn_c3 & $FFFF
+        sta sn_w2 & $FFFF
+        eor sn_c3 & $FFFF
+        adc sn_c2 & $FFFF
+        sta sn_c2 & $FFFF
+        php                     ; (the c2 add's carry, which c1's takes)
+        cpx #522                ; (the last group: two bytes, no c1 add)
+        beq @last
+        plp
+        lda sn_dat+2 & $FFFF,x
+        eor sn_c2 & $FFFF
+        sta sn_w3 & $FFFF
+        eor sn_c2 & $FFFF
+        adc sn_c1 & $FFFF
+        sta sn_c1 & $FFFF
+        jsr sn_out
+        lda sn_w3 & $FFFF
+        jsr sn_g
+        sta sn_ws & $FFFF,y
+        iny
+        inx
+        inx
+        inx
+        bra @grp
+@last:  plp
+        lda #$00
+        sta sn_w3 & $FFFF
+        jsr sn_out              ; (its high bits and two values)
+        lda sn_c3 & $FFFF       ; the checksums' group: c3, c2, c1
+        sta sn_w1 & $FFFF
+        lda sn_c2 & $FFFF
+        sta sn_w2 & $FFFF
+        lda sn_c1 & $FFFF
+        sta sn_w3 & $FFFF
+        jsr sn_out
+        lda sn_w3 & $FFFF
+        jsr sn_g
+        sta sn_ws & $FFFF,y
+        plb
+        M16
+        rts
+
+; A group's high bits (sn_w1-3's bits 7-6, as bits 5-4, 3-2, 1-0) and
+; sn_w1, sn_w2 as nibbles at sn_ws + Y, Y moved past them.
+; Entry A8 I16, DBR = $03, B = 0; exit the same. A clobbered.
+        .a8
+sn_out:
+        lda sn_w1 & $FFFF
+        and #$C0
+        lsr a
+        lsr a
+        sta sn_hi & $FFFF
+        lda sn_w2 & $FFFF
+        and #$C0
+        lsr a
+        lsr a
+        lsr a
+        lsr a
+        ora sn_hi & $FFFF
+        sta sn_hi & $FFFF
+        lda sn_w3 & $FFFF
+        rol a                   ; (bits 7-6 to 1-0)
+        rol a
+        rol a
+        and #$03
+        ora sn_hi & $FFFF
+        jsr sn_g
+        sta sn_ws & $FFFF,y
+        iny
+        lda sn_w1 & $FFFF
+        jsr sn_g
+        sta sn_ws & $FFFF,y
+        iny
+        lda sn_w2 & $FFFF
+        jsr sn_g
+        sta sn_ws & $FFFF,y
+        iny
+        rts
+
+; A = the disk nibble of A's low 6 bits (gcr_tab, read long).
+; Entry A8 I16, B = 0; exit A8 I16. X kept.
+sn_g:   phx
+        and #$3F
+        tax
+        lda f:gcr_tab,x
+        plx
+        rts
+        .a16
 
 ; The next nibble (bit 7 set) in A8, carry clear; carry set when the
 ; poll budget (X, then Y: every poll counts, so a register that reads
@@ -642,7 +991,21 @@ sn_take5:
         inx
         cpx #5
         bne @w
-        clc
+        lda f:sn_wr             ; (a write: DE AA too, before the checks
+        beq @x                  ; let them pass: T7b U6)
+        ldx #$0000
+        ldy #SN_HWAIT
+@s:     lda f:$00C0EC
+        bmi @sg
+        dey
+        bne @s
+        sec
+        rts
+@sg:    sta f:sn_slip,x
+        inx
+        cpx #2
+        bne @s
+@x:     clc
         rts
 
 ; sn_hdr's five nibbles to their values (gcr_inv, Palimpsest's table at

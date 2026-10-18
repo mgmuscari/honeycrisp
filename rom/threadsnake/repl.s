@@ -54,6 +54,8 @@ ts_init:
         jsl ig_vreset_l         ; their tracks' roots and the mouse, zeroed
         jsl vt_reset_l          ; (and the volume table: vt_own's roots, too:
                                 ; T7a U5c)
+        jsl pw_reset_l          ; (a writer a reset cut off: abandoned, never
+                                ; written: T7b U8, #26)
         pla                     ; before the heap is new, #49; nothing reads
         jsr hp_init             ; the mouse until iigs is used again; A: the
         jsr ig_textmode         ; RAM's banks) (a reset: text, T6b)
@@ -136,7 +138,14 @@ ts_repl:
         jsl ig_untrack_l        ; (>>> ends play()'s tracks; notes play on
                                 ; to their deadlines: #40)
         jsr ts_vmreset
-        jsr py_atprompt         ; (a Pythia session KILLed: its ack)
+        lda f:pw_hst            ; (a writer open: a collection, so one
+        beq @nw                 ; whose object the line dropped is
+        jsr gc_collect          ; committed below: T7b U8b, #44)
+@nw:    jsl pw_atprompt_l       ; (run()'s writer committed, a KILLed one
+        bcc @saved              ; abandoned: pdwrite.s, T7b U8)
+        ldx #s_unsaved & $FFFF
+        jsr ts_puts
+@saved: jsr py_atprompt         ; (a Pythia session KILLed: its ack)
         stz rp_len              ; a new statement
         stz rp_block
         lda #$0000              ; (nothing open: U5d; none of the agent's
@@ -262,6 +271,8 @@ ts_rerun:
         sta p1+2
         lda #CU_MODULE
         jsl cp_compile_l
+        lda #$0001              ; (a run: its writer committed at its end,
+        sta f:pw_inrun          ; pdwrite.s pw_atprompt, T7b U8)
         lda #RECURSION_LIMIT
         sta vm_limit
         jsr vm_run
@@ -611,6 +622,7 @@ ts_native:
         rts
 
 s_prompt: .byte ">>> ",0
+s_unsaved: .byte "OSError: the file open for writing could not be saved",10,0
 s_kbint: .byte "KeyboardInterrupt",10,0
 s_small: .byte "THREADSNAKE NEEDS 512K",10,0
 s_more: .byte "... ",0

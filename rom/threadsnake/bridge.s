@@ -24,6 +24,9 @@ BR_GETLNP = br_getlnp & $FFFF
 BR_RDBLK = br_rdblk & $FFFF
 BR_PDOFF = br_pdoff & $FFFF
 BR_RDKEYT = br_rdkeyt & $FFFF
+BR_WRBLK = br_wrblk & $FFFF
+BR_CLOCK = br_clock & $FFFF
+BR_WPCHK = br_wpchk & $FFFF
 
         .org $FFF000
 
@@ -82,6 +85,24 @@ br_rdkeyt:                      ; RDKEY with the voices ticking (br_tickkey,
         rep #$30
         sta f:br_a
         lda #$000E
+        bra br_go
+br_wrblk:                       ; PD_BUF to ProDOS block A: A = 0, or the
+        php                     ; ProDOS error (wrblk, T7b U6)
+        rep #$30
+        sta f:br_a
+        lda #$0010
+        bra br_go
+br_clock:                       ; the clock's seconds since 1904 into
+        php                     ; pd_clk (4 bytes: br_clk, T7b U7b)
+        rep #$30
+        sta f:br_a
+        lda #$0012
+        bra br_go
+br_wpchk:                       ; slot 6 drive 1 write-protected? A = 0, or
+        php                     ; $2B, or rdblk's (wpchk: nothing written,
+        rep #$30                ; T7b U8c, #56)
+        sta f:br_a
+        lda #$0014
 ; A16 I16 here; the caller's P is on the stack.
 br_go:  sta f:br_fn
         phy
@@ -124,7 +145,7 @@ br_go:  sta f:br_fn
         lda f:br_a
         plp
         rtl
-br_tab: .word cout, rdkey, getln1, br_banks, br_atline, rdblk, pd_off, br_rdkt
+br_tab: .word cout, rdkey, getln1, br_banks, br_atline, rdblk, pd_off, br_rdkt, wrblk, br_clk, wpchk
 
 ; GETLN for the REPL (Threadsnake's ts_repl): while it waits for a key, the
 ; Pythia card in slot 4 may ask for its driver (ATTACH, mailbox #54).
@@ -273,6 +294,16 @@ br_rdkt:
         pha
         jsr setkbd
         pla
+        rts
+
+; Palimpsest's rtc_seconds leaves the clock's seconds in num (T7b U7b:
+; ProDOS dates, pdwrite.s pw_stamp).
+br_clk: jsr rtc_seconds
+        ldx #$03
+@c:     lda num,x
+        sta pd_clk,x
+        dex
+        bpl @c
         rts
 
 ; Palimpsest's ramsize leaves the count of RAM banks in cnt.
@@ -548,6 +579,21 @@ pd_rph   = $6A1F            ; none under way), and its phase (U11d)
 pd_res   = $6A20            ; nonzero: rdblk's next call goes on with the
                             ; block it returned PD_BUSY from
 pd_spin  = $6A21            ; spin-up waits still to take (U11d)
+pd_wr    = $6A22            ; the block under way: 0 read (rdblk), 1 written
+                            ; (wrblk); a continuation (pd_res) is for the
+pd_lbl   = $6A23            ; same direction and the same block (pd_lbl,
+pd_lbh   = $6A24            ; pd_lbh: the last call's), T7b U6
+pd_vol   = $6A25            ; pd_addr: the address field's volume
+pd_wck   = $6A26            ; wrblk: the half's checksum nibble,
+pd_wt    = $6A27            ; and the nibbling's running value
+pd_wpt   = $6A28            ; nonzero: this block has had a store (prodos.s
+                            ; pd_wblk polls KILL and Ctrl-C only before one)
+pd_clk   = $6A2C            ; br_clk: the clock's seconds (4 bytes)
+pd_ack   = $6A29            ; pd_addr, for a write: the address field's
+pd_ep    = $6A2A            ; checksum, and the two nibbles after it (DE AA)
+pd_wn    = $6EAA            ; wrblk: the half's 86 two-bit groups, as nibbles
+                            ; (ending at a page's end: pd_wdat's loop)
+pd_wm    = $6F00            ; and its 256 six-bit values, as nibbles
 PD_SPINS = 8                ; (8 x wait($40), as the 2 x wait($FF) before:
                             ; about 80 ms each)
 PD_BUSY  = $01              ; rdblk: more to do (a recal's steps, or the
@@ -564,10 +610,53 @@ PD_STOPS = 5                ; a running motor's stop: 5 waits of 0.33 s
                             ; (its timer's second, and half again)
 PD_POLLS = 140              ; the address search's budget: 140 * 256 polls
                             ; of the data register (two revolutions and more)
-        .assert rh_ag + 2 <= pd_ht && pd_spin < pd_aux && pd_aux + 86 <= PD_BUF, "the disk's state in bank 0"
+        .assert rh_ag + 2 <= pd_ht && pd_ep + 2 <= pd_clk && pd_clk + 4 <= pd_aux && pd_aux + 86 <= PD_BUF, "the disk's state in bank 0"
+        .assert PD_BUF + 512 <= pd_wn && pd_wn + 86 = pd_wm && (pd_wm & $FF) = 0 && pd_wm + 256 <= $7000, "wrblk's nibbles in bank 0"
 rdblk:  php
         sei
-        stz $C031               ; (slot 6's phases are the Disk II's, not a
+        lda #$00                ; (a read)
+        bra pd_go
+; wrblk (T7b U6): PD_BUF to block br_a of slot 6 drive 1, rdblk's way
+; (the same motor, seek, recal and address search, and the same budgets
+; and busy returns), each sector's data field written instead of read:
+; its 256 bytes nibbled first, then, at its own address field, the
+; checksum and DE AA checked and the EB read, and the field written in
+; one session (pd_wdat). Write-protect is read in the status before the
+; seek, and again before the first store: $2B, nothing written. The
+; block's second sector follows its first in the same call (no busy
+; between: KILL and Ctrl-C never land inside a block's writes, unless a
+; recal is needed between them, which pd_wpt tells prodos.s). A = 0, or
+; rdblk's errors, or $2B. The caller reads the block back (prodos.s
+; pd_wblk).
+wrblk:  php
+        sei
+        lda #$01
+        bra pd_go
+; wpchk (T7b U8c, #56): rdblk's way to the drive (the motor, the spin-up
+; and its busy returns), then only the write-protect status: A = 0, or
+; $2B. No seek, no store.
+wpchk:  php
+        sei
+        lda #$02
+pd_go:  cmp pd_wr               ; a continuation is for the same direction
+        beq @dir                ; and block only
+        sta pd_wr
+        stz pd_res
+@dir:   lda br_a
+        cmp pd_lbl
+        bne @blk
+        lda br_a+1
+        cmp pd_lbh
+        beq @same
+@blk:   stz pd_res
+        lda br_a
+        sta pd_lbl
+        lda br_a+1
+        sta pd_lbh
+@same:  lda pd_res              ; (a fresh block: no store yet)
+        bne @cont
+        stz pd_wpt
+@cont:  stz $C031               ; (slot 6's phases are the Disk II's, not a
                                 ; 3.5" drive's commands: T7a U1, #3, #5)
         lda pd_ht               ; (a head between tracks, or past track
         cmp #69                 ; 34, is no place to seek from: not known,
@@ -636,8 +725,26 @@ rdblk:  php
         cmp #<280
         bcc @in
 @past:  lda #$2D
-        bra @out
-@in:    lda pd_blo              ; the track: block / 8, as a half track
+        brl @out
+@in:    lda pd_wr               ; a write: the disk protected? (before the
+        bne @wp                 ; seek: nothing moves for a refusal)
+        brl @trk
+@wp:
+        ldx #$60
+        lda $C08D,x             ; Q6H, Q7L: the status, bit 7 the sense
+        lda $C08E,x
+        pha
+        lda $C08C,x             ; (Q6L: read mode again)
+        pla
+        bmi @prot
+        lda pd_wr               ; (wpchk: that was all)
+        cmp #$02
+        bne @trk
+        lda #$00
+        brl @out
+@prot:  lda #$2B
+        brl @out
+@trk:   lda pd_blo              ; the track: block / 8, as a half track
         lsr pd_bhi
         ror a
         lsr a
@@ -674,7 +781,10 @@ rdblk:  php
         clc
         adc #$02
 @w:     sta pd_want
-        jsr pd_sector
+        lda pd_wr               ; (a write: the half nibbled first)
+        beq @find
+        jsr pd_pren
+@find:  jsr pd_sector
         bcc @sok
         cmp #PD_BUSY            ; (a recal's steps so far: back for more)
         bne @out
@@ -685,6 +795,8 @@ rdblk:  php
         lda pd_half
         cmp #2
         bcs @whole
+        lda pd_wr               ; (a write: its second sector at once)
+        bne @half
         lda #PD_BUSY            ; one sector in: back for the other, so
         sta pd_res              ; KILL and Ctrl-C get in between (a
         bra @out                ; block is longer than the card's 0.25 s)
@@ -757,11 +869,18 @@ pd_sector:
 @trk:   lda pd_sec
         cmp pd_want
         beq @hit
-        dec pd_fld              ; (a sector that never comes: bounded)
+@nxt:   dec pd_fld              ; (a sector that never comes: bounded)
         bne @try
         bra @io
-@hit:
-        jsr find_data           ; (palimpsest.s: within a few nibbles)
+@hit:   lda pd_wr               ; a write (wrblk): this field's data field
+        beq @rd                 ; written (T7b U6)
+        jsr pd_wdat
+        bcc @wok
+        cmp #$2B                ; (write-protected: nothing written)
+        bne @nxt                ; (not this field: its checksum or DE AA)
+        rts
+@wok:   rts
+@rd:    jsr find_data           ; (palimpsest.s: within a few nibbles)
         bcs @bad
         ldy #$00                ; 86 two-bit groups, then 256 six-bit
         tya                     ; values, then the checksum (readsec's)
@@ -900,11 +1019,22 @@ pd_addr:
         cmp #$96
         bne @isd5
         jsr pd_44               ; the volume, the track, the sector
+        sta pd_vol
         jsr pd_44
         sta pd_trk
         jsr pd_44
         sta pd_sec
-        clc
+        lda pd_wr               ; a write: the checksum and DE AA now, as
+        beq @x                  ; they pass (pd_wdat checks them)
+        jsr pd_44
+        sta pd_ack
+@e1:    lda iwmdata
+        bpl @e1
+        sta pd_ep
+@e2:    lda iwmdata
+        bpl @e2
+        sta pd_ep+1
+@x:     clc
         rts
 @none:  sec
         rts
@@ -919,6 +1049,213 @@ pd_44:
         bpl @b
         and tmp
         rts
+
+;  ---- writing (T7b U6) ---------------------------------------------------
+; The half at (bufl) nibbled for its data field (encode_62, src/iwm.rs):
+; pd_wn = the 86 two-bit groups, pd_wm = the 256 six-bit values, each as
+; its disk nibble XOR the one before (gcr_tab, read long from bank $FF:
+; slot space is never read through bank 0 here), pd_wck the last.
+; pd_aux is scratch.
+pd_pren:
+        ldx #85
+@z:     stz pd_aux,x
+        dex
+        bpl @z
+        ldy #$FF                ; down from the last byte, so each group's
+        ldx #83                 ; first byte ends in its low two bits
+@p:     lda (bufl),y            ; (255 = 2 x 86 + 83)
+        lsr a                   ; (its bits 0, 1 swapped into the group)
+        rol pd_aux,x
+        lsr a
+        rol pd_aux,x
+        sta pd_wm,y
+        dex
+        bpl @k
+        ldx #85
+@k:     dey
+        cpy #$FF
+        bne @p
+        stz pd_wt               ; the running value: 0
+        ldy #$00
+@g1:    lda pd_aux,y
+        pha
+        eor pd_wt
+        tax
+        lda f:gcr_tab,x
+        sta pd_wn,y
+        pla
+        sta pd_wt
+        iny
+        cpy #86
+        bne @g1
+        ldy #$00
+@g2:    lda pd_wm,y
+        pha
+        eor pd_wt
+        tax
+        lda f:gcr_tab,x
+        sta pd_wm,y
+        pla
+        sta pd_wt
+        iny
+        bne @g2
+        ldx pd_wt
+        lda f:gcr_tab,x
+        sta pd_wck
+        rts
+
+; At the address field of the sector wanted (pd_addr has read it, with
+; its checksum and the DE AA after): those checked (carry set, A = 0:
+; not this field, nothing written), a nibble of the gap after it read
+; (the checks took about two nibbles' time: the gap's 6 FFs, from
+; honeycrisp-disk or ProDOS's format, give room), then the data field written in
+; one session, sync mode as rdblk leaves the IWM (no handshake): 6 syncs
+; of 40 cycles (10-bit self-sync FFs), then D5 AA AD, the 343 nibbles,
+; DE AA EB and a last FF at 32, the Disk II's 4 us cells at the motor's
+; 1 MHz. The cycles are counted on each line, from one store to the
+; next (the pin checks them in the IWM's write log). Write-protect is
+; read in the status just before the first store: carry set, A = $2B,
+; nothing written. Carry clear: written; read mode again.
+; Emulation mode, A8 X8, D = 0, DBR = 0. X = $60 out; Y clobbered.
+; Page-aligned: a taken branch that crosses a page costs a cycle in
+; emulation mode, so each timed loop is asserted to sit in one page (the
+; first build of U7b moved it, and the cadence pin caught store 96).
+        .align 256
+pd_wdat:
+        lda pd_ack              ; the checksum
+        eor pd_vol
+        eor pd_trk
+        eor pd_sec
+        bne @no
+        lda pd_ep
+        cmp #$DE
+        bne @no
+        lda pd_ep+1
+        cmp #$AA
+        bne @no
+@gap:   lda iwmdata             ; (the first sync goes in the gap after it)
+        bpl @gap
+        ldx #$60
+        lda $C08D,x             ; Q6H, Q7L: the status
+        lda $C08E,x
+        bpl @go
+        lda $C08C,x             ; (write-protected: Q6L, nothing written)
+        lda #$2B
+        sec
+        rts
+@no:    lda #$00
+        sec
+        rts
+@go:    lda #$FF
+        sta $C08F,x             ; Q7H: write mode, the first sync  [store]
+        ora $C08C,x             ; 4  (Q6L; A stays $FF)
+        ldy #5                  ; 2
+        bra pd_wsy              ; 3
+pd_wsy: jsr pd_d12              ; 12
+        jsr pd_d12              ; 12
+        nop                     ; 2
+        sta $C08D,x             ; 5  a sync                       [40]
+        ora $C08C,x             ; 4
+        dey                     ; 2
+        bne pd_wsy              ; 3 (2 out)
+pd_wsye:
+        jsr pd_d12              ; 12
+        bit $00                 ; 3
+        nop                     ; 2
+        nop                     ; 2
+        nop                     ; 2
+        nop                     ; 2
+        nop                     ; 2
+        lda #$D5                ; 2
+        sta $C08D,x             ; 5  D5                           [40]
+        ora $C08C,x             ; 4
+        jsr pd_d12              ; 12
+        bit $00                 ; 3
+        nop                     ; 2
+        nop                     ; 2
+        nop                     ; 2
+        lda #$AA                ; 2
+        sta $C08D,x             ; 5  AA                           [32]
+        ora $C08C,x             ; 4
+        jsr pd_d12              ; 12
+        bit $00                 ; 3
+        nop                     ; 2
+        nop                     ; 2
+        nop                     ; 2
+        lda #$AD                ; 2
+        sta $C08D,x             ; 5  AD                           [32]
+        ora $C08C,x             ; 4
+        jsr pd_d12              ; 12
+        bit $00                 ; 3
+        nop                     ; 2
+        ldy #256-86             ; 2  (Y up to 0: no compare)
+pd_wa:  lda pd_wn-(256-86),y    ; 4  (one page: no crossing)
+        sta $C08D,x             ; 5  a two-bit group's            [32]
+        ora $C08C,x             ; 4
+        jsr pd_d12              ; 12
+        nop                     ; 2
+        iny                     ; 2
+        bne pd_wa               ; 3 (2 out)
+pd_wae:
+        lda f:pd_wm             ; 5  (long: one cycle more)
+        sta $C08D,x             ; 5  the first six-bit value's    [32]
+        ora $C08C,x             ; 4
+        iny                     ; 2
+        jsr pd_d12              ; 12
+        bit $00                 ; 3
+        nop                     ; 2
+pd_wml: lda pd_wm,y             ; 4
+        sta $C08D,x             ; 5  a six-bit value's            [32]
+        ora $C08C,x             ; 4
+        jsr pd_d12              ; 12
+        nop                     ; 2
+        iny                     ; 2
+        bne pd_wml              ; 3 (2 out)
+pd_wme:
+        lda f:pd_wck            ; 5 (long: one cycle more)
+        sta $C08D,x             ; 5  the checksum                 [32]
+        ora $C08C,x             ; 4
+        jsr pd_d12              ; 12
+        bit $00                 ; 3
+        nop                     ; 2
+        nop                     ; 2
+        nop                     ; 2
+        lda #$DE                ; 2
+        sta $C08D,x             ; 5  DE                           [32]
+        ora $C08C,x             ; 4
+        jsr pd_d12              ; 12
+        bit $00                 ; 3
+        nop                     ; 2
+        nop                     ; 2
+        nop                     ; 2
+        lda #$AA                ; 2
+        sta $C08D,x             ; 5  AA                           [32]
+        ora $C08C,x             ; 4
+        jsr pd_d12              ; 12
+        bit $00                 ; 3
+        nop                     ; 2
+        nop                     ; 2
+        nop                     ; 2
+        lda #$EB                ; 2
+        sta $C08D,x             ; 5  EB                           [32]
+        ora $C08C,x             ; 4
+        jsr pd_d12              ; 12
+        bit $00                 ; 3
+        nop                     ; 2
+        nop                     ; 2
+        nop                     ; 2
+        lda #$FF                ; 2
+        sta $C08D,x             ; 5  FF: the EB shifted out whole  [32]
+        ora $C08C,x
+        lda $C08E,x             ; Q7L, Q6L: read mode
+        lda $C08C,x
+        lda #$01
+        sta pd_wpt              ; (a store made: no poll until the block's end)
+        clc
+        rts
+; 12 cycles: its jsr and rts.
+pd_d12: rts
+        .assert (pd_wsy & $FFFF00) = (pd_wsye & $FFFF00) && (pd_wa & $FFFF00) = (pd_wae & $FFFF00) && (pd_wml & $FFFF00) = (pd_wme & $FFFF00), "pd_wdat's timed loops each in one page"
 
 ; The banner's last line (palimpsest.s; the 128 KB build has its own).
 msg_hint:

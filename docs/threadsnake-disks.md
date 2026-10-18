@@ -12,7 +12,9 @@ going up a version.
     honeycrisp-disk FOLDER OUT.po [--800k] [--name VOLUME]
 
 This makes a 140K (5.25") image from a folder, or an 800K (3.5") one,
-with every subdirectory. `.py` files and the usual text files (`.txt`,
+with every subdirectory. The volume and every file are dated with the host's
+clock, in UTC (ProDOS has no time zone): the volume's creation date is
+part of how the ROM tells two disks of one name apart before it writes. `.py` files and the usual text files (`.txt`,
 `.csv`, `.json`, `.md`, `.cfg`, `.ini`, `.dat`) are TXT (`$04`); the
 rest are BIN (`$06`). Files and directories whose names start with `.`,
 and `__pycache__`, are left out.
@@ -130,11 +132,65 @@ time a file is opened, from its status lines (a disk in, a disk
 switched) with its motor off. It is read again (its motor on) only when
 its disk was taken out or changed.
 
+## Writing (T7b)
+
+`open(path, 'w')` and `open(path, 'a')` write text to a disk, and every
+byte written is ordinary ProDOS that ProDOS 8 and GS/OS read.
+- **Files:** a new file is TXT (`$04`), its lines ending in CR, ProDOS's
+  text. Read back, a CR is LF again. 'w' over a file keeps its type and
+  aux type, and sets its backup bit, as ProDOS does. Created and modified
+  dates come from the clock: years 1940-2039, ProDOS's two digits
+  (Technical Note #28).
+- **Names:** a folder with a name map gets the new file's line after the
+  file is made. Its ProDOS name is the default spelling where that is
+  free, else the tool's rule (above), avoiding every name in the folder
+  and in the map. A folder without a map (made by hand) gets no map:
+  only a name whose default spelling is ProDOS's can be made there.
+- **Folders** grow a block when full (subfolders only). The volume's
+  directory never grows: its 51 entries are the most.
+- **Crash order.** Power lost between any two block writes leaves a disk
+  that ProDOS reads without error:
+  - a block is marked used before anything points at it;
+  - a block's contents go down before the pointer to it;
+  - a block is unlinked before it is freed;
+  - no block the disk's entry reaches is ever rewritten: a change is
+    written to new blocks, and the entry's one write swaps them in. So a
+    file reads as it was or as it is now, never a mix.
+
+  A cut can leave blocks marked used that nothing reaches, which a disk
+  check can free. A block torn by the cut itself (the volume bitmap, a
+  directory block) is outside this, as on ProDOS. A reset while the drive is writing can destroy the block being written, including a directory block, which can make every file in that directory unreachable. This is true of ProDOS on real hardware too. Don't reset while a disk is being written.
+- **Before writing,** the ROM checks the disk is the one the file was
+  opened on: its volume name and creation date, the file's entry, and
+  the blocks it took. A 3.5" drive's disk-switched line is checked
+  before every block. Another disk is refused, and nothing is written to
+  it.
+- **A full disk** is `OSError: [Errno 28] No space left on device`, and
+  stays as it was: the blocks a write took before it ran out are given
+  back at its close (one bitmap write, after the identity check and
+  only when every one of them is still marked used; on another disk
+  nothing is written). `save()` counts first: a program that
+  can't fit, with two blocks to spare for a folder's and PYNAMES's
+  growth, is refused before anything is written (T7b U12, audit A5).
+- **A cross-linked file:** 'w' over a file that shares a block with
+  another file or folder frees that block, and the other owner loses it,
+  as ProDOS 8 does. The disk was damaged already (a disk check reports
+  it); repair it before writing to it (audit A2).
+
 ## A damaged disk
 
 A disk's own pointers aren't trusted. A directory whose chain of blocks
 runs past 64 (a loop), a key block of 0 or past the volume, or a small
-file's length past its one block, reads as a damaged disk: `OSError:
+file's length past its one block, reads as a damaged disk. A write is
+stricter (T7b U12): a directory chain whose links break (a block whose
+prev link isn't the block before it, a next block outside the volume,
+on the bitmap, or a directory block of the other kind) refuses the
+write, and nothing is written. (The bitmap here is one block, which
+covers 4,096 blocks: every drive Threadsnake writes, 280 and 1,600
+blocks, has exactly one. A volume over 2 MB has more, and these checks,
+and the give-back below, would need the whole range; reviewer #107.)
+Reading stays tolerant of broken links,
+so files can still be got off a damaged disk. Each refusal is `OSError:
 [Errno 5] Input/output error`, as an unreadable sector does. The drive's
 motor is off after every read, however it ends. Ctrl-C (and Pythia's
 KILL) stops a long read between blocks: a block takes about 17 frames,

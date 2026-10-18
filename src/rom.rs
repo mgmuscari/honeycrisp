@@ -59,6 +59,9 @@ rom_files!(
     "threadsnake/prodos.s",
     "threadsnake/iigs.s",
     "threadsnake/sony.s",
+    "threadsnake/pdwrite.s",
+    "threadsnake/verify.s",
+    "threadsnake/cache.s",
 );
 
 /// `SOURCE` line number (1-based) -> "file:line".
@@ -102,10 +105,26 @@ pub const ROM_SIZE: usize = 0x4_0000;
 /// Assemble Palimpsest into its 256 KB image.
 pub fn image() -> Result<Vec<u8>, String> {
     assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF)
-        .map(|img| img.bytes)
+        .map(|img| {
+            let mut b = img.bytes;
+            // T7b U10b: the build ID, a CRC-32 over the image with its slot 0
+            // (cache.s ts_build): a cache from another build never loads
+            let at = (img.symbols["ts_build"] - ROM_BASE) as usize;
+            let id = crate::tscache::crc32(&b);
+            b[at..at + 4].copy_from_slice(&id.to_le_bytes());
+            b
+        })
         .map_err(|errs| {
             errs.iter().map(|e| format!("{}: {}", source_line(e.line), e.msg)).collect::<Vec<_>>().join("\n")
         })
+}
+
+/// The build ID image() writes (T7b U10b).
+pub fn build_id() -> u32 {
+    let b = image().unwrap();
+    let img = assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF).unwrap();
+    let at = (img.symbols["ts_build"] - ROM_BASE) as usize;
+    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
 }
 
 /// The 128 KB build, banks $FE-$FF, for ROM 01 boards: Palimpsest without
@@ -3250,6 +3269,164 @@ mod tests {
         assert_eq!(r.exec("1+1", 100).unwrap().text, "KeyboardInterrupt\n>>> 2\n");
     }
 
+    /// T7b U10a-0 (mailbox #63, #64): a Ctrl-C at an except clause's way
+    /// out (the JUMP after its POP_EXCEPT) is raised where the jump lands,
+    /// so the clause's cleanup never runs again over a cell already
+    /// popped: the outer handler's exception (vm_exc) stays the outer one,
+    /// as a later raise's __context__ shows. Before, it was the stale None
+    /// `n = None` left there.
+    #[test]
+    fn ctrl_c_at_an_except_clauses_exit_keeps_the_outer_handlers_state() {
+        let src = "def h():\n    pass\ndef f():\n    try:\n        raise ValueError('outer')\n    except ValueError:\n        try:\n            try:\n                raise KeyError('inner')\n            except KeyError as n:\n                pass\n            h()\n        except KeyboardInterrupt:\n            print('interrupted')\n        try:\n            raise TypeError('t')\n        except TypeError as e:\n            print(repr(e.__context__))\nf()\n";
+        for torture in [false, true] {
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            if torture {
+                r.torture();
+            }
+            r.load_program(src).unwrap();
+            for c in b"run()\r" {
+                r.press(*c);
+            }
+            // the first POP_EXCEPT run is the inner clause's way out; the
+            // next jump is its JUMP out: Ctrl-C there. (U10a-0b: a forward
+            // jump doesn't take it; h()'s call does, inside the try.)
+            let (pe, oj) = (sym("op_pop_except"), sym("op_jump_forward"));
+            let (mut armed, mut pressed) = (false, false);
+            for _ in 0..2_000_000_000u64 {
+                let pc = (r.m.cpu.pbr as u32) << 16 | r.m.cpu.pc as u32;
+                if pc == pe {
+                    armed = true;
+                }
+                if armed && pc == oj {
+                    r.press(3);
+                    pressed = true;
+                    break;
+                }
+                r.m.cpu.step(&mut r.m.sys);
+            }
+            assert!(pressed, "never reached the clause's way out (torture {torture})");
+            r.frames(if torture { 6000 } else { 300 });
+            assert_eq!(r.exec("0", 6000).unwrap().text, "interrupted\nValueError('outer')\n>>> 0\n", "torture {torture}");
+        }
+    }
+
+    /// T7b U10a-0 (mailbox #63, #64): `return v` inside `except E as e`, with
+    /// a raise in the name's clear (a MemoryError at its STORE_GLOBAL, put
+    /// there by the test): the clause's cleanup gives back the handler's
+    /// own saved state, not v. Before, the clear ran after the POP_EXCEPT,
+    /// so the cleanup took v (any object) for the state to put back.
+    #[test]
+    fn a_raise_in_an_as_names_clear_after_a_return_keeps_the_state() {
+        let src = "e = 'start'\ndef f():\n    global e\n    try:\n        raise ValueError('outer')\n    except ValueError:\n        try:\n            try:\n                raise KeyError('inner')\n            except KeyError as e:\n                return 'value'\n        except MemoryError:\n            print('no memory')\n        try:\n            raise TypeError('t')\n        except TypeError as t:\n            print(repr(t.__context__))\nf()\n";
+        for torture in [false, true] {
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            if torture {
+                r.torture();
+            }
+            r.load_program(src).unwrap();
+            for c in b"run()\r" {
+                r.press(*c);
+            }
+            // the first STORE_GLOBAL of None is the clear's: a MemoryError there
+            let dp = crate::rom::TS_DP as u32;
+            let rd32 = |r: &mut crate::threadsnake::Repl, a: u32| (0..4).map(|i| (crate::cpu::Bus::read(&mut r.m.sys, a + i) as u32) << (8 * i)).sum::<u32>();
+            let og = sym("op_store_global");
+            let mut hit = false;
+            for _ in 0..2_000_000_000u64 {
+                let pc = (r.m.cpu.pbr as u32) << 16 | r.m.cpu.pc as u32;
+                if pc == og {
+                    let sp = rd32(&mut r, dp + sym("vm_sp"));
+                    if rd32(&mut r, sp - 4) == 4 {
+                        let mem = rd32(&mut r, sym("ex_mem"));
+                        for i in 0..4 {
+                            crate::cpu::Bus::write(&mut r.m.sys, dp + sym("r0") + i, (mem >> (8 * i)) as u8);
+                        }
+                        let to = sym("ex_raise_l");
+                        (r.m.cpu.pbr, r.m.cpu.pc) = ((to >> 16) as u8, to as u16);
+                        hit = true;
+                        break;
+                    }
+                }
+                r.m.cpu.step(&mut r.m.sys);
+            }
+            assert!(hit, "never reached the clear (torture {torture})");
+            r.frames(if torture { 6000 } else { 300 });
+            assert_eq!(r.exec("0", 6000).unwrap().text, "no memory\nValueError('outer')\n>>> 0\n", "torture {torture}");
+        }
+    }
+
+    /// `src` run, with Ctrl-C pressed as the first JUMP onto a FINALLY
+    /// starts (at op_jump_forward's entry: a try body's, or a handler's, way to
+    /// its finally); the output, to the prompt after.
+    fn ctrl_c_at_a_jump_onto_finally(src: &str, torture: bool) -> String {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        if torture {
+            r.torture();
+        }
+        r.load_program(src).unwrap();
+        for c in b"run()\r" {
+            r.press(*c);
+        }
+        let dp = crate::rom::TS_DP as u32;
+        let rd = |r: &mut crate::threadsnake::Repl, a: u32| crate::cpu::Bus::read(&mut r.m.sys, a);
+        let rd16 = |r: &mut crate::threadsnake::Repl, a: u32| rd(r, a) as u32 | (rd(r, a + 1) as u32) << 8;
+        let oj = sym("op_jump_forward");
+        let mut pressed = false;
+        for _ in 0..2_000_000_000u64 {
+            let pc = (r.m.cpu.pbr as u32) << 16 | r.m.cpu.pc as u32;
+            if pc == oj {
+                let ip = rd16(&mut r, dp + sym("vm_ip")) | (rd(&mut r, dp + sym("vm_ip") + 2) as u32) << 16;
+                let bc = rd16(&mut r, dp + sym("vm_bc")) | (rd(&mut r, dp + sym("vm_bc") + 2) as u32) << 16;
+                let t = bc + rd16(&mut r, ip + 1);
+                if rd(&mut r, ip) == 13 && rd(&mut r, t) == 65 {
+                    r.press(3);
+                    pressed = true;
+                    break;
+                }
+            }
+            r.m.cpu.step(&mut r.m.sys);
+        }
+        assert!(pressed, "never reached a jump onto a finally (torture {torture})");
+        r.frames(if torture { 6000 } else { 300 });
+        r.exec("0", 6000).unwrap().text
+    }
+
+    /// T7b U10a-0b (mailbox #68-#71): a Ctrl-C as a try body's last jump
+    /// (an if/else's, a handler's) goes to its `FINALLY normal`: a forward
+    /// jump doesn't poll, so the finally runs, and the KeyboardInterrupt
+    /// comes at the next Python call (h()). At U10a-0, the jump polled
+    /// where it landed, past the end of the finally's region: F never ran.
+    #[test]
+    fn a_ctrl_c_as_a_try_body_ends_still_runs_its_finally() {
+        let tail = "def h():\n    pass\ntry:\n    g(True)\n    h()\nexcept KeyboardInterrupt:\n    print('KI')\nprint('after')\n";
+        let ifelse = "def g(c):\n    try:\n        if c:\n            x = 1\n        else:\n            x = 2\n    finally:\n        print('F ran')\n";
+        let handler = "def g(c):\n    try:\n        raise KeyError('k')\n    except KeyError:\n        x = 1\n    finally:\n        print('F ran')\n";
+        for torture in [false, true] {
+            for g in [ifelse, handler] {
+                let out = ctrl_c_at_a_jump_onto_finally(&format!("{g}{tail}"), torture);
+                assert_eq!(out, "F ran\nKI\nafter\n>>> 0\n", "torture {torture}: {g}");
+            }
+        }
+    }
+
+    /// The same as a `with` body ends: `__exit__` is a Python call, which
+    /// takes the Ctrl-C as it starts (vm_push), before its body runs, as
+    /// CPython 3.12 takes one at a function's start (RESUME). The
+    /// KeyboardInterrupt reaches the caller's handler either way.
+    #[test]
+    fn a_ctrl_c_as_a_with_body_ends_is_taken_at_exits_call() {
+        let w = "class W:\n    def __enter__(self):\n        return self\n    def __exit__(self, t, v, tb):\n        print('exit ran')\n        return False\n";
+        let tail = "try:\n    g(True)\nexcept KeyboardInterrupt:\n    print('KI')\nprint('after')\n";
+        let ifelse = "def g(c):\n    with W():\n        if c:\n            x = 1\n        else:\n            x = 2\n";
+        let handler = "def g(c):\n    with W():\n        try:\n            raise KeyError('k')\n        except KeyError:\n            x = 1\n";
+        for torture in [false, true] {
+            for g in [ifelse, handler] {
+                let out = ctrl_c_at_a_jump_onto_finally(&format!("{w}{g}{tail}"), torture);
+                assert_eq!(out, "KI\nafter\n>>> 0\n", "torture {torture}: {g}");
+            }
+        }
+    }
+
     /// Ctrl-C reaches a long native loop too (a builtin stepping a big
     /// iterable), not only the VM's jumps and calls; it is never lost.
     #[test]
@@ -3479,12 +3656,20 @@ mod tests {
     /// page name indexed by Y (only LDX/STX have dp,Y; the rest become
     /// absolute, in bank $FE), and a bank-0 address above the direct page
     /// without `f:` (absolute, so bank $FE too).
-    #[test]
-    fn threadsnake_operands_suit_native_mode() {
-        let img = assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF).unwrap();
+    /// The operand lint over `files` (threadsnake_operands_suit_native_mode).
+    fn operand_lint(files: &[(&str, &str)]) -> Vec<String> {
+        let src: String = files.iter().map(|(_, t)| *t).collect();
+        let img = assemble(&src, ROM_BASE, ROM_SIZE, 0xFF).unwrap();
+        // (verify.s runs with DBR = $04, T7b U10a: its tv_* names inside its
+        // declared work area, TV_VLO..TV_VHI, are bank-4 offsets, absolute
+        // by design; #83)
+        let (vlo, vhi) = (img.symbols["TV_VLO"], img.symbols["TV_VHI"]);
+        // (and cache.s's cc_* names, T7b U10b: DBR = $04 as well)
+        let (clo, chi) = (img.symbols["CC_VLO"], img.symbols["CC_VHI"]);
         let no_data = ["jsr", "jmp", "jsl", "jml", "brl", "bra", "bcc", "bcs", "beq", "bne", "bmi", "bpl", "bvc", "bvs", "pea", "mvn", "mvp"];
         let mut bad = Vec::new();
-        for (name, text) in FILES.iter().filter(|(n, _)| n.starts_with("threadsnake/") && !n.ends_with("bridge.s")) {
+        for (name, text) in files.iter().filter(|(n, _)| n.starts_with("threadsnake/") && !n.ends_with("bridge.s")) {
+            let own_bank4 = *name == "threadsnake/verify.s" || *name == "threadsnake/cache.s";
             for (n, raw) in text.lines().enumerate() {
                 let mut code = raw.trim();
                 if let Some(i) = code.find(';').filter(|_| !code.contains('\'')) {
@@ -3499,6 +3684,16 @@ mod tests {
                 let mn = mn.to_ascii_lowercase();
                 if mn.len() != 3 || mn.starts_with('.') || operand.is_empty() || no_data.contains(&mn.as_str()) {
                     continue;
+                }
+                // (#93.1: in the two DBR = $04 files, `f:` on a work-area
+                // offset reads bank 0: a long address needs TV_W in it)
+                if let Some(long) = operand.strip_prefix("f:").filter(|_| own_bank4) {
+                    let id: String = long.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                    if let Some(&v) = img.symbols.get(&id) {
+                        if (vlo..vhi).contains(&v) || (clo..chi).contains(&v) {
+                            bad.push(format!("{name}:{}: {}  (a bank-4 offset read long: bank 0)", n + 1, raw.trim()));
+                        }
+                    }
                 }
                 if operand.starts_with(['#', '[', '(']) || operand.starts_with("f:") || operand.starts_with("a:") || operand.starts_with("z:") {
                     continue;
@@ -3516,13 +3711,202 @@ mod tests {
                 if v < 0x100 && idx == "y" && mn != "ldx" && mn != "stx" {
                     bad.push(format!("{at}  (direct page,Y assembles absolute)"));
                 }
-                if (0x100..=0xFFFF).contains(&v) {
+                let own_dbr = *name == "threadsnake/verify.s" && ident.starts_with("tv_") && (vlo..vhi).contains(&v)
+                    || *name == "threadsnake/cache.s" && ident.starts_with("cc_") && (clo..chi).contains(&v);
+                if (0x100..=0xFFFF).contains(&v) && !own_dbr {
                     bad.push(format!("{at}  (bank-0 address needs f:)"));
                 }
             }
         }
+        bad
+    }
+
+    #[test]
+    fn threadsnake_operands_suit_native_mode() {
+        let bad = operand_lint(FILES);
         assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
+
+    /// #83: a 24-bit symbol where the mode has no long form. Only ORA, AND,
+    /// EOR, ADC, STA, LDA, CMP and SBC have long and long,X; nothing else
+    /// does, so the assembler quietly keeps the low 16 bits and the access
+    /// goes through DBR. Over `files`: the operand's first symbol, unless
+    /// it's forced (`f:` or `a:`), masked (`&`), or the instruction has no
+    /// data operand. A table in the code's own ROM bank is fine: each bank's
+    /// code runs with DBR = that bank (the seam's LONG veneers set it), but
+    /// verify.s's, which runs with DBR = $04.
+    fn long_lint(files: &[(&str, &str)]) -> Vec<String> {
+        let src: String = files.iter().map(|(_, t)| *t).collect();
+        let img = assemble(&src, ROM_BASE, ROM_SIZE, 0xFF).unwrap();
+        let no_data = ["jsr", "jmp", "jsl", "jml", "brl", "bra", "bcc", "bcs", "beq", "bne", "bmi", "bpl", "bvc", "bvs", "pea", "per", "mvn", "mvp", "rep", "sep", "cop", "brk", "wdm"];
+        let long = ["ora", "and", "eor", "adc", "sta", "lda", "cmp", "sbc"];
+        let mut bad = Vec::new();
+        for (name, text) in files {
+            // (the code's bank: its last label's)
+            let mut bank = None;
+            for (n, raw) in text.lines().enumerate() {
+                let mut code = raw.trim();
+                if let Some(i) = code.find(';').filter(|_| !code.contains('\'')) {
+                    code = code[..i].trim();
+                }
+                if let Some((l, rest)) = code.split_once(':').filter(|(l, _)| !l.contains(' ') && !l.is_empty()) {
+                    if l != "f" && l != "a" && l != "z" {
+                        if let Some(&a) = img.symbols.get(l).filter(|&&a| a >= ROM_BASE) {
+                            bank = Some(a >> 16);
+                        }
+                        code = rest.trim();
+                    }
+                }
+                let (mn, operand) = code.split_once(char::is_whitespace).map_or((code, ""), |(m, o)| (m, o.trim()));
+                let mn = mn.to_ascii_lowercase();
+                if mn.len() != 3 || mn.starts_with('.') || operand.is_empty() || no_data.contains(&mn.as_str()) {
+                    continue;
+                }
+                if operand.starts_with(['#', '[', '(']) || ["f:", "a:", "z:"].iter().any(|p| operand.starts_with(p)) || operand.contains('&') {
+                    continue;
+                }
+                let (expr, idx) = match operand.rsplit_once(',') {
+                    Some((e, i)) => (e.trim(), i.trim().to_ascii_lowercase()),
+                    None => (operand, String::new()),
+                };
+                if idx == "s" {
+                    continue;
+                }
+                let ident: String = expr.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$').collect();
+                let v = if let Some(h) = ident.strip_prefix('$') { u32::from_str_radix(h, 16).ok() } else { img.symbols.get(&ident).copied() };
+                let Some(v) = v else { continue };
+                let own = bank == Some(v >> 16) && *name != "threadsnake/verify.s";
+                if v > 0xFFFF && !(long.contains(&mn.as_str()) && idx != "y") && !own {
+                    bad.push(format!("{name}:{}: {}  (${v:06X}: no long form, DBR's bank)", n + 1, raw.trim()));
+                }
+            }
+        }
+        bad
+    }
+
+    #[test]
+    fn no_24_bit_operand_loses_its_bank() {
+        let bad = long_lint(FILES);
+        assert!(bad.is_empty(), "{} hits:\n{}", bad.len(), bad.join("\n"));
+    }
+
+    /// The lint's two catches: $FE code reading $FC's table by Y, and
+    /// verify.s (DBR $04) reading its own bank's table by Y.
+    #[test]
+    fn a_table_read_through_the_wrong_bank_is_flagged() {
+        let mutate = |file: &str, at: &str, add: &str| {
+            let files: Vec<(&str, String)> = FILES.iter().map(|(n, t)| {
+                let t = if *n == file { assert!(t.contains(at), "{at}"); t.replacen(at, &format!("{at}{add}"), 1) } else { t.to_string() };
+                (*n, t)
+            }).collect();
+            let refs: Vec<(&str, &str)> = files.iter().map(|(n, t)| (*n, t.as_str())).collect();
+            long_lint(&refs)
+        };
+        let bad = mutate("threadsnake/vm.s", "        lda bi_kwok,y\n", "        lda bd_kinds,y\n");
+        assert!(bad.len() == 1 && bad[0].contains("lda bd_kinds,y"), "{bad:?}");
+        let bad = mutate("threadsnake/verify.s", "        inc tv_runs\n", "        lda tv_rf,y\n");
+        assert!(bad.len() == 1 && bad[0].contains("lda tv_rf,y"), "{bad:?}");
+    }
+
+    /// T7b U10b: the build ID is the image's CRC-32 with its slot 0, and
+    /// any change to the ROM's source changes it.
+    #[test]
+    fn the_build_id_is_the_images_crc() {
+        let id = build_id();
+        let img = assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF).unwrap();
+        assert_ne!(id, 0);
+        assert_eq!(id, crate::tscache::crc32(&img.bytes));
+        let other = SOURCE.replace("ts_build: .byte 0, 0, 0, 0", "ts_build: .byte 0, 0, 0, 0\n        nop");
+        let img2 = assemble(&other, ROM_BASE, ROM_SIZE, 0xFF).unwrap();
+        assert_ne!(crate::tscache::crc32(&img2.bytes), id);
+    }
+
+    /// #91, #92: every call or jump in verify.s lands in verify.s. Its DP
+    /// restore is safe only because nothing it reaches allocates (the
+    /// heap's hp_ptr is in that range), and its DBR = $04 only because
+    /// nothing it reaches expects $FE's. The flagged lines.
+    fn verify_isolation(files: &[(&str, &str)]) -> Vec<String> {
+        let text = files.iter().find(|(n, _)| *n == "threadsnake/verify.s").unwrap().1;
+        let code = |raw: &str| raw.split(';').next().unwrap().trim().to_string();
+        let mut defined = std::collections::BTreeSet::new();
+        for raw in text.lines() {
+            let c = code(raw);
+            if let Some((l, _)) = c.split_once(':').filter(|(l, _)| !l.contains(' ') && !l.is_empty() && !l.starts_with('@')) {
+                defined.insert(l.to_string());
+            }
+        }
+        let mut bad = Vec::new();
+        for (n, raw) in text.lines().enumerate() {
+            let mut c = code(raw);
+            if let Some((l, rest)) = c.clone().split_once(':').filter(|(l, _)| !l.contains(' ') && !l.is_empty()) {
+                if !["f", "a", "z"].contains(&l) {
+                    c = rest.trim().to_string();
+                }
+            }
+            let (mn, op) = c.split_once(char::is_whitespace).map_or((c.as_str(), ""), |(m, o)| (m, o.trim()));
+            if !["jsr", "jsl", "jmp", "jml", "brl"].contains(&mn.to_ascii_lowercase().as_str()) {
+                continue;
+            }
+            let target: String = op.trim_start_matches(['(', '[']).trim_start_matches("f:").chars().take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_' || *ch == '@').collect();
+            if !target.starts_with('@') && !defined.contains(&target) {
+                bad.push(format!("verify.s:{}: {}  (lands outside verify.s)", n + 1, raw.trim()));
+            }
+        }
+        bad
+    }
+
+    #[test]
+    fn verify_s_calls_only_itself() {
+        let bad = verify_isolation(FILES);
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    /// The lint bites: a call to an allocator, a jump to $FE's code.
+    #[test]
+    fn a_call_out_of_verify_s_is_flagged() {
+        for add in ["        jsl ts_alloc_l\n", "        jsr gc_hold\n", "        jmp (vm_ops,x)\n", "        jml ts_raise_l\n"] {
+            let files: Vec<(&str, String)> = FILES.iter().map(|(n, t)| {
+                let t = if *n == "threadsnake/verify.s" { t.replacen("        inc tv_runs\n", &format!("        inc tv_runs\n{add}"), 1) } else { t.to_string() };
+                (*n, t)
+            }).collect();
+            let refs: Vec<(&str, &str)> = files.iter().map(|(n, t)| (*n, t.as_str())).collect();
+            let bad = verify_isolation(&refs);
+            assert_eq!(bad.len(), 1, "{add:?}: {bad:?}");
+        }
+    }
+
+    /// #93.1: `f:` on a bank-4 work-area offset, in verify.s or cache.s,
+    /// is flagged (it reads bank 0).
+    #[test]
+    fn a_work_area_offset_read_long_is_flagged() {
+        for (file, at, add) in [("threadsnake/cache.s", "cc_load:\n", "        lda f:cc_dps\n"), ("threadsnake/verify.s", "        inc tv_runs\n", "        lda f:tv_why\n")] {
+            let files: Vec<(&str, String)> = FILES.iter().map(|(n, t)| {
+                let t = if *n == file { assert!(t.contains(at)); t.replacen(at, &format!("{at}{add}"), 1) } else { t.to_string() };
+                (*n, t)
+            }).collect();
+            let refs: Vec<(&str, &str)> = files.iter().map(|(n, t)| (*n, t.as_str())).collect();
+            let bad = operand_lint(&refs);
+            assert!(bad.len() == 1 && bad[0].contains("read long"), "{file}: {bad:?}");
+        }
+    }
+
+    /// #83: verify.s's exception is its declared work area, not the tv_
+    /// prefix: a tv_ name outside it is flagged.
+    #[test]
+    fn a_tv_name_outside_the_work_area_is_flagged() {
+        let files: Vec<(&str, String)> = FILES.iter().map(|(n, t)| {
+            let t = if *n == "threadsnake/verify.s" {
+                assert!(t.contains("        inc tv_runs\n"));
+                t.replace("        inc tv_runs\n", "        inc tv_runs\n        lda tv_stray\n") + "tv_stray = $1234\n"
+            } else { t.to_string() };
+            (*n, t)
+        }).collect();
+        let refs: Vec<(&str, &str)> = files.iter().map(|(n, t)| (*n, t.as_str())).collect();
+        let bad = operand_lint(&refs);
+        assert_eq!(bad.len(), 1, "{bad:?}");
+        assert!(bad[0].contains("lda tv_stray") && bad[0].contains("needs f:"), "{bad:?}");
+    }
+
 
     /// Each Threadsnake routine's comment says its widths on entry
     /// ("Entry A16 I16"); the assembler sizes immediates by its own
@@ -3636,8 +4020,19 @@ mod tests {
 
     /// `name`'s long entry called with A = `a`: (A, carry) at its return.
     fn sn(r: &mut crate::threadsnake::Repl, name: &str, a: u16) -> (u16, bool) {
+        wsession(r, name);
         let c = r.call(sym(name), a, 20_000_000).unwrap();
         (c.a, c.p & 1 != 0)
+    }
+
+    /// A writer routine runs in a writer's session (pd_wchk, as the
+    /// natives set it after pd_begin: #104, #107), so its lookups are the
+    /// strict ones and pw_wonly lets it in.
+    fn wsession(r: &mut crate::threadsnake::Repl, name: &str) {
+        if name.starts_with("pw_") {
+            crate::cpu::Bus::write(&mut r.m.sys, sym("pd_wchk"), 1);
+            crate::cpu::Bus::write(&mut r.m.sys, sym("pd_wchk") + 1, 0);
+        }
     }
 
     /// An 800K image whose every block starts with its number.
@@ -4224,5 +4619,1331 @@ mod tests {
         assert!(!r.m.sys.iwm.sel35);
         all_enabled(&r);
         assert_eq!(r.disks_unchanged(), Ok(()));
+    }
+
+    // ---- T7b U6: a block written, and read back (pd_wblk) -----------------
+
+    fn put_buf(r: &mut crate::threadsnake::Repl, data: &[u8]) {
+        for (i, &b) in data.iter().enumerate() {
+            crate::cpu::Bus::write(&mut r.m.sys, 0x00_6C00 + i as u32, b);
+        }
+    }
+
+    fn get_buf(r: &mut crate::threadsnake::Repl) -> Vec<u8> {
+        (0..512).map(|i| crate::cpu::Bus::read(&mut r.m.sys, 0x00_6C00 + i)).collect()
+    }
+
+    /// pd_wblk with the lookup's unit `unit`: (A, carry).
+    fn pd_wblk(r: &mut crate::threadsnake::Repl, unit: u8, block: u16) -> (u16, bool) {
+        crate::cpu::Bus::write(&mut r.m.sys, sym("pd_unit"), unit);
+        crate::cpu::Bus::write(&mut r.m.sys, sym("pd_unit") + 1, 0);
+        sn(r, "pd_wblk_l", block)
+    }
+
+    /// 512 bytes that differ from every block of the test images, with
+    /// the nibble marks' values in them ($D5, $AA, $96, $AD, $DE).
+    fn pattern(seed: u8) -> Vec<u8> {
+        (0..512).map(|i| match i % 97 {
+            0 => 0xD5, 1 => 0xAA, 2 => 0x96, 3 => 0xAD, 4 => 0xDE,
+            _ => (i as u8).wrapping_mul(37) ^ seed ^ (i >> 8) as u8,
+        }).collect()
+    }
+
+    /// The image in unit `unit`'s drive, as the drive's tracks now decode.
+    fn image_of(r: &mut crate::threadsnake::Repl, unit: u8) -> Vec<u8> {
+        match unit {
+            0 => r.m.sys.iwm.disks[0].as_ref().unwrap().to_image(),
+            u => r.m.sys.iwm.drives35[u as usize - 1].disk.as_mut().unwrap().to_image(),
+        }
+    }
+
+    /// The verifier's #3.2, on unit `unit`: its nibble tracks against a
+    /// fresh build of `orig`. Every address field is byte-identical at
+    /// the same offset (through the 5.25"'s DE AA, the 3.5"'s DE AA); a
+    /// byte differs only between an address field's end and the next
+    /// one's start (the gap and the data field a write rewrote); and each
+    /// address field is followed there by exactly one data mark (a write
+    /// begun late leaves the old one in front of its own), whose data
+    /// field decodes (on the 3.5", naming its sector).
+    fn format_intact(r: &mut crate::threadsnake::Repl, unit: u8, orig: &[u8]) {
+        let (now, fresh, span): (Vec<Vec<u8>>, Vec<Vec<u8>>, usize) = match unit {
+            0 => (r.m.sys.iwm.disks[0].as_ref().unwrap().tracks.clone(),
+                  crate::iwm::Disk525::from_image(orig, crate::iwm::Order::ProDos).unwrap().tracks, 13),
+            u => (r.m.sys.iwm.drives35[u as usize - 1].disk.as_ref().unwrap().tracks.clone(),
+                  crate::drive35::Disk35::from_image(orig).unwrap().tracks, 10),
+        };
+        let inv = |n: u8| crate::iwm::GCR62.iter().position(|&g| g == n).map(|p| p as u8);
+        for (t, (tr, fr)) in now.iter().zip(&fresh).enumerate() {
+            assert_eq!(tr.len(), fr.len(), "track {t}: its length");
+            let len = fr.len();
+            let marks: Vec<usize> = (0..len).filter(|&i| fr[i] == 0xD5 && fr[(i + 1) % len] == 0xAA && fr[(i + 2) % len] == 0x96).collect();
+            for (k, &a) in marks.iter().enumerate() {
+                let next = marks[(k + 1) % marks.len()];
+                for j in 0..span {
+                    assert_eq!(tr[(a + j) % len], fr[(a + j) % len], "track {t}: the address field at {a}, byte {j}");
+                }
+                // The region after it, to the next address field (cyclic).
+                let reg: Vec<u8> = (a + span..if next > a { next } else { next + len }).map(|i| tr[i % len]).collect();
+                let marks_here: Vec<usize> = (0..reg.len().saturating_sub(3)).filter(|&i| reg[i..i + 3] == [0xD5, 0xAA, 0xAD]).collect();
+                assert_eq!(marks_here.len(), 1, "track {t}: one data mark after the address field at {a} (an old one left before a new is unreadable)");
+                let at = marks_here[0];
+                if unit == 0 {
+                    assert!(reg.len() >= at + 3 + 343 && crate::iwm::decode_62(&reg[at + 3..at + 3 + 343]).is_some(),
+                        "track {t}: the data field after {a} doesn't decode");
+                } else {
+                    let sec = inv(fr[(a + 4) % len]).unwrap();
+                    assert_eq!(inv(reg[at + 3]), Some(sec), "track {t}: the data field after {a} names its sector");
+                    assert!(reg.len() >= at + 4 + 703 && crate::drive35::decode_sector(&reg[at + 4..at + 4 + 703]).is_some(),
+                        "track {t}: the data field after {a} doesn't decode");
+                }
+            }
+        }
+    }
+
+    /// Unit `unit`'s write sessions, from the IWM's write log: each
+    /// store's tick, split where the gap is past a nibble's 10 times.
+    fn sessions(r: &crate::threadsnake::Repl) -> Vec<Vec<u64>> {
+        let mut out: Vec<Vec<u64>> = Vec::new();
+        for &t in r.m.sys.iwm.write_log.as_deref().unwrap() {
+            match out.last_mut() {
+                Some(s) if t - s.last().unwrap() < 10 * 448 => s.push(t),
+                _ => out.push(vec![t]),
+            }
+        }
+        out
+    }
+
+    /// Three disks: a 140K in slot 6 drive 1, an 800K in each 3.5" drive.
+    fn three_disks() -> (crate::threadsnake::Repl, [Vec<u8>; 3]) {
+        use crate::prodos::{build, Node, BLOCKS_140K};
+        let five = build(&[Node::File("a.txt".into(), b"a\n".to_vec())], "FIVE", BLOCKS_140K).unwrap();
+        let one = img800();
+        let mut two = img800();
+        two.iter_mut().step_by(512).for_each(|b| *b ^= 0x5A);
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.insert_disk_at(0, &five).unwrap();
+        r.insert_disk_at(0, &one).unwrap();
+        r.insert_disk_at(1, &two).unwrap();
+        r.m.sys.iwm.disk_log = Some(Vec::new());
+        r.m.sys.iwm.write_log = Some(Vec::new());
+        (r, [five, one, two])
+    }
+
+    #[test]
+    fn pd_wblk_writes_a_block_and_reads_it_back_on_each_drive() {
+        // U6's RED pin: on each drive, blocks at its edges and a zone's
+        // (3.5") or a track's (5.25") boundary, each written, then the
+        // image holds exactly that change and the tracks keep their format.
+        let (mut r, origs) = three_disks();
+        let mut want = origs.clone();
+        sn(&mut r, "pd_begin_l", 0);
+        let cases: [(u8, u16); 10] = [(0, 0), (0, 7), (0, 8), (0, 279), (1, 0), (1, 23), (1, 384), (1, 1599), (2, 800), (2, 1)];
+        for (k, &(unit, block)) in cases.iter().enumerate() {
+            let data = pattern(k as u8);
+            put_buf(&mut r, &data);
+            assert_eq!(pd_wblk(&mut r, unit, block), (0, false), "unit {unit} block {block}");
+            assert_eq!(get_buf(&mut r), data, "PD_BUF holds the block written");
+            let b = block as usize * 512;
+            want[unit as usize][b..b + 512].copy_from_slice(&data);
+            let now = image_of(&mut r, unit);
+            let changed: Vec<usize> = (0..now.len() / 512).filter(|&i| now[i * 512..i * 512 + 512] != origs[unit as usize][i * 512..i * 512 + 512]).collect();
+            assert!(now == want[unit as usize], "unit {unit}: the image is the writes so far; blocks differing from the original: {changed:?}");
+        }
+        sn(&mut r, "pd_done_l", 0);
+        for unit in 0..3 {
+            let orig = origs[unit as usize].clone();
+            format_intact(&mut r, unit, &orig);
+        }
+        let w = &r.m.sys.iwm;
+        assert_eq!((w.write_early, w.write_underruns), (0, 0), "every 3.5\" store paced by the handshake");
+        assert!(!w.motor_on() && !w.drives35[0].motor_on() && !w.drives35[1].motor_on() && !w.sel35, "every motor off");
+        // The 5.25"'s cadence (sync mode: no handshake): each sector is one
+        // session of 6 syncs at 40 cycles, then D5 AA AD, 343 nibbles,
+        // DE AA EB and a last FF at 32 (14 ticks a cycle; a long cycle is 16).
+        let five: Vec<Vec<u64>> = sessions(&r).into_iter().filter(|s| s.len() == 356).collect();
+        assert_eq!(five.len(), 8, "four 5.25\" blocks, two sectors each");
+        for s in &five {
+            for (i, d) in s.windows(2).map(|p| p[1] - p[0]).enumerate() {
+                let want = if i < 6 { 40 * 14 } else { 32 * 14 };
+                assert!(d.abs_diff(want) <= 4, "store {i}: {d} ticks after the one before, not {want}");
+            }
+        }
+        all_enabled(&r);
+    }
+
+    #[test]
+    fn pd_wblk_keeps_the_block_cache_coherent() {
+        // T7a's carry: a block written, then read in the same session,
+        // is what was written, on both kinds of drive; one that was cached
+        // before the write too. A refused write leaves no stale claim.
+        let (mut r, origs) = three_disks();
+        sn(&mut r, "pd_begin_l", 0);
+        for unit in [0u8, 1] {
+            let o = &origs[unit as usize];
+            let old = |b: usize| [o[b * 512], o[b * 512 + 1]];
+            assert_eq!(pd_blk(&mut r, unit, 5), (0, false, old(5)), "block 5, cached");
+            let data = pattern(0x40 + unit);
+            put_buf(&mut r, &data);
+            assert_eq!(pd_wblk(&mut r, unit, 5), (0, false));
+            assert_eq!(pd_blk(&mut r, unit, 5), (0, false, [data[0], data[1]]), "read straight after");
+            assert_eq!(pd_blk(&mut r, unit, 6), (0, false, old(6)));
+            assert_eq!(pd_blk(&mut r, unit, 5), (0, false, [data[0], data[1]]), "read again from the disk");
+            assert_eq!(get_buf(&mut r), data);
+            // Protected: refused, and PD_BUF (now the refused data) is no
+            // longer claimed to be block 6.
+            match unit {
+                0 => r.m.sys.iwm.disks[0].as_mut().unwrap().write_protect = true,
+                _ => r.m.sys.iwm.drives35[0].disk.as_mut().unwrap().write_protect = true,
+            }
+            assert_eq!(pd_blk(&mut r, unit, 6), (0, false, old(6)));
+            put_buf(&mut r, &pattern(0x77));
+            assert_eq!(pd_wblk(&mut r, unit, 6), (0x2B, true), "write-protected");
+            assert_eq!(pd_blk(&mut r, unit, 6), (0, false, old(6)), "read from the disk, not the refused buffer");
+        }
+        sn(&mut r, "pd_done_l", 0);
+        assert_eq!((r.m.sys.iwm.write_early, r.m.sys.iwm.write_underruns), (0, 0));
+        let orig = origs[0].clone();
+        format_intact(&mut r, 0, &orig);
+        let orig = origs[1].clone();
+        format_intact(&mut r, 1, &orig);
+    }
+
+    #[test]
+    fn pd_wblk_refuses_before_the_first_write() {
+        // #1: write-protect is checked before the first store; a block
+        // past the disk and an empty drive write nothing either.
+        let (mut r, _) = three_disks();
+        r.m.sys.iwm.disks[0].as_mut().unwrap().write_protect = true;
+        r.m.sys.iwm.drives35[0].disk.as_mut().unwrap().write_protect = true;
+        r.m.sys.iwm.drives35[1].disk.as_mut().unwrap().write_protect = true;
+        sn(&mut r, "pd_begin_l", 0);
+        put_buf(&mut r, &pattern(1));
+        for (unit, block) in [(0u8, 3u16), (1, 3), (2, 1599)] {
+            assert_eq!(pd_wblk(&mut r, unit, block), (0x2B, true), "unit {unit}: write-protected");
+        }
+        assert_eq!(pd_wblk(&mut r, 0, 280), (0x2D, true), "past a 140K disk");
+        assert_eq!(pd_wblk(&mut r, 1, 1600), (0x2D, true), "past an 800K disk");
+        sn(&mut r, "pd_done_l", 0);
+        let w = &r.m.sys.iwm;
+        assert_eq!((w.nibbles_written, w.write_sessions), (0, 0), "no store tried, no write session begun");
+        assert!(!w.motor_on() && !w.drives35[0].motor_on() && !w.drives35[1].motor_on() && !w.sel35);
+        assert_eq!(r.disks_unchanged(), Ok(()));
+        // The 3.5" at 1 MHz ($C036 bit 7 clear): its writes need 2.8 MHz
+        // (a nibble is 16 us; the write begins 4 nibbles after its address
+        // field, and the old data mark is 6 in), so refused, nothing written.
+        let (mut r, _) = three_disks();
+        let speed = crate::cpu::Bus::read(&mut r.m.sys, 0x00_C036);
+        crate::cpu::Bus::write(&mut r.m.sys, 0x00_C036, speed & 0x7F);
+        sn(&mut r, "pd_begin_l", 0);
+        put_buf(&mut r, &pattern(2));
+        assert_eq!(pd_wblk(&mut r, 1, 3), (0x27, true), "slow: refused");
+        sn(&mut r, "pd_done_l", 0);
+        assert_eq!(r.m.sys.iwm.nibbles_written, 0);
+        assert_eq!(r.disks_unchanged(), Ok(()));
+        // An empty drive: no disk, nothing written.
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.insert_disk_at(0, &img800()).unwrap();
+        sn(&mut r, "pd_begin_l", 0);
+        assert_eq!(pd_wblk(&mut r, 2, 3), (0x28, true), "3.5\" drive 2: no disk");
+        sn(&mut r, "pd_done_l", 0);
+        assert_eq!(r.m.sys.iwm.nibbles_written, 0);
+        assert_eq!(r.disks_unchanged(), Ok(()));
+    }
+
+    #[test]
+    fn pd_wblk_reads_back_from_the_drive() {
+        // #2.8: the compare reads the disk, not PD_BUF against itself. A
+        // drive whose write head is dead (stores that never reach the
+        // track) gives $27, with PD_BUF the block meant and no cache claim.
+        for unit in [0u8, 1] {
+            let (mut r, origs) = three_disks();
+            r.m.sys.iwm.dead_write_head = true;
+            sn(&mut r, "pd_begin_l", 0);
+            let data = pattern(9);
+            put_buf(&mut r, &data);
+            assert_eq!(pd_wblk(&mut r, unit, 9), (0x27, true), "unit {unit}: the read-back differs");
+            assert_eq!(get_buf(&mut r), data, "PD_BUF: the block meant");
+            let o = &origs[unit as usize];
+            assert_eq!(pd_blk(&mut r, unit, 9), (0, false, [o[9 * 512], o[9 * 512 + 1]]), "read again, not claimed");
+            sn(&mut r, "pd_done_l", 0);
+            assert!(r.m.sys.iwm.nibbles_written > 0);
+        }
+    }
+
+    // ---- T7b U7a: the volume bitmap (pw_alloc, pw_free) -------------------
+
+    /// pw_alloc(n) on unit `unit`: (A, carry, the blocks it gave).
+    fn pw_alloc(r: &mut crate::threadsnake::Repl, unit: u8, n: u16) -> (u16, bool, Vec<usize>) {
+        crate::cpu::Bus::write(&mut r.m.sys, sym("pd_unit"), unit);
+        crate::cpu::Bus::write(&mut r.m.sys, sym("pd_unit") + 1, 0);
+        let (a, c) = sn(r, "pw_alloc_l", n);
+        let at = sym("pw_new");
+        let got = (0..n as u32).map(|i| {
+            crate::cpu::Bus::read(&mut r.m.sys, at + 2 * i) as usize | (crate::cpu::Bus::read(&mut r.m.sys, at + 2 * i + 1) as usize) << 8
+        }).collect();
+        (a, c, if c { vec![] } else { got })
+    }
+
+    /// pw_free of `blocks` (put in pw_new) on unit `unit`: (A, carry).
+    fn pw_free(r: &mut crate::threadsnake::Repl, unit: u8, blocks: &[usize]) -> (u16, bool) {
+        crate::cpu::Bus::write(&mut r.m.sys, sym("pd_unit"), unit);
+        crate::cpu::Bus::write(&mut r.m.sys, sym("pd_unit") + 1, 0);
+        for (i, &b) in blocks.iter().enumerate() {
+            crate::cpu::Bus::write(&mut r.m.sys, sym("pw_new") + 2 * i as u32, b as u8);
+            crate::cpu::Bus::write(&mut r.m.sys, sym("pw_new") + 2 * i as u32 + 1, (b >> 8) as u8);
+        }
+        sn(r, "pw_free_l", blocks.len() as u16)
+    }
+
+    /// The first `n` free blocks in `img`'s bitmap, as ProDOS counts them.
+    fn first_free(img: &[u8], n: usize) -> Vec<usize> {
+        let total = img.len() / 512;
+        (0..total).filter(|&k| img[6 * 512 + k / 8] & (0x80 >> (k % 8)) != 0).take(n).collect()
+    }
+
+    fn two_volumes() -> (crate::threadsnake::Repl, [Vec<u8>; 2]) {
+        use crate::prodos::{build, Node, BLOCKS_140K, BLOCKS_800K};
+        let five = build(&[Node::File("a.py".into(), b"a = 1\n".to_vec())], "FIVE", BLOCKS_140K).unwrap();
+        let three = build(&[Node::File("b.py".into(), vec![b'b'; 3000])], "THREE", BLOCKS_800K).unwrap();
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.insert_disk_at(0, &five).unwrap();
+        r.insert_disk_at(0, &three).unwrap();
+        (r, [five, three])
+    }
+
+    #[test]
+    fn pw_alloc_marks_blocks_used_first_and_pw_free_gives_them_back() {
+        // R1: a block is marked used before anything points at it; check()
+        // then calls it a leak, never an error. Freed again, the image is
+        // as it was.
+        let (mut r, origs) = two_volumes();
+        sn(&mut r, "pd_begin_l", 0);
+        for unit in [0u8, 1] {
+            let o = &origs[unit as usize];
+            let want = first_free(o, 5);
+            let (a, c, got) = pw_alloc(&mut r, unit, 5);
+            assert_eq!((a, c), (0, false), "unit {unit}");
+            assert_eq!(got, want, "first fit");
+            let img = image_of(&mut r, unit);
+            let rep = crate::prodos::check(&img);
+            assert!(rep.ok(), "{rep:?}");
+            assert_eq!(rep.leaks, want, "allocated, reached by nothing: leaks");
+            let changed: Vec<usize> = (0..img.len() / 512).filter(|&k| img[k * 512..k * 512 + 512] != o[k * 512..k * 512 + 512]).collect();
+            assert_eq!(changed, vec![6], "the bitmap alone written");
+            assert_eq!(pw_free(&mut r, unit, &got), (0, false));
+            assert!(image_of(&mut r, unit) == *o, "unit {unit}: freed, the image as it was");
+        }
+        sn(&mut r, "pd_done_l", 0);
+    }
+
+    #[test]
+    fn pw_alloc_refuses_what_it_cant_give_and_writes_nothing() {
+        let (mut r, origs) = two_volumes();
+        sn(&mut r, "pd_begin_l", 0);
+        // More than are free: $48, nothing written.
+        let free = first_free(&origs[0], 1000).len() as u16;
+        assert!(free < 280);
+        // (one call takes at most PW_NMAX; fill the disk first)
+        let mut left = free;
+        let nmax = sym("PW_NMAX") as u16;
+        while left > 0 {
+            let n = left.min(nmax);
+            assert_eq!(pw_alloc(&mut r, 0, n).0, 0);
+            left -= n;
+        }
+        let full = image_of(&mut r, 0);
+        assert_eq!(pw_alloc(&mut r, 0, 1).0, 0x48, "the disk full");
+        assert!(image_of(&mut r, 0) == full, "nothing written");
+        assert_eq!(pw_alloc(&mut r, 0, nmax + 1).0, 0x53, "past what one call takes: a bad parameter");
+        assert_eq!(pw_alloc(&mut r, 0, 0).0, 0x53);
+        sn(&mut r, "pd_done_l", 0);
+        // A bitmap that can't be (the volume directory's block 3 free, or a
+        // free bit past the volume's end): $5A, nothing written.
+        let mut bad = origs[1].clone();
+        bad[6 * 512] |= 0x10; // block 3
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.insert_disk_at(0, &bad).unwrap();
+        sn(&mut r, "pd_begin_l", 0);
+        assert_eq!(pw_alloc(&mut r, 1, 1).0, 0x5A);
+        assert_eq!(pw_free(&mut r, 1, &[3]).0, 0x5A, "freeing the volume's own block: refused");
+        assert_eq!(pw_free(&mut r, 1, &[1600]).0, 0x5A, "past the volume");
+        sn(&mut r, "pd_done_l", 0);
+        assert_eq!(r.disks_unchanged(), Ok(()));
+        // A header that isn't the drive's size: refused.
+        let mut small = origs[1].clone();
+        small[2 * 512 + 4 + 0x25] = 0x18; // 280 ($0118), a 5.25"'s, in an 800K
+        small[2 * 512 + 4 + 0x26] = 0x01;
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.insert_disk_at(0, &small).unwrap();
+        sn(&mut r, "pd_begin_l", 0);
+        assert_eq!(pw_alloc(&mut r, 1, 1).0, 0x5A);
+        sn(&mut r, "pd_done_l", 0);
+        assert_eq!(r.disks_unchanged(), Ok(()));
+        // Write-protected: $2B, nothing written.
+        let (mut r, _) = two_volumes();
+        r.m.sys.iwm.disks[0].as_mut().unwrap().write_protect = true;
+        sn(&mut r, "pd_begin_l", 0);
+        assert_eq!(pw_alloc(&mut r, 0, 1).0, 0x2B);
+        sn(&mut r, "pd_done_l", 0);
+        assert_eq!(r.m.sys.iwm.nibbles_written, 0);
+    }
+
+    // ---- T7b U7b: create, write, grow, close (pw_create, pw_write, pw_close)
+
+    fn poke16(r: &mut crate::threadsnake::Repl, at: u32, v: u16) {
+        crate::cpu::Bus::write(&mut r.m.sys, at, v as u8);
+        crate::cpu::Bus::write(&mut r.m.sys, at + 1, (v >> 8) as u8);
+    }
+
+    /// pw_create of ProDOS name `name` (type `ty`) in the folder whose key
+    /// block is `dir`, on unit `unit`: (A, carry).
+    fn pw_create(r: &mut crate::threadsnake::Repl, unit: u8, dir: u16, name: &str, ty: u8) -> (u16, bool) {
+        poke16(r, sym("pd_unit"), unit as u16);
+        poke16(r, sym("pd_dkey"), dir);
+        poke16(r, sym("pd_pn"), name.len() as u16);
+        for (i, b) in name.bytes().enumerate() {
+            crate::cpu::Bus::write(&mut r.m.sys, sym("pd_pnm") + i as u32, b);
+        }
+        poke16(r, sym("pw_ctyp"), ty as u16);
+        sn(r, "pw_create_l", 0)
+    }
+
+    /// pw_write of `data`, PW_CHUNK bytes a call through the program buffer.
+    fn pw_write(r: &mut crate::threadsnake::Repl, data: &[u8]) -> (u16, bool) {
+        for chunk in data.chunks(4096) {
+            for (i, &b) in chunk.iter().enumerate() {
+                crate::cpu::Bus::write(&mut r.m.sys, 0x02_0000 + i as u32, b);
+            }
+            poke16(r, sym("pw_src"), 0x0000);
+            poke16(r, sym("pw_src") + 2, 0x0002);
+            // (a call that writes a block checks the disk's identity
+            // first: three reads more)
+            let c = r.call(sym("pw_write_l"), chunk.len() as u16, 100_000_000).unwrap();
+            let (a, c) = (c.a, c.p & 1 != 0);
+            if c { return (a, c); }
+        }
+        (0, false)
+    }
+
+    fn pw_close(r: &mut crate::threadsnake::Repl) -> (u16, bool) {
+        // (a replace's close frees the old file, 16 blocks a bitmap write:
+        // a 140 KB tree's is about 18 of them)
+        wsession(r, "pw_close_l");
+        let c = r.call(sym("pw_close_l"), 0, 200_000_000).unwrap();
+        (c.a, c.p & 1 != 0)
+    }
+
+    /// The entry named `name` in the root of `img`.
+    fn root_entry(img: &[u8], name: &str) -> Option<crate::prodos::Entry> {
+        crate::prodos::Volume::new(img).entries(2).into_iter().find(|e| e.name == name)
+    }
+
+    /// The raw 39 bytes of `name`'s root entry.
+    fn root_raw(img: &[u8], name: &str) -> Vec<u8> {
+        for blk in [2usize, 3, 4, 5] {
+            for slot in 0..13 {
+                let o = blk * 512 + 4 + slot * 39;
+                if img[o] >> 4 != 0 && img[o] >> 4 < 0xE && &img[o + 1..o + 1 + (img[o] & 15) as usize] == name.as_bytes() {
+                    return img[o..o + 39].to_vec();
+                }
+            }
+        }
+        panic!("{name}: no root entry");
+    }
+
+    const T0: i64 = 1_792_154_096; // 2026-10-16 12:34:56 UTC
+
+    fn dated(r: &mut crate::threadsnake::Repl) {
+        r.m.sys.rtc.set_unix_time(T0);
+    }
+
+    #[test]
+    fn pw_creates_files_of_every_size_the_checker_and_reader_accept() {
+        // U7's RED pin: seedling, sapling and tree, each written, closed,
+        // and read back by the host's reader; check() finds no error and
+        // no leak (the pool given back); dated from the clock; file_count
+        // one more.
+        let sizes: &[(usize, u8)] = &[(0, 1), (1, 1), (511, 1), (512, 1), (513, 2), (3000, 2), (131_072, 2), (131_073, 3), (140_000, 3)];
+        for unit in [0u8, 1] {
+            let (mut r, origs) = two_volumes();
+            dated(&mut r);
+            sn(&mut r, "pd_begin_l", 0);
+            for (k, &(n, st)) in sizes.iter().enumerate() {
+                if unit == 0 && n > 100_000 { continue; }
+                let name = format!("F{k}.DAT");
+                let data: Vec<u8> = (0..n).map(|i| (i * 13 + k) as u8).collect();
+                r.m.sys.rtc.set_unix_time(T0 - 56); // 12:34:00, so the create's minute is 34
+                assert_eq!(pw_create(&mut r, unit, 2, &name, 0x06), (0, false), "unit {unit} {name}");
+                assert_eq!(pw_write(&mut r, &data), (0, false), "unit {unit} {name}: write");
+                assert_eq!(pw_close(&mut r), (0, false), "unit {unit} {name}: close");
+                let img = image_of(&mut r, unit);
+                let rep = crate::prodos::check(&img);
+                assert!(rep.ok() && rep.leaks.is_empty(), "unit {unit} {name}: {rep:?}");
+                let e = root_entry(&img, &name).unwrap();
+                assert_eq!((e.storage, e.file_type, e.eof), (st, 0x06, n), "unit {unit} {name}");
+                assert!(crate::prodos::Volume::new(&img).read(&e) == data, "unit {unit} {name}: read back");
+                let raw = root_raw(&img, &name);
+                assert_eq!(&raw[0x18..0x1C], &crate::prodos::prodos_stamp(T0)[..], "created");
+                // Modified at the commit, the clock's minute then (a big
+                // file's write takes emulated time: 140K is about a minute).
+                let now = r.m.sys.rtc.seconds() as i64 - 2_082_844_800;
+                let m = &raw[0x21..0x25];
+                assert!(m == crate::prodos::prodos_stamp(now) || m == crate::prodos::prodos_stamp(now - 60), "modified: {m:?} at {now}");
+                assert_eq!(raw[0x1E], 0xE3, "access: destroy, rename, backup, write, read");
+                assert_eq!((raw[0x1C], raw[0x1D]), (0, 0), "version and min_version 0 (#2.7)");
+                assert_eq!(&raw[0x25..0x27], &[2, 0], "its header pointer: the root's key block");
+            }
+            sn(&mut r, "pd_done_l", 0);
+            let img = image_of(&mut r, unit);
+            let v = crate::prodos::Volume::new(&img);
+            let count = img[2 * 512 + 4 + 0x21] as usize;
+            assert_eq!(count, v.entries(2).len(), "file_count exact after the last write");
+            let o = crate::prodos::Volume::new(&origs[unit as usize]);
+            for e in o.entries(2) {
+                assert!(v.read(&v.entries(2).into_iter().find(|x| x.name == e.name).unwrap()) == o.read(&e), "{} untouched", e.name);
+            }
+            assert_eq!((r.m.sys.iwm.write_early, r.m.sys.iwm.write_underruns), (0, 0));
+        }
+    }
+
+    #[test]
+    fn pw_power_cut_before_any_write_leaves_a_disk_prodos_reads() {
+        // #1's crash consistency: a cut before each block write of a create
+        // that grows (a sapling on the 5.25", a tree on the 3.5"). Each
+        // image passes check() (leaks allowed, never a reached block marked
+        // free), and the file that was there before reads back byte for
+        // byte. Mutation-checked: with pw_alloc's bitmap write taken out,
+        // cut 2 fails ("block 15 is reached by /T.DAT but marked free").
+        for (unit, n) in [(0u8, 30_000usize), (1, 140_000)] {
+            let (mut r, origs) = two_volumes();
+            dated(&mut r);
+            let data: Vec<u8> = (0..n).map(|i| (i * 7) as u8).collect();
+            sn(&mut r, "pd_begin_l", 0);
+            let mut snaps: Vec<Vec<u8>> = Vec::new();
+            let bp = sym("pd_wblk");
+            let mut take = |m: &mut crate::machine::Machine| snaps.push(match unit {
+                0 => m.sys.iwm.disks[0].as_ref().unwrap().to_image(),
+                _ => m.sys.iwm.drives35[0].disk.as_mut().unwrap().to_image(),
+            });
+            poke16(&mut r, sym("pd_unit"), unit as u16);
+            poke16(&mut r, sym("pd_dkey"), 2);
+            poke16(&mut r, sym("pd_pn"), 5);
+            for (i, b) in b"T.DAT".iter().enumerate() {
+                crate::cpu::Bus::write(&mut r.m.sys, sym("pd_pnm") + i as u32, *b);
+            }
+            poke16(&mut r, sym("pw_ctyp"), 6);
+            wsession(&mut r, "pw_create_l");
+            let c = r.call_hook(sym("pw_create_l"), 0, 50_000_000, bp, &mut take).unwrap();
+            assert_eq!(c.p & 1, 0, "created");
+            for chunk in data.chunks(4096) {
+                for (i, &b) in chunk.iter().enumerate() {
+                    crate::cpu::Bus::write(&mut r.m.sys, 0x02_0000 + i as u32, b);
+                }
+                poke16(&mut r, sym("pw_src"), 0);
+                poke16(&mut r, sym("pw_src") + 2, 2);
+                let c = r.call_hook(sym("pw_write_l"), chunk.len() as u16, 50_000_000, bp, &mut take).unwrap();
+                assert_eq!(c.p & 1, 0);
+            }
+            let c = r.call_hook(sym("pw_close_l"), 0, 50_000_000, bp, &mut take).unwrap();
+            assert_eq!(c.p & 1, 0, "closed");
+            sn(&mut r, "pd_done_l", 0);
+            snaps.push(image_of(&mut r, unit));
+            assert!(snaps.len() > n / 512, "unit {unit}: every block written is a cut: {}", snaps.len());
+            let o = crate::prodos::Volume::new(&origs[unit as usize]);
+            let old = o.entries(2).into_iter().find(|e| e.name != "PYNAMES").unwrap();
+            for (k, img) in snaps.iter().enumerate() {
+                let rep = crate::prodos::check(img);
+                assert!(rep.ok(), "unit {unit} cut {k}: {:?}", rep.errors);
+                let v = crate::prodos::Volume::new(img);
+                let e = v.entries(2).into_iter().find(|e| e.name == old.name).unwrap();
+                assert!(v.read(&e) == o.read(&old), "unit {unit} cut {k}: {} untouched", old.name);
+                if let Some(e) = root_entry(img, "T.DAT") {
+                    // (U8c, #55: the entry is written at the commit: a new
+                    // file appears whole or not at all)
+                    assert!(v.read(&e) == data, "unit {unit} cut {k}: T.DAT there, but not whole");
+                }
+            }
+            let last = snaps.last().unwrap();
+            assert!(crate::prodos::check(last).leaks.is_empty(), "unit {unit}: the end: no leak");
+            let v = crate::prodos::Volume::new(last);
+            assert!(v.read(&root_entry(last, "T.DAT").unwrap()) == data);
+        }
+    }
+
+    /// #107: a writer routine outside a writer's session (pd_wchk 0, as
+    /// pd_begin leaves it) fails closed: $27, nothing read tolerantly,
+    /// nothing written.
+    #[test]
+    fn a_writer_entry_without_the_writer_flag_fails_closed() {
+        let (mut r, _) = two_volumes();
+        sn(&mut r, "pd_begin_l", 0);
+        poke16(&mut r, sym("pd_unit"), 0);
+        poke16(&mut r, sym("pd_dkey"), 2);
+        poke16(&mut r, sym("pd_pn"), 4);
+        for (i, b) in b"N.PY".iter().enumerate() {
+            crate::cpu::Bus::write(&mut r.m.sys, sym("pd_pnm") + i as u32, *b);
+        }
+        poke16(&mut r, sym("pw_ctyp"), 4);
+        for name in ["pw_create_l", "pw_open_l"] {
+            poke16(&mut r, sym("pd_wchk"), 0);
+            let c = r.call(sym(name), 1, 20_000_000).unwrap();
+            assert_eq!((c.a, c.p & 1), (0x27, 1), "{name}");
+        }
+        sn(&mut r, "pd_done_l", 0);
+        assert_eq!(r.m.sys.iwm.nibbles_written, 0);
+        assert_eq!(r.disks_unchanged(), Ok(()));
+    }
+
+    #[test]
+    fn pw_create_refuses_and_writes_nothing() {
+        let (mut r, origs) = two_volumes();
+        sn(&mut r, "pd_begin_l", 0);
+        // A name already there (ProDOS compares without regard to case).
+        assert_eq!(pw_create(&mut r, 0, 2, "A.PY", 4), (0x47, true));
+        assert_eq!(pw_create(&mut r, 0, 2, "a.py", 4), (0x47, true));
+        // Not a ProDOS name.
+        assert_eq!(pw_create(&mut r, 0, 2, "1X", 4).0, 0x40);
+        // Not a folder's key block.
+        assert_eq!(pw_create(&mut r, 0, 7, "N.PY", 4).0, 0x4B);
+        sn(&mut r, "pd_done_l", 0);
+        assert_eq!(r.disks_unchanged(), Ok(()));
+        // One file open for writing at a time (#18): a second is $50.
+        sn(&mut r, "pd_begin_l", 0);
+        assert_eq!(pw_create(&mut r, 0, 2, "N.PY", 4), (0, false));
+        assert_eq!(pw_create(&mut r, 0, 2, "M.PY", 4), (0x50, true));
+        assert_eq!(pw_close(&mut r), (0, false));
+        assert_eq!(pw_close(&mut r), (0x43, true), "closed already");
+        sn(&mut r, "pd_done_l", 0);
+        // A full root (51 entries): $49, nothing written.
+        use crate::prodos::{build, Node, BLOCKS_140K};
+        let full: Vec<Node> = (0..50).map(|i| Node::File(format!("f{i}.py"), vec![b'x'])).collect();
+        let img = build(&full, "FULL", BLOCKS_140K).unwrap();
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.insert_disk_at(0, &img).unwrap();
+        sn(&mut r, "pd_begin_l", 0);
+        assert_eq!(pw_create(&mut r, 0, 2, "N.PY", 4), (0x49, true));
+        sn(&mut r, "pd_done_l", 0);
+        assert_eq!(r.disks_unchanged(), Ok(()));
+        // The disk full mid-write: $48; the handle can only be closed,
+        // which commits nothing new; the disk checks clean (leaks allowed).
+        let (mut r, _) = two_volumes();
+        sn(&mut r, "pd_begin_l", 0);
+        let free = first_free(&origs[0], 1000).len();
+        assert_eq!(pw_create(&mut r, 0, 2, "BIG.DAT", 6), (0, false));
+        let big = vec![0x5Au8; (free + 4) * 512];
+        assert_eq!(pw_write(&mut r, &big).0, 0x48, "the disk full");
+        assert_eq!(pw_write(&mut r, b"more").0, 0x48, "poisoned: every call says what went wrong");
+        assert_eq!(pw_close(&mut r).0, 0x48, "close says what went wrong, and commits nothing");
+        sn(&mut r, "pd_done_l", 0);
+        let img = image_of(&mut r, 0);
+        let rep = crate::prodos::check(&img);
+        assert!(rep.ok(), "{rep:?}");
+        assert!(root_entry(&img, "BIG.DAT").is_none(), "never committed: no entry (U8c, #55)");
+    }
+
+    // ---- T7b U7c: 'w' over a file, 'a', flush; copy-on-write; identity ---
+
+    /// pw_open of an existing ProDOS name, `mode` 1 ('w': replace by swap)
+    /// or 2 ('a'): (A, carry).
+    fn pw_open(r: &mut crate::threadsnake::Repl, unit: u8, dir: u16, name: &str, mode: u16) -> (u16, bool) {
+        poke16(r, sym("pd_unit"), unit as u16);
+        poke16(r, sym("pd_dkey"), dir);
+        poke16(r, sym("pd_pn"), name.len() as u16);
+        for (i, b) in name.bytes().enumerate() {
+            crate::cpu::Bus::write(&mut r.m.sys, sym("pd_pnm") + i as u32, b);
+        }
+        sn(r, "pw_open_l", mode)
+    }
+
+    fn pw_flush(r: &mut crate::threadsnake::Repl) -> (u16, bool) {
+        sn(r, "pw_flush_l", 0)
+    }
+
+    /// A disk of files of the sizes given (named S<k>.DAT, type $06, aux
+    /// $1234 set by hand), dated; 800K when any is past 100K.
+    fn sized(sizes: &[usize]) -> Vec<u8> {
+        sized_on(sizes, sizes.iter().any(|&n| n > 100_000))
+    }
+
+    fn sized_on(sizes: &[usize], big: bool) -> Vec<u8> {
+        use crate::prodos::{build_at, prodos_stamp, Node, BLOCKS_140K, BLOCKS_800K};
+        let nodes: Vec<Node> = sizes.iter().enumerate().map(|(k, &n)| Node::File(format!("s{k}.dat"), (0..n).map(|i| (i * 3 + k) as u8).collect())).collect();
+        let blocks = if big { BLOCKS_800K } else { BLOCKS_140K };
+        let mut img = build_at(&nodes, "OLD", blocks, prodos_stamp(T0 - 86_400)).unwrap();
+        for blk in [2usize, 3, 4, 5] {
+            for slot in 0..13 {
+                let o = blk * 512 + 4 + slot * 39;
+                if img[o] >> 4 != 0 && img[o] >> 4 < 0xE {
+                    img[o + 0x1F] = 0x34;
+                    img[o + 0x20] = 0x12;
+                }
+            }
+        }
+        img
+    }
+
+    fn old_data(k: usize, n: usize) -> Vec<u8> {
+        (0..n).map(|i| (i * 3 + k) as u8).collect()
+    }
+
+    fn unit_of(img: &[u8]) -> u8 {
+        if img.len() == 819_200 { 1 } else { 0 }
+    }
+
+    #[test]
+    fn pw_appends_to_every_storage_type() {
+        // 'a': seedling, at a block's end, sapling, sapling to tree, tree.
+        // The old bytes kept, the new after; check() clean with no leak
+        // (copy-on-write's replaced blocks freed); type, aux and created
+        // kept; the backup bit set; modified from the clock.
+        let cases: &[(usize, usize)] = &[(300, 1000), (512, 100), (0, 700), (3000, 5000), (130_000, 3000), (140_000, 3000)];
+        for &(n, add) in cases {
+            let img = sized(&[n]);
+            let unit = unit_of(&img);
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            r.insert_disk_at(0, &img).unwrap();
+            dated(&mut r);
+            sn(&mut r, "pd_begin_l", 0);
+            let before = root_raw(&img, "S0.DAT");
+            assert_eq!(pw_open(&mut r, unit, 2, "S0.DAT", 2), (0, false), "{n}+{add}");
+            let more: Vec<u8> = (0..add).map(|i| (i * 11 + 5) as u8).collect();
+            assert_eq!(pw_write(&mut r, &more), (0, false));
+            assert_eq!(pw_close(&mut r), (0, false));
+            sn(&mut r, "pd_done_l", 0);
+            let now = image_of(&mut r, unit);
+            let rep = crate::prodos::check(&now);
+            assert!(rep.ok() && rep.leaks.is_empty(), "{n}+{add}: {rep:?}");
+            let e = root_entry(&now, "S0.DAT").unwrap();
+            let mut want = old_data(0, n);
+            want.extend_from_slice(&more);
+            assert!(crate::prodos::Volume::new(&now).read(&e) == want, "{n}+{add}: the old bytes, then the new");
+            let raw = root_raw(&now, "S0.DAT");
+            assert_eq!((raw[0x10], raw[0x1F], raw[0x20]), (before[0x10], 0x34, 0x12), "type and aux kept");
+            assert_eq!(&raw[0x18..0x1C], &before[0x18..0x1C], "created kept");
+            assert_eq!(raw[0x1E], before[0x1E] | 0x20, "the backup bit set");
+            assert!(raw[0x21..0x25] != before[0x21..0x25], "modified now");
+            assert_eq!(crate::prodos::Volume::new(&now).free_blocks(), crate::prodos::Volume::new(&img).free_blocks() + e.blocks_used.min(0) + root_entry(&img, "S0.DAT").unwrap().blocks_used - e.blocks_used, "{n}+{add}: no block lost");
+        }
+    }
+
+    #[test]
+    fn pw_replaces_by_swap_and_frees_the_old_file() {
+        // 'w' on an existing file (#10): new blocks, the entry rewritten in
+        // one write, then the old blocks freed. Type, aux and created kept.
+        for &(n, m) in &[(3000usize, 100usize), (100, 3000), (140_000, 600), (600, 140_000)] {
+            let img = sized_on(&[n, 50], n.max(m) > 100_000);
+            let unit = unit_of(&img);
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            r.insert_disk_at(0, &img).unwrap();
+            dated(&mut r);
+            sn(&mut r, "pd_begin_l", 0);
+            assert_eq!(pw_open(&mut r, unit, 2, "S0.DAT", 1), (0, false), "{n}->{m}");
+            let new: Vec<u8> = (0..m).map(|i| (i * 5 + 1) as u8).collect();
+            assert_eq!(pw_write(&mut r, &new), (0, false));
+            assert_eq!(pw_close(&mut r), (0, false));
+            sn(&mut r, "pd_done_l", 0);
+            let now = image_of(&mut r, unit);
+            let rep = crate::prodos::check(&now);
+            assert!(rep.ok() && rep.leaks.is_empty(), "{n}->{m}: {rep:?}");
+            let v = crate::prodos::Volume::new(&now);
+            let e = root_entry(&now, "S0.DAT").unwrap();
+            assert!(v.read(&e) == new, "{n}->{m}");
+            let old = root_entry(&img, "S0.DAT").unwrap();
+            assert_eq!(v.free_blocks(), crate::prodos::Volume::new(&img).free_blocks() + old.blocks_used - e.blocks_used, "{n}->{m}: the old file's blocks given back");
+            let raw = root_raw(&now, "S0.DAT");
+            assert_eq!((raw[0x10], raw[0x1F], raw[0x20]), (root_raw(&img, "S0.DAT")[0x10], 0x34, 0x12));
+            assert_eq!(&raw[0x18..0x1C], &root_raw(&img, "S0.DAT")[0x18..0x1C], "created kept");
+            assert!(v.read(&root_entry(&now, "S1.DAT").unwrap()) == old_data(1, 50), "the other file untouched");
+        }
+    }
+
+    /// The file `name` in the root of each cut image is exactly `a` or `b`.
+    fn cuts(unit: u8, r: &mut crate::threadsnake::Repl, ops: &mut dyn FnMut(&mut crate::threadsnake::Repl, &mut dyn FnMut(&mut crate::machine::Machine))) -> Vec<Vec<u8>> {
+        let mut snaps: Vec<Vec<u8>> = Vec::new();
+        {
+            let mut take = |m: &mut crate::machine::Machine| snaps.push(match unit {
+                0 => m.sys.iwm.disks[0].as_ref().unwrap().to_image(),
+                _ => m.sys.iwm.drives35[0].disk.as_mut().unwrap().to_image(),
+            });
+            ops(r, &mut take);
+        }
+        snaps.push(image_of(r, unit));
+        snaps
+    }
+
+    /// `call_hook` of a pw_ entry with the pd_wblk breakpoint.
+    fn hooked(r: &mut crate::threadsnake::Repl, name: &str, a: u16, take: &mut dyn FnMut(&mut crate::machine::Machine)) -> bool {
+        wsession(r, name);
+        let c = r.call_hook(sym(name), a, 80_000_000, sym("pd_wblk"), take).unwrap();
+        c.p & 1 == 0
+    }
+
+    fn hooked_write(r: &mut crate::threadsnake::Repl, data: &[u8], take: &mut dyn FnMut(&mut crate::machine::Machine)) {
+        for chunk in data.chunks(4096) {
+            for (i, &b) in chunk.iter().enumerate() {
+                crate::cpu::Bus::write(&mut r.m.sys, 0x02_0000 + i as u32, b);
+            }
+            poke16(r, sym("pw_src"), 0);
+            poke16(r, sym("pw_src") + 2, 2);
+            assert!(hooked(r, "pw_write_l", chunk.len() as u16, take));
+        }
+    }
+
+    #[test]
+    fn pw_power_cut_in_an_append_or_a_replace_leaves_the_old_file_or_the_new() {
+        // #21: an append to a seedling, a sapling and a tree, and a replace,
+        // cut before every block write. At each cut check() is clean and
+        // the file reads exactly as before or exactly as after: never a mix.
+        let cases: &[(usize, usize, u16)] = &[(300, 900, 2), (3000, 4000, 2), (140_000, 2000, 2), (3000, 700, 1)];
+        for &(n, add, mode) in cases {
+            let img = sized(&[n]);
+            let unit = unit_of(&img);
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            r.insert_disk_at(0, &img).unwrap();
+            dated(&mut r);
+            sn(&mut r, "pd_begin_l", 0);
+            let more: Vec<u8> = (0..add).map(|i| (i * 11 + 5) as u8).collect();
+            let snaps = cuts(unit, &mut r, &mut |r, take| {
+                poke16(r, sym("pd_unit"), unit as u16);
+                poke16(r, sym("pd_dkey"), 2);
+                poke16(r, sym("pd_pn"), 6);
+                for (i, b) in b"S0.DAT".iter().enumerate() {
+                    crate::cpu::Bus::write(&mut r.m.sys, sym("pd_pnm") + i as u32, *b);
+                }
+                assert!(hooked(r, "pw_open_l", mode, take));
+                hooked_write(r, &more, take);
+                assert!(hooked(r, "pw_close_l", 0, take));
+            });
+            let old = old_data(0, n);
+            let new = if mode == 2 { [old.clone(), more.clone()].concat() } else { more.clone() };
+            let mut saw = (false, false);
+            for (k, cut) in snaps.iter().enumerate() {
+                let rep = crate::prodos::check(cut);
+                assert!(rep.ok(), "{n}+{add} mode {mode} cut {k}: {:?}", rep.errors);
+                let got = crate::prodos::Volume::new(cut).read(&root_entry(cut, "S0.DAT").unwrap());
+                assert!(got == old || got == new, "{n}+{add} mode {mode} cut {k}: neither the old file nor the new ({} bytes)", got.len());
+                if got == old { saw.0 = true } else { saw.1 = true }
+            }
+            assert_eq!(saw, (true, true), "both states seen");
+            assert!(crate::prodos::check(snaps.last().unwrap()).leaks.is_empty(), "{n}+{add} mode {mode}: no leak at the end");
+        }
+    }
+
+    #[test]
+    fn pw_flush_commits_and_the_handle_goes_on() {
+        let img = sized(&[100]);
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.insert_disk_at(0, &img).unwrap();
+        sn(&mut r, "pd_begin_l", 0);
+        assert_eq!(pw_create(&mut r, 0, 2, "F.TXT", 4), (0, false));
+        let mut all = Vec::new();
+        for k in 0..4usize {
+            let part: Vec<u8> = (0..(k * 300 + 200)).map(|i| (i + k) as u8).collect();
+            all.extend_from_slice(&part);
+            assert_eq!(pw_write(&mut r, &part), (0, false));
+            assert_eq!(pw_flush(&mut r), (0, false));
+            let now = image_of(&mut r, 0);
+            let rep = crate::prodos::check(&now);
+            assert!(rep.ok(), "flush {k}: {rep:?}");
+            assert!(crate::prodos::Volume::new(&now).read(&root_entry(&now, "F.TXT").unwrap()) == all, "flush {k}: all so far");
+        }
+        let n0 = r.m.sys.iwm.write_sessions;
+        assert_eq!(pw_flush(&mut r), (0, false));
+        assert_eq!(r.m.sys.iwm.write_sessions, n0, "nothing new: a flush writes nothing");
+        assert_eq!(pw_close(&mut r), (0, false));
+        sn(&mut r, "pd_done_l", 0);
+        let now = image_of(&mut r, 0);
+        let rep = crate::prodos::check(&now);
+        assert!(rep.ok() && rep.leaks.is_empty(), "{rep:?}");
+    }
+
+    #[test]
+    fn pw_open_refuses_and_writes_nothing() {
+        use crate::prodos::{build, Node, BLOCKS_140K};
+        let mut img = build(&[Node::File("a.py".into(), b"a".to_vec()), Node::File("b.py".into(), b"b".to_vec()), Node::Dir("d".into(), vec![])], "R", BLOCKS_140K).unwrap();
+        // b.py locked: no write bit; a.py made an extended file (storage 5).
+        for blk in [2usize, 3, 4, 5] {
+            for slot in 0..13 {
+                let o = blk * 512 + 4 + slot * 39;
+                if &img[o + 1..o + 5] == b"B.PY" { img[o + 0x1E] = 0x01; }
+                if &img[o + 1..o + 5] == b"A.PY" { img[o] = 0x50 | (img[o] & 15); }
+            }
+        }
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.insert_disk_at(0, &img).unwrap();
+        sn(&mut r, "pd_begin_l", 0);
+        for mode in [1u16, 2] {
+            assert_eq!(pw_open(&mut r, 0, 2, "NOPE.PY", mode).0, 0x46, "not there");
+            assert_eq!(pw_open(&mut r, 0, 2, "D", mode).0, 0x4B, "a folder");
+            assert_eq!(pw_open(&mut r, 0, 2, "A.PY", mode).0, 0x4B, "an extended file");
+            assert_eq!(pw_open(&mut r, 0, 2, "B.PY", mode).0, 0x4E, "no write access");
+        }
+        assert_eq!(pw_open(&mut r, 0, 2, "PYNAMES", 3).0, 0x53, "no mode 3");
+        sn(&mut r, "pd_done_l", 0);
+        assert_eq!(r.disks_unchanged(), Ok(()));
+        // A disk with no block free: an append that copy-on-write can't
+        // place is $48, nothing written (#21).
+        use crate::prodos::Volume;
+        let mut full = build(&[Node::File("a.txt".into(), vec![b'x'; 100])], "FULL", BLOCKS_140K).unwrap();
+        full[6 * 512..6 * 512 + 35].fill(0); // every block marked used
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.insert_disk_at(0, &full).unwrap();
+        assert_eq!(Volume::new(&full).free_blocks(), 0);
+        sn(&mut r, "pd_begin_l", 0);
+        assert_eq!(pw_open(&mut r, 0, 2, "A.TXT", 2), (0, false));
+        assert_eq!(pw_write(&mut r, b"more").0, 0, "buffered");
+        assert_eq!(pw_close(&mut r).0, 0x48, "no block for the copy");
+        sn(&mut r, "pd_done_l", 0);
+        assert_eq!(r.disks_unchanged(), Ok(()));
+    }
+
+    #[test]
+    fn pw_refuses_a_swapped_disk_and_writes_nothing_to_it() {
+        // #10: a same-name, same-stamp disk, and a byte-identical copy of
+        // the original taken before the open, swapped in between two
+        // writes: $2E, the swapped-in image unchanged; on both drives.
+        use crate::prodos::{build_at, prodos_stamp, Node, BLOCKS_140K, BLOCKS_800K};
+        for blocks in [BLOCKS_140K, BLOCKS_800K] {
+            let st = prodos_stamp(T0 - 3600);
+            let a = build_at(&[Node::File("a.txt".into(), vec![b'a'; 700])], "SAME", blocks, st).unwrap();
+            let b = build_at(&[Node::File("b.txt".into(), vec![b'b'; 70])], "SAME", blocks, st).unwrap();
+            let unit = unit_of(&a);
+            for (what, other) in [("same name and stamp", b.clone()), ("an identical copy", a.clone())] {
+                for mode in [0u16, 2] {
+                    let mut r = crate::threadsnake::Repl::boot().unwrap();
+                    r.insert_disk_at(0, &a).unwrap();
+                    sn(&mut r, "pd_begin_l", 0);
+                    match mode {
+                        0 => assert_eq!(pw_create(&mut r, unit, 2, "N.TXT", 4), (0, false)),
+                        _ => assert_eq!(pw_open(&mut r, unit, 2, "A.TXT", 2), (0, false)),
+                    }
+                    assert_eq!(pw_write(&mut r, &vec![b'n'; 2000]), (0, false), "{what}: the first write");
+                    r.m.insert_disk(0, &other, "disk.po").unwrap();
+                    let before = image_of(&mut r, unit);
+                    let w = pw_write(&mut r, &vec![b'm'; 20_000]);
+                    let c = pw_close(&mut r);
+                    assert!(w.0 == 0x2E || c.0 == 0x2E, "{what} mode {mode}: write {w:?}, close {c:?}");
+                    assert_eq!(c.1, true, "{what}: close fails");
+                    sn(&mut r, "pd_done_l", 0);
+                    assert!(image_of(&mut r, unit) == before, "{blocks} {what} mode {mode}: the swapped-in disk unchanged");
+                }
+            }
+        }
+    }
+
+    // ---- T7b U7d: by Python name: PYNAMES, folders that grow, strict '/X'
+
+    /// pw_openpy of Python path `path` ('w' = 1, 'a' = 2; a new file of
+    /// type `ty`): (A, carry). The path goes in at $02:8000, [p1] at it.
+    fn pw_openpy(r: &mut crate::threadsnake::Repl, path: &str, mode: u16, ty: u8) -> (u16, bool) {
+        for (i, b) in path.bytes().enumerate() {
+            crate::cpu::Bus::write(&mut r.m.sys, 0x02_8000 + i as u32, b);
+        }
+        let p1 = crate::rom::TS_DP as u32 + sym("p1");
+        poke16(r, p1, 0x8000);
+        poke16(r, p1 + 2, 0x0002);
+        poke16(r, sym("pw_pmode"), mode);
+        poke16(r, sym("pw_ctyp"), ty as u16);
+        wsession(r, "pw_openpy_l");
+        let c = r.call(sym("pw_openpy_l"), path.len() as u16, 200_000_000).unwrap();
+        (c.a, c.p & 1 != 0)
+    }
+
+    /// Write `data` to the file `path` (created or replaced) and close it.
+    fn put_py(r: &mut crate::threadsnake::Repl, path: &str, data: &[u8]) -> (u16, bool) {
+        let o = pw_openpy(r, path, 1, 0x04);
+        if o.1 { return o; }
+        let w = pw_write(r, data);
+        if w.1 { pw_close(r); return w; }
+        pw_close(r)
+    }
+
+    fn libs_disk() -> Vec<u8> {
+        use crate::prodos::{build, Node, BLOCKS_140K};
+        build(&[
+            Node::File("a.py".into(), b"a = 1\n".to_vec()),
+            Node::File("a.b.py".into(), b"ab = 1\n".to_vec()),
+            Node::Dir("pkg".into(), vec![Node::File("__init__.py".into(), b"".to_vec())]),
+        ], "LIBS", BLOCKS_140K).unwrap()
+    }
+
+    fn clean(img: &[u8]) -> crate::prodos::Report {
+        let rep = crate::prodos::check(img);
+        assert!(rep.ok() && rep.leaks.is_empty(), "{rep:?}");
+        rep
+    }
+
+    #[test]
+    fn pw_openpy_creates_by_python_name_and_lists_it() {
+        // A folder with a map: the default spelling where it is valid and
+        // free, else honeycrisp-disk's rule avoiding every entry and every
+        // map name; the line appended to PYNAMES after the file (#2.4).
+        let img = libs_disk();
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.insert_disk_at(0, &img).unwrap();
+        sn(&mut r, "pd_begin_l", 0);
+        let files: &[(&str, &str, &[u8])] = &[
+            ("my_lib.py", "MY.LIB.PY", b"x = 1\n"),
+            ("_bisect.py", "BISECT.1.PY", b"y = 2\n"),
+            ("a_b.py", "A.B.1.PY", b"z = 3\n"),          // A.B.PY is a.b.py's
+            ("/pkg/new_mod.py", "NEW.MOD.PY", b"w = 4\n"),
+            ("pkg/Data.TXT", "DATA.TXT", b"d\n"),
+            ("a_very_long_module_name.py", "A.VERY.LON.1.PY", b"v\n"), // 15: the stem cut to fit .1.PY
+        ];
+        for &(py, _, data) in files {
+            assert_eq!(put_py(&mut r, py, data), (0, false), "{py}");
+        }
+        sn(&mut r, "pd_done_l", 0);
+        let now = image_of(&mut r, 0);
+        let rep = clean(&now);
+        assert!(rep.tolerated.iter().all(|t| !t.contains("name map")), "every file listed: {:?}", rep.tolerated);
+        let v = crate::prodos::Volume::new(&now);
+        for &(py, prodos, data) in files {
+            let e = v.lookup(py.trim_start_matches('/')).unwrap_or_else(|| panic!("{py}: not found by its Python name"));
+            assert_eq!(e.name, prodos, "{py}");
+            assert!(v.read(&e) == data, "{py}");
+        }
+        assert!(v.read(&v.lookup("a.b.py").unwrap()) == b"ab = 1\n", "the old a.b.py untouched");
+        // Opened again by its Python name: 'a' appends, 'w' replaces.
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.insert_disk_at(0, &now).unwrap();
+        sn(&mut r, "pd_begin_l", 0);
+        assert_eq!(pw_openpy(&mut r, "my_lib.py", 2, 0x04), (0, false));
+        assert_eq!(pw_write(&mut r, b"x += 1\n"), (0, false));
+        assert_eq!(pw_close(&mut r), (0, false));
+        assert_eq!(put_py(&mut r, "a.py", b"a = 2\n"), (0, false));
+        sn(&mut r, "pd_done_l", 0);
+        let img2 = image_of(&mut r, 0);
+        clean(&img2);
+        let v = crate::prodos::Volume::new(&img2);
+        assert!(v.read(&v.lookup("my_lib.py").unwrap()) == b"x = 1\nx += 1\n");
+        assert!(v.read(&v.lookup("a.py").unwrap()) == b"a = 2\n");
+        assert_eq!(v.index(2).unwrap().iter().filter(|(p, _)| p == "my_lib.py").count(), 1, "one line, not two");
+        std::fs::create_dir_all("/private/tmp/claude-501/ts-t7b").ok();
+        std::fs::write("/private/tmp/claude-501/ts-t7b/u7d.po", &img2).ok();
+    }
+
+    #[test]
+    fn pw_openpy_in_a_folder_without_a_map() {
+        // #18: a hand-made folder (no PYNAMES) gets no map. A name whose
+        // default spelling is ProDOS's goes in as ProDOS would; any other
+        // is $40, nothing written.
+        let mut img = libs_disk();
+        // The root's map taken out by hand: its entry cleared, file_count
+        // down, its block freed.
+        for blk in [2usize, 3, 4, 5] {
+            for slot in 0..13 {
+                let o = blk * 512 + 4 + slot * 39;
+                if &img[o + 1..o + 8] == b"PYNAMES" && img[o] >> 4 == 1 {
+                    let key = img[o + 0x11] as usize | (img[o + 0x12] as usize) << 8;
+                    img[o..o + 39].fill(0);
+                    img[2 * 512 + 4 + 0x21] -= 1;
+                    img[6 * 512 + key / 8] |= 0x80 >> (key % 8);
+                }
+            }
+        }
+        clean(&img);
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.insert_disk_at(0, &img).unwrap();
+        sn(&mut r, "pd_begin_l", 0);
+        assert_eq!(put_py(&mut r, "plain.txt", b"p\n"), (0, false));
+        assert_eq!(put_py(&mut r, "my_mod.py", b"m\n"), (0, false));
+        let before = image_of(&mut r, 0);
+        assert_eq!(put_py(&mut r, "_odd.py", b"o\n").0, 0x40, "no default spelling: refused");
+        assert_eq!(put_py(&mut r, "x.py", b"o\n").0, 0, "(but this one is fine)");
+        sn(&mut r, "pd_done_l", 0);
+        let now = image_of(&mut r, 0);
+        clean(&now);
+        let v = crate::prodos::Volume::new(&now);
+        assert!(v.index(2).is_none(), "still no map");
+        assert!(v.read(&v.lookup("plain.txt").unwrap()) == b"p\n");
+        assert!(v.read(&v.lookup("my_mod.py").unwrap()) == b"m\n");
+        assert!(v.lookup("_odd.py").is_none());
+        let _ = before;
+    }
+
+    #[test]
+    fn pw_folders_grow_and_the_root_never_does() {
+        // A subfolder's one block (12 entries: its map and 11 files) takes a
+        // 13th: a block linked, then the parent's eof (#5.5). The volume
+        // directory (51 entries) is full at 51: $49.
+        use crate::prodos::{build, Node, BLOCKS_140K};
+        let kids: Vec<Node> = (0..11).map(|i| Node::File(format!("k{i}.py"), vec![b'k'])).collect();
+        let img = build(&[Node::Dir("sub".into(), kids)], "GROW", BLOCKS_140K).unwrap();
+        assert_eq!(crate::prodos::Volume::new(&img).lookup("sub").unwrap().eof, 512);
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.insert_disk_at(0, &img).unwrap();
+        sn(&mut r, "pd_begin_l", 0);
+        let mut snaps = Vec::new();
+        {
+            let mut take = |m: &mut crate::machine::Machine| snaps.push(m.sys.iwm.disks[0].as_ref().unwrap().to_image());
+            for (i, b) in b"sub/new.py".iter().enumerate() {
+                crate::cpu::Bus::write(&mut r.m.sys, 0x02_8000 + i as u32, *b);
+            }
+            let p1 = crate::rom::TS_DP as u32 + sym("p1");
+            poke16(&mut r, p1, 0x8000);
+            poke16(&mut r, p1 + 2, 2);
+            poke16(&mut r, sym("pw_pmode"), 1);
+            poke16(&mut r, sym("pw_ctyp"), 4);
+            assert!(hooked(&mut r, "pw_openpy_l", 10, &mut take));
+            hooked_write(&mut r, b"n = 1\n", &mut take);
+            assert!(hooked(&mut r, "pw_close_l", 0, &mut take));
+        }
+        sn(&mut r, "pd_done_l", 0);
+        snaps.push(image_of(&mut r, 0));
+        for (k, cut) in snaps.iter().enumerate() {
+            let rep = crate::prodos::check(cut);
+            assert!(rep.ok(), "cut {k}: {:?}", rep.errors);
+            let v = crate::prodos::Volume::new(cut);
+            for i in 0..11 {
+                assert!(v.lookup(&format!("sub/k{i}.py")).is_some(), "cut {k}: sub/k{i}.py");
+            }
+        }
+        let last = snaps.last().unwrap();
+        clean(last);
+        let v = crate::prodos::Volume::new(last);
+        let sub = v.lookup("sub").unwrap();
+        assert_eq!((sub.eof, sub.blocks_used), (1024, 2), "the folder two blocks");
+        assert!(v.read(&v.lookup("sub/new.py").unwrap()) == b"n = 1\n");
+        // The root: 50 files and the map fill its 51 entries.
+        let full: Vec<Node> = (0..50).map(|i| Node::File(format!("f{i}.py"), vec![b'x'])).collect();
+        let img = build(&full, "FULL", BLOCKS_140K).unwrap();
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.insert_disk_at(0, &img).unwrap();
+        sn(&mut r, "pd_begin_l", 0);
+        assert_eq!(put_py(&mut r, "one_more.py", b"x").0, 0x49);
+        sn(&mut r, "pd_done_l", 0);
+        assert_eq!(r.disks_unchanged(), Ok(()));
+    }
+
+    #[test]
+    fn pw_power_cut_in_a_create_by_name_leaves_it_absent_unlisted_or_listed() {
+        // #2.4: the file first, then its line. At every cut check() is
+        // clean; the new name is not there, there unlisted (tolerated), or
+        // listed and readable.
+        let img = libs_disk();
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.insert_disk_at(0, &img).unwrap();
+        sn(&mut r, "pd_begin_l", 0);
+        let mut snaps = Vec::new();
+        {
+            let mut take = |m: &mut crate::machine::Machine| snaps.push(m.sys.iwm.disks[0].as_ref().unwrap().to_image());
+            for (i, b) in b"_odd_name.py".iter().enumerate() {
+                crate::cpu::Bus::write(&mut r.m.sys, 0x02_8000 + i as u32, *b);
+            }
+            let p1 = crate::rom::TS_DP as u32 + sym("p1");
+            poke16(&mut r, p1, 0x8000);
+            poke16(&mut r, p1 + 2, 2);
+            poke16(&mut r, sym("pw_pmode"), 1);
+            poke16(&mut r, sym("pw_ctyp"), 4);
+            assert!(hooked(&mut r, "pw_openpy_l", 12, &mut take));
+            hooked_write(&mut r, b"q = 1\n", &mut take);
+            assert!(hooked(&mut r, "pw_close_l", 0, &mut take));
+        }
+        sn(&mut r, "pd_done_l", 0);
+        snaps.push(image_of(&mut r, 0));
+        let mut seen = [false; 3];
+        for (k, cut) in snaps.iter().enumerate() {
+            let rep = crate::prodos::check(cut);
+            assert!(rep.ok(), "cut {k}: {:?}", rep.errors);
+            let v = crate::prodos::Volume::new(cut);
+            if root_entry(cut, "ODD.NAME.1.PY").is_some() && v.lookup("_odd_name.py").is_none() { seen[1] = true; }
+            let listed = v.lookup("_odd_name.py");
+            let entry = root_entry(cut, "ODD.NAME.1.PY");
+            match (entry, listed) {
+                (None, None) => seen[0] = true,
+                (Some(e), None) => { assert!(v.read(&e) == b"q = 1\n", "cut {k}: unlisted, but not whole"); }
+                (Some(_), Some(e)) => { seen[2] = true; assert!(v.read(&e) == b"q = 1\n", "cut {k}: listed, but not whole"); }
+                (None, Some(_)) => panic!("cut {k}: a map line naming no file"),
+            }
+        }
+        assert_eq!(seen, [true, true, true], "absent, unlisted, then listed");
+    }
+
+    #[test]
+    fn pw_openpy_is_strict_where_a_slash_name_is_ambiguous() {
+        // T7a's carry (#52, #23): a write's '/X' that names both an online
+        // volume and a folder in the root (by Python or ProDOS name) is $45;
+        // so is one naming a volume seen since the reset but not online
+        // now. Nothing written. A volume with no such folder is written.
+        use crate::prodos::{build, Node, BLOCKS_800K};
+        let root = build(&[Node::Dir("vervol".into(), vec![]), Node::File("r.txt".into(), b"r".to_vec())], "ROOTV", BLOCKS_800K).unwrap();
+        let duo = build(&[Node::File("d.txt".into(), b"d".to_vec())], "DUO", BLOCKS_800K).unwrap();
+        let ver = build(&[Node::File("v.txt".into(), b"v".to_vec())], "VERVOL", BLOCKS_800K).unwrap();
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.insert_disk_at(0, &root).unwrap();
+        r.insert_disk_at(1, &duo).unwrap();
+        sn(&mut r, "pd_begin_l", 0);
+        assert_eq!(put_py(&mut r, "/DUO/x.txt", b"x\n"), (0, false), "a volume, no root folder of its name: written");
+        sn(&mut r, "pd_done_l", 0);
+        let duo_now = image_of(&mut r, 2);
+        clean(&duo_now);
+        assert!(crate::prodos::Volume::new(&duo_now).lookup("x.txt").is_some(), "on DUO");
+        // VERVOL online, and a root folder 'vervol': ambiguous.
+        r.m.sys.iwm.drives35[1].command(0b110, true);
+        r.m.insert_disk(1, &ver, "v.po").unwrap();
+        sn(&mut r, "pd_begin_l", 0);
+        assert_eq!(pw_openpy(&mut r, "/VERVOL/v.txt", 2, 4).0, 0x45, "a volume and a root folder (Python name)");
+        assert_eq!(pw_openpy(&mut r, "/vervol/v.txt", 1, 4).0, 0x45, "(without regard to case)");
+        sn(&mut r, "pd_done_l", 0);
+        assert!(image_of(&mut r, 2) == ver, "VERVOL unchanged");
+        // Taken out: '/VERVOL' would fall through to the root's folder for a
+        // read; for a write it is refused. So is DUO's name, gone too.
+        r.m.sys.iwm.drives35[1].command(0b110, true);
+        sn(&mut r, "pd_begin_l", 0);
+        let before = image_of(&mut r, 1);
+        assert_eq!(pw_openpy(&mut r, "/VERVOL/x.txt", 1, 4).0, 0x45, "ejected: refused");
+        assert_eq!(pw_openpy(&mut r, "/DUO/y.txt", 1, 4).0, 0x45, "ejected: refused");
+        sn(&mut r, "pd_done_l", 0);
+        assert!(image_of(&mut r, 1) == before, "the root unchanged by the refusals");
+        sn(&mut r, "pd_begin_l", 0);
+        assert_eq!(pw_openpy(&mut r, "/r.txt", 2, 4), (0, false), "the root's own file: fine");
+        assert_eq!(pw_write(&mut r, b"r\n"), (0, false));
+        assert_eq!(pw_close(&mut r), (0, false));
+        assert_eq!(put_py(&mut r, "/ROOTV/z.txt", b"z\n"), (0, false), "the root by its own name: fine");
+        sn(&mut r, "pd_done_l", 0);
+        let now = image_of(&mut r, 1);
+        clean(&now);
+        let v = crate::prodos::Volume::new(&now);
+        assert!(v.lookup("vervol/x.txt").is_none(), "nothing in the root's folder");
+        assert!(v.read(&v.lookup("r.txt").unwrap()) == b"rr\n");
+        assert!(v.lookup("z.txt").is_some());
+    }
+
+    // ---- T7b U7e: the 3.5" disk-switched latch before every block write --
+
+    #[test]
+    fn pw_a_3_5_swapped_inside_one_call_is_refused_at_the_next_block() {
+        // #24 (lead): on the 3.5" the drive says when its disk was switched,
+        // so the window inside one long write call closes: a swap between
+        // two block writes of one call is $2E at the next, and the
+        // swapped-in disk is unchanged.
+        use crate::prodos::{build, Node, BLOCKS_800K};
+        let a = build(&[Node::File("a.txt".into(), vec![b'a'; 100])], "SAME", BLOCKS_800K).unwrap();
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.insert_disk_at(0, &a).unwrap();
+        sn(&mut r, "pd_begin_l", 0);
+        assert_eq!(pw_create(&mut r, 1, 2, "N.TXT", 4), (0, false));
+        for (i, &b) in vec![b'n'; 4096].iter().enumerate() {
+            crate::cpu::Bus::write(&mut r.m.sys, 0x02_0000 + i as u32, b);
+        }
+        poke16(&mut r, sym("pw_src"), 0);
+        poke16(&mut r, sym("pw_src") + 2, 2);
+        let mut n = 0;
+        let mut swapped: Option<Vec<u8>> = None;
+        let c = r.call_hook(sym("pw_write_l"), 4096, 100_000_000, sym("pd_wblk"), |m| {
+            n += 1;
+            if n == 3 {
+                m.insert_disk(0, &a, "copy.po").unwrap();
+                swapped = Some(m.sys.iwm.drives35[0].disk.as_mut().unwrap().to_image());
+            }
+        }).unwrap();
+        assert_eq!((c.a, c.p & 1), (0x2E, 1), "refused at the next block");
+        assert!(Some(image_of(&mut r, 1)) == swapped, "the swapped-in disk unchanged");
+        assert_eq!(pw_close(&mut r).0, 0x2E);
+        sn(&mut r, "pd_done_l", 0);
+    }
+
+    #[test]
+    fn pw_a_switch_a_read_scan_clears_still_refuses_the_writer() {
+        // The latch is read, and cleared, by a read's volume scan too
+        // (vt_scan). A switch it sees on the writer's drive is kept for the
+        // writer. Here the disk put in is identical to the one taken out,
+        // so only the latch can tell.
+        use crate::prodos::{build, Node, BLOCKS_800K};
+        let a = build(&[Node::File("a.txt".into(), vec![b'a'; 100])], "SAME", BLOCKS_800K).unwrap();
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.insert_disk_at(0, &a).unwrap();
+        sn(&mut r, "pd_begin_l", 0);
+        assert_eq!(pw_create(&mut r, 1, 2, "N.TXT", 4), (0, false));
+        assert_eq!(pw_write(&mut r, &vec![b'n'; 2000]), (0, false));
+        let same = image_of(&mut r, 1);
+        r.m.insert_disk(0, &same, "same.po").unwrap();
+        poke16(&mut r, sym("pd_scan"), 0); // a read's lookup: the 3.5"s scanned
+        sn(&mut r, "vt_need_l", 0);
+        assert!(!r.m.sys.iwm.drives35[0].sense(0x6), "the scan cleared the latch");
+        assert_eq!(pw_write(&mut r, &vec![b'm'; 2000]).0, 0x2E);
+        assert!(image_of(&mut r, 1) == same, "nothing written");
+        assert_eq!(pw_close(&mut r).0, 0x2E);
+        sn(&mut r, "pd_done_l", 0);
+    }
+
+    #[test]
+    fn pw_an_append_refused_for_a_swap_closes_with_the_swap_s_error() {
+        // The verifier's #30, lead #31: a poisoned handle's close is its
+        // poison ($2E), before anything is looked up, for 'a' as for a create.
+        use crate::prodos::{build, Node, BLOCKS_800K};
+        let a = build(&[Node::File("log.txt".into(), vec![b'l'; 3000]), Node::File("keep.txt".into(), vec![b'k'; 700])], "MINE", BLOCKS_800K).unwrap();
+        for at in [2, 6] {
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            r.insert_disk_at(0, &a).unwrap();
+            sn(&mut r, "pd_begin_l", 0);
+            assert_eq!(pw_open(&mut r, 1, 2, "LOG.TXT", 2), (0, false));
+            for (i, &b) in vec![b'n'; 4096].iter().enumerate() {
+                crate::cpu::Bus::write(&mut r.m.sys, 0x02_0000 + i as u32, b);
+            }
+            poke16(&mut r, sym("pw_src"), 0);
+            poke16(&mut r, sym("pw_src") + 2, 2);
+            let mut n = 0;
+            let c = r.call_hook(sym("pw_write_l"), 4096, 100_000_000, sym("pd_wblk"), |m| {
+                n += 1;
+                if n == at {
+                    let copy = m.sys.iwm.drives35[0].disk.as_mut().unwrap().to_image();
+                    m.insert_disk(0, &copy, "copy.po").unwrap();
+                }
+            }).unwrap();
+            assert_eq!((c.a, c.p & 1), (0x2E, 1), "at {at}: the write refused");
+            assert_eq!(pw_close(&mut r), (0x2E, true), "at {at}: close says the disk changed");
+            sn(&mut r, "pd_done_l", 0);
+        }
+    }
+
+    // ---- T7b U8c: a create is written at its first commit (#55) -----------
+
+    /// The blocks pd_wblk is called with during `f`, in order.
+    fn blocks_written(r: &mut crate::threadsnake::Repl, name: &str, a: u16) -> Vec<u16> {
+        let mut got = Vec::new();
+        let bp = sym("pd_wblk");
+        wsession(r, name);
+        let c = r.call_hook(sym(name), a, 100_000_000, bp, |m| got.push(m.cpu.a)).unwrap();
+        assert_eq!(c.p & 1, 0, "{name}");
+        got
+    }
+
+    #[test]
+    fn pw_a_create_writes_block_2_once_and_an_append_the_bitmap_twice() {
+        let (mut r, _) = two_volumes();
+        sn(&mut r, "pd_begin_l", 0);
+        let mut all = Vec::new();
+        poke16(&mut r, sym("pd_unit"), 0);
+        poke16(&mut r, sym("pd_dkey"), 2);
+        poke16(&mut r, sym("pd_pn"), 5);
+        for (i, b) in b"N.DAT".iter().enumerate() {
+            crate::cpu::Bus::write(&mut r.m.sys, sym("pd_pnm") + i as u32, *b);
+        }
+        poke16(&mut r, sym("pw_ctyp"), 6);
+        all.extend(blocks_written(&mut r, "pw_create_l", 0));
+        assert!(!all.contains(&2), "nothing in the folder at the open: {all:?}");
+        for (i, &b) in vec![b'n'; 700].iter().enumerate() {
+            crate::cpu::Bus::write(&mut r.m.sys, 0x02_0000 + i as u32, b);
+        }
+        poke16(&mut r, sym("pw_src"), 0);
+        poke16(&mut r, sym("pw_src") + 2, 2);
+        all.extend(blocks_written(&mut r, "pw_write_l", 700));
+        all.extend(blocks_written(&mut r, "pw_close_l", 0));
+        assert_eq!(all.iter().filter(|&&b| b == 2).count(), 1, "block 2 once: {all:?}");
+        // An append: the bitmap twice (taken; the copies' originals and the
+        // pool's rest freed in one write).
+        assert_eq!(pw_open(&mut r, 0, 2, "A.PY", 2), (0, false));
+        for (i, &b) in vec![b'm'; 900].iter().enumerate() {
+            crate::cpu::Bus::write(&mut r.m.sys, 0x02_0000 + i as u32, b);
+        }
+        let mut app = blocks_written(&mut r, "pw_write_l", 900);
+        app.extend(blocks_written(&mut r, "pw_close_l", 0));
+        assert_eq!(app.iter().filter(|&&b| b == 6).count(), 2, "the bitmap twice: {app:?}");
+        sn(&mut r, "pd_done_l", 0);
+        let img = image_of(&mut r, 0);
+        let rep = crate::prodos::check(&img);
+        assert!(rep.ok() && rep.leaks.is_empty(), "{rep:?}");
     }
 }

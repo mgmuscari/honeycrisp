@@ -270,7 +270,7 @@ nm_xname   = hd_src + 2             ; the name index of "__name__"
 cp_attrat  = nm_xname + 2           ; where the compiler emitted its last LOAD_ATTR
 tc_fn      = cp_attrat + 2          ; vm.s: a builtin's tail call: the function
                                     ; vm_done calls instead of pushing r0 (0: none)
-PL_N       = 53                      ; the prelude's functions (prelude.s),
+PL_N       = 54                      ; the prelude's functions (prelude.s),
 pl_tab     = tc_fn + 4              ; registered at boot, and pythia.s's
                                     ; roots after them (all: gc.s)
                                     ; (the sort's state, cp_kr0 .. ca_top:
@@ -625,6 +625,11 @@ TSF_ERRMSG = $40            ; an error's message is being printed: it goes
                             ; to ex_buf, from which ts_err_end makes the
                             ; exception (exc.s)
 TSF_DRIVER = $80            ; compiling Pythia's driver: its code is CF_DRIVER
+TSF_VERIFY = $0100          ; (a test's, T7b U10a) every compile's code goes
+                            ; through the verifier (verify.s): a reject is
+                            ; SystemError: bad bytecode
+TSF_ROUNDTRIP = $0200       ; (a test's, T7b U10b) every compile's code is
+                            ; saved as a cache and loaded back (cache.s)
 ; the VM's registers (24-bit pointers in 4 bytes, top byte 0)
 vm_ip      = $04            ; next bytecode
 vm_sp      = $08            ; next free cell of the value stack
@@ -809,8 +814,9 @@ CO_LINES   = 24             ; where its line table is (after the bytecode):
                             ; entry the bytecode offset's step (u8) and the
                             ; line's (s8): from there on, that line
 CO_EXTAB   = 26             ; where its exception table is (after the line
-                            ; table): its entries (2), then 8 bytes each
-                            ; (T3 U2; none before)
+                            ; table): its entries (2), then 10 bytes each:
+                            ; start, end, handler, depth | kind << 8,
+                            ; parent (T3 U2; none before)
 CO_GSL     = 28             ; where its global sites' slots are (T6a U3b:
                             ; GS_SIZE bytes each, after the exception
                             ; table; 2 bytes, then 2 of 0)
@@ -820,7 +826,7 @@ CO_CONSTS  = 36             ; then: the constants (4 bytes each), the
                             ; local names (2), the qualname's (2), the free
                             ; variables (4), the cells (2), the bytecode,
                             ; the line table, the exception table
-TS_BC_VERSION = 8
+TS_BC_VERSION = 9
 ; a LOAD_GLOBAL's or STORE_GLOBAL's slot (T6a U3b): its operand is the
 ; slot's offset in the code object (modules.s, compiler.s cp_gslots)
 GS_EPOCH   = 0              ; gl_epoch when it was filled (0: never)
@@ -1020,7 +1026,7 @@ KW_DEL     = 30
 KW_YIELD   = 31
 KW_NONLOCAL = 32
 KW_N       = 35             ; every Python keyword is reserved
-BI_N       = 100            ; builtins, named after the keywords (bi_names)
+BI_N       = 102            ; builtins, named after the keywords (bi_names)
 IG_N       = 21             ; then the iigs module's natives (T6b, mailbox #8,
                             ; #10): builtins BI_N .. BI_END-1, named <text> in
                             ; ig_names, so no program reaches one by name; iigs's
@@ -1124,6 +1130,8 @@ BI_MODREADY = 96
 BI_INITING = 97
 BI_BISRC   = 98             ; (U8: a built-in module's source)
 BI_FINDSRC = 99             ; (U8b: the importer's two tries, one session)
+BI_FW      = 100            ; <fw>: open()'s writing natives (T7b U8)
+BI_SAVE    = 101            ; save(name) (T7b U9)
 C_TYPEX    = $0800          ; any other type (NoneType, function, an
                             ; iterator's...) is C_TYPEX + 4 * its TX_* code
 C_EXC      = $0A00          ; exception class k (exc.s EX_*) is C_EXC + 4k
@@ -1310,7 +1318,7 @@ OP_BINARY  = 9              ; u8 B_*
 OP_NEG     = 10
 OP_POS     = 11
 OP_NOT     = 12
-OP_JUMP    = 13             ; u16 bytecode offset
+OP_JUMP    = 13             ; u16 bytecode offset, forward (U10a-0b: never polls)
 OP_POP_JUMP_IF_FALSE = 14   ; u16
 OP_JUMP_IF_FALSE_OR_POP = 15 ; u16
 OP_JUMP_IF_TRUE_OR_POP = 16 ; u16
@@ -1392,7 +1400,11 @@ OP_CONVERT = 77             ; u8 's' 'r' 'a': [v] -> [str(v), repr(v) or
 OP_FORMAT  = 78             ; u8 0: [v] -> [format(v)]; 1: [v spec] ->
                             ; [format(v, spec)]
 OP_BUILD_STRING = 79        ; u16 n: [s1 .. sn] -> [s1 + ... + sn] (strs)
-OP_COUNT   = 80
+OP_JUMP_BACKWARD = 80       ; u16 bytecode offset, at or before it: a loop's
+                            ; back edge, which polls Ctrl-C where it lands
+                            ; (T7b U10a-0b, #77; cp_finish makes a JUMP that
+                            ; goes back one)
+OP_COUNT   = 81
 FW_NORMAL  = 0              ; OP_FINALLY: [] -> [prev None False]
 FW_EXC     = 1              ; [e] -> [prev e True], e being handled
 FW_RETURN  = 2              ; [v] -> [prev v stub]

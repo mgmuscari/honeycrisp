@@ -386,27 +386,101 @@ still a key of a dict, `globals()`'s included, and `getattr` and
 `tests/threadsnake/names_256_dev.py` (and `names_255.py`, the most that
 fits).
 
-## open() reads only, and its file object is a small one
+## open() reads and writes text, and its file object is a small one
 
 `open(path, mode='r')` (T6a) reads a file from the disk in slot 6 (ProDOS,
 through the folder's name map: docs/threadsnake-disks.md), whole, as
 text. Its bytes are a str's characters (Threadsnake's strs are bytes),
 and CR LF and a lone CR become LF, as CPython's universal newlines do.
-What differs from CPython:
-- A mode other than `'r'` or `'rt'` stops with `ValueError: Threadsnake's
-  open() only reads: mode 'w'`, before the path is looked at; CPython
-  writes or appends. Pinned by `tests/threadsnake/open_mode_dev.py`.
+`open(path, 'w')` and `open(path, 'a')` (T7b U8; `'wt'`, `'at'` too) write
+text. `'w'` replaces the file (or makes it), `'a'` appends to it (or makes
+it), and each `'\n'` goes on the disk as CR, ProDOS's text. A new file is
+type TXT. What differs from CPython:
+- Other modes (`'x'`, `'+'`, `'b'`) stop with `ValueError: Threadsnake's
+  open() reads, writes and appends text: mode 'w+'`, before the path is
+  looked at. Pinned by `tests/threadsnake/open_mode_dev.py`.
+- **One file is open for writing at a time** (mailbox #18, #44). A
+  second `open(..., 'w')` or `'a'` while the first file object is still
+  reachable is `OSError: only one file may be open for writing`, and the
+  first is unaffected. That includes `f = open(b, 'w')` while `f` still
+  holds the first: the name is rebound only after the open. A first one
+  that nothing reaches any more is closed (saved) first, as CPython's
+  refcount closes it: `open(a, 'w').write(s)` twice works. It is found
+  by a collection at the second open, at a read's open, and at the end
+  of each `>>>` line. Reading stays unlimited. Pinned by
+  `tests/threadsnake/libs/open_two_writers_dev` and
+  `tests/threadsnake/libs/open_dropped`.
+- A file written is on the disk when it is closed or flushed, when the
+  program run() ran ends (its normal end, an uncaught exception, an
+  uncaught Ctrl-C), as CPython's exit closes files. A file opened at
+  `>>>` stays open across statements until it is closed. A reset, and
+  Pythia's KILL (as `os._exit`), abandon an open file. KILL finishes the
+  block in flight (both sectors on a 5.25") and writes nothing after it;
+  a reset writes nothing after it either. So the file on the disk is as it was before it was opened for
+  writing (a copy is written, then swapped in), and the blocks it had
+  taken are lost until the disk is checked. That holds between block
+  writes. A reset while the drive is writing can destroy the block being written, including a directory block, which can make every file in that directory unreachable. This is true of ProDOS on real hardware too. Don't reset while a disk is being written. Pinned by
+  `tests/threadsnake/libs/open_unclosed` and src/rom.rs's U8 pins.
+- **A new file appears at its first flush or close, whole** (mailbox #55),
+  not at its `open(..., 'w')`: a power cut before then leaves no file,
+  never an empty or partial one. Reading its name before then is
+  `FileNotFoundError`, where CPython shows an empty file. Pinned by
+  `tests/threadsnake/libs/open_created_unread_dev`.
+- `read` on a file open for writing is `OSError: not readable`, and
+  `write` on one open for reading `OSError: not writable`, where CPython
+  raises `io.UnsupportedOperation` (an `OSError` too).
 - A directory is `OSError: [Errno 21] Is a directory: 'd'`, where CPython
-  raises its subclass `IsADirectoryError`. Pinned by
-  `tests/threadsnake/libs/open_dir_dev`.
-- A file of more than 64 KB (a str's most) is `MemoryError`.
+  raises its subclass `IsADirectoryError`; a file without ProDOS's write
+  access bit is `OSError: [Errno 13] Permission denied`, where CPython
+  raises `PermissionError`. Pinned by `tests/threadsnake/libs/open_dir_dev`.
+- A write-protected disk is `OSError: [Errno 30] Read-only file system`;
+  a full disk (or a folder or name map that can hold no more) `OSError:
+  [Errno 28] No space left on device`. An append to a file on a disk
+  with fewer than three blocks free can be refused so even when the
+  bytes would fit, because what the disk's entry reaches is copied
+  before it changes (mailbox #21).
+- A write path's `/NAME` that names both a volume and a folder in the
+  root, or a volume no drive holds now, is `OSError: a write's '/NAME'
+  names a volume and a folder, or a volume no drive holds now`. Reads
+  take the volume, or the folder, as before.
+- A disk changed while a file is open for writing is `OSError: the disk
+  was changed while a file was open for writing`, and nothing is
+  written to the new one. A 3.5" disk is caught at the next block. A
+  5.25" disk (a Disk II can't sense the change) is caught at the next
+  block the writer is handed (`write` passes 512 bytes at a time, and
+  each is checked), so a swap can reach at most the block in flight on
+  the new disk. A swap that lands inside a block's own write or read
+  says the same, not `[Errno 5]`: an error of the disk is put to the
+  identity check (T7b U12, audit A3). A volume header that can't be read
+  then counts as another disk, so a real fault that also takes out block
+  2 is reported as a changed disk. ProDOS has the same exposure
+  (mailbox #24).
+- A reset between the two sectors of a 5.25" block can leave a
+  directory block half new, and so an entry pointing at the wrong block,
+  which a later 'w' over that file would free (T7b audit A4, unverified;
+  Open).
+- 'w' over a file whose blocks are cross-linked into another file or
+  folder (a disk already damaged, which a disk check reports) frees the
+  shared block at the swap, and the other owner loses it. ProDOS 8's
+  DESTROY does the same (T7b audit A2).
+- A file name in a folder without a name map (one made by hand) must be
+  one ProDOS can spell by default: any other is `OSError: [Errno 22]
+  Invalid argument`, and no map is made (mailbox #18).
+- `save(name)` (T7b U9; not CPython's) writes the program buffer, the
+  source `run()` compiles, to the module `NAME.py`, through `open(..., 'w')`,
+  so everything above applies to it. `name` is a module name (`'demo'`,
+  in the root) or a path (`'/VOL/sub/demo'`); `.py` is added when it isn't
+  there, and the last part must be an identifier (else `ValueError:
+  save() takes a module name`). An empty buffer is `ValueError: nothing
+  to save`, with nothing written. Pinned by the oracle file's U9 pins.
+- A file of more than 64 KB (a str's most) is `MemoryError` to read.
 - No disk in the drive is `FileNotFoundError`, as a missing file is; a
   read that fails after its retries is `OSError: [Errno 5]
   Input/output error`.
 - The file object is a class of the prelude's, `TextIOWrapper`: `read`,
-  `readline`, `readlines`, iteration by lines, `close`, `closed`,
-  `name`, `mode`, and `with`. Its repr and `type(f)` are CPython's
-  (`_io.TextIOWrapper`); its exceptions have no `errno`,
+  `readline`, `readlines`, iteration by lines, `write`, `flush`, `close`,
+  `closed`, `name`, `mode`, and `with`. Its repr and `type(f)` are
+  CPython's (`_io.TextIOWrapper`); its exceptions have no `errno`,
   `strerror` or `filename`; `encoding=`, `newline=` and the rest of
   CPython's arguments aren't taken.
 
@@ -798,3 +872,16 @@ running machine) and listed in Pythia's reference.
   session is torn down there (mailbox #65, #67). KILL is a hard stop
   everywhere. Pinned by `tests/threadsnake_pythia.rs`
   `ctrl_c_in_a_session_is_hard_and_outside_one_catchable`.
+- A running program takes a Ctrl-C where a backward jump lands (every
+  loop has one) or at a Python call, as CPython 3.12 takes it at
+  JUMP_BACKWARD and at a function's start; a forward jump never takes
+  one. The traceback's line is the landing instruction's. An except
+  clause's way out, after it has given its exception state back, is never
+  where one arrives, so an outer handler's exception stays its own (T7b
+  U10a-0, mailbox #63; `src/rom.rs`
+  `ctrl_c_at_an_except_clauses_exit_keeps_the_outer_handlers_state`),
+  and a try's `finally` still runs when one comes as its body ends
+  (U10a-0b, #68-#71: `a_ctrl_c_as_a_try_body_ends_still_runs_its_finally`).
+  A `with`'s `__exit__` is a Python call, so a Ctrl-C pending as its body
+  ends is taken as `__exit__` is called, before its body runs, as
+  CPython's is at `__exit__`'s start.

@@ -4161,6 +4161,10 @@ files. The exception is the ImportError path, which the oracle can see.
   Tier 2 will ship a runtime on a disk, so programs can run on a stock-ROM
   IIgs. That makes every byte T7 writes a public format: valid ProDOS that
   ProDOS 8 and GS/OS read without complaint.
+- **Revised (Maddy, 2026-10-17, #99): programs are saved as source only.**
+  The compiled cache below was built (U10c) and measured about twice as
+  slow to import as compiling the source, so it isn't shipped; its
+  verifier and format stay as primitives (U10a, U10b). As first decided:
 - **Programs are saved as source, with a compiled cache beside it**
   ("both"):
   - The source `.py` is the record.
@@ -4545,8 +4549,8 @@ track the drives. Before, every re-read of a 3.5" name appended another
 | U7 | the ProDOS write layer: the volume bitmap (allocate and free), create a file entry, seedling to sapling to tree growth, eof, the ProDOS date and time from the battery clock, a directory that grows a block, and PYNAMES kept in step | an image the host's ProDOS reader (`src/prodos.rs`) and a GS/OS boot both accept, file for file |
 | U8 | `open(path, 'w' / 'a')`, `write`, `flush`, `close`, `with`; ProDOS type TXT for `.py` and data files | oracle programs that write, then read back |
 | U9 | `save(name)` at the REPL: the program buffer to `NAME.PY` | a save, a reset, then `import` and `run` |
-| U10 | the compiled cache: its format (header, the names it uses as strings, the constants and code objects, relinked at load), written on import beside the source, and validated on load (any mismatch compiles the source) | a cache used; a stale, truncated, corrupt or crafted cache ignored, with the same output |
-| U11 | milestone: write a program on the machine, `save()` it, reset, load it from the cache; torture; then `/audit` | the whole cycle, on both drives |
+| U10 | the compiled cache: its format (header, the names it uses as strings, the constants and code objects, relinked at load), written on import beside the source, and validated on load (any mismatch compiles the source) | a cache used; a stale, truncated, corrupt or crafted cache ignored, with the same output (built, measured slower, not shipped: U10c below) |
+| U11 | milestone: write a program on the machine, `save()` it, reset, import it from the disk (source only, #99), match CPython; torture; ProDOS 8 CAT/VERIFY; then `/audit` | the whole cycle, on both drives |
 
 **Crash consistency is part of the format.** Every operation orders its
 writes so that power lost between any two of them leaves a disk
@@ -4561,7 +4565,8 @@ never leave a file pointing at a free block. U7 pins it by cutting
 power at every write of a create and of an append, then reading the
 image with `src/prodos.rs`.
 
-**The cache's rules:**
+**The cache's rules** (built, measured slower, not shipped: U10c; the
+verifier and format they describe are U10a's and U10b's primitives):
 - It is never a trust boundary. A crafted cache can hold any bytecode,
   so the loader checks its structure (counts, offsets and name indices
   in range, jump targets inside the code) before running any of it.
@@ -4569,6 +4574,696 @@ image with `src/prodos.rs`.
 - Where it lives (a sibling `NAME.PYC`, or a cache directory) is U10's
   call, by measurement against ProDOS's 15-character names and
   PYNAMES.
+
+**U6, as built (mailbox #4, #5, #9).**
+- **`pd_wblk`** (prodos.s): PD_BUF to a block of the lookup's unit.
+  The block is kept, and the one-block cache forgets PD_BUF. Then:
+  write-protect is checked before any seek, the block is written, and it
+  is read back **from the drive** and compared. Equal: PD_BUF and the
+  cache hold it (T7a's carry). Not equal: $27, PD_BUF is the block
+  meant, and the cache names nothing. Errors: $2B protected (nothing
+  written), $2D past the disk, $28 no disk, $27 I/O.
+- **5.25"** (bridge.s `wrblk`, rdblk's body with a direction):
+  - the same seek, recal, address search, budgets and busy returns;
+  - the address field's checksum and DE AA are taken as they pass
+    (pd_addr), then checked;
+  - the field is written in sync mode, cycle-counted at the motor's
+    1 MHz: 6 syncs of 40 cycles, D5 AA AD, 343 nibbles, DE AA EB FF at 32;
+  - both sectors of a block go in one call, and prodos.s doesn't poll
+    KILL or Ctrl-C after a block's first store (pd_wpt). So a stop never
+    leaves half a block;
+  - a continuation is honoured only for the same block and direction.
+- **3.5"** (sony.s `sn_wrts`, sn_rdts with a direction):
+  - the block is encoded once per request (12 zero tags, as ProDOS
+    writes them; sn_decode's arithmetic run backwards);
+  - the address field is matched raw against the request (`sn_quick`):
+    track, sector and side nibbles, a valid format nibble, its checksum,
+    DE AA. A field the decoding path finds instead is never written,
+    since it is late;
+  - the field is written paced by the handshake, bounded, and an
+    underrun is $27;
+  - 3.5" writes need 2.8 MHz: with `$C036` slow it is $27, nothing
+    written.
+- **Measured:**
+  - a write begins 3 nibbles after the address field's AA on the
+    5.25" (the old data mark is 8 in) and 4 on the 3.5" (6 in);
+  - the first build began 9 in on the 3.5", which left the old mark in
+    front of the new one. Its read-back failed, as it should, and the
+    pin now requires one data mark per sector.
+- **The emulator** (iwm.rs, test instruments; behaviour unchanged):
+  - `write_early`, `write_underruns` (async mode) and `write_sessions`;
+  - `write_log` (each store's tick: the 5.25" cadence pin);
+  - `dead_write_head`.
+- **Pins:**
+  - a write on each drive at its edges and boundaries: exactly those
+    blocks change; on every track, every address field byte-identical
+    at its offset, one data mark per sector, and every field decodes;
+    the 5.25" cadence within 4 ticks (mutation: one `nop` fewer fails);
+  - write-protected, past the disk, an empty drive and slow 3.5":
+    nothing tried;
+  - the cache coherent after a write and after a refusal;
+  - a dead write head: $27, from the read-back.
+- **Deviation from #5.2:** "every nibble equals a fresh build" can't hold
+  for any writer, because a rewritten field sits a few nibbles from where
+  the format put it. The pin is #3.2's form, with one data mark per
+  sector added.
+- **Real hardware, unchecked** (the model is byte-level, #3.1): the
+  3.5" syncs are written as byte FFs. A real IWM's reader may want
+  Apple's 10-bit pattern (FF 3F CF F3 FC FF) to resync after a written
+  sector. Read a track at a time stays open (#9: deferred).
+
+**U7a, as built (mailbox #17, #18).**
+- **`prodos::check`** is the fsck every later write pin runs. It is
+  independent of the lenient reader, and it gives errors, leaks and
+  tolerated states. Its rules:
+  - reachable ⊆ used; no block reached twice; every pointer inside the
+    volume;
+  - blocks used and eof agree with what an entry reaches; a folder's eof
+    and blocks used may lag its chain by one block together (link
+    first, #5.5);
+  - file_count >= active, one over tolerated (#8);
+  - chain links, header fields and parent pointers;
+  - PYNAMES lines name entries, no name twice, an unlisted entry
+    tolerated.
+
+  There is one planted corruption per rule, and garbage never panics.
+- **honeycrisp-disk dates its disks:** the volume and every entry, from
+  the host's clock in UTC (`prodos_stamp`, TN #28's years 1940-2039).
+  `build` stays undated, so test images stay byte-stable.
+- **ROM** (`pdwrite.s`, new, bank $FF after sony.s):
+  - `pw_alloc(n)` takes the first n free blocks after the bitmap, marks
+    them used and writes the bitmap through pd_wblk (R1: allocate
+    first);
+  - `pw_free` checks every block before touching any.
+  - Both refuse, writing nothing: a header that isn't the drive's
+    (storage $F, total 280 or 1,600, bitmap from block 3), a bitmap
+    with a free bit for the boot blocks, the volume directory or the
+    bitmap itself ($5A), a full disk ($48), a bad count ($53), and a
+    protected disk ($2B).
+  - State at $03:3800-$03:3FFF.
+
+**U7b, as built.** The write handle (one at a time, #18), in pdwrite.s.
+- **`pw_create`** makes a seedling under a ProDOS name in a folder's key
+  block. Its writes, in order:
+  1. the bitmap (allocate);
+  2. the key block, zeros;
+  3. file_count raised, and the entry, in one write when they share a
+     block, else the header's block first (#8).
+
+  The entry carries type, $E3 access, version 0, created and modified
+  from the clock, and the header pointer. Refused, writing nothing: a
+  second open ($50), a non-ProDOS name ($40), a key block that isn't a
+  folder's ($4B), a name already there ($47), and a full folder ($49:
+  folders grow in U7d).
+- **`pw_write`** puts each data block on the disk as it fills, unlinked,
+  so a cut leaks it. The file grows seedling to sapling to tree in RAM:
+  the index, then the master; a full index block is written as the next
+  begins. Blocks come from a pool that pw_alloc fills, up to 16 at a
+  time.
+- **`pw_close`** commits:
+  1. the last data block;
+  2. the index (and the master);
+  3. the entry in one write: storage type, key, blocks used, eof and the
+     modified date.
+
+  Then it frees the pool's unused blocks, the bitmap last.
+- **A failed call poisons the handle**, including one a raise leaves
+  (KILL, Ctrl-C), since a call runs with the handle marked poisoned.
+  Every later call returns the error, and close commits nothing (#2.8).
+- **Dates:** `br_clock` reads Palimpsest's rtc_seconds through the
+  bridge, and `pw_stamp` turns seconds since 1904 into ProDOS's words.
+  Years outside 1940-2039 give zeros.
+- **Pins:**
+  - every size from 0 bytes to a 140 KB tree, on both drives: check()
+    clean with no leak, read back, the dates, the access, file_count
+    exact;
+  - a power cut before every block write of a create that grows (a
+    sapling on the 5.25", a tree on the 3.5"): each cut checks clean,
+    the old file is untouched, and the new one is a prefix;
+  - mutation: with the bitmap write taken out, cut 2 fails;
+  - refusals write nothing; a disk filling mid-write poisons the handle.
+- **Measured:**
+  - 30 KB on the 5.25": 59 data blocks, 73 block writes, about 61 s
+    (with boot);
+  - 140 KB on the 3.5": 274 data blocks, 315 block writes, about 102 s.
+
+  Each block write is followed by a read-back from the drive, which waits
+  most of a turn. Batching the verify per track is an Open item, beside
+  reading a track at a time.
+- **Found by the gate:** adding `br_clock` to the bridge moved
+  `pd_wdat`. A taken branch in its main loop then crossed a page, a cycle
+  more in emulation mode, and U6's cadence pin failed at store 96. Now
+  `pd_wdat` is page-aligned, and an `.assert` holds each timed loop in
+  one page, so a later move fails the build instead of the timing.
+
+**U7c, as built (mailbox #20, #21, #22).**
+- **`pw_open(1)`, 'w': replace by swap (#10).** The old file is kept and
+  a new seedling begun. At the first commit the entry is rewritten (key,
+  storage type, eof, blocks used, modified, the backup bit), then the
+  old file's blocks are freed, 16 to a bitmap write. Type, aux type and
+  created are kept.
+- **`pw_open(2)`, 'a':** the file's end is loaded: the last data block,
+  a sapling's index, or a tree's master and last index. An eof past its
+  storage type, or a sparse end, is refused ($27) rather than guessed.
+- **Only storage types 1-3** ($4B otherwise), the write bit required
+  ($4E), $46 when the file isn't there.
+- **Copy-on-write (#21).** A commit gives each block the disk's entry
+  reaches, and that the commit would change, a new copy: the data block
+  holding bytes below the old eof, the index, the master. The entry's
+  write is the swap; the originals are freed after it, the bitmap last.
+  Dirty flags skip unchanged blocks, and a flush with nothing new writes
+  nothing.
+- **`pw_flush`** commits and keeps the handle open.
+- **Identity (#20, #22).** It is checked once per call, before its first
+  block write, and before every pool refill:
+  - the volume's name and creation stamp;
+  - the entry's 39 bytes as last read or written;
+  - the pool's remaining blocks and the last one taken still marked
+    used.
+
+  Otherwise $2E, the handle poisoned, nothing written. Data blocks are
+  covered too: they go to blocks allocated on the original disk.
+- **Pins:**
+  - append to a seedling, a block's end, an empty file, a sapling, a
+    sapling to a tree, and a tree;
+  - replace, both ways between a seedling and a tree, with exactly the
+    old file's blocks given back;
+  - a power cut in an append to a seedling, a sapling and a tree, and in
+    a replace: every cut's file is exactly the old or the new, both are
+    seen, and check() is clean;
+  - flushes;
+  - refusals, and a full disk's append ($48, nothing written);
+  - a same-name and same-stamp disk, and a byte-identical copy, swapped
+    in between two calls, on both drives: $2E, the swapped-in image
+    unchanged.
+- **Mutations:**
+  - the index rewritten in place: cut 11 of a sapling append fails
+    ("blocks used 7, but it reaches 15");
+  - no identity check: the same-name swap writes through.
+- **The window left:** a 5.25" swapped *during* one long write call can
+  take up to 16 data blocks before the next refill checks. A Disk II
+  can't sense a swap, and a check before every block would seek to
+  block 2 each time.
+
+**U7d, as built (mailbox #23).** `pw_openpy` opens a Python path for
+writing.
+- **The folder** is found as a read finds it (pd_find, with a volume's
+  root counted as a folder under `pw_wdir`). Missing: $44.
+- **`/X` is strict for writes** (`pw_strict`). The first component is
+  refused ($45) when it names an online volume (not the root) and also
+  a root folder. "Names" means by Python name or by ProDOS name without
+  regard to case: either reading is someone's. It is also refused when
+  it names a volume seen since the reset that isn't online now:
+  - `vt_seen` holds 5 names, filled by vt_read;
+  - when it overflows, any `/X` it can't rule on is refused.
+
+  The root's own name is fine. Reads keep T7a's rules.
+- **The leaf** is looked up as a read does: there, `pw_open`; not there,
+  `pw_crpy`. A map line naming no file is refused ($27).
+- **`pw_crpy`:**
+  - a folder without a map takes the default spelling, or $40 (#18);
+  - with a map, the Python name must be printable with no space. Its
+    ProDOS name is the default spelling where valid and free, else
+    `pw_gen`, honeycrisp-disk's rule. "Free" means against every entry,
+    every map name and PYNAMES;
+  - the map's 8 KB is checked before any write ($49);
+  - the file is created first, then its line is appended to PYNAMES
+    through the 'a' path, with the new file's handle stashed in
+    pd_index meanwhile. If the line fails, the file stays unlisted
+    (tolerated) and its handle is closed.
+- **Folders grow** (`pw_grow`, from pw_slot):
+  1. the parent pointer is checked: its entry must be a folder keyed at
+     this one;
+  2. the block is allocated, written with its prev link and no entries,
+     then linked from the old last block;
+  3. the parent's eof and blocks used go last (#5.5).
+
+  The volume directory never grows ($49), and nor does a chain at
+  PD_DIRMAX.
+- **Pins:**
+  - creates by Python name in a mapped root and a subfolder: default
+    names, generated ones (`BISECT.1.PY`, `A.B.1.PY` beside a.b.py's
+    `A.B.PY`, `A.VERY.LON.1.PY`), each listed and read back by the host's
+    lookup; then 'a' and 'w' by name, one line each;
+  - a map-less folder stays map-less, and `_odd.py` there is $40;
+  - a folder grows at its 13th entry, with a power cut at every write;
+    the root is full at 51 ($49);
+  - a power cut in a create by name: absent, then unlisted, then
+    listed, never a line without its file;
+  - strict `/X`: a volume written, a volume-and-folder refused, an
+    ejected volume's name refused, the root by its own name fine.
+- **For the verifier (#5.4):** the creates pin leaves its disk at
+  `/private/tmp/claude-501/ts-t7b/u7d.po` for ProDOS 8 CAT and VERIFY
+  and a GS/OS mount.
+
+**U7e, as built (#24, #25).** On the 3.5", the drive's SWITCHED latch
+closes the swap window inside one long write call:
+- `pw_watch` clears the latch at create and open, and forgets the
+  one-block cache: everything an open needs is read fresh;
+- `pd_wblk` refuses ($2E) a writer's block on that drive once the latch
+  is high;
+- a switch that a read's `vt_scan` sees (and clears) on the writer's
+  drive is kept in `pw_swhit` until the handle closes.
+
+The 5.25" keeps U7c's identity check per call and per refill (a
+deviation line in U8). Pins:
+- a swap between two block writes of one call: $2E at the next, the
+  new disk unchanged;
+- a byte-identical disk with the latch cleared by a read's scan: still
+  $2E.
+
+Each half is mutation-checked.
+
+**U8, as built (#25, #26).**
+- **`open(path, 'w' | 'wt' | 'a' | 'at')`** goes through prelude.s
+  `<open>`: `<fw>(0, path, mode)` (modules.s `bi_fw`, one builtin with an
+  op) and pdwrite.s `pw_openpy`. The file class (prodos.s `fl_src`)
+  gains write (str only, CPython's TypeError), flush, and a close that
+  commits. A reader's write and a writer's read are
+  `OSError('not writable' / 'not readable')`. `__exit__` with an
+  exception on its way swallows close's own error.
+- **`<fw>(1, s)`** writes through pd_index 512 bytes at a time, each `\n`
+  made CR. A new file is TXT. Each op is a disk session of its own.
+- **ProDOS errors become CPython's:** $46/$44 → FileNotFoundError, $4B
+  → [Errno 21], $4E → [Errno 13], $2B → [Errno 30], $48/$49 → [Errno
+  28], $40 → [Errno 22], $45/$2E/$50 → Threadsnake's own text, $43 →
+  the closed file's ValueError, the rest [Errno 5].
+- **When a writer is saved (#26).** `pw_atprompt` at >>> commits and
+  closes a writer that run() left open. That covers run()'s end, an
+  uncaught exception, and an uncaught Ctrl-C (a Ctrl-C inside a write
+  has poisoned the handle, so its commit writes nothing). A writer
+  opened at >>> stays open across statements. A reset (`pw_reset` in
+  ts_init) and a hard stop (ex_uncaught: KILL's) abandon it. KILL
+  finishes the block in flight (both sectors on a 5.25") and writes
+  nothing after it (#60); the old file is whole between block writes,
+  its blocks leaked
+  (#48: A reset while the drive is writing can destroy the block being written, including a directory block, which can make every file in that directory unreachable. This is true of ProDOS on real hardware too. Don't reset while a disk is being written.)
+- **The oracle grows:**
+  - every libs case runs CPython in a temp copy of its folder;
+  - a case marked `# writes` may change its disk, and must leave one that
+    passes `prodos::check` with no leak, with every file CPython wrote
+    equal to the disk's (CR read as LF);
+  - unmarked cases keep `disks_unchanged`;
+  - `TS_ORACLE_ONLY` runs a subset, for a unit's own runs.
+- **Pins:**
+  - libs/open_write (write, append, replace, import a written module, a
+    folder, more than a block, flush, the closed and unsupported cases);
+  - libs/open_write_35, on the 3.5";
+  - libs/open_unclosed (an uncaught exception saves);
+  - libs/open_two_writers_dev, normal and torture;
+  - the oracle file's #26 pins: run()'s end; open across statements; an
+    uncaught Ctrl-C saves and one inside a write writes nothing; a reset
+    inside a call and between calls; the error texts;
+  - threadsnake_pythia's KILL mid-write.
+- **Mutations:** without ts_init's `pw_reset`, a reset between calls
+  writes the new text, and the pin fails.
+- **Found:** `/` isn't Threadsnake syntax (no floats), so an oracle case
+  can't use `1 / 0` to raise.
+- **The longer file class costs the first `open()` of a session about 23
+  frames** to compile (a block of bad checksums: 269 frames, against 246
+  for the disk). T6a's two timing pins now compile it first, with
+  `open(5)` (a TypeError before any block is read), so they keep
+  measuring the disk at their old bounds.
+
+**U9, as built (#37).** `save(name)` is a public builtin (BI_SAVE), a tail
+call to prelude `<save>` (PL_SAVE; its source is in $FF, prodos.s
+`gl_save`). `<save>`:
+- checks the name: a str, `.py` added, an identifier at its last part;
+- takes the program buffer through `<fw>(4)` (zero-terminated at
+  ts_program, as a str), refusing an empty one;
+- writes it through `open(path, 'w')`: PYNAMES, the replace by swap and
+  strict '/X' are the writer's.
+
+There is no cache yet (U10). Pins:
+- save, reset, `import demo` gives run()'s output, normal and torture;
+- a path with `.py`;
+- the refusals (empty buffer, non-identifier, non-str, missing folder,
+  a write-protected disk with [Errno 30] and nothing written);
+- save over an existing DEMO.PY with a cut before every block write,
+  stepping the CPU: each cut is clean and holds the old program or the
+  new, whole, and both are seen.
+
+**U8b, as built (#44, #48, #50).** A writer whose file object nothing
+reaches is committed, as CPython's refcount closes it.
+- The writer's TextIOWrapper registers itself in `__init__`
+  (`<fw>(5, self)`) in `pw_obj`, a weak slot that is no root.
+- gc.s `gc_wcheck` runs between the mark and the sweep: an unmarked
+  pw_obj sets `pw_drop` and clears the slot.
+- The commit (`pw_dropped`) is never inside the collection. It comes
+  after one run at a second open for writing, at a read's open or an
+  import's source read, and at the end of each >>> line (only while a
+  writer is open). run()'s end commits as before.
+- A writer still reachable at a second open is the OSError, which
+  includes `f = open(b, 'w')` while `f` holds the first.
+- Pins: libs/open_dropped (the one-line idiom twice, and in a loop, read
+  back; normal and torture); at >>> each line's dropped writer saved and
+  a reachable one's second open refused; under torture the 600-byte
+  write survives 300 allocations.
+- Mutation: without gc_wcheck, both pins fail.
+- Wording: #48's reset text in the deviations, disks.md and here; the
+  Pythia reference gets "never reset while a disk is being written".
+
+**U8c, as built (#55, #56).**
+- **A create is written at its first commit.** pw_create checks the
+  name, that it's free, and that there's room (pw_slot without growing;
+  `pw_cangrow` for a full subfolder). It keeps the ProDOS name, the type
+  and the open's time (`pw_ctime`), and takes the key block from the
+  pool (a bitmap write, never the folder).
+- **The first commit**, after the data and index blocks: `pw_mkfile`
+  finds the slot (growing the folder if it must) and raises file_count
+  (#8). Then the entry goes in in one write: created at the open,
+  modified now. Then, for a mapped folder, `pw_mapline` appends its
+  PYNAMES line (#2.4) through the stashed handle. The handle's blocks are
+  read back after it (`pw_reload`), since they are on the disk now. The
+  Python name is kept at $03:3500.
+- Identity before the first commit checks the volume and the
+  allocations; there's no entry to compare yet.
+- **A close's frees are one bitmap write:** the copies' originals and
+  the pool's rest together (PW_FREEMAX 24).
+- **Measured:** block 2 is written once per create (it was twice), and
+  an append writes the bitmap twice (it was three times).
+- **Pins:**
+  - U7b's create cut now needs the file absent or whole, and U7d's
+    create by name absent, unlisted-and-whole, or listed-and-whole;
+  - the block-2 and bitmap counts;
+  - libs/open_created_unread_dev (a deviation line).
+- **Write-protect at the open (#56):** pw_open asks `pd_wprot`, a
+  status-only probe (the bridge's `wpchk`: rdblk's way to the drive, then
+  only the status; the 3.5"'s WRTPRT line), so an 'a' on a protected disk
+  is [Errno 30] at open(). The commit's check stays as a backstop. A
+  create and a 'w' already fail at the open, at their first bitmap write.
+- KILL's wording (#60): it finishes the block in flight (both sectors on
+  a 5.25") and writes nothing after it.
+
+**U10a-0 and U10a-0b, as built (#63-#65, #68-#71, #76, #77).** Two VM
+fixes the verifier forced, each its own commit.
+- **U10a-0:** an except clause's `as` name is cleared before its
+  POP_EXCEPT, so what is left after the POP_EXCEPT never raises in place.
+- **U10a-0b:** a jump polls Ctrl-C only when it goes back.
+  - JUMP_BACKWARD (opcode 80) is a loop's back edge and polls where it
+    lands. cp_finish makes any JUMP whose target is at or before it one
+    (closures.s cp_jumpback, after every patch).
+  - A plain JUMP is forward and never polls.
+  - The conditional jumps, FOR_ITER and SEND compare: a comprehension's
+    filter jumps back to its FOR_ITER (19 such in the corpus).
+  - A Ctrl-C as a try body ends no longer skips its finally. A `with`'s
+    __exit__ is a Python call, so a pending one is taken there, as
+    CPython's RESUME takes it.
+  - TS_BC_VERSION 9.
+  - Bench, cycles against HEAD: while, for and call are within ±50
+    (noise); tryf −6.7%, except_as −1.6%, raise_keyerror −0.9%.
+
+**U10a, as built (#40-#55, #63-#70, #72).** A cache stands in for the
+compiler (#52), so every invariant the compiler keeps is a rule of the
+**bytecode verifier**, which a cache's code passes before any of it
+runs (U10b, U10c). The VM gains no check (#49: B's checks cost 2.6-3.8%).
+- **Two verifiers, one set of rules.**
+  - `src/tsverify.rs` is the host's reference (a test oracle, as
+    `src/prodos.rs` is).
+  - `rom/threadsnake/verify.s` (bank $FF after pdwrite.s, `tv_module_l`)
+    is the ROM's. Its work area is bank 4, the compiler's, which is done
+    with by then.
+  - **Differential:** the two give the same verdict on every corpus code
+    object (2,069), on 12 seeded byte mutants of each (24,804; 66,136 at
+    32), and on every crafted case.
+- **The abstract state** at each instruction is a kind per stack cell and
+  per local slot, joined to a fixpoint. The ROM keeps states at block
+  heads only.
+  - Cell kinds (the reviewer's lattice, #42.1, #52.3): Val, List, Set,
+    Dict, Str, KwNames(n), Tuple(n?), Iter, Exc, Prev, the record
+    RecPrev/RecX/RecW(stubs, plain), Meth, Meth0, Zero, KwDef(n), Fn(k).
+  - Local kinds: Val, Cell, Iter, Dict.
+  - **Protocol kinds** (Prev, the record's three, Meth0, Zero, KwDef)
+    reach only their named consumers. Prev is one too: RecPrev joins up
+    to it, and with Prev an object the verdict would depend on the
+    worklist's order. Every check's passing kinds are closed downward,
+    so the order can't matter.
+  - A function MAKE_FUNCTION made and nothing else holds yet (Fn) has
+    its parameters' kinds fixed by its calls. This is how a class body
+    gets local 0 a dict: the pattern MAKE_FUNCTION; BUILD_MAP 0; CALL 1.
+    It escapes (parameters any) once used as a value.
+- **The rules** (the trust table, #51 + #53 + #70):
+  - **The header:**
+    - parameters ≤ locals, posonly ≤ nargs, cells ≤ locals;
+    - not CF_DRIVER;
+    - the tables in order inside the object;
+    - the line table's steps inside the bytecode;
+    - the exception table inside its space;
+    - global sites name names (unfilled, for a cache);
+    - every name, local, qualname and free name under nm_count (.0
+      only for a parameter);
+    - constants: an int, a str, a tuple, a code object, or an
+      immediate: None, False, True, NotImplemented, an exception class,
+      or a builtin a program can spell, plus `<mkclass>`, `<imp>` and
+      `<impstar>`.
+  - **The bytecode:**
+    - every opcode known; PYDONE and FRAME_IN/OUT never;
+    - instructions end exactly at the bytecode's end, and there is one;
+    - targets, handlers and stubs on instructions;
+    - every operand in range: constants, locals, derefs (a Cell),
+      names, global sites (one of the object's own), BINARY's 21-31,
+      CX, FW, CONVERT, FORMAT, BUILD_SLICE, RAISE, POP_EXCEPT and
+      POP_FINALLY;
+    - the CF_GEN opcodes only in a generator, RETURN never in one;
+    - the class ops only with local 0 a dict;
+    - DELETE_FAST never of .0.
+  - **Kinds:**
+    - the containers (*_ADD, STAR_EXTEND, DICT_MERGE, LIST_TO_TUPLE,
+      SET_CONSTS, CALL_EX);
+    - the names of CALL_KW and CALL_METHOD_KW (a constant tuple of k
+      names, k ≤ n);
+    - BUILD_STRING's strs;
+    - FOR_ITER's and **SEND's** iterator (#69.2);
+    - the finally record exactly where END_FINALLY, POP_FINALLY and
+      WITH_EXIT read it, with END_FINALLY's successors its stubs;
+    - MAKE_FUNCTION's defaults (a tuple no longer than nargs) and
+      keyword-only defaults (as long as kwonly; raw 0s allowed only
+      there);
+    - MAKE_CELLS's tuple of slots under nlocals.
+  - **Depth (#69.1, #70):**
+    - max(before + peak, after) ≤ CO_STACK − CO_SPARE at every
+      instruction;
+    - peak is +3 for BEFORE_WITH, +5 for WITH_EXIT, 0 for the rest;
+    - CO_SPARE's cells are the VM's own (a lint ties the verifier's to
+      the ROM's largest `.assert CO_SPARE >= n`);
+    - equal at joins, never below 0;
+    - a raise cuts the stack no lower than its handler's depth.
+  - **Raise edges:** from every instruction that may raise, and from a
+    jump's landing when it goes back (U10a-0b), to every handler around
+    it.
+  - **Every transfer back polls (#79, #80):** JUMP goes forward and
+    JUMP_BACKWARD back; an END_FINALLY's stubs come after it; a handler
+    is at or after its range's end.
+  - **Children:** every code constant made or loaded is checked, as
+    its maker enters it, to the compiler's own nesting bound (52):
+    - made: a function, its frees' kinds from the maker's slots;
+    - loaded only: a module's.
+- **Run-time checks, cold paths (#53):**
+  - `<mkclass>` checks its arguments as type() does, plus argument 4 a
+    code object (classes.s);
+  - exec() and eval() take only a module's code object (pythia.s
+    ex_code).
+- **For U10b (#69.3):** a cache's names are interned from strings, so
+  the loader rejects any name that isn't an identifier. Otherwise a
+  string `<fw>` would relink a hidden native.
+- **Bounds:** past one is a reject, which U10c answers by compiling the
+  source. Each one with the corpus's high-water mark:
+  - stub-carrying FINALLYs per code object: 23 (corpus max 3; the host
+    keeps the same bound);
+  - nesting: 52, the compiler's own;
+  - bank 4's work area of 52 KB, shared with the pending items (corpus
+    max 28 KB, long_literal.py's 10,000 bytes of bytecode).
+- **Corpus checks:**
+  - every code object the compiler makes passes, normal and torture
+    (TSF_VERIFY runs the ROM's verifier at each compile's end;
+    test-only);
+  - **the live compare (#42.2, #68, #72)** checks the reference against
+    the VM: at every dispatch, depth and each cell's type; between
+    dispatches, the highest vm_sp within its peak plus CO_SPARE.
+    CALL_EX run again (#46.2) is the VM's own rewrite of its list and
+    dict into tuples, and is allowed there only.
+    - Measured: 1.63M dispatches normal and 1.09M under torture, with 77
+      of 81 opcodes dispatched. PRINT_EXPR is the REPL's; PYDONE and
+      FRAME_IN/OUT are Pythia's.
+    - BEFORE_WITH and WITH_EXIT reach exactly +3 and +5.
+    - Many ops spend 1-2 spare cells (a dunder's call), never more.
+  - The compiler's own count (CO_STACK − CO_SPARE) is an upper bound,
+    not exact. It equals the verifier's highest for 5,856 code objects,
+    and is over by 1 for 805 (UNPACK_SEQUENCE's n counted before its
+    source pops) and by 2-28 for 4. #69.1 hoped for equality, so the
+    corpus reports this rather than asserting it.
+- **Size:** verify.s is 6,052 bytes of $FF, leaving 13.6 KB.
+
+**U10b, as built (#89, #90).** The cache's image and its in-memory round
+trip. Nothing touches a disk yet; that's U10c.
+- **The image** is described in src/tscache.rs, the host's reference:
+  a header ("TSPC", the format, TS_BC_VERSION, the build ID, the source's
+  length and CRC-16, the body's length and CRC-16); the names; then the
+  code objects, children first. Each code object travels in the
+  compiler's own layout, relinked, with its constants tagged: a cell, a
+  str, a tuple (4 deep at most), a name, a code.
+- **The ROM** (cache.s, bank $FF after verify.s):
+  - `cc_save_l` writes the image byte for byte as the host's save does;
+  - `cc_load_l` reads it back, in order: the header; every name checked,
+    then each interned; each code allocated, held, copied, relinked, its
+    constants built; then tv_module_l on the root.
+  - Their work area is bank 4, as the verifier's. They keep DP t0-p2,
+    and never the heap's own state (hp_ptr follows p2); restoring that
+    would rewind allocation.
+- **The build ID** is a CRC-32 over the ROM image with its slot zeroed.
+  rom.rs writes it into `ts_build` after assembly.
+- **The interning rule (#53, #69.3, #90):** a name is an identifier, or
+  one of `<lambda>`, `<genexpr>`, `<mkclass>` and `<ns>`, the only
+  `<...>` names the compiler puts in user code (measured: 22,814
+  references over the corpus). Every name is checked before any is
+  interned. A lint ties the ROM's list to the host's, and each name to a
+  string the ROM itself interns.
+- **Before the verifier runs**, a collection may follow what load built,
+  so:
+  - a cell constant is an int or an immediate, never a pointer;
+  - constants must fit the object;
+  - every relinked field lies past the constants: never the header or a
+    constant slot.
+- **A code object's size in the image is its layout's,** CO_GSL plus
+  whole sites. The allocator may give an object a few bytes more (a free
+  block's rest too small to split); no image carries them, and load
+  zeroes any it's given.
+- **Measured:**
+  - every corpus program runs the same through the round trip
+    (TSF_ROUNDTRIP: each compile saved, loaded, and run as loaded), normal
+    and torture: 1,254 and 1,229 compiles;
+  - at each one, the ROM's image is the host's, it reads back, and what
+    was loaded saves to the same image;
+  - the largest image is 52,971 bytes.
+- **Pins:** 17 planted images, each refused for its own reason. The
+  checks are the magic, the format, TS_BC_VERSION, the build ID, the
+  source, the body CRC, truncation, `<fw>`, `<keysort>`, `a-b`, CO_STACK
+  1 (the verifier's), tag 5, a pointer cell, a tuple 5 deep, a code
+  reference forward, and a name operand past the names. The host's
+  reader refuses the structural ones too.
+- **Size:** cache.s is 3,412 bytes; $FF has 10.2 KB left.
+
+**U10c: the cache on the disk, built, measured slower, not shipped (#96-#99).**
+- **As built** (kept on branch `t7b-u10c-cache-unshipped`, 90264dd):
+  - save() wrote PYCACHE/<the source's ProDOS name> (type $F1) after the
+    source, making the folder with a new `pw_mkdir` (#8's order, a cut at
+    every write leaving it absent or whole);
+  - import loaded the image through cc_load and the verifier, all inside
+    the prelude's `try/except`, so no cache failure ever became the
+    program's error;
+  - sys.dont_write_bytecode and sys.use_cache;
+  - its 8 pins passed on both drives and under torture.
+- **Measured, every import from a cache was about twice as slow as
+  compiling the source,** at every size and on both drives (frames to
+  `import m`, cache against compile):
+
+  | source  | 5.25"       | 3.5"        |
+  |---------|-------------|-------------|
+  | 1 KB    | 569 / 331   | 543 / 396   |
+  | 4 KB    | 946 / 518   | 803 / 539   |
+  | 12.5 KB | 1985 / 990  | 1488 / 878  |
+
+  The compiler is cheap here: about 2 M cycles for 12.5 KB. The image is
+  2.2× the source, and reading it took 16 M cycles on the 5.25". Building
+  its objects took 7 M, more than three compiles. No tuning of the load
+  closes that gap.
+- **Ruled (Maddy, #99): source only.** T7b saves and imports source; no
+  cache is written or read.
+- **U10a, U10b and U10b-1 stay as primitives, not wired into any product
+  path.** They are the verifier, the image format with cc_save and
+  cc_load, and the import natives' checks; only test switches reach them
+  (TSF_VERIFY, TSF_ROUNDTRIP).
+  - They stay pinned: the corpus and its mutants through both verifiers,
+    the round trip, the planted images.
+  - A cache can return in Tier 2, where the trade differs (stock ROMs
+    may not carry the compiler), when a measurement says it pays.
+- **Kept from U10c:** #92's lint. Every jsr, jsl, jmp, jml and brl in
+  verify.s lands in verify.s. Its DP restore is safe only because
+  nothing it reaches allocates, and its DBR of $04 only because nothing
+  it reaches expects $FE's. Self-mutation pins show it catches a call
+  out (an allocator, $FE code, a jump table, a long raise).
+
+**U11: the milestone, as built (#99)** (tests/ts_milestone.rs):
+- **The cycle, on a blank volume MINE**:
+  - `shapes.py` (classes, a subclass with `super()`, a generator, a
+    raise) is written at the REPL with `open('w')` and `f.write()`, one
+    line at a time;
+  - `mine.py` imports it and goes in the program buffer;
+  - `run()` matches CPython;
+  - `save('mine')`;
+  - prodos.rs's `check()` passes with no leaks, and both files read back
+    as written;
+  - a reset, then `import mine` matches CPython (`python3 -B -E -s -c
+    'import mine'` in a folder of the same two files), and the import
+    writes nothing.
+- **Where it runs:** the 5.25" (slot 6) and the 3.5" (slot 5), each
+  plainly and under torture. The pin checks that torture is still on
+  after the reset. Imports take 323/538 frames plain and 979/1189 under
+  torture (5.25"/3.5").
+- **ProDOS 8 reads the disk:** GS/OS 6.0.4's P8 and BASIC.SYSTEM boot
+  from a copy of System.Disk whose root PRODOS entry points at
+  SYSTEM/P8 (the verifier's method, ported from p8boot.py). The written
+  disk is in drive 2. `CAT /MINE` lists both files as TXT, with blocks
+  free and used. `VERIFY` finds each file, and a missing one gives PATH
+  NOT FOUND (the negative control). Needs roms/rom01.bin and System.Disk,
+  and fails under TS_GATE=1 without them.
+- **Not tested: a relaunch** (#6's "a reset and a relaunch"). That was for
+  a cache keyed in battery RAM, and source only has no key to lose.
+
+**U12: the audit's fixes, as built (#101, #102)** (tests/ts_write_audit.rs):
+- **A1, a directory chain checked before it's followed:**
+  - pd_entry, in a writer's session (pd_wchk, set after pd_begin by the
+    writer's natives; pd_begin clears it), refuses a block whose prev
+    link isn't the block it came from. Plain reads keep T7a's tolerance,
+    to get files off damaged media (#104);
+  - pw_slot also takes the next block only inside the volume and of its
+    directory's kind (pw_nextok): the volume's from 3 to before the
+    bitmap, a folder's past it;
+  - either is $27 (Errno 5) with nothing written.
+  - Pins: the auditor's h1 (the root into the bitmap: refused, and a
+    20 KB rewrite of f0 then leaves f1-f10 intact); the one-bit flip
+    3→7; a folder's chain into the volume directory with its prev link
+    forged, which only pw_nextok catches (a mutant without it fails).
+  - Pin (#104): only block 3's prev link broken. A file in block 3
+    reads; a create and a 'w' of that file are refused, with no nibble
+    written. A mutant with strict reads fails it.
+- **A5, a full disk gives its space back:**
+  - pw_take lists each block it hands out since the last commit
+    (pw_tk, 48 at most; past that they stay leaked, as before);
+  - a close of a handle poisoned by ENOSPC frees the list and the pool's
+    rest in one bitmap write, after pw_ident (another disk: nothing);
+  - save() passes its length first (`<fw>(6, n)`), and the 'w' open
+    counts free blocks (pw_room) before its first allocation: the
+    blocks, an index, and 2 to spare.
+  - Pins: h5's create, append and replace on both drives (10 free
+    before and after, check() clean, no leaks, files intact); a swap
+    between the error and the close (the other disk unchanged); a power
+    cut at each block write of that close; save() refused with no
+    nibble written, and a small one still saved.
+- **A3:** an error of the disk on the 5.25" (pw_fail, pw_failc) is put
+  to pw_ident, and another disk, or a header that can't be read, is $2E,
+  "the disk was changed" (a deviation line: a real fault that also takes
+  out block 2 is called a swap). Pin: a swap at 22 moments mid-write, to a
+  ProDOS disk and to a blank one (44 runs); before U12, 14 were Errno 5.
+- **A2, A4:** doc lines (disks.md, deviations); A4 and the torn-sector
+  check go to Open.
+- **INFO:** prodos::Volume has try_entries and try_read, which return
+  an error for a pointer past the image; entries, read and lookup stop
+  there instead of panicking.
+
+**U12b (reviewer #107):**
+- **107.1:** pw_giveback frees only when every listed block reads as
+  used in the bitmap it already holds; one free already means another
+  disk, and none is freed. Pin: a same-name, same-stamp copy made after
+  the open, with one listed block free: nothing written.
+- **Fails closed:** pw_create, pw_open and pw_slot return $27 outside a
+  writer's session (pw_wonly: pd_wchk 0), so a future writer entry that
+  forgets the flag can't walk a chain tolerantly. Pin: both entries
+  with the flag clear give $27, with nothing written. The ROM tests'
+  call helpers set the flag for `pw_` routines, as the natives do.
+- **Docs:** disks.md says the chain rules and the give-back assume one
+  bitmap block (4,096 blocks: both T7b drives); a volume over 2 MB is
+  Tier 2's.
 
 **Estimate:** T7a has 6 units, about 4-6 hours of team time. T7b has 6
 units plus the audit, about 8-12 hours. The risks are the write
@@ -4809,6 +5504,15 @@ Per slice, the RED test that starts it, and its acceptance:
 - **A GC-root lint for bank `$03`'s pointer tables** (T7a U5c, #57):
   annotate each table that holds heap pointers, and fail when one isn't
   marked in `gc_roots`. Also, extend the skip lint to `src/` (#48).
+- **A4: a half-new directory block on the 5.25"** (T7b audit, #101): a
+  reset between a block's two sectors may leave both readable and the
+  block mixed, an entry pointing at the wrong block. Verify with a splice
+  harness (the old block's sector 0 and the new one's sector 1), then
+  ProDOS 8 CAT/VERIFY on the result.
+- **A torn sector the tests can see** (#102): the 5.25" reads a torn
+  sector as zeros and the 3.5" keeps the old block, so no reset test sees
+  the tear itself. Make to_image() and check() show it (emulator
+  fidelity).
 - **Floats.** Tier 2, as planned, so `colorsys` and the like wait. Many
   libraries use a float somewhere, so after T6 floats may be the most
   valuable next step.

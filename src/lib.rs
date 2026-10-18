@@ -27,6 +27,8 @@ pub mod frontend;
 pub mod rom;
 pub mod threadsnake;
 pub mod prodos;
+pub mod tsverify;
+pub mod tscache;
 pub mod asm;
 
 /// T7a U4g (mailbox #30, #32, #34): scripts/gate.sh's choice of suites,
@@ -64,6 +66,30 @@ mod gate_selection {
             assert_eq!(select(false, &[p]), ["workspace"], "{p}");
             assert_eq!(select(false, &["docs/x.md", p]), ["workspace"], "docs and {p}");
         }
+    }
+
+    /// #74: a gate finds another gate running (and then refuses to start:
+    /// exit 3, before its export). A process that runs `bash
+    /// scripts/gate.sh` is one; this test's own `--others` call isn't, nor
+    /// is a shell whose command line only mentions the script.
+    #[test]
+    fn a_gate_sees_another_gate_running() {
+        let dir = env!("CARGO_MANIFEST_DIR");
+        let others = || {
+            let out = std::process::Command::new("bash").args(["scripts/gate.sh", "--others"]).current_dir(dir).output().unwrap();
+            assert!(out.status.success());
+            String::from_utf8(out.stdout).unwrap().lines().map(|l| l.trim().to_string()).collect::<Vec<_>>()
+        };
+        let mut fake = std::process::Command::new("bash").args(["-c", "exec -a 'bash scripts/gate.sh' sleep 20"]).spawn().unwrap();
+        let mut mention = std::process::Command::new("bash").args(["-c", "sleep 20; echo scripts/gate.sh"]).spawn().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let seen = others();
+        let _ = fake.kill();
+        let _ = mention.kill();
+        let _ = fake.wait();
+        let _ = mention.wait();
+        assert!(seen.contains(&fake.id().to_string()), "{seen:?}");
+        assert!(!seen.contains(&mention.id().to_string()), "{seen:?}");
     }
 
     #[test]

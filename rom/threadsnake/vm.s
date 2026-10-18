@@ -197,7 +197,8 @@ vm_push:
 
 ; Ctrl-C stops the program (KeyboardInterrupt): from the keyboard, or
 ; from the head of the type-ahead queue (how the Pythia agent stops a
-; runaway program). Polled at every jump and call, so every loop and
+; runaway program). Polled at every backward jump (where it lands) and
+; Python call (vm_push), so every loop and
 ; every recursion passes here, and in every native loop that can run
 ; long (a builtin over a big iterable). Any other key is left for KEYIN.
 ; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
@@ -346,7 +347,7 @@ vm_ops: .word op_load_const & $FFFF, op_load_global & $FFFF
         .word op_dup_top & $FFFF, op_rot_two & $FFFF
         .word op_rot_three & $FFFF, op_binary & $FFFF
         .word op_neg & $FFFF, op_pos & $FFFF, op_not & $FFFF
-        .word op_jump & $FFFF, op_pop_jump_if_false & $FFFF
+        .word op_jump_forward & $FFFF, op_pop_jump_if_false & $FFFF
         .word op_jump_if_false_or_pop & $FFFF
         .word op_jump_if_true_or_pop & $FFFF, op_call & $FFFF
         .word op_return & $FFFF, op_print_expr & $FFFF
@@ -380,6 +381,7 @@ vm_ops: .word op_load_const & $FFFF, op_load_global & $FFFF
         .word op_before_with & $FFFF, op_with_exit & $FFFF
         .word vm_next1 & $FFFF  ; (NOP)
         .word op_convert & $FFFF, op_format & $FFFF, op_build_string & $FFFF ; (T5: format.s)
+        .word op_jump_backward & $FFFF ; (U10a-0b)
         .assert * - vm_ops = OP_COUNT * 2, "an opcode without a handler"
 
 ; A class body's names (T4 U2): the work is classes.s's.
@@ -804,14 +806,40 @@ op_not:
         stz r0+2
         jmp vm_push_r0_1
 
-op_jump:
+; A jump polls Ctrl-C only when it goes back (a loop's back edge, or onto
+; itself), where it lands: the landing pc's tries hold the jump (T7b
+; U10a-0b, #68 reviewer, #77). A forward one never polls (CPython 3.12's
+; rule, JUMP_BACKWARD's), so a Ctrl-C there is taken at the next back edge
+; or Python call, never past the end of a region a finally must cover.
+; JUMP is forward (the verifier holds a cache to it), JUMP_BACKWARD back;
+; the conditional jumps, FOR_ITER's and SEND's go either way (a
+; comprehension's filter jumps back to its FOR_ITER), so they compare.
+op_jump_backward:
+        ldy #1
+        lda [vm_ip],y
+        clc
+        adc vm_bc
+        sta vm_ip
         jsr vm_poll
+        jmp vm_next
+op_jump_forward:
         ldy #1
         lda [vm_ip],y
         clc
         adc vm_bc
         sta vm_ip
         jmp vm_next
+op_jump:
+        ldy #1
+        lda [vm_ip],y
+        clc
+        adc vm_bc
+        cmp vm_ip               ; (a code object is in one bank)
+        sta vm_ip
+        beq @p
+        bcs @n
+@p:     jsr vm_poll
+@n:     jmp vm_next
 
 op_pop_jump_if_false:
         jsr vm_pop_t0

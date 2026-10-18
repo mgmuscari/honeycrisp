@@ -682,7 +682,8 @@ PL_OPEN    = 48             ; (T6a U5: open()'s)
 PL_IMPORT  = 49             ; (T6a U6: import's; its source in $FF)
 PL_FF0     = PL_IMPORT      ; (the helpers from here on: their sources in
                             ; $FF, prodos.s gl_srcff)
-PL_LAST    = PL_IMPORT      ; the last helper compiled on first use
+PL_SAVE    = 50             ; (T7b U9: save()'s; its source in $FF)
+PL_LAST    = PL_SAVE        ; the last helper compiled on first use
 GP_ONE     = $80            ; bi_genpl: only when given one positional argument
 
 ; Per builtin: where a call with a generator among its positional
@@ -711,6 +712,8 @@ bi_genpl:
         .byte 0, 0, 0                                               ; open, <fread>, <filecode>
         .byte 0, 0, 0, 0, 0, 0, 0, 0, 0                             ; <imp> .. <initing>
         .byte 0, 0                                                  ; <bisrc>, <findsrc>
+        .byte 0                                                     ; <fw>
+        .byte 0                                                     ; save
         .byte 0, 0, 0, 0, 0                                         ; <text> .. <clear>
         .byte 0, 0, 0, 0, 0                                         ; <plot> .. <fill>
         .byte 0, 0, 0, 0, 0                                         ; <hgr> .. <tone>
@@ -1122,6 +1125,7 @@ gl_dflt:
         .byte 0, 0, 0           ; <pmod>, <pformat>, <ascii>
         .byte 0                 ; <open>
         .byte 0                 ; <import>
+        .byte 0                 ; <save>
         .assert * - gl_dflt = PL_LAST + 1 - PL_VIA, "a generator helper without its defaults"
         .assert PL_ENUM - PL_VIA = 7 && PL_ZIP - PL_VIA = 8, "gl_dflt's order"
 

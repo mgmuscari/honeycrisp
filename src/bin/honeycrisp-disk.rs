@@ -7,7 +7,7 @@
 //! Python name to the ProDOS name it was given (docs/threadsnake-disks.md).
 //! A 140K (5.25") disk by default; --800k for a 3.5" one.
 
-use honeycrisp::prodos::{build, read_folder, valid_prodos, BLOCKS_140K, BLOCKS_800K};
+use honeycrisp::prodos::{build_at, prodos_stamp, read_folder, valid_prodos, BLOCKS_140K, BLOCKS_800K};
 
 fn main() {
     if let Err(e) = run() {
@@ -38,7 +38,10 @@ fn run() -> Result<(), String> {
             .chars().filter(|c| c.is_ascii_alphanumeric() || *c == '.').take(15).collect();
         if valid_prodos(&n) { n } else { "THREADSNAKE".into() }
     });
-    let img = build(&read_folder(folder)?, &volume, blocks)?;
+    // The host's clock dates the volume and its files (T7b, mailbox #10:
+    // two disks of one name then differ by their creation stamp).
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    let img = build_at(&read_folder(folder)?, &volume, blocks, prodos_stamp(now))?;
     std::fs::write(out, &img).map_err(|e| format!("{out}: {e}"))?;
     println!("{out}: /{volume}, {} blocks", blocks);
     Ok(())

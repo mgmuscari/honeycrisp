@@ -174,10 +174,14 @@ gl_pformat:                     ; (T5 U5: str.format when a field's value,
 gl_open:                        ; (T6a U5: open(path, mode). Its file
         .byte "def <open>(a):",10       ; object's class is compiled the first
         .byte "\tpath, mode = a",10      ; time, into the prelude's module, from
-        .byte "\tif mode != 'r' and mode != 'rt':",10 ; prodos.s's source;
-        .byte "\t\traise ValueError(\"Threadsnake's open() only reads: mode \" + repr(mode))",10
-        .byte "\tif 'TextIOWrapper' not in globals():",10 ; the file's text is
-        .byte "\t\texec(<filecode>())",10  ; read whole, <fread>)
+        .byte "\tw = mode in ('w', 'wt', 'a', 'at')",10 ; prodos.s's source;
+        .byte "\tif not w and mode != 'r' and mode != 'rt':",10 ; the file's
+        .byte "\t\traise ValueError(\"Threadsnake's open() reads, writes and appends text: mode \" + repr(mode))",10
+        .byte "\tif 'TextIOWrapper' not in globals():",10 ; text is read whole,
+        .byte "\t\texec(<filecode>())",10  ; <fread>; a writer's goes through
+        .byte "\tif w:",10                ; <fw>, T7b U8)
+        .byte "\t\t<fw>(0, path, 2 if mode[0] == 'a' else 1)",10
+        .byte "\t\treturn TextIOWrapper(None, path, mode)",10
         .byte "\treturn TextIOWrapper(<fread>(path), path, mode)",10
         .byte 0
 gl_ascii:                       ; (T5 U5: ascii() of a container holding

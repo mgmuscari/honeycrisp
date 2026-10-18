@@ -18,7 +18,7 @@
 ;   X:  PUSH_EXC                [prev e]                [CLEANUP -> C]
 ;       DUP_TOP <E> EXC_MATCH POP_JUMP_IF_FALSE n1
 ;       STORE n  H1             [CLEANUP -> CN, depth d+1]
-;       POP_EXCEPT 0  n = None; del n  JUMP end
+;       n = None; del n  POP_EXCEPT 0  JUMP end   (U10a-0: the clear first)
 ;   CN: n = None; del n  JUMP C
 ;   n1: POP_TOP  H2  POP_EXCEPT 0  JUMP end
 ;       (no bare except: RERAISE)
@@ -114,6 +114,27 @@ cp_fb_pop:
 ; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
 cp_exit:
         pha                     ; 5,s: EW_*
+        lda f:fb_top            ; first the `as` names of the handlers it
+        pha                     ; leaves, each while its exception state is
+@c:     lda 1,s                 ; still under it (#63): then nothing after
+        beq @cx                 ; a POP_EXCEPT or POP_FINALLY raises where
+        sec                     ; it is (a jump polls where it lands), so
+        sbc #FB_SIZE            ; no cleanup's range takes a cell popped
+        sta 1,s                 ; (1,s: the walk's next, as @l's; 3,s EW)
+        tax
+        lda f:fb_stk+FB_KIND,x
+        cmp #FBK_TRY            ; (where @l stops: a try, the function, the
+        beq @cx                 ; loop a break or continue goes to)
+        cmp #FBK_FINALLY
+        beq @c
+        cmp #FBK_HANDLER
+        bne @cl
+        lda f:fb_stk+FB_NAME,x
+        jsr cp_as_clear
+        bra @c
+@cl:    lda 3,s                 ; a loop: a return goes past it
+        beq @c
+@cx:    pla
         lda cu_depth
         pha                     ; 3,s: the depth now
         lda f:fb_top
@@ -158,14 +179,10 @@ cp_exit:
         jsr cp_stack
         bra @l
 @hand:  jsr @k                  ; an except clause: its exception state
-        lda #OP_POP_EXCEPT      ; back
+        lda #OP_POP_EXCEPT      ; back (its `as` name gone already: @c)
         jsr cp_emit_op8
         lda #-1
         jsr cp_stack
-        lda 1,s
-        tax
-        lda f:fb_stk+FB_NAME,x  ; and its `as` name gone
-        jsr cp_as_clear
         brl @l
 @fin:   jsr @k                  ; a finally's body: its state back
         lda #OP_POP_FINALLY
@@ -338,6 +355,7 @@ cp_calllike:
         .byte 0, 0, 0, 0        ; LOAD_NAME .. LOAD_CLASSDEREF
         .byte 1, 1, 0           ; BEFORE_WITH, WITH_EXIT, NOP
         .byte 0, 0, 0           ; CONVERT, FORMAT, BUILD_STRING (T5 U4)
+        .byte 0                 ; JUMP_BACKWARD (U10a-0b)
         .assert * - cp_calllike = OP_COUNT, "an opcode without its call-like flag"
         .assert OP_CALL = 17 && OP_SEND = 59 && OP_STAR_EXTEND = 50, "cp_calllike's order"
 
@@ -640,14 +658,14 @@ cp_excepts:
         jsr cp_bound_now
         lda cu_code
         pha                     ; 1,s its end, 3,s its start, 5,s the test's
-        lda #OP_POP_EXCEPT      ; jump, 7,s the jump to the else, 9,s d
+        jsr cp_fb_cur           ; jump, 7,s the jump to the else, 9,s d
+        lda f:fb_stk+FB_NAME,x  ; the name gone, while the state is still
+        jsr cp_as_clear         ; under it (#63: nothing after a POP_EXCEPT
+        lda #OP_POP_EXCEPT      ; raises where it is)
         ldx #0                  ; [] : the state back
         jsr cp_emit_op8
         lda #-1
         jsr cp_stack
-        jsr cp_fb_cur           ; the name gone
-        lda f:fb_stk+FB_NAME,x
-        jsr cp_as_clear
         jsr cp_fb_cur           ; out (the clauses' exits)
         lda f:fb_stk+FB_EXITS,x
         tax
