@@ -36,12 +36,25 @@ export function savable(s) {
   return out;
 }
 
+/** The settings' format: 2 from 0.2.4. Before it, a value equal to that
+ *  version's default (40 steps, 4000 tokens) was the default, not a choice,
+ *  and moves to today's. */
+const SETTINGS_VERSION = 2;
+
 export function loadSettings(storage = globalThis.localStorage) {
-  try { return savable(JSON.parse(storage.getItem(SETTINGS_STORE)) ?? {}); } catch { return defaultSettings(); }
+  try {
+    const raw = JSON.parse(storage.getItem(SETTINGS_STORE)) ?? {};
+    const s = savable(raw);
+    if (raw.v !== SETTINGS_VERSION && Object.keys(raw).length) {
+      if (Number(s.maxSteps) === 40) s.maxSteps = defaultSettings().maxSteps;
+      if (s.params.max_tokens.value === "4000") s.params.max_tokens.value = defaultSettings().params.max_tokens.value;
+    }
+    return s;
+  } catch { return defaultSettings(); }
 }
 
 export function saveSettings(s, storage = globalThis.localStorage) {
-  storage.setItem(SETTINGS_STORE, JSON.stringify(savable(s)));
+  storage.setItem(SETTINGS_STORE, JSON.stringify({ ...savable(s), v: SETTINGS_VERSION }));
 }
 
 /** The settings as the core's agent_start takes them: the parameters as

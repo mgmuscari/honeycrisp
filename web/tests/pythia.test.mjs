@@ -204,3 +204,16 @@ test("a change of endpoint origin is told apart from an edit within one", () => 
   assert.equal(P.sameOrigin("https://openrouter.ai/api/v1", "http://127.0.0.1:9/v1"), false);
   assert.equal(P.sameOrigin("https://openrouter.ai/api/v1", "not a url"), false);
 });
+
+test("settings saved before 0.2.4 move off the old defaults (40 steps, 4000 tokens); a choice stays", () => {
+  const store = new Map(); const st = { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) };
+  store.set(P.SETTINGS_STORE, JSON.stringify({ maxSteps: 40, params: { max_tokens: { on: true, value: "4000" } } }));
+  let s = P.loadSettings(st);
+  assert.equal(s.maxSteps, 80); assert.equal(s.params.max_tokens.value, "16000");
+  store.set(P.SETTINGS_STORE, JSON.stringify({ maxSteps: 25, params: { max_tokens: { on: true, value: "3000" } } }));
+  s = P.loadSettings(st);
+  assert.equal(s.maxSteps, 25); assert.equal(s.params.max_tokens.value, "3000");
+  // Saved from 0.2.4 on, 40 is a choice.
+  P.saveSettings({ ...P.defaultSettings(), maxSteps: 40 }, st);
+  assert.equal(P.loadSettings(st).maxSteps, 40);
+});
