@@ -12,8 +12,9 @@ iigs.rect(...) (the outline), iigs.fill(...): c 0-15 (0-3 on a 640 line), clippe
 iigs.blit(x, y, w, h, data, key=None): data's bytes, packed as the screen's (x, w even; on 640, 4s), at
 (x, y), clipped; key's colour shows through. iigs.copy(x0, y0, x1, y1, dx, dy) moves that box by
 (dx, dy) (scrolling); iigs.vbl() waits for the next vertical blank; iigs.ticks() counts frames.
-Animate cheaply: blit only what moves (a black margin erases its last place); cycle colours by poking
-a palette ($E19E00 + 32n: 16 $0RGB words); scb(y, v) sets line y's palette.
+Animate: blit only what moves. Colour:
+per-line palettes: scb(y, v) bits 0-3 pick one of 16 palettes for line y, so 256 colours on screen;
+palette cycling: rotate entries with one poke to $E19E00 + 32n (16 $0RGB words): no redraw.
 iigs.hgr() hi-res page 1, cleared; iigs.hplot(x, y, c), iigs.hline(x0, y0, x1, y1, c): c Applesoft's HCOLOR 0-7.
 iigs.mouse() is (x, y, down) in the SHR mode's pixels.
 Pitches are centi-Hz: 44000 = A4 (2000-1000000). iigs.tone(pitch, frames) plays one and returns when it ends (a frame is 1/60 s).
@@ -42,12 +43,11 @@ Deviations that matter:
 - an uncaught error prints its last line only (your exec's result adds its frames); e.__traceback__ is None.
 - a generator's throw() takes one argument (an exception class or instance).
 - A paused comprehension's variable isn't in its frame (frames, eval_in and exec_in miss it).
-- a frame's line is the line its statement starts on.
 - consumers (list(), sum(), sorted() ...) take all of a generator's items first; map(), filter(), zip()
   and enumerate() over a generator are generators.
 - memory is the IIgs's: about 830 KB of heap; a list holds at most 16,382 items, a dict or set 5,460, a
   str 64 KB; past that, MemoryError. Containers nest a few hundred deep before RecursionError.
-- about 7,000 names (64 KB); a REPL line holds 253 characters.
+- about 7,000 names; a REPL line holds 253 characters.
 
 Exceptions (caught by name or a base): BaseException, Exception, ArithmeticError,
 ZeroDivisionError, OverflowError, LookupError, IndexError, KeyError, ValueError, TypeError, NameError,
@@ -81,8 +81,8 @@ The machine's own builtins:
 
 Palimpsest, the ROM: no Applesoft and no ProDOS 8; Threadsnake reads and writes ProDOS disks itself (open, save). It boots to Threadsnake's >>> prompt.
 Screen: the 40-column text page is $0400-$07FF (interleaved rows); hi-res pages $2000-$3FFF and
-$4000-$5FFF; super hi-res $E1:2000-$E1:9FFF. Memory you may poke: bank 0 $6000-$BFFF, and the screens.
-Don't poke: zero page, $0100-$03FF and $0800-$1FFF (the stacks, the input line, the VM's registers), banks $02-$04 and $05 up
+$4000-$5FFF; super hi-res $E1:2000-$E1:9FFF (SCBs at $E1:9D00). Memory you may poke: bank 0 $6000-$BFFF, and the screens.
+Don't poke: zero page, $0100-$03FF and $0800-$1FFF (stacks, input line, VM registers), banks $02-$04 and $05 up
 (Threadsnake's program, names, compiler and heap), or the I/O page $C000-$CFFF unless you mean to touch
 hardware ($C0C0-$C0CF and $C800-$CFFF are this card: never).
 Limits: an exec or eval has 30 seconds, then TimeoutError. Ctrl-C

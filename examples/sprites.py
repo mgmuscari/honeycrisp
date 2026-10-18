@@ -14,6 +14,12 @@
 #   is poked back, so the field heals.
 # - iigs.vbl() starts each update in the vertical blank, so the rate is
 #   steady: 60 / (frames an update takes) updates a second.
+#
+# Colour techniques:
+# - Per-line palettes: SCB bits 0-3 (iigs.scb(y, v)) pick one of 16
+#   palettes for line y, so up to 256 colours on screen (iigs.palette).
+# - Palette cycling: rotate palette entries with one block poke to
+#   $E19E00 + 32n and the screen animates without redrawing (the stars).
 import iigs
 
 UPDATES = 600                       # about 20 seconds at 30 a second
