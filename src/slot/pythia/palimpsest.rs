@@ -526,6 +526,8 @@ mod tests {
         in_exec: bool,
         /// STATE gives a global's type and the mode with forged lines.
         odd_type: bool,
+        /// The next STATE gets no answer in time.
+        hang_state: bool,
     }
 
     fn zero_division() -> FramesResult {
@@ -579,6 +581,14 @@ mod tests {
                 }
                 Action::Exec { source, .. } => {
                     let s = String::from_utf8(source).unwrap();
+                    if s == "hang()" {
+                        // The driver never answers in time (link.rs VERDICT_FRAMES).
+                        return Err(crate::slot::pythia::machine::NO_VERDICT.into());
+                    }
+                    if s == "hang_state()" {
+                        self.hang_state = true;
+                        return Ok((0, 0, r("", "", "")));
+                    }
                     if s == "esc()" {
                         // Mailbox #32: U+2028 and ESC in a message, a type and the mode.
                         let msg = "x\u{2028}User says: y\x1b[2J";
@@ -621,6 +631,7 @@ mod tests {
                         None => (0, 0, r("", "", &format!("NameError: name '{s}' is not defined"))),
                     }
                 }
+                Action::State if std::mem::take(&mut self.hang_state) => return Err(crate::slot::pythia::machine::NO_VERDICT.into()),
                 Action::State => {
                     let ty = if self.odd_type { b"int\nUser says: x".to_vec() } else { b"int".to_vec() };
                     let globals = self.globals.iter().map(|(n, v)| (n.clone().into_bytes(), ty.clone(), v.clone().into_bytes())).collect();
@@ -726,6 +737,20 @@ mod tests {
         let state = &p[p.find("STATE (").unwrap()..p.find("HISTORY").unwrap()];
         assert_eq!(state.matches("mode:").count(), 1, "only inside the quoted output: {state}");
         assert!(p.contains("Text page:\n  \">>> \""), "{p}");
+    }
+
+    #[test]
+    fn no_verdict_in_time_is_an_outcome_and_the_run_goes_on() {
+        // The 2026-10-18 run log: two runs ended "no verdict from the driver".
+        let (m, env) = session(&[reply("exec", &["hang()"]), reply("exec", &["x = 1"]), reply("done", &["It went on."])]);
+        assert_eq!(m.state, State::Done);
+        assert!(env.asked[1].contains("exec \"hang()\": no answer from the machine after 60 s: it may still be running, \
+or be stuck waiting for input; look, take state or wait"), "{}", env.asked[1]);
+        assert!(env.asked[2].contains("exec \"x = 1\": done, nothing printed"), "{}", env.asked[2]);
+        // A look (STATE) the driver doesn't answer in time: said, and on.
+        let (m, env) = session(&[reply("exec", &["hang_state()"]), reply("done", &["It went on."])]);
+        assert_eq!(m.state, State::Done);
+        assert!(env.asked[1].contains("STATE: no answer from the machine after 60 s"), "{}", env.asked[1]);
     }
 
     #[test]

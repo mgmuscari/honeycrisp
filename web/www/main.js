@@ -861,7 +861,7 @@ async function pythiaSettings() {
     const accept = () => {
       const e = pythia.endpointProblem(url.input.value);
       if (e) { ui.setText(problem, e); return; }
-      Object.assign(d, { endpoint: url.input.value.trim(), model: model.input.value.trim(), maxSteps: Number(steps.input.value) || 40, user: user.input.value.trim() });
+      Object.assign(d, { endpoint: url.input.value.trim(), model: model.input.value.trim(), maxSteps: Number(steps.input.value) || 80, user: user.input.value.trim() });
       ring.retarget(d.endpoint);
       if (key.input.value.trim()) ring.set(key.input.value, d.endpoint, remember);
       else if (ring.keyFor(d.endpoint)) ring.set(ring.keyFor(d.endpoint), d.endpoint, remember);

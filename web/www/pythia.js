@@ -15,7 +15,7 @@ export const OPENROUTER = { url: "https://openrouter.ai/api/v1", model: "deepsee
  *  the other parameters the provider's own. */
 export function defaultSettings() {
   return {
-    preset: "openrouter", endpoint: OPENROUTER.url, model: OPENROUTER.model, reasoning: "", maxSteps: 40, user: "",
+    preset: "openrouter", endpoint: OPENROUTER.url, model: OPENROUTER.model, reasoning: "", maxSteps: 80, user: "",
     params: {
       temperature: { on: false, value: "0.7" }, top_p: { on: false, value: "0.9" },
       max_tokens: { on: true, value: "16000" }, seed: { on: false, value: "0" },
@@ -48,7 +48,7 @@ export function saveSettings(s, storage = globalThis.localStorage) {
  *  text, "" for one left to the provider. */
 export function coreConfig(s) {
   const p = (k) => (s.params[k].on ? String(s.params[k].value).trim() : "");
-  return JSON.stringify({ model: s.model.trim(), reasoning: s.reasoning, user: s.user.trim(), max_steps: Number(s.maxSteps) || 40,
+  return JSON.stringify({ model: s.model.trim(), reasoning: s.reasoning, user: s.user.trim(), max_steps: Number(s.maxSteps) || 80,
     temperature: p("temperature"), top_p: p("top_p"), max_tokens: p("max_tokens"), seed: p("seed") });
 }
 

@@ -23,7 +23,7 @@ use crate::agent_panel::Kind;
 use crate::pythia_host::Target;
 
 use super::backend::{Backend, Event, Request};
-use super::machine::{model_text, Config, Env, Machine, Trace, Verdict};
+use super::machine::{model_text, Config, Env, Machine, Trace, Verdict, NO_VERDICT};
 use super::profile::{run_target, session_end, target_name};
 use super::trajectory::Recorder;
 use super::wire::{add_reasoning, chat_bytes, request_body, sse_line, summary_body, summary_of, Frame, Params, SessionEnd, SseLine};
@@ -53,7 +53,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { model: String::new(), params: Params::default(), reasoning: String::new(), max_steps: 40, user: String::new(), target: Target::Palimpsest, vision: true }
+        Settings { model: String::new(), params: Params::default(), reasoning: String::new(), max_steps: super::machine::DEFAULT_STEPS, user: String::new(), target: Target::Palimpsest, vision: true }
     }
 }
 
@@ -344,6 +344,10 @@ struct WebEnv {
     settings: Settings,
     generation: u64,
     log: Recorder,
+    /// Verdicts still owed to proposals whose wait gave up: each is dropped
+    /// when it comes, so it can't pass for a later proposal's (the
+    /// driver answers in order).
+    late: usize,
 }
 
 impl WebEnv {
@@ -400,9 +404,16 @@ impl Env for WebEnv {
         self.emit(Event::Propose(a));
         let until = self.frames() + VERDICT_FRAMES;
         loop {
-            if let Some(v) = self.link.with(|s| s.results.pop_front()) { return Ok(v); }
+            if let Some(v) = self.link.with(|s| s.results.pop_front()) {
+                // A verdict that came after its wait gave up: not this one's.
+                if self.late > 0 { self.late -= 1; continue; }
+                return Ok(v);
+            }
             if self.cancelled() { return Err("cancelled".into()); }
-            if self.frames() >= until { return Err("no verdict from the driver".into()); }
+            if self.frames() >= until {
+                self.late += 1;
+                return Err(NO_VERDICT.into());
+            }
             next_poll().await;
         }
     }
@@ -454,7 +465,7 @@ impl Env for WebEnv {
 fn env_for(link: Link, settings: Settings, generation: u64) -> WebEnv {
     let clock = link.clone();
     let log = Recorder::in_memory(&settings.model, target_name(settings.target), "web", move || clock.with(|s| s.wall_secs));
-    WebEnv { link, settings, generation, log }
+    WebEnv { link, settings, generation, log, late: 0 }
 }
 
 /// AGENT: the machine on the target's profile, as `http::agent` runs it.
@@ -624,6 +635,31 @@ mod tests {
         d.poll();
         assert_eq!(backend.poll(), None, "nothing crosses a reset");
         assert!(!d.running());
+    }
+
+    #[test]
+    fn a_run_takes_80_steps_unless_told_otherwise() {
+        assert_eq!(Settings::default().max_steps, 80);
+        assert_eq!(super::super::machine::DEFAULT_STEPS, 80, "the desktop's --agent-steps too");
+    }
+
+    #[test]
+    fn a_verdict_that_comes_late_is_dropped_not_taken_for_the_next() {
+        let (_backend, d) = link(Settings::default());
+        let mut env = env_for(d.link.clone(), Settings::default(), 1);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        {
+            let mut p = std::pin::pin!(env.propose(crate::slot::pythia::Action::State));
+            let r = loop {
+                if let std::task::Poll::Ready(r) = p.as_mut().poll(&mut cx) { break r; }
+                d.link.with(|s| s.frames += 1);
+            };
+            assert_eq!(r, Err(NO_VERDICT.into()), "60 s of frames and no answer");
+        }
+        // The late one comes, then the next proposal's own.
+        d.link.with(|s| { s.results.push_back((0, 0, b"late".to_vec())); s.results.push_back((0, 0, b"own".to_vec())); });
+        let mut p = std::pin::pin!(env.propose(crate::slot::pythia::Action::State));
+        assert_eq!(p.as_mut().poll(&mut cx), std::task::Poll::Ready(Ok((0, 0, b"own".to_vec()))));
     }
 
     #[test]
