@@ -11,10 +11,11 @@ iigs.plot(x, y, c), iigs.pixel(x, y), iigs.line(x0, y0, x1, y1, c),
 iigs.rect(...) (the outline), iigs.fill(...): c 0-15 (0-3 on a 640 line), clipped.
 iigs.blit(x, y, w, h, data, key=None): data's bytes, packed as the screen's (x, w even; on 640, 4s), at
 (x, y), clipped; key's colour shows through. iigs.copy(x0, y0, x1, y1, dx, dy) moves that box by
-(dx, dy) (scrolling); iigs.vbl() waits for the next vertical blank; iigs.ticks() counts frames.
+(dx, dy) (scrolling); iigs.vbl() waits for the next vertical blank; iigs.ticks() counts frames the VM
+sees (a builtin over a frame loses some; vbl() pacing is exact).
 Animate: blit only what moves. Colour:
 per-line palettes: scb(y, v) bits 0-3 pick one of 16 palettes for line y, so 256 colours on screen;
-palette cycling: rotate entries with one poke to $E19E00 + 32n (16 $0RGB words): no redraw.
+palette cycling: rotate entries with one poke to $E19E00 + 32n ($0RGB words): no redraw.
 iigs.hgr() hi-res page 1, cleared; iigs.hplot(x, y, c), iigs.hline(x0, y0, x1, y1, c): c Applesoft's HCOLOR 0-7.
 iigs.mouse() is (x, y, down) in the SHR mode's pixels.
 Pitches are centi-Hz: 44000 = A4 (2000-1000000). iigs.tone(pitch, frames) plays one and returns when it ends (a frame is 1/60 s).
@@ -58,7 +59,7 @@ TimeoutError, SystemError, GeneratorExit, FileNotFoundError, ImportError, Module
 Builtins: print, len, str, int, bool, repr, ord, chr, hex, bin, oct, bytearray, id, hash, abs, min, max, sum, any, all, range, list,
 tuple, dict, set, frozenset, slice, sorted, reversed, enumerate, zip, map, filter, iter, next, type,
 isinstance, issubclass, object, getattr, hasattr, setattr, delattr, vars, callable, super, staticmethod, classmethod, property, open, exec, eval, compile, breakpoint.
-Introspection: dir(), dir(x) (its objects' own dunders), locals(), vars(__builtins__), help(x) (its kind, signature and use).
+Introspection: dir(), dir(x), locals(), vars(__builtins__), help(x).
 Methods: str: split rsplit join strip lstrip rstrip startswith endswith find rfind index rindex count
 replace upper lower capitalize title isdigit isalpha isspace isalnum isupper islower splitlines
 partition rpartition zfill ljust rjust center. list: append extend insert pop remove index count reverse
@@ -81,7 +82,7 @@ The machine's own builtins:
 
 Palimpsest, the ROM: no Applesoft and no ProDOS 8; Threadsnake reads and writes ProDOS disks itself (open, save). It boots to Threadsnake's >>> prompt.
 Screen: the 40-column text page is $0400-$07FF (interleaved rows); hi-res pages $2000-$3FFF and
-$4000-$5FFF; super hi-res $E1:2000-$E1:9FFF (SCBs at $E1:9D00). Memory you may poke: bank 0 $6000-$BFFF, and the screens.
+$4000-$5FFF; super hi-res $E1:2000-$E1:9FFF. Memory you may poke: bank 0 $6000-$BFFF, and the screens.
 Don't poke: zero page, $0100-$03FF and $0800-$1FFF (stacks, input line, VM registers), banks $02-$04 and $05 up
 (Threadsnake's program, names, compiler and heap), or the I/O page $C000-$CFFF unless you mean to touch
 hardware ($C0C0-$C0CF and $C800-$CFFF are this card: never).

@@ -91,6 +91,17 @@ and `tests/threadsnake/percent_c_dev.py`.
 
 Pinned by `tests/threadsnake/bytearray_str_dev.py`.
 
+## iigs.ticks() counts the frames the VM sees
+
+`iigs.ticks()` (no CPython counterpart) is the frame routine's count: a
+frame is counted when the beam has crossed line 192 since the clock's
+last sample, and the VM samples it at every poll and in its long loops
+(graphics C5). A builtin that runs longer than a frame without a sample
+(`sorted(range(2000))`, ~138 frames) loses all but one of the frames it
+spans, so over such work ticks() runs slow. A loop paced by `iigs.vbl()`
+is counted exactly. A VBL-interrupt counter would close the gap; it is
+not built.
+
 ## Sets of strs, tuples and frozensets iterate in another order
 
 Ints hash as CPython's (`hash(n) == n`, `hash(-1) == -2`), so a set of ints
