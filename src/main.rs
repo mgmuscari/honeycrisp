@@ -23,6 +23,7 @@ const USAGE: &str = "usage: honeycrisp [--rom FILE] [--disk FILE] [--disk2 FILE]
   --type-delay N    frames to wait before typing (default 30)
   --screenshot OUT  write the final frame as PNG (headless)
   --writeback       save disk changes back to the image files on exit
+  --writeback-drive N   the same, for drive N (1 or 2) only
                     (default: images are never modified)
 
   --joystick        start in joystick mode (F11 toggles)
@@ -93,7 +94,7 @@ struct Args {
     typed: String,
     type_delay: u32,
     screenshot: Option<String>,
-    writeback: bool,
+    writeback: [bool; 2],
     joystick: bool,
     pythia: bool,
     agent: Option<String>,
@@ -147,8 +148,11 @@ fn agent_params(flags: [Option<&str>; 4], env_max: Option<&str>) -> Result<honey
 }
 
 fn parse_args() -> Result<Args, String> {
-    let mut a = Args { rom: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None, writeback: false, joystick: false, pythia: false, agent: None, agent_steps: honeycrisp::slot::pythia::machine::DEFAULT_STEPS, agent_dma: false, agent_revise: false, agent_keyboard: false, agent_palimpsest: false, agent_debug: false, agent_notes: None, agent_user: None, agent_log: None, agent_params: Default::default(), crt: Default::default(), crt_age: Default::default(), crt_faults: Vec::new(), audio_faults: Vec::new(), board: None, fullscreen: false, self_test: false, adb_rom: None };
-    let mut it = std::env::args().skip(1);
+    parse_from(std::env::args().skip(1))
+}
+
+fn parse_from(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
+    let mut a = Args { rom: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None, writeback: [false, false], joystick: false, pythia: false, agent: None, agent_steps: honeycrisp::slot::pythia::machine::DEFAULT_STEPS, agent_dma: false, agent_revise: false, agent_keyboard: false, agent_palimpsest: false, agent_debug: false, agent_notes: None, agent_user: None, agent_log: None, agent_params: Default::default(), crt: Default::default(), crt_age: Default::default(), crt_faults: Vec::new(), audio_faults: Vec::new(), board: None, fullscreen: false, self_test: false, adb_rom: None };
     while let Some(arg) = it.next() {
         let mut val = || it.next().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
@@ -160,7 +164,12 @@ fn parse_args() -> Result<Args, String> {
             "--type" => a.typed = unescape(&val()?),
             "--screenshot" => a.screenshot = Some(val()?),
             "--type-delay" => a.type_delay = val()?.parse().map_err(|e| format!("--type-delay: {e}"))?,
-            "--writeback" => a.writeback = true,
+            "--writeback" => a.writeback = [true, true],
+            "--writeback-drive" => match val()?.as_str() {
+                "1" => a.writeback[0] = true,
+                "2" => a.writeback[1] = true,
+                d => return Err(format!("--writeback-drive: 1 or 2, not {d}")),
+            },
             "--joystick" => a.joystick = true,
             "--pythia" => a.pythia = true,
             "--agent" => { a.agent = Some(val()?); a.pythia = true; }
@@ -1053,6 +1062,7 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
 /// Write each inserted disk back to its file, if it changed.
 fn write_back(m: &mut Machine, args: &Args) -> Result<(), String> {
     for (i, path) in args.disks.iter().enumerate() {
+        if !args.writeback[i] { continue; }
         let (Some(path), Some(img)) = (path, m.disk_image(i)) else { continue };
         let old = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
         // Keep a 2IMG header and trailer: splice the data back in place.
@@ -1072,7 +1082,7 @@ fn main() {
             Some(n) => run_headless(&mut m, &args, n),
             None => run_window(&mut m, &args),
         }?;
-        if args.writeback { write_back(&mut m, &args)?; }
+        if args.writeback.contains(&true) { write_back(&mut m, &args)?; }
         Ok(())
     });
     if let Err(e) = result {
@@ -1084,6 +1094,16 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn writeback_can_be_for_one_drive_or_both() {
+        let p = |v: &[&str]| parse_from(v.iter().map(|s| s.to_string())).unwrap().writeback;
+        assert_eq!(p(&[]), [false, false]);
+        assert_eq!(p(&["--writeback"]), [true, true]);
+        assert_eq!(p(&["--writeback-drive", "2"]), [false, true]);
+        assert_eq!(p(&["--writeback-drive", "1", "--writeback-drive", "2"]), [true, true]);
+        assert!(parse_from(["--writeback-drive", "3"].iter().map(|s| s.to_string())).is_err());
+    }
 
     #[test]
     fn the_agents_parameters_come_from_flags_with_max_tokens_16000_unless_unset() {

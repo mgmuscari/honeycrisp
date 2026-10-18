@@ -188,6 +188,10 @@ struct Config {
     /// None = the built-in Palimpsest ROM.
     rom: Option<String>,
     disks: [Option<String>; 2],
+    /// Each drive's disk was made here (New): it saves in place whatever
+    /// `changes` says, since there's no original to protect.
+    #[serde(default)]
+    fresh: [bool; 2],
     ram_kb: usize,
     joystick: bool,
     /// The monitor look (display only; the agent sees clean pixels).
@@ -233,6 +237,7 @@ impl Config {
             name: name.into(),
             rom: None,
             disks: [None, None],
+            fresh: [false, false],
             ram_kb: 1152,
             joystick: false,
             crt: Monitor::Clean,
@@ -322,6 +327,17 @@ fn make_blank(path: &Path, kb: u32) -> Result<(), String> {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     let img = blank_at(&volume_for(path), blocks, prodos_stamp(now))?;
     std::fs::write(path, img).map_err(|e| format!("couldn't write {}: {e}", path.display()))
+}
+
+/// How drive `i`'s disk launches: (from a private copy, saved back). A
+/// disk made here saves in place; the others follow `changes`.
+fn disk_mode(cfg: &Config, i: usize) -> (bool, bool) {
+    if cfg.fresh[i] { return (false, true); }
+    match cfg.changes {
+        Changes::Discard => (false, false),
+        Changes::PrivateCopy => (true, true),
+        Changes::Original => (false, true),
+    }
 }
 
 fn file_name(path: &str) -> String {
@@ -464,14 +480,10 @@ fn launch(cfg: &Config) -> Result<Child, String> {
         if !Path::new(d).exists() {
             return Err(format!("drive {} image not found: {d}", i + 1));
         }
-        let path = match cfg.changes {
-            Changes::PrivateCopy => private_copy(cfg, d)?,
-            _ => PathBuf::from(d),
-        };
+        let (copy, save) = disk_mode(cfg, i);
+        let path = if copy { private_copy(cfg, d)? } else { PathBuf::from(d) };
         cmd.arg(if i == 0 { "--disk" } else { "--disk2" }).arg(path);
-    }
-    if cfg.changes != Changes::Discard {
-        cmd.arg("--writeback");
+        if save { cmd.arg("--writeback-drive").arg((i + 1).to_string()); }
     }
     if cfg.joystick {
         cmd.arg("--joystick");
@@ -695,6 +707,7 @@ impl App {
                             .pick_file()
                         {
                             cfg.disks[d] = Some(p.to_string_lossy().into_owned());
+                            cfg.fresh[d] = false;
                             changed = true;
                         }
                     }
@@ -713,6 +726,7 @@ impl App {
                                         Ok(()) => {
                                             status = Some(format!("made {} ({kb}K, volume /{}) in drive {}", p.display(), volume_for(&p), d + 1));
                                             cfg.disks[d] = Some(p.to_string_lossy().into_owned());
+                                            cfg.fresh[d] = true;
                                             changed = true;
                                         }
                                         Err(e) => status = Some(e),
@@ -725,9 +739,11 @@ impl App {
                         Some(p) => {
                             if ui.button("Eject").clicked() {
                                 cfg.disks[d] = None;
+                                cfg.fresh[d] = false;
                                 changed = true;
                             }
-                            ui.label(format!("{}  ({})", file_name(&p), describe_image(&p))).on_hover_text(&p);
+                            let made = if cfg.fresh[d] { ", made here: saves in place" } else { "" };
+                            ui.label(format!("{}  ({}{made})", file_name(&p), describe_image(&p))).on_hover_text(&p);
                         }
                         None => {
                             ui.weak("empty");
@@ -1324,5 +1340,23 @@ mod tests {
             assert_eq!(v.name(), format!("WORK{kb}"));
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_disk_made_here_saves_in_place_whatever_the_machines_setting() {
+        let mut c = Config::new("a");
+        c.disks = [Some("/x/sys.po".into()), Some("/x/new.po".into())];
+        c.fresh = [false, true];
+        c.changes = Changes::Discard;
+        assert_eq!(disk_mode(&c, 0), (false, false), "the system disk: discarded");
+        assert_eq!(disk_mode(&c, 1), (false, true), "the new disk: saved in place");
+        c.changes = Changes::PrivateCopy;
+        assert_eq!(disk_mode(&c, 0), (true, true));
+        assert_eq!(disk_mode(&c, 1), (false, true), "no private copy of a disk made here");
+        c.changes = Changes::Original;
+        assert_eq!(disk_mode(&c, 0), (false, true));
+        let old = r#"{"configs":[{"name":"a","rom":null,"disks":[null,null],"ram_kb":1152,"joystick":false,"changes":"Discard"}],"selected":0}"#;
+        let s: Saved = serde_json::from_str(old).unwrap();
+        assert_eq!(s.configs[0].fresh, [false, false], "old configs: nothing made here");
     }
 }
