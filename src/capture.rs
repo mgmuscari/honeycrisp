@@ -34,8 +34,8 @@ mod cg {
     }
 }
 
-/// The pointer over `ns_window`'s content view, in AppKit points (y up), and
-/// the view's size: (px, py, w, h). None where it can't be asked.
+/// The pointer over `ns_window`'s content area (below the title bar), in
+/// AppKit points (y up from its bottom), and the area's size: (px, py, w, h). None where it can't be asked.
 pub fn content_pointer(ns_window: *mut std::ffi::c_void) -> Option<(f64, f64, f64, f64)> {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     unsafe {
@@ -54,18 +54,17 @@ pub fn content_pointer(ns_window: *mut std::ffi::c_void) -> Option<(f64, f64, f6
         let sel = |n: &CStr| sel_registerName(n.as_ptr());
         // arm64 returns these structs in registers, so plain objc_msgSend
         // serves each signature.
-        let id: unsafe extern "C" fn(*mut c_void, *const c_void) -> *mut c_void =
-            std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
         let pt: unsafe extern "C" fn(*mut c_void, *const c_void) -> P =
             std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
         let rect: unsafe extern "C" fn(*mut c_void, *const c_void) -> R =
             std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
         if ns_window.is_null() { return None; }
-        let view = id(ns_window, sel(c"contentView"));
-        if view.is_null() { return None; }
-        let b = rect(view, sel(c"bounds"));
+        // The layout rect, not the content view: minifb's content view
+        // spans the title bar too (measured: 496 points tall over a
+        // 464-point picture), and the picture fills the layout rect.
+        let r = rect(ns_window, sel(c"contentLayoutRect"));
         let p = pt(ns_window, sel(c"mouseLocationOutsideOfEventStream"));
-        return Some((p.x, p.y, b.s.x, b.s.y));
+        return Some((p.x - r.o.x, p.y - r.o.y, r.s.x, r.s.y));
     }
     #[allow(unreachable_code)]
     { let _ = ns_window; None }
