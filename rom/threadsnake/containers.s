@@ -2426,7 +2426,11 @@ di_inst: jsr ts_type
 ts_delitem:
         jsr err_ab
         jsr ts_type
-        cmp #TY_DICT
+        cmp #TY_BYTES
+        bne @nba
+        jsl ba_delitem_l        ; (bytearray.s)
+        rts
+@nba:   cmp #TY_DICT
         bne @nd
         jmp dict_del
 @nd:    jsr is_slice

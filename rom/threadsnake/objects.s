@@ -697,7 +697,9 @@ ts_binary:
         ldx #ec_concat & $FFFF
         jmp ts_raise_fc
 @smul:  cmp #B_MUL
-        bne @generic
+        beq @smul2
+        brl @generic
+@smul2:
         lda t1
         lsr a
         bcc @nonint
@@ -708,7 +710,13 @@ ts_binary:
         bcc @nbits
         jmp bin_err
 @nbits: jsr ts_type             ; a list or tuple
-        cmp #TY_LIST
+        cmp #TY_BYTES
+        bne @nba
+        jsl ba_binary_l         ; (bytearray.s: carry set, r0 the result)
+        bcc @gen1
+        rts
+@gen1:  brl @generic
+@nba:   cmp #TY_LIST
         beq @seq
         cmp #TY_TUPLE
         bne @t1str
@@ -733,7 +741,14 @@ ts_binary:
         jsr ts_type1
         cmp #TY_LIST
         beq @rep
-        cmp #TY_TUPLE
+        cmp #TY_BYTES
+        bne @nbrep
+        jsr ts_swap01           ; n * bytearray: as bytearray * n
+        jsr ts_swap_err
+        jsl ba_binary_l
+        bcc @generic
+        rts
+@nbrep: cmp #TY_TUPLE
         bne @generic
 @rep:   lda t0
         lsr a

@@ -22,6 +22,13 @@
         LONG ba_eq_l, ba_eq
         LONG ba_contains_l, ba_contains
         LONG ba_print_l, ba_print
+        LONG ba_delitem_l, ba_delitem   ; (U3)
+        LONG ba_binary_l, ba_binary
+        LONG ba_append_l, ba_append
+        LONG ba_extend_l, ba_extend
+        LONG ba_pop_l, ba_pop
+        LONG ba_clear_l, ba_clear
+        LONG ba_copy_l, ba_copy
 
 BA_CHUNK   = 2048           ; bytes a move does between ticks (~14,000
                             ; cycles: well under a frame)
@@ -34,15 +41,30 @@ ba_len     = ba_obj + 4     ; a length being made
 ba_i       = ba_len + 2     ; an index, normalised
 ba_v       = ba_i + 2       ; a byte's value
 ba_q       = ba_v + 2       ; ba_print: the quote
-BA_END     = ba_q + 2
+ba_k       = ba_q + 2       ; a count of bytes still to go
+ba_s       = ba_k + 2       ; a bytearray kept across a call (4)
+ba_sl      = ba_s + 4       ; a slice kept across a call (4)
+ba_src     = ba_sl + 4      ; a source's bytes (4)
+ba_t       = ba_src + 4     ; a source's length
+ba_zf      = ba_t + 2       ; ba_alloc: 1 zeroes the bytes, 0 leaves them
+BA_END     = ba_zf + 2
         .assert BA_END <= $032100, "bytearray's state runs past graphics' region"
 
 ; ---- making one ---------------------------------------------------------
 
 ; p0 = a new bytearray of A bytes (and room for exactly them), every byte
-; 0; ba_obj = p0 too. MemoryError past STR_MAX.
+; 0 (ba_allocn: not filled in, for a caller that writes every one before
+; anything reads them); ba_obj = p0 too. MemoryError past STR_MAX.
 ; Entry A16 I16; exit A16 I16. A, X, Y, p1, p2 clobbered.
 ba_alloc:
+        pha
+        lda #1
+        bra ba_al
+ba_allocn:
+        pha
+        lda #0
+ba_al:  sta f:ba_zf
+        pla
         sta f:ba_len
         lda #12
         ldx #TY_BYTES
@@ -76,6 +98,8 @@ ba_alloc:
         ldy #4
         lda f:ba_len
         sta [p1],y
+        lda f:ba_zf
+        beq @nz
         lda p0                  ; its bytes: the first 0, then the rest
         clc                     ; copied from the one before (ascending)
         adc #6
@@ -94,7 +118,7 @@ ba_alloc:
         lda f:ba_len
         dec a
         jsr ba_move
-        jsr fd_drop
+@nz:    jsr fd_drop
         lda f:ba_obj
         sta p0
         lda f:ba_obj+2
@@ -203,7 +227,7 @@ ba_new:
         pha
         lda f:ba_len
         pha
-        jsr ba_alloc
+        jsr ba_allocn
         pla
         sta f:ba_len
         pla
@@ -215,7 +239,23 @@ ba_new:
         lda f:ba_len
         jsr ba_move
         brl @r0p
-@iter:  lda #0                  ; anything else: a list of it first
+@iter:  jsr ba_fromit            ; anything else: through a list
+@r0p:   lda f:ba_obj
+        sta p0
+        lda f:ba_obj+2
+        sta p0+2
+@r0:    lda p0
+        sta r0
+        lda p0+2
+        sta r0+2
+        rts
+
+; p0 = ba_obj = a new bytearray of the items of the iterable t0, each an
+; int 0-255 (or a bool), through a list of them (ls_extend: its
+; TypeError for what isn't iterable); nothing left held.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+ba_fromit:
+        lda #0                  ; the list
         jsl ls_new_l
         jsr fd_hold
         lda t0
@@ -235,7 +275,7 @@ ba_new:
         sta p2+2
         ldy #4
         lda [p2],y
-        jsr ba_alloc            ; p0 = the bytearray, its length the list's
+        jsr ba_allocn           ; p0 = the bytearray, its length the list's
         jsr fd_hold
         stz m1                  ; m1 = the index
 @item:  lda m1
@@ -286,14 +326,6 @@ ba_new:
         sta p0
         lda f:ba_obj+2
         sta p0+2
-@r0p:   lda f:ba_obj
-        sta p0
-        lda f:ba_obj+2
-        sta p0+2
-@r0:    lda p0
-        sta r0
-        lda p0+2
-        sta r0+2
         rts
 
 ; Carry set when t0 is a str.
@@ -523,7 +555,10 @@ ba_nx:  ldy #14                 ; t1 = the index (b: an int below 65536)
 ; ts_subscr) or a slice (U3).
 ; Entry A16 I16; exit A16 I16. A, X, Y, p1, m0 clobbered.
 ba_subscr:
-        jsr ba_index
+        jsr ba_isslice
+        bcc @int
+        brl ba_getslice
+@int:   jsr ba_index
         pha
         jsr ba_bytes2
         ply
@@ -539,7 +574,10 @@ ba_subscr:
 ; value, then the index's range, CPython's order.
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 ba_setitem:
-        lda t0
+        jsr ba_isslice
+        bcc @int
+        brl ba_setslice
+@int:   lda t0
         sta f:ba_obj
         lda t0+2
         sta f:ba_obj+2
@@ -694,6 +732,878 @@ ba_contains:
         inc p1
         bra @try
 
+; ---- slices, del, + and *, the methods (U3) -----------------------------
+
+; Carry set when t1 is a slice.
+; Entry A16 I16; exit A16 I16. A clobbered.
+ba_isslice:
+        lda t1
+        and #$0003
+        bne @no
+        lda t1+2
+        beq @no
+        lda [t1]
+        and #$00FF
+        cmp #TY_SLICE
+        bne @no
+        sec
+        rts
+@no:    clc
+        rts
+
+; The slice t1 over the bytearray t0: $FE's sl_indices (sl_start,
+; sl_step, sl_n; its errors CPython's).
+; Entry A16 I16; exit A16 I16. A, X, Y, p2, m0, m1, mp clobbered.
+ba_slen:
+        lda t0
+        sta p2
+        lda t0+2
+        sta p2+2
+        ldy #4
+        lda [p2],y
+        sta f:sl_len
+        lda #$0000
+        sta f:sl_len+2
+        jsl sl_indices_l
+        rts
+
+; p1 = the bytes of the bytearray t0, from sl_start.
+; Entry A16 I16; exit A16 I16. A, Y, p2 clobbered.
+ba_from:
+        lda t0
+        sta p2
+        lda t0+2
+        sta p2+2
+        jsr ba_bytes2
+        lda p1
+        clc
+        adc f:sl_start
+        sta p1
+        rts
+
+; r0 = t0[t1], t1 a slice: a new bytearray.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+ba_getslice:
+        jsr ba_slen
+        lda f:sl_n
+        jsr ba_allocn           ; (t0: the operand, a root on the stack)
+        jsr ba_from
+        jsr ba_dst
+        lda f:sl_step+2         ; by 1: one move
+        bne @step
+        lda f:sl_step
+        cmp #1
+        bne @step
+        lda f:sl_n
+        jsr ba_move
+        bra @r
+@step:  lda f:sl_n              ; else a byte at a time, p1 by the step
+        beq @r
+        sta f:ba_k
+        ldy #$0000
+@l:     M8
+        lda [p1]
+        sta [p2],y
+        M16
+        iny
+        lda p1
+        clc
+        adc f:sl_step
+        sta p1
+        lda f:ba_k
+        dec a
+        sta f:ba_k
+        bne @l
+@r:     brl ba_r0obj
+
+; t0[t1] = t2, t1 a slice: the value's bytes (a bytearray's or str's as
+; they are, unless it is t0 itself under a step; else an iterable of
+; ints, made a bytearray first), as many as the slice has: a different
+; number is ValueError, under a step as CPython's, and by 1 too (a slice
+; never changes a bytearray's size: Maddy's decision 1, a deviation).
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+ba_setslice:
+        lda t0
+        sta f:ba_s
+        sta p0
+        lda t0+2
+        sta f:ba_s+2
+        sta p0+2
+        lda t1
+        sta f:ba_sl
+        lda t1+2
+        sta f:ba_sl+2
+        jsr fd_hold             ; the target (1)
+        lda t2
+        sta t0
+        lda t2+2
+        sta t0+2
+        cmp f:ba_s+2            ; itself: a copy first
+        bne @own
+        lda t2
+        cmp f:ba_s
+        beq @conv
+@own:   jsr ba_bytes
+        bcc @conv
+        lda t0                  ; (held too, so both paths drop two)
+        sta p0
+        lda t0+2
+        sta p0+2
+        jsr fd_hold
+        bra @have
+@conv:  jsr ba_fromit           ; p0 = its bytes, a new bytearray
+        jsr fd_hold
+        lda p0
+        sta t0
+        lda p0+2
+        sta t0+2
+        jsr ba_bytes
+@have:  lda p1                  ; the source: ba_src, ba_t bytes
+        sta f:ba_src
+        lda p1+2
+        sta f:ba_src+2
+        lda f:ba_len
+        sta f:ba_t
+        lda f:ba_s
+        sta t0
+        lda f:ba_s+2
+        sta t0+2
+        lda f:ba_sl
+        sta t1
+        lda f:ba_sl+2
+        sta t1+2
+        jsr ba_slen
+        lda f:sl_n
+        cmp f:ba_t
+        beq @fits
+        lda f:ba_t              ; "attempt to assign bytes of size 3 to
+        sta err_n               ; (extended) slice of size 2"
+        lda f:sl_n
+        sta err_b
+        stz err_b+2
+        ldx #ed_baxsz & $FFFF
+        lda f:sl_step+2
+        bne @err
+        lda f:sl_step
+        cmp #1
+        bne @err
+        ldx #ed_basz & $FFFF
+@err:   jml ts_raise_fd_l
+@fits:  jsr ba_from             ; p2 = the target's bytes from the start
+        lda p1
+        sta p2
+        lda p1+2
+        sta p2+2
+        lda f:ba_src
+        sta p1
+        lda f:ba_src+2
+        sta p1+2
+        lda f:sl_step+2
+        bne @step
+        lda f:sl_step
+        cmp #1
+        bne @step
+        lda f:sl_n
+        jsr ba_move
+        bra @x
+@step:  lda f:sl_n              ; a byte at a time, p2 by the step
+        beq @x
+        sta f:ba_k
+        ldy #$0000
+@l:     M8
+        lda [p1],y
+        sta [p2]
+        M16
+        iny
+        lda p2
+        clc
+        adc f:sl_step
+        sta p2
+        lda f:ba_k
+        dec a
+        sta f:ba_k
+        bne @l
+@x:     jsr fd_drop
+        jmp fd_drop
+
+; del t0[t1], t0 a bytearray: an index's byte goes, the rest moving down;
+; a slice only when it is empty (a non-empty one would change the size:
+; ValueError, a deviation).
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+ba_delitem:
+        jsr ba_isslice
+        bcc @idx
+        jsr ba_slen
+        lda f:sl_n
+        beq @x
+        ldx #ed_badel & $FFFF
+        jml ts_raise_fd_l
+@idx:   lda t0
+        sta p2
+        lda t0+2
+        sta p2+2
+        jsr ba_index
+        jmp ba_remove
+@x:     rts
+
+; Byte A of the bytearray p2 goes; those after it move down one.
+; Entry A16 I16; exit A16 I16. A, X, Y, p1, p2 clobbered.
+ba_remove:
+        pha
+        jsr ba_bytes2           ; p1 = its bytes
+        ldy #4
+        lda [p2],y
+        dec a
+        sta [p2],y              ; the new length
+        sec
+        sbc 1,s                 ; A = how many move
+        tax
+        pla
+        clc
+        adc p1
+        sta p2                  ; to the byte's place,
+        lda p1+2
+        sta p2+2
+        lda p2
+        inc a
+        sta p1                  ; from the one after
+        txa
+        jmp ba_move
+
+; The bytearray ba_obj gets room for A bytes (its bytes copied to new
+; data when it has less: A + A/8 + 16, at most STR_MAX).
+; Entry A16 I16; exit A16 I16. A, X, Y, p0, p1, p2 clobbered.
+ba_reserve:
+        sta f:ba_k
+        lda f:ba_obj
+        sta p2
+        lda f:ba_obj+2
+        sta p2+2
+        ldy #10                 ; the room: its data's length
+        lda [p2],y
+        beq @grow
+        sta p1+2
+        ldy #8
+        lda [p2],y
+        sta p1
+        ldy #4
+        lda [p1],y
+        cmp f:ba_k
+        bcs @x
+@grow:  lda f:ba_k
+        lsr a
+        lsr a
+        lsr a
+        clc
+        adc #16
+        adc f:ba_k
+        bcs @max
+        cmp #STR_MAX+1
+        bcc @n
+@max:   lda f:ba_k              ; (at most STR_MAX, or what was asked:
+        cmp #STR_MAX+1          ; str_new's MemoryError past it)
+        bcs @n
+        lda #STR_MAX
+@n:     jsl str_new_l           ; p0 = the new data
+        lda f:ba_obj
+        sta p2
+        lda f:ba_obj+2
+        sta p2+2
+        jsr ba_bytes2           ; p1 = the bytes now
+        ldy #4
+        lda [p2],y
+        pha
+        lda p0
+        clc
+        adc #6
+        sta p2
+        lda p0+2
+        sta p2+2
+        pla
+        jsr ba_move
+        lda f:ba_obj
+        sta p2
+        lda f:ba_obj+2
+        sta p2+2
+        ldy #8
+        lda p0
+        sta [p2],y
+        ldy #10
+        lda p0+2
+        sta [p2],y
+@x:     rts
+
+; Append A bytes from [p1] to the bytearray ba_obj (p1 may be its own:
+; the new data is made before they are read, and the old stays until the
+; next allocation).
+; Entry A16 I16; exit A16 I16. A, X, Y, p0, p1, p2 clobbered.
+ba_addbytes:
+        sta f:ba_t
+        lda p1
+        sta f:ba_src
+        lda p1+2
+        sta f:ba_src+2
+        lda f:ba_obj
+        sta p2
+        lda f:ba_obj+2
+        sta p2+2
+        ldy #4
+        lda [p2],y
+        clc
+        adc f:ba_t
+        bcc @fit
+        lda #$FFFF              ; (str_new's MemoryError)
+@fit:   jsr ba_reserve
+        lda f:ba_obj
+        sta p2
+        lda f:ba_obj+2
+        sta p2+2
+        jsr ba_bytes2
+        ldy #4
+        lda [p2],y
+        pha
+        clc
+        adc f:ba_t
+        sta [p2],y              ; the new length
+        pla
+        clc
+        adc p1
+        sta p2                  ; to its end,
+        lda p1+2
+        sta p2+2
+        lda f:ba_src
+        sta p1
+        lda f:ba_src+2
+        sta p1+2
+        lda f:ba_t
+        jmp ba_move
+
+; r0 = ba_obj.
+ba_r0obj:
+        lda f:ba_obj
+        sta r0
+        lda f:ba_obj+2
+        sta r0+2
+        rts
+
+; t0 <err_op> t1, t0 a bytearray (ts_binary's; bin_inpl for += and *=,
+; which change it in place): + a bytearray or str, * an int, < <= > >=
+; another bytearray. Carry set: r0 the result; carry clear: not one of
+; these, ts_binary's own error (or ==, its own).
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+ba_binary:
+        lda err_op
+        cmp #B_ADD
+        bne @nadd
+        brl @add
+@nadd:  cmp #B_MUL
+        bne @nmul
+        brl @mul
+@nmul:  cmp #B_LT
+        bcc @not
+        cmp #B_GE+1
+        bcs @not
+        jsr ba_t1               ; < <= > >=: another bytearray only
+        cmp #TY_BYTES
+        beq @cmp
+@not:   clc
+        rts
+@cmp:   lda t0                  ; m1 = t0's bytes, m0 its length
+        sta p2
+        lda t0+2
+        sta p2+2
+        jsr ba_bytes2
+        lda p1
+        sta m1
+        lda p1+2
+        sta m1+2
+        ldy #4
+        lda [p2],y
+        sta m0
+        lda t1                  ; p1 = t1's, m0+2 its length
+        sta p2
+        lda t1+2
+        sta p2+2
+        jsr ba_bytes2
+        ldy #4
+        lda [p2],y
+        sta m0+2
+        ldx #$0000              ; X: -1, 0, 1 as t0 is below, equal, above
+        ldy #$0000
+@c:     cpy m0
+        beq @len
+        cpy m0+2
+        beq @len
+        lda [m1],y
+        and #$00FF
+        sta f:ba_v
+        lda [p1],y
+        and #$00FF
+        cmp f:ba_v
+        bne @diff
+        iny
+        bra @c
+@diff:  bcc @above              ; t1's byte below t0's
+        dex
+        bra @op
+@above: inx
+        bra @op
+@len:   lda m0
+        cmp m0+2
+        beq @op
+        bcc @below
+        inx
+        bra @op
+@below: dex
+@op:    lda err_op              ; X against the operation
+        cmp #B_LT
+        bne @nlt
+        cpx #$FFFF
+        beq @t
+        bra @f
+@nlt:   cmp #B_LE
+        bne @nle
+        cpx #1
+        bne @t
+        bra @f
+@nle:   cmp #B_GT
+        bne @ge
+        cpx #1
+        beq @t
+        bra @f
+@ge:    cpx #$FFFF
+        bne @t
+@f:     lda #C_FALSE
+        bra @b
+@t:     lda #C_TRUE
+@b:     sta r0
+        stz r0+2
+        sec
+        rts
+@add:   lda t0                  ; + : t1's bytes (a bytearray or str)
+        pha
+        lda t0+2
+        pha
+        lda t1
+        sta t0
+        lda t1+2
+        sta t0+2
+        jsr ba_bytes
+        pla
+        sta t0+2
+        pla
+        sta t0
+        bcs @addok
+        ldx #ed_bacat & $FFFF   ; (err_b: t1)
+        jml ts_raise_fd_l
+@addok: lda f:bin_inpl
+        beq @cat
+        lda t0                  ; += : in place
+        sta f:ba_obj
+        lda t0+2
+        sta f:ba_obj+2
+        lda f:ba_len
+        jsr ba_addbytes
+        brl @self
+@cat:   lda f:ba_len            ; a new one: t0's, then t1's
+        sta f:ba_t
+        lda t0
+        sta p2
+        lda t0+2
+        sta p2+2
+        ldy #4
+        lda [p2],y
+        clc
+        adc f:ba_t
+        bcc @n
+        lda #$FFFF
+@n:     jsr ba_allocn         ; (no allocation after: its room is there)
+        lda f:ba_obj
+        sta p0
+        lda f:ba_obj+2
+        sta p0+2
+        ldy #4
+        lda #$0000
+        sta [p0],y              ; (filled from empty)
+        lda t0
+        sta p2
+        lda t0+2
+        sta p2+2
+        jsr ba_bytes2
+        ldy #4
+        lda [p2],y
+        jsr ba_addbytes
+        lda t0
+        pha
+        lda t0+2
+        pha
+        lda t1
+        sta t0
+        lda t1+2
+        sta t0+2
+        jsr ba_bytes
+        pla
+        sta t0+2
+        pla
+        sta t0
+        lda f:ba_len
+        jsr ba_addbytes
+        sec
+        brl ba_r0obj
+@mul:   lda t1                  ; * : an int (or bool) only
+        lsr a
+        bcs @mint
+        lda t1+2
+        bne @mbad
+        lda t1
+        cmp #C_TRUE
+        beq @mint
+        cmp #C_FALSE
+        beq @mint
+@mbad:  ldx #ed_bamul & $FFFF   ; (err_b: t1)
+        jml ts_raise_fd_l
+@mint:  lda t0
+        pha
+        lda t0+2
+        pha
+        lda t1
+        sta t0
+        lda t1+2
+        sta t0+2
+        jsl bi_int_l            ; m0 = n
+        pla
+        sta t0+2
+        pla
+        sta t0
+        lda m0+2
+        bpl @npos
+        stz m0                  ; negative: none
+        stz m0+2
+@npos:  lda t0                  ; m1 = the length; mp = how many in all
+        sta p2
+        lda t0+2
+        sta p2+2
+        ldy #4
+        lda [p2],y
+        sta f:ba_t
+        sta m1
+        stz m1+2
+        jsl umul32_l
+        lda mp+2
+        ora mp+4
+        ora mp+6
+        beq @tot
+        lda #$FFFF              ; (MemoryError)
+        sta mp
+@tot:   lda f:bin_inpl
+        bne @imul
+        lda mp                  ; a new one: the bytes once, then again
+        jsr ba_allocn           ; and again (an overlapping move)
+        lda f:ba_obj
+        sta p2
+        lda f:ba_obj+2
+        sta p2+2
+        jsr ba_rep
+        sec
+        brl ba_r0obj
+@imul:  lda t0                  ; *= : new data for it, the same way
+        sta f:ba_obj
+        lda t0+2
+        sta f:ba_obj+2
+        lda mp
+        sta f:ba_len
+        jsr ba_reserve
+        lda f:ba_obj
+        sta p2
+        lda f:ba_obj+2
+        sta p2+2
+        jsr ba_rep
+@self:  lda t0
+        sta r0
+        lda t0+2
+        sta r0+2
+        sec
+        rts
+
+; The bytearray p2 (its room ba_len at least) is t0's ba_t bytes repeated
+; to ba_len: t0's at its start (when it isn't t0), then one move that
+; overlaps itself, each byte copied from ba_t before it.
+; Entry A16 I16; exit A16 I16. A, X, Y, p1, p2 clobbered.
+ba_rep: ldy #4
+        lda f:ba_len
+        sta [p2],y
+        beq @x
+        lda f:ba_t
+        beq @x                  ; (nothing to repeat: room only)
+        lda p2+2
+        pha
+        lda p2
+        pha
+        jsr ba_bytes2           ; p1 = its bytes
+        lda p1
+        sta f:ba_src
+        lda p1+2
+        sta f:ba_src+2
+        lda t0
+        sta p2
+        lda t0+2
+        sta p2+2
+        jsr ba_bytes2           ; p1 = t0's bytes
+        pla
+        sta p2
+        pla
+        sta p2+2
+        lda f:ba_src+2
+        cmp p1+2
+        bne @copy
+        lda f:ba_src
+        cmp p1
+        beq @rep                ; (t0 itself: its bytes are there)
+@copy:  lda f:ba_src
+        sta p2
+        lda f:ba_src+2
+        sta p2+2
+        lda f:ba_t
+        jsr ba_move
+@rep:   lda f:ba_src            ; the rest, from ba_t bytes back
+        sta p1
+        clc
+        adc f:ba_t
+        sta p2
+        lda f:ba_src+2
+        sta p1+2
+        sta p2+2
+        lda f:ba_len
+        sec
+        sbc f:ba_t
+        jmp ba_move
+@x:     rts
+
+; A = the heap type of t1 ($FFFF: none).
+; Entry A16 I16; exit A16 I16. A, p2 clobbered.
+ba_t1:  lda t0
+        pha
+        lda t0+2
+        pha
+        lda t1
+        sta t0
+        lda t1+2
+        sta t0+2
+        jsr ba_type
+        tax
+        pla
+        sta t0+2
+        pla
+        sta t0
+        txa
+        rts
+
+; bytearray.append(x): one byte at its end.
+; Entry A16 I16 (bi_args: self, x); exit A16 I16, r0 None.
+ba_append:
+        jsl mt_one_l
+        ldy #4
+        lda [bi_args],y
+        sta t0
+        ldy #6
+        lda [bi_args],y
+        sta t0+2
+        jsr ba_byte
+        sta f:ba_v
+        jsr ba_self             ; ba_obj = self
+        lda #1
+        sta f:ba_t
+        jsr ba_selfend          ; room for one more; p2 = where it goes
+        lda f:ba_v
+        M8
+        sta [p2]
+        M16
+        brl ba_none
+
+; ba_obj = self (bi_args' first).
+; Entry A16 I16; exit A16 I16. A, Y clobbered.
+ba_self:
+        lda [bi_args]
+        sta f:ba_obj
+        ldy #2
+        lda [bi_args],y
+        sta f:ba_obj+2
+        rts
+
+; ba_obj gets room for ba_t more bytes, its length grows by them, and p2
+; = where they go.
+; Entry A16 I16; exit A16 I16. A, X, Y, p0, p1, p2 clobbered.
+ba_selfend:
+        lda f:ba_obj
+        sta p2
+        lda f:ba_obj+2
+        sta p2+2
+        ldy #4
+        lda [p2],y
+        clc
+        adc f:ba_t
+        bcc @fit
+        lda #$FFFF
+@fit:   jsr ba_reserve
+        lda f:ba_obj
+        sta p2
+        lda f:ba_obj+2
+        sta p2+2
+        jsr ba_bytes2
+        ldy #4
+        lda [p2],y
+        pha
+        clc
+        adc f:ba_t
+        sta [p2],y
+        pla
+        clc
+        adc p1
+        sta p2
+        lda p1+2
+        sta p2+2
+        rts
+
+; bytearray.extend(iterable): its bytes at the end (a bytearray's or
+; str's as they are; else ints, through ba_fromit); an int or another
+; immediate: CPython's TypeError.
+; Entry A16 I16 (bi_args: self, it); exit A16 I16, r0 None.
+ba_extend:
+        jsl mt_one_l
+        ldy #4
+        lda [bi_args],y
+        sta t0
+        ldy #6
+        lda [bi_args],y
+        sta t0+2
+        bne @heap
+        lda t0
+        sta err_a
+        stz err_a+2
+        ldx #ed_baext & $FFFF
+        jml ts_raise_fd_l
+@heap:  lda t0
+        lsr a
+        bcc @obj
+        sta err_a               ; (an int: its cell)
+        lda t0
+        sta err_a
+        lda t0+2
+        sta err_a+2
+        ldx #ed_baext & $FFFF
+        jml ts_raise_fd_l
+@obj:   jsr ba_bytes
+        bcs @have
+        jsr ba_fromit           ; ints: a bytearray of them (held)
+        jsr fd_hold
+        lda p0
+        sta t0
+        lda p0+2
+        sta t0+2
+        jsr ba_bytes
+        jsr ba_self
+        lda f:ba_len
+        jsr ba_addbytes
+        jsr fd_drop
+        brl ba_none
+@have:  jsr ba_self
+        lda f:ba_len
+        jsr ba_addbytes
+        brl ba_none
+
+; bytearray.pop(i=-1): byte i (an int), taken out.
+; Entry A16 I16 (bi_args: self[, i]); exit A16 I16, r0 the byte.
+ba_pop:
+        ldx #0
+        ldy #1
+        jsl mt_range_l
+        lda #$FFFF              ; i: -1 unless given
+        sta m0
+        sta m0+2
+        lda bi_argc
+        cmp #2
+        bcc @have
+        ldy #4
+        lda [bi_args],y
+        sta t0
+        ldy #6
+        lda [bi_args],y
+        sta t0+2
+        jsl bi_int_l
+@have:  jsr ba_self
+        lda f:ba_obj
+        sta p2
+        lda f:ba_obj+2
+        sta p2+2
+        ldy #4
+        lda [p2],y
+        bne @some
+        ldx #ed_bapope & $FFFF
+        jml ts_raise_fd_l
+@some:  lda m0+2                ; negative: from the end
+        bpl @pos
+        lda m0
+        clc
+        adc [p2],y
+        sta m0
+        lda m0+2
+        adc #0
+        sta m0+2
+@pos:   lda m0+2
+        bne @out
+        lda m0
+        cmp [p2],y
+        bcc @in
+@out:   ldx #ed_bapopi & $FFFF
+        jml ts_raise_fd_l
+@in:    jsr ba_bytes2
+        ldy m0
+        lda [p1],y
+        and #$00FF
+        sec
+        rol a
+        sta r0
+        stz r0+2
+        lda m0
+        jsr ba_remove
+        rts
+
+; bytearray.clear(): none left (the room stays).
+; Entry A16 I16 (bi_args: self); exit A16 I16, r0 None.
+ba_clear:
+        jsl mt_none_l
+        jsr ba_self
+        lda f:ba_obj
+        sta p2
+        lda f:ba_obj+2
+        sta p2+2
+        ldy #4
+        lda #$0000
+        sta [p2],y
+ba_none:
+        lda #C_NONE
+        sta r0
+        stz r0+2
+        rts
+
+; bytearray.copy(): a new one, the same bytes.
+; Entry A16 I16 (bi_args: self); exit A16 I16, r0 the copy.
+ba_copy:
+        jsl mt_none_l
+        lda [bi_args]
+        sta t0
+        ldy #2
+        lda [bi_args],y
+        sta t0+2
+        jsr ba_bytes            ; ba_len
+        lda f:ba_len
+        jsr ba_allocn
+        jsr ba_bytes0           ; (t0 again)
+        jsr ba_dst
+        lda f:ba_len
+        jsr ba_move
+        brl ba_r0obj
+
 ; Print repr(t0), t0 a bytearray: bytearray(b'...') as CPython writes
 ; one: "..." when it holds a ' and no ", a ' escaped either way, \t \n
 ; \r \\ and \xNN for the rest outside ' ' .. '~'.
@@ -821,3 +1731,11 @@ ed_baneg:  .byte "ValueError: negative count",0
 ed_baconv: .byte "TypeError: cannot convert '",2,"' object to bytearray",0
 ed_baenc:  .byte "TypeError: encoding without a string argument",0
 ed_babuf:  .byte "TypeError: a bytes-like object is required, not '",2,"'",0
+ed_basz:   .byte "ValueError: attempt to assign bytes of size ",5," to slice of size ",6,0
+ed_baxsz:  .byte "ValueError: attempt to assign bytes of size ",5," to extended slice of size ",6,0
+ed_badel:  .byte "ValueError: a bytearray's slice can't be deleted (that would change its size)",0
+ed_bacat:  .byte "TypeError: can't concat ",3," to bytearray",0
+ed_bamul:  .byte "TypeError: can't multiply sequence by non-int of type '",3,"'",0
+ed_baext:  .byte "TypeError: can't extend bytearray with ",2,0
+ed_bapope: .byte "IndexError: pop from empty bytearray",0
+ed_bapopi: .byte "IndexError: pop index out of range",0

@@ -126,6 +126,7 @@ ts_puts_fd:
 ; Entry A16 I16; exit A16 I16; as the routine each calls (but N and Z:
 ; only C and the registers carry a result across).
         LONG bi_int_l, bi_int
+        LONG sl_indices_l, sl_indices   ; (bytearray.s, $FD: graphics U3)
         LONG cl_reverse_l, cl_reverse
         LONG int_tag_l, int_tag
         LONG int_untag0_l, int_untag0

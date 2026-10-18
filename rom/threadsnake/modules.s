@@ -2930,6 +2930,11 @@ ig_textmode:
         THUNK bi_bin, nf_bin_l
         THUNK bi_oct, nf_oct_l
         THUNK bi_bytearray, ba_new_l    ; (bytearray.s, graphics U2)
+        THUNK bam_append, ba_append_l   ; (its methods: U3)
+        THUNK bam_extend, ba_extend_l
+        THUNK bam_pop, ba_pop_l
+        THUNK bam_clear, ba_clear_l
+        THUNK bam_copy, ba_copy_l
 ig_kwplay: .word MT_FIRST+J_V, MT_FIRST+J_LOOP, 0
 ig_kwnote: .word MT_FIRST+J_FRAMES, 0
 ig_kwstop: .word MT_FIRST+J_V, 0     ; stop's and playing's (#79)

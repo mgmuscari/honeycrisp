@@ -77,7 +77,15 @@ and `tests/threadsnake/percent_c_dev.py`.
   `bytearray('hi')` takes its bytes with no encoding (CPython:
   `TypeError: string argument without an encoding`; an encoding, as in
   `bytearray('hi', 'ascii')`, is taken and not read), and a str is a run
-  of bytes to `in` (CPython: `TypeError: a bytes-like object is required`).
+  of bytes to `in`, to `+` and to slice assignment (CPython: TypeError).
+- A slice never changes a bytearray's size (Maddy, 2026-10-18: a
+  framebuffer never moves): assigning a different number of bytes to a
+  slice is `ValueError: attempt to assign bytes of size 3 to slice of size
+  2`, and deleting a non-empty slice is `ValueError` too (CPython resizes
+  for both). `append`, `extend`, `pop`, `del b[i]`, `+=` and `*=` do
+  change it, as CPython's.
+- Methods: `append`, `extend`, `pop`, `clear` and `copy` only (no
+  `insert`, `remove`, `find`, `hex`, `decode` ...: AttributeError).
 - At most 65,516 bytes (one heap bank, as a str): past that,
   `MemoryError`.
 

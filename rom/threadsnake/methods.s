@@ -114,6 +114,7 @@ MR_SET     = 4
 MR_FROZENSET = 5
 MR_RANGE   = 6
 MR_GEN     = 7
+MR_BYTES   = 8              ; (graphics U3: bytearray.s)
 MK_KW      = $80            ; (mt_tab: the method takes keyword arguments)
 MK_GEN     = $40            ; (mt_tab: it takes iterables; a generator among
                             ; them sends the call to prelude.s's <via>)
@@ -123,18 +124,21 @@ MK_ROW     = $3F
 mr_names: .word ty_list & $FFFF, ty_tuple & $FFFF, ty_str & $FFFF
         .word ty_dict & $FFFF, ty_set & $FFFF, ty_frozenset & $FFFF
         .word ty_range & $FFFF, ty_generator & $FFFF
+        .word ty_bytes & $FFFF
         .assert * - mr_names = MR_ROWS * 2, "a method row without a name"
 ; Per builtin: the row of the type it is, or $FF (str.lower, dict.get).
 bi_mrow: .byte $FF, $FF, MR_STR, $FF, $FF, $FF, $FF, MR_RANGE, MR_LIST
         .byte MR_TUPLE, $FF, MR_DICT, MR_SET, MR_FROZENSET
-        .res BI_END - 14, $FF
+        .res BI_BYTEARRAY - 14, $FF
+        .byte MR_BYTES
+        .res BI_END - BI_BYTEARRAY - 1, $FF
         .assert * - bi_mrow = BI_END, "a builtin without its method row"
 
 ; Per heap type: its row, or $FF.
 ty_mrow: .byte $FF, MR_STR, $FF, $FF, $FF, MR_RANGE, $FF, MR_LIST, $FF
         .byte MR_TUPLE, $FF, MR_DICT, MR_SET, MR_FROZENSET, $FF, $FF, $FF, $FF
         .byte MR_GEN, $FF, $FF, $FF, $FF, $FF, $FF
-        .byte $FF               ; TY_BYTES (its methods: U3)
+        .byte MR_BYTES          ; TY_BYTES
         .assert * - ty_mrow = TY_N, "a heap type without a method row"
 
 ; The methods: type row (| MK_KW), name j, routine.
@@ -308,6 +312,16 @@ mt_tab: .byte MR_LIST, J_APPEND
         .word gmv_throw & $FFFF
         .byte MR_STR|MK_KW, J_FORMAT
         .word sxv_format & $FFFF
+        .byte MR_BYTES, J_APPEND        ; (graphics U3: bytearray.s, by
+        .word bam_append & $FFFF        ; modules.s's THUNKs)
+        .byte MR_BYTES|MK_GEN, J_EXTEND
+        .word bam_extend & $FFFF
+        .byte MR_BYTES, J_POP
+        .word bam_pop & $FFFF
+        .byte MR_BYTES, J_CLEAR
+        .word bam_clear & $FFFF
+        .byte MR_BYTES, J_COPY
+        .word bam_copy & $FFFF
 mt_tab_end:
 MT_K       = (mt_tab_end - mt_tab) / 4
         .assert C_METHOD + 4*MT_K <= C_TYPEX, "a method's cell among the types' (#7)"
@@ -353,8 +367,8 @@ mt_init:
 
 ; Where each row starts in mt_grid: row * MT_NAMES.
 mr_base: .word 0, MT_NAMES, 2*MT_NAMES, 3*MT_NAMES, 4*MT_NAMES, 5*MT_NAMES
-        .word 6*MT_NAMES, 7*MT_NAMES
-        .assert MR_ROWS = 8, "mr_base has a word per row"
+        .word 6*MT_NAMES, 7*MT_NAMES, 8*MT_NAMES
+        .assert MR_ROWS = 9, "mr_base has a word per row"
 
 ; A = entry k's routine; X = its row byte (row | MK_KW). k in A.
 ; Entry A16 I16; exit A16 I16. Y clobbered.
