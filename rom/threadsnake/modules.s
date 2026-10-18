@@ -399,13 +399,20 @@ gll_line:
         asl a
         asl a
         tax
-        .assert GLL_SIZE = 16, "gll_line's arithmetic"
+        .assert GLL_SIZE = 16, "gll_line's (and gll_get's) arithmetic"
         rts
 
 ; Carry set when (err_name, t3)'s line is good: p2 = where its value is.
 ; Entry A16 I16; exit A16 I16. A, X clobbered.
 gll_get:
-        jsr gll_line
+        lda err_name            ; (gll_line, inline: every attribute
+        eor t3                  ; call's path)
+        and #GLL_N-1
+        asl a
+        asl a
+        asl a
+        asl a
+        tax
         lda f:gll+GL_NAME,x
         cmp err_name
         bne @no

@@ -449,15 +449,63 @@ op_load_method:
         ldy #1
         lda [vm_ip],y
         sta err_name
-        jsr ts_type
+        lda t0+2                ; (ts_type, inline: a heap object's type)
+        beq @nmod
+        lda t0
+        bit #$0003
+        bne @nmod
+        lda [t0]
+        and #$00FF
         cmp #TY_MODULE
         bne @nmod
-        lda t0
+        ldy #MO_DICT            ; its dict's line (mo_getattr's first
+        lda [t0],y              ; step, inline): its value, or a miss
+        sta t3
+        iny
+        iny
+        lda [t0],y
+        sta t3+2
+        jsr gll_get
+        bcc @mmiss
+        lda p2+2
+        cmp #^gll               ; (a builtin's line: no attribute)
+        beq @mmiss
+        lda [p2]
+        sta r0
+        ldy #2
+        lda [p2],y
+        sta r0+2
+        bra @mput
+@mmiss: lda t0
         sta err_a
         lda t0+2
         sta err_a+2
         jsr mo_getattr
-        bra @d2
+@mput:  lda vm_sp               ; [x] -> [f 0]: f over x, a 0 on top
+        sec
+        sbc #4
+        sta p2
+        lda vm_sp+2
+        sta p2+2
+        lda r0
+        sta [p2]
+        ldy #2
+        lda r0+2
+        sta [p2],y
+        lda #$0000
+        ldy #4
+        sta [p2],y
+        ldy #6
+        sta [p2],y
+        lda vm_sp
+        clc
+        adc #4
+        sta vm_sp
+        lda vm_ip
+        clc
+        adc #3
+        sta vm_ip
+        jmp vm_next
 @nmod:  lda err_name              ; (mt_find's A)
         jsr mt_find
         beq @data
@@ -1275,7 +1323,7 @@ mc_self:
         ldy #1
         lda [vm_ip],y
         and #$00FF
-        pha                     ; the values
+        sta t2                  ; the values
         inc a                   ; p2 = the self slot
         asl a
         asl a
@@ -1291,34 +1339,35 @@ mc_self:
         bne @self
         lda #$0001              ; (no method's record can run it again:
         sta f:mc_null           ; dunders.s dn_redirect, #51.2)
-        ldy #4                  ; none: the values move down over it
-@mv:    tya
+        ldx t2                  ; none: the values move down over it, a
+        beq @moved              ; cell a pass from p1 = the first to p2
+                                ; (U1-B: ~40 cycles a cell, not ~100)
+        lda p2
         clc
-        adc p2
-        cmp vm_sp
-        beq @moved
-        lda [p2],y
-        dey
-        dey
-        dey
-        dey
+        adc #4
+        sta p1
+        lda p2+2
+        sta p1+2
+        ldy #0
+@mv:    lda [p1],y
         sta [p2],y
         iny
         iny
+        lda [p1],y
+        sta [p2],y
         iny
         iny
-        iny
-        iny
-        bra @mv
+        dex
+        bne @mv
 @moved: lda vm_sp
         sec
         sbc #4
         sta vm_sp
-        pla
+        lda t2
         bra @go
 @self:  lda #$0000
         sta f:mc_null
-        pla
+        lda t2
         inc a
 @go:    sec
         sbc f:bi_kwc
