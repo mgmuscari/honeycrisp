@@ -654,8 +654,15 @@ exception classes, as CPython's; but changing it changes no lookup
 (the builtins are a rule on the name, not this dict). `help(x)` prints
 two lines, not pydoc's page: CPython's first line (`Help on function f
 in module __main__:`), then the call's shape, its defaults by `repr()`
-(a builtin's arguments aren't known: `len(...)`), and the docstring's
-first line after ` -- `; a keyword-only parameter's default isn't shown.
+and the docstring's first line after ` -- `; a keyword-only parameter's
+default isn't shown. A builtin's second line is its signature and one
+line on what it does, from a table in ROM (`len(obj, /) -- the number of
+items in a container`, `palette(n, i, rgb) -- set palette n's colour i to
+$0RGB (0-$FFF)`): CPython's inspect style, or its docstring's for a
+builtin with two forms (`range(stop), range(start, stop[, step])`), with
+Threadsnake's own parameters (`print` has no `file=`); a builtin class's
+(`help(str)`, `help(5)`) is the same line. An iigs function's first line
+names module `iigs`, as CPython's would for a module's function.
 `help()` alone prints one line and starts no interactive help. Pinned
 by `tests/threadsnake/intro_help_dev.py` (and, matching CPython,
 `tests/threadsnake/intro_dir.py`, `tests/threadsnake/libs/intro_module`).

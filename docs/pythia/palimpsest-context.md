@@ -54,7 +54,7 @@ TimeoutError, SystemError, GeneratorExit, FileNotFoundError, ImportError, Module
 Builtins: print, len, str, int, bool, repr, ord, chr, id, hash, abs, min, max, sum, any, all, range, list,
 tuple, dict, set, frozenset, slice, sorted, reversed, enumerate, zip, map, filter, iter, next, type,
 isinstance, issubclass, object, getattr, hasattr, setattr, delattr, vars, callable, super, staticmethod, classmethod, property, open, exec, eval, compile, breakpoint (in code your exec runs, it pauses there for you).
-Introspection: dir(), dir(x) (CPython's names but its objects' dunders), locals(), vars(__builtins__), help(x) (two lines: the kind, the arguments, the docstring's first line).
+Introspection: dir(), dir(x) (CPython's names but its objects' dunders), locals(), vars(__builtins__), help(x) (two lines: the kind, then the signature and what it does).
 Methods: str: split rsplit join strip lstrip rstrip startswith endswith find rfind index rindex count
 replace upper lower capitalize title isdigit isalpha isspace isalnum isupper islower splitlines
 partition rpartition zfill ljust rjust center. list: append extend insert pop remove index count reverse

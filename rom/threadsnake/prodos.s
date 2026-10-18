@@ -1760,7 +1760,9 @@ gl_save:
 ; and a builtin value's methods and attributes, found by hasattr from
 ; mt_names' (rom.rs checks this list is theirs); never a <name>. help(x):
 ; CPython's first line, then the call's shape (<sig>) and the docstring's
-; first line (a deviation: no pydoc).
+; first line (a deviation: no pydoc); a builtin's, its help line (<sig>:
+; helptext.s), an iigs function's first line naming iigs, the module
+; sys.modules has it in.
 gl_intro:
         .byte "def <intro>(a):",10
         .byte "\tm, x = a",10
@@ -1814,6 +1816,9 @@ gl_intro:
         .byte "\t\t\to.append('**' + nm[-1])",10
         .byte "\t\treturn '(' + ', '.join(o[s:]) + ')'",10
         .byte "\tdef cs(c):",10
+        .byte "\t\tg = <sig>(c)",10
+        .byte "\t\tif g:",10
+        .byte "\t\t\treturn g",10
         .byte "\t\ti = getattr(c, '__init__', None)",10
         .byte "\t\tif type(i).__name__ == 'function':",10
         .byte "\t\t\treturn c.__name__ + sg(i, 1)",10
@@ -1835,8 +1840,9 @@ gl_intro:
         .byte "\t\th = 'method %s in module %s' % (n, f.__globals__.get('__name__'))",10
         .byte "\t\ts = n + sg(f, 1)",10
         .byte "\telif t == 'builtin_function_or_method':",10
-        .byte "\t\th = 'built-in function %s in module builtins' % n if n else 'built-in method'",10
-        .byte "\t\ts = (n or '') + '(...)'",10
+        .byte "\t\tu = 'iigs' if n and getattr(<sysmods>().get('iigs'), n, None) is x else 'builtins'",10
+        .byte "\t\th = 'built-in function %s in module %s' % (n, u) if n else 'built-in method'",10
+        .byte "\t\ts = <sig>(x) or (n or '') + '(...)'",10
         .byte "\telse:",10
         .byte "\t\tc = type(x)",10
         .byte "\t\tu = getattr(c, '__module__', None)",10

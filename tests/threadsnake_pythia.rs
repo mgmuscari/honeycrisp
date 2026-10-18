@@ -2207,7 +2207,7 @@ fn an_agent_looks_around_and_saves_a_program_it_wrote() {
     r.insert_disk(&img).unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let script = Script { out: [exec("print('len' in dir(__builtins__), 'k' in dir())"), exec("k = 1\nprint('k' in dir(), len(dir(__builtins__)) > 90)"),
-        exec("help(len)"), exec("src = 'def twice(n):\\n    return n * 2\\n'\nsave('mine', src)"), exec("import mine\nprint(mine.twice(21))")]
+        exec("import iigs\nhelp(iigs.note)"), exec("src = 'def twice(n):\\n    return n * 2\\n'\nsave('mine', src)"), exec("import mine\nprint(mine.twice(21))")]
         .into_iter().map(Event::Propose).collect(), answer: b"".to_vec(), seen: seen.clone() };
     r.m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(script))));
     r.type_line("pythia().serve()");
@@ -2217,7 +2217,7 @@ fn an_agent_looks_around_and_saves_a_program_it_wrote() {
     let out = |seq: u16| { let e = er(seq); assert_eq!(e.error, b"", "{seq}: {e:?}"); String::from_utf8(e.output).unwrap() };
     assert_eq!(out(1), "True False\n");
     assert_eq!(out(2), "True True\n");
-    assert_eq!(out(3), "Help on built-in function len in module builtins:\nlen(...)\n");
+    assert_eq!(out(3), "Help on built-in function note in module iigs:\nnote(v, pitch, frames=60) -- sound voice v at pitch (centi-Hz) for frames\n");
     assert_eq!(out(4), "");
     assert_eq!(out(5), "42\n");
     let now = r.m.sys.iwm.disks[0].as_ref().unwrap().to_image();

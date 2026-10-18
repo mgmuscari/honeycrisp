@@ -2680,14 +2680,29 @@ in_load:
 
 ; <sig>(f): None, or for a Python function (positional, keyword-only,
 ; flags (CF_VARARGS, CF_VARKW), positional-only, defaults (a tuple, or
-; None), then its parameters' names), for help().
+; None), then its parameters' names), for help(); for a builtin, its
+; help line (helptext.s hl_text: a str), or None for a hidden one.
 bi_sig:
         ldx #1
         ldy #1
         jsl bi_nargs_l
         jsr sg_code
         bcs @fn
-        lda #C_NONE
+        lda t0+2                ; (sg_code's t0: the argument)
+        bne @none
+        lda t0
+        bit #$0003
+        bne @none
+        sec
+        sbc #C_BUILTIN
+        bcc @none
+        cmp #BI_END*4
+        bcs @none
+        lsr a
+        lsr a
+        jsl hl_doc_l
+        rts
+@none:  lda #C_NONE
         sta r0
         stz r0+2
         rts
