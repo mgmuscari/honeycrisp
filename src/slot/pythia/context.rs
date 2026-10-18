@@ -101,4 +101,11 @@ mod tests {
         assert!(!PALIMPSEST.contains("monitor()"));
         for note in [IIGS, APPLESOFT] { assert!(note.len() < 1000, "{note}"); }
     }
+
+    #[test]
+    fn the_reference_says_threadsnake_writes_prodos_disks() {
+        // Stale since T7b: "no ProDOS, no disk writes".
+        assert!(!PALIMPSEST.contains("no disk writes"), "{PALIMPSEST}");
+        assert!(PALIMPSEST.contains("no ProDOS 8; Threadsnake reads and writes ProDOS disks itself (open, save)"), "{PALIMPSEST}");
+    }
 }

@@ -23,7 +23,7 @@ use crate::agent_panel::Kind;
 use crate::pythia_host::Target;
 
 use super::backend::{Backend, Event, Request};
-use super::machine::{model_text, Config, Env, Machine, Trace, Verdict};
+use super::machine::{model_text, Config, Env, Machine, Trace, Verdict, NO_VERDICT};
 use super::profile::{run_target, session_end, target_name};
 use super::trajectory::Recorder;
 use super::wire::{add_reasoning, chat_bytes, request_body, sse_line, summary_body, summary_of, Frame, Params, SessionEnd, SseLine};
@@ -53,7 +53,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { model: String::new(), params: Params::default(), reasoning: String::new(), max_steps: 40, user: String::new(), target: Target::Palimpsest, vision: true }
+        Settings { model: String::new(), params: Params::default(), reasoning: String::new(), max_steps: super::machine::DEFAULT_STEPS, user: String::new(), target: Target::Palimpsest, vision: true }
     }
 }
 
@@ -105,6 +105,8 @@ struct Shared {
     end: Option<SessionEnd>,
     frames: u64,
     wall_secs: u64,
+    /// Source memory (`Env::definitions`): for the machine's life.
+    defs: Vec<(String, String)>,
     // The model.
     call: Option<Call>,
     next_call: u64,
@@ -187,13 +189,15 @@ impl Backend for LinkBackend {
         self.0.with(|s| s.pause = p.cloned());
     }
 
-    /// Cancel the job in flight and move to a new generation.
+    /// Cancel the job in flight and move to a new generation. The machine
+    /// starts over: the agent's definitions went with its globals.
     fn reset(&mut self) {
         self.0.with(|s| {
             s.cancelled_through = s.generation;
             s.generation += 1;
             s.out.clear();
             s.job = None;
+            s.defs.clear();
         });
     }
 }
@@ -344,6 +348,10 @@ struct WebEnv {
     settings: Settings,
     generation: u64,
     log: Recorder,
+    /// Verdicts still owed to proposals whose wait gave up: each is dropped
+    /// when it comes, so it can't pass for a later proposal's (the
+    /// driver answers in order).
+    late: usize,
 }
 
 impl WebEnv {
@@ -400,9 +408,16 @@ impl Env for WebEnv {
         self.emit(Event::Propose(a));
         let until = self.frames() + VERDICT_FRAMES;
         loop {
-            if let Some(v) = self.link.with(|s| s.results.pop_front()) { return Ok(v); }
+            if let Some(v) = self.link.with(|s| s.results.pop_front()) {
+                // A verdict that came after its wait gave up: not this one's.
+                if self.late > 0 { self.late -= 1; continue; }
+                return Ok(v);
+            }
             if self.cancelled() { return Err("cancelled".into()); }
-            if self.frames() >= until { return Err("no verdict from the driver".into()); }
+            if self.frames() >= until {
+                self.late += 1;
+                return Err(NO_VERDICT.into());
+            }
             next_poll().await;
         }
     }
@@ -444,6 +459,14 @@ impl Env for WebEnv {
         self.link.with(|s| s.pause.clone())
     }
 
+    fn define(&mut self, name: &str, source: &str) {
+        self.link.with(|s| super::machine::define_in(&mut s.defs, name, source));
+    }
+
+    fn definitions(&self) -> Vec<(String, String)> {
+        self.link.with(|s| s.defs.clone())
+    }
+
     fn trace(&mut self, t: Trace) {
         self.log.record(&t);
         let lines = self.log.take_lines();
@@ -454,7 +477,7 @@ impl Env for WebEnv {
 fn env_for(link: Link, settings: Settings, generation: u64) -> WebEnv {
     let clock = link.clone();
     let log = Recorder::in_memory(&settings.model, target_name(settings.target), "web", move || clock.with(|s| s.wall_secs));
-    WebEnv { link, settings, generation, log }
+    WebEnv { link, settings, generation, log, late: 0 }
 }
 
 /// AGENT: the machine on the target's profile, as `http::agent` runs it.
@@ -573,6 +596,29 @@ mod tests {
     }
 
     #[test]
+    fn an_uncaught_error_on_the_rom_comes_back_with_its_frames_and_no_pause() {
+        // Maddy, 2026-10-18 (errors don't pause), end to end on Palimpsest's
+        // own driver: frames read, unwound, and the next exec just runs.
+        let (mut m, mut d, mut w) = palimpsest("divide");
+        let mut page = Page::new(&[
+            reply("exec", &["def f(x):", "    y = 'why'", "    return 1 // x", "print('a')", "f(0)"]),
+            reply("exec", &["print(6*7)"]),
+            reply("done", &["It divided by zero."]),
+        ]);
+        let end = run(&mut m, &mut d, &mut w, &mut page, |_, _| false);
+        assert_eq!(end, Some(SessionEnd::Done("It divided by zero.".into())));
+        let p = page.asked[1]["messages"][1]["content"].as_str().unwrap();
+        assert!(p.contains("exec \"def f(x):\" (+4 lines): printed \"a\\x0A\"; raised ZeroDivisionError: \
+integer division or modulo by zero\n  traceback, innermost first:\n  in f, line 3: x: int = \"0\", y: str = \"'why'\"\n  \
+in <module>, line 5"), "{p}");
+        assert!(!p.contains("Paused:"), "{p}");
+        // f's def ran before the error (line 5): source memory has it.
+        assert!(p.contains("YOUR DEFINITIONS (from your execs, the latest of each; do \"source\" shows them):\n  f(x): 3 lines\n"), "{p}");
+        let p = page.asked[2]["messages"][1]["content"].as_str().unwrap();
+        assert!(p.contains(r#"exec "print(6*7)": printed "42\x0A""#), "{p}");
+    }
+
+    #[test]
     fn a_kill_during_a_model_call_ends_the_run_at_once_and_the_call_dead() {
         let (mut m, mut d, mut w) = palimpsest("print 6 times 7");
         let mut page = Page::new(&[reply("exec", &["print(6*7)"])]);
@@ -624,6 +670,44 @@ mod tests {
         d.poll();
         assert_eq!(backend.poll(), None, "nothing crosses a reset");
         assert!(!d.running());
+    }
+
+    #[test]
+    fn definitions_outlive_a_run_and_a_reset_forgets_them() {
+        let (mut backend, d) = link(Settings::default());
+        let mut env = env_for(d.link.clone(), Settings::default(), 1);
+        env.define("f", "def f(): pass");
+        env.define("g", "def g(): pass");
+        env.define("f", "def f(x): pass");
+        let next = env_for(d.link.clone(), Settings::default(), 2);
+        assert_eq!(next.definitions(), [("g".to_string(), "def g(): pass".to_string()), ("f".to_string(), "def f(x): pass".to_string())]);
+        backend.reset();
+        assert!(next.definitions().is_empty(), "the machine reset: its globals are gone, and so are these");
+    }
+
+    #[test]
+    fn a_run_takes_80_steps_unless_told_otherwise() {
+        assert_eq!(Settings::default().max_steps, 80);
+        assert_eq!(super::super::machine::DEFAULT_STEPS, 80, "the desktop's --agent-steps too");
+    }
+
+    #[test]
+    fn a_verdict_that_comes_late_is_dropped_not_taken_for_the_next() {
+        let (_backend, d) = link(Settings::default());
+        let mut env = env_for(d.link.clone(), Settings::default(), 1);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        {
+            let mut p = std::pin::pin!(env.propose(crate::slot::pythia::Action::State));
+            let r = loop {
+                if let std::task::Poll::Ready(r) = p.as_mut().poll(&mut cx) { break r; }
+                d.link.with(|s| s.frames += 1);
+            };
+            assert_eq!(r, Err(NO_VERDICT.into()), "60 s of frames and no answer");
+        }
+        // The late one comes, then the next proposal's own.
+        d.link.with(|s| { s.results.push_back((0, 0, b"late".to_vec())); s.results.push_back((0, 0, b"own".to_vec())); });
+        let mut p = std::pin::pin!(env.propose(crate::slot::pythia::Action::State));
+        assert_eq!(p.as_mut().poll(&mut cx), std::task::Poll::Ready(Ok((0, 0, b"own".to_vec()))));
     }
 
     #[test]

@@ -323,7 +323,7 @@ impl Emulator {
         let params = Params::parse(&text("temperature"), &text("top_p"), &text("max_tokens"), &text("seed"))?;
         let settings = Settings {
             model: text("model"), params, reasoning: text("reasoning"), user: text("user"),
-            max_steps: c["max_steps"].as_u64().unwrap_or(40).clamp(1, 5000) as usize, target, vision: true,
+            max_steps: c["max_steps"].as_u64().unwrap_or(honeycrisp::slot::pythia::machine::DEFAULT_STEPS as u64).clamp(1, 5000) as usize, target, vision: true,
         };
         if settings.model.trim().is_empty() { return Err("No model: name one in Pythia Settings.".into()); }
         self.pythia.as_mut().expect("checked").configure(settings);

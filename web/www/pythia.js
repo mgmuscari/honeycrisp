@@ -15,7 +15,7 @@ export const OPENROUTER = { url: "https://openrouter.ai/api/v1", model: "deepsee
  *  the other parameters the provider's own. */
 export function defaultSettings() {
   return {
-    preset: "openrouter", endpoint: OPENROUTER.url, model: OPENROUTER.model, reasoning: "", maxSteps: 40, user: "",
+    preset: "openrouter", endpoint: OPENROUTER.url, model: OPENROUTER.model, reasoning: "", maxSteps: 80, user: "",
     params: {
       temperature: { on: false, value: "0.7" }, top_p: { on: false, value: "0.9" },
       max_tokens: { on: true, value: "16000" }, seed: { on: false, value: "0" },
@@ -36,19 +36,32 @@ export function savable(s) {
   return out;
 }
 
+/** The settings' format: 2 from 0.2.4. Before it, a value equal to that
+ *  version's default (40 steps, 4000 tokens) was the default, not a choice,
+ *  and moves to today's. */
+const SETTINGS_VERSION = 2;
+
 export function loadSettings(storage = globalThis.localStorage) {
-  try { return savable(JSON.parse(storage.getItem(SETTINGS_STORE)) ?? {}); } catch { return defaultSettings(); }
+  try {
+    const raw = JSON.parse(storage.getItem(SETTINGS_STORE)) ?? {};
+    const s = savable(raw);
+    if (raw.v !== SETTINGS_VERSION && Object.keys(raw).length) {
+      if (Number(s.maxSteps) === 40) s.maxSteps = defaultSettings().maxSteps;
+      if (s.params.max_tokens.value === "4000") s.params.max_tokens.value = defaultSettings().params.max_tokens.value;
+    }
+    return s;
+  } catch { return defaultSettings(); }
 }
 
 export function saveSettings(s, storage = globalThis.localStorage) {
-  storage.setItem(SETTINGS_STORE, JSON.stringify(savable(s)));
+  storage.setItem(SETTINGS_STORE, JSON.stringify({ ...savable(s), v: SETTINGS_VERSION }));
 }
 
 /** The settings as the core's agent_start takes them: the parameters as
  *  text, "" for one left to the provider. */
 export function coreConfig(s) {
   const p = (k) => (s.params[k].on ? String(s.params[k].value).trim() : "");
-  return JSON.stringify({ model: s.model.trim(), reasoning: s.reasoning, user: s.user.trim(), max_steps: Number(s.maxSteps) || 40,
+  return JSON.stringify({ model: s.model.trim(), reasoning: s.reasoning, user: s.user.trim(), max_steps: Number(s.maxSteps) || 80,
     temperature: p("temperature"), top_p: p("top_p"), max_tokens: p("max_tokens"), seed: p("seed") });
 }
 

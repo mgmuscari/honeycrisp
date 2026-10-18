@@ -674,9 +674,9 @@ py_result:
         inc m0
         dex
         bra @rc
-@nor:   lda #0
-        bra @none
-        jsr pr_word
+@nor:   lda #0                  ; no repr: its length 0, then the error's
+        jsr pr_word             ; (str_new_l doesn't clear: unwritten, it
+        bra @whole              ; was whatever the heap had there)
 @err:   phy
         ldy #4                  ; cut?
         lda [t0],y
@@ -693,7 +693,7 @@ py_result:
         iny
         iny
 @whole: lda #0                  ; no error
-@none:  jsr pr_word
+        jsr pr_word
         jsr fc_drop
         jmp fc_p0_r0
 
@@ -848,9 +848,9 @@ py_wait:
         beq @got
         phx
         ldx m0
-        lda f:PY_MBOX,x
-        plx
-        M8
+        M8                      ; (a byte: a word's read of a full page's
+        lda f:PY_MBOX,x         ; last byte would touch $CFFF, releasing
+        plx                     ; the window before the header is read)
         sta [p0],y
         M16
         iny

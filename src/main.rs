@@ -46,7 +46,7 @@ const USAGE: &str = "usage: honeycrisp [--rom FILE] [--disk FILE] [--disk2 FILE]
   --agent GOAL      boot ROM 01 to Applesoft and let the agent pursue GOAL
                     (implies --pythia; Http backend via PYTHIA_URL/_MODEL/
                     _MAX_TOKENS/_API_KEY/_REASONING; CAP_INPUT granted at start = code-equivalent)
-  --agent-steps N   agent step cap (default 40)
+  --agent-steps N   agent step cap (default 80)
   --agent-temperature X  sampling temperature, 0-2 (default: the provider's)
   --agent-top-p X   nucleus sampling, 0-1 (default: the provider's)
   --agent-max-tokens N  tokens per model call (default 16000, or
@@ -147,7 +147,7 @@ fn agent_params(flags: [Option<&str>; 4], env_max: Option<&str>) -> Result<honey
 }
 
 fn parse_args() -> Result<Args, String> {
-    let mut a = Args { rom: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None, writeback: false, joystick: false, pythia: false, agent: None, agent_steps: 40, agent_dma: false, agent_revise: false, agent_keyboard: false, agent_palimpsest: false, agent_debug: false, agent_notes: None, agent_user: None, agent_log: None, agent_params: Default::default(), crt: Default::default(), crt_age: Default::default(), crt_faults: Vec::new(), audio_faults: Vec::new(), board: None, fullscreen: false, self_test: false, adb_rom: None };
+    let mut a = Args { rom: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None, writeback: false, joystick: false, pythia: false, agent: None, agent_steps: honeycrisp::slot::pythia::machine::DEFAULT_STEPS, agent_dma: false, agent_revise: false, agent_keyboard: false, agent_palimpsest: false, agent_debug: false, agent_notes: None, agent_user: None, agent_log: None, agent_params: Default::default(), crt: Default::default(), crt_age: Default::default(), crt_faults: Vec::new(), audio_faults: Vec::new(), board: None, fullscreen: false, self_test: false, adb_rom: None };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         let mut val = || it.next().ok_or(format!("{arg} needs a value"));

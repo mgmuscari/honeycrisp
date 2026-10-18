@@ -108,6 +108,8 @@ test("the core gets the parameters as text, off ones empty", () => {
     params: { temperature: { on: true, value: "0.3" }, top_p: { on: false, value: "0.9" }, max_tokens: { on: true, value: "4000" }, seed: { on: false, value: "7" } } };
   assert.deepEqual(JSON.parse(P.coreConfig(s)), { model: "m", reasoning: "low", user: "Ada", max_steps: 12, temperature: "0.3", top_p: "", max_tokens: "4000", seed: "" });
   const d = P.defaultSettings();
+  assert.equal(d.maxSteps, 80, "80 steps by default");
+  assert.equal(JSON.parse(P.coreConfig({ ...s, maxSteps: "" })).max_steps, 80, "and when the field is empty");
   assert.equal(d.params.max_tokens.on, true, "max_tokens 16000 by default (4000 cut reasoning models short)");
   assert.equal(d.params.max_tokens.value, "16000");
   assert.ok(!d.params.temperature.on && !d.params.top_p.on && !d.params.seed.on, "the rest: the provider's");
@@ -201,4 +203,17 @@ test("a change of endpoint origin is told apart from an edit within one", () => 
   assert.equal(P.sameOrigin("https://openrouter.ai/api/v1", "https://openrouter.ai/api/v2"), true);
   assert.equal(P.sameOrigin("https://openrouter.ai/api/v1", "http://127.0.0.1:9/v1"), false);
   assert.equal(P.sameOrigin("https://openrouter.ai/api/v1", "not a url"), false);
+});
+
+test("settings saved before 0.2.4 move off the old defaults (40 steps, 4000 tokens); a choice stays", () => {
+  const store = new Map(); const st = { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) };
+  store.set(P.SETTINGS_STORE, JSON.stringify({ maxSteps: 40, params: { max_tokens: { on: true, value: "4000" } } }));
+  let s = P.loadSettings(st);
+  assert.equal(s.maxSteps, 80); assert.equal(s.params.max_tokens.value, "16000");
+  store.set(P.SETTINGS_STORE, JSON.stringify({ maxSteps: 25, params: { max_tokens: { on: true, value: "3000" } } }));
+  s = P.loadSettings(st);
+  assert.equal(s.maxSteps, 25); assert.equal(s.params.max_tokens.value, "3000");
+  // Saved from 0.2.4 on, 40 is a choice.
+  P.saveSettings({ ...P.defaultSettings(), maxSteps: 40 }, st);
+  assert.equal(P.loadSettings(st).maxSteps, 40);
 });

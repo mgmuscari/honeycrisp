@@ -16,7 +16,7 @@ use super::backend::{Backend, Event, Request};
 use crate::slot::vmode;
 use super::wire::*;
 pub use super::wire::{Interjections, Params, Pointer, SessionEnd, TakeOver, PICTURE_X, PICTURE_Y, SHOT_H, SHOT_W};
-use super::machine::{block_once, Config, Env, Machine, Verdict};
+use super::machine::{block_once, Config, Env, Machine, Verdict, NO_VERDICT};
 use super::profile::{run_target, session_end, target_name};
 use crate::pythia_host::Target;
 #[cfg(test)]
@@ -92,6 +92,8 @@ struct Shared {
     said: Interjections,
     /// The user's take-over (P7).
     take_over: TakeOver,
+    /// Source memory (`Env::definitions`): for the machine's life.
+    defs: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 /// Print an agent event, and log it for the side panel.
@@ -147,7 +149,7 @@ impl Http {
         let (jobs, job_rx) = channel::<Job>();
         let (results, result_rx) = channel::<(u8, u8, Vec<u8>)>();
         let url = url.trim_end_matches('/').to_string();
-        let shared = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default(), end: Arc::default(), busy: Arc::default(), pause: Arc::default(), said: Interjections::default(), take_over: TakeOver::default() };
+        let shared = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default(), end: Arc::default(), busy: Arc::default(), pause: Arc::default(), said: Interjections::default(), take_over: TakeOver::default(), defs: Arc::default() };
         let worker_shared = shared.clone();
         // One long-lived worker: GENERATE on the emulation thread is just a
         // channel send (spawning a thread there can be preempted for >1 ms).
@@ -380,6 +382,7 @@ impl Backend for Http {
         self.generation += 1;
         while self.rx.try_recv().is_ok() {}
         self.shared.said.drain(); // the user's words were for the session that's gone
+        self.shared.defs.lock().unwrap().clear(); // (the agent's definitions went with the globals)
         self.shared.take_over.set(false);
         self.shared.take_over.hold(false);
     }
@@ -467,6 +470,8 @@ struct HttpEnv<'a> {
     results: &'a Receiver<(u8, u8, Vec<u8>)>,
     /// This run's training log, when the backend has a log directory.
     log: Option<super::trajectory::Recorder>,
+    /// Verdicts owed to proposals whose wait gave up (`await_verdict`).
+    late: u32,
 }
 
 impl Env for HttpEnv<'_> {
@@ -480,7 +485,7 @@ impl Env for HttpEnv<'_> {
         if self.cancelled() { return Err("cancelled".into()); }
         self.tx.send(Event::Propose(a));
         let cancel = &self.job.cancel;
-        await_verdict(self.results, &|| cancel.load(Ordering::Relaxed), VERDICT_SLICES)
+        await_verdict(self.results, &|| cancel.load(Ordering::Relaxed), VERDICT_SLICES, &mut self.late)
     }
 
     async fn complete(&mut self, system: &str, user: &str, frame: Option<&Frame>, schema: &serde_json::Value) -> Result<(String, String), String> {
@@ -508,6 +513,10 @@ impl Env for HttpEnv<'_> {
 
     fn holding(&mut self, on: bool) { self.sh.take_over.hold(on) }
 
+    fn define(&mut self, name: &str, source: &str) { super::machine::define_in(&mut self.sh.defs.lock().unwrap(), name, source) }
+
+    fn definitions(&self) -> Vec<(String, String)> { self.sh.defs.lock().unwrap().clone() }
+
     fn trace(&mut self, t: super::machine::Trace) {
         if let Some(r) = self.log.as_mut() { r.record(&t); }
     }
@@ -525,12 +534,19 @@ const VERDICT_SLICES: u32 = 3000;
 
 /// Wait for the driver's verdict, in slices, so a cancel or KILL is seen at
 /// the next look (one slice), never after the whole wait.
-fn await_verdict(results: &Receiver<(u8, u8, Vec<u8>)>, cancelled: &dyn Fn() -> bool, slices: u32) -> Result<Verdict, String> {
+/// `late` counts verdicts owed to proposals whose wait gave up: each is
+/// dropped when it comes, so it can't pass for a later proposal's (the
+/// driver answers in order).
+fn await_verdict(results: &Receiver<(u8, u8, Vec<u8>)>, cancelled: &dyn Fn() -> bool, slices: u32, late: &mut u32) -> Result<Verdict, String> {
     for _ in 0..slices {
-        if let Ok(v) = results.recv_timeout(VERDICT_SLICE) { return Ok(v); }
+        if let Ok(v) = results.recv_timeout(VERDICT_SLICE) {
+            if *late > 0 { *late -= 1; continue; }
+            return Ok(v);
+        }
         if cancelled() { return Err("cancelled".into()); }
     }
-    Err("no verdict from the driver".into())
+    *late += 1;
+    Err(NO_VERDICT.into())
 }
 
 /// AGENT: look, decide one action, propose it, wait for the driver's
@@ -547,7 +563,7 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Out, results: &Receiver<(u8, u8
         Ok(r) => { eprintln!("[pythia] training log: {}", r.path().display()); Some(r) }
         Err(e) => { eprintln!("[pythia] training log: can't create one in {}: {e}; this run isn't logged", dir.display()); None }
     });
-    let mut env = HttpEnv { url, job, sh, tx, results, log };
+    let mut env = HttpEnv { url, job, sh, tx, results, log, late: 0 };
     let mut m = Machine::new(cfg);
     let r = block_once(run_target(&mut m, &mut env, target, sh.vision.load(Ordering::Relaxed)));
     *sh.end.lock().unwrap() = Some(session_end(&m));
@@ -967,14 +983,33 @@ mod tests {
             model: "m".into(), params: Params::default(), max_steps: 1, listing: false, line_mode: false, dma: false, notes: String::new(), api_key: String::new(),
             reasoning: String::new(), prompt: String::new(), context: String::new(), agent: true, revise: false, palimpsest: false, user: String::new(), log_dir: None, cancel: Arc::default(), generation: 1,
         };
-        let sh = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default(), end: Arc::default(), busy: Arc::default(), pause: Arc::default(), said: Interjections::default(), take_over: TakeOver::default() };
+        let sh = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default(), end: Arc::default(), busy: Arc::default(), pause: Arc::default(), said: Interjections::default(), take_over: TakeOver::default(), defs: Arc::default() };
         let (tx, _events) = channel();
         let tx = Out { tx, generation: 1 };
         let (_verdicts, results) = channel();
-        let mut env = HttpEnv { url: "http://127.0.0.1:9/v1", job: &job, sh: &sh, tx: &tx, results: &results, log: None };
+        let mut env = HttpEnv { url: "http://127.0.0.1:9/v1", job: &job, sh: &sh, tx: &tx, results: &results, log: None, late: 0 };
         let t = std::time::Instant::now();
         block_once(env.settle());
         assert!(t.elapsed() < Duration::from_millis(500), "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn definitions_outlive_a_run_and_a_reset_forgets_them() {
+        let mut h = Http::new("http://127.0.0.1:9/v1", "m");
+        let job = Job {
+            model: "m".into(), params: Params::default(), max_steps: 1, listing: false, line_mode: false, dma: false, notes: String::new(), api_key: String::new(),
+            reasoning: String::new(), prompt: String::new(), context: String::new(), agent: true, revise: false, palimpsest: true, user: String::new(), log_dir: None, cancel: Arc::default(), generation: 1,
+        };
+        let (tx, _events) = channel();
+        let tx = Out { tx, generation: 1 };
+        let (_verdicts, results) = channel();
+        let sh = h.shared.clone();
+        let mut env = HttpEnv { url: "http://127.0.0.1:9/v1", job: &job, sh: &sh, tx: &tx, results: &results, log: None, late: 0 };
+        env.define("f", "def f(): pass");
+        let next = HttpEnv { url: "http://127.0.0.1:9/v1", job: &job, sh: &sh, tx: &tx, results: &results, log: None, late: 0 };
+        assert_eq!(next.definitions(), [("f".to_string(), "def f(): pass".to_string())]);
+        h.reset();
+        assert!(next.definitions().is_empty(), "a reset forgets them");
     }
 
     #[test]
@@ -1096,11 +1131,11 @@ mod tests {
             model: "m".into(), params: Params { max_tokens: Some(1), ..Params::default() }, max_steps: 1, listing: false, line_mode: false, dma: false, notes: String::new(), api_key: String::new(),
             reasoning: String::new(), prompt: String::new(), context: String::new(), agent: true, revise: false, palimpsest: false, user: String::new(), log_dir: None, cancel: Arc::default(), generation: 1,
         };
-        let sh = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default(), end: Arc::default(), busy: Arc::default(), pause: Arc::default(), said: Interjections::default(), take_over: TakeOver::default() };
+        let sh = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default(), end: Arc::default(), busy: Arc::default(), pause: Arc::default(), said: Interjections::default(), take_over: TakeOver::default(), defs: Arc::default() };
         let (tx, events) = channel();
         let tx = Out { tx, generation: 1 };
         let (_verdicts, results) = channel();
-        let mut env = HttpEnv { url: "http://127.0.0.1:9/v1", job: &job, sh: &sh, tx: &tx, results: &results, log: None };
+        let mut env = HttpEnv { url: "http://127.0.0.1:9/v1", job: &job, sh: &sh, tx: &tx, results: &results, log: None, late: 0 };
         let cancel = job.cancel.clone();
         let killer = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(100)); cancel.store(true, Ordering::Relaxed); });
         let t = std::time::Instant::now();
@@ -1121,15 +1156,21 @@ mod tests {
         let (_verdicts, results) = channel::<(u8, u8, Vec<u8>)>();
         let polls = std::cell::Cell::new(0);
         let cancelled = || { polls.set(polls.get() + 1); polls.get() >= 4 };
-        assert_eq!(await_verdict(&results, &cancelled, 10), Err("cancelled".into()));
+        let mut late = 0;
+        assert_eq!(await_verdict(&results, &cancelled, 10, &mut late), Err("cancelled".into()));
         assert_eq!(polls.get(), 4);
         // A verdict waiting is taken before cancel is looked at.
         let (verdicts, results) = channel();
         verdicts.send((0, 0, vec![])).unwrap();
-        assert_eq!(await_verdict(&results, &|| true, 3000), Ok((0, 0, vec![])));
-        // And the wait has an end.
-        let (_verdicts, results) = channel::<(u8, u8, Vec<u8>)>();
-        assert_eq!(await_verdict(&results, &|| false, 2), Err("no verdict from the driver".into()));
+        assert_eq!(await_verdict(&results, &|| true, 3000, &mut late), Ok((0, 0, vec![])));
+        // And the wait has an end; the verdict that comes after it is
+        // dropped, not taken for the next proposal's.
+        let (verdicts, results) = channel::<(u8, u8, Vec<u8>)>();
+        assert_eq!(await_verdict(&results, &|| false, 2, &mut late), Err(NO_VERDICT.into()));
+        verdicts.send((0, 0, b"late".to_vec())).unwrap();
+        verdicts.send((0, 0, b"own".to_vec())).unwrap();
+        assert_eq!(await_verdict(&results, &|| false, 2, &mut late), Ok((0, 0, b"own".to_vec())));
+        assert_eq!(late, 0);
     }
 
     #[test]

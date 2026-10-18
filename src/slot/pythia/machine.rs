@@ -25,6 +25,16 @@ use super::Action;
 /// The driver's answer to a proposal: verdict, reason/value, data read.
 pub type Verdict = (u8, u8, Vec<u8>);
 
+/// A run's step limit unless told otherwise (desktop `--agent-steps`, the
+/// page's Step limit).
+pub const DEFAULT_STEPS: usize = 80;
+
+/// `Env::propose`'s error when the driver didn't answer in time (60 s). No
+/// end of the run: the agent hears `NO_ANSWER` and goes on.
+pub const NO_VERDICT: &str = "no verdict from the driver";
+pub const NO_ANSWER: &str = "no answer from the machine after 60 s: it may still be running, or be stuck waiting for \
+input; look, take state or wait";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State { Idle, Observe, Think, Act, Await, Held, Done, Failed, Interrupted }
 
@@ -112,6 +122,20 @@ pub trait Env {
     fn holding(&mut self, _on: bool) {}
     /// A record for the training log; nothing by default.
     fn trace(&mut self, _t: Trace) {}
+    /// Palimpsest's source memory: the source of each top-level def and
+    /// class the agent exec'd, by name, the latest winning. The host keeps
+    /// it for the machine's life (a reset forgets it, as it does the
+    /// globals), so it outlives a run, and summaries never touch it.
+    fn define(&mut self, _name: &str, _source: &str) {}
+    /// The definitions kept, oldest first: (name, source).
+    fn definitions(&self) -> Vec<(String, String)> { Vec::new() }
+}
+
+/// `Env::define` for a store: the name's old source goes, the new one
+/// comes last.
+pub fn define_in(defs: &mut Vec<(String, String)>, name: &str, source: &str) {
+    defs.retain(|(n, _)| n != name);
+    defs.push((name.to_string(), source.to_string()));
 }
 
 /// What the history says after a take-over, so the agent looks before acting.
@@ -428,7 +452,11 @@ impl Machine {
         }
         // One look; everything below describes that moment.
         let cfg = &self.cfg;
-        let obs = profile.observe(env, cfg, !self.history.is_empty()).await?;
+        let obs = match profile.observe(env, cfg, !self.history.is_empty()).await {
+            // A look the driver didn't answer in time: said, and the step goes on.
+            Err(e) if e == NO_VERDICT && !env.cancelled() => Observation { frame: None, text: format!("STATE: {NO_ANSWER}\n\n"), blocking: None },
+            r => r?,
+        };
         self.blocking = obs.blocking;
         let mut user = String::new();
         // What the model wrote (earlier sessions, the notebook, the summary)
@@ -584,7 +612,26 @@ impl Machine {
             Step::Act(a) => {
                 self.turned_back = 0;
                 self.go(env, State::Await, "");
-                match profile.execute(env, a).await? {
+                let what = profile.describe(&a);
+                let outcome = match profile.execute(env, a).await {
+                    // No answer in time ends nothing: the agent hears it.
+                    Err(e) if e == NO_VERDICT && !env.cancelled() => {
+                        let mut l = what.lines();
+                        let head = l.next().unwrap_or("").trim_end_matches(':');
+                        let line = match l.next() {
+                            Some(first) => match l.count() {
+                                0 => format!("{head} {first:?}"),
+                                more => format!("{head} {first:?} (+{more} lines)"),
+                            },
+                            None => head.to_string(),
+                        };
+                        env.panel(Kind::Problem, NO_ANSWER.into());
+                        self.history.push(thought, format!("{line}: {NO_ANSWER}"));
+                        return again("no verdict");
+                    }
+                    r => r?,
+                };
+                match outcome {
                     Outcome::Record(line) => { self.history.push(thought, line); again("done by the target") }
                     Outcome::Rewind(why) => again(&why),
                     Outcome::Retry(note) => { self.history.note(note); again("refused by the target") }

@@ -2048,12 +2048,14 @@ fn p4_a_follow_up_session_attaches_again_after_the_first_ends() {
 }
 
 /// Design P6, Verification 5 (a), through the real ROM and the Palimpsest
-/// profile (a scripted model): an EXEC calling f(0), where f divides by its
-/// argument, pauses; FRAMES lists f with x = 0 and <module>; EVAL x in
-/// frame 0 gives 0; unwind returns the ZeroDivisionError line; serve()
-/// carries on.
+/// profile (a scripted model). Since 2026-10-18 (Maddy: errors don't
+/// pause) an EXEC calling f(0), where f divides by its argument, comes
+/// back with its traceback (f with x = 0, then <module>) and leaves no
+/// pause. With a catch filter it pauses: FRAMES lists f with x = 0 and
+/// <module>; EVAL x in frame 0 gives 0; unwind returns the
+/// ZeroDivisionError line; serve() carries on.
 #[test]
-fn p6a_an_agents_uncaught_error_pauses_and_the_agent_inspects_and_unwinds_it() {
+fn p6a_an_agents_uncaught_error_comes_back_with_its_frames_and_a_caught_one_pauses() {
     let _serial = serial();
     use honeycrisp::pythia_host::{killed, start_palimpsest, Attach};
     use honeycrisp::slot::pythia::http::{Http, SessionEnd};
@@ -2061,13 +2063,15 @@ fn p6a_an_agents_uncaught_error_pauses_and_the_agent_inspects_and_unwinds_it() {
     let (url, got) = scripted_server(vec![
         reply("exec", &["def f(x):", "    return 1 // x"]),
         reply("exec", &["f(0)"]),
+        reply("catch", &["ZeroDivisionError"]),
+        reply("exec", &["f(0)"]),
         reply("frames", &[]),
         reply("eval_in", &["0", "x"]),
         reply("unwind", &[]),
         reply("eval", &["6 * 7"]),
         reply("done", &["f(0) divides by zero."]),
     ]);
-    let http = Http::new(&url, "m").with_palimpsest();
+    let http = Http::new(&url, "m").with_palimpsest().with_max_steps(12);
     let end = http.session_end();
     let mut m = Machine::new(honeycrisp::rom::image().unwrap(), 18);
     m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http))));
@@ -2082,20 +2086,23 @@ fn p6a_an_agents_uncaught_error_pauses_and_the_agent_inspects_and_unwinds_it() {
     }
     assert_eq!(*end.lock().unwrap(), Some(SessionEnd::Done("f(0) divides by zero.".into())));
     let asked: Vec<String> = got.try_iter().map(|b| b["messages"][1]["content"].as_str().unwrap_or_default().to_string()).collect();
-    assert_eq!(asked.len(), 7);
+    assert_eq!(asked.len(), 9);
     let a = &asked[2];
-    assert!(a.contains("exec \"f(0)\": raised ZeroDivisionError"), "{a}");
+    assert!(a.contains("exec \"f(0)\": raised ZeroDivisionError: integer division or modulo by zero\n  \
+traceback, innermost first:\n  in f, line 2: x: int = \"0\"\n  in <module>, line 1"), "{a}");
+    assert!(!a.contains("and paused there") && !a.contains("Paused:"), "{a}");
+    let a = &asked[4];
     assert!(a.contains("and paused there"), "{a}");
     assert!(a.contains("Paused: ZeroDivisionError"), "{a}");
-    let fr = &asked[3];
+    let fr = &asked[5];
     assert!(fr.contains("frames: ZeroDivisionError"), "{fr}");
     assert!(fr.contains("  0 f, line 2"), "{fr}");
     assert!(fr.contains("x: int = \"0\""), "{fr}");
     assert!(fr.contains("<module>"), "{fr}");
-    assert!(asked[4].contains("eval in frame 0 x: = 0"), "{}", asked[4]);
-    assert!(asked[5].contains("unwind: raised ZeroDivisionError"), "{}", asked[5]);
-    assert!(!asked[5].contains("Paused:"), "{}", asked[5]);
-    assert!(asked[6].contains("eval 6 * 7: = 42"), "serve() carried on: {}", asked[6]);
+    assert!(asked[6].contains("eval in frame 0 x: = 0"), "{}", asked[6]);
+    assert!(asked[7].contains("unwind: raised ZeroDivisionError"), "{}", asked[7]);
+    assert!(!asked[7].contains("Paused:"), "{}", asked[7]);
+    assert!(asked[8].contains("eval 6 * 7: = 42"), "serve() carried on: {}", asked[8]);
 }
 
 // ---- P6b: types (b) and (c), end to end (design P6, Verification 5) ----
@@ -2493,14 +2500,16 @@ fn paused_in(request: &str, class: &str, func: &str, frames: usize) {
 fn p6c_return_0_1_makes_the_call_give_1() {
     let _serial = serial();
     let (a, e) = steering_session(vec![
-        reply("exec", F), reply("exec", &["r = f(0)"]), reply("return", &["0", "1"]),
+        reply("exec", F), // Since 2026-10-18 an uncaught error doesn't stay paused: a catch filter pauses it.
+ reply("catch", &["ZeroDivisionError"]),
+ reply("exec", &["r = f(0)"]), reply("return", &["0", "1"]),
         reply("eval", &["r"]), reply("done", &["r is 1."]),
     ]);
-    paused_in(&a[2], "ZeroDivisionError", "f", 2);
-    let l = line_of(&a, 2, "return 0 1");
+    paused_in(&a[3], "ZeroDivisionError", "f", 2);
+    let l = line_of(&a, 3, "return 0 1");
     assert!(!l.contains("not offered") && !l.contains("refused"), "{l}");
-    assert!(!a[3].contains("Paused:"), "{}", a[3]);
-    assert!(line_of(&a, 3, "eval r").contains("= 1"), "{}", a[4]);
+    assert!(!a[4].contains("Paused:"), "{}", a[4]);
+    assert!(line_of(&a, 4, "eval r").contains("= 1"), "{}", a[5]);
     assert_eq!(e, honeycrisp::slot::pythia::http::SessionEnd::Done("r is 1.".into()));
 }
 
@@ -2510,13 +2519,15 @@ fn p6c_return_0_1_makes_the_call_give_1() {
 fn p6c_retry_after_exec_in_runs_the_frame_again_with_its_locals() {
     let _serial = serial();
     let (a, _) = steering_session(vec![
-        reply("exec", F), reply("exec", &["r = f(0)"]), reply("exec_in", &["0", "x = 5"]), reply("retry", &["0"]),
+        reply("exec", F), // Since 2026-10-18 an uncaught error doesn't stay paused: a catch filter pauses it.
+ reply("catch", &["ZeroDivisionError"]),
+ reply("exec", &["r = f(0)"]), reply("exec_in", &["0", "x = 5"]), reply("retry", &["0"]),
         reply("eval", &["r"]), reply("done", &["r is 0."]),
     ]);
-    paused_in(&a[3], "ZeroDivisionError", "f", 2);
-    let l = line_of(&a, 3, "retry 0");
+    paused_in(&a[4], "ZeroDivisionError", "f", 2);
+    let l = line_of(&a, 4, "retry 0");
     assert!(!l.contains("not offered") && !l.contains("refused"), "{l}");
-    assert!(line_of(&a, 4, "eval r").contains("= 0"), "{}", a[5]);
+    assert!(line_of(&a, 5, "eval r").contains("= 0"), "{}", a[6]);
 }
 
 /// Verification 5: `raise 1 ValueError('no')`: a try/except ValueError
@@ -2547,14 +2558,16 @@ fn p6c_finallys_in_discarded_frames_run_exactly_once() {
     let (a, _) = steering_session(vec![
         reply("exec", &["log = []", "def f(x):", "    try:", "        return 1 // x", "    finally:", "        log.append('f')",
             "def g(x):", "    try:", "        return f(x) + 100", "    finally:", "        log.append('g')"]),
+        // Since 2026-10-18 an uncaught error doesn't stay paused: a catch filter pauses it.
+        reply("catch", &["ZeroDivisionError"]),
         reply("exec", &["r = g(0)"]),
         reply("return", &["1", "9"]),
         reply("eval", &["(r, log)"]), reply("done", &["Each finally ran once."]),
     ]);
-    paused_in(&a[2], "ZeroDivisionError", "f", 3);
-    let l = line_of(&a, 2, "return 1 9");
+    paused_in(&a[3], "ZeroDivisionError", "f", 3);
+    let l = line_of(&a, 3, "return 1 9");
     assert!(!l.contains("not offered") && !l.contains("refused"), "{l}");
-    assert!(line_of(&a, 3, "eval (r, log)").contains("= (9, ['f', 'g'])"), "{}", a[4]);
+    assert!(line_of(&a, 4, "eval (r, log)").contains("= (9, ['f', 'g'])"), "{}", a[5]);
 }
 
 /// Mailbox #56 (a): a bare raise in a discarded frame's finally continues
@@ -2566,14 +2579,16 @@ fn p6c_a_bare_raise_in_a_discarded_finally_continues_the_steer() {
     let (a, e) = steering_session(vec![
         reply("exec", &["log = []", "def f():", "    try:", "        1 // 0", "    finally:", "        log.append(1)", "        raise",
             "def g():", "    return f() + 100"]),
+        // Since 2026-10-18 an uncaught error doesn't stay paused: a catch filter pauses it.
+        reply("catch", &["ZeroDivisionError"]),
         reply("exec", &["r = g()"]),
         reply("return", &["1", "9"]),
         reply("eval", &["(r, log)"]), reply("done", &["r is 9."]),
     ]);
-    paused_in(&a[2], "ZeroDivisionError", "f", 3);
-    let l = line_of(&a, 2, "return 1 9");
+    paused_in(&a[3], "ZeroDivisionError", "f", 3);
+    let l = line_of(&a, 3, "return 1 9");
     assert!(!l.contains("not offered") && !l.contains("refused") && !l.contains("cancelled"), "{l}");
-    assert!(line_of(&a, 3, "eval (r, log)").contains("= (9, [1])"), "{}", a[4]);
+    assert!(line_of(&a, 4, "eval (r, log)").contains("= (9, [1])"), "{}", a[5]);
     assert_eq!(e, honeycrisp::slot::pythia::http::SessionEnd::Done("r is 9.".into()));
 }
 
@@ -2595,10 +2610,11 @@ fn p6c_a_raise_in_a_discarded_finally_replaces_the_steer_and_clears_the_token() 
         reply("eval", &["(r, ok)"]),
         // #63 (0): with the filter cleared, c raised bare and uncaught
         // pauses as any error does (its token, no-pause and hard flags all
-        // cleared), and unwinding it lets the session go on.
+        // cleared): since 2026-10-18 that pause is unwound at once, its
+        // frames in the result (no frames: it never paused), and the
+        // session goes on.
         reply("catch", &[]),
         reply("exec", &["raise c"]),
-        reply("unwind", &[]),
         reply("eval", &["6 * 7"]),
         reply("done", &["r is 7."]),
     ]);
@@ -2607,10 +2623,10 @@ fn p6c_a_raise_in_a_discarded_finally_replaces_the_steer_and_clears_the_token() 
     assert!(!l.contains("not offered") && !l.contains("refused"), "{l}");
     assert!(line_of(&a, 5, "eval (r, ok)").contains("= (7, 1)"), "{}", a[6]);
     assert!(line_of(&a, 6, "catch").contains("cleared"), "{}", a[7]);
-    assert!(line_of(&a, 7, "exec \"raise c\"").contains("and paused there"), "{}", a[8]);
-    paused_in(&a[8], "ZeroDivisionError", "<module>", 1);
-    assert!(line_of(&a, 8, "unwind").contains("raised ZeroDivisionError"), "{}", a[9]);
-    assert!(line_of(&a, 9, "eval 6 * 7").contains("= 42"), "{}", a[10]);
+    assert!(line_of(&a, 7, "exec \"raise c\"").contains("raised ZeroDivisionError"), "{}", a[8]);
+    assert!(a[8].contains("traceback, innermost first:\n  in <module>, line 1"), "it paused, so its frames came: {}", a[8]);
+    assert!(!a[8].contains("Paused:"), "{}", a[8]);
+    assert!(line_of(&a, 8, "eval 6 * 7").contains("= 42"), "{}", a[9]);
 }
 
 /// Mailbox #56 (c): a pause on a StopIteration raised uncaught in a
@@ -2621,14 +2637,16 @@ fn p6c_return_above_a_generator_paused_on_stopiteration_has_no_runtimeerror() {
     let _serial = serial();
     let (a, _) = steering_session(vec![
         reply("exec", &["def gen():", "    raise StopIteration", "    yield 1", "def h():", "    return next(gen())"]),
+        // Since 2026-10-18 an uncaught error doesn't stay paused: a catch filter pauses it.
+        reply("catch", &["StopIteration"]),
         reply("exec", &["r = h()"]),
         reply("return", &["1", "5"]),
         reply("eval", &["r"]), reply("done", &["r is 5."]),
     ]);
-    paused_in(&a[2], "StopIteration", "gen", 3);
-    let l = line_of(&a, 2, "return 1 5");
+    paused_in(&a[3], "StopIteration", "gen", 3);
+    let l = line_of(&a, 3, "return 1 5");
     assert!(!l.contains("not offered") && !l.contains("refused") && !l.contains("RuntimeError"), "{l}");
-    assert!(line_of(&a, 3, "eval r").contains("= 5"), "{}", a[4]);
+    assert!(line_of(&a, 4, "eval r").contains("= 5"), "{}", a[5]);
 }
 
 /// Mailbox #62: a steer whose expression raises does nothing: "not done",
@@ -2640,18 +2658,20 @@ fn p6c_a_steer_whose_expression_raises_is_not_done_and_the_pause_stays() {
     let (a, _) = steering_session(vec![
         reply("exec", &["log = []", "def f(x):", "    log.append(0)", "    try:", "        return 1 // x", "    finally:",
             "        log.append('f')"]),
+        // Since 2026-10-18 an uncaught error doesn't stay paused: a catch filter pauses it.
+        reply("catch", &["ZeroDivisionError"]),
         reply("exec", &["r = f(0)"]),
         reply("return", &["0", "undefined_name"]),
         reply("eval", &["log"]),
         reply("unwind", &[]),
         reply("done", &["The return wasn't done."]),
     ]);
-    paused_in(&a[2], "ZeroDivisionError", "f", 2);
-    let l = line_of(&a, 2, "return 0 undefined_name");
+    paused_in(&a[3], "ZeroDivisionError", "f", 2);
+    let l = line_of(&a, 3, "return 0 undefined_name");
     assert!(l.contains("not done: the expression raised NameError: name 'undefined_name' is not defined; the pause is still open"), "{l}");
-    assert!(a[3].contains("Paused: ZeroDivisionError"), "still paused: {}", a[3]);
-    assert!(line_of(&a, 3, "eval log").contains("= [0]"), "f's finally hasn't run: {}", a[4]);
-    assert!(!line_of(&a, 4, "unwind").contains("not offered"), "{}", a[5]);
+    assert!(a[4].contains("Paused: ZeroDivisionError"), "still paused: {}", a[4]);
+    assert!(line_of(&a, 4, "eval log").contains("= [0]"), "f's finally hasn't run: {}", a[5]);
+    assert!(!line_of(&a, 5, "unwind").contains("not offered"), "{}", a[6]);
 }
 
 /// Mailbox #63 (2): a finally in a discarded frame that returns cancels the
@@ -2663,15 +2683,17 @@ fn p6c_a_finally_that_returns_cancels_the_steer() {
     let (a, _) = steering_session(vec![
         reply("exec", &["def f():", "    try:", "        1 // 0", "    finally:", "        return 42",
             "def g():", "    return f() + 100"]),
+        // Since 2026-10-18 an uncaught error doesn't stay paused: a catch filter pauses it.
+        reply("catch", &["ZeroDivisionError"]),
         reply("exec", &["r = g()"]),
         reply("return", &["1", "9"]),
         reply("eval", &["r"]), reply("done", &["r is 142."]),
     ]);
     // (An error a finally: return would swallow still pauses: a pinned deviation.)
-    paused_in(&a[2], "ZeroDivisionError", "f", 3);
-    let l = line_of(&a, 2, "return 1 9");
+    paused_in(&a[3], "ZeroDivisionError", "f", 3);
+    let l = line_of(&a, 3, "return 1 9");
     assert!(l.contains("cancelled: a finally in a frame it discarded returned or broke out"), "{l}");
-    assert!(line_of(&a, 3, "eval r").contains("= 142"), "{}", a[4]);
+    assert!(line_of(&a, 4, "eval r").contains("= 142"), "{}", a[5]);
 }
 
 /// Mailbox #63 (3): retry runs frame N's own finally before it starts
@@ -2681,15 +2703,17 @@ fn p6c_retry_runs_the_frames_own_finally_first() {
     let _serial = serial();
     let (a, _) = steering_session(vec![
         reply("exec", &["log = []", "def f(x):", "    try:", "        return 1 // x", "    finally:", "        log.append('f')"]),
+        // Since 2026-10-18 an uncaught error doesn't stay paused: a catch filter pauses it.
+        reply("catch", &["ZeroDivisionError"]),
         reply("exec", &["r = f(0)"]),
         reply("exec_in", &["0", "x = 5"]),
         reply("retry", &["0"]),
         reply("eval", &["(r, log)"]), reply("done", &["It ran twice."]),
     ]);
-    paused_in(&a[3], "ZeroDivisionError", "f", 2);
-    let l = line_of(&a, 3, "retry 0");
+    paused_in(&a[4], "ZeroDivisionError", "f", 2);
+    let l = line_of(&a, 4, "retry 0");
     assert!(!l.contains("not offered") && !l.contains("refused"), "{l}");
-    assert!(line_of(&a, 4, "eval (r, log)").contains("= (0, ['f', 'f'])"), "{}", a[5]);
+    assert!(line_of(&a, 5, "eval (r, log)").contains("= (0, ['f', 'f'])"), "{}", a[6]);
 }
 
 /// Mailbox #70.3 (the reviewer's program): raise N's value is checked
@@ -2700,6 +2724,8 @@ fn p6c_raise_of_a_non_exception_is_not_done_before_anything_is_discarded() {
     let _serial = serial();
     let (a, _) = steering_session(vec![
         reply("exec", &["log = []", "def f(x):", "    try:", "        return 1 // x", "    finally:", "        log.append('f')"]),
+        // Since 2026-10-18 an uncaught error doesn't stay paused: a catch filter pauses it.
+        reply("catch", &["ZeroDivisionError"]),
         reply("exec", &["r = f(0)"]),
         reply("raise", &["1", "42"]),
         reply("eval", &["log"]),
@@ -2707,14 +2733,14 @@ fn p6c_raise_of_a_non_exception_is_not_done_before_anything_is_discarded() {
         reply("eval", &["log"]),
         reply("done", &["42 isn't an exception."]),
     ]);
-    paused_in(&a[2], "ZeroDivisionError", "f", 2);
-    let l = line_of(&a, 2, "raise 1 42");
+    paused_in(&a[3], "ZeroDivisionError", "f", 2);
+    let l = line_of(&a, 3, "raise 1 42");
     assert!(l.contains("raise 1 42: not done: the expression raised TypeError: exceptions must derive from BaseException; \
 the pause is still open"), "{l}");
-    assert!(a[3].contains("Paused: ZeroDivisionError"), "still paused: {}", a[3]);
-    assert!(line_of(&a, 3, "eval log").contains("= []"), "nothing discarded: {}", a[4]);
-    assert!(line_of(&a, 4, "unwind").contains("raised ZeroDivisionError"), "{}", a[5]);
-    assert!(line_of(&a, 5, "eval log").contains("= ['f']"), "{}", a[6]);
+    assert!(a[4].contains("Paused: ZeroDivisionError"), "still paused: {}", a[4]);
+    assert!(line_of(&a, 4, "eval log").contains("= []"), "nothing discarded: {}", a[5]);
+    assert!(line_of(&a, 5, "unwind").contains("raised ZeroDivisionError"), "{}", a[6]);
+    assert!(line_of(&a, 6, "eval log").contains("= ['f']"), "{}", a[7]);
 }
 
 /// Mailbox #70.1 (the reviewer's program): a steer replaced in a finally
@@ -2751,19 +2777,21 @@ fn p6c_a_second_steer_after_the_run_paused_again_lands_on_the_new_exception() {
     let (a, _) = steering_session(vec![
         reply("exec", &["def f():", "    try:", "        1 // 0", "    finally:", "        raise ValueError('v')",
             "def g():", "    return f() + 100"]),
+        // Since 2026-10-18 an uncaught error doesn't stay paused: a catch filter pauses it.
+        reply("catch", &["ZeroDivisionError"]),
         reply("exec", &["r = g()"]),
         reply("return", &["1", "9"]),
         reply("return", &["1", "7"]),
         reply("eval", &["r"]),
         reply("done", &["r is 7."]),
     ]);
-    paused_in(&a[2], "ZeroDivisionError", "f", 3);
-    let l = line_of(&a, 2, "return 1 9");
+    paused_in(&a[3], "ZeroDivisionError", "f", 3);
+    let l = line_of(&a, 3, "return 1 9");
     assert!(l.contains("raised ValueError: v, and paused there"), "the replacing ValueError goes on, not \"= 9\": {l}");
-    paused_in(&a[3], "ValueError: v", "f", 3);
-    let l = line_of(&a, 3, "return 1 7");
+    paused_in(&a[4], "ValueError: v", "f", 3);
+    let l = line_of(&a, 4, "return 1 7");
     assert!(!l.contains("not offered") && !l.contains("refused"), "{l}");
-    assert!(line_of(&a, 4, "eval r").contains("= 7"), "not 107, not 9: {}", a[5]);
+    assert!(line_of(&a, 5, "eval r").contains("= 7"), "not 107, not 9: {}", a[6]);
 }
 
 /// Mailbox #74 (the reviewer's pin): an exception raised and handled inside
@@ -2776,14 +2804,16 @@ fn p6c_an_exception_handled_inside_a_discarded_finally_doesnt_end_the_steer() {
         reply("exec", &["log = []", "def f():", "    try:", "        1 // 0", "    finally:", "        try:",
             "            {}['k']", "        except KeyError:", "            log.append('k')", "        log.append('f')",
             "def g():", "    return f() + 100"]),
+        // Since 2026-10-18 an uncaught error doesn't stay paused: a catch filter pauses it.
+        reply("catch", &["ZeroDivisionError"]),
         reply("exec", &["r = g()"]),
         reply("return", &["1", "9"]),
         reply("eval", &["(r, log)"]), reply("done", &["r is 9."]),
     ]);
-    paused_in(&a[2], "ZeroDivisionError", "f", 3);
-    let l = line_of(&a, 2, "return 1 9");
+    paused_in(&a[3], "ZeroDivisionError", "f", 3);
+    let l = line_of(&a, 3, "return 1 9");
     assert!(!l.contains("not offered") && !l.contains("refused") && !l.contains("cancelled"), "{l}");
-    assert!(line_of(&a, 3, "eval (r, log)").contains("= (9, ['k', 'f'])"), "{}", a[4]);
+    assert!(line_of(&a, 4, "eval (r, log)").contains("= (9, ['k', 'f'])"), "{}", a[5]);
 }
 
 /// Mailbox #74, the callee variant: the handled exception is raised and
@@ -2795,12 +2825,14 @@ fn p6c_an_exception_handled_in_a_callee_of_a_discarded_finally_doesnt_end_the_st
         reply("exec", &["log = []", "def h():", "    try:", "        {}['k']", "    except KeyError:", "        log.append('k')",
             "def f():", "    try:", "        1 // 0", "    finally:", "        h()", "        log.append('f')",
             "def g():", "    return f() + 100"]),
+        // Since 2026-10-18 an uncaught error doesn't stay paused: a catch filter pauses it.
+        reply("catch", &["ZeroDivisionError"]),
         reply("exec", &["r = g()"]),
         reply("return", &["1", "9"]),
         reply("eval", &["(r, log)"]), reply("done", &["r is 9."]),
     ]);
-    paused_in(&a[2], "ZeroDivisionError", "f", 3);
-    let l = line_of(&a, 2, "return 1 9");
+    paused_in(&a[3], "ZeroDivisionError", "f", 3);
+    let l = line_of(&a, 3, "return 1 9");
     assert!(!l.contains("not offered") && !l.contains("refused") && !l.contains("cancelled"), "{l}");
-    assert!(line_of(&a, 3, "eval (r, log)").contains("= (9, ['k', 'f'])"), "{}", a[4]);
+    assert!(line_of(&a, 4, "eval (r, log)").contains("= (9, ['k', 'f'])"), "{}", a[5]);
 }

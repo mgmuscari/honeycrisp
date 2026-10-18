@@ -240,6 +240,7 @@ try {
   const lines = text.trim().split("\n").map((l) => JSON.parse(l));
   const starts = lines.filter((l) => l.type === "start"), ends = lines.filter((l) => l.type === "end");
   check("the JSONL holds both runs", starts.length === 2 && ends.length === 2, `${starts.length} starts, ${ends.length} ends`);
+  check("every run is dated now, not 1970 (a run that powers the machine on)", starts.every((l) => !l.run.startsWith("1970") && !l.time.startsWith("1970")), JSON.stringify(starts.map((l) => [l.run, l.time])));
   check("run 1 ended Done, run 2 Interrupted", ends[0]?.state === "Done" && ends[1]?.state === "Interrupted", JSON.stringify(ends.map((e) => e.state)));
   check("a call record carries the frame it was shown", lines.some((l) => l.type === "call" && l.messages[1].content[1]?.type === "image_url"));
   check("no key in the JSONL", !text.includes(KEY));

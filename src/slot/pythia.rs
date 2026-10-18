@@ -416,6 +416,51 @@ impl Action {
         }
     }
 
+    /// The action in a few words, as the agent's HISTORY says it
+    /// (`exec "print(x)" (+3 lines)`): the guest's bytes through
+    /// `guest_text`.
+    pub fn summary(&self) -> String {
+        let at = |frame: u16| if frame == GLOBALS { String::new() } else { format!(" in frame {frame}") };
+        let one_line = |b: &[u8]| guest_text(b);
+        match self {
+            Action::ReadMem { addr, len } => format!("read ${addr:06X} ({len} bytes)"),
+            Action::WriteMem { addr, data } => format!("write ${addr:06X} ({} bytes)", data.len()),
+            Action::SoftSwitch { addr, write: None } => format!("read switch ${addr:04X}"),
+            Action::SoftSwitch { addr, write: Some(v) } => format!("write ${v:02X} to switch ${addr:04X}"),
+            Action::KeyInject(k) => format!("key {:?}", guest_text(&[k & 0x7F])),
+            Action::ToolboxCall { call, .. } => format!("toolbox call ${call:04X}"),
+            Action::MouseTo { x, y, button } => format!("mouse to ({x}, {y}){}", if *button { ", button down" } else { "" }),
+            Action::Exec { frame, source } => format!("exec{} {}", at(*frame), first_line(source)),
+            Action::Eval { frame, source } => format!("eval{} {}", at(*frame), one_line(source)),
+            Action::State => "state".into(),
+            Action::Frames => "frames".into(),
+            Action::Steer { act, frame, source } => match act {
+                SteerAct::Unwind => "unwind".into(),
+                SteerAct::Continue => "continue".into(),
+                SteerAct::Return => format!("return {frame} {}", one_line(source)),
+                SteerAct::Raise => format!("raise {frame} {}", one_line(source)),
+                SteerAct::Retry => format!("retry {frame}"),
+            },
+            Action::Catch { names } if names.is_empty() => "catch: clear".into(),
+            Action::Catch { names } => format!("catch {}", one_line(names)),
+        }
+    }
+
+    /// What came of it, from its RESULT, as the agent's HISTORY says it:
+    /// an EXEC's or EVAL's (or a steer's) ExecResult as one line.
+    fn outcome(&self, verdict: u8, value: u8, data: &[u8]) -> String {
+        match (Verdict::from(verdict), self) {
+            (Verdict::Executed, Action::Exec { .. }) => palimpsest::resumed(value, data, false),
+            (Verdict::Executed, Action::Eval { .. }) => palimpsest::resumed(value, data, true),
+            (Verdict::Executed, Action::Steer { .. }) if data.is_empty() => "the program went on".into(),
+            (Verdict::Executed, Action::Steer { .. }) => palimpsest::resumed(value, data, palimpsest::has_repr(data)),
+            (Verdict::Executed, _) => "done".into(),
+            (Verdict::Denied, _) => format!("denied (reason {value})"),
+            (Verdict::Declined, _) => "declined".into(),
+            (Verdict::Other(v), _) => format!("failed (verdict {v})"),
+        }
+    }
+
     /// The source an EXEC or EVAL runs.
     pub fn source(&self) -> Option<&[u8]> {
         match self {
@@ -526,6 +571,15 @@ pub fn guest_text(b: &[u8]) -> String {
         if (0x20..=0x7E).contains(&c) { s.push(c as char) } else { s.push_str(&format!("\\x{c:02X}")) }
     }
     s
+}
+
+/// Source's first line, quoted, and how many more there are:
+/// `"import iigs" (+3 lines)`, as palimpsest.rs heads an exec.
+fn first_line(source: &[u8]) -> String {
+    let mut l = source.strip_suffix(b"\n").unwrap_or(source).split(|&c| c == b'\n');
+    let first = guest_text(l.next().unwrap_or(&[]));
+    let more = l.count();
+    if more > 0 { format!("{first:?} (+{more} lines)") } else { format!("{first:?}") }
 }
 
 /// `guest_text` line by line, for text that keeps its lines (a goal sent
@@ -771,32 +825,34 @@ fn os_seed() -> u32 {
 /// can only copy it out (HISTORY_READ). Survives KILL and /RST; KILL
 /// quarantines it (kept for forensics, excluded from prompts until KEEP or
 /// CLEAR); emptied by CLEAR.
-#[derive(Default)]
 struct Step {
     goal: Vec<u8>,
     reasoning: Vec<u8>,
-    action: Vec<u8>,
+    action: Action,
     verdict: u8,
     value: u8,
+    /// What came of it, as text (`Action::outcome`), once its RESULT is in.
+    outcome: String,
     frame_hash: u32,
 }
 
 impl Step {
-    /// One line for the prompt: "<action> -> <verdict>: <reasoning>".
+    /// One line for the prompt, as the agent's HISTORY has it:
+    /// "<reasoning> -> <action>: <outcome>".
     fn render(&self) -> Vec<u8> {
-        let verb = match Verdict::from(self.verdict) {
-            Verdict::Executed => "executed", Verdict::Denied => "denied",
-            Verdict::Declined => "declined", Verdict::Other(_) => "failed",
-        };
-        let mut v = format!("- {:02X?} {verb}: ", self.action).into_bytes();
-        v.extend(&self.reasoning);
+        let mut v = b"- ".to_vec();
+        if !self.reasoning.is_empty() {
+            v.extend(&self.reasoning);
+            v.extend(b" -> ");
+        }
+        v.extend(format!("{}: {}", self.action.summary(), self.outcome).into_bytes());
         v
     }
 
     /// Fixed-size audit-style record for HISTORY_READ:
     /// [action kind, verdict, value, frame_hash u32 LE, reasoning_len u16 LE, reasoning...].
     fn encode(&self) -> Vec<u8> {
-        let kind = self.action.first().copied().unwrap_or(0);
+        let kind = self.action.encode()[0];
         let rlen = self.reasoning.len().min(64);
         let mut v = vec![kind, self.verdict, self.value];
         v.extend(self.frame_hash.to_le_bytes());
@@ -806,7 +862,7 @@ impl Step {
     }
 
     fn bytes(&self) -> usize {
-        self.goal.len() + self.reasoning.len() + self.action.len() + 16
+        self.goal.len() + self.reasoning.len() + self.action.summary().len() + self.outcome.len() + 16
     }
 }
 
@@ -833,9 +889,11 @@ impl History {
             let old = self.steps.pop_front().unwrap();
             self.digest.extend(old.render());
             self.digest.push(b'\n');
-            // Keep the digest itself bounded.
+            // Keep the digest itself bounded, by whole lines: a cut line
+            // reads as nonsense at the top of EARLIER SESSIONS.
             if self.digest.len() > self.budget / 2 {
                 let cut = self.digest.len() - self.budget / 2;
+                let cut = self.digest[cut..].iter().position(|&c| c == b'\n').map_or(self.digest.len(), |i| cut + i + 1);
                 self.digest.drain(..cut);
             }
         }
@@ -1352,6 +1410,7 @@ impl Pythia {
                     let (_, mut step) = self.pending.remove(j);
                     step.verdict = verdict;
                     step.value = value;
+                    step.outcome = step.action.outcome(verdict, value, &payload[4..]);
                     self.history.append(step);
                 }
                 self.audit.push(AuditEntry::Verdict { seq, verdict: verdict.into(), value });
@@ -1481,9 +1540,11 @@ impl Pythia {
             self.pending.push((self.seq, Step {
                 goal: self.goal.clone(),
                 reasoning: std::mem::take(&mut self.pending_reasoning),
-                action: action.encode(),
+                action: action.clone(),
+                verdict: 0,
+                value: 0,
+                outcome: String::new(),
                 frame_hash: self.last_frame_hash,
-                ..Default::default()
             }));
             if action.is_code() {
                 self.code_posted = true;
@@ -2277,6 +2338,47 @@ mod tests {
         s.write(0x00_C0C4, cause::RESPONSE);
         let again = read_history(&mut s);
         assert_eq!(again, rec, "the store is copied out, never mapped");
+    }
+
+    /// Answer the next posted proposal with `verdict` and `data`, as the
+    /// driver would.
+    fn answer(s: &mut System, verdict: u8, data: &[u8]) {
+        s.write(0x00_C0C4, 0xFF);
+        s.slots[4].as_mut().unwrap().tick(0);
+        let seq = s.read(0x00_C0C6);
+        let p = [&[seq, 0, verdict, 0][..], data].concat();
+        request(s, op::RESULT, &p, crc16(&p));
+    }
+
+    #[test]
+    fn earlier_sessions_show_each_action_as_text_with_its_result() {
+        // The 2026-10-18 run log: EARLIER SESSIONS showed an EXEC as its
+        // request frame's bytes in hex ("[07, FF, FF, 67, 00, 70, ...]").
+        let (mut s, ctx) = history_card(vec![
+            Event::Reasoning(b"say hi".to_vec()),
+            Event::Propose(Action::Exec { frame: GLOBALS, source: b"print('hi')\nx = 1\ny = 2".to_vec() }),
+            Event::Propose(Action::Eval { frame: GLOBALS, source: b"nope".to_vec() }),
+            Event::Propose(Action::State),
+        ]);
+        answer(&mut s, 0, &ExecResult { output: b"hi\n".to_vec(), ..ExecResult::default() }.encode());
+        answer(&mut s, 0, &ExecResult { error: b"NameError: name 'nope' is not defined".to_vec(), ..ExecResult::default() }.encode());
+        answer(&mut s, 0, &StateResult::default().encode());
+        let c = String::from_utf8(prompt_ctx(&mut s, &ctx)).unwrap();
+        assert_eq!(c, "- say hi -> exec \"print('hi')\" (+2 lines): printed \"hi\\x0A\"\n\
+            - eval nope: raised NameError: name 'nope' is not defined\n\
+            - state: done\n");
+    }
+
+    #[test]
+    fn the_digest_drops_whole_lines_only() {
+        // web-4's EARLIER SESSIONS opened mid-line ("79, 2C, 77, ...").
+        let mut h = History::new(300);
+        for i in 0..20 {
+            h.append(Step { goal: vec![], reasoning: format!("step {i} {}", "x".repeat(30)).into_bytes(),
+                action: Action::State, verdict: 0, value: 0, outcome: "done".into(), frame_hash: 0 });
+        }
+        let c = String::from_utf8(h.prompt_context(2)).unwrap();
+        assert!(c.lines().all(|l| l.starts_with("- step ")), "{c}");
     }
 
     #[test]

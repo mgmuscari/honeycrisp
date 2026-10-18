@@ -215,6 +215,55 @@ fn serve_runs_exec_eval_and_state_and_reports_errors() {
     assert_eq!(codes, [1, 2, 4, 5, 6]);
 }
 
+/// An EXEC's ExecResult is exactly its three fields, whatever was in
+/// the heap before it: the run log of 2026-10-18 had most results come
+/// back "(no result from the driver)" once a session's heap had been
+/// used, because an EXEC with no repr never wrote its error field's
+/// length and the result's last two bytes were left as the heap had them.
+/// Torture collects at every allocation and poisons what it frees, so the
+/// result's str is cut from freed (dirty) memory, as in a long session.
+#[test]
+fn an_execs_result_is_whole_after_the_heap_is_used() {
+    let churn = "junk = [str(i) * 40 for i in range(30)]\njunk = None";
+    let mut acts = vec![];
+    for i in 0..3 {
+        acts.push(exec(churn));
+        acts.push(exec(&format!("print('hi {i}')")));
+    }
+    let n = acts.len();
+    let (mut r, seen, _audit) = driving(acts, "pythia().serve()");
+    r.torture();
+    run_until(&mut r, 20_000, |_| results(&seen).len() >= n);
+    for (seq, verdict, data) in results(&seen) {
+        assert_eq!(verdict, 0, "executed");
+        let want = if seq % 2 == 0 {
+            ExecResult { output: format!("hi {}\n", seq / 2 - 1).into_bytes(), ..ExecResult::default() }
+        } else {
+            ExecResult::default()
+        };
+        assert_eq!(data, want.encode(), "seq {seq}: {data:02X?}");
+    }
+}
+
+/// A proposal that fills the page (payload MAX_PAYLOAD: an EXEC of 2034
+/// bytes) is read whole, header included. The 2026-10-18 run log: two runs
+/// ended "no verdict from the driver" on such an EXEC, because py_wait's
+/// 16-bit read of the payload's last byte also read $CFFF, released the
+/// $C800 window, and the frame's seq and op were then read from the ROM
+/// behind it: serve() dropped the proposal and waited on.
+#[test]
+fn a_proposal_that_fills_the_page_is_read_whole() {
+    use honeycrisp::slot::pythia::MAX_PAYLOAD;
+    let head = "print('whole')\n#";
+    let src = format!("{head}{}", "x".repeat(MAX_PAYLOAD - 5 - head.len()));
+    assert_eq!(exec(&src).encode().len(), MAX_PAYLOAD);
+    let (mut r, seen, _audit) = driving(vec![exec(&src), eval("6*7")], "pythia().serve()");
+    run_until(&mut r, 2000, |_| results(&seen).len() >= 2);
+    let res = results(&seen);
+    assert_eq!(ExecResult::decode(&res[0].2).unwrap().output, b"whole\n");
+    assert_eq!(ExecResult::decode(&res[1].2).unwrap().repr, b"42", "and serve() goes on");
+}
+
 /// T6b U2 (mailbox #3, Seam 3): an agent's EXEC that turns SHR on and
 /// then raises leaves the picture up (the flip to text is the REPL's
 /// top-level traceback print, never the raise), and STATE says so.
