@@ -1916,20 +1916,6 @@ mod tests {
         }
     }
 
-    /// Graphics U6: iigs.vbl() returns as a vertical blank starts, and
-    /// iigs.ticks() counts frames: ten vbl()s are ten ticks.
-    #[test]
-    fn vbl_returns_in_the_blank_and_ticks_count_frames() {
-        let mut r = crate::threadsnake::Repl::boot().unwrap();
-        r.exec("import iigs", 300).unwrap();
-        // (t is taken just after a blank starts: taken anywhere, an edge
-        // can fall between it and the first vbl(), and that's 11.)
-        r.load_program("import iigs\niigs.vbl()\nt = iigs.ticks()\nfor i in range(10):\n    iigs.vbl()\n    b = peek(0xC019)\n    assert b & 0x80, b\nprint(iigs.ticks() - t, type(t).__name__, t >= 0)\n").unwrap();
-        let out = r.exec("run()", 900).unwrap();
-        assert_eq!(out.text, "10 int True\n");
-        assert_eq!(r.exec("iigs.vbl(1)", 300).unwrap().text, "TypeError: vbl expected 0 arguments, got 1\n");
-    }
-
     /// T6b U1: `iigs` is a built-in module of natives. Each is bound into
     /// the module's dict under its public name without being a global
     /// builtin, and a disk's IIGS.PY never shadows the ROM's module.
@@ -1948,7 +1934,7 @@ mod tests {
             assert_eq!(ex("import iigs; print(iigs.__name__, repr(iigs.text), iigs.text.__name__)"),
                 "iigs <built-in function text> text\n");
             assert_eq!(ex("print(iigs.text())"), "None\n");
-            assert_eq!(ex("print(sorted(vars(iigs)))"), "['__doc__', '__name__', 'clear', 'fill', 'hgr', 'hline', 'hplot', 'instrument', 'line', 'mouse', 'note', 'palette', 'pixel', 'play', 'playing', 'plot', 'rect', 'scb', 'shr', 'stop', 'text', 'tone', 'wavetable']\n");
+            assert_eq!(ex("print(sorted(vars(iigs)))"), "['__doc__', '__name__', 'blit', 'clear', 'copy', 'fill', 'hgr', 'hline', 'hplot', 'instrument', 'line', 'mouse', 'note', 'palette', 'pixel', 'play', 'playing', 'plot', 'rect', 'scb', 'shr', 'stop', 'text', 'ticks', 'tone', 'vbl', 'wavetable']\n");
             assert!(ex("text").ends_with("NameError: name 'text' is not defined\n"));
             assert_eq!(ex("from iigs import text; print(text is iigs.text)"), "True\n");
             // the methods' names follow the natives' (mailbox #8, #10: clear is both)
@@ -2171,6 +2157,130 @@ mod tests {
         }
     }
 
+    /// Net CPU cycles per iteration of `for i in range(2000): BODY`, the
+    /// empty loop's subtracted (threadsnake-graphics Part 1's measure; the
+    /// frame quantum, ~37,000 cycles each end, is ~40 an iteration).
+    fn ig_cost(body: &str) -> i64 {
+        const N: i64 = 2000;
+        let run = |body: &str| -> i64 {
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            assert_eq!(r.exec("import iigs; iigs.shr(320)", 600).unwrap().text, "");
+            r.load_program(&format!("import iigs\nfor i in range({N}):\n    {body}\n")).unwrap();
+            let c0 = r.m.cpu.cycles;
+            assert_eq!(r.exec("run()", 100_000).unwrap().text, "", "{body}");
+            (r.m.cpu.cycles - c0) as i64
+        };
+        (run(body) - run("pass")) / N
+    }
+
+    /// threadsnake-graphics U1: an `iigs.*` call's overhead is cut (Part 1's
+    /// targets: plot <= 2,000 cycles, an 8x8 fill <= 4,500; the baseline
+    /// was 4,200 and 9,990). Each of A, B, C1 and C2 tightens its rows.
+    #[test]
+    fn iigs_calls_cost_what_part_1_targets() {
+        for (body, most) in [
+            ("iigs.plot(10, 10, 3)", 2_000),        // A: the attribute's cached; B: the move
+            ("iigs.fill(8, 8, 15, 15, 3)", 4_500),  // B: five values moved; C1: read straight; C2: ticks by work; C3: rows
+            ("iigs.line(8, 8, 15, 15, 3)", 4_600),  // C1
+            ("iigs.rect(8, 8, 15, 15, 3)", 5_150),  // C1, C2
+        ] {
+            let c = ig_cost(body);
+            eprintln!("{body}: {c} cycles a call");
+            assert!(c <= most, "{body}: {c} cycles a call, over {most}");
+        }
+    }
+
+    /// threadsnake-graphics U6: iigs.ticks() is the frames counted (the
+    /// frame routine's ig_fc, 32 bits wide): at the prompt and in a busy
+    /// loop it agrees with the emulator's frames, and it carries past
+    /// 65,535. iigs.vbl() returns as the beam enters the vertical blank
+    /// (line 192), one frame apart when called back to back, and its
+    /// edges are counted.
+    #[test]
+    fn iigs_ticks_counts_frames_and_vbl_returns_in_the_blank() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        let mut ex = |r: &mut crate::threadsnake::Repl, l: &str| r.exec(l, 600).unwrap();
+        assert_eq!(ex(&mut r, "import iigs; t = iigs.ticks(); print(type(t).__name__, t >= 0)").text, "int True\n");
+        r.frames(30);
+        let o = ex(&mut r, "print(iigs.ticks() - t)");
+        let d: i64 = o.text.trim().parse().unwrap();
+        assert!((30..=33 + o.frames as i64).contains(&d), "{d} ticks over 30 frames and {} more", o.frames);
+        r.load_program("import iigs\nt = iigs.ticks()\ni = 0\nwhile i < 3000:\n    i += 1\nprint(iigs.ticks() - t)\n").unwrap();
+        let entry = sym("igb_ticks");
+        let mut at = Vec::new();
+        let o = r.exec_hook("run()", 600, entry, &mut |m| at.push(m.sys.frame)).unwrap();
+        let d: i64 = o.text.trim().parse().unwrap();
+        assert_eq!(at.len(), 2);
+        let frames = (at[1] - at[0]) as i64;
+        assert!(d >= 20 && (d - frames).abs() <= 1, "a busy loop: {d} ticks in {frames} frames");
+        assert_eq!(ex(&mut r, "t = iigs.ticks(); iigs.vbl(); iigs.vbl(); iigs.vbl(); print(iigs.ticks() - t)").text, "3\n");
+        // past 16 bits: the count's low word near its end
+        let fc = sym("ig_fc");
+        crate::cpu::Bus::write(&mut r.m.sys, fc, 0xF0);
+        crate::cpu::Bus::write(&mut r.m.sys, fc + 1, 0xFF);
+        r.frames(40);
+        let o = ex(&mut r, "print(iigs.ticks())");
+        let t: i64 = o.text.trim().parse().unwrap();
+        assert!((65536 + 20..65536 + 45).contains(&t), "{t}");
+        // vbl's returns: in the blank's first lines, a frame apart
+        let back = sym("ig_vblx");
+        let mut at: Vec<(usize, u64)> = Vec::new();
+        let o = r.exec_hook("iigs.vbl(); iigs.vbl(); x = 1; iigs.vbl()", 600, back, &mut |m| at.push((m.sys.line, m.cpu.cycles))).unwrap();
+        assert_eq!(o.text, "");
+        assert_eq!(at.len(), 3, "{at:?}");
+        for &(line, _) in &at {
+            assert!((192..=194).contains(&line), "vbl returned at line {line}: {at:?}");
+        }
+        let gap = at[1].1 - at[0].1;
+        assert!((30_000..45_000).contains(&gap), "back to back, {gap} cycles apart");
+        assert_eq!(ex(&mut r, "iigs.vbl(1)").text.lines().last().unwrap(), "TypeError: vbl expected 0 arguments, got 1");
+        assert_eq!(ex(&mut r, "iigs.ticks(1)").text.lines().last().unwrap(), "TypeError: ticks expected 0 arguments, got 1");
+    }
+
+    /// threadsnake-graphics U1-C2: the drawing natives sample the frame
+    /// clock by work done, not a row (or a line, or 256 bytes) at a time,
+    /// and the samples stay well under a frame (~37,000 cycles) apart, as
+    /// #69 asks: at most 12,000 cycles from the native's entry, between
+    /// samples (ig_gsync's and ig_gtick_l's), and to its end (ig_none), on
+    /// the dearest draws in both modes. A row costs at most ~1,300.
+    #[test]
+    fn iigs_draws_sample_the_clock_by_work_well_under_a_frame_apart() {
+        let (tick, sync, done) = (sym("ig_gtick_l"), sym("ig_gsync"), sym("ig_none"));
+        for (mode, draw, native, most) in [
+            ("iigs.shr(320)", "iigs.fill(0, 0, 319, 199, 3)", "igb_fill", 70),
+            ("iigs.shr(640)", "iigs.fill(0, 0, 639, 199, 3)", "igb_fill", 70),
+            ("iigs.shr(320)", "iigs.fill(0, 0, 1, 199, 3)", "igb_fill", 40),
+            ("iigs.shr(320)", "iigs.fill(-4000, 0, 4000, 199, 3)", "igb_fill", 70),
+            ("iigs.shr(320)", "iigs.rect(0, 0, 319, 199, 3)", "igb_rect", 40),
+            ("iigs.shr(320)", "iigs.line(0, 0, 319, 199, 3)", "igb_line", 40),
+            ("iigs.shr(320)", "iigs.clear(5)", "igb_clear", 70),
+            ("iigs.shr(640)", "iigs.clear(1)", "igb_clear", 70),
+            ("iigs.shr(320)", "iigs.shr(640)", "igb_shr", 40),
+            ("iigs.shr(320)", "iigs.hgr()", "igb_hgr", 40),
+        ] {
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            assert_eq!(r.exec(&format!("import iigs; {mode}"), 600).unwrap().text, "");
+            let entry = sym(native);
+            let (mut on, mut last, mut gap, mut ticks, mut ended) = (false, 0u64, 0u64, 0usize, false);
+            let o = r.exec_hook(draw, 600, crate::threadsnake::EVERY, &mut |m| {
+                let pc = (m.cpu.pbr as u32) << 16 | m.cpu.pc as u32;
+                if pc == entry && !ended {
+                    (on, last) = (true, m.cpu.cycles);
+                } else if on && (pc == tick || pc == sync || pc == done) {
+                    gap = gap.max(m.cpu.cycles - last);
+                    last = m.cpu.cycles;
+                    if pc == tick { ticks += 1; }
+                    if pc == done { (on, ended) = (false, true); }
+                }
+            }).unwrap();
+            assert_eq!(o.text, "", "{draw}");
+            assert!(ended, "{draw}: never reached ig_none");
+            eprintln!("{mode}; {draw}: {ticks} ticks, the widest gap {gap} cycles");
+            assert!(gap <= 12_000, "{draw}: samples {gap} cycles apart");
+            assert!(ticks <= most, "{draw}: {ticks} ticks, over {most}");
+        }
+    }
+
     /// T6b U3b (#24, #25): ig_args clears its keyword list after each use,
     /// so a native given keywords (bi_kwok) without a list of its own
     /// refuses them. Probed on a ROM where palette takes keywords.
@@ -2216,6 +2326,13 @@ mod tests {
             prog += "iigs.fill(-10, -10, 20, 5, 1)\n";
             want.fill((600, 150), (700, 151), 1);
             prog += "iigs.fill(600, 150, 700, 151, 1)\n";
+            // U1-C3: whole-byte spans crossing the 640 lines, aligned in
+            // both modes, in 320's only, and clipped wide
+            for ((x0, y0), (x1, y1), c) in [((8, 140), (15, 160), 1), ((2, 145), (9, 155), 2), ((4, 146), (11, 154), 3),
+                                            ((0, 148), (639, 153), 1), ((-3, 147), (1000, 152), 2), ((316, 149), (323, 152), 3)] {
+                want.fill((x0, y0), (x1, y1), c);
+                prog += &format!("iigs.fill({x0}, {y0}, {x1}, {y1}, {c})\n");
+            }
             want.rect((10, 20), (5, 145), 2);
             prog += "iigs.rect(10, 20, 5, 145, 2)\n";
             want.rect((100, 149), (330, 152), 1);
@@ -3179,7 +3296,7 @@ mod tests {
         let sync = "        jsr ig_dsync            ; (the counter clock's sync: #69, #75)\n";
         for (file, cut, put) in [("threadsnake/iigs.s", format!("igb_line:\n{sync}"), "igb_line:\n".to_string()),
                                  ("threadsnake/gc.s", "        FRAME_ENTER @nt         ; (the collector's ticks: U6b, #75)\n".to_string(), String::new()),
-                                 ("threadsnake/iigs.s", "        jsr ig_dtick            ; (a tick a row)\n        inc ig_y\n".to_string(), "        jsr ig_dtick            ; (a tick a row)\n        jsr ig_frame\n        inc ig_y\n".to_string())] {
+                                 ("threadsnake/iigs.s", "        jsr ig_dtick\n@nt:    inc ig_y\n".to_string(), "        jsr ig_dtick\n        jsr ig_frame\n@nt:    inc ig_y\n".to_string())] {
             let cut_files: Vec<(&str, String)> = files.iter().map(|(n, t)| {
                 if *n == file {
                     assert!(t.contains(&cut), "{cut}");

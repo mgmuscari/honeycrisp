@@ -143,7 +143,8 @@ IG_GCSWEEP = $0400            ; the collector's ticks (#47): every 1 KB of the s
 IG_GCRESCAN = $0400           ; and of a rescan, 64 cells, 16 objects marked (each
                               ; well under a frame apart: ig_gtick's test needs it)
 ig_t0      = ig_tf + 4        ; play(): ig_fc at its entry, its track's start (#76)
-IG_END     = ig_t0 + 2
+ig_fch     = ig_t0 + 2        ; ig_fc's high word: ticks() (threadsnake-graphics U6)
+IG_END     = ig_fch + 2
 ; The name lines (modules.s, U3c): a site's miss asks them before the
 ; dict, so a name another site found costs no hash and no probe. GLL_N
 ; lines of GLL_SIZE bytes, keyed by (name, dict): the name ($FFFF: none),
@@ -1059,10 +1060,10 @@ BI_WAVETAB = BI_N + 17
 BI_STOP    = BI_N + 18
 BI_PLAY    = BI_N + 19
 BI_PLAYING = BI_N + 20
-BI_BLIT    = BI_N + 21      ; (graphics U5: blit.s)
-BI_COPY    = BI_N + 22      ; (graphics U6: blit.s)
-BI_VBL     = BI_N + 23
-BI_TICKS   = BI_N + 24
+BI_VBL     = BI_N + 21    ; (threadsnake-graphics U6)
+BI_TICKS   = BI_N + 22
+BI_BLIT    = BI_N + 23      ; (graphics U5: blit.s)
+BI_COPY    = BI_N + 24      ; (graphics U6: blit.s)
         .assert BI_END < 256, "rs_op is RS_CALL + a builtin's number (#9)"
 ; builtins that are also types (isinstance, <class '...'>)
 BI_PRINT   = 0              ; (U9: its restart record)

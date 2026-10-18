@@ -11,9 +11,7 @@
 ; =====================================================================
 
         LONG bl_blit_l, bl_blit
-        LONG sc_copy_l, sc_copy         ; (U6)
-        LONG sc_vbl_l, sc_vbl
-        LONG sc_ticks_l, sc_ticks
+        LONG sc_copy_l, sc_copy         ; (U6; vbl and ticks are iigs.s's)
 
 ; ---- state ($03:2100-$23FF, graphics' region after bytearray's) -----
 bl_keep    = $032100        ; per byte: 1 bits where its pixel is the key's
@@ -28,10 +26,7 @@ bl_rows    = bl_cols + 2    ; rows drawn
 bl_src     = bl_rows + 2    ; the first drawn row's first byte (4)
 bl_dst     = bl_src + 4     ; and where it goes (4)
 bl_tk      = bl_dst + 4     ; bytes drawn since the last tick
-sc_hi      = bl_tk + 2      ; ticks(): the count's high word,
-sc_last    = sc_hi + 2      ; ig_fc as last seen,
-sc_chk     = sc_last + 2    ; and sc_hi ^ $5AA5 (else neither is set yet)
-BL_END     = sc_chk + 2
+BL_END     = bl_tk + 2
         .assert BA_END <= bl_keep && BL_END <= $032400, "blit's state, after bytearray's, in graphics' region"
 BL_TICK    = 2048           ; bytes between the frame clock's ticks
 
@@ -837,63 +832,6 @@ sc_160: asl a
         asl a
         clc
         adc mp
-        rts
-
-; vbl(): wait until the next vertical blank starts ($C019 bit 7 rising:
-; out of a blank first, if in one), through vm_poll (Ctrl-C, KILL, and
-; the frame routine, which counts the frame).
-; Entry A16 I16 (bi_args, bi_argc), DBR = $FF; exit A16 I16, r0 None.
-sc_vbl: ldx #0
-        ldy #0
-        jsl bi_nargs_l
-@out:   jsl vm_poll_l
-        lda f:$00C019
-        and #$0080
-        bne @out
-@in:    jsl vm_poll_l
-        lda f:$00C019
-        and #$0080
-        beq @in
-        jsl vm_poll_l           ; (the edge counted now: ticks() sees it)
-        jmp ig_none
-
-; ticks(): the frames (60ths of a second) the frame routine has counted
-; (ig_fc, from import iigs on), carried past 16 bits: an int.
-; Entry A16 I16 (bi_args, bi_argc), DBR = $FF; exit A16 I16, r0 the int.
-sc_ticks:
-        ldx #0
-        ldy #0
-        jsl bi_nargs_l
-        lda f:ig_mon            ; (an edge already passed counted first, so
-        beq @now                ; the count is now's)
-        jsr ig_frame
-@now:   lda f:sc_hi             ; a high word not set yet: 0
-        eor #$5AA5
-        cmp f:sc_chk
-        beq @set
-        lda #$0000
-        sta f:sc_hi
-        lda f:ig_fc
-        sta f:sc_last
-        lda #$5AA5
-        sta f:sc_chk
-@set:   lda f:ig_fc             ; below the last seen: it wrapped
-        cmp f:sc_last
-        sta f:sc_last
-        bcs @r
-        lda f:sc_hi
-        inc a
-        and #$3FFF              ; (31 bits: 2^30 frames, 207 days)
-        sta f:sc_hi
-        eor #$5AA5
-        sta f:sc_chk
-@r:     lda f:sc_last           ; r0 = hi:lo << 1 | 1
-        asl a
-        ora #$0001
-        sta r0
-        lda f:sc_hi
-        rol a
-        sta r0+2
         rts
 
 sc_spec: .word 6, 6, 0

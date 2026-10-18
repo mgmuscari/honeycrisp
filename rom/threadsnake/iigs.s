@@ -60,6 +60,8 @@ ig_yhi     = m0+2
         LONG igb_stop_l, igb_stop
         LONG igb_play_l, igb_play
         LONG igb_playing_l, igb_playing
+        LONG igb_vbl_l, igb_vbl
+        LONG igb_ticks_l, igb_ticks
         LONG ig_untrack_l, ig_untrack   ; (repl.s ts_repl's: >>> stops play()'s tracks)
         LONG ig_bell_l, ig_bell         ; (repl.s ts_putc's: $07 once the voices are set up)
 
@@ -87,10 +89,10 @@ bm_iigs:
         .byte "stop = <stop>",10
         .byte "play = <play>",10
         .byte "playing = <playing>",10
-        .byte "blit = <blit>",10
-        .byte "copy = <copy>",10
         .byte "vbl = <vbl>",10
         .byte "ticks = <ticks>",10
+        .byte "blit = <blit>",10
+        .byte "copy = <copy>",10
         .byte 0
 
 ; Super hi-res memory, $E1 (long, always: DBR stays $FF).
@@ -451,17 +453,18 @@ igb_plot:
         bcc @slow
         cmp #16
         bcs @slow
-        sta f:ig_v+4
-        ldy #4
+        tax                     ; (the colour; x and y straight to the
+        ldy #4                  ; drawing's own: U1-C1)
         lda [bi_args],y
         lsr a
         bcc @slow
-        sta f:ig_v+2
+        sta ig_y
         lda [bi_args]
         lsr a
         bcc @slow
-        sta f:ig_v
-        jsr ig_plot
+        sta ig_x
+        txa
+        jsr ig_plotc
         jmp ig_c4
 @slow:  ldx #ig_splot & $FFFF
         jsr ig_args
@@ -476,28 +479,127 @@ ig_splot: .word 3, 3, 0
 ; mode; the colour checked against every line they touch first.
 igb_line:
         jsr ig_dsync            ; (the counter clock's sync: #69, #75)
-        ldx #ig_sbox & $FFFF
-        jsr ig_args
+        jsr ig_box
         jsr ig_line
         jmp ig_c4
 igb_rect:
         jsr ig_dsync            ; (the counter clock's sync: #69, #75)
-        ldx #ig_sbox & $FFFF
-        jsr ig_args
+        jsr ig_box
         jsr ig_rect
         jmp ig_c4
 igb_fill:
         jsr ig_dsync            ; (the counter clock's sync: #69, #75)
-        ldx #ig_sbox & $FFFF
-        jsr ig_args
+        jsr ig_box
         jsr ig_fill
         jmp ig_c4
+
+; line's, rect's and fill's arguments into ig_v. Five ints, the corners
+; 0-4095 and the colour 0-15, no keywords, the common way, are read
+; straight off their cells, as plot's (threadsnake-graphics U1-C1);
+; anything else goes through ig_args (its conversions and errors).
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+ig_box:
+        lda bi_argc
+        cmp #5
+        bne @slow
+        lda f:bi_kwc
+        bne @slow
+        ldy #2                  ; (every high word 0: a small int, or 0)
+        lda [bi_args],y
+        ldy #6
+        ora [bi_args],y
+        ldy #10
+        ora [bi_args],y
+        ldy #14
+        ora [bi_args],y
+        ldy #18
+        ora [bi_args],y
+        bne @slow
+        ldy #16
+        lda [bi_args],y
+        lsr a
+        bcc @slow
+        cmp #16
+        bcs @slow
+        sta f:ig_v+8
+        ldy #12
+        lda [bi_args],y
+        lsr a
+        bcc @slow
+        cmp #4096
+        bcs @slow
+        sta f:ig_v+6
+        ldy #8
+        lda [bi_args],y
+        lsr a
+        bcc @slow
+        cmp #4096
+        bcs @slow
+        sta f:ig_v+4
+        ldy #4
+        lda [bi_args],y
+        lsr a
+        bcc @slow
+        cmp #4096
+        bcs @slow
+        sta f:ig_v+2
+        lda [bi_args]
+        lsr a
+        bcc @slow
+        cmp #4096
+        bcs @slow
+        sta f:ig_v
+        rts
+@slow:  ldx #ig_sbox & $FFFF
+        jmp ig_args
 ig_sbox: .word 5, 5, 0
         .word 0, 0, 0, IGK_XYR, ef_igxy & $FFFF
         .word 0, 0, 0, IGK_XYR, ef_igxy & $FFFF
         .word 0, 0, 0, IGK_XYR, ef_igxy & $FFFF
         .word 0, 0, 0, IGK_XYR, ef_igxy & $FFFF
         .word 0, 0, 0, 16, ef_igc16 & $FFFF
+
+; vbl(): back as the beam enters the next vertical blank ($C019 rising,
+; line 192), the edge counted on the way (the edge clock, ig_frame, at
+; each sample: no counter-clock region here). Already in the blank, the
+; next one. (threadsnake-graphics U6)
+igb_vbl:
+        lda bi_argc
+        beq @in
+        ldx #0
+        ldy #0
+        jsl bi_nargs_l
+@in:    jsr ig_frame            ; in the blank now: wait for its end
+        lda f:$00C019
+        bit #$0080
+        bne @in
+@out:   jsr ig_frame            ; then for the next one's start
+        lda f:$00C019
+        bit #$0080
+        beq @out
+        jsr ig_frame
+ig_vblx:                        ; (rom.rs: the beam where vbl() returns)
+        jmp ig_none
+
+; ticks(): the frames counted (60 a second, ig_fch:ig_fc), an int; a
+; pending edge counted first. Only differences mean anything: it counts
+; while iigs is imported, from whatever it was. (threadsnake-graphics U6)
+igb_ticks:
+        lda bi_argc
+        beq @in
+        ldx #0
+        ldy #0
+        jsl bi_nargs_l
+@in:    jsr ig_frame
+        lda f:ig_fch            ; (n << 1 | 1, 30 bits: years of frames)
+        and #$3FFF
+        sta r0+2
+        lda f:ig_fc
+        asl a
+        rol r0+2
+        ora #$0001
+        sta r0
+        rts
 
 ; pixel(x, y): the colour there (an int); off the screen, ValueError.
 igb_pixel:
@@ -547,8 +649,8 @@ igb_hgr:
         clc
         adc #16
         tax
-        and #$00FF              ; (a tick every 256 bytes)
-        bne @c0
+        and #$03FF              ; (a tick every 1,024 bytes, ~4,500
+        bne @c0                 ; cycles: U1-C2)
         jsr ig_dtick
 @c0:    lda #$0000
         cpx #$2000
@@ -761,6 +863,11 @@ ig_fwork:
         lda f:ig_fc
         inc a
         sta f:ig_fc
+        bne @lo                 ; (its high word: ticks()'s, U6)
+        lda f:ig_fch
+        inc a
+        sta f:ig_fch
+@lo:
         lda f:ig_mon
         bit #IGM_MOUSE
         beq @nm
@@ -909,6 +1016,23 @@ ig_dtick:
 @x:     pla
         plp
         rts
+
+; A units of drawing work done (U1-C2): ig_tk counts them down from 31,
+; and when they run out the clock is sampled (ig_dtick), as ig_bres does
+; a point a unit. A unit is at most ~250 cycles of drawing (a point;
+; a fill row is 2 + its width / 64, a rect's side row 2), so samples stay
+; under ~8,000 cycles apart (#69). Entry A16 I16; exit A16 I16. A
+; clobbered.
+ig_work:
+        eor #$FFFF
+        sec
+        adc f:ig_tk
+        sta f:ig_tk
+        bpl @x
+        lda #31
+        sta f:ig_tk
+        jsr ig_dtick
+@x:     rts
 
 
 ; The voices' tick: the enabled count, then each sounding voice past its
@@ -2429,8 +2553,8 @@ ig_shr:
         clc
         adc #16
         tax
-        and #$00FF              ; (a tick every 256 bytes: the voices'
-        bne @px0                ; time holds, #37)
+        and #$03FF              ; (a tick every 1,024 bytes, ~4,500
+        bne @px0                ; cycles: the voices' time holds, #37)
         jsr ig_dtick
 @px0:   lda #$0000
         cpx #32000
@@ -2546,8 +2670,11 @@ ig_clear:
         dey
         bne @b
         inc mp
-        jsr ig_dtick            ; (a tick a line)
-        cpx #32000
+        lda mp                  ; (a tick each 4 lines, ~5,000 cycles:
+        and #$0003              ; U1-C2, #69)
+        bne @nt
+        jsr ig_dtick
+@nt:    cpx #32000
         bne @line
         clc
         rts
@@ -2682,9 +2809,12 @@ ig_plot:
         sta ig_x
         lda f:ig_v+2
         sta ig_y
-        sta ig_ylo
-        sta ig_yhi
         lda f:ig_v+4
+; ig_x, ig_y given, A = the colour (igb_plot's common way).
+ig_plotc:
+        ldx ig_y
+        stx ig_ylo
+        stx ig_yhi
         jsr ig_prep
         jsr ig_ccheck           ; (one rule, #25: a 640 line at y refuses
         bcs @x                  ; c past 3, whatever x is)
@@ -2912,18 +3042,177 @@ ig_fill:
         bpl @y0
         lda #$0000
 @y0:    sta ig_y
+        lda ig_dx               ; ig_dy: a row's work, 2 + its width on
+        bpl @d0                 ; the screen (0 .. 639) / 64 (ig_tk's
+        lda #$0000              ; units, ig_bres's points: a full row ~7,
+@d0:    sta ig_dy               ; ~1,500 cycles; U1-C2)
+        lda ig_sx
+        cmp #640
+        bmi @s0
+        lda #639
+@s0:    sec
+        sbc ig_dy
+        bpl @w0
+        lda #$0000
+@w0:    lsr a
+        lsr a
+        lsr a
+        lsr a
+        lsr a
+        lsr a
+        clc
+        adc #2
+        sta ig_dy
+        lda #639                ; the rows' shapes, per mode (U1-C3): when
+        ldx #$0003              ; the span is whole bytes on such a line,
+        jsr ig_fshape           ; its first byte, how many and the byte
+        lda mp+7                ; pair, kept on the stack; a line of the
+        jsr ig_fpair            ; other kind (a ragged end, nothing on
+        lda #319                ; it) is ig_span's
+        ldx #$0001
+        jsr ig_fshape
+        lda mp+6
+        jsr ig_fpair
+        lda ig_y                ; 1,s: the line's start (from IG_PIX)
+        asl a                   ; 3,s 320's pair, 5,s its first byte, 7,s
+        asl a                   ; how many (0: ig_span's); 9,s, 11,s,
+        asl a                   ; 13,s: 640's
+        asl a
+        asl a
+        pha
+        asl a
+        asl a
+        clc
+        adc 1,s
+        sta 1,s
 @row:   lda ig_y
         cmp #200
         bcs @done
         cmp ig_y1
         beq @one
         bpl @done
-@one:   jsr ig_span             ; (ig_dx .. ig_sx in line ig_y)
-        jsr ig_dtick            ; (a tick a row)
-        inc ig_y
-        bra @row
-@done:
+@one:   tax
+        lda f:IG_SCB,x
+        bit #$0080
+        bne @r640
+        lda 7,s
+        beq @span
+        tay
+        lda 1,s
         clc
+        adc 5,s
+        tax
+        lda 3,s
+        bra @draw
+@r640:  lda 13,s
+        beq @span
+        tay
+        lda 1,s
+        clc
+        adc 11,s
+        tax
+        lda 9,s
+@draw:  cpy #$8000              ; (a few whole words: -how many)
+        bcs @words
+        sta ig_fw
+        jsr ig_bytes
+        bra @tk
+@words: sta f:IG_PIX,x
+        inx
+        inx
+        iny
+        bne @words
+        bra @tk
+@span:  jsr ig_span             ; (ig_dx .. ig_sx in line ig_y)
+@tk:    lda f:ig_tk             ; (a tick by work done, as ig_bres's)
+        sec
+        sbc ig_dy
+        sta f:ig_tk
+        bpl @nt
+        lda #31
+        sta f:ig_tk
+        jsr ig_dtick
+@nt:    inc ig_y
+        lda 1,s
+        clc
+        adc #160
+        sta 1,s
+        bra @row
+@done:  tsc                     ; (the shapes dropped)
+        clc
+        adc #14
+        tcs
+        clc
+        rts
+
+; ig_fill's shape of a line whose last pixel is A (319, 639) and whose
+; bytes hold X + 1 pixels (X: 1, 3): pushed under the return, how many
+; bytes (0: not whole bytes, or none on the line; fewer than 16 from an
+; even byte, an even number: minus how many words, ig_fill's own loop),
+; then the first's offset (on top). Then ig_fpair pushes the byte A twice. ig_dx .. ig_sx the span.
+; Entry A16 I16; exit A16 I16, two cells more on the stack. A, X, Y,
+; ig_x, ig_x1 clobbered.
+ig_fshape:
+        cmp ig_sx               ; last = min(sx, A), first = max(dx, 0)
+        bmi @l
+        lda ig_sx
+@l:     sta ig_x1
+        lda ig_dx
+        bpl @f
+        lda #$0000
+@f:     sta ig_x
+        stx ig_e2
+        and ig_e2               ; whole bytes: first's low bits 0, last's
+        bne @no                 ; all 1, first <= last
+        lda ig_x1
+        and ig_e2
+        cmp ig_e2
+        bne @no
+        lda ig_x1
+        cmp ig_x
+        bmi @no
+        sec                     ; how many: (last - first + 1) / (X + 1)
+        sbc ig_x
+        inc a
+        lsr a
+        cpx #$0001
+        beq @n1
+        lsr a
+@n1:    tay
+        lda ig_x                ; the first: first / (X + 1)
+        lsr a
+        cpx #$0001
+        beq @f1
+        lsr a
+@f1:    sta ig_x
+        tya                     ; a few whole words?
+        cmp #16
+        bcs @bytes
+        ora ig_x
+        lsr a
+        bcs @bytes
+        tya
+        lsr a
+        eor #$FFFF
+        inc a
+        tay
+@bytes: lda ig_x
+        bra @put
+@no:    ldy #$0000
+        tya
+@put:   plx                     ; (the return)
+        phy                     ; how many
+        pha                     ; the first
+        phx
+        rts
+ig_fpair:
+        and #$00FF
+        sta ig_e2
+        xba
+        ora ig_e2
+        plx
+        pha
+        phx
         rts
 
 ; rect(x0, y0, x1, y1, c): the outline, corners inclusive, clipped.
@@ -2950,7 +3239,8 @@ ig_rect:
         jsr ig_span             ; the bottom
         lda ig_err              ; the sides, between
         sta ig_y
-@side:  jsr ig_dtick            ; (a tick a row)
+@side:  lda #2                  ; (a tick by work: a row's two dots)
+        jsr ig_work
         inc ig_y
         lda ig_y
         cmp ig_dy

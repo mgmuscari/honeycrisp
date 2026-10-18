@@ -367,8 +367,8 @@ ig_names:
         .byte 5,"<hgr>", 7,"<hplot>", 7,"<hline>", 7,"<mouse>", 6,"<tone>"
         .byte 6,"<note>", 12,"<instrument>", 11,"<wavetable>", 6,"<stop>"
         .byte 6,"<play>", 9,"<playing>"
-        .byte 6,"<blit>"                ; (graphics U5)
-        .byte 6,"<copy>", 5,"<vbl>", 7,"<ticks>" ; (graphics U6)
+        .byte 5,"<vbl>", 7,"<ticks>"  ; (threadsnake-graphics U6)
+        .byte 6,"<blit>", 6,"<copy>"    ; (graphics U5, U6)
 ; ...then the names of methods and of the attributes and keyword arguments
 ; builtins know (methods.s: MT_FIRST + j is the j-th).
 mt_names:
