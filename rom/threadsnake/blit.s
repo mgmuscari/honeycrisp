@@ -91,6 +91,13 @@ bl_blit:
         lda f:ig_vh+8
         sta t0+2
         jsr bl_data
+        lda #$0000              ; (no mask: sprite.s's draw sets one)
+        sta f:sp_mk
+; ...p1 the data's bytes, m1 how many, ig_v = x, y, w, h, ig_v+10 and
+; ig_vh+10 the key's cell ($FFFF high: none), sp_mk a mask's offset from
+; the data (0: none): the rest of blit (sprite.s draw's fallback joins
+; here, graphics U8).
+bl_core:
         lda f:ig_v+2            ; the mode: line y's (clamped to the screen)
         bpl @y0
         lda #$0000
@@ -155,7 +162,11 @@ bl_blit:
         jsr bl_clip             ; carry set: nothing to draw
         bcc @draw
         jmp ig_none
-@draw:  lda f:bl_key
+@draw:  lda f:sp_mk             ; a sprite's mask (sprite.s, graphics U8)
+        beq @nmk
+        jsr sp_mloop
+        jmp ig_none
+@nmk:   lda f:bl_key
         cmp #$FFFF
         beq @plain
         jsr bl_tables
@@ -560,7 +571,11 @@ bl_tables:
         sta f:bl_vk,x
         M16
         inx
-        cpx #256
+        txa                     ; (a tick each 32 bytes, ~6,000 cycles:
+        bit #$001F              ; the tables cost ~50,000, graphics U8)
+        bne @nt
+        jsr ig_dtick
+@nt:    cpx #256
         bne @v
         pla
         sta f:bl_kt

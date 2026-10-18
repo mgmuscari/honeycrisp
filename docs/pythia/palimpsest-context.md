@@ -5,16 +5,17 @@ its oracle: what it has behaves as CPython's, except where noted here. import re
 disk (sys, math, string, iigs: built in); open() reads, writes ('w') and appends ('a'). A relative path is from
 '/': the 5.25" disk's root, else the first 3.5" disk's; with no disk, a write is OSError [Errno 19].
 A 5.25" open('w') and close cost about 15 s together: build the text first and write it in one call, or save(name, text).
-iigs, the machine's own (no CPython counterpart): iigs.shr(mode=320, clear=True) super hi-res on (320 or 640;
+iigs, the machine's own (not CPython's): iigs.shr(mode=320, clear=True) super hi-res on (320 or 640;
 clear=False keeps the picture), iigs.text(), iigs.palette(n, i, rgb) ($0RGB), iigs.scb(y, v), iigs.clear(c=0),
 iigs.plot(x, y, c), iigs.pixel(x, y), iigs.line(x0, y0, x1, y1, c),
 iigs.rect(...) (the outline), iigs.fill(...): c 0-15 (0-3 on a 640 line), clipped.
-iigs.blit(x, y, w, h, data, key=None): data's bytes, packed as the screen's (x, w even; on 640, 4s), at
-(x, y), clipped; key's colour shows through. iigs.copy(x0, y0, x1, y1, dx, dy) moves that box by
-(dx, dy) (scrolling); iigs.vbl() waits for the next vertical blank; iigs.ticks() counts frames.
-iigs.hgr() hi-res page 1, cleared; iigs.hplot(x, y, c), iigs.hline(x0, y0, x1, y1, c): c Applesoft's HCOLOR 0-7.
-iigs.mouse() is (x, y, down): the pointer in the SHR mode's pixels of its line.
-Pitches are centi-Hz: 44000 = A4 (2000-1000000). iigs.tone(pitch, frames) plays one and returns when it ends (a frame is 1/60 s).
+iigs.blit(x, y, w, h, data, key=None): data's bytes packed as the screen's (x, w even; 640: 4s) at
+(x, y), clipped, key clear. iigs.sprite(w, h, data, key=None, mask=None) compiles
+those (mask: shows where nonzero); iigs.draw(s, x, y): 3x+ faster.
+iigs.copy(x0, y0, x1, y1, dx, dy) moves that box by (dx, dy); iigs.vbl() waits for vertical blank; iigs.ticks(): frames.
+iigs.hgr() hi-res page 1, cleared; iigs.hplot(x, y, c), iigs.hline(x0, y0, x1, y1, c): c HCOLOR 0-7.
+iigs.mouse() is (x, y, down) in its line's SHR pixels.
+Pitches are centi-Hz: 44000 = A4 (2000-1000000). iigs.tone(pitch, frames) plays one till it ends (60 frames/s).
 Voices 0-7 play under the program: iigs.note(v, pitch, frames=60) sounds v now and stops it after frames
 unless renewed (0: a rest); iigs.instrument(v, wave='triangle', vol=192) (sine, square, saw,
 triangle, or iigs.wavetable(name, samples): 256 ints 1-255); iigs.stop(v=None),

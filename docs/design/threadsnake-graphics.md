@@ -181,6 +181,69 @@ machine's heap.
 **Targets:** a 16×16 masked sprite in under 3,000 cycles (10+ a frame
 beside the moves); a full-width 8-line scroll in under a frame.
 
+### Part 5. Compiled sprites (U8; Maddy, 2026-10-18)
+
+blit's keyed draw floors at ~25 cycles a byte (a table-driven mask per
+byte). The 65816 answer is code made from the sprite's own bytes, so
+each pixel costs one store.
+
+- `s = iigs.sprite(w, h, data, key=None)` takes w, h, data and key as
+  blit does. It compiles once, for the mode of line 0 at that moment,
+  and returns a sprite: a new heap type, `type(s).__name__ == 'sprite'`.
+  `iigs.draw(s, x, y)` draws it. This is a module function rather than
+  `s.draw`: it takes U1-A's module-attribute fast path, and no method
+  row is added (reviewer #18, #3.2).
+- **The object** (TY_SPRITE, which the collector never scans) holds the
+  w, h, key and mode, a **snapshot** of the data's bytes taken at
+  compile time (so a bytearray changed later changes neither path), and
+  the code. Its size is counted in one pass before the allocation and
+  checked after the emit. Over one bank: ValueError. The collector
+  never moves an object (gc.s), and the code is position-independent
+  anyway: long,X addressing only, with no reference to itself.
+- **The code** runs with X = the sprite's top-left byte offset in the
+  screen. Every instruction is one of these templates, at 16-bit M and
+  X throughout (reviewer #18.1):
+  - a prologue: `REP #$30`;
+  - each byte pair: opaque `LDA #v; STA $E1xxxx,X`; partly keyed
+    `LDA $E1xxxx,X; AND #keep; ORA #v; STA $E1xxxx,X`; wholly keyed,
+    nothing;
+  - `JSL` to the frame clock's tick, after a row once ~6,000 cycles of
+    stores have been emitted since the last, so the clock's guarantee
+    holds at any size (Part 1's Rule);
+  - `RTL`.
+
+  keep and v come from blit's own tables (bl_keep, bl_vk) for the key
+  and mode, so the bytes stored are blit's by construction. A row with
+  an odd number of bytes ends with a pair whose second byte is kept.
+  That byte, one past the sprite's row, is read and written back
+  unchanged.
+- **mask= (Maddy, 2026-10-18: alpha).** `iigs.sprite(..., mask=m)`
+  takes m (a str or bytearray, the same size and packing as data) in
+  place of key. Giving both is a ValueError. A pixel shows where its
+  mask pixel is nonzero, so the sprite can use all 16 colours. It
+  compiles to the same templates: keep is bl_keep's for key 0 of the
+  mask's byte, and v is the data's bits outside keep. The draw costs the
+  same as a keyed one. The mask is copied with the data. The fallback is
+  blit's own path (mode, alignment, clipping, errors) with one extra row
+  loop (sprite.s sp_mloop, picked at blit.s bl_core's draw by sp_mk).
+  blit gains no mask= of its own: that's the smaller change, and it
+  leaves blit's API alone. Pinned against a Rust model of the mask, in
+  both modes, under torture.
+- **The compiled path runs only when** the sprite is wholly on the
+  screen, x is whole bytes, and line y is in the compiled mode.
+  Otherwise draw is `blit(x, y, w, h, snapshot, key)`, which has the
+  same behaviour, clipping and errors (in blit's words) and is only
+  slower.
+- **Pins:** draw and blit leave identical screens for random sprites,
+  keyed and plain, in both modes, at several positions, off each edge,
+  and after a mode change. The snapshot holds after the source is
+  mutated. The CPU itself decodes the emitted code as it runs, and only
+  template instructions at M = X = 0, ending at the object's RTL, are
+  allowed. The clock's gap is checked on the largest sprite. Torture
+  runs with sprites alive. help and reference lines are pinned.
+- **Target:** a 16×16 keyed sprite in ≤ 3,000 cycles net; the plain one
+  lower.
+
 ## Consequences
 
 - **New public API in ROM,** documented in the agent's reference

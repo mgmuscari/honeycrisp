@@ -261,7 +261,7 @@ srt_n      = $032C5C        ; how many, the width merged,
 srt_w      = $032C5E
 srt_i      = $032C60        ; and where each merge is (6 words)
 MR_ROWS    = 9              ; methods.s: types with methods (MR_*)
-MT_NAMES   = 85             ; and the names they use (objects.s mt_names)
+MT_NAMES   = 86             ; and the names they use (objects.s mt_names)
 mt_grid    = $032C70        ; methods.s: per type row, per method name: entry + 1
 cp_kwtop   = mt_grid + MR_ROWS*MT_NAMES ; cp_args: keyword names in cp_kwn (nested calls'
 cp_kwn     = cp_kwtop + 2   ; after their caller's), 2 bytes each
@@ -793,7 +793,8 @@ TY_DESCR   = 23             ; classes.s: staticmethod, classmethod,
 TY_MODULE  = 24             ; modules.s (T6a U2): MO_* below
 TY_BYTES   = 25             ; bytearray.s (graphics U2): +4 length (2), +8 its
                             ; data: a TY_STR whose length is the room (0: none)
-TY_N       = 26
+TY_SPRITE  = 26             ; sprite.s (graphics U8): SP_* there; raw, never scanned
+TY_N       = 27
 ; code object fields
 CO_VERSION = 4              ; bytecode format version (byte)
 CO_NARGS   = 5
@@ -1032,7 +1033,7 @@ KW_YIELD   = 31
 KW_NONLOCAL = 32
 KW_N       = 35             ; every Python keyword is reserved
 BI_N       = 110            ; builtins, named after the keywords (bi_names)
-IG_N       = 25             ; then the iigs module's natives (T6b, mailbox #8,
+IG_N       = 27             ; then the iigs module's natives (T6b, mailbox #8,
                             ; #10): builtins BI_N .. BI_END-1, named <text> in
                             ; ig_names, so no program reaches one by name; iigs's
                             ; dict binds each under its public name, the same
@@ -1064,6 +1065,8 @@ BI_VBL     = BI_N + 21    ; (threadsnake-graphics U6)
 BI_TICKS   = BI_N + 22
 BI_BLIT    = BI_N + 23      ; (graphics U5: blit.s)
 BI_COPY    = BI_N + 24      ; (graphics U6: blit.s)
+BI_SPRITE  = BI_N + 25      ; (graphics U8: sprite.s)
+BI_DRAW    = BI_N + 26
         .assert BI_END < 256, "rs_op is RS_CALL + a builtin's number (#9)"
 ; builtins that are also types (isinstance, <class '...'>)
 BI_PRINT   = 0              ; (U9: its restart record)
