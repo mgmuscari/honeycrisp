@@ -262,7 +262,8 @@ with slicing, like T1's containers). U4–U6 are small natives.
 U0 0515392, U2 f71a360, U3 a8f2217, U4 5bfee90, U5 3ff72b2; U1 (A, B',
 C1, C2, C3) and U6a (vbl, ticks) on feature/threadsnake-graphics-u1,
 merged at 89a8e44 with this line's copy (U6); U7 the demo, reference
-and this table. U8 (compiled sprites, Part 5) is a later addition.
+and this table; C4 (fill's ragged ends). U8 (compiled sprites, Part 5)
+is a later addition.
 
 **Before and after** (cycles a call, total with the loop; a frame is
 ~37,000 cycles; 62c0c1c's from Part 1's profile, after's on U7's tree,
@@ -273,7 +274,9 @@ and this table. U8 (compiled sprites, Part 5) is a later addition.
 | `for` loop alone | 1,055 | 1,092 |
 | `poke(768, 3)` | 2,324 | 2,380 |
 | `iigs.plot(10, 10, 3)` | 5,252 | 3,067 (net 1,975; target 2,000) |
-| `iigs.fill` 8x8 | 11,045 | 5,431 (net 4,339; target 4,500) |
+| `iigs.fill` 8x8, byte-aligned (8..15) | 11,045 | 5,466 (net 4,374; target 4,500) |
+| `iigs.fill` 8x8, ragged (9..16) | 13,355 | 6,067 (net 4,975; C4's target 5,000) |
+| `iigs.fill` 1x8 (9..9) | — | 5,369 (6,648 before C4) |
 | a 160-byte SHR line from Python | ~227,000 (160 pokes) | 4,765 (`poke(addr, b)`) |
 | `iigs.blit` 16x16, no key | — | 7,180 |
 | `iigs.blit` 16x16, key | — | 11,736 (target 3,000: not met) |

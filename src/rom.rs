@@ -1933,6 +1933,41 @@ mod tests {
         assert!(t % n == 0 && t / n <= 3, "steady, 3 frames an update at most: {}", out.text);
     }
 
+    /// Graphics C4: fill's rows paint their ragged end bytes alone (keep
+    /// the other pixels, set the span's) around the whole-byte middle.
+    /// Every (x0 mod 4, x1 mod 4), in 320 and 640, on a pair of lines of
+    /// different modes, and clipped at both sides: byte for byte what a
+    /// pixel model says.
+    #[test]
+    fn fill_paints_ragged_ends_byte_exact_in_both_modes() {
+        fn model(scb640: [bool; 2], x0: i32, x1: i32, c: u8) -> Vec<u8> {
+            let mut out = vec![0u8; 320];
+            for (row, &w) in scb640.iter().enumerate() {
+                let (ppb, bits, width) = if w { (4, 2, 640) } else { (2, 4, 320) };
+                for x in x0.max(0)..=x1.min(width - 1) {
+                    let b = row * 160 + (x / ppb) as usize;
+                    let shift = (ppb - 1 - x % ppb) * bits;
+                    out[b] |= c << shift;
+                }
+            }
+            out
+        }
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.exec("import iigs; iigs.shr(320)", 600).unwrap();
+        for scbs in [[false, false], [true, true], [false, true]] {
+            r.exec(&format!("iigs.scb(5, {}); iigs.scb(6, {})", if scbs[0] { 0x80 } else { 0 }, if scbs[1] { 0x80 } else { 0 }), 300).unwrap();
+            let c = 2u8;
+            for x0 in [-3, 8, 9, 10, 11, 317, 637] {
+                for d in 0..13 {
+                    let x1 = x0 + d;
+                    r.exec(&format!("iigs.clear(); iigs.fill({x0}, 5, {x1}, 6, {c})"), 300).unwrap();
+                    let got = r.m.sys.mem.slow[0x1_2000 + 5 * 160..0x1_2000 + 7 * 160].to_vec();
+                    assert!(got == model(scbs, x0, x1, c), "fill({x0}, 5, {x1}, 6, {c}) on lines {scbs:?}");
+                }
+            }
+        }
+    }
+
     /// T6b U1: `iigs` is a built-in module of natives. Each is bound into
     /// the module's dict under its public name without being a global
     /// builtin, and a disk's IIGS.PY never shadows the ROM's module.

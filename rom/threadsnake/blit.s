@@ -27,7 +27,7 @@ bl_src     = bl_rows + 2    ; the first drawn row's first byte (4)
 bl_dst     = bl_src + 4     ; and where it goes (4)
 bl_tk      = bl_dst + 4     ; bytes drawn since the last tick
 BL_END     = bl_tk + 2
-        .assert BA_END <= bl_keep && BL_END <= $032400, "blit's state, after bytearray's, in graphics' region"
+        .assert BA_END <= bl_keep && BL_END <= fe_tab && fe_tab + 2 * FE_640 <= $032A00, "blit's state, after bytearray's, and fill's ends after it, in graphics' region"
 BL_TICK    = 2048           ; bytes between the frame clock's ticks
 
 ; blit(x, y, w, h, data, key=None).
