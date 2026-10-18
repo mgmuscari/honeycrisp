@@ -488,6 +488,24 @@ fn toggle_take_over(m: &mut Machine, switch: &honeycrisp::slot::pythia::http::Ta
     }
 }
 
+/// The host pointer over the window, top-down in points and clamped to the
+/// content, with the content's size and whether the pointer is inside it.
+/// On macOS the size comes from AppKit, as minifb's goes stale (see
+/// `frontend::pointer_in`); elsewhere minifb's own answer is used.
+fn host_pointer(window: &Window) -> Option<(f32, f32, usize, usize, bool)> {
+    if let Some((px, py, w, h)) = capture::content_pointer(window.get_window_handle()) {
+        if w < 1.0 || h < 1.0 { return None; }
+        let (x, y, inside) = match honeycrisp::frontend::pointer_in(px, py, w, h) {
+            Some((x, y)) => (x, y, true),
+            None => (px.clamp(0.0, w - 1.0), (h - py).clamp(0.0, h - 1.0), false),
+        };
+        return Some((x as f32, y as f32, w as usize, h as usize, inside));
+    }
+    let (x, y) = window.get_mouse_pos(MouseMode::Clamp)?;
+    let (ww, wh) = window.get_size();
+    Some((x, y, ww, wh, window.get_mouse_pos(MouseMode::Discard).is_some()))
+}
+
 fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
     // Agent mode: the agent's log in a panel to the right of the screen.
     // The debugger has one too, with no session until F6.
@@ -832,12 +850,11 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
                 m.sys.adb.mouse_move(dx, dy, button);
             }
             if let Some(v) = cursor.want(false) { window.set_cursor_visibility(v); }
-        } else if let Some((x, y)) = window.get_mouse_pos(MouseMode::Clamp) {
+        } else if let Some((x, y, ww, wh, inside)) = host_pointer(&window) {
             // Absolute pointer: map the host pointer to a buffer pixel (the
             // buffer is scaled to fit the window, letterboxed) and steer the
-            // guest there, unless it is over the agent panel: wheel and
-            // scrollbar there.
-            let (ww, wh) = window.get_size();
+            // guest there while it is over the window, unless it is over the
+            // agent panel: wheel and scrollbar there.
             let (bx, by) = honeycrisp::frontend::to_buffer(x, y, ww, wh, win_w, win_h);
             if bx >= FB_W && panel_w > 0 {
                 if let Some((_, dy)) = window.get_scroll_wheel() {
@@ -862,14 +879,13 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
                     // pause: write to it.
                     panel.start_input();
                 }
-            } else if agent_slot.is_none() || agent_held {
+            } else if inside && (agent_slot.is_none() || agent_held) {
                 // While the agent runs, the pointer is its: a resting host
                 // pointer would pull the guest's back every frame. Taken
                 // over, it's the user's.
                 m.mouse_to(bx as i32, (by / 2) as i32, button);
             }
             panel_click_was = button;
-            let inside = window.get_mouse_pos(MouseMode::Discard).is_some();
             if let Some(v) = cursor.want(!(inside && m.guest_pointer().is_some())) {
                 window.set_cursor_visibility(v);
             }

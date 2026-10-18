@@ -34,6 +34,43 @@ mod cg {
     }
 }
 
+/// The pointer over `ns_window`'s content view, in AppKit points (y up), and
+/// the view's size: (px, py, w, h). None where it can't be asked.
+pub fn content_pointer(ns_window: *mut std::ffi::c_void) -> Option<(f64, f64, f64, f64)> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    unsafe {
+        use std::ffi::{c_void, CStr};
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct P { x: f64, y: f64 }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct R { o: P, s: P }
+        #[link(name = "objc")]
+        unsafe extern "C" {
+            fn sel_registerName(name: *const i8) -> *const c_void;
+            fn objc_msgSend();
+        }
+        let sel = |n: &CStr| sel_registerName(n.as_ptr());
+        // arm64 returns these structs in registers, so plain objc_msgSend
+        // serves each signature.
+        let id: unsafe extern "C" fn(*mut c_void, *const c_void) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+        let pt: unsafe extern "C" fn(*mut c_void, *const c_void) -> P =
+            std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+        let rect: unsafe extern "C" fn(*mut c_void, *const c_void) -> R =
+            std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+        if ns_window.is_null() { return None; }
+        let view = id(ns_window, sel(c"contentView"));
+        if view.is_null() { return None; }
+        let b = rect(view, sel(c"bounds"));
+        let p = pt(ns_window, sel(c"mouseLocationOutsideOfEventStream"));
+        return Some((p.x, p.y, b.s.x, b.s.y));
+    }
+    #[allow(unreachable_code)]
+    { let _ = ns_window; None }
+}
+
 #[derive(Default)]
 pub struct Capture {
     #[cfg(target_os = "macos")]
