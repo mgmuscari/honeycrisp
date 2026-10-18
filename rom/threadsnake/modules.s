@@ -2927,6 +2927,9 @@ ig_textmode:
         THUNK bi_play, igb_play_l
         THUNK bi_playing, igb_playing_l
         THUNK bi_blit, bl_blit_l        ; (blit.s, graphics U5)
+        THUNK bi_copy, sc_copy_l        ; (blit.s, graphics U6)
+        THUNK bi_vbl, sc_vbl_l
+        THUNK bi_ticks, sc_ticks_l
         THUNK bi_hex, nf_hex_l          ; (numfmt.s, graphics U0)
         THUNK bi_bin, nf_bin_l
         THUNK bi_oct, nf_oct_l

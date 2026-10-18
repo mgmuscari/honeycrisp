@@ -1865,6 +1865,71 @@ mod tests {
         }
     }
 
+    /// Graphics U6: iigs.copy(x0, y0, x1, y1, dx, dy) moves the box with
+    /// those corners by (dx, dy): right, left, down and up over itself,
+    /// clipped where either end is off the screen.
+    #[test]
+    fn copy_moves_overlapping_boxes_both_ways() {
+        fn shr(r: &crate::threadsnake::Repl) -> Vec<u8> { r.m.sys.mem.slow[0x1_2000..0x1_2000 + 200 * 160].to_vec() }
+        // The model: bytes (2 pixels each), the box's columns c0..c1 and
+        // rows y0..=y1, moved by bdx bytes and dy rows, read before written.
+        fn model(before: &[u8], c0: i32, c1: i32, y0: i32, y1: i32, bdx: i32, dy: i32) -> Vec<u8> {
+            let mut after = before.to_vec();
+            for y in y0..=y1 {
+                for c in c0..c1 {
+                    let (ty, tc) = (y + dy, c + bdx);
+                    if (0..200).contains(&y) && (0..160).contains(&c) && (0..200).contains(&ty) && (0..160).contains(&tc) {
+                        after[(ty * 160 + tc) as usize] = before[(y * 160 + c) as usize];
+                    }
+                }
+            }
+            after
+        }
+        for torture in [false, true] {
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            if torture { r.torture(); }
+            r.exec("import iigs; iigs.shr(320)", 600).unwrap();
+            // A pattern: every byte different along a row and down the rows.
+            r.exec("row = bytearray(range(160)); poke(0xE12000, row * 200)", 600).unwrap();
+            for (args, (c0, c1, y0, y1, bdx, dy)) in [
+                ("20, 10, 59, 29, 8, 0", (10, 30, 10, 29, 4, 0)),       // right over itself
+                ("20, 10, 59, 29, -8, 0", (10, 30, 10, 29, -4, 0)),     // left over itself
+                ("20, 10, 59, 29, 0, 5", (10, 30, 10, 29, 0, 5)),       // down over itself
+                ("20, 10, 59, 29, 6, -5", (10, 30, 10, 29, 3, -5)),     // up and right
+                ("0, 8, 319, 199, 0, -8", (0, 160, 8, 199, 0, -8)),     // a full-width scroll up
+                ("300, 190, 319, 199, 16, 8", (150, 160, 190, 199, 8, 8)), // off the right and bottom: clipped
+                ("-8, -4, 15, 3, 4, 2", (-4, 8, -4, 3, 2, 2)),          // from off the left and top
+                ("59, 29, 20, 10, 8, 0", (10, 30, 10, 29, 4, 0)),       // corners either way round
+            ] {
+                let before = shr(&r);
+                assert_eq!(r.exec(&format!("iigs.copy({args})"), 600).unwrap().text, "", "{args}");
+                assert!(shr(&r) == model(&before, c0, c1, y0, y1, bdx, dy), "copy({args}), torture {torture}");
+            }
+            for (line, err) in [
+                ("iigs.copy(1, 0, 8, 0, 0, 1)", "ValueError: copy's x0, x1 + 1 and dx must be even on a 320 line"),
+                ("iigs.copy(0, 0, 8, 0, 0, 1)", "ValueError: copy's x0, x1 + 1 and dx must be even on a 320 line"),
+                ("iigs.copy(0, 0, 7, 0, 1, 1)", "ValueError: copy's x0, x1 + 1 and dx must be even on a 320 line"),
+                ("iigs.copy(0, 0, 7, 0, 0, 5000)", "ValueError: coordinate must be in range(-4096, 4096)"),
+            ] {
+                assert_eq!(r.exec(line, 300).unwrap().text, format!("{err}\n"), "{line}");
+            }
+        }
+    }
+
+    /// Graphics U6: iigs.vbl() returns as a vertical blank starts, and
+    /// iigs.ticks() counts frames: ten vbl()s are ten ticks.
+    #[test]
+    fn vbl_returns_in_the_blank_and_ticks_count_frames() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.exec("import iigs", 300).unwrap();
+        // (t is taken just after a blank starts: taken anywhere, an edge
+        // can fall between it and the first vbl(), and that's 11.)
+        r.load_program("import iigs\niigs.vbl()\nt = iigs.ticks()\nfor i in range(10):\n    iigs.vbl()\n    b = peek(0xC019)\n    assert b & 0x80, b\nprint(iigs.ticks() - t, type(t).__name__, t >= 0)\n").unwrap();
+        let out = r.exec("run()", 900).unwrap();
+        assert_eq!(out.text, "10 int True\n");
+        assert_eq!(r.exec("iigs.vbl(1)", 300).unwrap().text, "TypeError: vbl expected 0 arguments, got 1\n");
+    }
+
     /// T6b U1: `iigs` is a built-in module of natives. Each is bound into
     /// the module's dict under its public name without being a global
     /// builtin, and a disk's IIGS.PY never shadows the ROM's module.

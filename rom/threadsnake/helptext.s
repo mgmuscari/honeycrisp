@@ -187,4 +187,7 @@ hl_text:
         .byte 106,"play(track, v=0, loop=False) -- play track, (pitch, frames) pairs (0 a rest), on voice v in the background"
         .byte 69,"playing(v=None) -- whether voice v (or any voice) has a track playing"
         .byte 139,"blit(x, y, w, h, data, key=None) -- draw data's w x h pixels (packed as the screen packs them) at (x, y), key's colour transparent, clipped"
+        .byte 108,"copy(x0, y0, x1, y1, dx, dy) -- move the box with those corners by (dx, dy), whole bytes, clipped: scrolling"
+        .byte 75,"vbl() -- wait for the next vertical blank to start, to draw without tearing"
+        .byte 67,"ticks() -- the frames (60ths of a second) counted since import iigs"
 hl_end:

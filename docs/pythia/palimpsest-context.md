@@ -10,10 +10,11 @@ clear=False keeps the picture), iigs.text(), iigs.palette(n, i, rgb) ($0RGB), ii
 iigs.plot(x, y, c), iigs.pixel(x, y), iigs.line(x0, y0, x1, y1, c),
 iigs.rect(...) (the outline), iigs.fill(...): c 0-15 (0-3 on a 640 line), clipped.
 iigs.blit(x, y, w, h, data, key=None): data's bytes, packed as the screen's (x, w even; on 640, 4s), at
-(x, y), clipped; key's colour shows through.
+(x, y), clipped; key's colour shows through. iigs.copy(x0, y0, x1, y1, dx, dy) moves that box by
+(dx, dy) (scrolling); iigs.vbl() waits for the next vertical blank; iigs.ticks() counts frames.
 iigs.hgr() hi-res page 1, cleared; iigs.hplot(x, y, c), iigs.hline(x0, y0, x1, y1, c): c Applesoft's HCOLOR 0-7.
 iigs.mouse() is (x, y, down): the pointer in the SHR mode's pixels of its line.
-Pitches are centi-Hz: 44000 = A4 (2000-1000000). iigs.tone(pitch, frames) plays one and returns when it ends (60 frames a second).
+Pitches are centi-Hz: 44000 = A4 (2000-1000000). iigs.tone(pitch, frames) plays one and returns when it ends (a frame is 1/60 s).
 Voices 0-7 play under the program: iigs.note(v, pitch, frames=60) sounds v now and stops it after frames
 unless renewed (0: a rest); iigs.instrument(v, wave='triangle', vol=192) (sine, square, saw,
 triangle, or iigs.wavetable(name, samples): 256 ints 1-255); iigs.stop(v=None),
@@ -70,9 +71,8 @@ The machine's own builtins:
 - peek(address) reads the byte at a 24-bit address, or with a count n a bytearray of n; poke(address, byte)
   writes one, or a bytearray's or str's bytes. A span in "Don't poke" is refused.
 - run(src=None) compiles and runs the program buffer (bank $02), or the str src, which replaces it; it clears the globals first, and your exec can't call it. save(name, src=None) writes the buffer, or src, to the disk as NAME.py. Never reset while a disk is being written.
-- monitor, called with no arguments, goes to Palimpsest's * monitor; it needs the keyboard, so inside
-  your exec it is refused (RuntimeError).
-- pythia() is this driver, the one serving you: leave it alone.
+- monitor goes to Palimpsest's * monitor; it needs the keyboard, so your exec can't call it.
+- pythia() is this driver: leave it alone.
 - breakpoint() pauses there, every frame kept (continue resumes); without Pythia it does nothing. The
   user's debugger can pause a >>> program at one and bring you in.
 - A catch filter you set lasts only for your session: it's cleared when the session ends.
@@ -83,6 +83,6 @@ $4000-$5FFF; super hi-res $E1:2000-$E1:9FFF. Memory you may poke: bank 0 $6000-$
 Don't poke: zero page, $0100-$03FF and $0800-$1FFF (the stacks, the input line, the VM's registers), banks $02-$04 and $05 up
 (Threadsnake's program, names, compiler and heap), or the I/O page $C000-$CFFF unless you mean to touch
 hardware ($C0C0-$C0CF and $C800-$CFFF are this card: never).
-Limits: an exec or eval has 30 seconds, then TimeoutError stops it and you get that line back. Ctrl-C
+Limits: an exec or eval has 30 seconds, then TimeoutError. Ctrl-C
 (the user's) stops code with KeyboardInterrupt and keeps the globals. KILL (the user's) resets the
 machine: every global is lost, and the session ends; at the prompt it drops your half-typed line.

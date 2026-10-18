@@ -11,6 +11,9 @@
 ; =====================================================================
 
         LONG bl_blit_l, bl_blit
+        LONG sc_copy_l, sc_copy         ; (U6)
+        LONG sc_vbl_l, sc_vbl
+        LONG sc_ticks_l, sc_ticks
 
 ; ---- state ($03:2100-$23FF, graphics' region after bytearray's) -----
 bl_keep    = $032100        ; per byte: 1 bits where its pixel is the key's
@@ -25,7 +28,10 @@ bl_rows    = bl_cols + 2    ; rows drawn
 bl_src     = bl_rows + 2    ; the first drawn row's first byte (4)
 bl_dst     = bl_src + 4     ; and where it goes (4)
 bl_tk      = bl_dst + 4     ; bytes drawn since the last tick
-BL_END     = bl_tk + 2
+sc_hi      = bl_tk + 2      ; ticks(): the count's high word,
+sc_last    = sc_hi + 2      ; ig_fc as last seen,
+sc_chk     = sc_last + 2    ; and sc_hi ^ $5AA5 (else neither is set yet)
+BL_END     = sc_chk + 2
         .assert BA_END <= bl_keep && BL_END <= $032400, "blit's state, after bytearray's, in graphics' region"
 BL_TICK    = 2048           ; bytes between the frame clock's ticks
 
@@ -567,6 +573,337 @@ bl_tables:
         sta f:bl_km
         rts
 
+; ---- copy, vbl, ticks (U6) ----------------------------------------------
+
+; A = the larger of A and the word at X (both small and signed).
+; Entry A16 I16; exit A16 I16.
+sc_max: pha
+        sec
+        sbc 0,x
+        bmi @x
+        pla
+        rts
+@x:     pla
+        lda 0,x
+        rts
+; A = the smaller.
+sc_min: pha
+        sec
+        sbc 0,x
+        bpl @x
+        pla
+        rts
+@x:     pla
+        lda 0,x
+        rts
+
+; copy(x0, y0, x1, y1, dx, dy): the box with those corners (inclusive)
+; moved by (dx, dy), as if read whole before any of it is written:
+; scrolling. Whole bytes, as blit's: x0, x1 + 1 and dx even on a 320
+; line (line y0's mode), multiples of 4 on a 640 one. What would come
+; from off the screen, or land off it, isn't moved. Rows go in the order
+; that never reads a row already written; a row moving right over itself
+; goes by MVP (descending), the rest by MVN.
+; Entry A16 I16 (bi_args, bi_argc), DBR = $FF; exit A16 I16, r0 None.
+sc_copy:
+        jsr ig_dsync            ; (the counter clock's sync: #69, #75)
+        ldx #sc_spec & $FFFF
+        jsr ig_args
+        lda f:ig_v              ; the corners in order (small signed ints)
+        sec
+        sbc f:ig_v+4
+        bmi @xo
+        lda f:ig_v
+        pha
+        lda f:ig_v+4
+        sta f:ig_v
+        pla
+        sta f:ig_v+4
+@xo:    lda f:ig_v+2
+        sec
+        sbc f:ig_v+6
+        bmi @yo
+        lda f:ig_v+2
+        pha
+        lda f:ig_v+6
+        sta f:ig_v+2
+        pla
+        sta f:ig_v+6
+@yo:    lda f:ig_v+2            ; the mode: line y0's, clamped
+        bpl @l0
+        lda #$0000
+@l0:    cmp #200
+        bcc @l1
+        lda #199
+@l1:    tax
+        lda f:IG_SCB,x
+        ldx #1
+        bit #$0080
+        beq @sh
+        inx
+@sh:    stx m1                  ; m1: the shift (1 or 2)
+        txa
+        asl a
+        dec a                   ; the mask: 1 or 3
+        sta m1+2
+        lda f:ig_v+4
+        inc a
+        ora f:ig_v
+        ora f:ig_v+8
+        and m1+2
+        beq @al
+        ldx #ef_scx2 & $FFFF
+        lda m1
+        cmp #1
+        beq @ae
+        ldx #ef_scx4 & $FFFF
+@ae:    jml ts_raise_ff_l
+@al:    lda f:ig_v              ; bytes: bx0, bx1 (past), bdx; signed shifts
+        jsr sc_sh
+        sta t0                  ; t0 = bx0
+        lda f:ig_v+4
+        inc a
+        jsr sc_sh
+        sta t0+2                ; t0+2 = bx1
+        lda f:ig_v+8
+        jsr sc_sh
+        sta t2                  ; t2 = bdx
+        lda f:ig_v+10
+        sta t2+2                ; t2+2 = dy
+        lda #$0000              ; c0 = max(bx0, 0, -bdx)
+        sec
+        sbc t2
+        sta mp
+        lda t0
+        ldx #$0000
+        jsr sc_max0
+        ldx #mp
+        jsr sc_max
+        sta t0
+        lda #160                ; c1 = min(bx1, 160, 160 - bdx)
+        sec
+        sbc t2
+        sta mp
+        lda t0+2
+        ldx #mp
+        jsr sc_min
+        cmp #160
+        bmi @c1
+        lda #160
+@c1:    sta t0+2
+        sec
+        sbc t0
+        bmi @none
+        beq @none
+        sta m0                  ; m0: bytes a row
+        lda #$0000              ; r0 = max(y0, 0, -dy)
+        sec
+        sbc t2+2
+        sta mp
+        lda f:ig_v+2
+        ldx #$0000
+        jsr sc_max0
+        ldx #mp
+        jsr sc_max
+        sta t1
+        lda #200                ; r1 = min(y1 + 1, 200, 200 - dy)
+        sec
+        sbc t2+2
+        sta mp
+        lda f:ig_v+6
+        inc a
+        ldx #mp
+        jsr sc_min
+        cmp #200
+        bmi @r1
+        lda #200
+@r1:    sta t1+2
+        sec
+        sbc t1
+        bmi @none
+        bne @some
+@none:  jmp ig_none
+@some:  sta m0+2                ; m0+2: rows
+        jmp sc_rows
+
+; A >> m1, arithmetic (m1: 1 or 2).
+; Entry A16 I16; exit A16 I16. X clobbered.
+sc_sh:  ldx m1
+@s:     cmp #$8000
+        ror a
+        dex
+        bne @s
+        rts
+; A = max(A, 0).
+sc_max0:
+        ora #$0000
+        bpl @x
+        lda #$0000
+@x:     rts
+
+; copy's rows: m0 bytes a row, m0+2 rows from t1 (or up from t1+2 - 1 when
+; dy > 0), columns from t0, by (t2 bytes, t2+2 rows).
+; Entry A16 I16; exit A16 I16, r0 None.
+sc_rows:
+        ldy #160                ; the row to start at, and the step
+        lda t1
+        ldx t2+2
+        beq @first
+        bmi @first
+        lda t1+2                ; down: the last row first, going up
+        dec a
+        ldy #-160 & $FFFF
+@first: sty t3                  ; t3: the step
+        jsr sc_160
+        clc
+        adc t0
+        adc #IG_PIX & $FFFF
+        sta p1                  ; p1: the source row's first byte
+        lda t2+2                ; p2 = p1 + dy * 160 + bdx
+        jsr sc_160
+        clc
+        adc t2
+        adc p1
+        sta p2
+        M8                      ; MVN, or MVP for a row moving right over
+        lda #$54                ; itself; $E1 to $E1; RTL
+        ldx t2+2
+        bne @op
+        ldx t2
+        beq @op
+        bmi @op
+        lda #$44
+@op:    sta f:ba_stub
+        lda #^IG_PIX
+        sta f:ba_stub+1
+        sta f:ba_stub+2
+        lda #$6B
+        sta f:ba_stub+3
+        cmp f:ba_stub           ; (keep the opcode in mind: Z below)
+        M16
+        lda f:ba_stub
+        and #$00FF
+        sta t1                  ; t1: the opcode
+        stz t2                  ; t2: bytes since the last tick
+@row:   ldx p1
+        ldy p2
+        lda t1
+        cmp #$0044
+        bne @mvn
+        txa                     ; MVP: from the rows' ends
+        clc
+        adc m0
+        dec a
+        tax
+        tya
+        clc
+        adc m0
+        dec a
+        tay
+@mvn:   lda m0
+        dec a
+        phb
+        jsl ba_stub
+        plb
+        lda p1
+        clc
+        adc t3
+        sta p1
+        lda p2
+        clc
+        adc t3
+        sta p2
+        lda t2
+        clc
+        adc m0
+        cmp #BL_TICK
+        bcc @t
+        jsr ig_dtick
+        lda #$0000
+@t:     sta t2
+        dec m0+2
+        bne @row
+        jmp ig_none
+
+; A = A * 160 (small and signed).
+; Entry A16 I16; exit A16 I16. mp clobbered.
+sc_160: asl a
+        asl a
+        asl a
+        asl a
+        asl a
+        sta mp
+        asl a
+        asl a
+        clc
+        adc mp
+        rts
+
+; vbl(): wait until the next vertical blank starts ($C019 bit 7 rising:
+; out of a blank first, if in one), through vm_poll (Ctrl-C, KILL, and
+; the frame routine, which counts the frame).
+; Entry A16 I16 (bi_args, bi_argc), DBR = $FF; exit A16 I16, r0 None.
+sc_vbl: ldx #0
+        ldy #0
+        jsl bi_nargs_l
+@out:   jsl vm_poll_l
+        lda f:$00C019
+        and #$0080
+        bne @out
+@in:    jsl vm_poll_l
+        lda f:$00C019
+        and #$0080
+        beq @in
+        jsl vm_poll_l           ; (the edge counted now: ticks() sees it)
+        jmp ig_none
+
+; ticks(): the frames (60ths of a second) the frame routine has counted
+; (ig_fc, from import iigs on), carried past 16 bits: an int.
+; Entry A16 I16 (bi_args, bi_argc), DBR = $FF; exit A16 I16, r0 the int.
+sc_ticks:
+        ldx #0
+        ldy #0
+        jsl bi_nargs_l
+        lda f:ig_mon            ; (an edge already passed counted first, so
+        beq @now                ; the count is now's)
+        jsr ig_frame
+@now:   lda f:sc_hi             ; a high word not set yet: 0
+        eor #$5AA5
+        cmp f:sc_chk
+        beq @set
+        lda #$0000
+        sta f:sc_hi
+        lda f:ig_fc
+        sta f:sc_last
+        lda #$5AA5
+        sta f:sc_chk
+@set:   lda f:ig_fc             ; below the last seen: it wrapped
+        cmp f:sc_last
+        sta f:sc_last
+        bcs @r
+        lda f:sc_hi
+        inc a
+        and #$3FFF              ; (31 bits: 2^30 frames, 207 days)
+        sta f:sc_hi
+        eor #$5AA5
+        sta f:sc_chk
+@r:     lda f:sc_last           ; r0 = hi:lo << 1 | 1
+        asl a
+        ora #$0001
+        sta r0
+        lda f:sc_hi
+        rol a
+        sta r0+2
+        rts
+
+sc_spec: .word 6, 6, 0
+        .word 0, 0, 0, IGK_XYR, ef_igxy & $FFFF
+        .word 0, 0, 0, IGK_XYR, ef_igxy & $FFFF
+        .word 0, 0, 0, IGK_XYR, ef_igxy & $FFFF
+        .word 0, 0, 0, IGK_XYR, ef_igxy & $FFFF
+        .word 0, 0, 0, IGK_XYR, ef_igxy & $FFFF
+        .word 0, 0, 0, IGK_XYR, ef_igxy & $FFFF
+
 bl_spec: .word 6, 5, 1
         .word 0, 0, 0, IGK_ANY, 0
         .word 0, 0, 0, IGK_ANY, 0
@@ -580,3 +917,5 @@ ef_blx4:   .byte "ValueError: blit's x and w must be multiples of 4 on a 640 lin
 ef_bllen:  .byte "ValueError: blit's data has ",5," bytes; it needs ",6,0
 ef_bldata: .byte "TypeError: blit's data must be a bytearray or str, not ",2,0
 ef_blwh:   .byte "ValueError: blit's w and h must be in range(0, 32768)",0
+ef_scx2:   .byte "ValueError: copy's x0, x1 + 1 and dx must be even on a 320 line",0
+ef_scx4:   .byte "ValueError: copy's x0, x1 + 1 and dx must be multiples of 4 on a 640 line",0

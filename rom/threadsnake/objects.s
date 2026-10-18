@@ -368,6 +368,7 @@ ig_names:
         .byte 6,"<note>", 12,"<instrument>", 11,"<wavetable>", 6,"<stop>"
         .byte 6,"<play>", 9,"<playing>"
         .byte 6,"<blit>"                ; (graphics U5)
+        .byte 6,"<copy>", 5,"<vbl>", 7,"<ticks>" ; (graphics U6)
 ; ...then the names of methods and of the attributes and keyword arguments
 ; builtins know (methods.s: MT_FIRST + j is the j-th).
 mt_names:

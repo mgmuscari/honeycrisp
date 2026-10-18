@@ -57,6 +57,7 @@ bi_table:
         .word bi_note & $FFFF, bi_instr & $FFFF, bi_wavetab & $FFFF, bi_stop & $FFFF
         .word bi_play & $FFFF, bi_playing & $FFFF
         .word bi_blit & $FFFF           ; (graphics U5: blit.s)
+        .word bi_copy & $FFFF, bi_vbl & $FFFF, bi_ticks & $FFFF ; (U6)
         .assert * - bi_table = BI_END * 2, "a builtin without a routine"
 ; Per builtin: 1 when it takes keyword arguments (methods.s kw_get).
 bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
@@ -91,6 +92,7 @@ bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
         .byte 1, 1, 0, 1        ; <note> (frames=), <instrument> (wave=, vol=), <wavetable>, <stop> (v=)
         .byte 1, 1              ; <play> (v=, loop=), <playing> (v=)
         .byte 1                 ; <blit> (key=)
+        .byte 0, 0, 0           ; <copy>, <vbl>, <ticks>
         .assert * - bi_kwok = BI_END, "a builtin without its keyword flag"
 
 
@@ -1107,6 +1109,7 @@ is_types:
         .byte 0, 0, 0, 0        ; <note> .. <stop>
         .byte 0, 0              ; <play>, <playing>
         .byte 0                 ; <blit>
+        .byte 0, 0, 0           ; <copy>, <vbl>, <ticks>
         .assert * - is_types = BI_END, "a builtin without its isinstance type"
 
 ; repr(x): a new str of what printing x's repr prints. restartable, as
