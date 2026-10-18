@@ -848,9 +848,9 @@ py_wait:
         beq @got
         phx
         ldx m0
-        lda f:PY_MBOX,x
-        plx
-        M8
+        M8                      ; (a byte: a word's read of a full page's
+        lda f:PY_MBOX,x         ; last byte would touch $CFFF, releasing
+        plx                     ; the window before the header is read)
         sta [p0],y
         M16
         iny
