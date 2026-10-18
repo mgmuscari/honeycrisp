@@ -60,6 +60,8 @@ ig_yhi     = m0+2
         LONG igb_stop_l, igb_stop
         LONG igb_play_l, igb_play
         LONG igb_playing_l, igb_playing
+        LONG igb_vbl_l, igb_vbl
+        LONG igb_ticks_l, igb_ticks
         LONG ig_untrack_l, ig_untrack   ; (repl.s ts_repl's: >>> stops play()'s tracks)
         LONG ig_bell_l, ig_bell         ; (repl.s ts_putc's: $07 once the voices are set up)
 
@@ -87,6 +89,8 @@ bm_iigs:
         .byte "stop = <stop>",10
         .byte "play = <play>",10
         .byte "playing = <playing>",10
+        .byte "vbl = <vbl>",10
+        .byte "ticks = <ticks>",10
         .byte 0
 
 ; Super hi-res memory, $E1 (long, always: DBR stays $FF).
@@ -553,6 +557,48 @@ ig_sbox: .word 5, 5, 0
         .word 0, 0, 0, IGK_XYR, ef_igxy & $FFFF
         .word 0, 0, 0, 16, ef_igc16 & $FFFF
 
+; vbl(): back as the beam enters the next vertical blank ($C019 rising,
+; line 192), the edge counted on the way (the edge clock, ig_frame, at
+; each sample: no counter-clock region here). Already in the blank, the
+; next one. (threadsnake-graphics U6)
+igb_vbl:
+        lda bi_argc
+        beq @in
+        ldx #0
+        ldy #0
+        jsl bi_nargs_l
+@in:    jsr ig_frame            ; in the blank now: wait for its end
+        lda f:$00C019
+        bit #$0080
+        bne @in
+@out:   jsr ig_frame            ; then for the next one's start
+        lda f:$00C019
+        bit #$0080
+        beq @out
+        jsr ig_frame
+ig_vblx:                        ; (rom.rs: the beam where vbl() returns)
+        jmp ig_none
+
+; ticks(): the frames counted (60 a second, ig_fch:ig_fc), an int; a
+; pending edge counted first. Only differences mean anything: it counts
+; while iigs is imported, from whatever it was. (threadsnake-graphics U6)
+igb_ticks:
+        lda bi_argc
+        beq @in
+        ldx #0
+        ldy #0
+        jsl bi_nargs_l
+@in:    jsr ig_frame
+        lda f:ig_fch            ; (n << 1 | 1, 30 bits: years of frames)
+        and #$3FFF
+        sta r0+2
+        lda f:ig_fc
+        asl a
+        rol r0+2
+        ora #$0001
+        sta r0
+        rts
+
 ; pixel(x, y): the colour there (an int); off the screen, ValueError.
 igb_pixel:
         ldx #ig_spix & $FFFF
@@ -815,6 +861,11 @@ ig_fwork:
         lda f:ig_fc
         inc a
         sta f:ig_fc
+        bne @lo                 ; (its high word: ticks()'s, U6)
+        lda f:ig_fch
+        inc a
+        sta f:ig_fch
+@lo:
         lda f:ig_mon
         bit #IGM_MOUSE
         beq @nm

@@ -11,6 +11,7 @@ iigs.plot(x, y, c), iigs.pixel(x, y), iigs.line(x0, y0, x1, y1, c),
 iigs.rect(...) (the outline), iigs.fill(...): c 0-15 (0-3 on a 640 line), clipped.
 iigs.hgr() hi-res page 1, cleared; iigs.hplot(x, y, c), iigs.hline(x0, y0, x1, y1, c): c Applesoft's HCOLOR 0-7.
 iigs.mouse() is (x, y, down): the pointer in the SHR mode's pixels of its line (in HGR or text, the last SHR one).
+iigs.vbl() waits for the vertical blank; iigs.ticks(): frames counted, 60 a second.
 Pitches are centi-Hz: 44000 = A4 (2000-1000000). iigs.tone(pitch, frames) plays one and returns when it ends (60 frames a second).
 Voices 0-7 play under the program: iigs.note(v, pitch, frames=60) sounds v now and stops it after frames
 unless renewed (0: a rest); iigs.instrument(v, wave='triangle', vol=192) (sine, square, saw,

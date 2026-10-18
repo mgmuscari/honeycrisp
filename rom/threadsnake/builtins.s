@@ -54,6 +54,7 @@ bi_table:
         .word bi_hgr & $FFFF, bi_hplot & $FFFF, bi_hline & $FFFF, bi_mouse & $FFFF, bi_tone & $FFFF
         .word bi_note & $FFFF, bi_instr & $FFFF, bi_wavetab & $FFFF, bi_stop & $FFFF
         .word bi_play & $FFFF, bi_playing & $FFFF
+        .word bi_vbl & $FFFF, bi_ticks & $FFFF ; (threadsnake-graphics U6)
         .assert * - bi_table = BI_END * 2, "a builtin without a routine"
 ; Per builtin: 1 when it takes keyword arguments (methods.s kw_get).
 bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
@@ -85,6 +86,7 @@ bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
         .byte 0, 0, 0, 0, 0     ; <hgr>, <hplot>, <hline>, <mouse>, <tone>
         .byte 1, 1, 0, 1        ; <note> (frames=), <instrument> (wave=, vol=), <wavetable>, <stop> (v=)
         .byte 1, 1              ; <play> (v=, loop=), <playing> (v=)
+        .byte 0, 0              ; <vbl>, <ticks>
         .assert * - bi_kwok = BI_END, "a builtin without its keyword flag"
 
 
@@ -1090,6 +1092,7 @@ is_types:
         .byte 0, 0, 0, 0, 0     ; <hgr> .. <tone>
         .byte 0, 0, 0, 0        ; <note> .. <stop>
         .byte 0, 0              ; <play>, <playing>
+        .byte 0, 0              ; <vbl>, <ticks>
         .assert * - is_types = BI_END, "a builtin without its isinstance type"
 
 ; repr(x): a new str of what printing x's repr prints. restartable, as

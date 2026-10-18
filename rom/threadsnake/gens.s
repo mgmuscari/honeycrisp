@@ -721,6 +721,7 @@ bi_genpl:
         .byte 0, 0, 0, 0, 0                                         ; <hgr> .. <tone>
         .byte 0, 0, 0, 0                                            ; <note> .. <stop>
         .byte 0, 0                                                  ; <play>, <playing>
+        .byte 0, 0                                                  ; <vbl>, <ticks>
         .assert * - bi_genpl = BI_END, "a builtin without its generator entry"
         .assert BI_ZIP = 18 && BI_FROMKEYS = 39, "bi_genpl's order"
 

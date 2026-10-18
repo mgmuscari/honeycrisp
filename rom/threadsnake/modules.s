@@ -2950,6 +2950,8 @@ ig_textmode:
         THUNK bi_stop, igb_stop_l
         THUNK bi_play, igb_play_l
         THUNK bi_playing, igb_playing_l
+        THUNK bi_vbl, igb_vbl_l
+        THUNK bi_ticks, igb_ticks_l
 ig_kwplay: .word MT_FIRST+J_V, MT_FIRST+J_LOOP, 0
 ig_kwnote: .word MT_FIRST+J_FRAMES, 0
 ig_kwstop: .word MT_FIRST+J_V, 0     ; stop's and playing's (#79)

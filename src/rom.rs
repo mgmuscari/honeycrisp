@@ -1757,7 +1757,7 @@ mod tests {
             assert_eq!(ex("import iigs; print(iigs.__name__, repr(iigs.text), iigs.text.__name__)"),
                 "iigs <built-in function text> text\n");
             assert_eq!(ex("print(iigs.text())"), "None\n");
-            assert_eq!(ex("print(sorted(vars(iigs)))"), "['__doc__', '__name__', 'clear', 'fill', 'hgr', 'hline', 'hplot', 'instrument', 'line', 'mouse', 'note', 'palette', 'pixel', 'play', 'playing', 'plot', 'rect', 'scb', 'shr', 'stop', 'text', 'tone', 'wavetable']\n");
+            assert_eq!(ex("print(sorted(vars(iigs)))"), "['__doc__', '__name__', 'clear', 'fill', 'hgr', 'hline', 'hplot', 'instrument', 'line', 'mouse', 'note', 'palette', 'pixel', 'play', 'playing', 'plot', 'rect', 'scb', 'shr', 'stop', 'text', 'ticks', 'tone', 'vbl', 'wavetable']\n");
             assert!(ex("text").ends_with("NameError: name 'text' is not defined\n"));
             assert_eq!(ex("from iigs import text; print(text is iigs.text)"), "True\n");
             // the methods' names follow the natives' (mailbox #8, #10: clear is both)
@@ -2011,6 +2011,53 @@ mod tests {
             eprintln!("{body}: {c} cycles a call");
             assert!(c <= most, "{body}: {c} cycles a call, over {most}");
         }
+    }
+
+    /// threadsnake-graphics U6: iigs.ticks() is the frames counted (the
+    /// frame routine's ig_fc, 32 bits wide): at the prompt and in a busy
+    /// loop it agrees with the emulator's frames, and it carries past
+    /// 65,535. iigs.vbl() returns as the beam enters the vertical blank
+    /// (line 192), one frame apart when called back to back, and its
+    /// edges are counted.
+    #[test]
+    fn iigs_ticks_counts_frames_and_vbl_returns_in_the_blank() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        let mut ex = |r: &mut crate::threadsnake::Repl, l: &str| r.exec(l, 600).unwrap();
+        assert_eq!(ex(&mut r, "import iigs; t = iigs.ticks(); print(type(t).__name__, t >= 0)").text, "int True\n");
+        r.frames(30);
+        let o = ex(&mut r, "print(iigs.ticks() - t)");
+        let d: i64 = o.text.trim().parse().unwrap();
+        assert!((30..=33 + o.frames as i64).contains(&d), "{d} ticks over 30 frames and {} more", o.frames);
+        r.load_program("import iigs\nt = iigs.ticks()\ni = 0\nwhile i < 3000:\n    i += 1\nprint(iigs.ticks() - t)\n").unwrap();
+        let entry = sym("igb_ticks");
+        let mut at = Vec::new();
+        let o = r.exec_hook("run()", 600, entry, &mut |m| at.push(m.sys.frame)).unwrap();
+        let d: i64 = o.text.trim().parse().unwrap();
+        assert_eq!(at.len(), 2);
+        let frames = (at[1] - at[0]) as i64;
+        assert!(d >= 20 && (d - frames).abs() <= 1, "a busy loop: {d} ticks in {frames} frames");
+        assert_eq!(ex(&mut r, "t = iigs.ticks(); iigs.vbl(); iigs.vbl(); iigs.vbl(); print(iigs.ticks() - t)").text, "3\n");
+        // past 16 bits: the count's low word near its end
+        let fc = sym("ig_fc");
+        crate::cpu::Bus::write(&mut r.m.sys, fc, 0xF0);
+        crate::cpu::Bus::write(&mut r.m.sys, fc + 1, 0xFF);
+        r.frames(40);
+        let o = ex(&mut r, "print(iigs.ticks())");
+        let t: i64 = o.text.trim().parse().unwrap();
+        assert!((65536 + 20..65536 + 45).contains(&t), "{t}");
+        // vbl's returns: in the blank's first lines, a frame apart
+        let back = sym("ig_vblx");
+        let mut at: Vec<(usize, u64)> = Vec::new();
+        let o = r.exec_hook("iigs.vbl(); iigs.vbl(); x = 1; iigs.vbl()", 600, back, &mut |m| at.push((m.sys.line, m.cpu.cycles))).unwrap();
+        assert_eq!(o.text, "");
+        assert_eq!(at.len(), 3, "{at:?}");
+        for &(line, _) in &at {
+            assert!((192..=194).contains(&line), "vbl returned at line {line}: {at:?}");
+        }
+        let gap = at[1].1 - at[0].1;
+        assert!((30_000..45_000).contains(&gap), "back to back, {gap} cycles apart");
+        assert_eq!(ex(&mut r, "iigs.vbl(1)").text.lines().last().unwrap(), "TypeError: vbl expected 0 arguments, got 1");
+        assert_eq!(ex(&mut r, "iigs.ticks(1)").text.lines().last().unwrap(), "TypeError: ticks expected 0 arguments, got 1");
     }
 
     /// threadsnake-graphics U1-C2: the drawing natives sample the frame

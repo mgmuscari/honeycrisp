@@ -182,4 +182,6 @@ hl_text:
         .byte 47,"stop(v=None) -- silence voice v, or every voice"
         .byte 106,"play(track, v=0, loop=False) -- play track, (pitch, frames) pairs (0 a rest), on voice v in the background"
         .byte 69,"playing(v=None) -- whether voice v (or any voice) has a track playing"
+        .byte 63,"vbl() -- wait for the next vertical blank (the beam off screen)"
+        .byte 91,"ticks() -- the frames counted (60 a second) since iigs was imported: time by the difference"
 hl_end:
