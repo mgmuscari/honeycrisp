@@ -441,12 +441,24 @@ op_load_attr:
         jmp vm_push_r0_3
 
 ; [x] -> [method x] for x.name(...), or [x.name 0] when name is not a
-; method of x (CALL_METHOD then calls that, without x).
+; method of x (CALL_METHOD then calls that, without x). A module first:
+; it has no method row (mt_find's 0), its attribute is its dict's, and
+; no property is met (tc_fn stays clear): iigs.plot's path (U1-A).
 op_load_method:
         jsr vm_peek_t0
         ldy #1
         lda [vm_ip],y
         sta err_name
+        jsr ts_type
+        cmp #TY_MODULE
+        bne @nmod
+        lda t0
+        sta err_a
+        lda t0+2
+        sta err_a+2
+        jsr mo_getattr
+        bra @d2
+@nmod:  lda err_name              ; (mt_find's A)
         jsr mt_find
         beq @data
         dec a

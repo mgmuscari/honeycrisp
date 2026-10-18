@@ -1980,6 +1980,36 @@ mod tests {
         }
     }
 
+    /// Net CPU cycles per iteration of `for i in range(2000): BODY`, the
+    /// empty loop's subtracted (threadsnake-graphics Part 1's measure; the
+    /// frame quantum, ~37,000 cycles each end, is ~40 an iteration).
+    fn ig_cost(body: &str) -> i64 {
+        const N: i64 = 2000;
+        let run = |body: &str| -> i64 {
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            assert_eq!(r.exec("import iigs; iigs.shr(320)", 600).unwrap().text, "");
+            r.load_program(&format!("import iigs\nfor i in range({N}):\n    {body}\n")).unwrap();
+            let c0 = r.m.cpu.cycles;
+            assert_eq!(r.exec("run()", 100_000).unwrap().text, "", "{body}");
+            (r.m.cpu.cycles - c0) as i64
+        };
+        (run(body) - run("pass")) / N
+    }
+
+    /// threadsnake-graphics U1: an `iigs.*` call's overhead is cut (Part 1's
+    /// targets: plot <= 2,000 cycles, an 8x8 fill <= 4,500; the baseline
+    /// was 4,200 and 9,990). Each of A, B, C1 and C2 tightens its rows.
+    #[test]
+    fn iigs_calls_cost_what_part_1_targets() {
+        for (body, most) in [
+            ("iigs.plot(10, 10, 3)", 2_400),        // A: the attribute's cached
+        ] {
+            let c = ig_cost(body);
+            eprintln!("{body}: {c} cycles a call");
+            assert!(c <= most, "{body}: {c} cycles a call, over {most}");
+        }
+    }
+
     /// T6b U3b (#24, #25): ig_args clears its keyword list after each use,
     /// so a native given keywords (bi_kwok) without a list of its own
     /// refuses them. Probed on a ROM where palette takes keywords.

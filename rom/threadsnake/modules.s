@@ -907,13 +907,31 @@ md_use_pre:
 ; r0 = attribute err_name of the module t0 (= err_a): its dict's;
 ; AttributeError: module 'x' has no attribute 'y' otherwise.
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+; Found through the name lines first (U3c's, keyed by (name, dict) and
+; gl_epoch; threadsnake-graphics U1-A): the module's dict is HT_MODNS, so
+; a key added or removed moves the epoch, and a value written in place is
+; read where it is. A dict made a module's at a freed one's address moves
+; it too (md_flag). A line holding a builtin (a LOAD_GLOBAL's, bank ^gll)
+; is no attribute: the dict is asked.
 mo_getattr:
         jsr mo_dict
-        lda err_name
+        jsr gll_get
+        bcc @find
+        lda p2+2
+        cmp #^gll
+        bne @val
+@find:  lda err_name
         jsr gl_key
-        jsr gl_find
-        bcs @x
-        lda err_a               ; (its name, for the message)
+        jsr gl_findat
+        bcc @no
+        jsr gll_put
+@val:   lda [p2]
+        sta r0
+        ldy #2
+        lda [p2],y
+        sta r0+2
+        rts
+@no:    lda err_a               ; (its name, for the message)
         sta p2
         lda err_a+2
         sta p2+2
@@ -926,7 +944,6 @@ mo_getattr:
         sta err_b+2
         ldx #e_modattr & $FFFF
         jmp ts_raise
-@x:     rts
 
 ; t3 = the dict of the module t0.
 ; Entry A16 I16; exit A16 I16. A, Y clobbered.
