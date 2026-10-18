@@ -1,10 +1,12 @@
 # Eight balls bouncing over a streaming starfield (Threadsnake graphics
-# U7): the acceptance demo for bytearray, block poke, blit, vbl and ticks.
+# U7): the acceptance demo for bytearray, block poke, compiled sprites,
+# vbl and ticks.
 #
 # Run it on the machine: run() after loading it (or save('sprites', ...)).
 #
 # How it stays cheap:
-# - Each ball is a plain blit of a 20x20 bitmap whose outer 2 pixels are
+# - Each ball is a compiled sprite (iigs.sprite once, then iigs.draw: its
+#   bitmap turned into 65816 stores) of a 20x20 bitmap whose outer 2 pixels are
 #   black: a ball moves at most 2 pixels an update, so each draw erases
 #   where it was. No background is saved or restored.
 # - The stars never move. Each is a streak of 8 pixels in colours 1-8,
@@ -76,7 +78,7 @@ def bounce(lo, hi, step):
     p = list(range(lo, hi + 1, step))
     return p + p[-2:0:-1]
 
-imgs = [ball(9 + i % 6) for i in range(BALLS)]
+imgs = [iigs.sprite(W, W, ball(9 + i % 6)) for i in range(BALLS)]
 # The box the balls bounce in: x 10-290, y 30-170. Its sizes are chosen so
 # every path repeats within STEPS updates (x: 280 at 2 pixels; y: 280 at 1
 # row, 140 at 2), so the tables below wrap without a jump.
@@ -93,8 +95,8 @@ for i in range(BALLS):
 
 def animate(imgs, XS, YS, turns):
     # (In a function: its names are locals, quicker than globals.) Each
-    # update is two list reads and a blit a ball.
-    blit = iigs.blit
+    # update is two list reads and a draw a ball.
+    draw = iigs.draw
     vbl = iigs.vbl
     vbl()
     t0 = iigs.ticks()
@@ -104,7 +106,7 @@ def animate(imgs, XS, YS, turns):
         vbl()
         poke(PAL + 2, turns[n % 8])
         for i in range(BALLS):
-            blit(XS[i][k], YS[i][k], W, W, imgs[i])
+            draw(imgs[i], XS[i][k], YS[i][k])
         if n % 2:
             poke(spots[n % 60], streak)
         n += 1

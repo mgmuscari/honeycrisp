@@ -350,13 +350,17 @@ Block moves (bytearray slices, `+`, `*`, block peek/poke, blit's rows,
 copy) are MVN at 7.04-8.05 cycles a byte: the design's "2 cycles a
 byte" isn't reachable on the 65816.
 
-**The demo,** examples/sprites.py: 8 balls (20x20 plain blits, each
-with a black margin that erases its last place) over 60 star streaks
-animated by rotating 8 palette entries with one 16-byte poke, paced by
-vbl(), timed by ticks(): **20 updates a second, steady** (every update
-exactly 3 frames; ticks() agrees with the emulator's count). Pinned by
-rom.rs the_sprite_demo_runs_steady. Python's own bookkeeping, not the
-drawing, is most of an update: 8 blits are ~1.2 frames of the 3.
+**The demo,** examples/sprites.py: 8 balls (20x20 compiled sprites,
+iigs.sprite once each then iigs.draw, each with a black margin that
+erases its last place) over 60 star streaks animated by rotating 8
+palette entries with one 16-byte poke, paced by vbl(), timed by ticks():
+**30 updates a second, steady** (every update exactly 2 frames; ticks()
+agrees with the emulator's count). Unpaced an update is 1.68 frames, so
+0.32 of a frame (16%) waits in vbl(). 10 balls is 2.0 frames unpaced and
+no longer steady at 2 (2.5 paced), so 8 is the most at 2 frames; 1 frame
+isn't reachable. With plain blits it was 20 a second (3 frames).
+Pinned by rom.rs the_sprite_demo_runs_steady (at most 2 frames an
+update, every update alike).
 
 **Decisions taken in the build** (each in its commit):
 - bytearray lives in $FD (bytearray.s): $FF had ~6 KB free, not 17 KB.
