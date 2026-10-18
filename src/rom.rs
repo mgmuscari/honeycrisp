@@ -1916,6 +1916,23 @@ mod tests {
         }
     }
 
+    /// Graphics U7: the acceptance demo, examples/sprites.py (8 balls by
+    /// blit over a palette-streamed starfield, paced by vbl, timed by
+    /// ticks) runs to its end at a steady rate: every update the same
+    /// whole number of frames, and that number at most 3 (20 a second).
+    #[test]
+    fn the_sprite_demo_runs_steady() {
+        let src = include_str!("../examples/sprites.py").replace("UPDATES = 600 ", "UPDATES = 300 ");
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.load_program(&src).unwrap();
+        let out = r.exec("run()", 3000).unwrap();
+        let words: Vec<&str> = out.text.split_whitespace().collect();
+        assert_eq!(words.get(1..3), Some(&["updates", "in"][..]), "{}", out.text);
+        let (n, t): (u64, u64) = (words[0].parse().unwrap(), words[3].parse().unwrap());
+        assert_eq!(n, 300, "{}", out.text);
+        assert!(t % n == 0 && t / n <= 3, "steady, 3 frames an update at most: {}", out.text);
+    }
+
     /// T6b U1: `iigs` is a built-in module of natives. Each is bound into
     /// the module's dict under its public name without being a global
     /// builtin, and a disk's IIGS.PY never shadows the ROM's module.

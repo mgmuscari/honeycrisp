@@ -392,7 +392,11 @@ bi_poke:
         sta err_n
         ldx #ec_pokeargs & $FFFF
         jmp ts_raise_fc
-@two:   jsl bk_poke_l           ; poke(address, data): its bytes (graphics
+@two:   ldy #4                  ; an int: the byte, at once
+        lda [bi_args],y
+        lsr a
+        bcs @byte
+        jsl bk_poke_l           ; poke(address, data): its bytes (graphics
         bcc @byte               ; U4: bytearray.s)
         rts
 @byte:  jsr bi_arg0
