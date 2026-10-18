@@ -55,6 +55,7 @@ rom_files!(
     "threadsnake/trys.s",
     "threadsnake/fstrings.s",
     "threadsnake/prelude.s",
+    "threadsnake/helptext.s",
     // bank $FF, below Palimpsest
     "threadsnake/prodos.s",
     "threadsnake/iigs.s",
@@ -289,6 +290,132 @@ mod tests {
             for (s, n) in runs.iter().filter(|r| r.1 >= 1024) {
                 println!("    ${bank:02X}:{s:04X}-{:04X} {n}", s + n - 1);
             }
+        }
+    }
+
+    /// help()'s lines (helptext.s hl_text), one per builtin k, read from the
+    /// image, each with the builtin's name (bi_names, then ig_names: an iigs
+    /// function's without its <>) and whether a program can reach it (a
+    /// name without <>, or any of the iigs module's). The walk must end at
+    /// hl_end: one entry per builtin, no more.
+    fn help_lines() -> Vec<(String, bool, String)> {
+        let img = assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF).unwrap();
+        let at = |s: &str| (img.symbols[s] - ROM_BASE) as usize;
+        let (bi_n, bi_end) = (img.symbols["BI_N"] as usize, img.symbols["BI_END"] as usize);
+        let b = &img.bytes;
+        let (mut nm, mut tx) = (at("bi_names"), at("hl_text"));
+        let mut out = Vec::new();
+        for k in 0..bi_end {
+            let n = b[nm] as usize;
+            let name = String::from_utf8(b[nm + 1..nm + 1 + n].to_vec()).unwrap();
+            nm += 1 + n;
+            let l = b[tx] as usize;
+            let line = String::from_utf8(b[tx + 1..tx + 1 + l].to_vec()).unwrap();
+            tx += 1 + l;
+            out.push(if k >= bi_n {
+                (name.trim_matches(['<', '>']).to_string(), true, line)
+            } else {
+                let public = !name.starts_with('<');
+                (name, public, line)
+            });
+        }
+        assert_eq!(tx, at("hl_end"), "hl_text: one entry per builtin");
+        out
+    }
+
+    /// The parameters of a help line's first form, `name(a, b=1, /, *, c)`:
+    /// each as written, less the bare `/` and `*` markers.
+    fn help_params(sig: &str) -> Vec<String> {
+        let open = sig.find('(').expect("(");
+        let close = open + sig[open..].find(')').expect(")");
+        sig[open + 1..close].split(", ").filter(|p| !p.is_empty() && *p != "/" && *p != "*").map(str::to_string).collect()
+    }
+
+    /// help(x) of every builtin a program can reach, the machine's and the
+    /// iigs module's, prints a real signature and what it does: each has a
+    /// line, `name(params) -- what`, so a builtin added without one fails
+    /// here; a hidden one (<name>) has none.
+    #[test]
+    fn every_public_builtin_has_a_help_line() {
+        let lines = help_lines();
+        let mut missing = Vec::new();
+        for (name, public, line) in &lines {
+            if *public {
+                if !(line.starts_with(&format!("{name}(")) && line.contains(") -- ")) {
+                    missing.push(format!("{name}: {line:?}"));
+                }
+            } else if !line.is_empty() {
+                missing.push(format!("hidden {name} has {line:?}"));
+            }
+        }
+        assert!(missing.is_empty(), "{}", missing.join("\n"));
+        let public: Vec<&str> = lines.iter().filter(|l| l.1).map(|l| l.0.as_str()).collect();
+        for n in ["print", "peek", "poke", "run", "save", "monitor", "dir", "help", "locals", "vars", "open",
+                  "palette", "note", "playing", "shr", "text"] {
+            assert!(public.contains(&n), "{n} {public:?}");
+        }
+        assert!(public.len() > 75, "{public:?}");
+    }
+
+    /// The help lines agree with the reference the agent reads
+    /// (docs/pythia/palimpsest-context.md) wherever it gives a signature:
+    /// every iigs.NAME(...) in it, and the machine's own builtins' list.
+    #[test]
+    fn help_lines_agree_with_the_reference() {
+        let doc = include_str!("../docs/pythia/palimpsest-context.md");
+        let lines = help_lines();
+        let line = |n: &str| lines.iter().find(|l| l.1 && l.0 == n).map(|l| l.2.clone());
+        let mut seen = Vec::new();
+        let mut bad = Vec::new();
+        let mut check = |name: &str, args: &str| {
+            if args == "..." {
+                return;
+            }
+            let Some(l) = line(name) else { return };
+            let want = help_params(&format!("{name}({args})"));
+            if help_params(&l) != want {
+                bad.push(format!("{name}({args}) in the reference, {l:?} in hl_text"));
+            }
+            seen.push(name.to_string());
+        };
+        let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        for (i, _) in doc.match_indices("iigs.") {
+            let rest = &doc[i + 5..];
+            let n = rest.find(|c| !ident(c)).unwrap_or(rest.len());
+            if rest[n..].starts_with('(') {
+                let args = &rest[n + 1..n + rest[n..].find(')').unwrap()];
+                check(&rest[..n], args);
+            }
+        }
+        let sec = doc.split("The machine's own builtins:").nth(1).unwrap().split("Palimpsest, the ROM").next().unwrap();
+        for (i, _) in sec.match_indices('(') {
+            let s = sec[..i].rfind(|c| !ident(c)).map_or(0, |j| j + 1);
+            let name = &sec[s..i];
+            if !name.is_empty() && lines.iter().any(|l| l.1 && l.0 == name && l.0 != "help") {
+                check(name, &sec[i + 1..i + sec[i..].find(')').unwrap()]);
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+        for n in ["palette", "note", "instrument", "play", "shr", "peek", "poke", "run", "save", "pythia"] {
+            assert!(seen.iter().any(|s| s == n), "{n} not checked: {seen:?}");
+        }
+    }
+
+    /// help(x) of a builtin prints CPython's first line, the iigs module's
+    /// as its own, then the signature and what it does.
+    #[test]
+    fn help_prints_a_builtins_signature() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.exec("import iigs", 200).unwrap();
+        for (x, want) in [
+            ("iigs.palette", "Help on built-in function palette in module iigs:\npalette(n, i, rgb) -- set palette n's colour i to $0RGB (0-$FFF)\n"),
+            ("iigs.note", "Help on built-in function note in module iigs:\nnote(v, pitch, frames=60) -- sound voice v at pitch (centi-Hz) for frames\n"),
+            ("peek", "Help on built-in function peek in module builtins:\npeek(address) -- read the byte at a 24-bit address\n"),
+            ("save", "Help on built-in function save in module builtins:\nsave(name, src=None) -- write the program buffer, or the str src, to the disk as NAME.py\n"),
+            ("len", "Help on built-in function len in module builtins:\nlen(obj, /) -- the number of items in a container\n"),
+        ] {
+            let out = r.exec(&format!("help({x})"), 400).unwrap();
+            assert_eq!(out.text, want, "help({x})");
         }
     }
 
