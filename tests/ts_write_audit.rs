@@ -206,6 +206,33 @@ fn a5_the_close_frees_nothing_on_a_swapped_disk() {
     }
 }
 
+/// #107.1: a copy that passes the identity check (same name and stamp,
+/// made after the open, so the last block taken is used on it) but on
+/// which one of the handle's listed blocks is already free isn't the
+/// handle's disk: nothing is freed, nothing written.
+#[test]
+fn a5_the_close_frees_nothing_when_a_listed_block_is_already_free() {
+    let img = nearly_full(10, BLOCKS_140K);
+    let mut r = boot(&img);
+    say(&mut r, "f = open('new.txt', 'w')");
+    assert_eq!(say(&mut r, "f.write('y' * 8000)"), NOSPC);
+    let mut copy = img_of(&mut r, false);
+    let used = |i: &[u8], k: usize| {
+        let map = word(i, 2, 4 + 0x23);
+        i[map * 512 + k / 8] & (0x80 >> (k % 8)) == 0
+    };
+    let taken: Vec<usize> = (0..BLOCKS_140K).filter(|&k| !used(&img, k) && used(&copy, k)).collect();
+    assert_eq!(taken.len(), 10, "the handle took the 10");
+    let map = word(&copy, 2, 4 + 0x23);
+    let k = taken[0];
+    copy[map * 512 + k / 8] |= 0x80 >> (k % 8);
+    r.m.insert_disk(0, &copy, "copy.po").unwrap();
+    let n0 = r.m.sys.iwm.nibbles_written;
+    assert_eq!(say(&mut r, "f.close()"), NOSPC);
+    assert_eq!(r.m.sys.iwm.nibbles_written, n0, "nothing written");
+    assert!(img_of(&mut r, false) == copy, "the copy unchanged");
+}
+
 /// A power cut before each block write of the close that frees (the
 /// image as it stands there): check() clean, the files intact.
 #[test]

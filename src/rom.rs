@@ -4020,8 +4020,19 @@ mod tests {
 
     /// `name`'s long entry called with A = `a`: (A, carry) at its return.
     fn sn(r: &mut crate::threadsnake::Repl, name: &str, a: u16) -> (u16, bool) {
+        wsession(r, name);
         let c = r.call(sym(name), a, 20_000_000).unwrap();
         (c.a, c.p & 1 != 0)
+    }
+
+    /// A writer routine runs in a writer's session (pd_wchk, as the
+    /// natives set it after pd_begin: #104, #107), so its lookups are the
+    /// strict ones and pw_wonly lets it in.
+    fn wsession(r: &mut crate::threadsnake::Repl, name: &str) {
+        if name.starts_with("pw_") {
+            crate::cpu::Bus::write(&mut r.m.sys, sym("pd_wchk"), 1);
+            crate::cpu::Bus::write(&mut r.m.sys, sym("pd_wchk") + 1, 0);
+        }
     }
 
     /// An 800K image whose every block starts with its number.
@@ -5017,6 +5028,7 @@ mod tests {
     fn pw_close(r: &mut crate::threadsnake::Repl) -> (u16, bool) {
         // (a replace's close frees the old file, 16 blocks a bitmap write:
         // a 140 KB tree's is about 18 of them)
+        wsession(r, "pw_close_l");
         let c = r.call(sym("pw_close_l"), 0, 200_000_000).unwrap();
         (c.a, c.p & 1 != 0)
     }
@@ -5120,6 +5132,7 @@ mod tests {
                 crate::cpu::Bus::write(&mut r.m.sys, sym("pd_pnm") + i as u32, *b);
             }
             poke16(&mut r, sym("pw_ctyp"), 6);
+            wsession(&mut r, "pw_create_l");
             let c = r.call_hook(sym("pw_create_l"), 0, 50_000_000, bp, &mut take).unwrap();
             assert_eq!(c.p & 1, 0, "created");
             for chunk in data.chunks(4096) {
@@ -5155,6 +5168,30 @@ mod tests {
             let v = crate::prodos::Volume::new(last);
             assert!(v.read(&root_entry(last, "T.DAT").unwrap()) == data);
         }
+    }
+
+    /// #107: a writer routine outside a writer's session (pd_wchk 0, as
+    /// pd_begin leaves it) fails closed: $27, nothing read tolerantly,
+    /// nothing written.
+    #[test]
+    fn a_writer_entry_without_the_writer_flag_fails_closed() {
+        let (mut r, _) = two_volumes();
+        sn(&mut r, "pd_begin_l", 0);
+        poke16(&mut r, sym("pd_unit"), 0);
+        poke16(&mut r, sym("pd_dkey"), 2);
+        poke16(&mut r, sym("pd_pn"), 4);
+        for (i, b) in b"N.PY".iter().enumerate() {
+            crate::cpu::Bus::write(&mut r.m.sys, sym("pd_pnm") + i as u32, *b);
+        }
+        poke16(&mut r, sym("pw_ctyp"), 4);
+        for name in ["pw_create_l", "pw_open_l"] {
+            poke16(&mut r, sym("pd_wchk"), 0);
+            let c = r.call(sym(name), 1, 20_000_000).unwrap();
+            assert_eq!((c.a, c.p & 1), (0x27, 1), "{name}");
+        }
+        sn(&mut r, "pd_done_l", 0);
+        assert_eq!(r.m.sys.iwm.nibbles_written, 0);
+        assert_eq!(r.disks_unchanged(), Ok(()));
     }
 
     #[test]
@@ -5336,6 +5373,7 @@ mod tests {
 
     /// `call_hook` of a pw_ entry with the pd_wblk breakpoint.
     fn hooked(r: &mut crate::threadsnake::Repl, name: &str, a: u16, take: &mut dyn FnMut(&mut crate::machine::Machine)) -> bool {
+        wsession(r, name);
         let c = r.call_hook(sym(name), a, 80_000_000, sym("pd_wblk"), take).unwrap();
         c.p & 1 == 0
     }
@@ -5506,6 +5544,7 @@ mod tests {
         poke16(r, p1 + 2, 0x0002);
         poke16(r, sym("pw_pmode"), mode);
         poke16(r, sym("pw_ctyp"), ty as u16);
+        wsession(r, "pw_openpy_l");
         let c = r.call(sym("pw_openpy_l"), path.len() as u16, 200_000_000).unwrap();
         (c.a, c.p & 1 != 0)
     }
@@ -5865,6 +5904,7 @@ mod tests {
     fn blocks_written(r: &mut crate::threadsnake::Repl, name: &str, a: u16) -> Vec<u16> {
         let mut got = Vec::new();
         let bp = sym("pd_wblk");
+        wsession(r, name);
         let c = r.call_hook(sym(name), a, 100_000_000, bp, |m| got.push(m.cpu.a)).unwrap();
         assert_eq!(c.p & 1, 0, "{name}");
         got

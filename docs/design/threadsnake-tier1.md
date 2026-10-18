@@ -5251,6 +5251,20 @@ trip. Nothing touches a disk yet; that's U10c.
   an error for a pointer past the image; entries, read and lookup stop
   there instead of panicking.
 
+**U12b (reviewer #107):**
+- **107.1:** pw_giveback frees only when every listed block reads as
+  used in the bitmap it already holds; one free already means another
+  disk, and none is freed. Pin: a same-name, same-stamp copy made after
+  the open, with one listed block free: nothing written.
+- **Fails closed:** pw_create, pw_open and pw_slot return $27 outside a
+  writer's session (pw_wonly: pd_wchk 0), so a future writer entry that
+  forgets the flag can't walk a chain tolerantly. Pin: both entries
+  with the flag clear give $27, with nothing written. The ROM tests'
+  call helpers set the flag for `pw_` routines, as the natives do.
+- **Docs:** disks.md says the chain rules and the give-back assume one
+  bitmap block (4,096 blocks: both T7b drives); a volume over 2 MB is
+  Tier 2's.
+
 **Estimate:** T7a has 6 units, about 4-6 hours of team time. T7b has 6
 units plus the audit, about 8-12 hours. The risks are the write
 protocol's timing on the emulator, crash ordering, and the cache's

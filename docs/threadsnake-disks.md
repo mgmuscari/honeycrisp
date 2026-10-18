@@ -167,8 +167,9 @@ byte written is ordinary ProDOS that ProDOS 8 and GS/OS read.
   it.
 - **A full disk** is `OSError: [Errno 28] No space left on device`, and
   stays as it was: the blocks a write took before it ran out are given
-  back at its close (one bitmap write, after the identity check; on
-  another disk nothing is written). `save()` counts first: a program that
+  back at its close (one bitmap write, after the identity check and
+  only when every one of them is still marked used; on another disk
+  nothing is written). `save()` counts first: a program that
   can't fit, with two blocks to spare for a folder's and PYNAMES's
   growth, is refused before anything is written (T7b U12, audit A5).
 - **A cross-linked file:** 'w' over a file that shares a block with
@@ -184,7 +185,11 @@ file's length past its one block, reads as a damaged disk. A write is
 stricter (T7b U12): a directory chain whose links break (a block whose
 prev link isn't the block before it, a next block outside the volume,
 on the bitmap, or a directory block of the other kind) refuses the
-write, and nothing is written. Reading stays tolerant of broken links,
+write, and nothing is written. (The bitmap here is one block, which
+covers 4,096 blocks: every drive Threadsnake writes, 280 and 1,600
+blocks, has exactly one. A volume over 2 MB has more, and these checks,
+and the give-back below, would need the whole range; reviewer #107.)
+Reading stays tolerant of broken links,
 so files can still be got off a damaged disk. Each refusal is `OSError:
 [Errno 5] Input/output error`, as an unreadable sector does. The drive's
 motor is off after every read, however it ends. Ctrl-C (and Pythia's

@@ -399,7 +399,10 @@ pw_mask:
 ; Nothing is written for any refusal before pw_alloc.
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 pw_create:
-        lda f:pw_hst
+        jsr pw_wonly            ; (#107: its lookup must be the strict one)
+        bcc @w
+        rts
+@w:     lda f:pw_hst
         beq @free
         lda #$0050
         sec
@@ -695,7 +698,10 @@ pw_reload:
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 pw_open:
         sta f:pw_t
-        lda f:pw_hst
+        jsr pw_wonly            ; (#107: its lookup must be the strict one)
+        bcc @w
+        rts
+@w:     lda f:pw_hst
         beq @free
         lda #$0050
         sec
@@ -1057,7 +1063,10 @@ pw_dirhd:
 ; rule (nothing written), pw_vol's $5A, or pd_blk's error.
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 pw_slot:
-        jsr pw_vol              ; (the total and the bitmap, for the rules)
+        jsr pw_wonly            ; (#107: outside a writer's session, $27)
+        bcc @w
+        rts
+@w:     jsr pw_vol              ; (the total and the bitmap, for the rules)
         bcc @v
         rts
 @v:     lda f:pd_dkey
@@ -1112,6 +1121,20 @@ pw_slot:
         jmp pw_grow
 @could: jmp pw_cangrow
 @got:   clc
+        rts
+
+; A writer's session (pd_wchk, which its natives set after pd_begin):
+; pd_entry's chain rule is on. Else carry set, A = $27: a writer entry
+; that forgot the flag fails closed, never walks a chain tolerantly
+; (reviewer #107).
+; Entry A16 I16; exit A16 I16. A clobbered.
+pw_wonly:
+        lda f:pd_wchk
+        beq @no
+        clc
+        rts
+@no:    lda #$0027
+        sec
         rts
 
 ; A, the next block in folder pd_dkey's chain, can be one (check()'s
@@ -1387,8 +1410,10 @@ pw_close:
 ; commit left it, plus blocks it took that nothing points at) gives them
 ; back (U12, audit A5, #102): the list (pw_tk) and the pool's rest, in
 ; one bitmap write, after pw_ident says the disk is still the one it
-; opened. A list that overflowed, another disk, or any error: nothing
-; written (the blocks stay leaked, as before). pw_herr kept.
+; opened and every one of them still reads as used in its bitmap (#107.1).
+; A list that overflowed, another disk, a block already free, or any
+; error: nothing written (the blocks stay leaked, as before). pw_herr
+; kept.
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 pw_giveback:
         lda f:pw_tkn
@@ -1427,10 +1452,11 @@ pw_giveback:
         sta f:pd_unit
         M16
         jsr pw_ident
-        bcs @x
+        bcs @r
         jsr pw_bitmap
-        bcs @x
-        lda #$0000              ; each one checked before any is touched
+        bcc @chk
+@r:     rts
+@chk:   lda #$0000              ; each one checked before any is touched
         sta f:pw_i
 @c:     lda f:pw_i
         asl a
@@ -1441,6 +1467,12 @@ pw_giveback:
         cmp f:pw_bmap
         beq @x
         bcc @x
+        jsr pw_mask             ; and marked used now (#107.1: these are
+        M8                      ; this handle's, as pw_ident's own rule;
+        and f:PD_BUF_L,x        ; one free already: another disk, free
+        M16                     ; none)
+        and #$00FF
+        bne @x
         lda f:pw_i
         inc a
         sta f:pw_i
