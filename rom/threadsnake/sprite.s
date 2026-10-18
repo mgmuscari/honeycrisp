@@ -41,7 +41,7 @@ sp_mk      = sp_h + 2       ; a mask's offset from its data (0: none;
 sp_msrc    = sp_mk + 2      ; the mask's first byte (4)
 sp_tot     = sp_msrc + 4    ; the stores' cycles in all (estimated)
 SP_END     = sp_tot + 2
-        .assert BL_END <= sp_cx && SP_END <= $0324CC, "the sprites' state, after fill's ends ($2400-$2423) and before sony.s's ($24CC)"
+        .assert fe_tab + 2 * FE_640 <= sp_cx && SP_END <= sn_hdr, "the sprites' state, after fill's ends (iigs.s fe_tab) and before sony.s's (sn_hdr)"
 SP_TICK    = 6000           ; the stores' cycles between the code's ticks
 SP_LONG    = 2500           ; past this, the code syncs first and ticks last
                             ; (a shorter draw can't hide a blank, ~4,500)
