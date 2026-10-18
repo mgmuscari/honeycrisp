@@ -34,7 +34,7 @@ Deviations that matter:
 - ints are 31 bits: -1073741824 to 1073741823; past that, OverflowError. There are no floats.
 - a str holds bytes and the character set is ASCII; chr() takes 0-255.
 - exec() and eval() inside a function see its module's globals, not its locals.
-- an uncaught error prints its last line only, no traceback; e.__traceback__ is None.
+- an uncaught error prints its last line only (your exec's result adds its frames); e.__traceback__ is None.
 - a generator's throw() takes one argument (an exception class or instance).
 - A paused comprehension's variable isn't in its frame: frames doesn't list it, and eval_in/exec_in
   there don't see it.

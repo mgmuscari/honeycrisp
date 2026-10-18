@@ -584,6 +584,27 @@ mod tests {
     }
 
     #[test]
+    fn an_uncaught_error_on_the_rom_comes_back_with_its_frames_and_no_pause() {
+        // Maddy, 2026-10-18 (errors don't pause), end to end on Palimpsest's
+        // own driver: frames read, unwound, and the next exec just runs.
+        let (mut m, mut d, mut w) = palimpsest("divide");
+        let mut page = Page::new(&[
+            reply("exec", &["def f(x):", "    y = 'why'", "    return 1 // x", "print('a')", "f(0)"]),
+            reply("exec", &["print(6*7)"]),
+            reply("done", &["It divided by zero."]),
+        ]);
+        let end = run(&mut m, &mut d, &mut w, &mut page, |_, _| false);
+        assert_eq!(end, Some(SessionEnd::Done("It divided by zero.".into())));
+        let p = page.asked[1]["messages"][1]["content"].as_str().unwrap();
+        assert!(p.contains("exec \"def f(x):\" (+4 lines): printed \"a\\x0A\"; raised ZeroDivisionError: \
+integer division or modulo by zero\n  traceback, innermost first:\n  in f, line 3: x: int = \"0\", y: str = \"'why'\"\n  \
+in <module>, line 5"), "{p}");
+        assert!(!p.contains("Paused:"), "{p}");
+        let p = page.asked[2]["messages"][1]["content"].as_str().unwrap();
+        assert!(p.contains(r#"exec "print(6*7)": printed "42\x0A""#), "{p}");
+    }
+
+    #[test]
     fn a_kill_during_a_model_call_ends_the_run_at_once_and_the_call_dead() {
         let (mut m, mut d, mut w) = palimpsest("print 6 times 7");
         let mut page = Page::new(&[reply("exec", &["print(6*7)"])]);
