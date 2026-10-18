@@ -274,6 +274,30 @@ try {
   const ends2 = after.filter((l) => l.type === "end").map((l) => l.state);
   check("the run Power Off cut short is logged Interrupted, after the others", JSON.stringify(ends2) === '["Done","Interrupted","Done","Interrupted"]', JSON.stringify(ends2));
 
+  // 7b. Talking to a running agent, and taking over (design P7).
+  other.push({ content: reply("exec", ["print(1)"]), delayMs: 1500 }, reply("exec", ["print(2)"]), reply("done", ["Heard you."]));
+  const t0 = other.requests.length;
+  await run("count");
+  await page$(`async () => { const i = document.getElementById("pythia-say"); i.value = "use hex please"; i.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); }`);
+  const said = await until("the talk run to end", `() => e2e.status() !== "The agent is running" && e2e.status()`, 60_000);
+  const heard = other.requests.slice(t0).map((r) => JSON.stringify(r.body.messages[1].content));
+  check("what the user types reaches the agent as their words", said === "done: Heard you." && heard.some((t) => t.includes("User says: use hex please")), `${said}; ${heard.at(-1)?.slice(0, 300)}`);
+  // Taken over while the model thinks: that reply is dropped, and after
+  // Resume the agent looks again and asks anew (design P7 (3)).
+  other.push({ content: reply("exec", ["print(1)"]), delayMs: 3000 }, reply("done", ["It resumed and printed 1."]));
+  await run("count again");
+  await page$(`async () => e2e.button("Take Over")`);
+  await until("the take-over", `() => e2e.status() === "You have the machine: Resume hands it back"`, 30_000);
+  const frozen = other.requests.length;
+  await sleep(1500);
+  check("taken over: no model call while the user has the machine", other.requests.length === frozen, `${other.requests.length} vs ${frozen}`);
+  await page$(`async () => e2e.button("Resume")`);
+  const resumed = await until("the resumed run to end", `() => e2e.status() !== "The agent is running" && !e2e.status().startsWith("You have") && !e2e.status().startsWith("Taking") && e2e.status()`, 60_000);
+  check("Resume hands it back and the run finishes", resumed === "done: It resumed and printed 1.", `${resumed}; calls ${JSON.stringify(other.requests.slice(t0).map((r) => [r.aborted, JSON.stringify(r.body.messages[1].content).slice(-260)]))}`);
+
+  await page$(`async () => document.querySelector('#win-machine .strip [data-act="power"]').click()`);
+  await until("power off after the talk runs", `() => !window.honeycrisp.running`, 10_000);
+
   // 8. Applesoft, on the visitor's own ROM 01 (from a local file).
   const rom01 = join(root, "roms/rom01.bin");
   if (!existsSync(rom01)) {

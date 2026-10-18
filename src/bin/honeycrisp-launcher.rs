@@ -302,6 +302,28 @@ fn describe_image(path: &str) -> String {
     }
 }
 
+/// A blank disk's volume name, from its file's name by ProDOS's rule:
+/// letters, digits and periods, upper case, a letter first, 15 at most.
+fn volume_for(path: &Path) -> String {
+    let stem = path.file_stem().map(|s| s.to_string_lossy().to_uppercase()).unwrap_or_default();
+    let mut v: String = stem.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '.').collect();
+    if v.chars().all(|c| c == '.') { v.clear(); }
+    if v.is_empty() { return "UNTITLED".into(); }
+    if !v.starts_with(|c: char| c.is_ascii_alphabetic()) { v.insert(0, 'D'); }
+    v.chars().take(15).collect()
+}
+
+/// Write a freshly formatted ProDOS disk of `kb` (140 or 800) at `path`,
+/// dated now, named for its file, holding an empty PYNAMES so Threadsnake
+/// can write any Python name to it: the web page's New Blank Disk.
+fn make_blank(path: &Path, kb: u32) -> Result<(), String> {
+    use honeycrisp::prodos::{blank_at, prodos_stamp, BLOCKS_140K, BLOCKS_800K};
+    let blocks = if kb == 140 { BLOCKS_140K } else { BLOCKS_800K };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    let img = blank_at(&volume_for(path), blocks, prodos_stamp(now))?;
+    std::fs::write(path, img).map_err(|e| format!("couldn't write {}: {e}", path.display()))
+}
+
 fn file_name(path: &str) -> String {
     Path::new(path).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| path.into())
 }
@@ -615,6 +637,7 @@ impl App {
         });
         ui.separator();
 
+        let mut status = None;
         let cfg = &mut self.saved.configs[idx];
         egui::Grid::new("cfg").num_columns(2).spacing([12.0, 10.0]).show(ui, |ui| {
             ui.label("ROM");
@@ -675,6 +698,29 @@ impl App {
                             changed = true;
                         }
                     }
+                    ui.menu_button("New", |ui| {
+                        for (kb, label) in [(140, "5.25\" disk (140K)..."), (800, "3.5\" disk (800K)...")] {
+                            if ui.button(label).clicked() {
+                                ui.close();
+                                if let Some(p) = rfd::FileDialog::new()
+                                    .set_title(format!("New blank disk for drive {}", d + 1))
+                                    .add_filter("ProDOS disk", &["po"])
+                                    .set_file_name("UNTITLED.po")
+                                    .save_file()
+                                {
+                                    let p = if p.extension().is_none() { p.with_extension("po") } else { p };
+                                    match make_blank(&p, kb) {
+                                        Ok(()) => {
+                                            status = Some(format!("made {} ({kb}K, volume /{}) in drive {}", p.display(), volume_for(&p), d + 1));
+                                            cfg.disks[d] = Some(p.to_string_lossy().into_owned());
+                                            changed = true;
+                                        }
+                                        Err(e) => status = Some(e),
+                                    }
+                                }
+                            }
+                        }
+                    }).response.on_hover_text("A freshly formatted ProDOS disk, saved where you choose and put in this drive");
                     match cfg.disks[d].clone() {
                         Some(p) => {
                             if ui.button("Eject").clicked() {
@@ -978,6 +1024,9 @@ impl App {
             ui.label("Command = Open-Apple, Option = Option (joystick buttons 0 / 1)");
         });
 
+        if let Some(s) = status {
+            self.status = s;
+        }
         if changed {
             self.save();
         }
@@ -1246,5 +1295,34 @@ mod tests {
         c.rom = Some("/r/rom01.bin".into());
         c.adb_rom = Some("/r/adb.bin".into());
         assert_eq!(rom_args(&c), ["--rom", "/r/rom01.bin", "--adb-rom", "/r/adb.bin"]);
+    }
+
+    #[test]
+    fn a_blank_disks_volume_is_named_for_its_file_by_prodos_rules() {
+        assert_eq!(volume_for(Path::new("/x/Songs.po")), "SONGS");
+        assert_eq!(volume_for(Path::new("/x/my work-disk 2.po")), "MYWORKDISK2");
+        assert_eq!(volume_for(Path::new("/x/2024.po")), "D2024");
+        assert_eq!(volume_for(Path::new("/x/a.very.long.name.indeed.po")), "A.VERY.LONG.NAM");
+        assert_eq!(volume_for(Path::new("/x/---.po")), "UNTITLED");
+        for p in ["/x/Songs.po", "/x/2024.po", "/x/---.po", "/x/a.very.long.name.indeed.po"] {
+            assert!(honeycrisp::prodos::valid_prodos(&volume_for(Path::new(p))), "{p}");
+        }
+    }
+
+    #[test]
+    fn a_blank_disk_is_a_clean_prodos_volume_of_its_size_ready_for_python() {
+        let dir = std::env::temp_dir().join(format!("hc-blank-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (kb, blocks) in [(140, 280), (800, 1600)] {
+            let p = dir.join(format!("Work{kb}.po"));
+            make_blank(&p, kb).unwrap();
+            let img = std::fs::read(&p).unwrap();
+            assert_eq!(img.len(), blocks * 512);
+            let r = honeycrisp::prodos::check(&img);
+            assert!(r.errors.is_empty(), "{:?}", r.errors);
+            let v = honeycrisp::prodos::Volume::new(&img);
+            assert_eq!(v.name(), format!("WORK{kb}"));
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

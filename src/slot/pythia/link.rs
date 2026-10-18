@@ -107,6 +107,11 @@ struct Shared {
     wall_secs: u64,
     /// Source memory (`Env::definitions`): for the machine's life.
     defs: Vec<(String, String)>,
+    /// What the user typed into the running session, not yet read (P7).
+    said: VecDeque<String>,
+    /// The user's take-over (P7 (3)): asked for, and the machine holding.
+    take_want: bool,
+    held: bool,
     // The model.
     call: Option<Call>,
     next_call: u64,
@@ -198,6 +203,9 @@ impl Backend for LinkBackend {
             s.out.clear();
             s.job = None;
             s.defs.clear();
+            s.said.clear(); // the user's words were for the session that's gone
+            s.take_want = false;
+            s.held = false;
         });
     }
 }
@@ -235,6 +243,25 @@ impl Driver {
     }
 
     /// The page's clock, for the training log's times.
+    /// The user's words to the running session (design P7): the agent reads
+    /// them at its next look, as theirs. Host-only: nothing on the bus
+    /// reaches this, so guest code can't speak for the user.
+    pub fn say(&mut self, message: &str) {
+        let m = message.trim();
+        if !m.is_empty() { self.link.with(|s| s.said.push_back(m.to_string())); }
+    }
+
+    /// Ask for the keyboard and mouse (true), or hand them back (false).
+    pub fn set_take_over(&mut self, on: bool) {
+        self.link.with(|s| s.take_want = on);
+    }
+
+    /// The machine is holding for a take-over, nothing in flight: the
+    /// keyboard and mouse are the user's.
+    pub fn held(&self) -> bool {
+        self.link.with(|s| s.held)
+    }
+
     pub fn set_wall_clock(&mut self, unix_secs: u64) {
         self.link.with(|s| s.wall_secs = unix_secs);
     }
@@ -459,6 +486,18 @@ impl Env for WebEnv {
         self.link.with(|s| s.pause.clone())
     }
 
+    fn interjections(&mut self) -> Vec<String> {
+        self.link.with(|s| s.said.drain(..).collect())
+    }
+
+    fn taken_over(&self) -> bool {
+        self.link.with(|s| s.take_want)
+    }
+
+    fn holding(&mut self, on: bool) {
+        self.link.with(|s| s.held = on);
+    }
+
     fn define(&mut self, name: &str, source: &str) {
         self.link.with(|s| super::machine::define_in(&mut s.defs, name, source));
     }
@@ -616,6 +655,44 @@ in <module>, line 5"), "{p}");
         assert!(p.contains("YOUR DEFINITIONS (from your execs, the latest of each; do \"source\" shows them):\n  f(x): 3 lines\n"), "{p}");
         let p = page.asked[2]["messages"][1]["content"].as_str().unwrap();
         assert!(p.contains(r#"exec "print(6*7)": printed "42\x0A""#), "{p}");
+    }
+
+    #[test]
+    fn the_page_can_talk_to_a_running_agent() {
+        // Design P7 on the web: what the user types reaches the next prompt
+        // as their words, once.
+        let (mut m, mut d, mut w) = palimpsest("print 6 times 7");
+        d.say("print it in hex");
+        let mut page = Page::new(&[reply("exec", &["print(hex(42))"]), reply("done", &["It printed 0x2a."])]);
+        let end = run(&mut m, &mut d, &mut w, &mut page, |_, _| false);
+        assert_eq!(end, Some(SessionEnd::Done("It printed 0x2a.".into())));
+        let p0 = page.asked[0]["messages"][1]["content"].as_str().unwrap();
+        assert!(p0.contains("User says: print it in hex"), "{p0}");
+        let p1 = page.asked[1]["messages"][1]["content"].as_str().unwrap();
+        assert_eq!(p1.matches("User says: print it in hex").count(), 1, "said once, kept in its history: {p1}");
+    }
+
+    #[test]
+    fn the_page_can_take_over_and_hand_back() {
+        // Design P7 (3) on the web: asked for, the machine holds with
+        // nothing in flight and calls no model; handed back, it goes on.
+        let (mut m, mut d, mut w) = palimpsest("print 6 times 7");
+        let mut page = Page::new(&[reply("exec", &["print(6*7)"]), reply("done", &["It printed 42."])]);
+        let mut asked = 0;
+        run(&mut m, &mut d, &mut w, &mut page, |_, d| {
+            asked += 1;
+            if asked == 1 { d.set_take_over(true); }
+            d.held()
+        });
+        assert!(d.held(), "held");
+        let calls = page.asked.len();
+        for _ in 0..300 { m.run_frame(); d.frame(); w.tick(&mut m, 4); page.serve(&mut d); }
+        assert_eq!(page.asked.len(), calls, "no model call while held");
+        assert!(d.running(), "still a session");
+        d.set_take_over(false);
+        let end = run(&mut m, &mut d, &mut w, &mut page, |_, _| false);
+        assert_eq!(end, Some(SessionEnd::Done("It printed 42.".into())));
+        assert!(!d.held());
     }
 
     #[test]

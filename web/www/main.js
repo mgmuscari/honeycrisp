@@ -455,7 +455,7 @@ function setMods(e) {
   emu?.set_modifiers(mods);
 }
 
-const FKEYS = { F12: "reset", F7: "self-test", F8: "fullscreen", F9: "cycle-age", F10: "cycle-monitor", F11: "joystick", F5: "pythia-kill" };
+const FKEYS = { F12: "reset", F7: "self-test", F8: "fullscreen", F9: "cycle-age", F10: "cycle-monitor", F11: "joystick", F5: "pythia-kill", F4: "pythia-take" };
 
 canvas.addEventListener("keydown", (e) => {
   if (!emu) return;
@@ -780,6 +780,13 @@ function pythiaDrain() {
   ui.setText($("pythia-status"), running ? "The agent is running" : emu.agent_status() || "No agent running");
   ui.setText($("pythia-runs"), runs.count() ? `${runs.count()} run${runs.count() === 1 ? "" : "s"} logged` : "");
   $("btn-kill").disabled = !running;
+  // Talking to it, and taking over (design P7), while it runs.
+  const control = running ? emu.agent_control() : "";
+  $("pythia-say").disabled = !running;
+  $("btn-take").disabled = !running;
+  ui.setText($("btn-take").querySelector(".t"), control ? "Resume" : "Take Over");
+  if (control === "held") ui.setText($("pythia-status"), "You have the machine: Resume hands it back");
+  else if (control === "asked") ui.setText($("pythia-status"), "Taking over after the agent's step...");
   $("btn-save-runs").disabled = !runs.count();
 }
 
@@ -791,6 +798,13 @@ function pythiaStop() {
   pythiaDrain();
   caller.abortAll();
 }
+
+// The user's words to the running agent: Return sends them (design P7).
+$("pythia-say").addEventListener("keydown", (e) => {
+  if (e.key !== "Enter") return;
+  e.preventDefault();
+  if (emu?.agent_say(e.target.value)) { e.target.value = ""; pythiaDrain(); }
+});
 
 function pythiaKill() {
   if (!emu || !card || !emu.agent_running()) return;
@@ -968,6 +982,7 @@ async function action(act) {
     case "pythia-settings": return pythiaSettings();
     case "pythia-run": return pythiaRun();
     case "pythia-kill": return pythiaKill();
+    case "pythia-take": if (emu?.agent_running()) { emu.agent_take_over(emu.agent_control() === ""); pythiaDrain(); } return;
     case "pythia-log": return show("pythia");
     case "pythia-save": return pythiaSave();
     case "pythia-help": return show("pythia-help");

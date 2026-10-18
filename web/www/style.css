@@ -215,6 +215,8 @@ input[type=range] { width: calc(46 * var(--u)); accent-color: #000; }
 .plog .k-end > .t, .plog .k-problem > .t { font-weight: bold; }
 .plog .k-problem { background: repeating-linear-gradient(90deg, transparent 0 var(--u), #ddd var(--u) calc(2 * var(--u))); }
 .plog .k-state { opacity: .55; }
+.psay { padding: calc(2 * var(--u)) calc(3 * var(--u)) 0; }
+.psay input { margin-bottom: 0; }
 .btn.kill { background: #000; }
 .btn.kill canvas.px { filter: invert(1); }
 .btn.kill:disabled { background: #fff; }
