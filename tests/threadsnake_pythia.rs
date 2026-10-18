@@ -215,6 +215,36 @@ fn serve_runs_exec_eval_and_state_and_reports_errors() {
     assert_eq!(codes, [1, 2, 4, 5, 6]);
 }
 
+/// An EXEC's ExecResult is exactly its three fields, whatever was in
+/// the heap before it: the run log of 2026-10-18 had most results come
+/// back "(no result from the driver)" once a session's heap had been
+/// used, because an EXEC with no repr never wrote its error field's
+/// length and the result's last two bytes were left as the heap had them.
+/// Torture collects at every allocation and poisons what it frees, so the
+/// result's str is cut from freed (dirty) memory, as in a long session.
+#[test]
+fn an_execs_result_is_whole_after_the_heap_is_used() {
+    let churn = "junk = [str(i) * 40 for i in range(30)]\njunk = None";
+    let mut acts = vec![];
+    for i in 0..3 {
+        acts.push(exec(churn));
+        acts.push(exec(&format!("print('hi {i}')")));
+    }
+    let n = acts.len();
+    let (mut r, seen, _audit) = driving(acts, "pythia().serve()");
+    r.torture();
+    run_until(&mut r, 20_000, |_| results(&seen).len() >= n);
+    for (seq, verdict, data) in results(&seen) {
+        assert_eq!(verdict, 0, "executed");
+        let want = if seq % 2 == 0 {
+            ExecResult { output: format!("hi {}\n", seq / 2 - 1).into_bytes(), ..ExecResult::default() }
+        } else {
+            ExecResult::default()
+        };
+        assert_eq!(data, want.encode(), "seq {seq}: {data:02X?}");
+    }
+}
+
 /// T6b U2 (mailbox #3, Seam 3): an agent's EXEC that turns SHR on and
 /// then raises leaves the picture up (the flip to text is the REPL's
 /// top-level traceback print, never the raise), and STATE says so.

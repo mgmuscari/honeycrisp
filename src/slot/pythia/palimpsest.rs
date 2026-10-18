@@ -384,7 +384,10 @@ fn render_state(data: &[u8]) -> String {
 /// program's: kept to one line, so none of it can start a line of the
 /// prompt that passes for the user's words (mailbox #31).
 fn result_line(data: &[u8], eval: bool) -> String {
-    let Some(r) = ExecResult::decode(data) else { return "(no result from the driver)".into() };
+    let Some(r) = ExecResult::decode(data) else {
+        if data.is_empty() { return "(no result from the driver)".into() }
+        return format!("(the driver's result couldn't be read: {} bytes)", data.len());
+    };
     let text = |b: &[u8], n| cut(&super::guest_text(b), n);
     let mut parts = vec![];
     // (What it printed is quoted whole.)
@@ -707,6 +710,15 @@ mod tests {
         let state = &p[p.find("STATE (").unwrap()..p.find("HISTORY").unwrap()];
         assert_eq!(state.matches("mode:").count(), 1, "only inside the quoted output: {state}");
         assert!(p.contains("Text page:\n  \">>> \""), "{p}");
+    }
+
+    #[test]
+    fn a_result_that_doesnt_decode_says_so_rather_than_that_none_came() {
+        // The 2026-10-18 run log: results that came but didn't decode
+        // read "(no result from the driver)", though the code had run.
+        assert_eq!(result_line(&[], false), "(no result from the driver)");
+        assert_eq!(result_line(&[3, 0, b'h', b'i', b'\n', 0, 0, 0xAD, 0xDE], false),
+            "(the driver's result couldn't be read: 9 bytes)");
     }
 
     #[test]
