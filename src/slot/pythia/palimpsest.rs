@@ -9,7 +9,7 @@
 //! an action (`look`), for graphics.
 
 use super::machine::{Config, Env, Observation, Outcome, Profile, Step};
-use super::{Action, ExecResult, FramesResult, StateResult, SteerAct, GLOBALS, NOT_APPLIED, PAUSED, STEER_CANCELLED, frame_flag, pause_refusal, trigger};
+use super::{Action, ExecResult, FramesResult, StateResult, SteerAct, GLOBALS, MAX_PAYLOAD, NOT_APPLIED, PAUSED, STEER_CANCELLED, frame_flag, pause_refusal, trigger};
 
 /// What only the Palimpsest target does.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -205,6 +205,21 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
 
     async fn execute<E: Env>(&mut self, env: &mut E, act: CodeAct) -> Result<Outcome, String> {
         let refused = |v: u8, why: u8| format!("refused by the driver (verdict {v}, reason {why})");
+        // One frame carries one proposal: longer code isn't sent cut.
+        let long = match &act {
+            CodeAct::Exec(s) => Some((format!("exec {}", first_line(s)), s.len(), GLOBALS)),
+            CodeAct::ExecIn(n, s) => Some((format!("exec in frame {n} {}", first_line(s)), s.len(), *n)),
+            CodeAct::Eval(e) => Some((format!("eval {}", cut(e, 60)), e.len(), GLOBALS)),
+            CodeAct::EvalIn(n, e) => Some((format!("eval in frame {n} {}", cut(e, 60)), e.len(), *n)),
+            _ => None,
+        };
+        if let Some((head, n, frame)) = long {
+            let room = MAX_PAYLOAD - Action::Exec { frame, source: vec![] }.encode().len();
+            if n > room {
+                return Ok(Outcome::Record(format!("{head}: not sent: {n} bytes of source, and one exec takes at most \
+{room}: send it in parts (a few definitions per exec)")));
+            }
+        }
         Ok(Outcome::Record(match act {
             CodeAct::Exec(source) => {
                 let head = first_line(&source);
@@ -430,7 +445,8 @@ Reply with one JSON object of three fields: \"thought\" (briefly: what to do nex
 action) and \"input\" (a list of strings, one line per string):\n\
 - do \"exec\": input is Threadsnake statements, one source line per string (indent blocks with spaces, as in \
 Python). They run in the session's globals; what they print, and the error line if one is raised, come back. \
-An exec or eval has 30 seconds: past that it is stopped with an error line.\n\
+An exec or eval has 30 seconds: past that it is stopped with an error line. One exec is at most 60 lines and \
+2034 bytes: build a longer program over several.\n\
 - do \"eval\": input is one expression; its repr comes back (or the error line).\n\
 - do \"state\": read the state again now (it comes with every turn anyway).\n";
 
@@ -710,6 +726,19 @@ mod tests {
         let state = &p[p.find("STATE (").unwrap()..p.find("HISTORY").unwrap()];
         assert_eq!(state.matches("mode:").count(), 1, "only inside the quoted output: {state}");
         assert!(p.contains("Text page:\n  \">>> \""), "{p}");
+    }
+
+    #[test]
+    fn an_exec_too_long_for_one_frame_is_not_sent_cut() {
+        // The 2026-10-18 run log: EXECs of 2076 and 2152 bytes were cut to
+        // the card's page and ran as whatever the cut left.
+        let long: Vec<String> = (0..60).map(|i| format!("v{i:02} = {i:030}")).collect();
+        assert_eq!(long.join("\n").len(), 2219);
+        let long: Vec<&str> = long.iter().map(String::as_str).collect();
+        let (_, env) = session(&[reply("exec", &long), reply("done", &["Nothing was sent."])]);
+        assert!(!env.proposals.iter().any(|a| matches!(a, Action::Exec { .. })), "{:?}", env.proposals);
+        assert!(env.asked[1].contains("(+59 lines): not sent: 2219 bytes of source, and one exec takes at most \
+2034: send it in parts"), "{}", env.asked[1]);
     }
 
     #[test]
