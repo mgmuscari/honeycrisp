@@ -1,0 +1,582 @@
+; =====================================================================
+; iigs.blit (graphics U5; docs/design/threadsnake-graphics.md Part 4):
+; a w x h bitmap of SHR pixels from a bytearray or str, packed as line
+; y's mode packs them (2 a byte on a 320 line, the left one high; 4 on a
+; 640 one), whole bytes only: x and w even on a 320 line, multiples of 4
+; on a 640 one (Maddy's decision 2). Clipped at every edge, nothing past
+; line 199. With key a colour, pixels of that colour are transparent (a
+; sprite), through two 256-byte tables made for the key and mode and
+; kept until they change. Bank $FF, beside iigs.s; $FE keeps the THUNK
+; and the keyword list (modules.s).
+; =====================================================================
+
+        LONG bl_blit_l, bl_blit
+
+; ---- state ($03:2100-$23FF, graphics' region after bytearray's) -----
+bl_keep    = $032100        ; per byte: 1 bits where its pixel is the key's
+bl_vk      = $032200        ; per byte: it, the key's pixels 0
+bl_kt      = $032300        ; the tables' key and mode: key | shift << 8 | $A500
+bl_km      = bl_kt + 2      ; and that, ^ $5AA5 (both: the tables are made)
+bl_key     = bl_km + 2      ; this call's key ($FFFF: none)
+bl_sh      = bl_key + 2     ; 1: 2 pixels a byte, 2: 4
+bl_bw      = bl_sh + 2      ; the bitmap's bytes a row
+bl_cols    = bl_bw + 2      ; bytes drawn a row
+bl_rows    = bl_cols + 2    ; rows drawn
+bl_src     = bl_rows + 2    ; the first drawn row's first byte (4)
+bl_dst     = bl_src + 4     ; and where it goes (4)
+bl_tk      = bl_dst + 4     ; bytes drawn since the last tick
+BL_END     = bl_tk + 2
+        .assert BA_END <= bl_keep && BL_END <= $032400, "blit's state, after bytearray's, in graphics' region"
+BL_TICK    = 2048           ; bytes between the frame clock's ticks
+
+; blit(x, y, w, h, data, key=None).
+; Entry A16 I16 (bi_args, bi_argc), DBR = $FF; exit A16 I16, r0 None.
+bl_blit:
+        jsr ig_dsync            ; (the counter clock's sync: #69, #75)
+        lda bi_argc             ; the common way: x, y, w, h ints 0-32767,
+        cmp #5                  ; data and key positional, read straight
+        bcc @slow               ; off their cells (as plot's)
+        cmp #7
+        bcs @slow
+        lda f:bi_kwc
+        bne @slow
+        ldy #2
+        lda [bi_args],y
+        ldy #6
+        ora [bi_args],y
+        ldy #10
+        ora [bi_args],y
+        ldy #14
+        ora [bi_args],y
+        bne @slow
+        ldx #$0000              ; X: the cell's offset, by 4; ig_v by 2
+        txy
+@int:   lda [bi_args],y
+        lsr a
+        bcc @slow
+        sta f:ig_v,x
+        iny
+        iny
+        iny
+        iny
+        inx
+        inx
+        cpx #8
+        bne @int
+        ldy #16                 ; data, raw
+        lda [bi_args],y
+        sta f:ig_v+8
+        ldy #18
+        lda [bi_args],y
+        sta f:ig_vh+8
+        lda #$FFFF              ; key: not given, unless sixth
+        sta f:ig_vh+10
+        lda bi_argc
+        cmp #6
+        bne @go
+        ldy #20
+        lda [bi_args],y
+        sta f:ig_v+10
+        ldy #22
+        lda [bi_args],y
+        sta f:ig_vh+10
+        bra @go
+@slow:  lda #ig_kwblit & $FFFF
+        sta f:ig_kwl
+        ldx #bl_spec & $FFFF
+        jsr ig_args
+@go:    lda f:ig_v+8            ; t0 = data: its bytes p1, length m1
+        sta t0
+        lda f:ig_vh+8
+        sta t0+2
+        jsr bl_data
+        lda f:ig_v+2            ; the mode: line y's (clamped to the screen)
+        bpl @y0
+        lda #$0000
+@y0:    cmp #200
+        bcc @y1
+        lda #199
+@y1:    tax
+        lda f:IG_SCB,x
+        ldx #1
+        bit #$0080
+        beq @sh
+        inx
+@sh:    txa
+        sta f:bl_sh
+        asl a                   ; x and w whole bytes: A = 1 or 3
+        dec a
+        pha
+        and f:ig_v
+        bne @align
+        pla
+        and f:ig_v+4
+        beq @aligned
+        pha
+@align: pla
+        ldx #ef_blx2 & $FFFF
+        lda f:bl_sh
+        cmp #1
+        beq @ae
+        ldx #ef_blx4 & $FFFF
+@ae:    jml ts_raise_ff_l
+@aligned:
+        lda f:bl_sh             ; the bytes a row
+        tax
+        lda f:ig_v+4
+@bw:    lsr a
+        dex
+        bne @bw
+        sta f:bl_bw
+        lda m1                  ; (m1: the data's length, kept)
+        pha
+        lda f:ig_v+6            ; need = bw * h <= the data's length
+        tax
+        lda f:bl_bw
+        jsr bl_mul
+        pla
+        sta m1
+        lda mp+2
+        bne @short
+        lda mp
+        cmp m1
+        beq @key
+        bcc @key
+@short: lda m1                  ; "blit's data has 32 bytes; it needs 36"
+        sta err_n
+        lda mp
+        sta err_b
+        lda mp+2
+        sta err_b+2
+        ldx #ef_bllen & $FFFF
+        jml ts_raise_ff_l
+@key:   jsr bl_getkey
+        jsr bl_clip             ; carry set: nothing to draw
+        bcc @draw
+        jmp ig_none
+@draw:  lda f:bl_key
+        cmp #$FFFF
+        beq @plain
+        jsr bl_tables
+        jsr bl_masked
+        jmp ig_none
+@plain: jsr bl_copy
+        jmp ig_none
+
+; p1 = the bytes of t0 (a str or bytearray), m1 = how many; TypeError
+; for anything else ("blit's data must be a bytearray or str, not list").
+; Entry A16 I16; exit A16 I16. A, Y, p2 clobbered.
+bl_data:
+        lda t0+2
+        beq @bad
+        sta p2+2
+        lda t0
+        sta p2
+        and #$0003
+        bne @bad
+        lda [p2]
+        and #$00FF
+        cmp #TY_STR
+        bne @nstr
+        ldy #4
+        lda [p2],y
+        sta m1
+        lda p2
+        clc
+        adc #6
+        sta p1
+        lda p2+2
+        sta p1+2
+        rts
+@nstr:  cmp #TY_BYTES
+        bne @bad
+        ldy #4
+        lda [p2],y
+        sta m1
+        ldy #8
+        lda [p2],y
+        clc
+        adc #6
+        sta p1
+        ldy #10
+        lda [p2],y
+        sta p1+2
+        rts
+@bad:   lda t0
+        sta err_a
+        lda t0+2
+        sta err_a+2
+        ldx #ef_bldata & $FFFF
+        jml ts_raise_ff_l
+
+; bl_key = key (ig_v+10, ig_vh+10: $FFFF not given), $FFFF for none or
+; None; a colour 0-15 (0-3 when 4 pixels a byte), CPython's TypeError for
+; a non-int.
+; Entry A16 I16; exit A16 I16. A, X, t0, m0 clobbered (p1, m1 kept).
+bl_getkey:
+        lda f:ig_vh+10
+        cmp #$FFFF
+        beq @none
+        sta t0+2
+        lda f:ig_v+10
+        sta t0
+        cmp #C_NONE
+        bne @int
+        lda t0+2
+        beq @none
+@int:   lda m1
+        pha
+        jsl bi_int_l            ; m0 = it
+        pla
+        sta m1
+        ldx #ef_igc16 & $FFFF
+        lda #16
+        pha
+        lda f:bl_sh
+        cmp #1
+        beq @lim
+        pla
+        lda #4
+        pha
+        ldx #ef_igc4 & $FFFF
+@lim:   lda m0+2
+        bne @bad
+        lda m0
+        cmp 1,s
+        bcs @bad
+        pla
+        lda m0
+        sta f:bl_key
+        rts
+@bad:   pla
+        jml ts_raise_ff_l
+@none:  lda #$FFFF
+        sta f:bl_key
+        rts
+
+; Clip the bitmap at (x, y) to the screen: bl_cols, bl_rows, bl_src
+; (from p1, the data) and bl_dst; carry set when nothing shows.
+; Entry A16 I16; exit A16 I16. A, X, m0, m1, mp clobbered.
+bl_clip:
+        bra @go
+@nn:    sec                     ; (nothing: in reach of the branches below)
+        rts
+@go:    lda f:bl_sh             ; bx = x >> shift (signed)
+        tax
+        lda f:ig_v
+@sx:    cmp #$8000
+        ror a
+        dex
+        bne @sx
+        sta m0                  ; m0 = bx
+        clc                     ; c1 = min(bx + bw, 160)
+        adc f:bl_bw
+        bvs @r160               ; (past 32767: past the edge)
+        bmi @nn                 ; (still left of 0)
+        cmp #160
+        bcc @c1
+@r160:  lda #160
+@c1:    sta m0+2                ; m0+2 = c1
+        lda m0                  ; c0 = max(bx, 0)
+        bpl @c0
+        lda #$0000
+@c0:    cmp m0+2
+        bcs @nn                 ; (c0 >= c1, or bx past the right)
+        sta mp                  ; mp = c0
+        lda m0+2
+        sec
+        sbc mp
+        sta f:bl_cols
+        lda mp                  ; the source's column: c0 - bx
+        sec
+        sbc m0
+        clc
+        adc p1
+        sta f:bl_src
+        lda p1+2
+        sta f:bl_src+2
+        lda f:ig_v+2            ; rows: r0 = max(y, 0), r1 = min(y + h, 200)
+        bmi @neg
+        cmp #200
+        bcs @none
+        sta mp+2                ; mp+2 = r0
+        clc
+        adc f:ig_v+6
+        bra @r1
+@neg:   clc
+        adc f:ig_v+6
+        bmi @none               ; (y + h <= 0)
+        beq @none
+        stz mp+2
+@r1:    bvs @r200
+        cmp #200
+        bcc @rr
+@r200:  lda #200
+@rr:    sec
+        sbc mp+2
+        sta f:bl_rows
+        lda mp+2                ; source rows skipped: r0 - y, times bw
+        sec
+        sbc f:ig_v+2
+        beq @dst
+        tax                     ; (r0 - y) * bw
+        lda mp
+        pha
+        lda mp+2
+        pha
+        lda f:bl_bw
+        jsr bl_mul
+        lda mp
+        tax
+        pla
+        sta mp+2
+        pla
+        sta mp
+        txa
+        clc
+        adc f:bl_src
+        sta f:bl_src
+@dst:   lda mp+2                ; dst = $E1:2000 + r0 * 160 + c0
+        asl a                   ; (r0 * 160 = r0 * 128 + r0 * 32)
+        asl a
+        asl a
+        asl a
+        asl a
+        sta m0
+        asl a
+        asl a
+        clc
+        adc m0
+        adc mp
+        clc
+        adc #IG_PIX & $FFFF
+        sta f:bl_dst
+        lda #^IG_PIX
+        sta f:bl_dst+2
+        clc
+        rts
+@none:  sec
+        rts
+
+; mp = A * X (16 x 16 bits, unsigned): X's bits shifted out (h's, so
+; few).
+; Entry A16 I16; exit A16 I16. A, X, m0 clobbered.
+bl_mul: sta m0
+        stz m0+2
+        stz mp
+        stz mp+2
+        txa
+@l:     beq @x
+        lsr a
+        tax
+        bcc @n
+        lda mp
+        clc
+        adc m0
+        sta mp
+        lda mp+2
+        adc m0+2
+        sta mp+2
+@n:     asl m0
+        rol m0+2
+        txa
+        bra @l
+@x:     rts
+
+; The rows' state on the direct page: p1 the first row's bitmap bytes, p2
+; its screen bytes, m0 the rows, m1 the bytes a row, t1 the bitmap's
+; bytes a row, t2 the bytes since the last tick.
+; Entry A16 I16; exit A16 I16. A clobbered.
+bl_dp:  lda f:bl_src
+        sta p1
+        lda f:bl_src+2
+        sta p1+2
+        lda f:bl_dst
+        sta p2
+        lda #^IG_PIX
+        sta p2+2
+        lda f:bl_rows
+        sta m0
+        lda f:bl_cols
+        sta m1
+        lda f:bl_bw
+        sta t1
+        stz t2
+        rts
+
+; On to the next row: p1 by bw, p2 by 160, a tick when BL_TICK bytes have
+; been drawn since the last; Z set when no rows are left.
+; Entry A16 I16, DBR = $FF; exit A16 I16. A clobbered.
+bl_nx:  lda p1
+        clc
+        adc t1
+        sta p1
+        lda p2
+        clc
+        adc #160
+        sta p2
+        lda t2
+        clc
+        adc m1
+        cmp #BL_TICK
+        bcc @t
+        jsr ig_dtick
+        lda #$0000
+@t:     sta t2
+        dec m0
+        rts
+
+; Each row by MVN: m1 bytes from p1 to p2.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+bl_copy:
+        M8
+        lda #$54                ; MVN $E1, the data's bank; RTL
+        sta f:ba_stub
+        lda #^IG_PIX
+        sta f:ba_stub+1
+        lda f:bl_src+2
+        sta f:ba_stub+2
+        lda #$6B
+        sta f:ba_stub+3
+        M16
+        jsr bl_dp
+@row:   ldx p1
+        ldy p2
+        lda m1
+        dec a
+        phb
+        jsl ba_stub
+        plb
+        jsr bl_nx
+        bne @row
+        rts
+
+; Each row a byte at a time: the screen's byte kept where the bitmap's
+; pixel is the key, the bitmap's elsewhere (bl_keep, bl_vk, read with
+; DBR = their bank inside a row).
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+bl_masked:
+        jsr bl_dp
+@row:   phb
+        pea (^bl_keep) * $0101
+        plb
+        plb
+        lda #$0000              ; (B = 0: tax takes the byte alone)
+        tay
+        M8
+@b:     lda [p1],y
+        tax
+        lda [p2],y
+        and a:bl_keep & $FFFF,x
+        ora a:bl_vk & $FFFF,x
+        sta [p2],y
+        iny
+        cpy m1
+        bne @b
+        M16
+        plb
+        jsr bl_nx
+        bne @row
+        rts
+
+; bl_keep and bl_vk for bl_key and bl_sh, unless they're made already.
+; Entry A16 I16; exit A16 I16. A, X, Y, m0 clobbered.
+bl_tables:
+        lda f:bl_sh             ; the tag: key | shift << 8 | $A500
+        xba
+        ora f:bl_key
+        ora #$A500
+        cmp f:bl_kt
+        bne @make
+        eor #$5AA5
+        cmp f:bl_km
+        bne @make
+        rts
+@make:  pha
+        lda #$0000              ; (made: or a raise half way leaves no tag)
+        sta f:bl_kt
+        lda f:bl_sh             ; m0 = the key in every pixel of a byte
+        cmp #1
+        bne @k4a
+        lda f:bl_key
+        asl a                   ; *$11
+        asl a
+        asl a
+        asl a
+        ora f:bl_key
+        bra @kk
+@k4a:   lda f:bl_key
+        sta m0                  ; *$55
+        asl a
+        asl a
+        ora m0
+        sta m0
+        asl a
+        asl a
+        asl a
+        asl a
+        ora m0
+@kk:    sta m0
+        ldx #$0000
+@v:     txa                     ; per byte v: t = v ^ kk; a pixel whose
+        eor m0                  ; bits are all 0 there is the key's
+        sta m0+2
+        ldy #$0000              ; Y: keep
+        lda f:bl_sh
+        cmp #1
+        bne @f4
+        lda m0+2
+        and #$00F0
+        bne @lo
+        tya
+        ora #$00F0
+        tay
+@lo:    lda m0+2
+        and #$000F
+        bne @put
+        tya
+        ora #$000F
+        tay
+        bra @put
+@f4:    lda #$00C0              ; four fields: $C0, $30, $0C, $03
+@fld:   pha
+        and m0+2
+        bne @nf
+        tya
+        ora 1,s
+        tay
+@nf:    pla
+        lsr a
+        lsr a
+        bne @fld
+@put:   tya
+        M8
+        sta f:bl_keep,x
+        eor #$FF
+        sta m0+2
+        txa
+        and m0+2
+        sta f:bl_vk,x
+        M16
+        inx
+        cpx #256
+        bne @v
+        pla
+        sta f:bl_kt
+        eor #$5AA5
+        sta f:bl_km
+        rts
+
+bl_spec: .word 6, 5, 1
+        .word 0, 0, 0, IGK_ANY, 0
+        .word 0, 0, 0, IGK_ANY, 0
+        .word 0, 0, 0, 32768, ef_blwh & $FFFF
+        .word 0, 0, 0, 32768, ef_blwh & $FFFF
+        .word 0, 0, 0, 0, 0
+        .word MT_FIRST+J_KEY, 0, 0, 0, 0
+
+ef_blx2:   .byte "ValueError: blit's x and w must be even on a 320 line",0
+ef_blx4:   .byte "ValueError: blit's x and w must be multiples of 4 on a 640 line",0
+ef_bllen:  .byte "ValueError: blit's data has ",5," bytes; it needs ",6,0
+ef_bldata: .byte "TypeError: blit's data must be a bytearray or str, not ",2,0
+ef_blwh:   .byte "ValueError: blit's w and h must be in range(0, 32768)",0

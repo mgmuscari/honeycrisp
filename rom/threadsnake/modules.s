@@ -2926,6 +2926,7 @@ ig_textmode:
         THUNK bi_stop, igb_stop_l
         THUNK bi_play, igb_play_l
         THUNK bi_playing, igb_playing_l
+        THUNK bi_blit, bl_blit_l        ; (blit.s, graphics U5)
         THUNK bi_hex, nf_hex_l          ; (numfmt.s, graphics U0)
         THUNK bi_bin, nf_bin_l
         THUNK bi_oct, nf_oct_l
@@ -2941,4 +2942,5 @@ ig_kwstop: .word MT_FIRST+J_V, 0     ; stop's and playing's (#79)
 ig_kwinstr: .word MT_FIRST+J_WAVE, MT_FIRST+J_VOL, 0
 ig_kwshr: .word MT_FIRST+J_MODE, MT_FIRST+J_CLEAR, 0
 ig_kwnone: .word 0
+ig_kwblit: .word MT_FIRST+J_KEY, 0  ; (blit's: graphics U5)
 

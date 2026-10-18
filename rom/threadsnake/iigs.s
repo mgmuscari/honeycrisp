@@ -87,6 +87,7 @@ bm_iigs:
         .byte "stop = <stop>",10
         .byte "play = <play>",10
         .byte "playing = <playing>",10
+        .byte "blit = <blit>",10
         .byte 0
 
 ; Super hi-res memory, $E1 (long, always: DBR stays $FF).

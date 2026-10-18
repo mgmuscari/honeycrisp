@@ -9,8 +9,10 @@ iigs, the machine's own (no CPython counterpart): iigs.shr(mode=320, clear=True)
 clear=False keeps the picture), iigs.text(), iigs.palette(n, i, rgb) ($0RGB), iigs.scb(y, v), iigs.clear(c=0),
 iigs.plot(x, y, c), iigs.pixel(x, y), iigs.line(x0, y0, x1, y1, c),
 iigs.rect(...) (the outline), iigs.fill(...): c 0-15 (0-3 on a 640 line), clipped.
+iigs.blit(x, y, w, h, data, key=None): data's bytes, packed as the screen's (x, w even; on 640, 4s), at
+(x, y), clipped; key's colour shows through.
 iigs.hgr() hi-res page 1, cleared; iigs.hplot(x, y, c), iigs.hline(x0, y0, x1, y1, c): c Applesoft's HCOLOR 0-7.
-iigs.mouse() is (x, y, down): the pointer in the SHR mode's pixels of its line (in HGR or text, the last SHR one).
+iigs.mouse() is (x, y, down): the pointer in the SHR mode's pixels of its line.
 Pitches are centi-Hz: 44000 = A4 (2000-1000000). iigs.tone(pitch, frames) plays one and returns when it ends (60 frames a second).
 Voices 0-7 play under the program: iigs.note(v, pitch, frames=60) sounds v now and stops it after frames
 unless renewed (0: a rest); iigs.instrument(v, wave='triangle', vol=192) (sine, square, saw,
@@ -36,7 +38,7 @@ Deviations that matter:
 - exec() and eval() inside a function see its module's globals, not its locals.
 - an uncaught error prints its last line only (your exec's result adds its frames); e.__traceback__ is None.
 - a generator's throw() takes one argument (an exception class or instance).
-- a paused comprehension's variable isn't in its frame (frames, eval_in and exec_in miss it).
+- A paused comprehension's variable isn't in its frame (frames, eval_in and exec_in miss it).
 - a frame's line is the line its statement starts on.
 - consumers (list(), sum(), sorted() ...) take all of a generator's items first; map(), filter(), zip()
   and enumerate() over a generator are generators.
@@ -52,8 +54,8 @@ TimeoutError, SystemError, GeneratorExit, FileNotFoundError, ImportError, Module
 
 Builtins: print, len, str, int, bool, repr, ord, chr, hex, bin, oct, bytearray, id, hash, abs, min, max, sum, any, all, range, list,
 tuple, dict, set, frozenset, slice, sorted, reversed, enumerate, zip, map, filter, iter, next, type,
-isinstance, issubclass, object, getattr, hasattr, setattr, delattr, vars, callable, super, staticmethod, classmethod, property, open, exec, eval, compile, breakpoint (in code your exec runs, it pauses there for you).
-Introspection: dir(), dir(x) (CPython's names but its objects' dunders), locals(), vars(__builtins__), help(x) (two lines: the kind, then the signature and what it does).
+isinstance, issubclass, object, getattr, hasattr, setattr, delattr, vars, callable, super, staticmethod, classmethod, property, open, exec, eval, compile, breakpoint.
+Introspection: dir(), dir(x) (CPython's names but its objects' dunders), locals(), vars(__builtins__), help(x) (its kind, signature and use).
 Methods: str: split rsplit join strip lstrip rstrip startswith endswith find rfind index rindex count
 replace upper lower capitalize title isdigit isalpha isspace isalnum isupper islower splitlines
 partition rpartition zfill ljust rjust center. list: append extend insert pop remove index count reverse
@@ -65,15 +67,14 @@ max(key=, default=), str.split(sep=, maxsplit=), zip(strict=), int(base=). Attri
 stop and step; an int's real, imag, numerator and denominator.
 
 The machine's own builtins:
-- peek(address, n=None) reads the byte at a 24-bit address, or n as a bytearray; poke(address, data) writes a
-  byte, or a bytearray's or str's bytes. A span in "Don't poke" is refused.
+- peek(address) reads the byte at a 24-bit address, or with a count n a bytearray of n; poke(address, byte)
+  writes one, or a bytearray's or str's bytes. A span in "Don't poke" is refused.
 - run(src=None) compiles and runs the program buffer (bank $02), or the str src, which replaces it; it clears the globals first, and your exec can't call it. save(name, src=None) writes the buffer, or src, to the disk as NAME.py. Never reset while a disk is being written.
 - monitor, called with no arguments, goes to Palimpsest's * monitor; it needs the keyboard, so inside
   your exec it is refused (RuntimeError).
 - pythia() is this driver, the one serving you: leave it alone.
-- breakpoint() pauses the program there, with every frame kept (a pause you resume with continue);
-  without Pythia attached it does nothing. With the user's debugger on, a program the user runs at >>>
-  pauses at it too, and the user can bring you in.
+- breakpoint() pauses there, every frame kept (continue resumes); without Pythia it does nothing. The
+  user's debugger can pause a >>> program at one and bring you in.
 - A catch filter you set lasts only for your session: it's cleared when the session ends.
 
 Palimpsest, the ROM: no Applesoft and no ProDOS 8; Threadsnake reads and writes ProDOS disks itself (open, save). It boots to Threadsnake's >>> prompt.

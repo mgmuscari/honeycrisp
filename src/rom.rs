@@ -60,6 +60,7 @@ rom_files!(
     // bank $FF, below Palimpsest
     "threadsnake/prodos.s",
     "threadsnake/iigs.s",
+    "threadsnake/blit.s",
     "threadsnake/sony.s",
     "threadsnake/pdwrite.s",
     "threadsnake/numfmt.s",
@@ -412,7 +413,7 @@ mod tests {
         for (x, want) in [
             ("iigs.palette", "Help on built-in function palette in module iigs:\npalette(n, i, rgb) -- set palette n's colour i to $0RGB (0-$FFF)\n"),
             ("iigs.note", "Help on built-in function note in module iigs:\nnote(v, pitch, frames=60) -- sound voice v at pitch (centi-Hz) for frames\n"),
-            ("peek", "Help on built-in function peek in module builtins:\npeek(address, n=None) -- the byte at a 24-bit address, or a bytearray of the n bytes from it\n"),
+            ("peek", "Help on built-in function peek in module builtins:\npeek(address), peek(address, n) -- the byte at a 24-bit address, or a bytearray of the n bytes there\n"),
             ("save", "Help on built-in function save in module builtins:\nsave(name, src=None) -- write the program buffer, or the str src, to the disk as NAME.py\n"),
             ("len", "Help on built-in function len in module builtins:\nlen(obj, /) -- the number of items in a container\n"),
         ] {
@@ -576,6 +577,10 @@ mod tests {
                 if mn == "ldx" {
                     last_x = operand.trim_start_matches('#').to_string();
                 }
+                // (X from A: whatever was loaded is no longer what's raised)
+                if mn == "tax" {
+                    last_x.clear();
+                }
                 if ["jml", "jsl", "jmp", "jsr"].contains(&mn.as_str()) {
                     let fc_reader = ["ts_raise_fc_l", "ts_raise_fc", "ts_puts_fc"].contains(&operand);
                     let fd_reader = operand == "ts_raise_fd_l";
@@ -586,8 +591,9 @@ mod tests {
                     let ef = last_x.starts_with("ef_");
                     // (T6b U3b: iigs.s's ig_args raises a spec's message
                     // with tax, X unseen here: an empty last_x passes for
-                    // $FF's reader, and the specs' .words are checked below)
-                    if (fc_reader && !ec) || (fd_reader && !ed) || (ff_reader && !ef && !last_x.is_empty())
+                    // $FF's reader, and the specs' .words are checked below;
+                    // graphics U4: bytearray.s's bk_check the same for $FD's)
+                    if (fc_reader && !ec) || (fd_reader && !ed && !last_x.is_empty()) || (ff_reader && !ef && !last_x.is_empty())
                         || (fe_reader && (ec || ed || ef)) {
                         bad.push(format!("{name}:{}: {}  (the message {last_x} read from the wrong bank)", n + 1, raw.trim()));
                     }
@@ -1799,6 +1805,64 @@ mod tests {
         assert_eq!(r.m.sys.mem.fast[0x2_0000..0x2_0010], mid[..], "nothing written in bank $02");
         // Reads of the rest are allowed: the heap, zero page, the ROM.
         assert_eq!(r.exec("print(len(peek(0x0, 256)), peek(0xFE0000, 1))", 200).unwrap().text, "256 bytearray(b'P')\n");
+    }
+
+    /// Graphics U5: iigs.blit(x, y, w, h, data, key=None) draws a w x h
+    /// bitmap packed as line y's mode packs pixels (2 a byte on a 320
+    /// line), byte-aligned; key's colour is transparent; clipped at each
+    /// edge, and nothing past line 199 (the SCBs follow the pixels).
+    #[test]
+    fn blit_draws_exact_bytes_with_key_and_clipping() {
+        fn row(r: &crate::threadsnake::Repl, y: usize, bx: usize, n: usize) -> Vec<u8> {
+            let a = 0x1_2000 + y * 160 + bx;
+            r.m.sys.mem.slow[a..a + n].to_vec()
+        }
+        for torture in [false, true] {
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            if torture { r.torture(); }
+            r.exec("import iigs; iigs.shr(320); b = bytearray(range(1, 33))", 600).unwrap();
+            let scbs = r.m.sys.mem.slow[0x1_9D00..0x1_9E00].to_vec();
+            assert_eq!(r.exec("iigs.blit(10, 20, 8, 8, b)", 300).unwrap().text, "");
+            for y in 0..8 {
+                assert_eq!(row(&r, 20 + y, 5, 4), (1 + 4 * y as u8..5 + 4 * y as u8).collect::<Vec<_>>(), "row {y}");
+            }
+            assert_eq!(row(&r, 19, 5, 4), [0; 4]);
+            assert_eq!(row(&r, 28, 5, 4), [0; 4]);
+            assert_eq!(row(&r, 20, 4, 1), [0]);
+            assert_eq!(row(&r, 20, 9, 1), [0]);
+            // The key: colour 0 is transparent, nibble by nibble.
+            r.exec("iigs.fill(0, 40, 319, 40, 5); iigs.blit(0, 40, 8, 1, bytearray([0x10, 0x02, 0x00, 0x34]), key=0)", 300).unwrap();
+            assert_eq!(row(&r, 40, 0, 5), [0x15, 0x52, 0x55, 0x34, 0x55]);
+            r.exec("iigs.blit(8, 40, 4, 1, 'xy', 7)", 300).unwrap();
+            assert_eq!(row(&r, 40, 4, 2), [0x58, 0x59], "'x' and 'y' are $78 and $79: their 7s show the 5s under them");
+            // Clipped: left, right, top, bottom; wholly off draws nothing.
+            r.exec("iigs.clear(); iigs.blit(-4, 0, 8, 2, b)", 300).unwrap();
+            assert_eq!(row(&r, 0, 0, 3), [3, 4, 0]);
+            assert_eq!(row(&r, 1, 0, 2), [7, 8]);
+            r.exec("iigs.clear(); iigs.blit(316, 0, 8, 1, b)", 300).unwrap();
+            assert_eq!(row(&r, 0, 157, 3), [0, 1, 2]);
+            assert_eq!(row(&r, 1, 0, 2), [0, 0], "nothing wraps onto the next line");
+            r.exec("iigs.clear(); iigs.blit(0, -1, 8, 2, b)", 300).unwrap();
+            assert_eq!(row(&r, 0, 0, 4), [5, 6, 7, 8]);
+            r.exec("iigs.clear(); iigs.blit(0, 199, 8, 2, b); iigs.blit(400, 0, 8, 8, b); iigs.blit(0, 300, 8, 8, b); iigs.blit(-100, 0, 8, 8, b)", 300).unwrap();
+            assert_eq!(row(&r, 199, 0, 4), [1, 2, 3, 4]);
+            assert_eq!(r.m.sys.mem.slow[0x1_9D00..0x1_9E00], scbs[..], "the SCBs untouched");
+            assert!(r.m.sys.mem.slow[0x1_2000..0x1_2000 + 199 * 160].iter().all(|&v| v == 0), "only line 199 drawn");
+            // 640: four pixels a byte, x and w multiples of 4.
+            r.exec("iigs.shr(640); iigs.blit(8, 0, 8, 1, bytearray([0x1B, 0xE4]))", 300).unwrap();
+            assert_eq!(row(&r, 0, 2, 2), [0x1B, 0xE4]);
+            for (line, err) in [
+                ("iigs.blit(2, 0, 8, 1, b)", "ValueError: blit's x and w must be multiples of 4 on a 640 line"),
+                ("iigs.shr(320); iigs.blit(1, 0, 8, 1, b)", "ValueError: blit's x and w must be even on a 320 line"),
+                ("iigs.blit(0, 0, 7, 1, b)", "ValueError: blit's x and w must be even on a 320 line"),
+                ("iigs.blit(0, 0, 8, 9, b)", "ValueError: blit's data has 32 bytes; it needs 36"),
+                ("iigs.blit(0, 0, 8, 1, b, key=16)", "ValueError: color must be in range(0, 16)"),
+                ("iigs.blit(0, 0, 8, 1, [1, 2, 3, 4])", "TypeError: blit's data must be a bytearray or str, not list"),
+                ("iigs.blit(0, 0, -2, 1, b)", "ValueError: blit's w and h must be in range(0, 32768)"),
+            ] {
+                assert_eq!(r.exec(line, 300).unwrap().text, format!("{err}\n"), "{line}");
+            }
+        }
     }
 
     /// T6b U1: `iigs` is a built-in module of natives. Each is bound into

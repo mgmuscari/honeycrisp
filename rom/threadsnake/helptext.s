@@ -58,8 +58,8 @@ hl_text:
         .byte 100,"print(*args, sep=' ', end='\\n', flush=False) -- print the values' str()s, sep between them, then end"
         .byte 49,"len(obj, /) -- the number of items in a container"
         .byte 54,"str(object='') -- object as a str (its __str__), or ''"
-        .byte 92,"peek(address, n=None) -- the byte at a 24-bit address, or a bytearray of the n bytes from it"
-        .byte 99,"poke(address, data) -- write a byte (0-255), or a bytearray's or str's bytes, from a 24-bit address"
+        .byte 100,"peek(address), peek(address, n) -- the byte at a 24-bit address, or a bytearray of the n bytes there"
+        .byte 120,"poke(address, byte), poke(address, data) -- write a byte (0-255), or a bytearray's or str's bytes, from a 24-bit address"
         .byte 134,"run(src=None) -- clear the globals, then compile and run the program buffer, or the str src (which replaces it); an exec can't call it"
         .byte 84,"monitor() -- Palimpsest's * monitor; it needs the keyboard, so an exec can't call it"
         .byte 90,"range(stop), range(start, stop[, step]) -- the ints from start (0) up to stop, by step (1)"
@@ -186,4 +186,5 @@ hl_text:
         .byte 47,"stop(v=None) -- silence voice v, or every voice"
         .byte 106,"play(track, v=0, loop=False) -- play track, (pitch, frames) pairs (0 a rest), on voice v in the background"
         .byte 69,"playing(v=None) -- whether voice v (or any voice) has a track playing"
+        .byte 139,"blit(x, y, w, h, data, key=None) -- draw data's w x h pixels (packed as the screen packs them) at (x, y), key's colour transparent, clipped"
 hl_end:
