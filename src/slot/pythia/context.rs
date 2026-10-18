@@ -9,7 +9,7 @@ pub const PALIMPSEST: &str = concat!("\n\n", include_str!("../../../docs/pythia/
 
 /// The most the reference may be, in bytes: past it, the prompt grows
 /// without anyone deciding it should.
-pub const PALIMPSEST_CAP: usize = 8000;
+pub const PALIMPSEST_CAP: usize = 8600;
 
 /// The machine the Keyboard profile drives.
 pub const IIGS: &str = "\n\nThe machine: an Apple IIgs (1986), a 65C816 at 2.8 MHz with an ADB keyboard and mouse. \
@@ -95,7 +95,7 @@ mod tests {
 
     #[test]
     fn the_reference_stays_small_and_never_offers_monitor() {
-        assert_eq!(PALIMPSEST_CAP, 8000, "T6b (Maddy, 2026-10-15): room for iigs");
+        assert_eq!(PALIMPSEST_CAP, 8600, "T6b (Maddy, 2026-10-15): room for iigs; 8,600 for graphics U7-U9 (lead, 2026-10-18)");
         assert!(PALIMPSEST.len() <= PALIMPSEST_CAP, "{} bytes: the prompt grows without notice", PALIMPSEST.len());
         // Mailbox #93: monitor() needs the keyboard an agent's exec hasn't got.
         assert!(!PALIMPSEST.contains("monitor()"));

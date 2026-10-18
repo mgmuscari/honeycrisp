@@ -93,6 +93,7 @@ bm_iigs:
         .byte "ticks = <ticks>",10
         .byte "blit = <blit>",10
         .byte "copy = <copy>",10
+        .byte "show3200 = <show3200>",10
         .byte 0
 
 ; Super hi-res memory, $E1 (long, always: DBR stays $FF).

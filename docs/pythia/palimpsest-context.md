@@ -12,6 +12,7 @@ iigs.rect(...) (the outline), iigs.fill(...): c 0-15 (0-3 on a 640 line), clippe
 iigs.blit(x, y, w, h, data, key=None): data's bytes, packed as the screen's (x, w even; on 640, 4s), at
 (x, y), clipped; key's colour shows through. iigs.copy(x0, y0, x1, y1, dx, dy) moves that box by
 (dx, dy) (scrolling); iigs.vbl() waits for the next vertical blank; iigs.ticks() counts frames.
+iigs.show3200(pixels, palettes, frames=0): 3200 colours, 32000 bytes of 320 pixels, 6400 of palettes (16 a line).
 iigs.hgr() hi-res page 1, cleared; iigs.hplot(x, y, c), iigs.hline(x0, y0, x1, y1, c): c Applesoft's HCOLOR 0-7.
 iigs.mouse() is (x, y, down): the pointer in the SHR mode's pixels of its line.
 Pitches are centi-Hz: 44000 = A4 (2000-1000000). iigs.tone(pitch, frames) plays one and returns when it ends (a frame is 1/60 s).
@@ -51,7 +52,7 @@ Exceptions (caught by name or a base): BaseException, Exception, ArithmeticError
 ZeroDivisionError, OverflowError, LookupError, IndexError, KeyError, ValueError, TypeError, NameError,
 UnboundLocalError, AttributeError, RuntimeError, RecursionError, NotImplementedError, StopIteration,
 AssertionError, MemoryError, KeyboardInterrupt, SyntaxError, IndentationError, EOFError, OSError,
-TimeoutError, SystemError, GeneratorExit, FileNotFoundError, ImportError, ModuleNotFoundError, TabError. Calling a class makes one: raise ValueError("bad").
+TimeoutError, SystemError, GeneratorExit, FileNotFoundError, ImportError, ModuleNotFoundError, TabError.
 
 Builtins: print, len, str, int, bool, repr, ord, chr, hex, bin, oct, bytearray, id, hash, abs, min, max, sum, any, all, range, list,
 tuple, dict, set, frozenset, slice, sorted, reversed, enumerate, zip, map, filter, iter, next, type,
@@ -77,7 +78,7 @@ The machine's own builtins:
   user's debugger can pause a >>> program at one and bring you in.
 - A catch filter you set lasts only for your session: it's cleared when the session ends.
 
-Palimpsest, the ROM: no Applesoft and no ProDOS 8; Threadsnake reads and writes ProDOS disks itself (open, save). It boots to Threadsnake's >>> prompt.
+Palimpsest, the ROM: no Applesoft and no ProDOS 8; Threadsnake reads and writes ProDOS disks itself (open, save).
 Screen: the 40-column text page is $0400-$07FF (interleaved rows); hi-res pages $2000-$3FFF and
 $4000-$5FFF; super hi-res $E1:2000-$E1:9FFF. Memory you may poke: bank 0 $6000-$BFFF, and the screens.
 Don't poke: zero page, $0100-$03FF and $0800-$1FFF (the stacks, the input line, the VM's registers), banks $02-$04 and $05 up

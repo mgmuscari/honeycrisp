@@ -1032,7 +1032,7 @@ KW_YIELD   = 31
 KW_NONLOCAL = 32
 KW_N       = 35             ; every Python keyword is reserved
 BI_N       = 110            ; builtins, named after the keywords (bi_names)
-IG_N       = 25             ; then the iigs module's natives (T6b, mailbox #8,
+IG_N       = 26             ; then the iigs module's natives (T6b, mailbox #8,
                             ; #10): builtins BI_N .. BI_END-1, named <text> in
                             ; ig_names, so no program reaches one by name; iigs's
                             ; dict binds each under its public name, the same
@@ -1064,6 +1064,7 @@ BI_VBL     = BI_N + 21    ; (threadsnake-graphics U6)
 BI_TICKS   = BI_N + 22
 BI_BLIT    = BI_N + 23      ; (graphics U5: blit.s)
 BI_COPY    = BI_N + 24      ; (graphics U6: blit.s)
+BI_SHOW3200 = BI_N + 25     ; (graphics U9: show3200.s)
         .assert BI_END < 256, "rs_op is RS_CALL + a builtin's number (#9)"
 ; builtins that are also types (isinstance, <class '...'>)
 BI_PRINT   = 0              ; (U9: its restart record)

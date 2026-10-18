@@ -369,6 +369,7 @@ ig_names:
         .byte 6,"<play>", 9,"<playing>"
         .byte 5,"<vbl>", 7,"<ticks>"  ; (threadsnake-graphics U6)
         .byte 6,"<blit>", 6,"<copy>"    ; (graphics U5, U6)
+        .byte 10,"<show3200>"           ; (graphics U9)
 ; ...then the names of methods and of the attributes and keyword arguments
 ; builtins know (methods.s: MT_FIRST + j is the j-th).
 mt_names:

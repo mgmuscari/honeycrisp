@@ -259,17 +259,21 @@ impl Repl {
     }
 }
 
+// The queue is bank 0's main RAM, written there directly as the Pythia
+// host does (pythia_host.rs enqueue_key), not through the CPU's bus: a
+// bus write follows RAMWRT, which a program may have on (show3200's
+// pushes, graphics U9), and would land in bank $01.
 fn queue_room(m: &mut Machine) -> u16 {
-    let head = m.sys.read(KEYQ_HEAD as u32) as u16;
-    let tail = m.sys.read(KEYQ_TAIL as u32) as u16;
+    let head = m.sys.mem.fast[KEYQ_HEAD as usize] as u16;
+    let tail = m.sys.mem.fast[KEYQ_TAIL as usize] as u16;
     KEYQ_LEN - 1 - (tail.wrapping_sub(head) & (KEYQ_LEN - 1))
 }
 
 /// Append keys to the type-ahead queue (the caller checks the room).
 fn queue_keys(m: &mut Machine, keys: &[u8]) {
     for &k in keys {
-        let tail = m.sys.read(KEYQ_TAIL as u32) as u16;
-        m.sys.write((KEYQ_BUF + tail) as u32, k);
-        m.sys.write(KEYQ_TAIL as u32, ((tail + 1) & (KEYQ_LEN - 1)) as u8);
+        let tail = m.sys.mem.fast[KEYQ_TAIL as usize] as u16;
+        m.sys.mem.fast[(KEYQ_BUF + tail) as usize] = k;
+        m.sys.mem.fast[KEYQ_TAIL as usize] = ((tail + 1) & (KEYQ_LEN - 1)) as u8;
     }
 }

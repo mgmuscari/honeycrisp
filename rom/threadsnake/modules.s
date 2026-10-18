@@ -2954,6 +2954,7 @@ ig_textmode:
         THUNK bi_ticks, igb_ticks_l
         THUNK bi_blit, bl_blit_l        ; (blit.s, graphics U5)
         THUNK bi_copy, sc_copy_l        ; (blit.s, graphics U6)
+        THUNK bi_show3200, s3_show_l    ; (show3200.s, graphics U9)
         THUNK bi_hex, nf_hex_l          ; (numfmt.s, graphics U0)
         THUNK bi_bin, nf_bin_l
         THUNK bi_oct, nf_oct_l
