@@ -468,6 +468,8 @@ pd_entry:
         sta f:pd_nblk
         lda f:pd_dkey
         sta f:pd_dblk
+        lda #$0000              ; (3,s: the block the chain came from; the
+        pha                     ; key block's prev link is 0)
         lda #$0001              ; (slot 0 of the key block: its header)
         pha
         lda f:pd_dblk           ; (a key block of 0: a damaged disk)
@@ -484,7 +486,12 @@ pd_entry:
         jsr pd_block
         bcc @blk1
         brl @err
-@blk1:
+@blk1:  lda f:pd_wchk           ; a writer's lookup (#104: reads stay
+        beq @slot               ; tolerant, to get files off damaged media):
+        lda f:PD_BUF_L          ; its prev link the block we came from, as
+        cmp 3,s                 ; check() has it (U12, audit A1): else a
+        beq @slot               ; damaged chain, never followed
+        brl @bad
 @slot:  lda 1,s
         cmp #13
         bcs @next
@@ -534,12 +541,15 @@ pd_entry:
         inc a
         sta 1,s
         bra @slot
-@next:  lda f:PD_BUF_L+2        ; the next block
+@next:  lda f:pd_dblk           ; (the block we came from)
+        sta 3,s
+        lda f:PD_BUF_L+2        ; the next block
         sta f:pd_dblk
         lda #$0000
         sta 1,s
         brl @blk
 @found: plx
+        pla
         pla
         lda f:PD_BUF_L,x
         and #$00FF
@@ -561,11 +571,13 @@ pd_entry:
         sec
         rts
 @none:  pla
+        pla
         clc
         rts
 @bad:   lda #$27
         sta f:pd_ferr
 @err:   pla
+        pla
         clc
         rts
 
@@ -1035,6 +1047,7 @@ pd_done:
         jsr sn_close            ; (and a 3.5" session's: T7a U4)
 pd_begin:
         lda #$0000
+        sta f:pd_wchk           ; (a read's session: tolerant, #104)
         sta f:pd_mkey
         sta f:pd_scan           ; (the 3.5" drives' status: read again)
         lda #$FFFF              ; (nothing in PD_BUF from this session)
@@ -1715,8 +1728,9 @@ gl_srcff:
 ; <save>(name): the program buffer (run()'s source) to the module NAME.py
 ; (T7b U9, #37): a module name or a path, '.py' added when it isn't
 ; there, its last part an identifier; through open('w'), so PYNAMES,
-; the replace by swap and strict '/X' are its. None; ValueError for an
-; empty buffer, nothing written.
+; the replace by swap and strict '/X' are its, with the blocks it needs
+; counted first (<fw>(6): ENOSPC before anything is written, U12). None;
+; ValueError for an empty buffer, nothing written.
 gl_save:
         .byte "def <save>(name):",10
         .byte "\tif not isinstance(name, str):",10
@@ -1728,6 +1742,7 @@ gl_save:
         .byte "\tsrc = <fw>(4)",10
         .byte "\tif not src:",10
         .byte "\t\traise ValueError('nothing to save')",10
+        .byte "\t<fw>(6, len(src))",10
         .byte "\tf = open(path, 'w')",10
         .byte "\ttry:",10
         .byte "\t\tf.write(src)",10

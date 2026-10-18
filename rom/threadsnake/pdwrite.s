@@ -61,6 +61,11 @@ pw_keep  = pw_base + $96    ; pw_commit leaves its copies' originals to the
 pw_mline = pw_base + $98    ; a new file's PYNAMES line is still to go in
                             ; (after its entry, at the first commit)
 pw_ctime = pw_base + $9A    ; its creation date and time: the open's (4)
+pw_need  = pw_base + $9E    ; U12: the blocks the next 'w' open needs free
+                            ; (save(): modules.s fw_need; 0: not counted)
+pd_wchk  = pw_base + $A0    ; #104: a writer's session (1): prodos.s pd_entry
+                            ; checks the chain's prev links; plain reads
+                            ; (0, pd_begin) keep T7a's tolerance
 pw_pyl   = $033500          ; and its Python name: the length,
 pw_pyn   = $033502          ; and up to 255 characters (in the gap after
                             ; TS_STATE_END, outside pw_crpy's stash)
@@ -117,10 +122,17 @@ pw_wk    = pw_base + $18C
 pw_hent  = pw_base + $190   ; the entry's 39 bytes as last read or written
 pw_tent  = pw_base + $1B8   ; pw_ident: the entry as read now (39)
 pw_vid   = pw_base + $1E0   ; the volume's name (16) and creation stamp (4)
+; U12 (audit A5): the blocks taken since the last commit (the entry's
+; write): nothing on the disk points at them, so a close after ENOSPC
+; gives them back. In the gap after pw_pyn, outside the handle's stash.
+PW_TKMAX = 48
+pw_tkn   = $033680          ; how many ($FFFF: more than PW_TKMAX, unlisted:
+pw_tk    = $033682          ; they stay leaked), and which (PW_TKMAX words,
+                            ; then room for the pool's rest, PW_NMAX)
 pw_dat   = $033A00          ; the data block the file's end is in (512)
 pw_ix    = $033C00          ; the index block being filled (512)
 pw_mst   = $033E00          ; a tree's master block (512)
-        .assert TS_STATE_END <= pw_pyl && pw_pyn + 256 <= pw_base && pw_new + PW_FREEMAX*2 <= pw_pmode && pw_ctime + 4 <= pw_ctyp && pw_new + PW_NMAX*2 <= pw_ctyp && pw_pool + PW_NMAX*2 <= pw_ist && pw_fl + PW_FMAX*2 <= pw_ixj && pw_tent + 39 <= pw_vid && pw_vid + 20 <= pw_dat && pw_mst + 512 <= nm_heads, "pdwrite.s's state in bank $03"
+        .assert TS_STATE_END <= pw_pyl && pw_pyn + 256 <= pw_tkn && pw_tk + (PW_TKMAX+PW_NMAX)*2 <= pw_base && pw_new + PW_FREEMAX*2 <= pw_pmode && pd_wchk + 2 <= pw_ctyp && pw_new + PW_NMAX*2 <= pw_ctyp && pw_pool + PW_NMAX*2 <= pw_ist && pw_fl + PW_FMAX*2 <= pw_ixj && pw_tent + 39 <= pw_vid && pw_vid + 20 <= pw_dat && pw_mst + 512 <= nm_heads, "pdwrite.s's state in bank $03"
 
         LONG pw_alloc_l, pw_alloc
         LONG pw_free_l, pw_free
@@ -440,13 +452,62 @@ pw_create:
         jsr pw_svid
         bcc @k4
         brl pw_failo
-@k4:    jsr pw_take             ; its key block (the bitmap; not the folder)
+@k4:    jsr pw_room             ; (save(): room for all of it, U12)
+        bcc @k4t
+        brl pw_failo
+@k4t:   jsr pw_take             ; its key block (the bitmap; not the folder)
         bcc @k5
         brl pw_failo
 @k5:    sta f:pw_hkey
         sta f:pw_hblk
         lda #$0000
         clc
+        rts
+
+; pw_need blocks free on the handle's volume (a 'w' open's first
+; allocation, U12, audit A5: save() counts first), pw_need consumed. 0:
+; not counted. Carry clear; carry set, A = $48 (nothing written), or
+; pw_bitmap's error.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+pw_room:
+        lda f:pw_need
+        bne @count
+        clc
+        rts
+@count: sta f:pw_n              ; (pw_bitmap keeps pw_n)
+        lda #$0000
+        sta f:pw_need
+        jsr pw_bitmap
+        bcc @go
+        rts
+@go:    lda #$0000
+        sta f:pw_got
+        lda f:pw_bmap
+        inc a
+        sta f:pw_k
+@l:     lda f:pw_k
+        cmp f:pw_tot
+        bcs @end
+        jsr pw_mask
+        M8
+        and f:PD_BUF_L,x
+        M16
+        and #$00FF
+        beq @n
+        lda f:pw_got
+        inc a
+        sta f:pw_got
+@n:     lda f:pw_k
+        inc a
+        sta f:pw_k
+        bra @l
+@end:   lda f:pw_got
+        cmp f:pw_n
+        bcs @ok
+        lda #$0048
+        sec
+        rts
+@ok:    clc
         rts
 
 ; The created file's entry (U8c, #55: at its first commit, so the file
@@ -724,7 +785,10 @@ pw_open:
         sta f:pw_heof
         sta f:pw_heof+2
         sta f:pw_hbi
-        jsr pw_take
+        jsr pw_room             ; (save(): room for all of it, U12)
+        bcc @take
+        brl pw_failo
+@take:  jsr pw_take
         bcc @key
         brl pw_failo
 @key:   sta f:pw_hkey
@@ -759,6 +823,7 @@ pw_init:
         sta f:pw_pn
         sta f:pw_pi
         sta f:pw_herr
+        sta f:pw_tkn
         jsr pw_zdat
         lda #1
         sta f:pw_hst
@@ -985,20 +1050,34 @@ pw_dirhd:
 
 ; The first free entry of folder pd_dkey (storage type 0; not the key
 ; block's header): pw_heb, pw_heo. Its chain walked PD_DIRMAX blocks at
-; most. Carry set, A = $49 when there is none, $27 for a chain past
-; PD_DIRMAX, or pd_blk's error.
+; most, by check()'s rules (U12, audit A1): each block's prev link the
+; block it came from (the key block's 0), each next one inside the
+; volume and of the directory's kind (pw_nextok). Carry set, A = $49 when
+; there is none, $27 for a chain past PD_DIRMAX or one that breaks a
+; rule (nothing written), pw_vol's $5A, or pd_blk's error.
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 pw_slot:
-        lda f:pd_dkey
+        jsr pw_vol              ; (the total and the bitmap, for the rules)
+        bcc @v
+        rts
+@v:     lda f:pd_dkey
         sta f:pw_heb
         lda #PD_DIRMAX
         sta f:pw_t
+        lda #$0000              ; (the block it came from: none)
+        sta f:pw_k
         lda #4+39               ; (the key block: from its slot 1)
         sta f:pw_heo
 @blk:   lda f:pw_heb
         jsr pd_blk
-        bcc @look
+        bcc @prev
         lda f:pd_ferr
+        rts
+@prev:  lda f:PD_BUF_L
+        cmp f:pw_k
+        beq @look
+@dam:   lda #$0027
+        sec
         rts
 @look:  lda f:pw_heo
         tax
@@ -1013,6 +1092,11 @@ pw_slot:
         bcc @look
         lda f:PD_BUF_L+2        ; the next block
         beq @full
+        jsr pw_nextok
+        bcs @dam
+        lda f:pw_heb
+        sta f:pw_k
+        lda f:pw_s1
         sta f:pw_heb
         lda #4
         sta f:pw_heo
@@ -1028,6 +1112,36 @@ pw_slot:
         jmp pw_grow
 @could: jmp pw_cangrow
 @got:   clc
+        rts
+
+; A, the next block in folder pd_dkey's chain, can be one (check()'s
+; rules, U12): inside the volume (pw_vol's pw_tot), and of the
+; directory's kind: the volume directory's from block 3 to before the
+; bitmap, a folder's past the bitmap. Carry clear, pw_s1 = A; carry set,
+; A = $27.
+; Entry A16 I16; exit A16 I16.
+pw_nextok:
+        sta f:pw_s1
+        cmp f:pw_tot
+        bcs @bad
+        lda f:pd_dkey
+        cmp #2
+        beq @vol
+        lda f:pw_s1             ; a folder's: past the bitmap
+        cmp f:pw_bmap
+        beq @bad
+        bcc @bad
+        bra @ok
+@vol:   lda f:pw_s1             ; the volume's: 3 up to the bitmap
+        cmp #3
+        bcc @bad
+        cmp f:pw_bmap
+        bcs @bad
+@ok:    lda f:pw_s1
+        clc
+        rts
+@bad:   lda #$0027
+        sec
         rts
 
 ; The new entry at PD_BUF + pw_heo (its block read): a seedling of type
@@ -1193,7 +1307,11 @@ pw_close:
         rts
 @open:  cmp #1
         beq @ok
-        lda #$0000
+        lda f:pw_herr           ; ENOSPC: what it took given back (U12)
+        cmp #$0048
+        bne @shut
+        jsr pw_giveback
+@shut:  lda #$0000
         sta f:pw_hst
         sta f:pw_swu
         sta f:pw_obj
@@ -1265,6 +1383,91 @@ pw_close:
         clc
         rts
 
+; A handle poisoned by ENOSPC (a clean error: the disk as the last
+; commit left it, plus blocks it took that nothing points at) gives them
+; back (U12, audit A5, #102): the list (pw_tk) and the pool's rest, in
+; one bitmap write, after pw_ident says the disk is still the one it
+; opened. A list that overflowed, another disk, or any error: nothing
+; written (the blocks stay leaked, as before). pw_herr kept.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+pw_giveback:
+        lda f:pw_tkn
+        cmp #$FFFF
+        bne @go
+        rts
+@go:    lda f:pw_pi             ; the pool's rest after the list
+        sta f:pw_i
+@cp:    lda f:pw_i
+        cmp f:pw_pn
+        bcs @n
+        asl a
+        tax
+        lda f:pw_pool,x
+        pha
+        lda f:pw_tkn
+        asl a
+        tax
+        pla
+        sta f:pw_tk,x
+        lda f:pw_tkn
+        inc a
+        sta f:pw_tkn
+        lda f:pw_i
+        inc a
+        sta f:pw_i
+        bra @cp
+@n:     lda #$0000
+        sta f:pw_pn
+        sta f:pw_pi
+        lda f:pw_tkn
+        bne @id
+        rts
+@id:    lda f:pw_hu
+        M8
+        sta f:pd_unit
+        M16
+        jsr pw_ident
+        bcs @x
+        jsr pw_bitmap
+        bcs @x
+        lda #$0000              ; each one checked before any is touched
+        sta f:pw_i
+@c:     lda f:pw_i
+        asl a
+        tax
+        lda f:pw_tk,x
+        cmp f:pw_tot
+        bcs @x
+        cmp f:pw_bmap
+        beq @x
+        bcc @x
+        lda f:pw_i
+        inc a
+        sta f:pw_i
+        cmp f:pw_tkn
+        bne @c
+        lda #$0000
+        sta f:pw_i
+@f:     lda f:pw_i
+        asl a
+        tax
+        lda f:pw_tk,x
+        jsr pw_mask
+        M8
+        ora f:PD_BUF_L,x
+        sta f:PD_BUF_L,x
+        M16
+        lda f:pw_i
+        inc a
+        sta f:pw_i
+        cmp f:pw_tkn
+        bne @f
+        lda #$0000
+        sta f:pw_tkn
+        lda f:pw_bmap
+        jmp pd_wblk
+@x:     rts
+
 ;  At >>> (repl.s ts_repl, U8, #26): the writer a hard stop left (KILL,
 ; as os._exit) is abandoned: nothing written, the file on the disk as it
 ; was (copy-on-write), its new blocks leaked. Else one a run() left open
@@ -1283,6 +1486,8 @@ pw_atprompt:
         lda f:pw_hst
         beq @x
         jsl pd_begin_l
+        lda #$0001              ; (the writer's lookups: strict, #104)
+        sta f:pd_wchk
         jsr pw_close
         php
         jsl pd_done_l
@@ -1312,6 +1517,8 @@ pw_dropped:
         lda f:pw_hst
         beq @x
         jsl pd_begin_l
+        lda #$0001              ; (the writer's lookups: strict, #104)
+        sta f:pd_wchk
         jsr pw_close
         php
         pha
@@ -1327,6 +1534,7 @@ pw_dropped:
 ; Entry A16 I16; exit A16 I16.
 pw_reset:
         lda #$0000
+        sta f:pw_need
         sta f:pw_obj
         sta f:pw_obj+2
         sta f:pw_drop
@@ -1409,6 +1617,7 @@ pw_leave:
 
 ; The call's failure: A the error, the handle left poisoned with it.
 pw_fail:
+        jsr pw_why
         sta f:pw_herr
         lda #2
         sta f:pw_hst
@@ -1417,6 +1626,7 @@ pw_fail:
         rts
 ; The same for pw_close, which closes it.
 pw_failc:
+        jsr pw_why
         sta f:pw_herr
         lda #$0000
         sta f:pw_hst
@@ -1426,6 +1636,34 @@ pw_failc:
         lda f:pw_herr
         sec
         rts
+; Error A, said better (U12, audit A3): a Disk II can't sense a swap, so
+; on unit 0 an error of the disk itself (an I/O error, a read back that
+; doesn't match) is put to pw_ident. Another disk, or one whose header
+; can't be read where the open read it, is $2E (the disk changed). The
+; refusals that explain themselves keep their code.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+pw_why:
+        cmp #$002E
+        beq @x
+        cmp #$0048
+        beq @x
+        cmp #$0049
+        beq @x
+        cmp #$004D
+        beq @x
+        cmp #$002B
+        beq @x
+        pha
+        lda f:pw_hu
+        bne @keep
+        jsr pw_ident
+        bcc @keep
+        pla
+        lda #$002E
+        rts
+@keep:  pla
+@x:     rts
+
 ; The same for pw_open, which leaves no handle (what it took is leaked).
 pw_failo:
         sta f:pw_herr
@@ -1769,6 +2007,21 @@ pw_take:
         sta f:pw_pi
         lda f:pw_pool,x
         sta f:pw_last
+        pha                     ; (listed: taken since the commit)
+        lda f:pw_tkn
+        cmp #PW_TKMAX
+        bcs @ovf
+        asl a
+        tax
+        lda 1,s
+        sta f:pw_tk,x
+        lda f:pw_tkn
+        inc a
+        sta f:pw_tkn
+        bra @tk
+@ovf:   lda #$FFFF
+        sta f:pw_tkn
+@tk:    pla
         clc
         rts
 
@@ -1850,6 +2103,8 @@ pw_commit:
         jsr pd_wblk
         bcs @x
         jsr pw_svent            ; (the entry as now on the disk)
+        lda #$0000              ; (what was taken is the file's now)
+        sta f:pw_tkn
         lda f:pw_heof           ; what the disk's entry now reaches
         sta f:pw_deof
         lda f:pw_heof+2

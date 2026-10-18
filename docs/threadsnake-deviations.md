@@ -447,9 +447,22 @@ type TXT. What differs from CPython:
   was changed while a file was open for writing`, and nothing is
   written to the new one. A 3.5" disk is caught at the next block. A
   5.25" disk (a Disk II can't sense the change) is caught at the next
-  call that writes, and at every 16 blocks within one long call, so a
-  swap during a single long `write` can reach up to 16 of the new disk's
-  blocks. ProDOS has the same exposure (mailbox #24).
+  block the writer is handed (`write` passes 512 bytes at a time, and
+  each is checked), so a swap can reach at most the block in flight on
+  the new disk. A swap that lands inside a block's own write or read
+  says the same, not `[Errno 5]`: an error of the disk is put to the
+  identity check (T7b U12, audit A3). A volume header that can't be read
+  then counts as another disk, so a real fault that also takes out block
+  2 is reported as a changed disk. ProDOS has the same exposure
+  (mailbox #24).
+- A reset between the two sectors of a 5.25" block can leave a
+  directory block half new, and so an entry pointing at the wrong block,
+  which a later 'w' over that file would free (T7b audit A4, unverified;
+  Open).
+- 'w' over a file whose blocks are cross-linked into another file or
+  folder (a disk already damaged, which a disk check reports) frees the
+  shared block at the swap, and the other owner loses it. ProDOS 8's
+  DESTROY does the same (T7b audit A2).
 - A file name in a folder without a name map (one made by hand) must be
   one ProDOS can spell by default: any other is `OSError: [Errno 22]
   Invalid argument`, and no map is made (mailbox #18).

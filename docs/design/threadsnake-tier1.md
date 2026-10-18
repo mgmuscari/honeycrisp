@@ -5210,6 +5210,47 @@ trip. Nothing touches a disk yet; that's U10c.
 - **Not tested: a relaunch** (#6's "a reset and a relaunch"). That was for
   a cache keyed in battery RAM, and source only has no key to lose.
 
+**U12: the audit's fixes, as built (#101, #102)** (tests/ts_write_audit.rs):
+- **A1, a directory chain checked before it's followed:**
+  - pd_entry, in a writer's session (pd_wchk, set after pd_begin by the
+    writer's natives; pd_begin clears it), refuses a block whose prev
+    link isn't the block it came from. Plain reads keep T7a's tolerance,
+    to get files off damaged media (#104);
+  - pw_slot also takes the next block only inside the volume and of its
+    directory's kind (pw_nextok): the volume's from 3 to before the
+    bitmap, a folder's past it;
+  - either is $27 (Errno 5) with nothing written.
+  - Pins: the auditor's h1 (the root into the bitmap: refused, and a
+    20 KB rewrite of f0 then leaves f1-f10 intact); the one-bit flip
+    3→7; a folder's chain into the volume directory with its prev link
+    forged, which only pw_nextok catches (a mutant without it fails).
+  - Pin (#104): only block 3's prev link broken. A file in block 3
+    reads; a create and a 'w' of that file are refused, with no nibble
+    written. A mutant with strict reads fails it.
+- **A5, a full disk gives its space back:**
+  - pw_take lists each block it hands out since the last commit
+    (pw_tk, 48 at most; past that they stay leaked, as before);
+  - a close of a handle poisoned by ENOSPC frees the list and the pool's
+    rest in one bitmap write, after pw_ident (another disk: nothing);
+  - save() passes its length first (`<fw>(6, n)`), and the 'w' open
+    counts free blocks (pw_room) before its first allocation: the
+    blocks, an index, and 2 to spare.
+  - Pins: h5's create, append and replace on both drives (10 free
+    before and after, check() clean, no leaks, files intact); a swap
+    between the error and the close (the other disk unchanged); a power
+    cut at each block write of that close; save() refused with no
+    nibble written, and a small one still saved.
+- **A3:** an error of the disk on the 5.25" (pw_fail, pw_failc) is put
+  to pw_ident, and another disk, or a header that can't be read, is $2E,
+  "the disk was changed" (a deviation line: a real fault that also takes
+  out block 2 is called a swap). Pin: a swap at 22 moments mid-write, to a
+  ProDOS disk and to a blank one (44 runs); before U12, 14 were Errno 5.
+- **A2, A4:** doc lines (disks.md, deviations); A4 and the torn-sector
+  check go to Open.
+- **INFO:** prodos::Volume has try_entries and try_read, which return
+  an error for a pointer past the image; entries, read and lookup stop
+  there instead of panicking.
+
 **Estimate:** T7a has 6 units, about 4-6 hours of team time. T7b has 6
 units plus the audit, about 8-12 hours. The risks are the write
 protocol's timing on the emulator, crash ordering, and the cache's
@@ -5449,6 +5490,15 @@ Per slice, the RED test that starts it, and its acceptance:
 - **A GC-root lint for bank `$03`'s pointer tables** (T7a U5c, #57):
   annotate each table that holds heap pointers, and fail when one isn't
   marked in `gc_roots`. Also, extend the skip lint to `src/` (#48).
+- **A4: a half-new directory block on the 5.25"** (T7b audit, #101): a
+  reset between a block's two sectors may leave both readable and the
+  block mixed, an entry pointing at the wrong block. Verify with a splice
+  harness (the old block's sector 0 and the new one's sector 1), then
+  ProDOS 8 CAT/VERIFY on the result.
+- **A torn sector the tests can see** (#102): the 5.25" reads a torn
+  sector as zeros and the 3.5" keeps the old block, so no reset test sees
+  the tear itself. Make to_image() and check() show it (emulator
+  fidelity).
 - **Floats.** Tier 2, as planned, so `colorsys` and the like wait. Many
   libraries use a float somewhere, so after T6 floats may be the most
   valuable next step.

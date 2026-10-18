@@ -1494,10 +1494,15 @@ bi_fw:
         bne @f5
         jmp fw_prog
 @f5:    cmp #5
-        bne @fc
+        bne @f6
         jmp fw_watch
+@f6:    cmp #6
+        bne @fc
+        jmp fw_need
 @fc:
         jsl pd_begin_l
+        lda #$0001              ; (the writer's lookups: strict, #104)
+        sta f:pd_wchk
         lda m0
         cmp #2
         bne @close
@@ -1587,6 +1592,39 @@ fw_watch:
         sta f:pw_obj+2
 @x:     jmp fw_none
 
+; <fw>(6, n): the next open('w') will write n bytes (save(), U12, audit
+; A5): pw_need := the blocks that takes (a seedling, or a sapling and its
+; index: the buffer is 64K at most), and 2 to spare (the folder's new
+; block, PYNAMES's), which pw_room checks before anything is allocated.
+fw_need:
+        ldy #4
+        lda [bi_args],y
+        sta t0
+        ldy #6
+        lda [bi_args],y
+        sta t0+2
+        jsr bi_int
+        lda m0+2
+        bne @big
+        lda m0
+        clc
+        adc #511
+        bcs @big
+        xba                     ; / 512
+        lsr a
+        and #$007F
+        bne @d
+        inc a                   ; (an empty file: its key block)
+@d:     cmp #2
+        bcc @s
+        inc a                   ; (the index)
+@s:     clc
+        adc #2
+        bra @set
+@big:   lda #128+1+2
+@set:   sta f:pw_need
+        jmp fw_none
+
 ; <fw>(0, path, mode)
 fw_open:
         ldy #4                  ; the path: a str
@@ -1634,10 +1672,14 @@ fw_open:
         lda err_b+2
         sta p1+2
         ldy #4
+        lda #$0001              ; (the writer's lookups: strict, #104)
+        sta f:pd_wchk
         lda [err_b],y
         jsl pw_openpy_l
         php
         pha
+        lda #$0000              ; (fw_need's count is for this open only)
+        sta f:pw_need
         jsl pd_done_l
         pla
         plp
@@ -1671,6 +1713,8 @@ fw_write:
         lda [t0],y
         sta m1
         jsl pd_begin_l
+        lda #$0001              ; (the writer's lookups: strict, #104)
+        sta f:pd_wchk
 @chunk: lda m1
         bne @more
         jsl pd_done_l

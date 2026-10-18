@@ -165,12 +165,27 @@ byte written is ordinary ProDOS that ProDOS 8 and GS/OS read.
   the blocks it took. A 3.5" drive's disk-switched line is checked
   before every block. Another disk is refused, and nothing is written to
   it.
+- **A full disk** is `OSError: [Errno 28] No space left on device`, and
+  stays as it was: the blocks a write took before it ran out are given
+  back at its close (one bitmap write, after the identity check; on
+  another disk nothing is written). `save()` counts first: a program that
+  can't fit, with two blocks to spare for a folder's and PYNAMES's
+  growth, is refused before anything is written (T7b U12, audit A5).
+- **A cross-linked file:** 'w' over a file that shares a block with
+  another file or folder frees that block, and the other owner loses it,
+  as ProDOS 8 does. The disk was damaged already (a disk check reports
+  it); repair it before writing to it (audit A2).
 
 ## A damaged disk
 
 A disk's own pointers aren't trusted. A directory whose chain of blocks
 runs past 64 (a loop), a key block of 0 or past the volume, or a small
-file's length past its one block, reads as a damaged disk: `OSError:
+file's length past its one block, reads as a damaged disk. A write is
+stricter (T7b U12): a directory chain whose links break (a block whose
+prev link isn't the block before it, a next block outside the volume,
+on the bitmap, or a directory block of the other kind) refuses the
+write, and nothing is written. Reading stays tolerant of broken links,
+so files can still be got off a damaged disk. Each refusal is `OSError:
 [Errno 5] Input/output error`, as an unreadable sector does. The drive's
 motor is off after every read, however it ends. Ctrl-C (and Pythia's
 KILL) stops a long read between blocks: a block takes about 17 frames,

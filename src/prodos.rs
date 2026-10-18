@@ -395,8 +395,14 @@ impl<'a> Volume<'a> {
         Volume { img }
     }
 
+    /// Block `k`; a block past the image (a disk's own pointer, which
+    /// is input) is an error, never a panic (U12, the audit's INFO).
+    fn try_block(&self, k: usize) -> Result<&[u8], String> {
+        self.img.get(k * BLOCK..(k + 1) * BLOCK).ok_or_else(|| format!("block {k} is past the image ({} blocks)", self.img.len() / BLOCK))
+    }
+
     fn block(&self, k: usize) -> &[u8] {
-        &self.img[k * BLOCK..(k + 1) * BLOCK]
+        self.try_block(k).unwrap_or(&[0u8; BLOCK])
     }
 
     fn word(&self, k: usize, off: usize) -> usize {
@@ -410,8 +416,15 @@ impl<'a> Volume<'a> {
         String::from_utf8_lossy(&b[5..5 + (b[4] & 15) as usize]).into_owned()
     }
 
-    /// The entries of the directory whose key block is `key`, in order.
+    /// The entries of the directory whose key block is `key`, in order;
+    /// those before a pointer past the image (see `try_entries`).
     pub fn entries(&self, key: usize) -> Vec<Entry> {
+        self.try_entries(key).unwrap_or_else(|(got, _)| got)
+    }
+
+    /// The entries, or (those read, the error) at a chain pointer past
+    /// the image.
+    pub fn try_entries(&self, key: usize) -> Result<Vec<Entry>, (Vec<Entry>, String)> {
         let mut out = Vec::new();
         let mut blk = key;
         let mut first = true;
@@ -419,7 +432,10 @@ impl<'a> Volume<'a> {
             if blk == 0 {
                 break;
             }
-            let b = self.block(blk);
+            let b = match self.try_block(blk) {
+                Ok(b) => b,
+                Err(e) => return Err((out, e)),
+            };
             for slot in 0..PER_BLOCK {
                 if first && slot == 0 {
                     continue;
@@ -441,51 +457,65 @@ impl<'a> Volume<'a> {
             first = false;
             blk = self.word(blk, 2);
         }
-        out
+        Ok(out)
     }
 
-    /// A file's bytes.
+    /// A file's bytes; those before a pointer past the image (see
+    /// `try_read`).
     pub fn read(&self, e: &Entry) -> Vec<u8> {
+        self.try_read(e).unwrap_or_else(|(got, _)| got)
+    }
+
+    /// A file's bytes, or (those read, the error) at a pointer past the
+    /// image.
+    pub fn try_read(&self, e: &Entry) -> Result<Vec<u8>, (Vec<u8>, String)> {
         let mut data = Vec::new();
-        let push = |k: usize, data: &mut Vec<u8>| {
+        let push = |k: usize, data: &mut Vec<u8>| -> Result<(), String> {
             if k == 0 {
                 data.extend([0u8; BLOCK]);
             } else {
-                data.extend_from_slice(self.block(k));
+                data.extend_from_slice(self.try_block(k)?);
             }
+            Ok(())
         };
-        match e.storage {
-            1 => push(e.key, &mut data),
-            2 => {
-                let ix = self.block(e.key);
-                for i in 0..256 {
-                    if data.len() >= e.eof {
-                        break;
-                    }
-                    push(ix[i] as usize | (ix[256 + i] as usize) << 8, &mut data);
-                }
-            }
-            3 => {
-                let m = self.block(e.key);
-                'outer: for j in 0..128 {
-                    let ik = m[j] as usize | (m[256 + j] as usize) << 8;
+        let r = (|| -> Result<(), String> {
+            match e.storage {
+                1 => push(e.key, &mut data)?,
+                2 => {
+                    let ix = self.try_block(e.key)?;
                     for i in 0..256 {
                         if data.len() >= e.eof {
-                            break 'outer;
+                            break;
                         }
-                        if ik == 0 {
-                            data.extend([0u8; BLOCK]);
-                            continue;
-                        }
-                        let ix = self.block(ik);
-                        push(ix[i] as usize | (ix[256 + i] as usize) << 8, &mut data);
+                        push(ix[i] as usize | (ix[256 + i] as usize) << 8, &mut data)?;
                     }
                 }
+                3 => {
+                    let m = self.try_block(e.key)?;
+                    'outer: for j in 0..128 {
+                        let ik = m[j] as usize | (m[256 + j] as usize) << 8;
+                        for i in 0..256 {
+                            if data.len() >= e.eof {
+                                break 'outer;
+                            }
+                            if ik == 0 {
+                                data.extend([0u8; BLOCK]);
+                                continue;
+                            }
+                            let ix = self.try_block(ik)?;
+                            push(ix[i] as usize | (ix[256 + i] as usize) << 8, &mut data)?;
+                        }
+                    }
+                }
+                _ => {}
             }
-            _ => {}
-        }
+            Ok(())
+        })();
         data.truncate(e.eof);
-        data
+        match r {
+            Ok(()) => Ok(data),
+            Err(err) => Err((data, err)),
+        }
     }
 
     /// The name map of the directory `key`: (Python name, ProDOS name)
@@ -525,7 +555,7 @@ impl<'a> Volume<'a> {
     pub fn free_blocks(&self) -> usize {
         let total = self.word(VOL_KEY, 4 + 0x25);
         let map = self.word(VOL_KEY, 4 + 0x23);
-        (0..total).filter(|k| self.img[map * BLOCK + k / 8] & (0x80 >> (k % 8)) != 0).count()
+        (0..total).filter(|k| self.img.get(map * BLOCK + k / 8).is_some_and(|b| b & (0x80 >> (k % 8)) != 0)).count()
     }
 }
 
@@ -1162,6 +1192,36 @@ mod tests {
         assert!(r.errors.is_empty() && r.tolerated.iter().any(|t| t.contains("file_count")), "{r:?}");
         img[h + 0x21..h + 0x23].copy_from_slice(&((n - 1) as u16).to_le_bytes());
         has(&img, "file_count");
+    }
+
+    /// U12 (the audit's INFO): a pointer past the image is an error from
+    /// try_entries and try_read, and never a panic from any reader.
+    #[test]
+    fn a_pointer_past_the_image_is_an_error_not_a_panic() {
+        let img = rich();
+        let total = img.len() / BLOCK;
+        let e = Volume::new(&img).lookup("many").unwrap();
+        // a file's key past the end
+        let bad = Entry { key: total + 5, storage: 1, eof: 10, ..e.clone() };
+        let v = Volume::new(&img);
+        assert!(v.try_read(&bad).is_err());
+        assert!(v.read(&bad).is_empty() || v.read(&bad).len() <= 10);
+        // an index entry past the end
+        let mut img2 = img.clone();
+        let f = Volume::new(&img2).entries(VOL_KEY).into_iter().find(|e| e.storage == 2).expect("a sapling");
+        img2[f.key * BLOCK + 256] = 0xFF; // its first pointer's high byte
+        let v = Volume::new(&img2);
+        assert!(v.try_read(&f).is_err());
+        let _ = v.read(&f);
+        // a directory chain past the end
+        let mut img3 = img.clone();
+        img3[VOL_KEY * BLOCK + 3] = 0xFF;
+        let v = Volume::new(&img3);
+        assert!(v.try_entries(VOL_KEY).is_err());
+        let _ = v.entries(VOL_KEY);
+        let _ = v.lookup("many/x.py");
+        let _ = v.free_blocks();
+        let _ = check(&img3);
     }
 
     #[test]
