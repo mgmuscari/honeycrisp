@@ -9,7 +9,7 @@
 export const SETTINGS_STORE = "honeycrisp.pythia";
 export const KEY_STORE = "honeycrisp.pythia.key";
 
-export const OPENROUTER = { url: "https://openrouter.ai/api/v1", model: "deepseek/deepseek-v4.1-flash" };
+export const OPENROUTER = { url: "https://openrouter.ai/api/v1", model: "deepseek/deepseek-v4.1-flash-1017" };
 
 /** The settings a new visitor starts with: OpenRouter, max_tokens 16000,
  *  the other parameters the provider's own. */
@@ -36,16 +36,19 @@ export function savable(s) {
   return out;
 }
 
-/** The settings' format: 2 from 0.2.4. Before it, a value equal to that
+/** The settings' format: 2 from 0.2.4, 3 from 0.2.5. Before it, a value equal to that
  *  version's default (40 steps, 4000 tokens) was the default, not a choice,
  *  and moves to today's. */
-const SETTINGS_VERSION = 2;
+const SETTINGS_VERSION = 3;
+/** OpenRouter's default model before 3 (Maddy moved it to -1017). */
+const OLD_MODEL = "deepseek/deepseek-v4.1-flash";
 
 export function loadSettings(storage = globalThis.localStorage) {
   try {
     const raw = JSON.parse(storage.getItem(SETTINGS_STORE)) ?? {};
     const s = savable(raw);
-    if (raw.v !== SETTINGS_VERSION && Object.keys(raw).length) {
+    if ((raw.v ?? 1) < 3 && s.model === OLD_MODEL) s.model = OPENROUTER.model;
+    if ((raw.v ?? 1) < 2 && Object.keys(raw).length) {
       if (Number(s.maxSteps) === 40) s.maxSteps = defaultSettings().maxSteps;
       if (s.params.max_tokens.value === "4000") s.params.max_tokens.value = defaultSettings().params.max_tokens.value;
     }

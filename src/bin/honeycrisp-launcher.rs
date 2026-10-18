@@ -100,7 +100,7 @@ impl AgentSettings {
 
 /// Endpoint presets: (URL, model, key variable in ~/.tokens).
 const LMSTUDIO: (&str, &str, &str) = ("http://localhost:1234/v1", "qwen3.6-35b-a3b-ud-mlx", "");
-const OPENROUTER: (&str, &str, &str) = ("https://openrouter.ai/api/v1", "deepseek/deepseek-v4.1-flash", "OPENROUTER_TOKEN");
+const OPENROUTER: (&str, &str, &str) = ("https://openrouter.ai/api/v1", "deepseek/deepseek-v4.1-flash-1017", "OPENROUTER_TOKEN");
 
 /// `VAR=value` (optionally `export`, optionally quoted) from a tokens file.
 fn token_from(file: &str, var: &str) -> Option<String> {
@@ -170,9 +170,14 @@ fn tokens_file() -> String {
     std::fs::read_to_string(home.join(".tokens")).unwrap_or_default()
 }
 
-/// Settings saved before the agent section existed: a bare goal.
+/// The OpenRouter default before 2026-10-18 (Maddy moved it to -1017).
+const OLD_OPENROUTER_MODEL: &str = "deepseek/deepseek-v4.1-flash";
+
+/// Settings saved before the agent section existed: a bare goal; and an
+/// agent on the old OpenRouter default moves to today's.
 fn migrate(saved: &mut Saved) {
     for c in &mut saved.configs {
+        if let Some(a) = c.agent.as_mut().filter(|a| a.model == OLD_OPENROUTER_MODEL) { a.model = OPENROUTER.1.into(); }
         if let Some(goal) = c.agent_goal.take() {
             c.agent.get_or_insert_with(|| AgentSettings::new(goal));
         }
@@ -1130,7 +1135,7 @@ mod tests {
         let a = AgentSettings {
             goal: "write an OS".into(), input: AgentInput::Keyboard, dma: true,
             notes: Some("/n/palimpsest.txt".into()), endpoint: "https://openrouter.ai/api/v1".into(),
-            model: "deepseek/deepseek-v4.1-flash".into(), key_var: "OPENROUTER_TOKEN".into(),
+            model: "deepseek/deepseek-v4.1-flash-1017".into(), key_var: "OPENROUTER_TOKEN".into(),
             reasoning: "medium".into(), max_tokens: Some(32000), steps: 400, revise: true, debug: false, user_name: default_user_name(), log_dir: None,
             temperature: None, top_p: None, seed: None,
         };
@@ -1138,7 +1143,7 @@ mod tests {
         assert_eq!(args, ["--agent", "write an OS", "--agent-steps", "400", "--agent-user", "User", "--agent-keyboard", "--agent-dma", "--agent-revise", "--agent-notes", "/n/palimpsest.txt", "--agent-max-tokens", "32000"]);
         let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
         assert_eq!(get("PYTHIA_URL"), Some("https://openrouter.ai/api/v1"));
-        assert_eq!(get("PYTHIA_MODEL"), Some("deepseek/deepseek-v4.1-flash"));
+        assert_eq!(get("PYTHIA_MODEL"), Some("deepseek/deepseek-v4.1-flash-1017"));
         assert_eq!(get("PYTHIA_REASONING"), Some("medium"));
         assert_eq!(get("PYTHIA_MAX_TOKENS"), None, "a flag now, beside the other three");
         assert_eq!(get("PYTHIA_API_KEY"), Some("sk-or-secret"));
@@ -1358,5 +1363,19 @@ mod tests {
         let old = r#"{"configs":[{"name":"a","rom":null,"disks":[null,null],"ram_kb":1152,"joystick":false,"changes":"Discard"}],"selected":0}"#;
         let s: Saved = serde_json::from_str(old).unwrap();
         assert_eq!(s.configs[0].fresh, [false, false], "old configs: nothing made here");
+    }
+
+    #[test]
+    fn the_openrouter_default_is_v4_1_flash_1017_and_the_old_default_moves_to_it() {
+        assert_eq!(OPENROUTER.1, "deepseek/deepseek-v4.1-flash-1017");
+        let mut s = Saved::default();
+        let mut a = Config::new("a");
+        a.agent = Some(AgentSettings { model: "deepseek/deepseek-v4.1-flash".into(), ..AgentSettings::new("g".into()) });
+        let mut b = Config::new("b");
+        b.agent = Some(AgentSettings { model: "qwen/qwen3".into(), ..AgentSettings::new("g".into()) });
+        s.configs = vec![a, b];
+        migrate(&mut s);
+        assert_eq!(s.configs[0].agent.as_ref().unwrap().model, "deepseek/deepseek-v4.1-flash-1017", "the old default: moved");
+        assert_eq!(s.configs[1].agent.as_ref().unwrap().model, "qwen/qwen3", "a choice: kept");
     }
 }

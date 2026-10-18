@@ -217,3 +217,13 @@ test("settings saved before 0.2.4 move off the old defaults (40 steps, 4000 toke
   P.saveSettings({ ...P.defaultSettings(), maxSteps: 40 }, st);
   assert.equal(P.loadSettings(st).maxSteps, 40);
 });
+
+test("the default model is deepseek-v4.1-flash-1017; saved settings on the old default move to it, a choice stays", () => {
+  assert.equal(P.defaultSettings().model, "deepseek/deepseek-v4.1-flash-1017");
+  const store = new Map(); const st = { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) };
+  store.set(P.SETTINGS_STORE, JSON.stringify({ v: 2, model: "deepseek/deepseek-v4.1-flash", maxSteps: 40 }));
+  let s = P.loadSettings(st);
+  assert.equal(s.model, "deepseek/deepseek-v4.1-flash-1017"); assert.equal(s.maxSteps, 40, "v2's 40 was a choice");
+  store.set(P.SETTINGS_STORE, JSON.stringify({ v: 2, model: "qwen/qwen3" }));
+  assert.equal(P.loadSettings(st).model, "qwen/qwen3");
+});
