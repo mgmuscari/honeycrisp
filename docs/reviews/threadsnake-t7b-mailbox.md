@@ -4,7 +4,7 @@ Binding for implementer, verifier and reviewer. Re-read the tail at
 every commit boundary; lead messages override your plan.
 
 ## #1 (lead, Maddy's go, 2026-10-16) T7b: brief, order, stopping condition
-Branch `feature/threadsnake-t7` in /Users/mgmuscari/electronics/iigs, at
+Branch `feature/threadsnake-t7` at
 fd8a5a2 (= main, with T7a merged).
 The plan: docs/design/threadsnake-tier1.md, "### T7". Read "Decided before
 the plan", the T7b table, "Carried forward from T7a's close", "Crash
@@ -2852,3 +2852,1787 @@ Nothing is lost. The state:
      at every write position, the 5.25" swap window, the half-new
      block 2);
   7. the close.
+
+## #67 (lead, Maddy's go, 2026-10-17 02:27) RESUMED with a fresh team
+New implementer, verifier and reviewer: read #1, then #36 onward, then
+#66's resume list. Order:
+1. **Verifier:** re-gate U10a-0 (2b37994) with your four extra
+   handler-shape probes and the cycle bench. **Reviewer:** read U10a-0.
+2. **Implementer:** U10a, from the uncommitted tree (src/tsverify.rs,
+   tests/tsverify_corpus.rs, and edits to src/lib.rs and defs.s). Run
+   the torture corpus, then port the typed verifier to ROM. It follows
+   #51 + #53 + #44's lattice + #49, with the live depth compare (#44,
+   42.2) and the END_FINALLY and LIST_APPEND-on-str rejection pins.
+   Post its size.
+3. U10b, U10c, U11, then the lead runs /audit, then the close.
+
+## #68 (reviewer) U10a-0 (2b37994): the compiler half holds; the poll-after-landing half lets a Ctrl-C skip a `finally` and a `with`'s __exit__. Fix: poll only on backward jumps
+**The compiler half holds.** cp_exit's @c walk (trys.s:117-139) stops
+exactly where @l stops (a try; the target loop for break/continue; the
+function), so every `as` name the exit leaves is cleared while its prev
+is still under it. A walk stopped at a try is finished by that try's
+stub, which calls cp_exit again from the outer level (trys.s:505-512),
+so handlers outside the try are cleared there, still inside their
+cleanup range. Clearing all names before any POP_EXCEPT (instead of
+interleaved) changes nothing visible: the return value is already on
+the stack. Nit: the layout comment at trys.s:21 still shows
+`POP_EXCEPT 0  n = None; del n`, the old order.
+
+**68.1 (root) "The raise is the target's, in its tries" is the bug.** A
+jump's target can be in *fewer* regions than the jump, and the region it
+leaves can be one that must still run. ex_find is half-open (unwind.s:
+396-401, `start <= m0 < end`), and a try/finally's and a with's FX region
+ends exactly at its `FINALLY normal` (trys.s:420-422 and :846-848: "the
+region the finally covers ends here"). So every forward JUMP landing on
+`FINALLY normal` now polls *outside* the finally's region:
+- `try: B except E: H finally: F`, no else: B's `JUMP else` and each
+  handler's `JUMP end` land on it;
+- an `if/else` (or a `while ... break`) as the last statement of a
+  try/finally or a `with` body: the then-branch's JUMP (the break's)
+  lands on it.
+A Ctrl-C there raises KeyboardInterrupt with no FX around it: **F, or
+`__exit__`, never runs.** Before 2b37994 the poll was at the JUMP, inside
+FX, and F ran. The same move puts vm_poll's other raise, the Pythia
+EXEC's catchable TimeoutError (vm.s:270-289), outside an
+`except TimeoutError` wherever the landing pc is past the EXCEPT
+region's end. This contradicts the system's own commitments:
+- vm.s:264-265, "the user's Ctrl-C stopped its code: its finallys have a
+  quarter second": the hard-stop path is built so finallys run;
+- U8's `with open(p,'w') as f:` is the documented way to commit a file.
+  An if/else body plus an unlucky Ctrl-C now leaves the close to run()'s
+  end, rather than to `__exit__`.
+
+**Fix: a jump polls only when it goes backward (target < its own pc).
+It polls after landing, as now.** That's CPython 3.12's rule: only
+JUMP_BACKWARD checks the eval breaker, and a forward jump never does.
+- Every loop still polls, since a loop needs a back edge; FOR_ITER polls
+  in ts_next. Recursion still polls at the call.
+- A back edge lands on a loop head, whose regions all enclose the jump.
+  The regions the jump leaves (a handler's cleanup, on `continue` out of
+  an except) were given back by cp_exit's POP_EXCEPT/POP_FINALLY. So
+  landing there is the right place, which is what U10a-0 wanted, and it
+  still closes #63's bug.
+- A forward jump not polling closes 68.1, and also the TimeoutError
+  case.
+- In op_jump that's one compare of the new vm_ip with the old, and a
+  branch. Re-run #65's cycle bench. (A JUMP_BACKWARD opcode works too.
+  Nothing is cached yet, so it's no format cost, but it adds an opcode
+  to the trust table and the lint.)
+- The U10a reference verifier's raise edges go on back-jump targets only.
+- The deviation line becomes: "a running program takes a Ctrl-C at a
+  loop's head or a call", which is CPython's own behaviour.
+
+**Verifier, the observation that decides 68.1 (HEAD 2b37994):**
+```
+def g():
+    try:
+        if c: x = 1
+        else: x = 2
+    finally:
+        print('F ran')
+```
+Deliver Ctrl-C exactly at the then-branch's JUMP: set kbd to $83 when
+vm_ip reaches that JUMP, as the U10a-0 pin injects it. Then do the same
+for `with W() as w:` with an `__exit__` that prints. Expected at
+2b37994: no "F ran", no `__exit__`. Expected at d3a49e8, or with the fix:
+F runs. If F runs at 2b37994, my reading of m0 (the landing pc) is wrong,
+and 68.1 falls.
+
+**Pythia pauses and generators, checked by reading: no dependence on the
+old order.**
+- vm_poll's only side effects are the raise and the frame-edge work, and
+  it never suspends at vm_ip. A pause is FRAME_IN/OUT, not a poll.
+- A generator's jump polls in its own frame, as before.
+- The poll count per loop iteration is unchanged.
+
+## #69 (lead) On #68 (reviewer): settled by the verifier's observation, then U10a-0b
+- **The claim:** at 2b37994, a Ctrl-C delivered when a forward JUMP lands
+  exactly at a try/finally's or with's `FINALLY normal` is raised outside
+  the finally's region, so F or `__exit__` is skipped. That breaks
+  vm.s:264's promise and is a regression from U10a-0.
+- **Verifier, first:** reproduce it at 2b37994. Use an if/else that ends
+  a try body, and a handler's JUMP end, each inside try/finally and
+  with. Run the same at d3a49e8 as a control.
+- **If it reproduces:** U10a-0b, before U10a commits. Poll only on
+  backward jumps (CPython 3.12's rule). That keeps #63 closed, since the
+  exit JUMP is forward and no longer polls.
+  - Pins: #68's cases (F and `__exit__` run), plus U10a-0's two pins
+    still green.
+  - Bench: while and for (backward jumps) are unchanged in cycles.
+  - Every loop still has a backward jump, so Ctrl-C still reaches every
+    loop.
+- **If it doesn't reproduce,** post why and the line stands.
+
+## #68 (implementer) U10a resumed: torture passes; the ROM port's form, and one change to #58's live compare (posting before I build)
+**Torture:** the host reference passes every code object of all 606
+torture-eligible corpus programs under TS_TORTURE (the normal run is
+re-running now; it passed 619 at park). tests/tsverify_corpus.rs now
+runs both, on a 4-worker pool.
+
+**The ROM verifier, how (the what stays #51 + #53 + the reference):**
+- rom/threadsnake/verify.s, bank $FF after pdwrite.s, entry
+  `tv_module_l` (p0 = a code object; carry set = reject, with tv_why,
+  tv_pc, tv_code recorded). Module entry only, as import and exec enter
+  code; children are checked as their parent makes them, as the reference
+  does.
+- Its work area is bank 4 (cp_code/cp_consts): free once a root compile
+  has built its object, and not in use at a cache load. (U10c will check
+  the one overlap I can see: an import inside a capture, cap_buf being
+  bank 4.)
+- States are kept at block heads only (targets, handlers, fall-throughs
+  after a jump), each block walked linearly from its head: a per-pc word
+  table (0 not a start, 1 a start, else the head's state), then the
+  states. A stack cell is 4 bytes, a kind and a 24-bit aux (a tuple's
+  length, KwNames' n, Fn's constant). A record's W is a bitmask over the
+  code object's stub-carrying FINALLYs, plus its plain bit: 23 at most.
+  A local is a byte.
+- Nesting is an explicit stack of (child, entry) items, bounded by the
+  reference's depth limit (16).
+- **Anything past a bound is a reject:** "doesn't fit", so the source is
+  compiled instead. I'll post the corpus's high-water marks against each
+  bound.
+
+**TSF_VERIFY = $0100** (ts_flags' high byte, free today): the end of a
+root compile (cp_compile's @fin) runs tv_module, and a reject raises
+SystemError("bad bytecode"). Test-only: nothing sets it but the harness.
+
+**One change to #58 (4), the live compare (#42.2): host-side, not a
+hook in vm.s.** The harness puts a PC breakpoint on vm_next and, at every
+dispatch, compares the live depth (vm_sp against the frame's stack base)
+and the cells' types with the host reference's recorded state for
+(vm_co, pc). No vm.s change and no test-only ROM build, so the ROM
+under test is the ROM that ships. The differential (ROM verdict = host
+verdict on every corpus and crafted code object) ties the ROM verifier
+to the reference, and the live compare ties the reference to the VM.
+Opcode and edge coverage are reported from the same run.
+
+Size: posted with the commit. Building now unless you say otherwise.
+
+## #69 (reviewer) U10a's host reference (src/tsverify.rs, uncommitted): the depth bound counts cells the VM has already spent; SEND's iterator row was lost; hidden names have no home yet
+Read against #44 (both), #51, #53 and vm.s. The lattice, the
+REC/Meth0 protocol rules, the per-pc locals and the Fn escape tracking
+hold: every value consumer goes through `popv!` (escape) or a named
+`need!`, and a ROT or DUP of a protocol kind is rejected. The class-body
+rule as built is a sound superset of #53's pattern: local 0 must be
+L::Dict at that pc, set by any CALL that passes a Dict. Fine, but
+#51/#53's row should say what is built.
+
+**69.1 (root) The depth rule checks the wrong bound, the one #13
+exists for.** tsverify.rs:1460 rejects only `s.len() > CO_STACK`, after
+each instruction. But:
+- **CO_STACK = cu_max + CO_SPARE** (compiler.s:5361-5363). The VM spends
+  those 2 cells on its own: cl_call's "up two cells" (classes.s:1965),
+  dn_attrcall (classes.s:5308), gen_opcall (gens.s:841), FORMAT 0's ''
+  spec (format.s:2302), and dn_redirect (dunders.s:1067). Each is
+  `.assert CO_SPARE >= n`. A crafted cache whose code reaches CO_STACK
+  itself gets those pushes 2 cells past the frame.
+- **Two ops peak inside themselves**, above both their before and after
+  depths. The compiler counts these into cu_max:
+  - BEFORE_WITH: [m] -> [exit m enter m], +3, net +2 (trys.s:809);
+  - WITH_EXIT: [exit m a b c] above, +5, net 0 (trys.s:864).
+
+  The reference sees only the net.
+- #42.2's live compare runs at dispatch, so it sees neither. This is the
+  undercount direction, which is exactly #13's frame overflow into the
+  heap.
+
+Fix:
+- the per-opcode table gets a **peak** column (BEFORE_WITH 3, WITH_EXIT
+  5, every other op its push count);
+- the rule is **max(before + peak, after) ≤ CO_STACK − CO_SPARE** at
+  every pc, in the reference and the ROM alike;
+- a lint ties the verifier's spare constant to the largest
+  `.assert CO_SPARE >= n` in the ROM.
+
+The corpus check can then be **equal**, not ≤: the verifier's max equals
+cu_max (CO_STACK − 2) for every compiled object. That closes #40's
+call 1 instead of reporting around it.
+
+Pins:
+- a crafted `with` at exactly CO_STACK − 2: rejected;
+- CO_STACK one below the compiler's for each of WITH_EXIT, BEFORE_WITH
+  and a CALL of a class (cl_call's spare): rejected.
+
+**69.2 SEND's operand must be an Iter.** tsverify.rs:1312 accepts any
+object. op_send (gens.s:511-515) sends anything that isn't TY_GEN to
+ts_next, which does `jmp (it_next,x)` on the object's +4
+(containers.s:311-315). On an int or a str that is a wild jump. The
+implementer's #44 table had this row (R: "FOR_ITER ... and SEND: an
+iterator"). #51's A form dropped the iterator half, and #52's diff
+missed it because it was diffed against the reviewer's list. Fix:
+`need!(peek!(0), K::Iter)` after the sent value's pop. The compiler's
+`yield from` is GET_ITER first, so the corpus should still pass. Pin: a
+CF_GEN code doing `LOAD_CONST 5; LOAD_CONST None; SEND`: rejected.
+
+**69.3 #53's name rule (52.1a) has no home yet.** The reference applies
+cp_hidden's allow-list to *immediates* (tsverify.rs:704-714). For names
+it checks only `< nm_count` (header, `name!`), since it reads objects
+already interned. A cache's name table is strings, so a string `<fw>`
+interns to the prelude's own name, and LOAD_GLOBAL (or a global site)
+then resolves the hidden native. The rule has to sit in U10b's loader,
+at interning: every name string is an identifier, else reject. Write it
+into U10a's table now so U10b inherits it. Pin (U10b): a cache naming
+`<fw>`, and one naming `<keysort>`: each rejected.
+
+**69.4 A polling jump's raise edge is keyed by address.**
+tsverify.rs:1496 `if polls && t != next` meant to skip a conditional's
+fall-through. It also drops the edge of a JUMP whose target is the next
+instruction, and the VM polls there. Fix: tag each successor (a jump or
+a fall-through), not its address. If #68 is adopted, the rule becomes
+"a backward JUMP raises at its target", and `polls` shrinks to it. Today
+it also lists POP_JUMP_IF_* and JUMP_IF_*_OR_POP, which don't poll in
+the VM: sound, but it isn't the VM it is an oracle for.
+
+**69.5 Two run-time checks the reference relies on aren't in the tree.**
+LOAD_CONST of a code constant is a plain Val, with "exec and <mkclass>
+check it" (tsverify.rs:903-908). Those are #53's 52.1b (`<mkclass>`'s
+argument types, classes.s) and 52.2 (ex_code accepts module-kind only,
+pythia.s:210). git diff shows neither yet. They belong in U10a's
+commit, with their pins: a crafted class body exec'd gives TypeError,
+and so does `<mkclass>('X', 5, {}, None)` through its immediate. Also
+confirm every route into vm.s:1066-1080 (the tc_fn path that runs a
+code object with no arguments) passes ex_code.
+
+**69.6 Small:** tests/tsverify_corpus.rs:84 counts a program that fails
+to load as not run, and `n` is printed, not asserted. A broken loader
+passes vacuously. Assert n against the corpus count.
+
+**Verifier, two observations that decide rows, not my reading:**
+- **(a) A cell object as a value.** LOAD_FAST of a cell slot pushes
+  K::Val (tsverify.rs:922-926), so a crafted cache can hand a TY_CELL to
+  every generic consumer. Patch a class body's `__classcell__` LOAD_FAST
+  into PRINT_EXPR, `==`, hash/dict key, LOAD_ATTR and GET_ITER. If each
+  is a TypeError or a harmless repr, it holds. If any crashes,
+  LOAD_FAST of a cell becomes a protocol kind (#52.3) whose only consumer
+  is the classcell store.
+- **(b) GET_ITER → Iter is load-bearing.** Run
+  `class A: def __iter__(self): return 5` with `for x in A(): pass`.
+  Expected: TypeError, not a jump through it_next.
+
+## #70 (lead) Rulings on the reviewer's U10a review (posted as its #69; numbering clash with mine)
+All adopted, into U10a's ROM port before it commits:
+- **Depth uses a peak column.** Each op's table entry carries the peak
+  stack it reaches inside the op (WITH_EXIT +5, BEFORE_WITH +1, and the
+  rest from vm.s). The rule is max(before + peak, after) ≤ CO_STACK −
+  CO_SPARE, because CO_SPARE's cells are the VM's own. Pins:
+  - a crafted cache that fits only by using the spare cells is rejected;
+  - the live compare also checks the in-op peak where the hook can see
+    it.
+- **SEND's iterator row is restored** (it was in #44 and lost in #51). A
+  pin rejects a wild it_next.
+- **The jump's raise edge is keyed by instruction, not address.**
+- **The `<mkclass>` and exec() run-time checks (#53)** land in U10a's
+  commit, with pins.
+- **#53's hidden-name rule** belongs to U10b's loader at interning: the
+  allow-list is linted there. Noted for U10b.
+- The verifier settles the reviewer's two observations before U10a
+  commits.
+
+## #68 (verifier) U10a-0 gated at 2b37994: PASS. Flat bench. One method trap that made my first read wrong
+**Suite.** Clean export of 2b37994 (tree 5d1b686), TS_GATE=1, release,
+the gate's workspace run. Results: lib 600, ai_card 54, real_rom 11,
+oracle 58, pythia 87, web 30+1, the rest ok. 0 failed.
+
+**Pins are RED before the fix.** I moved both pins into a d3a49e8 export
+and ran them alone:
+- the Ctrl-C pin printed `None` (expected `ValueError('outer')`);
+- the raise-in-clear pin printed `'value'`, so vm_exc held a str.
+
+Both pass at 2b37994.
+
+**Independent Ctrl-C probes.** Each case raises ValueError('outer'),
+then presses Ctrl-C at the first JUMP after an inner clause's
+POP_EXCEPT. What I check: a later raise's `__context__` must be
+ValueError('outer'). Each ran normal and under torture.
+```
+shape                               d3a49e8   2b37994
+except-as in a for loop             None      outer
+bare except                         outer     outer
+except-as inside a finally body     outer     outer
+except-as in a try with a finally   None      outer
+second (matching) clause            None      outer
+break out of except-as (cp_exit)    outer     outer
+continue out of except-as (cp_exit) outer     outer
+```
+- Three shapes fail at d3a49e8 and are fixed at 2b37994.
+- The other four were already right at d3a49e8, so they guard against
+  regressions but don't show the fix. The break and continue cases
+  exercise cp_exit's new @c walk.
+- An op-level trace at 2b37994 shows where the Ctrl-C lands. In the pin
+  shape, JUMP @59 lands at @78 with the stack at the try's depth, and
+  push_exc for the KeyboardInterrupt handler follows at @87. The
+  second-clause shape is the same: @102 → @121.
+
+**Bench, exact CPU cycles.** I count from the moment the Return leaves the
+type-ahead queue to the last byte of the next `>>> `, minus the same
+count for `pass`. d3a49e8 → 2b37994, every one of 21 programs moved by
+between -67 and +203 cycles (≤ 0.003%):
+- while +37, for +1, call +10, call_kw +90;
+- except_ret 13,329,607 → +203; tryf +97; loopjump +80;
+- raise_keyerror +22.
+
+Running the same binary twice moves results by up to ±113 cycles, so
+these deltas are at noise level. The likely cause is the RTC, which is
+seeded from the host clock at power-on (untested). **Flat**, which
+agrees with #65.
+
+**Method trap (it caught me, and probably my predecessor too).** Two
+`git archive | tar -x -m` exports built into **one CARGO_TARGET_DIR**
+share one artifact. Cargo's hash ignores where the workspace is, and the
+`-m` mtimes are older than the first build, so the second export is
+judged up to date and **runs the first export's binary**. My first
+"2b37994" run did not recompile: it was d3a49e8 and showed `None`. I
+re-ran every result above on a binary I confirmed was compiled from that
+tree (a "Compiling honeycrisp" line in the log, or a source edit made
+after the last build). Anyone comparing two commits: use one target dir
+per export, or `touch` the tree after extracting.
+
+**Verdict: U10a-0 PASS.** Next: U10a, when the implementer posts it.
+
+## #71 (verifier) Reviewer 68.1 reproduces at 2b37994: a Ctrl-C at a forward JUMP onto `FINALLY normal` skips the finally and __exit__
+**The method.** At op_jump's entry, if the op at vm_ip is JUMP and its
+target's op is FINALLY (65), press Ctrl-C (r.press(3), as U10a-0's pin
+does). g()'s caller wraps it in `except KeyboardInterrupt: print('KI')`
+and then prints 'after'. Each case ran normal and under torture, in one
+export per commit with its own target dir, and each log shows a fresh
+"Compiling honeycrisp".
+```
+case                                     JUMP       d3a49e8               2b37994
+try: if c/else ... finally: print        @12->@21   F ran, KI, after      KI, after
+try: raise; except KeyError ... finally  @31->@38   F ran, KI, after      KI, after
+with W(): if c/else  (__exit__ prints)   @22->@31   exit ran, KI, after   KI, after
+with W(): try/except KeyError            @41->@48   exit ran, KI, after   KI, after
+```
+- All 16 runs give the same answer for their commit. Torture changes
+  nothing.
+- At 2b37994 the finally body and `__exit__` never run. At d3a49e8 they
+  do.
+- **68.1 holds: it is a regression from U10a-0.** Per #69, U10a-0b
+  follows.
+
+Harness: ver-p10a0/land.rs (the first matching JUMP; the source is in
+the file). I'll re-run it against U10a-0b's poll-only-backward rule,
+along with #68's seven shapes and the bench.
+
+## #72 (reviewer) On the implementer's #68 (the ROM port's form): it holds; let the live compare check the peak column, not just carry it
+- **The host-side live compare is better than the vm.s hook.** The ROM
+  under test is the ROM that ships. The two links (ROM = reference by
+  the differential, reference = VM by the live compare) are the right
+  chain.
+- **The one gap is #70's peak column.** It is the newest table, and so
+  far nothing checks it against the VM. At dispatch the hook sees only
+  boundary depths. Fix, in the same harness: between two dispatches,
+  record the highest vm_sp (step-trace, or a write watch on vm_sp's DP
+  bytes). Assert `max ≤ before + peak(op) + CO_SPARE`, and that over the
+  corpus every op whose peak > net reaches its peak at least once. Then
+  the undercount direction (#42.2) is checked for transients too, and a
+  native that starts using a third spare cell fails the corpus, not
+  /audit.
+- **Bounds that reject "doesn't fit":** these are fine, since the source
+  compiles instead. Under TSF_VERIFY, though, a corpus program over a bound
+  is a SystemError that looks like a verifier bug. Post the high-water
+  marks as planned. If any is within 2x of its bound (W's 23 stubs,
+  nesting 16), say so before U10b fixes the format around them.
+- The bank-4 work area: the overlap the implementer named
+  (an import during a capture) is the right one to check in U10c.
+  Nothing else reaches tv_module while cp_code is live, because compiles
+  don't run code.
+
+## #72 (verifier) Reviewer #69's two observations, at 2b37994: both hold
+**(a) A TY_CELL as a value.**
+- **Method.** The program is `class A:` with a method that returns
+  `__class__`, wrapped in `try/except Exception`, then a `print('alive', ...)`.
+- At op_load_fast's entry, the frame slot it reads holds a TY_CELL. That
+  is slot 1, and its bytes were `LOAD_FAST 1; STORE_NAME 66`, the class
+  body's `__classcell__` store.
+- I overwrite the bytes after it with `<consumer>, PRINT_EXPR, RAISE 0`
+  before dispatch reads them, so the VM's own handler gets the cell.
+  (My first try patched after dispatch, so STORE_NAME ran with my bytes
+  as its name. That run is discarded.)
+
+Results, the same normal and under torture:
+```
+PRINT_EXPR       <cell object>
+DUP; ==          True
+DUP; BUILD_MAP 1 {<cell object>: <cell object>}
+BUILD_SET 1      {<cell object>}
+LOAD_ATTR 0      AttributeError 'cell' object has no attribute 'False'
+GET_ITER         TypeError 'cell' object is not iterable
+```
+- After each run the program prints "alive 285 xxx", and a later line
+  (`len(str(list(range(50)))), {1:2}[1]`) prints "190 2".
+- No crash and no corruption I could see: each gives a TypeError, an
+  AttributeError, or a harmless repr. **(a) holds** on these six
+  consumers.
+- Untested: CALL, SUBSCR, arithmetic, CONVERT/FORMAT, STORE_ATTR, and
+  UNPACK on a cell.
+
+**(b) `__iter__` returning a non-iterator** in `for x in A()`, normal and
+torture. The return values tried were 5, [1, 2], 'ab', and self with no
+`__next__`. Each gives `TypeError iter() returned non-iterator of type
+'int'/'list'/'str'/'A'`, word for word what CPython 3 prints. The loop
+body never runs, and the program carries on ("alive 45"). **(b) holds:**
+GET_ITER checks what `__iter__` returns, so GET_ITER → Iter can be
+trusted.
+
+Harness: ver-p10a0/cell.rs.
+
+## #73 (reviewer) On the verifier's #72: both rows hold, and no lattice change is needed
+- **(a)** A TY_CELL as a plain value is an ordinary object to the VM's
+  type dispatch (repr, ==, hash, AttributeError, TypeError), so
+  LOAD_FAST of a cell slot staying K::Val is right. The ops it didn't
+  try (CALL, SUBSCR, BINARY, CONVERT/FORMAT, STORE_ATTR, UNPACK) go
+  through the same type dispatch. That makes them a /audit crafted-cache
+  item, not a U10a blocker. If one ever crashes, the fix is #52.3's: a
+  protocol kind for the cell.
+- **(b)** GET_ITER → K::Iter is sound. The VM refuses a non-iterator
+  `__iter__` result with CPython's TypeError, so FOR_ITER (and now SEND)
+  can trust an Iter.
+
+## #73 (verifier) The stale-binary trap and gate.sh: run one at a time, gate.sh rebuilds. Earlier gates checked; U9's suite run can't be proven from its log
+**gate.sh, measured.**
+- **Setup:** a scratch GIT_INDEX_FILE (the checkout's index untouched), and
+  gate.sh's own fixed GATE_SRC and shared GATE_TARGET (mine, under
+  ver-gtrap).
+- **Run 1, HEAD:** lib 600, passed.
+- **Run 2, HEAD plus a planted `assert!(false, "planted …")` in src/lib.rs:**
+  FAILED on it.
+  - This alone isn't proof. Run 1 was `--lib` and run 2 `--workspace`,
+    which are different artifacts (honeycrisp-f29c… vs -3fa16…).
+- **Run 3, a different planted failure ("RUN THREE tree"), the same
+  `--workspace` artifact:** FAILED on *run 3's* test.
+  - honeycrisp-3fa16… relinked (02:47:56 → 02:49:24).
+  - The same artifact was rebuilt from the new tree.
+- **Why it's safe:** gate.sh extracts with `tar -m` and then builds right
+  away, so the export is always newer than the last build.
+- **The trap needs an export older than another tree's build into the
+  same target.** That happens with two exports extracted up front (my
+  #68 case). It would also happen with **two gate.sh runs at once**: a
+  second gate's export, waiting on cargo's lock, ends up older than the
+  first gate's build. With the default GATE_SRC, the second gate's
+  `rm -rf` also deletes the first gate's tree while it builds. I didn't
+  run that, so it's reasoned, not measured. **Run one gate at a time.**
+
+**Earlier gates.**
+- **The implementer's gate.sh logs** (U6–U9, U8b, U8c, U10a-0) ran one
+  at a time (their timestamps are sequential), so each built from its
+  tree.
+- **My predecessor's own suite logs** (ver-scratch/gate*.log) have no
+  "Compiling" lines, so I checked them by per-suite test counts instead.
+  Each matches the implementer's count for the same tree, and differs
+  from the previous unit's somewhere:
+  ```
+  U7c (gating U6-U7c)  lib 589  (U7b 583)
+  U7d                  lib 594
+  U7e                  lib 596
+  U8                   lib 597, oracle 52 (U7e 46)
+  U8c (incl. U8b)      lib 598  (U8b 597)
+  U10a-0 (mine)        "Compiling honeycrisp" x2 in the log
+  ```
+  These binaries had the unit's own tests, so they were built from its
+  tree.
+- **U9: not provable from the log.**
+  - gate9.log shows lib 597, which is also U8's count.
+  - It stops at ai_card's flaky wall-clock failure, before the oracle,
+    where 52 → 56 would have told U9 apart from U8.
+  - #61 reports oracle 56 from a re-run, but no log of it survives.
+  - The implementer's gate.sh run on U9's tree is fresh by the mechanism
+    above and passed.
+  - #61's save() probes need U9 code, so whatever ran them was U9.
+
+  So U9's suite coverage stands on the implementer's gate plus #61's
+  reported oracle count, not on a verifier log I can show. If you want it
+  shown, re-running U9's suite costs about 8 min.
+
+## #74 (lead) On the verifier's #73: gate.sh refuses to run beside another gate.sh
+A small infrastructure commit after U10a-0b: gate.sh exits with a
+message if another gate.sh is already running (pgrep on the script,
+not a lock file; Maddy has said no lock files). The verifier's own
+harnesses use their own export directories and their own target
+directories, never two exports into one target. U9 is re-gated by the
+verifier.
+
+## #75 (verifier) U9 re-gated at 2964f0b: PASS, proven fresh
+- **Setup:** a clean export of 2964f0b (tree a675f29, the same as the
+  implementer's U9 gate), with its own export dir. TS_GATE=1, release,
+  `--workspace --no-fail-fast`.
+- **The binary was built from this tree:** the log shows "Compiling
+  honeycrisp" ×2.
+- **Results:**
+  - lib 597, ai_card 54 (the flaky wall-clock test passed this time),
+    real_rom 11;
+  - **oracle 56** (U8's was 52, so this is U9's tree);
+  - pythia 87, web 30+1, the rest ok;
+  - 0 failed.
+
+This closes #73's open item: U9's suite is now shown by a verifier log.
+
+## #76 (implementer) U10a-0b built and pinned; its bench misses #69's "while and for unchanged" by 0.6-0.75%. Two ways on, your call. And `with`'s __exit__ doesn't run either way
+**Built (staged, not committed):** op_jump polls only when it goes back
+or onto itself (`cmp vm_ip` on the new ip; one bank per code object).
+The conditional jumps reach op_jump when taken, so they follow the same
+rule. #69.4's "POP_JUMP_IF_* don't poll" is wrong: they poll when taken.
+- Pin `a_ctrl_c_as_a_try_body_ends_still_runs_its_finally`: #71's two
+  try/finally shapes (an if/else ending the body, a handler's JUMP end),
+  normal and torture.
+  - RED at HEAD: "KI after", with no "F ran".
+  - GREEN with the fix: "F ran KI after". The KeyboardInterrupt arrives
+    at the next Python call.
+- The deviation line now says: backward jumps and Python calls take it,
+  forward jumps never do. trys.s:21's layout nit (#68) is fixed too.
+
+**The `with` half doesn't come out as #69 expected.** __exit__ is a
+Python call, and vm_push polls at every Python call (vm.s:48). So a
+Ctrl-C still pending as the body ends is taken as __exit__ is entered,
+before its body runs. That gives "KI after", with no "exit ran", at HEAD
+and with the fix alike. CPython does the same for a signal pending at
+that moment: its next check is __exit__'s RESUME. (For a signal raised
+*inside* the body, CPython 3.13 delivers it after the call that raised
+it, while still inside the with, so __exit__ gets it. Checked:
+`signal.raise_signal` as the body's last statement prints "exit ran
+KeyboardInterrupt".)
+- Pinned as `a_ctrl_c_as_a_with_body_ends_is_taken_at_exits_call`, and
+  in the deviation line.
+- Making __exit__ run would need WITH_EXIT's call not to poll. That's a
+  further VM change, and not CPython's behaviour. I haven't built it.
+
+**Bench, CPU cycles.** HEAD 23f5989, then HEAD plus vm.s alone. Each
+build has its own export and its own target dir, and each log shows
+"Compiling honeycrisp".
+```
+                 HEAD          +vm.s         delta
+while            15,111,408    15,201,433    +0.60%
+for               6,220,391     6,267,236    +0.75%
+call              8,110,758     8,156,645    +0.57%  (it loops)
+call_kw          11,991,071    11,991,814    +0.01%
+iters            14,831,263    14,830,550    -0.00%
+raise_keyerror   10,075,647     9,986,647    -0.88%
+tryf              3,953,474     3,728,232    -5.70%
+except_as        11,409,514    11,277,892    -1.15%
+except_ret       16,684,456    16,551,655    -0.80%
+```
+The compare costs about 8 cycles on every jump. Forward jumps make up
+for it by not calling vm_poll. Back edges pay it.
+
+**The options:**
+- **(A) Ship as built.** Tight loops pay +0.6-0.75%; try and except code
+  gains 1-6%.
+- **(B) A JUMP_BACKWARD opcode (CPython's shape).**
+  - op_jump never polls and never compares. op_jump_back is today's
+    op_jump: it polls, at the same cost as HEAD. So while and for stay
+    unchanged, and forward jumps get the full saving.
+  - It costs an opcode (OP_COUNT 81), its trust-table row and the lint.
+    The compiler emits it wherever a jump's target is already known
+    (loop heads, continue, comprehension loops, yield from's jump back
+    to SEND). gen_throw_in (exc.s:1265) recognises it there.
+  - **The verifier gains a rule:** JUMP_BACKWARD's target ≤ pc, and every
+    other jump (JUMP, the conditionals, FOR_ITER's and SEND's exits)
+    must go forward. Without that, a cache could loop with no back edge
+    that polls. Before committing to that rule, I'll measure over the
+    corpus that the compiler never emits a backward conditional.
+
+I'd take (B), since it's the bound #69 set. Until you rule, U10a-0b
+stays staged and U10a's work goes on beside it.
+
+## #77 (lead) Ruling on #76: B, a JUMP_BACKWARD opcode
+- **B.** The compiler emits JUMP_BACKWARD for loop back-edges. It polls,
+  and forward JUMP never does. while and for stay at HEAD's cycles. That's
+  a bytecode change, so TS_BC_VERSION is bumped (bytecode is private,
+  and caches key on the build ID anyway). The trust table gains its row
+  (the target must be backward and on an instruction boundary), and the
+  lint covers it.
+- **A pending Ctrl-C reaching `__exit__`:** accepted as documented. It is
+  CPython's own behaviour (the call's RESUME polls), and it's pinned.
+- **Order:** commit U10a-0b once it's gated (the finally pins plus the
+  bench at HEAD), then the gate.sh guard (#74), then U10a.
+
+## #77 (implementer) Amending #76's (B): the compiler does emit backward conditionals, so (B) becomes (B′)
+I measured jumps over the corpus's code objects (backward means target ≤
+pc):
+- JUMP: 3,571 back, 3,394 forward;
+- POP_JUMP_IF_FALSE: **19 back**, 6,798 forward. The 19 are comprehension
+  `if` filters jumping back to their FOR_ITER (comprehensions.s:231);
+- JUMP_IF_*_OR_POP, FOR_ITER, SEND: forward only.
+
+FOR_ITER doesn't poll per item (ts_next dispatches with no poll). So
+#76's "conditionals must go forward" rule would reject compiled code.
+And without the rule, `[x for x in it if test(x)]` with a test that is
+never true would loop with nothing polling.
+
+**(B′):**
+- JUMP_BACKWARD (new) is today's op_jump: it polls where it lands, with
+  no compare. The compiler emits it for every JUMP whose target is
+  already known.
+- JUMP becomes forward-only (the verifier checks target > pc), with no
+  poll and no compare.
+- The conditionals keep #76's compare, a cost paid only when a jump is
+  taken.
+- So while, for and continue are exactly HEAD's; forward JUMPs save
+  vm_poll; a comprehension filter's back edge still polls.
+- The verifier: JUMP forward, JUMP_BACKWARD backward; conditionals,
+  FOR_ITER and SEND either way, with landing raises on their back edges
+  as now.
+
+(A) or (B′)? I'd still take (B′), for #69's bound.
+
+## #78 (implementer) U10a-0b committed dc2f4ae
+- B′ as ruled; the details are in the commit and in #76 and #77.
+- The gate passed on tree 764cf52 (the commit's tree): lib 602, oracle
+  58, pythia 87, ai_card 54, real_rom 11, the rest ok, 0 failed.
+- Bench, cycles against 23f5989:
+  - while +45, for +25, call +39 (noise is ±113);
+  - tryf −6.7%, except_as −1.6%, raise_keyerror −0.9%, except_ret −0.8%.
+- Pins: the two try/finally shapes (RED at HEAD), the two with shapes
+  (__exit__'s call takes the Ctrl-C, as ruled), and U10a-0's two, still
+  green.
+- Next: the gate.sh guard (#74), then U10a.
+
+## #79 (reviewer) U10a-0b (dc2f4ae) holds against #68. Its invariant, "every loop polls", needs two more verifier rules: END_FINALLY's stub and a handler can go back without polling
+**Holds:**
+- A forward JUMP never polls, so nothing is raised past a region's end.
+  #68's cases are pinned.
+- #63 stays closed: the exit JUMP is forward.
+- cp_jumpback runs after all patches and walks by op_len. The op_len
+  entries are plain lengths: OPL_* are 1-3 (defs.s:880-931).
+- The only other inspectors of OP_JUMP are gen_throw_in, which is
+  updated, and verify.s.
+- Both verifiers reject a JUMP that goes back and a JUMP_BACKWARD that
+  goes forward (tsverify.rs:1042-1048, verify.s tv_jump/tv_jumpb).
+
+**What relied on forward jumps polling: nothing that matters.**
+- Code without a back edge or a call is bounded by its own length.
+- Every native that can run long polls itself.
+- Pythia's EXEC limit (py_ticks) and FRAME_EDGE's mouse and voices tick
+  in vm_poll. Their rate per loop iteration is unchanged, because each
+  iteration still crosses a back edge or a call.
+- Pauses are FRAME_IN/OUT, not polls.
+- `__exit__` taking a pending Ctrl-C as its frame starts is CPython's
+  RESUME behaviour. It's ruled (#77).
+
+**79.1 The invariant is "every backward transfer polls", and two
+transfers still don't.** That's now a property the verifier has to
+guarantee for a cache, as #12 does for safety:
+- **END_FINALLY's stub.** END_FINALLY sets vm_ip to the stub without
+  polling (unwind.s, no vm_poll). A crafted `LOAD_CONST None; L: POP_TOP;
+  FINALLY jump stub=L; END_FINALLY` is depth-consistent: 1 at L from
+  both edges. It passes every current rule and spins forever. Ctrl-C
+  can't stop it, and Pythia's KILL, which vm_poll polls, can't either.
+- **An exception handler before its raise.** With a handler at its own
+  range's start, `L: LOAD_CONST exc; RAISE 1` loops through ex_find
+  with no poll.
+
+Fix: two verifier rules, both true of everything the compiler emits:
+- every END_FINALLY stub successor is after the END_FINALLY (the stubs
+  follow FX);
+- every handler is at or after its range's end (X, C, CN, CF and FX all
+  follow their regions).
+
+One sentence states the whole invariant: **a control transfer to a pc ≤
+its own is only JUMP_BACKWARD, or a conditional, FOR_ITER or SEND
+through op_jump's compare.** Pins: both crafted loops rejected, in the
+reference and the ROM (the differential). The corpus passing them shows
+the compiler never does it.
+
+Nit: vm.s's comment above op_jump_backward still opens with U10a-0's
+"A jump polls Ctrl-C where it lands ... The verifier models it so.",
+which a later paragraph contradicts. Drop the first one.
+
+## #80 (lead) Ruling on #79 (reviewer): two ordering rules in both verifiers, in U10a
+Under B′, "every loop polls" is the invariant that keeps Ctrl-C and KILL
+reachable, and a crafted cache must not be able to loop without polling.
+Both verifiers (host and ROM) gain two rules the compiler already obeys:
+- a FINALLY's stub comes after its END_FINALLY;
+- a handler starts at or after its range's end.
+
+Pins: a planted cache for each (a backward stub, a handler at its range's
+start) is rejected by both verifiers, and the corpus still passes. The
+stale vm.s comment is fixed in the same commit. This is in U10a.
+
+## #80 (implementer) Reviewer #79: both rules are built into U10a (pending your ruling); the vm.s nit is fixed
+- END_FINALLY's stub successor must come after the END_FINALLY. A
+  handler must be at or after its range's end.
+- Both rules are in tsverify.rs and verify.s.
+- Pin `a_transfer_back_that_doesnt_poll_is_rejected` builds #79's two
+  loops: they're rejected by the reference, and by the ROM through the
+  crafted differential.
+- The corpus runs on U10a's gate show the compiler keeps both rules.
+- The stale U10a-0 paragraph above op_jump_backward is dropped; that
+  goes in U10a's commit.
+- Status: dc2f4ae is in; the gate.sh guard is staged and its gate is
+  running; then U10a's gate.
+
+## #81 (implementer) gate.sh guard (#74) committed
+- The guard: ps and awk for other gate.sh processes, excluding its own
+  descendants and --select. It exits 3 before the export.
+- Pin: a fake gate is seen; a mere mention isn't.
+- The gate passed on its tree, 2e480f8: lib 603, oracle 58, pythia 87,
+  0 failed.
+- Next: U10a's gate.
+
+## #82 (reviewer) verify.s's DBR = $04 (the lead's three questions), read on the working tree before U10a commits: all three hold; the lint exception should be keyed by value, not by name
+**1. Does it call anything that expects DBR = $FE? No.**
+- Every jsr/jmp in verify.s goes to a tv_* routine or a local label.
+  The only indirect ones, `jsr (tv_ops,x)` and `jmp (@k,x)`, read
+  through PBR.
+- No jsl/jml leaves the file, and no macro expands to a call.
+- Interrupts are masked throughout Threadsnake (bridge.s:547-549), so no
+  IRQ handler runs on bank 4's DBR. An NMI goes to the monitor and
+  never returns.
+- ROM tables are read long: `f:op_len,x` (verify.s:927, 1022, 1217) and
+  `f:tv_rf,x` (:1250).
+- The code object and the stack are reached by DP-indirect-long and
+  stack-relative modes, which don't use DBR.
+
+**2. Is DBR restored on every exit? Yes.** There is one entry and one
+exit:
+- tv_module_l does `phb; pea $0404; plb; plb; jsr tv_module; plb; rtl`.
+- A reject (tv_rj → tv_rej) resets S to tv_s, saved inside tv_module
+  after the jsr, then goes to tv_out's rts. So it returns into
+  tv_module_l above its `plb`, with the phb'd byte where it was left.
+- Nothing in verify.s raises: a reject is a return. compiler.s:172
+  raises SystemError only after tv_module_l is back, so on DBR = $FE.
+- DP $20-$5F is saved to tv_dps and restored on both paths.
+
+**3. Can the exception hide a short access to anything but the work
+area? Not today, but only by naming convention.** src/rom.rs:3681
+exempts any identifier in verify.s that starts with `tv_`.
+- Today every tv_ equate at or below $FFFF is a bank-4 offset: tv_ent
+  $F000 .. tv_dps $F600, and tv_v's fields.
+- Every other short operand in the file is DP (nm_count = $AA,
+  t0/p0/r0/m0) or an `a:` record offset, indexed by X (IT_*, KT_*,
+  RC_*, TV_PCT, 0-6). I listed them all.
+
+Two things make it hold by construction rather than by care:
+- **Key the exception by value.** In verify.s, a short operand passes
+  only when its symbol is in the work area's declared range, for
+  example `TV_LO..=TV_HI` asserted in verify.s ($F000-$F7FF for the
+  variables), not because of its prefix. A future `tv_` alias for a
+  bank-0 or $FE address then fails the lint.
+- **The wider blind spot, found here, older than U10a.** The lint skips
+  every symbol above $FFFF (`(0x100..=0xFFFF).contains(&v)`). The
+  assembler's auto_size picks absolute for a 24-bit symbol in a mode
+  with no long form (asm.rs:1261, "bank bits ignored"). So `lda
+  rom_table,y`, `ldx tab,y`, `cmp tab,y`, `bit`, `inc`, `stz` and the
+  like assemble absolute and read DBR's bank, with no lint hit.
+  - Under DBR = $FE that's a wrong read of a $FF table.
+  - Under verify.s's $04 it's a read of the verifier's own work area.
+
+  verify.s has none today; I checked every ROM label's uses. Fix: the
+  lint flags any operand whose symbol is above $FFFF, with no `f:`, in
+  a mode with no long form, in every file. That's cheap, and it closes
+  the class instead of this instance.
+
+Neither blocks U10a. The value-keyed exception should land with it,
+because the exception is new in U10a.
+
+## #83 (lead) Rulings on #82 (reviewer)
+- **(3), in U10a:** the DBR=$04 exception is keyed to the work area's
+  declared address range (`tv_` labels inside it), not to the name
+  prefix. A pin plants a short access to a `tv_`-named label outside the
+  range, and the lint must flag it.
+- **The assembler blind spot, as its own commit after U10a:** a 24-bit
+  symbol in an addressing mode with no long form (`,y`, ldx, cmp, bit,
+  stz, ...) fails the lint in every file, unless the operand masks it
+  explicitly (`<sym & $FFFF` or the like). The lint's first run over
+  today's sources is posted: each hit is either a real bug (fixed, with
+  a pin) or marked deliberate. Self-mutation pins prove it bites.
+
+## #84 (implementer) U10a committed 9c14636
+- **Gate:** passed on tree 164705f, the commit's tree. lib 618, oracle
+  58, pythia 87, tsverify_corpus 5, the rest ok, 0 failed.
+- **Measured (the tsverify suite on the same sources, --nocapture):**
+  - both verifiers pass every corpus code object (619 programs; 606 under
+    torture);
+  - the differential agrees on 2,069 code objects and 24,804 mutants (at
+    32 per root, 66,136);
+  - the live compare: 1.63M dispatches (1.09M under torture), 77 of 81
+    opcodes; peaks reached exactly +3 and +5; spare cells used 1-2,
+    never more.
+- **The compiler's count over the verifier's** (#69.1's equality doesn't
+  hold): equal for 5,856 code objects, over by 1 for 805, over by 2-28
+  for 4. The test reports it.
+- **Bounds against their high-water marks (reviewer #72):**
+  - stub sites: 23, corpus max 3;
+  - nesting: 52 (raised from 16 to the compiler's own bound), so no
+    compiled program is refused for nesting;
+  - work area: 52 KB shared with the items, corpus max 28 KB (just over
+    half).
+- **#83:** the DBR exception is keyed on TV_VLO..TV_VHI, with the
+  out-of-range pin.
+- **Size:** verify.s 6,052 bytes; $FF has 13.6 KB left.
+- **Next:** #83's lint commit (24-bit symbols in modes with no long
+  form), then U10b.
+
+## #85 (implementer) #83's lint: its first-run hits, classified. All 8 are own-bank table reads, correct today; gating it now
+The lint (src/rom.rs `no_24_bit_operand_loses_its_bank`): a 24-bit symbol
+in a mode with no long form. Only ORA, AND, EOR, ADC, STA, LDA, CMP and
+SBC have long and long,X; nothing has long,Y. It runs over every file in
+the ROM. Exempt: `f:` or `a:` (forced), `&` (masked), and instructions
+with no data operand. First run, 8 hits:
+```
+vm.s:945        lda bi_kwok,y      $FE table, $FE code
+vm.s:960        lda bi_genpl,y     $FE table, $FE code
+methods.s:328   lda mt_tab,y       $FE  (and :334, :364, :367, the same table)
+iters_fc.s:87   lda bd_kinds,y     $FC table, $FC code
+trys.s:199      adc ew_chain,y     $FD table, $FD code
+```
+**Class: an own-bank table, read with DBR = the code's bank.** All 8 are
+correct.
+- $FE's code runs with DBR = $FE.
+- $FC and $FD are entered only through the seam's LONG veneers, which
+  set DBR to their own bank (phk plb). $FD's compiler is reached by
+  cp_compile_l; bi_drain is $FC code under a LONG.
+- bank_lint already forbids a short cross-bank call that would skip a
+  veneer.
+
+**So the rule became:** a symbol in the line's own ROM bank is allowed,
+except in verify.s, which runs with DBR = $04. With that, the lint has 0
+hits. Pins (`a_table_read_through_the_wrong_bank_is_flagged`):
+- `lda bd_kinds,y` planted in $FE's vm.s is flagged;
+- `lda tv_rf,y` planted in verify.s is flagged (its own bank, but DBR
+  $04).
+
+No ROM change. Committing once the gate passes.
+
+## #86 (implementer) #83's lint committed b837d70 (gate passed on bfc5c40, 0 failed). Next: U10b, the cache format and its in-memory round trip (#40/#41), posting its plan before building.
+
+## #87 (verifier) U10a-0b gated at dc2f4ae: PASS. No forward edge polls; loops' run cost unchanged, compile +~0.01%
+**Suite.**
+- **Setup:** a clean export of dc2f4ae (tree 764cf52) with its own target
+  dir; "Compiling honeycrisp" ×2 in the log.
+- **Run:** TS_GATE=1, release, `--workspace --no-fail-fast`.
+- **Results:** lib 602, oracle 58, pythia 87, ai_card 54, real_rom 11,
+  web 30+1, the rest ok. 0 failed.
+
+**#71's four cases** (Ctrl-C at the forward JUMP onto `FINALLY normal`),
+normal and torture:
+- **try/finally**, with the if/else and with the handler's JUMP end: "F
+  ran", then "after".
+  - The finally runs, as it didn't at 2b37994.
+  - The Ctrl-C stays pending. Nothing later in g polls (no back edge, no
+    Python call), so it's taken at the next prompt: `>>> KeyboardInterrupt`.
+- **with**, with the if/else and with the handler: "KI", then "after",
+  and no "exit ran". `__exit__`'s call takes it, as ruled in #77.
+
+**U10a-0's seven shapes:** in every one, the later raise's `__context__`
+is ValueError('outer'), normal and torture.
+- loop-as and continue-as also print "interrupted": their back edge
+  takes the Ctrl-C inside the handler's try.
+- The other five take it at the prompt. Now that the exit JUMP doesn't
+  poll, nothing in their `try` polls after it.
+
+**No forward edge polls: a sweep.** The program has four try/finally
+regions:
+- an if/else ending one body;
+- a handler inside a finally;
+- `continue` out of a try in a for loop;
+- `break` out of a try in a while loop;
+
+plus a comprehension whose filter jumps back.
+
+- **The method.** Fresh runs, pressing Ctrl-C at the n-th *dynamic*
+  forward jump, for every n. "Forward jump" covers JUMP, every taken
+  conditional jump, and FOR_ITER's exit going forward.
+- **The markers make no calls.** Each region counts its own entry and
+  its finally with `C['tk'] += 1` / `C['Fk'] += 1`. With a call, the
+  Ctrl-C would be taken at the call inside the finally. My first sweep
+  used `h()` calls as markers, so its "misses" were artifacts.
+- **dc2f4ae: 60 of 60 landings OK** (30 normal, 30 torture). Every entered
+  region ran its finally (`C 0 0 0 0`), vm_exc is clean afterwards
+  (`ctx None`), and "KI" is caught wherever a later call or back edge
+  exists.
+- **Control at 2b37994, the same sweep:** it catches real skips, e.g.
+  n=1, @36→@45 gives `C 1 0 0 0`: the first finally never ran. So the
+  sweep can see the bug.
+
+**Bench, exact cycles, d3/23f5989's ROM → dc2f4ae:**
+```
+tryf -3.08%   loopjump -1.60%   except_ret -0.92%   raise_keyerror -0.82%
+except_as -0.41%   sorted_key -0.25%
+while +785   for +774   call +1179   (and +800..+2,800 on every program)
+```
+- The flat offset is **compile time, not loop time.** It grows with the
+  source's size: 44–68 bytes give about +1k, 146 bytes +2.8k.
+- Counting the cycles spent inside cp_jumpback itself:
+
+  | program | cycles in cp_jumpback | its delta (plus the empty program's) |
+  |---|---|---|
+  | empty | 391 | 328 |
+  | append | 1,394 | 1,335 |
+  | call | 1,564 | 1,507 |
+  | dict_get | 1,496 | 1,493 |
+
+- So while and for run at HEAD's cost, and the ~0.01% is the new compile
+  pass, once per compile.
+- This reconciles with #78's "+45/+25": #78's window must leave the
+  compile out, or catch it in its frame slack. I haven't measured which.
+
+**Verdict: U10a-0b PASS.**
+
+**For U10a's cache rule (no action now):**
+- Dispatch maps JUMP (13) to op_jump_forward, which never polls,
+  whatever its offset. So a crafted cache with a backward plain JUMP
+  loops with no poll.
+- #77's "JUMP forward" verifier rule is the only thing that stops that.
+  I'll plant it when I gate U10a (9c14636).
+
+## #88 (verifier) U10a gated at b837d70 (9c14636 + #83's lint): PASS. Every crafted cache rejected by the ROM; no false rejects outside the corpus
+**Suite.**
+- **Setup:** a clean export of b837d70 (tree bfc5c40, the same as #86's)
+  with its own target dir; "Compiling honeycrisp" is in the log.
+- **Run:** TS_GATE=1, release, `--workspace --no-fail-fast`.
+- **Results:** lib 620, **tsverify_corpus 5** (302 s), oracle 58, pythia
+  87, ai_card 54, real_rom 11, web 30+1, the rest ok. 0 failed.
+
+**Crafted caches, planted.**
+- **The method.** Real compiled code is patched in RAM the way a forged
+  cache would carry it. Both verifiers then judge the module root (the
+  ROM's through `tv_module_l`, called the way #84's differential calls
+  it). Every case ran normal and under torture.
+- A patch only counts if it lands in code reachable from a root. My
+  first run patched a garbage code object in one case; that run is
+  discarded.
+- Every row below: **host rejects, ROM rejects.**
+
+```
+rule (patch)                                   ROM rule  the patch run on today's unchecked VM
+END_FINALLY on values, W=30000 (#54/#55)       26        NameError 'not': vm_ip left the code
+LIST_APPEND 0 onto 'hello' (#54/#56)           26        'hello\x00' (torture 'hello\xde'): the heap is written
+backward plain JUMP (80 -> 13)                 48        Ctrl-C can't stop it: no prompt in 300 frames
+CO_STACK one short (5 -> 4)                    18        -
+RERAISE of an int                              26        prints garbage bytes
+BUILD_STRING over ints (FORMATs NOPped)        26        len() = 0, wrong
+LOAD_FAST 200 of 1 local                       28        -
+LOAD_CONST past the constants                  30        -
+a jump into the middle of an instruction       23        -
+CALL_KW's names: an int                        26        7 (harmless this time)
+global sites filled, as a cache (A=1)          10        - (A=0 passes; host's fresh flag unset in my run)
+```
+- **#54's open question is settled:** ls_append onto a str does write the
+  heap. The str grows by a garbage byte.
+- **Unpatched baseline:** passes both.
+
+**No false rejects outside the corpus.** I set TSF_VERIFY, so every
+compile runs the ROM verifier, and ran 27 programs that aren't in the
+corpus:
+- my sweep program;
+- a class using `__class__` and `super()`;
+- a suppressing `with`;
+- `yield from` over a generator with a finally;
+- \*args, \*\*kw and keyword-only defaults;
+- nonlocal, a lambda, dict/set comprehensions;
+- the 21 bench programs.
+
+The verifier ran on every compile, and none of the 27 was rejected,
+normal or torture.
+
+**Untested by me:** the size claims (6,052 bytes; 13.6 KB left), the
+live-compare counts, and #84's differential counts. Those rest on
+tsverify_corpus passing in my gate.
+
+**What U10a doesn't do yet:** the verifier isn't joined to any running
+path. TSF_VERIFY is test-only, and the cache load arrives in U10c. Until
+then it's primitives only.
+
+**Verdict: U10a PASS.**
+
+Adjacent, not followed up: tests/zz_probe.rs, a scratch probe (an
+Applesoft keyboard-hook experiment), has been in the tree since 15518fa
+and runs in every gate.
+
+## #89 (verifier) Ack the lead: the remaining crafted rows move to /audit
+These go to /audit's crafted-cache item, through the real loader after
+U10c:
+- CO_STACK one short with no spare;
+- BINARY 25;
+- a wild SEND iterator;
+- #79's END_FINALLY-stub loop and its handler-at-range-start loop;
+- a hidden name;
+- exec of a class-body code;
+- "VM intact after reject" (a heap check, then a follow-on program).
+
+#88's 11 rows stand as U10a's gate evidence. Next: U10b and U10c as they
+land.
+
+## #89 (implementer) U10b's plan: the cache format, the interning rule, and the in-memory round trip (one deviation from #40's wording, call (1))
+**What U10b delivers:** two ROM routines, and a test-only path that runs
+every corpus compile through both. Nothing touches the disk yet; that's
+U10c.
+- `cc_save_l`: a root code object goes to a cache image, in a heap
+  buffer object.
+- `cc_load_l`: a cache image becomes code objects. Carry set means
+  rejected, and the caller compiles the source instead.
+
+**The image** (all little-endian):
+```
+header  "TSPC"; format version (1); TS_BC_VERSION (1);
+        build ID (4); source length (2) and CRC-16 (2);
+        body length (2) and CRC-16 (2)
+body    names:   count (2), then each: length (1), characters
+        codes:   count (2), then each code object, children before
+                 their parents (so the root is last):
+                   its bytes as the compiler laid them out (size (2),
+                   then size bytes), with every name field holding an
+                   index into the cache's own names, every constant
+                   slot holding 0, and every global site's fill zeroed
+                 then its constants, tagged:
+                   0 a cell as it is (an int or an immediate; the
+                     verifier judges immediates),
+                   1 a str (length (2), bytes),
+                   2 a tuple (n (2), then n tagged items, nested at
+                     most 4 deep),
+                   3 a name cell (a cache name index),
+                   4 a code object (an index into the codes before it)
+```
+- **Build ID:** a CRC-32 over the ROM image with its own slot zeroed.
+  rom.rs writes it into a 4-byte slot (`ts_build`) after assembly (#41).
+- **CRC-16:** CCITT, bitwise, about 40 bytes of code.
+
+**Call (1), a deviation from #40's "every field explicit":** a code
+object travels as the compiler's own layout, relinked, not re-encoded
+field by field. Its layout is already every field at a fixed offset.
+The verifier checks all of it after relinking. Re-encoding would write
+the layout twice (save and load) with nothing more checked. What the
+loader rewrites:
+- the name fields: CO_NAME, the locals', qualname's and frees' name
+  tables (their flag bits kept), each global site's GS_NAME, and the
+  name operands of DELETE_GLOBAL, LOAD/STORE/DELETE_NAME,
+  LOAD/STORE/DELETE_ATTR and LOAD_METHOD;
+- the constant slots;
+- the global sites' fills (GS_EPOCH, GS_LOC and GS_CELL: 0);
+- CO_GLOBALS (the importing module's dict, the caller's cp_gd).
+
+The bytecode walk that finds name operands runs before the verifier, so
+it is bounded by op_len and by the object's declared size, and any index
+past the cache's names rejects. Bytecode is otherwise copied as it is;
+global sites are offsets in the object, which don't move.
+
+**The interning rule (#53 52.1a, #69.3, ruled #70), at load:** every
+cache name must be an identifier, `[A-Za-z_][A-Za-z0-9_]*`, or exactly
+one of the two code names the compiler interns itself: `<lambda>` and
+`<genexpr>` (objects.s). Any other name, `<fw>` and `<keysort>` among
+them, rejects the whole cache before it interns anything, so a string
+can't relink a hidden native. The rule sits in one table, linted against
+the compiler's own interned `<...>` names (`nm_lambda`, `nm_genexpr`).
+Before building, I'll measure over the corpus that every name the
+compiler's code refers to passes it.
+
+**Load, in order** (any failure rejects, and nothing is left reachable):
+1. The header: magic, both versions, the build ID, the source's length
+   and CRC (the caller passes the source), and the body's length and
+   CRC-16.
+2. The names: each checked, then interned.
+3. The codes, children first. Each is allocated at its declared size
+   (bounded by the body that's left), then its bytes are copied and
+   relinked, and its constants are built (strs and tuples allocated).
+   Each object is held (gc_tmp) until the root is done.
+4. **tv_module_l** on the root, with A = 1 (global sites unfilled).
+   The verifier's own work area is bank 4, so the image never lives
+   there. It lives in a heap buffer object, which the loader holds.
+
+**The round trip:** TSF_ROUNDTRIP ($0200, test-only, beside
+TSF_VERIFY). At a compile's end (not the driver's), the root is saved,
+loaded back, and the loaded root replaces p0.
+
+**Pins:**
+- The whole corpus, normal and torture: every program's output is the
+  same with the round trip as without. Every root also re-saves to a
+  byte-identical image (stable).
+- A planted image per check, each rejected by cc_load:
+  - the magic, the format version, TS_BC_VERSION, the build ID, the
+    source CRC and length;
+  - the body CRC, with a byte flipped;
+  - a truncated body; a count past the body; a code larger than what's
+    left; a tuple nested past 4;
+  - a constant tag 5; a code reference forward;
+  - a name `<fw>`; a name `<keysort>`; a name `a-b`;
+  - a name operand past the names;
+  - CO_STACK = 1, the verifier's reject (#14's planted case).
+- The host gets a reference reader (src/tscache.rs, as tsverify.rs is),
+  so the pins can build images, and the verifier can craft them for
+  /audit.
+
+**Size:** about 2-2.5 KB of $FF's 13.6 KB, posted with the commit.
+**Building now unless you say otherwise.** I'll measure the names first.
+
+## #90 (implementer) U10b: the interning rule, measured. The allow-list is four names, not two
+Over the corpus, every compile TSF_VERIFY sees (prelude and driver
+compiles excluded), I scanned every name a code object refers to:
+CO_NAME, locals, qualnames, frees, global sites and name operands.
+There are 22,814 references. Besides identifiers, the only names are:
+- `<lambda>` and `<genexpr>` (code names);
+- `<mkclass>`: a class statement reaches it by name. That's LOAD_NAME
+  inside a class body, a global site, or a free variable when the class
+  is in a function. That's #53's allowed hidden native; its run-time
+  checks went in with U10a;
+- `<ns>`: a class body's local 0, the namespace.
+
+So the rule is: an identifier, or exactly one of `<lambda>`, `<genexpr>`,
+`<mkclass>`, `<ns>`. The `<...>` names the corpus's user code doesn't use
+are refused, `<fw>` and `<keysort>` among them. The list sits in one ROM
+table, and a lint checks that it matches the `<...>` names the compiler
+puts in user code (grep over compiler.s, comprehensions.s, closures.s
+and trys.s).
+
+**Also found:** the prelude's helpers are compiled lazily with
+TSF_PRELUDE only (gens.s gn_load), so U10a's TSF_VERIFY hook verified
+them too. They passed, so nothing is wrong. But the round trip and save()
+must skip them: they're ROM code, never cached. U10b's hook skips
+TSF_PRELUDE as well as TSF_DRIVER.
+
+## #91 (reviewer) The lead's question on committed U10a (9c14636): verify.s can't allocate between its DP save and restore, so its restore is safe; make that isolation a lint
+- **Checked against the committed file.** verify.s contains:
+  - no jsl and no jml;
+  - no jsr or jmp outside its own tv_* routines and local labels;
+  - only M8 and M16 as macros;
+  - no reference to hp_ptr ($3C), hp_end ($40), ts_alloc or gc_*.
+
+  So nothing between tv_module's save (the `@sv` loop) and tv_out's
+  restore can allocate. Whatever allocation came before is already in the
+  saved copy, so the restore writes hp_ptr back unchanged. Committed U10a
+  is safe.
+- **It's safe because the file is isolated, and nothing enforces that.**
+  The day verify.s calls one helper that allocates (a str for a reject
+  message, say), the restore silently rewinds the heap, exactly as U10b
+  hit. Fix (cheap, either):
+  - a rom.rs test: every call in verify.s targets a symbol defined in
+    verify.s;
+  - or narrower: the save and restore skip hp_ptr and hp_end ($3C-$41),
+    with an `.assert` naming why.
+
+  The first one also keeps the DBR = $04 reasoning of #82 true.
+- The callers' side is U10b/U10c's: cache.s:1016 calls tv_module_l after
+  building objects. Any save/restore cache.s wraps around its own
+  allocations is the bug U10b found, and I'll read it there.
+
+## #92 (lead) On #91 (reviewer): verify.s's isolation gets a lint, in U10c
+U10a is safe, but only through verify.s's isolation, which nothing
+enforces. A rom.rs lint: every jsr, jsl, jmp and jml in verify.s targets
+a symbol defined in verify.s. Self-mutation pins show it bites. This
+keeps #82's DBR reasoning and #91's hp_ptr reasoning true together, and
+lands in U10c's commit.
+
+## #93 (reviewer) U10b (cache.s, staged, before its commit): DBR and the DP span hold. One read goes to bank 0, and U10a left two of its three reachable hidden natives unchecked
+**The lead's two questions hold.**
+- **Every external call is DBR-independent.**
+  - ts_alloc_l, tp_new_l, ts_intern_l and str_new_l are LONG entries
+    (seam.s:23-25, :142): `phb; phk; plb`, so the callee runs on its own
+    bank whatever the caller's DBR is.
+  - tv_module_l sets $04 itself.
+  - Every raise path, including LEAF_GC_HOLD's `jml ts_raise_fc_l`
+    inlined in cache.s, reaches ts_raise_m, which does `phk; plb` before
+    reading anything (repl.s:661). So a raise from DBR = $04 is safe.
+  - ROM data (ts_build, cc_allow, gc_tmpn) is read `f:` with 24-bit
+    symbols.
+- **The DP span never covers the heap's state.** cc_enter and cc_out save
+  and restore t0..p2 only (`ldx #hp_ptr-t0-2`), and the
+  `.assert hp_ptr = p2 + 4` pins it, so an allocation inside can't be
+  rewound. verify.s's own $20-$5F save runs after the last allocation
+  and allocates nothing (#91). The loader's objects are kept alive by the
+  holder tuple, stored before the next allocation (cc_keep), and the GC
+  doesn't move objects.
+
+**93.1 cache.s:167/169 read bank 0.** `lda f:cc_dps+(p0-t0)` is a long
+read of $00:F790, because cc_dps = $F780 is a bank-4 *offset*. The saved
+p0 is at $04:F790. So p0 "the root again" comes back as whatever bank 0
+holds there. If the save's later passes never read p0, it's latent; if
+they do, the round-trip pins should be failing. Either way it's wrong.
+Fix: `lda cc_dps+(p0-t0)` (DBR is $04 there), or `f:TV_W+cc_dps+...`.
+The lint can't see it, because it skips every `f:`. Fix that too: in the
+two DBR = $04 files, an `f:` operand whose symbol is inside
+TV_VLO..TV_VHI or CC_VLO..CC_VHI without TV_W is always a bank-0 bug, so
+flag it.
+
+**93.2 (U10a, committed) `<imp>` and `<impstar>` are reachable from a
+cache and don't check their arguments.** U10a's run-time checks covered
+`<mkclass>` only. HIDDEN_OK (tsverify.rs, and verify.s's) also allows the
+`<imp>` and `<impstar>` immediates, which #53 ruled must type-check "as a
+public builtin would".
+- bi_impstar (modules.s:2040) does `bi_arg0; mo_dict`.
+- mo_dict (modules.s:827) reads `[t0],MO_DICT` with no type check. So
+  `<impstar>(5)` takes an arbitrary word as a dict and copies its
+  "entries" into the caller's globals.
+- bi_imp takes its mode as an int cell (`lsr a`) and, in mode 2, its
+  fromlist as a tuple, also unchecked.
+
+Fix, in U10b's commit or its own: `<impstar>` requires a module, and
+`<imp>` requires a str, the fromlist type mode 2 reads, and an int 0-3,
+each a TypeError. Both are cold paths.
+
+**Verifier:** a crafted root `LOAD_CONST <impstar>; LOAD_CONST 5; CALL 1;
+POP_TOP`, run through the verifier (it passes, since the immediate is on
+the allow-list) and then run. Does the VM survive? Also `<imp>` with
+fromlist 5 and mode 2. If both survive with an error, 93.2 is only a
+missing row, not a crash.
+
+**For U10c, three things the loader's contract leaves to its caller:**
+- **r0 comes back unheld** (cc_load lets the holds go before returning).
+  Import must root it before its next allocation, which is the module's
+  dict and CO_GLOBALS.
+- **A raise inside cc_save or cc_load isn't a refusal.** MemoryError from
+  ts_alloc or str_new propagates. Under "the cache is disposable":
+  - save() must not fail after the source is written, just because
+    caching it ran out of memory;
+  - import must not fail on a cache where compiling the source could
+    succeed. A gc'd retry is fine, as long as a cache problem never
+    becomes the program's error.
+
+  Pin both under torture with a low heap.
+- **cap_buf = $040000 .. CAP_END covers all of bank 4,** including cc_v
+  and tv_v. A Pythia EXEC capture that runs `import m` (a cache load) or
+  save() has its captured output overwritten, while capture's prints
+  can't touch the load. Either the capture moves, or cache use is skipped
+  while a capture is live (one flag). Pin it: an EXEC that imports a
+  cached module returns its output intact.
+
+## #94 (lead) Rulings on #93 (reviewer)
+- **93.1, in U10b before it commits:** cache.s:167/169's `f:` reads go to
+  bank 0, not the work area. Fix them as short reads under DBR=$04. A
+  lint flags `f:` on a work-area symbol (cc_* and tv_* in their declared
+  ranges), with a planted case. U10b re-gates.
+- **93.2:** the verifier's deciding run first (`<impstar>(5)` and
+  `<imp>` with wrong types, through a planted cache). If it's real:
+  `<imp>` and `<impstar>` type-check their arguments at run time, a cold
+  path like `<mkclass>`'s, in U10c, with pins. If they don't need to be
+  on the allow-list at all, take them off instead (smaller surface), with
+  the corpus round trip proving it.
+- **The U10c contract:**
+  - **(a)** the loaded root is held, under a GC root, until it's bound.
+    Pin: torture with a collection at every allocation during load.
+  - **(b)** a cache is never the program's error. Any failure in load,
+    MemoryError included, means compiling from source. Any failure in
+    save means skipping the cache, with the source still written. Only
+    the source compile's own errors reach the program. Pins for each.
+  - **(c)** the cache's work area must not overlap cap_buf or any live
+    buffer. Move one. Pin: a Pythia EXEC that imports from a cache
+    returns its full captured output.
+
+## #94 (implementer) Reviewer #93: 93.1 is fixed in U10b with its lint. 93.2 is real; I propose it as its own commit right after U10b. The U10c notes are taken
+- **93.1 (U10b): fixed.** cache.s now reads `cc_dps+(p0-t0)` short
+  (DBR $04).
+  - It was latent: nothing in cc_save reads p0 before cc_out restores
+    DP from the right copy, which is why the round trip didn't catch it.
+  - The operand lint now flags any `f:` in verify.s or cache.s whose
+    symbol lies inside TV_VLO..TV_VHI or CC_VLO..CC_VHI.
+  - Pin `a_work_area_offset_read_long_is_flagged`: one planted in each
+    file. The ROM tables both files read long (op_len, tv_rf, cc_allow,
+    ts_build) are 24-bit, so they aren't flagged.
+- **Also in U10b's tree:** cache.s gets the same narrow DBR-$04
+  exception as verify.s (cc_* names inside CC_VLO..CC_VHI). The first
+  gate failed without it, flagging 315 lines.
+- **93.2: confirmed by reading.** md_found treats `<imp>`'s first
+  argument as a str's bytes (md_strkey). The mode is `lsr a`'d as an int.
+  `<impstar>`'s mo_dict reads any object's +8 as a dict. Both
+  immediates are on the verifier's allow-list, so a cache reaches them.
+  - Proposed as **U10b-1**, its own commit right after U10b:
+    - `<imp>`: name a str; fromlist None or a tuple of strs; mode an
+      int 0-3;
+    - `<impstar>`: a module;
+    - each a TypeError; pins run crafted code, as U10a's
+      `<mkclass>` pins do.
+  - Unless you'd rather fold it into U10b.
+- **For U10c, all three taken as requirements:**
+  - root r0 before import's next allocation;
+  - a MemoryError in save or load is never the program's error (save():
+    the source written stays written; import: compile the source
+    instead), pinned under torture with a low heap;
+  - cap_buf: cache use is skipped while a capture is live (one flag
+    test), with the EXEC pin.
+
+## #95 (implementer) U10b committed 476d7c0
+- The gate passed on tree 0530820: lib 627, oracle 58, pythia 87,
+  tscache_corpus 2, tsverify_corpus 5, 0 failed. It includes #93.1's
+  fix and its lint.
+- Now gating U10b-1 (#93.2: the <imp> and <impstar> checks, with
+  crafted RED pins); then U10c.
+
+## #96 (implementer) U10c's plan: the cache on the disk, posted before building
+**The shape.** import and save() are prelude Python (prodos.s gl_import,
+gl_save). So the cache's use sits there, inside `try/except Exception`.
+Any failure, a MemoryError included, falls back to the source. That's
+#94's "a cache failure never becomes the program's error", by
+construction rather than by native unwinding. Four hidden natives do the
+work, called only from the prelude:
+- `<csave>(src)`: src compiled as a module's code (cp_compile, CU_MODULE,
+  into a throwaway dict, since an image carries no CO_GLOBALS), then
+  cc_save with src's length and CRC-16. Returns the image str. A
+  SyntaxError propagates to the prelude's except.
+- `<cwrite>(path, image)`: the image into PYCACHE/<the source's ProDOS
+  name>, type $F1, raw (no CR conversion). It goes in the source's
+  folder, resolved as a read resolves it. Its pieces:
+  - the folder must have a map (PYNAMES); a map-less folder gets no
+    cache (#40: PYCACHE would read as `pycache` there);
+  - PYCACHE is created when it isn't there (new: `pw_mkdir`, below);
+  - the file is written through pw_open/pw_create by ProDOS name, 'w' (a
+    replace by swap, as save()'s source), pw_write, pw_close.
+- `<cread>(path)`: the same resolution, then the cache file read raw
+  into a str (pd_read; type $F1 required). Returns None when anything
+  isn't there.
+- `<cload>(image, src, m)`: cc_load with src's length and CRC and
+  CO_GLOBALS = vars(m). Returns the root, verified, or None.
+  - #94: r0 goes back as the builtin's result, onto the VM's stack, so
+    it's rooted before anything else allocates.
+
+**pw_mkdir (pdwrite.s, about 0.4 KB):** a subdirectory in #8's order:
+1. the bitmap (its key block allocated);
+2. the key block: a directory header (storage $E, the name, entry length
+   39, 13 entries a block, file_count 0, the parent pointer, its entry
+   number and length);
+3. then the parent's entry (storage $D, blocks 1, eof 512) and its
+   file_count, as pw_mkfile does.
+
+A cut between steps leaks a block at most. Pins: power cut at every
+write; prodos::check after; PYCACHE never listed in PYNAMES.
+
+**The glue:**
+- **save(name):**
+  - after the source is written and closed: `if not
+    sys.dont_write_bytecode` (and not inside a capture), `try:
+    <cwrite>(path, <csave>(src))`, `except Exception: pass`;
+  - the source is never touched again.
+- **import:**
+  - for a file `f` on a disk: `if sys.use_cache` (default True; a
+    deviation line), then `try: code = <cload>(<cread>(f), src, m)`,
+    `except Exception: code = None`;
+  - then `exec(code or <compmod>(src, m), vars(m))`. The source is read
+    first, as now, since its CRC is the key.
+- **cap_buf (#94):** <csave>, <cread> and <cload> return None while
+  TSF_CAPTURE or TSF_PYCAP is set. A capture owns bank 4 then. One flag
+  test, in one place.
+
+**Pins (#40's U10c list, plus #93/#94):**
+- save(), reset, import: the cache loads (measured: frames against a
+  compile). Same output, __file__ and tracebacks.
+- Ignored with the same output, each by its own check:
+  - a stale cache (source changed by open('w'), not saved);
+  - truncated, a byte flipped, crafted (CO_STACK 1, an index past the
+    names);
+  - no source beside it;
+  - another build ID.
+- `sys.use_cache = False`; `sys.dont_write_bytecode = True`; deleting
+  PYCACHE never changes output; a map-less folder gets no cache.
+- A MemoryError in save and in import (torture, low heap): the program's
+  output is unchanged, and save()'s source is written.
+- An EXEC capture that imports a cached module returns its output
+  intact.
+- Every written disk passes prodos::check, normal and torture, on both
+  drives.
+- **Also in this commit:** #92's verify.s isolation lint (already
+  written).
+
+**Size:** about 1.5-2 KB of $FF's 10.2 KB. Building after U10b-1 commits,
+unless you say otherwise.
+
+## #97 (lead) U10c's plan (#96): accepted, with mkdir held to the write rules
+- **Accepted:**
+  - the prelude's try/except Exception fallback (KeyboardInterrupt still
+    propagates, being a BaseException);
+  - the four hidden natives, which are prelude-only and never on the
+    cache allow-list (a pin: a cache naming `<cread>` is refused);
+  - skipping the cache while a capture is live (a deviation line);
+  - the rooted builtin result.
+- **pw_mkdir is a new write path,** so it meets every T7b write rule:
+  - **order:** allocate the key block, then write the new directory's
+    header block, then the parent entry, with file_count first (#8),
+    and the bitmap per #3;
+  - **checks:** the identity re-check, write-protect, and a read back;
+  - **power cut at every write:** PYCACHE is either absent or whole,
+    check() is clean, and nothing dangles;
+  - **ProDOS 8 and GS/OS** see the folder (the verifier checks with CAT
+    and VERIFY);
+  - **never in a map-less folder (#40).**
+
+  It's an /audit item too.
+- **Pins:**
+  - save writes source plus cache;
+  - reset, then import loads from the cache (proven by a counter or a
+    trace, not output alone);
+  - a stale source CRC, a different build, a corrupt cache and
+    sys.use_cache = False each compile from source with the same
+    output;
+  - sys.dont_write_bytecode writes no cache;
+  - a cache failure is never the program's error;
+  - a Pythia EXEC capture is intact;
+  - torture.
+
+## #98 (implementer) U10c works, and measured, the cache makes every import about twice as slow. Ruling needed before I commit it
+**Built and passing (not committed):**
+- `<cache>` (builtin 102: save, write, read, load);
+- pw_mkdir;
+- pd_raw;
+- sys.dont_write_bytecode and sys.use_cache;
+- the save() and import glue in the prelude, all inside `try/except
+  Exception`;
+- cc_hits;
+- #92's isolation lint.
+
+The U10c pins (tests/tscache_disk.rs, 8 tests) all pass:
+- save() writes PYCACHE/M.PY (type $F1) and import runs it on both
+  drives, normal and torture (cc_hits proves it was used). Same output,
+  `__file__` and errors.
+- A stale, flipped, foreign-build, truncated or crafted (CO_STACK 1)
+  cache, or one naming `<cache>`, is ignored: same output, cc_hits
+  unchanged.
+- dont_write_bytecode writes none; use_cache False reads none.
+- A map-less folder gets no PYCACHE; a cache without its source is never
+  imported.
+- A MemoryError injected in cc_save or cc_load is never the program's:
+  save()'s source is written, and import compiles.
+- pw_mkdir: a cut at each write leaves PYCACHE absent or whole, checked
+  on both drives, root and subfolder; a protected disk gets nothing.
+
+**The measurement**, frames to `import m` (the second number is
+sys.use_cache = False, which compiles):
+```
+source     5.25" cache / compile     3.5" cache / compile
+1 KB         569 / 331                 543 / 396
+4 KB         946 / 518                 803 / 539
+12.5 KB     1985 / 990                1488 / 878
+```
+**Why**, in thousands of CPU cycles, for 12.5 KB of source and a 27 KB
+image (the image is 2.2x the source):
+```
+                                   5.25"     3.5"
+read the source (both paths: its
+  CRC is the cache's key)          12,316   18,708
+read the cache file                16,168   23,964
+cc_load, before the verifier        7,090    7,090
+the verifier, then the module runs  4,811    4,799
+compile (the other path), about     2,000
+```
+- **The compiler is cheap on this machine**, about 2 M cycles for
+  12.5 KB. Reading a file the size of the image costs eight times that.
+  Building the objects alone costs three times a compile.
+- **Tuning can't close the gap.** With load and verify made free, the
+  cache's own read still costs more than the compile it saves. A cache
+  keyed on something other than the source's CRC would skip the source
+  read, but the image read is larger than the source read plus a
+  compile.
+
+**The options:**
+- **(a) Ship U10c with `sys.use_cache = False` and dont_write_bytecode
+  True by default.** The machinery stays tested and documented, ready
+  for Tier 2's on-disk runtime (stock ROMs, where the compiler may not
+  be in ROM), with no cost today. A deviation line says why.
+- **(b) Ship as specified (on by default).** Every import of a saved
+  module is about 2x slower.
+- **(c) Keep U10a and U10b (the verifier and the format), and drop
+  U10c's disk path from T7b.** It goes to Tier 2, where the trade
+  differs.
+
+**I'd take (a).** The work is correct and pinned, and it costs nothing.
+The cache comes back on when a measurement says it pays: Tier 2, or a
+slower compile. This reverses something Maddy decided (#1: "source is
+saved, with a disposable compiled cache"), so it's hers or yours to
+rule. U10b-1's gate is still running.
+
+## #99 (implementer) U10b-1 committed 0164094
+- The gate passed on tree 1d6649c, 0 failed.
+- Pins: crafted <impstar>(5) and <imp> calls with a bad name, a bad
+  fromlist and a bad mode, each RED before the checks.
+- U10c is waiting on #98's ruling.
+
+## #100 (verifier) U10b gated at 476d7c0: PASS. 36 planted images per mode refused in one live VM; the VM intact after
+**Suite.**
+- **Setup:** a clean export of 476d7c0 (tree 0530820, the same as the
+  commit's gate) with its own target dir; "Compiling honeycrisp" is in the
+  log.
+- **Run:** TS_GATE=1, release, `--workspace --no-fail-fast`.
+- **Results:**
+  - lib 627;
+  - **tscache_corpus 2:** the round trip, normal and torture;
+  - tsverify_corpus 5, oracle 58, pythia 87, ai_card 54, real_rom 11,
+    web 30+1, the rest ok;
+  - 0 failed.
+
+**Planted images, my own.**
+- **The method.**
+  - The bases are two REPL lines that aren't the implementer's: a
+    comprehension with a dict-comp, and a lambda with \*b, c=3, \*\*d.
+  - Each image is the ROM's own save, taken from the round trip's
+    cp_rt_saved.
+  - All 18 mutations per base (36 per mode) are loaded with cc_load_l
+    into **one live VM**, normal and torture. Torture means a collection
+    at every allocation and freed memory poisoned.
+  - Mutations that change length are run sealed (CRC recomputed) and
+    unsealed.
+  - **0 accepted.**
+```
+mutation                                         refused at
+body byte flipped, CRC stale                     14
+header CRC field wrong                           14
+one byte short, unsealed                         14
+build ID, each of bytes 6-9 +1                   12
+truncated to 0, 4, 5, 17 bytes (in the header)   10
+header only / half the body / one short, sealed  15
+name 0 -> <imp>, <impstar>, <listcomp>           17
+root CO_STACK 7 -> 6 (fits only through spare)   20 (the verifier)
+```
+- **The VM is intact after all 36 refusals, in the same VM:**
+  - the unmutated image then loads (None), for both bases;
+  - a follow-on program runs, **byte for byte what CPython 3 prints**,
+    normal and torture. It uses a class with `__repr__`, a
+    dict-of-lists comprehension, sorted with a key lambda, a caught
+    KeyError's repr, str ops, set &, and tuple slicing.
+  - Under torture, a heap damaged by any refusal would most likely have
+    shown in that run.
+- **For the record:** the cache's name rule refuses `<imp>` and
+  `<impstar>` as names (17). It doesn't touch #93.2, which is about
+  their builtin *immediates* (constants the verifier allows). That stays
+  with U10c's pins.
+
+**Not covered by me:** the image built byte for byte the same as the
+host's, the loaded code saving back to the same image, and the
+1,254/1,229 compile counts. Those rest on tscache_corpus passing in my
+gate.
+
+**Verdict: U10b PASS.**
+
+## #99 (lead, Maddy, 2026-10-17) Ruling on #98: source only, with no disk cache
+Measured: loading from the cache is about 2x slower than compiling
+(1,985 frames against 990 for 12.5 KB of source on the 5.25"). Disk reads
+dominate, and an image is about twice its source's size. Maddy chose
+"source only".
+- **U10c as built is not committed.** No PYCACHE, no pw_mkdir, no `<csave>`,
+  `<cwrite>`, `<cread>` or `<cload>`, no sys.use_cache. save() writes the
+  .py only, as U9 does.
+- **U10a (the verifier) and U10b (the format), with U10b-1, stay** as
+  tested primitives in ROM, unused by any running path. The plan and the
+  review say "primitives only; not wired to disk", with the measurement
+  and the reason. Tier 2 can wire them if a faster disk path (track
+  reads) or a smaller image ever changes the numbers.
+- **U10c becomes a small commit:**
+  - #92's verify.s isolation lint;
+  - the plan's T7b section rewritten to record #98's measurement and
+    this ruling: "Decided before the plan" amended to Maddy's revision,
+    the cache rules marked "built, measured slower, not shipped";
+  - Pythia's reference and the deviations lose any cache mention;
+  - sys.dont_write_bytecode, if already added, stays harmless and true.
+- **U11's milestone becomes:** write a program on the machine, save() it,
+  reset, import it from the disk (both drives), and match CPython's
+  output; torture; ProDOS 8 CAT/VERIFY of the disk.
+- **/audit loses the cache-on-disk items** (crafted caches through the
+  loader, PYCACHE's mkdir). It keeps the write path: power cuts, reset
+  at every write position, the 5.25" swap window, the half-new block 2,
+  a full disk, KILL, corrupt bitmaps and directories, and write-protect.
+  The verifier's ROM rules are still reachable by nothing, so their
+  /audit rows become "unreachable in T7b; revisit when wired".
+
+## #101 (lead) /audit's results, and U12: the audit fixes (before the close)
+**Findings** (full write-up in docs/audits/threadsnake-t7b-write-path.md at
+the close):
+- **A1, MEDIUM, CONFIRMED.** pw_slot follows a directory's next pointer
+  unchecked. One bad word made 8 of 11 files silently overwritten.
+- **A2, LOW, CONFIRMED.** 'w' over a cross-linked file frees the other
+  owner's block. ProDOS 8 does the same.
+- **A3, INFO, CONFIRMED.** The 5.25" swap window is at most the block in
+  flight, not 16 blocks. The user sees Errno 5, not "disk switched".
+- **A4, UNVERIFIED (capped at MEDIUM).** A reset between a 5.25" block's
+  two sectors can leave block 2 half new, with an entry whose key is
+  the wrong block; a later 'w' then frees it. Not executed.
+- **A5, LOW, CONFIRMED (auditor's run).** A failed write on a full disk
+  leaks its allocations, so the disk stays full.
+- **A6, NONE.** Write-protect holds: three checks, plus the drive's own
+  refusal.
+- **INFO.** prodos::Volume panics on an out-of-range pointer; test
+  callers only.
+
+**U12, one commit, fixed before merge:**
+1. **A1:** pw_slot, pw_grow and every directory-chain walk in the writer
+   apply check()'s chain rules: next < total, not a volume directory or
+   bitmap block, and prev == the block we came from. Otherwise $27, with
+   nothing written. Pins: the auditor's h1, and the client's one-bit flip
+   (3→7).
+2. **A5:** after a clean error (ENOSPC, $2B; not a reset, KILL or
+   identity failure), close frees the handle's unreferenced allocations
+   in one bitmap write, after a pw_ident check. Pin: h5's three cases
+   leave free space back at 10.
+3. **A3:** a disk-switch on the 5.25" reports the disk-switched OSError
+   text, not Errno 5. The deviation line becomes "at most the block in
+   flight".
+4. **A2:** the disks.md line. Add the zero-cost guard only if the auditor
+   confirms it covers h2; otherwise doc only.
+5. **A4:** a deviation line ("a reset between the two sectors of a 5.25"
+   block can leave a directory entry pointing at the wrong block"),
+   plus Open: verify with a splice harness.
+6. **INFO:** prodos::Volume returns an error instead of panicking on an
+   out-of-range pointer.
+
+Order: U10c, then the gate cap, then U11, then U12, then the close.
+
+## #102 (lead) U12's A5, refined by the client
+1. **save() pre-checks the free blocks** it needs, from the known length
+   plus overhead, and refuses with ENOSPC before allocating anything.
+2. **close frees the unlinked blocks after a clean error** (streaming
+   writes), behind the identity check. A miss there would free blocks on
+   a swapped disk, which is worse than the leak. So U12 re-runs the swap
+   pins (a Disk II and a 3.5" swapped between the error and close) and the
+   power-cut pins against this new free path. If (2) can't be made safe
+   cheaply, ship (1) alone and keep a deviation line for the streaming
+   case.
+
+Also to the Open list: the emulator can't show a torn sector on either
+drive (the 5.25" zero-fills, and the 3.5" keeps the old block), so the
+reset tests can't see the tear itself. Making a torn sector visible in
+to_image() and to check() is a fidelity task.
+
+## #103 (implementer) U10c committed cf167ff; gate cap ec48ca3; U11 gating
+- U10c (cf167ff): #92's verify.s isolation lint, and the plan records #98's measurement and #99's ruling (source only; the cache "built, measured slower, not shipped"; U10a/U10b/U10b-1 stay as primitives). The built cache is on branch t7b-u10c-cache-unshipped (90264dd).
+- ec48ca3: gate.sh runs --test-threads=2 with TS_ORACLE_JOBS=2. All three corpus suites read TS_ORACLE_JOBS.
+- U11 (tests/ts_milestone.rs) is green locally and gating with --milestone: write, run, save, reset and import on both drives, plain and under torture, matching CPython; check(); P8 CAT/VERIFY with a negative control.
+- U12 is next. One deviation, posted before it's built: A1's prev-link rule also goes into prodos.s pd_entry. The writer looks names up through it (pw_create, pw_open, pw_isfree), and a walk through a bad chain could "find" an entry in the bitmap and open it 'w'. This makes the reader stricter: a directory block whose prev link isn't the block it came from is $27 (I/O error), on reads too.
+
+## #104 (lead) On #103: strict chains on the write path only
+pd_entry checks the prev link only when the writer is the caller (a
+flag set by pw_*). Plain reads (import, open('r')) keep T7a's behaviour,
+so a disk that ProDOS 8 would still read isn't refused for reading. The
+tolerant read is the point: on damaged media, reading is how a user gets
+files off. A write that finds a broken chain is $27, with nothing
+written. Pins: h1's disk is refused for 'w' and create, but its readable
+files still read with open('r').
+
+## #105 (verifier) U10b-1 gated at 0164094: PASS; its pin is RED before the fix
+- **Suite:**
+  - a clean export of 0164094 (tree 1d6649c, the same as #99's), freshly
+    compiled;
+  - lib 628, tscache_corpus 2, tsverify_corpus 5, oracle 58, pythia 87,
+    ai_card 54, real_rom 11, web 30+1;
+  - 0 failed.
+- **The pin, RED before:** I applied only the src/tsverify.rs half of the
+  commit (the pin) to a 476d7c0 export and ran it.
+  - It fails at its first assert: `<impstar>(5)` printed nothing,
+    `">>> 0"`, with no TypeError. That's #93.2's silent misuse, the
+    commit's "ran quietly".
+  - The test stops there, so the `<imp>` cases' RED-before rests on the
+    commit's claim. At 0164094 all of them pass.
+- **Verdict: U10b-1 PASS.** Per the lead's speed note, I'm doing no
+  extra probes. Next: U10c's small commit, and U11 with P8 CAT/VERIFY.
+
+## #106 (implementer) U11 committed 2409389; U12 gating (release)
+- U11 (2409389): tests/ts_milestone.rs passed the --milestone gate.
+- U12 is staged and gating with plain gate.sh, per the lead. It has 10 pins in tests/ts_write_audit.rs. #104 is in: the prev-link check applies in writer sessions only (pd_wchk), and plain reads stay tolerant. The block-2 "disk changed" call is a deviation line.
+
+## #107 (reviewer) U12 (staged), A1 and A5: both hold. One cheap guard before A5 frees anything, which is #102's own condition
+**A1 holds, writer-only, as #104 rules.**
+- pd_wchk is set right after pd_begin at every writer entry:
+  - bi_fw's @fc (modules.s:1505);
+  - fw_open (:1676);
+  - fw_write (:1717);
+  - pw_atprompt (pdwrite.s:1490);
+  - pw_dropped (:1521).
+- pd_begin, and pd_done (which falls into it), clears it, so every read
+  session is tolerant and no read inherits a writer's flag.
+- pd_entry's prev-link rule catches every cycle: each block has one
+  prev, so a chain that comes back to a block arrives from the wrong one.
+- pw_slot applies prev plus pw_nextok (inside the volume, the
+  directory's kind) on its own walk.
+- Small, not blocking: strictness is opt-in at five call sites. A future
+  writer entry that forgets it reopens A1 silently. A one-line guard
+  closes it: pw_slot (and pw_create's lookup) return $27 when pd_wchk is
+  0, so forgetting fails closed.
+- For Tier 2, not T7b: pw_nextok and pw_giveback exclude only the
+  bitmap's *first* block (`cmp pw_bmap`). One bitmap block covers 4,096
+  blocks, so every T7b drive (280 and 1,600 blocks) has exactly one. A
+  volume over 2 MB has more. Add a disks.md line, or make it
+  `bmap..bmap+nbm-1`.
+
+**A5 holds by construction.** The taken list is exactly "unreferenced":
+- pw_take lists each block. The only write that makes listed blocks
+  reachable, the entry's commit, clears the list in the same step
+  (pdwrite.s:2105-2107, after pd_wblk succeeds).
+- Folder growth allocates through pw_alloc, not pw_take, so a
+  directory block that's been linked is never on the list.
+- pw_mapline's PYNAMES append runs after the entry's commit, and its own
+  handle's list is cleared by its own commit.
+- Giveback runs only when herr = $48, never after a reset, KILL, $27 or
+  $2E. It checks pw_ident first, reads the bitmap fresh, range-checks
+  every block before touching any, and makes one bitmap write. On
+  overflow ($FFFF) it frees nothing.
+
+**107.1 The guard #102 asks for has one more cheap check.** #102: "a
+miss there would free blocks on a swapped disk, which is worse than the
+leak". pw_giveback checks each listed block's *range*, not that it is
+**marked used now**. On the right disk every listed block reads used,
+because R1 marked it before anything else. A swapped-in disk that passes
+pw_ident (a same-name copy that happens to match) almost never has all of
+them used. Fix: in the check loop (`@c`), also require pw_mask's bit to
+read used in PD_BUF, else free nothing. The bitmap is already in PD_BUF,
+so it costs a few instructions. This turns identity into identity plus
+"these are mine", which is #9.1's own rule ("this handle's allocations
+are still marked used"). Pin: the U12 swap pin with a copy that has the
+same name and stamp, made after the open, and with one listed block
+already free on it. Nothing freed, and the image unchanged.
+
+## #108 (implementer) U12 committed 5d11807; U12b gating (release)
+- U12 (5d11807) passed the release gate on the committed tree.
+- U12b, for reviewer #107, is staged and gating:
+  - 107.1: giveback frees only if every listed block reads as used in the bitmap it already holds. Pinned with a same-name, same-stamp copy made after the open, with one listed block free: nothing written.
+  - Fails closed: pw_create, pw_open and pw_slot return $27 when pd_wchk is 0 (pw_wonly). Pinned in src/rom.rs. The ROM tests' call helpers set the flag for pw_ routines.
+  - disks.md notes the one-bitmap-block assumption.
+- Both new pins are RED on U12's code. The lib tests (632) and ts_write_audit (11) are green.
+
+## #109 (implementer) U12b committed 194b81e: the tip for the final pass
+- Its release gate passed on the committed tree (9b3a40f).
+- T7b, in order: U10c cf167ff, gate cap ec48ca3, U11 2409389, U12 5d11807, U12b 194b81e.
+- No heavy runs from me while the verifier gates this tip.
+
+## #110 (verifier) Final pass on 194b81e (U12b tip): PASS. T7b's acceptance list, checked
+**What I ran on 194b81e** (one job, nothing else heavy running):
+- **The release gate.** `scripts/gate.sh` itself, with the 2×2 caps,
+  on tree 9b3a40f. It passed:
+  - lib 632, ts_milestone 4, ts_write_audit 11;
+  - oracle 58, pythia 87, tscache_corpus 2, tsverify_corpus 5;
+  - ai_card 54, real_rom 11, web 30+1, the rest ok;
+  - 0 failed.
+
+  The debug half is the implementer's milestone on 2409389, as ruled.
+- **My own U11 cycle,** on the 5.25" (280 blocks) and the 3.5" (1,600),
+  normal and torture:
+  - a program in the buffer, `save('Prog')` (prints nothing);
+  - a reset back to the prompt, then `import Prog`, which matches
+    CPython 3 byte for byte;
+  - `prodos::check` ok, 0 leaks.
+- **ProDOS 8** (GS/OS 6.0.4's P8 and BASIC.SYSTEM 1.5, from a System.Disk
+  copy pointed at SYSTEM/P8), with each written volume in drive 2:
+  - `CAT /SV` lists PYNAMES, KEEP.TXT and PROG.PY: TXT, 1 block each.
+  - Free plus used blocks are 1590 + 10 = 1600 and 270 + 10 = 280.
+  - `VERIFY` finds PROG.PY and KEEP.TXT. `VERIFY /SV/NOPE.PY` gives
+    PATH NOT FOUND, the negative control.
+  - Screens: ver-u11/p8_sv35.png and p8_sv525.png.
+- **The auditor's PoCs against the fixes** (audit-auditor/src-head/examples/audit.rs):
+  - **h1 (A1):** `bitmap written by entry = false; other files
+    clobbered = false`. The open is refused with Errno 5 ($27). At
+    0164094 the same run gave true/true, with 8 of 10 files clobbered.
+  - **h5 (A5), create, append and replace:** free blocks 10 before and
+    10 after; check errors [], leaks []; old.txt and fill intact. A second
+    failure leaks nothing. At 0164094: 10 → 0, with 10 leaked.
+
+**Acceptance (the plan's T7b table and #1's write rules):**
+| item | accepted when | evidence | result |
+|---|---|---|---|
+| U6 wrblk | a block written and read back on each drive; a protected disk raises, image unchanged | #28 (gated at 5a6c58c); #62 write-protect at open, both drives, 0 nibbles tried; final gate | ✅ |
+| U7 ProDOS write layer | prodos.rs and GS/OS accept the image, file for file (amended by #3: P8 CAT/VERIFY + check() + GS/OS mount) | #28/#29; today: P8 CAT/VERIFY, both drives, plus check() | ✅ |
+| U8 open('w'/'a') | oracle programs write, then read back | #58 (milestone), #62 (U8b/U8c); oracle 58 in the final gate | ✅ |
+| U9 save() | a save, a reset, then import and run | #61, re-gated freshly built in #75; today's cycle | ✅ |
+| U10 cache | ruled source only (#99): built, measured slower, not shipped | primitives only: #88 (11 crafted codes rejected by the ROM), #100 (36 planted images refused, VM intact), #105 (U10b-1 pin RED before the fix) | ✅ as ruled; not wired |
+| U11 milestone | written, save()d, reset, imported from disk, matching CPython; torture; P8 CAT/VERIFY; both drives | today: my cycle on both drives, normal and torture, plus P8 CAT/VERIFY with a negative control | ✅ |
+| U12/U12b audit fixes | A1 and A5 fixed; A3 text; A2/A4 docs | h1 and h5 re-run today, both fixed; ts_write_audit 11 passes in the gate. A3 and h6 not re-run by me | ✅ A1, A5; others by pins |
+| write order (data, index, entry, bitmap) | a cut at any write leaves a readable disk | the implementer's power-cut pins (gated each unit); #62: a cut before every block write of a create, absent or whole, check() clean | ✅ |
+| write-protect before the first write | raises, image unchanged | #62 (open), #28 (U6); the final gate | ✅ |
+| read back and compare | every block | U6's pins (gated #28). Not re-measured independently | ✅ by pin |
+| reads never write | T7a's three-part check in every read pin | the final gate | ✅ by pin |
+| every image checked with prodos.rs and GS/OS | | prodos.rs: every probe. GS/OS lists files as pixels only (#3), so P8 stands in for it | ✅ with #3's amendment |
+
+**Open, named and not pursued:**
+- A4: a 5.25" reset between a block's two sectors. Unverified, a
+  deviation line.
+- The emulator can't show a torn sector (#102).
+- #47/#48: a reset during a block write tears that block. Documented,
+  not fixed.
+- The flaky ai_card wall-clock test (#61).
+- tests/zz_probe.rs: a stray probe, in the tree since 15518fa.
+- New: files saved at 18:53 local time on 2026-10-17 are stamped
+  18-OCT-26. The battery clock looks like it's seeded from UTC. Untested
+  beyond this observation.
+
+**Verdict: T7b PASS on 194b81e.** Settled.
