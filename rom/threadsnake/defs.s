@@ -145,7 +145,9 @@ IG_GCRESCAN = $0400           ; and of a rescan, 64 cells, 16 objects marked (ea
                               ; well under a frame apart: ig_gtick's test needs it)
 ig_t0      = ig_tf + 4        ; play(): ig_fc at its entry, its track's start (#76)
 ig_fch     = ig_t0 + 2        ; ig_fc's high word: ticks() (threadsnake-graphics U6)
-IG_END     = ig_fch + 2
+ig_gcq     = ig_fch + 2       ; 1 while a counter region samples the clock (C5b):
+                              ; a frame counts, the voices tick, the mouse waits
+IG_END     = ig_gcq + 2
 ; The name lines (modules.s, U3c): a site's miss asks them before the
 ; dict, so a name another site found costs no hash and no probe. GLL_N
 ; lines of GLL_SIZE bytes, keyed by (name, dict): the name ($FFFF: none),
@@ -310,7 +312,8 @@ py_len     = py_crc + 2             ; and its payload so far
 py_attreq  = py_len + 2             ; bridge.s br_attkey: the card asked for
                                     ; its driver while ts_repl waited (byte)
 py_ticks   = py_attreq + 2          ; vm_poll: an EXEC/EVAL's frames so far
-py_vbl     = py_ticks + 2           ; and $C019 bit 7 as last seen (#61)
+py_vbl     = py_ticks + 2           ; and $C02E's line at the last poll, $8000 when
+                                    ; in the blank (#61; C5b's crossing test)
 py_brep    = py_vbl + 2             ; calls.s ts_brepr: a full capture is its stop
 py_brs     = py_brep + 2            ; and its S, gc_tmpn and rp_head to go
 py_brg     = py_brs + 2             ; back to
@@ -1531,10 +1534,9 @@ skip:
 ; samples can be far apart, so the frame is told by the vertical counter
 ; crossing the VBL line since the last one (iigs.s ig_gtick), not by the
 ; VBL bit's edge. A16 in; A and P clobbered. `skip`: the site's label.
-        lda f:ig_mon            ; (only while the voices play: the mouse
-        and #IGM_MUSIC          ; waits out a collection in its queue)
-        beq skip
-        jsl ig_gtick_l
+        lda f:ig_mon            ; (whenever iigs is in use, C5b: the frames
+        beq skip                ; count and the voices tick; the mouse waits
+        jsl ig_gtick_q_l        ; out a collection in its queue, ig_gcq)
 skip:
 .endmacro
 .macro FRAME_ENTER skip
@@ -1546,7 +1548,6 @@ skip:
 ; correctness need. A16 in; A and P clobbered.
 ; `skip`: the site's label.
         lda f:ig_mon
-        and #IGM_MUSIC
         beq skip
         jsl ig_gsync_l
 skip:

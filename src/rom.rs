@@ -2845,12 +2845,14 @@ mod tests {
                 let got = changes(&log);
                 assert_eq!(got.len(), 4, "{body}: {got:?}");
                 // (A track is timed from play()'s entry (#76); its first note
-                // sounds at the next frame routine. Under torture that comes
-                // up to 3 frames later, which the clock counts since graphics
-                // C5, so the first note is that much shorter from its first
-                // sound; the rest keep their lengths.)
+                // sounds at a frame routine after the copy and the waves.
+                // Under torture that comes up to 3 frames later, which the
+                // clock counts since graphics C5 (with the collector sampling
+                // too, C5b: reviewer #31's settling run still gave 18), so
+                // the first note is that much shorter from its first sound;
+                // the rest keep their lengths. Plain mode: every boundary +-1.)
                 let lag = if torture { 3 } else { 1 };
-                assert!((got[0] as i32 - want[0]) <= 1 && (want[0] - got[0] as i32) <= lag, "{body}: boundaries {got:?}, want {want:?}");
+                assert!((got[0] as i32 - want[0]) <= 1 && (want[0] - got[0] as i32) <= lag, "{body}: boundaries {got:?}, want {want:?}, torture {torture}");
                 for k in 1..4 {
                     let (g, w) = ((got[k] - got[k - 1]) as i32, want[k] - want[k - 1]);
                     assert!((g - w).abs() <= 1, "{body}: boundaries {got:?}, want {want:?}");
@@ -3466,11 +3468,14 @@ mod tests {
             r.press(3);
             settle(&mut r, tx0);
             // renewed: the accumulator runs on (no halt between), the deadline moves
-            // (Under torture a pass takes more than 5 real frames, and since
-            // graphics C5 the clock counts every one: the deadline must
-            // outlast a pass for "renewed" to mean anything. The old level
-            // clock lost the frames a long collection spanned.)
-            let dl = if torture { 30 } else { 5 };
+            // (The deadline must outlast the longest pass between renewals,
+            // or "renewed" means nothing. Measured (C5b, igb_note's entries
+            // by emulator frame): the worst pass is 2 frames plain and 5
+            // under torture (the first, which collects); the old level clock
+            // lost the frames a long collection spanned, so 5 passed then.
+            // Deadline: 5 plain (2.5x), 10 under torture (2x). The
+            // unrenewed note above halts at its deadline in both modes.)
+            let dl = if torture { 10 } else { 5 };
             r.load_program(&format!("import iigs\ni = 0\nwhile i < 40:\n    iigs.note(1, 44000, {dl})\n    j = 0\n    while j < 50:\n        j += 1\n    i += 1\n")).unwrap();
             r.sync();
             let tx0 = r.m.sys.scc.b.tx.len();

@@ -893,6 +893,8 @@ ig_fwork:
         inc a
         sta f:ig_fch
 @lo:
+        lda f:ig_gcq            ; (a counter region's sample: the mouse waits)
+        bne @nm
         lda f:ig_mon
         bit #IGM_MOUSE
         beq @nm
@@ -920,6 +922,30 @@ ig_gtick_l:
         pla
         plp
         rtl
+; The collector's (FRAME_GC): the same, the mouse left in its queue.
+ig_gtick_q_l:
+        php
+        rep #$30
+        .a16
+        .i16
+        pha
+        phb
+        phk
+        plb
+        jsr ig_sample_q
+        plb
+        pla
+        plp
+        rtl
+; ig_sample with ig_gcq set (a counter region's: no mouse drain).
+; Entry A16 I16, DBR = $FF; exit A16 I16. A clobbered.
+ig_sample_q:
+        lda #$0001
+        sta f:ig_gcq
+        jsr ig_sample
+        lda #$0000
+        sta f:ig_gcq
+        rts
 
 ; A frame passed (ig_gcross, which has set ig_fvbl): ig_fwork, the frame
 ; routine's work. Busy-guarded. Entry: any widths, DBR =
@@ -953,7 +979,7 @@ ig_gtickw:
 ; rule that a counter region begins with one).
 ; Entry A16 I16, DBR = $FF; exit A16 I16. A clobbered.
 ig_gsync:
-        jmp ig_sample
+        jmp ig_sample_q
 
 ; A long drawing native's sync (its first instruction, before its
 ; arguments: they run no Python code) and its loops' tick (#69, #75):
@@ -1766,8 +1792,9 @@ igb_note:
         ldx #ig_snote & $FFFF
         jsr ig_args
         jsr ig_waves
-        lda f:ig_mon
-        ora #IGM_MUSIC
+        jsr ig_frame            ; (the count current, C5b: a blank spent in the
+        lda f:ig_mon            ; waves' first load counted now, not after the
+        ora #IGM_MUSIC          ; deadline is set; before the voice is dropped)
         sta f:ig_mon
         lda f:ig_v              ; X: v * 2
         asl a
