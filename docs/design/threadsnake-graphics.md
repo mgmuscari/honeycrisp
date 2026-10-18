@@ -1,6 +1,6 @@
 # Threadsnake graphics: fast enough to animate
 
-**Status:** DRAFT, for Maddy's review · **Weight:** design (new public ROM
+**Status:** ACCEPTED (2026-10-18) · **Weight:** design (new public ROM
 APIs: a `bytearray` type, block `peek`/`poke`, `iigs.blit`) · **Test
 command:** `scripts/gate.sh` (release, ROMs linked), plus the
 measurements below re-run, before and after.
@@ -232,11 +232,11 @@ beside the moves); a full-width 8-line scroll in under a frame.
 general call path, so they need the full oracle and corpus run. U2–U3 are the bulk (a new type
 with slicing, like T1's containers). U4–U6 are small natives.
 
-## Questions for Maddy
+## Decisions (Maddy, 2026-10-18)
 
-1. **Slice resizing:** refuse a size-changing slice assignment (proposed:
-   a framebuffer never moves), or allow it as CPython does?
-2. **blit's x alignment:** even x only in 320 mode (fast, whole bytes), or
-   any x with a slower nibble-shifting path?
-3. **Order:** Part 1 alone first (no API change, quick), then decide on
-   the rest after seeing its numbers? Or all seven units in one team run?
+1. **No slice resizing:** a size-changing slice assignment raises
+   ValueError (a deviation line), so a framebuffer never moves.
+2. **blit aligns to whole bytes:** x even in 320 mode, a multiple of 4 in
+   640; any other x raises ValueError.
+3. **Order:** U1 (Part 1, no API change) lands first and is measured; the
+   rest follows in the same run, pipelined.
