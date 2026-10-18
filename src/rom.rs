@@ -2003,7 +2003,9 @@ mod tests {
     fn iigs_calls_cost_what_part_1_targets() {
         for (body, most) in [
             ("iigs.plot(10, 10, 3)", 2_000),        // A: the attribute's cached; B: the move
-            ("iigs.fill(8, 8, 15, 15, 3)", 7_750),  // B: five values moved
+            ("iigs.fill(8, 8, 15, 15, 3)", 6_400),  // B: five values moved; C1: read straight
+            ("iigs.line(8, 8, 15, 15, 3)", 4_600),  // C1
+            ("iigs.rect(8, 8, 15, 15, 3)", 5_900),  // C1
         ] {
             let c = ig_cost(body);
             eprintln!("{body}: {c} cycles a call");

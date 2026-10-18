@@ -447,17 +447,18 @@ igb_plot:
         bcc @slow
         cmp #16
         bcs @slow
-        sta f:ig_v+4
-        ldy #4
+        tax                     ; (the colour; x and y straight to the
+        ldy #4                  ; drawing's own: U1-C1)
         lda [bi_args],y
         lsr a
         bcc @slow
-        sta f:ig_v+2
+        sta ig_y
         lda [bi_args]
         lsr a
         bcc @slow
-        sta f:ig_v
-        jsr ig_plot
+        sta ig_x
+        txa
+        jsr ig_plotc
         jmp ig_c4
 @slow:  ldx #ig_splot & $FFFF
         jsr ig_args
@@ -472,22 +473,79 @@ ig_splot: .word 3, 3, 0
 ; mode; the colour checked against every line they touch first.
 igb_line:
         jsr ig_dsync            ; (the counter clock's sync: #69, #75)
-        ldx #ig_sbox & $FFFF
-        jsr ig_args
+        jsr ig_box
         jsr ig_line
         jmp ig_c4
 igb_rect:
         jsr ig_dsync            ; (the counter clock's sync: #69, #75)
-        ldx #ig_sbox & $FFFF
-        jsr ig_args
+        jsr ig_box
         jsr ig_rect
         jmp ig_c4
 igb_fill:
         jsr ig_dsync            ; (the counter clock's sync: #69, #75)
-        ldx #ig_sbox & $FFFF
-        jsr ig_args
+        jsr ig_box
         jsr ig_fill
         jmp ig_c4
+
+; line's, rect's and fill's arguments into ig_v. Five ints, the corners
+; 0-4095 and the colour 0-15, no keywords, the common way, are read
+; straight off their cells, as plot's (threadsnake-graphics U1-C1);
+; anything else goes through ig_args (its conversions and errors).
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+ig_box:
+        lda bi_argc
+        cmp #5
+        bne @slow
+        lda f:bi_kwc
+        bne @slow
+        ldy #2                  ; (every high word 0: a small int, or 0)
+        lda [bi_args],y
+        ldy #6
+        ora [bi_args],y
+        ldy #10
+        ora [bi_args],y
+        ldy #14
+        ora [bi_args],y
+        ldy #18
+        ora [bi_args],y
+        bne @slow
+        ldy #16
+        lda [bi_args],y
+        lsr a
+        bcc @slow
+        cmp #16
+        bcs @slow
+        sta f:ig_v+8
+        ldy #12
+        lda [bi_args],y
+        lsr a
+        bcc @slow
+        cmp #4096
+        bcs @slow
+        sta f:ig_v+6
+        ldy #8
+        lda [bi_args],y
+        lsr a
+        bcc @slow
+        cmp #4096
+        bcs @slow
+        sta f:ig_v+4
+        ldy #4
+        lda [bi_args],y
+        lsr a
+        bcc @slow
+        cmp #4096
+        bcs @slow
+        sta f:ig_v+2
+        lda [bi_args]
+        lsr a
+        bcc @slow
+        cmp #4096
+        bcs @slow
+        sta f:ig_v
+        rts
+@slow:  ldx #ig_sbox & $FFFF
+        jmp ig_args
 ig_sbox: .word 5, 5, 0
         .word 0, 0, 0, IGK_XYR, ef_igxy & $FFFF
         .word 0, 0, 0, IGK_XYR, ef_igxy & $FFFF
@@ -2678,9 +2736,12 @@ ig_plot:
         sta ig_x
         lda f:ig_v+2
         sta ig_y
-        sta ig_ylo
-        sta ig_yhi
         lda f:ig_v+4
+; ig_x, ig_y given, A = the colour (igb_plot's common way).
+ig_plotc:
+        ldx ig_y
+        stx ig_ylo
+        stx ig_yhi
         jsr ig_prep
         jsr ig_ccheck           ; (one rule, #25: a 640 line at y refuses
         bcs @x                  ; c past 3, whatever x is)
