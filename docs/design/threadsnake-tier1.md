@@ -4550,7 +4550,7 @@ track the drives. Before, every re-read of a 3.5" name appended another
 | U8 | `open(path, 'w' / 'a')`, `write`, `flush`, `close`, `with`; ProDOS type TXT for `.py` and data files | oracle programs that write, then read back |
 | U9 | `save(name)` at the REPL: the program buffer to `NAME.PY` | a save, a reset, then `import` and `run` |
 | U10 | the compiled cache: its format (header, the names it uses as strings, the constants and code objects, relinked at load), written on import beside the source, and validated on load (any mismatch compiles the source) | a cache used; a stale, truncated, corrupt or crafted cache ignored, with the same output (built, measured slower, not shipped: U10c below) |
-| U11 | milestone: write a program on the machine, `save()` it, reset, load it from the cache; torture; then `/audit` | the whole cycle, on both drives |
+| U11 | milestone: write a program on the machine, `save()` it, reset, import it from the disk (source only, #99), match CPython; torture; ProDOS 8 CAT/VERIFY; then `/audit` | the whole cycle, on both drives |
 
 **Crash consistency is part of the format.** Every operation orders its
 writes so that power lost between any two of them leaves a disk
@@ -5182,6 +5182,33 @@ trip. Nothing touches a disk yet; that's U10c.
   nothing it reaches allocates, and its DBR of $04 only because nothing
   it reaches expects $FE's. Self-mutation pins show it catches a call
   out (an allocator, $FE code, a jump table, a long raise).
+
+**U11: the milestone, as built (#99)** (tests/ts_milestone.rs):
+- **The cycle, on a blank volume MINE**:
+  - `shapes.py` (classes, a subclass with `super()`, a generator, a
+    raise) is written at the REPL with `open('w')` and `f.write()`, one
+    line at a time;
+  - `mine.py` imports it and goes in the program buffer;
+  - `run()` matches CPython;
+  - `save('mine')`;
+  - prodos.rs's `check()` passes with no leaks, and both files read back
+    as written;
+  - a reset, then `import mine` matches CPython (`python3 -B -E -s -c
+    'import mine'` in a folder of the same two files), and the import
+    writes nothing.
+- **Where it runs:** the 5.25" (slot 6) and the 3.5" (slot 5), each
+  plainly and under torture. The pin checks that torture is still on
+  after the reset. Imports take 323/538 frames plain and 979/1189 under
+  torture (5.25"/3.5").
+- **ProDOS 8 reads the disk:** GS/OS 6.0.4's P8 and BASIC.SYSTEM boot
+  from a copy of System.Disk whose root PRODOS entry points at
+  SYSTEM/P8 (the verifier's method, ported from p8boot.py). The written
+  disk is in drive 2. `CAT /MINE` lists both files as TXT, with blocks
+  free and used. `VERIFY` finds each file, and a missing one gives PATH
+  NOT FOUND (the negative control). Needs roms/rom01.bin and System.Disk,
+  and fails under TS_GATE=1 without them.
+- **Not tested: a relaunch** (#6's "a reset and a relaunch"). That was for
+  a cache keyed in battery RAM, and source only has no key to lose.
 
 **Estimate:** T7a has 6 units, about 4-6 hours of team time. T7b has 6
 units plus the audit, about 8-12 hours. The risks are the write
