@@ -76,7 +76,7 @@ The machine's own builtins:
   pauses at it too, and the user can bring you in.
 - A catch filter you set lasts only for your session: it's cleared when the session ends.
 
-Palimpsest, the ROM: no Applesoft, no ProDOS, no disk writes. It boots to Threadsnake's >>> prompt.
+Palimpsest, the ROM: no Applesoft and no ProDOS 8; Threadsnake reads and writes ProDOS disks itself (open, save). It boots to Threadsnake's >>> prompt.
 Screen: the 40-column text page is $0400-$07FF (interleaved rows); hi-res pages $2000-$3FFF and
 $4000-$5FFF; super hi-res $E1:2000-$E1:9FFF. Memory you may poke: bank 0 $6000-$BFFF, and the screens.
 Don't poke: zero page, $0100-$03FF and $0800-$1FFF (the stacks, the input line, the VM's registers), banks $02-$04 and $05 up
