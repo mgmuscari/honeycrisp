@@ -108,8 +108,8 @@ test("the core gets the parameters as text, off ones empty", () => {
     params: { temperature: { on: true, value: "0.3" }, top_p: { on: false, value: "0.9" }, max_tokens: { on: true, value: "4000" }, seed: { on: false, value: "7" } } };
   assert.deepEqual(JSON.parse(P.coreConfig(s)), { model: "m", reasoning: "low", user: "Ada", max_steps: 12, temperature: "0.3", top_p: "", max_tokens: "4000", seed: "" });
   const d = P.defaultSettings();
-  assert.equal(d.params.max_tokens.on, true, "max_tokens 4000 by default (review #4.2)");
-  assert.equal(d.params.max_tokens.value, "4000");
+  assert.equal(d.params.max_tokens.on, true, "max_tokens 16000 by default (4000 cut reasoning models short)");
+  assert.equal(d.params.max_tokens.value, "16000");
   assert.ok(!d.params.temperature.on && !d.params.top_p.on && !d.params.seed.on, "the rest: the provider's");
   assert.equal(d.endpoint, P.OPENROUTER.url);
 });

@@ -393,17 +393,6 @@ function placeDefault() {
   setRect(frame.clampRect({ x: frame.MARGIN, y: frame.MARGIN, w: b.w - 2 * frame.MARGIN, h: b.h - 2 * frame.MARGIN }, b));
   settle((c) => frame.defaultRect(b, c, devicePixelRatio));
 }
-/** The window shrunk around its picture after a resize, the edges that
- * weren't dragged staying put. */
-function hug(edges) {
-  const start = rectOf();
-  return settle((c) => {
-    const s = frame.scale(start.w - c.w, start.h - c.h, devicePixelRatio, false);
-    const w = Math.ceil(frame.SCREEN_W * s + c.w), h = Math.ceil(frame.SCREEN_H * s + c.h);
-    const x = edges.includes("w") ? start.x + start.w - w : start.x, y = edges.includes("n") ? start.y + start.h - h : start.y;
-    return frame.clampRect({ x, y, w, h }, deskBox());
-  });
-}
 /** Where it was left, kept on the desktop; else where it opens. Phones:
  * the one column, no inline size. */
 function placeMachine() {
@@ -422,13 +411,14 @@ for (const g of machine.querySelectorAll(".grip")) {
     const start = rectOf(), x0 = e.clientX, y0 = e.clientY, edges = g.dataset.edge;
     g.setPointerCapture(e.pointerId);
     document.body.classList.add("resizing");
-    const move = (m) => setRect(frame.clampRect(frame.resizeRect(start, edges, m.clientX - x0, m.clientY - y0), deskBox()));
+    // Hugging the picture as it goes: what is let go of is what stays.
+    const move = (m) => settle((c) => frame.resizeTo(start, edges, m.clientX - x0, m.clientY - y0, c, deskBox(), devicePixelRatio));
     const up = () => {
       g.removeEventListener("pointermove", move);
       g.removeEventListener("pointerup", up);
       g.removeEventListener("pointercancel", up);
       document.body.classList.remove("resizing");
-      frame.saveRect(storage(), hug(edges));
+      frame.saveRect(storage(), rectOf());
     };
     g.addEventListener("pointermove", move);
     g.addEventListener("pointerup", up);
