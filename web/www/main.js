@@ -398,7 +398,11 @@ function placeDefault() {
 function placeMachine() {
   if (phone()) { for (const k of ["left", "top", "width", "height"]) machine.style[k] = ""; return; }
   const saved = frame.loadRect(storage());
-  if (saved) setRect(frame.clampRect(saved, deskBox())); else placeDefault();
+  if (!saved) return placeDefault();
+  // Hugging its picture, as a window from before 0.2.2 may not.
+  const r = frame.clampRect(saved, deskBox());
+  setRect(r);
+  settle((c) => frame.resizeTo(r, "se", 0, 0, c, deskBox(), devicePixelRatio));
 }
 function resetWindow() {
   frame.forgetRect(storage());

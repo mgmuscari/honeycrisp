@@ -68,8 +68,13 @@ export function resizeTo(r, edges, dx, dy, chrome, bounds, dpr = 1) {
   let s = horiz && vert ? Math.min(sw, sh) : horiz ? sw : sh;
   s = Math.min(s, (maxW - chrome.w) / SCREEN_W, (maxH - chrome.h) / SCREEN_H);
   s = scale(SCREEN_W * s, SCREEN_H * s, dpr, false);
-  const w = Math.max(MIN.w, Math.min(Math.ceil(SCREEN_W * s + chrome.w), maxW));
-  const h = Math.max(MIN.h, Math.min(Math.ceil(SCREEN_H * s + chrome.h), maxH));
+  let w = Math.max(MIN.w, Math.min(Math.ceil(SCREEN_W * s + chrome.w), maxW));
+  let h = Math.max(MIN.h, Math.min(Math.ceil(SCREEN_H * s + chrome.h), maxH));
+  // A drag outward never shrinks the window, though its picture can't
+  // grow (the desktop has no room the other way) or it was wider or
+  // taller than its picture to begin with.
+  if ((edges.includes("e") && dx > 0) || (edges.includes("w") && dx < 0)) w = Math.max(w, Math.min(r.w, maxW));
+  if ((edges.includes("s") && dy > 0) || (edges.includes("n") && dy < 0)) h = Math.max(h, Math.min(r.h, maxH));
   const x = edges.includes("w") ? r.x + r.w - w : r.x, y = edges.includes("n") ? r.y + r.h - h : r.y;
   return { x: Math.round(x), y: Math.round(y), w, h };
 }

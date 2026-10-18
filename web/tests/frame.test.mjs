@@ -155,3 +155,13 @@ test("shrinking stops at the minimum, the far edges staying put", () => {
   assert.ok(r.w >= MIN.w && r.h >= MIN.h, JSON.stringify(r));
   assert.equal(right(r), right(start)); assert.equal(bottom(r), bottom(start));
 });
+
+test("a window wider than its picture (as 0.2.0 left it) never shrinks when an edge is dragged out", () => {
+  const b = desk(1920, 1080);
+  const wide = { x: 40, y: 30, w: 1400, h: 464 + chrome.h };
+  const e = resizeTo(wide, "e", 60, 0, chrome, b, 1);
+  assert.ok(e.w >= wide.w && e.h >= wide.h, JSON.stringify(e));
+  const tall = { x: 40, y: 30, w: 704 + chrome.w, h: 900 };
+  const s = resizeTo(tall, "s", 0, 40, chrome, b, 1);
+  assert.ok(s.w >= tall.w && s.h >= tall.h, JSON.stringify(s));
+});

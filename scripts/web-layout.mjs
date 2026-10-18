@@ -130,6 +130,38 @@ for (const [w, h, dpr] of [[1280, 800, 1], [1440, 900, 2], [1920, 1080, 1]]) {
 await load(1440, 900, 1);
 const before = await page$(RECTS);
 const mouse = async (type, x, y, extra = {}) => cdp("Input.dispatchMouseEvent", { type, x, y, button: "left", buttons: type === "mouseReleased" ? 0 : 1, clickCount: 1, ...extra });
+// From the window as it opens (as tall as the desktop allows), the right
+// edge dragged out never shrinks it (0.2.1 did: the height cap won).
+const forget = () => page$(`async () => { localStorage.removeItem("honeycrisp.machineWindow"); return true; }`);
+for (const dpr of [1, 2]) {
+  await forget();
+  await load(1440, 900, dpr);
+  const open = await page$(RECTS);
+  const eg = await page$(`async () => { const b = document.querySelector('.grip[data-edge="e"]').getBoundingClientRect(); return { x: b.left + b.width / 2, y: b.top + b.height / 2 }; }`);
+  await mouse("mousePressed", eg.x, eg.y);
+  for (let i = 1; i <= 5; i++) await mouse("mouseMoved", eg.x + 30 * i, eg.y);
+  await mouse("mouseReleased", eg.x + 150, eg.y);
+  await sleep(200);
+  const out = await page$(RECTS);
+  check(`${dpr}x: dragging the right edge out of a full-height window doesn't shrink it`, out.win.w >= open.win.w && out.win.h >= open.win.h, `${JSON.stringify(open.win)} -> ${JSON.stringify(out.win)}`);
+}
+// A window remembered wider than its picture (0.2.0 could leave one): it
+// hugs its picture on load, and the right edge dragged out doesn't shrink it.
+await page$(`async () => { localStorage.setItem("honeycrisp.machineWindow", JSON.stringify({ x: 16, y: 16, w: 1250, h: 700 })); return true; }`);
+await load(1440, 900, 2);
+const wideOpen = await page$(RECTS);
+check("a remembered wide window hugs its picture on load", wideOpen.screen.w - wideOpen.canvas.w < 4 && wideOpen.screen.h - wideOpen.canvas.h < 4, `screen ${JSON.stringify(wideOpen.screen)} canvas ${JSON.stringify(wideOpen.canvas)}`);
+{
+  const eg = await page$(`async () => { const b = document.querySelector('.grip[data-edge="e"]').getBoundingClientRect(); return { x: b.left + b.width / 2, y: b.top + b.height / 2 }; }`);
+  await mouse("mousePressed", eg.x, eg.y);
+  for (let i = 1; i <= 5; i++) await mouse("mouseMoved", eg.x + 30 * i, eg.y);
+  await mouse("mouseReleased", eg.x + 150, eg.y);
+  await sleep(200);
+  const out = await page$(RECTS);
+  check("and its right edge dragged out doesn't shrink it", out.win.w >= wideOpen.win.w && out.win.h >= wideOpen.win.h, `${JSON.stringify(wideOpen.win)} -> ${JSON.stringify(out.win)}`);
+}
+await forget();
+await load(1440, 900, 1);
 const grip = await page$(`async () => { const b = document.querySelector('.grip[data-edge="se"]').getBoundingClientRect(); return { x: b.left + b.width / 2, y: b.top + b.height / 2 }; }`);
 await mouse("mousePressed", grip.x, grip.y);
 for (let i = 1; i <= 5; i++) await mouse("mouseMoved", grip.x - 40 * i, grip.y - 30 * i);
