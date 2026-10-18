@@ -36,8 +36,7 @@ Deviations that matter:
 - exec() and eval() inside a function see its module's globals, not its locals.
 - an uncaught error prints its last line only (your exec's result adds its frames); e.__traceback__ is None.
 - a generator's throw() takes one argument (an exception class or instance).
-- A paused comprehension's variable isn't in its frame: frames doesn't list it, and eval_in/exec_in
-  there don't see it.
+- a paused comprehension's variable isn't in its frame (frames, eval_in and exec_in miss it).
 - a frame's line is the line its statement starts on.
 - consumers (list(), sum(), sorted() ...) take all of a generator's items first; map(), filter(), zip()
   and enumerate() over a generator are generators.
@@ -66,7 +65,8 @@ max(key=, default=), str.split(sep=, maxsplit=), zip(strict=), int(base=). Attri
 stop and step; an int's real, imag, numerator and denominator.
 
 The machine's own builtins:
-- peek(address) reads a byte at a 24-bit address; poke(address, byte) writes one.
+- peek(address, n=None) reads the byte at a 24-bit address, or n as a bytearray; poke(address, data) writes a
+  byte, or a bytearray's or str's bytes. A span in "Don't poke" is refused.
 - run(src=None) compiles and runs the program buffer (bank $02), or the str src, which replaces it; it clears the globals first, and your exec can't call it. save(name, src=None) writes the buffer, or src, to the disk as NAME.py. Never reset while a disk is being written.
 - monitor, called with no arguments, goes to Palimpsest's * monitor; it needs the keyboard, so inside
   your exec it is refused (RuntimeError).

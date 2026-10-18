@@ -361,7 +361,11 @@ bi_peek:
         lda bi_argc
         cmp #1
         beq @one
-        sta err_n
+        cmp #2                  ; peek(address, n): a bytearray (graphics
+        bne @nargs              ; U4: bytearray.s)
+        jsl bk_peek_l
+        rts
+@nargs: sta err_n
         ldx #ec_peekargs & $FFFF
         jmp ts_raise_fc
 @one:   jsr bi_arg0
@@ -384,7 +388,10 @@ bi_poke:
         sta err_n
         ldx #ec_pokeargs & $FFFF
         jmp ts_raise_fc
-@two:   jsr bi_arg0
+@two:   jsl bk_poke_l           ; poke(address, data): its bytes (graphics
+        bcc @byte               ; U4: bytearray.s)
+        rts
+@byte:  jsr bi_arg0
         jsr bi_address
         ldy #4                  ; the byte
         lda [bi_args],y

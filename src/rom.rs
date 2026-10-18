@@ -412,7 +412,7 @@ mod tests {
         for (x, want) in [
             ("iigs.palette", "Help on built-in function palette in module iigs:\npalette(n, i, rgb) -- set palette n's colour i to $0RGB (0-$FFF)\n"),
             ("iigs.note", "Help on built-in function note in module iigs:\nnote(v, pitch, frames=60) -- sound voice v at pitch (centi-Hz) for frames\n"),
-            ("peek", "Help on built-in function peek in module builtins:\npeek(address) -- read the byte at a 24-bit address\n"),
+            ("peek", "Help on built-in function peek in module builtins:\npeek(address, n=None) -- the byte at a 24-bit address, or a bytearray of the n bytes from it\n"),
             ("save", "Help on built-in function save in module builtins:\nsave(name, src=None) -- write the program buffer, or the str src, to the disk as NAME.py\n"),
             ("len", "Help on built-in function len in module builtins:\nlen(obj, /) -- the number of items in a container\n"),
         ] {
@@ -1737,7 +1737,7 @@ mod tests {
         run(&mut m, 120);
         for (line, err) in [
             ("poke(1)", "TypeError: poke() takes exactly 2 arguments (1 given)"),
-            ("peek()", "TypeError: peek() takes exactly one argument (0 given)"),
+            ("peek()", "TypeError: peek() takes from 1 to 2 arguments (0 given)"),
             ("poke(1, 256)", "ValueError: byte must be in range(0, 256)"),
             ("poke(-1, 0)", "ValueError: address must be in range(0, 0x1000000)"),
             ("peek(0x1000000)", "ValueError: address must be in range(0, 0x1000000)"),
@@ -1746,6 +1746,59 @@ mod tests {
             type_line(&mut m, line);
             assert_eq!(reply_text(&m, line), err, "{line}");
         }
+    }
+
+    /// Graphics U4: block poke and peek. poke(address, data) writes a
+    /// bytearray's or str's bytes from the address; peek(address, n) is a
+    /// new bytearray of the n bytes there. Round trip through fast RAM and
+    /// the SHR screen in $E1, and across a bank's end.
+    #[test]
+    fn block_poke_and_peek_round_trip() {
+        for torture in [false, true] {
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            if torture { r.torture(); }
+            let out = r.exec("b = bytearray(range(200)); poke(0x6000, b); poke(0x6100, 'hi'); c = peek(0x6000, 200); print(c == b, type(c).__name__, len(peek(0x6000, 0)), peek(0x6100, 2))", 600).unwrap();
+            assert_eq!(out.text, "True bytearray 0 bytearray(b'hi')\n", "torture {torture}");
+            assert_eq!(&r.m.sys.mem.fast[0x6000..0x60C8], &(0..200u8).collect::<Vec<_>>()[..]);
+            assert_eq!(&r.m.sys.mem.fast[0x6100..0x6102], b"hi");
+            let out = r.exec("s = bytearray([0x11, 0x22]) * 80; poke(0xE12000, s); print(peek(0xE12000, 160) == s, peek(0xE1209F, 1))", 600).unwrap();
+            assert_eq!(out.text, "True bytearray(b'\"')\n");
+            assert!(r.m.sys.mem.slow[0x1_2000..0x1_20A0].chunks(2).all(|c| c == [0x11, 0x22]));
+            // Across a bank's end: the ROM's $FE:FFFE into $FF.
+            let out = r.exec("print(list(peek(0xFEFFFE, 4)) == [peek(0xFEFFFE), peek(0xFEFFFF), peek(0xFF0000), peek(0xFF0001)])", 600).unwrap();
+            assert_eq!(out.text, "True\n");
+        }
+    }
+
+    /// Graphics U4: a block poke or peek touching a protected span is
+    /// refused, naming it, before any byte moves (the reference's "don't
+    /// poke" list; peek only the I/O page, where a read is a soft switch).
+    #[test]
+    fn block_poke_refuses_protected_spans_whole() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        let before = r.m.sys.mem.fast[0x0..0x2000].to_vec();
+        let mid = r.m.sys.mem.fast[0x2_0000..0x2_0010].to_vec();
+        for (line, err) in [
+            ("poke(0x80, bytearray(4))", "ValueError: poke() refused: $0000-$00FF is the zero page"),
+            ("poke(0x60, bytearray(0x100))", "ValueError: poke() refused: $0000-$00FF is the zero page"),
+            ("poke(0x3FF, bytearray(2))", "ValueError: poke() refused: $0100-$03FF is the stack and the input line"),
+            ("poke(0x7FF, 'ab')", "ValueError: poke() refused: $0800-$1FFF is Threadsnake's registers and stack"),
+            ("poke(0xBFFF, bytearray(2))", "ValueError: poke() refused: $C000-$CFFF is the I/O page"),
+            ("poke(0xE1C000, bytearray(1))", "ValueError: poke() refused: $C000-$CFFF is the I/O page"),
+            ("poke(0x1FFFF, bytearray(2))", "ValueError: poke() refused: banks $02-$04 are Threadsnake's program, compiler and names"),
+            ("poke(0x70000, bytearray(1))", "ValueError: poke() refused: banks $05-$DF are Threadsnake's names and heap"),
+            ("poke(0xFFFFFF, bytearray(2))", "ValueError: address must be in range(0, 0x1000000)"),
+            ("peek(0xC000, 1)", "ValueError: peek() refused: $C000-$CFFF is the I/O page"),
+            ("peek(0x6000, -1)", "ValueError: negative count"),
+            ("peek(0x6000, 1, 2)", "TypeError: peek() takes from 1 to 2 arguments (3 given)"),
+            ("poke(0x6000, [1])", "TypeError: 'list' object cannot be interpreted as an integer"),
+        ] {
+            assert_eq!(r.exec(line, 200).unwrap().text, format!("{err}\n"), "{line}");
+        }
+        assert!(r.m.sys.mem.fast[0x80..0x84].iter().zip(&before[0x80..0x84]).all(|(a, b)| a == b), "nothing written in the zero page");
+        assert_eq!(r.m.sys.mem.fast[0x2_0000..0x2_0010], mid[..], "nothing written in bank $02");
+        // Reads of the rest are allowed: the heap, zero page, the ROM.
+        assert_eq!(r.exec("print(len(peek(0x0, 256)), peek(0xFE0000, 1))", 200).unwrap().text, "256 bytearray(b'P')\n");
     }
 
     /// T6b U1: `iigs` is a built-in module of natives. Each is bound into

@@ -76,7 +76,7 @@ ec_strargs: .byte "TypeError: str() takes at most 1 argument (",5," given)",0
 ec_runargs: .byte "TypeError: run() takes from 0 to 1 positional arguments but ",5," were given",0
 ec_runsrc: .byte "TypeError: run() argument must be str, not ",2,0
 ec_runnul: .byte "SyntaxError: source code string cannot contain null bytes",0
-ec_peekargs: .byte "TypeError: peek() takes exactly one argument (",5," given)",0
+ec_peekargs: .byte "TypeError: peek() takes from 1 to 2 arguments (",5," given)",0
 ec_pokeargs: .byte "TypeError: poke() takes exactly 2 arguments (",5," given)",0
 ec_address: .byte "ValueError: address must be in range(0, 0x1000000)",0
 ec_byte: .byte "ValueError: byte must be in range(0, 256)",0

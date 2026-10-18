@@ -29,6 +29,8 @@
         LONG ba_pop_l, ba_pop
         LONG ba_clear_l, ba_clear
         LONG ba_copy_l, ba_copy
+        LONG bk_peek_l, bk_peek         ; (U4: block peek and poke)
+        LONG bk_poke_l, bk_poke
 
 BA_CHUNK   = 2048           ; bytes a move does between ticks (~14,000
                             ; cycles: well under a frame)
@@ -47,7 +49,10 @@ ba_sl      = ba_s + 4       ; a slice kept across a call (4)
 ba_src     = ba_sl + 4      ; a source's bytes (4)
 ba_t       = ba_src + 4     ; a source's length
 ba_zf      = ba_t + 2       ; ba_alloc: 1 zeroes the bytes, 0 leaves them
-BA_END     = ba_zf + 2
+bk_a       = ba_zf + 2      ; block peek/poke: the address (4),
+bk_e       = bk_a + 4       ; the span's end (4),
+bk_w       = bk_e + 4       ; 1 a poke (every span refused), 0 a peek (I/O)
+BA_END     = bk_w + 2
         .assert BA_END <= $032100, "bytearray's state runs past graphics' region"
 
 ; ---- making one ---------------------------------------------------------
@@ -1604,6 +1609,226 @@ ba_copy:
         jsr ba_move
         brl ba_r0obj
 
+; ---- block peek and poke (U4) -----------------------------------------
+
+; peek(address, n): a new bytearray of the n bytes from address. A span
+; on the I/O page is refused (a read there is a soft switch), checked
+; whole before a byte is read.
+; Entry A16 I16 (bi_args: address, n); exit A16 I16, r0 the bytearray.
+bk_peek:
+        jsr bk_addr             ; bk_a
+        ldy #4                  ; n
+        lda [bi_args],y
+        sta t0
+        ldy #6
+        lda [bi_args],y
+        sta t0+2
+        jsl bi_int_l
+        lda m0+2
+        bpl @nneg
+        ldx #ed_baneg & $FFFF
+        jml ts_raise_fd_l
+@nneg:  beq @fits
+        lda #$FFFF              ; (MemoryError)
+        sta m0
+@fits:  lda m0
+        sta f:ba_t
+        lda #0
+        jsr bk_check
+        lda f:ba_t
+        jsr ba_allocn
+        lda f:bk_a
+        sta p1
+        lda f:bk_a+2
+        sta p1+2
+        lda f:ba_obj
+        sta p2
+        lda f:ba_obj+2
+        sta p2+2
+        jsr ba_bytes2           ; p1 = its bytes: the destination
+        lda p1
+        sta p2
+        lda p1+2
+        sta p2+2
+        lda f:bk_a
+        sta p1
+        lda f:bk_a+2
+        sta p1+2
+        lda f:ba_t
+        jsr bk_move
+        brl ba_r0obj
+
+; poke(address, data), data a bytearray or str: its bytes from address,
+; every protected span refused, checked whole before a byte moves. Carry
+; clear (nothing done) when data is something else: poke's byte.
+; Entry A16 I16 (bi_args: address, data); exit A16 I16, r0 None.
+bk_poke:
+        ldy #4
+        lda [bi_args],y
+        sta t0
+        ldy #6
+        lda [bi_args],y
+        sta t0+2
+        jsr ba_bytes
+        bcs @bytes
+        rts
+@bytes: lda f:ba_len
+        sta f:ba_t
+        jsr bk_addr
+        lda #1
+        jsr bk_check
+        ldy #4                  ; the data's bytes again (bi_int took t0)
+        lda [bi_args],y
+        sta t0
+        ldy #6
+        lda [bi_args],y
+        sta t0+2
+        jsr ba_bytes
+        lda f:bk_a
+        sta p2
+        lda f:bk_a+2
+        sta p2+2
+        lda f:ba_t
+        jsr bk_move
+        jsr ba_none
+        sec
+        rts
+
+; bk_a = the address (the first argument): an int, 0 - $FFFFFF.
+; Entry A16 I16; exit A16 I16. A, X, Y, t0, m0 clobbered.
+bk_addr:
+        lda [bi_args]
+        sta t0
+        ldy #2
+        lda [bi_args],y
+        sta t0+2
+        jsl bi_int_l
+        lda m0+2
+        cmp #$0100
+        bcs bk_past
+        sta f:bk_a+2
+        lda m0
+        sta f:bk_a
+        rts
+; ValueError: past $FFFFFF ($FC's message, poke's own).
+bk_past:
+        ldx #ec_address & $FFFF
+        jml ts_raise_fc_l
+
+; Refuse the span bk_a .. bk_a + ba_t if it touches a protected one
+; (A = 1, a poke: every span in bk_spans; 0, a peek: the I/O page's).
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+bk_check:
+        sta f:bk_w
+        lda f:ba_t
+        beq @x                  ; (nothing touched)
+        clc
+        adc f:bk_a
+        sta f:bk_e
+        lda f:bk_a+2
+        adc #0
+        sta f:bk_e+2
+        cmp #$0100              ; past $FFFFFF (an end of $1000000 is the top)
+        bcc @in
+        bne bk_past
+        lda f:bk_e
+        bne bk_past
+@in:    ldx #$0000
+@s:     lda bk_spans+8,x        ; (0: the end)
+        beq @x
+        lda bk_spans+10,x       ; a peek: the I/O page's only
+        and #$00FF
+        ora f:bk_w
+        beq @next
+        lda f:bk_a              ; overlap: a < end and e > start
+        cmp bk_spans+4,x
+        lda f:bk_a+2
+        sbc bk_spans+6,x
+        bcs @next
+        lda bk_spans,x
+        cmp f:bk_e
+        lda bk_spans+2,x
+        sbc f:bk_e+2
+        bcs @next
+        lda bk_spans+8,x
+        tax
+        jml ts_raise_fd_l
+@next:  txa
+        clc
+        adc #12
+        tax
+        bra @s
+@x:     rts
+
+; The protected spans: start, end (4 each), the message, 1 when a peek is
+; refused there too (the I/O page).
+bk_spans:
+        .dword $000000, $000100
+        .word ed_bkzp & $FFFF, 0
+        .dword $000100, $000400
+        .word ed_bkstk & $FFFF, 0
+        .dword $000800, $002000
+        .word ed_bkvm & $FFFF, 0
+        .dword $00C000, $00D000
+        .word ed_bkio & $FFFF, 1
+        .dword $01C000, $01D000
+        .word ed_bkio & $FFFF, 1
+        .dword $020000, $050000
+        .word ed_bkb2 & $FFFF, 0
+        .dword $050000, $E00000
+        .word ed_bkb5 & $FFFF, 0
+        .dword $E0C000, $E0D000
+        .word ed_bkio & $FFFF, 1
+        .dword $E1C000, $E1D000
+        .word ed_bkio & $FFFF, 1
+        .dword 0, 0
+        .word 0, 0
+
+; Move A bytes from [p1] to [p2], either side crossing a bank's end: one
+; MVN per piece that stays inside both banks.
+; Entry A16 I16; exit A16 I16. A, X, Y, p1, p2 clobbered.
+bk_move:
+        sta f:ba_k              ; bytes left
+@piece: lda f:ba_k
+        beq @x
+        sta f:bk_e              ; bk_e: this piece, at most what's left,
+        lda #$0000              ; and the room to p1's bank's end
+        sec                     ; ($0000: all 65536)
+        sbc p1
+        beq @r2
+        cmp f:bk_e
+        bcs @r2
+        sta f:bk_e
+@r2:    lda #$0000              ; and to p2's
+        sec
+        sbc p2
+        beq @go
+        cmp f:bk_e
+        bcs @go
+        sta f:bk_e
+@go:    lda f:ba_k
+        sec
+        sbc f:bk_e
+        sta f:ba_k
+        lda f:bk_e
+        jsr ba_move             ; (its count is ba_n's)
+        lda f:bk_e              ; past the piece, banks and all
+        clc
+        adc p1
+        sta p1
+        lda p1+2
+        adc #0
+        sta p1+2
+        lda f:bk_e
+        clc
+        adc p2
+        sta p2
+        lda p2+2
+        adc #0
+        sta p2+2
+        bra @piece
+@x:     rts
+
 ; Print repr(t0), t0 a bytearray: bytearray(b'...') as CPython writes
 ; one: "..." when it holds a ' and no ", a ' escaped either way, \t \n
 ; \r \\ and \xNN for the rest outside ' ' .. '~'.
@@ -1739,3 +1964,9 @@ ed_bamul:  .byte "TypeError: can't multiply sequence by non-int of type '",3,"'"
 ed_baext:  .byte "TypeError: can't extend bytearray with ",2,0
 ed_bapope: .byte "IndexError: pop from empty bytearray",0
 ed_bapopi: .byte "IndexError: pop index out of range",0
+ed_bkzp:   .byte "ValueError: ",1,"() refused: $0000-$00FF is the zero page",0
+ed_bkstk:  .byte "ValueError: ",1,"() refused: $0100-$03FF is the stack and the input line",0
+ed_bkvm:   .byte "ValueError: ",1,"() refused: $0800-$1FFF is Threadsnake's registers and stack",0
+ed_bkio:   .byte "ValueError: ",1,"() refused: $C000-$CFFF is the I/O page",0
+ed_bkb2:   .byte "ValueError: ",1,"() refused: banks $02-$04 are Threadsnake's program, compiler and names",0
+ed_bkb5:   .byte "ValueError: ",1,"() refused: banks $05-$DF are Threadsnake's names and heap",0
