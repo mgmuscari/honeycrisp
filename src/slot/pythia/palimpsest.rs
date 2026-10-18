@@ -164,9 +164,24 @@ pub fn top_level_constants(src: &str) -> Vec<Def> {
     out
 }
 
-/// A source memory entry that is a constant, not a def or class.
+/// The module-level imports in `src` (reviewer #19: a saved def that
+/// uses `iigs` needs its import to run): each line at the margin that is
+/// `import ...` or `from ... import ...`, kept under itself as its name,
+/// so a repeat is one entry.
+pub fn top_level_imports(src: &str) -> Vec<Def> {
+    src.lines().enumerate().filter(|(_, l)| is_import(l))
+        .map(|(i, l)| Def { name: l.trim_end().to_string(), head: l.trim_end().to_string(), line: i + 1, source: l.trim_end().to_string() })
+        .collect()
+}
+
+/// A source memory entry that is an import line.
+fn is_import(src: &str) -> bool {
+    src.starts_with("import ") || (src.starts_with("from ") && src.contains(" import "))
+}
+
+/// A source memory entry that is a constant, not a def, class or import.
 fn is_constant(src: &str) -> bool {
-    !(src.starts_with("def ") || src.starts_with("class ") || src.starts_with('@'))
+    !(src.starts_with("def ") || src.starts_with("class ") || src.starts_with('@') || is_import(src))
 }
 
 /// YOUR DEFINITIONS for the prompt, the latest last, at most this long.
@@ -176,7 +191,7 @@ const SOURCE_MAX: usize = 3000;
 
 fn render_definitions(defs: &[(String, String)]) -> String {
     let consts: Vec<&str> = defs.iter().filter(|(_, s)| is_constant(s)).map(|(n, _)| n.as_str()).collect();
-    let defs: Vec<&(String, String)> = defs.iter().filter(|(_, s)| !is_constant(s)).collect();
+    let defs: Vec<&(String, String)> = defs.iter().filter(|(_, s)| !is_constant(s) && !is_import(s)).collect();
     let mut lines: Vec<String> = defs.iter().rev().map(|(name, src)| {
         let head = top_level_defs(src).into_iter().find(|d| &d.name == name).map_or(name.clone(), |d| d.head);
         let n = src.lines().count();
@@ -244,9 +259,10 @@ fn save_text(defs: &[(String, String)], names: &[String]) -> Result<(String, usi
     let missing: Vec<&str> = names.iter().filter(|n| !defs.iter().any(|(d, _)| d == *n)).map(String::as_str).collect();
     if !missing.is_empty() { return Err(format!("{}: no definition of that name from your execs", missing.join(", "))); }
     let mut text = String::new();
+    for (_, src) in defs.iter().filter(|(_, s)| is_import(s)) { text.push_str(src); text.push('\n'); }
     let consts: Vec<_> = defs.iter().filter(|(_, s)| is_constant(s)).collect();
     for (_, src) in &consts { text.push_str(src); text.push('\n'); }
-    let picked: Vec<_> = defs.iter().filter(|(n, s)| !is_constant(s) && names.contains(n)).collect();
+    let picked: Vec<_> = defs.iter().filter(|(n, s)| !is_constant(s) && !is_import(s) && names.contains(n)).collect();
     for (_, src) in &picked { text.push('\n'); text.push_str(src); text.push('\n'); }
     Ok((text.trim_start_matches('\n').to_string(), picked.len(), consts.len()))
 }
@@ -469,6 +485,7 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
                         let upto = if !r.raised { Some(usize::MAX) } else { r.base_line.map(usize::from) };
                         let mut ran_defs = top_level_defs(&source);
                         ran_defs.extend(top_level_constants(&source));
+                        ran_defs.extend(top_level_imports(&source));
                         ran_defs.sort_by_key(|d| d.line);
                         for d in ran_defs.into_iter().filter(|d| upto.is_some_and(|u| d.line < u)) {
                             env.define(&d.name, &d.source);
@@ -823,8 +840,9 @@ const SOURCE: &str = "- do \"source\": input is names of your own top-level defs
 after STATE, lists those your execs ran, the latest of each, and your ALL_CAPS constants, kept across sessions \
 until the machine resets); their source is pinned: it shows with every turn until you redefine one or do \
 \"unsource\" (input: names, or none for all).\n\
-- do \"save\": input is NAME, then names of your defs and classes: writes your constants, then those, each the \
-latest, to the disk as NAME.py (save(name, src) on the machine). Rather than building the file's text yourself.\n";
+- do \"save\": input is NAME, then names of your defs and classes: writes your imports and constants, then \
+those, each the latest, to the disk as NAME.py (save(name, src) on the machine). Rather than building the file's \
+text yourself.\n";
 
 /// Pauses (P6).
 const PAUSES: &str = "An error your exec or eval doesn't catch comes back with its traceback (its frames, innermost \
@@ -1276,6 +1294,42 @@ nope: no definition of that name from your execs"), "{}", a[2]);
         let p = Palimpsest::new(false);
         let sys = p.system_prompt(&Config::default());
         assert!(sys.contains("do \"unsource\"") && sys.contains("do \"save\""), "{sys}");
+    }
+
+    #[test]
+    fn save_writes_the_imports_its_defs_use_and_the_module_runs() {
+        // Reviewer #19: a saved def that uses iigs must import and run.
+        let (_, env) = session(&[
+            reply("exec", &["import iigs", "from iigs import plot", "W = 3", "def draw():", "    iigs.plot(W, 1, 5)", "    plot(W + 1, 1, 6)"]),
+            reply("exec", &["import iigs", "ok = 1"]),
+            reply("save", &["DEMO", "draw"]),
+            reply("done", &["It was saved."]),
+        ]);
+        // (the second exec's import iigs is the latest: it comes after)
+        let text = "from iigs import plot\nimport iigs\nW = 3\n\ndef draw():\n    iigs.plot(W, 1, 5)\n    plot(W + 1, 1, 6)\n";
+        assert_eq!(saved(&env), [("DEMO".to_string(), text.to_string())]);
+        assert!(env.asked[3].contains("  constants: W\n") && !env.asked[3].contains("import iigs:"), "{}", env.asked[3]);
+        // On the machine: the save exec, then a fresh import of the module.
+        let save = env.proposals.iter().rev().find_map(|p| match p { Action::Exec { source, .. } => Some(String::from_utf8(source.clone()).unwrap()), _ => None }).unwrap();
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        r.insert_disk(&crate::prodos::build(&[], "LIBS", crate::prodos::BLOCKS_140K).unwrap()).unwrap();
+        assert_eq!(r.exec(&save, 20000).unwrap().text, "", "{save}");
+        let ls = r.exec("print(repr(open('DEMO.py').read()[:30]))", 3000).unwrap().text;
+        assert_eq!(r.exec("import DEMO; DEMO.draw(); print(DEMO.iigs.pixel(3, 1), DEMO.iigs.pixel(4, 1))", 3000).unwrap().text, "5 6\n", "{ls}");
+    }
+
+    #[test]
+    fn one_pin_longer_than_the_cap_is_cut_to_it() {
+        // Reviewer #19.2: one pinned def over SOURCE_MAX shows its first
+        // SOURCE_MAX bytes, not all of it. (An exec is at most 2,034
+        // bytes, so only a def made otherwise can be this long.)
+        let big = format!("def huge():\n{}", "    x = 1 # padding padding padding padding padding\n".repeat(100));
+        let mut defs = vec![];
+        crate::slot::pythia::machine::define_in(&mut defs, "huge", &big);
+        let mut pinned = vec!["huge".to_string()];
+        let out = render_pinned(&defs, &mut pinned).unwrap();
+        assert!(big.len() > 5000 && out.len() <= SOURCE_MAX + 60, "{} bytes", out.len());
+        assert!(out.ends_with("... (cut: it is longer than SOURCE shows)\n"), "{out}");
     }
 
     #[test]
