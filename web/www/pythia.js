@@ -11,14 +11,14 @@ export const KEY_STORE = "honeycrisp.pythia.key";
 
 export const OPENROUTER = { url: "https://openrouter.ai/api/v1", model: "deepseek/deepseek-v4.1-flash" };
 
-/** The settings a new visitor starts with: OpenRouter, max_tokens 4000,
+/** The settings a new visitor starts with: OpenRouter, max_tokens 16000,
  *  the other parameters the provider's own. */
 export function defaultSettings() {
   return {
     preset: "openrouter", endpoint: OPENROUTER.url, model: OPENROUTER.model, reasoning: "", maxSteps: 40, user: "",
     params: {
       temperature: { on: false, value: "0.7" }, top_p: { on: false, value: "0.9" },
-      max_tokens: { on: true, value: "4000" }, seed: { on: false, value: "0" },
+      max_tokens: { on: true, value: "16000" }, seed: { on: false, value: "0" },
     },
     target: "palimpsest", goal: "",
   };

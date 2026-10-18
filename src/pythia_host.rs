@@ -1007,7 +1007,7 @@ mod tests {
         let url = std::env::var("PYTHIA_URL").unwrap_or_else(|_| "http://localhost:1234/v1".into());
         let url = url.trim_end_matches("/chat/completions").to_string();
         let model = std::env::var("PYTHIA_MODEL").unwrap_or_else(|_| "qwen3.6-35b-a3b-ud-mlx".into());
-        let mt = std::env::var("PYTHIA_MAX_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(4000);
+        let mt = std::env::var("PYTHIA_MAX_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(16000);
         let backend = Http::new(&url, &model).with_vision().with_applesoft_listing().with_max_tokens(mt).with_max_steps(40);
         m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(backend))));
         grant_input(&mut m, 4).unwrap();

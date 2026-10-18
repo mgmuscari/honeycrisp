@@ -49,7 +49,7 @@ const USAGE: &str = "usage: honeycrisp [--rom FILE] [--disk FILE] [--disk2 FILE]
   --agent-steps N   agent step cap (default 40)
   --agent-temperature X  sampling temperature, 0-2 (default: the provider's)
   --agent-top-p X   nucleus sampling, 0-1 (default: the provider's)
-  --agent-max-tokens N  tokens per model call (default 4000, or
+  --agent-max-tokens N  tokens per model call (default 16000, or
                     PYTHIA_MAX_TOKENS); `default` leaves it to the provider
   --agent-seed N    sampling seed, 0 to 2^53-1 (default: none sent)
   --agent-keyboard  boot the disk as usual; the agent types on the real (ADB)
@@ -137,11 +137,11 @@ fn log_dir(flag: Option<&str>, env: Option<&str>) -> Option<std::path::PathBuf> 
 
 /// The agent's sampling parameters from `--agent-temperature`, `-top-p`,
 /// `-max-tokens` and `-seed` (in that order). Unset ones aren't sent, but
-/// max_tokens is 4000 unless the flag or PYTHIA_MAX_TOKENS says otherwise;
+/// max_tokens is 16000 unless the flag or PYTHIA_MAX_TOKENS says otherwise;
 /// `default` for any of them leaves it to the provider.
 fn agent_params(flags: [Option<&str>; 4], env_max: Option<&str>) -> Result<honeycrisp::slot::pythia::http::Params, String> {
     let [t, p, m, s] = flags.map(|f| match f.map(str::trim) { Some("default") => Some(""), f => f });
-    let m = match m.or(env_max.map(str::trim)) { None => "4000", Some("default") => "", Some(v) => v };
+    let m = match m.or(env_max.map(str::trim)) { None => "16000", Some("default") => "", Some(v) => v };
     honeycrisp::slot::pythia::http::Params::parse(t.unwrap_or(""), p.unwrap_or(""), m, s.unwrap_or(""))
         .map_err(|e| format!("--agent-{}", e.replacen('_', "-", 1)))
 }
@@ -1086,14 +1086,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_agents_parameters_come_from_flags_with_max_tokens_4000_unless_unset() {
+    fn the_agents_parameters_come_from_flags_with_max_tokens_16000_unless_unset() {
         use honeycrisp::slot::pythia::http::Params;
-        assert_eq!(agent_params([None; 4], None), Ok(Params { max_tokens: Some(4000), ..Params::default() }), "as before: 4000, nothing else sent");
+        assert_eq!(agent_params([None; 4], None), Ok(Params { max_tokens: Some(16000), ..Params::default() }), "16000 (4000 cut reasoning models short), nothing else sent");
         assert_eq!(agent_params([None; 4], Some("8000")).unwrap().max_tokens, Some(8000), "PYTHIA_MAX_TOKENS still counts");
         assert_eq!(agent_params([None, None, Some("2000"), None], Some("8000")).unwrap().max_tokens, Some(2000), "the flag wins");
         assert_eq!(agent_params([None, None, Some("default"), None], Some("8000")).unwrap().max_tokens, None, "`default`: the provider's");
         assert_eq!(agent_params([Some("0.3"), Some("0.9"), None, Some("7")], None),
-            Ok(Params { temperature: Some(0.3), top_p: Some(0.9), max_tokens: Some(4000), seed: Some(7) }));
+            Ok(Params { temperature: Some(0.3), top_p: Some(0.9), max_tokens: Some(16000), seed: Some(7) }));
         assert_eq!(agent_params([Some("default"), None, None, None], None).unwrap().temperature, None);
         let e = agent_params([Some("3"), None, None, None], None).unwrap_err();
         assert!(e.contains("--agent-temperature"), "names the flag: {e}");
