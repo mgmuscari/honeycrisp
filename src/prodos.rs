@@ -165,6 +165,18 @@ pub fn prodos_stamp(unix: i64) -> [u8; 4] {
     [d[0], d[1], minute, hour]
 }
 
+/// The page's New Blank Disk: a freshly formatted volume for Threadsnake
+/// work, holding only an empty name map (PYNAMES, a TXT file to ProDOS 8
+/// and GS/OS), so any Python name can be written to it; what
+/// honeycrisp-disk makes of an empty folder. `blocks` is BLOCKS_140K or
+/// BLOCKS_800K. Blocks 0 and 1 are zero: a data disk, not a boot disk.
+pub fn blank_at(volume: &str, blocks: usize, stamp: [u8; 4]) -> Result<Vec<u8>, String> {
+    if blocks != BLOCKS_140K && blocks != BLOCKS_800K {
+        return Err(format!("a blank disk is {BLOCKS_140K} or {BLOCKS_800K} blocks, not {blocks}"));
+    }
+    build_at(&[], volume, blocks, stamp)
+}
+
 /// A ProDOS image of `nodes` named `volume`, `blocks` blocks long, with no
 /// dates (the tests' images: the same bytes every run).
 pub fn build(nodes: &[Node], volume: &str, blocks: usize) -> Result<Vec<u8>, String> {
@@ -175,26 +187,11 @@ pub fn build(nodes: &[Node], volume: &str, blocks: usize) -> Result<Vec<u8>, Str
 /// every entry's creation and modification date (honeycrisp-disk: the
 /// host's clock, so a volume's identity means something, mailbox #10).
 pub fn build_at(nodes: &[Node], volume: &str, blocks: usize, stamp: [u8; 4]) -> Result<Vec<u8>, String> {
-    build_with(nodes, volume, blocks, stamp, true)
-}
-
-/// A freshly formatted volume: no files at all, not even a name map (the
-/// page's New Blank Disk; Threadsnake reads and writes a map-less root by
-/// the default spelling). `blocks` is BLOCKS_140K or BLOCKS_800K. Blocks 0
-/// and 1 are zero: no boot loader, so it is a data disk.
-pub fn blank_at(volume: &str, blocks: usize, stamp: [u8; 4]) -> Result<Vec<u8>, String> {
-    if blocks != BLOCKS_140K && blocks != BLOCKS_800K {
-        return Err(format!("a blank disk is {BLOCKS_140K} or {BLOCKS_800K} blocks, not {blocks}"));
-    }
-    build_with(&[], volume, blocks, stamp, false)
-}
-
-fn build_with(nodes: &[Node], volume: &str, blocks: usize, stamp: [u8; 4], maps: bool) -> Result<Vec<u8>, String> {
     if !valid_prodos(volume) {
         return Err(format!("{volume:?} is not a ProDOS volume name"));
     }
     let bitmap_blocks = blocks.div_ceil(4096);
-    let mut b = Builder { img: vec![0; blocks * BLOCK], used: vec![false; blocks], stamp, maps };
+    let mut b = Builder { img: vec![0; blocks * BLOCK], used: vec![false; blocks], stamp };
     for k in 0..VOL_KEY + VOL_BLOCKS + bitmap_blocks {
         b.used[k] = true;
     }
@@ -217,8 +214,6 @@ struct Builder {
     img: Vec<u8>,
     used: Vec<bool>,
     stamp: [u8; 4],
-    /// Every directory gets a name map (false: a blank volume, no files).
-    maps: bool,
 }
 
 impl Builder {
@@ -254,10 +249,8 @@ impl Builder {
         }
         // The entries: (ProDOS name, storage type, file type, key block, blocks used, eof).
         let mut entries: Vec<(String, u8, u8, usize, usize, usize, Option<usize>)> = Vec::new();
-        if self.maps {
-            let (key, used, st) = self.file(index.as_bytes())?;
-            entries.push((INDEX_NAME.into(), st, TXT, key, used, index.len(), None));
-        }
+        let (key, used, st) = self.file(index.as_bytes())?;
+        entries.push((INDEX_NAME.into(), st, TXT, key, used, index.len(), None));
         for (node, s) in nodes.iter().zip(&spelled) {
             match node {
                 Node::File(n, data) => {
@@ -333,7 +326,7 @@ impl Builder {
             }
         }
         for (i, bk, slot) in subdirs {
-            let Node::Dir(py, kids) = &nodes[i - self.maps as usize] else { unreachable!() };
+            let Node::Dir(py, kids) = &nodes[i - 1] else { unreachable!() };
             let (pname, ..) = &entries[i];
             let key = entries[i].3;
             let sub = if path == "/" { py.clone() } else { format!("{path}/{py}") };

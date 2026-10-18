@@ -74,9 +74,11 @@ pub fn board_describe(json: &str) -> Result<String, String> {
     Ok(serde_json::to_string(&p.faults.iter().map(|f| f.site.describe()).collect::<Vec<_>>()).expect("strings serialize"))
 }
 
-/// New Blank Disk: a formatted, empty ProDOS volume named `name`, `kb`
-/// 140 (5.25") or 800 (3.5"), dated `unix_secs` (the page's clock), as a
-/// `.po` image. The disk tool's builder (prodos::blank_at), not a copy.
+/// New Blank Disk: a formatted ProDOS volume named `name`, `kb` 140
+/// (5.25") or 800 (3.5"), dated `unix_secs` (the page's clock), as a `.po`
+/// image, holding only an empty name map (PYNAMES) so Threadsnake can
+/// write any Python name to it. The disk tool's builder (prodos::blank_at),
+/// not a copy.
 #[wasm_bindgen]
 pub fn blank_volume(name: &str, kb: u32, unix_secs: f64) -> Result<Vec<u8>, String> {
     use honeycrisp::prodos::{blank_at, prodos_stamp, BLOCKS_140K, BLOCKS_800K};
@@ -852,7 +854,7 @@ mod tests {
     // ---- Blank disks: File, New Blank Disk ---------------------------------
 
     #[test]
-    fn a_blank_volume_of_either_size_passes_the_fsck_and_is_empty() {
+    fn a_blank_volume_of_either_size_passes_the_fsck_and_holds_only_an_empty_name_map() {
         use honeycrisp::prodos::{check, Volume, BLOCKS_140K, BLOCKS_800K};
         for (kb, blocks) in [(140, BLOCKS_140K), (800, BLOCKS_800K)] {
             let img = blank_volume("WORK.DISK", kb, 1_791_712_861.0).unwrap();
@@ -861,9 +863,12 @@ mod tests {
             assert!(r.ok() && r.leaks.is_empty(), "{kb}K: {r:?}");
             let v = Volume::new(&img);
             assert_eq!(v.name(), "WORK.DISK");
-            assert!(v.entries(2).is_empty(), "{kb}K: {:?}", v.entries(2));
-            // Everything but the boot blocks, the volume directory and the bitmap is free.
-            assert_eq!(v.free_blocks(), blocks - 2 - 4 - blocks.div_ceil(4096), "{kb}K");
+            // Only the name map, empty: Threadsnake can write any Python name.
+            let e = v.entries(2);
+            assert_eq!(e.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), [honeycrisp::prodos::INDEX_NAME], "{kb}K");
+            assert_eq!(v.read(&e[0]), format!("{}\r", honeycrisp::prodos::INDEX_HEAD).into_bytes(), "{kb}K");
+            // Everything but the boot blocks, the volume directory, the bitmap and the map's one block is free.
+            assert_eq!(v.free_blocks(), blocks - 2 - 4 - blocks.div_ceil(4096) - 1, "{kb}K");
             // Dated by the clock it was given: 2026-10-11 is ProDOS (26<<9 | 10<<5 | 11).
             let date = u16::from_le_bytes([img[2 * 512 + 4 + 0x18], img[2 * 512 + 4 + 0x19]]);
             assert_eq!(date, 26 << 9 | 10 << 5 | 11, "{kb}K");
