@@ -165,6 +165,18 @@ pub fn prodos_stamp(unix: i64) -> [u8; 4] {
     [d[0], d[1], minute, hour]
 }
 
+/// The page's New Blank Disk: a freshly formatted volume for Threadsnake
+/// work, holding only an empty name map (PYNAMES, a TXT file to ProDOS 8
+/// and GS/OS), so any Python name can be written to it; what
+/// honeycrisp-disk makes of an empty folder. `blocks` is BLOCKS_140K or
+/// BLOCKS_800K. Blocks 0 and 1 are zero: a data disk, not a boot disk.
+pub fn blank_at(volume: &str, blocks: usize, stamp: [u8; 4]) -> Result<Vec<u8>, String> {
+    if blocks != BLOCKS_140K && blocks != BLOCKS_800K {
+        return Err(format!("a blank disk is {BLOCKS_140K} or {BLOCKS_800K} blocks, not {blocks}"));
+    }
+    build_at(&[], volume, blocks, stamp)
+}
+
 /// A ProDOS image of `nodes` named `volume`, `blocks` blocks long, with no
 /// dates (the tests' images: the same bytes every run).
 pub fn build(nodes: &[Node], volume: &str, blocks: usize) -> Result<Vec<u8>, String> {

@@ -74,6 +74,22 @@ pub fn board_describe(json: &str) -> Result<String, String> {
     Ok(serde_json::to_string(&p.faults.iter().map(|f| f.site.describe()).collect::<Vec<_>>()).expect("strings serialize"))
 }
 
+/// New Blank Disk: a formatted ProDOS volume named `name`, `kb` 140
+/// (5.25") or 800 (3.5"), dated `unix_secs` (the page's clock), as a `.po`
+/// image, holding only an empty name map (PYNAMES) so Threadsnake can
+/// write any Python name to it. The disk tool's builder (prodos::blank_at),
+/// not a copy.
+#[wasm_bindgen]
+pub fn blank_volume(name: &str, kb: u32, unix_secs: f64) -> Result<Vec<u8>, String> {
+    use honeycrisp::prodos::{blank_at, prodos_stamp, BLOCKS_140K, BLOCKS_800K};
+    let blocks = match kb {
+        140 => BLOCKS_140K,
+        800 => BLOCKS_800K,
+        _ => return Err(format!("a blank disk is 140K or 800K, not {kb}K")),
+    };
+    blank_at(name, blocks, prodos_stamp(unix_secs as i64))
+}
+
 /// One machine and its monitor. Errors reach JS as thrown strings.
 #[wasm_bindgen]
 pub struct Emulator {
@@ -834,5 +850,47 @@ mod tests {
         e.eject(0);
         assert!(e.disk_image(0).is_none());
         assert!(e.insert_disk(1, vec![0; 1234], "odd.po").is_err());
+    }
+    // ---- Blank disks: File, New Blank Disk ---------------------------------
+
+    #[test]
+    fn a_blank_volume_of_either_size_passes_the_fsck_and_holds_only_an_empty_name_map() {
+        use honeycrisp::prodos::{check, Volume, BLOCKS_140K, BLOCKS_800K};
+        for (kb, blocks) in [(140, BLOCKS_140K), (800, BLOCKS_800K)] {
+            let img = blank_volume("WORK.DISK", kb, 1_791_712_861.0).unwrap();
+            assert_eq!(img.len(), blocks * 512, "{kb}K");
+            let r = check(&img);
+            assert!(r.ok() && r.leaks.is_empty(), "{kb}K: {r:?}");
+            let v = Volume::new(&img);
+            assert_eq!(v.name(), "WORK.DISK");
+            // Only the name map, empty: Threadsnake can write any Python name.
+            let e = v.entries(2);
+            assert_eq!(e.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), [honeycrisp::prodos::INDEX_NAME], "{kb}K");
+            assert_eq!(v.read(&e[0]), format!("{}\r", honeycrisp::prodos::INDEX_HEAD).into_bytes(), "{kb}K");
+            // Everything but the boot blocks, the volume directory, the bitmap and the map's one block is free.
+            assert_eq!(v.free_blocks(), blocks - 2 - 4 - blocks.div_ceil(4096) - 1, "{kb}K");
+            // Dated by the clock it was given: 2026-10-11 is ProDOS (26<<9 | 10<<5 | 11).
+            let date = u16::from_le_bytes([img[2 * 512 + 4 + 0x18], img[2 * 512 + 4 + 0x19]]);
+            assert_eq!(date, 26 << 9 | 10 << 5 | 11, "{kb}K");
+        }
+    }
+
+    #[test]
+    fn a_blank_volume_goes_into_a_drive_and_saves_back_unchanged() {
+        let mut e = palimpsest();
+        for (drive, kb) in [(0, 800), (1, 140)] {
+            let img = blank_volume("BLANK", kb, 0.0).unwrap();
+            e.insert_disk(drive, img.clone(), "BLANK.po").unwrap();
+            assert_eq!(e.disk_image(drive).unwrap(), img, "{kb}K");
+        }
+    }
+
+    #[test]
+    fn a_blank_volume_refuses_a_bad_name_or_size() {
+        for bad in ["", "lower", "1ST", "A NAME", "SIXTEEN.CHARS.AB", "UNDER_SCORE"] {
+            assert!(blank_volume(bad, 140, 0.0).is_err(), "{bad:?}");
+        }
+        assert!(blank_volume("FIFTEEN.CHARS.A", 800, 0.0).is_ok());
+        assert!(blank_volume("GOOD", 400, 0.0).is_err());
     }
 }

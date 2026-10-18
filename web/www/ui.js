@@ -106,19 +106,22 @@ export function openWindow(win, at) {
   front(win);
 }
 
-export function initWindows(onClose) {
+/** `onMoved(win)`: a title-bar drag ended. */
+export function initWindows(onClose, onMoved = () => {}) {
   for (const win of document.querySelectorAll(".window")) {
     win.addEventListener("pointerdown", () => front(win));
     const bar = win.querySelector(".titlebar");
     bar.addEventListener("pointerdown", (e) => {
-      if (e.target.closest("button")) return;
+      if (e.target.closest("button") || e.button !== 0) return;
       const r = win.getBoundingClientRect(), dx = e.clientX - r.left, dy = e.clientY - r.top;
       const top = document.getElementById("desktop").getBoundingClientRect().top;
+      let moved = false;
       const move = (m) => {
+        moved = true;
         win.style.left = `${Math.max(0, Math.min(innerWidth - 40, m.clientX - dx))}px`;
         win.style.top = `${Math.max(0, m.clientY - dy - top)}px`;
       };
-      const up = () => { removeEventListener("pointermove", move); removeEventListener("pointerup", up); };
+      const up = () => { removeEventListener("pointermove", move); removeEventListener("pointerup", up); if (moved) onMoved(win); };
       addEventListener("pointermove", move);
       addEventListener("pointerup", up);
     });

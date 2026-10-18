@@ -101,6 +101,35 @@ canvas.px { display: inline-block; vertical-align: middle; image-rendering: pixe
 .hint { margin: 0; padding: 0 calc(4 * var(--u)) calc(4 * var(--u)); opacity: .7; }
 #win-machine:not(.running) .strip .btn:not([data-act="joystick"]) { opacity: .35; pointer-events: none; }
 
+/* Desktops: the machine's window is sized (frame.js) and the picture takes
+   what its title, info bar, buttons and hint leave. Phones: see below. */
+body:not(.mobile) #win-machine { display: flex; flex-direction: column; min-width: 0; }
+body:not(.mobile) #win-machine > * { flex: none; }
+body:not(.mobile) #win-machine > .screen { flex: 1 1 0; min-height: 0; align-items: center; overflow: hidden; }
+body:not(.mobile) #win-machine > .hint { padding-right: calc(14 * var(--u)); }
+.grip { display: none; position: absolute; z-index: 2; touch-action: none; }
+body:not(.mobile) .grip { display: block; }
+.grip[data-edge="n"], .grip[data-edge="s"] { left: calc(6 * var(--u)); right: calc(6 * var(--u)); height: calc(4 * var(--u)); cursor: ns-resize; }
+.grip[data-edge="e"], .grip[data-edge="w"] { top: calc(6 * var(--u)); bottom: calc(6 * var(--u)); width: calc(4 * var(--u)); cursor: ew-resize; }
+.grip[data-edge="n"] { top: calc(-3 * var(--u)); }
+.grip[data-edge="s"] { bottom: calc(-3 * var(--u)); }
+.grip[data-edge="e"] { right: calc(-3 * var(--u)); }
+.grip[data-edge="w"] { left: calc(-3 * var(--u)); }
+.grip[data-edge="nw"], .grip[data-edge="ne"], .grip[data-edge="sw"] { width: calc(7 * var(--u)); height: calc(7 * var(--u)); }
+.grip[data-edge="nw"] { top: calc(-3 * var(--u)); left: calc(-3 * var(--u)); cursor: nwse-resize; }
+.grip[data-edge="ne"] { top: calc(-3 * var(--u)); right: calc(-3 * var(--u)); cursor: nesw-resize; }
+.grip[data-edge="sw"] { bottom: calc(-3 * var(--u)); left: calc(-3 * var(--u)); cursor: nesw-resize; }
+/* The size box: two overlapping squares in the bottom-right corner. */
+.grip[data-edge="se"] {
+  right: 0; bottom: 0; width: calc(11 * var(--u)); height: calc(11 * var(--u)); cursor: nwse-resize;
+  background: #fff; border-left: var(--u) solid #000; border-top: var(--u) solid #000;
+}
+.grip[data-edge="se"]::before, .grip[data-edge="se"]::after { content: ""; position: absolute; border: var(--u) solid #000; background: #fff; }
+.grip[data-edge="se"]::before { left: calc(3 * var(--u)); top: calc(3 * var(--u)); width: calc(6 * var(--u)); height: calc(6 * var(--u)); }
+.grip[data-edge="se"]::after { left: calc(1 * var(--u)); top: calc(1 * var(--u)); width: calc(4 * var(--u)); height: calc(4 * var(--u)); }
+body.resizing, body.resizing * { user-select: none; }
+body.mobile .desk-only { display: none !important; }
+
 /* Buttons: round-cornered, the default one ringed. */
 .btn {
   display: inline-flex; align-items: center; justify-content: center; min-width: calc(40 * var(--u));

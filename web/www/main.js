@@ -1,12 +1,14 @@
 // Honeycrisp in the browser: the desktop is the launcher, the machine runs
 // in a window on it. Files are read locally and never leave the browser.
 
-import init, { Emulator, board_catalog, board_describe, board_random, catalog, font, keyEvent } from "./pkg/honeycrisp_web.js";
+import init, { Emulator, blank_volume, board_catalog, board_describe, board_random, catalog, font, keyEvent } from "./pkg/honeycrisp_web.js";
 import * as ui from "./ui.js";
 import * as store from "./store.js";
 import * as softkb from "./softkb.js";
 import { STEPS } from "./tutorial.js";
 import * as pythia from "./pythia.js";
+import * as frame from "./frame.js";
+import * as blank from "./blank.js";
 
 const $ = (id) => document.getElementById(id);
 const wasm = await init();
@@ -159,6 +161,40 @@ async function trash(slot) {
   }
 }
 
+/** New Blank Disk: a size and a ProDOS volume name (checked as it is
+ * typed), formatted by the core and inserted like a file. */
+async function newBlankDisk(d) {
+  const made = await ui.dialog((inner, done) => {
+    let kb = 800;
+    const name = textField("Volume name", "BLANK", { autocapitalize: "characters", "aria-describedby": "blank-problem" });
+    const problem = ui.el("p", { class: "note problem", id: "blank-problem", role: "alert" });
+    const say = (text) => ui.setText(problem, text);
+    name.input.addEventListener("input", () => {
+      const at = name.input.selectionStart;
+      name.input.value = name.input.value.toUpperCase();
+      name.input.setSelectionRange(at, at);
+      say(blank.volumeProblem(name.input.value));
+    });
+    const accept = () => {
+      const v = name.input.value, p = blank.volumeProblem(v);
+      if (p) { say(p); name.input.focus(); return; }
+      try { done({ name: blank.fileName(v), bytes: blank_volume(v, kb, Date.now() / 1000) }); } catch (e) { say(String(e)); }
+    };
+    name.input.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); accept(); } });
+    inner.append(
+      ui.el("h2", {}, ui.t(`New Blank Disk ${d + 1}`, "b")),
+      ui.el("fieldset", {}, ui.el("legend", {}, ui.t("Size")),
+        blank.SIZES.map((s) => ui.radio("blank-size", s.label, s.kb === kb, () => { kb = s.kb; }))),
+      name.row, problem,
+      ui.el("p", { class: "note" }, ui.t("A letter, then letters, digits or periods; 15 at most.")),
+      ui.el("div", { class: "buttons" }, ui.button("Cancel", () => done(null)), ui.button("Create", accept, "default")),
+    );
+    setTimeout(() => name.input.select());
+    return { cancelValue: null };
+  });
+  if (made) await load(`disk${d}`, new File([made.bytes], made.name));
+}
+
 // ---------- The machine -------------------------------------------------
 
 function applyLook() {
@@ -290,6 +326,7 @@ const phone = () => PHONE.matches;
 function applyPhone() {
   document.body.classList.toggle("mobile", phone());
   if (!phone()) $("menubar").classList.remove("sheet");
+  placeMachine();
   fit();
 }
 PHONE.addEventListener("change", applyPhone);
@@ -307,21 +344,100 @@ function fitPhone() {
   canvas.style.height = `${464 * s}px`;
 }
 
-/** The picture at the largest whole scale that fits (any scale if none does). */
+/** The picture as big as its box: the window's screen (which hugs it), or
+ * the whole display at full screen, crisp there where that costs little. */
 function fit() {
   if (phone() && !document.fullscreenElement) return fitPhone();
   const fs = document.fullscreenElement === $("screen");
-  const desk = $("desktop").getBoundingClientRect();
-  const icons = document.querySelector(".icons").getBoundingClientRect().width;
-  const aw = fs ? innerWidth : desk.width - icons - 60;
-  const ah = fs ? innerHeight : desk.height - 150;
-  let s = Math.min(aw / 704, ah / 464);
-  if (s >= 1) s = Math.floor(s);
-  s = Math.max(s, 0.5);
-  canvas.style.width = `${704 * s}px`;
-  canvas.style.height = `${464 * s}px`;
+  const w = fs ? innerWidth : $("screen").clientWidth, h = fs ? innerHeight : $("screen").clientHeight;
+  const s = frame.scale(w, h, devicePixelRatio, fs);
+  canvas.style.width = `${frame.SCREEN_W * s}px`;
+  canvas.style.height = `${frame.SCREEN_H * s}px`;
 }
-addEventListener("resize", fit);
+
+// ---------- The machine's window (desktops) -----------------------------
+
+// It opens left of the icons, as big as fits there, hugging its picture;
+// it moves by its title bar and resizes by any edge or corner; where the
+// visitor puts it is remembered (frame.js), and a double-click on the
+// title bar, or Machine > Reset Window Size, forgets it.
+const machine = $("win-machine");
+const storage = () => { try { return localStorage; } catch { return null; } };
+const deskBox = () => { const d = $("desktop").getBoundingClientRect(); return { x: 0, y: 0, w: d.width, h: d.height }; };
+/** The desktop left of the icon column. */
+function openBox() {
+  const d = $("desktop").getBoundingClientRect(), icons = document.querySelector(".icons").getBoundingClientRect();
+  return { x: 0, y: 0, w: Math.max(frame.MIN.w + 2 * frame.MARGIN, icons.left - d.left), h: d.height };
+}
+/** What the window adds around its picture, at its current width. */
+function chrome() { const s = $("screen"); return { w: machine.offsetWidth - s.clientWidth, h: machine.offsetHeight - s.clientHeight }; }
+const rectOf = () => ({ x: machine.offsetLeft, y: machine.offsetTop, w: machine.offsetWidth, h: machine.offsetHeight });
+function setRect(r) {
+  Object.assign(machine.style, { left: `${r.x}px`, top: `${r.y}px`, width: `${r.w}px`, height: `${r.h}px` });
+  fit();
+}
+/** Settle `next(chrome)` a few times: the buttons and hint wrap anew at each width. */
+function settle(next) {
+  let r = next(chrome());
+  for (let i = 0; i < 3; i++) {
+    setRect(r);
+    const n = next(chrome());
+    if (n.w === r.w && n.h === r.h && n.x === r.x && n.y === r.y) break;
+    r = n;
+  }
+  setRect(r);
+  return r;
+}
+function placeDefault() {
+  const b = openBox();
+  setRect(frame.clampRect({ x: frame.MARGIN, y: frame.MARGIN, w: b.w - 2 * frame.MARGIN, h: b.h - 2 * frame.MARGIN }, b));
+  settle((c) => frame.defaultRect(b, c, devicePixelRatio));
+}
+/** The window shrunk around its picture after a resize, the edges that
+ * weren't dragged staying put. */
+function hug(edges) {
+  const start = rectOf();
+  return settle((c) => {
+    const s = frame.scale(start.w - c.w, start.h - c.h, devicePixelRatio, false);
+    const w = Math.ceil(frame.SCREEN_W * s + c.w), h = Math.ceil(frame.SCREEN_H * s + c.h);
+    const x = edges.includes("w") ? start.x + start.w - w : start.x, y = edges.includes("n") ? start.y + start.h - h : start.y;
+    return frame.clampRect({ x, y, w, h }, deskBox());
+  });
+}
+/** Where it was left, kept on the desktop; else where it opens. Phones:
+ * the one column, no inline size. */
+function placeMachine() {
+  if (phone()) { for (const k of ["left", "top", "width", "height"]) machine.style[k] = ""; return; }
+  const saved = frame.loadRect(storage());
+  if (saved) setRect(frame.clampRect(saved, deskBox())); else placeDefault();
+}
+function resetWindow() {
+  frame.forgetRect(storage());
+  if (!phone()) placeDefault();
+}
+for (const g of machine.querySelectorAll(".grip")) {
+  g.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0 || phone()) return;
+    e.preventDefault();
+    const start = rectOf(), x0 = e.clientX, y0 = e.clientY, edges = g.dataset.edge;
+    g.setPointerCapture(e.pointerId);
+    document.body.classList.add("resizing");
+    const move = (m) => setRect(frame.clampRect(frame.resizeRect(start, edges, m.clientX - x0, m.clientY - y0), deskBox()));
+    const up = () => {
+      g.removeEventListener("pointermove", move);
+      g.removeEventListener("pointerup", up);
+      g.removeEventListener("pointercancel", up);
+      document.body.classList.remove("resizing");
+      frame.saveRect(storage(), hug(edges));
+    };
+    g.addEventListener("pointermove", move);
+    g.addEventListener("pointerup", up);
+    g.addEventListener("pointercancel", up);
+  });
+}
+machine.querySelector(".titlebar").addEventListener("dblclick", (e) => { if (!e.target.closest("button") && !phone()) resetWindow(); });
+new ResizeObserver(() => { if (!phone()) fit(); }).observe($("screen"));
+addEventListener("resize", () => { placeMachine(); fit(); });
 visualViewport?.addEventListener("resize", fit);
 // A suspended context can only be restarted from a user gesture or on return.
 for (const ev of ["pointerdown", "keydown"]) addEventListener(ev, () => audio?.resume(), true);
@@ -529,7 +645,7 @@ function itemWindow(slot) {
     rows.push(ui.el("p", {}, ui.t(f ? `${f.name}, ${Math.round(f.bytes.length / 1024)}K` : "Empty: drop a disk image here,")));
     if (!f) rows.push(ui.el("p", {}, ui.t("or choose one (.po, .2mg, .dsk, .do).")));
     rows.push(ui.el("div", { class: "buttons" },
-      f ? act("Eject", () => eject(d)) : null, f ? act("Save a Copy", () => saveDisk(d)) : null,
+      f ? act("Eject", () => eject(d)) : null, f ? act("Save a Copy", () => saveDisk(d)) : null, act("New Blank...", () => newBlankDisk(d)),
       act(f ? "Other Disk..." : "Choose Disk...", async () => load(slot, await pick(".po,.2mg,.2img,.dsk,.do,.hdv,*")), "default")));
   }
   body.replaceChildren(...rows);
@@ -828,6 +944,9 @@ async function action(act) {
     case "about": case "links": case "keys": return show(act);
     case "open-disk-0": return load("disk0", await pick(".po,.2mg,.2img,.dsk,.do,*"));
     case "open-disk-1": return load("disk1", await pick(".po,.2mg,.2img,.dsk,.do,*"));
+    case "blank-disk-0": return newBlankDisk(0);
+    case "blank-disk-1": return newBlankDisk(1);
+    case "window-reset": return resetWindow();
     case "open-rom": return load("rom", await pick(".bin,.rom,*"));
     case "open-board": return load("board", await pick(".json"));
     case "save-disk-0": return saveDisk(0);
@@ -888,6 +1007,12 @@ async function fromControl(name) {
 ui.initMenus(fromControl, beforeMenu);
 ui.initWindows((win) => {
   if (win.id === "win-machine") { if (emu) powerOff(); } else win.classList.add("hidden");
+}, (win) => {
+  // A drag of the machine's window: kept on the desktop, and remembered.
+  if (win !== machine || phone()) return;
+  const r = frame.clampRect(rectOf(), deskBox());
+  setRect(r);
+  frame.saveRect(storage(), r);
 });
 for (const b of document.querySelectorAll("#win-machine [data-act], #win-pythia [data-act]")) b.addEventListener("click", () => fromControl(b.dataset.act));
 $("power-on").addEventListener("click", powerOn);
@@ -1072,6 +1197,6 @@ refresh();
 applyPhone();
 // A phone's first visit starts with the tutorial.
 if (phone() && !S.tutorialSeen) tutorial();
-ui.openWindow($("win-machine"), { x: 16, y: 16 });
+ui.openWindow(machine);
 // Remembered files arrive when IndexedDB answers (it may not, in private modes).
 if (S.remember) store.loadFiles().then((f) => { if (!emu) { Object.assign(files, f); refresh(); } });
