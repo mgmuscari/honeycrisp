@@ -165,26 +165,18 @@ bl_core:
 @key:   jsr bl_getkey
         jsr bl_clip             ; carry set: nothing to draw
         bcc @draw
-        jmp bl_out
+        jmp ig_none
 @draw:  lda f:sp_mk             ; a sprite's mask (sprite.s, graphics U8)
         beq @nmk
         jsr sp_mloop
-        jmp bl_out
+        jmp ig_none
 @nmk:   lda f:bl_key
         cmp #$FFFF
         beq @plain
         jsr bl_tables
         jsr bl_masked
-        jmp bl_out
+        jmp ig_none
 @plain: jsr bl_copy
-        jmp bl_out
-
-; Out of blit or copy: a sample of the counter clock (ig_dsync took one
-; at the entry), so a frame whose blank began inside is counted: the
-; edge clock's polls can miss a blank spent here (ticks() undercounted
-; a blit-heavy loop by a quarter without it).
-; Entry A16 I16, DBR = $FF; exit A16 I16, r0 None.
-bl_out: jsr ig_dtick
         jmp ig_none
 
 ; p1 = the bytes of t0 (a str or bytearray), m1 = how many; TypeError
@@ -759,7 +751,7 @@ sc_copy:
         sbc t1
         bmi @none
         bne @some
-@none:  jmp bl_out
+@none:  jmp ig_none
 @some:  sta m0+2                ; m0+2: rows
         jmp sc_rows
 
@@ -860,7 +852,7 @@ sc_rows:
 @t:     sta t2
         dec m0+2
         bne @row
-        jmp bl_out
+        jmp ig_none
 
 ; A = A * 160 (small and signed).
 ; Entry A16 I16; exit A16 I16. mp clobbered.

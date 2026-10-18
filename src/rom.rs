@@ -3148,8 +3148,17 @@ mod tests {
                 let log = voice_log(&mut r, 0, b as usize);
                 let got = changes(&log);
                 assert_eq!(got.len(), 4, "{body}: {got:?}");
-                for (g, w) in got.iter().zip(want) {
-                    assert!((*g as i32 - w).abs() <= 1, "{body}: boundaries {got:?}, want {want:?}");
+                // (A track is timed from play()'s entry (#76); its first note
+                // sounds at the next frame routine. Under torture that comes
+                // up to 3 frames later, which the clock counts since graphics
+                // C5, so the first note is that much shorter from its first
+                // sound; the rest keep their lengths.)
+                let lag = if torture { 3 } else { 1 };
+                assert!((got[0] as i32 - want[0]) <= 1 && (want[0] - got[0] as i32) <= lag, "{body}: boundaries {got:?}, want {want:?}");
+                for k in 1..4 {
+                    let (g, w) = ((got[k] - got[k - 1]) as i32, want[k] - want[k - 1]);
+                    assert!((g - w).abs() <= 1, "{body}: boundaries {got:?}, want {want:?}");
+                    if !torture { assert!((got[k] as i32 - want[k]).abs() <= 1, "{body}: boundaries {got:?}, want {want:?}"); }
                 }
                 assert!(String::from_utf8_lossy(&r.m.sys.scc.b.tx).ends_with("False\n>>> "), "playing() false at the end");
                 r.sync();
@@ -3761,7 +3770,12 @@ mod tests {
             r.press(3);
             settle(&mut r, tx0);
             // renewed: the accumulator runs on (no halt between), the deadline moves
-            r.load_program("import iigs\ni = 0\nwhile i < 40:\n    iigs.note(1, 44000, 5)\n    j = 0\n    while j < 50:\n        j += 1\n    i += 1\n").unwrap();
+            // (Under torture a pass takes more than 5 real frames, and since
+            // graphics C5 the clock counts every one: the deadline must
+            // outlast a pass for "renewed" to mean anything. The old level
+            // clock lost the frames a long collection spanned.)
+            let dl = if torture { 30 } else { 5 };
+            r.load_program(&format!("import iigs\ni = 0\nwhile i < 40:\n    iigs.note(1, 44000, {dl})\n    j = 0\n    while j < 50:\n        j += 1\n    i += 1\n")).unwrap();
             r.sync();
             let tx0 = r.m.sys.scc.b.tx.len();
             let tx0 = r.m.sys.scc.b.tx.len();
