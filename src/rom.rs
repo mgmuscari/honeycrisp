@@ -261,7 +261,7 @@ mod tests {
         let objs = include_str!("../rom/threadsnake/objects.s");
         let mut lines = objs.lines().skip_while(|l| !l.starts_with("mt_names:"));
         let first = lines.next().expect("mt_names");
-        let kw = ["sep", "end", "key", "default", "maxsplit", "flush", "strict", "base", "mode", "frames", "wave", "vol", "v", "loop"];
+        let kw = ["sep", "end", "key", "default", "maxsplit", "flush", "strict", "base", "mode", "frames", "wave", "vol", "v", "loop", "mask"];
         let want: std::collections::BTreeSet<String> = std::iter::once(first).chain(lines.take_while(|l| l.starts_with(char::is_whitespace)))
             .map(|l| l.split(';').next().unwrap())
             .flat_map(|l| l.split('"').skip(1).step_by(2).map(str::to_string).collect::<Vec<_>>())
