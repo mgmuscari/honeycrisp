@@ -601,8 +601,8 @@ igb_hgr:
         clc
         adc #16
         tax
-        and #$00FF              ; (a tick every 256 bytes)
-        bne @c0
+        and #$03FF              ; (a tick every 1,024 bytes, ~4,500
+        bne @c0                 ; cycles: U1-C2)
         jsr ig_dtick
 @c0:    lda #$0000
         cpx #$2000
@@ -963,6 +963,23 @@ ig_dtick:
 @x:     pla
         plp
         rts
+
+; A units of drawing work done (U1-C2): ig_tk counts them down from 31,
+; and when they run out the clock is sampled (ig_dtick), as ig_bres does
+; a point a unit. A unit is at most ~250 cycles of drawing (a point;
+; a fill row is 2 + its width / 64, a rect's side row 2), so samples stay
+; under ~8,000 cycles apart (#69). Entry A16 I16; exit A16 I16. A
+; clobbered.
+ig_work:
+        eor #$FFFF
+        sec
+        adc f:ig_tk
+        sta f:ig_tk
+        bpl @x
+        lda #31
+        sta f:ig_tk
+        jsr ig_dtick
+@x:     rts
 
 
 ; The voices' tick: the enabled count, then each sounding voice past its
@@ -2483,8 +2500,8 @@ ig_shr:
         clc
         adc #16
         tax
-        and #$00FF              ; (a tick every 256 bytes: the voices'
-        bne @px0                ; time holds, #37)
+        and #$03FF              ; (a tick every 1,024 bytes, ~4,500
+        bne @px0                ; cycles: the voices' time holds, #37)
         jsr ig_dtick
 @px0:   lda #$0000
         cpx #32000
@@ -2600,8 +2617,11 @@ ig_clear:
         dey
         bne @b
         inc mp
-        jsr ig_dtick            ; (a tick a line)
-        cpx #32000
+        lda mp                  ; (a tick each 4 lines, ~5,000 cycles:
+        and #$0003              ; U1-C2, #69)
+        bne @nt
+        jsr ig_dtick
+@nt:    cpx #32000
         bne @line
         clc
         rts
@@ -2969,6 +2989,27 @@ ig_fill:
         bpl @y0
         lda #$0000
 @y0:    sta ig_y
+        lda ig_dx               ; ig_dy: a row's work, 2 + its width on
+        bpl @d0                 ; the screen (0 .. 639) / 64 (ig_tk's
+        lda #$0000              ; units, ig_bres's points: a full row ~7,
+@d0:    sta ig_dy               ; ~1,500 cycles; U1-C2)
+        lda ig_sx
+        cmp #640
+        bmi @s0
+        lda #639
+@s0:    sec
+        sbc ig_dy
+        bpl @w0
+        lda #$0000
+@w0:    lsr a
+        lsr a
+        lsr a
+        lsr a
+        lsr a
+        lsr a
+        clc
+        adc #2
+        sta ig_dy
 @row:   lda ig_y
         cmp #200
         bcs @done
@@ -2976,8 +3017,15 @@ ig_fill:
         beq @one
         bpl @done
 @one:   jsr ig_span             ; (ig_dx .. ig_sx in line ig_y)
-        jsr ig_dtick            ; (a tick a row)
-        inc ig_y
+        lda f:ig_tk             ; (a tick by work done, as ig_bres's)
+        sec
+        sbc ig_dy
+        sta f:ig_tk
+        bpl @nt
+        lda #31
+        sta f:ig_tk
+        jsr ig_dtick
+@nt:    inc ig_y
         bra @row
 @done:
         clc
@@ -3007,7 +3055,8 @@ ig_rect:
         jsr ig_span             ; the bottom
         lda ig_err              ; the sides, between
         sta ig_y
-@side:  jsr ig_dtick            ; (a tick a row)
+@side:  lda #2                  ; (a tick by work: a row's two dots)
+        jsr ig_work
         inc ig_y
         lda ig_y
         cmp ig_dy

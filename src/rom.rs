@@ -2003,13 +2003,57 @@ mod tests {
     fn iigs_calls_cost_what_part_1_targets() {
         for (body, most) in [
             ("iigs.plot(10, 10, 3)", 2_000),        // A: the attribute's cached; B: the move
-            ("iigs.fill(8, 8, 15, 15, 3)", 6_400),  // B: five values moved; C1: read straight
+            ("iigs.fill(8, 8, 15, 15, 3)", 5_500),  // B: five values moved; C1: read straight; C2: ticks by work
             ("iigs.line(8, 8, 15, 15, 3)", 4_600),  // C1
-            ("iigs.rect(8, 8, 15, 15, 3)", 5_900),  // C1
+            ("iigs.rect(8, 8, 15, 15, 3)", 5_150),  // C1, C2
         ] {
             let c = ig_cost(body);
             eprintln!("{body}: {c} cycles a call");
             assert!(c <= most, "{body}: {c} cycles a call, over {most}");
+        }
+    }
+
+    /// threadsnake-graphics U1-C2: the drawing natives sample the frame
+    /// clock by work done, not a row (or a line, or 256 bytes) at a time,
+    /// and the samples stay well under a frame (~37,000 cycles) apart, as
+    /// #69 asks: at most 12,000 cycles from the native's entry, between
+    /// samples (ig_gsync's and ig_gtick_l's), and to its end (ig_none), on
+    /// the dearest draws in both modes. A row costs at most ~1,300.
+    #[test]
+    fn iigs_draws_sample_the_clock_by_work_well_under_a_frame_apart() {
+        let (tick, sync, done) = (sym("ig_gtick_l"), sym("ig_gsync"), sym("ig_none"));
+        for (mode, draw, native, most) in [
+            ("iigs.shr(320)", "iigs.fill(0, 0, 319, 199, 3)", "igb_fill", 70),
+            ("iigs.shr(640)", "iigs.fill(0, 0, 639, 199, 3)", "igb_fill", 70),
+            ("iigs.shr(320)", "iigs.fill(0, 0, 1, 199, 3)", "igb_fill", 40),
+            ("iigs.shr(320)", "iigs.fill(-4000, 0, 4000, 199, 3)", "igb_fill", 70),
+            ("iigs.shr(320)", "iigs.rect(0, 0, 319, 199, 3)", "igb_rect", 40),
+            ("iigs.shr(320)", "iigs.line(0, 0, 319, 199, 3)", "igb_line", 40),
+            ("iigs.shr(320)", "iigs.clear(5)", "igb_clear", 70),
+            ("iigs.shr(640)", "iigs.clear(1)", "igb_clear", 70),
+            ("iigs.shr(320)", "iigs.shr(640)", "igb_shr", 40),
+            ("iigs.shr(320)", "iigs.hgr()", "igb_hgr", 40),
+        ] {
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            assert_eq!(r.exec(&format!("import iigs; {mode}"), 600).unwrap().text, "");
+            let entry = sym(native);
+            let (mut on, mut last, mut gap, mut ticks, mut ended) = (false, 0u64, 0u64, 0usize, false);
+            let o = r.exec_hook(draw, 600, crate::threadsnake::EVERY, &mut |m| {
+                let pc = (m.cpu.pbr as u32) << 16 | m.cpu.pc as u32;
+                if pc == entry && !ended {
+                    (on, last) = (true, m.cpu.cycles);
+                } else if on && (pc == tick || pc == sync || pc == done) {
+                    gap = gap.max(m.cpu.cycles - last);
+                    last = m.cpu.cycles;
+                    if pc == tick { ticks += 1; }
+                    if pc == done { (on, ended) = (false, true); }
+                }
+            }).unwrap();
+            assert_eq!(o.text, "", "{draw}");
+            assert!(ended, "{draw}: never reached ig_none");
+            eprintln!("{mode}; {draw}: {ticks} ticks, the widest gap {gap} cycles");
+            assert!(gap <= 12_000, "{draw}: samples {gap} cycles apart");
+            assert!(ticks <= most, "{draw}: {ticks} ticks, over {most}");
         }
     }
 
@@ -3021,7 +3065,7 @@ mod tests {
         let sync = "        jsr ig_dsync            ; (the counter clock's sync: #69, #75)\n";
         for (file, cut, put) in [("threadsnake/iigs.s", format!("igb_line:\n{sync}"), "igb_line:\n".to_string()),
                                  ("threadsnake/gc.s", "        FRAME_ENTER @nt         ; (the collector's ticks: U6b, #75)\n".to_string(), String::new()),
-                                 ("threadsnake/iigs.s", "        jsr ig_dtick            ; (a tick a row)\n        inc ig_y\n".to_string(), "        jsr ig_dtick            ; (a tick a row)\n        jsr ig_frame\n        inc ig_y\n".to_string())] {
+                                 ("threadsnake/iigs.s", "        jsr ig_dtick\n@nt:    inc ig_y\n".to_string(), "        jsr ig_dtick\n        jsr ig_frame\n@nt:    inc ig_y\n".to_string())] {
             let cut_files: Vec<(&str, String)> = files.iter().map(|(n, t)| {
                 if *n == file {
                     assert!(t.contains(&cut), "{cut}");
