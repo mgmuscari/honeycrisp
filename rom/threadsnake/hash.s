@@ -162,8 +162,14 @@ hs_done:
         sta r0
 @x:     rts
 
-; The str t0 (p2): djb2, h * 33 ^ c over its characters (hs_bytes).
+; The str t0 (p2): djb2, h * 33 ^ c over its characters (hs_bytes),
+; once per str between collections (hm_*: an attribute's name, the same
+; str from nm_str's cache at every lookup and every class of an MRO, was
+; hashed each time at ~230 cycles a letter: deck-impl #17).
 str_hash:
+        jsr hm_look
+        bcs @x
+        phx
         ldy #4
         lda [p2],y              ; its length
         pha
@@ -172,6 +178,65 @@ str_hash:
         adc #6
         sta p2
         pla
+        jsr hs_bytes
+        plx
+        lda t0
+        sta f:hm_ptr,x
+        lda t0+2
+        sta f:hm_ptr+2,x
+        lda r0
+        sta f:hm_val,x
+        lda r0+2
+        sta f:hm_val+2,x
+@x:     rts
+
+; Carry set and r0 = the str t0's hash when the memo has it; else carry
+; clear. X = its slot's offset either way (a slot by the address's bits;
+; the memo emptied first when a collection has run since it was filled).
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+hm_look:
+        lda f:gc_count
+        cmp f:hm_epoch
+        bne @new
+        lda f:gc_count+2
+        cmp f:hm_epoch+2
+        bne @new
+@slot:  lda t0
+        lsr a
+        lsr a
+        eor t0+2
+        and #HM_N-1
+        asl a
+        asl a
+        tax
+        lda f:hm_ptr,x
+        cmp t0
+        bne @no
+        lda f:hm_ptr+2,x
+        cmp t0+2
+        bne @no
+        lda f:hm_val,x
+        sta r0
+        lda f:hm_val+2,x
+        sta r0+2
+        sec
+        rts
+@no:    clc
+        rts
+@new:   lda f:gc_count          ; a collection since: empty, this count's
+        sta f:hm_epoch
+        lda f:gc_count+2
+        sta f:hm_epoch+2
+        ldx #(HM_N-1)*4
+        lda #$0000
+@z:     sta f:hm_ptr+2,x        ; (high word 0: no str's)
+        dex
+        dex
+        dex
+        dex
+        bpl @z
+        bra @slot
+
 ; r0 = the hash of the A bytes at [p2]: a str's characters, or a name's
 ; text (modules.s gl_key, T6a U3c), the one loop for both.
 ; Entry A16 I16; exit A16 I16. A, X, Y, m0, m1, mp clobbered.

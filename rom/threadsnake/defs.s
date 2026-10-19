@@ -163,6 +163,17 @@ EV_DOWN    = 1
 EV_UP      = 2
 EV_KEY     = 3
 IG_END     = ev_b + EV_N*2
+; The strs' hash memo (hash.s str_hash, ts-attrhash): HM_N slots of a
+; str's address (4: its cell) and its hash (4: an int cell), good while
+; no collection has run since they were made (hm_epoch = gc_count): an
+; object is freed only by a collection and a str never changes, so
+; between two an address is one str. hp_init sets hm_epoch past any
+; count, so the first lookup empties it.
+HM_N       = 32
+hm_epoch   = IG_END           ; (4) gc_count the slots belong to
+hm_ptr     = hm_epoch + 4     ; per slot: the str (4; high word 0: empty)
+hm_val     = hm_ptr + HM_N*4  ; and its hash (4)
+HM_END     = hm_val + HM_N*4
 ; The name lines (modules.s, U3c): a site's miss asks them before the
 ; dict, so a name another site found costs no hash and no probe. GLL_N
 ; lines of GLL_SIZE bytes, keyed by (name, dict): the name ($FFFF: none),
@@ -177,7 +188,7 @@ GL_DICT    = 2
 GL_EPOCH   = 6
 GL_LOC     = 8
 GL_CELL    = 12
-        .assert IG_END <= gll && gll + GLL_N*GLL_SIZE <= $032000, "the modules' state and the name lines"
+        .assert HM_END <= gll && gll + GLL_N*GLL_SIZE <= $032000, "the modules' state and the name lines"
 nm_heads   = $034000        ; NM_HASH+1 buckets: name index + 1 (0 = empty)
 NM_HASH    = $0FFF          ; a name's hash (objects.s ts_intern, classes.s
                             ; nm_find: one rule, h = h * 9 + c, 12 bits)

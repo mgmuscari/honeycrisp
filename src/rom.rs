@@ -2714,6 +2714,70 @@ mod tests {
         }
     }
 
+    /// Cycles one `x = expr` costs, less `x = 0`'s, over `n` turns of a
+    /// for loop after `setup` (a program: run()), between two id() calls.
+    fn attr_cost(setup: &str, expr: &str) -> u64 {
+        let n = 200u64;
+        let entry = sym("bi_id");
+        let mut cycles = |body: &str| {
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            r.load_program(&format!("{setup}\nid(1)\nfor i in range({n}):\n    x = {body}\nid(2)\n")).unwrap();
+            let mut at = Vec::new();
+            let o = r.exec_hook("run()", 3000, entry, &mut |m| at.push(m.cpu.cycles)).unwrap();
+            assert_eq!(o.text, "", "{setup} / {body}");
+            assert_eq!(at.len(), 2);
+            at[1] - at[0]
+        };
+        (cycles(expr) - cycles("0")) / n
+    }
+
+    /// ts-attrhash: the strs' hash memo (hash.s hm_look) changes no answer:
+    /// attributes set and read, inherited, shadowed and overridden; getattr
+    /// and setattr with names built at run time; a dict's key found by an
+    /// equal str made another way; hash() of equal strs equal; and strs
+    /// made, dropped and made again across collections (torture: one at
+    /// every allocation, so addresses are reused) never take another's hash.
+    #[test]
+    fn attr_hash_memo_keeps_python_semantics() {
+        let prog = "class A:\n    k = 'A'\n    def m(self): return 'A.m'\n    def n(self): return 'A.n'\n\
+            class B(A):\n    def n(self): return 'B.n'\nclass C(B): pass\n\
+            c = C()\nc.p = 1\nc.pressedness = 2\nout = [c.p, c.pressedness, c.k, c.m(), c.n()]\n\
+            c.k = 'own'\nout.append(c.k)\nout.append(C.k)\ndel c.k\nout.append(c.k)\n\
+            nm = 'press' + 'edness'\nout.append(getattr(c, nm))\nsetattr(c, 'q' + 'q', 5)\nout.append(c.qq)\n\
+            out.append(hasattr(c, 'p' + 'x'))\nd = {'ab': 1, 'pressedness': 2}\nout.append(d['a' + 'b'])\nout.append(d[nm])\n\
+            out.append(hash('ab') == hash('a' + 'b'))\nout.append('a' + 'b' in {'ab'})\n\
+            seen = {}\nfor i in range(60):\n    s = 'k' + str(i % 7)\n    seen[s] = seen.get(s, 0) + 1\n    t = str(i) + 'x'\n    if t in seen: out.append('bad ' + t)\n\
+            out.append(sorted(seen.items()))\nprint(out)\n";
+        let want = "[1, 2, 'A', 'A.m', 'B.n', 'own', 'A', 'A', 2, 5, False, 1, 2, True, True, \
+            [('k0', 9), ('k1', 9), ('k2', 9), ('k3', 9), ('k4', 8), ('k5', 8), ('k6', 8)]]\n";
+        for torture in [false, true] {
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            if torture { r.torture(); }
+            r.load_program(prog).unwrap();
+            assert_eq!(r.exec("run()", if torture { 40_000 } else { 3000 }).unwrap().text, want, "torture {torture}");
+        }
+    }
+
+    /// ts-attrhash (deck-impl #17): what an attribute read costs. An
+    /// instance's own attribute, a long name, a method two classes up
+    /// (bound, so its allocation too), against a module's attribute (cached
+    /// by gl_epoch). `--nocapture` prints them.
+    #[test]
+    fn attr_lookup_costs() {
+        let setup = "import sys\nclass A:\n    def m(self): return 1\nclass B(A): pass\nclass C(B): pass\n\
+            c = C()\nc.p = 1\nc.pressedness = 2";
+        let costs: Vec<(&str, u64)> = ["c.p", "c.pressedness", "c.m", "sys.path"].iter().map(|e| (*e, attr_cost(setup, e))).collect();
+        eprintln!("attribute reads, cycles each: {costs:?}");
+        let get = |e: &str| costs.iter().find(|c| c.0 == e).unwrap().1;
+        // before the memo (2bb0847): c.p 2,091, c.pressedness 4,438, c.m
+        // 6,506, sys.path 580. The name is no longer hashed at each read
+        // (pressedness's extra over p is its dict's probe run, ht_step, not
+        // its letters); what's left is the dict machinery, per namespace.
+        assert!(get("c.p") <= 1950, "{costs:?}");
+        assert!(get("c.pressedness") <= get("c.p") + 500, "a long name costs no more per letter: {costs:?}");
+        assert!(get("c.m") <= 5400, "a method two classes up: {costs:?}");
+    }
+
     /// T6b U1: `iigs` is a built-in module of natives. Each is bound into
     /// the module's dict under its public name without being a global
     /// builtin, and a disk's IIGS.PY never shadows the ROM's module.
@@ -4063,21 +4127,27 @@ pea0:   php
     /// on_key). vm_poll hands a waiting key to the capture at every poll.
     #[test]
     fn iigs_events_take_a_key_at_any_poll_not_only_a_frames() {
+        // a loop turn of k attribute reads in one expression, with a
+        // vm_poll only at the back edge; k calibrated so a turn is 0.6-0.9
+        // of a frame (polls under a frame apart, rarely in a blank),
+        // whatever an attribute read costs today
+        let prog = |k: usize| {
+            let sum = vec!["o.abcdefghijk"; k].join(" + ");
+            format!("import iigs\nclass O: pass\no = O()\no.abcdefghijk = 1\niigs.events(True)\ngot = []\nprint('go')\n\
+                t = iigs.ticks()\nn = 0\nwhile iigs.ticks() - t < 60:\n    x = {sum}\n    n += 1\n    got.extend(iigs.events())\n\
+                print(''.join([chr(e[1]) for e in got]), n)\n")
+        };
         let mut r = crate::threadsnake::Repl::boot().unwrap();
-        // 6 attribute reads in one expression, ~0.6 frame (4,800 cycles
-        // each: the attribute-hash finding), with a vm_poll only at the
-        // loop's back edge: polls under a frame apart, rarely in a blank
-        let sum = vec!["o.abcdefghijk"; 6].join(" + ");
-        let prog = format!("import iigs\nclass O: pass\no = O()\no.abcdefghijk = 1\niigs.events(True)\ngot = []\nprint('go')\n\
-            t = iigs.ticks()\nn = 0\nwhile iigs.ticks() - t < 60:\n    x = {sum}\n    n += 1\n    got.extend(iigs.events())\n\
-            print(''.join([chr(e[1]) for e in got]), n)\n");
-        let o = ev_run(&mut r, &prog, 400, &mut |r, k| {
-            if (10..16).contains(&k) { r.m.sys.adb.key_down(b"axyzw!"[k as usize - 10]); r.m.sys.adb.key_up(); }
+        let turns = |o: &str| -> u32 { o.split_whitespace().last().unwrap().parse().unwrap() };
+        let k = (2..60).step_by(2).find(|&k| {
+            let n = turns(&ev_run(&mut r, &prog(k), 400, &mut |_, _| {}));
+            (67..=100).contains(&n)
+        }).expect("a turn of 0.6-0.9 frame");
+        let o = ev_run(&mut r, &prog(k), 400, &mut |r, f| {
+            if (10..16).contains(&f) { r.m.sys.adb.key_down(b"axyzw!"[f as usize - 10]); r.m.sys.adb.key_up(); }
         });
         let (keys, n) = o.trim().split_once(' ').unwrap();
-        let n: u32 = n.parse().unwrap();
-        assert_eq!(keys, "axyzw!", "{n} iterations in 60 frames");
-        assert!((60..=120).contains(&n), "{n} iterations in 60 frames: a poll under a frame apart");
+        assert_eq!(keys, "axyzw!", "{k} reads a turn, {n} turns in 60 frames");
     }
 
     /// Past 32 events the newest are dropped and counted, reported once

@@ -36,6 +36,9 @@ hp_init:
         lda #$0000
         sta f:gc_count
         sta f:gc_count+2
+        dec a                   ; (the strs' hash memo: no count's, so its
+        sta f:hm_epoch          ; first lookup empties it: hash.s)
+        sta f:hm_epoch+2
 ; Forget the objects being built (gc_tmp): at the start, and after an
 ; error abandons them.
 ; Entry A16 I16; exit A16 I16. A clobbered.
