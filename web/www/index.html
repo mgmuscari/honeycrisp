@@ -31,6 +31,7 @@
       <li data-act="open-disk-1"><span class="t">Insert Disk 2...</span></li>
       <li data-act="blank-disk-0"><span class="t">New Blank Disk 1...</span></li>
       <li data-act="blank-disk-1"><span class="t">New Blank Disk 2...</span></li>
+      <li data-act="library"><span class="t">Disk Library...</span></li>
       <li data-act="open-rom"><span class="t">Choose ROM...</span></li>
       <li data-act="open-board"><span class="t">Import Board Twin...</span></li>
       <li class="sep"></li>
@@ -272,6 +273,15 @@
       <p class="t">Remember: then it is stored, unencrypted, in</p>
       <p class="t">this browser. It goes to that endpoint only.</p>
     </div>
+  </section>
+
+  <section class="window hidden wform" id="win-library" aria-label="Disk Library">
+    <header class="titlebar"><button class="close" aria-label="Close"></button><span class="name t b">Disk Library</span><span class="zoom-pad"></span></header>
+    <div class="wbody"><div class="inner" id="library-body"></div></div>
+    <div class="grip" data-edge="n"></div><div class="grip" data-edge="s"></div>
+    <div class="grip" data-edge="e"></div><div class="grip" data-edge="w"></div>
+    <div class="grip" data-edge="nw"></div><div class="grip" data-edge="ne"></div>
+    <div class="grip" data-edge="sw"></div><div class="grip" data-edge="se" aria-label="Resize"></div>
   </section>
 
   <section class="window hidden" id="win-item" aria-label="Item">

@@ -9,6 +9,7 @@ import { STEPS } from "./tutorial.js";
 import * as pythia from "./pythia.js";
 import * as frame from "./frame.js";
 import * as blank from "./blank.js";
+import * as library from "./library.js";
 
 const $ = (id) => document.getElementById(id);
 const wasm = await init();
@@ -193,6 +194,77 @@ async function newBlankDisk(d) {
     return { cancelValue: null };
   });
   if (made) await load(`disk${d}`, new File([made.bytes], made.name));
+}
+
+// ---------- The disk library (File > Disk Library...) -------------------
+
+/** The library's URL: a setting; the placeholder until the real one ships. */
+const libraryUrl = () => S.library || library.DEFAULT_URL;
+
+/** The Disk Library window: the list at the library's URL, fetched only
+ * now (nothing is asked on page load), each disk inserted in drive 1 or 2
+ * as a chosen file is, after its SHA-256 is checked. Kept in this browser
+ * by hash when files are remembered, so it works offline. */
+async function libraryWindow() {
+  const win = $("win-library"), body = $("library-body");
+  const url = textField("Library", libraryUrl(), { inputmode: "url" });
+  const status = ui.el("p", { class: "note", id: "library-status", role: "status" });
+  const shelf = ui.el("div", { class: "shelf", id: "library-shelf" });
+  const say = (text, problem = false) => { status.classList.toggle("problem", problem); ui.setText(status, text); };
+  let lib = null, seq = 0;
+  const insert = async (d, n) => {
+    say(`Fetching ${d.name}...`);
+    try {
+      const { bytes, from } = await lib.get(d);
+      const name = d.file.split("/").pop(); // disks/deck-0.1.0.po goes in as deck-0.1.0.po
+      await load(`disk${n}`, new File([bytes], name));
+      if (files[`disk${n}`]?.name !== name) return say("");
+      say(`${d.name} ${d.version} is in drive ${n + 1}${from === "cache" ? ", from this browser's copy" : ""}.`);
+    } catch (e) {
+      say(e.message ?? String(e), true);
+    }
+  };
+  const row = (d) => {
+    const ins = (n) => { const b = ui.button(`Drive ${n + 1}`, () => insert(d, n)); b.disabled = !!d.problem; b.setAttribute("aria-label", `Insert ${d.name} in drive ${n + 1}`); return b; };
+    return ui.el("div", { class: "disk", "data-id": d.id },
+      ui.el("p", {}, ui.t(d.name, "b")),
+      ui.el("p", { class: "note" }, ui.t(`${d.version} - ${d.kind} - ${library.sizeLabel(d.bytes)}`)),
+      d.description ? ui.el("p", {}, ui.t(d.description)) : null,
+      d.problem ? ui.el("p", { class: "note problem" }, ui.t(d.problem)) : null,
+      ui.el("div", { class: "row" }, ui.t("Insert in"), ins(0), ins(1)));
+  };
+  const list = async () => {
+    const mine = ++seq;
+    let where;
+    try { where = library.libraryHref(url.input.value, location.href); } catch (e) { return say(e.message, true); }
+    // Files remembered: the library's downloads are kept too (by hash); not: nothing is.
+    lib = library.openLibrary({ url: where, have: CAT.version ?? "", cache: S.remember ? library.idbCache(library.openLibraryDb) : library.memoryCache() });
+    shelf.replaceChildren();
+    say("Asking the library...");
+    try {
+      const got = await lib.list();
+      if (mine !== seq) return;
+      shelf.replaceChildren(...got.disks.map(row));
+      const n = got.disks.length;
+      say(`${n} disk${n === 1 ? "" : "s"}${got.updated ? `, updated ${got.updated.slice(0, 10)}` : ""}.${got.offline ? ` ${library.offlineNote(got.seen)} ${got.why}` : ""}`);
+    } catch (e) {
+      if (mine === seq) say(e.message ?? String(e), true);
+    }
+  };
+  const use = () => {
+    const v = url.input.value.trim();
+    S.library = v === library.DEFAULT_URL ? undefined : v;
+    save();
+    list();
+  };
+  url.input.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); use(); } });
+  body.replaceChildren(
+    ui.el("div", { class: "row" }, url.row, ui.button("Load", use)),
+    status, shelf,
+    ui.el("p", { class: "note" }, ui.t("A disk is checked against the library's SHA-256 before it goes in.")),
+  );
+  ui.openWindow(win, { x: 120, y: 48 });
+  await list();
 }
 
 // ---------- The machine -------------------------------------------------
@@ -613,6 +685,9 @@ function setupsBox(draft, close) {
 
 async function forget() {
   await store.forgetFiles();
+  // A disk inserted from the library is a remembered file too: its cached
+  // copies and the last-seen list go with the rest.
+  await library.idbCache(library.openLibraryDb).clear();
   note("Remembered files forgotten.");
 }
 
@@ -972,6 +1047,7 @@ async function action(act) {
     case "open-disk-1": return load("disk1", await pick(".po,.2mg,.2img,.dsk,.do,*"));
     case "blank-disk-0": return newBlankDisk(0);
     case "blank-disk-1": return newBlankDisk(1);
+    case "library": return libraryWindow();
     case "window-reset": return resetWindow();
     case "open-rom": return load("rom", await pick(".bin,.rom,*"));
     case "open-board": return load("board", await pick(".json"));
