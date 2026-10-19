@@ -276,7 +276,7 @@ pub fn reset(m: &mut Machine, session: Option<u8>) {
 /// yet) would refuse the start silently (mailbox #46): the start then
 /// waits, checked each tick, up to BUSY_WAIT_FRAMES (mailbox #53).
 pub fn start_palimpsest(m: &mut Machine, slot: u8, goal: &str) -> AttachWatch {
-    let mut w = AttachWatch { pending: Some((goal.to_string(), 0)), ..AttachWatch::default() };
+    let mut w = AttachWatch { pending: Some((goal.to_string(), 0)), ..AttachWatch::new(m, slot) };
     w.start_if_free(m, slot);
     w
 }
@@ -298,6 +298,10 @@ pub enum Attach {
     Waiting,
     /// The driver has answered a proposal.
     Serving,
+    /// The card refused a request (this error code) since the watch
+    /// began. Its ERROR frame is the guest driver's: serve() ends on it,
+    /// so the session can't go on. Stop, and say why (`refused_message`).
+    Refused(u8),
     /// Taken, but no driver answered within ATTACH_ANSWER_FRAMES: guest
     /// code wrote ATTACH (mailbox #60). Stop waiting.
     Abandoned,
@@ -312,9 +316,18 @@ pub struct AttachWatch {
     /// logged by then.
     taken: Option<(u32, usize)>,
     serving: bool,
+    /// The card's refusal count when the watch began (`Pythia::refusals`):
+    /// a later one is this session's.
+    refusals: u32,
 }
 
 impl AttachWatch {
+    /// A watch on `slot`'s card from now: its earlier refusals aren't this
+    /// session's.
+    pub fn new(m: &Machine, slot: u8) -> Self {
+        AttachWatch { refusals: card(m, slot).map_or(0, |p| p.refusals().0), ..AttachWatch::default() }
+    }
+
     /// Send the start (PROMPT, AGENT, the attach request) once the card
     /// isn't busy with a session.
     fn start_if_free(&mut self, m: &mut Machine, slot: u8) {
@@ -328,6 +341,9 @@ impl AttachWatch {
 
     /// Call once a frame while the session runs.
     pub fn tick(&mut self, m: &mut Machine, slot: u8) -> Attach {
+        if let Some((n, code)) = card(m, slot).map(|p| p.refusals()) {
+            if n != self.refusals { return Attach::Refused(code); }
+        }
         if self.serving { return Attach::Serving; }
         if self.pending.is_some() {
             self.start_if_free(m, slot);
@@ -391,7 +407,7 @@ pub fn resume_turn(m: &mut Machine, slot: u8, target: Target) -> Option<AttachWa
     match target {
         Target::Palimpsest => {
             if let Some(c) = m.sys.slots[slot as usize].as_mut() { c.request_attach(); }
-            Some(AttachWatch::default())
+            Some(AttachWatch::new(m, slot))
         }
         t => { hand_back(m, t); None }
     }
@@ -399,6 +415,12 @@ pub fn resume_turn(m: &mut Machine, slot: u8, target: Target) -> Option<AttachWa
 
 /// What the panel says when an attach is abandoned.
 pub const ATTACH_ABANDONED: &str = "the attach was taken but no driver answered; F12 for a clean start";
+
+/// What the panel says when the card refused a request mid-session
+/// (`Attach::Refused`): the refusal by name, never a bare code.
+pub fn refused_message(code: u8) -> String {
+    format!("the card refused a request: {} (card error {code}); the session ends", crate::slot::pythia::error::describe(code))
+}
 
 /// A pause the guest opened or closed (design P6), as the panel hears of it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -669,7 +691,18 @@ fn with_window<R>(m: &mut Machine, slot: u8, f: impl FnOnce(&mut Machine) -> R) 
     r
 }
 
+///
+/// A frame holds MAX_PAYLOAD bytes. A longer PROMPT goes as several, which
+/// the card and every backend join up to the job's start (a launcher goal
+/// can be pages long: Maddy's was 2561 bytes, 2026-10-18). Any other op's
+/// payload is the host's own and small; past a frame it is cut, never
+/// written beyond the mailbox page.
 pub fn request(m: &mut Machine, slot: u8, o: u8, payload: &[u8]) {
+    if o == op::PROMPT && payload.len() > MAX_PAYLOAD {
+        for part in payload.chunks(MAX_PAYLOAD) { request(m, slot, o, part); }
+        return;
+    }
+    let payload = &payload[..payload.len().min(MAX_PAYLOAD)];
     with_card(m, slot, |m| with_window(m, slot, |m| write_request(m, slot, o, payload)))
 }
 
@@ -955,9 +988,9 @@ impl Session {
         if let Some(w) = self.watch.as_mut() {
             return if killed(m, self.slot) {
                 Tick::Ended(Kind::End, KILLED.into())
-            } else if w.tick(m, self.slot) == Attach::Abandoned {
+            } else if let a @ (Attach::Abandoned | Attach::Refused(_)) = w.tick(m, self.slot) {
                 request(m, self.slot, op::CANCEL, b"");
-                Tick::Ended(Kind::Problem, ATTACH_ABANDONED.into())
+                Tick::Ended(Kind::Problem, match a { Attach::Refused(c) => refused_message(c), _ => ATTACH_ABANDONED.into() })
             } else {
                 match end {
                     Some(e) => ended(e),
@@ -2077,5 +2110,79 @@ mod tests {
         let mut w = start_palimpsest(&mut m, 4, "never");
         let n = (0..BUSY_WAIT_FRAMES + 5).position(|_| w.tick(&mut m, 4) == Attach::Abandoned);
         assert_eq!(n, Some(BUSY_WAIT_FRAMES as usize - 1));
+    }
+
+    // ---- 2026-10-18: "card error 4" (a goal longer than one frame) ----------
+
+    /// A launcher goal of Maddy's size: 2561 UTF-8 bytes on 34 lines, some
+    /// of them not ASCII.
+    fn long_goal() -> String {
+        let mut g = String::new();
+        for i in 0..34 {
+            g.push_str(&format!("{i:02}. a window manager for an agentic cyberdeck \u{2014} draw, clip, stack {}\n", "x".repeat(i % 7)));
+        }
+        while g.len() < 2561 { g.push('.'); }
+        g
+    }
+
+    /// A request frame written as is, its length field `len` whatever the
+    /// payload (as a guest's driver could write one).
+    fn raw_request(m: &mut Machine, slot: u8, o: u8, len: u16) {
+        with_card(m, slot, |m| with_window(m, slot, |m| {
+            let dev = 0xC080 + 0x10 * slot as u32;
+            m.sys.write(dev + 3, 0);
+            for (i, b) in [1, 0, o, HEADER_VERSION << 4, len as u8, (len >> 8) as u8, 0, 0].iter().enumerate() {
+                m.sys.write(0xC800 + i as u32, *b);
+            }
+            m.sys.write(dev + 2, o);
+        }))
+    }
+
+    #[test]
+    fn a_goal_longer_than_one_frame_reaches_the_agent_whole() {
+        // Maddy, 2026-10-18: her launcher goal was 2561 bytes; one PROMPT
+        // frame holds MAX_PAYLOAD (2039). The card refused it (TOO_LONG),
+        // the job started with no goal, and the guest's driver read the
+        // ERROR as its first frame: "pythia: card error 4".
+        use crate::slot::pythia::backend::Request;
+        let goal = long_goal();
+        assert!(goal.len() > MAX_PAYLOAD && !goal.is_ascii());
+        let (mut m, got) = debug_machine();
+        let lc: Vec<u8> = (0xD000..0xD400).map(|a| m.sys.read(a)).collect();
+        let mut w = start_palimpsest(&mut m, 4, &goal);
+        m.run_frame();
+        let asked = got.lock().unwrap().clone();
+        let sent: Vec<u8> = asked.iter().filter_map(|r| match r { Request::Prompt(g) => Some(g.clone()), _ => None }).flatten().collect();
+        assert_eq!(sent, goal.as_bytes(), "the whole goal, in order");
+        assert!(asked.iter().position(|r| *r == Request::Agent) > asked.iter().rposition(|r| matches!(r, Request::Prompt(_))), "{asked:?}");
+        let dev = 0xC080 + 0x10 * 4;
+        assert_eq!(with_card(&mut m, 4, |m| m.sys.read(dev)) & crate::slot::pythia::status::ERROR, 0, "no ERROR frame for the guest");
+        assert_eq!(w.tick(&mut m, 4), Attach::Waiting);
+        let after: Vec<u8> = (0xD000..0xD400).map(|a| m.sys.read(a)).collect();
+        assert_eq!(after, lc, "nothing written past the mailbox page");
+    }
+
+    #[test]
+    fn a_request_the_card_refuses_ends_the_session_naming_why() {
+        // Whatever the card refuses while a Palimpsest session runs, its
+        // ERROR is the guest driver's last frame (serve() returns on it):
+        // the panel names the refusal at once, not "no driver answered"
+        // ten seconds later.
+        let (mut m, _) = debug_machine();
+        let mut s = Session::start(&mut m, 4, Target::Palimpsest, "a goal").unwrap();
+        raw_request(&mut m, 4, op::PROMPT, MAX_PAYLOAD as u16 + 1);
+        m.run_frame();
+        match s.after_frame(&mut m, None, None) {
+            Tick::Ended(crate::agent_panel::Kind::Problem, why) => {
+                assert!(why.contains("too long") && why.contains("error 4"), "{why}");
+                assert!(!why.contains("no driver answered"), "{why}");
+            }
+            t => panic!("{t:?}"),
+        }
+        // One from before the session isn't this session's.
+        let (mut m, _) = debug_machine();
+        raw_request(&mut m, 4, op::RESULT, MAX_PAYLOAD as u16 + 1);
+        let mut w = start_palimpsest(&mut m, 4, "next");
+        assert_eq!(w.tick(&mut m, 4), Attach::Waiting);
     }
 }

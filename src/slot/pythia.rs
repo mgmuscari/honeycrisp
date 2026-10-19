@@ -246,6 +246,25 @@ pub mod error {
     pub const CANCELLED: u8 = 10;
     /// A request whose payload doesn't parse (a PAUSED note).
     pub const MALFORMED: u8 = 11;
+
+    /// What a code means, for a person (the panel; the guest's driver
+    /// has the same words).
+    pub fn describe(code: u8) -> &'static str {
+        match code {
+            CRC => "bad CRC",
+            OP_MISMATCH => "op mismatch",
+            UNKNOWN_OP => "unknown op",
+            TOO_LONG => "request too long",
+            BACKEND => "backend failed",
+            NO_SUCH_PROPOSAL => "no such proposal",
+            AGENT_BUSY => "agent busy",
+            BAD_VERSION => "bad header version",
+            LATCHED => "latched",
+            CANCELLED => "cancelled",
+            MALFORMED => "malformed request",
+            _ => "unknown error",
+        }
+    }
 }
 
 /// The action vocabulary of agent mode. Closed for the mediated targets
@@ -977,8 +996,14 @@ pub struct Pythia {
     pending: Vec<(u16, Step)>,
     /// Reasoning the backend sent for the next proposal.
     pending_reasoning: Vec<u8>,
-    /// The current goal (the last PROMPT text).
+    /// The current goal: the PROMPT text since the last AGENT or GENERATE
+    /// (a goal past MAX_PAYLOAD comes in several PROMPTs, joined).
     goal: Vec<u8>,
+    /// AGENT or GENERATE has taken `goal`: the next PROMPT starts another.
+    goal_taken: bool,
+    /// Requests refused (an ERROR frame of the card's own), and the last
+    /// one's code, for the host (`refusals`).
+    refusals: (u32, u8),
     /// Hash of the most recently delivered display frame.
     last_frame_hash: u32,
     /// Recent steps carried verbatim in a prompt (older ones fold to digest).
@@ -1089,6 +1114,8 @@ impl Pythia {
             pending: Vec::new(),
             pending_reasoning: Vec::new(),
             goal: Vec::new(),
+            goal_taken: false,
+            refusals: (0, 0),
             last_frame_hash: 0,
             history_n: 4,
             protected: Vec::new(),
@@ -1315,6 +1342,14 @@ impl Pythia {
         }
     }
 
+    /// How many requests the card has refused (ERROR frames of its own,
+    /// not the backend's), and the last one's code. For the host only:
+    /// in a Palimpsest session the guest's driver reads the ERROR, so the
+    /// host's panel hears of it here (`error::describe`).
+    pub fn refusals(&self) -> (u32, u8) {
+        self.refusals
+    }
+
     /// A read-only handle on the audit log.
     pub fn audit(&self) -> AuditLog {
         self.audit.clone()
@@ -1334,6 +1369,7 @@ impl Pythia {
     }
 
     fn error(&mut self, code: u8) {
+        self.refusals = (self.refusals.0.wrapping_add(1), code);
         self.outbox.push_back(Frame { op: op::ERROR, flags: 0, payload: vec![code], action: None });
     }
 
@@ -1381,15 +1417,22 @@ impl Pythia {
             // unasked model call: refused silently, as an ERROR frame would
             // end the guest's serve() (mailbox #46 (a)).
             op::PROMPT | op::GENERATE | op::AGENT if self.busy => self.audit.push(AuditEntry::BusyRefused { op: rang }),
-            op::PROMPT => { self.goal = payload.clone(); self.backend.submit(Request::Prompt(payload)) }
+            op::PROMPT => {
+                // The backends join PROMPTs up to the job's start; so does the card.
+                if std::mem::take(&mut self.goal_taken) { self.goal.clear(); }
+                self.goal.extend(&payload);
+                self.backend.submit(Request::Prompt(payload))
+            }
             op::GENERATE => {
                 self.busy = true;
+                self.goal_taken = true;
                 let ctx = self.history.prompt_context(self.history_n);
                 self.backend.submit(Request::History(ctx));
                 self.backend.submit(Request::Generate);
             }
             op::AGENT => {
                 self.busy = true;
+                self.goal_taken = true;
                 let ctx = self.history.prompt_context(self.history_n);
                 self.backend.submit(Request::History(ctx));
                 self.backend.submit(Request::Agent);

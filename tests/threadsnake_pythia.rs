@@ -361,6 +361,65 @@ fn ask_returns_the_completion() {
     assert_eq!(slot4_while_running(&mut r), 0, "$C02D as found");
 }
 
+/// The PROMPTs' bytes, joined: a prompt longer than one frame comes in
+/// several, and every backend joins them.
+fn prompted(seen: &Seen) -> Vec<u8> {
+    seen.lock().unwrap().iter().filter_map(|r| match r { Request::Prompt(p) => Some(p.clone()), _ => None }).flatten().collect()
+}
+
+/// Maddy, 2026-10-18: a 2561-byte launcher goal on a fresh Palimpsest
+/// (debugger on). The host sent it as one PROMPT frame, over MAX_PAYLOAD:
+/// the card refused it (TOO_LONG), the job started with no goal, and the
+/// guest's driver read the ERROR first, printed "pythia: card error 4"
+/// and stopped serving; the host then gave the attach up.
+#[test]
+fn a_launch_goal_longer_than_a_frame_is_served_whole() {
+    let goal: String = (0..34).map(|i| format!("{i:02}. a window manager for an agentic cyberdeck \u{2014} draw, clip, stack\n"))
+        .collect::<String>() + &".".repeat(2561 - 34 * 68);
+    assert_eq!(goal.len(), 2561);
+    let mut r = Repl::boot().unwrap();
+    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+    let script = Script { out: [Event::Propose(Action::State)].into(), answer: vec![], seen: seen.clone() };
+    r.m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(script)).with_debugger(true)));
+    r.exec("", 100).unwrap();
+    let _w = honeycrisp::pythia_host::start_palimpsest(&mut r.m, 4, &goal);
+    run_until(&mut r, 3000, |r| !results(&seen).is_empty() || screen(&r.m).iter().any(|l| l.contains("card error")));
+    assert!(!screen(&r.m).iter().any(|l| l.contains("card error")), "{}", screen(&r.m).join("\n"));
+    assert!(StateResult::decode(&results(&seen)[0].2).is_some(), "the driver served the first look");
+    assert_eq!(prompted(&seen), goal.as_bytes());
+}
+
+/// The guest's own ask()/agent() send a long prompt whole too (py_send
+/// cut it at one frame).
+#[test]
+fn ask_sends_a_prompt_longer_than_a_frame_whole() {
+    let (mut r, seen, _audit) = driving(vec![], "print('A:', pythia().ask('ab' * 2500))");
+    run_until(&mut r, 3000, |r| screen(&r.m).iter().any(|l| l.starts_with("A: forty-two")));
+    assert_eq!(prompted(&seen), b"ab".repeat(2500));
+}
+
+/// A request the card refuses ends the guest's serve(): what it prints
+/// names the refusal, not a bare "card error 4".
+#[test]
+fn a_card_error_is_named_on_the_guests_screen() {
+    let (mut r, seen) = attached(&[], vec![eval("1")]);
+    // A request whose length field is past MAX_PAYLOAD, before the
+    // driver starts: its ERROR is the driver's first frame.
+    r.m.sys.write(0x00_C02D, r.m.sys.mem.slotromsel | 0x10);
+    r.m.sys.read(0x00_C400);
+    r.m.sys.write(0x00_C0C3, 0);
+    for (i, b) in [1u8, 0, 1, 0x10, 0xF8, 0x07, 0, 0].iter().enumerate() {
+        r.m.sys.write(0x00_C800 + i as u32, *b);
+    }
+    r.m.sys.write(0x00_C0C2, 1);
+    r.m.sys.read(0x00_CFFF);
+    run_until(&mut r, 3000, |r| screen(&r.m).iter().any(|l| l.contains("card error")));
+    r.frames(30);
+    let sc = screen(&r.m).join("\n");
+    assert!(sc.contains("card error 4") && sc.contains("request too long"), "{sc}");
+    let _ = seen;
+}
+
 /// Mailbox #52 P3-a, P3-b: the user's Ctrl-C during an EXEC is never the
 /// EXEC's result: the session ends at >>> with $C02D put back, and the
 /// card hears CANCEL (the host reports the end, not a timeout).

@@ -1886,6 +1886,7 @@ fn p4_the_agent_defines_and_calls_a_function_on_palimpsest() {
         assert!(!killed(&mut m, 4));
         match watch.tick(&mut m, 4) {
             Attach::Abandoned => panic!("the attach was given up"),
+            Attach::Refused(c) => panic!("the card refused a request: error {c}"),
             Attach::Serving => serving = true,
             Attach::Waiting => {}
         }
@@ -2024,6 +2025,7 @@ fn p4_a_follow_up_session_attaches_again_after_the_first_ends() {
             m.run_frame();
             match watch.tick(m, 4) {
                 Attach::Abandoned => panic!("the attach was given up"),
+                Attach::Refused(c) => panic!("the card refused a request: error {c}"),
                 Attach::Serving => serving = true,
                 Attach::Waiting => {}
             }

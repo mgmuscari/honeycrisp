@@ -1038,9 +1038,12 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
             use honeycrisp::slot::pythia::http::SessionEnd;
             let ended = if host::killed(m, slot) {
                 Some((Kind::End, "KILLED: keyboard and mouse are yours (F12 revives the card)".to_string(), "KILLED".to_string()))
-            } else if palimpsest_watch.as_mut().is_some_and(|w| w.tick(m, slot) == host::Attach::Abandoned) {
+            } else if let Some(a @ (host::Attach::Abandoned | host::Attach::Refused(_))) = palimpsest_watch.as_mut().map(|w| w.tick(m, slot)) {
                 host::request(m, slot, honeycrisp::slot::pythia::op::CANCEL, b"");
-                Some((Kind::Problem, host::ATTACH_ABANDONED.to_string(), "attach abandoned".to_string()))
+                Some(match a {
+                    host::Attach::Refused(c) => (Kind::Problem, host::refused_message(c), format!("card error {c}")),
+                    _ => (Kind::Problem, host::ATTACH_ABANDONED.to_string(), "attach abandoned".to_string()),
+                })
             } else {
                 session_end.as_ref().and_then(|e| e.lock().unwrap().take()).map(|e| match e {
                     SessionEnd::Done(a) => (Kind::End, format!("done: {a}"), format!("done: {a}")),
