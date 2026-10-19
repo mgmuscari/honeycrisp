@@ -15,12 +15,14 @@
 ; Where it samples: the frame routine's work (iigs.s ig_fwork), at every
 ; frame vm_poll, a long native's ticks or a collection's see; a key
 ; (ev_poll_l: $C000's strobe, taken and cleared at $C010), and each
-; mouse report's button against the last edge queued (ev_btn_l, from
+; mouse report's button against the last edge queued (ev_btn_j, from
 ; ig_drain, mouse()'s too: no edge goes unqueued). A Ctrl-C is left in
 ; the latch for vm_poll (KeyboardInterrupt, as ever). >>> ends the
-; capture (iigs.s ig_untrack, before the line is read: KEYIN, the only
-; reader of the keyboard's line, never shares it), as a reset does
-; (ig_vreset). With capture off nothing is read: $C000 is the program's.
+; capture (repl.s ts_repl, before the line is read: KEYIN, the only
+; reader of the keyboard's line, never shares it; and so after a
+; reset's ts_init, before any program). With capture off nothing is
+; read: $C000 is the program's. ($FF holds only the two hooks: its room
+; is rom.rs no_direct_page_name_is_used_before_its_definition's.)
 ;
 ; The keys typed ahead in KEYIN's queue ($03B0: the Pythia agent's) are
 ; taken too, so an agent can type into a program's fields; the queue is
@@ -32,6 +34,7 @@
 ; =====================================================================
 
         LONG ev_events_l, ev_events
+        LONG ev_wait_l, ev_wait
 
 ; A frame's keys (ig_fwork's): while capturing, a key on the strobe (the
 ; strobe cleared), then every key in KEYIN's type-ahead queue (the
@@ -100,10 +103,12 @@ ev_poll_l:
 @x8:    M16
 @x:     rtl
 
-; The mouse's report just read (ig_drain's): while capturing, the button
-; against the last edge queued, and an edge queued at the pointer.
-; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
-ev_btn_l:
+; The mouse's report just read (iigs.s ig_drain's, by jml, to save $FF
+; a few bytes): while capturing, the button against the last edge
+; queued, and an edge queued at the pointer; then back to ig_drain (jml:
+; its own rts returns to its caller), for the next report.
+; Entry A16 I16; exit A16 I16, at ig_drain. A, X, Y clobbered.
+ev_btn_j:
         lda f:ev_on
         beq @x
         lda f:ig_mb
@@ -119,7 +124,7 @@ ev_btn_l:
         tay
         pla
         jsr ev_push
-@x:     rtl
+@x:     jml ig_drain
 
 ; Queue the event A (its kind), X, Y; the ring full, it's dropped and
 ; counted (to $7FFF).
@@ -153,7 +158,7 @@ ev_push:
         sta f:ev_k,x
         rts
 
-; ig_untrack's (>>>): capture off.
+; ts_repl's (>>>): capture off.
 ; Entry A16 I16; exit A16 I16. A clobbered.
 ev_off_l:
         lda #$0000
@@ -281,6 +286,66 @@ ev_events:
         sta t1+2
         jsl ls_append_l
         rts
+
+; wait(frames): sleep until an event is queued (capturing) or frames
+; frames pass, frames 0-32767; True if events wait, else False. A long
+; native: vm_poll at every turn (Ctrl-C, KILL, an exec's time, and the
+; frame clock's sample, so the voices and the capture go on), a few
+; hundred cycles apart. The frames are ig_fc's, from the entry.
+; Entry A16 I16 (bi_args, bi_argc); exit A16 I16, r0 the result.
+ev_wait:
+        ldx #1
+        ldy #1
+        jsl bi_nargs_l
+        ldy #0
+        lda [bi_args],y
+        sta t0
+        ldy #2
+        lda [bi_args],y
+        sta t0+2
+        lda t0                  ; an int's cell: n << 1 | 1
+        lsr a
+        bcs @tag
+        jsl bi_int_l            ; (a bool; TypeError for the rest)
+        bra @val
+@tag:   lda t0+2
+        cmp #$8000
+        ror a
+        sta m0+2
+        lda t0
+        ror a
+        sta m0
+@val:   lda m0+2
+        bne @rng
+        lda m0
+        bmi @rng
+        pha                     ; 3,s: the frames
+        lda f:ig_fc
+        pha                     ; 1,s: the count at the entry
+@w:     lda f:ev_on
+        beq @t
+        lda f:ev_n
+        ora f:ev_drop
+        bne @yes
+@t:     lda f:ig_fc
+        sec
+        sbc 1,s
+        cmp 3,s
+        bcs @no
+        jsl vm_poll_l
+        bra @w
+@rng:   ldx #ed_wfrm & $FFFF
+        jml ts_raise_fd_l
+@yes:   ldx #C_TRUE
+        bra @r
+@no:    ldx #C_FALSE
+@r:     pla
+        pla
+        stx r0
+        stz r0+2
+ev_waitx:                       ; (rom.rs: where wait returns)
+        rts
+ed_wfrm: .byte "ValueError: frames must be in range(0, 32768)",0
 
 ev_names: .word ev_sdown & $FFFF, ev_sup & $FFFF, ev_skey & $FFFF ; (by kind - 1)
         .align 4                ; (an object: a cell's low bit is an int's tag)

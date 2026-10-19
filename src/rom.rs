@@ -2691,7 +2691,7 @@ mod tests {
             assert_eq!(ex("import iigs; print(iigs.__name__, repr(iigs.text), iigs.text.__name__)"),
                 "iigs <built-in function text> text\n");
             assert_eq!(ex("print(iigs.text())"), "None\n");
-            assert_eq!(ex("print(sorted(vars(iigs)))"), "['__doc__', '__name__', 'blit', 'clear', 'copy', 'draw', 'events', 'fill', 'font', 'grab', 'hgr', 'hline', 'hplot', 'instrument', 'line', 'mouse', 'note', 'palette', 'pixel', 'play', 'playing', 'plot', 'rect', 'scb', 'show3200', 'shr', 'sprite', 'stop', 'text', 'text_at', 'ticks', 'tone', 'vbl', 'wavetable']\n");
+            assert_eq!(ex("print(sorted(vars(iigs)))"), "['__doc__', '__name__', 'blit', 'clear', 'copy', 'draw', 'events', 'fill', 'font', 'grab', 'hgr', 'hline', 'hplot', 'instrument', 'line', 'mouse', 'note', 'palette', 'pixel', 'play', 'playing', 'plot', 'rect', 'scb', 'show3200', 'shr', 'sprite', 'stop', 'text', 'text_at', 'ticks', 'tone', 'vbl', 'wait', 'wavetable']\n");
             assert!(ex("text").ends_with("NameError: name 'text' is not defined\n"));
             assert_eq!(ex("from iigs import text; print(text is iigs.text)"), "True\n");
             // the methods' names follow the natives' (mailbox #8, #10: clear is both)
@@ -3194,11 +3194,18 @@ pea0:   php
         let unr = cost(&mut r, "unr") - base;
         let lp = cost(&mut r, "lp") - base;
         let shadow = r.m.sys.mem.map.shadow;
-        let mut pea = Vec::new();
+        let (mut pea, mut p0s, mut p16s) = (Vec::new(), Vec::new(), Vec::new());
         for _ in 0..20 {
             let p0 = cost(&mut r, "pea0");
-            pea.push(cost(&mut r, "pea16") - p0);
+            let p16 = cost(&mut r, "pea16");
+            (p0s.push(p0), p16s.push(p16));
+            pea.push(p16 - p0);
         }
+        // Each call's own cost moves with the 1 MHz phase it starts in
+        // (pea0 alone spans ~25 ticks: 604-629 measured), so one pair's
+        // difference can fall under the PEAs' true floor; the floor is each
+        // form's best case, min(pea16) - min(pea0).
+        let floor = p16s.iter().min().unwrap() - p0s.iter().min().unwrap();
         let pal: Vec<u8> = r.m.sys.mem.slow[0x1_9E00..0x1_9E20].to_vec();
         let want: Vec<u8> = (1..=16u16).rev().flat_map(|i| (0x0F00 | i).to_le_bytes()).collect();
         assert_eq!(pal, want, "the PEAs reach $E1:9E00 through bank 1's shadow");
@@ -3209,7 +3216,7 @@ pea0:   php
             crate::timing::TICKS_LINE, pct(unr), pct(lp), pea.iter().min().unwrap(), pea.iter().max().unwrap(), pct(*pea.iter().min().unwrap()), pct(*pea.iter().max().unwrap()));
         // 16 PEAs are 64 Mega II cycles (3 fast fetches miss one 1 MHz
         // edge: 4 cycles each), plus refresh: a line's 65, all but one.
-        assert!(*pea.iter().min().unwrap() >= 64 * crate::timing::TICKS_SLOW && *pea.iter().max().unwrap() <= crate::timing::TICKS_LINE, "{pea:?}");
+        assert!(floor >= 64 * crate::timing::TICKS_SLOW && *pea.iter().max().unwrap() <= crate::timing::TICKS_LINE, "floor {floor}: {pea:?}");
         assert!(unr > crate::timing::TICKS_LINE, "lda/sta long can't keep up: why show3200 pushes");
     }
 
@@ -4066,6 +4073,74 @@ pea0:   php
         let o = ev_run(&mut r, &prog, 300, &mut |r, k| {
             if k == 10 { for c in [b'a', 3, b'b'] { r.press(c); } }
         });
+        assert!(o.contains("KeyboardInterrupt"), "{o}");
+    }
+
+    /// iigs.wait(frames) sleeps until an event is queued or the frames
+    /// pass: True if events wait. An event wakes it within a frame;
+    /// capture off, it waits the frames; its argument is checked.
+    #[test]
+    fn iigs_wait_wakes_on_an_event_or_its_frames() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        let prog = "import iigs\niigs.events(True)\nprint('go')\nt = iigs.ticks()\nw = iigs.wait(600)\n\
+            print(w, iigs.ticks() - t, iigs.events())\n";
+        let o = ev_run(&mut r, prog, 700, &mut |r, k| if k == 30 { r.m.sys.adb.key_down(b'k'); r.m.sys.adb.key_up(); });
+        let (head, rest) = o.split_once(' ').unwrap();
+        let (d, evs) = rest.split_once(' ').unwrap();
+        let d: i64 = d.parse().unwrap();
+        assert_eq!((head, evs), ("True", "[('key', 107, 0)]\n"), "{o}");
+        assert!((29..=32).contains(&d), "woke {d} frames in, the key at ~30: {o}");
+        // no event: its frames, False; capture off the same; events waiting: at once
+        let o = r.exec("t = iigs.ticks(); print(iigs.wait(20), iigs.ticks() - t)", 600).unwrap().text;
+        assert!(o == "False 20\n" || o == "False 21\n", "{o}");
+        let o = r.exec("iigs.events(True); t = iigs.ticks(); print(iigs.wait(20), iigs.ticks() - t)", 600).unwrap().text;
+        assert!(o == "False 20\n" || o == "False 21\n", "{o}");
+        let o = r.exec("iigs.events(True); t = iigs.ticks(); print(iigs.wait(0), iigs.ticks() - t)", 600).unwrap().text;
+        assert!(o == "False 0\n" || o == "False 1\n", "{o}");
+        for (line, err) in [("iigs.wait(-1)", "ValueError: frames must be in range(0, 32768)"),
+                            ("iigs.wait(32768)", "ValueError: frames must be in range(0, 32768)"),
+                            ("iigs.wait('a')", "TypeError: 'str' object cannot be interpreted as an integer"),
+                            ("iigs.wait()", "TypeError: wait expected 1 argument, got 0")] {
+            let o = r.exec(line, 600).unwrap().text;
+            assert!(o.ends_with(&format!("{err}\n")), "{line}: {o}");
+        }
+    }
+
+    /// deck's idle loop on iigs.wait costs under 3% of a frame's cycles
+    /// outside the wait (deck-impl measured 34% spinning in Python), and
+    /// Ctrl-C stops it.
+    #[test]
+    fn iigs_wait_makes_an_idle_loop_cheap() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        let prog = "import iigs\niigs.shr()\niigs.events(True)\ndef handle(evs):\n    for e in evs:\n        pass\n\
+            print('go')\nwhile True:\n    iigs.wait(60)\n    handle(iigs.events())\n";
+        r.load_program(prog).unwrap();
+        let tx0 = r.m.sys.scc.b.tx.len();
+        for c in b"run()\r" { r.press(*c); }
+        while !String::from_utf8_lossy(&r.m.sys.scc.b.tx[tx0..]).contains("go\n") { r.frames(1); }
+        let (entry, exit) = (sym("ev_wait"), sym("ev_waitx"));
+        let (mut inside, mut last, mut outside, mut start, mut waits) = (false, 0u64, 0u64, None, 0);
+        for _ in 0..300 {
+            r.m.run_frame_each(&mut |m| {
+                let pc = (m.cpu.pbr as u32) << 16 | m.cpu.pc as u32;
+                if pc == entry && !inside {
+                    if start.is_none() { start = Some(m.cpu.cycles); } else { outside += m.cpu.cycles - last; }
+                    inside = true;
+                    waits += 1;
+                } else if pc == exit && inside {
+                    inside = false;
+                    last = m.cpu.cycles;
+                }
+            });
+        }
+        let total = r.m.cpu.cycles - start.unwrap();
+        let pct = outside as f64 * 100.0 / total as f64;
+        eprintln!("idle loop: {waits} waits, {outside} of {total} cycles outside wait ({pct:.2}%)");
+        assert!(waits >= 4, "{waits} waits in 300 frames");
+        assert!(pct < 3.0, "{pct:.2}% of the frames' cycles outside wait");
+        r.m.sys.adb.key_down(3);
+        r.m.sys.adb.key_up();
+        let o = r.exec("", 300).unwrap().text;
         assert!(o.contains("KeyboardInterrupt"), "{o}");
     }
 
