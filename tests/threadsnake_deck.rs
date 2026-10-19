@@ -432,17 +432,28 @@ fn demo_idle_agreed() -> f64 {
         r.frames(1);
     }
     assert_eq!(r.m.sys.mem.fast[0x6000], 1, "the demo came up");
+    // (a few frames' shift moves the reading <= 0.1 point; half a second,
+    // a clock tick's work then astride an edge, ~1 point: measured)
     r.frames(600);
     let sleeps = [(rom_sym("igb_vbl"), rom_sym("ig_vblx")), (rom_sym("ev_wait"), rom_sym("ev_waitx"))];
     let (mut since, mut sleeping) = (None, 0u64);
     let t0 = r.m.sys.ticks;
+    // (the state at t0 is the first boundary's: an exit seen first means
+    // a sleep was under way at t0, so it counts from t0)
+    let mut seen = false;
     for _ in 0..600 {
         r.m.run_frame_each(&mut |m| {
             let pc = (m.cpu.pbr as u32) << 16 | m.cpu.pc as u32;
             if since.is_none() && sleeps.iter().any(|s| s.0 == pc) {
                 since = Some(m.sys.ticks);
+                seen = true;
             } else if sleeps.iter().any(|s| s.1 == pc) {
-                if let Some(t) = since.take() { sleeping += m.sys.ticks - t; }
+                if let Some(t) = since.take() {
+                    sleeping += m.sys.ticks - t;
+                } else if !seen {
+                    sleeping += m.sys.ticks - t0;
+                }
+                seen = true;
             }
         });
     }
@@ -454,8 +465,8 @@ fn demo_idle_agreed() -> f64 {
 }
 
 /// The demo's idle by the agreed method, pinned at what it measures
-/// (11.6%, 2026-10-19; docs/deck.md says it). ~3 s: it runs in the
-/// unit loop.
+/// (docs/deck.md says it; the verifier confirms it). ~3 s: it runs in
+/// the unit loop.
 #[test]
 fn deck_the_demo_idle_is_pinned() {
     let share = demo_idle_agreed();
