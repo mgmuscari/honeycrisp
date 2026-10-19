@@ -81,11 +81,20 @@ def inter(a, b):
     """The overlap of rectangles a and b, or None."""
     ax, ay, aw, ah = a
     bx, by, bw, bh = b
+    # (no min()/max(): a builtin call costs more than these lines, measured)
     x0 = ax if ax > bx else bx
+    x1 = ax + aw
+    t = bx + bw
+    if t < x1:
+        x1 = t
+    if x1 <= x0:
+        return None
     y0 = ay if ay > by else by
-    x1 = min(ax + aw, bx + bw)
-    y1 = min(ay + ah, by + bh)
-    if x1 <= x0 or y1 <= y0:
+    y1 = ay + ah
+    t = by + bh
+    if t < y1:
+        y1 = t
+    if y1 <= y0:
         return None
     return (x0, y0, x1 - x0, y1 - y0)
 
@@ -262,6 +271,9 @@ def fill(x, y, w, h, c, layer=None):
     desktop's) under the drawing rule."""
     if w <= 0 or h <= 0:
         return
+    if cursor is None and (not _layers or _layers[-1] is layer):
+        _fill(x, y, x + w - 1, y + h - 1, c)
+        return
     r = (x, y, w, h)
     _cursor_off(r)
     over = _over(layer, r)
@@ -300,6 +312,8 @@ def text_size(s, font=None):
 def text(x, y, s, fg, bg=None, font=None, layer=None):
     """Draw s at (x, y) in fg on bg (None: see-through), in font (None:
     the built-in), as layer's under the drawing rule; x after s."""
+    if cursor is None and (not _layers or _layers[-1] is layer):
+        return _text_at(x, y, s, fg, bg, font)
     if '\n' in s:
         w, h = text_size(s, font)
     else:

@@ -206,3 +206,12 @@ fn deck_u2_screen_and_theme() {
     let bad = run_cases(|n| n.starts_with("screen_"));
     assert!(bad.is_empty(), "{}", bad.join("\n\n"));
 }
+
+/// U3: deck.font's faces, deck.wm's windows (stacking, focus, hit tests,
+/// exposure, children under the drawing rule, dragging by copy in both
+/// modes) and deck.cursor at every pixel phase.
+#[test]
+fn deck_u3_font_wm_cursor() {
+    let bad = run_cases(|n| n.starts_with("font_") || n.starts_with("wm_") || n.starts_with("cursor_"));
+    assert!(bad.is_empty(), "{}", bad.join("\n\n"));
+}
