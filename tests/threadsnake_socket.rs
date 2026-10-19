@@ -202,7 +202,7 @@ fn ssl_refuses_an_unknown_certificate_and_cert_none_is_logged() {
 #[test]
 fn the_same_program_on_cpython_and_on_the_machine() {
     let Ok(py) = std::process::Command::new("python3").arg("--version").output() else {
-        eprintln!("skipped: no python3");
+        honeycrisp::machine::gate_missing("python3 (the CPython oracle)");
         return;
     };
     assert!(py.status.success());

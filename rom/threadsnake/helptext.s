@@ -200,5 +200,5 @@ hl_text:
         .byte 160,"events(on=None) -- True: queue input each frame (>>> stops it); False: stop; none: the queue, a list of ('down'|'up', x, y), ('key', code, mods), ('dropped', n)"
         .byte 129,"wait(frames) -- sleep until an event is queued or the pointer moves (events(True)), or frames pass (0-32767): True if events wait"
         .byte 180,"clip(x0, y0, x1, y1) -- drawing from now on changes only pixels in that box (corners inclusive); clip() or clip(None): the whole screen; returns the clip before as (x0, y0, x1, y1)"
-        .byte 159,"serial(data, n, ticks) -- send data (a str or bytearray) out of the modem port; return up to n bytes (256 at most) as a str, waiting ticks frames for the first"
+        .byte 115,"serial(data, n, ticks) -- send data out of the modem port; return up to n bytes (256 at most), waiting ticks frames"
 hl_end:
