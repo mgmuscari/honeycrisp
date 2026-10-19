@@ -1,0 +1,77 @@
+# Honeycrisp disk library (web), served from Cloudflare R2
+
+**Status:** DRAFT · **Weight:** design (a public manifest format; a
+publish path with credentials) · **Companion:** `deck-library.md` (deck's
+disk is the first library entry).
+
+## Situation
+
+Maddy, 2026-10-19: "i want the web version to support a disk library that
+will be served from cloudflare r2, so that i can start to build libraries
+and apps for palimpsest." Her IIgs is dead, and Honeycrisp is now her
+retrocomputer. Her calls:
+- **The bucket:** the website session owns Cloudflare and R2, so its
+  details come from there.
+- **Publishing:** only Maddy, by script; nothing uploads from the page.
+- **Platforms:** web only for now; the desktop launcher later.
+
+## Proposal
+
+- **The manifest:** `library.json` at the library's root URL. It's
+  versioned, so the format can grow:
+  ```json
+  { "format": 1, "updated": "2026-10-19T…Z",
+    "disks": [ { "id": "deck", "name": "deck UI library", "kind": "library",
+                 "version": "0.1.0", "description": "…", "file": "deck-0.1.0.po",
+                 "bytes": 143360, "sha256": "…", "needs": "honeycrisp >= 0.2.7" } ] }
+  ```
+  - `kind` is library, app or data.
+  - `file` is relative to the manifest.
+  - Versions are immutable: a new version is a new file, and the manifest
+    points at the latest.
+- **The page:** a Disk Library window (Special ▸ Disk Library…):
+  - lists the disks (name, kind, version, description, size); Insert puts
+    one in drive 1 or 2;
+  - a download is verified against `sha256` before use (a mismatch is
+    refused and shown), then cached in IndexedDB by `sha256`, so it works
+    offline;
+  - the library URL is a setting with Maddy's library as the default (no
+    secrets in it);
+  - nothing is fetched until the window is opened (privacy: no beacon
+    on page load).
+- **The publish script,** `scripts/publish-disk.sh <folder|.po> <id> <version>`:
+  1. builds the `.po` with honeycrisp-disk (for a folder);
+  2. runs prodos::check on it;
+  3. hashes it;
+  4. uploads the image;
+  5. then updates library.json, fetch, edit, upload, as the last step,
+     so a failure never points the manifest at a missing file.
+  - Credentials come from `~/.tokens` (the names the website session
+    uses). The script refuses to run if any would land in the repo.
+- **Integrity and safety:**
+  - a disk is data: the emulator mounts it, and nothing on it runs
+    outside the guest;
+  - the SHA-256 check guards against a tampered or truncated file;
+  - CORS on the bucket allows GET from the site's origin, plus localhost
+    for testing.
+
+## Verification
+
+- **Manifest parsing:** good, malformed, unknown format, a missing field.
+- **The sha256 check:** a refusal on a mismatch; a cache hit with no
+  network.
+- **Web end to end:** headless Chrome, muted, against a local static
+  server standing in for R2 (a manifest plus two disks): open the window,
+  insert, boot, `os.listdir('/')` shows the disk's files, reload, served
+  from the cache.
+- **The publish script, dry run:** it builds, checks and hashes, and
+  prints the planned uploads without credentials.
+
+## Units
+
+1. **D1:** the manifest format and the page's client (fetch, verify,
+   cache), with tests.
+2. **D2:** the Disk Library window, insertion, and the e2e with a local
+   stand-in server.
+3. **D3:** `publish-disk.sh` (with a dry run), and publishing deck once
+   it exists.
