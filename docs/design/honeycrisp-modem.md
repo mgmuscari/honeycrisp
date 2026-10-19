@@ -3,7 +3,7 @@
 **Status:** DRAFT, for Maddy's review · **Weight:** Hard (network-facing:
 an inbound port, a relay, guest code with network access) · **Test
 command:** per-unit pins plus the global lints (Maddy's rule), gate.sh at
-part boundaries, then `/audit` on the relay, the listener and the PPP
+part boundaries, then `/audit` on the relay, guest TLS and the PPP
 NAT.
 
 ## Situation
@@ -34,7 +34,7 @@ SCC's `tx`/`rx` and a transport.
 
 - **Command mode:**
   - **Calls:** `AT` and `A/`; `ATDT`/`ATDP host:port`, also
-    `ATD"host:port"`; `ATH`, `ATA` and `ATO`.
+    `ATD"host:port"`; `ATH` and `ATO` (`ATA`, answering, is a later unit).
   - **Setup:** `ATZ`, `AT&F`; E0/E1 (echo), V0/V1 (verbose), Q0/Q1 (quiet);
     `ATI` (an identity line).
   - **S-registers:** 0 (auto-answer rings), 1 (ring count), 2 (the escape
@@ -57,9 +57,8 @@ SCC's `tx`/`rx` and a transport.
 ```rust
 trait Transport {
     fn dial(&mut self, host: &str, port: u16);   // async; completes as Event::Connected or Failed
-    fn listen(&mut self, port: u16);
     fn send(&mut self, b: &[u8]);
-    fn poll(&mut self) -> Option<Event>;         // Data, Connected, Closed, Incoming
+    fn poll(&mut self) -> Option<Event>;         // Data, Connected, Closed
     fn close(&mut self);
 }
 ```
@@ -149,8 +148,8 @@ local echo server through real sockets):
   `socket.timeout`, `ConnectionRefusedError` and `OSError`, as CPython has
   them.
 - **Where it lives: a pure-Python library on disk, not ROM.** ROM is
-  nearly full (2026-10-19: about 2.6 KB free in $FD, 2.2 KB in $FE, and
-  ~300 bytes in $FF). So `socket.py` and `ssl.py` ship as a library disk
+  tight (2026-10-19, after 0.2.7: ~415 B free in $FD, ~827 B in $FE,
+  ~4.5 KB in $FF:D993-EFFF; check `bank_report` and the RAM-map lint). So `socket.py` and `ssl.py` ship as a library disk
   (and in the agent reference). The ROM gains only small natives:
   `iigs.serial_write(data)`, `iigs.serial_read(n, timeout_ticks)` and
   `iigs.serial_lines()` (DCD, CTS), on the SCC's modem channel, with
@@ -169,10 +168,11 @@ local echo server through real sockets):
   included, can reach the network when the modem is on. So:
   - the modem is **off by default**, enabled per machine (launcher, web
     settings);
-  - an inbound listen (ATA, S0) is a second switch, off by default;
-  - the audit log records every dial, listen and PPP flow;
+  - dial-out only in this version: no listener, no ATA/S0 answering
+    (decision 3; a later unit behind its own switch);
+  - the audit log records every dial and PPP flow;
   - KILL hangs up.
-- **The relay and the listener are network-facing, so /audit:**
+- **The relay is network-facing, so /audit:**
   - token checks;
   - the allowlist;
   - binding;
@@ -185,7 +185,8 @@ local echo server through real sockets):
 - **Dependencies:** `smoltcp`, a WebSocket crate for the relay
   (`tungstenite`), `rustls` with `webpki-roots` for both TLS jobs. All
   pure Rust and self-hostable, with no services. The web build's guest TLS
-  happens in the relay; the page itself does no TLS beyond its wss://.
+  happens in the WASM (Part 2b); the relay only ever carries ciphertext
+  for TLS dials.
 - **TLS is a security surface:** the /audit adds certificate
   verification, the pinning path, CERT_NONE's logging, and the relay's
   wss configuration.
@@ -217,8 +218,7 @@ local echo server through real sockets):
    interrupts).
 2. **U2:** the AT command layer and result codes, with a loopback
    transport.
-3. **U3:** the desktop TCP transport, dial and listen, and the launcher
-   switch.
+3. **U3:** the desktop TCP transport (dial only) and the launcher switch.
 4. **U4:** `honeycrisp-relay` (the token, the localhost bind, the
    allowlist, wss with a configured certificate) and the web transport
    and settings.
@@ -229,7 +229,7 @@ local echo server through real sockets):
 7. **U7:** Threadsnake `socket`, and the `ssl` subset over U4b.
 8. **U8:** the reference, the docs and a demo (a telnet-BBS session from
    Threadsnake; Marinetti if a disk is available).
-9. **/audit** on U3, U4, U5 and U6.
+9. **/audit** on U4 (the relay), U4b (TLS), U5 and U6 (PPP and NAT).
 
 ## Decisions (Maddy, 2026-10-19)
 
