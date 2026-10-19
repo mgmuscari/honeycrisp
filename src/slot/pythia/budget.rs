@@ -22,7 +22,8 @@
 //! | pinned source                 | 14 %  |      1,680 |        15,120 |     68,880 |
 //! | definitions list              |  4 %  |        480 |         4,320 |     19,680 |
 //! | earlier sessions              |  8 %  |        960 |         8,640 |     39,360 |
-//! | slack (screenshot, the user's lines, notes) | 9 % | | | |
+//! | library cards (mounted disks) |  3 %  |        360 |         3,240 |     14,760 |
+//! | slack (screenshot, the user's lines, notes) | 6 % | | | |
 //!
 //! A step's whole line is at most the low mark over KEEP_MIN, so the steps
 //! always kept verbatim fit it. Below 8K tokens the floor's budgets hold
@@ -61,11 +62,13 @@ pub struct Shares {
     pub definitions: usize,
     /// EARLIER SESSIONS: the card's digest of sessions before this one.
     pub earlier: usize,
+    /// LIBRARY CARDS: what each mounted library is for (deck/CARD.txt).
+    pub cards: usize,
 }
 
 pub const SHARES: Shares = Shares {
     history: 550, low: 275, summary: 80, printed: 35,
-    notebook: 100, source: 140, definitions: 40, earlier: 80,
+    notebook: 100, source: 140, definitions: 40, earlier: 80, cards: 30,
 };
 
 /// The budgets for one context size, in characters (bytes, as the prompt
@@ -85,6 +88,8 @@ pub struct Budget {
     pub source: usize,
     pub definitions: usize,
     pub earlier: usize,
+    /// The mounted libraries' cards, cut at whole lines.
+    pub cards: usize,
     /// A traceback's frames, and each frame's locals.
     pub trace_frames: usize,
     pub trace_locals: usize,
@@ -109,6 +114,7 @@ impl Budget {
             source: share(SHARES.source),
             definitions: share(SHARES.definitions),
             earlier: share(SHARES.earlier),
+            cards: share(SHARES.cards),
             trace_frames: (entry / 600).max(4),
             trace_locals: (entry / 300).max(8),
         }
@@ -131,6 +137,7 @@ mod tests {
         let (small, mid, big) = (Budget::for_tokens(8_000), Budget::for_tokens(32_000), Budget::for_tokens(128_000));
         assert_eq!((mid.history, mid.low, mid.summary, mid.notebook, mid.source, mid.definitions, mid.earlier, mid.printed),
             (59_400, 29_700, 8_640, 10_800, 15_120, 4_320, 8_640, 3_780), "the 32K row of the table");
+        assert_eq!((small.cards, mid.cards, big.cards), (360, 3_240, 14_760), "library cards, the three rows");
         assert_eq!((small.history, small.low, small.notebook, small.source), (6_600, 3_300, 1_200, 1_680), "the 8K row");
         assert_eq!((big.history, big.notebook, big.source), (270_600, 49_200, 68_880), "the 128K row");
         assert_eq!(Budget::default(), mid, "32K is the default");
@@ -151,7 +158,7 @@ mod tests {
     fn the_parts_fit_the_context() {
         for t in [8_000, 16_000, 32_000, 100_000, 128_000] {
             let b = Budget::for_tokens(t);
-            assert!(FRAME + b.history + b.notebook + b.source + b.definitions + b.earlier <= b.chars(), "{t}: {b:?}");
+            assert!(FRAME + b.history + b.notebook + b.source + b.definitions + b.earlier + b.cards <= b.chars(), "{t}: {b:?}");
             assert!(b.keep_min * b.entry <= b.low, "the steps kept verbatim fit the low mark: {b:?}");
             assert!(b.summary + b.low < b.history, "after compaction the history is under its high mark: {b:?}");
             assert!(b.printed < b.entry, "{b:?}");

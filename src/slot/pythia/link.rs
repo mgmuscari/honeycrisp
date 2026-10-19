@@ -736,6 +736,28 @@ in <module>, line 5"), "{p}");
     }
 
     #[test]
+    fn the_agent_reads_a_mounted_librarys_card() {
+        // deck (lead #L2): a mounted disk whose package holds CARD.txt puts
+        // that card in the prompt, under its own heading; without one,
+        // nothing.
+        let (mut m, mut d, mut w) = palimpsest("make a window");
+        m.insert_disk(1, &crate::deck::image().unwrap(), "deck.po").unwrap();
+        let mut page = Page::new(&[reply("done", &["deck is mounted."])]);
+        run(&mut m, &mut d, &mut w, &mut page, |_, _| false);
+        let p = page.asked[0]["messages"][1]["content"].as_str().unwrap();
+        assert!(p.contains("3.5\" drive 2: /DECK: deck/"), "{p}");
+        assert!(p.contains("LIBRARY CARDS"), "{p}");
+        assert!(p.contains("/DECK/deck/CARD.txt"), "{p}");
+        let first = crate::deck::FILES.iter().find(|f| f.0 == "CARD.txt").unwrap().1.lines().next().unwrap();
+        assert!(p.contains(first), "the card's text: {p}");
+        let (mut m, mut d, mut w) = palimpsest("make a window");
+        let mut page = Page::new(&[reply("done", &["no library."])]);
+        run(&mut m, &mut d, &mut w, &mut page, |_, _| false);
+        let p = page.asked[0]["messages"][1]["content"].as_str().unwrap();
+        assert!(!p.contains("LIBRARY CARDS"), "{p}");
+    }
+
+    #[test]
     fn the_page_can_talk_to_a_running_agent() {
         // Design P7 on the web: what the user types reaches the next prompt
         // as their words, once.

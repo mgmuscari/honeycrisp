@@ -357,11 +357,16 @@ impl Profile for Palimpsest {
         // What each drive holds: what's on a disk is otherwise invisible
         // from Python (Maddy's agent couldn't find the program it saved).
         let disks = env.disks().await;
-        if !disks.is_empty() {
+        let (drives, cards) = match disks.find(crate::system::CARD_MARK) {
+            Some(i) => (disks[..i].trim_end(), &disks[i..]),
+            None => (disks.as_str(), ""),
+        };
+        if !drives.is_empty() {
             text.push_str("DISKS (what each drive holds; '/' is the boot volume, '/NAME/...' another; a saved NAME.py runs by import NAME):\n");
-            for l in disks.lines() { text.push_str(&format!("  {l}\n")); }
+            for l in drives.lines() { text.push_str(&format!("  {l}\n")); }
             text.push('\n');
         }
+        if !cards.is_empty() { text.push_str(&format!("{}\n", render_cards(cards, self.budget.cards))); }
         let defs = env.definitions();
         if !defs.is_empty() { text.push_str(&format!("{}\n", render_definitions(&defs, self.budget.definitions))); }
         if let Some(s) = render_pinned(&defs, &mut self.pinned, self.budget.source) { text.push_str(&format!("{s}\n")); }
@@ -616,6 +621,41 @@ even one a handler would catch, until this session ends"),
 /// it is unwound at once, so the result is the error with its traceback
 /// and the session is as after an unwind. A pause the agent asked for (a
 /// breakpoint(), a catch filter's) stays open for it.
+/// The library cards in `System::disk_catalog`'s text (each a CARD_MARK
+/// line with its path, then its lines) under their heading, at most
+/// `chars`, cut only between lines; a cut card says how many lines were
+/// left out and where to read them (deck, lead #L2).
+fn render_cards(cards: &str, chars: usize) -> String {
+    let mut out = String::from("LIBRARY CARDS (what each library on the disks is for; import it by its folder's name):\n");
+    let mut left = 0;
+    let mut path = "";
+    let mut full = false;
+    let note = |out: &mut String, left: usize, path: &str| {
+        if left > 0 { out.push_str(&format!("    ({left} more lines: open('{path}').read() has them)\n")); }
+    };
+    for l in cards.lines() {
+        if let Some(p) = l.strip_prefix(crate::system::CARD_MARK) {
+            note(&mut out, left, path);
+            left = 0;
+            path = p;
+            full = false;
+            let head = format!("  {p}:\n");
+            if out.len() + head.len() > chars { full = true; left = 0; continue; }
+            out.push_str(&head);
+            continue;
+        }
+        let line = format!("    {l}\n");
+        if full || out.len() + line.len() + 80 > chars {
+            full = true;
+            left += 1;
+            continue;
+        }
+        out.push_str(&line);
+    }
+    note(&mut out, left, path);
+    out
+}
+
 async fn ran<E: Env>(env: &mut E, mut value: u8, mut data: Vec<u8>, eval: bool, b: &Budget) -> Result<Ran, String> {
     let mut frames = None;
     // (An unwind's run may raise afresh, in a finally: a few rounds.)
@@ -944,6 +984,20 @@ mod tests {
     use crate::slot::pythia::machine::{Machine, State, Verdict};
     use std::collections::VecDeque;
     use std::time::Duration;
+    #[test]
+    fn library_cards_are_cut_at_whole_lines_within_their_budget() {
+        let m = crate::system::CARD_MARK;
+        let cards = format!("{m}/DECK/deck/CARD.txt\nfirst line\nsecond line\nthird line");
+        let all = super::render_cards(&cards, 10_000);
+        assert!(all.starts_with("LIBRARY CARDS") && all.contains("  /DECK/deck/CARD.txt:\n    first line\n    second line\n    third line\n"), "{all}");
+        let cut = super::render_cards(&cards, all.len() + 80 - 15);
+        assert!(cut.len() <= all.len() + 80 - 15 + 60, "{cut}");
+        assert!(cut.contains("    first line\n    second line\n") && !cut.contains("third"), "{cut}");
+        assert!(cut.contains("(1 more lines: open('/DECK/deck/CARD.txt').read() has them)"), "{cut}");
+        let tiny = super::render_cards(&cards, 50);
+        assert!(!tiny.contains("first line"), "{tiny}");
+    }
+
     use crate::slot::pythia::budget::Budget;
 
     /// A scripted model and a stand-in for the guest's `serve()`: globals

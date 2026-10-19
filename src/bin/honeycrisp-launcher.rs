@@ -242,6 +242,9 @@ struct Config {
     /// Some = the Pythia agent runs on this machine.
     #[serde(default)]
     agent: Option<AgentSettings>,
+    /// The deck UI library's disk in drive 2 (3.5"): deck_args.
+    #[serde(default)]
+    deck: bool,
 }
 
 impl Config {
@@ -266,6 +269,7 @@ impl Config {
             changes: Changes::PrivateCopy,
             agent_goal: None,
             agent: None,
+            deck: false,
         }
     }
 }
@@ -480,6 +484,24 @@ fn log_path(cfg: &Config) -> PathBuf {
     support_dir().join("logs").join(format!("{}.log", safe_dir_name(&cfg.name)))
 }
 
+/// The deck library's arguments: with cfg.deck, the app's deck disk
+/// (honeycrisp::deck::image: 800K, volume DECK) written into `dir` and
+/// put in drive 2, which an 800K image makes the 3.5" drive 2, where
+/// Threadsnake's `import deck` looks ('/DECK' in sys.path). Refused when
+/// drive 2 already holds a disk.
+fn deck_args(cfg: &Config, dir: &Path) -> Result<Vec<String>, String> {
+    if !cfg.deck {
+        return Ok(Vec::new());
+    }
+    if cfg.disks[1].is_some() {
+        return Err("the deck library goes in drive 2, which holds a disk: eject it, or turn the deck library off".into());
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let path = dir.join("deck.po");
+    std::fs::write(&path, honeycrisp::deck::image()?).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(vec!["--disk2".into(), path.to_string_lossy().into_owned()])
+}
+
 fn launch(cfg: &Config) -> Result<Child, String> {
     let mut cmd = Command::new(emulator_path());
     let log = log_path(cfg);
@@ -498,6 +520,7 @@ fn launch(cfg: &Config) -> Result<Child, String> {
         cmd.arg(if i == 0 { "--disk" } else { "--disk2" }).arg(path);
         if save { cmd.arg("--writeback-drive").arg((i + 1).to_string()); }
     }
+    cmd.args(deck_args(cfg, &support_dir())?);
     if cfg.joystick {
         cmd.arg("--joystick");
     }
@@ -922,6 +945,14 @@ impl App {
             });
             ui.end_row();
 
+            ui.label("Libraries");
+            if ui.checkbox(&mut cfg.deck, "Deck library in drive 2 (import deck: windows, buttons, menus)")
+                .on_hover_text("Puts the deck UI library's disk (3.5\", volume DECK) in drive 2 for Threadsnake programs. Its API card: /DECK/deck/CARD.txt")
+                .changed() {
+                changed = true;
+            }
+            ui.end_row();
+
             ui.label("Input");
             if ui.checkbox(&mut cfg.joystick, "Start in joystick mode (arrows = stick)").changed() {
                 changed = true;
@@ -1115,6 +1146,30 @@ mod tests {
         let back: Saved = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(back.configs[0].disks[1].as_deref(), Some("/x/b.po"));
         assert_eq!(back.configs[0].changes, Changes::Original);
+    }
+
+    /// deck (docs/design/deck-library.md U7): "Deck library" writes the
+    /// app's deck disk (800K, volume DECK) to the support folder and puts
+    /// it in drive 2 (an 800K image there is the 3.5" drive 2, which
+    /// Threadsnake's import reads); it refuses a drive 2 already holding
+    /// a disk; old settings have it off.
+    #[test]
+    fn the_deck_library_goes_in_drive_2() {
+        let old = r#"{"configs":[{"name":"a","rom":null,"disks":[null,null],"ram_kb":1152,"joystick":false,"changes":"Discard"}],"selected":0}"#;
+        let saved: Saved = serde_json::from_str(old).unwrap();
+        let c = &saved.configs[0];
+        assert!(!c.deck);
+        let dir = std::env::temp_dir().join(format!("hc-deck-{}", std::process::id()));
+        assert!(deck_args(c, &dir).unwrap().is_empty());
+        let on = Config { deck: true, ..c.clone() };
+        let args = deck_args(&on, &dir).unwrap();
+        assert_eq!(args[0], "--disk2");
+        let img = std::fs::read(&args[1]).unwrap();
+        assert_eq!(img, honeycrisp::deck::image().unwrap());
+        let mut full = on.clone();
+        full.disks[1] = Some("/x/b.po".into());
+        assert!(deck_args(&full, &dir).unwrap_err().contains("drive 2"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

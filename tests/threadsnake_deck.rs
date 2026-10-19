@@ -1,0 +1,756 @@
+//! deck, the cyberdeck UI library on disk (docs/design/deck-library.md).
+//!
+//! Every `tests/deck/cases/NAME.py` runs twice: on CPython, with the fake
+//! `iigs` (tests/deck/fake/iigs.py, a byte-exact model of the SHR screen)
+//! and `libs/` on its path; and on the machine, with deck's disk (built
+//! from `libs/`, as `honeycrisp-disk libs deck.po` builds it) in slot 6
+//! and the case in the program buffer. Their printed output must match,
+//! and so must their screens: the pixels, the SCBs and the palettes, byte
+//! for byte (when the case imported iigs). So the fake is checked against the machine by every case,
+//! and deck's drawing by both.
+//!
+//! A case's header lines: `# frames: N` raises its frame budget (default
+//! 12,000); `# cpython-only` runs it on CPython alone (it drives the fake's
+//! test hooks: key(), set_mouse()), where it must succeed;
+//! `# expected-fail: WHY` marks a case the machine gets wrong until a ROM
+//! fix merges (WHY names it): the machine must still differ from
+//! CPython, so the mark is removed when the fix lands.
+//! Skips, saying why, when `python3` is missing.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use honeycrisp::threadsnake::Repl;
+
+/// (import deck alone is ~3,450 frames: the disk reads ~1.2 KB a second)
+const DEFAULT_FRAMES: u64 = 12_000;
+
+fn repo() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn python() -> Option<PathBuf> {
+    let out = Command::new("python3").arg("-c").arg("import sys; print(sys.executable)").output().ok()?;
+    let exe = String::from_utf8(out.stdout).ok()?.trim().to_string();
+    (out.status.success() && !exe.is_empty()).then(|| PathBuf::from(exe))
+}
+
+/// deck's disk: `libs/` as a 140K ProDOS volume named DECK.
+fn deck_disk() -> Vec<u8> {
+    let nodes = honeycrisp::prodos::read_folder(&repo().join("libs")).unwrap();
+    honeycrisp::prodos::build(&nodes, "DECK", honeycrisp::prodos::BLOCKS_140K).unwrap()
+}
+
+/// The screen as the fake dumps it: bank $E1's $2000-$9FFF.
+type Screen = Vec<u8>;
+
+/// CPython on `case`: its output (and its error's last line), and the
+/// screen it left.
+fn cpython(py: &Path, case: &Path) -> (String, Screen, bool) {
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let dump = std::env::temp_dir().join(format!("deck-screen-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    let path = format!("{}:{}", repo().join("tests/deck/fake").display(), repo().join("libs").display());
+    let out = Command::new(py)
+        .args(["-B", "-s"])
+        .arg(case)
+        .env("PYTHONPATH", &path)
+        .env("DECK_SCREEN_OUT", &dump)
+        .env("DECK_REPO", repo())
+        .output()
+        .unwrap();
+    let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
+    if !out.status.success() {
+        if let Some(last) = String::from_utf8_lossy(&out.stderr).lines().last() {
+            s.push_str(last);
+            s.push('\n');
+        }
+    }
+    let screen = std::fs::read(&dump).unwrap_or_default();
+    let _ = std::fs::remove_file(&dump);
+    (s, screen, out.status.success())
+}
+
+/// The machine on `src`, deck's disk in slot 6: its output and screen.
+fn machine(src: &str, disk: &[u8], frames: u64) -> Result<(String, Screen), String> {
+    let mut r = Repl::boot()?;
+    r.insert_disk(disk)?;
+    r.load_program(src)?;
+    let out = r.exec("run()", frames)?;
+    Ok((out.text, r.m.sys.mem.slow[0x1_2000..0x1_A000].to_vec()))
+}
+
+/// The first difference between two screens, in the parts the machine
+/// shows: the pixels, the SCBs ($9D00-$9DC7) and the palettes ($9E00-).
+fn screen_difference(want: &[u8], got: &[u8]) -> Option<String> {
+    if want.len() != got.len() {
+        return Some(format!("the fake's screen has {} bytes, the machine's {}", want.len(), got.len()));
+    }
+    let shown = |i: usize| i < 0x7DC8 || i >= 0x7E00;
+    (0..want.len()).find(|&i| shown(i) && want[i] != got[i]).map(|i| {
+        let a = 0x2000 + i;
+        let at = if a < 0x9D00 { format!("line {}, byte {}", (a - 0x2000) / 160, (a - 0x2000) % 160) } else { format!("${a:04X}") };
+        format!("screen differs at {at}: CPython {:02X}, the machine {:02X}", want[i], got[i])
+    })
+}
+
+fn cases() -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = std::fs::read_dir(repo().join("tests/deck/cases")).unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "py"))
+        .collect();
+    v.sort();
+    v
+}
+
+/// Run the cases whose names pass `pick`; the failures, described.
+fn run_cases(pick: impl Fn(&str) -> bool) -> Vec<String> {
+    let Some(py) = python() else {
+        honeycrisp::machine::gate_missing("python3 on PATH");
+        return Vec::new();
+    };
+    let disk = deck_disk();
+    let mut bad = Vec::new();
+    for case in cases() {
+        let name = case.file_name().unwrap().to_string_lossy().into_owned();
+        if !pick(&name) {
+            continue;
+        }
+        let src = std::fs::read_to_string(&case).unwrap();
+        let (want, wscreen, ok) = cpython(&py, &case);
+        if !ok {
+            bad.push(format!("{name}: fails on CPython:\n{want}"));
+            continue;
+        }
+        if src.lines().any(|l| l.trim() == "# cpython-only") {
+            eprintln!("{name}: CPython only, ok");
+            continue;
+        }
+        let frames = src.lines().find_map(|l| l.trim().strip_prefix("# frames:")).map_or(DEFAULT_FRAMES, |n| n.trim().parse().unwrap());
+        let expect_fail = src.lines().find_map(|l| l.trim().strip_prefix("# expected-fail:")).map(str::trim);
+        let result = machine(&src, &disk, frames);
+        if let Some(why) = expect_fail {
+            match result {
+                Ok((got, gscreen)) if got == want && (wscreen.is_empty() || screen_difference(&wscreen, &gscreen).is_none()) =>
+                    bad.push(format!("{name}: expected to fail ({why}), but the machine matches CPython: remove the mark")),
+                _ => eprintln!("{name}: fails on the machine, as expected ({why})"),
+            }
+            continue;
+        }
+        match result {
+            Err(e) => bad.push(format!("{name}: {e}")),
+            Ok((got, gscreen)) => {
+                if got != want {
+                    bad.push(format!("{name}: output differs\n--- CPython\n{want}--- the machine\n{got}"));
+                } else if let Some(d) = (!wscreen.is_empty()).then(|| screen_difference(&wscreen, &gscreen)).flatten() {
+                    bad.push(format!("{name}: {d}"));
+                } else {
+                    eprintln!("{name}: ok");
+                }
+            }
+        }
+    }
+    bad
+}
+
+/// U1: the fake iigs draws as the machine does (both modes), and deck
+/// imports from its disk.
+#[test]
+fn deck_u1_fake_and_disk() {
+    let bad = run_cases(|n| n.starts_with("fake_") || n.starts_with("import_"));
+    assert!(bad.is_empty(), "{}", bad.join("\n\n"));
+}
+
+/// The machine's clock ticks a frame (src/machine.rs's pin: 238,944).
+const TICKS_A_FRAME: u64 = 238_944;
+
+/// What run() on `setup` then `body` costs, deck's disk in: (CPU cycles,
+/// clock ticks). Ticks are time, slow-RAM stalls included (the SHR bank
+/// is 1 MHz memory), so a frame budget is checked in ticks; cycles are
+/// the CPU's own work. Subtract the same with an empty body.
+fn cost_of(setup: &str, body: &str) -> (u64, u64) {
+    let mut r = Repl::boot().unwrap();
+    if std::env::var("DECK_800K").is_ok() {
+        let nodes = honeycrisp::prodos::read_folder(&repo().join("libs")).unwrap();
+        r.insert_disk(&honeycrisp::prodos::build(&nodes, "DECK", honeycrisp::prodos::BLOCKS_800K).unwrap()).unwrap();
+    } else {
+        r.insert_disk(&deck_disk()).unwrap();
+    }
+    r.load_program(&format!("{setup}\n{body}")).unwrap();
+    let (c0, t0) = (r.m.cpu.cycles, r.m.sys.ticks);
+    let o = r.exec("run()", 20_000).unwrap();
+    assert!(!o.text.contains("Error"), "{body}: {}", o.text);
+    (r.m.cpu.cycles - c0, r.m.sys.ticks - t0)
+}
+
+/// A probe for development (not a pin): DECK_PROBE=FILE runs FILE's
+/// `# setup` part, then reports each `# case NAME` part's cycles.
+#[test]
+#[ignore]
+fn deck_probe() {
+    let Ok(f) = std::env::var("DECK_PROBE") else { return };
+    let src = std::fs::read_to_string(f).unwrap();
+    let mut parts: Vec<(String, String)> = Vec::new();
+    for l in src.lines() {
+        if let Some(n) = l.strip_prefix("# case ") { parts.push((n.to_string(), String::new())); continue; }
+        if l.starts_with("# setup") { parts.push(("setup".into(), String::new())); continue; }
+        if let Some(p) = parts.last_mut() { p.1.push_str(l); p.1.push('\n'); }
+    }
+    let setup = parts.iter().find(|p| p.0 == "setup").map(|p| p.1.clone()).unwrap_or_default();
+    let (ec, et) = cost_of(&setup, "pass\n");
+    for (name, body) in parts.iter().filter(|p| p.0 != "setup") {
+        let (c, t) = cost_of(&setup, body);
+        let (c, t) = (c.saturating_sub(ec), t.saturating_sub(et));
+        eprintln!("{name}: {c} cycles, {:.2} frames", t as f64 / TICKS_A_FRAME as f64);
+    }
+}
+
+/// U2: deck.screen and deck.theme in both modes: roles, palettes, the
+/// rectangle algebra, dirty rectangles, and the drawing rule (a covered
+/// draw skipped and its layer stale; clipped while repainting).
+#[test]
+fn deck_u2_screen_and_theme() {
+    let bad = run_cases(|n| n.starts_with("screen_"));
+    assert!(bad.is_empty(), "{}", bad.join("\n\n"));
+}
+
+/// U3: deck.font's faces, deck.wm's windows (stacking, focus, hit tests,
+/// exposure, children under the drawing rule, dragging by copy in both
+/// modes) and deck.cursor at every pixel phase.
+#[test]
+fn deck_u3_font_wm_cursor() {
+    let bad = run_cases(|n| n.starts_with("font_") || n.starts_with("wm_") || n.starts_with("cursor_"));
+    assert!(bad.is_empty(), "{}", bad.join("\n\n"));
+}
+
+/// U4: deck.events' dispatch, timers and loop (CPython cases: the queue
+/// as iigs.events gives it, and the adapter over mouse() and $C000).
+#[test]
+fn deck_u4_events_and_app() {
+    let bad = run_cases(|n| n.starts_with("events_"));
+    assert!(bad.is_empty(), "{}", bad.join("\n\n"));
+}
+
+/// A long ROM symbol's address (the ROM's own assembly).
+fn rom_sym(name: &str) -> u32 {
+    static S: std::sync::OnceLock<std::collections::HashMap<String, u32>> = std::sync::OnceLock::new();
+    let s = S.get_or_init(|| honeycrisp::asm::assemble(honeycrisp::rom::SOURCE, honeycrisp::rom::ROM_BASE, honeycrisp::rom::ROM_SIZE, 0xFF).unwrap().symbols);
+    *s.get(name).unwrap_or_else(|| panic!("no symbol {name}"))
+}
+
+/// A booted machine running `src` (deck's disk in), typed `run()`
+/// without waiting, run until super hi-res is on.
+fn running(src: &str) -> Repl {
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk(&deck_disk()).unwrap();
+    r.load_program(src).unwrap();
+    r.sync();
+    for c in b"run()\r" {
+        r.press(*c);
+    }
+    // (import deck reads ~40 KB from the 5.25" disk at ~1.2 KB/s: about
+    // 3,450 frames, measured; mailbox #12 (deck-impl))
+    for _ in 0..8000 {
+        if r.m.sys.video.newvideo & 0x80 != 0 {
+            return r;
+        }
+        r.frames(1);
+    }
+    panic!("no super hi-res: {}", String::from_utf8_lossy(&r.m.sys.scc.b.tx));
+}
+
+/// Serial output from byte `tx0` on, once the prompt is back (or
+/// `frames` have run out).
+fn until_prompt(r: &mut Repl, tx0: usize, frames: u64) -> String {
+    for _ in 0..frames {
+        if r.m.sys.scc.b.tx[tx0..].ends_with(b">>> ") {
+            break;
+        }
+        r.frames(1);
+    }
+    String::from_utf8_lossy(&r.m.sys.scc.b.tx[tx0..]).into_owned()
+}
+
+/// A key through the ADB keyboard (the $C000 latch), not the type-ahead
+/// queue (verifier's #6 V-c trap note).
+fn key(r: &mut Repl, c: u8, frames: u64) {
+    r.m.sys.adb.key_down(c);
+    r.m.sys.adb.key_up();
+    r.frames(frames);
+}
+
+/// Steer the pointer to SHR (x, y) in 320 pixels, `down` held, over
+/// `n` frames.
+fn point(r: &mut Repl, x: i32, y: i32, down: bool, n: usize) {
+    let (bx, by) = (honeycrisp::video::BORDER_X as i32, honeycrisp::video::BORDER_Y as i32);
+    for _ in 0..n {
+        r.m.mouse_to(bx + 2 * x, by + y, down);
+        r.frames(1);
+    }
+}
+
+const PROBE_APP: &str = "import deck
+from deck import screen
+deck.start(320)
+class P:
+    focusable = True
+    def __init__(self):
+        self.x, self.y, self.w, self.h = 8, 8, 40, 12
+    def paint(self):
+        self.win.fill(self.x, self.y, self.w, self.h, screen.ACCENT)
+    def on_down(self, x, y):
+        print('down', x, y)
+    def on_up(self, x, y, inside):
+        print('up', inside)
+    def on_key(self, code, mods):
+        print('key', code)
+        return code != 27
+w = deck.Window('IN', 20, 20, 160, 80)
+p = w.add(P())
+w.set_focus(p)
+deck.after(1, lambda: print('ready'))
+deck.run()
+print('done')
+";
+
+/// U4 on the machine: a deck app driven through the ADB: a click on a
+/// child (its content coordinates), a burst of keys one frame apart to the
+/// focused child (iigs.events), Esc ends
+/// run() and the text screen comes back.
+#[test]
+fn deck_u4_input_on_the_machine() {
+    let mut r = running(PROBE_APP);
+    let tx0 = r.m.sys.scc.b.tx.len();
+    for _ in 0..3000 {
+        if r.m.sys.scc.b.tx[tx0..].ends_with(b"ready\r\n") || r.m.sys.scc.b.tx[tx0..].ends_with(b"ready\n") { break; }
+        r.frames(1);
+    }
+    // the child is at content (8, 8)-(47, 19); content origin (24, 32)
+    point(&mut r, 44, 46, false, 40);
+    point(&mut r, 44, 46, true, 3);
+    point(&mut r, 44, 46, false, 3);
+    // a burst, a frame apart: iigs.events queues each (through the old
+    // adapter, $C000's one latch lost all but the last; before main
+    // 2bb0847 a key waiting through a busy step's polls was lost too)
+    key(&mut r, b'a', 1);
+    key(&mut r, b'x', 1);
+    key(&mut r, b'y', 1);
+    key(&mut r, 27, 30);
+    let out = until_prompt(&mut r, tx0, 600);
+    assert!(out.replace('\r', "").contains("ready\ndown 20 14\nup True\nkey 97\nkey 120\nkey 121\nkey 27\ndone\n"), "{out}");
+    assert_eq!(r.m.sys.video.newvideo & 0x80, 0, "the text screen at the end");
+}
+
+/// The share of a frame a settled idle deck loop (no input, no timers)
+/// spends outside its sleeps: the time from vbl()'s or wait()'s entry to
+/// its return is sleeping, the rest the loop's. 200 steps; the first 60
+/// (deck's lately-busy frames, IDLE_AFTER, and the start) aren't counted.
+fn idle_share() -> f64 {
+    let src = "import deck\nfrom deck import events\ndeck.start(320)\nw = deck.Window('IDLE', 20, 20, 160, 80)\nevents.capture(True)\nfor i in range(200):\n    events.step()\n";
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk(&deck_disk()).unwrap();
+    r.load_program(src).unwrap();
+    let sleeps = [(rom_sym("igb_vbl"), rom_sym("ig_vblx")), (rom_sym("ev_wait"), rom_sym("ev_waitx"))];
+    let (mut waiting, mut since, mut n, mut first, mut last) = (0u64, None, 0, None, 0u64);
+    let o = r.exec_hook("run()", 12_000, honeycrisp::threadsnake::EVERY, &mut |m| {
+        let pc = (m.cpu.pbr as u32) << 16 | m.cpu.pc as u32;
+        if sleeps.iter().any(|s| s.0 == pc) {
+            since = Some(m.sys.ticks);
+        } else if sleeps.iter().any(|s| s.1 == pc) {
+            if let Some(t) = since.take() {
+                n += 1;
+                if n > 60 {
+                    waiting += m.sys.ticks - t;
+                    first.get_or_insert(t);
+                    last = m.sys.ticks;
+                }
+            }
+        }
+    }).unwrap();
+    assert_eq!(o.text, "");
+    let total = last - first.expect("the loop slept");
+    let share = (total - waiting) as f64 / total as f64;
+    eprintln!("idle: {:.1} frames for the last {} steps; the loop's share {:.1}% of a frame", total as f64 / TICKS_A_FRAME as f64, n - 60, 100.0 * share);
+    share
+}
+
+/// U4's target (the design's): a settled idle deck loop costs at most 10%
+/// of a frame. Met with iigs.wait (main 2bb0847): after IDLE_AFTER quiet
+/// frames deck sleeps IDLE_WAIT frames at a time, an event waking it at
+/// once (stepping every frame it was 29.7%).
+#[test]
+fn deck_u4_idle_loop_costs_at_most_a_tenth_of_a_frame() {
+    let share = idle_share();
+    assert!(share <= 0.10, "idle loop {:.1}% of a frame", 100.0 * share);
+}
+
+/// A deck app whose window `w` (W x H) is dragged by its title through
+/// the ADB for 120 frames, the pointer moving (dx, dy) a frame: the
+/// outline's moves a second, counted by the app in ticks, and the frames
+/// the release took (the window's one move).
+fn drag_rate(w: i32, h: i32, dx: i32, dy: i32, lower: bool) -> (f64, u64) {
+    let src = format!("import deck, iigs
+from deck import wm
+deck.start(320)
+{}w = deck.Window('DRAG', 20, 20, {w}, {h})
+n = [0, 0, 0]
+orig = wm.drag_to
+def counted(x, y):
+    d = wm._drag[0]
+    r = d[6] + 1000 * d[7]
+    orig(x, y)
+    if d[6] + 1000 * d[7] != r:
+        t = iigs.ticks()
+        if n[0] == 0:
+            n[1] = t
+        n[0] += 1
+        n[2] = t
+wm.drag_to = counted
+rel = [0]
+end = wm.drag_end
+def timed():
+    t = iigs.ticks()
+    end()
+    rel[0] = iigs.ticks() - t
+wm.drag_end = timed
+deck.after(1, lambda: print('ready'))
+deck.run()
+print(n[0], n[2] - n[1], rel[0])
+", if lower { "low = deck.Window('LOW', 100, 60, 180, 120)\n" } else { "" });
+    let mut r = running(&src);
+    let tx0 = r.m.sys.scc.b.tx.len();
+    for _ in 0..3000 {
+        if String::from_utf8_lossy(&r.m.sys.scc.b.tx[tx0..]).contains("ready") { break; }
+        r.frames(1);
+    }
+    // onto the title bar, press, then move steadily
+    point(&mut r, 60, 24, false, 60);
+    point(&mut r, 60, 24, true, 4);
+    let (mut x, mut y) = (60, 24);
+    for _ in 0..120 {
+        x += dx;
+        y += dy;
+        point(&mut r, x, y, true, 1);
+    }
+    point(&mut r, x, y, false, 10);
+    key(&mut r, 27, 30);
+    let out = until_prompt(&mut r, tx0, 600).replace('\r', "");
+    let last = out.lines().filter(|l| !l.is_empty() && *l != "ready" && !l.starts_with(">>>")).last().unwrap_or("").to_string();
+    let v: Vec<u64> = last.split_whitespace().filter_map(|t| t.parse().ok()).collect();
+    assert_eq!(v.len(), 3, "{out}");
+    assert!(v[0] >= 10, "the outline hardly moved: {out}");
+    let rate = (v[0] - 1) as f64 * 60.0 / v[1] as f64;
+    eprintln!("drag {w}x{h} by ({dx}, {dy}) a frame{}: the outline {} moves in {} frames: {rate:.1} a second; the release {} frames", if lower { " across a lower window" } else { "" }, v[0], v[1], v[2]);
+    (rate, v[2])
+}
+
+/// The outline drag as it stands (lead #L10), pinned against creeping
+/// back: a 120 x 64 window over the bare desk, dragged through the ADB.
+/// Measured 2026-10-18 with save-under edges: the outline 9.1 a second,
+/// the release 5 frames (mailbox #14 (deck-impl)).
+#[test]
+fn deck_drag_rate_is_pinned() {
+    let (rate, release) = drag_rate(120, 64, 2, 1, false);
+    assert!(rate >= 8.5, "{rate:.1} a second");
+    assert!(release <= 6, "the release took {release} frames");
+}
+
+/// #L10's targets: the outline follows at 20 a second or more, any size;
+/// a 120 x 64 release within 3 frames. Not met with save-under edges (a
+/// 1-byte column costs a grab row and a blit row per pixel row, and the
+/// pointer's hide and show ~0.9 frames a step); needs a native XOR
+/// outline (mailbox #13, #14 (deck-impl)).
+#[test]
+#[ignore = "needs a native XOR outline (mailbox #13, #14 (deck-impl))"]
+fn deck_drag_holds_20_updates_a_second() {
+    let (rate, release) = drag_rate(120, 64, 2, 1, false);
+    assert!(rate >= 20.0 && release <= 3, "120x64: {rate:.1} a second, release {release} frames");
+    let (rate, _) = drag_rate(300, 180, 2, 1, false);
+    assert!(rate >= 20.0, "300x180: {rate:.1} a second");
+}
+
+/// A probe (not a pin): the drag rate at several window sizes.
+#[test]
+#[ignore]
+fn deck_drag_rates() {
+    for (w, h) in [(80, 48), (96, 56), (112, 60), (120, 64), (160, 80), (200, 100)] {
+        drag_rate(w, h, 2, 1, false);
+    }
+    drag_rate(120, 64, 2, 1, true);
+}
+/// A probe for development (not a pin): DECK_PROFILE=FILE runs FILE on
+/// the machine and prints where the time went, by the ROM symbol each
+/// instruction is under (clock ticks, so slow-RAM waits count).
+#[test]
+#[ignore]
+fn deck_profile() {
+    let Ok(f) = std::env::var("DECK_PROFILE") else { return };
+    let src = std::fs::read_to_string(f).unwrap();
+    let img = honeycrisp::asm::assemble(honeycrisp::rom::SOURCE, honeycrisp::rom::ROM_BASE, honeycrisp::rom::ROM_SIZE, 0xFF).unwrap();
+    let mut syms: Vec<(u32, String)> = img.symbols.iter().filter(|(k, v)| !k.contains('@') && !k.contains('.') && **v >= 0xFC0000).map(|(k, &v)| (v, k.clone())).collect();
+    syms.sort();
+    let name = |pc: u32| -> String {
+        if pc < 0xFC0000 { return format!("ram{:02X}", pc >> 16); }
+        match syms.binary_search_by_key(&pc, |s| s.0) { Ok(i) => syms[i].1.clone(), Err(0) => "?".into(), Err(i) => syms[i - 1].1.clone() }
+    };
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk(&deck_disk()).unwrap();
+    // setup: everything up to a line '# go'; profiled: the rest
+    let (setup, body) = src.split_once("# go\n").unwrap();
+    r.load_program(setup).unwrap();
+    r.exec("run()", 12_000).unwrap();
+    let body = body.to_string();
+    r.exec(&format!("exec({:?})", body), 12_000).ok();
+    let mut flat: std::collections::HashMap<String, u64> = Default::default();
+    let mut last: Option<(u32, u64)> = None;
+    let mut total = 0;
+    // DECK_PROFILE_COUNT=SYM: also count the times SYM's first
+    // instruction runs (vm_next: bytecodes dispatched)
+    let count_at = std::env::var("DECK_PROFILE_COUNT").ok().map(|n| rom_sym(&n));
+    let mut hits = 0u64;
+    let o = r.exec_hook(&format!("exec({body:?})"), 12_000, honeycrisp::threadsnake::EVERY, &mut |m| {
+        let t = m.sys.ticks;
+        if count_at == Some((m.cpu.pbr as u32) << 16 | m.cpu.pc as u32) { hits += 1; }
+        if let Some((pc, t0)) = last { *flat.entry(name(pc)).or_default() += t - t0; total += t - t0; }
+        last = Some(((m.cpu.pbr as u32) << 16 | m.cpu.pc as u32, t));
+    }).unwrap();
+    eprintln!("{}total {:.2} frames; {hits} hits", o.text, total as f64 / TICKS_A_FRAME as f64);
+    let mut v: Vec<_> = flat.into_iter().collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1));
+    for (k, t) in v.iter().take(std::env::var("DECK_PROFILE_N").ok().and_then(|n| n.parse().ok()).unwrap_or(30)) { eprintln!("{:8.3} f {:5.1}% {k}", *t as f64 / TICKS_A_FRAME as f64, 100.0 * *t as f64 / total as f64); }
+}
+
+
+/// U5: the widgets (both modes), through the calls the loop makes, the
+/// screen compared with the machine's.
+#[test]
+fn deck_u5_widgets() {
+    let bad = run_cases(|n| n.starts_with("widgets_"));
+    assert!(bad.is_empty(), "{}", bad.join("\n\n"));
+}
+
+/// Frames one `body` costs on the machine, after `setup`: N runs of it
+/// in a loop, the empty loop's subtracted, by the clock (slow-RAM waits
+/// count).
+fn frames_each(setup: &str, body: &str, n: u64) -> f64 {
+    let lp = |b: &str| format!("for i in range({n}):\n    {}", b.replace('\n', "\n    "));
+    let (_, t) = cost_of(setup, &lp(body));
+    let (_, t0) = cost_of(setup, &lp("pass"));
+    (t - t0) as f64 / n as f64 / TICKS_A_FRAME as f64
+}
+
+const WIDGET_APP: &str = "import deck
+from deck.widgets import Label, Button, TextInput
+deck.start(320)
+w = deck.Window('UPLINK', 20, 20, 200, 100)
+log = w.add(Label('idle', 4, 4))
+t = w.add(TextInput(4, 20, 180, on_enter=lambda s: log.set('> ' + s)))
+b = w.add(Button('PING', 4, 40, on_click=lambda: log.set('pong')))
+w.set_focus(t)
+";
+
+/// A press's redraw, the click's (with the label it sets), and a key's
+/// echo, in frames (the machine's clock).
+fn press_click_echo() -> (f64, f64, f64) {
+    let press = frames_each(WIDGET_APP, "b.on_down(1, 1)\nb.on_up(1, 1, False)", 20) / 2.0;
+    let click = frames_each(WIDGET_APP, "b.on_down(1, 1)\nb.on_up(1, 1, True)", 20) / 2.0;
+    // (20 keys into the empty field: each typed at the end, in view)
+    let echo = frames_each(WIDGET_APP, "t.on_key(97, 0)", 20);
+    eprintln!("a press's redraw {press:.2} frames; with the click's label {click:.2}; a key's echo {echo:.2}");
+    (press, click, echo)
+}
+
+/// U5 as it stands, pinned against creeping back (measured 2026-10-18:
+/// a press 2.20 frames, an echo 2.65; the natives alone are 0.3 and 0.2:
+/// the rest is Python, mostly instance attributes, mailbox #17
+/// (deck-impl)).
+#[test]
+fn deck_u5_press_and_echo_are_pinned() {
+    let (press, _, echo) = press_click_echo();
+    assert!(press <= 2.5, "a press: {press:.2} frames");
+    assert!(echo <= 3.0, "an echo: {echo:.2} frames");
+}
+
+/// The design's targets: a button press redraws only the button inside
+/// one frame; a key typed into a TextInput echoes inside one frame. Not
+/// met: an instance attribute costs ~2.2K cycles plus ~230 a letter of
+/// its name, hashed at every access (mailbox #17 (deck-impl)).
+#[test]
+#[ignore = "needs cheaper attribute access in the VM (mailbox #17 (deck-impl))"]
+fn deck_u5_press_and_echo_inside_a_frame() {
+    let (press, _, echo) = press_click_echo();
+    assert!(press <= 1.0, "a press: {press:.2} frames");
+    assert!(echo <= 1.0, "an echo: {echo:.2} frames");
+}
+
+/// U6: ListView and Menu (with save-under), through the calls the loop
+/// makes, the screen compared with the machine's.
+#[test]
+fn deck_u6_list_and_menu() {
+    let bad = run_cases(|n| n.starts_with("menu_"));
+    assert!(bad.is_empty(), "{}", bad.join("\n\n"));
+}
+
+/// The design's menu target: it opens and closes with save-under and no
+/// full redraw (menu_list pins the screen restored byte for byte); the
+/// cost of each, measured, and a highlight's move.
+#[test]
+fn deck_u6_menu_costs() {
+    let app = "import deck\nfrom deck.widgets import Menu\ndeck.start(320)\nw = deck.Window('W', 10, 10, 200, 120)\nm = Menu(['Open', 'Save as', 'Close', 'Quit'])\n";
+    let open = frames_each(app, "m.open(40, 40)\nm.close()", 10);
+    let hot = frames_each(&format!("{app}m.open(40, 40)\n"), "m.on_move(44, 43)\nm.on_move(44, 52)", 10) / 2.0;
+    eprintln!("a menu's open and close {open:.2} frames; a highlight's move {hot:.2}");
+    // measured 2026-10-18: 12.9 and 4.25 (two rows): Python, mostly
+    // attribute access (mailbox #17 (deck-impl)); pinned against creep
+    assert!(open <= 14.0, "open and close: {open:.2} frames");
+    assert!(hot <= 5.0, "a highlight's move: {hot:.2} frames");
+}
+
+/// U7 (lead #L2): the API card ships on the disk as deck/CARD.txt, at
+/// most 2 KB, and its example runs as written (on CPython with the fake,
+/// and on the machine, screens compared), with `f` a function and a
+/// quit after two frames.
+#[test]
+fn deck_u7_the_card_is_small_and_its_example_runs() {
+    let card = std::fs::read_to_string(repo().join("libs/deck/CARD.txt")).unwrap();
+    assert!(card.len() <= 2048, "the card is {} bytes", card.len());
+    assert!(card.is_ascii(), "the card is ASCII (the machine's character set)");
+    let lines: Vec<&str> = card.lines().collect();
+    let a = lines.iter().position(|l| l.trim() == "import deck").expect("the example's import deck");
+    let b = lines.iter().position(|l| l.trim().starts_with("deck.run()")).expect("the example's deck.run()");
+    let mut src = String::from("def f():\n    pass\n");
+    for l in &lines[a..b] {
+        src.push_str(l.trim());
+        src.push('\n');
+    }
+    src.push_str("deck.after(2, deck.quit)\ndeck.run(text=False)\nprint('ran', len(w.children))\n");
+    let Some(py) = python() else {
+        honeycrisp::machine::gate_missing("python3 on PATH");
+        return;
+    };
+    let path = std::env::temp_dir().join(format!("deck-card-{}.py", std::process::id()));
+    std::fs::write(&path, &src).unwrap();
+    let (want, wscreen, ok) = cpython(&py, &path);
+    assert!(ok && want == "ran 3\n", "CPython: {want}\n{src}");
+    let (got, gscreen) = machine(&src, &deck_disk(), DEFAULT_FRAMES).unwrap();
+    assert_eq!(got, want, "the machine");
+    assert_eq!(screen_difference(&wscreen, &gscreen), None);
+}
+
+/// U7: the app's own deck disk (honeycrisp::deck::image, 800K) in 3.5"
+/// drive 2, a user's 5.25" disk the root: `import deck` finds it through
+/// sys.path's '/DECK', and its card reads.
+#[test]
+fn deck_u7_the_apps_disk_imports_from_3_5_drive_2() {
+    let user = honeycrisp::prodos::build(&[honeycrisp::prodos::Node::File("mine.py".into(), b"X = 1\n".to_vec())], "MINE", honeycrisp::prodos::BLOCKS_140K).unwrap();
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk_at(0, &user).unwrap();
+    r.insert_disk_at(1, &honeycrisp::deck::image().unwrap()).unwrap();
+    let o = r.exec("import mine, deck, sys; print(mine.X, deck.VERSION, sys.path)", 12_000).unwrap();
+    assert_eq!(o.text, "1 0.1 ['/', '/DECK']\n");
+    let o = r.exec("f = open('/DECK/deck/CARD.txt'); print(f.read(5)); f.close()", 3_000).unwrap();
+    assert_eq!(o.text, "DECK:\n");
+}
+
+/// The screen as the machine shows it (its framebuffer, borders and
+/// all), as a PNG at `path`: DECK_SHOT=path with the demo's test.
+fn shot(r: &Repl, path: &str) {
+    let (w, h) = (honeycrisp::video::FB_W as u32, honeycrisp::video::FB_H as u32);
+    let f = std::fs::File::create(path).unwrap();
+    let mut e = png::Encoder::new(std::io::BufWriter::new(f), w, h);
+    e.set_color(png::ColorType::Rgb);
+    e.set_depth(png::BitDepth::Eight);
+    let rgb: Vec<u8> = r.m.sys.fb.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]).collect();
+    e.write_header().unwrap().write_image_data(&rgb).unwrap();
+}
+
+/// U7: examples/deck_demo on the machine, driven through the ADB: a
+/// callsign typed and sent with Return, ENCRYPT ticked, SEND pressed,
+/// MODE's menu picked from by press-drag-release, LOG dragged by its
+/// title, the clock left to run; Esc ends it and it says what happened.
+#[test]
+fn deck_u7_the_demo_runs_on_the_machine() {
+    let src = std::fs::read_to_string(repo().join("examples/deck_demo/demo.py")).unwrap();
+    let mut r = running(&src);
+    let tx0 = r.m.sys.scc.b.tx.len();
+    r.frames(1500);
+    for &c in b"K1MAD\r" {
+        key(&mut r, c, 6);
+    }
+    // the form's content is at (168, 16): ENCRYPT (0, 26), SEND (0, 42),
+    // MODE (56, 42) whose menu opens under it (y 70; rows 9 apart from 72)
+    point(&mut r, 172, 44, false, 40);
+    point(&mut r, 172, 44, true, 6);
+    point(&mut r, 172, 44, false, 30);
+    point(&mut r, 176, 61, false, 30);
+    point(&mut r, 176, 61, true, 6);
+    point(&mut r, 176, 61, false, 30);
+    point(&mut r, 230, 61, false, 30);
+    point(&mut r, 230, 61, true, 30);
+    point(&mut r, 232, 85, true, 30);
+    point(&mut r, 232, 85, false, 30);
+    // LOG by its title, down 30
+    point(&mut r, 60, 8, false, 40);
+    point(&mut r, 60, 8, true, 6);
+    for i in 0..30 {
+        point(&mut r, 60, 9 + i, true, 1);
+    }
+    point(&mut r, 60, 38, false, 40);
+    r.frames(200);
+    if let Ok(path) = std::env::var("DECK_SHOT") {
+        shot(&r, &path);
+    }
+    key(&mut r, 27, 30);
+    let out = until_prompt(&mut r, tx0, 3000).replace('\r', "");
+    assert!(out.contains("deck demo: 2 sent, 6 lines,"), "{out}");
+    assert!(!out.contains("Error"), "{out}");
+}
+
+/// docs/deck.md's first window (the "Getting started" block) runs as
+/// written (13 lines at most: ten past the imports and start), on CPython and
+/// on the machine, screens equal, with a click on its button through
+/// the calls the loop makes and a quit after two frames.
+#[test]
+fn deck_the_getting_started_example_runs() {
+    let doc = std::fs::read_to_string(repo().join("docs/deck.md")).unwrap();
+    let start = doc.find("## Getting started").expect("a Getting started section");
+    let a = doc[start..].find("```python\n").unwrap() + start + 10;
+    let b = doc[a..].find("```").unwrap() + a;
+    let code = &doc[a..b];
+    assert!(code.lines().count() <= 13, "the first window is short: {} lines", code.lines().count());
+    let run = code.find("deck.run()").expect("it ends in deck.run()");
+    let src = format!("{}b = w.children[-1]\nb.on_down(1, 1)\nb.on_up(1, 1, True)\ndeck.after(2, deck.quit)\ndeck.run(text=False)\nprint(shown.text)\n", &code[..run]);
+    let Some(py) = python() else {
+        honeycrisp::machine::gate_missing("python3 on PATH");
+        return;
+    };
+    let path = std::env::temp_dir().join(format!("deck-start-{}.py", std::process::id()));
+    std::fs::write(&path, &src).unwrap();
+    let (want, wscreen, ok) = cpython(&py, &path);
+    assert!(ok && want == "pressed 1 times\n", "CPython: {want}\n{src}");
+    let (got, gscreen) = machine(&src, &deck_disk(), DEFAULT_FRAMES).unwrap();
+    assert_eq!(got, want, "the machine");
+    assert_eq!(screen_difference(&wscreen, &gscreen), None);
+}
+
+/// docs/deck.md's import note, measured by the program itself in ticks
+/// (frames), deck in 3.5" drive 2 and already imported once: a second
+/// `import deck` (and its widgets) at the prompt is instant (at most the
+/// one frame boundary its ticks may cross);
+/// a program started with run() (which clears the session first) brings
+/// them in again in about 3 seconds (measured 168 frames, against ~3,750
+/// the first time).
+#[test]
+fn deck_a_second_import_is_instant_at_the_prompt() {
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk_at(1, &honeycrisp::deck::image().unwrap()).unwrap();
+    assert_eq!(r.exec("import deck, iigs; from deck import widgets", 12_000).unwrap().text, "");
+    let o = r.exec("t = iigs.ticks(); import deck; from deck import widgets; print(iigs.ticks() - t)", 600).unwrap();
+    let n: u64 = o.text.trim().parse().unwrap();
+    assert!(n <= 1, "at the prompt: {n} frames");
+    r.load_program("import iigs\nt = iigs.ticks()\nimport deck\nfrom deck import widgets\nprint(iigs.ticks() - t)\n").unwrap();
+    let o = r.exec("run()", 12_000).unwrap();
+    let m: u64 = o.text.trim().parse().unwrap();
+    let n = m;
+    eprintln!("a second import under run(): {n} frames");
+    assert!(n <= 240, "under run(): {n} frames");
+}

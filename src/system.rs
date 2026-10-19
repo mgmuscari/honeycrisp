@@ -69,6 +69,10 @@ pub struct System {
     pub slots: [Option<Card>; 8],
 }
 
+/// In `System::disk_catalog`'s text, a library card's first line starts
+/// with this, then its path; the card's lines follow.
+pub const CARD_MARK: &str = "\u{1}CARD ";
+
 impl System {
     /// A drive is running (the Pythia's `wait` doesn't end on a pause
     /// while one does): the IWM's enable line, which drops when the
@@ -333,17 +337,26 @@ impl System {
 
     /// What each drive holds, a line a drive with a disk: its kind and
     /// number, then `prodos::catalog` (or that it isn't ProDOS).
+    /// After them, each library card on the disks (`prodos::cards`): a
+    /// line `CARD_MARK` + its path, then its text (deck, lead #L2).
     pub fn disk_catalog(&mut self) -> String {
         let mut lines = Vec::new();
+        let mut cards = Vec::new();
         for i in 0..2 {
             for (kind, img) in [("3.5\"", self.iwm.drives35[i].disk.as_mut().map(|d| d.to_image())),
                                 ("5.25\"", self.iwm.disks[i].as_ref().map(|d| d.to_image()))] {
                 let Some(img) = img else { continue };
                 let what = crate::prodos::catalog(&img).unwrap_or_else(|| "a disk that isn't ProDOS".into());
                 lines.push(format!("{kind} drive {}: {what}", i + 1));
+                cards.extend(crate::prodos::cards(&img));
             }
         }
-        if lines.is_empty() { "no disk in any drive".into() } else { lines.join("\n") }
+        if lines.is_empty() { return "no disk in any drive".into(); }
+        for (path, text) in cards {
+            lines.push(format!("{CARD_MARK}{path}"));
+            lines.extend(text.lines().map(str::to_string));
+        }
+        lines.join("\n")
     }
 
     /// Bring the SCC up to the current cycle (its timing is finer than a line).

@@ -414,6 +414,27 @@ pub fn catalog(img: &[u8]) -> Option<String> {
     Some(format!("/{}: {}", v.name(), if names.is_empty() { "(empty)".into() } else { names.join(", ") }))
 }
 
+/// The libraries' cards on a volume (deck, lead #L2): each root folder
+/// that is a package (it holds `__init__.py`) and holds `CARD.txt`, as
+/// (its path as open() takes it, its text, CRs as LFs); none for an
+/// image that isn't ProDOS. The next library gets its card read the same
+/// way, with no change here.
+pub fn cards(img: &[u8]) -> Vec<(String, String)> {
+    if catalog(img).is_none() { return Vec::new(); }
+    let v = Volume::new(img);
+    let map = v.index(VOL_KEY).unwrap_or_default();
+    let mut out = Vec::new();
+    for e in v.entries(VOL_KEY) {
+        if e.storage != 0xD { continue; }
+        let py = map.iter().find(|(_, pd)| pd.eq_ignore_ascii_case(&e.name)).map_or(e.name.clone(), |(py, _)| py.clone());
+        if v.lookup(&format!("{py}/__init__.py")).is_none() { continue; }
+        let Some(c) = v.lookup(&format!("{py}/CARD.txt")) else { continue };
+        let text: String = v.read(&c).iter().map(|&b| if b == b'\r' { '\n' } else { (b & 0x7F) as char }).collect();
+        out.push((format!("/{}/{py}/CARD.txt", v.name()), text));
+    }
+    out
+}
+
 /// A ProDOS image, read-only.
 pub struct Volume<'a> {
     pub img: &'a [u8],
@@ -903,6 +924,21 @@ impl Checker<'_> {
 
 #[cfg(test)]
 mod tests {
+    /// A library's card (deck, lead #L2): a root folder that is a package
+    /// (INIT.PY) holding CARD.txt; its path as open() takes it, and its
+    /// text with the disk's CRs as LFs.
+    #[test]
+    fn cards_finds_a_packages_card() {
+        let img = crate::deck::image().unwrap();
+        let want = crate::deck::FILES.iter().find(|f| f.0 == "CARD.txt").unwrap().1;
+        assert_eq!(super::cards(&img), vec![("/DECK/deck/CARD.txt".to_string(), want.to_string())]);
+        let f = |n: &str, s: &str| Node::File(n.into(), s.as_bytes().to_vec());
+        // a folder that isn't a package, and a package with no card: none
+        let plain = build(&[Node::Dir("notes".into(), vec![f("CARD.txt", "x\n")]), Node::Dir("pkg".into(), vec![f("__init__.py", "")])], "W", BLOCKS_140K).unwrap();
+        assert!(super::cards(&plain).is_empty());
+        assert!(super::cards(&[0u8; 1024]).is_empty(), "not ProDOS");
+    }
+
     use super::*;
 
     fn f(n: &str, s: &str) -> Node {
