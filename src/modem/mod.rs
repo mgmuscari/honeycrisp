@@ -382,6 +382,11 @@ impl Modem {
         self.esc = 0;
     }
 
+    /// A line of the host's own for the log (a pin set, say).
+    pub fn note(&mut self, line: &str) {
+        self.notes.push(format!("modem: {line}"));
+    }
+
     /// The host's log lines since the last call (dials and how calls
     /// ended), for the desktop's stderr and the web page.
     pub fn take_notes(&mut self) -> Vec<String> {

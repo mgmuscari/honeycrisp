@@ -849,6 +849,24 @@ function modemCalls() {
   return calls.slice(-12).map((c) => ui.el("p", { class: "note" }, ui.t(modem.callLine(c))));
 }
 
+/** A pinned certificate (a self-signed server): for tls:// calls to that
+ *  host name, exactly this certificate and nothing else; the machine's
+ *  setting, not the guest's, until it's powered off (never saved). */
+function pinForm() {
+  const host = textField("Host", "", { placeholder: "bbs.example.org" });
+  const pem = ui.el("textarea", { rows: "4", spellcheck: "false", "aria-label": "Certificate (PEM)", placeholder: "-----BEGIN CERTIFICATE-----" });
+  const said = ui.el("p", { class: "note" });
+  const pin = () => {
+    if (!emu) return ui.setText(said, "Power the machine on first.");
+    try {
+      emu.modem_pin(host.input.value, pem.value);
+      ui.setText(said, `Pinned for ${host.input.value.trim()}, until power off.`);
+      pem.value = "";
+    } catch (e) { ui.setText(said, String(e)); }
+  };
+  return ui.el("fieldset", {}, ui.el("legend", {}, ui.t("Pin a certificate")), host.row, pem, ui.el("div", { class: "row" }, ui.button("Pin", pin)), said);
+}
+
 /** Modem on or off, the relay and its token, and a test of both. */
 async function modemSettings() {
   const d = { on: MODEM.on, relay: MODEM.relay };
@@ -881,6 +899,7 @@ async function modemSettings() {
       ui.check("Remember the token on this device", remember, (on) => { remember = on; }),
       ui.el("div", { class: "row" }, ui.button("Test Relay", test), ui.button("Forget Token", () => { relayToken.forget(); remember = false; tok.input.placeholder = "from the launcher's Web relay"; })),
       status, problem,
+      pinForm(),
       ui.el("fieldset", {}, ui.el("legend", {}, ui.t("Calls this visit")), ...modemCalls()),
       ui.el("div", { class: "buttons" }, ui.button("Cancel", () => done(null)), ui.button("Save", accept, "default")),
     );

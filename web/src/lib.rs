@@ -131,6 +131,9 @@ pub struct Emulator {
     body: Option<String>,
     /// The modem's page end, while the modem is on (`set_modem`).
     modem: Option<honeycrisp::modem::pipe::PipeHost>,
+    /// Certificates pinned this visit (`modem_pin`), kept across the
+    /// modem's switching; never saved.
+    pins: honeycrisp::modem::tls::Pins,
 }
 
 /// Frames run per tick, beyond the paced ones, while booting to Applesoft.
@@ -168,7 +171,7 @@ impl Emulator {
         Ok(Emulator {
             m, crt: Crt::new(Monitor::default()), screen: vec![0; FB_W * FB_H * 2], rgba: vec![255; FB_W * FB_H * 2 * 4],
             self_test: SelfTest::new(false), mods: 0, files: [None, None], frac: (0.0, 0.0), pacer: Pacer::default(), buttons: Default::default(),
-            palimpsest, pythia: None, session: None, agent_target: Target::Palimpsest, take_want: false, taken: false, panel: Vec::new(), status: String::new(), body: None, modem: None,
+            palimpsest, pythia: None, session: None, agent_target: Target::Palimpsest, take_want: false, taken: false, panel: Vec::new(), status: String::new(), body: None, modem: None, pins: Default::default(),
         })
     }
 
@@ -217,7 +220,7 @@ impl Emulator {
             // TLS in the core (design Part 2b): the page and the relay only
             // ever carry ciphertext for a tls:// call.
             let (pipe, host) = honeycrisp::modem::pipe::pipe();
-            let tls = honeycrisp::modem::tls::Tls::new(pipe, honeycrisp::modem::tls::Trust::new(Default::default()));
+            let tls = honeycrisp::modem::tls::Tls::new(pipe, honeycrisp::modem::tls::Trust::new(self.pins.clone()));
             self.m.sys.modem = Some(honeycrisp::modem::Modem::new(Box::new(tls)));
             self.modem = Some(host);
         } else {
@@ -225,6 +228,18 @@ impl Emulator {
             self.m.sys.modem = None;
             self.modem = None;
         }
+    }
+
+    /// Pin a certificate for `host` (the page's, from the user: host
+    /// only, this visit only): a tls:// call to that name then trusts
+    /// exactly this certificate (its DER) and nothing else, as the
+    /// desktop's --modem-pin. Logged.
+    pub fn modem_pin(&mut self, host: &str, pem: &str) -> Result<(), String> {
+        let host = host.trim();
+        if host.is_empty() || host.contains(['/', ' ', ':']) { return Err(format!("{host:?}: a host name, no port or scheme")); }
+        self.pins.add_pem(host, pem.as_bytes())?;
+        if let Some(m) = self.m.sys.modem.as_mut() { m.note(&format!("pinned a certificate for {host}")); }
+        Ok(())
     }
 
     pub fn modem_on(&self) -> bool {
@@ -751,6 +766,18 @@ mod tests {
         let out = e.modem_out(id);
         assert!(out.len() > 100 && out[0] == 0x16, "a ClientHello: {:02X?}", &out[..out.len().min(8)]);
         assert!(!String::from_utf8_lossy(&out).contains("GET "), "never plaintext");
+    }
+
+    #[test]
+    fn pins_are_for_a_host_and_logged() {
+        let mut e = palimpsest();
+        e.set_modem(true);
+        assert!(e.modem_pin("bbs.example:443", "x").is_err(), "no port");
+        assert!(e.modem_pin("bbs.example", "not a pem").is_err());
+        // A throwaway self-signed certificate (no key anywhere): bbs.example.
+        let pem = "-----BEGIN CERTIFICATE-----\nMIIBdzCCAR2gAwIBAgITOU8VIMtbizbV1dcmwc+BrxPPNzAKBggqhkjOPQQDAjAW\nMRQwEgYDVQQDDAtiYnMuZXhhbXBsZTAeFw0yNjEwMTkyMjQyMzRaFw0zNjEwMTYy\nMjQyMzRaMBYxFDASBgNVBAMMC2Jicy5leGFtcGxlMFkwEwYHKoZIzj0CAQYIKoZI\nzj0DAQcDQgAEfHwNJhHxgMiXND+7NrQ/ruJNH/zjFCZLQv0WUlMO2Hbt9rD8ln9C\npQWRo2X13576Mc++o7iaspnZfjuzb4U/TqNKMEgwHQYDVR0OBBYEFOILIILWSg5U\ncx+wDHElocyLm7BnMA8GA1UdEwEB/wQFMAMBAf8wFgYDVR0RBA8wDYILYmJzLmV4\nYW1wbGUwCgYIKoZIzj0EAwIDSAAwRQIhAKabFwXWo7IooQvcDKySnRQs32PmXQnj\nMFKUK//9yZDXAiAvxIycus7Q7oMI57QvLXG+8R8BeQWzSpUvkHtR5NGDdA==\n-----END CERTIFICATE-----\n";
+        e.modem_pin("bbs.example", pem).unwrap();
+        assert!(e.modem_notes().contains("modem: pinned a certificate for bbs.example"));
     }
 
     #[test]

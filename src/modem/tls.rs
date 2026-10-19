@@ -41,9 +41,10 @@ pub fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls_rustcrypto::provider())
 }
 
-/// Pinned certificates by host name (lower case).
+/// Pinned certificates by host name (lower case). Shared: a clone sees
+/// pins added later (the web page adds them after the modem is built).
 #[derive(Clone, Debug, Default)]
-pub struct Pins(HashMap<String, Vec<CertificateDer<'static>>>);
+pub struct Pins(Arc<std::sync::RwLock<HashMap<String, Vec<CertificateDer<'static>>>>>);
 
 impl Pins {
     /// `host=cert.pem` (repeatable): the PEM's first certificate is the
@@ -56,7 +57,7 @@ impl Pins {
     }
 
     pub fn add(&mut self, host: &str, cert: CertificateDer<'static>) {
-        self.0.entry(host.to_ascii_lowercase()).or_default().push(cert);
+        self.0.write().unwrap().entry(host.to_ascii_lowercase()).or_default().push(cert);
     }
 
     /// Parse `host=path` and read the file.
@@ -66,8 +67,8 @@ impl Pins {
         self.add_pem(host, &pem)
     }
 
-    fn get(&self, host: &str) -> Option<&Vec<CertificateDer<'static>>> {
-        self.0.get(&host.to_ascii_lowercase())
+    fn get(&self, host: &str) -> Option<Vec<CertificateDer<'static>>> {
+        self.0.read().unwrap().get(&host.to_ascii_lowercase()).cloned()
     }
 }
 
