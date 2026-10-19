@@ -242,3 +242,24 @@ local echo server through real sockets):
    checked later.
 3. **Dial-out only** in the first version. Answering (ATA, S0) is a later
    unit, behind its own switch.
+
+## Decisions (Maddy, 2026-10-19, second round)
+
+4. **Web reach.** The page reaches `wss://` services directly. Plain TCP
+   goes through `honeycrisp-relay`, run by the user (shipped with the
+   desktop app, localhost). There is no hosted relay. The modem, TLS and
+   PPP logic all run in the WASM; only the WebSocket-to-TCP pipe sits
+   outside the browser, because pages can't open TCP.
+5. **Two runs.**
+   - **Run 1:** U1, U2, U3, U4, U4b, U7 and U8, then `/audit` on U4 and
+     U4b.
+   - **Run 2:** U5 and U6 (PPP and NAT), then their `/audit`.
+6. **First demo: an HTTPS fetch** from Threadsnake with `socket` + `ssl`.
+   It runs direct on the desktop, and on the web through the local relay.
+   It's checked by eye on both before the run is called done.
+
+**Run 1's stopping condition:**
+- every unit is committed and gated;
+- the demo has been checked by eye from the shipped path on the desktop
+  and on the web;
+- the audit's HIGH and CRITICAL findings are fixed and verified.
