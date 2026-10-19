@@ -330,6 +330,8 @@ impl Emulator {
         let settings = Settings {
             model: text("model"), params, reasoning: text("reasoning"), user: text("user"),
             max_steps: c["max_steps"].as_u64().unwrap_or(honeycrisp::slot::pythia::machine::DEFAULT_STEPS as u64).clamp(1, 5000) as usize, target, vision: true,
+            // A session is a conversation (Maddy, 2026-10-18): done hands back.
+            conversation: c["conversation"].as_bool().unwrap_or(true),
         };
         if settings.model.trim().is_empty() { return Err("No model: name one in Pythia Settings.".into()); }
         self.pythia.as_mut().expect("checked").configure(settings);
@@ -347,13 +349,39 @@ impl Emulator {
 
     /// The user's words to the running agent (design P7): read at its next
     /// look, as theirs. False with no session running.
+    /// On the user's turn (a conversation), the words are their reply: the
+    /// agent resumes with them.
     pub fn agent_say(&mut self, text: &str) -> bool {
-        let (Some(d), Some(_)) = (self.pythia.as_mut(), self.session.as_ref()) else { return false };
+        let (Some(d), Some(s)) = (self.pythia.as_mut(), self.session.as_ref()) else { return false };
         let t = text.trim();
         if t.is_empty() { return false; }
         d.say(t);
+        if s.yours() {
+            self.panel.push((Kind::Info, format!("you: {t}")));
+            return self.agent_resume();
+        }
         self.panel.push((Kind::Info, format!("you: {t} (read at the agent's next look)")));
         true
+    }
+
+    /// On the user's turn: give the machine back to the agent, which goes
+    /// on (with what was said, if anything). False when it isn't their turn.
+    pub fn agent_resume(&mut self) -> bool {
+        let (Some(d), Some(s)) = (self.pythia.as_mut(), self.session.as_mut()) else { return false };
+        if !s.yours() { return false; }
+        d.resume();
+        s.resume(&mut self.m);
+        self.panel.push((Kind::Info, "resumed: the agent has the machine again".into()));
+        true
+    }
+
+    /// End the session (a conversation's End): at once on the user's
+    /// turn, else after the agent's step in flight. Its answer is the last
+    /// hand-back's.
+    pub fn agent_end_session(&mut self) {
+        let (Some(d), Some(_)) = (self.pythia.as_mut(), self.session.as_ref()) else { return };
+        d.end_session();
+        self.panel.push((Kind::Info, "ending the session".into()));
     }
 
     /// Take over (true): the agent stops after what it's doing and holds,
@@ -361,7 +389,7 @@ impl Emulator {
     /// looks again and goes on.
     pub fn agent_take_over(&mut self, on: bool) {
         let Some(d) = self.pythia.as_mut() else { return };
-        if self.session.is_none() || on == self.take_want { return; }
+        if self.session.as_ref().is_none_or(|s| s.yours()) || on == self.take_want { return; }
         self.take_want = on;
         d.set_take_over(on);
         if on {
@@ -373,9 +401,11 @@ impl Emulator {
     }
 
     /// "" (the agent's), "asked" (taking over, the agent finishing its
-    /// step) or "held" (the keyboard and mouse are the user's).
+    /// step), "held" (the keyboard and mouse are the user's), or "yours"
+    /// (a conversation handed back: the user's turn, until Say or Resume).
     pub fn agent_control(&self) -> String {
-        if self.taken { "held" } else if self.take_want { "asked" } else { "" }.into()
+        if self.session.as_ref().is_some_and(|s| s.yours()) { "yours" }
+        else if self.taken { "held" } else if self.take_want { "asked" } else { "" }.into()
     }
 
     /// After a frame: the session's end, once, and the agent's lines.
@@ -390,9 +420,16 @@ impl Emulator {
             self.taken = true;
             self.panel.push((Kind::Info, "taken over: the keyboard and mouse are yours; Resume hands them back".into()));
         }
-        match s.after_frame(&mut self.m, d.take_end()) {
+        match s.after_frame(&mut self.m, d.take_end(), d.yours()) {
             Tick::Running => {}
             Tick::Note(k, t) => self.panel.push((k, t)),
+            Tick::Yours(t) => {
+                self.panel.extend(d.take_panel());
+                self.panel.push((Kind::End, format!("your turn: {t}")));
+                // A take-over asked for meanwhile is moot: the machine is theirs.
+                if std::mem::take(&mut self.take_want) { d.set_take_over(false); }
+                self.taken = false;
+            }
             Tick::Ended(k, t) => {
                 self.panel.extend(d.take_panel());
                 self.panel.push((k, t.clone()));
@@ -577,6 +614,63 @@ mod tests {
         e
     }
 
+    /// Ticks, serving the model, until `until` holds (at most 6000).
+    fn tick_until(e: &mut Emulator, replies: &mut std::collections::VecDeque<String>, asked: &mut Vec<serde_json::Value>, until: impl Fn(&Emulator) -> bool) {
+        for _ in 0..6000 {
+            e.run(1);
+            serve(e, replies, asked);
+            if until(e) { return; }
+        }
+        panic!("never: {}", e.agent_status());
+    }
+
+    #[test]
+    fn a_session_is_a_conversation_done_hands_back_say_resumes_and_end_ends() {
+        // Maddy, 2026-10-18: the Say field and Resume give the machine back;
+        // End (a new control) ends the session.
+        let mut e = pythia();
+        e.agent_start("palimpsest", "set x", CONFIG).unwrap();
+        let mut replies = [reply("exec", &["x = 1"]), reply("done", &["x is 1: try print(x)"]),
+            reply("exec", &["x = 2"]), reply("done", &["x is 2 now"]), reply("done", &["still 2"])].into_iter().collect();
+        let mut asked = vec![];
+        tick_until(&mut e, &mut replies, &mut asked, |e| e.agent_control() == "yours");
+        assert!(e.agent_running(), "one session, still");
+        let log: Vec<(String, String)> = serde_json::from_str(&e.agent_log()).unwrap();
+        assert!(log.iter().any(|(k, t)| k == "end" && t == "your turn: x is 1: try print(x)"), "{log:?}");
+        for _ in 0..200 { e.run(1); serve(&mut e, &mut replies, &mut asked); }
+        assert_eq!(asked.len(), 2, "no model call on the user's turn");
+        assert!(e.agent_say("now make it two"), "Say resumes");
+        assert_eq!(e.agent_control(), "", "the agent's again");
+        tick_until(&mut e, &mut replies, &mut asked, |e| e.agent_control() == "yours");
+        let p = asked[2]["messages"][1]["content"].as_str().unwrap();
+        assert!(p.contains("User says: now make it two"), "{p}");
+        assert!(p.contains(r#"exec "x = 1""#), "the whole history: {p}");
+        assert!(e.agent_resume(), "Resume alone goes on");
+        tick_until(&mut e, &mut replies, &mut asked, |e| e.agent_control() == "yours");
+        let p = asked[4]["messages"][1]["content"].as_str().unwrap();
+        assert!(p.contains("resumed without a word: go on"), "{p}");
+        e.agent_end_session();
+        tick_until(&mut e, &mut replies, &mut asked, |e| !e.agent_running());
+        assert_eq!(e.agent_status(), "done: still 2");
+        let kinds: Vec<String> = e.agent_jsonl().lines().map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["type"].as_str().unwrap().to_string()).collect();
+        assert_eq!(kinds.iter().filter(|k| *k == "handback").count(), 3);
+        assert_eq!(kinds.iter().filter(|k| *k == "resume").count(), 2);
+        assert_eq!(kinds.last().map(String::as_str), Some("end"));
+    }
+
+    #[test]
+    fn end_while_the_agent_works_ends_after_its_step() {
+        let mut e = pythia();
+        e.agent_start("palimpsest", "count", CONFIG).unwrap();
+        let mut replies = [reply("exec", &["x = 1"]), reply("exec", &["x = 2"])].into_iter().collect();
+        let mut asked = vec![];
+        while asked.is_empty() { e.run(1); serve(&mut e, &mut replies, &mut asked); }
+        e.agent_end_session();
+        tick_until(&mut e, &mut replies, &mut asked, |e| !e.agent_running());
+        assert_eq!(asked.len(), 1, "no call after End");
+        assert_eq!(e.agent_status(), "cancelled", "before any hand-back: Interrupted");
+    }
+
     #[test]
     fn an_agent_run_on_palimpsest_reaches_done_and_its_log_goes_to_the_page() {
         let mut e = pythia();
@@ -585,11 +679,9 @@ mod tests {
         assert!(e.agent_running());
         let mut replies = [reply("exec", &["print(6*7)"]), reply("done", &["It printed 42."])].into_iter().collect();
         let mut asked = vec![];
-        for _ in 0..6000 {
-            e.run(1);
-            serve(&mut e, &mut replies, &mut asked);
-            if !e.agent_running() { break; }
-        }
+        tick_until(&mut e, &mut replies, &mut asked, |e| e.agent_control() == "yours");
+        e.agent_end_session();
+        tick_until(&mut e, &mut replies, &mut asked, |e| !e.agent_running());
         assert_eq!(e.agent_status(), "done: It printed 42.");
         let log: Vec<(String, String)> = serde_json::from_str(&e.agent_log()).unwrap();
         assert!(log.iter().any(|(k, t)| k == "action" && t.starts_with("exec")), "{log:?}");
@@ -674,14 +766,17 @@ mod tests {
         let mut ticks = 1;
         while e.session.as_ref().is_some_and(|s| s.booting()) { e.run(1); ticks += 1; }
         assert!((40..=80).contains(&ticks), "{ticks} ticks to boot: about a second at 60 Hz");
-        let mut replies = [reply("type", &["PRINT 6*7"]), reply("done", &["It printed 42."])].into_iter().collect();
+        let mut replies = [reply("type", &["PRINT 6*7"]), reply("done", &["It printed 42."]),
+            reply("type", &["PRINT 7*8"]), reply("done", &["It printed 56."])].into_iter().collect();
         let mut asked = vec![];
-        for _ in 0..6000 {
-            e.run(1);
-            serve(&mut e, &mut replies, &mut asked);
-            if !e.agent_running() { break; }
-        }
-        assert_eq!(e.agent_status(), "done: It printed 42.");
+        tick_until(&mut e, &mut replies, &mut asked, |e| e.agent_control() == "yours");
+        // The user's turn: the keyboard is Applesoft's own again (KSW).
+        assert_ne!((e.m.sys.mem.fast[0x38], e.m.sys.mem.fast[0x39]), (honeycrisp::pythia_host::HOOK as u8, (honeycrisp::pythia_host::HOOK >> 8) as u8));
+        assert!(e.agent_resume());
+        tick_until(&mut e, &mut replies, &mut asked, |e| e.agent_control() == "yours");
+        e.agent_end_session();
+        tick_until(&mut e, &mut replies, &mut asked, |e| !e.agent_running());
+        assert_eq!(e.agent_status(), "done: It printed 56.");
         let text = (0..24).map(|r| (0..40).map(|c| (e.m.sys.mem.fast[honeycrisp::video::text_addr(false, r) as usize + c] & 0x7F) as char).collect::<String>()).collect::<Vec<_>>().join("\n");
         assert!(text.lines().any(|l| l.trim() == "42"), "{text}");
     }

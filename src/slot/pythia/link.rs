@@ -26,7 +26,7 @@ use super::backend::{Backend, Event, Request};
 use super::machine::{model_text, Config, Env, Machine, Trace, Verdict, NO_VERDICT};
 use super::profile::{run_target, session_end, target_name};
 use super::trajectory::Recorder;
-use super::wire::{add_reasoning, chat_bytes, request_body, sse_line, summary_body, summary_of, Frame, Params, SessionEnd, SseLine};
+use super::wire::{add_reasoning, chat_bytes, request_body, sse_line, summary_body, summary_of, Frame, Params, SessionEnd, SseLine, Talk};
 use super::{guest_lines, Pause};
 
 /// Emulated frames a second: the agent's clock.
@@ -49,11 +49,13 @@ pub struct Settings {
     pub target: Target,
     /// Send the screen with each request.
     pub vision: bool,
+    /// Sessions are conversations: done hands back (Maddy, 2026-10-18).
+    pub conversation: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { model: String::new(), params: Params::default(), reasoning: String::new(), max_steps: super::machine::DEFAULT_STEPS, user: String::new(), target: Target::Palimpsest, vision: true }
+        Settings { model: String::new(), params: Params::default(), reasoning: String::new(), max_steps: super::machine::DEFAULT_STEPS, user: String::new(), target: Target::Palimpsest, vision: true, conversation: false }
     }
 }
 
@@ -115,6 +117,8 @@ struct Shared {
     /// The user's take-over (P7 (3)): asked for, and the machine holding.
     take_want: bool,
     held: bool,
+    /// A conversation's turns: hand-back, Resume, End.
+    talk: Talk,
     // The model.
     call: Option<Call>,
     next_call: u64,
@@ -144,6 +148,8 @@ impl LinkBackend {
             let prompt = guest_lines(&std::mem::take(&mut s.prompt));
             let context = guest_lines(&std::mem::take(&mut s.context));
             s.job = Some(Job { agent, prompt, context, generation: s.generation });
+            // A new job is a new session: the last one's turn and End go with it.
+            s.talk = Talk::default();
         });
     }
 }
@@ -217,6 +223,7 @@ impl Backend for LinkBackend {
             s.said.clear(); // the user's words were for the session that's gone
             s.take_want = false;
             s.held = false;
+            s.talk = Talk::default();
         });
     }
 }
@@ -271,6 +278,25 @@ impl Driver {
     /// keyboard and mouse are the user's.
     pub fn held(&self) -> bool {
         self.link.with(|s| s.held)
+    }
+
+    /// A conversation: the agent's hand-back message while it's the user's
+    /// turn (the machine is theirs; no model is called).
+    pub fn yours(&self) -> Option<String> {
+        self.link.with(|s| s.talk.yours().map(str::to_string))
+    }
+
+    /// Give the machine back to the agent on the user's turn; what they
+    /// said goes first, with `say`. The host re-arms the agent's way in
+    /// (`pythia_host::resume_turn`).
+    pub fn resume(&mut self) {
+        self.link.with(|s| s.talk.resume());
+    }
+
+    /// End the session: at once on the user's turn, else after the
+    /// agent's step in flight.
+    pub fn end_session(&mut self) {
+        self.link.with(|s| s.talk.end());
     }
 
     pub fn set_wall_clock(&mut self, unix_secs: u64) {
@@ -518,6 +544,18 @@ impl Env for WebEnv {
         self.link.with(|s| s.held = on);
     }
 
+    fn handed_back(&mut self, message: Option<&str>) {
+        self.link.with(|s| s.talk.handed_back(message));
+    }
+
+    fn turn(&mut self) -> super::machine::Turn {
+        self.link.with(|s| s.talk.turn())
+    }
+
+    fn end_wanted(&self) -> bool {
+        self.link.with(|s| s.talk.end_wanted())
+    }
+
     fn define(&mut self, name: &str, source: &str) {
         self.link.with(|s| super::machine::define_in(&mut s.defs, name, source));
     }
@@ -544,7 +582,7 @@ async fn agent(link: Link, settings: Settings, job: Job) {
     link.with(|s| { s.results.clear(); s.end = None; });
     let cfg = Config {
         goal: job.prompt, context: job.context, max_steps: settings.max_steps, max_tokens: settings.params.max_tokens,
-        line_mode: settings.target != Target::Palimpsest, user: settings.user.clone(), ..Config::default()
+        line_mode: settings.target != Target::Palimpsest, user: settings.user.clone(), conversation: settings.conversation, ..Config::default()
     };
     let (target, vision) = (settings.target, settings.vision);
     let mut env = env_for(link.clone(), settings, job.generation);
@@ -730,6 +768,68 @@ in <module>, line 5"), "{p}");
         let end = run(&mut m, &mut d, &mut w, &mut page, |_, _| false);
         assert_eq!(end, Some(SessionEnd::Done("It printed 42.".into())));
         assert!(!d.held());
+    }
+
+    /// `palimpsest`, as a conversation.
+    fn talking(goal: &str) -> (Iigs, Driver, AttachWatch) {
+        let (m, mut d, w) = palimpsest(goal);
+        d.configure(Settings { conversation: true, ..d.settings().clone() });
+        (m, d, w)
+    }
+
+    /// Type a line at the guest's own prompt, as the user does.
+    fn type_line(m: &mut Iigs, line: &str) {
+        for c in line.bytes().chain([b'\r']) {
+            for _ in 0..600 { if m.sys.adb.kbd & 0x80 == 0 { break; } m.run_frame(); }
+            m.sys.adb.key_down(c);
+            m.sys.adb.key_up();
+            m.run_frame();
+        }
+    }
+
+    fn screen_has(m: &Iigs, s: &str) -> bool {
+        crate::threadsnake::screen(m).iter().any(|l| l.contains(s))
+    }
+
+    #[test]
+    fn a_conversation_hands_back_at_the_prompt_and_resumes_on_the_users_words() {
+        // Maddy, 2026-10-18: the agent makes something, hands back; the
+        // user tries it at >>> and replies; the agent goes on with its
+        // whole history; End ends it.
+        let (mut m, mut d, mut w) = talking("make a greeting");
+        let mut page = Page::new(&[
+            reply("exec", &["def hi():", "    print('hi there')"]),
+            reply("done", &["Try it: type hi()"]),
+            reply("exec", &["def hi():", "    print('HI THERE')"]),
+            reply("done", &["Now it shouts: type hi()"]),
+        ]);
+        assert_eq!(run(&mut m, &mut d, &mut w, &mut page, |_, d| d.yours().is_some()), None, "handed back, not ended");
+        assert_eq!(d.yours().as_deref(), Some("Try it: type hi()"));
+        assert!(d.running(), "still one session");
+        // The guest's driver let go: the message on the text screen, and >>>.
+        for _ in 0..300 { m.run_frame(); d.frame(); }
+        assert!(screen_has(&m, "Try it: type hi()"), "{}", crate::threadsnake::screen(&m).join("\n"));
+        // The user tries it at the prompt, and no model is called meanwhile.
+        type_line(&mut m, "hi()");
+        for _ in 0..300 { m.run_frame(); d.frame(); page.serve(&mut d); }
+        assert!(screen_has(&m, "hi there"), "{}", crate::threadsnake::screen(&m).join("\n"));
+        assert_eq!(page.asked.len(), 2, "no model call on the user's turn");
+        // They reply: the host re-attaches the driver, and the agent goes on.
+        d.say("make it shout");
+        d.resume();
+        w = crate::pythia_host::resume_turn(&mut m, 4, Target::Palimpsest).expect("Palimpsest re-attaches");
+        assert_eq!(run(&mut m, &mut d, &mut w, &mut page, |_, d| d.yours().is_some()), None);
+        assert_eq!(d.yours().as_deref(), Some("Now it shouts: type hi()"));
+        let p = page.asked[2]["messages"][1]["content"].as_str().unwrap();
+        assert!(p.contains("User says: make it shout"), "{p}");
+        assert!(p.contains(r#"exec "def hi():" (+1 lines)"#), "the first turn's history is there: {p}");
+        assert!(p.contains("you handed the machine to User"), "{p}");
+        // End: the session ends with the last hand-back's message.
+        d.end_session();
+        let end = run(&mut m, &mut d, &mut w, &mut page, |_, _| false);
+        assert_eq!(end, Some(SessionEnd::Done("Now it shouts: type hi()".into())));
+        let kinds: Vec<String> = d.take_lines().iter().map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["type"].as_str().unwrap().to_string()).collect();
+        assert_eq!(kinds, ["start", "call", "result", "call", "handback", "resume", "call", "result", "call", "handback", "end"]);
     }
 
     #[test]

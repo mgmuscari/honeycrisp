@@ -50,6 +50,10 @@ pub trait SlotCard {
     /// register; Palimpsest's prompt takes it: mailbox #54). Like the
     /// switch, not reachable from the bus.
     fn request_attach(&mut self) {}
+    /// The host resumes a conversation's session (Pythia): the card is busy
+    /// with it again, as from AGENT, until its next last TOKENS. Not
+    /// reachable from the bus.
+    fn resume_turn(&mut self) {}
     /// Once a frame: whether any drive motor runs (a load or a save that
     /// no screen shows). Not bus-visible. NOT-FROM-SCHEMATIC: an emulator
     /// signal, read by the host from the IWM; nothing on the slot bus

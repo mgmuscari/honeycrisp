@@ -28,6 +28,11 @@ const KILL_LABEL: &str = "[ KILL ]";
 /// at, after KILL's "(or F5)".
 pub const TAKE_OVER_BG: u32 = 0x2A5AB0;
 pub const TAKE_OVER_AT: usize = 18;
+/// The END button (a conversation, Maddy 2026-10-18): after RESUME AGENT's
+/// " F4".
+pub const END_BG: u32 = 0x6A4A20;
+pub const END_AT: usize = 39;
+const END_LABEL: &str = "[ END ]";
 
 pub struct Panel {
     lines: Vec<(Kind, String)>,
@@ -42,11 +47,13 @@ pub struct Panel {
     killable: bool,
     /// Beside KILL: Some(false) [ TAKE OVER ], Some(true) [ RESUME AGENT ].
     take_over: Option<bool>,
+    /// Offer [ END ] (a conversation's session runs).
+    end: bool,
 }
 
 impl Panel {
     pub fn new(width: usize) -> Self {
-        Panel { lines: Vec::new(), cols: ((width - BAR_W - 6) / CELL_W).max(10), top: 0, follow: true, input: None, killable: false, take_over: None }
+        Panel { lines: Vec::new(), cols: ((width - BAR_W - 6) / CELL_W).max(10), top: 0, follow: true, input: None, killable: false, take_over: None, end: false }
     }
 
     pub fn rows(height: usize) -> usize { (height - 4) / CELL_H }
@@ -104,6 +111,17 @@ impl Panel {
         let Some(label) = self.take_over_label() else { return false };
         let x0 = 4 + TAKE_OVER_AT * CELL_W;
         y < 2 + CELL_H && (x0..x0 + label.len() * CELL_W).contains(&x)
+    }
+
+    /// Offer [ END ]: the session ends (a conversation's End).
+    pub fn set_end(&mut self, on: bool) {
+        self.end = on;
+    }
+
+    /// Is panel point (`x`, `y`) on the END button?
+    pub fn on_end(&self, x: usize, y: usize) -> bool {
+        let x0 = 4 + END_AT * CELL_W;
+        self.end && self.killable && y < 2 + CELL_H && (x0..x0 + END_LABEL.len() * CELL_W).contains(&x)
     }
 
     fn max_top(&self, height: usize) -> usize { self.lines.len().saturating_sub(self.log_rows(height)) }
@@ -208,6 +226,14 @@ impl Panel {
             }
             text(buf, 0, &format!("{:w$}{label}", "", w = TAKE_OVER_AT), 0xFFFFFF);
             text(buf, 0, &format!("{:w$} F4", "", w = TAKE_OVER_AT + label.len()), 0x9AA4B0);
+        }
+        if self.end && self.killable {
+            let (a, b) = (x0 + 2 + END_AT * CELL_W, x0 + 6 + (END_AT + END_LABEL.len()) * CELL_W);
+            for y in 1..1 + CELL_H {
+                buf[y * stride + a..y * stride + b].fill(END_BG);
+            }
+            text(buf, 0, &format!("{:w$}{END_LABEL}", "", w = END_AT), 0xFFFFFF);
+            text(buf, 0, &format!("{:w$} F3", "", w = END_AT + END_LABEL.len()), 0x9AA4B0);
         }
         let skip = self.killable as usize;
         for (r, (kind, line)) in self.visible(height).iter().enumerate() {
@@ -396,6 +422,28 @@ mod tests {
         assert_ne!(draw(&p), running, "it reads [ RESUME AGENT ] while held");
         p.set_killable(false);
         assert!(!p.on_take_over(at, 2 + CELL_H / 2), "no session, no button");
+    }
+
+    #[test]
+    fn a_conversation_has_an_end_button_after_take_over() {
+        // Maddy, 2026-10-18: End ends the session (F3, or a click).
+        const W: usize = 460; // the desktop's panel
+        let mut p = Panel::new(W);
+        p.set_killable(true);
+        p.set_take_over(Some(true));
+        let at = 4 + (END_AT + 2) * CELL_W;
+        assert!(!p.on_end(at, 2 + CELL_H / 2), "not offered until set");
+        p.set_end(true);
+        assert!(p.on_end(at, 2 + CELL_H / 2), "on [ END ]");
+        assert!(!p.on_take_over(at, 2 + CELL_H / 2) && !p.on_kill(at, 2 + CELL_H / 2), "apart from the others");
+        assert!(!p.on_end(4 + (TAKE_OVER_AT + 2) * CELL_W, 2 + CELL_H / 2), "not on RESUME AGENT");
+        assert!(!p.on_end(at, 2 + 3 * CELL_H), "a log row");
+        let mut buf = vec![0u32; W * H];
+        p.draw(&mut buf, W, 0, W, H, &Font::load());
+        assert!(buf[..W * (2 + CELL_H)].contains(&END_BG), "drawn in its own colour");
+        assert!(END_AT + "[ END ] F3".len() <= p.cols, "it fits the row");
+        p.set_killable(false);
+        assert!(!p.on_end(at, 2 + CELL_H / 2), "no session, no button");
     }
 
     #[test]

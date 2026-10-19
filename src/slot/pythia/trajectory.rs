@@ -9,6 +9,9 @@
 //!   read into that user turn; `reasoning` the model's free-form thinking.
 //! - `result`: what the step's action did, as the next call's history says.
 //! - `summary`: a history compaction (the aged-out history and the summary).
+//! - `handback` / `resume`: a conversation's turn boundary: the agent
+//!   handed the machine to the user with `message`; the user handed it
+//!   back with what they `said` (empty: go on). One run is one session.
 //! - `end`: how the run ended (Done, Failed, Interrupted) and why, so runs
 //!   can be filtered by outcome.
 //!
@@ -118,6 +121,12 @@ impl Recorder {
             }),
             Trace::Summary { goal, old, summary } => json!({
                 "type": "summary", "run": self.run, "time": now(), "goal": goal, "history": old, "summary": summary,
+            }),
+            Trace::Handback { step, message } => json!({
+                "type": "handback", "run": self.run, "time": now(), "step": step, "message": message,
+            }),
+            Trace::Resume { step, said } => json!({
+                "type": "resume", "run": self.run, "time": now(), "step": step, "said": said,
             }),
             Trace::End { state, why, steps } => json!({
                 "type": "end", "run": self.run, "time": now(), "state": format!("{state:?}"), "why": why,
@@ -252,6 +261,22 @@ mod tests {
         assert!(mem[0]["run"].as_str().unwrap().starts_with("20261011-100101-web-"), "{}", mem[0]["run"]);
         assert!(mem.iter().all(|v| v["run"] == mem[0]["run"]));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_conversations_turns_are_marked_by_handback_and_resume_records() {
+        // One run is one session; each turn's boundary is a record.
+        let mut m = Recorder::in_memory("m", "palimpsest", "web", || 0);
+        let said = ["make it faster".to_string()];
+        m.record(&Trace::Handback { step: 3, message: "Run it with import BOIDS." });
+        m.record(&Trace::Resume { step: 3, said: &said });
+        m.record(&Trace::Resume { step: 5, said: &[] });
+        let l: Vec<serde_json::Value> = m.take_lines().iter().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!((l[0]["type"].as_str(), l[0]["step"].as_u64(), l[0]["message"].as_str()), (Some("handback"), Some(3), Some("Run it with import BOIDS.")));
+        assert_eq!((l[1]["type"].as_str(), l[1]["step"].as_u64()), (Some("resume"), Some(3)));
+        assert_eq!(l[1]["said"], json!(["make it faster"]));
+        assert_eq!(l[2]["said"], json!([]), "resumed without a word");
+        assert!(l.iter().all(|v| v["run"] == l[0]["run"]));
     }
 
     #[test]
