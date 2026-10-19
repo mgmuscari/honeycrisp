@@ -4015,6 +4015,30 @@ pea0:   php
         assert_eq!(r.exec("print(iigs.events())", 600).unwrap().text, "[]\n");
     }
 
+    /// Keys a frame apart while the VM runs straight-line code (no call, no
+    /// back edge) for over a frame: vm_poll's own samples fall between the
+    /// frame crossings, and a key taken only at a crossing was overwritten
+    /// by the next (deck-impl #16: 'x' of a, x, y, measured on deck's
+    /// on_key). vm_poll hands a waiting key to the capture at every poll.
+    #[test]
+    fn iigs_events_take_a_key_at_any_poll_not_only_a_frames() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        // 6 attribute reads in one expression, ~0.6 frame (4,800 cycles
+        // each: the attribute-hash finding), with a vm_poll only at the
+        // loop's back edge: polls under a frame apart, rarely in a blank
+        let sum = vec!["o.abcdefghijk"; 6].join(" + ");
+        let prog = format!("import iigs\nclass O: pass\no = O()\no.abcdefghijk = 1\niigs.events(True)\ngot = []\nprint('go')\n\
+            t = iigs.ticks()\nn = 0\nwhile iigs.ticks() - t < 60:\n    x = {sum}\n    n += 1\n    got.extend(iigs.events())\n\
+            print(''.join([chr(e[1]) for e in got]), n)\n");
+        let o = ev_run(&mut r, &prog, 400, &mut |r, k| {
+            if (10..16).contains(&k) { r.m.sys.adb.key_down(b"axyzw!"[k as usize - 10]); r.m.sys.adb.key_up(); }
+        });
+        let (keys, n) = o.trim().split_once(' ').unwrap();
+        let n: u32 = n.parse().unwrap();
+        assert_eq!(keys, "axyzw!", "{n} iterations in 60 frames");
+        assert!((60..=120).contains(&n), "{n} iterations in 60 frames: a poll under a frame apart");
+    }
+
     /// Past 32 events the newest are dropped and counted, reported once
     /// as ('dropped', n) after the rest.
     #[test]
