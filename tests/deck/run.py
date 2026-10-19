@@ -15,7 +15,12 @@ bad = 0
 for name in sorted(os.listdir(os.path.join(here, 'cases'))):
     if not name.endswith('.py') or want and not any(name.startswith(w) for w in want):
         continue
-    p = subprocess.run([sys.executable, '-B', '-s', os.path.join(here, 'cases', name)], env=env, capture_output=True, text=True)
+    try:
+        p = subprocess.run([sys.executable, '-B', '-s', os.path.join(here, 'cases', name)], env=env, capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        bad += 1
+        print('FAIL', name, '(over 60 s)')
+        continue
     if p.returncode:
         bad += 1
         print('FAIL', name)

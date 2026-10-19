@@ -10,7 +10,7 @@
 //! and deck's drawing by both.
 //!
 //! A case's header lines: `# frames: N` raises its frame budget (default
-//! 3000); `# cpython-only` runs it on CPython alone (it drives the fake's
+//! 12,000); `# cpython-only` runs it on CPython alone (it drives the fake's
 //! test hooks: key(), set_mouse()), where it must succeed;
 //! `# expected-fail: WHY` marks a case the machine gets wrong until a ROM
 //! fix merges (WHY names it): the machine must still differ from
@@ -22,7 +22,8 @@ use std::process::Command;
 
 use honeycrisp::threadsnake::Repl;
 
-const DEFAULT_FRAMES: u64 = 3000;
+/// (import deck alone is ~3,450 frames: the disk reads ~1.2 KB a second)
+const DEFAULT_FRAMES: u64 = 12_000;
 
 fn repo() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -168,7 +169,12 @@ const TICKS_A_FRAME: u64 = 238_944;
 /// the CPU's own work. Subtract the same with an empty body.
 fn cost_of(setup: &str, body: &str) -> (u64, u64) {
     let mut r = Repl::boot().unwrap();
-    r.insert_disk(&deck_disk()).unwrap();
+    if std::env::var("DECK_800K").is_ok() {
+        let nodes = honeycrisp::prodos::read_folder(&repo().join("libs")).unwrap();
+        r.insert_disk(&honeycrisp::prodos::build(&nodes, "DECK", honeycrisp::prodos::BLOCKS_800K).unwrap()).unwrap();
+    } else {
+        r.insert_disk(&deck_disk()).unwrap();
+    }
     r.load_program(&format!("{setup}\n{body}")).unwrap();
     let (c0, t0) = (r.m.cpu.cycles, r.m.sys.ticks);
     let o = r.exec("run()", 20_000).unwrap();
@@ -214,4 +220,169 @@ fn deck_u2_screen_and_theme() {
 fn deck_u3_font_wm_cursor() {
     let bad = run_cases(|n| n.starts_with("font_") || n.starts_with("wm_") || n.starts_with("cursor_"));
     assert!(bad.is_empty(), "{}", bad.join("\n\n"));
+}
+
+/// U4: deck.events' dispatch, timers and loop (CPython cases: the queue
+/// as iigs.events gives it, and the adapter over mouse() and $C000).
+#[test]
+fn deck_u4_events_and_app() {
+    let bad = run_cases(|n| n.starts_with("events_"));
+    assert!(bad.is_empty(), "{}", bad.join("\n\n"));
+}
+
+/// A long ROM symbol's address (the ROM's own assembly).
+fn rom_sym(name: &str) -> u32 {
+    static S: std::sync::OnceLock<std::collections::HashMap<String, u32>> = std::sync::OnceLock::new();
+    let s = S.get_or_init(|| honeycrisp::asm::assemble(honeycrisp::rom::SOURCE, honeycrisp::rom::ROM_BASE, honeycrisp::rom::ROM_SIZE, 0xFF).unwrap().symbols);
+    *s.get(name).unwrap_or_else(|| panic!("no symbol {name}"))
+}
+
+/// A booted machine running `src` (deck's disk in), typed `run()`
+/// without waiting, run until super hi-res is on.
+fn running(src: &str) -> Repl {
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk(&deck_disk()).unwrap();
+    r.load_program(src).unwrap();
+    r.sync();
+    for c in b"run()\r" {
+        r.press(*c);
+    }
+    // (import deck reads ~40 KB from the 5.25" disk at ~1.2 KB/s: about
+    // 3,450 frames, measured; mailbox #12 (deck-impl))
+    for _ in 0..8000 {
+        if r.m.sys.video.newvideo & 0x80 != 0 {
+            return r;
+        }
+        r.frames(1);
+    }
+    panic!("no super hi-res: {}", String::from_utf8_lossy(&r.m.sys.scc.b.tx));
+}
+
+/// Serial output from byte `tx0` on, once the prompt is back (or
+/// `frames` have run out).
+fn until_prompt(r: &mut Repl, tx0: usize, frames: u64) -> String {
+    for _ in 0..frames {
+        if r.m.sys.scc.b.tx[tx0..].ends_with(b">>> ") {
+            break;
+        }
+        r.frames(1);
+    }
+    String::from_utf8_lossy(&r.m.sys.scc.b.tx[tx0..]).into_owned()
+}
+
+/// A key through the ADB keyboard (the $C000 latch), not the type-ahead
+/// queue (verifier's #6 V-c trap note).
+fn key(r: &mut Repl, c: u8, frames: u64) {
+    r.m.sys.adb.key_down(c);
+    r.m.sys.adb.key_up();
+    r.frames(frames);
+}
+
+/// Steer the pointer to SHR (x, y) in 320 pixels, `down` held, over
+/// `n` frames.
+fn point(r: &mut Repl, x: i32, y: i32, down: bool, n: usize) {
+    let (bx, by) = (honeycrisp::video::BORDER_X as i32, honeycrisp::video::BORDER_Y as i32);
+    for _ in 0..n {
+        r.m.mouse_to(bx + 2 * x, by + y, down);
+        r.frames(1);
+    }
+}
+
+const PROBE_APP: &str = "import deck
+from deck import screen
+deck.start(320)
+class P:
+    focusable = True
+    def __init__(self):
+        self.x, self.y, self.w, self.h = 8, 8, 40, 12
+    def paint(self):
+        self.win.fill(self.x, self.y, self.w, self.h, screen.ACCENT)
+    def on_down(self, x, y):
+        print('down', x, y)
+    def on_up(self, x, y, inside):
+        print('up', inside)
+    def on_key(self, code, mods):
+        print('key', code)
+        return code != 27
+w = deck.Window('IN', 20, 20, 160, 80)
+p = w.add(P())
+w.set_focus(p)
+deck.after(1, lambda: print('ready'))
+deck.run()
+print('done')
+";
+
+/// U4 on the machine: a deck app driven through the ADB: a click on a
+/// child (its content coordinates), keys to the focused child, Esc ends
+/// run() and the text screen comes back.
+#[test]
+fn deck_u4_input_on_the_machine() {
+    let mut r = running(PROBE_APP);
+    let tx0 = r.m.sys.scc.b.tx.len();
+    for _ in 0..3000 {
+        if r.m.sys.scc.b.tx[tx0..].ends_with(b"ready\r\n") || r.m.sys.scc.b.tx[tx0..].ends_with(b"ready\n") { break; }
+        r.frames(1);
+    }
+    // the child is at content (8, 8)-(47, 19); content origin (24, 32)
+    point(&mut r, 44, 46, false, 40);
+    point(&mut r, 44, 46, true, 3);
+    point(&mut r, 44, 46, false, 3);
+    // (30 frames apart: through the adapter, a key typed while a step is
+    // busy is overwritten by the next one in $C000's latch; at 4 frames
+    // apart 'a' was lost. iigs.events (lead #L4) queues them.)
+    key(&mut r, b'a', 30);
+    key(&mut r, 27, 30);
+    let out = until_prompt(&mut r, tx0, 600);
+    assert!(out.replace('\r', "").contains("ready\ndown 20 14\nup True\nkey 97\nkey 27\ndone\n"), "{out}");
+    assert_eq!(r.m.sys.video.newvideo & 0x80, 0, "the text screen at the end");
+}
+
+/// The share of a frame an idle deck loop (120 steps, no input, no
+/// timers) spends outside vbl()'s wait: the time from vbl()'s entry to
+/// its return is waiting, the rest the loop's.
+fn idle_share() -> f64 {
+    let src = "import deck\nfrom deck import events\ndeck.start(320)\nw = deck.Window('IDLE', 20, 20, 160, 80)\nevents.capture(True)\nfor i in range(120):\n    events.step()\n";
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk(&deck_disk()).unwrap();
+    r.load_program(src).unwrap();
+    let (entry, exit) = (rom_sym("igb_vbl"), rom_sym("ig_vblx"));
+    let (mut waiting, mut since, mut first, mut last) = (0u64, None, None, 0u64);
+    let o = r.exec_hook("run()", 8000, honeycrisp::threadsnake::EVERY, &mut |m| {
+        let pc = (m.cpu.pbr as u32) << 16 | m.cpu.pc as u32;
+        if pc == entry {
+            since = Some(m.sys.ticks);
+        } else if pc == exit {
+            if let Some(t) = since.take() {
+                waiting += m.sys.ticks - t;
+                first.get_or_insert(t);
+                last = m.sys.ticks;
+            }
+        }
+    }).unwrap();
+    assert_eq!(o.text, "");
+    // from the first vbl()'s entry to the last's return: 120 waits, 119
+    // loops' work
+    let total = last - first.unwrap();
+    let share = (total - waiting) as f64 / total as f64;
+    eprintln!("idle: {:.1} frames for 120 steps; the loop's share {:.1}% of a frame", total as f64 / TICKS_A_FRAME as f64, 100.0 * share);
+    share
+}
+
+/// U4: the idle loop as it stands, pinned against creeping back up
+/// (measured 2026-10-18: 34.1%; was 60.1% before step() went flat).
+#[test]
+fn deck_u4_idle_loop_cost_is_pinned() {
+    let share = idle_share();
+    assert!(share <= 0.36, "idle loop {:.1}% of a frame", 100.0 * share);
+}
+
+/// The design's target: an idle loop at most 10% of a frame. Not met in
+/// Python (mouse(), peek and vbl() are ~1.3K cycles each; the rest is
+/// ~400 cycles a bytecode); it needs a native that sleeps until input or
+/// a deadline (mailbox #12 (deck-impl)).
+#[test]
+#[ignore = "needs a native wait for input or a deadline (mailbox #12 (deck-impl))"]
+fn deck_u4_idle_loop_costs_at_most_a_tenth_of_a_frame() {
+    let share = idle_share();
+    assert!(share <= 0.10, "idle loop {:.1}% of a frame", 100.0 * share);
 }

@@ -95,6 +95,26 @@ class Window(screen.Layer):
                 ox, oy = self.content_origin()
                 self.fill(child.x, child.y, child.w, child.h, screen.BG)
 
+    def set_focus(self, child):
+        """Give child (one of this window's, or None) the keys; tells the
+        old and new focus with on_focus(False/True) if they have it."""
+        old = self.focus
+        if old is child:
+            return
+        self.focus = child
+        if old is not None and hasattr(old, 'on_focus'):
+            old.on_focus(False)
+        if child is not None and hasattr(child, 'on_focus'):
+            child.on_focus(True)
+
+    def next_focus(self):
+        """Move the focus to the next focusable child (Tab), round."""
+        f = [c for c in self.children if getattr(c, 'focusable', False)]
+        if not f:
+            return
+        i = f.index(self.focus) + 1 if self.focus in f else 0
+        self.set_focus(f[i % len(f)])
+
     def redraw(self, child):
         """Draw child now, under the drawing rule (covered: it waits,
         stale, until the window is exposed)."""

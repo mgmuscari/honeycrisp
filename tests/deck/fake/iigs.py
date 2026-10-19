@@ -374,7 +374,33 @@ def mouse():
     return (_mouse[0], _mouse[1], _mouse[2])
 
 
+_queue = []
+_capture = [False]
+
+
+def events(on=None):
+    """iigs.events (feature/iigs-events, lead #L4): True clears the queue
+    and starts capture, False stops it, None returns the queue (a list of
+    ('down'|'up', x, y), ('key', code, mods), ('dropped', n)) and empties
+    it. Here the test fills the queue with inject()."""
+    if on is None:
+        out = _queue[:]
+        del _queue[:]
+        return out
+    _capture[0] = bool(on)
+    del _queue[:]
+    return None
+
+
 # ---- test hooks (CPython only) ------------------------------------------
+
+def inject(e):
+    """Queue event e for events() (while capturing), and keep mouse() in
+    step with a 'down' or 'up' (its x, y and button)."""
+    if e[0] in ('down', 'up'):
+        set_mouse(e[1], e[2], e[0] == 'down')
+    if _capture[0]:
+        _queue.append(e)
 
 def key(c):
     """Press a key (an int or a one-character str): $C000 latches it,
