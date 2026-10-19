@@ -71,10 +71,13 @@ ts_init:
         sta f:pd_hok
         sta f:pd_rcs
         sta f:pd_res
-        sta f:pd_spin
+        sta f:pd_mt             ; (the spin-up owed: trackread)
+        sta f:pd_mt+1
         M16
         jsl sn_stop_l           ; (the 3.5" drives' motors off, by their
                                 ; command: a reset mid-read, T7a U1, #7)
+        jsl tc_none_l           ; (and the track buffer forgotten:
+                                ; track.s, trackread)
         lda ts_magic
         cmp #TS_MAGIC
         beq @warm

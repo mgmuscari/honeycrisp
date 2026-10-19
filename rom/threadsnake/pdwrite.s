@@ -1589,6 +1589,7 @@ pw_watch:
         lda #$FF                ; (no block of any disk cached)
         sta f:pd_cunit
         M16
+        jsr tc_none             ; (nor its track: track.s)
         lda #$0000
         sta f:pw_swhit
         lda f:pd_unit
@@ -1727,7 +1728,7 @@ pw_idchk:
 ; used. Carry clear; carry set, A = $2E (another disk), or a read's
 ; error.
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
-pw_ident:
+pw_ident0:                      ; (pw_ident: track.s, the drive's own reads)
         lda #2
         jsr pd_blk
         bcc @r1104

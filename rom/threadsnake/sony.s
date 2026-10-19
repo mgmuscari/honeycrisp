@@ -1092,6 +1092,9 @@ sn_decode:
         inx
         cpx #SN_NRAW
         bne @t
+; sn_decv (trackread): from here, sn_raw's values already translated
+; (track.s tf_field translates as it reads).
+sn_decv:
         lda f:sn_raw
         cmp f:sn_want
         beq @go

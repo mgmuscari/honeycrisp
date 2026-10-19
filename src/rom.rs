@@ -70,6 +70,9 @@ rom_files!(
     "threadsnake/numfmt.s",
     "threadsnake/verify.s",
     "threadsnake/cache.s",
+    // bank $FF from $E000, below the bridge, seen from bank 0 too
+    "threadsnake/track.s",
+    "threadsnake/track_emu.s",
 );
 
 /// `SOURCE` line number (1-based) -> "file:line".
@@ -6330,7 +6333,10 @@ pea0:   php
         let (clo, chi) = (img.symbols["CC_VLO"], img.symbols["CC_VHI"]);
         let no_data = ["jsr", "jmp", "jsl", "jml", "brl", "bra", "bcc", "bcs", "beq", "bne", "bmi", "bpl", "bvc", "bvs", "pea", "mvn", "mvp"];
         let mut bad = Vec::new();
-        for (name, text) in files.iter().filter(|(n, _)| n.starts_with("threadsnake/") && !n.ends_with("bridge.s")) {
+        // (bridge.s and track_emu.s run in emulation mode with DBR = 0, under
+        // the bridge: bank-0 operands absolute by design; track_emu.s's DBR
+        // pinned by track_emu_runs_with_dbr_0)
+        for (name, text) in files.iter().filter(|(n, _)| n.starts_with("threadsnake/") && !n.ends_with("bridge.s") && *n != "threadsnake/track_emu.s") {
             let own_bank4 = *name == "threadsnake/verify.s" || *name == "threadsnake/cache.s";
             for (n, raw) in text.lines().enumerate() {
                 let mut code = raw.trim();
@@ -6374,7 +6380,11 @@ pea0:   php
                     bad.push(format!("{at}  (direct page,Y assembles absolute)"));
                 }
                 let own_dbr = *name == "threadsnake/verify.s" && ident.starts_with("tv_") && (vlo..vhi).contains(&v)
-                    || *name == "threadsnake/cache.s" && ident.starts_with("cc_") && (clo..chi).contains(&v);
+                    || *name == "threadsnake/cache.s" && ident.starts_with("cc_") && (clo..chi).contains(&v)
+                    // (track.s's tc_merge reads the track buffer with DBR = $00,
+                    // set around its loops: TC_BUF,y has no long form; pinned
+                    // by track_emu_runs_with_dbr_0)
+                    || *name == "threadsnake/track.s" && ident == "TC_BUF";
                 if (0x100..=0xFFFF).contains(&v) && !own_dbr {
                     bad.push(format!("{at}  (bank-0 address needs f:)"));
                 }
@@ -7233,6 +7243,54 @@ pea0:   php
         sn(&mut r, "sn_end_l", 0);
         all_enabled(&r);
         assert_eq!(r.m.sys.iwm.nibbles_written, 0);
+    }
+
+    /// trackread: the code the operand lint lets name bank 0 without `f:`
+    /// runs with DBR = $00: every entry of track_emu.s (the 5.25" half,
+    /// under the bridge) and tc_merge's three loops (track.s), each seen,
+    /// over a 5.25" session's first block (spin-up, seek, fill, merge).
+    #[test]
+    fn track_emu_runs_with_dbr_0() {
+        use crate::prodos::{build, Node, BLOCKS_140K};
+        let img = build(&[Node::File("a.txt".into(), b"a\n".to_vec())], "DBR", BLOCKS_140K).unwrap();
+        for at in ["tf_take", "tf_seek", "tf_ms", "tf_spin", "tf_bit", "tc_merge@p0", "tc_merge@p1", "tc_merge@p2"] {
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            r.insert_disk_at(0, &img).unwrap();
+            crate::cpu::Bus::write(&mut r.m.sys, 0x00_6A10, 0); // (pd_ht: the head at track 0, no cold recal)
+            sn(&mut r, "pd_begin_l", 0);
+            crate::cpu::Bus::write(&mut r.m.sys, sym("pd_unit"), 0);
+            crate::cpu::Bus::write(&mut r.m.sys, sym("pd_unit") + 1, 0);
+            let mut dbrs = Vec::new();
+            // (track_emu.s runs from bank 0, PBR = 0; tc_merge from $FF)
+            let bp = if at.starts_with("tf_") { sym(at) & 0xFFFF } else { sym(at) };
+            r.call_hook(sym("pd_blk_l"), 17, 200_000_000, bp, |m| dbrs.push(m.cpu.dbr)).unwrap();
+            sn(&mut r, "pd_done_l", 0);
+            assert!(!dbrs.is_empty(), "{at} reached");
+            assert!(dbrs.iter().all(|&d| d == 0), "{at}: DBR {dbrs:02X?}");
+        }
+    }
+
+    /// trackread: track.s's seek steps are ProDOS 8's, byte for byte, from
+    /// the P8 file of GS/OS 6.0.4's System.Disk (roms/, which isn't in
+    /// the repository: said and passed when it's missing). Its seek loop
+    /// (DOS 3.3's SEEKABS) at P8 offset $343B: the cap CMP #$09 at $3462,
+    /// ONTBL at $3673 and OFFTBL at $367C, nine each, then MSWAIT.
+    #[test]
+    fn prodos_8s_seek_tables_are_tf_seeks() {
+        let Ok(img) = std::fs::read("roms/gsos604_System.Disk.po") else {
+            eprintln!("roms/gsos604_System.Disk.po missing: not checked");
+            return;
+        };
+        let v = crate::prodos::Volume::new(&img);
+        let p8 = v.read(&v.lookup("system/p8").expect("SYSTEM/P8"));
+        assert_eq!(p8.len(), 17128, "the P8 this cites");
+        let rom = image().unwrap();
+        let at = |s: &str, n: usize| { let o = (sym(s) - ROM_BASE) as usize; rom[o..o + n].to_vec() };
+        assert_eq!(&p8[0x3673..0x3673 + 9], &at("tf_ontbl", 9)[..], "ONTBL");
+        assert_eq!(&p8[0x367C..0x367C + 9], &at("tf_offtbl", 9)[..], "OFFTBL");
+        assert_eq!(&p8[0x3462..0x3466], &[0xC9, 0x09, 0xB0, 0x02], "P8's cap, CMP #$09");
+        assert_eq!(at("tf_seek@max", 2), [0xC9, 0x09], "tf_seek's cap");
+        assert_eq!(&p8[0x3685..0x3685 + 4], &[0xA2, 0x11, 0xCA, 0xD0], "then MSWAIT: LDX #$11, DEX, BNE");
     }
 
     // ---- T7a U4: the block call, by unit ----------------------------------

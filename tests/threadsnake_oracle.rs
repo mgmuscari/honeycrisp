@@ -1017,9 +1017,33 @@ fn a_corrupt_directory_or_entry_ends_in_eio() {
     }
 }
 
+/// The frames, counted from when `line` has been typed, in which the
+/// drive (`on`) first and last runs before the prompt comes back: where
+/// a read's disk work is (trackread: since a track a turn, a read is
+/// much shorter than its statement, so a stop meant for mid-read aims at
+/// the middle of this).
+fn motor_window(r: &mut Repl, line: &str, on: impl Fn(&Repl) -> bool) -> (u64, u64) {
+    let at = r.m.sys.scc.b.tx.len();
+    r.type_line(line);
+    let (mut first, mut last) = (None, 0);
+    for f in 0..6000u64 {
+        if on(r) {
+            first.get_or_insert(f);
+            last = f;
+        }
+        if r.m.sys.scc.b.tx.len() > at && r.m.sys.scc.b.tx.ends_with(honeycrisp::threadsnake::PROMPT) {
+            break;
+        }
+        r.m.run_frame();
+    }
+    r.sync();
+    (first.expect("the drive ran"), last)
+}
+
 /// T6a U5b (#21): a long read is breakable. Ctrl-C typed mid-read stops
 /// it within a block (the read polls before each), KeyboardInterrupt,
-/// with the motor off.
+/// with the motor off. (trackread: typed in the middle of the frames the
+/// motor ran in when the same read ran whole.)
 #[test]
 fn ctrl_c_stops_a_long_read_within_a_block() {
     use honeycrisp::prodos::{build, Node, BLOCKS_140K};
@@ -1027,11 +1051,12 @@ fn ctrl_c_stops_a_long_read_within_a_block() {
     let img = build(&[Node::File("big.txt".into(), text)], "LONG", BLOCKS_140K).unwrap();
     let mut r = Repl::boot().unwrap();
     r.insert_disk(&img).unwrap();
-    let whole = r.exec("t = open('big.txt').read()", 3000).unwrap().frames;
-    assert!(whole > 400, "a 59-block read: {whole} frames");
+    r.exec("t = open('big.txt').read(); t = None", 3000).unwrap(); // (the cold start's recal)
+    let (on, off) = motor_window(&mut r, "t = open('big.txt').read()", |r| r.m.sys.iwm.motor_on());
+    assert!(off - on > 60, "a 59-block read: the motor on from {on} to {off}");
     r.exec("t = None", 100).unwrap();
     r.type_line("t = open('big.txt').read()");
-    r.frames(whole / 2);
+    r.frames((on + off) / 2);
     assert!(r.m.sys.iwm.motor_on(), "mid-read");
     r.sync();
     let at = r.m.sys.scc.b.tx.len();
@@ -1126,11 +1151,19 @@ fn a_reset_mid_read_leaves_the_next_open_working() {
     use honeycrisp::prodos::{build, Node, BLOCKS_140K};
     let text: Vec<u8> = (0..20_000).map(|i| if i % 50 == 49 { b'\n' } else { b'a' + (i % 26) as u8 }).collect();
     let img = build(&[Node::File("big.txt".into(), text), Node::File("data.txt".into(), b"hello\n".to_vec())], "RST", BLOCKS_140K).unwrap();
+    // (trackread: where the read's disk work is, from the same steps on a
+    // machine of its own; the reset lands in the middle of it)
+    let (on, off) = {
+        let mut r0 = Repl::boot().unwrap();
+        r0.insert_disk(&img).unwrap();
+        r0.exec("open('data.txt')", 4000).unwrap();
+        motor_window(&mut r0, "t = open('big.txt').read()", |r| r.m.sys.iwm.motor_on())
+    };
     let mut r = Repl::boot().unwrap();
     r.insert_disk(&img).unwrap();
     r.exec("open('data.txt')", 4000).unwrap(); // (the cold start's recal done: U11c)
     r.type_line("t = open('big.txt').read()");
-    r.frames(200);
+    r.frames((on + off) / 2);
     assert!(r.m.sys.iwm.motor_on(), "mid-read");
     r.m.reset();
     let mut back = false;
@@ -1417,12 +1450,14 @@ fn ctrl_c_stops_a_long_3_5_read_within_a_block() {
     let img = vol(&[file("big.txt", &text), file("small.txt", "small\n")], "LONG", true);
     let mut r = with_disks(&[(0, &img)]);
     say(&mut r, "print(open('small.txt').read(), end='')", 4000); // (the table read)
-    let whole = say(&mut r, "t = open('big.txt').read()", 6000).1;
-    eprintln!("a 59-block read from the 3.5\": {whole} frames, {:.1} a block", whole as f64 / 59.0);
-    assert!(whole > 300, "{whole}");
+    // (trackread: the read's disk work measured, and the Ctrl-C aimed at
+    // its middle; it was whole / 2 when a read was its statement's bulk)
+    let (on, off) = motor_window(&mut r, "t = open('big.txt').read()", |r| r.m.sys.iwm.drives35[0].motor_on());
+    eprintln!("a 59-block read from the 3.5\": the motor on {} frames, {:.1} a block", off - on, (off - on) as f64 / 59.0);
+    assert!(off - on > 40, "the motor on from {on} to {off}");
     r.exec("t = None", 100).unwrap();
     r.type_line("t = open('big.txt').read()");
-    r.frames(whole / 2);
+    r.frames((on + off) / 2);
     assert!(r.m.sys.iwm.drives35[0].motor_on(), "mid-read");
     r.sync();
     let at = r.m.sys.scc.b.tx.len();
@@ -1896,4 +1931,192 @@ fn a_dropped_writer_is_closed_under_torture() {
     checks(&img, false);
     assert_eq!(file_on(&img, "a.txt").unwrap(), ("x".repeat(600) + "\r").as_bytes());
     assert_eq!(file_on(&img, "b.txt").unwrap(), b"y\r");
+}
+
+/// Track reads (mailbox #12, the deck's `import deck` at 57 s): a 12.8 KB
+/// file read whole, on each drive, after a first small read (the volume
+/// table, the cold recal). Each read is its own disk session (spin-up
+/// included), as each import is. The frames of: `t = open(..).read()`,
+/// the statement; `f = open(..)`, the read itself (open() reads the
+/// file whole, as an import's <tryread> does; read()'s slice of it is
+/// the runtime's, after the disk session); and a one-line file's open()
+/// (its spin-up and lookups the same: the difference is the transfer).
+struct Read12k8 { statement: u64, big: u64, small: u64 }
+
+fn read_12k8(three: bool) -> Read12k8 {
+    read_12k8_on(Repl::boot().unwrap(), three)
+}
+
+fn read_12k8_on(mut r: Repl, three: bool) -> Read12k8 {
+    let text: String = (0..12_800).map(|i| if i % 64 == 63 { '\n' } else { (b'a' + (i % 26) as u8) as char }).collect();
+    let img = vol(&[file("big.txt", &text), file("small.txt", "small\n")], "TRK", three);
+    r.insert_disk_at(0, &img).unwrap();
+    say(&mut r, "print(open('small.txt').read(), end='')", 4000);
+    let statement = say(&mut r, "t = open('big.txt').read()", 6000).1;
+    let check = "print(len(t), t == ''.join(chr(97 + i % 26) if i % 64 != 63 else chr(10) for i in range(12800)))";
+    assert_eq!(say(&mut r, check, 6000).0, "12800 True\n");
+    let big = say(&mut r, "f = open('big.txt')", 6000).1;
+    assert_eq!(say(&mut r, &format!("t = f.read(); {check}"), 6000).0, "12800 True\n");
+    let small = say(&mut r, "f = open('small.txt')", 6000).1;
+    assert_eq!(say(&mut r, "print(f.read(), end='')", 600).0, "small\n");
+    assert!(!r.m.sys.iwm.motor_on() && !r.m.sys.iwm.drives35[0].motor_on(), "the motors off");
+    assert_eq!(r.disks_unchanged(), Ok(()));
+    Read12k8 { statement, big, small }
+}
+
+/// The same 12.8 KB read's cycles by ROM routine (the nearest symbol
+/// below the PC; bank 0's $D000-$FFFF as $FF's), on each drive: where a
+/// read's time goes. A measuring aid, not a pin:
+/// `cargo test --release --test threadsnake_oracle profile_a_12_8 -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn profile_a_12_8_kb_read() {
+    use honeycrisp::threadsnake::EVERY;
+    for three in [false, true] {
+        let text: String = (0..12_800).map(|i| if i % 64 == 63 { '\n' } else { (b'a' + (i % 26) as u8) as char }).collect();
+        let img = vol(&[file("big.txt", &text), file("small.txt", "small\n")], "TRK", three);
+        let mut r = with_disks(&[(0, &img)]);
+        say(&mut r, "print(open('small.txt').read(), end='')", 4000);
+        let img = honeycrisp::asm::assemble(honeycrisp::rom::SOURCE, honeycrisp::rom::ROM_BASE, honeycrisp::rom::ROM_SIZE, 0xFF).unwrap();
+        let mut syms: Vec<(u32, String)> = img.symbols.iter().filter(|&(ref k, &v)| v >= 0xFC_0000 && !k.contains('@') && k.chars().next().unwrap().is_lowercase()).map(|(k, &v)| (v, k.clone())).collect();
+        syms.sort();
+        let name = |pc: u32| -> String {
+            let pc = if pc >> 16 == 0 && pc >= 0xD000 { 0xFF_0000 | pc } else { pc };
+            match syms.binary_search_by_key(&pc, |s| s.0) { Ok(i) => syms[i].1.clone(), Err(0) => format!("{pc:06X}"), Err(i) => syms[i - 1].1.clone() }
+        };
+        let mut b: std::collections::HashMap<String, u64> = Default::default();
+        let mut last = r.m.cpu.cycles;
+        let mut prev = String::new();
+        let o = r.exec_hook("t = open('big.txt').read()", 6000, EVERY, &mut |m| {
+            let c = m.cpu.cycles;
+            *b.entry(prev.clone()).or_default() += c - last;
+            last = c;
+            let pc = (m.cpu.pbr as u32) << 16 | m.cpu.pc as u32;
+            prev = name(pc);
+        }).unwrap();
+        let mut v: Vec<_> = b.into_iter().collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1));
+        eprintln!("three={three} frames={} {:?}", o.frames, &v[..25.min(v.len())]);
+    }
+}
+
+/// The "before" of the pins below, measured on another build's ROM: its
+/// `rom/` folder (TRACKREAD_ROM_DIR, exported from ff3ab62), assembled
+/// in that build's file order. A measuring aid, not a pin:
+/// `TRACKREAD_ROM_DIR=... cargo test --release --test threadsnake_oracle before_a_12_8 -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn before_a_12_8_kb_read_on_a_rom_folder() {
+    let dir = std::env::var("TRACKREAD_ROM_DIR").expect("TRACKREAD_ROM_DIR: a rom/ folder");
+    let files = ["palimpsest.s", "threadsnake/defs.s", "threadsnake/bridge.s", "threadsnake/repl.s", "threadsnake/objects.s", "threadsnake/gc.s", "threadsnake/vm.s", "threadsnake/calls.s", "threadsnake/gens.s", "threadsnake/builtins.s", "threadsnake/containers.s", "threadsnake/slices.s", "threadsnake/hash.s", "threadsnake/methods.s", "threadsnake/dicts.s", "threadsnake/sets.s", "threadsnake/iters.s", "threadsnake/unwind.s", "threadsnake/modules.s", "threadsnake/seam.s", "threadsnake/strings.s", "threadsnake/pythia.s", "threadsnake/iters_fc.s", "threadsnake/exc.s", "threadsnake/pause.s", "threadsnake/classes.s", "threadsnake/dunders.s", "threadsnake/format.s", "threadsnake/messages_fc.s", "threadsnake/seam_fd.s", "threadsnake/lexer.s", "threadsnake/compiler.s", "threadsnake/comprehensions.s", "threadsnake/closures.s", "threadsnake/trys.s", "threadsnake/fstrings.s", "threadsnake/prelude.s", "threadsnake/helptext.s", "threadsnake/bytearray.s", "threadsnake/show3200.s", "threadsnake/text.s", "threadsnake/prodos.s", "threadsnake/iigs.s", "threadsnake/blit.s", "threadsnake/sprite.s", "threadsnake/sony.s", "threadsnake/pdwrite.s", "threadsnake/numfmt.s", "threadsnake/verify.s", "threadsnake/cache.s"];
+    let src: String = files.iter().map(|f| std::fs::read_to_string(format!("{dir}/{f}")).unwrap()).collect();
+    let rom = honeycrisp::asm::assemble(&src, honeycrisp::rom::ROM_BASE, honeycrisp::rom::ROM_SIZE, 0xFF).unwrap().bytes;
+    for three in [false, true] {
+        let m = read_12k8_on(Repl::boot_rom(rom.clone()).unwrap(), three);
+        eprintln!("BASE three={three}: open() {} one line {} transfer {} statement {}", m.big, m.small, m.big - m.small, m.statement);
+    }
+}
+
+/// Track reads: the 12.8 KB transfer (its open() less a one-line file's)
+/// at least 5 times faster than before, on the 5.25"; the whole open()
+/// and the statement held near where they came out. Before (ff3ab62),
+/// frames: open() 513, the one-line open() 112 (a transfer of 401); the
+/// statement 538. As built: 140, 76 (64); 161.
+#[test]
+fn a_12_8_kb_read_transfers_five_times_faster_on_the_5_25() {
+    let m = read_12k8(false);
+    eprintln!("12.8 KB, 5.25\": open() {} frames, one line {}, transfer {}; statement {}", m.big, m.small, m.big - m.small, m.statement);
+    assert!((m.big - m.small) * 5 <= 401, "the transfer: {} - {}", m.big, m.small);
+    assert!(m.big <= 150 && m.statement <= 170, "open() {}, the statement {}", m.big, m.statement);
+}
+
+/// The same on the 3.5". Before: open() 320, one line 51 (269); the
+/// statement 344. As built: 109, 62 (47); 124.
+#[test]
+fn a_12_8_kb_read_transfers_five_times_faster_on_the_3_5() {
+    let m = read_12k8(true);
+    eprintln!("12.8 KB, 3.5\": open() {} frames, one line {}, transfer {}; statement {}", m.big, m.small, m.big - m.small, m.statement);
+    assert!((m.big - m.small) * 5 <= 269, "the transfer: {} - {}", m.big, m.small);
+    assert!(m.big <= 120 && m.statement <= 135, "open() {}, the statement {}", m.big, m.statement);
+}
+
+/// Universal newlines through pd_newlines (trackread: it scans for the
+/// first CR, then converts from there): CR LF and a lone CR become LF, an
+/// LF alone stays, a CR as the last byte, a CR LF split across a block
+/// boundary (511, 512), and a first CR deep in a file after a long run
+/// with none; on each drive, and a file with no CR at all unchanged.
+#[test]
+fn universal_newlines_hold_across_blocks_and_from_the_first_cr() {
+    let mut deep = vec![b'x'; 1500];
+    deep[511] = b'\r';
+    deep[512] = b'\n';
+    deep[1200] = b'\r';
+    deep[1300] = b'\r';
+    deep[1301] = b'\r';
+    deep[1302] = b'\n';
+    deep[1499] = b'\r';
+    let want = |b: &[u8]| -> String {
+        let s = String::from_utf8(b.to_vec()).unwrap();
+        s.replace("\r\n", "\n").replace('\r', "\n")
+    };
+    // (the text less its LFs, as Python: a literal, or 'x' * n for deep's)
+    let rest = |w: &str| -> String {
+        let r = w.replace('\n', "");
+        if r.bytes().all(|b| b == b'x') { format!("'x' * {}", r.len()) } else { format!("{r:?}") }
+    };
+    let files: Vec<(&str, Vec<u8>)> = vec![("a.txt", b"a\r\nb\rc\n\rd\r".to_vec()), ("deep.txt", deep), ("lf.txt", b"one\ntwo\n".to_vec())];
+    for three in [false, true] {
+        let nodes: Vec<_> = files.iter().map(|(n, b)| honeycrisp::prodos::Node::File(n.to_string(), b.clone())).collect();
+        let img = vol(&nodes, "NL", three);
+        let mut r = with_disks(&[(0, &img)]);
+        for (n, b) in &files {
+            let w = want(b);
+            let nl: Vec<usize> = w.char_indices().filter(|c| c.1 == '\n').map(|c| c.0).collect();
+            let out = say(&mut r, &format!("t = open('{n}').read(); print(len(t), t.count(chr(13)), [i for i, c in enumerate(t) if c == chr(10)], t.replace(chr(10), '') == {})", rest(&w)), 6000).0;
+            assert_eq!(out, format!("{} 0 {:?} True\n", w.len(), nl), "{n}, 3.5\": {three}");
+        }
+        assert_eq!(r.disks_unchanged(), Ok(()));
+    }
+}
+
+/// Track reads: the track buffer is one disk session's. On each drive, a
+/// file read, then a lookup that ends its session on the directory's
+/// track (a name not there), then the disk swapped for another of the
+/// same volume name and layout whose f.txt is shorter and of other bytes:
+/// the next read is the new disk's (a buffer kept from the session before
+/// would give the old directory entry's length). Then a reset in the
+/// middle of a long read, the first disk back in: its bytes again.
+#[test]
+fn a_swapped_disk_is_read_fresh_after_a_track_read_and_a_reset() {
+    let mk = |c: char, n: usize, three: bool| {
+        let f: String = (0..n).map(|i| if i % 60 == 59 { '\n' } else { c }).collect();
+        let long: String = (0..20_000).map(|i| if i % 50 == 49 { '\n' } else { c }).collect();
+        vol(&[file("f.txt", &f), file("long.txt", &long)], "SAME", three)
+    };
+    for three in [false, true] {
+        let (a, b) = (mk('a', 300, three), mk('b', 200, three));
+        let mut r = with_disks(&[(0, &a)]);
+        let read = "t = open('f.txt').read(); print(len(t), sorted(set(t)))";
+        assert_eq!(say(&mut r, read, 4000).0, "300 ['\\n', 'a']\n", "3.5\": {three}");
+        assert!(say(&mut r, "open('nope.txt')", 4000).0.starts_with("FileNotFoundError"));
+        r.insert_disk_at(0, &b).unwrap();
+        assert_eq!(say(&mut r, read, 4000).0, "200 ['\\n', 'b']\n", "swapped, 3.5\": {three}");
+        r.type_line("t = open('long.txt').read()");
+        let spinning = |r: &Repl| if three { r.m.sys.iwm.drives35[0].motor_on() } else { r.m.sys.iwm.motor_on() };
+        let mut n = 0;
+        while !spinning(&r) && n < 300 {
+            r.m.run_frame();
+            n += 1;
+        }
+        r.frames(30);
+        assert!(spinning(&r), "mid-read, 3.5\": {three}");
+        r.m.reset();
+        back_at_prompt(&mut r);
+        r.frames(2);
+        r.m.sys.write(honeycrisp::rom::TS_FLAGS as u32, honeycrisp::rom::TS_SERIAL);
+        r.sync();
+        r.insert_disk_at(0, &a).unwrap();
+        assert_eq!(say(&mut r, read, 4000).0, "300 ['\\n', 'a']\n", "after the reset, 3.5\": {three}");
+        assert_eq!(r.m.sys.iwm.unchanged(&[(0, &a)]), Ok(()), "nothing written; the disk in is the first");
+    }
 }
