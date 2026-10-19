@@ -69,6 +69,8 @@ rom_files!(
     "threadsnake/numfmt.s",
     "threadsnake/verify.s",
     "threadsnake/cache.s",
+    // bank $FF from $E000, below the bridge, seen from bank 0 too
+    "threadsnake/track.s",
 );
 
 /// `SOURCE` line number (1-based) -> "file:line".

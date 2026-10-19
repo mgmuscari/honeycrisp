@@ -619,6 +619,18 @@ pd_blk:
         beq @rd0
         brl @s35
 @rd0:   jsr sn_close            ; (a 3.5" session: ended)
+        lda f:tc_dir            ; (pd_wblk's read-back: the drive's own)
+        and #$00FF
+        bne @rd
+        lda 1,s                 ; from the track buffer, its track read
+        jsr tc_blk0             ; whole first (track.s, trackread)
+        bcc @tc
+        cmp #$0000
+        beq @rd                 ; (not from it: the block alone)
+        plx
+        brl @err
+@tc:    plx
+        brl @ok0
 @rd:    lda 1,s
         jsl BR_RDBLK
         and #$00FF
@@ -657,7 +669,8 @@ pd_blk:
         plx
         lda #$002D
         brl @err
-@in:    lda f:pd_on             ; (a 5.25" session: ended)
+@in:    jsr tc_unit35           ; (another drive's track: forgotten)
+        lda f:pd_on             ; (a 5.25" session: ended)
         and #$00FF
         cmp #PD_ON
         bne @open
@@ -710,6 +723,7 @@ pd_blk:
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 pd_wblk:
         pha                     ; (1,s: the block)
+        jsr tc_forget           ; (the track buffer's copy: gone first)
         M8
         lda #$FF                ; (PD_BUF is no longer a block read)
         sta f:pd_cunit
@@ -800,8 +814,18 @@ pd_wblk:
 @f35:   ply
 @e35:   brl @err
 @ok35:  ply
-@back:  lda 1,s                 ; read back, from the drive (the cache
-        jsr pd_blk              ; forgot PD_BUF above)
+@back:  M8                      ; read back, from the drive (the cache
+        lda #$01                ; forgot PD_BUF above; the track buffer is
+        sta f:tc_dir            ; passed by: tc_dir)
+        M16
+        lda 1,s
+        jsr pd_blk
+        php
+        M8
+        lda #$00
+        sta f:tc_dir
+        M16
+        plp
         bcc @cmp
         lda f:pd_ferr
         bra @err
@@ -977,100 +1001,6 @@ pd_read:
 @err:   clc
         rts
 
-; PD_BUF's first min(pd_left, 512) bytes to [p0] + pd_put; both moved on.
-; A word at a time; an odd last byte alone (nothing past it is written).
-; Entry A16 I16; exit A16 I16. A, X, Y, t3 clobbered.
-pd_copy:
-        lda f:pd_left
-        cmp #512
-        bcc @n
-        lda #512
-@n:     pha                     ; 1,s: how many
-        lsr a
-        sta t3                  ; (the words)
-        lda f:pd_put
-        tay
-        ldx #$0000
-        lda t3
-        beq @odd
-@w:     lda f:PD_BUF_L,x
-        sta [p0],y
-        inx
-        inx
-        iny
-        iny
-        dec t3
-        bne @w
-@odd:   lda 1,s
-        lsr a
-        bcc @end
-        lda f:PD_BUF_L,x
-        M8
-        sta [p0],y
-        M16
-        iny
-@end:   tya
-        sta f:pd_put
-        lda f:pd_left
-        sec
-        sbc 1,s
-        sta f:pd_left
-        pla
-        rts
-
-; [p0], pd_left bytes: CR LF and a lone CR become LF; pd_left = the new
-; length. A scan for the first CR first (none: nothing moves, the usual
-; case); from there, the conversion.
-; Entry A16 I16; exit A16 I16. A, X, Y, t3 clobbered.
-pd_newlines:
-        lda f:pd_left
-        sta t3
-        ldy #$0000
-        M8
-@s:     cpy t3
-        bcs @none
-        lda [p0],y
-        iny
-        cmp #13
-        bne @s
-        M16
-        dey                     ; (the CR: X reads, Y writes, from it)
-        tyx
-        bra @l
-@none:  M16
-        rts
-@l:     txa
-        cmp f:pd_left
-        bcs @end
-        phy
-        txy
-        lda [p0],y
-        ply
-        and #$00FF
-        inx
-        cmp #13
-        bne @put
-        txa                     ; CR: and an LF after it goes
-        cmp f:pd_left
-        bcs @lf
-        phy
-        txy
-        lda [p0],y
-        ply
-        and #$00FF
-        cmp #10
-        bne @lf
-        inx
-@lf:    lda #10
-@put:   M8
-        sta [p0],y
-        M16
-        iny
-        bra @l
-@end:   tya
-        sta f:pd_left
-        rts
-
 ; The motor off (bridge.s pd_off: the read is over, or an error left it),
 ; and the session's map forgotten. pd_begin starts a session: nothing kept
 ; from before it (a disk may have been swapped: a Disk II can't tell).
@@ -1085,7 +1015,7 @@ pd_begin:
         sta f:pd_scan           ; (the 3.5" drives' status: read again)
         lda #$FFFF              ; (nothing in PD_BUF from this session)
         sta f:pd_cunit
-        rts
+        jmp tc_none             ; (nor in the track buffer: track.s)
 
 ; ---- volumes (T7a U4, #5, #8, #27) ----------------------------------------------
 ; The lookup's unit := A (pd_unit); a name map kept from another unit's
