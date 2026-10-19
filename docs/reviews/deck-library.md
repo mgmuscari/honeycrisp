@@ -97,6 +97,36 @@ feel for now and let the agent's cyberdeck run show what it actually needs.
 - Re-measured with track reads, the bytecode cache still loses (~1.5×
   slower). Call #99 (ship source only) stands.
 
+## Found after the team closed: the real demo drew no text
+
+Maddy ran the demo windowed. It drew window frames but no text, and the
+pointer left a trail of copies. Every test was green.
+
+**The cause.** iigs.clip's lasting state ($03:238E) sat inside the 3.5"
+driver's sector buffers ($03:2000-$24E8). The two were given the same bytes
+on separate branches. Every read from drive 2 overwrote the clip, so text,
+fills and the pointer's restore were clipped away.
+
+**Why no test caught it.** Every test that checks pixels loaded deck from
+the 5.25" drive, which uses other buffers. The one test that put deck in
+the 3.5" drive 2 checked no pixels.
+
+**The fixes:**
+- d2b0213 moves the clip state, and adds a pin over the real path: `import
+  demo` from its disk, the stripped deck disk in the 3.5" drive 2, and
+  pointer moves through the ADB. It checks text pixels and that the pointer
+  leaves no trail.
+- 86b4e4f moves blit's key tables out of the same buffer. It also adds
+  `ram_lint_no_two_regions_overlap_unless_allowed`, which maps 64 ROM-owned
+  RAM regions and fails on any overlap missing from the allow-list (each
+  entry gives its reason), on a stale allow-list entry, and on any symbol in
+  banks $01-$DF outside every region. Run against the broken layout, it
+  names both overlaps.
+
+**The lesson for the next run.** Gates and meters checked the parts. Nobody
+ran the shipped demo, from its shipped disks, by eye, before calling it
+done. The last step before "done" is now that run, by the lead.
+
 ## Process lessons (kept in memory, not standing rules)
 
 - The lead merged iigs.events into main with only name-filtered tests, and
