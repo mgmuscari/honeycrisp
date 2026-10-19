@@ -380,6 +380,23 @@ pub fn hand_back(m: &mut Machine, target: Target) {
     }
 }
 
+/// Resume a conversation (Maddy, 2026-10-18): the session's machine lives
+/// on in the backend, so nothing is sent to start a job. The card is busy
+/// with the session again (as from AGENT), and the agent gets its way in
+/// back: Palimpsest's driver is attached again (watch it with the
+/// returned `AttachWatch`; the guest takes it at its next >>> prompt),
+/// the keyboard targets get their input back.
+pub fn resume_turn(m: &mut Machine, slot: u8, target: Target) -> Option<AttachWatch> {
+    if let Some(c) = m.sys.slots[slot as usize].as_mut() { c.resume_turn(); }
+    match target {
+        Target::Palimpsest => {
+            if let Some(c) = m.sys.slots[slot as usize].as_mut() { c.request_attach(); }
+            Some(AttachWatch::default())
+        }
+        t => { hand_back(m, t); None }
+    }
+}
+
 /// What the panel says when an attach is abandoned.
 pub const ATTACH_ABANDONED: &str = "the attach was taken but no driver answered; F12 for a clean start";
 
@@ -843,6 +860,9 @@ pub enum Tick {
     Running,
     /// A line for the panel; the session goes on.
     Note(crate::agent_panel::Kind, String),
+    /// A conversation's turn is over: the agent handed the machine to the
+    /// user with this message. The session waits (`Session::resume`).
+    Yours(String),
     /// The session is over: how, for the panel.
     Ended(crate::agent_panel::Kind, String),
 }
@@ -859,6 +879,8 @@ pub struct Session {
     /// Applesoft: booting to its prompt a frame at a time, and the goal to
     /// send once it's up.
     boot: Option<(ToApplesoft, String)>,
+    /// A conversation: the machine is the user's, handed back.
+    yours: bool,
 }
 
 impl Session {
@@ -873,12 +895,26 @@ impl Session {
             Target::Applesoft => (None, Some((ToApplesoft::default(), goal.to_string()))),
             Target::Keyboard => return Err("the keyboard target isn't offered here".into()),
         };
-        Ok(Session { slot, target, watch, boot })
+        Ok(Session { slot, target, watch, boot, yours: false })
     }
 
     /// Still booting to Applesoft's prompt: no agent yet.
     pub fn booting(&self) -> bool {
         self.boot.is_some()
+    }
+
+    /// A conversation's turn is the user's (since `Tick::Yours`).
+    pub fn yours(&self) -> bool {
+        self.yours
+    }
+
+    /// The user hands the machine back (the backend told first, with
+    /// their words): the agent's way in again (`resume_turn`). False when
+    /// it isn't their turn.
+    pub fn resume(&mut self, m: &mut Machine) -> bool {
+        if !std::mem::take(&mut self.yours) { return false; }
+        if let Some(w) = resume_turn(m, self.slot, self.target) { self.watch = Some(w); }
+        true
     }
 
     /// Before the frame runs: the agent's keys and mouse moves (Applesoft).
@@ -891,11 +927,20 @@ impl Session {
 
     /// After the frame: how the session ended, once it has. `end` is the
     /// backend's word on it (Palimpsest's driver is the guest's, so the
-    /// host can't read the end from the mailbox).
-    pub fn after_frame(&mut self, m: &mut Machine, end: Option<crate::slot::pythia::wire::SessionEnd>) -> Tick {
+    /// host can't read the end from the mailbox). `yours` is the backend's
+    /// hand-back message while it's the user's turn (a conversation): the
+    /// turn's last frame is then no end.
+    pub fn after_frame(&mut self, m: &mut Machine, end: Option<crate::slot::pythia::wire::SessionEnd>, yours: Option<String>) -> Tick {
         use crate::agent_panel::Kind;
         use crate::slot::pythia::wire::SessionEnd;
         const KILLED: &str = "KILLED: keyboard and mouse are yours (Reset revives the card)";
+        fn ended(e: SessionEnd) -> Tick {
+            match e {
+                SessionEnd::Done(a) => Tick::Ended(Kind::End, format!("done: {a}")),
+                SessionEnd::Failed(e) => Tick::Ended(Kind::Problem, format!("failed: {e}")),
+                SessionEnd::Interrupted => Tick::Ended(Kind::End, "cancelled".into()),
+            }
+        }
         if let Some((boot, goal)) = self.boot.as_mut() {
             if killed(m, self.slot) { return Tick::Ended(Kind::End, KILLED.into()); }
             if !boot.after_frame(m) { return Tick::Running; }
@@ -915,14 +960,27 @@ impl Session {
                 Tick::Ended(Kind::Problem, ATTACH_ABANDONED.into())
             } else {
                 match end {
-                    Some(SessionEnd::Done(a)) => Tick::Ended(Kind::End, format!("done: {a}")),
-                    Some(SessionEnd::Failed(e)) => Tick::Ended(Kind::Problem, format!("failed: {e}")),
-                    Some(SessionEnd::Interrupted) => Tick::Ended(Kind::End, "cancelled".into()),
-                    None => Tick::Running,
+                    Some(e) => ended(e),
+                    // The guest's driver shows the message and lets go itself.
+                    None => match yours.filter(|_| !self.yours) {
+                        Some(a) => { self.yours = true; Tick::Yours(a) }
+                        None => Tick::Running,
+                    },
                 }
             };
         }
-        let ended = match pump(m, self.slot) {
+        if self.yours {
+            // Handed back: nothing in flight, the input already the user's.
+            if killed(m, self.slot) { return Tick::Ended(Kind::End, KILLED.into()); }
+            return end.map_or(Tick::Running, ended);
+        }
+        let tick = match pump(m, self.slot) {
+            // The turn's last frame: the backend said so before sending it.
+            Step::Done(a) if yours.is_some() => {
+                release_input(m);
+                self.yours = true;
+                return Tick::Yours(a);
+            }
             Step::Done(a) => Tick::Ended(Kind::End, format!("done: {a}")),
             Step::Failed(e) => Tick::Ended(Kind::Problem, format!("failed: {e}")),
             Step::Killed => return Tick::Ended(Kind::End, KILLED.into()),
@@ -931,7 +989,7 @@ impl Session {
             _ => return Tick::Running,
         };
         release_input(m);
-        ended
+        tick
     }
 }
 
@@ -1975,6 +2033,27 @@ mod tests {
         take_over(&mut m);
         hand_back(&mut m, Target::Palimpsest);
         assert!(m.agent_keys.is_none(), "Palimpsest's driver needs no host input");
+    }
+
+    #[test]
+    fn resuming_a_conversation_starts_no_new_job_and_gives_the_agent_its_way_in() {
+        // Maddy, 2026-10-18: the session's machine lives on in the backend;
+        // the card is busy with it again, and the agent can reach the guest.
+        use crate::slot::pythia::backend::Request;
+        let (mut m, got) = debug_machine();
+        got.lock().unwrap().clear();
+        assert!(!card_busy(&mut m, 4));
+        let dev = 0xC080 + 0x10 * 4;
+        let w = resume_turn(&mut m, 4, Target::Palimpsest);
+        assert!(w.is_some(), "Palimpsest: the driver is attached again");
+        assert!(with_card(&mut m, 4, |m| m.sys.read(dev + crate::slot::pythia::reg::ATTACH as u32)) & 1 != 0, "ATTACH asked");
+        assert!(card_busy(&mut m, 4), "the card is busy with the session again");
+        assert!(got.lock().unwrap().iter().all(|r| !matches!(r, Request::Agent | Request::Prompt(_))), "no new job: {:?}", got.lock().unwrap());
+        let (mut m, _) = mouse_machine(vec![]);
+        install_input_hook(&mut m);
+        take_over(&mut m); // as a hand-back leaves it
+        assert!(resume_turn(&mut m, 4, Target::Applesoft).is_none(), "no attach: the host's own driver");
+        assert_eq!((m.sys.mem.fast[0x38], m.sys.mem.fast[0x39]), (HOOK as u8, (HOOK >> 8) as u8), "the hook again");
     }
 
     #[test]

@@ -7,7 +7,7 @@ use std::time::Duration;
 use crate::agent_panel::Kind;
 use crate::slot::vmode;
 
-use super::wire::{action_schema_mouse, display_name, parse_with, same_screen, screen_change, system_prompt_for, text_block, text_rows, Frame, Pointer, Step as Parsed};
+use super::wire::{action_schema_mouse, conversational, display_name, parse_with, same_screen, screen_change, system_prompt_for, text_block, text_rows, Frame, Pointer, Step as Parsed};
 use super::machine::{Blocking, Config, Env, Machine, Observation, Outcome, Profile, State, Step};
 use super::wire::SessionEnd;
 use crate::pythia_host::Target;
@@ -23,6 +23,11 @@ pub enum KeyAct {
     Poke(u32, Vec<u8>),
     /// A mouse action, at points of the screenshot.
     Mouse(Pointer),
+}
+
+/// A keyboard prompt as the run has it: in a conversation, done hands back.
+fn talk(cfg: &Config, p: String) -> String {
+    if cfg.conversation { conversational(p) } else { p }
 }
 
 /// Consecutive stuck-key rewinds before the failure is kept in the history.
@@ -225,7 +230,7 @@ impl Profile for Keyboard {
     type Act = KeyAct;
 
     fn system_prompt(&self, cfg: &Config) -> String {
-        system_prompt_for(false, cfg.line_mode, cfg.dma, cfg.revise, &cfg.notes, true) + super::context::IIGS
+        talk(cfg, system_prompt_for(false, cfg.line_mode, cfg.dma, cfg.revise, &cfg.notes, true)) + super::context::IIGS
     }
 
     fn schema(&self, cfg: &Config) -> serde_json::Value {
@@ -274,7 +279,7 @@ impl Profile for Applesoft {
     type Act = KeyAct;
 
     fn system_prompt(&self, cfg: &Config) -> String {
-        system_prompt_for(true, cfg.line_mode, cfg.dma, cfg.revise, &cfg.notes, false) + super::context::APPLESOFT
+        talk(cfg, system_prompt_for(true, cfg.line_mode, cfg.dma, cfg.revise, &cfg.notes, false)) + super::context::APPLESOFT
     }
 
     fn schema(&self, cfg: &Config) -> serde_json::Value {
@@ -484,5 +489,19 @@ mod tests {
         assert!(k.ends_with(context::IIGS), "{k}");
         let a = Applesoft::default().system_prompt(&cfg);
         assert!(a.ends_with(context::APPLESOFT), "{a}");
+    }
+
+    #[test]
+    fn in_a_conversation_done_hands_the_machine_back_rather_than_ending_for_good() {
+        let talk = Config { conversation: true, ..Config::default() };
+        for (with, without) in [
+            (Keyboard::default().system_prompt(&talk), Keyboard::default().system_prompt(&Config::default())),
+            (Applesoft::default().system_prompt(&talk), Applesoft::default().system_prompt(&Config::default())),
+        ] {
+            assert!(without.contains("It ends the session for good") && without.contains("nothing resumes it"), "unchanged without: {without}");
+            assert!(!with.contains("for good") && !with.contains("nothing resumes it"), "{with}");
+            assert!(with.contains("- do \"done\": hand the machine to the user"), "{with}");
+            assert!(with.contains("to ask a question"), "it may hand back to ask: {with}");
+        }
     }
 }

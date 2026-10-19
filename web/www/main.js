@@ -455,7 +455,7 @@ function setMods(e) {
   emu?.set_modifiers(mods);
 }
 
-const FKEYS = { F12: "reset", F7: "self-test", F8: "fullscreen", F9: "cycle-age", F10: "cycle-monitor", F11: "joystick", F5: "pythia-kill", F4: "pythia-take" };
+const FKEYS = { F12: "reset", F7: "self-test", F8: "fullscreen", F9: "cycle-age", F10: "cycle-monitor", F11: "joystick", F5: "pythia-kill", F4: "pythia-take", F3: "pythia-end" };
 
 canvas.addEventListener("keydown", (e) => {
   if (!emu) return;
@@ -758,6 +758,9 @@ const pythiaSetUp = () => localStorage.getItem(pythia.SETTINGS_STORE) !== null;
 const PYTHIA_LINES = 200;
 const MARK = { thought: "?", action: ">", problem: "!", end: "*", info: "-", state: " " };
 
+/** The status line while a conversation's turn is the user's. */
+const YOUR_TURN = "Your turn: try it, then reply below (or Resume)";
+
 /** Once a frame: the calls the core wants, its new lines, the log. */
 function pythiaTick() {
   emu.set_wall_clock(Date.now() / 1000);
@@ -780,12 +783,17 @@ function pythiaDrain() {
   ui.setText($("pythia-status"), running ? "The agent is running" : emu.agent_status() || "No agent running");
   ui.setText($("pythia-runs"), runs.count() ? `${runs.count()} run${runs.count() === 1 ? "" : "s"} logged` : "");
   $("btn-kill").disabled = !running;
-  // Talking to it, and taking over (design P7), while it runs.
+  // Talking to it, and taking over (design P7), while it runs. A session
+  // is a conversation: done hands the machine back ("yours") until Say or
+  // Resume gives it back, or End ends it (Maddy, 2026-10-18).
   const control = running ? emu.agent_control() : "";
   $("pythia-say").disabled = !running;
+  $("pythia-say").placeholder = control === "yours" ? "Reply to the agent; Return sends it and resumes" : "Say to the running agent; Return sends";
   $("btn-take").disabled = !running;
+  $("btn-end").disabled = !running;
   ui.setText($("btn-take").querySelector(".t"), control ? "Resume" : "Take Over");
-  if (control === "held") ui.setText($("pythia-status"), "You have the machine: Resume hands it back");
+  if (control === "yours") ui.setText($("pythia-status"), YOUR_TURN);
+  else if (control === "held") ui.setText($("pythia-status"), "You have the machine: Resume hands it back");
   else if (control === "asked") ui.setText($("pythia-status"), "Taking over after the agent's step...");
   $("btn-save-runs").disabled = !runs.count();
 }
@@ -982,7 +990,13 @@ async function action(act) {
     case "pythia-settings": return pythiaSettings();
     case "pythia-run": return pythiaRun();
     case "pythia-kill": return pythiaKill();
-    case "pythia-take": if (emu?.agent_running()) { emu.agent_take_over(emu.agent_control() === ""); pythiaDrain(); } return;
+    case "pythia-take":
+      if (!emu?.agent_running()) return;
+      // On the user's turn, Resume gives the machine back with no words: go on.
+      if (emu.agent_control() === "yours") emu.agent_resume(); else emu.agent_take_over(emu.agent_control() === "");
+      pythiaDrain();
+      return;
+    case "pythia-end": if (emu?.agent_running()) { emu.agent_end_session(); pythiaDrain(); } return;
     case "pythia-log": return show("pythia");
     case "pythia-save": return pythiaSave();
     case "pythia-help": return show("pythia-help");
