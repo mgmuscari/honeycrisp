@@ -78,6 +78,10 @@ compiler for libraries comes in Tier 1, not here.
 | `$0800-$08FF` | the VM's direct page (its registers) |
 | `$0900-$1FFF` | the VM's native-mode hardware stack (grows down from `$1FFF`) |
 | `$2000-$5FFF` | hi-res pages 1 and 2, untouched (for `hgr` later) |
+| `$6000-$6FFF` | the REPL's line history (`rh_*`), the disk reader's state and its block buffer `PD_BUF` (`bridge.s`) |
+| `$7000-$90FF` | the disk reader's track buffer (`track.s`, trackread): one track of one drive, valid only inside a disk session |
+| `$9100-$910A` | its state (`tc_*`, `tf_*`); nothing else writes `$7000-$910A` (pinned: `bank_00_7000_to_910a_is_written_by_nothing_but_the_disk_reader`) |
+| `$910B-$BFFF` | free |
 | bank `$02` | the program buffer `run()` compiles (zero-terminated source) |
 | bank `$03` | names, globals, compiler tables, the REPL's source, GC worklist |
 | bank `$04` | bytecode and constants being compiled |

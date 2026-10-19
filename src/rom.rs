@@ -70,6 +70,8 @@ rom_files!(
     "threadsnake/numfmt.s",
     "threadsnake/verify.s",
     "threadsnake/cache.s",
+    // bank $FF from $E000, below the bridge, seen from bank 0 too
+    "threadsnake/track.s",
 );
 
 /// `SOURCE` line number (1-based) -> "file:line".
@@ -7133,6 +7135,29 @@ pea0:   php
         sn(&mut r, "sn_end_l", 0);
         all_enabled(&r);
         assert_eq!(r.m.sys.iwm.nibbles_written, 0);
+    }
+
+    /// trackread: track.s's seek steps are ProDOS 8's, byte for byte, from
+    /// the P8 file of GS/OS 6.0.4's System.Disk (roms/, which isn't in
+    /// the repository: said and passed when it's missing). Its seek loop
+    /// (DOS 3.3's SEEKABS) at P8 offset $343B: the cap CMP #$09 at $3462,
+    /// ONTBL at $3673 and OFFTBL at $367C, nine each, then MSWAIT.
+    #[test]
+    fn prodos_8s_seek_tables_are_tf_seeks() {
+        let Ok(img) = std::fs::read("roms/gsos604_System.Disk.po") else {
+            eprintln!("roms/gsos604_System.Disk.po missing: not checked");
+            return;
+        };
+        let v = crate::prodos::Volume::new(&img);
+        let p8 = v.read(&v.lookup("system/p8").expect("SYSTEM/P8"));
+        assert_eq!(p8.len(), 17128, "the P8 this cites");
+        let rom = image().unwrap();
+        let at = |s: &str, n: usize| { let o = (sym(s) - ROM_BASE) as usize; rom[o..o + n].to_vec() };
+        assert_eq!(&p8[0x3673..0x3673 + 9], &at("tf_ontbl", 9)[..], "ONTBL");
+        assert_eq!(&p8[0x367C..0x367C + 9], &at("tf_offtbl", 9)[..], "OFFTBL");
+        assert_eq!(&p8[0x3462..0x3466], &[0xC9, 0x09, 0xB0, 0x02], "P8's cap, CMP #$09");
+        assert_eq!(at("tf_seek@max", 2), [0xC9, 0x09], "tf_seek's cap");
+        assert_eq!(&p8[0x3685..0x3685 + 4], &[0xA2, 0x11, 0xCA, 0xD0], "then MSWAIT: LDX #$11, DEX, BNE");
     }
 
     // ---- T7a U4: the block call, by unit ----------------------------------
